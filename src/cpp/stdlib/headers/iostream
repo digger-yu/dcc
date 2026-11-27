@@ -1,4 +1,3 @@
-#pragma once
 // <iostream> - dcc++ C++ 标准库 (stub version)
 // 简化版本：使用 void*代替 opaque pointer 以避免 ABI calculation 问题
 

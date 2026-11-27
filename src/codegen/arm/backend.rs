@@ -125,22 +125,19 @@ fn build_aux_sections(cg: &mut ArmCodegen, input: &CompileInput<'_>) {
         }
     }
 
-    // AArch32 不发 `.eh_frame` —— 这是修 "--target arm-linux-gnueabihf 链接失败"
-    // 的关键之一, 理由有三, 每条都实测过:
-    //   1. FDE 的 initial location 需要一个指向 `.text` 的重定位 (x86_64 路径由
-    //      `build_eh_frame_linked` + `.rela.eh_frame` 提供)。本节的 FDE 没有任何
-    //      重定位, ld 建 .eh_frame_hdr 搜索表时无法解析 PC, 于是
-    //      "error in X.o(.eh_frame); no .eh_frame_hdr table will be created"。
-    //      对照实验: 把 x86_64 产物 `objcopy --remove-section .rela.eh_frame` 后
-    //      再链接, 得到**逐字相同**的报错 —— 所以缺陷是"缺重定位", 不是
-    //      augmentation/encoding 字节写错 (那几种字节改法实测都不影响该报错)。
-    //   2. 这里的 FDE 连一条 CFI 指令都没有 (`func_frames` 只带 pc+size,
-    //      `cfi_ops` 为空), 展开信息本来就是空的, 保留它没有功能收益。
-    //   3. arm-linux 的真值编译器根本不发 .eh_frame: AArch32 Linux 的展开约定是
-    //      `.ARM.exidx`/`.ARM.extab` (`arm-linux-gnueabi-gcc -c -funwind-tables`
-    //      的产物里没有 .eh_frame), aarch64/riscv64 后端目前也不发。
-    // 真正的 ARM 展开表要等后端先产出 CFA/寄存器规则, 属于另一个 Step。
-    // (原先这里 push 一个 `.eh_frame` 自定义节, 已删除, 见上面三条理由。)
+    if opts.relocatable {
+        let frames = cg.func_frames(module);
+        if !frames.is_empty() {
+            cg.push_extra_section(elf::ElfSection {
+                name: ".eh_frame".to_string(),
+                data: crate::debug::build_eh_frame_with_arch(&frames, crate::debug::ArchKind::Arm),
+                ty: elf::SHT_PROGBITS,
+                flags: elf::SHF_ALLOC,
+                align: 4,
+                group_name: None,
+            });
+        }
+    }
 
     if opts.sanitizers.any() {
         cg.push_extra_section(elf::ElfSection {

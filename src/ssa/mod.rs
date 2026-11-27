@@ -1,6 +1,6 @@
-// src/ssa/mod.rs - 轻量 SSA IR 子系统 (M16 优化 pass 基础设施) 的入口
+// src/ssa/mod.rs - 轻量 SSA IR 子系统 (优化 pass 基础设施) 的入口
 //
-// 设计原则 (suckless):
+// 设计原则:
 //   - 只覆盖结构化控制流 (if/while/for/do-while/return)。含 goto/label/asm-goto
 //     /switch(Switch 多 case 简化为 if-chains)/longjmp 的函数降级回 AST pass。
 //   - 单一真源: 同一条判据只在一个文件里定义一次, 别处引用, 不复制。
@@ -28,7 +28,7 @@
 //                    insert_loop_phis / bump_version / insert_label_phis。政策本体在 build.rs。
 //   loop_exit.rs     多出口循环的出口归属 —— 判据与发射器的同一真源。has_multi_exit_cycle /
 //                    loop_exit_plan / loop_exit_owner / loop_shape 与 rebuild.rs 的各出口边
-//                    发射点必须调同一个 loop_exit_plan, 改一边必须同时看另一边 (§7.28/§7.32)。
+//                    发射点必须调同一个 loop_exit_plan, 改一边必须同时看另一边 (/)。
 //                    不放出口边的实际发射。
 //   inline_temps.rs  合成临时值的内联窗口: plan_inlined_temps / inline_window_safe /
 //                    is_synthetic_temp_base / find_use_site。不放出口归属与表达式翻译。
@@ -41,11 +41,11 @@
 //                    unary_result_ty / int_const_ty。类型推导判据只在这里, 不要在 rebuild.rs
 //                    再写一份。
 //   dump.rs          dump_function —— `DCC_SSA_DUMP` 的读数通道; 诊断文案只在这里。
-//   location.rs      SSA 值的**家** (`Location`/`LocMap`/`RegBank`) —— P12 字面形态的载体。
+//   location.rs      SSA 值的**家** (`Location`/`LocMap`/`RegBank`)。
 //                    只定义数据形态与显式改写入口 (fork/rename/retain)；**不放**任何
 //                    分配策略（活性、干涉、溢出决策全在 regalloc.rs），也不放后端编号到
 //                    物理寄存器的解释（那是 abi/regbank.rs 的事）。
-//   liveness.rs      逐点活性与**干涉表**（Phase 5.1 的数据地基）。只回答「这两个值会
+//   liveness.rs      逐点活性与**干涉表**。只回答「这两个值会
 //                    同时活着吗」，不放「该给哪个号」的决策（那在 regalloc.rs）。
 //   defassign.rs     「必定已赋值」前向数据流。只回答「这个基名在每次使用前是否
 //                    必然已经被定义过」—— 非结构化函数（goto/label）的家准入用它，
@@ -64,14 +64,14 @@ pub mod liveness;
 pub mod location;
 pub mod loop_exit;
 pub mod lower;
-// passes.rs        M16 优化 pass 集合 (P1..Pn: 跨函数 DCE / 强度削减 / IVOP / GVN / 调度…),
+// passes.rs        优化 pass 集合 (跨函数 DCE / 强度削减 / IVOP / GVN / 调度…),
 //                  本目录之外的消费者只走 run_with_opts / cross_function_dce_with_roots。
 pub mod passes;
-// pipelining.rs    P16 软件流水: 自然循环依赖图 + 模调度 + prologue/kernel/epilogue 三段计划
+// pipelining.rs    软件流水: 自然循环依赖图 + 模调度 + prologue/kernel/epilogue 三段计划
 //                  (只分析与出计划, 不碰 IR)。
 pub mod pipelining;
 pub mod rebuild;
-// regalloc.rs      P12 SSA 层寄存器分配: 活性只在 IR 上算得准, 结果落进重建后的 AST 绑定表。
+// regalloc.rs      SSA 层寄存器分配: 活性只在 IR 上算得准, 结果落进重建后的 AST 绑定表。
 pub mod regalloc;
 pub mod structure;
 
@@ -85,7 +85,6 @@ mod tests;
 #[cfg(test)]
 mod unary_rebuild_ty_tests;
 
-// ============================================================================
 // 对外接口 (外部调用方一律走 `crate::ssa::*`, 不必知道内容在哪个子文件里)
 //
 // 下面的 `pub use` 只列**本目录之外真有消费者**的名字。其余项用普通
@@ -93,7 +92,6 @@ mod unary_rebuild_ty_tests;
 // 模块的私有导入), 但它们不再是 lib crate 的公开面。
 // 例外: `OrderedNameSet` 必须保持 `pub` —— 它是 `pub struct Function` 的 `pub`
 // 字段 (`original_locals`) 的类型, 收窄会构成「私有类型出现在公开接口」。
-// ============================================================================
 
 pub use ir::{
     BasicBlock, Function, Inst, InstKind, Operand, OrderedNameSet, Phi, SsaVar, Terminator,

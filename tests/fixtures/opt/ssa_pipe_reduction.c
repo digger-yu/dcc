@@ -1,4 +1,4 @@
-/* P16 软件流水的执行级证据：被流水的循环必须与 -O0 逐字节同结果。
+/* 软件流水的执行级证据：被流水的循环必须与 -O0 逐字节同结果。
  *
  * 落地的形式是 peel + kernel + 轮转 phi：
  *   prologue 实例追加到 preheader，kernel 重排成「按绝对时间 T(p,k)=stage[p]+k·II

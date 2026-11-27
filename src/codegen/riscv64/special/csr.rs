@@ -90,7 +90,7 @@ impl Riscv64Codegen {
         self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
     }
 
-    // ===== M8 新增: sret 辅助 =====
+    // sret 辅助
 
     /// memcpy_sp_to_a0: 从栈偏移 tmp 拷贝 size 字节到 [a0] 指向的内存
     pub(crate) fn memcpy_sp_to_a0(&mut self, tmp_off: i32, size: usize) {

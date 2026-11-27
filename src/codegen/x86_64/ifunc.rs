@@ -39,7 +39,7 @@
 //     init_array 预热只是重复劳动。
 //   * 不依赖 libgcc 符号：`__cpu_model`/`__cpu_indicator_init` 是 libgcc 里的
 //     WEAK GLOBAL，走那条路会让 `.o` 产生外部 UND 符号并要求 `-lgcc`；dcc 的
-//     产物必须自包含（这是「宿主链接器原生处理」的前提，也是本轮改造的动机）。
+//     产物必须自包含（这是「宿主链接器原生处理」的前提，也是这次改造的动机）。
 //   * `__dcc_cpu_indicator_init` 是 **STB_LOCAL**，所以调用它发的是
 //     `R_X86_64_PC32` 而不是 PLT32（见 `elf/resolve.rs` 的 bind 分派），
 //     动态链接期不需要任何符号解析。
@@ -211,9 +211,7 @@ pub fn needs_ifunc_synthesis(prog: &Program) -> bool {
             .any(|d| matches!(d, Decl::Func(f) if f.ifunc_resolver.is_some()))
 }
 
-// ============================================================================
 // AST 展开（driver 在 ir::lower 之前调用）
-// ============================================================================
 
 /// 校验一个 ISA 名，返回人类可读的拒绝理由。
 fn validate_clone_arch(arch: &str) -> Result<(), String> {
@@ -250,7 +248,7 @@ fn push_diag(diags: &mut Vec<Diagnostic>, sev: Severity, msg: String, span: Span
 
 /// 就地展开 `prog` 里所有 `target_clones` 函数。
 ///
-/// 诊断策略（与 gcc 对齐，逐条实测过，取数过程记在 `docs/wp_ifunc_real_fix.md`）：
+/// 诊断策略（与 gcc 对齐，逐条实测过）：
 ///   * 只有一个变体（`target_clones("avx")`）→ gcc **warning**「single
 ///     target_clones attribute is ignored」→ dcc 同样只警告，并按普通函数处理
 ///     （清空属性，不产 IFUNC）。
@@ -267,7 +265,7 @@ fn push_diag(diags: &mut Vec<Diagnostic>, sev: Severity, msg: String, span: Span
 /// 本 pass 同时负责一件看起来不相关但必须同处做的事：把 `__attribute__((ifunc("r")))`
 /// 引用的 resolver `r` 标成「不可删」（见下面第 0 步）。
 pub fn expand_target_clones(prog: &mut Program, diags: &mut Vec<Diagnostic>) {
-    // ---- 0) `__attribute__((ifunc("r")))` 的 resolver 必须存活到 codegen ----
+    // 0) `__attribute__((ifunc("r")))` 的 resolver 必须存活到 codegen
     //
     // resolver 只被属性引用、不被任何 C 调用点引用，所以 `static` resolver 会被
     // 「按引用可达性删」的 DCE（`ssa::passes::cross_function_dce`）当死代码删掉：实测
@@ -408,7 +406,7 @@ pub fn expand_target_clones(prog: &mut Program, diags: &mut Vec<Diagnostic>) {
             continue;
         }
 
-        // ---- 展开 ----
+        // 展开
         let base_name = f.name.name.clone();
         let mut clones: Vec<Decl> = Vec::new();
         for arch in &arches {
@@ -497,9 +495,7 @@ pub(crate) fn string_lit_expr(e: &crate::ast::Expr) -> Option<(Vec<u8>, Span)> {
     }
 }
 impl Codegen {
-    // ========================================================================
     // CPUID 缓存对象
-    // ========================================================================
 
     /// 在 `.data` 里注册 `__dcc_cpu_model`（LOCAL OBJECT，`cpu_isa::MODEL_BYTES` 字节）。
     ///
@@ -515,8 +511,8 @@ impl Codegen {
     /// `-fbuiltin-linker` 出的 ET_EXEC 里 `.bss` size=0、RW `PT_LOAD` 是 0/0/0/0，
     /// 那一页根本没映射 —— `__dcc_cpu_indicator_init` 第一个写就 SIGSEGV（实测：
     /// 只调 `__builtin_cpu_supports("sse2")` 的程序 `rc=139`，任何有未初始化全局的
-    /// 程序都同形，与本模块无关的既有缺陷，已写进 `docs/wp_ifunc_real_fix.md` 要求
-    /// 主控在 `layout.rs`/`elf_exec.rs`（不属本文件所有权）修）。把缓存放到被正
+    /// 程序都同形，与本模块无关的既有缺陷，需由主控在 `layout.rs`/`elf_exec.rs`
+    /// （不属本文件所有权）修）。把缓存放到被正
     /// 确铺设的 `.data`（多 68 字节文件尺寸）能让两条链路径（宿主 `ld` 动态与内置
     /// 静态）都真能跑 CPUID，而不是“在宿主链下能跑、在自家链下崩”。
     pub fn ensure_cpu_model(&mut self) {
@@ -550,9 +546,7 @@ impl Codegen {
         );
     }
 
-    // ========================================================================
     // `__dcc_cpu_indicator_init`：照 `cpu_isa::PROBES` 发射的检测体
-    // ========================================================================
 
     /// 合成 `__dcc_cpu_indicator_init`：逐条消费 `cpu_isa::PROBES` 填 `__dcc_cpu_model`。
     ///
@@ -585,7 +579,7 @@ impl Codegen {
         self.jmp_rel32(&l_done, JumpKind::Jne);
 
         for probe in cpu_isa::PROBES {
-            // ---- 跳过条件 ----
+            // 跳过条件
             let l_skip = self.fresh_label();
             match probe.gate {
                 cpu_isa::Gate::None => {},
@@ -615,7 +609,7 @@ impl Codegen {
                     }
                 },
             }
-            // ---- 检测动作 ----
+            // 检测动作
             if probe.leaf == cpu_isa::XGETBV_LEAF {
                 self.xor_ecx_ecx(); // XCR0
                 self.xgetbv();
@@ -628,7 +622,7 @@ impl Codegen {
                 }
                 self.cpuid();
             }
-            // ---- 结果落槽 ----
+            // 结果落槽
             if let Some(slot) = probe.out_eax {
                 self.emit_model_rip(&RIP_MOV_M32_EAX, slot, None);
             }
@@ -644,10 +638,10 @@ impl Codegen {
             self.label(&l_skip);
         }
 
-        // ---- 厂商串 → SLOT_VENDOR_KIND ----
+        // 厂商串 → SLOT_VENDOR_KIND
         self.emit_vendor_kind();
 
-        // ---- family/model 解码 + 型号分类链 → SLOT_CPU_* ----
+        // family/model 解码 + 型号分类链 → SLOT_CPU_*
         //
         // 为什么**无条件**发（不按「本 TU 是否用了型号名」门控）：门控的唯一依据只能
         // 是「有没有人读 `SLOT_CPU_TYPE`」，而那份状态在并行 codegen 下住在 worker 的
@@ -692,7 +686,7 @@ impl Codegen {
     /// 「测试里用来对账的厂商」不可能不一致。
     ///
     /// 三个 dword 都比：厂商串是 EBX,EDX,ECX 三段拼的，只比 BX 会把 "Genu***"
-    /// 的仿冒串当成 Intel（gcc 的 `cpu_indicator_init` 只比 BX，差别仅在仿冒串上，
+    /// 仿冒串当成 Intel（gcc 的 `cpu_indicator_init` 只比 BX，差别仅在仿冒串上，
     /// 见 `cpu_isa::vendor_kind_of_bx` 的注释）。
     fn emit_vendor_dwords(&mut self, bx: u32, dx: u32, cx: u32, fail: &str) {
         for (slot, want) in [
@@ -721,9 +715,7 @@ impl Codegen {
         self.label(&l_end);
     }
 
-    // ========================================================================
     // family/model 解码 + 型号分类链
-    // ========================================================================
     //
     // `__builtin_cpu_is("<微架构名>")` 的真实现分两步：
     //   1. [`emit_family_model_decode`]：按 `cpu_isa::DECODE_RULES` 从 leaf1/EAX 解出
@@ -823,7 +815,7 @@ impl Codegen {
         }
         // 把（可能已提升的）kind 写回缓存：`SLOT_VENDOR_KIND` 必须等于参考求值器
         // `host_processor_class()` 返回的 kind，否则 `__builtin_cpu_is("intel"/"amd")`
-        // 的比较基准与测试通路就不是同一个值。
+        // 比较基准与测试通路就不是同一个值。
         self.emit_model_rip(&RIP_MOV_M32_EAX, cpu_isa::SLOT_VENDOR_KIND, None);
     }
 
@@ -949,13 +941,11 @@ impl Codegen {
         self.label(&l_end);
     }
 
-    // ========================================================================
     // resolver 体
-    // ========================================================================
 
     /// 合成一个 `<base>.resolver`：CPUID 判定 + 返回**选中变体的地址**。
     ///
-    /// 形状（与 gcc 实测同构，见 docs/wp_ifunc_real_fix.md 的反汇编对照）：
+    /// 形状（与 gcc 实测反汇编同构）：
     /// ```text
     /// push/…                (经由 call 的 init 自己保存 rbx)
     /// call __dcc_cpu_indicator_init
@@ -971,18 +961,6 @@ impl Codegen {
     /// 写进 GOT / 完成 IRELATIVE —— 这正是「IFUNC 符号 `st_value` 指向真 resolver 体」
     /// 与「运行时真的选中了非 default 变体」两件事的实现点。
     pub fn emit_resolver_body(&mut self, cb: &CloneBase) {
-        // D330: 合成体**不在任何用户函数体内**, 而 `ext_home_saves` / `home_overrides`
-        // 是「正在编译的那个函数」的 ABI 状态 —— 它们只在**下一个函数开头**被清
-        // (`emit/functions.rs` 的 `self.ext_home_saves.clear()`), 而
-        // `emit_ifunc_synthesis` 跑在所有函数之后, 于是这里继承的是最后一个函数的表。
-        // 后果不是多余两条指令而是崩溃：`persist_ext_homes()` 会照那张表发
-        // `mov %r8,-0xc8(%r13)`, 而 resolver 没有 prologue、也就没有帧基 `%r13`;
-        // ld.so 在重定位阶段调 resolver 时那一刻 %r13 根本不是栈基 ⇒ SIGSEGV。
-        // 实测 `tests/fixtures/c/attr_target_clones_selected.c`：`-O0` rc=0,
-        // `-O2`/`-O3` rc=139 —— 寄存器分配是否让那张表非空正由优化档决定,
-        // 所以「-O0 恰好为空」从来不是正确性, 只是运气。
-        let homes = std::mem::take(&mut self.ext_home_saves);
-        let overrides = std::mem::take(&mut self.home_overrides);
         let name = cb.resolver_sym();
         self.align(16);
         let start = self.pos();
@@ -1072,9 +1050,6 @@ impl Codegen {
                  that can only return the default body is the defect this module exists to fix",
             );
         }
-        // 交回上下文：合成 resolver 之后的发射（若有）仍属于它自己的函数。
-        self.ext_home_saves = homes;
-        self.home_overrides = overrides;
     }
 
     /// `.text` 尾部的全部合成：CPUID 缓存 + init 函数 + 每个克隆基名的 resolver。
@@ -1088,7 +1063,7 @@ impl Codegen {
         let bases = collect_clone_bases(prog);
         // 「本 TU 需不需要 CPUID 部分」不能只看 `cpu_builtin_used` 这个发射时累加的
         // 旁路标志：并行 codegen（`parallel/orchestration.rs`）把函数分给 worker 自己
-        // 的 `Codegen` 实例去发射，标志留在 worker 里不会并回 master。实测 -O2：
+        // `Codegen` 实例去发射，标志留在 worker 里不会并回 master。实测 -O2：
         // `resolve_a` 里已经发好了 `call __dcc_cpu_indicator_init`，master 的
         // `cpu_builtin_used` 仍是 `false` → init 函数与 `__dcc_cpu_model` 全部缺失，
         // 链接报 `undefined reference to '__dcc_cpu_model'`。因此以「已发射的代码里确实
@@ -1170,7 +1145,7 @@ impl Codegen {
         // `__dcc_cpu_model`：`ensure_cpu_model` 只把它登记进 `globals_raw`，`.o` 侧由
         // `elf/rel_symbols.rs` 的「`globals_raw` 里但不在 `prog.decls` 里」那一轮发成
         // `STB_LOCAL STT_OBJECT`；`-S` 的两条渲染路径都不遍历 `globals_raw`（既有
-        // 缺口，`int gi = 7;` 这类普通全局同样不发 `.data`，见 wp_ifunc_real_fix.md），
+        // 缺口，`int gi = 7;` 这类普通全局同样不发 `.data`），
         // 于是 `as` 回来它会变 UND，`-S` → `as` → 链接这条链就断了。这里只补我自己
         // 合成的那一个对象，不动通用数据段渲染。必须与 `ensure_cpu_model` 同节
         // （`.data`，不是 `.bss`）：两边不一致时 `-S` 出的 `.o` 里缓存会跟重定位不同址。
@@ -1183,9 +1158,7 @@ impl Codegen {
         out
     }
 
-    // ========================================================================
     // `__builtin_cpu_supports` / `__builtin_cpu_is` / `__builtin_cpu_init`
-    // ========================================================================
 
     /// `CPU_INIT_NAME` 唯一的 wrapper：无参、无返回值、不能走 `emit_sysv_call`（它是
     /// ifunc 惰性检测入口，自己摆的参数会被 resolver 的静态链布局假设破坏）。
@@ -1210,8 +1183,8 @@ impl Codegen {
     /// 同真同假 —— 这条同源性就是集成测试能拿 builtin 钉「变体真被选中」的依据。
     ///
     /// 返回值语义的差异（dcc 给 0/1, gcc 给 `__cpu_model` 里的原始位值，实测
-    /// `avx=512`/`sse4.2=256`）记在 `docs/wp_ifunc_real_fix.md`：C 只承诺
-    /// 「非零 = 支持」，原始数值是 libgcc 字段布局的实现细节，夹具用 `!= 0` 归一
+    /// `avx=512`/`sse4.2=256`）：C 只承诺「非零 = 支持」，原始数值是 libgcc
+    /// 字段布局的实现细节，夹具用 `!= 0` 归一
     /// 后两边逐字相同。
     pub fn emit_cpu_supports(&mut self, arg: &crate::ast::Expr, span: Span, dst: u8) {
         let (bytes, lit_span) = match string_lit_expr(arg) {
@@ -1279,7 +1252,7 @@ impl Codegen {
     ///
     /// 名字不在表里（gcc 也拒）→ 逐调用点 E1125，**不发「恒 0」的比较**：
     /// 表里没有的名字在 gcc 里是编译错误，dcc 若默默返回 0 就等于把用户代码里
-    /// 的拼写错误变成运行时「这台 CPU 不是 haswell」的假答案。
+    /// 拼写错误变成运行时「这台 CPU 不是 haswell」的假答案。
     pub fn emit_cpu_is(&mut self, arg: &crate::ast::Expr, span: Span, dst: u8) {
         let (bytes, lit_span) = match string_lit_expr(arg) {
             Some((b, s)) => (b, s),
@@ -1301,7 +1274,7 @@ impl Codegen {
                 format!("__builtin_cpu_is(\"{name}\"): invalid parameter"),
                 lit_span,
                 format!(
-                    "the reference gcc accepts exactly these {} names (measured one by one): {}",
+                    "gcc 13.3 accepts exactly these {} names (measured one by one): {}",
                     cpu_isa::CPU_IS_NAMES.len(),
                     cpu_isa::cpu_is_names().join(", ")
                 ),
@@ -1411,9 +1384,7 @@ impl Codegen {
         });
     }
 
-    // ========================================================================
     // 判定发射器（resolver 与 builtin 共用）
-    // ========================================================================
 
     /// 发一段「`arch` 在当前 CPU 上可用吗」的判定序列，不可用时跳到 `fail`。
     ///
@@ -1484,9 +1455,7 @@ fn c_string_name(bytes: &[u8]) -> String {
     String::from_utf8_lossy(trimmed).into_owned()
 }
 
-// ============================================================================
 // 机器码发射原语（RIP-relative 形式与它们各自的 `L - f` 加数）
-// ============================================================================
 //
 // R_X86_64_PC32 的语义是 `disp32 = S + A - P`，P 是 **disp32 字段自身**的地址。
 // CPU 计算 RIP 相对有效地址用的是「本指令之后」的地址，即 `start + L`（L = 整条
@@ -1565,7 +1534,7 @@ impl Codegen {
     /// [`Self::emit_model_rip`] 的底层形式：符号名与「符号内字节偏移」显式给出。
     fn emit_model_rip_sym(&mut self, form: &RipForm, sym: &str, off_in_sym: i64, imm: Option<u32>) {
         self.emit_insn(&Insn::raw_bytes(form.prefix));
-        // disp32 的 pc 在发射后取：发射入口可能在本条之前插入存出（区内家 S4），
+        // disp32 的 pc 在发射后取：发射入口可能在本条之前插入存出（区内家），
         // 发射前拿的 pos 会被推前，补丁落到上一条中间。
         let Some(disp_pos) = self.emit_insn_head(&Insn::raw_bytes(&[0, 0, 0, 0])) else {
             return;
@@ -1645,7 +1614,7 @@ impl Codegen {
         ));
     }
 
-    // ---- 分类链需要的形式（32 位通用寄存器间运算）----
+    // 分类链需要的形式（32 位通用寄存器间运算）
     //
     // ModRM 一律按 `reg<<3 | rm` 现算，不把六个寄存器的编码写死成查表：查表就是
     // 第二份真源（新增一个寄存器时查表会漏，而公式不会）。
@@ -1748,7 +1717,7 @@ mod tests {
         let _ = before;
         // 丢掉 parse 阶段的诊断，只留展开阶段的（用例只关心 E1125/W 的形状）。
         let mut out = Vec::new();
-        for d in diags.into_iter().skip(before.max(0)) {
+        for d in diags.into_iter().skip(before) {
             out.push(d);
         }
         (prog, out)

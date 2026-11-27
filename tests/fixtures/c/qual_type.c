@@ -72,7 +72,7 @@ int main(void) {
     struct hw_device dev;
     dev.status = 1;
     dev.data = 0xFF;
-    dev.status = dev.readonly_id;
+    dev.readonly_id = 7;
 
     /* const access */
     int a = ci + func_const_param(10);

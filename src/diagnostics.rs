@@ -1,5 +1,5 @@
 // src/diagnostics.rs - 精准错误诊断
-// 第一性原理: 错误必须精确到"字符位置",且必须可修复。
+// 错误必须精确到"字符位置",且必须可修复。
 // 每个 Diagnostic 携带 file/line/col/len,以及建议。
 //
 // 公共 API:
@@ -25,10 +25,29 @@ pub struct Span {
     pub len: u32,  // 字节长度,1-based
 }
 
+/// 空文件名的共享 `Arc<str>`。
+///
+/// `Arc<str>` 从 `&str` 构造要**分配**一次（`ArcInner` 头 + 数据），即使字符串是空的。
+/// `Span::point("", …)` 是「无位置」占位形态，被折叠占位节点、IR lowering、驱动层
+/// 合成节点大量使用：`fs/open.i` 单次 `-O2` 实测约 70 万次，16 B 尺寸类的分配里
+/// 有一大块就是它。名字是常量，缓存一份、之后只做引用计数增减即可。
+fn empty_file() -> Arc<str> {
+    static EMPTY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(|| Arc::from("")).clone()
+}
+
+fn file_arc(file: &str) -> Arc<str> {
+    if file.is_empty() {
+        empty_file()
+    } else {
+        file.into()
+    }
+}
+
 impl Span {
     pub fn point(file: &str, line: u32, col: u32) -> Self {
         Self {
-            file: file.into(),
+            file: file_arc(file),
             line,
             col,
             len: 1,
@@ -36,7 +55,7 @@ impl Span {
     }
     pub fn range(file: &str, line: u32, col: u32, len: u32) -> Self {
         Self {
-            file: file.into(),
+            file: file_arc(file),
             line,
             col,
             len,
@@ -100,18 +119,6 @@ impl Diagnostic {
             source_line: None,
         }
     }
-    /// 🔴 `D828`：note 级别那一族的第一位读者（gcc 在未声明标识符那一句后面伴的
-    /// `note: each undeclared identifier is reported only once …`）。
-    pub fn note(code: &'static str, msg: impl Into<String>, span: Span) -> Self {
-        Self {
-            sev: Severity::Note,
-            code,
-            msg: msg.into(),
-            span,
-            hint: None,
-            source_line: None,
-        }
-    }
     /// 通用构造函数：支持动态严重级别（模块化提取的 emit/abi 代码使用）。
     ///
     /// 与 `err`/`warn` 的区别在于严重级别由调用方给定，且 span 可选
@@ -145,9 +152,7 @@ impl Diagnostic {
     }
 }
 
-// ============================================================================
 // 颜色 / 格式 配置
-// ============================================================================
 
 /// 颜色策略 (--diagnostics-color / -fdiagnostics-color=)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,9 +240,7 @@ impl Default for DiagnosticsConfig {
     }
 }
 
-// ============================================================================
 // GitHub 风格（默认）
-// ============================================================================
 //
 // 格式:
 // ```text
@@ -286,9 +289,7 @@ impl fmt::Display for Diagnostic {
     }
 }
 
-// ============================================================================
 // 格式化器
-// ============================================================================
 
 /// GitHub 风格首行标签 (无 ANSI)
 fn gh_first_line(d: &Diagnostic) -> String {
@@ -407,9 +408,7 @@ pub fn render(d: &Diagnostic, fmt: FormatStyle) -> String {
     }
 }
 
-// ============================================================================
 // SARIF 2.1.0 输出
-// ============================================================================
 
 /// 把一组 diagnostic 渲染为 SARIF 2.1.0 JSON 字符串
 pub fn render_sarif(diags: &[Diagnostic]) -> String {
@@ -530,9 +529,7 @@ fn sarif_result(d: &Diagnostic) -> String {
     }
 }
 
-// ============================================================================
 // 模板树 (-fdiagnostics-show-template-tree)
-// ============================================================================
 //
 // 简单 C 前端没有真实模板;语义上为占位实现: 当开关开启且 msg 含
 // 尖括号嵌套（形如 `Foo<int, Bar<float>>`）时,在 hint 后面追加一个
@@ -642,9 +639,7 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     out
 }
 
-// ============================================================================
 // 终端输出
-// ============================================================================
 
 /// 旧 print() 入口保持不变：默认 GitHub + Always 颜色
 impl Diagnostic {
@@ -659,17 +654,6 @@ impl Diagnostic {
 
     /// 按 cfg 渲染并写到 stderr
     pub fn print_with(&self, cfg: &DiagnosticsConfig) {
-        self.print_with_kind(cfg, false)
-    }
-
-    /// `D758`：连着第二枚同位置同句时，gcc 只重交「句子 + 位置」那一档，不重贴源码与 caret
-    /// （实测 `int k = 2; int arr[k][k];` ⇒ 两句 `1:16 variably modified ‘arr’ at file scope`、
-    /// caret 段只一份）。
-    pub fn print_head_only_with(&self, cfg: &DiagnosticsConfig) {
-        self.print_with_kind(cfg, true)
-    }
-
-    fn print_with_kind(&self, cfg: &DiagnosticsConfig, head_only: bool) {
         let use_color = cfg.color.resolve();
         if cfg.format == FormatStyle::Sarif {
             // SARIF 模式: 调用方统一收集所有 diagnostic 然后 render_sarif
@@ -681,9 +665,6 @@ impl Diagnostic {
         let mut text = render(self, cfg.format);
         if cfg.show_template_tree {
             text.push_str(&template_tree_tail(self));
-        }
-        if head_only {
-            text = d758_head_text(&text, cfg.format == FormatStyle::Github);
         }
         if !use_color {
             eprint!("{}", text);
@@ -756,59 +737,20 @@ fn dedup_diags(diags: &[Diagnostic]) -> Vec<Diagnostic> {
     out
 }
 
-/// `D758` 的键那一格：**code + 文件 + 行 + 列 + 长度 + 句文本** —— 与上面那枚去重键同一条规则，
-/// 只是本站要的是「连着同位置同句」那一档的**形状**，不是把它丢掉。
-fn d758_key(d: &Diagnostic) -> String {
-    format!(
-        "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{:?}\u{1}{}",
-        d.code, d.span.file, d.span.line, d.span.col, d.span.len, d.msg
-    )
-}
-
-/// `D758` 的那一格：**Error** 不再「丢」，改成「连着同一枚位置、同一句 ⇒ 只交头」——
-/// gcc 实测两句都交、caret 段只贴一份（`int k = 2; int arr[k][k];` ⇒ 两枚维度各一问，
-/// 位置与句子逐字相同）。Warning/Note 维持上面那枚去重（错误风暴上限那一格靠它）。
-fn d758_render_plan(diags: &[Diagnostic]) -> Vec<(Diagnostic, bool)> {
-    use std::collections::HashSet;
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut out: Vec<(Diagnostic, bool)> = Vec::with_capacity(diags.len());
-    let mut prev: Option<String> = None;
-    for d in diags {
-        let key = d758_key(d);
-        if matches!(d.sev, Severity::Error) {
-            let head_only = prev.as_deref() == Some(key.as_str());
-            prev = Some(key);
-            out.push((d.clone(), head_only));
-            continue;
-        }
-        if seen.insert(key.clone()) {
-            out.push((d.clone(), false));
-        }
-        prev = Some(key);
-    }
-    out
-}
-
-/// `D758` 的截断那一格：`Github` 那一档留两行（句子 + ` --> ` 位置），其余格式位置已在首行 ⇒ 留一行。
-fn d758_head_text(text: &str, two_lines: bool) -> String {
-    text.split_inclusive('\n')
-        .take(if two_lines { 2 } else { 1 })
-        .collect()
-}
-
 /// 错误风暴上限: 单次编译最多输出 50 条警告, 超出时抑制并提示;
 /// 错误 (Error) 永远不被抑制, 确保用户始终能看到全部编译错误。
 const MAX_DIAGS: usize = 50;
 
 /// 把一组 diagnostic 按 cfg 输出到 stderr
 pub fn print_all(diags: &[Diagnostic], cfg: &DiagnosticsConfig) {
+    let filtered = dedup_diags(diags);
     if cfg.format == FormatStyle::Sarif {
-        eprintln!("{}", render_sarif(&dedup_diags(diags)).trim_end());
+        eprintln!("{}", render_sarif(&filtered).trim_end());
         return;
     }
     let mut warning_count = 0;
     let mut suppressed = 0;
-    for (d, head_only) in d758_render_plan(diags) {
+    for d in &filtered {
         if matches!(d.sev, Severity::Warning) {
             warning_count += 1;
             if warning_count > MAX_DIAGS {
@@ -816,11 +758,7 @@ pub fn print_all(diags: &[Diagnostic], cfg: &DiagnosticsConfig) {
                 continue;
             }
         }
-        if head_only {
-            d.print_head_only_with(cfg);
-        } else {
-            d.print_with(cfg);
-        }
+        d.print_with(cfg);
     }
     if suppressed > 0 {
         eprintln!("error: too many warnings, suppressing {} more", suppressed);
@@ -891,182 +829,6 @@ pub fn enrich_diags(
         if let Some(line) = lines_vec.get(idx2) {
             d.source_line = Some(line.clone());
         }
-    }
-}
-
-// ============================================================================
-// 编译器自身的资源失败: 把「静默被杀」变成「带现场的诊断」 (债务 D321)
-// ============================================================================
-//
-// D321 的现场是 `rc=137`, **stderr 一行都没有** —— 进程被 OOM killer 收掉, 事后只
-// 能知道「失败了」。同一条路径在地址空间受限 (`ulimit -v`) 时会走到 Rust 的分配失败
-// 处理, 打的也只有一句 `memory allocation of 15206 bytes failed`: 一句**既不知道在
-// 哪个阶段、也不知道在算哪一枚构造**的话。定位不了就等于修不了, 所以这里补两件事:
-//
-// 1. [`note_current_work`] —— 编译器把手上那件具体的工作登记在**唯一一处**。
-// 2. [`ReportingAllocator`] —— 分配失败时, 用那处登记的话 + 请求的字节数打一条
-//    `error[E1137]`, 然后再 abort。
-//
-// 为什么是包一层 `GlobalAlloc` 而不是 `std::alloc::set_alloc_error_hook`: 后者在本仓
-// 使用的 stable 工具链上仍属未稳定特性 (`alloc_error_hook`, #51245), 而本条要求的是
-// stable 构建下的行为。包分配器的代价只有每串分配一次空指针比较。
-//
-// 刻意**不**把它做成「内存用量上限」: 上限只能把 OOM 换成另一种失败, 而 D321 的修法
-// 本体是「让失控的那条规则终止」(见 `TplResolver::minted_body_local_types`); 这里只
-// 负责让失败可读。
-
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::fmt::Write as _;
-use std::io::Write as _;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-
-/// 登记的工作按字节存, 不用 `String`: 失败现场**不许再分配** (见
-/// [`report_allocation_failure`]), 而 `Mutex<Option<String>>` 在读取时要 `clone` 一次。
-const WORK_CAP: usize = 512;
-
-struct WorkBuf {
-    bytes: [u8; WORK_CAP],
-    len: usize,
-}
-
-impl Default for WorkBuf {
-    fn default() -> Self {
-        Self { bytes: [0; WORK_CAP], len: 0 }
-    }
-}
-
-/// 编译器此刻在做的那件具体工作 (例: `instantiating class template '__dcc_template_vec_…'`)。
-///
-/// 为什么是**进程级**而不是 thread-local: 编译主体跑在 `main.rs` 另起的大栈线程上, 而
-/// 分配失败可能落在任何一次分配上; thread-local 会让现场读到一个空串 —— 那正是本条要
-/// 消除的「什么都没写」。
-static CURRENT_WORK: Mutex<WorkBuf> = Mutex::new(WorkBuf { bytes: [0; WORK_CAP], len: 0 });
-
-/// 登记当前工作。调用方拼一句**能指回源码构造**的短语。
-///
-/// 成本: 一次无竞争锁 + 至多 512 字节的 memcpy。只在「粒度足够定位、又不至于每个
-/// 表达式调一次」的边界上调用 (阶段入口 / 实例化工作表每一项), 不放热路径。
-pub fn note_current_work(work: &str) {
-    let bytes = work.as_bytes();
-    let n = bytes.len().min(WORK_CAP);
-    // 中毒也照写: 登记现场这件事不值得因为别处 panic 就永久失灵。
-    let mut slot = match CURRENT_WORK.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    slot.bytes[..n].copy_from_slice(&bytes[..n]);
-    slot.len = n;
-}
-
-/// 当前工作的字符串形态; 没登记过时给出明确的「未登记」而不是空串。
-pub fn current_work() -> String {
-    let mut buf = [0u8; WORK_CAP];
-    let n = current_work_bytes(&mut buf);
-    match std::str::from_utf8(&buf[..n]) {
-        Ok(s) => s.to_string(),
-        Err(_) => "<compiler work unreadable>".to_string(),
-    }
-}
-
-/// 把登记的工作抄进调用方给的栈缓冲, 返回字节数。**不分配**。
-fn current_work_bytes(out: &mut [u8]) -> usize {
-    let slot = match CURRENT_WORK.try_lock() {
-        Ok(g) => g,
-        // OOM 路径上绝不阻塞 (锁被别人持有时直接说清楚, 而不是等一个可能永远不会来的
-        // 唤醒 —— 持锁线程同样可能在这一次分配上死掉)。
-        Err(_) => return 0,
-    };
-    let n = slot.len.min(out.len());
-    out[..n].copy_from_slice(&slot.bytes[..n]);
-    n
-}
-
-/// 包裹 `System` 的全局分配器: 唯一的新增行为是「分配失败时把现场说清楚」。
-pub struct ReportingAllocator;
-
-unsafe impl GlobalAlloc for ReportingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        crate::bigalloc::note(layout.size());
-        let p = unsafe { System.alloc(layout) };
-        if p.is_null() {
-            report_allocation_failure(layout.size());
-        }
-        p
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        crate::bigalloc::note(new_size);
-        let p = unsafe { System.realloc(ptr, layout, new_size) };
-        if p.is_null() {
-            report_allocation_failure(new_size);
-        }
-        p
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        crate::bigalloc::note(layout.size());
-        let p = unsafe { System.alloc_zeroed(layout) };
-        if p.is_null() {
-            report_allocation_failure(layout.size());
-        }
-        p
-    }
-}
-
-/// 装上线。`#[global_allocator]` 只对**链接本库的可执行文件**生效 (`dcc` / 测试二进制),
-/// 这也是 D321 需要的覆盖面: 失控正是发生在编译器进程里。
-#[global_allocator]
-static DCC_ALLOCATOR: ReportingAllocator = ReportingAllocator;
-
-/// 已经在报一次失败 —— 报的过程本身又失败时必须立刻收手, 否则就是无限递归。
-static REPORTING_OOM: AtomicBool = AtomicBool::new(false);
-
-/// 分配失败出口: 打一条带现场的 `error[E1137]` 后 abort。
-///
-/// 全程**不分配**: 消息在栈上的固定缓冲区里格式化, `work` 从静态登记表 memcpy 出来。
-/// 地址空间已经被榨干的那一刻, 任何一次堆分配都可能再次失败 —— 若走 `format!`/`String`
-/// 就会递归回本函数, 现场又被抹掉。
-fn report_allocation_failure(size: usize) -> ! {
-    if REPORTING_OOM.swap(true, Ordering::SeqCst) {
-        // 二次失败: 少一句好过错一句。
-        std::process::abort();
-    }
-    let mut work_buf = [0u8; WORK_CAP];
-    let n = current_work_bytes(&mut work_buf);
-    let work = std::str::from_utf8(&work_buf[..n]).unwrap_or("<no compiler work recorded>");
-    let mut out = [0u8; 1024];
-    let mut w = StackWriter { buf: &mut out, pos: 0 };
-    let _ = write!(
-        w,
-        "dcc: fatal error[E1137]: compiler ran out of memory allocating {size} bytes while {work}\n\
-         dcc: note: unbounded resource use **inside the compiler**, not a source error; \
-         this class of defect is tracked as debt D321.\n"
-    );
-    // 先取出长度再放开对 `out` 的可变借用：`w` 借用着 `out`，而下面要以不可变方式读它。
-    let len = w.pos;
-    drop(w);
-    let _ = std::io::stderr().write_all(&out[..len]);
-    std::process::abort()
-}
-
-/// 只在栈上写, 装不下就静默截断 (现场半句话也比没现场强)。
-struct StackWriter<'a> {
-    buf: &'a mut [u8],
-    pos: usize,
-}
-
-impl fmt::Write for StackWriter<'_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let room = self.buf.len() - self.pos;
-        let n = s.len().min(room);
-        self.buf[self.pos..self.pos + n].copy_from_slice(&s.as_bytes()[..n]);
-        self.pos += n;
-        Ok(())
     }
 }
 
@@ -1186,75 +948,5 @@ mod tests {
         let b = format!("{}", d);
         // 仅末尾换行差异允许
         assert_eq!(a.trim_end(), b.trim_end());
-    }
-
-    #[test]
-    fn d758_consecutive_identical_error_keeps_sentence_and_drops_caret_block() {
-        // 尺 = gcc 15.3.0 实测 `int k = 2; int arr[k][k];` ⇒ 两句 `1:16 variably modified ‘arr’ at
-        // file scope`（两枚维度各一问）、源码与 caret 段**只贴一份**（`.work_tmp/st_d758/b/c1.sh`）
-        let mut a = sample();
-        a.sev = Severity::Error;
-        let plan = d758_render_plan(&[a.clone(), a.clone()]);
-        assert_eq!(plan.len(), 2, "D758: 连着两枚同位置同句的 Error 不许再丢");
-        assert!(!plan[0].1, "D758: 头一枚要交整段");
-        assert!(plan[1].1, "D758: 连着第二枚只许交头");
-        let full = render(&a, FormatStyle::Github);
-        let head = d758_head_text(&full, true);
-        assert!(
-            full.lines().count() > 2,
-            "D758: 整段本来带源码与 caret（否则这枚断言空转）"
-        );
-        assert_eq!(head.lines().count(), 2, "D758: 只交头那一档 = 句子 + 位置两行");
-        assert!(!head.contains('^'), "D758: 那一档不许重贴 caret");
-        assert!(head.contains("error["), "D758: 那一档不许把句子本身也截掉");
-        let vi = d758_head_text(&render(&a, FormatStyle::Vi), false);
-        assert_eq!(vi.lines().count(), 1, "D758: 单行格式那一档只留一行");
-    }
-
-    #[test]
-    fn d758_non_adjacent_and_different_sentence_errors_stay_intact() {
-        // gcc 的抑制只看「紧挨着的前一枚位置」⇒ 中间隔了别句、或句子不同，都各交一整段
-        let mut a = sample();
-        a.sev = Severity::Error;
-        a.msg = "first sentence".to_string();
-        let mut w = sample();
-        w.sev = Severity::Warning;
-        w.msg = "a warning between".to_string();
-        let mut b = sample();
-        b.sev = Severity::Error;
-        b.msg = "second sentence".to_string();
-        let plan = d758_render_plan(&[a.clone(), w.clone(), a.clone()]);
-        assert_eq!(plan.len(), 3, "D758: 隔了一枚也要照 gcc 交三句");
-        assert!(
-            plan.iter().all(|(_, h)| !h),
-            "D758: 不相邻 ⇒ 一枚都不许只交头"
-        );
-        let plan2 = d758_render_plan(&[a.clone(), b.clone()]);
-        assert_eq!(plan2.len(), 2, "D758: 同位置不同句两枚都要交");
-        assert!(plan2.iter().all(|(_, h)| !h), "D758: 句子不同 ⇒ 各交整段");
-    }
-
-    #[test]
-    fn d758_warning_side_keeps_the_old_dedup_and_the_key_has_one_seat() {
-        // Warning/Note 那一侧维持原样（错误风暴上限那一格靠去重，本站一枚都不许动）
-        let mut w = sample();
-        w.sev = Severity::Warning;
-        w.msg = "dup warning".to_string();
-        let plan = d758_render_plan(&[w.clone(), w.clone()]);
-        assert_eq!(plan.len(), 1, "D758: Warning 的去重一枚都不许多交");
-        let code = include_str!("diagnostics.rs")
-            .split("\n#[cfg(test)]")
-            .next()
-            .unwrap_or("");
-        assert!(!code.is_empty(), "D758: 切片锚点失效 ⇒ 形状本空转");
-        for (pat, why) in [
-            ("fn d758_key(", "那枚位置键只许一处"),
-            ("fn d758_render_plan(", "那一问只许一座"),
-            ("fn d758_head_text(", "截断那一格只许一处"),
-            ("d.print_head_only_with(cfg);", "只交头那一臂一枚读者"),
-            ("fn print_with_kind(", "上色那一格只许一处"),
-        ] {
-            assert_eq!(code.matches(pat).count(), 1, "D758: {why}");
-        }
     }
 }

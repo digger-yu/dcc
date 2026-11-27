@@ -1,4 +1,4 @@
-/* §5.47: 赋值表达式作数组下标时，下标必须是**赋值结果**（C11 6.5.16p3），
+/* 赋值表达式作数组下标时，下标必须是**赋值结果**（C11 6.5.16p3），
  * 不是左值地址。内核形状（sound/core/seq/seq_clientmgr.c）：
  *
  *   clienttab[client->number = c] = client;

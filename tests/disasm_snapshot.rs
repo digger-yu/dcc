@@ -1,9 +1,9 @@
-// tests/disasm_snapshot.rs - x86_64 反汇编文本快照 (P12-F)
+// tests/disasm_snapshot.rs - x86_64 反汇编文本快照
 //
 // 为什么单独成 target (而不是挂在 integration.rs):
 //   本 target 的定位是「独立 oracle」: A/B 批次全部建立在编码器自证闭环上,
 //   一旦调用点传错寄存器号 / 颠倒 src/dst, encode() 会高高兴兴产出「合法但语义错」
-//   的字节 (P11 回归 #6: `mov %ecx,(%rax)` 被错编成 `mov %eax,(%rdx)`)。
+//   的字节 (回归 #6: `mov %ecx,(%rax)` 被错编成 `mov %eax,(%rdx)`)。
 //   只有从字节流反推出反汇编文本、与人工 review 过的快照 diff, 才能发现这类回归。
 //   本 target 与编码器实现零依赖, 只依赖外部 dcc 二进制 + 主机 objdump。
 //
@@ -20,9 +20,6 @@
 //   4. 行尾注释列 `# 2d <store_d+0x2d>` 剥掉 (纯地址, 不可复现)
 //   5. 连续 `nop` (含对齐变体) 折叠成一行 `<nop padding>`
 //   6. 保留指令助记符 / 寄存器名 / 内存操作数语义 (参数错位正是要抓的)
-//   7. `rep movs/stos` 的隐式段寄存器剥掉: 老 binutils 渲染成
-//      `rep movsq %ds:(%rsi),%es:(%rdi)`, binutils 2.46 渲染成 `rep movsq (%rsi),(%rdi)`,
-//      两者是同一字节流, 留着就成了跟 objdump 版本过不去的伪回归
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -38,23 +35,6 @@ fn snapshots_root() -> PathBuf {
 /// 判断 token 是否是「原始字节列」的一段: 1-2 位 hex。
 fn is_hex_byte(tok: &str) -> bool {
     tok.len() <= 2 && tok.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// 老 binutils 把 `rep movs/stos` 的隐式段寄存器打印出来 (`%ds:(%rsi),%es:(%rdi)`),
-/// binutils 2.46 不打印。同一字节流的两种渲染, 两侧都要归一, 否则锁在老 objdump 上的
-/// expected.s 会伪装成 codegen 回归。
-fn strip_rep_segments(line: &str) -> String {
-    if !["rep ", "repe ", "repz ", "repne ", "repnz "]
-        .iter()
-        .any(|p| line.starts_with(p))
-    {
-        return line.to_string();
-    }
-    line.replace("%ds:", "")
-        .replace("%es:", "")
-        .replace("  ", " ")
-        .trim_end()
-        .to_string()
 }
 
 /// 把 objdump -d 的原始输出归一化成快照文本。
@@ -134,8 +114,6 @@ pub(crate) fn normalize_objdump(raw: &str) -> String {
             Some(hash) => instr[..hash].trim_end().to_string(),
             None => instr,
         };
-        // `rep movs/stos` 的隐式段寄存器是 objdump 版本口径, 不是字节差异
-        let instr = strip_rep_segments(&instr);
         // 归一化跳转目标: `jne 67 <u128_eq+0x67>` -> `jne <u128_eq>`
         // 相对偏移在不同编译间会漂移, 函数名才是可比对的锚点。
         let instr = if mn.starts_with('j') || mn == "call" || mn == "ret" {
@@ -240,13 +218,8 @@ fn run_case(name: &str) -> Result<(), String> {
             .map_err(|e| format!("{name}: write expected.s failed: {e}"))?;
         return Ok(());
     }
-    let want_raw = fs::read_to_string(&expected)
+    let want = fs::read_to_string(&expected)
         .map_err(|e| format!("{name}: read expected.s failed: {e}"))?;
-    let want = want_raw
-        .lines()
-        .map(strip_rep_segments)
-        .collect::<Vec<_>>()
-        .join("\n");
     let want = want.trim_end();
     let got = got.trim_end();
 
@@ -318,7 +291,7 @@ fn unified_diff(want: &str, got: &str) -> String {
 ///             (2) 用当前 HEAD 的 dcc 编译, 归一化后写入 expected.s;
 ///             (3) 人工 review 后把名字加进下面列表。
 const CASES: &[&str] = &[
-    // --- P11 已修复回归现场 (7 个) ---
+    // 已修复回归现场 (7 个)
     "movsd_store",
     "bitfield_shl",
     "movd_int_xmm",
@@ -326,7 +299,7 @@ const CASES: &[&str] = &[
     "bitfield_shr",
     "bitfield_inc",
     "uint128_eq",
-    // --- 日常热点 (13 个) ---
+    // 日常热点 (13 个)
     "func_prologue",
     "arithmetic_basic",
     "memory_load",
@@ -340,7 +313,7 @@ const CASES: &[&str] = &[
     "long_double",
     "atomic_basic",
     "func_ptr_call",
-    // --- P12-F 追加: 真实 torture 回归现场 (独立 oracle) ---
+    // 真实 torture 回归现场 (独立 oracle)
     "loop-8",
     "cmpsf-1",
     "bitfld-3",
@@ -351,16 +324,16 @@ const CASES: &[&str] = &[
     "pr28982a",
     "pr28982b",
     "pr70460",
-    // --- P13 阶段3: 条件直生分支的形状锁 ---
+    // 条件直生分支的形状锁
     // 白名单内一条 cmp/test + 一条 jcc；白名单外（浮点/位域/值语境）必须仍是
     // setcc + movzbq + test 材料化。本用例是那条放行判据的唯一产物级证据。
     "direct_cond_branch",
-    // --- 控制/调试寄存器 mov 的 ModRM 口径锁 (0F 20/21/22/23) ---
+    // 控制/调试寄存器 mov 的 ModRM 口径锁 (0F 20/21/22/23)
     // reg 字段 = CRn/DRn, r/m 字段 = GPR。写反时 `mov %cr4,%rax` 变成
     // `mov %cr0,%rsp`, 执行层只在寄存器被硬件约束时才暴露 (内核 PVH 启动即
     // triple fault), 因此必须由反汇编文本层独立盯住。
     "ctrl_regs",
-    // --- 栈保护插桩的两条口径锁 ---
+    // 栈保护插桩的两条口径锁
     // stackprot_strong: `-fstack-protector-strong` 的逐函数判据 (GCC 语义)。
     // 只有数组局部 / 取过局部地址的函数有 canary, 纯标量函数一条都没有 ——
     // 内核 native_write_cr4() 属于后者, 无条件插桩会在 GS 基址尚未建立的

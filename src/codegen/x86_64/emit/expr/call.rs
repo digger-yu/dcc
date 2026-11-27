@@ -19,7 +19,6 @@ impl Codegen {
     /// 一个未定义符号。内核实测 `net/ipv4/tcp_input.c` 的
     /// `INDIRECT_CALL_INET(...)`：8 B union `tcp_seq_and_ts_off` 的三元走聚合
     /// 路径后，臂里的 `__f1(...)` 变成 `undefined reference to '__f1'`
-    /// （报告 §5.56）。
     pub(crate) fn ident_callee_is_variable(&self, name: &str) -> bool {
         self.var_map.contains_key(name)
             || (self.current_func_is_nested && self.upvar_offsets.contains_key(name))
@@ -43,22 +42,6 @@ impl Codegen {
     }
 
     /// gen_expr 中 Expr::Call arm 的搬迁体, 逐字复制, 未改逻辑。
-    /// **D136 单一真源 (callee 的 `Ident` 是链接期函数符号, 还是持有函数地址的
-    /// 变量)**: C/C++ 里 `f(...)` 的 `f` 既可能是函数名, 也可能是局部 / upvar /
-    /// 全局的**函数指针变量** —— 后者必须走间接调用 (先把变量里的地址 load 进
-    /// 寄存器再 `call *reg`), 绝不能把变量名当符号发 `call name`。这条判据是
-    /// 该问题的唯一答案, 任何按「callee 形态」决定调用方式的站点都只准问它:
-    ///  · 本函数的 `direct_name` (直接调用 vs 间接调用);
-    ///  · `aggregate.rs::gen_aggregate_assign_to` 的「源是调用」ABI 快路径 ——
-    ///    历史上该快路径只问「callee 是不是 `Expr::Ident`」, 于是对函数指针
-    ///    变量发出 `call f3`, 链接期 `undefined reference to 'f3'` (实测
-    ///    `struct S3 (*f3)(void) = mk3; x3 = f3();`)。
-    pub(crate) fn is_fn_pointer_var(&self, name: &str) -> bool {
-        self.var_map.contains_key(name)
-            || (self.current_func_is_nested && self.upvar_offsets.contains_key(name))
-            || self.is_global_var(name)
-    }
-
     pub fn gen_expr_call(&mut self, callee: &Expr, args: &[Expr], ty: &Type, dst: u8) {
         // C 标准语义: (*fp)(...) 中 * 为函数指示符转换 (no-op),
         // 剥掉 Deref 壳后按内部表达式求值, 不真实解引用函数指针
@@ -184,7 +167,7 @@ impl Codegen {
             self.emit_sysv_call(None, Some(call_target), args, sret_off);
             self.gen_call_result_move(ty, dst, sret_off);
         }
-        // D10-3（已简化）：`long double` 在 st(0) 返回，而 st(0) 就是本后端
+        // `long double` 在 st(0) 返回，而 st(0) 就是本后端
         // `long double` 的 rvalue 值通道，所以调用后**不需要任何搬送**。
         // 旧实现在此处做 `fstp qword (%rsp)` + `movsd (%rsp),%xmm0`：那是为了满
         // 足“ld 内部值通道是 xmm0-f64”的旧不变量，代价是每次调用返回都把真

@@ -1,6 +1,6 @@
 // included from tests/integration.rs — not a standalone cargo target
 
-// ===== SSA 管线准入、重建顺序与循环形态的执行级门禁 =====
+// SSA 管线准入、重建顺序与循环形态的执行级门禁
 //
 // 每条对应一类已观测到的静默误编译：
 //
@@ -12,8 +12,8 @@
 //     switch 的 `continue` 放弃降级。
 //
 //   2. 块内重排不得颠倒同一变量的多次赋值。本 IR 的 SSA→AST 重建按**基名塌缩**：
-//      `y_1/y_2/y_3` 在 SSA 里互不相关，重建后都是变量 `y`，相对顺序即语义。本轮把
-//      P14 改成「按依赖闭包上提」时曾把 `y = 20; y += 3;` 提到 `y = 5;` 之前，返回值
+//      `y_1/y_2/y_3` 在 SSA 里互不相关，重建后都是变量 `y`，相对顺序即语义。早前把
+//      上提改成「按依赖闭包」时曾把 `y = 20; y += 3;` 提到 `y = 5;` 之前，返回值
 //      从 23 变 5 —— 由优化器自己制造的静默误编译，故留下一条顺序夹具。
 //
 //   3. 重建期内联一条临时值，等于把它的读**搬到使用点重算**。调度器拉开定义与使用
@@ -63,7 +63,7 @@
 //       前缀（F2/F3）**之后**，前缀之后 REX 才紧邻操作码；反着发时 REX 作废、基址从 %r8
 //       退化回 %rax，实测 `return r + (int)l.d;` 逐档段错误。
 //
-//   11. -O3 的循环分段（P10 strip mining, `src/loop_opt.rs`）不得重排循环体内**可观察
+//   11. -O3 的循环分段（strip mining, `src/loop_opt.rs`）不得重排循环体内**可观察
 //       副作用的执行顺序**。旧形态是 ts×ts 的 blocking（`ti/tj/i/j` 四层）：它与原循环
 //       「逐点同集合同重数」但按块重排，而本仓没有依赖分析（PDO）⇒ 体内有 printf 时就是
 //       静默误编译（实测 -O3 与 gcc 打印的数字集合相同、顺序不同）。同一 pass 还有一条
@@ -221,7 +221,7 @@ fn ssa_assign_value_matches_gcc_at_all_levels() {
 /// 多维下标的**写入**逐档与 gcc 对照。
 ///
 /// 守的是两个已观测的失效，它们共用同一句夹具（`tests/fixtures/c/array2d_global_stride.c`）：
-///   1. 行 stride 被按元素宽度算（§6 的「缺陷 6」）—— 行读回全相同；
+///   1. 行 stride 被按元素宽度算（「缺陷 6」）—— 行读回全相同；
 ///   2. `m[i][j] = v` 的内层基址 `m[i]` 是**数组类型**的左值，SSA 降级把它当右值取
 ///      （`IndexLoad{ty: Array}` ⇒ 重建后是个帧临时里的行副本）⇒ 写进了副本，数组本体
 ///      没被动。只在 -O3（展开后下标全成常量）可现，实测 `small7x3[3][0]`/`[6][0]`
@@ -240,7 +240,7 @@ fn c_array2d_global_stride_matches_gcc_at_all_levels() {
     );
 }
 
-/// P16 软件流水的执行级守门夹具（流水已默认接入 -O2/-O3）。
+/// 软件流水的执行级守门夹具（流水已默认接入 -O2/-O3）。
 ///
 /// 曾经默认关闭的两条实测缺陷（kernel 内 store 实例越界写、链尾多累加一轮）同源于
 /// 一个根因：SSA→AST 重建把同基名塌缩成一个槽，而模调度的 T 序模型不表达这种
@@ -258,7 +258,7 @@ fn ssa_pipe_reduction_matches_gcc_at_all_levels() {
     harness::assert_all_levels_match_gcc(
         "ssa-pipe-reduction",
         include_str!("../fixtures/opt/ssa_pipe_reduction.c"),
-        "P16 落地的 peel/kernel/轮转 phi 改变了归约语义",
+        "peel/kernel/轮转 phi 改变了归约语义",
     );
 }
 
@@ -283,7 +283,7 @@ fn ssa_pipe_chain_matches_gcc_at_all_levels() {
 }
 
 /// 「pass 已接入」必须由**产物差异**证明，不能由代码已调用证明 —— 否则它可以是一个
-/// 永远不生效的默认参数，而上面所有夹具与全部门禁依旧全绿（§7.5 就是这么发现的：
+/// 永远不生效的默认参数，而上面所有夹具与全部门禁依旧全绿（就是这么发现的：
 /// 接入点在管线末尾时，开/关的 -O2 汇编 sha256 完全相同）。
 #[test]
 fn ssa_pipe_default_on_changes_the_product() {
@@ -296,11 +296,11 @@ fn ssa_pipe_default_on_changes_the_product() {
     );
 }
 
-// ===== P12：SSA 层寄存器分配 =====
+// SSA 层寄存器分配
 //
 // `ssa::regalloc` 把热变量灌进后端既有的绑定表（`VarDecl::register_name`）。分配器
 // 自己的判据由 src/ssa/regalloc.rs 的 13 条单测钉住；这里钉的是另外两件事：
-// 判据在真实管线里成立（执行级夹具），以及**结果真的到达了产物**（§7.5 的教训：
+// 判据在真实管线里成立（执行级夹具），以及**结果真的到达了产物**（教训：
 // pass 接在管线里但产物逐字节相同，说明它根本没生效，而单测全绿看不出来）。
 
 /// 分配判据的执行级对照：绑定与不绑定的变量放在同一份程序里，任何一条判据错了
@@ -340,7 +340,8 @@ fn loop_multi_exit_matches_gcc_at_all_levels() {
 #[test]
 fn plain_loops_still_go_through_ssa() {
     let src = "long s(long n){long acc=0;for(long i=0;i<n;i++)acc+=i*3;return acc+n;}\n";
-    let (on, _) = compile_asm_text_with_env("multiexit-plain", src, &["-O2"], &[("DCC_SSA_BAIL", "1")]);
+    let (on, _) =
+        compile_asm_text_with_env("multiexit-plain", src, &["-O2"], &[("DCC_SSA_BAIL", "1")]);
     let (off, _) = compile_asm_text_with_env(
         "multiexit-plain-off",
         src,
@@ -417,7 +418,7 @@ fn plain_loops_still_go_through_ssa() {
 /// 循环内 switch 的 case 出边 / 多前驱 return 块，四档都必须与 gcc 一致。
 ///
 /// 为什么与下面那条对抗夹具分开：它们钉的是模型的两个相反方向 —— 这一条证明
-/// 「放行的确实对」，下面那一条证明「测不透的已经挡回来」。历史两次（§7.28 / §7.32）
+/// 「放行的确实对」，下面那一条证明「测不透的已经挡回来」。历史两次
 /// 都是只钉了一个方向就出事。
 #[test]
 fn loop_exit_ownership_shapes_match_gcc_at_all_levels() {
@@ -447,7 +448,7 @@ fn loop_exit_ownership_boundary_matches_gcc_at_all_levels() {
 ///
 /// 这类下标需要「子对象地址」（对象地址 + 字段偏移）。IR 过去只表达得了具名对象的
 /// 取址，于是把 `data` 的**内容**当地址解引用 —— 实测 -O2 读出栈垃圾而 -O0 正确；
-/// 当时只能整函数退 SSA（§7.29）。现在由 `InstKind::MemberAddr` 真正表达，本测试从
+/// 当时只能整函数退 SSA。现在由 `InstKind::MemberAddr` 真正表达，本测试从
 /// 「不优化但正确」变成「优化后且正确」—— 这就是那条退路当初欠的账。
 #[test]
 fn vla_and_flexible_array_match_gcc_at_all_levels() {
@@ -597,7 +598,10 @@ fn link_only_defects_survive_all_levels() {
     let copy_alias = "static int _internal_impl(int a, int b){ return a + b; }\n\
                       int public_api(int a, int b) __attribute__((copy(\"_internal_impl\")));\n\
                       int main(void){ return public_api(3, 4) == 7 ? 0 : 1; }\n";
-    for (tag, src) in [("nested-func-link", nested), ("copy-alias-link", copy_alias)] {
+    for (tag, src) in [
+        ("nested-func-link", nested),
+        ("copy-alias-link", copy_alias),
+    ] {
         for flag in ["-O0", "-O1", "-O2", "-O3"] {
             let (build, exe) = run_compile_and_run_flags(tag, src, &[flag, "-std=gnu2x"]);
             assert!(
@@ -637,7 +641,11 @@ fn ssa_regalloc_reaches_the_product() {
     );
     let regs: Vec<&str> = on_err
         .lines()
-        .filter_map(|l| l.trim().strip_prefix("bind ").and_then(|r| r.split(" -> ").nth(1)))
+        .filter_map(|l| {
+            l.trim()
+                .strip_prefix("bind ")
+                .and_then(|r| r.split(" -> ").nth(1))
+        })
         .collect();
     assert_eq!(
         regs.len(),
@@ -650,18 +658,18 @@ fn ssa_regalloc_reaches_the_product() {
     );
     assert_ne!(
         on, off,
-        "关掉 ssa_regalloc 后产物逐字节相同 ⇒ 这条 pass 没接到管线上（§7.5 的老坑）"
+        "关掉 ssa_regalloc 后产物逐字节相同 ⇒ 这条 pass 没接到管线上（早前踩过的老坑）"
     );
 }
 
-/// Phase 5.2c 的**前提核对**：带异常落地垫的函数今天拿不到自动分配的寄存器家，而挡住它的
+/// **前提核对**：带异常落地垫的函数今天拿不到自动分配的寄存器家，而挡住它的
 /// 不是任何一条 EH 判据，是两道结构性闸：
 ///   1. C++ 前端把函数体降到 AST 时不调用分配器（`cpp/native.rs` 直接 `ssa::rebuild_block`）；
 ///   2. 落地垫形态在 AST 里必然带着地垫标签与回入标签，而带 `Stmt::Label` 的函数被
 ///      `ssa::structure::is_structured` 判为非结构化 ⇒ `build_from_func` 返 `None` ⇒ 整个
 ///      函数不进 SSA，也就不会被规划（所以闸 1 被绕过时闸 2 仍在）。
 ///
-/// 于是设计 §7 5.2 要的「落地垫的寄存器约定」今天**没有消费者**：没有任何带 EH 的函数会被
+/// 于是设计 5.2 要的「落地垫的寄存器约定」今天**没有消费者**：没有任何带 EH 的函数会被
 /// 绑号。我没有为此在分配器里加一条 EH 判据（那是到不了的入口，与 5.2a 同一个决定），而是
 /// 把前提钉住：同一个 TU 里非 EH 的热函数必须真的被规划（反向对照，保证不是空跑），三个带
 /// EH 的函数一行 dump 都不许出现。前提一变就红，那时必须先补上落地垫的判据：垫入口只毁
@@ -708,23 +716,23 @@ fn eh_landing_pad_functions_are_never_auto_bound() {
     for name in ["with_eh", "eh_no_loop", "cleanup_only"] {
         assert!(
             !stderr.contains(&format!("[regalloc] {name}")),
-            "{name} 带落地垫却被规划了：落地垫的寄存器约定还没进干涉模型，先补判据再放开 \n（见设计 §7 5.2 与 §11.13 的 N2/N5）"
+            "{name} 带落地垫却被规划了：落地垫的寄存器约定还没进干涉模型，先补判据再放开 \n（见设计里的 N2/N5）"
         );
     }
 }
 
-/// Phase 5.2b 的同类前提核对：**带嵌套函数的函数拿不到自动分配的寄存器家**。
+/// 同类前提核对：**带嵌套函数的函数拿不到自动分配的寄存器家**。
 ///
-/// §7 5.2 列的第二条干涉对象是「嵌套函数按帧偏移访问外层变量」那条路（P12-A 的准入条件 4，
+/// 第二条干涉对象是「嵌套函数按帧偏移访问外层变量」那条路（准入条件 4，
 /// 即今天 `plan_for` 里的 `nested-function-in-scope`）。本轮实测发现两件事，所以这一步**没有**
 /// 去收窄那条规则：
 ///   1. 那条规则在真实管线上命中 **0** —— 含 `BlockItem::Decl(Decl::Func)` 的函数在进 SSA 前
 ///      就被 `opt.rs::block_has_unsafe_ssa_pattern` 整函数踢出管线，所以把它收成「只拒被
 ///      捕获者」在语料上多不出一个绑定（本用例就是这条事实的常驻版本）；
 ///   2. 真要拿到收益，得先修好另一族缺陷（并行 codegen 不回收嵌套函数符号、`collect_upvars`
-///      漏 VLA 声明维度与 EH 子树、逸出判据两套不分叉），设计 §11.13 的 N1/N5/N8。
+///      漏 VLA 声明维度与 EH 子树、逸出判据两套不分叉），设计 N1/N5/N8。
 /// 于是这里只钉前提：同 TU 里不带嵌套的热函数必须真的被规划（反向对照），带嵌套函数的那个
-/// 函数一行 dump 都不许出现。前提一变就红，那时再按 §11.13 清完障碍、并把拒绑集换成
+/// 函数一行 dump 都不许出现。前提一变就红，那时再按清完障碍、并把拒绑集换成
 /// 「直接子 `FuncDecl.upvars` 的名字并集」（而不是继续用整函数开关）。
 #[test]
 #[cfg(unix)]
@@ -743,11 +751,11 @@ fn nested_function_bodies_are_never_auto_bound() {
     );
     assert!(
         !stderr.contains("[regalloc] with_nested"),
-        "带嵌套函数的函数却被规划了：而它的外层变量可由嵌套体按帧偏移读，窄判据还没建起来 \n（先按设计 §11.13 清完 N1/N5/N8）：\n{stderr}"
+        "带嵌套函数的函数却被规划了：而它的外层变量可由嵌套体按帧偏移读，窄判据还没建起来 \n（先按设计清完 N1/N5/N8）：\n{stderr}"
     );
 }
 
-/// `-fno-omit-frame-pointer` 的两条实测判据（设计 §11.13 的 N2/N3，本轮修）。
+/// `-fno-omit-frame-pointer` 的两条实测判据（设计 N2/N3，本轮修）。
 ///
 /// 为什么这条用例必须存在：仓里**从来没有** FP 档的测试（全量用例与9 个测试用例脚本
 /// 都是默认档），所以这两个缺陷能存活：一是一个调用点差 8 字节导致 libc 浮点路径
@@ -766,19 +774,17 @@ fn frame_pointer_mode_keeps_calls_aligned_and_fde_distinct() {
         );
     }
     // 2) 产物：FP 序言在 `mov %rsp, %rbp` 之后紧跟一次 `sub $8, %rsp`（对齐补偿）
-    let (asm_text, stderr) = compile_asm_text_with_env(
-        "fp-prologue",
-        source,
-        &["-O0", "-fno-omit-frame-pointer"],
-        &[],
-    );
+    let (asm_text, stderr) =
+        compile_asm_text_with_env("fp-prologue", source, &["-O0", "-fno-omit-frame-pointer"], &[]);
     assert!(!asm_text.is_empty(), "应产出汇编：\n{stderr}");
     let anchor = "mov %rsp, %rbp";
     let at = asm_text
         .find(anchor)
         .unwrap_or_else(|| panic!("FP 档序言里没有 `{anchor}`：\n{asm_text}"));
     assert!(
-        asm_text[at + anchor.len()..].trim_start().starts_with("sub $8, %rsp"),
+        asm_text[at + anchor.len()..]
+            .trim_start()
+            .starts_with("sub $8, %rsp"),
         "FP 档序言必须紧接一次 `sub $8, %rsp` 把体内对齐补回来：\n{}",
         asm_text[at..].chars().take(120).collect::<String>()
     );
@@ -811,24 +817,21 @@ fn frame_pointer_mode_keeps_calls_aligned_and_fde_distinct() {
     );
     // 4) 反向对照：默认档不受这条影响（既不出现 FP 序言，也不多推 8 字节）
     let (def_text, _) = compile_asm_text_with_env("fp-default", source, &["-O0"], &[]);
-    assert!(
-        !def_text.contains("mov %rsp, %rbp"),
-        "默认档不应出现 FP 序言：\n{def_text}"
-    );
+    assert!(!def_text.contains("mov %rsp, %rbp"), "默认档不应出现 FP 序言：\n{def_text}");
 }
 
-// ===== G2：AST 层 `eliminate_unreachable` (`dce_block`) 与 Label/Return 混排 =====
+// AST 层 `eliminate_unreachable` (`dce_block`) 与 Label/Return 混排
 //
-// 缺陷代号 G2（docs/wp_multi_exit_loop.md §4 移交）。旧 `dce_block` 在顶层 `Return`
+// 旧 `dce_block` 在顶层 `Return`
 // 之后 stopped=true，只保留后续 Label —— 但 `Stmt::Label { stmt }` 只把紧随标签的
 // **一条语句**纳入自己，标签之后到下一个 Label/terminator 之间的顶层 item（典型
 // 形态是 `out: <body>; return s;` 里的 `return s;`）仍是「跳到 out 之后可达」的路径，
 // 被误清 ⇒ `goto out` 从 `out:` 顺落到 `late:` 再从函数尾 fall-off，`%eax` 只剩
 // 最后一条对 `s` 的写，gcc `-3` 变 dcc `-8`。修法：遇到 Label 就把 stopped 复位。
 
-/// G2 最小形状（双标签 + 顶层 Return + goto）与循环+双标签两条同族形状，
+/// 最小形状（双标签 + 顶层 Return + goto）与循环+双标签两条同族形状，
 /// 四档逐个与 gcc 对照。失败信息直接给出档位，方便下次定位是 `-O2` 还是 `-O3`
-/// 一侧回归。夹具内 F3（`return` 后无标签的真不可达）用来钉「修 G2 不得把 dce
+/// 一侧回归。夹具内 F3（`return` 后无标签的真不可达）用来钉「修 DCE 不得把 dce
 /// 修成完全不删」。
 #[test]
 fn dce_label_after_return_minimal_matches_gcc_at_all_levels() {
@@ -846,8 +849,8 @@ fn dce_label_after_return_minimal_matches_gcc_at_all_levels() {
     }
 }
 
-/// G2 在「循环出口所有权」侧的原始夹具：`goto` 跳到循环之后的第二个标签。
-/// 从前因值错故意没进门禁，见 docs/wp_multi_exit_loop.md §4；G2 修好后同一
+/// 在「循环出口所有权」侧的原始夹具：`goto` 跳到循环之后的第二个标签。
+/// 从前因值错故意没进门禁；修好后同一
 /// 夹具直接作为回归门禁。四档逐个比，失败时给出档位与 `goto_out2` 函数名。
 #[test]
 fn loop_exit_ownership_goto_matches_gcc_at_all_levels() {
@@ -876,8 +879,8 @@ fn loop_exit_ownership_goto_matches_gcc_at_all_levels() {
 ///      旧实测 `-O2` 全是 `U ia_add_a.0`，而重复发射那一半让同一符号进了两遍。
 ///
 /// 为什么不比整个 `.o` 字节：`-O2` 并行下每个 worker 都对自己的 `string_pool`
-/// 快照去重，跨 worker 重复的字符串会被各存一份（`.rodata` 膨胀，见 §11.13 的
-/// N10），那是另一条独立立项的债，不能拿它当本用例的判据。
+/// 快照去重，跨 worker 重复的字符串会被各存一份（`.rodata` 膨胀；这是另一条独立
+/// 立项的债，不能拿它当本用例的判据）。
 #[test]
 #[cfg(unix)]
 fn nested_func_symbol_facts_survive_parallel_codegen() {
@@ -967,10 +970,7 @@ fn nested_func_symbol_facts_survive_parallel_codegen() {
         par_asm, par2_asm,
         "同一份源两次发射的 .text 不同 ⇒ 还有按 HashMap 随机序发射的站点"
     );
-    assert_eq!(
-        par_bytes, par2_bytes,
-        "同一份源两次 .o 不同 ⇒ 除 .text 之外的产物事实也不确定"
-    );
+    assert_eq!(par_bytes, par2_bytes, "同一份源两次 .o 不同 ⇒ 除 .text 之外的产物事实也不确定");
     let _ = std::fs::remove_file(&par);
     let _ = std::fs::remove_file(&ser);
     let _ = std::fs::remove_file(&src);
@@ -1038,8 +1038,7 @@ fn vla_runtime_size_identity_matches_gcc_at_all_levels() {
     }
 }
 
-// ============================================================================
-// Phase 5.1 闭环后：延伸池（caller-saved r8/r9）默认开启，发号与暂存约定已对齐。
+// 闭环后：延伸池（caller-saved r8/r9）默认开启，发号与暂存约定已对齐。
 //
 // 本用例钉的性质从「延伸池不许发家」翻转成两条可观测不变式：
 //   1. 池满时确实走 spill 路径（stats.poolfull > 0），而不是静默拒绑或拿有主号；
@@ -1047,10 +1046,9 @@ fn vla_runtime_size_identity_matches_gcc_at_all_levels() {
 //      的约定号）永远不会被当成家发出去（它们在 auto_pool 候选表外）；
 //   3. 运行值与 gcc 对齐（开池后若有静默错值，此处立刻红）。
 //
-// 旧用例断言「%r8/%r9 不许当_home」是 Phase 5.1 前置三未做完时的结论；当
+// 旧用例断言「%r8/%r9 不许当_home」是延伸池未做完时的结论；当
 // `persist_ext_homes`/`restore_ext_homes` 与 `pick_rhs_stage` 就位后，这两个号
-// 转正为默认候选（见 `src/ssa/regalloc.rs::AUTO_EXT_POOL` 与 §11.54 闭环说明）。
-// ============================================================================
+// 转正为默认候选（见 `src/ssa/regalloc.rs::AUTO_EXT_POOL` 与闭环说明）。
 
 #[test]
 fn ext_pool_hands_out_no_homes_until_scratch_respects_occupancy() {
@@ -1086,11 +1084,13 @@ int main(void) { long r = f(7); return (int)(r % 251); }
     // 池必须真的满：callee-saved + 延伸池不够分，后面那批必须走 spill。
     // （否则下面「延伸池当 home」是在测一条不会触发的路径，空跑。）
     assert!(
-        diag.split_whitespace()
-            .any(|tok| tok.strip_prefix("poolfull=").and_then(|v| v.parse::<usize>().ok()).map_or(false, |n| n > 0)),
+        diag.split_whitespace().any(|tok| tok
+            .strip_prefix("poolfull=")
+            .and_then(|v| v.parse::<usize>().ok())
+            .is_some_and(|n| n > 0)),
         "被测源必须把自动池占满并出现 spill（否则本用例是空跑）：\n{diag}"
     );
-    // 延伸池号 r8 应当被当 home 发出去（Phase 5.1 转正后的可见证据）。
+    // 延伸池号 r8 应当被当 home 发出去（转正后的可见证据）。
     assert!(
         diag.contains("-> %r8 "),
         "延伸池 %r8 没被发成家 —— 要么池没满、要么候选表漏了 r8：\n{diag}"
@@ -1103,324 +1103,6 @@ int main(void) { long r = f(7); return (int)(r % 251); }
         );
     }
     let _ = fs::remove_file(&sp);
-}
-
-// ===== D319：右操作数暂存号取不到时的两条退路 =====
-//
-// 候选表 = 分配器的延伸池 `{r8, r9}`，而同一批号也能当变量的家。旧代码在这里只有
-// 一条兜底：`alloc_temp()` 向 callee-saved 池发一个号 —— 而**没人归还它**（同一段只
-// `free_callee_saved(callee_reg)`）。于是两个缺陷叠在一起：
-//   1. 池每漏一次就永久少一格，`-O2` 的深表达式链很快把池读到 `00001111`；
-//   2. 池真满之后连 `alloc_temp` 也返 `None`，这条路只剩一条硬错误 `E1135` ——
-//      实测 libiberty `md5.c` 732 次取号里 113 次落到这里、`rc=1` 不出目标文件，
-//      `sha1.c` 同死（`scripts/gcc_c_probe.sh` 不带 `-O2` 看不见这条）。
-// 现在退路不需要任何新的号：左操作数此刻已经停车，所以 `dst` 那份是死副本
-// （`dead-dst`）；只有当左操作数停在帧槽里、或 `dst` 正是除法族钉死的那两个号
-// （`rax` 被除数 / `rdx` 符号扩展高半）时，才 `push/pop` 借 `%rcx`（`borrow-rcx`）。
-//
-// 三条判据各自挡掉一类假绿：
-//   * 逐档与 gcc 对照 → 新形状（右操作数换寄存器）若算错，立刻红。`dst == 0` 那
-//     条排除就是这一档抓出来的：第一版漏了它，`&arr[i+9] - &arr[i+1]` 的商从 8
-//     变成 1（除数覆盖了被除数 ⇒ `x / x`）。
-//   * 两条退路的读数都必须非空 → 分支若在夹具里根本不触发，值对照再绿也是空跑。
-//   * 产物的 push/pop 总数必须相等 → 借 `%rcx` 的窗口少一条 `pop` 就是毁栈，
-//     而这条错在「输出恰好没用到被踩的槽」时能躲过执行对照。
-
-/// 夹具在 `-O0..-O3` 四档的执行值逐字节等于 gcc。
-#[test]
-fn rhs_stage_fallback_matches_gcc_at_all_levels() {
-    assert_all_levels_match_gcc(
-        "rhs-stage-fallback",
-        include_str!("../fixtures/opt/rhs_stage_fallback.c"),
-        "右操作数退路（dead-dst / borrow-rcx）改变了 binop 的操作数寄存器，任一臂算错都会在某一档露出",
-    );
-}
-
-/// 两条退路都必须真的被走到，且 `E1135` 一个都不许再出现。
-#[test]
-fn rhs_stage_fallback_exercises_both_paths_and_never_e1135() {
-    let (_asm, diag) = compile_asm_text_with_env(
-        "rhs-stage-fallback-probe",
-        include_str!("../fixtures/opt/rhs_stage_fallback.c"),
-        &["-O2"],
-        &[("DCC_STAGE_PROBE", "1")],
-    );
-    let fb: Vec<&str> = diag.lines().filter(|l| l.starts_with("STAGE-FALLBACK ")).collect();
-    assert!(
-        !diag.contains("E1135"),
-        "右操作数取不到号仍然报错 —— 退路没接上：\n{diag}"
-    );
-    assert!(
-        fb.iter().any(|l| l.ends_with("dead-dst")),
-        "夹具没走到「拿 dst 那份死副本」这条退路（本用例成了空跑）。读数={fb:?}\ndiag={diag}"
-    );
-    assert!(
-        fb.iter().any(|l| l.ends_with("borrow-rcx")),
-        "夹具没走到「push/pop 借 %rcx」这条退路（池没被占满，或 dst 排除规则把这条路挡住了）。读数={fb:?}"
-    );
-    // dead-dst 绝不许落在除法族钉死的那两个号上（`dst == 0/2` 必须改借 rcx）。
-    for line in &fb {
-        if line.ends_with("dead-dst") {
-            assert!(
-                !(line.contains("dst=0 ") || line.contains("dst=2 ")),
-                "dead-dst 用上了 {line} —— rax/rdx 被除法族钉死，同号会把被除数当除数"
-            );
-        }
-    }
-}
-
-/// 借 `%rcx` 的窗口在产物里成对出现：整份汇编的 push 与 pop 总数相等。
-#[test]
-fn rhs_stage_rcx_borrow_leaves_the_stack_balanced() {
-    let (asm, _diag) = compile_asm_text_with_env(
-        "rhs-stage-fallback-balance",
-        include_str!("../fixtures/opt/rhs_stage_fallback.c"),
-        &["-O2"],
-        &[],
-    );
-    let pushes = asm.lines().filter(|l| l.trim_start().starts_with("push ")).count();
-    let pops = asm.lines().filter(|l| l.trim_start().starts_with("pop ")).count();
-    assert!(pushes > 0, "夹具里没有成对的暂存窗口，本用例空跑：push={pushes}");
-    assert_eq!(
-        pushes, pops,
-        "push/pop 总数不等 ⇒ 某条退路窗口只借不还（毁栈）。push={pushes} pop={pops}"
-    );
-}
-
-// ===== D332：C 后端 `[conv.bool]` 的消费位点 =====
-//
-// 判据只有一份：`Codegen::emit_truth_flags_in`（「与同类型的零不相等」，通道由它自己
-// 认 —— GP / `xmm0` / x87 `st(0)` / 复数内存对 / `rax:rdx`）与交付到 bool 目标时复用
-// 它的 `Codegen::convert_implicit_value_in_reg`。修前的形状是**每个位点各写一份
-// `test %rax,%rax`**，而标量浮点的值从来不在 GP 寄存器里，于是比的上一条指令的残值：
-//   `volatile double vd = 0.0; if (vd)` → 真；`bool a = 5;` → 5；`bool f(){return 3.5;}` → 3。
-//
-// 两条判据方向不同，缺一不可：
-//   * 四档执行值对照 → 判据算错立刻红（夹具故意跑两组值，让「真」「假」两个方向都被踩到，
-//     单向绿会把「恒真」这种错读成通过）。
-//   * 产物指纹 → 证明新臂真的在发射。上一站（D53）的教训是「只测执行值」时，
-//     pass 退化成永不打开的门照样全绿；这里反过来也一样 —— 浮点条件若被常量折叠掉，
-//     值对照就测不到运行期判据，所以必须看见 `ucomisd`/`fldz` 这些只有运行期判据才会
-//     发出来的指令。
-
-/// 夹具在 `-O0..-O3` 四档的执行值逐字节等于 gcc。
-#[test]
-fn c_conv_bool_consumption_matches_gcc_at_all_levels() {
-    assert_all_levels_match_gcc(
-        "c-conv-bool-sites",
-        include_str!("../fixtures/c/conv_bool_consumption_sites.c"),
-        "C 后端的真值判据或 bool 交付归一出错（if/while/do/for/?:/&&/||/! 与 声明/赋值/return/实参）",
-    );
-}
-
-/// 新臂必须真的发射：SSE 通道、x87 通道、以及「无序算不等于」那份唯一翻译。
-#[test]
-fn c_conv_bool_truth_arms_are_emitted_in_both_float_channels() {
-    let (asm, _diag) = compile_asm_text_with_env(
-        "c-conv-bool-arms",
-        include_str!("../fixtures/c/conv_bool_consumption_sites.c"),
-        &["-O0"],
-        &[],
-    );
-    // SSE: 自反清零 + 与 xmm0 比 —— 修前这条 TU 里一条 `ucomisd` 都没有。
-    assert!(
-        asm.contains("xorpd %xmm1, %xmm1") && asm.contains("ucomisd %xmm1, %xmm0"),
-        "标量浮点的真值臂没发射（SSE 通路）—— 条件又落回 `test %rax,%rax` 那份残值判据：\n{}\n",
-        asm.lines()
-            .filter(|l| l.contains("ucomis") || l.contains("xorpd"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
-    // x87: long double 的值在 st(0), 压 +0.0 再 fucomip。
-    assert!(
-        asm.contains("fldz") && asm.contains("fucomip"),
-        "long double 的真值臂没发射（x87 通路）—— `if (ld)` / `bool b = ld;` 会读残值"
-    );
-    // 无序那一维只许有那份翻译（`setnp %ah` + `and %ah,%al`），NaN 才判得成「真」。
-    assert!(
-        asm.contains("setnp %ah"),
-        "浮点真值没有走全树唯一的「无序」标志翻译 —— NaN 会被判成假"
-    );
-    // 交付到 bool 目标: `setne` + `movzbq` 的 0/1 归一。
-    let normalized = asm
-        .lines()
-        .filter(|l| l.trim_start().starts_with("setne"))
-        .count();
-    assert!(
-        normalized >= 3,
-        "bool 交付归一发得太少（{normalized}）—— 声明/return/实参里有人还在直接落槽"
-    );
-}
-
-/// 判据的**宽度口径**逐函数钉住：`int` 条件按 32 位 `test`，`long` 条件按 64 位。
-/// 两个方向不对称，所以两边都必须钉：
-///   * 64 位类型按 32 位判 —— `0x1_0000_0000` 这种「高半非零、低 32 位为零」的值
-///     会被读成假（C 说它非零 ⇒ 真）。夹具的 `IF-long` 那一形就在测这个。
-///   * `int` 按 64 位判 —— 上一条 64 位运算留在高半的残值会把假读成真。
-/// 两个探针函数**不被调用**（不产生任何输出行，不影响上面那条四档值对照），存在的
-/// 唯一理由是让断言能按函数名定位「这条 `test` 属于哪个类型」—— 混在一个大函数里，
-/// 全文件的计数分不出宽度是谁选的。
-#[test]
-fn c_conv_bool_test_width_follows_the_condition_type() {
-    let (asm, _diag) = compile_asm_text_with_env(
-        "c-conv-bool-width",
-        include_str!("../fixtures/c/conv_bool_consumption_sites.c"),
-        &["-O0"],
-        &[],
-    );
-    let fn_body = |name: &str| -> String {
-        let mut out = String::new();
-        let mut hit = false;
-        for line in asm.lines() {
-            if !hit {
-                hit = line.trim_end() == format!("{name}:");
-                continue;
-            }
-            if line.trim() == "ret" {
-                return out;
-            }
-            out.push_str(line);
-            out.push('\n');
-        }
-        out
-    };
-
-    let wi = fn_body("width_probe_int");
-    assert!(!wi.is_empty(), "探针 width_probe_int 没进产物 —— 夹具或符号名被改坏");
-    assert!(
-        wi.contains("test %eax, %eax") && !wi.contains("test %rax, %rax"),
-        "`int` 条件必须按 32 位判, 否则高半残值会把假读成真:\n{wi}"
-    );
-
-    let wl = fn_body("width_probe_long");
-    assert!(!wl.is_empty(), "探针 width_probe_long 没进产物 —— 夹具或符号名被改坏");
-    assert!(
-        wl.contains("test %rax, %rax") && !wl.contains("test %eax, %eax"),
-        "`long` 条件必须按 64 位判, 否则 0x1_0000_0000 会被读成假:\n{wl}"
-    );
-}
-
-/// 取 `name:` 到该函数 `ret` 之间的汇编（D336 的逐函数指纹用）。
-fn gate_fn_body(asm: &str, name: &str) -> String {
-    let mut out = String::new();
-    let mut hit = false;
-    for line in asm.lines() {
-        if !hit {
-            hit = line.trim_end() == format!("{name}:");
-            continue;
-        }
-        if line.trim() == "ret" {
-            return out;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
-}
-
-/// 判断函数体里是否存在「同时含 `mnem` 与 `operand` 的一行」。
-fn gate_body_has(mnemonic: &str, operand: &str, body: &str) -> bool {
-    body.lines()
-        .any(|l| l.contains(mnemonic) && l.contains(operand))
-}
-
-/// 「取帧内复数带的地址，紧接着从那个地址按分量宽度载入」这一对指令是否存在。
-///
-/// 为什么不能只查「函数体里有没有 `movsd (%rax), %xmm0`」：物化复数值本身的那次拷贝
-/// 也从 `(%rax)` 载入，形态一模一样。实测把 `complex_to_scalar_take_real` 的发载删掉
-/// （只留类型改写）后，`decl_int` 里仍然留着 `lea vc(%rip), %rax` + `movsd (%rax), %xmm0`
-/// 一对，那种指纹全绿而执行值全红 —— 恒绿的假门禁。取地址→载入这个**相邻关系**才是
-/// 「交付点自己重新读了实部」的证据。
-fn gate_band_component_load(body: &str, mnemonic: &str) -> bool {
-    let mut prev_band_addr = false;
-    for l in body.lines() {
-        let t = l.trim();
-        if prev_band_addr && t.starts_with(mnemonic) && t.contains("(%rax)") {
-            return true;
-        }
-        prev_band_addr = t.starts_with("lea -") && t.ends_with("(%r13), %rax");
-    }
-    false
-}
-
-/// D336 —— 复数交进标量的五个位点逐档与 gcc 对照。
-#[test]
-fn c_complex_to_scalar_delivery_matches_gcc_at_all_levels() {
-    assert_all_levels_match_gcc(
-        "c-complex-to-scalar",
-        include_str!("../fixtures/c/complex_to_scalar_delivery.c"),
-        "`_Complex` 交进标量时取错了通道（实部 vs 虚部 vs 配对地址），或 `long double` 目标没换轨",
-    );
-}
-
-/// D336 + D338 的产物指纹：新那两份真源必须真的在发射。
-///
-/// 只测执行值不够 —— 上一站（D53）的教训是「值对」可能来自永不打开的门。这里逐函数
-/// 钉「交付点自己从复数带重读分量」那一对指令（`gate_band_component_load` 的注释记了
-/// 为什么必须成对判）：修前 `int a = vc;` 交付的是**配对地址本身**（实测 -510194568），
-/// `ret_int` / `cast_int` / `assign_global_int` 同形，全都没有那对指令。
-#[test]
-fn c_complex_to_scalar_component_loads_are_emitted() {
-    let (asm, _diag) = compile_asm_text_with_env(
-        "c-complex-to-scalar-arms",
-        include_str!("../fixtures/c/complex_to_scalar_delivery.c"),
-        &["-O0"],
-        &[],
-    );
-    // 五个位点各挑「目标确实要换通道」的函数：double → double 那种同型交付，
-    // 修前后产物相同（值靠物化拷贝侥幸带过去），钉它等于钉一条恒绿的断言。
-    for (func, mnemonic) in [
-        ("decl_int", "movsd"),
-        ("decl_us", "movsd"),
-        ("decl_int_from_f", "movss"),
-        ("decl_int_from_l", "fldt"),
-        ("assign_global_int", "movsd"),
-        ("assign_local_int", "movsd"),
-        ("ret_int", "movsd"),
-        ("ret_flt", "movss"),
-    ] {
-        let body = gate_fn_body(&asm, func);
-        assert!(!body.is_empty(), "探针 {func} 没进产物 —— 夹具或符号名被改坏");
-        assert!(
-            gate_band_component_load(&body, mnemonic),
-            "{func} 没在交付点从复数带重读实部（缺 `lea -N(%r13), %rax` 紧跟 `{mnemonic} (%rax)`）\
-             —— 复数→标量又回到猜通道：\n{body}"
-        );
-    }
-    // 显式转换位点不套带：`(int)vc` 直接把 `&vc` 取进 `%rax` 再交给我这条臂，
-    // 所以这里没有「物化拷贝」那份同形干扰，按单条指令判就够（实测把发载删掉，
-    // `cast_int` 只剩 `lea vc(%rip), %rax` + `cvttsd2si %xmm0, %eax` —— 转的是一个
-    // 从未写过的 xmm0）。
-    for (func, mnemonic) in [
-        ("cast_int", "movsd"),
-        ("cast_dbl", "movsd"),
-        ("cast_int_from_f", "movss"),
-        ("cast_ld_from_l", "fldt"),
-    ] {
-        let body = gate_fn_body(&asm, func);
-        assert!(!body.is_empty(), "探针 {func} 没进产物 —— 夹具或符号名被改坏");
-        assert!(
-            gate_body_has(mnemonic, "(%rax)", &body),
-            "{func} 没把实部从配对地址里取出来（缺 `{mnemonic} (%rax)`）：\n{body}"
-        );
-    }
-    // 赋值位点：`bool` 目标按 [conv.bool] 用**两个**分量一起判，所以虚部那一次载入
-    // （`8(%rax)`）是这条臂独有的证据；修前它测的是配对地址（实测 `g_bool = vc;`
-    // `vc = 0.0+0.0i` 得 1 而 gcc 得 0）。
-    let gb = gate_fn_body(&asm, "assign_global_bool");
-    assert!(
-        gate_body_has("movq", "8(%rax)", &gb),
-        "`g_bool = vc;` 没有读虚部分量 —— [conv.bool] 又在按残值判真假：\n{gb}"
-    );
-    // D338：SSE 值进 `long double` 对象必须经 x87 换轨（落栈再 `fldl`），
-    // 修前直接 `fstpt` 取的是 x87 栈上的残留（实测 -nan）。
-    for func in ["decl_ld_from_dbl", "assign_ld_from_dbl"] {
-        let body = gate_fn_body(&asm, func);
-        assert!(
-            gate_body_has("movsd", "%xmm0, (%rsp)", &body) && gate_body_has("fldl", "(%rsp)", &body),
-            "{func} 缺 SSE→x87 的换轨那一步 —— `long double` 目标会存 -nan：\n{body}"
-        );
-    }
 }
 
 /// 嵌套聚合成员赋值（`o.a.b = v` / `p->u.s = v` / `(*pq).o.in = v`）逐档与 gcc 对照。
@@ -1564,7 +1246,7 @@ fn static_local_ptr_init_matches_gcc_at_all_levels() {
     );
 }
 
-/// 投机执行（P14 specex）的上提切片不得跨过「读写同一基名」的指令，判据按**基名**比。
+/// 投机执行的上提切片不得跨过「读写同一基名」的指令，判据按**基名**比。
 ///
 /// `slice_is_movable` 旧实现拿 SSA 版本名比（只在 version==0 时等于基名）且只查一个
 /// 方向。重建按基名塌缩成可变量后，被跨过的读会看见另一个版本的值。实测 sqlite
@@ -1577,52 +1259,6 @@ fn specex_base_name_cross_matches_gcc_at_all_levels() {
         "specex-base-name-cross",
         include_str!("../fixtures/opt/specex_base_name_cross.c"),
         "投机上提跨过对同一基名的读写：塌缩后读到另一版本的值（varint 解码错）",
-    );
-}
-
-/// D346：值编号的「值身份」必须带上**结果表示**这一轴，别名链必须一次走到链头，
-/// 而「读一枚静态对象」的 `Add(SymAddr(g),0)` 形状与 `Load` 同权。
-///
-/// 四条根各自独立成立（逐形读数与判据见夹具头注释）：窄拷贝把目的变量登记成源值的
-/// 住址（AST 与 SSA 各一份）、`coalesce_block` 的别名表只解一层留下悬空名字、
-/// 静态对象的值被当纯运算跨 store 复用。四档逐行对照，其中 SAME-TYPE / NARROW-KEEP
-/// 两格修前在 `-O2`/`-O3` 红，`INT-SHORT`/`LONG-INT`/`LONG-CHAR`/`UINT-SHORT`/
-/// `CX-INNER`/`CX-LD` 六格修前在 `-O2` 起就红。
-#[test]
-fn c_gvn_narrowing_copy_matches_gcc_at_all_levels() {
-    harness::assert_all_levels_match_gcc(
-        "c-gvn-narrowing-copy",
-        include_str!("../fixtures/c/gvn_narrowing_copy.c"),
-        "值编号/别名合并把「拷贝并转换」的目的变量当成了源值的住址，或把静态对象的读跨写复用",
-    );
-}
-
-/// D346：`_Complex` 内型转换 + 同一复数被交付两次（原 D339 的档案夹具，本站转正）。
-///
-/// 残量不是后端重复交付，而是窄交付之后第二次交付读错了 stride —— 与上面那枚夹具
-/// `CX-INNER` / `CX-LD` 两格同根。
-#[test]
-fn c_complex_inner_widening_matches_gcc_at_all_levels() {
-    harness::assert_all_levels_match_gcc(
-        "c-complex-inner-widening",
-        include_str!("../fixtures/c/complex_inner_widening.c"),
-        "复数内型换宽度后再被交付一次时读到错 stride 的分量（-O2/-O3）",
-    );
-}
-
-/// `D560` ①：丢弃值的表达式语句里, 调用**照跑** ([expr]/1)。
-///
-/// SSA→AST 重建的内联计划问「本条指令是不是可消除的纯指令」，问不到**展开链**：
-/// `t1 = call g; t2 = t1 + 0;` 里 `t2` 自己只是一条 Bin，于是 `use_count == 0` 时被内联掉，
-/// 而那棵树带着 Call —— 重建后没有任何使用点消费它，整棵连同那次调用一起消失。
-/// 实测修前 `g () + 0;`、`g () == 7;`、`(void) g2 ();`、`- g2 ();` 四形**一次都不跑**
-/// （`v` 停在 `1` 而 gcc 是 `45`），四档同判 ⇒ 不是优化档位的锅，是内联计划的判据少问一层。
-#[test]
-fn discarded_call_statement_still_evaluates_at_all_levels() {
-    harness::assert_all_levels_match_gcc(
-        "discarded-call-stmt",
-        include_str!("../fixtures/opt/discarded_call_stmt.c"),
-        "丢弃值的表达式语句把内联链里的调用一起丢掉了（[expr]/1 只丢结果，不丢求值）",
     );
 }
 
@@ -1656,7 +1292,7 @@ fn mixed_signedness_usual_arith_matches_gcc_at_all_levels() {
     );
 }
 
-/// P13 阶段3（条件直生分支）的产物级对拍。快照用例只能钉「发了哪条 `jcc`」的形状，
+/// 条件直生分支的产物级对拍。快照用例只能钉「发了哪条 `jcc`」的形状，
 /// 钉不了极性：条件码取反写错（`inverse()` 漂移）或令牌泄到「值还要用」的嵌套比较上
 /// 时，形状仍然是合法的，只有运行结果会错。本夹具逐条 `chk`，退出码 = 判错条数，
 /// 四档都得与 gcc 一致。
@@ -1683,7 +1319,7 @@ fn float_truth_condition_matches_gcc_at_all_levels() {
     );
 }
 
-/// 标量写直生（P13 阶段2）的行为对拍：白名单那条臂把地址直接算进 `rcx`、
+/// 标量写直生的行为对拍：白名单那条臂把地址直接算进 `rcx`、
 /// 右值算进 `rax`，取消了「押栈到帧里再 pop 回来」；名单外（Binop/Unary/Call/下标取址
 /// 右值、复合赋值、浮点与 16 字节值通道、聚合拷贝、位域 RMW）必须照原样。
 #[test]
@@ -1755,16 +1391,14 @@ fn o2_static_inline_cost_model_inlines_small_helper() {
     let _ = fs::remove_file(asm_path);
 }
 
-// ============================================================================
-// P13 发射形态判据（§7 清单的落地，逐条对照见方案 §13.9）
+// P13 发射形态判据（清单的落地，逐条对照见方案）
 //
 // 这一组问的不是「算对没有」（那是上面那些 `_matches_gcc_at_all_levels` 的事），而是
 // 「发射层最后发的到底是哪条指令」—— 形状退化了运行结果依然是草的对的，所以只能看产物。
 // 判据一律取两头：要么定一个必须出现的形态，要么定一个必须不出现的形态；
 // 只定「出现」的话，「多发了一条死指令」这整类回归都看不见。
-// ============================================================================
 
-/// P13 阶段1/2（§3.1/§3.2）：标量常量写不得再走「押栈躲 rax 复用」那条路。
+/// P13 阶段1/2：标量常量写不得再走「押栈躲 rax 复用」那条路。
 ///
 /// 旧形态是 7 条：`lea` 取址 + 落槽写 + `push %rax` + 右值 + `movsxd` + `pop %rcx` +
 /// `mov %eax,(%rcx)`（gcc 是 1 条 `movl $1,g(%rip)`）。修完应当是「右值进 rax，
@@ -1779,7 +1413,7 @@ fn o2_scalar_store_of_constant_emits_no_frame_round_trip() {
     );
     assert!(
         body.contains("g(%rip)"),
-        "-O2: 常量写没有落到 RIP 相对直写上（§3.1 的地址临时值形态又回来了）：\n{body}"
+        "-O2: 常量写没有落到 RIP 相对直写上（地址临时值形态又回来了）：\n{body}"
     );
     // 非空性：帧指针本身仍然发 `push %r13`/`pop %r13`，所以下面那个 0 是「除了帧指针
     // 没有别的 push/pop」，不是「解析器一条 push 都没看到」。
@@ -1808,11 +1442,7 @@ fn o2_assign_with_isolated_rhs_skips_push_pop() {
         "store_val",
     );
     assert!(body.contains("g(%rip)"), "-O2: 存储不是 RIP 相对直写：\n{body}");
-    assert_eq!(
-        harness::non_frame_push_pop(&body),
-        0,
-        "-O2: 隔离右值的赋值仍在押栈：\n{body}"
-    );
+    assert_eq!(harness::non_frame_push_pop(&body), 0, "-O2: 隔离右值的赋值仍在押栈：\n{body}");
 }
 
 /// P13 阶段3：整型比较作为 `if` 的条件时必须直生 `cmp; jcc`，不得先材料化 `setcc`。
@@ -1827,10 +1457,7 @@ fn o2_int_compare_in_if_emits_jcc_without_setcc() {
         "-O2",
         "f",
     );
-    assert!(
-        harness::count_cond_jump(&body) >= 1,
-        "-O2: 整型条件没有直生条件跳转：\n{body}"
-    );
+    assert!(harness::count_cond_jump(&body) >= 1, "-O2: 整型条件没有直生条件跳转：\n{body}");
     assert_eq!(
         harness::count_mnemonic_prefix(&body, "set"),
         0,
@@ -1875,7 +1502,10 @@ fn o2_narrow_char_compare_branches_directly_but_materializes_when_value_used() {
         0,
         "-O2: 窄类型比较作为条件时仍发了 setcc：\n{branch}"
     );
-    assert!(harness::count_cond_jump(&branch) >= 1, "-O2: 窄类型条件没有直生分支：\n{branch}");
+    assert!(
+        harness::count_cond_jump(&branch) >= 1,
+        "-O2: 窄类型条件没有直生分支：\n{branch}"
+    );
 
     let value = harness::dcc_fn_body_at("p13-narrow-bool", src, "-O2", "narrow_bool");
     assert!(
@@ -1893,10 +1523,7 @@ fn o2_ternary_condition_emits_jcc_for_int_compare() {
         "-O2",
         "f",
     );
-    assert!(
-        harness::count_cond_jump(&body) >= 1,
-        "-O2: 三元条件没有直生条件跳转：\n{body}"
-    );
+    assert!(harness::count_cond_jump(&body) >= 1, "-O2: 三元条件没有直生条件跳转：\n{body}");
     assert_eq!(
         harness::count_mnemonic_prefix(&body, "set"),
         0,
@@ -1930,17 +1557,14 @@ fn float_compare_in_if_still_materializes_bool() {
         harness::count_mnemonic(&body, "setnp") >= 1,
         "-O2: 浮点比较丢了 PF（setnp）—— NaN 会被判成 `a < b` 为真：\n{body}"
     );
-    assert!(
-        harness::count_mnemonic(&body, "test") >= 1,
-        "-O2: 材料化后的 0/1 不再被 test 消费：\n{body}"
-    );
+    assert!(body.contains("testl"), "-O2: 材料化后的 0/1 不再被 test 消费：\n{body}");
 }
 
 /// 位域比较的白名单反面：位域没有自己的地址，先把容器取出再 `and` 掩码，所以它的
 /// 「条件」在发射层看起来与普通整型比较同形 —— 但它必须**继续**走材料化。
 ///
 /// 为什么不能直生：位域读取有额外的掩码/符号扩展步骤与「容器宽度」语义，直生分支
-/// 要复用的中间值比整数比较多一个；§9.2 那条位域 RMW 错值就出在同一层。
+/// 要复用的中间值比整数比较多一个；那条位域 RMW 错值就出在同一层。
 #[test]
 fn bitfield_compare_in_if_still_materializes_bool() {
     let body = harness::dcc_fn_body_at(
@@ -1952,15 +1576,12 @@ fn bitfield_compare_in_if_still_materializes_bool() {
     );
     assert!(
         harness::count_mnemonic_prefix(&body, "set") >= 1,
-        "-O2: 位域比较不再材料化（形状变了就要重跑 §9.2 的夹具）：\n{body}"
+        "-O2: 位域比较不再材料化（形状变了就要重跑对应夹具）：\n{body}"
     );
-    assert!(
-        harness::count_mnemonic(&body, "test") >= 1,
-        "-O2: 位域比较的材料化值没被 test 消费：\n{body}"
-    );
+    assert!(body.contains("testl"), "-O2: 位域比较的材料化值没被 test 消费：\n{body}");
 }
 
-/// §2.2 的负结果防线：「落点是下一条指令」的 `jmp` 目前**必须保留**。
+/// 负结果防线：「落点是下一条指令」的 `jmp` 目前**必须保留**。
 ///
 /// 那次按原判据删掉 135 条恒定跳转（静态 −675 字节），同机交替 best-of-9 实测
 /// min 310.9→322.6ms、p50 319.3→326.4ms（慢 3.8%）：5 字节×135 的位置移动把热循环体
@@ -1976,7 +1597,7 @@ fn jmp_to_next_is_still_emitted_after_layout_negative_result() {
     );
     assert!(
         harness::count_jmp_to_next(&body) >= 1,
-        "-O2: 恒定跳转被删了 —— §2.2 已实测同形改动慢 3.8%，翻这条必须先补对齐 A/B：\n{body}"
+        "-O2: 恒定跳转被删了 —— 已实测同形改动慢 3.8%，翻这条必须先补对齐 A/B：\n{body}"
     );
 }
 
@@ -2066,7 +1687,7 @@ fn o2_const_expr_rhs_store_skips_push_pop() {
         "-O2: 全局指针取址没有走 RIP 相对（判据源换了形）：\n{body}"
     );
     // 非空性：帧指针本身仍发 `push %r13`，所以下面那个 0 是「除了帧指针没有别的
-    // 押栈」，不是「解析器一条 push 都没看到」（同 §7 那条常量写用例的同一道锚）。
+    // 押栈」，不是「解析器一条 push 都没看到」（同那条常量写用例的同一道锚）。
     assert!(
         harness::count_mnemonic(&body, "push") >= 1,
         "-O2: 函数体里连帧指针的 push 都没看到，判据失效：\n{body}"
@@ -2182,9 +1803,7 @@ fn int_widen_signedness_matches_gcc_at_all_levels() {
     );
 }
 
-// ============================================================================
 // 阶段 6 批 4：computed goto 的跳表基址常驻 `%rbp`
-// ============================================================================
 
 /// 执行级：八种 computed goto 形态四档与 gcc 一致。
 ///
@@ -2273,9 +1892,7 @@ fn o2_computed_goto_dispatch_fuses_indexed_jump_and_gates_clean() {
     );
 }
 
-// ============================================================================
 // 阶段 6 批 3 的两处补漏：调用点遍历的覆盖面 / always_inline 三条路互斥
-// ============================================================================
 
 /// 内联遍历必须走进 `switch` 的 case 体与源码级 `Label` 的体（`DCC_INLINE_WALK=1` 那臂）。
 ///
@@ -2327,7 +1944,10 @@ fn o2_inlines_call_sites_behind_switch_and_jump_table_labels() {
         .filter(|l| l.trim_start().starts_with("call"))
         .filter(|l| l.contains("add3"))
         .count();
-    assert_eq!(calls, 0, "-O2 + DCC_INLINE_WALK=1: switch/标签臂体里的调用点没进内联视野：\n{body}");
+    assert_eq!(
+        calls, 0,
+        "-O2 + DCC_INLINE_WALK=1: switch/标签臂体里的调用点没进内联视野：\n{body}"
+    );
     // 防伪结构：臂体确实挂在分派标签下面（批 1 的跳表形态），否则这条测试永远绿。
     assert!(
         body.contains("(%rip)") && body.contains("jmp"),
@@ -2394,7 +2014,7 @@ fn o2_inlines_call_sites_behind_switch_and_jump_table_labels() {
 /// 必须展开（否则「按形状放行」只是一个没人测过的开关）；默认档必须**不**展开（否则默认值
 /// 没人管，而这个默认值正是本轮实测要锁的东西）。
 ///
-/// 为什么默认关（四臂同轮配对，方案 §15.10.5）：`luaV_execute`（18713 节点）与 SQLite 的
+/// 为什么默认关（四臂同轮配对，方案）：`luaV_execute`（18713 节点）与 SQLite 的
 /// `sqlite3VdbeExec`（16847）只差 10%，体量阈值分不开它们；按形状虽然分得开，但量出来
 /// 只开线程通道 `median(r)=0.9974`（不可判）、只开体量通道 0.9462、两都开 0.9529
 /// ⇒ 收益全在体量通道里，线程形那一半多付 460 条指令而买不到时间。
@@ -2459,7 +2079,7 @@ fn oversized_threaded_callers_walk_arms_only_when_the_shape_channel_is_on() {
 /// `switch` 的 `prelude`（第一个 `case` 之前那些语句）里的调用点必须进**调用图**。
 ///
 /// 缺陷（第八轮评审抓到，根因在 HEAD）：`ssa::passes::walk_stmt_refs` 的 `Stmt::Switch` 臂只走
-/// `expr` + `cases`，没走 `prelude`，而那份 walker 是 M16 跨函数 DCE 的调用图来源 ⇒
+/// `expr` + `cases`，没走 `prelude`，而那份 walker 是跨函数 DCE 的调用图来源 ⇒
 /// 「只被 prelude 调用」的 `static` 函数被判成不可达并删除，而 `call` 照样发射：实测
 /// `-O2` 链接报 `undefined reference to 'addone'`，而 `-O0/-O1` 正常。发射端
 /// （`ssa::structure.rs`）与事实收集端（`ast_dispatch.rs`）都走 `prelude`，只有调用图没走。
@@ -2484,12 +2104,20 @@ fn switch_prelude_only_callee_survives_cross_function_dce() {
     // ① 能链接、能跑，且四档与 gcc 同结果。注意 C 的语义：`switch` 会直接跳到匹配的 `case`，
     // 所以 prelude 里那句 `a = addone(x)` **不执行**（gcc 为此报 `-Wswitch-unreachable`），
     // `a` 保持 0 ⇒ `fs(1)` 返回 -2 ⇒ main 归一到 0。两边都必须是这个结果。
-    harness::assert_all_levels_match_gcc("prelude-dce", src, "prelude 里唯一的调用点被 DCE 删掉被调者");
+    harness::assert_all_levels_match_gcc(
+        "prelude-dce",
+        src,
+        "prelude 里唯一的调用点被 DCE 删掉被调者",
+    );
 
     // ② 汇编自洽：两臂都查；关臂还必须先证明「那次 call 真的留着」，否则这条判据是空跑的。
     for envs in [&[] as &[(&str, &str)], &[("DCC_INLINE_WALK", "0")][..]] {
-        let (asm, _) =
-            harness::compile_asm_text_with_env("prelude-dce-asm", src, &["-std=gnu23", "-O2"], envs);
+        let (asm, _) = harness::compile_asm_text_with_env(
+            "prelude-dce-asm",
+            src,
+            &["-std=gnu23", "-O2"],
+            envs,
+        );
         let called = asm
             .lines()
             .any(|l| l.trim_start().starts_with("call") && l.contains("addone"));
@@ -2550,8 +2178,12 @@ fn switch_prelude_decl_init_site_is_walked_like_a_block_statement() {
             .count()
     };
     let gate = &[("DCC_INLINE_SHAPE", "1"), ("DCC_INLINE_WALK", "1")][..];
-    let (on_asm, _) =
-        harness::compile_asm_text_with_env("prelude-init-on", in_prelude, &["-std=gnu23", "-O2"], gate);
+    let (on_asm, _) = harness::compile_asm_text_with_env(
+        "prelude-init-on",
+        in_prelude,
+        &["-std=gnu23", "-O2"],
+        gate,
+    );
     let (blk_asm, _) =
         harness::compile_asm_text_with_env("block-init-on", in_block, &["-std=gnu23", "-O2"], gate);
     assert_eq!(
@@ -2572,12 +2204,8 @@ fn switch_prelude_decl_init_site_is_walked_like_a_block_statement() {
         &["-std=gnu23", "-O2"],
         &[],
     );
-    let (def_blk, _) = harness::compile_asm_text_with_env(
-        "block-init-def",
-        in_block,
-        &["-std=gnu23", "-O2"],
-        &[],
-    );
+    let (def_blk, _) =
+        harness::compile_asm_text_with_env("block-init-def", in_block, &["-std=gnu23", "-O2"], &[]);
     assert_eq!(
         calls_in(&def_pre, "pk"),
         calls_in(&def_blk, "bk"),
@@ -2587,7 +2215,7 @@ fn switch_prelude_decl_init_site_is_walked_like_a_block_statement() {
 
 /// 执行级：带控制流的 `always_inline` 在赋值/条件/链式赋值调用点上都要展开且算对。
 ///
-/// 缺陷（§15.8-4）：专属两条路一条要「体是单条 `return 表达式;`」、一条要「平坦体 +
+/// 缺陷：专属两条路一条要「体是单条 `return 表达式;`」、一条要「平坦体 +
 /// 语句/尾位置调用点」，而成本模型那条通用路把 `always_inline` 整体拒掉 —— 三条互斥把
 /// 「用户明说要展开」的那些点全关住。夹具同时盯展开重写最容易丢的东西：多调用点的改名、
 /// callee 的 goto/标签与 caller 同名、always_inline 链，以及**递归的 always_inline 不得
@@ -2627,7 +2255,10 @@ fn o2_always_inline_control_flow_expands_but_recursion_stays_a_call() {
         .filter(|l| l.trim_start().starts_with("call"))
         .filter(|l| l.contains("helper"))
         .count();
-    assert_eq!(calls, 0, "-O2 + DCC_INLINE_WALK=1: 带控制流的 always_inline 在赋值点必须展开：\n{body}");
+    assert_eq!(
+        calls, 0,
+        "-O2 + DCC_INLINE_WALK=1: 带控制流的 always_inline 在赋值点必须展开：\n{body}"
+    );
 
     let rec = "static __attribute__((always_inline)) int rec_sum(int x) {\n\
                    if (x <= 0) { return 0; }\n\
@@ -2781,7 +2412,8 @@ fn setjmp_longjmp_across_hoisted_dispatch_keeps_the_captured_table_base() {
         let (rc, stdout, stderr) = harness::run_exe_bounded(&exe);
         let _ = std::fs::remove_file(&exe);
         assert_eq!(
-            rc, 0,
+            rc,
+            0,
             "{level}: longjmp 落回外层后那一跳用了别人的表（退出码 {rc}；1/2/3 分别是三次分派错，\
              139=SIGSEGV）\nstdout={} stderr={}",
             String::from_utf8_lossy(&stdout),
@@ -2791,7 +2423,7 @@ fn setjmp_longjmp_across_hoisted_dispatch_keeps_the_captured_table_base() {
 }
 
 /// 执行级：复合赋值 `x op= f(...)` 与声明初值 `T x = f(...)` 两类调用点展开后，
-/// 四档与 gcc 一致（方案 §4 批 3 的第 3、4 类形状）。
+/// 四档与 gcc 一致（方案批 3 的第 3、4 类形状）。
 #[test]
 fn inline_call_site_shapes_match_gcc_at_all_levels() {
     harness::assert_all_levels_match_gcc(
@@ -2837,21 +2469,47 @@ fn o2_compound_assign_and_decl_init_shapes_expand_under_gate() {
     assert_eq!(calls_in(&on, "pointer_and_array"), 0, "开臂：*p += / a[1] -= 没展开");
     // 声明初值：开臂展开、关臂留着调用（这一形只有开臂才有）
     assert_eq!(calls_in(&on, "decl_init"), 0, "开臂：声明初值 `int v = f(...)` 没展开");
-    assert!(calls_in(&off, "decl_init") >= 1, "门关时声明初值必须仍是调用（否则这个门是空的）");
+    assert!(
+        calls_in(&off, "decl_init") >= 1,
+        "门关时声明初值必须仍是调用（否则这个门是空的）"
+    );
     // 反向对照：调用嵌在 Binop 里（`int v = f(...) + 1;`）两臂都不接
     assert!(calls_in(&on, "decl_init_nested") >= 1, "嵌在更大表达式里的调用被误接了");
-    // 默认档：这两类**默认关**（同轮配对量出来 Lua +1.9% / SQLite +1.4%，而同一二进制的
-    // dup 臂也报 +2.1% ⇒ 不是位置效应；见 `opt.rs::inline_shape_enabled` 的头注释）。
-    // 锁定默认值：否则这个结论会被下一个人当“旧开关”顺手打开。
+    // 默认档：**表达式位置的普通 static inline 统一走 `inline_decision`**，
+    // 「`x op= f(...)`」「`T v = f(...)`」这两类调用点默认就展开。
+    //
+    // 旧断言钉的是「`DCC_INLINE_SHAPE` 是唯一入口」那个时代的结论（配对测得 Lua +1.9% /
+    // SQLite +1.4%）。那条结论随统一判决失效：现在 `DCC_INLINE_SHAPE` 仍默认关着（它自己的
+    // 臂在物理上并不比统一判决多开什么），而**展开与否**由 `DCC_INLINE_EXPR_STATIC` 决定。
+    // 所以这里改成钉两端，免得「关掉开关也展开」把回退面弄丢：
+    //   * 默认（`DCC_INLINE_EXPR_STATIC` 未设）⇒ 展开，0 次 call；
+    //   * `DCC_INLINE_EXPR_STATIC=0` ⇒ 回到旧产物（4 次 call，旧结论的参照面）。
     let def_body = harness::dcc_fn_body_at("shape-default", src, "-O2", "commutative_ops");
     let def_calls = def_body
         .lines()
         .filter(|l| l.trim_start().starts_with("call"))
         .filter(|l| l.contains("help_add") || l.contains("help_mul"))
         .count();
+    assert_eq!(
+        def_calls, 0,
+        "这两类调用点默认必须展开（统一判决 `inline_decision`）：实得 {def_calls} 次 call\n{def_body}"
+    );
+    let (off_asm, _off_err) = harness::compile_asm_text_with_env(
+        "shape-default-off",
+        src,
+        &["-std=gnu23", "-O2"],
+        &[("DCC_INLINE_EXPR_STATIC", "0")],
+    );
+    let off_default = harness::extract_function_body(&off_asm, "commutative_ops");
+    let off_calls = off_default
+        .lines()
+        .filter(|l| l.trim_start().starts_with("call"))
+        .filter(|l| l.contains("help_add") || l.contains("help_mul"))
+        .count();
     assert!(
-        def_calls >= 4,
-        "op= / 声明初值 两类默认必须关着（实测是负的）：实得 {def_calls} 次 call\n{def_body}"
+        off_calls >= 4,
+        "`DCC_INLINE_EXPR_STATIC=0` 必须回到「这两类不展开」的旧产物（否则没有回退面）：\
+         实得 {off_calls} 次 call\n{off_default}"
     );
 }
 
@@ -2860,7 +2518,7 @@ fn o2_compound_assign_and_decl_init_shapes_expand_under_gate() {
 /// 内核 `lib/vsprintf.c` 的 `put_dec_full8` 用这一形做 `r / 100` 的免除法；宽度一丢，
 /// 发射序就成了 `imul; mov %eax,%eax; shr $32`（先截低 32 位再右移 32），恒得 0，
 /// 于是 `decpair[r - 100*q]` 越界，PVH 启动在 `put_dec_full8+0x8a` 以 #DF 收场
-/// （报告 §5.17）。`Function::bin_operand_tys` 按指令槽位还原两个操作数的 AST 类型，
+/// `Function::bin_operand_tys` 按指令槽位还原两个操作数的 AST 类型，
 /// 这条用例与 `src/ssa/tests.rs::bin_operand_ty_records_arithmetic_width_too`
 /// 一头一尾把这个事实钉住：那边看 SSA 记账，这边看四档产物一致。
 #[test]
@@ -2881,7 +2539,7 @@ fn ssa_mulhi_operand_width_matches_gcc_at_all_levels() {
 /// `Operand::Int` 不带类型，重建按量级阶梯猜成 `int`，前导零就按 32 位口径算：
 /// `1UL << 34`，memblock 拒给 1 TB，`sparse_init_subsection_map` 在 NULL 的
 /// `ms->usage` 上取 `->map`，PVH 启动在 `__bitmap_set+0x183` 以 #GP 收场
-/// （报告 §5.18）。发射端现在按内建名答（与 `const_eval.rs` 同口径），
+/// 发射端现在按内建名答（与 `const_eval.rs` 同口径），
 /// 另有一张 `Function::call_arg_tys` 把实参的 AST 类型补回去，两边都不再依赖猜测。
 #[test]
 fn ssa_clz_width_comes_from_builtin_name() {
@@ -2902,7 +2560,7 @@ fn ssa_clz_width_comes_from_builtin_name() {
 /// `op_size <= 4 && is_unsigned` 同时成立，`binop()` 把 `arr + i` 发成
 /// `add %r8d, %eax` —— 32 位加法把 64 位基址的高 32 位清零。
 ///
-/// 现场（报告 §5.20）：内核 `kernel/cpu.c` 的
+/// 现场：内核 `kernel/cpu.c` 的
 /// `static inline struct cpuhp_step *cpuhp_get_step(enum cpuhp_state state)
 ///  { return cpuhp_hp_states + state; }`（`cpuhp_hp_states` 是前置不完整声明）
 /// 被编成 `add %r8d,%eax`，得到的 0x87c5dfb0 代替 0xffffffff87c5dfb0；

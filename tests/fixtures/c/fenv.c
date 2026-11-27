@@ -1,4 +1,4 @@
-/* fenv.h 运行时调用 (Section 11.2)
+/* fenv.h 运行时调用
  * 验证 feclearexcept / fegetround / fesetround / feraiseexcept
  * / fetestexcept 等被 dcc 内联为 MXCSR 操作 (不依赖 libm/libc 的
  * fe* 符号, host 链接无需 -lm). 编译运行后返回 0 表示语义正确. */

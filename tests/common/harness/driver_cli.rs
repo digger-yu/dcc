@@ -18,7 +18,7 @@ pub(crate) fn dcc_cmd() -> Command {
 }
 
 /// 夹具根目录（`tests/fixtures`）。运行时路径一律基于 `CARGO_MANIFEST_DIR`，
-/// 与源文件位置无关（§5.2 规则 4）。
+/// 与源文件位置无关（规则 4）。
 pub(crate) fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
@@ -37,21 +37,14 @@ pub(crate) fn temp_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-/// native 能力矩阵认可的普通类 TU：`on`/默认必须走 native 并成功；`off` 请求的
-/// legacy 后端已在 Step 2 (D1) 删除，必须硬报 E0505。
+/// native 能力矩阵认可的普通类 TU：`off` 必须走 legacy，`on`/默认必须走 native。
 pub(crate) const PLAIN_CLASS: &str = r#"
 struct P { int x; int get() const { return x; } };
 int main() { P p; p.x = 3; return p.get(); }
 "#;
 
-/// native 至今**点名拒绝**的写法：命名作用域的 lambda（`D561` 站留下的那面墙，诊断里
-/// 就带着 `(D561 wall)`）。`on` 与 `auto` 都必须报 E0500 —— Step 2 之后没有 legacy 可回落。
-///
-/// 这一枚样本必须始终停在「尚未支持」那一侧：`D561` 落地闭包之后，原先用的
-/// `auto f = [](int x){…}; f(1);` 已经真能被 native 接住，于是这两枚门换成
-/// 「静默接住了不该支持的 TU」而红。谁补上命名作用域 lambda，就要把这一格换成
-/// **仍然**未被支持的形（换之前先 `dcc --cxx-native=on` 量一遍，别凭印象挑）。
+/// native 的 lowering 会拒绝、而能力矩阵不会预先拦下的写法 (闭包)。
+/// `on` 必须报错, `auto` 必须回落并说出原因。
 pub(crate) const NATIVE_REJECTED: &str = r#"
-auto g = [](int x) { return x; };
-int main() { return g(1); }
+int main() { auto f = [](int x) { return x; }; return f(1); }
 "#;

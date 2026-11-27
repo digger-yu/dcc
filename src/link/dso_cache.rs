@@ -1,6 +1,6 @@
 // src/link/dso_cache.rs - DSO 解析结果缓存
 //
-// 第一性原理: 内置链接器在解析 DSO (.so) 时会重复做: 打开文件 -> mmap ->
+// 内置链接器在解析 DSO (.so) 时会重复做: 打开文件 -> mmap ->
 // 解析 ELF 头 -> 遍历 section headers -> 解压 .gnu_hash / .hash -> 收集
 // 动态符号表. 这些对每个 link invocation 都会重做一次, 在 sysroot 多
 // (musl / glibc 共存) 或 LTO 反复 link 的场景下, 累计开销不小.
@@ -27,31 +27,8 @@ pub struct DsoInfo {
     pub text: Vec<u8>,
     /// 动态符号 (STT_FUNC, dynsym): name -> (offset_in_text, size)
     pub dyn_symbols: HashMap<String, (u64, u64)>,
-    /// DSO 的 `DT_SONAME` (空串 = 该 DSO 没有 SONAME, 由调用方回落到 basename)。
-    /// 输出 ELF 的 `DT_NEEDED` 必须写 SONAME 而不是文件名: 写 `libc.so` 而实际
-    /// SONAME 是 `libc.so.6` 会让 ld.so 找不到依赖库 (启动即失败)。
-    pub soname: String,
-    /// STT_OBJECT 动态符号: name -> (value, size)。`dyn_symbols` 只收 FUNC，
-    /// 而数据符号 (`stdin`/`stdout`/`optarg`/`environ`) 同样需要导入条目
-    /// (`R_X86_64_GLOB_DAT` + GOT 槽)，否则按名字查不到类型就只能静默置 0。
-    pub dyn_objects: HashMap<String, (u64, u64)>,
     /// 解析时间 (诊断用)
     pub parsed_at: SystemTime,
-}
-
-impl DsoInfo {
-    /// 「这个 ELF 我读不出符号」的空结果: 用于被截断/非 ELF/交叉架构的 DSO,
-    /// 调用方据此把该库视为「没有可导入的符号」而不是崩掉整次链接。
-    pub fn empty(path: PathBuf) -> Self {
-        Self {
-            path,
-            text: Vec::new(),
-            dyn_symbols: HashMap::new(),
-            soname: String::new(),
-            dyn_objects: HashMap::new(),
-            parsed_at: SystemTime::now(),
-        }
-    }
 }
 
 /// 缓存键: (path, mtime_unix_nanos, size)
@@ -251,7 +228,12 @@ pub fn parse_dso_file(path: &Path) -> std::io::Result<DsoInfo> {
     ) as usize;
 
     if shnum == 0 || shentsize < 64 || shstrndx >= shnum || shoff + shnum * shentsize > buf.len() {
-        return Ok(DsoInfo::empty(path.to_path_buf()));
+        return Ok(DsoInfo {
+            path: path.to_path_buf(),
+            text: Vec::new(),
+            dyn_symbols: HashMap::new(),
+            parsed_at: SystemTime::now(),
+        });
     }
 
     // 找 .shstrtab
@@ -261,15 +243,19 @@ pub fn parse_dso_file(path: &Path) -> std::io::Result<DsoInfo> {
     let shstr_size =
         u64::from_le_bytes(buf[shstr_hdr + 32..shstr_hdr + 40].try_into().unwrap()) as usize;
     if shstr_off + shstr_size > buf.len() {
-        return Ok(DsoInfo::empty(path.to_path_buf()));
+        return Ok(DsoInfo {
+            path: path.to_path_buf(),
+            text: Vec::new(),
+            dyn_symbols: HashMap::new(),
+            parsed_at: SystemTime::now(),
+        });
     }
     let shstrtab = &buf[shstr_off..shstr_off + shstr_size];
 
-    // 找 .dynsym / .dynstr (或 .symtab / .strtab) 以及 .dynamic (取 DT_SONAME)
+    // 找 .dynsym / .dynstr (或 .symtab / .strtab)
     let mut symtab_off: Option<(usize, usize, u64)> = None;
     let mut strtab_off: Option<(usize, usize)> = None;
     let mut text_off: Option<(usize, usize)> = None;
-    let mut dynamic_off: Option<(usize, usize)> = None;
 
     for i in 0..shnum {
         let base = shoff + i * shentsize;
@@ -292,12 +278,6 @@ pub fn parse_dso_file(path: &Path) -> std::io::Result<DsoInfo> {
                 let sz = u64::from_le_bytes(buf[base + 32..base + 40].try_into().unwrap()) as usize;
                 strtab_off = Some((off, sz));
             },
-            ".dynamic" if dynamic_off.is_none() => {
-                let off =
-                    u64::from_le_bytes(buf[base + 24..base + 32].try_into().unwrap()) as usize;
-                let sz = u64::from_le_bytes(buf[base + 32..base + 40].try_into().unwrap()) as usize;
-                dynamic_off = Some((off, sz));
-            },
             ".text" if text_off.is_none() => {
                 let off =
                     u64::from_le_bytes(buf[base + 24..base + 32].try_into().unwrap()) as usize;
@@ -318,35 +298,7 @@ pub fn parse_dso_file(path: &Path) -> std::io::Result<DsoInfo> {
         Vec::new()
     };
 
-    // DT_SONAME: .dynamic 里 tag=14 的值是 .dynstr 内的偏移。输出 ELF 的
-    // DT_NEEDED 必须写这个串（libc.so.6），写搜索用的文件名（libc.so）会让
-    // ld.so 在 DT_NEEDED 阶段直接找不到依赖。
-    let mut soname = String::new();
-    if let (Some((dyn_off, dyn_size)), Some((str_off, str_size))) = (dynamic_off, strtab_off) {
-        if dyn_off + dyn_size <= buf.len() && str_off + str_size <= buf.len() {
-            let strtab_data = &buf[str_off..str_off + str_size];
-            let mut o = dyn_off;
-            let end = dyn_off + dyn_size;
-            while o + 16 <= end {
-                let tag = u64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
-                let val = u64::from_le_bytes(buf[o + 8..o + 16].try_into().unwrap());
-                if tag == 0 {
-                    break;
-                }
-                if tag == 14 {
-                    // DT_SONAME
-                    if let Some(s) = read_cstr_from(strtab_data, val as usize) {
-                        soname = s.to_string();
-                    }
-                    break;
-                }
-                o += 16;
-            }
-        }
-    }
-
     let mut dyn_symbols = HashMap::new();
-    let mut dyn_objects = HashMap::new();
     if let (Some((sym_off, sym_size, sym_entsize)), Some((str_off, str_size))) =
         (symtab_off, strtab_off)
     {
@@ -363,42 +315,20 @@ pub fn parse_dso_file(path: &Path) -> std::io::Result<DsoInfo> {
                 let st_name =
                     u32::from_le_bytes(symtab_data[base..base + 4].try_into().unwrap()) as usize;
                 let st_info = symtab_data[base + 4];
-                let st_other = symtab_data[base + 5];
-                let st_shndx =
-                    u16::from_le_bytes(symtab_data[base + 6..base + 8].try_into().unwrap());
                 let st_value =
                     u64::from_le_bytes(symtab_data[base + 8..base + 16].try_into().unwrap());
                 let st_size =
                     u64::from_le_bytes(symtab_data[base + 16..base + 24].try_into().unwrap());
                 let ty = st_info & 0xf;
-                let bind = st_info >> 4;
-                // 只有**该 DSO 自己定义了**的符号才能被导入: st_shndx == SHN_UNDEF(0)
-                // 是该 DSO 自己的未定义引用 (例如 libc.so 里对 ld.so 的引用), 把它当
-                // 「定义来源」就是「把缺失符号静默当成可解析」的另一条路子。
-                if st_shndx == 0 {
+                // 只收集 FUNC 符号
+                if ty != 2 {
+                    // STT_FUNC = 2
                     continue;
                 }
-                // 同样只接受 GLOBAL / WEAK；STB_LOCAL 不会出现在 dynsym 的对外视野里。
-                if bind != 1 /* STB_GLOBAL */ && bind != 2 /* STB_WEAK */ {
-                    continue;
-                }
-                // 可见性为 STV_HIDDEN 的动态符号不会被 ld.so 绑定 (读 .dynsym 只能
-                // 看到它, 绑定不到), 收进导入表就是假成功。
-                if (st_other & 0x7) == 2 /* STV_HIDDEN */ {
-                    continue;
-                }
-                let Some(name) = read_cstr_from(strtab_data, st_name) else {
-                    continue;
-                };
-                if name.is_empty() {
-                    continue;
-                }
-                // STT_FUNC=2 / STT_GNU_IFUNC=10 走 PLT; STT_OBJECT=1 走 GOT。
-                // STT_NOTYPE(0) 也接受 (某些 DSO 的 C++ 运行时数据符号), 按对象处理。
-                if ty == 2 || ty == 10 {
-                    dyn_symbols.insert(name.to_string(), (st_value, st_size));
-                } else if ty == 1 || ty == 0 {
-                    dyn_objects.insert(name.to_string(), (st_value, st_size));
+                if let Some(name) = read_cstr_from(strtab_data, st_name) {
+                    if !name.is_empty() {
+                        dyn_symbols.insert(name.to_string(), (st_value, st_size));
+                    }
                 }
             }
         }
@@ -408,8 +338,6 @@ pub fn parse_dso_file(path: &Path) -> std::io::Result<DsoInfo> {
         path: path.to_path_buf(),
         text,
         dyn_symbols,
-        soname,
-        dyn_objects,
         parsed_at: SystemTime::now(),
     })
 }
@@ -453,8 +381,6 @@ mod tests {
             path,
             text: vec![0x90; n as usize],
             dyn_symbols: HashMap::new(),
-            soname: String::new(),
-            dyn_objects: HashMap::new(),
             parsed_at: SystemTime::now(),
         }
     }

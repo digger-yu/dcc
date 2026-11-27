@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
-# scripts/git-hooks/pre-commit — 提交前 gcc.c-torture 零失败闸门
+# scripts/git-hooks/pre-commit — 提交前 Rust 门禁 + gcc.c-torture 零失败闸门
 #
 # 安装：bash scripts/install_git_hooks.sh        （复制到 .git/hooks/pre-commit）
 #
-# 规则：`scripts/torture_test.sh all` 的 fail 必须为 0，否则拒绝提交。
+# 两段判据，都 fail-closed：
+#
+# 1) Rust 门禁（先跑，代价小的先）：全部 .rs 必须被 rustfmt 格式化过；
+#    `cargo check --all-targets` 与 `cargo clippy --all-targets -- -D warnings`
+#    必须是零 warning、零 error；`cargo test --release` 必须零失败。命令与
+#    `.github/workflows/ci.yml` 同一组，避免「本机能过、CI 变红」。
+# 2) gcc.c-torture 零失败：`scripts/torture_test.sh all` 的 fail 必须为 0。
 # 这条比 `scripts/torture_gate.sh` 严：gate 只要求「失败集合不扩大」（对照
 # `tests/skip/torture_known_fail_*.txt` 基线），本钩子要求「一个都不许失败」。
 #
@@ -11,7 +17,8 @@
 # 或汇总行里 fail != 0，任意一条成立即拒绝。特别是「测了 0 个用例」必须置红 ——
 # 否则套件目录一改名字，闸门就会以“零失败”的名义静默空转（假绿）。
 #
-# 性能：全量跑一遍约 1 分钟。若「dcc 二进制 + 套件工作树 + 跳过清单 +
+# 性能：Rust 门禁在增量编译下约几十秒（主要花在 cargo test 的用例执行上），
+# torture 全量跑一遍约 1 分钟。若「dcc 二进制 + 套件工作树 + 跳过清单 +
 # harness + 外部工具链」的指纹与上次全绿时完全一致，说明输入没变，直接沿用
 # 上次结果（见 stamp_key）；临时强制重跑用 TORTURE_GATE_NO_CACHE=1。
 #
@@ -39,6 +46,56 @@ fail() {
     echo "pre-commit: 拒绝提交 —— $*" >&2
     exit 1
 }
+
+# ── Rust 门禁：格式 / 编译 / lint / 测试 ────────────────────────────────
+# 顺序按代价从小到大，任何一项红都立即退出（torture 那 1 分钟不再白跑）。
+#
+# 格式检查覆盖 `git ls-files` 里的**全部** .rs，而不是只跑 `cargo fmt`：
+# `tests/integration/*.rs` 是用 `include!` 文本聚合进唯一 integration target 的
+# （不是 `mod`），`cargo fmt` 的 target 视图看不到它们 —— 只看 cargo fmt 会让
+# 这 20 多个文件永远不被格式化。
+RUSTFMT_LOG="$LOG_DIR/precommit-rustfmt.log"
+CHECK_LOG="$LOG_DIR/precommit-check.log"
+CLIPPY_LOG="$LOG_DIR/precommit-clippy.log"
+TEST_LOG="$LOG_DIR/precommit-test.log"
+
+echo "pre-commit: rustfmt 格式检查（全部 .rs）"
+mapfile -d '' RS_FILES < <(git ls-files -z '*.rs')
+(( ${#RS_FILES[@]} > 0 )) || fail "git ls-files 里没有任何 .rs 文件 —— 钩子像是在错误的仓库里跑"
+if ! rustfmt --check --edition 2021 "${RS_FILES[@]}" >"$RUSTFMT_LOG" 2>&1; then
+    # 要求是「rustfmt 格式化所有 rust 代码」：这里直接改工作区，然后拒绝本次提交。
+    # 不自动 `git add`：同一文件里可能有作者**没打算**提交的半成品改动。
+    rustfmt --edition 2021 "${RS_FILES[@]}" >>"$RUSTFMT_LOG" 2>&1 \
+        || fail "rustfmt 运行失败，见 $RUSTFMT_LOG"
+    echo "  已重新格式化下列文件：" >&2
+    grep '^Diff in' "$RUSTFMT_LOG" | sed -E 's/:[0-9]+:$//' | sort -u | sed 's/^/    /' >&2
+    fail "rustfmt 改了工作区；请 git add 后重新提交"
+fi
+
+echo "pre-commit: cargo check（零 warning）"
+if ! cargo check --all-targets >"$CHECK_LOG" 2>&1; then
+    tail -40 "$CHECK_LOG" >&2
+    fail "cargo check 失败，见 $CHECK_LOG"
+fi
+if grep -qE '^(warning|error)(\[[A-Za-z0-9]+\])?:' "$CHECK_LOG"; then
+    grep -E '^(warning|error)(\[[A-Za-z0-9]+\])?:' "$CHECK_LOG" | head -20 >&2
+    fail "cargo check 有 warning（要求零 warning），见 $CHECK_LOG"
+fi
+
+echo "pre-commit: cargo clippy（-D warnings）"
+if ! cargo clippy --all-targets -- -D warnings >"$CLIPPY_LOG" 2>&1; then
+    grep -E '^(warning|error)(\[[A-Za-z0-9]+\])?:' "$CLIPPY_LOG" | head -30 >&2
+    tail -20 "$CLIPPY_LOG" >&2
+    fail "cargo clippy 未通过（要求零 warning），见 $CLIPPY_LOG"
+fi
+
+echo "pre-commit: cargo test --release（全量）"
+if ! cargo test --release >"$TEST_LOG" 2>&1; then
+    grep -E '^(failures:|test result: FAILED)' -A 8 "$TEST_LOG" | head -40 >&2
+    tail -10 "$TEST_LOG" >&2
+    fail "cargo test --release 有失败项，见 $TEST_LOG"
+fi
+echo "pre-commit: Rust 门禁全绿"
 
 # ── 全绿结果缓存 ──
 # 指纹覆盖所有会影响结果的输入：dcc 二进制内容、套件 HEAD 与工作树状态

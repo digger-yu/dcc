@@ -54,7 +54,6 @@ impl Riscv64Codegen {
             stack_bytes: 0,
             frame_bytes: 0,
             ret_addr_off: -1,
-            sret_save_off: -1,
             emitted_return: false,
             source_name: String::new(),
             label_serial: 0,
@@ -66,8 +65,6 @@ impl Riscv64Codegen {
             rvv: RvvConfig::default(),
             is_current_func_variadic: false,
             va_save_base_off: 0,
-            va_named_gp: 0,
-            va_named_flt: 0,
             va_gp_offs: 0,
             va_flt_offs: 0,
             raw_global_asm_lines: Vec::new(),
@@ -507,11 +504,11 @@ impl Riscv64Codegen {
 
     pub(crate) fn finalize_exec(&mut self) {
         let rodata_start = self.entry + align_up_u64(self.code.len() as u64, 8);
-        let refs: Vec<_> = self.float_refs.drain(..).collect();
+        let refs: Vec<_> = std::mem::take(&mut self.float_refs);
         for (code_pos, rodata_off) in refs {
             self.patch_auipc_load(code_pos, rodata_start + rodata_off);
         }
-        let c64: Vec<_> = self.const64_refs.drain(..).collect();
+        let c64: Vec<_> = std::mem::take(&mut self.const64_refs);
         for (code_pos, rodata_off) in c64 {
             self.patch_auipc_ld(code_pos, rodata_start + rodata_off);
         }
@@ -519,7 +516,7 @@ impl Riscv64Codegen {
     }
 
     pub(crate) fn finalize_branches(&mut self) {
-        let pending: Vec<_> = self.pending_branches.drain(..).collect();
+        let pending: Vec<_> = std::mem::take(&mut self.pending_branches);
         for (at, label, kind) in pending {
             if let Some(&target) = self.labels.get(&label) {
                 match kind {

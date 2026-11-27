@@ -1,5 +1,5 @@
 //! asm/enc_ctrl.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -30,7 +30,7 @@ impl Codegen {
                 // 内核 `ALT_FLAG_DIRECT_CALL` 的 `alt_replace_call()` 只认
                 // `ff 15 disp32`（instrlen==6），否则 BUG()。boot 1.9 s 在
                 // `arch/x86/kernel/alternative.c:558` 停下的就是这一族站点
-                // （`call *%[paravirt_opptr]`，operand 是 `"m" (pv_ops.op)`）——§5.32。
+                // （`call *%[paravirt_opptr]`，operand 是 `"m" (pv_ops.op)`）——。
                 let sym = if *off != 0 {
                     format!("{label}{:+}", off)
                 } else {
@@ -54,7 +54,7 @@ impl Codegen {
                 scale,
             } => {
                 // REX 只在真的需要时发：空 0x40 不改变语义，但会让 objdump 写成
-                // `rex call *(%rbx)`，与 GAS 的 `ff 13` 对不上（§5.32 的 -c vs -S 对照）。
+                // `rex call *(%rbx)`，与 GAS 的 `ff 13` 对不上（-c vs -S 对照）。
                 self.emit_rex_if_used(false, 0, index.unwrap_or(0), *base, false);
                 self.emit_asm_modrm_mem(0xFF, 2, *disp, *base, *index, *scale, false);
             },
@@ -224,7 +224,7 @@ impl Codegen {
             },
             AsmOperand::SymDisp(label, off) => {
                 // jmp *sym+off(%rip)：与 call 同形（`FF /4` + RIP-relative disp32，6 字节）。
-                // 旧实现的 lea+jmp *%rax 同样破坏 ALT_FLAG_DIRECT_CALL 的字节形状（§5.32）。
+                // 旧实现的 lea+jmp *%rax 同样破坏 ALT_FLAG_DIRECT_CALL 的字节形状。
                 let sym = if *off != 0 {
                     format!("{label}{:+}", off)
                 } else {

@@ -1,4 +1,3 @@
-#pragma once
 // <any> - dcc++ C++ 标准库
 // std::any (C++17) 类型安全任意值容器.
 //

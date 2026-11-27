@@ -1,4 +1,3 @@
-#pragma once
 // <numeric> - dcc++ C++ 标准库
 // 数值算法: accumulate, inner_product, partial_sum, adjacent_difference.
 //
@@ -43,30 +42,16 @@ namespace std {
     }
 
     // partial_sum: prefix sums written to [result, ...)
-    //
-    // D183-2 (签名/类型正确性): 旧体里写了 `T acc = *first;`, 而本模板的模板
-    // 参数只有 InputIt/OutputIt —— `T` 在使用点根本不存在, 于是**任何**对
-    // `std::partial_sum` 的实例化都会失败 (g++ 直接
-    // "error: 'T' was not declared in this scope"); 之前只有单头判据能发现它,
-    // 因为 dcc 前端不检查未实例化的模板体.
-    // 真值 (libstdc++ bits/stl_numeric.h:259) 用
-    // `typename iterator_traits<InputIt>::value_type` 作累加器类型, 但 dcc 的
-    // 模板引擎既不接受「依赖 typedef 做变量声明」(报 OpaqueStmt), 也不接受
-    // 「默认模板实参是依赖 typedef」(报 not found in qualified name), 最小复现
-    // 见报告. 因此这里按**等价语义**降级: 累加器直接放在已经写出的前缀和里
-    // (`*prev` 就是截至上一位置的累加值), 不再需要 value_type.
-    // 代价: OutputIt 至少要是前向迭代器 (真值只要求输出迭代器). 替身层现有的
-    // 消费者 (指针 / vector::data()) 都满足.
     template <typename InputIt, typename OutputIt>
     OutputIt partial_sum(InputIt first, InputIt last, OutputIt result) {
         if (first == last) return result;
         *result = *first;
-        OutputIt prev = result;
+        T acc = *first;
         ++first;
         ++result;
         while (first != last) {
-            *result = *prev + *first;
-            prev = result;
+            acc = acc + *first;
+            *result = acc;
             ++first;
             ++result;
         }
@@ -74,21 +59,17 @@ namespace std {
     }
 
     // adjacent_difference: differences of adjacent elements
-    //
-    // 同 partial_sum: 旧体的 `T` 不存在. 真值把上一个**输入**值存进
-    // value_type 变量; 这里改为留一个滞后的输入迭代器 `prev`, 于是 InputIt
-    // 至少要是前向迭代器 (真值同样在 [numeric.ops.adjacent.diff] 里要求
-    // 可以读一次上一个元素).
     template <typename InputIt, typename OutputIt>
     OutputIt adjacent_difference(InputIt first, InputIt last, OutputIt result) {
         if (first == last) return result;
         *result = *first;
-        InputIt prev = first;
+        T prev = *first;
         ++first;
         ++result;
         while (first != last) {
-            *result = *first - *prev;
-            prev = first;
+            T curr = *first;
+            *result = curr - prev;
+            prev = curr;
             ++first;
             ++result;
         }

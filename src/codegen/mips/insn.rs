@@ -2,10 +2,10 @@
 //
 // MIPS (o32 / n32) 后端 - 指令枚举与类型化构造子 (统一发射入口).
 //
-// 第一性原理: 每一个 self.code.extend_from_slice(&inst.to_be_bytes()) 调用点
+// 每一个 self.code.extend_from_slice(&inst.to_be_bytes()) 调用点
 // 都应该被替换为 `self.emit_insn(Insn::raw(...))` 通路.
 //
-// 迁移纪律 (G11): 纯移动, 构造子编码 == 现有字节. 未覆盖的指令走 RawU32 透传.
+// 纯移动, 构造子编码 == 现有字节. 未覆盖的指令走 RawU32 透传.
 //
 // MIPS32 定长 4 字节, **大端**.
 

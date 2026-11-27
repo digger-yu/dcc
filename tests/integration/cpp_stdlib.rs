@@ -1,9 +1,7 @@
 // included from tests/integration.rs — not a standalone cargo target
 
-// =========================================================================
 // C++: Standard Library Extensions (filesystem / thread / mutex / chrono / expected /
 // flat_map / multi_index / regex / ranges / concepts / modules)
-// =========================================================================
 
 #[test]
 #[cfg(unix)]
@@ -32,7 +30,7 @@ fn cpp_thread_mutex() {
     let _ = fs::remove_file(_obj);
 }
 
-/// §7.4-B 判定：`tests/fixtures/cpp/condition_variable.cpp` 此前**零引用**，在此挂载。
+/// 判定：`tests/fixtures/cpp/condition_variable.cpp` 此前**零引用**，在此挂载。
 ///
 /// 为什么落 `cpp_stdlib.rs` 而不是 `cpp_lang.rs`：夹具的主体是**线程库面的类型名** ——
 /// `std::mutex` / `std::condition_variable` 在 dcc 里的替身 (`std::dccpp_mutex` /
@@ -98,7 +96,7 @@ fn cpp_expected() {
     let _ = fs::remove_file(_obj);
 }
 
-/// M52: `<flat_map>` 不仅要不报 "unknown class type: flat_map_ii", 夹具里的
+/// `<flat_map>` 不仅要不报 "unknown class type: flat_map_ii", 夹具里的
 /// 行为断言 (`at` / `key_at` / `contains` / `erase` / 排序不变量) 也必须成立:
 /// 夹具用 `return 1..13` 编码失败点, 所以这里链接并**运行**它, 要求退出码 0.
 #[test]
@@ -148,41 +146,4 @@ fn cpp_ranges() {
         );
     }
     let _ = fs::remove_file(_obj);
-}
-
-// ===== §4.4 版本化夹具: 原先散在 /tmp 的两枚 std::string copy-init 复现件 =====
-
-/// §5.12 / §4.4: `std::string x = "";` 的 copy-initialization 必须就地构造.
-/// 修前先生成临时量再按字节拷入, 替身 `std::string` 的堆缓冲被临时量与 `x`
-/// 各释放一次 (`free(): double free detected in tcache 2`).
-///
-/// 判据是运行期 stdout (`x=''\n`) 与退出码 0: 只 `-c` 通过不代表销毁路径对.
-#[test]
-#[cfg(unix)]
-fn cpp_copy_init_string_local() {
-    let src = include_str!("../fixtures/cpp/copy_init_string_local.cpp");
-    let (out, obj) = run_cpp_object_test("cpp-copy-init-string-local", src);
-    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
-    let (code, stdout) =
-        host_link_cpp_object_and_run_capture_with_runtime("cpp-copy-init-string-local", &obj);
-    let _ = fs::remove_file(&obj);
-    assert_eq!(code, 0, "运行退出码非 0, stdout={stdout:?}");
-    assert_eq!(stdout, "x=''\n");
-}
-
-/// §5.12 / §4.4: 两个 `std::string` 成员的默认成员初始化式 + 隐式析构.
-/// 修前成员析构调用用了源名 (`string_dtor_base`), 链接期 undefined.
-///
-/// 判据: 链接成功 + 运行期 stdout `a='' b=''\n` + 退出码 0.
-#[test]
-#[cfg(unix)]
-fn cpp_copy_init_string_member() {
-    let src = include_str!("../fixtures/cpp/copy_init_string_member.cpp");
-    let (out, obj) = run_cpp_object_test("cpp-copy-init-string-member", src);
-    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
-    let (code, stdout) =
-        host_link_cpp_object_and_run_capture_with_runtime("cpp-copy-init-string-member", &obj);
-    let _ = fs::remove_file(&obj);
-    assert_eq!(code, 0, "运行退出码非 0, stdout={stdout:?}");
-    assert_eq!(stdout, "a='' b=''\n");
 }

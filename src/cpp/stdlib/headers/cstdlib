@@ -1,25 +1,5 @@
-#pragma once
 // <cstdlib> - dcc++ C++ 标准库
 // malloc / free / atoi / exit 等 (薄包装 libc)
-
-// 与真实 libstdc++ <cstdlib> 一致：进入 extern "C" 声明块前，先
-// 清除项目头文件可能残留的同名函数宏。GCC 的 `gcc/system.h` 会把
-// `abort()` 重定义为 `#define abort() fancy_abort(__FILE__,__LINE__,__FUNCTION__)`（
-// 函数式宏），后续 `void abort(void);` 声明会因宏展开而参数不匹配导致
-// 预处理失败。同族 Bug#2 (`<cstdio>` getchar) 修法。
-//
-// 注意：不能 `#undef malloc/free/calloc/realloc` — GCC 的 `#define malloc xmalloc`
-// 是安全的 object-like 重写（保证调用走 xmalloc），同时 `#pragma GCC poison malloc`
-// 依赖这个重写保证不直接写 `malloc`。如这里 undef，后续声明里的字项 `malloc`
-// 会撞到自己的 poison。同族 `exit/getenv/system/atexit`  在 GCC 中未被重定义，
-// 也不需要 undef。
-//
-// D183-1 (自包含): 本头用 `::size_t`, 必须自己拉进 <cstddef>; 引号形式让
-// 替身头之间的包含落在替身层这份文件上 (见 <cstring> 的同条注释).
-// D182 (ODR): 下面 `namespace std` 的定义已全部写 `inline`.
-#include "cstddef"
-
-#undef abort
 
 extern "C" {
     void*  malloc(size_t n);
@@ -36,27 +16,9 @@ extern "C" {
     void   abort(void);
     int    system(const char* cmd);
     char*  getenv(const char* name);
-    // D(configure): glibc 的 <stdlib.h> 在 __USE_MISC 下才露出这两枚；GCC 的
-    // `gcc_AC_CHECK_DECLS(unsetenv)` 探针在 system.h 里 `#define
-    // HAVE_DECL_UNSETENV 1` 之后**不再**依赖 system.h 的后备声明，裸名
-    // `unsetenv` 只来自本头 —— 缺它则探针失败, HAVE_DECL_UNSETENV 被写成 0。
-    int    setenv(const char* name, const char* value, int overwrite);
-    int    unsetenv(const char* name);
     int    rand(void);
     void   srand(unsigned seed);
 }
-
-// [c.math.abs] 绝对值重载族。
-//
-// 真实 libstdc++ 的 `<stdlib.h>` 把 `std::abs` 用 `using std::abs;` 带到全局
-// 命名空间；GCC 的 `spellcheck.h:113` 正是**无 using** 地写
-// `abs ((ssize_t)a - (ssize_t)b)`。dcc 的替身头此前一条 `abs` 都没声明 ——
-// 未限定调用于是落进跨命名空间的名称回退，错误命中 `wide-int.h` 的
-// `wi::abs<long>` 模板（该实例的体又经 `wi::sub` 拖出 libbackend 的
-// `wi::sub_large`，链接期未解析）。补上 int / long / long long 三枚。
-inline int       abs (int x)       { return x < 0 ? -x : x; }
-inline long      abs (long x)      { return x < 0 ? -x : x; }
-inline long long abs (long long x) { return x < 0 ? -x : x; }
 
 namespace std {
     inline void*  malloc(size_t n) { return ::malloc(n); }
@@ -73,12 +35,6 @@ namespace std {
     inline void   abort(void) { ::abort(); }
     inline int    system(const char* cmd) { return ::system(cmd); }
     inline char*  getenv(const char* name) { return ::getenv(name); }
-    inline int    setenv(const char* name, const char* value, int overwrite) { return ::setenv(name, value, overwrite); }
-    inline int    unsetenv(const char* name) { return ::unsetenv(name); }
     inline int    rand(void) { return ::rand(); }
     inline void   srand(unsigned seed) { ::srand(seed); }
-    // 同一条 [c.math.abs] 的限定拼写 (`std::abs(x)`)。
-    inline int       abs (int x)       { return ::abs (x); }
-    inline long      abs (long x)      { return ::abs (x); }
-    inline long long abs (long long x) { return ::abs (x); }
 }

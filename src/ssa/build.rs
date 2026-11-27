@@ -18,17 +18,6 @@ use crate::ssa::ir::{Function, Inst, InstKind, Operand, Phi, SsaVar, Terminator}
 use crate::ssa::lower::{collect_local_decls, insert_label_phis, insert_loop_phis, lower_lvalue};
 use crate::ssa::structure::is_structured;
 
-/// D65/D66: 字符串字面量的**元素类型** —— 从它自己的 AST 类型取出, 交给
-/// [`Operand::Str`] (那条操作数带着元素类型, 重建出的 `Array(elem, n)` 才有正确的
-/// 下标步长)。`Expr::String` 的 `ty` 在两条链上分别是 `char[N]` (C 前端) 与
-/// `T*` (C++ native, 已按 [array-to-pointer] 退化); 都不认时按 `char`, 与改前一致。
-fn string_elem_ty(ty: &Type) -> Type {
-    match ty {
-        Type::Array(q, _) | Type::Ptr(q) => q.base.clone(),
-        _ => Type::Char,
-    }
-}
-
 /// label BB 名的前缀。**定义只有一份**：生产点是 [`label_bb_name`]，消费点是
 /// [`source_label_of`]。
 pub const LABEL_BB_PREFIX: &str = "label.";
@@ -41,7 +30,7 @@ pub fn label_bb_name(source_label: &str) -> String {
 
 /// label BB 名 -> 源标签名（反向）。
 ///
-/// 为什么要有它（阶段 6 §6 的小事①）：以前 `label.` 这个前缀只有生产点、零个消费点，
+/// 以前 `label.` 这个前缀只有生产点、零个消费点，
 /// 于是「从这个 BB 名读回源标签」一旦有人要做（bail 诊断、IR dump、落点归属）就得
 /// 再手拼一次前缀 —— 手拼错了不是崩溃，是「静默没命中」。两侧收在同一处之后，
 /// 前缀只有一个定义，而反向映射可单测。
@@ -64,15 +53,15 @@ pub(super) struct Builder {
     continue_stack: Vec<String>,
     /// 中间临时变量名计数器
     tmp_count: u32,
-    /// P0-4 Phase 2: label 名称 -> BB 名称映射
+    /// label 名称 -> BB 名称映射
     label_bbs: HashMap<String, String>,
-    /// P0-4 Phase 2: 待解析的 goto (源 BB, 目标 label 名)
+    /// 待解析的 goto (源 BB, 目标 label 名)
     pending_gotos: Vec<(String, String)>,
     /// `goto *expr` 的源 BB。目标集合是**全部 label BB**，但 label 可能在 dispatch
     /// 之后才出现（典型就是解释器主循环：`goto *disptab[...]` 写在一堆 `L_OP_*:`
     /// 之前）。所以先记下源块，等整个函数降级完再一次性接边。
     pending_dispatch: Vec<String>,
-    /// P0-4 Phase 2: 每个 label BB 入口处的变量版本快照 (label -> current 副本)
+    /// 每个 label BB 入口处的变量版本快照 (label -> current 副本)
     label_var_snapshots: HashMap<String, HashMap<String, SsaVar>>,
     /// 本函数内**被取址**的对象根名 (由 `build_from_func` 的第一遍构建收集)。
     addr_taken: std::collections::HashSet<String>,
@@ -194,7 +183,7 @@ impl Builder {
     ///
     /// 为什么必须有这个判据: 构建器早期把每个 Ident 左值都当局部变量, 给它开一个
     /// `base = 名字` 的 SSA 版本并作为指令 `dest` 发射。版本名随后进入 `rebuild_block`
-    /// 的 `all_def_order` —— 那里只排除「已在 `original_locals`/参数/preserved」的名字,
+    /// `all_def_order` —— 那里只排除「已在 `original_locals`/参数/preserved」的名字,
     /// 于是文件作用域对象被**合成一条本地声明**, codegen 因此把全局的读写落到本帧栈槽:
     /// `-O2` 实测 `int counter; int bump(void){ counter = counter + 3; }` 读写的是
     /// `-0x48(%r13)`, 全局恒为初值 (静默误编译)。
@@ -372,7 +361,7 @@ impl Builder {
     /// 成员访问的**基址操作数**是不是「存放指针值的临时变量」（而不是对象本身）。
     ///
     /// `MemberLoad`/`MemberStore`/`MemberAddr` 的 `is_arrow` 与 `obj_ty` 必须跟着操作数
-    /// 的**物化形态**走，而不是跟着源码写 `.` 还是 `->`：
+    /// **物化形态**走，而不是跟着源码写 `.` 还是 `->`：
     ///   * 下标基址（`g[0]`）经 `lower_lvalue_base_addr` 发 `IndexAddr`，交回指向元素的
     ///     指针；数组成员基址（`gd.a`）按 C 衰减交回首元素地址 —— 两者都是指针值。
     ///   * 这两种形态若继续按 dot 重建，codegen 会去取「那个指针变量自己的栈槽地址」再
@@ -383,7 +372,7 @@ impl Builder {
     ///     `ga->z = p` 在 -O2/-O3 段错误）。
     ///
     /// 命中时 `obj_ty` 取 `Ptr(元素类型)`（数组基址的元素类型是数组的本体元素，下标基址
-    /// 的就是下标结果类型），与交回的那个临时变量自身的类型一致，重建时两处类型不再互相
+    /// 就是下标结果类型），与交回的那个临时变量自身的类型一致，重建时两处类型不再互相
     /// 顶掉。
     ///
     /// 只有**聚合类型**的基址才需要这套改写：基址类型是标量（指针在内）时 `lower_expr`
@@ -733,13 +722,6 @@ impl Builder {
                 return got;
             }
         }
-        // 表达式整体被丢掉了 (复合字面量 / 语句表达式 / `void` 表达式 …): 返回的是
-        // `Operand::Void`, 补不出正确的值 —— 硬物化只会造出一条 `Void + 0` 的假指令,
-        // 把「没降级」伪装成「已算出」。放弃本函数的 SSA 化, 退回 AST 通道。
-        if matches!(got, Operand::Void) {
-            self.unsupported("表达式整体被丢弃, 初始化目标补不出值");
-            return got;
-        }
         // 其余情形补一次物化, 用与上面 `Expr::Int` / `Expr::Float` 分支同一份
         // 「copy 形态」(`x + 0`): 重建端的 `infer_binop_type` 已保留 `ptr ± int`
         // (含函数名衰减) 的指针类型, 不会把 64 位地址按 `Int` 截断。
@@ -804,12 +786,10 @@ impl Builder {
                 }
                 Operand::Float(*c, ty.clone())
             },
-            // 本地 IR 的 `Operand::Str` 带元素类型（数组下标步长靠它），`string_elem_ty`
-            // 同时认 C 前端的 `char[N]` 与 C++ native 的 `T*`；上游一元组形状不适用。
-            Expr::String { data, ty, .. } => Operand::Str(data.clone(), string_elem_ty(ty)),
+            Expr::String { data, .. } => Operand::Str(data.clone()),
             Expr::Char { v, ty, .. } => {
-                // 上游：字符常量落无类型的 `Operand::Int`，但 L'…' / u8'…' 的
-                // 原始类型不同，一并记进 `const_int_ty` 表（该 API 本地 `ssa::ir` 已有）。
+                // 字符常量同样落进无类型的 `Operand::Int`: `'a'` 在 C 里是 `int`, 但
+                // L'…' / u8'…' 的原始类型不同, 一并记账。
                 self.func.note_const_int_ty(*v, ty);
                 Operand::Int(*v)
             },
@@ -1076,7 +1056,7 @@ impl Builder {
                         // 只对**标量整数/指针**左值走读—改—写。其余形态（聚合、浮点、
                         // C++ 流对象当左值用等）留在旧路径上：那些形状下旧路径本来就
                         // 产生正确的类型组合，而本函数造的 Bin 拿不出它们的类型
-                        //（实测把 `std::clog << ws` 编成“floating-point Shl”直接报错）。
+                        // （实测把 `std::clog << ws` 编成“floating-point Shl”直接报错）。
                         if Self::is_scalar_int_or_ptr(&l.ty()) {
                             let rhs_op = self.lower_expr(rhs_e);
                             return match self.lower_mem_rmw(l, *bop, rhs_op, Some(bty), span) {
@@ -1210,14 +1190,10 @@ impl Builder {
                 //     按类型定语义：实测 -O2 把 uchar 目标当 int，300 被判成放得下。
                 if let Some(ref d) = dest {
                     let arg_tys: Vec<Type> = args.iter().map(|a| a.ty()).collect();
-                    let guessed_wrong = args.iter().zip(arg_tys.iter()).any(|(a, t)| {
-                        match a {
-                            Expr::Int { v, .. } => {
-                                crate::ssa::expr_rebuild::int_const_ty(*v) != *t
-                            },
-                            Expr::Cast { ty, .. } => ty.is_int(),
-                            _ => false,
-                        }
+                    let guessed_wrong = args.iter().zip(arg_tys.iter()).any(|(a, t)| match a {
+                        Expr::Int { v, .. } => crate::ssa::expr_rebuild::int_const_ty(*v) != *t,
+                        Expr::Cast { ty, .. } => ty.is_int(),
+                        _ => false,
                     });
                     if guessed_wrong {
                         self.func.note_call_arg_tys(d.name(), &arg_tys);
@@ -1243,7 +1219,7 @@ impl Builder {
             Expr::Index { arr, idx, span, ty } => {
                 // `arr` 是**数组类型**时需要「数组 → 首元素指针」的衰减，而基址可以是
                 // 子对象地址（`z->data` 的基址 = 对象地址 + 字段偏移）。这件事过去在 IR
-                // 里无表示，只能整函数退 SSA（§7.29）；现在由 `InstKind::MemberAddr`
+                // 里无表示，只能整函数退 SSA；现在由 `InstKind::MemberAddr`
                 // 与 `Expr::Member`/`Expr::Deref` 的数组分支直接给出基址，下面
                 // `lower_expr(arr)` 拿到的就是那个地址，不再需要特殊判据：成员基址
                 // （`z->data[i]`）由 `InstKind::MemberAddr` 表达，解引用基址
@@ -1303,7 +1279,7 @@ impl Builder {
                 // `f->data[1] = 7`、`&z->data`、把 `z->data` 当指针传参 —— 四处要的都是
                 // 「对象地址 + 字段偏移」，因此这里必须发 `MemberAddr`，而不是走下面
                 // 那条把字段当**值**读的路径：后者对柔性数组/零长数组/VLA 成员拿到的是
-                // 字段内容而非基址，实测 -O2 读出栈垃圾而 -O0 对（静默误编译，§7.29）。
+                // 字段内容而非基址，实测 -O2 读出栈垃圾而 -O0 对（静默误编译）。
                 //
                 // 只改数组类型成员：标量/结构体成员的既有路径不动，否则就是拿覆盖面
                 // 换一个不存在的洞。
@@ -1392,6 +1368,15 @@ impl Builder {
                 Operand::Var(dest)
             },
             Expr::AddrOf { e, span, ty } => {
+                // `&*p` 就是 `p`（C11 6.5.3.2p3：`&` 与 `*` 互逆，且都对操作数**不求值**）。
+                // 内核的锁/引用计数原语展开后大量出现这个形态：`clear_bit_unlock` 一族给出
+                // `*&__inl_$inode->i_opflags`，`get_cred`/`put_cred` 给出 `*&<expr>->cred`。
+                // 以前它们落在下面的兜底里，整个函数退 AST（实测 `fs/open.c` 一次挡住
+                // chmod_common/break_lease/override_creds/revert_creds/generic_file_open/
+                // vfs_truncate 七个函数）。直接透传内层指针值与 C 语义逐字一致。
+                if let Expr::Deref { e: inner, .. } = e.as_ref() {
+                    return self.lower_expr(inner);
+                }
                 if let Expr::Ident { name, .. } = e.as_ref() {
                     // `&ident` 的 dest 类型必须带出**指真类型**。旧实现恒 `Ptr(void)`
                     // (只给函数指针开了口子), 把「`base` 到底是什么类型」这一件信息抹掉。
@@ -1478,7 +1463,10 @@ impl Builder {
                 }
                 // 其余形态（`&f()`、`&&label`、复合字面量取址等）仍需更一般的左值地址，
                 // IR 表达不了就整函数退 SSA（正确但不优化）。
-                self.unsupported("取址的对象不是简单变量/成员/下标");
+                self.unsupported(&format!(
+                    "取址的对象不是简单变量/成员/下标：{}",
+                    crate::const_eval::ExprDebug(e)
+                ));
                 Operand::Int(0)
             },
             Expr::PostInc {
@@ -1729,7 +1717,7 @@ impl Builder {
                 // 下标 `unwrap_or(0)`），旧路径会把它静默当成 0 —— 内核
                 // `TNODE_SIZE(n)` 在 -O2 的 SSA 函数里就会变 0。整个函数退回 AST
                 // 通道，由 codegen 的 `offsetof_plan` 按「基偏移 + 下标 × stride」
-                // 发射（报告 §5.59）。
+                // 发射。
                 if member.contains('?') {
                     self.unsupported("offsetof with runtime subscript");
                 }
@@ -1748,6 +1736,34 @@ impl Builder {
                 span,
                 ty,
             } => {
+                // SSA 通道把最热的几个值钉进 callee-saved 池（`regalloc::POOL` 的
+                // rbx/r12/r14/r15，外加延伸池 r8/r9），这些「寄存器家」对本条 asm
+                // 是**不可用**的（发射端 `AsmRegisterPlanner` 构造时按
+                // `RegBank::owned_gp()` 一次性排除）。AST 通道没有寄存器家，13 个
+                // GP 号全在，所以重 clobber 的 asm 在两个通道上的容量正好差这几个号：
+                //
+                // 实测 `arch/x86/mm/fault.c` 的 `page_fault_oops`（`call_on_stack`：
+                // `2 outputs + 5 inputs`、8 个 GP clobber）—— 本函数今天随 `&*p`
+                // 放行进入 SSA 后绑了 4 个 callee-saved 家，池里只剩 1 个空闲号，
+                // 发射期报 `impossible constraint: inline asm has more GP operands
+                // than free registers (… 4 already owned …)`；整函数退 AST 后
+                // 正常（gcc 口径也是 13-8=5 个号刚好够）。
+                //
+                // 判据与 `AsmRegisterPlanner::GP_POOL`（13 号）同一口径，需求侧
+                // 只取**上界**（多算只会多退一个函数、丢一点优化，不会把挤爆的
+                // 函数放进 SSA 换一个错值或硬失败）。
+                let gp_need = asm_gp_reg_operand_count(output_constraints)
+                    + asm_gp_reg_operand_count(input_constraints);
+                let gp_clobbered = asm_gp_clobber_count(clobbers);
+                // 4 = `regalloc::POOL` 里可能被绑成「家」的池内号个数。
+                const GP_POOL_LEN: usize = 13;
+                const SSA_PINNED_MAX: usize = 4;
+                if gp_need + gp_clobbered + SSA_PINNED_MAX > GP_POOL_LEN {
+                    self.unsupported(&format!(
+                        "内联汇编的 GP 需求会挤爆 SSA 寄存器家（need={gp_need} + clobber={gp_clobbered} + pinned<={SSA_PINNED_MAX} > {GP_POOL_LEN}）：{asm_str}"
+                    ));
+                    return Operand::Int(0);
+                }
                 // 「只能接立即数」的 asm 操作数在 GCC 里不是值，而是**链接期常量契约**：
                 // 它的表达式必须原样活着给后端折。SSA 会把它值化成一个临时量（`&g` →
                 // `_taddr_1`），后端只看得到那个名字，`"i"` 再也折不出符号地址（实测
@@ -1763,7 +1779,15 @@ impl Builder {
                 // impossible constraint，-O0 走 AST 通道则正常）。因此这里把求值器的
                 // 结果记下来，降级时直接交 `Operand::Int(v)` —— 立即数契约要的本来就是
                 // 那个数值，表达式形态只是算出它的手段。
-                let mut imm_values: Vec<Option<i128>> = vec![None; inputs.len()];
+                //
+                // 「只能接立即数」的操作数除了数值，还常见**链接期符号**与**字符串字面量**：
+                // `BUG()` 的 `%c[fmt]` / `%c[file]` 是 `"i"(__FILE__)`（rodata 标签），
+                // `this_cpu_read` 的 `%a[var]` 是 `"i"(&pcp)`（符号地址）。这两类在 SSA
+                // 里都有现成形状，不必整函数逃：`Operand::Str`（重建回字符串字面量，后端
+                // 入池取 label）、`Operand::SymAddr`（重建侧按同一份约束表包回 `&sym`，后端
+                // 发符号立即数）。带偏移的符号地址（`&s.m` 且 m 不在偏移 0）SSA 无对应
+                // 形状，仍整退 AST —— `fs/open.i` 里 0 个，先不为它造新 IR。
+                let mut imm_ops: Vec<Option<Operand>> = vec![None; inputs.len()];
                 for (idx, e) in inputs.iter().enumerate() {
                     let imm_only = input_constraints.get(idx).is_some_and(|c| {
                         crate::codegen::shared::asm_constraints::constraint_is_immediate_only(c)
@@ -1772,20 +1796,38 @@ impl Builder {
                         continue;
                     }
                     match crate::const_eval::eval_full(e, false) {
-                        Ok(crate::const_eval::ConstValue::Int(v)) => imm_values[idx] = Some(v),
+                        Ok(crate::const_eval::ConstValue::Int(v)) => {
+                            imm_ops[idx] = Some(Operand::Int(v));
+                        },
+                        Ok(crate::const_eval::ConstValue::Float(f)) => {
+                            // 与 `eval_asm_operand` 同一口径：浮点立即数按截断后的整数发射。
+                            imm_ops[idx] = Some(Operand::Int(f.as_f64() as i128));
+                        },
+                        Ok(crate::const_eval::ConstValue::Str { data, .. })
+                        | Ok(crate::const_eval::ConstValue::Bytes { data, .. }) => {
+                            imm_ops[idx] = Some(Operand::Str(data));
+                        },
+                        Ok(crate::const_eval::ConstValue::Addr { name, offset: 0 }) => {
+                            // `&x` / 数组名 / 函数名。携带**对象类型**（`&x` 的指针层剥掉），
+                            // 重建侧据此发出 `&sym`。
+                            let obj_ty = match e.ty() {
+                                Type::Ptr(q) => q.base.clone(),
+                                other => other.clone(),
+                            };
+                            imm_ops[idx] = Some(Operand::SymAddr(name, obj_ty));
+                        },
                         _ => {
-                            // 符号地址（`&g`、函数名）折不出数值，只能保留表达式形态退
-                            // AST 通道 —— 那里 `&g` 还是表达式，后端能发重定位。
-                            self.unsupported(
-                                "asm 的「只能接立即数」操作数不是整型常量（SSA 值化会丢掉表达式形态）",
-                            );
+                            self.unsupported(&format!(
+                                "asm 的「只能接立即数」操作数不是链接期常量（SSA 无对应形状）：{:?}",
+                                asm_str
+                            ));
                             return Operand::Int(0);
                         },
                     }
                 }
                 // `"m"` / `"+m"` 操作数降级成**地址**，不是值。
                 //
-                // 为什么（报告 §5.27，实测 kernel `writel()`）：`"m"(*(volatile u32 *)addr)`
+                // 为什么（实测 kernel `writel()`）：`"m"(*(volatile u32 *)addr)`
                 // 走值通道时，volatile 读是不可消除的可观察事件，必须物化成临时值，
                 // 重建回 AST 就只剩 `Ident(_tN)`；发射侧把「是 Ident」读成「对象就住在
                 // 这个变量的帧槽里」，模板里的 `movl %0,%1` 于是写进**临时值的槽**。
@@ -1799,13 +1841,17 @@ impl Builder {
                 // 地址”就没人说得清 —— 这类「静默错值」的代价比一次 lea 高得多。
                 let mut input_ops: Vec<Operand> = Vec::with_capacity(inputs.len() + outputs.len());
                 for (idx, e) in inputs.iter().enumerate() {
-                    if let Some(v) = imm_values[idx] {
-                        // 立即数约束：交求值器算出的数值，别让常量树里的 lvalue 子表达式
-                        // 经 SSA 值化后变成临时量（原因见上面的 `imm_values` 注释）。
-                        input_ops.push(Operand::Int(v));
+                    if let Some(op) = &imm_ops[idx] {
+                        // 立即数约束：交链接期常量本身（数值/字符串/符号），别让常量树里
+                        // lvalue 子表达式经 SSA 值化后变成临时量（原因见上面的 `imm_ops`
+                        // 注释）。
+                        input_ops.push(op.clone());
                         continue;
                     }
-                    let raw = input_constraints.get(idx).map(String::as_str).unwrap_or("r");
+                    let raw = input_constraints
+                        .get(idx)
+                        .map(String::as_str)
+                        .unwrap_or("r");
                     if crate::codegen::shared::asm_constraints::constraint_prefers_memory(
                         raw,
                         raw.contains('+'),
@@ -1818,12 +1864,15 @@ impl Builder {
                 // `output_vars` 与 `outputs` 逐位对齐：不是 Ident 的输出（`*v`、`a[i]`、
                 // `s.f`）在 IR 里建不出 def，但**必须占一个 `None` 位**，否则后面的
                 // 写侧变量会整体上移一位，重建时把某个操作的地址换成另一个变量的名字
-                // （§5.11 的根因）。
+                // （根因）。
                 let mut output_vars: Vec<Option<SsaVar>> = Vec::with_capacity(outputs.len());
                 for (idx, out) in outputs.iter().enumerate() {
                     if output_constraints.get(idx).is_some_and(|c| c.contains('+')) {
                         // `+m` 是读—改—写的内存对象：与 inputs 侧同一条口径，存地址。
-                        let raw = output_constraints.get(idx).map(String::as_str).unwrap_or("");
+                        let raw = output_constraints
+                            .get(idx)
+                            .map(String::as_str)
+                            .unwrap_or("");
                         if crate::codegen::shared::asm_constraints::constraint_prefers_memory(
                             raw, true,
                         ) {
@@ -1883,17 +1932,96 @@ impl Builder {
                     Operand::Int(0)
                 }
             },
-            // 其余形态（`_Complex` 家族、VaArg、复合字面量、InitList、语句表达式、
+            // `({ … })`：值是块内**最后一条表达式语句**的值，其余部分是普通语句序。
+            //
+            // 为什么必须支持：内联器自己就用这个形状装强制内联的展开体
+            // （`opt.rs::inline_forced_call_as_stmt_expr`），而内核里 `READ_ONCE` /
+            // `min`/`max` 一类宏也是叶形。拒收它等于把帧最大的那批函数全部挡在
+            // SSA 与 regalloc 之外：实测 `fs/open.i` 有 23 个函数因此被拒，
+            // 含 `chown_common`(408 B)/`chmod_common`(296 B)/`vfs_open`(280 B)/
+            // `vfs_fallocate`(280 B)，帧总和只降 4%（要求 ≥10%）。
+            //
+            // 重建侧不需要 StmtExpr：IR 是扁平指令列表，`rebuild_block` 按指令序
+            // 重发语句，摊平后语义等价（块内声明随
+            // `ssa::lower::collect_local_decls` 统一在函数顶部声明，遮蔽语义由
+            // SSA 的名字版本与 `is_mem_only_object` 承担 —— 与普通嵌套块同一通路）。
+            Expr::StmtExpr { block, .. } => {
+                let (last, rest) = match block.items.split_last() {
+                    Some((last, rest)) => (Some(last), rest),
+                    None => (None, &block.items[..]),
+                };
+                self.lower_items(rest);
+                // 最后一条是表达式语句 ⇒ 它的值就是整个表达式的值；其余形态
+                // （声明 / 非表达式语句 / 空块）的值是 void，按 C 语义取 0。
+                let val = match last {
+                    Some(BlockItem::Stmt(Stmt::Expr { e, .. })) => self.lower_expr(e),
+                    Some(other) => {
+                        self.lower_items(std::slice::from_ref(other));
+                        Operand::Int(0)
+                    },
+                    None => Operand::Int(0),
+                };
+                if let Some(t) = target {
+                    // 值位置（`x = ({…})` / 实参）：把结果写进目标，与 `Expr::Ident`
+                    // 「常量也要落地」同一口径。
+                    self.emit(Inst {
+                        dest: Some(t.clone()),
+                        kind: InstKind::Bin {
+                            op: BinOp::Add,
+                            l: val.clone(),
+                            r: Operand::Int(0),
+                        },
+                        span: t.span.clone(),
+                    });
+                    self.define(t.clone());
+                    return Operand::Var(t);
+                }
+                val
+            },
+            // 其余形态（`_Complex` 家族、VaArg、复合字面量、InitList、
             // label 地址）在 SSA 里没有忠实表达：放弃整个函数的 SSA 化，而不是静默
             // 返 0（原因与实测见 `Builder::unsupported`）。这里必须是 catch-all：
             // 以后新增的 `Expr` 变体要落在「不优化」而不是「错值」这一边。
             other => {
                 self.unsupported(&format!(
-                    "表达式无法在 SSA 里忠实表达（{:?}）",
-                    expr_shape(other)
+                    "表达式无法在 SSA 里忠实表达（{}）：{}",
+                    expr_shape(other),
+                    crate::const_eval::ExprDebug(other)
                 ));
                 Operand::Int(0)
             },
+        }
+    }
+
+    /// `cond` 常量裁剪的护栏: 死分支里的 label 可能是外部 goto 的目标,
+    /// 裁剪后该 label 的 BB 永远不会被 lower (goto 侧按需创建, 只留空 BB)。
+    /// 这种情形不裁剪, 维持原路径。判据与 codegen 的
+    /// `Codegen::stmt_contains_label` 同口径 (标签是函数作用域的)。
+    fn stmt_has_label(stmt: &Stmt) -> bool {
+        match stmt {
+            Stmt::Label { .. } => true,
+            Stmt::Block { b, .. } => b.items.iter().any(|item| match item {
+                BlockItem::Stmt(s) => Self::stmt_has_label(s),
+                _ => false,
+            }),
+            Stmt::If { then_, else_, .. } => {
+                Self::stmt_has_label(then_) || else_.as_deref().is_some_and(Self::stmt_has_label)
+            },
+            Stmt::While { body, .. } | Stmt::Do { body, .. } => Self::stmt_has_label(body),
+            Stmt::For { body, .. } => Self::stmt_has_label(body),
+            Stmt::Switch { cases, prelude, .. } => {
+                prelude.iter().any(|item| match item {
+                    BlockItem::Stmt(s) => Self::stmt_has_label(s),
+                    BlockItem::Decl(_) => false,
+                }) || cases.iter().any(|c| {
+                    c.body.items.iter().any(|item| match item {
+                        BlockItem::Stmt(s) => Self::stmt_has_label(s),
+                        BlockItem::Decl(_) => false,
+                    })
+                })
+            },
+            Stmt::Invoke { call, .. } => Self::stmt_has_label(call),
+            _ => false,
         }
     }
 
@@ -1915,6 +2043,36 @@ impl Builder {
                 else_,
                 span: _,
             } => {
+                // 与 codegen 的 lower_if_statement 同口径: 编译期可求值的
+                // 常量条件只降被选中的分支, 不发射条件求值。
+                //
+                // SSA 管线旧实现无条件 `lower_expr(cond)`: 常量折叠于是
+                // 发生在 IR 上 —— SCCP/VRP 能把 Branch 的方向折掉, 但
+                // Branch 之前的 Call 指令被当作有副作用保留。dg-do link
+                // 用例 (builtin-round-roundeven.c 等) 因此在 -O2 的 .o 里
+                // 残留 roundeven 引用, 仅因 harness 带 -lm 才没暴露。
+                // 前置裁剪后 -O2 与 -O0 行为一致: 纯内建的常量调用彻底消失。
+                // 闸门与 opt.rs 的 fold_branches_block 同一条: 条件本身带可观察
+                // 副作用 (非纯内建) 时不裁, 条件求值必须保留。
+                if let Ok(cv) = crate::const_eval::eval_full(cond, false) {
+                    if crate::semantics::dropping_value_is_safe(cond) {
+                        let taken = match cv {
+                            crate::const_eval::ConstValue::Int(i) => i != 0,
+                            crate::const_eval::ConstValue::Float(f) => !f.is_zero(),
+                            _ => true,
+                        };
+                        let dead: Option<&Stmt> =
+                            if taken { else_.as_deref() } else { Some(then_.as_ref()) };
+                        if !dead.is_some_and(Self::stmt_has_label) {
+                            if taken {
+                                self.lower_stmt(then_);
+                            } else if let Some(el) = else_ {
+                                self.lower_stmt(el);
+                            }
+                            return;
+                        }
+                    }
+                }
                 let cond_o = self.lower_expr(cond);
                 let then_bb = self.func.unique_bb("if.then");
                 let else_bb = self.func.unique_bb("if.else");
@@ -2170,7 +2328,7 @@ impl Builder {
                     self.cur = dead;
                 }
             },
-            // P0-4 Phase 2: goto/label 支持
+            // goto/label 支持
             Stmt::Label { name, stmt, .. } => {
                 let label_name = name.name.clone();
                 // 创建 label BB (如果尚未创建)
@@ -2338,7 +2496,15 @@ impl Builder {
     }
 
     fn lower_block(&mut self, b: &Block) {
-        for item in &b.items {
+        self.lower_items(&b.items);
+    }
+
+    /// 块内项目列表的降级（`lower_block` 与 `Expr::StmtExpr` 共用）。
+    ///
+    /// 拆出来而不是各自写一份：语句表达式的块靠它与普通块走**同一条**声明/语句
+    /// 降级（`is_mem_only_object`、`PreservedDecl` 等旁路一处也不能少）。
+    fn lower_items(&mut self, items: &[BlockItem]) {
+        for item in items {
             match item {
                 BlockItem::Stmt(s) => self.lower_stmt(s),
                 BlockItem::Decl(Decl::Var(v)) => {
@@ -2444,10 +2610,17 @@ fn build_from_func_mode(f: &FuncDecl, analysis_only: bool) -> Option<Function> {
     // 里 —— 只读上面那一份，被它取址的局部就会被当成「没被取过址」而 SSA 化。
     // 实测 torture `pr115033.c` (`int r = 1; func t = {&r};` 经指针参数间接写 `r`):
     // 初值被当常量传播，`if (r)` 折叠成恒真直接 `ud2`。复合字面量同理。
-    for inst in probe.blocks.values().flat_map(|bb| bb.insts.iter()) {
-        if let InstKind::PreservedDecl { var } = &inst.kind {
-            if let Some(init) = &var.init {
-                addr_taken.extend(crate::ast_gvn::expr_addr_escaped_names(init));
+    //
+    // 有事实集时直接读 `FuncFacts.escaped_names`（同一真源、已含 PreservedDecl
+    // `&x`）；`DCC_FACTS_OFF=1` / 测试路径下保持旧的探针补扫。
+    if let Some(escaped) = crate::facts::escaped_names_for(f) {
+        addr_taken.extend(escaped);
+    } else {
+        for inst in probe.blocks.values().flat_map(|bb| bb.insts.iter()) {
+            if let InstKind::PreservedDecl { var } = &inst.kind {
+                if let Some(init) = &var.init {
+                    addr_taken.extend(crate::ast_gvn::expr_addr_escaped_names(init));
+                }
             }
         }
     }
@@ -2492,7 +2665,30 @@ fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> 
         &mut func.original_locals,
         &mut func.local_types,
         &mut func.local_quals,
+        &mut func.local_register_names,
     );
+    // 含局部 `register ... asm("...")` 声明的函数不进 SSA：显式寄存器家是用户写死的
+    // ABI 约定，而重建声明时 `register_name` 被清空、只有 GP 池号（rbx/r12/r14/r15）
+    // 会在 `apply_bindings` 里补回，其余绑定静默蒸发成任意分配号。
+    // 内核 `do_get_user_call` 的 `__val_gu asm("dx")` 是硬 ABI：值寄存器被换掉后
+    // `get_user_arg_ptr` 读到的 argv 指针是残值 ⇒ execve 全量 EFAULT（实测）。
+    // AST 通路对同一份源码发射正确（-O0 输出 RDX，已对照 gcc 验证）。
+    if !func.local_register_names.is_empty() {
+        if std::env::var("DCC_SSA_BAIL").is_ok() {
+            let mut names: Vec<String> = func
+                .local_register_names
+                .iter()
+                .map(|(v, r)| format!("{v}=asm(\"{r}\")"))
+                .collect();
+            names.sort();
+            eprintln!(
+                "[SSA] {} 不进管线：局部 register asm 绑定（SSA 不建模显式寄存器家）: {}",
+                f.name.name,
+                names.join(", ")
+            );
+        }
+        return None;
+    }
     let mut builder = Builder::new(func, addr_taken, analysis_only);
     for p in &f.params {
         if let Some(n) = &p.name {
@@ -2530,7 +2726,7 @@ fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> 
     // This enables SSA optimization passes to correctly analyze loop-carried
     // dependencies (induction variables, strength reduction, etc.).
     insert_loop_phis(&mut func);
-    // P0-4 Phase 2: Insert phi nodes at label BBs for goto targets
+    // Insert phi nodes at label BBs for goto targets
     insert_label_phis(&mut func, &builder.label_bbs, &builder.label_var_snapshots);
     // `goto *expr` 的边放在 phi 插入**之后**接：目标集合是全部 label BB，
     // 若在 phi 插入前接上，解释器主循环会得到 85×85 条两两互达的边，`is_back_edge`
@@ -2556,6 +2752,84 @@ fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> 
     // `find_loop_body_multi` 等分析沿 `preds` 反向走, 看到旧边就会把循环体算错。
     refresh_cfg(&mut func);
     Some(func)
+}
+
+/// 约束里的操作数有几个**要占一个 GP 池号**（上界口径，供 SSA 准入的容量判据用）。
+///
+/// 与发射端 `AsmRegisterPlanner::GP_POOL` 同一口径的只数「真的会去 `alloc_gp`」的类：
+/// * 立即数类（`constraint_is_immediate_only`）—— 模板里内联，不占号；
+/// * 内存类（`constraint_prefers_memory`）—— 走 lvalue 地址，不占号；
+/// * 非 GP 通道（`x`/`v`/`Y*`/`f`/`t`/`u`）—— XMM/MMX/x87。
+/// 具名匹配与 `"0"` 这类数字匹配本来能复用前一个操作数的号，这里**不**剔除：
+/// 多算只会让计数偏大（更保守地退 AST），不会把挤爆的函数放进 SSA。
+fn asm_gp_reg_operand_count(constraints: &[String]) -> usize {
+    use crate::codegen::shared::asm_constraints as ac;
+    constraints
+        .iter()
+        .filter(|c| {
+            let raw = c.as_str();
+            if ac::constraint_is_immediate_only(raw) {
+                return false;
+            }
+            if ac::constraint_prefers_memory(raw, raw.contains('+')) {
+                return false;
+            }
+            // 非 GP 通道：`x`(SSE) / `v`(任意向量) / `Y*`(MMX) / `f`/`t`/`u`(x87) 等。
+            !raw.chars()
+                .filter(|ch| ch.is_ascii_alphabetic() && !matches!(ch, '=' | '+'))
+                .any(|ch| matches!(ch, 'x' | 'v' | 'Y' | 'f' | 't' | 'u'))
+        })
+        .count()
+}
+
+/// clobber 名单里落在发射端 GP 池内的寄存器个数（去重）。
+///
+/// 池表与 `AsmRegisterPlanner::GP_POOL` 同源：`rax,rcx,rdx,rsi,rdi,r8-r11,rbx,r12,r14,r15`
+/// （`r13` 是帧基址、`rbp`/`rsp` 是帧/栈指针，不在池内）。子宽度别名归一到同一物理号。
+fn asm_gp_clobber_count(clobbers: &[String]) -> usize {
+    const POOL: [&str; 13] = [
+        "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rbx", "r12", "r14", "r15",
+    ];
+    let mut seen = std::collections::BTreeSet::new();
+    for c in clobbers {
+        let n = c.trim().trim_start_matches('%').to_ascii_lowercase();
+        let canon = match n.as_str() {
+            "rax" | "eax" | "ax" | "al" | "ah" => "rax",
+            "rcx" | "ecx" | "cx" | "cl" | "ch" => "rcx",
+            "rdx" | "edx" | "dx" | "dl" | "dh" => "rdx",
+            "rbx" | "ebx" | "bx" | "bl" | "bh" => "rbx",
+            "rsi" | "esi" | "si" | "sil" => "rsi",
+            "rdi" | "edi" | "di" | "dil" => "rdi",
+            other => {
+                // r8..r15 的 4/2/1 字节别名（`r8d`/`r8w`/`r8b`）。
+                let base = other
+                    .strip_suffix('d')
+                    .or_else(|| other.strip_suffix('w'))
+                    .or_else(|| other.strip_suffix('b'))
+                    .filter(|b| {
+                        b.len() >= 2
+                            && b.starts_with('r')
+                            && b[1..].chars().all(|ch| ch.is_ascii_digit())
+                    })
+                    .unwrap_or(other);
+                match base {
+                    "r8" => "r8",
+                    "r9" => "r9",
+                    "r10" => "r10",
+                    "r11" => "r11",
+                    "r12" => "r12",
+                    "r14" => "r14",
+                    "r15" => "r15",
+                    // `cc`/`memory`/xmm/st(…)/r13/rbp/rsp/未知：不进池。
+                    _ => continue,
+                }
+            },
+        };
+        if POOL.contains(&canon) {
+            seen.insert(canon);
+        }
+    }
+    seen.len()
 }
 
 #[cfg(test)]

@@ -20,8 +20,8 @@ freestanding code, toolchain test suites — where a fast, reviewable compiler b
 
 Status: **alpha**. Proven so far: whole-tree dcc build on Linux 7.1 x86_64 → `vmlinux`
 and a QEMU boot reaching `/init` (PVH entry; `bzImage` needs the 16-bit C backend dcc does
-not have yet, see `docs/kernel_build_guide.md` §8); self-hosting `dcc0 → dcc1 → dcc2`; GCC
-torture suite 100 % pass on x86_64 (§Testing).
+not have yet, see `docs/kernel_build_guide.md` 第 8 节); self-hosting `dcc0 → dcc1 → dcc2`; GCC
+torture suite 100 % pass on x86_64 (see Testing).
 
 | | |
 |---|---|

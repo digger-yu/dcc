@@ -1,4 +1,4 @@
-/* Phase 4: SysV AMD64 va_list — GP + SSE 浮点参数区 */
+/* SysV AMD64 va_list — GP + SSE 浮点参数区 */
 static long sum_values(int count, ...) {
     __builtin_va_list ap;
     long total = 0;

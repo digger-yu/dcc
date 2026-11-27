@@ -1,4 +1,4 @@
-/* M1.2: multi-file compilation - main module */
+/* multi-file compilation - main module */
 #include <stdio.h>
 
 extern int global_counter;

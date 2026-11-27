@@ -25,7 +25,7 @@ pub struct RegValue {
 ///
 /// This trait must be implemented by each backend (x86_64, AArch64, RISC-V, etc.)
 pub trait ExpressionExecutor: Sized {
-    // ========== BINARY OPERATIONS ==========
+    // BINARY OPERATIONS
 
     fn emit_binary_op(
         &self,
@@ -36,7 +36,7 @@ pub trait ExpressionExecutor: Sized {
         dest_reg: u8,
     ) -> ExprResult<()>;
 
-    // ========== UNARY OPERATIONS ==========
+    // UNARY OPERATIONS
 
     fn emit_unary_op(
         &self,
@@ -46,7 +46,7 @@ pub trait ExpressionExecutor: Sized {
         result_ty: &Type,
     ) -> ExprResult<()>;
 
-    // ========== TYPE CONVERSIONS ==========
+    // TYPE CONVERSIONS
 
     fn convert_float_to_int(
         &self,
@@ -74,7 +74,7 @@ pub trait ExpressionExecutor: Sized {
         bits_to: usize,
     ) -> ExprResult<()>;
 
-    // ========== MEMORY OPERATIONS ==========
+    // MEMORY OPERATIONS
 
     fn load_from_register(
         &self,
@@ -86,7 +86,7 @@ pub trait ExpressionExecutor: Sized {
 
     fn store_to_register(&self, src_reg: u8, addr_reg: u8, size: usize) -> ExprResult<()>;
 
-    // ========== REGISTER ALLOCATION ==========
+    // REGISTER ALLOCATION
 
     fn allocate_gpr(&mut self, ty: &Type) -> ExprResult<u8>;
 
@@ -94,7 +94,7 @@ pub trait ExpressionExecutor: Sized {
 
     fn spill_register(&mut self, reg: u8, stack_offset: i64) -> ExprResult<()>;
 
-    // ========== ADDITIONAL BACKEND HOOKS ==========
+    // ADDITIONAL BACKEND HOOKS
 
     fn load_immediate_constant(&mut self, value: u64, dest_reg: u8, ty: &Type) -> ExprResult<()>;
 

@@ -23,9 +23,7 @@ use crate::codegen::x86_64::Codegen;
 use crate::float80;
 
 impl Codegen {
-    // ════════════════════════════════════════════════════════════════════════════
-    // a6: `long double` 值通道的**单一判据**与 Layer0 原语
-    // ════════════════════════════════════════════════════════════════════════════
+    // `long double` 值通道的**单一判据**与 Layer0 原语
 
     /// **唯一判据**：该类型的 rvalue 是否交付在 x87 `st(0)`（而不是 xmm0）。
     ///
@@ -33,14 +31,14 @@ impl Codegen {
     /// 「`long double` 局部槽低 8 字节 = f64 位型、高 8 字节 = 0，rvalue 走 xmm0-f64」。
     /// 判据只有两条来源，**不得在任何调用点再叠加局部条件**：
     /// - `long double` 恒为真：80-bit 扩展精度无法由 xmm0-f64 通道无损承载；
-    /// - `_Imaginary(inner)` 按 inner 通道：inner=LongDouble 时真（P4 V2），
+    /// - `_Imaginary(inner)` 按 inner 通道：inner=LongDouble 时真，
     ///   其余内型跟随标量浮点规则（SSE 默认走 xmm0）；
     /// - 其余浮点类型仅在 `-mno-sse` 目标下为真 —— 复用既有 x87 通路，
     ///   不新造第二套并行约定。
     pub fn float_in_st0(&self, ty: &Type) -> bool {
         match ty {
             Type::LongDouble => true,
-            // P4: 虚数内型沿用其标量通道。IL D 已在 gen_imaginary_binop_ld
+            // 虚数内型沿用其标量通道。IL D 已在 gen_imaginary_binop_ld
             // 与 gen_unary 中把 rvalue 放到 st(0), 不应被当成 int 经 fild 重写。
             Type::Imaginary(inner) => self.float_in_st0(&inner.base),
             // `-mno-sse` 只把 float/double 改道 x87；整数/指针/聚合/向量仍走
@@ -59,7 +57,7 @@ impl Codegen {
     pub fn is_scalar_float_channel_ty(&self, ty: &Type) -> bool {
         match ty {
             Type::Float | Type::Double | Type::LongDouble | Type::Float128 => true,
-            // P4 V4: imaginary 内型按内型判。
+            // imaginary 内型按内型判。
             Type::Imaginary(inner) => self.is_scalar_float_channel_ty(&inner.base),
             _ => false,
         }
@@ -314,23 +312,6 @@ impl Codegen {
     /// 调用前：整数在 `src`（默认 rax）、float/double 在 xmm0（sse 模式）或 st(0)（-mno-sse）、
     /// `long double` 在 st(0)。本函数是双通道交界的**唯一入口**。
     pub fn emit_operand_to_st0(&mut self, ty: &Type, src: u8) {
-        // D336：源是复数时，交界的**另一侧**不是「整个复数」而是它的实部 —— 先按
-        // 唯一出处 `complex_to_scalar_take_real` 取实部（整型/`float`/`double` 分别
-        // 落在 rax/xmm0/st(0)），再走下面这唯一一份通道交界判据。这条臂之前不存在，
-        // `long double f(void){ return vc; }` 于是把复数配对地址当整数 `fild` 上栈
-        // （实测 140732930338904.0，gcc 给实部 1.5）。
-        let src_owned;
-        let ty = match ty {
-            Type::Complex(inner) => {
-                self.emit_complex_real_to_own_channel(src, &inner.base);
-                if matches!(&inner.base, Type::LongDouble) {
-                    return; // 实部本来就落在 st(0)
-                }
-                src_owned = inner.base.clone();
-                &src_owned
-            },
-            t => t,
-        };
         if self.float_in_st0(ty) {
             return; // 已在 st(0)
         }
@@ -524,7 +505,14 @@ impl Codegen {
         self.gen_float_cmp_x87_core(op, ty, l, r, false);
     }
 
-    fn gen_float_cmp_x87_core(&mut self, op: BinOp, ty: &Type, l: &Expr, r: &Expr, signaling: bool) {
+    fn gen_float_cmp_x87_core(
+        &mut self,
+        op: BinOp,
+        ty: &Type,
+        l: &Expr,
+        r: &Expr,
+        signaling: bool,
+    ) {
         let is_ld = matches!(ty, Type::LongDouble);
         // 固定 16 字节: 既够装 tbyte, 又保证嵌套求值里 `call` 时 rsp 仍 16 字节对齐
         // （旧代码非 ld 时用 8, 会在比较表达式含调用时把对齐破坏给被调方）。
@@ -552,13 +540,13 @@ impl Codegen {
         }
         self.emit_insn(&Insn::add_rsp_imm(save_bytes as i64)); // add rsp, 16
                                                                // 现在 st(0) = l, st(1) = r
-        // fcomip/fucomip st(0), st(1): 比较 st(0) vs st(1), 设置 EFLAGS, 弹出 st(0)
+                                                               // fcomip/fucomip st(0), st(1): 比较 st(0) vs st(1), 设置 EFLAGS, 弹出 st(0)
         self.emit_insn(&Insn::x87_fixed(0xDF, if signaling { 0xF1 } else { 0xE9 }));
-                                                      // 实测（fnstsw 读 TOP 位）：FUCOMIP 只弹**一次**，
-                                                      // 弹出的是左操作数，右操作数仍留在 st(0)。不弹掉它，
-                                                      // 每个浮点比较就漏一层 x87 栈（8 层后溢出成静默错值，
-                                                      // 表现为“前 7 次比较正确、第 8 次开始全错”）。
-                                                      // `fstp st(0)` 不修改 EFLAGS，所以可以安全放在 setcc 之前。
+        // 实测（fnstsw 读 TOP 位）：FUCOMIP 只弹**一次**，
+        // 弹出的是左操作数，右操作数仍留在 st(0)。不弹掉它，
+        // 每个浮点比较就漏一层 x87 栈（8 层后溢出成静默错值，
+        // 表现为“前 7 次比较正确、第 8 次开始全错”）。
+        // `fstp st(0)` 不修改 EFLAGS，所以可以安全放在 setcc 之前。
         self.emit_x87_fstp_st0();
         self.emit_x87_setcc_flags(op);
     }
@@ -710,7 +698,7 @@ impl Codegen {
         }
     }
 
-    /// 把 `fucomip` 留下的 CF/ZF/PF 翻译成 rax = 0/1（x87 与 SSE 无序比较共用这一份标志翻译真源）。
+    /// 把 `fucomip` 留下的 CF/ZF/PF 翻译成 rax = 0/1。
     ///
     /// x87 比较**没有 SF**，因此 `setl/setg` 一类有符号 cc 不可用；而 unordered
     /// 时 ZF=PF=CF=1，所以 `<`/`<=`/`==`/`!=` 必须额外用 PF 排除 unordered，
@@ -890,15 +878,13 @@ impl Codegen {
                     _ => CondCode::Eq,         // sete  (ZF=1) —— EqEq 与 Ne 共用
                 };
                 self.emit_insn(&Insn::setcc_reg(cc, 0)); // setcc al
-                // PF 的暂存借用 **rax 自己的高字节**: `%cl` 看着免费, 但 rcx 是第四个整型实参,
-                // `%r11b` 也可能是寄存器分配正绑着的家 —— 两者都完全可能在这次比较之外
-                // 还活着, 而比较的结果本来就占着 rax, `%ah` 是唯一确定无害的槽。
-                self.emit_insn(
-                    &Insn::raw_bytes(&[0x0F, 0x9B, 0xE4]).with_gas("setnp %ah".to_string()),
-                );
-                self.emit_insn(
-                    &Insn::raw_bytes(&[0x20, 0xE0]).with_gas("and %ah, %al".to_string()),
-                ); // and al, ah → 排除 unordered
+                self.emit_insn(&Insn::setcc_reg(CondCode::Np, 1)); // setnp cl  (PF=0 → 1)
+                self.emit_insn(&Insn::alu_rm_reg_reg(
+                    crate::codegen::x86_64::opcode::AluOp::And,
+                    crate::codegen::shared::asm_operand::Width::B8,
+                    0,
+                    1,
+                )); // and al, cl  → 排除 unordered
                 if invert {
                     // xor al, 1 = 34 01 (no REX). 80 /6 ib would grow the insn; keep raw.
                     self.emit_insn(&Insn::raw_bytes(&[0x34, 0x01]));
@@ -943,9 +929,7 @@ impl Codegen {
         }
     }
 
-    // ════════════════════════════════════════════════════════════════════════════
     // x87 FPU 指令發射 (-mno-sse 模式專用)
-    // ════════════════════════════════════════════════════════════════════════════
 
     /// x87 fld: 加載內存到 st(0)
     /// float (32-bit): D9 /0, double (64-bit): DD /0, long double (80-bit): DB /5
@@ -1104,7 +1088,7 @@ impl Codegen {
         // x87 fld [rip+disp32] 是 6 字节指令 (disp32 @ byte 2),
         // 不同于 SSE movsd/movss 的 8 字节 (disp32 @ byte 4)。
         //
-        // 起始 pc 在发射后取：发射入口可能在本条之前插入存出（区内家 S4），
+        // 起始 pc 在发射后取：发射入口可能在本条之前插入存出（区内家），
         // 发射前拿的 `pos()` 会被推前，补丁就落到上一条中间。
         if let Some(at) = self.emit_insn_head(&Insn::raw_bytes(&[opcode, modrm, 0, 0, 0, 0])) {
             self.x87_float_refs.push((at, off as u64));

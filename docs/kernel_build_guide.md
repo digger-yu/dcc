@@ -21,12 +21,12 @@
   `.config` 一起拆，多付几十分钟，却不改变任何判据。
 * **正确性不靠 clean，靠产物级判据**：`kernel_purge_stale_objects.sh` 按「`.o` mtime 早于
   dcc 二进制」+「`.comment=GCC`」两条二进制级判据删对象，正好覆盖「换编译器必须重编」的
-  全部需求（§5.1、§5.2）。它等价于「只对受影响的 TU 做 clean」。
-* **磁盘不是 clean 的理由**：构建中腾空间用 §8 的 `--cache-prune-minutes` / `--only 1`，
+  全部需求（第 5.1 节、第 5.2 节）。它等价于「只对受影响的 TU 做 clean」。
+* **磁盘不是 clean 的理由**：构建中腾空间用 第 8 节 的 `--cache-prune-minutes` / `--only 1`，
   删的是可重建缓存与死重量，编译进度全部保留。
 
 唯一的例外是**判据本身已经不可信**：`.cmd` 与产物对不上、`/dev/null` 被换成普通文件
-（§5.10）、同一个 `O=` 目录被别的 CC 动过（§5.5）这类「这棵树说不清」的情况，才允许
+（第 5.10 节）、同一个 `O=` 目录被别的 CC 动过（第 5.5 节）这类「这棵树说不清」的情况，才允许
 clean 重建，且要在报告里写明触发原因。
 
 ## 1. 前置
@@ -37,7 +37,7 @@ clean 重建，且要在报告里写明触发原因。
 | 依赖 | `build-essential make bc flex bison libssl-dev libelf-dev`；引导验证需 `qemu-system-x86_64` |
 | dcc | 本仓库 `cargo build --release -j2` → `target/release/dcc` |
 | 并行度 | 一律 `-j2` / `--test-threads=2`（内存小的机器上更高会 OOM） |
-| 磁盘 | 全量构建 + include 缓存可达数十 GB，见 §7 |
+| 磁盘 | 全量构建 + include 缓存可达数十 GB，见 第 7 节 |
 
 gcc 在这里只有一个身份：**对照基线**（`--partial` 的逐字节对拍、产物差异判定）。它不是构建工具，
 构建里一旦被起起来，验收装置的 gcc 陷阱会以退出码 99 当场失败。
@@ -61,7 +61,7 @@ bash scripts/kernel_pvh_verify.sh --boot     # QEMU -kernel vmlinux，验到 Run
 
 配置里必须成立的四条：`CONFIG_PVH=y`、`CONFIG_ACPI_SLEEP` / `CONFIG_IA32_EMULATION` /
 `CONFIG_COMPAT` 全关。关掉这三项正是为了让 16/32 位 C 语料（`arch/x86/boot/**`、
-`realmode/rm/**`、vdso32）不进这条链 —— dcc 没有 16 位 C 后端（见 §8）。配置用
+`realmode/rm/**`、vdso32）不进这条链 —— dcc 没有 16 位 C 后端（见 第 8 节）。配置用
 `$(KERNEL_TREE)/scripts/config` 改，不用 `sed`：`ACPI_SLEEP` 没有 prompt，`sed` 写进去会被
 `olddefconfig` 按 `default y` 拉回来。
 
@@ -80,7 +80,7 @@ delegates:  0        # 包装器日志里的 GCC-DELEGATE 行数
 验收装置里这两条命令是全部实质，需要绕过脚本时照抄：
 
 ```bash
-# 配置：与构建用同一个 CC，否则 kbuild 会按 $(CC) --version 重写 .config（见 §5.5）
+# 配置：与构建用同一个 CC，否则 kbuild 会按 $(CC) --version 重写 .config（见 第 5.5 节）
 make -C "$KERNEL_TREE" O="$BUILD" CC=/root/dcc/scripts/dcc-kernel-cc.sh \
      HOSTCC=/root/dcc/scripts/dcc-host-wrapper.sh HOSTLD=ld defconfig
 make -C "$KERNEL_TREE" O="$BUILD" CC=… HOSTCC=… localmodconfig < <(yes "")
@@ -133,7 +133,7 @@ kbuild 的 `if_changed` 只比命令行字符串，句子里写的是包装器�
 旧 `.o` 会原样留在 `vmlinux` 里。所以**先 purge 再 make**；只做第 3 步会得到一棵说不清版本、
 也不可复现的混版树。purge 不是 `make clean`：`include/generated`、宿主工具、`.config` 都保留。
 
-验收通过之前（§0），这三步是唯一允许的重编方式：不要用 `make clean` 代替 purge，
+验收通过之前（第 0 节），这三步是唯一允许的重编方式：不要用 `make clean` 代替 purge，
 否则每修一个 dcc 缺陷就要多付一次全量 prepare 与本轮已完成的全部编译。
 
 ### 5.2 只影响一部分对象时按签名定向作废
@@ -197,6 +197,17 @@ gcc 产物。判断时**不要 grep `gcc` 子串**：`-I/usr/lib/gcc/…` 会让
 误报）。跑 `bash scripts/runtime_closure.sh --audit`：它取每个 `.cmd` 的 `savedcmd_` 行，只看
 `:=` 后的首个 token，`gcc` / `gcc-N` / `cc1` / `cc1plus` 即判污染。
 `arch/x86/kernel/{cet,ibt_selftest}.o` 就是这样在定向编译时留在树里的。
+
+全树版门禁是 `bash scripts/runtime_closure.sh --audit-cc1`：除 ``.cmd`` 首 token 外还扫产物的
+`.comment`（`GCC: (` 与 `.GCC.command.line`，候选须 `readelf -S` 复核）。**不在 `vmlinux`
+依赖图上的构建输入照样要干净**：实测一轮 `make vmlinux` 会漏掉 7 个 host 工具
+（`gen_crc*table` / `mktables` / `mkregtable` / `xe_gen_wa_oob` / `conmakehash` /
+`pnmtologo`）与 18 个 dtbo 测试件，它们的 `.cmd` 停在更早的 gcc 构建上。重编时两个坑：
+直接点文件目标（`lib/crc/gen_crc64table`、`drivers/clk/….dtbo`）会得到
+`Nothing to be done`，必须按**目录目标**（`make lib/crc/ …`）构建；而构建目录会因
+`tools/objtool/objtool` 比对象新而把目录内所有 `.o` 全部重编（见
+`kernel_build_with_wrappers.sh` 的增量体检警告），内置对象一旦变新就要重新拼 archive、
+`vmlinux.a` 与重链。过程与数字见报告 第 8.21 节。
 
 ### 5.6 include 缓存与「同名头文件」解析
 
@@ -341,7 +352,7 @@ dd if=/dev/zero of=/dev/null bs=1M count=4 2>/dev/null; stat -c '%F %s' /dev/nul
 ```
 
 修好后必须重新 `olddefconfig` + `syncconfig` 才能把丢掉的项目捡回来（`auto.conf` 比
-`.config` 旧时构建会用旧配置，见 §5.1）。`run15.sh` 的配置守卫把这一步自动化了。
+`.config` 旧时构建会用旧配置，见 第 5.1 节）。`run15.sh` 的配置守卫把这一步自动化了。
 
 ### 5.11 构建脚本的配置守卫
 
@@ -351,7 +362,7 @@ dd if=/dev/zero of=/dev/null bs=1M count=4 2>/dev/null; stat -c '%F %s' /dev/nul
 2. 断言 `/dev/null` 是字符设备；
 3. 断言 `include/config/auto.conf` 里关键项：`STACKPROTECTOR_STRONG`、`RANDSTRUCT_FULL`、
    `TRIM_UNUSED_KSYMS`、`KCOV`、`UBSAN`、`CC_MS_EXTENSIONS` 都在，`CONFIG_KASAN` 不在
-   （本轮取舍见 §9）；
+   （本轮取舍见 第 9 节）；
 4. 陷阱目录（`gcc`/`cc`/`g++`/`c++`/`clang`/`ld.bfd` 一律 `exit 99`）在**第一条 make
    之前**就进 `PATH`。
 
@@ -361,7 +372,7 @@ dd if=/dev/zero of=/dev/null bs=1M count=4 2>/dev/null; stat -c '%F %s' /dev/nul
 
 第 4 条的坑：clean 过的树上 `syncconfig` 会自己建 `scripts/basic/fixdep`、
 `scripts/kconfig/conf` 等 host 工具。陷阱晚建一步，这一步就用上系统 gcc，`.cmd`
-从此留着 gcc（§5.5）。
+从此留着 gcc（第 5.5 节）。
 
 ### 5.12 混版树与 modpost 的 10 条上限：什么时候必须回到默认 purge
 
@@ -395,9 +406,18 @@ bash scripts/kernel_scan_jump_table.sh "$BUILD/vmlinux"     # 期望 ok=N bad_no
 bash scripts/kernel_frame_hist.sh "$BUILD"                  # 序言帧分布（对照 gcc 树）
 bash scripts/kernel_cc_asm_repro.sh                         # @cc 不可见输出绑定检查
 bash scripts/runtime_closure.sh --audit                     # 每个 .cmd 的首 token 必须是 dcc 包装器
+bash scripts/runtime_closure.sh --audit-cc1                 # 同上 + 产物 .comment 全树；含 host 工具/dtbo
 bash scripts/runtime_closure.sh --stress                    # -smp 4 + virtio-net，两侧 26 行 RT|/MOD| 逐字节比
+bash scripts/kernel_boot_gate.sh                            # gate 档：到 /init 即 PASS，panic 在 /init 之前算失败
+INITRD_GZ=… bash scripts/kernel_boot_gate.sh --target       # target 档：debug_pagealloc=on + gzip，必须出现 init 收尾标记
 readelf -SW "$BUILD/vmlinux" | grep -E 'altinstr|jump_table'
 ```
+
+**两档启动门禁的判据不同**：gate 档只要到 `/init`；target 档还要求 init 自己打印完收尾标记
+（`DCC kernel: user space is alive`）才判 PASS。这条不是形式主义：陈旧 initramfs 里旧版
+init 的 `main` 直接 `return 0`，会在 `/init` 之后 0.19 s 触发 `WARNING: kernel/exit.c:902` +
+`Attempted to kill init`，只看「到 `/init`」会把假 PASS 判成通过（详见报告 第 8.23.2 节）。
+换 initramfs 后先用 `sha256sum` 对一下里面 `init` 的哈希，别拿昨天的 cpio 压新 gz。
 
 objtool 是链接路径的一部分，每个对象都过；它的 `error` 会直接让 `--build` 失败，
 不需要单独跑。反汇编某个符号：
@@ -448,7 +468,7 @@ dcc 被 OOM 杀，构建变成「杀了重编」的死循环。
 
 ```bash
 export DCC_CODEGEN_THREADS=1     # 配合 make -j8
-export ulimit -s 262144         # objtool 递归校验需要，见 §6
+export ulimit -s 262144         # objtool 递归校验需要，见 第 6 节
 ```
 
 实测（6 个并发 `arch/x86/kvm/cpuid.c`，8 核）：默认 8 线程 700 s，上限 2 →
@@ -467,7 +487,7 @@ bash scripts/cleanup_disk.sh --cache-prune-minutes 90   # 构建中途腾磁盘�
 也不要整删缓存（正在命中的条目会全部重算），按 mtime 切掉旧条目只造成 miss，
 不影响正确性。`df -h /` 每轮复跑。
 
-验收未通过时腾磁盘同样不许 clean（§0）：这一阶段唯一合法的「释放」是删缓存、删旧轮次日志
+验收未通过时腾磁盘同样不许 clean（第 0 节）：这一阶段唯一合法的「释放」是删缓存、删旧轮次日志
 和可重建中间件，编译产物本身只按 purge 的判据删。
 
 ## 9. 已知限制
@@ -482,7 +502,7 @@ bash scripts/cleanup_disk.sh --cache-prune-minutes 90   # 构建中途腾磁盘�
   「全量 allmodconfig」= 约 2.6 万个编译单元，`make vmlinux` 与 `make all` 在这里
   是同一件事；想只编内核自带部分得先关掉 TRIM_UNUSED_KSYMS。
   当前进度、逐轮结局与剩余阻塞项（`net/bridge/br_multicast.c`、`drivers/iio/adc/ti-tsc2046.c`）
-  见 [验证报告 §8](dcc-kernel-build-verify-report.md) 与 `O=` 目录下的 `run15.sh`。
+  见 [验证报告 第 8 节](dcc-kernel-build-verify-report.md) 与 `O=` 目录下的 `run15.sh`。
 * **内核 GCOV 只保证链接，不产出 `.gcda`**：`-D__KERNEL__` 时 dcc 在每个 TU 里用
   私有的静态 counter 数组（`__dcc_gcov_counters[idx]++`），不再调用需要
   `<stem>.gcovrt.c` 的 `__dcc_gcov_counter_inc`（kbuild 不会编译那个文件）。
@@ -495,7 +515,7 @@ bash scripts/cleanup_disk.sh --cache-prune-minutes 90   # 构建中途腾磁盘�
   `TRIM_UNUSED_KSYMS`、`KCOV`、`UBSAN`、`-fms-anonymous-structs` 全部保留。恢复办法：
   `cp .config.with_kasan .config && make olddefconfig syncconfig`，然后**全树重编**
   （`-fsanitize=kernel-address` 写在 `.cmd` 里，配置一变 `asm-offsets.h` 也跟着变，
-  见 §5.5）。
+  见 第 5.5 节）。
 
 ## 10. 诊断开关
 
@@ -504,12 +524,12 @@ bash scripts/cleanup_disk.sh --cache-prune-minutes 90   # 构建中途腾磁盘�
 `DCC_OPT_SKIP=<pass>`（跳过单个优化 pass，反向验证杠杆）、`DCC_FOLD_TRACE=1`、
 `DCC_CPROP_TRACE=1`（块级常量传播：逐函数的 `[cprop] fn=… dt=…ms` + 每一轮块的候选表）、
 `DCC_CPROP_COUNT=1`（整 TU 汇总：`[cprop-count] fns/blocks/items/dt`，看 3^depth 是否复发，
-见 §5.8）、
+见 第 5.8 节）、
 `DCC_DUMP_LEFTOVER=1`、`DCC_DCE_TRACE=<fn>`、`DCC_EMIT_TRACE=1`、`DCC_TRACE_SKIP=1`（`.skip` 测距）、
 `DCC_DEBUG_PACK=1`（include 缓存的 pack 状态）、
-`DCC_INCLUDE_TRACE=1`（每条 `#include` 的 `[inc] lvl=<n> written=<名字> -> <真实路径>`，见 §5.6）、
+`DCC_INCLUDE_TRACE=1`（每条 `#include` 的 `[inc] lvl=<n> written=<名字> -> <真实路径>`，见 第 5.6 节）、
 `DCC_STATIC_INIT_TRACE=1`（E1006 时逐项展开静态初始化器，定位哪个成员不是常量）、
-`DCC_TYPE_CYCLE_TRACE=1`（打印真正回指自己的类型记录名，见 §5.7）。
+`DCC_TYPE_CYCLE_TRACE=1`（打印真正回指自己的类型记录名，见 第 5.7 节）。
 
 `DCC_SKIP_AI_BODY=1` 只能用于排障：它把「该展开却展不开」的形状从编译错误变成链接错误，不能当修复用。
 

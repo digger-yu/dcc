@@ -1,4 +1,4 @@
-/* M2.3: integer promotion and implicit conversion rules */
+/* integer promotion and implicit conversion rules */
 #include <stdio.h>
 #include <stdint.h>
 

@@ -1,4 +1,4 @@
-/* complex.h 函数 pass-through (Section 11.2)
+/* complex.h 函数 pass-through
  * 验证 cproj / cabs / creal / cimag / conj / csqrt / cexp 等被
  * dcc 发射为外部符号 (走 libm).
  * 编译为 -c 后, 用 nm 检查符号表中包含这些函数名. */

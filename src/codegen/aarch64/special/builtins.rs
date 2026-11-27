@@ -153,13 +153,10 @@ impl Aarch64Codegen {
             Some(&o) => o,
             None => return,
         };
-        // gp_offset = 命名 GP 参数数 * 8 (跳过 x0.. 中的命名参数)
-        let gp_start = self.va_gp_offs * 8;
-        self.mov_w0_imm(gp_start as u32);
+        // gp_offset = 0
+        self.mov_w0_imm(0);
         self.emit_str_x(0, 31, ap_off as u32, 4); // str w0, [sp, #ap_off]
-                                                  // fp_offset = 命名 FP 参数数 * 8
-        let flt_start = self.va_flt_offs * 8;
-        self.mov_w0_imm(flt_start as u32);
+                                                  // fp_offset = 0
         self.emit_str_x(0, 31, (ap_off + 4) as u32, 4); // str w0, [sp, #ap_off+4]
                                                         // overflow_arg_area = sp + frame_bytes
         self.mov_x_reg_sp_off(9, self.frame_bytes);
@@ -186,7 +183,7 @@ impl Aarch64Codegen {
         let done = self.fresh_label("va_int_done");
         // bge overflow
         self.emit_bcond(&overflow, 0xa); // GE = 0xa
-                                         // ---- 寄存器保存区路径 ----
+                                         // 寄存器保存区路径
                                          // x1 = reg_save_area (从 va_list[16])
         self.emit_ldr_x(1, 9, 16, 8);
         // x0 = x1 + x0 (reg_save_area + gp_offset)
@@ -198,7 +195,7 @@ impl Aarch64Codegen {
         self.emit_add_imm_w(1, 1, 8);
         self.emit_str_x(1, 9, 0, 4); // str w1, [x9, #0]
         self.b(&done);
-        // ---- 溢出区路径 ----
+        // 溢出区路径
         self.emit_label_raw(&overflow);
         // x1 = overflow_arg_area (从 va_list[8])
         self.emit_ldr_x(1, 9, 8, 8);
@@ -228,7 +225,7 @@ impl Aarch64Codegen {
         let done = self.fresh_label("va_flt_done");
         // bge overflow
         self.emit_bcond(&overflow, 0xa); // GE = 0xa
-                                         // ---- 寄存器保存区路径 ----
+                                         // 寄存器保存区路径
                                          // x1 = reg_save_area + 64 (float 保存区起始)
         self.emit_ldr_x(1, 9, 16, 8); // x1 = reg_save_area
         self.emit_add_imm_x(1, 1, 64); // x1 += 64
@@ -242,7 +239,7 @@ impl Aarch64Codegen {
         self.emit_add_imm_w(1, 1, 8);
         self.emit_str_x(1, 9, 4, 4); // str w1, [x9, #4]
         self.b(&done);
-        // ---- 溢出区路径 ----
+        // 溢出区路径
         self.emit_label_raw(&overflow);
         // x1 = overflow_arg_area (从 va_list[8])
         self.emit_ldr_x(1, 9, 8, 8);
@@ -272,7 +269,7 @@ impl Aarch64Codegen {
         let done = self.fresh_label("va_dbl_done");
         // bge overflow
         self.emit_bcond(&overflow, 0xa); // GE = 0xa
-                                         // ---- 寄存器保存区路径 ----
+                                         // 寄存器保存区路径
                                          // x1 = reg_save_area + 64 (float 保存区起始)
         self.emit_ldr_x(1, 9, 16, 8); // x1 = reg_save_area
         self.emit_add_imm_x(1, 1, 64); // x1 += 64
@@ -286,7 +283,7 @@ impl Aarch64Codegen {
         self.emit_add_imm_w(1, 1, 8);
         self.emit_str_x(1, 9, 4, 4); // str w1, [x9, #4]
         self.b(&done);
-        // ---- 溢出区路径 ----
+        // 溢出区路径
         self.emit_label_raw(&overflow);
         // x1 = overflow_arg_area (从 va_list[8])
         self.emit_ldr_x(1, 9, 8, 8);

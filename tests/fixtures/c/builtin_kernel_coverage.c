@@ -1,4 +1,4 @@
-/* Test newly added builtins for kernel coverage (P0-6)
+/* Test newly added builtins for kernel coverage 
  * Verifies: __builtin_ffs, __builtin_dynamic_object_size,
  *           __builtin_extract_return_addr, __builtin_isdigit,
  *           __builtin_preserve_access_index, __builtin_alloca_uninitialized

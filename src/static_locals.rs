@@ -4,7 +4,6 @@
 // 收集 static local 变量信息, 输出结构化的 StaticLocalMap.
 // 后端消费此结果进行代码生成, 不再自行扫描 AST.
 
-use crate::ast::QualifierFlags;
 use crate::ast::*;
 use std::collections::HashMap;
 
@@ -43,14 +42,6 @@ pub struct StaticLocalInfo {
     pub order: u32,
     /// 是否需要运行时初始化 (由后端注册阶段回填)
     pub needs_runtime_init: bool,
-    /// `D824`：这一枚块作用域 `static` 有没有 `_Thread_local` 那枚说明符。
-    /// 从前整仓没有这一格（`src/ir.rs` 的 static local 账把 `is_tls` 写死 `false`）⇒
-    /// 块作用域 TLS 落 `.data`/`OBJECT`，全线程共用一枚（实测三枚线程打 `1 3 2`，gcc 打 `1 1 1`）。
-    pub is_thread_local: bool,
-    /// 🔴 `D742` 的第二位读者要的那枚旗：块作用域 `static` 自己带不带 `const`。
-    /// 名册判「这名字能不能取值」时必须读到它，否则实测豁免面当场多拒 ——
-    /// `void f(void){ static const int k = 1; static int h = k; }` gcc `rc=0` 落产物。
-    pub quals: QualifierFlags,
 }
 
 /// 所有 static local 的分析结果.
@@ -249,8 +240,6 @@ fn collect_from_block(
                         span_col: v.name.span.col,
                         order,
                         needs_runtime_init: false,
-                        is_thread_local: v.is_thread_local,
-                        quals: v.quals,
                     };
                     map.by_function
                         .entry(func_name.to_string())
@@ -335,7 +324,10 @@ fn collect_from_stmt(map: &mut StaticLocalMap, func_name: &str, s: &Stmt, counte
             collect_from_stmt(map, func_name, body, counter);
         },
         Stmt::Switch {
-            expr, cases, prelude, ..
+            expr,
+            cases,
+            prelude,
+            ..
         } => {
             collect_from_expr(map, func_name, expr, counter);
             collect_from_block(map, func_name, prelude, counter);
@@ -345,7 +337,9 @@ fn collect_from_stmt(map: &mut StaticLocalMap, func_name: &str, s: &Stmt, counte
         },
         Stmt::Label { stmt, .. } => collect_from_stmt(map, func_name, stmt, counter),
         Stmt::GotoIndirect { expr, .. } => collect_from_expr(map, func_name, expr, counter),
-        Stmt::AsmGoto { outputs, inputs, .. } => {
+        Stmt::AsmGoto {
+            outputs, inputs, ..
+        } => {
             for e in outputs.iter().chain(inputs.iter()) {
                 collect_from_expr(map, func_name, e, counter);
             }

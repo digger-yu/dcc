@@ -1,6 +1,6 @@
 /* 夹具：内联展开在**死臂**里留下的标号（尤其是 `asm goto` 的落点）不该挡住恒假支塌缩。
  *
- * 现场（§5.0o）：`include/linux/jump_label.h` 的 `static_branch_unlikely()` 写成
+ * 现场：`include/linux/jump_label.h` 的 `static_branch_unlikely()` 写成
  *   if (__builtin_types_compatible_p(typeof(*x), struct static_key_true))
  *           branch = arch_static_branch_jump(&(x)->key, false);
  *   else if (…struct static_key_false…) branch = arch_static_branch(&(x)->key, false);

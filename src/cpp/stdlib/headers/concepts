@@ -1,4 +1,3 @@
-#pragma once
 // <concepts> - dcc++ C++ 标准库
 // C++20 concepts 库: 常用 concept 定义.
 //

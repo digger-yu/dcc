@@ -3,7 +3,7 @@
 // 为什么单独成文件 (而不是塞进 tests/integration.rs):
 //   integration.rs 已 23k 行, 且它的关注点是"编出来的语义对不对"。本文件守的是
 //   另一条独立性质 —— "同一输入连跑多次, 字节是否全等"。这条性质在 -O2 上失守过
-//   (P0-d「构建不可复现」): SSA 管线把 `original_locals: HashSet<String>` 的
+//   (「构建不可复现」): SSA 管线把 `original_locals: HashSet<String>` 的
 //   **进程随机迭代序**写进重建 AST 的局部变量声明序, 后端再按声明序分配栈槽,
 //   于是 `.text` 里出现 `lea -72(%r13)` ↔ `lea -80(%r13)` 的单字节抖动。
 //
@@ -350,7 +350,7 @@ int many(void) {
 ///
 /// 判据要「整文件相同」而不是「只看 `.text`」，所以夹具刻意不含字符串/浮点字面量 ——
 /// N10（并行 `.rodata` 按 worker 内部化）会改 `.rodata` 与符号地址，那还挂着，
-/// 见 `docs/p12-physreg-spill-design.md` §11.13 的 N10 行与 §11.24。
+/// 见 `docs/p12-physreg-spill-design.md` N10 行与。
 #[test]
 fn parallel_codegen_preserves_program_level_facts() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

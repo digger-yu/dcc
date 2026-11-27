@@ -58,7 +58,7 @@ pub fn parse_asm_constraint_flags(constraint: &str) -> (bool, bool, bool, Option
 /// Check if constraint prefers memory operand
 ///
 /// 判据本体在 `codegen::shared::asm_constraints`：SSA 往返（降级成地址 / 包回左值）
-/// 读的是同一份表，两边分叉就是「写进帧槽而不是 MMIO」（报告 §5.27）。
+/// 读的是同一份表，两边分叉就是「写进帧槽而不是 MMIO」。
 pub fn asm_constraint_prefers_memory(constraint: &str, is_inout: bool) -> bool {
     crate::codegen::shared::asm_constraints::constraint_prefers_memory(constraint, is_inout)
 }
@@ -251,8 +251,8 @@ pub fn parse_explicit_reg_name(name: &str) -> Option<ExplicitRegInfo> {
 }
 
 /// Parse register name → (index, width_bits, AT&T name without %).
-/// 名字表只有一份（`abi/regnames.rs`，Phase 6.1）：这里以前是 `emit/expr/utils.rs`
-/// 那份的逐字拷贝（本轮逐条对拍：名字、号、位宽、规范名全同），两者一起演化就会
+/// 名字表只有一份（`abi/regnames.rs`）：这里以前是 `emit/expr/utils.rs`
+/// 那份的逐字拷贝（名字、号、位宽、规范名全同），两者一起演化就会
 /// 漂移。strict 口径（不认 `%`、不认大写、不认 APX）由 `NAME_FORMS_STRICT` 描述。
 fn parse_reg_name_bits(name: &str) -> Option<(u8, u8, &'static str)> {
     crate::codegen::x86_64::abi::regnames::lookup_reg_name(
@@ -322,7 +322,7 @@ pub fn asm_reg_modifier_subst(val: &str, modifier: char) -> Option<String> {
         'a' => sz,
         _ => return None,
     };
-    // 号→名只有一份表（`abi/regnames.rs`，Phase 6.1 的后半）。
+    // 号→名只有一份表（`abi/regnames.rs`）。
     crate::codegen::x86_64::abi::regnames::att_name_of_num(idx, bits)
 }
 
@@ -525,7 +525,7 @@ pub fn asm_reg_is_gpr(sz: u8) -> bool {
     sz <= 64
 }
 
-// 号→名（AT&T 形态）住在 `abi/regnames.rs`（Phase 6.1 的后半）。这里以前是
-// 一份 68 条的本地副本，与 `emit/expr/utils.rs` 里那一份逐字相同（本轮对拍过），
+// 号→名（AT&T 形态）住在 `abi/regnames.rs`。这里以前是
+// 一份 68 条的本地副本，与 `emit/expr/utils.rs` 里那一份逐字相同（对拍过），
 // 两份各自演化就会漂移 —— 第四份（`codegen/asm_event.rs` 的四张宽度表）正是
 // 已经漂移的那一份。

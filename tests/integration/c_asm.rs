@@ -243,11 +243,7 @@ int main(void) {\n\
     assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
     let run = Command::new(&exe).output().expect("run exe");
     let _ = fs::remove_file(&exe);
-    assert_eq!(
-        run.status.code(),
-        Some(0),
-        "asm 输出没有写回 `v`（相邻字面量约束被截断？）"
-    );
+    assert_eq!(run.status.code(), Some(0), "asm 输出没有写回 `v`（相邻字面量约束被截断？）");
 }
 
 #[test]
@@ -295,11 +291,7 @@ int main(void) {\n\
     assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
     let run = Command::new(&exe).output().expect("run exe");
     let _ = fs::remove_file(&exe);
-    assert_eq!(
-        run.status.code(),
-        Some(0),
-        "两个内存操作数共享了地址寄存器（后者盖掉前者？）"
-    );
+    assert_eq!(run.status.code(), Some(0), "两个内存操作数共享了地址寄存器（后者盖掉前者？）");
 }
 
 #[test]
@@ -510,8 +502,11 @@ fn asm_register_binding_yields_to_address_escape() {
     let source = include_str!("../fixtures/asm/asm_register_binding_escape.c");
     for flag in ["-O0", "-O2", "-O3"] {
         let (output, exe) = run_compile_and_run_flags("asm-reg-bind-escape", source, &[flag]);
-        assert!(output.status.success(), "{flag}: stderr: {}",
-            String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{flag}: stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(run_exe(&exe), 0, "{flag}: 地址逸出的 register asm 变量丢了值");
         let _ = fs::remove_file(exe);
     }
@@ -538,7 +533,8 @@ fn asm_register_binding_owns_its_register() {
     let body = extract_function_body(&asm_text, "pinned");
     assert!(body.contains("mov %rax, %rbx"), "绑定的变量必须真的住在 %rbx 里:\n{body}");
     assert!(
-        body.contains("mov %rbx, -16(%r13)"),
+        body.lines()
+            .any(|l| l.trim_start().starts_with("mov %rbx, -") && l.contains("(%r13)")),
         "绑定过 %rbx 的函数必须保存它, 否则毁掉调用者存放在里面的值:\n{body}"
     );
     // file-scope 的绑定是第三条路：`compile_func` 开头就把绑定写进表，而位图在其后
@@ -547,13 +543,39 @@ fn asm_register_binding_owns_its_register() {
     // 只要存在 `register long gv asm("r14")`，每个函数都必须真的保存 %r14。
     // 修前实测整份目标文件里 `mov %r14,-0x20(%r13)`（4d 89 75 e0）出现 **0 次** ——
     // 保存被 patch_callee_saves 改成了 nop，而函数体确实在往 %r14 里写。
+    // 只通配 disp8：判据要钉的是「序言里有这条保存」，不是帧布局给的偏移。
     let (text, _disasm) = compile_legacy_asm_object("asm-reg-bind-owns-obj", source);
-    assert_bytes_present(&text, &[0x4d, 0x89, 0x75, 0xe0], "序言保存 %r14");
-    assert_bytes_present(&text, &[0x49, 0x89, 0x5d, 0xf0], "序言保存 %rbx");
+    assert_bytes_present_pattern(
+        &text,
+        &[Some(0x4d), Some(0x89), Some(0x75), None],
+        "序言保存 %r14",
+    );
+    assert_bytes_present_pattern(
+        &text,
+        &[Some(0x49), Some(0x89), Some(0x5d), None],
+        "序言保存 %rbx",
+    );
+    // 缺陷 6：绑定的号同时是**模板/被调方的硬 ABI** 时，`"=r"` 输出必须真的落在那个
+    // 号上。修前 -O2：SSA 往返把 `register_name` 清空，输出被改发到别的号，模板写进
+    // %rdx 的 77 没人读 —— 内核 `do_get_user_call` 的 `__val_gu asm("dx")` 因此让
+    // `get_user_arg_ptr` 拿到残值（实测 execve 全量 EFAULT）。判据钉「从 %rdx 读回」。
+    // 必须显式走 -O2：SSA 管线只在优化档运行，默认档不经过它 —— 只看默认档就是当年
+    // 这个洞没被抓住的原因。
+    let (build2, asm_o2) = run_asm_output_test_flags("asm-reg-bind-owns-o2", source, "-O2");
+    assert!(build2.status.success(), "stderr: {}", String::from_utf8_lossy(&build2.stderr));
+    let rdx_body = extract_function_body(&asm_o2, "rdx_hard_abi_output");
+    assert!(
+        rdx_body.contains("movq $77, %rdx"),
+        "模板按硬 ABI 写 %rdx，夹具本身不能改动:\n{rdx_body}"
+    );
+    assert!(
+        rdx_body.contains("mov %rdx, %rax"),
+        "绑定到 %rdx 的变量必须从 %rdx 读回（SSA 往返不得把家清空）:\n{rdx_body}"
+    );
 }
 
 /// 内联汇编的 clobber 名单是「本条 asm 之后这些号的内容不保证」的宣告：谁此刻正把值
-/// 放在那儿，谁就必须被保住（P12 Phase 5.2a）。
+/// 放在那儿，谁就必须被保住。
 ///
 /// 两类主人各自只在某些档位坏：变量的家只在 -O2/-O3 存在（自动分配发生在 SSA 管线里），
 /// 而表达式栈机的溅出槽与档位无关 —— 修前实测 `-O0` 就坏。所以逐档与 gcc 对照。
@@ -599,19 +621,46 @@ fn asm_clobber_guards_the_register_that_holds_a_value() {
     );
     let temp = extract_function_body(&asm_text, "temp_across_clobber");
     assert_wraps("temp_across_clobber", &temp, "movq $7777, %rbx");
-    // Phase 5.1 起右操作数暂存号不再固定 %rcx：分配器在延伸池（r8/r9）里选号，
-    // 所以乘积的两个操作数一个在溅出槽号（%rbx）一个在选出来的暂存号（实测 %r8）。
-    // 判据保留原意——「守护后溅出槽的值还能被乘回」——但接受任意号组合。
-    let has_imul_rbx = temp.contains("imul %r8, %rbx") || temp.contains("imul %rbx, %r8");
-    assert!(
-        has_imul_rbx,
-        "溅出槽跨 asm 后必须还能从同一个号读回值（否则守护只是把错值挪了个地方）:\n{temp}"
-    );
+    // 值所在号有两条合法路，判据同时接受、且各钉各的约束：
+    //   * 栈机通道（HEAD 形态）：`q+r` 落在溅出槽 %rbx，跨 asm 由 push/pop 守护
+    //     （上面的 assert_wraps 已钉住包裹关系），asm 之后从同一个号乘回；
+    //   * SSA 通道（本函数在语句表达式/asm 立即数准入修好后进入）：`q+r` 被安排到
+    //     asm **之后**求值，不再跨 asm，而是跨后面的 `call g` —— 值放在调用者保存号
+    //     （实测 %r12）里，序言必须保存过它。
+    // 两条都要求同一件事：乘积的目的号必须是「有保障的号」——要么被守护的 %rbx，
+    // 要么序言保存过的调用者保存号；不许是没人管的一般号。
+    let imul = temp
+        .lines()
+        .find(|l| l.contains("imul"))
+        .unwrap_or_else(|| panic!("没找到乘积指令:\n{temp}"));
+    let dst = imul
+        .split(|c: char| !(c == '%' || c.is_ascii_alphanumeric()))
+        .rfind(|t| t.starts_with('%'))
+        .unwrap_or_else(|| panic!("乘积指令里没有寄存器操作数:\n{temp}"));
+    if dst == "%rbx" {
+        // 栈机形态：守护包裹由 assert_wraps 负责，这里只需要确认值是 asm 之后
+        // 才从同一个号读回的（防止「守护把错值挪了个地方」）。
+    } else {
+        assert!(
+            ["%r12", "%r14", "%r15"].contains(&dst),
+            "跨调用/asm 的值只能放在被守护的 %rbx 或调用者保存号上，实测目的号 {dst}:\n{temp}"
+        );
+        assert!(
+            temp.lines()
+                .any(|l| l.trim_start().starts_with(&format!("mov {dst}, -"))),
+            "调用者保存号 {dst} 必须在序言里被保存（否则毁掉调用者的值）:\n{temp}"
+        );
+    }
 }
 
 /// 守护把 `%rsp` 在 asm 体内下推 8×N 字节，而本后端要求「体内每个 call 点 rsp ≡ 0 (mod 16)」：
 /// `emit/stmt.rs` 里 pr44575 的教训就是跳调用多压 8 字节让 libc 的 `movaps` 当场崩。所以
-/// 奇数个守护 push 必须配一次 `sub/add rsp, 8`，偶数个不得配（P12 Phase 5.2a）。
+/// 奇数个守护 push 必须配一次 `sub/add rsp, 8`，偶数个不得配。
+///
+/// 注意守护有**两条通道**（见 `temp_across_clobber` 的注释）：栈机通道把被毁号 push/pop
+/// 守住（改 %rsp，需要上述补偿）；SSA 通道把值留在帧槽、asm 之后才落回（**不改 %rsp**，
+/// 也就不该出现补偿）。本夹具在 -O2 走后者，因此不能用「必须出现 `sub $8`」当判据 ——
+/// 那是通道相关的假判据，真判据是下面逐 call 点的位移累加。
 ///
 /// 这条不与 gcc 对照 stdout：在 inline asm 里 `call` 一个函数是 GCC 文档明确不支持的写法
 /// （实测 gcc 连活变量都保不住，返回一个栈地址），参照系只能是本后端自己的 ABI 不变式。
@@ -630,11 +679,7 @@ fn asm_clobber_guard_keeps_call_sites_aligned() {
         let (rc, out, _) = run_exe_bounded(&exe);
         // 139 = SIGSEGV，正是对齐没补上时的形态（探针实测：手动在 call 前 subq $8, %rsp 就崩）
         assert_eq!(rc, 0, "{flag}: 读数不对或崩了（139=SIGSEGV 即对齐未补）");
-        assert_eq!(
-            String::from_utf8_lossy(&out),
-            "r1=10 r2=140\n",
-            "{flag}: 守护把值保错了"
-        );
+        assert_eq!(String::from_utf8_lossy(&out), "r1=10 r2=140\n", "{flag}: 守护把值保错了");
         let _ = std::fs::remove_file(&exe);
     }
 
@@ -662,13 +707,21 @@ fn asm_clobber_guard_keeps_call_sites_aligned() {
                     off -= 8;
                 }
             } else if let Some(rest) = l.strip_prefix("sub $") {
-                if let Some(n) = rest.split(",").next().and_then(|x| x.trim().parse::<i64>().ok()) {
+                if let Some(n) = rest
+                    .split(",")
+                    .next()
+                    .and_then(|x| x.trim().parse::<i64>().ok())
+                {
                     if rest.contains("%rsp") {
                         off += n;
                     }
                 }
             } else if let Some(rest) = l.strip_prefix("add $") {
-                if let Some(n) = rest.split(",").next().and_then(|x| x.trim().parse::<i64>().ok()) {
+                if let Some(n) = rest
+                    .split(",")
+                    .next()
+                    .and_then(|x| x.trim().parse::<i64>().ok())
+                {
                     if rest.contains("%rsp") {
                         off -= n;
                     }
@@ -692,21 +745,24 @@ fn asm_clobber_guard_keeps_call_sites_aligned() {
         assert!(calls >= 1, "{name}: 一个 call 都没看到 ⇒ 对齐判据是空跑");
     }
     // 守护个数驱动补对齐：奇数配、偶数不配（后者若也配就把对齐又弄坏了）。
-    let one = extract_function_body(&asm_text, "one_guarded");
-    assert!(
-        one.contains("sub $8, %rsp") && one.contains("add $8, %rsp"),
-        "一个守护 push 必须配一次对齐补偿（本夹具实测：少它就是 SIGSEGV）:\n{one}"
-    );
-    let two = extract_function_body(&asm_text, "two_guarded");
-    assert!(
-        two.contains("sub $8, %rsp") && two.contains("add $8, %rsp"),
-        "三个守护 push（rbx/r8/r12，含延伸池家 r8）是奇数，必须配一次对齐补偿:\n{two}"
-    );
+    //
+    // 但「配不配补偿」只对**栈机通道**成立：SSA 通道不再 push 守护，值从帧槽直接读，%rsp 自始至终
+    // 只被 `sub $N`/`add $N`（N 已 16 对齐）动过，不需要补偿。所以这里只钉两条与通道无关
+    // 的性质：
+    //   1) 补偿必须**成对**，不许留半个 `sub $8`（只写字符串比对最容易漏的形态）；
+    //   2) 若真的出现了 `sub $8`，它必须是**奇数个守护 push** 换来的 —— 而这一条在上面
+    //      逐 call 点位移里已经被更强地验过（多配/少配都会让某个 call 点不整除）。
+    for name in ["one_guarded", "two_guarded"] {
+        let body = extract_function_body(&asm_text, name);
+        let subs = body.lines().filter(|l| l.trim() == "sub $8, %rsp").count();
+        let adds = body.lines().filter(|l| l.trim() == "add $8, %rsp").count();
+        assert_eq!(subs, adds, "{name}: 对齐补偿必须成对（sub $8={subs}, add $8={adds}）:\n{body}");
+    }
 }
 
 /// 跳得出的 `asm goto` 守不住一个正被它毁掉的号 ⇒ 必须点名（E0317）：既不能静默给错值，
 /// 也不能插一对「跳走那条路永远不执行」的 push/pop（那会把 `%rsp` 永久下推，后续每个
-/// call 点都错位）。P12 Phase 5.2a 的边界。
+/// call 点都错位）。该判据的边界。
 ///
 /// 今天能走到这条判据上的只有用户自己写的 `register asm("rbx")` + 同一函数里
 /// `::: "rbx"` 的 `asm goto`：溅出槽已由函数入口的 `ban_escaping_asm_regs` 移出池，
@@ -743,7 +799,12 @@ fn escaping_asm_goto_clobbering_a_held_register_is_an_error() {
     );
     let (rc, out, _) = run_exe_bounded(&exe);
     let _ = std::fs::remove_file(&exe);
-    assert_eq!(rc, 0, "被守护的绑定变量必须仍是 42（139=SIGSEGV 则是守护弄坏了对齐）: {}", String::from_utf8_lossy(&out));
+    assert_eq!(
+        rc,
+        0,
+        "被守护的绑定变量必须仍是 42（139=SIGSEGV 则是守护弄坏了对齐）: {}",
+        String::from_utf8_lossy(&out)
+    );
 }
 
 /// 保留号的判据（E0318）：`%r13` 是本后端的帧基址（`-fno-omit-frame-pointer` 下还有 `%rbp`），
@@ -809,7 +870,8 @@ fn reserved_frame_registers_are_rejected_not_silently_dropped() {
     let (rc, out, _) = run_exe_bounded(&exe);
     let _ = std::fs::remove_file(&exe);
     assert_eq!(
-        rc, 0,
+        rc,
+        0,
         "读回来的值必须在栈地址附近（否则那个别名是静默错的）：{}",
         String::from_utf8_lossy(&out)
     );
@@ -841,11 +903,7 @@ fn register_asm_binding_is_only_pinned_where_asm_can_observe_it() {
         );
         let (rc, out, _) = run_exe_bounded(&exe);
         let _ = std::fs::remove_file(&exe);
-        assert_eq!(
-            rc, 0,
-            "{flag}: 降级后的值语义必须与源一致：{}",
-            String::from_utf8_lossy(&out)
-        );
+        assert_eq!(rc, 0, "{flag}: 降级后的值语义必须与源一致：{}", String::from_utf8_lossy(&out));
     }
 
     // 2) 有初值但进了 asm 操作数 ⇒ 保留号照旧拒绝。
@@ -888,7 +946,8 @@ fn register_asm_binding_is_only_pinned_where_asm_can_observe_it() {
         return v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11 + v12 + v13 + x + a0;\n\
     }\n";
     for flag in ["-O2", "-O3"] {
-        let (output, obj) = run_object_test_flags(&format!("regasm-pressure{flag}"), pressure, &[flag]);
+        let (output, obj) =
+            run_object_test_flags(&format!("regasm-pressure{flag}"), pressure, &[flag]);
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         let _ = std::fs::remove_file(obj);
         assert!(
@@ -898,7 +957,7 @@ fn register_asm_binding_is_only_pinned_where_asm_can_observe_it() {
     }
 }
 
-/// 内联 asm 的操作数落进 callee-saved 号时，那个号必须登记回占用真源（Phase 6.1）：
+/// 内联 asm 的操作数落进 callee-saved 号时，那个号必须登记回占用真源：
 /// 否则序言那条保存会被 `patch_callee_saves` 改成 nop，本函数毁掉**调用者**存在 %rbx 里的
 /// 值（固定约束 `"b"` 这条通路）；而操作数多于九个 caller-saved 号时，旧实现会「复用已发出
 /// 的号」（十个 `"=r"` 输出实测得 64，第十个落在第一个的家上）。
@@ -920,7 +979,8 @@ fn asm_operand_in_callee_saved_keeps_the_prologue_save() {
     let f = extract_function_body(&asm_text, "asm_add_b");
     assert!(!f.is_empty(), "asm_add_b 应在产物里（否则下面的判据是空跑）");
     assert!(
-        f.contains("mov %rbx, -16(%r13)"),
+        f.lines()
+            .any(|l| l.trim_start().starts_with("mov %rbx, -") && l.contains("(%r13)")),
         "操作数住进 %rbx 的函数必须真的保存它；这句被 patch_callee_saves 改成 nop 就等于\n\
          本函数毁掉调用者的 %rbx（实测：调用方跨过这个调用后 v 不再是 1000）：\n{f}"
     );
@@ -1018,7 +1078,7 @@ fn asm_output_on_indexed_lvalue_is_written_back() {
 /// 编得出来、也跑得起来，唯一的行为后果就是「写到了别人的位段上」。
 ///
 /// 历史上 -O2/-O3 另有一个与本夹具无关的既有缺陷（跨 `noinline` 调用的全局写被丢），
-/// 当时由一条 xfail 用例单独钉住。那条缺陷已随 §5.11 的 SSA 输出一族修好：
+/// 当时由一条 xfail 用例单独钉住。那条缺陷已随 SSA 输出一族修好：
 /// `InlineAsm::output_vars` 计入 `non_propagatable_names` 的版本普查后，asm 前面对
 /// 同一基名的写不再被当成无读者的死存储。按 xfail 自己留的话（「若已修好，请把本用例
 /// 并进上面那条绿灯对照」），四个档位现在全部并进来。
@@ -1276,7 +1336,7 @@ fn s_output_roundtrips_through_gas_for_small_vector() {
 /// 静态检查全绿，只有真的跑去读那个地址才炸。现场是内核 `native_load_tr_desc()`
 /// 的 `asm volatile("ltr %w0"::"q" (GDT_ENTRY_TSS*8))`：编成 `ltr (%rax)` 后
 /// PVH 启动读线性地址 0x40，在 `cpu_init_exception_handling+0xe50` 以 #DF 收场
-/// （报告 §5.19）。同一种错法在 `rdfsbase`/`rdgsbase` 家族里也在。
+/// 同一种错法在 `rdfsbase`/`rdgsbase` 家族里也在。
 ///
 /// 判据是 GAS：它的编码（包括 `str`/`sldt` 要 0x66、`ltr`/`lldt`/`verr`/`verw`
 /// 不要）就是约定，而且它同时也把“无意义的空 REX”钉住 —— 空 0x40 不改变语义，
@@ -1331,15 +1391,7 @@ fn descriptor_and_fsgsbase_register_forms_match_gas_encoding() {
     // 是 `mov %ax`），那不是本用例的判据，混进来只会把真问题淹掉。助记符白名单
     // 保证只比 `0F 00 /x` 与 `F3 0F AE /x` 这两组。
     const WATCHED: [&str; 10] = [
-        "ltr",
-        "lldt",
-        "str",
-        "sldt",
-        "verr",
-        "verw",
-        "rdfsbase",
-        "rdgsbase",
-        "wrfsbase",
+        "ltr", "lldt", "str", "sldt", "verr", "verw", "rdfsbase", "rdgsbase", "wrfsbase",
         "wrgsbase",
     ];
     fn insn_lines(obj: &std::path::Path, func: &str) -> Vec<String> {
@@ -1378,7 +1430,7 @@ fn descriptor_and_fsgsbase_register_forms_match_gas_encoding() {
     let _ = fs::remove_file(&text_obj);
 }
 
-/// `lock cmpxchg16b %[ptr]`（`0F C7 /1`）的两个判据（报告 §5.20）：
+/// `lock cmpxchg16b %[ptr]`（`0F C7 /1`）的两个判据：
 ///
 ///   1. **REX.W 决定是不是 16 字节形式**：不带 W 的 `0F C7 /1` 是 cmpxchg8b
 ///      （比较 EDX:EAX、交换 8 字节），带 W 才是 cmpxchg16b（RDX:RAX、16 字节）。
@@ -1423,7 +1475,7 @@ fn cmpxchg16b_double_is_rexw_and_avoids_fixed_regs() {
     assert!(s.status.success(), "-S compile stderr: {}", String::from_utf8_lossy(&s.stderr));
 
     // `-S` 文本单独查一档：内存操作数必须带 `%`（`(%r12)` 而非 `(r12)`）。
-    // 少了它就是符号 `r12`，GAS 报 undefined symbol —— §5.20 的文本路径缺陷。
+    // 少了它就是符号 `r12`，GAS 报 undefined symbol —— 文本路径缺陷。
     let asm_text = fs::read_to_string(&asm_path).unwrap_or_default();
     let text_cmpxchg: Vec<&str> = asm_text
         .lines()
@@ -1462,7 +1514,11 @@ fn cmpxchg16b_double_is_rexw_and_avoids_fixed_regs() {
         direct_lines, text_lines,
         "`-c` 直发对象与 `-S`→GAS 的 cmpxchg 指令不一致\n direct: {direct_lines:?}\n gas:    {text_lines:?}"
     );
-    assert_eq!(direct_lines.len(), 1, "dcc_cmpxchg128 里应恰好一条 cmpxchg，实际 {direct_lines:?}");
+    assert_eq!(
+        direct_lines.len(),
+        1,
+        "dcc_cmpxchg128 里应恰好一条 cmpxchg，实际 {direct_lines:?}"
+    );
     let line = &direct_lines[0];
     assert!(
         line.contains("cmpxchg16b"),
@@ -1498,7 +1554,7 @@ fn cmpxchg16b_double_runtime_matches_gcc() {
     );
 }
 
-/// 池耗尽时地址 scratch 借号 + `push`/`pop`（报告 §5.43 #45）：四个池号全被活值
+/// 池耗尽时地址 scratch 借号 + `push`/`pop`：四个池号全被活值
 /// 占着时，旧实现兜底 `return 12` 静默复用持有 `disk` 的 `%r12`，内核
 /// `__blk_mq_alloc_disk` 于是返回 `disk+0x160`，boot 在 `add_disk_fwnode` 读
 /// `disk->queue` 时 #PF（address 0x10）。
@@ -1533,18 +1589,17 @@ fn asm_mem_scratch_borrows_when_pool_exhausted() {
     );
 
     // 只留判据关心的助记符：空格全部去掉，比较形态而不是排版。
-    let lines: Vec<String> = harness::objdump_insns_of(
-        &obj,
-        "borrow_test",
-        &["sub", "add", "push", "pop", "lock"],
-    )
-    .iter()
-    .map(|l| l.replace(' ', ""))
-    .collect();
+    let lines: Vec<String> =
+        harness::objdump_insns_of(&obj, "borrow_test", &["sub", "add", "push", "pop", "lock"])
+            .iter()
+            .map(|l| l.replace(' ', ""))
+            .collect();
     let pool = ["%rbx", "%r12", "%r14", "%r15"];
     let mut borrowed: Option<&str> = None;
     for i in 0..lines.len() {
-        let Some(reg) = lines[i].strip_prefix("push") else { continue };
+        let Some(reg) = lines[i].strip_prefix("push") else {
+            continue;
+        };
         if !pool.contains(&reg) {
             continue;
         }
@@ -1574,7 +1629,7 @@ fn asm_mem_scratch_borrows_when_pool_exhausted() {
 }
 
 /// 池耗尽且四个号都被同一条 asm 的 clobber 点名 → 没有可借的号：必须 fail-closed
-/// （E0311，不出对象），而不是静默退回某个活值号给出错值（报告 §5.43 #45）。
+/// （E0311，不出对象），而不是静默退回某个活值号给出错值。
 #[test]
 fn asm_mem_scratch_pool_exhaustion_fails_closed() {
     let source = include_str!("../fixtures/asm/asm_mem_scratch_exhausted.c");
@@ -1752,7 +1807,9 @@ void self_iret(void)
     assert!(dump.status.success(), "objdump -dr failed");
     let disasm = String::from_utf8_lossy(&dump.stdout);
     assert!(
-        disasm.lines().any(|l| l.contains("R_X86_64_32S") && l.contains(".text+")),
+        disasm
+            .lines()
+            .any(|l| l.contains("R_X86_64_32S") && l.contains(".text+")),
         "push $1f 必须发 R_X86_64_32S 到 .text 节符号: {disasm}"
     );
     assert_disasm_present(&disasm, "iretq");
@@ -1784,7 +1841,9 @@ int main(void) { return 0; }
     assert!(dump.status.success(), "objdump -d failed");
     let disasm = String::from_utf8_lossy(&dump.stdout);
     assert!(
-        disasm.lines().any(|l| l.contains("push") && l.contains("$0x40")),
+        disasm
+            .lines()
+            .any(|l| l.contains("push") && l.contains("$0x40")),
         "ET_EXEC 下 push 目标应为 0x400000 段内绝对地址: {disasm}"
     );
     assert_eq!(rc, 0);
@@ -2105,7 +2164,7 @@ fn asm_extended_compiles_without_nop_fallback() {
     assert!(!stderr.contains("emitted as nop"), "unexpected mini-asm nop fallback: {stderr}");
 }
 
-/// M13.1: asm 约束扩展 (含 XMM "x" 输入 prepare + 写回)
+/// asm 约束扩展 (含 XMM "x" 输入 prepare + 写回)
 #[test]
 fn asm_constraints_ext_compiles_and_runs() {
     let source = include_str!("../fixtures/asm/asm_constr.c");
@@ -2174,7 +2233,7 @@ fn asm_paravirt_boot_compiles_without_nop_fallback() {
     assert!(!stderr.contains("emitted as nop"), "unexpected mini-asm nop fallback: {stderr}");
 }
 
-/// 完整指令子集 (M13): AVX/AVX2/AVX-VNNI + AES-NI/SHA + FMA/F16C + TSX + AMX
+/// 完整指令子集 AVX/AVX2/AVX-VNNI + AES-NI/SHA + FMA/F16C + TSX + AMX
 #[test]
 fn asm_avx_aes_fma_tsx_compiles_without_nop_fallback() {
     let source = include_str!("../fixtures/asm/asm_avx.c");
@@ -2224,7 +2283,7 @@ fn asm_bmi_compiles_without_nop_fallback() {
     assert!(!stderr.contains("emitted as nop"), "unexpected mini-asm nop fallback: {stderr}");
 }
 
-/// Phase 2: 操作数模式补全 — 所有新加的操作数组合
+/// 操作数模式补全 — 所有新加的操作数组合
 #[test]
 fn asm_operand_patterns_compiles_without_nop_fallback() {
     let source = include_str!("../fixtures/asm/asm_operand_patterns.c");
@@ -2234,7 +2293,7 @@ fn asm_operand_patterns_compiles_without_nop_fallback() {
     assert!(!stderr.contains("emitted as nop"), "unexpected mini-asm nop fallback: {stderr}");
 }
 
-/// Phase 2: 远跳转/远调用 — 所有远跳转指令
+/// 远跳转/远调用 — 所有远跳转指令
 #[test]
 fn asm_far_jumps_compiles_without_nop_fallback() {
     let source = include_str!("../fixtures/asm/asm_far_jumps.c");
@@ -2244,7 +2303,7 @@ fn asm_far_jumps_compiles_without_nop_fallback() {
     assert!(!stderr.contains("emitted as nop"), "unexpected mini-asm nop fallback: {stderr}");
 }
 
-/// Phase 2: GlobalAsm/asm goto 残余 — 所有间接跳转/段前缀组合
+/// GlobalAsm/asm goto 残余 — 所有间接跳转/段前缀组合
 #[test]
 fn asm_global_asm_compiles_without_nop_fallback() {
     let source = include_str!("../fixtures/asm/asm_global_asm.c");
@@ -2341,8 +2400,7 @@ fn asm_warning_location_maps_to_real_source_line() {
     let src_path = work.join("asm_warn_loc.c");
     fs::write(&hdr_path, include_str!("../fixtures/asm/asm_warn_loc.h"))
         .expect("write header fixture");
-    fs::write(&src_path, include_str!("../fixtures/asm/asm_warn_loc.c"))
-        .expect("write C fixture");
+    fs::write(&src_path, include_str!("../fixtures/asm/asm_warn_loc.c")).expect("write C fixture");
     let obj_path = work.join(format!("{tag}.o"));
     let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
         .args(["-c", "-o"])
@@ -2380,8 +2438,7 @@ fn asm_warning_location_stable_across_header_cache_replay() {
     fs::create_dir_all(&home_dir).expect("create temp HOME");
     fs::write(&hdr_path, include_str!("../fixtures/asm/asm_warn_loc.h"))
         .expect("write header fixture");
-    fs::write(&src_path, include_str!("../fixtures/asm/asm_warn_loc.c"))
-        .expect("write C fixture");
+    fs::write(&src_path, include_str!("../fixtures/asm/asm_warn_loc.c")).expect("write C fixture");
     let run = || {
         Command::new(env!("CARGO_BIN_EXE_dcc"))
             .env("HOME", &home_dir)
@@ -2471,7 +2528,7 @@ fn asm_seg_prefix_and_modifiers_runtime() {
     assert_eq!(rc, 0, "seg prefix + modifiers runtime check failed");
 }
 
-// ---------- byte-level asm 断言 ----------
+// byte-level asm 断言
 
 /// byte-level asm: 对 Linux legacy mini-asm 指令增加反汇编/字节级断言.
 /// 验证 `nop` 指令编码为单字节 0x90 且反汇编还原为 nop.
@@ -2631,7 +2688,7 @@ fn flag_clobber_frame() {
     let _ = fs::remove_file(&exe);
 }
 
-// =================== 内联 asm clobber 完整支持 ===================
+// 内联 asm clobber 完整支持
 
 /// 内联 asm clobber 完整支持: cc/memory/x87/xmm/GP 寄存器 clobber
 #[test]
@@ -2743,11 +2800,9 @@ fn asm_per_insn_debug_insn_entries() {
     }
 }
 
-// =====================================================================
-// M3 milestone tests
-// =====================================================================
+// milestone tests
 
-/// M3.1: inline assembly - asm volatile, register constraints,
+/// inline assembly - asm volatile, register constraints,
 /// memory clobber, multiple outputs.
 #[test]
 #[cfg(unix)]
@@ -2837,7 +2892,7 @@ fn asm_dead_code_elimination() {
     assert_eq!(code, 0, "asm dce checks failed (exit={code})");
 }
 
-// =================== Section 11: asm test coverage gaps ===================
+// Section 11: asm test coverage gaps
 
 /// asm goto 输出约束跨 fall-through / jump 路径写回验证
 #[test]
@@ -3061,9 +3116,7 @@ fn asm_non_x86_backend_c_mode_no_panic() {
     }
 }
 
-// ============================================================================
 // Non-x86 inline asm — -S text preservation and -c warning diagnostics
-// ============================================================================
 
 /// Non-x86 -S: global asm text is preserved in assembly output
 #[test]
@@ -3324,7 +3377,7 @@ int main(void) {
     assert_eq!(rc, 0, "asm with memory clobber must survive O3, got rc={rc}");
 }
 
-// ===== Commit 5: ARM64 NEON SIMD =====
+// Commit 5: ARM64 NEON SIMD
 
 #[test]
 fn aarch64_neon_asm_basic() {
@@ -3448,11 +3501,23 @@ fn asm_label_test_renames_elf_symbols_exactly() {
         }
     }
     // 四个重命名都必须落地
-    assert!(names.contains(&"custom_var_name".to_string()), "missing BSS symbol custom_var_name: {names:?}");
-    assert!(names.contains(&"my_init_var".to_string()), "missing data symbol my_init_var: {names:?}");
-    assert!(names.contains(&"my_defined_func".to_string()), "missing FUNC symbol my_defined_func: {names:?}");
+    assert!(
+        names.contains(&"custom_var_name".to_string()),
+        "missing BSS symbol custom_var_name: {names:?}"
+    );
+    assert!(
+        names.contains(&"my_init_var".to_string()),
+        "missing data symbol my_init_var: {names:?}"
+    );
+    assert!(
+        names.contains(&"my_defined_func".to_string()),
+        "missing FUNC symbol my_defined_func: {names:?}"
+    );
     // 只有声明、没定义的函数只能以标签名成为未定义引用（否则链接期就错）
-    assert!(names.contains(&"custom_func_name".to_string()), "missing undef ref custom_func_name: {names:?}");
+    assert!(
+        names.contains(&"custom_func_name".to_string()),
+        "missing undef ref custom_func_name: {names:?}"
+    );
     assert!(names.contains(&"main".to_string()), "main must keep its own name: {names:?}");
     // 被标签顶掉的 C 名字一个都不得残留
     for leaked in ["my_var", "my_func", "initialized_var", "defined_func"] {
@@ -3476,9 +3541,7 @@ fn asm_empty_template_minimal_stays_transparent_across_tu() {
     assert_eq!(rc, 7, "空 asm 模板不得改变可观测行为: main 应返回 7");
 }
 
-// ============================================================================
 // --asm-fallback=gas|error — TU 级 GAS 透传降级 (双模式架构方案的落地验证)
-// ============================================================================
 //
 // 判据链: 后端只**记录**"这行编不出来"这个事实 (CommonImage.asm_passthrough),
 // 报错还是降级由 codegen::emit() 按 --asm-fallback 单点决定, 产物形态由 Emitted
@@ -3542,7 +3605,10 @@ fn asm_fallback_gas_degrades_whole_tu_to_text() {
     assert!(o.status.success(), "降级模式必须成功: {}", String::from_utf8_lossy(&o.stderr));
     assert!(text.exists(), "-S 降级产物必须落在请求的 .s: {}", text.display());
     let body = fs::read_to_string(&text).expect("read degraded .s");
-    assert!(body.contains("serialize\n") || body.contains("\tserialize"), "透传丢失 serialize: {body}");
+    assert!(
+        body.contains("serialize\n") || body.contains("\tserialize"),
+        "透传丢失 serialize: {body}"
+    );
     assert!(body.contains("wbnoinvd"), "透传丢失 wbnoinvd: {body}");
     assert!(!body.contains('\u{fffd}'), "文本不得被 lossy 替换字符污染");
     let _ = fs::remove_file(&text);
@@ -3670,7 +3736,11 @@ fn asm_fallback_output_is_deterministic() {
             .arg(&fixture)
             .output()
             .expect("run dcc -S");
-        assert!(o.status.success(), "determinism run {run} 必须成功: {}", String::from_utf8_lossy(&o.stderr));
+        assert!(
+            o.status.success(),
+            "determinism run {run} 必须成功: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
         texts.push(fs::read_to_string(&text).expect("read degraded .s"));
         let _ = fs::remove_file(&text);
     }
@@ -3691,13 +3761,16 @@ fn asm_fallback_requires_gas_text_capability() {
     let src = dir.join(format!("dcc-asm-fallback-cross-{}.c", std::process::id()));
     let obj = dir.join(format!("dcc-asm-fallback-cross-{}.o", std::process::id()));
     // `msr daif, x0` 曾被静默编码成 NOP; 现在如实记为透传
-    fs::write(
-        &src,
-        "long f(void);\nvoid g(void) { __asm__ volatile(\"msr daif, x0\"); }\n",
-    )
-    .expect("write fixture");
+    fs::write(&src, "long f(void);\nvoid g(void) { __asm__ volatile(\"msr daif, x0\"); }\n")
+        .expect("write fixture");
     let o = Command::new(env!("CARGO_BIN_EXE_dcc"))
-        .args(["--target", "mips64-linux-gnu", "-c", "--asm-fallback=gas", "-o"])
+        .args([
+            "--target",
+            "mips64-linux-gnu",
+            "-c",
+            "--asm-fallback=gas",
+            "-o",
+        ])
         .arg(&obj)
         .arg(&src)
         .output()
@@ -3725,7 +3798,11 @@ fn asm_fallback_requires_gas_text_capability() {
 #[test]
 #[cfg(unix)]
 fn gas_fallback_produces_linkable_object() {
-    if Command::new("aarch64-linux-gnu-as").arg("--version").output().is_err() {
+    if Command::new("aarch64-linux-gnu-as")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         eprintln!("ASM-FALLBACK-SKIP: no aarch64-linux-gnu-as available");
         return;
     }
@@ -3790,7 +3867,6 @@ fn gas_fallback_produces_linkable_object() {
     let _ = fs::remove_file(&obj_bad);
 }
 
-
 /// 回归 (本方案最核心的 silent bug): `msr`/`mrs` 过去被 mini_asm 静默编码成 NOP,
 /// 内核 barrier / 系统寄存器代码会**默默丢指令**。现在必须报 E0311。
 #[test]
@@ -3800,7 +3876,11 @@ fn cross_msr_mrs_is_hard_error_not_silent_nop() {
     let src = dir.join(format!("dcc-asm-msr-{}.c", std::process::id()));
     let obj = dir.join(format!("dcc-asm-msr-{}.o", std::process::id()));
     fs::write(&src, "void g(void) { __asm__ volatile(\"msr daif, x0\"); }\n").expect("write");
-    for target in ["aarch64-linux-gnu", "arm-linux-gnueabi", "riscv64-linux-gnu"] {
+    for target in [
+        "aarch64-linux-gnu",
+        "arm-linux-gnueabi",
+        "riscv64-linux-gnu",
+    ] {
         let o = Command::new(env!("CARGO_BIN_EXE_dcc"))
             .args(["--target", target, "-c", "-o"])
             .arg(&obj)
@@ -3819,9 +3899,7 @@ fn cross_msr_mrs_is_hard_error_not_silent_nop() {
     let _ = fs::remove_file(&obj);
 }
 
-// ============================================================================
 // 语句位置内联汇编必须真的落进目标文件 (交叉后端曾整条丢弃)
-// ============================================================================
 
 /// 回归 (P0): aarch64 / riscv64 的 `Stmt::Expr` 分支原先只看 `ir.expressions`,
 /// 而 `__asm__` 在 IR 里没有对应形态 —— 于是**语句位置的内联汇编被整条静默丢掉**
@@ -3830,7 +3908,7 @@ fn cross_msr_mrs_is_hard_error_not_silent_nop() {
 #[test]
 #[cfg(unix)]
 fn cross_statement_position_inline_asm_lands_in_object() {
-    // 四个交叉 objdump 一个都没有 (非开发机): 按 G1 同款约定跳过而不失败。
+    // 四个交叉 objdump 一个都没有 (非开发机): 按同款约定跳过而不失败。
     // CI 的 test job 装齐了交叉 binutils, 门禁在那里真跑 (`ran > 0` 反假绿),
     // 不存在「缺包却静默通过」; 开发机只要有一个交叉 objdump 就照常判定。
     let any_cross_objdump = [
@@ -3894,7 +3972,7 @@ fn cross_statement_position_inline_asm_lands_in_object() {
 #[test]
 #[cfg(unix)]
 fn cross_register_output_asm_lands_in_object() {
-    // 判据工具 `aarch64-linux-gnu-objdump` 缺失 (非开发机) 时按 G1 同款约定
+    // 判据工具 `aarch64-linux-gnu-objdump` 缺失 (非开发机) 时按同款约定
     // 跳过而不失败; CI 的 test job 装齐了交叉 binutils, 门禁在那里真跑
     // (`ran > 0` 反假绿), 不存在「缺包却静默通过」。
     if Command::new("aarch64-linux-gnu-objdump")
@@ -3940,7 +4018,7 @@ fn cross_register_output_asm_lands_in_object() {
     let _ = fs::remove_file(&obj);
 }
 
-/// 非法寄存器名必须是**错误**，不能静默把对象丢掉（P12 Phase 4.1d）。
+/// 非法寄存器名必须是**错误**，不能静默把对象丢掉。
 ///
 /// 改前的实测行为：`register long gv asm("nosuchreg");` 退出码 0，而产物里 `gv` 出现
 /// **0 次** —— 收集全局时 `continue` 让它不进 .data/.bss，符号表又判 `register_name.is_some()`
@@ -3955,10 +4033,7 @@ fn invalid_register_asm_name_is_an_error_not_a_silent_drop() {
     let (output, _obj) = run_object_test("bad-reg-name", src);
     assert!(!output.status.success(), "非法寄存器名不得静默通过");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("E0316"),
-        "期望诊断码 E0316，实得：{stderr}"
-    );
+    assert!(stderr.contains("E0316"), "期望诊断码 E0316，实得：{stderr}");
     assert!(
         stderr.contains("gv") && stderr.contains("nosuchreg"),
         "诊断必须点名变量与非法名，实得：{stderr}"
@@ -3981,10 +4056,7 @@ fn register_asm_name_accepts_the_percent_form() {
         "% 形式应当合法（gcc 也接受）：{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        !asm_text.contains("E0316"),
-        "合法名不得触发新诊断：{asm_text}"
-    );
+    assert!(!asm_text.contains("E0316"), "合法名不得触发新诊断：{asm_text}");
     let (bout, exe) = run_compile_and_run("reg-pct-form-run", src);
     assert!(bout.status.success(), "编译失败：{}", String::from_utf8_lossy(&bout.stderr));
     assert_eq!(run_exe(&exe), 0, "%rbx 绑定没生效");
@@ -4030,7 +4102,12 @@ fn asm_text_call_keeps_static_func_source_name_at_all_levels() {
     let syms = elf64_syms(&fs::read(&obj).expect("read .o"));
     let _ = std::fs::remove_file(obj);
     let leaf: Vec<&_> = syms.iter().filter(|s| s.name == "leaf").collect();
-    assert_eq!(leaf.len(), 1, "`leaf` 应恰好一条符号项: {:?}", syms.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
+    assert_eq!(
+        leaf.len(),
+        1,
+        "`leaf` 应恰好一条符号项: {:?}",
+        syms.iter().map(|s| s.name.clone()).collect::<Vec<_>>()
+    );
     assert_eq!(leaf[0].shndx, 1, "`leaf` 必须定义在 .text（0 = UND，就是旧记录那条形状）");
     assert_eq!(leaf[0].bind, 0, "file-scope static 函数必须是 LOCAL 绑定");
     assert_eq!(leaf[0].stype, 2, "`leaf` 必须是 STT_FUNC");
@@ -4047,7 +4124,7 @@ fn asm_text_call_keeps_static_func_source_name_at_all_levels() {
 ///   * 警告不得改变产物，也不得让编译失败（两侧同一份源都 rc=0，且都能跑对）。
 ///
 /// 这条判据之前不存在：修之前 dcc 对同一个构造零诊断，也就是「寄存器跨不过调用」这件事
-/// 只有编译器知道（`docs/p12-physreg-spill-design.md` §11.29）。
+/// 只有编译器知道（`docs/p12-physreg-spill-design.md`）。
 #[test]
 #[cfg(unix)]
 fn global_register_binding_on_call_clobbered_reg_warns_like_gcc() {
@@ -4079,10 +4156,7 @@ fn global_register_binding_on_call_clobbered_reg_warns_like_gcc() {
     // 1) 被测夹具：dcc 与 gcc 同为 1 条，且都不失败
     let (dcc_n, dcc_ok) = count_on(env!("CARGO_BIN_EXE_dcc"), &["-O0"], &fixture);
     assert!(dcc_ok, "警告不得让编译失败");
-    assert_eq!(
-        dcc_n, 1,
-        "call-clobbered 的绑定必须报恰好 1 条（实得 {dcc_n}）"
-    );
+    assert_eq!(dcc_n, 1, "call-clobbered 的绑定必须报恰好 1 条（实得 {dcc_n}）");
     if harness::host_cc_available() {
         let (gcc_n, _) = count_on("gcc", &["-O0"], &fixture);
         assert_eq!(gcc_n, 1, "gcc 的这条诊断条数变了，判据需复核");
@@ -4099,11 +4173,8 @@ fn global_register_binding_on_call_clobbered_reg_warns_like_gcc() {
     // 2) 警告不改变产物：同一份源在 -O0..-O3 的 .s 里，除了这句话之外不得多出任何差异，
     //    而它与诊断无关地存在 ⇒ 用「不带 stderr 的两次编译字节相同」表达同一件事。
     let emit = |lvl: &str| -> String {
-        let asm_path = std::env::temp_dir().join(format!(
-            "dcc-call-clobber-{}-{}.s",
-            std::process::id(),
-            lvl
-        ));
+        let asm_path =
+            std::env::temp_dir().join(format!("dcc-call-clobber-{}-{}.s", std::process::id(), lvl));
         let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
             .arg(lvl)
             .args(["-S", "-o"])
@@ -4167,7 +4238,11 @@ void m3(void) { alt_one(); alt_one(); bar(); }
         .output()
         .expect("run dcc");
     assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
-    let readelf = Command::new("readelf").args(["-SW"]).arg(&op).output().expect("readelf");
+    let readelf = Command::new("readelf")
+        .args(["-SW"])
+        .arg(&op)
+        .output()
+        .expect("readelf");
     let text = String::from_utf8_lossy(&readelf.stdout).to_string();
     let _ = fs::remove_file(&sp);
     let _ = fs::remove_file(&op);
@@ -4178,7 +4253,10 @@ void m3(void) { alt_one(); alt_one(); bar(); }
     let cols: Vec<&str> = line.split_whitespace().collect();
     // readelf -SW 的列序：`[` `Nr` `name` `type` `addr` `off` `size` `ES` `flags` `Lk` `Inf` `Al`；
     // 按节名定基准再取列，不数到行尾（名字长短会让「倒数第几列」变成错的）。
-    let at = cols.iter().position(|t| *t == ".altinstructions").expect("节名列");
+    let at = cols
+        .iter()
+        .position(|t| *t == ".altinstructions")
+        .expect("节名列");
     let flags = cols[at + 6];
     let align = cols[at + 9];
     let size = usize::from_str_radix(cols[at + 4], 16).expect("节大小");
@@ -4228,14 +4306,21 @@ int user_read(const int *p) { bar(); return probe((int *)p) + probe((int *)p); }
         .output()
         .expect("run dcc");
     assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
-    let readelf = Command::new("readelf").args(["-SW"]).arg(&op).output().expect("readelf");
+    let readelf = Command::new("readelf")
+        .args(["-SW"])
+        .arg(&op)
+        .output()
+        .expect("readelf");
     let text = String::from_utf8_lossy(&readelf.stdout).to_string();
     let line = text
         .lines()
         .find(|l| l.split_whitespace().any(|t| t == "__ex_table"))
         .unwrap_or_else(|| panic!("产物里没有 __ex_table 节: {text}"));
     let cols: Vec<&str> = line.split_whitespace().collect();
-    let at = cols.iter().position(|t| *t == "__ex_table").expect("节名列");
+    let at = cols
+        .iter()
+        .position(|t| *t == "__ex_table")
+        .expect("节名列");
     let size = usize::from_str_radix(cols[at + 4], 16).expect("节大小");
     assert_eq!(cols[at + 9], "1", "__ex_table 的 sh_addralign 必须是 1: {line}");
     assert_eq!(size % 12, 0, "__ex_table 条目总长必须是 12 的整倍数: {line}");
@@ -4261,7 +4346,11 @@ int user_read(const int *p) { bar(); return probe((int *)p) + probe((int *)p); }
         .output()
         .expect("run dcc 2");
     assert!(out2.status.success(), "compile2: {}", String::from_utf8_lossy(&out2.stderr));
-    let re2 = Command::new("readelf").args(["-SW"]).arg(&op).output().expect("readelf");
+    let re2 = Command::new("readelf")
+        .args(["-SW"])
+        .arg(&op)
+        .output()
+        .expect("readelf");
     let t2 = String::from_utf8_lossy(&re2.stdout).to_string();
     for want in [".data..percpu", ".my_records"] {
         let l = t2
@@ -4352,7 +4441,11 @@ int other(int x) { bar(); return x; }
         .expect("run dcc");
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     assert!(out.status.success(), "compile: {stderr}");
-    let re = Command::new("readelf").args(["-SW"]).arg(&op).output().expect("readelf");
+    let re = Command::new("readelf")
+        .args(["-SW"])
+        .arg(&op)
+        .output()
+        .expect("readelf");
     let text = String::from_utf8_lossy(&re.stdout).to_string();
     let _ = fs::remove_file(&sp);
     let _ = fs::remove_file(&op);
@@ -4361,7 +4454,10 @@ int other(int x) { bar(); return x; }
         .find(|l| l.split_whitespace().any(|t| t == "__ex_table"))
         .unwrap_or_else(|| panic!("产物里没有 __ex_table 节: {text}"));
     let cols: Vec<&str> = line.split_whitespace().collect();
-    let at = cols.iter().position(|t| *t == "__ex_table").expect("节名列");
+    let at = cols
+        .iter()
+        .position(|t| *t == "__ex_table")
+        .expect("节名列");
     let size = usize::from_str_radix(cols[at + 4], 16).expect("节大小");
     assert_eq!(
         size % 12,
@@ -4454,13 +4550,14 @@ int tri(int x)
     let alt_gcc = dump(&gp, ".altinstructions");
     let alt_dcc = dump(&op, ".altinstructions");
     assert_eq!(
-        alt_gcc.len(), alt_dcc.len(),
+        alt_gcc.len(),
+        alt_dcc.len(),
         ".altinstructions 总长必须与 gcc 一致（条目长 14 的整倍数）"
     );
     assert!(!alt_dcc.is_empty() && alt_dcc.len() % 14 == 0, "条目数: {alt_dcc:?}");
     // 每层的 origlen(字节 12)/replacementlen(字节 13) 都必须是 3：N3 是三条 nop，
     // 而三个嵌套层的原文都是同一段 3 字节。
-    for (i, unit) in alt_dcc.chunks_exact(14).enumerate() {
+    for (i, unit) in alt_dcc.as_chunks::<14>().0.iter().enumerate() {
         assert_eq!(
             (unit[12], unit[13]),
             (3, 3),
@@ -4477,14 +4574,21 @@ int tri(int x)
     assert_eq!(rep_dcc.len(), 9, "替换节应是 3×3 字节: {rep_dcc:?}");
 
     // 反向判据：可执行节的 sh_addralign 必须是 1（旧规则给 16 会把本节吹到 35 字节）。
-    let re = Command::new("readelf").args(["-SW"]).arg(&op).output().expect("readelf");
+    let re = Command::new("readelf")
+        .args(["-SW"])
+        .arg(&op)
+        .output()
+        .expect("readelf");
     let text = String::from_utf8_lossy(&re.stdout).to_string();
     let line = text
         .lines()
         .find(|l| l.split_whitespace().any(|t| t == ".altinstr_replacement"))
         .unwrap_or_else(|| panic!("产物里没有 .altinstr_replacement 节: {text}"));
     let cols: Vec<&str> = line.split_whitespace().collect();
-    let at = cols.iter().position(|t| *t == ".altinstr_replacement").expect("节名列");
+    let at = cols
+        .iter()
+        .position(|t| *t == ".altinstr_replacement")
+        .expect("节名列");
     assert_eq!(cols[at + 9], "1", "可执行自定义节默认对齐必须是 1: {line}");
 
     for f in [&sp, &op, &gp] {
@@ -4587,10 +4691,7 @@ unsigned long t(struct s *p, void *q)
         (false, 0xC7, 7),
         (true, 0xC7, 7),
     ];
-    assert_eq!(
-        want, got,
-        "XSAVE/XRSTOR 家族 12 条编码与 GAS 不一致（(REX.W, opcode, /ext)）"
-    );
+    assert_eq!(want, got, "XSAVE/XRSTOR 家族 12 条编码与 GAS 不一致（(REX.W, opcode, /ext)）");
 }
 
 /// 内核 x87 与描述符表的三个形状：`frstor`/`fnclex`/`fsubp %st,%st(1)`/`verw <符号内存>`。
@@ -4679,16 +4780,13 @@ long double ld_mem_pair(long double v)
 
     // `None` = 通配节（modrm 里的基址号由寄存器分配决定）。
     let globs: &[&[Option<u8>]] = &[
-        &[Some(0xDB), Some(0xE2)],                              // fnclex
-        &[Some(0xDE), Some(0xE1)],                              // fsubp %st,%st(1)
-        &[Some(0x0F), Some(0x00), Some(0x2D)],                  // verw rip 相对
+        &[Some(0xDB), Some(0xE2)],             // fnclex
+        &[Some(0xDE), Some(0xE1)],             // fsubp %st,%st(1)
+        &[Some(0x0F), Some(0x00), Some(0x2D)], // verw rip 相对
     ];
     let find = |hay: &[u8], pat: &[Option<u8>]| -> bool {
-        hay.windows(pat.len()).any(|w| {
-            w.iter()
-                .zip(pat)
-                .all(|(b, p)| p.is_none_or(|p| *b == p))
-        })
+        hay.windows(pat.len())
+            .any(|w| w.iter().zip(pat).all(|(b, p)| p.is_none_or(|p| *b == p)))
     };
     for g in globs {
         assert!(find(&gcc, g), "gcc 产物里都找不到该编码: {g:?}");
@@ -4696,7 +4794,8 @@ long double ld_mem_pair(long double v)
     }
     // frstor = DD /4 ⇒ modrm 高 5 位固定为 0b00_100（mod=00、reg=4），只有 rm 随基址变。
     let frstor = |hay: &[u8]| -> bool {
-        hay.windows(2).any(|w| w[0] == 0xDD && (w[1] >> 3) & 7 == 4 && w[1] & 0xC0 == 0)
+        hay.windows(2)
+            .any(|w| w[0] == 0xDD && (w[1] >> 3) & 7 == 4 && w[1] & 0xC0 == 0)
     };
     assert!(frstor(&gcc), "gcc 的 frstor 基准形状未命中");
     assert!(frstor(&dcc), "dcc 没编出 frstor (DD /4, 内存形式)");
@@ -4880,10 +4979,7 @@ int call_it(void)
         [99, 0, 0, 0],
         "always_inline 的 asm 体必须被内联，`%c[feature]` 才能折叠成立即数: {two:?}"
     );
-    assert!(
-        !syms.contains(" rax"),
-        "不得再把寄存器名当成符号发出去（野重定位）:\n{syms}"
-    );
+    assert!(!syms.contains(" rax"), "不得再把寄存器名当成符号发出去（野重定位）:\n{syms}");
 }
 
 /// 函数级并行发射下，后端编不出的 asm 行必须仍然报 E0311，不能静默产一个缺指令的 .o。
@@ -4929,10 +5025,7 @@ int f3(struct s *p, void *q)
         !out.status.success(),
         "并行发射里编不出的 asm 行必须硬失败，不得静默产出缺指令的 .o（stderr: {stderr}）"
     );
-    assert!(
-        stderr.contains("E0311"),
-        "不得静默降级，要报 E0311（stderr: {stderr}）"
-    );
+    assert!(stderr.contains("E0311"), "不得静默降级，要报 E0311（stderr: {stderr}）");
 }
 
 /// `test` 的「立即数/寄存器 + 符号内存」形：字节编码以 GAS 为唯一真值。
@@ -4995,13 +5088,10 @@ void probe(void)
         .arg(&gs)
         .output()
         .expect("run as");
-    assert!(
-        assembled.status.success(),
-        "as: {}",
-        String::from_utf8_lossy(&assembled.stderr)
-    );
+    assert!(assembled.status.success(), "as: {}", String::from_utf8_lossy(&assembled.stderr));
     let rels_of = |obj: &std::path::Path| -> (Vec<u8>, usize) {
-        let bin = dir.join(format!("dcc-testsym-{pid}-{}.text", obj.file_name().unwrap().to_string_lossy()));
+        let bin = dir
+            .join(format!("dcc-testsym-{pid}-{}.text", obj.file_name().unwrap().to_string_lossy()));
         let ok = Command::new("objcopy")
             .args(["-O", "binary", "-j", ".text"])
             .arg(obj)
@@ -5095,11 +5185,7 @@ m16_i386_branch:
         .arg(&source_path)
         .output()
         .expect("run dcc");
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
     let bytes = fs::read(&obj_path).expect("read object");
     let _ = fs::remove_file(source_path);
     let _ = fs::remove_file(obj_path);
@@ -5116,28 +5202,39 @@ m16_i386_branch:
     );
 }
 
-/// C 输入的 `-m16` / `-m32`：dcc 没有 16/32 位代码生成后端，必须**硬错**而不是
-/// 把旗标吞掉后静默生出 64 位代码（旧行为实测就是这样：`-m16 -c header.S` 得到
-/// ELF64 对象，而同批 gcc 产物是 ELF32）。也不要留下半截产物。
+/// C 输入的 `-m16` 由 x86-16 后端产出 ELF32/EM_386 对象；
+/// `-m32` 仍无后端，必须**硬错** E0319 且不留半截产物。
 #[test]
-fn m16_c_input_hard_errors_instead_of_emitting_64bit() {
+fn m16_c_input_emits_elf32_and_m32_still_hard_errors() {
     let dir = std::env::temp_dir();
     let source_path = dir.join(format!("dcc-m16-c-{}.c", std::process::id()));
     let obj_path = dir.join(format!("dcc-m16-c-{}.o", std::process::id()));
     fs::write(&source_path, "int f(void) { return 0; }\n").expect("write C fixture");
-    for flag in ["-m16", "-m32"] {
-        let _ = fs::remove_file(&obj_path);
-        let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
-            .args([flag, "-c", "-o"])
-            .arg(&obj_path)
-            .arg(&source_path)
-            .output()
-            .expect("run dcc");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success(), "{flag} 的 C 输入必须报错；stderr: {stderr}");
-        assert!(stderr.contains("E0319"), "{flag} 应报能力缺口 E0319；stderr: {stderr}");
-        assert!(!obj_path.exists(), "{flag} 报错后不得留下静默的 64 位对象");
-    }
+
+    let _ = fs::remove_file(&obj_path);
+    let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-m16", "-c", "-o"])
+        .arg(&obj_path)
+        .arg(&source_path)
+        .output()
+        .expect("run dcc");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "-m16 的 C 输入应可编译；stderr: {stderr}");
+    let bytes = fs::read(&obj_path).expect("read -m16 object");
+    assert_eq!(bytes[4], 1, "ELFCLASS32");
+    assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 3, "EM_386");
+
+    let _ = fs::remove_file(&obj_path);
+    let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-m32", "-c", "-o"])
+        .arg(&obj_path)
+        .arg(&source_path)
+        .output()
+        .expect("run dcc");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "-m32 的 C 输入必须报错；stderr: {stderr}");
+    assert!(stderr.contains("E0319"), "-m32 应报能力缺口 E0319；stderr: {stderr}");
+    assert!(!obj_path.exists(), "-m32 报错后不得留下静默的 64 位对象");
     let _ = fs::remove_file(source_path);
     let _ = fs::remove_file(obj_path);
 }
@@ -5182,7 +5279,7 @@ l_yes:
 	return 1;
 }
 
-#define tracepoint_enabled(tp) arch_static_branch(&(__tracepoint_##tp).key.key, 0)
+#define tracepoint_enabled(tp) arch_static_branch(&(__tracepoint_##tp).key, 0)
 
 int f(void)
 {
@@ -5217,9 +5314,7 @@ int f(void)
     let mut hits: Vec<(String, String)> = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("Relocation section '")
-            || trimmed.starts_with("重定位节 '")
-        {
+        if trimmed.starts_with("Relocation section '") || trimmed.starts_with("重定位节 '") {
             let after = trimmed.split('\'').nth(1).unwrap_or("").to_string();
             cur = after;
             continue;
@@ -5309,7 +5404,7 @@ int main(void) { return use(); }
 
 /// `asm("testb %2,%1" : "=@ccnz" : "m"(byte), "i"(mask))` 必须编成 `F6 /0 ib`。
 ///
-/// 缺陷现场：内核 `arch/x86/include/asm/bitops.h` 的 `constant_test_bit_acquire()`
+/// 内核 `arch/x86/include/asm/bitops.h` 的 `constant_test_bit_acquire()`
 /// 就是这条 asm（`=@ccnz` 输出 + `"m"` 字节内存输入）。dcc 对 `bits == 8` 仍发
 /// `F7`（TEST r/m32, imm32），却只写 1 字节立即数 —— x86 解码时把后续 3 字节指令
 /// 当 imm32 吞掉，紧跟的 `push %rax / setne / movzx / store / pop` 整体左移。
@@ -5351,11 +5446,7 @@ fn byte_test_asm_emits_f6_not_f7() {
         .arg(&src)
         .output()
         .expect("run dcc");
-    assert!(
-        out.status.success(),
-        "compile failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "compile failed: {}", String::from_utf8_lossy(&out.stderr));
     let dump = Command::new("objdump")
         .args(["-d", "--disassemble=probe_byte_test"])
         .arg(&obj)
@@ -5373,7 +5464,7 @@ fn byte_test_asm_emits_f6_not_f7() {
 }
 
 /// `asm("cmpb $7, (%1)")` / `asm("cmpb %2, (%1)")`：8 位比较必须发
-/// `80 /7 ib` 与 `38 /r`。缺陷现场：`emit_asm_alu` 的 mem 形态一律 `0x03/0x01 + op*8`
+/// `80 /7 ib` 与 `38 /r`。`emit_asm_alu` 的 mem 形态一律 `0x03/0x01 + op*8`
 /// （32/64 位），且 `cmp mem, imm8` 走 `0x83 /7`，字节比较于是被当成 dword 比较
 /// （产物里 `cmpb` 直接消失）；若再次回归，这里会看到 `cmpq $0x7`。
 #[test]
@@ -5404,11 +5495,7 @@ fn byte_cmp_asm_emits_80_and_38() {
         .arg(&src)
         .output()
         .expect("run dcc");
-    assert!(
-        out.status.success(),
-        "compile failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "compile failed: {}", String::from_utf8_lossy(&out.stderr));
     let dump = Command::new("objdump")
         .args(["-d", "--disassemble=probe_cmpb_imm"])
         .arg(&obj)
@@ -5424,7 +5511,10 @@ fn byte_cmp_asm_emits_80_and_38() {
     let reg = String::from_utf8_lossy(&dump.stdout).to_string();
     let _ = fs::remove_file(&src);
     let _ = fs::remove_file(&obj);
-    assert!(imm.contains("cmpb"), "`cmpb $imm8` 必须发 80 /7 ib（不是 83 /7、更不是 81 /7）: {imm}");
+    assert!(
+        imm.contains("cmpb"),
+        "`cmpb $imm8` 必须发 80 /7 ib（不是 83 /7、更不是 81 /7）: {imm}"
+    );
     assert!(
         !imm.contains("cmpq $"),
         "`0x83 /7` 的 imm8 形式在 8 位下会把比较宽度当 qword: {imm}"
@@ -5461,11 +5551,7 @@ fn epilogue_uses_trackable_rsp_restore_when_provable() {
     let text = fs::read_to_string(&asm_path).unwrap_or_default();
     let _ = fs::remove_file(&src);
     let _ = fs::remove_file(&asm_path);
-    assert!(
-        output.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "编译失败: {}", String::from_utf8_lossy(&output.stderr));
     let body = text
         .split("frame_no_asm:")
         .nth(1)
@@ -5509,11 +5595,7 @@ fn epilogue_keeps_frame_base_restore_when_stack_proof_is_lost() {
     let text = fs::read_to_string(&asm_path).unwrap_or_default();
     let _ = fs::remove_file(&src);
     let _ = fs::remove_file(&asm_path);
-    assert!(
-        output.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "编译失败: {}", String::from_utf8_lossy(&output.stderr));
     assert!(
         text.contains("mov %r13, %rsp"),
         "体内有动栈的内联汇编时必须退回从帧基读回（宁可少一条可跟踪的尾声，也不能猜）:\n{text}"
@@ -5584,11 +5666,7 @@ fn retpoline_external_thunk_routes_indirect_branches_to_kernel_thunks() {
         .arg(&src)
         .output()
         .expect("run dcc");
-    assert!(
-        build.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&build.stderr)
-    );
+    assert!(build.status.success(), "编译失败: {}", String::from_utf8_lossy(&build.stderr));
     let bytes = fs::read(&obj2).expect("read object");
     let undef = elf64_undefined_symbols(&bytes);
     assert!(
@@ -5635,11 +5713,7 @@ fn aggregate_copy_omits_redundant_cld() {
     let text = fs::read_to_string(&asm_path).unwrap_or_default();
     let _ = fs::remove_file(&src);
     let _ = fs::remove_file(&asm_path);
-    assert!(
-        output.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "编译失败: {}", String::from_utf8_lossy(&output.stderr));
     assert!(text.contains("rep movs"), "这份拷贝应仍走 `rep movs`:\n{text}");
     // 按「整行就是这条指令」判，不能用子串：临时文件名里带不带 `cld` 都会把子串判据带歪。
     assert!(
@@ -5673,11 +5747,7 @@ fn std_in_inline_asm_keeps_the_direction_clear() {
     let text = fs::read_to_string(&asm_path).unwrap_or_default();
     let _ = fs::remove_file(&src);
     let _ = fs::remove_file(&asm_path);
-    assert!(
-        output.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "编译失败: {}", String::from_utf8_lossy(&output.stderr));
     assert!(text.contains("rep movs"), "拷贝应仍走 `rep movs`:\n{text}");
     assert!(
         has_insn_line(&text, "cld"),
@@ -5712,11 +5782,7 @@ fn indirect_branch_without_retpoline_flag_stays_plain() {
         .arg(&src)
         .output()
         .expect("run dcc");
-    assert!(
-        build.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&build.stderr)
-    );
+    assert!(build.status.success(), "编译失败: {}", String::from_utf8_lossy(&build.stderr));
     let bytes = fs::read(&obj).expect("read object");
     let undef = elf64_undefined_symbols(&bytes);
     assert!(
@@ -5728,7 +5794,7 @@ fn indirect_branch_without_retpoline_flag_stays_plain() {
 }
 
 /// 「内联展开在**死臂**里留下的标号不该挡住恒假支塌缩」的产物级双向判据
-/// （夹具 `asm_goto_label_in_dead_branch.c`，§5.0o）。
+/// （夹具 `asm_goto_label_in_dead_branch.c`）。
 ///
 /// 为什么单独一条：内核 `static_branch_unlikely()`/`DO_ONCE()` 的取支那一臂里坐的是带
 /// `asm goto` 的 `__always_inline`（`arch_static_branch_jump()`），展开后 `l_yes` 被改名成
@@ -5820,7 +5886,7 @@ fn asm_goto_label_defined_in_dead_block_survives_const_if_folding() {
     }
 }
 
-/// `call *%[opptr]` 的**字节形状**（报告 §5.32）：x86 alternatives 的
+/// `call *%[opptr]` 的**字节形状**：x86 alternatives 的
 /// `ALT_FLAG_DIRECT_CALL` 替换器 `alt_replace_call()` 只认 `ff 15 disp32`
 /// （`instrlen == 6`），否则 `BUG()`。
 ///
@@ -5840,11 +5906,7 @@ fn asm_mem_operand_call_uses_rip_relative_form() {
     let src = include_str!("../fixtures/c/asm_direct_paravirt_call.c");
 
     let (out, obj) = run_object_test_flags("pv-call", src, &["-O2"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
 
     // 静态组：全局对象的常量字段链。
     for func in ["pv_call_irq_disable", "pv_call_safe_halt"] {
@@ -5994,7 +6056,7 @@ fn asm_imm_offsetof_constant_survives_ssa() {
 
 /// 传统 SSE 双操作（pshufb / aesenc / sha* / pabs* / pmovzx*）必须发非 VEX 编码。
 ///
-/// 缺陷现场：这些助记符统一走 `emit_asm_vex_2op`，产物是
+/// 这些助记符统一走 `emit_asm_vex_2op`，产物是
 /// `c4 e2 79 00 e3`（VEX.128 vvvv=1111 的 vpshufb）。结果虽然等价，但指令
 /// 变成 AVX 指令 —— 内核在 SSSE3/AES-NI 运行时探测后才调用它们，在只有
 /// SSSE3 没有 AVX 的 CPU 上（Core 2 / Westmere）会直接 #UD。
@@ -6021,20 +6083,17 @@ fn legacy_ssse3_asm_uses_non_vex_encoding() {
         .arg(&src)
         .output()
         .expect("run dcc");
-    assert!(
-        out.status.success(),
-        "compile failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let dump = Command::new("objdump").args(["-d"]).arg(&obj).output().expect("objdump");
+    assert!(out.status.success(), "compile failed: {}", String::from_utf8_lossy(&out.stderr));
+    let dump = Command::new("objdump")
+        .args(["-d"])
+        .arg(&obj)
+        .output()
+        .expect("objdump");
     assert!(dump.status.success(), "objdump -d failed");
     let text = String::from_utf8_lossy(&dump.stdout).to_string();
     let _ = fs::remove_file(&src);
     let _ = fs::remove_file(&obj);
-    assert!(
-        text.contains("66 0f 38 00 e3"),
-        "pshufb 必须是 66 0F 38 00 /r 而非 VEX: {text}"
-    );
+    assert!(text.contains("66 0f 38 00 e3"), "pshufb 必须是 66 0F 38 00 /r 而非 VEX: {text}");
     assert!(
         text.contains("66 45 0f 38 00 e3"),
         "pshufb 的 REX.RB（%xmm11→%xmm12）字节不对: {text}"
@@ -6075,12 +6134,12 @@ fn avx2_three_op_shift_and_broadcast_encode_correctly() {
         .arg(&src)
         .output()
         .expect("run dcc");
-    assert!(
-        out.status.success(),
-        "compile failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let dump = Command::new("objdump").args(["-d"]).arg(&obj).output().expect("objdump");
+    assert!(out.status.success(), "compile failed: {}", String::from_utf8_lossy(&out.stderr));
+    let dump = Command::new("objdump")
+        .args(["-d"])
+        .arg(&obj)
+        .output()
+        .expect("objdump");
     assert!(dump.status.success(), "objdump -d failed");
     let text = String::from_utf8_lossy(&dump.stdout).to_string();
     let _ = fs::remove_file(&src);
@@ -6128,12 +6187,12 @@ fn avx512_evex_zmm_and_mask_register_encode_correctly() {
         .arg(&src)
         .output()
         .expect("run dcc");
-    assert!(
-        out.status.success(),
-        "compile failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let dump = Command::new("objdump").args(["-d"]).arg(&obj).output().expect("objdump");
+    assert!(out.status.success(), "compile failed: {}", String::from_utf8_lossy(&out.stderr));
+    let dump = Command::new("objdump")
+        .args(["-d"])
+        .arg(&obj)
+        .output()
+        .expect("objdump");
     assert!(dump.status.success(), "objdump -d failed");
     let text = String::from_utf8_lossy(&dump.stdout).to_string();
     let _ = fs::remove_file(&src);
@@ -6145,10 +6204,7 @@ fn avx512_evex_zmm_and_mask_register_encode_correctly() {
     assert!(text.contains("62 f1 65 48 71 e1 04"), "vpsraw zmm 字节不对: {text}");
     assert!(text.contains("62 52 5d 48 00 f1"), "vpshufb zmm 字节不对: {text}");
     assert!(text.contains("62 71 fd 48 28 e8"), "vmovapd zmm 字节不对: {text}");
-    assert!(
-        text.contains("62 51 0d 48 fc f6"),
-        "大写 %Zmm14 没按 zmm14 解析: {text}"
-    );
+    assert!(text.contains("62 51 0d 48 fc f6"), "大写 %Zmm14 没按 zmm14 解析: {text}");
     assert!(text.contains("62 f1 fd 48 6f"), "vmovdqa64 载入字节不对: {text}");
     assert!(text.contains("62 f1 7d 48 e7"), "vmovntdq 存出字节不对: {text}");
     assert!(text.contains("62 f2 7d 48 78 3b"), "vpbroadcastb zmm 字节不对: {text}");
@@ -6202,4 +6258,221 @@ fn asm_immediate_c_integer_suffix_folds_to_number() {
         "反向对照失败：`$asm_sym_imm_target` 的符号地址立即数被折掉了，未定义符号: {und:?}"
     );
     let _ = fs::remove_file(&obj);
+}
+
+/// `movw $imm, mem` 的立即数必须按操作数宽度发射（16 位 → 2 字节）。
+///
+/// 红法（旧编译器 rc=2）：C7 /0 一律发 4 字节立即数，多出的两个 0 字节会被
+/// CPU 当成下一条指令 `add %al,(%rax)` 执行。内核形态是
+/// `this_cpu_write(cpu_tss_rw.x86_tss.io_bitmap_base, IO_BITMAP_OFFSET_INVALID)`
+/// （`movw $0x4088, %gs:(%rbx)`）：启动到 `/init` 后第一次上下文切换、
+/// `__switch_to_xtra` 的 io_bitmap 失效路径就在内核态跳 0 页 panic。
+#[test]
+fn asm_movw_imm_to_mem_emits_two_byte_immediate() {
+    let source = r#"
+struct tss { unsigned long pad[12]; unsigned short io_bitmap_base; };
+
+void set_imm16(struct tss *t) {
+    asm volatile("movw %[val], %%gs:%[var]"
+                 : [var] "=m" (t->io_bitmap_base)
+                 : [val] "i" (0x4088));
+}
+"#;
+    let (output, obj) = run_object_test("asm-movw-imm-gs-mem", source);
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let insns = harness::objdump_insns_of(&obj, "set_imm16", &["movw", "add"]);
+    assert!(
+        insns
+            .iter()
+            .any(|i| i.contains("movw") && i.contains("$0x4088")),
+        "缺少 `movw $0x4088, %gs:…`：{insns:?}"
+    );
+    assert!(
+        !insns.iter().any(|i| i.contains("%al,(%rax)")),
+        "movw 的 16 位立即数后多出了可执行字节（`add %al,(%rax)`）：{insns:?}"
+    );
+    let _ = fs::remove_file(&obj);
+}
+
+// 内联汇编「符号位移 + 寄存器基址」的编码（`sym(%rax)` / `16+sym(%rax)` /
+// `sym(,%rdi,8)`）
+//
+// 这类操作数的地址是「符号的**绝对地址**(R_X86_64_32S) + base + index*scale」，
+// 绝不是 RIP 相对。旧解析把符号位移一律折成 `SymDisp`（只发 PC32 + `(%rip)`），
+// base/index 被静默丢掉：内核 `arch/x86/kernel/kvm.c` 的
+// `movq __per_cpu_offset(,%rdi,8), %rax` / `cmpb $0, 16+steal_time(%rax)`
+// 被编成两条 `0x0(%rip)`，`-smp 2` 启动时在 `mark_readonly` 阶段 #PF panic
+// （kselftest breakpoints 42.6s 现场，CR2 = `steal_time+0x10` 的链接地址）。
+//
+// 期望字节全部以 GAS 实测为准（`gcc -c` 同一份源码后 `objdump -dr`）。
+
+/// `.text` 原始字节（按节提取）。
+fn symmem_text_bytes(obj: &std::path::Path) -> Vec<u8> {
+    let bin = obj.with_extension("text.bin");
+    let out = Command::new("objcopy")
+        .args(["-O", "binary", "-j", ".text"])
+        .arg(obj)
+        .arg(&bin)
+        .output()
+        .expect("objcopy");
+    assert!(out.status.success(), "objcopy: {:?}", out);
+    let bytes = fs::read(&bin).expect("read .text");
+    let _ = fs::remove_file(&bin);
+    bytes
+}
+
+/// `.rela.text` 里 32S 重定位的 `(offset, "sym+addend")` 列表。
+fn symmem_abs32_relocs(obj: &std::path::Path) -> Vec<(u64, String)> {
+    let out = Command::new("readelf")
+        .args(["-rW"])
+        .arg(obj)
+        .output()
+        .expect("readelf -rW");
+    assert!(out.status.success(), "readelf: {:?}", out);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut rels = Vec::new();
+    for line in text.lines() {
+        if !line.contains("R_X86_64_32S") {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // 形如：`000000000004  00030000000b R_X86_64_32S  0000000000000000 steal_time + 10`
+        if cols.len() < 5 {
+            continue;
+        }
+        let Ok(off) = u64::from_str_radix(cols[0], 16) else {
+            continue;
+        };
+        let sym = cols[4].to_string();
+        let addend = cols.get(5).copied().unwrap_or("");
+        let addend = if addend == "+" {
+            cols.get(6).copied().unwrap_or("0")
+        } else {
+            "0"
+        };
+        rels.push((off, format!("{sym}+{addend}")));
+    }
+    rels
+}
+
+/// 四条指令 + ret 的 `.text` 必须与 GAS 逐字节一致。
+///
+/// 为什么必须逐字节：这类操作数一旦退化只会改变「寻址形式」而不是长度，
+/// 任何长度/形状判据都看不出来（旧 bug 现场三条指令长度完全相同）。
+#[test]
+fn symbolic_mem_with_register_base_matches_gas_bytes() {
+    let source = r#"
+__asm__(
+".pushsection .text\n"
+".global f_symmem\n"
+"f_symmem:\n"
+"movq __per_cpu_offset(,%rdi,8), %rax\n\t"
+"cmpb $0, 16+steal_time(%rax)\n\t"
+"movq 8+other(%rdi), %rcx\n\t"
+"movl arr(,%rsi,4), %edx\n\t"
+"ret\n"
+".popsection\n");
+"#;
+    let (output, obj) = run_object_test("asm-symmem-bytes", source);
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let code = symmem_text_bytes(&obj);
+    let _ = fs::remove_file(&obj);
+
+    // GAS 实测（`objdump -dr`）：
+    //   0: 48 8b 04 fd 00 00 00 00   mov    0x0(,%rdi,8),%rax
+    //   8: 80 b8 00 00 00 00 00      cmpb   $0x0,0x0(%rax)
+    //   f: 48 8b 8f 00 00 00 00      mov    0x0(%rdi),%rcx
+    //  16: 8b 14 b5 00 00 00 00      mov    0x0(,%rsi,4),%edx
+    //  1d: c3                        ret
+    #[rustfmt::skip]
+    let want: [u8; 0x1e] = [
+        0x48, 0x8b, 0x04, 0xfd, 0, 0, 0, 0,
+        0x80, 0xb8, 0, 0, 0, 0, 0,
+        0x48, 0x8b, 0x8f, 0, 0, 0, 0,
+        0x8b, 0x14, 0xb5, 0, 0, 0, 0,
+        0xc3,
+    ];
+    assert_eq!(
+        code, want,
+        "`.text` 与 GAS 不一致（RIP 相对会把 modrm 编成 05/04+base=5 并丢 base）: {:02x?}",
+        code
+    );
+}
+
+/// 重定位必须是 4 个 `R_X86_64_32S`（绝对地址），而不是 `R_X86_64_PC32`。
+#[test]
+fn symbolic_mem_with_register_base_emits_abs32_relocs() {
+    let source = r#"
+__asm__(
+".pushsection .text\n"
+".global f_symmem_rel\n"
+"f_symmem_rel:\n"
+"movq __per_cpu_offset(,%rdi,8), %rax\n\t"
+"cmpb $0, 16+steal_time(%rax)\n\t"
+"movq 8+other(%rdi), %rcx\n\t"
+"movl arr(,%rsi,4), %edx\n\t"
+"ret\n"
+".popsection\n");
+"#;
+    let (output, obj) = run_object_test("asm-symmem-relocs", source);
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let rels = symmem_abs32_relocs(&obj);
+    let _ = fs::remove_file(&obj);
+    assert_eq!(
+        rels,
+        vec![
+            (0x4, "__per_cpu_offset+0".to_string()),
+            (0xa, "steal_time+10".to_string()),
+            (0x12, "other+8".to_string()),
+            (0x19, "arr+0".to_string()),
+        ],
+        "32S 重定位的位置/加数必须与 GAS 一致"
+    );
+}
+
+/// 反向判据：`sym(%rip)` 仍是 RIP 相对（`R_X86_64_PC32`），不能被这次修改波及。
+#[test]
+fn rip_relative_symbolic_mem_stays_pc32() {
+    let source = r#"
+long g;
+long f(void) { long v; asm("movq g(%rip), %0" : "=r"(v)); return v; }
+"#;
+    let (output, obj) = run_object_test("asm-riprel-stays-pc32", source);
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let out = Command::new("readelf")
+        .args(["-rW"])
+        .arg(&obj)
+        .output()
+        .expect("readelf -rW");
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let _ = fs::remove_file(&obj);
+    assert!(text.contains("R_X86_64_PC32"), "`sym(%rip)` 必须仍是 PC32：{text}");
+    assert!(!text.contains("R_X86_64_32S"), "`sym(%rip)` 不能变成绝对重定位：{text}");
+}
+
+/// ET_EXEC（dcc 自带链接器、无外部链接器）也必须把 `sym(%reg)` 的 disp32 结算成
+/// 符号的绝对地址。该表此前只在 ET_REL 的 `patch_local_jumps` 末尾被消费，ET_EXEC
+/// 下 disp32 停留在编码期占位 0 —— 指令静默从地址 0 读，不报任何错。
+#[test]
+fn symbolic_mem_with_register_base_resolves_absolute_in_exec_mode() {
+    let source = r#"
+long tab[4] = {11, 22, 33, 44};
+long one = 0x5a;
+
+int main(void) {
+    long idx = 2;
+    long base = 0;
+    long v = -1, w = -1;
+    __asm__ volatile("movq tab(,%1,8), %0" : "=r"(v) : "r"(idx));
+    __asm__ volatile("movq one(%1), %0" : "=r"(w) : "r"(base));
+    if (v != 33) return 1;
+    if (w != 0x5a) return 2;
+    return 0;
+}
+"#;
+    let (output, exe) = run_compile_and_run("asm-symmem-exec", source);
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "ET_EXEC 下 sym(%reg) 的绝对地址结算错误（1=tab 读错，2=one 读错）");
 }

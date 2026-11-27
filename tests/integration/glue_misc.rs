@@ -70,7 +70,7 @@ fn m15_strict_warning_compile() {
     );
 }
 
-/// M2.6: batch compilation test - compile a representative set
+/// batch compilation test - compile a representative set
 /// of existing C fixtures to .o files, verifying the compiler
 /// handles diverse C programs (asm, attributes, builtins, etc.).
 #[test]
@@ -103,7 +103,7 @@ fn m2_6_batch_compile() {
         let out = Command::new(dcc)
             .args(["-c", "-o"])
             .arg(&obj)
-            .arg(&src)
+            .arg(src)
             .output()
             .expect("dcc");
         let _ = fs::remove_file(&obj);
@@ -117,14 +117,11 @@ fn m2_6_batch_compile() {
     assert!(fail == 0, "batch compile: {pass} passed, {fail} failed");
 }
 
-// ============================================================================
 // #error/#warning multi-format diagnostic snapshot tests
-// ============================================================================
 
 /// #error 诊断: GitHub 默认格式应包含 caret 和 source line
 #[test]
 fn error_diag_github_format_caret_and_source() {
-
     let dir = std::env::temp_dir();
     let src = dir.join(format!("dcc-err-github-{}.c", std::process::id()));
     fs::write(&src, "#error this is a test error\nint x = 1;\n").expect("write source");
@@ -148,7 +145,6 @@ fn error_diag_github_format_caret_and_source() {
 /// #error 诊断: --diagnostics-format=msvc 应输出 file(line,col): error 格式
 #[test]
 fn error_diag_msvc_format() {
-
     let dir = std::env::temp_dir();
     let src = dir.join(format!("dcc-err-msvc-{}.c", std::process::id()));
     fs::write(&src, "#error msvc format test\n").expect("write source");
@@ -174,7 +170,6 @@ fn error_diag_msvc_format() {
 /// #error 诊断: --diagnostics-format=clang 应输出 caret 诊断
 #[test]
 fn error_diag_clang_format() {
-
     let dir = std::env::temp_dir();
     let src = dir.join(format!("dcc-err-clang-{}.c", std::process::id()));
     fs::write(&src, "#error clang format test\n").expect("write source");
@@ -197,7 +192,6 @@ fn error_diag_clang_format() {
 /// #warning 诊断: 多格式下均为 warning 不阻断编译
 #[test]
 fn warning_does_not_block_compilation() {
-
     let dir = std::env::temp_dir();
     let src = dir.join(format!("dcc-warn-{}.c", std::process::id()));
     fs::write(&src, "#warning this is a warning\nint x = 1;\n").expect("write source");
@@ -450,7 +444,7 @@ fn response_file_with_comments_and_quotes() {
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
 }
 
-/// M5: Bootstrap selftest — compile and run the bootstrap verification
+/// Bootstrap selftest — compile and run the bootstrap verification
 /// program that exercises 14 test groups (structs, function pointers,
 /// recursion, linked lists, bit ops, enums/unions, strings, long long,
 /// inline asm, variadic macros, _Static_assert, statement expressions,
@@ -486,7 +480,7 @@ fn m5_bootstrap_selftest() {
     assert!(stdout.contains("ALL 14 TEST GROUPS PASSED"), "unexpected output: {stdout}");
 }
 
-/// M5: Bootstrap determinism — compile the same source twice to .o and
+/// Bootstrap determinism — compile the same source twice to .o and
 /// verify byte-level identical output (deterministic codegen).
 #[test]
 fn m5_bootstrap_determinism() {
@@ -818,14 +812,8 @@ fn repeated_opt_flag_last_wins() {
     let o2o0o0 = build("o2o0o0.o", &["-O2", "-O0", "-O0"]);
     let _ = fs::remove_dir_all(&work);
 
-    assert_ne!(
-        o0, o2,
-        "-O0 与 -O2 产物逐字节相同 ⇒ 优化级别根本没作用，下面那组等式不成立"
-    );
+    assert_ne!(o0, o2, "-O0 与 -O2 产物逐字节相同 ⇒ 优化级别根本没作用，下面那组等式不成立");
     assert_eq!(o2o0, o0, "`-O2 -O0` 必须等于 `-O0`（后出现的 -O 胜）");
-    assert_eq!(
-        o0o2, o2,
-        "`-O0 -O2` 必须等于 `-O2`（后出现的胜；既不是取首个也不是取最大）"
-    );
+    assert_eq!(o0o2, o2, "`-O0 -O2` 必须等于 `-O2`（后出现的胜；既不是取首个也不是取最大）");
     assert_eq!(o2o0o0, o0, "三个 -O 时仍以最后一个为准");
 }

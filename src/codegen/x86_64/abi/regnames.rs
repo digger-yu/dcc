@@ -1,11 +1,10 @@
 // src/codegen/x86_64/abi/regnames.rs —— x86_64 寄存器名 → (号, 位宽) 的**唯一**名表。
 //
-// 为什么要有它（`docs/p12-physreg-spill-design.md` §11.15 登记、§7 Phase 6.1 要求的
-// 「三份名字表合一」）：同一件事（「`rbx` 是 3 号、64 位」）此前有三份实现：
+// 同一件事（「`rbx` 是 3 号、64 位」）此前有三份实现：
 //   1. `emit/func_setup.rs::parse_reg_name`        —— `register asm` 与 clobber 用；
 //   2. `emit/expr/utils.rs::parse_reg_name_bits`   —— 表达式里的显式寄存器引用；
 //   3. `asm/expansion.rs::parse_reg_name_bits`     —— asm 模板展开（与 2 内容逐条相同）。
-// 2 与 3 是同一张表的两份拷贝（本轮逐条对拍过：68 个条目的名字、号、位宽、规范名全部相同），
+// 2 与 3 是同一张表的两份拷贝（逐条对拍过：68 个条目的名字、号、位宽、规范名全部相同），
 // 而 1 是它们的**超集**：多认识 APX 的 r16-r31，并且额外接受 `%` 前缀与大写。三份表各自
 // 演化就会漂移，而漂移的方向就是「同一个写法在一处认得、另一处不认得」—— 那已经是
 // `%r13`/`%rsp` 这类保留号今天的行为（`register asm("r13")` 在 -O0 照做、在 -O2 静默降级）。
@@ -48,7 +47,7 @@ pub(crate) const NAME_FORMS_STRICT: NameForms = NameForms {
 
 /// `register asm("...")` 的家请求：允许 `%` 前缀，但**不接受大写与 APX 扩展号**。
 ///
-/// 为什么收紧（Phase 6.4，§11.7 当年记下却没做的事）：gcc 在这一点上是硬错误，
+/// 为什么收紧：gcc 在这一点上是硬错误，
 /// 实测同一份源三种写法：
 ///   `register unsigned long p asm("rbx")` → gcc 接受；
 ///   `register unsigned long p asm("RBX")` → gcc **error: invalid register name for ‘p’**，
@@ -251,13 +250,13 @@ pub(crate) fn gp_name_of_num(num: u8) -> Option<&'static str> {
 const HIGH_HALF_LEGACY: [&str; 4] = ["ah", "ch", "dh", "bh"];
 
 /// 号 + 位宽 → **裸规范名**（`rbx`/`ebx`/`bx`/`bl`）。这是 x86_64 上「号→名」的
-/// 唯一反向查表入口（§7 Phase 6.1 的后半，对拍与四份副本的清单见本文 §11.22）。
+/// 唯一反向查表入口（对拍与四份副本的清单见本文）。
 ///
 /// 合并前它有四份，每份的越界行为还不一样：
 ///   * `abi/tyclass.rs::gp_reg_name(idx)` —— 只认 64 位，`0..15` 之外**静默折成
 ///     "rax"**（把「无此号」变成一个合法寄存器）；
 ///   * `emit/expr/utils.rs::gp_reg_name_bits` 与 `asm/expansion.rs::gp_reg_name_bits`
-///     —— 逐字节相同的两份副本（本轮对拍：各 68 个条目、号/位宽/名字全同），
+///     —— 逐字节相同的两份副本（对拍：各 68 个条目、号/位宽/名字全同），
 ///     越界返 `None`；
 ///   * `codegen/asm_event.rs` 的四张宽度表 —— 8/16/32 位给 `%al`/`%ax`/`%eax`，
 ///     64 位给裸名再由调用方拼 `%r{}`，于是 `rax` 变成 `%rrax`（已经漂移的实证）。
@@ -375,7 +374,7 @@ mod tests {
 
     /// 号 → 名必须与名 → 号互逆（诊断信息靠它，出错时说错号比不说更坏）。
     ///
-    /// 两个口径分开验：自 Phase 6.4 收紧后，`register asm` 的家请求只认 legacy 的
+    /// 两个口径分开验：自收紧后，`register asm` 的家请求只认 legacy 的
     /// 0..16（实测 gcc 对 `asm("r16")` 报 invalid register name），而 clobber 名单
     /// 仍认 APX 的 r16-r31（`-mapxf` 下 gcc 接受 `::: "r16"`）。一张反查表服务两个
     /// 接受集，所以互逆性也要按两个接受集分别钉。
@@ -399,13 +398,13 @@ mod tests {
 
     /// 号 + 位宽 → 名：反向表合一后的接受集必须逐条等于被合并掉的那几份。
     ///
-    /// 对拍口径（与 §11.15 合一名表时同一方法论）：`gp_reg_name_bits` 两份副本的
+    /// 对拍口径（与 合一名表时同一方法论）：`gp_reg_name_bits` 两份副本的
     /// 定义域是 `0..=15 × {8,16,32,64}`，共 64 个条目，这 64 个条目逐条必须同值；
     /// 超出那个定义域的就是「新增能力」而不是「搬迁」（apx 号与高半字节）。
     #[test]
     fn reverse_table_covers_every_merged_entry_and_prefers_low_half() {
         // 被合并掉的那两份副本（`emit/expr/utils.rs::gp_reg_name_bits` 与
-        // `asm/expansion.rs::gp_reg_name_bits`，本轮逐字对拍过：两份完全相同）的全部
+        // `asm/expansion.rs::gp_reg_name_bits`，逐字对拍过：两份完全相同）的全部
         // 条目，按号×宽度（8/16/32/64）逐条钉在这里。用字面量而不是“同样的规则再
         // 推一遍”，否则两份都错时本用例仍然绿。
         const MERGED: [&[&str; 4]; 16] = [

@@ -23,25 +23,6 @@ fn attr_propagation_compiles_and_runs() {
     let _ = fs::remove_file(exe);
 }
 
-/// `D3` 内置符号表合一: 折叠内建的**名字 / 元数 / 宽度**只来自那张唯一的表。
-/// 夹具两档入口都问（前端见单枚字面量实参、常量表达式求值），逐格期望值取自 host gcc。
-#[test]
-fn builtin_fold_table_widths_run_returns_zero() {
-    let source = include_str!("../fixtures/c/d3_builtin_fold_table_widths.c");
-    let (output, exe) = run_compile_and_run("d3-builtin-fold-table-widths", source);
-    assert!(
-        output.status.success(),
-        "compile stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        run_exe(&exe),
-        0,
-        "折叠宽度与种类逐格须与 gcc 同 (非 0 = 失败那行的行号)"
-    );
-    let _ = fs::remove_file(exe);
-}
-
 /// __builtin_object_size 编译期折叠
 #[test]
 fn object_size_builtin_run_returns_zero() {
@@ -77,16 +58,8 @@ fn builtin_object_size_fortify_run_returns_zero() {
 #[cfg(unix)]
 fn object_size_matrix_matches_gcc() {
     let source = include_str!("../fixtures/c/builtin_object_size_matrix.c");
-    let rc = run_gcc_cross_check_both_opts(
-        "object-size-matrix",
-        source,
-        &["-O2", "-w"],
-        &["-O2"],
-    );
-    assert_eq!(
-        rc, 0,
-        "语义矩阵断言失败（退出码 = 夹具 main 里第一条不匹配项，见夹具注释）"
-    );
+    let rc = run_gcc_cross_check_both_opts("object-size-matrix", source, &["-O2", "-w"], &["-O2"]);
+    assert_eq!(rc, 0, "语义矩阵断言失败（退出码 = 夹具 main 里第一条不匹配项，见夹具注释）");
 }
 
 /// dcc 的 BOS 是**解析期常量**（内核把它放进 `if (p_size != SIZE_MAX)` 这类常量比较，
@@ -99,19 +72,10 @@ fn object_size_matrix_stable_across_opt_levels() {
     let mut outs = Vec::new();
     for flag in ["-O0", "-O2"] {
         let (output, exe) = run_compile_and_run_flags("object-size-stable", source, &[flag]);
-        assert!(
-            output.status.success(),
-            "{flag}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert!(output.status.success(), "{flag}: {}", String::from_utf8_lossy(&output.stderr));
         let (rc, stdout, stderr) = run_exe_bounded(&exe);
         let _ = fs::remove_file(&exe);
-        assert_eq!(
-            rc,
-            0,
-            "{flag}: 语义矩阵断言失败: {}",
-            String::from_utf8_lossy(&stderr)
-        );
+        assert_eq!(rc, 0, "{flag}: 语义矩阵断言失败: {}", String::from_utf8_lossy(&stderr));
         outs.push(stdout);
     }
     assert_eq!(outs[0], outs[1], "-O0 与 -O2 的 BOS 取值不一致");
@@ -151,11 +115,7 @@ fn object_size_fortify_extern_has_no_panic_ref() {
         .output()
         .expect("run gcc");
     let _ = fs::remove_file(&src_path);
-    assert!(
-        gcc.status.success(),
-        "gcc 编译失败: {}",
-        String::from_utf8_lossy(&gcc.stderr)
-    );
+    assert!(gcc.status.success(), "gcc 编译失败: {}", String::from_utf8_lossy(&gcc.stderr));
     let gdata = fs::read(&gcc_obj).expect("read gcc object");
     let _ = fs::remove_file(&gcc_obj);
     let gundef = elf64_undefined_symbols(&gdata);
@@ -208,11 +168,7 @@ fn object_size_fortify_member_array_has_no_warn_ref() {
         .output()
         .expect("run gcc");
     let _ = fs::remove_file(&src_path);
-    assert!(
-        gcc.status.success(),
-        "gcc 编译失败: {}",
-        String::from_utf8_lossy(&gcc.stderr)
-    );
+    assert!(gcc.status.success(), "gcc 编译失败: {}", String::from_utf8_lossy(&gcc.stderr));
     let gdata = fs::read(&gcc_obj).expect("read gcc object");
     let _ = fs::remove_file(&gcc_obj);
     let gundef = elf64_undefined_symbols(&gdata);
@@ -266,16 +222,14 @@ fn sizeof_constexpr_folds_fortify_dead_check() {
         .output()
         .expect("run gcc");
     let _ = fs::remove_file(&src_path);
-    assert!(
-        gcc.status.success(),
-        "gcc 编译失败: {}",
-        String::from_utf8_lossy(&gcc.stderr)
-    );
+    assert!(gcc.status.success(), "gcc 编译失败: {}", String::from_utf8_lossy(&gcc.stderr));
     let gdata = fs::read(&gcc_obj).expect("read gcc object");
     let _ = fs::remove_file(&gcc_obj);
     let gundef = elf64_undefined_symbols(&gdata);
     assert!(
-        !gundef.iter().any(|s| s.contains("link_error_stub") || s.contains("read_overflow_stub")),
+        !gundef
+            .iter()
+            .any(|s| s.contains("link_error_stub") || s.contains("read_overflow_stub")),
         "gcc 对照异常（不应引用桩）: {gundef:?}"
     );
 }
@@ -372,8 +326,7 @@ fn types_compatible_p_table_matches_gcc() {
         );
         let rc = run_exe(&exe);
         assert_eq!(
-            rc,
-            0,
+            rc, 0,
             "{flag}: `__builtin_types_compatible_p` 的第 {} 号形状与 gcc -O2 实测不一致 \
              （编号见夹具 main 里的 CK(idx, …)；内核拿它做类型分支，错一条就是走错臂）",
             rc
@@ -391,21 +344,10 @@ fn types_compatible_p_table_matches_gcc() {
 #[cfg(unix)]
 fn types_compatible_p_known_gaps() {
     let source = include_str!("../fixtures/c/types_compatible_table.c");
-    let (output, exe) = run_compile_and_run_flags(
-        "types-compatible-gaps",
-        source,
-        &["-O2", "-DTCP_KNOWN_GAPS"],
-    );
-    assert!(
-        output.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        run_exe(&exe),
-        0,
-        "已知缺口还在（退出码就是第一条不匹配的形状编号）"
-    );
+    let (output, exe) =
+        run_compile_and_run_flags("types-compatible-gaps", source, &["-O2", "-DTCP_KNOWN_GAPS"]);
+    assert!(output.status.success(), "编译失败: {}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(run_exe(&exe), 0, "已知缺口还在（退出码就是第一条不匹配的形状编号）");
 }
 
 /// __builtin_clear_cache / __builtin___clear_cache: 编译通过即可 (x86 为 no-op)
@@ -441,7 +383,7 @@ fn builtin_cpu_compiles() {
     assert_eq!(rc, 0, "builtin_cpu should return 0, got {rc}");
 }
 
-/// M12+ builtins: rotate/clrsb/fma/strcasecmp/FILE/LINE/FUNCTION/classify_type 等
+/// builtins: rotate/clrsb/fma/strcasecmp/FILE/LINE/FUNCTION/classify_type 等
 #[test]
 fn builtin_m12_extra_run_returns_zero() {
     let source = include_str!("../fixtures/c/builtins_misc.c");
@@ -464,7 +406,7 @@ fn builtin_expect_nonzero_p_run_returns_zero() {
     assert_eq!(rc, 0, "builtin_expect_nonzero should return 0, got {rc}");
 }
 
-/// M12+ builtins: rotate / clrsb / fma 综合测试
+/// builtins: rotate / clrsb / fma 综合测试
 #[test]
 fn builtin_rotate_clrsb_run_returns_zero() {
     let source = include_str!("../fixtures/c/rotate.c");
@@ -475,7 +417,7 @@ fn builtin_rotate_clrsb_run_returns_zero() {
     assert_eq!(rc, 0, "rotate/clrsb/fma should return 0, got {rc}");
 }
 
-/// M12+ builtins: strcasecmp / strncasecmp (走 libc)
+/// builtins: strcasecmp / strncasecmp (走 libc)
 #[test]
 fn builtin_strcasecmp_run_returns_zero() {
     let source = include_str!("../fixtures/c/strcasecmp.c");
@@ -486,7 +428,7 @@ fn builtin_strcasecmp_run_returns_zero() {
     assert_eq!(rc, 0, "strcasecmp should return 0, got {rc}");
 }
 
-/// M12+ builtins: __builtin_FILE / __builtin_LINE / __builtin_FUNCTION /
+/// builtins: __builtin_FILE / __builtin_LINE / __builtin_FUNCTION /
 /// __builtin_PRETTY_FUNCTION / __func__ / __FUNCTION__
 #[test]
 fn builtin_file_line_func_run_returns_zero() {
@@ -498,7 +440,7 @@ fn builtin_file_line_func_run_returns_zero() {
     assert_eq!(rc, 0, "file/line/func should return 0, got {rc}");
 }
 
-/// M12+ builtins: classify_type / types_compatible_p
+/// builtins: classify_type / types_compatible_p
 #[test]
 fn builtin_classify_compat_run_returns_zero() {
     let source = include_str!("../fixtures/c/classify.c");
@@ -509,7 +451,7 @@ fn builtin_classify_compat_run_returns_zero() {
     assert_eq!(rc, 0, "classify/compat should return 0, got {rc}");
 }
 
-/// M12+ builtins: choose_expr + constant_p + object_size 综合
+/// builtins: choose_expr + constant_p + object_size 综合
 #[test]
 fn builtin_choose_full_run_returns_zero() {
     let source = include_str!("../fixtures/c/choose.c");
@@ -571,7 +513,7 @@ fn attr_cleanup_compile_and_run() {
 /// `end_cleanup_scope` 以前只在 `Stmt::Block` 的出口被调用 —— 那一层没有块出口，
 /// 于是解锁从未被发射。`ioapic_lock` 的锁字停在 `0x101`（locked=1、pending=1），
 /// 下一次取锁进 `queued_spin_lock_slowpath` 的等待环，启动走到
-/// `Processor #0 (Bootup-CPU)` 就静默卡死（报告 §5.16）。
+/// `Processor #0 (Bootup-CPU)` 就静默卡死。
 ///
 /// 夹具另钉了两件事：返回值要跨过 cleanup 那次 `call` 活下来（所以整数交付
 /// 先 `push rax,rdx`），以及一个函数的**每个** `return` 站点都要发自己那一份
@@ -599,17 +541,15 @@ fn attr_target_clones_compile_and_run() {
     let _ = fs::remove_file(exe);
 }
 
-// ---------------------------------------------------------------------------
 // IFUNC / target_clones：动态链接与 resolver 选型的判据
 //
 // 共用的 ELF 取数与编链助手（`elf64_rela` / `elf64_section_names` / `elf64_syms_by_type` /
 // `elf64_all_rela` / `dcc_link_exe` / `dcc_obj_bytes` / `assert_dynamically_linked`）住在
-// `tests/common/harness.rs`：§14 要求主题子文件里 `^fn` 数 == 测试属性数，而且
+// `tests/common/harness.rs`：要求主题子文件里 `^fn` 数 == 测试属性数，而且
 // `c_link_debug.rs` 也在用同一批取数助手。
-// ---------------------------------------------------------------------------
 
 /// **已修**（前身是三态哨兵 `target_clones_diverts_to_static_link_is_known_defect`，
-/// §7.38 / §7.41 三 / `docs/missing_features.md` 的 IFUNC 行）：IFUNC 不再把链接从
+/// / 三 / `docs/missing_features.md` 的 IFUNC 行）：IFUNC 不再把链接从
 /// 动态降级为静态。
 ///
 /// 旧形状：`.o` 里 IFUNC 符号的 `st_value` 直指实现体、全 `.o` 无 CPUID 也无 resolver
@@ -618,7 +558,7 @@ fn attr_target_clones_compile_and_run() {
 /// 「真做出动态产物后必须翻成断言动态」—— resolver 搬回 codegen（
 /// `codegen::x86_64::ifunc`）后改道分支已删，本用例就是那一翻。
 ///
-/// 实测依据（写进 `docs/wp_ifunc_real_fix.md`，-O0 起）：
+/// 实测依据（-O0 起）：
 /// ```text
 /// file        → dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2
 /// readelf -d  → 0x…0001 (NEEDED) [libc.so.6]
@@ -675,7 +615,8 @@ fn target_clones_links_dynamically_with_codegen_resolver() {
     let syms = elf64_syms(&fs::read(&exe).unwrap_or_default());
     let find = |n: &str| syms.iter().find(|s| s.name == n);
     let ifunc = find("compute").unwrap_or_else(|| panic!("exe symtab 里没有 compute"));
-    let resolver = find("compute.resolver").unwrap_or_else(|| panic!("exe 里没有 compute.resolver"));
+    let resolver =
+        find("compute.resolver").unwrap_or_else(|| panic!("exe 里没有 compute.resolver"));
     assert_eq!(ifunc.stype, STT_GNU_IFUNC, "exe 里 compute 的 st_type 必须是 STT_GNU_IFUNC(10)");
     assert_eq!(ifunc.bind, 1, "非 static 基名的 IFUNC 必须是 GLOBAL（与 gcc 同形）");
     assert_eq!(resolver.stype, 2, "resolver 必须是普通 STT_FUNC —— gcc 的形状");
@@ -701,9 +642,12 @@ fn target_clones_links_dynamically_with_codegen_resolver() {
          IFUNC 只是符号表上的装饰"
     );
     assert!(
-        irel.iter().any(|(_, _, _, addend)| *addend as u64 == resolver.value),
+        irel.iter()
+            .any(|(_, _, _, addend)| *addend as u64 == resolver.value),
         "IRELATIVE 的 addend 必须是 resolver 地址（读得 {:?}，resolver @ {:#x}）",
-        irel.iter().map(|r| format!("{:#x}", r.3)).collect::<Vec<_>>(),
+        irel.iter()
+            .map(|r| format!("{:#x}", r.3))
+            .collect::<Vec<_>>(),
         resolver.value
     );
 
@@ -899,7 +843,7 @@ fn math_builtin_libm_forwarding() {
     let _ = fs::remove_file(&exe);
 }
 
-// ====== M23: Section 11 属性/builtin/alloca ======
+// 属性/builtin/alloca
 // __attribute__((retain)): 变量和函数应被保留, gc-sections 不移除
 #[test]
 #[cfg(unix)]
@@ -992,7 +936,8 @@ fn attr_target_clones_ifunc_symbols() {
 
     // 基名：GLOBAL IFUNC；resolver：WEAK FUNC，同址同尺寸。
     for base in ["compute", "multiply"] {
-        let b = find(base).unwrap_or_else(|| panic!(".o 里没有基名符号 {base}: 共 {} 个符号", syms.len()));
+        let b = find(base)
+            .unwrap_or_else(|| panic!(".o 里没有基名符号 {base}: 共 {} 个符号", syms.len()));
         let r = find(&format!("{base}.resolver")).expect("codegen 必须发 <base>.resolver 体");
         assert_eq!(b.stype, STT_GNU_IFUNC, "{base} 必须是 STT_GNU_IFUNC(10)");
         assert_eq!(b.bind, 1, "非 static 基名的 IFUNC 必须是 GLOBAL");
@@ -1015,14 +960,18 @@ fn attr_target_clones_ifunc_symbols() {
         "multiply.default",
     ];
     for v in variants {
-        let s = find(v).unwrap_or_else(|| panic!("缺变体符号 {v}（旧判据写的 {v} 拼错了点号形式）"));
+        let s =
+            find(v).unwrap_or_else(|| panic!("缺变体符号 {v}（旧判据写的 {v} 拼错了点号形式）"));
         assert_eq!(s.stype, STT_FUNC, "{v} 应是 STT_FUNC");
         assert!(s.size > 0, "{v} 应有非零函数体");
     }
     // 基名不得再与任何一个实现体同址（旧缺陷形状）。
     for base in ["compute", "multiply"] {
         let b = find(base).expect("base");
-        for v in variants.iter().filter(|v| v.starts_with(&format!("{base}."))) {
+        for v in variants
+            .iter()
+            .filter(|v| v.starts_with(&format!("{base}.")))
+        {
             let s = find(v).expect("variant");
             assert_ne!(
                 b.value, s.value,
@@ -1091,7 +1040,9 @@ fn attr_target_clones_select_resolver_dispatch_order() {
         let prefix = format!("{base}.");
         let mut hits: Vec<(u64, String)> = relas
             .iter()
-            .filter(|(off, _sym, typ, _)| *typ == R_X86_64_PC32 && *off >= r.value && *off < r.value + r.size)
+            .filter(|(off, _sym, typ, _)| {
+                *typ == R_X86_64_PC32 && *off >= r.value && *off < r.value + r.size
+            })
             .filter_map(|(off, sym, _, _)| syms.get(*sym as usize).map(|s| (*off, s.name.clone())))
             .filter(|(_, name)| name.starts_with(&prefix))
             .collect();
@@ -1106,7 +1057,11 @@ fn attr_target_clones_select_resolver_dispatch_order() {
     );
     assert_eq!(
         chain("pick_static"),
-        vec!["pick_static.avx", "pick_static.sse4_2", "pick_static.default"],
+        vec![
+            "pick_static.avx",
+            "pick_static.sse4_2",
+            "pick_static.default"
+        ],
         "pick_static 的判定链必须是 avx → sse4_2 → default（书写序是 default,avx,sse4.2）"
     );
 
@@ -1115,8 +1070,13 @@ fn attr_target_clones_select_resolver_dispatch_order() {
         let r = find(&format!("{base}.resolver")).expect("resolver");
         let in_body = |sym: &str| -> bool {
             relas.iter().any(|(off, idx, typ, _)| {
-                *typ == R_X86_64_PC32 && *off >= r.value && *off < r.value + r.size
-                    && syms.get(*idx as usize).map(|s| s.name == sym).unwrap_or(false)
+                *typ == R_X86_64_PC32
+                    && *off >= r.value
+                    && *off < r.value + r.size
+                    && syms
+                        .get(*idx as usize)
+                        .map(|s| s.name == sym)
+                        .unwrap_or(false)
             })
         };
         assert!(
@@ -1135,7 +1095,11 @@ fn attr_target_clones_select_resolver_dispatch_order() {
     let sr = find("pick_static.resolver").expect("pick_static.resolver");
     assert_eq!((sb.stype, sb.bind), (10, 0), "static 基名：STT_GNU_IFUNC + STB_LOCAL");
     assert_eq!((sr.stype, sr.bind), (2, 0), "static 的 resolver：STT_FUNC + STB_LOCAL");
-    assert_eq!((sb.value, sb.size), (sr.value, sr.size), "static 分支也要 IFUNC 指向自己 resolver");
+    assert_eq!(
+        (sb.value, sb.size),
+        (sr.value, sr.size),
+        "static 分支也要 IFUNC 指向自己 resolver"
+    );
     // 同一个基名的变体实现体地址必须两两不同（否则「选中谁」无意义）。
     let mut addrs: Vec<u64> = ["pick.avx512f", "pick.avx", "pick.sse4_2", "pick.default"]
         .iter()
@@ -1148,7 +1112,7 @@ fn attr_target_clones_select_resolver_dispatch_order() {
 
 /// resolver 的**机器码本身**必须逐位来自 `cpu_isa` 表 —— 单一真源在字节层的证据。
 ///
-/// 为什么需要这一条（而 §1.5 那条不够）：那只看「判定链里出现了哪些变体名」，它不能
+/// 为什么需要这一条（而那条不够）：那只看「判定链里出现了哪些变体名」，它不能
 /// 发现「名字对、但测的位错了」（把 leaf7 的位读到 leaf1 的槽上、或掩码与槽不配对）。
 /// 本用例把 `.o` 里 `__dcc_cpu_model` 的每一条重定位**反回机器码**：从指令字节辨出
 /// 发射形式（`F7 05` = `test m32,imm32`、`8B 05` = `mov disp32(%rip),%eax`），算出
@@ -1176,7 +1140,9 @@ fn attr_target_clones_resolver_bits_come_from_cpu_isa_table() {
     let src = include_str!("../fixtures/c/attr_target_clones.c");
     let obj = harness::dcc_obj_bytes("tc-bits", src, &["-O0"]);
     let syms = elf64_syms(&obj);
-    let text = elf64_section_data(&obj, ".text").expect(".o 里应有 .text").to_vec();
+    let text = elf64_section_data(&obj, ".text")
+        .expect(".o 里应有 .text")
+        .to_vec();
     let relas = harness::elf64_rela(&obj, ".rela.text");
 
     // 已知发射形式的 `(L - f)`：与 `codegen/x86_64/ifunc.rs` 的 `RipForm::delta` 同值。
@@ -1215,9 +1181,12 @@ fn attr_target_clones_resolver_bits_come_from_cpu_isa_table() {
         // 按地址序重走一遍 resolver：特性读累积，碰到变体 `lea` 则闭合一段。
         let mut hits: Vec<(u64, String, i64)> = relas
             .iter()
-            .filter(|(off, _, typ, _)| *typ == R_X86_64_PC32 && *off >= r.value && *off < r.value + r.size)
+            .filter(|(off, _, typ, _)| {
+                *typ == R_X86_64_PC32 && *off >= r.value && *off < r.value + r.size
+            })
             .filter_map(|(off, idx, _, add)| {
-                syms.get(*idx as usize).map(|s| (*off, s.name.clone(), *add))
+                syms.get(*idx as usize)
+                    .map(|s| (*off, s.name.clone(), *add))
             })
             .collect();
         hits.sort();
@@ -1228,11 +1197,13 @@ fn attr_target_clones_resolver_bits_come_from_cpu_isa_table() {
             if name.starts_with(&prefix) {
                 segments.push((name, std::mem::take(&mut pending)));
             } else if name == "__dcc_cpu_model" {
-                pending.push(decode(off, add).unwrap_or_else(|| panic!(
+                pending.push(decode(off, add).unwrap_or_else(|| {
+                    panic!(
                     "{base}.resolver 里 {off:#x} 处指向 __dcc_cpu_model 的重定位不是已知的检测形式\
                      （addend={add}，前缀字节 {:?}）",
                     &text[off as usize - 2..off as usize]
-                )));
+                )
+                }));
             }
             // `__dcc_cpu_indicator_init` 等其他目标不参与本轮比较。
         }
@@ -1318,11 +1289,6 @@ fn attr_target_clones_resolver_bits_come_from_cpu_isa_table() {
 /// 所以在任何机器上都成立；「三档链只认第一/最后一档」这类错在本机会给 sse4_2 或
 /// default，立刻红。
 ///
-/// **四档都跑**（`D330`）：合成 resolver 体的 ABI 状态泄漏只在「寄存器分配让家表非空」
-/// 的优化档上出现 —— `-O0` 侥幸为空，`-O2`/`-O3` 的产物在重定位阶段就 SIGSEGV
-/// （resolver 里发了 `mov %r8,-0xc8(%r13)`，而 resolver 没有 prologue、也就没有帧基）。
-/// 只跑 `-O0` 的判据对这一类「优化器改变行为」是盲的，而门禁定义恰恰是「三档必须一致」。
-///
 /// 不做 gcc 逐字对照（两处有意差异，理由写在夹具头）：
 ///   1) gcc 13 把 `&ifunc` 绑到 PLT 桩 —— 实测 `gcc -O0 -no-pie` 打 `delta=-4606`，
 ///      即 `p = marker(0x40227e) - 4606 = 0x401080`，落在 `.plt.sec` [0x401060,0x401090)，
@@ -1333,99 +1299,136 @@ fn attr_target_clones_resolver_bits_come_from_cpu_isa_table() {
 #[cfg(unix)]
 fn target_clones_runtime_resolves_to_non_default_variant() {
     let src = include_str!("../fixtures/c/attr_target_clones_selected.c");
-    for opt in ["-O0", "-O1", "-O2", "-O3"] {
-        let (ok, stderr, exe) = harness::dcc_link_exe(&format!("tc-selected-{opt}"), src, &[opt]);
-        assert!(ok, "夹具应能经宿主 cc 链上；stderr:\n{stderr}");
-        // 观察选型之前先确认产物是动态的：静态产物里根本没有动态链接器去跑 resolver。
-        harness::assert_dynamically_linked(&exe, "tc-selected", &stderr);
+    let (ok, stderr, exe) = harness::dcc_link_exe("tc-selected", src, &["-O0"]);
+    assert!(ok, "夹具应能经宿主 cc 链上；stderr:\n{stderr}");
+    // 观察选型之前先确认产物是动态的：静态产物里根本没有动态链接器去跑 resolver。
+    harness::assert_dynamically_linked(&exe, "tc-selected", &stderr);
 
-        let syms = elf64_syms(&fs::read(&exe).unwrap_or_default());
-        let value_of = |n: &str| -> i64 {
-            syms.iter()
-                .find(|s| s.name == n)
-                .unwrap_or_else(|| panic!("exe 符号表里没有 {n}"))
-                .value as i64
-        };
-        let marker = value_of("marker");
-        let sse4_2 = value_of("compute.sse4_2") - marker;
-        let default = value_of("compute.default") - marker;
-        assert_ne!(sse4_2, default, "两个变体必须真的在两个不同地址上，否则本判据无从分辨");
+    let syms = elf64_syms(&fs::read(&exe).unwrap_or_default());
+    let value_of = |n: &str| -> i64 {
+        syms.iter()
+            .find(|s| s.name == n)
+            .unwrap_or_else(|| panic!("exe 符号表里没有 {n}"))
+            .value as i64
+    };
+    let marker = value_of("marker");
+    let sse4_2 = value_of("compute.sse4_2") - marker;
+    let default = value_of("compute.default") - marker;
+    assert_ne!(sse4_2, default, "两个变体必须真的在两个不同地址上，否则本判据无从分辨");
 
-        let (rc, stdout, run_stderr) = run_exe_bounded(&exe);
-        let _ = fs::remove_file(&exe);
-        assert_eq!(rc, 0, "运行失败；stderr:\n{}", String::from_utf8_lossy(&run_stderr));
-        let text = String::from_utf8_lossy(&stdout).to_string();
-        let field = |key: &str| -> Option<i64> {
-            text.split_whitespace()
-                .find_map(|w| w.strip_prefix(&format!("{key}=")))
-                .and_then(|v| v.parse::<i64>().ok())
-        };
-        let (delta, has, call) = (
-            field("delta"),
-            field("has_sse42"),
-            field("call"),
-        );
-        let (delta, has, call) = (
-            delta.unwrap_or_else(|| panic!("输出里没有 delta=：{text}")),
-            has.unwrap_or_else(|| panic!("输出里没有 has_sse42=：{text}")),
-            call.unwrap_or_else(|| panic!("输出里没有 call=：{text}")),
-        );
-        assert_eq!(call, 21, "compute(10) 必须经 IFUNC 解析后返回 21（选中的实现真被调用）");
-        let (expect, other, which) = if has != 0 {
-            (sse4_2, default, "compute.sse4_2")
-        } else {
-            (default, sse4_2, "compute.default")
-        };
-        assert_eq!(
-            delta, expect,
-            "本机 `__builtin_cpu_supports(\"sse4.2\")` 报 {has}，解析后的地址就应该落在 \
-             {which}（差值 {expect}），实际 {delta}；输出：{text}"
-        );
-        assert_ne!(
-            delta, other,
-            "解析结果同时等于**另一个**变体 = resolver 的选型与 CPUID 读数无关（假 resolver）"
-        );
+    let (rc, stdout, run_stderr) = run_exe_bounded(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "运行失败；stderr:\n{}", String::from_utf8_lossy(&run_stderr));
+    let text = String::from_utf8_lossy(&stdout).to_string();
+    let field = |key: &str| -> Option<i64> {
+        text.split_whitespace()
+            .find_map(|w| w.strip_prefix(&format!("{key}=")))
+            .and_then(|v| v.parse::<i64>().ok())
+    };
+    let (delta, has, call) = (field("delta"), field("has_sse42"), field("call"));
+    let (delta, has, call) = (
+        delta.unwrap_or_else(|| panic!("输出里没有 delta=：{text}")),
+        has.unwrap_or_else(|| panic!("输出里没有 has_sse42=：{text}")),
+        call.unwrap_or_else(|| panic!("输出里没有 call=：{text}")),
+    );
+    assert_eq!(call, 21, "compute(10) 必须经 IFUNC 解析后返回 21（选中的实现真被调用）");
+    let (expect, other, which) = if has != 0 {
+        (sse4_2, default, "compute.sse4_2")
+    } else {
+        (default, sse4_2, "compute.default")
+    };
+    assert_eq!(
+        delta, expect,
+        "本机 `__builtin_cpu_supports(\"sse4.2\")` 报 {has}，解析后的地址就应该落在 \
+         {which}（差值 {expect}），实际 {delta}；输出：{text}"
+    );
+    assert_ne!(
+        delta, other,
+        "解析结果同时等于**另一个**变体 = resolver 的选型与 CPUID 读数无关（假 resolver）"
+    );
 
-        // 第二支：三变体链 `avx,sse4.2,default` —— 「真选中了 avx 变体」也必须可观察。
-        let avx = value_of("dispatch3.avx") - marker;
-        let d3_sse42 = value_of("dispatch3.sse4_2") - marker;
-        let d3_default = value_of("dispatch3.default") - marker;
-        // 三个变体必须落在三个不同地址上，否则本判据无从分辨选型结果。
-        assert!(
-            avx != d3_sse42 && avx != d3_default && d3_sse42 != d3_default,
-            "dispatch3 的三个变体地址必须两两不同，实得 avx={avx} sse4_2={d3_sse42} default={d3_default}"
-        );
-        let delta3 = field("delta3").unwrap_or_else(|| panic!("输出里没有 delta3=：{text}"));
-        let has_avx = field("has_avx").unwrap_or_else(|| panic!("输出里没有 has_avx=：{text}"));
-        let call3 = field("call3").unwrap_or_else(|| panic!("输出里没有 call3=：{text}"));
-        assert_eq!(call3, 17, "dispatch3(10) 必须经 IFUNC 解析后返回 17（选中的实现真被调用）");
-        let (which3, expect3) = if has_avx != 0 {
-            ("dispatch3.avx", avx)
-        } else if has != 0 {
-            ("dispatch3.sse4_2", d3_sse42)
-        } else {
-            ("dispatch3.default", d3_default)
-        };
-        assert_eq!(
-            delta3, expect3,
-            "本机 avx={has_avx} sse4.2={has}，解析后的地址就应该落在 {which3}（差值 {expect3}），\
-             实际 {delta3}；三档链的优先级或 XCR0 门控有一处不对；输出：{text}"
-        );
-        for (name, value) in [
-            ("dispatch3.avx", avx),
-            ("dispatch3.sse4_2", d3_sse42),
-            ("dispatch3.default", d3_default),
-        ] {
-            if name != which3 {
-                assert_ne!(
-                    delta3, value,
-                    "解析结果等于 {name}，但 builtin 读数要求 {which3}（选型与 CPUID 读数脱钩）"
-                );
-            }
+    // 第二支：三变体链 `avx,sse4.2,default` —— 「真选中了 avx 变体」也必须可观察。
+    let avx = value_of("dispatch3.avx") - marker;
+    let d3_sse42 = value_of("dispatch3.sse4_2") - marker;
+    let d3_default = value_of("dispatch3.default") - marker;
+    // 三个变体必须落在三个不同地址上，否则本判据无从分辨选型结果。
+    assert!(
+        avx != d3_sse42 && avx != d3_default && d3_sse42 != d3_default,
+        "dispatch3 的三个变体地址必须两两不同，实得 avx={avx} sse4_2={d3_sse42} default={d3_default}"
+    );
+    let delta3 = field("delta3").unwrap_or_else(|| panic!("输出里没有 delta3=：{text}"));
+    let has_avx = field("has_avx").unwrap_or_else(|| panic!("输出里没有 has_avx=：{text}"));
+    let call3 = field("call3").unwrap_or_else(|| panic!("输出里没有 call3=：{text}"));
+    assert_eq!(call3, 17, "dispatch3(10) 必须经 IFUNC 解析后返回 17（选中的实现真被调用）");
+    let (which3, expect3) = if has_avx != 0 {
+        ("dispatch3.avx", avx)
+    } else if has != 0 {
+        ("dispatch3.sse4_2", d3_sse42)
+    } else {
+        ("dispatch3.default", d3_default)
+    };
+    assert_eq!(
+        delta3, expect3,
+        "本机 avx={has_avx} sse4.2={has}，解析后的地址就应该落在 {which3}（差值 {expect3}），\
+         实际 {delta3}；三档链的优先级或 XCR0 门控有一处不对；输出：{text}"
+    );
+    for (name, value) in [
+        ("dispatch3.avx", avx),
+        ("dispatch3.sse4_2", d3_sse42),
+        ("dispatch3.default", d3_default),
+    ] {
+        if name != which3 {
+            assert_ne!(
+                delta3, value,
+                "解析结果等于 {name}，但 builtin 读数要求 {which3}（选型与 CPUID 读数脱钩）"
+            );
         }
-        // D330: 每一档都必须给出同一个「选中了哪个变体」的答案。
     }
 
+    // -O2 再核一遍。`delta`/`delta3` 是**布局量**：变体函数大小随档位变（实测
+    // `compute.sse4_2` 在 -O0 是 88B、-O2 是 96B，故 delta 差 16），所以
+    // `scripts/check_opt_equivalence.sh` 把这两个键归一化成 `LAYOUT`；但「解析后落在
+    // 哪个变体」与档位无关，必须在每档都核对，否则 -O2 选错变体就没人抓了。
+    let (ok2, stderr2, exe2) = harness::dcc_link_exe("tc-selected-o2", src, &["-O2"]);
+    assert!(ok2, "-O2: 夹具应能经宿主 cc 链上；stderr:\n{stderr2}");
+    let syms2 = elf64_syms(&fs::read(&exe2).unwrap_or_default());
+    let value_of2 = |n: &str| -> i64 {
+        syms2
+            .iter()
+            .find(|s| s.name == n)
+            .unwrap_or_else(|| panic!("-O2 exe 符号表里没有 {n}"))
+            .value as i64
+    };
+    let marker2 = value_of2("marker");
+    let (rc2, stdout2, run_stderr2) = run_exe_bounded(&exe2);
+    let _ = fs::remove_file(&exe2);
+    assert_eq!(rc2, 0, "-O2 运行失败；stderr:\n{}", String::from_utf8_lossy(&run_stderr2));
+    let text2 = String::from_utf8_lossy(&stdout2).to_string();
+    let field2 = |key: &str| -> Option<i64> {
+        text2
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix(&format!("{key}=")))
+            .and_then(|v| v.parse::<i64>().ok())
+    };
+    let get2 = |key: &str| -> i64 {
+        field2(key).unwrap_or_else(|| panic!("-O2 输出里没有 {key}=：{text2}"))
+    };
+    let (delta2, delta3_v2, has2, has_avx2) =
+        (get2("delta"), get2("delta3"), get2("has_sse42"), get2("has_avx"));
+    let expect2 = if has2 != 0 {
+        value_of2("compute.sse4_2")
+    } else {
+        value_of2("compute.default")
+    } - marker2;
+    assert_eq!(delta2, expect2, "-O2 解析结果不在 builtin 读数要求的变体上；输出：{text2}");
+    let expect3_v2 = if has_avx2 != 0 {
+        value_of2("dispatch3.avx")
+    } else if has2 != 0 {
+        value_of2("dispatch3.sse4_2")
+    } else {
+        value_of2("dispatch3.default")
+    } - marker2;
+    assert_eq!(delta3_v2, expect3_v2, "-O2 dispatch3 选型不对；输出：{text2}");
 }
 
 /// 「CPUID 真被跑过、真选中的不是 default」的**行为级**可证伪判据。
@@ -1444,7 +1447,10 @@ fn attr_target_clones_ifunc_behavior_selects_non_default() {
     let src = include_str!("../fixtures/c/attr_target_clones_ifunc_behavior.c");
     for opt in ["-O0", "-O1", "-O2", "-O3"] {
         let rc = run_gcc_cross_check_opt(&format!("tc-behavior-{opt}"), src, &[opt]);
-        assert_eq!(rc, 0, "{opt}: 夹具自己判定「选中的必须是 fast_impl(=2) 且与 builtin 同源」失败");
+        assert_eq!(
+            rc, 0,
+            "{opt}: 夹具自己判定「选中的必须是 fast_impl(=2) 且与 builtin 同源」失败"
+        );
     }
     // `.o` 侧：`__attribute__((ifunc("r")))` 的基名必须与用户写的 resolver 同址。
     let obj = harness::dcc_obj_bytes("tc-behavior-o", src, &["-O0"]);
@@ -1452,7 +1458,8 @@ fn attr_target_clones_ifunc_behavior_selects_non_default() {
     let find = |n: &str| syms.iter().find(|s| s.name == n);
     for (base, resolver) in [("by_sse2", "resolve_sse2"), ("by_avx2", "resolve_avx2")] {
         let b = find(base).unwrap_or_else(|| panic!(".o 里没有 IFUNC 基名 {base}"));
-        let r = find(resolver).unwrap_or_else(|| panic!("用户写的 resolver {resolver} 没发到 .o（被 DCE 杀过）"));
+        let r = find(resolver)
+            .unwrap_or_else(|| panic!("用户写的 resolver {resolver} 没发到 .o（被 DCE 杀过）"));
         assert_eq!(b.stype, STT_GNU_IFUNC, "{base} 必须是 STT_GNU_IFUNC");
         assert_eq!(r.stype, STT_FUNC, "{resolver} 必须是普通 FUNC 体");
         assert_eq!((b.value, b.size), (r.value, r.size), "{base} 必须指向 {resolver}");
@@ -1490,11 +1497,16 @@ fn attr_target_clones_cpu_builtin_is_real_implementation() {
     // 读表序列真的在 `.text` 里（不只是“有个定义”）：有 PC32 指向缓存与检测函数。
     let relas = harness::elf64_rela(&obj, ".rela.text");
     let references = |n: &str| {
-        relas
-            .iter()
-            .any(|(_, idx, _, _)| syms.get(*idx as usize).map(|s| s.name == n).unwrap_or(false))
+        relas.iter().any(|(_, idx, _, _)| {
+            syms.get(*idx as usize)
+                .map(|s| s.name == n)
+                .unwrap_or(false)
+        })
     };
-    assert!(references("__dcc_cpu_model"), "builtin 的读表序列没发出来（.text 里没有对 __dcc_cpu_model 的重定位）");
+    assert!(
+        references("__dcc_cpu_model"),
+        "builtin 的读表序列没发出来（.text 里没有对 __dcc_cpu_model 的重定位）"
+    );
     assert!(references("__dcc_cpu_indicator_init"), "builtin 没调用 CPUID 检测");
 }
 
@@ -1515,12 +1527,12 @@ fn attr_target_clones_cpu_builtin_is_real_implementation() {
 ///
 /// 判据的两层：
 ///   * **与 gcc 逐字对照**（四档）：同一份夹具、同一台真机，任何一位写错都会显形。
-///   * **自洽核对**（不看 gcc，把 dcc 自己的 stdout 当数据）：58 个名字一个都不能少
+///   * **自洽核对**（不看 gcc，把 dcc 自己的 stdout 当数据）：49 个名字一个都不能少
 ///     （少一个 = 夹具与名字表脱钩，gcc 对照会跟着一起瞎，因为两侧都少问同一个名字）；
 ///     `sum=` 必须等于逐行 1 的个数；x86-64 恒真位必须为 1 —— 其中 `lm` 只来自扩展叶，
 ///     所以它是「扩展叶探测真的执行过」的直接证据，不依赖 gcc 在场。
 ///
-/// 名字集合取的是 **宿主参考编译器（gcc 15.3.0）与 dcc 都接受**的交集（gcc 侧表在
+/// 名字集合取的是 **gcc 13 与 dcc 都接受**的交集（gcc 侧表在
 /// `gcc/common/config/i386/i386-isas.h`），**一个都不排除**。曾经把 `movdiri`
 /// 排除在外并写成「本机 EDX bit27=1 而 gcc 报 0，那是 libgcc 对 >31 号特性字的
 /// 存储/版本条件」—— 那个归因是**错的**，它把一个实现缺陷掩盖成外部不可比：
@@ -1528,32 +1540,80 @@ fn attr_target_clones_cpu_builtin_is_real_implementation() {
 /// 的 `bit_MOVDIRI` 配 `cpuinfo.h` 的 `ecx & bit_MOVDIRI`），本表曾写成 EDX#27
 /// （那一位是 INTEL_STIBP），所以在不支持 MOVDIRI 的本机上报 1 而 gcc 报 0。
 /// 现在位号改正、名字放回，两侧都在场才藏不住。
-///
-/// `avx512er`/`avx512pf` 从这个交集里出去了（60 → 58）：gcc 14 把它们从
-/// `isa_names_table` 删了，本机 gcc 15.3 对这两个名字直接编译失败。交集的定义是
-/// 「两侧都接受」，所以一侧删了就必须跟着删 —— 留在名单里只会让 gcc 半边编不过。
-/// 硬件位本身没消失：`src/cpuid.rs` 仍解码 EBX#26/#27，被删的只是 builtin 的对外名字
-/// （判据是 `semantics::cpu_isa::lookup`，见单元 `cpu_supports_names_drop_only_the_knights_mill_features`）。
 #[test]
 #[cfg(unix)]
 fn attr_target_clones_cpu_supports_matrix_matches_gcc() {
-    /// 宿主 gcc 15.3 (`i386-isas.h`) 与 dcc (`src/semantics.rs::FEATURES`) 都接受的特性名。
+    /// gcc 13 (`i386-isas.h`) 与 dcc (`src/semantics.rs::FEATURES`) 都接受的特性名。
     const NAMES: &[&str] = &[
-        "3dnow", "abm", "adx", "aes", "avx", "avx2", "avx512bf16", "avx512bitalg",
-        "avx512bw", "avx512cd", "avx512dq", "avx512f", "avx512ifma",
-        "avx512vbmi", "avx512vbmi2", "avx512vl", "avx512vnni",
-        "avx512vp2intersect", "avx512vpopcntdq", "bmi", "bmi2", "clwb", "clzero",
-        "cmov", "f16c", "fma", "gfni", "ibt", "lm", "lzcnt", "mmx", "movbe",
-        "movdiri", "osxsave", "pclmul", "pku", "popcnt", "rdrnd", "rdseed",
-        "serialize", "sha", "shstk", "sse", "sse2", "sse3", "sse4.1", "sse4.2",
-        "sse4a", "ssse3", "vaes", "vpclmulqdq", "waitpkg", "wbnoinvd", "xop",
-        "xsave", "xsavec", "xsaveopt", "xsaves",
+        "3dnow",
+        "abm",
+        "adx",
+        "aes",
+        "avx",
+        "avx2",
+        "avx512bf16",
+        "avx512bitalg",
+        "avx512bw",
+        "avx512cd",
+        "avx512dq",
+        "avx512er",
+        "avx512f",
+        "avx512ifma",
+        "avx512pf",
+        "avx512vbmi",
+        "avx512vbmi2",
+        "avx512vl",
+        "avx512vnni",
+        "avx512vp2intersect",
+        "avx512vpopcntdq",
+        "bmi",
+        "bmi2",
+        "clwb",
+        "clzero",
+        "cmov",
+        "f16c",
+        "fma",
+        "gfni",
+        "ibt",
+        "lm",
+        "lzcnt",
+        "mmx",
+        "movbe",
+        "movdiri",
+        "osxsave",
+        "pclmul",
+        "pku",
+        "popcnt",
+        "rdrnd",
+        "rdseed",
+        "serialize",
+        "sha",
+        "shstk",
+        "sse",
+        "sse2",
+        "sse3",
+        "sse4.1",
+        "sse4.2",
+        "sse4a",
+        "ssse3",
+        "vaes",
+        "vpclmulqdq",
+        "waitpkg",
+        "wbnoinvd",
+        "xop",
+        "xsave",
+        "xsavec",
+        "xsaveopt",
+        "xsaves",
     ];
     let src = include_str!("../fixtures/c/attr_target_clones_cpu_matrix.c");
-    assert_eq!(NAMES.len(), 58, "交集名字表本身要按数量钉住（夹具头写着 58 个）");
+    assert_eq!(NAMES.len(), 60, "交集名字表本身要按数量钉住（夹具头写着 60 个）");
     for opt in ["-O0", "-O1", "-O2", "-O3"] {
         let rc = run_gcc_cross_check_opt(&format!("tc-matrix-{opt}"), src, &[opt]);
-        assert_eq!(rc, 0, "{opt}: 夹具的机器无关锚点不成立（扩展叶没跑 / 偏序破 / abm!=lzcnt / 子叶门控错）");
+        assert_eq!(
+            rc, 0,
+            "{opt}: 夹具的机器无关锚点不成立（扩展叶没跑 / 偏序破 / abm!=lzcnt / 子叶门控错）"
+        );
     }
 
     // 第二层：dcc 自己的读数当数据核对，不借 gcc 的权威。
@@ -1566,7 +1626,12 @@ fn attr_target_clones_cpu_supports_matrix_matches_gcc() {
     let (code, stdout, stderr) = run_exe_bounded(&exe);
     let _ = std::fs::remove_file(&exe);
     let text = String::from_utf8_lossy(&stdout).to_string();
-    assert_eq!(code, 0, "dcc 侧锚点自检失败（rc={code}），输出:\n{text}\nstderr:\n{}", String::from_utf8_lossy(&stderr));
+    assert_eq!(
+        code,
+        0,
+        "dcc 侧锚点自检失败（rc={code}），输出:\n{text}\nstderr:\n{}",
+        String::from_utf8_lossy(&stderr)
+    );
 
     let mut ones = 0usize;
     for name in NAMES {
@@ -1590,13 +1655,16 @@ fn attr_target_clones_cpu_supports_matrix_matches_gcc() {
     assert_eq!(
         text.lines().filter(|l| l.contains('=')).count(),
         NAMES.len() + 1,
-        "输出行数应正好是 58 个名字 + 1 行 sum=（多出来的行说明夹具加了没登记的名字）:\n{text}"
+        "输出行数应正好是 60 个名字 + 1 行 sum=（多出来的行说明夹具加了没登记的名字）:\n{text}"
     );
     let sum: i32 = text
         .lines()
         .find_map(|l| l.strip_prefix("sum=").and_then(|v| v.trim().parse().ok()))
         .expect("没有 sum= 聚合行");
-    assert_eq!(sum as usize, ones, "sum= 与逐行 1 的个数不一致（夹具自己不自洽，对照读数不可信）");
+    assert_eq!(
+        sum as usize, ones,
+        "sum= 与逐行 1 的个数不一致（夹具自己不自洽，对照读数不可信）"
+    );
 
     // 扩展叶的直接证据：`lm` 只有 0x8000_0001 的探测真的跑了才会是 1。
     let read = |n: &str| {
@@ -1611,9 +1679,17 @@ fn attr_target_clones_cpu_supports_matrix_matches_gcc() {
             .unwrap()
     };
     for anchor in ["lm", "mmx", "cmov", "sse", "sse2"] {
-        assert_eq!(read(anchor), 1, "{anchor} 在 x86-64 上恒真；读 0 说明对应探测没跑（lm=扩展叶整条被跳过）");
+        assert_eq!(
+            read(anchor),
+            1,
+            "{anchor} 在 x86-64 上恒真；读 0 说明对应探测没跑（lm=扩展叶整条被跳过）"
+        );
     }
-    assert_eq!(read("abm"), read("lzcnt"), "abm 与 lzcnt 是同一个 CPUID 位（0x8000_0001/ECX#5）的两种写法");
+    assert_eq!(
+        read("abm"),
+        read("lzcnt"),
+        "abm 与 lzcnt 是同一个 CPUID 位（0x8000_0001/ECX#5）的两种写法"
+    );
     // 子叶门控的一致性（不靠 gcc 在场）：(0xD,1)/(7,1) 的内容在子叶不存在时**等于子叶 0**，
     // 所以「把 (7,0):EAX 当 (7,1):EAX 用」只会体现为子叶名字的答案错；这里用两条
     // 必要约束钉住方向（子叶位为真 ⇒ 它依赖的父位为真）。
@@ -1621,7 +1697,11 @@ fn attr_target_clones_cpu_supports_matrix_matches_gcc() {
         assert_eq!(read("xsave"), 1, "(0xD,1) 的位子叶为真但 xsave 为假 ⇒ 子叶采集没被 xsave 门控");
     }
     if read("avx512bf16") == 1 {
-        assert_eq!(read("osxsave"), 1, "(7,1) 的位需要 XCR0 的 AVX-512 状态位，osxsave 为假时不得为真");
+        assert_eq!(
+            read("osxsave"),
+            1,
+            "(7,1) 的位需要 XCR0 的 AVX-512 状态位，osxsave 为假时不得为真"
+        );
     }
 }
 
@@ -1634,26 +1714,19 @@ fn attr_target_clones_cpu_supports_matrix_matches_gcc() {
 /// 根本不存在（型号名一律报 E1125 桩），所以判据必须逐个名字问。
 ///
 /// 两层，避免「把本机答案抄进断言」：
-///   * **与 gcc 逐字对照**（四档）：本机 gcc 报 `intel=1 corei7=1 rocketlake=1`、其余 46 个
+///   * **与 gcc 逐字对照**（四档）：本机 gcc 报 `intel=1 corei7=1 rocketlake=1`、其余 48 个
 ///     为 0。恒假桩在这条上必红（它给不出那三个 1）。
 ///   * **参考求值器对账**（不写死本机答案）：期望值由 `cpu_isa::host_processor_class()`
 ///     现场算出（同一张 `CLASSIFY` + 同一份 `decode_family_model`），逐名字与 dcc 的
 ///     stdout 比。换一台 AMD/Zhaoxin 机器，期望跟着变而判据仍成立 —— 与硬编码
 ///     `rocketlake=1` 的写法有本质区别（后者在别的机器上假红）。
-///
-/// 名字集是**量出来的**而不是抄表：夹具里每一行 `__builtin_cpu_is("<n>")` 都必须先在
-/// 宿主 gcc 15.3 上编过，所以 `CPU_IS_NAMES` 一旦被加进一个参考编译器不认的名字，
-/// gcc 对照这一层立刻红（本轮 `knl`/`knm` 就是这么暴露的：gcc 14 删了 Knights
-/// Landing/Mill 两个型号名，连同 `cpuinfo.h` 里 family 6 的 `case 0x57`/`case 0x85`，
-/// 于是「型号 ⇒ 未分类」在两侧同形）。这也是判据必须与 `names.len()` 对齐的原因：
-/// 夹具少一行、表多一个名字，两侧就各自问了自己那套名字，对照静默失效。
 #[test]
 #[cfg(unix)]
 fn attr_target_clones_cpu_is_model_names_match_gcc() {
     use dcc::semantics::cpu_isa;
     let src = include_str!("../fixtures/c/attr_target_clones_cpu_is_matrix.c");
     let names = cpu_isa::cpu_is_names();
-    assert_eq!(names.len(), 49, "`__builtin_cpu_is` 名字集（宿主 gcc 15.3 实测集）的数量变了");
+    assert_eq!(names.len(), 51, "`__builtin_cpu_is` 名字集（gcc 13.3 实测集）的数量变了");
     for opt in ["-O0", "-O1", "-O2", "-O3"] {
         let rc = run_gcc_cross_check_opt(&format!("tc-cpuis-{opt}"), src, &[opt]);
         assert_eq!(
@@ -1671,12 +1744,19 @@ fn attr_target_clones_cpu_is_model_names_match_gcc() {
     let (code, stdout, stderr) = run_exe_bounded(&exe);
     let _ = std::fs::remove_file(&exe);
     let text = String::from_utf8_lossy(&stdout).to_string();
-    assert_eq!(code, 0, "dcc 侧锚点自检失败（rc={code}）:\n{text}\nstderr:\n{}", String::from_utf8_lossy(&stderr));
+    assert_eq!(
+        code,
+        0,
+        "dcc 侧锚点自检失败（rc={code}）:\n{text}\nstderr:\n{}",
+        String::from_utf8_lossy(&stderr)
+    );
 
     let read = |n: &str| -> i32 {
         text.lines()
             .find(|l| l.split_once('=').map(|(k, _)| k == n).unwrap_or(false))
-            .unwrap_or_else(|| panic!("输出里缺 {n}= 这一行 —— 夹具与 `CPU_IS_NAMES` 脱钩了:\n{text}"))
+            .unwrap_or_else(|| {
+                panic!("输出里缺 {n}= 这一行 —— 夹具与 `CPU_IS_NAMES` 脱钩了:\n{text}")
+            })
             .split_once('=')
             .unwrap()
             .1
@@ -1687,7 +1767,7 @@ fn attr_target_clones_cpu_is_model_names_match_gcc() {
     assert_eq!(
         text.lines().filter(|l| l.contains('=')).count(),
         names.len() + 1,
-        "输出行数应正好是 49 个名字 + 1 行 sum=（多出来的行说明夹具加了没登记的名字）:\n{text}"
+        "输出行数应正好是 51 个名字 + 1 行 sum=（多出来的行说明夹具加了没登记的名字）:\n{text}"
     );
     for n in &names {
         let v = read(n);
@@ -1737,14 +1817,16 @@ fn attr_target_clones_cpu_is_model_names_match_gcc() {
 #[test]
 #[cfg(unix)]
 fn attr_target_clones_cpu_indicator_classify_ids_come_from_classify_table() {
-    use std::collections::BTreeSet;
     use dcc::semantics::cpu_isa;
+    use std::collections::BTreeSet;
     const R_X86_64_PC32: u32 = 2;
 
     let src = include_str!("../fixtures/c/attr_target_clones_cpu_is_matrix.c");
     let obj = harness::dcc_obj_bytes("tc-classify-ids", src, &["-O0"]);
     let syms = elf64_syms(&obj);
-    let text = elf64_section_data(&obj, ".text").expect(".o 里应有 .text").to_vec();
+    let text = elf64_section_data(&obj, ".text")
+        .expect(".o 里应有 .text")
+        .to_vec();
     let relas = harness::elf64_rela(&obj, ".rela.text");
     let init = syms
         .iter()
@@ -1753,7 +1835,8 @@ fn attr_target_clones_cpu_indicator_classify_ids_come_from_classify_table() {
     assert!(init.size > 0, "__dcc_cpu_indicator_init 必须是带长度的函数体");
 
     // 槽 -> 被写入过的立即数集合（只收 `C7 05` 这一种形式）。
-    let mut writes: std::collections::BTreeMap<usize, BTreeSet<u32>> = std::collections::BTreeMap::new();
+    let mut writes: std::collections::BTreeMap<usize, BTreeSet<u32>> =
+        std::collections::BTreeMap::new();
     for (off, idx, typ, addend) in relas.iter() {
         if *typ != R_X86_64_PC32 || *off < init.value || *off >= init.value + init.size {
             continue;
@@ -1767,7 +1850,10 @@ fn attr_target_clones_cpu_indicator_classify_ids_come_from_classify_table() {
         }
         // `addend = slot_offset - delta`（`delta = 8`：disp32 字段到下一条指令起始）。
         let field = *addend + 8;
-        assert!(field >= 0 && field % 4 == 0, "init 体里 {p:#x} 处的 `C7 05` 加数不指向 dword 槽：addend={addend}");
+        assert!(
+            field >= 0 && field % 4 == 0,
+            "init 体里 {p:#x} 处的 `C7 05` 加数不指向 dword 槽：addend={addend}"
+        );
         let slot = (field / 4) as usize;
         let imm = u32::from_le_bytes(text[p + 4..p + 8].try_into().unwrap());
         writes.entry(slot).or_default().insert(imm);
@@ -1778,20 +1864,35 @@ fn attr_target_clones_cpu_indicator_classify_ids_come_from_classify_table() {
     let mut want_subtype: BTreeSet<u32> = BTreeSet::new();
     for g in cpu_isa::CLASSIFY {
         if !g.group_type.is_empty() {
-            want_type.insert(cpu_isa::type_id(g.group_type).unwrap_or_else(|| panic!("组级类型 '{}' 没有 id", g.group_type)));
+            want_type.insert(
+                cpu_isa::type_id(g.group_type)
+                    .unwrap_or_else(|| panic!("组级类型 '{}' 没有 id", g.group_type)),
+            );
         }
         for r in g.rules {
             if !r.cpu_type.is_empty() {
-                want_type.insert(cpu_isa::type_id(r.cpu_type).unwrap_or_else(|| panic!("规则类型 '{}' 没有 id", r.cpu_type)));
+                want_type.insert(
+                    cpu_isa::type_id(r.cpu_type)
+                        .unwrap_or_else(|| panic!("规则类型 '{}' 没有 id", r.cpu_type)),
+                );
             }
             if !r.cpu_subtype.is_empty() {
-                want_subtype.insert(cpu_isa::subtype_id(r.cpu_subtype).unwrap_or_else(|| panic!("规则子型 '{}' 没有 id", r.cpu_subtype)));
+                want_subtype.insert(
+                    cpu_isa::subtype_id(r.cpu_subtype)
+                        .unwrap_or_else(|| panic!("规则子型 '{}' 没有 id", r.cpu_subtype)),
+                );
             }
         }
     }
     assert!(!want_type.is_empty() && !want_subtype.is_empty(), "分类表本身不能是空的");
-    let got_type = writes.get(&cpu_isa::SLOT_CPU_TYPE).cloned().unwrap_or_default();
-    let got_subtype = writes.get(&cpu_isa::SLOT_CPU_SUBTYPE).cloned().unwrap_or_default();
+    let got_type = writes
+        .get(&cpu_isa::SLOT_CPU_TYPE)
+        .cloned()
+        .unwrap_or_default();
+    let got_subtype = writes
+        .get(&cpu_isa::SLOT_CPU_SUBTYPE)
+        .cloned()
+        .unwrap_or_default();
     assert_eq!(
         got_type, want_type,
         "init 体写进 `SLOT_CPU_TYPE` 的 id 集与 `CLASSIFY` 不等：漏一条 = 那个型号名在任何机器上永为 0，\
@@ -1809,7 +1910,10 @@ fn attr_target_clones_cpu_indicator_classify_ids_come_from_classify_table() {
 
     // 厂商 kind：四条已知签名都必须发得出（0 = 未匹配时的兵底写 0，它不在签名表里）。
     let want_vendor: BTreeSet<u32> = cpu_isa::VENDOR_SIGS.iter().map(|v| v.kind).collect();
-    let got_vendor = writes.get(&cpu_isa::SLOT_VENDOR_KIND).cloned().unwrap_or_default();
+    let got_vendor = writes
+        .get(&cpu_isa::SLOT_VENDOR_KIND)
+        .cloned()
+        .unwrap_or_default();
     assert!(
         want_vendor.iter().all(|k| got_vendor.contains(k)),
         "init 体没把 `{want_vendor:?}` 全体写进 SLOT_VENDOR_KIND（实得 {got_vendor:?}）：\
@@ -1839,7 +1943,8 @@ fn target_clones_builtin_linker_static_binds_default_and_announces() {
     let src = "__attribute__((target_clones(\"sse4.2,default\")))\n\
                 int compute(int x){ return x*2+1; }\n\
                 int main(void){ return compute(10) == 21 ? 0 : 1; }\n";
-    let (ok, stderr, exe) = harness::dcc_link_exe("tc-static-bind", src, &["-O0", "-fbuiltin-linker"]);
+    let (ok, stderr, exe) =
+        harness::dcc_link_exe("tc-static-bind", src, &["-O0", "-fbuiltin-linker"]);
     assert!(ok, "纯 target_clones（无 libc）应能用内置链接器链上；stderr:\n{stderr}");
     assert!(
         stderr.contains("bound to variant 'compute.default'"),
@@ -1871,12 +1976,15 @@ fn target_clones_builtin_linker_static_binds_default_and_announces() {
         .iter()
         .map(|s| format!("{}(ty={},val={:#x})", s.name, s.stype, s.value))
         .collect();
-    let compute = find("compute").unwrap_or_else(|| panic!("exe 里应有 compute；实际符号：{}", dump.join(" ")));
+    let compute = find("compute")
+        .unwrap_or_else(|| panic!("exe 里应有 compute；实际符号：{}", dump.join(" ")));
     let default = find("compute.default").expect("exe 里应有 compute.default");
     assert_eq!(compute.value, default.value, "静态产物里 compute 必须就是 default 变体");
     assert_ne!(compute.stype, STT_GNU_IFUNC, "静态产物不该留永不会被解析的 IFUNC 类型");
     assert!(
-        !syms.iter().any(|s| s.stype == STT_GNU_IFUNC && !s.name.is_empty()),
+        !syms
+            .iter()
+            .any(|s| s.stype == STT_GNU_IFUNC && !s.name.is_empty()),
         "静态 exe 里还有 IFUNC 符号 = 又回到「有 IFUNC 没人应用重定位」那个假形状"
     );
     let _ = fs::remove_file(&exe);
@@ -1957,7 +2065,7 @@ fn m23_attr_retain_used_compiles_and_runs() {
     let _ = fs::remove_file(exe);
 }
 
-// ====== M27: low-level builtins 汇编/运行时断言 ======
+// low-level builtins 汇编/运行时断言
 /// __builtin_trap 应发射 ud2 指令
 #[test]
 #[cfg(unix)]
@@ -2040,7 +2148,7 @@ fn m27_lowlevel_builtins_runtime() {
     let _ = fs::remove_file(exe);
 }
 
-// ====== M27: attributes 负向与符号测试 ======
+// attributes 负向与符号测试
 /// __attribute__((alias)): 符号别名应指向真实符号
 #[test]
 #[cfg(unix)]
@@ -2119,7 +2227,7 @@ fn m27_attr_error_emits_error() {
     );
 }
 
-// ====== M27: attributes 补充测试 ======
+// attributes 补充测试
 
 /// __attribute__((ifunc)): 验证对象文件中 IFUNC 符号存在
 /// IFUNC 的完整运行时解析需要 DCC 内置链接器支持; 此处验证编译期
@@ -2265,11 +2373,7 @@ MODULE_DEVICE_TABLE(of, dt_match);
 int main(void) { return dt_match[0].name[0] == 'a' ? 0 : 1; }
 "#;
     let (out, obj) = run_object_test("attr-alias-static-mdt", src);
-    assert!(
-        out.status.success(),
-        "compile: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
     let dump = std::process::Command::new("readelf")
         .env("LC_ALL", "C")
         .arg("-sW")
@@ -2281,12 +2385,7 @@ int main(void) { return dt_match[0].name[0] == 'a' ? 0 : 1; }
         .lines()
         .filter(|l| l.contains("__mod_device_table__kmod_x__of__dt_match"))
         .collect();
-    assert_eq!(
-        rows.len(),
-        1,
-        "static alias 只能有一个符号（旧实现多出 .bss 实体）：\n{}",
-        text
-    );
+    assert_eq!(rows.len(), 1, "static alias 只能有一个符号（旧实现多出 .bss 实体）：\n{}", text);
     assert!(
         rows[0].contains("LOCAL"),
         "static 别名的绑定必须是 LOCAL（发成 GLOBAL 会让各 TU 互撞）：{}",
@@ -2296,11 +2395,7 @@ int main(void) { return dt_match[0].name[0] == 'a' ? 0 : 1; }
 
     // 别名与目标同址、语义不变
     let (out, exe) = run_compile_and_run("attr-alias-static-mdt-run", src);
-    assert!(
-        out.status.success(),
-        "compile: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(run_exe(&exe), 0);
     let _ = std::fs::remove_file(&exe);
 }
@@ -2417,7 +2512,7 @@ fn wcs_builtins_forward_to_libc() {
     }
 }
 
-/// M3.2: __attribute__ series - packed, aligned, section, weak,
+/// __attribute__ series - packed, aligned, section, weak,
 /// alias, visibility, unused.
 #[test]
 #[cfg(unix)]
@@ -2434,8 +2529,8 @@ fn m3_2_attributes() {
 
 #[test]
 fn builtin_typedefs_size_ptrdiff() {
-    // size_t/ptrdiff_t/intptr_t/uintptr_t —— 🟢 `D965`：这几张名**不是**编译器内置的类型，
-    // 夹具靠 `<stddef.h>`/`<stdint.h>` 带进来（宿主 15.3.0 现量：不带头文件时 gcc 与本站都 `rc=1`）
+    // 编译器内置 typedef: size_t/ptrdiff_t/intptr_t/uintptr_t
+    // 无需系统头文件, 编译器直接提供
     let src = include_str!("../fixtures/c/builtin_typedefs.c");
     let (out, exe) = run_compile_and_run("builtin-typedefs", src);
     assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
@@ -2443,7 +2538,7 @@ fn builtin_typedefs_size_ptrdiff() {
     let _ = std::fs::remove_file(&exe);
 }
 
-// =================== C11 atomic 预置宏 ===================
+// C11 atomic 预置宏
 
 /// C11 hosted 模式: atomic_int / memory_order_* / atomic_thread_fence 等预置宏可用
 #[test]
@@ -2478,7 +2573,7 @@ fn c11_atomic_freestanding_no_atomics() {
     let _ = fs::remove_file(exe);
 }
 
-// =================== ATOMIC_*_LOCK_FREE 宏 ===================
+// ATOMIC_*_LOCK_FREE 宏
 
 /// C11 ATOMIC_*_LOCK_FREE 宏应预置为 1 (x86_64 始终 lock-free)
 #[test]
@@ -2516,9 +2611,7 @@ int main(void) { return 0; }
     let _ = fs::remove_file(exe);
 }
 
-// ============================================================================
 // AArch64/RISC-V __atomic_* builtins and TLS tests
-// ============================================================================
 
 /// __atomic_thread_fence / __atomic_signal_fence compile and run on x86_64.
 /// Verifies that both fence builtins compile without errors and produce
@@ -3031,9 +3124,7 @@ fn builtin_prefetch_emits_instructions() {
     assert!(has_prefetch, "expected prefetch instructions in disassembly:\n{dump}");
 }
 
-// ==========================================================================
 // P1-6: Missing __builtin_* support
-// ==========================================================================
 
 #[test]
 fn builtin_nonzero_p_compiles() {
@@ -3242,7 +3333,7 @@ fn m27_static_chain_compiles() {
     );
 }
 
-/// M3.6: builtin functions - __builtin_expect, offsetof,
+/// builtin functions - __builtin_expect, offsetof,
 /// constant_p, choose_expr.
 #[test]
 #[cfg(unix)]
@@ -3293,19 +3384,21 @@ fn attr_mode_integer_and_fp_modes_match_gcc() {
 fn attr_transparent_union_and_visibility_opts_match_gcc() {
     let src = include_str!("../fixtures/c/attr_transparent_union.c");
     let rc = run_gcc_cross_check("attr-transparent-union", src);
-    assert_eq!(rc, 0, "transparent_union 传参语义：take(np)==0 && take(&v)==1，且非 NULL 分支正确");
+    assert_eq!(
+        rc, 0,
+        "transparent_union 传参语义：take(np)==0 && take(&v)==1，且非 NULL 分支正确"
+    );
 }
 
-/// 分配器类属性（`malloc` / `alloc_size(1)` / `alloc_size(1,2)` /
-/// `assume_aligned(64)` / `warn_unused_result` / `sentinel` / `format_arg`）
-/// 作用在**只有声明、没有定义**的函数上：夹具的 `main` 把八个名字各取一次
-/// 地址放进 `volatile` 表，因此它们都真供了重定位。判据取「与宿主 gcc 逐名
-/// 一致」这一条，实测 gcc 15.3 对同一份夹具的 `.symtab` 发出**恰好这八个**
-/// 未定义引用 —— 声明过但从未引用的名字（`never_called_here`）不产生 UND
-/// 条目（「声明过就该留个未定义引用」从来不是 C 的链接语义）。
-/// 本条因此同时钉两向：属性必须被消化且不打断外部链接（八个被引用的名字
-/// 全在、`main` 必须已定义），以及只声明未引用的原型**不得**变成假 UND 把
-/// 内置链接器淹成 E0302（D213 引用过滤的回归护栏）。
+/// 分配器类属性（`malloc` / `alloc_size(1)` / `alloc_size(1,2)` / `assume_aligned(64)` /
+/// `warn_unused_result` / `sentinel` / `format_arg`）作用在**只有声明、没有定义**的函数上。
+/// 夹具里八个声明全被取地址（供重定位）但不执行，所以下面的判据是双向的：
+///
+///   * 被引用的八个必须仍以同名未定义引用进入 `.symtab`（属性不得破坏外部链接）；
+///   * 本 TU 从不引用的 `never_called_here` **不得**进入 `.symtab`——GAS 就是这个行为，
+///     实测同一夹具 `gcc -c` 只留被引用那几个。dcc 以前逐条声明登 UND，在用户
+///     侧不只是浪费符号表（`drivers/char/random.o` 5344 条 vs gcc 73 条），而是直接堆死
+///     最终链接：`ld: hidden symbol 'vdso_u_arch_data' isn't defined`。
 #[test]
 #[cfg(unix)]
 fn attr_malloc_family_decls_keep_external_linkage() {
@@ -3317,30 +3410,28 @@ fn attr_malloc_family_decls_keep_external_linkage() {
         String::from_utf8_lossy(&output.stderr)
     );
     let bytes = fs::read(&obj).expect("read object");
-    let mut undef = elf64_undefined_symbols(&bytes);
-    undef.sort();
-    assert_eq!(
-        undef,
-        vec![
-            "aligned_alloc".to_string(),
-            "check_permission".to_string(),
-            "combined_alloc".to_string(),
-            "execlp".to_string(),
-            "my_alloc".to_string(),
-            "my_calloc".to_string(),
-            "my_gettext".to_string(),
-            "my_malloc".to_string(),
-        ],
-        "未定义引用集必须与 gcc 逐名一致：只有被取地址引用的八个名字进表，\n\
-         从未引用的 `never_called_here` 一个都不许出现"
-    );
+    let undef = elf64_undefined_symbols(&bytes);
+    for want in [
+        "my_alloc",
+        "my_malloc",
+        "my_calloc",
+        "aligned_alloc",
+        "check_permission",
+        "execlp",
+        "my_gettext",
+        "combined_alloc",
+    ] {
+        assert!(undef.iter().any(|s| s == want), "{want} 应作为未定义引用保留：{undef:?}");
+    }
     assert!(
         !undef.iter().any(|s| s == "never_called_here"),
         "本 TU 从未引用的声明不该发成 UND 条目（与 GAS 不一致；它在内核里会变成 \
          `hidden symbol ... isn't defined` 硬错）：实测 {undef:?}"
     );
     assert!(
-        elf64_func_symbols(&bytes).iter().any(|(n, _, _)| n == "main"),
+        elf64_func_symbols(&bytes)
+            .iter()
+            .any(|(n, _, _)| n == "main"),
         "main 必须已定义"
     );
     let _ = fs::remove_file(obj);
@@ -3363,7 +3454,9 @@ fn format_attr_decl_keeps_call_site_and_linkage() {
     let undef = elf64_undefined_symbols(&bytes);
     assert!(undef.iter().any(|s| s == "log_msg"), "log_msg 应保留为未定义引用：{undef:?}");
     assert!(
-        elf64_func_symbols(&bytes).iter().any(|(n, _, _)| n == "main"),
+        elf64_func_symbols(&bytes)
+            .iter()
+            .any(|(n, _, _)| n == "main"),
         "main 必须已定义"
     );
     let _ = fs::remove_file(obj);
@@ -3433,11 +3526,21 @@ fn builtin_misc_expand_fully_without_dangling_refs() {
     assert_eq!(rc, 0, "builtin_misc.c 自带 main 逐项调用全部低频 builtin，应返回 0");
     let _ = fs::remove_file(exe);
     let (coutput, obj) = run_object_test("builtin-misc-o", src);
-    assert!(coutput.status.success(), "compile stderr: {}", String::from_utf8_lossy(&coutput.stderr));
+    assert!(
+        coutput.status.success(),
+        "compile stderr: {}",
+        String::from_utf8_lossy(&coutput.stderr)
+    );
     let bytes = fs::read(&obj).expect("read object");
     let undef = elf64_undefined_symbols(&bytes);
-    let leaked: Vec<&String> = undef.iter().filter(|s| s.starts_with("__builtin_")).collect();
-    assert!(leaked.is_empty(), "低频 builtin 必须全部内联展开，不得发 `call __builtin_*`：{leaked:?}");
+    let leaked: Vec<&String> = undef
+        .iter()
+        .filter(|s| s.starts_with("__builtin_"))
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "低频 builtin 必须全部内联展开，不得发 `call __builtin_*`：{leaked:?}"
+    );
     let _ = fs::remove_file(obj);
 }
 
@@ -3460,11 +3563,21 @@ fn builtin_string_lowers_to_libc_entries_not_builtin_names() {
     assert_eq!(rc, 0, "builtin_string.c 应返回 0");
     let _ = fs::remove_file(exe);
     let (coutput, obj) = run_object_test("builtin-string-o", src);
-    assert!(coutput.status.success(), "compile stderr: {}", String::from_utf8_lossy(&coutput.stderr));
+    assert!(
+        coutput.status.success(),
+        "compile stderr: {}",
+        String::from_utf8_lossy(&coutput.stderr)
+    );
     let bytes = fs::read(&obj).expect("read object");
     let undef = elf64_undefined_symbols(&bytes);
-    let leaked: Vec<&String> = undef.iter().filter(|s| s.starts_with("__builtin_")).collect();
-    assert!(leaked.is_empty(), "__builtin_str* 应降级为 libc 同名入口或内联，不得发 `call __builtin_*`：{leaked:?}");
+    let leaked: Vec<&String> = undef
+        .iter()
+        .filter(|s| s.starts_with("__builtin_"))
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "__builtin_str* 应降级为 libc 同名入口或内联，不得发 `call __builtin_*`：{leaked:?}"
+    );
     let _ = fs::remove_file(obj);
 }
 

@@ -1,4 +1,3 @@
-#pragma once
 // <compare> - dcc++ C++ 标准库
 // C++20 Three-way comparison support.
 //
@@ -6,24 +5,6 @@
 //   - comparison_category 枚举: strong_ordering, weak_ordering, partial_ordering.
 //   - 降级为 int 返回值: <0, 0, >0.
 //   - operator<=> 在 dcc 中降级为比较函数调用.
-//
-// D182/D183 修法说明 (本头的「预定义常量」为什么是 `static const int` 而不是
-// `static const strong_ordering`):
-//   ① 旧写法 `static const strong_ordering strong_ordering::less = …;` 在 C++ 里
-//      根本**不合法** —— 定义静态数据成员时不能再写 `static`, g++ 直接报
-//      "‘static’ may not be used when defining (as opposed to declaring) a static
-//      data member" (只有 -fpermissive 才降级); 更糟的是这种写法让 dcc 前端**栈溢出**
-//      (最小复现: `struct S { int v; static const S s; };` → 见报告).
-//   ② C++20 真值是 `inline constexpr strong_ordering strong_ordering::less{…}`
-//      (inline 变量 => 模糊链接). dcc 目前不支持 C++17 的 inline 变量, 而 C++14
-//      又禁止「类内初始化同类型 (此刻仍不完整) 的静态成员」, 于是唯一同时满足
-//      「g++ -std=gnu++14 干净」+「两只 TU 相链不重定义」的形状就是
-//      **整量类静态成员的类内初始化**: 它只是声明, 不产生对象, 因而没有链接符号,
-//      不可能多重定义.
-//   ③ 值与 libstdc++ 完全一致 (less=-1 / equal=0 / greater=1, partial 的
-//      unordered 用 2 作哨兵, 见 partial_ordering 的 int 转换构造), 且因为本头
-//      的三类都是 `constexpr` 单参转换构造, 消费点拼写 `strong_ordering::less`
-//      与 C++20 逐字相同 (隐式转换到 strong_ordering).
 
 namespace std {
 
@@ -44,12 +25,16 @@ namespace std {
             return a.value != b.value;
         }
 
-        // Predefined comparison constants (见文件头 ②: 整量形式是为了
-        // 「g++ 合法 + 无链接符号」, 值与 C++20 的 strong_ordering::less 一致)
-        static const int less = -1;
-        static const int equal = 0;
-        static const int greater = 1;
+        // Predefined comparison constants
+        static const strong_ordering less;
+        static const strong_ordering equal;
+        static const strong_ordering greater;
     };
+
+    // Static member definitions (inline variables approx)
+    static const strong_ordering strong_ordering::less = strong_ordering(-1);
+    static const strong_ordering strong_ordering::equal = strong_ordering(0);
+    static const strong_ordering strong_ordering::greater = strong_ordering(1);
 
     struct weak_ordering {
         int value;
@@ -67,24 +52,21 @@ namespace std {
             return a.value != b.value;
         }
 
-        static const int less = -1;
-        static const int equivalent = 0;
-        static const int greater = 1;
+        static const weak_ordering less;
+        static const weak_ordering equivalent;
+        static const weak_ordering greater;
     };
 
-    // unordered 的 int 哨兵: 本头内部与消费点都用 `partial_ordering::unordered`
-    // 这个名字, 走下面 `constexpr partial_ordering(int)` 的转换.
+    static const weak_ordering weak_ordering::less = weak_ordering(-1);
+    static const weak_ordering weak_ordering::equivalent = weak_ordering(0);
+    static const weak_ordering weak_ordering::greater = weak_ordering(1);
+
     struct partial_ordering {
         int value;
         int is_ordered;  // 0 = unordered (NaN case)
 
         constexpr partial_ordering(int v, int ordered)
             : value(v), is_ordered(ordered) {}
-
-        // 预定义常量的整量编码 -> (value, is_ordered):
-        //   -1/0/1 = less/equal(greater 用 1); 2 = unordered (value 视为 0).
-        constexpr partial_ordering(int v)
-            : value(v == 2 ? 0 : v), is_ordered(v == 2 ? 0 : 1) {}
 
         operator weak_ordering() const {
             return weak_ordering(value);
@@ -99,11 +81,16 @@ namespace std {
 
         int is_ordered_val() const { return is_ordered; }
 
-        static const int less = -1;
-        static const int equivalent = 0;
-        static const int greater = 1;
-        static const int unordered = 2;
+        static const partial_ordering less;
+        static const partial_ordering equivalent;
+        static const partial_ordering greater;
+        static const partial_ordering unordered;
     };
+
+    static const partial_ordering partial_ordering::less = partial_ordering(-1, 1);
+    static const partial_ordering partial_ordering::equivalent = partial_ordering(0, 1);
+    static const partial_ordering partial_ordering::greater = partial_ordering(1, 1);
+    static const partial_ordering partial_ordering::unordered = partial_ordering(0, 0);
 
     // ===== Comparison result type traits =====
 

@@ -6,23 +6,7 @@
 
 use crate::cpp::parser::CppParser;
 
-/// 剥掉以 `#` 开头的预处理器指令行 (`#pragma once` / `#ifndef` / `#define` /
-/// `#endif` / `#include` ...)。
-///
-/// 本文件的头文件守卫测试直接把**头文件原文**喂给 `CppParser`, 绕过了生产流水线
-/// 里的预处理阶段; 而真实编译中 `CppParser` 永远看不到任何 `#` 指令 (预处理先行
-/// 消费). 头文件加上 `#pragma once` 防二次包含 (与真实 libstdc++ 一致, 且修的是
-/// GCC `#pragma GCC poison` 撞二次 `<cstdlib>` 的真实缺陷), 属预处理职责而非解析器
-/// 职责 —— 故测试侧与生产对齐: 解析前先按行剥指令, 绝不在解析器里为测试开后门.
-fn strip_pp_directives(src: &str) -> String {
-    src.lines()
-        .filter(|l| !l.trim_start().starts_with('#'))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn parse_header(name: &str, src: &str) -> bool {
-    let src = strip_pp_directives(src);
     let mut p = CppParser::new(src.as_bytes(), name);
     match p.parse_top_level() {
         Ok(_) => true,
@@ -59,7 +43,7 @@ fn header_cstdio_parses() {
 
 #[test]
 fn header_type_traits_parses() {
-    // M30.1: type_traits 头 (conditional/enable_if 非类型模板实参,
+    // type_traits 头 (conditional/enable_if 非类型模板实参,
     // is_same 偏特化, enum value 成员) 应完整解析
     let src =
         std::fs::read_to_string("src/cpp/stdlib/headers/type_traits").expect("read type_traits");
@@ -170,7 +154,6 @@ fn all_stdlib_headers_parse() {
             Ok(s) => s,
             Err(e) => panic!("cannot read {}: {}", path, e),
         };
-        let src = strip_pp_directives(&src);
         let mut p = CppParser::new(src.as_bytes(), h);
         match p.parse_top_level() {
             Ok(_) => {},
@@ -239,7 +222,6 @@ fn stdlib_iostream_cout_usage_parses() {
     assert!(has_main, "expected main function");
 }
 
-// ============================================================================
 // 头部「非空过」守卫: Opaque 降级检测
 //
 // 类成员循环遇到无法识别的声明时, 会把从该点起的**整段剩余文本**降级成
@@ -249,12 +231,10 @@ fn stdlib_iostream_cout_usage_parses() {
 //     被吞 -> 夹具 iostream_basic.cpp 报 "this used outside member function";
 //   - `int operator++()` / `operator!` / `operator~` 之后的数据成员被吞
 //     -> 夹具 iterator_traits.cpp 的 `CountIt::p_` 报 "undeclared identifier".
-// ============================================================================
 
 use crate::cpp::parser::CppDecl;
 
 fn parse_decls(name: &str, src: &str) -> Vec<CppDecl> {
-    let src = strip_pp_directives(src);
     let mut p = CppParser::new(src.as_bytes(), name);
     match p.parse_top_level() {
         Ok(d) => d,

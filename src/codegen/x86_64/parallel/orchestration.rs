@@ -113,7 +113,7 @@ impl Codegen {
         cg.function_sections = ctx.function_sections;
         cg.emit_asm_text = ctx.emit_asm_text;
         cg.debug_level = ctx.debug_level;
-        // 优化档必须跟着快照下行：区内家（S4）与 A2 的护栏读 `opt_level`，worker 里丢了它
+        // 优化档必须跟着快照下行：区内家与标签汇合的护栏读 `opt_level`，worker 里丢了它
         // 就等于「同一个源文件在并行/不并行两条路上产出不同字节」—— 与 global_seg /
         // complete_struct_types 那几条同一个理由，也与「四档结果一致」同一条口径。
         cg.opt_level = ctx.opt_level;
@@ -176,10 +176,10 @@ impl Codegen {
         // 调度 / 核数无关。
         let label_used = cg.next_label.saturating_sub(label_base);
         // 嵌套函数的符号事实只存在于本 worker：不随 chunk 带回主 Codegen 就会
-        // 在 ELF 侧发成 UND（§11.13 的 N1）。
+        // 在 ELF 侧发成 UND。
         let facts = cg.capture_symbol_facts();
         let new_rodata = cg.rodata[rodata_base as usize..].to_vec();
-        // N10: 本 chunk **新登记**的内部化条目 = `string_pool` 相对快照的差集。
+        // 本 chunk **新登记**的内部化条目 = `string_pool` 相对快照的差集。
         // 判据是偏移落在快照之后（快照里的条目必然在 `rodata_base` 之前，因为
         // rodata 只增不减）；换算成 chunk 局部坐标回传，合并期再按内容键重放。
         // 排序键必须是 (偏移, 键)：`HashMap` 迭代序随运行/哈希随机度变化，
@@ -211,15 +211,18 @@ impl Codegen {
             pending_code_rels: cg.pending_code_rels,
             pending_func_addr_rels: cg.pending_func_addr_rels,
             pending_data_rels: cg.pending_data_rels,
+            // TLS 的 TPOFF32 必须随 chunk 回程（与 `pending_data_rels` 同一条
+            // 理由）：不带回就只剩 `%fs:` 指令、disp32 全是 0。
+            pending_tls_rels: cg.pending_tls_rels,
             pending_data_rel_tails: cg.pending_data_rel_tails.into_iter().collect(),
             pending_sib_data_rels: cg.pending_sib_data_rels,
             pending_data_rels_with_off: cg.pending_data_rels_with_off,
-            pending_tls_rels: cg.pending_tls_rels,
             label_addr_refs: cg.label_addr_refs,
             pending_custom_sec_rels: cg.pending_custom_sec_rels,
             pushsection_code_ranges: cg.pushsection_code_ranges,
             pushsection_label_offsets: cg.pushsection_label_offsets,
             pending_asm_internal_symdisp_rels: cg.pending_asm_internal_symdisp_rels,
+            pending_asm_abs32_rels: cg.pending_asm_abs32_rels,
             extra_sections: cg.extra_sections,
             custom_sec_indices: cg.custom_sec_indices,
             // C++ 零成本异常: CFI 事实与受保护调用点必须随 chunk 带回主 Codegen,
@@ -228,10 +231,10 @@ impl Codegen {
             func_cfi: cg.func_cfi.get(&f.name.name).copied(),
             eh_funcs: cg.eh_funcs,
             disasm_calls: cg.disasm_calls,
-            // Phase 6.2：本 worker 采集的「局部 → 位置」表必须带回主 Codegen，否则
-            // 并行 `-g` 构建里 worker 编译的那些函数就一个变量 DIE 都没有（与 N1/N12 同族）。
+            // 本 worker 采集的「局部 → 位置」表必须带回主 Codegen，否则
+            // 并行 `-g` 构建里 worker 编译的那些函数就一个变量 DIE 都没有。
             debug_var_facts: std::mem::take(&mut cg.debug_var_facts),
-            // Phase 6.2：行号条目同理必须带回。不带回则并行那一档（`-O2` 起）的
+            // 行号条目同理必须带回。不带回则并行那一档（`-O2` 起）的
             // `.debug_line` 里一条语句行都没有：`break file.c:N` 全部报
             // “No line N in file”。PC 是 worker 坐标（= chunk 代码内偏移），
             // 合并时按 `base` 平移到主 Codegen 坐标，与 `labels` 同一换算。
@@ -279,18 +282,20 @@ impl Codegen {
         }
         // 内联 asm 声明的 global 符号：合并进主 Codegen 的同一张表，ELF 建表侧
         // 才能给未定义的键发 GLOBAL UND（见 `rel_symbols` 的同名分支）。
-        self.global_asm_exports.extend(chunk.global_asm_exports.iter().cloned());
-        self.asm_func_symbols.extend(chunk.asm_func_symbols.iter().cloned());
-        // N10: `.rodata` 的按内容键重放必须提到这里 —— 它需要借用整个 chunk，
+        self.global_asm_exports
+            .extend(chunk.global_asm_exports.iter().cloned());
+        self.asm_func_symbols
+            .extend(chunk.asm_func_symbols.iter().cloned());
+        // `.rodata` 的按内容键重放必须提到这里 —— 它需要借用整个 chunk，
         // 而下面几个 `for x in chunk.field` 会部分移动它（`merge_chunk_rodata`
         // 只改 `self.rodata` / `self.string_pool`，与其余合并项无顺序依赖）。
         let rodata_segs = self.merge_chunk_rodata(&chunk);
         // 下面两个换算只需要函数名 / 快照基址 / 增量长度；先把它们拿下来，因为后面
-        // 的 `for x in chunk.field` 会逐个部分移动 `chunk`。
+        // `for x in chunk.field` 会逐个部分移动 `chunk`。
         let chunk_name = chunk.name.clone();
         let rodata_inc_len = chunk.new_rodata.len();
         // worker 回传的 `float_refs` / `x87_float_refs` 里的偏移是 **worker 绝对坐标**
-        //（含快照前缀），而 `pool_add` / 分段表是 chunk 局部坐标（相对增量起点）；
+        // （含快照前缀），而 `pool_add` / 分段表是 chunk 局部坐标（相对增量起点）；
         // 两个坐标空间靠这个基址换算。
         let rodata_base = chunk.rodata_base;
         self.labels
@@ -323,12 +328,12 @@ impl Codegen {
         if let Some(cfi) = chunk.func_cfi {
             self.func_cfi.insert(chunk.name.clone(), cfi);
         }
-        // Phase 6.2：worker 采集的「局部 → 位置」表归回主 Codegen。按函数名整条append，
+        // worker 采集的「局部 → 位置」表归回主 Codegen。按函数名整条append，
         // 因为名字已由 chunk 决定归属（一函数一 chunk），不存在两条同一函数。
         for entry in chunk.debug_var_facts {
             self.debug_var_facts.push(entry);
         }
-        // Phase 6.2：三张行号表归回主 Codegen，PC 按 `base` 平移（与 `labels` 同一
+        // 三张行号表归回主 Codegen，PC 按 `base` 平移（与 `labels` 同一
         // 换算：worker 里那个数就是 `self.code.len()`，而 chunk 代码从 `base` 开始铺）。
         // 合并序 = slot 序 = 源码序，所以 append 本身也是确定的；`build_debug_sections`
         // 随后整张表按 PC 排序，不依赖这里的顺序。
@@ -395,14 +400,14 @@ impl Codegen {
         }
         // 追加 chunk 局部 rodata, 并转换浮点字面量引用偏移。
         //
-        // N10: 旧做法是「把 chunk 的 `new_rodata` 整块追加, 再用一个
+        // 旧做法是「把 chunk 的 `new_rodata` 整块追加, 再用一个
         // `rodata_delta` 把所有按偏移定址的引用平移」。那等价于「每个 worker
         // 对自己的 `string_pool` 快照去重」⇒ 跨 worker 重复的字符串各自存一份。
         // 现在改成按**内容键重放**：逐条目问全局池「这个内容是否已有字节」，
         // 已有 ⇒ 一个字节都不追加（引用改指已有位置），没有 ⇒ 落位并登记。
         // 重放顺序 = slot 序 = 源码序（`emit_functions_parallel` 按 slot 逐个合并），
         // 因此「谁先落位」与 worker 数 / 抢活顺序 / 完成顺序无关，且与串行发射
-        // 的判定逐项相同 ⇒ 产物逐字节相等。详见 §11.33。
+        // 判定逐项相同 ⇒ 产物逐字节相等。详见。
         //
         // 两类引用分开建模（这是本缺陷真正的结构难点）：
         // - `string_refs` 按**内容**定址（带 data，resolve 期查 `string_pool`）⇒
@@ -451,6 +456,9 @@ impl Codegen {
         for (pos, sym) in chunk.pending_data_rels {
             self.pending_data_rels.push((base + pos, sym));
         }
+        for (pos, sym) in chunk.pending_tls_rels {
+            self.pending_tls_rels.push((base + pos, sym));
+        }
         for (pos, tail) in chunk.pending_data_rel_tails {
             self.pending_data_rel_tails.insert(base + pos, tail);
         }
@@ -458,14 +466,15 @@ impl Codegen {
             self.pending_data_rels_with_off
                 .push((base + pos, sym, elem_off));
         }
-        for (pos, sym, off) in chunk.pending_tls_rels {
-            self.pending_tls_rels.push((base + pos, sym, off));
-        }
         for (pos, lbl) in chunk.label_addr_refs {
             self.label_addr_refs.push((base + pos, lbl));
         }
         for (pos, lbl) in chunk.pending_asm_internal_symdisp_rels {
-            self.pending_asm_internal_symdisp_rels.push((base + pos, lbl));
+            self.pending_asm_internal_symdisp_rels
+                .push((base + pos, lbl));
+        }
+        for (pos, sym, addend) in chunk.pending_asm_abs32_rels {
+            self.pending_asm_abs32_rels.push((base + pos, sym, addend));
         }
         let mut sec_map = HashMap::new();
         // old_chunk_idx → (global_sec_idx, data_offset_delta)
@@ -474,7 +483,7 @@ impl Codegen {
             let old_idx = sec_map.len();
             // 自定义节的 flags 必须原样带上行：旧的三参入口只重建 ALLOC/WRITE/EXEC，
             // SHF_MERGE / SHF_STRINGS 在这里被丢干。于是 `.altinstructions`
-            //（`.pushsection .altinstructions, "aM", @progbits, 14`）到了主 Codegen 就
+            // （`.pushsection .altinstructions, "aM", @progbits, 14`）到了主 Codegen 就
             // 不是 merge 节，按非 merge 规则取对齐 ⇒ `ld -r vmlinux.o` 把每个对象的
             // 贡献垫到 16 字节边界，总长不再是 14 的整倍数，objtool 报
             // 「.altinstructions size not a multiple of 14」（下面那句注释要的正是这个不变量）。
@@ -568,7 +577,7 @@ impl Codegen {
         } else {
             // 既不是浮点键也没有 NUL：只可能是 sanitizer 的 `__FILE__`（键不含
             // 结尾 0），落位字节就是键本身；那多出来的一个 0 字节会落进紧随其后
-            // 的裸追加段，整体字节序列仍然逐字相同。
+            // 裸追加段，整体字节序列仍然逐字相同。
             return Some(key.to_vec());
         };
         if !hex.len().is_multiple_of(2) {
@@ -593,7 +602,7 @@ impl Codegen {
     /// `__builtin_huge_val` 那种不进池的浮点字节、sanitizer 的描述符）交替。
     /// 条目用内容键反推长度，剩下的缝隙原样搬运 ⇒ 不需要知道对齐值也能
     /// 还原字节。但裸追加里的 pad **个数** 是按 worker 当时的 rodata 长度算的，
-    /// 而串行发射那里前面的条目可能已被去重（长度不同）⇒ 这一族残留见 §11.33。
+    /// 而串行发射那里前面的条目可能已被去重（长度不同）⇒ 这一族残留见。
     pub(in crate::codegen::x86_64) fn merge_chunk_rodata(
         &mut self,
         chunk: &FuncEmitChunk,
@@ -757,7 +766,7 @@ impl Codegen {
         prog: &Program,
     ) {
         let n = top_funcs.len();
-        // ---- `.L` 标号命名空间分区 (缺陷 B 根因) ----
+        // `.L` 标号命名空间分区 (缺陷 B 根因)
         // 必须在抓 ctx 之前算: `parallel_emit_ctx()` 把主游标当作区间原点,
         // 发射前已被全局初始化代码用掉的 `.L<n>` / `.L.compound.<n>` 不能被重号。
         let label_origin = self.next_label;
@@ -812,7 +821,7 @@ impl Codegen {
                 .collect()
         };
 
-        // 分区闭合性与重名守卫先于合并: 两者都是「本轮产物不可信」的硬错误,
+        // 分区闭合性与重名守卫先于合并: 两者都是「产物不可信」的硬错误,
         // 必须在回填 `labels` 前就报错, 否则诊断会依赖 chunk 合并顺序。
         self.check_label_partition(&chunks);
 
@@ -899,6 +908,7 @@ mod tests {
             pushsection_code_ranges: vec![],
             pushsection_label_offsets: HashMap::new(),
             pending_asm_internal_symdisp_rels: vec![],
+            pending_asm_abs32_rels: vec![],
             extra_sections: vec![],
             custom_sec_indices: HashMap::new(),
             func_cfi: None,
@@ -1096,7 +1106,7 @@ mod tests {
         assert_eq!(cg.labels[".L5"], 9);
     }
 
-    // ---- N10：`.rodata` 内部化条目的内容键重放 ----
+    // `.rodata` 内部化条目的内容键重放
 
     /// 带 rodata 增量的最小 chunk。`entries` = `(内容键, chunk 局部偏移)`，
     /// 调用方必须按偏移升序传入（`emit_func_chunk` 里就是那个序）。

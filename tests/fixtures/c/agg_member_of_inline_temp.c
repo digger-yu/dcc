@@ -1,4 +1,4 @@
-/* 报告 §5.52：`__always_inline` 形参临时量（内联展开后的 StmtExpr）在 rax 里
+/* `__always_inline` 形参临时量（内联展开后的 StmtExpr）在 rax 里
  * 交付的是**对象地址**，不是结构体数据。成员访问的物化门旧写法只排除了
  * `CompoundLit`，于是把语句表达式交付的地址当值再存一遍 —— 内核
  * `vma_flags_to_legacy(append_vma_flags(…)).__vma_flags[0]` 读回的因此是

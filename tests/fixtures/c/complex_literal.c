@@ -1,4 +1,4 @@
-/* _Complex 字面量 (4.0i) + __real__/__imag__ 关键字 (Section 9) */
+/* _Complex 字面量 (4.0i) + __real__/__imag__ 关键字 */
 #include <complex.h>
 
 int main(void) {

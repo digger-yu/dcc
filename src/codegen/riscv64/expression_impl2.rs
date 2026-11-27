@@ -24,7 +24,7 @@ impl Riscv64Codegen {
                 self.float_binop_fa0(*op, &expr.ty);
                 return true;
             },
-            // M25: 浮点型 __builtin_va_arg(ap, double) — fa0..fa7 已在入口保存到 va_save_base+64
+            // 浮点型 __builtin_va_arg(ap, double) — fa0..fa7 已在入口保存到 va_save_base+64
             ExprKind::VaArg { ap, .. } => {
                 self.gen_va_arg_float(ap);
                 return true;

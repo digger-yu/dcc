@@ -1,4 +1,4 @@
-/* 回归（docs/dcc-kernel-build-verify-report.md §5.11）：SSA→AST 重建必须把
+/* 回归：SSA→AST 重建必须把
  * `InstKind::InlineAsm::output_vars` **逐位**代回 `outputs`。
  *
  * 修复前 `output_vars` 只为「操作数本身是 Ident」的输出 push 一项，压缩过的列表让

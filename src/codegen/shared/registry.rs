@@ -1,9 +1,10 @@
 // src/codegen/registry.rs - Backend registration and discovery
-// 第一性原理：单一 truth 源，避免 has_backend 手写谎言
+// 单一 truth 源，避免 has_backend 手写谎言
 
 use crate::cli::Arch;
 use crate::codegen::shared::backend::{Backend, CommonImage, CompileInput};
 use crate::codegen::shared::features::FeatureSet;
+use crate::codegen::x86_16;
 use crate::codegen::x86_64;
 use crate::diagnostics::Diagnostic;
 use crate::ir::Module;
@@ -22,6 +23,8 @@ use crate::codegen::{aarch64, arm};
 /// `Box::new` / 自动解引用, 行为与 `Backend` trait 调用语义完全不变。
 pub enum AnyBackend {
     X86_64(Box<x86_64::Codegen>),
+    /// `-m16`：i386 机器模型 + `.code16gcc` 指令流（独立后端，Arch 仍是 X86_64）。
+    X86_16(Box<x86_16::Codegen>),
     AArch64(Box<aarch64::Aarch64Codegen>),
     Arm(Box<arm::ArmCodegen>),
     Mips(Box<mips::MipsCodegen>),
@@ -33,6 +36,7 @@ impl Backend for AnyBackend {
     fn arch(&self) -> Arch {
         match self {
             AnyBackend::X86_64(_) => Arch::X86_64,
+            AnyBackend::X86_16(_) => Arch::X86_64,
             AnyBackend::AArch64(_) => Arch::AArch64,
             AnyBackend::Arm(_) => Arch::Arm,
             AnyBackend::Mips(_) => Arch::Mips,
@@ -46,6 +50,7 @@ impl Backend for AnyBackend {
         // 包装层不得再抄一份.
         match self {
             AnyBackend::X86_64(cg) => cg.features(),
+            AnyBackend::X86_16(cg) => cg.features(),
             AnyBackend::AArch64(cg) => cg.features(),
             AnyBackend::Arm(cg) => cg.features(),
             AnyBackend::Mips(cg) => cg.features(),
@@ -59,6 +64,7 @@ impl Backend for AnyBackend {
         // 方法调用语法会优先选中 inherent 版本而导致类型不匹配, 必须显式走 trait.
         match self {
             AnyBackend::X86_64(cg) => <x86_64::Codegen as Backend>::compile(cg, input),
+            AnyBackend::X86_16(cg) => <x86_16::Codegen as Backend>::compile(cg, input),
             AnyBackend::AArch64(cg) => <aarch64::Aarch64Codegen as Backend>::compile(cg, input),
             AnyBackend::Arm(cg) => <arm::ArmCodegen as Backend>::compile(cg, input),
             AnyBackend::Mips(cg) => <mips::MipsCodegen as Backend>::compile(cg, input),
@@ -70,6 +76,7 @@ impl Backend for AnyBackend {
     fn render_asm(&mut self, input: &CompileInput<'_>) -> Result<Vec<u8>, Vec<Diagnostic>> {
         match self {
             AnyBackend::X86_64(cg) => <x86_64::Codegen as Backend>::render_asm(cg, input),
+            AnyBackend::X86_16(cg) => <x86_16::Codegen as Backend>::render_asm(cg, input),
             AnyBackend::AArch64(cg) => <aarch64::Aarch64Codegen as Backend>::render_asm(cg, input),
             AnyBackend::Arm(cg) => <arm::ArmCodegen as Backend>::render_asm(cg, input),
             AnyBackend::Mips(cg) => <mips::MipsCodegen as Backend>::render_asm(cg, input),
@@ -86,6 +93,9 @@ impl Backend for AnyBackend {
         match self {
             AnyBackend::X86_64(cg) => {
                 <x86_64::Codegen as Backend>::render_asm_from_state(cg, module)
+            },
+            AnyBackend::X86_16(cg) => {
+                <x86_16::Codegen as Backend>::render_asm_from_state(cg, module)
             },
             AnyBackend::AArch64(cg) => {
                 <aarch64::Aarch64Codegen as Backend>::render_asm_from_state(cg, module)
@@ -106,6 +116,7 @@ impl Backend for AnyBackend {
     fn build_object(&mut self) -> Result<Vec<u8>, Vec<Diagnostic>> {
         match self {
             AnyBackend::X86_64(cg) => <x86_64::Codegen as Backend>::build_object(cg),
+            AnyBackend::X86_16(cg) => <x86_16::Codegen as Backend>::build_object(cg),
             AnyBackend::AArch64(cg) => <aarch64::Aarch64Codegen as Backend>::build_object(cg),
             AnyBackend::Arm(cg) => <arm::ArmCodegen as Backend>::build_object(cg),
             AnyBackend::Mips(cg) => <mips::MipsCodegen as Backend>::build_object(cg),
@@ -138,6 +149,13 @@ pub fn backend_for(
 ) -> Option<Box<dyn Backend + 'static>> {
     match arch {
         Arch::X86_64 => {
+            if target.code16 {
+                return Some(Box::new(AnyBackend::X86_16(Box::new(x86_16::Codegen::new(
+                    target.clone(),
+                    relocatable,
+                    String::new(),
+                )))));
+            }
             Some(Box::new(AnyBackend::X86_64(Box::new(x86_64::Codegen::new(target.clone())))))
         },
         Arch::AArch64 => Some(Box::new(AnyBackend::AArch64(Box::new(

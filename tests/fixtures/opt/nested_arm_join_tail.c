@@ -13,8 +13,6 @@
 ** 丢掉尾部并把 nSrc 当指针返回，`selectExpander` 随后读空 SrcList ⇒ 任何两表 JOIN
 ** 段错误。`err` 出参用来钉住「内层早退那一条臂的语句也不能被顺手搬走」。 */
 
-#include <stdio.h>
-
 typedef struct Item {
     int idx;
     int db;

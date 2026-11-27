@@ -1,4 +1,0 @@
-error[E1142]: invalid type argument of ‘->’ (have ‘int’)
-  --> <file>:1:21
-   1 |int x = 7; int v = x->a;
-     |                     ^^

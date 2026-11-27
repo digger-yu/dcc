@@ -1,5 +1,5 @@
 /*
- * 报告 §5.24：8 字节聚合变量的初始化必须按「交付轴」判整块拷贝。
+ * 8 字节聚合变量的初始化必须按「交付轴」判整块拷贝。
  *
  * 内核 include/linux/cleanup.h 的 `guard(mutex)(&m)` 展开形：
  *     class_mutex_t v __cleanup(destructor) = constructor(&m), *aux __cleanup(...) = ...
@@ -10,7 +10,7 @@
  * `mov_to_stack` 于是把栈地址写进变量（而不是 lock 指针）。
  * destructor 读到的 g->lock 是栈地址，对栈「解锁」，真实 mutex 的
  * owner 永不清零 ⇒ 第二次加锁自旋自死锁（boot 停在
- * `RCU Tasks: Setting shift to 0 …` 之后，报告 §5.24）。
+ * `RCU Tasks: Setting shift to 0 …` 之后）。
  *
  * 失败码：
  *  1 = cleanup 变量槽里不是 lock 指针（内联构造器 + 块声明）

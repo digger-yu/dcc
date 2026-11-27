@@ -1,6 +1,6 @@
 /* tests/fixtures/c/aligned_enum_expr.c
  *
- * §5.23：`__attribute__((aligned(<常量表达式>)))` 里出现**枚举常量**时，
+ * `__attribute__((aligned(<常量表达式>)))` 里出现**枚举常量**时，
  * 对齐值必须真的算出来。现场是内核 `kernel/workqueue.c` 的
  *
  *     struct pool_workqueue { ... } __aligned(1 << WORK_STRUCT_PWQ_SHIFT);
@@ -15,7 +15,7 @@
  *   - `KMEM_CACHE(pool_workqueue)` 传 `.align = __alignof__(...)` = 8
  *     （`sizeof` 8 → 结构体 256 字节，但对象只按 8 字节对齐）
  *   - `init_pwq()` 的 `BUG_ON((unsigned long)pwq & ~WORK_STRUCT_PWQ_MASK)`
- *     成立 ⇒ `ud2` ⇒ #UD → #GP → #DF → triple fault（报告 §5.23）
+ *     成立 ⇒ `ud2` ⇒ #UD → #GP → #DF → triple fault
  *
  * 失败码（成功返回 0；`assert_all_levels_match_gcc` 要求两侧退出码相等且为 0）：
  *   1  __alignof__ 走枚举左移表达式（内核 pkq 形状）

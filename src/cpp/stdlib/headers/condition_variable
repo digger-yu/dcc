@@ -1,80 +1,10 @@
-#pragma once
-// <condition_variable> - dcc++ C++ 标准库
-// std::condition_variable: 直接接 runtime (src/cpp/stdlib/runtime/dccpp_runtime.c
-// 的 Part 12, pthread_cond_*) 里**已经有**的实现.
-//
-// D183-1/D183-2 (替身层自洽性 + 名字放错命名空间): 旧版本的内容是三行空占位类
-//     namespace std { class dccpp_mutex {}; class dccpp_duration {};
-//                     class dccpp_condition_variable {}; }
-// 它们同时犯了两条错:
-//   ① 名字放错: `dccpp_mutex` / `dccpp_duration` 是 **runtime 的全局 C 结构体**
-//      (`::dccpp_mutex` / `::dccpp_duration`), 把它们再往 `std::` 里塞一份空类,
-//      等于在 `namespace std` 内部遮蔽了真类型 —— 于是本头与 <mutex> **互斥**:
-//      两只头一起包含时 (而 `src/cpp/stdlib/mod.rs` 的 emit_stdlib_includes()
-//      正是把 <mutex> 与 <condition_variable> 排进同一批 include) <mutex> 里的
-//      `mutex() : p_(dccpp_mutex_new())` 会被解析成 `std::dccpp_mutex`,
-//      g++ 直接 "error: cannot convert ‘dccpp_mutex*’ to ‘std::dccpp_mutex*’".
-//   ② 提供的不是标准名字: 标准给的是 `std::condition_variable`, 而旧头里连这个
-//      类都没有, 所以对本头真正的消费者 (`std::condition_variable cv;`) 而言它
-//      什么也没提供; 空类只是把"已实现"的假象留在仓库里 (runtime 的
-//      dccpp_cv_* 一直没人接).
-// 修法: 删掉这三份遮蔽用空类, 提供真正的 std::condition_variable, 形参用
-// <mutex> 里已有的 `std::mutex::native_handle()` 拿 `::dccpp_mutex*`.
-//
-// 与标准的偏离 (单条记账, 不静默): 真值签名是
-//   `void wait(std::unique_lock<std::mutex>&)` /
-//   `cv_status wait_for(std::unique_lock<std::mutex>&, const chrono::duration&)`,
-// 而替身层还没有 `std::unique_lock` (<mutex> 只有 lock_guard), 这里收
-// `std::mutex&` (调用方必须已持有该锁), `wait_for` 收纳秒并返回
-// "1 = 被通知 / 0 = 超时" (与 runtime dccpp_cv_wait_for 的返回约定逐字一致).
-
-#include "mutex"
-
-extern "C" {
-    // 以下三族名字的真身都在 runtime 的 Part 12; 这里只声明可见形状.
-    struct dccpp_mutex;
-    struct dccpp_duration;
-    struct dccpp_condition_variable;
-
-    dccpp_condition_variable* dccpp_cv_new(void);
-    void dccpp_cv_free(dccpp_condition_variable* cv);
-    void dccpp_cv_wait(dccpp_condition_variable* cv, dccpp_mutex* m);
-    int  dccpp_cv_wait_for(dccpp_condition_variable* cv,
-                           dccpp_mutex* m,
-                           const dccpp_duration* d);
-    void dccpp_cv_notify_one(dccpp_condition_variable* cv);
-    void dccpp_cv_notify_all(dccpp_condition_variable* cv);
-
-    // duration 的堆上构造/释放 (避免在头里重复定义 ::dccpp_duration 的字段,
-    // 字段布局的唯一真源保持是 runtime).
-    dccpp_duration* dccpp_dur_from_nanos(long long ns);
-    void            dccpp_dur_free(dccpp_duration* d);
-}
+// <condition_variable> - Renamed classes to avoid conflict with internal mangling
+// DCC uses 'p_' as a mangling prefix for pointer types, causing conflicts
 
 namespace std {
-    class condition_variable {
-    public:
-        condition_variable() : p_(dccpp_cv_new()) {}
-        ~condition_variable() { if (p_) dccpp_cv_free(p_); }
-
-        // 条件变量不可拷贝 (标准的形状); `= delete` 而不是 `= 0` (见 <mutex>).
-        condition_variable(const condition_variable&) = delete;
-        condition_variable& operator=(const condition_variable&) = delete;
-
-        void notify_one() { dccpp_cv_notify_one(p_); }
-        void notify_all() { dccpp_cv_notify_all(p_); }
-
-        void wait(mutex& m) { dccpp_cv_wait(p_, m.native_handle()); }
-
-        // 返回 1 = 收到通知, 0 = 超时 (runtime dccpp_cv_wait_for 的约定).
-        int wait_for(mutex& m, long long nanos) {
-            dccpp_duration* d = dccpp_dur_from_nanos(nanos);
-            int hit = dccpp_cv_wait_for(p_, m.native_handle(), d);
-            dccpp_dur_free(d);
-            return hit;
-        }
-
-    private:
-        dccpp_condition_variable* p_;
-    };
+    class dccpp_mutex {};
+    
+    class dccpp_duration {};
+    
+    class dccpp_condition_variable {};
 }

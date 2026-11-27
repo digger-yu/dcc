@@ -1,11 +1,8 @@
 // <source_location> - C++20 source location
-//
-// D183-1 (自包含): `line()/column()` 的返回类型 `uint_least32_t` 来自 <cstdint>
-// (引号形式: 替身头之间的包含落在替身层自己这份文件上).
 #ifndef _DCC_SOURCE_LOCATION
 #define _DCC_SOURCE_LOCATION
 
-#include "cstdint"
+#include <cstdint>
 
 namespace std {
 

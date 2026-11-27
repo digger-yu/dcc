@@ -1,4 +1,4 @@
-/* switch selector 的副作用只求值一次（P13 阶段6 批0.5 的行为夹具）。
+/* switch selector 的副作用只求值一次（行为夹具）。
  *
  * 为什么要单独成一条：`ssa::structure::lower_switch_stmt` 把 switch 降级成 if-else 链时，
  * 对**每个臂**都 `expr.clone()` 一份比较（那里只挡了区间 case、fallthrough、default 位次，

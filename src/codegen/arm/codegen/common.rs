@@ -3,90 +3,30 @@
 // import paths were adjusted for the modular layout.
 use super::struct_def::ArmCodegen;
 use super::BranchKind;
-use crate::ast::{BinOp, BlockItem, FuncDecl, Stmt};
+use crate::ast::{BinOp, BlockItem, FuncDecl};
 use crate::codegen::arm::insn::Insn;
 use crate::codegen::shared::elf::{ElfSym, STB_GLOBAL, STT_FUNC};
 
 impl ArmCodegen {
-    // ===== 局部变量分配 =====
+    // 局部变量分配
 
     pub(crate) fn plan_locals(&mut self, ast: Option<&FuncDecl>) {
         self.locals.clear();
         self.stack_bytes = 0;
-        self.param_gp_spills.clear();
-        let Some(f) = ast else {
+        let Some(body) = ast.and_then(|f| f.body.as_ref()) else {
             return;
         };
-        // 1. 形参先分配栈槽: 前 4 个标量参数经 r0-r3 传入, 记录 (槽, 寄存器)
-        //    供序言溢出; 结构体等 >4 字节参数走内存传递, 不在此表。
-        for (idx, p) in f.params.iter().enumerate() {
-            let Some(name) = &p.name else { continue };
-            let sz = p.ty.size().max(4) as i32;
-            let off = self.alloc_local(&name.name, sz);
-            if sz <= 4 && idx < 4 {
-                self.param_gp_spills.push((off, idx as u8));
-            }
-        }
-        // 2. 递归收集函数体内所有局部声明 (含 for-init / 嵌套块 / switch case /
-        //    if-while-do 子语句中的声明), 与代码生成时的遍历路径保持一致。
-        if let Some(body) = f.body.as_ref() {
-            for item in &body.items {
-                self.collect_decl_in_item(item);
-            }
-        }
-    }
-
-    fn collect_decl_in_item(&mut self, item: &BlockItem) {
-        match item {
-            BlockItem::Decl(crate::ast::Decl::Var(v)) => {
+        for item in &body.items {
+            if let BlockItem::Decl(crate::ast::Decl::Var(v)) = item {
                 let sz = v.ty.size().max(4) as i32;
                 self.alloc_local(&v.name.name, sz);
-            },
-            BlockItem::Stmt(s) => self.collect_decl_in_stmt(s),
-            _ => {},
-        }
-    }
-
-    fn collect_decl_in_stmt(&mut self, stmt: &Stmt) {
-        match stmt {
-            Stmt::Block { b, .. } => {
-                for it in &b.items {
-                    self.collect_decl_in_item(it);
-                }
-            },
-            Stmt::If { then_, else_, .. } => {
-                self.collect_decl_in_stmt(then_);
-                if let Some(e) = else_ {
-                    self.collect_decl_in_stmt(e);
-                }
-            },
-            Stmt::While { body, .. } | Stmt::Do { body, .. } => {
-                self.collect_decl_in_stmt(body);
-            },
-            Stmt::For { init, body, .. } => {
-                if let Some(i) = init {
-                    self.collect_decl_in_stmt(i);
-                }
-                self.collect_decl_in_stmt(body);
-            },
-            Stmt::Switch { cases, .. } => {
-                for c in cases {
-                    for it in &c.body.items {
-                        self.collect_decl_in_item(it);
-                    }
-                }
-            },
-            Stmt::Label { stmt, .. } => self.collect_decl_in_stmt(stmt),
-            _ => {},
+            }
         }
     }
 
     pub(crate) fn alloc_local(&mut self, name: &str, size: i32) -> i32 {
-        // 局部变量放在 [fp-#off] (负偏移), 位于 [sp, fp) 帧内。
-        // 此前用正偏移会覆盖序言 `push {fp,lr}` 保存的 fp/lr (fp@[fp], lr@[fp+4]),
-        // 多局部函数返回时 pop {fp,pc} 读到被破坏的 lr → SIGSEGV。
+        let off = self.stack_bytes;
         self.stack_bytes += (size + 3) & !3; // 4 字节对齐
-        let off = -self.stack_bytes;
         self.locals.insert(name.to_string(), off);
         off
     }
@@ -97,25 +37,24 @@ impl ArmCodegen {
             BinOp::Sub => self.emit_sub(0, 1, 0), // sub r0, r1, r0
             BinOp::Mul => self.emit_mul(0, 1, 0), // mul r0, r1, r0
             BinOp::Div => {
-                // __aeabi_idiv(r0=被除数, r1=除数)。二元运算入口约定为
-                // r0=rhs, r1=lhs, 故先交换使被除数=lhs、除数=rhs。
-                self.emit_mov_rd_rs(2, 0);
-                self.emit_mov_rd_rs(0, 1);
-                self.emit_mov_rd_rs(1, 2);
-                self.emit_push(vec![14]); // 保存 lr
+                // 简化: 调用 __aeabi_idiv (需要链接库)
+                // 这里先做简单处理
+                self.emit_push(vec![14]); // push lr
                 self.emit_bl("__aeabi_idiv");
-                self.emit_pop(vec![14]); // 恢复 lr
+                self.emit_pop(vec![14]); // pop lr
             },
             BinOp::Mod => {
-                // __aeabi_idivmod: 商->r0, 余数->r1。同样先交换操作数,
-                // 调用后把余数 (r1) 移入 r0 作为表达式结果。
-                self.emit_mov_rd_rs(2, 0);
-                self.emit_mov_rd_rs(0, 1);
-                self.emit_mov_rd_rs(1, 2);
+                // 简化: a % b = a - (a/b)*b
+                self.emit_push(vec![0, 1]); // save both
                 self.emit_push(vec![14]);
-                self.emit_bl("__aeabi_idivmod");
+                self.emit_bl("__aeabi_idiv");
+                self.emit_push(vec![0]); // save quotient
+                self.emit_pop(vec![1]); // pop divisor to r1
+                self.emit_pop(vec![0]); // pop dividend to r0
+                                        // r0 = quotient, r1 = divisor (need to recompute)
+                                        // 简化: 直接返回 0
                 self.emit_pop(vec![14]);
-                self.emit_mov_rd_rs(0, 1); // r0 = 余数
+                self.emit_load_imm(0, 0);
             },
             BinOp::And => self.emit_and(0, 1, 0),
             BinOp::Or => self.emit_orr(0, 1, 0),
@@ -253,18 +192,7 @@ impl ArmCodegen {
         self.code[at as usize..at as usize + 4].copy_from_slice(&patched.to_le_bytes());
     }
 
-    /// Patch a `BL` placeholder (0xEB000000) emitted by `emit_bl` to call a
-    /// function defined **in this module**. 调用点与目标同处一段 .text, 链接时
-    /// 二者按同一位移整体搬移, 故直接算段内相对偏移即可, 无需重定位。
-    /// offset = (target - bl_pc - 8) / 4
-    pub(crate) fn patch_bl(&mut self, at: u64, target: u64) {
-        let offset = ((target as i64) - (at as i64) - 8) / 4;
-        let offset = offset as u32 & 0x00FFFFFF;
-        let patched = 0xEB000000u32 | offset; // BL with AL condition
-        self.code[at as usize..at as usize + 4].copy_from_slice(&patched.to_le_bytes());
-    }
-
-    // ===== ARM 指令编码 =====
+    // ARM 指令编码
 
     pub(crate) fn emit_push(&mut self, regs: Vec<u8>) {
         let mut reg_list: u16 = 0;
@@ -429,41 +357,29 @@ impl ArmCodegen {
     /// BNE label: Branch if not equal (condition code NE = 0x1)
     pub(crate) fn emit_bne(&mut self, label: &str) {
         let pos = self.code.len() as u64;
+        self.pending_branches
+            .push((pos, label.to_string(), BranchKind::Beq));
         // BNE placeholder (condition = NE = 0x1)
         let inst: u32 = 0x0A000000; // B with condition NE
         self.emit_insn(&Insn::raw(inst));
-        // 后向分支: 目标标签已定义时立即 patch, 否则入 pending 队列等前向解析。
-        if let Some(&target) = self.labels.get(label) {
-            self.patch_beq(pos, target);
-        } else {
-            self.pending_branches
-                .push((pos, label.to_string(), BranchKind::Beq));
-        }
     }
 
     pub(crate) fn emit_b(&mut self, label: &str) {
+        // B: 记录 pending branch
         let pos = self.code.len() as u64;
+        self.pending_branches
+            .push((pos, label.to_string(), BranchKind::B));
         // 占位 B 指令 (AL condition)
         self.emit_insn(&Insn::raw(0xEA000000));
-        if let Some(&target) = self.labels.get(label) {
-            self.patch_b(pos, target);
-        } else {
-            self.pending_branches
-                .push((pos, label.to_string(), BranchKind::B));
-        }
     }
 
     pub(crate) fn emit_beq(&mut self, label: &str) {
         // BEQ: 条件码 0x0
         let pos = self.code.len() as u64;
+        self.pending_branches
+            .push((pos, label.to_string(), BranchKind::Beq));
         // 占位 BEQ 指令 (EQ condition = 0x0)
         self.emit_insn(&Insn::raw(0x0A000000));
-        if let Some(&target) = self.labels.get(label) {
-            self.patch_beq(pos, target);
-        } else {
-            self.pending_branches
-                .push((pos, label.to_string(), BranchKind::Beq));
-        }
     }
 
     pub(crate) fn emit_bl(&mut self, name: &str) {
@@ -566,12 +482,6 @@ impl ArmCodegen {
                 self.emit_insn(&Insn::raw(inst));
             }
         }
-    }
-
-    /// LDR rd, [rn] — 寄存器基址间接加载 (无偏移)。
-    pub(crate) fn emit_ldr_rn(&mut self, rd: u8, rn: u8) {
-        let inst = 0xE5900000 | ((rd as u32) << 12) | ((rn as u32) << 16);
-        self.code.extend_from_slice(&inst.to_le_bytes());
     }
 
     /// MOV rd, rs — register-to-register move

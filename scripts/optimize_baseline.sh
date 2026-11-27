@@ -1,6 +1,5 @@
 #!/bin/bash
 # scripts/optimize_baseline.sh - Performance Baseline Collection
-# Phase 4: Optimization and Tuning
 
 set -e
 

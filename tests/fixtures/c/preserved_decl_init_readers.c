@@ -1,5 +1,5 @@
 /*
- * `PreservedDecl` 初始化式里的**基名读者**必须计入逐点活性（报告 §5.38）。
+ * `PreservedDecl` 初始化式里的**基名读者**必须计入逐点活性。
  *
  * SSA 无法表达的聚合初始化（`{ .f = x }` / `(T){ … }`）会原样保留成
  * `InstKind::PreservedDecl`，重建时直接回填 `Decl::Var`（`rebuild.rs`）——
@@ -39,7 +39,7 @@ struct ack {
 	int id;
 };
 
-/* ---- 1. 内核原形 ----------------------------------------------------- */
+/* 1. 内核原形 */
 struct ninfo {
 	struct dev *dev;
 	struct ack *extack;
@@ -69,7 +69,7 @@ static int call_notifiers(unsigned long val, struct dev *dev)
 	return notifiers_extack(val, dev, (struct ack *)0);
 }
 
-/* ---- 2. 三字段 ------------------------------------------------------- */
+/* 2. 三字段 */
 struct triple {
 	void *a;
 	void *b;
@@ -98,7 +98,7 @@ static int triple_entry(void *a, void *b, void *c)
 	return triple_mid(a, b, c);
 }
 
-/* ---- 4. 嵌套聚合成员 ------------------------------------------------- */
+/* 4. 嵌套聚合成员 */
 struct inner {
 	void *p;
 	void *q;
@@ -130,7 +130,7 @@ static int nested_entry(void *a, void *b, void *c)
 	return nested_mid(a, b, c);
 }
 
-/* ---- 8/16 共用的一对字段 --------------------------------------------- */
+/* 8/16 共用的一对字段 */
 struct pair2 {
 	void *x;
 	void *y;
@@ -145,7 +145,7 @@ static int pair_cb(struct pair2 *p)
 	return 0;
 }
 
-/* ---- 8. 循环体里的聚合初始化 ---------------------------------------- */
+/* 8. 循环体里的聚合初始化 */
 static int loop_mid(void *a, void *b, int n)
 {
 	int acc = 0;
@@ -163,7 +163,7 @@ static int loop_entry(void *a, void *b)
 	return loop_mid(a, b, 3);
 }
 
-/* ---- 16. 复合字面量作为初始化式 -------------------------------------- */
+/* 16. 复合字面量作为初始化式 */
 static int cl_mid(void *a, void *b)
 {
 	struct pair2 p = (struct pair2){ .x = a, .y = b };

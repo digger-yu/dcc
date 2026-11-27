@@ -1,6 +1,6 @@
 // src/profile/weights.rs - 跨子系统权重聚合
 //
-// 第一性原理: PGO / AutoFDO / LBR / MemProf 是四个独立数据源, 但都
+// PGO / AutoFDO / LBR / MemProf 是四个独立数据源, 但都
 // 回答 "这个函数 / 边 / 分配点有多热?" 的同一问题. 编译器需要把四个
 // 源合并成一个统一的 hot/cold 标记, 喂给 codegen 决定段布局 (.text
 // vs .text.hot vs .text.unlikely). 真源是 `FuncDecl::is_hot` / `is_cold`

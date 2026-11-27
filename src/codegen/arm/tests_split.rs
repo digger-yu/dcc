@@ -62,7 +62,7 @@ fn arm_gen_simple_return() {
     assert!(cg.labels.contains_key("f"));
 }
 
-// M25: ARM va_arg 整数路径单元测试
+// ARM va_arg 整数路径单元测试
 // 验证 gen_va_arg_int 从保存区顺序读 r0
 #[test]
 fn arm_va_arg_int_reads_sequentially_from_save_area() {

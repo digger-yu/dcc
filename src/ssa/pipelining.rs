@@ -1,7 +1,7 @@
-//! P16. 软件流水 (software pipelining / modulo scheduling) —— 依赖图、MII、调度、切分与闸门。
+//! 软件流水 (software pipelining / modulo scheduling) —— 依赖图、MII、调度、切分与闸门。
 //!
 //! 本模块只做**分析与计划**（不碰 IR）：识别自然循环 → 把调度区建成带「距离 + 延迟」
-//! 的依赖图 → 算迭代间隔下界（RecMII / ResMII）→ epi-cyclic 模调度 → 切成
+//! 依赖图 → 算迭代间隔下界（RecMII / ResMII）→ epi-cyclic 模调度 → 切成
 //! `prologue / kernel×R / epilogue` 三段实例序列 → 用一套闸门判收益与代价。
 //!
 //! 两条贯穿全模块的原则：
@@ -29,24 +29,24 @@
 //! （逐字退回「同基名只能有一个槽」的旧保守判据，反向对照靠它）；`DCC_PIPE_DUMP=1`
 //! 看计划、拒因与格子表（`rot_cells=`）。
 //!
-//! 已完成（Phase 6.3）：**真轮转寄存器**。旧版在 `benefit_verdict` 里拿 `depth > 1` 整条
+//! **真轮转寄存器**。旧版在 `benefit_verdict` 里拿 `depth > 1` 整条
 //! 拒收「同一个基名要同时保留两份值」的循环；现在每个 (跳轮生产者, lag) 由
 //! `crate::ssa::location::LocMap::reserve_split_name`（与版本分裂同一个占名分配器）分一个
 //! 独立基名，它 own 一个 AST 局部、因而 own 一个自己的家，kernel 行尾有一条 lag 从大到小
-//! 的拷贝链。代价上限是 `MAX_ROT_DEPTH`/`MAX_ROT_CELLS`；超上限、类型不可拷贝、或发射序
+//! 拷贝链。代价上限是 `MAX_ROT_DEPTH`/`MAX_ROT_CELLS`；超上限、类型不可拷贝、或发射序
 //! 自检仍对不上时继续**拒收**而不是错跑。
 //!
 //! 识别层只认真实 IR 的形状，不猜：`for` 的头是带 phi 的 `for.body`、latch 是条件回边
 //! 所在的 `for.step`、`i++` 被拆成 `_tpost=i+0; _tupd=_tpost+1; i_2=_tupd+0` 的拷贝链；
 //! `while` 的头 `while.cond` 自己带分支。环内成员用自然循环体集合而不是支配关系
-//! （循环出口也受头支配）。环内成员的定义与现状见 `docs/architecture.md` 的 P16 行。
+//! （循环出口也受头支配）。环内成员的定义与现状见 `docs/architecture.md` 的软件流水行。
 
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::BinOp;
 use crate::ssa::{BasicBlock, Function, Inst, InstKind, Operand, Phi, SsaVar};
 
-// ---------------------------------------------------------------- 资源与延迟模型
+// 资源与延迟模型
 
 /// 单个操作占用的槽类别。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -130,7 +130,7 @@ fn is_memory_ordered(k: &InstKind) -> bool {
     ) || matches!(k, InstKind::InlineAsm { volatile: true, .. })
 }
 
-// ------------------------------------------------------------------ 操作数遍历
+// 操作数遍历
 
 fn kind_uses(k: &InstKind) -> Vec<SsaVar> {
     let mut v: Vec<SsaVar> = Vec::new();
@@ -140,7 +140,6 @@ fn kind_uses(k: &InstKind) -> Vec<SsaVar> {
         }
     };
     match k {
-        InstKind::VaArg { ap, .. } => push(ap, &mut v),
         InstKind::Bin { l, r, .. } => {
             push(l, &mut v);
             push(r, &mut v);
@@ -201,7 +200,7 @@ fn kind_addr_operand(k: &InstKind) -> Option<&Operand> {
     }
 }
 
-// -------------------------------------------------------------------- 依赖图
+// 依赖图
 
 /// 依赖边：`from` 的结果/位置被 `to` 需要。
 ///
@@ -285,11 +284,9 @@ pub fn build_dep_graph(
         match a {
             Operand::Var(v) => {
                 let b = addr_base.get(&v.name())?;
-                if user_base.contains(b) {
-                    Some(b.clone())
-                } else {
-                    Some(b.clone())
-                }
+                // 这里不做 `user_base` 过滤：`read_bases` 那边才按用户基名筛，
+                // 两侧判据不同是刻意的（写侧要覆盖全部被写过的基名）。
+                Some(b.clone())
             },
             _ => None,
         }
@@ -376,7 +373,7 @@ pub fn build_dep_graph(
     }
 }
 
-// ------------------------------------------------------------------------ MII
+// MII
 
 /// 资源下界 ResMII：各类操作数 ÷ 每行槽数，向上取整。
 pub fn res_mii(g: &DepGraph, r: &Resources) -> usize {
@@ -453,7 +450,7 @@ pub fn rec_mii(g: &DepGraph) -> usize {
     best_ratio
 }
 
-// ------------------------------------------------------------------------ 调度
+// 调度
 
 /// 解差分约束 `x[to] ≥ x[from] + latency - distance*ii`（且 `x[i] ≥ floor[i]`）的
 /// 最小解。Bellman-Ford 式松弛；`n` 轮后仍可松弛 ⇒ 存在正环 ⇒ 该 ii 不可行。
@@ -793,7 +790,7 @@ mod tests {
     }
 }
 
-// ================================================================ 循环识别
+// 循环识别
 
 /// 一个通过全部准入检查、可以进模调度的循环。
 ///
@@ -827,7 +824,7 @@ pub struct PipelinedLoop {
     ///      因为越界写踩坏了 stdio 缓冲而不崩溃）。
     ///   2. 把它计入调度区会虚构出并不存在的跳迭代重叠：`red` 原本算出
     ///      `stage=[0,2,0,1,2,1,3]` ⇒ depth=1，其中那个 stage=3 正是条件节点；剔除后
-    ///      最大 stage=2 而 II=3 ⇒ depth=0。所以上一轮「已实测到真重叠」的结论
+    ///      最大 stage=2 而 II=3 ⇒ depth=0。所以此前「已实测到真重叠」的结论
     ///      是假的，必须就此修正。
     pub cond: Inst,
 }
@@ -862,7 +859,7 @@ fn as_var(o: &Operand) -> Option<SsaVar> {
 }
 
 fn as_int(o: &Operand) -> Option<i64> {
-    if let Operand::Int(i) | Operand::IntTy(i, _) = o {
+    if let Operand::Int(i) = o {
         Some(*i as i64)
     } else {
         None
@@ -1392,11 +1389,13 @@ mod shape_tests {
         panic!("找不到函数 {name}");
     }
 
-    /// 所有带 phi 的块都是候选头（头的判据是「有 phi 且有回边」，不是「是分支块」）。
+    /// 所有带 phi **且有回边**的块都是候选头（头的判据是「有 phi 且有回边」，不是
+    /// 「有 phi」—— 循环出口 phi 同样让块带 phi）。
     fn classify_any(f: &Function) -> Result<PipelinedLoop, Vec<(String, &'static str)>> {
         let mut errs = Vec::new();
+        let doms = crate::ssa::compute_dominators(f);
         for name in crate::ssa::ordered_block_names(f) {
-            if f.blocks[&name].phis.is_empty() {
+            if f.blocks[&name].phis.is_empty() || !is_loop_header(f, &name, &doms) {
                 continue;
             }
             match classify_loop(f, &name) {
@@ -1534,7 +1533,7 @@ mod shape_tests {
 
     /// 实测：load 归约 **没有**跳迭代重叠，闸门必须拒它。
     ///
-    /// 上一轮这里断言的是「depth=1 真重叠」，那是假的：当时把 latch 的判定指令
+    /// 此前这里断言的是「depth=1 真重叠」，那是假的：当时把 latch 的判定指令
     /// 也算进了调度区，它被排到 stage=3 而撑出行跳。判定指令本身不能进调度区
     /// （见 `PipelinedLoop::cond` 两条理由），剔除后最大 stage=2 而 II=3 ⇒ depth=0。
     /// 流水一个无重叠的循环只是搬指令，所以拒收是正确行为。
@@ -1591,7 +1590,7 @@ mod shape_tests {
     }
 }
 
-// =============================================== 三段切分与实例覆盖证明
+// 三段切分与实例覆盖证明
 
 /// `prologue / kernel×R / epilogue` 的展开结果。
 ///
@@ -1611,7 +1610,7 @@ pub struct InstancePlan {
     pub prologue: Vec<(usize, usize)>,
     /// 轮结束后用来排空的实例（节点, 迭代）。
     pub epilogue: Vec<(usize, usize)>,
-    /// **真轮转格**（P12-B 的「版本粒度的家」在流水侧的消费）：空表就是旧的
+    /// **真轮转格**（「版本粒度的家」在流水侧的消费）：空表就是旧的
     /// 基名塌缩模型（一级轮转 + 行内反依赖约束）；非空时这些跳轮读不再读生产者
     /// 自己的格子，而是读 `home` 那个**独立局部**（自己的家：一个寄存器或帧内带
     /// 里的一个槽）。名字由 `crate::ssa::location::LocMap` 的共享占名分配器给出，
@@ -1745,7 +1744,7 @@ impl InstancePlan {
             return false;
         }
         // 1. 覆盖性：每个 (p,k) 出现且仅出现一次。
-        let mut seen = vec![0u8; n.checked_mul(trip).unwrap_or(usize::MAX)];
+        let mut seen = vec![0u8; n.saturating_mul(trip)];
         let got = self.flatten();
         for &(p, k) in &got {
             if p >= n || k >= trip {
@@ -1757,7 +1756,7 @@ impl InstancePlan {
             }
             seen[i] = 1;
         }
-        if seen.iter().any(|&c| c == 0) {
+        if seen.contains(&0) {
             return false;
         }
         // 2. 序恒等：与 T 序逐元素相等（不只是「非降」，而是同一个序列）。
@@ -1914,7 +1913,7 @@ mod instance_tests {
     }
 }
 
-// ============================================================== 统一闸门
+// 统一闸门
 
 /// 一个循环的完整流水计划（识别 + 调度 + 三段切分）。
 #[derive(Clone, Debug)]
@@ -2001,7 +2000,7 @@ fn rot_cell_ty_supported(ty: &crate::ast::Type) -> bool {
     )
 }
 
-// ========================================= 发射序：基名塌缩的反依赖与判定
+// 发射序：基名塌缩的反依赖与判定
 //
 // SSA→AST 重建把 `e.4` / `e.5` / `e.14` 全都还原成同一个变量 `e`（同一个栈槽），
 // head 块上那对轮转 phi 因此折叠成 `e = e` 被丢掉。于是「读上一轮的 e」在机器码里
@@ -2033,7 +2032,7 @@ fn back_rounds(shift_p: usize, shift_q: usize, carried: bool) -> i64 {
 /// 所以塌缩模型从来没暴露过）。设 kernel 第 r 行的判定读到的是原程序「第 k(r) 轮
 /// 循环尾的那次判定」。原判定在第 k 轮尾为真当且仅当还有一轮要跑，所以：
 ///   * kernel 必须恰好跑 `rounds = trip - depth` 行（`prologue + rows + epilogue`
-///     的实例覆盖已由 `verify` 钉死：每节点恰 `trip` 次）；
+///     实例覆盖已由 `verify` 钉死：每节点恰 `trip` 次）；
 ///   * 于是「判定为真」必须等价于 `r ≤ rounds - 1`；
 ///   * 而原判定读的是第 k 轮产的归纳变量值（本形状里 `i_new = k + 1`，与 `trip` 比），
 ///     它为真当且仅当 `k ≤ trip - 2`。
@@ -2518,7 +2517,7 @@ mod emit_order_tests {
         assert_eq!(crate::ssa::dump_function(&g), before, "被拒时原 IR 必须逐字不变");
     }
 
-    /// 每个节点的实际执行次数必须恰为 trip（§7.5 要求的那条 IR 层断言）。
+    /// 每个节点的实际执行次数必须恰为 trip（要求的那条 IR 层断言）。
     #[test]
     fn every_node_executes_exactly_trip_times() {
         let f = fn_ssa(CHAIN6, "c6");
@@ -2553,7 +2552,7 @@ fn emit_check(
 ///
 /// **两个发射模型按固定顺序试，而不是合成一套判据**：
 ///   1. 基名塌缩模型（一个基名一个槽，`cells` 为空）——今天的行为，一字不改地
-///      先试；它过的循环与新模型无关 ⇒ 已有语料不会因本轮抖动产物（判据：三档
+///      先试；它过的循环与新模型无关 ⇒ 已有语料不会因这次改动抖动产物（判据：三档
 ///      哈希只允许「新增被接受的循环」那一类行变）。
 ///   2. 真轮转模型（每个 (生产者, lag) 一个自己的基名、一个自己的家）——只在模型 1
 ///      拿不到合法行序/合法读数时才试，目的就是解除「同基名无法同时保留两份
@@ -2576,7 +2575,7 @@ pub fn plan_for_header_with(
     if lp
         .trip
         .checked_mul(lp.nodes.len().max(1))
-        .map_or(true, |n| n > MAX_PIPE_INSTANCES)
+        .is_none_or(|n| n > MAX_PIPE_INSTANCES)
     {
         return Err("trip×节点数过大：放弃流水以限制编译代价");
     }
@@ -2602,7 +2601,7 @@ pub fn plan_for_header_with(
             // 切不出来（轮数非正等）就换下一个间隔继续试：这不算拒绝理由。
             None => continue,
         };
-        // ============ 模型 1：基名塌缩 ============
+        // 模型 1：基名塌缩
         match benefit_verdict(depth, ii, lp.trip) {
             Err(e) => {
                 // `depth=0` / `trip 太短` 两条在两个模型下逐字相同（换更大的 II 只会
@@ -2637,7 +2636,7 @@ pub fn plan_for_header_with(
         if !rot_on {
             continue;
         }
-        // ============ 模型 2：真轮转 ============
+        // 模型 2：真轮转
         // 格子表在这里算一次并塞进计划：行内约束、发射序模拟、落地三处读的是
         // **同一份**答案（否则一边按「有格子」放行、另一边按「同一个槽」校验）。
         let rot = (|| -> Result<InstancePlan, &'static str> {
@@ -2669,11 +2668,31 @@ pub fn plan_for_header(func: &Function, header: &str) -> Result<PipelinePlan, &'
     plan_for_header_with(func, header, &Resources::default())
 }
 
+/// 该「带 phi 的块」是否**真有回边**（即真的是某个自然循环的头）。
+///
+/// 循环出口 phi 也会让块带 phi；只按「有 phi」筛候选，闸门就会把它们当头并报
+/// 「没有回边」。出口 phi 现在是常态（`insert_loop_phis` 给每个唯一出口都补），
+/// 不筛掉就多算一遍支配集并制造噪声拒因。
+pub(super) fn is_loop_header(
+    func: &Function,
+    header: &str,
+    doms: &HashMap<String, HashSet<String>>,
+) -> bool {
+    crate::ssa::cfg::collect_all_preds(func)
+        .get(header)
+        .is_some_and(|preds| {
+            preds
+                .iter()
+                .any(|p| crate::ssa::cfg::is_back_edge(p, header, doms))
+        })
+}
+
 /// 函数里所有可流水循环的计划（按块名序遍历，保证可复现）。
 pub fn plans_for(func: &Function, res: &Resources) -> Vec<PipelinePlan> {
     let mut out = Vec::new();
+    let doms = crate::ssa::compute_dominators(func);
     for name in crate::ssa::ordered_block_names(func) {
-        if func.blocks[&name].phis.is_empty() {
+        if func.blocks[&name].phis.is_empty() || !is_loop_header(func, &name, &doms) {
             continue;
         }
         if let Ok(p) = plan_for_header_with(func, &name, res) {
@@ -2686,12 +2705,13 @@ pub fn plans_for(func: &Function, res: &Resources) -> Vec<PipelinePlan> {
 /// 逐个候选头报告「为什么没被选中」。
 ///
 /// 流水的准入是一串保守条件，任何一条误判都会让 pass 默默空转；没有这个入口
-/// 就只能靠猜。本轮的循环识别缺陷（支配关系当环内判据、拷贝链步长、比较方向）
+/// 就只能靠猜。此前的循环识别缺陷（支配关系当环内判据、拷贝链步长、比较方向）
 /// 全部是这个入口给出的原因定位的。
 pub fn rejections(func: &Function, res: &Resources) -> Vec<(String, &'static str)> {
     let mut out = Vec::new();
+    let doms = crate::ssa::compute_dominators(func);
     for name in crate::ssa::ordered_block_names(func) {
-        if func.blocks[&name].phis.is_empty() {
+        if func.blocks[&name].phis.is_empty() || !is_loop_header(func, &name, &doms) {
             continue;
         }
         if let Err(e) = plan_for_header_with(func, &name, res) {
@@ -2791,8 +2811,9 @@ mod gate_tests {
                 .into_iter()
                 .map(|p| p.lp.header.clone())
                 .collect();
+            let doms = crate::ssa::compute_dominators(&f);
             for b in crate::ssa::ordered_block_names(&f) {
-                if f.blocks[&b].phis.is_empty() {
+                if f.blocks[&b].phis.is_empty() || !is_loop_header(&f, &b, &doms) {
                     continue;
                 }
                 assert!(
@@ -2803,7 +2824,7 @@ mod gate_tests {
         }
     }
 
-    // ===== 真轮转（Phase 6.3）：解除「同基名无法同时保留两份 ⇒ 保守拒收」 =====
+    // 真轮转：解除「同基名无法同时保留两份 ⇒ 保守拒收」
 
     /// 依赖链每一级都是一次数组载入 ⇒ 载入延迟把 stage 拉到 depth≥2。旧判据
     /// (`benefit_verdict` 的 `depth > 1`) 整条拒收它；现在每个跳轮读有自己的格子。
@@ -2828,7 +2849,7 @@ mod gate_tests {
         );
 
         // 每格一个 (生产者, lag)，且 home 互不相同 —— 「同一个基名的 K 份值各有位置」
-        // 的全部含义。
+        // 全部含义。
         let mut keys = std::collections::BTreeSet::new();
         let mut homes = std::collections::BTreeSet::new();
         for c in &p.inst.cells {
@@ -2915,7 +2936,7 @@ mod gate_tests {
     }
 }
 
-// ======================================================= 实例物化（落地地基）
+// 实例物化（落地地基）
 
 /// 物化出来的线性序列。
 #[derive(Clone, Debug)]
@@ -2994,7 +3015,6 @@ where
     F: Fn(&Operand) -> Result<Operand, &'static str>,
 {
     Ok(match k {
-        InstKind::VaArg { ap, ty } => InstKind::VaArg { ap: f(ap)?, ty: ty.clone() },
         InstKind::Bin { op, l, r } => InstKind::Bin {
             op: *op,
             l: f(l)?,
@@ -3279,7 +3299,7 @@ mod materialize_tests {
     }
 }
 
-// ===================================================== 计划应用到 IR（落地）
+// 计划应用到 IR（落地）
 
 /// 版本分配器：以「全函数现有最大版本」为起点递增，保证与构建器产出的名字不撞。
 struct VersionAllocator {
@@ -3355,7 +3375,7 @@ pub fn apply_plan(
 /// 内嵌的 `Type` 整棵打出来，而 `Type::Struct` 的派生 `Debug` 又把字段表逐层
 /// 展开。内核里 `struct ivtv` 这种几百个字段、且字段类型互相指向的大结构体，
 /// 一次格式化就是指数级膨胀：`ivtv-mailbox.c` 里 `itv->api_cache[i].lj = 0`
-/// 的 `IndexAddr` 一打印就吃到 >13 GB（单进程被 OOM 杀掉）。这里按变体逐字段
+/// `IndexAddr` 一打印就吃到 >13 GB（单进程被 OOM 杀掉）。这里按变体逐字段
 /// 比较，`Type` 用 `PartialEq`（`type_equal`，同名聚合先走 `Arc::ptr_eq`，
 /// 克隆出来的同一条指令是 O(1)），既不分配大字符串也不改判据语义。
 ///
@@ -3365,39 +3385,114 @@ pub fn apply_plan(
 fn inst_kind_same(a: &InstKind, b: &InstKind) -> bool {
     use InstKind::*;
     match (a, b) {
-        (Bin { op: oa, l: la, r: ra }, Bin { op: ob, l: lb, r: rb }) => {
-            oa == ob && la == lb && ra == rb
-        },
+        (
+            Bin {
+                op: oa,
+                l: la,
+                r: ra,
+            },
+            Bin {
+                op: ob,
+                l: lb,
+                r: rb,
+            },
+        ) => oa == ob && la == lb && ra == rb,
         (Un { op: oa, e: ea }, Un { op: ob, e: eb }) => oa == ob && ea == eb,
         (Cast { ty: ta, e: ea }, Cast { ty: tb, e: eb }) => ta == tb && ea == eb,
         (AddrOf { base: ba }, AddrOf { base: bb }) => ba == bb,
         (
-            Load { e: ea, ty: ta, is_volatile: va },
-            Load { e: eb, ty: tb, is_volatile: vb },
+            Load {
+                e: ea,
+                ty: ta,
+                is_volatile: va,
+            },
+            Load {
+                e: eb,
+                ty: tb,
+                is_volatile: vb,
+            },
         ) => ea == eb && ta == tb && va == vb,
         (
-            Store { e: ea, src: sa, is_volatile: va },
-            Store { e: eb, src: sb, is_volatile: vb },
+            Store {
+                e: ea,
+                src: sa,
+                is_volatile: va,
+            },
+            Store {
+                e: eb,
+                src: sb,
+                is_volatile: vb,
+            },
         ) => ea == eb && sa == sb && va == vb,
         (
-            IndexLoad { arr: aa, idx: ia, ty: ta, is_volatile: va },
-            IndexLoad { arr: ab, idx: ib, ty: tb, is_volatile: vb },
+            IndexLoad {
+                arr: aa,
+                idx: ia,
+                ty: ta,
+                is_volatile: va,
+            },
+            IndexLoad {
+                arr: ab,
+                idx: ib,
+                ty: tb,
+                is_volatile: vb,
+            },
         ) => aa == ab && ia == ib && ta == tb && va == vb,
         (
-            IndexStore { arr: aa, idx: ia, src: sa, ty: ta, is_volatile: va },
-            IndexStore { arr: ab, idx: ib, src: sb, ty: tb, is_volatile: vb },
+            IndexStore {
+                arr: aa,
+                idx: ia,
+                src: sa,
+                ty: ta,
+                is_volatile: va,
+            },
+            IndexStore {
+                arr: ab,
+                idx: ib,
+                src: sb,
+                ty: tb,
+                is_volatile: vb,
+            },
         ) => aa == ab && ia == ib && sa == sb && ta == tb && va == vb,
         (
-            Call { callee: ca, args: ga, ret_ty: ta },
-            Call { callee: cb, args: gb, ret_ty: tb },
+            Call {
+                callee: ca,
+                args: ga,
+                ret_ty: ta,
+            },
+            Call {
+                callee: cb,
+                args: gb,
+                ret_ty: tb,
+            },
         ) => ca == cb && ga == gb && ta == tb,
         (
-            MemberAddr { obj: oa, obj_ty: ta, field: fa, ty: ya, is_arrow: aa },
-            MemberAddr { obj: ob, obj_ty: tb, field: fb, ty: yb, is_arrow: ab },
+            MemberAddr {
+                obj: oa,
+                obj_ty: ta,
+                field: fa,
+                ty: ya,
+                is_arrow: aa,
+            },
+            MemberAddr {
+                obj: ob,
+                obj_ty: tb,
+                field: fb,
+                ty: yb,
+                is_arrow: ab,
+            },
         ) => oa == ob && ta == tb && fa == fb && ya == yb && aa == ab,
         (
-            IndexAddr { arr: aa, idx: ia, ty: ta },
-            IndexAddr { arr: ab, idx: ib, ty: tb },
+            IndexAddr {
+                arr: aa,
+                idx: ia,
+                ty: ta,
+            },
+            IndexAddr {
+                arr: ab,
+                idx: ib,
+                ty: tb,
+            },
         ) => aa == ab && ia == ib && ta == tb,
         (
             MemberLoad {
@@ -3438,8 +3533,16 @@ fn inst_kind_same(a: &InstKind, b: &InstKind) -> bool {
             },
         ) => oa == ob && ta == tb && fa == fb && sa == sb && ya == yb && va == vb && ra == rb,
         (
-            Select { cond: ca, then_: ta, else_: ea },
-            Select { cond: cb, then_: tb, else_: eb },
+            Select {
+                cond: ca,
+                then_: ta,
+                else_: ea,
+            },
+            Select {
+                cond: cb,
+                then_: tb,
+                else_: eb,
+            },
         ) => ca == cb && ta == tb && ea == eb,
         _ => false,
     }
@@ -3679,7 +3782,7 @@ fn apply_into(
             });
         }
     } else {
-        // ---------- 分支 B：真轮转（每个 (生产者, lag) 一个独立基名 = 一个自己的家） ----------
+        // 分支 B：真轮转（每个 (生产者, lag) 一个独立基名 = 一个自己的家）
         //
         // 三件事必须同时成立，缺一件就是静默错值：
         //   1. 每格一个 khead phi，dest 与两个 incoming **同基名**（`home`）。重建
@@ -3692,7 +3795,7 @@ fn apply_into(
         //      从小到大会把本轮的新值一路灌进每一格。
         // 名字来自 `needed_cells`（`LocMap::reserve_split_name` 的共享分配器），这里只
         // 照抄不再分配一次；格子基名同时进 `original_locals`（声明 + 不被 DCE + 调度
-        // 的基名序边都认这个名字）。
+        // 基名序边都认这个名字）。
         let src_of = |q: usize| -> Result<&SsaVar, &'static str> {
             lp.nodes[q].dest.as_ref().ok_or("轮转生产者没有输出")
         };
@@ -3706,7 +3809,7 @@ fn apply_into(
             }
         };
         // 1. 每格一个 phi dest（行尾拷贝与读者都引用它）。`cells` 已是 (q asc, lag asc)
-        //    的确定序，HashMap 的随机序不得泄进名字版本（它直接决定产物字节）。
+        //    确定序，HashMap 的随机序不得泄进名字版本（它直接决定产物字节）。
         for c in cells.iter() {
             let src = src_of(c.q)?;
             let dest = mk(&c.home, src, &mut alloc);
@@ -3718,7 +3821,7 @@ fn apply_into(
                 incoming: Vec::new(),
             });
         }
-        // 2. 播种：`want = shift[q] - lag`（与 `seed_cells` 、`init_iter` 同一个公式）。
+        // 2. 播种：`want = shift[q] - lag`（与 `seed_cells`、`init_iter` 同一个公式）。
         let mut seed_name: HashMap<(usize, i64), SsaVar> = HashMap::new();
         for c in cells.iter() {
             let src = src_of(c.q)?;
@@ -3856,10 +3959,10 @@ fn apply_into(
             Some(k) => {
                 let want = k as i64 - if carried { 1 } else { 0 };
                 if want < 0 {
-                    return Ok(phi_pre
+                    return phi_pre
                         .get(&key)
                         .cloned()
-                        .ok_or("phi 没有 preheader 侧输入")?);
+                        .ok_or("phi 没有 preheader 侧输入");
                 }
                 let sv = inst_name
                     .get(&(q, want as usize))
@@ -4149,7 +4252,7 @@ fn apply_into(
         if name == latch || name == header {
             continue;
         }
-        if succ_names(func, &name).iter().any(|s| *s == latch) {
+        if succ_names(func, &name).contains(&latch) {
             return Err("latch 仍被其它块引用，无法摘除");
         }
     }
@@ -4161,11 +4264,11 @@ fn apply_into(
     Ok(())
 }
 
-// ================================================== 诊断窗口（DCC_PIPE_DUMP）
+// 诊断窗口（DCC_PIPE_DUMP）
 
 /// 把一个候选循环的**识别 / 调度 / 三段切分**打成文本。
 ///
-/// 为什么必须有它：流水的错值只在「管线中途的 IR」上出现（教训：旧 P16 的接入点
+/// 为什么必须有它：流水的错值只在「管线中途的 IR」上出现（教训：早期接入点
 /// 放在管线末尾时，开与关的 -O2 产物逐字节相同），而单测看的是未经其它 pass 的 SSA ——
 /// 两边都对不上时，没有这个窗口就只能靠猜形状。
 /// 由 `crate::ssa::passes::run_pipelining` 在 `DCC_PIPE_DUMP` 存在时调用，只写 stderr，
@@ -4227,7 +4330,7 @@ pub fn dump_plan(func: &Function, p: &PipelinePlan) -> String {
     };
     s.push_str(&format!("  prologue ={:?}\n", show(&inst.prologue)));
     s.push_str(&format!("  epilogue ={:?}\n", show(&inst.epilogue)));
-    // 真轮转格（P16-6.3）：它就是把「同基名不能同时保留两份」的拒收换成 N 份独立位置，
+    // 真轮转格：它就是把「同基名不能同时保留两份」的拒收换成 N 份独立位置，
     // 所以「接受了几个格、每个格是谁的哪一轮」必须直接可读（`DCC_PIPE_DUMP=2`）。
     if inst.cells.is_empty() {
         s.push_str("  rot_cells=none(基名塌缩)\n");
@@ -4343,7 +4446,7 @@ mod apply_tests {
             "preheader 只能无条件进 head（判定统一由 head 负责）"
         );
         assert!(
-            f.blocks["for.cond"].insts.len() >= 1 + p.inst.prologue.len(),
+            f.blocks["for.cond"].insts.len() > p.inst.prologue.len(),
             "preheader = 原有指令 + prologue"
         );
         assert!(f.blocks["for.end"].insts.len() >= p.inst.epilogue.len());

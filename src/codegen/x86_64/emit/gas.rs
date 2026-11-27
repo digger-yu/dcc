@@ -1,6 +1,6 @@
 // src/codegen/x86_64/emit/gas.rs
 //
-// P9 方案 C 真闭环: 发射点携带的 GAS 文本构造辅助.
+// 真闭环: 发射点携带的 GAS 文本构造辅助.
 //
 // 这个模块只做一件事: 给定寄存器号/立即数/偏移, 拼出 **与 disassemble_one_at
 // 输出完全一致** 的 AT&T GAS 行. 渲染器直接拿这行输出, 不再反推字节.
@@ -49,10 +49,10 @@ pub(crate) const XMM: [&str; 16] = [
 /// 按宽度 (1/2/4/8 字节) 取 64/32/16/8 位 GP 名.
 pub(crate) fn gp(reg: u8, sz: usize) -> &'static str {
     match sz {
-        1 => &REG8[(reg & 15) as usize],
-        2 => &REG16[(reg & 15) as usize],
-        4 => &REG32[(reg & 15) as usize],
-        _ => &REG64[(reg & 15) as usize],
+        1 => REG8[(reg & 15) as usize],
+        2 => REG16[(reg & 15) as usize],
+        4 => REG32[(reg & 15) as usize],
+        _ => REG64[(reg & 15) as usize],
     }
 }
 

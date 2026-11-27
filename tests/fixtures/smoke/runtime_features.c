@@ -6,7 +6,7 @@
  * 返回 0 = 全部通过
  */
 
-/* === 1. 逗号运算符 === */
+/* 1. 逗号运算符 */
 int comma_test(void) {
     int i;
     int j;
@@ -15,7 +15,7 @@ int comma_test(void) {
     return i; /* 5 */
 }
 
-/* === 2. VLA 可变长数组 === */
+/* 2. VLA 可变长数组 */
 int vla_test(int n) {
     int arr[n];
     int i;
@@ -25,7 +25,7 @@ int vla_test(int n) {
     return arr[n - 1]; /* (n-1)^2 */
 }
 
-/* === 3. 整数提升 === */
+/* 3. 整数提升 */
 int promotion_test(void) {
     char a = 200;
     char b = 100;
@@ -41,7 +41,7 @@ int short_test(void) {
     return sum > 30000 ? 1 : 0;
 }
 
-/* === 4. 内联汇编 __asm__ === */
+/* 4. 内联汇编 __asm__ */
 void asm_test(void) {
     __asm__("nop");
     __asm__ volatile("nop");

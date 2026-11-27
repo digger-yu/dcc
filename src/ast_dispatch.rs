@@ -1,12 +1,12 @@
-// src/ast_dispatch.rs —— 跳表分派的**函数级**事实（阶段 6 批 4）。
+// src/ast_dispatch.rs —— 跳表分派的**函数级**事实。
 //
-// 为什么要有它：`goto *表[下标]`（computed goto 解释器的分派，以及批 1 把稠密 switch
+// `goto *表[下标]`（computed goto 解释器的分派，以及把稠密 switch
 // 改写出来的那一跳）今天是三条指令：`lea 表基址,%r11` + `mov (%r11,%rcx,8),%rax` +
 // `jmp *%rax`。表是**静态局部**，它的地址在函数范围内是不变量，所以基址可以常驻一个
 // 寄存器，三条塌成一条 `jmp *(%rbp,%rcx,8)`（实测 gcc -O2 在同一位置就是这一条）。
 //
 // 要动一个 callee-saved 号，就得在**发射开始之前**知道这个函数里有没有别的东西可能毁它
-// —— 与 `ast_asm.rs` 那条同一纪律（设计 §3 H1：家在发射前定完；事后发现就晚了）。
+// —— 与 `ast_asm.rs` 那条同一纪律（H1：家在发射前定完；事后发现就晚了）。
 // 本模块因此把三件事一次遍历收齐：
 //   * `any_asm`：函数里出现过任何内联汇编（语句级 `Stmt::AsmGoto` 或表达式级
 //     `Expr::AsmExpr`）。%rbp 已被本后端占作表基址，用户 asm 里怎么写它都无法追溯
@@ -114,7 +114,7 @@ impl DispatchFacts {
     pub fn primary_table(&self) -> Option<&str> {
         let mut best: Option<(&str, u32)> = None;
         for (name, n) in &self.tables {
-            if best.map_or(true, |(_, bn)| *n > bn) {
+            if best.is_none_or(|(_, bn)| *n > bn) {
                 best = Some((name.as_str(), *n));
             }
         }
@@ -296,7 +296,9 @@ fn walk_stmt(st: &Stmt, out: &mut DispatchFacts) {
             }
         },
         Stmt::Block { b, .. } => walk_block(b, out),
-        Stmt::Label { name, stmt: inner, .. } => {
+        Stmt::Label {
+            name, stmt: inner, ..
+        } => {
             note_label(out, &name.name);
             walk_stmt(inner, out);
         },
@@ -471,7 +473,7 @@ mod tests {
     }
 
     /// 只有「下标直接坐在 `goto *` 上」才算站点：先把项存进变量再 `goto *p` 不是
-    /// （那条路上基址已经不在指令流里，批 4 的一条 `jmp *tbl(,idx,8)` 套不上）。
+    /// （那条路上基址已经不在指令流里，一条 `jmp *tbl(,idx,8)` 套不上）。
     #[test]
     fn stored_element_is_not_a_site() {
         let (_a, _n, tables) = facts_of(
@@ -530,7 +532,7 @@ mod tests {
 
     /// 同一个遍历里的两份 goto 事实：`goto_targets` 只回答「有没有人跳」（聚重），
     /// `goto_edges` 回答「有几条进入边」（不聚重）。后者是常量存前代「紧邻标号递表」
-    /// 的前提：多条进入边时那条规则不成立（现场：bison 的 `yyreduce:`）。
+    /// 前提：多条进入边时那条规则不成立（现场：bison 的 `yyreduce:`）。
     #[test]
     fn goto_edges_count_every_goto_while_targets_dedupe() {
         let (prog, _d) = crate::parser::parse(
@@ -608,8 +610,11 @@ mod tests {
         );
         // 没人跳的孤儿标号不是屏障（实测 `mm/shmem.o` 的 `allocated:` 在死块删掉后
         // 就成了这种）：漏了这条，第二跳不动点就不会收敛。
-        assert!(goto_targets_of("long f(long c){ long x = 0;\n\
+        assert!(goto_targets_of(
+            "long f(long c){ long x = 0;\n\
                                   x = 1;\n\
-                                  orphan: return x; }").is_empty());
+                                  orphan: return x; }"
+        )
+        .is_empty());
     }
 }

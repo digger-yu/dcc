@@ -1,5 +1,5 @@
 //! asm/constraint.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -47,7 +47,7 @@ impl Codegen {
     /// 判据本体在 `codegen::shared::asm_constraints`：SSA 往返（`ssa/build.rs` 把
     /// 这类操作数降级成**地址**、`ssa/expr_rebuild.rs` 再把地址包回左值）读的是
     /// 同一份表。发射层若在这里另留一份副本，下游一旦只改一边，IR 里的值/地址
-    /// 语义就分叉（报告 §5.27）。
+    /// 语义就分叉。
     pub(crate) fn asm_constraint_prefers_memory(constraint: &str, is_inout: bool) -> bool {
         crate::codegen::shared::asm_constraints::constraint_prefers_memory(constraint, is_inout)
     }
@@ -127,7 +127,7 @@ impl Codegen {
     ///
     /// 为什么必须有它：`call *%[paravirt_opptr]` 的 operand 就是这种形状，
     /// 落到寄存器形式会编成 `call *(%rbx)` —— 语义对、字节形状错，内核
-    /// `alt_replace_call()` 只认 `ff 15 disp32`（§5.32）。
+    /// `alt_replace_call()` 只认 `ff 15 disp32`。
     fn asm_static_sym_addr(&self, e: &Expr) -> Option<(String, i64)> {
         match e {
             Expr::Ident { name, .. } => {
@@ -196,7 +196,7 @@ impl Codegen {
     /// 模板里直接展开成 `(%reg)`。
     ///
     /// `allow_static_rip` 只在操作数是**间接跳转目标**（`call *%N` / `jmp *%N`）
-    /// 时为真：那是 `sym+off(%rip)` 唯一确定正确的场景（§5.32）。per-cpu 的
+    /// 时为真：那是 `sym+off(%rip)` 唯一确定正确的场景。per-cpu 的
     /// `"m"`（`mov %1,%%gs:%0`、`xadd %%q1,%0`）不能静态化：段前缀会作用到
     /// 符号的链接地址上，且 xadd/mov 的编码分支只认寄存器/内存形态。
     pub(crate) fn asm_memory_operand_str(
@@ -212,7 +212,7 @@ impl Codegen {
         //
         // 前缀一旦存在就**不能**走静态 `sym(%rip)` 形态：`SegMem` 只能表示
         // `disp(%reg)`，放不下符号位移；`%gs:sym(%rip)` 会被 mini-asm 解析成
-        // 段+零位移，正是 §5.84 里 `xadd` 报 `unsupported xadd operand pattern` 的来源。
+        // 段+零位移，正是 里 `xadd` 报 `unsupported xadd operand pattern` 的来源。
         // 改为把地址 lea 进暂存寄存器，发 `%gs:(%reg)`，语义等价。
         let seg = self
             .lvalue_seg_prefix(expr)
@@ -237,7 +237,7 @@ impl Codegen {
         }
         // 全局对象的常量字段链：直接发 `sym+off(%rip)`，与 GCC 同形。
         // 寄存器形式（`(%rbx)`）语义等价，但 `call *(%rbx)` 会让内核 alternatives
-        // 的 ALT_FLAG_DIRECT_CALL 站点对不上字节形状（§5.32）。
+        // ALT_FLAG_DIRECT_CALL 站点对不上字节形状。
         if allow_static_rip && seg.is_none() {
             if let Some((sym, off)) = self.asm_static_sym_addr(expr) {
                 return Some(if off != 0 {
@@ -251,7 +251,7 @@ impl Codegen {
         // 模板里展开成 AT&T 内存引用：寄存器名**必须带 `%`**。旧写法
         // `format!("({reg})")` 把 `lock incl %0` 渲染成 `lock incl (rbx)`，
         // GAS 会把 `rbx` 当符号：`-S` 文本路径与直发字节就此不一致
-        // （§5.20 的 `cmpxchg16b (%rbx)` 现场）。
+        // （`cmpxchg16b (%rbx)` 现场）。
         // SSA 往返之后 `"m"` 操作数是 `*addr`（地址在 IR 里，见上面的
         // `lower_lvalue_addr`）：先看**地址**是否静态可求值（`&全局对象`、其常量
         // 字段链、数组名/函数名衰减）。能定就直接发 `sym+off(%rip)`，与 GCC 同形；
@@ -1110,7 +1110,8 @@ impl Codegen {
                 continue;
             }
             if c == b'.' {
-                let prev_ok = i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'+' | b'-' | b'(' | b',');
+                let prev_ok =
+                    i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'+' | b'-' | b'(' | b',');
                 let next_ok = i + 1 >= b.len()
                     || matches!(b[i + 1], b' ' | b'\t' | b'+' | b'-' | b')' | b',' | b'*');
                 if prev_ok && next_ok {

@@ -1,4 +1,4 @@
-/* M2.4: pointer arithmetic - void*, function ptrs, multi-level ptrs */
+/* pointer arithmetic - void*, function ptrs, multi-level ptrs */
 #include <stdio.h>
 #include <stddef.h>
 #include <stdint.h>

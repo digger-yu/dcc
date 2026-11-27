@@ -1,9 +1,8 @@
-// src/ssa/location.rs —— SSA 值的**家**（Location）：P12 字面形态 Phase 3。
+// src/ssa/location.rs —— SSA 值的**家**（Location）。
 //
-// 设计出处：`docs/p12-physreg-spill-design.md` §4 方案 B 与 §5 数据模型。一句话：
 // 「谁住在哪个物理位置」必须是 IR 里的一张表，而不是 codegen 生成时现查的三套判据。
 //
-// 为什么挂在 `Function` 上而不是挂在 `ast::Ident` 上（方案 A 被否的三个理由，见 §4）：
+// 为什么挂在 `Function` 上而不是挂在 `ast::Ident` 上：
 //   * AST 在三后端之间共享，而寄存器号是后端事实 —— 写进前端契约就是影子语义；
 //   * `Ident` 只能表达「叫什么」，表达不了「在哪个程序点住在哪」；
 //   * 表在 IR 里随 CFG 一起被 pass 改写，改名/插指令/复制都必须显式处理它 ——
@@ -11,7 +10,7 @@
 //
 // 与后端的关系：本模块是 IR 侧的**生产者与载体**，消费家在 `mem/access.rs`、序言/尾声、
 // asm 规划器、DWARF。类型本身（`Location`/`RegId`/`RegBank`）住在中立的 `crate::location`，
-// 因为 Phase 4 要求 AST 侧也能携带家（-O0 与降级路径上没有 `ssa::Function`），
+// 因为 AST 侧也要能携带家（-O0 与降级路径上没有 `ssa::Function`），
 // 而 `ast` 不得依赖 `ssa`。本文件只留**版本粒度的表**（`LocMap`）与它的显式改写入口。
 
 use crate::ast::Type;
@@ -27,7 +26,7 @@ pub use crate::location::{Location, RegBank, RegId, STACK_BACKEND_ASSIGNED};
 ///
 /// 每个条目同时记下**基名与类型**，而不是到时候从名字里反解：反解需要重复一遍
 /// `SsaVar::name()` 的编码规则，两处一旦漂移（分隔符、`version==0` 不拼后缀这条
-/// 特例）折叠就会默默错基名 —— 而那正是 §7.15 以来反复出现的一族错。
+/// 特例）折叠就会默默错基名 —— 而那正是 以来反复出现的一族错。
 /// 入口因此取 `SsaVar`（`bind`），而不是一个裸 `String`；类型一并存着是因为
 /// `compute_splits` 给分裂出的真局部生成声明时要用它（另扫一遍 IR 就是第二份知道）。
 ///
@@ -41,7 +40,7 @@ pub use crate::location::{Location, RegBank, RegId, STACK_BACKEND_ASSIGNED};
 ///     而这两件事的产物差别很大。必须显式 `LocMap::empty()`。
 ///
 /// `Debug` 是实现掉的：它不构成静默复制 hazard，而 `Function` 的 `dump` 与用例断言
-/// 都要能把这张表打出来（Phase 4 的「每个值的家」视图也走这条路）。
+/// 都要能把这张表打出来（「每个值的家」视图也走这条路）。
 #[derive(Debug)]
 pub struct LocMap {
     map: HashMap<String, LocEntry>,
@@ -142,7 +141,7 @@ impl LocMap {
     /// 情形无法表示。它必须是**可计数、可点名**的，不能默默取其一是谁：
     /// 「一个号不得发给两个变量，以及它的反面「同基名塌缩后两个版本共享一个家」」
     /// 这两条判据就是用实测错值换来的（准入条件逐条记录在
-    /// `docs/p12-physreg-spill-design.md` §1.1 第 7 条）。
+    /// `docs/p12-physreg-spill-design.md` 第 7 条）。
     ///
     /// 输出序按基名字典序（确定序）。
     pub fn fold_by_base(&self) -> Vec<(String, Option<Location>)> {
@@ -185,7 +184,7 @@ impl LocMap {
     ///
     /// 为什么这张名单要单独成为函数，而不是各调用方自己拼：分裂名与轮转格名都是
     /// 「凭空出来的名字换一个存储位置」，而名字一旦被两个对象共用，后端的
-    /// 名字→家 / 名字→栈槽两张表就把它们当成同一个对象 —— 那正是 §7.20 那条判据
+    /// 名字→家 / 名字→栈槽两张表就把它们当成同一个对象 —— 那正是 那条判据
     /// （一个号不得发给两个变量）的反面形状。所以「什么算被占用」必须只有一份答案，
     /// 否则流水造的名字与分裂造的名字可以互相撞上而两边都自查通过。
     pub fn reserved_names(func: &crate::ssa::ir::Function) -> std::collections::HashSet<String> {
@@ -237,7 +236,7 @@ impl LocMap {
         let mut out = Splits::default();
         // 占名检查。分裂名以前是「拼出来就用」（`{base}_s{i}`），而用户完全可以已经有一个
         // 叫 `x_s1` 的局部：那时分裂体与它**同名**，而后端的名字→家 / 名字→栈槽两张表
-        // 都是按名字索引的，同名就是两个对象共用一个家 —— 正是 §7.20 那条判据（一个号
+        // 都是按名字索引的，同名就是两个对象共用一个家 —— 正是 那条判据（一个号
         // 不得发给两个变量）的反面形状，而它今天只在「用户起了这个名」时发生，所以
         // 靠现有语料根本碰不到。名单口径见 `Self::reserved_names`（原始局部 + 形参 + IR 里
         // 出现过的全部定义基名 + 本表基名），分配走 `Self::reserve_split_name`（与本文件
@@ -301,12 +300,12 @@ impl LocMap {
     }
 }
 
-/// **D3 / Phase 3.4：按 Location 生成真局部。**
+/// **按 Location 生成真局部。**
 ///
-/// 今天 P12-A 只能按**基名**绑，因为重建把 `x.1/x.2/x.3` 塌缩回同一个可变量 `x`；
+/// 今天分配器只能按**基名**绑，因为重建把 `x.1/x.2/x.3` 塌缩回同一个可变量 `x`；
 /// 同一个基名要拿两个不同的家，在旧形状下不可表示（所以 `fold_by_base` 报 `None`）。
-/// 那就是本方案量化到的 23.57% 池满拒绑的结构性原因之一：分配器再聪明，
-/// 基名塌缩下也拿不到版本级的收益（设计 §11.1.1 表 B 的 357 vs 13 就是这个差距）。
+/// 那就是这套设计量化到的 23.57% 池满拒绑的结构性原因之一：分配器再聪明，
+/// 基名塌缩下也拿不到版本级的收益（357 vs 13 就是这个差距）。
 ///
 /// 本类型就是把「哪些版本必须成为各自的 AST 局部」这件事算一次、存到
 /// `Function::local_splits`，让重建（声明与读写）与后端交付（`apply_bindings`）读同一个答案。
@@ -350,20 +349,20 @@ impl Splits {
     }
 }
 
-/// 版本分裂表的类型判据住在 `LocMap::compute_splits`（它要用本表的条目与
-/// `original_locals`，两者都在手上）。这里不再放一个同名自由函数：两份入口就是
-/// 两份「哪些版本属于同一个基名」的知道，一漂就错得静默。
+// 版本分裂表的类型判据住在 `LocMap::compute_splits`（它要用本表的条目与
+// `original_locals`，两者都在手上）。这里不再放一个同名自由函数：两份入口就是
+// 两份「哪些版本属于同一个基名」的知道，一漂就错得静默。
 
-// ── 编译期钉子：LocMap 必须**不**实现 Clone ──────────────────────────────────
+// 编译期钉子：LocMap 必须**不**实现 Clone
 //
 // 这两个 trait 对的含义：`impl<T: Clone> LocIsClone for T {}` 是通用实现，
 // `impl LocIsClone for LocMap {}` 是具体实现。**只要 `LocMap` 实现了 `Clone`**，
 // 两者就重叠，rustc 直接报 E0119 —— 也就是「有人给这张表加了 derive(Clone)」
 // 这件事的代价从「静默复制位置表」变成「crate 编不过」。
 //
-// 这不是装饰：`docs/p12-physreg-spill-design.md` §7 Phase 3.3 要的正是
+// 这不是装饰：`docs/p12-physreg-spill-design.md` 要的正是
 // 「让编译器点名，不留兜底」。`Function` 带着 `#[derive(Clone)]`，新字段若可复制，
-// 4 个克隆点一个都不会报错（实测见 §11.5 第 2 条）。
+// 4 个克隆点一个都不会报错（实测见 第 2 条）。
 mod clone_guard {
     use super::LocMap;
 
@@ -582,7 +581,7 @@ mod tests {
         }
         fn scan_stmt(s: &crate::ast::Stmt, declared: &mut bool, assigned: &mut bool) {
             match s {
-                crate::ast::Stmt::Expr { e, .. } => scan_expr(e, declared, assigned),
+                crate::ast::Stmt::Expr { e, .. } => scan_expr(e, assigned),
                 crate::ast::Stmt::Block { b, .. } => scan(b, declared, assigned),
                 crate::ast::Stmt::While { body, .. }
                 | crate::ast::Stmt::Do { body, .. }
@@ -601,7 +600,7 @@ mod tests {
                 _ => {},
             }
         }
-        fn scan_expr(e: &crate::ast::Expr, declared: &mut bool, assigned: &mut bool) {
+        fn scan_expr(e: &crate::ast::Expr, assigned: &mut bool) {
             match e {
                 crate::ast::Expr::Assign { l, r, .. } => {
                     if let crate::ast::Expr::Ident { name, .. } = &**l {
@@ -609,7 +608,7 @@ mod tests {
                             *assigned = true;
                         }
                     }
-                    scan_expr(r, declared, assigned);
+                    scan_expr(r, assigned);
                 },
                 crate::ast::Expr::Ident { name, .. } => {
                     if name.name.ends_with("_s1") {
@@ -617,12 +616,12 @@ mod tests {
                     }
                 },
                 crate::ast::Expr::Binop { l, r, .. } | crate::ast::Expr::Comma { l, r, .. } => {
-                    scan_expr(l, declared, assigned);
-                    scan_expr(r, declared, assigned);
+                    scan_expr(l, assigned);
+                    scan_expr(r, assigned);
                 },
                 crate::ast::Expr::Unary { e, .. }
                 | crate::ast::Expr::Cast { e, .. }
-                | crate::ast::Expr::Deref { e, .. } => scan_expr(e, declared, assigned),
+                | crate::ast::Expr::Deref { e, .. } => scan_expr(e, assigned),
                 _ => {},
             }
         }
@@ -644,7 +643,7 @@ mod tests {
         assert_eq!(folded, vec!["a", "b", "c"]);
     }
 
-    /// D3 / Phase 3.4：**同基名的版本拿到不同家时，必须分裂成各自的 AST 局部**。
+    /// **同基名的版本拿到不同家时，必须分裂成各自的 AST 局部**。
     ///
     /// 今天这张表总是空（分配器给同基名每个版本同一个家），所以上面几条验的都是
     /// 「不分裂」。本用例故意绕过分配器直接给两个不同的家，验机制本身在：分裂名、
@@ -681,11 +680,11 @@ mod tests {
         );
     }
 
-    /// 分裂名的**占名检查**（§11.13 给 5.1.e 点名的两条表达缺口之一）。
+    /// 分裂名的**占名检查**（给 5.1.e 点名的两条表达缺口之一）。
     ///
     /// 用户自己可以有一个叫 `x_s1` 的局部。以前分裂体无条件拿这个名字，于是
     /// 「两个不同的对象共用一个名字」—— 后端的名字→家、名字→栈槽两张表都按名字索引，
-    /// 同名就是共用一个家（§7.20 那条判据的反面形状）。本用例同时钉三件事：
+    /// 同名就是共用一个家（那条判据的反面形状）。本用例同时钉三件事：
     ///   * 分裂名不得等于任何原始局部；
     ///   * 分裂名之间也不得互相同名（多个基名同时分裂时）；
     ///   * 首个版本仍用原名（那是它已有的声明），且新名字只往后扰。
@@ -707,7 +706,7 @@ mod tests {
         func.value_loc = m;
 
         let s = func.value_loc.compute_splits(&func);
-        let made: Vec<String> = s.new_locals().into_iter().map(|t| t.0.clone()).collect();
+        let made: Vec<String> = s.new_locals().iter().map(|t| t.0.clone()).collect();
         // 1) 不得踩到用户的名字
         for name in &made {
             assert!(

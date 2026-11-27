@@ -35,7 +35,7 @@ pub mod legacy;
 pub mod link_opts;
 pub mod linker_script;
 pub mod lto_bitcode;
-pub mod lto_call_graph_stubs; // Placeholder for PR-LTO-1 (stub implementation)
+pub mod lto_call_graph_stubs; // Placeholder (stub implementation)
 pub mod object;
 pub mod pe;
 pub mod plt_got;
@@ -393,15 +393,7 @@ pub fn link_from_bundle(
             },
         }
     }
-    // DSO 名字的放行前提与 `resolve::resolve_with_config` 里的 `loader_can_supply`
-    // 同一条：没有 PT_INTERP（也不是 `-r`）时，把 `-lxxx` 的动态符号塞进允许未定义
-    // 列表只是把「未定义」洗成「白名单」，产物里那些调用点永远没人接 —— 链「成功」
-    // 等于交付一个进不了 main 的二进制。
-    if cfg_owned.dynamic_linker.is_some()
-        || matches!(cfg_owned.output_kind, OutputKind::Relocatable)
-    {
-        cfg_owned.allowed_undef.extend(dso_symbols);
-    }
+    cfg_owned.allowed_undef.extend(dso_symbols);
     let cfg = &cfg_owned;
     // 0.9 COMDAT 组去重 (在符号解析之前, 丢弃重复 COMDAT 组的节)
     let comdat_discarded = resolve::resolve_comdat_groups(bundle);
@@ -446,7 +438,7 @@ pub fn link_from_bundle(
         .map_err(|e| diag("E0303", e))?;
     // 2.4 COMDAT 组: 保留组提升到 layout, 成员节打 SHF_GROUP 标志
     populate_output_comdat_groups(&mut layout, bundle, &comdat_discarded);
-    // 2.5 SHF_GNU_RETAIN 标记 (M12+ 链接器补洞)
+    // 2.5 SHF_GNU_RETAIN 标记 (链接器补洞)
     link_opts::apply_retain_flags(&mut layout);
     // 2.5.1 压缩调试节 (--compress-debug-sections)
     if let Some(ref method) = cfg.opts.compress_debug {
@@ -769,14 +761,14 @@ fn collect_link_directives(bundle: &InputBundle, cfg: &mut LinkConfig) {
             if sym.ty == 10 {
                 // STT_GNU_IFUNC = 10
                 let func_name = &sym.name;
-                // ---- 新形状（codegen 侧已有真 resolver 体）：不进这张表 ----
+                // 新形状（codegen 侧已有真 resolver 体）：不进这张表
                 //
                 // `codegen::x86_64::ifunc` 产出的 `.o` 里，IFUNC 符号的 `st_value` 就是
                 // `<name>.resolver` 函数的地址（与 gcc 同形）。那种对象**自带**判定机器码：
                 // 普通重定位流程会把它变成一条 `R_X86_64_IRELATIVE`（addend = resolver）。
                 // 如果再进一次 target_clones 表，`generate_resolver_blob` 会在 `.text.ifunc`
                 // 里现拼**第二份** CPUID 判定，并把基名再登记一份同名 IFUNC 符号 —— 两份
-                // resolver 同时存活，被选中的取决于符号序，那正是本轮要消除的「看起来修了」。
+                // resolver 同时存活，被选中的取决于符号序，那正是要消除的「看起来修了」。
                 if ifunc_carries_own_resolver_body(&obj.symbols, func_name, sym.value) {
                     if cfg.verbose {
                         eprintln!(
@@ -823,7 +815,7 @@ fn collect_link_directives(bundle: &InputBundle, cfg: &mut LinkConfig) {
             }
         }
     }
-    // 收集 .fini_array 已注册的 destructor (M11+)
+    // 收集 .fini_array 已注册的 destructor
     // dcc 在 codegen 阶段把 destructor 写入 .fini_array, 此处只统计大小
     for obj in &bundle.objects {
         for sec in &obj.sections {

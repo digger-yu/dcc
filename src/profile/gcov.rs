@@ -1,6 +1,6 @@
 // src/profile/gcov.rs - GCOV notes (.gcno) + 块/弧计数器
 //
-// 第一性原理: GCOV 用一个静态数组 (每基本块一个 counter) + 一个
+// GCOV 用一个静态数组 (每基本块一个 counter) + 一个
 // "边表" 决定哪些 counter 在跳转时被重置 (见 GCC libgcc/libgcov),
 // 从而用 O(N) 个 counter 计算出 O(E) 条边的执行次数。
 //
@@ -338,7 +338,7 @@ pub fn instrument_program(prog: &mut Program, source_name: &str, cfg: &GcovConfi
             line_counts: HashMap::new(),
         };
         // 插入 counter 自增调用: entry counter 在 body 顶部, 每条语句
-        // 的 counter 插在其正前方。
+        // counter 插在其正前方。
         if cfg.standalone {
             insert_counter_bump(&mut f.body, 0, idx, total_counters, &span);
         } else {
@@ -399,7 +399,13 @@ fn counter_array_decl(total: usize, span: Span) -> Decl {
 }
 
 /// standalone: 把 `__dcc_gcov_counter_inc(idx)` 换成 `__dcc_gcov_counters[idx]++`。
-fn insert_counter_bump(body: &mut Option<crate::ast::Block>, pos: usize, idx: u32, total: usize, span: &Span) {
+fn insert_counter_bump(
+    body: &mut Option<crate::ast::Block>,
+    pos: usize,
+    idx: u32,
+    total: usize,
+    span: &Span,
+) {
     let Some(b) = body else { return };
     let arr = Expr::Ident {
         name: Ident {
@@ -600,11 +606,7 @@ fn counter_call(idx: u32, span: &Span) -> Expr {
                 span: span.clone(),
             },
             span: span.clone(),
-            // 🔴 `D851`：这一枚 callee 必须记成**函数类型**（签名就是下面 `RUNTIME_SOURCE` 里那句
-            // `void __dcc_gcov_counter_inc(uint32_t idx)`）。记成 `Type::Void` 时它是「非可调用对象」，
-            // 被 `ir::validate_expr` 那句 `called object …` 当场问死：实测插桩编译 `profile_gcov.c`
-            // 修前交 `E1155` 且不落产物，修后与宿主 gcc 编同一份源同档（`rc=0` 落产物）。
-            ty: Type::Func(Box::new(Type::Void.into()), vec![Type::UInt.into()]),
+            ty: Type::Void,
         }),
         args: vec![Expr::Int {
             v: idx as i128,

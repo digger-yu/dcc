@@ -1,13 +1,13 @@
 // src/frame_guard.rs — 「帧槽事实 / 寄存器家能不能跨过一处控制流」的唯一判据
 //
-// 为什么必须有唯一一个地方回答它（方案 §4.7 的原文要求：「S2 的四个清槽条件必须与既有
-// addr_escaped / returns_twice / VLA / asm 判定同源，不许另写一份」）：
+// 为什么必须有唯一一个地方回答它（四个清槽条件必须与既有
+// addr_escaped / returns_twice / VLA / asm 判定同源，不许另写一份）：
 //
 // 这三条消费者本来各自长在三个地方，谁也不知道别人存在 ——
 //   * `opt.rs` 的 returns_twice 影响域（整函数退出 SSA 往返）；
 //   * `ssa/regalloc.rs` 的家绑定（`addr_escaped_names` / `volatile_touched_names` / asm 操作数）；
 //   * `codegen/x86_64/blockopt.rs` 的块内事实（`volatile_frames` 那一套偏移枚举）。
-// 一旦把「事实跨调用存活」（S2 A1）或「区内家」（S4）接上去，任何一处**少写一个条件**
+// 一旦把「事实跨调用存活」或「区内家」接上去，任何一处**少写一个条件**
 // 得到的都不是「少削一条」而是静默错值。所以本文件只做一件事：把这几条既有判据**汇成
 // 一个结构体**，三个消费者都读同一个答案。本文件不重新发明任何判据 —— 每个字段都由
 // 既有真源算出（下面每条都写明它从哪来）。
@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 /// 二次返回（returns-twice）名字族。
 ///
 /// **这里就是唯一真源**：`opt.rs` 的 SSA 影响域、`body_is_splicable` 的内联闸门、本文件的
-/// 护栏全部读它。旧版 `opt.rs::KNOWN_RETURNS_TWICE` 少两个条目（方案 §4.1 指出的缺口）：
+/// 护栏全部读它。旧版 `opt.rs::KNOWN_RETURNS_TWICE` 少两个条目：
 /// `__builtin_setjmp` / `__builtin_longjmp` 是 dcc 自己实现的 builtin，它们的快照只存
 /// rbx/r12/r14/r15/rbp/r13 —— 也就是说**只有 callee-saved 号上的家能被它恢复**。今天
 /// 绑在 r8/r9（`regalloc::AUTO_EXT_POOL`）上的家跨一次 `__builtin_longjmp` 就是错值，
@@ -43,7 +43,7 @@ pub const RETURNS_TWICE_NAMES: &[&str] = &[
     "vfork",
     "getcontext",
     "setcontext",
-    // ↓ 方案 §4.1 补的两条：dcc builtin 的 setjmp/longjmp 对。
+    // ↓ 补的两条：dcc builtin 的 setjmp/longjmp 对。
     "__builtin_setjmp",
     "__builtin_longjmp",
 ];
@@ -63,7 +63,7 @@ pub struct FrameGuard {
     pub returns_twice: bool,
     /// 本函数的某个局部/形参被取过地址（callee 可能拿着那个指针写回本帧）。
     ///
-    /// 为什么还要函数级这一位，而不是只靠下面那张名字集：A1 的「callee 写不到本帧」
+    /// 为什么还要函数级这一位，而不是只靠下面那张名字集：「callee 写不到本帧」
     /// 是个全局命题（一次 call 可以写**任何**已逃逸对象），影响域、内联闸门等旧消费者
     /// 读的都是这个粗粒度答案。细粒度的逐槽判断走 `escaped_names` → 发射侧的
     /// `Codegen::escaped_frames`。
@@ -74,8 +74,8 @@ pub struct FrameGuard {
     /// 为什么不能只靠 `addr_escaped` 那一位：Lua 的 `luaV_execute` 里 `&base[i]` 这类
     /// 「由指针变量算出的地址」会被 `addr_escaped_names` 归到根名 `base` 上，于是整个函数
     /// 被标成逃逸——而 `base` 自己的槽（一个指针值）根本没有逃逸。粗粒度是安全的，但它
-    /// 把 S4 在目标负载上直接关死（实测：按函数判定时 `luaV_execute` 一个家都不提升）。
-    /// callee 能写的只是 `base[i]` 指的那个对象，不是 `base` 自己——所以家与 A1 都按槽判。
+    /// 把区域家在目标负载上直接关死（实测：按函数判定时 `luaV_execute` 一个家都不提升）。
+    /// callee 能写的只是 `base[i]` 指的那个对象，不是 `base` 自己——所以家与跨调用分流都按槽判。
     pub escaped_names: HashSet<String>,
     /// 本函数有 VLA：栈帧随变量长度变化，帧槽的字节范围在编译期不完整可知。
     pub vla: bool,
@@ -102,7 +102,7 @@ impl FrameGuard {
         };
         let locals = local_names(f);
         // `addr_escaped_names` 返回**所有**被取址的根对象名（含全局）。全局取址不影响
-        // 我们的帧槽，所以与本轮函数的局部名集求交，避免「文件里有个 `&g`」就把整条
+        // 我们的帧槽，所以与本函数的局部名集求交，避免「文件里有个 `&g`」就把整条
         //  relaxation 关掉。
         let escaped = crate::ast_gvn::addr_escaped_names(body);
         let escaped_local: HashSet<String> = escaped
@@ -110,7 +110,8 @@ impl FrameGuard {
             .filter(|n| locals.contains(*n))
             .cloned()
             .collect();
-        let g = FrameGuard {
+
+        FrameGuard {
             returns_twice: self_has_returns_twice(f),
             addr_escaped: !escaped_local.is_empty(),
             escaped_names: escaped_local,
@@ -119,12 +120,11 @@ impl FrameGuard {
             volatile_obj: crate::opt::func_refs_volatile(f, volatile_globals),
             nested_fn: block_has_nested_fn(body),
             variadic: f.is_variadic,
-        };
-        g
+        }
     }
 
-    /// **S2 A1 的四条件**（方案 §3 A1：「帧槽只在 returns_twice / addr_escaped / VLA /
-    /// 内联 asm 时清」）。这里就是那四条的唯一落点，`blockopt` 不许自己再拼一遍。
+    /// **事实跨调用存活的四条件**（帧槽只在 returns_twice / addr_escaped / VLA /
+    /// 内联 asm 时清）。这里就是那四条的唯一落点，`blockopt` 不许自己再拼一遍。
     pub fn slots_may_survive_call(&self) -> bool {
         !(self.returns_twice || self.addr_escaped || self.vla || self.inline_asm)
     }
@@ -133,17 +133,17 @@ impl FrameGuard {
     ///
     /// 只有 callee-saved 号会出现在二次返回的恢复快照里，所以本函数只要二次返回点在
     /// 自己身上就必须拒绝：`__builtin_longjmp` 落回汇合点时，r8/r9 上的家没有任何地方
-    /// 把它恢复回来（方案 §4.1 的原文缺陷）。
+    /// 把它恢复回来。
     pub fn allows_caller_saved_home(&self) -> bool {
         !self.returns_twice
     }
 
-    /// **S4 区域家**的函数级硬互斥（方案 §3 S4：「`-g`、任意内联 asm、`volatile`
+    /// **区域家**的函数级硬互斥（「`-g`、任意内联 asm、`volatile`
     /// （含 pointee）、nested、`addr_escaped`、`-O0`」）。`-g` 与 `-O0` 不是函数体形状，
     /// 由调用方在传入前先判；变参也不是体形状但同属「本帧有指针看不见的读写」。
     ///
     /// `addr_escaped` 不在下面这一列：它不是函数级的开关而是**槽级**的（见
-    /// `escaped_names` 那条注释），把它当函数级会把 S4 在目标负载上直接关死。
+    /// `escaped_names` 那条注释），把它当函数级会把区域家在目标负载上直接关死。
     pub fn blocks_region_home(&self) -> bool {
         self.inline_asm
             || self.volatile_obj
@@ -172,20 +172,13 @@ pub fn volatile_global_names(prog: &crate::ast::Program) -> HashSet<String> {
 
 /// 本函数里「指向某个标签的非落空边」的完整账。
 ///
-/// 这个计数是 A2 两臂共同的先验真源：
-///   * `count(L) == 0` ⇒ L 的唯一前驱就是落空，事实照旧全留（A2 落空继承那一臂）；
-///   * `count(L) == 已经数到的前驱快照数` ⇒ L 的全部前驱边都已经发完了，取交（A2 多前驱取交那一臂）；
+/// 这个计数是两臂共同的先验真源：
+///   * `count(L) == 0` ⇒ L 的唯一前驱就是落空，事实照旧全留（落空继承那一臂）；
+///   * `count(L) == 已经数到的前驱快照数` ⇒ L 的全部前驱边都已经发完了，取交（多前驱取交那一臂）；
 ///   * 其余（前驱边还没发完，例如循环回跳）⇒ 整体清。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JumpEdges {
     pub counts: HashMap<String, u32>,
-}
-
-impl Default for JumpEdges {
-    fn default() -> Self {
-        Self {
-            counts: HashMap::new(),
-        }
-    }
 }
 
 impl JumpEdges {
@@ -198,7 +191,7 @@ impl JumpEdges {
     }
 }
 
-/// 见 [`JumpEdges`]。这一份是 A2 两臂共同的唯一真源（不得另写一份边集）。
+/// 见 [`JumpEdges`]。这一份是两臂共同的唯一真源（不得另写一份边集）。
 pub fn jump_edges(f: &FuncDecl) -> JumpEdges {
     let mut out = JumpEdges::default();
     if let Some(b) = &f.body {
@@ -397,10 +390,10 @@ fn stmt_jump_targets(s: &Stmt, out: &mut JumpEdges) {
 
 /// 本函数有没有**目标集不可知**的跳转（`goto *expr` / `asm goto`）。
 ///
-/// 有 ⇒ A2 在整个函数上不得放宽：间接跳转可以落到任何一个被取址的标签，而「哪些标签
+/// 有 ⇒ 标签汇合在整个函数上不得放宽：间接跳转可以落到任何一个被取址的标签，而「哪些标签
 /// 被取址」与「什么时候落进来」在单遍发射里都不可知。宁可不放宽，不可漏一个前驱。
 pub fn has_unnamed_jump(f: &FuncDecl) -> bool {
-    f.body.as_ref().is_some_and(|b| block_has_unnamed_jump(b))
+    f.body.as_ref().is_some_and(block_has_unnamed_jump)
 }
 
 fn block_has_unnamed_jump(b: &Block) -> bool {
@@ -520,7 +513,7 @@ pub fn has_vla_local(f: &FuncDecl) -> bool {
     {
         return true;
     }
-    f.body.as_ref().is_some_and(|b| block_has_vla(b))
+    f.body.as_ref().is_some_and(block_has_vla)
 }
 
 fn block_has_vla(b: &Block) -> bool {
@@ -560,7 +553,7 @@ fn item_has_vla(it: &BlockItem) -> bool {
     }
 }
 
-/// 体内有没有内联 asm。方案 §4.3 的原文缺陷是「今天只排除『出现在操作数里的名字』」
+/// 体内有没有内联 asm。旧判据是「只排除『出现在操作数里的名字』」
 /// （`regalloc.rs` 的 `asm_names`），而**任何**一处 asm 都可能碰帧内存；本函数回答的是
 /// 「这个函数整体要不要关掉事实」，所以只要出现就算命中，不看它碰了哪个名字。
 fn block_has_asm(b: &Block) -> bool {
@@ -751,7 +744,7 @@ mod tests {
         panic!("夹具里没有函数 {name}：{src}");
     }
 
-    /// `__builtin_setjmp` 必须被认成二次返回点（方案 §4.1 的那条缺口）。
+    /// `__builtin_setjmp` 必须被认成二次返回点（那条缺口）。
     #[test]
     fn builtin_setjmp_is_returns_twice() {
         assert!(RETURNS_TWICE_NAMES.contains(&"__builtin_setjmp"));
@@ -779,7 +772,7 @@ mod tests {
         let global = guard_of("int g; int *p(void) { return &g; }", "p");
         assert!(
             !global.addr_escaped,
-            "全局取址不该挡住本帧事实（否则 A1 在任何碰过全局的函数上都是空转）"
+            "全局取址不该挡住本帧事实（否则跨调用分流在任何碰过全局的函数上都是空转）"
         );
 
         // 深块里的局部取址必须抓到（口径与 addr_escaped_names 一致）。
@@ -788,7 +781,7 @@ mod tests {
         assert!(!deep.slots_may_survive_call(), "取过址的帧槽事实不得跨调用存活");
     }
 
-    /// asm 的口径是「出现即命中」，不看它碰了哪个名字（方案 §4.3）。
+    /// asm 的口径是「出现即命中」，不看它碰了哪个名字。
     #[test]
     fn any_inline_asm_blocks_the_facts() {
         let g = guard_of(
@@ -804,7 +797,7 @@ mod tests {
         assert!(bare.inline_asm, "asm 的口径不看它碰了哪个名字");
     }
 
-    /// 普通函数：四条都必须放行（否则 A1 在任何函数上都是空转）。
+    /// 普通函数：四条都必须放行（否则跨调用分流在任何函数上都是空转）。
     #[test]
     fn plain_function_allows_relaxation() {
         let g = guard_of("int p(int a) { int b = a + 1; return b * 2; }", "p");

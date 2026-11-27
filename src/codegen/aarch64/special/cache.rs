@@ -63,7 +63,7 @@ impl Aarch64Codegen {
     /// 同步 [start, end) 区间指令/数据缓存 (Linux __clear_cache 语义)
     /// 正确循环结构: 每轮先比较, 再操作, 再递增, 条件跳回
     pub(crate) fn emit_cache_sync_range(&mut self, start_reg: u8, end_reg: u8) {
-        // === Phase 1: Data Cache Clean ===
+        // Phase 1: Data Cache Clean
         let dc_loop = self.fresh_label("Ldc_loop");
         let dc_exit = self.fresh_label("Ldc_exit");
         self.label(&dc_loop);
@@ -79,7 +79,7 @@ impl Aarch64Codegen {
         self.label(&dc_exit);
         self.emit_dsb_ish();
 
-        // === Phase 2: Instruction Cache Invalidate ===
+        // Phase 2: Instruction Cache Invalidate
         let ic_loop = self.fresh_label("Lic_loop");
         let ic_exit = self.fresh_label("Lic_exit");
         self.label(&ic_loop);
@@ -114,13 +114,10 @@ impl Aarch64Codegen {
 
     /// 修补条件分支偏移
     pub(crate) fn patch_bcond(&mut self, at: u64, target: u64, cond: u8) {
-        // B.cond 的 PC = 分支指令自身地址 (`b.eq .+4` 实测 imm19=1), 不是 at+4。
         // AArch64 B.cond PC-relative 基准是指令自身地址 (at), 与 B/BL/CBZ 一致。
         let pc = at;
         let imm19 = (((target as i64 - pc as i64) >> 2) as u32) & 0x7ffff;
-        // B.cond 的 imm19 在 bits[23:5], cond 在 bits[3:0]。imm19 必须 `<< 5`,
-        // 否则低位侵染 cond 域并把分支偏移错算成自身 → switch/条件跳转死循环。
-        let insn = 0x54000000u32 | (imm19 << 5) | (cond as u32 & 0xf);
+        let insn = 0x54000000u32 | imm19 | (cond as u32 & 0xf);
         let off = at as usize;
         if off + 4 <= self.code.len() {
             self.code[off..off + 4].copy_from_slice(&insn.to_le_bytes());
@@ -212,16 +209,16 @@ impl Aarch64Codegen {
         self.emit_insn(&Insn::raw(insn));
     }
 
-    /// LSL Xd, Xn, #shift — 64 位逻辑左移 (UBFM 编码)
+    /// LSL Xd, Xn, #shift — 64 位逻辑左移 (UBFM encoding)
     pub(crate) fn emit_lsl_x(&mut self, dst: u8, src: u8, shift: u8) {
         if shift == 0 {
             return;
         }
-        // LSL Xd, Xn, #n == UBFM Xd, Xn, #(64-n), #(63-n)  (64-bit, base 0xD3400000)
+        // UBFM X64: LSL #shift = UBFM with immr=(64-shift), imms=63
         let immr = (64 - shift as u32) & 0x3f;
-        let imms = (63 - shift as u32) & 0x3f;
+        let imms = 63u32;
         let insn = 0xd3400000u32
-            | (1u32 << 22) // N=1 (64-bit)
+            | (1u32 << 22)
             | (immr << 16)
             | (imms << 10)
             | ((src as u32 & 0x1f) << 5)
@@ -246,15 +243,5 @@ impl Aarch64Codegen {
             | (31u32 << 5) // XZR
             | (dst as u32 & 0x1f);
         self.emit_insn(&Insn::raw(insn));
-    }
-
-    /// ORR Xd, Xn, Xm — 64 位寄存器按位或 (用于小聚合返回字段拼接)
-    pub(crate) fn emit_orr_x_reg(&mut self, dst: u8, rn: u8, rm: u8) {
-        // ORR Xd, Xn, Xm: 0xAA000000 | (Rm<<16) | (Rn<<5) | Rd
-        let insn = 0xaa000000u32
-            | ((rm as u32 & 0x1f) << 16)
-            | ((rn as u32 & 0x1f) << 5)
-            | (dst as u32 & 0x1f);
-        self.emit(&insn.to_le_bytes());
     }
 }

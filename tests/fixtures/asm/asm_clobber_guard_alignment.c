@@ -1,7 +1,7 @@
 /* 守护是「进 asm 前 push、出 asm 后 pop」，于是 %rsp 在 asm 体内被下推 8×N 字节。
  * 本后端有一条写死的不变式：**体内每个 call 点必须 rsp ≡ 0 (mod 16)** ——
  * `emit/stmt.rs` 里 pr44575 的教训就是「switch 的 case 体跨调用多压 8 字节」让 libc 的
- * `movaps` 当场对齐崩溃（那个缺陷的修法是改用帧槽，而不是补对齐）。P12 Phase 5.2a 的
+ * `movaps` 当场对齐崩溃（那个缺陷的修法是改用帧槽，而不是补对齐）。
  * clobber 守护也撞上同一件事：奇数个守护 push 必须配一次 `sub/add rsp, 8`，偶数个不配。
  *
  * 为什么这份夹具**不**与 gcc 对照 stdout：在 inline asm 里 `call` 一个函数是 GCC 文档明确

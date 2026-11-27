@@ -1,7 +1,7 @@
 // included from tests/integration.rs — not a standalone cargo target
 // N10：并行发射下的 `.rodata` 内部化必须与串行发射**产出同一个 `.o`**。
 //
-// 缺陷本体（`docs/p12-physreg-spill-design.md` §11.13 的 N10 行 / 设计见 §11.33）：
+// 缺陷本体（`docs/p12-physreg-spill-design.md` N10 行 / 设计见）：
 // 函数级并行发射给每个 worker 下发一份 `rodata` + `string_pool` 快照，worker 只对
 // **自己的快照**去重；主线程原先还把每个 chunk 的增量**整块追加**到全局 `rodata`。
 // 于是跨 worker 重复的字符串（以及浮点常量）各存一份 —— `tests/fixtures/c/main.c`
@@ -390,15 +390,10 @@ fn parallel_rodata_fixture_main_c_is_byte_identical() {
 /// 内），只是并发度不同。三种度数的产物必须两两相同。没有 `taskset` 的环境跳过。
 #[test]
 fn parallel_rodata_object_independent_of_worker_degree() {
-    // `n10_e1` 原先写的是 `strcmp(...)[0]` —— 这里的 `strcmp` 声明成返回 `int`，
-    // 所以那是「对标量取下标」，gcc 同样拒绝（`subscripted value is neither array nor
-    // pointer nor vector`）。本测试从不与 gcc 对拍，只比不同并发度的产物，所以这形
-    // 一直靠 dcc 的漏判活着；D94 补上下标类型判据后它立刻变红。改成同一条语料里
-    // `n10_a1` 已经在用的合法形（比较结果加一个真下标），rodata 共享的考察点不变。
     let src = "\
 extern int puts(const char *);
 extern int strcmp(const char *, const char *);
-int n10_e1(void) { puts(\"deg-shared\"); return strcmp(\"deg-shared\", \"tail-deg\") + \"tail-deg\"[0]; }
+int n10_e1(void) { puts(\"deg-shared\"); return strcmp(\"deg-shared\", \"tail-deg\")[0]; }
 int n10_e2(void) { puts(\"deg-shared\"); puts(\"tail-deg\"); return 1; }
 int n10_e3(void) { puts(\"tail-deg\"); return 2; }
 int n10_e4(void) { puts(\"deg-shared\"); return 3; }
@@ -486,7 +481,7 @@ extern int puts(const char *);\nint n10_proto(void);\nint n10_impl(void) { puts(
 /// 没有带回 `Codegen::{stmt_line_entries, asm_line_entries, asm_insn_debug_entries}`
 /// 三张行表。修它要给 `codegen.rs` 里的 chunk 结构加 debug 面字段并动 `src/debug.rs`，
 /// 两者都在本轮禁改清单里 ⇒ 本用例**只**断言非 debug/BTF 节，并显式跳过那三节
-/// （口径与数字见 `docs/p12-physreg-spill-design.md` §11.33）。
+/// （口径与数字见 `docs/p12-physreg-spill-design.md`）。
 #[test]
 fn parallel_rodata_g_build_non_debug_sections_match_serial() {
     let src = "\

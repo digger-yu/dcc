@@ -38,7 +38,7 @@ done
 rm -rf "$ROOTFS"
 mkdir -p "$ROOTFS"/{bin,dev,proc,sys,mnt}
 
-# --- 用户态测试程序（宿主 gcc，静态链接） --------------------------------
+# 用户态测试程序（宿主 gcc，静态链接）
 gcc -static -O2 -pthread -o "$ROOTFS/t" "$DCC_REPO/tests/runtime/init.c"
 gcc -static -O2 -o "$ROOTFS/t2" "$DCC_REPO/tests/runtime/t2.c"
 for f in t t2; do
@@ -46,14 +46,14 @@ for f in t t2; do
         || { echo "FAIL: $f 不是静态链接"; exit 1; }
 done
 
-# --- /init 脚本 + busybox + 模块 ------------------------------------------
+# /init 脚本 + busybox + 模块
 cp "$DCC_REPO/tests/runtime/init.sh" "$ROOTFS/init"
 chmod 755 "$ROOTFS/init"
 cp "$BUSYBOX" "$ROOTFS/bin/busybox"
 chmod 755 "$ROOTFS/bin/busybox"
 ln -sf busybox "$ROOTFS/bin/sh"
 # 全部 applet 的符号链接。缺了它们时 ash 的命令解析依赖 PATH 与环境
-# 的偶然组合：实测同一 busybox 在 chroot 下 mount/cat 可用、insmod 不可用，
+# 偶然组合：实测同一 busybox 在 chroot 下 mount/cat 可用、insmod 不可用，
 # 在 QEMU 里却反过来（mount/cat/wc/grep 报 not found，insmod/rmmod 可用）。
 # /init 依赖 mount 挂 proc/sys/devtmpfs，缺链接会让整条闭环假失败。
 mkdir -p "$ROOTFS"/{sbin,usr/bin,usr/sbin}
@@ -62,7 +62,7 @@ cp "$HELLO_KO" "$ROOTFS/hello.ko"
 cp "$CONFIGS_KO" "$ROOTFS/configs.ko"
 chmod 644 "$ROOTFS/hello.ko" "$ROOTFS/configs.ko"
 
-# --- 打包 ----------------------------------------------------------------
+# 打包
 cd "$ROOTFS"
 find . | cpio -H newc -o --quiet | gzip -9 > "$OUTPUT"
 

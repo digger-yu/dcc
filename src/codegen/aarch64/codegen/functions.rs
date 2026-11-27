@@ -7,33 +7,6 @@ use crate::codegen::aarch64::codegen::{
 };
 use crate::codegen::aarch64::insn::Insn;
 use crate::ir::Function;
-use std::collections::HashMap;
-
-/// frame 干跑测量前需要快照/回滚的全部可变状态。
-/// body 生成会 mutate 以下字段; 测量只保留 `stack_bytes` 峰值, 其余一律回滚,
-/// 以保证真实二遍产生与测量遍逐字节相同的偏移与 label。
-struct MeasureState {
-    code_len: usize,
-    rodata_len: usize,
-    locals: HashMap<String, i32>,
-    labels: HashMap<String, u64>,
-    label_serial: u32,
-    stack_bytes: i32,
-    pending_branches: usize,
-    pending_bcond: usize,
-    pending_bl_calls: usize,
-    pending_adr_exec: usize,
-    rodata_relocations: usize,
-    float_refs: usize,
-    line_entries: usize,
-    break_continue: usize,
-    raw_func_asm: usize,
-    mcount: usize,
-    va_gp_offs: i32,
-    va_flt_offs: i32,
-    saved_sret_ptr: Option<i32>,
-    emitted_return: bool,
-}
 
 impl Aarch64Codegen {
     pub(crate) fn gen_function(&mut self, func: &Function, ast: Option<&FuncDecl>) {
@@ -119,19 +92,6 @@ impl Aarch64Codegen {
         self.va_gp_offs = 0;
         self.va_flt_offs = 0;
         if is_variadic {
-            // 命名参数占用 x0../v0.., 变参起点需跳过它们:
-            //   gp_offset = 命名 GP 参数数 * 8, fp_offset = 命名 FP 参数数 * 8.
-            let (mut gp, mut flt) = (0i32, 0i32);
-            if let Some(f) = ast {
-                for p in &f.params {
-                    match &p.ty {
-                        Type::Float | Type::Double | Type::LongDouble => flt += 1,
-                        _ => gp += 1,
-                    }
-                }
-            }
-            self.va_gp_offs = gp;
-            self.va_flt_offs = flt;
             self.va_save_base_off = self.stack_bytes;
             self.stack_bytes += 128;
         } else {
@@ -150,34 +110,7 @@ impl Aarch64Codegen {
         } else {
             self.canary_slot_off = 0;
         }
-        // ---- frame 尺寸测量 (确定性 dry-run) --------------------------------
-        // prologue 一旦按 frame_bytes 固定 sp, 函数体生成期间通过 alloc_local
-        // 追加的临时槽 (<asgn> / <sw_val> / <sret> / <ret_tmp> / 嵌套块变量 ...)
-        // 会把 stack_bytes 顶到 frame 之外, 破坏调用者栈 (实测 aarch64 的
-        // if/loop/switch 分支跳飞 → qemu 100% CPU 挂死)。
-        // 代码生成完全确定 (alloc_local 单调增长, fresh_label 由 label_serial
-        // 驱动, 无任何 alloc 偏移依赖 frame_bytes), 故先按**真实顺序**干跑一遍
-        // body 量出 stack 峰值, 回滚全部副作用, 再用峰值算真实 frame_bytes,
-        // 然后正常发射 prologue + body (第二遍产生逐字节相同的偏移)。
-        let planned_stack = self.stack_bytes;
-        let mstate = self.measure_begin();
-        self.emitted_return = false;
-        if returns_large_agg {
-            let sret_off = self.alloc_local("<sret_ptr>", 8);
-            self.saved_sret_ptr = Some(sret_off);
-        }
-        {
-            let body = ast.and_then(|f| f.body.as_ref());
-            let items = body.map(|b| b.items.as_slice()).unwrap_or(&[]);
-            for (item, ir) in items.iter().zip(func.body.iter()) {
-                self.gen_block_item(item, ir);
-            }
-        }
-        let peak_stack = self.stack_bytes.max(planned_stack);
-        self.measure_end(mstate);
-        self.saved_sret_ptr = None;
-        // stack_bytes 已由 measure_end 复位到 planned, 真实 body 会重现相同偏移。
-        self.frame_bytes = (peak_stack + 15) & !15;
+        self.frame_bytes = (self.stack_bytes + 15) & !15;
         // 非叶子函数必须保存 lr(x30): `bl` 会覆写 x30, 否则本函数 `ret`
         // 返回到错误地址(实测 main->callee 嵌套调用死循环)。叶子函数不需帧存
         // lr, 保持帧尺寸不变(不扰动已有产物字节)。ftrace/__fentry__/mcount 与
@@ -299,16 +232,6 @@ impl Aarch64Codegen {
                                     };
                                     self.emit_store_sz(gp_reg_idx, 31, off as u32, size);
                                 },
-                                // by-value 聚合参数: caller 在 x{gp_reg_idx} 传入指向
-                                // 实参结构的指针, callee 需把 [ptr] 的 size 字节拷进
-                                // 本地槽 [sp, #off], 否则 body 读到未初始化栈。
-                                Type::Struct(..) | Type::Union(..) => {
-                                    let size = param.ty.size();
-                                    if size > 0 {
-                                        self.mov_x_reg_sp_off(12, off);
-                                        self.aggregate_store_loop(gp_reg_idx, 12, 0, size);
-                                    }
-                                },
                                 _ => {},
                             }
                             gp_reg_idx += 1;
@@ -375,56 +298,6 @@ impl Aarch64Codegen {
     pub(crate) fn emit_asm_line_naked(&mut self, line: &str, span: &crate::diagnostics::Span) {
         // 与内联 asm 走同一个单一真源入口: 文本与字节同次产出。
         self.encode_and_emit_asm(line, &span.file, span.line);
-    }
-
-    /// 快照干跑前的全部可变状态 (见 `MeasureState`)。
-    fn measure_begin(&mut self) -> MeasureState {
-        MeasureState {
-            code_len: self.code.len(),
-            rodata_len: self.rodata.len(),
-            locals: self.locals.clone(),
-            labels: self.labels.clone(),
-            label_serial: self.label_serial,
-            stack_bytes: self.stack_bytes,
-            pending_branches: self.pending_branches.len(),
-            pending_bcond: self.pending_bcond.len(),
-            pending_bl_calls: self.pending_bl_calls.len(),
-            pending_adr_exec: self.pending_adr_exec.len(),
-            rodata_relocations: self.rodata_relocations.len(),
-            float_refs: self.float_refs.len(),
-            line_entries: self.line_entries.len(),
-            break_continue: self.break_continue_stack.len(),
-            raw_func_asm: self.raw_func_asm_lines.len(),
-            mcount: self.mcount_loc_entries.len(),
-            va_gp_offs: self.va_gp_offs,
-            va_flt_offs: self.va_flt_offs,
-            saved_sret_ptr: self.saved_sret_ptr,
-            emitted_return: self.emitted_return,
-        }
-    }
-
-    /// 回滚干跑的全部副作用 (截断缓冲、恢复 map/计数器); stack_bytes 回到 planned。
-    fn measure_end(&mut self, s: MeasureState) {
-        self.code.truncate(s.code_len);
-        self.rodata.truncate(s.rodata_len);
-        self.locals = s.locals;
-        self.labels = s.labels;
-        self.label_serial = s.label_serial;
-        self.stack_bytes = s.stack_bytes;
-        self.pending_branches.truncate(s.pending_branches);
-        self.pending_bcond.truncate(s.pending_bcond);
-        self.pending_bl_calls.truncate(s.pending_bl_calls);
-        self.pending_adr_exec.truncate(s.pending_adr_exec);
-        self.rodata_relocations.truncate(s.rodata_relocations);
-        self.float_refs.truncate(s.float_refs);
-        self.line_entries.truncate(s.line_entries);
-        self.break_continue_stack.truncate(s.break_continue);
-        self.raw_func_asm_lines.truncate(s.raw_func_asm);
-        self.mcount_loc_entries.truncate(s.mcount);
-        self.va_gp_offs = s.va_gp_offs;
-        self.va_flt_offs = s.va_flt_offs;
-        self.saved_sret_ptr = s.saved_sret_ptr;
-        self.emitted_return = s.emitted_return;
     }
 
     pub(crate) fn plan_locals(&mut self, ast: Option<&FuncDecl>) {

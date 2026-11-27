@@ -1,5 +1,0 @@
-error[E0006]: expected expression, got KwInt
-  --> <file>:1:18
-   1 |int x = _Alignof int;
-     |                  ^^^
-  hint: expected a value, variable, or expression here

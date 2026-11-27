@@ -1,5 +1,4 @@
 #!/bin/bash
-# ===========================================================================
 # scripts/check_opt_equivalence.sh — 优化档位执行等价不变式检查
 #
 # 判据: 同一份源码用 dcc 自己编 -O0 / -O1 / -O2 / -O3, 四档的 **stdout 与退出码必须
@@ -15,7 +14,6 @@
 # 输出: 只报 OPT-DIFF / COMPILE-FAIL; COMPILE-FAIL 先作为存量债报告不置红
 # (根因是夹具自身的运行时依赖, 需逐个定性), OPT-DIFF 非空即 exit 1。
 # 用法: DCC=... DCC_REPO=... JOBS=2 bash scripts/check_opt_equivalence.sh
-# ===========================================================================
 set -o pipefail
 DCC=${DCC:-/root/dcc/target/release/dcc}
 REPO=${DCC_REPO:-/root/dcc}
@@ -26,7 +24,7 @@ mkdir -p "$OUT"
 
 # 抹掉 ASLR 决定的地址：夹具里打印指针值的输出每次运行都不同，直接比 stdout 会把
 # 「本来就不可比」报成 OPT-DIFF（同一手法已用在 gcc 差分 harness 上）。只抹带 0x 前缀
-# 的长十六进制串与裸的 8+ 位 hex，不抹普通数值，以免掩盖真的算错的值。
+# 长十六进制串与裸的 8+ 位 hex，不抹普通数值，以免掩盖真的算错的值。
 # `attr_target_clones_selected.c` 把「两个符号的相对地址差」打进 stdout（delta=/delta3=）。
 # 那是**布局量**：变体函数的代码大小随档位变（实测 `compute.sse4_2` 在 -O0 是 88B、
 # -O2 是 96B，故 delta 差 16），不是行为差异。「解析后落在哪个变体」的强判据由

@@ -1,4 +1,4 @@
-//! C++20 Modules (M18 占位 -> M26.4 真实化).
+//! C++20 Modules (占位 -> 真实化).
 //!
 //! ## 已支持的语法层
 //! - `module;` (global module fragment)
@@ -10,13 +10,13 @@
 //! - `export import name;` (re-export)
 //! - `module :private;` (private fragment, 终止导出收集)
 //!
-//! ## M26.4: BMIP 缓存 (BMF 文本接口)
+//! ## BMIP 缓存 (BMF 文本接口)
 //! - `--emit-module-file=foo.bmf`: 导出 TU 编译时写出模块接口 (DCC_BMF_V1)
 //! - `import foo;`: 在搜索目录解析 `foo.bmf`, 注入 extern 声明 + 类布局
 //! - `import :part;`: 解析 `<模块名>.<分区>.bmf` (`P`/`X` 记录), 分区导出并入
-//! - 找不到 BMF 时 -> **硬诊断 E0104** (M28.1: 旧的“当普通外部符号放行”与
-//!   “回退为 `#include <foo>`”行为已全部删除, 不留逃生门)
-//! - M26.5: 跨 TU ODR 检查 (本模块导出 vs 导入模块导出, 同名不同定义报错)
+//! - 找不到 BMF 时 -> **硬诊断 E0104** (旧的“当普通外部符号放行”与
+//!   “回退为 `#include <foo>`”行为已全部删除)
+//! - 跨 TU ODR 检查 (本模块导出 vs 导入模块导出, 同名不同定义报错)
 //!
 //! ## native 路径 (driver 默认 C++ 后端) 的接口管道
 //! driver 走 `cpp::native` (CppDecl -> HIR -> SSA -> ast::Program), 不经过
@@ -31,25 +31,25 @@
 //! 虚拟标记: 多态类的成员虚函数在 `E F` 的 signature 尾部追加 `@virtual`,
 //! 使导入端重建同样的 vptr/vtable 布局 (不新增行格式, 保持 round-trip).
 //!
-//! ## M28: 接口完整性 (前一轮移交的 6 项缺口闭环)
+//! ## 接口完整性 (前一轮移交的 6 项缺口闭环)
 //! - M28.1 `import m;` 找不到 BMF -> `error[E0104]: module 'm' not found`
 //!   ([`resolve_imports`]), 不再静默按外部符号放行; `import <hdr>;` /
 //!   `import "f";` 与「导入本 TU 自身模块名」不参与解析 (无诊断)
-//! - M28.2 `module :private;` 片段实体 -> 内部链接 (STB_LOCAL), 并且**绝不
+//! - `module :private;` 片段实体 -> 内部链接 (STB_LOCAL), 并且**绝不
 //!   进入 BMF 接口** (即使在 purview 里有向前声明): [`private_fragment_symbols`] +
 //!   [`private_fragment_entity_names`] + [`ModuleLinkagePlan::apply`]
-//! - M28.3 访问控制入 BMF: `E C` 记录 `@class`/`@struct`/`@union` 与每个字段的
+//! - 访问控制入 BMF: `E C` 记录 `@class`/`@struct`/`@union` 与每个字段的
 //!   `@public`/`@private`/`@protected`, `E F` 尾部记录成员函数访问级 ->
 //!   导入端跨 TU 访问 private 成员被 sema 拒绝
-//! - M28.4 模板体入 BMF: `E T` 尾部 `@body=` 携带模板原文 (单行转义),
+//! - 模板体入 BMF: `E T` 尾部 `@body=` 携带模板原文 (单行转义),
 //!   导入端解析后注入 `CppDecl::Template`, 交给 native 模板实例化管线
-//! - M28.5 继承布局入 BMF: `E C` 记录 `@base:<access>:<v>:<Name>`, 且收集时
+//! - 继承布局入 BMF: `E C` 记录 `@base:<access>:<v>:<Name>`, 且收集时
 //!   按基类虚函数表传播 `@virtual` (override 不写 virtual 也不丢虚槽);
 //!   导入 TU **不发射** `_ZTV`/`_ZTI`/`_ZTS` (重放出的空壳虚表会在链接期
 //!   与导出 TU 的 weak 定义随机二选一 -> 虚调用打空槽段错), 见 [`ModuleLinkagePlan::drop_data`];
 //!   同一理由导入 TU 也**不定义**导入多态类的隐式 ctor/dtor (那份副本不写
 //!   vptr), 调用解析到导出 TU 的真定义, 见 [`ModuleLinkagePlan::externalize`]
-//! - M28.6 模块导出/导入实体的**发射符号名**统一走 Itanium mangled linkage
+//! - 模块导出/导入实体的**发射符号名**统一走 Itanium mangled linkage
 //!   name ([`module_linkage_plan`]), 消除 `Widget::get` 与全局 `get` 之类重名;
 //!   ODR 键随之按 mangled 名比较 (`foo()` 与 `foo(int)` 不再是冲突)
 //!
@@ -60,12 +60,12 @@
 //!   自洽 (同名两边一致), 但与普通 TU 混用时不会得到 `_ZN5ShapeC1Ev`
 //! - **无模块作用域 mangling**: GCC 把模块名编进链接名 (`_ZW5moda3foov`),
 //!   dcc 用普通 Itanium 名 (`_Z3foov`). 两个模块导出“同 mangled 名 + 同签名”
-//!   的实体时编译期视为同一实体 (不报 ODR), 链接期会是 multiple definition
+//!   实体时编译期视为同一实体 (不报 ODR), 链接期会是 multiple definition
 //! - **函数体不入 BMF**: “同签名但定义体不同”的跨模块 ODR 违例无法静态检出
 //!   (由 `cpp_odr_identical_imports_ok` 显式锁定该行为); 可检出的是签名、
 //!   类布局与模板原文差异
 //! - 命名空间内的实体不导出 (native 后端无跨 TU 的 ns 成员符号约定)
-//! - M53: “接口里**裸** `export int f();` + 私有片段里定义”已修正: parser
+//! - “接口里**裸** `export int f();` + 私有片段里定义”已修正: parser
 //!   将单条声明的 `export decl` 编码为 `CppDecl::ExportBlock(vec![decl])`
 //!   (与 `export { decl }` 同形, [module.global.frag] 里两者语义等价),
 //!   故两种拼写的导出与链接级一致 (见单测
@@ -81,7 +81,7 @@ use crate::cpp::parser::{
     member_decl_access, Access, BaseSpec, ClassDecl, CppBody, CppDecl, CppParser,
 };
 
-/// M28.1: 一条源码里的 `import` 语句 (按文本形态分类, parser 的
+/// 一条源码里的 `import` 语句 (按文本形态分类, parser 的
 /// `CppDecl::Import{path}` 无法区分 `import m;` 与 `import <m>;`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportSite {
@@ -154,8 +154,8 @@ pub fn import_sites(src: &str) -> Vec<ImportSite> {
             }
             let start_line = line + src.get(i..j).unwrap_or("").matches('\n').count();
             let mut is_header = false;
-            let text: String;
-            if j < b.len() && (b[j] == b'<' || b[j] == b'\"') {
+
+            let text: String = if j < b.len() && (b[j] == b'<' || b[j] == b'\"') {
                 // header 单元: `import <a/b.h>;` / `import "x.h";`
                 is_header = true;
                 let close = if b[j] == b'<' { b'>' } else { b'\"' };
@@ -164,7 +164,7 @@ pub fn import_sites(src: &str) -> Vec<ImportSite> {
                 while j < b.len() && b[j] != close {
                     j += 1;
                 }
-                text = src.get(start..j).unwrap_or("").to_string();
+                src.get(start..j).unwrap_or("").to_string()
             } else {
                 // 模块名 (含 `:partition`) 或限定名 `a.b`
                 let start = j;
@@ -175,8 +175,8 @@ pub fn import_sites(src: &str) -> Vec<ImportSite> {
                     }
                     j += 1;
                 }
-                text = src.get(start..j).unwrap_or("").to_string();
-            }
+                src.get(start..j).unwrap_or("").to_string()
+            };
             if !text.is_empty() {
                 out.push(ImportSite {
                     name: text,
@@ -192,7 +192,7 @@ pub fn import_sites(src: &str) -> Vec<ImportSite> {
     out
 }
 
-/// M28.1: 一个解析失败的模块导入.
+/// 一个解析失败的模块导入.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingImport {
     /// 源码里的导入名 (`:part` 表示分区导入)
@@ -204,7 +204,7 @@ pub struct MissingImport {
     pub tried: Vec<std::path::PathBuf>,
 }
 
-/// M28.1: `import` 解析结果: 成功的 BMF + 失败的清单.
+/// `import` 解析结果: 成功的 BMF + 失败的清单.
 #[derive(Debug, Default, Clone)]
 pub struct ImportResolution {
     pub loaded: Vec<BmfModule>,
@@ -234,12 +234,12 @@ fn bmf_file_for(name: &str, module_name: &str, self_units: &[String]) -> Option<
     Some(format!("{}.bmf", name))
 }
 
-/// M28.1: 解析本 TU 的全部 `import` —— 这是取代“静默回退”的入口.
+/// 解析本 TU 的全部 `import` —— 这是取代“静默回退”的入口.
 ///
 /// `src` 为预处理后的源码文本 (用于区分 `import m;` / `import <m>;`);
 /// 传空串时退化为仅依 `CppDecl::Import` 记录判断 (旧行为).
 /// 找不到的模块记入 [`ImportResolution::missing`], 由调用方 (driver)
-/// 报 `error[E0104]` —— 不保留任何“忽略缺失”的逃生门.
+/// 报 `error[E0104]` —— 不保留任何“忽略缺失”的回退路径.
 pub fn resolve_imports(
     decls: &[CppDecl],
     search_dirs: &[std::path::PathBuf],
@@ -337,7 +337,7 @@ pub fn resolve_imports(
     out
 }
 
-/// M26.4 旧 API (薄封装): 只返回加载成功的模块, 缺失项静默忽略.
+/// 旧 API (薄封装): 只返回加载成功的模块, 缺失项静默忽略.
 ///
 /// driver 已改走 [`resolve_imports`] (缺失 -> E0104); 此入口仅留给单元测试
 /// 与可能的存量调用方, 语义与历史一致.
@@ -348,12 +348,12 @@ pub fn load_imported_modules(
     resolve_imports(decls, search_dirs, "").loaded
 }
 
-/// M26.4: 修饰标记后缀. 记录在 `E F` 的 signature 尾部, 使导入端
+/// 修饰标记后缀. 记录在 `E F` 的 signature 尾部, 使导入端
 /// 重建同样的虚槽 (vptr) / const 限定布局; 同时天然参与 ODR 签名比较
 /// (虚/非虚同名同参是真实的布局冲突).
 ///
-/// M28.3: 访问控制也用尾部标记 (`public` 为默认 -> 不写标记, 旧 BMF 文本
-/// 逐字不变). M28.4: `@body=` 后的模板原文不在标记表里逐个拆, 而是整段取走
+/// 访问控制也用尾部标记 (`public` 为默认 -> 不写标记, 旧 BMF 文本
+/// 逐字不变). `@body=` 后的模板原文不在标记表里逐个拆, 而是整段取走
 /// (原文含空格, 但已转义为单行).
 const VIRTUAL_MARK: &str = "@virtual";
 const CONST_MARK: &str = "@const";
@@ -401,7 +401,7 @@ fn word_access(w: &str) -> Access {
     }
 }
 
-/// M28.4: 模板原文 <-> 单行转义文本. 转义 `\` / 换行 / 制表 / `@`
+/// 模板原文 <-> 单行转义文本. 转义 `\` / 换行 / 制表 / `@`
 /// (`@` 转义保证 `@body=` 标记在原文里不会被二次误认).
 pub fn escape_body(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -440,7 +440,7 @@ pub fn unescape_body(text: &str) -> String {
     out
 }
 
-/// M28.4: `E T` 的 signature = 模板形参列表 [+ ` @body=<单行转义原文>`]
+/// `E T` 的 signature = 模板形参列表 [+ ` @body=<单行转义原文>`]
 pub fn make_template_signature(params: &str, body: Option<&str>) -> String {
     match body {
         Some(b) => format!("{} {}{}", params, BODY_MARK, escape_body(b)),
@@ -482,20 +482,9 @@ pub fn ty_to_c(ty: &MangleType) -> String {
         MangleType::Double => "double".to_string(),
         MangleType::LongDouble => "long double".to_string(),
         MangleType::Ellipsis => "...".to_string(),
-        MangleType::Pointer { to: inner, .. } => format!("{}*", ty_to_c(inner)),
-        MangleType::Reference { to: inner, .. } => format!("{}&", ty_to_c(inner)),
+        MangleType::Pointer(inner) => format!("{}*", ty_to_c(inner)),
+        MangleType::Reference(inner) => format!("{}&", ty_to_c(inner)),
         MangleType::Array(inner, n) => format!("{}[{}]", ty_to_c(inner), n),
-        // 边界尚未求值: `Dep` 是依赖边界 (形参名), `Deferred` 是 parser 折不动的显式
-        // 边界 ([dcl.array]/5) —— 两者都照抄**源码原文**, 由 C 宿主/后端自己求值。
-        // 原文取不到时退回结构化转写, 绝不输出空的 `[]` (那会让长度被初值悄悄推出)。
-        MangleType::ArrayDyn(inner, sz) => {
-            let text = sz.text();
-            if text.is_empty() {
-                format!("{}[/*unresolved bound*/]", ty_to_c(inner))
-            } else {
-                format!("{}[{}]", ty_to_c(inner), text)
-            }
-        },
         MangleType::Class(n) => {
             if n.starts_with("struct ") || n.starts_with("union ") || n.starts_with("enum ") {
                 n.clone()
@@ -518,10 +507,10 @@ pub fn c_to_ty(text: &str) -> Option<MangleType> {
         return None;
     }
     if let Some(inner) = t.strip_suffix('*') {
-        return Some(MangleType::ptr(Box::new(c_to_ty(inner)?)));
+        return Some(MangleType::Pointer(Box::new(c_to_ty(inner)?)));
     }
     if let Some(inner) = t.strip_suffix('&') {
-        return Some(MangleType::lref(Box::new(c_to_ty(inner)?)));
+        return Some(MangleType::Reference(Box::new(c_to_ty(inner)?)));
     }
     if let Some(open) = t.rfind('[') {
         if t.ends_with(']') {
@@ -619,7 +608,7 @@ pub fn make_fn_signature_ex(
     make_fn_signature_full(ret, mangled, params, is_virtual, is_const, None)
 }
 
-/// M28.3: 完整形式 —— 额外记录成员函数的访问级 (`None`/`Public` = 不写标记,
+/// 完整形式 —— 额外记录成员函数的访问级 (`None`/`Public` = 不写标记,
 /// 因此 public 成员的签名文本与旧 BMF 逐字一致)
 pub fn make_fn_signature_full(
     ret: &MangleType,
@@ -672,7 +661,7 @@ fn split_marks(text: &str) -> (String, bool, bool, Option<Access>) {
     (s, is_virtual, is_const, access)
 }
 
-/// M28.3/M28.6: 一条 `E F` 签名解出的全部信息
+/// 一条 `E F` 签名解出的全部信息
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FnSigInfo {
     pub ret: MangleType,
@@ -737,12 +726,12 @@ pub fn parse_fn_signature_ex(text: &str) -> Option<(MangleType, Vec<MangleType>,
     Some((i.ret, i.params, i.is_virtual, i.is_const))
 }
 
-/// M28.6: 取签名里的 mangled 符号名 (ODR 键 / linkage 改名表的单一来源)
+/// 取签名里的 mangled 符号名 (ODR 键 / linkage 改名表的单一来源)
 pub fn signature_mangled(text: &str) -> Option<String> {
     parse_fn_signature_full(text).and_then(|i| i.mangled)
 }
 
-/// M28.3: 一个导出字段 (名 + 类型 + 访问级)
+/// 一个导出字段 (名 + 类型 + 访问级)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BmfField {
     pub name: String,
@@ -750,7 +739,7 @@ pub struct BmfField {
     pub access: Access,
 }
 
-/// M28.3/M28.5: `E C` 布局记录解出的全部信息
+/// `E C` 布局记录解出的全部信息
 ///
 /// (`BaseSpec` 在 parser 侧没有 `PartialEq`, 故本结构不 derive 比较; 测试按字段断言)
 #[derive(Debug, Clone)]
@@ -793,7 +782,7 @@ pub fn encode_class_layout(
     parts.join(" ")
 }
 
-/// M28.5: `@base:<access>:<v|->:<Name>` -> BaseSpec
+/// `@base:<access>:<v|->:<Name>` -> BaseSpec
 fn parse_base_token(t: &str) -> Option<BaseSpec> {
     let rest = t.strip_prefix(BASE_PREFIX)?;
     let mut it = rest.splitn(3, ':');
@@ -825,7 +814,7 @@ fn parse_base_token(t: &str) -> Option<BaseSpec> {
     })
 }
 
-/// 解析 `E C` 布局文本 (M28.3/M28.5 全量形式; 旧文本按 struct/public 回退)
+/// 解析 `E C` 布局文本 (全量形式; 旧文本按 struct/public 回退)
 pub fn parse_layout_ex(layout: &str) -> BmfClassLayout {
     let mut toks = layout.split_whitespace().peekable();
     let mut is_struct = true;
@@ -854,7 +843,7 @@ pub fn parse_layout_ex(layout: &str) -> BmfClassLayout {
     // 默认访问级: **public**. `access_mark(Public) == None` —— 新收集器不给
     // public 成员写标记, 所以“无标记”就代表 public; 若退回语言默认
     // (`class` -> private) 会使导入端把 public 成员误判为私有.
-    // 旧 BMF (无任何标记) 因此也按全 public 回放 = M26 历史行为.
+    // 旧 BMF (无任何标记) 因此也按全 public 回放 = 历史行为.
     let default_access = Access::Public;
     let mut fields: Vec<BmfField> = Vec::new();
     let rest: String = toks.collect::<Vec<_>>().join(" ");
@@ -891,7 +880,7 @@ pub fn parse_layout_ex(layout: &str) -> BmfClassLayout {
 
 /// 解析 BMF 类布局文本 `int id; double x;` -> [(字段名, 类型)]
 ///
-/// 旧 API (M26): 不读访问级 / 基类标记; 新代码用 [`parse_layout_ex`].
+/// 旧 API : 不读访问级 / 基类标记; 新代码用 [`parse_layout_ex`].
 pub fn parse_layout(layout: &str) -> Vec<(String, MangleType)> {
     parse_layout_ex(layout)
         .fields
@@ -913,20 +902,20 @@ fn decl_body() -> CppBody {
 /// 收集约定 (与 legacy `Lower` 的模块收集模式一致):
 /// - `export module name;` / `export module name:part;` 进入收集模式;
 ///   `module name;` (实现单元) 不产出接口
-/// - `module :private;` 终止收集 (私有片段不导出, M28.2 另施加内部链接)
+/// - `module :private;` 终止收集 (私有片段不导出, 另施加内部链接)
 /// - `main` 永不导出
 /// - `export { ... }` 块内声明递归收集
 pub fn collect_interface(decls: &[CppDecl]) -> Option<BmfModule> {
     collect_interface_src(decls, None)
 }
 
-/// [`collect_interface`] 的 M28.4 形式: 传入预处理后的源码文本时,
+/// [`collect_interface`] 的 形式: 传入预处理后的源码文本时,
 /// 导出的模板会把原文随 `E T` 的 `@body=` 带走 (导入端可重建实例).
 pub fn collect_interface_src(decls: &[CppDecl], src: Option<&str>) -> Option<BmfModule> {
     let mut bmf = BmfModule::default();
     let mut collect = false;
     let mut seen_module = false;
-    // M28.5: 基类虚函数表 —— override 不写 `virtual` 也不能丢虚槽
+    // 基类虚函数表 —— override 不写 `virtual` 也不能丢虚槽
     let vidx = build_virtual_index(decls);
     for d in decls {
         match d {
@@ -976,7 +965,7 @@ pub fn collect_interface_src(decls: &[CppDecl], src: Option<&str>) -> Option<Bmf
     if !seen_module || bmf.name.is_empty() {
         return None;
     }
-    // M28.2: 私有片段实体**绝不属于模块接口**. 实体在片段内定义、却因向前声明
+    // 私有片段实体**绝不属于模块接口**. 实体在片段内定义、却因向前声明
     // 出现在 purview 时, 上面的收集会把它误记成 `E` 导出 -> 导入端会重放出
     // 一个引用, 而其定义已是 STB_LOCAL, 链接期必炸. 按源名统一剔除
     // (类成员按 `Class::m` 的主名匹配).
@@ -990,7 +979,7 @@ pub fn collect_interface_src(decls: &[CppDecl], src: Option<&str>) -> Option<Bmf
     Some(bmf)
 }
 
-/// M28.2: `module :private;` 之后声明的实体**源名** (供 BMF 剔除用).
+/// `module :private;` 之后声明的实体**源名** (供 BMF 剔除用).
 ///
 /// 与 [`private_fragment_symbols`] 的区别: 后者给 native 产物的约定符号名
 /// (ctor/dtor/成员函数变体名), 本函数给 BMF `E` 记录里的源级名字.
@@ -1073,7 +1062,7 @@ fn push_export(d: &CppDecl, out: &mut Vec<BmfExport>, src: Option<&str>, vidx: &
                 .map(|p| p.name.as_str())
                 .collect::<Vec<_>>()
                 .join(",");
-            // M28.4: 模板体序列化 (源文本级回放)
+            // 模板体序列化 (源文本级回放)
             let body = src.and_then(|s| find_template_src(s, &tn));
             out.push(BmfExport {
                 kind: BmfKind::Template,
@@ -1087,7 +1076,7 @@ fn push_export(d: &CppDecl, out: &mut Vec<BmfExport>, src: Option<&str>, vidx: &
     }
 }
 
-/// 一个类 -> `E C` 布局记录 (含 M28.3 访问级 / M28.5 基类) +
+/// 一个类 -> `E C` 布局记录 (含 访问级 / 基类) +
 /// 每个 ctor/dtor/成员函数一条 `E F Class::m`
 fn class_exports(c: &ClassDecl, vidx: &VirtualIndex) -> Vec<BmfExport> {
     let mut out = Vec::new();
@@ -1120,7 +1109,7 @@ fn class_exports(c: &ClassDecl, vidx: &VirtualIndex) -> Vec<BmfExport> {
             } => {
                 let class = qual(class);
                 let ptys: Vec<MangleType> = params.iter().map(|(_, t)| t.clone()).collect();
-                let this = MangleType::ptr(Box::new(MangleType::Class(class.clone())));
+                let this = MangleType::Pointer(Box::new(MangleType::Class(class.clone())));
                 let mut all = vec![("this".to_string(), this)];
                 all.extend(params.iter().cloned());
                 let alltys: Vec<MangleType> = all.iter().map(|(_, t)| t.clone()).collect();
@@ -1144,7 +1133,7 @@ fn class_exports(c: &ClassDecl, vidx: &VirtualIndex) -> Vec<BmfExport> {
                 class, is_virtual, ..
             } => {
                 let class = qual(class);
-                let this = MangleType::ptr(Box::new(MangleType::Class(class.clone())));
+                let this = MangleType::Pointer(Box::new(MangleType::Class(class.clone())));
                 let n = NestedName::from_dotted(vec![class.clone()]);
                 let mg = mangle_dtor(&n, 1);
                 members.push(BmfExport {
@@ -1174,12 +1163,12 @@ fn class_exports(c: &ClassDecl, vidx: &VirtualIndex) -> Vec<BmfExport> {
                 let ptys: Vec<MangleType> = params.iter().map(|(_, t)| t.clone()).collect();
                 // 成员函数签名首参为 this 指针 (与 legacy Lower 一致); 导入端
                 // 重建声明时剔除, 由后端隐式补齐
-                let this = MangleType::ptr(Box::new(MangleType::Class(class.clone())));
+                let this = MangleType::Pointer(Box::new(MangleType::Class(class.clone())));
                 let mut all: Vec<MangleType> = vec![this];
                 all.extend(ptys.iter().cloned());
                 let n = NestedName::from_dotted(vec![class.clone(), name.clone()]);
                 let mg = mangle_member_function(&n, &ptys, ret);
-                // M28.5: `int area();` 在 `Shape` 已有 `virtual int area()` 时
+                // `int area();` 在 `Shape` 已有 `virtual int area()` 时
                 // 仍是虚函数 (override 隐式继承 virtual), 必须记 @virtual,
                 // 否则导入端重建的 vtable 与导出端槽位数不一致.
                 let virt = *is_virtual || vidx.is_virtual(&class, &vfunc_key(name, &ptys));
@@ -1211,7 +1200,7 @@ fn class_exports(c: &ClassDecl, vidx: &VirtualIndex) -> Vec<BmfExport> {
     out
 }
 
-/// M28.5: 虚函数键 (方法名 + 形参类型文本; 不含返回类型, 与重写规则一致)
+/// 虚函数键 (方法名 + 形参类型文本; 不含返回类型, 与重写规则一致)
 fn vfunc_key(name: &str, params: &[MangleType]) -> String {
     let a: Vec<String> = params.iter().map(ty_to_c).collect();
     format!("{}({})", name, a.join(","))
@@ -1232,7 +1221,7 @@ fn gather_classes<'a>(decls: &'a [CppDecl], out: &mut Vec<&'a ClassDecl>) {
     }
 }
 
-/// M28.5: TU 内「类 -> 虚函数键集合」索引 (沿基类传递闭包).
+/// TU 内「类 -> 虚函数键集合」索引 (沿基类传递闭包).
 #[derive(Debug, Default)]
 struct VirtualIndex {
     map: std::collections::HashMap<String, std::collections::HashSet<String>>,
@@ -1301,7 +1290,7 @@ fn build_virtual_index(decls: &[CppDecl]) -> VirtualIndex {
     idx
 }
 
-/// M28.4: 在源码文本里定位名为 `name` 的模板声明原文.
+/// 在源码文本里定位名为 `name` 的模板声明原文.
 ///
 /// `CppDecl::Template` 不携带 span/偏移 (parser 域, 本轮不改), 所以下标靠文本
 /// 扫描: `template` 关键字 -> 尖括号配对的形参表 -> 大括号配对 (或 `;`) 的体.
@@ -1404,10 +1393,10 @@ fn template_decl_len(s: &str) -> Option<usize> {
 /// 把 BMF 接口还原为可 splice 进用户 AST 的 C++ 顶层声明.
 ///
 /// 全部为纯声明 (`is_decl`): 导入 TU 只引用符号, 定义留在导出 TU 的 .o.
-/// M28.3: 类的 `class`/`struct`/`union` 属性、字段与成员访问级、M28.5: 基类
+/// 类的 `class`/`struct`/`union` 属性、字段与成员访问级、基类
 /// 列表均从 `E C` 布局标记还原 (旧 BMF 无标记 -> 按 struct/全 public 回退,
 /// 即历史行为); ctor / dtor / 成员函数挂回所属类, `virtual` 与访问级由
-/// `E F` 签名尾部标记还原. M28.4: `E T` 带 `@body=` 时重建模板声明,
+/// `E F` 签名尾部标记还原. `E T` 带 `@body=` 时重建模板声明,
 /// 交给 native 模板实例化管线.
 pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
     /// 一个类的回放累加器
@@ -1460,8 +1449,6 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                         is_const: false,
                         is_static: false,
                         init: None,
-                        bit_width: None,
-                        align: Vec::new(),
                     });
                 }
             },
@@ -1480,7 +1467,7 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                     let mut tys = info.params.clone();
                     // 签名首参是 this 指针, 成员声明里由后端隐式补齐
                     if matches!(&tys.first(),
-                        Some(MangleType::Pointer { to: inner, .. })
+                        Some(MangleType::Pointer(inner))
                         if matches!(inner.as_ref(), MangleType::Class(c) if *c == class))
                     {
                         tys.remove(0);
@@ -1496,23 +1483,11 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                             CppDecl::Ctor {
                                 class: class.to_string(),
                                 params,
-                                // BMF 表项不带默认实参 (与形参表同样只有类型)。
-                                param_defaults: Vec::new(),
                                 inits: Vec::new(),
                                 body: decl_body(),
                                 is_virtual: false,
                                 is_explicit: false,
                                 is_noexcept: false,
-                                // D-LINKAGE: BMF 表项 (`.dccbm` 文本) 不携带存储期/
-                                // 链接性说明符, 这里按「外部链接的纯声明」重建;
-                                // 定义在实现单元里。缺这一位的后果是 imported inline
-                                // 函数被当强符号 —— 与 modules 一起登记, 不在本路径处理。
-                                is_inline: false,
-                                // D438: BMF 表项不携带「成员模板特化」这一身份位。
-                                is_ctor_template: false,
-                                // D579: 同 D302 的析构那一条 —— 按声明重建的接口实体不是
-                                // `= default`。
-                                is_defaulted: false,
                             },
                         ),
                         "dtor" => (
@@ -1522,12 +1497,6 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                                 body: decl_body(),
                                 is_virtual: info.is_virtual,
                                 is_noexcept: false,
-                                is_inline: false,
-                                // D302: 这里是按声明重建的接口实体, 不是 `= default`。
-                                is_defaulted: false,
-                                // D578 [class.virtual]/10: `= 0` 这一位。
-
-                                is_pure_virtual: false,
                             },
                         ),
                         _ => (
@@ -1537,7 +1506,6 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                                 ret: info.ret.clone(),
                                 name: meth.to_string(),
                                 params,
-                                param_defaults: Vec::new(),
                                 body: decl_body(),
                                 is_virtual: info.is_virtual,
                                 is_override: false,
@@ -1547,10 +1515,6 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                                 is_volatile: false,
                                 is_friend: false,
                                 is_static: false,
-                                is_inline: false,
-                                // D578 [class.virtual]/10: `= 0` 这一位。
-
-                                is_pure_virtual: false,
                             },
                         ),
                     };
@@ -1573,17 +1537,9 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                         ret: info.ret,
                         name: e.name.clone(),
                         params,
-                        param_defaults: Vec::new(),
                         body: decl_body(),
                         is_noexcept: false,
                         trailing_ret_type: None,
-                        // 同上面成员函数臂: BMF 不记录链接性说明符。
-                        is_static: false,
-                        is_inline: false,
-                        is_const: false,
-                        is_volatile: false,
-                        alias_name: None,
-                        is_weak: false,
                     });
                 }
             },
@@ -1599,14 +1555,11 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                         is_static: false,
                         is_volatile: false,
                         is_const: false,
-                        is_extern: false,
-                        alias_name: None,
-                        is_weak: false,
                     });
                 }
             },
             BmfKind::Template => {
-                // M28.4: 模板体源文本回放 —— 交回 parser, 实例化管线无需修改
+                // 模板体源文本回放 —— 交回 parser, 实例化管线无需修改
                 let Some(body) = split_template_signature(&e.signature).1 else {
                     continue;
                 };
@@ -1634,7 +1587,6 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
         });
         out.push(CppDecl::Class(ClassDecl {
             name: name.clone(),
-            align: Vec::new(),
             is_struct: r.is_struct,
             is_union: r.is_union,
             bases: r.bases,
@@ -1648,7 +1600,7 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
 
 /// `export` 声明是否属于模块**序言** (只能出现在 import 之后的那一段).
 ///
-/// M53: 只把「无定义」的 export 当序言。`export int f() { ... }` / `export { ... }`
+/// 只把「无定义」的 export 当序言。`export int f() { ... }` / `export { ... }`
 /// 里带函数体或类体的声明是普通用户声明, 导入声明必须注入在它**之前** ——
 /// 否则函数体里的被调名字先于原型进入 sema, 报 `undeclared identifier`
 /// (实测: `export module m; import :part; export int get(){ return pfn(); }`)。
@@ -1690,11 +1642,11 @@ pub fn merge_imported_decls(user: &[CppDecl], imported: &[BmfModule]) -> Vec<Cpp
     out
 }
 
-// ===== M28.2 / M28.6: 发射符号名 (linkage) 与内部链接计划 =====
+// 发射符号名 (linkage) 与内部链接计划
 
 /// 本 TU 是否是模块 TU (含 `export module` / `module` / `import` / 私有片段).
 ///
-/// M28.6 的改名仅对模块 TU 生效: 普通 C++ 源文件的符号约定保持不变,
+/// 的改名仅对模块 TU 生效: 普通 C++ 源文件的符号约定保持不变,
 /// 避免无必要的全局回归面.
 pub fn is_module_tu(decls: &[CppDecl]) -> bool {
     decls.iter().any(|d| {
@@ -1702,7 +1654,7 @@ pub fn is_module_tu(decls: &[CppDecl]) -> bool {
     })
 }
 
-/// 一个类在 native 产物里的全部「后端约定符号名」(M28.2/M28.6 共用).
+/// 一个类在 native 产物里的全部「后端约定符号名」(共用).
 fn class_symbol_names(c: &ClassDecl, out: &mut Vec<String>) {
     use crate::cpp::hir::{CtorVariant, DtorVariant};
     use crate::cpp::lower_ir::{ctor_variant_name, dtor_variant_name, member_func_symbol};
@@ -1763,7 +1715,7 @@ fn entity_source_name(d: &CppDecl) -> Option<String> {
 /// 接景区 (第一个 `module :private;` 之前) 被 **`export`** 标记的实体源名.
 ///
 /// 标准里私有片段不能“反导出”: `export int use();` 已在接口里导出实体,
-/// 把定义放进 `module :private;` 仍不改它的链接级与可见性 (M53: 单条声明的
+/// 把定义放进 `module :private;` 仍不改它的链接级与可见性 (单条声明的
 /// `export` 在 parser 里就编码成 `ExportBlock([decl])`, 与 `export { decl }` 同形).
 /// 而只写裸声明 (`int hidden_helper();`, 无 `export`) 的实体不记导出标记,
 /// 依旧归私有.
@@ -1807,7 +1759,7 @@ fn exported_interface_names(decls: &[CppDecl]) -> std::collections::HashSet<Stri
     out
 }
 
-/// `module :private;` 之后、且**未**在接景区被 `export` 的声明 (M28.2 的真私有实体).
+/// `module :private;` 之后、且**未**在接景区被 `export` 的声明 (的真私有实体).
 fn private_region_decls(decls: &[CppDecl]) -> Vec<&CppDecl> {
     let exported = exported_interface_names(decls);
     let mut priv_region = false;
@@ -1829,7 +1781,7 @@ fn private_region_decls(decls: &[CppDecl]) -> Vec<&CppDecl> {
     out
 }
 
-/// M28.2: `module :private;` 之后声明的实体在 native 产物里的约定符号名集合.
+/// `module :private;` 之后声明的实体在 native 产物里的约定符号名集合.
 ///
 /// 这些实体不进 BMF 接口, 对任何 TU 都不该是全局符号; 收集其自由函数 /
 /// 全局变量 / 类成员 (ctor/dtor/成员函数按 `lower_ir` 的约定名), 交由
@@ -1864,7 +1816,7 @@ pub fn private_fragment_symbols(decls: &[CppDecl]) -> std::collections::HashSet<
     out
 }
 
-/// M28.5/M28.6: 把 ctor/dtor mangled 名的 ABI 变体数字换成 `digit`.
+/// 把 ctor/dtor mangled 名的 ABI 变体数字换成 `digit`.
 ///
 /// `_ZN6WidgetC1Ei` -> C2/C3 (基对象 / 分配版 ctor), `_ZN6WidgetD1Ev` -> D2/D0.
 /// 逐层走 nested-name (含 `I...E` 模板参数) 后才取变体数字, 避免名字
@@ -1909,7 +1861,7 @@ fn rekind_ctor_dtor(mangled: &str, digit: char) -> Option<String> {
     None
 }
 
-/// M28.6: native 产物 (`ast::Program`) 的符号链接计划.
+/// native 产物 (`ast::Program`) 的符号链接计划.
 #[derive(Debug, Default, Clone)]
 pub struct ModuleLinkagePlan {
     /// 后端约定名 -> mangled 发射名
@@ -1918,7 +1870,7 @@ pub struct ModuleLinkagePlan {
     pub internal: std::collections::HashSet<String>,
     /// 本 TU 不得发射的数据符号 (导入类的 `_ZTV`/`_ZTI`/`_ZTS`)
     pub drop_data: std::collections::HashSet<String>,
-    /// M28.5 补: 本 TU 不得**定义**的函数约定名 (导入多态类的 ctor/dtor 变体).
+    /// 补: 本 TU 不得**定义**的函数约定名 (导入多态类的 ctor/dtor 变体).
     ///
     /// 导入端重放的是纯声明, native 管线会为它再合成一份隐式 ctor/dtor, 但那份
     /// 副本**不写 vptr** (虚表已按 Itanium 规矩从本 TU 剔除, 见 [`Self::drop_data`]),
@@ -1929,7 +1881,7 @@ pub struct ModuleLinkagePlan {
     pub externalize: std::collections::HashSet<String>,
 }
 
-/// M28.5 补: 模块图 (own + 全部 imported) 里**多态** (自有或继承虚函数) 的类名.
+/// 补: 模块图 (own + 全部 imported) 里**多态** (自有或继承虚函数) 的类名.
 ///
 /// 必须跨模块汇总: `shape` 导出多态基类 `Shape`, `shape2` 导出 `Rect : public Shape`
 /// 且只重写声明 (`int area();`, 未写 `virtual`) —— 只看 `shape2` 自己的导出无法
@@ -1982,7 +1934,7 @@ fn polymorphic_classes(mods: &[&BmfModule]) -> std::collections::HashSet<String>
     poly
 }
 
-/// M28.5 补: 导入的多态类在导入 TU 里不得定义的 ctor/dtor 约定名.
+/// 补: 导入的多态类在导入 TU 里不得定义的 ctor/dtor 约定名.
 ///
 /// 只覆盖 `complete` / `base` 两个变体 —— `allocating`(C3) / `deleting`(D0)
 /// 带 `operator new`/`delete` 配合, 由**使用侧**自行发射 (导出 TU 不
@@ -2014,7 +1966,7 @@ fn imported_ctor_dtor_symbols(
     out
 }
 
-/// M28.5: 导入类的 RTTI/虚表符号 —— 发射侧必须交给导出 TU.
+/// 导入类的 RTTI/虚表符号 —— 发射侧必须交给导出 TU.
 ///
 /// 导入端重放的类是**纯声明** (无函数体), native 后端会为它再发一份
 /// `_ZTV<C>`/`_ZTI<C>`/`_ZTS<C>` weak 对象, 而那份虚表的功能槽全为 0;
@@ -2056,7 +2008,7 @@ impl ModuleLinkagePlan {
     /// `&sym`) 在这一层都是同一个名字, 一次统一改名不会留下“一半旧名”的
     /// 引用; 而符号名的唯一真源 `lower_ir::symbol_link_name` 属于在途修改区,
     /// 不适合由模块侧擅改.
-    /// Stage 10.1: 给定一个后端约定名 (`Rect_ctor_complete_ii` /
+    /// 给定一个后端约定名 (`Rect_ctor_complete_ii` /
     /// `poly` / `_ZN4Rect1Ei` 等), 返回对应的 mangled 发射名 (若在
     /// 本 TU 的改名表里); 非模块 TU 或本符号不在改名表时返回 `None`。
     ///
@@ -2080,7 +2032,7 @@ impl ModuleLinkagePlan {
         if self.is_empty() {
             return;
         }
-        // M28.5 补: 导入多态类的 ctor/dtor 不在本 TU 定义 (改名前按约定名删,
+        // 补: 导入多态类的 ctor/dtor 不在本 TU 定义 (改名前按约定名删,
         // 那些名字尚未进入 rename 表)
         if !self.externalize.is_empty() {
             let ext = &self.externalize;
@@ -2136,7 +2088,7 @@ impl ModuleLinkagePlan {
                 _ => {},
             }
         }
-        // M28.5: 导入类的虚表/typeinfo 由导出 TU 发射, 本 TU 删掉重放的空壳
+        // 导入类的虚表/typeinfo 由导出 TU 发射, 本 TU 删掉重放的空壳
         if !self.drop_data.is_empty() {
             let drop = &self.drop_data;
             prog.decls.retain(|d| match d {
@@ -2473,7 +2425,7 @@ fn add_export_renames(map: &mut std::collections::HashMap<String, String>, e: &B
     }
 }
 
-/// M28.6: 推导本 TU 的链接名计划.
+/// 推导本 TU 的链接名计划.
 ///
 /// - 改名表来源: 本 TU 导出 (`own_interface`) + 全部导入模块的 `E F` / `E V`
 ///   记录里的 mangled 名 (后端约定名 -> mangled 发射名)
@@ -2505,13 +2457,13 @@ pub fn module_linkage_plan(
         }
     }
     plan.internal = private_fragment_symbols(user_decls);
-    // M28.5: 导入 (非本地定义) 的类不得在本 TU 发射虚表/typeinfo
+    // 导入 (非本地定义) 的类不得在本 TU 发射虚表/typeinfo
     let local_classes = local_class_names(user_decls);
     for m in imported {
         plan.drop_data
             .extend(imported_rtti_symbols(m, &local_classes));
     }
-    // M28.5 补: 多态性先按整张模块图 (own + imported) 不动点传接, 再把导入
+    // 补: 多态性先按整张模块图 (own + imported) 不动点传接, 再把导入
     // 多态类的 ctor/dtor 外部化 (否则得到一份不写 vptr 的 weak 副本,
     // 链接顺序敏感地盖掉导出 TU 的真定义 -> 虚调用段错)
     let poly = polymorphic_classes(&mods);
@@ -2520,7 +2472,7 @@ pub fn module_linkage_plan(
     plan
 }
 
-/// M26.5: ODR 一致性检查. 把本 TU 的导出与全部导入模块的导出注册进
+/// ODR 一致性检查. 把本 TU 的导出与全部导入模块的导出注册进
 /// [`OdrChecker`], 返回违规描述文本 (None = 无违规).
 ///
 /// 判定: 同名实体的签名 (函数/变量) 或类布局文本必须一致; 一致则视为
@@ -2538,7 +2490,7 @@ pub fn odr_conflicts(own: Option<&BmfModule>, imported: &[BmfModule]) -> Option<
     checker.check_and_format()
 }
 
-/// 模块声明缓存 (M19+ 真实化时填充)
+/// 模块声明缓存 (真实化时填充)
 #[derive(Debug, Clone, Default)]
 pub struct ModuleInfo {
     pub name: String,
@@ -2548,7 +2500,7 @@ pub struct ModuleInfo {
 }
 
 impl ModuleInfo {
-    /// 导出为 BMF 模块 (M26: 序列化接口文本)
+    /// 导出为 BMF 模块 (序列化接口文本)
     pub fn to_bmf(&self) -> BmfModule {
         BmfModule {
             name: self.name.clone(),
@@ -2567,7 +2519,7 @@ impl ModuleInfo {
         }
     }
 
-    /// 从 BMF 模块还原 (M26)
+    /// 从 BMF 模块还原
     pub fn from_bmf(b: &BmfModule) -> Self {
         ModuleInfo {
             name: b.name.clone(),
@@ -2578,17 +2530,17 @@ impl ModuleInfo {
     }
 }
 
-/// 已知模块名表 (进程内). M18: 仅注释, 不影响行为.
+/// 已知模块名表 (进程内). 仅注释, 不影响行为.
 pub fn known_module(_name: &str) -> Option<ModuleInfo> {
     None
 }
 
-/// 占位: 检查 `import X;` 是否应该展开为 #include. M18: 始终 true.
+/// 占位: 检查 `import X;` 是否应该展开为 #include. 始终 true.
 pub fn should_expand_to_include(_name: &str) -> bool {
     true
 }
 
-/// M26: ODR (One Definition Rule) 检查器
+/// ODR (One Definition Rule) 检查器
 /// 收集多个模块的导出实体, 检测重复定义冲突
 #[derive(Debug, Default)]
 pub struct OdrChecker {
@@ -2603,7 +2555,7 @@ impl OdrChecker {
 
     /// 注册一个模块的导出实体
     ///
-    /// M28.6: 比较键改为实体的**链接身份** (函数/变量 = mangled 名, 类 = 类型名,
+    /// 比较键改为实体的**链接身份** (函数/变量 = mangled 名, 类 = 类型名,
     /// 模板 = 模板名), 所以 `foo()` 与 `foo(int)` 不再撞键 —— 它们是两个不同的
     /// 合法实体. 同键但签名/布局文本不同 = 真实的 ODR 违例.
     pub fn register_module(&mut self, module_name: &str, exports: &[BmfExport]) {
@@ -2650,7 +2602,7 @@ impl OdrChecker {
     }
 }
 
-/// M28.6: ODR 比较键 -> (键, 用于一致性比较的定义文本).
+/// ODR 比较键 -> (键, 用于一致性比较的定义文本).
 ///
 /// - 函数: mangled 名 (已含重载参数); 无 mangled 字段时回退到 `Class::meth`/源名
 /// - 变量: mangled 变量名
@@ -2747,7 +2699,7 @@ mod tests {
         checker.register_module("B", &exports_b);
         let violations = checker.check();
         assert_eq!(violations.len(), 1);
-        // M28.6: 比较键 = 种类前缀 + 链接身份 (无 mangled 名时回退到源名)
+        // 比较键 = 种类前缀 + 链接身份 (无 mangled 名时回退到源名)
         assert_eq!(violations[0].0, "F foo");
         let msg = checker.check_and_format().unwrap();
         assert!(msg.contains("ODR violations"));
@@ -2758,8 +2710,8 @@ mod tests {
 
     #[test]
     fn odr_key_uses_mangled_link_identity() {
-        // M28.6: 函数按 mangled 名撞键 —— `foo()` 与 `foo(int)` 是两个不同
-        // 的合法实体 (重载), 不再互相判为 ODR 冲突
+        // 函数按 mangled 名撞键 —— `foo()` 与 `foo(int)` 是两个不同
+        // 合法实体 (重载), 不再互相判为 ODR 冲突
         let f0 = BmfExport {
             kind: BmfKind::Function,
             name: "foo".to_string(),
@@ -2812,7 +2764,7 @@ mod tests {
         assert_eq!(odr_key(&t).0, "T Box");
     }
 
-    // ===== M26.4/M26.5: native 路径接口管道单元测试 =====
+    // native 路径接口管道单元测试
 
     #[test]
     fn collect_interface_exports_functions_classes_and_members() {
@@ -2823,12 +2775,12 @@ mod tests {
         // 自由函数 / 类布局 / ctor + 成员函数均入接口
         assert!(text.contains("E F answer int "), "{}", text);
         assert!(text.contains("E F twice int "), "{}", text);
-        // M28.3/M28.5: `E C` 布局首 token 是 class/struct/union 标记;
+        // `E C` 布局首 token 是 class/struct/union 标记;
         // public 成员不写访问标记 (故旧文本仍可读)
         assert!(text.contains("E C Widget @class int id;"), "{}", text);
         assert!(text.contains("E F Widget::ctor "), "{}", text);
         assert!(text.contains("E F Widget::get "), "{}", text);
-        // M28.6: 发射名走 mangled (`E F` 签名里带 `_Z...`)
+        // 发射名走 mangled (`E F` 签名里带 `_Z...`)
         assert!(text.contains("_ZN6Widget3getEv"), "{}", text);
         // 私有片段不导出
         assert!(!text.contains("hidden_helper"), "{}", text);
@@ -2839,7 +2791,7 @@ mod tests {
 
     #[test]
     fn private_fragment_entity_with_purview_declaration_stays_out_of_interface() {
-        // M28.2: 私有片段实体即使在 purview 里有向前声明 (C++ 里要跨片段使用
+        // 私有片段实体即使在 purview 里有向前声明 (C++ 里要跨片段使用
         // 就必须先声明), 也不得进入 BMF 接口: 否则导入端会重放出一个指向
         // STB_LOCAL 定义的 extern, 链接期报 undefined reference.
         let src = "export module pfmod;\nint hidden_helper();\n\
@@ -2858,7 +2810,7 @@ mod tests {
 
     #[test]
     fn export_block_declaration_defined_in_private_fragment_stays_exported() {
-        // M28.2: 标准里私有片段不能“反导出”. 用 `export { ... }` 块拼写时
+        // 标准里私有片段不能“反导出”. 用 `export { ... }` 块拼写时
         // 导出标记可被识别 -> 实体仍在接口里, 不得降为内部链接;
         // 否则导入端会重放出一个指向 STB_LOCAL 定义的引用.
         let src = "export module pfblock;\nexport {\nint use();\n}\n\
@@ -2878,7 +2830,7 @@ mod tests {
 
     #[test]
     fn export_single_declaration_defined_in_private_fragment_stays_exported() {
-        // M53 任务 6: 上面那个测试的**裸声明**拼写镜像. [module.global.frag]
+        // 任务 6: 上面那个测试的**裸声明**拼写镜像. [module.global.frag]
         // 里 `export decl` 与 `export { decl }` 等价, 两者必须得到同样的接口
         // 记录与链接级. 旧行为: parser 透传丢弃 `export` 关键字 ->
         // `exported_interface_names` 看不见它 -> 实体被误当真私有降为
@@ -2904,7 +2856,7 @@ mod tests {
 
     #[test]
     fn mangled_name_of_reverse_lookup_matches_module_export_renames() {
-        // Stage 10.1: 反向查询必须与 `add_export_renames` 正向产出**完全一致**,
+        // 反向查询必须与 `add_export_renames` 正向产出**完全一致**,
         // 跨 TU 链接 (导出端按 mangled, 消费端按约定名) 才能落地. 三类典型
         // 实体的反查都要命中, 缺失条目要返回 None 而不是空串 (防止误判).
         let mod_src = "export module m;\n\
@@ -2921,7 +2873,7 @@ mod tests {
         // 自由函数: 后端约定名 `poly` -> mangled `_Z4polyv`
         let poly_mangled = plan
             .mangled_name_of("poly")
-            .expect("poly 反查应命中 (Stage 10.1 验收条款)");
+            .expect("poly 反查应命中 (验收条款)");
         assert_eq!(poly_mangled, "_Z4polyv");
 
         // 构造函数: `Rect_ctor_complete_ii` -> `_ZN4RectC1Ei`
@@ -2961,7 +2913,7 @@ mod tests {
 
     #[test]
     fn imported_polymorphic_class_ctor_dtor_is_externalized() {
-        // M28.5 补: 导入 TU 不得定义导入**多态**类的隐式 ctor/dtor (重放副本不写
+        // 补: 导入 TU 不得定义导入**多态**类的隐式 ctor/dtor (重放副本不写
         // vptr, 与导出 TU 的 weak 定义同名不同内容 -> 链接顺序敏感地段错).
         // 非多态类 / 模板类 / 本 TU 自定的子类不受影响.
         let mod_src = "export module shape;\nexport class Shape { public: virtual int area() { return 0; } };\nexport struct Point { int x; };\nexport template<class T> struct Box { T v; };\n";
@@ -3092,7 +3044,7 @@ mod tests {
 
     #[test]
     fn imported_decls_are_injected_before_exported_definition() {
-        // M53: 带定义的 `export int get() { ... }` 不是模块序言 (parser 把它编码成
+        // 带定义的 `export int get() { ... }` 不是模块序言 (parser 把它编码成
         // `ExportBlock([FreeFn])`, 与 `export { int get(); }` 同形). 导入声明必须
         // 注入在它**之前**, 否则函数体里的 `answer()` 先于原型进入 sema 会报
         // undeclared identifier.
@@ -3126,7 +3078,7 @@ mod tests {
         let sig = make_fn_signature_ex(
             &MangleType::Int,
             "_ZN5Shape3areav",
-            &[MangleType::ptr(Box::new(MangleType::Class(
+            &[MangleType::Pointer(Box::new(MangleType::Class(
                 "Shape".to_string(),
             )))],
             true,
@@ -3137,7 +3089,7 @@ mod tests {
         assert_eq!(ret, MangleType::Int);
         assert_eq!(
             params,
-            vec![MangleType::ptr(Box::new(MangleType::Class(
+            vec![MangleType::Pointer(Box::new(MangleType::Class(
                 "Shape".to_string()
             )))]
         );
@@ -3146,7 +3098,7 @@ mod tests {
         let plain = make_fn_signature(
             &MangleType::Int,
             "_ZN5Shape3areav",
-            &[MangleType::ptr(Box::new(MangleType::Class(
+            &[MangleType::Pointer(Box::new(MangleType::Class(
                 "Shape".to_string(),
             )))],
             false,
@@ -3155,8 +3107,8 @@ mod tests {
         // 多词类型 / 指针 / 引用 / 数组 往返
         for ty in [
             MangleType::Int,
-            MangleType::ptr(Box::new(MangleType::Char)),
-            MangleType::lref(Box::new(MangleType::LongLong)),
+            MangleType::Pointer(Box::new(MangleType::Char)),
+            MangleType::Reference(Box::new(MangleType::LongLong)),
             MangleType::Array(Box::new(MangleType::Double), 4),
             MangleType::Class("Widget".to_string()),
         ] {
@@ -3189,7 +3141,7 @@ mod tests {
             part_imports: vec![],
         };
         let moda = mk("moda", "int _Z3foov()");
-        // M28.6: 比较键是 mangled 链接名 —— 重载 (`foo()` vs `foo(int)`) 不撞键;
+        // 比较键是 mangled 链接名 —— 重载 (`foo()` vs `foo(int)`) 不撞键;
         // 真实违例是「同 mangled 名 + 不同类型文本」(Itanium 不编返回类型)
         let modb_diff = mk("modb", "long _Z3foov()");
         let modb_same = mk("modb", "int _Z3foov()");

@@ -1,4 +1,0 @@
-error[E0045]: storage size of ‘v’ isn’t known
-  --> <file>:1:6
-   1 |void v;
-     |      ^

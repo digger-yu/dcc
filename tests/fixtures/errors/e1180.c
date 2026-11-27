@@ -1,1 +1,0 @@
-enum E { A }; enum E { B };

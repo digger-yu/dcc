@@ -36,7 +36,7 @@ void *combined_alloc(unsigned long size);
 /* 只声明、本 TU **从不引用**的一个名字。它存在的唯一目的是给集成用例一个反向
  * 断言目标：GAS 在这种情况下不发未定义条目（实测 gcc 对本夹具只留被引用的那几条），
  * 而 dcc 以前会逐条登 UND——那个差异不只是浪费符号表，内核里它使
- * `hidden symbol 'vdso_u_arch_data' isn't defined` 直接堆死最终链接（报告 §3.25/§3.26）。
+ * `hidden symbol 'vdso_u_arch_data' isn't defined` 直接堆死最终链接。
  * 拿它当对照比只删断言更硬：同一个对象里同时钉住「被引用必留」与「未引用必不存」。 */
 int never_called_here(void);
 

@@ -1,4 +1,4 @@
-// M23: __attribute__((flatten)) —— 所有调用都应当可内联
+// __attribute__((flatten)) —— 所有调用都应当可内联
 // 测试目标: 编译通过，结果正确
 static int inner_add(int x) {
     return x + 1;

@@ -42,7 +42,7 @@ JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 VERBOSE="${VERBOSE:-}"
 SKIP_FILE="$REPO_ROOT/tests/skip/gcc_dg_skip.txt"
 
-# ── 解析命令行参数 ──
+# 解析命令行参数
 SUB="all"
 SUBDIRS=""
 SHARD_N=""
@@ -99,7 +99,7 @@ fi
 DEFAULT_COMPILE_SUBDIRS="compat,charset,noncompile,format"
 DEFAULT_RUN_SUBDIRS="torture,tree-ssa"
 
-# ── 前置检查 ──
+# 前置检查
 if [[ ! -x "$DCC" ]]; then
     echo "错误: dcc 不存在或不可执行: $DCC" >&2
     echo "请先运行: cargo build --release" >&2
@@ -111,7 +111,7 @@ if [[ ! -d "$DG_DIR" ]]; then
     exit 1
 fi
 
-# ── 跳过列表 (gcc.dg 版本) ──
+# 跳过列表 (gcc.dg 版本)
 declare -a SKIP_PATTERNS=()
 if [[ -f "$SKIP_FILE" ]]; then
     while IFS= read -r line; do
@@ -225,7 +225,7 @@ export -f target_included
 # 误跳。两者必须一起导出。
 export -f target_matches_one
 
-# ── effective-target / dg-skip-if 求值 ──────────────────────────────
+# effective-target / dg-skip-if 求值
 # 旧实现把「文件里出现 dg-skip-if」一律当作跳过。dejagnu 的真实语义是**条件命中
 # 才跳过**，而 gcc.dg 里 966 条 dg-skip-if 中约 700 条只针对别的平台
 # (avr/pdp11/hppa/powerpc/nvptx/...)，在 x86_64 上本来就该跑——一刀切把它们全
@@ -434,11 +434,11 @@ dg_skip_if_match() {
 }
 export -f dg_skip_if_match
 
-# ── 临时目录 ──
+# 临时目录
 TMPDIR_DG=$(mktemp -d /tmp/dcc-gcc-dg.XXXXXX)
 trap 'rm -rf "$TMPDIR_DG"' EXIT
 
-# ── 提取 GCC dg 指令 ──
+# 提取 GCC dg 指令
 # 输出: "do_type extra_opts" 或 "skip <reason>"
 parse_dg_directives() {
     local src="$1"
@@ -523,7 +523,7 @@ parse_dg_directives() {
 
     # 注意: dg-require-iconv 不在此处一刀切跳过. 多数 iconv 测试只是依赖
     # 执行字符集翻译, dcc 仍能正常编译它们 (只有少数使用了虚构汇编助记符
-    # 的才编译不了), 那些应逐个列入本文件末尾的手动跳过清单, 避免误伤.
+    # 才编译不了), 那些应逐个列入本文件末尾的手动跳过清单, 避免误伤.
 
     # 行内 target 选择器, 例如 `dg-do compile { target { *-*-mingw* } }` 或
     # `dg-do compile { target x86_64-*-* }`. 任一 triple 通配命中当前目标则运行,
@@ -592,12 +592,12 @@ parse_dg_directives() {
             -finstrument-functions|-fno-instrument-functions|-std=gnu89|-std=c89|\
             -std=c99|-std=gnu99|-std=c11|-std=gnu11|-std=c17|-std=gnu17|\
             -std=c23|-std=gnu23|-std=c2x|-std=gnu2x|-std=c2y|-std=gnu2y|\
-            -O0|-O1|-O2|-O3|-Os|\
+            -O|-O0|-O1|-O2|-O3|-Os|\
             -Wall|-Wextra|-w|-pedantic|-pedantic-errors|-include\ *|\
             -mavx|-mavx2|-msse|-msse2|-msse3|-msse4.1|-msse4.2|\
             -no-pie|-fno-pie|-pie|\
             -fno-strict-aliasing|-fno-builtin|\
-            -fno-fp-int-builtin-inexact|-ffp-int-builtin-inexact|\
+            -fno-fp-int-builtin-inexact|-ffp-int-builtin-inexact|-ffast-math|\
             -ffreestanding|--coverage|-fprofile-arcs|\
             -pg|-p|\
             -g|-g0|-g1|-g2|-g3|\
@@ -613,7 +613,7 @@ parse_dg_directives() {
 }
 export -f parse_dg_directives
 
-# ── 并行 worker (由 xargs 调用): 收到一个 "src" 参数和一个 "rel" 参数 ──
+# 并行 worker (由 xargs 调用): 收到一个 "src" 参数和一个 "rel" 参数
 # 输出 "rel RESULT detail"
 dg_worker() {
     local src="$1"
@@ -636,7 +636,7 @@ dg_worker() {
     # 每个用例在自己的工作目录里跑：dcc 会把伴生文件落在**当前目录**
     # （-fprofile-arcs 的 `<stem>.gcovrt.c` / `.gcno` / `.gcda`、PGO 的
     # `<stem>.pgort.c` / `.profraw`、MemProf 的 `.memprofc.c`）。直接在调用者
-    # 的 CWD（通常是仓库根）跑，这些文件会一个个堆进 git status；本函数的
+    # CWD（通常是仓库根）跑，这些文件会一个个堆进 git status；本函数的
     # 源文件与输出路径都是绝对路径，切换 CWD 不影响任何一次调用。
     # （套件里没有 `-I.` 形式的 dg-options，已核查 torture/tree-ssa/compat/
     #   charset/noncompile/format 六个目录；出现时需另行处理。）
@@ -705,6 +705,19 @@ dg_worker() {
         else
             { timeout 30 "$DCC" -c -std=gnu11 $extra_opts $compat_inc -o "$out" "$src" 2>"$errf"; } 2>/dev/null || rc=$?
             rm -f "$out"
+            # GCC 的 `{ dg-do compile }` 判据是「-S 产出汇编文本」，不是「汇编器
+            # 接受每条指令」。虚构助记符（charset/asm4-6 的 `foo`/`xx`、
+            # tree-ssa/vrp51 的 `vrp.bug.always.true`）在 gcc -S 那边原样落进 .s
+            # 也算通过；dcc 的 -c 必须在内存里编码每条指令才能写出 .o（E0311）。
+            # 这里与 scripts/torture_compile_test.sh 用同一判据: -c 因 E0311
+            # 失败时用 -S 复核，文本产出成功即 PASS；其余失败照旧判 FAIL。
+            if [[ $rc -ne 0 && $rc -ne 124 ]] && grep -q 'error\[E0311\]' "$errf"; then
+                if timeout 30 "$DCC" -S -std=gnu11 $extra_opts $compat_inc \
+                       -o "${out%.o}.s" "$src" 2>/dev/null; then
+                    rc=0
+                fi
+                rm -f "${out%.o}.s"
+            fi
         fi
         # 附加源也要能编译 (gcc 会一起编), 否则应判 FAIL
         if [[ $rc -eq 0 && -n "$extra_srcs" ]]; then
@@ -786,7 +799,7 @@ dg_worker() {
 }
 export -f dg_worker
 
-# ── 运行一组测试 ──
+# 运行一组测试
 run_suite() {
     local category="$1"
 
@@ -981,7 +994,7 @@ EOF
     fi
 }
 
-# ── 主流程 ──
+# 主流程
 echo "== GCC dg Test Suite =="
 echo "   dcc: $DCC"
 echo "   suite: $DG_DIR"
@@ -1005,7 +1018,7 @@ esac
 
 echo ""
 
-# ── 总汇总 ──
+# 总汇总
 if [[ -f "$TMPDIR_DG/summary.txt" ]]; then
     total_pass=0 total_fail=0 total_skip=0
     while read -r _ parts; do

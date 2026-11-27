@@ -1,11 +1,9 @@
 // src/codegen/x86_64/codegen.rs - x86_64 Codegen 结构体定义
-// Phase 1b Migration: Extract struct from monolithic mod.rs
 
 use crate::ast::{AddrSpace, Decl, Designator, Expr, Field, Program, Type};
 use crate::codegen::shared::elf;
 use crate::codegen::shared::elf::{ComdatGroup, ElfRela, ElfSection, ElfSym, ExtraRelaSection};
 use crate::codegen::x86_64::elf::attr_diag::AttrDiagFn;
-use crate::codegen::x86_64::elf::init_list::InitSlot;
 use crate::codegen::x86_64::ifunc;
 use crate::codegen::x86_64::insn::Insn;
 use crate::codegen::x86_64::mem::global;
@@ -18,7 +16,7 @@ use crate::target::Target;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// 待外置的冷分支（方案 §3 的 P2）。发射器是单遍直写，所以下沉一条冷边只能「先记下，
+/// 待外置的冷分支。发射器是单遍直写，所以下沉一条冷边只能「先记下，
 /// 到函数尾再发」——但 `break`/`continue` 要靠发射现场的目标栈才能解对，所以必须连同
 /// 三个栈一起快照，而不是到 flush 时再用当前值。
 ///
@@ -66,7 +64,7 @@ pub struct Codegen {
     /// `pub(crate)`：`ColdArm` 是 crate 内类型，挂在 `pub` 字段上会触发
     /// private_interfaces（向外暴露一个外部拿不到的类型）。
     pub(crate) cold_arms: Vec<ColdArm>,
-    /// 本函数被指纹合并掉的外置块数（S6 的机制检查值，不进产物字节）。
+    /// 本函数被指纹合并掉的外置块数（不进产物字节）。
     ///
     /// 为什么单独计数而不从「函数变小了」倒推：一个变小的函数可能同时吃了外置与合并，
     /// 也可能只是nop 填充重排；合并次数是唯一能回答「到底有多少对冷尾真的全等」的读数。
@@ -124,7 +122,7 @@ pub struct Codegen {
     // 复合字面量单个键就要 >2.75GB，被 OOM killer 杀）。节点地址在一次 TU
     // 编译内唯一且稳定，去重语义（同节点重复到访）完全满足。
     pub compound_lit_cache: HashMap<(usize, usize), (String, u64)>,
-    /// 本函数帧布局的**解算结果**（P12 Phase 2）。
+    /// 本函数帧布局的**解算结果**。
     ///
     /// 搬迁前这里同时有 `frame_size` / `vec_temp_off` 两个裸字段，与各消费者现场
     /// 推算的算式构成「同一个帧坐标有多个理解」（实测 42 处 `-self.frame_size + 8`、
@@ -136,10 +134,10 @@ pub struct Codegen {
     /// 解算之前读帧底坐标（串行/并行首函数、`naked` 早返）也与搬迁前逐字相同。
     pub frame_layout: crate::codegen::x86_64::abi::layout::LayoutMap,
     pub expr_depth: u32, // 当前表达式嵌套深度 (用于帧临时槽分配)
-    /// 晚分配站点的**发射序**计数（P12 Phase 5.1.a 配套，见 `Codegen::next_late_site`）。
+    /// 晚分配站点的**发射序**计数（见 `Codegen::next_late_site`）。
     /// 逐函数复位（与 `expr_depth` 同处）。
     pub late_site_seq: u32,
-    /// §11.23 步 2：规划期为「发射期才会冒出来的帧内对象」预扣的槽数上界。
+    /// 规划期为「发射期才会冒出来的帧内对象」预扣的槽数上界。
     /// 由 `plan_late_slot_budget()` 一次写下，逐函数复位。
     pub late_slot_budget: i64,
     /// 本函数出现过的最大向量字节数（向量临时槽带的尺寸输入，单源于
@@ -149,6 +147,9 @@ pub struct Codegen {
     /// `abi::layout::cx_band_reserve`，判据来源见 `LateNeed::needs_cx_band`）。
     /// 与 `max_vec_bytes` 同一趟规划写下，逐函数复位。
     pub needs_cx_band: bool,
+    /// 本函数出现过的最宽复数/虚数字节数（`cx_band_reserve` 的定尺输入，
+    /// 判据来源见 `LateNeed::max_cx_bytes`）。与 `max_vec_bytes` 同一趟规划写下。
+    pub max_cx_bytes: usize,
     /// 本函数里嵌套最深的位域 RMW 链层数（BF RMW 带的尺寸输入，单源于
     /// `abi::layout::bf_rmw_band_reserve`）。与 `max_vec_bytes` 同一趟规划写下。
     pub bf_rmw_max_depth: usize,
@@ -161,23 +162,36 @@ pub struct Codegen {
     /// 发射期**实际**新增的槽数（只统计 `frame_planned` 之后的新名字 `register_var`）。
     /// 它与 `late_slot_budget` 的差就是静态扫描的余量；超出即 `E1133`。
     pub late_slot_used: i64,
-    /// 晚分配带的**字节游标**（§11.23 步 3）：带顶往下已吃了多少。它取代了
+    /// 晚分配带的**字节游标**：带顶往下已吃了多少。它取代了
     /// 「晚分配挤在变量区水位里 + `min_used` 夹逼」那套现场让步，逐函数复位。
     pub late_var_cursor: i64,
     /// 本函数的帧规划是否已经走完（`plan_late_slot_budget()` 的最后一件事）。
     /// 只有在此之后的 `register_var` 新名字才算「晚分配」，才进 `late_slot_used`。
     pub frame_planned: bool,
     /// `DCC_FRAME_SKIP_HOMED` 打开时，本函数里**已有寄存器家**（`VarDecl::home == Reg`）
-    /// 的名字集合。`ScopedVarAlloc` 不给它们留槽，`plan_late_slot_budget` 末尾的
+    /// 名字集合。`ScopedVarAlloc` 不给它们留槽，`plan_late_slot_budget` 末尾的
     /// `collect_free_idents` → `register_var` 补登记也必须跳过它们 —— 否则那一步
     /// 会把刚省下的槽原样捡回来（实测 `decay_load`：peak=1，帧里仍是 8 槽）。
     /// 逐函数复位；关闭该开关时恒为空。
     pub reg_homed_names: std::collections::HashSet<String>,
+    /// 本函数**体内声明过**的局部名（含形参、含块作用域声明，不含 static local /
+    /// 纯 `extern` 声明）。
+    ///
+    /// 为什么不能只靠 `var_map` 判「是不是局部」：`DCC_FRAME_SKIP_HOMED` 打开时
+    /// 有寄存器家的局部**不占帧槽**，`var_map` 里就没有这个名字；而 `is_global_not_local`
+    /// 只看 `var_map`，于是「局部遮蔽了同名文件作用域符号」的写法（内核
+    /// `kernel/power/main.c` 的 `char *last_failed_dev = NULL;` 遮蔽后面的
+    /// `static struct kobj_attribute last_failed_dev`）会被判成全局，赋值直接写进全局
+    /// 对象 —— 实测把 56B 的 `struct kobj_attribute` 当标量存（现在由
+    /// `emit_global_store` 的 fail-closed 断言拦下）。C11 6.2.1p4 里块作用域声明
+    /// 遮蔽外层名字，与「有没有帧槽」无关，所以判据另存成这张集合。
+    /// 逐函数复位（`plan_late_slot_budget`）。
+    pub local_scope_names: std::collections::HashSet<String>,
     /// 最近一次「求值到基址」留下的**持有记录**：`Some(号)` 意思是「那个号里现在就是刚
-    /// 求出来的值」（Phase 5.1 前置一·下）。
+    /// 求出来的值」。
     ///
     /// 为什么它可以被信任：失效点只有一个 —— `Codegen::emit`，即「又发了一条指令出去」。
-    /// 本轮已把函数体内所有绕开 `emit` 的直接追写收进 `emit`（nop 填充、`mov r13,r10`、
+    /// 已把函数体内所有绕开 `emit` 的直接追写收进 `emit`（nop 填充、`mov r13,r10`、
     /// 内联 asm 的 `push_code`），所以「发了新指令但记录仍声称有效」这个形状在结构上不成立。
     /// 写入点在 `gen_expr_value` 里、发生在它内部所有发射**之后**，顺序不能反。
     pub eval_holding: Option<crate::location::RegId>,
@@ -193,7 +207,7 @@ pub struct Codegen {
     /// 再也看不到它 —— 只有真正直接流向分支的那一次比较才被允许「只留 flags、
     /// 不材料化 0/1」。带返回值的语境（赋值、`!!x`、函数实参）不会发令牌。
     pub(crate) cmp_flags_token: bool,
-    /// 「这条表达式的值根本没人要」（P13 阶段1 的 `ValueUse::Discarded`）。
+    /// 「这条表达式的值根本没人要」（`ValueUse::Discarded`）。
     ///
     /// 今天赋值臂末尾总要把结果归约到左值类型（`reduce_assign_value_to_lvalue`），因为
     /// 那条归约同时是「赋值表达式的值」的语义（C11 6.5.16p3）。但归约后的寄存器只有在
@@ -213,7 +227,7 @@ pub struct Codegen {
     /// 标签定义都把它清空 —— 标签是控制流汇合点，从别处跳进来时 flags 是另一条边上的。
     /// 写入只发生在比较臂发完 cmp 之后（顺序不能反，否则自己把自己清掉）。
     pub(crate) last_cmp: Option<crate::codegen::x86_64::opcode::CondCode>,
-    /// **块内**机器级等价的当前状态（P13 阶段6 地基，见 `blockopt`）。
+    /// **块内**机器级等价的当前状态（见 `blockopt`）。
     ///
     /// 与 `peep_last` 同一条纪律：`label()` / 裸字节 `emit()` / 函数边界都整体清空。
     /// 它只记录「本块内可证明的等价」，任何认不得的形态一律全杀。
@@ -223,20 +237,20 @@ pub struct Codegen {
     /// `var_map` 只存 `Type`（限定符在 `QualType` 上），所以「这个槽能不能被转发」
     /// 这条事实必须在声明处单独记一笔。逐函数清空；块内优化对它只读。
     pub(crate) volatile_frames: HashSet<i64>,
-    /// **本函数的控制流护栏**（方案 §4.7：S2 的清槽四条件与家绑定的护栏必须同源）。
+    /// **本函数的控制流护栏**（清槽四条件与家绑定的护栏必须同源）。
     ///
     /// 与 `volatile_frames` 的分工：那张表是**偏移粒度**的屏障（哪些槽永不被事实穿过），
     /// 本字段是**函数粒度**的结论（帧槽事实能不能活过一次 `call`、区域家能不能开工）。
     /// 两者都必须逐函数重算；泄漏到下一个函数就是拿别人的控制流形状给本帧开绿灯。
     /// 算式在 `crate::frame_guard`，本模块不写第二份判据。
     pub(crate) frame_guard: crate::frame_guard::FrameGuard,
-    /// 本函数有自标（`goto *p` / `asm goto`）或有内联 asm ⇒ 整个函数的 A2 放宽都关掉：
+    /// 本函数有自标（`goto *p` / `asm goto`）或有内联 asm ⇒ 整个函数的标签汇合放宽都关掉：
     /// 间接跳转的落点在运行时才知道，而 `%l0` 形式与 asm 文本里的 `jmp` 都是本模块
     /// 数不到的边；单遍发射无法证明「L 只有一个前驱」。
     pub(crate) a2_no_inherit: bool,
     /// 每个标签在 AST 里被多少条跳转指着（先验真源：`frame_guard::jump_edges`）。
     ///
-    /// 多前驱取交（S2 A2 另一臂）拿它答「到 `label(L)` 为止，本 pass 是否已经把 L 的
+    /// 多前驱取交拿它答「到 `label(L)` 为止，本 pass 是否已经把 L 的
     /// 前驱**看全**」：只数到已经发出的跳转，所以要与 AST 给的应发条数比。两者相等才
     /// 说明剩下的都是落空边；不等（少 = 有回边或死代码里的边、多 = 发射器拆了条）一律
     /// 退回整体清。
@@ -246,22 +260,22 @@ pub struct Codegen {
     /// 某个标签的已知前驱出口事实**交集**。逐边在 `a2_contribute` 里取交，
     /// `label()` 只把它并进当前状态。
     pub(crate) a2_snap: HashMap<String, crate::codegen::x86_64::blockopt::BlockState>,
-    /// **区内家状态**（方案 §3 S4 的 L2 家模型）。
+    /// **区内家状态**。
     ///
     /// 逐函数重建：`RegionState` 里每一张表都是本帧坐标（槽位移）或本函数集合
     /// （heat/blacklisted），泄漏到下一个函数就是拿别人的槽号当自己的家——那是直接错值。
     pub(crate) region: crate::codegen::x86_64::region::RegionState,
-    /// 一段 PC 区间上的位置（方案 §4.4 的 loclist 生产点）。
+    /// 一段 PC 区间上的位置（loclist 生产点）。
     ///
     /// 今天只有一种生产者：延伸池（caller-saved）家在 call 序列里被存进保存槽、回来时
     /// 再装载 —— 那段区间里真值在槽里而不在号里，而单 `DW_AT_location` 只能说一个位置
     /// （说号就是让调试器在函数调用期间读一个callee 己破坏的寄存器）。
     /// `(变量名, begin_pc, end_pc, 位置)`，按名交给 `collect_debug_var_facts`。
     pub debug_loc_windows: Vec<(String, u64, u64, crate::location::Location)>,
-    /// 本函数里「地址被取走过的」局部/形参占的帧偏移（8 字节槽粒度，S2 A1 与 S4 的槽级屏障）。
+    /// 本函数里「地址被取走过的」局部/形参占的帧偏移（8 字节槽粒度，槽级屏障）。
     ///
     /// 与 `volatile_frames` 同一形态、不同含义：那张表上的槽「永不可被事实穿过」（volatile
-    /// 的每一次访问都是可观察事件）；本表上的槽「不可活过一次 call、不可把存出推迟到区尾」
+    /// 每一次访问都是可观察事件）；本表上的槽「不可活过一次 call、不可把存出推迟到区尾」
     /// （callee 拿着逃逸出去的指针可以写它，而那份写不在事实表的视野里）。
     /// 同一个偏移可能在两张表上，取并集就是对的。
     pub(crate) escaped_frames: HashSet<i64>,
@@ -273,28 +287,28 @@ pub struct Codegen {
     /// 贴到了插入的那条上：实测就是 `percpu_offset.c` / `seg_object_body.c` 的 SIGILL ——
     /// 插入的存出吃了 `%gs:`，真正的访问丢了前缀，指令流从中间错位。
     ///
-    /// 区内家（S4）已经改成零插入，不再需要绕这段间隙；本字段留下来是因为它是
+    /// 区内家已经改成零插入，不再需要绕这段间隙；本字段留下来是因为它是
     /// 「不得在发射入口插字节」那条约束的**证据**（用例：`region_home_is_gated_off_and_live_when_on`）。
     #[allow(dead_code)]
     pub(crate) dangling_prefix: usize,
-    /// 本函数里「帧槽读写不得被等价事实穿过」的局部变量名 → 占用的槽数（P13 阶段6）。
+    /// 本函数里「帧槽读写不得被等价事实穿过」的局部变量名 → 占用的槽数。
     ///
     /// 与 `volatile_frames` 的分工：这张表在**声明处**建成，此时晚分配变量的偏移还
     /// 不存在；`register_var` 定下偏移时据它把具体偏移登记进 `volatile_frames`。名字
     /// 口径与 `collect_frame_var_decls` 同源，`for` 的 init、`({...})` 块、标号语句里
-    /// 的 volatile 局部都不会漏。
+    /// volatile 局部都不会漏。
     pub(crate) volatile_locals: HashMap<String, i64>,
-    /// 本函数是否有「槽数大到不值得枚举」的 volatile / 段限定局部（P13 阶段6）。
+    /// 本函数是否有「槽数大到不值得枚举」的 volatile / 段限定局部。
     ///
     /// `volatile_frames` 是**枚举**出来的屏障：一个字节数组局部占多少槽就要插多少条。
     /// 大对象（实测 `volatile char big[0x100000000UL]` 的 VLA，`var_alloc_slots` 给出
     /// 5.4 亿槽）按槽枚举会把编译器拖死（实测 6 分钟、5.9 GB RSS，`perf_regression`
-    /// 的 30 秒上限直接超时）。槽枚举不完时唯一安全的方向是**整体关掉本函数的槽事实**：
+    /// 30 秒上限直接超时）。槽枚举不完时唯一安全的方向是**整体关掉本函数的槽事实**：
     /// 少削几条只是丢优化，漏登记一条 volatile 槽就是静默错值。
     pub(crate) volatile_slots_overflow: bool,
-    /// **程序点级家覆盖**（Phase 5.1 前置二）：名字 → 「在这一段里它其实住在哪里」。
+    /// **程序点级家覆盖**：名字 → 「在这一段里它其实住在哪里」。
     ///
-    /// 声明级的家（`homes`）只能回答「这个变量的家是哪个号」，而前置三需要的恰好是它的
+    /// 声明级的家（`homes`）只能回答「这个变量的家是哪个号」，而这里需要的恰好是它的
     /// 反面：在一段代码里（一个 call 序列）那个号**会被毁掉**，值暂时只在内存里。没有
     /// 这一层，参数装载就会在「已存下、尚未取回」的窗口里读到被自己盖掉的号（形状与
     /// 成因见 `abi/call.rs` 与 `src/ssa/regalloc.rs::AUTO_EXT_POOL` 的注释）。
@@ -302,9 +316,9 @@ pub struct Codegen {
     /// 只有一个读入口能看到它：`home_for`。地址类消费点也走同一个入口，所以「先查覆盖
     /// 再查家表」的优先级在全后端只有一份。
     pub home_overrides: HashMap<String, crate::location::Location>,
-    /// 延伸池家的保存槽（前置三的存/取两头都要的那个内存位置）。
+    /// 延伸池家的保存槽（存/取两头都要的那个内存位置）。
     ///
-    /// 在**规划期**建好（满足 H1：家在发射前定完），内容不随发射变化；每个条目就是一个
+    /// 在**规划期**建好（家在发射前定完），内容不随发射变化；每个条目就是一个
     /// 住在 caller-saved 号里的自动绑定变量：它的号、它的槽偏移与它的宽度。
     pub ext_home_saves: Vec<ExtHomeSave>,
     /// 当前正开着的「内联 asm 体内 `call`」守护层数。
@@ -316,7 +330,7 @@ pub struct Codegen {
     pub asm_call_window: usize,
     pub max_expr_depth: u32, // 最大表达式嵌套深度
     pub temp_slots: i32,     // 帧临时槽数量 (用于变量偏移计算)
-    /// 本函数帧头里 callee-saved 保存槽的**位图**（§5.42 按需化，逐函数定稿）。
+    /// 本函数帧头里 callee-saved 保存槽的**位图**（按需化，逐函数定稿）。
     ///
     /// 由 `compute_callee_plan` 在序言之前写下（homes ∪ 局部声明的家 ∪ asm 固定约束
     /// ∪ 含 asm 时的 r12 兜底），同时喂给两处：帧解算的 `cs_slots`（= `count_ones()`）
@@ -345,12 +359,7 @@ pub struct Codegen {
     // 当前函数体含 VLA 声明：goto/break/continue 跳转前需恢复动态栈基，
     // 否则循环内重复进入 VLA 作用域会累积泄漏直至栈耗尽 (vla-dealloc-1)
     pub cur_func_has_vla: bool,
-    /// 当前函数体含 `alloca` / `__builtin_alloca` 调用：运行期会下推 rsp，
-    /// 因此所有尾声都必须从帧基恢复（不能用 `add $帧长,%rsp`）。
-    /// 与 `cur_func_has_vla` 分开：alloca 的生存期是**整个函数**，goto/break/
-    /// continue 之前不得像 VLA 那样丢弃它，所以 `emit_vla_restore` 只认 VLA。
-    pub cur_func_has_alloca: bool,
-    /// 阶段 6 批 4：本函数把**哪张**跳表的基址常驻 `%rbp`（None = 不常驻）。
+    /// 本函数把**哪张**跳表的基址常驻 `%rbp`（None = 不常驻）。
     ///
     /// 存在理由：computed goto 解释器的分派尾部今天是三条 `lea 表基址,%r11` +
     /// `mov (%r11,%rcx,8),%rax` + `jmp *%rax`，而表是一个**静态局部**（地址是符号，
@@ -365,7 +374,7 @@ pub struct Codegen {
     pub disptab_base_reg_sym: Option<String>,
     /// 当前函数是 `__attribute__((naked))`：没有序言/尾声，也没有帧，函数体就是用户的汇编。
     ///
-    /// 两个读取方靠它区分形态（P12 Phase 5.2a）：
+    /// 两个读取方靠它区分形态：
     ///   * 内联 asm 的「保存/恢复守护」不得在 naked 函数里插 `push`/`pop` —— 栈是用户在管；
     ///   * 而且这条路径上 `reset_reg_tracker()` 根本没跑，`RegBank` 的两个位图还是上一个
     ///     函数的残值（那是旧代码就有的行为，本阶段不顺手改），据它算出的守护集合不可信。
@@ -441,7 +450,7 @@ pub struct Codegen {
     pub pending_data_rels: Vec<(u64, String)>, // (disp32_pos, var_name) - 全局变量重定位
     /// `pending_data_rels` 里 disp32 **不是指令最后一个字段**的那些条目的尾字节数
     /// （`addl $imm, sym(%rip)` 的 imm8/imm32 = 1/4）。PC32 的 addend 是
-    /// `off - 4 - tail`：CPU 取 RIP 的位置在指令尾，不是 disp32 尾（报告 §5.28）。
+    /// `off - 4 - tail`：CPU 取 RIP 的位置在指令尾，不是 disp32 尾。
     pub pending_data_rel_tails: HashMap<u64, u8>,
     pub pending_data_rels_with_off: Vec<(u64, String, i32)>, // (disp32_pos, var_name, elem_off) - 带元素偏移的全局重定位(数组 static local 逐元素初始化)
     pub pending_sib_data_rels: Vec<(u64, String)>, // SIB base=101 (disp32 绝对寻址) - 需要 R_X86_64_32S
@@ -452,7 +461,7 @@ pub struct Codegen {
     pub tdata_align: u64,
     pub tbss_align: u64,
     pub exec_text_size: u64,                  // ET_EXEC 模式下 .text 大小
-    pub pending_tls_rels: Vec<(u64, String, i32)>, // (disp32/imm32 位置, 符号, addend) - TLS fs 相对引用
+    pub pending_tls_rels: Vec<(u64, String)>, // TLS fs 相对引用
     pub text_align: u64,
     pub data_align: u64,
     pub bss_align: u64,
@@ -501,7 +510,7 @@ pub struct Codegen {
     pub sret_watermark: i64,
     /// 诊断专用：本函数内每次 `alloc_sret_slot` 的（分配前水位, 请求字节, 发射站点 file:line）。
     ///
-    /// 为什么要有它：帧预算的两侧口径不同——规划期 `max_sret_bytes` 是「逐条语句取最大值」，
+    /// 帧预算的两侧口径不同——规划期 `max_sret_bytes` 是「逐条语句取最大值」，
     /// 发射期是一个**只增不减的 bump**（只有三处 save/restore）。两者对不上时报的就是
     /// E1128，而以前只能告诉你「越了帧底」，不能告诉你是**哪个发射站点**没被扫描登记（实测
     /// `block/blk-mq.o` 的 `blk_mq_extract_queue_requests`：`sret_need=0` 而生成期已分了一个
@@ -530,6 +539,18 @@ pub struct Codegen {
     /// 预注册 static local 期间该变量的**属主函数名**：`&&label` 初始化式的标签
     /// 命名空间（见 `c_label_to_asm`）。只在 `register_static_global` 调用期间非空。
     pub static_local_label_owner: Option<String>,
+    /// 正在为其发射初始化式的 static local 自身：(源码名, mangled 名)。
+    ///
+    /// 与 `static_local_label_owner` 同窗口（`register_static_global` 期间）。
+    /// 存在理由：C11 6.2.1p7 —— 声明符的作用域在声明符**结束处**开始，因此
+    /// 初始化式里的同名标识符指的就是**这个正在定义的对象**。而
+    /// `static_local_map.resolve()` 只会「同名取最后一个」：内核
+    /// `register_nmi_handler()` 的语句表达式宏在 `kgdb_arch_init()` 里展开两次，
+    /// 两份 `static struct nmiaction kgdb_nmi_handler_na` 的初始化式
+    /// `.list = LIST_HEAD_INIT(kgdb_nmi_handler_na.list)` 都自引用，结果第一份的
+    /// `list.next/prev` 指到了**第二份**头上 ⇒ `list_empty()` 恒假，启动期
+    /// `__register_nmi_handler` 发 WARN，链表随后串错对象。
+    pub static_local_init_self: Option<(String, String)>,
     pub current_func_ret_ty: Type,   // 当前函数的返回类型
     pub current_no_instrument: bool, // 当前函数标了 __attribute__((no_instrument_function))
     /// 静态局部变量分析 pass 的结果 (由 compile() 预计算，后端消费)
@@ -575,11 +596,10 @@ pub struct Codegen {
     // &&label 地址引用：(disp32_pos, label_name)
     pub label_addr_refs: Vec<(u64, String)>,
     /// 变量名 → **家** + 声明类型。这张表就是「哪些变量住物理寄存器」的唯一答案
-    /// （P12 Phase 4.1c 之前叫 `reg_bindings: HashMap<String,(u8,Type)>`；改成携带
-    /// `Location` 是为了 Phase 5 能表达 `Spill` 而不必再造第二张表）。
+    /// （改成携带 `Location` 是为了能表达 `Spill` 而不必再造第二张表）。
     ///
     /// 类型必须与家**同表携带**：绑定路径的读写要按声明宽度截断/扩展，与栈槽路径同一
-    /// 口径，否则同一个变量在两条通路下会给出不同的值（§7.16 实测）。
+    /// 口径，否则同一个变量在两条通路下会给出不同的值（实测）。
     pub homes: HashMap<String, (crate::location::Location, Type)>,
     // file-scope 绑定的家：每个函数入口恢复
     pub global_homes: HashMap<String, (crate::location::Location, Type)>,
@@ -601,10 +621,21 @@ pub struct Codegen {
     pub asm_operand_names: std::collections::HashSet<String>,
     pub asm_operand_names_done: bool,
     // data 节 64 位符号引用重定位：(data_section_offset, symbol_name)
-    /// (data_off, symbol, slot_sec, rel_type, addend) — addend 用于 &arr[i] 等
-    pub pending_data64_rels: Vec<(u64, String, SlotSec, u32, i64)>,
-    /// data 节里指向本 TU 文本标号的槽（static local 跳转表 / `&&label`）：
-    /// (data_off, label_name, addend)，由 `elf::resolve` 用 `self.labels` 回填。
+    /// (data_off, symbol, custom_sec, rel_type, addend) — addend 用于 &arr[i] 等
+    pub pending_data64_rels: Vec<(u64, String, Option<usize>, u32, i64)>,
+    /// data 节里指向**本 TU 文本标号**（`&&label`）的 64 位槽：
+    /// `(data_off, label_asm_name, addend)`。
+    ///
+    /// 为什么不走 `pending_data64_rels`：那些名字要进 symtab，而 `.Ll_*` 按 GAS/ELF
+    /// 约定**不进** symtab（`referenced_reloc_symbols` 显式排除 `.L` 前缀）。文本标号
+    /// 正确形状是「`.text` **节符号** + 节内偏移 addend」——与
+    /// `pending_data_rodata_rels` 对字符串字面量用的手法同源。ET_EXEC 下由
+    /// `resolve()` 用 `self.labels` 就地回填；ET_REL 下由 `emit_rel_relocations`
+    /// 发 `R_X86_64_64`（符号 = `.text`）。
+    ///
+    /// 存在理由：computed-goto 解释器（Lua `luaV_execute` 的 `disptab`）此前走
+    /// 「static local + 运行时初始化」，每次函数调用都重发 ~120 条 `lea+mov` 把表填
+    /// 一遍（fib(32) ~7M 次调用 ≈ 8.4 亿条指令，实测占 dcc/gcc 差距的 ~1/4）。
     pub pending_data_textlabel_rels: Vec<(u64, String, i64)>,
     // rodata 节内部重定位：rodata 里的 CompoundLit 结构体指针字段
     // 引用另一个 rodata 里的匿名 CompoundLit。(offset_in_rodata, symbol_name, rel_type, addend)
@@ -623,7 +654,7 @@ pub struct Codegen {
     pub comdat_groups: Vec<ComdatGroup>,
     // .debug_info relocations: (offset_in_section, symbol_name)
     pub pending_debug_info_relocs: Vec<(u64, String)>,
-    /// Phase 6.2：逐函数采集的「局部 → 帧内位置」表（函数名 → 条目），只在 `-g` 下填。
+    /// 逐函数采集的「局部 → 帧内位置」表（函数名 → 条目），只在 `-g` 下填。
     /// 它存在的理由与 `SymbolFacts` 同类：那是一张**函数级**事实表，而 DWARF 在
     /// 整个 TU 编译完之后才拼，当时单函数的 `homes`/`var_map` 早已被下一个函数复位。
     pub debug_var_facts: Vec<(String, Vec<DebugVarLoc>)>,
@@ -675,12 +706,21 @@ pub struct Codegen {
     /// 那时全部标号与 pushsection 搬迁区间都已定稿。内核实测形状：
     /// `__WARN_bug_entry()` 的 `lea (2f)(%%rip), %[addr]`，`2:` 在 `__bug_table` 段。
     pub pending_asm_internal_symdisp_rels: Vec<(u64, String)>,
-    // -S 汇编文本输出
+    /// 内联 asm「符号位移 + 寄存器基址」操作数（`sym(%rax)`、`16+sym(%rax)`、
+    /// `sym(,%rdi,8)`）的 disp32 待结算表：`(disp32 位置, 符号名, 用户加数)`。
+    ///
+    /// GAS 对这类操作数发的是符号的**绝对地址**（`R_X86_64_32S`），不是 RIP 相对
+    /// PC32。旧解析把符号位移一律折成 `SymDisp`，base/index 被丢掉 ——
+    /// `arch/x86/kernel/kvm.c` 的 `movq __per_cpu_offset(,%rdi,8), %rax` 与
+    /// `cmpb $0, 16+steal_time(%rax)` 被编成两条 `0x0(%rip)`，`-smp 2` 启动时
+    /// 在 `mark_readonly` 阶段 #PF panic。外部符号在这里直接进 `pending_code_rels`
+    /// （32S）；编译器自造标号则在 `patch_local_jumps` 末尾按「节符号 + 节内偏移」结算。
+    pub pending_asm_abs32_rels: Vec<(u64, String, i32)>,
     pub emit_asm_text: bool,
     pub debug_level: u8,
-    /// `-O0..-O3`。发射侧读它不是为了「要不要优化」，而是护栏：区内家（S4）与
-    /// A2 标签汇合在 -O0 下必须整体关——那一档不跑活性分析，「本区内这个槽会不会
-    /// 再被写」没有依据（方案 §3 S4 硬互斥清单里的 `-O0`，并要求补本字段）。
+    /// `-O0..-O3`。发射侧读它不是为了「要不要优化」，而是护栏：区内家与
+    /// 标签汇合在 -O0 下必须整体关——那一档不跑活性分析，「本区内这个槽会不会
+    /// 再被写」没有依据。
     pub opt_level: u8,
     pub emit_cfi: bool,
     // 编译选项：运行时检查 (-fbounds-check / -ftrapv / -fsanitize=address)
@@ -715,19 +755,19 @@ pub struct Codegen {
     /// 用于在 -g 下生成 per-instruction.debug_line 条目，
     /// 使 GDB 能单步进入 asm 块内部每条指令 (类似 GCC.debug_insn 效果)
     pub asm_insn_debug_entries: Vec<(u64, u32, u16)>,
-    /// P9 步骤 5: 内联汇编每条指令的 (起始 pc, 包装好的 Raw Insn) 日志。
+    /// 内联汇编每条指令的 (起始 pc, 包装好的 Raw Insn) 日志。
     /// -S 渲染时按 pc 区间切片读这张表, 不再对这些字节跑 disasm 反汇编。
     /// 原生 C 代码发射的指令不进这张表 (步骤 6 另起 self.insns)。
     /// 当前只是"事后观察 self.code 增量"写入, 尚未有读取方 —— 步骤 6 起消费。
     pub(crate) asm_insn_log: Vec<(u64, Insn)>,
-    /// P9 方案 C: 原生 C 代码每条发射指令的 (起始 pc, Insn) 记录.
+    /// 原生 C 代码每条发射指令的 (起始 pc, Insn) 记录.
     /// -S 渲染器按 pc 遍历这张表直接输出 Insn.gas_text, 不再走 disasm 反推.
     /// 与 asm_insn_log 分两张表的原因: asm_insn_log 只覆盖内联汇编块,
     /// 原生 C 路径走 emit_insn → 这里. 两张表在 build_asm_output_v2 合并.
     pub(crate) insn_records: Vec<(u64, Insn)>,
-    /// P9 方案 C 临时统计: DCC_GAS_STATS=1 时记录每个发射点的调用频率.
+    /// 临时统计: DCC_GAS_STATS=1 时记录每个发射点的调用频率.
     pub(crate) emit_insn_stats: std::collections::HashMap<String, usize>,
-    /// P9 方案 C 临时统计: (has_gas, count).
+    /// 临时统计: (has_gas, count).
     pub(crate) emit_insn_gas_hits: std::collections::HashMap<bool, usize>,
     /// 普通 C 语句的 DWARF 行号记录：(语句起始 PC, 源码行)。
     ///
@@ -746,23 +786,23 @@ pub struct Codegen {
     pub asm_line_rejected: bool,
     pub rodata_string_init_globals: Vec<String>,
     pub rodata_string_slots: Vec<u64>,
-    pub pending_data_rodata_rels: Vec<(u64, u64, SlotSec)>,
+    pub pending_data_rodata_rels: Vec<(u64, u64, Option<usize>)>,
     pub mcount_loc_entries: Vec<u64>,
     pub asm_label_map: HashMap<String, String>,
     pub tls_var_models: HashMap<String, String>,
     pub func_alignments: HashMap<String, usize>,
-    // ── 寄存器占用真源：池定义 + 两个位图 + 钉住集合，全在 `RegBank` 里 ──
-    // 见 `abi/regbank.rs` 头注释与 docs/p12-physreg-spill-design.md §3 H4。
+    // 寄存器占用真源：池定义 + 两个位图 + 钉住集合，全在 `RegBank` 里
+    // 见 `abi/regbank.rs` 头注释与 docs/p12-physreg-spill-design.md。
     // 旧的 `callee_saved_pool` / `reg_allocated` / `callee_saved_used` 三个裸字段
     // 已收进本类型：位图仍是内部表示，但外部只能经查询方法读，写路径只剩
     // `claim`/`alloc_temp`/`release`/`reset` 四条。
     pub reg_bank: crate::codegen::x86_64::abi::regbank::RegBank,
     pub callee_save_patch_sites: Vec<(u64, u8)>,
-    // ── 嵌套函数 trampoline ──
+    // 嵌套函数 trampoline
     pub trampoline_slots: HashMap<String, i64>,
     pub trampoline_total_size: i32,
     pub complete_struct_types: HashMap<String, Type>,
-    // ── IFUNC / CPUID 合成（见 `ifunc.rs`）──
+    // IFUNC / CPUID 合成（见 `ifunc.rs`）
     /// 本 TU 合成出来的函数清单（`__dcc_cpu_indicator_init` + 每个 `<f>.resolver`）。
     /// 它们不在 `prog.decls` 里，所 `elf/rel_symbols.rs` 需要这份显式清单才能给它们
     /// 发「已定义」符号。
@@ -776,30 +816,6 @@ pub struct Codegen {
     /// `.bss` 见 `ifunc.rs::ensure_cpu_model`）。
     pub cpu_model_registered: bool,
 }
-/// `D822`：一条初值槽落在**哪一节** —— `pending_data64_rels` / `pending_data_rodata_rels`
-/// 与 `rel` 的第二格用它当目标标签。此前那一格是 `Option<usize>`：`None` = `.data`、
-/// `Some(i)` = `extra_sections[i]`，**摆不下 `.tdata`** ⇒ 带地址的 TLS 初值只能把条目记到
-/// `.rela.data` 上（实测 `ld.bfd` 要么拒：`bad reloc offset (0 > 0x4) for section '.data'`，
-/// 要么把同一枚偏移落到**活的 `.data` 对象**上 —— `int d[4] = {1,2,3,4};` 被改写成
-/// `4202504 0 3 4`）。类型化之后「记错节」在这一圈写不出来，而不是靠注释提醒。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SlotSec {
-    /// `.data`（`data_relocations` → `.rela.data`）
-    Data,
-    /// `.tdata`（→ `.rela.tdata`，目标节索引 `TDATA_SEC_IDX`）
-    Tdata,
-    /// `extra_sections[i]`（`#[section]` / `#[used]` 那类独立节）
-    Extra(usize),
-    /// `.rodata` 内部（`pending_rodata_rels` → `.rela.rodata`）。
-    /// 读数（`.work_tmp/st_d822/b/c1.sh`）：这一档**没有任何构造者** ——
-    /// 旧写法是 `Some(usize::MAX)` 这一枚魔数，全仓一处都不构造 ⇒ 本枚只把魔数换成名字，
-    /// 不新增构造（新增就是替 `.rela.rodata` 造一条没量过的臂）。空臂另登 ⚪。
-    Rodata,
-}
-/// `.tdata` 在 relocatable 布局里的固定节索引（`src/codegen/shared/elf.rs` 的节索引表：
-/// `[3] .data / [4] .bss / [5] .tdata / [6] .tbss`；`GlobalVar::section` 的 `5`/`6` 也读这一格）。
-pub const TDATA_SEC_IDX: u32 = 5;
-
 #[derive(Clone)]
 pub struct GlobalVar {
     pub offset: u64,
@@ -914,7 +930,7 @@ pub enum VaListAddress {
 /// 目标形态分叉。
 pub enum AggDst {
     /// 具名局部变量。``off`` = 帧槽 (历史 ``dst_off``); ``vla`` = VM struct/VLA
-    /// 的元数据槽 (其内容才是数据区基址, 历史 ``vla_offsets.get(name)``)。
+    /// 元数据槽 (其内容才是数据区基址, 历史 ``vla_offsets.get(name)``)。
     Local { off: i64, vla: Option<i64> },
     /// 全局变量: 只有符号名, 无帧偏移。
     Global(String),
@@ -947,7 +963,7 @@ pub struct ParallelGlobalSnap {
     pub is_tls: bool,
     /// 声明类型。**必须跟着快照走**：worker 里拿 `Type::Int` 占位就是把「全局变量的
     /// 符号性/宽度」这个程序级事实丢在了并行路径外——实测 `_Bool g; … = g;` 在串行下发
-    /// `movzbl`、在并行下发 `movsbl`（§11.13 的 N12，与 N1 同一类）。
+    /// movzbl、在并行下发 movsbl。
     pub ty: Type,
     /// 已机化好的初始化字节（与 `GlobalVar::init` 同形）。少了它，worker 就无法像串行
     /// 那样从初值折叠。
@@ -963,7 +979,7 @@ pub struct ParallelEmitCtx {
     pub function_sections: bool,
     pub emit_asm_text: bool,
     pub debug_level: u8,
-    /// 优化档。并行发射下**必须**跟着快照下行：护栏（S4/A2）读它，worker 里丢了它
+    /// 优化档。并行发射下**必须**跟着快照下行：护栏读它，worker 里丢了它
     /// 就是「同一个源文件在并行/不并行两条路上产出不同字节」。
     pub opt_level: u8,
     pub emit_cfi: bool,
@@ -972,7 +988,7 @@ pub struct ParallelEmitCtx {
     pub globals: HashMap<String, ParallelGlobalSnap>,
     /// 静态局部变量的程序级地图（名字 mangle / 需运行时初始化集合）。
     /// 不下行时 worker 里 `is_static` 的局部走不了「实体在 data/bss」那条路，同一个
-    /// 函数的字节比串行一大截（§11.13 的 N12：实测 `static_local_arrays.c` 串行 1458B /
+    /// 函数的字节比串行一大截（实测 `static_local_arrays.c` 串行 1458B /
     /// 并行 1610B）。主 cg 在 `pre_register_static_locals()` 回填之后才取本快照，
     /// 所以 worker 拿到的就是发射点实际读到的那一份。
     pub static_local_map: crate::static_locals::StaticLocalMap,
@@ -1011,7 +1027,7 @@ pub struct ParallelEmitCtx {
     pub label_span: u32,
 }
 
-/// 一个住在 caller-saved 号里的自动绑定变量，它在帧内的**保存槽**（前置三）。
+/// 一个住在 caller-saved 号里的自动绑定变量，它在帧内的**保存槽**。
 ///
 /// 为什么存的是偏移而不是 `Spill(slot)`：发射侧存/取用的就是 `store_stack`/`load_stack`
 /// 这两个按帧内偏移工作的函数（它们也是 `Location::Stack` 走的那两个），拿偏移就不必
@@ -1028,7 +1044,7 @@ pub struct ExtHomeSave {
     pub size: usize,
 }
 
-/// 一个局部变量在**本帧**里的位置（Phase 6.2 交给 DWARF 的唯一读数）。
+/// 一个局部变量在**本帧**里的位置（交给 DWARF 的唯一读数）。
 ///
 /// 为什么需要它与它的采集点：以前 `-g` 下一个变量 DIE 都不发（`local_vars` 恒空），
 /// 而 `src/ssa/regalloc.rs` 因此必须在 `-g` 下禁止寄存器家（DWARF 只能发栈槽位置，
@@ -1043,8 +1059,8 @@ pub struct DebugVarLoc {
     pub loc: crate::location::Location,
     /// 分段位置（loclist）：`[begin_pc, end_pc)` 这段 PC 上对象其实在 `loc` 里说的地方。
     ///
-    /// 为什么必须能分段：区内家（S4）推迟一次存出时，那段区间里**真值在号里而不是在
-    /// 栈槽上**；单 `loc` 会让调试器读一个从未写过的槽（方案 §4.4 点名的就是这件事）。
+    /// 为什么必须能分段：区内家推迟一次存出时，那段区间里**真值在号里而不是在
+    /// 栈槽上**；单 `loc` 会让调试器读一个从未写过的槽（点名的就是这件事）。
     /// 空表 ⇒ 本函数只有一个位置，与木结构存在前的产物逐字节相同。
     pub ranges: Vec<DebugVarRange>,
     pub ty: crate::ast::Type,
@@ -1082,6 +1098,7 @@ pub struct FuncEmitChunk {
     /// 不回程就是「指令已经是 `%fs:` 绝对寻址、重定位却丢了」—— disp32
     /// 停在占位 0，所有 TLS 变量都读写线程指针偏移 0（实测 `-O2` 下
     /// `__thread int a=5` 读回的是 TLS 块头部，多线程测试全红）。
+    pub pending_tls_rels: Vec<(u64, String)>,
     /// 尾字节表的具体形状见 `Codegen::pending_data_rel_tails`；chunk 合并时要跟着
     /// 基址重定位走，漏掉它等于让 `addl $imm, sym(%rip)` 又写偏一个立即数长度。
     pub pending_data_rel_tails: Vec<(u64, u8)>,
@@ -1094,11 +1111,6 @@ pub struct FuncEmitChunk {
     /// `mov %rax, disp32(%rip)` 落到 `rip + elem_off` —— 函数自己的 .text 里, 写只读文本
     /// 直接段错误 (Lua `luaV_execute` 的 disptab 初始化即此形状)。
     pub pending_data_rels_with_off: Vec<(u64, String, i32)>,
-    /// TLS（local-exec）引用。**必须随 chunk 合并**（`D795`）：漏了它，worker 发的
-    /// `movq %fs:0` / `addq $sym@tpoff` / `mov %reg, %fs:sym@tpoff` 的重定位回不到主
-    /// Codegen，imm32/disp32 字段停在占位 0 上 ⇒ 所有 TLS 访问都落到「线程指针 + 0」，
-    /// 读回的是 TCB 而不是一般对象（值错，不报错）。
-    pub pending_tls_rels: Vec<(u64, String, i32)>,
     pub label_addr_refs: Vec<(u64, String)>,
     pub pending_custom_sec_rels: Vec<CustomSecRel>,
     pub pushsection_code_ranges: Vec<(u64, u64, usize, u64)>,
@@ -1110,6 +1122,9 @@ pub struct FuncEmitChunk {
     pub pushsection_label_offsets: HashMap<String, (usize, u64)>,
     /// 内联 asm RIP-relative 引用内部标号的待结算表（同 `Codegen` 同名字段）。
     pub pending_asm_internal_symdisp_rels: Vec<(u64, String)>,
+    /// 内联 asm「符号位移 + 寄存器基址」的 disp32 待结算表（同 `Codegen` 同名字段）。
+    /// **必须随 chunk 合并**，且位置在 chunk 内已基址重定位。
+    pub pending_asm_abs32_rels: Vec<(u64, String, i32)>,
     pub extra_sections: Vec<elf::ElfSection>,
     pub custom_sec_indices: HashMap<String, usize>,
     /// C++ 零成本异常: 本 chunk 函数的 **CFI 事实**。
@@ -1122,21 +1137,21 @@ pub struct FuncEmitChunk {
     /// worker 内归档, 偏移相对 chunk 代码起点, 合并时加上落位基址)。
     pub eh_funcs: Vec<crate::codegen::x86_64::eh_tables::EhFuncInfo>,
     pub disasm_calls: HashMap<u64, String>,
-    /// Phase 6.2：本 chunk 函数的「局部 → 位置」表（只在 `-g` 下非空）。不随 chunk
+    /// 本 chunk 函数的「局部 → 位置」表（只在 `-g` 下非空）。不随 chunk
     /// 带回，并行 `-g` 构建里由 worker 发的那些函数就一个变量 DIE 都没有 ——
-    /// 与 N1/N12 同一族（函数级事实只存在于主 Codegen），所以必须带。
+    /// 函数级事实只存在于主 Codegen，所以必须带。
     pub debug_var_facts: Vec<(String, Vec<DebugVarLoc>)>,
-    /// Phase 6.2：本 chunk 采集的**行号条目**（只在 `-g` 下非空），PC 相对 chunk 代码起点。
+    /// 本 chunk 采集的**行号条目**（只在 `-g` 下非空），PC 相对 chunk 代码起点。
     ///
     /// 三张表都必须带回：`-O2` 起默认走并行发射（`cli.rs` 的 `opt >= 2`），而
     /// `.debug_line` 只由主 Codegen 的这三张表拼装（`backend.rs::build_debug_sections`）。
     /// 不带回就是「`-g -O0` 有语句行、`-g -O2` 整张表退化成每函数一行」——`break file.c:N`
-    /// 在被 Phase 6.2 放开寄存器家的那一档（`-g -O2`）里全部绑不上，与 N1/N12/debug_var_facts
+    /// 在被放开寄存器家的那一档（`-g -O2`）里全部绑不上，与 `debug_var_facts`
     /// 同一族（函数级事实只存在于 worker，没有回程）。
     pub stmt_line_entries: Vec<(u64, u32)>,
     pub asm_line_entries: Vec<(u64, u64, u32)>,
     pub asm_insn_debug_entries: Vec<(u64, u32, u16)>,
-    /// P9 步骤 5: worker 采集的内联汇编指令日志 (chunk 相对 pc), 回主 Codegen 合并。
+    /// worker 采集的内联汇编指令日志 (chunk 相对 pc), 回主 Codegen 合并。
     pub(crate) asm_insn_log: Vec<(u64, Insn)>,
     /// worker 发射的内联汇编「编不出」透传记录 (文件/行级事实, 无需坐标换算)。
     ///
@@ -1148,9 +1163,9 @@ pub struct FuncEmitChunk {
     pub asm_passthrough: Vec<crate::codegen::shared::asm_source::AsmPassthroughRecord>,
     /// 透传文本区 (chunk 相对 pc)，合并时按 `base` 平移。
     pub asm_passthrough_regions: Vec<(u64, Vec<String>)>,
-    /// P9 方案 C: worker 采集的原生 C 指令记录 (chunk 相对 pc), 合并时加 base。
+    /// worker 采集的原生 C 指令记录 (chunk 相对 pc), 合并时加 base。
     pub(crate) insn_records: Vec<(u64, Insn)>,
-    /// P9 方案 C 临时统计 (worker 副本).
+    /// 临时统计 (worker 副本).
     pub(crate) emit_insn_stats: std::collections::HashMap<String, usize>,
     pub(crate) emit_insn_gas_hits: std::collections::HashMap<bool, usize>,
     /// rodata 增量：chunk 编译期间新增的 rodata 数据
@@ -1159,12 +1174,12 @@ pub struct FuncEmitChunk {
     pub rodata_base: u64,
     /// 本 chunk **新登记**的内部化条目 `(内容键, chunk 局部 rodata 偏移)`，按偏移升序。
     ///
-    /// 这是 N10 的唯一修复抓手。串行发射下「谁第一次写到这个键，谁就定字节位置」，
+    /// 串行发射下「谁第一次写到这个键，谁就定字节位置」，
     /// 而 worker 只看见自己的 `string_pool` 快照 ⇒ 跨 worker 重复的字符串各自落一份
     /// 字节、并且主 Codegen 的 `string_pool` 根本不知道有这回事（于是 `compile_rel`
     /// 末尾那趟「把 `string_refs` 里的键补进 rodata」又加第三份）。回传这张表，
     /// 合并阶段就能按 **源码序重放**「字节落位 + 按内容键去重」这件事本身，
-    /// 并把引用里那些按偏移的读数从 chunk 局部坐标映射到最终坐标（N10，§11.33）。
+    /// 并把引用里那些按偏移的读数从 chunk 局部坐标映射到最终坐标（N10）。
     /// 必须按偏移升序：`HashMap` 的迭代序随运行变化，直接遍历它会让产物依赖哈希随机度。
     pub pool_add: Vec<(Vec<u8>, u64)>,
     /// `-mrecord-mcount`: 本 chunk 内的 `__fentry__` 调用点 (chunk 相对 pc)。
@@ -1178,7 +1193,7 @@ pub struct FuncEmitChunk {
     /// 本 chunk 内联 asm 里 `.globl`/`.global` 点名的符号（同 `Codegen` 同名字段）。
     ///
     /// **必须随 chunk 回程**：内核 `arch/x86/include/asm/xen/hypercall.h:97`
-    /// 的 `__ADDRESSABLE_xen_hypercall` 把 `.global __SCK__xen_hypercall` 写在
+    /// `__ADDRESSABLE_xen_hypercall` 把 `.global __SCK__xen_hypercall` 写在
     /// **函数内联 asm** 里，而 `-O2` 起默认走并行发射 —— worker 的这张表不回程
     /// 就等于那条 `.global` 被静默吃掉，objtool 的 static_call 校验查不到键
     /// （`can't find static_call_key symbol`，实测 arch/x86/xen/time.o）。
@@ -1196,13 +1211,13 @@ pub struct FuncEmitChunk {
     ///
     /// 不回传 ⇒ 主 Codegen 的 `defined_funcs` 里没有嵌套函数，ELF 侧把它当外部
     /// 符号发成 UND，链接期 `undefined reference to 'inner_parent.0'`；`func_sizes`
-    /// 缺失则符号 size 退回 `compute_func_size_fallback`（§11.13 的 N1）。
+    /// 缺失则符号 size 退回 `compute_func_size_fallback`。
     pub facts: SymbolFacts,
 }
 
 /// 跨函数共享、且在 `compile_func` 期间还会**新增**的程序级符号事实。
 ///
-/// 为什么收成一张表而不是散字段：并行发射的 N1 病根就是「worker 新增的事实没有
+/// 为什么收成一张表而不是散字段：并行发射的病根就是「worker 新增的事实没有
 /// 回程」，而散字段意味着下行快照、worker 重建、chunk 结构、合并四处各自记住一份
 /// 「哪几个字段算程序级」。下行与上行共用这一个类型，将来新增一条事实只有一处可漏。
 #[derive(Clone, Default)]
@@ -1269,12 +1284,14 @@ impl Codegen {
             late_slot_budget: 0,
             max_vec_bytes: 0,
             needs_cx_band: false,
+            max_cx_bytes: 0,
             bf_rmw_max_depth: 0,
             vec_perm_level: 0,
             late_slot_used: 0,
             late_var_cursor: 0,
             frame_planned: false,
             reg_homed_names: std::collections::HashSet::new(),
+            local_scope_names: std::collections::HashSet::new(),
             eval_holding: None,
             peep_last: None,
             cmp_flags_token: false,
@@ -1306,7 +1323,6 @@ impl Codegen {
             vm_struct_size_slots: HashMap::new(),
             vm_off_scratch: Vec::new(),
             cur_func_has_vla: false,
-            cur_func_has_alloca: false,
             disptab_base_reg_sym: None,
             cur_func_is_naked: false,
             bf_rmw_depth: 0,
@@ -1376,6 +1392,7 @@ impl Codegen {
             nested_func_rename_counter: 0,
             current_func_name: String::new(),
             static_local_label_owner: None,
+            static_local_init_self: None,
             current_func_ret_ty: Type::Int,
             static_local_map: crate::static_locals::StaticLocalMap::default(),
             static_visible: HashMap::new(),
@@ -1422,6 +1439,7 @@ impl Codegen {
             pushsection_label_offsets: HashMap::new(),
             deferred_pushsection_fixups: vec![],
             pending_asm_internal_symdisp_rels: vec![],
+            pending_asm_abs32_rels: vec![],
             emit_asm_text: false,
             debug_level: 0,
             opt_level: 0,
@@ -1605,7 +1623,7 @@ impl Codegen {
                     }
                     // 嵌套函数的唯一符号名在此一次性预分配（以**唯一名**进
                     // `nested_funcs`），发射期只查不分配：并行下 worker 改不了全局
-                    // 计数，也不把新登记的事实带回来（N1）。
+                    // 计数，也不把新登记的事实带回来。
                     self.prescan_nested_names(&body.items, &f.name.name);
                 }
             }
@@ -1642,7 +1660,7 @@ impl Codegen {
             }
         }
         // `register asm` 的绑定判据要读这张表，而 `compile_rel` 里就要给定 file-scope
-        // 的家 —— 必须早于它收齐（并行 worker 由 `compile_func` 自己补收）。
+        // 家 —— 必须早于它收齐（并行 worker 由 `compile_func` 自己补收）。
         self.collect_asm_operand_names(prog);
         if self.relocatable {
             self.compile_rel(prog);
@@ -1761,8 +1779,7 @@ impl Codegen {
                 Some(pi) => {
                     // 前一次已带初始化器时保留它（重复定义由诊断负责），否则后者接管：
                     // tentative→tentative 取最后一个，tentative→真定义 必须取真定义。
-                    let prev_has_init =
-                        matches!(&prog.decls[pi], Decl::Var(p) if p.init.is_some());
+                    let prev_has_init = matches!(&prog.decls[pi], Decl::Var(p) if p.init.is_some());
                     if !prev_has_init {
                         chosen.insert(v.name.name.as_str(), i);
                     }
@@ -1772,11 +1789,37 @@ impl Codegen {
         chosen.values().copied().collect()
     }
 
+    /// 把变量别名登记到目标的 GlobalVar 名下：别名的偏移/段/尺寸就是目标的。
+    ///
+    /// `globals_raw` 是全局对象地址与尺寸的唯一真源，别名缺席时函数体里的
+    /// 访问会退化成隐式局部（栈槽），读到栈垃圾。别名链（A→B→a）迭代到
+    /// 不动点；目标不在本 TU（外部符号）的别名仍按外部引用登记。
+    fn resolve_var_aliases(&mut self, aliases: Vec<(String, String, Type)>) {
+        let mut pending = aliases;
+        while !pending.is_empty() {
+            let mut progress = false;
+            pending.retain(|(alias, target, _)| {
+                let Some(g) = self.globals_raw.get(target).cloned() else {
+                    return true;
+                };
+                self.globals_raw.insert(alias.clone(), g);
+                progress = true;
+                false
+            });
+            if !progress {
+                break;
+            }
+        }
+        for (alias, _, ty) in pending {
+            self.register_extern_object(&alias, &ty);
+        }
+    }
+
     /// ET_EXEC 模式: 生成可直接执行的 ELF
     fn compile_exec(&mut self, prog: &Program) {
         // IFUNC / CPUID 合成只在 ET_REL 路径实现（resolver 需要重定位与动态链接器
-        // 的 R_X86_64_IRELATIVE 机制）。这里绝不能“继续但发一个指向实现体的 IFUNC”
-        // —— 那正是本轮要修的静默降级缺陷的源头：符号表看上去有 IFUNC，实际没有
+        // R_X86_64_IRELATIVE 机制）。这里绝不能“继续但发一个指向实现体的 IFUNC”
+        // —— 那正是要修的静默降级缺陷的源头：符号表看上去有 IFUNC，实际没有
         // resolver，链接期只能挑一条路径，而且很可能是一条错的路径。
         if ifunc::needs_ifunc_synthesis(prog) {
             self.report_no_exec_ifunc_support();
@@ -1798,9 +1841,18 @@ impl Codegen {
         }
         // 收集全局变量 → rodata / .tdata(TLS)
         let effective = Self::effective_global_defs(prog);
+        // 变量别名（`__attribute__((alias("target")))`）不分配存储：待目标登记
+        // 完成后把它的 GlobalVar 克隆到别名名下（循环后的不动点解析）。
+        let mut alias_vars: Vec<(String, String, Type)> = Vec::new();
         for (decl_idx, decl) in prog.decls.iter().enumerate() {
             if let Decl::Var(v) = decl {
                 if v.is_extern {
+                    continue;
+                }
+                // 别名只是同一存储的另一个名字。照分配路径走会给它一块自己的
+                // 零区，代码里对别名的访问读到的是零而不是目标（tree-ssa/ssa-fre-42）。
+                if let Some(target) = &v.alias_name {
+                    alias_vars.push((v.name.name.clone(), target.clone(), v.ty.clone()));
                     continue;
                 }
                 // 同一对象的另一次声明：存储已由选中的那次（带初值的那次）分配。
@@ -1822,8 +1874,7 @@ impl Codegen {
                         self.tdata_section.push(0);
                     }
                     let offset = self.tdata_section.len() as u64;
-                    let init_data =
-                        Self::eval_global_init(self, v, sz, InitSlot::ExecTdata);
+                    let init_data = Self::eval_global_init(self, v, sz, false);
                     if let Some(ref data) = init_data {
                         self.tdata_section.extend_from_slice(data);
                         for _ in data.len()..sz {
@@ -1857,10 +1908,21 @@ impl Codegen {
                     self.rodata.push(0);
                 }
                 let offset = self.rodata.len() as u64;
-                // 字符串字面量初始化指针 (char *s = "hello"): 字符串进 rodata 池,
-                // 指针槽写入字符串 rodata 偏移 (占位), resolve 阶段修补为绝对地址。
+                // 字符串字面量初始化指针 (char *s = "hello" / void *p = &"hello"):
+                // 字符串进 rodata 池, 指针槽写入字符串 rodata 偏移 (占位),
+                // resolve 阶段修补为绝对地址。`&"x"` 与退化后的 `"x"` 是同一
+                // 地址 (C11 6.5.3.2p3)，静态槽里必须写同一个 rodata 偏移；
+                // 内核 `STATIC_LOCKDEP_MAP_INIT` 的 `.key = &"file:line"` 依赖它。
+                let init_str = v
+                    .init
+                    .as_ref()
+                    .map(crate::const_eval::unwrap_string_cast)
+                    .and_then(|e| match e {
+                        Expr::String { data, .. } => Some(data),
+                        _ => None,
+                    });
                 if matches!(&v.ty, Type::Ptr(_)) {
-                    if let Some(Expr::String { data, .. }) = &v.init {
+                    if let Some(data) = init_str {
                         // 1. 预留 8 字节指针槽 (offset 处)
                         self.rodata.extend_from_slice(&[0u8; 8]);
                         // 2. 字符串追加到 rodata 末尾 (池化去重)
@@ -1891,7 +1953,7 @@ impl Codegen {
                         continue;
                     }
                 }
-                let init_data = Self::eval_global_init(self, v, sz, InitSlot::ExecRodata);
+                let init_data = Self::eval_global_init(self, v, sz, true);
                 if let Some(ref data) = init_data {
                     self.rodata.extend_from_slice(data);
                     for _ in data.len()..sz {
@@ -1922,61 +1984,16 @@ impl Codegen {
                 }
             }
         }
+        self.resolve_var_aliases(alias_vars);
         let _rodata_size = self.rodata.len();
-        // D324 的第二枚缺陷: 这一处原先是 `.expect("no main()")` —— 一条 **panic**。
-        //
-        // 判据先摆出来: `prog` 这里已经是一枚**完整的前端产物**, 「有没有 main」是
-        // 输入程序的性质, 不是编译器内部不变量。panic 会把一次用户可见的失败变成
-        // `SIGABRT` + core dump (实测 `dcc -static nomain.c` 与 D324 的
-        // `dcc -std=c++14 d324.cpp` 都是 rc=134), 而 `-C panic=abort` 之下连「正在
-        // 编哪一枚输入」这条现场都留不下。故**不该**保留 `.expect`: 它既不是内部
-        // 不变量断言, 也不是用户可恢复的错误通道, 而是把「输入没有入口符号」这种
-        // 完全正常的拒绝当成编译器 bug 上报。
-        //
-        // 为什么这一形可达 (实测, 修复前): C 路径不会走到这里 —— `driver.rs` 对
-        // 单一输入的默认可执行请求改道宿主 `cc` (`run_with_host_link`), 于是缺 main
-        // 由宿主链接器给出 `undefined reference to 'main'` 并 rc=1 (**有界**)。而
-        //  (a) C++ 前端在 `needs_host_cc_link` 之前返回 (`run_cpp_driver`),
-        //      直接吃 ET_EXEC codegen;
-        //  (b) C 侧 `-static` / `-fbuiltin-linker` 之类同样落在非 relocatable 分支。
-        // `-shared` / `-pie` 不受影响: 它们走 `run_builtin_linker`, 不经过本函数
-        // (实测两枚都 rc=0), 所以这里**不放宽**成「没有 main 就默默发个空入口」,
-        // 也不收紧成「所有非 relocatable 产物都必须有 main」。判据只针对本函数实际
-        // 发的那条起步序列: `self.label("_start")` 之后 `self.call_label("main")`
-        // (见本函数尾部), 目标符号不存在时 ET_EXEC 无处可重定位 —— 与宿主链接器的
-        // 「undefined reference to main」是同一条语义, 只是这里由我们自己发声。
-        //
-        // 拒绝的姿态取 `report_internal_bug` 同一条通道 (Severity::Error → driver
-        // 统一非零退出), 换一个新号 E1138 而非复用 E1127 (那条是 IFUNC 专用, 语义
-        // 不同, 混用会让「为什么我的程序没有 main 却报 IFUNC」无从解释)。
-        // 「声明了 main 但没有定义」也一并拦: 旧代码的 find_map 不查 `body`, 那种
-        // 输入会一路走到 `call_label("main")` 变成另一枚 `unresolved label` panic ——
-        // 同一枚缺陷的第二个入口, 故判据按「有体」而非「有名」。
-        let has_main_definition = prog.decls.iter().any(|d| match d {
-            Decl::Func(f) => f.name.name == "main" && f.body.is_some(),
-            _ => false,
-        });
-        if !has_main_definition {
-            let declared_only = prog.decls.iter().any(|d| match d {
-                Decl::Func(f) => f.name.name == "main",
-                _ => false,
-            });
-            let msg = if declared_only {
-                "no executable entry point: `main` is declared but not defined in this translation unit"
-                    .to_string()
-            } else {
-                "no executable entry point: this translation unit has no definition of `main`"
-                    .to_string()
-            };
-            self.report_internal_bug(
-                "E1138",
-                msg,
-                "an executable needs `main`; compile with -c and link the objects, or provide a \
-                 definition of `main` (host `cc` reports the same condition as `undefined \
-                 reference to 'main'`)",
-            );
-            return;
-        }
+        let _main = prog
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Func(f) if f.name.name == "main" => Some(f),
+                _ => None,
+            })
+            .expect("no main()");
         // 收集 constructor/destructor 函数 (按 priority 排序)
         let mut ctors: Vec<(u16, String)> = prog
             .decls
@@ -2026,7 +2043,7 @@ impl Codegen {
         self.emit_insn(&Insn::mov_rm_reg(crate::codegen::shared::asm_operand::Width::B64, 5, 4)); // mov rbp, rsp
                                                                                                   // 调用 constructor 函数
         for (_p, ctor) in &ctors {
-            // P11: xor rax, rax via typed opcode (no variadic args)
+            // xor rax, rax via typed opcode (no variadic args)
             {
                 let insn = Insn::new(
                     crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -2063,7 +2080,7 @@ impl Codegen {
             }
             self.call_label(ctor);
         }
-        // P11: xor rax, rax via typed opcode (main call)
+        // xor rax, rax via typed opcode (main call)
         {
             let insn = Insn::new(
                 crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -2103,7 +2120,7 @@ impl Codegen {
         self.emit_insn(&Insn::mov_rm_reg(crate::codegen::shared::asm_operand::Width::B32, 13, 0)); // mov r13d, eax
                                                                                                    // 调用 destructor 函数
         for (_p, dtor) in &dtors {
-            // P11: xor rax, rax via typed opcode
+            // xor rax, rax via typed opcode
             {
                 let insn = Insn::new(
                     crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -2205,9 +2222,12 @@ impl Codegen {
                 }
             }
         }
-        // Phase 1: 生成代码, 收集数据
+        // 生成代码, 收集数据
         // 收集全局变量 → .data / .bss (或自定义 section)
         let effective = Self::effective_global_defs(prog);
+        // 变量别名不分配存储，循环后按目标已登记的 GlobalVar 克隆（见
+        // `resolve_var_aliases`）。
+        let mut alias_vars: Vec<(String, String, Type)> = Vec::new();
         for (decl_idx, decl) in prog.decls.iter().enumerate() {
             if let Decl::Var(v) = decl {
                 // __attribute__((alias("target"))) 只是**符号别名**，不分配存储
@@ -2220,13 +2240,15 @@ impl Codegen {
                 // 但 `extern int alias_var __attribute__((alias("real_var")))`
                 // 这类外部别名声明仍需登记成外部引用：函数体里对 alias_var 的
                 // 访问要按全局符号走，否则会退化成隐式局部（读到栈上旧值）。
-                if v.alias_name.is_some() {
+                if let Some(target) = &v.alias_name {
                     if v.is_extern && v.init.is_none() {
                         self.register_extern_object(&v.name.name, &v.ty);
+                    } else {
+                        alias_vars.push((v.name.name.clone(), target.clone(), v.ty.clone()));
                     }
                     continue;
                 }
-                // Phase 3.2: 判据读 `v.home`（IR 位置表已解析出来的家），不再独立判
+                // 判据读 `v.home`（IR 位置表已解析出来的家），不再独立判
                 // `register_name.is_some()` —— 同一事实只有一处。用户文本名仍由
                 // `resolve_asm_reg` 这一份解析器翻译；没拿到家（非法名/保留号）就继续往下
                 // 走正常存储分配，与 rel_symbols 那侧（`global_homes.contains_key`）同源。
@@ -2247,9 +2269,9 @@ impl Codegen {
                 let align = v.alignment.unwrap_or(v.ty.align()).max(1);
                 if v.is_extern && v.init.is_none() {
                     // `extern int x;` 写在 `int x = 1;` **之后**是合法重声明（C11 6.9.2p4
-                    // 的 tentative/external 链接规则 + 6.2.2p5：重复声明不改变对象的定义与
+                    // tentative/external 链接规则 + 6.2.2p5：重复声明不改变对象的定义与
                     // 存储）。旧实现在这里无条件 insert，于是这条纯声明把**已经分配好存储**
-                    // 的条目覆盖成 SHN_UNDEF：符号退化成未定义引用，重定位也指向 0。SQLite
+                    // 条目覆盖成 SHN_UNDEF：符号退化成未定义引用，重定位也指向 0。SQLite
                     // amalgamation 的 `sqlite3_io_error_pending`（27675 行定义、62858 行再
                     // extern）就是被这一步吃掉，testfixture 链接不过。
                     // 登记口径与块作用域 extern 声明共用一份（`register_extern_object`）。
@@ -2278,37 +2300,30 @@ impl Codegen {
                         self.tbss_size = off + sz as u64;
                         off
                     };
-                    // `D821`：这一圈从前只叫 scalar 那一份 `global::global_init_bytes` ⇒ 聚合体初值
-                    // （`Expr::InitList`）交 `None`：字节不进 `.tdata`、长度也不按 `sz` 补齐 ⇒ 后面每一枚
-                    // TLS 对象的偏移都叠在同一块上（实测带初值的 `struct`/数组/`union` 读回的是垃圾，
-                    // 跨线程那一形直接 `139`）。`ET_EXEC` 那一侧（`…:1296`）走的是 `eval_global_init`
-                    // ⇒ 两本账并成一本，标量那一条分支它本来也落回同一份字节编码。
-                    // 只叫 `initialized` 那一支： relocatable 的 `.tdata`/`.tbss` 是**两节**，
-                    // 不带初值的对象往 `.tdata` 补零会把 TLS 块撑大（形状本 M3 当场照出）。
-                    // `D822`：并进来的那座是**按 `ET_EXEC` 的算法**算地址的（`entry + g.offset` 那种
-                    // 绝对虚地址只在自联那一档成立）⇒ relocatable 的 TLS 槽改叫 `d822_tdata_slot_bytes`：
-                    // 字节编码器还是那几座（`global_init_bytes` / `gen_global_init_list` /
-                    // `eval_const_expr`），换了「槽在哪一节」这一格 —— 地址落成 `.rela.tdata` 的条目。
-                    let init_data = if initialized {
-                        v.init.as_ref().and_then(|init| {
-                            Self::d822_tdata_slot_bytes(self, &v.ty, init, sz)
-                        })
-                    } else {
-                        None
-                    };
-                    match &init_data {
-                        Some(bytes) => {
-                            self.tdata_section.extend_from_slice(bytes);
-                            for _ in bytes.len()..sz {
+                    if let Some(init) = &v.init {
+                        // 浮点目标: eval_full 取位模式 (double x = 1 / 1.5;),
+                        // 避免 eval 截断为 int
+                        let is_float = v.ty.is_real_float();
+                        // 聚合（InitList / 复合字面量）必须走 `eval_global_init`：
+                        // `global_init_bytes` 对它们返回 None，旧写法于是「分配了
+                        // offset 却一个字节也不 push」—— 下一个 TLS 对象拿到同一个
+                        // offset（实测 `int arr[4]` 与 `struct S st` 都是 0x40，
+                        // 互相覆盖），且 .tdata 里根本没有它们的初值。
+                        let bytes = Self::eval_global_init(self, v, sz, false)
+                            .or_else(|| global::global_init_bytes(init, sz, is_float, &v.ty));
+                        if let Some(bytes) = bytes {
+                            let n = bytes.len();
+                            self.tdata_section.extend_from_slice(&bytes);
+                            // 初始化器只覆盖到部分字段时补零到对象尺寸，
+                            // 否则后续对象的 offset 会落到初始化数据中间。
+                            for _ in n..sz {
                                 self.tdata_section.push(0);
                             }
-                        },
-                        None if initialized => {
+                        } else {
                             for _ in 0..sz {
                                 self.tdata_section.push(0);
                             }
-                        },
-                        None => {},
+                        }
                     }
                     self.globals_raw.insert(
                         v.name.name.clone(),
@@ -2381,7 +2396,7 @@ impl Codegen {
                                     self.pending_data_rodata_rels.push((
                                         cur as u64,
                                         str_off,
-                                        SlotSec::Extra(sec_idx),
+                                        Some(sec_idx),
                                     ));
                                     has_init = true;
                                 } else {
@@ -2392,28 +2407,33 @@ impl Codegen {
                                     has_init = true;
                                 }
                             },
-                            Expr::InitList { inits, .. } => {
-                                let base = self.extra_sections[sec_idx].data.len() as u64;
-                                if let Some(init_data) = self.gen_global_init_list(
-                                    &v.ty,
-                                    inits,
-                                    Some((base, SlotSec::Extra(sec_idx))),
-                                    false,
-                                ) {
-                                    self.extra_sections[sec_idx]
-                                        .data
-                                        .extend_from_slice(&init_data);
-                                    for _ in init_data.len()..sz {
+                            // 花括号列表 (含 `= (T){…}` 与包裹它的聚合转换):
+                            // 写法判据单点见 `Codegen::static_brace_list`。
+                            e if Self::static_brace_list(e).is_some() => {
+                                // 指针目标 + 聚合型字面量是退化取地址（C11 6.3.2.1p3，
+                                // 判据见 `ptr_decay_literal`）：物化匿名对象 + 发
+                                // 重定位，不能把内容当嵌套列表铺进指针槽。
+                                if Self::ptr_decay_literal(&v.ty, e) {
+                                    let base = self.extra_sections[sec_idx].data.len() as u64;
+                                    let bytes = self.eval_const_expr(
+                                        e,
+                                        Some((base, Some(sec_idx))),
+                                        sz,
+                                        &v.ty,
+                                        false,
+                                    );
+                                    self.extra_sections[sec_idx].data.extend_from_slice(&bytes);
+                                    for _ in bytes.len()..sz {
                                         self.extra_sections[sec_idx].data.push(0);
                                     }
                                     has_init = true;
                                 } else {
-                                    let inits = Self::static_brace_list(init).expect("guard 已证明");
+                                    let inits = Self::static_brace_list(e).expect("guard 已证明");
                                     let base = self.extra_sections[sec_idx].data.len() as u64;
                                     if let Some(init_data) = self.gen_global_init_list(
                                         &v.ty,
                                         inits,
-                                        Some((base, SlotSec::Extra(sec_idx))),
+                                        Some((base, Some(sec_idx))),
                                         false,
                                     ) {
                                         self.extra_sections[sec_idx]
@@ -2427,7 +2447,7 @@ impl Codegen {
                                 }
                             },
                             Expr::AddrOf { e, .. } => {
-                                // P1-6: 自定义 section 中的符号引用
+                                // 自定义 section 中的符号引用
                                 if let Expr::Ident { name: ref_name, .. } = e.as_ref() {
                                     let ref_off = self.extra_sections[sec_idx].data.len() as u64;
                                     let width = if sz <= 4 { 4 } else { 8 };
@@ -2442,7 +2462,7 @@ impl Codegen {
                                     self.pending_data64_rels.push((
                                         ref_off,
                                         ref_name.name.clone(),
-                                        SlotSec::Extra(sec_idx),
+                                        Some(sec_idx),
                                         rel_type,
                                         0,
                                     ));
@@ -2472,7 +2492,7 @@ impl Codegen {
                                         self.pending_data64_rels.push((
                                             ref_off,
                                             ref_name.name.clone(),
-                                            SlotSec::Extra(sec_idx),
+                                            Some(sec_idx),
                                             rel_type,
                                             addend,
                                         ));
@@ -2489,11 +2509,8 @@ impl Codegen {
                                 // kernel/panic.c 的 `taint_buf = init_taint_buf` 即此形状：
                                 // 链接后指针为 0，print_tainted() 在 seq_buf_init 里写
                                 // 空指针（CR2=0）。
-                                if let Some((base_name, byte_off)) =
-                                    Self::static_addr_parts(init)
-                                {
-                                    let ref_off =
-                                        self.extra_sections[sec_idx].data.len() as u64;
+                                if let Some((base_name, byte_off)) = Self::static_addr_parts(init) {
+                                    let ref_off = self.extra_sections[sec_idx].data.len() as u64;
                                     let width = if sz <= 4 { 4 } else { 8 };
                                     self.extra_sections[sec_idx]
                                         .data
@@ -2506,7 +2523,7 @@ impl Codegen {
                                     self.pending_data64_rels.push((
                                         ref_off,
                                         base_name,
-                                        SlotSec::Extra(sec_idx),
+                                        Some(sec_idx),
                                         rel_type,
                                         byte_off,
                                     ));
@@ -2517,9 +2534,7 @@ impl Codegen {
                                     if let Some(bytes) =
                                         global::global_init_bytes(init, sz, is_float, &v.ty)
                                     {
-                                        self.extra_sections[sec_idx]
-                                            .data
-                                            .extend_from_slice(&bytes);
+                                        self.extra_sections[sec_idx].data.extend_from_slice(&bytes);
                                         has_init = true;
                                     }
                                 }
@@ -2592,7 +2607,7 @@ impl Codegen {
                                     self.pending_data_rodata_rels.push((
                                         cur as u64,
                                         str_off,
-                                        SlotSec::Extra(sec_idx),
+                                        Some(sec_idx),
                                     ));
                                 } else {
                                     self.extra_sections[sec_idx].data.extend_from_slice(data);
@@ -2602,28 +2617,33 @@ impl Codegen {
                                 }
                                 has_init = true;
                             },
-                            Expr::InitList { inits, .. } => {
-                                let base = self.extra_sections[sec_idx].data.len() as u64;
-                                if let Some(init_data) = self.gen_global_init_list(
-                                    &v.ty,
-                                    inits,
-                                    Some((base, SlotSec::Extra(sec_idx))),
-                                    false,
-                                ) {
-                                    self.extra_sections[sec_idx]
-                                        .data
-                                        .extend_from_slice(&init_data);
-                                    for _ in init_data.len()..sz {
+                            // 花括号列表 (含 `= (T){…}` 与包裹它的聚合转换):
+                            // 写法判据单点见 `Codegen::static_brace_list`。
+                            e if Self::static_brace_list(e).is_some() => {
+                                // 指针目标 + 聚合型字面量是退化取地址（C11 6.3.2.1p3，
+                                // 判据见 `ptr_decay_literal`）：物化匿名对象 + 发
+                                // 重定位，不能把内容当嵌套列表铺进指针槽。
+                                if Self::ptr_decay_literal(&v.ty, e) {
+                                    let base = self.extra_sections[sec_idx].data.len() as u64;
+                                    let bytes = self.eval_const_expr(
+                                        e,
+                                        Some((base, Some(sec_idx))),
+                                        sz,
+                                        &v.ty,
+                                        false,
+                                    );
+                                    self.extra_sections[sec_idx].data.extend_from_slice(&bytes);
+                                    for _ in bytes.len()..sz {
                                         self.extra_sections[sec_idx].data.push(0);
                                     }
                                     has_init = true;
                                 } else {
-                                    let inits = Self::static_brace_list(init).expect("guard 已证明");
+                                    let inits = Self::static_brace_list(e).expect("guard 已证明");
                                     let base = self.extra_sections[sec_idx].data.len() as u64;
                                     if let Some(init_data) = self.gen_global_init_list(
                                         &v.ty,
                                         inits,
-                                        Some((base, SlotSec::Extra(sec_idx))),
+                                        Some((base, Some(sec_idx))),
                                         false,
                                     ) {
                                         self.extra_sections[sec_idx]
@@ -2637,7 +2657,7 @@ impl Codegen {
                                 }
                             },
                             Expr::AddrOf { e, .. } => {
-                                // P1-6: .data 节中的符号引用
+                                // .data 节中的符号引用
                                 // Handle &ident, &a[i], &a[i][j], &s.field, etc.
                                 if let Some((base_name, byte_off)) =
                                     global::eval_global_lvalue_offset(e, &self.globals_raw)
@@ -2655,7 +2675,7 @@ impl Codegen {
                                     self.pending_data64_rels.push((
                                         ref_off,
                                         base_name,
-                                        SlotSec::Extra(sec_idx),
+                                        Some(sec_idx),
                                         rel_type,
                                         byte_off,
                                     ));
@@ -2675,13 +2695,13 @@ impl Codegen {
                                     self.pending_data64_rels.push((
                                         ref_off,
                                         ref_name.name.clone(),
-                                        SlotSec::Extra(sec_idx),
+                                        Some(sec_idx),
                                         rel_type,
                                         0,
                                     ));
                                     has_init = true;
                                 } else if let Some((anon_name, _off)) =
-                                    global::materialize_compound_literal(self, e)
+                                    global::materialize_compound_literal(self, e, false)
                                 {
                                     // &(struct A){42,43} — C99 合法的文件地址常量
                                     let ref_off = self.extra_sections[sec_idx].data.len() as u64;
@@ -2697,7 +2717,7 @@ impl Codegen {
                                     self.pending_data64_rels.push((
                                         ref_off,
                                         anon_name,
-                                        SlotSec::Extra(sec_idx),
+                                        Some(sec_idx),
                                         rel_type,
                                         0,
                                     ));
@@ -2715,11 +2735,8 @@ impl Codegen {
                                 // kernel/panic.c 的 `taint_buf = init_taint_buf` 即此形状：
                                 // 链接后指针为 0，print_tainted() 在 seq_buf_init 里写
                                 // 空指针（CR2=0）。
-                                if let Some((base_name, byte_off)) =
-                                    Self::static_addr_parts(init)
-                                {
-                                    let ref_off =
-                                        self.extra_sections[sec_idx].data.len() as u64;
+                                if let Some((base_name, byte_off)) = Self::static_addr_parts(init) {
+                                    let ref_off = self.extra_sections[sec_idx].data.len() as u64;
                                     let width = if sz <= 4 { 4 } else { 8 };
                                     self.extra_sections[sec_idx]
                                         .data
@@ -2732,7 +2749,7 @@ impl Codegen {
                                     self.pending_data64_rels.push((
                                         ref_off,
                                         base_name,
-                                        SlotSec::Extra(sec_idx),
+                                        Some(sec_idx),
                                         rel_type,
                                         byte_off,
                                     ));
@@ -2743,9 +2760,7 @@ impl Codegen {
                                     if let Some(bytes) =
                                         global::global_init_bytes(init, sz, is_float, &v.ty)
                                     {
-                                        self.extra_sections[sec_idx]
-                                            .data
-                                            .extend_from_slice(&bytes);
+                                        self.extra_sections[sec_idx].data.extend_from_slice(&bytes);
                                         has_init = true;
                                     }
                                 }
@@ -2777,7 +2792,7 @@ impl Codegen {
                 } else {
                     self.bss_align = self.bss_align.max(align as u64);
                 }
-                let mut offset = if initialized {
+                let offset = if initialized {
                     let off = (self.data_section.len() + align - 1) & !(align - 1);
                     while self.data_section.len() < off {
                         self.data_section.push(0);
@@ -2802,7 +2817,7 @@ impl Codegen {
                             crate::codegen::shared::elf::R_X86_64_64
                         };
                         self.pending_data64_rels
-                            .push((ref_off, base_name, SlotSec::Data, rel_type, byte_off));
+                            .push((ref_off, base_name, None, rel_type, byte_off));
                         true
                     } else {
                         false
@@ -2828,7 +2843,7 @@ impl Codegen {
                                 let str_off = *self.string_pool.get(&data).unwrap();
                                 let ref_off = self.data_section.len() as u64;
                                 self.data_section.resize(ref_off as usize + 8, 0);
-                                self.pending_data_rodata_rels.push((ref_off, str_off, SlotSec::Data));
+                                self.pending_data_rodata_rels.push((ref_off, str_off, None));
                             } else {
                                 self.data_section.extend_from_slice(data);
                                 for _ in data.len()..sz {
@@ -2837,35 +2852,41 @@ impl Codegen {
                             }
                             true
                         },
-                        Expr::InitList { inits, .. } => {
-                            // `D738` 同一枚事实的第二格：**先占住本枚声明符自己的槽**，再算初始化列。
-                            // 初始化列里每物化一枚匿名对象都会把 `.data` 撑长，「先算后放」会让本枚
-                            // 符号与元素位偏移一起停在匿名对象头上（实测 `struct T t = {&(int){3}};`
-                            // ⇒ `t` 与 `.L.compound.0` 的 `st_value` 同为 0，`.data` 只有 12 字节，
-                            // 跑起来 `rc=139`；gcc 同形 16 字节、跑值 `t 8`）。
-                            let base = offset;
-                            self.data_section.resize(base as usize + sz, 0);
-                            match self
-                                .gen_global_init_list(&v.ty, inits, Some((base, SlotSec::Data)), false)
-                            {
-                                Some(init_data) => {
-                                    let n = init_data.len().min(sz);
-                                    self.data_section[base as usize..base as usize + n]
-                                        .copy_from_slice(&init_data[..n]);
-                                    if init_data.len() > sz {
-                                        self.data_section.extend_from_slice(&init_data[sz..]);
+                        // 花括号列表 (含 `= (T){…}` 与包裹它的聚合转换):
+                        // 写法判据单点见 `Codegen::static_brace_list`。
+                        e if Self::static_brace_list(e).is_some() => {
+                            // 指针目标 + 聚合型字面量是退化取地址（C11 6.3.2.1p3，
+                            // 判据见 `ptr_decay_literal`）：物化 + 重定位。
+                            if Self::ptr_decay_literal(&v.ty, e) {
+                                let base = self.data_section.len() as u64;
+                                let bytes =
+                                    self.eval_const_expr(e, Some((base, None)), sz, &v.ty, false);
+                                self.data_section.extend_from_slice(&bytes);
+                                for _ in bytes.len()..sz {
+                                    self.data_section.push(0);
+                                }
+                                true
+                            } else {
+                                let inits = Self::static_brace_list(e).expect("guard 已证明");
+                                let base = self.data_section.len() as u64;
+                                if let Some(init_data) = self.gen_global_init_list(
+                                    &v.ty,
+                                    inits,
+                                    Some((base, None)),
+                                    false,
+                                ) {
+                                    self.data_section.extend_from_slice(&init_data);
+                                    for _ in init_data.len()..sz {
+                                        self.data_section.push(0);
                                     }
                                     true
-                                }
-                                None => {
-                                    // 没算出初值 ⇒ 退占的槽还回去，交给下面 `!has_init` 那一格
-                                    self.data_section.truncate(base as usize);
+                                } else {
                                     false
                                 }
                             }
                         },
                         Expr::AddrOf { e, .. } => {
-                            // P1-6: .data 节中的符号引用
+                            // .data 节中的符号引用
                             // Handle &ident, &a[i], &a[i][j], &s.field, etc.
                             if let Some((base_name, byte_off)) =
                                 global::eval_global_lvalue_offset(e, &self.globals_raw)
@@ -2880,7 +2901,7 @@ impl Codegen {
                                     crate::codegen::shared::elf::R_X86_64_64
                                 };
                                 self.pending_data64_rels
-                                    .push((ref_off, base_name, SlotSec::Data, rel_type, byte_off));
+                                    .push((ref_off, base_name, None, rel_type, byte_off));
                                 true
                             } else if let Expr::Ident { name: ref_name, .. } = e.as_ref() {
                                 // Fallback for function pointers and other symbols not in globals
@@ -2896,19 +2917,16 @@ impl Codegen {
                                 self.pending_data64_rels.push((
                                     ref_off,
                                     ref_name.name.clone(),
-                                    SlotSec::Data,
+                                    None,
                                     rel_type,
                                     0,
                                 ));
                                 true
                             } else if let Some((anon_name, _off)) =
-                                global::materialize_compound_literal(self, e)
+                                global::materialize_compound_literal(self, e, false)
                             {
                                 // &(struct A){42,43} — C99 合法的文件地址常量
-                                // `D738`：物化已经把 `.data` 撑长，本枚声明符的槽在**新尾部**；
-                                // 沿用上面捕获的 `offset` 会让符号指向匿名对象自己。
                                 let ref_off = self.data_section.len() as u64;
-                                offset = ref_off;
                                 let width = if sz <= 4 { 4 } else { 8 };
                                 self.data_section
                                     .resize(ref_off as usize + sz.max(width), 0);
@@ -2918,7 +2936,7 @@ impl Codegen {
                                     crate::codegen::shared::elf::R_X86_64_64
                                 };
                                 self.pending_data64_rels
-                                    .push((ref_off, anon_name, SlotSec::Data, rel_type, 0));
+                                    .push((ref_off, anon_name, None, rel_type, 0));
                                 true
                             } else {
                                 false
@@ -2942,7 +2960,7 @@ impl Codegen {
                                 self.pending_data64_rels.push((
                                     ref_off,
                                     ref_name.name.clone(),
-                                    SlotSec::Data,
+                                    None,
                                     rel_type,
                                     0,
                                 ));
@@ -2988,6 +3006,7 @@ impl Codegen {
                 );
             }
         }
+        self.resolve_var_aliases(alias_vars);
 
         // 文件级 asm 先发射到 .text
         for decl in &prog.decls {
@@ -3187,7 +3206,7 @@ impl Codegen {
 
         // 字符串引用 → rodata 定址的前置条件：每个被引用过的内容键都已在池里。
         //
-        // N10: 这里原本是一趟「兜底补拷贝」—— 把 `string_refs` 里还没进池的键再
+        // 这里原本是一趟「兜底补拷贝」—— 把 `string_refs` 里还没进池的键再
         // `extend` 进 `rodata`。它把并行发射的「漏登记」掩盖成「产物看起来合法但
         // `.rodata` 多存一份」：旧 `merge_func_chunk` 从不把 chunk 的新键写回主
         // `string_pool`，于是每个被引用过的字符串都会在这里再落一份字节（实测
@@ -3236,12 +3255,7 @@ impl Codegen {
         let move_ranges: Vec<(u64, u64, usize, u64)> = custom_func_ranges
             .iter()
             .map(|(_, emitted_start, emitted_size, sec_idx, sec_off)| {
-                (
-                    *emitted_start,
-                    *emitted_size as u64,
-                    *sec_idx as usize,
-                    *sec_off,
-                )
+                (*emitted_start, *emitted_size as u64, *sec_idx as usize, *sec_off)
             })
             .chain(self.pushsection_code_ranges.iter().copied())
             .collect();
@@ -3260,21 +3274,21 @@ impl Codegen {
         self.emit_ifunc_synthesis(prog);
         crate::debug::dbg_rss("cg-ifunc");
         // 所有标签已发射完成后, 先修补本地跳转, 并把最终仍未解析
-        // 的 asm 符号跳转转换为 pending code relocation。符号表收集
-        // 依赖 pending_code_rels 中的外部符号, 所以必须先于 Phase 2。
+        // asm 符号跳转转换为 pending code relocation。符号表收集
+        // 依赖 pending_code_rels 中的外部符号, 所以必须先于符号表收集。
         self.patch_local_jumps(&move_ranges);
 
         // C++ 零成本异常: LSDA 必须在符号表定稿之前落位 —— FDE 的 LSDA 字段要
         // 引用 `.gcc_except_table` 节符号, 而局部符号只能排在全局符号之前。
         self.assemble_eh_lsda();
-        // Phase 2: 收集所有符号 (STN_UNDEF → LOCAL → GLOBAL)。
+        // 收集所有符号 (STN_UNDEF → LOCAL → GLOBAL)。
         // 自 monolith 恢复的完整 ET_REL symtab 构建 (elf/rel_symbols.rs)：
         // 含 asm 函数符号、alias/target_clones 变体、嵌套函数、__mcount_loc、
         // pushsection 标签符号、section 符号与 implicit UND。迁移期间曾被
         // 降级为复用 exec 路径的 collect_exec_symbols (仅剩死代码变量循环)。
         self.collect_rel_symbols(prog, &custom_func_offsets);
         crate::debug::dbg_rss("cg-collect-symbols");
-        // Phase 3 (自 monolith 恢复): 符号表定稿后发射 ET_REL 重定位、
+        // 符号表定稿后发射 ET_REL 重定位、
         // init/fini_array 节与自定义节重定位搬迁。
         self.emit_rel_relocations(prog, &custom_func_ranges);
         crate::debug::dbg_rss("cg-rel-relocations");
@@ -3429,9 +3443,10 @@ impl Codegen {
                     let (sec, sec_off) = Self::final_text_loc(dst, move_ranges);
                     let symbol = match sec {
                         1 => Some(".text".to_string()),
-                        n if n >= 7 => {
-                            self.extra_sections.get((n - 7) as usize).map(|s| s.name.clone())
-                        },
+                        n if n >= 7 => self
+                            .extra_sections
+                            .get((n - 7) as usize)
+                            .map(|s| s.name.clone()),
                         _ => None,
                     };
                     match symbol {
@@ -3461,7 +3476,7 @@ impl Codegen {
                 let src_next = src_at + (p.next_ip - p.at);
                 let (dst_sec, dst_pos) = Self::final_text_loc(dst, move_ranges);
                 // 报障用的逐跳决策（`DCC_DBG_XJUMP=1`）：每条待回填的本地跳转都打一行，
-                // 重点是「两边命中哪个区间、走了写死位移还是发重定位」。本轮就是靠它
+                // 重点是「两边命中哪个区间、走了写死位移还是发重定位」。靠它
                 // 抓到 `move_ranges` 字段错位的（两边总是被算成同一个不存在的节号，
                 // 于是跨节跳转全被写死位移），靶子是 `arch/x86/kernel/traps.o` 的
                 // `.altinstr_replacement+0x2f/0x34/0x39/0x3e`。只读不改产物字节。
@@ -3584,6 +3599,67 @@ impl Codegen {
                 addend: target_off as i64 - 4,
             });
         }
+
+        // 内联 asm「符号位移 + 寄存器基址」（`sym(%rax)` / `16+sym(%rax)` /
+        // `sym(,%rdi,8)`）的 disp32：符号的**绝对地址**，与 GAS 一致发
+        // `R_X86_64_32S`（PC32 是 RIP 相对的语义，在这里全错）。
+        //   * 外部符号：直接进 `pending_code_rels`，addend = 用户加数；
+        //   * 编译器自造标号：按「目标节符号 + 节内偏移 + 用户加数」结算
+        //     （`.L` 不进 symtab，同 `pending_asm_internal_symdisp_rels` 口径，
+        //     只是没有 PC32 的 -4）。
+        for (disp_pos, sym, user_addend) in std::mem::take(&mut self.pending_asm_abs32_rels) {
+            if Self::is_internal_label(&sym) || self.pushsection_label_offsets.contains_key(&sym) {
+                let target: Option<(u16, u64)> = self
+                    .pushsection_label_offsets
+                    .get(&sym)
+                    .map(|&(sec_idx, off)| ((sec_idx + 7) as u16, off))
+                    .or_else(|| {
+                        self.labels
+                            .get(&sym)
+                            .map(|&pos| Self::final_text_loc(pos, move_ranges))
+                    });
+                let Some((target_sec, target_off)) = target else {
+                    self.report_internal_bug(
+                        "E1102",
+                        format!(
+                            "inline asm ABS32 operand at .text+{:#x} references internal label \
+                             '{}' which is never defined in this TU",
+                            disp_pos, sym
+                        ),
+                        "a compiler-generated .L label must be defined by the asm block emitter",
+                    );
+                    continue;
+                };
+                let section = match target_sec {
+                    1 => ".text".to_string(),
+                    n if n >= 7 => self.extra_sections[(n - 7) as usize].name.clone(),
+                    _ => {
+                        self.report_internal_bug(
+                            "E1102",
+                            format!(
+                                "internal label '{}' resolves to reserved section index {}",
+                                sym, target_sec
+                            ),
+                            "internal asm labels must live in .text or a .pushsection section",
+                        );
+                        continue;
+                    },
+                };
+                self.pending_code_rels.push(PendingCodeRel {
+                    offset: disp_pos,
+                    symbol: section,
+                    rel_type: crate::codegen::shared::elf::R_X86_64_32S,
+                    addend: target_off as i64 + user_addend as i64,
+                });
+            } else {
+                self.pending_code_rels.push(PendingCodeRel {
+                    offset: disp_pos,
+                    symbol: sym,
+                    rel_type: crate::codegen::shared::elf::R_X86_64_32S,
+                    addend: user_addend as i64,
+                });
+            }
+        }
     }
 }
 
@@ -3622,7 +3698,7 @@ mod tests {
             .collect()
     }
 
-    /// P13 阶段6：槽数超过上限的 volatile 局部不得按槽枚举。
+    /// 槽数超过上限的 volatile 局部不得按槽枚举。
     ///
     /// `volatile char big[0x100000000UL]` 的 VLA 在 `var_alloc_slots` 里是 5.4 亿槽，
     /// 逐槽插入实测把编译拖到 6 分钟 / 5.9 GB RSS（`perf_regression` 的 30 秒上限
@@ -3693,7 +3769,7 @@ mod tests {
         assert_eq!(disp, 6 - 5, "disp32 必须等于 dst - next_ip");
     }
 
-    /// Phase 5.1.c：**`Spill(槽号)` 与「同一个偏移的 `Stack` 家」必须发出逐字节相同的指令**。
+    /// **`Spill(槽号)` 与「同一个偏移的 `Stack` 家」必须发出逐字节相同的指令**。
     ///
     /// 这条对拍就是「翻译只发生在一处」的证据：三个消费臂（取地址 / 读 / 写）如果此哪个
     /// 自己拿槽号当偏移用（少翻译一次）或翻译两次（多减一层），字节流当场分叉。比直接匹配
@@ -3711,10 +3787,12 @@ mod tests {
         cg.frame_layout = LayoutMap::resolve(&FramePlan {
             temp_slots: 2,
             cs_slots: 4,
+            top_cell: true,
             var_bytes: 512,
             // 晚分配带与本用例无关（测的是 spill 翻译点），传 0 保持原有坐标
             late_slots: 0,
             sret_need: 64,
+            sret_ptr_slot: 0,
             va_slots: 0,
             static_chain_slot: 0,
             bf_rmw_reserve: 0,
@@ -3729,6 +3807,9 @@ mod tests {
         let want = cg.frame_layout.spill_off(1);
         cg.homes
             .insert("v".to_string(), (Location::Spill(1), Type::Long));
+        // Spill 家的声明不占变量槽 —— 三个消费臂拿到的坐标都来自 spill band，
+        // `var_map` 里不应再有同名条目（否则就是同一对象双份计费）。
+        assert!(!cg.var_map.contains_key("v"), "Spill 家不得同时登记变量槽");
         assert_eq!(cg.stack_home_off("v"), want, "取地址必须走 spill_off");
 
         // `code.clear()` 只是测试的隔离手法；窥孔窗口记在 `peep_last` 里，不跟着
@@ -3766,7 +3847,7 @@ mod tests {
         );
 
         // 没家时走 var_map：坐标与带里那个不同（排除「靠回退凑绿」）。这里**显式**
-        // `register_var` 而不是拿 `var_offset` 的兜底：§11.23 步 1 之后那条兜底已是
+        // `register_var` 而不是拿 `var_offset` 的兜底：那条兜底已是
         // `E1134` 后端不变量破坏，本用例不得依赖一个错路才能成立。
         cg.homes.remove("v");
         cg.register_var("v", &crate::ast::Type::Long);
@@ -3782,7 +3863,7 @@ mod tests {
         );
     }
 
-    /// §11.23 步 3：**发射期晚分配只能住在自己的带里**。
+    /// **发射期晚分配只能住在自己的带里**。
     ///
     /// 本用例把布局解算、预算、账面、到位判据四件事拉在一起对拍，因为它们只要有一件
     /// 与实际不一致，产物就会静默重叠（旧写法靠 `min_used` 夹逼避免那一幕，但夹逼本身
@@ -3800,9 +3881,11 @@ mod tests {
         cg.frame_layout = LayoutMap::resolve(&FramePlan {
             temp_slots: 2,
             cs_slots: 4,
+            top_cell: true,
             var_bytes: 128,
             late_slots: 2,
             sret_need: 64,
+            sret_ptr_slot: 0,
             va_slots: 0,
             static_chain_slot: 0,
             bf_rmw_reserve: 0,
@@ -3894,367 +3977,5 @@ mod tests {
         });
         cg.compile_func(&f, src);
         assert_eq!(cg.eval_holding, None, "compile_func 必须复位持有记录");
-    }
-
-    /// `D738` 尺：把一段 C 走到 `-c` 的收集阶段，返回可直接读事实的 Codegen。
-    fn d738_rel(src: &str) -> Codegen {
-        let mut cg = x86();
-        cg.relocatable = true;
-        let (prog, _pd) = crate::parser::parse(src.as_bytes(), "d738.c");
-        let (module, _ld) = crate::ir::lower(prog).expect("D738: 降到 IR");
-        cg.compile_module(&module);
-        cg
-    }
-
-    /// symtab 里那一枚符号 —— 链接期真正读的是它，不是 `globals_raw`。
-    fn d738_sym<'a>(cg: &'a Codegen, name: &str) -> &'a crate::codegen::shared::elf::ElfSym {
-        cg.symbols
-            .iter()
-            .find(|s| s.name == name)
-            .unwrap_or_else(|| panic!("D738: symtab 里没有 {name}"))
-    }
-
-    /// 本 TU 里所有复合字面量匿名对象的名字（键名由 `next_label` 决定，按前缀收）。
-    fn d738_anon_names(cg: &Codegen) -> Vec<String> {
-        cg.globals_raw
-            .keys()
-            .filter(|k| k.starts_with(".L.compound"))
-            .cloned()
-            .collect()
-    }
-
-    /// `D738` 行为本：**文件作用域的复合字面量是可写的静态对象**（gcc 实测把
-    /// `__compound_literal.N` 发在 `.data`）。旧形状发在只读映像里 —— 写穿 ⇒
-    /// `SIGSEGV`（退出码 139），且 `w` 的符号偏移被物化撑长的节冲掉后，指针槽里
-    /// 装的是匿名对象自己的字节。钉四件：匿名对象所在节、它的初值字节跟着搬、
-    /// 声明符自己的槽偏移与重定位同源、只读形的控制不许被搬。
-    #[test]
-    fn d738_file_scope_compound_literal_anon_object_lives_in_writable_data() {
-        // A1 指针吃数组复合字面量
-        let cg = d738_rel("int *w = (int[]){5, 6};\nint main(void){return 0;}\n");
-        let anon = cg
-            .globals_raw
-            .get(".L.compound.0")
-            .expect("A1: 匿名对象要进符号表");
-        assert_eq!(anon.section, 3, "A1: 复合字面量发在 .data；.rodata(2)/.tdata(5) 都写不进去");
-        assert!(anon.in_data_section, "A1: 地址换算也按可写节那一侧算");
-        let off = anon.offset as usize;
-        assert_eq!(
-            &cg.data_section[off..off + 8],
-            &[5, 0, 0, 0, 6, 0, 0, 0],
-            "A1: 初值字节跟着搬进可写节"
-        );
-        let w = cg.globals_raw.get("w").expect("A1: 声明符自己也要有名字");
-        assert_ne!(
-            w.offset, anon.offset,
-            "A1: 声明符的槽不许指到匿名对象身上（旧形把 5,6 当指针解引用 ⇒ 段错误）"
-        );
-        // 链接期真正读的是 symtab + rela：两枚符号各自的节与偏移都要对，
-        // 且槽上的重定位必须指向匿名对象那一枚。
-        assert_eq!(
-            (
-                d738_sym(&cg, ".L.compound.0").section,
-                d738_sym(&cg, ".L.compound.0").value
-            ),
-            (3, anon.offset),
-            "A1: 匿名符号的节与偏移必须与它自己的字节同处一地"
-        );
-        assert_eq!(
-            (d738_sym(&cg, "w").section, d738_sym(&cg, "w").value),
-            (3, w.offset),
-            "A1: `w` 的符号要指回自己的槽，不许停在匿名对象的偏移上"
-        );
-        assert!(
-            cg.data_relocations.iter().any(|r| {
-                r.offset == w.offset
-                    && r.rel_type == crate::codegen::shared::elf::R_X86_64_64
-                    && cg
-                        .symbols
-                        .get(r.sym_index as usize)
-                        .is_some_and(|s| s.name.starts_with(".L.compound"))
-            }),
-            "A1: 槽偏移与重定位必须同源，实测 {:?}",
-            cg.data_relocations
-        );
-
-        // A2 标量复合字面量取地址
-        let cg = d738_rel("int *s = &(int){7};\nint main(void){return 0;}\n");
-        let anon = cg
-            .globals_raw
-            .get(".L.compound.0")
-            .expect("A2: 标量形同样物化");
-        assert_eq!(anon.section, 3, "A2: 标量形也发在 .data");
-        assert_eq!(
-            &cg.data_section[anon.offset as usize..anon.offset as usize + 4],
-            &[7, 0, 0, 0],
-            "A2: 标量初值"
-        );
-        assert_ne!(
-            cg.globals_raw.get("s").unwrap().offset,
-            anon.offset,
-            "A2: 槽偏移同样不重叠"
-        );
-
-        // A3 结构体复合字面量取地址
-        let cg = d738_rel(
-            "struct S { int a; int b; };\nstruct S *p = &(struct S){9, 10};\nint main(void){return 0;}\n",
-        );
-        let anon = cg
-            .globals_raw
-            .get(".L.compound.0")
-            .expect("A3: 结构形同样物化");
-        assert_eq!(anon.section, 3, "A3: 结构形也发在 .data");
-        assert_eq!(
-            &cg.data_section[anon.offset as usize..anon.offset as usize + 8],
-            &[9, 0, 0, 0, 10, 0, 0, 0],
-            "A3: 结构初值字节"
-        );
-
-        // 总闸：任何一形都不许有匿名对象留在只读节 / TLS 映像里
-        for src in [
-            "int *w = (int[]){5, 6};\nint main(void){return 0;}\n",
-            "int *s = &(int){7};\nint main(void){return 0;}\n",
-            "struct S { int a; };\nstruct S *p = &(struct S){1};\nint main(void){return 0;}\n",
-            "struct T { int *q; };\nstruct T t = { (int[]){3} };\nint main(void){return 0;}\n",
-        ] {
-            let cg = d738_rel(src);
-            for name in d738_anon_names(&cg) {
-                let g = &cg.globals_raw[&name];
-                assert_eq!(
-                    g.section, 3,
-                    "总闸: {name} 落在节 {} —— 只读映像/ .tdata 都写不进去 ({src})",
-                    g.section
-                );
-                assert!(g.in_data_section, "总闸: {name} 的地址换算走错侧 ({src})");
-            }
-        }
-
-        // 控制 A4：字符串字面量的指针槽 —— 本体仍须在只读节，不许被顺手搬走
-        let cg = d738_rel("char *g = \"abc\";\nint main(void){return 0;}\n");
-        assert!(
-            d738_anon_names(&cg).is_empty(),
-            "A4: 字符串字面量不是复合字面量，不该有匿名对象"
-        );
-        assert!(
-            cg.rodata.windows(3).any(|w| w == b"abc"),
-            "A4: 字符串本体仍发在 .rodata"
-        );
-
-        // 控制 A5：具名全局数组的字节本来就在 .data
-        let cg = d738_rel("int arr[2] = {1, 2};\nint main(void){return 0;}\n");
-        let arr = cg.globals_raw.get("arr").expect("A5: 具名数组有符号");
-        assert_eq!(arr.section, 3, "A5: 具名对象本就在可写节，本站不许扰动它");
-        assert_eq!(
-            &cg.data_section[arr.offset as usize..arr.offset as usize + 8],
-            &[1, 0, 0, 0, 2, 0, 0, 0],
-            "A5: 具名初值不变"
-        );
-
-        // A6/A7 嵌套取地址形（初值列里的 `&(T){}`）：走座三那一枚方法
-        d738_expect_cl_in_data(
-            &d738_rel(
-                "struct T { int *q; };\nstruct T t = { &(int){3} };\nint main(void){return 0;}\n",
-            ),
-            "A6",
-            &[3, 0, 0, 0],
-            Some("t"),
-        );
-        d738_expect_cl_in_data(
-            &d738_rel("int *a[1] = { &(int){7} };\nint main(void){return 0;}\n"),
-            "A7",
-            &[7, 0, 0, 0],
-            Some("a"),
-        );
-
-        // A8 自带链接（ET_EXEC）那一格：座二在 `-c` 尺上量不到，只能直接问它自己
-        let mut cg = x86();
-        cg.relocatable = false;
-        let (prog, _pd) = crate::parser::parse(
-            "int *w = (int[]){5, 6};\nint main(void){ return w[1]; }\n".as_bytes(),
-            "d738.c",
-        );
-        let (module, _ld) = crate::ir::lower(prog).expect("A8: 降到 IR");
-        cg.compile_module(&module);
-        // 声明符那一格在 exec 侧不在 `data_section` 里（自有池），本站尺量不到 ⇒ 只钉
-        // 「匿名对象住进可写池」这一格；重叠那一格由 A1/A6/A7 在 `-c` 侧守。
-        d738_expect_cl_in_data(&cg, "A8", &[5, 0, 0, 0, 6, 0, 0, 0], None);
-    }
-
-    /// 一本「匿名对象的初值字节必须住在可写节、且声明符的槽是它自己那一格」的通用尺：
-    /// 节、换算侧、字节落点、`.rodata` 里不许还留着同一串字节、声明符符号不许停在匿名对象头上。
-    fn d738_expect_cl_in_data(cg: &Codegen, tag: &str, bytes: &[u8], owner: Option<&str>) {
-        let names = d738_anon_names(cg);
-        assert!(!names.is_empty(), "{tag}: 这一形要真的物化出匿名对象");
-        for name in names {
-            let g = &cg.globals_raw[&name];
-            assert_eq!(g.section, 3, "{tag}: {name} 落在节 {} —— 只读映像写不进去", g.section);
-            assert!(g.in_data_section, "{tag}: {name} 的地址换算走错侧");
-            let off = g.offset as usize;
-            assert_eq!(
-                &cg.data_section[off..off + bytes.len()],
-                bytes,
-                "{tag}: 初值字节要在 .data 里"
-            );
-            assert!(
-                !cg.rodata.windows(bytes.len()).any(|w| w == bytes),
-                "{tag}: 同一串初值字节不许还留在 .rodata"
-            );
-            let Some(owner) = owner else { continue };
-            let own = &cg.globals_raw[owner];
-            assert_ne!(
-                own.offset, g.offset,
-                "{tag}: `{owner}` 的槽与匿名对象重叠（旧形：`st_value` 同为 0）"
-            );
-            assert_eq!(
-                d738_sym(cg, owner).value, own.offset,
-                "{tag}: `{owner}` 的符号要指回自己的槽"
-            );
-        }
-    }
-
-    /// `D739` 行为本：**一枚字符串字面量摊开成数组的元素**（省略边界时大小按摊开算，
-    /// 明写边界时内容也照样摊开）—— gcc 实测 `sizeof((char[]){"xy"}) == 3`、
-    /// `(char[]){"xy"}` 的内容是 `x y \0`，本站旧形两处都交 `1` 且内容只有 `'x'`（静默错值 ⇒
-    /// 只看 `rc` 与报文量不出来，所以钉在跑值尺上；本尺从物化后的字节与符号大小读同一枚事实）。
-    #[test]
-    fn d739_string_literal_initializer_spreads_into_the_char_array_it_builds() {
-        // ① 省略边界：大小 = 摊开的元素数（含收尾 0），内容 = 摊开的字节
-        let cg = d738_rel("char *cp = (char[]){\"xy\"};\nint main(void){return 0;}\n");
-        let g = &cg.globals_raw[".L.compound.0"];
-        assert_eq!(g.size, 3, "D739: `(char[]) 带 xy` 的大小是 3，不是条目数 1");
-        let off = g.offset as usize;
-        assert_eq!(&cg.data_section[off..off + 3], b"xy\0", "D739: 内容要摊开");
-
-        let cg = d738_rel("char *cp = (char[]){\"x\"};\nint main(void){return 0;}\n");
-        let g = &cg.globals_raw[".L.compound.0"];
-        assert_eq!(g.size, 2, "D739: 一枚字符也是 2（含收尾 0）");
-        assert_eq!(&cg.data_section[g.offset as usize..g.offset as usize + 2], b"x\0");
-
-        // ② 明写边界那一形：大小本来就对，**内容**仍要摊（两格独立）
-        let cg = d738_rel("char *cp = (char[4]){\"xy\"};\nint main(void){return 0;}\n");
-        let g = &cg.globals_raw[".L.compound.0"];
-        assert_eq!(g.size, 4, "D739: 明写的边界不许被推断那一臂改写");
-        assert_eq!(&cg.data_section[g.offset as usize..g.offset as usize + 4], b"xy\0\0", "D739: 余下的位补零");
-
-        // 控制：逐枚元素的形不许被摊开那一臂扰动
-        let cg = d738_rel("char *cp = (char[]){'a', 'b', 0};\nint main(void){return 0;}\n");
-        let g = &cg.globals_raw[".L.compound.0"];
-        assert_eq!(g.size, 3, "控制: 三枚元素 ⇒ 3");
-        assert_eq!(&cg.data_section[g.offset as usize..g.offset as usize + 3], b"ab\0");
-
-        // 控制：整型数组仍按条目数
-        let cg = d738_rel("int *w = (int[]){5, 6};\nint main(void){return 0;}\n");
-        assert_eq!(cg.globals_raw[".L.compound.0"].size, 8, "控制: int[2] ⇒ 8 字节");
-
-        // `sizeof` 那一臂也读同一座：`sizeof (char[]){"xyz"} == 4`
-        let cg = d738_rel("int n = sizeof (char[]){\"xyz\"};\nint main(void){return 0;}\n");
-        let g = cg.globals_raw.get("n").expect("D739: sizeof 臂的读者要有符号");
-        assert_eq!(
-            &cg.data_section[g.offset as usize..g.offset as usize + 4],
-            &[4, 0, 0, 0],
-            "D739: `sizeof` 那一臂不许另算一份条目数"
-        );
-
-        // 具名声明符那一臂（`char sq[] = \"xy\"`）本来就对 ⇒ 改读同一座后不许退化
-        let cg = d738_rel("char sq[] = \"xy\";\nint main(void){return 0;}\n");
-        let g = cg.globals_raw.get("sq").expect("D739: 具名形要有符号");
-        assert_eq!(g.size, 3, "D739: 具名形与字面量形必须答同一枚大小");
-        assert_eq!(&cg.data_section[g.offset as usize..g.offset as usize + 3], b"xy\0");
-    }
-
-    /// `D738` 形状本：物化复合字面量共有**三座**（`global.rs` 的自由函数、
-    /// `utils.rs` 的两枚方法），每一座都必须写死「可写节」，不许留只读臂；
-    /// 声明符槽偏移的那一次复位只许在物化那一格出现一次。
-    #[test]
-    fn d738_three_seats_all_write_data_and_the_slot_offset_is_reset_once() {
-        let strip = |s: &str| -> String {
-            s.lines()
-                .filter(|l| !l.trim_start().starts_with("//"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let free = strip(include_str!("mem/global.rs"));
-        let util = strip(include_str!("emit/expr/utils.rs"));
-        let init = strip(include_str!("elf/init_list.rs"));
-        let own = strip(
-            include_str!("codegen.rs")
-                .split("\n#[cfg(test)]")
-                .next()
-                .unwrap_or(""),
-        );
-
-        // 座一：自由函数 —— 只读臂整个删掉（参数也不留，否则调用方还能选只读）
-        assert_eq!(
-            free.matches("pub fn materialize_compound_literal(cg: &mut Codegen, e: &Expr)")
-                .count(),
-            1,
-            "D738: 文件作用域那一座只许一枚签名（带 `use_rodata` 的旧形等于留一只指读节的把手）"
-        );
-        assert_eq!(
-            free.matches("cg.rodata").count(),
-            0,
-            "D738: 座一不许有只读臂（字符串字面量另有它自己的节，不归本站）"
-        );
-        assert_eq!(
-            free.matches("tdata_section").count(),
-            0,
-            "D738: 自由函数不许再往 TLS 映像里写 —— 那是只读运行期"
-        );
-        assert_eq!(
-            free.matches("let section = (base, 3u16);").count(),
-            1,
-            "D738: 座一钉 .data"
-        );
-
-        // 座二/座三：utils 的两枚方法
-        assert_eq!(
-            util.matches("self.rodata").count(),
-            0,
-            "D738: 座二/座三同样不许有只读臂"
-        );
-        assert_eq!(
-            util.matches("tdata_section").count(),
-            0,
-            "D738: 两枚方法都不许有 TLS 臂"
-        );
-        assert_eq!(
-            util.matches("let section = (base, 3u16);").count(),
-            1,
-            "D738: 座二（ET_EXEC）钉 .data"
-        );
-        assert_eq!(
-            util.matches("section: 3,").count(),
-            1,
-            "D738: 座三（ET_REL）登记一笔 .data；座二用 `let section = (base, 3u16)` 那一形，\
-             两处相加只许一笔 `section: 3,` —— 第二次登记（`AddrOf` 臂里再 insert 一份）由腿 L4/L6 \
-             量过无牙 ⇒ 已删，登记归物化那一座"
-        );
-        assert_eq!(
-            init.matches("self.materialize_compound_literal(").count(),
-            1,
-            "D738: 取地址臂只读一座，且不再自记一份事实"
-        );
-        assert_eq!(
-            init.matches("section: 3,").count(),
-            0,
-            "D738: 那一枚重复登记删了就别留壳"
-        );
-
-        // 声明符自己的槽：物化撑长节之后，偏移只许在此复位一次
-        assert_eq!(
-            own.matches("offset = ref_off;").count(),
-            1,
-            "D738: 复位只在这一格；多一处等于第二个读者在自算槽偏移"
-        );
-        assert_eq!(
-            own.matches("let mut offset = if initialized").count(),
-            1,
-            "D738: 捕获槽偏移的那一枚声明符只许一处可变"
-        );
-        assert_eq!(
-            own.matches("let base = offset;").count(),
-            1,
-            "D738: 初始化列那一臂改用「先占槽再算」，基址只许从捕获的 `offset` 来"
-        );
     }
 }

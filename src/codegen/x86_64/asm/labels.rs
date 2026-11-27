@@ -1,7 +1,6 @@
 // src/codegen/x86_64/asm/labels.rs
 /// GNU as local numeric label handling for inline assembly
 ///
-/// Extracted from src/codegen/x86_64/mod.rs (Turn 34 ASM module migration)
 /// Implements support for GNU assembler local numeric labels:
 /// - Definition: `6:` (or any N:)
 /// - Forward reference: `6f` (go to next definition of 6)

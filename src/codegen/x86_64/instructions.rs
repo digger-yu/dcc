@@ -18,13 +18,12 @@ use crate::codegen::x86_64::opcode::{
 };
 use crate::codegen::x86_64::Codegen;
 use crate::semantics::ObjectResolver;
-use crate::codegen::x86_64::SlotSec;
 
 /// 生成期新增家超出帧额度的诊断码（与 `report_internal_bug` 同一条上报通道）。
 /// 它是后端不变量破坏，不是用户代码错误；详见 `check_frame_budget`。
 const DIAG_FRAME_BUDGET: &str = "E1128";
 
-/// 单个 volatile / 段限定局部最多枚举多少个 8 字节槽（P13 阶段6）。
+/// 单个 volatile / 段限定局部最多枚举多少个 8 字节槽。
 ///
 /// 上限只与**枚举成本**有关：路径上被跟踪的槽事实本来就只有 16 个，大对象的访问又都是
 /// `[r13+base+index]` 形态（带 index 一律不算帧槽）。超过上限就整体关闭本函数的槽事实，
@@ -197,6 +196,7 @@ impl Codegen {
             + self.pending_func_rels.len()
             + self.pending_func_addr_rels.len()
             + self.pending_code_rels.len()
+            + self.pending_asm_abs32_rels.len()
             + self.pending_tls_rels.len()
             + self.pending_data64_rels.len()
             + self.pending_data_textlabel_rels.len()
@@ -234,7 +234,7 @@ impl Codegen {
             X86_64Opcode::MovRm { dst, src, .. } | X86_64Opcode::MovExt { dst, src, .. } => {
                 match (dst, src) {
                     (O::Reg(d, _), O::Mem(m)) => {
-                        Some(*d) != m.base && m.index.map_or(true, |(i, _)| i != *d)
+                        Some(*d) != m.base && m.index.is_none_or(|(i, _)| i != *d)
                     },
                     // mem ← reg：目的不碰寄存器；reg ← reg：自反形态
                     (O::Mem(_), O::Reg(_, _)) | (O::Reg(_, _), O::Reg(_, _)) => true,
@@ -310,10 +310,10 @@ impl Codegen {
                 let dst = ((bytes[0] & 1) << 3) | (bytes[1] - 0xB8);
                 return PeepKind::MovImm { dst };
             }
-            // `mov_imm` 自 S3c 体量交换起的**第三条**短形：`mov r32, imm32`（B8+r id，5 字节）
+            // `mov_imm` 的**第三条**短形：`mov r32, imm32`（B8+r id，5 字节）
             // 与它的 REX.B 形 `41 B8+r id`（6 字节）。32 位写自动零扩展高 32 位 ⇒ 目的整字
             // 被写，满足死写回删对 `MovImm` 的唯一要求（「完整写了 dst」）。不补这一臂
-            // 就是方案 §10 点名的那个坑：回删对这一形变瞎，体量省下来的又长回去。
+            // 回删就对这一形变瞎，体量省下来的又长回去。
             if bytes.len() == 5 && (0xB8..=0xBF).contains(&bytes[0]) {
                 return PeepKind::MovImm {
                     dst: bytes[0] - 0xB8,
@@ -448,16 +448,14 @@ impl Codegen {
 }
 
 impl Codegen {
-    // ========================================================================
     // Core byte emission
-    // ========================================================================
 
     /// 指令字节的**唯一追写出口**。函数体内不得再出现 `self.code.push/extend`：
     /// 求值落点的持有记录（`eval_holding`）以「又发了一条指令」为失效点，
     /// 多一个出口就等于那条事实会静默变陈旧。判据：
     /// `.work_tmp/p12_base/check_eval_base_single_source.sh`。
     ///
-    /// P9 Stage E: 私有到 crate —— 外部模块 (mem/abi 子模块) 仍可访问,
+    /// 私有到 crate —— 外部模块 (mem/abi 子模块) 仍可访问,
     /// 但不再跨 crate 暴露 (dcc 目前是单 crate, 语义等价于 `pub`).
     pub(crate) fn emit(&mut self, b: &[u8]) {
         self.emit_bytes(b);
@@ -490,7 +488,7 @@ impl Codegen {
         if self.volatile_slots_overflow {
             return;
         }
-        // A1 的输入：护栏说「callee 写不到本帧的槽」时，槽事实才能活过一次调用。
+        // 跨调用分流的输入：护栏说「callee 写不到本帧的槽」时，槽事实才能活过一次调用。
         // 护栏本身在 `crate::frame_guard`（四个清槽条件的唯一真源），这里只把它转成
         // 本模块需要的最小结论。
         let cp = crate::codegen::x86_64::blockopt::CallPolicy {
@@ -507,7 +505,7 @@ impl Codegen {
     /// 发射一条指令并返回它**实际**的起始 pc；整条被削掉（没发字节）时返回 `None`。
     ///
     /// 为什么需要它而不是发射前拿 `self.pos()`：发射入口可能在本条字节之前插入存出
-    /// （区内家 S4 的区尾回写），于是发射前算出的绝对位置会被整条推前，拿它去登记
+    /// （区内家 的区尾回写），于是发射前算出的绝对位置会被整条推前，拿它去登记
     /// 补丁就落到上一条指令中间（实测是 percpu/seg 两个夹具的 SIGILL）。
     /// 本后端所有「RIP 相对 disp32 事后修补」的登记点都必须走这里，否则“能插入”这个
     /// 前提会让那些位置全都变假。
@@ -527,10 +525,10 @@ impl Codegen {
     /// 指令记录统一发射入口 (x86_64 变长, 字节原样直写).
     #[track_caller]
     pub(crate) fn emit_insn(&mut self, insn: &crate::codegen::x86_64::insn::Insn) -> bool {
-        // P13 阶段6：块内优化的处置（不发 / 换形态 / 照原样）。
+        // 块内优化的处置（不发 / 换形态 / 照原样）。
         // `volatile_slots_overflow`（见 `note_volatile_var_slots`）为真时本函数的槽事实
         // 不可靠，整体退回窥孔：事实建不起来，转发与去重就都无从谈起。
-        // 这里取的是**规则位图**而不是旧的单调档位（批0c）：位图默认由
+        // 这里取的是**规则位图**而不是旧的单调档位：位图默认由
         // `DCC_BLOCKOPT` 的档位推得，所以上面这条归零与旧行为逐字一致。
         // 冗余 `cld` 的唯一否决点（放在块内优化**之前**：它跟块内事实无关，也不该被
         // 别的规则改判）。理由与实测基线见 `Codegen::asm_sets_direction` 的字段注释：
@@ -588,7 +586,7 @@ impl Codegen {
             crate::codegen::x86_64::blockopt::Verdict::Keep => None,
         };
         let insn = rewritten.as_ref().unwrap_or(insn);
-        // 区内家（S4）的见证点。放在块内优化之后、窥孔与 `emit_bytes` 之前，因为
+        // 区内家的见证点。放在块内优化之后、窥孔与 `emit_bytes` 之前，因为
         // 这一层能否决发射（推迟存出 = 整条不发），也能改形态（帧读 → 寄存器读）；
         // 而它自己发的字节靠 `in_witness` 防重入。
         //
@@ -708,7 +706,7 @@ impl Codegen {
                 let dead_pc: Option<u64> = match (
                     overwritten,
                     self.peep_last.as_ref().map(|l| l.pc),
-                    self.peep_last.as_ref().map_or(false, |l| l.carries_reloc),
+                    self.peep_last.as_ref().is_some_and(|l| l.carries_reloc),
                 ) {
                     // 上一条带符号补丁 ⇒ 绝不回删：truncate 只能退字节，退不了已
                     // 记进台账的那条补丁位置，链接期那个位置会被当成 disp32 写出去。
@@ -778,20 +776,20 @@ impl Codegen {
                         }
                     }
                 }
-                // P9 方案 C: 在发射前记下 pc, 发射后把 (pc, insn) 追加进 insn_records.
+                // 在发射前记下 pc, 发射后把 (pc, insn) 追加进 insn_records.
                 // 这张表是 -S 渲染器 (build_asm_output_v2) 的唯一真源, 不再走 disasm.
                 // 不改变发射字节 —— 只是多写一份 (pc, insn) 到 Vec, 对 .text 段零影响.
                 let pc = self.code.len() as u64;
                 // 这里不得在本条字节之前插任何东西：段前缀（`Insn::seg_prefix` 那一族）是
                 // 单独一条 1 字节指令，在它与其那条访问之间插字节，前缀就会去修饰插入的那条，
-                // 而真正的访问失去段重叠。区内家（S4）因此做成零插入（见 `region.rs` 头部）。
+                // 而真正的访问失去段重叠。区内家因此做成零插入（见 `region.rs` 头部）。
                 self.emit_bytes(&bytes);
                 // 块内事实：本条（可能是替换后的形态）对寄存器与帧槽的影响。
                 self.observe_block(insn);
                 // push/pop 配对追踪 (见 `stack_shift` 字段注释): 只认类型化
                 // Stack 指令 —— 那是本后端全部函数内 push/pop 的发射形态
                 // (`Codegen::push/pop` 与各原始站点都构造它)。裸 `cg.emit`
-                // 的 0x50-0x5F 站点 (序章/epilogue/零初始化) 都在调用发生前
+                // 0x50-0x5F 站点 (序章/epilogue/零初始化) 都在调用发生前
                 // 配平, 不参与本计数。
                 match &insn.op {
                     crate::codegen::x86_64::opcode::X86_64Opcode::Stack {
@@ -815,7 +813,7 @@ impl Codegen {
                 if let Some(delta) = Self::rsp_imm_delta(&bytes) {
                     self.stack_shift += delta;
                 }
-                // P9 fallback 清零: gas_text 为 None 时, 现场用 op.render() 兜底填充.
+                // gas_text 为 None 时, 现场用 op.render() 兜底填充.
                 // 这样 -S 渲染器 100% 走 record 直出, 不再需要 disasm_one 反推.
                 // 只补 /* raw */ 这种占位文本: 真正带 mnemonic 的 Raw (nop 等) 会出真实助记符.
                 let mut rec = insn.clone();
@@ -844,7 +842,7 @@ impl Codegen {
         }
     }
 
-    /// P12-A: 断言一条类型化指令必然编码成功的发射入口。
+    /// 断言一条类型化指令必然编码成功的发射入口。
     ///
     /// 背景: `emit_insn` 返回 `false` (encode 返回 None) 曾被 160+ 处
     /// `let _ = self.emit_insn(..)` 静默丢弃, 导致编码器不支持某形态时整条
@@ -861,15 +859,13 @@ impl Codegen {
         );
     }
 
-    /// 「刚求出来的值在哪个号里」的读接口（前置一·下）。`None` 就是「没有这个事实」，
+    /// 「刚求出来的值在哪个号里」的读接口。`None` 就是「没有这个事实」，
     /// 而不是「猜一个」—— 调用方宁可自己再求值一次，也不得拿陈旧值往下算。
     pub fn eval_held(&self) -> Option<crate::location::RegId> {
         self.eval_holding
     }
 
-    // ========================================================================
     // Label management
-    // ========================================================================
 
     pub fn fresh_label(&mut self) -> String {
         let n = self.next_label;
@@ -889,13 +885,13 @@ impl Codegen {
     }
 
     /// 本函数的用户标签在 AST 里被多少条跳转指着；不是本函数发射空间里的名字时返
-    /// `None`（= 不参与 A2 的任何放宽）。
+    /// `None`（= 不参与标签汇合的任何放宽）。
     ///
     /// 为什么必须拿发射名去问 AST 名：用户标签的发射形是 `.Ll_<函数名>_.<标签>`
     /// （`c_label_to_asm`，分隔符 `_.` 保证 `func+label` 拼接唯一，见那里的
     /// libata-pmp 撞名案例），它仍以 `.L` 开头，所以上面那条「`.L` 就是后端自造」的
     /// 谓词在这里**不能用**（用了会把每一个用户标签都当成看不见 CFG 的内部标签，
-    /// 实测就是 A2 两个读数一直为零的原因）。反过来，`fresh_label()` 造的 `.L<数字>`
+    /// 实测就是两个读数一直为零的原因）。反过来，`fresh_label()` 造的 `.L<数字>`
     /// 才是真正的后端自造名：它们的 CFG 在 AST 里不存在 ⇒ `None` ⇒ 必须整体清。
     fn a2_required_edges(&self, asm_name: &str) -> Option<u32> {
         let mine = format!(".Ll_{}_.", self.current_func_name);
@@ -937,14 +933,14 @@ impl Codegen {
             }
             self.rsp_below_frame_line = None;
         }
-        // 区的边界（方案 §3 S4 四个插入点里的「区划分」）：先 flush 再登记标号，
+        // 区的边界（四个插入点里的「区划分」）：先 flush 再登记标号，
         // 那几条存出才属于上一个区。必须在 `labels.insert` 之前，否则存出会被算进新区。
         self.region_at_label(name);
         self.labels.insert(name.to_string(), self.pos());
         // 标签是控制流的汇合点：它之前的「上一条指令」可能从别处跳进来，
         // 也可能就是某个前向跳转的落点，不能再当作窥孔的左邻。
         self.peep_last = None;
-        // A2（`R_LABELJOIN`）的判据：「L 有几条入边」在本函数**发射之前**就能定完
+        // 标签汇合（`R_LABELJOIN`）的判据：「L 有几条入边」在本函数**发射之前**就能定完
         // （`frame_guard::jump_edges`），所以「L 的前驱集是否已经看全」不是事后推而是先验
         // 结论。已看全的标签上，事实按取交保留；完全没人跳的标签上，事实照旧全留。
         //
@@ -1027,22 +1023,20 @@ impl Codegen {
         );
     }
 
-    // ========================================================================
     // Jump / branch instructions
-    // ========================================================================
 
     pub fn jmp_rel32(&mut self, target: &str, kind: JumpKind) {
-        // 区的出口（方案 §3 S4）：**任何**跳转都结束本区，条件跳转也算。
+        // 区的出口：**任何**跳转都结束本区，条件跳转也算。
         //
         // 为什么不能只算 `Jmp`：`jcc` 的落空边确实还在同一个区里，但**已取边**不是。
         // 只在 `Jmp` 上 flush 会让一条件分支带走一个未写回的家：实测
         // `vrp_wide_literal_cmp.c` 在 -O1 下错在这里 —— `a` 的存出被推迟进 %rbx，
         // `jg .L0` 取边进了 `.L1` 的 `mov -72(%r13),%rax`，而那个内存位置从未被写过。
         // 代价是每个分支前多若干次存出；区域家天然只在长直线上有意义，
-        // 这也是它默认不开的一部分原因（零插入版的默认关读数见报告 §6.16.1，
-        // 定位与推导见方案 §12.6）。
+        // 这也是它默认不开的一部分原因（零插入版的默认关读数见，
+        // 定位与推导见）。
         self.region_flush();
-        // A2 取交那一臂的边出口：把「本条跳转带走的事实」按目标标签累积成交集。
+        // 取交那一臂的边出口：把「本条跳转带走的事实」按目标标签累积成交集。
         self.a2_contribute(target);
         let at = self.pos();
         let (bytes, mnem): (Vec<u8>, &str) = if kind == JumpKind::Jmp {
@@ -1122,9 +1116,7 @@ impl Codegen {
         Some(k)
     }
 
-    // ========================================================================
     // MOV instructions
-    // ========================================================================
 
     pub fn mov(&mut self, dst: u8, src: u8) {
         // mov dst, src: 使用 0x8B (mov r64, r/m64) 使 dst 在 reg 字段, src 在 r/m 字段
@@ -1153,7 +1145,7 @@ impl Codegen {
         let modrm = 0xC0u8 | ((dst & 7) << 3) | (src & 7);
         match sz {
             1 | 2 => {
-                // P11: 收敛到 MovExt (movzx r32, r8/r16).
+                // 收敛到 MovExt (movzx r32, r8/r16).
                 use crate::codegen::x86_64::opcode::Operand as O;
                 let from = if sz == 1 { Width::B8 } else { Width::B16 };
                 let mnemonic = if sz == 1 { "movzbl" } else { "movzwl" };
@@ -1295,12 +1287,10 @@ impl Codegen {
         ));
     }
 
-    // ========================================================================
     // Stack instructions
-    // ========================================================================
 
     pub fn push(&mut self, reg: u8) {
-        // P11 O4: 类型化 Stack{Push, B64, Reg(reg)}. encode() 已按 reg 号合并:
+        // 类型化 Stack{Push, B64, Reg(reg)}. encode() 已按 reg 号合并:
         //   reg<8:  0x50 + reg
         //   reg>=8: 0x41, 0x50 + (reg & 7)
         let gas = format!("push {}", GAS_REG64[(reg & 15) as usize]);
@@ -1318,7 +1308,7 @@ impl Codegen {
     }
 
     pub fn pop(&mut self, reg: u8) {
-        // P11 O4: 类型化 Stack{Pop, B64, Reg(reg)}. encode() 已按 reg 号合并:
+        // 类型化 Stack{Pop, B64, Reg(reg)}. encode() 已按 reg 号合并:
         //   reg<8:  0x58 + reg
         //   reg>=8: 0x41, 0x58 + (reg & 7)
         let gas = format!("pop {}", GAS_REG64[(reg & 15) as usize]);
@@ -1336,7 +1326,7 @@ impl Codegen {
     }
 
     pub fn store_rsp_qword(&mut self, reg: u8, off: usize) {
-        // P11 O4: 类型化 MovRm{ rip_relative: false,B64, [rsp+off], reg}. encode() 自处理 SIB
+        // 类型化 MovRm{ rip_relative: false,B64, [rsp+off], reg}. encode() 自处理 SIB
         // (rm=4=rsp) / disp8 / disp32 / REX.R.
         let gas =
             format!("mov {}, {}", GAS_REG64[(reg & 15) as usize], gas_mem_disp(4, off as i64));
@@ -1355,7 +1345,7 @@ impl Codegen {
     }
 
     pub fn load_rsp_qword(&mut self, reg: u8, off: usize) {
-        // P11 O4: 类型化 MovRm{ rip_relative: false,B64, reg, [rsp+off]}. encode() 自处理 SIB
+        // 类型化 MovRm{ rip_relative: false,B64, reg, [rsp+off]}. encode() 自处理 SIB
         // (rm=4=rsp) / disp8 / disp32 / REX.R.
         let gas =
             format!("mov {}, {}", gas_mem_disp(4, off as i64), GAS_REG64[(reg & 15) as usize]);
@@ -1373,9 +1363,7 @@ impl Codegen {
         self.emit_insn(&insn);
     }
 
-    // ========================================================================
     // R13-relative addressing (frame pointer alternative)
-    // ========================================================================
 
     pub fn emit_lea_r13(&mut self, reg: u8, off: i64) {
         if Self::fits_disp32(off) {
@@ -1436,9 +1424,7 @@ impl Codegen {
         }
     }
 
-    // ========================================================================
     // Stack frame variable management
-    // ========================================================================
 
     pub fn var_offset(&mut self, name: &str) -> i64 {
         if let Some(&(off, _)) = self.var_map.get(name) {
@@ -1446,7 +1432,7 @@ impl Codegen {
         }
         // 兜底路径必须是**异常**而不是常规：一个没在规划期登记的名字在这里只能按
         // `Type::Int` 猜一个槽（非 int 的对象因此被按错宽度存取），而且晚分配带的容量
-        // 也因此无法预知（§11.23）。规划期现在已经把体内被引用的名字都登过
+        // 也因此无法预知。规划期现在已经把体内被引用的名字都登过
         // （`plan_late_slot_budget`），所以走到这里就是后端不变量破坏：点名，本次
         // 编译失败（Error 级诊断），仍分配一个槽只为让后续流程不崩。
         self.report_internal_bug(
@@ -1471,7 +1457,7 @@ impl Codegen {
 
     pub fn store_stack(&mut self, reg: u8, off: i64) {
         if Self::fits_disp32(off) {
-            // P11 O6: 收敛到 MovRm{ rip_relative: false,B64, [r13+off], reg}. encode() 自处理
+            // 收敛到 MovRm{ rip_relative: false,B64, [r13+off], reg}. encode() 自处理
             // REX.W/B (r13 base) / REX.R (reg) / ModRM disp8|disp32.
             // 原手写: 49|rex_r, 0x89, modrm(disp8/disp32).
             use crate::codegen::shared::asm_operand::Width as W;
@@ -1526,7 +1512,7 @@ impl Codegen {
     /// 必须走这条。ModRM/SIB 交给 `emit_reg_indirect_modrm`，因此 base 可以是任意
     /// GP（含需要 SIB 的 rsp/r12 与需要 disp8 的 rbp/r13）。
     pub fn store_reg_to_ptr(&mut self, src: u8, base: u8, sz: usize) {
-        // P11 O6: 收敛到 MovRm{ rip_relative: false,width, [base], src}. encode() 自处理 REX.R/B /
+        // 收敛到 MovRm{ rip_relative: false,width, [base], src}. encode() 自处理 REX.R/B /
         // need_high_byte (spl/bpl/sil/dil 需 REX) / SIB (rsp=4 base) / mod=00.
         use crate::codegen::shared::asm_operand::Width as W;
         let width = match sz {
@@ -1638,7 +1624,7 @@ impl Codegen {
             return;
         }
         if Self::fits_disp32(off) {
-            // P11 O6: 收敛到 MovExt / MovRm typed opcode. 与原手写逐字节对齐:
+            // 收敛到 MovExt / MovRm typed opcode. 与原手写逐字节对齐:
             //   size=1: MovExt{ rip_relative: false,sign=false, from=B8, to=B32, reg, [r13+off]}  (0F B6)
             //   size=2: MovExt{ rip_relative: false,sign=false, from=B16, to=B32, reg, [r13+off]} (0F B7)
             //   size=4: MovRm{ rip_relative: false,B32, reg, [r13+off]}                          (8B)
@@ -1761,7 +1747,7 @@ impl Codegen {
             REG16 as GAS_REG16, REG32 as GAS_REG32, REG64 as GAS_REG64, REG8 as GAS_REG8,
         };
         let emit_direct = |this: &mut Self, src_reg: u8, offset: i64, size: usize| {
-            // P11 O6: 收敛到 MovRm{ rip_relative: false,width, [r13+offset], src_reg}. encode() 自处理
+            // 收敛到 MovRm{ rip_relative: false,width, [r13+offset], src_reg}. encode() 自处理
             // 0x66 前缀 / REX.W/B / ModRM disp8|disp32.
             // B8 说明: base=r13(13)>=8 → REX.B 恒发, 与手写 0x41|rex_r 等价.
             let width = match size {
@@ -1862,14 +1848,14 @@ impl Codegen {
     /// （0x05）；而 rm==4（%rsp/%r12）在 mod=00 下必须带 SIB、rm==5（%rbp/%r13）在
     /// mod=00 下是 disp32 绝对寻址 —— 后两条由 [`Self::emit_reg_indirect_modrm`] 单源承担。
     ///
-    /// 为什么要有这个入口：站点以前手写 `((dst&7)<<3)|(dst&7)`，既不发 REX 也不发 SIB，
-    /// 于是 dst<8 时逐字正确、dst 落在 4/5/12/13 时读的是**别人的地址**。P12/P16 把家与
+    /// 站点以前手写 `((dst&7)<<3)|(dst&7)`，既不发 REX 也不发 SIB，
+    /// 于是 dst<8 时逐字正确、dst 落在 4/5/12/13 时读的是**别人的地址**。把家与
     /// 右操作数暂存号灌进高位寄存器之后，这条从死分支变成常走分支（实测
     /// `tests/fixtures/c/seg_object_body.c` 的 `gs.b += 4` 在 -O0 直接 SIGSEGV：地址算进
     /// %r8，装载却按 `(%rax)` 读，而 %rax 当时是右操作数 4）。dst<8 时发出的字节与旧
     /// 写法逐字相同（三档哈希是裁判）。
     pub fn emit_load_self_typed(&mut self, size: usize, is_signed: bool, dst: u8) {
-        // 位序: 自反 ModRM, 同一个号既在 reg 又在 r/m ⇒ 两个扩展位都要置, 判据见 §7.21
+        // 位序: 自反 ModRM, 同一个号既在 reg 又在 r/m ⇒ 两个扩展位都要置, 判据见
         let rb = if dst >= 8 { 0x05 } else { 0u8 };
         let reg64 = crate::codegen::x86_64::emit::gas::REG64[(dst & 15) as usize];
         let reg32 = crate::codegen::x86_64::emit::gas::REG32[(dst & 15) as usize];
@@ -1960,7 +1946,7 @@ impl Codegen {
 
     /// 目标导向的标量载入：地址在 `base` 号里、结果落 `dst`、`disp` 是常量偏移。
     ///
-    /// 与 [`Self::emit_load_mem_typed`] 的分工（方案 §3 P1 的第一条管道）：后者是「地址恒在
+    /// 与 [`Self::emit_load_mem_typed`] 的分工：后者是「地址恒在
     /// `%rax`、结果恒在 `%rax`」的老约定，保留给没改写的调用点；本函数只服务能直接给出
     /// base/dst 的调用点。两类形状不合并是为了不把 14 个调用点一次摊成语义面。
     ///
@@ -2077,9 +2063,7 @@ impl Codegen {
         }
     }
 
-    // ========================================================================
     // RSP manipulation
-    // ========================================================================
 
     /// `sub rsp, imm` / `add rsp, imm` 对 rsp 的**有符号下推量**（正 = rsp 变小）。
     ///
@@ -2100,7 +2084,11 @@ impl Codegen {
     ///    段前缀、`mfence`……）—— 默认中性。这一条不是猜：本端所有会写 rsp 的发射都走
     ///    第 1 层那两个构造子，唯一的例外是**内联汇编**，而它在
     ///    [`Codegen::mark_asm_stack_effects`] 里被就地弃账。
-    fn note_rsp_ledger(&mut self, op: &crate::codegen::x86_64::opcode::X86_64Opcode, text: Option<&str>) {
+    fn note_rsp_ledger(
+        &mut self,
+        op: &crate::codegen::x86_64::opcode::X86_64Opcode,
+        text: Option<&str>,
+    ) {
         use crate::codegen::x86_64::opcode::{AluOp, StackOp, X86_64Opcode};
         let Some(cur) = self.rsp_below_frame_line else {
             return;
@@ -2120,7 +2108,12 @@ impl Codegen {
                 width: crate::codegen::shared::asm_operand::Width::B64,
                 dst: OpcodeOperand::Reg(_, crate::codegen::shared::asm_operand::Width::B64),
             } => Some(Some(-8)),
-            X86_64Opcode::AluRm { op, width, dst, src } => {
+            X86_64Opcode::AluRm {
+                op,
+                width,
+                dst,
+                src,
+            } => {
                 use crate::codegen::shared::asm_operand::Width;
                 let dst_is_rsp = matches!(dst, OpcodeOperand::Reg(4, _));
                 if !dst_is_rsp || !matches!(width, Width::B64) {
@@ -2511,9 +2504,7 @@ impl Codegen {
         self.stack_shift = 0;
     }
 
-    // ========================================================================
     // Arithmetic instructions
-    // ========================================================================
 
     pub fn imul_reg(&mut self, dst: u8, src: u8) {
         self.emit_insn(&Insn::imul_rm_reg(
@@ -2565,9 +2556,7 @@ impl Codegen {
         ));
     }
 
-    // ========================================================================
     // Call / Ret
-    // ========================================================================
 
     pub fn call_label(&mut self, l: &str) {
         self.call_label_with(l, true);
@@ -2587,7 +2576,7 @@ impl Codegen {
     }
 
     fn call_label_with(&mut self, l: &str, guard_ext_homes: bool) {
-        // 前置三的覆盖缺口检查：call 序列的存/取窗口开在 `abi/call.rs::emit_sysv_call` 两端，
+        // 覆盖缺口检查：call 序列的存/取窗口开在 `abi/call.rs::emit_sysv_call` 两端，
         // 而 `call_label` 是本后端** primitive**，在 `abi/call.rs` 之外还有二十多个调用点
         // （内置函数降级成 `memcmp`/`memchr`/`libc_name`、`__fentry__`/`mcount`、
         // `__stack_chk_fail`、ifunc 的 CPU_INIT 那一族）。这些路径自己摆参数再直接 call，
@@ -2627,7 +2616,7 @@ impl Codegen {
         self.emit_insn(&Insn::raw_with_gas(&bytes, &gas));
         self.disasm_calls.insert(at + 1, l.to_string());
         if self.relocatable {
-            // 延迟到 Phase 3 符号表构建后再解析
+            // 延迟到符号表构建后再解析
             self.pending_func_rels.push((at + 1, l.to_string()));
         } else {
             self.pending.push(PendingJump {
@@ -2651,9 +2640,7 @@ impl Codegen {
         self.pending_func_rels.push((call_at, name.to_string()));
     }
 
-    // ========================================================================
     // Global variable support
-    // ========================================================================
 
     pub fn is_global_not_local(&self, name: &str) -> bool {
         !self.is_local_name(name) && self.is_global_var(name)
@@ -2720,9 +2707,7 @@ impl Codegen {
         }
     }
 
-    // ========================================================================
     // TLS (`__thread` / `_Thread_local`) 变量访问：ET_REL 的 local-exec 形态
-    // ========================================================================
     //
     // ET_REL 对 TLS 符号发「RIP 相对 + PC32」是错的：host ld 把 PC32 对
     // STT_TLS 解析成**模板对象**（.tdata）的静态地址，所有线程因此读写同一份
@@ -2737,11 +2722,14 @@ impl Codegen {
     // 不再是静默错编。
     //
     // 为什么取址不能直接给 LEA 贴 `%fs:`：LEA 不参与段基址，`lea %fs:x` 得到
-    // 的是 x 本身（gas 也只给 "ineffectual" 警告）。所以取址先
+    // 是 x 本身（gas 也只给 "ineffectual" 警告）。所以取址先
     // `mov %fs:0, %reg` 取出线程指针，再 lea 相对它。
 
     pub(crate) fn is_tls_global(&self, resolved: &str) -> bool {
-        self.globals_raw.get(resolved).map(|g| g.is_tls).unwrap_or(false)
+        self.globals_raw
+            .get(resolved)
+            .map(|g| g.is_tls)
+            .unwrap_or(false)
     }
 
     /// `[64][66][REX]<opcode> <modrm> 25 <disp32>`，并把 disp32 登记成 TPOFF32。
@@ -2756,7 +2744,8 @@ impl Codegen {
         b.push(0x25); // SIB: base=101(无) index=100(无) → 纯 disp32
         b.extend_from_slice(&[0, 0, 0, 0]);
         self.emit_insn(&Insn::raw_bytes(&b));
-        self.pending_tls_rels.push((self.pos() - 4, resolved.to_string(), 0));
+        self.pending_tls_rels
+            .push((self.pos() - 4, resolved.to_string()));
     }
 
     /// TLS 标量读：结果与普通全局同一套宽度/符号扩展约定。
@@ -2765,14 +2754,24 @@ impl Codegen {
         match sz {
             1 => {
                 let p: Vec<u8> = if rex_r != 0 { vec![0x40 | rex_r] } else { vec![] };
-                self.emit_tls_rel_stub(&p, &[0x0F, if is_signed { 0xBE } else { 0xB6 }], reg, resolved);
+                self.emit_tls_rel_stub(
+                    &p,
+                    &[0x0F, if is_signed { 0xBE } else { 0xB6 }],
+                    reg,
+                    resolved,
+                );
             },
             2 => {
                 let mut p = vec![0x66];
                 if rex_r != 0 {
                     p.push(0x40 | rex_r);
                 }
-                self.emit_tls_rel_stub(&p, &[0x0F, if is_signed { 0xBF } else { 0xB7 }], reg, resolved);
+                self.emit_tls_rel_stub(
+                    &p,
+                    &[0x0F, if is_signed { 0xBF } else { 0xB7 }],
+                    reg,
+                    resolved,
+                );
             },
             4 if is_signed => {
                 // movsxd r64, m32
@@ -2833,7 +2832,8 @@ impl Codegen {
         b.push(0x80 | ((reg & 7) << 3) | (reg & 7));
         b.extend_from_slice(&[0, 0, 0, 0]);
         self.emit_insn(&Insn::raw_bytes(&b));
-        self.pending_tls_rels.push((self.pos() - 4, resolved.to_string(), 0));
+        self.pending_tls_rels
+            .push((self.pos() - 4, resolved.to_string()));
     }
 
     /// TLS 浮点读（st0 通道）：`fld %fs:disp32`，宽度 4/8/10。
@@ -2896,17 +2896,9 @@ impl Codegen {
         // pointee 的段，也认符号本体的段）；本函数只负责把裸地址算出来，与 gcc 同形
         // （gcc: `leaq arr(%rip),%rax` + `movl %gs:(%rax,%rdi,4),%eax`）。
         // disp32 的位量必须在**发射之后**取：发射入口可能在本条字节之前插入存出
-        // （区内家 S4 的回写），在发射前算出的绝对位置会被整条推前，补丁就落到
+        // （区内家 的回写），在发射前算出的绝对位置会被整条推前，补丁就落到
         // 上一条指令中间。所有 RIP 发射点统一走「先发射、再按 `pos()-4` 定位」。
-        // `D795`：TLS 对象**不许**拿 `%rip` 当地址。宿主 gcc 同形交的是 local-exec 两笔
-        // （`movq %fs:0,%rax` + `addq $tarr@tpoff,%rax`，重定位 `R_X86_64_TPOFF32`）；
-        // 本站从前发的是 `lea tarr(%rip)` + `R_X86_64_PC32`，而 PC32 对着 TLS 符号会被
-        // 真 ld 解成「`.tbss` 节在镜像里的地址」——那节是 NOBITS，节址又压在 `.dynamic`
-        // 头上，于是 `tarr[2]=6` 写的不是本线程的槽，是动态表（实测 `segfault at 6 ip 6`：
-        // 崩在被踩坏之后的跳转上）。取到地址之后一切照旧（调用方照常 `add $off`）。
-        // 只在 relocatable（交 `.o` 给真 ld）这一侧换形：ET_EXEC 自联那一侧的 TLS 由
-        // `resolve()` 直接把 disp32 补成模板内绝对偏移，与 `emit_tls_fs_setup` 同旧账。
-        // P11 Bucket O7: 收敛到 typed Lea (rip_relative=true). 输出 [REX.W|REX.R,
+        // 收敛到 typed Lea (rip_relative=true). 输出 [REX.W|REX.R,
         // 0x8D, modrm=0x05|((reg&7)<<3), disp32×4] — 与 raw_with_gas 手写逐字节一致.
         let gas = format!("lea {}(%rip), {}", resolved, GAS_REG64[(reg & 15) as usize]);
         let mut insn = Insn::new(
@@ -2947,32 +2939,23 @@ impl Codegen {
         // 一个符号可以同时带其中之一，也可能只有段（非 TLS 的 per-cpu 对象）。
         self.emit_global_seg(&resolved);
         let tls_exec = is_tls && !self.relocatable;
-        // `D795`：relocatable 这一侧的 TLS 直读走 gcc 那一形 `%fs:<sym>@tpoff`
-        // （重定位 `R_X86_64_TPOFF32`）。旧写法交 `mov sym(%rip)` + PC32 ⇒ 读的是
-        // `.tbss` 节址（压在 `.dynamic` 上），值看着对、脚下是错的。
-        // 宽度/符号那一格与下面的 RIP 形同表，只换操作数那一形。
-        if self.relocatable && is_tls {
-            self.emit_tls_load(reg, &resolved, sz, is_signed, 0);
-            return;
-        }
         // 目标寄存器在 ModRM.reg 上，扩展它的是 REX.R(0x04) 而不是 REX.B(0x01)。
         // 写成 0x41 会同时干两件事：reg 字段留在低 8 个（值被写进 %eax），而 r/m 的
         // `mod=00 rm=101`（RIP 相对）被搬成 `(%r13+disp32)` —— 后者止于错寄存器，
         // 前者是静默错值。
-        // 注: ET_EXEC（自联）TLS 走 pending_tls_rels (由 resolve() 把 disp32 补成模板内偏移);
-        // ET_REL（交 `.o`）TLS 自 `D795` 起走上面那两形 `%fs:<sym>@tpoff`。
-        // 旧注释写的「ET_REL TLS 走 PC32，由 host linker 正确处理」是本站量出来的假前提：
-        // PC32 对着 TLS 符号解到 `.tbss` 节址，那块和 `.dynamic` 重叠，写进去就是坏产物。
+        // 注: ET_EXEC TLS 走 pending_tls_rels (由 resolve() 修补).
+        // ET_REL TLS 走 pending_data_rels + R_X86_64_PC32 (host linker 处理).
+        // FS 段前缀与 RIP-relative 寻址不兼容, 故不使用.
         //
-        // P11 Bucket O8: 收敛到 typed Insn::mov_rm_rip / mov_ext_rip. disp=0 占位,
+        // 收敛到 typed Insn::mov_rm_rip / mov_ext_rip. disp=0 占位,
         // pending 重定位记录 disp32 在指令流中的绝对位置 (pos 即下一字节偏移).
         // disp32 字段起点 = 当前 pos + 指令前缀/opcode/modrm 长度.
         let width_b32 = Width::B32;
         let width_b64 = Width::B64;
         let insn: Insn = match sz {
             1 => {
-                let w = if is_signed { Width::B8 } else { Width::B8 };
-                Insn::mov_ext_rip(is_signed, w, width_b32, reg, 0)
+                // 1 字节：符号/零扩展都由 `mov_ext_rip` 的 sign 位决定，源宽度恒 B8。
+                Insn::mov_ext_rip(is_signed, Width::B8, width_b32, reg, 0)
             },
             2 => Insn::mov_ext_rip(is_signed, Width::B16, width_b32, reg, 0),
             4 => {
@@ -3002,7 +2985,7 @@ impl Codegen {
         self.emit_insn(&insn);
         let disp32_pos = self.pos() - 4;
         if tls_exec {
-            self.pending_tls_rels.push((disp32_pos, resolved, 0));
+            self.pending_tls_rels.push((disp32_pos, resolved));
         } else {
             self.pending_data_rels.push((disp32_pos, resolved));
         }
@@ -3027,7 +3010,7 @@ impl Codegen {
         // （`struct s { char c1, c2; }`，SysV 把 2 字节的值整个装在 gp 寄存器里）
         // 是一条**语义正确**的标量存，按形状禁区会把合法代码报成内部错误 ——
         // 与 E0321 初版那次的教训同一型：判据本身错了，闸门只会把噪声放大。
-        // 「把物化缓冲**地址**当值写进 4 字节锁字」那一族（报告 §5.14）由发射侧
+        // 「把物化缓冲**地址**当值写进 4 字节锁字」那一族由发射侧
         // 构造性排除：`Codegen::gen_static_local_init` 对所有聚合形状都只走整块
         // 拷贝，不再经过这里。
         // `elem_off != 0` 那支是「写聚合的一个元素」，天然不在禁区。
@@ -3036,8 +3019,9 @@ impl Codegen {
                 assert!(
                     !Self::value_is_whole_copy(&g.ty),
                     "emit_global_store: `{name}` ({} B, 装不进一个寄存器) 被当成标量存入；\
-                     必须整块拷贝（AggDst::Global）",
-                    g.size
+                     必须整块拷贝（AggDst::Global） [func={}]",
+                    g.size,
+                    self.current_func_name
                 );
             }
         }
@@ -3055,16 +3039,10 @@ impl Codegen {
             .map(|g| (g.size, g.is_tls, g.offset))
             .unwrap_or((8, false, 0));
         let tls_exec = is_tls && !self.relocatable;
-        // `D795`：直写与直读同形（`mov %reg, %fs:<sym>@tpoff`）；`elem_off` 进重定位的
-        // addend —— disp32 字段会被链接器整格覆写，占位值在这里没有意义。
-        if self.relocatable && is_tls {
-            self.emit_tls_store(reg, &resolved, sz, elem_off);
-            return;
-        }
         // 存回方向的**值**寄存器在 ModRM.reg 上，扩展它的是 REX.R(0x04)：
         // 旧代码 sz==1 对 reg>=8 只发全 0 的 0x40（存了 %al 而不是 %r8b），
         // sz==2/4 干脆不发前缀。8 位那支还要兼顾 %spl..%dil（4..7）只需「存在 REX」。
-        // P11 Bucket O8: 收敛到 typed Insn::mov_rm_rip. disp=elem_off 占位.
+        // 收敛到 typed Insn::mov_rm_rip. disp=elem_off 占位.
         let ins: Insn = match sz {
             1 => Insn::mov_rm_rip(false, Width::B8, reg, elem_off),
             2 => Insn::mov_rm_rip(false, Width::B16, reg, elem_off),
@@ -3085,7 +3063,7 @@ impl Codegen {
         self.emit_insn(&insn);
         let disp32_pos = self.pos() - 4;
         if tls_exec {
-            self.pending_tls_rels.push((disp32_pos, resolved, elem_off));
+            self.pending_tls_rels.push((disp32_pos, resolved));
         } else if elem_off != 0 {
             self.pending_data_rels_with_off
                 .push((disp32_pos, resolved, elem_off));
@@ -3094,17 +3072,30 @@ impl Codegen {
         }
     }
 
-    // ========================================================================
     // Local variable registration / slot allocation
-    // ========================================================================
 
-    /// 帧头字节数（§5.42）: 16(canary 格 + 变量区第一槽) + 8*cs_slots(计划 popcount)
-    /// + temp_slots*8。变量区第一个槽的偏移就是 `-hdr`，cs=4 时与旧口径 48+8t 同值。
+    /// 帧顶那一格（`%r13-8`）要不要预留：只有栈金丝雀与跳表基址两个主人。
+    ///
+    /// 帧解算之后以 `LayoutMap` 为准（它才是本次发射的布局事实，且不会再变）；
+    /// 解算之前从函数级事实推 —— 两个输入都在序言之前定稿（`func_canary` 在
+    /// `compile_func` 入口、`disptab_base_reg_sym` 在 `decide_disptab_base_reg`）。
+    pub(crate) fn frame_top_cell(&self) -> bool {
+        if self.frame_layout.frame_size > 0 {
+            self.frame_layout.top_cell
+        } else {
+            self.func_canary || self.disptab_base_reg_sym.is_some()
+        }
+    }
+
+    /// 帧头字节数: `(FRAME_TOP_BYTES 若 top_cell) + 8(变量区第一槽)
+    /// + 8*cs_slots(计划 popcount) + temp_slots*8`。变量区第一个槽的偏移就是 `-hdr`，
+    /// top_cell 为真且 cs=4 时与旧口径 48+8t 同值（见 [`LayoutMap::hdr_of`]）。
     /// 变量区与 sret/物化槽区都从帧头之下向下生长, 两条边界必须同口径。
     pub fn frame_hdr(&self) -> i64 {
         crate::codegen::x86_64::abi::layout::LayoutMap::hdr_of(
             self.temp_slots as i64,
             self.callee_plan.count_ones() as i64,
+            self.frame_top_cell(),
         )
     }
 
@@ -3117,14 +3108,14 @@ impl Codegen {
     }
 
     /// 下一个晚分配站点的序号（给 `__compound_lit_*` / `__vmsize_*` 这类**只在发射期才出现**
-    /// 的对象做名字后缀）。
+    /// 对象做名字后缀）。
     ///
     /// 为什么不用 `self.pos()`（已发射字节数）：那个值把「名字」与「与本分配无关的机器码
     /// 长度」绑在一起 —— 任何改变前缀长度的东西（nop 填充、分支松弛、sanitizer 插桩、
     /// `-ftrivial-auto-var-init`）都会改名字；而名字只要求「同函数内每个到达点唯一」，
     /// 发射序就是那个唯一性本身的序。实测槽位**偏移**并不随 pos 变（偏移由水位算），
     /// 所以这不是一个已观测到的错值，而是一条无收益的耦合；真正决定偏移的是**到达顺序**
-    /// （设计 §11.18 与本轮只读审计的那份「顺序差异风险表」），那一条仍在 §11.15 的
+    /// （只读审计的那份「顺序差异风险表」），那一条仍在
     /// 「late band 要搬进解算阶段」里，它必然改产物，不能靠改名完成。
     pub fn next_late_site(&mut self) -> u32 {
         self.late_site_seq = self.late_site_seq.saturating_add(1);
@@ -3132,7 +3123,7 @@ impl Codegen {
     }
 
     /// 名字刚被定下帧偏移：若它是 volatile / 段限定局部，把它占的每个 8 字节槽登记为
-    /// 「不可被块内等价事实穿过」（P13 阶段6）。
+    /// 「不可被块内等价事实穿过」。
     ///
     /// 登记粒度是槽而不是对象：块内优化看到的是 `[r13+disp]` 这种字节偏移，
     /// 它不知道那条访存落在哪个对象的第几个成员上。多登记邻槽只会少削一条，
@@ -3156,7 +3147,7 @@ impl Codegen {
     }
 
     /// 名字刚被定下帧偏移：若它的地址被取走过，把它占的每个 8 字节槽登记为
-    /// 「不可推迟存出 / 不可跨 call 存活」（S4 与 A1 的槽级屏障）。
+    /// 「不可推迟存出 / 不可跨 call 存活」（槽级屏障）。
     ///
     /// 为什么必须和 `note_volatile_var_slots` 一样挂在**登记点**而不是只在规划期扫一遗
     /// `var_map`：晚分配的变量（复合字面量、`__vmsize_` 那一族）在规划期还不在表里，
@@ -3198,10 +3189,10 @@ impl Codegen {
             return off;
         }
         // 家**不**改变「要不要预留一个栈槽」这件事，所以这里**不得**因为有家就返 0。
-        // 原来那句 `if self.homes.contains_key(name) { return 0; }`（P1-5）在
+        // 原来那句 `if self.homes.contains_key(name) { return 0; }` 在
         // `pre_register_vars` 覆盖不到的三类子树里是真能走到的：`for` 的 init、语句表达式
         // `({...})` 里的声明、带标签的块（它们的声明只靠发射期懒注册）。返 0 就是把这个
-        // 变量放到 `%r13+0` —— 而那里是保存的 r13 自身。实测（本轮只读审计带回）：
+        // 变量放到 `%r13+0` —— 而那里是保存的 r13 自身。实测（只读审计带回）：
         //   `for (register int i asm("rbx") = 0; i < 3; i++) g(i);` ⇒ 内存侧读写变成
         //   `mov (%r13),%eax` / `mov %rax,(%r13)`，而读侧走 %ebx ⇒ 槽与家分裂，
         //   可执行版本直接死循环（timeout 后 rc=124）。另外 `asm/opmap.rs` 的
@@ -3210,11 +3201,11 @@ impl Codegen {
         // 返 0 省不下帧，只造成账目与实际不一致。
         // 分配口径与 pre_register_vars 共用单一真源 var_alloc_slots
         let slots = Self::var_alloc_slots(ty);
-        // §11.23 步 3：帧规划之后的新名字登记就是**发射期晚分配**，它只能住在本函数
+        // 步 3：帧规划之后的新名字登记就是**发射期晚分配**，它只能住在本函数
         // 自己的那条晚分配带里（带的尺寸是布局解算的输入，来自规划期那份可枚举预算）。
         // 以前它挤在变量区水位底下，于是需要两段只在生成期推帧坐标的代码：`min_used`
         // 夹逼（不让晚分配压穿 sret）与「`sret_region_base` 单调下移」——两者都在拿一个
-        // 已经发射出去的 `sub rsp` 的帧做现场让步，就是 H1 要消除的那条静默长帧路径。
+        // 已经发射出去的 `sub rsp` 的帧做现场让步，就是这里要消除的那条静默长帧路径。
         // 带把它们代替了：上限就是带底，超出带就是预算少算（`E1133`），而不是静默重叠加。
         if self.frame_planned {
             let layout = self.frame_layout;
@@ -3270,7 +3261,7 @@ impl Codegen {
         let mut used = self.var_map_total_slots.saturating_mul(8);
         // 对齐圆整（与 `ScopedVarAlloc::alloc_one` 同一条判据）：基址是
         // `-(used + hdr) - (slots-1)*8`，必须能被类型对齐整除。以前 16 字节对齐
-        // 靠帧头的数值巧合成立，§5.42 换成 `8+8cs+8t` 后巧合不再 —— 对齐必须显式。
+        // 靠帧头的数值巧合成立，换成 `8+8cs+8t` 后巧合不再 —— 对齐必须显式。
         let align = ty.align().max(8) as i64;
         if align > 8 {
             let target = hdr + (slots.saturating_sub(1) * 8);
@@ -3284,7 +3275,7 @@ impl Codegen {
         self.note_volatile_var_slots(name, off);
         self.note_escaped_var_slots(name, off);
         self.var_map_total_slots = (used + slots * 8) / 8;
-        // **Phase 2.2（H1 的硬边界）**：生成期的晚增长不得越过帧底。规划期这条在帧未解算
+        // **硬边界**：生成期的晚增长不得越过帧底。规划期这条在帧未解算
         // 时是空转（`frame_size == 0`），留着是为了「即使有人把登记推后到解算之后」也不会
         // 静默长帧。（判据口径只住在 `LayoutMap::fits_above_bottom`，本函数不另算上限。）
         self.check_frame_budget(self.var_arena_floor(), name);
@@ -3297,21 +3288,45 @@ impl Codegen {
     /// 压穿 spill 带顶 ⇒ E1128），自己另推一份就又会漂移。实测 `block/blk-mq.o`：扫描
     /// 按「请求 8B」登记 8，而分配器按 16B 步进 ⇒ 预算永远差一倍的量。
     pub(crate) fn sret_slot_bytes(requested: i64) -> i64 {
-        (requested + 15) & !15
+        // 8 字节步进：请求 ≤8B 的槽（asm 非 Ident 输出的中介槽、switch 值槽、
+        // ≤8B 语句表达式聚合结果）只需要 8B。16 字节对齐的类型尺寸必然是 16 的
+        // 倍数，请求仍然 ≥16，步进不变。
+        //
+        // 以前恒按 `(x+15)&!15` 步进，每个 8B 站点白付 8B —— 内核里几乎每个含
+        // per-cpu / atomic / barrier asm 的函数都有这样一个站点（`incl %%gs:%[var]`
+        // 输出是 Deref，不是 Ident），于是**整帧**的 sret 带恒为 16B。实测
+        // `check_preemption_disabled` 的 sret 16→8 直接让帧 0xd0→0xc8；40 多层
+        // 调用链上这就是两百多字节，正是 16KB 内核栈打穿守卫页的量级。
+        (requested + 7) & !7
     }
 
     #[track_caller]
     pub fn alloc_sret_slot(&mut self, size: usize) -> i64 {
-        // 统一按 16 字节对齐向下步进: 任何尺寸序列都互不重叠
+        // 按本槽请求尺寸向下步进（`sret_slot_bytes`，≥8 的 8 字节倍数）：
+        // 每个槽按自己的 padded 尺寸前进，任意尺寸序列都互不重叠。
         // (旧 bump 以"调用次数 * 当前 padded"定址, 8B→32B→8B 会撞槽)。
         let padded = Self::sret_slot_bytes(size as i64);
         let cur = self.sret_watermark;
         // 诊断日志（不影响任何产物字节）：记下「哪个发射站点、请求多少字节、当时水位」。
         let loc = std::panic::Location::caller();
-        self.sret_site_log
-            .push((cur, size, loc.file(), loc.line()));
+        self.sret_site_log.push((cur, size, loc.file(), loc.line()));
         self.sret_watermark = cur + padded;
         let off = self.sret_region_base - cur - padded;
+        // 分配后的最低字节必须在 `%r13` 之下。`sret_region_base` 来自解算
+        // （`-(hdr+var_bytes)-late_band_bytes`），帧未解算时它是 0；无论哪种，一个
+        // 非零请求都必须落到负数偏移。若这里出现 `off >= 0`，说明 `max_sret_bytes`
+        // 静态扫描漏了站点、或 `sret_region_base` 被谁挪到了帧顶之上 —— 那会让
+        // 物化槽压到最后一个 temp 槽/帧头（`%r13+0` 是保存的 r13 自己）。
+        // 0 字节请求（GNU 空 struct）本来就不产生槽，不参与本断言。
+        assert!(
+            padded == 0 || off < 0,
+            "sret/物化槽 offset={off}（请求 {size}B，padded={padded}B）没有落在 %r13 之下：\
+             sret_region_base={} 水位={}（函数 {}）—— 静态扫描漏了一项，槽会压到帧头/最后一个 \
+             temp 槽上",
+            self.sret_region_base,
+            cur,
+            self.current_func_name
+        );
         if std::env::var_os("DCC_TRACE_SRET").is_some() {
             eprintln!(
                 "[sret] off={} size={} water={}->{} at {}:{}",
@@ -3330,16 +3345,16 @@ impl Codegen {
     }
 
     /// 生成期新增家之前问一次**解算表**：新家的最低字节是否还在帧里。越过帧底就是
-    /// 后端不变量破坏，必须报错而不是继续长帧（`docs/p12-physreg-spill-design.md` §3 的 H1）。
+    /// 后端不变量破坏，必须报错而不是继续长帧（`docs/p12-physreg-spill-design.md`）。
     ///
     /// 口径是**单一标量** `low_off` 与 `LayoutMap::frame_base()` 的比较，不是「变量区字节 +
     /// sret 区字节」：两者各住自己的带，相加就是把同一段字节数两次，判据会比它声称
     /// 保护的那条不变量更紧，会把合法代码报成溢出（独立复核拓出）。真正的不变量只有一条：
     /// 帧已在 `sub rsp` 时发射出去，谁都越不过帧底。
     ///
-    /// 也不拿更紧的 `arena_room` 当上限：它是诊断读数，不是可用额度（§11.4.5 那个双重
+    /// 也不拿更紧的 `arena_room` 当上限：它是诊断读数，不是可用额度（那个双重
     /// 计费坑踩过一次）。发射期晚分配的到位判据不在此，而在 `register_var` 晚路径里的
-    /// `LayoutMap::fits_in_late_band`（§11.23 步 3：晚分配已有自己的带，不再挤变量区）；
+    /// `LayoutMap::fits_in_late_band`（步 3：晚分配已有自己的带，不再挤变量区）；
     /// 本函数仍负责 sret/物化区那一侧，包括 `allows_late_allocation` 那条「非零 spill band
     /// 不得被生成期增长压穿」（band=0 时它退化成今天这条帧底比较）。
     ///
@@ -3354,7 +3369,7 @@ impl Codegen {
             return;
         }
         // 发射站点日志先拼好：放在 `format!` 的参数位置会和 `self.report_internal_bug`
-        // 的可变借用相冲（方法接收者先被借用），整条诊断会因为一个借检错误而发不出来。
+        // 可变借用相冲（方法接收者先被借用），整条诊断会因为一个借检错误而发不出来。
         let sites = {
             let n = self.sret_site_log.len();
             let take = n.min(4);
@@ -3398,7 +3413,7 @@ impl Codegen {
     /// 该地址对**所有**函数成立：帧规划把带从寄存器保存区/向量临时区里划了
     /// 出来，所以既不会被 `va_start` 的游标踩到，也不会被嵌套调用的临时槽覆盖。
     ///
-    /// Phase 2 起它是解算表的读数而不是现场推算：以前有 42 处直接写
+    /// 它是解算表的读数而不是现场推算：以前有 42 处直接写
     /// `-self.frame_size + 8`，带的位置于是有 42 个理解；现在只有一个出处。
     /// （旧的同名常量 `Codegen::CX_FRAME_BAND` 与镜像字段 `Codegen::frame_size` 已删，
     /// 帧的坐标只剩 `LayoutMap` 一个出处。）
@@ -3443,9 +3458,7 @@ impl Codegen {
         self.sret_watermark = mark;
     }
 
-    // ========================================================================
     // XMM / SSE helpers
-    // ========================================================================
 
     pub fn emit_xmm0_r13_disp(&mut self, opcode: &[u8], off: i64) {
         if Self::fits_disp32(off) {
@@ -3738,9 +3751,9 @@ impl Codegen {
     ///
     /// x86 只有 64 位整数→浮点的转换指令，128 位无法单条完成；把高/低 64 位
     /// 分别转换再组合会双重舍入，在 `fesetround` 设置的非默认舍入模式下得到
-    /// 的结果也不同（fp-int-convert-timode-{2,3,4} 正是测 FE_DOWNWARD /
+    /// 结果也不同（fp-int-convert-timode-{2,3,4} 正是测 FE_DOWNWARD /
     /// FE_UPWARD / FE_TOWARDZERO）。因此调用 libgcc 的 soft-fp helper
-    ///（__floattisf 等），它们对全部舍入模式都做正确舍入。
+    /// （__floattisf 等），它们对全部舍入模式都做正确舍入。
     ///
     /// 前置：值在 rax（低 64 位）/ rdx（高 64 位）—— dcc 的 int128 值约定。
     /// 后置：float / double 结果在 xmm0，long double 在 st(0)。
@@ -3768,42 +3781,6 @@ impl Codegen {
     /// `emit_scalar_to_xmm0_if_needed` 的类型版（单一真源）：只依赖源类型，
     /// 供 `emit_store_scalar_float_at` 一类已经知道 `src_ty` 而不是 `&Expr` 的出口复用。
     pub fn emit_scalar_to_xmm0_if_needed_ty(&mut self, src_ty: &Type, elem_ty: &Type) {
-        if !matches!(elem_ty, Type::Float | Type::Double | Type::LongDouble) {
-            return;
-        }
-        // D336：源是复数而目标是标量浮点 ⇒ 复数交进标量按 GCC 扩展取**实部**，此后
-        // 源就是它的内型（唯一出处 `complex_to_scalar_take_real` 的同一条动作）。
-        // 站上之前这条轴整棵树都没有出处，于是这里把「复数 rvalue」当成「值已在
-        // `xmm0`」—— 而那里面躺着的其实是复数物化序列**最后**一条指令留下的虚部
-        // （实测 `double d = vc;` 得 2.5，gcc 得实部 3.7）。
-        let src_owned;
-        let src_ty = match src_ty {
-            Type::Complex(inner) => {
-                self.emit_complex_real_to_own_channel(0, &inner.base);
-                if matches!(&inner.base, Type::LongDouble) {
-                    // 实部按内型住在 `st(0)`，目标是 SSE 通道 ⇒ 换轨（`movsd` 读
-                    // 不到 x87 栈上的 80-bit 值）。换轨完成即交付结束 —— 下面的
-                    // 「`long double` 源 ⇒ 再换一次轨」那条同源判据此时不能再触发,
-                    // 否则第二次 `fstp qword` 读的是空 x87 栈 (实测 `double x = vcl;`
-                    // 的声明初值从 3.7 变成 0)。Float 目标按目标宽度单步舍入,
-                    // 与 `emit_store_scalar_float_at` 同一条。
-                    match elem_ty {
-                        Type::Float => {
-                            self.emit_x87_to_xmm0_f32();
-                            return;
-                        },
-                        Type::Double => {
-                            self.emit_x87_to_xmm0();
-                            return;
-                        },
-                        _ => {},
-                    }
-                }
-                src_owned = inner.base.clone();
-                &src_owned
-            },
-            s => s,
-        };
         let expr_is_float = matches!(
             src_ty,
             Type::Float | Type::Double | Type::LongDouble | Type::Complex(_) | Type::Imaginary(_)
@@ -3815,16 +3792,6 @@ impl Codegen {
         if matches!(elem_ty, Type::Float128) {
             self.emit_to_float128(src_ty);
             return;
-        }
-        // D338：目标在 x87 通道（`long double`）而值此刻不在那里 —— 换轨到 `st(0)`，
-        // 由调用方随后的 `fstp tbyte` 落槽。这条臂站上之前不存在，于是**声明初始化**
-        // 这一份拷贝把 f32/f64（或整数）留在 SSE 侧，`gen_float_store` 从 `st(0)`
-        // 取到的是栈上残留：实测 `long double a = dd;` 得 `-nan`（gcc 给 3.5）、
-        // `long double a = 5;` 同样 `-nan`。赋值 / 返回 / 实参三形本来就对 ——
-        // 它们走 `emit_store_scalar_float_at` 与 `emit_operand_to_st0`（那条
-        // 「双通道交界唯一入口」），漏的只有声明初始化这一份。
-        if matches!(elem_ty, Type::LongDouble) && !self.float_in_st0(src_ty) {
-            self.emit_operand_to_st0(src_ty, 0);
         }
         if !matches!(elem_ty, Type::Float | Type::Double | Type::LongDouble) {
             return;
@@ -3842,11 +3809,7 @@ impl Codegen {
         // 整数表达式>` 静默变成 NaN/垃圾。整数源也一并在此转成 st(0)。
         // 通道约定见 emit_operand_to_st0 的文档。
         if matches!(elem_ty, Type::LongDouble) {
-            // 值到这一步**已经**在 st(0): 源本来就在那里 (`float_in_st0`) 时上面
-            // 那一笔不触发; 否则它刚刚完成换轨。此处再调一次 `emit_operand_to_st0`
-            // 会把 f32/f64 源**第二次**压栈 —— 每次调用漏一个 x87 栈项, 8 次后
-            // x87 溢出, 后续 `fstp tbyte` 写入 indefinite QNaN (实测
-            // `complex_inner_matrix.c` 的 ASSIGN-lf/ld/li 全成 `-nan`)。
+            self.emit_operand_to_st0(src_ty, 0);
             return;
         }
         if expr_is_float {
@@ -3970,9 +3933,7 @@ impl Codegen {
         }
     }
 
-    // ========================================================================
     // Alignment
-    // ========================================================================
 
     /// Align code to the given boundary by emitting NOPs.
     pub fn align(&mut self, alignment: usize) {
@@ -4006,15 +3967,13 @@ impl Codegen {
         }
     }
 
-    // ========================================================================
     // Sign / zero extend
-    // ========================================================================
 
     /// Sign-extend a value in a register to full width.
     pub fn sign_extend_to_reg(&mut self, dst: u8, src: u8, from_bits: u8) {
         match from_bits {
             8 | 16 | 32 => {
-                // P11: 收敛到 MovExt (sign=true, to=B64).
+                // 收敛到 MovExt (sign=true, to=B64).
                 use crate::codegen::x86_64::opcode::Operand as O;
                 let from = match from_bits {
                     8 => Width::B8,
@@ -4039,9 +3998,7 @@ impl Codegen {
         }
     }
 
-    // ========================================================================
     // Resolvers and helpers
-    // ========================================================================
 
     /// 进入一个块作用域: 本块内的 static 绑定在出块时按 LIFO 还原。
     pub fn push_static_scope(&mut self) {
@@ -4150,7 +4107,10 @@ impl Codegen {
         if std::env::var_os("DCC_TRACE_AGG").is_some() {
             eprintln!(
                 "[vec] func={} slot={} size={} vec_reserve={} frame={}",
-                self.current_func_name, slot, vec_size, self.frame_layout.vec_reserve,
+                self.current_func_name,
+                slot,
+                vec_size,
+                self.frame_layout.vec_reserve,
                 self.frame_layout.frame_size
             );
         }
@@ -4158,7 +4118,7 @@ impl Codegen {
     }
 
     /// 绑定表是本函数物理寄存器所有权的真源之一。一个名字绑到 callee-saved 池里
-    /// 的寄存器之后, 那个寄存器必须同时登记两件事, 否则就是「同一个寄存器被两个人
+    /// 寄存器之后, 那个寄存器必须同时登记两件事, 否则就是「同一个寄存器被两个人
     /// 拥有」, 而两边都会毫无提示地覆盖对方:
     ///   * `used_mask` 对应位 —— 序言的四条保存指令先无条件发射, 函数体生成
     ///     完之后由 `patch_callee_saves` 把「本函数没用到」的那些改成 nop。不置位就
@@ -4173,8 +4133,8 @@ impl Codegen {
     /// 不在本函数的保护能力之内: 表达式求值每时每刻都在用它们, GCC 为此建的是完整的
     /// 干涉模型而不是一个位图。这条边界就记在这里：本仓不做完整干涉模型。
     ///
-    /// Phase 1 起本方法只是 `RegBank::claim` 的薄封装：占用真相只有一份，
-    /// 写路径也都只从 RegBank 走（见 `abi/regbank.rs` 头注释的 H4）。
+    /// 本方法只是 `RegBank::claim` 的薄封装：占用真相只有一份，
+    /// 写路径也都只从 RegBank 走（见 `abi/regbank.rs` 头注释）。
     pub fn claim_bound_register(&mut self, reg: u8) {
         self.reg_bank.claim(reg);
     }
@@ -4191,10 +4151,10 @@ impl Codegen {
         self.reg_bank.release(reg);
     }
 
-    // ---- 以下为自 monolith（28a9063）恢复的底层指令编码原语 ----
+    // 以下为自 monolith（28a9063）恢复的底层指令编码原语
 
     pub(crate) fn emit_add_r10(&mut self, inner_sz: i64) {
-        // P11: AluRm{Add, reg-reg}. rax=0 (dst), r10=10 (src).
+        // AluRm{Add, reg-reg}. rax=0 (dst), r10=10 (src).
         let width = if inner_sz == 8 { Width::B64 } else { Width::B32 };
         let insn = Insn::new(
             X86_64Opcode::AluRm {
@@ -4218,7 +4178,7 @@ impl Codegen {
         ));
     }
     pub(crate) fn emit_add_r11(&mut self, inner_sz: i64) {
-        // P11: AluRm{Add, reg-reg}. rax=0 (dst), r11=11 (src).
+        // AluRm{Add, reg-reg}. rax=0 (dst), r11=11 (src).
         let width = if inner_sz == 8 { Width::B64 } else { Width::B32 };
         let insn = Insn::new(
             X86_64Opcode::AluRm {
@@ -4266,7 +4226,7 @@ impl Codegen {
         }
     }
     pub(crate) fn emit_and_rdx_rsi(&mut self, sz: usize) {
-        // P11: 收敛到 AluRm{And, reg-reg}. rdx=2, rsi=6.
+        // 收敛到 AluRm{And, reg-reg}. rdx=2, rsi=6.
         let width = match sz {
             1 => Width::B8,
             2 => Width::B16,
@@ -4314,7 +4274,7 @@ impl Codegen {
                 .expect("typed-opcode: alu_rm_reg_reg");
             }, // and edx, esi
             _ => {
-                // P11: and rdx, rsi via typed opcode.
+                // and rdx, rsi via typed opcode.
                 let insn = Insn::new(
                     X86_64Opcode::AluRm {
                         op: AluOp::And,
@@ -4607,7 +4567,7 @@ impl Codegen {
         self.emit_insn(&Insn::sign_extend_rax_to_rdx(w));
     }
     pub(crate) fn emit_div_rm(&mut self, inner_sz: i64, is_signed: bool, rm32: u8) {
-        // P11 O4: Div/Idiv via UnaryRm typed opcode. rm32 is pre-computed ModRM
+        // Div/Idiv via UnaryRm typed opcode. rm32 is pre-computed ModRM
         // byte from callers; extract r/m index 0..7 (ecx=1, edi=7).
         let reg_idx = rm32 & 0x07;
         let width = if inner_sz == 8 {
@@ -4682,7 +4642,7 @@ impl Codegen {
         self.emit_insn(&Insn::imul_rm_reg(width, 0, 11));
     }
     pub(crate) fn emit_imul_rm(&mut self, inner_sz: i64, off: i64) {
-        // P11 O4: imul rax/eax, [rsp+off] — ImulRm mem form (SIB).
+        // imul rax/eax, [rsp+off] — ImulRm mem form (SIB).
         // encode() 自处理 REX.W / ModRM[SIB=4] / disp8.
         let width = if inner_sz == 8 {
             crate::codegen::shared::asm_operand::Width::B64
@@ -4887,7 +4847,7 @@ impl Codegen {
     }
     pub(crate) fn emit_movdqu_r13_to_xmm(&mut self, xmm_reg: u8, off: i64) {
         if Self::fits_disp32(off) {
-            // P11 O4: movdqu xmm, [r13+off] via SimdMov mem form (DQ width, load).
+            // movdqu xmm, [r13+off] via SimdMov mem form (DQ width, load).
             // encode() 自处理 F3 pfx / REX.R/B / ModRM[SIB if needed] / disp8 / disp32.
             let insn = Insn::simd_mov_mem_base(
                 false,
@@ -4899,7 +4859,7 @@ impl Codegen {
             self.emit_insn(&insn);
         } else {
             self.emit_lea_r13(11, off);
-            // P11 O9: 大 disp 回退路径改用 simd_mov_mem_base (base=r11, disp=0).
+            // 大 disp 回退路径改用 simd_mov_mem_base (base=r11, disp=0).
             // encode() 输出 F3 [REX.B|REX.R] 0F 6F modrm=03|(xmm&7)<<3,
             // 与原手写逐字节一致.
             self.emit_insn(&Insn::simd_mov_mem_base(
@@ -4913,7 +4873,7 @@ impl Codegen {
     }
     pub(crate) fn emit_movdqu_xmm_to_r13(&mut self, xmm_reg: u8, off: i64) {
         if Self::fits_disp32(off) {
-            // P11 O4: movdqu [r13+off], xmm via SimdMov mem form (DQ width, store).
+            // movdqu [r13+off], xmm via SimdMov mem form (DQ width, store).
             // encode() 自处理 F3 pfx / REX.R/B / ModRM / disp8 / disp32.
             let insn = Insn::simd_mov_mem_base(
                 true,
@@ -4925,7 +4885,7 @@ impl Codegen {
             self.emit_insn(&insn);
         } else {
             self.emit_lea_r13(11, off);
-            // P11 O9: 同 load 路径, 大 disp 回退改用 simd_mov_mem_base store.
+            // 同 load 路径, 大 disp 回退改用 simd_mov_mem_base store.
             self.emit_insn(&Insn::simd_mov_mem_base(
                 true,
                 crate::codegen::x86_64::opcode::SimdWidth::DQ,
@@ -4995,23 +4955,6 @@ impl Codegen {
         if dst != 0 {
             self.mov(dst, 0);
         }
-    }
-    /// `mov dst, [base]` —— 宽 8 字节的寄存器间接加载。
-    ///
-    /// 与 `emit_mov_from_mem` (基址固定 rdi) 的唯一差别是基址由调用方给;
-    /// `base` 为 rsp/rbp (含 r12/r13) 时由 `emit_reg_indirect_modrm` 补 SIB /
-    /// disp32=0。宽度不做裁剪: 调用方 (如 D136 的「≤8 聚合 rvalue 按数据交付」)
-    /// 依赖的正是**定宽 8 字节**读, 与同处的定宽 8 字节写对称。
-    pub(crate) fn emit_load_qword_indirect(&mut self, dst: u8, base: u8) {
-        let mut rex = 0x48u8;
-        if dst >= 8 {
-            rex |= 0x04; // REX.R
-        }
-        if base >= 8 {
-            rex |= 0x01; // REX.B
-        }
-        self.emit(&[rex, 0x8B]);
-        self.emit_reg_indirect_modrm(dst, base);
     }
     pub(crate) fn emit_mov_rcx_r10(&mut self, inner_sz: i64) {
         let width = if inner_sz == 8 { Width::B64 } else { Width::B32 };
@@ -5145,7 +5088,7 @@ impl Codegen {
         };
     }
     pub(crate) fn emit_or_rdx_rsi(&mut self, sz: usize) {
-        // P11: AluRm{Or, reg-reg}. rdx=2, rsi=6.
+        // AluRm{Or, reg-reg}. rdx=2, rsi=6.
         let width = match sz {
             1 => Width::B8,
             2 => Width::B16,
@@ -5193,7 +5136,7 @@ impl Codegen {
                 .expect("typed-opcode: alu_rm_reg_reg");
             }, // or edx, esi
             _ => {
-                // P11: or rdx, rsi via typed opcode.
+                // or rdx, rsi via typed opcode.
                 let insn = Insn::new(
                     X86_64Opcode::AluRm {
                         op: AluOp::Or,
@@ -5216,11 +5159,11 @@ impl Codegen {
         }
     }
     pub(crate) fn emit_store_imm32_mem(&mut self, base: u8, disp: i32, imm: i32) {
-        // P11: mov dword [base+disp], imm32 via store_imm32_mem constructor.
+        // mov dword [base+disp], imm32 via store_imm32_mem constructor.
         self.emit_insn(&Insn::store_imm32_mem(base, disp, imm));
     }
     pub(crate) fn emit_store_reg_mem(&mut self, base: u8, disp: i32, src: u8) {
-        // P11 O4: B64 reg->mem store via MovRm typed opcode.
+        // B64 reg->mem store via MovRm typed opcode.
         // encode() 自处理 REX.W/R/B / ModRM / SIB / disp8 / disp32.
         let insn = Insn::new(
             X86_64Opcode::MovRm {
@@ -5240,7 +5183,7 @@ impl Codegen {
     }
     pub(crate) fn emit_string_ptr_slot(
         &mut self,
-        rel: Option<(u64, SlotSec)>,
+        rel: Option<(u64, Option<usize>)>,
         data: &[u8],
         rodata_slots: bool,
     ) -> Vec<u8> {
@@ -5254,9 +5197,9 @@ impl Codegen {
         let mut slot = vec![0u8; 8];
         if let Some((off, sec)) = rel {
             if self.relocatable {
-                // `SlotSec::Rodata` = 槽本身就在 `.rodata` 里（compound literal 内部），
+                // `Some(usize::MAX)` = 槽本身就在 `.rodata` 里（compound literal 内部），
                 // 必须走 `.rela.rodata`；当成 `extra_sections` 下标用会越界 panic。
-                if matches!(sec, SlotSec::Rodata) {
+                if matches!(sec, Some(v) if v == usize::MAX) {
                     self.pending_rodata_rels.push((
                         off,
                         ".rodata".to_string(),
@@ -5274,7 +5217,7 @@ impl Codegen {
         slot
     }
     pub(crate) fn emit_sub_rax_rcx(&mut self, inner_sz: i64) {
-        // P11 O4: AluRm{Sub, reg-reg}. rax=0, rcx=1.
+        // AluRm{Sub, reg-reg}. rax=0, rcx=1.
         let width = match inner_sz {
             8 => Width::B64,
             _ => Width::B32,
@@ -5291,7 +5234,7 @@ impl Codegen {
         self.emit_insn(&insn);
     }
     pub(crate) fn emit_sub_rcx_rax(&mut self, inner_sz: i64) {
-        // P11 O4: AluRm{Sub, reg-reg}. rcx=1, rax=0.
+        // AluRm{Sub, reg-reg}. rcx=1, rax=0.
         let width = match inner_sz {
             8 => Width::B64,
             _ => Width::B32,
@@ -5341,7 +5284,7 @@ impl Codegen {
         ]));
     }
     pub(crate) fn emit_xor_edx(&mut self, inner_sz: i64) {
-        // P11: AluRm{Xor, reg-reg}. edx=2 → edx=2.
+        // AluRm{Xor, reg-reg}. edx=2 → edx=2.
         let width = match inner_sz {
             8 => Width::B64,
             _ => Width::B32,
@@ -5384,7 +5327,7 @@ impl Codegen {
         }
     }
     pub(crate) fn emit_xor_rdx_rsi(&mut self, sz: usize) {
-        // P11: AluRm{Xor, reg-reg}. rdx=2, rsi=6.
+        // AluRm{Xor, reg-reg}. rdx=2, rsi=6.
         let width = match sz {
             1 => Width::B8,
             2 => Width::B16,
@@ -5617,7 +5560,7 @@ mod tests {
         );
     }
 
-    // ===== S3c 体量交换：非负 imm32 走 5 字节短形 =====
+    // 体量交换：非负 imm32 走 5 字节短形
 
     /// 短形只能换**非负**立即数。三条必须同时成立：只测正例会漏掉「负数也被
     /// 零扩展」这种真错 —— 那是改值而不是改体量。钉的是默认档（`cargo test`
@@ -5641,7 +5584,7 @@ mod tests {
         assert_eq!(one(0, i32::MAX as i128 + 1).len(), 10, "超出 i32 范围仍是 movabs");
     }
 
-    /// 反瞎守卫：死写回删的形态识别必须认得新短形。不补这一臂就是方案 §10 点名的
+    /// 反瞎守卫：死写回删的形态识别必须认得新短形。不补这一臂就是点名的
     /// 那个坑：体量省下来的会因回删变瞎而长回去。
     #[test]
     fn peep_recognizes_the_short_imm32_mov_forms() {
@@ -5675,14 +5618,20 @@ mod tests {
     #[test]
     fn rsp_mentioned_as_register_is_not_a_memory_base() {
         // 基址位（`(%rsp)` / `-4(%rsp)` / `4096(%rsp)`）⇒ 不动栈指针，不弃账。
-        for neutral in ["lock addl $0,-4(%rsp)", "movq %rax,(%rsp)", "lea 4096(%rsp), %rcx"] {
-            assert!(
-                !Codegen::mentions_rsp_not_as_base(neutral),
-                "基址位被误判成写 rsp: {neutral}"
-            );
+        for neutral in [
+            "lock addl $0,-4(%rsp)",
+            "movq %rax,(%rsp)",
+            "lea 4096(%rsp), %rcx",
+        ] {
+            assert!(!Codegen::mentions_rsp_not_as_base(neutral), "基址位被误判成写 rsp: {neutral}");
         }
         // 反向对照：rsp 自己当操作数（可能被写）必须抓到。
-        for writing in ["mov %rax, %rsp", "lea %rsp, %rcx", "add %rsp, %rax", "mov %esp, %eax"] {
+        for writing in [
+            "mov %rax, %rsp",
+            "lea %rsp, %rcx",
+            "add %rsp, %rax",
+            "mov %esp, %eax",
+        ] {
             assert!(
                 Codegen::mentions_rsp_not_as_base(writing),
                 "rsp 被当成寄存器却没抓到: {writing}"

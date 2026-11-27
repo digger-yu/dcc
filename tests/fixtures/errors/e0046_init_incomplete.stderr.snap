@@ -1,4 +1,0 @@
-error[E0046]: variable ‘vi’ has initializer but incomplete type
-  --> <file>:1:1
-   1 |void vi = 0;
-     | ^^^^

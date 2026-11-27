@@ -7,18 +7,13 @@
  * 用特性位当守卫的分类表。这一层以前根本不存在（型号名直接报 E1125），
  * 所以必须有一个「逐个名字问一遍、与 gcc 逐字对照」的判据来钉它。
  *
- * 名字集合：本夹具用的就是宿主参考编译器（gcc 15.3.0）实际接受的**全部 49 个**名字
- * （逐个实测：其余写法如 `athlon`/`pentium4`/`k6`/`amdfam10`/`amdfam1ah`/`generic`/
- * `centaur`/`zhaoxin` 都是编译错误，dcc 也必须报错，所以不放在这里）。
- * `knl`/`knm` 曾经在这里：gcc 14 起把 Knights Landing/Knights Mill 两个型号名连同
- * `cpuinfo.h` 里的 `case 0x57`/`case 0x85` 一起删了，本机 gcc 15.3 对这两个名字直接
- * 报 `parameter to builtin not valid` —— 放在夹具里就让 gcc 半边永远编不过，对照判据
- * 也就无从成立。dcc 侧同一时刻把它们从 `CPU_IS_NAMES` 与 `CLASSIFY` 删掉，两侧继续
- * 走同一个边界。
+ * 名字集合：本夹具用的就是 gcc 13.3 实际接受的**全部 51 个**名字（逐个实测：
+ * `athlon`/`pentium4`/`k6`/`amdfam10`/`znver5`/`amdfam1ah`/`generic`/`centaur`/
+ * `zhaoxin` 在 gcc 13.3 里都是编译错误，dcc 也必须报错，所以不放在这里）。
  * 判据在四档优化下把 stdout 与 `gcc -O0` 的产物**逐字**比对 —— 任何一条分类
  * 规则写错（解码掩码、组顺序、首条命中即止、守卫位号）都会在这一台真机上显形。
  * 本机（Intel family 6 model 0xa7）gcc 的实测答案是 `intel=1 corei7=1 rocketlake=1`，
- * 其余 46 个名字全是 0。
+ * 其余 48 个名字全是 0。
  *
  * 下面五条机器无关锚点（与本机是什么 CPU 无关，恒真）用来防「全体静默答 0」
  * 这一类蒙对：
@@ -37,11 +32,11 @@
 #include <stdio.h>
 
 int main(void) {
-    /* ---- 厂商名 ---- */
+    /* 厂商名 */
     int intel = __builtin_cpu_is("intel") != 0;
     int amd = __builtin_cpu_is("amd") != 0;
 
-    /* ---- 类型名（比 __cpu_type）---- */
+    /* 类型名（比 __cpu_type） */
     int amdfam10h = __builtin_cpu_is("amdfam10h") != 0;
     int amdfam15h = __builtin_cpu_is("amdfam15h") != 0;
     int amdfam17h = __builtin_cpu_is("amdfam17h") != 0;
@@ -56,10 +51,12 @@ int main(void) {
     int goldmont = __builtin_cpu_is("goldmont") != 0;
     int goldmont_plus = __builtin_cpu_is("goldmont-plus") != 0;
     int tremont = __builtin_cpu_is("tremont") != 0;
+    int knl = __builtin_cpu_is("knl") != 0;
+    int knm = __builtin_cpu_is("knm") != 0;
     int sierraforest = __builtin_cpu_is("sierraforest") != 0;
     int grandridge = __builtin_cpu_is("grandridge") != 0;
 
-    /* ---- 子型名（比 __cpu_subtype）---- */
+    /* 子型名（比 __cpu_subtype） */
     int barcelona = __builtin_cpu_is("barcelona") != 0;
     int shanghai = __builtin_cpu_is("shanghai") != 0;
     int istanbul = __builtin_cpu_is("istanbul") != 0;
@@ -108,6 +105,8 @@ int main(void) {
     printf("goldmont=%d\n", goldmont);
     printf("goldmont-plus=%d\n", goldmont_plus);
     printf("tremont=%d\n", tremont);
+    printf("knl=%d\n", knl);
+    printf("knm=%d\n", knm);
     printf("sierraforest=%d\n", sierraforest);
     printf("grandridge=%d\n", grandridge);
     printf("barcelona=%d\n", barcelona);
@@ -145,7 +144,7 @@ int main(void) {
     /* 聚合读数：任何一次分类变动都会同时改动 per-line 与这里的和。 */
     int sum = intel + amd + amdfam10h + amdfam15h + amdfam17h + amdfam19h
             + btver1 + btver2 + core2 + corei7 + bonnell + atom + silvermont
-            + goldmont + goldmont_plus + tremont + sierraforest
+            + goldmont + goldmont_plus + tremont + knl + knm + sierraforest
             + grandridge + barcelona + shanghai + istanbul + bdver1 + bdver2
             + bdver3 + bdver4 + znver1 + znver2 + znver3 + znver4 + lujiazui
             + nehalem + westmere + sandybridge + ivybridge + haswell + broadwell
@@ -192,7 +191,7 @@ int main(void) {
     if (znver4 && !amdfam19h) bad++;
     /* 4) 型号 ⇒ 厂商 */
     if ((core2 || corei7 || bonnell || silvermont || goldmont || goldmont_plus
-         || tremont || sierraforest || grandridge) && !intel) bad++;
+         || tremont || knl || knm || sierraforest || grandridge) && !intel) bad++;
     if ((amdfam10h || amdfam15h || amdfam17h || amdfam19h || btver1 || btver2) && !amd) bad++;
     /* 5) 至多一个子型为真 */
     int subs = barcelona + shanghai + istanbul + bdver1 + bdver2 + bdver3 + bdver4

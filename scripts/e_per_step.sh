@@ -1,5 +1,4 @@
 #!/bin/bash
-# ===========================================================================
 # e_per_step.sh — 按 opcode 执行权重折算的「每 VM 步机器指令数」E/步
 #
 # 为什么必须有它：本机 PMU 全不可用（`perf_event_paranoid=4`，cycles/instructions
@@ -36,7 +35,6 @@
 #   例: bash scripts/e_per_step.sh /tmp/mg7/base luaV_execute
 #       bash scripts/e_per_step.sh /tmp/.../lua_gcc_O2
 #       SQLite: NAMES=/tmp/sqnames bash scripts/e_per_step.sh <bin> sqlite3VdbeExec /tmp/hw/sq_op_freq.txt jumpTable
-# ===========================================================================
 set -o pipefail
 set -u
 
@@ -51,7 +49,7 @@ AWKF='function h2d(s,  i,c,v){v=0;s=tolower(s);sub(/^0x/,"",s);if(s=="")return 0
 [ -f "$BIN" ] || { echo "e_per_step: 产物不存在: $BIN" >&2; exit 1; }
 [ -s "$FREQ" ] || { echo "e_per_step: freq 表不存在或为空: $FREQ（先跑 scripts/hot_weights.sh）" >&2; exit 1; }
 
-# ---- opcode 名单（行号-1 == opcode 编号）----
+# opcode 名单（行号-1 == opcode 编号）
 if [ -n "${NAMES:-}" ] && [ -f "$NAMES" ]; then
   cat "$NAMES" > "$TMP.names"
 else
@@ -60,7 +58,7 @@ else
 fi
 [ -s "$TMP.names" ] || { echo "e_per_step: 拿不到 opcode 名单" >&2; exit 1; }
 
-# ---- 臂入口标签（与 hot_cold_census.sh 同一套取法）----
+# 臂入口标签（与 hot_cold_census.sh 同一套取法）
 info=$(readelf -sW "$BIN" | awk -v s="$SYM" '$8==s && $3>0 {print $2, $3; exit}')
 [ -n "$info" ] || { echo "e_per_step: $BIN 里没有带大小的符号 $SYM" >&2; exit 1; }
 START=$(awk "$AWKF"'BEGIN{print h2d(ARGV[1])}' "${info%% *}")
@@ -89,7 +87,7 @@ fi
 
 objdump -d -M intel --no-show-raw-insn --start-address=$START --stop-address=$END "$BIN" > "$TMP.dis"
 
-# ---- 每臂条数（按跳表指向的地址切；≥max(label) 归 OUT 不计入任何臂）----
+# 每臂条数（按跳表指向的地址切；≥max(label) 归 OUT 不计入任何臂）
 # 帧基址集由 FB 传入（dcc 用 r13，gcc 用 r(sp|bp)），否则两边不同口径不可比。
 # 注意：`-v` 会吃掉反斜杠，所以 FB 只给寄存器名，括号由 `~ /\[/` 那一步单独判。
 awk -v fb="${FB:-r13}" "$AWKF"'
@@ -118,7 +116,7 @@ awk -v fb="${FB:-r13}" "$AWKF"'
     for (i=1;i<=n;i++) print i-1, reg[lab[i]]+0, LD[lab[i]]+0, ST[lab[i]]+0
   }' "$TMP.labels" "$TMP.dis" > "$TMP.perarm"
 
-# ---- 帧槽归因（按执行权重排序）----
+# 帧槽归因（按执行权重排序）
 # 为什么需要它：按价格折算后「存」是每步最贵的一项（载入 ≈5 ms/(次·步)，存 ≈33），
 # 但「一次存」落在哪个槽上完全决定该先动哪个机制：落在临时落脚槽上是 P1/P7（分配层），
 # 落在家寄存器的跨调用 persist/restore 上是 `abi/call.rs`，落在真语义写（Lua 的栈槽）上
@@ -167,7 +165,7 @@ awk -v fb="${FB:-r13}" -v labf="$TMP.labels" "$AWKF"'
            ts/sq, tl/sq, shown/sq, 100.0*shown/(ts+tl)
   }' "$TMP.labels" "$FREQ" "$TMP.dis"
 
-# ---- 按 freq 加权：E/步、载入/步、存/步 ----
+# 按 freq 加权：E/步、载入/步、存/步
 awk '
   BEGIN { N = 0; while ((getline l < "'"$TMP.names"'") > 0) { nm[N] = l; N++ } }
   /^#/ { print; next }

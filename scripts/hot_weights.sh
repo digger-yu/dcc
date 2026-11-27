@@ -1,5 +1,4 @@
 #!/bin/bash
-# ===========================================================================
 # scripts/hot_weights.sh — 「哪条 VM 指令被执行了多少次」的权重采集（阶段6 批0c）
 #
 # 为什么需要它：本机 PMU 硬件计数器全部不可用（`perf_event_paranoid=4`，
@@ -11,7 +10,7 @@
 #      其中 `freq` 与 dcc 的产物无关（只由 gcc 编的一副插桩臂取一次），
 #      `insns` 是候选产物里该 opcode 处理体的静态条数。E 的相对变化就是
 #      `perf stat -e instructions` 不可用时它的替身。
-#      **但不要说它「对 nop/位移不敏感」**（方案 §5.1 的修正）：本脚本的计数管道
+#      **但不要说它「对 nop/位移不敏感」**（修正）：本脚本的计数管道
 #      **不滤 nop**，所以 `DCC_HANDLER_PAD` 插进去的 nop 会抬高 E；而「滤掉 nop」也不是
 #      出路 —— 那样「PAD=256 时 E 不变」这道防伪就结构上永不为伪（被滤掉的正是可能
 #      真的被执行的那些字节）。两条合起来的口径是：**E 只能拿静态可达性证过的产物比**，
@@ -37,7 +36,6 @@
 #   （S1_ARGS 就是上游 speedtest1 的参数；换 testset 就是换被测负载。）
 # 判据: 退出码 0 = 两份权重都拿到且总步数 > 0；缺依赖显式报错（不做静默 SKIP）。
 #       本脚本不判绿任何性能结论 —— 它只产权重与 P。
-# ===========================================================================
 set -o pipefail
 set -u
 
@@ -48,7 +46,7 @@ SQLITE_SRC="${SQLITE_SRC:-/root/sqlite}"
 HW="${HW:-/tmp/hw}"
 CPU="${CPU:-3}"
 WORKLOAD_LUA="${WORKLOAD_LUA:-/tmp/fib.lua}"
-# SQLite 侧负载 = 上游 speedtest1 的参数（与 §4.5/§5 同一串 testset）
+# SQLite 侧负载 = 上游 speedtest1 的参数（与 /同一串 testset）
 S1_ARGS="${S1_ARGS:---verify --testset main,cte,orm,fp --memdb :memory:}"
 S1_TIMEOUT="${S1_TIMEOUT:-600}"
 
@@ -63,10 +61,10 @@ command -v objdump >/dev/null || die "objdump 不在 PATH"
 
 mkdir -p "$HW" || die "无法创建 $HW"
 
-# ---- 工作负载：与 scripts/bench_lua_sqlite.sh / check_sqlite_verify.sh 同一口径 ----
+# 工作负载：与 scripts/bench_lua_sqlite.sh / check_sqlite_verify.sh 同一口径
 # SQLite 侧用上游 speedtest1（`--verify --testset …`），不再用自写的 20 万行 SQL：
 # 自写负载只能量到「插入+排序」那几条链，而权重必须对应被计时的那段程序（阶段 6
-# 的 E/P 两个量都是按这份频率算的）。可用 S1_ARGS 改 testset。
+# E/P 两个量都是按这份频率算的）。可用 S1_ARGS 改 testset。
 if [ ! -f "$WORKLOAD_LUA" ]; then
   cat > "$WORKLOAD_LUA" <<'LUA'
 local function fib(n) if n<2 then return n end return fib(n-1)+fib(n-2) end
@@ -75,11 +73,9 @@ LUA
   say "已生成 Lua 负载 $WORKLOAD_LUA"
 fi
 
-# ---------------------------------------------------------------------------
 # 插桩模板：数组 + destructor 落盘。放在**函数定义之前**（此时 stdio 已被本 TU 的
 # 头文件拉进来），不碰文件顶部的 feature-test 宏 —— 实测把 `#include <stdio.h>`
 # 插在 sqlite3.c 第 1 行会让后面的 `mremap` 因为 _GNU_SOURCE 被冻结而编不过。
-# ---------------------------------------------------------------------------
 emit_probe_block() { # $1=落盘路径 $2=数组名
   printf '%s\n' \
     "#include <stdio.h>" \
@@ -93,7 +89,7 @@ emit_probe_block() { # $1=落盘路径 $2=数组名
     "}"
 }
 
-# ============================= Lua =============================
+# Lua
 say ""
 say "=== Lua：按 GET_OPCODE(i) 计权 ==="
 LHW="$HW/lua_hw"
@@ -132,7 +128,7 @@ taskset -c "$CPU" "$LHW/src/lua" "$WORKLOAD_LUA" > "$HW/lua_run.out" 2>&1 || die
 LUA_STEPS=$(awk '{s+=$2}END{print s+0}' "$HW/lua_op_freq.txt")
 say "Lua VM 指令总数（=Σfreq）= $LUA_STEPS，被执行到的 opcode 种类 = $(wc -l < "$HW/lua_op_freq.txt")"
 
-# ============================ SQLite ============================
+# SQLite
 say ""
 say "=== SQLite：按 pOp->opcode 计权 + 源码序臂位 ==="
 SHW="$HW/sq_hw"
@@ -172,9 +168,9 @@ rm -f "$HW/sq_op_freq.txt" "$SHW"/speedtest1.db*
 SQ_STEPS=$(awk '{s+=$2}END{print s+0}' "$HW/sq_op_freq.txt")
 say "SQLite VM 步数（=Σfreq，与编译器无关）= $SQ_STEPS，被执行到的 opcode 种类 = $(wc -l < "$HW/sq_op_freq.txt")"
 
-# ---- 臂位：VdbeExec 主 switch 里**顶格**的 `case OP_xxx:` 才是链上的一环；缩进更深的
-# ---- 是臂体内的嵌套 switch，不能混进来。全文只有 VdbeExec 用顶格 case（生成器约定，
-# ---- 实测 190 个），所以拿「主分派点之后的全部顶格 case」就是链序；不要拿「下一个
+# 臂位：VdbeExec 主 switch 里**顶格**的 `case OP_xxx:` 才是链上的一环；缩进更深的
+# 是臂体内的嵌套 switch，不能混进来。全文只有 VdbeExec 用顶格 case（生成器约定，
+# 实测 190 个），所以拿「主分派点之后的全部顶格 case」就是链序；不要拿「下一个
 # 顶格 `}`」当结束（注释栏里就有能把窗口切到 1 个臂的 `}`）。SBODY 那一套已撤。
 awk -v s="$SSEL" '
   NR>s && /^case OP_/ { line=$0; sub(/^case[ \t]*/,"",line); sub(/[^A-Za-z0-9_].*/,"",line);
@@ -195,7 +191,7 @@ say "主分派链的步内覆盖：$(awk 'NR==FNR{f[$1]=$2;next}{if($2 in f)t+=f
 say "SQLite 主分派：源码序具名 case $ARM_N 个，加权臂位 P = $P（均匀假设会给 $((ARM_N/2))）"
 say "  ⇒ 比较链每步约 $(awk -v p="$P" 'BEGIN{printf "%.0f", p*4}') 条（每臂 4 条：mov imm / load slot / cmp / je）"
 
-# ======================= E（可选：给定候选产物） =======================
+# E（可选：给定候选产物）
 if [ -n "${CAND:-}" ]; then
   say ""
   say "=== 主代理量 E：Σ freq[op]·insns[handler] ==="

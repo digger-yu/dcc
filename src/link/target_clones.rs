@@ -71,7 +71,7 @@ pub struct TargetClonesTable {
     pub funcs: HashMap<String, TargetClonesFunc>,
 }
 
-// ===== CPUID feature mapping =====
+// CPUID feature mapping
 //
 // 位表本身在 `crate::semantics::cpu_isa`（单一真源）。这里只保留两个薄适配器，
 // 让既有调用点与单元测试继续可用；它们**不得**再各自列 leaf/bit 常量。
@@ -95,7 +95,7 @@ fn arch_xcr0_mask(arch: &str) -> u32 {
     cpu_isa::xcr0_mask(arch)
 }
 
-// ===== x86_64 code emission helpers =====
+// x86_64 code emission helpers
 
 /// 发射 CPUID 指令 (如果当前 (leaf, sub-leaf) 与要求不同).
 ///
@@ -217,13 +217,13 @@ fn patch_jmp(code: &mut [u8], jmp_pos: usize, target_pos: usize) {
     code[jmp_pos..jmp_pos + 4].copy_from_slice(&offset.to_le_bytes());
 }
 
-// ===== Resolver code generation =====
+// Resolver code generation
 
 /// 为单个 target_clones 函数生成 x86_64 resolver 机器码.
 ///
 /// 生成策略:
 ///   1. 非 default 变体按 `cpu_isa::dispatch_priority` **降序**排列（与 codegen 侧
-///      resolver 、与 gcc 13 实测判定链共用同一份规格；声明序不参与决策）
+///      resolver、与 gcc 13 实测判定链共用同一份规格；声明序不参与决策）
 ///   2. 对每个变体: 先按 `cpu_isa::xcr0_mask` 做 OSXSAVE + XCR0 门控（需要时），
 ///      再检测该特性的**全部** CPUID 位, 任一失败则跳到下一个变体
 ///   3. 所有检测通过: MOV RAX, variant_vaddr; RET
@@ -237,7 +237,7 @@ pub fn generate_resolver_code(tcf: &TargetClonesFunc) -> (Vec<u8>, Vec<(usize, u
     let mut patches: Vec<(usize, usize)> = Vec::new();
 
     // 收集非 default 变体, 按 cpu_isa 优先级降序。**不能**用 filter().enumerate()
-    // 的下标当 patch 索引：那会把「过滤后序号」当「全表下标」用，
+    // 下标当 patch 索引：那会把「过滤后序号」当「全表下标」用，
     // `("default","avx")` 这种书写序会把 default 的地址补到 avx 分支上。
     let mut dispatch_variants: Vec<(usize, &TargetVariant)> = tcf
         .variants

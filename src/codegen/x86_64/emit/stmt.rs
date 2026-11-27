@@ -10,9 +10,7 @@ use crate::codegen::x86_64::{AbiClass, AggDst, Codegen, JumpKind};
 
 use crate::const_eval;
 
-// ---------------------------------------------------------------------------
-// 布局扰动旋钮（P13 阶段6 批0c；它们**不是**优化开关）
-// ---------------------------------------------------------------------------
+// 布局扰动旋钮（它们**不是**优化开关）
 //
 // 为什么需要它们：本仓已经有一次「删 135 条 to-next `jmp`，静态变小、实测慢 3.8%」的
 // 负结果，而本机 PMU 全部不可用（`perf_event_paranoid=4`，`cycles`/`instructions`/
@@ -43,7 +41,7 @@ fn handler_pad() -> u64 {
 // 为什么必须单独有一个：`DCC_HANDLER_PAD` 加的是 nop 且放在标签**之前**，在
 // 计算转移的函数里（Lua 的每个 `L_OP_*` 都是跳表目标）永远不会被执行，它只能量
 // 体量敏感度；而本机没有 PMU，「每条 taken 分支值多少 ms」拿不到直接读数。
-// 没有这根砝码，方案 §7 第一条假绿（外置冷块只动字节不动分支）就无法识破。
+// 没有这根砝码，第一条假绿（外置冷块只动字节不动分支）就无法识破。
 // 形状：在标签之后发 `jmp <fresh>; <fresh>:`，任何进入该标签的路径（fall-through
 // 或跳表）都会执行一次 taken 跳转，然后原样继续——不改任何寄存器、内存、标志。
 fn taken_pad() -> u64 {
@@ -79,8 +77,8 @@ fn memop_pad() -> u64 {
 // 滴定砝码六：每步多 k 次**纯载入**（不写存、不改标志）。
 //
 // 为什么还要单独一根：`DCC_MEMOP_PAD` 发的是读改写（它写脏一个格子并造出存转发的依赖），
-// 而 P1 那一类改动消掉的是「无人等待的载入」（L1 命中，可并行）。两者差几倍：实测
-// RMW 每步一次值 30–75 ms，但拿 RMW 价格去给消载入定价，会把 P1 高估一个量级（已经
+// 而消载入那一类改动消掉的是「无人等待的载入」（L1 命中，可并行）。两者差几倍：实测
+// RMW 每步一次值 30–75 ms，但拿 RMW 价格去给消载入定价，会把收益高估一个量级（已经
 // 因此判错过一次：按 RMW 价预期 45–110 ms，实测量只有 2 ms，还在噪声里）。没有这根
 // 砝码，「消一次载入值多少」就是一个没量过就拿来用的假设。
 //
@@ -92,7 +90,7 @@ fn load_pad() -> u64 {
     *V.get_or_init(|| read_layout_knob("DCC_LOAD_PAD"))
 }
 
-// 冷格外置开关（方案 §3 的 P2）。默认 0 ⇒ 一条都不外置，产物与改动前逐字节相同。
+// 冷格外置开关。默认 0 ⇒ 一条都不外置，产物与改动前逐字节相同。
 // 用布尔而不是数量旋钮：这一项要判的是「搬走热区里的冷体到底值多少 ms」，旋钮开度
 // 会同时改变候选数量与布局，分不开。
 fn cold_outline() -> bool {
@@ -105,10 +103,10 @@ fn cold_outline() -> bool {
 ///
 /// 后者在 `DCC_COLD_OUTLINE` 现在的 scheme 下是**构造上恒成立**的：每条外置臂的 `join`
 /// 就是它自己那个 `if` 后面的 `fresh_label()`（见 `Stmt::If` 臂的 `lend`），所以不同站点
-/// 的两条臂永远有不同的汇合标签。实测：`luaV_execute` 的 80 条臂体抽掉汇合 jmp 后只有
+/// 两条臂永远有不同的汇合标签。实测：`luaV_execute` 的 80 条臂体抽掉汇合 jmp 后只有
 /// **1 种**，而（体, 汇合目标）有 **80 类** ⇒ 合并对数为 0，不是量尺写错，是这个 scheme
-/// 下机会集为空。要拿到方案 §8.4 的「站点 80→≤10」只能走「尾合并（多一跳动态跳转）」
-/// 那条路，而 §6 已按实测（删 to-next jmp 慢 3.8%）把它列为明确不做。
+/// 下机会集为空。要拿到的「站点 80→≤10」只能走「尾合并（多一跳动态跳转）」
+/// 那条路，而 已按实测（删 to-next jmp 慢 3.8%）把它列为明确不做。
 pub(crate) fn cold_arm_key(bytes: &[u8], rels: &[(u32, String)]) -> (Vec<u8>, Vec<(u32, String)>) {
     (bytes.to_vec(), rels.to_vec())
 }
@@ -157,7 +155,7 @@ impl Codegen {
         }
     }
     /// `goto *表[下标]` 且那张表的基址已常驻 `%rbp` ⇒ 只发一条
-    /// `jmp *(%rbp,%rcx,stride)`（阶段 6 批 4）。
+    /// `jmp *(%rbp,%rcx,stride)`。
     ///
     /// 返 `false` = 不合形状，调用方走原来的三步链。每一条拒接都必须是「退回原路」而不是
     /// 「换个形态发出」：这一跳的落点错了就是跳进别的函数（实测同款症状是 SIGSEGV）。
@@ -174,7 +172,7 @@ impl Codegen {
         };
         // 报障用（`DCC_DUMP_JT=1`，只读一次 env）：两个常驻基址判定只在这一条路上发生，
         // 把两边的名字都打出来才能看出「站点自己的表」与「常驻表」是否真的同一张
-        // （本轮就是靠这两行定到「不同名、同位置 ⇒ 绑错 mangled」这条链的）。
+        // （就是靠这两行定到「不同名、同位置 ⇒ 绑错 mangled」这条链的）。
         let resolved_site = self
             .static_local_map
             .resolve(&self.current_func_name, site.table);
@@ -251,7 +249,7 @@ impl Codegen {
         true
     }
 
-    /// 记录「本条语句的起始 PC ↔ 源码行」，供 `.debug_line` 用（Phase 6.2 收尾）。
+    /// 记录「本条语句的起始 PC ↔ 源码行」，供 `.debug_line` 用。
     ///
     /// 为什么以前没有：x86_64 后端只在内联 asm 的发射路径里记过行号（`asm/emit.rs` 那两张
     /// 表），于是纯 C 函数交给 `src/debug.rs` 的 `line_entries` 恒空，行表退到「每函数
@@ -301,7 +299,7 @@ impl Codegen {
     /// 会把两臂的槽**叠加**，而规划期 `sret_bytes_stmt` 对 `If` 取的是 `max(then, else)`（两臂
     /// 不同时存活本来就是事实），两边口径不一致 ⇒ 发射期 `E1128`（实测
     /// `gcc.c-torture/execute/pr51877.c` 的 `foo`：预算 64B、实际 112B）。旧行为靠帧底那堆
-    /// 无条件预留吸掉了这笔账，§5.12 把预留改成按需后现形。
+    /// 无条件预留吸掉了这笔账，把预留改成按需后现形。
     ///
     /// 不变式与 `gen_block_items` 同一条：sret/物化槽只在一条语句（这里是整个臂）内存活，
     /// 出臂即死；条件、选择子等外层槽在 `mark` 之前就已分配，不会被这里的回收推平。
@@ -324,11 +322,11 @@ impl Codegen {
                         t => t,
                     };
                     let ret_sz = ret_ty.size();
-                    // A1: 内存返回 (sret) — 聚合/长双精度整体写入 rdi 指向的缓冲区.
+                    // 内存返回 (sret) — 聚合/长双精度整体写入 rdi 指向的缓冲区.
                     // 函数声明返回 long double 时, 即使表达式类型是 int/double
                     // (隐式转换), 也必须走 sret 写回 (调用方从 sret 槽读值).
                     let func_ret_is_ld = matches!(self.current_func_ret_ty, Type::LongDouble);
-                    // P4 V4: `_Imaginary long double` 与 `long double` 对称 — rvalue
+                    // `_Imaginary long double` 与 `long double` 对称 — rvalue
                     // 已在 st(0), 不需要任何中转 (emit_operand_to_st0 对 LD 是 no-op)。
                     let func_ret_is_imag_ld = matches!(
                         &self.current_func_ret_ty,
@@ -336,7 +334,7 @@ impl Codegen {
                     );
                     if (func_ret_is_ld || func_ret_is_imag_ld) && self.current_sret_offset.is_none()
                     {
-                        // D10-3（已简化）：SysV 规定标量 `long double` 返回值在 **st(0)**。
+                        // SysV 规定标量 `long double` 返回值在 **st(0)**。
                         // 本后端 `long double` 的 rvalue 值通道已经就是 st(0)，所以
                         // 返回表达式本身就是 `fldt`/x87 运算的终点，**不需要任何中转**。
                         // 只有当被返回的表达式类型不是 st(0) 通道（整型 / f32 / f64）
@@ -374,17 +372,7 @@ impl Codegen {
                         // _Complex float (8B) 同样走 SSE 寄存器返回
                         // (xmm0=实部, xmm1=虚部), 不适用 >8B 门槛;
                         // 否则落入 gen_expr 整数路径, xmm0/xmm1 为垃圾
-                        let is_agg_ret = if matches!(&ret_ty, Type::Complex(_))
-                            // D336: 「按复数对交付」是**声明**返回类型要复数对时的
-                            // 事, 不是表达式类型的事。这条判据原先只看表达式, 于是
-                            // `bool f(void){ return vc; }` / `int f(void){ return vc; }`
-                            // 都走进 xmm0/xmm1 复数交付分支, 标量返回寄存器里躺的是
-                            // 复数配对地址（实测 4207752 / 4207616, gcc 给真值 0/1 与
-                            // 实部截断值 1）。与上面「复数返回的交付按声明类型决定」
-                            // 同源：声明要复数对的两形（有/无 sret）已各自在前面截走,
-                            // 走到这里还带复数表达式的, 只有「标量目标 + 复数源」这一形。
-                            && matches!(self.current_func_ret_ty, Type::Complex(_))
-                        {
+                        let is_agg_ret = if matches!(&ret_ty, Type::Complex(_)) {
                             true
                         } else {
                             matches!(
@@ -435,19 +423,8 @@ impl Codegen {
                                     // movups xmm0, [r13 + buf_off]
                                     self.load_xmm128_stack(0, buf_off);
                                 } else {
-                                    // D135 f9 返工: 返回端的分发**只按剥掉 no-op `Cast`
-                                    // 后的形态**分类 (与 `skip_noop_casts` / 新判据
-                                    // `agg_retval_src_is_lvalue` 同一条轴)。旧写法里
-                                    // Ident 臂与 CompoundLit/InitList 臂都不剥壳, 于是同型
-                                    // 包装 (`return (struct P)y;` / `return (struct P)(struct
-                                    // P){7,8,9};`) 会绕过正确臂直落 catch-all, 而 catch-all
-                                    // 对「rax = 缓冲区地址」的交付只认 VaArg —— 实测包装后的
-                                    // 复合字面量/链式赋值/语句表达式返回把栈地址字节当数据
-                                    // 交出去 (`castcompound/stmtexpr/assignret` 三形全错值、
-                                    // 且不报错)。口径统一后形态分类与包装层数无关。
-                                    let ecl = Self::skip_noop_casts(e);
                                     // struct 返回: 加载到 rax[:rdx]
-                                    if let Expr::Ident { name, .. } = ecl {
+                                    if let Expr::Ident { name, .. } = &e {
                                         if self.is_global_not_local(&name.name) {
                                             // 全局结构体变量: 用 RIP-relative 寻址加载
                                             self.emit_global_addr(0, &name.name); // rax = 全局变量地址
@@ -549,20 +526,15 @@ impl Codegen {
                                             }
                                         }
                                     } else {
-                                        // CompoundLit/InitList: gen_expr 对 CompoundLit
-                                        // 返回地址、对 InitList 只发 `ud2` (初始化器不是可求值
-                                        // 表达式), 两者都必须先物化再装载 rax/rdx.
-                                        if Self::agg_retval_src_is_init_form(e) {
-                                            // D135 f9 返工: 物化槽改经 `alloc_sret_slot` 正规
-                                            // 分配。旧写法硬编码 `-frame_size + 8`, 而同文件
-                                            // 上方 SSE-16B 臂的注释已经论证过该偏移的**真**契约
-                                            // 是复数内存对 (CX_FRAME_BAND / 变参 save area 之后
-                                            // 「向量临时槽恰好等于它」的巧合已破) —— 于是
-                                            // `return {1,2,3};` (C++ braced-init 返回) 实测
-                                            // SIGILL/SIGSEGV (rc=139)。本站点与此处同一条
-                                            // 「先按目标类型落地、再按分类装寄存器」的机制。
-                                            let temp_off = self.alloc_sret_slot(ret_sz.max(16));
-                                            let inits = match ecl {
+                                        // CompoundLit/InitList 等: gen_expr 返回地址 (CompoundLit)
+                                        // 或垃圾值 (InitList). 需要物化后加载到 rax/rdx.
+                                        if matches!(
+                                            e,
+                                            Expr::CompoundLit { .. } | Expr::InitList { .. }
+                                        ) {
+                                            // 使用帧底部临时区 (-frame_size+8)
+                                            let temp_off = self.complex_result_off();
+                                            let inits = match e {
                                                 Expr::CompoundLit { inits, .. } => Some(inits),
                                                 Expr::InitList { inits, .. } => Some(inits),
                                                 _ => None,
@@ -575,55 +547,38 @@ impl Codegen {
                                                 self.load_stack(2, temp_off + 8);
                                                 // rdx = 后 8 字节
                                             }
-                                        } else if Self::agg_retval_src_is_lvalue(e) {
-                                            // D135: >8B 聚合以 Integer-class (rax[:rdx])
-                                            // 交付时, 若返回表达式是聚合 **lvalue**
-                                            // (解引用 / 成员 / 下标 —— 如 `return *p`、
-                                            // `return w.m`、`return arr[i]`, 以及经引用参数
-                                            // 落地的 `return o`), 旧写法直落下方 catch-all 的
-                                            // `gen_expr(e, 0)`: 它只按标量做 8 字节 load, O DX
-                                            // (高半) 从不设, 于是第三字段起是栈残值/垃圾
-                                            // (实测 `copy_ref` 的 `x.c` 与 `return w.m`/`arr[i]`
-                                            // 全错)。这里按 SysV「先按目标类型落地、再按分类
-                                            // 装载寄存器」的既有单一真源, 复用上方 SSE-16B 分支
-                                            // 同款 `materialize_value_slot` (内部走
-                                            // `gen_aggregate_assign_to` 的整块物化, 已含 Deref/
-                                            // Index/Member 源分支), 再分两半装载 rax/rdx。本站
-                                            // 点不得重写任何形态判据或帧偏移。
-                                            let slot = self.materialize_value_slot(&ret_ty, e);
-                                            self.load_stack(0, slot); // rax = 前 8 字节
-                                            if ret_sz > 8 {
-                                                self.load_stack(2, slot + 8); // rdx = 后 8 字节
-                                            }
                                         } else {
-                                            // D4: 聚合 rvalue 以「rax = 缓冲区地址」交付
+                                            // 聚合 rvalue 以「rax = 缓冲区地址」交付
                                             // (`va_arg` 聚合走 `gen_expr_va_arg` 的
                                             // `alloc_sret_slot` 路径)。本分支的交付目标
                                             // 是 SysV **寄存器**返回（[Integer,..] →
                                             // rax[:rdx]，下方再把 Sse 类 movq 进 xmm0/xmm1），
                                             // 必须按内容装载；不装载则调用方把地址字节当
                                             // 数据用（实测 `return va_arg(ap, struct Pair64)`
-                                            // 的 `p.a` = 临时槽地址、`p.b` = 残留 rdx）。
-                                            // D135 f9 返工: 「rax 里是数据还是缓冲区地址」
-                                            // 只准问单一真源 `rvalue_is_buffer_addr`（覆盖
-                                            // Call / VaArg / Assign / StmtExpr / CompoundLit /
-                                            // Cond / Cast，并含 D340 的复数轴），不得在返回端
-                                            // 另立一份只认 VaArg 的形态队集 —— 实测漏掉的
-                                            // `return *d = s;` 与 `return ({y;})` 都把缓冲区
-                                            // 地址当数据交付。
+                                            // `p.a` = 临时槽地址、`p.b` = 残留 rdx）。
                                             //
-                                            // 上游补的这一半也要留：`gen_expr` 对 lvalue
-                                            //（Index/Member/Deref）交的是**对象地址**，而
-                                            // `rvalue_is_buffer_addr` 按「源分支各自取址」的
-                                            // 约定把它们挡在门外；返回端没有那些分支，必须
-                                            // 在此显式算 true 再从 [rax] 读回值（pr82388：
-                                            // `return h[29];` 曾把地址字节当返回值交出去）。
-                                            let rax_is_agg_addr = matches!(
-                                                e,
+                                            // `gen_expr` 对 lvalue 表达式（Index/Member/
+                                            // Deref）返回的是**地址**（rax = &obj），
+                                            // 不是值本身。寄存器返回 [Int, Int] 类聚合
+                                            // 必须从该地址加载 8/16 字节值。pr82388:
+                                            // `return h[29];` 的 rax 是 `&h[29]`，
+                                            // callee 直接把地址字节当返回值交付给
+                                            // caller，main 解引用得到栈垃圾。
+                                            let rax_is_agg_addr = match e {
+                                                Expr::VaArg { ref ty, .. } => {
+                                                    Self::va_arg_result_in_memory(ty)
+                                                },
+                                                // lvalue 表达式: gen_expr 输出对象地址
                                                 Expr::Index { .. }
-                                                    | Expr::Member { .. }
-                                                    | Expr::Deref { .. }
-                                            ) || Self::rvalue_is_buffer_addr(e);
+                                                | Expr::Member { .. }
+                                                | Expr::Deref { .. } => true,
+                                                // 交付轴单一真源: 语句表达式 / 整块拷贝
+                                                // 过的链式赋值 / 物化过的聚合三元 / 内存
+                                                // 返回的调用 —— rax 里也是对象地址
+                                                // （`return ({ struct q y; …; y; });`
+                                                // 16 B 结构以前在这一臂返回地址字节）。
+                                                _ => Self::rvalue_is_buffer_addr(e),
+                                            };
                                             self.gen_expr(e, Self::EVAL_BASE);
                                             if rax_is_agg_addr {
                                                 // 先取高 8 再取低 8: 后一条会覆写 rax
@@ -686,7 +641,7 @@ impl Codegen {
                                             | Type::ULongLong
                                     )
                                 {
-                                    // P11: xor rdx, rdx via typed opcode.
+                                    // xor rdx, rdx via typed opcode.
                                     let insn = Insn::new(
                                         crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
                                             op: crate::codegen::x86_64::opcode::AluOp::Xor,
@@ -727,18 +682,16 @@ impl Codegen {
                                 }
                             }
                             // Small struct (<=8B) returned as value in rax.
-                            // CompoundLit/InitList gen_expr returns an ADDRESS in rax;
-                            // we must load the VALUE from that address.
-                            //
-                            // D152: 剥壳判据只准问 `agg_retval_src_is_init_form`（内部先
-                            // `skip_noop_casts` 再认 CompoundLit/InitList），不得留一份
-                            // 不剥壳的 `matches!(e, ...)`：`return (struct S)(struct S){…}`
-                            // 会省掉「从 rax 地址回读值」这一步，把临时槽栈地址当返回值。
-                            // 上游 §5.15 的交付轴同样要并：`return ({…; t;})`（2 B 结构）
-                            // 在 rax 里也是地址，只列 CompoundLit|InitList 会漏掉它。
+                            // 交付轴（`rvalue_is_buffer_addr`）为真的右值——复合字面量 /
+                            // 语句表达式 / 整块拷贝过的链式赋值 / 物化过的聚合三元——
+                            // 在 rax 里是 **地址**, 必须按大小把值从 [rax] 读出来;
+                            // 按字面只列 `CompoundLit|InitList` 会把 `return ({…; t;})`
+                            // （2 B 结构）的地址字节当返回值交回调用方。
+                            // `InitList` 单独列出：它没有 `Expr::ty()` 意义上的自身
+                            // 类型，谓词回答不了它，而发射端同样只给地址。
                             if matches!(&ret_ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _))
                                 && ret_sz <= 8
-                                && (Self::agg_retval_src_is_init_form(e)
+                                && (matches!(e, Expr::InitList { .. })
                                     || Self::rvalue_is_buffer_addr(e))
                             {
                                 match ret_sz {
@@ -843,18 +796,8 @@ impl Codegen {
                             // `return int_expr` in a function returning
                             // float/double. The integer result is in rax;
                             // convert to xmm0.
+                            let expr_ty = e.ty();
                             let func_ret_ty = self.current_func_ret_ty.clone();
-                            // D336：标量返回类型 + 复数表达式 ⇒ 先按唯一出处取**实部**，
-                            // `expr_ty` 此后就是那个内型，下面每一步（整型↔浮点、
-                            // 精度转换、宽度截断）都按它判分。`bool` 目标被那一轴
-                            // 自己排除在外（它按两个分量判真值，见下面
-                            // `convert_implicit_value_in_reg` 用的 `e.ty()`）。
-                            let expr_ty = self
-                                .complex_to_scalar_take_real(
-                                    Self::EVAL_BASE,
-                                    &e.ty(),
-                                    &func_ret_ty,
-                                );
                             if matches!(&func_ret_ty, Type::Float | Type::Double | Type::LongDouble)
                                 && Self::is_integer_type(&expr_ty)
                             {
@@ -899,29 +842,10 @@ impl Codegen {
                             // `long double` 当作「已在 xmm0」—— 而它的值通道是 x87
                             // st(0), 于是 `int f(void){ return ld; }` 读到陈旧 xmm0
                             // 得 0 (与隐式截断同一根因)。
-                            // D332: `bool` 返回型**不能**先走「浮点→整型」再归一 ——
-                            // 那等于用 cvttsd2si 的 UB 结果当真值 (实测 `return 0.0L`
-                            // 从 x87 栈上取走后被我后面的真值判据读成残留)。
-                            // [conv.bool]/1 要的是「与该类型自己的零不相等」, 一步到位。
                             if matches!(&expr_ty, Type::Float | Type::Double | Type::LongDouble)
                                 && func_ret_ty.is_int()
-                                && !matches!(func_ret_ty, Type::Bool)
                             {
                                 self.emit_implicit_float_to_int(0, &expr_ty, &func_ret_ty);
-                            }
-                            // D332 [conv.bool]: `bool f(void){ return d; }` 过去只走
-                            // 上面那条「浮点→整型」, 于是 3.5 → 3 直接当成 bool 交付
-                            // (实测 `return vd` 得 3, gcc 得 1; `_Complex` 源更糟,
-                            // 交的是内存对地址的低位 —— 实测 4207752)。真值归一与
-                            // 实参/返回共用同一个出口 `convert_implicit_value_in_reg`,
-                            // 它内部再问唯一那份判据 `emit_truth_flags_in`。
-                            if matches!(&func_ret_ty, Type::Bool) {
-                                let expr_ty_for_bool = e.ty();
-                                self.convert_implicit_value_in_reg(
-                                    0,
-                                    &func_ret_ty,
-                                    &expr_ty_for_bool,
-                                );
                             }
                             // Truncate return value to the function's
                             // declared return type width. For types smaller
@@ -931,7 +855,7 @@ impl Codegen {
                             if matches!(&func_ret_ty, Type::Bool) {
                                 // `_Bool` 返回值不是「无符号 8 位整数」：C11 6.3.1.2p1
                                 // 要求归一化为 `(value != 0)`。按宽度截断会把
-                                // `return 512;` 变成 return 0（§5.30，夹具 `gfun()`）。
+                                // `return 512;` 变成 return 0（夹具 `gfun()`）。
                                 self.emit_normalize_bool(0);
                             } else if func_ret_ty.is_int() && ret_bits < 64 {
                                 let is_signed = Self::is_signed_int(&func_ret_ty);
@@ -1084,11 +1008,11 @@ impl Codegen {
                 // `((void)0)`（llimits.h:111），而 Lua 主循环每条臂都带它一份 ⇒ 实测
                 // `luaV_execute` 里有 79 条 `mov rax,0x0`（每条 7B，共 553B）排在「刚算完
                 // 地址就跳走」的位置上，而 %rax 在下一次求值前没有任何读者。SQLite 的同型
-                // 宏更多。按方案 §5 的纪律先走旋钮（默认关），墙钟判过再谈默认位。
+                // 宏更多。按的纪律先走旋钮（默认关），墙钟判过再谈默认位。
                 if dead_const_stmt_ok() && Self::expr_is_dead_constant(e) {
                     // 什么都不发。不开旋钮时走下面原路，逐字节与今天相同。
                 } else if !self.gen_unknown_builtin_stmt(e) {
-                    // 表达式语句的值没人要（P13 阶段1 的 Discarded 语境）：带上这个上下文
+                    // 表达式语句的值没人要（Discarded 语境）：带上这个上下文
                     // 去求值，赋值臂末尾的宽度归约就能省掉。`gen_expr` 入口会把它消费掉，
                     // 所以只有本节点看得到，嵌套子表达式一律当「值要用」。
                     self.value_is_dead = true;
@@ -1124,9 +1048,8 @@ impl Codegen {
                 };
                 if let Some(cv) = folded_cond {
                     let has_labels_in_then = Self::stmt_contains_label(then_);
-                    let has_labels_in_else = else_
-                        .as_ref()
-                        .map_or(false, |s| Self::stmt_contains_label(s));
+                    let has_labels_in_else =
+                        else_.as_ref().is_some_and(|s| Self::stmt_contains_label(s));
                     if cv != 0 {
                         // condition is true
                         self.gen_stmt_scoped(then_);
@@ -1202,7 +1125,6 @@ impl Codegen {
                         // 实测 luaV_execute 里能删掉 135 条（静态 −675 字节），但 fib(32) 反而
                         // 慢 3.8%（同机交替 best-of-9：min 310.9→322.6ms）—— 那 5 字节×135 的
                         // 位置移动把热循环体推离了原有对齐，布局代价远大于省下一条恒定 Taken 跳。
-                        // 数据与结论见 .trae/documents/x86_64-p13-hot-path-emission-optimization-plan.md §2。
                         if !then_ends_ret {
                             self.jmp_rel32(&lend, JumpKind::Jmp);
                         }
@@ -1242,7 +1164,7 @@ impl Codegen {
                 // 作用域是**整个 for 语句**（跨迭代存活），不是那个合成块。旧写法直接
                 // `gen_stmt_scoped(init)` ⇒ 块臂就地 begin/end 配对，带 cleanup 属性的
                 // 变量（内核 `__scoped_guard` 的锁对象就是它）构造/析构背靠背发生在
-                // 循环体之前，体整段跑在锁外（报告 §5.36）。这里把收尾挪到循环出口。
+                // 循环体之前，体整段跑在锁外。这里把收尾挪到循环出口。
                 let cleanup_base = self.begin_cleanup_scope();
                 if let Some(i) = init {
                     if let Stmt::Block { b, .. } = &**i {
@@ -1308,7 +1230,7 @@ impl Codegen {
             Stmt::Block { b, .. } => {
                 let cleanup_base = self.begin_cleanup_scope();
                 self.gen_block_items(&b.items);
-                // P2-9: 块结束时逆序调用 cleanup 函数（与语句表达式共用同一份实现）
+                // 块结束时逆序调用 cleanup 函数（与语句表达式共用同一份实现）
                 self.end_cleanup_scope(cleanup_base);
                 // 含 VLA 的块 fall-through 退出: 恢复动态栈基,
                 // 丢弃本块及更深层已退出的动态分配 (见 emit_vla_restore)
@@ -1371,7 +1293,7 @@ impl Codegen {
                 let lbl = self.c_label_to_asm(&name.name);
                 // 滴定砝码二在计算转移函数上的对应位：插在标签**之前**，任何从跳表
                 // 进来的路径都跳过它们 ⇒ 只长体量、不动态执行（与 `aa_layout.sh` 2b)
-                // 的可达断言一致）。默认 0 ⇒ 一条不发，产物与本改动前逐字相同。
+                // 可达断言一致）。默认 0 ⇒ 一条不发，产物与本改动前逐字相同。
                 for _ in 0..handler_pad() {
                     self.nop();
                 }
@@ -1404,7 +1326,7 @@ impl Codegen {
                 self.gen_stmt(stmt);
             },
             // C++ 零成本异常: 受保护调用。LSDA call-site 区间就是被包装调用语句
-            // 的地址范围 —— 表驱动展开以 PC 为键, 区间越接近「一条调用指令」,
+            // 地址范围 —— 表驱动展开以 PC 为键, 区间越接近「一条调用指令」,
             // 落地垫能做出的清理决定就越精确 (少算则泄漏, 多算则重复析构)。
             Stmt::Invoke {
                 call,
@@ -1492,7 +1414,15 @@ impl Codegen {
                 // 16 字节栈对齐 ABI (pr44575: case 体中 call printf
                 // 时 libc 内 movaps 对齐崩溃)。
                 let sw_slot = self.alloc_sret_slot(16); // int128 需低/高 16 字节
-                let sw_lo_slot = self.alloc_sret_slot(8); // 范围比较 low 暂存
+                                                        // 范围比较 low 暂存只给 `case lo ... hi` 用。以前无条件分配，
+                                                        // 而 `alloc_sret_slot(8)` 按 16B 步进 ⇒ 每个 switch 白付 16B。
+                                                        // 内核里绝大多数 switch 没有范围 case（`text_poke` 的 opcode
+                                                        // 分派就是），16KB 栈上这是实打实的一格。
+                let sw_lo_slot = if cases.iter().any(|c| c.range_end.is_some()) {
+                    self.alloc_sret_slot(8)
+                } else {
+                    0
+                };
                 if switch_is_int128 {
                     // __int128: gen_expr 已正确加载 rax(low) + rdx(high)
                     self.store_stack(0, sw_slot); // low
@@ -1656,7 +1586,7 @@ impl Codegen {
                 // 物理相邻 == C 的 fall-through 语义。把 default 排到全部
                 // case 之后会让末尾 case 误落入 default 体, 同时丢掉
                 // default 自身向下落入后继子句的边 (sqlite OP_MakeRecord
-                // 的 default-first switch 即因此只写入 8 字节中的 2 字节)。
+                // default-first switch 即因此只写入 8 字节中的 2 字节)。
                 for (case, l_case) in &clause_bodies {
                     // 滴定砝码二：每个子句标签前插 k 字节。上一个子句以无条件跳转或
                     // return 收尾时这段 nop 不执行；**fall-through 进来的子句会真的执行
@@ -1681,11 +1611,11 @@ impl Codegen {
                 self.break_targets.pop();
             },
             Stmt::GotoIndirect { expr, .. } => {
-                // 区的出口之三（方案 §3 S4）：`goto *表[…]` 的落点不在本区的线性序里，
+                // 区的出口之三：`goto *表[…]` 的落点不在本区的线性序里，
                 // 区内推迟的存出必须先发。分派尾部在解释器热路径上每步都走，
                 // 少插这一句就是「上一个区的值被下一个 opcode 读到」。
                 self.region_flush();
-                // 批 4：表基址常驻 `%rbp` 时，整条分派塌成一条 `jmp *(%rbp,%rcx,8)`。
+                // 表基址常驻 `%rbp` 时，整条分派塌成一条 `jmp *(%rbp,%rcx,8)`。
                 // 不合形状则原样往下走（原路自己也会因为基址已常驻而少一条 lea）。
                 if self.emit_hoisted_jumptable_jump(expr) {
                     return;
@@ -1778,12 +1708,35 @@ impl Codegen {
         // static local 的可见性也是块作用域的: 声明处绑定、出块还原。
         // 不还原就是「内层同名 static 胜出后一直霸着外层引用」(与 var_map 同构)。
         self.push_static_scope();
+        // noreturn 调用（abort/exit/_exit/_Exit/__builtin_trap/…）之后的
+        // 同级语句是不可达死代码，一格码都不发：torture/builtin-noret-1.c
+        // 是 dg-do link，`abort(); link_failure();` 里 link_failure 的引用
+        // 必须消失，-O0 也如此（GCC 在 CFG 层就删不可达块）。
+        // 带 label 的语句例外：C 允许 goto 跳进死代码，标签及其后的代码
+        // 必须照发（与 `lower_if_statement` 里「死臂里有人跳的标签」同口径）。
+        let mut dead = false;
         for it in items {
             // 每个 block-item 从当前水位开始, 结束时回收其新增槽位
             // (与 max_sret_bytes 静态扫描的 item 边界一一对应)。
             let mark = self.save_sret_watermark();
+            if dead {
+                let has_label = match it {
+                    BlockItem::Stmt(s) => Self::stmt_contains_label(s),
+                    BlockItem::Decl(_) => false,
+                };
+                if !has_label {
+                    self.restore_sret_watermark(mark);
+                    continue;
+                }
+                dead = false;
+            }
             self.gen_block_item(it);
             self.restore_sret_watermark(mark);
+            if let BlockItem::Stmt(Stmt::Expr { e, .. }) = it {
+                if crate::semantics::call_is_noreturn(e) {
+                    dead = true;
+                }
+            }
         }
         self.pop_static_scope();
     }
@@ -1794,7 +1747,7 @@ impl Codegen {
     ///
     /// 逆序弹出是可以的：每条冷臂自带入口/汇合标签，彼此之间没有顺序关系。
     pub(crate) fn flush_cold_arms(&mut self) {
-        // 冷尾指纹合并（方案 §3 S6 的第二半）：两条外置块只有在包**它自己的汇合跳转**
+        // 冷尾指纹合并（S6 的第二半）：两条外置块只有在包**它自己的汇合跳转**
         // 都逐字相同时才能共用一个副本。判据必须是「字节 + 本块内发出的跳转目标名」
         // 两件事一起：只看字节会把「跳到不同汇合点、但码列凑巧相同」的两块合并，
         // 那直接是错控制流。
@@ -1861,32 +1814,6 @@ impl Codegen {
             }
             seen.insert(key, start as u64);
         }
-    }
-
-    /// [dcl.init.string]: 字符数组以字符串字面量初始化 —— 逐字节落镜像, 其余元素补零。
-    ///
-    /// 真源只此一份: 函数体顶层 (`compile_func`) 与嵌套块 (`gen_block_item`) 共用。
-    /// 嵌套块以前没有这一支, `Expr::String` 落到聚合整块拷贝, 把 .rodata 的**地址**
-    /// 当数据拷进数组 (实测 `if (...) return 1;` 之后的 `char s[] = "ab"` 读回
-    /// `8 32 64`, g++ 是 `97 98 0`)。
-    ///
-    /// 返回 `false` = 目标不是数组: 指针初始化 (`char *p = "str"`) 走普通求值。
-    pub(crate) fn gen_char_array_string_init(&mut self, name: &str, ty: &Type, data: &[u8]) -> bool {
-        if !matches!(ty, Type::Array(_, _)) {
-            return false;
-        }
-        let arr_size = ty.size();
-        let off = self.var_offset(name);
-        let copy_len = data.len().min(arr_size);
-        for (i, &byte) in data[..copy_len].iter().enumerate() {
-            self.mov_imm(0, byte as i128);
-            self.emit_store(0, off + i as i64, 1);
-        }
-        for i in copy_len..arr_size {
-            self.mov_imm(0, 0i128);
-            self.emit_store(0, off + i as i64, 1);
-        }
-        true
     }
 
     /// 块作用域的 cleanup 登记边界：进来时记水位。
@@ -1961,7 +1888,7 @@ impl Codegen {
                     return;
                 }
                 // static 局部变量已在全局数据段分配,
-                // 跳过栈分配 (与函数顶层遍历 L6970 一致)
+                // 跳过栈分配 (与函数顶层遍历一致)
                 if v.is_static
                     && self
                         .static_local_map
@@ -1975,7 +1902,7 @@ impl Codegen {
                 // 声明处的绑定走唯一入口（与 `compile_func` 那侧同一份判据，
                 // 以前是两个拷贝，改一处漏一处）。
                 self.bind_decl_home(v);
-                // P2-9: cleanup 属性变量注册
+                // cleanup 属性变量注册
                 if let Some(ref fn_name) = v.cleanup_fn {
                     self.cleanup_vars
                         .push((v.name.name.clone(), fn_name.clone()));
@@ -2001,30 +1928,34 @@ impl Codegen {
                 if Self::type_has_vla(&v.ty) {
                     self.gen_vla_alloc(v);
                 } else if let Some(init) = &v.init {
-                    if let Expr::String { data: str_data, .. } = init {
-                        // 与函数体顶层同一条 [dcl.init.string] 真源: 分支后的声明落在
-                        // 嵌套块里, 以前这里落到聚合整块拷贝 (拷的是指针, 不是字节)。
-                        if !self.gen_char_array_string_init(&v.name.name, &v.ty, str_data) {
+                    if let Expr::InitList { inits, .. } = init {
+                        self.gen_init_list(&v.name.name, &v.ty, inits);
+                    } else if let Expr::String { data: str_data, .. } = init {
+                        // 字符数组用字符串字面量初始化 (char s[N] = "str";) 必须复制
+                        // **内容**；指针初始化 (char *p = "str") 仍走下面的值路径。
+                        if matches!(&v.ty, Type::Array(_, _)) {
+                            let (name, ty) = (v.name.name.clone(), v.ty.clone());
+                            self.gen_char_array_str_init(&name, &ty, str_data);
+                        } else {
                             self.gen_expr(init, Self::EVAL_BASE);
                             self.mov_to_stack(0, &v.name.name);
                         }
-                    } else if let Expr::InitList { inits, .. } = init {
-                        self.gen_init_list(&v.name.name, &v.ty, inits);
                     } else {
-                        // D154: 「这次声明初始化必须整块拷贝吗」一律问 D136 立好的
-                        // 单一真源 `agg_assign_is_whole_copy`；它已把上游 §5.15 的
-                        // 交付轴并进来，尺寸阈值分叉（3/5/6/7 字节越界写）、裹壳形态
-                        // 分叉、以及 StmtExpr 交地址这三类缺陷都由这一问覆盖。
-                        // 与 `functions.rs` 顶层声明同一口径，站点不再重写判据。
-                        // `Type::Vector` 仍在真源队集之外单独拦截，保持 SIMD 路径不变。
+                        // 聚合初始化一律问 `assign_needs_whole_copy`（类型轴 ||
+                        // 交付轴，单一真源；与 `functions.rs` 顶层声明
+                        // 共用，不允许任一站点重写形状/尺寸判据）。旧写法的
+                        // 「尺寸 > 8 或 CompoundLit」漏掉了内联展开后的 StmtExpr：
+                        // 8 字节聚合（内核 `guard(mutex)` 的 `class_mutex_t`）在 rax
+                        // 里交付的是物化槽地址，`mov_to_stack` 直接把地址写进变量，
+                        // 解锁落到栈上而不是真实 mutex。
                         if matches!(&v.ty, Type::Vector(_, _))
-                            || Self::agg_assign_is_whole_copy(&v.ty, init)
+                            || Self::assign_needs_whole_copy(&v.ty, init)
                         {
                             let dst_ty = v.ty.clone();
                             let dst_name = v.name.name.clone();
                             self.gen_aggregate_assign(&dst_name, &dst_ty, init);
-                        } else if matches!(&v.ty, Type::Complex(_)) {
-                            self.gen_complex_decl_init(&v.name.name, &v.ty, init);
+                        } else if let Type::Complex(inner) = &v.ty {
+                            self.gen_complex_init(&v.name.name, &inner.base, init);
                         } else if let Type::Imaginary(ref inner) = &v.ty {
                             self.gen_imaginary_init(&v.name.name, &inner.base, init);
                         } else if matches!(
@@ -2048,28 +1979,24 @@ impl Codegen {
                             self.gen_float_store(&v.name.name, &v.ty);
                         } else {
                             self.gen_expr(init, Self::EVAL_BASE);
-                            // D332: 「浮点→整型」与 `bool` 真值归一不再在这里各写一份;
-                            // 声明初始化走自己的出口 (目的槽紧接着按对象宽度存, 所以
-                            // 不需要赋值那侧的宽度归约 —— 见 `convert_implicit_init_value_in_reg`)。
+                            // Implicit float→int conversion
                             let init_ty = init.ty();
-                            // D332：`bool` 真值归一与浮点→整型都收在这一座里。
-                            // 上游那一臂只在 init 为浮点时触发，漏掉整型的
-                            // `bool a = 5;`（把 5 直接存进 1 字节对象）。
-                            self.convert_implicit_init_value_in_reg(0, &v.ty, &init_ty);
-                            // D7: `__int128` 是 16 字节对象，且 dcc 的值模型把它
-                            // 按 rdx:rax 双寄存器交付。`mov_to_stack` 对任何
-                            // sz >= 8 都只写一个 8 字节 store，于是高半从未落槽：
-                            // 循环体内 `__int128 v = va_arg(...)` 后的 `v >> 64`
-                            // 读到的是栈残值（实测三次迭代全部返回同一个个值）。
-                            // 只在“目标与源都是 128 位整型值”时补高半 store，
-                            // 避开 float→__int128 转换只备 rax 的情形。
-                            let store_hi = matches!(&v.ty, Type::Int128 | Type::UInt128)
-                                && matches!(&init_ty, Type::Int128 | Type::UInt128)
-                                && !self.homes.contains_key(&v.name.name);
-                            self.mov_to_stack(0, &v.name.name);
-                            if store_hi {
-                                let off = self.var_offset(&v.name.name);
-                                self.store_stack(2, off + 8); // rdx = 高 8 字节
+                            if matches!(
+                                &init_ty,
+                                Type::Float | Type::Double | Type::LongDouble | Type::Float128
+                            ) && Self::is_integer_type(&v.ty)
+                            {
+                                self.emit_implicit_float_to_int(0, &init_ty, &v.ty);
+                            }
+                            // `__int128` 是 16 字节对象，值通道是 rdx:rax。
+                            // 落槽走**唯一**入口 `store_int128_value`（三处声明发射点共用）。
+                            // `extend_narrow=false`：本路径保持历史口径（只落低半），
+                            // 逐字节 A/B 认的就是它；语义层的 `Cast` 已让
+                            // 绝大多数初始化器成为 128 位源（那时高半照存）。
+                            if matches!(&v.ty, Type::Int128 | Type::UInt128) {
+                                self.store_int128_value(&v.name.name, &init_ty, false);
+                            } else {
+                                self.mov_to_stack(0, &v.name.name);
                             }
                         }
                     }

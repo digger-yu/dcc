@@ -1,4 +1,3 @@
-#pragma once
 // <print> - dcc++ C++ 标准库
 // C++23 std::print / std::format.
 //
@@ -10,11 +9,9 @@
 // 本头内部把 std::print/std::format 降级为 printf/snprintf 系列, 并用到
 // std::string / size_t, 故必须自己拉进这些声明 (真实 libstdc++ 的 <print>
 // 同样传递依赖 <cstdio>); 否则模板体里的 `printf` 在实例化点就是未声明名.
-// 引号形式是刻意的: 替身头之间的包含必须落在替身层自己这份文件上 (尖括号在
-// g++ 下会解析到 libstdc++ 的同名头, 于是判据测的是 libstdc++ 而不是替身层).
-#include "cstddef"
-#include "cstdio"
-#include "string"
+#include <cstddef>
+#include <cstdio>
+#include <string>
 
 namespace std {
 

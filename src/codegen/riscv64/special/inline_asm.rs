@@ -33,12 +33,12 @@ impl Riscv64Codegen {
             &pool,
         );
 
-        // --- volatile asm: 前置屏障 ---
+        // volatile asm: 前置屏障
         if volatile {
             self.emit_fence();
         }
 
-        // --- 加载 inout 输入值到分配的寄存器 ---
+        // 加载 inout 输入值到分配的寄存器
         for (i, op) in resolved_operands.iter().enumerate() {
             if op.is_input && op.is_output {
                 if let Some(ref alloc) = op.reg {
@@ -50,7 +50,7 @@ impl Riscv64Codegen {
                 }
             }
         }
-        // --- 加载纯输入值到分配的寄存器 ---
+        // 加载纯输入值到分配的寄存器
         for (j, op) in resolved_operands.iter().enumerate() {
             if op.is_input && !op.is_output {
                 if let Some(ref alloc) = op.reg {
@@ -64,7 +64,7 @@ impl Riscv64Codegen {
             }
         }
 
-        // --- 解析模板并发射 asm ---
+        // 解析模板并发射 asm
         let resolved = Self::resolve_asm_template_enhanced(
             asm_str,
             output_constraints,
@@ -76,7 +76,7 @@ impl Riscv64Codegen {
         // 文本与机器码出自同一次解析: 不再按目标模式二选一。
         self.encode_and_emit_asm(&resolved, span_file, span_line);
 
-        // --- 写回输出寄存器到 C 变量 ---
+        // 写回输出寄存器到 C 变量
         let mut first_output_reg: Option<u8> = None;
         for (i, op) in resolved_operands.iter().enumerate() {
             if op.is_output && i < outputs.len() {
@@ -91,12 +91,12 @@ impl Riscv64Codegen {
             }
         }
 
-        // --- memory clobber 或 volatile: FENCE 编译器屏障 ---
+        // memory clobber 或 volatile: FENCE 编译器屏障
         if clobbers.iter().any(|c| c == "memory") || volatile {
             self.emit_fence();
         }
 
-        // --- 表达式结果: 第一个输出寄存器 → a0 (x10) ---
+        // 表达式结果: 第一个输出寄存器 → a0 (x10)
         if let Some(reg) = first_output_reg {
             if reg != 10 {
                 self.emit_addi(10, reg, 0); // mv a0, reg

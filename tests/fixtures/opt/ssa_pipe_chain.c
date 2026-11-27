@@ -1,4 +1,4 @@
-/* P16 流水落地的端到端样本：该流水与不该流水的形态共存（流水已默认接入 -O2/-O3）。
+/* 流水落地的端到端样本：该流水与不该流水的形态共存（流水已默认接入 -O2/-O3）。
  *
  * 实测的本档位行为（`DCC_PIPE_DUMP=1` 可逐条复核，行尾就是拒因）：
  *   * `ch`、`chain6_10`：6 级依赖链 + 编译期已知 trip ⇒ 真被流水（depth=1）。
@@ -10,12 +10,12 @@
  *   * `chain_load4`：4 级依赖**载入**链、trip=32 ⇒ depth=2，旧的 `depth>1` 保守判据
  *     会拒它；现在由真轮转格（`rot_cells` 非空）接受。它同时是
  *     `scripts/check_pipe_structure.sh` 末行「接受计数」从 2 变 3 的来源 —— 那条计数
- *     是本仓「P16 到底收到了几个循环」的唯一产物级读数，只查上面两个函数会漏掉
+ * 是本仓「到底收到了几个循环」的唯一产物级读数，只查上面两个函数会漏掉
  *     整个轮转层（形态上它们与 depth=1 的塌缩流水没有区别）。
  *
  * 全部四档必须与 gcc 逐字节一致。曾经 `chain6_10` 是最小错值形态（-O2 得 7006，
  * 真值 5005）：kernel 行把链尾 `f += e` 排在 `e += d` 之后，而 SSA→AST 重建把同基名
- * 塌缩成一个槽 ⇒ f 读到本轮的 e。根因与修复见 docs/ssa-pass-upgrade-plan.md §7.5/§7.6。
+ * 塌缩成一个槽 ⇒ f 读到本轮的 e。根因与修复见早前记录。
  */
 #include <stdio.h>
 static int arr[26];
@@ -28,7 +28,7 @@ int ch_store(int start){int a=0,b=0,c=0;for(int i=0;i<20;i++){a+=2;b+=a;c+=b;arr
 int red(int n,int*a){int s=0;for(int i=0;i<n && i<8;i++)s+=a[i];return s;}
 /* 曾经的错值形态：6 级依赖链、trip=10（5 级链实测 depth=0 不会被流水）。
  * trip 必须写成**字面常量**：流水准入要求编译期已知迭代次数，把它做成函数参数
- * 就根本不会被流水，夹具也就无法暴露任何东西（第 16 轮就踩过这个坑）。
+ * 就根本不会被流水，夹具也就无法暴露任何东西（就踩过这个坑）。
  * chain6_6（小 trip）与 chain5_24（5 级、同量级结果）都是对照项。*/
 int chain6_10(void){int a=0,b=0,c=0,d=0,e=0,f=0;for(int i=0;i<10;i++){a+=1;b+=a;c+=b;d+=c;e+=d;f+=e;}return f;}
 int chain6_6(void){int a=0,b=0,c=0,d=0,e=0,f=0;for(int i=0;i<6;i++){a+=1;b+=a;c+=b;d+=c;e+=d;f+=e;}return f;}

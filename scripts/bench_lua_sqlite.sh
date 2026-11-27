@@ -1,5 +1,4 @@
 #!/bin/bash
-# ===========================================================================
 # scripts/bench_lua_sqlite.sh — Lua 5.5.1 / SQLite 3.53.4 运行时性能对比基准
 #
 # 用途: dcc 与 gcc 在**运行时**性能上的端到端对照，覆盖编译、功能正确性、
@@ -19,7 +18,7 @@
 #   * 任一档功能输出与 gcc -O2 参考字节不一致 → 记 DIFF，exit 1（四档间一致
 #     + 与 gcc 同档一致，否则就是误编译）
 #   * 任一计时样本非 0 退出         → 记 BENCH-FAIL，exit 1（不给崩溃样本计时）
-#   * 性能数字本身只**报告**，不判绿（机器噪声大，见 §6.3）
+#   * 性能数字本身只**报告**，不判绿（机器噪声大，见）
 #
 # 依赖（非工具，是测试数据；缺失即显式报错退出，不做静默 SKIP）:
 #   * bash >= 4（关联数组）
@@ -36,7 +35,6 @@
 #
 # 每次运行都会重建 "$OUT.artifacts"，不复用上一次的二进制（否则本次构建失败
 # 时会拿旧产物计时）。
-# ===========================================================================
 set -o pipefail
 set -u
 
@@ -49,7 +47,7 @@ SQLITE_SRC="${SQLITE_SRC:-/root/sqlite}"
 OUT="${OUT:-/tmp/bench_lua_sqlite.txt}"
 ITERATIONS="${ITERATIONS:-5}"
 
-# ---- 环境检查 ----
+# 环境检查
 if [ -z "${BASH_VERSINFO:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
   echo "bash >= 4 required (associative arrays); got: ${BASH_VERSION:-not bash}" >&2
   exit 1
@@ -102,7 +100,7 @@ mkdir -p "$ART" || {
 failures=0
 say() { echo "$@" | tee -a "$OUT"; }
 
-# ---- 计时源：优先零 fork ----
+# 计时源：优先零 fork
 # `date` 两次调用约 2 ms，会系统性抬高每个样本；EPOCHREALTIME 是 bash 内置
 # 变量，微秒精度且无 fork。
 NOW_US=0
@@ -120,7 +118,7 @@ else
   exit 1
 fi
 
-# ---- fib(32) 测试程序（确定性递归，结果应为 2178309）----
+# fib(32) 测试程序（确定性递归，结果应为 2178309）
 cat > "$ART/fib.lua" <<'LUA'
 local function fib(n) if n<2 then return n end return fib(n-1)+fib(n-2) end
 print(fib(32))
@@ -128,7 +126,7 @@ LUA
 FIB_PROG="$ART/fib.lua"
 FIB_EXPECT=2178309
 
-# ---- SQLite 负载：上游 speedtest1（取代自写的 20 万行 SQL）----
+# SQLite 负载：上游 speedtest1（取代自写的 20 万行 SQL）
 # 为什么换掉自写负载：自写 q.sql 只走 `INSERT/SELECT … WHERE a>500/ORDER BY LIMIT`
 # 三条形态，而 speedtest1 是 SQLite 官方自己的性能工具，带 `--verify`（除计时外还做
 # 额外校验步骤）并输出 **Verification Hash** —— 对全部查询结果的内容哈希，于是同一个
@@ -148,7 +146,7 @@ ST1_TESTSETS=${ST1_TESTSETS:-main,cte,orm,fp}
 # 单次上限：超时就当失败样本丢掉，不能让脚本卡在一个跑不完的负载上。
 ST1_TIMEOUT=${ST1_TIMEOUT:-300}
 
-# ---- 计时助手：best-of-N 墙钟（ms）----
+# 计时助手：best-of-N 墙钟（ms）
 # 非 0 退出的样本跳过且不计入 best（崩溃往往是最快的一次）；失败记录写文件，
 # 因为 bench 在 $( ) 子 shell 里跑，改不到外面的 failures。
 : > "$ART/bench.fail"
@@ -183,7 +181,7 @@ bench() { # $1=exe $2=arg-or-sql-file $3=is_sql(1/0)
   fi
 }
 
-# ---- speedtest1 专用：构建 + best-of-N 计时 + 内容哈希抽取 ----
+# speedtest1 专用：构建 + best-of-N 计时 + 内容哈希抽取
 # 与 `bench()` 分开写：speedtest1 要带多个选项，而 `bench()` 的非 SQL 分支只递一个参数。
 build_st1() { # $1=cc $2=level $3=name
   local cc=$1 L=$2 name=$3 odir="$ART/st1_obj_$3"
@@ -221,20 +219,20 @@ bench_st1() { # $1=exe ⇒ "<ms>ms hash=<内容哈希>"（哈希为空时写 noh
   fi
 }
 
-# =========================== Lua ===========================
+# Lua
 say "=== Lua functional output (dcc, each level) ==="
 declare -A lua_out=([0]="" [1]="" [2]="" [3]="")
 declare -A LUA_RC=([0]=0 [1]=0 [2]=0 [3]=0)
 for o in 0 1 2 3; do
   # 必须 make clean: make 只比时间戳, 不跟踪 CFLAGS, 只 `rm -f lua` 会复用上一档
-  # 的 .o, 于是四档测到的其实是同一份目标代码 (实测 dcc -O0..-O3 计时全部相同).
+  # .o, 于是四档测到的其实是同一份目标代码 (实测 dcc -O0..-O3 计时全部相同).
   #
-  # 为什么这里用 `make posix`，而验证线 (§3.1) 用 `make linux`：两者只差 SYSCFLAGS
+  # 为什么这里用 `make posix`，而验证线 () 用 `make linux`：两者只差 SYSCFLAGS
   # (`-DLUA_USE_POSIX` vs `-DLUA_USE_LINUX`，`luaconf.h:70` 里 LINUX 本身就内含那一套
   # POSIX 开关) 与 SYSLIBS (`-Wl,-E -ldl`，供动态模块与 `-Wl,-E` 导表)。被计时的热点
   # TU 在两组宏下是**同一份代码**（实测：`dcc -O2` 单编 lvm.c / ldo.c / lgc.c，两种
   # 宏下 .o 逐字节相同），而 fib(32) 与 luafull.lua 不碰 dlopen/命令行编辑；本机没有
-  # `libreadline.so` 这个 dev 软链，走 linux 会把无关的链接依赖带进计时链路（§3.4）。
+  # `libreadline.so` 这个 dev 软链，走 linux 会把无关的链接依赖带进计时链路。
   # 所以：本脚本走 posix，套件对拍走 linux；两者不矛盾，也不能互换。
   if (cd "$LUA_SRC/src" && make clean >/dev/null 2>&1 &&
     make posix CC="$DCC" MYCFLAGS="-std=gnu99 -O$o" AR="ar rcu" \
@@ -307,7 +305,7 @@ for b in lua_ref_O2 lua_dcc_O0 lua_dcc_O1 lua_dcc_O2 lua_dcc_O3; do
   say "$b: $(bench "$ART/$b" "$FIB_PROG" 0)"
 done
 
-# =========================== SQLite ===========================
+# SQLite
 SQ_PROBE="SELECT 'sqlite '||sqlite_version(); \
 CREATE TABLE t(a,b); INSERT INTO t VALUES(1,'x'),(2,'y'),(3,'z'); \
 SELECT a,b FROM t ORDER BY a DESC; \

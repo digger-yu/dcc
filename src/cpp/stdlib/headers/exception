@@ -1,11 +1,5 @@
-#pragma once
 // <exception> - dcc++ C++ 标准库
 // std::exception 基类 + throw 集成 (简化版: 无继承, 无 protected)
-//
-// D183-1 (自包含): `__cxa_allocate_exception(size_t)` 用 `::size_t`, 必须自己
-// 拉进 <cstddef> (真实 libstdc++ <exception> 同样包含 <bits/c++config.h> 之外
-// 的 <cstddef> 语义来源).
-#include "cstddef"
 
 extern "C" {
     void __cxa_throw(void*, void*, void* dtor);
@@ -25,13 +19,7 @@ namespace std {
     public:
         exception() : msg_(0) {}
         exception(const char* msg) : msg_(msg) {}
-        // D183-2 (签名): 标准的形状是 `virtual const char* what() const noexcept`
-        // —— **const 成员函数**, 于是 `const std::exception& e; e.what()` 合法.
-        // 旧写法没有 const, 引用到 const 异常对象的代码会硬报错.
-        // (仍偏离标准的两处: 没有 virtual, 因而 ~exception() 也还不是虚析构 ——
-        // 加虚函数会让 dcc 为本类生成自己的虚表与 `_ZTI` 对象, 与 libstdc++ 的
-        // `std::exception` 争同一符号位置, 见 <typeinfo> 文件头的同族说明.)
-        const char* what() const {
+        const char* what() {
             return msg_ ? msg_ : "std::exception";
         }
         ~exception() {}

@@ -1,5 +1,5 @@
 //! asm/enc_simd.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -500,14 +500,7 @@ impl Codegen {
                 // RIP-relative 源: mod=00 r/m=101 + disp32 重定位
                 let rex = if *d >= 8 { 0x04 } else { 0 };
                 self.emit_sse_header(0x66, rex);
-                self.emit_insn(&Insn::raw(&[
-                    opcode,
-                    0x05 | ((*d & 7) << 3),
-                    0,
-                    0,
-                    0,
-                    0,
-                ]));
+                self.emit_insn(&Insn::raw(&[opcode, 0x05 | ((*d & 7) << 3), 0, 0, 0, 0]));
                 let pos = self.pos() - 4;
                 self.push_rip_data_rel(pos, sym.clone(), 1);
             },
@@ -1812,21 +1805,21 @@ impl Codegen {
             _ => {
                 self.asm_reject("VEX packed shift-by-imm expects imm8");
                 return;
-            }
+            },
         };
         let (s, ss) = match src {
             AsmOperand::Reg(s, c) if Self::vex_vec_class(*c) => (*s, *c),
             _ => {
                 self.asm_reject("VEX packed shift-by-imm src must be vector reg");
                 return;
-            }
+            },
         };
         let (d, ds) = match dst {
             AsmOperand::Reg(d, c) if Self::vex_vec_class(*c) => (*d, *c),
             _ => {
                 self.asm_reject("VEX packed shift-by-imm dst must be vector reg");
                 return;
-            }
+            },
         };
         let l: u8 = if ds == ASM_REG_YMM || ss == ASM_REG_YMM { 1 } else { 0 };
         if s < 8 {
@@ -1834,11 +1827,7 @@ impl Codegen {
         } else {
             self.emit_vex4_prefix(ext, s, 1, 0, d, l, 1);
         }
-        self.emit_insn(&Insn::raw(&[
-            group,
-            0xC0 | ((ext & 7) << 3) | (s & 7),
-            imm,
-        ]));
+        self.emit_insn(&Insn::raw(&[group, 0xC0 | ((ext & 7) << 3) | (s & 7), imm]));
     }
     /// EVEX 打包移位立即数：`62 .. <group> /ext ib`，vvvv=目的、rm=源（同 VEX NDD）。
     /// GAS 真值：`vpsraw $4,%zmm1,%zmm12` = `62 f1 1d 48 71 e1 04`。
@@ -1880,11 +1869,7 @@ impl Codegen {
         };
         // ModRM.reg 只放组扩展（/ext），目的在 vvvv，所以 r=ext 恒 < 8；无 SIB，X' 置 1。
         self.emit_evex_prefix_x(ext, 0, s, 1, 0, d, l_bits, 1, 0);
-        self.emit_insn(&Insn::raw(&[
-            group,
-            0xC0 | ((ext & 7) << 3) | (s & 7),
-            imm,
-        ]));
+        self.emit_insn(&Insn::raw(&[group, 0xC0 | ((ext & 7) << 3) | (s & 7), imm]));
     }
     /// VEX 打包移位总入口：`$imm` 走组指令形式，寄存器计数走
     /// `VEX.NDS.66.0F <var_opcode> /r`（vpsllw 的 0xF1 等）。
@@ -2146,7 +2131,7 @@ impl Codegen {
             AsmOperand::Sym(sym) | AsmOperand::SymDisp(sym, _) => {
                 let (esc, ext) = mem;
                 // RIP 相对内存形式（`fldl x(%rip)`）：mod=00、r/m=101、disp32 重定位。
-                // `-O0` 一直这么印（`Ident` 操作数），`-O2` 在 §5.39-e 之后也这么印；
+                // `-O0` 一直这么印（`Ident` 操作数），`-O2` 在 之后也这么印；
                 // 没有这条臂，内核 `arch/x86/kernel/fpu/bugs.c` 的 `fldl %1`/`fdivl %2`/
                 // `fmull %2`/`fistpl %0` 四个操作数全部以 E0311 拒编 —— 而 GAS 对同一
                 // 形状发 `DD 05 <disp32>`，所以缺的是编码而不是源程序的写法。

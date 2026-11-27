@@ -1,4 +1,0 @@
-error[E1185]: both ‘unsigned’ and ‘__auto_type’ in declaration specifiers
-  --> <file>:1:10
-   1 |unsigned __auto_type u = 1;
-     |          ^^^^^^^^^^^

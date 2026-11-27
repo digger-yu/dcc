@@ -644,7 +644,7 @@ fn va_arg_int128_sse_interleave() {
     assert_eq!(code, 0, "__int128 与 SSE 聚合交替 fixture failed");
 }
 
-// ---------- 跨 TU（callee.c + caller.c）混合链接差分 ----------
+// 跨 TU（callee.c + caller.c）混合链接差分
 //
 // 下面 4 组夹具来自 `tests/fixtures/c/va_arg_mix/`，每组必须由 gcc 与 dcc
 // **各自单独编译**两个 TU 后混合链接才能判定（`run_gcc_two_tu_cross_check`
@@ -704,7 +704,7 @@ fn va_arg_mix_ld80_namedparam_cross_tu_gcc_interop() {
     assert_eq!(rc, 0, "ld80_namedparam: caller 逐判据返回 1..4，0 表示形参与 st(0) 返回均对");
 }
 
-/// P4 F7 (V4): 具名 `_Imaginary long double` 形参 ABI 归类。与 long double 同一
+/// 具名 `_Imaginary long double` 形参 ABI 归类。与 long double 同一
 /// SysV X87 类 —— 每参 16B 栈槽、真 80-bit 编码、返回值 st(0)。dcc 旧实现
 /// `abi/tyclass.rs` 无 `Type::Imaginary` 臂, 把 ild 按 8B GP 传入。四方向
 /// （gcc|gcc / dcc|dcc / dcc callee+gcc caller / gcc callee+dcc caller）
@@ -772,11 +772,7 @@ fn va_arg_prologue_omits_xmm_under_mno_sse() {
         assert!(dump.status.success(), "{tag}: objdump -d failed");
         let text = String::from_utf8_lossy(&dump.stdout).into_owned();
         let _ = fs::remove_file(&obj);
-        assert_eq!(
-            text.contains("%xmm"),
-            want_xmm,
-            "{tag}: 变参序言的 XMM spill 形态不符\n{text}"
-        );
+        assert_eq!(text.contains("%xmm"), want_xmm, "{tag}: 变参序言的 XMM spill 形态不符\n{text}");
     }
 }
 
@@ -826,8 +822,5 @@ int main (void) {
     );
     let rc = run_exe(&exe);
     let _ = fs::remove_file(&exe);
-    assert_eq!(
-        rc, 0,
-        "complex LD struct-by-value/va_arg mismatch (rc={rc})"
-    );
+    assert_eq!(rc, 0, "complex LD struct-by-value/va_arg mismatch (rc={rc})");
 }

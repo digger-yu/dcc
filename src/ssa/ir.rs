@@ -47,21 +47,9 @@ impl SsaVar {
 pub enum Operand {
     Var(SsaVar),
     Int(i128),
-    /// 🔴 `D963`：常量传播把一枚**带类型的**变量替成常量时，那一枚变量的 SSA 类型必须一起带走。
-    /// 从前这里只有无类型的 `Int(i128)` ⇒ 重建端只能按「能表示该值的最小秩」猜（`int_const_ty`），
-    /// 猜出来**永远是带符号** ⇒ `unsigned long u = (unsigned long)(char)-1; u > 1000UL` 在 `-O2`
-    /// 被当带符号比（`2^64-1` 物化成 `-1`）⇒ 静默错值（宿主 1／本站 0，`-O0` 两侧都对）。
-    /// 无类型那一臂原样留着：字面量、`sizeof`/`_Alignof` 那些位置本来就是按量级定的
-    /// （🟢 `D960` 的宽度格 ⇒ 一字不动）。
-    IntTy(i128, Type),
     Float(crate::ast::FloatConst, Type),
-    /// 字符串字面量 (在 rodata 中以 FNV-1a label 表示)。
-    ///
-    /// D65/D66: `elem` 是字面量的**元素类型** ([lex.string]/1 的前缀决定它)。
-    /// 早前这里只有一份字节数组, SSA→AST 重建便一律按 `char[data.len()]` 补类型 ——
-    /// `u"ab"` 因此被当成 6 个 `char`, `u"ab"[1]` 读出第 2 个**字节** (0) 而 g++ 是
-    /// 第 2 个 `char16_t` (98)。字节内容本来就是按编码宽度落盘的, 缺的只是这一位类型。
-    Str(Vec<u8>, Type),
+    /// 字符串字面量 (在 rodata 中以 FNV-1a label 表示)
+    Str(Vec<u8>),
     /// 全局符号地址 (用符号名占位)
     SymAddr(String, Type),
     /// 函数地址
@@ -133,9 +121,9 @@ pub enum InstKind {
     /// 为什么需要单独一条：`InstKind::AddrOf { base }` 只能取**具名对象**的基址，
     /// 而 `&p->fld` / `&(q.fld)` 要的是「对象地址 + 字段偏移」。缺这条指令时 IR 只能
     /// 把子对象当**值**读（`MemberLoad`），于是数组类型的字段（`struct { int data[]; }`
-    /// 的柔性数组、`int data[0]` 的零长数组、VLA 成员）拿不到基址而是拿到字段的
+    /// 柔性数组、`int data[0]` 的零长数组、VLA 成员）拿不到基址而是拿到字段的
     /// **内容** —— 实测 -O2 读出栈垃圾而 -O0 对（静默误编译）。按本项目既有政策，
-    /// 表达不了的形状会让整函数退 SSA（§7.29）；这条指令就是那个真修。
+    /// 表达不了的形状会让整函数退 SSA；这条指令就是那个真修。
     ///
     /// 字段偏移**不在 SSA 层算**：与 `MemberLoad` 同一约定，只记 `obj`/`obj_ty`/`field`/
     /// `is_arrow`，重建时原样装回 `Expr::AddrOf { e: Expr::Member { .. } }`，由 codegen
@@ -145,8 +133,7 @@ pub enum InstKind {
     /// `ty` 是**字段类型**（不是地址类型）；`dest` 的类型由调用处取 `Ptr(ty)`。
     MemberAddr {
         obj: Operand,
-        /// 基址**操作数自身**的类型（箭头是 `Ptr(类)`，不是它指的类），与
-        /// [`Self::MemberLoad`] 的 `obj_ty` 同义 —— 定义与后果只写在那一处。
+        /// 基址表达式的类型（重建时用它恢复结构体类型，与 `MemberLoad::obj_ty` 同义）
         obj_ty: Type,
         field: String,
         ty: Type,
@@ -182,11 +169,7 @@ pub enum InstKind {
     /// `dest = obj.field`
     MemberLoad {
         obj: Operand,
-        /// 基址**操作数自身**的类型：点访问是类/数组类型，箭头 (`is_arrow`) 是
-        /// `Ptr(类)` —— 不是它指的类。重建端把它写回基址 `Ident`/`Deref` 的 ty
-        /// （判据见 `src/ssa/expr_rebuild.rs::set_expr_ty_if_compatible`），语义层的
-        /// 箭头臂凭「这个类型是指针」决定要**load 出指针值**；交回类类型就会退化成
-        /// 「取存放指针的那个槽的地址」，`p->v[i]` 的读写全落在指针变量自己的帧位上。
+        /// 基址表达式的类型 (用于 SSA→AST 重建时保留正确的结构体类型)
         obj_ty: Type,
         field: String,
         ty: Type,
@@ -199,8 +182,7 @@ pub enum InstKind {
     /// `obj.field = src`
     MemberStore {
         obj: Operand,
-        /// 基址**操作数自身**的类型（箭头是 `Ptr(类)`），与 [`Self::MemberLoad`] 的
-        /// `obj_ty` 同义 —— 定义与后果只写在那一处。
+        /// 基址表达式的类型
         obj_ty: Type,
         field: String,
         src: Operand,
@@ -221,20 +203,6 @@ pub enum InstKind {
         then_: Operand,
         else_: Operand,
     },
-    /// C/C++ 变参取参 `__builtin_va_arg(ap, T)` —— **必须**是真实 SSA 节点。
-    ///
-    /// SSA→AST 重建为 [`crate::ast::Expr::VaArg`]，之后由 **C 侧既有的 va_arg ABI
-    /// 实现**消费（各后端 `emit/expr/va_arg*.rs`）。C++ native 管线绝不重写 SysV
-    /// 取参逻辑：寄存器保存区/溢出区两条轴的字节来源与值表示必须只有一套真源，
-    /// 否则必然漂移。
-    ///
-    /// 落到降级兜底会被变成空操作数，于是 `x = __builtin_va_arg(ap, T)` 静默读到
-    /// 一个从未赋值的槽 —— 整个函数体的取参全部消失却不报任何诊断。
-    VaArg {
-        ap: Operand,
-        /// 要读取的类型 (决定载入宽度与所在的寄存器类)
-        ty: Type,
-    },
     /// GNU inline asm。输入使用 SSA operand，便于调度器保留数据依赖；
     /// 输出保留为 AST lvalue，SSA→AST 重建后交给后端处理。
     InlineAsm {
@@ -248,7 +216,7 @@ pub enum InstKind {
         ///
         /// 为什么必须是 `Option` 而不是只 push 有 def 的项：重建侧按 `idx` 把版本名
         /// 代回 `outputs[idx]`，压缩过的列表会让第 i 个 def 落到第 j 个操作数上
-        /// （§5.11：`"+m"(*v)` 被换成 `"=@ccz"` 的 `c`，`lock cmpxchgl` 于是拿条件码
+        /// （`"+m"(*v)` 被换成 `"=@ccz"` 的 `c`，`lock cmpxchgl` 于是拿条件码
         /// 变量的帧槽当目标，写错地址 + 读回垃圾条件码，且全程无诊断）。
         output_vars: Vec<Option<SsaVar>>,
         inputs: Vec<Operand>,
@@ -320,7 +288,7 @@ pub enum Terminator {
     /// `targets` 就是函数里全部 label BB。为什么不写成 `Unreachable` + 手工
     /// 塞 `succs`：后继集合是活性/支配/支配边界的输入，`term_succs` 只认终结符，
     /// 手塞的缓存会在下一次 `refresh_cfg` 被抹掉，而「没有后继」会让每个 label
-    /// 的入值被当成「来自入口」—— 分析结论会静默偏保守或偏乐观。
+    /// 入值被当成「来自入口」—— 分析结论会静默偏保守或偏乐观。
     /// 与 `SwitchTable` 的区别：没有 idx 操作数、没有值域，目标不可静态挑选，
     /// 所以任何 pass 都不能把它折成单边。
     Dispatch { targets: Vec<String> },
@@ -443,6 +411,17 @@ pub struct Function {
     /// 函数参数的类型限定符 (volatile/const/restrict),
     /// 用于别名分析利用 restrict 不别名保证
     pub param_quals: HashMap<String, crate::ast::QualifierFlags>,
+    /// 原始局部变量里**用户显式指定了寄存器**的名字：变量名 -> `register asm("...")`
+    /// 文本名（只由 `lower::collect_local_decls` 在构建期填写）。
+    ///
+    /// 为什么不进 SSA 的一切理由在这里：显式寄存器家不是「分配结果」而是用户写死的
+    /// ABI 约定，而 SSA 重建声明时把 `register_name` 清空（家只由 `apply_bindings`
+    /// 写，它只给 GP 池号 rbx/r12/r14/r15 补家）。于是任何非池号的绑定在 SSA 化的
+    /// 函数里静默蒸发 —— 内核 `do_get_user_call` 的 `__val_gu asm("dx")` 就因此被
+    /// 换成 RCX 的残值，`get_user_arg_ptr` 给每个 argv 项返回 ERR_PTR(-EFAULT)
+    /// （实测：execve 全量 EFAULT）。判据是「函数里出现过这种声明就不进 SSA」，
+    /// 本表即该判据的载体，门禁在 `build::build_ssa`。
+    pub local_register_names: HashMap<String, String>,
     /// C++ 零成本异常: 只由 unwinder 进入的落地垫块 (按 lowering 顺序)。
     ///
     /// 它们不在从 entry 可达的正常 CFG 里, `rebuild_block` 的结构化重建走不到;
@@ -454,24 +433,16 @@ pub struct Function {
     /// 这些块在结构体重建时必须额外包一层 `Stmt::Label`, 否则异常路径
     /// 「继续执行 try 语句之后的代码」无法表达。
     pub eh_reentry_labels: Vec<String>,
-    /// 用户 `goto` 的标签块名（保序去重，登记走 [`Function::register_goto_label`]）。
-    ///
-    /// 结构化重建会把 `goto`/标签压成 while/break 树，于是「标签块」这个事实丢失：
-    /// ① 发射时必须强制贴出 `Stmt::Label`（见 [`Function::is_forced_label`]）、
-    /// ② 循环体内的进入边发 `Stmt::Goto` 而不是 `Stmt::Break`、
-    /// ③ 主重建走不到时在函数体末尾补发射（见 `rebuild_goto_label_blocks`），
-    ///    保证任何 `goto` 都有落点，不留悬空标签。
-    pub goto_labels: Vec<String>,
-    /// P12 字面形态 (Phase 3): SSA 值的**家**。数据形态与改写入口在 `ssa/location.rs`。
+    /// SSA 值的**家**。数据形态与改写入口在 `ssa/location.rs`。
     ///
     /// 为什么放在 `Function` 而不是 `ast::Ident`：编号是后端事实、`Ident` 只能表达
     /// 「叫什么」表达不了「在哪住」，而挂在 IR 上才能谈活性/干涉，并让「复制函数的 pass」
     /// 被编译器点名（`LocMap` 故意不实现 `Clone`/`Default`）。
     ///
-    /// 本字段由 `regalloc` 填写、重建时翻译成后端的绑定表；Phase 3.0 阶段它只存
+    /// 本字段由 `regalloc` 填写、重建时翻译成后端的绑定表；初版它只存
     /// 与不读（产物逐字节不变就是这一步的判据）。
     pub value_loc: crate::ssa::location::LocMap,
-    /// D3 / Phase 3.4：版本分裂表（同基名的版本拿到不同家时，它们必须成为
+    /// 版本分裂表（同基名的版本拿到不同家时，它们必须成为
     /// 各自的 AST 局部）。由 `regalloc::assign` 算一次；重建与交付都读它，
     /// 所以「哪个版本叫什么」只有一份答案。今天总是空（⇒ 产物不变）。
     pub local_splits: crate::ssa::location::Splits,
@@ -491,7 +462,7 @@ pub struct Function {
     /// 于是 `int x=-1; unsigned y=1; x>y` 被 SCCP 折成两个 `Operand::Int` 后，重建只能
     /// 把 `1` 认成 `int` ⇒ 公共类型 `int` ⇒ 有符号条件码。那类形状由下面
     /// [`Function::bin_operand_tys`]（按指令槽位记账）兜住，本表退为「无指令归属的常量」
-    /// 的第二档。
+    /// 第二档。
     pub const_int_tys: HashMap<i128, Option<Type>>,
     /// **整型** Binop 两个操作数在原始 AST 里的类型：`dest` 名 -> `(l.ty(), r.ty())`。
     ///
@@ -506,7 +477,7 @@ pub struct Function {
     /// 两族实测受害者（同一件事的两个面）：
     ///  * 符号性：`int x=-1; unsigned y=1; return x>y;` 在 -O2 得 0（应 1）。
     ///  * **宽度**：`q = (r * (u64)0x28f5c29) >> 32;`（内核 `lib/vsprintf.c`
-    ///    的 `put_dec_full8`）里那份 `(u64)` 被折叠后，乘法只剩 32 位口径，
+    ///    `put_dec_full8`）里那份 `(u64)` 被折叠后，乘法只剩 32 位口径，
     ///    发射序成了 `imul; mov %eax,%eax; shr $32` —— 先截低位再右移 32 恒得 0，
     ///    拼出来的十进制数下标越界，PVH 启动在 `put_dec_full8+0x8a` 以 #DF 收场。
     ///
@@ -521,7 +492,7 @@ pub struct Function {
     /// 内核 `mm/sparse.c` 的 `roundup_pow_of_two(4)` → `fls64(3)` →
     /// `64 - __builtin_clzll(3ULL)` 在 -O2 拿到 1<<34（应 4），usemap 申请 1 TB 失败，
     /// 随后 `sparse_init_subsection_map` 在 `ms->usage == NULL` 上取 `->map` —— PVH 启动
-    /// 在 `__bitmap_set+0x183` 以 #GP 收场（§5.18）。
+    /// 在 `__bitmap_set+0x183` 以 #GP 收场。
     ///
     /// 只记**重建会改写类型**的那些槽位：裸 `Expr::Int` 且其 AST 类型 ≠ `int_const_ty(值)`，
     /// 以及整型 `Expr::Cast`（SCCP 的 `inst_constant` 会把 `Cast` 直接折成无类型的
@@ -550,9 +521,9 @@ impl Function {
             local_types: HashMap::new(),
             local_quals: HashMap::new(),
             param_quals: HashMap::new(),
+            local_register_names: HashMap::new(),
             eh_unwind_blocks: Vec::new(),
             eh_reentry_labels: Vec::new(),
-            goto_labels: Vec::new(),
             value_loc: crate::ssa::location::LocMap::empty(),
             local_splits: crate::ssa::location::Splits::default(),
             const_int_tys: HashMap::new(),
@@ -563,35 +534,13 @@ impl Function {
         s
     }
 
-    /// 登记一个 `goto` 标签块 (保序去重)。
-    pub fn register_goto_label(&mut self, name: &str) {
-        if !self.goto_labels.iter().any(|n| n == name) {
-            self.goto_labels.push(name.to_string());
-        }
-    }
-
-    /// 该块在结构化重建时是否必须贴出 `Stmt::Label`。
-    ///
-    /// 两类: 零成本 EH 落地垫 `goto` 回的正常规块, 与用户 `goto` 的标签块。
-    /// 两者的发射机制完全同构 (标签挂在空块上, 重复进入发 `goto`), 所以共用
-    /// 一条判定与一份 `visited` 命名空间键。
-    pub fn is_forced_label(&self, name: &str) -> bool {
-        self.eh_reentry_labels.iter().any(|n| n == name)
-            || self.goto_labels.iter().any(|n| n == name)
-    }
-
-    /// 该块是否是**用户** `goto` 的标签块 (区别于 EH 回入点)。
-    pub fn is_goto_label(&self, name: &str) -> bool {
-        self.goto_labels.iter().any(|n| n == name)
-    }
-
-    /// 显式整函数复制 —— Phase 3.3「让编译器点名」的落点（设计 §7 Phase 3.3）。
+    /// 显式整函数复制 —— 「让编译器点名」的落点。
     ///
     /// `Function` 不再 `derive(Clone)`（因 `value_loc: LocMap` 故意不可复制），于是
     /// **新增一个字段会同时打破本函数与每一个整函数克隆点**，逼写代码的人回答
     /// 「这个字段在克隆→验证→提交的模式里该怎么走」。若靠 derive，新字段会被静默
     /// 带走 —— 而位置表恰恰不能静默：SSA 改名/删块/重编号之后，挂在死名字上的家
-    /// 会让新名字默默落到默认值上（实测风险见设计 §11.5 第 8 条）。
+    /// 会让新名字默默落到默认值上（实测风险见第 8 条）。
     ///
     /// 字段逐条深拷贝，副本与原件完全独立：`pipelining::apply_plan` 靠的正是
     /// 「在副本上落地、验证失败则原件一字不动」这一语义。
@@ -613,9 +562,9 @@ impl Function {
             local_types: self.local_types.clone(),
             local_quals: self.local_quals.clone(),
             param_quals: self.param_quals.clone(),
+            local_register_names: self.local_register_names.clone(),
             eh_unwind_blocks: self.eh_unwind_blocks.clone(),
             eh_reentry_labels: self.eh_reentry_labels.clone(),
-            goto_labels: self.goto_labels.clone(),
             // 位置表也必须跟着带走，但只能走显式 `fork()`：名字就是「我知道我在
             // 把位置表一起带走」的声明，而不是 derive 的默认行为。
             value_loc: self.value_loc.fork(),
@@ -632,7 +581,7 @@ impl Function {
     }
 
     /// 取回该指令两个操作数在 AST 里的类型；没记过（操作数非整数、或指令由 pass 克隆而出
-    /// 的新 `dest`）则 `None` ⇒ 重建保持今天的「读字面量表 / 量级阶梯」行为。
+    /// 新 `dest`）则 `None` ⇒ 重建保持今天的「读字面量表 / 量级阶梯」行为。
     pub fn bin_operand_ty(&self, dest: &str) -> Option<(Type, Type)> {
         self.bin_operand_tys.get(dest).cloned()
     }
@@ -721,7 +670,6 @@ pub(crate) fn rename_operand(o: &mut Operand, map: &HashMap<String, SsaVar>) {
 /// 穷举: 新增 `InstKind` 形态时本函数编译失败, 强制同步。
 pub(crate) fn rename_kind_uses(k: &mut InstKind, map: &HashMap<String, SsaVar>) {
     match k {
-        InstKind::VaArg { ap, .. } => rename_operand(ap, map),
         InstKind::Bin { l, r, .. } => {
             rename_operand(l, map);
             rename_operand(r, map);
@@ -834,7 +782,6 @@ pub(super) fn collect_uses_kind(k: &InstKind) -> Vec<String> {
         v.extend(collect_uses_operand(o));
     };
     match k {
-        InstKind::VaArg { ap, .. } => push(ap, &mut v),
         InstKind::Bin { l, r, .. } => {
             push(l, &mut v);
             push(r, &mut v);
@@ -962,7 +909,6 @@ fn collect_var_uses_op(o: &Operand, out: &mut HashMap<String, SsaVar>) {
 /// 一条指令的**全部操作数** (含 Store 的 src、Call 的参数), 按 IR 结构穷举。
 fn kind_operands(kind: &InstKind) -> Vec<&Operand> {
     match kind {
-        InstKind::VaArg { ap, .. } => vec![ap],
         InstKind::Bin { l, r, .. } => vec![l, r],
         InstKind::Un { e, .. } | InstKind::Cast { e, .. } | InstKind::Load { e, .. } => vec![e],
         InstKind::Store { e, src, .. } | InstKind::MemberStore { obj: e, src, .. } => vec![e, src],

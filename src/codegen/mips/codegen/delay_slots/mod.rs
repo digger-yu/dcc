@@ -50,17 +50,17 @@ impl DelaySlotManager {
 
         // Find best candidate for delay slot
         let filler = self.find_filler(branch_instr);
-        
+
         // Add to history
         self.recent_def_registers.clear();
-        
+
         filler
     }
 
     /// Add an instruction to the list of candidates for delay slot
     pub fn add_pending_instruction(&mut self, instr: MipsInstruction) {
         self.pending_instructions.push(instr);
-        
+
         // Track destination registers for dependency checking
         if let Some(dest) = self.get_dest_reg(&instr) {
             self.recent_def_registers.push(dest);
@@ -96,7 +96,7 @@ impl DelaySlotManager {
     fn has_data_dependency(&self, branch: MipsInstruction, instr: &MipsInstruction) -> bool {
         // Branch reads its source registers
         let branch_sources = self.branch_source_regs(&branch);
-        
+
         // Instruction writes to a register that branch needs
         if let Some(instr_dest) = self.get_dest_reg(instr) {
             if branch_sources.contains(&instr_dest) {
@@ -120,7 +120,7 @@ impl DelaySlotManager {
         match branch {
             MipsInstruction::Beq(rs, rt, _) | MipsInstruction::Bne(rs, rt, _) => {
                 vec![*rs, *rt]
-            }
+            },
             _ => Vec::new(),
         }
     }
@@ -155,24 +155,24 @@ impl DelaySlotManager {
             MipsInstruction::Nop => "nop".to_string(),
             MipsInstruction::Add(rd, rs, rt) => {
                 format!("add {} ${} ${}", rd.name(), rs.name(), rt.name())
-            }
+            },
             MipsInstruction::Mul(rd, rs, rt) => {
                 format!("mul {} ${} ${}", rd.name(), rs.name(), rt.name())
-            }
+            },
             MipsInstruction::Lw(rt, offset, rs) => {
                 format!("lw {} {}, {}", rt.name(), *offset, rs.name())
-            }
+            },
             MipsInstruction::Sw(rt, offset, rs) => {
                 format!("sw {} {}, {}", rt.name(), *offset, rs.name())
-            }
+            },
             MipsInstruction::J(addr) => format!("j 0x{:x}", addr),
             MipsInstruction::Jal(addr) => format!("jal 0x{:x}", addr),
             MipsInstruction::Beq(rs, rt, offset) => {
                 format!("beq {} {}, {}", rs.name(), rt.name(), offset)
-            }
+            },
             MipsInstruction::Bne(rs, rt, offset) => {
                 format!("bne {} {}, {}", rs.name(), rt.name(), offset)
-            }
+            },
             MipsInstruction::Other => "...".to_string(),
         }
     }
@@ -232,13 +232,11 @@ impl DelaySlotStrategy {
 
     pub fn priority(self, instr: &MipsInstruction) -> u8 {
         match self {
-            Self::ArithmeticFirst => {
-                match instr {
-                    MipsInstruction::Add(_, _, _) | MipsInstruction::Mul(_, _, _) => 3,
-                    MipsInstruction::Lw(_, _, _) => 2,
-                    _ => 1,
-                }
-            }
+            Self::ArithmeticFirst => match instr {
+                MipsInstruction::Add(_, _, _) | MipsInstruction::Mul(_, _, _) => 3,
+                MipsInstruction::Lw(_, _, _) => 2,
+                _ => 1,
+            },
             Self::BestFit => 1, // All equal priority
             _ => 1,
         }
@@ -248,10 +246,10 @@ impl DelaySlotStrategy {
 /// Branch type classification
 #[derive(Debug, Clone, Copy)]
 pub enum BranchType {
-    Conditional(MipsGpr, MipsGpr),  // beq, bne, etc.
-    Unconditional(u32),              // j, jal
-    JumpRegister(MipsGpr),           // jr, jalr
-    Return(MipsGpr),                 // jr ra
+    Conditional(MipsGpr, MipsGpr), // beq, bne, etc.
+    Unconditional(u32),            // j, jal
+    JumpRegister(MipsGpr),         // jr, jalr
+    Return(MipsGpr),               // jr ra
 }
 
 impl BranchType {
@@ -263,10 +261,10 @@ impl BranchType {
             MipsInstruction::Jal(addr) => Some(Self::Unconditional(*addr)),
             MipsInstruction::Other if instr.has_property("jr") => {
                 Some(Self::JumpRegister(MipsGpr::FP))
-            }
+            },
             MipsInstruction::Other if instr.has_property("return") => {
                 Some(Self::Return(MipsGpr::FP))
-            }
+            },
             _ => None,
         }
     }
@@ -372,16 +370,20 @@ mod mips_delay_slot_tests {
     #[test]
     fn test_delay_slot_manager_basic() {
         let mut manager = DelaySlotManager::new();
-        
+
         // Start filling delay slot
         let branch = MipsInstruction::Beq(MipsGpr::T0, MipsGpr::T1, 4);
         let filler = manager.start_delay_slot(branch);
-        
+
         assert_eq!(filler, "nop"); // No pending instructions yet
-        
+
         // Add a pending instruction
-        manager.add_pending_instruction(MipsInstruction::Add(MipsGpr::T2, MipsGpr::T3, MipsGpr::T4));
-        
+        manager.add_pending_instruction(MipsInstruction::Add(
+            MipsGpr::T2,
+            MipsGpr::T3,
+            MipsGpr::T4,
+        ));
+
         // Should use the added instruction
         let filler = manager.find_filler(branch);
         assert!(filler.contains("add"));
@@ -390,15 +392,15 @@ mod mips_delay_slot_tests {
     #[test]
     fn test_data_dependency_detection() {
         let manager = DelaySlotManager::new();
-        
+
         // Branch reads T0 and T1
         let branch = MipsInstruction::Beq(MipsGpr::T0, MipsGpr::T1, 0);
-        
+
         // Instruction writes to T0 - creates dependency
         let dep_instr = MipsInstruction::Add(MipsGpr::T0, MipsGpr::T2, MipsGpr::T3);
-        
+
         assert!(manager.has_data_dependency(branch, &dep_instr));
-        
+
         // Independent instruction
         let indep_instr = MipsInstruction::Add(MipsGpr::T4, MipsGpr::T5, MipsGpr::T6);
         assert!(!manager.has_data_dependency(branch, &indep_instr));
@@ -407,10 +409,10 @@ mod mips_delay_slot_tests {
     #[test]
     fn test_delay_slot_strategies() {
         let strategy = DelaySlotStrategy::ArithmeticFirst;
-        
+
         let add = MipsInstruction::Add(MipsGpr::T0, MipsGpr::T1, MipsGpr::T2);
         let lw = MipsInstruction::Lw(MipsGpr::T0, 0, MipsGpr::T1);
-        
+
         assert!(strategy.priority(&add) > strategy.priority(&lw));
     }
 
@@ -428,11 +430,11 @@ mod mips_delay_slot_tests {
     #[test]
     fn test_delay_slot_stats() {
         let mut stats = DelaySlotStats::new();
-        
+
         stats.record_fill(true);
         stats.record_fill(false);
         stats.record_fill(true);
-        
+
         assert_eq!(stats.total_branches, 3);
         assert_eq!(stats.filled_with_useful, 2);
         assert_eq!(stats.filled_with_nop, 1);
@@ -442,15 +444,19 @@ mod mips_delay_slot_tests {
     #[test]
     fn test_pending_instruction_queue() {
         let mut manager = DelaySlotManager::new();
-        
+
         assert_eq!(manager.pending_count(), 0);
-        
+
         manager.add_pending_instruction(MipsInstruction::Nop);
         assert_eq!(manager.pending_count(), 1);
-        
-        manager.add_pending_instruction(MipsInstruction::Add(MipsGpr::T0, MipsGpr::T1, MipsGpr::T2));
+
+        manager.add_pending_instruction(MipsInstruction::Add(
+            MipsGpr::T0,
+            MipsGpr::T1,
+            MipsGpr::T2,
+        ));
         assert_eq!(manager.pending_count(), 2);
-        
+
         manager.clear_pending();
         assert_eq!(manager.pending_count(), 0);
     }
@@ -458,7 +464,7 @@ mod mips_delay_slot_tests {
     #[test]
     fn test_can_fill_delay_slot() {
         let manager = DelaySlotManager::new();
-        
+
         // Can always fill with NOP at minimum
         assert!(manager.can_fill_delay_slot());
     }

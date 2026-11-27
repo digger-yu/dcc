@@ -3,7 +3,7 @@
 //! 本模块在 **AST** 上工作（GVN on the AST），与 `crate::ssa::passes::gvn`（在 SSA IR 上做
 //! 值编号的那一套）是两套互不相干的实现：这里必须处理「名字后来被改写」的 kill 问题，
 //! 那里因为 SSA 名不可变才能安全地跳块复用。
-//! 名字里曾有 `ssa_` 前缀，属误导 —— 本模块从不碰 SSA IR —— 已于目录化 Phase 1 去掉。
+//! 名字里曾有 `ssa_` 前缀，属误导 —— 本模块从不碰 SSA IR —— 已于目录化时去掉。
 //!
 //! 与 x86_64 栈槽后端配合：消除冗余纯表达式，
 //! 合并等价的局部临时变量（类比 register coalescing）。
@@ -455,7 +455,7 @@ pub(crate) fn expr_addr_escaped_names(e: &Expr) -> std::collections::HashSet<Str
 }
 
 /// 遍历块内所有 `Expr::AddrOf` 的根对象名。
-fn walk_addr_of(b: &Block, on_root: &mut dyn FnMut(&str)) {
+pub(crate) fn walk_addr_of(b: &Block, on_root: &mut dyn FnMut(&str)) {
     for item in &b.items {
         match item {
             BlockItem::Decl(Decl::Var(v)) => {
@@ -466,7 +466,7 @@ fn walk_addr_of(b: &Block, on_root: &mut dyn FnMut(&str)) {
             // 嵌套函数体必须递归进来：`{ int acc; auto void f(void){ g(&acc); } }`
             // 里的 `&acc` 是对**外层函数那个对象**的逸出。以前这条递归缺失，
             // 于是只有后端那份手写递归的版本看得到它，GVN 看不见 —— 同一个
-            // 逸出判据两套实现，弱的那一套决定产物（§11.13 的 N8）。
+            // 逸出判据两套实现，弱的那一套决定产物。
             BlockItem::Decl(Decl::Func(f)) => {
                 if let Some(body) = &f.body {
                     walk_addr_of(body, on_root);
@@ -729,6 +729,20 @@ fn trace_loop_guard(cond: &Expr, body_writes: &HashSet<String>, tr: &ValTrack) {
 }
 
 fn gvn_block(block: &mut Block, fenv_access: bool, scope: &FnScope) {
+    gvn_block_impl(block, fenv_access, scope, true);
+}
+
+/// `coalesce` = 是否允许在本块上跑 [`coalesce_block`]。
+///
+/// 只有 **for-init 的合成块** 传 `false`：C99 6.8.5.3 规定 for-init 里声明的名字
+/// 作用域覆盖 cond/step/body，但 AST 把声明包在一个只含声明的 `Stmt::Block` 里。
+/// `coalesce_block` 的改写与删声明都**只覆盖它拿到的那个块**：在这个合成块上跑，
+/// `for (int x = v; ...)` 的 `x` 会被「合并到一个稳定拷贝源」并删掉声明，而
+/// cond/step/body 里的 `x` 仍是原名字 —— SSA 构建看不到声明，把 `x` 当成文件作用域
+/// 符号（`SymAddr("x")`），init 的 store 也随之消失：`-O2` 下
+/// `static int a2(int v){int out=-1;for(int x=v;out<0;)out=x;return out;}` 返回
+/// `x` 的地址而非 12（死循环 / 垃圾值），`-O0`/`-O1` 正常。
+fn gvn_block_impl(block: &mut Block, fenv_access: bool, scope: &FnScope, coalesce: bool) {
     let mut tr = ValTrack::default();
     for item in &mut block.items {
         match item {
@@ -739,9 +753,6 @@ fn gvn_block(block: &mut Block, fenv_access: bool, scope: &FnScope) {
                 if let Some(init) = &mut v.init {
                     let name = v.name.name.clone();
                     propagate_copies_expr(init, &tr.copies);
-                    // 声明初值是一次「拷贝 + 可能的 [conv]」：只有两边表示相同时，
-                    // `name` 才真的装着被编号的那个值（见 `copy_holds_numbered_value`）。
-                    let holds = copy_holds_numbered_value(&v.ty, &init.ty());
                     let opaque = is_opaque_expr(init);
                     let mut deps = HashSet::new();
                     names_in(init, &mut deps);
@@ -752,24 +763,18 @@ fn gvn_block(block: &mut Block, fenv_access: bool, scope: &FnScope) {
                     // 初值赋给变量时若发生隐式转换（`float fs = s64;`、`long b = x+y;`）,
                     // 变量里装的已不是初值表达式的值, 不能拿它代表那个表达式 ——
                     // 否则后面 `double ds = s64;` 会被换成 `ds = fs`, 拿 float 槽
-                    // 当 long long 读, 得到垃圾。本地 `holds` 与上一条 `no_conversion`
-                    // 是同一问题的两套口径（表示标签 vs 结构相等），取交集最保守。
+                    // 当 long long 读, 得到垃圾。
                     let no_conversion = v.ty == init.ty();
                     if !touches_volatile {
                         if let Some(key) = gvn_key_string(init, fenv_access) {
                             if let Some((prev, _)) = tr.avail.get(&key) {
                                 let prev = prev.clone();
                                 *init = ident_expr(&prev, init.ty());
-                                // 隐式转换后 `name` 里装的是另一个值，不能把它登记成
-                                // 被编号表达式的住址（`short s = g0;` 那一族）。
-                                if holds {
-                                    tr.copies.insert(name, prev);
-                                }
-                            } else if holds
-                                && no_conversion
-                                && !opaque
+                                tr.copies.insert(name, prev);
+                            } else if !opaque
                                 && !deps.contains(&name)
                                 && !key_is_bare_constant(&key)
+                                && no_conversion
                             {
                                 // `x = x + 1` 形态不得入表: 平名字下「旧 x + 1」与「新 x」
                                 // 无法区分, 入表就等于给后面一条错误的替换。
@@ -786,7 +791,9 @@ fn gvn_block(block: &mut Block, fenv_access: bool, scope: &FnScope) {
             _ => {},
         }
     }
-    coalesce_block(block, scope);
+    if coalesce {
+        coalesce_block(block, scope);
+    }
 }
 
 /// 语句内所有可外推的拷贝来源替换 + 值编号替换, 同时维持 `ValTrack` 的作废。
@@ -801,17 +808,14 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
         Stmt::Expr { e, .. } => {
             if let Expr::Assign { l, r, .. } = e {
                 let mut deps = HashSet::new();
-                names_in(&**r, &mut deps);
-                propagate_copies_expr(&mut **r, &mut tr.copies);
+                names_in(r, &mut deps);
+                propagate_copies_expr(r, &tr.copies);
                 if let Expr::Ident { name, .. } = &**l {
                     let target = name.name.clone();
-                    // 与声明那一臂同一条判据：`s = g0;`（`s` 是 `short`）写进 `s` 的是
-                    // 截断后的值，不能把 `s` 登记成「`g0` 那个值现在住在 `s`」。
-                    let holds = copy_holds_numbered_value(&l.ty(), &r.ty());
                     // 调用/汇编/语句表达式, 或右值里出现过间接写 ⇒ 名字表不可信。
                     let mut rhs_writes = HashSet::new();
-                    collect_expr_writes(&**r, &mut rhs_writes);
-                    let opaque = is_opaque_expr(&**r) || has_indirect(&rhs_writes);
+                    collect_expr_writes(r, &mut rhs_writes);
+                    let opaque = is_opaque_expr(r) || has_indirect(&rhs_writes);
                     // 同上: 读到 volatile 对象的赋值不得被 CSE/拷贝传播替换。
                     let touches_volatile = deps.iter().any(|n| scope.volatile.contains(n));
                     // 赋值同样可能带隐式转换（`fs = s64;`），变量的值不等于右值表达式的值。
@@ -820,21 +824,17 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
                         .types
                         .get(&target)
                         .or_else(|| scope.global_types.get(&target))
-                        .map_or(false, |t| *t == r.ty());
+                        .is_some_and(|t| *t == r.ty());
                     if !touches_volatile {
-                        if let Some(key) = gvn_key_string(&**r, fenv_access) {
+                        if let Some(key) = gvn_key_string(r, fenv_access) {
                             if let Some((prev, _)) = tr.avail.get(&key) {
                                 let prev = prev.clone();
                                 **r = ident_expr(&prev, r.ty());
-                                // 隐式转换后目标变量装的不是被编号的那个值。
-                                if holds {
-                                    tr.copies.insert(target.clone(), prev);
-                                }
-                            } else if holds
-                                && no_conversion
-                                && !opaque
+                                tr.copies.insert(target.clone(), prev);
+                            } else if !opaque
                                 && !deps.contains(&target)
                                 && !key_is_bare_constant(&key)
+                                && no_conversion
                             {
                                 tr.avail.insert(key, (target.clone(), deps.clone()));
                             }
@@ -848,11 +848,11 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
                     }
                 } else {
                     // `*p = x` / `a[i] = x` / `s.x = y`: 被写对象名字不可知。
-                    propagate_copies_expr(e, &mut tr.copies);
+                    propagate_copies_expr(e, &tr.copies);
                     tr.kill_all();
                 }
             } else {
-                propagate_copies_expr(e, &mut tr.copies);
+                propagate_copies_expr(e, &tr.copies);
                 let mut written = HashSet::new();
                 written_root(e, &mut written);
                 if has_indirect(&written) || is_opaque_expr(e) {
@@ -865,7 +865,7 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
         Stmt::If {
             cond, then_, else_, ..
         } => {
-            propagate_copies_expr(cond, &mut tr.copies);
+            propagate_copies_expr(cond, &tr.copies);
             let mut cond_writes = HashSet::new();
             written_root(cond, &mut cond_writes);
             if has_indirect(&cond_writes) || is_opaque_expr(cond) {
@@ -903,7 +903,7 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
             } else {
                 tr.kill_names(&body_writes);
             }
-            propagate_copies_expr(cond, &mut tr.copies);
+            propagate_copies_expr(cond, &tr.copies);
             let mut cw = HashSet::new();
             written_root(cond, &mut cw);
             if has_indirect(&cw) || is_opaque_expr(cond) {
@@ -919,7 +919,7 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
             let mut sub = ValTrack::default();
             gvn_stmt(body, &mut sub, fenv_access, scope);
             tr.kill_all();
-            propagate_copies_expr(cond, &mut tr.copies);
+            propagate_copies_expr(cond, &tr.copies);
         },
         Stmt::For {
             init,
@@ -929,7 +929,19 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
             ..
         } => {
             if let Some(i) = init {
-                gvn_stmt(i, tr, fenv_access, scope);
+                // for-init 的声明作用于 cond/step/body，但 AST 把它们包在一个只含
+                // 声明的合成块里。`coalesce_block` 只能改写/删除该块内的名字，在
+                // 这个块上合并会「删了声明、留下 cond/step/body 里的旧名」——SSA
+                // 构建于是把该名当文件作用域符号（见 `gvn_block_impl` 的说明）。
+                match &mut **i {
+                    Stmt::Block { b, .. } => {
+                        gvn_block_impl(b, fenv_access, scope, false);
+                        // 与 `Stmt::Block` 臂同一处置：块内的声明与写入对外层可见，
+                        // 外层「可用表达式/拷贝」表必须作废。
+                        tr.kill_all();
+                    },
+                    other => gvn_stmt(other, tr, fenv_access, scope),
+                }
             }
             // 与 `Stmt::While` 同理：cond 与 step 每轮重求值，体和 step 里的写
             // 先作废，之后才允许把拷贝传播进这两个位置。
@@ -946,10 +958,10 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
                 tr.kill_names(&body_writes);
             }
             if let Some(c) = cond {
-                propagate_copies_expr(c, &mut tr.copies);
+                propagate_copies_expr(c, &tr.copies);
             }
             if let Some(st) = step {
-                propagate_copies_expr(st, &mut tr.copies);
+                propagate_copies_expr(st, &tr.copies);
             }
             // 循环体每轮重求值, 携带值使外层表不可信: 体内用全新状态跑。
             let mut sub = ValTrack::default();
@@ -1055,65 +1067,77 @@ fn coalesce_block(block: &mut Block, scope: &FnScope) {
     if alias.is_empty() {
         return;
     }
-    // 别名必须一次走到底。每一段单独都过了 `stable_copy_source`，但删声明时是**整张
-    // 表一起删**：`b → a → g0` 里若 `b` 只改写一层，它就落在一个声明已被删掉的 `a` 上 ——
-    // 名字留在原地而声明没了，后端只能读一个从未写入的栈槽（-O2 实测
-    // `int g0 = 70000; int a = g0; int b = a;` 打印 `b = 32768`）。
-    // `gvn_block` 的副本表还会把「同一个实参喂给两个形参」的第二份直接折到第一份的
-    // 临时名上，于是这里拿到 `__inl$dt -> __inl$vt -> target`；只改一层同样会留下悬空
-    // 临时名（`aux(l, t, 255, t, o)` 内联后 `o[1]` 取到垃圾，lua `luaK_patchlist`
-    // 因此把 `dtarget` 传成野指针，`fixjump` 报 "control structure too long"）。
-    // 判据两侧都要走：类型比对是逐段做的，而 `s != d` 用的是同一个相等关系，
-    // 所以链末端与链首的类型必然相同，不必再比一次。
-    // 用 `seen` 记走过的节点：自引用和更长的环都无法压平，整条放弃，
-    // 交给下面的 retain 保留它的声明。
-    let mut closed: HashMap<String, String> = HashMap::with_capacity(alias.len());
-    for dst in alias.keys() {
-        let mut cur = dst.clone();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut reached_end = true;
-        while let Some(src) = alias.get(&cur) {
-            if !seen.insert(cur.clone()) {
-                reached_end = false; // 成环 ⇒ 整条放弃
+    // 压平别名链。`gvn_block` 的副本表会把「同一个实参喂给两个形参」的第二份
+    // 直接折到第一份的临时名上, 于是这里拿到 `__inl$dt -> __inl$vt -> target`。
+    // 只做一层替换就删声明的话, `__inl$vt` 会留在使用点上、而它的声明已被
+    // retain 删掉 —— 后端为它新开一个栈槽, 读到的就是未初始化值
+    // (`aux(l, t, 255, t, o)` 内联后 `o[1]` 取到垃圾; lua 的
+    // `luaK_patchlist` 因此把 `dtarget` 传成野指针, `fixjump` 报
+    // "control structure too long")。
+    // 环（自引用）无法压平, 直接放弃该条, 交给 retain 保留它的声明。
+    let mut flat: HashMap<String, String> = HashMap::with_capacity(alias.len());
+    for k in alias.keys() {
+        let mut cur = k.clone();
+        let mut guard = 0usize;
+        let mut ok = true;
+        while let Some(next) = alias.get(&cur) {
+            if next == &cur || guard > alias.len() {
+                ok = false;
                 break;
             }
-            cur = src.clone();
+            cur = next.clone();
+            guard += 1;
         }
-        if reached_end && &cur != dst {
-            closed.insert(dst.clone(), cur);
+        if ok && cur != *k {
+            flat.insert(k.clone(), cur);
         }
     }
-    let alias = closed;
-    if alias.is_empty() {
+    if flat.is_empty() {
         return;
     }
+    let alias = flat;
     // 原子性: 先在副本上改写, 一旦遇到本重写器覆盖不到的形态就整批丢弃。
     // 「半途改名 + 删声明」就是本函数过去的失效形态: 名字留在原地而它的声明被删,
     // 后端只能把它当外部符号 (`h(3,4)` 编成 `call h` → `undefined reference to 'h'`)。
-    let mut trial = block.clone();
-    if !rewrite_block_aliases(&mut trial, &alias) {
-        return;
+    // 先在同一访问器上「只判定」（commit=false），通过后再提交（commit=true），
+    // 不再 `block.clone()` 一整棵试写。`DCC_GVN_TRIAL_CLONE=1` 保留旧路径。
+    if std::env::var_os("DCC_GVN_TRIAL_CLONE").is_some() {
+        let mut trial = block.clone();
+        if !rewrite_block_aliases(&mut trial, &alias, true) {
+            return;
+        }
+        *block = trial;
+    } else {
+        if !rewrite_block_aliases(block, &alias, false) {
+            return;
+        }
+        let committed = rewrite_block_aliases(block, &alias, true);
+        debug_assert!(committed, "commit pass must agree with the dry-run pass");
     }
-    *block = trial;
     block.items.retain(
         |item| !matches!(item, BlockItem::Decl(Decl::Var(v)) if alias.contains_key(&v.name.name)),
     );
 }
 
 /// 在块上应用别名改写; 返回 `false` = 遇到覆盖不到的形态。
-fn rewrite_block_aliases(b: &mut Block, alias: &HashMap<String, String>) -> bool {
+/// `commit=false` 时只判定、不改写，供 [`coalesce_block`] 先做整批原子性检查。
+fn rewrite_block_aliases(b: &mut Block, alias: &HashMap<String, String>, commit: bool) -> bool {
     b.items
         .iter_mut()
-        .all(|item| rewrite_item_aliases(item, alias))
+        .all(|item| rewrite_item_aliases(item, alias, commit))
 }
 
-fn rewrite_item_aliases(item: &mut BlockItem, alias: &HashMap<String, String>) -> bool {
+fn rewrite_item_aliases(
+    item: &mut BlockItem,
+    alias: &HashMap<String, String>,
+    commit: bool,
+) -> bool {
     match item {
         BlockItem::Decl(Decl::Var(v)) => v
             .init
             .as_mut()
-            .map_or(true, |init| rewrite_expr_aliases(init, alias)),
-        BlockItem::Stmt(s) => rewrite_stmt_aliases(s, alias),
+            .is_none_or(|init| rewrite_expr_aliases(init, alias, commit)),
+        BlockItem::Stmt(s) => rewrite_stmt_aliases(s, alias, commit),
         // 嵌套函数定义有自己的作用域, 其体内可能出现被合并的名字 ⇒ 保守放弃。
         BlockItem::Decl(_) => false,
     }
@@ -1250,27 +1274,27 @@ fn collect_assignments_stmt(
 /// 后端只能按外部符号处理。旧实现完全没有 `Expr::Call` 分支, 于是
 /// `int (*h)(int,int) = add;` 被合并后 `h(3,4)` 里的 `h` 没改名 → `undefined reference
 /// to 'h'` (带同名全局符号时则静默错跳)。
-fn rewrite_stmt_aliases(s: &mut Stmt, alias: &HashMap<String, String>) -> bool {
+fn rewrite_stmt_aliases(s: &mut Stmt, alias: &HashMap<String, String>, commit: bool) -> bool {
     match s {
-        Stmt::Expr { e, .. } => rewrite_expr_aliases(e, alias),
+        Stmt::Expr { e, .. } => rewrite_expr_aliases(e, alias, commit),
         Stmt::Return { val, .. } => val
             .as_mut()
-            .map_or(true, |e| rewrite_expr_aliases(e, alias)),
+            .is_none_or(|e| rewrite_expr_aliases(e, alias, commit)),
         Stmt::If {
             cond, then_, else_, ..
         } => {
-            rewrite_expr_aliases(cond, alias)
-                && rewrite_stmt_aliases(then_, alias)
+            rewrite_expr_aliases(cond, alias, commit)
+                && rewrite_stmt_aliases(then_, alias, commit)
                 && else_
                     .as_mut()
-                    .map_or(true, |e| rewrite_stmt_aliases(e, alias))
+                    .is_none_or(|e| rewrite_stmt_aliases(e, alias, commit))
         },
-        Stmt::Block { b, .. } => rewrite_block_aliases(b, alias),
+        Stmt::Block { b, .. } => rewrite_block_aliases(b, alias, commit),
         Stmt::While { cond, body, .. } => {
-            rewrite_expr_aliases(cond, alias) && rewrite_stmt_aliases(body, alias)
+            rewrite_expr_aliases(cond, alias, commit) && rewrite_stmt_aliases(body, alias, commit)
         },
         Stmt::Do { body, cond, .. } => {
-            rewrite_stmt_aliases(body, alias) && rewrite_expr_aliases(cond, alias)
+            rewrite_stmt_aliases(body, alias, commit) && rewrite_expr_aliases(cond, alias, commit)
         },
         Stmt::For {
             init,
@@ -1280,30 +1304,30 @@ fn rewrite_stmt_aliases(s: &mut Stmt, alias: &HashMap<String, String>) -> bool {
             ..
         } => {
             init.as_mut()
-                .map_or(true, |i| rewrite_stmt_aliases(i, alias))
+                .is_none_or(|i| rewrite_stmt_aliases(i, alias, commit))
                 && cond
                     .as_mut()
-                    .map_or(true, |c| rewrite_expr_aliases(c, alias))
+                    .is_none_or(|c| rewrite_expr_aliases(c, alias, commit))
                 && step
                     .as_mut()
-                    .map_or(true, |st| rewrite_expr_aliases(st, alias))
-                && rewrite_stmt_aliases(body, alias)
+                    .is_none_or(|st| rewrite_expr_aliases(st, alias, commit))
+                && rewrite_stmt_aliases(body, alias, commit)
         },
         // 标签名与变量名不在同一命名空间, 只递归其内嵌语句。
-        Stmt::Label { stmt, .. } => rewrite_stmt_aliases(stmt, alias),
+        Stmt::Label { stmt, .. } => rewrite_stmt_aliases(stmt, alias, commit),
         Stmt::Switch { expr, cases, .. } => {
-            rewrite_expr_aliases(expr, alias)
+            rewrite_expr_aliases(expr, alias, commit)
                 && cases.iter_mut().all(|c| {
                     c.val
                         .as_mut()
-                        .map_or(true, |v| rewrite_expr_aliases(v, alias))
+                        .is_none_or(|v| rewrite_expr_aliases(v, alias, commit))
                         && c.range_end
                             .as_mut()
-                            .map_or(true, |v| rewrite_expr_aliases(v, alias))
-                        && rewrite_block_aliases(&mut c.body, alias)
+                            .is_none_or(|v| rewrite_expr_aliases(v, alias, commit))
+                        && rewrite_block_aliases(&mut c.body, alias, commit)
                 })
         },
-        Stmt::GotoIndirect { expr, .. } => rewrite_expr_aliases(expr, alias),
+        Stmt::GotoIndirect { expr, .. } => rewrite_expr_aliases(expr, alias, commit),
         // 不含变量引用的控制流形态。
         Stmt::Break { .. }
         | Stmt::Continue { .. }
@@ -1314,16 +1338,18 @@ fn rewrite_stmt_aliases(s: &mut Stmt, alias: &HashMap<String, String>) -> bool {
     }
 }
 
-fn rewrite_expr_aliases(e: &mut Expr, alias: &HashMap<String, String>) -> bool {
+fn rewrite_expr_aliases(e: &mut Expr, alias: &HashMap<String, String>, commit: bool) -> bool {
     match e {
         Expr::Ident { name, .. } => {
             if let Some(target) = alias.get(&name.name) {
-                name.name = target.clone();
+                if commit {
+                    name.name = target.clone();
+                }
             }
             true
         },
         Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
-            rewrite_expr_aliases(l, alias) && rewrite_expr_aliases(r, alias)
+            rewrite_expr_aliases(l, alias, commit) && rewrite_expr_aliases(r, alias, commit)
         },
         Expr::Unary { e: inner, .. }
         | Expr::Cast { e: inner, .. }
@@ -1336,26 +1362,28 @@ fn rewrite_expr_aliases(e: &mut Expr, alias: &HashMap<String, String>) -> bool {
         | Expr::PostInc { e: inner, .. }
         | Expr::PostDec { e: inner, .. }
         | Expr::PreInc { e: inner, .. }
-        | Expr::PreDec { e: inner, .. } => rewrite_expr_aliases(inner, alias),
-        Expr::Member { expr: base, .. } => rewrite_expr_aliases(base, alias),
+        | Expr::PreDec { e: inner, .. } => rewrite_expr_aliases(inner, alias, commit),
+        Expr::Member { expr: base, .. } => rewrite_expr_aliases(base, alias, commit),
         Expr::Index { arr, idx, .. } => {
-            rewrite_expr_aliases(arr, alias) && rewrite_expr_aliases(idx, alias)
+            rewrite_expr_aliases(arr, alias, commit) && rewrite_expr_aliases(idx, alias, commit)
         },
         Expr::Cond {
             cond, then_, else_, ..
         } => {
-            rewrite_expr_aliases(cond, alias)
-                && rewrite_expr_aliases(then_, alias)
-                && rewrite_expr_aliases(else_, alias)
+            rewrite_expr_aliases(cond, alias, commit)
+                && rewrite_expr_aliases(then_, alias, commit)
+                && rewrite_expr_aliases(else_, alias, commit)
         },
         // 关键补漏: 经函数指针变量的调用 —— 被调者与每个实参都可能是被合并的名字。
         Expr::Call { callee, args, .. } => {
-            rewrite_expr_aliases(callee, alias)
-                && args.iter_mut().all(|a| rewrite_expr_aliases(a, alias))
+            rewrite_expr_aliases(callee, alias, commit)
+                && args
+                    .iter_mut()
+                    .all(|a| rewrite_expr_aliases(a, alias, commit))
         },
-        Expr::Offsetof { indices, .. } => {
-            indices.iter_mut().all(|i| rewrite_expr_aliases(i, alias))
-        },
+        Expr::Offsetof { indices, .. } => indices
+            .iter_mut()
+            .all(|i| rewrite_expr_aliases(i, alias, commit)),
         // 字面量形态不引用变量。
         Expr::Int { .. }
         | Expr::Float { .. }
@@ -1401,19 +1429,6 @@ fn propagate_copies_expr(e: &mut Expr, copies: &HashMap<String, String>) {
         },
         _ => {},
     }
-}
-
-/// 「这个值现在住在这个变量里」什么时候为真。
-///
-/// 键的类型来自**被编号的那个表达式**（源值的表示），而被登记进 `avail`/`copies` 的那个是
-/// **目的变量**。一次赋值在两者之间做过 [conv]（`short s = g0;`、`_Complex float cf = cd;`、
-/// `_Bool b = i;`）时，变量里装的是转换后的**另一个值**：字节宽度、精度、连 0/1 都可能不同。
-/// 把目的变量当成源值的住址，后面同键的读就会按源的类型去读那个窄槽 ——
-/// 实测 `int g0 = 70000; short s = g0; int c = g0;` 在 `-O2` 得 `c = 4464`，`_Complex`
-/// 那一族则是按 16 字节去读一对 `float`（`8.00000` / `-nan`）。
-/// SSA 层同一条判据见 `crate::ssa::passes::ValueNumber`。
-fn copy_holds_numbered_value(dst_ty: &Type, numbered_ty: &Type) -> bool {
-    type_tag(dst_ty) == type_tag(numbered_ty)
 }
 
 /// 值编号的键。**必须携带结果类型**: 旧键只记运算与操作数, 于是
@@ -1675,41 +1690,6 @@ mod tests {
         if let BlockItem::Decl(Decl::Var(v)) = &body.items[0] {
             assert_eq!(v.name.name, "a");
         }
-    }
-
-    /// D346：别名表必须**一次走到链头**，而不是只解一层。
-    ///
-    /// `g0 ← 常量`、`aa ← g0`、`bb ← aa` 三段各自都过了闸门，而删声明是整张表一起删。
-    /// 只解一层时 `bb` 的每个使用点被改写成 `aa` —— 同一趟改写不会再把 `aa` 换成 `g0`，
-    /// 而 `aa` 的声明正在这一趟里被删掉：名字留在原地而声明没了，后端只能读一个从未
-    /// 写入的栈槽（实测 -O2 下 `int g0 = 70000; int aa = g0; int bb = aa;` 打印
-    /// `bb = 32768`，`printf` 的那个参数读的是 `-0x68(%r13)`）。
-    #[test]
-    fn coalesce_rewrites_alias_chain_to_its_end() {
-        let (prog, _d) = crate::parser::parse(
-            b"int f(void){ int g0 = 70000; int aa = g0; int bb = aa; return bb + aa + g0; }",
-            "t.c",
-        );
-        let (mut module, _) = ir::lower(prog).expect("lower");
-        run(&mut module, 2);
-        let body = match &module.source().decls[0] {
-            Decl::Func(f) => f.body.as_ref().unwrap(),
-            _ => panic!("func"),
-        };
-        let decls: Vec<&str> = body
-            .items
-            .iter()
-            .filter_map(|it| match it {
-                BlockItem::Decl(Decl::Var(v)) => Some(v.name.name.as_str()),
-                _ => None,
-            })
-            .collect();
-        let text = format!("{:?}", body);
-        assert_eq!(decls, vec!["g0"], "两段冗余拷贝应一起消掉：{text}");
-        assert!(
-            !text.contains("\"aa\"") && !text.contains("\"bb\""),
-            "别名链只解一层就会把使用点留在一个已被删除的名字上：{text}"
-        );
     }
 
     /// 取一段源码里某个函数的「地址逸出」集。

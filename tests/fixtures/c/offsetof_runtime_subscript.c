@@ -1,5 +1,5 @@
 /*
- * 报告 §5.59：`offsetof(struct tnode, kv[0].tnode[n])` 的成员路径里同时有
+ * `offsetof(struct tnode, kv[0].tnode[n])` 的成员路径里同时有
  * 「常量下标」「后续成员」「运行期下标」三段。旧 codegen 在 `kv[0]` 之后停在
  * 数组类型上，基础偏移只剩 `offsetof(kv)`；运行期那一段又用数组类型当 stride、
  * 把 `tnode[n]` 整个丢掉。内核里 `TNODE_SIZE(1ul << bits)` 因此恒为 32，

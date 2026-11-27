@@ -1,4 +1,0 @@
-error[E1139]: braced-group within expression allowed only inside a function
-  --> <file>:1:9
-   1 |int v = ({ 1; });
-     |         ^

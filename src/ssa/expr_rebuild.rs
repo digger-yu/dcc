@@ -44,7 +44,7 @@ pub(super) fn resolve_operand(
             if let Some(Some(expr)) = subst.get(&ssa_name) {
                 return expr.clone();
             }
-            // 非内联: 用该版本在 AST 里的局部名（D3/Phase 3.4：同基名的版本被分了
+            // 非内联: 用该版本在 AST 里的局部名（同基名的版本被分了
             // 不同的家时，它们不再塌缩成同一个变量）。没分裂时就是基名。
             if let Some(found) = env.get(&ssa_name) {
                 ssa_ident_expr(&func.local_splits.ast_name(found), v)
@@ -94,17 +94,8 @@ fn restore_int_operand_ty(e: &mut Expr, ty: &Type) {
 }
 
 /// SSA 重建时修正基址表达式的类型。
-///
-/// 契约 (`obj_ty` 的**唯一**定义, 见 `src/ssa/ir.rs` 的 `Member*{obj_ty}`): `obj_ty`
-/// 必须是**基址操作数自身的类型** —— 点访问是类/数组类型, 箭头访问是 `Ptr(类)`。
-/// 因此这里对 `is_arrow` 同样写回、**不得**加 `if *is_arrow` 守卫: SSA 变量会被简化
-/// 掉指针类型 (`arr[i]->f` 的基址在 -O2 落成 `Int`/`Ptr(Int)`), 少了这次写回语义层的
-/// 箭头臂就认不出「基址是指针」, 读写整体搬进帧临时 (实测
-/// `arrow_on_array_member_keeps_field_type_matches_gcc` 读出栈地址字节)。
-/// 写回对诚实的 `obj_ty` 是幂等的类型修复; 生产端 (`src/ssa/build.rs`、
-/// `src/ssa/lower.rs`、`src/cpp/lower_ir.rs::arrow_member_obj_ty`) 交回类类型时,
-/// 同一处写回会把指针钉成类, `src/semantics.rs` 的箭头臂于是取存放指针的那个槽的
-/// **地址**而不是指针值 —— `p->v[i]` 全部落在指针变量自己的帧位上 (实测 m136)。
+/// 当 SSA 变量的类型与原始结构体类型不一致时 (如变量被简化为 int),
+/// 用原始类型覆盖, 确保后续 IR lowering 能正确解析成员访问。
 fn set_expr_ty_if_compatible(expr: &mut Expr, desired_ty: &Type) {
     // 只对 Ident / Deref 等叶子节点修正类型; 复杂表达式保留其计算类型
     match expr {
@@ -142,7 +133,7 @@ pub(super) fn infer_binop_type(op: &BinOp, l: &Expr, r: &Expr) -> Type {
         // C11 6.2.5p17：枚举类型属于**整数类型**，与 `int` 一样可作指针算术的下标。
         // `Type::is_int()` 只列标准整型变体，枚举单独一支，所以这里不能只问它：
         // 否则 `arr + enum` 会掉到本函数末尾的 `Type::Int` 兜底，SSA→AST 重建把
-        // 结果标成 32 位（§5.20：内核 `cpuhp_hp_states + state` 的地址被截断）。
+        // 结果标成 32 位（内核 `cpuhp_hp_states + state` 的地址被截断）。
         let is_int_like = |t: &Type| t.is_int() || matches!(t, Type::Enum(..));
         if is_ptr(&lt) && is_int_like(&rt) {
             return decay(&lt);
@@ -322,7 +313,7 @@ fn store_pointee_ty(addr: &Expr) -> Type {
     }
 }
 
-/// `*(&sym)` 的摘除（P13 阶段2 尾项，与 `inline_temps::addr_temp_folds_at_sole_memop`
+/// `*(&sym)` 的摘除（与 `inline_temps::addr_temp_folds_at_sole_memop`
 /// 配对）：地址临时值被就地内联后，`Store`/`Load` 的地址操作数正好重建为
 /// `Expr::AddrOf { e: Ident{sym} }`。这种形状下「按地址访问」与「直接访问 `sym`」
 /// 逐位等价 —— `&sym` 就是 `sym` 自己的存储位置，中间没有任何指针值参与运算，也没有
@@ -414,11 +405,6 @@ pub(super) fn inst_to_expr_resolved(
     let dest_ty: Option<&Type> = inst_dest.map(|d| &d.ty);
     let fake_env: HashMap<String, SsaVar> = HashMap::new();
     match kind {
-        InstKind::VaArg { ap, ty } => Expr::VaArg {
-            ap: Box::new(resolve_operand(ap, &fake_env, subst, func)),
-            ty: ty.clone(),
-            span: sp.clone(),
-        },
         InstKind::Bin { op, l, r } => {
             let mut l_expr = resolve_operand(l, &fake_env, subst, func);
             let mut r_expr = resolve_operand(r, &fake_env, subst, func);
@@ -447,10 +433,10 @@ pub(super) fn inst_to_expr_resolved(
             // 而对移位来说移位结果类型 == 左操作数类型，所以直接拿它补回左操作数，不新增表。
             // 真实受害者：`sqlite3WhereGetMask()` 的 `return MASKBIT(i);` —— 第 33 号游标的
             // maskSelf 记成 0，查询规划器把同一个游标开两遍、最后一个游标从未打开，字节码在
-            // OP_Column 读 [NULL+0x50] 段错误（docs §7 的 H）。
+            // OP_Column 读 [NULL+0x50] 段错误（docs H）。
             // 本位只作为「指令槽上没有记账」时的退路（pass 克隆出的新 dest）：槽上那份是
             // AST 当场留下的操作数类型，而 dest 型可能比它窄（`unsigned q = (u64)… >> 32;`
-            // 的 dest 是 UInt），拿 dest 型反过来刷左操作数就是把乘法压回 32 位。
+            // dest 是 UInt），拿 dest 型反过来刷左操作数就是把乘法压回 32 位。
             if !ty_from_inst_slot && matches!(op, BinOp::Shl | BinOp::Shr) {
                 if let Some(ty) = dest_ty {
                     if ty.is_int() {
@@ -749,7 +735,28 @@ pub(super) fn inst_to_expr_resolved(
                     .take(input_names.len())
                     .enumerate()
                     .map(|(idx, o)| {
-                        let raw = input_constraints.get(idx).map(String::as_str).unwrap_or("r");
+                        let raw = input_constraints
+                            .get(idx)
+                            .map(String::as_str)
+                            .unwrap_or("r");
+                        // 立即数约束的符号地址：build 侧把 `&x` / 数组名 / 函数名降级成
+                        // `Operand::SymAddr`（它们不是值，是链接期常量契约），这里按**同一
+                        // 份约束表**还原成 `&sym` —— 后端 `eval_asm_operand` 对
+                        // `AddrOf(Ident)` 折出符号立即数；原样给 `Ident(x)` 则标量对象会被
+                        // 当值读，折不出常量，只剩 `impossible constraint`。
+                        if crate::codegen::shared::asm_constraints::constraint_is_immediate_only(
+                            raw,
+                        ) {
+                            if let Operand::SymAddr(..) | Operand::FnAddr(..) = o {
+                                let inner = resolve_operand(o, &fake_env, subst, func);
+                                let ty = Type::Ptr(Box::new(QualType::new(inner.ty())));
+                                return Expr::AddrOf {
+                                    e: Box::new(inner),
+                                    span: sp.clone(),
+                                    ty,
+                                };
+                            }
+                        }
                         let expr = resolve_operand(o, &fake_env, subst, func);
                         // `"m"` / `"+m"` 操作数在 IR 里存的是**地址**（与 `ssa/build.rs` 的
                         // 降级同一份判据）：发射侧需要的是一个左值，把地址直接当成值会
@@ -808,7 +815,7 @@ pub(super) fn collect_op_uses(kind: &InstKind, out: &mut HashSet<String>) {
             collect_op_uses_op(idx, out);
         },
         // `IndexAddr` 与 `IndexLoad` 同一操作数形状（`arr` 基址 + `idx` 下标），内联计划
-        // 的使用计数必须一视同仁：漏了它，作为下一层基址的行地址临时值会被当成
+        // 使用计数必须一视同仁：漏了它，作为下一层基址的行地址临时值会被当成
         // 「无消费者」而内联进取址操作数 → 嵌套 AddrOf（历史段错误的根因）。
         InstKind::IndexAddr { arr, idx, .. } => {
             collect_op_uses_op(arr, out);
@@ -939,13 +946,6 @@ fn operand_to_expr(o: &Operand, env: &HashMap<String, SsaVar>, func: &Function) 
                 ssa_ident_expr(&func.local_splits.ast_name(v), v)
             }
         },
-        // 🔴 `D963`：代入时带进来的类型原样交回 ⇒ `infer_binop_type` 从操作数类型推出的
-        // 常见算术转换才与 C 一致（无符号侧不许被量级猜成带符号）。
-        Operand::IntTy(v, ty) => Expr::Int {
-            v: *v,
-            span: Span::point("ssa", 0, 0),
-            ty: ty.clone(),
-        },
         Operand::Int(v) => Expr::Int {
             v: *v,
             span: Span::point("ssa", 0, 0),
@@ -963,15 +963,12 @@ fn operand_to_expr(o: &Operand, env: &HashMap<String, SsaVar>, func: &Function) 
             span: Span::point("ssa", 0, 0),
             ty: ty.clone(),
         },
-        Operand::Str(d, elem) => Expr::String {
+        Operand::Str(d) => Expr::String {
             data: d.clone(),
             span: Span::point("ssa", 0, 0),
-            // D65/D66: 元素类型跟着字面量的执行编码走, 长度是**元素数**而不是字节数
-            // —— `u"ab"` 是 3 个 `char16_t` (6 字节), 按 `Array(Char, 6)` 建形会让
-            // `u"ab"[1]` 取到第 2 个字节 (0) 而 g++ 给第 2 个码元 (98)。
             ty: Type::Array(
-                Box::new(QualType::new(elem.clone())),
-                crate::ast::ArraySize::Const(d.len() / elem.size().max(1)),
+                Box::new(QualType::new(Type::Char)),
+                crate::ast::ArraySize::Const(d.len()),
             ),
         },
         Operand::SymAddr(n, ty) => Expr::Ident {
@@ -1012,11 +1009,6 @@ fn operand_to_expr(o: &Operand, env: &HashMap<String, SsaVar>, func: &Function) 
 fn inst_to_expr(kind: &InstKind, env: &HashMap<String, SsaVar>, func: &Function) -> Expr {
     let sp = Span::point("ssa", 0, 0);
     match kind {
-        InstKind::VaArg { ap, ty } => Expr::VaArg {
-            ap: Box::new(operand_to_expr(ap, env, func)),
-            ty: ty.clone(),
-            span: sp.clone(),
-        },
         InstKind::Bin { op, l, r } => {
             let l_expr = operand_to_expr(l, env, func);
             let r_expr = operand_to_expr(r, env, func);
@@ -1044,7 +1036,6 @@ fn inst_to_expr(kind: &InstKind, env: &HashMap<String, SsaVar>, func: &Function)
                     Operand::SymAddr(_, t) => t.clone(),
                     Operand::FnAddr(_, t) => t.clone(),
                     Operand::Int(_) => Type::Int,
-                    Operand::IntTy(_, t) => t.clone(),
                     _ => Type::Int,
                 },
             ),
@@ -1255,13 +1246,11 @@ fn inst_to_expr(kind: &InstKind, env: &HashMap<String, SsaVar>, func: &Function)
             outputs: outputs
                 .iter()
                 .enumerate()
-                .map(|(idx, output)| {
-                    match output_vars.get(idx).and_then(|v| v.as_ref()) {
-                        Some(v) if matches!(output, Expr::Ident { .. }) => {
-                            ssa_ident_expr(&func.local_splits.ast_name(v), v)
-                        },
-                        _ => output.clone(),
-                    }
+                .map(|(idx, output)| match output_vars.get(idx).and_then(|v| v.as_ref()) {
+                    Some(v) if matches!(output, Expr::Ident { .. }) => {
+                        ssa_ident_expr(&func.local_splits.ast_name(v), v)
+                    },
+                    _ => output.clone(),
                 })
                 .collect(),
             output_names: output_names.clone(),

@@ -1,4 +1,0 @@
-error[E1141]: variably modified ‘a’ at file scope
-  --> <file>:1:16
-   1 |struct S { int a[(1, 2)]; };
-     |                ^

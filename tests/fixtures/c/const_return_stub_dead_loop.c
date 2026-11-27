@@ -45,7 +45,7 @@ static unsigned long stub_dep(unsigned long seed)
         return seed;
 }
 
-/* 以下三个局部各自踩中条件代回的一条**拒接**条件（§3.23 那版就是缺这些护栏才把 10 条
+/* 以下三个局部各自踩中条件代回的一条**拒接**条件（那版就是缺这些护栏才把 10 条
  * 跑语义的用例打回）：每个都在循环条件里读自己，循环**必须真执行**，执行次数编进返回值 */
 static unsigned long addr_taken_loop_count;
 static unsigned long mixed_value_loop_count;

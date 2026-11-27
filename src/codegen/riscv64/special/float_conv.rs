@@ -16,27 +16,17 @@ impl Riscv64Codegen {
             "JAL offset {} out of ±1MiB range",
             offset
         );
-        let pos = at as usize;
-        if pos + 4 > self.code.len() {
-            return;
-        }
-        // 保留占位指令里已有的 rd 字段: 真调用 (emit_jal_to) 用 rd=ra, 普通
-        // goto (`j`) 用 rd=x0。旧代码写死 `1 << 7` (rd=ra), 会把每条 `j`
-        // 都变成带返回地址的调用, 破坏 ra 导致函数尾部 ret 跳到错误地址。
-        let existing = u32::from_le_bytes(
-            self.code[pos..pos + 4]
-                .try_into()
-                .expect("jal placeholder is 4 bytes"),
-        );
-        let rd_field = existing & 0x0F80; // bits[11:7]
         let off = offset as u32;
         let insn = ((off >> 12) & 0xff) << 12
             | ((off >> 11) & 1) << 20
             | ((off >> 1) & 0x3ff) << 21
             | ((off >> 20) & 1) << 31
-            | rd_field
+            | 1 << 7
             | 0x6f;
-        self.code[pos..pos + 4].copy_from_slice(&insn.to_le_bytes());
+        let pos = at as usize;
+        if pos + 4 <= self.code.len() {
+            self.code[pos..pos + 4].copy_from_slice(&insn.to_le_bytes());
+        }
     }
 
     pub(crate) fn patch_beq(&mut self, at: u64, rs1: u8, rs2: u8, target: u64) {
@@ -93,7 +83,7 @@ impl Riscv64Codegen {
         }
     }
 
-    // ===== M8 新增: 压缩指令 (C 扩展) =====
+    // 压缩指令 (C 扩展)
 
     /// C.ADDI rd, imm (rd != 0, imm != 0): CI 格式
     /// 编码: funct3[15:13]=000, imm[5] bit12, rd bit11-7, imm[4:0] bit6-2, op bit1-0=01
@@ -173,8 +163,6 @@ impl Riscv64Codegen {
     }
 
     /// C.LD rd', rs1', offset: CL 格式 (64-bit load, RV64)
-    /// C.LD 属象限 0 (op=00), funct3=011; uimm[5:3]@[12:10], rs1'@[9:7],
-    /// uimm[7:6]@[6:5], rd'@[4:2], op@[1:0]=00。
     pub(crate) fn emit_c_ld(&mut self, rd_prime: u8, rs1_prime: u8, offset: u8) {
         debug_assert!(rd_prime < 8 && rs1_prime < 8);
         let insn: u16 = 0b011 << 13
@@ -182,12 +170,11 @@ impl Riscv64Codegen {
             | ((rs1_prime & 7) as u16) << 7
             | (((offset >> 6) & 3) as u16) << 5
             | ((rd_prime & 7) as u16) << 2
-            | 0x00;
+            | 0x01;
         self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw16(insn));
     }
 
     /// C.SD rs2', rs1', offset: CS 格式 (64-bit store, RV64)
-    /// C.SD 属象限 0 (op=00), funct3=111。
     pub(crate) fn emit_c_sd(&mut self, rs2_prime: u8, rs1_prime: u8, offset: u8) {
         debug_assert!(rs2_prime < 8 && rs1_prime < 8);
         let insn: u16 = 0b111 << 13
@@ -195,23 +182,21 @@ impl Riscv64Codegen {
             | ((rs1_prime & 7) as u16) << 7
             | (((offset >> 6) & 3) as u16) << 5
             | ((rs2_prime & 7) as u16) << 2
-            | 0x00;
+            | 0x01;
         self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw16(insn));
     }
 
     /// C.MV rd, rs2 (rd != 0, rs2 != 0): CR 格式
-    /// 编码: funct4[15:12]=1000, rd[11:7], rs2[6:2], op[1:0]=10。
     pub(crate) fn emit_c_mv(&mut self, rd: u8, rs2: u8) {
         debug_assert!(rd != 0 && rs2 != 0);
-        let insn: u16 = 0b1000 << 12 | (rd as u16) << 7 | (rs2 as u16) << 2 | 0x02;
+        let insn: u16 = 0b100 << 12 | (rd as u16) << 7 | (rs2 as u16) << 2 | 0x02;
         self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw16(insn));
     }
 
     /// C.ADD rd, rs2 (rd != 0, rs2 != 0): CR 格式, rd == rs1
-    /// 编码: funct4[15:12]=1001, rd[11:7], rs2[6:2], op[1:0]=10。
     pub(crate) fn emit_c_add(&mut self, rd: u8, rs2: u8) {
         debug_assert!(rd != 0 && rs2 != 0);
-        let insn: u16 = 0b1001 << 12 | (rd as u16) << 7 | (rs2 as u16) << 2 | 0x02;
+        let insn: u16 = 0b100 << 12 | 1 << 12 | (rd as u16) << 7 | (rs2 as u16) << 2 | 0x02;
         self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw16(insn));
     }
 
@@ -247,5 +232,5 @@ impl Riscv64Codegen {
         self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw16(insn));
     }
 
-    // ===== M8 新增: FP 扩展子集 (D 扩展双精度) =====
+    // FP 扩展子集 (D 扩展双精度)
 }

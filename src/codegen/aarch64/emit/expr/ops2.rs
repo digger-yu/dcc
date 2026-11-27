@@ -17,7 +17,7 @@ impl Aarch64Codegen {
         self.emit_insn(&Insn::raw(0x72a0_0000u32 | (hi << 5)));
     }
 
-    // M7 修复: 通用 x 寄存器装入任意立即数 (movz + 必要 movk)
+    // 通用 x 寄存器装入任意立即数 (movz + 必要 movk)
     // 编码: movz xN, #imm16, lsl #shift  => sf=1, opc=10, hw=shift/16
     //       movk xN, #imm16, lsl #shift  => sf=1, opc=11, hw=shift/16
     // 限制: 仅无符号 64-bit; 负数需补码 (调用方负责)
@@ -41,7 +41,7 @@ impl Aarch64Codegen {
         }
     }
 
-    // M7 修复: 计算 sp + off 到 x 寄存器的地址
+    // 计算 sp + off 到 x 寄存器的地址
     // 编码: add xN, sp, #imm12  (off >= 0)   => 0x910003e0 | (off<<10) | rd
     //       sub xN, sp, #imm12  (off < 0)    => 0x510003e0 | (-off<<10) | rd
     // 限制: 偏移 12-bit (0..4095); frame 大于此范围需分段
@@ -100,14 +100,12 @@ impl Aarch64Codegen {
         self.emit_insn(&Insn::raw(insn));
     }
 
-    // --- helpers for pointer/member/index codegen ---
+    // helpers for pointer/member/index codegen
 
-    /// MOV Xd, Xn — ORR Xd, Xn, XZR (64-bit)
+    /// MOV Xd, Xn — ORR Xd, XZR, Xn
     pub(crate) fn emit_mov_x_reg(&mut self, dst: u8, src: u8) {
-        // ORR Xd, Xn, XZR: sf=1 → 基址 0xAA000000。之前误用 0x2A000000
-        // (32 位 W 域) 会把经由本函数搬移的指针/栈地址高 32 位截断,
-        // 使结构体成员/聚合体地址落到无效低地址 → SIGSEGV。
-        let insn = 0xaa00_0000u32 | (0x1f << 16) | ((src as u32 & 0x1f) << 5) | (dst as u32 & 0x1f);
+        // ORR Xd, XZR, Xn
+        let insn = 0x2a00_0000u32 | (0x1f << 16) | ((src as u32 & 0x1f) << 5) | (dst as u32 & 0x1f);
         self.emit_insn(&Insn::raw(insn));
     }
 
@@ -231,7 +229,7 @@ impl Aarch64Codegen {
         self.labels.insert(label.to_string(), self.pos());
     }
 
-    // M25: 64 位 str/ldr 用于 va_list 寄存器保存区
+    // 64 位 str/ldr 用于 va_list 寄存器保存区
     // str Xt, [sp, #imm] imm 需 8 字节对齐, 范围 [0, 32760]
     // 编码 bits[31:22] = 11_111_0_01_0_L (opc=11, 111, V=0, 01, 0, L)
     // STR X (L=0) => 0xF900_0000, LDR X (L=1) => 0xF940_0000

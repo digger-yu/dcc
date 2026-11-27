@@ -1,9 +1,8 @@
 /* m3_9: Thread Local Storage (__thread, _Thread_local)
  * Note: stack canary (-fstack-protector) is not supported
  * by dcc, so only TLS is tested here.
- * .tdata + .tbss 混用形自 🟢 D795（local-exec 寻址）起已逐形量过 —— 那一句只覆盖**标量**初值：
- * 带初值的**聚合体**从前根本没进 .tdata，由 🔴→🟢 D821 收（夹具见 d821_tls_aggregate_init.c）。
- * 本夹具仍只放已初始化对象（历史形状，改动会牵动 m3_9 的期望值）。 */
+ * Known limitation: .tdata + .tbss mixing has relocation
+ * issues, so all TLS vars here are initialized (.tdata). */
 
 /* __thread TLS variable */
 static __thread int tls_var = 42;

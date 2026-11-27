@@ -5,11 +5,10 @@
 __asm__(".globl __dcc_non_x86_asm_marker\n");
 __asm__("__dcc_non_x86_asm_marker:\n");
 
-/* Inline asm with output/input constraints (statement position: GCC rejects
-   `result = __asm__(...)` as "expected expression before '__asm__'") */
+/* Inline asm expression with output/input constraints */
 int test_asm_expr(int x) {
     int result;
-    __asm__("nop" : "=r"(result) : "0"(x));
+    result = __asm__("nop" : "=r"(x) : "0"(x));
     return x + result;
 }
 

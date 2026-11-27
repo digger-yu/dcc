@@ -312,9 +312,7 @@ pub fn from_int(i: i128) -> [u8; 16] {
     out
 }
 
-// ===========================================================================
 // NaN / Inf 位模式
-// ===========================================================================
 
 /// binary128 的 ±Inf 位模式（0x7FFF_0000_0000_0000_0000_0000_0000_0000）。
 ///
@@ -343,9 +341,7 @@ pub const SNAN_BITS: [u8; 16] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0xFF, 0x7F,
 ];
 
-// ===========================================================================
 // 跨格式转换
-// ===========================================================================
 
 /// binary128 位模式 → f32（最近偶数舍入）。
 pub fn to_f32(b: &[u8; 16]) -> f32 {
@@ -415,7 +411,7 @@ pub fn to_f80(b: &[u8; 16]) -> crate::float80::Bits {
         }
         (mant, -16494) // 次正规：mant × 2^-16494
     } else {
-        ((1u128 << 112) | mant, (exp as i64) - 16383 - 112)
+        ((1u128 << 112) | mant, exp - 16383 - 112)
     };
     let w = round_to_float(sign, h, e, 63, 16383, 16383);
     let biased = ((w >> 63) & 0x7FFF) as u16;
@@ -475,6 +471,286 @@ pub fn from_f80(b: &crate::float80::Bits) -> [u8; 16] {
     out
 }
 
+// 常量折叠用的算术
+//
+// 与 `float80` 模块同构：解包成「无偏指数 + 定点尾数 + 符号」，全程整数域
+// RNE，结果与 libgcc 的 TFmode 软浮点（`__addtf3` 等）位级一致。dcc 的
+// 运行期代码仍委托 libgcc，这里只服务编译期常量折叠。
+
+/// 尾数域位宽（112）。
+const FRAC_BITS: u32 = 112;
+/// 尾数域掩码。
+const FRAC_MASK: u128 = (1u128 << FRAC_BITS) - 1;
+
+// 定点尾数约定（u128）：
+//   bit 115       : j-bit
+//   bit 115..=3   : 113 位有效数字（1.f）
+//   bit 2 / 1 / 0 : guard / round / sticky
+// 规格化输入的 j-bit 都对齐到 bit 115；非规格化输入在解包时左规。
+
+/// j-bit 在定点尾数中的位置。
+const SIG_J: i64 = 115;
+
+/// 解包后的 binary128 有限非零值。
+#[derive(Debug, Clone, Copy)]
+struct Unpacked128 {
+    exp: i64,
+    sig: u128,
+    neg: bool,
+}
+
+fn sign_of(v: u128) -> bool {
+    (v >> 127) != 0
+}
+
+fn pack_inf128(neg: bool) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    u128_to_bits(((neg as u128) << 127) | (0x7FFFu128 << FRAC_BITS), &mut out);
+    out
+}
+
+fn zero128(neg: bool) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    u128_to_bits((neg as u128) << 127, &mut out);
+    out
+}
+
+/// 解包：非规格化数在此左规为（更小的无偏指数 + j-bit 在 bit115）。
+/// 调用方需先排除零/Inf/NaN；本函数只处理有限非零值。
+fn unpack128(v: u128) -> Unpacked128 {
+    let e = (v >> FRAC_BITS) & 0x7FFF;
+    let m = v & FRAC_MASK;
+    if e == 0 {
+        let mut sig = m << 3;
+        let k = SIG_J - (127 - sig.leading_zeros() as i64);
+        sig <<= k;
+        // 值 = sig × 2^(exp-115) = m × 2^-16494 ⇒ exp = -16382 - k。
+        Unpacked128 {
+            exp: -16382 - k,
+            sig,
+            neg: sign_of(v),
+        }
+    } else {
+        Unpacked128 {
+            exp: e as i64 - 16383,
+            sig: ((1u128 << FRAC_BITS) | m) << 3,
+            neg: sign_of(v),
+        }
+    }
+}
+
+/// 定点尾数右移 `d` 位；所有被移出位折叠为 sticky（bit0）。
+fn shr_sticky128(sig: u128, d: u32) -> u128 {
+    if d == 0 {
+        return sig;
+    }
+    if d >= 116 {
+        return (sig != 0) as u128;
+    }
+    let removed = sig & ((1u128 << d) - 1);
+    (sig >> d) | ((removed != 0) as u128)
+}
+
+/// 在 113 位尾数边界做 RNE 舍入：返回 113 位尾数（j-bit 在 bit112）
+/// 及指数增量（舍入进位到 bit113 时为 1）。
+fn rne128(sig: u128) -> (u128, i64) {
+    let g = sig & (1 << 2) != 0;
+    let r = sig & (1 << 1) != 0;
+    let s = sig & 1 != 0;
+    let lsb = sig & (1 << 3) != 0;
+    let inc = (g && (r || s || lsb)) as u128;
+    let t = (sig >> 3) + inc;
+    if t & (1u128 << 113) != 0 {
+        // 舍入进位：新尾数 1.0，指数 +1。
+        (1u128 << FRAC_BITS, 1)
+    } else {
+        (t, 0)
+    }
+}
+
+/// 打包：无偏指数 exp + 113 位尾数 m（j-bit 在 bit112）。
+fn pack_finite128(exp: i64, m: u128, neg: bool) -> [u8; 16] {
+    let biased = exp + 16383;
+    if biased >= 0x7FFF {
+        return pack_inf128(neg);
+    }
+    if biased >= 1 {
+        let mut out = [0u8; 16];
+        let v = ((neg as u128) << 127) | ((biased as u128) << FRAC_BITS) | (m & FRAC_MASK);
+        u128_to_bits(v, &mut out);
+        return out;
+    }
+    // biased <= 0：输出非规格化。值 = m × 2^(exp-112)，编码 frac = 值 × 2^16494
+    // = m × 2^(biased-1)；在完整精度上右移后再次 RNE 舍入。
+    let sh = (1 - biased) as u32;
+    let ext = shr_sticky128(m << 3, sh);
+    let (dm, bump) = rne128(ext);
+    if bump != 0 || dm >= (1u128 << FRAC_BITS) {
+        // 舍入进位到 j-bit：恰为最小规格化数（指数域 1、尾数 0）。
+        let mut out = [0u8; 16];
+        u128_to_bits(((neg as u128) << 127) | (1u128 << FRAC_BITS), &mut out);
+        return out;
+    }
+    let mut out = [0u8; 16];
+    u128_to_bits(((neg as u128) << 127) | dm, &mut out);
+    out
+}
+
+/// binary128 加法（round-to-nearest-even，与 libgcc `__addtf3` 一致）。
+pub fn add(a: &[u8; 16], b: &[u8; 16]) -> [u8; 16] {
+    let va = bits_to_u128(a);
+    let vb = bits_to_u128(b);
+    let (ea, ma) = ((va >> FRAC_BITS) & 0x7FFF, va & FRAC_MASK);
+    let (eb, mb) = ((vb >> FRAC_BITS) & 0x7FFF, vb & FRAC_MASK);
+    let a_inf = ea == 0x7FFF && ma == 0;
+    let b_inf = eb == 0x7FFF && mb == 0;
+    let a_nan = ea == 0x7FFF && !a_inf;
+    let b_nan = eb == 0x7FFF && !b_inf;
+
+    if a_nan || b_nan {
+        return QNAN_BITS;
+    }
+    if a_inf && b_inf {
+        return if sign_of(va) == sign_of(vb) {
+            pack_inf128(sign_of(va))
+        } else {
+            QNAN_BITS
+        };
+    }
+    if a_inf {
+        return pack_inf128(sign_of(va));
+    }
+    if b_inf {
+        return pack_inf128(sign_of(vb));
+    }
+
+    let a_zero = (va & !(1u128 << 127)) == 0;
+    let b_zero = (vb & !(1u128 << 127)) == 0;
+    if a_zero && b_zero {
+        // (-0)+(-0) = -0；其余含 +0 的组合为 +0。
+        return zero128(sign_of(va) && sign_of(vb));
+    }
+    if a_zero {
+        return *b;
+    }
+    if b_zero {
+        return *a;
+    }
+
+    let x = unpack128(va);
+    let y = unpack128(vb);
+    // 按量级排序，big 为大操作数。
+    let (big, small) = if (x.exp, x.sig) >= (y.exp, y.sig) {
+        (x, y)
+    } else {
+        (y, x)
+    };
+    let aligned = shr_sticky128(small.sig, (big.exp - small.exp) as u32);
+
+    let (sig, mut exp) = if big.neg == small.neg {
+        let mut s = big.sig + aligned;
+        let mut e = big.exp;
+        if s >> 116 != 0 {
+            // 进位到 bit116：右移 1 并保留 sticky。
+            s = shr_sticky128(s, 1);
+            e += 1;
+        }
+        (s, e)
+    } else {
+        let d = big.sig - aligned;
+        if d == 0 {
+            // 精确抵消：RNE 下结果为 +0。
+            return zero128(false);
+        }
+        // 左规到 j-bit = bit115。
+        let k = SIG_J - (127 - d.leading_zeros() as i64);
+        let s = if k == 0 { d } else { d << k };
+        (s, big.exp - k)
+    };
+
+    let (m, bump) = rne128(sig);
+    exp += bump;
+    pack_finite128(exp, m, big.neg)
+}
+
+/// binary128 减法：a - b = a + (-b)。
+pub fn sub(a: &[u8; 16], b: &[u8; 16]) -> [u8; 16] {
+    let mut nb = *b;
+    nb[15] ^= 0x80;
+    add(a, &nb)
+}
+
+/// binary128 全序比较：`None` = 至少一侧是 NaN；`±0` 相等。
+///
+/// 有限值（含非规格化）按 `(指数域, 尾数域)` 字典序就是全序：非规格化数
+/// 的指数域为 0、值 = mantissa × 2^-16494，规格化数最小指数域 1、值 ≥
+/// 2^112 × 2^(1-16383-112) = 2^-16382 —— 两段首尾相接，字典序与数值序
+/// 一致；±Inf 的 (0x7FFF, 0) 自然排在有限值之上。负数整体反转。
+pub fn cmp(a: &[u8; 16], b: &[u8; 16]) -> Option<std::cmp::Ordering> {
+    let va = bits_to_u128(a);
+    let vb = bits_to_u128(b);
+    let (ea, ma) = ((va >> FRAC_BITS) & 0x7FFF, va & FRAC_MASK);
+    let (eb, mb) = ((vb >> FRAC_BITS) & 0x7FFF, vb & FRAC_MASK);
+    let is_nan = |e: u128, m: u128| e == 0x7FFF && m != 0;
+    if is_nan(ea, ma) || is_nan(eb, mb) {
+        return None;
+    }
+    if ea == 0 && ma == 0 && eb == 0 && mb == 0 {
+        return Some(std::cmp::Ordering::Equal);
+    }
+    let abs = (ea, ma).cmp(&(eb, mb));
+    Some(match (sign_of(va), sign_of(vb)) {
+        (false, false) => abs,
+        (true, true) => abs.reverse(),
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+    })
+}
+
+/// C23 roundeven（roundToIntegralTiesToEven）的 binary128 实现：半值到偶，
+/// NaN/Inf 原样、结果的零保留符号（roundeven(-0.4) = -0）。
+pub fn roundeven(b: &[u8; 16]) -> [u8; 16] {
+    let v = bits_to_u128(b);
+    let e = ((v >> FRAC_BITS) & 0x7FFF) as i64;
+    let m = v & FRAC_MASK;
+    let neg = sign_of(v);
+    // ±0、Inf、NaN 原样返回。
+    if e == 0x7FFF || (e == 0 && m == 0) {
+        return *b;
+    }
+    // 非规格化（|值| < 2^-16382）：舍入到 ±0。
+    if e == 0 {
+        return zero128(neg);
+    }
+    let exp = e - 16383; // j-bit 的指数：值 = (1.m) × 2^exp
+    if exp >= FRAC_BITS as i64 {
+        // 尾数 LSB 权重 ≥ 1：已是整数。
+        return *b;
+    }
+    if exp < 0 {
+        // |值| < 1：只有 exp == -1（值 ∈ [0.5,1)）可能进位到 1；
+        // 恰为 0.5（m == 0）是 tie，按偶数舍入到 0。
+        return if exp == -1 && m != 0 {
+            from_int(if neg { -1 } else { 1 })
+        } else {
+            zero128(neg)
+        };
+    }
+    // 0 <= exp < 112：把 113 位尾数右移取整数部分，余数按 RNE 处理。
+    // 整数部分 ≤ 2^112，i128 精确承载。
+    let sig = (1u128 << FRAC_BITS) | m;
+    let s = (FRAC_BITS as i64 - exp) as u32;
+    let q = sig >> s;
+    let rem = sig & ((1u128 << s) - 1);
+    let half = 1u128 << (s - 1);
+    let q = if rem > half || (rem == half && (q & 1) == 1) {
+        q + 1
+    } else {
+        q
+    };
+    from_int(if neg { -(q as i128) } else { q as i128 })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,6 +761,15 @@ mod tests {
             s.push_str(&format!("{:02x}", x));
         }
         s
+    }
+
+    /// 大端十六进制位型（与 gcc dump 输出同序）→ 小端内存镜像。
+    fn enc(hex: &str) -> [u8; 16] {
+        assert_eq!(hex.len(), 32, "位型必须是 32 个十六进制字符: {hex}");
+        let v = u128::from_str_radix(hex, 16).unwrap();
+        let mut out = [0u8; 16];
+        u128_to_bits(v, &mut out);
+        out
     }
 
     // gcc: 0x1.000000000000ffffffffffffffffp112q 的十进制是 2^113 - 2^48。
@@ -522,5 +807,116 @@ mod tests {
         assert_eq!(to_f64(&b), 8.0);
         let b = from_decimal("3.5").unwrap();
         assert_eq!(to_f64(&b), 3.5);
+    }
+
+    /// 加法/减法对拍 gcc：参照位型全部取自 gcc -O0 的 `__float128` 内存镜像
+    /// （大端序打印）。覆盖进位、tie-even、非规格化、上溢与零符号。
+    #[test]
+    fn add_sub_match_gcc() {
+        let cases: &[(&str, &str, &str)] = &[
+            // 2^64 附近 ulp = 2^-48，0.5 可精确落在尾数上。
+            ("0x1p64", "0x1p-1", "403f0000000000000000800000000000"),
+            ("0x1p63", "0x1p-1", "403e0000000000000001000000000000"),
+            ("0x1p63", "-0x1p-1", "403dfffffffffffffffe000000000000"),
+            ("0x1p64", "-0x1p-1", "403effffffffffffffff000000000000"),
+            // 1 + 2^-112 恰好占尾数 LSB；1 + 2^-113 是 tie → 舍到偶数 1。
+            ("0x1p0", "0x1p-112", "3fff0000000000000000000000000001"),
+            ("0x1p0", "0x1p-113", "3fff0000000000000000000000000000"),
+            // 3 - 2^-112：恰半个 ulp，3.0 尾数为偶 → 舍回 3.0；
+            // 3 - 2^-111 恰为相邻可表示值。
+            ("0x1.8p1", "-0x1p-112", "40008000000000000000000000000000"),
+            ("0x1.8p1", "-0x1p-111", "40007fffffffffffffffffffffffffff"),
+            // 上溢：2^16383 + 2^16383 = Inf。
+            ("0x1p16383", "0x1p16383", "7fff0000000000000000000000000000"),
+            // 非规格化最小数 + 自己 = 次小非规格化。
+            ("0x1p-16494", "0x1p-16494", "00000000000000000000000000000002"),
+        ];
+        for (a, b, hex) in cases {
+            let x = from_hex(a).unwrap();
+            let y = from_hex(b).unwrap();
+            assert_eq!(hex_of(&add(&x, &y)), hex_of(&enc(hex)), "{a} + {b}");
+        }
+        // 精确抵消 → +0；零的符号规则同 IEEE。
+        let one = from_hex("0x1p0").unwrap();
+        let tiny = from_hex("0x1p-16494").unwrap();
+        assert_eq!(sub(&one, &one), [0u8; 16]);
+        assert_eq!(sub(&tiny, &tiny), [0u8; 16]);
+        assert_eq!(
+            add(
+                &enc("80000000000000000000000000000000"),
+                &enc("80000000000000000000000000000000")
+            ),
+            enc("80000000000000000000000000000000")
+        );
+        assert_eq!(add(&enc("80000000000000000000000000000000"), &[0u8; 16]), [0u8; 16]);
+        // Inf - Inf = qNaN；Inf + 有限 = Inf；NaN 传播为 qNaN。
+        assert_eq!(sub(&INF_BITS, &INF_BITS), QNAN_BITS);
+        assert_eq!(add(&INF_BITS, &one), INF_BITS);
+        assert_eq!(add(&QNAN_BITS, &one), QNAN_BITS);
+    }
+
+    /// roundeven 对拍 gcc：半值到偶、符号保留、大整数不溢出。
+    #[test]
+    fn roundeven_matches_gcc() {
+        let cases: &[(&str, &str)] = &[
+            // gcc: roundeven(0.5) = +0, roundeven(-0.5) = -0。
+            ("0x1p-1", "00000000000000000000000000000000"),
+            ("-0x1p-1", "80000000000000000000000000000000"),
+            // 半值到偶：1.5→2, 2.5→2, 3.5→4, -1.5→-2。
+            ("0x1.8p0", "40000000000000000000000000000000"),
+            ("0x1.4p1", "40000000000000000000000000000000"),
+            ("0x1.cp1", "40010000000000000000000000000000"),
+            ("-0x1.8p0", "c0000000000000000000000000000000"),
+            // 0x1.C00000000000039A5653p1 ≈ 3.5+tiny → 4。
+            ("0x1.c00000000000039a5653p1", "40010000000000000000000000000000"),
+        ];
+        for (a, hex) in cases {
+            let x = from_hex(a).unwrap();
+            assert_eq!(hex_of(&roundeven(&x)), hex_of(&enc(hex)), "roundeven({a})");
+        }
+        // 2^64±0.5、2^63±0.5 全部舍回偶数的 2 的幂；2^64+0.5 恰为 tie。
+        let half = from_hex("0x1p-1").unwrap();
+        let p64 = from_hex("0x1p64").unwrap();
+        let p63 = from_hex("0x1p63").unwrap();
+        assert_eq!(roundeven(&add(&p64, &half)), p64);
+        assert_eq!(roundeven(&add(&p63, &half)), p63);
+        assert_eq!(roundeven(&sub(&p63, &half)), p63);
+        assert_eq!(roundeven(&sub(&p64, &half)), p64);
+        // 2^64 + 0.501 → 2^64 + 1（f64 中转会丢到 0.5 附近，必须靠 128 位精度）。
+        let e = add(&p64, &from_decimal("0.501").unwrap());
+        assert_eq!(roundeven(&e), add(&p64, &from_hex("0x1p0").unwrap()));
+        // 已是整数 / 小数值原样或归零。
+        assert_eq!(roundeven(&p64), p64);
+        assert_eq!(roundeven(&from_hex("0x1p-16494").unwrap()), [0u8; 16]);
+        assert_eq!(
+            roundeven(&from_hex("-0x1p-2").unwrap()),
+            enc("80000000000000000000000000000000")
+        );
+        assert_eq!(roundeven(&INF_BITS), INF_BITS);
+        assert_eq!(roundeven(&QNAN_BITS), QNAN_BITS);
+    }
+
+    #[test]
+    fn cmp_matches_ieee() {
+        // a = 2^64+0.5（ulp = 2^-48，0.5 精确），b = 2^64。
+        let b = from_hex("0x1p64").unwrap();
+        let a = add(&b, &from_hex("0x1p-1").unwrap());
+        assert_eq!(cmp(&a, &b), Some(std::cmp::Ordering::Greater));
+        assert_eq!(cmp(&b, &a), Some(std::cmp::Ordering::Less));
+        // 2^64+0.501 与 2^64+0.5 仅差 0.001，仍是 128 位域可分辨。
+        let c = add(&b, &from_decimal("0.501").unwrap());
+        assert_eq!(cmp(&c, &a), Some(std::cmp::Ordering::Greater));
+        // ±0 相等；负数反转。
+        assert_eq!(
+            cmp(&enc("80000000000000000000000000000000"), &[0u8; 16]),
+            Some(std::cmp::Ordering::Equal)
+        );
+        assert_eq!(
+            cmp(&from_hex("-0x1p0").unwrap(), &from_hex("0x1p1").unwrap()),
+            Some(std::cmp::Ordering::Less)
+        );
+        // Inf 排有限值之上；NaN 无全序。
+        assert_eq!(cmp(&INF_BITS, &a), Some(std::cmp::Ordering::Greater));
+        assert_eq!(cmp(&a, &QNAN_BITS), None);
     }
 }

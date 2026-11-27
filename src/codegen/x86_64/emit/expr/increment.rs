@@ -28,7 +28,14 @@ impl super::super::super::Codegen {
         }
         let step: i64 = if inner_ty.is_ptr() {
             if let Type::Ptr(ref inner) = inner_ty {
-                inner.size() as i64
+                // GCC/Clang 把 `sizeof(void)` 定为 1，`void *` 自增按字节前进；
+                // 而 `Type::Void.size()` 是 0（其余通路靠它表示「宽度未知」）。
+                // 这里必须夹到 1，否则 `void *p; p++` 发 `add $0`，指针原地不动。
+                // 实测后果：mm/maccess.c 的 `strncpy_from_kernel_nofault` 循环里
+                // `src++` 变成 `src += 0`，dst 一路冲过缓冲区踩穿内核栈（#121 启动
+                // 20s 在 dump_mapping 的 fname[64] 上 Oops 0002）。
+                // 与 x86_16 的 `incdec_step`（`...unwrap_or(1).max(1)`）同一口径。
+                (inner.size() as i64).max(1)
             } else {
                 1
             }
@@ -66,7 +73,7 @@ impl super::super::super::Codegen {
                               // 2. 加载当前值到 rax
                 self.emit_global_addr(0, &name.name); // rax = &c
                 self.emit_seg(seg);
-                // P11: 收敛到 typed mov_ext_mem / mov_rm_mem / mov_rm_reg.
+                // 收敛到 typed mov_ext_mem / mov_rm_mem / mov_rm_reg.
                 // 字节序列固定 (rax/rsp/rdx/rcx 都是低 8 号寄存器, 无 REX.B/R),
                 // 与手写 raw_with_gas 逐字节一致.
                 match inner_ty.size() {
@@ -233,14 +240,14 @@ impl super::super::super::Codegen {
                 // 下面那个「通用」臂自己拿 `var_offset` + 手写宽度的 load/store，所以绑了
                 // 寄存器的变量在这里会只改内存：实测 `for (register long i asm("rbx") = 0;
                 // i < n; i++)` 无限循环（-O0/-O1）—— 循环条件读 %rbx 而 `i++` 写 -96(%r13)，
-                // 同一个变量两个家（违反设计 §3 的 H4）。走 `mov_from_stack`/`mov_to_stack`
-                //   是为了不再长出第三条读家的路，也顺带复用同一个宽度口径（§7.16）。
+                // 同一个变量两个家。走 `mov_from_stack`/`mov_to_stack`
+                //   是为了不再长出第三条读家的路，也顺带复用同一个宽度口径。
                 //
                 // 8 字节标量/指针的「读-改-写」直接落在家里：旧形状是
                 // `mov dst,home; push dst; add dst,step; mov home,dst; pop dst` 五条，
                 // 而 push/pop 唯一的作用是保住 dst 里的旧值 —— dst 从读出来到写回
                 // 中间根本没被改过，在家上做一次 add 就够了（两条）。这是 `*pc++`
-                // 的取指路径，每条 VM 指令都走一遍。
+                // 取指路径，每条 VM 指令都走一遍。
                 //
                 // 只认 8 字节：4 字节及以下的值在家里的规范形态要求写回时按声明宽度
                 // 截断（`mov_to_stack` 的那一步），直接 add 会让家里的高位溢出。
@@ -274,7 +281,7 @@ impl super::super::super::Codegen {
             } else {
                 // 栈槽（或 spill 槽）：坐标走单一读入口 `stack_home_off`，而不是 `var_offset`。
                 // 两者对「没有家的名字」完全同值（`home_for` 回退就是 `var_offset`），所以
-                // 本行不是行为变更；区别只在于 `Spill` 家现在能被正确翻译（Phase 5.1.c）。
+                // 本行不是行为变更；区别只在于 `Spill` 家现在能被正确翻译。
                 let off = self.stack_home_off(&name.name);
                 let ty_sz = inner_ty.size().max(1);
                 // 读数必须走单一读入口 `mov_from_stack`（按**声明类型**取宽度与符号性）。
@@ -284,7 +291,7 @@ impl super::super::super::Codegen {
                 // 内核 `int block = -1; while (fixed_range_blocks[++block].ranges)`
                 // 用该值算表元素地址，`0xffffffff87c479c8 + 0x800000000` 回绕成
                 // 0x787c479cc，boot 在 `set_fixed_ranges+0x20c` 取 `movslq (%rax)` 时 #PF
-                // （§5.31）。这是 §5.30 之后的下一个停点。
+                // 。这是 之后的下一个停点。
                 self.mov_from_stack(dst, &name.name);
                 if !is_pre {
                     self.push(dst);
@@ -293,7 +300,8 @@ impl super::super::super::Codegen {
                 // 按类型大小写回栈
                 match ty_sz {
                     1 => {
-                        let rex = 0x49u8 | if dst >= 8 { 0x04 } else { 0 };
+                        // REX.W 对 8 位 mov 不存在（宽度由 0x88 决定），只需 REX.B。
+                        let rex = 0x41u8 | if dst >= 8 { 0x04 } else { 0 };
                         use crate::codegen::x86_64::emit::gas::{
                             mem_disp as gas_mem_disp, REG8 as GAS_REG8,
                         };
@@ -313,7 +321,8 @@ impl super::super::super::Codegen {
                         self.emit_insn(&Insn::raw_with_gas(&bytes, &gas));
                     },
                     2 => {
-                        let rex = 0x49u8 | if dst >= 8 { 0x04 } else { 0 };
+                        // 同理：0x66 已给出 16 位宽度，REX.W 多余（`66 49 89` → `66 41 89`）。
+                        let rex = 0x41u8 | if dst >= 8 { 0x04 } else { 0 };
                         use crate::codegen::x86_64::emit::gas::{
                             mem_disp as gas_mem_disp, REG16 as GAS_REG16,
                         };
@@ -339,7 +348,7 @@ impl super::super::super::Codegen {
                         };
                         let mut bytes = vec![rex, 0x89];
                         // 注意: 这里 REX.W=1 + 0x89 是 mov r/m64, r64 (存 8 字节),
-                        // 即使是 int n++ 也用 8-byte store (与原字节一致, G10 硬约束).
+                        // 即使是 int n++ 也用 8-byte store (与原字节一致).
                         let gas = format!(
                             "mov {}, {}",
                             GAS_REG64[(dst & 15) as usize],
@@ -676,7 +685,7 @@ impl super::super::super::Codegen {
             self.emit_sso_byteswap(0, container_size);
         }
         if bit_off > 0 {
-            // shr rax, imm8 (P11: Shift typed 总是 Some). 基线 raw_bytes 用
+            // shr rax, imm8 (Shift typed 总是 Some). 基线 raw_bytes 用
             // 0x48 C1 E8 ib (/5 = SHR); 位域提取先逻辑右移再按 bw 掩码.
             let insn = Insn::new(
                 X86_64Opcode::Shift {
@@ -707,7 +716,7 @@ impl super::super::super::Codegen {
                 }
             } else if mask <= 0xFFFFFFFF {
                 // 掩码 fits 32 位零扩展：mov ecx, mask; and rax, rcx
-                // P11: MovRm B64+Imm 会自动选择 48 B9 + imm32 零扩展短形式 (7 bytes).
+                // MovRm B64+Imm 会自动选择 48 B9 + imm32 零扩展短形式 (7 bytes).
                 self.emit_insn(&Insn::new(
                     crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
                         rip_relative: false,
@@ -720,7 +729,7 @@ impl super::super::super::Codegen {
                     },
                     &[],
                 ));
-                // P11: 收敛到 AluRm{And, B64, rax, rcx}.
+                // 收敛到 AluRm{And, B64, rax, rcx}.
                 let insn = Insn::new(
                     X86_64Opcode::AluRm {
                         op: AluOp::And,
@@ -752,7 +761,7 @@ impl super::super::super::Codegen {
                     },
                     &[],
                 ));
-                // P11: 收敛到 AluRm{And, B64, rax, rcx}.
+                // 收敛到 AluRm{And, B64, rax, rcx}.
                 let insn = Insn::new(
                     X86_64Opcode::AluRm {
                         op: AluOp::And,
@@ -794,7 +803,7 @@ impl super::super::super::Codegen {
                     self.emit_insn(&Insn::alu_acc_imm32_b64_acc(0x25, mask as i32));
                 }
             } else if mask <= 0xFFFFFFFF {
-                // P11: MovRm B64+Imm 会自动选择 48 B9 + imm32 零扩展短形式.
+                // MovRm B64+Imm 会自动选择 48 B9 + imm32 零扩展短形式.
                 self.emit_insn(&Insn::new(
                     crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
                         rip_relative: false,
@@ -807,7 +816,7 @@ impl super::super::super::Codegen {
                     },
                     &[],
                 ));
-                // P11: 收敛到 AluRm{And, B64, rax, rcx}.
+                // 收敛到 AluRm{And, B64, rax, rcx}.
                 let insn = Insn::new(
                     X86_64Opcode::AluRm {
                         op: AluOp::And,
@@ -838,7 +847,7 @@ impl super::super::super::Codegen {
                     },
                     &[],
                 ));
-                // P11: 收敛到 AluRm{And, B64, rax, rcx}.
+                // 收敛到 AluRm{And, B64, rax, rcx}.
                 let insn = Insn::new(
                     X86_64Opcode::AluRm {
                         op: AluOp::And,
@@ -953,7 +962,7 @@ impl super::super::super::Codegen {
                 },
                 &[],
             ));
-            // P11: AluRm{And, B64, rcx, r8} (typed 总是 Some).
+            // AluRm{And, B64, rcx, r8} (typed 总是 Some).
             let insn = Insn::new(
                 X86_64Opcode::AluRm {
                     op: AluOp::And,
@@ -968,7 +977,7 @@ impl super::super::super::Codegen {
         // Load new value into rdx, shift, OR
         self.emit_insn(&Insn::mov_rm_mem(true, Width::B64, 2, 13, new_slot)); // rdx = new val
         if bit_off > 0 {
-            // shl rdx, imm8 (P11: Shift typed 总是 Some).
+            // shl rdx, imm8 (Shift typed 总是 Some).
             let insn = Insn::new(
                 X86_64Opcode::Shift {
                     op: crate::codegen::x86_64::opcode::ShiftOp::Shl,
@@ -980,7 +989,7 @@ impl super::super::super::Codegen {
             );
             self.emit_insn(&insn);
         }
-        // P11: 收敛到 AluRm{Or, B64, rcx, rdx}.
+        // 收敛到 AluRm{Or, B64, rcx, rdx}.
         let insn = Insn::new(
             X86_64Opcode::AluRm {
                 op: AluOp::Or,

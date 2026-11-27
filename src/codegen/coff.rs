@@ -12,7 +12,7 @@
 
 use crate::codegen::shared::elf::{ElfRela, ElfSection, ElfSym, ExtraRelaSection};
 
-// ===== COFF constants =====
+// COFF constants
 
 /// Machine types
 pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
@@ -120,7 +120,7 @@ pub fn build_coff_rel_x86_64(
     data_relocations: &[ElfRela],
     extra_rela_sections: &[ExtraRelaSection],
 ) -> Vec<u8> {
-    // --- Collect sections to emit ---
+    // Collect sections to emit
     // We always emit .text; conditionally emit .rdata (.rodata), .data, .bss,
     // .rdata$T (.tdata), .bss$T (.tbss), plus any extra sections.
     struct CoffSec {
@@ -263,7 +263,7 @@ pub fn build_coff_rel_x86_64(
     // .init_array/.fini_array which map to COFF .xdata/.pdata.
     let _ = extra_rela_sections;
 
-    // --- Build symbol table ---
+    // Build symbol table
     // COFF symbols: each has an 18-byte entry.
     // We need to map ELF symbol section indices to COFF section numbers
     // (1-based, matching the order in `secs`).
@@ -315,7 +315,7 @@ pub fn build_coff_rel_x86_64(
         });
     }
 
-    // --- Compute layout ---
+    // Compute layout
     let num_sections = secs.len();
     let header_size = COFF_FILE_HEADER_SIZE;
     let section_headers_size = num_sections * COFF_SECTION_HEADER_SIZE;
@@ -374,7 +374,7 @@ pub fn build_coff_rel_x86_64(
 
     let strtab_total_len = 4 + strtab_content.len();
 
-    // --- Emit ---
+    // Emit
     let total_size = cursor + num_symbols * COFF_SYMBOL_SIZE + strtab_total_len;
     let mut out = Vec::with_capacity(total_size);
 

@@ -18,31 +18,7 @@ impl Aarch64Codegen {
                     .get(&v.name.name)
                     .copied()
                     .unwrap_or_else(|| self.alloc_local(&v.name.name, local_stack_size(&v.ty)));
-                // 小聚合 (1..=16B, 非 HFA 结构) 由 callee 通过 x0(,x1) 寄存器返回;
-                // store_result 仅落 w0 (4B) 会丢失其余字节, 故按 AAPCS64 显式存
-                // x0 (size>8 再存 x1) 到本地槽, 与 Return 侧载入对称。
-                let agg_cap = match &v.ty {
-                    crate::ast::Type::Struct(..) | crate::ast::Type::Union(..) => {
-                        let s = v.ty.size();
-                        if s >= 1 && s <= 16 {
-                            Some(s)
-                        } else {
-                            None
-                        }
-                    },
-                    _ => None,
-                };
-                if let Some(size) = agg_cap {
-                    if let Some(expr) = ir.expressions.first() {
-                        self.gen_expr(expr);
-                    } else if let Some(init) = &v.init {
-                        self.gen_expr_from_ast(init);
-                    }
-                    self.emit_str_x(0, 31, off as u32, 8);
-                    if size > 8 {
-                        self.emit_str_x(1, 31, (off + 8) as u32, 8);
-                    }
-                } else if let Some(expr) = ir.expressions.first() {
+                if let Some(expr) = ir.expressions.first() {
                     self.gen_expr(expr);
                     self.store_result(off, &v.ty);
                 } else if let Some(init) = &v.init {
@@ -90,42 +66,6 @@ impl Aarch64Codegen {
                         self.gen_hfa_expr(expr, hfa);
                     } else if let Some(e) = val.as_ref() {
                         self.gen_hfa_expr_from_ast(e, hfa);
-                    }
-                } else if let Some(size) = aggregate_size(&ret_ty) {
-                    // 小聚合 (1..=16B, 非 HFA): AAPCS64 用 x0(,x1) 返回整个结构体
-                    // 字节 (≤8B → x0, 9..=16B → x0+x1)。快速路径 `return p;`
-                    // (p 为局部) 直接从 p 槽载入。
-                    let src = match ir.expressions.first().map(|e| &e.kind) {
-                        Some(crate::ir::ExprKind::Local(n)) => self.locals.get(n).copied(),
-                        _ => None,
-                    };
-                    let slot = match src {
-                        Some(off) => off,
-                        None => {
-                            let tmp = self.alloc_local("<ret_tmp>", 16);
-                            if let Some(expr) = ir.expressions.first() {
-                                self.gen_expr(expr);
-                            } else if let Some(e) = val.as_ref() {
-                                self.gen_expr_from_ast(e);
-                            }
-                            self.store_result(tmp, &crate::ast::Type::Int);
-                            tmp
-                        },
-                    };
-                    if size <= 8 {
-                        // ≤8B: 整块打包入 x0。字段可能以 32 位 str w 落盘
-                        // (upper word 为未初始化栈), 故按字精确重建:
-                        // 低字零扩展载入 + 高字 (若 size>4) 左移 32 位相或。
-                        self.emit_ldr_x(0, 31, slot as u32, 4);
-                        if size > 4 {
-                            self.emit_ldr_x(14, 31, (slot + 4) as u32, 4);
-                            self.emit_lsl_x(14, 14, 32);
-                            self.emit_orr_x_reg(0, 0, 14);
-                        }
-                    } else {
-                        // 9..=16B: x0 承载低 8B, x1 承载高 8B。
-                        self.emit_ldr_x(0, 31, slot as u32, 8);
-                        self.emit_ldr_x(1, 31, (slot + 8) as u32, 8);
                     }
                 } else if is_float_ty(&ret_ty) {
                     if let Some(expr) = ir.expressions.first() {

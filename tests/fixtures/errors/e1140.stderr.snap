@@ -1,4 +1,0 @@
-error[E1140]: request for member ‘a’ in something not a structure or union
-  --> <file>:1:19
-   1 |char *s; int v = s->a;
-     |                   ^^

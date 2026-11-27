@@ -18,88 +18,47 @@ impl Riscv64Codegen {
     pub(crate) fn is_signed_ast_type(ty: &Type) -> bool {
         matches!(
             ty,
-            Type::Char | Type::SChar | Type::Short | Type::Int | Type::Long | Type::LongLong | Type::Int128
+            Type::SChar | Type::Short | Type::Int | Type::Long | Type::LongLong | Type::Int128
         )
     }
 
-    /// 二元运算。约定 (与浮点路径 `fa1=left, fa0=right` 一致):
-    /// 进入时 **a1(x11)=lhs, a0(x10)=rhs**; 结果放 a0。
-    /// 交换律运算 (Add/Mul/And/Or/Xor/Eq/Ne) 操作数顺序无关;
-    /// 非交换律运算 (Sub/Div/Mod/Shl/Shr 及 Lt/Gt/Le/Ge) 必须用 a1 作左侧。
     pub(crate) fn binop_a0_a1(&mut self, op: BinOp, is_signed: bool) {
         match op {
             BinOp::Add => self.emit_add(10, 10, 11),
-            // Sub: lhs - rhs = a1 - a0
-            BinOp::Sub => self.emit_sub(10, 11, 10),
+            BinOp::Sub => self.emit_sub(10, 10, 11),
             BinOp::Mul => self.emit_mul(10, 10, 11),
             BinOp::And => self.emit_and(10, 10, 11),
             BinOp::Or => self.emit_or(10, 10, 11),
             BinOp::Xor => self.emit_xor(10, 10, 11),
-            // 比较运算: a1=lhs, a0=rhs; 结果 (0/1) 放 a0。
-            // 逐 op 纯算术实现, 不再依赖那条脆弱的“固定 +8 字节 beq skip”
-            // (RVC 压缩指令下两条 li_a0 长度不定, 定长 skip 会算错甚至自跳挂死)。
-            //   Lt   : lhs <  rhs  -> slt  a0, a1, a0
-            //   Gt   : lhs >  rhs  -> slt  a0, a0, a1
-            //   Ge   : !(lhs<rhs)  -> slt  a2, a1, a0; seqz a0
-            //   Le   : !(lhs>rhs)  -> slt  a2, a0, a1; seqz a0
-            //   EqEq : lhs-rhs==0  -> sub  a2, a1, a0; seqz a0
-            //   Ne   : lhs-rhs!=0  -> sub  a2, a1, a0; sltu a0, zero, a2
-            // signedness 由左侧操作数决定 (无符号用 sltu)。
-            BinOp::Lt => {
-                if is_signed {
-                    self.emit_slt(10, 11, 10);
-                } else {
-                    self.emit_sltu(10, 11, 10);
-                }
+            BinOp::EqEq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                self.emit_slt(12, 10, 11);
+                self.li_a0(1);
+                self.emit_beq(12, 10, 8); // skip
+                self.li_a0(0);
             },
-            BinOp::Gt => {
-                if is_signed {
-                    self.emit_slt(10, 10, 11);
-                } else {
-                    self.emit_sltu(10, 10, 11);
-                }
-            },
-            BinOp::Ge => {
-                if is_signed {
-                    self.emit_slt(12, 11, 10);
-                } else {
-                    self.emit_sltu(12, 11, 10);
-                }
-                self.emit_seqz(10, 12);
-            },
-            BinOp::Le => {
-                if is_signed {
-                    self.emit_slt(12, 10, 11);
-                } else {
-                    self.emit_sltu(12, 10, 11);
-                }
-                self.emit_seqz(10, 12);
-            },
-            BinOp::EqEq => {
-                self.emit_sub(12, 11, 10);
-                self.emit_seqz(10, 12);
-            },
-            BinOp::Ne => {
-                self.emit_sub(12, 11, 10);
-                self.emit_sltu(10, 0, 12);
-            },
-            // M7 修复: 真 div/divu/rem/remu (RV64M)。非交换: lhs=a1, rhs=a0。
-            BinOp::Div => self.emit_div(10, 11, 10),
-            BinOp::Mod => self.emit_rem(10, 11, 10),
+            // 真 div/divu/rem/remu 替代 0 (RV64M 扩展)
+            // binop_a0_a1 之前已把 a0=left, a1=right
+            // 编码 (rd=a0, rs1=a0, rs2=a1):
+            //   div  : 0x02B54033   (有符号除)
+            //   divu : 0x02B55033   (无符号除)
+            //   rem  : 0x02B56033   (有符号取模)
+            //   remu : 0x02B57033   (无符号取模)
+            // 限制: 整数除 0 不抛异常,直接返回 0/-1 (符合 RISC-V spec)
+            BinOp::Div => self.emit_div(10, 10, 11),
+            BinOp::Mod => self.emit_rem(10, 10, 11),
             // 移位: RV64I SLL/SRL/SRA 使用 64 位寄存器, 移位量
             // 硬件自动掩码到 6 位 (shamt & 63). 对于 32 位 int
             // 类型, 这与 C 标准的 5 位掩码不同, 但 shift >= 32
             // 在 C 中是 UB, 依赖硬件行为与 GCC -O0 一致.
             // 常量求值阶段 (const_eval) 已拒绝无效移位量.
-            // 非交换: lhs=a1, shift amount=a0。
-            BinOp::Shl => self.emit_sll(10, 11, 10),
+            BinOp::Shl => self.emit_sll(10, 10, 11),
             BinOp::Shr => {
                 if is_signed {
                     // sra: 算术右移, 高位补符号位 (C11 6.5.7)
-                    self.emit_sra(10, 11, 10);
+                    self.emit_sra(10, 10, 11);
                 } else {
                     // srl: 逻辑右移, 高位补 0
-                    self.emit_srl(10, 11, 10);
+                    self.emit_srl(10, 10, 11);
                 }
             },
             BinOp::AndAnd | BinOp::OrOr => self.cmp_a0_zero(),

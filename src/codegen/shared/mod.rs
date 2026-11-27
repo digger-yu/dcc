@@ -14,14 +14,14 @@ pub mod elf; // ELF object file generation
 pub mod expression_executor; // Expression evaluation engine
 pub mod expressions; // Expression lowering utilities
 pub mod features; // FeatureSet capability declarations
-/// 「这个后端的家能力面」与各 target 的寄存器名表（Phase 6.4）。
+/// 「这个后端的家能力面」与各 target 的寄存器名表。
 pub mod homes;
 pub mod mini_asm; // Non-x86 inline assembly parser
 pub mod pipeline; // Instruction pipeline management
 pub mod registry; // Backend registration/discovery
 pub mod types; // Type definitions for codegen
 
-// ===== KEY BACKEND TYPE EXPORTS =====
+// KEY BACKEND TYPE EXPORTS
 // Re-export key AST types for cross-backend access
 pub use crate::ast::{BinOp, Block, Decl, Expr, FuncDecl, Program, Stmt, Type, UnOp};
 pub use crate::ir::{Function, Global, Module, TypedExpr, TypedStmt, ValueType};

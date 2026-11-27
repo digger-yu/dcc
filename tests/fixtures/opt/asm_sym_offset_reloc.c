@@ -1,6 +1,6 @@
 /* 内联 asm 里 `sym±N` 形状的夹具（内核 cpufeature/ALTERNATIVE 那一类写法）。
  *
- * 背景（`report/linux71-dcc-fulltree-build-2026-10-28.md` §3.17）：全树链接曾报
+ * 背景：全树链接曾报
  * 417 处 `undefined reference to 'boot_cpu_data+114'`，站点在 `.altinstr_aux+0x2` 与
  * `.init.text`。起因是内联 asm 的内存操作数文本 / `.pushsection` 里的数据表达式
  * 会把 **整串** `cpu_data+8` 当成一个符号名交下去；早期只在两条出口上剥过位移，

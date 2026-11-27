@@ -1,6 +1,0 @@
-error[E1141]: variably modified ‘arr’ at file scope
-  --> <file>:1:16
-   1 |int k = 2; int arr[k][k];
-     |                ^^^
-error[E1141]: variably modified ‘arr’ at file scope
-  --> <file>:1:16

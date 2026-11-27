@@ -13,7 +13,7 @@ all: build test-all kernel-full-build
 build:
 	cargo build --release
 
-# Tier 0 权威清单见 tests/README.md §1.1，四条缺一即 Tier 0 不成立：
+# Tier 0 权威清单见 tests/README.md 第 1.1 节，四条缺一即 Tier 0 不成立：
 #   1) cargo build --tests   —— 全部 test target 必须能构建
 #   2) cargo test --release  —— 全部 target 通过；由 cargo_test_summary.sh 跑，
 #      它额外给出**跨 target 总计**（测试项总数 / 失败 / 忽略）与失败、忽略列表 ——
@@ -40,7 +40,7 @@ opt-eq: build
 # x86_64 产物的 REX 卫生不变式（以 objdump 为权威）：多余位 = 0，`%ah..%bh` = 0。
 # 为什么不只靠 `rex_matrix` 那套穷举矩阵：矩阵只能覆盖能被独立调用的发射点，而表达式
 # 发射器（位域/原子/蹦床…）藏在 IR 上下文里。这条门禁扫**产物**，所以任何发射点写坏
-# 都会被点名（§7.26：本轮就是靠它把 42 条存量一次性点名到 0）。
+# 都会被点名（正是靠它把 42 条存量一次性点名到 0）。
 rex-hygiene: build
 	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" bash scripts/check_rex_hygiene.sh
 
@@ -61,21 +61,17 @@ pipe-structure: build
 # 自家反汇编（`-S` 读数）的逐字命中率。`# UNKNOWN` 不影响产物，所以没有任何用例会
 # 因它变多而红；而 rex_matrix 那 15 个矩阵的判据止于「读回来的名字必须是意图那个」，
 # 读不出就没读数。CEILING 必须给**显式数字**：不设时上限等于本次实测值，这条判据
-# 就永远不会红。当前值 = 实测 0（指令行分母 390229：-O0 190745 + -O2 199484，全语料
+# 就永远不会红。当前值 = 实测 0（指令行分母 278270：-O0 137782 + -O2 140488，全语料
 # 读不出 0 条 ⇒ 此后**任何一条** UNKNOWN 都会红）。历史：235 →（补齐反解码器）26 →
 # （字符串指令族 STOS/SCAS/CMPS + rdtsc/int3/cwt + 三处 REX 路径重复 take 造成的整页
-# 错位）13 → 0 →（合并进来的上游 ifunc 解析器新发 `0f a2` cpuid / `0f 01 d0` xgetbv
-# 两形，反解码器没有这两条臂 ⇒ 162）→ 0（补臂，不是抬上限）。降到 0 靠的是五处根因，
-# 没有一处是「把名字猜出来」：
+# 错位）13 → 0。降到 0 靠的是四处根因，没有一处是「把名字猜出来」：
 #   * ALU `/r` 收敛成一张按位算的表（旧的四份清单同时漏了 adc/sbb）；
 #   * MOVSXD 曾把 REX.B 双重施加到 rm ⇒ `rm==4`(SIB) 变成 12 ⇒ 漏读 SIB 与位移 ⇒
 #     长度少算 ⇒ 后面整条指令流错位；
 #   * x87 D8..DF 按 objdump 逐格对账补齐真名（mod=3 的 512 格 + 内存形 64 格），旧实现
 #     打的是 `f???` 占位符；
 #   * shift/rotate `/digit` 收敛成一张表（REX 那三份漏了 rcl/rcr，兜底臂打成假助记词
-#     `shift`）；
-#   * cpuid / `0f 01` 的 mod=3 寄存器形（xgetbv/xsetbv/rdtscp）按 objdump 拼写补进
-#     `decode_two_byte`；`0f 01` 其余子命令本仓不发，仍走 `unknown_len` 兜底切长度。
+#     `shift`）。
 # 本仓的纪律：CEILING 只按当场实测写死，脚本自己会提醒「少了 N 条就砍」。
 # 残留清单由脚本自己按字节序列聚合打印，就是待补清单。
 # 这条指标有两个盲区，所以脚本里另有一条每函数指令条数探测器（详见脚本注释）：

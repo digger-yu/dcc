@@ -1,7 +1,6 @@
 #!/bin/bash
 # fn_opcode_heat.sh — computed-goto 函数的「按 opcode 区间」静态体量 + 采样热度
 #
-# 报告 §6.6 / 方案 .trae/documents/x86_64-p13-hot-path-emission-optimization-plan.md §8 的口径来源。
 # 为什么按区间：`luaV_execute` / `sqlite3VdbeExec` 这类函数只有一张标签表（disptab），
 # 相邻标签地址之间就是「一条 VM 指令的发射体」。把 objdump 的线性指令流按标签切段，才能
 # 回答「哪个 opcode 膨胀」；整函数计数只给总量。
@@ -41,7 +40,7 @@ TMP=${TMP:-/tmp/fnoh}
 AWKF='function h2d(s,  i,c,v){v=0;s=tolower(s);for(i=1;i<=length(s);i++){c=substr(s,i,1);v=v*16+index("0123456789abcdef",c)-1}return v}
 function bswap4(w,  b0,b1,b2,b3){b0=w%256;b1=int(w/256)%256;b2=int(w/65536)%256;b3=int(w/16777216)%256;return b0*16777216+b1*65536+b2*256+b3}'
 
-# ---------- 区间名 ----------
+# 区间名
 if [ -n "${NAMES:-}" ] && [ -f "$NAMES" ]; then
   cp "$NAMES" "$TMP.names"
 elif [ -f "$OPCODE_HEADER" ]; then
@@ -51,7 +50,7 @@ else
   : > "$TMP.names"
 fi
 
-# ---------- 单侧统计：产出 $TMP.<tag>.out = 每行「表序 表项地址 区间指令数」 ----------
+# 单侧统计：产出 $TMP.<tag>.out = 每行「表序 表项地址 区间指令数」
 analyze() {
   local bin=$1 sym=$2 pat=$3 tag=$4
   local info addr size end fs
@@ -83,7 +82,7 @@ analyze() {
     > "$TMP.$tag.out"
 }
 
-# ---------- 热度：采样 IP 落到哪个区间就记哪个区间 ----------
+# 热度：采样 IP 落到哪个区间就记哪个区间
 heat() {
   local data="$TMP.$SYM.data" script="$TMP.$SYM.script" fs
   taskset -c "$HEAT_CPU" perf record -F "$HEAT_FREQ" -e cpu-clock -o "$data" -- "$BIN" $HEAT_ARGS \
@@ -107,7 +106,7 @@ rm -f "$TMP.a.samp"
 [ -n "$BASE" ] && { analyze "$BASE" "$SYM" "$BASE_TABLE_SYM" b || BASE=""; }
 [ "$HEAT" = 1 ] && { [ -n "$HEAT_ARGS" ] || { echo "HEAT=1 需要 HEAT_ARGS" >&2; exit 1; }; heat; }
 
-# ---------- 汇总 ----------
+# 汇总
 SAMPF=""
 [ -f "$TMP.a.samp" ] && SAMPF="$TMP.a.samp"
 awk -v namef="$TMP.names" -v basef="${BASE:+$TMP.b.out}" -v sampf="$SAMPF" '

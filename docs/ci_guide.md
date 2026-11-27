@@ -27,7 +27,7 @@ git push origin main
 **仅手动触发**（不自动跑，节省 Actions 额度）:
 - `kernel-benchmark`: 约 15–20 分钟, 编 Linux 内核 (Actions → kernel-benchmark → Run workflow)
 
-上面的列表只是 workflow 视角。按**门禁强度**划分的测试分层见 §6。
+上面的列表只是 workflow 视角。按**门禁强度**划分的测试分层见 第 6 节。
 
 ## 3. 第一性原理: 跑哪一个先看
 
@@ -62,14 +62,14 @@ bash scripts/update_error_snapshots.sh
 它会强制构建并要求 `vmlinux`、`bzImage`、modpost、pahole、objtool 全部通过。
 注意 `bzImage` 需要 16 位 C 后端（`arch/x86/boot/**`），dcc 还没有：all-dcc 验收走 PVH
 `vmlinux`（`kernel_pvh_verify.sh`），`bzImage` 相关步骤在补上该后端之前不适用（见
-`kernel_build_guide.md` §8）。
+`kernel_build_guide.md` 第 8 节）。
 详见 `docs/kernel_build_guide.md`。
 
 ## 6. 测试分层（Tier 0–3）
 
 DCC 的测试按**门禁强度**分四层。本节只做导航与概览；
 **每个 Tier 的权威命令清单只有一处**：
-[`tests/README.md`](../tests/README.md) §1.1「Tier 0 命令清单」。
+[`tests/README.md`](../tests/README.md) 第 1.1 节「Tier 0 命令清单」。
 本节**有意不复制完整清单**，避免出现第二套真源后漂移。
 
 ```text
@@ -101,27 +101,14 @@ Tier 3  可选深测
 
 | Tier | 何时必须跑 | 是否挡合并 | 触发入口 |
 |------|------------|------------|----------|
-| Tier 0 | 每个 PR / 提交前 | **挡**（任一条红即不可合并） | `make test`（= §9 四条逐字对应：`cargo build --tests` → `cargo test --release` → `scripts/check_fixtures.sh` → 元门禁 `scripts/check_fixtures_selftest.sh`）；`make test-all` = Tier 0 全量 + `scripts/test_all.sh`（examples 端到端冒烟） |
+| Tier 0 | 每个 PR / 提交前 | **挡**（任一条红即不可合并） | `make test`（= 第 9 节 四条逐字对应：`cargo build --tests` → `cargo test --release` → `scripts/check_fixtures.sh` → 元门禁 `scripts/check_fixtures_selftest.sh`）；`make test-all` = Tier 0 全量 + `scripts/test_all.sh`（examples 端到端冒烟） |
 | Tier 1 | push / PR 自动跑（外部套件按需手动） | `ci.yml` 挡（build / test / reproducibility / e2e / parity / matrix 六个 job 全为 required）；`gcc-dg.yml`、`torture.yml`、`sqlite-suite.yml` 是 `workflow_dispatch` 手动作业（不挡单个 PR） | `.github/workflows/ci.yml`（push/PR）＋ `gcc-dg.yml`、`torture.yml`、`sqlite-suite.yml`（手动） |
 | Tier 2 | 需要内核级回归时（手动/定时） | 不挡单个 PR | `scripts/kernel_full_check.sh`、`kernel-bench.yml` |
 | Tier 3 | 深测/取证 | 不挡 | `GCC_SRC=~/gcc-src cargo test`、`STRICT_FULL_BUILD=1` |
 
-四条补充规则：
+两条补充规则：
 
 - **优先级**：Tier 2 的内核红灯优先于测试体系自身的整改，不得被 Tier 0 的改造挤占。
 - **元门禁**：Tier 0 里 `check_fixtures_selftest.sh` 的作用是证明 `check_fixtures.sh` **真的会红**（反向注入 5 类违规，逐条 exit 1）；
   它自身失败同样视为主门禁失败。具体注入用例与期望标签见
-  [`tests/README.md`](../tests/README.md) §7 与该脚本头部注释。
-- **fail-fast 会遮住其余 target**：`make test` 第一条红即早退，所以「只要 lib 里有一条已知红」
-  时它给出的是**单个 target 的读数**（integration / cpp_abi / disasm_snapshot 等根本没跑）。
-  要看跨全部 target 的总量得直接 `bash scripts/cargo_test_summary.sh --no-fail-fast`
-  （汇总器退出码仍透传 cargo 的，不判绿，因此这条不会把红项洗成绿）。本轮 M1 的完整读数就是这么取的。
-- **`make test-all` 的覆盖面大于本表所列，且其中五条根本不在 CI 里**：除 Tier 0 四条与
-  `scripts/test_all.sh` 冒烟外，它还会跑 `check_opt_equivalence.sh`、`check_rex_hygiene.sh`、
-  `check_pipe_structure.sh`、`check_disasm_coverage.sh`（`LEVELS="0 2" CEILING=0`）与
-  `arm_mips_golden_baseline.sh verify`。这五条在任何 `.github/workflows/*.yml` 里都没有调用点
-  （`ci.yml` 只跑 `cargo test --release`、`check_reproducible_output.sh determinism` 与 e2e /
-  parity / matrix 那几件），所以**「CI 绿」不构成对它们的任何保证**：改了 codegen 或交叉后端必须
-  在本机跑 `make test-all`。判据本身的口径写在各脚本头注释与 `Makefile` 对应 target 上方 ——
-  例如 disasm-cov 的 `CEILING` 必须给显式数字（不设就等于本次实测值，判据永不红），
-  golden-cross 的 `verify` 模式明确禁止在 CI 里悄悄重写基线。
+  [`tests/README.md`](../tests/README.md) 第 7 节 与该脚本头部注释。

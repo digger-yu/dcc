@@ -1,6 +1,6 @@
 //! Legacy class layout: C 文本层的 struct/基类扁平化与成员表模拟。
 //!
-//! Stage 1 拆分: 从 `lower.rs` 原样搬来, 行为不变。职责边界: 只处理「类/结构体的
+//! 拆分: 从 `lower.rs` 原样搬来, 行为不变。职责边界: 只处理「类/结构体的
 //! 声明区形态」—— 继承展开成字段、结构体体清理、`struct` 前缀补齐、成员表收集、
 //! 前置声明与缺失 `struct` 关键字的修补。native path 的布局由 `cpp::abi_layout` 计算,
 //! 不经过本模块。
@@ -1394,7 +1394,7 @@ pub(crate) fn add_struct_prefix(s: &str, struct_name: &str) -> String {
             let is_inside_brackets = k > 0 && result.as_bytes()[k - 1] == b'[';
 
             // 如果后面是标识符 (类型位置), 或者不落在任何"此处不是类型名"
-            // 的启发式例外中, 强制添加 struct 前缀
+            // 启发式例外中, 强制添加 struct 前缀
             let is_unqualified_name = !is_func_call
                 && !is_var_after_ptr
                 && !is_var_after_type
@@ -1540,7 +1540,7 @@ pub(crate) fn collect_struct_members(s: &str) -> Vec<(String, Vec<String>)> {
     result
 }
 
-/// M30.3: 修复基本类型被错误添加 struct 前缀的问题.
+/// 修复基本类型被错误添加 struct 前缀的问题.
 /// parser 可能将 `signed long int` 等基本类型误加上 `struct` 前缀,
 /// 生成无效的 `struct signed long int`. 需要移除 struct 前缀.
 pub(crate) fn fix_struct_primitive_types(s: &str) -> String {
@@ -1582,7 +1582,7 @@ pub(crate) fn fix_struct_primitive_types(s: &str) -> String {
     result
 }
 
-/// M30.3: 修复模板实例化缺少 struct 关键字的问题.
+/// 修复模板实例化缺少 struct 关键字的问题.
 /// 模板 struct 实例化时可能生成 `identifier {` 而非 `struct identifier {`.
 /// 检测这种模式并添加 struct 前缀, 同时添加 typedef 以便无 struct 前缀引用.
 pub(crate) fn fix_missing_struct_keywords(s: &str) -> String {
@@ -1722,7 +1722,7 @@ static inline void *dcc_pshufb128(void *p, const void *q) { (void)p; (void)q; re
     result
 }
 
-/// M30.3: 修复缺失的指针 typedef.
+/// 修复缺失的指针 typedef.
 /// GCC 代码中常见 `typedef struct X *X_p;` 形式的 typedef,
 /// parser 可能不发射这些 typedef 但后续代码使用了 X_p 类型.
 /// 检测 struct X 存在但 X_p 未定义的情况, 添加 typedef.

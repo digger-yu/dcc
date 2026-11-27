@@ -1,7 +1,6 @@
 // src/codegen/x86_64/asm/directive.rs
 /// Advanced directive expansion for inline assembly
 ///
-/// Extracted from src/codegen/x86_64/mod.rs (Turn 35 ASM module migration)
 /// Implements GNU as-style advanced directives:
 /// - `.rept N ... .endr`: Repeat block N times
 /// - `.irp sym, v1, v2, ... ... .endr`: Iterate over value list
@@ -390,7 +389,7 @@ impl AsmDirectiveExpander {
     fn parse_purgem(line: &str) -> Option<String> {
         let t = line.trim();
         let rest = t.strip_prefix(".purgem")?;
-        let name = rest.trim().split_whitespace().next()?.to_string();
+        let name = rest.split_whitespace().next()?.to_string();
         Some(name)
     }
 
@@ -532,7 +531,7 @@ impl AsmDirectiveExpander {
         for l in &body {
             let mut expanded = l.clone();
             // 长名字先替换，否则 `\r` 会把 `\reg` 的前缀先吃掉头
-            bound.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+            bound.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
             for (k, v) in &bound {
                 expanded = expanded.replace(&format!("\\({k})"), v);
                 expanded = expanded.replace(&format!("\\{k}"), v);

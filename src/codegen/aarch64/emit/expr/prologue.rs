@@ -77,20 +77,7 @@ impl Aarch64Codegen {
     }
 
     pub(crate) fn cmp_w0_w1(&mut self) {
-        // CMP W0, W1 (alias of SUBS WZR, W0, W1) = 0x6B01001F
-        //   Rd=wzr(bits[4:0]=31), Rn=w0(bits[9:5]=0), Rm=w1(bits[20:16]=1)
-        // 此前误写成 0x6B01003F(Rn=1), 退化为 `cmp w1, w1` —— 与自身比较恒等,
-        // 使所有基于比较的控制流(if(x==3) 等)在 aarch64 上恒真/恒假。
         self.emit_insn(&Insn::raw(0x6b01001f));
-    }
-
-    /// CSET W0, cond —— 把上一条 cmp 的条件标志物化成 0/1 整数。
-    /// 经交叉汇编器实测: cset w0, cond 的编码 = 0x1A9F07E0 | ((cond^1)<<12)
-    /// (Rn=Rm=wzr, Rd=w0, 条件域取反最低位)。返回真正的布尔 0/1, 而非
-    /// 「把右操作数当结果」的 csel —— 后者在 `x==0` 这类右值为 0 的比较里会恒得 0。
-    pub(crate) fn cset_w0(&mut self, cond: u8) {
-        let insn = 0x1a9f_07e0u32 | (((cond ^ 1) as u32 & 0xf) << 12);
-        self.emit_insn(&Insn::raw(insn));
     }
 
     /// cmp wn, #imm12 — 32 位立即数比较 (subs wzr, wn, #imm)
@@ -128,9 +115,8 @@ impl Aarch64Codegen {
     }
 
     pub(crate) fn patch_b26(&mut self, at: u64, target: u64) {
-        // ARM64 B/BL 的 PC 相对基准 = 分支指令自身地址 (`b .+4` 经交叉汇编器实测
-        // 编码为 imm26=1, 即 target = at + imm*4)。之前误用 at+4, 每个分支恒短一个
-        // 指令, 在 "跳过空 else" 的 `b lbl_end` 上退化为自跳死循环 (qemu 挂死)。
+        // AArch64 B/BL PC-relative 基准是指令自身地址 (at), 无 ARM32 的 PC+8 流水线偏移。
+        // objdump 实证: b at=0x1000 target=0x1018, imm26=6 = (0x18)>>2, 即 (target - at)>>2。
         let pc = at;
         let imm26 = ((target as i64 - pc as i64) >> 2) as u32 & 0x03ff_ffff;
         let insn = 0x1400_0000u32 | imm26;
@@ -141,12 +127,9 @@ impl Aarch64Codegen {
     }
 
     pub(crate) fn patch_cbz(&mut self, at: u64, target: u64) {
-        // 同 patch_b26: CBZ/CBNZ 的 PC = 指令自身地址 (`cbz w0, .+4` 实测 imm19=1)。
         let pc = at;
         let imm19 = ((target as i64 - pc as i64) >> 2) as u32 & 0x7ffff;
-        // CBZ 的 imm19 字段位于 bits[23:5], Rt 在 bits[4:0]。
-        // 必须 `<< 5` 后拼入; 否则会侵烛 Rt 域(把 w0 写坏)并把偏移错算成自身→死循环。
-        let insn = 0x3400_0000u32 | (imm19 << 5);
+        let insn = 0x3400_0000u32 | imm19;
         let off = at as usize;
         if off + 4 <= self.code.len() {
             self.code[off..off + 4].copy_from_slice(&insn.to_le_bytes());

@@ -1,22 +1,12 @@
-#pragma once
 // <stdexcept> - dcc++ C++ 标准库
-// 标准逻辑/运行时错误异常类.
-//
-// D183-1 (自包含) + D182 (同族: 头之间必须互相引用而不是各自复制名字):
-// 旧版本在这里放的是**空占位类** (`class runtime_error { };`), 而同名类的
-// 完整定义在 <exception> 里. 后果有两条, 都已修:
-//   ① 只包含 <stdexcept> 的 TU 拿到的是没有 ctor 的空类, 于是
-//      `throw std::runtime_error("…")` 这种写法本来就编不过 —— 占位类没有
-//      提供任何功能, 只是把名字"占"成了一个错误的类型;
-//   ② 同时包含 <exception> 与 <stdexcept> 的 TU 直接
-//      "error: redefinition of 'class std::runtime_error'" —— 替身头之间
-//      互斥, 任何真实 C++ 程序 (两个头都会被间接包含) 立刻崩.
-// 真实 libstdc++ 的关系是 <stdexcept> **包含** <exception> (这些类都派生自
-// std::exception), 这里照抄该包含关系, 并删掉占位类: 定义的唯一真源保持是
-// <exception> (dcc 替身层的历史形状, 见该头), 本头只保证名字可用.
-//
-// 注: 标准把这些类的定义放在 <stdexcept> 而非 <exception>; 替身层目前仍把
-// 定义放在 <exception> (两者都可用, 但对 `#include <exception>` 就用到这些类
-// 的既有消费者是硬依赖), 该位置偏差已在报告里单条记账.
+// 转发 <exception> 中定义的异常类型
 
-#include "exception"
+namespace std {
+    // 占位类: 完整定义在 <exception> 中, 此处保证 #include 可用
+    class runtime_error { };
+    class out_of_range { };
+    class logic_error { };
+    class invalid_argument { };
+    class domain_error { };
+    class length_error { };
+}

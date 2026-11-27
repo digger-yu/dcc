@@ -11,9 +11,12 @@ use crate::ast::{BinOp, BlockItem, Decl, Expr, QualType, Stmt, Type};
 use crate::diagnostics::Span;
 
 use crate::ssa::build::Builder;
-use crate::ssa::cfg::{collect_all_preds, compute_dominators, find_loop_body, ordered_block_names};
+use crate::ssa::cfg::{
+    collect_all_preds, compute_dominators, find_loop_body, ordered_block_names, term_succs,
+};
 use crate::ssa::ir::{
-    rename_uses_in, Function, Inst, InstKind, Operand, OrderedNameSet, Phi, SsaVar, Terminator,
+    collect_uses_kind, rename_uses_in, Function, Inst, InstKind, Operand, OrderedNameSet, Phi,
+    SsaVar, Terminator,
 };
 
 pub(super) fn lower_lvalue(
@@ -108,7 +111,7 @@ pub(super) fn lower_lvalue(
         // `return (*p = 7);` 实测返回 0, `long L(void){ return (ui[0] = vv); }`
         // 之类全部如此 (整类形态: 解引用 / 下标 / 成员, 含位域与联合体)。
         // 补一条紧跟其后的载入正是那个「左值转换」: 载入宽度由 `ty` 决定, 窄类型
-        // 的截断与符号扩展由后端按 `ty` 发, 不需要在这里复制布局算术。
+        // 截断与符号扩展由后端按 `ty` 发, 不需要在这里复制布局算术。
         // `is_volatile: false` —— 这次读只为取回刚写进去的位, 不是源码里的一次
         // volatile 访问; 标成 volatile 会让「值没被用到」的赋值也保留一次多余读。
         let dest = b.fresh("store", ty.clone(), span);
@@ -126,7 +129,7 @@ pub(super) fn lower_lvalue(
     }
     if let Expr::Index { arr, idx, ty, .. } = l {
         // 基址必须取**地址形式**，不能取右值形式：`m[i][j] = v` 的 `m[i]` 是**数组类型**
-        // 的左值，`lower_expr` 会把它当值降级（`IndexLoad{ty: Array}` ⇒ 重建时是个住在
+        // 左值，`lower_expr` 会把它当值降级（`IndexLoad{ty: Array}` ⇒ 重建时是个住在
         // 自己帧临时里的行副本），写进去的是副本而不是数组本体。-O3 展开后两个下标都
         // 成常量时实测就是这个形状：`small7x3[3][0]`/`[6][0]` 根本没被写（读到 0），
         // 同一行的 `[i][1]`/`[i][2]` 却正常写进数组 —— 因为那两条的内层基址刚好被内联
@@ -245,7 +248,7 @@ pub(super) fn lower_lvalue(
         //     由它在指针值上加字段偏移并按字段宽度写。旧形态在这里前置一条
         //     `Load{e: p, ty: fld_ty}` 把字段按值读进临时、再对临时做 dot 写 —— 写落在
         //     临时上，与上面是同一条错误的另一个方向（读侧已因此出过事，见 `build.rs`
-        //     的 `Expr::Member` 读分支注释；本函数下面那条读回指令早就是 canonical 形态）。
+        //     `Expr::Member` 读分支注释；本函数下面那条读回指令早就是 canonical 形态）。
         let base_is_ptr = Builder::member_base_is_ptr_operand(expr.as_ref(), &obj_ty);
         let obj = if base_is_ptr {
             b.lower_lvalue_base_addr(expr)
@@ -296,11 +299,17 @@ pub(super) fn lower_lvalue(
 }
 
 /// 递归收集 block 中所有 Decl::Var 的变量名
+///
+/// `regnames` 收集**用户显式写的寄存器家**（`register ... asm("dx")`）：SSA 重建
+/// 不保留它（`rebuild.rs` 把 `register_name` 清空，只有 GP 池号会在
+/// `apply_bindings` 里补回），所以这张表是 `build_ssa` 拒收整个函数的判据载体 ——
+/// 见 `Function::local_register_names`。
 pub(super) fn collect_local_decls(
     items: &[BlockItem],
     out: &mut OrderedNameSet,
     types: &mut HashMap<String, Type>,
     quals: &mut HashMap<String, crate::ast::QualifierFlags>,
+    regnames: &mut HashMap<String, String>,
 ) {
     for item in items {
         match item {
@@ -310,9 +319,14 @@ pub(super) fn collect_local_decls(
                     out.insert(v.name.name.clone());
                     types.insert(v.name.name.clone(), v.ty.clone());
                     quals.insert(v.name.name.clone(), v.quals);
+                    // 显式寄存器家是用户写死的 ABI 约定，不是分配结果：记下来，
+                    // `build_ssa` 据此把整个函数留在 AST 通路上（那条通路正确发射）。
+                    if let Some(rn) = &v.register_name {
+                        regnames.insert(v.name.name.clone(), rn.clone());
+                    }
                 }
             },
-            BlockItem::Stmt(s) => collect_local_decls_stmt(s, out, types, quals),
+            BlockItem::Stmt(s) => collect_local_decls_stmt(s, out, types, quals, regnames),
             _ => {},
         }
     }
@@ -323,50 +337,178 @@ fn collect_local_decls_stmt(
     out: &mut OrderedNameSet,
     types: &mut HashMap<String, Type>,
     quals: &mut HashMap<String, crate::ast::QualifierFlags>,
+    regnames: &mut HashMap<String, String>,
 ) {
     // 本函数必须是**穷举**的: `is_local_object` 以 `original_locals` 为「局部」的唯一真源,
     // 漏掉任何一个可以携带声明的语句形态, 就会把该形态里声明的局部变量误判为文件
     // 作用域对象 (写它时变成 `*(&name) = v`, 后端找不到该符号即报 E1103)。
     // 故这里不写 `_ => {}` 兼容分支: 新增 `Stmt` 形态时本函数会编译失败, 强制同步。
+    //
+    // **表达式位置也能带声明** —— `({ int t; … })` 的块就挂在 `Expr::StmtExpr`
+    // 上。旧口径把 `Stmt::Expr` / `Return` / `for` 的条件与步进一律当「纯值」，于是
+    // 语句表达式里的声明既不在 `original_locals` 里、也不在 `local_types` 里；一旦该
+    // 函数进 SSA（解锁 StmtExpr 之后），重建会把这些名字按隐式 `int` 处理。
     match s {
-        Stmt::Block { b, .. } => collect_local_decls(&b.items, out, types, quals),
-        Stmt::If { then_, else_, .. } => {
-            collect_local_decls_stmt(then_, out, types, quals);
+        Stmt::Block { b, .. } => collect_local_decls(&b.items, out, types, quals, regnames),
+        Stmt::If {
+            cond, then_, else_, ..
+        } => {
+            collect_local_decls_expr(cond, out, types, quals, regnames);
+            collect_local_decls_stmt(then_, out, types, quals, regnames);
             if let Some(e) = else_ {
-                collect_local_decls_stmt(e, out, types, quals);
+                collect_local_decls_stmt(e, out, types, quals, regnames);
             }
         },
         // `for (int i = 0; ...)` 的声明藏在 init 语句里, 与 body 同等重要。
-        Stmt::For { init, body, .. } => {
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
             if let Some(i) = init {
-                collect_local_decls_stmt(i, out, types, quals);
+                collect_local_decls_stmt(i, out, types, quals, regnames);
             }
-            collect_local_decls_stmt(body, out, types, quals);
+            if let Some(c) = cond {
+                collect_local_decls_expr(c, out, types, quals, regnames);
+            }
+            if let Some(st) = step {
+                collect_local_decls_expr(st, out, types, quals, regnames);
+            }
+            collect_local_decls_stmt(body, out, types, quals, regnames);
         },
-        Stmt::While { body, .. } | Stmt::Do { body, .. } => {
-            collect_local_decls_stmt(body, out, types, quals);
+        Stmt::While { cond, body, .. } => {
+            collect_local_decls_expr(cond, out, types, quals, regnames);
+            collect_local_decls_stmt(body, out, types, quals, regnames);
         },
-        Stmt::Switch { cases, .. } => {
+        Stmt::Do { body, cond, .. } => {
+            collect_local_decls_stmt(body, out, types, quals, regnames);
+            collect_local_decls_expr(cond, out, types, quals, regnames);
+        },
+        Stmt::Switch {
+            expr,
+            cases,
+            prelude,
+            ..
+        } => {
+            collect_local_decls_expr(expr, out, types, quals, regnames);
+            collect_local_decls(prelude, out, types, quals, regnames);
             for c in cases {
-                collect_local_decls(&c.body.items, out, types, quals);
+                collect_local_decls(&c.body.items, out, types, quals, regnames);
             }
         },
         Stmt::Label { stmt, .. } => {
-            collect_local_decls_stmt(stmt, out, types, quals);
+            collect_local_decls_stmt(stmt, out, types, quals, regnames);
         },
-        // 以下形态不可能包含声明: 只读取值 / 控制流边 / 本身不嵌入子语句。
-        Stmt::Expr { .. }
-        | Stmt::Return { .. }
+        Stmt::Return { val: Some(e), .. } | Stmt::Expr { e, .. } => {
+            collect_local_decls_expr(e, out, types, quals, regnames);
+        },
+        Stmt::GotoIndirect { expr, .. } => {
+            collect_local_decls_expr(expr, out, types, quals, regnames);
+        },
+        Stmt::AsmGoto {
+            outputs, inputs, ..
+        } => {
+            for x in outputs.iter().chain(inputs.iter()) {
+                collect_local_decls_expr(x, out, types, quals, regnames);
+            }
+        },
+        Stmt::Invoke { call, .. } => collect_local_decls_stmt(call, out, types, quals, regnames),
+        // 以下形态不可能包含声明或子表达式: 控制流边 / 空语句。
+        Stmt::Return { val: None, .. }
         | Stmt::Break { .. }
         | Stmt::Continue { .. }
         | Stmt::Fallthrough { .. }
-        | Stmt::Goto { .. }
-        | Stmt::GotoIndirect { .. }
-        | Stmt::AsmGoto { .. } => {},
-        // C++ 零成本异常: `Invoke` 的 `call` 是一次受保护调用, `EhLandingPad` 是两条
-        // 寄存器交接声明 —— 两者都不携带块级声明, 且含它们的函数走不到本路径
-        // (`is_structured` 已将 EH 形态旁路), 仍显式列出以保持穷举。
-        Stmt::Invoke { .. } | Stmt::EhLandingPad { .. } => {},
+        | Stmt::Goto { .. } => {},
+        // C++ 零成本异常: `EhLandingPad` 是两条寄存器交接声明 —— 不含块级声明, 且
+        // 含它的函数走不到本路径 (`is_structured` 已将 EH 形态旁路), 仍显式列出
+        // 以保持穷举。
+        Stmt::EhLandingPad { .. } => {},
+    }
+}
+
+/// 表达式树里的声明收集（`({ … })` 与它嵌在任何值位置上的形态）。
+///
+/// 与 [`collect_local_decls_stmt`] 同一条穷举纪律：新增 `Expr` 变体时本函数会
+/// 编译失败，强制同步。
+fn collect_local_decls_expr(
+    e: &Expr,
+    out: &mut OrderedNameSet,
+    types: &mut HashMap<String, Type>,
+    quals: &mut HashMap<String, crate::ast::QualifierFlags>,
+    regnames: &mut HashMap<String, String>,
+) {
+    match e {
+        Expr::StmtExpr { block, .. } => {
+            collect_local_decls(&block.items, out, types, quals, regnames)
+        },
+        Expr::Binop { l, r, .. }
+        | Expr::Assign { l, r, .. }
+        | Expr::Comma { l, r, .. }
+        | Expr::Index { arr: l, idx: r, .. } => {
+            collect_local_decls_expr(l, out, types, quals, regnames);
+            collect_local_decls_expr(r, out, types, quals, regnames);
+        },
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            collect_local_decls_expr(cond, out, types, quals, regnames);
+            collect_local_decls_expr(then_, out, types, quals, regnames);
+            collect_local_decls_expr(else_, out, types, quals, regnames);
+        },
+        Expr::Call { callee, args, .. } => {
+            collect_local_decls_expr(callee, out, types, quals, regnames);
+            for a in args {
+                collect_local_decls_expr(a, out, types, quals, regnames);
+            }
+        },
+        Expr::Unary { e: x, .. }
+        | Expr::Cast { e: x, .. }
+        | Expr::AddrOf { e: x, .. }
+        | Expr::Deref { e: x, .. }
+        | Expr::Real { e: x, .. }
+        | Expr::Imag { e: x, .. }
+        | Expr::SizeofExpr { e: x, .. }
+        | Expr::AlignofExpr { e: x, .. }
+        | Expr::PostInc { e: x, .. }
+        | Expr::PostDec { e: x, .. }
+        | Expr::PreInc { e: x, .. }
+        | Expr::PreDec { e: x, .. }
+        | Expr::Member { expr: x, .. }
+        | Expr::VaArg { ap: x, .. } => collect_local_decls_expr(x, out, types, quals, regnames),
+        Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
+            for it in inits {
+                match it {
+                    crate::ast::InitItem::Expr(x) => {
+                        collect_local_decls_expr(x, out, types, quals, regnames)
+                    },
+                    crate::ast::InitItem::Designated { value, .. } => {
+                        collect_local_decls_expr(value, out, types, quals, regnames)
+                    },
+                }
+            }
+        },
+        Expr::AsmExpr {
+            outputs, inputs, ..
+        } => {
+            for x in outputs.iter().chain(inputs.iter()) {
+                collect_local_decls_expr(x, out, types, quals, regnames);
+            }
+        },
+        // 无子表达式 / 无块: 常量、名字、类型算子、标签地址。
+        Expr::Int { .. }
+        | Expr::Float { .. }
+        | Expr::ComplexLit { .. }
+        | Expr::ComplexIntLit { .. }
+        | Expr::String { .. }
+        | Expr::Char { .. }
+        | Expr::Ident { .. }
+        | Expr::SizeofTy { .. }
+        | Expr::AlignofTy { .. }
+        | Expr::Offsetof { .. }
+        | Expr::LabelAddr { .. }
+        | Expr::VaArgPack { .. } => {},
     }
 }
 
@@ -489,7 +631,7 @@ pub(super) fn insert_loop_phis(func: &mut Function) {
                 continue;
             };
             let inside = in_body.contains(bb_name);
-            let counts_for_outside = !inside && header_pos.map_or(true, |hp| pos < hp);
+            let counts_for_outside = !inside && header_pos.is_none_or(|hp| pos < hp);
             for inst in &bb.insts {
                 if let Some(d) = &inst.dest {
                     bump_version(&mut max_version, &d.base, d.version);
@@ -515,19 +657,87 @@ pub(super) fn insert_loop_phis(func: &mut Function) {
             .unwrap_or_default();
         // 真正的 preheader: header 的前驱中不在循环体内者。旧实现写魔法串
         // `"__entry"` (全仓无消费者), phi 的「从哪条边进来」这个信息因此丢失。
-        let preheader = all_preds
-            .get(&header)
-            .map(|ps| {
-                let mut outside: Vec<&String> = ps
-                    .iter()
-                    .filter(|p| !in_body.contains(p.as_str()))
-                    .collect();
-                outside.sort();
-                outside.first().map(|p| (*p).clone())
-            })
-            .flatten();
+        let preheader = all_preds.get(&header).and_then(|ps| {
+            let mut outside: Vec<&String> = ps
+                .iter()
+                .filter(|p| !in_body.contains(p.as_str()))
+                .collect();
+            outside.sort();
+            outside.first().map(|p| (*p).clone())
+        });
         let mut new_phis: Vec<Phi> = Vec::new();
         let mut renames: HashMap<String, SsaVar> = HashMap::new();
+        // 循环出口 phi
+        //
+        // 上面的 header phi 只修「循环体内」的循环携带值; builder 在循环之后仍沿用
+        // **体内最后那个版本** (`for.end` 的 `return out` 读 `out.2`)。当循环首次
+        // 条件就为假时, 那条进入出口的路径上根本没有 `out.2` 的定义 —— IR 不是合法
+        // SSA。平时它被「重建按基名塌缩、循环体不执行」掩盖; 一旦后续 pass 把循环体
+        // 整段删掉 (常量条件假 ⇒ jump_threading 折边 ⇒ dbe 删块), 只剩一条悬空读,
+        // regalloc 的活性看不到 `out` 仍然活着, 于是把另一个变量复用它的号,
+        // 循环后的 `return out` 读到那个变量的值 (实测 e1=12 而应为 5)。
+        //
+        // 修法: 在**唯一出口块**上为「体内有定义、体外有使用」的变量补一个出口 phi。
+        // 各前驱的入值: 循环头 (while 的 header) 取 header phi 的合并值, 其它体内
+        // 前驱取体内最后版本, 体外前驱取进循环前的版本。随后把体外的使用改到出口
+        // phi 上。多 latch / 多出口的形状用单一 `body_defs` 近似不可靠, 此处不建。
+        let header_back_edges = back_edges.iter().filter(|(_, h)| h == &header).count();
+        let mut exit_block: Option<String> = None;
+        if header_back_edges == 1 && !loop_bbs.is_empty() {
+            let mut targets: Vec<String> = Vec::new();
+            for b in &loop_bbs {
+                let Some(bb) = func.blocks.get(b) else {
+                    continue;
+                };
+                for s in term_succs(&bb.term) {
+                    if s == header.as_str() || in_body.contains(s) {
+                        continue;
+                    }
+                    if !targets.iter().any(|t| t == s) {
+                        targets.push(s.to_string());
+                    }
+                }
+            }
+            targets.sort();
+            if targets.len() == 1 {
+                exit_block = targets.pop();
+            }
+        }
+        // 体外对体内版本的读: 有读才需要出口 phi; 没有读的变量不扩 IR。
+        let mut outside_uses: HashSet<String> = HashSet::new();
+        if exit_block.is_some() {
+            for bname in &order {
+                if in_body.contains(bname) {
+                    continue;
+                }
+                let Some(bb) = func.blocks.get(bname) else {
+                    continue;
+                };
+                for inst in &bb.insts {
+                    outside_uses.extend(collect_uses_kind(&inst.kind));
+                }
+                for v in crate::ssa::ir::term_operand_ssa_vars(&bb.term) {
+                    outside_uses.insert(v.name());
+                }
+                for phi in &bb.phis {
+                    for (v, _) in &phi.incoming {
+                        outside_uses.insert(v.name());
+                    }
+                }
+            }
+        }
+        let exit_preds: Vec<String> = exit_block
+            .as_ref()
+            .and_then(|e| all_preds.get(e))
+            .cloned()
+            .unwrap_or_default();
+        let exit_existing: HashSet<String> = exit_block
+            .as_ref()
+            .and_then(|e| func.blocks.get(e))
+            .map(|b| b.phis.iter().map(|p| p.dest.base.clone()).collect())
+            .unwrap_or_default();
+        let mut exit_phis: Vec<Phi> = Vec::new();
+        let mut exit_renames: HashMap<String, SsaVar> = HashMap::new();
         // body_defs 是 HashMap, 直接迭代会把随机序写进 bb.phis; 按名字排序保证可复现。
         let mut body_def_names: Vec<&String> = body_defs.keys().collect();
         body_def_names.sort();
@@ -567,6 +777,7 @@ pub(super) fn insert_loop_phis(func: &mut Function) {
                 ty: body_var.ty.clone(),
                 span: body_var.span.clone(),
             };
+            bump_version(&mut max_version, base, phi_dest.version);
             new_phis.push(Phi {
                 dest: phi_dest.clone(),
                 incoming: vec![
@@ -577,7 +788,67 @@ pub(super) fn insert_loop_phis(func: &mut Function) {
             // 关键一步: 循环体内所有对该变量的读改写都指向 phi dest。不做这步,
             // 「每轮读上一轮的值」在 IR 里根本不存在, 任何常量传播/值编号都会
             // 把循环携带变量在进循环前的初值传进体里。
-            renames.insert(entry_var.name(), phi_dest);
+            renames.insert(entry_var.name(), phi_dest.clone());
+            // 出口 phi: 体内版本在体外被读 ⇒ 出口处必须有合并定义。
+            if exit_block.is_some()
+                && outside_uses.contains(&body_var.name())
+                && !exit_existing.contains(base.as_str())
+                && !exit_renames.contains_key(&body_var.name())
+            {
+                let mut incoming: Vec<(SsaVar, String)> = Vec::new();
+                for p in &exit_preds {
+                    let v = if p == &header {
+                        // while 的出口边来自循环头: 那里活着的是 header phi。
+                        phi_dest.clone()
+                    } else if in_body.contains(p.as_str()) {
+                        body_var.clone()
+                    } else {
+                        entry_var.clone()
+                    };
+                    incoming.push((v, p.clone()));
+                }
+                let all_same = !incoming.is_empty()
+                    && incoming
+                        .iter()
+                        .all(|(v, _)| v.name() == incoming[0].0.name());
+                if !incoming.is_empty() {
+                    if incoming.len() == 1 {
+                        // 单前驱不需要合并点, 直接把体外的读改到那条边上的版本。
+                        if incoming[0].0.name() != body_var.name() {
+                            exit_renames.insert(body_var.name(), incoming[0].0.clone());
+                        }
+                    } else if !all_same {
+                        let dest = SsaVar {
+                            base: base.clone(),
+                            version: max_version.get(base.as_str()).copied().unwrap_or(0) + 1,
+                            ty: body_var.ty.clone(),
+                            span: body_var.span.clone(),
+                        };
+                        bump_version(&mut max_version, base, dest.version);
+                        exit_phis.push(Phi {
+                            dest: dest.clone(),
+                            incoming,
+                        });
+                        exit_renames.insert(body_var.name(), dest);
+                    }
+                }
+            }
+        }
+        if let Some(e) = exit_block.as_deref() {
+            if !exit_phis.is_empty() {
+                if let Some(bb) = func.blocks.get_mut(e) {
+                    bb.phis.extend(exit_phis);
+                }
+            }
+            if !exit_renames.is_empty() {
+                // 出口 phi 覆盖的是「循环之后」的读: 只改循环体外的块。
+                let outside: HashSet<String> = order
+                    .iter()
+                    .filter(|b| !in_body.contains(*b))
+                    .cloned()
+                    .collect();
+                rename_uses_in(func, &outside, &exit_renames);
+            }
         }
         if let Some(bb) = func.blocks.get_mut(&header) {
             bb.phis.extend(new_phis);
@@ -614,7 +885,7 @@ fn undefined_read_in_loop(
         if v.base != base || defined.contains(&v.name()) {
             return;
         }
-        if best.as_ref().map_or(true, |b| v.version < b.version) {
+        if best.as_ref().is_none_or(|b| v.version < b.version) {
             best = Some(v.clone());
         }
     };
@@ -640,7 +911,7 @@ fn undefined_read_in_loop(
     best
 }
 
-/// P0-4 Phase 2: 在 label BB 入口插入 phi 节点.
+/// 在 label BB 入口插入 phi 节点.
 ///
 /// 当 goto 跳转到 label 时，变量版本可能与 label 正常入口不同.
 /// 为每个被 goto 跨越的变量插入 phi 节点合并不同版本.

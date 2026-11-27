@@ -100,22 +100,6 @@ test_globals
 /dummy.c
 /return42.c
 
-# 根目录的一次性实验产物（bootstrap 中间文件 / awk profile / 裸机差分输出）。
-# 同样是根锚定，避免误伤 tests/fixtures/ 下的同名文件。
-/awkprof.out
-/bgw*.out
-/b_cell.g
-/f_g
-/k1.g
-/k1_swap.g
-/k2.g
-/p1.g
-/p3.g
-/p4.g
-/p5.g
-/{print}
-/_b.cpp
-
 # Test fixtures (.c files under tests/fixtures/ are tracked, but inline
 # `.s` asm fixtures for snapshot tests should also be tracked).
 # 仅排除编译产物 .s；tests/fixtures 下的 .s 与反汇编快照的 expected.s 用下面的
@@ -143,9 +127,6 @@ debug-*.md
 
 # Ephemeral test dirs
 tmp_tests/
-# 本地最小复现/中间产物的暂存区（不入库；夹具请放 tests/fixtures/<主题组>/）
-/tmp/
-/tmp_cpp_abi_check/
 
 t_*.c
 _*.c
@@ -190,3 +171,10 @@ compile_output.txt
 
 # cargo-fuzz 本地构建输出（顶层 fuzz/ 目录，非版本跟踪）
 fuzz/
+
+# Local kernel verification scratch: run logs, probe output and one-off
+# helper scripts. tmpx/ grows to hundreds of MB of QEMU logs and must never
+# enter the commit surface.
+tmpx/
+# Compiled LD_PRELOAD allocator probe; rebuild with scripts/dcc_alloc_count.sh.
+scripts/baselines/alloc_count/*.so

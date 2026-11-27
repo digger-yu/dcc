@@ -115,14 +115,10 @@ impl Riscv64Codegen {
             Some(&o) => o,
             None => return,
         };
-        // gp_offset = 命名 GP 参数已占用的字节数 (+8 若本函数 sret 返回占 a0)。
-        // RV64 psABI: 首个 __builtin_va_arg 从命名参数之后开始读寄存器保存区。
-        let gp_start = self.va_named_gp * 8 + if self.sret_save_off >= 0 { 8 } else { 0 };
-        let flt_start = self.va_named_flt * 8;
-        self.li_reg(10, gp_start); // a0 = gp_offset
+        // gp_offset = 0
+        self.li_reg(10, 0); // a0 = 0
         self.emit_sw(10, 2, ap_off); // sw a0, ap_off(sp)
-                                     // fp_offset = 命名 FP 参数已占用的字节数
-        self.li_reg(10, flt_start); // a0 = fp_offset
+                                     // fp_offset = 0
         self.emit_sw(10, 2, ap_off + 4); // sw a0, ap_off+4(sp)
                                          // overflow_arg_area = sp + frame_bytes
         self.li_reg(10, self.frame_bytes);
@@ -151,7 +147,7 @@ impl Riscv64Codegen {
         let done = self.fresh_label("va_int_done");
         // bge a0, a1, overflow
         self.emit_bge_label(10, 11, &overflow);
-        // ---- 寄存器保存区路径 ----
+        // 寄存器保存区路径
         // a1 = reg_save_area (从 va_list[16])
         self.emit_ld(11, 15, 16); // ld a1, 16(a5)
                                   // a0 = a1 + a0 (reg_save_area + gp_offset)
@@ -163,7 +159,7 @@ impl Riscv64Codegen {
         self.emit_addi(11, 11, 8); // a1 += 8
         self.emit_sw(11, 15, 0); // sw a1, 0(a5)
         self.j(&done);
-        // ---- 溢出区路径 ----
+        // 溢出区路径
         self.label(&overflow);
         // a1 = overflow_arg_area (从 va_list[8])
         self.emit_ld(11, 15, 8); // ld a1, 8(a5)
@@ -193,7 +189,7 @@ impl Riscv64Codegen {
         let done = self.fresh_label("va_flt_done");
         // bge a0, a1, overflow
         self.emit_bge_label(10, 11, &overflow);
-        // ---- 寄存器保存区路径 ----
+        // 寄存器保存区路径
         // a1 = reg_save_area + 64 (float 保存区)
         self.emit_ld(11, 15, 16); // ld a1, 16(a5) = reg_save_area
         self.emit_addi(11, 11, 64); // a1 += 64
@@ -206,7 +202,7 @@ impl Riscv64Codegen {
         self.emit_addi(11, 11, 8); // a1 += 8
         self.emit_sw(11, 15, 4); // sw a1, 4(a5)
         self.j(&done);
-        // ---- 溢出区路径 ----
+        // 溢出区路径
         self.label(&overflow);
         // a1 = overflow_arg_area (从 va_list[8])
         self.emit_ld(11, 15, 8); // ld a1, 8(a5)

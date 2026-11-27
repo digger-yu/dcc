@@ -38,7 +38,7 @@
  *      决定期望变体，所以「门控漏掉」与「门控写错」都会表现为地址与期望不一致。
  * 期望完全由运行时读数决定（avx → sse4.2 → default 三档），因此这条在 any 机器上都成立。
  *
- * 与 gcc 的两处有意差异（因此本夹具**不进** gcc 逐字对照；见 docs/wp_ifunc_real_fix.md）：
+ * 与 gcc 的两处有意差异（因此本夹具**不进** gcc 逐字对照）：
  *   1) `&ifunc` 的取值方式：gcc 13 把它绑到 PLT 桩（实测 `gcc -O0 -no-pie` 下
  *      `delta=-4606` ⇒ p=0x401080，落在 `.plt.sec` [0x401060,0x401090) 里），dcc 打的是
  *      解析后的实现体地址。两者调用语义相同（都跳到同一个实现），但只有 dcc 这一侧
@@ -49,8 +49,7 @@
  *      逐字对齐那个位值等于复制外部实现的私有 ABI，所以不对齐。
  * 判据本身用 `has != 0` 决定期望变体，因此对 1)/2) 都免疫。
  * 逐字对照由 `attr_target_clones_ifunc_behavior.c`（行为差异）、`attr_target_clones.c`
- * （stdout）与 `attr_target_clones_cpu_matrix.c`（宿主 gcc 15.3 与 dcc 的 58 名字全交集，
- * `!= 0` 归一）承担。
+ * （stdout）与 `attr_target_clones_cpu_matrix.c`（60 名字 `!= 0` 归一后的全交集）承担。
  */
 #include <stdio.h>
 

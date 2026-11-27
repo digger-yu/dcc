@@ -1,4 +1,3 @@
-#pragma once
 // <typeinfo> - dcc++ C++ 标准库
 // std::type_info —— Itanium ABI typeinfo 对象的**叠层视图** (overlay)。
 //

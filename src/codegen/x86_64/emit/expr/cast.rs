@@ -4,77 +4,11 @@
 // 本文件由 mod.rs 逐字搬迁而来 (batch 4f): arm body 原样剪切进 `impl Codegen`
 // 新方法 `gen_expr_cast`, 语义 diff 为 0。旧影子 `gen_cast_expr` 自由函数一并作废。
 
-use crate::ast::{BinOp, Expr, FloatConst, Type};
+use crate::ast::{Expr, Type};
 use crate::codegen::x86_64::insn::Insn;
 use crate::codegen::x86_64::{AggDst, Codegen};
 
 impl Codegen {
-    /// [conv.bool]/1 的**运行期唯一实现**：把任意标量折成 0/1。
-    ///
-    /// 这里不写第四条「判零」序列 —— 把转换**表示成一次与同类型零的 `Ne`**，于是
-    /// 整型、指针、SSE 浮点、x87 `long double` 全部复用既有的比较通路（C++ 降级层的
-    /// `IrLowerer::normalize_truth` 说的是同一条规则，两侧都不另立宽度表）。
-    /// 形状不认识（`_Complex` / `Vector` / 聚合）返回 `false`，由调用方维持原路径 ——
-    /// 绝不猜。
-    fn gen_bool_convert(&mut self, e: &Expr, dst: u8) -> bool {
-        let span = Self::expr_span(e).clone();
-        let src = e.ty();
-        let zero = match &src {
-            Type::Bool
-            | Type::Char
-            | Type::SChar
-            | Type::UChar
-            | Type::Char8
-            | Type::Char16
-            | Type::Char32
-            | Type::Short
-            | Type::UShort
-            | Type::Int
-            | Type::UInt
-            | Type::Long
-            | Type::ULong
-            | Type::LongLong
-            | Type::ULongLong
-            | Type::Int128
-            | Type::UInt128
-            | Type::Enum(..) => Expr::Int {
-                v: 0,
-                span: span.clone(),
-                ty: src.clone(),
-            },
-            Type::Ptr(to) => Expr::Int {
-                v: 0,
-                span: span.clone(),
-                ty: Type::Ptr(to.clone()),
-            },
-            Type::Float => Expr::Float {
-                c: FloatConst::F32(0.0),
-                span: span.clone(),
-                ty: Type::Float,
-            },
-            Type::Double => Expr::Float {
-                c: FloatConst::F64(0.0),
-                span: span.clone(),
-                ty: Type::Double,
-            },
-            Type::LongDouble => Expr::Float {
-                c: FloatConst::LongDouble(crate::float80::from_f64(0.0)),
-                span: span.clone(),
-                ty: Type::LongDouble,
-            },
-            _ => return false,
-        };
-        let cmp = Expr::Binop {
-            op: BinOp::Ne,
-            l: Box::new(e.clone()),
-            r: Box::new(zero),
-            span: span.clone(),
-            ty: Type::Int,
-        };
-        self.gen_expr(&cmp, dst);
-        true
-    }
-
     /// gen_expr 中 Expr::Cast arm 的搬迁体, 逐字复制, 未改逻辑。
     pub fn gen_expr_cast(&mut self, ty: &Type, e: &Expr, dst: u8) {
         // 转型到 `void`：值被丢弃，只需为副作用求值。
@@ -94,7 +28,7 @@ impl Codegen {
         // volatile」只能由声明定。实测后果：`(void)(vglob_token)` 这种丢弃值的 volatile 读
         // 被误删（新用例在 -O0 红：对 `vglob_token` 的引用从 1 条变成 0 条）。所以这条规则
         // 住在 AST 层（声明完备的那一层）：`opt.rs` 的 `prune_dead_stores` 另走
-        // `discarded_statement_is_dead`，详见报告 §3.30。
+        // `discarded_statement_is_dead`，详见。
         if matches!(*ty, Type::Void) {
             if !matches!(e, Expr::Int { .. } | Expr::Char { .. } | Expr::Float { .. }) {
                 self.gen_expr(e, dst);
@@ -111,26 +45,6 @@ impl Codegen {
             return;
         }
         let src_ty = e.ty();
-        // 同内型的 `_Complex` → `_Complex` 不改变值表示: 源已按 complex rvalue
-        // 约定交付 (`rax = 分量对地址`), 直接转发。**不能**落
-        // `gen_same_size_bitcast` —— 那条把 rax 当**标量值**抄进临时槽, 于是把
-        // 地址写进分量对 (`(__complex__ int)4i` 的实部会变成栈地址, 实测
-        // `complex_inner_matrix.c` 的 BACK-CX-I 打出 0x7ffc…)。
-        if let Type::Complex(dc) = ty {
-            if let Type::Complex(sc) = &src_ty {
-                if sc.base == dc.base {
-                    self.gen_expr(e, dst);
-                    return;
-                }
-            }
-        }
-        // [conv.bool]/1：到 `bool` 的转换**只有一条实现** —— 与「该类型的零」做不等比较。
-        // 过去这条由下面两个通用臂代管：整型/指针走窄化 (`and dst,0xFF`)，浮点走
-        // `emit_float_to_unsigned`（截断再 `and 0xFF`），于是 `(bool)3.5` 得 3、
-        // `(bool)5` 得 5、`(bool)p` 得地址低字节 —— C 与 C++ 同一实测。
-        if matches!(ty, Type::Bool) && self.gen_bool_convert(e, dst) {
-            return;
-        }
         // 标量整数→向量 (同尺寸): 直接用 movq 将 GP 寄存器值移入 XMM
         // 然后存到临时槽, 供后续 aggregate assign 使用
         if let Type::Vector(_, _) = ty {
@@ -171,7 +85,7 @@ impl Codegen {
                 let sz = src_ty.size();
                 match sz {
                     1 => {
-                        // P11: movzx eax, byte [rax] via MovExt mem typed.
+                        // movzx eax, byte [rax] via MovExt mem typed.
                         self.emit_insn(&Insn::mov_ext_mem(
                             false,
                             crate::codegen::shared::asm_operand::Width::B8,
@@ -182,7 +96,7 @@ impl Codegen {
                         ));
                     },
                     2 => {
-                        // P11: movzx eax, word [rax] via MovExt mem typed.
+                        // movzx eax, word [rax] via MovExt mem typed.
                         self.emit_insn(&Insn::mov_ext_mem(
                             false,
                             crate::codegen::shared::asm_operand::Width::B16,
@@ -265,7 +179,7 @@ impl Codegen {
                 return;
             }
         }
-        // ── 标量 → _Complex (C6.3.1.8p1): 实部 = 转换后的标量, 虚部 = +0 ───
+        // 标量 → _Complex (C6.3.1.8p1): 实部 = 转换后的标量, 虚部 = +0
         // 旧实现在这条轴上没有任何臂, 两种坏法:
         //   1) 源与目标恰好同宽 (`double` → `_Complex float` 都是 8B) 被
         //      [`Self::gen_same_size_bitcast`] 当成对象表示重铸接走 —— 语义是
@@ -283,7 +197,7 @@ impl Codegen {
             // 标量 → 复数对所有内型同一条轴（含整数内型 `_Complex short/int`）：
             // 值语义都是「实部 = 转换后的标量、虚部 = +0」，交付都是同一份
             // complex rvalue 约定（`result_off` + rax = 带地址，见 aggregate.rs
-            // 的整数内型分支）。旧写法只接管浮点内型，整数内型落到
+            // 整数内型分支）。旧写法只接管浮点内型，整数内型落到
             // `gen_same_size_bitcast`：它只是把标量的字节抄进临时槽再按 2×inner
             // 宽读回 —— 虚部是槽里的残值（`(_Complex short)1` 实部 1、虚部垃圾），
             // 且该路径要向量临时带，在没有向量类型的函数里直接 panic
@@ -314,7 +228,7 @@ impl Codegen {
                 return;
             }
         }
-        // ── _Complex → _Complex: 逐分量算术转换 (C6.3.1.8p4) ────────────────
+        // _Complex → _Complex: 逐分量算术转换 (C6.3.1.8p4)
         // 复数的**元素类型参与值表示**, 不像对象表示那样可整体位拷贝/位重铸:
         // `_Complex float` 拓宽到 `_Complex double` 必须对实部、虚部各做一次
         // cvtss2sd。旧实现在这条轴上没有任何臂: 同宽 (如 `_Complex int` →
@@ -327,45 +241,12 @@ impl Codegen {
         // 共用), 本站点不重复实现任何宽度/精度判据; 交付沿用 complex rvalue
         // 统一约定 (`finish_complex_assign_value`: 实部 @ `complex_result_off`、
         // 虚部 @ +inner、rax = 该带地址、f/d 再按目标内型重载实部到 xmm0)。
-        //
-        // D344 —— 判据只有 `complex_src_needs_convert` 一份 (标量源也返回 true)。
-        // 本站之前这里就地重写了一张「源内型 ≠ 目标内型」的表, 于是**标量 →
-        // `_Complex` 的显式转换** (`(__complex__ double)5`, GNU 的实部取该值、
-        // 虚部取 0) 整个从这条门漏掉: 同宽的落 `gen_same_size_bitcast` 位重铸,
-        // 不同宽的落末尾空操作, 实测 `_Complex double a = (__complex__ double)5;`
-        // 交 `0.00000 0.00000` (隐式同形 `= 5` 一直是对的 —— 它走的是赋值那侧的
-        // 同一个判据), 而 `int x = (__complex__ int)3;` 因为带着一个从未物化的
-        // 复数对继续走取实部那条轴, 当场 `rc=139`。
-        //
-        // 但「同宽的聚合/向量源」不在这条轴上: `(float _Complex) v2si_var` 是
-        // **位模式**交付 (两个 4 字节元素就是复数那两个分量, gcc 实测给 3.0/4.0),
-        // 不是值转换 —— 交 `gen_same_size_bitcast`。判据按源的类别划, 不按尺寸猜。
-        let src_is_value = !matches!(
-            src_ty,
-            Type::Vector(_, _)
-                | Type::Array(_, _)
-                | Type::Struct(..)
-                | Type::Union(..)
-                | Type::Func(_, _)
-        );
-        if src_is_value && Self::complex_src_needs_convert(ty, src_ty.clone()) {
-            let (Some(dst_c), Some(si)) = (match ty {
-                Type::Complex(ref c) | Type::Imaginary(ref c) => Some(c),
-                _ => None,
-            }, match src_ty {
+        if let Type::Complex(ref dst_c) = ty {
+            let src_inner = match src_ty {
                 Type::Complex(ref c) | Type::Imaginary(ref c) => Some(c.base.clone()),
                 _ => None,
-            }) else {
-                let slot = self.alloc_sret_slot(ty.size().max(16));
-                let cdst = AggDst::Local { off: slot, vla: None };
-                self.gen_aggregate_assign_to(&cdst, ty, e);
-                self.finish_complex_assign_value(&cdst, ty);
-                if dst != 0 {
-                    self.mov(dst, 0);
-                }
-                return;
             };
-            {
+            if let Some(si) = src_inner {
                 if si == dst_c.base {
                     // 同一内型: 无需任何转换, 直接按 complex rvalue 约定交付
                     // (gen_expr 已把分量写到 result_off、rax = 带地址)。
@@ -389,52 +270,8 @@ impl Codegen {
                     return;
                 }
             }
-            return;
         }
-        // D336：`_Complex` → 标量的**显式**转换与隐式交付同一条轴、同一个出处
-        // （`complex_to_scalar_take_real`：按 GCC 扩展取实部，此后源就是那个内型）。
-        // 站上之前这条只有一支 `(Complex, Int|Long|Char|Short)`，它按表达式**形状**
-        // 猜实部躺在哪：`Expr::Ident` 用 `var_offset(name)`（全局复数变量在帧里没有
-        // 槽，读到的是别的变量的字节）、`Expr::Binop` 假设「实部已在 xmm0」、其余
-        // 读 `complex_result_off`；而 `(unsigned)z` / `(double)z` / `(long double)z`
-        // 干脆在 IR 校验层就发 `E1008 unsupported cast involving complex type`
-        // （gcc 四形全收：实测 `(int)vc=3`、`(double)vc=3.7`、`(long double)vc=3.7`）。
-        if matches!(&src_ty, Type::Complex(_))
-            && (ty.is_int() || matches!(ty, Type::Float | Type::Double | Type::LongDouble))
-        {
-            // 求值一次：lvalue 直接取地址，其余按 complex rvalue 约定物化到带里 ——
-            // 两种都把「那对内存分量的地址」交付在求值基址上（与
-            // `emit_truth_flags_in` 的复数臂、`finish_complex_assign_value` 同一条约定）。
-            if !self.gen_lvalue_addr(e, Self::EVAL_BASE) {
-                self.gen_expr(e, Self::EVAL_BASE);
-            }
-            // `bool` 目标是另一条规则：[conv.bool] 用**两个分量**一起判（实测
-            // `vc = 0.0+2.5i` 时 gcc `(int)vc=0` 而 `(bool)vc=1`），且上面
-            // `gen_bool_convert` 对复数源返回 false（它只会造「与零做 Ne」的整型/
-            // 浮点零值），所以这一形必须在这里接进那份唯一判据。
-            if matches!(ty, Type::Bool) {
-                self.convert_implicit_value_in_reg(0, ty, &src_ty);
-                if dst != 0 {
-                    self.mov(dst, 0);
-                }
-                return;
-            }
-            let eff = self.complex_to_scalar_take_real(Self::EVAL_BASE, &src_ty, ty);
-            if matches!(ty, Type::Float | Type::Double | Type::LongDouble) {
-                // 内型 → 目标浮点精度（含 x87↔SSE 换轨），单一真源。
-                self.emit_scalar_to_xmm0_if_needed_ty(&eff, ty);
-                return;
-            }
-            if matches!(eff, Type::Float | Type::Double | Type::LongDouble) {
-                self.emit_implicit_float_to_int(0, &eff, ty);
-            }
-            self.reduce_assign_value_to_lvalue(0, ty, &eff);
-            if dst != 0 {
-                self.mov(dst, 0);
-            }
-            return;
-        }
-        // ── binary128 转换（单一真源）───────────────────────────────────────
+        // binary128 转换（单一真源）
         // `__float128` 的值通道是 xmm0 的 16 字节，与任何其它浮点类型都不共
         // 通道：x87 只有 80 位、SSE 只有 64 位，都装不下 113 位尾数。因此只要
         // 源或目标之一是 Float128，整条转换就在这里一次完成 —— 由
@@ -465,7 +302,7 @@ impl Codegen {
         if matches!(src_ty, Type::Array(_, _)) && self.gen_lvalue_addr(e, dst) {
             return;
         }
-        // ── a6: `long double` 交界转换集中分流（单一真源）─────────────────────
+        // `long double` 交界转换集中分流（单一真源）
         // 值通道判据只有 `float_in_st0` 一个；st(0) ↔ xmm0 / GP 寄存器的搬运
         // 全部经 special/x87_floating_point.rs 的 Layer0 原语。下面既有的
         // `(LongDouble, 整型)` 分支按 xmm0 取值，所以那一类先收窄再落回原分支。
@@ -534,7 +371,7 @@ impl Codegen {
                         | Type::ULong
                         | Type::ULongLong
                 ) {
-                    // P11: xor rdx, rdx via typed opcode.
+                    // xor rdx, rdx via typed opcode.
                     let insn = Insn::new(
                         crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
                             op: crate::codegen::x86_64::opcode::AluOp::Xor,
@@ -582,7 +419,7 @@ impl Codegen {
             // needs sign-extension.  Emit movsxd / movswx /
             // movsbw to re-interpret.
             (Type::UInt, Type::Int) => {
-                // P11: movsxd dst, dst (sign-extend 32→64) via MovExt typed.
+                // movsxd dst, dst (sign-extend 32→64) via MovExt typed.
                 use crate::codegen::x86_64::emit::gas::REG32 as GAS_REG32;
                 use crate::codegen::x86_64::emit::gas::REG64 as GAS_REG64;
                 let gas = format!(
@@ -644,7 +481,7 @@ impl Codegen {
                 src @ (Type::Int | Type::Long | Type::LongLong | Type::Char | Type::Short),
                 Type::Float,
             ) => {
-                // P11: cvtsi2ss xmm0, dst via typed Cvt2Sd. 字节与 disasm 输出均与
+                // cvtsi2ss xmm0, dst via typed Cvt2Sd. 字节与 disasm 输出均与
                 // 手写 raw_with_gas 路径逐条等价 (encoder 只在 wide||dst>=8 时发 REX).
                 let wide = matches!(src, Type::Long | Type::LongLong);
                 if wide {
@@ -667,7 +504,7 @@ impl Codegen {
                 src @ (Type::Int | Type::Long | Type::LongLong | Type::Char | Type::Short),
                 Type::Double | Type::LongDouble,
             ) => {
-                // P11: cvtsi2sd xmm0, dst via typed Cvt2Sd. 同上字节等价.
+                // cvtsi2sd xmm0, dst via typed Cvt2Sd. 同上字节等价.
                 let wide = matches!(src, Type::Long | Type::LongLong);
                 if wide {
                     self.emit_insn(&Insn::cvt2sd_reg(
@@ -782,6 +619,43 @@ impl Codegen {
                 }
                 self.emit_float_to_int_saturate(dst, &Type::LongDouble, wide);
             },
+            (Type::Complex(inner), Type::Int | Type::Long | Type::Char | Type::Short) => {
+                let is_f32 = matches!(&inner.base, Type::Float);
+                match e {
+                    Expr::Binop { .. } => {
+                        // gen_complex_binop 已将实部留在 xmm0
+                    },
+                    Expr::Ident { name, .. } => {
+                        let off = self.var_offset(&name.name);
+                        let pfx = if is_f32 { 0xF3u8 } else { 0xF2u8 };
+                        self.emit_xmm0_r13_disp(&[pfx, 0x41, 0x0F, 0x10], off);
+                    },
+                    _ => {
+                        let result_off = self.complex_result_off();
+                        let pfx = if is_f32 { 0xF3u8 } else { 0xF2u8 };
+                        self.emit_xmm0_r13_disp(&[pfx, 0x41, 0x0F, 0x10], result_off);
+                    },
+                }
+                if is_f32 {
+                    // cvttss2si eax, xmm0 — dst/gpr 固定 0, encoder 字节与手写等价.
+                    self.emit_insn(&Insn::cvt2sd_reg_b32(
+                        false,
+                        crate::codegen::x86_64::opcode::SimdWidth::SS,
+                        0,
+                        0,
+                    ));
+                } else {
+                    self.emit_insn(&Insn::cvt2sd_reg_b32(
+                        false,
+                        crate::codegen::x86_64::opcode::SimdWidth::SD,
+                        0,
+                        0,
+                    ));
+                }
+                if dst != 0 {
+                    self.mov(dst, 0);
+                }
+            },
             // float ↔ double
             (Type::Float, Type::Double | Type::LongDouble) => {
                 // cvtss2sd xmm0, xmm0 (F3 0F 5A C0)
@@ -807,7 +681,7 @@ impl Codegen {
             (src @ (Type::Bool | Type::UChar | Type::UShort | Type::UInt), Type::Float) => {
                 // 零扩展: 截断到源宽度, 高 32 位自动清零
                 self.emit_zero_extend(dst, src);
-                // P11: cvtsi2ss xmm0, dst via Cvt2Sd typed (REX.W=0x48|B when dst>=8).
+                // cvtsi2ss xmm0, dst via Cvt2Sd typed (REX.W=0x48|B when dst>=8).
                 let dst_name = crate::codegen::x86_64::abi::regnames::att_name_of_num(dst, 64)
                     .unwrap_or_else(|| "%rax".to_string());
                 let gas = format!("cvtsi2ss {}, %xmm0", dst_name);
@@ -821,7 +695,7 @@ impl Codegen {
                 Type::Double | Type::LongDouble,
             ) => {
                 self.emit_zero_extend(dst, src);
-                // P11: cvtsi2sd xmm0, dst via Cvt2Sd typed.
+                // cvtsi2sd xmm0, dst via Cvt2Sd typed.
                 let dst_name = crate::codegen::x86_64::abi::regnames::att_name_of_num(dst, 64)
                     .unwrap_or_else(|| "%rax".to_string());
                 let gas = format!("cvtsi2sd {}, %xmm0", dst_name);
@@ -849,12 +723,9 @@ impl Codegen {
             // 单一真源 `emit_float_to_unsigned` —— 用 64 位有符号截断转换再按
             // 目标宽度截断 (旧实现在此手写 32 位 cvtt + 饱和, 会把 [2^31,2^32)
             // 夹成 INT_MAX), 负源值钳 0。
-            (
-                src @ (Type::Float | Type::Double | Type::LongDouble),
-                Type::Bool,
-            ) => {
+            (src @ (Type::Float | Type::Double | Type::LongDouble), Type::Bool) => {
                 // 浮点 → _Bool 是 `(value != 0)`（NaN 算真），不是「先截断成整数」：
-                // `(_Bool)0.5` 必须为真（gcc 为真，§5.30 夹具 `boolwide.c`）。
+                // `(_Bool)0.5` 必须为真（gcc 为真，夹具 `boolwide.c`）。
                 // 值已在 xmm0（LongDouble 在 `src_is_ld` 段已落 f64，不做二次弹出）。
                 self.emit_xmm0_to_bool(dst, src);
             },
@@ -883,11 +754,11 @@ impl Codegen {
                     Type::Bool => {
                         // `_Bool` 不是「无符号 1 字节整数」：C11 6.3.1.2p1 要求
                         // `(value != 0)` 归一化，而 `and $0xFF` 把 0x200 抹成 0
-                        // (§5.30: `(_Bool)0x200` 实测得 0，gcc 得 1)。
+                        // (: `(_Bool)0x200` 实测得 0，gcc 得 1)。
                         self.emit_normalize_bool(dst);
                     },
                     Type::UChar => {
-                        // P11: and dst64, 0xFF via AluRm B64 imm32 typed (REX.W=0x48|B).
+                        // and dst64, 0xFF via AluRm B64 imm32 typed (REX.W=0x48|B).
                         self.emit_insn(&Insn::alu_rm_reg_imm32_b64(
                             0x4, /* /4=and */
                             dst, 0xFF,
@@ -917,7 +788,7 @@ impl Codegen {
                         }
                     },
                     Type::UShort => {
-                        // P11: and dst64, 0xFFFF via AluRm B64 imm32 typed.
+                        // and dst64, 0xFFFF via AluRm B64 imm32 typed.
                         self.emit_insn(&Insn::alu_rm_reg_imm32_b64(
                             0x4, /* /4=and */
                             dst, 0xFFFF,
@@ -925,7 +796,7 @@ impl Codegen {
                     },
                     Type::UInt => {
                         // mov eax, eax (32位零扩展到64位)
-                        // P11: via MovRm B32 typed (self-MODRM, REX.R+B=0x05 when dst>=8).
+                        // via MovRm B32 typed (self-MODRM, REX.R+B=0x05 when dst>=8).
                         use crate::codegen::x86_64::emit::gas::REG32 as GAS_REG32;
                         let gas = format!(
                             "mov {}, {}",
@@ -944,7 +815,7 @@ impl Codegen {
                         // movsxd dst, dst (sign-extend 32→64)
                         // 截断到 32 位后符号扩展, 供后续有符号运算
                         // (如 idiv, cmp) 使用正确的 64 位值.
-                        // P11: via MovExt typed (REX.W=1, REX.R+B self-MODRM).
+                        // via MovExt typed (REX.W=1, REX.R+B self-MODRM).
                         use crate::codegen::x86_64::emit::gas::REG32 as GAS_REG32;
                         use crate::codegen::x86_64::emit::gas::REG64 as GAS_REG64;
                         let gas = format!(
@@ -988,7 +859,7 @@ impl Codegen {
                     match dst_bits {
                         8 => {
                             // movzbl %al, %eax (截断到 8 位, 零扩展到 32 位)
-                            // P11: MovExt encode 自动处理 REX (dst>=8 → REX.R+B=0x04+0x01=0x05).
+                            // MovExt encode 自动处理 REX (dst>=8 → REX.R+B=0x04+0x01=0x05).
                             let insn = Insn::new(
                                 crate::codegen::x86_64::opcode::X86_64Opcode::MovExt {
                                     rip_relative: false,
@@ -1031,7 +902,7 @@ impl Codegen {
                         },
                         32 => {
                             // mov dst32, dst32 (截断到 32 位, 零扩展到 64 位)
-                            // P11: via MovRm B32 typed (self-MODRM, REX.R+B=0x05 when dst>=8).
+                            // via MovRm B32 typed (self-MODRM, REX.R+B=0x05 when dst>=8).
                             self.emit_insn(&Insn::mov_rm_reg(
                                 crate::codegen::shared::asm_operand::Width::B32,
                                 dst,

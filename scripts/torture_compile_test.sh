@@ -22,7 +22,7 @@ SKIP_FILE="$REPO_ROOT/tests/skip/torture_skip.txt"
 
 SUITE_DIR="$TORTURE_DIR/gcc/testsuite/gcc.c-torture"
 
-# ── 前置检查 ──
+# 前置检查
 if [[ ! -x "$DCC" ]]; then
     echo "错误: dcc 不存在或不可执行: $DCC" >&2
     echo "请先运行: cargo build --release" >&2
@@ -35,7 +35,7 @@ if [[ ! -d "$SUITE_DIR" ]]; then
     exit 1
 fi
 
-# ── 跳过列表 ──
+# 跳过列表
 declare -a SKIP_PATTERNS=()
 if [[ -f "$SKIP_FILE" ]]; then
     while IFS= read -r line; do
@@ -93,11 +93,11 @@ sibling_include_missing() {
     return 1
 }
 
-# ── 临时目录 ──
+# 临时目录
 TMPDIR_TORTURE=$(mktemp -d /tmp/dcc-torture-compile.XXXXXX)
 trap 'rm -rf "$TMPDIR_TORTURE"' EXIT
 
-# ── 提取 GCC dg-options 指令 (仅保留 dcc 支持的选项) ──
+# 提取 GCC dg-options 指令 (仅保留 dcc 支持的选项)
 extract_dg_options() {
     local src="$1"
     local raw_opts=""
@@ -124,7 +124,7 @@ extract_dg_options() {
 }
 export -f extract_dg_options
 
-# ── compile 测试函数 ──
+# compile 测试函数
 run_compile_test() {
     local src="$1"
     local name
@@ -157,7 +157,7 @@ run_compile_test() {
 export -f run_compile_test
 export DCC TMPDIR_TORTURE
 
-# ── 主流程 ──
+# 主流程
 echo "== GCC C Torture Suite - Compile Tests =="
 echo "   dcc: $DCC"
 echo "   suite: $SUITE_DIR/compile"

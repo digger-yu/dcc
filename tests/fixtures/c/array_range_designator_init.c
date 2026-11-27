@@ -1,7 +1,7 @@
 /*
  * GNU range designator (`[first ... last] = value`) in *static* initializers.
  *
- * 报告 §5.37：`init_list.rs` 的数组分支给范围设计符单独写了一份内联编码，
+ * `init_list.rs` 的数组分支给范围设计符单独写了一份内联编码，
  * 只认标量，聚合值被 `eval_const_expr` 当成不支持的表达式写成全 0；链式
  * 形式 `[f ... l].field` 更是直接交给 `resolve_designator`（那里 Range 固定
  * 返回 None）而被整项静默丢弃。内核 `kernel/ucount.c` 的
@@ -28,24 +28,24 @@
  */
 #include <stddef.h>
 
-/* ---- 1. 顶层 range + 聚合花括号 ------------------------------------- */
+/* 1. 顶层 range + 聚合花括号 */
 struct head {
 	void *first;
 };
 struct head table[8] = { [0 ... 7] = { .first = (void *)1 } };
 
-/* ---- 2. 链式 range `[f ... l].field` -------------------------------- */
+/* 2. 链式 range `[f ... l].field` */
 struct pair {
 	int a;
 	int b;
 };
 struct pair chain[4] = { [0 ... 3].b = 7 };
 
-/* ---- 4. 标量 range（回归） ------------------------------------------ */
+/* 4. 标量 range（回归） */
 int scalars[4] = { [0 ... 3] = 5 };
 int partial[4] = { [1 ... 2] = 9 };
 
-/* ---- 16. range + 位域元素 ------------------------------------------- */
+/* 16. range + 位域元素 */
 struct bits {
 	unsigned lo : 3;
 	unsigned hi : 5;
@@ -53,23 +53,23 @@ struct bits {
 };
 struct bits bitfields[4] = { [0 ... 3] = { .hi = 7 } };
 
-/* ---- 32. range + char 数组元素 -------------------------------------- */
+/* 32. range + char 数组元素 */
 char rows[3][6] = { [0 ... 2] = "hi" };
 
-/* ---- 64. range + 指针元素 ------------------------------------------- */
+/* 64. range + 指针元素 */
 const char *names[3] = { [0 ... 2] = "z" };
 
-/* ---- 128. range + 复合字面量元素 ------------------------------------ */
+/* 128. range + 复合字面量元素 */
 struct head lis[2] = { [0 ... 1] = (struct head){ .first = (void *)2 } };
 
-/* ---- 256. 与普通项混合 / 前跳后回退 --------------------------------- */
+/* 256. 与普通项混合 / 前跳后回退 */
 struct head mixed[6] = {
 	[4] = { .first = (void *)3 },
 	[1 ... 2] = { .first = (void *)4 },
 	[5] = { .first = (void *)5 },
 };
 
-/* ---- 512. 内核 hlist_nulls 语义 ------------------------------------- */
+/* 512. 内核 hlist_nulls 语义 */
 struct nulls_node {
 	struct nulls_node *next;
 	struct nulls_node **pprev;

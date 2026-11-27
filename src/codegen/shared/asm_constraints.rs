@@ -6,9 +6,7 @@
 // - 增强版模板占位符替换 (使用架构实际寄存器名)
 // - 架构特定模板修饰符 (%a / %P / %l / %c / %w / %x 等)
 
-// ---------------------------------------------------------------------------
 // 架构寄存器定义
-// ---------------------------------------------------------------------------
 
 /// 单个可分配寄存器
 #[derive(Clone, Debug)]
@@ -104,9 +102,7 @@ pub fn arm_reg_pool() -> ArchRegPool {
     ArchRegPool { scratch_gp: regs }
 }
 
-// ---------------------------------------------------------------------------
 // 寄存器名称辅助
-// ---------------------------------------------------------------------------
 
 fn aarch64_x_name(i: u8) -> &'static str {
     match i {
@@ -282,9 +278,7 @@ fn arm_reg_name(r: u8) -> &'static str {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 约束分类
-// ---------------------------------------------------------------------------
 
 /// 约束类型
 #[derive(Clone, Debug, PartialEq)]
@@ -335,9 +329,7 @@ pub struct ResolvedOperand {
     pub name: Option<String>,
 }
 
-// ---------------------------------------------------------------------------
 // 约束解析
-// ---------------------------------------------------------------------------
 
 /// 具名匹配约束 `[name]`（GCC 语法）：输入侧写成 `"[a]"` 表示「与名为 a 的
 /// 操作数同一寄存器/位置」，也可带备选如 `"[a],m"`。
@@ -361,7 +353,7 @@ pub fn matching_constraint_name(c: &str) -> Option<&str> {
 /// 单一真源：x86_64 发射层的两个副本（`asm/constraint.rs`、`asm/expansion.rs`）
 /// 与 SSA 往返（`ssa/build.rs` 降级成地址、`ssa/expr_rebuild.rs` 把地址包回左值）
 /// 必须用同一份判据。两边口径一旦分叉，IR 里存的是值还是地址就没人说得清 ——
-/// 错的那一侧会把 `movl %0,%1` 写进一个帧槽而不是 MMIO（报告 §5.27）。
+/// 错的那一侧会把 `movl %0,%1` 写进一个帧槽而不是 MMIO。
 pub fn constraint_prefers_memory(constraint: &str, is_inout: bool) -> bool {
     if constraint.is_empty() {
         return false;
@@ -424,13 +416,13 @@ pub fn constraint_is_immediate_only(constraint: &str) -> bool {
 /// 必响，并在 WARN 报告路径上打穿任务栈。
 pub fn immediate_letter_range(letter: char) -> Option<(i128, i128)> {
     Some(match letter {
-        'I' => (0, 31),           // 32 位移位量
-        'J' => (0, 63),           // 64 位移位量
-        'K' => (0xff, 0xff),      // 恰好 0xff
-        'L' => (0xffff, 0xffff),  // 恰好 0xffff
-        'M' => (0, 3),            // lea 的 scale
-        'N' => (0, 255),          // out 的端口号
-        'O' => (0, 0x7fff_ffff),  // imm31
+        'I' => (0, 31),          // 32 位移位量
+        'J' => (0, 63),          // 64 位移位量
+        'K' => (0xff, 0xff),     // 恰好 0xff
+        'L' => (0xffff, 0xffff), // 恰好 0xffff
+        'M' => (0, 3),           // lea 的 scale
+        'N' => (0, 255),         // out 的端口号
+        'O' => (0, 0x7fff_ffff), // imm31
         _ => return None,
     })
 }
@@ -476,7 +468,9 @@ pub fn immediate_text_fits(constraint: &str, text: &str) -> bool {
     let t = text.trim().strip_prefix('$').unwrap_or(text.trim());
     let parsed = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("-0x")) {
         let neg = t.starts_with('-');
-        i128::from_str_radix(hex, 16).ok().map(|v| if neg { -v } else { v })
+        i128::from_str_radix(hex, 16)
+            .ok()
+            .map(|v| if neg { -v } else { v })
     } else {
         t.parse::<i128>().ok()
     };
@@ -636,7 +630,7 @@ pub fn parse_single_constraint(c: &str) -> ConstraintKind {
 
 /// Check if a constraint string is supported by the compiler.
 /// Returns None if supported, or Some(reason) if unsupported.
-/// P0-5: early validation rejects unsupported operand patterns
+/// early validation rejects unsupported operand patterns
 /// before codegen, producing clear error messages.
 ///
 /// Extended constraint coverage: accepts all GCC single-letter
@@ -750,7 +744,9 @@ pub fn resolve_asm_operands(
         }
     }
     let named_kind = |c: &str| -> Option<ConstraintKind> {
-        matching_constraint_name(c).and_then(|n| name_index.get(n)).map(|&i| ConstraintKind::Matched(i))
+        matching_constraint_name(c)
+            .and_then(|n| name_index.get(n))
+            .map(|&i| ConstraintKind::Matched(i))
     };
 
     // 第一遍: 处理输出
@@ -848,9 +844,7 @@ fn alloc_reg(pool: &ArchRegPool, used: &[u8]) -> Option<AllocReg> {
         .cloned()
 }
 
-// ---------------------------------------------------------------------------
 // 增强版模板替换
-// ---------------------------------------------------------------------------
 
 /// 解析标签后的偏移表达式 (支持复杂表达式)
 ///
@@ -1185,9 +1179,7 @@ pub fn strip_asm_quotes(s: &str) -> &str {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 测试
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -1426,9 +1418,7 @@ mod tests {
         assert!(errors[1].contains("**"));
     }
 
-    // -----------------------------------------------------------------------
     // x86 特定寄存器约束测试
-    // -----------------------------------------------------------------------
 
     #[test]
     fn parse_x86_fixed_reg_a() {
@@ -1644,7 +1634,7 @@ mod tests {
         assert!(ops[0].reg.is_some());
     }
 
-    // --- Early-clobber (&) and commutative (%) prefix tests ---
+    // Early-clobber (&) and commutative (%) prefix tests
 
     #[test]
     fn parse_early_clobber_output() {
@@ -1688,7 +1678,7 @@ mod tests {
         assert!(validate_constraint("%0").is_none());
     }
 
-    // --- Complex asm goto label expression tests ---
+    // Complex asm goto label expression tests
 
     #[test]
     fn label_expr_hex_offset() {

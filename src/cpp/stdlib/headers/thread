@@ -1,16 +1,10 @@
-#pragma once
 // <thread> - dcc++ C++ 标准库 (M18)
 //
 // std::thread 包装 pthread. 线程入口是 void* (*)(void*) 函数指针.
 // 成员函数需要用 C 兼容 thunk 适配 (dcc++ 不会自动生成, 用户自己
 // 写一个 free function 取 this).
-//
-// D183-1 (自包含): `this_thread::sleep_for(duration)` 用的 `std::duration`
-// 来自 <chrono>; 引号形式是刻意的 (替身头之间的包含必须落在替身层自己这份
-// 文件上 —— 尖括号形式在 g++ 下会解析到 libstdc++ 的 <chrono>, 那里根本没有
-// 替身层这份 `std::duration`, 于是判据测的不是替身层).
 
-#include "chrono"
+#include <chrono>
 
 extern "C" {
     struct dccpp_thread;
@@ -33,13 +27,8 @@ namespace std {
         thread(dccpp_thread_fn fn, void* arg) : p_(dccpp_thread_new(fn, arg)), joined_(0) {}
         ~thread() { if (p_ && !joined_) dccpp_thread_free(p_); }
 
-        // D183-2 (签名): 这里原本写 `thread(const thread&) = 0;` —— `= 0` 只能
-        // 用在**虚函数**上声明纯虚, 用在非虚成员上是 ill-formed (g++ 报
-        // "initializer specified for non-virtual method"). 标准禁用拷贝的形状是
-        // `= delete` ([dcl.fct.def.delete]), dcc 已支持 (见 <ranges> 里既有的
-        // `= delete` 写法).
-        thread(const thread&) = delete;
-        thread& operator=(const thread&) = delete;
+        thread(const thread&) = 0;
+        thread& operator=(const thread&) = 0;
 
         int joinable() const { return p_ != 0 && !joined_; }
 

@@ -8,7 +8,7 @@
  *                : "b" (n.low), "c" (n.high)
  *                : "memory");
  *
- * 这条指令有两个容易一起犯的错（报告 §5.20）：
+ * 这条指令有两个容易一起犯的错：
  *
  *   1. `0F C7 /1` 不带 REX.W 就是 **cmpxchg8b**（比较 EDX:EAX、交换 8 字节），
  *      带着 REX.W 才是 cmpxchg16b（比较 RDX:RAX、交换 16 字节）。旧实现的
@@ -65,7 +65,7 @@ int main(void) {
     halves old;
     halves neu;
 
-    /* ---- 成功路径：内存 == old，必须换成 new ---- */
+    /* 成功路径：内存 == old，必须换成 new */
     cell.lo = 0x1111111122222222UL;
     cell.hi = 0x3333333344444444UL;
     old.lo = 0x1111111122222222UL;
@@ -81,7 +81,7 @@ int main(void) {
     /* 4: 高 64 位也换了 —— cmpxchg8b 只动低 8 字节，这一位会红 */
     check(cell.hi == neu.hi, 4);
 
-    /* ---- 失败路径：内存 != old，必须原封不动 ---- */
+    /* 失败路径：内存 != old，必须原封不动 */
     cell.lo = 0xaaaaaaaaaaaaaaaaUL;
     cell.hi = 0xbbbbbbbbbbbbbbbbUL;
 

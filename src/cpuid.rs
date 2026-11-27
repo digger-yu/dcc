@@ -1,6 +1,6 @@
 // src/cpuid.rs - CPU 指令集特性动态检测
 //
-// 第一性原理: 编译器应知道当前 CPU 能跑什么指令, 而不是硬编码默认值.
+// 编译器应知道当前 CPU 能跑什么指令, 而不是硬编码默认值.
 // 通过 x86 CPUID 指令在运行时检测 AVX/AVX2/AVX-512/CET 等特性.
 // 非 x86 平台返回空特性集 (由 Target::resolve 按架构决定默认值).
 
@@ -11,7 +11,7 @@
 /// 非 x86 平台全部为 false.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CpuFeatures {
-    // --- CPUID leaf 1, ECX ---
+    // CPUID leaf 1, ECX
     pub sse3: bool,
     pub pclmulqdq: bool,
     pub ssse3: bool,
@@ -23,7 +23,7 @@ pub struct CpuFeatures {
     pub f16c: bool,
     pub fma: bool,
 
-    // --- CPUID leaf 7 sub-leaf 0, EBX ---
+    // CPUID leaf 7 sub-leaf 0, EBX
     pub bmi1: bool,
     pub avx2: bool,
     pub bmi2: bool,
@@ -31,35 +31,28 @@ pub struct CpuFeatures {
     pub avx512f: bool,
     pub avx512dq: bool,
     pub avx512_ifma: bool,
-    // `avx512pf`/`avx512er` 是 Knights Landing/Knights Mill 的硬件位
-    // (CPUID.(7,0):EBX#26/#27)。它们**故意留在这里**，即使 `__builtin_cpu_supports`
-    // 已经不再接受这两个名字（gcc 14 把它们从 `isa_names_table` 删了）：本文件是**解码
-    // 层**，回答的是「这台机器的 CPUID 报了哪一位」，与「编译器对外接受哪些 builtin
-    // 名字」是两个不同的问题，答案本来就不该相等。要裁剪的是名字边界
-    // （`semantics::cpu_isa::FEATURES`，`emit_cpu_supports` 以它的 `lookup` 为唯一判据），
-    // 不是这里 —— 把解码删掉只会让 `-v` 的 `dcc: cpu features:` 少报真实的硬件能力。
     pub avx512pf: bool,
     pub avx512er: bool,
     pub avx512cd: bool,
     pub avx512bw: bool,
     pub avx512vl: bool,
 
-    // --- CPUID leaf 7 sub-leaf 0, ECX ---
+    // CPUID leaf 7 sub-leaf 0, ECX
     pub avx512_vbmi: bool,
     pub avx512_vbmi2: bool,
     pub avx512_vnni: bool,
     pub avx512_bitalg: bool,
     pub avx512_vpopcntdq: bool,
 
-    // --- AVX-VNNI (VEX form, non-512) ---
+    // AVX-VNNI (VEX form, non-512)
     // CPUID leaf 7 **sub-leaf 1**, EAX[bit 4]（旧代码错读子叶 0 的 ECX#4 = OSPKE，已修）
     pub avx_vnni: bool, // CPUID leaf 7 **sub-leaf 1**, EAX[bit 4]（不是子叶 0 的 ECX#4）
 
-    // --- CPUID leaf 7 sub-leaf 0, EDX ---
+    // CPUID leaf 7 sub-leaf 0, EDX
     pub avx512_4vnniw: bool,
     pub avx512_4fmaps: bool,
 
-    // --- CET (Control-flow Enforcement Technology) ---
+    // CET (Control-flow Enforcement Technology)
     pub cet_ss: bool, // CPUID leaf 7, ECX[bit 7]: CET_SS
     /// CPUID leaf 7, EDX[bit 14]: SERIALIZE（序列化合约指令）
     pub serialize: bool,
@@ -67,15 +60,15 @@ pub struct CpuFeatures {
     pub clwb: bool,
     pub cet_ibt: bool, // CPUID leaf 7, EDX[bit 20]: CET_IBT
 
-    // --- AVX10 (CPUID leaf 7 sub-leaf 1) ---
+    // AVX10 (CPUID leaf 7 sub-leaf 1)
     pub avx10_1: bool,   // AVX10.1 support: leaf 7 sub-1 EDX[bit 19]
     pub avx10_256: bool, // AVX10.1-256: leaf 7 sub-1 EBX[bit 17]
     pub avx10_512: bool, // AVX10.1-512: leaf 7 sub-1 EBX[bit 18]
 
-    // --- APX Foundation ---
+    // APX Foundation
     pub apx_f: bool, // CPUID leaf 7 sub-1 EDX[bit 21]
 
-    // --- 其他 ---
+    // 其他
     pub movbe: bool,   // CPUID leaf 1, ECX[bit 22]
     pub xsave: bool,   // CPUID leaf 1, ECX[bit 26]
     pub osxsave: bool, // CPUID leaf 1, ECX[bit 27]
@@ -374,7 +367,7 @@ fn detect_x86() -> CpuFeatures {
         // AVX-VNNI (VEX form) 的真位在 **CPUID leaf 7 子叶 1 的 EAX#4**（`cpufeatures.h`
         // word 12 bit 4），不是子叶 0 的 ECX#4 —— 那一位是 **OSPKE**（CET  supervisor
         // mode 存在位），与 AVX-VNNI 无关；旧代码读在那里，任何带 CET 而无 AVX-VNNI
-        // 的机器都会被报成真，而带 AVX-VNNI 的旧机器会被报成假。门控也不是 `avx` 而是
+        // 机器都会被报成真，而带 AVX-VNNI 的旧机器会被报成假。门控也不是 `avx` 而是
         // XCR0 的 SSE+YMM 两位（0x6），与 `semantics::cpu_isa` 那张表同一口径。
         // 本字段因此在子叶 1 的块里赋值（见下）。
         feats.avx512_bitalg = bit(ecx7, 12) && feats.avx512f;

@@ -1,4 +1,3 @@
-#pragma once
 // <coroutine> - dcc++ C++20 协程标准库桩头
 // 协程支持: coroutine_handle, coroutine_traits, suspend_always, suspend_never.
 //

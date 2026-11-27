@@ -1,5 +1,5 @@
 #!/bin/bash
-# callee-saved 按需化（报告 §5.42）的帧收益 A/B。
+# callee-saved 按需化的帧收益 A/B。
 #
 # 用法: bash scripts/frame_cs_plan_ab.sh <构建树> <对象相对路径...>
 #   bash scripts/frame_cs_plan_ab.sh /root/pvh-lmc3 \

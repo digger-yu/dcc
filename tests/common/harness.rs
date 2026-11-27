@@ -446,14 +446,23 @@ pub(crate) fn run_gcc_cross_check_opt(name: &str, source: &str, dcc_flags: &[&st
 /// `impossible constraint in 'asm'` —— GCC 在 -O0 的展开不把常量传给 asm 操作数。
 /// 拿这种夹具跑「gcc -O0 对照」只会测到 gcc 的报错，而内核的真实档位是 -O2，
 /// 所以两侧必须同档跑。返回两边一致的退出码供调用方再断言具体值。
-pub(crate) fn run_gcc_cross_check_both_opts(name: &str, source: &str, gcc_flags: &[&str], dcc_flags: &[&str]) -> i32 {
+pub(crate) fn run_gcc_cross_check_both_opts(
+    name: &str,
+    source: &str,
+    gcc_flags: &[&str],
+    dcc_flags: &[&str],
+) -> i32 {
     let dir = std::env::temp_dir();
     let pid = temp_tag();
     let gsrc = dir.join(format!("dcc-xboth-{name}-{pid}.c"));
     let gexe = dir.join(format!("dcc-xboth-{name}-{pid}.gcc"));
     fs::write(&gsrc, source).expect("write C fixture for gcc");
     let mut gbuild = Command::new("gcc");
-    gbuild.args(gcc_flags).args(["-std=gnu2x", "-w", "-o"]).arg(&gexe).arg(&gsrc);
+    gbuild
+        .args(gcc_flags)
+        .args(["-std=gnu2x", "-w", "-o"])
+        .arg(&gexe)
+        .arg(&gsrc);
     let gbuild = gbuild.output().expect("run gcc");
     let (dbuild, dexe) = run_compile_and_run_flags(name, source, dcc_flags);
     let _ = fs::remove_file(&gsrc);
@@ -481,7 +490,8 @@ pub(crate) fn run_gcc_cross_check_both_opts(name: &str, source: &str, gcc_flags:
         dcc_flags.join(" ")
     );
     assert_eq!(
-        gcode, dcode,
+        gcode,
+        dcode,
         "{name}: gcc({}) 与 dcc({}) 的退出码不一致",
         gcc_flags.join(" "),
         dcc_flags.join(" ")
@@ -492,7 +502,7 @@ pub(crate) fn run_gcc_cross_check_both_opts(name: &str, source: &str, gcc_flags:
 /// 带环境变量与档位的汇编输出：给「某条 pass 是否真的改变了产物」这类断言用。
 ///
 /// 为什么必须有它：一次 pass 接进管线后，单测全绿并不能证明它到达了产物
-/// （这条教训来自旧 P16：接入点放在管线末尾时，开与关的汇编逐字节相同）。唯一可信的证据是「关掉它，产物不一样」，
+/// （接入点放在管线末尾时，开与关的汇编逐字节相同）。唯一可信的证据是「关掉它，产物不一样」，
 /// 而这需要一个能传 `DCC_OPT_SKIP` 的编译入口。
 ///
 /// 返回 `(汇编文本, stderr)`：stderr 一并给出，是因为「诊断里说绑了谁」与「产物是否
@@ -696,40 +706,6 @@ pub(crate) fn tool_exists(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// 本机 gcc 若没装 sanitizer runtime（`-print-file-name=libasan_preinit.o`
-/// 只回名字、不回路径），返回发行版 gcc 库目录的 `-B` 参数；否则返回空。
-/// 供测试里**直接调用 gcc 链接**的那几处使用（dcc 自己链接时 driver 已兜底）。
-pub(crate) fn sanitizer_gcc_extra_args() -> Vec<String> {
-    let out = match Command::new("gcc")
-        .args(["-print-file-name=libasan_preinit.o"])
-        .output()
-    {
-        Ok(o) => o,
-        Err(_) => return Vec::new(),
-    };
-    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if std::path::Path::new(&p).is_absolute() && std::path::Path::new(&p).exists() {
-        return Vec::new();
-    }
-    let base = std::path::Path::new("/usr/lib/gcc/x86_64-linux-gnu");
-    let mut vers: Vec<String> = match std::fs::read_dir(base) {
-        Ok(rd) => rd
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|v| {
-                let d = base.join(v);
-                d.join("libasan_preinit.o").exists() || d.join("libubsan_preinit.o").exists()
-            })
-            .collect(),
-        Err(_) => return Vec::new(),
-    };
-    vers.sort();
-    match vers.last() {
-        Some(v) => vec![format!("-B{}/", base.join(v).display())],
-        None => Vec::new(),
-    }
-}
-
 pub(crate) fn qemu_runtime_target(
     name: &str,
     target: &str,
@@ -741,26 +717,6 @@ pub(crate) fn qemu_runtime_target(
         eprintln!("skip {target} runtime: {qemu} not found");
         return None;
     }
-    // 非宿主目标要能链接出可执行文件, 必须有该目标的 gcc (dcc::driver::cross_linker_prefix)。
-    // 缺它时链接期会报 `Relocations in generic ELF (EM: ...)` —— 那是**环境不具备**,
-    // 不是后端 ABI 错, 所以这里诚实跳过而不是让它红。
-    let arch = dcc::cli::TargetTriple::parse(target)
-        .ok()
-        .map(|t| t.arch)
-        .unwrap_or(dcc::cli::TargetTriple::host().arch);
-    if arch != dcc::cli::TargetTriple::host().arch {
-        if let Some(prefix) = dcc::driver::cross_linker_prefix(arch) {
-            let cross_gcc = format!("{prefix}gcc");
-            if !tool_exists(&cross_gcc) {
-                eprintln!("skip {target} runtime: {cross_gcc} not found (交叉工具链未安装)");
-                return None;
-            }
-        }
-    }
-    run_qemu(name, target, qemu, expected, source)
-}
-
-fn run_qemu(name: &str, target: &str, qemu: &str, expected: i32, source: &str) -> Option<()> {
     let dir = std::env::temp_dir();
     let source_path = dir.join(format!("dcc-{name}-{}.c", temp_tag()));
     let exe_path = dir.join(format!("dcc-{name}-{}", temp_tag()));
@@ -777,15 +733,10 @@ fn run_qemu(name: &str, target: &str, qemu: &str, expected: i32, source: &str) -
         "target {target}: compile failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let mut q = Command::new(qemu);
-    // qemu 需要目标 sysroot 才能找到 `ld-linux-<arch>.so.1`; 不传 `-L` 会得到
-    // `Could not open '/lib/ld-linux-aarch64.so.1'` + 退出码 255, 那样测的是
-    // "qemu 能否启动" 而不是后端的 ABI。
-    let sysroot = format!("/usr/{target}");
-    if std::path::Path::new(&sysroot).exists() {
-        q.arg("-L").arg(&sysroot);
-    }
-    let run = q.arg(&exe_path).output().expect("run qemu");
+    let run = Command::new(qemu)
+        .arg(&exe_path)
+        .output()
+        .expect("run qemu");
     let _ = fs::remove_file(&exe_path);
     assert_eq!(
         run.status.code().unwrap_or(-1),
@@ -825,6 +776,21 @@ pub(crate) fn assert_bytes_present(text: &[u8], needle: &[u8], label: &str) {
     );
 }
 
+/// 与 `assert_bytes_present` 相同，但允许 needle 里的某些字节是通配（`None`）。
+///
+/// 用于「指令存在性」判据：`mov %rbx, disp8(%r13)` 的 disp8 由帧布局决定，
+/// 布局调整时判据不该跟着改；要钉的是这条保存本身没被 patch 成 nop。
+pub(crate) fn assert_bytes_present_pattern(text: &[u8], needle: &[Option<u8>], label: &str) {
+    let ok = text
+        .windows(needle.len())
+        .any(|w| w.iter().zip(needle).all(|(b, n)| n.is_none_or(|n| *b == n)));
+    assert!(
+        ok,
+        "missing {label} bytes {:02x?} in .text",
+        needle.iter().map(|b| b.unwrap_or(0)).collect::<Vec<u8>>()
+    );
+}
+
 pub(crate) fn assert_disasm_present(disasm: &str, needle: &str) {
     assert!(disasm.contains(needle), "missing disassembly pattern `{needle}`:\n{disasm}");
 }
@@ -849,116 +815,43 @@ pub(crate) fn run_cpp_object_test(
     (output, object_path)
 }
 
-/// M51: 用主机 g++ 把 dcc 产出的 .o 链接成可执行文件并运行, 返回退出码.
+/// 用主机 g++ 把 dcc 产出的 .o 链接成可执行文件并运行, 返回退出码.
 /// 链接失败返回 -2, 主机没有 g++ 返回 -100 (便于和夹具自身的断言退出码区分).
 #[allow(dead_code)]
 pub(crate) fn host_link_cpp_object_and_run(name: &str, object: &std::path::Path) -> i32 {
-    host_link_cpp_object_and_run_capture(name, object).0
-}
-
-/// `nm -S --defined-only` 的 (类型, 名字, 尺寸) 三元组.
-///
-/// 供夹具断言「该重载**有定义**」而不是只看到一条调用: 只按字符串 grep 会把
-/// `U` 与 `W` 混在一起, 尺寸也读不出来.
-#[allow(dead_code)]
-pub(crate) fn defined_symbols(object: &std::path::Path) -> Vec<(String, String, u64)> {
-    let out = Command::new("nm")
-        .args(["-S", "--defined-only"])
+    if Command::new("g++").arg("--version").output().is_err() {
+        return -100;
+    }
+    let dir = std::env::temp_dir();
+    let exe = dir.join(format!("dcc-m51-link-{name}-{}.bin", temp_tag()));
+    let link = Command::new("g++")
+        .arg("-o")
+        .arg(&exe)
         .arg(object)
         .output()
-        .expect("run nm");
-    assert!(
-        out.status.success(),
-        "nm 失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let _addr = fields.next()?;
-            let size = u64::from_str_radix(fields.next()?, 16).ok()?;
-            let ty = fields.next()?.to_string();
-            let name = fields.next()?.to_string();
-            Some((ty, name, size))
-        })
-        .collect()
-}
-
-/// 与 [`host_link_cpp_object_and_run`] 同一座链接通道, 但把运行期 stdout 一并交回:
-/// 夹具的判据是输出文本时走这一座.
-#[allow(dead_code)]
-pub(crate) fn host_link_cpp_object_and_run_capture(
-    name: &str,
-    object: &std::path::Path,
-) -> (i32, String) {
-    link_and_run_cpp_object(name, object, false)
-}
-
-/// 同上, 并额外链上 dcc 的 C++ 运行时 (`src/cpp/stdlib/runtime/dccpp_runtime.c`).
-///
-/// `dcc -c` 不打包运行时; 用到 `std::string` 这类替身头的夹具会引用
-/// `dccpp_string_*`, 只经宿主 g++ 链接会留 undefined reference.
-/// 运行时必须用 **C 编译器** 预编: 把 `.c` 直接丢给 g++ 会按 C++ mangling
-/// `dccpp_*`, 反而自造 undefined reference (与
-/// `tests/cpp_abi_gcc_cross_check.rs` / `scripts/cpp_abi_gcc_cross_check.sh` 同一理由).
-#[allow(dead_code)]
-pub(crate) fn host_link_cpp_object_and_run_capture_with_runtime(
-    name: &str,
-    object: &std::path::Path,
-) -> (i32, String) {
-    link_and_run_cpp_object(name, object, true)
-}
-
-fn link_and_run_cpp_object(
-    name: &str,
-    object: &std::path::Path,
-    with_runtime: bool,
-) -> (i32, String) {
-    if Command::new("g++").arg("--version").output().is_err() {
-        return (-100, String::new());
-    }
-    let dir = std::env::temp_dir().join(format!("dcc-cpp-link-{name}-{}", temp_tag()));
-    let _ = fs::create_dir_all(&dir);
-    let exe = dir.join("a.out");
-    let mut link = Command::new("g++");
-    link.arg("-no-pie").arg("-o").arg(&exe).arg(object);
-    if with_runtime {
-        let rt = dir.join("dccpp_runtime.o");
-        let rt_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src/cpp/stdlib/runtime/dccpp_runtime.c");
-        let cc = std::env::var("CC_BIN").unwrap_or_else(|_| "gcc".to_string());
-        let built = Command::new(&cc)
-            .args(["-std=gnu11", "-O0", "-c", "-o"])
-            .arg(&rt)
-            .arg(&rt_src)
-            .output()
-            .expect("run cc on dccpp_runtime.c");
-        if !built.status.success() {
-            let _ = fs::remove_dir_all(&dir);
-            return (-101, String::from_utf8_lossy(&built.stderr).to_string());
-        }
-        link.arg(&rt).arg("-lstdc++");
-    }
-    let link = link.output().expect("run g++");
+        .expect("run g++");
     if !link.status.success() {
-        let _ = fs::remove_dir_all(&dir);
-        return (-2, String::from_utf8_lossy(&link.stderr).to_string());
+        let _ = fs::remove_file(&exe);
+        eprintln!("g++ link failed: {}", String::from_utf8_lossy(&link.stderr));
+        return -2;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&exe, fs::Permissions::from_mode(0o755));
     }
-    let run = Command::new(&exe).output().expect("run exe");
-    let _ = fs::remove_dir_all(&dir);
-    (
-        run.status.code().unwrap_or(-3),
-        String::from_utf8_lossy(&run.stdout).to_string(),
-    )
+    let run = Command::new(&exe)
+        // 宿主环境（IDE/agent）会注入它自带的 libstdc++ 路径；可执行文件是用系统
+        // g++ 链接的，混用两套 libstdc++ 会让 libstdc++ 的 `__dynamic_cast` 与
+        // dcc 发射的 typeinfo 布局对不上（实测 SIGSEGV），与代码生成无关。
+        .env_remove("LD_LIBRARY_PATH")
+        .output()
+        .expect("run exe");
+    let _ = fs::remove_file(&exe);
+    run.status.code().unwrap_or(-3)
 }
 
-/// M51 配套真值: 用主机 g++ **原生**编译并运行同一 C++ 夹具, 返回退出码.
+/// 配套真值: 用主机 g++ **原生**编译并运行同一 C++ 夹具, 返回退出码.
 /// 与 `host_link_cpp_object_and_run` 配对使用: 后者跑的是 dcc 产出的代码,
 /// 前者是 g++ 自己的代码, 两者退出码必须相等. 主机无 g++ 返回 -100,
 /// g++ 编译失败返回 -4 (与 dcc 侧的 -1/-2/-3 区分).
@@ -983,7 +876,11 @@ pub(crate) fn gxx_native_cpp_exit_code(name: &str, source: &str) -> i32 {
         eprintln!("g++ native compile failed: {}", String::from_utf8_lossy(&compile.stderr));
         return -4;
     }
-    let run = Command::new(&exe).output().expect("run exe");
+    // 与 `host_link_cpp_object_and_run` 同一份环境口径：两侧都不许吃注入的库路径。
+    let run = Command::new(&exe)
+        .env_remove("LD_LIBRARY_PATH")
+        .output()
+        .expect("run exe");
     let _ = fs::remove_file(&exe);
     run.status.code().unwrap_or(-3)
 }
@@ -1048,7 +945,7 @@ pub(crate) fn run_host_link_and_run_with(
     (compile, code)
 }
 
-/// 解析外部 GCC 源码树位置 (供 M7 libdecnumber / M26.6 cc1plus 两个集成用例共用).
+/// 解析外部 GCC 源码树位置 (供 libdecnumber / cc1plus 两个集成用例共用).
 ///
 /// 契约:
 ///   - `GCC_SRC` 指向真实源码树且含 `required_subdir` → `Some(tree)`;
@@ -1143,7 +1040,7 @@ pub(crate) fn run_compile_object_env(
     (output, bytes)
 }
 
-// ---------- kernel object corpus ----------
+// kernel object corpus
 
 pub(crate) fn assert_kernel_corpus_object(rel: &str, expected_symbol: &str) {
     let path = fixtures_dir().join("corpus").join(rel);
@@ -1180,7 +1077,7 @@ pub(crate) fn assert_kernel_corpus_object(rel: &str, expected_symbol: &str) {
     );
 }
 
-/// M53: 模板 / 别名模板 / 协程-awaitor 夹具的统一交叉验证.
+/// 模板 / 别名模板 / 协程-awaitor 夹具的统一交叉验证.
 ///
 /// 与 `gxx_native_cpp_exit_code` 的区别: 那个固定用 `-std=c++17`, 而本域夹具都是
 /// C++20 语法 (模板别名 / concepts / 协程). 流程:
@@ -1235,13 +1132,11 @@ pub(crate) fn cpp_std20_exit_code_cross_check(name: &str, source: &str) {
     }
 }
 
-// =========================================================================
 // Section 11.4: x86_64 SysV va_arg 全栈支持
-// =========================================================================
 
 pub(crate) const VA_LIST_TYPEDEF: &str = "typedef __builtin_va_list va_list;\n";
 
-// ====== M26: 协程真状态机 / modules BMF / GCC ABI 运行时 ======
+// 协程真状态机 / modules BMF / GCC ABI 运行时
 
 /// C++20 协程三测试共用的交叉验证骨架.
 ///
@@ -1337,7 +1232,7 @@ pub(crate) fn cpp_coroutine_cross_check(name: &str, source: &str) {
     }
 }
 
-/// M28: 在 `dir` 里写 `<name>.cpp` 并用 dcc 编译为 `<name>.o`.
+/// 在 `dir` 里写 `<name>.cpp` 并用 dcc 编译为 `<name>.o`.
 /// `emit_bmf` = true 时附 `--emit-module-file=<dir>/<name>.bmf`.
 /// 返回子进程 Output (调用方自行断言 status / 读 stderr).
 #[cfg(unix)]
@@ -1360,7 +1255,7 @@ pub(crate) fn dcc_compile_module(
         .unwrap_or_else(|e| panic!("run dcc on {}: {}", name, e))
 }
 
-/// M28: 用 host gcc 链接若干 .o 并运行, 返回退出码 (链接失败 = -2).
+/// 用 host gcc 链接若干 .o 并运行, 返回退出码 (链接失败 = -2).
 #[cfg(unix)]
 pub(crate) fn host_link_objects_and_run(
     exe: &std::path::Path,
@@ -1386,15 +1281,14 @@ pub(crate) fn host_link_objects_and_run(
     run.status.code().unwrap_or(-1)
 }
 
-// =====================================================================
-// C++ 三态路径 (`--cxx-native=off|on|auto`) 集成测试助手.
-// =====================================================================
+// C++ 三态路径 (`--cxx-native=off|on|auto`) 集成测试.
 //
-// Step 2 (债务 D1) 之后 native 是**唯一**的 C++ 产物路径, 契约变为:
+// 这些测试只覆盖 plain class / free function (端到端) 与
+// throw/catch, 锁住 driver 调度的对外契约:
 //
-//   - `--cxx-native=off`   : 请求的 legacy 后端已删除 → 硬报 E0505, 不得产出 `.o`
+//   - `--cxx-native=off`   : 必须走 legacy 路径 (host cc)
 //   - `--cxx-native=on`    : 必须走 native 路径 (dcc 内置 codegen)
-//   - `--cxx-native=auto`  : 同样只有 native; native 接不住 → E0500 (不再回落)
+//   - `--cxx-native=auto`  : 上述两类特性在 Auto 下应全走 native
 //   - verbose 输出应报告每次调度的最终路径与 reason, 便于审计
 //
 // 这些测试假定机器有 host `cc` (gcc / clang). CI 无 host cc 时整段
@@ -1415,6 +1309,10 @@ pub(crate) fn run_cpp_with_mode(
     source: &str,
     mode: &str,
 ) -> Option<(std::process::Output, std::path::PathBuf)> {
+    if !host_cc_available() {
+        eprintln!("skip {}: no host cc", name);
+        return None;
+    }
     let dir = std::env::temp_dir();
     let source_path = dir.join(format!("dcc-cppmode-{name}-{}.cpp", temp_tag()));
     let object_path = dir.join(format!("dcc-cppmode-{name}-{}.o", temp_tag()));
@@ -1442,11 +1340,8 @@ pub(crate) fn path_decision_in(stderr: &[u8]) -> &'static str {
     let s = String::from_utf8_lossy(stderr);
     for line in s.lines() {
         if line.contains("c++ backend decision") {
-            // Step 2 (D1): `path=legacy-removed` 里含 "legacy" 子串, 必须先于
-            // `path=native` 之外单独判一次, 否则会把"请求了已删除的后端"
-            // 误读成一条真实存在的 legacy 路径。
-            if line.contains("path=legacy-removed") {
-                return "legacy-removed";
+            if line.contains("path=legacy") {
+                return "legacy";
             }
             if line.contains("path=native") {
                 return "native";
@@ -1456,12 +1351,10 @@ pub(crate) fn path_decision_in(stderr: &[u8]) -> &'static str {
     "unknown"
 }
 
-// ---------------------------------------------------------------------------
-// 以下助手由 `tests/integration/*.rs` 上移（§14：主题子文件里 `^fn` 数必须 ==
+// 以下助手由 `tests/integration/*.rs` 上移（主题子文件里 `^fn` 数必须 ==
 // `#[test]` 数 —— 被多条用例共用的助手不属于主题文件）。函数体逐字保持原语义，
 // 只把可见性收敛成 `pub(crate)`、并把原先依赖壳 `use std::env` 的写法改成全路径。
 // 每个助手的判据类别登记在 `scripts/gen_coverage_index.sh` 头部的推断表里。
-// ---------------------------------------------------------------------------
 
 /// 取某个函数的 asm 函数体（从 `<name>:` 到下一个行首标签或伪指令行）。
 ///
@@ -1539,7 +1432,9 @@ pub(crate) fn elf64_rela(data: &[u8], section: &str) -> Vec<(u64, u32, u32, i64)
     let Some(raw) = elf64_section_data(data, section) else {
         return Vec::new();
     };
-    raw.chunks_exact(24)
+    raw.as_chunks::<24>()
+        .0
+        .iter()
         .map(|e| {
             let info = u64::from_le_bytes(e[8..16].try_into().unwrap());
             (
@@ -1788,7 +1683,7 @@ pub(crate) fn asm_body(asm: &str) -> String {
         .join("\n")
 }
 
-/// 同一份源码、同一档位，只让 P16 开/关（`DCC_SSA_OFF=pipe`），返回 -O2 汇编。
+/// 同一份源码、同一档位，只让软件流水开/关（`DCC_SSA_OFF=pipe`），返回 -O2 汇编。
 /// （自 `tests/integration/opt_ssa_gate.rs` 上移；原先依赖壳的 `use std::env`，这里写全路径。）
 pub(crate) fn dcc_asm_with_pipe(name: &str, src: &str, ssa_off: Option<&str>) -> String {
     let dir = std::env::temp_dir();
@@ -1808,14 +1703,12 @@ pub(crate) fn dcc_asm_with_pipe(name: &str, src: &str, ssa_off: Option<&str>) ->
     text
 }
 
-// ============================================================================
-// P13 发射形态断言：问「发射层到底发了哪条指令」时的公共入口
+// 发射形态断言：问「发射层到底发了哪条指令」时的公共入口
 //
 // 为什么用 `-S` 文本而不是 objdump：这是**同一个编码器**的记录，`check_asm_text_parity.sh`
 // 已保证它与 `.text` 字节逐条对应；另写一份反汇编解析只多一处会漂移的口径。
 // 为什么只按助记符判、不按整行文本判：寄存器家与槽偏移会随 regalloc 调整，
 // 钉整行等于把「哪条指令」这个判据绑到跑分无关的分配结果上。
-// ============================================================================
 
 /// 某档位下某个函数的发射文本（`-S` 输出里 `f:` 到 `.size f, .-f` 之间，含标签与 nop 填充）。
 pub(crate) fn dcc_fn_body_at(tag: &str, src: &str, opt: &str, func: &str) -> String {
@@ -1855,8 +1748,8 @@ pub(crate) fn count_cond_jump(body: &str) -> usize {
 
 /// 除帧指针 `%r13` 之外的押栈/出栈条数。
 ///
-/// P13 阶段1/2 的「无帧往返」判据：叶子函数里凡是非 `%r13` 的 push/pop，都是
-/// 「先押栈躲 rax 复用、再 pop 回来」那条老形态（§3.1/§3.2）。callee-saved 走的是
+/// 「无帧往返」判据：叶子函数里凡是非 `%r13` 的 push/pop，都是
+/// 「先押栈躲 rax 复用、再 pop 回来」那条老形态。callee-saved 走的是
 /// `mov %rbx, -16(%r13)` 这类帧槽，不经 push/pop。
 pub(crate) fn non_frame_push_pop(body: &str) -> usize {
     body.lines()
@@ -1869,7 +1762,7 @@ pub(crate) fn non_frame_push_pop(body: &str) -> usize {
 
 /// 「落点就是下一条指令」的 `jmp` 条数（中间隔着的一串标签都指向同一地址，算到下一条）。
 ///
-/// 判据给 §2.2 的负结果用：那次删掉 135 条恒定跳转实测反而慢 3.8%（位置移动把热循环
+/// 判据给负结果用：那次删掉 135 条恒定跳转实测反而慢 3.8%（位置移动把热循环
 /// 体推离了原有对齐），所以这条形态目前**必须保留**；本函数是它的回归防线。
 pub(crate) fn count_jmp_to_next(body: &str) -> usize {
     let lines: Vec<&str> = body.lines().collect();
@@ -1893,12 +1786,10 @@ pub(crate) fn count_jmp_to_next(body: &str) -> usize {
     n
 }
 
-// ============================================================================
-// Phase 6.2 收尾：gdb 实读 dcc `-g` 产物的共享助手（自 tests/integration/dwarf_gdb.rs 搬入）
+// 收尾：gdb 实读 dcc `-g` 产物的共享助手（自 tests/integration/dwarf_gdb.rs 搬入）
 //
-// 搬进来的理由不是「凑过 STRUCT-HELPER」，而是 §14 的意图：主题子文件应当是一条
+// 搬进来的理由不是「凑过 STRUCT-HELPER」，而是意图：主题子文件应当是一条
 // `#[test]` 序列，共享的「怎么编、怎么跑 gdb、怎么读 readelf」属于这里。
-// ============================================================================
 
 /// 故意让「源码序」与「地址序」不同序：`sink` 在**第 1 行**就有原型，而它在 `.text` 里排在
 /// `f` 之后。这正是 CU 区间取 `functions.first()/last()` 时会算错、取 min/max 时才对的形状
@@ -1954,7 +1845,7 @@ pub(crate) fn dwarf_gdb_build(
 }
 
 /// `dwarf_gdb_build` 的带环境变量版本：`-O2` 那条用例需要同时拿到**并行**与**串行**
-/// 两份产物（`DCC_NO_PARALLEL=1` 是 `cli.rs` 里 `opt >= 2` 那条开关的唯一逃生门），
+/// 两份产物（`DCC_NO_PARALLEL=1` 是 `cli.rs` 里 `opt >= 2` 那条开关的唯一开关），
 /// 而两者只能由环境区别。
 pub(crate) fn dwarf_gdb_build_env(
     tag: &str,
@@ -2000,12 +1891,10 @@ pub(crate) fn gdb_batch(exe: &std::path::Path, cmds: &[&str]) -> String {
         cmd.arg("-ex").arg(c);
     }
     // readelf/gdb 在本机 zh_CN.UTF-8 下会翻译固定文案，判据靠英文字面串，必须锁 C locale。
-    // 开发环境可能把旧版 libstdc++ 挂在 LD_LIBRARY_PATH 上（agent 自带），gdb
-    // 启动即报 `GLIBCXX_3.4.30 not found` ⇒ 子进程里清掉它，用系统的运行时。
-    cmd.env("LC_ALL", "C")
-        .env_remove("LD_LIBRARY_PATH")
-        .env_remove("LD_PRELOAD")
-        .arg(exe);
+    cmd.env("LC_ALL", "C").arg(exe);
+    // 宿主环境可能注入库路径（IDE/agent 自带的 libstdc++ 比系统新），
+    // 那会让系统 gdb 起不来（GLIBCXX_3.4.30 not found）。gdb 要用系统库。
+    cmd.env_remove("LD_LIBRARY_PATH");
     let out = cmd.output().expect("运行 gdb");
     format!(
         "{}{}",
@@ -2021,7 +1910,7 @@ pub(crate) fn gdb_bp_addr(out: &str, which: &str) -> String {
         panic!("{which} 那次会话里 gdb 没有报出 `Breakpoint 1 at 0x...`：\n{out}")
     });
     let rest = &out[p + "Breakpoint 1 at 0x".len()..];
-    rest.split(|c: char| !matches!(c, '0'..='9' | 'a'..='f' | 'A'..='F'))
+    rest.split(|c: char| !c.is_ascii_hexdigit())
         .next()
         .unwrap_or("")
         .to_string()
@@ -2125,13 +2014,13 @@ pub(crate) fn dwarf_reg_name(loc: &str) -> Option<String> {
 /// 帧布局/寄存器家/`nop` 填充的差异不淹掉真问题。
 ///
 /// 也只按「助记符 + 操作数」判，不盯整行字节：寄存器家与槽偏移随 regalloc 变。
-/// 自 `tests/integration/c_asm.rs` 上移（§5.19，现 `cmpxchg16b` 一组也在用）。
-pub(crate) fn objdump_insns_of(
-    obj: &std::path::Path,
-    func: &str,
-    watched: &[&str],
-) -> Vec<String> {
-    let out = Command::new("objdump").args(["-d"]).arg(obj).output().expect("objdump -d");
+/// 自 `tests/integration/c_asm.rs` 上移（现 `cmpxchg16b` 一组也在用）。
+pub(crate) fn objdump_insns_of(obj: &std::path::Path, func: &str, watched: &[&str]) -> Vec<String> {
+    let out = Command::new("objdump")
+        .args(["-d"])
+        .arg(obj)
+        .output()
+        .expect("objdump -d");
     assert!(out.status.success(), "objdump -d failed: {}", obj.display());
     let text = String::from_utf8_lossy(&out.stdout);
     let start = text
@@ -2141,7 +2030,9 @@ pub(crate) fn objdump_insns_of(
     let end = rest.find("\n\n").unwrap_or(rest.len());
     let mut lines = Vec::new();
     for line in rest[..end].lines() {
-        let Some((_, after_colon)) = line.trim().split_once(':') else { continue };
+        let Some((_, after_colon)) = line.trim().split_once(':') else {
+            continue;
+        };
         let after_colon = after_colon.trim_start();
         // 跳过十六进制字节列（两个十六进制字符一段，直到第一个助记符）。
         let mut idx = 0usize;
@@ -2156,7 +2047,9 @@ pub(crate) fn objdump_insns_of(
             break;
         }
         let inst = after_colon[idx..].trim_start();
-        let Some(mnemonic) = inst.split_whitespace().next() else { continue };
+        let Some(mnemonic) = inst.split_whitespace().next() else {
+            continue;
+        };
         if watched.contains(&mnemonic) {
             lines.push(inst.to_string());
         }

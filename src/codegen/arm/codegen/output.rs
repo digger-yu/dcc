@@ -9,14 +9,13 @@ use super::struct_def::ArmCodegen;
 impl ArmCodegen {
     pub(crate) fn build_output(&self) -> Vec<u8> {
         if self.relocatable {
-            crate::codegen::arm::elf_attributes::build_rel_object(
+            elf::build_elf32_arm(
                 &self.code,
                 &self.rodata,
                 &self.symbols,
                 &self.relocations,
                 &self.rodata_relocations,
                 &self.extra_sections,
-                &self._target,
             )
         } else {
             elf::build_elf32_exec_arm(&self.code, &self.rodata, self.entry as u32)

@@ -323,9 +323,7 @@ fn parse_format_specs(fmt: &str) -> Vec<FmtSpec> {
             //     实参的是它后面那个转换。
             let mut needs_arg = true;
             if conv == 'm' {
-                if i + 1 < bytes.len()
-                    && "diouxXeEfFgGaAcCsSpn[".contains(bytes[i + 1] as char)
-                {
+                if i + 1 < bytes.len() && "diouxXeEfFgGaAcCsSpn[".contains(bytes[i + 1] as char) {
                     length.push('m');
                     i += 1;
                     conv = bytes[i] as char;
@@ -503,7 +501,7 @@ mod tests {
     use crate::ast::{Block, BlockItem, Ident, Param, Type};
     use crate::diagnostics::Span;
 
-    // M24: parse_format_specs —— 基础 conversion
+    // parse_format_specs —— 基础 conversion
     #[test]
     fn parse_simple_conversion() {
         let specs = parse_format_specs("%d");
@@ -1037,11 +1035,7 @@ mod tests {
         let mut out = Vec::new();
         check_format_type(&mk('d', "L"), Some(&Type::Double), false, &span, "log", &mut out);
         assert_eq!(out.len(), 1, "%Ld 配 double 必须报: {out:?}");
-        assert!(
-            out[0].msg.contains("'%Ld'"),
-            "诊断里的转换符写法丢了长度前缀: {}",
-            out[0].msg
-        );
+        assert!(out[0].msg.contains("'%Ld'"), "诊断里的转换符写法丢了长度前缀: {}", out[0].msg);
     }
 
     /// glibc 的 `%m`（printf 侧打 `strerror(errno)`）**不吃实参**；scanf 侧的 `%ms` 里
@@ -1096,8 +1090,11 @@ mod tests {
             crate::ast::ArraySize::Const(21),
         );
 
-        for (ty, is_scanf) in [(char_ptr.clone(), true), (char_arr.clone(), true), (char_ptr, false)]
-        {
+        for (ty, is_scanf) in [
+            (char_ptr.clone(), true),
+            (char_arr.clone(), true),
+            (char_ptr, false),
+        ] {
             let mut out = Vec::new();
             check_format_type(&spec_s, Some(&ty), is_scanf, &span, "sscanf", &mut out);
             assert!(out.is_empty(), "合法写法被误报 (is_scanf={is_scanf}): {out:?}");

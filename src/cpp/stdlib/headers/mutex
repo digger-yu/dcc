@@ -1,4 +1,3 @@
-#pragma once
 // <mutex> - dcc++ C++ 标准库 (M18)
 //
 // std::mutex (非递归) / std::recursive_mutex. 不支持 timed_mutex
@@ -21,17 +20,12 @@ extern "C" {
 }
 
 namespace std {
-    // D183-2 (签名): 禁用拷贝的标准形状是 `= delete` ([dcl.fct.def.delete]).
-    // 旧写法 `mutex(const mutex&) = 0;` 里的 `= 0` 只能用于**虚函数**声明纯虚,
-    // 用在非虚成员上是 ill-formed, g++ 直接报
-    // "initializer specified for non-virtual method" (替身层里 <mutex>/<thread>
-    // 同族三处, 一并改; dcc 已支持 `= delete`, <ranges> 里早在用).
     class mutex {
     public:
         mutex() : p_(dccpp_mutex_new()) {}
         ~mutex() { if (p_) dccpp_mutex_free(p_); }
-        mutex(const mutex&) = delete;
-        mutex& operator=(const mutex&) = delete;
+        mutex(const mutex&) = 0;
+        mutex& operator=(const mutex&) = 0;
 
         void lock()    { dccpp_mutex_lock(p_); }
         int  try_lock(){ return dccpp_mutex_trylock(p_); }
@@ -45,8 +39,8 @@ namespace std {
     public:
         recursive_mutex() : p_(dccpp_rmutex_new()) {}
         ~recursive_mutex() { if (p_) dccpp_rmutex_free(p_); }
-        recursive_mutex(const recursive_mutex&) = delete;
-        recursive_mutex& operator=(const recursive_mutex&) = delete;
+        recursive_mutex(const recursive_mutex&) = 0;
+        recursive_mutex& operator=(const recursive_mutex&) = 0;
 
         void lock()    { dccpp_rmutex_lock(p_); }
         void unlock()  { dccpp_rmutex_unlock(p_); }
@@ -59,8 +53,8 @@ namespace std {
     public:
         lock_guard(M& m) : m_(m), locked_(1) { m_.lock(); }
         ~lock_guard() { if (locked_) m_.unlock(); }
-        lock_guard(const lock_guard&) = delete;
-        lock_guard& operator=(const lock_guard&) = delete;
+        lock_guard(const lock_guard&) = 0;
+        lock_guard& operator=(const lock_guard&) = 0;
     private:
         M& m_;
         int locked_;

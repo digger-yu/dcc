@@ -1,4 +1,4 @@
-/* §5.27: 内联汇编的 `"m"` 操作数在 IR 里必须按**地址**交付。
+/* 内联汇编的 `"m"` 操作数在 IR 里必须按**地址**交付。
  *
  * 内核 `readl/writel` 是
  *     asm volatile("movl %0, %1" :: "r"(val), "m"(*(volatile u32 *)addr) : "memory");

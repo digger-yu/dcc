@@ -1,4 +1,4 @@
-/* 报告 §5.58：`Insn::bswap_reg` 的 B32 形态漏了 REX.B。
+/* `Insn::bswap_reg` 的 B32 形态漏了 REX.B。
  *
  * `bswap r32/r64` 的寄存器号编在 **opcode 低 3 位 + REX.B**，没有 modrm —— 所以
  * r8–r15 在 B32 宽度下也只能靠 REX.B 表达（`41 0F C8` = `bswap %r8d`）。旧实现

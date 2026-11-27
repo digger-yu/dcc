@@ -34,7 +34,7 @@ impl Codegen {
                             self.emit_insn(&Insn::raw_bytes(&(ioff as i32).to_le_bytes()));
                         } else {
                             self.mov_imm(10, ioff as i128);
-                            // lea r11, [r11+r10] — P11 Bucket P typed Lea SIB.
+                            // lea r11, [r11+r10] — typed Lea SIB.
                             let insn = Insn::new(
                                 X86_64Opcode::Lea {
                                     dst: Operand::Reg(11, Width::B64),
@@ -72,7 +72,7 @@ impl Codegen {
                     } else {
                         if parent_off != 0 {
                             // add dst, imm32: 走 alu_rm_reg_imm32_b64 (恒 0x81 id)
-                            self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, dst, parent_off as i64));
+                            self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, dst, parent_off));
                         }
                     }
                     return true;
@@ -98,22 +98,7 @@ impl Codegen {
                 if *is_arrow {
                     self.gen_expr(expr, dst);
                 } else if !self.gen_lvalue_addr(expr, dst) {
-                    // **D142**: 基址不是 lvalue —— 典型是「对函数按值返回的聚合取
-                    // 成员」`mkw().m` (xvalue)。过去直接 `return false`, 调用方
-                    // 落到通用回退, 把 `gen_expr` 交回的 rax 当对象本体/地址,
-                    // 返回端于是读出栈地址字节 (实测 gcc `1 2 3` / dcc
-                    // `1405610968 32766 3`、`1 2 3 4` / `162210264 32767 3 4`)。
-                    // 按临时量语义先把**基址对象**按值物化到帧内槽
-                    // (`materialize_value_slot` 复用聚合赋值单一真源, 已含 Call
-                    // 的 SysV 返值装载), 再把槽地址当基址; 字段偏移由下方同一段
-                    // 加法施加。只对聚合基址补这条路: 标量 rvalue 不该在这里
-                    // 变成可取址对象, 保持原样返回 false。
-                    let base_ty = Self::skip_noop_casts(expr).ty();
-                    if !Self::is_aggregate_shape(&base_ty) {
-                        return false;
-                    }
-                    let slot = self.materialize_value_slot(&base_ty, expr);
-                    self.emit_lea_r13(dst, slot);
+                    return false;
                 }
                 // 注意: `->` 时 expr.ty() 是指针类型, 须解引用后再查字段偏移
                 let expr_ty = expr.ty();
@@ -225,7 +210,7 @@ impl Codegen {
             // 走 `gen_expr`。以前本函数没有这一臂，`gen_lvalue_addr(Member{CompoundLit})`
             // 返回 false ⇒ 聚合赋值只能退回「先物化到向量槽 0 再 rep movsb」那条臂，
             // 而那条臂对复合字面量成员什么都没发射，于是把未填充的槽 0 整体拷进目标
-            //（实测 `V0 = ((union { V src; W dst; }){ .src = s }).dst` 恒得 0）。
+            // （实测 `V0 = ((union { V src; W dst; }){ .src = s }).dst` 恒得 0）。
             Expr::CompoundLit { .. } => {
                 self.gen_expr(e, dst);
                 true
@@ -245,15 +230,6 @@ impl Codegen {
                 if matches!(ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)) {
                     self.gen_expr(e, dst);
                     let struct_size = ty.size();
-                    // 空聚合（GNU `struct {}`，size 0）没有字节可搬，也无可访问成员：
-                    // 求值（完成调用副作用）后直接交一个「已取到地址」的答复即可。
-                    // 不得落到下面的物化带 —— 帧规划不会为它留复数带（见
-                    // `aggregate.rs::value_is_whole_copy` 的 size 0 早返），
-                    // 920928-5 的 `struct empty d = f();`（f 为函数指针参数）
-                    // 正是在这里 panic。
-                    if struct_size == 0 {
-                        return true;
-                    }
                     if struct_size > 16 {
                         // MEMORY 类: rax 已是被调方写入的 sret 缓冲地址
                         return true;
@@ -274,7 +250,7 @@ impl Codegen {
             // 把 `f.w[0]` 里的 `f` 换成 StmtExpr 后的常见形）：交付形态只问
             // `rvalue_is_buffer_addr`，成立时 `gen_expr` 的结果就是对象缓冲地址，
             // 直接当基址用。少了这一臂，成员 rvalue 的回退分支会把**缓冲地址本身**
-            // 当数据存回结果槽、再取槽地址，读回的是一个栈指针（§5.52 夹具 rc=31）。
+            // 当数据存回结果槽、再取槽地址，读回的是一个栈指针（夹具 rc=31）。
             _ if Self::rvalue_is_buffer_addr(e) => {
                 self.gen_expr(e, dst);
                 true

@@ -1,4 +1,4 @@
-// src/codegen/x86_64/blockopt.rs — 块内机器级优化（P13 阶段6 的地基）
+// src/codegen/x86_64/blockopt.rs — 块内机器级优化
 //
 // 为什么在这里而不是 SSA 层：`luaV_execute` / `sqlite3VdbeExec` 这类 computed-goto 函数走
 // analysis-only 通道，**一条 SSA pass 都不跑**（重建 AST 需要把 phi 拷贝放到 computed goto 的
@@ -33,11 +33,11 @@ const FRAME: u8 = 13;
 const NO_REG: u8 = 0xFF;
 /// 块内最多跟踪多少个帧槽事实。超出就整体放弃（容量上限比哈希表便宜，且行为可预测）。
 ///
-/// `pub(crate)` 的理由：Gate 0a 的影子表（`shadow`）必须与它同容量，否则
-/// `hit_capacity` 永远读不到数，A3（容量淘汰）要买的那部分机会就被量尺本身遮蔽了。
+/// `pub(crate)` 的理由：影子表（`shadow`）必须与它同容量，否则
+/// `hit_capacity` 永远读不到数，容量淘汰要买的那部分机会就被量尺本身遮蔽了。
 const MAX_SLOTS: usize = 16;
 
-/// `DCC_KILL_ALL_STAT=1` 的归因仪表（方案 §3 的 P0 前置）。
+/// `DCC_KILL_ALL_STAT=1` 的归因仪表。
 ///
 /// 为什么要记「丢了几条」而不只记「杀了几次」：一次 `kill_all` 若本块里一条事实都没有，
 /// 它一分钱损失也没有；损失等于被清掉的活事实数。不看丢失量就排不出「先修哪个站点」。
@@ -79,7 +79,7 @@ pub(crate) mod stat {
         "cnt_slot_by_kill_reg",   // 因 `kill_reg` 连带丢弃的帧槽事实（该号不再等于那个槽）
         "cnt_slot_by_invalidate", // 因另一条写到重叠位移的写而丢弃的帧槽事实
         "cnt_copy_by_kill_reg",   // 因 `kill_reg` 丢掉的「两号相等」事实
-        // `raw_writes` 的四类结果。它们才能定 P0 的真实工作量：如果 Raw 大多解成
+        // `raw_writes` 的四类结果。它们才能定真实工作量：如果 Raw 大多解成
         // Unknown，那么开关 R_RAW 本身不会带来任何变化（实测确实如此），要做的是
         // 把解码器补全到能认出那些形态。
         "raw_nothing",
@@ -92,28 +92,28 @@ pub(crate) mod stat {
         "veto_replace",
         // R_CPYBASE（地址中转改写）真的换成了新基址的次数。
         "cnt_cpybase_hit",
-        // S1 补全后的六个新写集形态（方案 §8.2：「S1 的价值取决于补全后有多少热路径
-        // raw 真解码出写集」—— 没这几个计数器那句话无法回答）。
+        // 补全后的六个新写集形态：补全到底让多少热路径的 raw 真解码出写集，
+        // 没有这几个计数器就答不上来。
         "raw_regs",
         "raw_call",
         "raw_terminate",
         "raw_memory",
         "raw_slotstore",
         "raw_strs",
-        // A2（标签汇合）真的「不整体清」了几次：不计数就无法把「A2 实现了」与
-        // 「A2 在任何函数上都碰不到」分开。
+        // 标签汇合真的「不整体清」了几次：不计数就无法把「机制已实现」与
+        // 「机制在任何函数上都碰不到」分开。
         "a2_inherit",
-        // S4 区域家的两个处置计数（同样只读，不进默认路径的判定）。
+        // 区域家的两个处置计数（同样只读，不进默认路径的判定）。
         "region_drop",
         "region_replace",
-        // A2（多前驱取交）真的「按交汇保留」了几次。与 `a2_inherit`（单前驱落空继承）
-        // 分开计：两者是两个不同的判据，合在一起就读不出「取交」那一臂到底有没有跑。
+        // 多前驱取交真的「按交汇保留」了几次。与 `a2_inherit`（单前驱落空继承）
+        // 分开计：两者是两个不同的判据，合在一起就读不出取交那一臂到底有没有跑。
         "a2_intersect",
-        // S3c「立即数 mov 复用」（R_DEADW）：当前这条常量写因为同一个号已经是同一个值
+        // 「立即数 mov 复用」（R_DEADW）：当前这条常量写因为同一个号已经是同一个值
         // 而整条不发的次数。没有它就无法把「机制没接」与「机制没机会」分开。
         "deadw_drop",
-        // S3c/S3a：`mov r64, imm32` 解出「已经是符号扩展形态」的次数（上一条恒等 `movsxd` 能削
-        // 多少次全靠它）。
+        // `mov r64, imm32` 解出「已经是符号扩展形态」的次数（上一条恒等 `movsxd`
+        // 能削多少次全靠它）。
         "raw_immsext",
     ];
     const N: usize = 48;
@@ -260,26 +260,24 @@ mod facts_dump {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Gate 0a：影子槽表（`DCC_SLOT_SHADOW=1`）
-// ---------------------------------------------------------------------------
+// 影子槽表（`DCC_SLOT_SHADOW=1`）
 //
 // 它回答一个「机制写完之后再问就问不出来」的问题：本产物里那些重复帧载入，究竟
 // 被哪种屏障挡住（call / label / 容量 / 事实被杀）？只有把三种屏障**都拿掉**再数
-// 一遍「本可转发」，才知道 S2 的上限在哪。所以这一层：
+// 一遍「本可转发」，才知道帧槽转发的上限在哪。所以这一层：
 //
-//   * 影子表**不在** call / label / 容量溢出时整体清 —— 只被真实存槽写清（方案 §2 0a 的定义）；
+//   * 影子表**不在** call / label / 容量溢出时整体清 —— 只被真实存槽写清；
 //   * 每次真实表查不到事实、于是本应发一条帧载入时，问影子表「本可转发吗」；
 //   * 命中就按「存槽之后最后发生的那一种屏障」归到桶里。
 //
 // 三个设计约束，缺一即读数不可信：
 //   1. **只读**：影子层绝不改变处置（`Verdict`），也不参与发射 ⇒ 产物逐字节不变。这是
-//      方案 §2「两个探针都不改产物，可同一次构建完成」的实现条件。
+//      「两个探针都不改产物，可同一次构建完成」的实现条件。
 //   2. **不能挂住 `BlockState`**：它是 `Copy` 的内联数组，加一个 `RefCell` 字段会直接破
 //      掉 `Copy`。所以影子状态放 `thread_local`：并行 codegen 下每个 worker 一条，
 //      逐函数 zero/dump 配对（与 `stat` 同一纪律）。
 //   3. 影子表容量与真实表**同为 16**，溢出时淘汰最久未用的一条并记下容量事件。若把
-//      影子表开大，`hit_capacity` 永远为 0，而 A3（容量淘汰）要买的就是那部分机会。
+//      影子表开大，`hit_capacity` 永远为 0，而容量淘汰要买的就是那部分机会。
 pub(crate) mod shadow {
     use std::cell::RefCell;
 
@@ -309,16 +307,16 @@ pub(crate) mod shadow {
 
     #[derive(Default, Debug, Clone, Copy)]
     pub struct Count {
-        /// 影子表本可转发、而真实表没转发的总次数（= S2 的总上限）。
+        /// 影子表本可转发、而真实表没转发的总次数（= 帧槽转发的总上限）。
         pub total: u64,
         pub hit_call: u64,
         pub hit_label: u64,
-        /// 没有任何屏障，事实被 `kill_all` 一类动作打断（方案 §1 的 L1/L3 那一桶）。
+        /// 没有任何屏障，事实被 `kill_all` 一类动作打断。
         pub hit_pressure: u64,
         pub hit_capacity: u64,
         /// 影子表自己也查不到 ⇒ 这条重复载入不是屏障问题（从未建过事实）。
         pub miss_never: u64,
-        /// Gate 0b：两次载入之间夹着一条 raw-Unknown（= L1 的派生，不是真压力）。
+        /// 两次载入之间夹着一条 raw-Unknown（被事实清打断的派生，不是真压力）。
         pub hit_raw: u64,
     }
 
@@ -392,7 +390,7 @@ pub(crate) mod shadow {
                 };
                 return;
             }
-            // 溢出：淘汰最久未用的一条（= A3 要做的事），并记下容量屏障。
+            // 溢出：淘汰最久未用的一条（= 容量淘汰要做的事），并记下容量屏障。
             let mut victim = 0usize;
             let mut oldest = u64::MAX;
             for (i, e) in s.entries.iter().enumerate() {
@@ -447,12 +445,13 @@ pub(crate) mod shadow {
         });
     }
 
-    /// Gate 0b：一条由 raw 构造子发出、而 `raw_writes` 解不出写集的指令。
+    /// 一条由 raw 构造子发出、而 `raw_writes` 解不出写集的指令。
     ///
-    /// 为什么这是一个**单独的**桶而不是归进 `hit_pressure`：方案 §1 的 L3（48.1% 的
-    /// 「既无 call 也无 label」那一批）究竟是「寄存器真不够」还是「L1 的派生」，
-    /// 只能靠这个计数分开：夹着一条 raw-Unknown 的那些是 L1 的衍生物，补完 facts
-    /// 就会自己消；剩下的才是真压力。所以下面把它当作一种**屏障**参与「取最晚者」。
+    /// 为什么这是一个**单独的**桶而不是归进 `hit_pressure`：48.1% 的
+    /// 「既无 call 也无 label」那一批究竟是「寄存器真不够」还是「被事实清
+    /// 打断的派生」，只能靠这个计数分开：夹着一条 raw-Unknown 的那些是后者的
+    /// 衍生物，补完 facts 就会自己消；剩下的才是真压力。所以下面把它当作一种
+    /// **屏障**参与「取最晚者」。
     pub fn note_raw_unknown() {
         if !enabled() {
             return;
@@ -504,13 +503,13 @@ pub(crate) mod shadow {
                 2 => s.cnt.hit_label += 1,
                 3 => s.cnt.hit_capacity += 1,
                 4 => {
-                    // 同时计入两个名字：`hit_raw` 是 0b 的直接读数，而它在旧的四桶
+                    // 同时计入两个名字：`hit_raw` 是这个桶的直接读数，而它在旧的四桶
                     // 判据式里就是 `hit_pressure` 的那一部分。
                     s.cnt.hit_raw += 1;
                     s.cnt.hit_pressure += 1;
                 },
                 // 存槽之后没有任何屏障，事实却不在真实表里 ⇒ 被 `kill_all` 一类
-                // 「既非 call 也非 label」的动作打断（方案 §1 的 L1/L3 那一桶）。
+                // 「既非 call 也非 label」的动作打断。
                 _ => s.cnt.hit_pressure += 1,
             }
         });
@@ -528,16 +527,16 @@ pub(crate) mod shadow {
     }
 }
 
-/// 一条指令对 GP 号与内存的写入集（方案 §3 S4 要求的 `written_gp`，也是 S1 那条
+/// 一条指令对 GP 号与内存的写入集（区域家要求的 `written_gp`，也是
 /// 「穷尽 `match` 编译钉子」的实体）。
 ///
 /// 与 [`BlockState::observe`] 的分工不是「两套真源」：`observe` 回答「事实表怎么变」，
-/// 本函数只回答「写了什么」。区域家（S4）需要的是后者 —— 它得知道「这个号现在能不能
+/// 本函数只回答「写了什么」。区域家需要的是后者 —— 它得知道「这个号现在能不能
 /// 拿来当家」，而不是「该不该清某条事实」。
 ///
 /// 为什么单独抽一个穷尽 `match` 而不是复用 `observe`：`observe` 末尾有 `other => 全杀`
-/// 的 catch-all，新增一个 `X86_64Opcode` 变体会**默默**落进去（方向安全但永远没人知道）。
-/// 本函数不留 catch-all：新增变体不回答「写了什么」就编不过（方案 §3 S1 的编译钉子）。
+/// catch-all，新增一个 `X86_64Opcode` 变体会**默默**落进去（方向安全但永远没人知道）。
+/// 本函数不留 catch-all：新增变体不回答「写了什么」就编不过（编译钉子）。
 /// 两者对同一批变体必须给同一个保守度，那条不变式由用例
 /// `written_gp_agrees_with_observe_on_the_kill_all_set` 钉住。
 pub(crate) fn written_gp(insn: &Insn) -> RegWrites {
@@ -669,7 +668,7 @@ pub(crate) fn written_gp(insn: &Insn) -> RegWrites {
             RawWrite::Unknown => RegWrites::All,
         },
         // 到这里就没有「默认全杀」了：上面必须逐变体回答。新加一个 `X86_64Opcode`
-        // 不填本函数就编不过，这就是 S1 要的编译钉子。
+        // 不填本函数就编不过：这就是那条编译钉子。
     }
 }
 
@@ -690,7 +689,7 @@ pub(crate) enum RegWrites {
 
 impl RegWrites {
     /// 这个号是不是 callee-saved（SysV）：只有 callee-saved 的号才可能被区域家当作
-    /// 一个「能活过下一条求值」的家号（S4 的读数：把家绑在 `%rax` 上 606 次里 521 次
+    /// 一个「能活过下一条求值」的家号（实测读数：把家绑在 `%rax` 上 606 次里 521 次
     /// 立刻被下一次求值踩掉，一次服务都拿不到）。
     pub(crate) const fn callee_saved(r: u8) -> bool {
         SYSV_CALLER_SAVED & regbit(r) == 0
@@ -713,7 +712,7 @@ impl RegWrites {
     }
 }
 
-/// 一次内存访问的方向。区域家（S4）必须把「读了这个槽」与「写了这个槽」分开：
+/// 一次内存访问的方向。区域家必须把「读了这个槽」与「写了这个槽」分开：
 /// 读可以让家继续存在（内存与家一致时读谁都行），写则决定家里那个号还作不作数。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MemDir {
@@ -733,7 +732,7 @@ impl MemDir {
 
 /// 一条 raw 字节流里的内存操作数与**本帧**的关系。
 ///
-/// 为什么要有这个函数而不去复用 [`raw_writes`]：那边回答「写了哪些号/写没写内存」，
+/// 不复用 [`raw_writes`] 的原因：那边回答「写了哪些号/写没写内存」，
 /// 而区域家要的是「这条指令**读**了哪个槽、区间多大」。两者必须共用同一个头解码器
 /// （[`raw_head`] / [`raw_modrm`] / [`raw_op_len`]），否则「写集说这条不碰内存、区间说它
 /// 碰了那个槽」这种分裂就是静默错值 —— 所以它长在本模块里，而不是 `region.rs` 里再写
@@ -949,7 +948,7 @@ fn mem_dir(op0: u8, reg: u8) -> Option<MemDir> {
 
 /// 一条帧槽等价事实：`[r13+disp]` 的低 `len` 字节 == 号 `reg` 的低 `len` 字节。
 ///
-/// `stamp` 只给 A3 的淘汰序用（最久未用 = `stamp` 最小），默认档位下不参与任何判定。
+/// `stamp` 只给 LRU 淘汰序用（最久未用 = `stamp` 最小），默认档位下不参与任何判定。
 #[derive(Clone, Copy)]
 struct SlotFact {
     disp: i32,
@@ -983,13 +982,13 @@ pub(crate) struct BlockState {
     /// 相邻/跨若干条不碰此号的形状。
     kval: [Option<i64>; 16],
     slots: [SlotFact; MAX_SLOTS],
-    /// 本块的单调时计（只给 A3 的 LRU 序用）。每次 `observe` 前进一格；读命中一条
+    /// 本块的单调时计（只给 LRU 淘汰序用）。每次 `observe` 前进一格；读命中一条
     /// 槽事实也刷一次。默认档位下它只累加不参与判定 ⇒ 不改变任何字节。
     clock: u32,
     /// 本次处置用的规则位图（由 `observe_at_call` 在进函数体时抄进来）。
     ///
     /// 为什么拄在状态里而不是读全局 `rules()`：`rules()` 是 `OnceLock`，进不了单测的
-    /// 「开一个位、关一个位的」两条臂。A1/A3 都需要能在同一个测试进程里切位图。
+    /// 「开一个位、关一个位的」两条臂。跨调用分流与 LRU 都需要能在同一个测试进程里切位图。
     rules: u16,
     /// 值域事实：`zbits[r] = n` 表示「号 r 当前的值 < 2^n」（0 = 未知）。
     ///
@@ -1066,12 +1065,10 @@ pub(crate) fn level() -> u8 {
     })
 }
 
-// ---------------------------------------------------------------------------
-// 规则位图（P13 阶段6 批0c）
-// ---------------------------------------------------------------------------
+// 规则位图
 //
 // 为什么不是「再加一级」：`level` 是单调累积的（1 恒等扩展 / 2 加寄存器相等 /
-// 3 再加帧槽转发与去重），于是「只关其中一条」在今天的开关面上做不到。批2 要跑的
+// 3 再加帧槽转发与去重），于是「只关其中一条」在今天的开关面上做不到。后面要跑的
 // 是六臂格阵（base / all / −F / −D / −C / −(D+C)），每一项都必须能单独关：一条规则
 // 单独变慢而整批净收益为正时，正确的处置是关掉那一条而不是回退整批。
 // `level` 继续存在并且语义不变：它是位图的**默认来源**，因此
@@ -1083,7 +1080,7 @@ pub(crate) fn level() -> u8 {
 pub(crate) const R_SEXT: u16 = 1 << 0;
 pub(crate) const R_COPY: u16 = 1 << 1;
 pub(crate) const R_SLOT: u16 = 1 << 2;
-/// 批2 的三项在此接入；位号先占好，免得接入时再改动已有判据。
+/// 三项在此接入；位号先占好，免得接入时再改动已有判据。
 /// R_ZBITS：`zbits` 值域事实（掩码后 / `movzx` 后的 sext 恒等）。
 /// R_RAW：`Raw` 里「只写目的号一个」的形态按 `kill_reg` 而不是 `kill_all`。
 pub(crate) const R_ZBITS: u16 = 1 << 3;
@@ -1093,77 +1090,77 @@ pub(crate) const R_ZBITS: u16 = 1 << 3;
 /// 已发字节，发射层的 `dead_pc` 已经在吃相邻与“跨若干条不碰此号”的形状；而“同一个
 /// 常量被重复写进同一个号”是**当前这条**冗余，`decide` 一层就能处置 —— 旧注释说
 /// “结构上做不到”只对前半个方向成立。
-/// 方案 §3 S3c 说的「立即数 `mov` 复用」就是这一条：`luaV_execute` 里同值重复写保守估计
+/// 「立即数 `mov` 复用」就是这一条：`luaV_execute` 里同值重复写保守估计
 /// 有 83 处（只算 `mov r,imm` 与 `mov r,r` 传播），现有任何一条臂都抽不到它们。
 pub(crate) const R_DEADW: u16 = 1 << 4;
 pub(crate) const R_RAW: u16 = 1 << 5;
-/// R_CPY32：`mov r64,r64` 在**源号高 32 位已知为零**时改用 32 位形态（批 2 C-lite 第二条）。
+/// R_CPY32：`mov r64,r64` 在**源号高 32 位已知为零**时改用 32 位形态。
 /// 只在两条长度相同时换（见 `raw_mov_rr` 那条臂里的注释）。
 pub(crate) const R_CPY32: u16 = 1 << 6;
 /// R_CPYBASE：内存访问的**基址只是另一个号的副本**时，把基址换成那个号。
 ///
-/// 这一位要吃的就是方案 §2 根因 2 的 (c) 项「地址本身被存取 1,157 条 = 30.2%」：
+/// 这一位要吃的就是根因 2 的 (c) 项「地址本身被存取 1,157 条 = 30.2%」：
 /// 发射器算地址时习惯先把基址复制进 `%rax` 再走 `(%rax)`，于是每条访存白多一条
 /// `mov rax, <号>`。已有的 `R_COPY` 只把「两号相等」当**删掉搬运**的判据（搬运本身
 /// 还在），本位把它用成**换基址**。
 pub(crate) const R_CPYBASE: u16 = 1 << 7;
-/// R_CALLSLOT（S2 A1）：`call` 只清寄存器事实，帧槽事实按护栏保留。
+/// R_CALLSLOT：`call` 只清寄存器事实，帧槽事实按护栏保留。
 ///
-/// 声部只占一个位而不是复用 `R_RAW`：A1 的正确性前提是「callee 写不到本帧的槽」，
+/// 单独占一个位而不是复用 `R_RAW`：正确性前提是「callee 写不到本帧的槽」，
 /// 那是一个控制流护栏结论，与「raw 字节能不能解出写集」是两件事，必须能单独关。
 pub(crate) const R_CALLSLOT: u16 = 1 << 8;
 /// R_TYPED：类型化变体里「旧版落在 catch-all 全杀、其实只写 xmm」的那几条（`SimdArith`）。
 /// 与 `R_RAW` 一样是可单独关的一档，默认不开 ⇒ `DCC_BLOCKOPT=0..3` 逐字节不变。
 pub(crate) const R_TYPED: u16 = 1 << 9;
-/// R_LRU（S2 A3）：`MAX_SLOTS` 满时淘汰一条最久未用的事实，而不是 `clear_slots()` 全弃。
+/// R_LRU：`MAX_SLOTS` 满时淘汰一条最久未用的事实，而不是 `clear_slots()` 全弃。
 ///
-/// 实测门限制本身在 Lua 上不绑（Gate 0a 的 `hit_capacity=0`），但「不绑」与「不存在」
+/// 实测门限制本身在 Lua 上不绑（影子表的 `hit_capacity=0`），但「不绑」与「不存在」
 /// 是两件事：一个函数只要同时持有 >16 个活跃帧槽，旧版就会把它的全部槽事实清零，
 /// 那类函数的形状与 Lua 不同。保留可单独关的一档，并由用例
 /// `slot_capacity_evicts_one_not_all` 钉住两臂的差异。
 pub(crate) const R_LRU: u16 = 1 << 10;
-/// R_LABELJOIN（S2 A2 的可单遍实现那一臂）：没有任何跳转指向它、也不是后端自造名
+/// R_LABELJOIN（可单遍实现的那一臂）：没有任何跳转指向它、也不是后端自造名
 /// （`.L`）的用户标签，唯一前驱就是落空 —— 那种标签不整体清事实。
 ///
-/// 为什么不是方案 §8.3-2 描述的「发射后 pass、多前驱取交」：交需要所有前驱的事实快照，
+/// 为什么不是描述的「发射后 pass、多前驱取交」：交需要所有前驱的事实快照，
 /// 而单遍直写在 `label(L)` 时永远看不到以后才发出的回边。要拿到它就得把本函数
 /// 重发一遗（或者先建块图）——那是架构改动，不是这一位能涵盖的。本臂只做到
 /// 「前驱集在发射前就能定完」的那一类（唯一前驱 = 落空），剩下的多前驱与循环头
-/// 仍照旧整体清。那一部分的真实上限已由 Gate 0a 量出（见报告）。
+/// 仍照旧整体清。那一部分的真实上限已由影子表量出。
 pub(crate) const R_LABELJOIN: u16 = 1 << 11;
-/// R_IMMSEXT（S1/S3a 第十四轮补的那批事实）：从 raw 字节里解出「整字写，而写进去的值
+/// R_IMMSEXT：从 raw 字节里解出「整字写，而写进去的值
 /// 已经是低 32 位的符号/零扩展形态」（`mov r64,imm32`、`movsx r64,r/m8|16|32`、
 /// `movzx r64,r/m8|16`），从而削掉紧随其后的恒等 `movsxd d,d`。
 ///
 /// 为什么单独一个位而不并进 `R_SEXT`/`R_ZBITS`：那两个位本来就在默认档里跑着旧来源的
-/// 事实，拿它们做量尺测不出「本轮补的这批事实本身赚不赚」（实测就是证据：`R_SEXT`
-/// 整位关掉时 Lua 慢 3.6%、SQLite 快 5.5%，那个数字属于旧形状，不属于本轮改动）。
-/// 翻默认的依据写在 [`rules_for`] 的注释里（同轮配对：SQLite 保留、Lua 不可判）。
+/// 事实，拿它们做量尺测不出「新补的这批事实本身赚不赚」（实测就是证据：`R_SEXT`
+/// 整位关掉时 Lua 慢 3.6%、SQLite 快 5.5%，那个数字属于旧形状，不属于这批改动）。
+/// 翻默认的依据写在 [`rules_for`] 的注释里（配对测量：SQLite 保留、Lua 不可判）。
 pub(crate) const R_IMMSEXT: u16 = 1 << 12;
 
 /// `level` 的各档语义映射到本位图。
 ///
-/// **档 3（默认）在 S1 这一轮含入了 `R_RAW`**：方案 §8.3-1 的原文判据是「只补 facts
+/// **档 3（默认）含入了 `R_RAW`**：判据是「只补 facts
 /// 不改默认（或不让 catch-all 走 `raw_writes`），默认产物一条不省」——那批 facts
 /// 不翻默认就是死代码。实测翻后的读数：`luaV_execute` 11210 → **10986**（−224 条，
 /// 旧稿估计的 −22 条是十倍低估），r13 引用 2657 → 2437。
-/// 同时含入 `R_ZBITS`（S3a 的 movsxd 消除：685 → **424**）。
-/// 仍然不默认开的三项都有**双负载**实测根据：`R_CALLSLOT`（A1）在 Lua 上买 0 条（Gate 0a 的
+/// 同时含入 `R_ZBITS`（movsxd 消除：685 → **424**）。
+/// 仍然不默认开的三项都有**双负载**实测根据：`R_CALLSLOT` 在 Lua 上买 0 条（影子表的
 /// `hit_call=0`），在 SQLite 上也一字不变（`sqlite3VdbeExec` 默认位图 vs +256：insn 19634 /
 /// movrr 3162 / r13 4134 / movsxd 1020 全同，整个 `sqlite3.o` 只差 208 字节）—— 因为 Vdbe 里
-/// `pCtx`/data 指针被取过地址，`addr_escaped` 护栏说「callee 写得着本帧的槽」，A1 按 §4.7
-/// 必须不清：这是护栏在挡一条不安全的事实保留，不是量尺失灵。`R_LRU`（A3）同样买 0 条
+/// `pCtx`/data 指针被取过地址，`addr_escaped` 护栏说「callee 写得着本帧的槽」，按
+/// 必须不清：这是护栏在挡一条不安全的事实保留，不是量尺失灵。`R_LRU` 同样买 0 条
 /// （`hit_capacity=0`，在 `lvm.o` 上打开后产出逐字节相同的对象），`R_TYPED` 买 0 条。
 ///
-/// 旧的「`DCC_BLOCKOPT=0..3` 逐字不变」不变量在本轮**故意不再成立**（它成立在一批
+/// 旧的「`DCC_BLOCKOPT=0..3` 逐字不变」不变量**故意不再成立**（它成立在一批
 /// 永不生效的代码上）；`0..2` 三档依旧逐字不变，判据见
 /// `rules_for_maps_levels_without_drift`。
 ///
-/// 默认档位图里的 `R_IMMSEXT` 自第十四轮起在内，根据是两负载的同轮配对：
+/// 默认档位图里的 `R_IMMSEXT` 在内，根据是两负载的配对测量：
 /// SQLite `median(r)=0.9482`、95%CI=[0.9334,0.9588]、**25/25 同向** ⇒ 保留；
 /// Lua `median(r)=0.9847`、CI=[0.9812,0.9947]、31/41 同向 ⇒ 不可判（不记它的收益，但也不回退）。
-/// 本轮之前还有一个量尺错：先拿整位 `R_SEXT` 去测，量到的是「旧形状 + 新事实」的混合
-/// （SQLite 当时读成 1.0553 回退），拆出单独一个位之后才看清本轮那批事实自己是赚的。
+/// 之前还有一个量尺错：先拿整位 `R_SEXT` 去测，量到的是「旧形状 + 新事实」的混合
+/// （SQLite 当时读成 1.0553 回退），拆出单独一个位之后才看清这批事实自己是赚的。
 pub(crate) fn rules_for(level: u8) -> u16 {
     match level {
         0 => 0,
@@ -1198,23 +1195,23 @@ pub(crate) fn rules() -> u16 {
     })
 }
 
-/// 一条 `call` 对本块帧槽事实的影响范围（S2 A1 的输入）。
+/// 一条 `call` 对本块帧槽事实的影响范围。
 ///
 /// 为什么它是一个**传进来的结论**而不是在本模块里算的判据：四个清槽条件
 /// （returns_twice / addr_escaped / VLA / 内联 asm）的真源在 `crate::frame_guard`，
-/// 寄存器家绑定那边也读它。在本模块再拼一份就是两套可以飘动的判据（方案 §4.7）。
+/// 寄存器家绑定那边也读它。在本模块再拼一份就是两套可以飘动的判据。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CallPolicy<'a> {
     /// 护栏说本帧的槽事实原则上可以活过一次调用（四条硬互斥都不成立）。
     pub slots_survive: bool,
     /// 例外的那批槽偏移：地址被取走过的局部（`escaped_frames`）。护栏只能回答「整个函数」，
     /// 而 callee 能写的只是那一个逃逸对象，所以这里按**槽**剔。拿掉这一列就是拿粗粒度
-    /// 判据当细粒度用：`luaV_execute` 一个家都提升不了，A1 也永远不生效。
+    /// 判据当细粒度用：`luaV_execute` 一个家都提升不了，跨调用分流也永远不生效。
     pub must_clear: &'a HashSet<i64>,
 }
 
 impl<'a> CallPolicy<'a> {
-    /// 「不参A1」的那一档：与今天逐字相同（整表全杀），给两参 `observe` 与单测用。
+    /// 不参与跨调用分流的那一档：与今天逐字相同（整表全杀），给两参 `observe` 与单测用。
     ///
     /// 为什么不走 `Default`：`must_clear` 是一个引用，而默认值必须指向一张**活得比
     /// 本次调用久**的表; 现成的答案就是下面那个函数级的 `empty_marks()`。
@@ -1252,7 +1249,7 @@ impl BlockState {
         *self = BlockState::default();
     }
 
-    /// 多前驱取交（S2 A2 的另一臂）：只留下**两条边上都成立**的事实。
+    /// 多前驱取交（另一臂）：只留下**两条边上都成立**的事实。
     ///
     /// 为什么能取交而不是必须整体清：标签是一个汇合点，从它往下走的代码在任何一条入边
     /// 到达时都得成立。一条事实只在一条边上成立，它就是另一条边上的陈值（那是错值，不是
@@ -1262,7 +1259,7 @@ impl BlockState {
     /// 必须退回 `reset`。这就是循环头仍然要重载的原因（也是反面用例钉住的那一条）。
     ///
     /// `report` 只在「真的推进了指令流的状态」时给：多条前驱边之间的**暂存**取交
-    /// （`a2_contribute` 在每条边上做一次）不是屏障，报上去会把 0a 的读数掺水。
+    /// （`a2_contribute` 在每条边上做一次）不是屏障，报上去会把影子表的读数掺水。
     pub(crate) fn intersect_with(&mut self, other: &BlockState, report: bool) {
         let before_slots = self.live_slots();
         let before_copies = self.live_copies();
@@ -1303,7 +1300,7 @@ impl BlockState {
             before_slots - self.live_slots(),
             before_copies - self.live_copies(),
         );
-        // 0a 影子表的屏障归桶里，取交与整体清是同一个桶（标签汇合点）：两者丢掉的都是
+        // 影子表的屏障归桶里，取交与整体清是同一个桶（标签汇合点）：两者丢掉的都是
         // 「跨一条边不成立」的事实，区分它们的是处置方式而不是屏障类型。
         shadow::note_label();
     }
@@ -1313,7 +1310,7 @@ impl BlockState {
     pub(crate) fn reset_at(&mut self, site: usize) {
         stat::hit(site, self.live_slots(), self.live_copies());
         // 影子表只关心 label 汇合点：函数边界与裸字节 emit 不是「跳进来」，前者本来
-        // 就要重开一帧，后者在本仓只剩序言那几处，把它们计入 label 会把 0a 的读数掺水。
+        // 就要重开一帧，后者在本仓只剩序言那几处，把它们计入 label 会把影子表的读数掺水。
         if site == Self::site("reset_label") {
             shadow::note_label();
         }
@@ -1346,7 +1343,7 @@ impl BlockState {
                 return;
             }
         }
-        // A3：满时只淘汰一最久未用的事实（`stamp` 最小的那一条），其余保留。
+        // 满时只淘汰一条最久未用的事实（`stamp` 最小的那一条），其余保留。
         // 旧版在这里 `clear_slots()`，把 16 条一起丢掉——丢得多不不错值，但一个
         // 同时持有 >16 个活跃帧槽的函数从此不再有任何槽事实。
         if self.rules & R_LRU != 0 {
@@ -1370,11 +1367,11 @@ impl BlockState {
         // 容量满：整体放弃帧槽跟踪（已建的事实也一并清掉，避免「只记得一半」）。
         stat::hit(Self::site("slots_capacity"), self.live_slots(), 0);
         // 不往影子表重复记一笔：那条事实已由 `note_store` 存过，影子表自己在溢出时就把
-        // `last_capacity` 推前了（那是 A3 要量到的同一个事件）。
+        // `last_capacity` 推前了（那是容量淘汰要量到的同一个事件）。
         self.clear_slots();
     }
 
-    /// 读命中一条槽事实：刷 LRU 时计（A3）。默认档位下 `stamp` 不参与任何判定。
+    /// 读命中一条槽事实：刷 LRU 时计。默认档位下 `stamp` 不参与任何判定。
     fn touch_slot(&mut self, disp: i32, len: u8) {
         if self.rules & R_LRU == 0 {
             return;
@@ -1409,7 +1406,7 @@ impl BlockState {
 
     /// 只丢掉关于某一位移的那条槽事实。
     ///
-    /// 存在的理由是区域家（S4）：存出被推迟到区尾之后，**内存里那个槽不再是任何号的副本**。
+    /// 存在的理由是区域家：存出被推迟到区尾之后，**内存里那个槽不再是任何号的副本**。
     /// 如果把 `mov [槽], rax` 照常 `observe`，本表就会记下「槽 == rax」，紧随其后的读会被
     /// `decide` 直接换成 `mov dst, rax` —— 而那次换形发生在见证层**之前**，家层就再也看不到
     /// 一次帧访问，于是拿不到家里的新值。实测 `acc_underscore()` 在 -O1 就错在这里。
@@ -1417,7 +1414,7 @@ impl BlockState {
         self.invalidate(disp, 8);
     }
 
-    /// 只丢掉偏移落在 `marks` 里的那些槽事实（A1 的逃逸槽那一列）。
+    /// 只丢掉偏移落在 `marks` 里的那些槽事实（逃逸槽那一列）。
     ///
     /// 为什么不是「整表清掉再补」：同一个 call 上两者差的是「剩下的 15 个槽还要不要
     /// 重新载入」。一个名字没逃的标量，它的槽在 call 之后仍然等于同一个 callee-saved 号。
@@ -1476,7 +1473,7 @@ impl BlockState {
 
     fn kill_all(&mut self, site: usize) {
         stat::hit(site, self.live_slots(), self.live_copies());
-        // `Call` 是 0a 的四类屏障之一（`jmp_ret_call` 那条臂）。`Jmp`/`Ret` 也走同一个
+        // `Call` 是影子表的四类屏障之一（`jmp_ret_call` 那条臂）。`Jmp`/`Ret` 也走同一个
         // 站点：它们结束本块，紧随其后的代码必然由一个 `label()` 落入，那条会再记一笔
         // label 屏障并靠「取最晚者」归到 label —— 所以把 jmp/ret 当 call 不会串桶。
         if site == Self::site("jmp_ret_call") {
@@ -1518,7 +1515,7 @@ impl BlockState {
         if volatiles.contains(&(disp as i64)) {
             stat::hit(Self::site("cnt_store_volatile"), 0, 0);
             // volatile 槽的读写每一次都是可观察事件：它永不可被转发，所以下面不建事实，
-            // 影子表也不能把它当「本可转发」—— 那一笔会直接掺高 0a 的总量。
+            // 影子表也不能把它当「本可转发」—— 那一笔会直接掺高它的总量。
             shadow::note_store(disp, len, None);
             return;
         }
@@ -1583,7 +1580,7 @@ impl BlockState {
             _ => unreachable!(),
         }
         // 文本必须与字节同源：基址换了，调用点挂的 gas 就过期了。清成 `None` 让
-        // `emit_insn` 用 `op.render()` 兜底重生成（P9 的那条 fallback），而不是留着
+        // `emit_insn` 用 `op.render()` 兜底重生成（那条 render 兜底），而不是留着
         // 一行写旧基址的文本。
         n.gas_text = None;
         stat::hit(Self::site("cnt_cpybase_hit"), 0, 0);
@@ -1596,7 +1593,7 @@ impl BlockState {
         if rules == 0 {
             return Verdict::Keep;
         }
-        // ---- 地址中转：基址只是另一个号的副本（R_CPYBASE）----
+        // 地址中转：基址只是另一个号的副本（R_CPYBASE）
         // 放在 match **之前**而不是各条臂内部：下面每条帧槽臂都在「基址不是 r13」时
         // 直接 `return Verdict::Keep`，把本规则塞进任何一条臂里都会被前面那条 `return`
         // 吃掉（实测这种「先写判据再被早退截胡」是本函数最容易犯的错）。
@@ -1606,7 +1603,7 @@ impl BlockState {
             }
         }
         match &insn.op {
-            // ---- 帧槽读 ----
+            // 帧槽读
             X86_64Opcode::MovRm {
                 width,
                 dst,
@@ -1625,7 +1622,7 @@ impl BlockState {
                 let w = width_bytes(*width);
                 let Some(r) = self.slot_of(disp, w) else {
                     stat::hit(Self::site("cnt_load_fact_miss"), 0, 0);
-                    // Gate 0a：本条就是一个「本应发帧载入」的站点，问影子表归桶。
+                    // 本条就是一个「本应发帧载入」的站点，问影子表归桶。
                     shadow::note_load(disp, w);
                     return Verdict::Keep;
                 };
@@ -1644,7 +1641,7 @@ impl BlockState {
                 }
                 Verdict::Keep
             },
-            // ---- movsxd/movzx 的帧槽读 ----
+            // movsxd/movzx 的帧槽读
             X86_64Opcode::MovExt {
                 sign,
                 from,
@@ -1685,7 +1682,7 @@ impl BlockState {
                 }
                 Verdict::Keep
             },
-            // ---- 寄存器搬运：自反 / 已经相等 ----
+            // 寄存器搬运：自反 / 已经相等
             X86_64Opcode::MovRm {
                 width: _,
                 dst: O::Reg(d, _),
@@ -1753,7 +1750,7 @@ impl BlockState {
                 }
                 Verdict::Keep
             },
-            // ---- 帧槽写：槽里已经是这个号的值 ----
+            // 帧槽写：槽里已经是这个号的值
             X86_64Opcode::MovRm {
                 width,
                 dst: O::Mem(m),
@@ -1772,7 +1769,7 @@ impl BlockState {
                 }
                 Verdict::Keep
             },
-            // ---- 恒等符号扩展（`movsxd r,r` 在 r 已是规范形态时）----
+            // 恒等符号扩展（`movsxd r,r` 在 r 已是规范形态时）
             X86_64Opcode::MovExt {
                 sign: true,
                 from: Width::B32,
@@ -1817,8 +1814,8 @@ impl BlockState {
     /// 记下本条（可能是替换后的指令）对块内状态的影响。
     ///
     /// 两参形状 = `CallPolicy::no_relax()`，即「槽事实不跨 call 存活」（今天的行为）。
-    /// 存在的理由不是方便：A1 的默认关必须有一个**写不出错**的调用点，否则任何一个
-    /// 忘了传结论的站点都会静默地把 A1 打开。生产调用点一律走 `observe_at_call`。
+    /// 存在的理由不是方便：跨调用分流的默认关必须有一个**写不出错**的调用点，
+    /// 否则任何一个忘了传结论的站点都会静默地把它打开。生产调用点一律走 `observe_at_call`。
     pub(crate) fn observe(&mut self, insn: &Insn, volatiles: &HashSet<i64>) {
         self.observe_at_call(insn, volatiles, CallPolicy::no_relax(), rules())
     }
@@ -1826,7 +1823,7 @@ impl BlockState {
     /// 记下本条（可能是替换后的指令）对块内状态的影响。
     ///
     /// `call_policy` 是「本帧的槽能不能活过一次 call」的结论，由调用方从
-    /// `crate::frame_guard::FrameGuard` 算出（方案 §4.7：四个清槽条件不许在本模块
+    /// `crate::frame_guard::FrameGuard` 算出（四个清槽条件不许在本模块
     /// 再拼一份）。默认全关时它完全不参与判定，所以 `DCC_BLOCKOPT=0..3` 的产物逐字不变。
     pub(crate) fn observe_at_call(
         &mut self,
@@ -1835,13 +1832,13 @@ impl BlockState {
         call_policy: CallPolicy<'_>,
         rules: u16,
     ) {
-        // 先拄位图：下面 `note_slot` / `touch_slot` 都要按它分流（A1/A3），而 `rules()`
-        // 的 `OnceLock` 缓存让单测无法切臂。
+        // 先拄位图：下面 `note_slot` / `touch_slot` 都要按它分流，而 `rules()`
+        // `OnceLock` 缓存让单测无法切臂。
         self.rules = rules;
         // `DCC_FACTS_DUMP=1`：逐条打出 raw 字节与解码器给的答案。存在的唯一理由是把
         // `raw_writes` 交给**外部 oracle** 对账（`scripts/check_facts_vs_objdump.sh` 拿
         // objdump 对同一串字节反解目的号）——本模块自己的单测只能证明「我写的与我想的
-        // 一致」，证明不了「我与真 x86 一致」（方案 §3 S1：不以自证为真）。
+        // 一致」，证明不了「我与真 x86 一致」（不以自证为真）。
         if let X86_64Opcode::Raw { bytes, .. } = &insn.op {
             facts_dump::note(bytes);
         }
@@ -1881,7 +1878,7 @@ impl BlockState {
                 },
                 (O::Reg(d, _), O::Mem(m)) => {
                     let w = width_bytes(*width);
-                    // 读命中一条帧槽事实：刷 A3 的 LRU 时计（不参与任何处置判定）。
+                    // 读命中一条帧槽事实：刷 LRU 时计（不参与任何处置判定）。
                     if let Some(disp) = frame_disp(m) {
                         self.touch_slot(disp, w);
                     }
@@ -2026,7 +2023,7 @@ impl BlockState {
             X86_64Opcode::Jmp { .. } | X86_64Opcode::Ret { .. } | X86_64Opcode::JmpRmMem { .. } => {
                 self.kill_all(Self::site("jmp_ret_call"))
             },
-            // 一次调用。默认位图下与旧版逐字相同（整表 `kill_all`）；A1 打开才走分流：
+            // 一次调用。默认位图下与旧版逐字相同（整表 `kill_all`）；打开才走分流：
             // caller-saved 逐号杀（连带只与那些号相等的槽事实），callee-saved 号上的
             // 事实与帧槽事实按护栏保留。callee 按 ABI 必须还原 callee-saved 号，
             // 而「callee 写不到本帧的槽」就是护栏那四条的结论。
@@ -2061,7 +2058,7 @@ impl BlockState {
                 O::Reg(_, _) => {},
                 _ => self.kill_all(Self::site("catchall")),
             },
-            // `Raw` 里的「只写目的号一个」形态（批2 的 F 项）。`R_RAW` 关掉时回到
+            // `Raw` 里的「只写目的号一个」形态（其中一项）。`R_RAW` 关掉时回到
             // 下面的 catch-all `kill_all()`，所以 `DCC_BLOCKOPT=0..3` 的产物与本改动前
             // 逐字相同（默认位图不含 R_RAW，见 `rules_for`）。
             //
@@ -2069,7 +2066,7 @@ impl BlockState {
             // `mov r64,imm32`、移位 `C1/D3`、`imul r,r,imm`）全走 `Opcode::Raw`，
             // 以前一律当全杀——一条只写一号的指令擦掉整张 copy/sext/slot 事实表。
             // 实测 luaV_execute 里这类形态占 21.6%（2451/11366），挡住 274 对
-            // 「存了立刻同槽重载」纯浪费里的 247 对（批2 开工前的实测归因）。
+            // 「存了立刻同槽重载」纯浪费里的 247 对（实测归因）。
             X86_64Opcode::Raw { bytes, .. } if rules & R_RAW != 0 => match raw_writes(bytes) {
                 RawWrite::Nothing => {
                     stat::hit(Self::site("raw_nothing"), 0, 0);
@@ -2092,7 +2089,7 @@ impl BlockState {
                         self.zbits[dst as usize] = bits;
                     }
                 },
-                // `movzx r64, r/m8|16`：上界已知，而且高 48/56 位确定为零。本轮新补，
+                // `movzx r64, r/m8|16`：上界已知，而且高 48/56 位确定为零。新补，
                 // 受 `R_IMMSEXT` 管；关掉时退回旧答话（只杀那个号，不建任何事实）。
                 RawWrite::ZExt { dst, bits } => {
                     stat::hit(Self::site("raw_masked"), 0, 0);
@@ -2107,7 +2104,7 @@ impl BlockState {
                 },
                 // `mov r64, imm32`：整字写且写的就是符号扩展形态。`sext32` 记上去之后，
                 // 下一条同源的 `movsxd dst,dst` 在 `decide` 里就是恒等形 ⇒ 整条不发。
-                // 本轮新补，受 `R_IMMSEXT` 管；关掉时退回旧答话（只杀那个号）。
+                // 新补，受 `R_IMMSEXT` 管；关掉时退回旧答话（只杀那个号）。
                 RawWrite::ImmSExt { dst, imm } => {
                     stat::hit(Self::site("raw_immsext"), 0, 0);
                     self.kill_reg(dst);
@@ -2131,7 +2128,7 @@ impl BlockState {
                     }
                 },
                 // `movsx/movsxd`：整字写且结果就是符号扩展形态 ⇒ 下一条同源的 `movsxd d,d`
-                // 在 `decide` 里是恒等形（`R_SEXT` 那条判据）。本轮新补，受 `R_IMMSEXT` 管。
+                // 在 `decide` 里是恒等形（`R_SEXT` 那条判据）。新补，受 `R_IMMSEXT` 管。
                 RawWrite::SExt { dst } => {
                     stat::hit(Self::site("raw_immsext"), 0, 0);
                     self.kill_reg(dst);
@@ -2148,9 +2145,9 @@ impl BlockState {
                         }
                     }
                 },
-                // 一次调用。寄存器侧：caller-saved 全集必杀（ callee 可以自由破坏它们）。
-                // 帧槽侧：默认照旧全弃；A1（`R_CALLSLOT`）打开且护栏说「本帧的槽不可能被
-                // callee 写到」时才保留 —— 护栏就是方案 §4.7 要求同源的那四条。
+                // 一次调用。寄存器侧：caller-saved 全集必杀（callee 可以自由破坏它们）。
+                // 帧槽侧：默认照旧全弃；`R_CALLSLOT` 打开且护栏说「本帧的槽不可能被
+                // callee 写到」时才保留 —— 护栏就是要求同源的那四条。
                 // 一次调用：寄存器侧必杀 caller-saved，帧槽侧与类型化 `Call` 那条约用
                 // 同一个 `R_CALLSLOT` 闸门（否则同一个语义在 raw 与类型化两条形制下
                 // 会给出两种保守度）。
@@ -2218,8 +2215,8 @@ impl BlockState {
                 let n = variant_name(other);
                 stat::hit(Self::site("catchall"), self.live_slots(), self.live_copies());
                 stat::hit_variant(&n, self.live_slots(), self.live_copies());
-                // `R_RAW` 关着时**所有** Raw 落在这条 catch-all 上（方案 §8.3-1），所以
-                // 0b 的 raw-Unknown 读数必须在这里也记一笔，否则默认档下那一桶永远是 0。
+                // `R_RAW` 关着时**所有** Raw 落在这条 catch-all 上，所以
+                // 认不得写集的 raw 读数必须在这里也记一笔，否则默认档下那一桶永远是 0。
                 if n == "Raw" {
                     shadow::note_raw_unknown();
                 }
@@ -2286,7 +2283,7 @@ fn variant_name(op: &X86_64Opcode) -> String {
     s[..end].to_string()
 }
 
-/// `Raw` 字节流的写入集判据（方案 §3 S1 的指令事实层）。
+/// `Raw` 字节流的写入集判据（指令事实层）。
 ///
 /// 为什么解码字节而不是「拿 mnemonic 字符串比」：字节是唯一真源，而且 modrm 拆完
 /// 就能定出到底写 reg 字段还是 r/m 字段（`0x81/0x69` 写 reg，`0xC7/0xC1` 写 r/m），
@@ -2312,10 +2309,10 @@ pub(crate) enum RawWrite {
     /// `bits` 就是 imm 的位宽（值 < 2^bits）。
     Masked { dst: u8, bits: u8 },
     /// 一次调用：写 caller-saved 全集并且可能写内存。单独一个变体而不是并进 `Regs`，
-    /// 因为 A1（调用分流）要把「寄存器事实」与「帧槽事实」分开处置。
+    /// 因为跨调用分流要把「寄存器事实」与「帧槽事实」分开处置。
     Call,
     /// 控制流终结（`jmp`/`ret`）：本块到此为止。它与「解不出写集」必须分开记账，
-    /// 否则 0b 会把**结构上不可修**的那批也算进 S1 的靶子。
+    /// 否则会把**结构上不可修**的那批也算进靶子。
     Terminate,
     /// 串指令（`rep movs*`/`stos*`/`scas*`/`cmps*`）：写 rsi/rdi/rcx **并且**写内存。
     /// 单独一条而不是并进 `Regs`，因为内存那一侧要清槽事实。
@@ -2335,7 +2332,7 @@ pub(crate) enum RawWrite {
     SExt { dst: u8 },
     /// 一条「整字写 + 结果已是零扩展形态」：`movzx r64,r/m8|16`。与 `Masked`（来
     /// 自 `and r,imm` 那一路）分成两个形，不是因为形状相近不重要，而是因为**开关不同**：
-    /// `Masked` 那一路早就在默认档里，`movzx` 这一路是本轮新补的，必须能单独关掉去量
+    /// `Masked` 那一路早就在默认档里，`movzx` 这一路是新补的，必须能单独关掉去量
     /// （见 `R_IMMSEXT`）。两者合成一个形就只能连带关掉旧事实，量尺就不干净了。
     ZExt { dst: u8, bits: u8 },
     /// 一次内存写，但不是本帧的固定槽：槽事实必须全弃，**寄存器事实保留**
@@ -2360,7 +2357,7 @@ pub(crate) const fn regbit(r: u8) -> u16 {
 ///
 /// **rbx(3)、rbp(5)、r12–r15 不在里面**：它们是 callee-saved，被调函数必须还原。
 /// 把 3 误当 caller-saved（本常量第一版就是这么错的，拿 `rbx == r12` 那条事实直接
-/// 被 call 擦掉）会把 A1 的收益归零；把 7(rdi) 漏在里面则是静默错值。
+/// 被 call 擦掉）会把分流的收益归零；把 7(rdi) 漏在里面则是静默错值。
 pub(crate) const SYSV_CALLER_SAVED: u16 = regbit(0)
     | regbit(1)
     | regbit(2)
@@ -2393,7 +2390,7 @@ pub(crate) fn raw_writes(bytes: &[u8]) -> RawWrite {
     if op0 == 0x0F {
         return raw_writes_0f(bytes, prefix, rex, op_at);
     }
-    // ---- 不带 modrm 的那几族先走 ----
+    // 不带 modrm 的那几族先走
     // 它们的号编在 opcode 里，拿 modrm 去读会读到完全不相干的号（本仓第一版就是这么错的）。
     match op0 {
         // `mov r, imm8`（B0+r）/`mov r, imm32`（B8+r）/`mov r64, imm32`（REX.W B8+r）。
@@ -2411,7 +2408,7 @@ pub(crate) fn raw_writes(bytes: &[u8]) -> RawWrite {
             }
             // 32 位 reg-immediate 形：整字写，而且写进去的就是那个 imm32。**非负**时
             // 零扩展与符号扩展同值 ⇒ 可以报 `ImmSExt`，把 `sext32` 一起带上。这一条不
-            // 是锦上添花：`mov_imm` 从 S3c 体量交换起就用这一形发非负常量，只报 `Masked`
+            // 是锦上添花：`mov_imm` 从体量交换起就用这一形发非负常量，只报 `Masked`
             // 会让紧随其后的 `movsxd dst,dst` 从可削变成必发（反向多指令）。
             // 负立即数不能报：那一形的 64 位值是零扩展，不等于符号扩展。
             return match raw_immediate32_id(bytes, op_at) {
@@ -2441,7 +2438,7 @@ pub(crate) fn raw_writes(bytes: &[u8]) -> RawWrite {
                 RawWrite::Regs(regbit(0) | regbit(r))
             };
         },
-        // `cbw/cwde/cdqe`（0x98）只写 rax；`cwd/cd/cqo`（0x99）只写 rdx（方案 §3 S1 点名的 cqto）。
+        // `cbw/cwde/cdqe`（0x98）只写 rax；`cwd/cd/cqo`（0x99）只写 rdx（cqto）。
         // 两者在 0x66/无 REX.W 下写的是 AX/DX（高位保留），但 `kill_reg` 对「只写低半」
         // 同样是正确的保守处置，所以不区分。
         0x98 => return RawWrite::Reg(0),
@@ -2451,8 +2448,8 @@ pub(crate) fn raw_writes(bytes: &[u8]) -> RawWrite {
         // `ret`/`ret imm16`：本块到此为止。
         0xC2 | 0xC3 => return RawWrite::Terminate,
         // `jmp rel8/16/32`：本块到此为止（实测 `raw:e9` 在 luaV_execute 391 次，旧版全杀）。
-        0xE9 | 0xEB | 0xEA => return RawWrite::Terminate,
-        // `call rel32`（E8）：A1 的分流点（实测 238 次）。
+        0xE9..=0xEB => return RawWrite::Terminate,
+        // `call rel32`（E8）：跨调用分流点（实测 238 次）。
         0xE8 => return RawWrite::Call,
         // `loop`/`loope/loopne`（E0-E3）既写 rcx 又可能跳转：两件事拆不开 ⇒ 保守。
         0xE0..=0xE3 => return RawWrite::Unknown,
@@ -2499,7 +2496,7 @@ pub(crate) fn raw_writes(bytes: &[u8]) -> RawWrite {
         (reg, rm)
     };
     match op0 {
-        // ---- 目的恒在 modrm.reg：mod 是不是 11 都只写那一个号 ----
+        // 目的恒在 modrm.reg：mod 是不是 11 都只写那一个号
         // mov r8/r16/r32/r64, r/m（0x8A/0x8B）与偶数形 ALU 的 reg-目的形（02/0A/12/1A/22/2A/32
         // 是 8 位、03/0B/13/1B/23/2B/33 是宽形），lea（0x8D，mod=11 是非法编码）、
         // movsxd（0x63，本后端只发 REX.W 形）。
@@ -2509,13 +2506,13 @@ pub(crate) fn raw_writes(bytes: &[u8]) -> RawWrite {
         // 报 `SExt` 而不是 `Reg`：`movsxd rax,[mem]` 之后紧接的 `movsxd rax,eax` 是恒等
         // （实测 lvm.o 里 48 次）—— 写进去的本来就已经是低 32 位的符号扩展。
         0x63 if rex & 0x08 != 0 => RawWrite::SExt { dst: reg },
-        // ---- 只读不写：cmp / test（两种 mod 都是）----
+        // 只读不写：cmp / test（两种 mod 都是）
         0x38 | 0x39 | 0x3A | 0x3B | 0x84 | 0x85 | 0xA8 | 0xA9 => RawWrite::Nothing,
         // 短跳转（jcc rel8）：落空边继续往下走，事实仍成立 —— 与类型化 `Jcc` 那条臂
         // 同一条纪律（任何跳转的入口必然是 `label()`，那里已经清）。本后端的
         // `short_jump_rel8` 构造子就走这里（旧版全杀）。
         0x70..=0x7F => RawWrite::Nothing,
-        // ---- 目的是 modrm.rm：寄存器目的 / 内存目的分开处置 ----
+        // 目的是 modrm.rm：寄存器目的 / 内存目的分开处置
         0x00 | 0x01 | 0x08 | 0x09 | 0x10 | 0x11 | 0x18 | 0x19 | 0x20 | 0x21 | 0x28 | 0x29
         | 0x30 | 0x31 | 0x88 | 0x89 => {
             if rm_is_reg {
@@ -2554,7 +2551,7 @@ pub(crate) fn raw_writes(bytes: &[u8]) -> RawWrite {
                 // AND：拿到立即数才能说上界。取不到立即数（字节不够）或立即数为负/超过
                 // 2^31-1 时退回普通写——宁可少一条事实，不可多一条错事实。
                 match raw_immediate(bytes, op_at, op0) {
-                    Some(imm) if imm >= 0 && imm < (1i64 << 31) => {
+                    Some(imm) if (0..(1i64 << 31)).contains(&imm) => {
                         let bits = 64 - (imm as u64).leading_zeros();
                         if bits <= 31 {
                             RawWrite::Masked {
@@ -2588,7 +2585,7 @@ pub(crate) fn raw_writes(bytes: &[u8]) -> RawWrite {
                         None => RawWrite::Reg(rm),
                     }
                 } else {
-                    // 32 位形（无 REX.W）与 0x66 的 16 位形：本轮不动它们的答话（旧版就报
+                    // 32 位形（无 REX.W）与 0x66 的 16 位形：不动它们的答话（旧版就报
                     // `Reg(rm)`）。把它们改成 `ZExt` 会混进 `R_IMMSEXT` 量尺以外的那一笔。
                     RawWrite::Reg(rm)
                 }
@@ -2658,7 +2655,7 @@ fn raw_writes_0f(bytes: &[u8], prefix: u8, rex: u8, op_at: usize) -> RawWrite {
         0x05 => return RawWrite::Call,
         // `rdtsc`：写 eax/edx。
         0x31 => return RawWrite::Regs(regbit(0) | regbit(2)),
-        // `cpuid`：写 eax/ebx/ecx/edx 四个号（方案 §3 S1 点名的一条）。
+        // `cpuid`：写 eax/ebx/ecx/edx 四个号（典型的一条）。
         0xA2 => return RawWrite::Regs(regbit(0) | regbit(1) | regbit(2) | regbit(3)),
         // `bswap r{16,32,64}`：号编在 opcode 低 3 位 + REX.B，**没有 modrm**。
         // 这一条必须在拿 modrm 之前返回，否则会把后面的字节当成号来读。
@@ -2731,7 +2728,7 @@ fn raw_writes_0f(bytes: &[u8], prefix: u8, rex: u8, op_at: usize) -> RawWrite {
         },
         // bt/bts/btr/btc 与 cmpxchg/xadd：rm 既可能是目的又可能写内存，号集也不止一个。
         0xA3 | 0xB0 | 0xB1 | 0xBA => RawWrite::Unknown,
-        // ---- SIMD ----
+        // SIMD
         // 载入/算术形：目的是 xmm（modrm.reg），GP 号一个不动。实测 `raw:f2` 在
         // `luaV_execute` 里 251 次全杀，而那批就是 `movsd/addsd/subsd/mulsd/divsd/
         // sqrtsd/comisd/cmpsd/xorps/movaps` 这一族。
@@ -2857,7 +2854,7 @@ fn raw_head(bytes: &[u8]) -> Option<Head> {
     }
     // 只剩一个前缀字节（`Insn::seg_prefix` 那一族）：它自己不改任何号，真正的指令由
     // 紧随其后的那条提供、它自己会被 `observe` 处置。报 `Nothing` 而不是 `Unknown`：
-    // 前缀不是「认不得的写集」，把它计成 Unknown 会让 0b 的残余表多出一个无法行动项。
+    // 前缀不是「认不得的写集」，把它计成 Unknown 会让残余表多出一个无法行动项。
     // **空字节流不是前缀**，它是「什么都没有」：必须 `None` ⇒ `Unknown`（否则
     // `Insn::raw_bytes(&[])` 这种上游错误会被当成不写号而默默放过）。
     if i > 0 && i >= bytes.len() {
@@ -3087,7 +3084,7 @@ mod tests {
         );
     }
 
-    /// R_CPY32（批 2 C-lite 第二条）：`mov r64,r64` 只在「源号高 32 位已知为零」且
+    /// R_CPY32：`mov r64,r64` 只在「源号高 32 位已知为零」且
     /// **两条长度相同**时才换 32 位形态。
     ///
     /// 三个反面各钉一条：没事实不能换；低 8 号那一族 3B→2B 会缩短整块，不能换；
@@ -3258,15 +3255,15 @@ mod tests {
         assert!(matches!(st.decide(&load, &nv(), rules_for(0)), Verdict::Keep));
     }
 
-    /// 批0c 的「旧开关不漂字节」依据：三档 `DCC_BLOCKOPT` 映射到的位图必须与旧档位
-    /// 的单调累积语义逐位相同。位图里三个已知位之外的任何位都不许被旧档位顺带打开
-    /// （否则 `level=1` 会捎上批2 的新臂，那就不再是同一个编译器了）。
+    /// 「旧开关不漂字节」的依据：三档 `DCC_BLOCKOPT` 映射到的位图必须与旧档位
+    /// 单调累积语义逐位相同。位图里三个已知位之外的任何位都不许被旧档位顺带打开
+    /// （否则 `level=1` 会捎上新臂，那就不再是同一个编译器了）。
     #[test]
     fn rules_for_maps_levels_without_drift() {
         assert_eq!(rules_for(0), 0);
         assert_eq!(rules_for(1), R_SEXT);
         assert_eq!(rules_for(2), R_SEXT | R_COPY);
-        // 档 3 是默认档，S1/S3a 翻入了 `R_RAW` 与 `R_ZBITS`（理由与实测读数写在函数
+        // 档 3 是默认档，已翻入 `R_RAW` 与 `R_ZBITS`（理由与实测读数写在函数
         // 注释里）。0..2 三档继续逐字不变，那是「单条规则能单独关」的归因基础。
         assert_eq!(rules_for(3), R_SEXT | R_COPY | R_SLOT | R_RAW | R_ZBITS | R_IMMSEXT);
         // `level()` 把 >3 夹到 3，位图也必须落在同一处。
@@ -3275,7 +3272,7 @@ mod tests {
         // 三条实测买 0 条的臂必须仍在默认位图之外：「翻默认」只能翻有读数的。
         let not_flipped = R_DEADW | R_CPY32 | R_CPYBASE | R_CALLSLOT | R_TYPED | R_LRU;
         assert_eq!(rules_for(3) & not_flipped, 0, "未实证的臂不得顺带打开");
-        // 本轮新补的那批事实（`R_IMMSEXT`）已过了两负载的同轮配对才进默认档：
+        // 新补的那批事实（`R_IMMSEXT`）已过了两负载的配对测量才进默认档：
         // SQLite median 0.9482 / CI 上界 0.9588 / 25⁄25 同向（保留），Lua median 0.9847 /
         // CI 上界 0.9947（不可判 ⇒ 不记它的收益）。读数与量尺拆分过程写在函数注释里。
         assert_ne!(rules_for(3) & R_IMMSEXT, 0, "R_IMMSEXT 已过配对，应当在默认档里");
@@ -3326,11 +3323,11 @@ mod tests {
         assert_eq!(written_gp(&bogus), RegWrites::All, "认不得的 raw 只能报 All");
     }
 
-    /// A3 的两臂差异：同一个溢出形状，关时全弃、开时只淘一条。
+    /// LRU 的两臂差异：同一个溢出形状，关时全弃、开时只淘一条。
     ///
     /// 为什么用「造 17 个不同位移」而不是跑一个真函数：容量溢出在 Lua 上不绑
-    /// （Gate 0a 读数 `hit_capacity=0`），拿真函数做判据就永远碰不到这一臂，
-    /// 于是「A3 实现了」会变成一句无法证伪的话。
+    /// （影子表读数 `hit_capacity=0`），拿真函数做判据就永远碰不到这一臂，
+    /// 于是「LRU 实现了」会变成一句无法证伪的话。
     #[test]
     fn slot_capacity_evicts_one_not_all() {
         use crate::codegen::shared::asm_operand::Width as W;
@@ -3407,7 +3404,7 @@ mod tests {
         assert_eq!(parse_rules("7"), Some(R_SEXT | R_COPY | R_SLOT));
         assert_eq!(parse_rules(" 0x28 "), Some(R_ZBITS | R_RAW));
         assert_eq!(parse_rules("255"), Some(0xFF));
-        // 位图从 u8 扩到 u16 的理由写在 `R_CALLSLOT` 那里：A1/A2/A3 三个屏障重划项
+        // 位图从 u8 扩到 u16 的理由写在 `R_CALLSLOT` 那里：三个屏障重划项
         // 需要 `1 << 8` 以上的位号。上界也跟着抬，旧读法（16#100 视为无效）必须继续无效。
         assert_eq!(parse_rules("256"), Some(256));
         assert_eq!(parse_rules("0x1FF"), Some(0x1FF));
@@ -3427,7 +3424,7 @@ mod tests {
     #[test]
     fn raw_writes_matches_the_imm_constructors() {
         use crate::codegen::x86_64::insn::Insn;
-        // 这个 `match` 保持**穷尽**（无 `_` 臂）就是方案 §3 S1 要求的编译钉子：
+        // 这个 `match` 保持**穷尽**（无 `_` 臂）就是S1 要求的编译钉子：
         // 以后给 `RawWrite` 加一个形态而不在此处说明它「应报成什么」就编不过。
         let w = |ins: &Insn| match raw_writes(&ins.encode_bytes().unwrap_or_default()) {
             RawWrite::Nothing => "nothing".to_string(),
@@ -3473,7 +3470,7 @@ mod tests {
     }
 
     /// caller-saved 集的内容就是 ABI 事实本身：少一个号是静默错值，多一个号是把
-    /// A1 的收益归零。拿号表直接钉住，而不是靠注释。
+    /// 分流的收益归零。拿号表直接钉住，而不是靠注释。
     #[test]
     fn call_write_set_is_the_sysv_clobber_set() {
         // 必被破坏：rax,rcx,rdx,rsi,rdi,r8,r9,r10,r11
@@ -3486,14 +3483,14 @@ mod tests {
         }
     }
 
-    /// 反面判据：不能把「写了别的号或写了内存」的形态当成**只写一个号**。S1 补全后
+    /// 反面判据：不能把「写了别的号或写了内存」的形态当成**只写一个号**。补全后
     /// 这些形态不再只能报 `Unknown`，但不变量不变：目的在内存时绝不能报成某个寄存器的
     /// 写（那等于拿一条错事实去削后续指令）。
     #[test]
     fn raw_writes_never_reports_a_memory_write_as_a_single_reg() {
         // `add QWORD PTR [rbx], imm32`：mod=00 且 r/m=3 ⇒ 写内存。
         // 必须是 `Memory`（保留寄存器事实、弃槽事实），不能是 `Reg(3)`。
-        assert!(matches!(raw_writes(&[0x48, 0x81, 0x00 + 3, 1, 0, 0, 0]), RawWrite::Memory));
+        assert!(matches!(raw_writes(&[0x48, 0x81, 3, 1, 0, 0, 0]), RawWrite::Memory));
         // `mul r/m64`（F7 /4）：同时写 rax 与 rdx（rdx 只在高位非零时被改），不碰内存。
         // 报成只写一号就是漏一个号 ⇒ 必须带 rdx。
         assert!(matches!(
@@ -3523,7 +3520,7 @@ mod tests {
         assert!(matches!(raw_writes(&[0x48, 0x89, 0x14, 0xCD]), RawWrite::Memory));
     }
 
-    /// 反面判据的另一半：S1 **不能把不确定形态报成确定写集**。下面每一条形制都
+    /// 反面判据的另一半：**不能把不确定形态报成确定写集**。下面每一条形制都
     /// 必须维持 `Unknown`（报成任何具体写集都会拿一条错事实削指令）。
     #[test]
     fn raw_writes_keeps_conservative_forms_unknown() {
@@ -3581,10 +3578,10 @@ mod tests {
         // `add rax, QWORD PTR [rbx]` / `sub r13, QWORD PTR [r12]`：reg 是目的。
         assert_eq!(dst(&[0x48, 0x03, 0x03]), Some(0));
         assert_eq!(dst(&[0x4C, 0x2B, 0x2C]), Some(13));
-        // `mov r, imm`：目的在 rm 字段。S1 补全后 32 位形还能多给一条值域事实
+        // `mov r, imm`：目的在 rm 字段。补全后 32 位形还能多给一条值域事实
         // （`mov r8d, imm32` 自动把高 32 位清零），所以这一条不再是 `Reg`。
-        // S3c 体量交换后再精确一档：**非负** imm32 的零扩展与符号扩展同值，所以
-        // 连 `sext32` 也能报（`ImmSExt`）—— 发射器从本轮起用这一形发非负常量，只报
+        // 体量交换后再精确一档：**非负** imm32 的零扩展与符号扩展同值，所以
+        // 连 `sext32` 也能报（`ImmSExt`）—— 发射器用这一形发非负常量，只报
         // `Masked` 会让紧随其后的 `movsxd dst,dst` 从可削变成必发。
         assert!(matches!(
             raw_writes(&[0x41, 0xB8, 0x05, 0x00, 0x00, 0x00]),
@@ -3619,7 +3616,7 @@ mod tests {
 
     /// `R_RAW` 关掉那一臂时 `Raw` 仍走 `kill_all`：事实层的能力必须能单独收回。
     ///
-    /// 旧版本这条测的是「默认位图不含 R_RAW」。S1 翻默认后默认已经含入了它（理由
+    /// 旧版本这条测的是「默认位图不含 R_RAW」。翻默认后默认已经含入了它（理由
     /// 与实测读数写在 `rules_for` 上），所以臂改钉在「不含那一位」这个形状上：
     /// 只要有人拿 `DCC_BLOCKOPT_RULES` 关掉它，行为就必须退回旧样。
     #[test]
@@ -3703,9 +3700,7 @@ mod tests {
         );
     }
 
-    // ---------------------------------------------------------------------
-    // S1：指令事实层（方案 §3 S1 / §8.2 的「39 个构造子零 Unknown」判据）
-    // ---------------------------------------------------------------------
+    // 指令事实层（「39 个构造子零 Unknown」判据）
 
     /// 拿构造子的**真实字节**问解码器，而不是问手写字节串。
     ///
@@ -3849,7 +3844,7 @@ mod tests {
         let movabs = Insn::movabs_reg_imm64(1, 0x7FFF_FFFF);
         let mb = movabs.encode_bytes().unwrap();
         assert!(matches!(raw_writes(&mb), RawWrite::Reg(1)), "REX.W 的 B8+r 应当只报写号");
-        // 真正的 32 位形才有值域。S3c 体量交换后，**非负** imm32 还能多报一档：
+        // 真正的 32 位形才有值域。体量交换后，**非负** imm32 还能多报一档：
         // 零扩展与符号扩展同值 ⇒ `ImmSExt`（携带那个值）。负 imm32 仍只能报
         // 零扩展上界，因为它的 64 位值不等于符号扩展。
         let eax = Insn::mov_eax_imm32(0x1234);
@@ -3874,7 +3869,7 @@ mod tests {
         );
     }
 
-    /// 方案 §3 S1 点名要补的那几条具体形态（rep movs / %cl / cpuid / syscall /
+    /// 要补的那几条具体形态（rep movs / %cl / cpuid / syscall /
     /// xgetbv / div / cqto / 下标序列），逐条钉住写集。
     #[test]
     fn named_forms_from_the_plan_are_decoded() {
@@ -3931,7 +3926,7 @@ mod tests {
         assert!(matches!(raw_writes(&[0x48, 0x05, 0x01, 0x00, 0x00, 0x00]), RawWrite::Reg(0)));
     }
 
-    /// A1 的门控必须做到「门关逐字节全等」：同一个 `Call` 在 `R_CALLSLOT` 关时
+    /// 分流的门控必须做到「门关逐字节全等」：同一个 `Call` 在 `R_CALLSLOT` 关时
     /// 与今天完全一致（整表全杀），开时才只杀 caller-saved。
     #[test]
     fn a1_call_split_is_gated_by_its_own_bit() {
@@ -3979,7 +3974,7 @@ mod tests {
     }
 
     /// caller-saved 号上的事实必须被 call 杀掉，不管护栏怎么说不允许。
-    /// 否则 A1 会把「rax 等于某个槽」这条已经作废的事实留在表里。
+    /// 否则分流会把「rax 等于某个槽」这条已经作废的事实留在表里。
     #[test]
     fn a1_still_kills_caller_saved_facts() {
         let call = Insn::new(
@@ -4007,7 +4002,7 @@ mod tests {
         assert_eq!(st.copy[0], NO_REG, "rax 自己的相等事实也必须死");
     }
 
-    /// A2 取交那一臂的单位判据：两条前驱边上都成立的事实才留，只成立一条的必须丢。
+    /// 取交那一臂的单位判据：两条前驱边上都成立的事实才留，只成立一条的必须丢。
     ///
     /// 红法：把 `intersect_with` 改成「直接拿 `other`」或「不交」⇒ 下面两个断言之一变红
     /// （前者会把只在一条边上成立的事实当全局事实用，后者会让取交那一臂永远是整体清）。
@@ -4077,7 +4072,7 @@ mod tests {
         assert_eq!(wide.slot_of(-64, 4), Some(12), "4 字节以内两边都成立");
     }
 
-    /// S3c「立即数 `mov` 复用」（`R_DEADW`）：同一个号被同一个常量重复写时，第二条是死写。
+    /// 「立即数 `mov` 复用」（`R_DEADW`）：同一个号被同一个常量重复写时，第二条是死写。
     ///
     /// 为什么与 `dead_pc` 那条窥孔不重叠：那个删的是**上一条**（要求它就在字节尾），
     /// 本条删的是**当前这条** —— 所它在 `decide` 一层就能做，不需回删任何已发字节。
@@ -4170,7 +4165,7 @@ mod tests {
     }
 
     /// `raw_frame` 的三条主干：寄存器形不碰内存；帧存出报出位移与方向；非帧基址
-    /// 与「说不清」必须分开。区域家（S4）的读写集合完全建立在这三条上。
+    /// 与「说不清」必须分开。区域家的读写集合完全建立在这三条上。
     #[test]
     fn raw_frame_separates_reg_mov_frame_slot_and_foreign_base() {
         // `mov %rbx, %rax`（48 8B C3）：mod=11，一个内存操作数也没有。

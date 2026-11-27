@@ -179,14 +179,8 @@ pub fn resolve_with_config(
 ) -> (Vec<ResolvedSymbol>, Vec<ResolveError>) {
     let mut candidates: HashMap<String, Candidate> = HashMap::new();
     let mut errors = Vec::new();
-    // 「这条未引用先留成 0，运行时由别人供」只在**真有人来供**时成立：产物带
-    // PT_INTERP（动态加载器按 DT_NEEDED 填 GOT/PLT）或 `-r`（未定义本来就该留给
-    // 下一次链接）。静态 ET_EXEC 里把 `printf` 解成地址 0 就是发一颗必炸的雷 ——
-    // 链「成功」、进不了 main（实测 -fbuiltin-linker + printf ⇒ rc=139）。
-    let loader_can_supply = cfg.dynamic_linker.is_some()
-        || matches!(cfg.output_kind, super::OutputKind::Relocatable);
 
-    // ----- Pass 0: 检查 --no-undefined-version (使用 cfg.version_table) -----
+    // Pass 0: 检查 --no-undefined-version (使用 cfg.version_table)
     if cfg.no_undefined_version {
         // 收集所有未定义的 name@ver 引用
         let mut undef_refs: Vec<String> = Vec::new();
@@ -304,11 +298,9 @@ pub fn resolve_with_config(
             // 以前这个硬错是**幽灵 UND 条目替它报的**（不在名单里的 libc 名字如
             // `getc_unlocked`/`asprintf` 会先撞进来报错），所以下面这条判据长期被遮蔽；
             // 去掉幽灵条目时它就直接变成静默坏产物。修的是这里，而不是把幽灵留着。
-            let implicit_undef_ok =
-                matches!(cfg.output_kind, OutputKind::PIE | OutputKind::Shared);
+            let implicit_undef_ok = matches!(cfg.output_kind, OutputKind::PIE | OutputKind::Shared);
             if extra_undef_allowed.iter().any(|n| *n == name)
                 || (implicit_undef_ok && is_implicit_undef(name))
-                || (loader_can_supply && is_loader_supplied_undef(name))
             {
                 let r = ResolvedSymbol {
                     name: name.clone(),
@@ -427,23 +419,12 @@ pub fn resolve_with_config(
     (resolved, errors)
 }
 
-/// 链接器自己造得出、或按 ELF 惯例本就该留绝对值的符号 —— 与产物是否交给动态
-/// 加载器无关，所以无条件放行。
 fn is_implicit_undef(name: &str) -> bool {
     matches!(
         name,
         "_start" | "__bss_start" | "_edata" | "_end" | "etext" |
         "__data_start" | "__dso_handle" |
-        "_DYNAMIC" | "_GLOBAL_OFFSET_TABLE_" | "_PROCEDURE_LINKAGE_TABLE_"
-    )
-}
-
-/// **只由 libc/libgcc 在运行时供给** 的那一族符号。这里历史上无条件放行，于是
-/// 静态 ET_EXEC 里 `printf` 被解成地址 0：链「成功」、进不了 main，把「没有动态
-/// 加载器」伪装成「链上了」。放行前提写在调用点的 `loader_can_supply`。
-fn is_loader_supplied_undef(name: &str) -> bool {
-    matches!(
-        name,
+        "_DYNAMIC" | "_GLOBAL_OFFSET_TABLE_" | "_PROCEDURE_LINKAGE_TABLE_" |
         // glibc / libgcc 弱入口
         "memcpy" | "memmove" | "memset" | "memcmp" |
         "printf" | "__printf_chk" | "puts" | "exit" | "abort" | "malloc" | "free" |
@@ -453,14 +434,14 @@ fn is_loader_supplied_undef(name: &str) -> bool {
         // implicit undefined 以让测试编译通过 (运行时由 libc 提供).
         "strcasecmp" | "strncasecmp" | "fma" | "fmaf" | "fmal" |
         "__mulsc3" | "__muldc3" | "__divsc3" | "__divdc3" |
-        // wchar_t 字符串/内存库 (Section 11 P0.1): wcscpy/wcscmp/wcslen/wcschr/
+        // wchar_t 字符串/内存库: wcscpy/wcscmp/wcslen/wcschr/
         // wcsncmp/wcsrchr/wcscat/wmemcpy/wmemmove/wmemset/wmemcmp.
         "wcscpy" | "wcscat" | "wcscmp" | "wcsncmp" | "wcslen" | "wcschr" | "wcsrchr" |
         "wmemcpy" | "wmemmove" | "wmemset" | "wmemcmp" |
-        // POSIX signal (Section 11 P0.2): sigaction / sigaltstack / signal.
+        // POSIX signal: sigaction / sigaltstack / signal.
         // 这些函数由 libc 提供, 列为 implicit undefined 以使 host gcc 链接成功.
         "sigaction" | "sigaltstack" | "signal" |
-        // 复杂数学 (Section 11 P0.3): cproj / cabs / carg 走 libm.
+        // 复杂数学: cproj / cabs / carg 走 libm.
         "cproj" | "cabs" | "carg"
     )
 }

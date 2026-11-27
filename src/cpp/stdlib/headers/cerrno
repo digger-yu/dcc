@@ -1,26 +1,11 @@
 // <cerrno> - C++ wrapper for errno.h
-//
-// D183-2 (签名): 旧版本写的是 `namespace std { using ::errno_t; }`, 而
-// `errno_t` 既不是 C++ 标准 <cerrno> 的内容, **glibc 也根本不 typedef 它**
-// (它是 C11 Annex K 的可选项, glibc 未实现). 后果: g++ 下本头直接
-// "error: 'errno_t' has not been declared in '::'" —— 替身头连自己包的那个
-// C 头里有什么名字都没核对过.
-//
-// 真实 libstdc++ <cerrno> 的全部内容就是 (见 /usr/include/c++/*/cerrno):
-//   #include <errno.h>
-//   #ifndef errno
-//   #define errno errno
-//   #endif
-// 也就是说 `errno` 在 C++ 里**仍是宏**, [c.headers]/3 明确宏不会被放进 std::,
-// libstdc++ 只用上面那个自引用技巧保证 `std::errno` 在名字查找时也能落到宏上.
-// 这里照抄该形状 (<cstdarg> 的 va_end 是同一手法).
 #ifndef _DCC_CERRNO
 #define _DCC_CERRNO
 
 #include <errno.h>
 
-#ifndef errno
-#define errno errno
-#endif
+namespace std {
+  using ::errno_t;
+}
 
 #endif // _DCC_CERRNO

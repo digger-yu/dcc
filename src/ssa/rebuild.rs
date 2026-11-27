@@ -1,4 +1,4 @@
-// src/ssa/rebuild.rs - SSA→AST 的控制流重建 (M16 优化 pass 基础设施)
+// src/ssa/rebuild.rs - SSA→AST 的控制流重建 (优化 pass 基础设施)
 //
 // 放什么: rebuild_block / RebuildCtx / rebuild_bb / rebuild_cycle / push_inst_stmt /
 //   rebuild_eh_blocks / emit_rebuild_inst / walk_to_join / fold_join / loop_entry_join /
@@ -138,35 +138,10 @@ pub fn rebuild_block(func: &Function) -> Block {
     REBUILD_STEPS.with(|c| c.set(0));
     CYCLE_OVER_BUDGET.with(|c| c.set(false));
     LAZY_GUARD_LANDED.with(|c| c.set(false));
-    crate::ssa::loop_exit::clear_needs_flat();
     let mut items: Vec<BlockItem> = Vec::new();
     let entry = func.entry.clone();
     let mut visited: HashSet<String> = HashSet::new();
     let mut env: HashMap<String, SsaVar> = HashMap::new();
-
-    // D321: `loop_exit_plan(...).expressible=false` 的函数按契约必须**退出 SSA 往返**
-    // (见 loop_exit.rs 的 correct-by-bail)。C/opt 通道有 `orig_body` 可退；C++ native
-    // 只有 `ssa::Function`, 没有 AST 原形，于是结构化重建只能硬发 —— 循环体内每个
-    // `Branch` 的两臂都把下游路径各展开一遍，形成 2^N 份 AST (makeucnid.cc 的
-    // `.text` 2 472 949 B vs g++ 4 142 B)。这里改走 CFG 直译: 每块恰好一次，控制流
-    // 用 Label + Goto 表达，步数与块数线性，且不依赖原形。
-    //
-    // EH 落地垫不再是禁用平面化的理由：`rebuild_flat` 给**每一个**块都发 `Stmt::Label`
-    // (含垫块、EH 回入块与用户 goto 标签)，`push_inst_stmt` 统一翻译 `EhLandingPad` /
-    // `Invoke`，而 LSDA call-site 以标号寻址、发射后按 PC 排序 (见 eh_tables.rs) —— 垫块
-    // 在 .text 中的物理顺序不参与语义。旧代码用 `eh_unwind_blocks.is_empty()` 挡住这道
-    // 退路，导致带 try/局部析构的函数有 inexpressible 循环时硬发半截结构化 AST：实测
-    // gcc.cc::do_spec_1 (2 个垫块, while_cond.6 出口被判成 `expressible=false`) 把
-    // `while ((c = *p++))` 的 NUL 退出边接回循环体, p 越界 SIGSEGV (xgcc --version rc=139)。
-    let flat = crate::ssa::has_multi_exit_cycle(func);
-    if std::env::var("DCC_LOOPDBG").is_ok() {
-        eprintln!(
-            "[loopdbg] rebuild fn={} flat={flat} blocks={} eh={}",
-            func.name,
-            func.blocks.len(),
-            func.eh_unwind_blocks.len()
-        );
-    }
 
     // 0. 内联计划 (必须先于局部声明, 见 `plan_inlined_temps` 注释)
     let InlinePlan {
@@ -244,9 +219,7 @@ pub fn rebuild_block(func: &Function) -> Block {
     // 需要声明否则 codegen 会按隐式 int 处理导致类型错误
     // 注意: 这里遵循 `all_def_order`(首次定义序) 而非 HashMap 随机序。
     for name in all_def_order.iter() {
-        // 平面化模式里 phi dest 是**真局部变量** (前驱在边上给它赋值)，必须声明；
-        // 结构化模式里它只被映射进 env、没有任何写入，声明了反而会读到未初始化槽。
-        if phi_dest_names.contains(name) && !flat {
+        if phi_dest_names.contains(name) {
             continue;
         }
         // 合成临时值默认**不**声明 —— 它们通常已被内联成表达式。
@@ -268,7 +241,7 @@ pub fn rebuild_block(func: &Function) -> Block {
         decl_names.push(name.clone());
     }
 
-    // D3 / Phase 3.4：分裂出的真局部也必须声明（它们不在 `original_locals` 里）。
+    // 分裂出的真局部也必须声明（它们不在 `original_locals` 里）。
     // 表由 `regalloc` 算一次存进 `func.local_splits`，重建与交付读同一个答案；
     // 今天这张表恒空（同基名的版本同一个家），所以产物逐字节不变。
     for (ast_name, _base, _) in func.local_splits.new_locals() {
@@ -351,68 +324,12 @@ pub fn rebuild_block(func: &Function) -> Block {
         subst: &subst,
         visited: &mut visited,
         env: &mut env,
-        hard_stop: None,
     };
-    let decl_end = items.len();
-    if flat {
-        // 平面化已经发射了**所有**块 (含回入点标签)，不需要 EH 尾巴补发。
-        rebuild_flat(func, &mut cx, &mut items);
-    } else {
-        rebuild_bb(&entry, &mut cx, &mut items, None, None);
-        // C++ 零成本异常: 落地垫区不属于正常 CFG (只由 unwinder 按地址区间进入),
-        // 上面的结构化重建从 entry 出发走不到它们。在函数体末尾以
-        // `Label + 平铺语句 + Goto` 的形式补发射。
-        rebuild_eh_blocks(func, &mut cx, &mut items);
-        // D321: 超预算时 `account_rebuild_step` 已让重建逐层立即返回，交出的是
-        // **半截 AST**。C/opt 通道按契约丢弃并恢复 `orig_body`；native 没有原形，
-        // 于是把半截结果直接拿去发射 —— 实测 makeucnid.cc 的 `write_table`
-        // `steps=20014 / over_budget=true`，循环不退出，产物跑值 90s 超时零输出。
-        // 这里补上同一条退路：丢掉半截结果，用 CFG 直译重发一次。
-        // 故意**不**重置 `CYCLE_OVER_BUDGET`：`run_ssa_passes` 仍会按原契约
-        // bail 回 AST 原形，C 通道行为逐字不变；只有没有原形的 native 用平面化体。
-        // 第二类是发射器同源的 `expressible=false`：预扫描 `has_multi_exit_cycle`
-        // 会漏判某些旋转/共享出口形状（makeucnid.cc 的 `read_ucnid` 实测
-        // `steps=467`、未超预算、却仍出现 1 次 `expressible=false`，结构化结果
-        // 把 `flags` 表填错）。两者都意味着「结构化重建不可信」，同一条退路。
-        if std::env::var("DCC_LOOPDBG").is_ok() {
-            eprintln!(
-                "[loopdbg] flat-gate fn={} over_budget={} needs_flat={} eh={}",
-                func.name,
-                rebuild_over_budget(),
-                crate::ssa::loop_exit::needs_flat(),
-                func.eh_unwind_blocks.len()
-            );
-        }
-        // 第三类是「按路径展开」：同一个循环头被重建 >1 次，说明循环体内的
-        // 分支把下游复制了多份。`CYCLE_EXPANSION_PEAK` 就是这份账本，语义风险
-        // 与体积爆炸同源（read_ucnid 62 次 / read_derived 65 次 /
-        // write_context_switch 157 次）。结构化结果在这些函数上会把 phi/短路
-        // 选错版本（实测 `flags` 表缺 C11 项），一律改走 CFG 直译。
-        // 这道兜底同样不再排除带 EH 落地垫的函数（理由见文件开头 `flat` 那一段）：
-        // 对 inexpressible 循环硬发半截结构化 AST 是 xgcc do_spec_1 NUL 退出边接回
-        // 循环体的直接成因。`rebuild_flat` 的逐块 Label+Goto 与 `push_inst_stmt` 的
-        // EhLandingPad/Invoke 翻译对垫块同样成立，且这里 `truncate(decl_end)` 会把
-        // 上面 `rebuild_eh_blocks` 已补发的垫块一并撤掉，由平面化重新逐块发一次，
-        // 不会重复定义标号。
-        if rebuild_over_budget()
-            || crate::ssa::loop_exit::needs_flat()
-            || rebuild_expansion_peak() > 1
-        {
-            items.truncate(decl_end);
-            cx.visited.clear();
-            cx.env.clear();
-            rebuild_flat(func, &mut cx, &mut items);
-        }
-    }
-    if std::env::var("DCC_LOOPDBG").is_ok() {
-        eprintln!(
-            "[loopdbg] done fn={} steps={} over_budget={} items={}",
-            func.name,
-            rebuild_steps(),
-            rebuild_over_budget(),
-            items.len()
-        );
-    }
+    rebuild_bb(&entry, &mut cx, &mut items, None, None);
+    // C++ 零成本异常: 落地垫区不属于正常 CFG (只由 unwinder 按地址区间进入),
+    // 上面的结构化重建从 entry 出发走不到它们。在函数体末尾以
+    // `Label + 平铺语句 + Goto` 的形式补发射。
+    rebuild_eh_blocks(func, &mut cx, &mut items);
     Block {
         items,
         span: func.span.clone(),
@@ -534,22 +451,13 @@ fn rebuild_eh_blocks(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut Vec<Blo
     // `goto try_end` —— 链接期就是 undefined reference。这里按平铺模式补发射
     // 未贴标签的回入点 (`rebuild_bb` 自己负责贴标签, 并已访问的后继直接为空),
     // 而不是只报错: 死代码不该让编译失败。
-    // 回入点名单是两类标签的并集 (EH 回入 + 用户 `goto` 标签), 判据与 `rebuild_bb`
-    // 贴标签时用的是同一条 [`Function::is_forced_label`] —— 两边必须同源, 否则
-    // `rebuild_bb` 贴过的标签这里再补一次, 或反过来漏补成 undefined reference。
-    let mut forced: Vec<&String> = func.eh_reentry_labels.iter().collect();
-    forced.extend(func.goto_labels.iter());
-    let missing: Vec<String> = forced
-        .into_iter()
+    let missing: Vec<String> = func
+        .eh_reentry_labels
+        .iter()
         .filter(|name| {
             func.blocks.contains_key(*name) && !cx.visited.contains(&format!("eh_label#{}", name))
         })
-        .map(|name| name.to_string())
-        .collect();
-    let mut seen_missing: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let missing: Vec<String> = missing
-        .into_iter()
-        .filter(|name| seen_missing.insert(name.clone()))
+        .cloned()
         .collect();
     for name in missing {
         rebuild_bb(&name, cx, out, None, None);
@@ -669,7 +577,7 @@ pub(super) fn is_lower_ir_temp_base(base: &str) -> bool {
 ///
 /// 在 SSA→AST 重建时必须丢弃: 它们向**不存在的符号**发内存写, 送到后端会被按
 /// 「未声明名字」回退成本帧栈槽, 于是产出一条 向未初始化地址的写 → 运行期 SEGV
-/// (旧 P11 的 `__dcc_section_hot/cold` 就是这么崩的, 该 pass 已删)。
+/// (旧的函数属性传播的 `__dcc_section_hot/cold` 就是这么崩的, 该 pass 已删)。
 /// 因此丢弃规则不分例外: `__dcc_` 前缀的 Store 一律是 pass 内部元数据。
 pub(super) fn is_pass_hint_inst(kind: &InstKind) -> bool {
     if let InstKind::Store {
@@ -750,43 +658,6 @@ struct RebuildCtx<'a> {
     visited: &'a mut HashSet<String>,
     /// SSA 变量名 → 当前活跃的 SSA 版本, 随 phi / 指令赋值推进
     env: &'a mut HashMap<String, SsaVar>,
-    /// 本层的**硬停止点**: 重建走到这个块就立即返回, 由调用方在结构语句之后
-    /// 统一发一次。
-    ///
-    /// 与 `stop_at` 分开的理由: `stop_at` 只在直线条带区生效
-    /// (`loop_ctx.is_none()`, 见 `rebuild_bb` 开头), 而这里要管的是**循环体内**的
-    /// `switch`。D(xgcc hang): `gcc.cc::process_command` 里
-    /// `for (...) { switch (...) { case OPT_c: have_c = 1; break; } if (have_c) break; }`
-    /// 的 case 臂沿 `Jump` 把**switch 之后的续体**内联进了 case 体 ——
-    /// 续体里的 `break` 属于外层 `for`, 嵌进 case 体后改绑到 `switch`, 循环永不
-    /// 退出 (dcc 编出的 xgcc 带任意输入文件即死循环)。
-    /// case 臂重建时把「switch 的汇聚块」挂在 `hard_stop` 上: 各臂在这里收尾并补
-    /// `Stmt::Break`, 续体由本层在 `Stmt::Switch` 之后发一次, `break` 的词法归属
-    /// 因此与源码一致。
-    hard_stop: Option<String>,
-}
-
-/// 重建后的 case 体是否已经自己终止 (return/break/continue/goto)。
-///
-/// `Terminator::Jump(switch_end)` 在 `rebuild_bb` 里只是**递归内联**后继块的语句,
-/// 不产出任何 `Stmt::Break`; switch_end 为空 (void 函数、switch 后无语句) 时整条
-/// case 就落空, 重建出的 `Stmt::Switch` 各臂静默贯穿 —— 实测 GCC
-/// `diagnostic_context::set_text_art_charset` 的每个 case 都落进 default 的
-/// `gcc_unreachable()`。这里按重建产物的最后一条语句判终止, 未终止就补一条
-/// `break`, 与源码里显式 break 的语义一致; 已经 return/break/goto 的臂不受影响。
-fn switch_case_needs_break(items: &[BlockItem]) -> bool {
-    let Some(BlockItem::Stmt(stmt)) = items.last() else {
-        return true;
-    };
-    match stmt {
-        Stmt::Return { .. }
-        | Stmt::Break { .. }
-        | Stmt::Continue { .. }
-        | Stmt::Goto { .. }
-        | Stmt::GotoIndirect { .. } => false,
-        Stmt::Block { b, .. } => switch_case_needs_break(&b.items),
-        _ => true,
-    }
 }
 
 fn rebuild_bb(
@@ -806,12 +677,6 @@ fn rebuild_bb(
     let subst = cx.subst;
     // 步数闸门（见 `DEFAULT_REBUILD_STEPS`）：一旦作废就逐层立即返回，重建结果由调用方丢弃。
     if account_rebuild_step() {
-        return;
-    }
-    // 硬停止点 (见 [`RebuildCtx::hard_stop`]): 本层只管到它之前, 它本身由调用方在
-    // 结构语句 (switch) 之后发一次。位置在任何发射之前, 且**不看** `loop_ctx` ——
-    // 这正是它与 `stop_at` 的分工。
-    if cx.hard_stop.as_deref() == Some(bb_name) {
         return;
     }
     // C++ 零成本异常：落地垫块**不得被结构化重建消费**。它只由 unwinder 按 `.text`
@@ -860,7 +725,7 @@ fn rebuild_bb(
             // 「本块已被另一条臂展开」不等于「本臂不再需要它」。旧代码在这里一律返回空,
             // 于是兄弟臂跳过本块的全部语句 —— `Ret` 终结块丢的就是**返回值本身**（实测
             // else-if 阶梯 `if(c){if(..){..}else return 11;} else {if(..){*o=7;} else return 11;}`
-            // 的 else 臂在 -O2 下丢掉尾部 `return 0`，%rax 留着上一次给 `*o` 的赋值当返回值;
+            // else 臂在 -O2 下丢掉尾部 `return 0`，%rax 留着上一次给 `*o` 的赋值当返回值;
             // SQLite `btreeInitPage` 因此对内部页返回 11 = 「database disk image is malformed」）。
             // `join` 检测（`branch_join`）本该让两条臂都在汇聚块前停下、由外层发一次，但它对
             // 「两臂自己都是分支」的阶梯给不出候选（`walk_to_join` 只沿 Jump 直链走，而早退的
@@ -884,29 +749,9 @@ fn rebuild_bb(
         None => return,
     };
     // In loop-internal mode, reaching the loop header means continue.
-    if let Some((lh, body_set)) = loop_ctx {
+    if let Some((lh, _)) = loop_ctx {
         if bb_name == lh {
             out.push(BlockItem::Stmt(Stmt::Continue {
-                span: func.span.clone(),
-            }));
-            return;
-        }
-        // D321: 该块是当前循环头 `lh` 的**祖先** (支配 `lh`) 且不在本循环体内 ⇒
-        // 控制流已跳出本循环、回到外层循环体 (无出口 `for(;;)` + 内层循环时,
-        // 出口边会被 `loop_exit_plan` 折叠回外层循环体入口)。旧代码继续递归展开
-        // 这个祖先块, 于是重新进入外层循环体、再次抵达本循环头 ⇒ 续体环 /
-        // 指数路径展开, 产出 GB 级 AST 并 OOM (E1137)。正确语义是跳出本循环
-        // (`Break`) 把控制交还外层循环; 正常 break 续体是 `lh` 的后代 (被 `lh`
-        // 支配), 不在 `doms[lh]` 里, 不受影响。
-        if !body_set.contains(bb_name)
-            && doms.get(lh).map(|d| d.contains(bb_name)).unwrap_or(false)
-        {
-            if std::env::var("DCC_LOOPDBG").is_ok() {
-                eprintln!(
-                    "[loopdbg] ancestor block -> break: {bb_name} inner_lh={lh}"
-                );
-            }
-            out.push(BlockItem::Stmt(Stmt::Break {
                 span: func.span.clone(),
             }));
             return;
@@ -941,7 +786,7 @@ fn rebuild_bb(
     //
     // 本检查必须在 `is_cycle_entry` 之前: 回入点恰好是循环头 (如 `while (true)` 里
     // 最后一句是 try) 时, 标签仍要发在循环之前, `goto` 才能正确重入循环。
-    if func.is_forced_label(bb_name) {
+    if func.eh_reentry_labels.iter().any(|n| n == bb_name) {
         let label_key = format!("eh_label#{}", bb_name);
         if cx.visited.insert(label_key) {
             out.push(BlockItem::Stmt(Stmt::Label {
@@ -987,7 +832,7 @@ fn rebuild_bb(
                 cx.env.insert(phi_name(&phi.dest), src.clone());
             }
         }
-        if let Some((src, _)) = bb.phis.first().and_then(|p| p.incoming.first()) {
+        if let Some((src, _)) = phi.incoming.first() {
             cx.env.insert(phi_name(&phi.dest), src.clone());
         }
     }
@@ -1060,7 +905,7 @@ fn rebuild_bb(
                     // 那种汇聚点 (见 [`loop_entry_join`]), 再把原来的值留作兼容回退。
                     loop_entry_join(t, f, func, doms).or(bj)
                 };
-                // **口径对齐** (本工作包实测新查出的根因): 汇聚点必须与循环续体走同一条
+                // **口径对齐** (实测新查出的根因): 汇聚点必须与循环续体走同一条
                 // 折叠链。`branch_join` 给的是**未折叠**的汇聚块 (如 `for.end`: 零语句桩,
                 // `Jump if.end`), 而续体由 `loop_exit_plan` 给的是**折叠后**的块 (`if.end`)。
                 // 两者不等时 `path_stop` 就管不住循环尾部那次续体发射: 续体被内联进**第一
@@ -1072,17 +917,7 @@ fn rebuild_bb(
             } else {
                 None
             };
-            // 停止点必须取「先遇到的那个」。本层给出的 `join` 不一定比外层 `stop_at`
-            // 更近: 若外层停止点在上游 (`stop_at` 可达 `join`)，臂在到达 `join` 之前
-            // 一定先经过它，必须停在那里把控制交回外层。旧写法 `join.or(stop_at)` 让
-            // 内层 join 无条件覆盖外层停止点，于是内层臂把外层续体内联进自己这一支，
-            // 兄弟臂再因 `visited` 拿空 —— 实测 `if(c){if(d)return;f(1);}f(2);` 中
-            // c==false 路径整体丢掉 f(2)（xgcc `end_going_arg` 的 `store_arg` 即此）。
-            let path_stop = match (join.as_deref(), stop_at) {
-                (Some(j), Some(s)) if j != s && can_reach_block(s, j, func) => Some(s),
-                (Some(j), _) => Some(j),
-                (None, s) => s,
-            };
+            let path_stop = join.as_deref().or(stop_at);
             if std::env::var("DCC_LOOPDBG").is_ok() {
                 eprintln!(
                     "[loopdbg] branch bb={bb_name} t={t} f={f} join={join:?} stop_at={stop_at:?} outer_loop={:?}",
@@ -1112,7 +947,6 @@ fn rebuild_bb(
                                 subst: &then_subst,
                                 visited: &mut *cx.visited,
                                 env: &mut then_env,
-                                hard_stop: cx.hard_stop.clone(),
                             },
                             &mut then_items,
                             loop_ctx,
@@ -1133,7 +967,6 @@ fn rebuild_bb(
                             subst: &then_subst,
                             visited: &mut *cx.visited,
                             env: &mut then_env,
-                            hard_stop: cx.hard_stop.clone(),
                         },
                         &mut then_items,
                         loop_ctx,
@@ -1163,7 +996,6 @@ fn rebuild_bb(
                                 subst: &else_subst,
                                 visited: &mut *cx.visited,
                                 env: &mut else_env,
-                                hard_stop: cx.hard_stop.clone(),
                             },
                             &mut else_items,
                             loop_ctx,
@@ -1184,7 +1016,6 @@ fn rebuild_bb(
                             subst: &else_subst,
                             visited: &mut *cx.visited,
                             env: &mut else_env,
-                            hard_stop: cx.hard_stop.clone(),
                         },
                         &mut else_items,
                         loop_ctx,
@@ -1256,25 +1087,6 @@ fn rebuild_bb(
                 }
             };
             let mut cases = Vec::new();
-            // D(xgcc hang): switch 各臂**不得**把 switch 之后的续体内联进 case 体。
-            // 续体里的 `break` 属于外层循环 (或外层 switch); 嵌进本 switch 的 case 体
-            // 之后词法归属就变了 —— 实测 `gcc.cc::process_command` 的
-            // `for (...) { switch (...) { case OPT_c: have_c = 1; break; } if (have_c) break; }`
-            // 被重建成 case 体里的 `break` => 循环永不退出 (dcc 版 xgcc 编任何文件都
-            // 死循环)。汇聚块取后支配者 (与 [`branch_join`] 的第三条判据同源); 循环体内
-            // 只认「仍在 body_set 里 / 就是循环头」的汇聚点 —— 循环外的退出边已由
-            // `switch_edge_blocked` 交给 `rebuild_cycle` 的出口计划。
-            let switch_join: Option<String> = {
-                let ipdom = compute_ipdoms(func);
-                ipdom.get(bb_name).cloned().filter(|j| {
-                    j != bb_name
-                        && func.blocks.contains_key(j.as_str())
-                        && match loop_ctx {
-                            Some((lh, body_set)) => j == lh || body_set.contains(j),
-                            None => true,
-                        }
-                })
-            };
             // Each case branch rebuilds its path independently with its own
             // visited set, so that shared downstream blocks (e.g. switch_end)
             // are processed for each case rather than skipped on subsequent
@@ -1286,7 +1098,6 @@ fn rebuild_bb(
                 let mut case_visited = cx.visited.clone();
                 // `None`: 每条 case 自带 visited 副本, 链上的多入边块在各条
                 // case 路径里各自展开 (与旧行为一致), 因此不走 `stop_at` 机制。
-                // 续体的边界由 `hard_stop` 划 (见 [`RebuildCtx::hard_stop`])。
                 if switch_edge_blocked(target) {
                     target_items.push(BlockItem::Stmt(Stmt::Break {
                         span: func.span.clone(),
@@ -1300,17 +1111,11 @@ fn rebuild_bb(
                             subst: &target_subst,
                             visited: &mut case_visited,
                             env: &mut target_env,
-                            hard_stop: switch_join.clone(),
                         },
                         &mut target_items,
                         loop_ctx,
                         None,
                     );
-                }
-                if switch_case_needs_break(&target_items) {
-                    target_items.push(BlockItem::Stmt(Stmt::Break {
-                        span: func.span.clone(),
-                    }));
                 }
                 cases.push(Case {
                     val: Some(Expr::Int {
@@ -1344,17 +1149,11 @@ fn rebuild_bb(
                         subst: &def_subst,
                         visited: &mut def_visited,
                         env: &mut def_env,
-                        hard_stop: switch_join.clone(),
                     },
                     &mut def_items,
                     loop_ctx,
                     None,
                 );
-            }
-            if switch_case_needs_break(&def_items) {
-                def_items.push(BlockItem::Stmt(Stmt::Break {
-                    span: func.span.clone(),
-                }));
             }
             cases.push(Case {
                 val: None,
@@ -1371,14 +1170,6 @@ fn rebuild_bb(
                 prelude: vec![],
                 span: func.span.clone(),
             }));
-            // 续体在 `Stmt::Switch` **之后**发一次 —— 各臂一律在 `hard_stop` 处停下,
-            // 因此续体里的 `break`/`continue` 词法归属仍是外层循环 (D(xgcc hang))。
-            // 若它同时是本层的直线区停止点, 交给外层发, 与本函数 `If` 那一臂同一口径。
-            if let Some(j) = switch_join {
-                if Some(j.as_str()) != stop_at {
-                    rebuild_bb(&j, cx, out, loop_ctx, stop_at);
-                }
-            }
         },
     }
 }
@@ -1509,7 +1300,7 @@ fn rebuild_cycle(
     // 出口块集合**不再在这里手工收集**: 续体由 [`loop_exit_plan`] 唯一确定。
     // 旧做法 `exit_blocks.into_iter().next()` 把头块出边排最前, 而头块那条体外出边
     // 常常正好就是体内 `return` 块 ⇒ 循环之后发的是那条 `return`, 于是「出口边发射点
-    // 缺守卫」与「续体取法随意」互相掩盖 (§7.32 的核心认识)。
+    // 缺守卫」与「续体取法随意」互相掩盖 (核心认识)。
     let mut body_entries: Vec<String> = Vec::new();
     match &header_bb.term {
         Terminator::Branch { t, f, .. } => {
@@ -1561,7 +1352,7 @@ fn rebuild_cycle(
     let side_in_loop = |target: &str| -> bool { target == header || body_bbs_set.contains(target) };
     // 出口边发射点 (5 个中的第 4/5 个): 旧做法在头块分支那里**直接发裸 `Stmt::Break`**,
     // 不过出口边守卫 —— 在「节点头本身就是分支点」的循环 (旋转后的 do-while /
-    // 无限循环) 上体内 `return` 的返回值会被整个丢掉 (§7.32 未修项 1)。现在与
+    // 无限循环) 上体内 `return` 的返回值会被整个丢掉 (未修项 1)。现在与
     // `rebuild_bb` 那三处走同一个 [`loop_exit_owner`] (判据与发射器的唯一真源)。
     let expand_on_edge = |target: &str| -> bool {
         !side_in_loop(target)
@@ -1585,7 +1376,7 @@ fn rebuild_cycle(
             // 退出判据无法被提到 `while (...)` 里 (提上去就要丢掉头块的写)。
             // 第三个触发条件 `!plan.allow_header_lift`: 提升被计划否掉时 (头块那条出口边
             // **不是**续体), 必须把 `Branch` 当语句发出去, 那条出口边才有发射点 —— 否则
-            // 体内 `return` 随提升整个丢掉 (§7.32 那 14 条错值的根因)。
+            // 体内 `return` 随提升整个丢掉 (那 14 条错值的根因)。
             let has_exit_side = !(side_in_loop(t) && side_in_loop(f));
             if (both_in_body && neither_is_header)
                 || !header_insts_droppable
@@ -1600,7 +1391,9 @@ fn rebuild_cycle(
                 let then_subst = subst.clone();
                 let else_subst = subst.clone();
                 let lctx = Some((header, &body_bbs_set));
-                if side_in_loop(t) {
+                // `side_in_loop` 与 `expand_on_edge` 在这里的落点是同一段代码：
+                // 两者都是「把该后继就地展开进本分支」。
+                if side_in_loop(t) || expand_on_edge(t) {
                     rebuild_bb(
                         t,
                         &mut RebuildCtx {
@@ -1609,22 +1402,6 @@ fn rebuild_cycle(
                             subst: &then_subst,
                             visited: &mut *cx.visited,
                             env: &mut then_env,
-                            hard_stop: cx.hard_stop.clone(),
-                        },
-                        &mut then_items,
-                        lctx,
-                        stop_at,
-                    );
-                } else if expand_on_edge(t) {
-                    rebuild_bb(
-                        t,
-                        &mut RebuildCtx {
-                            func,
-                            doms,
-                            subst: &then_subst,
-                            visited: &mut *cx.visited,
-                            env: &mut then_env,
-                            hard_stop: cx.hard_stop.clone(),
                         },
                         &mut then_items,
                         lctx,
@@ -1635,7 +1412,7 @@ fn rebuild_cycle(
                         span: func.span.clone(),
                     }));
                 }
-                if side_in_loop(f) {
+                if side_in_loop(f) || expand_on_edge(f) {
                     rebuild_bb(
                         f,
                         &mut RebuildCtx {
@@ -1644,22 +1421,6 @@ fn rebuild_cycle(
                             subst: &else_subst,
                             visited: &mut *cx.visited,
                             env: &mut else_env,
-                            hard_stop: cx.hard_stop.clone(),
-                        },
-                        &mut else_items,
-                        lctx,
-                        stop_at,
-                    );
-                } else if expand_on_edge(f) {
-                    rebuild_bb(
-                        f,
-                        &mut RebuildCtx {
-                            func,
-                            doms,
-                            subst: &else_subst,
-                            visited: &mut *cx.visited,
-                            env: &mut else_env,
-                            hard_stop: cx.hard_stop.clone(),
                         },
                         &mut else_items,
                         lctx,
@@ -1707,7 +1468,6 @@ fn rebuild_cycle(
                     subst: &entry_subst,
                     visited: &mut *cx.visited,
                     env: &mut entry_env,
-                    hard_stop: cx.hard_stop.clone(),
                 },
                 &mut body_items,
                 Some((header, &body_bbs_set)),
@@ -1740,251 +1500,7 @@ fn rebuild_cycle(
         );
     }
     if let Some(exit) = exit_succ {
-        // D321: 续体不能是「当前循环头的支配者」(上游/祖先块)。
-        //
-        // 无出口无限循环 `for(;;)` + 数据相关 `if` + 内层循环时, 内层循环的出口
-        // (`while_end` → `for_inc` → `for_cond` → `for_body`) 会被 `loop_exit_plan`
-        // 折叠成**外层循环体入口** `for_body`, 并被判为 `expressible` 续体。旧代码
-        // 在这里无条件 `rebuild_bb(for_body, outer_ctx)` 重新展开整个外层循环体,
-        // 于是再次抵达内层循环头 ⇒ `rebuild_cycle(内层)` 自递归、按路径指数展开,
-        // 产出 GB 级 AST 并 OOM (E1137)。`while(1)` / `for(;1;)` 有出口边, 不触发。
-        //
-        // 语义: 内层循环结束后本就应回到外层循环下一次迭代, 结构化 AST 里表现为
-        // 「内层 while 结束、由外层 While 回去」, 这个续体不该在本层发射。判据用
-        // 支配关系区分: 支配当前 header 的是上游块 (回边形状, 跳过); 正常的循环后
-        // 直线续体 (如 `for(){while(){} s+=i;}` 的 `s+=i`) 被 header 支配, 不在
-        // `doms[header]` 里, 照常发射。
-        let is_ancestor_cont = doms
-            .get(header)
-            .map(|d| d.contains(&exit))
-            .unwrap_or(false);
-        if is_ancestor_cont && outer_ctx.is_some() {
-            if std::env::var("DCC_LOOPDBG").is_ok() {
-                eprintln!(
-                    "[loopdbg] skip ancestor continuation: header={header} cont={exit} outer_loop={:?}",
-                    outer_ctx.map(|(h, _)| h)
-                );
-            }
-        } else {
-            rebuild_bb(&exit, cx, out, outer_ctx, stop_at);
-        }
-    }
-}
-
-/// CFG 直译: `expressible=false` 的函数在 native 侧的 correct-by-bail 出口。
-///
-/// 只在 [`crate::ssa::has_multi_exit_cycle`] 判为不可表达、且函数没有 EH 落地垫时启用。
-/// 结构化重建在这种 CFG 上「按路径」展开: 循环体内每个 `Branch` 的两臂都把下游
-/// 各自复制一遍, 于是同一批块被展开 2^N 份 (makeucnid.cc 的 `read_ucnid` 因此
-/// `.text` 2 472 949 B, 而 g++ 只有 4 142 B, 更早的版本直接 E1137 OOM)。
-///
-/// 这里每个基本块**恰好发射一次**, 控制流用 `Label` + `Goto` 直译, 步数与块数线性,
-/// 语义就是 CFG 本身, 不需要恢复结构化形状。phi 由前驱在**边上**赋值 (SSA 并行
-/// 拷贝语义), 所以 `env` 不再承担「按路径选版本」的职责: 同 base 的所有 SSA 版本
-/// 都落到同一个局部变量, 与 `emit_rebuild_inst` 写左端时用的是同一份名字。
-fn rebuild_flat(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut Vec<BlockItem>) {
-    let subst = cx.subst;
-    let span = func.span.clone();
-    // entry 必须是第一枚被发射的块: 正常执行流从函数体第一条语句落下。
-    let mut names = ordered_block_names(func);
-    if let Some(pos) = names.iter().position(|n| n == &func.entry) {
-        let e = names.remove(pos);
-        names.insert(0, e);
-    }
-    // SSA lower 把「函数体自然结束」记成孤立 `return` 块 (preds=[]), 并把尾部
-    // 块的 terminator 标成 `Unreachable`。结构化重建靠 AST 的自然落入处理它；
-    // 平面化的物理顺序是 block_order, 不是落入顺序, 所以必须显式跳到该块 ——
-    // 否则会落进下一个物理块 (makeucnid.cc 的 `for_end.3` 打印 `};` 后落回
-    // 循环体, `i` 越过 0x110000 一直跑到越界 SIGSEGV)。
-    // 优先「孤立的函数尾 return 块」(`preds=[]`，lower 为函数体自然结束生成的
-    // 占位)，其次按 block_order 取第一枚 Ret 块；按名字排序保证确定性，不依赖
-    // HashMap 的迭代顺序。
-    let mut ret_names: Vec<&String> = func
-        .blocks
-        .iter()
-        .filter(|(_, b)| b.preds.is_empty() && matches!(b.term, Terminator::Ret { .. }))
-        .map(|(n, _)| n)
-        .collect();
-    ret_names.sort();
-    let ret_block = ret_names.first().map(|n| (*n).clone()).or_else(|| {
-        names
-            .iter()
-            .find(|n| {
-                func.blocks
-                    .get(*n)
-                    .is_some_and(|b| matches!(b.term, Terminator::Ret { .. }))
-            })
-            .cloned()
-    });
-    let mk_goto = |n: &str| Stmt::Goto {
-        target: crate::ast::Ident {
-            name: n.to_string(),
-            span: span.clone(),
-        },
-        span: span.clone(),
-    };
-    let mk_block = |items: Vec<BlockItem>| Stmt::Block {
-        b: Block {
-            items,
-            span: span.clone(),
-        },
-        span: span.clone(),
-    };
-    for name in names {
-        let Some(bb) = func.blocks.get(&name) else {
-            continue;
-        };
-        let bb = bb.clone();
-        let mut items: Vec<BlockItem> = Vec::new();
-        for inst in &bb.insts {
-            if is_pass_hint_inst(&inst.kind) {
-                continue;
-            }
-            push_inst_stmt(inst, &name, cx, &mut items);
-        }
-        match &bb.term {
-            Terminator::Ret { val } => {
-                let e = val
-                    .as_ref()
-                    .map(|o| resolve_operand(o, cx.env, subst, func));
-                items.push(BlockItem::Stmt(Stmt::Return {
-                    val: e,
-                    span: span.clone(),
-                }));
-            },
-            Terminator::Jump(t) => {
-                emit_phi_copies(func, subst, cx.env, &name, t, &mut items);
-                items.push(BlockItem::Stmt(mk_goto(t)));
-            },
-            // `Dispatch` 只由 `goto *expr` 产生；含 computed goto 的函数在
-            // analysis-only 闸门处就绕过了 SSA→AST 重建，这里到不了。
-            Terminator::Dispatch { .. } => {
-                debug_assert!(false, "Dispatch 不应进入 SSA→AST 重建（analysis-only 闸门失效）");
-            },
-            Terminator::Branch { cond, t, f } => {
-                let cond_e = resolve_operand(cond, cx.env, subst, func);
-                let mut then_items = Vec::new();
-                emit_phi_copies(func, subst, cx.env, &name, t, &mut then_items);
-                then_items.push(BlockItem::Stmt(mk_goto(t)));
-                let mut else_items = Vec::new();
-                emit_phi_copies(func, subst, cx.env, &name, f, &mut else_items);
-                else_items.push(BlockItem::Stmt(mk_goto(f)));
-                items.push(BlockItem::Stmt(Stmt::If {
-                    cond: cond_e,
-                    then_: Box::new(mk_block(then_items)),
-                    else_: Some(Box::new(mk_block(else_items))),
-                    span: span.clone(),
-                }));
-            },
-            Terminator::SwitchTable {
-                idx,
-                values,
-                targets,
-                default,
-            } => {
-                let idx_e = resolve_operand(idx, cx.env, subst, func);
-                let mut cases: Vec<Case> = Vec::new();
-                for (v, t) in values.iter().zip(targets.iter()) {
-                    let mut ci = Vec::new();
-                    emit_phi_copies(func, subst, cx.env, &name, t, &mut ci);
-                    ci.push(BlockItem::Stmt(mk_goto(t)));
-                    cases.push(Case {
-                        val: Some(Expr::Int {
-                            v: *v,
-                            span: span.clone(),
-                            ty: Type::Int,
-                        }),
-                        range_end: None,
-                        body: Block {
-                            items: ci,
-                            span: span.clone(),
-                        },
-                        span: span.clone(),
-                    });
-                }
-                let mut di = Vec::new();
-                emit_phi_copies(func, subst, cx.env, &name, default, &mut di);
-                di.push(BlockItem::Stmt(mk_goto(default)));
-                cases.push(Case {
-                    val: None,
-                    range_end: None,
-                    body: Block {
-                        items: di,
-                        span: span.clone(),
-                    },
-                    span: span.clone(),
-                });
-                items.push(BlockItem::Stmt(Stmt::Switch {
-                    expr: idx_e,
-                    cases,
-                    prelude: vec![],
-                    span: span.clone(),
-                }));
-            },
-            Terminator::Unreachable => {
-                if let Some(r) = ret_block.as_deref() {
-                    if r != name {
-                        items.push(BlockItem::Stmt(mk_goto(r)));
-                    }
-                } else {
-                    items.push(BlockItem::Stmt(Stmt::Return {
-                        val: None,
-                        span: span.clone(),
-                    }));
-                }
-            },
-        }
-        out.push(BlockItem::Stmt(Stmt::Label {
-            name: crate::ast::Ident {
-                name: name.clone(),
-                span: span.clone(),
-            },
-            stmt: Box::new(mk_block(items)),
-            span: span.clone(),
-        }));
-    }
-}
-
-/// 在 `from -> to` 这条边上发射 `to` 的 phi 副本赋值。
-///
-/// phi 是**并行**拷贝: 所有右端都读跳转前的值, 左端是 phi dest 自己的局部变量,
-/// 因此按 incoming 顺序逐条发不会串味 (循环回边读的是本迭代已写好的值)。
-fn emit_phi_copies(
-    func: &Function,
-    subst: &HashMap<String, Option<Expr>>,
-    env: &HashMap<String, SsaVar>,
-    from: &str,
-    to: &str,
-    out: &mut Vec<BlockItem>,
-) {
-    let Some(bb) = func.blocks.get(to) else {
-        return;
-    };
-    for phi in &bb.phis {
-        let dst_name = func.local_splits.ast_name(&phi.dest);
-        for (src, pred) in &phi.incoming {
-            if pred != from {
-                continue;
-            }
-            let rhs = resolve_operand(&Operand::Var(src.clone()), env, subst, func);
-            out.push(BlockItem::Stmt(Stmt::Expr {
-                e: Expr::Assign {
-                    op: crate::ast::BinOp::Add,
-                    l: Box::new(Expr::Ident {
-                        name: crate::ast::Ident {
-                            name: dst_name.clone(),
-                            span: phi.dest.span.clone(),
-                        },
-                        span: phi.dest.span.clone(),
-                        ty: phi.dest.ty.clone(),
-                    }),
-                    r: Box::new(rhs),
-                    span: phi.dest.span.clone(),
-                    ty: phi.dest.ty.clone(),
-                },
-                span: phi.dest.span.clone(),
-            }));
-        }
+        rebuild_bb(&exit, cx, out, outer_ctx, stop_at);
     }
 }
 
@@ -2052,7 +1568,7 @@ fn fold_join(target: &str, func: &Function, stop_at: Option<&str>) -> String {
 /// 里面), 另一条路径什么也没有: 实测 `for(int i=0;i<n;i++){if(i==2)return 7;} return 1;`
 /// 在 `n=0` 时返回 0 而不是 1 (落出路径后面空无一物, 函数直接落到序言)。
 ///
-/// 续体由 [`loop_exit_plan`] 唯一给出 —— 与本工作包的所有权模型同一个真源: 「续体只能发
+/// 续体由 [`loop_exit_plan`] 唯一给出 —— 与所有权模型同一个真源: 「续体只能发
 /// 一次」在入口边上就等价于「续体就是汇聚点」。
 fn loop_entry_join(
     t: &str,
@@ -2154,24 +1670,11 @@ pub(super) fn branch_join(from: &str, t: &str, f: &str, func: &Function) -> Opti
     // 判据: 任一臂给出候选块 j, 只要另一臂在 CFG 上**可达** j (可达路径可包含嵌套
     // 分支, `Ret`/`Unreachable` 自然终止), j 就是合法公共汇聚块。
     for cand in jt.iter().chain(jf.iter()) {
-        let (other, other_join) = if cand == jt.as_ref().unwrap_or(&String::new()) {
-            (f, &jf)
+        let other_reaches = if cand == jt.as_ref().unwrap_or(&String::new()) {
+            can_reach_block(f, cand, func)
         } else {
-            (t, &jt)
+            can_reach_block(t, cand, func)
         };
-        // 另一臂给出候选有两种等价形态:
-        //   1. 在 CFG 上可达 cand (非返回路径继续到 tail);
-        //   2. walk_to_join 给出 None 是因为这条臂**只会出函数** (直接 `Jump` 到共享的
-        //      `return` 块, 或 `Ret`/`Unreachable`), 沿途不落进任何其它多入边块 ——
-        //      此时 cand 仍是 If 之后的公共续体。
-        // 情形 2 此前漏判, 落到 compute_ipdoms: 而 `end_going_arg` 这类 void 函数的
-        // 正常路径以 `Unreachable` 结尾 (不是 `Ret`), compute_ipdoms 只把 `Ret` 连虚拟
-        // 出口, 正常半张反向图断开 ⇒ ipdom 错把 early-return 臂 (`Jump return`) 当真实
-        // 后支配者返回, 汇聚点于是成了那条 return, 后续 `store_arg(string,...)` /
-        // `arg_going=0` 全被跳过 (xgcc `greater_than_spec_func` argc=0 即此)。
-        // `side_only_exits` 与 arm_join 的死侧判据同源, 这里补齐快路径的同款判据。
-        let other_reaches = can_reach_block(other, cand, func)
-            || (other_join.is_none() && side_only_exits(other, func, &preds, cand));
         // 候选还须能从给出它的那条臂自身可达 (walk_to_join 已保证), 且不能是分支块自己。
         if other_reaches && cand != from {
             return Some(cand.clone());

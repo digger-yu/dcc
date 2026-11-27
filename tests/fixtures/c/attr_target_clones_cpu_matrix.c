@@ -7,17 +7,10 @@
  * 所以四条不变量全绿而答案是错的。同理，扩展叶（0x8000_0000/0x8000_0001）的探测一旦
  * 永不执行，`lzcnt`/`abm`/`lm` 会**全体静默读 0**，而那四条不变量一条都不碰扩展叶。
  *
- * 本夹具的做法：把**宿主参考编译器（gcc 15.3.0）与 dcc 都接受**的特性名字逐个问一遍
- * （现在是完整的 58 个交集，一个都不排除），全部 `!= 0` 归一（gcc 返回 libgcc 内部位值，
- * C 只承诺非零 = 支持），然后由判据在四档优化下与 `gcc -O0` 的产物做 stdout **逐字**对照。
+ * 本夹具的做法：把 **gcc 13 与 dcc 都接受**的特性名字逐个问一遍（现在是完整的
+ * 60 个交集，一个都不排除），全部 `!= 0` 归一（gcc 返回 libgcc 内部位值，C 只承诺
+ * 非零 = 支持），然后由判据在四档优化下与 `gcc -O0` 的产物做 stdout **逐字**对照。
  * 于是任何一位写错、任何一条探测被错误门控，都会在这一台真机上显形。
- *
- * `avx512er`/`avx512pf` 以前在这 60 个里，现在不在了：gcc 14 把 Knights Mill 专属的这两个
- * 名字从 `i386-isas.h` 的 `isa_names_table` 删掉（本机 gcc 15.3 实测直接报
- * `parameter to builtin not valid`），留着就是「gcc 半边永远编不过」而对照无从成立。
- * 交集按定义跟着参考编译器缩 —— 注意被删的只是 builtin 的**对外名字**：
- * CPUID.(7,0):EBX#26/#27 这两个硬件位仍然真实存在，`src/cpuid.rs` 照旧解码并在
- * `-v` 的 `dcc: cpu features:` 里报告，那是「这台机器有什么」的另一套问题。
  *
  * 这一轮就是这样抓到第三个位号错的：`movdiri` 曾写成 CPUID.(7,0):**EDX**#27
  * （那一位是 INTEL_STIBP），而权威源是 **(7,0):ECX#27**（Linux word 16
@@ -61,8 +54,10 @@ int main(void) {
     int v_avx512bw = __builtin_cpu_supports("avx512bw") != 0;
     int v_avx512cd = __builtin_cpu_supports("avx512cd") != 0;
     int v_avx512dq = __builtin_cpu_supports("avx512dq") != 0;
+    int v_avx512er = __builtin_cpu_supports("avx512er") != 0;
     int v_avx512f = __builtin_cpu_supports("avx512f") != 0;
     int v_avx512ifma = __builtin_cpu_supports("avx512ifma") != 0;
+    int v_avx512pf = __builtin_cpu_supports("avx512pf") != 0;
     int v_avx512vbmi = __builtin_cpu_supports("avx512vbmi") != 0;
     int v_avx512vbmi2 = __builtin_cpu_supports("avx512vbmi2") != 0;
     int v_avx512vl = __builtin_cpu_supports("avx512vl") != 0;
@@ -120,8 +115,10 @@ int main(void) {
     printf("avx512bw=%d\n", v_avx512bw);
     printf("avx512cd=%d\n", v_avx512cd);
     printf("avx512dq=%d\n", v_avx512dq);
+    printf("avx512er=%d\n", v_avx512er);
     printf("avx512f=%d\n", v_avx512f);
     printf("avx512ifma=%d\n", v_avx512ifma);
+    printf("avx512pf=%d\n", v_avx512pf);
     printf("avx512vbmi=%d\n", v_avx512vbmi);
     printf("avx512vbmi2=%d\n", v_avx512vbmi2);
     printf("avx512vl=%d\n", v_avx512vl);
@@ -170,8 +167,8 @@ int main(void) {
 
     /* 一个聚合读数：任何一位变动都会同时改动 per-line 与这里的和（便于人读 diff）。 */
     int sum = v_3dnow + v_abm + v_adx + v_aes + v_avx + v_avx2 + v_avx512bf16
-            + v_avx512bitalg + v_avx512bw + v_avx512cd + v_avx512dq
-            + v_avx512f + v_avx512ifma + v_avx512vbmi + v_avx512vbmi2
+            + v_avx512bitalg + v_avx512bw + v_avx512cd + v_avx512dq + v_avx512er
+            + v_avx512f + v_avx512ifma + v_avx512pf + v_avx512vbmi + v_avx512vbmi2
             + v_avx512vl + v_avx512vnni + v_avx512vp2intersect + v_avx512vpopcntdq
             + v_bmi + v_bmi2 + v_clwb + v_clzero + v_cmov + v_f16c + v_fma + v_gfni
             + v_ibt + v_lm + v_lzcnt + v_mmx + v_movbe + v_movdiri + v_osxsave

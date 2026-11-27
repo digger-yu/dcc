@@ -12,7 +12,7 @@
  * 少了 32 位 ⇒ `1UL << 34`，usemap 向 memblock 申请 1 TB 失败（`memblock=debug`
  * 记的是 `1099511627968 bytes`），随后 `sparse_init_subsection_map` 在
  * `ms->section_mem_map` 的 usage 为 NULL 时取 `->map`（+0x10），PVH 启动在
- * `__bitmap_set+0x183` 以 #GP 收场（报告 §5.18）。
+ * `__bitmap_set+0x183` 以 #GP 收场。
  *
  * 形状与内核同源：`fls64()` 抄 `arch/x86/include/asm/bitops.h`（CONFIG_X86_64 的
  * 常量那支就是 `64 - __builtin_clzll(x)`），`roundup_pow_of_two()` 抄
@@ -46,7 +46,7 @@ static void check(int ok, int bit) {
 }
 
 int main(void) {
-    /* 1: 字面量实参下的 64 位宽度（§5.18 现场） */
+    /* 1: 字面量实参下的 64 位宽度 */
     check(64 - __builtin_clzll(3ULL) == 2, 1);
     check((int)(63 - __builtin_clzl(3UL)) == 1, 2);
     check(__builtin_clzll(1ULL) == 63, 4);

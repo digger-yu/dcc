@@ -1,18 +1,18 @@
 // src/codegen/aarch64/encode_truth_test.rs
 //
-// G1 门禁: 每个已编码发射点的 "dcc 编码字节" == "aarch64-linux-gnu-as 真值字节"。
+// 门禁: 每个已编码发射点的 "dcc 编码字节" == "aarch64-linux-gnu-as 真值字节"。
 //
-// 第一性原理: `Insn::encode()` 是纯移动迁移的产物, 其正确性必须由外部真源
+// `Insn::encode()` 是纯移动迁移的产物, 其正确性必须由外部真源
 // (GNU as) 裁决, 不能自证。本测试把每条有明确 GAS 助记符的指令渲染成
 // `.s` 文本, 用 `aarch64-linux-gnu-as` 汇编成 .o, 再用 `aarch64-linux-gnu-objdump`
 // 取出 .text 首字, 与 `Insn::encode()` 输出逐字比较。
 //
 // 设计约束:
-//   * 只覆盖 `encode()` 已经实现、且语义正确 (不在 G11 缺陷清单) 的构造子;
+//   * 只覆盖 `encode()` 已经实现、且语义正确 (不在缺陷清单) 的构造子;
 //   * 若 `aarch64-linux-gnu-as`/`-objdump` 不可用 (非开发机), 测试跳过而不失败;
-//     工具在位却一条都没真跑仍算失败 (G5 反假绿: 至少一条真跑)。
+//     工具在位却一条都没真跑仍算失败 (反假绿: 至少一条真跑)。
 //   * 缺陷清单 (docs/aarch64_encoding_defects.md) 中的字 NOT 在此验证 ——
-//     它们按 G11 允许为红, 由 bug-fix 阶段单独修。
+//     它们按缺陷清单允许为红, 由 bug-fix 阶段单独修。
 
 use super::insn::{Aarch64Opcode, Insn};
 use crate::codegen::shared::asm_operand::Operand;
@@ -160,9 +160,9 @@ fn assemble_truth(gas: &str) -> Option<u32> {
 }
 
 #[test]
-fn g1_encode_matches_gas() {
+fn encode_matches_gas() {
     if !truth_tools_available() {
-        eprintln!("[G1] SKIP: aarch64-linux-gnu-as/objdump unavailable (非开发机)");
+        eprintln!("[encode_truth] SKIP: aarch64-linux-gnu-as/objdump unavailable (非开发机)");
         return;
     }
     let cases = truth_cases();
@@ -179,20 +179,20 @@ fn g1_encode_matches_gas() {
         if dcc_word != gas_word {
             mismatches += 1;
             eprintln!(
-                "[G1] MISMATCH {}: dcc=0x{:08x} gas=0x{:08x} (gas text: {})",
+                "[encode_truth] MISMATCH {}: dcc=0x{:08x} gas=0x{:08x} (gas text: {})",
                 c.desc, dcc_word, gas_word, c.gas
             );
         }
     }
-    // G5 反假绿: 必须至少真跑一条。工具可用性已在入口判定, 走到这里 `ran == 0`
+    // 反假绿: 必须至少真跑一条。工具可用性已在入口判定, 走到这里 `ran == 0`
     // 只可能是全部 `encode()` 未实现或被 `as` 拒绝 —— 门禁空跑, 不算绿。
     assert!(
         ran > 0,
-        "G1 反假绿: 交叉工具在位但没有任何用例真跑 (encode() 未实现或被 as 拒绝), 门禁空跑"
+        "反假绿: 交叉工具在位但没有任何用例真跑 (encode() 未实现或被 as 拒绝), 门禁空跑"
     );
     assert_eq!(
         mismatches, 0,
-        "G1: {}/{} 条指令编码与 GAS 真值不一致 (详见上方 eprintln)",
+        "{}/{} 条指令编码与 GAS 真值不一致 (详见上方 eprintln)",
         mismatches, ran
     );
 }

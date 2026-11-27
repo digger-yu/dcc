@@ -1,4 +1,3 @@
-#pragma once
 // <tuple> - dcc++ C++ 标准库
 // std::tuple<Types...> 固定大小异质容器.
 //
@@ -8,11 +7,6 @@
 //   - tuple_size / tuple_element 提供元信息.
 //   - make_tuple / tie 辅助函数.
 //   - dcc 简化: 最多支持 4 个元素的特化.
-//
-// D183-1 (自包含): 非类型模板实参 `size_t I` 与 tuple_size 的 `size_t value`
-// 都需要 `size_t`.
-
-#include "cstddef"
 
 namespace std {
 
