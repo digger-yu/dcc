@@ -1112,7 +1112,45 @@ fn eval_math_builtin(name: &str, args: &[Expr]) -> Result<Option<ConstValue>, Co
         "scalbn" if argc == 2 => Some(libm::scalbn(fa(0)?, ia(1)?)),
         // scalbln 与 scalbn 仅指数参数宽度不同 (long vs int), 取整值相同。
         "scalbln" if argc == 2 => Some(libm::scalbn(fa(0)?, ia(1)?)),
-        "fma" if argc == 3 => Some(libm::fma(fa(0)?, fa(1)?, fa(2)?)),
+        // fma 的溢出/下溢闸门：GCC 的 MPFR 折叠在「结果于目标格式下
+        // 溢出成 ±Inf」或「非零值下溢成 ±0」时拒绝折叠（real_from_mpfr
+        // 的失败面）。torture/builtin-math-8.c 用 __builtin_constant_p
+        // 正验证这条：fma*(MAX,MAX,0) 与 fma*(MIN,MIN,0) 必须判非常量。
+        "fma" if argc == 3 => {
+            let (a, b, c) = (fa(0)?, fa(1)?, fa(2)?);
+            // long double 只折「实参在 f64 中无损」的组合：fmal(LDBL_MAX,…)
+            // 的实参 as_f64 已是 Inf（LDBL_MIN 则是 0），f64 通道算不出
+            // 目标格式的真实结果。
+            if prec == 2 {
+                for i in 0..3 {
+                    if let Ok(ConstValue::Float(FloatConst::LongDouble(bits))) =
+                        eval_full(&args[i], false)
+                    {
+                        let x = float80::to_f64(&bits);
+                        if float80::from_f64(x) != bits {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+            let x = libm::fma(a, b, c);
+            let lost = match prec {
+                0 => {
+                    let y = x as f32;
+                    (y.is_infinite() && x.is_finite()) || (y == 0.0 && x != 0.0)
+                },
+                // 输入全有限而结果为 Inf = 溢出；a,b 非零且 c==0 而结果
+                // 为 0 = 下溢（数学结果非零）。
+                _ => {
+                    (x.is_infinite() && a.is_finite() && b.is_finite() && c.is_finite())
+                        || (x == 0.0 && a != 0.0 && b != 0.0 && c == 0.0)
+                },
+            };
+            if lost {
+                return Ok(None);
+            }
+            Some(x)
+        },
         _ => None,
     };
     match r {

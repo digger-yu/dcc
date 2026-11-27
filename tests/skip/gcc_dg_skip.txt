@@ -315,6 +315,14 @@ torture/builtin-math-7.c
 # 降至 f64（位型 round-trip 不变）时参与折叠。夹具不链 libm；见
 # tests/integration/c_lang.rs 的 `rounding_constants_fold`。
 
+# builtin-math-8 — 已恢复。11 个判据全是 __builtin_constant_p：
+# fma*(1,1,1) 要折成常量，而 fma*(MAX,MAX,0)/fma*(MAX,1,MAX)/
+# fma*(MIN,MIN,0) 必须判非常量。真缺口在 eval_math_builtin 的 fma
+# 分支没设溢出/下溢闸门（GCC 的 real_from_mpfr 在结果溢出成 Inf 或
+# 非零值下溢成 0 时拒绝折叠）；f32 还要看 f64 精确值转 f32 那一步，
+# long double 仅在实参可无损降至 f64 时才折。夹具不链 libm；见
+# tests/integration/c_lang.rs 的 `fma_overflow_const_p`。
+
 # torture/pr98219-1.c / pr98219-2.c：测 x86 `__attribute__((interrupt))` 的
 # 中断帧布局（main 里手工 push SS/RSP/RFLAGS/RIP 后 jmp 进 handler）。
 # dcc 既不支持 interrupt 属性（按普通 SysV ABI 传参，frame 取不到），也不
@@ -353,7 +361,6 @@ torture/builtin-math-1.c
 torture/builtin-math-3.c
 torture/builtin-math-4.c
 torture/builtin-math-6.c
-torture/builtin-math-8.c
 torture/builtin-nonneg-1.c
 torture/builtin-minmax-1.c
 torture/builtin-noret-1.c

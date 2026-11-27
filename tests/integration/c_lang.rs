@@ -1812,6 +1812,21 @@ fn rounding_constants_fold() {
     let _ = fs::remove_file(&exe);
 }
 
+/// fma 常量折叠的溢出/下溢闸门：结果在目标格式下溢出成 Inf、
+/// 或非零值下溢成 0 时必须**不**折成常量（GCC 的 real_from_mpfr
+/// 失败面），__builtin_constant_p 要判 0；正常值则必须折成常量
+/// （夹具不链 libm，漏折即链接失败）。
+#[test]
+#[cfg(unix)]
+fn fma_overflow_const_p() {
+    let src = include_str!("../fixtures/c/fma_const_p.c");
+    let (out, exe) = run_compile_and_run("fma-const-p", src);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "fma 溢出/下溢的常量判定错误或有未折叠的 libm 引用");
+    let _ = fs::remove_file(&exe);
+}
+
 /// inline asm `t`（x87）通道绑定 long double：全局/局部输入与全局/局部
 /// 写回都必须走真 80-bit tbyte，输出与 gcc 逐字符一致、退出码 0。
 /// 覆盖 REX 前缀顺序与全局读侧 movsd 两类根因修复。
