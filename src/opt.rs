@@ -177,6 +177,15 @@ pub fn optimize_with_full_target(
         );
         dump_after_pass("fold_const_return_calls", module);
     }
+    if level > 0 && !opt_skipped("propagate_function_pointer_locals") {
+        crate::facts::run_pass(
+            "propagate_function_pointer_locals",
+            module,
+            &mut facts,
+            propagate_function_pointer_locals,
+        );
+        dump_after_pass("propagate_function_pointer_locals", module);
+    }
     // 内联: O0-O2 仅 always_inline/flatten; O3 额外启发式
     //
     // `code16`（-m16）例外：默认**收紧**到 level 0，即只保留成本模型之外的
@@ -1720,6 +1729,21 @@ fn callee_rt_name(callee: &Expr) -> Option<String> {
     match callee {
         Expr::Ident { name, .. } => Some(name.name.clone()),
         Expr::Cast { e, .. } => callee_rt_name(e),
+        _ => None,
+    }
+}
+
+fn direct_function_designator_name(callee: &Expr) -> Option<String> {
+    match callee {
+        Expr::Ident { name, .. } => Some(name.name.clone()),
+        Expr::Cast { e, .. } => match e.as_ref() {
+            Expr::Ident {
+                name,
+                ty: Type::Func(..),
+                ..
+            } => Some(name.name.clone()),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -6564,6 +6588,77 @@ pub(crate) fn propagate_const_locals_in_program(prog: &mut crate::ast::Program) 
             t_pass.elapsed().as_millis()
         );
     }
+}
+
+fn propagate_function_pointer_locals(module: &mut Module) -> bool {
+    let mut any = false;
+    for decl in &mut module.source_mut().decls {
+        let Decl::Func(f) = decl else { continue };
+        let Some(body) = &mut f.body else { continue };
+        if block_mentions_goto_or_label(&body.items) {
+            continue;
+        }
+        let mut decl_counts = HashMap::new();
+        count_var_decls(&body.items, &mut decl_counts);
+        let mut writes = HashMap::new();
+        let mut addr_taken = std::collections::HashSet::new();
+        let mut asm_mentioned = std::collections::HashSet::new();
+        let mut incdec = std::collections::HashSet::new();
+        scan_copy_facts_items(
+            &body.items,
+            &mut writes,
+            &mut addr_taken,
+            &mut asm_mentioned,
+            &mut incdec,
+        );
+        let mut cands: HashMap<String, Expr> = HashMap::new();
+        for it in &body.items {
+            let BlockItem::Decl(Decl::Var(v)) = it else {
+                continue;
+            };
+            if v.is_static
+                || v.is_extern
+                || v.is_thread_local
+                || v.cleanup_fn.is_some()
+                || v.register_name.is_some()
+                || v.asm_label.is_some()
+                || crate::ast::type_has_volatile(&v.ty)
+                || !matches!(&v.ty, Type::Ptr(q) if matches!(&q.base, Type::Func(..)))
+                || decl_counts.get(&v.name.name).copied().unwrap_or(0) != 1
+                || addr_taken.contains(&v.name.name)
+                || asm_mentioned.contains(&v.name.name)
+                || incdec.contains(&v.name.name)
+                || writes.get(&v.name.name).is_some_and(|w| !w.is_empty())
+            {
+                continue;
+            }
+            let Some(init) = &v.init else { continue };
+            if !matches!(
+                init,
+                Expr::Ident {
+                    ty: Type::Func(..),
+                    ..
+                }
+            ) {
+                continue;
+            }
+            cands.insert(
+                v.name.name.clone(),
+                Expr::Cast {
+                    ty: v.ty.clone(),
+                    e: Box::new(init.clone()),
+                    span: v.span.clone(),
+                },
+            );
+        }
+        if cands.is_empty() {
+            continue;
+        }
+        let empty = HashMap::new();
+        let clean = std::collections::HashSet::new();
+        any |= subst_cprop_items(&mut body.items, &cands, &empty, &empty, &clean);
+    }
+    any
 }
 
 /// 单赋值的局部复制传播。
@@ -18716,10 +18811,7 @@ fn try_inline_call_at_expr_pos(
     call_span: &Span,
     allow_effectful_args: bool,
 ) -> Option<Expr> {
-    let name = match callee {
-        Expr::Ident { name, .. } => name.name.clone(),
-        _ => return None,
-    };
+    let name = direct_function_designator_name(callee)?;
     if let Some(inlined) =
         try_inline_call(&name, args, funcs, level, caller_flatten, caller_is_hot, depth)
     {

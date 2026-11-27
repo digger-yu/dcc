@@ -115,6 +115,3 @@ tree-ssa/ssa-dse-44.c
 tree-ssa/ssa-dse-45.c
 tree-ssa/ssa-lim-5.c
 tree-ssa/pr100359.c
-
-# (d) 函数指针去虚拟化（需 IPO/内联）
-tree-ssa/inline-2.c
