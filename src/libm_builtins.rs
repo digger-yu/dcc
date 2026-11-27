@@ -205,7 +205,12 @@ const PREDICATE_BASES: &[&str] = &[
 ];
 
 /// 整数返回的数学基名：`ilogb→int`、`lrint/lround→long`、`llrint/llround→long long`。
-const INT_MATH_BASES: &[&str] = &["ilogb", "lrint", "lround", "llrint", "llround"];
+const INT_MATH_BASES: &[&str] = &[
+    "ilogb", "lrint", "lround", "llrint", "llround",
+    // GCC 扩展的「向整型取整」内建（glibc 无同名符号，codegen 侧
+    // 常量路径由 const_eval 折成整数）。
+    "lfloor", "llfloor", "lceil", "llceil",
+];
 
 /// 按**全名**查表（不剥后缀）。命中返回 (表内静态名, 类别)。
 fn lookup_exact(name: &str) -> Option<(&'static str, MathClass)> {
@@ -283,7 +288,7 @@ pub fn result_type(prefixed: &str) -> Option<Type> {
         MathClass::Predicate => Type::Int,
         MathClass::IntMath => match b.base {
             "ilogb" => Type::Int,
-            "lrint" | "lround" => Type::Long,
+            "lrint" | "lround" | "lfloor" | "lceil" => Type::Long,
             _ => Type::LongLong,
         },
         // 返回实浮点：精度后缀决定宽度。

@@ -1797,6 +1797,21 @@ fn roundeven_constants_fold() {
     let _ = fs::remove_file(&exe);
 }
 
+/// 取整族内建的常量折叠：trunc/floor/ceil/round/lround/llround 与 GCC
+/// 扩展的 lfloor/llfloor/lceil/llceil 必须对 double/float/long double
+/// 三种后缀都折成常量（夹具不链 libm，漏折即链接失败）。long double
+/// 常量比较仅在能无损降到 f64 时才折，夹具用 1e18 验证无损路径。
+#[test]
+#[cfg(unix)]
+fn rounding_constants_fold() {
+    let src = include_str!("../fixtures/c/rounding_const_fold.c");
+    let (out, exe) = run_compile_and_run("rounding-const-fold", src);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "取整族常量折叠语义错误或有未折叠的 libm 引用");
+    let _ = fs::remove_file(&exe);
+}
+
 /// inline asm `t`（x87）通道绑定 long double：全局/局部输入与全局/局部
 /// 写回都必须走真 80-bit tbyte，输出与 gcc 逐字符一致、退出码 0。
 /// 覆盖 REX 前缀顺序与全局读侧 movsd 两类根因修复。

@@ -996,6 +996,15 @@ fn eval_math_builtin(name: &str, args: &[Expr]) -> Result<Option<ConstValue>, Co
         (r, 0)
     } else if let Some(r) = n.strip_suffix("f64") {
         (r, 1)
+    } else if let Some(mb) = crate::libm_builtins::classify(n) {
+        // 传统 f/l 后缀（__builtin_ceilf/truncl/lroundf/...）：classify
+        // 已按「整名优先」剥好（ceil 不会被剥成 cei，lround 不会变成
+        // long double 的 round），base 是名字表内的静态名。
+        match mb.suffix {
+            crate::libm_builtins::MathSuffix::Float => (mb.base, 0),
+            crate::libm_builtins::MathSuffix::LongDouble => (mb.base, 2),
+            crate::libm_builtins::MathSuffix::None => (mb.base, 1),
+        }
     } else {
         (n, 1)
     };
@@ -1039,6 +1048,14 @@ fn eval_math_builtin(name: &str, args: &[Expr]) -> Result<Option<ConstValue>, Co
         // 整条条件折成常量, link_error 才不会留在 .o 里。
         "isnan" | "isnanf" | "isnanl" if argc == 1 => {
             return Ok(Some(ConstValue::Int(fa(0)?.is_nan() as i128)))
+        },
+        // lfloor/llfloor/lceil/llceil: GCC 扩展的「向整型取整」内建
+        // (glibc 无同名符号, 常量路径直接折成整数)。
+        "lfloor" | "llfloor" if argc == 1 => {
+            return Ok(Some(ConstValue::Int(libm::floor(fa(0)?) as i64 as i128)))
+        },
+        "lceil" | "llceil" if argc == 1 => {
+            return Ok(Some(ConstValue::Int(libm::ceil(fa(0)?) as i64 as i128)))
         },
         _ => {},
     }
@@ -2385,16 +2402,29 @@ fn cmp_values<F: Fn(f64, f64) -> i128>(
     // LongDouble / Float128 不做编译期比较折叠: 宿主无 80-bit / 128-bit
     // 运算, 降级到 f64 会把仅尾数低位不同的两个值判成相等 (与解释器
     // 对该类型的真实比较结果相反)。与 fold_float / mod_values 同口径。
-    let wide = |v: &ConstValue| match v {
-        ConstValue::Float(c) => c.is_long_double() || c.is_float128(),
-        _ => false,
+    //
+    // 例外: 能**无损**降到 f64 的 long double 值（from_f64(to_f64(b)) 后
+    // 位型不变, 即尾数低 11 位为 0 且指数在 f64 范围内）转 f64 比较与
+    // 80-bit 比较逐位一致, 可以折。torture/builtin-rounding-1.c 的
+    // `__builtin_truncl(3.2) != 3` 这类整值判据靠它成常量; binary128
+    // 仍一律拒绝。NaN 的位型经 round-trip 会被规范化 ⇒ 自然落到拒绝。
+    let promote = |v: &ConstValue| -> Result<f64, ConstEvalError> {
+        match v {
+            ConstValue::Float(c @ FloatConst::LongDouble(b)) => {
+                let x = c.as_f64();
+                if crate::float80::from_f64(x) == *b {
+                    Ok(x)
+                } else {
+                    Err(ConstEvalError::NotConstant)
+                }
+            },
+            ConstValue::Float(c) if c.is_float128() => Err(ConstEvalError::NotConstant),
+            _ => v.as_float().ok_or(ConstEvalError::NotConstant),
+        }
     };
-    if wide(&l) || wide(&r) {
-        return Err(ConstEvalError::NotConstant);
-    }
     // 提升到 f64 比较; 整数/整数走 i128 -> f64 精确
-    let a = l.as_float().ok_or(ConstEvalError::NotConstant)?;
-    let b = r.as_float().ok_or(ConstEvalError::NotConstant)?;
+    let a = promote(&l)?;
+    let b = promote(&r)?;
     Ok(ConstValue::Int(f(a, b)))
 }
 
