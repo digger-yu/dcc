@@ -12506,6 +12506,20 @@ fn cpp_cc1_polyint_ref_bind() {
     cpp_gcc_cross_check("cpp-cc1-polyint-ref-bind", src);
 }
 
+/// 第 18 轮（续 46）: 命名空间别名与限定拼写是同一个类型
+/// ([dcl.typedef]/1 + [temp.type]/1)。真源 `gcc/omp-general.h:310-324` 的
+/// `typedef omp_addr_tokenizer::omp_addr_token omp_addr_token;`：命名空间内写
+/// 类名、命名空间外写别名，`c/c-typeck.cc:15836` 的 `auto_vec<…>` 又在
+/// `using namespace` 下写裸名。三种书写必须落在同一个实例键上，否则特化不命中
+/// 且 `vec<…>*&` 引用绑定报 `cannot bind non-const lvalue reference`。
+/// 两编译器逐值相同：`spec 7 7` / `overload 11` / `reset 1`。
+#[test]
+#[cfg(unix)]
+fn cpp_alias_and_qualified_spelling_are_one_type() {
+    let src = include_str!("../fixtures/cpp/alias_qualified_one_type.cpp");
+    cpp_gcc_cross_check("cpp-alias-qualified-one-type", src);
+}
+
 /// 第 18 轮（续 21）: 与空指针常量比较时的类操作数真值转换。
 /// 真源 `gcc/c-family/name-hint.h:96`（`m_deferred != NULL`，`m_deferred` 是
 /// `std::unique_ptr<deferred_diagnostic>`，外层就是 dcc 报的 `operatorcvb` 使用点）：

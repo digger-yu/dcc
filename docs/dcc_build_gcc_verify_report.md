@@ -2925,3 +2925,40 @@ Gates (`LC_ALL=C`, full `make test`, exit 0): lib 3912 passed / 2 ignored /
 0 failed; integration 1814 passed / 6 ignored / 0 failed; ABI 9 passed /
 0 failed; fixtures green (`scanned=151`, `fixtures=1305`); fixture-gate
 selftest 5/5.
+
+Follow-up 46 (2026-11-27): `c/c-typeck.cc` is now green. The remaining error was
+`cannot bind non-const lvalue reference of type
+'__dcc_template_vec_p_omp_addr_tokenizer_omp_addr_token_va_heap_vl_embed * &'
+to a value of type '__dcc_template_vec_p_omp_addr_token_va_heap_vl_embed *'`,
+raised while instantiating `va_heap::release (vec<T, va_heap, vl_embed> *&)`.
+Its true source is `gcc/omp-general.h:310-324`: `omp_addr_token` is declared as
+a class inside `namespace omp_addr_tokenizer`, then aliased at global scope by
+`typedef omp_addr_tokenizer::omp_addr_token omp_addr_token;`. Declarations
+inside the namespace spell the class, declarations outside spell the alias, and
+`c/c-typeck.cc:15836` writes `auto_vec<omp_addr_token *, 10>` under
+`using namespace omp_addr_tokenizer;`. All three denote one type
+([dcl.typedef]/1), but `TemplateRegistry::fold_arg` only folded a bare name
+through its namespace-scope alias when `type_name_prefixes` had a single entry.
+Here the alias lives at global scope and the class in the namespace, so the
+table has two prefixes, folding was refused, and `vec<omp_addr_token *>` split
+into `vec<omp_addr_token*>` and `vec<omp_addr_tokenizer::omp_addr_token*>`
+instance families; `release` was instantiated for both, hence the reference
+bind failure.
+
+The fix widens that one gate: a bare name is also folded when the alias target
+is a `Class` whose qualified spelling equals
+`TemplateRegistry::unique_class_chain` for that short name (the D619 account of
+"the one class this short name names"). Alias targets that are not classes
+(`typedef int X;` with a same-named namespace class) or whose chain names a
+different class stay unfolded, so the old guard against silently picking a
+foreign class is unchanged. New cross-checked fixture
+`alias_qualified_one_type.cpp` pins specialization matching, overload
+resolution and a `wrap<X> *&` parameter binding across the two spellings; both
+compilers print `spec 7 7` / `overload 11` / `reset 1`.
+
+`c/c-typeck.cc` was rerun with `build_frontend.sh` (rc 0, 1283 s) and produces
+`build-dcc-cc1/obj/c_c-typeck.o` (2 163 368 B, 112 strong `T` symbols), so the
+cc1 front end is now **33 of 35** green. Gates (`LC_ALL=C`, full `make test`,
+exit 0): lib 3912 passed / 2 ignored / 0 failed; integration 1815 passed /
+6 ignored / 0 failed; ABI 9 passed / 0 failed; fixtures green
+(`scanned=151`, `fixtures=1306`); fixture-gate selftest 5/5.
