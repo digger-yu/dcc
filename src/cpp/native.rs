@@ -5761,7 +5761,38 @@ impl<'a> TplResolver<'a> {
     /// `conversion from '…poly_int_n1_long' to non-scalar type '…poly_int_n1_ushort' in return`。
     fn callee_written_type(&self, callee: &CppExpr) -> Option<MangleType> {
         match callee {
-            CppExpr::Ident(n) | CppExpr::QualifiedAccess(_, n) => {
+            // 第 18 轮（续 38）[temp.dep.type]/2 + [temp.dep.expr]/5: 限定名的**首段**是
+            // 模板形参时（`Derived::nelts_of (vec)`，`Derived` 是类模板形参），这是一个
+            // **依赖限定名** —— 定义点无法知道末段是类型还是成员，不能按 [expr.type.conv]/1
+            // 假定它是一枚类型名。修前这里对任何 `QualifiedAccess` 都交回 `Class(末段)`，
+            // `gcc/vector-builder.h:347` 的 `poly_uint64 nelts = Derived::nelts_of (vec1);`
+            // 因此向 `poly_uint64` 发一条 `Class("nelts_of")` 的构造需求，catch-all 构造
+            // 模板被代出 `const nelts_of&` 形参注入实例类体，sema 在实例作用域里解析该
+            // 名字时硬错 `unknown class type: nelts_of (使用点: __dcc_template_poly_int_n1_ulong)`。
+            // 交回 `None` = 按普通调用/成员调用交给实例化之后再解析（与 `callee_names_a_fn`
+            // 的否定面同一口径：这里的「不是类型」不是猜测，而是依赖名在定义点**不可判**）。
+            //
+            // 代入之后同一枚 callee 会写成具体类（`Derived` → 派生的 builder 类），那时
+            // 依赖名已经落地，判据换成「末段是不是该属主类（含基类链）的成员」
+            // （[basic.lookup.qual]/1，见 [`Self::qualified_names_value_member`]）。
+            CppExpr::Ident(n) => {
+                if n.rsplit_once("::")
+                    .is_some_and(|(head, tail)| self.qualified_names_value_member(head, tail))
+                {
+                    return None;
+                }
+                if self.callee_names_a_fn(n) {
+                    return None;
+                }
+                Some(MangleType::Class(n.clone()))
+            },
+            CppExpr::QualifiedAccess(path, n) => {
+                if path
+                    .last()
+                    .is_some_and(|head| self.qualified_names_value_member(head, n))
+                {
+                    return None;
+                }
                 if self.callee_names_a_fn(n) {
                     return None;
                 }
@@ -5770,6 +5801,13 @@ impl<'a> TplResolver<'a> {
             CppExpr::TemplateIdent { name, args, .. } => {
                 // 显式实参表的 callee 同理：`f<int>(x)` 是函数模板调用，
                 // `pi<1, ushort>(x)` 才是类型书写 —— 同一问句，同一个真源。
+                // 依赖限定名 `D::f<int>(x)` 同上一支：首段是形参就交回普通调用。
+                if name
+                    .rsplit_once("::")
+                    .is_some_and(|(head, tail)| self.qualified_names_value_member(head, tail))
+                {
+                    return None;
+                }
                 if self.callee_names_a_fn(name) {
                     return None;
                 }
@@ -5795,6 +5833,47 @@ impl<'a> TplResolver<'a> {
             t,
             MangleType::Class(_) | MangleType::Template { .. } | MangleType::TplMember { .. }
         )
+    }
+
+    /// 第 18 轮（续 38）: 限定书写的 callee 会不会是**值成员**（成员函数/数据成员）而不是
+    /// 类型名 —— [temp.dep.type]/2 与 [basic.lookup.qual]/1 两问合在这一处：
+    ///
+    ///   * **属主段是本走查语境里的模板形参**（[`Self::ctx_dep_params`]）⇒ 整个限定名是
+    ///     依赖名（`Derived::nelts_of`），定义点不能当类型解析，末段含义留给实例化；
+    ///   * **属主段是具体类**（定义点已写成类名，或依赖名的首段在代入后落地）⇒ 按属主类
+    ///     （含基类链, [`Self::class_and_bases`]）的成员真源问一次：末段是成员函数
+    ///     （`class_mfns`）或成员数据（`class_fields`）就是一次成员调用。
+    ///     类里声明的嵌套**类名**不在这两张表里，仍按类型那一支放行。
+    ///
+    /// 依赖那一支只查形参集、不查别名表: 别名能否解析由 [`Self::type_is_dependent`] 在
+    /// 另一轴负责，两处判据不混用。
+    fn qualified_names_value_member(&self, head: &str, tail: &str) -> bool {
+        // `ns::C` 这种多段书写: 形参看首段, 属主类按短名（`class_mfns` 的建键口径）。
+        let bare = crate::cpp::sema::elaborated_tag_name(head).unwrap_or(head);
+        if bare
+            .split("::")
+            .next()
+            .is_some_and(|h| self.ctx_dep_params.contains(h))
+        {
+            return true;
+        }
+        let host = bare.rsplit("::").next().unwrap_or(bare);
+        // 不是本 TU 认识的具体类（命名空间名、未登记的模板名）就没有成员表可查；
+        // 提前收口，避免为每一枚 `ns::T (x)` 走一遍基类链。
+        if !self.env.class_mfns.contains_key(host) && !self.env.class_fields.contains_key(host)
+        {
+            return false;
+        }
+        self.class_and_bases(host).iter().any(|c| {
+            self.env
+                .class_mfns
+                .get(c)
+                .is_some_and(|m| m.contains_key(tail))
+                || self.env
+                    .class_fields
+                    .get(c)
+                    .is_some_and(|f| f.contains_key(tail))
+        })
     }
 
     /// D466: 「这个名字在调用位是不是函数」—— 只汇总既有的真源，不另建新表：
@@ -25774,8 +25853,11 @@ int drive(poly<2, cell> &p) { p.set(0, 1); p.set(1, 2); return p.scaled(); }
             .and_then(|s| s.split("fn callee_written_type").next())
             .expect("D466: 找不到构造请求形状的身体");
         for (what, text, needle, want) in [
-            // 裸名与显式实参表两支共用同一条问句 (f<int>(x) 与 make(x) 是同一件事)
-            ("类型书写那一支问函数名的次数", callee, "self.callee_names_a_fn(", 2),
+            // 裸名与显式实参表两支共用同一条问句 (f<int>(x) 与 make(x) 是同一件事)。
+            // 第 18 轮（续 38）把 `Ident | QualifiedAccess` 合成的那一支拆开：限定名还要先问
+            // 「属主段是依赖名 / 末段是它的成员」那一条 (`qualified_names_value_member`)，
+            // 于是三支各问一次函数名判据。
+            ("类型书写三支各问一次函数名", callee, "self.callee_names_a_fn(", 3),
             ("判据本体只认实例名前缀一次", judge, "__dcc_tplfn_", 1),
             ("判据不建第四张表", judge, ".insert(", 0),
             ("判据不读别名/类型表", judge, "typedefs.get(", 0),
@@ -25794,6 +25876,9 @@ int drive(poly<2, cell> &p) { p.set(0, 1); p.set(1, 2); return p.scaled(); }
             let got = judge.matches(needle).count();
             assert!(got >= 1, "D466: {what} 必须被这条判据读到, 实得 {got}");
         }
+        // 续 38: 限定名那一支必须问「依赖属主 / 属主类的成员」这条真源。
+        let lim = callee.matches("qualified_names_value_member(").count();
+        assert!(lim >= 3, "续 38: 限定名的依赖/成员判据必须三支都读到, 实得 {lim}");
         let defs = src.matches(concat!("fn callee_written_", "type(")).count();
         assert_eq!(defs, 1, "D466: callee 类型书写那一条只许有一处定义, 实得 {defs}");
     }

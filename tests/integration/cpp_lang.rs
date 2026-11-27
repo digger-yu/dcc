@@ -12848,3 +12848,23 @@ fn cpp_cc1_member_call_in_tpl_body() {
     let src = include_str!("../fixtures/cpp/cc1_member_call_in_tpl_body.cpp");
     cpp_gcc_cross_check("cpp-cc1-member-call-in-tpl-body", src);
 }
+
+/// 第 18 轮（续 38）: 依赖限定名（`Derived::nelts_of`）作 callee 时被当成类型构造。
+///
+/// 首错来自 `gcc/vector-builder.h:347`（GCC 15.3.0）的
+/// `poly_uint64 nelts = Derived::nelts_of (vec1);` —— `Derived` 是类模板
+/// `vector_builder<T, Shape, Derived>` 的模板形参，`nelts_of` 由 CRTP 派生类以
+/// 静态成员函数提供（`vector-builder.h:98` 只是文档约定）。[temp.dep.type] /
+/// [temp.dep.expr] 说 `Derived::nelts_of` 是依赖限定名，定义点不能当类型名解析。
+/// dcc 的 native 走查修前对任何限定 callee 都交回 `Class(末段)`，于是向
+/// `poly_uint64` 发一条 `Class("nelts_of")` 的构造需求，catch-all 构造模板被代出
+/// `const nelts_of&` 形参注入实例类体，报
+/// `unknown class type: nelts_of (使用点: __dcc_template_poly_int_n1_ulong)`。
+/// 夹具按真源摆出同形（`poly_int` + catch-all 构造模板 + CRTP 宿主 + 派生类的
+/// 静态 `nelts_of`），两编译器都打印 `42`。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_dependent_qualified_call() {
+    let src = include_str!("../fixtures/cpp/cc1_dependent_qualified_call.cpp");
+    cpp_gcc_cross_check("cpp-cc1-dependent-qualified-call", src);
+}
