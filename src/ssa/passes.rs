@@ -1759,6 +1759,36 @@ fn vrp_eval_inst_range(kind: &InstKind, m: &VrpMap, dest_ty: &Type) -> Option<Vr
     match kind {
         InstKind::Bin { op, l, r } => vrp_bin_range(*op, l, r, m, dest_ty),
         InstKind::Un { op, e } => vrp_un_range(*op, e, m, dest_ty),
+        InstKind::Call {
+            callee: Operand::SymAddr(name, _),
+            args,
+            ..
+        } if name == "__builtin_abs" && args.len() == 1 => {
+            let full = vrp_full_range(dest_ty)?;
+            let mut er = vrp_operand_range(&args[0], m)?;
+            // abs(INT_MIN) is undefined, so that input is outside the defined range.
+            if er.lo <= full.lo {
+                er.lo = full.lo + 1;
+            }
+            if er.is_empty() {
+                return None;
+            }
+            let res = if er.hi < 0 {
+                VrpRange {
+                    lo: er.hi.checked_neg()?,
+                    hi: er.lo.checked_neg()?,
+                }
+            } else if er.lo >= 0 {
+                er
+            } else {
+                VrpRange {
+                    lo: 0,
+                    hi: er.lo.checked_neg()?.max(er.hi),
+                }
+            };
+            let res = res.meet(full);
+            (!res.is_empty()).then_some(res)
+        },
         _ => None,
     }
 }
