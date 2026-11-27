@@ -104,7 +104,6 @@ tree-ssa/modref-10.c
 tree-ssa/pr14841.c
 tree-ssa/pr21582.c
 tree-ssa/pr27799.c
-tree-ssa/pr46076.c
 tree-ssa/return-value-range-1.c
 
 # (c) CCP / DCE / DSE / 复制传播 / FRE / LIM
