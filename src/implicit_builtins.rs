@@ -398,14 +398,17 @@ fn rewrite_stmt(s: &mut Stmt, prot: &HashSet<String>) {
 }
 
 fn rewrite_expr(e: &mut Expr, prot: &HashSet<String>) {
-    // Binop 可能在子节点改写后被整条折成常量（取整族整值恒等），
-    // 替换式先算好，等 match 的字段借用结束后再落盘。
-    let mut binop_rep: Option<Expr> = None;
+    // 子节点改写后，若干个父形态可能整条折成常量或化简（取整族恒等、
+    // 布尔化 ±1/0 三元、同结构整数自反比较）。替换式先算好，等 match
+    // 的字段借用结束后再落盘。
+    let mut rep: Option<Expr> = None;
     match e {
         Expr::Binop { op, l, r, span, ty } => {
             rewrite_expr(l, prot);
             rewrite_expr(r, prot);
-            binop_rep = fold_integral_cmp(*op, l, r, ty, span);
+            rep = cond_bool_cmp(*op, l, r, span);
+            rep = rep.or_else(|| self_cmp(*op, l, r, ty, span));
+            rep = rep.or_else(|| fold_integral_cmp(*op, l, r, ty, span));
         },
         Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
             rewrite_expr(l, prot);
@@ -416,14 +419,22 @@ fn rewrite_expr(e: &mut Expr, prot: &HashSet<String>) {
             rewrite_expr(idx, prot);
         },
         Expr::Cond {
-            cond, then_, else_, ..
+            cond,
+            then_,
+            else_,
+            span,
+            ty,
         } => {
             rewrite_expr(cond, prot);
             rewrite_expr(then_, prot);
             rewrite_expr(else_, prot);
+            rep = flatten_cond_bool(cond, then_, else_, span, ty);
+        },
+        Expr::Cast { ty, e: inner, span } => {
+            rewrite_expr(inner, prot);
+            rep = bool_cast_cond(ty, inner, span);
         },
         Expr::Unary { e, .. }
-        | Expr::Cast { e, .. }
         | Expr::Deref { e, .. }
         | Expr::AddrOf { e, .. }
         | Expr::Member { expr: e, .. }
@@ -478,7 +489,7 @@ fn rewrite_expr(e: &mut Expr, prot: &HashSet<String>) {
         | Expr::LabelAddr { .. }
         | Expr::VaArgPack { .. } => {},
     }
-    if let Some(rep) = binop_rep {
+    if let Some(rep) = rep {
         *e = rep;
         return;
     }
@@ -543,6 +554,8 @@ fn rewrite_call(e: &mut Expr, prot: &HashSet<String>) {
                     },
                     LdexpFold::Arg0 => args[0].clone(),
                 });
+            } else if b.base == "isinf_sign" {
+                replacement = expand_isinf_sign(args, ty, span);
             }
         }
     }
@@ -1037,6 +1050,19 @@ fn expr_key(e: &Expr) -> Option<String> {
             Some(format!("b:{op:?}:{}:{}:{}", ty.identity_tag()?, expr_key(l)?, expr_key(r)?))
         },
         Expr::Comma { l, r, .. } => Some(format!("m:{}:{}", expr_key(l)?, expr_key(r)?)),
+        Expr::Cond {
+            cond,
+            then_,
+            else_,
+            ty,
+            ..
+        } => Some(format!(
+            "q:{}:{}:{}:{}",
+            ty.identity_tag()?,
+            expr_key(cond)?,
+            expr_key(then_)?,
+            expr_key(else_)?
+        )),
         Expr::Call {
             callee, args, ty, ..
         } => {
@@ -1185,6 +1211,13 @@ fn can_drop(e: &Expr) -> bool {
         },
         // 显式转换本身不产生副作用（溢出无陷阱），剥掉再判内核。
         Expr::Cast { e: inner, .. } => can_drop(inner),
+        // 纯比较/三元：子节点都可丢弃即可（除零/模会 #DE，照旧拒绝）。
+        Expr::Binop { op, l, r, .. } => {
+            !matches!(op, BinOp::Div | BinOp::Mod) && can_drop(l) && can_drop(r)
+        },
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => can_drop(cond) && can_drop(then_) && can_drop(else_),
         _ => !crate::semantics::discarded_value_needs_code(e),
     }
 }
@@ -1233,6 +1266,207 @@ fn fold_integral_cmp(
     Some(Expr::Int {
         v,
         span: span.clone(),
+        ty: ty.clone(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// isinf_sign 展开与整数布尔化化简（torture/builtin-isinf_sign-1.c）
+//
+// GCC 把 __builtin_isinf_sign(x) 求值成 -1/0/1：+Inf→1、-Inf→-1，
+// 其余（含 NaN）→0。用例把它的四种上下文与「手写等价式」比较：
+//   * isinf_sign(x) != (isinf(x) ? (signbit(x) ? -1 : 1) : 0)
+//   * (_Bool)isinf_sign(x) != (isinf(x) != 0)
+//   * (isinf_sign(x) != 0) != (isinf(x) != 0)
+//   * (isinf_sign(x) ? 5 : 6) != (isinf(x) ? 5 : 6)
+// 左侧统一展开成 isinf(x) ? (signbit(x) ? -1 : 1) : 0 后与右侧同形；
+// 四条布尔化化简把两侧折成同一表达式，末了由整数自反比较定值：
+//   * `(c ? t : 0) != 0` -> `c != 0`（t 恒非零，判定只看 c 的真假）
+//   * `(_Bool)(c ? t : 0)` -> `c != 0`
+//   * `(c ? t : 0) ? a : b` -> `c ? a : b`
+//   * 同结构整数比较 `A op A` -> 常量（expr_key 相同且可丢弃）
+// 全部是整数域的精确变换，不依赖 -ffast-math；NaN 归 0 由 isinf 的
+// 语义承担，与 codegen 的 isinf_sign 合成一致。
+
+/// 整型字面量 0（`0` / `'\0'`）。
+fn is_int_zero(e: &Expr) -> bool {
+    matches!(e, Expr::Int { v: 0, .. } | Expr::Char { v: 0, .. })
+}
+
+/// 整数表达式恒非零（只看字面量与三元；拿不准一律 false）。
+fn nonzero_int(e: &Expr) -> bool {
+    match e {
+        Expr::Int { v, .. } => *v != 0,
+        Expr::Char { v, .. } => *v != 0,
+        Expr::Unary {
+            op: UnOp::Neg,
+            e: inner,
+            ..
+        } => nonzero_int(inner),
+        Expr::Cond { then_, else_, .. } => nonzero_int(then_) && nonzero_int(else_),
+        _ => false,
+    }
+}
+
+/// `c ? t : 0` 且 t 恒非零、c 是整型时返回 (c, t)：该三元的布尔值
+/// 恒等于 c 的布尔值。
+fn cond_bool_parts(e: &Expr) -> Option<(&Expr, &Expr)> {
+    let Expr::Cond {
+        cond, then_, else_, ..
+    } = e
+    else {
+        return None;
+    };
+    if !is_int_zero(else_) || !nonzero_int(then_) || !cond.ty().is_int() {
+        return None;
+    }
+    Some((cond, then_))
+}
+
+/// `(c ? t : 0) != 0` / `0 != (c ? t : 0)` -> `c != 0`。
+fn cond_bool_cmp(op: BinOp, l: &Expr, r: &Expr, span: &crate::diagnostics::Span) -> Option<Expr> {
+    if op != BinOp::Ne {
+        return None;
+    }
+    let c = if is_int_zero(r) {
+        cond_bool_parts(l)?.0
+    } else if is_int_zero(l) {
+        cond_bool_parts(r)?.0
+    } else {
+        return None;
+    };
+    Some(Expr::Binop {
+        op: BinOp::Ne,
+        l: Box::new(c.clone()),
+        r: Box::new(Expr::Int {
+            v: 0,
+            span: span.clone(),
+            ty: Type::Int,
+        }),
+        span: span.clone(),
+        ty: Type::Int,
+    })
+}
+
+/// `(c ? t : 0) ? a : b` -> `c ? a : b`。
+fn flatten_cond_bool(
+    cond: &Expr,
+    then_: &Expr,
+    else_: &Expr,
+    span: &crate::diagnostics::Span,
+    ty: &Type,
+) -> Option<Expr> {
+    let (c, _) = cond_bool_parts(cond)?;
+    Some(Expr::Cond {
+        cond: Box::new(c.clone()),
+        then_: Box::new(then_.clone()),
+        else_: Box::new(else_.clone()),
+        span: span.clone(),
+        ty: ty.clone(),
+    })
+}
+
+/// `(_Bool)(c ? t : 0)` -> `c != 0`。
+fn bool_cast_cond(ty: &Type, inner: &Expr, span: &crate::diagnostics::Span) -> Option<Expr> {
+    if !matches!(ty, Type::Bool) {
+        return None;
+    }
+    let (c, _) = cond_bool_parts(inner)?;
+    Some(Expr::Binop {
+        op: BinOp::Ne,
+        l: Box::new(c.clone()),
+        r: Box::new(Expr::Int {
+            v: 0,
+            span: span.clone(),
+            ty: Type::Int,
+        }),
+        span: span.clone(),
+        ty: Type::Int,
+    })
+}
+
+/// 同结构的整数比较 `A op A` 定值：整数域内自反恒成立/恒不成立。
+/// 含调用的整数表达式（isinf/signbit 等）由 expr_key + can_drop 把关。
+fn self_cmp(
+    op: BinOp,
+    l: &Expr,
+    r: &Expr,
+    ty: &Type,
+    span: &crate::diagnostics::Span,
+) -> Option<Expr> {
+    if !matches!(op, BinOp::EqEq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+        return None;
+    }
+    if !l.ty().is_int() || !r.ty().is_int() {
+        return None;
+    }
+    if expr_key(l)? != expr_key(r)? {
+        return None;
+    }
+    if !can_drop(l) || !can_drop(r) {
+        return None;
+    }
+    let v = match op {
+        BinOp::EqEq | BinOp::Le | BinOp::Ge => 1,
+        _ => 0,
+    };
+    Some(Expr::Int {
+        v,
+        span: span.clone(),
+        ty: ty.clone(),
+    })
+}
+
+/// 把 `__builtin_isinf_sign(x)` 展开成
+/// `isinf(x) ? (signbit(x) ? -1 : 1) : 0`（与用例右侧的手写式同形）。
+fn expand_isinf_sign(args: &[Expr], ty: &Type, span: &crate::diagnostics::Span) -> Option<Expr> {
+    if args.len() != 1 || !matches!(ty, Type::Int) {
+        return None;
+    }
+    let arg = &args[0];
+    // 展开后实参出现两次（isinf 与 signbit 各一次），有副作用就不能展开。
+    if !can_drop(arg) {
+        return None;
+    }
+    let sp = span.clone();
+    let call = |name: &str| Expr::Call {
+        callee: Box::new(Expr::Ident {
+            name: crate::ast::Ident {
+                name: name.to_string(),
+                span: sp.clone(),
+            },
+            span: sp.clone(),
+            ty: Type::Int,
+        }),
+        args: vec![arg.clone()],
+        span: sp.clone(),
+        ty: Type::Int,
+    };
+    let one = || Expr::Int {
+        v: 1,
+        span: sp.clone(),
+        ty: Type::Int,
+    };
+    Some(Expr::Cond {
+        cond: Box::new(call("__builtin_isinf")),
+        then_: Box::new(Expr::Cond {
+            cond: Box::new(call("__builtin_signbit")),
+            then_: Box::new(Expr::Unary {
+                op: UnOp::Neg,
+                e: Box::new(one()),
+                span: sp.clone(),
+                ty: Type::Int,
+            }),
+            else_: Box::new(one()),
+            span: sp.clone(),
+            ty: Type::Int,
+        }),
+        else_: Box::new(Expr::Int {
+            v: 0,
+            span: sp.clone(),
+            ty: Type::Int,
+        }),
+        span: sp,
         ty: ty.clone(),
     })
 }
@@ -1337,5 +1571,135 @@ mod tests {
         // 实参不是整值：不折。
         let xf = id("xf", Type::Float);
         assert!(!folds(&round_call("__builtin_ceilf", xf.clone(), Type::Float), &xf));
+    }
+
+    // ---- isinf_sign 展开与整数布尔化化简 ----
+
+    fn int_lit(v: i128) -> Expr {
+        Expr::Int {
+            v,
+            span: Span::point("t", 1, 1),
+            ty: Type::Int,
+        }
+    }
+
+    fn cond(c: Expr, t: Expr, e: Expr, ty: Type) -> Expr {
+        Expr::Cond {
+            cond: Box::new(c),
+            then_: Box::new(t),
+            else_: Box::new(e),
+            span: Span::point("t", 1, 1),
+            ty,
+        }
+    }
+
+    fn is_call(e: &Expr, name: &str) -> bool {
+        matches!(e, Expr::Call { callee, .. }
+            if matches!(&**callee, Expr::Ident { name: n, .. } if n.name == name))
+    }
+
+    #[test]
+    fn isinf_sign_expands_to_isinf_signbit_cond() {
+        // isinf_sign(xf) 展开为 isinf(xf) ? (signbit(xf) ? -1 : 1) : 0。
+        let xf = id("xf", Type::Double);
+        let e = expand_isinf_sign(&[xf], &Type::Int, &Span::point("t", 1, 1)).unwrap();
+        let Expr::Cond {
+            cond: outer_c,
+            then_,
+            else_,
+            ..
+        } = &e
+        else {
+            panic!("expect Cond")
+        };
+        assert!(is_call(outer_c, "__builtin_isinf"));
+        assert!(matches!(&**else_, Expr::Int { v: 0, .. }));
+        let Expr::Cond {
+            cond: inner_c,
+            then_: neg,
+            else_: pos,
+            ..
+        } = &**then_
+        else {
+            panic!("expect nested Cond")
+        };
+        assert!(is_call(inner_c, "__builtin_signbit"));
+        assert!(matches!(&**neg, Expr::Unary { op: UnOp::Neg, .. }));
+        assert!(matches!(&**pos, Expr::Int { v: 1, .. }));
+    }
+
+    #[test]
+    fn isinf_sign_side_effect_arg_not_expanded() {
+        // 实参有副作用时不能展开：展开会把实参求值两次。
+        let xf = id("xf", Type::Double);
+        let inc = Expr::PreInc {
+            e: Box::new(xf),
+            span: Span::point("t", 1, 1),
+            ty: Type::Double,
+        };
+        assert!(expand_isinf_sign(&[inc], &Type::Int, &Span::point("t", 1, 1)).is_none());
+    }
+
+    #[test]
+    fn bool_context_cond_folds() {
+        // (c ? 1 : 0) != 0 -> c != 0；(_Bool)(c ? 1 : 0) -> c != 0；
+        // (c ? 1 : 0) ? a : b -> c ? a : b。
+        let c = id("c", Type::Int);
+        let b = cond(c.clone(), int_lit(1), int_lit(0), Type::Int);
+        let z = int_lit(0);
+        let r = cond_bool_cmp(BinOp::Ne, &b, &z, &Span::point("t", 1, 1)).unwrap();
+        assert!(matches!(&r, Expr::Binop { op: BinOp::Ne, l, .. }
+            if matches!(&**l, Expr::Ident { name, .. } if name.name == "c")));
+        let r = bool_cast_cond(&Type::Bool, &b, &Span::point("t", 1, 1)).unwrap();
+        assert!(matches!(&r, Expr::Binop { op: BinOp::Ne, l, .. }
+            if matches!(&**l, Expr::Ident { name, .. } if name.name == "c")));
+        let outer = cond(b, int_lit(5), int_lit(6), Type::Int);
+        let Expr::Cond {
+            cond: oc,
+            then_,
+            else_,
+            span,
+            ty,
+        } = &outer
+        else {
+            panic!("expect Cond")
+        };
+        let r = flatten_cond_bool(oc, then_, else_, span, ty).unwrap();
+        assert!(matches!(&r, Expr::Cond { cond, .. }
+            if matches!(&**cond, Expr::Ident { name, .. } if name.name == "c")));
+        // 非零分支不恒真（`c ? x : 0 == 0` 形态）时不化简。
+        let b2 = cond(c, id("x", Type::Int), int_lit(0), Type::Int);
+        assert!(cond_bool_cmp(BinOp::Ne, &b2, &z, &Span::point("t", 1, 1)).is_none());
+    }
+
+    #[test]
+    fn same_shape_int_cmp_folds() {
+        // (isinf(x) ? -1 : 1) == (isinf(x) ? -1 : 1) 折成常量。
+        let xf = id("xf", Type::Double);
+        let neg = Expr::Unary {
+            op: UnOp::Neg,
+            e: Box::new(int_lit(1)),
+            span: Span::point("t", 1, 1),
+            ty: Type::Int,
+        };
+        let v =
+            cond(round_call("__builtin_isinf", xf.clone(), Type::Int), neg, int_lit(1), Type::Int);
+        let sp = Span::point("t", 1, 1);
+        assert!(matches!(
+            self_cmp(BinOp::Ne, &v, &v, &Type::Int, &sp),
+            Some(Expr::Int { v: 0, .. })
+        ));
+        assert!(matches!(
+            self_cmp(BinOp::EqEq, &v, &v, &Type::Int, &sp),
+            Some(Expr::Int { v: 1, .. })
+        ));
+        // 浮点结果的三元比较不折。
+        let fv = cond(
+            round_call("__builtin_isinf", xf, Type::Int),
+            id("a", Type::Double),
+            id("b", Type::Double),
+            Type::Double,
+        );
+        assert!(self_cmp(BinOp::Ne, &fv, &fv, &Type::Int, &sp).is_none());
     }
 }

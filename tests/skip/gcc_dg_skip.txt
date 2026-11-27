@@ -334,6 +334,17 @@ torture/builtin-math-7.c
 # link_failure 只声明不定义、漏折即链接失败，另带边界值运行时锁；
 # 见 tests/integration/c_lang.rs 的 `integral_arg_rounding_fold`。
 
+# torture/builtin-isinf_sign-1 — 已恢复。用例把 __builtin_isinf_sign(x)
+# 的四种上下文与手写 isinf/signbit 三元式比较（+Inf→1、-Inf→-1、
+# 其余含 NaN→0），指望优化器证明整条条件恒假。dcc 的 GVN 不认 Call，
+# 现 implicit_builtins pass 在 AST 层把 isinf_sign(x) 展开成
+# isinf(x) ? (signbit(x) ? -1 : 1) : 0（与用例右侧同形），再把
+# (c?t:0)!=0、(_Bool)(c?t:0)、(c?t:0)?a:b 化简成只看 c 的形态，
+# 最后同结构整数比较（expr_key 相同且纯读）折成常量；实参有副作用
+# 时不展开（否则求值次数翻倍）。夹具的 link_failure 只声明不定义、
+# 漏折即链接失败，另带边界值运行时锁；见 tests/integration/c_lang.rs
+# 的 `isinf_sign_bool_fold`。
+
 # builtin-math-8 — 已恢复。11 个判据全是 __builtin_constant_p：
 # fma*(1,1,1) 要折成常量，而 fma*(MAX,MAX,0)/fma*(MAX,1,MAX)/
 # fma*(MIN,MIN,0) 必须判非常量。真缺口在 eval_math_builtin 的 fma
@@ -421,7 +432,6 @@ torture/builtin-attr-1.c
 torture/builtin-cproj-1.c
 torture/builtin-explog-1.c
 torture/builtin-frexp-1.c
-torture/builtin-isinf_sign-1.c
 torture/builtin-math-3.c
 torture/builtin-math-4.c
 torture/builtin-math-6.c
