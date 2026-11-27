@@ -1155,6 +1155,16 @@ fn eval_math_builtin(name: &str, args: &[Expr]) -> Result<Option<ConstValue>, Co
             }
         }
     }
+    // binary128 精确通道：roundevenf128 必须在 113 位尾数上取整。
+    // `0x1p64+0.501f128` 经 f64 中转后与 `0x1p64+0.5f128` 无法区分，
+    // ties-to-even 会折错（gcc.dg/torture/builtin-round-roundevenf128.c）。
+    if (n.ends_with("f128") || n.ends_with("f128x")) && stem == "roundeven" && argc == 1 {
+        if let ConstValue::Float(FloatConst::Float128(b)) = eval_full(&args[0], false)? {
+            return Ok(Some(ConstValue::Float(FloatConst::Float128(crate::float128::roundeven(
+                &b,
+            )))));
+        }
+    }
     let r: Option<f64> = match stem {
         "sqrt" if argc == 1 => Some(libm::sqrt(fa(0)?)),
         "fabs" if argc == 1 => Some(libm::fabs(fa(0)?)),
@@ -2237,11 +2247,19 @@ fn arith_binop_values(
 ) -> Result<ConstValue, ConstEvalError> {
     let is_signed = !is_unsigned_int_ty(binop_ty);
     match op {
-        // long double 加减同样优先走 80 位精确通道：fold_float 的无损
-        // 降级检查会拒掉「f64 溢出但 80 位不溢出」的组合（如
-        // torture/960405-1.c 的 `X + X`，X = 2^16383，结果应是 Inf），
-        // 全局初始化器物化就只剩 0 —— 那是错值。
+        // binary128 加减走 128 位整数尾数精确通道：fold_float 对 f128 一律
+        // 拒绝，实参拼接（`0x1p64+0.5f128`）折不下来时外层 roundeven 也
+        // 拿不到常量（gcc.dg/torture/builtin-round-roundevenf128.c）。
         BinOp::Add => {
+            if !fenv_access && matches!(binop_ty, Type::Float128) {
+                if let Some(v) = f128_add_sub(&lv, &rv, false) {
+                    return Ok(v);
+                }
+            }
+            // long double 加减同样优先走 80 位精确通道：fold_float 的无损
+            // 降级检查会拒掉「f64 溢出但 80 位不溢出」的组合（如
+            // torture/960405-1.c 的 `X + X`，X = 2^16383，结果应是 Inf），
+            // 全局初始化器物化就只剩 0 —— 那是错值。
             if !fenv_access && ld_operand(&lv) && ld_operand(&rv) {
                 if let Some(v) = ld_add_sub(&lv, &rv, false) {
                     return Ok(v);
@@ -2250,6 +2268,11 @@ fn arith_binop_values(
             add_values(lv, rv, binop_ty, fenv_access)
         },
         BinOp::Sub => {
+            if !fenv_access && matches!(binop_ty, Type::Float128) {
+                if let Some(v) = f128_add_sub(&lv, &rv, true) {
+                    return Ok(v);
+                }
+            }
             if !fenv_access && ld_operand(&lv) && ld_operand(&rv) {
                 if let Some(v) = ld_add_sub(&lv, &rv, true) {
                     return Ok(v);
@@ -2454,13 +2477,42 @@ fn cmp_binop_values(
     //
     // 任一侧是 long double 时改在 **80 位域**比较: `expl(1.0L) <= 2.71L`
     // 两侧都不可无损降 f64 (2.71L 的 80 位尾数低 11 位非零), 降级路径只能
-    // 拒绝折叠, 判据全部留到运行期。
+    // 拒绝折叠, 判据全部留到运行期。binary128 同理改在 **128 位域**：
+    // `roundevenf128(0x1p64+0.5) != 0x1p64f128` 的右侧常量 f64 装不下。
+    let has_f128 = matches!(&lv, ConstValue::Float(FloatConst::Float128(_)))
+        || matches!(&rv, ConstValue::Float(FloatConst::Float128(_)));
+    if has_f128 {
+        return cmp_float128(lv, rv, op);
+    }
     let has_ld = matches!(&lv, ConstValue::Float(FloatConst::LongDouble(_)))
         || matches!(&rv, ConstValue::Float(FloatConst::LongDouble(_)));
     if has_ld {
         return cmp_long_double(lv, rv, op);
     }
     cmp_values(lv, rv, |x, y| cmp_f64(op, x, y))
+}
+
+/// 至少一侧是 binary128 的比较: 两侧都提升到 128 位域。
+///
+/// f32/f64 → binary128 与 long double → binary128 都是精确拓宽，比较结果
+/// 与原类型直接比较同序；整数按 C 的转换语义舍入到 113 位尾数。
+fn cmp_float128(lv: ConstValue, rv: ConstValue, op: BinOp) -> Result<ConstValue, ConstEvalError> {
+    let to128 = |v: &ConstValue| -> Result<[u8; 16], ConstEvalError> {
+        match v {
+            ConstValue::Float(FloatConst::Float128(b)) => Ok(*b),
+            ConstValue::Float(FloatConst::LongDouble(b)) => Ok(crate::float128::from_f80(b)),
+            ConstValue::Float(f) => Ok(crate::float128::from_f64(f.as_f64())),
+            ConstValue::Int(i) => Ok(crate::float128::from_int(*i)),
+            _ => Err(ConstEvalError::NotConstant),
+        }
+    };
+    let a = to128(&lv)?;
+    let b = to128(&rv)?;
+    match crate::float128::cmp(&a, &b) {
+        Some(ord) => Ok(ConstValue::Int(cmp_ordering(op, ord))),
+        // NaN: 除 `!=` 外全假 (IEEE 754)。
+        None => Ok(ConstValue::Int(matches!(op, BinOp::Ne) as i128)),
+    }
 }
 
 /// 至少一侧是 long double 的比较: 两侧都提升到 80 位域。
@@ -2623,6 +2675,27 @@ fn ld_add_sub(lv: &ConstValue, rv: &ConstValue, sub: bool) -> Option<ConstValue>
         crate::float80::add(&a, &b)
     };
     Some(ConstValue::Float(FloatConst::LongDouble(r)))
+}
+
+/// binary128 加减的 128 位域精确通道（整数尾数实现，RNE，与 libgcc 等价）。
+fn f128_add_sub(lv: &ConstValue, rv: &ConstValue, sub: bool) -> Option<ConstValue> {
+    let to128 = |v: &ConstValue| -> Option<[u8; 16]> {
+        match v {
+            ConstValue::Float(FloatConst::Float128(b)) => Some(*b),
+            // 80 位 → binary128 是精确拓宽（64 位有效数字 ⊂ 113 位）。
+            ConstValue::Float(FloatConst::LongDouble(b)) => Some(crate::float128::from_f80(b)),
+            ConstValue::Float(f) => Some(crate::float128::from_f64(f.as_f64())),
+            ConstValue::Int(i) => Some(crate::float128::from_int(*i)),
+            _ => None,
+        }
+    };
+    let (a, b) = (to128(lv)?, to128(rv)?);
+    let r = if sub {
+        crate::float128::sub(&a, &b)
+    } else {
+        crate::float128::add(&a, &b)
+    };
+    Some(ConstValue::Float(FloatConst::Float128(r)))
 }
 
 /// long double × 2 的幂的精确乘法通道：一侧是 2 的幂时纯指数平移，

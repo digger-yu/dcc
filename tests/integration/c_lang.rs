@@ -1797,6 +1797,21 @@ fn roundeven_constants_fold() {
     let _ = fs::remove_file(&exe);
 }
 
+/// __builtin_roundevenf128 的常量折叠：实参拼接（`0x1p64f128 + 0.5f128`）
+/// 要走 binary128 的 128 位整数尾数加法/比较，外层 roundeven 在 113 位
+/// 尾数上取整；0x1p64+0.501 经 f64/80 位中转会丢到 0.5 附近而折错。夹具
+/// 同时用 __builtin_constant_p 锁住「已折叠」。
+#[test]
+#[cfg(unix)]
+fn roundevenf128_constants_fold() {
+    let src = include_str!("../fixtures/c/roundevenf128_const_fold.c");
+    let (out, exe) = run_compile_and_run("roundevenf128-const-fold", src);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "roundevenf128 常量折叠语义错误或未折叠");
+    let _ = fs::remove_file(&exe);
+}
+
 /// 取整族内建的常量折叠：trunc/floor/ceil/round/lround/llround 与 GCC
 /// 扩展的 lfloor/llfloor/lceil/llceil 必须对 double/float/long double
 /// 三种后缀都折成常量（夹具不链 libm，漏折即链接失败）。long double

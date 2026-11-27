@@ -307,6 +307,14 @@ torture/builtin-math-7.c
 # 刻意不链 libm，只要一处漏折就 undefined reference；见
 # tests/integration/c_lang.rs 的 `roundeven_constants_fold`。
 
+# torture/builtin-round-roundevenf128 — 已恢复。binary128 缺整套常量
+# 算术：fold_float 对 f128 一律拒绝、cmp 把 f128 判成不可折、
+# roundevenf128 只能走 f64 中转（0x1p64+0.501 与 +0.5 因此无法区分）。
+# 现 float128 模块补齐 128 位整数尾数 add/sub/roundeven/cmp，
+# const_eval 在 Add/Sub、比较与 roundevenf128 三处接线。夹具用
+# __builtin_constant_p 锁住「已折叠」；见 tests/integration/c_lang.rs 的
+# `roundevenf128_constants_fold`。
+
 # builtin-rounding-1 — 已恢复。同族缺三个口子：__builtin_xxx[f|l] 的
 # 传统后缀不剥（ceilf/truncl/lroundf 走不进折叠表，ceil 本身又不能
 # 无条件剥 l）；lfloor/llfloor/lceil/llceil 不在名字表；long double
@@ -411,7 +419,6 @@ torture/builtin-nonneg-1.c
 torture/builtin-minmax-1.c
 torture/builtin-modf-1.c
 torture/builtin-power-1.c
-torture/builtin-round-roundevenf128.c
 torture/builtin-sqrt-cmp-1.c
 torture/builtin-symmetric-1.c
 # (b) VRP / 范围传播（含 vrp-from-cst-agg 的聚合常量范围）：
