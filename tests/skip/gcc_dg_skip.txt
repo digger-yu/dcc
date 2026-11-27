@@ -323,6 +323,17 @@ torture/builtin-math-7.c
 # 降至 f64（位型 round-trip 不变）时参与折叠。夹具不链 libm；见
 # tests/integration/c_lang.rs 的 `rounding_constants_fold`。
 
+# torture/builtin-integral-1 — 已恢复。取整族（ceil/floor/nearbyint/
+# rint/round/trunc 与 lround/llround/lrint/llrint/lceil/llceil/
+# lfloor/llfloor）的实参是整型变量而非常量，const_eval 的常量折叠
+# 帮不上；GVN 的 key 又不认 Call，`ceil(i1) != i1` 无法靠 CSE 消掉。
+# 现 implicit_builtins pass 增加整值分析：Int/Char/整型左值/整→浮点
+# Cast/四则/逗号/取整族与 fabs 调用做保守区间，取整实参经形参类型
+# 转换后与比较另一侧同一舍入路径（或无损前缀）时把整条比较折成
+# 常量；lroundf(i1) 对裸 i1 这类不恒等形态保持不折。夹具的
+# link_failure 只声明不定义、漏折即链接失败，另带边界值运行时锁；
+# 见 tests/integration/c_lang.rs 的 `integral_arg_rounding_fold`。
+
 # builtin-math-8 — 已恢复。11 个判据全是 __builtin_constant_p：
 # fma*(1,1,1) 要折成常量，而 fma*(MAX,MAX,0)/fma*(MAX,1,MAX)/
 # fma*(MIN,MIN,0) 必须判非常量。真缺口在 eval_math_builtin 的 fma
@@ -409,7 +420,6 @@ torture/pr98219-2.c
 torture/builtin-attr-1.c
 torture/builtin-cproj-1.c
 torture/builtin-explog-1.c
-torture/builtin-integral-1.c
 torture/builtin-frexp-1.c
 torture/builtin-isinf_sign-1.c
 torture/builtin-math-3.c

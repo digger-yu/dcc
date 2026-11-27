@@ -22,7 +22,8 @@
 use std::collections::HashSet;
 
 use crate::ast::{
-    Block, BlockItem, Decl, Designator, Expr, FloatConst, InitItem, Program, Stmt, Type,
+    BinOp, Block, BlockItem, Decl, Designator, Expr, FloatConst, InitItem, Program, Stmt, Type,
+    UnOp,
 };
 
 /// 把整个程序里的隐式数学调用改写为 `__builtin_*`，并做 pow 恒等化简。
@@ -397,8 +398,16 @@ fn rewrite_stmt(s: &mut Stmt, prot: &HashSet<String>) {
 }
 
 fn rewrite_expr(e: &mut Expr, prot: &HashSet<String>) {
+    // Binop 可能在子节点改写后被整条折成常量（取整族整值恒等），
+    // 替换式先算好，等 match 的字段借用结束后再落盘。
+    let mut binop_rep: Option<Expr> = None;
     match e {
-        Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
+        Expr::Binop { op, l, r, span, ty } => {
+            rewrite_expr(l, prot);
+            rewrite_expr(r, prot);
+            binop_rep = fold_integral_cmp(*op, l, r, ty, span);
+        },
+        Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
             rewrite_expr(l, prot);
             rewrite_expr(r, prot);
         },
@@ -468,6 +477,10 @@ fn rewrite_expr(e: &mut Expr, prot: &HashSet<String>) {
         | Expr::AlignofTy { .. }
         | Expr::LabelAddr { .. }
         | Expr::VaArgPack { .. } => {},
+    }
+    if let Some(rep) = binop_rep {
+        *e = rep;
+        return;
     }
     // 子表达式都已处理完，再处理自身（后序）。
     rewrite_call(e, prot);
@@ -727,4 +740,602 @@ fn ldexp_identity(args: &[Expr], ty: &Type) -> Option<LdexpFold> {
         _ => return None,
     };
     Some(LdexpFold::Const(c))
+}
+
+// ---------------------------------------------------------------------------
+// 取整族整值恒等（torture/builtin-integral-1.c）
+//
+// GCC 的 `fold_builtin_int_roundingfn` / `fold_builtin_roundingfn`：当取整
+// 内建的实参是**整值表达式**（tree_expr_integer_valued_real_p）时，
+//   * ceil/floor/trunc/rint/nearbyint/round(x) = x（返回类型不变），
+//   * lround/llround/lrint/llrint/lceil/llceil/lfloor/llfloor(x) = (整型)x。
+// 测试的判据是 `取整(x) != y` 形态，且 y 与 x 在比较上下文下同值；恒等成立
+// 后两边结构等价，link_failure 引用消失。
+//
+// dcc 没有 SSA 值编号可依（gvn_key_inner 不认 Call），所以在 AST 层直接
+// 定值：一侧是取整族调用、另一侧与其实参「按比较的公共实型转换后同值」
+// 时，把整个比较折成常量。整值分析走保守区间：拿不准就放弃，绝不错折。
+
+/// 整值表达式的保守整数区间。
+#[derive(Clone, Copy)]
+struct IntRange {
+    min: i128,
+    max: i128,
+}
+
+impl IntRange {
+    fn point(v: i128) -> Self {
+        Self { min: v, max: v }
+    }
+
+    fn within(self, other: IntRange) -> bool {
+        self.min >= other.min && self.max <= other.max
+    }
+}
+
+/// 整型类型的完整值域；128 位（i128 装不下 UInt128 的上界）一律拒绝。
+fn int_type_range(ty: &Type) -> Option<IntRange> {
+    let (min, max) = match ty {
+        Type::Bool => (0, 1),
+        Type::Char | Type::SChar => (i8::MIN as i128, i8::MAX as i128),
+        Type::UChar | Type::Char8 => (0, u8::MAX as i128),
+        Type::Short => (i16::MIN as i128, i16::MAX as i128),
+        Type::UShort | Type::Char16 => (0, u16::MAX as i128),
+        Type::Int => (i32::MIN as i128, i32::MAX as i128),
+        Type::UInt | Type::Char32 => (0, u32::MAX as i128),
+        Type::Long | Type::LongLong => (i64::MIN as i128, i64::MAX as i128),
+        Type::ULong | Type::ULongLong => (0, u64::MAX as i128),
+        _ => return None,
+    };
+    Some(IntRange { min, max })
+}
+
+/// 该浮点类型能**精确**表示所有整数 |n| <= 上界的上界。
+fn float_exact_int_range(ty: &Type) -> Option<IntRange> {
+    let bound = match ty {
+        // f32 尾数 24 位；f64 尾数 53 位；x87 尾数 64 位。
+        Type::Float => 1i128 << 24,
+        Type::Double => 1i128 << 53,
+        Type::LongDouble => 1i128 << 64,
+        _ => return None,
+    };
+    Some(IntRange {
+        min: -bound,
+        max: bound,
+    })
+}
+
+fn is_float_ty(ty: &Type) -> bool {
+    matches!(ty, Type::Float | Type::Double | Type::LongDouble)
+}
+
+fn float_rank(ty: &Type) -> Option<u8> {
+    match ty {
+        Type::Float => Some(0),
+        Type::Double => Some(1),
+        Type::LongDouble => Some(2),
+        _ => None,
+    }
+}
+
+/// 表达式是否必然求值为一个整数，并给出保守的数量级区间。
+/// 拿不准（含除法、浮点常量非整值、long double 字面量、Float128 等）一律
+/// 返回 None。
+fn int_valued(e: &Expr) -> Option<IntRange> {
+    match e {
+        Expr::Int { v, .. } => Some(IntRange::point(*v)),
+        Expr::Char { v, .. } => Some(IntRange::point(*v)),
+        Expr::Float { c, .. } => {
+            // long double / binary128 字面量的 as_f64 中转可能丢精度，拒绝。
+            if c.is_float128() || c.is_long_double() {
+                return None;
+            }
+            let x = c.as_f64();
+            if !x.is_finite() || x.fract() != 0.0 || x.abs() > (1i128 << 62) as f64 {
+                return None;
+            }
+            Some(IntRange::point(x as i128))
+        },
+        // 整型左值：值必为整数，区间取类型值域（volatile 读的副作用由
+        // can_drop 把关）。
+        Expr::Ident { ty, .. } if ty.is_int() => int_type_range(ty),
+        Expr::Cast { e: inner, ty, .. } => {
+            let r = int_valued(inner)?;
+            if ty.is_int() {
+                // 浮点→整型的截断只在整值本就落在目标范围内时无损。
+                let tr = int_type_range(ty)?;
+                r.within(tr).then_some(r)
+            } else if is_float_ty(ty) {
+                // 整→浮点转换保持整值（舍入结果也是整数）。不精确时把
+                // 区间按相对误差 2^-24 放宽（覆盖 f32 的 ulp/2；f64/x87
+                // 更小，放宽即更保守，不会导致错折）。
+                let hi = r.min.unsigned_abs().max(r.max.unsigned_abs());
+                let slack = i128::try_from(hi >> 24).unwrap_or(i128::MAX);
+                Some(IntRange {
+                    min: r.min.saturating_sub(slack),
+                    max: r.max.saturating_add(slack),
+                })
+            } else {
+                None
+            }
+        },
+        Expr::Unary {
+            op: UnOp::Neg,
+            e: inner,
+            ..
+        } => {
+            let r = int_valued(inner)?;
+            Some(IntRange {
+                min: -r.max,
+                max: -r.min,
+            })
+        },
+        Expr::Unary {
+            op: UnOp::Plus,
+            e: inner,
+            ..
+        } => int_valued(inner),
+        Expr::Binop { op, l, r, ty, .. } => {
+            let a = int_valued(l)?;
+            let b = int_valued(r)?;
+            let rng = match op {
+                BinOp::Add => IntRange {
+                    min: a.min.checked_add(b.min)?,
+                    max: a.max.checked_add(b.max)?,
+                },
+                BinOp::Sub => IntRange {
+                    min: a.min.checked_sub(b.max)?,
+                    max: a.max.checked_sub(b.min)?,
+                },
+                BinOp::Mul => {
+                    let c = [
+                        a.min.checked_mul(b.min)?,
+                        a.min.checked_mul(b.max)?,
+                        a.max.checked_mul(b.min)?,
+                        a.max.checked_mul(b.max)?,
+                    ];
+                    IntRange {
+                        min: *c.iter().min()?,
+                        max: *c.iter().max()?,
+                    }
+                },
+                _ => return None,
+            };
+            // 整型结果必须装得下整个区间；浮点结果只要求数量级不溢出
+            // （i128 区间 <= 1.7e38 << f32 的 3.4e38 上限）。
+            if ty.is_int() {
+                if !rng.within(int_type_range(ty)?) {
+                    return None;
+                }
+            } else if !is_float_ty(ty) {
+                return None;
+            }
+            Some(rng)
+        },
+        Expr::Comma { r, .. } => int_valued(r),
+        Expr::Call {
+            callee, args, ty, ..
+        } => {
+            let Expr::Ident { name, .. } = &**callee else {
+                return None;
+            };
+            let bare = name
+                .name
+                .strip_prefix("__builtin_")
+                .unwrap_or(name.name.as_str());
+            let b = crate::libm_builtins::classify(bare)?;
+            if args.len() != 1 {
+                return None;
+            }
+            match b.base {
+                // 取整结果必为整数，区间随实参（取整不会把值推出 [min,max]）。
+                "ceil" | "floor" | "trunc" | "rint" | "nearbyint" | "round"
+                    if is_float_ty(ty) || ty.is_int() =>
+                {
+                    int_valued(&args[0])
+                },
+                "fabs" if is_float_ty(ty) => {
+                    let r = int_valued(&args[0])?;
+                    let hi = r.min.unsigned_abs().max(r.max.unsigned_abs());
+                    Some(IntRange {
+                        min: 0,
+                        max: i128::try_from(hi).ok()?,
+                    })
+                },
+                _ => None,
+            }
+        },
+        _ => None,
+    }
+}
+
+/// 剥离连续的单层标量 Cast，返回（内核表达式, 从内到外的类型序列）。
+fn strip_casts(e: &Expr) -> (&Expr, Vec<Type>) {
+    let mut chain = Vec::new();
+    let mut cur = e;
+    while let Expr::Cast { e: inner, ty, .. } = cur {
+        if !(ty.is_int() || is_float_ty(ty)) {
+            break;
+        }
+        chain.push(ty.clone());
+        cur = inner;
+    }
+    chain.reverse();
+    (cur, chain)
+}
+
+/// 该取整族调用按精度后缀对应的形参类型（实参隐式转换的目标）。
+fn rounding_param_ty(call: &Expr) -> Option<Type> {
+    let Expr::Call { callee, .. } = call else {
+        return None;
+    };
+    let Expr::Ident { name, .. } = &**callee else {
+        return None;
+    };
+    let bare = name
+        .name
+        .strip_prefix("__builtin_")
+        .unwrap_or(name.name.as_str());
+    let b = crate::libm_builtins::classify(bare)?;
+    Some(b.suffix.real_type())
+}
+
+/// 一步类型转换对区间内的所有整数值是否无损。
+fn lossless_step(from: &Type, to: &Type, rng: IntRange) -> bool {
+    if from == to {
+        return true;
+    }
+    match (from.is_int(), to.is_int()) {
+        (true, true) => int_type_range(to).is_some_and(|t| rng.within(t)),
+        (true, false) => float_exact_int_range(to).is_some_and(|t| rng.within(t)),
+        // 浮点整值转整型：值是整数，只要落在目标值域内截断即无损。
+        (false, true) => int_type_range(to).is_some_and(|t| rng.within(t)),
+        (false, false) => match (float_rank(from), float_rank(to)) {
+            (Some(a), Some(b)) => b >= a,
+            _ => false,
+        },
+    }
+}
+
+/// `short` 是 `long` 的前缀，且 `long` 的每一步转换都不改变整值。
+fn chain_prefix_ok(short: &[Type], long: &[Type], base_ty: &Type, rng: IntRange) -> bool {
+    if short.len() > long.len() || short != &long[..short.len()] {
+        return false;
+    }
+    if short.len() == long.len() {
+        // 完整链相同：同一起点、同一舍入序列，值必然一致，
+        // 即使某步（如 int→float）对区间并不精确。
+        return true;
+    }
+    let mut cur = base_ty.clone();
+    for t in long {
+        if !lossless_step(&cur, t, rng) {
+            return false;
+        }
+        cur = t.clone();
+    }
+    true
+}
+
+/// 表达式结构键（含类型标签），用于「同一子表达式」的判定。
+fn expr_key(e: &Expr) -> Option<String> {
+    if crate::ast::type_has_volatile(&e.ty()) {
+        return None;
+    }
+    match e {
+        Expr::Int { v, ty, .. } => Some(format!("i:{v}:{}", ty.identity_tag()?)),
+        Expr::Char { v, ty, .. } => Some(format!("c:{v}:{}", ty.identity_tag()?)),
+        Expr::Float { c, .. } => Some(format!("f:{c:?}")),
+        Expr::Ident { name, ty, .. } => Some(format!("v:{}:{}", name.name, ty.identity_tag()?)),
+        Expr::Cast { ty, e: inner, .. } => {
+            Some(format!("t:{}:{}", ty.identity_tag()?, expr_key(inner)?))
+        },
+        Expr::Unary {
+            op, e: inner, ty, ..
+        } => Some(format!("u:{op:?}:{}:{}", ty.identity_tag()?, expr_key(inner)?)),
+        Expr::Binop { op, l, r, ty, .. } => {
+            Some(format!("b:{op:?}:{}:{}:{}", ty.identity_tag()?, expr_key(l)?, expr_key(r)?))
+        },
+        Expr::Comma { l, r, .. } => Some(format!("m:{}:{}", expr_key(l)?, expr_key(r)?)),
+        Expr::Call {
+            callee, args, ty, ..
+        } => {
+            let Expr::Ident { name, .. } = &**callee else {
+                return None;
+            };
+            let mut s = format!("k:{}:{}", name.name, ty.identity_tag()?);
+            for a in args {
+                s.push(':');
+                s.push_str(&expr_key(a)?);
+            }
+            Some(s)
+        },
+        _ => None,
+    }
+}
+
+/// 两个整值表达式在指定公共类型下是否必然同值。
+///
+/// `a` 是取整调用的实参，`a_via` 是形参类型（实参会先隐式转换成它），
+/// `b` 是比较另一侧，`common` 是两侧比较时的公共类型。判据是：剥掉 Cast
+/// 后内核相同，且两侧的舍入路径要么完全一致，要么一条是另一条的无损
+/// 前缀扩展。
+fn int_valued_cmp_equal(a: &Expr, a_via: &Type, b: &Expr, common: &Type) -> bool {
+    let ra = match int_valued(a) {
+        Some(r) => r,
+        None => return false,
+    };
+    let rb = match int_valued(b) {
+        Some(r) => r,
+        None => return false,
+    };
+    let (ba, cha) = strip_casts(a);
+    let (bb, chb) = strip_casts(b);
+    match (expr_key(ba), expr_key(bb)) {
+        (Some(ka), Some(kb)) if ka == kb => {},
+        _ => return false,
+    }
+    let fa = complete_chain_via(&cha, &ba.ty(), Some(a_via), common);
+    let fb = complete_chain_via(&chb, &bb.ty(), None, common);
+    if common.is_int() {
+        // 比较在整型里进行：整值必须落在公共整型值域内，末尾「浮点→整型」
+        // 的截断对整数无损，只比较它前面的浮点链。
+        let tr = match int_type_range(common) {
+            Some(t) => t,
+            None => return false,
+        };
+        if !ra.within(tr) || !rb.within(tr) {
+            return false;
+        }
+        let fa = trim_common_tail(fa, common);
+        let fb = trim_common_tail(fb, common);
+        chain_prefix_ok(&fa, &fb, &bb.ty(), rb) || chain_prefix_ok(&fb, &fa, &ba.ty(), ra)
+    } else {
+        chain_prefix_ok(&fa, &fb, &bb.ty(), rb) || chain_prefix_ok(&fb, &fa, &ba.ty(), ra)
+    }
+}
+
+/// 同 [`complete_chain`]，但允许在链尾额外插入形参类型的隐式转换
+/// （函数调用的实参转换）。
+fn complete_chain_via(
+    chain: &[Type],
+    base_ty: &Type,
+    via: Option<&Type>,
+    common: &Type,
+) -> Vec<Type> {
+    let mut cur = base_ty.clone();
+    let mut steps = Vec::new();
+    for t in chain {
+        if t != &cur {
+            steps.push(t.clone());
+            cur = t.clone();
+        }
+    }
+    if let Some(v) = via {
+        if &cur != v {
+            steps.push(v.clone());
+            cur = v.clone();
+        }
+    }
+    if &cur != common {
+        steps.push(common.clone());
+    }
+    steps
+}
+
+fn trim_common_tail(mut chain: Vec<Type>, common: &Type) -> Vec<Type> {
+    if chain.last() == Some(common) {
+        chain.pop();
+    }
+    chain
+}
+
+/// 该表达式是取整族内建的调用时返回真（`__builtin_` 前缀可有可无）。
+fn is_rounding_call(e: &Expr) -> bool {
+    let Expr::Call { callee, args, .. } = e else {
+        return false;
+    };
+    let Expr::Ident { name, .. } = &**callee else {
+        return false;
+    };
+    if args.len() != 1 {
+        return false;
+    }
+    let bare = name
+        .name
+        .strip_prefix("__builtin_")
+        .unwrap_or(name.name.as_str());
+    let Some(b) = crate::libm_builtins::classify(bare) else {
+        return false;
+    };
+    matches!(
+        b.base,
+        "ceil"
+            | "floor"
+            | "trunc"
+            | "rint"
+            | "nearbyint"
+            | "round"
+            | "lround"
+            | "llround"
+            | "lrint"
+            | "llrint"
+            | "lceil"
+            | "llceil"
+            | "lfloor"
+            | "llfloor"
+    )
+}
+
+/// 折叠会丢弃该表达式的求值：只有纯读（或内建数学调用且实参纯读）才允许。
+fn can_drop(e: &Expr) -> bool {
+    if crate::ast::type_has_volatile(&e.ty()) {
+        return false;
+    }
+    match e {
+        Expr::Call { callee, args, .. } => {
+            let Expr::Ident { name, .. } = &**callee else {
+                return false;
+            };
+            let bare = name
+                .name
+                .strip_prefix("__builtin_")
+                .unwrap_or(name.name.as_str());
+            crate::libm_builtins::classify(bare).is_some() && args.iter().all(can_drop)
+        },
+        // 显式转换本身不产生副作用（溢出无陷阱），剥掉再判内核。
+        Expr::Cast { e: inner, .. } => can_drop(inner),
+        _ => !crate::semantics::discarded_value_needs_code(e),
+    }
+}
+
+/// 比较一侧是取整族调用、另一侧与其实参同值时，整条比较定值。
+fn fold_integral_cmp(
+    op: BinOp,
+    l: &Expr,
+    r: &Expr,
+    ty: &Type,
+    span: &crate::diagnostics::Span,
+) -> Option<Expr> {
+    if !matches!(op, BinOp::EqEq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+        return None;
+    }
+    let (call, other) = if is_rounding_call(l) {
+        (l, r)
+    } else if is_rounding_call(r) {
+        (r, l)
+    } else {
+        return None;
+    };
+    let Expr::Call { args, ty: cty, .. } = call else {
+        unreachable!()
+    };
+    let arg0 = &args[0];
+    let rng = int_valued(arg0)?;
+    // 整型返回（lround 族）：恒等是 `(整型)x`，整值必须落在目标值域内。
+    if cty.is_int() && !rng.within(int_type_range(cty)?) {
+        return None;
+    }
+    let param_ty = rounding_param_ty(call)?;
+    // 比较的公共类型是浮点优先（usual_arith_type 的浮点秩为 0，会把
+    // 浮点侧让给整型，不能直接用）。
+    let common = cty.common_real_type(&other.ty());
+    if !int_valued_cmp_equal(arg0, &param_ty, other, &common) {
+        return None;
+    }
+    if !can_drop(l) || !can_drop(r) {
+        return None;
+    }
+    let v = match op {
+        BinOp::EqEq | BinOp::Le | BinOp::Ge => 1,
+        _ => 0,
+    };
+    Some(Expr::Int {
+        v,
+        span: span.clone(),
+        ty: ty.clone(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::Ident;
+    use crate::diagnostics::Span;
+
+    fn id(name: &str, ty: Type) -> Expr {
+        let sp = Span::point("t", 1, 1);
+        Expr::Ident {
+            name: Ident {
+                name: name.to_string(),
+                span: sp.clone(),
+            },
+            span: sp,
+            ty,
+        }
+    }
+
+    fn round_call(name: &str, arg: Expr, ty: Type) -> Expr {
+        let sp = Span::point("t", 1, 1);
+        Expr::Call {
+            callee: Box::new(Expr::Ident {
+                name: Ident {
+                    name: name.to_string(),
+                    span: sp.clone(),
+                },
+                span: sp.clone(),
+                ty: Type::Int,
+            }),
+            args: vec![arg],
+            span: sp,
+            ty,
+        }
+    }
+
+    fn cast(ty: Type, e: Expr) -> Expr {
+        let sp = Span::point("t", 1, 1);
+        Expr::Cast {
+            ty,
+            e: Box::new(e),
+            span: sp,
+        }
+    }
+
+    fn folds(call: &Expr, other: &Expr) -> bool {
+        fold_integral_cmp(BinOp::Ne, call, other, &Type::Int, &Span::point("t", 1, 1)).is_some()
+    }
+
+    #[test]
+    fn rounding_identity_on_int_arg() {
+        let i1 = id("i1", Type::Int);
+        // CHECK_FN 形态：取整调用与实参比较（ceilf 的实参经隐式 Float 转换）。
+        assert!(folds(&round_call("__builtin_ceil", i1.clone(), Type::Double), &i1));
+        assert!(folds(&round_call("__builtin_ceilf", i1.clone(), Type::Float), &i1));
+        assert!(folds(&round_call("__builtin_ceill", i1.clone(), Type::LongDouble), &i1));
+        // CHECK_FN_RET 形态：另一侧是 (RET)(FP)i1 显式转换链。
+        assert!(folds(&round_call("__builtin_lround", i1.clone(), Type::Long), &i1));
+        assert!(folds(
+            &round_call("__builtin_lroundf", i1.clone(), Type::Long),
+            &cast(Type::Long, cast(Type::Float, i1.clone()))
+        ));
+        assert!(folds(
+            &round_call("__builtin_lroundl", i1.clone(), Type::Long),
+            &cast(Type::Long, cast(Type::LongDouble, i1.clone()))
+        ));
+    }
+
+    #[test]
+    fn rounding_lroundf_wide_arg_not_folded() {
+        // lroundf 的实参超出 f32 精确整数范围时，先转 float 会改变值，
+        // `lroundf(i1) != i1` 不是恒等。
+        let i1 = id("i1", Type::Int);
+        assert!(!folds(&round_call("__builtin_lroundf", i1.clone(), Type::Long), &i1));
+    }
+
+    #[test]
+    fn rounding_lroundl_fabs_arg() {
+        // CHECK_EXPR(fabs(i1)) 的 lroundl 侧：实参是内建调用。
+        let i1 = id("i1", Type::Int);
+        let fabs = round_call("__builtin_fabs", i1.clone(), Type::Double);
+        let call = round_call("__builtin_lroundl", fabs.clone(), Type::Long);
+        let other = cast(Type::Long, cast(Type::LongDouble, fabs.clone()));
+        assert!(is_rounding_call(&call));
+        let param = rounding_param_ty(&call).unwrap();
+        assert_eq!(param, Type::LongDouble);
+        let common = Type::Long.common_real_type(&other.ty());
+        assert_eq!(common, Type::Long);
+        assert!(int_valued(&fabs).is_some());
+        assert!(int_valued(&other).is_some());
+        assert!(can_drop(&call));
+        assert!(can_drop(&other));
+        assert!(int_valued_cmp_equal(&fabs, &param, &other, &common));
+        assert!(folds(&call, &other));
+    }
+
+    #[test]
+    fn rounding_non_integral_not_folded() {
+        // 实参不是整值：不折。
+        let xf = id("xf", Type::Float);
+        assert!(!folds(&round_call("__builtin_ceilf", xf.clone(), Type::Float), &xf));
+    }
 }

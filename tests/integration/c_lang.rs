@@ -1827,6 +1827,21 @@ fn rounding_constants_fold() {
     let _ = fs::remove_file(&exe);
 }
 
+/// 取整族对整值实参的恒等折叠：ceil/floor/trunc/lround 等的实参是
+/// 整型变量时，与 i1 或 (RET)(FP)i1 比较整条折成常量（夹具的
+/// link_failure 只声明不定义，漏折即链接失败）。整值分析走保守区间，
+/// lroundf(i1) 与裸 i1 这类不恒等形态不得误折。
+#[test]
+#[cfg(unix)]
+fn integral_arg_rounding_fold() {
+    let src = include_str!("../fixtures/c/integral_arg_fold.c");
+    let (out, exe) = run_compile_and_run("integral-arg-fold", src);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "取整族整值恒等折叠语义错误或有未折叠的 link_failure 引用");
+    let _ = fs::remove_file(&exe);
+}
+
 /// noreturn 调用后的死代码消除：abort/exit/_exit/_Exit 调用之后的
 /// 同级语句必须一格码都不发（夹具里 link_failure 无定义，保留引用
 /// 即链接失败）；同时死代码里的 label 是 goto 目标，必须照发。
