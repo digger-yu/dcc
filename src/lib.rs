@@ -32,6 +32,7 @@ pub mod float80;
 pub mod format_check;
 /// 帧事实与寄存器家的控制流护栏（要求的唯一判据点）。
 pub mod frame_guard;
+pub mod hi_float;
 pub mod incremental;
 pub mod ipa_modref;
 pub mod ipa_sra;

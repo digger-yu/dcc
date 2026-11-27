@@ -1112,7 +1112,10 @@ fn eval_math_builtin(name: &str, args: &[Expr]) -> Result<Option<ConstValue>, Co
         // significand(x): x 的尾数（指数归一到 [1,2)，符号保留）。
         // ±0/±Inf/NaN 原样返回。torture/builtin-logb-1.c 的 TESTIT 族靠它。
         "significand" if argc == 1 => Some(const_significand(fa(0)?)),
-        "sin" if argc == 1 => Some(libm::sin(fa(0)?)),
+        // sin 用 hi_float 的 double-double 实现（正确舍入，与 MPFR 位级
+        // 一致）：libm crate 的 sin 只有 < 1 ulp 精度，与 GCC 折叠结果
+        // 差 1 ulp 时 torture/builtin-sin-mpfr-1.c 的 link_error 会残留。
+        "sin" if argc == 1 => Some(crate::hi_float::sin(fa(0)?)),
         "cos" if argc == 1 => Some(libm::cos(fa(0)?)),
         "tan" if argc == 1 => Some(libm::tan(fa(0)?)),
         "asin" if argc == 1 => Some(libm::asin(fa(0)?)),

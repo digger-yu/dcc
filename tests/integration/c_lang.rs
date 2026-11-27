@@ -6526,3 +6526,17 @@ int main(void)
         );
     }
 }
+
+/// __builtin_sin 的常量折叠与 MPFR 正确舍入位级一致（hi_float DD 内核）：
+/// 三个 hex float 输入的证据值来自 gcc.dg/torture/builtin-sin-mpfr-1.c，
+/// libm crate 的 sin 在其中两个上差 1 ulp。夹具不链 libm：漏折即链接失败。
+#[test]
+#[cfg(unix)]
+fn sin_mpfr_rounding() {
+    let src = include_str!("../fixtures/c/sin_mpfr_rounding.c");
+    let (out, exe) = run_compile_and_run("sin-mpfr-rounding", src);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "__builtin_sin 折叠值与 MPFR 正确舍入不一致或有 link_error 残留");
+    let _ = fs::remove_file(&exe);
+}
