@@ -2752,3 +2752,45 @@ unsafe_conversion_p)`, a separate defect not fixed here. Gates (`LC_ALL=C`):
 lib 3912 passed / 2 ignored / 0 failed, integration 1810 passed / 6 ignored /
 0 failed, fixtures green (`scanned=151`, `fixtures=1301`). The cc1 front end
 is now at 32 of 35 green.
+
+Follow-up 12 (2026-11-26): the `machine_mode -> long *` argument error is
+closed. Its true source is `gcc/real.h:542-543`, the same-arity overload pair
+`real_isinteger (const REAL_VALUE_TYPE *, format_helper)` /
+`real_isinteger (const REAL_VALUE_TYPE *, HOST_WIDE_INT *)`, called from
+`c-family/c-common.cc:1557` inside `unsafe_conversion_p` with
+`TYPE_MODE (expr_type)`, i.e. an enumerator. `format_helper` (real.h:216-235)
+has a `template<typename T> format_helper (const T &)` constructor, so the
+first overload is reachable through one user-defined conversion, while the
+second one would need an integral-to-pointer conversion, which does not exist
+implicitly ([conv.ptr]/1, [over.match.viable]/1; a literal `0` is the only
+exception). sema's candidate filter had the pointer-argument-to-integral-
+parameter axis (D1181) but not its mirror image, so the `long *` overload
+stayed in the candidate list and was ranked `Inexact` by `rank_param_arg`
+while the legitimate one ranked `User`; since `Inexact < User`, the infeasible
+candidate won and `coerce_to` then hard-failed with the message above. The fix
+(D1195) adds the reverse axis to `candidate_cv_viable`: a non-reference
+pointer parameter with an integral/enum/bool argument (per `is_int_like_ty`)
+that is not a null pointer constant (asked through the single source
+`is_null_pointer_const`, so `f (0)` stays legal) makes that candidate
+infeasible; if every candidate is filtered out the original list is returned
+unchanged, so no new rejection surface is introduced. A reduced TU holding
+both real functions verbatim reproduced the error before the fix (rc 1,
+2 m 53 s) and compiles rc 0 after it (3 m 15 s). New cross-checked fixture
+`cc1_overload_pointer_param.cpp` mirrors the true source order (the
+single-signature `exact_real_truncate` call at c-common.cc:1509 precedes the
+overload pair), plus the null-pointer-constant and `long`/`bool` controls;
+both compilers print `1 1 0 8`. `c-family/c-common.cc` was rerun serially
+(2495 s, rc 1) and now stops at the next independent error
+`'step' is a private member of
+'__dcc_template_int_vector_builder___dcc_template_poly_int_n1_long'`
+(a member access-control defect, not fixed here). Gates (`LC_ALL=C`): lib 3912
+passed / 2 ignored / 0 failed, integration 1811 passed / 6 ignored / 0 failed,
+fixtures green (`scanned=151`, `fixtures=1302`). Known residual: native's
+`request_call_arg_ctor_conversions` only registers a constructor-template
+demand when every same-arity candidate writes the same type at that position,
+so a TU whose only use of such a class is an overloaded call would never
+materialize the specialization; this TU is not hit because
+`int_safely_convertible_to_real_p` (c-common.cc:1499) calls the
+single-signature `exact_real_truncate` first. The cc1 front end remains at
+32 of 35 green.
+
