@@ -127,6 +127,8 @@ const REAL_BASES: &[&str] = &[
     "ceil",
     "floor",
     "round",
+    // C23 roundToIntegralTiesToEven（glibc 2.35+ 导出 roundeven 族）
+    "roundeven",
     "trunc",
     "nearbyint",
     "rint",

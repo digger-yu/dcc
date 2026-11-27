@@ -1033,6 +1033,13 @@ fn eval_math_builtin(name: &str, args: &[Expr]) -> Result<Option<ConstValue>, Co
         "llrint" | "lrint" if argc == 1 => {
             return Ok(Some(ConstValue::Int(const_rint_i64(fa(0)?) as i128)))
         },
+        // isnan: 浮点谓词, 常量实参 (含 NaN/Inf) 折成 0/1。不走 libm 符号
+        // (glibc 只导出宏)。torture/builtin-round-roundeven.c 的
+        // `!__builtin_isnan(__builtin_roundeven(__builtin_nan("")))` 靠它把
+        // 整条条件折成常量, link_error 才不会留在 .o 里。
+        "isnan" | "isnanf" | "isnanl" if argc == 1 => {
+            return Ok(Some(ConstValue::Int(fa(0)?.is_nan() as i128)))
+        },
         _ => {},
     }
     let r: Option<f64> = match stem {
@@ -1043,6 +1050,10 @@ fn eval_math_builtin(name: &str, args: &[Expr]) -> Result<Option<ConstValue>, Co
         "floor" if argc == 1 => Some(libm::floor(fa(0)?)),
         "trunc" if argc == 1 => Some(libm::trunc(fa(0)?)),
         "round" if argc == 1 => Some(libm::round(fa(0)?)),
+        // C23 roundeven: 半值到偶取整 (roundToIntegralTiesToEven)，
+        // NaN/Inf 原样、-0.0 符号保留。gcc.dg/torture/builtin-round-
+        // roundeven.c 的实参全是常量，靠这一行折成常量后 link_error 才消。
+        "roundeven" if argc == 1 => Some(libm::roundeven(fa(0)?)),
         "rint" if argc == 1 => Some(libm::rint(fa(0)?)),
         // nearbyint 与 rint 仅差在不置 inexact, 取整值相同 (默认舍入模式)。
         "nearbyint" if argc == 1 => Some(libm::rint(fa(0)?)),

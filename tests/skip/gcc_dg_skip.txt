@@ -300,6 +300,13 @@ torture/builtin-math-7.c
 # float 缺；已补 parse_hex_float 路径。夹具见
 # tests/integration/c_lang.rs 的 `hex_float_f32_literal`。
 
+# builtin-round-roundeven — 已恢复。实参全是常量，缺的只是两条常量
+# 求值：eval_math_builtin 的 "roundeven"（libm::roundeven，ties-to-even）
+# 与 "isnan"（NaN 谓词不走 libm 符号）；名字表 REAL_BASES 与内部转发
+# 名单同步补齐（非常量路径转 roundeven/roundevenf/roundevenl）。夹具
+# 刻意不链 libm，只要一处漏折就 undefined reference；见
+# tests/integration/c_lang.rs 的 `roundeven_constants_fold`。
+
 # torture/pr98219-1.c / pr98219-2.c：测 x86 `__attribute__((interrupt))` 的
 # 中断帧布局（main 里手工 push SS/RSP/RFLAGS/RIP 后 jmp 进 handler）。
 # dcc 既不支持 interrupt 属性（按普通 SysV ABI 传参，frame 取不到），也不
@@ -345,7 +352,6 @@ torture/builtin-noret-1.c
 torture/builtin-noret-2.c
 torture/builtin-modf-1.c
 torture/builtin-power-1.c
-torture/builtin-round-roundeven.c
 torture/builtin-round-roundevenf128.c
 torture/builtin-rounding-1.c
 torture/builtin-sqrt-cmp-1.c

@@ -1782,6 +1782,21 @@ fn ld80_assign_from_float_no_x87_leak() {
     let _ = fs::remove_file(&exe);
 }
 
+/// __builtin_roundeven 的常量实参必须在编译期折叠（C23 ties-to-even
+/// 取整）：夹具刻意不依赖 libm（dcc 自行链接不带 -lm），只要任何一处
+/// 没折成字面量就会 undefined reference to `roundeven'。同时校验
+/// 半值到偶 / NaN / Inf / -0.0 符号保留的语义。
+#[test]
+#[cfg(unix)]
+fn roundeven_constants_fold() {
+    let src = include_str!("../fixtures/c/roundeven_const_fold.c");
+    let (out, exe) = run_compile_and_run("roundeven-const-fold", src);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "roundeven 常量折叠语义错误或仍有 libm 引用");
+    let _ = fs::remove_file(&exe);
+}
+
 /// inline asm `t`（x87）通道绑定 long double：全局/局部输入与全局/局部
 /// 写回都必须走真 80-bit tbyte，输出与 gcc 逐字符一致、退出码 0。
 /// 覆盖 REX 前缀顺序与全局读侧 movsd 两类根因修复。

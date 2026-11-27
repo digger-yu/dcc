@@ -8804,7 +8804,10 @@ impl Codegen {
             // 运行时依赖 libm, 优化级别下可被 const/pure 折叠.
             "__builtin_log" | "__builtin_logf" | "__builtin_logl" | "__builtin_exp"
             | "__builtin_expf" | "__builtin_expl" | "__builtin_sin" | "__builtin_sinf"
-            | "__builtin_sinl" => {
+            | "__builtin_sinl"
+            // C23 roundeven 族: 常量实参由 const_eval 折叠, 非常量才到
+            // 这里转给 libm (glibc 2.35+ 导出 roundeven/roundevenf/roundevenl).
+            | "__builtin_roundeven" | "__builtin_roundevenf" | "__builtin_roundevenl" => {
                 if !args.is_empty() {
                     self.gen_expr(&args[0], Self::EVAL_BASE);
                 }
