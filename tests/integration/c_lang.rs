@@ -1914,6 +1914,18 @@ fn builtin_const_fold() {
     let _ = fs::remove_file(&exe);
 }
 
+/// 同一基对象 + 已知字节偏移的指针比较要在默认档折掉（pr15791-1/2）：
+/// 数组退化、结构成员、零长元素数组的地址恒等，link_error 引用必须消失。
+#[test]
+fn ptr_addr_identity() {
+    let src = include_str!("../fixtures/c/ptr_addr_identity.c");
+    let (out, exe) = run_compile_and_run("ptr-addr-identity", src);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "地址恒等未折叠或结果错");
+    let _ = fs::remove_file(&exe);
+}
+
 /// noreturn 调用后的死代码消除：abort/exit/_exit/_Exit 调用之后的
 /// 同级语句必须一格码都不发（夹具里 link_failure 无定义，保留引用
 /// 即链接失败）；同时死代码里的 label 是 goto 目标，必须照发。
