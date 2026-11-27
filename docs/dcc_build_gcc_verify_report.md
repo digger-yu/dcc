@@ -2830,3 +2830,18 @@ template, so other specializations of the same template would also be treated
 as friends; narrowing that requires carrying the argument list into
 `ClassInfo::friend_classes` and substituting it per instantiation. The cc1
 front end remains at 32 of 35 green.
+
+Follow-up 43 folds comma expressions in global initializers. Generated
+`insn-modes.h` spells each mode name as `((void) 0, E_VOIDmode)`, so
+`machine_mode c_default_pointer_mode = VOIDmode;` is a comma tree. The parser
+and the native initializer evaluators now take the right operand and accept
+the discarded left side only when it folds to a constant (`(void) 0` shells
+are peeled); anything with runtime effects still returns None, so the
+"not representable at link time" diagnostic is preserved rather than
+silently zero-initializing. A new cross-checked fixture covers enum
+identifiers, comma forms, `void` cast shells and dynamic-init negatives.
+`c-family/c-common.cc` was rerun (2307 s, rc 1): the initializer error is
+gone and the next independent error is
+`invalid use of incomplete type '__dcc_template_poly_int_n1_ulong'`.
+Gates (`LC_ALL=C`): lib 3912 passed / 2 ignored / 0 failed, integration 1813
+passed / 6 ignored / 0 failed, fixtures green (`scanned=151`).
