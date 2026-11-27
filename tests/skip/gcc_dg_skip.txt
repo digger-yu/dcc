@@ -84,7 +84,6 @@ tree-ssa/vrp-from-cst-agg-8.c
 tree-ssa/vrp39.c
 tree-ssa/vrp44.c
 tree-ssa/vrp45.c
-tree-ssa/vrp48.c
 tree-ssa/vrp49.c
 tree-ssa/vrp63.c
 tree-ssa/vrp64.c

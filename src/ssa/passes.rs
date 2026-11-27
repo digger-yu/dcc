@@ -1950,7 +1950,20 @@ fn vrp_bin_range(
                 hi: a.hi.checked_shl(b.lo as u32)?,
             }
         },
-        // Mod/Shr/And/Or/Xor/AndAnd/OrOr：不算区间（保守）。
+        BinOp::AndAnd | BinOp::OrOr => {
+            let l_false = a.lo == 0 && a.hi == 0;
+            let r_false = b.lo == 0 && b.hi == 0;
+            let l_true = a.lo > 0 || a.hi < 0;
+            let r_true = b.lo > 0 || b.hi < 0;
+            match op {
+                BinOp::AndAnd if l_false || r_false => VrpRange::point(0),
+                BinOp::AndAnd if l_true && r_true => VrpRange::point(1),
+                BinOp::OrOr if l_true || r_true => VrpRange::point(1),
+                BinOp::OrOr if l_false && r_false => VrpRange::point(0),
+                _ => VrpRange { lo: 0, hi: 1 },
+            }
+        },
+        // Mod/Shr/And/Or/Xor：不算区间（保守）。
         _ => return None,
     };
     // 结果必须落在目标类型值域内，否则说明回绕/溢出，放弃（退回全区间）。
