@@ -5641,3 +5641,86 @@ error[E0500]: C++ native backend: native backend unsupported: base class 'parent
 * lazy 拉前一格只看**成员名**，不看错误里的属主类：同名 MemberFn 极多时（本轮
   真源 40+）仍按表序逐枚拉前，单次错误最多消耗 64 层深度预算里的两格/枚；
   真源这一族未触顶，故不扩面。要治本需把属主类编码进错误串并据此预筛。
+
+### 第 18 轮（续 41）：unsafe_conversion_p 的实参类型
+
+**症状**（`c-family/c-common.cc` 首错，逐字）：
+
+```
+error[E0500]: C++ native backend: native backend unsupported: cannot convert 'machine_mode' to 'long *' in call argument (使用点: unsafe_conversion_p)
+```
+
+**真源**（GCC 15.3.0）：
+
+* `gcc/c-family/c-common.cc:1557`（`unsafe_conversion_p` 体内）：
+  `if (!real_isinteger (TREE_REAL_CST_PTR (expr), TYPE_MODE (expr_type)))`
+  —— 第二实参是 `machine_mode`（枚举）。
+* `gcc/real.h:542-543` 是两枚**同元数**重载：
+
+  ```cpp
+  extern bool real_isinteger (const REAL_VALUE_TYPE *, format_helper);
+  extern bool real_isinteger (const REAL_VALUE_TYPE *, HOST_WIDE_INT *);
+  ```
+
+  第一枚的第二形参 `format_helper`（`real.h:216-235`）带
+  `template<typename T> format_helper (const T &);`，`machine_mode` 由它接住
+  （一次**用户定义**转换，`User` 档）；第二枚的 `HOST_WIDE_INT *` 就是
+  `long *` —— [conv.ptr]/1 与 [over.match.viable]/1 里整型族交进指针**没有**
+  隐式转换（空指针常量字面量 `0` 是唯一例外）。
+
+**根因**（`sema.rs` 的 `candidate_cv_viable`，`D1181` 那一站）：候选筛只立了
+**指针族实参 → 整型族形参**这一条轴（`D478` 的镜像半边），反方向
+「整型 / 枚举实参 → **指针**形参」没有。排序（`rank_param_arg`）把这一形记成
+`Inexact`（「接不住」与「要转换」同档），而 `format_helper` 那一枚是合法的
+`User` —— 档位顺序 `Inexact < User`，于是**不可行**的 `long *` 那一枚反而赢，
+选定之后 `coerce_to` 硬错上面那句。
+
+**修法**（`D1195`）：`candidate_cv_viable` 补上同一条轴的**反向** —— 形参不是
+引用且是 `CxxType::Pointer`、实参（去引用）是 `is_int_like_ty`（整型 / `bool` /
+枚举 / `wchar_t` / `char16_t` / `char32_t`；浮点不在，见该谓词原注释），且
+**不是**空指针常量 ⇒ 这一枚候选不可行。空指针常量那一问交回
+`is_null_pointer_const` 唯一真源（`f (0)` / `(int)0` 仍合法），引用形参留给
+绑定那条轴（`T *&` 收 `T *` 是合法绑定）。判据不自写，理由与 `D1181` 同一句
+（可行性先于排序）；全部候选都被筛掉时仍「原样交回整张表」，由调用点发它自己
+那句转换诊断 —— 不新增拒绝面。
+
+**验证**（同一枚 `target/release/dcc`，g++ 15.3 C++20 对照）：
+
+* 缩减 TU（`config.h`/`system.h`/`tree.h`/`real.h` + 逐字抄
+  `c-common.cc` 的 `int_safely_convertible_to_real_p` 与 `unsafe_conversion_p`
+  两只函数）：修前逐字复现上面那句（`-fsyntax-only`，约 2 m 53 s）；修后
+  **rc=0**（约 3 m 15 s）。
+* 新夹具 `tests/fixtures/cpp/cc1_overload_pointer_param.cpp` 按真源摆形：
+  `format_helper` 的模板构造 + `real.h:542-543` 的两枚重载 + 唯一签名的
+  `exact_real_truncate`（`c-common.cc:1509` 的调用点，排在重载对之前），另钉
+  「空指针常量 `0` 仍走 `long *` 那一枚」与 `long` / `bool` 形参两枚反面对；
+  两编译器都打印 `1 1 0 8`。单测 `cpp_cc1_overload_pointer_param` 走
+  `cpp_gcc_cross_check` 双编译器逐值对照。
+
+**TU 复测**（串行、同一枚二进制）：
+
+* `c-family/c-common.cc` **rc=1**（2495 s，约 42 分钟，与续 40 的 2440 s 同档），
+  越过 `machine_mode → long *` 这一族，下一枚**独立**错误逐字：
+
+  ```
+  error[E0500]: C++ native backend: native backend unsupported: 'step' is a private member of '__dcc_template_int_vector_builder___dcc_template_poly_int_n1_long'
+  ```
+
+  属独立缺陷（成员访问控制），本轮不修。cc1 前端仍 32/35 转绿（c-common 仍红）。
+
+**门禁**（`LC_ALL=C`）：lib **3912 passed**（2 ignored，0 failed）/ integration
+**1811 passed**（6 ignored，0 failed，+1 为新夹具）/ fixtures 全绿
+（`scanned=151`、`fixtures=1302`，+1）。
+
+**残留**：
+
+* `c-family/c-common.cc` 下一首错 `'step' is a private member of …`（成员访问
+  控制那一族，未修）。
+* native 的 `request_call_arg_ctor_conversions` 仍是「同元数各候选在该位写得
+  **全等**才登记转换构造需求」的保守判据：重载对在第二位不同时那一形不登记
+  ⇒ 若一枚 TU 里这枚类的**唯一**用法就是这种重载调用，模板构造实例永不物化，
+  sema 只能报 `conversion from 'E' to non-scalar type 'F'`（本轮最小探针
+  `t3`/`t5`，都是两枚同元数重载）。本 TU 不咬这一格：
+  `int_safely_convertible_to_real_p`（`c-common.cc:1499`，源码在
+  `unsafe_conversion_p` 之前）先调**唯一签名**的 `exact_real_truncate`，实例
+  已就位。要治本需让需求侧也认得「其余同元数候选在该位不可行 ⇒ 这一位唯一」。

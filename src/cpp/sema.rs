@@ -22395,6 +22395,24 @@ impl Sema {
             {
                 return false;
             }
+            // D1195 同一条轴的反向: 整型 / 枚举 / `bool` 实参交进**指针**形参也没有
+            // 隐式转换 ([conv.ptr]/1 只给空指针常量留一档, 见
+            // [`Self::scalar_conversion_rejection`] 的 D471 那一支)。排序把「接不住」
+            // 与「要转换」一起记成 `Inexact`, 而合法的**用户定义**转换记成 `User`
+            // —— `Inexact < User`, 于是反方向的错配候选反而赢: `gcc/real.h:542-543`
+            // 的 `real_isinteger (const REAL_VALUE_TYPE *, format_helper)` 输给
+            // `real_isinteger (const REAL_VALUE_TYPE *, HOST_WIDE_INT *)`, 选定之后
+            // 硬错 `cannot convert 'machine_mode' to 'long *' in call argument`
+            // (`format_helper` 的模板构造 `template<typename T> format_helper (const T &)`
+            // 本来是那枚合法的 `User` 转换)。判据不自写: 空指针常量那一问交回
+            // [`Self::is_null_pointer_const`] 唯一真源 (`f (0)` 仍合法)。
+            if !matches!(param, CxxType::LValueRef { .. } | CxxType::RValueRef { .. })
+                && matches!(param, CxxType::Pointer { .. })
+                && Self::is_int_like_ty(&src_ty)
+                && !self.is_null_pointer_const(arg)
+            {
+                return false;
+            }
             if let (
                 CxxType::Array { .. },
                 CxxType::Pointer { to_cv: d_cv, to: d_to },

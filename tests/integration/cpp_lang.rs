@@ -12967,3 +12967,22 @@ fn cpp_cc1_tpl_static_test() {
     let src = include_str!("../fixtures/cpp/cc1_tpl_static_test.cpp");
     cpp_gcc_cross_check("cpp-cc1-tpl-static-test", src);
 }
+
+/// 第 18 轮（续 41）: 整型 / 枚举实参交**指针**形参不可行 —— 重载集里那枚
+/// 合法的用户定义转换必须被选中。
+///
+/// 首错（`c-family/c-common.cc`，越过 using 基类别名之后）来自
+/// `gcc/real.h:542-543`（GCC 15.3.0）的两枚 `real_isinteger`：第二形参分别是
+/// `format_helper`（`:216-235` 有 `template<typename T> format_helper (const T &)`，
+/// 枚举 `machine_mode` 由它接住）与 `HOST_WIDE_INT *`（= `long *`）。调用点
+/// `c-common.cc:1557` 的第二实参是 `TYPE_MODE (…)`，类型 `machine_mode`。
+/// 排序把「整型 → 指针」记成 `Inexact`，而 `Inexact < User` ⇒ `long *` 那一枚
+/// 反而赢，选定之后硬错 `cannot convert 'machine_mode' to 'long *' in call argument`。
+/// 夹具另钉「空指针常量 `0` 仍走 `long *`」与 `long` / `bool` 形参两枚反面对，
+/// 两编译器都打印 `1 0 8`。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_overload_pointer_param() {
+    let src = include_str!("../fixtures/cpp/cc1_overload_pointer_param.cpp");
+    cpp_gcc_cross_check("cpp-cc1-overload-pointer-param", src);
+}
