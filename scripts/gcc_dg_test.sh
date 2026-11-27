@@ -705,6 +705,19 @@ dg_worker() {
         else
             { timeout 30 "$DCC" -c -std=gnu11 $extra_opts $compat_inc -o "$out" "$src" 2>"$errf"; } 2>/dev/null || rc=$?
             rm -f "$out"
+            # GCC 的 `{ dg-do compile }` 判据是「-S 产出汇编文本」，不是「汇编器
+            # 接受每条指令」。虚构助记符（charset/asm4-6 的 `foo`/`xx`、
+            # tree-ssa/vrp51 的 `vrp.bug.always.true`）在 gcc -S 那边原样落进 .s
+            # 也算通过；dcc 的 -c 必须在内存里编码每条指令才能写出 .o（E0311）。
+            # 这里与 scripts/torture_compile_test.sh 用同一判据: -c 因 E0311
+            # 失败时用 -S 复核，文本产出成功即 PASS；其余失败照旧判 FAIL。
+            if [[ $rc -ne 0 && $rc -ne 124 ]] && grep -q 'error\[E0311\]' "$errf"; then
+                if timeout 30 "$DCC" -S -std=gnu11 $extra_opts $compat_inc \
+                       -o "${out%.o}.s" "$src" 2>/dev/null; then
+                    rc=0
+                fi
+                rm -f "${out%.o}.s"
+            fi
         fi
         # 附加源也要能编译 (gcc 会一起编), 否则应判 FAIL
         if [[ $rc -eq 0 && -n "$extra_srcs" ]]; then

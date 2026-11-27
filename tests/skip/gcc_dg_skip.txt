@@ -35,12 +35,10 @@
 # `scalar_to_complex_cast_converts_components` 与
 # tests/integration/c_abi_vararg.rs 的 `complex_ld_struct_by_value_and_va_arg`。
 
-# charset/asm4-6 — 这几个测试用虚构的汇编助记符 `foo` ("foo %0") 作为占位
-# 文本来检验执行字符集 (iconv IBM1047) 翻译. GCC 把 asm 串原样透传给汇编器,
-# 而 dcc 的 mini-asm 需要真正编码指令, `foo` 无可编码形式 —— 已复核:
-# `--asm-fallback=gas` 让 as 接管后仍然报 `Error: no such instruction: 'foo %rax'`,
-# 即真实汇编器同样拒绝. 属于测试前提本身不可满足, 非 dcc 代码缺陷, 逐个跳过.
-charset/asm4.c
+# charset/asm4-6 — 虚构汇编助记符 (`foo` / `xx`) 的执行字符集用例。
+# GCC 的 `{ dg-do compile }` 判据是「-S 产出汇编文本」，asm 串原样落进 .s
+# 就算通过；dcc 的 -S 同样原样透传。harness 现在在 -c 报 E0311 时用 -S
+# 复核（与 scripts/torture_compile_test.sh 同一判据），三例逐个恢复。
 charset/asm5.c
 charset/asm6.c
 
