@@ -10037,6 +10037,23 @@ impl Sema {
         if std::env::var_os("DCC_NO_CMP_FILTER").is_some() {
             return candidates.first().copied();
         }
+        // [basic.lookup.unqual]/1: 裸名在本类体里首先看**本类的成员**. 前置注册遍
+        // 把嵌套类登记进了「只携带类名、不设 owner_symbol」的作用域, 于是同一 TU
+        // 里多个类各有一枚 `N` 时, 裸名回退可能先拿到**别的类**的 `N` —— 成员别名
+        // `typedef N t;` 因此绑错目标 (实测 `struct A { struct N; typedef N t; };
+        // struct I9 { struct N; typedef N t; t g (t x); };` 的形参绑到 A::N,
+        // 调用点报 `conversion from 'N' to non-scalar type 'N'`)。这里先按
+        // **本类的限定名**挑一次 (`I9::N`), 命中就返回; 其余候选顺序不变。
+        if let Some(c) = self.current_class {
+            let want = format!("{}::{}", self.qualified_class_name(c), name);
+            if let Some(id) = candidates
+                .iter()
+                .copied()
+                .find(|&id| self.qualified_class_name(ClassId::from(id)) == want)
+            {
+                return Some(id);
+            }
+        }
         candidates
             .iter()
             .find(|&&id| self.class_scope(ClassId::from(id)).is_some())
@@ -29588,7 +29605,31 @@ impl Sema {
         extra_needed: &[String],
         alias_any: &HashMap<String, Vec<String>>,
         hoisted_tds: &mut Vec<String>,
+        early: bool,
     ) {
+        // D(cross-class-alias): **早于嵌套类型登记**的那一轮 (第 0 遍之前) 只能
+        // 登记「目标此刻已可见」的别名。目标写成裸名、而该名字又是本类自己的成员
+        // 枚举时, 它此刻还没进本类作用域 —— 盲目交给 `convert_type` 会让全局按名
+        // 兜底 (`resolve_enum_symbol`) 捡到**别的类**里的同名枚举, 别名于是绑错
+        // 目标, 且因「登记成功」把本名记进 `hoisted_tds`, 后面的 0c 遍不再重试
+        // (实测 `struct C { enum E; typedef E t; }; struct H8 { enum E;
+        // typedef E t; t v; };` 里 H8 的 t 绑到 C::E, 赋值处报
+        // `cannot convert 'E' to 'E'`)。这一轮直接跳过, 0c 遍在枚举登记之后再走
+        // 同一条登记路径。嵌套类同名的那一半在 `resolve_class_symbol` 里按「本类
+        // 限定名优先」收口 (见那里), 不靠本遍的跳过。
+        let member_type_names: Vec<&str> = if early {
+            members
+                .iter()
+                .filter_map(|m| match m {
+                    CppDecl::Class(c) => Some(c.name.as_str()),
+                    CppDecl::Enum { name, .. } if !name.is_empty() => Some(name.as_str()),
+                    CppDecl::Typedef { name, .. } => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut td_needed: Vec<String> = extra_needed.to_vec();
         for member in members {
             if let CppDecl::MemberVar { ty, is_static, .. } = member {
@@ -29628,8 +29669,16 @@ impl Sema {
                 // 前置声明占位 (`struct X;` 编码为 `Typedef{target:Class(X), name:X}`) 不是
                 // 别名: 它在第 0 遍已按**不完整嵌套类**登记 (见那里), 本遍不再按别名处理。
                 if let MangleType::Class(tn) = target {
-                    if elaborated_tag_name(tn).unwrap_or(tn.as_str()) == name.as_str() {
+                    if elaborated_tag_name(tn) == Some(name.as_str()) {
                         continue;
+                    }
+                    // 只在本类同名成员类型尚未进入类作用域时延后 (见函数头注释)。
+                    if early && !tn.contains("::") {
+                        if member_type_names.iter().any(|m| *m == tn.as_str())
+                            && self.lookup_qualified(self.current_scope, tn).is_empty()
+                        {
+                            continue;
+                        }
                     }
                 }
                 let acc = self.member_access_of(class_decl, member);
@@ -29822,6 +29871,7 @@ impl Sema {
             &nested_alias_needed,
             &alias_any,
             &mut hoisted_tds,
+            true,
         );
         // D1186 [class.member.lookup]/1: 第 0 遍提升的嵌套类只为**布局**服务
         // (外层按值字段要它完整)。但 `build_class_members` 会连同它的成员函数体
@@ -29869,7 +29919,7 @@ impl Sema {
                 // `unknown class type: named_items (使用点: timer)`。
                 if let CppDecl::Typedef { target, name, .. } = member {
                     if let MangleType::Class(tn) = target {
-                        if elaborated_tag_name(tn).unwrap_or(tn.as_str()) == name.as_str() {
+                        if elaborated_tag_name(tn) == Some(name.as_str()) {
                             let acc = self.member_access_of(class_decl, member);
                             self.build_class_member(member, class_id, acc)?;
                             hoisted.push(idx);
@@ -29886,7 +29936,15 @@ impl Sema {
         //     这里再走一遍是为了兜住「别名目标本身要靠第 0 遍才登记」的那一半
         //     (`typedef N t;` 的 `N` 是嵌套类 / 嵌套枚举): 两遍共用 `hoisted_tds`,
         //     第二遍只补第一遍登记不成功的条目。
-        self.hoist_member_typedefs(class_decl, class_id, &members, &[], &alias_any, &mut hoisted_tds);
+        self.hoist_member_typedefs(
+            class_decl,
+            class_id,
+            &members,
+            &[],
+            &alias_any,
+            &mut hoisted_tds,
+            false,
+        );
         // 1. 数据成员先全部登记 (仍按声明顺序 → 字段布局不变)。
         //    D20: 匿名聚合体成员 (`struct {..} out;`) 也归本遍——它本质就是一个
         //    数据成员, 按声明序登记才能保持 `out` 在其声明位置的字段布局。
@@ -31233,7 +31291,13 @@ impl Sema {
                 // `invalid use of incomplete type` (与 g++ 一致), 指针/引用/友元不需要。
                 if !self_forward_decl {
                     if let MangleType::Class(t) = target {
-                        if t == name {
+                        // 只有 parser 在类体前向声明位写下的**带 tag 关键字**的
+                        // 编码才算前向声明 (`class Tag;` → Class("class Tag"))。
+                        // 裸 `Class(name)` 的自指别名在实例体里同样是「目标 ==
+                        // 别名」(`typedef typename traits<T>::kind kind;` 折平后),
+                        // 那是真正的别名, 必须走下面的登记路径, 否则会在这里多登记
+                        // 一枚不完整嵌套类并把字段 `kind f;` 打成 incomplete。
+                        if elaborated_tag_name(t) == Some(name.as_str()) {
                             self.register_nested_forward_class(name, access);
                             return Ok(());
                         }
