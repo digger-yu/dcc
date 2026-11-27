@@ -597,7 +597,7 @@ parse_dg_directives() {
             -mavx|-mavx2|-msse|-msse2|-msse3|-msse4.1|-msse4.2|\
             -no-pie|-fno-pie|-pie|\
             -fno-strict-aliasing|-fno-builtin|\
-            -fno-fp-int-builtin-inexact|-ffp-int-builtin-inexact|\
+            -fno-fp-int-builtin-inexact|-ffp-int-builtin-inexact|-ffast-math|\
             -ffreestanding|--coverage|-fprofile-arcs|\
             -pg|-p|\
             -g|-g0|-g1|-g2|-g3|\

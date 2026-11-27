@@ -1348,10 +1348,28 @@ mod tests {
     #[test]
     fn ldexp_scales_like_f64_when_representable() {
         // f64 可表示的范围内与 f64 平方对照, 含负指数与符号。
-        for v in [1.0f64, 5.0, 1000.0, -5.0, 0.625, -0.0, 2.0f64.powi(1023)] {
+        // 2^n 用位型构造而不是 powi: powi 的负指数在常量折叠下走
+        // 1/2^|n| 的倒数路径, 2^-1074 会下溢成 0 (是否折叠取决于
+        // LLVM 内联决策), 参照值不能依赖它。
+        let pow2 = |n: i32| -> f64 {
+            if n >= -1022 {
+                f64::from_bits(((n + 1023) as u64) << 52)
+            } else {
+                f64::from_bits(1u64 << (n + 1074) as u32)
+            }
+        };
+        for v in [
+            1.0f64,
+            5.0,
+            1000.0,
+            -5.0,
+            0.625,
+            -0.0,
+            f64::from_bits(2046u64 << 52),
+        ] {
             for n in [-1074, -100, -3, 0, 3, 100, 1023] {
                 let got = ldexp(from_f64(v), n);
-                let want = v * 2.0f64.powi(n);
+                let want = v * pow2(n);
                 assert_eq!(to_f64(&got).to_bits(), want.to_bits(), "{v}*2^{n}");
             }
         }

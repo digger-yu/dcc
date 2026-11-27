@@ -74,7 +74,6 @@ torture/builtin-math-6.c
 torture/builtin-nonneg-1.c
 torture/builtin-minmax-1.c
 torture/builtin-modf-1.c
-torture/builtin-power-1.c
 torture/builtin-sqrt-cmp-1.c
 torture/builtin-symmetric-1.c
 

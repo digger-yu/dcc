@@ -1858,6 +1858,30 @@ fn isinf_sign_bool_fold() {
     let _ = fs::remove_file(&exe);
 }
 
+/// -ffast-math 下 sqrt/cbrt/pow 组合的代数规范化：根套根（4 族）、
+/// pow(根) 与根(pow)（各 2 族）、pow(pow)、根乘根与 pow 乘 pow，共 12 族
+/// 判据在 double/float/long double 下必须与手写等价式结构同构后折成常量
+/// （夹具的 link_failure 只声明不定义，漏折即链接失败）；另带运行时锁。
+/// 同一夹具不给 -ffast-math 必须链接失败——改写只在放宽数学语义下启用
+///（后者是非负底/NaN 等实数代数前提的守门，不能被默认真值打开）。
+#[test]
+fn power_ident_fold() {
+    let src = include_str!("../fixtures/c/power_ident_fold.c");
+    let (out, exe) =
+        run_compile_and_run_flags("power-ident-fold", src, &["-O2", "-ffast-math", "-lm"]);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "power 代数规范化语义错误或有未折叠的 link_failure 引用");
+    let _ = fs::remove_file(&exe);
+    // 守门：无 -ffast-math 时不得做代数规范化，link_failure 引用必须留下。
+    let (out, exe) = run_compile_and_run_flags("power-ident-fold-nofm", src, &["-O2", "-lm"]);
+    assert!(
+        !out.status.success(),
+        "无 -ffast-math 时不得折叠 power 代数恒等（link_failure 应留下）"
+    );
+    let _ = fs::remove_file(&exe);
+}
+
 /// noreturn 调用后的死代码消除：abort/exit/_exit/_Exit 调用之后的
 /// 同级语句必须一格码都不发（夹具里 link_failure 无定义，保留引用
 /// 即链接失败）；同时死代码里的 label 是 goto 目标，必须照发。

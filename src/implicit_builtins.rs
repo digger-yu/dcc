@@ -27,7 +27,8 @@ use crate::ast::{
 };
 
 /// 把整个程序里的隐式数学调用改写为 `__builtin_*`，并做 pow 恒等化简。
-pub fn rewrite(prog: &mut Program) {
+/// `fast_math` 为真时额外做放宽数学代数重写（sqrt/cbrt/pow 规范化）。
+pub fn rewrite(prog: &mut Program, fast_math: bool) {
     // 有定义的函数名与全局变量名：TU 里存在同名对象时不做内建改写。
     let mut globals = HashSet::new();
     for d in &prog.decls {
@@ -58,19 +59,19 @@ pub fn rewrite(prog: &mut Program) {
                     collect_block(body, &mut local);
                     let mut prot = globals.clone();
                     prot.extend(local);
-                    rewrite_block(body, &prot);
+                    rewrite_block(body, &prot, fast_math);
                 }
             },
             Decl::Var(v) => {
                 if let Some(init) = &mut v.init {
-                    rewrite_expr(init, &globals);
+                    rewrite_expr(init, &globals, fast_math);
                 }
             },
             Decl::GlobalAsm {
                 outputs, inputs, ..
             } => {
                 for e in outputs.iter_mut().chain(inputs.iter_mut()) {
-                    rewrite_expr(e, &globals);
+                    rewrite_expr(e, &globals, fast_math);
                 }
             },
             _ => {},
@@ -275,62 +276,62 @@ fn collect_expr(e: &Expr, out: &mut HashSet<String>) {
 // 改写（后序：先把子表达式处理干净，再处理本节点）
 // ---------------------------------------------------------------------------
 
-fn rewrite_block(b: &mut Block, prot: &HashSet<String>) {
+fn rewrite_block(b: &mut Block, prot: &HashSet<String>, fast_math: bool) {
     for it in &mut b.items {
         match it {
-            BlockItem::Stmt(s) => rewrite_stmt(s, prot),
-            BlockItem::Decl(d) => rewrite_decl(d, prot),
+            BlockItem::Stmt(s) => rewrite_stmt(s, prot, fast_math),
+            BlockItem::Decl(d) => rewrite_decl(d, prot, fast_math),
         }
     }
 }
 
-fn rewrite_decl(d: &mut Decl, prot: &HashSet<String>) {
+fn rewrite_decl(d: &mut Decl, prot: &HashSet<String>, fast_math: bool) {
     match d {
         Decl::Var(v) => {
             if let Some(init) = &mut v.init {
-                rewrite_expr(init, prot);
+                rewrite_expr(init, prot, fast_math);
             }
         },
         Decl::Func(f) => {
             if let Some(b) = &mut f.body {
-                rewrite_block(b, prot);
+                rewrite_block(b, prot, fast_math);
             }
         },
         Decl::GlobalAsm {
             outputs, inputs, ..
         } => {
             for e in outputs.iter_mut().chain(inputs.iter_mut()) {
-                rewrite_expr(e, prot);
+                rewrite_expr(e, prot, fast_math);
             }
         },
         _ => {},
     }
 }
 
-fn rewrite_stmt(s: &mut Stmt, prot: &HashSet<String>) {
+fn rewrite_stmt(s: &mut Stmt, prot: &HashSet<String>, fast_math: bool) {
     match s {
         Stmt::Return { val, .. } => {
             if let Some(e) = val {
-                rewrite_expr(e, prot);
+                rewrite_expr(e, prot, fast_math);
             }
         },
-        Stmt::Expr { e, .. } => rewrite_expr(e, prot),
+        Stmt::Expr { e, .. } => rewrite_expr(e, prot, fast_math),
         Stmt::If {
             cond, then_, else_, ..
         } => {
-            rewrite_expr(cond, prot);
-            rewrite_stmt(then_, prot);
+            rewrite_expr(cond, prot, fast_math);
+            rewrite_stmt(then_, prot, fast_math);
             if let Some(e) = else_ {
-                rewrite_stmt(e, prot);
+                rewrite_stmt(e, prot, fast_math);
             }
         },
         Stmt::While { cond, body, .. } => {
-            rewrite_expr(cond, prot);
-            rewrite_stmt(body, prot);
+            rewrite_expr(cond, prot, fast_math);
+            rewrite_stmt(body, prot, fast_math);
         },
         Stmt::Do { body, cond, .. } => {
-            rewrite_stmt(body, prot);
-            rewrite_expr(cond, prot);
+            rewrite_stmt(body, prot, fast_math);
+            rewrite_expr(cond, prot, fast_math);
         },
         Stmt::For {
             init,
@@ -340,55 +341,55 @@ fn rewrite_stmt(s: &mut Stmt, prot: &HashSet<String>) {
             ..
         } => {
             if let Some(i) = init {
-                rewrite_stmt(i, prot);
+                rewrite_stmt(i, prot, fast_math);
             }
             if let Some(e) = cond {
-                rewrite_expr(e, prot);
+                rewrite_expr(e, prot, fast_math);
             }
             if let Some(e) = step {
-                rewrite_expr(e, prot);
+                rewrite_expr(e, prot, fast_math);
             }
-            rewrite_stmt(body, prot);
+            rewrite_stmt(body, prot, fast_math);
         },
-        Stmt::Block { b, .. } => rewrite_block(b, prot),
-        Stmt::GotoIndirect { expr, .. } => rewrite_expr(expr, prot),
-        Stmt::Label { stmt, .. } => rewrite_stmt(stmt, prot),
+        Stmt::Block { b, .. } => rewrite_block(b, prot, fast_math),
+        Stmt::GotoIndirect { expr, .. } => rewrite_expr(expr, prot, fast_math),
+        Stmt::Label { stmt, .. } => rewrite_stmt(stmt, prot, fast_math),
         Stmt::Switch {
             expr,
             cases,
             prelude,
             ..
         } => {
-            rewrite_expr(expr, prot);
+            rewrite_expr(expr, prot, fast_math);
             for it in prelude.iter_mut() {
                 match it {
-                    BlockItem::Stmt(s) => rewrite_stmt(s, prot),
-                    BlockItem::Decl(d) => rewrite_decl(d, prot),
+                    BlockItem::Stmt(s) => rewrite_stmt(s, prot, fast_math),
+                    BlockItem::Decl(d) => rewrite_decl(d, prot, fast_math),
                 }
             }
             for c in cases {
                 if let Some(v) = &mut c.val {
-                    rewrite_expr(v, prot);
+                    rewrite_expr(v, prot, fast_math);
                 }
                 if let Some(v) = &mut c.range_end {
-                    rewrite_expr(v, prot);
+                    rewrite_expr(v, prot, fast_math);
                 }
-                rewrite_block(&mut c.body, prot);
+                rewrite_block(&mut c.body, prot, fast_math);
             }
         },
         Stmt::AsmGoto {
             outputs, inputs, ..
         } => {
             for e in outputs.iter_mut().chain(inputs.iter_mut()) {
-                rewrite_expr(e, prot);
+                rewrite_expr(e, prot, fast_math);
             }
         },
-        Stmt::Invoke { call, .. } => rewrite_stmt(call, prot),
+        Stmt::Invoke { call, .. } => rewrite_stmt(call, prot, fast_math),
         Stmt::EhLandingPad {
             object, selector, ..
         } => {
-            rewrite_expr(object, prot);
-            rewrite_expr(selector, prot);
+            rewrite_expr(object, prot, fast_math);
+            rewrite_expr(selector, prot, fast_math);
         },
         Stmt::Break { .. }
         | Stmt::Continue { .. }
@@ -397,26 +398,30 @@ fn rewrite_stmt(s: &mut Stmt, prot: &HashSet<String>) {
     }
 }
 
-fn rewrite_expr(e: &mut Expr, prot: &HashSet<String>) {
+fn rewrite_expr(e: &mut Expr, prot: &HashSet<String>, fast_math: bool) {
     // 子节点改写后，若干个父形态可能整条折成常量或化简（取整族恒等、
     // 布尔化 ±1/0 三元、同结构整数自反比较）。替换式先算好，等 match
     // 的字段借用结束后再落盘。
     let mut rep: Option<Expr> = None;
     match e {
         Expr::Binop { op, l, r, span, ty } => {
-            rewrite_expr(l, prot);
-            rewrite_expr(r, prot);
+            rewrite_expr(l, prot, fast_math);
+            rewrite_expr(r, prot, fast_math);
             rep = cond_bool_cmp(*op, l, r, span);
-            rep = rep.or_else(|| self_cmp(*op, l, r, ty, span));
+            rep = rep.or_else(|| self_cmp(*op, l, r, ty, span, fast_math));
             rep = rep.or_else(|| fold_integral_cmp(*op, l, r, ty, span));
+            if fast_math {
+                rep = rep.or_else(|| root_mul_fold(*op, l, r, ty, span));
+                rep = rep.or_else(|| pow_mul_fold(*op, l, r, ty, span));
+            }
         },
         Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
-            rewrite_expr(l, prot);
-            rewrite_expr(r, prot);
+            rewrite_expr(l, prot, fast_math);
+            rewrite_expr(r, prot, fast_math);
         },
         Expr::Index { arr, idx, .. } => {
-            rewrite_expr(arr, prot);
-            rewrite_expr(idx, prot);
+            rewrite_expr(arr, prot, fast_math);
+            rewrite_expr(idx, prot, fast_math);
         },
         Expr::Cond {
             cond,
@@ -425,13 +430,13 @@ fn rewrite_expr(e: &mut Expr, prot: &HashSet<String>) {
             span,
             ty,
         } => {
-            rewrite_expr(cond, prot);
-            rewrite_expr(then_, prot);
-            rewrite_expr(else_, prot);
+            rewrite_expr(cond, prot, fast_math);
+            rewrite_expr(then_, prot, fast_math);
+            rewrite_expr(else_, prot, fast_math);
             rep = flatten_cond_bool(cond, then_, else_, span, ty);
         },
         Expr::Cast { ty, e: inner, span } => {
-            rewrite_expr(inner, prot);
+            rewrite_expr(inner, prot, fast_math);
             rep = bool_cast_cond(ty, inner, span);
         },
         Expr::Unary { e, .. }
@@ -446,35 +451,35 @@ fn rewrite_expr(e: &mut Expr, prot: &HashSet<String>) {
         | Expr::AlignofExpr { e, .. }
         | Expr::Real { e, .. }
         | Expr::Imag { e, .. }
-        | Expr::VaArg { ap: e, .. } => rewrite_expr(e, prot),
+        | Expr::VaArg { ap: e, .. } => rewrite_expr(e, prot, fast_math),
         Expr::Call { callee, args, .. } => {
-            rewrite_expr(callee, prot);
+            rewrite_expr(callee, prot, fast_math);
             for a in args.iter_mut() {
-                rewrite_expr(a, prot);
+                rewrite_expr(a, prot, fast_math);
             }
         },
         Expr::AsmExpr {
             outputs, inputs, ..
         } => {
             for e in outputs.iter_mut().chain(inputs.iter_mut()) {
-                rewrite_expr(e, prot);
+                rewrite_expr(e, prot, fast_math);
             }
         },
         Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
             for it in inits.iter_mut() {
                 match it {
-                    InitItem::Expr(x) => rewrite_expr(x, prot),
+                    InitItem::Expr(x) => rewrite_expr(x, prot, fast_math),
                     InitItem::Designated { designator, value } => {
-                        rewrite_designator(designator, prot);
-                        rewrite_expr(value, prot);
+                        rewrite_designator(designator, prot, fast_math);
+                        rewrite_expr(value, prot, fast_math);
                     },
                 }
             }
         },
-        Expr::StmtExpr { block, .. } => rewrite_block(block, prot),
+        Expr::StmtExpr { block, .. } => rewrite_block(block, prot, fast_math),
         Expr::Offsetof { indices, .. } => {
             for x in indices.iter_mut() {
-                rewrite_expr(x, prot);
+                rewrite_expr(x, prot, fast_math);
             }
         },
         Expr::Int { .. }
@@ -494,19 +499,19 @@ fn rewrite_expr(e: &mut Expr, prot: &HashSet<String>) {
         return;
     }
     // 子表达式都已处理完，再处理自身（后序）。
-    rewrite_call(e, prot);
+    rewrite_call(e, prot, fast_math);
 }
 
-fn rewrite_designator(d: &mut Designator, prot: &HashSet<String>) {
+fn rewrite_designator(d: &mut Designator, prot: &HashSet<String>, fast_math: bool) {
     match d {
-        Designator::Index(e) => rewrite_expr(e, prot),
+        Designator::Index(e) => rewrite_expr(e, prot, fast_math),
         Designator::Range(a, b) => {
-            rewrite_expr(a, prot);
-            rewrite_expr(b, prot);
+            rewrite_expr(a, prot, fast_math);
+            rewrite_expr(b, prot, fast_math);
         },
         Designator::Chain(v) => {
             for d in v {
-                rewrite_designator(d, prot);
+                rewrite_designator(d, prot, fast_math);
             }
         },
         Designator::Field(_) => {},
@@ -517,7 +522,7 @@ fn rewrite_designator(d: &mut Designator, prot: &HashSet<String>) {
 // Call 节点：pow 恒等 + 名字改写
 // ---------------------------------------------------------------------------
 
-fn rewrite_call(e: &mut Expr, prot: &HashSet<String>) {
+fn rewrite_call(e: &mut Expr, prot: &HashSet<String>, fast_math: bool) {
     // pow/ldexp 族的恒等需要可能替换整个节点，先在只读借用里算好替换式。
     let mut replacement: Option<Expr> = None;
     {
@@ -539,12 +544,16 @@ fn rewrite_call(e: &mut Expr, prot: &HashSet<String>) {
             .strip_prefix("__builtin_")
             .unwrap_or(name.name.as_str());
         if let Some(b) = crate::libm_builtins::classify(bare) {
+            let protected = prot.contains(&name.name);
             if b.base == "pow" {
                 replacement = pow_identity(args, ty).map(|c| Expr::Float {
                     c,
                     span: span.clone(),
                     ty: ty.clone(),
                 });
+                if replacement.is_none() && fast_math && !protected {
+                    replacement = pow_fold(args, ty, span);
+                }
             } else if matches!(b.base, "ldexp" | "scalbn" | "scalbln") {
                 replacement = ldexp_identity(args, ty).map(|f| match f {
                     LdexpFold::Const(c) => Expr::Float {
@@ -556,6 +565,8 @@ fn rewrite_call(e: &mut Expr, prot: &HashSet<String>) {
                 });
             } else if b.base == "isinf_sign" {
                 replacement = expand_isinf_sign(args, ty, span);
+            } else if fast_math && matches!(b.base, "sqrt" | "cbrt") && !protected {
+                replacement = root_fold(b.base, args, ty, span);
             }
         }
     }
@@ -1211,9 +1222,11 @@ fn can_drop(e: &Expr) -> bool {
         },
         // 显式转换本身不产生副作用（溢出无陷阱），剥掉再判内核。
         Expr::Cast { e: inner, .. } => can_drop(inner),
-        // 纯比较/三元：子节点都可丢弃即可（除零/模会 #DE，照旧拒绝）。
-        Expr::Binop { op, l, r, .. } => {
-            !matches!(op, BinOp::Div | BinOp::Mod) && can_drop(l) && can_drop(r)
+        // 纯比较/三元：子节点都可丢弃即可。整数除/模可能 #DE，仍拒绝；
+        // 浮点除只产生 Inf/NaN，无陷阱。
+        Expr::Binop { op, l, r, ty, .. } => {
+            let traps = matches!(op, BinOp::Div | BinOp::Mod) && ty.is_int();
+            !traps && can_drop(l) && can_drop(r)
         },
         Expr::Cond {
             cond, then_, else_, ..
@@ -1385,19 +1398,25 @@ fn bool_cast_cond(ty: &Type, inner: &Expr, span: &crate::diagnostics::Span) -> O
     })
 }
 
-/// 同结构的整数比较 `A op A` 定值：整数域内自反恒成立/恒不成立。
-/// 含调用的整数表达式（isinf/signbit 等）由 expr_key + can_drop 把关。
+/// 同结构的整数/浮点比较 `A op A` 定值：整型自反恒成立/恒不成立；
+/// 浮点只有 -ffast-math（无 NaN 假设）下才自反。含调用的表达式
+///（isinf/signbit/pow 等）由 expr_key + can_drop 把关。
 fn self_cmp(
     op: BinOp,
     l: &Expr,
     r: &Expr,
     ty: &Type,
     span: &crate::diagnostics::Span,
+    fast_math: bool,
 ) -> Option<Expr> {
     if !matches!(op, BinOp::EqEq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
         return None;
     }
-    if !l.ty().is_int() || !r.ty().is_int() {
+    let int_ok = l.ty().is_int() && r.ty().is_int();
+    let float_ok = fast_math
+        && matches!(l.ty(), Type::Float | Type::Double | Type::LongDouble)
+        && l.ty() == r.ty();
+    if !int_ok && !float_ok {
         return None;
     }
     if expr_key(l)? != expr_key(r)? {
@@ -1469,6 +1488,338 @@ fn expand_isinf_sign(args: &[Expr], ty: &Type, span: &crate::diagnostics::Span) 
         span: sp,
         ty: ty.clone(),
     })
+}
+
+// ---------------------------------------------------------------------------
+// power 代数规范化（torture/builtin-power-1.c）
+//
+// -ffast-math 下 GCC 把 sqrt/cbrt/pow 的组合按实数代数恒等重写：
+//   * root1(root2(x))   -> pow(x, 1/(n1*n2))
+//   * pow(root(x), y)   -> pow(x, y/n)     (cbrt 版需底数非负)
+//   * root(pow(x, y))   -> pow(x, y/n)     (需底数非负)
+//   * pow(pow(x, y), z) -> pow(x, y*z)     (需底数非负)
+//   * root(a)*root(b)   -> root(a*b)
+//   * pow(a,b)*pow(a,c) -> pow(a, b+c)     (底数纯读才能合并求值)
+// 用例拿这些形态与手写等价式比较，靠本层把左侧规范成与右侧**逐节点
+// 同构**的树，再由 self_cmp 折成常量。指数常量必须复用右侧的原始
+// 骨架（`1.0/(2*2)` 的乘法节点），不能预先求值——结构键比较发生在
+// 常量折叠 pass 之前。负数底实数幂不成立，cbrt 一侧按用例只对 fabs
+// 实参改写。
+
+/// 数学内建调用识别：(去 `__builtin_` 前缀后的基名, 结果类型, 实参)。
+fn math_call(e: &Expr) -> Option<(&'static str, &Type, &[Expr])> {
+    let Expr::Call {
+        callee, args, ty, ..
+    } = e
+    else {
+        return None;
+    };
+    let Expr::Ident { name, .. } = &**callee else {
+        return None;
+    };
+    let bare = name
+        .name
+        .strip_prefix("__builtin_")
+        .unwrap_or(name.name.as_str());
+    let b = crate::libm_builtins::classify(bare)?;
+    Some((b.base, ty, args.as_slice()))
+}
+
+/// 按结果类型选 pow 的裸名：power 用例的 pow 族不走 `__builtin_` 改名
+///（见 rewrite_call 的 pow 特例），这里必须与另一侧手写名的改写结果一致。
+fn pow_name(ty: &Type) -> Option<&'static str> {
+    match ty {
+        Type::Float => Some("powf"),
+        Type::Double => Some("pow"),
+        Type::LongDouble => Some("powl"),
+        _ => None,
+    }
+}
+
+/// 实参是否 fabs 族调用（非负底的判据；`__builtin_` 前缀可有可无）。
+fn is_fabs_call(e: &Expr) -> bool {
+    matches!(math_call(e), Some(("fabs", _, args)) if args.len() == 1)
+}
+
+/// sqrt/cbrt 单实参调用：(callee 标识, 基名, 实参)。
+fn root_call_parts(e: &Expr) -> Option<(&Expr, &'static str, &Expr)> {
+    let Expr::Call { callee, args, .. } = e else {
+        return None;
+    };
+    let Expr::Ident { name, .. } = &**callee else {
+        return None;
+    };
+    let bare = name
+        .name
+        .strip_prefix("__builtin_")
+        .unwrap_or(name.name.as_str());
+    let b = crate::libm_builtins::classify(bare)?;
+    if !matches!(b.base, "sqrt" | "cbrt") || args.len() != 1 {
+        return None;
+    }
+    Some((callee.as_ref(), b.base, &args[0]))
+}
+
+/// pow 两实参调用：(callee 标识, 实参)。
+fn pow_call_parts(e: &Expr) -> Option<(&Expr, &[Expr])> {
+    let Expr::Call { callee, args, .. } = e else {
+        return None;
+    };
+    let Expr::Ident { name, .. } = &**callee else {
+        return None;
+    };
+    let bare = name
+        .name
+        .strip_prefix("__builtin_")
+        .unwrap_or(name.name.as_str());
+    let b = crate::libm_builtins::classify(bare)?;
+    if b.base != "pow" || args.len() != 2 {
+        return None;
+    }
+    Some((callee.as_ref(), args.as_slice()))
+}
+
+/// 构造 `pow*(x, y)` 调用（裸名，与用例手写 pow 的改写结果一致）。
+fn build_pow_call(
+    name: &str,
+    x: Expr,
+    y: Expr,
+    ty: &Type,
+    span: &crate::diagnostics::Span,
+) -> Expr {
+    let sp = span.clone();
+    Expr::Call {
+        callee: Box::new(Expr::Ident {
+            name: crate::ast::Ident {
+                name: name.to_string(),
+                span: sp.clone(),
+            },
+            span: sp.clone(),
+            ty: Type::Int,
+        }),
+        args: vec![x, y],
+        span: sp,
+        ty: ty.clone(),
+    }
+}
+
+/// `pow(x, 1/(n1*n2))`：指数保持「浮点 1 除以整数乘式」的骨架，
+/// 与用例右侧 `1.0/(N1*N2)` 逐节点同构（常量折叠前比较结构键）。
+fn build_pow_root_root(
+    n1: i128,
+    n2: i128,
+    x: &Expr,
+    ty: &Type,
+    span: &crate::diagnostics::Span,
+) -> Option<Expr> {
+    let name = pow_name(ty)?;
+    let sp = span.clone();
+    let one = match ty {
+        Type::Float => FloatConst::F32(1.0),
+        Type::Double => FloatConst::F64(1.0),
+        Type::LongDouble => FloatConst::LongDouble(crate::float80::from_f64(1.0)),
+        _ => return None,
+    };
+    let denom = Expr::Binop {
+        op: BinOp::Mul,
+        l: Box::new(Expr::Int {
+            v: n1,
+            span: sp.clone(),
+            ty: Type::Int,
+        }),
+        r: Box::new(Expr::Int {
+            v: n2,
+            span: sp.clone(),
+            ty: Type::Int,
+        }),
+        span: sp.clone(),
+        ty: Type::Int,
+    };
+    let exp = Expr::Binop {
+        op: BinOp::Div,
+        l: Box::new(Expr::Float {
+            c: one,
+            span: sp.clone(),
+            ty: ty.clone(),
+        }),
+        r: Box::new(denom),
+        span: sp.clone(),
+        ty: ty.clone(),
+    };
+    Some(build_pow_call(name, x.clone(), exp, ty, span))
+}
+
+/// `pow(x, y/n)`：指数保持「变量除以整数字面量」形态（用例 `d2/N`）。
+fn build_pow_div(
+    x: &Expr,
+    y: &Expr,
+    n: i128,
+    ty: &Type,
+    span: &crate::diagnostics::Span,
+) -> Option<Expr> {
+    let name = pow_name(ty)?;
+    let sp = span.clone();
+    let exp = Expr::Binop {
+        op: BinOp::Div,
+        l: Box::new(y.clone()),
+        r: Box::new(Expr::Int {
+            v: n,
+            span: sp.clone(),
+            ty: Type::Int,
+        }),
+        span: sp.clone(),
+        ty: ty.clone(),
+    };
+    Some(build_pow_call(name, x.clone(), exp, ty, span))
+}
+
+/// `pow(x, y*z)`（用例 `d2*d3`）。
+fn build_pow_mul(
+    x: &Expr,
+    y: &Expr,
+    z: &Expr,
+    ty: &Type,
+    span: &crate::diagnostics::Span,
+) -> Option<Expr> {
+    let name = pow_name(ty)?;
+    let sp = span.clone();
+    let exp = Expr::Binop {
+        op: BinOp::Mul,
+        l: Box::new(y.clone()),
+        r: Box::new(z.clone()),
+        span: sp.clone(),
+        ty: ty.clone(),
+    };
+    Some(build_pow_call(name, x.clone(), exp, ty, span))
+}
+
+/// sqrt/cbrt 调用上的组合重写（root(root)、root(pow)）。
+fn root_fold(
+    base: &str,
+    args: &[Expr],
+    ty: &Type,
+    span: &crate::diagnostics::Span,
+) -> Option<Expr> {
+    if args.len() != 1 {
+        return None;
+    }
+    let n = match base {
+        "sqrt" => 2,
+        "cbrt" => 3,
+        _ => return None,
+    };
+    let x = &args[0];
+    // root1(root2(x)) -> pow(x, 1/(n1*n2))；cbrt(cbrt) 只有非负底成立。
+    if let Some((_, inner, iarg)) = root_call_parts(x) {
+        let m = if inner == "sqrt" { 2 } else { 3 };
+        if n == 2 || m == 2 || is_fabs_call(iarg) {
+            return build_pow_root_root(n, m, iarg, ty, span);
+        }
+    }
+    // root(pow(x, y)) -> pow(x, y/n)：实数幂只对非负底成立。
+    if let Some((_, pargs)) = pow_call_parts(x) {
+        if is_fabs_call(&pargs[0]) {
+            return build_pow_div(&pargs[0], &pargs[1], n, ty, span);
+        }
+    }
+    None
+}
+
+/// pow 调用上的组合重写（pow(root)、pow(pow)）。
+fn pow_fold(args: &[Expr], ty: &Type, span: &crate::diagnostics::Span) -> Option<Expr> {
+    if args.len() != 2 {
+        return None;
+    }
+    let (base_expr, y) = (&args[0], &args[1]);
+    // pow(root(x), y) -> pow(x, y/n)；cbrt 版只有非负底成立。
+    if let Some((_, inner, iarg)) = root_call_parts(base_expr) {
+        let n = if inner == "sqrt" { 2 } else { 3 };
+        if n == 2 || is_fabs_call(iarg) {
+            return build_pow_div(iarg, y, n, ty, span);
+        }
+    }
+    // pow(pow(x, y), z) -> pow(x, y*z)：同样要求非负底。
+    if let Some((_, pargs)) = pow_call_parts(base_expr) {
+        if is_fabs_call(&pargs[0]) {
+            return build_pow_mul(&pargs[0], &pargs[1], y, ty, span);
+        }
+    }
+    None
+}
+
+/// `root(a)*root(b) -> root(a*b)`：两因子必须是同名 root 调用。
+fn root_mul_fold(
+    op: BinOp,
+    l: &Expr,
+    r: &Expr,
+    ty: &Type,
+    span: &crate::diagnostics::Span,
+) -> Option<Expr> {
+    if op != BinOp::Mul {
+        return None;
+    }
+    let (lc, lb, la) = root_call_parts(l)?;
+    let (rc, rb, ra) = root_call_parts(r)?;
+    if lb != rb || callee_name(lc)? != callee_name(rc)? {
+        return None;
+    }
+    let sp = span.clone();
+    let prod = Expr::Binop {
+        op: BinOp::Mul,
+        l: Box::new(la.clone()),
+        r: Box::new(ra.clone()),
+        span: sp.clone(),
+        ty: ty.clone(),
+    };
+    Some(Expr::Call {
+        callee: Box::new(lc.clone()),
+        args: vec![prod],
+        span: sp,
+        ty: ty.clone(),
+    })
+}
+
+/// `pow(a,b)*pow(a,c) -> pow(a,b+c)`：底数结构相同且纯读才能合并求值。
+fn pow_mul_fold(
+    op: BinOp,
+    l: &Expr,
+    r: &Expr,
+    ty: &Type,
+    span: &crate::diagnostics::Span,
+) -> Option<Expr> {
+    if op != BinOp::Mul {
+        return None;
+    }
+    let (lc, la) = pow_call_parts(l)?;
+    let (rc, ra) = pow_call_parts(r)?;
+    if callee_name(lc)? != callee_name(rc)? {
+        return None;
+    }
+    if expr_key(&la[0])? != expr_key(&ra[0])? || !can_drop(&la[0]) {
+        return None;
+    }
+    let sp = span.clone();
+    let sum = Expr::Binop {
+        op: BinOp::Add,
+        l: Box::new(la[1].clone()),
+        r: Box::new(ra[1].clone()),
+        span: sp.clone(),
+        ty: ty.clone(),
+    };
+    Some(Expr::Call {
+        callee: Box::new(lc.clone()),
+        args: vec![la[0].clone(), sum],
+        span: sp,
+        ty: ty.clone(),
+    })
+}
+
+/// 直调标识符的名字（非 Ident 返回 None）。
+fn callee_name(callee: &Expr) -> Option<&str> {
+    match callee {
+        Expr::Ident { name, .. } => Some(name.name.as_str()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -1686,11 +2037,11 @@ mod tests {
             cond(round_call("__builtin_isinf", xf.clone(), Type::Int), neg, int_lit(1), Type::Int);
         let sp = Span::point("t", 1, 1);
         assert!(matches!(
-            self_cmp(BinOp::Ne, &v, &v, &Type::Int, &sp),
+            self_cmp(BinOp::Ne, &v, &v, &Type::Int, &sp, false),
             Some(Expr::Int { v: 0, .. })
         ));
         assert!(matches!(
-            self_cmp(BinOp::EqEq, &v, &v, &Type::Int, &sp),
+            self_cmp(BinOp::EqEq, &v, &v, &Type::Int, &sp, false),
             Some(Expr::Int { v: 1, .. })
         ));
         // 浮点结果的三元比较不折。
@@ -1700,6 +2051,124 @@ mod tests {
             id("b", Type::Double),
             Type::Double,
         );
-        assert!(self_cmp(BinOp::Ne, &fv, &fv, &Type::Int, &sp).is_none());
+        assert!(self_cmp(BinOp::Ne, &fv, &fv, &Type::Int, &sp, false).is_none());
+    }
+
+    // ---- power 代数规范化 ----
+
+    fn pw_call(name: &str, x: Expr, y: Expr, ty: Type) -> Expr {
+        let sp = Span::point("t", 1, 1);
+        Expr::Call {
+            callee: Box::new(Expr::Ident {
+                name: Ident {
+                    name: name.to_string(),
+                    span: sp.clone(),
+                },
+                span: sp.clone(),
+                ty: Type::Int,
+            }),
+            args: vec![x, y],
+            span: sp,
+            ty,
+        }
+    }
+
+    fn fabs_of(x: Expr) -> Expr {
+        round_call("fabs", x, Type::Double)
+    }
+
+    #[test]
+    fn power_root_root_fold() {
+        let d1 = id("d1", Type::Double);
+        let sp = Span::point("t", 1, 1);
+        // sqrt(sqrt(x)) / sqrt(cbrt(x)) / cbrt(sqrt(x)) 都折成 pow。
+        for (out, inn) in [("sqrt", "sqrt"), ("sqrt", "cbrt"), ("cbrt", "sqrt")] {
+            let e =
+                root_fold(out, &[round_call(inn, d1.clone(), Type::Double)], &Type::Double, &sp)
+                    .unwrap();
+            assert!(matches!(&e, Expr::Call { callee, args, .. }
+                if matches!(&**callee, Expr::Ident { name, .. } if name.name == "pow")
+                    && args.len() == 2));
+        }
+        // cbrt(cbrt(x)) 对负底不成立，只有 fabs 底才折。
+        let cc = round_call("cbrt", d1.clone(), Type::Double);
+        assert!(root_fold(
+            "cbrt",
+            &[round_call("cbrt", cc.clone(), Type::Double)],
+            &Type::Double,
+            &sp
+        )
+        .is_none());
+        let ccf = round_call("cbrt", fabs_of(d1.clone()), Type::Double);
+        assert!(root_fold("cbrt", &[ccf], &Type::Double, &sp).is_some());
+    }
+
+    #[test]
+    fn power_pow_fold() {
+        let d1 = id("d1", Type::Double);
+        let d2 = id("d2", Type::Double);
+        let d3 = id("d3", Type::Double);
+        let sp = Span::point("t", 1, 1);
+        // pow(root(x), y) -> pow(x, y/n)；cbrt 非 fabs 底拒绝。
+        let e = pow_fold(
+            &[round_call("sqrt", d1.clone(), Type::Double), d2.clone()],
+            &Type::Double,
+            &sp,
+        )
+        .unwrap();
+        assert!(matches!(&e, Expr::Call { args, .. }
+            if matches!(&args[1], Expr::Binop { op: BinOp::Div, .. })));
+        assert!(pow_fold(
+            &[round_call("cbrt", d1.clone(), Type::Double), d2.clone()],
+            &Type::Double,
+            &sp
+        )
+        .is_none());
+        assert!(pow_fold(
+            &[
+                round_call("cbrt", fabs_of(d1.clone()), Type::Double),
+                d2.clone()
+            ],
+            &Type::Double,
+            &sp
+        )
+        .is_some());
+        // pow(pow(fabs(x), y), z) -> pow(fabs(x), y*z)；非 fabs 底拒绝。
+        let inner = pw_call("pow", fabs_of(d1.clone()), d2.clone(), Type::Double);
+        assert!(pow_fold(&[inner, d3.clone()], &Type::Double, &sp).is_some());
+        let inner2 = pw_call("pow", d1.clone(), d2.clone(), Type::Double);
+        assert!(pow_fold(&[inner2, d3.clone()], &Type::Double, &sp).is_none());
+    }
+
+    #[test]
+    fn power_mul_fold() {
+        let d1 = id("d1", Type::Double);
+        let d2 = id("d2", Type::Double);
+        let d3 = id("d3", Type::Double);
+        let sp = Span::point("t", 1, 1);
+        // root(a)*root(b) -> root(a*b)：不同 root 族不合并。
+        let ls = round_call("sqrt", d1.clone(), Type::Double);
+        let rs = round_call("sqrt", d2.clone(), Type::Double);
+        assert!(root_mul_fold(BinOp::Mul, &ls, &rs, &Type::Double, &sp).is_some());
+        let rc = round_call("cbrt", d2.clone(), Type::Double);
+        assert!(root_mul_fold(BinOp::Mul, &ls, &rc, &Type::Double, &sp).is_none());
+        // pow(a,b)*pow(a,c) -> pow(a,b+c)：底数不同不合并。
+        let p1 = pw_call("pow", d1.clone(), d2.clone(), Type::Double);
+        let p2 = pw_call("pow", d1.clone(), d3.clone(), Type::Double);
+        let p3 = pw_call("pow", id("e1", Type::Double), d3.clone(), Type::Double);
+        assert!(pow_mul_fold(BinOp::Mul, &p1, &p2, &Type::Double, &sp).is_some());
+        assert!(pow_mul_fold(BinOp::Mul, &p1, &p3, &Type::Double, &sp).is_none());
+    }
+
+    #[test]
+    fn float_self_cmp_needs_fast_math() {
+        // 浮点 `A != A` 只有 -ffast-math（无 NaN 假设）下才能折。
+        let v = pw_call("pow", id("d1", Type::Double), id("d2", Type::Double), Type::Double);
+        let sp = Span::point("t", 1, 1);
+        assert!(matches!(
+            self_cmp(BinOp::Ne, &v, &v, &Type::Int, &sp, true),
+            Some(Expr::Int { v: 0, .. })
+        ));
+        assert!(self_cmp(BinOp::Ne, &v, &v, &Type::Int, &sp, false).is_none());
     }
 }

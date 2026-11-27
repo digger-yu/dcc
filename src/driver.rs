@@ -711,7 +711,7 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
     // -ffreestanding 不做: 该环境没有 libm, 数学名多半是本地实现 (有定义时
     // 本就在保护集里, 但保守起见整趟跳过)。
     if !cfg.freestanding {
-        crate::implicit_builtins::rewrite(&mut prog);
+        crate::implicit_builtins::rewrite(&mut prog, cfg.fast_math);
     }
 
     // Offloading: 收集 OpenMP target/simd + CUDA/HIP 限定符函数为
