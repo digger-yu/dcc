@@ -1789,6 +1789,32 @@ impl Codegen {
         chosen.values().copied().collect()
     }
 
+    /// 把变量别名登记到目标的 GlobalVar 名下：别名的偏移/段/尺寸就是目标的。
+    ///
+    /// `globals_raw` 是全局对象地址与尺寸的唯一真源，别名缺席时函数体里的
+    /// 访问会退化成隐式局部（栈槽），读到栈垃圾。别名链（A→B→a）迭代到
+    /// 不动点；目标不在本 TU（外部符号）的别名仍按外部引用登记。
+    fn resolve_var_aliases(&mut self, aliases: Vec<(String, String, Type)>) {
+        let mut pending = aliases;
+        while !pending.is_empty() {
+            let mut progress = false;
+            pending.retain(|(alias, target, _)| {
+                let Some(g) = self.globals_raw.get(target).cloned() else {
+                    return true;
+                };
+                self.globals_raw.insert(alias.clone(), g);
+                progress = true;
+                false
+            });
+            if !progress {
+                break;
+            }
+        }
+        for (alias, _, ty) in pending {
+            self.register_extern_object(&alias, &ty);
+        }
+    }
+
     /// ET_EXEC 模式: 生成可直接执行的 ELF
     fn compile_exec(&mut self, prog: &Program) {
         // IFUNC / CPUID 合成只在 ET_REL 路径实现（resolver 需要重定位与动态链接器
@@ -1815,9 +1841,18 @@ impl Codegen {
         }
         // 收集全局变量 → rodata / .tdata(TLS)
         let effective = Self::effective_global_defs(prog);
+        // 变量别名（`__attribute__((alias("target")))`）不分配存储：待目标登记
+        // 完成后把它的 GlobalVar 克隆到别名名下（循环后的不动点解析）。
+        let mut alias_vars: Vec<(String, String, Type)> = Vec::new();
         for (decl_idx, decl) in prog.decls.iter().enumerate() {
             if let Decl::Var(v) = decl {
                 if v.is_extern {
+                    continue;
+                }
+                // 别名只是同一存储的另一个名字。照分配路径走会给它一块自己的
+                // 零区，代码里对别名的访问读到的是零而不是目标（tree-ssa/ssa-fre-42）。
+                if let Some(target) = &v.alias_name {
+                    alias_vars.push((v.name.name.clone(), target.clone(), v.ty.clone()));
                     continue;
                 }
                 // 同一对象的另一次声明：存储已由选中的那次（带初值的那次）分配。
@@ -1949,6 +1984,7 @@ impl Codegen {
                 }
             }
         }
+        self.resolve_var_aliases(alias_vars);
         let _rodata_size = self.rodata.len();
         let _main = prog
             .decls
@@ -2189,6 +2225,9 @@ impl Codegen {
         // 生成代码, 收集数据
         // 收集全局变量 → .data / .bss (或自定义 section)
         let effective = Self::effective_global_defs(prog);
+        // 变量别名不分配存储，循环后按目标已登记的 GlobalVar 克隆（见
+        // `resolve_var_aliases`）。
+        let mut alias_vars: Vec<(String, String, Type)> = Vec::new();
         for (decl_idx, decl) in prog.decls.iter().enumerate() {
             if let Decl::Var(v) = decl {
                 // __attribute__((alias("target"))) 只是**符号别名**，不分配存储
@@ -2201,9 +2240,11 @@ impl Codegen {
                 // 但 `extern int alias_var __attribute__((alias("real_var")))`
                 // 这类外部别名声明仍需登记成外部引用：函数体里对 alias_var 的
                 // 访问要按全局符号走，否则会退化成隐式局部（读到栈上旧值）。
-                if v.alias_name.is_some() {
+                if let Some(target) = &v.alias_name {
                     if v.is_extern && v.init.is_none() {
                         self.register_extern_object(&v.name.name, &v.ty);
+                    } else {
+                        alias_vars.push((v.name.name.clone(), target.clone(), v.ty.clone()));
                     }
                     continue;
                 }
@@ -2965,6 +3006,7 @@ impl Codegen {
                 );
             }
         }
+        self.resolve_var_aliases(alias_vars);
 
         // 文件级 asm 先发射到 .text
         for decl in &prog.decls {

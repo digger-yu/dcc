@@ -132,8 +132,10 @@ impl Codegen {
                 if self.global_homes.contains_key(v.name.name.as_str()) {
                     continue;
                 }
-                // __attribute__((alias)): 变量别名由 alias 路径处理
+                // __attribute__((alias)): 变量别名由归属的 alias 路径发符号；
+                // 记到 emitted 里，免得下面遍历 globals_raw 时再发一份同名 LOCAL。
                 if v.alias_name.is_some() {
+                    emitted_var_syms.insert(v.name.name.clone());
                     continue;
                 }
                 // Skip variables with empty names

@@ -2423,6 +2423,11 @@ fn cross_variable_dce(module: &mut Module) {
                 }
             },
             Decl::Var(v) => {
+                // 变量别名的「引用」在符号层（`.set 别名, 目标`），表达式遍历看不见：
+                // 目标必须当根，否则别名指向一块被删掉的存储（tree-ssa/ssa-fre-42）。
+                if let Some(target) = &v.alias_name {
+                    referenced.insert(target.clone());
+                }
                 if let Some(init) = &v.init {
                     walk_expr_ref(init, &mut |e| collect(e, &mut referenced));
                 }

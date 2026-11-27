@@ -1964,6 +1964,21 @@ fn neg_widen_wrap() {
     let _ = fs::remove_file(&exe);
 }
 
+/// 变量符号别名（`alias("target")`）：别名不分配存储，读写都落在目标上。
+/// -O0 走 ET_EXEC 的全局表，-O2 额外经过 `cross_variable_dce`——后者曾经
+/// 把只被别名引用的目标当成“没人用”删掉（tree-ssa/ssa-fre-42）。
+#[test]
+fn var_alias_resolves_to_target() {
+    let src = include_str!("../fixtures/c/var_alias.c");
+    for opt in ["-O0", "-O2"] {
+        let (out, exe) = run_compile_and_run_flags("var-alias", src, &[opt]);
+        assert!(out.status.success(), "compile {opt}: {}", String::from_utf8_lossy(&out.stderr));
+        let rc = run_exe(&exe);
+        assert_eq!(rc, 0, "{opt}: 别名读到了自己的存储或目标被 DCE 删掉");
+        let _ = fs::remove_file(&exe);
+    }
+}
+
 /// 直线内存转发（store → load）：pr2480 的跨成员存储、ssa-fre-61 的等值
 /// 别名存储、20040721-1 的双分支同值都在编译期折掉（link_error 无定义）；
 /// 位域/联合体打包成员与带调用的表达式是反向守门，代错即链接失败或
