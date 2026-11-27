@@ -233,7 +233,6 @@ tree-ssa/builtin-sprintf.c
 # 编码 —— 报 E0311 是正确行为（不是误编译）。`--asm-fallback=gas` 也救不了：
 # 真让 GAS 汇编同样会报 "no such instruction"。
 # harness 判据已对齐 GCC（-c 报 E0311 时用 -S 复核），以下用例逐个恢复。
-tree-ssa/ssa-copyprop-2.c
 tree-ssa/vrp51.c
 
 # tree-ssa/pr43491.c：`register long data_0 asm("rbp")` 把变量固定到 %rbp，
