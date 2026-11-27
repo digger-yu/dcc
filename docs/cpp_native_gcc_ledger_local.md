@@ -5326,3 +5326,106 @@ error[E0500]: C++ native backend: native backend unsupported: unknown class type
   拷贝语义，而那正是上面那族独立缺陷，夹具不借它。
 * `vec_perm_indices` 的 `using parent::new_vector;`（`int-vector-builder.h:39`）暴露
   sema 的 using 声明不解成员别名作基类名，独立缺陷，未修。
+
+### 第 18 轮（续 38）：依赖限定名作 callee 被当成类型构造
+
+**症状**（`c-family/c-common.cc` 的首错，逐字）：
+
+```
+error[E0500]: C++ native backend: native backend unsupported: unknown class type: nelts_of (使用点: __dcc_template_poly_int_n1_ulong)
+```
+
+**真源**（GCC 15.3 原形）：
+
+* `gcc/vector-builder.h:347`（`build` / `new_vector` 一族）：
+
+  ```cpp
+  poly_uint64 nelts = Derived::nelts_of (vec1);
+  ```
+
+  `Derived` 是类模板 `vector_builder<T, Shape, Derived>`（`:111`）的**模板形参**；
+  `nelts_of` 本类**没有声明**（`:98` 只是文档注释里的约定），由 CRTP 派生类以
+  静态成员函数提供（`tree-vector-builder.h:53` / `rtx-vector-builder.h:54`）。
+* 同族 `:271` / `:300` 的 `gcc_assert (known_eq (…, Derived::nelts_of (vec)))`：
+  实参位上的同一写法；`:270` 的 `Derived::shape_nelts (shape)` 不复发，因为
+  `shape_nelts` **确实**在 `:90` 以静态成员声明过 —— 这一对照把根因钉在「末段
+  是不是属主类的成员」这一问上，而不是「限定书写」本身。
+
+**根因**（`native.rs` 的 `callee_written_type`）：`Ident | QualifiedAccess` 合用的
+那一臂对任何限定 callee 一律交回 `Class(末段)`，唯一的否定判据 [`callee_names_a_fn`]
+只读全局表（续 37 起的类作用域链也只看**当前**走查类）。`Derived::nelts_of` 在两次
+走查里都漏网：
+
+* 定义点（源模板体）头段还是形参 `Derived`，[temp.dep.type]/2 说它是依赖名；
+* 代入后的实例体里 callee 已写成 `D2::nelts_of`（具体派生类），此时末段是该类的
+  静态成员函数，但判据不查**属主类**的成员表。
+
+于是 `ctor_request_of` 的 `Call` 臂按 [expr.type.conv]/1 把这枚调用读成类型书写：
+外层那一问（`poly_uint64` 初始化）带上 `Some(Class("nelts_of"))` 作实参类型，
+`register_ctor_request` 向 `poly_int<1,unsigned long>` 发一条构造需求，catch-all
+构造模板 `poly_int (const Cs &...)`（`gcc/poly-int.h:386`）被代出
+`const nelts_of&` 形参并注入实例类体；sema 在实例类作用域里解析该形参类型名时
+硬错（现场 `DCC_TPL_DEBUG`）:
+
+```
+[tpl] ctorapply host=__dcc_template_poly_int_n1_ulong args=[Class("nelts_of")]
+[tpl] ctorinst __dcc_template_poly_int_n1_ulong::ctor args=[VariadicPack([Class("nelts_of")])]
+[tpl] ctorbind host=__dcc_template_poly_int_n1_ulong where=out
+```
+
+**修法**（`native.rs`，一处判据 + 一处形状件）：
+
+* 新增 [`Self::qualified_names_value_member`]（限定 callee 的**唯一**新判据，两问合一）：
+  1. **依赖支**：首段是本走查语境的模板形参（[`Self::ctx_dep_params`]，与
+     [`Self::type_is_dependent`] 的形参那一条同源）⇒ 整个限定名是依赖名
+     （[temp.dep.type]/2 / [temp.dep.expr]/5），定义点不判类型，留待实例化；
+  2. **成员支**：属主段是已登记的具体类时，沿 [`Self::class_and_bases`]（实例感知的
+     基类链）问 `class_mfns` / `class_fields` —— 命中即成员调用
+     （[basic.lookup.qual]/1）。类里声明的嵌套**类名**不在这两张表里，仍按类型那一支
+     放行（`struct S { struct T {}; T (x); }` 不误伤）。
+* `callee_written_type` 把 `Ident | QualifiedAccess` 拆成两臂（形状不同：前者的限定
+  书写是平粘的 `head::tail`，后者是 `path` + 末段），显式实参表那一臂（`TemplateIdent`）
+  同样先问这条判据，四处口径一致。非类属主（命名空间名、未登记模板名）提前收口，
+  不为每枚 `ns::T (x)` 走基类链。
+* 形状件 `d466_…` 的计数随之从 2 改为 3（三支各问一次），并新增断言：这条判据必须被
+  三支都读到。
+
+**验证**（同一枚 `target/release/dcc`，g++ 15.3 `-std=gnu++14` 对照）：
+
+* 新夹具 `tests/fixtures/cpp/cc1_dependent_qualified_call.cpp` 按真源摆出同形
+  （`poly_int` + catch-all 构造模板 + 不声明 `nelts_of` 的 CRTP `builder` + 派生类的
+  静态 `nelts_of`，初始化式 `poly_uint64 nelts = Derived::nelts_of (vec);`），
+  两编译器都打印 `42`、rc 0。
+* 修前判据（同一形状的最小探针，只回退 `native.rs` 的这两处）：逐字报
+  `unknown class type: nelts_of (使用点: __dcc_template_P_long)`，与 c-common 首错同一句；
+  只上「依赖支」而缺「成员支」时同一探针仍报同一句（代入后的头段已是具体类），
+  两条齐备后 rc=0 —— 与续 37 一样，夹具钉住的是**整族**判据而不只是定义点那一支。
+
+**TU 复测**（串行、同一枚二进制）：`c-family/c-common.cc` **rc=1**（脚本计时
+**2021 s**，约 34 分钟），越过本族首错，下一枚**独立**错误逐字：
+
+```
+error[E0500]: C++ native backend: native backend unsupported: cannot use member function 'vector_builder::new_vector' without an object: the qualified-id names a non-static member of the template instantiation
+```
+
+真源是 `gcc/tree-vector-builder.h:82`（同族 `rtx-vector-builder.h:86`）的
+`parent::new_vector (…)`：成员函数体内用**限定名**调用基类的**非静态**成员函数是
+[class.mfct.non-static]/2 允许的 `this->Base::f (…)` 简写，而 sema 的 D270 判据
+（「限定名指着非静态成员」= 无对象使用）把它硬拒。属独立缺陷（与续 37 残留的
+`using parent::new_vector` 族相邻），本轮未修；cc1 前端仍是 31/35。
+
+**门禁**（`LC_ALL=C`）：lib **3912 passed**（2 ignored，0 failed）/ integration
+**1807 passed**（6 ignored，0 failed，+1 为新夹具）/ fixtures 全绿
+（`scanned=151`、`fixtures=1298`，+1）。形状件 `d466_…` 的计数按新形状改为 3。
+
+**残留**：
+
+* `parent::new_vector (…)` 一族（`tree-vector-builder.h:82` /
+  `rtx-vector-builder.h:86`）：sema 把「成员函数体内以基类限定名调用非静态成员」
+  当成 D270 的无对象使用。下一修点在 sema 的限定成员调用支：当前函数属于该基类的
+  派生类时，`Base::f (…)` 要按 `this->Base::f (…)` 解析（[class.mfct.non-static]/2），
+  而不是报错。
+* `using parent::new_vector;`（`int-vector-builder.h:39`）仍暴露 sema 的 using 声明
+  不解成员别名作基类名（续 37 已登记），独立缺陷，未修。
+* 本轮的依赖/成员判据只覆盖 `class_mfns` / `class_fields`：末段是**成员函数模板**
+  （`D::f<int>`）或**嵌套类名**时仍按原口径处理，未在本轮扩面。

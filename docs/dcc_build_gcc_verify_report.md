@@ -2645,3 +2645,43 @@ family, stopping at the next independent error `unknown class type: nelts_of
 lib 3912 passed / 2 ignored / 0 failed, integration 1806 passed / 6 ignored /
 0 failed, fixtures green (`scanned=151`, `fixtures=1297`). The cc1 front end
 remains at 31 of 35 green.
+
+Follow-up 9 (2026-11-26): the dependent qualified call `Derived::nelts_of (vec)`
+is now closed. The demand that broke `c-family/c-common.cc` comes from
+`gcc/vector-builder.h:347` (`poly_uint64 nelts = Derived::nelts_of (vec1);`),
+not from the `gcc_assert` at `:271` as first recorded: `Derived` is a class
+template parameter of `vector_builder<T, Shape, Derived>` (`:111`), `nelts_of`
+is never declared by that class (`:98` is a doc comment only) and the CRTP
+derived builders supply it as a static member function
+(`tree-vector-builder.h:53`, `rtx-vector-builder.h:54`). `:270`'s
+`Derived::shape_nelts (shape)` does not reproduce because `shape_nelts` *is*
+declared in the class at `:90`. Per [temp.dep.type]/[temp.dep.expr] the
+qualified name is dependent and must not be taken as a type at the definition
+point, and once the instance body is substituted the head becomes a concrete
+class whose member tables are the right source. `callee_written_type` sent
+every qualified callee to `Class(tail)`; the constructor-demand path then
+initialized `poly_uint64` from an explicit `Class("nelts_of")` argument, the
+catch-all constructor template `poly_int (const Cs &...)`
+(`gcc/poly-int.h:386`) was materialized with `const nelts_of&` and injected
+into the instance body, and sema failed to resolve that parameter type in the
+instance scope. A new single predicate (`qualified_names_value_member`, used
+by all three callee arms) answers both halves: the head being a template
+parameter in the current walk context means the whole name is dependent, and a
+concrete head is asked through the existing member tables (`class_mfns`,
+`class_fields`) along `class_and_bases` -- a hit means a member call, while
+nested class names (absent from both tables) stay on the type branch.
+Non-class hosts exit early so namespace-qualified casts pay nothing. New
+cross-checked fixture `cc1_dependent_qualified_call.cpp` reproduces the GCC
+shape and prints `42` on both compilers; the minimal probe fails before the
+change with the exact `unknown class type: nelts_of (使用点:
+…poly_int…)` error, still fails with only the dependent-head half, and passes
+once both halves are in. `c-family/c-common.cc` was rerun serially (2021 s,
+rc 1), past this family, stopping at the next independent error `cannot use
+member function 'vector_builder::new_vector' without an object: the
+qualified-id names a non-static member of the template instantiation`
+(`parent::new_vector (…)` at `gcc/tree-vector-builder.h:82`, a legal
+[class.mfct.non-static]/2 `this->Base::f (…)` call that sema's D270 check
+rejects; separate defect, not fixed). Gates (`LC_ALL=C`): lib 3912 passed /
+2 ignored / 0 failed, integration 1807 passed / 6 ignored / 0 failed,
+fixtures green (`scanned=151`, `fixtures=1298`). The cc1 front end remains at
+31 of 35 green.
