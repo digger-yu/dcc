@@ -4488,9 +4488,16 @@ impl<'a> TplResolver<'a> {
         // 之前, 布局 `alignas (T)` 时报 `unknown class type: parameter::type_enum`
         // (genrecog)。判据复用 [`mentions_dep_param`] (整名 / 限定名首段命中形参名,
         // 与折叠侧同一口径), 不另立一套。
+        //
+        // D440: 形参集只许用**本走查语境**的 (`ctx_dep_params`), 不许用 TU 全体的
+        // `formal_param_names` —— 后者会把「与某模板形参同名、但真实存在的全局类」
+        // 一并当成依赖名丢掉。实测 `template <typename storage> class gw : public
+        // storage` 之后的 `typedef gw<storage> wide;` 用的是**全局类** `storage`,
+        // 被全表匹配后 `gw<storage>` 永不实例化, 使用点报
+        // `invalid use of incomplete type '__dcc_template_gw_storage'`。
         if args
             .iter()
-            .any(|a| mentions_dep_param(&self.reg.formal_param_names, a))
+            .any(|a| mentions_dep_param(&self.ctx_dep_params, a))
         {
             if std::env::var("DCC_TPL_DEBUG").is_ok() {
                 eprintln!("[tpl] skip-dependent-inst class {} args={:?}", name, args);

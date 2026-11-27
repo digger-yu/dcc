@@ -11275,7 +11275,40 @@ impl<'a> CppParser<'a> {
                 }))
             ) {
                 // 只发前向声明本身: 它已连同自己的 `;` 收尾, 后面绝无声明符。
-                return Ok(vec![self.parse_aggr_decl_impl(false, true, None)?.0]);
+                //
+                // 编码里**保留 tag 关键字**: `Typedef{target: Class("class Tag"),
+                // name: Tag}` 与普通自指别名 (`typedef X X;`, 以及实例体里被折平的
+                // `typedef typename traits<T>::kind kind;` —— 目标同样只剩裸名)
+                // 逐字同形, sema 无法从 `Class(Tag)` 反推这是不是一条前向声明。
+                // 关键字只在这一处写进 target; sema 只用它做「这是 elaborated
+                // 前向声明」的判据 (elaborated_tag_name 会剥掉), 类名身份仍是 `Tag`。
+                let tag_kw = if at_class_kw {
+                    "class"
+                } else if matches!(
+                    &self.peek,
+                    Some(CppTok::C(Tok {
+                        kind: TokKind::KwUnion,
+                        ..
+                    }))
+                ) {
+                    "union"
+                } else {
+                    "struct"
+                };
+                let decl = self.parse_aggr_decl_impl(false, true, None)?.0;
+                let decl = match decl {
+                    CppDecl::Typedef {
+                        target: MangleType::Class(n),
+                        name,
+                        body_cv,
+                    } => CppDecl::Typedef {
+                        target: MangleType::Class(format!("{tag_kw} {n}")),
+                        name,
+                        body_cv,
+                    },
+                    other => other,
+                };
+                return Ok(vec![decl]);
             }
             // 非 defines: `struct/union Tag ...` 是 **elaborated-type-specifier**
             // 类型的成员声明。不能像以前那样直接 `self.bump()` 吃掉关键字 ——

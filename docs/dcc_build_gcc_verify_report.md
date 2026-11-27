@@ -2879,3 +2879,49 @@ embed *'`, a separate defect not fixed here. Gates (`LC_ALL=C`): lib 3912
 passed / 2 ignored / 0 failed, integration 1814 passed / 6 ignored / 0 failed,
 fixtures green (`scanned=151`, `fixtures=1305`). The cc1 front end remains at
 32 of 35 green.
+
+Follow-up 45 (2026-11-27): three `cpp_abi_*` fixtures that had been regressed by
+the generator work were restored. `make test` had been red since 2026-11-23
+even though the narrower cc1 gates were green, because the ABI target is not
+part of the cc1 station's gate list. Bisecting each fixture against the
+2026-11-10 baseline found three independent first-bad commits.
+
+`d195_lazy_instantiation_via_alias` broke at `4fb6fdea` (generator TU). That
+commit added a filter dropping instantiation requests whose arguments still
+name a template formal parameter, but it asked the TU-global
+`formal_param_names` set. A real class named `storage` therefore collided with
+`template <typename storage> class gw`, and `typedef gw<storage> wide;` was
+never instantiated, so `wide v;` reported
+`invalid use of incomplete type '__dcc_template_gw_storage'`. The filter now
+uses `ctx_dep_params`, the walk's own parameter set (the D440 rule already used
+for dependency tests).
+
+`d591_dependent_alias_to_nested_enum` broke at `b81fac0c` (incomplete nested
+classes). The new class-body forward-declaration rule matched any self-named
+`Typedef{Class(Tag), Tag}`. An instantiated dependent alias
+`typedef typename traits_e<T>::kind kind;` is flattened to exactly that shape
+(`Class("kind")`), so `kind` was registered as an incomplete nested class and
+the field `kind f;` reported `invalid use of incomplete type 'kind'`. The
+parser now keeps the tag keyword in the target of a class-body forward
+declaration (`Class("class Tag")` / `Class("struct Tag")`), and sema only treats
+a self-named typedef as a forward declaration when
+`elaborated_tag_name(target) == Some(name)`. Namespace-scope forward
+declarations keep their old encoding and top-level registration path.
+
+`d600_member_typedef_to_member_type_in_its_own_class_body` broke at `5706665`
+(genrecog TU). Two scope-blind fallbacks bound the wrong same-named nested
+type: with `struct C { enum E; typedef E t; };` and
+`struct H8 { enum E; typedef E t; t v; };`, the early member-typedef
+pre-registration (which runs before nested enums are hoisted) resolved `E` to
+`C::E` and reported `cannot convert 'E' to 'E' in assignment`; the analogous
+`N` shape bound an alias to `A::N` and reported `conversion from 'N' to
+non-scalar type 'N'`. The early pre-registration pass now defers aliases whose
+bare target names a member type of the same class that is not yet in the class
+scope, letting the regular pass after enum hoisting bind them; and
+`resolve_class_symbol` prefers the candidate whose qualified name is
+`<current class>::name` before the general short-name fallback.
+
+Gates (`LC_ALL=C`, full `make test`, exit 0): lib 3912 passed / 2 ignored /
+0 failed; integration 1814 passed / 6 ignored / 0 failed; ABI 9 passed /
+0 failed; fixtures green (`scanned=151`, `fixtures=1305`); fixture-gate
+selftest 5/5.
