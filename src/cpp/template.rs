@@ -8270,10 +8270,27 @@ impl TemplateRegistry {
                     self.type_name_prefixes.get(n).map(|v| v.len()),
                     Some(1)
                 );
+                // D(cross-ns-alias): 裸名的「唯一类链」与别名目标一致时, 前缀表
+                // 里的**歧义**只是「同名的别名与类分处两个作用域」, 不是两个类型 ——
+                // 把这类裸名也折到唯一类链上, 使它与已经写成限定形的使用点同一身份。
+                // 实测 `typedef omp_addr_tokenizer::omp_addr_token omp_addr_token;`
+                // 之后: 头文件里 `vec<omp_addr_token *>` (裸名) 得到
+                // `vec<omp_addr_token*>` 实例, 而 `using namespace omp_addr_tokenizer;`
+                // 的使用点写成限定形得到 `vec<omp_addr_tokenizer::omp_addr_token*>`
+                // 实例; 两枚实例在 `va_heap::release (vec<…>*&)` 处引用绑定失败
+                // (`cannot bind non-const lvalue reference …`, c/c-typeck.cc)。
+                // 只放行「别名目标就是那条唯一类链」的形; 目标不是类 (同名的
+                // `typedef int X;`) 或链与目标不同 (真是两个类) 一律不折。
+                let alias_names_the_unique_class = self.type_aliases.get(n).is_some_and(|t| {
+                    matches!(t, MangleType::Class(c)
+                        if c.contains("::")
+                            && self.unique_class_chain(n).as_deref() == Some(c.as_str()))
+                });
                 let may_fold = if n.contains("::") {
                     self.type_aliases.contains_key(n)
                 } else {
-                    bare_prefix_unique && self.type_aliases.contains_key(n)
+                    (bare_prefix_unique && self.type_aliases.contains_key(n))
+                        || alias_names_the_unique_class
                 };
                 if may_fold && !self.formal_param_names.contains(n) {
                     let target = self.type_aliases[n].clone();
