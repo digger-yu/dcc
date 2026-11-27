@@ -6527,6 +6527,21 @@ int main(void)
     }
 }
 
+/// 普通 libm 名的常量折叠与 pow 恒等化简（implicit_builtins pass）：
+/// 夹具不链 libm，sqrt/exp/log/sin/cos/tan/atan 的常量实参和
+/// pow(x,±0)/pow(1,y) 必须全部折成字面量，否则运行期调用让链接失败
+/// （gcc.dg/torture/builtin-math-1.c 的 dg-do link 判据）。
+#[test]
+#[cfg(unix)]
+fn implicit_math_builtins() {
+    let src = include_str!("../fixtures/c/implicit_math_builtins.c");
+    let (out, exe) = run_compile_and_run("implicit-math-builtins", src);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "普通 libm 名未折叠或有 link_error 残留");
+    let _ = fs::remove_file(&exe);
+}
+
 /// __builtin_sin 的常量折叠与 MPFR 正确舍入位级一致（hi_float DD 内核）：
 /// 三个 hex float 输入的证据值来自 gcc.dg/torture/builtin-sin-mpfr-1.c，
 /// libm crate 的 sin 在其中两个上差 1 ulp。夹具不链 libm：漏折即链接失败。

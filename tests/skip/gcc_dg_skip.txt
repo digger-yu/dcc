@@ -340,6 +340,21 @@ torture/builtin-math-7.c
 # 保守 (整数除零 #DE), 连浮点除法也拦, 使折好的条件又回到运行期发
 # logb 调用。夹具不链 libm; 见集成测试 `logb_significand_const_fold`。
 
+# torture/builtin-math-1.c — 已恢复。三个缺口叠加: (a) 浮点比较器把
+# 两侧截断成 i128 再比: `exp(1.0) <= 2.71` 里 2.718… 与 2.71 都截成 2
+# 被判相等, 范围判据整条折真; (b) 一侧是 long double 时比较器直接拒绝
+# 折叠 (2.71L 的 80 位尾数低 11 位非零, 不可无损降 f64),
+# `expl(1.0L) <= 2.71L` 留到运行期发调用; (c) 普通 libm 名
+# (`sqrt(0.0)`/`pow(d, 0.0)`) 没有常量折叠与 pow 恒等化简的入口。
+# 修复: cmp_binop_values 改按 f64 域精确比较, 新增 80 位全序
+# float80::cmp 供 long double 对使用; fold_float 按表达式目标类型舍入
+# (float 结果回 F32, 否则 `-100/96.0f` 会带走 double 精度); 新增
+# implicit_builtins pass 把普通 libm 名改写为 __builtin_* 并化简
+# pow(x,±0)=1 / pow(1,y)=1 (改写带 errno/ABI 守卫: sqrt 的内联
+# sqrtsd 不置 errno, `__builtin_pow` 分支不做 int→double 转换, 均只在
+# 实参是浮点字面量或宽度与后缀一致时改写)。夹具与集成测试
+# `implicit_math_builtins`。
+
 # torture/pr98219-1.c / pr98219-2.c：测 x86 `__attribute__((interrupt))` 的
 # 中断帧布局（main 里手工 push SS/RSP/RFLAGS/RIP 后 jmp 进 handler）。
 # dcc 既不支持 interrupt 属性（按普通 SysV ABI 传参，frame 取不到），也不
@@ -373,7 +388,6 @@ torture/builtin-integral-1.c
 torture/builtin-frexp-1.c
 torture/builtin-isinf_sign-1.c
 torture/builtin-ldexp-1.c
-torture/builtin-math-1.c
 torture/builtin-math-3.c
 torture/builtin-math-4.c
 torture/builtin-math-6.c

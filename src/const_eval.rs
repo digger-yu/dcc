@@ -2168,9 +2168,9 @@ fn arith_binop_values(
 ) -> Result<ConstValue, ConstEvalError> {
     let is_signed = !is_unsigned_int_ty(binop_ty);
     match op {
-        BinOp::Add => add_values(lv, rv, fenv_access),
-        BinOp::Sub => sub_values(lv, rv, fenv_access),
-        BinOp::Mul => mul_values(lv, rv, fenv_access),
+        BinOp::Add => add_values(lv, rv, binop_ty, fenv_access),
+        BinOp::Sub => sub_values(lv, rv, binop_ty, fenv_access),
+        BinOp::Mul => mul_values(lv, rv, binop_ty, fenv_access),
         BinOp::Div | BinOp::Mod => {
             if let (ConstValue::Int(a), ConstValue::Int(b)) = (&lv, &rv) {
                 let (a, b) = (*a, *b);
@@ -2192,7 +2192,7 @@ fn arith_binop_values(
                 };
                 val.map(ConstValue::Int).ok_or(ConstEvalError::Overflow)
             } else if op == BinOp::Div {
-                div_values(lv, rv, fenv_access)
+                div_values(lv, rv, binop_ty, fenv_access)
             } else {
                 mod_values(lv, rv, fenv_access)
             }
@@ -2245,14 +2245,7 @@ fn arith_binop_values(
             if let Some(v) = addr_vs_null_cmp(op, &lv, &rv) {
                 return Ok(ConstValue::Int(v));
             }
-            cmp_binop_values(l, r, lv, rv, |a, b| match op {
-                BinOp::Lt => (a < b) as i128,
-                BinOp::Gt => (a > b) as i128,
-                BinOp::Le => (a <= b) as i128,
-                BinOp::Ge => (a >= b) as i128,
-                BinOp::EqEq => (a == b) as i128,
-                _ => (a != b) as i128,
-            })
+            cmp_binop_values(l, r, lv, rv, op)
         },
         _ => Err(ConstEvalError::NotConstant),
     }
@@ -2292,12 +2285,12 @@ fn addr_vs_null_cmp(op: BinOp, lv: &ConstValue, rv: &ConstValue) -> Option<i128>
 /// 重建、codegen 共用同一真源, 其中已含整数提升 (6.3.1.1p2): `UChar`/`UShort` 提升
 /// 为 `int` 后自然留在有符号侧, 不需要另列例外。比较结果本身是 `int`, 与公共类型
 /// 无关, 故不能像算术臂那样直接取 `binop_ty`。非整数对回退到 f64 比较。
-fn cmp_binop_values<F: Fn(i128, i128) -> i128>(
+fn cmp_binop_values(
     l: &Expr,
     r: &Expr,
     lv: ConstValue,
     rv: ConstValue,
-    f: F,
+    op: BinOp,
 ) -> Result<ConstValue, ConstEvalError> {
     if let (&ConstValue::Int(a), &ConstValue::Int(b)) = (&lv, &rv) {
         let common = l.ty().usual_arith_type(&r.ty());
@@ -2308,13 +2301,90 @@ fn cmp_binop_values<F: Fn(i128, i128) -> i128>(
         let b = normalize_int_value(normalize_int_value(b, &r.ty()), &common);
         let unsigned_cmp = is_unsigned_int_ty(&common);
         let res = if unsigned_cmp {
-            f(unsigned_order(a), unsigned_order(b))
+            cmp_i128(op, unsigned_order(a), unsigned_order(b))
         } else {
-            f(a, b)
+            cmp_i128(op, a, b)
         };
         return Ok(ConstValue::Int(res));
     }
-    cmp_values(lv, rv, |x, y| f(x as i128, y as i128))
+    // 非整数对（浮点, 或整数/浮点混合）必须在 **f64 域**比较。旧实现把两侧
+    // 都 `as i128` 再交给整数比较器: `exp(1.0) <= 2.71` 里 2.718→2 与
+    // 2.71→2 被判相等, 整个范围判据折成真 (torture/builtin-math-1.c 靠它
+    // 消 link_error); `1e-300 == 0.0` 的 (0,1) 区间小数同理。
+    //
+    // 任一侧是 long double 时改在 **80 位域**比较: `expl(1.0L) <= 2.71L`
+    // 两侧都不可无损降 f64 (2.71L 的 80 位尾数低 11 位非零), 降级路径只能
+    // 拒绝折叠, 判据全部留到运行期。
+    let has_ld = matches!(&lv, ConstValue::Float(FloatConst::LongDouble(_)))
+        || matches!(&rv, ConstValue::Float(FloatConst::LongDouble(_)));
+    if has_ld {
+        return cmp_long_double(lv, rv, op);
+    }
+    cmp_values(lv, rv, |x, y| cmp_f64(op, x, y))
+}
+
+/// 至少一侧是 long double 的比较: 两侧都提升到 80 位域。
+///
+/// f32/f64 提升到 80 位是精确的 (80 位尾数更宽、指数范围更大), 提升后的
+/// 比较与原类型比较同序; 整数→long double 的转换与 C 的转换语义一致
+/// (按 80 位尾数舍入)。binary128 (113 位尾数) 仍拒绝折叠。
+fn cmp_long_double(
+    lv: ConstValue,
+    rv: ConstValue,
+    op: BinOp,
+) -> Result<ConstValue, ConstEvalError> {
+    let to_bits = |v: &ConstValue| -> Result<crate::float80::Bits, ConstEvalError> {
+        match v {
+            ConstValue::Float(FloatConst::LongDouble(b)) => Ok(*b),
+            ConstValue::Float(c) if c.is_float128() => Err(ConstEvalError::NotConstant),
+            ConstValue::Float(c) => Ok(crate::float80::from_f64(c.as_f64())),
+            ConstValue::Int(i) => Ok(crate::float80::from_i128(*i)),
+            _ => Err(ConstEvalError::NotConstant),
+        }
+    };
+    let a = to_bits(&lv)?;
+    let b = to_bits(&rv)?;
+    match crate::float80::cmp(&a, &b) {
+        Some(ord) => Ok(ConstValue::Int(cmp_ordering(op, ord))),
+        // NaN: 除 `!=` 外全假 (IEEE 754)。
+        None => Ok(ConstValue::Int(matches!(op, BinOp::Ne) as i128)),
+    }
+}
+
+fn cmp_ordering(op: BinOp, ord: std::cmp::Ordering) -> i128 {
+    use std::cmp::Ordering::*;
+    match op {
+        BinOp::Lt => (ord == Less) as i128,
+        BinOp::Gt => (ord == Greater) as i128,
+        BinOp::Le => (ord != Greater) as i128,
+        BinOp::Ge => (ord != Less) as i128,
+        BinOp::EqEq => (ord == Equal) as i128,
+        _ => (ord != Equal) as i128,
+    }
+}
+
+/// 六种比较在 i128 域的求值（已按公共类型规范化/排序）。
+fn cmp_i128(op: BinOp, a: i128, b: i128) -> i128 {
+    match op {
+        BinOp::Lt => (a < b) as i128,
+        BinOp::Gt => (a > b) as i128,
+        BinOp::Le => (a <= b) as i128,
+        BinOp::Ge => (a >= b) as i128,
+        BinOp::EqEq => (a == b) as i128,
+        _ => (a != b) as i128,
+    }
+}
+
+/// 六种比较在 f64 域的求值（NaN 语义与 IEEE 754 一致: 除 `!=` 外全假）。
+fn cmp_f64(op: BinOp, a: f64, b: f64) -> i128 {
+    match op {
+        BinOp::Lt => (a < b) as i128,
+        BinOp::Gt => (a > b) as i128,
+        BinOp::Le => (a <= b) as i128,
+        BinOp::Ge => (a >= b) as i128,
+        BinOp::EqEq => (a == b) as i128,
+        _ => (a != b) as i128,
+    }
 }
 
 /// 把「按无符号解释的 i128 位模式」单调嵌入到 i128 的全体序, 使调用方可以复用
@@ -2343,10 +2413,11 @@ fn pointee_byte_scale(ty: &Type) -> Option<i128> {
 /// 在 f64 域折叠两个浮点常量。任一操作数为 long double 或 binary128 时拒绝折叠：
 /// 宿主无 80-bit / 128-bit 运算，f64 折叠会静默改变 `0.1L` / `0.1q` 等的值并
 /// 把 113 位尾数截到 53 位，必须留给后端在运行时用 x87 / libgcc TF 例程求值。
-/// float 在 C 常规转换中本就提升为 double，故折叠结果统一为 F64。
+/// 结果的表示宽度按表达式类型（`ty`）取舍，见下。
 fn fold_float<F>(
     a: FloatConst,
     b: FloatConst,
+    ty: &Type,
     fenv_access: bool,
     f: F,
 ) -> Result<ConstValue, ConstEvalError>
@@ -2364,7 +2435,17 @@ where
         (Some(x), Some(y)) => (x, y),
         _ => return Err(ConstEvalError::NotConstant),
     };
-    Ok(ConstValue::Float(FloatConst::F64(f(x, y))))
+    // 结果按表达式的**目标类型**舍入：`float*float` 的结果就是 float（C11
+    // 6.3.1.8 的常用算术转换不会把 float 提升成 double, 提升只发生在函数实参/
+    // 可变参等语境）。旧实现统一返回 F64, `-100/96.0f` 于是保留 double 精度,
+    // 与 `__builtin_significandf(-100/3.0f)` 的 f32 结果不相等
+    // (torture/builtin-logb-1.c 的 TESTIT 判据; 旧比较器的 i128 截断把它
+    // 掩盖成了「相等」)。
+    let v = f(x, y);
+    Ok(ConstValue::Float(match ty {
+        Type::Float => FloatConst::F32(v as f32),
+        _ => FloatConst::F64(v),
+    }))
 }
 
 /// 无损降到 f64：LongDouble 要求位型 round-trip 不变，其余直接 as_f64。
@@ -2381,69 +2462,91 @@ fn lossless_f64(v: FloatConst) -> Option<f64> {
 fn add_values(
     l: ConstValue,
     r: ConstValue,
+    ty: &Type,
     fenv_access: bool,
 ) -> Result<ConstValue, ConstEvalError> {
     match (l, r) {
         (ConstValue::Int(a), ConstValue::Int(b)) => Ok(ConstValue::Int(a.wrapping_add(b))),
-        (ConstValue::Float(a), ConstValue::Float(b)) => fold_float(a, b, fenv_access, |x, y| x + y),
-        (ConstValue::Int(a), ConstValue::Float(b)) => {
-            fold_float(FloatConst::F64(crate::float80::i128_to_f64(a)), b, fenv_access, |x, y| {
-                x + y
-            })
+        (ConstValue::Float(a), ConstValue::Float(b)) => {
+            fold_float(a, b, ty, fenv_access, |x, y| x + y)
         },
-        (ConstValue::Float(a), ConstValue::Int(b)) => {
-            fold_float(a, FloatConst::F64(crate::float80::i128_to_f64(b)), fenv_access, |x, y| {
-                x + y
-            })
-        },
+        (ConstValue::Int(a), ConstValue::Float(b)) => fold_float(
+            FloatConst::F64(crate::float80::i128_to_f64(a)),
+            b,
+            ty,
+            fenv_access,
+            |x, y| x + y,
+        ),
+        (ConstValue::Float(a), ConstValue::Int(b)) => fold_float(
+            a,
+            FloatConst::F64(crate::float80::i128_to_f64(b)),
+            ty,
+            fenv_access,
+            |x, y| x + y,
+        ),
         _ => Err(ConstEvalError::NotConstant),
     }
 }
 fn sub_values(
     l: ConstValue,
     r: ConstValue,
+    ty: &Type,
     fenv_access: bool,
 ) -> Result<ConstValue, ConstEvalError> {
     match (l, r) {
         (ConstValue::Int(a), ConstValue::Int(b)) => Ok(ConstValue::Int(a.wrapping_sub(b))),
-        (ConstValue::Float(a), ConstValue::Float(b)) => fold_float(a, b, fenv_access, |x, y| x - y),
-        (ConstValue::Int(a), ConstValue::Float(b)) => {
-            fold_float(FloatConst::F64(crate::float80::i128_to_f64(a)), b, fenv_access, |x, y| {
-                x - y
-            })
+        (ConstValue::Float(a), ConstValue::Float(b)) => {
+            fold_float(a, b, ty, fenv_access, |x, y| x - y)
         },
-        (ConstValue::Float(a), ConstValue::Int(b)) => {
-            fold_float(a, FloatConst::F64(crate::float80::i128_to_f64(b)), fenv_access, |x, y| {
-                x - y
-            })
-        },
+        (ConstValue::Int(a), ConstValue::Float(b)) => fold_float(
+            FloatConst::F64(crate::float80::i128_to_f64(a)),
+            b,
+            ty,
+            fenv_access,
+            |x, y| x - y,
+        ),
+        (ConstValue::Float(a), ConstValue::Int(b)) => fold_float(
+            a,
+            FloatConst::F64(crate::float80::i128_to_f64(b)),
+            ty,
+            fenv_access,
+            |x, y| x - y,
+        ),
         _ => Err(ConstEvalError::NotConstant),
     }
 }
 fn mul_values(
     l: ConstValue,
     r: ConstValue,
+    ty: &Type,
     fenv_access: bool,
 ) -> Result<ConstValue, ConstEvalError> {
     match (l, r) {
         (ConstValue::Int(a), ConstValue::Int(b)) => Ok(ConstValue::Int(a.wrapping_mul(b))),
-        (ConstValue::Float(a), ConstValue::Float(b)) => fold_float(a, b, fenv_access, |x, y| x * y),
-        (ConstValue::Int(a), ConstValue::Float(b)) => {
-            fold_float(FloatConst::F64(crate::float80::i128_to_f64(a)), b, fenv_access, |x, y| {
-                x * y
-            })
+        (ConstValue::Float(a), ConstValue::Float(b)) => {
+            fold_float(a, b, ty, fenv_access, |x, y| x * y)
         },
-        (ConstValue::Float(a), ConstValue::Int(b)) => {
-            fold_float(a, FloatConst::F64(crate::float80::i128_to_f64(b)), fenv_access, |x, y| {
-                x * y
-            })
-        },
+        (ConstValue::Int(a), ConstValue::Float(b)) => fold_float(
+            FloatConst::F64(crate::float80::i128_to_f64(a)),
+            b,
+            ty,
+            fenv_access,
+            |x, y| x * y,
+        ),
+        (ConstValue::Float(a), ConstValue::Int(b)) => fold_float(
+            a,
+            FloatConst::F64(crate::float80::i128_to_f64(b)),
+            ty,
+            fenv_access,
+            |x, y| x * y,
+        ),
         _ => Err(ConstEvalError::NotConstant),
     }
 }
 fn div_values(
     l: ConstValue,
     r: ConstValue,
+    ty: &Type,
     fenv_access: bool,
 ) -> Result<ConstValue, ConstEvalError> {
     match (l, r) {
@@ -2452,17 +2555,23 @@ fn div_values(
             .checked_div(b)
             .map(ConstValue::Int)
             .ok_or(ConstEvalError::Overflow),
-        (ConstValue::Float(a), ConstValue::Float(b)) => fold_float(a, b, fenv_access, |x, y| x / y),
-        (ConstValue::Int(a), ConstValue::Float(b)) => {
-            fold_float(FloatConst::F64(crate::float80::i128_to_f64(a)), b, fenv_access, |x, y| {
-                x / y
-            })
+        (ConstValue::Float(a), ConstValue::Float(b)) => {
+            fold_float(a, b, ty, fenv_access, |x, y| x / y)
         },
-        (ConstValue::Float(a), ConstValue::Int(b)) => {
-            fold_float(a, FloatConst::F64(crate::float80::i128_to_f64(b)), fenv_access, |x, y| {
-                x / y
-            })
-        },
+        (ConstValue::Int(a), ConstValue::Float(b)) => fold_float(
+            FloatConst::F64(crate::float80::i128_to_f64(a)),
+            b,
+            ty,
+            fenv_access,
+            |x, y| x / y,
+        ),
+        (ConstValue::Float(a), ConstValue::Int(b)) => fold_float(
+            a,
+            FloatConst::F64(crate::float80::i128_to_f64(b)),
+            ty,
+            fenv_access,
+            |x, y| x / y,
+        ),
         _ => Err(ConstEvalError::NotConstant),
     }
 }

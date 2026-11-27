@@ -704,6 +704,16 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
     }
     drop(wlist);
 
+    // 隐式数学内建: 普通 libm 名 (sqrt/cbrt/atan/pow/...) 的直接调用改写成
+    // `__builtin_*` 形式, 让 const_eval 的数学内建折叠链看得见; 顺带做 pow 恒等
+    // (pow(x,±0)=1, pow(1,y)=1)。必须在 format_check 之后: 它按 callee 名查
+    // format 属性, 改写后的名字不再是用户声明的那个。
+    // -ffreestanding 不做: 该环境没有 libm, 数学名多半是本地实现 (有定义时
+    // 本就在保护集里, 但保守起见整趟跳过)。
+    if !cfg.freestanding {
+        crate::implicit_builtins::rewrite(&mut prog);
+    }
+
     // Offloading: 收集 OpenMP target/simd + CUDA/HIP 限定符函数为
     // offload entries, 构造 `.dcc.offload` 节内容。校验错误/警告均带
     // 精确源位置 (经 line_map 映射回源文件)。

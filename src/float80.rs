@@ -656,6 +656,33 @@ pub fn abs(mut b: Bits) -> Bits {
     b
 }
 
+/// 80-bit 全序比较：`None` = 至少一侧是 NaN；`±0` 相等。
+///
+/// 有限值（含非规格化）按 `(指数域, 尾数域)` 字典序比较就是全序：
+/// 非规格化数的指数域为 0、值 = mantissa × 2^-16445，正规数最小指数域 1、
+/// 值 ≥ 2^63 × 2^(1-16383-63) = 2^-16382 —— 两段在数值上首尾相接，
+/// 字典序与数值序一致；±Inf 的 (0x7FFF, NORM) 自然排在有限值之上。
+/// 负数整体反转。
+pub fn cmp(a: &Bits, b: &Bits) -> Option<std::cmp::Ordering> {
+    let (ea, ma) = (exp_field(a), mantissa(a));
+    let (eb, mb) = (exp_field(b), mantissa(b));
+    // 指数全 1 且尾数不是「整数位 1、其余 0」（±Inf）：NaN（含 x87 伪 Inf）。
+    let is_nan = |e: u16, m: u64| e == 0x7FFF && m != NORM as u64;
+    if is_nan(ea, ma) || is_nan(eb, mb) {
+        return None;
+    }
+    if ea == 0 && ma == 0 && eb == 0 && mb == 0 {
+        return Some(std::cmp::Ordering::Equal);
+    }
+    let abs = (ea, ma).cmp(&(eb, mb));
+    Some(match (sign_bit(a), sign_bit(b)) {
+        (false, false) => abs,
+        (true, true) => abs.reverse(),
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+    })
+}
+
 /// 是否为字面意义上的零（±0）。
 pub fn is_zero(b: &Bits) -> bool {
     let biased = (((b[9] as u16 & 0x7F) << 8) | b[8] as u16) as i32;
