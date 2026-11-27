@@ -39,7 +39,6 @@
 # GCC 的 `{ dg-do compile }` 判据是「-S 产出汇编文本」，asm 串原样落进 .s
 # 就算通过；dcc 的 -S 同样原样透传。harness 现在在 -c 报 E0311 时用 -S
 # 复核（与 scripts/torture_compile_test.sh 同一判据），三例逐个恢复。
-charset/asm5.c
 charset/asm6.c
 
 # ── GCC 扩展类型 / builtin — dcc 不支持 ──
