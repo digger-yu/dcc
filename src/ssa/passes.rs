@@ -1976,7 +1976,12 @@ fn vrp_refine(
         }
     }
     if let Some(InstKind::Bin { op, l, r }) = defs.get(&cname) {
-        vrp_refine_cmp(&mut m, *op, l, r, taken, tracked);
+        if matches!((op, taken), (BinOp::AndAnd, true) | (BinOp::OrOr, false)) {
+            m = vrp_refine(&m, l, taken, tracked, defs);
+            m = vrp_refine(&m, r, taken, tracked, defs);
+        } else {
+            vrp_refine_cmp(&mut m, *op, l, r, taken, tracked);
+        }
     }
     m
 }
