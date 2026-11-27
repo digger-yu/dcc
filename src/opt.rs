@@ -400,6 +400,25 @@ pub fn optimize_with_full_target(
             crate::facts::post_pass("narrow_switch_by_excluded_guard", module, &mut facts, snap);
             narrowed
         };
+        // 复制传播：`b = a` 之后读 b 等价于读 a，条件里的 `a == b` 变成
+        // `a == a` 后由 ast_cmp_fold 判恒等（tree-ssa/pr20913）。放在不动点里
+        // 是因为「唯一写」要等上一轮的死分支删掉才成立：pr20913 的 x 在 `else`
+        // 里还有一次写，第一轮删掉 else 后才只剩 `x = c`。
+        let copied = if opt_skipped("propagate_copy_locals") {
+            false
+        } else {
+            let ch = crate::facts::run_pass(
+                "propagate_copy_locals",
+                module,
+                &mut facts,
+                propagate_copy_locals,
+            );
+            if ch {
+                crate::ast_cmp_fold::run(module, strict_overflow);
+            }
+            dump_after_pass("propagate_copy_locals", module);
+            ch
+        };
         if !opt_skipped("fold_constant_branches") {
             let folded = crate::facts::run_pass(
                 "fold_constant_branches",
@@ -407,7 +426,7 @@ pub fn optimize_with_full_target(
                 &mut facts,
                 fold_constant_branches,
             );
-            unreach_dirty |= again || narrowed || folded;
+            unreach_dirty |= again || narrowed || copied || folded;
             // 本轮的折法（常量代回后的 `if (1) return …;`、空 switch 臂）**留下的常常是
             // 一条 `return`/`goto`**，它后面的语句本轮就该截掉。上面的
             // `eliminate_unreachable` 只跑过一次，位置在 cprop 之前，越不过这一批：
@@ -432,7 +451,7 @@ pub fn optimize_with_full_target(
         } else {
             break;
         }
-        if !again && !narrowed {
+        if !again && !narrowed && !copied {
             break;
         }
     }
@@ -6524,6 +6543,587 @@ pub(crate) fn propagate_const_locals_in_program(prog: &mut crate::ast::Program) 
             CPROP_ITEMS_VISITS.load(std::sync::atomic::Ordering::Relaxed),
             t_pass.elapsed().as_millis()
         );
+    }
+}
+
+/// 单赋值的局部复制传播。
+///
+/// `int b; … b = a;` 之后读 `b` 与读 `a` 等值（b 全函数唯一写、a 在函数内
+/// 不可写）。代回后 `a == b` 变成 `a == a`，`ast_cmp_fold` 判恒等、死分支里的
+/// `link_error` 随之消失（tree-ssa/pr20913 的整条链就靠这一步接上）。
+/// 只在 `propagate_const_stores_forward` 的不动点里跑：第一轮删掉死分支后，
+/// 另一个局部才露出「唯一写」（pr20913 的 x 在 `else` 里还有一次写）。
+fn propagate_copy_locals(module: &mut Module) -> bool {
+    let mut any = false;
+    for decl in &mut module.source_mut().decls {
+        let Decl::Func(f) = decl else { continue };
+        let params: Vec<(String, crate::ast::Type, Span)> = f
+            .params
+            .iter()
+            .filter_map(|p| {
+                p.name
+                    .as_ref()
+                    .map(|id| (id.name.clone(), p.ty.clone(), p.span.clone()))
+            })
+            .collect();
+        let Some(body) = &mut f.body else { continue };
+        let param_names: std::collections::HashSet<String> =
+            params.iter().map(|(n, _, _)| n.clone()).collect();
+        any |= propagate_copy_locals_in_block(body, &param_names, &params);
+    }
+    any
+}
+
+fn propagate_copy_locals_in_block(
+    body: &mut Block,
+    param_names: &std::collections::HashSet<String>,
+    params: &[(String, crate::ast::Type, Span)],
+) -> bool {
+    // `goto` 可以跳过赋值、让读点看到旧值：整函数放弃。
+    if block_mentions_goto_or_label(&body.items) {
+        return false;
+    }
+    let mut decl_counts: HashMap<String, usize> = HashMap::new();
+    count_var_decls(&body.items, &mut decl_counts);
+    let mut writes: HashMap<String, Vec<Expr>> = HashMap::new();
+    let mut addr_taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut asm_mentioned: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut incdec: std::collections::HashSet<String> = std::collections::HashSet::new();
+    scan_copy_facts_items(
+        &body.items,
+        &mut writes,
+        &mut addr_taken,
+        &mut asm_mentioned,
+        &mut incdec,
+    );
+    // 稳定名字：形参或本函数局部，且本函数内没有写、没取址、不进 asm。
+    // 全局变量不在两张名单里：一次调用就可能改它，不能当「读点值不变」。
+    // 还要全函数无歧义：与形参同名的局部声明会让按名分析把两者混成一条，
+    // 且把 `b` 代成 `t` 的读点落进遮蔽块时会绑到另一个 `t`。
+    let stable: std::collections::HashSet<String> = param_names
+        .iter()
+        .chain(decl_counts.keys())
+        .filter(|n| {
+            let decls = decl_counts.get(*n).copied().unwrap_or(0);
+            let unambig = if param_names.contains(*n) {
+                decls == 0
+            } else {
+                decls == 1
+            };
+            unambig
+                && !addr_taken.contains(*n)
+                && !asm_mentioned.contains(*n)
+                && !incdec.contains(*n)
+                && writes.get(*n).is_none_or(|w| w.is_empty())
+        })
+        .cloned()
+        .collect();
+    let mut cands: HashMap<String, Expr> = HashMap::new();
+    for it in &body.items {
+        let BlockItem::Decl(Decl::Var(v)) = it else {
+            continue;
+        };
+        if v.is_static
+            || v.is_extern
+            || v.is_thread_local
+            || v.cleanup_fn.is_some()
+            || v.register_name.is_some()
+            || v.asm_label.is_some()
+            || crate::ast::type_has_volatile(&v.ty)
+            || !is_int_scalar_for_cprop(&v.ty)
+            || decl_counts.get(&v.name.name).copied().unwrap_or(0) != 1
+            || param_names.contains(&v.name.name)
+            || addr_taken.contains(&v.name.name)
+            || asm_mentioned.contains(&v.name.name)
+            || incdec.contains(&v.name.name)
+        {
+            continue;
+        }
+        let name = v.name.name.clone();
+        let w = writes.get(&name).map(|w| w.as_slice()).unwrap_or(&[]);
+        let rhs = match (&v.init, w) {
+            // 声明初始化的写在声明处顺序执行，作用域从声明开始 ⇒ 所有读都在写后。
+            (Some(init), []) => init.clone(),
+            // 无初始化的唯一写必须位于函数体顶层且写前无读，否则读点可能看到
+            // 未初始化值（`int v; if (c) v = 1; use(v);`）。
+            (None, [only]) if top_write_before_reads(&body.items, &name) => only.clone(),
+            _ => continue,
+        };
+        if !copy_rhs_ok(&rhs, &stable, &name) {
+            continue;
+        }
+        // 对象里躺的是**按声明类型转换后**的值（`char c; int a; c = a;` 读 c 得窄化后的
+        // 值），读点替成原表达式时要补一层到声明类型的转型。
+        let mut val = rhs;
+        if val.ty() != v.ty {
+            val = Expr::Cast {
+                ty: v.ty.clone(),
+                e: Box::new(val),
+                span: v.span.clone(),
+            };
+        }
+        cands.insert(name, val);
+    }
+    // 形参被唯一赋值（pr20913 的 `b = a;`）也是一次复制：写点必须是函数体首条语句，
+    // 它之前的声明初值不读这个名字 —— 这样每个读点都落在写之后。同名局部声明
+    // （遮蔽）会让按名收集的写/读分不清是两个对象，直接放弃。
+    for (name, ty, span) in params {
+        if !is_int_scalar_for_cprop(ty)
+            || crate::ast::type_has_volatile(ty)
+            || decl_counts.get(name).copied().unwrap_or(0) != 0
+            || addr_taken.contains(name)
+            || asm_mentioned.contains(name)
+            || incdec.contains(name)
+        {
+            continue;
+        }
+        let w = writes.get(name).map(|w| w.as_slice()).unwrap_or(&[]);
+        let [only] = w else { continue };
+        if !top_write_before_reads(&body.items, name) || !copy_rhs_ok(only, &stable, name) {
+            continue;
+        }
+        let mut val = only.clone();
+        if val.ty() != *ty {
+            val = Expr::Cast {
+                ty: ty.clone(),
+                e: Box::new(val),
+                span: span.clone(),
+            };
+        }
+        cands.insert(name.clone(), val);
+    }
+    if cands.is_empty() {
+        return false;
+    }
+    let clean: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // 同一张表要同时传给两个参数：形参候选（`b = a`）不在声明列表里，只能靠
+    // `visible` 的初始作用域；局部候选（`x`）在声明处理时只从 `here`/`cands` 取，
+    // 走 `visible` 会被那句 `scope.remove` 打掉。
+    subst_cprop_block(&mut body.items, &cands, &cands, &clean)
+}
+
+/// 候选的「写点支配所有读点」判据：唯一写必须是函数体顶层直接项，且写点
+/// 之前没有读这个名字。写点埋在条件/循环里时无法证明每个读点看到的是写后
+/// 的值，直接放弃。
+fn top_write_before_reads(items: &[BlockItem], name: &str) -> bool {
+    for it in items {
+        match it {
+            BlockItem::Decl(Decl::Var(v)) => {
+                if let Some(init) = &v.init {
+                    if expr_reads_name(init, name) {
+                        return false;
+                    }
+                }
+            },
+            BlockItem::Stmt(Stmt::Expr {
+                e: Expr::Assign { l, .. },
+                ..
+            }) if matches!(l.as_ref(), Expr::Ident { name: n, .. } if n.name == name) => {
+                return true;
+            },
+            BlockItem::Stmt(s) => {
+                let mut idents = std::collections::HashSet::new();
+                collect_stmt_idents(s, &mut idents);
+                if idents.contains(name) {
+                    return false;
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// 表达式里有没有对 `name` 的读（保守：`sizeof` 里的名字也算）。
+fn expr_reads_name(e: &Expr, name: &str) -> bool {
+    let mut idents = std::collections::HashSet::new();
+    collect_expr_idents(e, &mut idents);
+    idents.contains(name)
+}
+
+/// 复制候选的右值判据：只含整数常量、稳定变量与纯运算，读它永远等值且无副作用。
+fn copy_rhs_ok(e: &Expr, stable: &std::collections::HashSet<String>, self_name: &str) -> bool {
+    match e {
+        Expr::Int { .. } | Expr::Char { .. } => true,
+        Expr::Ident { name, .. } => {
+            name.name != self_name
+                && stable.contains(&name.name)
+                && !crate::ast::type_has_volatile(&e.ty())
+                && is_int_scalar_for_cprop(&e.ty())
+        },
+        Expr::Unary { e: x, .. } => copy_rhs_ok(x, stable, self_name),
+        Expr::Cast { ty, e: x, .. } => {
+            is_int_scalar_for_cprop(ty) && copy_rhs_ok(x, stable, self_name)
+        },
+        Expr::Binop { l, r, .. } => {
+            copy_rhs_ok(l, stable, self_name) && copy_rhs_ok(r, stable, self_name)
+        },
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            copy_rhs_ok(cond, stable, self_name)
+                && copy_rhs_ok(then_, stable, self_name)
+                && copy_rhs_ok(else_, stable, self_name)
+        },
+        // 不求值，也不读内存。
+        Expr::SizeofExpr { .. } | Expr::AlignofExpr { .. } => true,
+        _ => false,
+    }
+}
+
+/// 函数体里出现 `goto`/标号/`asm goto` 就整函数放弃复制传播（跳转可以绕过
+/// 唯一那次写）。`switch` 的 `case` 标号不算。
+fn block_mentions_goto_or_label(list: &[BlockItem]) -> bool {
+    fn stmt(s: &Stmt) -> bool {
+        match s {
+            Stmt::Goto { .. }
+            | Stmt::GotoIndirect { .. }
+            | Stmt::Label { .. }
+            | Stmt::AsmGoto { .. } => true,
+            Stmt::If { then_, else_, .. } => stmt(then_) || else_.as_ref().is_some_and(|e| stmt(e)),
+            Stmt::While { body, .. } | Stmt::Do { body, .. } => stmt(body),
+            Stmt::For { body, .. } => stmt(body),
+            Stmt::Block { b, .. } => items(&b.items),
+            Stmt::Switch { prelude, cases, .. } => {
+                items(prelude) || cases.iter().any(|c| items(&c.body.items))
+            },
+            _ => false,
+        }
+    }
+    fn items(list: &[BlockItem]) -> bool {
+        list.iter().any(|it| match it {
+            BlockItem::Stmt(s) => stmt(s),
+            BlockItem::Decl(Decl::Func(f)) => f.body.as_ref().is_some_and(|b| items(&b.items)),
+            _ => false,
+        })
+    }
+    items(list)
+}
+
+/// 扫描函数体里的写事实：谁会改、谁被取址、谁进了 asm、谁被 ++/--。
+fn scan_copy_facts_items(
+    items: &[BlockItem],
+    writes: &mut HashMap<String, Vec<Expr>>,
+    addr_taken: &mut std::collections::HashSet<String>,
+    asm_mentioned: &mut std::collections::HashSet<String>,
+    incdec: &mut std::collections::HashSet<String>,
+) {
+    for it in items {
+        match it {
+            BlockItem::Decl(Decl::Var(v)) => {
+                if let Some(e) = &v.init {
+                    scan_copy_facts_expr(e, writes, addr_taken, asm_mentioned, incdec);
+                }
+            },
+            BlockItem::Decl(Decl::Func(f)) => {
+                if let Some(b) = &f.body {
+                    scan_copy_facts_items(&b.items, writes, addr_taken, asm_mentioned, incdec);
+                }
+            },
+            BlockItem::Stmt(s) => {
+                scan_copy_facts_stmt(s, writes, addr_taken, asm_mentioned, incdec)
+            },
+            _ => {},
+        }
+    }
+}
+
+fn scan_copy_facts_stmt(
+    s: &Stmt,
+    writes: &mut HashMap<String, Vec<Expr>>,
+    addr_taken: &mut std::collections::HashSet<String>,
+    asm_mentioned: &mut std::collections::HashSet<String>,
+    incdec: &mut std::collections::HashSet<String>,
+) {
+    match s {
+        Stmt::Return { val: Some(e), .. } | Stmt::Expr { e, .. } => {
+            scan_copy_facts_expr(e, writes, addr_taken, asm_mentioned, incdec)
+        },
+        Stmt::If {
+            cond, then_, else_, ..
+        } => {
+            scan_copy_facts_expr(cond, writes, addr_taken, asm_mentioned, incdec);
+            scan_copy_facts_stmt(then_, writes, addr_taken, asm_mentioned, incdec);
+            if let Some(el) = else_ {
+                scan_copy_facts_stmt(el, writes, addr_taken, asm_mentioned, incdec);
+            }
+        },
+        Stmt::While { cond, body, .. } | Stmt::Do { cond, body, .. } => {
+            scan_copy_facts_expr(cond, writes, addr_taken, asm_mentioned, incdec);
+            scan_copy_facts_stmt(body, writes, addr_taken, asm_mentioned, incdec);
+        },
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            if let Some(i) = init {
+                scan_copy_facts_stmt(i, writes, addr_taken, asm_mentioned, incdec);
+            }
+            if let Some(c) = cond {
+                scan_copy_facts_expr(c, writes, addr_taken, asm_mentioned, incdec);
+            }
+            if let Some(st) = step {
+                scan_copy_facts_expr(st, writes, addr_taken, asm_mentioned, incdec);
+            }
+            scan_copy_facts_stmt(body, writes, addr_taken, asm_mentioned, incdec);
+        },
+        Stmt::Block { b, .. } => {
+            scan_copy_facts_items(&b.items, writes, addr_taken, asm_mentioned, incdec)
+        },
+        Stmt::Switch {
+            expr,
+            prelude,
+            cases,
+            ..
+        } => {
+            scan_copy_facts_expr(expr, writes, addr_taken, asm_mentioned, incdec);
+            scan_copy_facts_items(prelude, writes, addr_taken, asm_mentioned, incdec);
+            for c in cases {
+                scan_copy_facts_items(&c.body.items, writes, addr_taken, asm_mentioned, incdec);
+            }
+        },
+        Stmt::GotoIndirect { expr, .. } => {
+            scan_copy_facts_expr(expr, writes, addr_taken, asm_mentioned, incdec)
+        },
+        Stmt::AsmGoto {
+            inputs, outputs, ..
+        } => {
+            for e in inputs.iter().chain(outputs.iter()) {
+                scan_copy_facts_expr(e, writes, addr_taken, asm_mentioned, incdec);
+            }
+        },
+        Stmt::Label { stmt, .. } => {
+            scan_copy_facts_stmt(stmt, writes, addr_taken, asm_mentioned, incdec)
+        },
+        _ => {},
+    }
+}
+
+fn scan_copy_facts_expr(
+    e: &Expr,
+    writes: &mut HashMap<String, Vec<Expr>>,
+    addr_taken: &mut std::collections::HashSet<String>,
+    asm_mentioned: &mut std::collections::HashSet<String>,
+    incdec: &mut std::collections::HashSet<String>,
+) {
+    match e {
+        // 简单赋值与已展开的复合赋值都落在 `Assign` 上；写目标只有裸 `Ident` 才算改这个变量
+        // （`*p`/`s.f`/`a[i]` 改的是内存，不动名字本身）。
+        Expr::Assign { l, r, .. } => {
+            if let Expr::Ident { name, .. } = l.as_ref() {
+                writes
+                    .entry(name.name.clone())
+                    .or_default()
+                    .push(r.as_ref().clone());
+            }
+            scan_copy_facts_expr(l, writes, addr_taken, asm_mentioned, incdec);
+            scan_copy_facts_expr(r, writes, addr_taken, asm_mentioned, incdec);
+        },
+        Expr::PostInc { e: x, .. }
+        | Expr::PostDec { e: x, .. }
+        | Expr::PreInc { e: x, .. }
+        | Expr::PreDec { e: x, .. } => {
+            if let Expr::Ident { name, .. } = x.as_ref() {
+                incdec.insert(name.name.clone());
+            }
+            scan_copy_facts_expr(x, writes, addr_taken, asm_mentioned, incdec);
+        },
+        Expr::AddrOf { e: x, .. } => {
+            if let Some(name) = addr_base_name(x) {
+                addr_taken.insert(name.to_string());
+            }
+            scan_copy_facts_expr(x, writes, addr_taken, asm_mentioned, incdec);
+        },
+        Expr::AsmExpr {
+            inputs, outputs, ..
+        } => {
+            for op in inputs.iter().chain(outputs.iter()) {
+                collect_expr_idents(op, asm_mentioned);
+                scan_copy_facts_expr(op, writes, addr_taken, asm_mentioned, incdec);
+            }
+        },
+        Expr::Binop { l, r, .. } | Expr::Comma { l, r, .. } => {
+            scan_copy_facts_expr(l, writes, addr_taken, asm_mentioned, incdec);
+            scan_copy_facts_expr(r, writes, addr_taken, asm_mentioned, incdec);
+        },
+        Expr::Unary { e: x, .. }
+        | Expr::Cast { e: x, .. }
+        | Expr::Deref { e: x, .. }
+        | Expr::Real { e: x, .. }
+        | Expr::Imag { e: x, .. }
+        | Expr::SizeofExpr { e: x, .. }
+        | Expr::AlignofExpr { e: x, .. }
+        | Expr::Member { expr: x, .. }
+        | Expr::VaArg { ap: x, .. } => {
+            scan_copy_facts_expr(x, writes, addr_taken, asm_mentioned, incdec)
+        },
+        Expr::Call { callee, args, .. } => {
+            scan_copy_facts_expr(callee, writes, addr_taken, asm_mentioned, incdec);
+            for a in args {
+                scan_copy_facts_expr(a, writes, addr_taken, asm_mentioned, incdec);
+            }
+        },
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            scan_copy_facts_expr(cond, writes, addr_taken, asm_mentioned, incdec);
+            scan_copy_facts_expr(then_, writes, addr_taken, asm_mentioned, incdec);
+            scan_copy_facts_expr(else_, writes, addr_taken, asm_mentioned, incdec);
+        },
+        Expr::Index { arr, idx, .. } => {
+            scan_copy_facts_expr(arr, writes, addr_taken, asm_mentioned, incdec);
+            scan_copy_facts_expr(idx, writes, addr_taken, asm_mentioned, incdec);
+        },
+        Expr::StmtExpr { block, .. } => {
+            scan_copy_facts_items(&block.items, writes, addr_taken, asm_mentioned, incdec)
+        },
+        Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
+            for it in inits {
+                match it {
+                    InitItem::Expr(x) => {
+                        scan_copy_facts_expr(x, writes, addr_taken, asm_mentioned, incdec)
+                    },
+                    InitItem::Designated { value, .. } => {
+                        scan_copy_facts_expr(value, writes, addr_taken, asm_mentioned, incdec)
+                    },
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// `&e` 的基对象名：`&x`/`&x.f`/`&x[i]` 都算取到了 `x` 的地址。
+fn addr_base_name(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Ident { name, .. } => Some(&name.name),
+        Expr::Index { arr, .. } => addr_base_name(arr),
+        Expr::Member {
+            expr,
+            is_arrow: false,
+            ..
+        } => addr_base_name(expr),
+        _ => None,
+    }
+}
+
+fn collect_expr_idents(e: &Expr, out: &mut std::collections::HashSet<String>) {
+    match e {
+        Expr::Ident { name, .. } => {
+            out.insert(name.name.clone());
+        },
+        Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
+            collect_expr_idents(l, out);
+            collect_expr_idents(r, out);
+        },
+        Expr::Unary { e: x, .. }
+        | Expr::Cast { e: x, .. }
+        | Expr::AddrOf { e: x, .. }
+        | Expr::Deref { e: x, .. }
+        | Expr::Real { e: x, .. }
+        | Expr::Imag { e: x, .. }
+        | Expr::SizeofExpr { e: x, .. }
+        | Expr::AlignofExpr { e: x, .. }
+        | Expr::Member { expr: x, .. }
+        | Expr::VaArg { ap: x, .. }
+        | Expr::PostInc { e: x, .. }
+        | Expr::PostDec { e: x, .. }
+        | Expr::PreInc { e: x, .. }
+        | Expr::PreDec { e: x, .. } => collect_expr_idents(x, out),
+        Expr::Call { callee, args, .. } => {
+            collect_expr_idents(callee, out);
+            for a in args {
+                collect_expr_idents(a, out);
+            }
+        },
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            collect_expr_idents(cond, out);
+            collect_expr_idents(then_, out);
+            collect_expr_idents(else_, out);
+        },
+        Expr::Index { arr, idx, .. } => {
+            collect_expr_idents(arr, out);
+            collect_expr_idents(idx, out);
+        },
+        Expr::StmtExpr { block, .. } => {
+            for it in &block.items {
+                if let BlockItem::Stmt(s) = it {
+                    collect_stmt_idents(s, out);
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+fn collect_stmt_idents(s: &Stmt, out: &mut std::collections::HashSet<String>) {
+    match s {
+        Stmt::Return { val: Some(e), .. } | Stmt::Expr { e, .. } => collect_expr_idents(e, out),
+        Stmt::If {
+            cond, then_, else_, ..
+        } => {
+            collect_expr_idents(cond, out);
+            collect_stmt_idents(then_, out);
+            if let Some(el) = else_ {
+                collect_stmt_idents(el, out);
+            }
+        },
+        Stmt::While { cond, body, .. } | Stmt::Do { cond, body, .. } => {
+            collect_expr_idents(cond, out);
+            collect_stmt_idents(body, out);
+        },
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            if let Some(i) = init {
+                collect_stmt_idents(i, out);
+            }
+            if let Some(c) = cond {
+                collect_expr_idents(c, out);
+            }
+            if let Some(st) = step {
+                collect_expr_idents(st, out);
+            }
+            collect_stmt_idents(body, out);
+        },
+        Stmt::Block { b, .. } => {
+            for it in &b.items {
+                if let BlockItem::Stmt(st) = it {
+                    collect_stmt_idents(st, out);
+                }
+            }
+        },
+        Stmt::Switch {
+            expr,
+            prelude,
+            cases,
+            ..
+        } => {
+            collect_expr_idents(expr, out);
+            for it in prelude {
+                if let BlockItem::Stmt(st) = it {
+                    collect_stmt_idents(st, out);
+                }
+            }
+            for c in cases {
+                for it in &c.body.items {
+                    if let BlockItem::Stmt(st) = it {
+                        collect_stmt_idents(st, out);
+                    }
+                }
+            }
+        },
+        Stmt::Label { stmt, .. } => collect_stmt_idents(stmt, out),
+        _ => {},
     }
 }
 

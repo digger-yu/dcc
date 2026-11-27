@@ -200,50 +200,32 @@ add $0x20,%rsp
 pop %r13
 ret
 <nop padding>
-j_nested_value_still_materializes:
+j_nested_value_via_copy:
 push %r13
 mov %rsp,%r13
-sub $0x30,%rsp
-mov %rbx,-0x8(%r13)
-mov %rdi,-0x18(%r13)
-mov %rsi,-0x20(%r13)
-movslq %edi,%rax
-movslq %esi,%r8
-cmp %r8d,%eax
-setl %al
-movzbq %al,%rax
-add $0x1,%rax
-movslq %eax,%rax
-mov %eax,%ebx
+sub $0x20,%rsp
+mov %rdi,-0x8(%r13)
+mov %rsi,-0x10(%r13)
 mov $0x0,%eax
-mov -0x8(%r13),%rbx
-add $0x30,%rsp
+add $0x20,%rsp
 pop %r13
 ret
 <nop padding>
-j_bool_result_still_materializes:
+j_bool_result_via_copy:
 push %r13
 mov %rsp,%r13
-sub $0x30,%rsp
-mov %rbx,-0x8(%r13)
-mov %rdi,-0x18(%r13)
-mov %rsi,-0x20(%r13)
+sub $0x20,%rsp
+mov %rdi,-0x10(%r13)
+mov %rsi,-0x18(%r13)
 movslq %edi,%rax
 movslq %esi,%r8
 cmp %r8d,%eax
-sete %al
-movzbq %al,%rax
-mov %eax,%ebx
-movslq %ebx,%rax
-test %eax,%eax
-je <j_bool_result_still_materializes>
+jne <j_bool_result_via_copy>
 mov $0x1,%eax
-mov -0x8(%r13),%rbx
-add $0x30,%rsp
+add $0x20,%rsp
 pop %r13
 ret
 mov $0x0,%eax
-mov -0x8(%r13),%rbx
-add $0x30,%rsp
+add $0x20,%rsp
 pop %r13
 ret

@@ -109,7 +109,6 @@ tree-ssa/log_exp.c
 tree-ssa/loop-37.c
 tree-ssa/modref-10.c
 tree-ssa/pr14841.c
-tree-ssa/pr20913.c
 tree-ssa/pr21582.c
 tree-ssa/pr2480.c
 tree-ssa/pr27799.c
