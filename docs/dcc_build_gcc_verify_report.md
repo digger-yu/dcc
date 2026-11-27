@@ -2845,3 +2845,37 @@ gone and the next independent error is
 `invalid use of incomplete type '__dcc_template_poly_int_n1_ulong'`.
 Gates (`LC_ALL=C`): lib 3912 passed / 2 ignored / 0 failed, integration 1813
 passed / 6 ignored / 0 failed, fixtures green (`scanned=151`).
+
+Follow-up 44 (2026-11-27): the `invalid initialization of reference of type
+'const __dcc_template_poly_int_n1___dcc_template_ref_storage_n0_n1 &' from
+expression of type '__dcc_template_generic_wide_int___dcc_template_int_storage'`
+error is closed. Its true source is `gcc/c/c-typeck.cc:11367`,
+`wide_int_to_tree (type, wide_int::from_array (val, 2, ...))`, where `wide_int`
+is the alias `generic_wide_int<int_storage>` and `from_array` is a static member
+function declared in the storage base class. g++ accepts the argument against
+`const poly_wide_int_ref &` (`poly_int<1, wide_int_ref>`) through exactly one
+user-defined conversion, the variadic constructor template
+`template <typename ...Cs> poly_int (const Cs &...)`; the second
+`wide_int -> wide_int_ref` conversion happens while initializing that
+constructor's parameter and is not part of the same implicit conversion
+sequence ([over.ics.user]/1). dcc's gap was not the reference binding: the
+parser spells the call as `TplStaticAccess { name: generic_wide_int,
+args: [int_storage], member: from_array }` (D270/M29), and `infer_expr_ty` had
+no arm for it, so the argument type stayed unknown,
+`request_call_arg_ctor_conversions` silently skipped the demand, and the
+constructor template was never materialized. The fix adds that arm: the written
+template-id is mapped to its instance class through the existing
+`class_owner_of` bridge (D1079: one seat reads the written form) and the member
+is looked up along `class_lookup_chain`, because `from_array` is inherited from
+the storage base ([basic.lookup.qual]/1, [class.member.lookup]/1). Chained
+forms (`tail` non-empty) are left to the existing paths. New cross-checked
+fixture `cc1_polyint_ref_bind.cpp` mirrors the true shape, including a return
+type that is still incomplete inside the class body (`gcc/wide-int.h:1155`);
+both compilers print `11 7 11 11`. `c/c-typeck.cc` was rerun (rc 1) and
+advances to the next independent error: `cannot bind non-const lvalue reference
+of type '__dcc_template_vec_p_omp_addr_tokenizer_omp_addr_token_va_heap_vl_
+embed * &' to a value of type '__dcc_template_vec_p_omp_addr_token_va_heap_vl_
+embed *'`, a separate defect not fixed here. Gates (`LC_ALL=C`): lib 3912
+passed / 2 ignored / 0 failed, integration 1814 passed / 6 ignored / 0 failed,
+fixtures green (`scanned=151`, `fixtures=1305`). The cc1 front end remains at
+32 of 35 green.
