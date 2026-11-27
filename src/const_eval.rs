@@ -258,6 +258,22 @@ pub fn eval_binop(
             }
         }
     }
+    // 整数自反比较：`a <op> a`（两侧结构相同、纯、非 volatile、整型）恒为
+    // 常量 —— 整数值无 NaN，比较永远自反（C11 6.5.9/6.5.10）。
+    // torture/builtin-ldexp-1.c 的 TESTIT2 在 `ldexp(x, 0)` 化简成 x 后
+    // 就是 `(long)x != (long)x` 的形状；GCC 靠 gimple CSE 消去，dcc 没有
+    // 通用 CSE，在这里按结构等价直接定值。
+    if matches!(op, BinOp::EqEq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+        && l.ty().is_int()
+        && r.ty().is_int()
+        && same_pure_expr(l, r)
+    {
+        let v = match op {
+            BinOp::EqEq | BinOp::Le | BinOp::Ge => 1,
+            _ => 0,
+        };
+        return Ok(ConstValue::Int(v));
+    }
     let lv = eval_full(l, fenv_access)?;
     let rv = eval_full(r, fenv_access)?;
     // 整数算术/比较统一走类型感知路径 (arith_binop_values):
@@ -1085,6 +1101,59 @@ fn eval_math_builtin(name: &str, args: &[Expr]) -> Result<Option<ConstValue>, Co
             return Ok(Some(ConstValue::Int(libm::ceil(fa(0)?) as i64 as i128)))
         },
         _ => {},
+    }
+    // long double 精确通道：ldexp/scalbn/scalbln/exp2 在 80 位域直接算，
+    // 不经 f64 —— fa() 的降级路径会把 __LDBL_MIN__(2^-16382) 等折成
+    // 0.0，折错值比不折更坏（torture/builtin-ldexp-1.c 的 TESTIT4 拿
+    // LDBL_MIN/MAX 与 exp2l 的组合对拍）。实参本身必须能精确进入 80 位
+    // 域：LongDouble 直取位型，f32/f64/int 展宽是精确的；binary128 拒绝。
+    //
+    // binary128 拒绝后**不能整体报错**：`__builtin_ldexpf128` 的 f128
+    // 后缀同样命中 prec==2（_Float128 版 floatn-builtin.h 的 t28/t35/
+    // t36 全局初始化器），应当回落下面的 f64 通道 —— 基线行为，1.0/2.0
+    // 这类可精确表示的值经 f64 中转无损。
+    if prec == 2 {
+        let ld_bits = |i: usize| -> Result<float80::Bits, ConstEvalError> {
+            match eval_full(&args[i], false)? {
+                ConstValue::Float(FloatConst::LongDouble(b)) => Ok(b),
+                ConstValue::Float(c) if c.is_float128() => Err(ConstEvalError::NotConstant),
+                ConstValue::Float(c) => Ok(float80::from_f64(c.as_f64())),
+                ConstValue::Int(v) => Ok(float80::from_i128(v)),
+                _ => Err(ConstEvalError::NotConstant),
+            }
+        };
+        if let Ok(x0) = ld_bits(0) {
+            match stem {
+                "ldexp" | "scalbn" | "scalbln" if argc == 2 => {
+                    let n = match eval_full(&args[1], false)? {
+                        ConstValue::Int(v) => v.clamp(i32::MIN as i128, i32::MAX as i128) as i32,
+                        _ => return Err(ConstEvalError::NotConstant),
+                    };
+                    let r = float80::ldexp(x0, n);
+                    return Ok(Some(ConstValue::Float(FloatConst::LongDouble(r))));
+                },
+                // exp2l：只在指数是整数时折 —— 非整数需要在 80 位域里算 exp，
+                // 本模块没有该能力；整数幂（含 __LDBL_MAX__ 缩放用例的 1..123）
+                // 由 exp2i 精确构造。实参会先被隐式转换成 long double（
+                // Cast 壳），整数值在 FloatConst 里同样接受。
+                "exp2" if argc == 1 => {
+                    let n = match eval_full(&args[0], false)? {
+                        ConstValue::Int(v) => v,
+                        ConstValue::Float(fc) => {
+                            let x = fc.as_f64();
+                            if !x.is_finite() || x.fract() != 0.0 {
+                                return Err(ConstEvalError::NotConstant);
+                            }
+                            x as i128
+                        },
+                        _ => return Err(ConstEvalError::NotConstant),
+                    };
+                    let n = i32::try_from(n).map_err(|_| ConstEvalError::NotConstant)?;
+                    return Ok(Some(ConstValue::Float(FloatConst::LongDouble(float80::exp2i(n)))));
+                },
+                _ => {},
+            }
+        }
     }
     let r: Option<f64> = match stem {
         "sqrt" if argc == 1 => Some(libm::sqrt(fa(0)?)),
@@ -2168,9 +2237,42 @@ fn arith_binop_values(
 ) -> Result<ConstValue, ConstEvalError> {
     let is_signed = !is_unsigned_int_ty(binop_ty);
     match op {
-        BinOp::Add => add_values(lv, rv, binop_ty, fenv_access),
-        BinOp::Sub => sub_values(lv, rv, binop_ty, fenv_access),
-        BinOp::Mul => mul_values(lv, rv, binop_ty, fenv_access),
+        // long double 加减同样优先走 80 位精确通道：fold_float 的无损
+        // 降级检查会拒掉「f64 溢出但 80 位不溢出」的组合（如
+        // torture/960405-1.c 的 `X + X`，X = 2^16383，结果应是 Inf），
+        // 全局初始化器物化就只剩 0 —— 那是错值。
+        BinOp::Add => {
+            if !fenv_access && ld_operand(&lv) && ld_operand(&rv) {
+                if let Some(v) = ld_add_sub(&lv, &rv, false) {
+                    return Ok(v);
+                }
+            }
+            add_values(lv, rv, binop_ty, fenv_access)
+        },
+        BinOp::Sub => {
+            if !fenv_access && ld_operand(&lv) && ld_operand(&rv) {
+                if let Some(v) = ld_add_sub(&lv, &rv, true) {
+                    return Ok(v);
+                }
+            }
+            sub_values(lv, rv, binop_ty, fenv_access)
+        },
+        BinOp::Mul => {
+            // long double 与 2 的幂相乘是指数平移（尾数不动、无舍入），
+            // 在 80 位域精确完成，不受 fold_float 的「无损降 f64」限制：
+            // __LDBL_MIN__(2^-16382) 降 f64 直接变 0，但 ×2^n 仍是精确的。
+            // 现场：torture/builtin-ldexp-1.c 的 TESTIT4 全是
+            // `LDBL_MIN/MAX × exp2l(EXP)` 形态。
+            if !fenv_access
+                && (matches!(&lv, ConstValue::Float(FloatConst::LongDouble(_)))
+                    || matches!(&rv, ConstValue::Float(FloatConst::LongDouble(_))))
+            {
+                if let Some(v) = ld_mul_pow2(&lv, &rv) {
+                    return Ok(v);
+                }
+            }
+            mul_values(lv, rv, binop_ty, fenv_access)
+        },
         BinOp::Div | BinOp::Mod => {
             if let (ConstValue::Int(a), ConstValue::Int(b)) = (&lv, &rv) {
                 let (a, b) = (*a, *b);
@@ -2277,6 +2379,44 @@ fn addr_vs_null_cmp(op: BinOp, lv: &ConstValue, rv: &ConstValue) -> Option<i128>
         BinOp::EqEq => 0,
         _ => 1,
     })
+}
+
+/// 两个表达式是否结构等价且都是纯（无副作用、非 volatile 读）。
+///
+/// 覆盖面收窄到整数自反比较需要的形状：字面量 / 标识符 / 转型 / 一元与
+/// 二元运算的递归组合。volatile 读不是纯操作（每次读都可能变），任意
+/// 一层类型带 volatile 就拒绕。
+fn same_pure_expr(a: &Expr, b: &Expr) -> bool {
+    if crate::ast::type_has_volatile(&a.ty()) || crate::ast::type_has_volatile(&b.ty()) {
+        return false;
+    }
+    match (a, b) {
+        (Expr::Int { v: va, .. }, Expr::Int { v: vb, .. }) => va == vb,
+        (Expr::Char { v: va, .. }, Expr::Char { v: vb, .. }) => va == vb,
+        (Expr::Float { c: ca, .. }, Expr::Float { c: cb, .. }) => ca == cb,
+        (Expr::Ident { name: na, .. }, Expr::Ident { name: nb, .. }) => na.name == nb.name,
+        (Expr::Cast { ty: ta, e: ea, .. }, Expr::Cast { ty: tb, e: eb, .. }) => {
+            ta == tb && same_pure_expr(ea, eb)
+        },
+        (Expr::Unary { op: oa, e: ea, .. }, Expr::Unary { op: ob, e: eb, .. }) => {
+            oa == ob && same_pure_expr(ea, eb)
+        },
+        (
+            Expr::Binop {
+                op: oa,
+                l: la,
+                r: ra,
+                ..
+            },
+            Expr::Binop {
+                op: ob,
+                l: lb,
+                r: rb,
+                ..
+            },
+        ) => oa == ob && same_pure_expr(la, lb) && same_pure_expr(ra, rb),
+        _ => false,
+    }
 }
 
 /// 类型感知的整数比较: 在【公共类型】里求值 (C11 6.3.1.8)。
@@ -2457,6 +2597,71 @@ fn lossless_f64(v: FloatConst) -> Option<f64> {
         },
         _ => Some(v.as_f64()),
     }
+}
+
+/// 任一侧是 long double 时，加减才能进入 80 位精确通道（结果类型
+/// 由 usual arithmetic conversions 保证也是 LongDouble）。
+fn ld_operand(v: &ConstValue) -> bool {
+    matches!(v, ConstValue::Float(FloatConst::LongDouble(_)))
+}
+
+/// long double 加减的 80 位域精确通道（整数尾数实现，RNE，与 x87 等价）。
+fn ld_add_sub(lv: &ConstValue, rv: &ConstValue, sub: bool) -> Option<ConstValue> {
+    let to80 = |v: &ConstValue| -> Option<crate::float80::Bits> {
+        match v {
+            ConstValue::Float(FloatConst::LongDouble(b)) => Some(*b),
+            ConstValue::Float(FloatConst::Float128(_)) => None,
+            ConstValue::Float(f) => Some(crate::float80::from_f64(f.as_f64())),
+            ConstValue::Int(i) => Some(crate::float80::from_i128(*i)),
+            _ => None,
+        }
+    };
+    let (a, b) = (to80(lv)?, to80(rv)?);
+    let r = if sub {
+        crate::float80::sub(&a, &b)
+    } else {
+        crate::float80::add(&a, &b)
+    };
+    Some(ConstValue::Float(FloatConst::LongDouble(r)))
+}
+
+/// long double × 2 的幂的精确乘法通道：一侧是 2 的幂时纯指数平移，
+/// 不受 fold_float 的无损降 f64 限制。
+fn ld_mul_pow2(lv: &ConstValue, rv: &ConstValue) -> Option<ConstValue> {
+    let to80 = |v: &ConstValue| -> Option<crate::float80::Bits> {
+        match v {
+            ConstValue::Float(FloatConst::LongDouble(b)) => Some(*b),
+            ConstValue::Float(FloatConst::Float128(_)) => None,
+            ConstValue::Float(f) => Some(crate::float80::from_f64(f.as_f64())),
+            ConstValue::Int(i) => Some(crate::float80::from_i128(*i)),
+            _ => None,
+        }
+    };
+    let (a, b) = (to80(lv)?, to80(rv)?);
+    let (n, other, flip) = match pow2_exponent(&a) {
+        Some(n) => (n, b, a[9] & 0x80 != 0),
+        None => (pow2_exponent(&b)?, a, b[9] & 0x80 != 0),
+    };
+    let mut r = crate::float80::ldexp(other, n);
+    if flip {
+        r[9] ^= 0x80;
+    }
+    Some(ConstValue::Float(FloatConst::LongDouble(r)))
+}
+
+/// `b` 是 ±2^n（非零、非 Inf/NaN）时返回 n。
+fn pow2_exponent(b: &crate::float80::Bits) -> Option<i32> {
+    let e = crate::float80::exp_field(b);
+    let m = crate::float80::mantissa(b);
+    if e == 0x7FFF {
+        return None;
+    }
+    if e == 0 {
+        // 非规格化段：单比特尾数 = 2^(k-16445)。
+        return (m.count_ones() == 1).then(|| m.trailing_zeros() as i32 - 16445);
+    }
+    // 规格化段：只有 j-bit 的尾数才是 2 的幂。
+    (m == 1u64 << 63).then(|| e as i32 - 16383)
 }
 
 fn add_values(

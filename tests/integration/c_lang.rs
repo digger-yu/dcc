@@ -6555,3 +6555,17 @@ fn sin_mpfr_rounding() {
     assert_eq!(rc, 0, "__builtin_sin 折叠值与 MPFR 正确舍入不一致或有 link_error 残留");
     let _ = fs::remove_file(&exe);
 }
+
+/// ldexp/scalbn/scalbln 恒等化简 + long double 精确缩放：
+/// 特值底数（±0/±Inf/NaN）、f(x,0)=x 退化、LDBL_MIN/MAX × exp2l
+/// 的 80 位精确对拍、负 NaN 符号保留。夹具不链 libm：漏折即链接失败。
+#[test]
+#[cfg(unix)]
+fn ldexp_identity_scaling() {
+    let src = include_str!("../fixtures/c/ldexp_identity_scaling.c");
+    let (out, exe) = run_compile_and_run("ldexp-identity-scaling", src);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "ldexp 恒等/缩放未折叠或有 link_error 残留");
+    let _ = fs::remove_file(&exe);
+}

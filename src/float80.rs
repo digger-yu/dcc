@@ -635,11 +635,20 @@ pub fn to_f64(b: &Bits) -> f64 {
     }
     if e <= 0 {
         // f64 非规格化：含隐含 1 的尾数整体右移，移入低位的 1 就是分数部分。
+        // 移出的位仍需 RNE（只截断会把 0.625×2^-1074 舍成 0，正确值是最小
+        // 非规格化数 2^-1074）；q 进位到 2^52 时 bits 数值上恰好就是最小
+        // 规格化数（指数域 1、尾数全 0）的编码，统一按 q 落位。
         let sc = (1 - e) as u32;
         if sc >= 64 {
             return if sign == 1 { -0.0 } else { 0.0 };
         }
-        return raw((m >> sc) as u64, 0);
+        let mut q = (m >> sc) as u64;
+        let rem = m & ((1u128 << sc) - 1);
+        let half = 1u128 << (sc - 1);
+        if rem > half || (rem == half && (q & 1) == 1) {
+            q += 1;
+        }
+        return f64::from_bits(((sign as u64) << 63) | q);
     }
     raw(m as u64, e)
 }
@@ -648,6 +657,98 @@ pub fn to_f64(b: &Bits) -> f64 {
 pub fn negate(mut b: Bits) -> Bits {
     b[9] ^= 0x80;
     b
+}
+
+/// `2^n` 的精确 80-bit 表示（常量折叠用）。
+///
+/// 正规域 (`n ∈ [-16382, 16383]`) 与单比特非规格化段 (`n ∈ [-16445, -16383]`)
+/// 都精确；`n > 16383` 溢出成 +Inf，`n < -16445` 下溢成 +0（按就近舍入，
+/// 更小的幂不到最小非规格化数的一半）。x87 非规格化值 = mantissa × 2^-16445。
+pub fn exp2i(n: i32) -> Bits {
+    let mut b = [0u8; 10];
+    if n > 16383 {
+        b[7] = 0x80;
+        b[8] = 0xFF;
+        b[9] = 0x7F;
+        return b;
+    }
+    if n < -16445 {
+        return b;
+    }
+    if n >= -16382 {
+        let field = (n + EXP_BIAS) as u16;
+        b[7] = 0x80;
+        b[8] = field as u8;
+        b[9] = (field >> 8) as u8;
+        return b;
+    }
+    let m = 1u64 << (n + 16445) as u32;
+    b[..8].copy_from_slice(&m.to_le_bytes());
+    b
+}
+
+/// `x × 2^n` 的精确 80-bit 缩放（IEEE 语义，常量折叠用）。
+///
+/// 规格化域内尾数不动、只调指数；下溢到非规格化域时按
+/// round-to-nearest-even 右移；溢出成 ±Inf；±0/±Inf/NaN 原样返回
+/// （零与 NaN 的符号、NaN 载荷都不动）。
+///
+/// 先做规格化：非规格化来源（显式整数位为 0）左移垫齐到 j-bit，指数相应
+/// 下减 —— 纯移位不丢位，之后所有分支都按“尾数带整数位”的口径算。
+pub fn ldexp(b: Bits, n: i32) -> Bits {
+    let e = exp_field(&b) as i64;
+    let m = mantissa(&b);
+    if e == 0x7FFF || (e == 0 && m == 0) || n == 0 {
+        return b;
+    }
+    let sign = b[9] & 0x80;
+    let mut eff = if e == 0 { 1 } else { e } + n as i64;
+    let mut mm = m;
+    if mm < NORM as u64 {
+        let lz = mm.leading_zeros() as i64;
+        mm <<= lz;
+        eff -= lz;
+    }
+    let mut out = [0u8; 10];
+    out[9] = sign;
+    if eff >= 0x7FFF {
+        out[7] = 0x80;
+        out[8] = 0xFF;
+        out[9] |= 0x7F;
+        return out;
+    }
+    if eff >= 1 {
+        out[..8].copy_from_slice(&mm.to_le_bytes());
+        out[8] = eff as u8;
+        out[9] |= ((eff as u16) >> 8) as u8;
+        return out;
+    }
+    // 下溢到非规格化域: 右移 s 位, 就近取偶。
+    let s = (1 - eff) as u32;
+    let q = if s >= 65 {
+        0
+    } else if s == 64 {
+        // 整段尾数都是小数位: 2^63 是 0/1 之间的 tie (取偶 -> 0),
+        // 大于它进位成最小非规格化 1, 小于舍成 0。
+        u64::from(mm > (1u64 << 63))
+    } else {
+        let q = mm >> s;
+        let rem = mm & ((1u64 << s) - 1);
+        let half = 1u64 << (s - 1);
+        if rem > half || (rem == half && q & 1 == 1) {
+            q + 1
+        } else {
+            q
+        }
+    };
+    if q >= NORM as u64 {
+        // 进位到最小规格化数 (指数域 1)。
+        out[7] = 0x80;
+        out[8] = 1;
+        return out;
+    }
+    out[..8].copy_from_slice(&q.to_le_bytes());
+    out
 }
 
 /// 绝对值。
@@ -1221,5 +1322,49 @@ mod tests {
             let f = from_f64(t.parse::<f64>().unwrap());
             assert_eq!(d, f, "{t}");
         }
+    }
+
+    #[test]
+    fn exp2i_exact_through_subnormal_and_overflow() {
+        // 正规域/非规格化单比特/边界逐一对照指数字段与尾数位。
+        for (n, field, mant) in [
+            (0, 0x3FFF, 1u64 << 63),
+            (1, 0x4000, 1u64 << 63),
+            (-1, 0x3FFE, 1u64 << 63),
+            (16383, 0x7FFE, 1u64 << 63),
+            (-16382, 1, 1u64 << 63),
+            (-16383, 0, 1u64 << 62),
+            (-16445, 0, 1),
+        ] {
+            let b = exp2i(n);
+            assert_eq!(exp_field(&b), field, "2^{n}: 指数字段");
+            assert_eq!(mantissa(&b), mant, "2^{n}: 尾数");
+        }
+        // 溢出 -> +Inf, 下溢 -> +0。
+        assert_eq!(exp_field(&exp2i(16384)), 0x7FFF);
+        assert!(is_zero(&exp2i(-16446)));
+    }
+
+    #[test]
+    fn ldexp_scales_like_f64_when_representable() {
+        // f64 可表示的范围内与 f64 平方对照, 含负指数与符号。
+        for v in [1.0f64, 5.0, 1000.0, -5.0, 0.625, -0.0, 2.0f64.powi(1023)] {
+            for n in [-1074, -100, -3, 0, 3, 100, 1023] {
+                let got = ldexp(from_f64(v), n);
+                let want = v * 2.0f64.powi(n);
+                assert_eq!(to_f64(&got).to_bits(), want.to_bits(), "{v}*2^{n}");
+            }
+        }
+        // 溢出 -> Inf, 保留符号。注意 f64::MAX 在 80 位域里远不到上限，
+        // 要用 80 位域自身的边界值（f64::MAX×16 ≈ 2^1027 << 2^16383）。
+        let inf = ldexp(exp2i(16380), 4);
+        assert_eq!(exp_field(&inf), 0x7FFF);
+        assert!(!sign_bit(&inf));
+        let ninf = ldexp(negate(exp2i(16380)), 4);
+        assert_eq!(exp_field(&ninf), 0x7FFF);
+        assert!(sign_bit(&ninf));
+        // NaN 载荷与符号原样。
+        let nan = from_f64(-f64::NAN);
+        assert_eq!(ldexp(nan, 5), nan);
     }
 }

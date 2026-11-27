@@ -355,6 +355,23 @@ torture/builtin-math-7.c
 # 实参是浮点字面量或宽度与后缀一致时改写)。夹具与集成测试
 # `implicit_math_builtins`。
 
+# torture/builtin-ldexp-1.c — 已恢复。五个缺口叠加: (a) ldexp/scalbn/
+# scalbln 的特值底数恒等 f(±0,n)=±0 / f(±Inf,n)=±Inf / f(NaN,n)=NaN
+# 与 f(x,0)=x 退化没有化简入口, 指数是运行期参数时纯常量折叠进不去;
+# (b) 特值判定曾按 as_f64 降精度, __LDBL_MIN__ 下溢成 0.0 被误判为零
+# 底数, `ldexpl(LDBL_MIN, n)` 被错折成 LDBL_MIN 本身; (c) float 版
+# NaN 符号在 f64->f32 收口时被无条件 -f 翻正, 负 NaN 经 ldexpf 化简后
+# 丢符号 (CKSGN 判据残留); (d) LD 通道的 fold_float 只接受无损降 f64
+# 的组合, __LDBL_MIN__ 降 f64 直接变 0, LDBL_MIN/MAX × exp2l(EXP) 的
+# TESTIT4 整组折不下来; (e) f(x,0)=x 化简后 `(long)x != (long)x` 形状
+# 的整数自反比较没有 CSE 可依。修复: implicit_builtins 新增 ldexp_identity
+# (特值按原生位型判定 + 零指数退化为底数表达式), 新增 float80::exp2i /
+# float80::ldexp 的 80 位精确缩放与 const_eval 的 prec==2 通道 (实参带
+# Cast 壳时接受整数值 FloatConst), Mul 分支新增 ld_mul_pow2 的「乘 2 的
+# 幂 = 指数平移」精确通道, eval_binop 新增整数自反比较折叠
+# (same_pure_expr 结构等价 + volatile 拒绕), 裸名全常量实参允许转发改名。
+# 夹具与集成测试 `ldexp_identity_scaling`。
+
 # torture/pr98219-1.c / pr98219-2.c：测 x86 `__attribute__((interrupt))` 的
 # 中断帧布局（main 里手工 push SS/RSP/RFLAGS/RIP 后 jmp 进 handler）。
 # dcc 既不支持 interrupt 属性（按普通 SysV ABI 传参，frame 取不到），也不
@@ -374,10 +391,10 @@ torture/pr98219-2.c
 # 这一族的判据不是「跑出正确结果」，而是**链接成功**：函数体里
 # `if (条件) link_error();` 要求优化器证明条件不可达，从而把 external 调用
 # 删掉；dcc 保留下来的调用在链接期变成 undefined reference。
-# 本文件里 14 个同类用例 dcc 已能通过（builtin-convert-1/2/3、builtin-cproj-2、
+# 本文件里 15 个同类用例 dcc 已能通过（builtin-convert-1/2/3、builtin-cproj-2、
 # builtin-ctype-1/2、builtin-sin-mpfr-1、builtin-wctype-1、torture/inline-2、
-# pr108076、pr26898-1、pr33848、pr66793、pr79732），说明链接路径本身可用；
-# 下面这些缺的是优化能力，逐族列出以便后续按族恢复。
+# builtin-ldexp-1、pr108076、pr26898-1、pr33848、pr66793、pr79732），说明链接
+# 路径本身可用；下面这些缺的是优化能力，逐族列出以便后续按族恢复。
 #
 # (a) libm/builtin 常量折叠（atan/cbrt/exp/log/pow/round/frexp/ldexp/...）：
 #     调用点参数是常量，GCC 的 builtin 折叠+死代码把 link_failure_* 删掉。
@@ -387,7 +404,6 @@ torture/builtin-explog-1.c
 torture/builtin-integral-1.c
 torture/builtin-frexp-1.c
 torture/builtin-isinf_sign-1.c
-torture/builtin-ldexp-1.c
 torture/builtin-math-3.c
 torture/builtin-math-4.c
 torture/builtin-math-6.c

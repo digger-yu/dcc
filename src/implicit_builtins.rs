@@ -494,11 +494,15 @@ fn rewrite_designator(d: &mut Designator, prot: &HashSet<String>) {
 // ---------------------------------------------------------------------------
 
 fn rewrite_call(e: &mut Expr, prot: &HashSet<String>) {
-    // pow 恒等需要可能替换整个节点，先在只读借用里算好替换值。
-    let mut replacement: Option<FloatConst> = None;
+    // pow/ldexp 族的恒等需要可能替换整个节点，先在只读借用里算好替换式。
+    let mut replacement: Option<Expr> = None;
     {
         let Expr::Call {
-            callee, args, ty, ..
+            callee,
+            args,
+            ty,
+            span,
+            ..
         } = &*e
         else {
             return;
@@ -512,20 +516,25 @@ fn rewrite_call(e: &mut Expr, prot: &HashSet<String>) {
             .unwrap_or(name.name.as_str());
         if let Some(b) = crate::libm_builtins::classify(bare) {
             if b.base == "pow" {
-                replacement = pow_identity(args, ty);
+                replacement = pow_identity(args, ty).map(|c| Expr::Float {
+                    c,
+                    span: span.clone(),
+                    ty: ty.clone(),
+                });
+            } else if matches!(b.base, "ldexp" | "scalbn" | "scalbln") {
+                replacement = ldexp_identity(args, ty).map(|f| match f {
+                    LdexpFold::Const(c) => Expr::Float {
+                        c,
+                        span: span.clone(),
+                        ty: ty.clone(),
+                    },
+                    LdexpFold::Arg0 => args[0].clone(),
+                });
             }
         }
     }
-    if let Some(c) = replacement {
-        let span = match &*e {
-            Expr::Call { span, ty, .. } => (span.clone(), ty.clone()),
-            _ => unreachable!(),
-        };
-        *e = Expr::Float {
-            c,
-            span: span.0,
-            ty: span.1,
-        };
+    if let Some(rep) = replacement {
+        *e = rep;
         return;
     }
     // 普通 libm 名 → `__builtin_` 前缀。只在直接调用、名字未被保护、
@@ -579,9 +588,20 @@ fn rewrite_call(e: &mut Expr, prot: &HashSet<String>) {
         crate::libm_builtins::MathSuffix::Float => matches!(t, Type::Float),
         crate::libm_builtins::MathSuffix::LongDouble => matches!(t, Type::LongDouble),
     };
-    let args_ok = call_args
-        .iter()
-        .all(|a| want_ty(&a.ty()) || matches!(a, Expr::Float { .. }));
+    // 全常量实参是另一条安全路径：改名后 const_eval 立即把调用折成常量，
+    // 不存在运行期 xmm 传参口径问题（`ldexp(5.0, 3)` 的 int 指数无需与
+    // double 形参同宽；旧判据因此把整条常量折叠挡在门外，裸名 ldexp 的
+    // 常量对留到链接期变成 undefined reference）。
+    let all_const = call_args.iter().all(|a| {
+        matches!(
+            crate::const_eval::eval_full(a, false),
+            Ok(crate::const_eval::ConstValue::Int(_)) | Ok(crate::const_eval::ConstValue::Float(_))
+        )
+    });
+    let args_ok = all_const
+        || call_args
+            .iter()
+            .all(|a| want_ty(&a.ty()) || matches!(a, Expr::Float { .. }));
     let forwardable = matches!(
         b.class,
         crate::libm_builtins::MathClass::Real
@@ -628,4 +648,83 @@ fn const_float_value(e: &Expr) -> Option<f64> {
         Expr::Int { v, .. } => Some(*v as f64),
         _ => None,
     }
+}
+
+/// ldexp 族化简结果：常量替换，或零指数时退化为底数表达式。
+enum LdexpFold {
+    Const(FloatConst),
+    Arg0,
+}
+
+/// `ldexp`/`scalbn`/`scalbln` 的恒等化简（C 附件 F）：
+///   * `f(±0, n) = ±0`、`f(±Inf, n) = ±Inf`、`f(NaN, n) = NaN`——结果由底数
+///     唯一确定，指数被丢弃（必须不带必发代码才化简）；
+///   * `f(x, 0) = x`——指数为常量 0 时精确退化，底数保留求值。
+///
+/// torture/builtin-ldexp-1.c 的前三组 TESTIT 靠这两条把条件折成常量：
+/// 指数是**运行期**参数（`int i`），纯常量折叠进不去；特值判定走完整
+/// 常量求值，`__builtin_inf()`/`__builtin_nan("")` 也是实参形状。
+fn ldexp_identity(args: &[Expr], ty: &Type) -> Option<LdexpFold> {
+    if args.len() != 2 || !matches!(ty, Type::Float | Type::Double | Type::LongDouble) {
+        return None;
+    }
+    // f(x, 0) = x：指数常量求值为 0 且底数类型与结果一致时直接退化。
+    if &args[0].ty() == ty
+        && matches!(
+            crate::const_eval::eval_full(&args[1], false),
+            Ok(crate::const_eval::ConstValue::Int(0))
+        )
+    {
+        return Some(LdexpFold::Arg0);
+    }
+    // 特值底数：零/Inf/NaN 经指数缩放后不变（符号/NaN 载荷保留）。
+    let v = match crate::const_eval::eval_full(&args[0], false) {
+        Ok(crate::const_eval::ConstValue::Float(fc)) if !fc.is_float128() => fc,
+        _ => return None,
+    };
+    let x = v.as_f64();
+    // 特值判定必须按**原生位型**：long double 降 f64 会把 __LDBL_MIN__
+    // (2^-16382) 下溢成 0.0，按 as_f64 判就会被当成零底数 ——
+    // `ldexpl(LDBL_MIN, n)` 会被错折成 LDBL_MIN 本身（丢弃指数缩放）。
+    let is_special = match v {
+        FloatConst::LongDouble(b) => {
+            let e = crate::float80::exp_field(&b);
+            e == 0x7FFF || (e == 0 && crate::float80::mantissa(&b) == 0)
+        },
+        _ => x == 0.0 || !x.is_finite(),
+    };
+    if !is_special || crate::semantics::discarded_value_needs_code(&args[1]) {
+        return None;
+    }
+    let c = match ty {
+        Type::Float => {
+            let f = x as f32;
+            // f64->f32 的零/NaN 符号位按显式判据保留，不赌转型指令行为。
+            FloatConst::F32(if x == 0.0 {
+                if x.is_sign_negative() {
+                    -0.0
+                } else {
+                    0.0
+                }
+            } else if f.is_nan() {
+                // NaN 载荷可能不带符号：按源值 x 的符号重新施加（无条件
+                // `-f` 在转型已保留负号时反而会把负 NaN 翻成正 NaN）。
+                // abs 只清符号位（NaN 安全），再按 x 的符号位取反。
+                if x.is_sign_negative() {
+                    -f.abs()
+                } else {
+                    f.abs()
+                }
+            } else {
+                f
+            })
+        },
+        Type::Double => FloatConst::F64(x),
+        Type::LongDouble => match v {
+            FloatConst::LongDouble(b) => FloatConst::LongDouble(b),
+            _ => FloatConst::LongDouble(crate::float80::from_f64(x)),
+        },
+        _ => return None,
+    };
+    Some(LdexpFold::Const(c))
 }
