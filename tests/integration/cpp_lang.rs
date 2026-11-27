@@ -12986,3 +12986,79 @@ fn cpp_cc1_overload_pointer_param() {
     let src = include_str!("../fixtures/cpp/cc1_overload_pointer_param.cpp");
     cpp_gcc_cross_check("cpp-cc1-overload-pointer-param", src);
 }
+
+/// 第 18 轮（续 42）: CRTP 基类对派生类 private 成员的访问 —— 类友元经**实例**生效。
+///
+/// 首错（`c-family/c-common.cc`，越过 `machine_mode → long *` 之后）逐字:
+/// `'step' is a private member of '__dcc_template_int_vector_builder_…'`。
+/// 真源 `gcc/vector-builder.h:251-254`（GCC 15.3.0）经 `derived ()->step (…)` 读
+/// 派生类的 private `step`，而 `gcc/int-vector-builder.h:33` 写着
+/// `friend class vector_builder<T, poly_uint64, int_vector_builder>;`。
+/// [class.friend]/1 让该特化的**全体成员函数**拥有访问权；dcc 修前把 friend 的模板
+/// 实参在 parser 侧丢弃、只留模板名，再拿它与上下文类的**合成实例名**
+/// (`__dcc_template_vector_builder_…`) 逐字比对 ⇒ 合法的友元访问被拒。
+/// 夹具按真源摆出三形（类模板派生类 + 带实参表的 friend；具体派生类 + 具体特化
+/// 的 friend；无友元的公开 `static constexpr`），两编译器都打印 `45 43 42`。
+///
+/// 负对照: 同一形**没有** friend 声明时，基类读派生类 private 必须继续被拒
+/// （g++ 同样拒绝），否则这一站就只是把访问检查整条关掉了。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_crtp_access() {
+    let src = include_str!("../fixtures/cpp/cc1_crtp_access.cpp");
+    cpp_gcc_cross_check("cpp-cc1-crtp-access", src);
+
+    let dir = std::env::temp_dir().join(format!("dcc-r42-neg-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let bad = "struct poly_uint64 { };\n\
+               template <typename T, typename Shape, typename Derived>\n\
+               struct vb {\n\
+                 int elt (int prev, int final) const\n\
+                 { return derived ()->step (prev, final); }\n\
+               private:\n\
+                 const Derived *derived () const\n\
+                 { return static_cast<const Derived *> (this); }\n\
+               };\n\
+               template <typename T>\n\
+               struct ivb : vb<T, poly_uint64, ivb<T> > {\n\
+                 int get (int a, int b) const { return this->elt (a, b); }\n\
+               private:\n\
+                 int step (int a, int b) const { return b - a; }\n\
+               };\n\
+               int main () { ivb<int> v; return v.get (1, 42) == 41 ? 0 : 1; }\n";
+    let sp = dir.join("neg.cpp");
+    let obj = dir.join("neg.o");
+    fs::write(&sp, bad).expect("写负对照");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-std=c++14", "-c", "-o"])
+        .arg(&obj)
+        .arg(&sp)
+        .output()
+        .expect("跑 dcc");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !out.status.success(),
+        "没有友元声明时基类读派生类 private 必须被拒: {stderr}"
+    );
+    assert!(
+        stderr.contains("private member"),
+        "拒绝理由应点名 private 成员: {stderr}"
+    );
+    if harness::tool_exists("g++") {
+        let g = Command::new("g++")
+            .args(["-std=c++14", "-fsyntax-only"])
+            .arg(&sp)
+            .output()
+            .expect("跑 g++");
+        assert!(
+            !g.status.success(),
+            "负对照本身要 g++ 也拒绝，否则测的只是 dcc 的私规"
+        );
+        assert!(
+            String::from_utf8_lossy(&g.stderr).contains("private"),
+            "g++ 的拒绝理由应是 private"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
