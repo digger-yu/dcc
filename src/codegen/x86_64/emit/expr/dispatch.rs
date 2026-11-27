@@ -3382,7 +3382,7 @@ impl Codegen {
                         let ty_size = promo_ty.size();
                         let is_signed = Self::is_signed_int(&promo_ty);
                         let use_32bit_neg = ty_size == 4 && is_signed && self.trapv;
-                        if ty_size >= 8 || (ty_size >= 4 && is_signed && !use_32bit_neg) {
+                        if ty_size >= 8 {
                             // 64-bit neg: REX.W neg
                             let _ =
                                 self.emit_insn(&Insn::unary_rm_reg(UnaryOp::Neg, Width::B64, dst));
@@ -3391,9 +3391,28 @@ impl Codegen {
                             let _ =
                                 self.emit_insn(&Insn::unary_rm_reg(UnaryOp::Neg, Width::B32, dst));
                         } else {
-                            // 32 位无符号: REX 前缀无 .W
+                            // 32 位（无符号，以及无 trapv 的有符号）: REX 前缀无 .W。
+                            // 有符号必须再 movsxd 回 64 位：旧写法在这里省掉扩展、直接用
+                            // REX.W neg，理由是「寄存器保存符号扩展值，64 位 neg 保持上 32 位
+                            // 一致」—— 这只在不溢出时成立。`-INT_MIN` 在 64 位下得
+                            // +2147483648，而 32 位结果本应是 INT_MIN；紧跟的 int→long long
+                            // 转换会读到这个未规范化的值（tree-ssa/negneg-4 的 `(long long)(-x)`）。
                             let _ =
                                 self.emit_insn(&Insn::unary_rm_reg(UnaryOp::Neg, Width::B32, dst));
+                            if is_signed {
+                                use crate::codegen::x86_64::emit::gas::REG32 as GAS_REG32;
+                                use crate::codegen::x86_64::emit::gas::REG64 as GAS_REG64;
+                                let gas = format!(
+                                    "movsxd {}, {}",
+                                    GAS_REG32[(dst & 15) as usize],
+                                    GAS_REG64[(dst & 15) as usize]
+                                );
+                                self.emit_insn(
+                                    &Insn::mov_ext(true, Width::B32, Width::B64, dst, dst)
+                                        .with_gas(gas),
+                                )
+                                .expect("typed-opcode: mov_ext");
+                            }
                         }
                         // -ftrapv: 有符号取负溢出检查 (e.g. -INT_MIN)
                         // neg 在操作数为类型最小值时置 OF=1

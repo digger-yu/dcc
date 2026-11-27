@@ -1952,6 +1952,18 @@ fn copy_prop_param_branch() {
     let _ = fs::remove_file(&exe);
 }
 
+/// 32 位有符号取负先按 32 位回绕再宽化（tree-ssa/negneg-4）：后端若在
+/// 64 位宽度上取负，`(long long)(-x)` 在 x = INT_MIN 时会丢掉符号。
+#[test]
+fn neg_widen_wrap() {
+    let src = include_str!("../fixtures/c/neg_widen.c");
+    let (out, exe) = run_compile_and_run_flags("neg-widen", src, &["-O2"]);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "32 位取负的宽度/符号扩展错");
+    let _ = fs::remove_file(&exe);
+}
+
 /// noreturn 调用后的死代码消除：abort/exit/_exit/_Exit 调用之后的
 /// 同级语句必须一格码都不发（夹具里 link_failure 无定义，保留引用
 /// 即链接失败）；同时死代码里的 label 是 goto 目标，必须照发。
