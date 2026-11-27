@@ -638,6 +638,15 @@ impl Codegen {
         self.jmp_rel32(&l_pos, JumpKind::Jns);
 
         // bit63=1: 值 >= 2^63
+        // 经典 libgcc 算法: t = (x >> 1) | (x & 1); r = (double)t * 2.
+        // 被移出的 bit0 必须并回低位当 **sticky 位**: 只做 `x >> 1` 会把
+        // 「有余数」这一事实丢掉，非默认舍入模式下的方向随之丢失 ——
+        // x = 2^63+1 在 FE_UPWARD 下应舍到 2^63+2048，而 (x>>1)=2^62
+        // 是精确值，乘 2 得 2^63（fp-uint64-convert-double-2 的 fooc 即此）。
+        let scratch = if dst == 0 { 2 } else { 0 }; // rdx or rax
+        self.mov(scratch, dst);
+        // and scratch, 1
+        self.emit_insn(&Insn::alu_rm_reg_imm32_b64(4, scratch, 1));
         // shr dst, 1: 无符号除以 2 (清除 bit63)
         self.emit_insn(&Insn::new(
             crate::codegen::x86_64::opcode::X86_64Opcode::Shift {
@@ -648,6 +657,22 @@ impl Codegen {
                     crate::codegen::shared::asm_operand::Width::B64,
                 ),
                 amount: crate::codegen::x86_64::opcode::ShiftAmount::Imm8(1),
+            },
+            &[],
+        ));
+        // or dst, scratch: 移出的 bit0 作 sticky 位并回
+        self.emit_insn(&Insn::new(
+            crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                op: crate::codegen::x86_64::opcode::AluOp::Or,
+                width: crate::codegen::shared::asm_operand::Width::B64,
+                dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                    dst,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                ),
+                src: crate::codegen::x86_64::opcode::Operand::Reg(
+                    scratch,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                ),
             },
             &[],
         ));

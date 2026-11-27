@@ -1736,6 +1736,21 @@ fn ld80_arith_cmp() {
     let _ = fs::remove_file(&exe);
 }
 
+/// uint64 → double 转换必须单次舍入并保留 sticky 位：旧实现 bit63=1
+/// 路径只做 `x >> 1` 丢掉被移出的 bit0，再乘 2；非默认舍入模式下方向
+/// 错误（2^63+1 在 FE_UPWARD 下应舍到 2^63+2048）。夹具跑四个舍入
+/// 方向 + bit63=0 正数路径健全性。
+#[test]
+#[cfg(unix)]
+fn uint64_to_double_respects_rounding_mode() {
+    let src = include_str!("../fixtures/c/uint64_to_double_rounding.c");
+    let (out, exe) = run_compile_and_run("uint64-to-double-rounding", src);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "uint64->double 转换在非默认舍入模式下方向错误");
+    let _ = fs::remove_file(&exe);
+}
+
 /// float/double → long double 的赋值转换只压一次 x87 栈：旧缺陷在
 /// `emit_float_precision_convert` 拓宽进 st(0) 之后，store 前又按旧 r_ty
 /// 从陈旧 xmm0 重复压栈一次，`fstpt` 只弹一次 ⇒ 每次赋值泄露 1 项，

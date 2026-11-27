@@ -287,12 +287,17 @@ torture/builtin-math-7.c
 # abort。修复后夹具见 tests/integration/c_lang.rs 的
 # `ld80_assign_from_float_no_x87_leak`。
 
-# torture/fp-double-convert-float-1.c / fp-uint64-convert-double-2.c：
-# 依赖 fesetround(FE_UPWARD/DOWNWARD) 影响常量转换舍入。dcc 在编译期
-# 就把 double→float / uint64→double 常量转换折叠成 SSE 默认舍入，且不
-# 识别 -frounding-math；运行期 fesetround 改变不了已折叠的值。
+# fp-uint64-convert-double-2 — 已恢复。旧实现 bit63=1 路径只做
+# `x >> 1` 丢弃被移出的 bit0 再乘 2，sticky 位丢失使非默认舍入模式
+# 方向错误（2^63+1 在 FE_UPWARD 下应舍到 2^63+2048）。已改为经典
+# libgcc 算法 `t = (x >> 1) | (x & 1); r = (double)t * 2`。夹具见
+# tests/integration/c_lang.rs 的 `uint64_to_double_respects_rounding_mode`。
+
+# torture/fp-double-convert-float-1.c：依赖 fesetround(FE_UPWARD/
+# DOWNWARD) 影响 double 常量→float 的赋值转换舍入。dcc 在编译期
+# 就把 double→float 常量转换折叠成 SSE 默认舍入，且不识别合成
+# -frounding-math；运行期 fesetround 改变不了已折叠的值。
 torture/fp-double-convert-float-1.c
-torture/fp-uint64-convert-double-2.c
 
 # torture/pr98219-1.c / pr98219-2.c：测 x86 `__attribute__((interrupt))` 的
 # 中断帧布局（main 里手工 push SS/RSP/RFLAGS/RIP 后 jmp 进 handler）。
