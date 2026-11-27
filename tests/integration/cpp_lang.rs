@@ -12868,3 +12868,64 @@ fn cpp_cc1_dependent_qualified_call() {
     let src = include_str!("../fixtures/cpp/cc1_dependent_qualified_call.cpp");
     cpp_gcc_cross_check("cpp-cc1-dependent-qualified-call", src);
 }
+
+/// 第 18 轮（续 39）: 成员函数体内以**基类限定名**调用非静态成员函数。
+///
+/// 首错来自 `gcc/tree-vector-builder.h:82`（GCC 15.3.0，同族
+/// `gcc/rtx-vector-builder.h:86`）的 `parent::new_vector (...)`；`parent` 是
+/// `tree_vector_builder` 的 typedef（`typedef vector_builder<tree, tree,
+/// tree_vector_builder> parent;`）。[class.mfct.non-static]/2 把成员函数体内
+/// 以本类/基类限定名写的非静态成员调用解释成 `this->parent::new_vector (...)`，
+/// 不是 [expr.prim.id.qual]/2 的「无对象使用」。dcc 修前在 sema 的
+/// `TplStaticAccess` 臂一律硬拒:
+/// `cannot use member function 'vector_builder::new_vector' without an object`。
+/// 夹具按真源摆出同形（具体派生类 + typedef 基类别名 + 类外成员定义，基类成员
+/// protected；以及类模板派生类 + using 基类别名），两编译器都打印 `5 2 3 42`。
+///
+/// 负对照钉住边界: 同一个限定名写在**自由函数**里没有隐式 this，必须继续被拒
+/// （g++ 同样拒绝，报告 `without object`）。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_base_qualified_member_call() {
+    let src = include_str!("../fixtures/cpp/cc1_base_qualified_member_call.cpp");
+    cpp_gcc_cross_check("cpp-cc1-base-qualified-member-call", src);
+
+    // [class.mfct.non-static]/2 只给**成员函数体内**的 id-expression 补隐式 this。
+    let dir = std::env::temp_dir().join(format!("dcc-d270-neg-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let bad = "template <typename T> struct B { int f () { return 7; } };\n\
+               typedef B<int> parent;\n\
+               int h () { return parent::f (); }\n\
+               int main () { return h () == 7 ? 0 : 1; }\n";
+    let sp = dir.join("neg.cpp");
+    let obj = dir.join("neg.o");
+    fs::write(&sp, bad).expect("写负对照");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-std=c++14", "-c", "-o"])
+        .arg(&obj)
+        .arg(&sp)
+        .output()
+        .expect("跑 dcc");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !out.status.success(),
+        "自由函数里的限定非静态成员调用必须被拒: {stderr}"
+    );
+    assert!(
+        stderr.contains("without an object"),
+        "拒绝理由应是 D270 的无对象使用: {stderr}"
+    );
+    if harness::tool_exists("g++") {
+        let g = Command::new("g++")
+            .args(["-std=c++14", "-fsyntax-only"])
+            .arg(&sp)
+            .output()
+            .expect("跑 g++");
+        assert!(
+            !g.status.success(),
+            "负对照本身要 g++ 也拒绝，否则测的只是 dcc 的私规"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

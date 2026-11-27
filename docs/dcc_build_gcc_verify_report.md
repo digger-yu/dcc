@@ -2685,3 +2685,35 @@ rejects; separate defect, not fixed). Gates (`LC_ALL=C`): lib 3912 passed /
 2 ignored / 0 failed, integration 1807 passed / 6 ignored / 0 failed,
 fixtures green (`scanned=151`, `fixtures=1298`). The cc1 front end remains at
 31 of 35 green.
+
+Follow-up 10 (2026-11-26): `parent::new_vector (...)` inside a member function
+is now accepted. The call comes from `gcc/tree-vector-builder.h:82` (same shape
+at `gcc/rtx-vector-builder.h:86`), where `parent` is the class typedef
+`vector_builder<tree, tree, tree_vector_builder>` and `new_vector` is a
+protected non-static member of the base (`gcc/vector-builder.h:143`). Per
+[class.mfct.non-static]/2 an id-expression naming a non-static member function
+inside a member function of that base's derived class is shorthand for
+`this->parent::new_vector (...)`; only outside a member context (or when the
+named class is unrelated to the current class) is it the no-object error of
+[expr.prim.id.qual]/2. sema's D270 arm in the `TplStaticAccess` branch rejected
+every non-static member regardless of `current_class`; it now emits
+`Global(sym)` (the same exit the `QualifiedAccess` arm uses for `Method`) when
+the named instance class is the current class or one of its bases, lets the
+`Call` arm's implicit-this path insert `this` (including the base-subobject
+pointer adjustment) after the usual access check, and keeps the D270 error for
+free functions or unrelated classes. A second, narrower fix makes `using Alias
+= Tpl<...>;` record the structured `(template name, args)` in `typedef_alias`
+instead of a debug string, so the class-template form of the same call resolves
+the template instance at its use site. New cross-checked fixture
+`cc1_base_qualified_member_call.cpp` covers both forms (protected base member,
+out-of-class definition, concrete typedef alias, and class-template `using`
+alias) and prints `5 2 3 42` on both compilers; the same test also pins the
+negative control (`parent::f ()` in a free function stays rejected with
+`without an object`, and g++ rejects it too). `c-family/c-common.cc` was rerun
+serially (2456 s, rc 1), past this family, stopping at the next independent
+error `base class 'parent' not found for using declaration`
+(`gcc/int-vector-builder.h:39` `using parent::new_vector;`, the separate
+using-declaration defect already recorded). Gates (`LC_ALL=C`): lib 3912 passed
+/ 2 ignored / 0 failed, integration 1808 passed / 6 ignored / 0 failed,
+fixtures green (`scanned=151`, `fixtures=1299`). The cc1 front end remains at
+31 of 35 green.

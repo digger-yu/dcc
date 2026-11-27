@@ -5429,3 +5429,99 @@ error[E0500]: C++ native backend: native backend unsupported: cannot use member 
   不解成员别名作基类名（续 37 已登记），独立缺陷，未修。
 * 本轮的依赖/成员判据只覆盖 `class_mfns` / `class_fields`：末段是**成员函数模板**
   （`D::f<int>`）或**嵌套类名**时仍按原口径处理，未在本轮扩面。
+
+### 第 18 轮（续 39）：成员函数内基类限定的非静态成员调用
+
+**症状**（`c-family/c-common.cc` 的首错，逐字）：
+
+```
+error[E0500]: C++ native backend: native backend unsupported: cannot use member function 'vector_builder::new_vector' without an object: the qualified-id names a non-static member of the template instantiation
+```
+
+**真源**（GCC 15.3 原形）：
+
+* `gcc/tree-vector-builder.h:79-84`（同族 `gcc/rtx-vector-builder.h:82-88`）：
+
+  ```cpp
+  inline void
+  tree_vector_builder::new_vector (tree type, unsigned int npatterns,
+                                   unsigned int nelts_per_pattern)
+  {
+    m_type = type;
+    parent::new_vector (TYPE_VECTOR_SUBPARTS (type), npatterns,
+                        nelts_per_pattern);
+  }
+  ```
+
+  `parent` 是 `tree_vector_builder` 的 typedef（`:32`
+  `typedef vector_builder<tree, tree, tree_vector_builder> parent;`），而
+  `new_vector` 在基类 `gcc/vector-builder.h:143` 是 **protected 非静态**成员函数。
+
+**根因一（主因，`sema.rs` 的 `TplStaticAccess` 臂）**：[class.mfct.non-static]/2
+规定成员函数体内以**本类/基类限定名**称呼非静态成员函数时，它是
+`this->parent::new_vector (...)` 的简写（隐式 this）；只有「不在成员函数体内」
+或「所指类与当前类无继承关系」时，[expr.prim.id.qual]/2 才判无对象使用。该臂的
+`ClassScopeMember::NonStatic` 分支对任何非静态成员一律发 D270 硬错，不看
+`current_class`，于是合法的隐式 this 调用被当成错误。
+
+**根因二（类模板派生类写法才暴露）**：`parser.rs` 处理
+`using Alias = Tpl<...>;` 时，往 `typedef_alias` 表里记的是目标类型的
+`format!("{:?}", target)` 调试串（`:9246`）。使用点 `Alias::member` 据此查不到
+模板名，`TplStaticAccess` 臂只能落回非限定查找，成员函数被当成「不是值」。
+typedef 声明式那一支（`:13150`）本已记结构化的（模板名, 实参表），两处口径
+不一致。
+
+**修法**（两处，各一处判据）：
+
+* `sema.rs` 的 `TplStaticAccess` `NonStatic` 分支：`current_class` 存在、且所指
+  实例类经 [`Self::is_base_of`] 是当前类的基类（含自身）时，按隐式 this 放行 ——
+  发 `HirExprKind::Global(sym)`（与 `QualifiedAccess` 臂对 `Method` 的出口逐字
+  一致），由 `Call` 臂既有的隐式 this 分支补齐 this（含基类子对象指针调整），
+  并先走本类访问检查 `check_member_access`（protected 基类成员合法、private 仍拒）；
+  其余情形维持 D270 硬错。所指类与当前类无继承关系时 g++ 同样拒绝（实测
+  `struct A{void f();}; struct B{void g(){ A::f(); }}`）。
+* `parser.rs` 的 `using` 别名登记：目标为 `MangleType::Template` 时记
+  `(name, args)`，非模板目标保持原有调试串 —— 与 typedef 声明式那一支同口径。
+
+**验证**（同一枚 `target/release/dcc`，g++ 15.3 `-std=gnu++14` 对照）：
+
+* 任务书的最小形（`template <typename T> struct D : B<T> { using parent = B<T>;
+  int g () { return parent::f () + 1; } };`，g++ rc 0）：修前 dcc 报
+  `tpl static access 'Template { name: "B", args: [Class("T")] }::f' is not a value`
+  （根因二）；修后 rc=0，可执行程序返回 0。
+* 真源同形（具体派生类 + typedef 基类别名 + 类外成员定义，基类成员 protected）：
+  修前逐字报与 c-common 同一条 D270 错误（根因一）；修后 rc=0、运行返回 0。
+* 负对照：`B<int>::f ()` 与 `typedef B<int> parent; … parent::f ()` 写在**自由
+  函数**里仍 rc=1，理由仍是 `without an object`；g++ 同样拒绝。
+* 新夹具 `tests/fixtures/cpp/cc1_base_qualified_member_call.cpp` 按真源摆出两层
+  （protected 基类成员 + 具体派生类的 typedef 别名 + 类外定义；类模板派生类 +
+  using 基类别名），两编译器都打印 `5 2 3 42`。单测
+  `cpp_cc1_base_qualified_member_call` 同时钉住负对照的拒绝侧。
+
+**TU 复测**（串行、同一枚二进制）：`c-family/c-common.cc` **rc=1**（脚本计时
+**2456 s**，约 41 分钟；较续 38 的 2021 s 长，越过本族后继续推进），下一枚
+**独立**错误逐字：
+
+```
+error[E0500]: C++ native backend: native backend unsupported: base class 'parent' not found for using declaration
+```
+
+真源是 `gcc/int-vector-builder.h:39` 的 `using parent::new_vector;`
+（`c-common.cc:55` 的 `#include "vec-perm-indices.h"` 经它引入）：sema 的 using
+声明不解「成员别名指向的基类」（续 37 已登记），独立缺陷，未修。cc1 前端仍是
+31/35。
+
+**门禁**（`LC_ALL=C`）：lib **3912 passed**（2 ignored，0 failed）/ integration
+**1808 passed**（6 ignored，0 failed，+1 为新夹具）/ fixtures 全绿
+（`scanned=151`、`fixtures=1299`，+1）。
+
+**残留**：
+
+* 限定调用 `Base::virt ()` 在成员体内仍走隐式 this 的 `HirCallee::Virtual`
+  分支（`Global`/`MethodRef` 的既有出口），未区分「限定调用抑制虚派发」
+  ([expr.call]/1)。真源这一族调用都不是虚函数，本轮不扩面；治本要 `Call` 臂按
+  callee 的书写形选 `Direct`。
+* `using parent::new_vector;`（`int-vector-builder.h:39`）是 c-common 下一枚独立
+  首错，与续 37 残留同一族，未修。
+* 非模板类别名的 `using Alias = Cls;` 仍走调试串那一支（本轮只收窄到模板实例
+  目标），其限定成员调用未单独立夹具。

@@ -14547,9 +14547,29 @@ impl Sema {
                                 return Ok(self.add_expr(HirExprKind::Global(sym), ty));
                             }
                         },
-                        // 非静态成员被限定名当值用: 如实硬错 (g++ `call.cc:12191`)。
-                        // 绝不落回下面的非限定查找 —— 那里若搜到一个同名无关实体就是静默绑错。
+                        // 非静态成员被限定名当值用: 通常如实硬错 (g++ `call.cc:12191`)，
+                        // 但 [class.mfct.non-static]/2 给成员函数体留了一条合法形:
+                        // 以**本类或基类**的限定名写非静态成员函数时，它等价于
+                        // `this->Base::f (…)`（隐式 this），不是「无对象使用」。
+                        // 判据与 [`Self::is_base_of`] 的基类链同源；只有不在成员
+                        // 语境（`current_class` 为空）或所指类与当前类无继承关系时
+                        // 才维持硬错 —— 后者如 `struct A{void f();}; struct B{void g()
+                        // { A::f (); }}`，g++ 同样拒绝。放行后发 `Global(sym)`，与
+                        // `QualifiedAccess` 臂对 `Method` 的出口一致，由 `Call` 臂的
+                        // 隐式 this 那一支补齐（含基类子对象的指针调整）。
                         ClassScopeMember::NonStatic(sym) => {
+                            let owner = ClassId::from(cls);
+                            let in_member_of_base = self
+                                .current_class
+                                .is_some_and(|cur| self.is_base_of(owner, cur));
+                            if in_member_of_base {
+                                let mty = self
+                                    .get_symbol(sym)
+                                    .map(|s| s.ty.clone())
+                                    .unwrap_or(CxxType::Void);
+                                self.check_member_access(sym, member, Some(owner))?;
+                                return Ok(self.add_expr(HirExprKind::Global(sym), mty));
+                            }
                             return Err(
                                 self.non_static_member_via_tpl_qualifier(name, member, sym)
                             );
