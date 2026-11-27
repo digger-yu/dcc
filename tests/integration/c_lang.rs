@@ -1964,6 +1964,20 @@ fn neg_widen_wrap() {
     let _ = fs::remove_file(&exe);
 }
 
+/// 直线内存转发（store → load）：pr2480 的跨成员存储、ssa-fre-61 的等值
+/// 别名存储、20040721-1 的双分支同值都在编译期折掉（link_error 无定义）；
+/// 位域/联合体打包成员与带调用的表达式是反向守门，代错即链接失败或
+/// 运行期校验失败。
+#[test]
+fn mem_forward() {
+    let src = include_str!("../fixtures/c/mem_forward.c");
+    let (out, exe) = run_compile_and_run_flags("mem-forward", src, &["-O2"]);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "内存转发未接上死分支或守门用例被误代");
+    let _ = fs::remove_file(&exe);
+}
+
 /// noreturn 调用后的死代码消除：abort/exit/_exit/_Exit 调用之后的
 /// 同级语句必须一格码都不发（夹具里 link_failure 无定义，保留引用
 /// 即链接失败）；同时死代码里的 label 是 goto 目标，必须照发。

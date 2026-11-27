@@ -102,7 +102,6 @@ tree-ssa/vrp90.c
 tree-ssa/vrp114.c
 
 # (b) 同族的常量传播 / 别名 / 循环 / 数学恒等
-tree-ssa/20040721-1.c
 tree-ssa/20070302-1.c
 tree-ssa/alias-13.c
 tree-ssa/log_exp.c
@@ -110,7 +109,6 @@ tree-ssa/loop-37.c
 tree-ssa/modref-10.c
 tree-ssa/pr14841.c
 tree-ssa/pr21582.c
-tree-ssa/pr2480.c
 tree-ssa/pr27799.c
 tree-ssa/pr46076.c
 tree-ssa/return-value-range-1.c
@@ -121,7 +119,6 @@ tree-ssa/ssa-copyprop-3.c
 tree-ssa/ssa-dce-7.c
 tree-ssa/ssa-dse-44.c
 tree-ssa/ssa-dse-45.c
-tree-ssa/ssa-fre-61.c
 tree-ssa/ssa-lim-5.c
 tree-ssa/pr100359.c
 

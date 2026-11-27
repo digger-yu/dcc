@@ -419,6 +419,21 @@ pub fn optimize_with_full_target(
             dump_after_pass("propagate_copy_locals", module);
             ch
         };
+        // 直线内存转发：`ex1->a = 1; … if (ex1->a != 1)` 的读点直接代回存储的值
+        // （torture/pr2480、tree-ssa/ssa-fre-61、tree-ssa/20040721-1）。放在折分支
+        // 之前：代回后条件才成为常量，本轮就折。
+        let forwarded = if opt_skipped("forward_memory_values") {
+            false
+        } else {
+            let ch = crate::facts::run_pass(
+                "forward_memory_values",
+                module,
+                &mut facts,
+                forward_memory_values,
+            );
+            dump_after_pass("forward_memory_values", module);
+            ch
+        };
         if !opt_skipped("fold_constant_branches") {
             let folded = crate::facts::run_pass(
                 "fold_constant_branches",
@@ -426,7 +441,7 @@ pub fn optimize_with_full_target(
                 &mut facts,
                 fold_constant_branches,
             );
-            unreach_dirty |= again || narrowed || copied || folded;
+            unreach_dirty |= again || narrowed || copied || forwarded || folded;
             // 本轮的折法（常量代回后的 `if (1) return …;`、空 switch 臂）**留下的常常是
             // 一条 `return`/`goto`**，它后面的语句本轮就该截掉。上面的
             // `eliminate_unreachable` 只跑过一次，位置在 cprop 之前，越不过这一批：
@@ -451,7 +466,7 @@ pub fn optimize_with_full_target(
         } else {
             break;
         }
-        if !again && !narrowed && !copied {
+        if !again && !narrowed && !copied && !forwarded {
             break;
         }
     }
@@ -6768,6 +6783,716 @@ fn copy_rhs_ok(e: &Expr, stable: &std::collections::HashSet<String>, self_name: 
         // 不求值，也不读内存。
         Expr::SizeofExpr { .. } | Expr::AlignofExpr { .. } => true,
         _ => false,
+    }
+}
+
+// ---- 直线内存转发：store → load ----
+
+/// 一次存储建立的**记忆化事实值**：只收「读它永远等值」的两形态。
+///
+/// `Lit` 里的常量已经按左值类型做过 C 整数转换（`char` 字段存 300 后读到的是
+/// 44），代回时按左值类型物化，四周的提升/截断与一次真实读完全一致。
+#[derive(Clone, PartialEq)]
+enum MemVal {
+    Lit(i128, crate::ast::Type),
+    Stable(String, crate::ast::Type),
+}
+
+struct FwdCtx {
+    stable: std::collections::HashSet<String>,
+    decl_counts: HashMap<String, usize>,
+    param_names: std::collections::HashSet<String>,
+    /// 标量类型丢限定符，volatile 只能从声明面收：本地/形参/全局一网打尽。
+    volatile_names: std::collections::HashSet<String>,
+}
+
+/// 成员访问的 (是否联合体, 是否位域, 是否 volatile)；类型解析不出来就 None
+/// （按「形状未知」处理：不记事实、不代读）。
+fn member_info(base: &Expr, is_arrow: bool, name: &str) -> Option<(bool, bool, bool)> {
+    let bt = base.ty();
+    let agg = if is_arrow {
+        match bt {
+            crate::ast::Type::Ptr(q) => q.base.clone(),
+            _ => return None,
+        }
+    } else {
+        bt
+    };
+    let (is_union, fields) = match &agg {
+        crate::ast::Type::Struct(_, f, ..) => (false, f),
+        crate::ast::Type::Union(_, f, ..) => (true, f),
+        _ => return None,
+    };
+    let f = fields.iter().find(|f| f.name == name)?;
+    Some((
+        is_union,
+        f.bit_width.is_some(),
+        f.quals.is_volatile() || crate::ast::type_has_volatile(&f.ty),
+    ))
+}
+
+/// `e` 作为左值访问时会不会触到 volatile：沿基对象与指针链看限定符。
+fn lval_volatile(e: &Expr, ctx: &FwdCtx) -> bool {
+    match e {
+        Expr::Ident { name, .. } => ctx.volatile_names.contains(&name.name),
+        Expr::Deref { e: p, .. } => crate::ast::type_has_volatile(&p.ty()) || lval_volatile(p, ctx),
+        Expr::Index { arr, .. } => {
+            crate::ast::type_has_volatile(&arr.ty()) || lval_volatile(arr, ctx)
+        },
+        Expr::Member {
+            expr,
+            field,
+            is_arrow,
+            ..
+        } => {
+            let member_vol = member_info(expr, *is_arrow, &field.name).is_some_and(|(_, _, v)| v);
+            member_vol || crate::ast::type_has_volatile(&expr.ty()) || lval_volatile(expr, ctx)
+        },
+        _ => false,
+    }
+}
+
+/// 左值键：`#x` / `#x.f` / `*#p` / `#a[3]`。同形即同址；下标不是编译期常量、
+/// 或形状不认识（`*(p+1)`、`f()->a`、位域、成员类型解析不了）就返回 None ——
+/// 那次存储按「位置未知」处理。联合体成员用 `|` 分隔（见 [`mem_keys_disjoint`]）。
+fn mem_lval_key(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Ident { name, .. } => Some(format!("#{}", name.name)),
+        Expr::Member {
+            expr,
+            field,
+            is_arrow,
+            ..
+        } => {
+            // 位域读出来是按宽度截断的，`mv_convert` 只管类型转换：不记。
+            let (is_union, bitfield, _) = member_info(expr, *is_arrow, &field.name)?;
+            if bitfield {
+                return None;
+            }
+            let base = mem_lval_key(expr)?;
+            let base = if *is_arrow { format!("*{base}") } else { base };
+            let sep = if is_union { '|' } else { '.' };
+            Some(format!("{base}{sep}{}", field.name))
+        },
+        Expr::Deref { e, .. } => Some(format!("*{}", mem_lval_key(e)?)),
+        Expr::Index { arr, idx, .. } => {
+            let i = const_eval::eval(idx).ok()?;
+            Some(format!("{}[{i}]", mem_lval_key(arr)?))
+        },
+        _ => None,
+    }
+}
+
+fn mem_lval_span(e: &Expr) -> Span {
+    match e {
+        Expr::Ident { span, .. }
+        | Expr::Member { span, .. }
+        | Expr::Deref { span, .. }
+        | Expr::Index { span, .. } => span.clone(),
+        _ => Span::point("", 0, 0),
+    }
+}
+
+/// 两个键是否**一定不重叠**：同一基对象上、在某个成员处分叉（`#s.a` vs
+/// `#s.b`）。基对象不同、一方是另一方的前缀（`#s` vs `#s.a`）、或分叉点落在
+/// 联合体那一层时按可能重叠处理（联合体的成员互相压在同一段字节上）。
+fn mem_keys_disjoint(a: &str, b: &str) -> bool {
+    fn split(k: &str) -> (&str, Vec<&str>) {
+        let mut it = k.split('.');
+        let base = it.next().unwrap_or("");
+        (base, it.collect())
+    }
+    let (ba, fa) = split(a);
+    let (bb, fb) = split(b);
+    if ba != bb || fa.is_empty() || fb.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < fa.len() && i < fb.len() && fa[i] == fb[i] {
+        i += 1;
+    }
+    if i == fa.len() || i == fb.len() {
+        return false;
+    }
+    !fa[i].contains('|') && !fb[i].contains('|')
+}
+
+/// 值表达式能不能当事实值：整常量（按左值类型转换）或全函数不改变的整型标量名。
+fn mem_value_of(e: &Expr, lty: &crate::ast::Type, ctx: &FwdCtx) -> Option<MemVal> {
+    if !is_int_scalar_for_cprop(lty) || crate::ast::type_has_volatile(lty) {
+        return None;
+    }
+    match e {
+        Expr::Int { v, .. } | Expr::Char { v, .. } => {
+            Some(MemVal::Lit(mv_convert(*v, lty), lty.clone()))
+        },
+        Expr::Ident { name, ty, .. } => (ctx.stable.contains(&name.name)
+            && !ctx.volatile_names.contains(&name.name)
+            && crate::ast::type_equal(ty, lty))
+        .then(|| MemVal::Stable(name.name.clone(), lty.clone())),
+        _ => None,
+    }
+}
+
+fn mem_val_expr(v: &MemVal, span: &Span) -> Expr {
+    match v {
+        MemVal::Lit(c, ty) => Expr::Int {
+            v: *c,
+            span: span.clone(),
+            ty: ty.clone(),
+        },
+        MemVal::Stable(name, ty) => Expr::Ident {
+            name: crate::ast::Ident {
+                name: name.clone(),
+                span: span.clone(),
+            },
+            span: span.clone(),
+            ty: ty.clone(),
+        },
+    }
+}
+
+/// 记下「键 `k` 现在是 `nv`」，并丢掉所有可能被这次存储改到的旧事实。
+/// 可能重叠的两个键只有在**存的是同一个值**时才能保留：`*p = 1; *q = 1;`
+/// 之后读 `*p` 仍是 1（ssa-fre-61 test1）。联合体成员不享受这条：两个成员在
+/// 字节上的偏移/宽度可以不同，等值不代表同字节。
+fn mem_update_facts(facts: &mut HashMap<String, MemVal>, k: &str, nv: Option<MemVal>) {
+    let dead: Vec<String> = facts
+        .iter()
+        .filter(|(key, val)| key.as_str() != k && !mem_keep_on_store(key, val, k, &nv))
+        .map(|(key, _)| key.clone())
+        .collect();
+    for d in dead {
+        facts.remove(&d);
+    }
+    match nv {
+        Some(v) => {
+            facts.insert(k.to_string(), v);
+        },
+        None => {
+            facts.remove(k);
+        },
+    }
+}
+
+fn mem_keep_on_store(old_key: &str, old_val: &MemVal, new_key: &str, nv: &Option<MemVal>) -> bool {
+    if mem_keys_disjoint(old_key, new_key) {
+        return true;
+    }
+    matches!(nv, Some(v) if v == old_val) && !old_key.contains('|') && !new_key.contains('|')
+}
+
+/// 表达式里有没有**不透明副作用**：调用、asm、嵌套赋值/自增、语句表达式、
+/// va_arg。有就把它之前建立的事实整表作废（读发生在副作用之前，代换仍然有效）。
+fn expr_side_effects(e: &Expr) -> bool {
+    match e {
+        Expr::Call { .. }
+        | Expr::AsmExpr { .. }
+        | Expr::Assign { .. }
+        | Expr::StmtExpr { .. }
+        | Expr::VaArg { .. }
+        | Expr::PreInc { .. }
+        | Expr::PreDec { .. }
+        | Expr::PostInc { .. }
+        | Expr::PostDec { .. } => true,
+        Expr::Binop { l, r, .. }
+        | Expr::Comma { l, r, .. }
+        | Expr::Index { arr: l, idx: r, .. } => expr_side_effects(l) || expr_side_effects(r),
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => expr_side_effects(cond) || expr_side_effects(then_) || expr_side_effects(else_),
+        Expr::Unary { e: x, .. }
+        | Expr::Cast { e: x, .. }
+        | Expr::AddrOf { e: x, .. }
+        | Expr::Deref { e: x, .. }
+        | Expr::Real { e: x, .. }
+        | Expr::Imag { e: x, .. }
+        | Expr::Member { expr: x, .. }
+        | Expr::SizeofExpr { e: x, .. }
+        | Expr::AlignofExpr { e: x, .. } => expr_side_effects(x),
+        Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
+            inits.iter().any(|it| match it {
+                InitItem::Expr(x) => expr_side_effects(x),
+                InitItem::Designated { value, .. } => expr_side_effects(value),
+            })
+        },
+        _ => false,
+    }
+}
+
+/// 读位置代换：命中事实的左值读整棵换成事实值；其余逐层下探。
+fn mem_subst_reads(e: &mut Expr, facts: &HashMap<String, MemVal>, ctx: &FwdCtx) -> bool {
+    if let Some(k) = mem_lval_key(e) {
+        if let Some(v) = facts.get(&k) {
+            if !lval_volatile(e, ctx) {
+                *e = mem_val_expr(v, &mem_lval_span(e));
+                return true;
+            }
+        }
+    }
+    match e {
+        // `&lval` 的操作数是左值指示符，不是读：只替换其中基指针/下标的读。
+        Expr::AddrOf { e: x, .. } => mem_subst_designator(x, facts, ctx),
+        Expr::Assign { l, r, .. } => {
+            let ch = mem_subst_designator(l, facts, ctx);
+            ch | mem_subst_reads(r, facts, ctx)
+        },
+        Expr::PreInc { e: x, .. }
+        | Expr::PreDec { e: x, .. }
+        | Expr::PostInc { e: x, .. }
+        | Expr::PostDec { e: x, .. } => mem_subst_designator(x, facts, ctx),
+        // 内联汇编的操作数要原样保留（约束语法）；语句块里的语句走语句 walker 才能
+        // 跟踪存储，这里不代 —— 调用方按「有副作用」清表。
+        Expr::AsmExpr { .. } | Expr::StmtExpr { .. } => false,
+        Expr::Binop { l, r, .. } | Expr::Comma { l, r, .. } => {
+            let ch = mem_subst_reads(l, facts, ctx);
+            ch | mem_subst_reads(r, facts, ctx)
+        },
+        Expr::Unary { e: x, .. }
+        | Expr::Cast { e: x, .. }
+        | Expr::Deref { e: x, .. }
+        | Expr::Real { e: x, .. }
+        | Expr::Imag { e: x, .. }
+        | Expr::SizeofExpr { e: x, .. }
+        | Expr::AlignofExpr { e: x, .. }
+        | Expr::VaArg { ap: x, .. } => mem_subst_reads(x, facts, ctx),
+        Expr::Member { expr: x, .. } => mem_subst_reads(x, facts, ctx),
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            let ch = mem_subst_reads(cond, facts, ctx);
+            ch | mem_subst_reads(then_, facts, ctx) | mem_subst_reads(else_, facts, ctx)
+        },
+        Expr::Call { callee, args, .. } => {
+            // `__builtin_constant_p` 是**语法查询**：实参被代成常量就换了一个答案
+            // （constp 夹具：源码局部 `x` 必须答 0，代成 1 后答 1）。
+            if matches!(
+                callee.as_ref(),
+                Expr::Ident { name, .. } if name.name == "__builtin_constant_p"
+            ) {
+                return false;
+            }
+            let mut ch = mem_subst_reads(callee, facts, ctx);
+            for a in args {
+                ch |= mem_subst_reads(a, facts, ctx);
+            }
+            ch
+        },
+        Expr::Index { arr, idx, .. } => {
+            let ch = mem_subst_reads(arr, facts, ctx);
+            ch | mem_subst_reads(idx, facts, ctx)
+        },
+        Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
+            let mut ch = false;
+            for it in inits {
+                match it {
+                    InitItem::Expr(x) => ch |= mem_subst_reads(x, facts, ctx),
+                    InitItem::Designated { value, .. } => ch |= mem_subst_reads(value, facts, ctx),
+                }
+            }
+            ch
+        },
+        _ => false,
+    }
+}
+
+/// 左值指示符位置：对象本身不代（写目标不是读），只替换基指针/下标的读。
+fn mem_subst_designator(e: &mut Expr, facts: &HashMap<String, MemVal>, ctx: &FwdCtx) -> bool {
+    match e {
+        Expr::Ident { .. } => false,
+        Expr::Member { expr, .. } => mem_subst_designator(expr, facts, ctx),
+        Expr::Deref { e: x, .. } => mem_subst_reads(x, facts, ctx),
+        Expr::Index { arr, idx, .. } => {
+            let ch = mem_subst_reads(arr, facts, ctx);
+            ch | mem_subst_reads(idx, facts, ctx)
+        },
+        _ => false,
+    }
+}
+
+fn mem_join(a: &HashMap<String, MemVal>, b: &HashMap<String, MemVal>) -> HashMap<String, MemVal> {
+    a.iter()
+        .filter(|(k, v)| b.get(k.as_str()) == Some(*v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+fn fwd_items(items: &mut [BlockItem], facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx) -> bool {
+    let mut changed = false;
+    for it in items {
+        changed |= fwd_item(it, facts, ctx);
+    }
+    changed
+}
+
+fn fwd_item(it: &mut BlockItem, facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx) -> bool {
+    match it {
+        BlockItem::Decl(Decl::Var(v)) => {
+            let Some(init) = &mut v.init else {
+                return false;
+            };
+            // 表达式里有调用/赋值/自增时，它们可能写穿事实里的对象，且与同一
+            // 表达式里其它读的先后顺序不可见：整条表达式不代、表作废
+            // （specex 夹具：`getvarint(&v) != 1 || v != 5` 的右操作数读到调用
+            // 写之前的值）。
+            if expr_side_effects(init) {
+                facts.clear();
+                return false;
+            }
+            let ch = mem_subst_reads(init, facts, ctx);
+            let local_ok = !v.is_static
+                && !v.is_extern
+                && !v.is_thread_local
+                && v.cleanup_fn.is_none()
+                && v.register_name.is_none()
+                && v.asm_label.is_none()
+                && is_int_scalar_for_cprop(&v.ty)
+                && !crate::ast::type_has_volatile(&v.ty)
+                && !v.quals.is_volatile()
+                && ctx.decl_counts.get(&v.name.name).copied().unwrap_or(0) == 1
+                && !ctx.param_names.contains(&v.name.name)
+                && ctx.stable.contains(&v.name.name);
+            if local_ok {
+                // `T x = *p;` ⇒ 记下 `*p == x`：x 全函数不被写，以后读 *p 就是读 x。
+                if let Some(lk) = mem_lval_key(init) {
+                    if crate::ast::type_equal(&init.ty(), &v.ty) {
+                        facts.insert(lk, MemVal::Stable(v.name.name.clone(), v.ty.clone()));
+                    }
+                }
+                // 新对象刚落地，`#x` 的值就是初值。
+                if let Some(nv) = mem_value_of(init, &v.ty, ctx) {
+                    facts.insert(format!("#{}", v.name.name), nv);
+                }
+            }
+            ch
+        },
+        BlockItem::Stmt(s) => fwd_stmt(s, facts, ctx),
+        _ => false,
+    }
+}
+
+fn fwd_stmt(s: &mut Stmt, facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx) -> bool {
+    match s {
+        Stmt::Expr { e, .. } => fwd_expr_stmt(e, facts, ctx),
+        Stmt::Return { val: Some(e), .. } => {
+            if expr_side_effects(e) {
+                facts.clear();
+                return false;
+            }
+            mem_subst_reads(e, facts, ctx)
+        },
+        Stmt::If {
+            cond, then_, else_, ..
+        } => {
+            let mut ch = if expr_side_effects(cond) {
+                facts.clear();
+                false
+            } else {
+                mem_subst_reads(cond, facts, ctx)
+            };
+            let mut then_facts = facts.clone();
+            let mut else_facts = facts.clone();
+            ch |= fwd_stmt(then_, &mut then_facts, ctx);
+            if let Some(el) = else_ {
+                ch |= fwd_stmt(el, &mut else_facts, ctx);
+            }
+            // 条件已折成常量时只用走了的那条边的状态（死边的调用不吓跑事实）；
+            // 否则两条边都可能到达汇合点，只留两边**同值**的事实。
+            *facts = match const_eval::eval(cond) {
+                Ok(v) if v != 0 => then_facts,
+                Ok(_) => else_facts,
+                Err(_) => mem_join(&then_facts, &else_facts),
+            };
+            ch
+        },
+        Stmt::Block { b, .. } => fwd_items(&mut b.items, facts, ctx),
+        Stmt::Switch { expr, .. } => {
+            if expr_side_effects(expr) {
+                facts.clear();
+                return false;
+            }
+            let ch = mem_subst_reads(expr, facts, ctx);
+            facts.clear();
+            ch
+        },
+        // 循环体会重复执行、还可能回写：条件与体一律不代，进出都把表清空。
+        Stmt::While { .. } | Stmt::Do { .. } | Stmt::For { .. } => {
+            facts.clear();
+            false
+        },
+        _ => false,
+    }
+}
+
+fn fwd_expr_stmt(e: &mut Expr, facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx) -> bool {
+    let Expr::Assign { l, r, .. } = e else {
+        // 同 `fwd_item` 的声明分支：含副作用的表达式整条不代。
+        if expr_side_effects(e) {
+            facts.clear();
+            return false;
+        }
+        return mem_subst_reads(e, facts, ctx);
+    };
+    if expr_side_effects(l) || expr_side_effects(r) {
+        facts.clear();
+        return false;
+    }
+    let mut ch = mem_subst_designator(l, facts, ctx);
+    ch |= mem_subst_reads(r, facts, ctx);
+    // 值或目标带不透明副作用时别的位置也可能被改：整表作废。volatile 目标
+    // 既不记也不代（真的访存不能被消掉）。
+    if lval_volatile(l, ctx) {
+        facts.clear();
+        return ch;
+    }
+    match mem_lval_key(l) {
+        Some(k) => {
+            let nv = mem_value_of(r, &l.ty(), ctx);
+            mem_update_facts(facts, &k, nv);
+        },
+        // 写的位置未知（`a[i]` 的 i 是运行期值、`*(p+1)`）：所有事实都可能失效。
+        None => facts.clear(),
+    }
+    ch
+}
+
+/// 直线内存转发（store → load）。
+///
+/// 现场理由：
+///   * torture/pr2480：`ex1->a = 1; … if (ex1->a != 1)` —— 中间只隔了别的
+///     成员的存储，基对象同一、成员地址互不重叠；
+///   * ssa-fre-61 test1–3：`*p = 1; *q = 1; if (*p != 1)` —— p/q 可能别名，
+///     但两边存的值相同，读 *p 拿到的仍是 1；`int tem = *p;` 再把 *p 记成 tem；
+///   * 20040721-1：`if (i > 0) G = 3; else G = 3; if (G != 3)` —— 两条分支
+///     写同一个常量，汇合点之后读 G 仍是 3。
+///
+/// 只在**直线**上成立：循环让事实在回边上失效，所以循环的条件与体一律不代、
+/// 进出都清表；有 goto/标号的函数整个放弃（跳转可以绕过存储）。
+fn forward_memory_values(module: &mut Module) -> bool {
+    let prog = module.source_mut();
+    // 键是按名字建的：本地声明遮蔽全局时，同一个键会指到两个对象（块前读全局、
+    // 块内读局部），所以先把模块级名字与 volatile 名字收出来。标量类型丢限定符，
+    // volatile 只能从声明面收。
+    let mut global_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut global_vol: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for decl in &prog.decls {
+        if let Decl::Var(v) = decl {
+            global_names.insert(v.name.name.clone());
+            if v.quals.is_volatile() || crate::ast::type_has_volatile(&v.ty) {
+                global_vol.insert(v.name.name.clone());
+            }
+        }
+    }
+    let mut any = false;
+    for decl in &mut prog.decls {
+        let Decl::Func(f) = decl else { continue };
+        let param_names: std::collections::HashSet<String> = f
+            .params
+            .iter()
+            .filter_map(|p| p.name.as_ref().map(|id| id.name.clone()))
+            .collect();
+        let mut volatile_names = global_vol.clone();
+        for p in &f.params {
+            if let Some(id) = &p.name {
+                if p.quals.is_volatile() || crate::ast::type_has_volatile(&p.ty) {
+                    volatile_names.insert(id.name.clone());
+                }
+            }
+        }
+        let Some(body) = &mut f.body else { continue };
+        if block_mentions_goto_or_label(&body.items) {
+            continue;
+        }
+        let mut decl_counts: HashMap<String, usize> = HashMap::new();
+        count_var_decls(&body.items, &mut decl_counts);
+        // 同名局部声明不止一处，或局部遮蔽了形参/全局：一个键两对象，整函数放弃。
+        if decl_counts.values().any(|c| *c > 1)
+            || decl_counts
+                .keys()
+                .any(|n| param_names.contains(n) || global_names.contains(n))
+        {
+            continue;
+        }
+        collect_fwd_volatile_locals(&body.items, &mut volatile_names);
+        let mut writes: HashMap<String, Vec<Expr>> = HashMap::new();
+        let mut addr_taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut asm_mentioned: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut incdec: std::collections::HashSet<String> = std::collections::HashSet::new();
+        scan_copy_facts_items(
+            &body.items,
+            &mut writes,
+            &mut addr_taken,
+            &mut asm_mentioned,
+            &mut incdec,
+        );
+        let stable: std::collections::HashSet<String> = param_names
+            .iter()
+            .chain(decl_counts.keys())
+            .filter(|n| {
+                let decls = decl_counts.get(*n).copied().unwrap_or(0);
+                let unambig = if param_names.contains(*n) {
+                    decls == 0
+                } else {
+                    decls == 1
+                };
+                unambig
+                    && !addr_taken.contains(*n)
+                    && !asm_mentioned.contains(*n)
+                    && !incdec.contains(*n)
+                    && !volatile_names.contains(*n)
+                    && writes.get(*n).is_none_or(|w| w.is_empty())
+            })
+            .cloned()
+            .collect();
+        let ctx = FwdCtx {
+            stable,
+            decl_counts,
+            param_names,
+            volatile_names,
+        };
+        let mut facts: HashMap<String, MemVal> = HashMap::new();
+        any |= fwd_items(&mut body.items, &mut facts, &ctx);
+    }
+    any
+}
+
+/// 收本地声明里的 volatile 名（含 `volatile int *p` 这种链上限定的）。
+fn collect_fwd_volatile_locals(items: &[BlockItem], out: &mut std::collections::HashSet<String>) {
+    for it in items {
+        match it {
+            BlockItem::Decl(Decl::Var(v)) => {
+                if v.quals.is_volatile() || crate::ast::type_has_volatile(&v.ty) {
+                    out.insert(v.name.name.clone());
+                }
+                if let Some(e) = &v.init {
+                    collect_fwd_volatile_locals_expr(e, out);
+                }
+            },
+            BlockItem::Decl(Decl::Func(f)) => {
+                if let Some(b) = &f.body {
+                    collect_fwd_volatile_locals(&b.items, out);
+                }
+            },
+            BlockItem::Stmt(s) => collect_fwd_volatile_locals_stmt(s, out),
+            _ => {},
+        }
+    }
+}
+
+fn collect_fwd_volatile_locals_stmt(s: &Stmt, out: &mut std::collections::HashSet<String>) {
+    match s {
+        Stmt::Block { b, .. } => collect_fwd_volatile_locals(&b.items, out),
+        Stmt::Expr { e, .. } | Stmt::Return { val: Some(e), .. } => {
+            collect_fwd_volatile_locals_expr(e, out)
+        },
+        Stmt::If {
+            cond, then_, else_, ..
+        } => {
+            collect_fwd_volatile_locals_expr(cond, out);
+            collect_fwd_volatile_locals_stmt(then_, out);
+            if let Some(el) = else_ {
+                collect_fwd_volatile_locals_stmt(el, out);
+            }
+        },
+        Stmt::While { cond, body, .. } | Stmt::Do { cond, body, .. } => {
+            collect_fwd_volatile_locals_expr(cond, out);
+            collect_fwd_volatile_locals_stmt(body, out);
+        },
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            if let Some(i) = init {
+                collect_fwd_volatile_locals_stmt(i, out);
+            }
+            if let Some(c) = cond {
+                collect_fwd_volatile_locals_expr(c, out);
+            }
+            if let Some(st) = step {
+                collect_fwd_volatile_locals_expr(st, out);
+            }
+            collect_fwd_volatile_locals_stmt(body, out);
+        },
+        Stmt::Switch {
+            expr,
+            cases,
+            prelude,
+            ..
+        } => {
+            collect_fwd_volatile_locals_expr(expr, out);
+            for it in prelude {
+                if let BlockItem::Stmt(st) = it {
+                    collect_fwd_volatile_locals_stmt(st, out);
+                }
+            }
+            for c in cases {
+                collect_fwd_volatile_locals(&c.body.items, out);
+            }
+        },
+        Stmt::Label { stmt, .. } => collect_fwd_volatile_locals_stmt(stmt, out),
+        _ => {},
+    }
+}
+
+fn collect_fwd_volatile_locals_expr(e: &Expr, out: &mut std::collections::HashSet<String>) {
+    match e {
+        Expr::StmtExpr { block, .. } => collect_fwd_volatile_locals(&block.items, out),
+        Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
+            collect_fwd_volatile_locals_expr(l, out);
+            collect_fwd_volatile_locals_expr(r, out);
+        },
+        Expr::Unary { e: x, .. }
+        | Expr::Cast { e: x, .. }
+        | Expr::AddrOf { e: x, .. }
+        | Expr::Deref { e: x, .. }
+        | Expr::Real { e: x, .. }
+        | Expr::Imag { e: x, .. }
+        | Expr::PostInc { e: x, .. }
+        | Expr::PostDec { e: x, .. }
+        | Expr::PreInc { e: x, .. }
+        | Expr::PreDec { e: x, .. }
+        | Expr::SizeofExpr { e: x, .. }
+        | Expr::AlignofExpr { e: x, .. }
+        | Expr::Member { expr: x, .. }
+        | Expr::VaArg { ap: x, .. } => collect_fwd_volatile_locals_expr(x, out),
+        Expr::Call { callee, args, .. } => {
+            collect_fwd_volatile_locals_expr(callee, out);
+            for a in args {
+                collect_fwd_volatile_locals_expr(a, out);
+            }
+        },
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            collect_fwd_volatile_locals_expr(cond, out);
+            collect_fwd_volatile_locals_expr(then_, out);
+            collect_fwd_volatile_locals_expr(else_, out);
+        },
+        Expr::Index { arr, idx, .. } => {
+            collect_fwd_volatile_locals_expr(arr, out);
+            collect_fwd_volatile_locals_expr(idx, out);
+        },
+        Expr::AsmExpr {
+            inputs, outputs, ..
+        } => {
+            for op in inputs.iter().chain(outputs.iter()) {
+                collect_fwd_volatile_locals_expr(op, out);
+            }
+        },
+        Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
+            for it in inits {
+                match it {
+                    InitItem::Expr(x) => collect_fwd_volatile_locals_expr(x, out),
+                    InitItem::Designated { value, .. } => {
+                        collect_fwd_volatile_locals_expr(value, out)
+                    },
+                }
+            }
+        },
+        _ => {},
     }
 }
 

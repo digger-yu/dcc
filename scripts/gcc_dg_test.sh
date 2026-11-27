@@ -592,7 +592,7 @@ parse_dg_directives() {
             -finstrument-functions|-fno-instrument-functions|-std=gnu89|-std=c89|\
             -std=c99|-std=gnu99|-std=c11|-std=gnu11|-std=c17|-std=gnu17|\
             -std=c23|-std=gnu23|-std=c2x|-std=gnu2x|-std=c2y|-std=gnu2y|\
-            -O0|-O1|-O2|-O3|-Os|\
+            -O|-O0|-O1|-O2|-O3|-Os|\
             -Wall|-Wextra|-w|-pedantic|-pedantic-errors|-include\ *|\
             -mavx|-mavx2|-msse|-msse2|-msse3|-msse4.1|-msse4.2|\
             -no-pie|-fno-pie|-pie|\
