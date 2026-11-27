@@ -323,6 +323,14 @@ torture/builtin-math-7.c
 # long double 仅在实参可无损降至 f64 时才折。夹具不链 libm；见
 # tests/integration/c_lang.rs 的 `fma_overflow_const_p`。
 
+# builtin-noret-1/2 — 已恢复。abort/exit/_exit/_Exit 即使只有无属性
+# 的 extern 声明（-2 还是函数内局部声明）也按 libc 约定当 noreturn，
+# 调用后的同级语句不可达、一格码不发（dg-do link 靠 link_failure
+# 无定义检这条，-O0 也得删）。实现放在 codegen 发射层：函数体顶层
+# 循环与 `gen_block_items` 两处同口径守卫，死代码里的 label（goto
+# 目标）照发；见 semantics::call_is_noreturn 与夹具
+# tests/fixtures/c/noreturn_dead_code.c（集成测试 `noreturn_dead_code`）。
+
 # torture/pr98219-1.c / pr98219-2.c：测 x86 `__attribute__((interrupt))` 的
 # 中断帧布局（main 里手工 push SS/RSP/RFLAGS/RIP 后 jmp 进 handler）。
 # dcc 既不支持 interrupt 属性（按普通 SysV ABI 传参，frame 取不到），也不
@@ -363,8 +371,6 @@ torture/builtin-math-4.c
 torture/builtin-math-6.c
 torture/builtin-nonneg-1.c
 torture/builtin-minmax-1.c
-torture/builtin-noret-1.c
-torture/builtin-noret-2.c
 torture/builtin-modf-1.c
 torture/builtin-power-1.c
 torture/builtin-round-roundevenf128.c

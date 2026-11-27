@@ -1982,7 +1982,29 @@ impl Codegen {
             self.emit_instrument_func_enter();
         }
         let ends_ret = if let Some(body) = &f.body {
+            // noreturn 调用（abort/exit/_exit/_Exit/__builtin_trap/…）之后的
+            // 同级语句不可达，一格码都不发：torture/builtin-noret-1.c 是
+            // dg-do link，`abort(); link_failure();` 里 link_failure 的引用
+            // 必须消失（-O0 也如此，GCC 在 CFG 层就删不可达块）。
+            // `gen_block_items` 里有一份同形守卫，两处口径必须一致。
+            let mut dead = false;
             for item in &body.items {
+                if dead {
+                    match item {
+                        // 死代码里的语句不发射，除非带 label：C 允许 goto
+                        // 跳进死代码，标签及其后的代码必须照发。
+                        BlockItem::Stmt(s) => {
+                            if !Self::stmt_contains_label(s) {
+                                continue;
+                            }
+                            dead = false;
+                        },
+                        // 死代码里变量声明的初始化永不执行；函数声明/定义
+                        // 只是符号，照发（否则活代码引用它会链接失败）。
+                        BlockItem::Decl(Decl::Var(_)) => continue,
+                        BlockItem::Decl(_) => {},
+                    }
+                }
                 // 顶层声明的行号必须在这里记：本循环把 `BlockItem::Decl(Decl::Var)` 就地
                 // 展开（不经过 `gen_block_item`），而 `Stmt` 分支走 `gen_stmt` 自带行号。
                 // 缺了这一条，`int t = sink(0);` 这样的声明行在 `.debug_line` 里根本没有
@@ -1999,6 +2021,11 @@ impl Codegen {
                         let mark = self.save_sret_watermark();
                         self.gen_stmt(s);
                         self.restore_sret_watermark(mark);
+                        if let Stmt::Expr { e, .. } = s {
+                            if crate::semantics::call_is_noreturn(e) {
+                                dead = true;
+                            }
+                        }
                     },
                     BlockItem::Decl(Decl::Var(v)) => {
                         let mark = self.save_sret_watermark();

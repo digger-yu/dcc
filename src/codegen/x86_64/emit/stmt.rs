@@ -1708,12 +1708,35 @@ impl Codegen {
         // static local 的可见性也是块作用域的: 声明处绑定、出块还原。
         // 不还原就是「内层同名 static 胜出后一直霸着外层引用」(与 var_map 同构)。
         self.push_static_scope();
+        // noreturn 调用（abort/exit/_exit/_Exit/__builtin_trap/…）之后的
+        // 同级语句是不可达死代码，一格码都不发：torture/builtin-noret-1.c
+        // 是 dg-do link，`abort(); link_failure();` 里 link_failure 的引用
+        // 必须消失，-O0 也如此（GCC 在 CFG 层就删不可达块）。
+        // 带 label 的语句例外：C 允许 goto 跳进死代码，标签及其后的代码
+        // 必须照发（与 `lower_if_statement` 里「死臂里有人跳的标签」同口径）。
+        let mut dead = false;
         for it in items {
             // 每个 block-item 从当前水位开始, 结束时回收其新增槽位
             // (与 max_sret_bytes 静态扫描的 item 边界一一对应)。
             let mark = self.save_sret_watermark();
+            if dead {
+                let has_label = match it {
+                    BlockItem::Stmt(s) => Self::stmt_contains_label(s),
+                    BlockItem::Decl(_) => false,
+                };
+                if !has_label {
+                    self.restore_sret_watermark(mark);
+                    continue;
+                }
+                dead = false;
+            }
             self.gen_block_item(it);
             self.restore_sret_watermark(mark);
+            if let BlockItem::Stmt(Stmt::Expr { e, .. }) = it {
+                if crate::semantics::call_is_noreturn(e) {
+                    dead = true;
+                }
+            }
         }
         self.pop_static_scope();
     }

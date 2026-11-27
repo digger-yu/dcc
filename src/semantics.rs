@@ -964,6 +964,24 @@ pub fn expr_has_side_effects(e: &Expr) -> bool {
     }
 }
 
+/// 这个调用是否「按 C 库约定不返回」。`abort`/`exit`/`_exit`/`_Exit`
+/// 是 libc 的 noreturn 函数，GCC 即使只看得到 `extern void abort(void);`
+/// 这种无属性声明也照认（torture/builtin-noret-1.c/-2.c 正测这一点，
+/// `abort(); link_failure();` 里的死调用必须不发码）；
+/// `__builtin_trap`/`__builtin_unreachable` 按定义不返回。
+pub fn call_is_noreturn(e: &Expr) -> bool {
+    let Expr::Call { callee, .. } = e else {
+        return false;
+    };
+    let Expr::Ident { name, .. } = &**callee else {
+        return false;
+    };
+    matches!(
+        name.name.as_str(),
+        "abort" | "exit" | "_exit" | "_Exit" | "__builtin_trap" | "__builtin_unreachable"
+    )
+}
+
 /// 「值被丢弃」的语境下，这条表达式是否还有必须发出来的代码。
 ///
 /// 为什么不能拿 [`expr_has_side_effects`] 顶替：那个谓词回答的是「重复求值是否有害」，
