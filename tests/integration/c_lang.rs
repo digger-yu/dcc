@@ -1979,6 +1979,20 @@ fn var_alias_resolves_to_target() {
     }
 }
 
+/// 含 VLA 成员的结构体按值传参：形参是调用方对象的独立副本，大小为
+/// 运行时值（torture/pr92088-1）。按静态 8 字节传参会踩坏调用方栈。
+#[test]
+fn vm_struct_param_by_value() {
+    let src = include_str!("../fixtures/c/vm_struct_param.c");
+    for opt in ["-O0", "-O2"] {
+        let (out, exe) = run_compile_and_run_flags("vm-struct-param", src, &[opt]);
+        assert!(out.status.success(), "compile {opt}: {}", String::from_utf8_lossy(&out.stderr));
+        let rc = run_exe(&exe);
+        assert_eq!(rc, 0, "{opt}: VM 结构体形参的副本被写穿或内容不对");
+        let _ = fs::remove_file(&exe);
+    }
+}
+
 /// 直线内存转发（store → load）：pr2480 的跨成员存储、ssa-fre-61 的等值
 /// 别名存储、20040721-1 的双分支同值都在编译期折掉（link_error 无定义）；
 /// 位域/联合体打包成员与带调用的表达式是反向守门，代错即链接失败或

@@ -2466,8 +2466,24 @@ impl Codegen {
                 // 恒 512B 的向量带兜住这笔账，`vec_band_reserve` 改成「无向量
                 // 0 预留」后立刻变成 E1128。
                 let arg_slots: i64 = args.iter().map(|a| Self::complex_ld_slot(&a.ty())).sum();
-                Self::sret_probe(e, sret + arg_slots);
+                // VM 聚合实参的运行时副本：每个实参 3 个帧槽（源/副本/大小），
+                // 外加每次调用 1 个原 rsp 槽（见 `emit_sysv_call_inner_ex`）。
+                let vm_count = args
+                    .iter()
+                    .filter(|a| {
+                        let t = a.ty();
+                        Self::type_has_vla(&t)
+                            && matches!(&t, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _))
+                    })
+                    .count() as i64;
+                let vm_slots = if vm_count > 0 {
+                    Self::sret_slot_bytes(8) + vm_count * Self::sret_slot_bytes(24)
+                } else {
+                    0
+                };
+                Self::sret_probe(e, sret + arg_slots + vm_slots);
                 sret + arg_slots
+                    + vm_slots
                     + std::iter::once(callee.as_ref())
                         .map(Self::sret_bytes_expr)
                         .chain(args.iter().map(Self::sret_bytes_expr))

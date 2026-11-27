@@ -144,6 +144,8 @@ impl Codegen {
         // `_Bool` 形参：那条路径直接 `gen_expr(arg, 入参号)`，不经过下面的
         // 归一化点，传 512 会让被调方拿到被截断的低字节 0。
         let mut arg_eff_tys: Vec<Option<Type>> = Vec::with_capacity(args.len());
+        // 走「隐藏引用」约定的实参序号（见下方 VM 分支）。
+        let mut vm_args: Vec<usize> = Vec::new();
         let mut max_force_align = 8usize; // force_mem 区起始对齐 (至少 8)
         for (arg_idx, arg) in args.iter().enumerate() {
             // __builtin_va_arg_pack: 把当前函数已保存的变参 (reg_save_area +
@@ -246,6 +248,13 @@ impl Codegen {
             // 路径会把整个数组按值拷贝到参数暂存区, 导致
             // printf("%s", buf) 这类调用读到垃圾. 衰减为指针后
             // 走标量路径 gen_expr_decay 传地址.
+            // VM 聚合按值形参只有在被调方**声明了**该形参类型时才能用隐藏
+            // 引用约定：变参 / 无原型实参被调方按 SysV 内存类读取（va_arg
+            // 从 overflow 区拿整块内容），传 (地址, 大小) 会读成指针字节。
+            let vm_named = param_ty.as_ref().is_some_and(|t| {
+                Self::type_has_vla(t)
+                    && matches!(t, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _))
+            });
             let mut effective_ty = match param_ty.unwrap_or_else(|| arg.ty()) {
                 Type::Array(elem, _) => Type::Ptr(elem),
                 t => t,
@@ -274,6 +283,28 @@ impl Codegen {
                 continue;
             }
             let classes = Self::abi_classes(&effective_ty);
+            // VM 聚合（含 VLA 成员的 struct/union）按值传参：大小是运行时
+            // 值，静态出参区排不下。dcc 内部约定改用「隐藏引用」：传
+            // (调用方副本地址, 大小) 两个整数槽，被调方按 VLA 元数据三元组
+            // 绑定形参（见 `gen_params` 的 VM 分支）。GCC 也传地址，只是
+            // 大小由被调方按类型重算；这里把大小一并送去，免去在被调方
+            // 重新求值声明点的边界表达式。
+            if vm_named {
+                let mut pair = Vec::with_capacity(2);
+                for _ in 0..2 {
+                    if gp < gp_regs.len() {
+                        pair.push(ArgLoc::Gp(gp_regs[gp]));
+                        gp += 1;
+                    } else {
+                        pair.push(ArgLoc::Stack(stack));
+                        stack += 8;
+                    }
+                }
+                locs.push(pair);
+                arg_eff_tys.push(Some(effective_ty.clone()));
+                vm_args.push(arg_idx);
+                continue;
+            }
             // SysV all-or-nothing 拆分的唯一真源 (callee 形参采集共用同一函数):
             // 见 [`Codegen::aggregate_forces_memory`]。
             let force_mem = Self::aggregate_forces_memory(&classes, gp_regs.len() - gp, 8 - fp);
@@ -358,6 +389,11 @@ impl Codegen {
             arg_eff_tys.push(Some(effective_ty.clone()));
         }
 
+        // VM 聚合实参的运行时副本：大小是运行时值，静态出参区排不下，
+        // 也不能让被调方直接写在调用方的对象上（按值语义要求独立副本）。
+        // 先于静态出参区在栈上动态开块并整段拷贝，副本地址与大小记进
+        // 帧槽（r13 相对，动态下移 rsp 后仍可寻址），暂存阶段按两个
+        // 普通整数实参装载。
         let register_pieces = locs
             .iter()
             .flatten()
@@ -458,6 +494,49 @@ impl Codegen {
         // 动态对齐路径 (`and rsp, mask`) rsp 的临时值无法静态表示, 一律在
         // 结尾按恢复点写回。
         let shift_before = self.stack_shift;
+        // VM 聚合实参的副本在静态出参区**下推之前**开好：之后的 staging
+        // 偏移都以 `sub rsp, frame_bytes` 后的 rsp 为基准，动态块自然
+        // 落在出参区上方（被调方的活动区之下），两边互不覆盖。
+        let mut vm_arg_slots: Vec<(usize, i64, i64)> = Vec::new(); // (实参号, 副本地址槽, 大小槽)
+        let mut vm_rsp_save: Option<i64> = None;
+        if !vm_args.is_empty() {
+            let save = self.alloc_sret_slot(8);
+            self.mov(0, 4); // rax = rsp (动态开块前的栈顶)
+            self.store_stack(0, save);
+            vm_rsp_save = Some(save);
+        }
+        for &i in &vm_args {
+            let ty = arg_eff_tys[i].clone().expect("VM 实参类型");
+            let src_slot = self.alloc_sret_slot(8);
+            let ptr_slot = self.alloc_sret_slot(8);
+            let size_slot = self.alloc_sret_slot(8);
+            vm_arg_slots.push((i, ptr_slot, size_slot));
+            let arg = &args[i];
+            // 源地址 → rax。聚合 rvalue（Call/CompoundLit/条件表达式）的
+            // 交付约定本来就是缓冲地址，lvalue 则直接取址。
+            if !self.gen_lvalue_addr(arg, 0) {
+                self.gen_expr(arg, Self::EVAL_BASE);
+            }
+            self.store_stack(0, src_slot);
+            // 大小在调用方求值：声明点的边界表达式在这里是活的。
+            self.gen_sizeof_runtime(&ty, 0);
+            self.store_stack(0, size_slot);
+            // rsp -= align16(size)
+            self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, 0, 15)); // add rax, 15
+            self.emit_insn(&Insn::alu_rm_reg_imm32_b64(4, 0, !15)); // and rax, -16
+            self.emit_insn(&Insn::alu_rm_reg_reg(
+                crate::codegen::x86_64::opcode::AluOp::Sub,
+                crate::codegen::shared::asm_operand::Width::B64,
+                4, // rsp
+                0, // rax
+            )); // sub rsp, rax
+            self.mov(7, 4); // rdi = 副本区
+            self.store_stack(7, ptr_slot);
+            self.load_stack(6, src_slot); // rsi = 源
+            self.load_stack(1, size_slot); // rcx = 字节数
+            self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::Cld));
+            self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::RepMovsb));
+        }
         // 当 frame_align > 16 (例如 vector_size(32) 的 32 字节对齐参数),
         // 静态 sub frame_bytes 只能保证 rsp 16 对齐. 必须动态对齐 rsp 到
         // frame_align, 否则 force_mem 槽位的 32 对齐保证被破坏.
@@ -617,6 +696,24 @@ impl Codegen {
                 && matches!(effective_ty, Type::Float)
             {
                 effective_ty = Type::Double;
+            }
+            // VM 聚合实参：按预先备好的 (副本地址, 大小) 两个整数槽装载，
+            // 不再对原对象做任何按值展开。
+            if let Some(&(_, ptr_slot, size_slot)) =
+                vm_arg_slots.iter().find(|(idx, _, _)| *idx == arg_idx)
+            {
+                for (k, loc) in arg_locs.iter().enumerate() {
+                    self.load_stack(0, if k == 0 { ptr_slot } else { size_slot });
+                    match *loc {
+                        ArgLoc::Stack(off) => self.store_rsp_qword(0, off),
+                        loc => {
+                            self.store_rsp_qword(0, stage);
+                            staged.push((loc, stage, false, false));
+                            stage += 8;
+                        },
+                    }
+                }
+                continue;
             }
             let aggregate = matches!(effective_ty, Type::Int128 | Type::UInt128 | Type::Complex(_))
                 || matches!(
@@ -1471,6 +1568,16 @@ impl Codegen {
             ));
         } else {
             self.emit_add_rsp(frame_bytes as i64);
+        }
+        if let Some(save) = vm_rsp_save {
+            // VM 副本区整体退栈：直接回到动态开块前保存的 rsp。静态路径
+            // 的 `add frame_bytes` 也已包含在内（save 本来就是它的起点）。
+            self.load_stack(10, save);
+            self.emit_insn(&Insn::mov_rm_reg(
+                crate::codegen::shared::asm_operand::Width::B64,
+                4,  // rsp
+                10, // r10
+            ));
         }
         // 出参区已整体退掉: 无论走哪条路径, 都回到下推之前那个偏移。
         // (静态路径的 add 已让计数回零, 此处写回是幂等的; 动态路径必须靠它。)

@@ -1213,6 +1213,8 @@ impl Codegen {
             // `_Complex long double` 具名形参: (入站 real 偏移, 局部 real 偏移)。
             // imag 紧随各自 real +16。入口处用 fldt/fstpt 逐分量拷贝。
             let mut cld_param_stores: Vec<(i64, i64)> = Vec::new();
+            // VM 聚合形参的 stride 槽（运行时恒 0）：入口处清零。
+            let mut vm_param_zero_slots: Vec<i64> = Vec::new();
             let mut gp_idx = if has_sret { 1 } else { 0 };
             let mut fp_idx = 0usize;
             let mut stack_arg_off: i64 = 0;
@@ -1259,7 +1261,43 @@ impl Codegen {
                 // 8 字节 chunk 路径 (会破坏 tbyte)。
                 let is_cld_param = matches!(&p.ty, Type::Complex(inner)
                     if matches!(&inner.base, Type::LongDouble));
-                if is_cld_param {
+                // VM 聚合形参（含 VLA 成员的 struct/union）：大小是运行时值，
+                // 不能按静态 eightbyte 拆分。与 caller 约定交付 (副本地址,
+                // 大小) 两个整数槽（call.rs 的 VM 分支）；形参按 VLA 元数据
+                // 三元组绑定：[off]=调用方副本地址, [off+8]=stride(0),
+                // [off+16]=声明时大小。成员访问/聚合拷贝/`sizeof` 全走
+                // 现有 VM 局部路径，被调方不再需要重算边界表达式。
+                let is_vm_param = Self::type_has_vla(&p.ty)
+                    && matches!(&p.ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _));
+                if is_vm_param {
+                    let used_before = param_used_total;
+                    param_used_total += 24;
+                    let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots, top_cell);
+                    let off = -(used_before + hdr) - 16;
+                    if let Some(nm) = nm_opt {
+                        self.var_map.insert(nm.name.clone(), (off, p.ty.clone()));
+                        self.vla_offsets.insert(nm.name.clone(), off);
+                        vm_param_zero_slots.push(off + 8);
+                    }
+                    for k in 0..2 {
+                        let dst = off + k as i64 * 16;
+                        if gp_idx < 6 {
+                            let reg = arg_regs[gp_idx];
+                            gp_idx += 1;
+                            if nm_opt.is_some() {
+                                param_stores.push((reg, dst));
+                                self.variadic_named_gp += 1;
+                            }
+                        } else {
+                            let my_stack_off = stack_arg_off;
+                            stack_arg_off += 8;
+                            if nm_opt.is_some() {
+                                stack_param_stores.push((my_stack_off, dst));
+                                self.variadic_named_gp += 1;
+                            }
+                        }
+                    }
+                } else if is_cld_param {
                     let used_before = param_used_total;
                     param_used_total += 32;
                     let aligned = (stack_arg_off + 15) & !15;
@@ -1706,6 +1744,10 @@ impl Codegen {
             // 帧已建立 (r13 已设置), 现在存储参数到栈槽
             for (reg, off) in param_stores {
                 self.store_stack(reg, off);
+            }
+            for off in vm_param_zero_slots {
+                self.mov_imm(11, 0);
+                self.store_stack(11, off);
             }
             // 入站值 → 家号。上面的 callee-saved 保存已经完成（序言开头），现在写
             // 它们不会丢任何东西；与存栏同一批次，不依赖顺序（号集不相交）。
