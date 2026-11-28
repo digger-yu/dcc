@@ -1986,6 +1986,16 @@ fn vrp_eval_inst_range(
                     return Some(range);
                 }
             }
+            if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                if let Some(range) = vrp_masked_comparison_range(*op, l, r, m, defs) {
+                    return Some(range);
+                }
+            }
+            if matches!(op, BinOp::AndAnd | BinOp::OrOr) {
+                if let Some(range) = vrp_masked_logic_range(*op, l, r, m, defs) {
+                    return Some(range);
+                }
+            }
             vrp_bin_range(*op, l, r, m, dest_ty)
         },
         InstKind::Un { op, e } => vrp_un_range(*op, e, m, dest_ty),
@@ -2093,6 +2103,14 @@ fn vrp_value_eq_range(
         if !possible {
             return Some(VrpRange::point(if op == BinOp::Ne { 1 } else { 0 }));
         }
+        let masked = vrp_masked_alias_constraint(&v.name(), m, defs);
+        if let Some((mask, result_ranges)) = masked {
+            let satisfiable =
+                vrp_masked_source_satisfiable(v, VrpRange::point(target), mask, &result_ranges);
+            if !satisfiable {
+                return Some(VrpRange::point(if op == BinOp::Ne { 1 } else { 0 }));
+            }
+        }
     }
     None
 }
@@ -2165,6 +2183,55 @@ fn vrp_normalize_ranges(mut ranges: Vec<VrpRange>) -> Vec<VrpRange> {
 
 const VRP_MAX_CONDITION_CASES: usize = 64;
 
+fn vrp_logic_condition_cases(
+    op: BinOp,
+    taken: bool,
+    l: &Operand,
+    r: &Operand,
+    out: &VrpMap,
+    tracked: &HashSet<String>,
+    defs: &HashMap<String, InstKind>,
+    depth: u8,
+    budget: &mut usize,
+) -> Vec<VrpMap> {
+    let (Operand::Var(left), Operand::Var(right)) = (l, r) else {
+        return vec![out.clone()];
+    };
+    match (op, taken) {
+        (BinOp::AndAnd, true) | (BinOp::OrOr, false) => {
+            let first =
+                vrp_condition_cases(&left.name(), true, out, tracked, defs, depth + 1, budget);
+            first
+                .into_iter()
+                .flat_map(|m| {
+                    vrp_condition_cases(&right.name(), true, &m, tracked, defs, depth + 1, budget)
+                })
+                .collect()
+        },
+        (BinOp::AndAnd, false) => {
+            let mut cases =
+                vrp_condition_cases(&left.name(), false, out, tracked, defs, depth + 1, budget);
+            let first =
+                vrp_condition_cases(&left.name(), true, out, tracked, defs, depth + 1, budget);
+            cases.extend(first.into_iter().flat_map(|m| {
+                vrp_condition_cases(&right.name(), false, &m, tracked, defs, depth + 1, budget)
+            }));
+            cases
+        },
+        (BinOp::OrOr, true) => {
+            let mut cases =
+                vrp_condition_cases(&left.name(), true, out, tracked, defs, depth + 1, budget);
+            let first =
+                vrp_condition_cases(&left.name(), false, out, tracked, defs, depth + 1, budget);
+            cases.extend(first.into_iter().flat_map(|m| {
+                vrp_condition_cases(&right.name(), true, &m, tracked, defs, depth + 1, budget)
+            }));
+            cases
+        },
+        _ => vec![out.clone()],
+    }
+}
+
 fn vrp_condition_cases(
     name: &str,
     taken: bool,
@@ -2180,10 +2247,6 @@ fn vrp_condition_cases(
     *budget -= 1;
     let Some(InstKind::Bin { op, l, r }) = defs.get(name) else {
         return vec![out.clone()];
-    };
-    let operand_name = |operand: &Operand| match operand {
-        Operand::Var(v) => Some(v.name()),
-        _ => None,
     };
     match (*op, taken) {
         (BinOp::EqEq, false) | (BinOp::Ne, true) => {
@@ -2206,42 +2269,22 @@ fn vrp_condition_cases(
             }
             cases
         },
-        (BinOp::AndAnd, true) | (BinOp::OrOr, false) => {
-            let (Some(left), Some(right)) = (operand_name(l), operand_name(r)) else {
-                return vec![out.clone()];
-            };
-            let first = vrp_condition_cases(&left, true, out, tracked, defs, depth + 1, budget);
-            first
-                .into_iter()
-                .flat_map(|m| {
-                    vrp_condition_cases(&right, true, &m, tracked, defs, depth + 1, budget)
-                })
-                .collect()
-        },
-        (BinOp::AndAnd, false) => {
-            let (Some(left), Some(right)) = (operand_name(l), operand_name(r)) else {
-                return vec![out.clone()];
-            };
-            let mut cases =
-                vrp_condition_cases(&left, false, out, tracked, defs, depth + 1, budget);
-            let first = vrp_condition_cases(&left, true, out, tracked, defs, depth + 1, budget);
-            cases.extend(first.into_iter().flat_map(|m| {
-                vrp_condition_cases(&right, false, &m, tracked, defs, depth + 1, budget)
-            }));
-            cases
-        },
-        (BinOp::OrOr, true) => {
-            let (Some(left), Some(right)) = (operand_name(l), operand_name(r)) else {
-                return vec![out.clone()];
-            };
-            let mut cases = vrp_condition_cases(&left, true, out, tracked, defs, depth + 1, budget);
-            let first = vrp_condition_cases(&left, false, out, tracked, defs, depth + 1, budget);
-            cases.extend(first.into_iter().flat_map(|m| {
-                vrp_condition_cases(&right, true, &m, tracked, defs, depth + 1, budget)
-            }));
-            cases
+        (BinOp::AndAnd, _) | (BinOp::OrOr, _) => {
+            vrp_logic_condition_cases(*op, taken, l, r, out, tracked, defs, depth, budget)
         },
         _ => {
+            if matches!(
+                *op,
+                BinOp::EqEq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            ) {
+                if let Some(range) = vrp_bin_range(*op, l, r, out, &Type::Int) {
+                    if (taken && range == VrpRange::point(0))
+                        || (!taken && range == VrpRange::point(1))
+                    {
+                        return Vec::new();
+                    }
+                }
+            }
             let mut m = out.clone();
             vrp_refine_cmp(&mut m, *op, l, r, taken, tracked, defs);
             vec![m]
@@ -2369,6 +2412,334 @@ fn vrp_sign_and_source_ranges(
             .filter(|r| !r.is_empty())
             .collect(),
     )
+}
+
+fn vrp_masked_alias(
+    src_name: &str,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+) -> Option<(String, i128)> {
+    let mut found = None;
+    for name in m.keys() {
+        if name == src_name {
+            continue;
+        }
+        let Some(InstKind::Bin {
+            op: BinOp::And,
+            l,
+            r,
+        }) = defs.get(name)
+        else {
+            continue;
+        };
+        let mask = match (l, r) {
+            (Operand::Var(v), Operand::Int(mask)) if v.name() == src_name => Some(*mask),
+            (Operand::Int(mask), Operand::Var(v)) if v.name() == src_name => Some(*mask),
+            _ => None,
+        };
+        if let Some(mask) = mask {
+            if found.as_ref().is_none_or(|(n, _)| name < n) {
+                found = Some((name.clone(), mask));
+            }
+        }
+    }
+    found
+}
+
+fn vrp_masked_alias_constraint(
+    src_name: &str,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+) -> Option<(i128, Vec<VrpRange>)> {
+    let (alias, mask) = vrp_masked_alias(src_name, m, defs)?;
+    let initial = *m.get(&alias)?;
+    let mut best = vec![initial];
+    let mut best_width = initial.hi.wrapping_sub(initial.lo) as u128;
+    let mut tracked: HashSet<String> = m.keys().cloned().collect();
+    tracked.insert(src_name.to_string());
+    let mut facts: Vec<_> = m
+        .iter()
+        .filter(|(name, range)| {
+            name.as_str() != alias.as_str()
+                && name.as_str() != src_name
+                && range.lo == range.hi
+                && (range.lo == 0 || range.lo == 1)
+        })
+        .collect();
+    facts.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, range) in facts {
+        let mut budget = VRP_MAX_CONDITION_CASES;
+        let cases = vrp_condition_cases(name, range.lo != 0, m, &tracked, defs, 0, &mut budget);
+        if cases.iter().any(|case| !case.contains_key(&alias)) {
+            continue;
+        }
+        let candidate = vrp_normalize_ranges(
+            cases
+                .into_iter()
+                .filter_map(|case| {
+                    let range = case.get(&alias)?.meet(initial);
+                    (!range.is_empty()).then_some(range)
+                })
+                .collect(),
+        );
+        if candidate.is_empty() {
+            continue;
+        }
+        let width = candidate
+            .iter()
+            .map(|r| r.hi.wrapping_sub(r.lo) as u128)
+            .sum::<u128>();
+        if width < best_width || (width == best_width && candidate.len() > best.len()) {
+            best = candidate;
+            best_width = width;
+        }
+    }
+    Some((mask, best))
+}
+
+fn vrp_unsigned_type_ranges(range: VrpRange, bits: usize) -> Vec<VrpRange> {
+    let modulus = 1i128 << bits;
+    let max = modulus - 1;
+    let mut ranges = Vec::new();
+    if range.lo < 0 {
+        let lo = range.lo.max(-modulus);
+        let hi = range.hi.min(-1);
+        if lo <= hi {
+            ranges.push(VrpRange {
+                lo: lo + modulus,
+                hi: hi + modulus,
+            });
+        }
+    }
+    if range.hi >= 0 {
+        let lo = range.lo.max(0);
+        let hi = range.hi.min(max);
+        if lo <= hi {
+            ranges.push(VrpRange { lo, hi });
+        }
+    }
+    vrp_normalize_ranges(ranges)
+}
+
+fn vrp_fixed_bits_in_range(
+    value: i128,
+    mask: i128,
+    lo: i128,
+    hi: i128,
+    bit: i32,
+    tight_lo: bool,
+    tight_hi: bool,
+) -> bool {
+    if bit < 0 {
+        return true;
+    }
+    let lo_bit = (lo >> bit) & 1;
+    let hi_bit = (hi >> bit) & 1;
+    let fixed = (mask >> bit) & 1 != 0;
+    let value_bit = (value >> bit) & 1;
+    for candidate in 0..=1 {
+        if fixed && candidate != value_bit {
+            continue;
+        }
+        if tight_lo && candidate < lo_bit {
+            continue;
+        }
+        if tight_hi && candidate > hi_bit {
+            continue;
+        }
+        if vrp_fixed_bits_in_range(
+            value,
+            mask,
+            lo,
+            hi,
+            bit - 1,
+            tight_lo && candidate == lo_bit,
+            tight_hi && candidate == hi_bit,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn vrp_masked_source_satisfiable(
+    src: &SsaVar,
+    base: VrpRange,
+    mask: i128,
+    result_ranges: &[VrpRange],
+) -> bool {
+    let Some(bits) = type_bits(&src.ty) else {
+        return true;
+    };
+    if bits == 0 || bits > 64 || matches!(src.ty, Type::Bool) {
+        return true;
+    }
+    let mask = mask & ((1i128 << bits) - 1);
+    let mut values = vec![0i128];
+    for bit in 0..bits {
+        let bit_value = 1i128 << bit;
+        if mask & bit_value == 0 {
+            continue;
+        }
+        let len = values.len();
+        for i in 0..len {
+            values.push(values[i] + bit_value);
+        }
+        if values.len() > 256 {
+            return true;
+        }
+    }
+    let source_ranges = vrp_unsigned_type_ranges(base, bits);
+    let result_ranges = vrp_normalize_ranges(
+        result_ranges
+            .iter()
+            .flat_map(|range| vrp_unsigned_type_ranges(*range, bits))
+            .collect(),
+    );
+    for source in source_ranges {
+        for result in &result_ranges {
+            for value in &values {
+                if *value < result.lo
+                    || *value > result.hi
+                    || !vrp_fixed_bits_in_range(
+                        *value,
+                        mask,
+                        source.lo,
+                        source.hi,
+                        bits as i32 - 1,
+                        true,
+                        true,
+                    )
+                {
+                    continue;
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn vrp_masked_comparison_range(
+    op: BinOp,
+    l: &Operand,
+    r: &Operand,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+) -> Option<VrpRange> {
+    let (op, value, constant) = match (l, r) {
+        (Operand::Var(_), Operand::Int(_)) => (op, l, r),
+        (Operand::Int(_), Operand::Var(_)) => (
+            match op {
+                BinOp::Lt => BinOp::Gt,
+                BinOp::Le => BinOp::Ge,
+                BinOp::Gt => BinOp::Lt,
+                BinOp::Ge => BinOp::Le,
+                _ => return None,
+            },
+            r,
+            l,
+        ),
+        _ => return None,
+    };
+    let Operand::Var(v) = value else {
+        return None;
+    };
+    let Operand::Int(constant) = constant else {
+        return None;
+    };
+    let base = vrp_operand_range(value, m)?;
+    let target = mask_to_type(*constant, &v.ty);
+    let (mask, result_ranges) = vrp_masked_alias_constraint(&v.name(), m, defs)?;
+    let (true_lo, true_hi, false_lo, false_hi) = match op {
+        BinOp::Lt => (base.lo, base.hi.min(target - 1), base.lo.max(target), base.hi),
+        BinOp::Le => (base.lo, base.hi.min(target), base.lo.max(target + 1), base.hi),
+        BinOp::Gt => (base.lo.max(target + 1), base.hi, base.lo, base.hi.min(target)),
+        BinOp::Ge => (base.lo.max(target), base.hi, base.lo, base.hi.min(target - 1)),
+        _ => return None,
+    };
+    let true_range = VrpRange {
+        lo: true_lo,
+        hi: true_hi,
+    };
+    let false_range = VrpRange {
+        lo: false_lo,
+        hi: false_hi,
+    };
+    let true_possible = !true_range.is_empty()
+        && vrp_masked_source_satisfiable(v, true_range, mask, &result_ranges);
+    if !true_possible {
+        return Some(VrpRange::point(0));
+    }
+    let false_possible = !false_range.is_empty()
+        && vrp_masked_source_satisfiable(v, false_range, mask, &result_ranges);
+    if !false_possible {
+        return Some(VrpRange::point(1));
+    }
+    None
+}
+
+fn vrp_find_masked_source(
+    operand: &Operand,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+    depth: u8,
+) -> Option<SsaVar> {
+    let Operand::Var(v) = operand else {
+        return None;
+    };
+    if vrp_masked_alias(&v.name(), m, defs).is_some() {
+        return Some(v.clone());
+    }
+    if depth >= 16 {
+        return None;
+    }
+    match defs.get(&v.name())? {
+        InstKind::Bin { l, r, .. } => vrp_find_masked_source(l, m, defs, depth + 1)
+            .or_else(|| vrp_find_masked_source(r, m, defs, depth + 1)),
+        InstKind::Un { e, .. } | InstKind::Cast { e, .. } => {
+            vrp_find_masked_source(e, m, defs, depth + 1)
+        },
+        _ => None,
+    }
+}
+
+fn vrp_masked_logic_range(
+    op: BinOp,
+    l: &Operand,
+    r: &Operand,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+) -> Option<VrpRange> {
+    if !matches!(op, BinOp::AndAnd | BinOp::OrOr) {
+        return None;
+    }
+    let src =
+        vrp_find_masked_source(l, m, defs, 0).or_else(|| vrp_find_masked_source(r, m, defs, 0))?;
+    let full = vrp_full_range(&src.ty)?;
+    let mut tracked: HashSet<String> = m.keys().cloned().collect();
+    tracked.insert(src.name());
+    let possible = |taken| {
+        let mut budget = VRP_MAX_CONDITION_CASES;
+        let cases = vrp_logic_condition_cases(op, taken, l, r, m, &tracked, defs, 0, &mut budget);
+        cases.iter().any(|case| {
+            let base = case.get(&src.name()).copied().unwrap_or(full);
+            let Some((mask, result_ranges)) = vrp_masked_alias_constraint(&src.name(), case, defs)
+            else {
+                return true;
+            };
+            vrp_masked_source_satisfiable(&src, base, mask, &result_ranges)
+        })
+    };
+    let true_possible = possible(true);
+    let false_possible = possible(false);
+    if !true_possible {
+        Some(VrpRange::point(0))
+    } else if !false_possible {
+        Some(VrpRange::point(1))
+    } else {
+        None
+    }
 }
 
 fn vrp_alias_source_ranges(
@@ -6304,6 +6675,212 @@ void signed_zero_reachable(int s)
             ("signed_nonzero_reachable", 1),
             ("signed_zero_impossible", 0),
             ("signed_zero_reachable", 1),
+        ] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func).unwrap();
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn vrp_folds_masked_value_conditions() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+void link_error(void) __attribute__((noreturn));
+void unsigned_nonzero_impossible(unsigned int s)
+{
+  if ((s & 0x3cc0U) != 0)
+    if (s == 0 || s == 0x20 || s == 0x3f)
+      link_error ();
+}
+void unsigned_nonzero_reachable(unsigned int s)
+{
+  if ((s & 0x3cc0U) != 0)
+    if (s == 0x40)
+      link_error ();
+}
+void unsigned_zero_impossible(unsigned int s)
+{
+  if ((s & 0x3cc0U) == 0)
+    if (s == 0x40)
+      link_error ();
+}
+void unsigned_zero_reachable(unsigned int s)
+{
+  if ((s & 0x3cc0U) == 0)
+    if (s == 0)
+      link_error ();
+}
+void unsigned_equal_impossible(unsigned int s)
+{
+  if ((s & 0x3cc0U) == 0x3cc0U)
+    if (s <= 0x3cbfU)
+      link_error ();
+}
+void unsigned_equal_reachable(unsigned int s)
+{
+  if ((s & 0x3cc0U) == 0x3cc0U)
+    if (s == 0x3cc0U || s == 0xffffffffU)
+      link_error ();
+}
+void unsigned_ge_impossible(unsigned int s)
+{
+  if ((s & 0x3cc0U) >= 0x1cc0U)
+    if (s <= 0x1cbfU)
+      link_error ();
+}
+void unsigned_ge_reachable(unsigned int s)
+{
+  if ((s & 0x3cc0U) >= 0x1cc0U)
+    if (s == 0x1cc0U)
+      link_error ();
+}
+void unsigned_gt_impossible(unsigned int s)
+{
+  if ((s & 0x3cc0U) > 0x1cc0U)
+    if (s <= 0x1fffU)
+      link_error ();
+}
+void unsigned_gt_reachable(unsigned int s)
+{
+  if ((s & 0x3cc0U) > 0x1cc0U)
+    if (s == 0x3cc0U)
+      link_error ();
+}
+void signed_or_impossible(int s)
+{
+  if ((s & 0x3cc0) != 0)
+    if (s == 0 || s == 0x20 || s == 0x3f)
+      link_error ();
+}
+void signed_or_reachable(int s)
+{
+  if ((s & 0x3cc0) != 0)
+    if (s == 0x40)
+      link_error ();
+}
+void signed_and_impossible(int s)
+{
+  if ((s & 0x3cc0) == 0)
+    if (s >= -15552 && s < 0)
+      link_error ();
+}
+void signed_and_reachable(int s)
+{
+  if ((s & 0x3cc0) != 0)
+    if (s >= -15552 && s < 0)
+      link_error ();
+}
+void signed_mask_eq_impossible(int s)
+{
+  if ((s & (-0x1000 << 16)) == (-0x1000 << 16))
+    if (s >= 0)
+      link_error ();
+}
+void signed_mask_eq_reachable(int s)
+{
+  if ((s & (-0x1000 << 16)) == (-0x1000 << 16))
+    if (s == (-0x1000 << 16))
+      link_error ();
+}
+void signed_mask_ne_impossible(int s)
+{
+  if ((s & (-0x1000 << 16)) != (-0x1000 << 16))
+    if (s >= (-0x1000 << 16) && s < 0)
+      link_error ();
+}
+void signed_mask_ne_reachable(int s)
+{
+  if ((s & (-0x1000 << 16)) != (-0x1000 << 16))
+    if (s == 0)
+      link_error ();
+}
+void signed_ordered_impossible(int s)
+{
+  if ((s & 0x3cc0) >= 0x1cc0)
+    if (s >= 0 && s <= 0x1cbf)
+      link_error ();
+}
+void signed_ordered_reachable(int s)
+{
+  if ((s & 0x3cc0) >= 0x1cc0)
+    if (s == 0x1cc0)
+      link_error ();
+}
+void sparse_gt_impossible(unsigned int s)
+{
+  if ((s & (0xe071U << 16)) > (0xb030U << 16))
+    if (s <= ((0xc000U << 16) - 1))
+      link_error ();
+}
+void sparse_gt_reachable(unsigned int s)
+{
+  if ((s & (0xe071U << 16)) > (0xb030U << 16))
+    if (s == (0xc000U << 16))
+      link_error ();
+}
+void signed_sparse_gt_impossible(int s)
+{
+  if ((s & ((-0x1f8f) << 16)) > ((-0x4fd0) << 16))
+    if (s <= ((-0x4000 << 16) - 1))
+      link_error ();
+}
+void signed_sparse_gt_reachable(int s)
+{
+  if ((s & ((-0x1f8f) << 16)) > ((-0x4fd0) << 16))
+    if (s == (-0x4000 << 16))
+      link_error ();
+}
+"#,
+            "masked-value-range.c",
+        );
+        for (name, expected) in [
+            ("unsigned_nonzero_impossible", 0),
+            ("unsigned_nonzero_reachable", 1),
+            ("unsigned_zero_impossible", 0),
+            ("unsigned_zero_reachable", 1),
+            ("unsigned_equal_impossible", 0),
+            ("unsigned_equal_reachable", 1),
+            ("unsigned_ge_impossible", 0),
+            ("unsigned_ge_reachable", 1),
+            ("unsigned_gt_impossible", 0),
+            ("unsigned_gt_reachable", 1),
+            ("signed_or_impossible", 0),
+            ("signed_or_reachable", 1),
+            ("signed_and_impossible", 0),
+            ("signed_and_reachable", 1),
+            ("signed_mask_eq_impossible", 0),
+            ("signed_mask_eq_reachable", 1),
+            ("signed_mask_ne_impossible", 0),
+            ("signed_mask_ne_reachable", 1),
+            ("signed_ordered_impossible", 0),
+            ("signed_ordered_reachable", 1),
+            ("sparse_gt_impossible", 0),
+            ("sparse_gt_reachable", 1),
+            ("signed_sparse_gt_impossible", 0),
+            ("signed_sparse_gt_reachable", 1),
         ] {
             let func = prog
                 .decls
