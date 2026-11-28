@@ -484,7 +484,7 @@ impl FloatConst {
             FloatConst::F32(f) => f == 0.0,
             FloatConst::F64(f) => f == 0.0,
             FloatConst::LongDouble(ref b) => crate::float80::is_zero(b),
-            FloatConst::Float128(ref b) => b.iter().all(|&x| x == 0),
+            FloatConst::Float128(ref b) => b[15] & 0x7f == 0 && b[..15].iter().all(|&x| x == 0),
         }
     }
 
