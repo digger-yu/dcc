@@ -181,6 +181,8 @@ pub struct FuncDecl {
     pub target_clones: Vec<String>,
     /// __attribute__((returns_nonnull))
     pub returns_nonnull: bool,
+    /// __attribute__((nonnull)) 展开后的零基形参下标。
+    pub nonnull_params: Vec<usize>,
     /// __attribute__((constructor(N))) / __attribute__((destructor(N)))
     pub ctor_priority: Option<u16>,
     pub dtor_priority: Option<u16>,

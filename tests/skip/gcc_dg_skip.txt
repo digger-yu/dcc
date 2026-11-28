@@ -81,7 +81,6 @@ tree-ssa/alias-13.c
 tree-ssa/log_exp.c
 tree-ssa/loop-37.c
 tree-ssa/modref-10.c
-tree-ssa/pr21582.c
 
 # (c) CCP / DCE / DSE / 复制传播 / FRE / LIM
 tree-ssa/ssa-ccp-33.c

@@ -739,6 +739,40 @@ fn attr_returns_nonnull_runtime_check() {
 }
 
 #[test]
+#[cfg(unix)]
+fn attr_nonnull_params_fold_inlined_guards_but_keep_nullable_params() {
+    let src = r#"
+        void link_error(void);
+        static inline void do_thing(char *s, int *p, char *q)
+        {
+            if (!s || !q)
+                link_error();
+            if (p)
+                *p = 3;
+        }
+        void __attribute__((nonnull(1, 3)))
+        do_other_thing(char *s, int *p, char *q)
+        {
+            do_thing(s, p, q);
+        }
+        int main(void)
+        {
+            int value = 0;
+            do_other_thing("x", &value, "y");
+            if (value != 3)
+                return 1;
+            do_other_thing("x", 0, "y");
+            return 0;
+        }
+    "#;
+    let (output, exe) = run_compile_and_run_flags("attr-nonnull-params", src, &["-O2"]);
+    assert!(output.status.success(), "compile: {}", String::from_utf8_lossy(&output.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "nonnull parameter guards failed: {rc}");
+    let _ = fs::remove_file(exe);
+}
+
+#[test]
 fn format_attr_warns_on_missing_arg() {
     let src = "__attribute__((format(printf, 1, 2))) void p(const char *f, ...);\n\
                int main(void) { p(\"%d %d\", 1); return 0; }\n";

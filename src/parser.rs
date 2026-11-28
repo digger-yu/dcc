@@ -38,6 +38,8 @@ struct ParsedAttrs {
     copy_fn: Option<String>,
     /// __attribute__((returns_nonnull))
     returns_nonnull: bool,
+    /// None 表示没有该属性；Some(empty) 表示所有指针形参都非空。
+    nonnull_params: Option<Vec<usize>>,
     /// __attribute__((constructor(N))) / __attribute__((destructor(N)))
     ctor_priority: Option<u16>,
     dtor_priority: Option<u16>,
@@ -204,6 +206,14 @@ impl ParsedAttrs {
         mb!(is_constructor);
         mb!(is_destructor);
         mb!(returns_nonnull);
+        if let Some(mut extra) = other.nonnull_params {
+            match &mut self.nonnull_params {
+                Some(current) if current.is_empty() => {},
+                Some(current) if extra.is_empty() => *current = Vec::new(),
+                Some(current) => current.append(&mut extra),
+                None => self.nonnull_params = Some(extra),
+            }
+        }
         mb!(is_retain);
         mb!(is_used);
         mb!(is_flatten);
@@ -1967,6 +1977,33 @@ impl<'a> Parser<'a> {
                                     break;
                                 }
                             }
+                        }
+                    },
+                    "nonnull" => {
+                        self.advance();
+                        let mut indices = Vec::new();
+                        if self.cur.kind == TokKind::LParen {
+                            self.advance();
+                            while self.cur.kind != TokKind::RParen && self.cur.kind != TokKind::Eof
+                            {
+                                if let Some(index) = self.attr_uint_arg() {
+                                    if index > 0 {
+                                        indices.push(index as usize - 1);
+                                    }
+                                }
+                                if self.cur.kind == TokKind::Comma {
+                                    self.advance();
+                                }
+                            }
+                            if self.cur.kind == TokKind::RParen {
+                                self.advance();
+                            }
+                        }
+                        match &mut attrs.nonnull_params {
+                            Some(current) if current.is_empty() => {},
+                            Some(current) if indices.is_empty() => *current = Vec::new(),
+                            Some(current) => current.append(&mut indices),
+                            None => attrs.nonnull_params = Some(indices),
                         }
                     },
                     "retain" => {
@@ -5413,6 +5450,7 @@ impl<'a> Parser<'a> {
             // types, which resets last_variadic to false.
             self.last_variadic = saved_is_variadic;
             // 恢复外层函数的 in_function 状态
+            let nonnull_params = Self::resolve_nonnull_params(&params, &attrs);
             if is_nested_func {
                 // 将嵌套函数体内的 locals 展平为单 HashMap (供 collect_upvars 使用)
                 // 仅展平本函数自己的作用域 (参数 + 函数体), 跳过解析期间
@@ -5487,6 +5525,7 @@ impl<'a> Parser<'a> {
                     ret_ty: ty,
                     name: name_for_decl,
                     params,
+                    nonnull_params,
                     body,
                     span: sp,
                     is_extern: storage.is_extern,
@@ -5571,6 +5610,7 @@ impl<'a> Parser<'a> {
                     ret_ty: ty,
                     name: name_for_decl,
                     params,
+                    nonnull_params,
                     body,
                     span: sp,
                     is_extern: storage.is_extern,
@@ -6601,6 +6641,7 @@ impl<'a> Parser<'a> {
                 return Some(vec![Decl::Func(FuncDecl {
                     ret_ty,
                     name,
+                    nonnull_params: Self::resolve_nonnull_params(&inner_params, &attrs),
                     params: inner_params,
                     body,
                     span: sp,
@@ -6726,6 +6767,7 @@ impl<'a> Parser<'a> {
             return Some(vec![Decl::Func(FuncDecl {
                 ret_ty: ptr_ty,
                 name,
+                nonnull_params: Self::resolve_nonnull_params(&inner_params, &attrs),
                 params: inner_params,
                 body,
                 span: sp,
@@ -10894,6 +10936,32 @@ impl<'a> Parser<'a> {
             },
             Designator::Field(_) => {},
         }
+    }
+
+    fn resolve_nonnull_params(params: &[Param], attrs: &ParsedAttrs) -> Vec<usize> {
+        let Some(requested) = &attrs.nonnull_params else {
+            return Vec::new();
+        };
+        if requested.is_empty() {
+            return params
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| matches!(&p.ty, Type::Ptr(_)))
+                .map(|(index, _)| index)
+                .collect();
+        }
+        let mut indices: Vec<usize> = requested
+            .iter()
+            .copied()
+            .filter(|index| {
+                params
+                    .get(*index)
+                    .is_some_and(|p| matches!(&p.ty, Type::Ptr(_)))
+            })
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        indices
     }
 
     /// 属性里的数值实参：可以是字面量，也可以是**常量表达式**。必须是常量表达式：

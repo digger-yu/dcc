@@ -410,6 +410,7 @@ mod tests {
             no_sanitize: vec![],
             target_clones: vec![],
             returns_nonnull: false,
+            nonnull_params: Vec::new(),
             ctor_priority: None,
             dtor_priority: None,
             is_retain: false,
