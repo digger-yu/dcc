@@ -1763,7 +1763,7 @@ fn ubsan_field(name: &str, ty: Type, offset: usize) -> Field {
 }
 
 fn ubsan_anon_struct(fields: Vec<Field>, align: usize) -> Type {
-    Type::Struct(String::new(), Arc::new(fields), align, false)
+    Type::Struct(String::new(), Arc::new(fields), align, false, false)
 }
 
 fn ubsan_source_location_ty() -> Type {
@@ -1867,7 +1867,7 @@ fn ubsan_type_display_name(ty: &Type) -> String {
         Type::LongDouble => "long double".into(),
         Type::Ptr(inner) => format!("{} *", ubsan_type_display_name(&inner.base)),
         Type::Array(inner, _) => format!("{} []", ubsan_type_display_name(&inner.base)),
-        Type::Struct(name, _, _, _) | Type::Union(name, _, _, _) | Type::Enum(name, _, _) => {
+        Type::Struct(name, _, _, _, _) | Type::Union(name, _, _, _, _) | Type::Enum(name, _, _) => {
             if name.is_empty() {
                 "struct".into()
             } else {

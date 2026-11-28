@@ -240,7 +240,7 @@ impl ArmCodegen {
                     // ptr->member: expr.ty() 是指针或数组, 取元素类型
                     match expr.ty() {
                         Type::Ptr(inner) | Type::Array(inner, _) => match &inner.base {
-                            Type::Struct(name, _, _, _) | Type::Union(name, _, _, false) => {
+                            Type::Struct(name, _, _, _, _) | Type::Union(name, _, _, false, _) => {
                                 Some(name.clone())
                             },
                             _ => None,
@@ -250,7 +250,7 @@ impl ArmCodegen {
                 } else {
                     // s.member: expr.ty() 是结构体/联合体本身
                     match expr.ty() {
-                        Type::Struct(name, _, _, _) | Type::Union(name, _, _, false) => {
+                        Type::Struct(name, _, _, _, _) | Type::Union(name, _, _, false, _) => {
                             Some(name.clone())
                         },
                         _ => None,

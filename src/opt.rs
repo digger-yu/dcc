@@ -83,9 +83,8 @@ fn trace_inline_decision(callee: &str, decision: &str, reason: &str) {
 /// 按 -O 级别运行 IR 优化。
 ///
 /// 优化语义约束:
-/// - `-fno-strict-aliasing` (默认): 不做类型双关假设 (TBAA). 当前别名分析
-///   (Steensgaard) 是类型不敏感的, 不区分不同指针类型的别名关系, 已
-///   保守处理. 未来若添加 TBAA 需检查 target.strict_aliasing.
+/// - `-fno-strict-aliasing`: 关闭标量记录字段存储转发中的跨类型不别名推断。
+///   其余别名分析仍保持类型不敏感和保守。
 /// - `-fno-strict-overflow` (默认): 不假设有符号溢出为未定义行为. 常量折
 ///   叠使用 wrapping 算术, 循环优化不做基于无溢出的范围推断. 未来若添
 ///   加基于有符号溢出 UB 的优化需检查 target.strict_overflow.
@@ -3878,7 +3877,7 @@ fn collect_vla_dim_names_ty(ty: &Type, out: &mut std::collections::HashSet<Strin
             }
             collect_vla_dim_names_ty(&elem.base, out);
         },
-        Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
+        Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => {
             for f in fields.iter() {
                 collect_vla_dim_names_ty(&f.ty, out);
             }
@@ -14733,7 +14732,8 @@ fn type_has_vla_dim_in(
         | crate::ast::Type::Complex(elem)
         | crate::ast::Type::Imaginary(elem)
         | crate::ast::Type::Atomic(elem) => type_has_vla_dim_in(&elem.base, seen),
-        crate::ast::Type::Struct(_, fields, _, _) | crate::ast::Type::Union(_, fields, _, _) => {
+        crate::ast::Type::Struct(_, fields, _, _, _)
+        | crate::ast::Type::Union(_, fields, _, _, _) => {
             // `Arc::as_ptr` 就是「这份字段表」的身份：同一定义在所有引用点共享同一
             // Arc，指针相同即已查过。命中环或共享路径时返回 false 不丢信息 ——
             // 环里若真有 VLA，沿环第一次出现的那个节点已经把其余字段走完并返回 true。
@@ -19589,12 +19589,17 @@ mod tests {
             }
         }
         fn diamond(leaf: Type) -> Type {
-            let mut ty =
-                Type::Struct("leaf".into(), std::sync::Arc::new(vec![field("v", leaf)]), 8, false);
+            let mut ty = Type::Struct(
+                "leaf".into(),
+                std::sync::Arc::new(vec![field("v", leaf)]),
+                8,
+                false,
+                false,
+            );
             for i in 0..64 {
                 let next = ty.clone();
                 let fields = std::sync::Arc::new(vec![field("a", next.clone()), field("b", next)]);
-                ty = Type::Struct(format!("l{i}"), fields, 8, false);
+                ty = Type::Struct(format!("l{i}"), fields, 8, false, false);
             }
             ty
         }

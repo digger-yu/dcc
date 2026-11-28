@@ -59,8 +59,8 @@ impl Codegen {
                 // 声明时绑定槽, 不用当前变量值重算 (C11 6.2.4p7;
                 // 20041218-2: 声明后 n++ 不影响 sizeof(struct s))
                 let vm_key = match ty {
-                    Type::Struct(n, _, _, false) => Some(format!("struct:{}", n)),
-                    Type::Union(n, _, _, false) => Some(format!("union:{}", n)),
+                    Type::Struct(n, _, _, false, _) => Some(format!("struct:{}", n)),
+                    Type::Union(n, _, _, false, _) => Some(format!("union:{}", n)),
                     _ => None,
                 };
                 if let Some(k) = vm_key {

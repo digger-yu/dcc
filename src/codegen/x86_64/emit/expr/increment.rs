@@ -423,12 +423,12 @@ impl super::super::super::Codegen {
                     expr_ty
                 };
                 match &target_ty {
-                    Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => {
+                    Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => {
                         find_field(fields, &field.name).and_then(|(f, extra)| {
                             f.bit_width.map(|bw| {
                                 // SSO 大端：容器读写时按字节序翻转（位序已在布局阶段镜像）。
                                 let sso = match &target_ty {
-                                    Type::Struct(_, _, _, r) | Type::Union(_, _, _, r) => *r,
+                                    Type::Struct(_, _, _, r, _) | Type::Union(_, _, _, r, _) => *r,
                                     _ => false,
                                 };
                                 (

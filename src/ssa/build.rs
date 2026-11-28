@@ -215,7 +215,10 @@ impl Builder {
             return false;
         }
         self.is_local_object(name)
-            && !matches!(ty, Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _))
+            && !matches!(
+                ty,
+                Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
+            )
     }
 
     /// 为一个「不是局部的名字」发出取址指令, 返回它的地址操作数。
@@ -281,8 +284,10 @@ impl Builder {
         // `lower_expr_into`（定义一个聚合类型的 SSA 变量），不走 Store。
         // 与其「只写一半」，不如让整个函数放弃 SSA 化，留在 AST 通道上由
         // gen_struct_assign 正确处理 —— 与不可降级表达式、不认识左值同一条规则。
-        if matches!(obj_ty, Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _))
-        {
+        if matches!(
+            obj_ty,
+            Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
+        ) {
             self.unsupported("聚合对象的整体赋值无法在 IR 里表达");
             return value;
         }
@@ -293,7 +298,7 @@ impl Builder {
         // 这里用 Cast 而不是回读内存：不增加可观察访问（volatile 全局也安全）。
         let is_scalar = !matches!(
             obj_ty,
-            Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)
+            Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
         );
         let value_ty = match &value {
             Operand::Var(v) => Some(v.ty.clone()),
@@ -577,7 +582,7 @@ impl Builder {
             other => other,
         };
         let fields = match struct_ty {
-            Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => fields,
+            Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => fields,
             _ => return false,
         };
         crate::ast::find_field(fields, &field.name).is_some_and(|(f, _)| f.bit_width.is_some())
@@ -653,7 +658,10 @@ impl Builder {
         span: &Span,
     ) -> Option<(Operand, Operand)> {
         let ty = lv.ty();
-        if matches!(ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _) | Type::Array(_, _)) {
+        if matches!(
+            ty,
+            Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _) | Type::Array(_, _)
+        ) {
             // 聚合左值没有标量 RMW 语义（`(*ps)++` 不合法），落到这里说明形态意外，
             // 保守退 SSA而不是猜一个宽度。
             return None;
@@ -820,8 +828,8 @@ impl Builder {
                         // 它们的子访问 (IndexLoad/MemberLoad) 已带 is_volatile 标志
                         match ty {
                             Type::Array(_, _)
-                            | Type::Struct(_, _, _, _)
-                            | Type::Union(_, _, _, _) => {
+                            | Type::Struct(_, _, _, _, _)
+                            | Type::Union(_, _, _, _, _) => {
                                 return Operand::Var(v);
                             },
                             _ => {},
@@ -980,7 +988,9 @@ impl Builder {
                         // 它们的子访问 (IndexStore/MemberStore) 已带 is_volatile 标志
                         let is_scalar = !matches!(
                             var_ty,
-                            Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)
+                            Type::Array(_, _)
+                                | Type::Struct(_, _, _, _, _)
+                                | Type::Union(_, _, _, _, _)
                         );
                         if is_scalar {
                             let ro = self.lower_expr(r);

@@ -838,7 +838,7 @@ impl Codegen {
     pub(crate) fn emit_index_scale(&mut self, es: i32, arr: &Expr, elem_ty: &Type) {
         // Ptr(VM struct) 索引: 元素大小是运行时值 (sizeof 语义), 不能用
         // 编译期 size() 回退值; es==1 早退前先判定, 避免回退值 1 漏乘
-        if matches!(elem_ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _))
+        if matches!(elem_ty, Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _))
             && elem_ty.has_vla()
         {
             if let Some(slot) = self.vm_size_slot(elem_ty) {
@@ -1908,7 +1908,7 @@ impl Codegen {
         let sn = s < 4 && matches!(t, Type::Enum(_, _, Some(u)) if Self::is_signed_int(&u.base));
         // For struct/union types, treat as unsigned to avoid
         // sign-extension loads that truncate the value.
-        let is_struct = matches!(t, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _));
+        let is_struct = matches!(t, Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _));
         (s, signed(t) && !is_struct, sn, is_struct)
     }
     /// 名字 → 家：**唯一的读入口**（取代「先查 `var_map` 再查 `homes`」

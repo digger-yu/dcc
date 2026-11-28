@@ -41,7 +41,7 @@ fn is_signed_int(ty: &Type) -> bool {
 /// Byte offset of a named field inside a struct/union type (0 if not found).
 fn struct_field_offset(ty: &Type, name: &str) -> usize {
     match ty {
-        Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
+        Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => {
             crate::ast::find_field(fields, name)
                 .map(|(field, nested_off)| nested_off + field.offset)
                 .unwrap_or(0)

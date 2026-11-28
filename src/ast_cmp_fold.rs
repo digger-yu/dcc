@@ -342,7 +342,7 @@ fn lvalue_addr_key(e: &Expr, volatiles: &HashSet<String>) -> Option<(String, i12
                 return None;
             }
             let fields = match &base_ty {
-                Type::Struct(_, fields, _, _) => fields,
+                Type::Struct(_, fields, _, _, _) => fields,
                 // union 成员地址全部重叠，不能用作身份判据。
                 _ => return None,
             };

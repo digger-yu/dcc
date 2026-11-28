@@ -1557,25 +1557,14 @@ fn gnu89_implicit_function_decl_warns_and_continues() {
     assert!(stderr.contains("W1000"), "expected W1000: {stderr}");
 }
 
-/// `-fstrict-aliasing` 必须**告知无效**，不得默默假装做了。
-///
-/// 背景：早前那份别名分析因「结果从入口到管线都被丢弃」已删（见
-/// docs/missing_features.md 的 `-fstrict-aliasing` 行），删完之后 `-fstrict-aliasing` 就是一个
-/// 「能接受但悄悄无效」的开关。当时的要求是二选一（接真 TBAA 消费者，或给一
-/// 条诊断），本用例钉住后者：
-///   * `-fstrict-aliasing`：警告 + 仍成功编译（不改变行为，不能把它做成错误）；
-///   * `-fno-strict-aliasing`：**不警告** —— 它要求的保守 aliasing 本来就是现状；
-///   * 不传任何一侧：也不警告。
-/// 反向对照那两条是必需的：若实现成「只要看到 strict_aliasing 字样就叫」，
-/// 内核构建传 `-fno-strict-aliasing` 会被噪音淹没，而那侧其实没有债。
+/// strict-aliasing 开关应被接受且保持静默；行为差异由 SSA pass 的单测覆盖。
 #[test]
-fn fstrict_aliasing_is_reported_as_inert_but_fno_is_silent() {
+fn strict_aliasing_flags_are_silent() {
     let src = "int main(void) { return 0; }\n";
     let path = std::env::temp_dir().join(format!("dcc-strict-alias-{}.c", std::process::id()));
     fs::write(&path, src).unwrap();
     let run = |flag: &str| {
-        // 用 `-S -o <临时文件>` 而不是 `-fsyntax-only`：后者不走 `cli_warnings` 的输出通道
-        //（实测同一条警告在 `-c`/`-S` 下会打印、`-fsyntax-only` 不打印），拿它测警告会是假绿。
+        // 用 `-S -o <临时文件>` 走完整编译流程并检查 stderr。
         // 输出路径也不能是 `/dev/null`：编译器写产物是先 unlink 再新建，那会把设备节点
         // 按 umask 重建（参 harness::discard_out）。
         let asm_out = discard_out("strict-alias");
@@ -1595,18 +1584,15 @@ fn fstrict_aliasing_is_reported_as_inert_but_fno_is_silent() {
     };
 
     let (ok, err) = run("-fstrict-aliasing");
-    assert!(ok, "-fstrict-aliasing 仍应编译成功: {err}");
+    assert!(ok, "-fstrict-aliasing 应编译成功: {err}");
     assert!(
-        err.contains("-fstrict-aliasing"),
-        "-fstrict-aliasing 应有一条告知它无效的警告: {err}"
+        !err.contains("strict-aliasing"),
+        "-fstrict-aliasing 已实现局部语义，不得警告: {err}"
     );
 
     let (ok, err) = run("-fno-strict-aliasing");
     assert!(ok, "-fno-strict-aliasing 应编译成功: {err}");
-    assert!(
-        !err.contains("strict-aliasing"),
-        "-fno-strict-aliasing 要求的保守行为就是现状，不得警告（内核构建全部传这个）: {err}"
-    );
+    assert!(!err.contains("strict-aliasing"), "-fno-strict-aliasing 应静默接受: {err}");
 
     let (ok, err) = run("");
     let _ = fs::remove_file(&path);

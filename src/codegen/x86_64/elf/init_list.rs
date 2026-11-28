@@ -102,7 +102,7 @@ impl Codegen {
 
                 let effective_inits = if matches!(
                     &elem_ty.base,
-                    Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)
+                    Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
                 ) {
                     // 判断是否需要 brace elision: 存在「扁平标量」时才分组。但一个
                     // `Expr::String` 直接初始化 char 数组元素时是**整行**初始化
@@ -304,7 +304,7 @@ impl Codegen {
                     }
                 }
             },
-            Type::Struct(_name, fields, _, _) | Type::Union(_name, fields, _, false) => {
+            Type::Struct(_name, fields, _, _, _) | Type::Union(_name, fields, _, false, _) => {
                 let total_size = ty.size();
                 data.resize(total_size, 0);
                 let mut field_idx = 0;
@@ -340,7 +340,8 @@ impl Codegen {
                             // 链式设计符（`.a.b = …`）的 next subobject 在同一父对象内，
                             // 顶层 field_idx 不能简单 +1，这里保持旧行为不动。
                             if let Designator::Field(name) = designator {
-                                if let Type::Struct(_, fs, _, _) | Type::Union(_, fs, _, false) = ty
+                                if let Type::Struct(_, fs, _, _, _)
+                                | Type::Union(_, fs, _, false, _) = ty
                                 {
                                     if let Some(idx) =
                                         fs.iter().position(|f| f.name.as_str() == name.name)
@@ -698,7 +699,7 @@ impl Codegen {
             Expr::Cast { ty, e, .. }
                 if matches!(
                     *ty,
-                    Type::Struct(_, _, _, _) | Type::Union(_, _, _, _) | Type::Array(_, _)
+                    Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _) | Type::Array(_, _)
                 ) =>
             {
                 Self::static_brace_list(e)

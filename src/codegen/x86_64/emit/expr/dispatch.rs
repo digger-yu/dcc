@@ -120,7 +120,7 @@ impl Codegen {
     /// - 标量/其他: 正常 gen_expr
     pub(crate) fn gen_stmt_expr_value(&mut self, e: &Expr, dst: u8) {
         let e_ty = e.ty();
-        if matches!(e_ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)) {
+        if matches!(e_ty, Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)) {
             let sz = e_ty.size();
             if self.gen_lvalue_addr(e, 6) {
                 // lvalue 路径: 整体拷贝到 sret 临时槽
@@ -1518,8 +1518,8 @@ impl Codegen {
                     // 或 8 字节内容截断写入, 语义都错 (20070919-1)
                     let is_agg_elem = matches!(
                         elem_ty,
-                        Type::Struct(_, _, _, _)
-                            | Type::Union(_, _, _, _)
+                        Type::Struct(_, _, _, _, _)
+                            | Type::Union(_, _, _, _, _)
                             | Type::Array(_, ArraySize::Const(_))
                             | Type::Atomic(_)
                     ) && (es > 8 || elem_ty.has_vla());
@@ -1755,7 +1755,9 @@ impl Codegen {
                     let seg_prefix = self.lvalue_seg_prefix(lv);
                     let is_deref_aggregate = matches!(
                         assign_l_ty,
-                        Type::Struct(_, _, _, _) | Type::Union(_, _, _, _) | Type::Array(_, _)
+                        Type::Struct(_, _, _, _, _)
+                            | Type::Union(_, _, _, _, _)
+                            | Type::Array(_, _)
                     ) && (assign_l_ty.size() > 8 || assign_l_ty.has_vla());
                     if is_deref_aggregate {
                         // Aggregate *ptr assignment: use rep movsb
@@ -1897,13 +1899,13 @@ impl Codegen {
                         self.resolve_complete_struct_ty(Self::member_target_ty(expr_ty, *is_arrow));
                     // `scalar_storage_order("big-endian")`：本结构体的直接标量字段按大端存。
                     let sso = match &target_ty {
-                        Type::Struct(_, _, _, r) | Type::Union(_, _, _, r) => *r,
+                        Type::Struct(_, _, _, r, _) | Type::Union(_, _, _, r, _) => *r,
                         _ => false,
                     };
                     // 字段表留着给位域容器定宽（`bitfield_unit_size_in` 需要看到同单元
                     // 全部位域：SSO 大端镜像后单个字段的 end 不再覆盖整个单元）。
                     let (struct_fields, field_info) = match &target_ty {
-                        Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => (
+                        Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => (
                             fields.as_slice(),
                             find_field(fields, &field.name).map(|(f, extra)| {
                                 let mut fc = f.clone();
@@ -1957,7 +1959,7 @@ impl Codegen {
                     // 此前漏了 —— `A[0].b = 5` 写到静态偏移、`A[1].b` 读到运行时
                     // 偏移, 同一字段读写不一致 (tree-ssa/loop-interchange-15 的
                     // 位域镜像)。位域仍用 `f.bit_offset` 定位到单元内, 不受影响。
-                    let vm_off_done = matches!(&target_ty, Type::Struct(_, _, _, _))
+                    let vm_off_done = matches!(&target_ty, Type::Struct(_, _, _, _, _))
                         && self.gen_vm_member_offset(&target_ty, &field.name, 0);
                     if !vm_off_done {
                         if let Some(ref f) = field_info {
@@ -2760,8 +2762,8 @@ impl Codegen {
                     );
                     let is_aggregate = matches!(
                         assign_l_ty,
-                        Type::Struct(_, _, _, _)
-                            | Type::Union(_, _, _, _)
+                        Type::Struct(_, _, _, _, _)
+                            | Type::Union(_, _, _, _, _)
                             | Type::Array(_, _)
                             | Type::Vector(_, _)
                     ) && assign_sz > 8;
@@ -3565,8 +3567,8 @@ impl Codegen {
                 // 声明时绑定槽, 不用当前变量值重算 (C11 6.2.4p7;
                 // 20041218-2: 声明后 n++ 不影响 sizeof(struct s))
                 let vm_key = match ty {
-                    Type::Struct(n, _, _, false) => Some(format!("struct:{}", n)),
-                    Type::Union(n, _, _, false) => Some(format!("union:{}", n)),
+                    Type::Struct(n, _, _, false, _) => Some(format!("struct:{}", n)),
+                    Type::Union(n, _, _, false, _) => Some(format!("union:{}", n)),
                     _ => None,
                 };
                 if let Some(k) = vm_key {
@@ -3866,7 +3868,10 @@ impl Codegen {
                             }
                             // 定义+声明一体的 struct/union 类型绑定 +
                             // VLA/VM struct 变量动态分配 (语句表达式内)
-                            if matches!(v.ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)) {
+                            if matches!(
+                                v.ty,
+                                Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
+                            ) {
                                 self.gen_vm_type_bind(&v.ty);
                             }
                             // VLA/VM struct 变量: 语句表达式内也需动态分配
@@ -4149,7 +4154,7 @@ impl Codegen {
                     let target_ty =
                         self.resolve_complete_struct_ty(Self::member_target_ty(expr_ty, *is_arrow));
                     let field_info = match &target_ty {
-                        Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => {
+                        Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => {
                             find_field(fields, &field.name).map(|(f, extra)| {
                                 let mut fc = f.clone();
                                 fc.offset += extra;

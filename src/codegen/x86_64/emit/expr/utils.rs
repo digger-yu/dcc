@@ -145,7 +145,7 @@ impl Codegen {
                 }
             },
             Expr::Member { expr, .. } => {
-                !matches!(expr.ty(), Type::Struct(_, _, _, _) | Type::Union(_, _, _, _))
+                !matches!(expr.ty(), Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _))
                     && Self::scalar_load_shape(expr)
                     && Self::expr_bitfield_width(e).is_none()
             },
@@ -178,8 +178,8 @@ impl Codegen {
     fn store_scalar_ty_ok(t: &Type) -> bool {
         t.size() <= 8
             && match t {
-                Type::Struct(_, _, _, _)
-                | Type::Union(_, _, _, _)
+                Type::Struct(_, _, _, _, _)
+                | Type::Union(_, _, _, _, _)
                 | Type::Array(_, _)
                 | Type::Vector(_, _)
                 | Type::Complex(_)
@@ -377,8 +377,8 @@ impl Codegen {
     /// `long double` / `__float128` 是 16 字节且值在 x87 栈上，不接。
     fn late_store_ty_ok(t: &Type) -> bool {
         match t {
-            Type::Struct(_, _, _, _)
-            | Type::Union(_, _, _, _)
+            Type::Struct(_, _, _, _, _)
+            | Type::Union(_, _, _, _, _)
             | Type::Array(_, _)
             | Type::Vector(_, _)
             | Type::Complex(_)
@@ -491,7 +491,7 @@ impl Codegen {
             return None;
         }
         match &target_ty {
-            Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => {
+            Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => {
                 let (f, extra) = find_field(fields, &field.name)?;
                 Some((f.offset + extra) as i64)
             },
@@ -1336,12 +1336,12 @@ impl Codegen {
             return;
         }
         match ty {
-            Type::Struct(_, fields, _, false) => {
+            Type::Struct(_, fields, _, false, _) => {
                 for field in fields.iter() {
                     Self::classify_field(&field.ty, base + field.offset, classes);
                 }
             },
-            Type::Union(_, fields, _, false) => {
+            Type::Union(_, fields, _, false, _) => {
                 // 联合各字段共享同一基址, 各自分类后合并
                 for field in fields.iter() {
                     let f_sz = field.ty.size();
@@ -2046,9 +2046,9 @@ impl Codegen {
                     other => other,
                 };
                 let field_off = match struct_ty {
-                    Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => {
+                    Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => {
                         let mut cur = 0i64;
-                        let is_union = matches!(struct_ty, Type::Union(_, _, _, _));
+                        let is_union = matches!(struct_ty, Type::Union(_, _, _, _, _));
                         for f in fields.iter() {
                             if is_union {
                                 if f.name == field.name {
@@ -2258,7 +2258,7 @@ impl Codegen {
     // 这里以前是与 `asm/expansion.rs` 逐字相同的第二份副本。
     pub(crate) fn has_field_data_in_range(ty: &Type, lo: usize, hi: usize) -> bool {
         match ty {
-            Type::Struct(_, fields, _, false) => {
+            Type::Struct(_, fields, _, false, _) => {
                 for f in fields.iter() {
                     let f_lo = f.offset;
                     let f_hi = f.offset + f.ty.size();
@@ -2268,7 +2268,7 @@ impl Codegen {
                 }
                 false
             },
-            Type::Union(_, fields, _, false) => {
+            Type::Union(_, fields, _, false, _) => {
                 for f in fields.iter() {
                     if 0 < hi && f.ty.size() > lo {
                         return true;
@@ -2428,7 +2428,7 @@ impl Codegen {
                 let (base, off) = Self::compound_member_chain(expr)?;
                 // `field` 只带名字，偏移按基表达式的 struct/union 字段表查
                 let field_off = match expr.ty() {
-                    Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => fields
+                    Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => fields
                         .iter()
                         .find(|f| f.name == field.name)
                         .map(|f| f.offset as i64)?,
@@ -2687,12 +2687,12 @@ impl Codegen {
     }
     pub(crate) fn resolve_complete_struct_ty(&self, ty: Type) -> Type {
         match &ty {
-            Type::Struct(name, fields, _, _) if fields.is_empty() => {
+            Type::Struct(name, fields, _, _, _) if fields.is_empty() => {
                 if let Some(complete_ty) = self.complete_struct_types.get(name) {
                     return complete_ty.clone();
                 }
             },
-            Type::Union(name, fields, _, _) if fields.is_empty() => {
+            Type::Union(name, fields, _, _, _) if fields.is_empty() => {
                 if let Some(complete_ty) = self.complete_struct_types.get(name) {
                     return complete_ty.clone();
                 }
