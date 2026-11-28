@@ -31,7 +31,7 @@ use crate::ast::{
     BinOp, BlockItem, Decl, Designator, Expr, FuncDecl, InitItem, QualType, Stmt, Type, UnOp,
 };
 use crate::diagnostics::Span;
-use crate::ssa::{ordered_block_names, Function, Inst, InstKind, Operand, SsaVar, Terminator};
+use crate::ssa::{ordered_block_names, Function, Inst, InstKind, Operand, Phi, SsaVar, Terminator};
 
 /// 调度 pipeline 入口: 在 -O2 / -O3 时由 `opt::optimize` 调用。
 ///
@@ -1690,11 +1690,17 @@ fn value_range_propagation_with_ranges(
     let defs = collect_defs(func);
     let ty_map = build_ssa_type_map(func);
 
-    // phi dest 一律不跟踪（保守）：汇合值不在本 pass 的射程内。
     let mut phi_dests: HashSet<String> = HashSet::new();
+    let mut phi_incoming: HashMap<String, Vec<String>> = HashMap::new();
+    let doms = crate::ssa::cfg::compute_dominators(func);
     for bb in func.blocks.values() {
         for phi in &bb.phis {
             phi_dests.insert(phi.dest.name());
+            if !vrp_is_monotonic_loop_phi(phi, &bb.name, &doms, &defs, &ty_map) {
+                continue;
+            }
+            phi_incoming
+                .insert(phi.dest.name(), phi.incoming.iter().map(|(src, _)| src.name()).collect());
         }
     }
 
@@ -1711,7 +1717,13 @@ fn value_range_propagation_with_ranges(
         }
     }
     while let Some(n) = work.pop() {
-        if let Some(kind) = defs.get(&n) {
+        if let Some(inputs) = phi_incoming.get(&n) {
+            for u in inputs {
+                if tracked.insert(u.clone()) {
+                    work.push(u.clone());
+                }
+            }
+        } else if let Some(kind) = defs.get(&n) {
             for u in operand_uses(kind) {
                 if tracked.insert(u.clone()) {
                     work.push(u);
@@ -1719,7 +1731,10 @@ fn value_range_propagation_with_ranges(
             }
         }
     }
-    tracked.retain(|n| !phi_dests.contains(n) && ty_map.get(n).and_then(vrp_full_range).is_some());
+    tracked.retain(|n| {
+        (!phi_dests.contains(n) || phi_incoming.contains_key(n))
+            && ty_map.get(n).and_then(vrp_full_range).is_some()
+    });
     if tracked.is_empty() {
         return false;
     }
@@ -1753,6 +1768,56 @@ fn value_range_propagation_with_ranges(
                     let r = ep.and_then(|e| e.get(x).copied()).unwrap_or(full);
                     let slot = cur.entry(x.clone()).or_insert(r);
                     *slot = vrp_hull(*slot, r);
+                }
+            }
+            for phi in &bb.phis {
+                let name = phi.dest.name();
+                if !tracked.contains(&name) {
+                    continue;
+                }
+                let Some(full) = ty_map.get(&name).and_then(vrp_full_range) else {
+                    continue;
+                };
+                let incoming_range = |src: &SsaVar, pred: &String| {
+                    edge.get(&(pred.clone(), bb_name.clone()))
+                        .and_then(|ep| {
+                            if src.ty == phi.dest.ty {
+                                ep.get(&src.name())
+                                    .copied()
+                                    .or_else(|| vrp_full_range(&src.ty))
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(full)
+                };
+                let mut merged: Option<VrpRange> = None;
+                let mut entry: Option<VrpRange> = None;
+                for (src, pred) in &phi.incoming {
+                    let incoming = incoming_range(src, pred);
+                    merged = Some(match merged {
+                        Some(r) => vrp_hull(r, incoming),
+                        None => incoming,
+                    });
+                    if !crate::ssa::cfg::is_back_edge(pred, bb_name, &doms) {
+                        entry = Some(match entry {
+                            Some(r) => vrp_hull(r, incoming),
+                            None => incoming,
+                        });
+                    }
+                }
+                if let Some(mut r) = merged {
+                    // 非负步长的有符号归纳变量不会低于入口值。
+                    if let Some(entry) = entry {
+                        r = r.meet(VrpRange {
+                            lo: entry.lo,
+                            hi: full.hi,
+                        });
+                    }
+                    let r = r.meet(full);
+                    if !r.is_empty() {
+                        cur.insert(name, r);
+                    }
                 }
             }
             let out = vrp_transfer(&cur, &bb.insts, &tracked, &defs, return_ranges);
@@ -1830,6 +1895,78 @@ fn vrp_transfer(
         }
     }
     m
+}
+
+fn vrp_is_monotonic_loop_phi(
+    phi: &Phi,
+    bb_name: &str,
+    doms: &HashMap<String, HashSet<String>>,
+    defs: &HashMap<String, InstKind>,
+    ty_map: &HashMap<String, Type>,
+) -> bool {
+    if is_unsigned_ty(&phi.dest.ty) || ty_map.get(&phi.dest.name()) != Some(&phi.dest.ty) {
+        return false;
+    }
+    let mut has_entry = false;
+    let mut has_backedge = false;
+    for (src, pred) in &phi.incoming {
+        if src.ty != phi.dest.ty || ty_map.get(&src.name()) != Some(&src.ty) {
+            return false;
+        }
+        if crate::ssa::cfg::is_back_edge(pred, bb_name, doms) {
+            has_backedge = true;
+            if !vrp_induction_step(&src.name(), &phi.dest.name(), &phi.dest.ty, defs, ty_map, 0)
+                .is_some_and(|step| step >= 0)
+            {
+                return false;
+            }
+        } else {
+            has_entry = true;
+        }
+    }
+    has_entry && has_backedge
+}
+
+fn vrp_induction_step(
+    name: &str,
+    phi_name: &str,
+    phi_ty: &Type,
+    defs: &HashMap<String, InstKind>,
+    ty_map: &HashMap<String, Type>,
+    depth: u8,
+) -> Option<i128> {
+    if name == phi_name {
+        return Some(0);
+    }
+    if depth >= 16 || is_unsigned_ty(phi_ty) || ty_map.get(name)? != phi_ty {
+        return None;
+    }
+    let (src, delta, subtract) = match defs.get(name)? {
+        InstKind::Bin {
+            op: BinOp::Add,
+            l,
+            r,
+        } => match (l, r) {
+            (Operand::Var(src), Operand::Int(c)) => (src, *c, false),
+            (Operand::Int(c), Operand::Var(src)) => (src, *c, false),
+            _ => return None,
+        },
+        InstKind::Bin {
+            op: BinOp::Sub,
+            l: Operand::Var(src),
+            r: Operand::Int(c),
+        } => (src, *c, true),
+        _ => return None,
+    };
+    if src.ty != *phi_ty {
+        return None;
+    }
+    let step = vrp_induction_step(&src.name(), phi_name, phi_ty, defs, ty_map, depth + 1)?;
+    if subtract {
+        step.checked_sub(delta)
+    } else {
+        step.checked_add(delta)
+    }
 }
 
 fn vrp_eval_inst_range(
@@ -2197,9 +2334,32 @@ fn vrp_bin_range(
     }
     let (a, b) = vrp_bin_operands(l, r, m, dest_ty)?;
     let res = match op {
-        BinOp::Add => VrpRange {
-            lo: a.lo.checked_add(b.lo)?,
-            hi: a.hi.checked_add(b.hi)?,
+        BinOp::Add => {
+            let lo = a.lo.checked_add(b.lo)?;
+            let hi = a.hi.checked_add(b.hi)?;
+            let signed = !is_unsigned_ty(dest_ty)
+                && type_bits(dest_ty).is_some_and(|bits| bits >= 32)
+                && match (l, r) {
+                    (Operand::Var(lv), Operand::Var(rv)) => {
+                        !is_unsigned_ty(&lv.ty) && !is_unsigned_ty(&rv.ty)
+                    },
+                    (Operand::Var(v), Operand::Int(_)) | (Operand::Int(_), Operand::Var(v)) => {
+                        !is_unsigned_ty(&v.ty)
+                    },
+                    _ => false,
+                };
+            if signed {
+                // 有符号加法溢出是 UB；裁剪上界可保留循环归纳变量的非负下界。
+                let full = vrp_full_range(dest_ty)?;
+                let lo = lo.max(full.lo);
+                let hi = hi.min(full.hi);
+                if lo > hi {
+                    return None;
+                }
+                VrpRange { lo, hi }
+            } else {
+                VrpRange { lo, hi }
+            }
         },
         BinOp::Sub => VrpRange {
             lo: a.lo.checked_sub(b.hi)?,
@@ -2349,13 +2509,20 @@ fn vrp_refine(
     };
     let cname = cv.name();
     if tracked.contains(&cname) {
-        let cr = if taken { VrpRange::point(1) } else { VrpRange::point(0) };
-        if let Some(base) = m.get(&cname).copied().or_else(|| vrp_full_range(&cv.ty)) {
-            let nr = base.meet(cr);
-            // 空区间 = 该边不可达; 不据此下结论, 退回未精化值 (保守)。
-            if !nr.is_empty() {
-                m.insert(cname.clone(), nr);
-            }
+        let Some(base) = m.get(&cname).copied().or_else(|| vrp_full_range(&cv.ty)) else {
+            return m;
+        };
+        let cr = if !taken {
+            VrpRange::point(0)
+        } else if matches!(cv.ty, Type::Bool) || (base.lo >= 0 && base.hi <= 1) {
+            VrpRange::point(1)
+        } else {
+            base
+        };
+        let nr = base.meet(cr);
+        // 空区间 = 该边不可达; 不据此下结论, 退回未精化值 (保守)。
+        if !nr.is_empty() {
+            m.insert(cname.clone(), nr);
         }
     }
     if let Some(InstKind::Bin { op, l, r }) = defs.get(&cname) {
@@ -5604,6 +5771,103 @@ void disjoint_reachable(unsigned int i)
                 .count();
             assert_eq!(calls, expected, "{name}");
         }
+    }
+
+    #[test]
+    fn vrp_folds_nonnegative_loop_phi_increments() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+int n;
+float *x;
+void link_error(void) __attribute__((noreturn));
+void loop_positive(void)
+{
+  if (n > 0)
+    {
+      int i = 0;
+      do
+        {
+          long long index;
+          i = i + 1;
+          index = i;
+          if (index <= 0)
+            link_error ();
+          x[index] = 0;
+          i = i + 1;
+          index = i;
+          if (index <= 0)
+            link_error ();
+          x[index] = 0;
+        }
+      while (i < n);
+    }
+}
+void loop_reachable(void)
+{
+  int i = -1;
+  do
+    {
+      i = i + 1;
+      if (i <= 0)
+        link_error ();
+    }
+  while (i < 0);
+}
+"#,
+            "loop-phi-range.c",
+        );
+        for (name, expected) in [("loop_positive", 0), ("loop_reachable", 1)] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func).unwrap();
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn vrp_refine_preserves_general_nonzero_conditions() {
+        let x = SsaVar {
+            base: "x".into(),
+            version: 0,
+            ty: Type::Int,
+            span: span(),
+        };
+        let name = x.name();
+        let tracked = HashSet::from([name.clone()]);
+        let defs = HashMap::new();
+        let range = VrpRange { lo: 2, hi: 9 };
+        let out = HashMap::from([(name.clone(), range)]);
+        let taken = vrp_refine(&out, &Operand::Var(x.clone()), true, &tracked, &defs);
+        assert_eq!(taken.get(&name), Some(&range));
+        let not_taken = vrp_refine(&out, &Operand::Var(x.clone()), false, &tracked, &defs);
+        assert_eq!(not_taken.get(&name), Some(&range));
+
+        let boolean = HashMap::from([(name.clone(), VrpRange { lo: 0, hi: 1 })]);
+        let taken = vrp_refine(&boolean, &Operand::Var(x.clone()), true, &tracked, &defs);
+        assert_eq!(taken.get(&name), Some(&VrpRange::point(1)));
+        let not_taken = vrp_refine(&boolean, &Operand::Var(x), false, &tracked, &defs);
+        assert_eq!(not_taken.get(&name), Some(&VrpRange::point(0)));
     }
 
     #[test]
