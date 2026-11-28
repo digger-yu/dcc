@@ -1689,6 +1689,7 @@ fn value_range_propagation_with_ranges(
 ) -> bool {
     let defs = collect_defs(func);
     let ty_map = build_ssa_type_map(func);
+    let known_names: HashSet<String> = ty_map.keys().cloned().collect();
 
     let mut phi_dests: HashSet<String> = HashSet::new();
     let mut phi_incoming: HashMap<String, Vec<String>> = HashMap::new();
@@ -1820,7 +1821,7 @@ fn value_range_propagation_with_ranges(
                     }
                 }
             }
-            let out = vrp_transfer(&cur, &bb.insts, &tracked, &defs, return_ranges);
+            let out = vrp_transfer(&cur, &bb.insts, &tracked, &defs, &known_names, return_ranges);
             out_map.insert(bb_name.clone(), out.clone());
             match &bb.term {
                 Terminator::Branch { cond, t, f } => {
@@ -1850,7 +1851,9 @@ fn value_range_propagation_with_ranges(
             None => continue,
         };
         if let Terminator::Branch { cond, .. } = &mut func.blocks.get_mut(&bb_name).unwrap().term {
-            if let Some(v) = vrp_provable_branch_value(cond, out, &defs, &ty_map, return_ranges) {
+            if let Some(v) =
+                vrp_provable_branch_value(cond, out, &defs, &known_names, &ty_map, return_ranges)
+            {
                 *cond = Operand::Int(v);
                 folded = true;
             }
@@ -1880,6 +1883,7 @@ fn vrp_transfer(
     insts: &[Inst],
     tracked: &HashSet<String>,
     defs: &HashMap<String, InstKind>,
+    known_names: &HashSet<String>,
     return_ranges: Option<&HashMap<String, SsaReturnRange>>,
 ) -> VrpMap {
     let mut m = in_.clone();
@@ -1889,7 +1893,9 @@ fn vrp_transfer(
             if !tracked.contains(&d.name()) {
                 continue;
             }
-            if let Some(r) = vrp_eval_inst_range(&inst.kind, &m, &d.ty, defs, return_ranges) {
+            if let Some(r) =
+                vrp_eval_inst_range(&inst.kind, &m, &d.ty, defs, known_names, return_ranges)
+            {
                 m.insert(d.name(), r);
             }
         }
@@ -1974,15 +1980,16 @@ fn vrp_eval_inst_range(
     m: &VrpMap,
     dest_ty: &Type,
     defs: &HashMap<String, InstKind>,
+    known_names: &HashSet<String>,
     return_ranges: Option<&HashMap<String, SsaReturnRange>>,
 ) -> Option<VrpRange> {
     match kind {
         InstKind::Bin { op, l, r } => {
             if matches!(op, BinOp::EqEq | BinOp::Ne) {
-                if let Some(range) = vrp_conversion_eq_range(*op, l, r, m, defs) {
+                if let Some(range) = vrp_conversion_eq_range(*op, l, r, m, defs, known_names) {
                     return Some(range);
                 }
-                if let Some(range) = vrp_value_eq_range(*op, l, r, m, defs) {
+                if let Some(range) = vrp_value_eq_range(*op, l, r, m, defs, known_names) {
                     return Some(range);
                 }
             }
@@ -1990,9 +1997,18 @@ fn vrp_eval_inst_range(
                 if let Some(range) = vrp_masked_comparison_range(*op, l, r, m, defs) {
                     return Some(range);
                 }
+                if let Some(range) =
+                    vrp_identity_merge_comparison_range(*op, l, r, m, defs, known_names)
+                {
+                    return Some(range);
+                }
             }
             if matches!(op, BinOp::AndAnd | BinOp::OrOr) {
                 if let Some(range) = vrp_masked_logic_range(*op, l, r, m, defs) {
+                    return Some(range);
+                }
+                if let Some(range) = vrp_identity_merge_logic_range(*op, l, r, m, defs, known_names)
+                {
                     return Some(range);
                 }
             }
@@ -2081,6 +2097,7 @@ fn vrp_value_eq_range(
     r: &Operand,
     m: &VrpMap,
     defs: &HashMap<String, InstKind>,
+    known_names: &HashSet<String>,
 ) -> Option<VrpRange> {
     for (value, other) in [(l, r), (r, l)] {
         let (Operand::Var(v), Operand::Int(constant)) = (value, other) else {
@@ -2111,6 +2128,14 @@ fn vrp_value_eq_range(
                 return Some(VrpRange::point(if op == BinOp::Ne { 1 } else { 0 }));
             }
         }
+        if let Some(ranges) = vrp_identity_merge_source_ranges(v, m, defs, known_names, 0) {
+            if !ranges
+                .iter()
+                .any(|range| range.lo <= target && target <= range.hi)
+            {
+                return Some(VrpRange::point(if op == BinOp::Ne { 1 } else { 0 }));
+            }
+        }
     }
     None
 }
@@ -2121,6 +2146,7 @@ fn vrp_conversion_eq_range(
     r: &Operand,
     m: &VrpMap,
     defs: &HashMap<String, InstKind>,
+    known_names: &HashSet<String>,
 ) -> Option<VrpRange> {
     for (converted, other) in [(l, r), (r, l)] {
         let Operand::Int(constant) = other else {
@@ -2129,7 +2155,9 @@ fn vrp_conversion_eq_range(
         let Operand::Var(dst) = converted else {
             continue;
         };
-        if matches!(dst.ty, Type::Bool) {
+        if matches!(dst.ty, Type::Bool)
+            || vrp_identity_merge_source_ranges(dst, m, defs, known_names, 0).is_some()
+        {
             continue;
         }
         let Some((src, offset)) = vrp_conversion_source(converted, defs) else {
@@ -2851,6 +2879,198 @@ fn vrp_condition_source_ranges(
     best
 }
 
+fn vrp_identity_source(v: &SsaVar, defs: &HashMap<String, InstKind>) -> Option<SsaVar> {
+    let InstKind::Bin { op, l, r } = defs.get(&v.name())? else {
+        return None;
+    };
+    match (op, l, r) {
+        (BinOp::Add | BinOp::Sub, Operand::Var(src), Operand::Int(0))
+        | (BinOp::Add, Operand::Int(0), Operand::Var(src))
+            if src.ty == v.ty =>
+        {
+            Some(src.clone())
+        },
+        _ => None,
+    }
+}
+
+fn vrp_identity_merge_source_ranges(
+    v: &SsaVar,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+    known_names: &HashSet<String>,
+    depth: u8,
+) -> Option<Vec<VrpRange>> {
+    if depth > 16 {
+        return None;
+    }
+    let src = vrp_identity_source(v, defs)?;
+    let src_full = vrp_full_range(&src.ty)?;
+    let recursive = vrp_identity_merge_source_ranges(&src, m, defs, known_names, depth + 1);
+    let has_recursive_merge = recursive.is_some();
+    let mut ranges =
+        recursive.unwrap_or_else(|| vrp_condition_source_ranges(&src, src_full, m, defs));
+    let mut has_merge = false;
+    for version in 0..v.version {
+        let previous = SsaVar {
+            base: v.base.clone(),
+            version,
+            ty: v.ty.clone(),
+            span: v.span.clone(),
+        };
+        if !known_names.contains(&previous.name()) {
+            continue;
+        }
+        let full = vrp_full_range(&previous.ty)?;
+        let previous_ranges =
+            vrp_identity_merge_source_ranges(&previous, m, defs, known_names, depth + 1)
+                .unwrap_or_else(|| vrp_condition_source_ranges(&previous, full, m, defs));
+        ranges.extend(previous_ranges);
+        has_merge = true;
+    }
+    (has_merge || has_recursive_merge).then(|| vrp_normalize_ranges(ranges))
+}
+
+fn vrp_identity_merge_comparison_range(
+    op: BinOp,
+    l: &Operand,
+    r: &Operand,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+    known_names: &HashSet<String>,
+) -> Option<VrpRange> {
+    let (op, value, constant) = match (l, r) {
+        (Operand::Var(_), Operand::Int(_)) => (op, l, r),
+        (Operand::Int(_), Operand::Var(_)) => (
+            match op {
+                BinOp::Lt => BinOp::Gt,
+                BinOp::Le => BinOp::Ge,
+                BinOp::Gt => BinOp::Lt,
+                BinOp::Ge => BinOp::Le,
+                _ => return None,
+            },
+            r,
+            l,
+        ),
+        _ => return None,
+    };
+    let Operand::Var(v) = value else {
+        return None;
+    };
+    let Operand::Int(constant) = constant else {
+        return None;
+    };
+    let ranges = vrp_identity_merge_source_ranges(v, m, defs, known_names, 0)?;
+    let current = vrp_operand_range(value, m)?;
+    let ranges = vrp_normalize_ranges(
+        ranges
+            .into_iter()
+            .map(|range| range.meet(current))
+            .filter(|range| !range.is_empty())
+            .collect(),
+    );
+    if ranges.is_empty() {
+        return None;
+    }
+    let full = vrp_full_range(&v.ty)?;
+    let target = mask_to_type(*constant, &v.ty);
+    let (true_lo, true_hi, false_lo, false_hi) = match op {
+        BinOp::Lt => (full.lo, full.hi.min(target - 1), full.lo.max(target), full.hi),
+        BinOp::Le => (full.lo, full.hi.min(target), full.lo.max(target + 1), full.hi),
+        BinOp::Gt => (full.lo.max(target + 1), full.hi, full.lo, full.hi.min(target)),
+        BinOp::Ge => (full.lo.max(target), full.hi, full.lo, full.hi.min(target - 1)),
+        _ => return None,
+    };
+    let true_range = VrpRange {
+        lo: true_lo,
+        hi: true_hi,
+    };
+    let false_range = VrpRange {
+        lo: false_lo,
+        hi: false_hi,
+    };
+    let true_possible = ranges
+        .iter()
+        .any(|range| !range.meet(true_range).is_empty());
+    if !true_possible {
+        return Some(VrpRange::point(0));
+    }
+    let false_possible = ranges
+        .iter()
+        .any(|range| !range.meet(false_range).is_empty());
+    if !false_possible {
+        return Some(VrpRange::point(1));
+    }
+    None
+}
+
+fn vrp_find_identity_merge_source(
+    operand: &Operand,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+    known_names: &HashSet<String>,
+    depth: u8,
+) -> Option<SsaVar> {
+    let Operand::Var(v) = operand else {
+        return None;
+    };
+    if vrp_identity_merge_source_ranges(v, m, defs, known_names, 0).is_some() {
+        return Some(v.clone());
+    }
+    if depth >= 16 {
+        return None;
+    }
+    match defs.get(&v.name())? {
+        InstKind::Bin { l, r, .. } => {
+            vrp_find_identity_merge_source(l, m, defs, known_names, depth + 1)
+                .or_else(|| vrp_find_identity_merge_source(r, m, defs, known_names, depth + 1))
+        },
+        InstKind::Un { e, .. } | InstKind::Cast { e, .. } => {
+            vrp_find_identity_merge_source(e, m, defs, known_names, depth + 1)
+        },
+        _ => None,
+    }
+}
+
+fn vrp_identity_merge_logic_range(
+    op: BinOp,
+    l: &Operand,
+    r: &Operand,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+    known_names: &HashSet<String>,
+) -> Option<VrpRange> {
+    if !matches!(op, BinOp::AndAnd | BinOp::OrOr) {
+        return None;
+    }
+    let src = vrp_find_identity_merge_source(l, m, defs, known_names, 0)
+        .or_else(|| vrp_find_identity_merge_source(r, m, defs, known_names, 0))?;
+    let full = vrp_full_range(&src.ty)?;
+    let mut tracked: HashSet<String> = m.keys().cloned().collect();
+    tracked.insert(src.name());
+    let possible = |taken| {
+        let mut budget = VRP_MAX_CONDITION_CASES;
+        let cases = vrp_logic_condition_cases(op, taken, l, r, m, &tracked, defs, 0, &mut budget);
+        cases.iter().any(|case| {
+            let base = case.get(&src.name()).copied().unwrap_or(full);
+            let Some(ranges) = vrp_identity_merge_source_ranges(&src, case, defs, known_names, 0)
+            else {
+                return true;
+            };
+            ranges.iter().any(|range| !range.meet(base).is_empty())
+        })
+    };
+    let true_possible = possible(true);
+    let false_possible = possible(false);
+    if !true_possible {
+        Some(VrpRange::point(0))
+    } else if !false_possible {
+        Some(VrpRange::point(1))
+    } else {
+        None
+    }
+}
+
 /// 取 Bin 两个操作数的区间，带类型一致性守卫（混合符号 ⇒ 放弃；Int 字面量按对侧类型解释）。
 fn vrp_bin_operands(
     l: &Operand,
@@ -3391,6 +3611,7 @@ fn vrp_provable_branch_value(
     cond: &Operand,
     out: &VrpMap,
     defs: &HashMap<String, InstKind>,
+    known_names: &HashSet<String>,
     ty_map: &HashMap<String, Type>,
     return_ranges: Option<&HashMap<String, SsaReturnRange>>,
 ) -> Option<i128> {
@@ -3405,6 +3626,7 @@ fn vrp_provable_branch_value(
                         out,
                         ty_map.get(&name).unwrap_or(&v.ty),
                         defs,
+                        known_names,
                         return_ranges,
                     )
                 })
@@ -6289,10 +6511,25 @@ void test(int d) { if (a(d) > 200) link_error(); }
             ret_ty: Type::Int,
         };
         let no_defs = HashMap::new();
-        assert!(vrp_eval_inst_range(&call, &VrpMap::new(), &Type::Long, &no_defs, Some(&ranges))
-            .is_none());
-        assert!(vrp_eval_inst_range(&call, &VrpMap::new(), &Type::Int, &no_defs, Some(&ranges))
-            .is_some());
+        let no_known_names = HashSet::new();
+        assert!(vrp_eval_inst_range(
+            &call,
+            &VrpMap::new(),
+            &Type::Long,
+            &no_defs,
+            &no_known_names,
+            Some(&ranges)
+        )
+        .is_none());
+        assert!(vrp_eval_inst_range(
+            &call,
+            &VrpMap::new(),
+            &Type::Int,
+            &no_defs,
+            &no_known_names,
+            Some(&ranges)
+        )
+        .is_some());
     }
 
     #[test]
@@ -6881,6 +7118,124 @@ void signed_sparse_gt_reachable(int s)
             ("sparse_gt_reachable", 1),
             ("signed_sparse_gt_impossible", 0),
             ("signed_sparse_gt_reachable", 1),
+        ] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func).unwrap();
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn vrp_folds_identity_merge_anti_ranges() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+void link_error(void) __attribute__((noreturn));
+void merged_anti_impossible(int i, int j, int b)
+{
+  if (i < 2 || i > 6)
+    return;
+  if (j >= 1 && j <= 7)
+    return;
+  if (b)
+    i = j;
+  if (i >= 1)
+    if (i <= 1)
+      link_error ();
+  if (i >= 1 && i <= 1)
+    link_error ();
+}
+void merged_anti_equality_impossible(int i, int j, int b)
+{
+  if (i < 2 || i > 6)
+    return;
+  if (j >= 1 && j <= 7)
+    return;
+  if (b)
+    i = j;
+  if (i == 1)
+    link_error ();
+}
+void merged_anti_original_reachable(int i, int j, int b)
+{
+  if (i < 2 || i > 6)
+    return;
+  if (j >= 1 && j <= 7)
+    return;
+  if (b)
+    i = j;
+  if (i == 2)
+    link_error ();
+}
+void merged_anti_assigned_reachable(int i, int j, int b)
+{
+  if (i < 2 || i > 6)
+    return;
+  if (j >= 1 && j <= 7)
+    return;
+  if (b)
+    i = j;
+  if (i == 8)
+    link_error ();
+}
+void merged_anti_zero_reachable(int i, int j, int b)
+{
+  if (i < 2 || i > 6)
+    return;
+  if (j >= 1 && j <= 7)
+    return;
+  if (b)
+    i = j;
+  if (i == 0)
+    link_error ();
+}
+void implicit_parameter_reachable(int i, int j, int b)
+{
+  if (j == 1)
+    return;
+  if (b)
+    i = j;
+  if (i == 1)
+    link_error ();
+}
+void straight_identity_reachable(int i)
+{
+  i = i + 0;
+  if (i == 1)
+    link_error ();
+}
+"#,
+            "identity-merge-range.c",
+        );
+        for (name, expected) in [
+            ("merged_anti_impossible", 0),
+            ("merged_anti_equality_impossible", 0),
+            ("merged_anti_original_reachable", 1),
+            ("merged_anti_assigned_reachable", 1),
+            ("merged_anti_zero_reachable", 1),
+            ("implicit_parameter_reachable", 1),
+            ("straight_identity_reachable", 1),
         ] {
             let func = prog
                 .decls
