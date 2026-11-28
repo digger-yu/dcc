@@ -1742,6 +1742,7 @@ fn value_range_propagation_with_ranges(
 
     let preds = preds_from_terminators(func);
     let order = rpo_order(func);
+    let reachable: HashSet<String> = order.iter().cloned().collect();
 
     // edge[(pred,succ)] = pred 的 out 沿该边精化后的范围表；out_map 供折叠用。
     let mut edge: HashMap<(String, String), VrpMap> = HashMap::new();
@@ -1758,7 +1759,14 @@ fn value_range_propagation_with_ranges(
             };
             // in = 各前驱出边的**并**（区间传播是 may 分析: 值可来自任一路径，
             // 故用 hull 而非交集）。某前驱缺该名 ⇒ 该路径可取任意值 ⇒ 记全区间。
-            let ps = preds.get(bb_name).cloned().unwrap_or_default();
+            // 不可达前驱没有真实入边，不能把缺失值当成全区间。
+            let ps = preds
+                .get(bb_name)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|pred| reachable.contains(pred))
+                .collect::<Vec<_>>();
             let mut cur: VrpMap = HashMap::new();
             for p in &ps {
                 let ep = edge.get(&(p.clone(), bb_name.clone()));
@@ -1910,7 +1918,11 @@ fn vrp_is_monotonic_loop_phi(
     defs: &HashMap<String, InstKind>,
     ty_map: &HashMap<String, Type>,
 ) -> bool {
-    if is_unsigned_ty(&phi.dest.ty) || ty_map.get(&phi.dest.name()) != Some(&phi.dest.ty) {
+    // 窄有符号整数通过提升后转换，回绕不是未定义行为，不能套用非负归纳下界。
+    if is_unsigned_ty(&phi.dest.ty)
+        || type_bits(&phi.dest.ty).is_none_or(|bits| bits < 32)
+        || ty_map.get(&phi.dest.name()) != Some(&phi.dest.ty)
+    {
         return false;
     }
     let mut has_entry = false;
@@ -3365,6 +3377,8 @@ fn vrp_bin_range(
         },
         BinOp::And if b.lo == b.hi && b.lo >= 0 => VrpRange { lo: 0, hi: b.lo },
         BinOp::And if a.lo == a.hi && a.lo >= 0 => VrpRange { lo: 0, hi: a.lo },
+        BinOp::Or if a == VrpRange::point(0) => b,
+        BinOp::Or if b == VrpRange::point(0) => a,
         BinOp::AndAnd | BinOp::OrOr => {
             let l_false = a.lo == 0 && a.hi == 0;
             let r_false = b.lo == 0 && b.hi == 0;
@@ -7469,6 +7483,164 @@ void wrap_add_ordered_reachable(unsigned int i)
                 })
                 .unwrap();
             let mut ssa = crate::ssa::build_from_func(func).unwrap();
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn vrp_preserves_narrow_signed_loop_wraparound() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+void link_error(void) __attribute__((noreturn));
+void char_loop_exit(void)
+{
+  char c = 0;
+  for (; c != 3; c = c + 7)
+    {
+    }
+  link_error ();
+}
+"#,
+            "narrow-signed-loop-range.c",
+        );
+        let func = prog
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Func(f) if f.name.name == "char_loop_exit" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        let mut ssa = crate::ssa::build_from_func(func).unwrap();
+        run_with_opts(&mut ssa, 2, false);
+        let calls = ssa
+            .blocks
+            .values()
+            .flat_map(|b| &b.insts)
+            .filter(|i| {
+                matches!(
+                    &i.kind,
+                    InstKind::Call {
+                        callee: Operand::SymAddr(name, _),
+                        ..
+                    } if name == "link_error"
+                )
+            })
+            .count();
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn vrp_folds_switch_anti_ranges() {
+        let (mut prog, _) = crate::parser::parse(
+            br#"
+void link_error(void);
+void switch_anti_impossible(int s)
+{
+  if (s >> 3 == -2)
+    ;
+  else
+    {
+      switch (s)
+        {
+        case -16:
+        case -12:
+        case -9:
+          link_error ();
+          break;
+        default:
+          break;
+        }
+    }
+}
+void switch_anti_reachable(int s)
+{
+  switch (s)
+    {
+    case -16:
+    case -12:
+    case -9:
+      link_error ();
+      break;
+    default:
+      break;
+    }
+}
+void switch_anti_other_impossible(int s)
+{
+  if (s >> 4 == -1)
+    ;
+  else
+    {
+      switch (s)
+        {
+        case -16:
+        case -12:
+        case -9:
+          link_error ();
+          break;
+        default:
+          break;
+        }
+    }
+}
+void switch_anti_other_reachable(int s)
+{
+  if (s >> 2 == -2)
+    ;
+  else
+    {
+      switch (s)
+        {
+        case -16:
+        case -12:
+        case -9:
+          link_error ();
+          break;
+        default:
+          break;
+        }
+    }
+}
+"#,
+            "switch-anti-range.c",
+        );
+        for decl in &mut prog.decls {
+            if let Decl::Func(f) = decl {
+                crate::ssa::lower_switches_in_func(f);
+            }
+        }
+        for (name, expected) in [
+            ("switch_anti_impossible", 0),
+            ("switch_anti_reachable", 1),
+            ("switch_anti_other_impossible", 0),
+            ("switch_anti_other_reachable", 1),
+        ] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func)
+                .unwrap_or_else(|| panic!("failed to build SSA for {name}"));
             run_with_opts(&mut ssa, 2, false);
             let calls = ssa
                 .blocks
