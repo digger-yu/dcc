@@ -1982,6 +1982,9 @@ fn vrp_eval_inst_range(
                 if let Some(range) = vrp_conversion_eq_range(*op, l, r, m, defs) {
                     return Some(range);
                 }
+                if let Some(range) = vrp_value_eq_range(*op, l, r, m, defs) {
+                    return Some(range);
+                }
             }
             vrp_bin_range(*op, l, r, m, dest_ty)
         },
@@ -2060,6 +2063,38 @@ fn vrp_conversion_source<'a>(
         },
         _ => None,
     }
+}
+
+fn vrp_value_eq_range(
+    op: BinOp,
+    l: &Operand,
+    r: &Operand,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+) -> Option<VrpRange> {
+    for (value, other) in [(l, r), (r, l)] {
+        let (Operand::Var(v), Operand::Int(constant)) = (value, other) else {
+            continue;
+        };
+        if matches!(v.ty, Type::Bool) {
+            continue;
+        }
+        let Some(base) = vrp_operand_range(value, m) else {
+            continue;
+        };
+        let target = mask_to_type(*constant, &v.ty);
+        if target < base.lo || target > base.hi {
+            continue;
+        }
+        let ranges = vrp_condition_source_ranges(v, base, m, defs);
+        let possible = ranges
+            .iter()
+            .any(|range| range.lo <= target && target <= range.hi);
+        if !possible {
+            return Some(VrpRange::point(if op == BinOp::Ne { 1 } else { 0 }));
+        }
+    }
+    None
 }
 
 fn vrp_conversion_eq_range(
@@ -2151,6 +2186,26 @@ fn vrp_condition_cases(
         _ => None,
     };
     match (*op, taken) {
+        (BinOp::EqEq, false) | (BinOp::Ne, true) => {
+            let Some((a, b)) = vrp_bin_operands(l, r, out, &Type::Int) else {
+                return vec![out.clone()];
+            };
+            let mut cases = Vec::new();
+            if a.lo < b.hi {
+                let mut m = out.clone();
+                vrp_refine_cmp(&mut m, BinOp::Lt, l, r, true, tracked, defs);
+                cases.push(m);
+            }
+            if a.hi > b.lo {
+                let mut m = out.clone();
+                vrp_refine_cmp(&mut m, BinOp::Gt, l, r, true, tracked, defs);
+                cases.push(m);
+            }
+            if cases.is_empty() {
+                return vec![out.clone()];
+            }
+            cases
+        },
         (BinOp::AndAnd, true) | (BinOp::OrOr, false) => {
             let (Some(left), Some(right)) = (operand_name(l), operand_name(r)) else {
                 return vec![out.clone()];
@@ -2203,7 +2258,7 @@ fn vrp_condition_source_ranges(
     let mut best = vec![base];
     let mut best_width = base.hi.wrapping_sub(base.lo) as u128;
     let src_name = src.name();
-    let mut tracked = HashSet::new();
+    let mut tracked: HashSet<String> = m.keys().cloned().collect();
     tracked.insert(src_name.clone());
     let mut facts: Vec<_> = m
         .iter()
@@ -2428,6 +2483,16 @@ fn vrp_bin_range(
                 hi: lhs.hi.checked_shl(b.hi as u32)?,
             }
         },
+        BinOp::Shr => {
+            let bits = type_bits(dest_ty)?;
+            if b.lo < 0 || b.hi >= bits as i128 {
+                return None;
+            }
+            VrpRange {
+                lo: a.lo.checked_shr(b.hi as u32)?,
+                hi: a.hi.checked_shr(b.lo as u32)?,
+            }
+        },
         BinOp::And if b.lo == b.hi && b.lo >= 0 => VrpRange { lo: 0, hi: b.lo },
         BinOp::And if a.lo == a.hi && a.lo >= 0 => VrpRange { lo: 0, hi: a.lo },
         BinOp::AndAnd | BinOp::OrOr => {
@@ -2443,7 +2508,7 @@ fn vrp_bin_range(
                 _ => VrpRange { lo: 0, hi: 1 },
             }
         },
-        // Mod/Shr/Or/Xor：不算区间（保守）。
+        // Mod/Or/Xor：不算区间（保守）。
         _ => return None,
     };
     // 结果必须落在目标类型值域内，否则说明回绕/溢出，放弃（退回全区间）。
@@ -2634,6 +2699,9 @@ fn vrp_refine_shift_source(
     let Operand::Var(src) = l else {
         return;
     };
+    if dst.ty != src.ty {
+        return;
+    }
     let (Some(bits), Some(full)) = (type_bits(&src.ty), vrp_full_range(&src.ty)) else {
         return;
     };
@@ -2643,15 +2711,26 @@ fn vrp_refine_shift_source(
     let Some(result) = m.get(&dst.name()).copied() else {
         return;
     };
-    let Some(mask) = 1i128.checked_shl(*shift as u32).map(|v| v - 1) else {
+    let (Some(possible_lo), Some(possible_hi)) =
+        (full.lo.checked_shr(*shift as u32), full.hi.checked_shr(*shift as u32))
+    else {
         return;
     };
+    let possible = VrpRange {
+        lo: possible_lo,
+        hi: possible_hi,
+    };
+    let result = result.meet(possible);
+    if result.is_empty() {
+        return;
+    }
     let (Some(lo), Some(hi)) = (
         result.lo.checked_shl(*shift as u32),
         result
             .hi
-            .checked_shl(*shift as u32)
-            .and_then(|v| v.checked_add(mask)),
+            .checked_add(1)
+            .and_then(|v| v.checked_shl(*shift as u32))
+            .and_then(|v| v.checked_sub(1)),
     ) else {
         return;
     };
@@ -5817,6 +5896,107 @@ void loop_reachable(void)
             "loop-phi-range.c",
         );
         for (name, expected) in [("loop_positive", 0), ("loop_reachable", 1)] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func).unwrap();
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn vrp_folds_shift_comparison_equalities() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+void link_error(void) __attribute__((noreturn));
+void unsigned_ne_impossible(unsigned int s)
+{
+  if ((s >> 4) != 3)
+    if (s == 48 || s == 57 || s == 63)
+      link_error ();
+}
+void unsigned_ne_reachable(unsigned int s)
+{
+  if ((s >> 4) != 3)
+    if (s == 64)
+      link_error ();
+}
+void unsigned_lt_impossible(unsigned int s)
+{
+  if ((s >> 4) < 3)
+    if (s == 48)
+      link_error ();
+}
+void unsigned_lt_reachable(unsigned int s)
+{
+  if ((s >> 4) < 3)
+    if (s == 47)
+      link_error ();
+}
+void signed_ne_impossible(int s)
+{
+  if ((s >> 3) != -2)
+    if (s == -16 || s == -12 || s == -9)
+      link_error ();
+}
+void signed_eq_impossible(int s)
+{
+  if ((s >> 3) == -2)
+    if (s == -8 || s == -17)
+      link_error ();
+}
+void signed_eq_reachable(int s)
+{
+  if ((s >> 3) == -2)
+    if (s == -12)
+      link_error ();
+}
+void signed_sign_impossible(int s)
+{
+  if ((s >> 31) != 0)
+    if (s == 5)
+      link_error ();
+}
+void signed_sign_reachable(int s)
+{
+  if ((s >> 31) != 0)
+    if (s == -5)
+      link_error ();
+}
+"#,
+            "shift-equality-range.c",
+        );
+        for (name, expected) in [
+            ("unsigned_ne_impossible", 0),
+            ("unsigned_ne_reachable", 1),
+            ("unsigned_lt_impossible", 0),
+            ("unsigned_lt_reachable", 1),
+            ("signed_ne_impossible", 0),
+            ("signed_eq_impossible", 0),
+            ("signed_eq_reachable", 1),
+            ("signed_sign_impossible", 0),
+            ("signed_sign_reachable", 1),
+        ] {
             let func = prog
                 .decls
                 .iter()
