@@ -4687,7 +4687,7 @@ impl NonnullAggregateCtx<'_> {
     }
 }
 
-/// 折叠由不可变静态标量聚合加载的局部条件；仅在每个可能值给出同一真值时改写。
+/// 折叠由不可变静态标量聚合加载或非空形参证明的条件。
 fn fold_aggregate_value_conditions(module: &mut Module) -> bool {
     let mut arrays = HashMap::new();
     for decl in &module.source().decls {
@@ -4697,13 +4697,18 @@ fn fold_aggregate_value_conditions(module: &mut Module) -> bool {
             }
         }
     }
-    if arrays.is_empty() {
+    let has_nonnull_params = module.source().decls.iter().any(
+        |decl| matches!(decl, Decl::Func(f) if f.body.is_some() && !f.nonnull_params.is_empty()),
+    );
+    if arrays.is_empty() && !has_nonnull_params {
         return false;
     }
     let candidates: HashSet<String> = arrays.keys().cloned().collect();
-    let escaped = nonnull_aggregate_escapees(module.source(), &candidates);
-    arrays.retain(|name, _| !escaped.contains(name));
-    if arrays.is_empty() {
+    if !candidates.is_empty() {
+        let escaped = nonnull_aggregate_escapees(module.source(), &candidates);
+        arrays.retain(|name, _| !escaped.contains(name));
+    }
+    if arrays.is_empty() && !has_nonnull_params {
         return false;
     }
     let fenv_access = module.source().fenv_access;
@@ -4746,10 +4751,30 @@ fn fold_aggregate_value_conditions(module: &mut Module) -> bool {
             &mut asm_mentioned,
             &mut incdec,
         );
+        let mut nonnull_params = HashSet::new();
+        for index in &f.nonnull_params {
+            let Some(param) = f.params.get(*index) else {
+                continue;
+            };
+            let Some(name) = &param.name else {
+                continue;
+            };
+            if !matches!(&param.ty, Type::Ptr(_))
+                || decl_counts.contains_key(&name.name)
+                || writes.get(&name.name).is_some_and(|w| !w.is_empty())
+                || addr_taken.contains(&name.name)
+                || asm_mentioned.contains(&name.name)
+                || incdec.contains(&name.name)
+            {
+                continue;
+            }
+            nonnull_params.insert(name.name.clone());
+        }
         let body = &mut f.body.as_mut().unwrap();
         let mut ctx = AggregateValueCtx {
             arrays: &arrays,
             params: &params,
+            nonnull_params: &nonnull_params,
             decl_counts: &decl_counts,
             writes: &writes,
             addr_taken: &addr_taken,
@@ -5026,6 +5051,7 @@ fn collect_aggregate_values(
 struct AggregateValueCtx<'a> {
     arrays: &'a HashMap<String, AggregateValueTree>,
     params: &'a HashSet<String>,
+    nonnull_params: &'a HashSet<String>,
     decl_counts: &'a HashMap<String, usize>,
     writes: &'a HashMap<String, Vec<Expr>>,
     addr_taken: &'a HashSet<String>,
@@ -5157,6 +5183,19 @@ impl AggregateValueCtx<'_> {
         if unsupported_cast {
             return;
         }
+        let mut idents = HashSet::new();
+        collect_expr_idents(cond, &mut idents);
+        if idents.iter().any(|name| self.nonnull_params.contains(name)) {
+            if let Some(truth) = nonnull_condition_truth(cond, self.nonnull_params) {
+                *cond = Expr::Int {
+                    v: i128::from(truth),
+                    ty: Type::Int,
+                    span,
+                };
+                *changed = true;
+                return;
+            }
+        }
         if self.fold_direct_aggregate_cond(cond, span.clone(), changed) {
             return;
         }
@@ -5260,6 +5299,47 @@ impl AggregateValueCtx<'_> {
         } else {
             Some(values)
         }
+    }
+}
+
+fn nonnull_condition_truth(expr: &Expr, nonnull_params: &HashSet<String>) -> Option<bool> {
+    match expr {
+        Expr::Ident { name, .. } => nonnull_params.contains(&name.name).then_some(true),
+        Expr::Int { v, .. } => Some(*v != 0),
+        Expr::Unary {
+            op: crate::ast::UnOp::Not,
+            e,
+            ..
+        } => nonnull_condition_truth(e, nonnull_params).map(|truth| !truth),
+        Expr::Binop { op, l, r, .. } => match op {
+            BinOp::AndAnd => match nonnull_condition_truth(l, nonnull_params)? {
+                false => Some(false),
+                true => nonnull_condition_truth(r, nonnull_params),
+            },
+            BinOp::OrOr => match nonnull_condition_truth(l, nonnull_params)? {
+                true => Some(true),
+                false => nonnull_condition_truth(r, nonnull_params),
+            },
+            BinOp::EqEq | BinOp::Ne => {
+                let nonnull = |e: &Expr| matches!(e, Expr::Ident { name, .. } if nonnull_params.contains(&name.name));
+                let null_side = if nonnull(l) && !nonnull(r) {
+                    r.as_ref()
+                } else if nonnull(r) && !nonnull(l) {
+                    l.as_ref()
+                } else {
+                    return None;
+                };
+                if !matches!(
+                    const_eval::eval_full(null_side, false),
+                    Ok(const_eval::ConstValue::Int(0))
+                ) {
+                    return None;
+                }
+                Some(*op == BinOp::Ne)
+            },
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -20789,6 +20869,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn nonnull_param_conditions_fold_only_unchanged_pointer_params() {
+        assert_aggregate_value_condition(
+            r#"void link_error(void);
+               void __attribute__((nonnull(1), nonnull(3))) foo(char *s, int *p, char *q)
+               { if (s == 0 || q == 0) link_error(); }"#,
+            Some(false),
+        );
+        assert_aggregate_value_condition(
+            r#"void link_error(void);
+               void __attribute__((nonnull)) foo(char *s, int *p)
+               { if (!s) link_error(); }"#,
+            Some(false),
+        );
+        assert_aggregate_value_condition(
+            r#"void link_error(void);
+               void __attribute__((nonnull(1, 3))) foo(char *s, int *p, char *q)
+               { if (0 == s) link_error(); }"#,
+            Some(false),
+        );
+        assert_aggregate_value_condition(
+            r#"void link_error(void);
+               void __attribute__((nonnull(1, 3))) foo(char *s, int *p, char *q)
+               { if (p) link_error(); }"#,
+            None,
+        );
+        assert_aggregate_value_condition(
+            r#"void link_error(void);
+               void __attribute__((nonnull(1))) foo(char *s)
+               { s = 0; if (!s) link_error(); }"#,
+            None,
+        );
+        assert_aggregate_value_condition(
+            r#"void escape(char **p); void link_error(void);
+               void __attribute__((nonnull(1))) foo(char *s)
+               { escape(&s); if (!s) link_error(); }"#,
+            None,
+        );
+        assert_aggregate_value_condition(
+            r#"void link_error(void);
+               void __attribute__((nonnull(1, 2))) foo(char *s, char *q)
+               { if (s == q) link_error(); }"#,
+            None,
+        );
+        assert_aggregate_value_condition(
+            r#"void side_effect(void); void link_error(void);
+               void __attribute__((nonnull(1))) foo(char *s)
+               { if ((side_effect(), s == 0)) link_error(); }"#,
+            None,
+        );
+    }
+
     fn assert_aggregate_value_condition(src: &str, expected: Option<bool>) {
         assert_aggregate_value_condition_with_fenv(src, expected, false);
     }
@@ -21200,6 +21332,7 @@ mod tests {
                 no_sanitize: vec![],
                 target_clones: vec![],
                 returns_nonnull: false,
+                nonnull_params: Vec::new(),
                 ctor_priority: None,
                 dtor_priority: None,
                 is_retain: false,
@@ -21360,6 +21493,7 @@ mod tests {
                 no_sanitize: vec![],
                 target_clones: vec![],
                 returns_nonnull: false,
+                nonnull_params: Vec::new(),
                 ctor_priority: None,
                 dtor_priority: None,
                 is_retain: false,
@@ -21610,6 +21744,7 @@ mod tests {
             no_sanitize: vec![],
             target_clones: vec![],
             returns_nonnull: false,
+            nonnull_params: Vec::new(),
             ctor_priority: None,
             dtor_priority: None,
             is_retain: false,
@@ -21696,6 +21831,7 @@ mod tests {
             no_sanitize: vec![],
             target_clones: vec![],
             returns_nonnull: false,
+            nonnull_params: Vec::new(),
             ctor_priority: None,
             dtor_priority: None,
             is_retain: false,
@@ -21826,6 +21962,7 @@ mod tests {
             no_sanitize: vec![],
             target_clones: vec![],
             returns_nonnull: false,
+            nonnull_params: Vec::new(),
             ctor_priority: None,
             dtor_priority: None,
             is_retain: false,
@@ -22491,6 +22628,7 @@ mod tests {
             no_sanitize: vec![],
             target_clones: vec![],
             returns_nonnull: false,
+            nonnull_params: Vec::new(),
             ctor_priority: None,
             dtor_priority: None,
             is_retain: false,
