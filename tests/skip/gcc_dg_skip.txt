@@ -75,7 +75,6 @@ torture/builtin-modf-1.c
 torture/builtin-sqrt-cmp-1.c
 
 # (b) VRP / 范围传播
-tree-ssa/vrp-from-cst-agg-4.c
 tree-ssa/vrp-from-cst-agg-5.c
 tree-ssa/vrp-from-cst-agg-7.c
 tree-ssa/vrp-from-cst-agg-8.c
