@@ -367,10 +367,10 @@ pub struct Codegen {
     /// 实测 gcc -O2 在同一个位置用的就是这条（它的基址号是 `%r12`）。
     ///
     /// 为什么是 `%rbp` 而不是池里的第五个号：`POOL=[rbx,r12,r14,r15]` 是分配器可发的
-    /// 家号（luaV_execute 四个全被变量家占了），而 `%rbp` 本后端从不发号（帧基址是
-    /// `%r13`），默认档（`-fomit-frame-pointer`）下也不参与任何寻址，是一个真正闲置的
-    /// callee-saved 号。代价是三条互斥（见 `decide_disptab_base_reg`）与序言/尾声要
-    /// 多存复一次，存槽用帧里已经预留但只有金丝雀会用的 `%r13-8`。
+    /// 家号（luaV_execute 四个全被变量家占了），而 `%rbp` 不由自动分配器发号（帧基址是
+    /// `%r13`），默认档（`-fomit-frame-pointer`）下也不参与寻址。显式文件作用域绑定会
+    /// 否决本优化；其余冲突见 `decide_disptab_base_reg`。代价是序言/尾声多存复一次，
+    /// 存槽用帧里已经预留但只有金丝雀会用的 `%r13-8`。
     pub disptab_base_reg_sym: Option<String>,
     /// 当前函数是 `__attribute__((naked))`：没有序言/尾声，也没有帧，函数体就是用户的汇编。
     ///
@@ -2052,8 +2052,13 @@ impl Codegen {
             },
             &[],
         )); // push rbp
-        self.emit_insn(&Insn::mov_rm_reg(crate::codegen::shared::asm_operand::Width::B64, 5, 4)); // mov rbp, rsp
-                                                                                                  // 调用 constructor 函数
+        if !self.has_global_rbp_binding() {
+            self.emit_insn(&Insn::mov_rm_reg(
+                crate::codegen::shared::asm_operand::Width::B64,
+                5,
+                4,
+            )); // mov rbp, rsp
+        }
         for (_p, ctor) in &ctors {
             // xor rax, rax via typed opcode (no variadic args)
             {
@@ -2264,7 +2269,7 @@ impl Codegen {
                 // `register_name.is_some()` —— 同一事实只有一处。用户文本名仍由
                 // `resolve_asm_reg` 这一份解析器翻译；没拿到家（非法名/保留号）就继续往下
                 // 走正常存储分配，与 rel_symbols 那侧（`global_homes.contains_key`）同源。
-                if let Some(loc) = v.home.or_else(|| self.resolve_asm_reg(v)) {
+                if let Some(loc) = v.home.or_else(|| self.resolve_asm_reg(v, true)) {
                     // 文件作用域是唯一需要这句话的地方：与局部绑定不同，全局对象看起来
                     // 「应该住在某处」，而绑到一个会被调用毁掉的号上时这个期望正是错的。
                     self.diag_call_clobbered_global_binding(v, &loc);

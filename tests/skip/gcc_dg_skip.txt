@@ -43,7 +43,6 @@ tree-ssa/pr23086.c
 tree-ssa/ssa-ccp-12.c
 tree-ssa/ssa-ccp-32.c
 tree-ssa/builtin-sprintf.c
-tree-ssa/pr43491.c
 
 # 测试树环境缺失
 torture/bitint-28.c

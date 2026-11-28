@@ -2277,17 +2277,18 @@ fn o2_always_inline_control_flow_expands_but_recursion_stays_a_call() {
     );
 }
 
-/// `%rbp` 现在无条件是保留号（默认档下它归跳表基址）。
-///
-/// 与 gcc 对拍过：`register long v asm("rbp");` 在 gcc 是 `error: frame pointer required,
-/// but reserved`。以前本端只在 `-fno-omit-frame-pointer` 档拒它，而基址常驻默认档就发生，
-/// 「看这个函数有没有被占」的窗口就是静默错值。
+/// 文件作用域的 `register asm("rbp")` 与帧指针争同一个号：省略帧指针时可用，
+/// 显式帧指针档必须报错。局部绑定还需要独立的调用者保存通道，当前仍 fail closed。
 #[test]
-fn register_asm_rbp_is_rejected_at_every_level() {
+fn register_asm_rbp_follows_frame_pointer_ownership() {
     let src = "register long v asm(\"rbp\");\nint main(void){ v = 3; return (int)v - 3; }\n";
     for flag in ["-O0", "-O2"] {
-        let (output, obj) = harness::run_object_test_flags("rbp-reserved", src, &[flag]);
-        assert!(!output.status.success(), "{flag}: 把变量绑在 %rbp 上不得静默通过");
+        let (output, obj) = harness::run_object_test_flags(
+            "rbp-frame-pointer",
+            src,
+            &[flag, "-fno-omit-frame-pointer"],
+        );
+        assert!(!output.status.success(), "{flag}: 帧指针占用 %rbp 时不得静默通过");
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         assert!(
             stderr.contains("E0318") && stderr.contains("v") && stderr.contains("rbp"),
@@ -2295,6 +2296,65 @@ fn register_asm_rbp_is_rejected_at_every_level() {
         );
         let _ = std::fs::remove_file(obj);
     }
+
+    let (build, exe) = harness::run_compile_and_run_flags("rbp-global-ok", src, &["-O2"]);
+    assert!(
+        build.status.success(),
+        "-O2: 省略帧指针时文件作用域 %rbp 绑定必须可用：{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let (rc, out, err) = harness::run_exe_bounded(&exe);
+    let _ = std::fs::remove_file(exe);
+    assert_eq!(rc, 0, "-O2: 固定 %rbp 上的值必须正确：{out:?} {err:?}");
+    let body = harness::dcc_fn_body_at("rbp-global-ok", src, "-O2", "main");
+    assert!(body.contains("%rbp"), "-O2: 全局绑定必须真的使用 %rbp：\n{body}");
+
+    let local = "int main(void){ register long v asm(\"rbp\"); v = 3; return (int)v - 3; }\n";
+    let (output, obj) = harness::run_object_test_flags("rbp-local-unsupported", local, &["-O2"]);
+    assert!(!output.status.success(), "-O2: 没有调用者保存通道的局部 %rbp 绑定不得静默通过");
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(
+        stderr.contains("E0318") && stderr.contains("v") && stderr.contains("rbp"),
+        "-O2: 局部绑定期望 E0318，实得：{stderr}"
+    );
+    let _ = std::fs::remove_file(obj);
+}
+
+/// 文件作用域占用 `%rbp` 后，所有函数的 computed goto 都必须让位；只保护读该全局的
+/// 函数不够，因为被调函数把表基址写进去就会破坏调用者持有的固定寄存器值。
+#[test]
+#[cfg(unix)]
+fn global_rbp_binding_vetoes_computed_goto_base_hoisting() {
+    let src = "register long guard asm(\"rbp\");\n\
+               int dispatch(int n) {\n\
+                 static const void *tab[3] = {&&L0, &&L1, &&L2};\n\
+                 int acc = 0;\n\
+                 while (n > 0) { goto *tab[n % 3];\n\
+                   L0: acc += 1 + (guard == 7); n -= 1; continue;\n\
+                   L1: acc += 2 + (guard == 7); n -= 1; continue;\n\
+                   L2: acc += 3 + (guard == 7); n -= 1; continue; }\n\
+                 return acc;\n\
+               }\n\
+               int main(void) { guard = 7; return dispatch(6) == 18 ? 0 : 1; }\n";
+    let body = harness::dcc_fn_body_at("rbp-disptab-veto", src, "-O2", "dispatch");
+    assert!(
+        !body.contains("(%rbp,%rcx,8)"),
+        "-O2: 全局占用 %rbp 时不得把跳表基址常驻进去：\n{body}"
+    );
+    assert!(
+        body.contains("tab(%rip), %r11"),
+        "-O2: 跳表基址应回到原来的 %r11 形态：\n{body}"
+    );
+
+    let (build, exe) = harness::run_compile_and_run_flags("rbp-disptab-veto", src, &["-O2"]);
+    assert!(
+        build.status.success(),
+        "-O2: 全局 %rbp 与 computed goto 必须共存：{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let (rc, out, err) = harness::run_exe_bounded(&exe);
+    let _ = std::fs::remove_file(exe);
+    assert_eq!(rc, 0, "-O2: 分派过程中 %rbp 必须一直保持全局值 7（实得 {rc}）：{out:?} {err:?}");
 }
 
 /// `main` 里写 computed goto，且产物由**内置链接器**直链（ET_EXEC，`relocatable == false`）

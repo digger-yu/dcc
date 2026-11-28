@@ -1394,7 +1394,11 @@ impl Codegen {
     /// `register_name.is_some()` 不发符号，于是这个对象**整个消失**；而 gcc 在这里是
     /// `error: invalid register name for ‘gv’`。「一个名字没认出来」不可能比「声明不存在」
     /// 更接近用户意图，所以只能报错。
-    pub(crate) fn resolve_asm_reg(&mut self, v: &VarDecl) -> Option<crate::location::Location> {
+    pub(crate) fn resolve_asm_reg(
+        &mut self,
+        v: &VarDecl,
+        file_scope: bool,
+    ) -> Option<crate::location::Location> {
         let text = v.register_name.as_deref()?;
         if let Some(loc) = Self::parse_reg_home(text) {
             // GNU C 的局部寄存器变量只在「asm 操作数引用它」时才是可观察的约定
@@ -1412,7 +1416,7 @@ impl Codegen {
             // 一起失效。而今天它不报错：实测同一个 `register long v asm("r13")` 在 -O0
             // 真发出 `mov %rax,%r13`，在 -O2 则被静默降级成栈槽（`mov %rax,-0x48(%r13)`）
             // —— 同一份源两个档位两个答案，那比报错坏得多。
-            if let Some(why) = self.reserved_reg_reason(&loc) {
+            if let Some(why) = self.reserved_reg_reason(&loc, file_scope) {
                 self.diag_reserved_reg(&v.name.name, text, why, &v.span);
                 return None;
             }
@@ -1466,15 +1470,23 @@ impl Codegen {
         })
     }
 
+    pub(in crate::codegen::x86_64) fn has_global_rbp_binding(&self) -> bool {
+        self.global_homes
+            .values()
+            .any(|(loc, _)| loc.reg().is_some_and(|r| r.n == 5))
+    }
+
     /// 本函数要不要把一张跳表的基址常驻 `%rbp`，要的话是哪张（mangled 符号名）。
     ///
-    /// 四条互斥全部是「`%rbp` 的所有权冲突」，一条不满足就整体不进（宁少削一条）：
+    /// 五条互斥全部是「`%rbp` 的所有权冲突」，一条不满足就整体不进（宁少削一条）：
     ///   1. `-fno-omit-frame-pointer`：`%rbp` 已是帧指针（序言 `push`、尾声 `pop`）。
     ///   2. `-fstack-protector*`：基址的存槽 `%r13-8` 就是金丝雀槽。
     ///   3. 函数体里有任何内联汇编：模板文本里怎么写 `%rbp` 不可追溯（名单守不住它）。
     ///   4. 嵌套函数：内层体的发射横跨外层文本，外层的 `%rbp` 约定穿不过去。
-    /// 另外 `naked` 函数没有序言/尾声可插，`register asm("rbp")` 已在
-    /// [`Self::reserved_reg_reason`] 处无条件拒掉（不然家与基址会同读一个号）。
+    ///   5. 文件作用域有显式 `register asm("rbp")`：这是全程序的寄存器保留，任何函数
+    ///      都不能把跳表基址写进去，哪怕该函数自己不读那个全局。
+    /// 另外 `naked` 函数没有序言/尾声可插，局部 `register asm("rbp")` 也已在
+    /// [`Self::reserved_reg_reason`] 处拒掉（不然家与基址会同读一个号）。
     ///
     /// **第五条（不变式，不是保守）**：`disptab_base_reg_sym` 为 `Some` 必须与「序言真的
     /// 发了那对存/取」同生同灭。`compile_func` 里 callee-saved 那一段只走
@@ -1487,7 +1499,7 @@ impl Codegen {
         if !Self::disptab_rbp_on() {
             return None;
         }
-        if self.target.frame_pointer || self.func_canary {
+        if self.target.frame_pointer || self.func_canary || self.has_global_rbp_binding() {
             return None;
         }
         if f.is_naked || f.is_nested {
@@ -1526,18 +1538,21 @@ impl Codegen {
     /// 而 `%r13`/`%rbp` 不一样：前者是本端定位帧的基址，后者要么是帧指针要么已
     /// 归跳表基址，被当家用都会让那一族的寻址整体失效。
     /// clobber 侧的 `%rsp` 仍被拒（它守无可守），见 `asm/emit.rs::asm_reject_reserved_clobber`。
-    fn reserved_reg_reason(&self, loc: &crate::location::Location) -> Option<&'static str> {
+    fn reserved_reg_reason(
+        &self,
+        loc: &crate::location::Location,
+        file_scope: bool,
+    ) -> Option<&'static str> {
         let n = loc.reg()?.n;
         match n {
             13 => Some("%r13 是本后端的帧基址：所有局部量都按 `%r13+disp` 寻址"),
-            // 无条件拒 `%rbp`：以前只在 `-fno-omit-frame-pointer` 档拒，
-            // 而默认档下 `%rbp` 现在是跳表基址的常驻号 —— 它是否在某个函数里被占，
-            // 要到发射本函数时才决定，而声明可能在任何地方。留一个「看运气」的窗口
-            // 就是静默错值，所以这里不判档位。
-            5 => Some(
-                "%rbp 要么是帧指针（-fno-omit-frame-pointer），要么是本端跳表基址的常驻号\
-                 （两者都不许当变量之家）",
-            ),
+            5 if self.target.frame_pointer => {
+                Some("%rbp 在本档是帧指针：序言与尾声都要保存并使用它")
+            },
+            // 文件作用域的固定绑定由全程序的跳表否决保证安全；局部绑定还需要一条
+            // 独立的调用者保存通道，当前四号 callee-saved 池没有这个位置。
+            5 if !file_scope => Some("%rbp 的局部固定绑定需要独立的调用者保存通道，本后端暂不支持"),
+            5 => None,
             _ => None,
         }
     }
@@ -1556,8 +1571,8 @@ impl Codegen {
             msg: format!("register '{}': '{}' 是保留寄存器 —— {}", name, text, why),
             span: span.clone(),
             hint: Some(
-                "本后端可当变量之家的 callee-saved 号只有 rbx/r12/r14/r15（%r13 是帧基址、\n\
-                 %rbp 要么当帧指针要么当跳表基址的常驻号，都不行；%rsp 当只读别名是可以的）"
+                "%r13 是帧基址；%rbp 在帧指针档不可用，局部固定绑定也暂不支持；\n\
+                 文件作用域的 %rbp 绑定仅在不使用帧指针时可用，%rsp 只读别名不受影响"
                     .to_string(),
             ),
             source_line: None,
@@ -1669,7 +1684,7 @@ impl Codegen {
         }
         let home = match &v.register_name {
             // 用户文本名：非法就报错（见 `resolve_asm_reg`），不静默降级成内存变量。
-            Some(_) => self.resolve_asm_reg(v),
+            Some(_) => self.resolve_asm_reg(v, false),
             // 自动分配的结果：已是 `Location`，不再走名字这一圈。
             // 第三来源是后端自己挑的家（`auto_homes`）：没走 SSA 的函数拿不到
             // `v.home`，只能由 `plan_auto_homes` 在函数入口定好。查本表而不是
