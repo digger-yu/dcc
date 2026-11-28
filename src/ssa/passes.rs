@@ -51,6 +51,24 @@ pub fn run(func: &mut Function, level: u8) {
 /// 不存在），而 `-fno-strict-aliasing` 仍静默接受（它要求的保守行为就是现状）。
 /// 判据见 integration 用例 `fstrict_aliasing_is_reported_as_inert_but_fno_is_silent`。
 pub fn run_with_opts(func: &mut Function, level: u8, _strict_aliasing: bool) {
+    run_with_opts_inner(func, level, _strict_aliasing, None);
+}
+
+pub(crate) fn run_with_opts_and_return_ranges(
+    func: &mut Function,
+    level: u8,
+    _strict_aliasing: bool,
+    return_ranges: &HashMap<String, SsaReturnRange>,
+) {
+    run_with_opts_inner(func, level, _strict_aliasing, Some(return_ranges));
+}
+
+fn run_with_opts_inner(
+    func: &mut Function,
+    level: u8,
+    _strict_aliasing: bool,
+    return_ranges: Option<&HashMap<String, SsaReturnRange>>,
+) {
     if level < 2 {
         return;
     }
@@ -105,7 +123,9 @@ pub fn run_with_opts(func: &mut Function, level: u8, _strict_aliasing: bool) {
     // 只把可证恒定的 Branch cond 写成 Operand::Int; 死块/死调用由随后的
     // P19 穿线 + P18/P20 die/dbe 收尾。只改条件操作数, 不改 CFG, 形状与 SCCP 同构。
     if !ssa_dbg_off("vrp") {
-        crate::pass_probe::probe_fn("ssa.vrp", || value_range_propagation(func));
+        crate::pass_probe::probe_fn("ssa.vrp", || {
+            value_range_propagation_with_ranges(func, return_ranges)
+        });
     }
     // P17 GVN: SCCP 已把能折的常量落到位, 值编号因此能多归一一批同形计算。
     if !ssa_dbg_off("gvn") {
@@ -1596,6 +1616,59 @@ fn vrp_full_range(ty: &Type) -> Option<VrpRange> {
     })
 }
 
+pub(crate) struct SsaReturnRange {
+    ret_ty: Type,
+    range: VrpRange,
+}
+
+fn single_param_return_range(f: &FuncDecl) -> Option<SsaReturnRange> {
+    if f.is_nested
+        || f.is_naked
+        || f.is_weak
+        || f.returns_twice
+        || f.alias_name.is_some()
+        || f.ifunc_resolver.is_some()
+        || (f.is_inline && !f.is_static)
+    {
+        return None;
+    }
+    let [BlockItem::Stmt(Stmt::Return {
+        val: Some(Expr::Ident { name, ty, .. }),
+        ..
+    })] = f.body.as_ref()?.items.as_slice()
+    else {
+        return None;
+    };
+    let param = f
+        .params
+        .iter()
+        .find(|p| p.name.as_ref().is_some_and(|n| n.name == name.name))?;
+    // DCC 的 Char 按有符号处理；_Bool 的真实值域是 0/1，不能借用这里的 8 位全域。
+    if ty != &param.ty || matches!(&param.ty, Type::Bool) || matches!(&f.ret_ty, Type::Bool) {
+        return None;
+    }
+    let range = vrp_full_range(&param.ty)?;
+    let ret_range = vrp_full_range(&f.ret_ty)?;
+    // 只在返回转换不改变任一参数值时才保留区间；截断与符号环绕先不摘要。
+    if range.lo < ret_range.lo || range.hi > ret_range.hi {
+        return None;
+    }
+    Some(SsaReturnRange {
+        ret_ty: f.ret_ty.clone(),
+        range,
+    })
+}
+
+pub(crate) fn direct_return_ranges(prog: &crate::ast::Program) -> HashMap<String, SsaReturnRange> {
+    prog.decls
+        .iter()
+        .filter_map(|d| match d {
+            Decl::Func(f) => single_param_return_range(f).map(|range| (f.name.name.clone(), range)),
+            _ => None,
+        })
+        .collect()
+}
+
 type VrpMap = HashMap<String, VrpRange>;
 
 /// 两个范围表的并（hull）：只在任一边出现的键上保留（缺省 = 全区间）。
@@ -1616,6 +1689,13 @@ fn vrp_hull(a: VrpRange, b: VrpRange) -> VrpRange {
 /// `eval_binop` 不折比较（正是 vrp13.c 一类"区间可证但非常量"的条件缺的一环）；
 /// 折出的常量条件紧接着被 jt → die → dbe 消费，链路无需新代码。
 pub fn value_range_propagation(func: &mut Function) -> bool {
+    value_range_propagation_with_ranges(func, None)
+}
+
+fn value_range_propagation_with_ranges(
+    func: &mut Function,
+    return_ranges: Option<&HashMap<String, SsaReturnRange>>,
+) -> bool {
     let defs = collect_defs(func);
     let ty_map = build_ssa_type_map(func);
 
@@ -1684,7 +1764,7 @@ pub fn value_range_propagation(func: &mut Function) -> bool {
                     *slot = vrp_hull(*slot, r);
                 }
             }
-            let out = vrp_transfer(&cur, &bb.insts, &tracked);
+            let out = vrp_transfer(&cur, &bb.insts, &tracked, return_ranges);
             out_map.insert(bb_name.clone(), out.clone());
             match &bb.term {
                 Terminator::Branch { cond, t, f } => {
@@ -1714,7 +1794,7 @@ pub fn value_range_propagation(func: &mut Function) -> bool {
             None => continue,
         };
         if let Terminator::Branch { cond, .. } = &mut func.blocks.get_mut(&bb_name).unwrap().term {
-            if let Some(v) = vrp_provable_branch_value(cond, out, &defs, &ty_map) {
+            if let Some(v) = vrp_provable_branch_value(cond, out, &defs, &ty_map, return_ranges) {
                 *cond = Operand::Int(v);
                 folded = true;
             }
@@ -1739,7 +1819,12 @@ fn vrp_set_edge(
 }
 
 /// 块内逐指令 kill/gen：dest 一律先 kill，仅 tracked 的整数 dest 才算区间。
-fn vrp_transfer(in_: &VrpMap, insts: &[Inst], tracked: &HashSet<String>) -> VrpMap {
+fn vrp_transfer(
+    in_: &VrpMap,
+    insts: &[Inst],
+    tracked: &HashSet<String>,
+    return_ranges: Option<&HashMap<String, SsaReturnRange>>,
+) -> VrpMap {
     let mut m = in_.clone();
     for inst in insts {
         if let Some(d) = &inst.dest {
@@ -1747,7 +1832,7 @@ fn vrp_transfer(in_: &VrpMap, insts: &[Inst], tracked: &HashSet<String>) -> VrpM
             if !tracked.contains(&d.name()) {
                 continue;
             }
-            if let Some(r) = vrp_eval_inst_range(&inst.kind, &m, &d.ty) {
+            if let Some(r) = vrp_eval_inst_range(&inst.kind, &m, &d.ty, return_ranges) {
                 m.insert(d.name(), r);
             }
         }
@@ -1755,7 +1840,12 @@ fn vrp_transfer(in_: &VrpMap, insts: &[Inst], tracked: &HashSet<String>) -> VrpM
     m
 }
 
-fn vrp_eval_inst_range(kind: &InstKind, m: &VrpMap, dest_ty: &Type) -> Option<VrpRange> {
+fn vrp_eval_inst_range(
+    kind: &InstKind,
+    m: &VrpMap,
+    dest_ty: &Type,
+    return_ranges: Option<&HashMap<String, SsaReturnRange>>,
+) -> Option<VrpRange> {
     match kind {
         InstKind::Bin { op, l, r } => vrp_bin_range(*op, l, r, m, dest_ty),
         InstKind::Un { op, e } => vrp_un_range(*op, e, m, dest_ty),
@@ -1788,6 +1878,18 @@ fn vrp_eval_inst_range(kind: &InstKind, m: &VrpMap, dest_ty: &Type) -> Option<Vr
             };
             let res = res.meet(full);
             (!res.is_empty()).then_some(res)
+        },
+        InstKind::Call {
+            callee: Operand::SymAddr(name, _) | Operand::FnAddr(name, _),
+            ret_ty,
+            ..
+        } => {
+            let summary = return_ranges?.get(name)?;
+            if dest_ty != ret_ty || &summary.ret_ty != ret_ty {
+                return None;
+            }
+            let range = summary.range.meet(vrp_full_range(dest_ty)?);
+            (!range.is_empty()).then_some(range)
         },
         _ => None,
     }
@@ -2257,14 +2359,16 @@ fn vrp_provable_branch_value(
     out: &VrpMap,
     defs: &HashMap<String, InstKind>,
     ty_map: &HashMap<String, Type>,
+    return_ranges: Option<&HashMap<String, SsaReturnRange>>,
 ) -> Option<i128> {
     match cond {
         Operand::Int(v) => Some(if *v != 0 { 1 } else { 0 }),
         Operand::Var(v) => {
             let name = v.name();
             let r = out.get(&name).copied().or_else(|| {
-                defs.get(&name)
-                    .and_then(|k| vrp_eval_inst_range(k, out, ty_map.get(&name).unwrap_or(&v.ty)))
+                defs.get(&name).and_then(|k| {
+                    vrp_eval_inst_range(k, out, ty_map.get(&name).unwrap_or(&v.ty), return_ranges)
+                })
             })?;
             if r.lo == 0 && r.hi == 0 {
                 Some(0)
@@ -4848,6 +4952,63 @@ mod tests {
             is_nodiscard: false,
             asm_label: None,
         }
+    }
+
+    #[test]
+    fn direct_return_ranges_fold_narrow_parameter_return() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+int a(signed char c) { return c; }
+int wide(unsigned char c) { return c; }
+unsigned int wrap(signed char c) { return c; }
+int computed(int c) { return c + 1; }
+_Bool truth(int c) { return c; }
+void link_error(void);
+void test(int d) { if (a(d) > 200) link_error(); }
+"#,
+            "return-range.c",
+        );
+        let ranges = direct_return_ranges(&prog);
+        assert_eq!(ranges["a"].ret_ty, Type::Int);
+        assert_eq!(ranges["a"].range, VrpRange { lo: -128, hi: 127 });
+        assert_eq!(ranges["wide"].range, VrpRange { lo: 0, hi: 255 });
+        assert!(!ranges.contains_key("wrap"));
+        assert!(!ranges.contains_key("computed"));
+        assert!(!ranges.contains_key("truth"));
+
+        let test = prog
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Func(f) if f.name.name == "test" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        let mut ssa = crate::ssa::build_from_func(test).unwrap();
+        let mut baseline = ssa.fork();
+        assert!(!value_range_propagation(&mut baseline));
+        assert!(value_range_propagation_with_ranges(&mut ssa, Some(&ranges)));
+        let branches: Vec<_> = ssa
+            .blocks
+            .values()
+            .filter_map(|b| match &b.term {
+                Terminator::Branch { cond, .. } => Some(cond),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(branches.len(), 1);
+        assert_eq!(*branches[0], Operand::Int(0));
+
+        let call = InstKind::Call {
+            callee: Operand::SymAddr(
+                "a".into(),
+                Type::Func(Box::new(Type::Int.into()), vec![Type::Char.into()]),
+            ),
+            args: vec![],
+            ret_ty: Type::Int,
+        };
+        assert!(vrp_eval_inst_range(&call, &VrpMap::new(), &Type::Long, Some(&ranges)).is_none());
+        assert!(vrp_eval_inst_range(&call, &VrpMap::new(), &Type::Int, Some(&ranges)).is_some());
     }
 
     #[test]

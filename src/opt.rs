@@ -840,6 +840,7 @@ fn run_ssa_passes(
     } else {
         None
     };
+    let return_ranges = crate::ssa::passes::direct_return_ranges(module.source());
     let prog = module.source_mut();
     // Collect volatile global variable names - SSA passes must not
     // propagate constants through volatile accesses.
@@ -1068,7 +1069,12 @@ fn run_ssa_passes(
                     }
                     continue;
                 }
-                crate::ssa::passes::run_with_opts(&mut ssa, level, strict_aliasing);
+                crate::ssa::passes::run_with_opts_and_return_ranges(
+                    &mut ssa,
+                    level,
+                    strict_aliasing,
+                    &return_ranges,
+                );
                 if memdbg {
                     memdbg_marks.push(("post-passes", memdbg_rss_kb()));
                 }
