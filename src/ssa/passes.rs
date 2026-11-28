@@ -1997,8 +1997,7 @@ fn vrp_eval_inst_range(
                 if let Some(range) = vrp_masked_comparison_range(*op, l, r, m, defs) {
                     return Some(range);
                 }
-                if let Some(range) =
-                    vrp_identity_merge_comparison_range(*op, l, r, m, defs, known_names)
+                if let Some(range) = vrp_disjoint_comparison_range(*op, l, r, m, defs, known_names)
                 {
                     return Some(range);
                 }
@@ -2007,8 +2006,7 @@ fn vrp_eval_inst_range(
                 if let Some(range) = vrp_masked_logic_range(*op, l, r, m, defs) {
                     return Some(range);
                 }
-                if let Some(range) = vrp_identity_merge_logic_range(*op, l, r, m, defs, known_names)
-                {
+                if let Some(range) = vrp_disjoint_logic_range(*op, l, r, m, defs, known_names) {
                     return Some(range);
                 }
             }
@@ -2931,7 +2929,29 @@ fn vrp_identity_merge_source_ranges(
     (has_merge || has_recursive_merge).then(|| vrp_normalize_ranges(ranges))
 }
 
-fn vrp_identity_merge_comparison_range(
+fn vrp_wrapping_source_ranges(
+    v: &SsaVar,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+) -> Option<Vec<VrpRange>> {
+    let InstKind::Bin { op, l, r } = defs.get(&v.name())? else {
+        return None;
+    };
+    let ranges = vrp_wrapping_bin_ranges(*op, l, r, m, &v.ty)?;
+    (ranges.len() > 1).then_some(ranges)
+}
+
+fn vrp_disjoint_source_ranges(
+    v: &SsaVar,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+    known_names: &HashSet<String>,
+) -> Option<Vec<VrpRange>> {
+    vrp_identity_merge_source_ranges(v, m, defs, known_names, 0)
+        .or_else(|| vrp_wrapping_source_ranges(v, m, defs))
+}
+
+fn vrp_disjoint_comparison_range(
     op: BinOp,
     l: &Operand,
     r: &Operand,
@@ -2960,7 +2980,7 @@ fn vrp_identity_merge_comparison_range(
     let Operand::Int(constant) = constant else {
         return None;
     };
-    let ranges = vrp_identity_merge_source_ranges(v, m, defs, known_names, 0)?;
+    let ranges = vrp_disjoint_source_ranges(v, m, defs, known_names)?;
     let current = vrp_operand_range(value, m)?;
     let ranges = vrp_normalize_ranges(
         ranges
@@ -3004,7 +3024,7 @@ fn vrp_identity_merge_comparison_range(
     None
 }
 
-fn vrp_find_identity_merge_source(
+fn vrp_find_disjoint_source(
     operand: &Operand,
     m: &VrpMap,
     defs: &HashMap<String, InstKind>,
@@ -3014,25 +3034,23 @@ fn vrp_find_identity_merge_source(
     let Operand::Var(v) = operand else {
         return None;
     };
-    if vrp_identity_merge_source_ranges(v, m, defs, known_names, 0).is_some() {
+    if vrp_disjoint_source_ranges(v, m, defs, known_names).is_some() {
         return Some(v.clone());
     }
     if depth >= 16 {
         return None;
     }
     match defs.get(&v.name())? {
-        InstKind::Bin { l, r, .. } => {
-            vrp_find_identity_merge_source(l, m, defs, known_names, depth + 1)
-                .or_else(|| vrp_find_identity_merge_source(r, m, defs, known_names, depth + 1))
-        },
+        InstKind::Bin { l, r, .. } => vrp_find_disjoint_source(l, m, defs, known_names, depth + 1)
+            .or_else(|| vrp_find_disjoint_source(r, m, defs, known_names, depth + 1)),
         InstKind::Un { e, .. } | InstKind::Cast { e, .. } => {
-            vrp_find_identity_merge_source(e, m, defs, known_names, depth + 1)
+            vrp_find_disjoint_source(e, m, defs, known_names, depth + 1)
         },
         _ => None,
     }
 }
 
-fn vrp_identity_merge_logic_range(
+fn vrp_disjoint_logic_range(
     op: BinOp,
     l: &Operand,
     r: &Operand,
@@ -3043,8 +3061,8 @@ fn vrp_identity_merge_logic_range(
     if !matches!(op, BinOp::AndAnd | BinOp::OrOr) {
         return None;
     }
-    let src = vrp_find_identity_merge_source(l, m, defs, known_names, 0)
-        .or_else(|| vrp_find_identity_merge_source(r, m, defs, known_names, 0))?;
+    let src = vrp_find_disjoint_source(l, m, defs, known_names, 0)
+        .or_else(|| vrp_find_disjoint_source(r, m, defs, known_names, 0))?;
     let full = vrp_full_range(&src.ty)?;
     let mut tracked: HashSet<String> = m.keys().cloned().collect();
     tracked.insert(src.name());
@@ -3053,8 +3071,7 @@ fn vrp_identity_merge_logic_range(
         let cases = vrp_logic_condition_cases(op, taken, l, r, m, &tracked, defs, 0, &mut budget);
         cases.iter().any(|case| {
             let base = case.get(&src.name()).copied().unwrap_or(full);
-            let Some(ranges) = vrp_identity_merge_source_ranges(&src, case, defs, known_names, 0)
-            else {
+            let Some(ranges) = vrp_disjoint_source_ranges(&src, case, defs, known_names) else {
                 return true;
             };
             ranges.iter().any(|range| !range.meet(base).is_empty())
@@ -3142,6 +3159,70 @@ fn vrp_cmp_range<F: Fn(i128, i128) -> bool>(pred: F, a: VrpRange, b: VrpRange) -
     }
 }
 
+fn vrp_wrapping_bin_ranges(
+    op: BinOp,
+    l: &Operand,
+    r: &Operand,
+    m: &VrpMap,
+    dest_ty: &Type,
+) -> Option<Vec<VrpRange>> {
+    if !is_unsigned_ty(dest_ty) || matches!(dest_ty, Type::Bool) {
+        return None;
+    }
+    let (value, constant, subtract) = match (op, l, r) {
+        (BinOp::Add, Operand::Var(_), Operand::Int(_))
+        | (BinOp::Sub, Operand::Var(_), Operand::Int(_)) => (l, r, op == BinOp::Sub),
+        (BinOp::Add, Operand::Int(_), Operand::Var(_)) => (r, l, false),
+        _ => return None,
+    };
+    let Operand::Var(v) = value else {
+        return None;
+    };
+    let Operand::Int(constant) = constant else {
+        return None;
+    };
+    if !is_unsigned_ty(&v.ty)
+        || matches!(v.ty, Type::Bool)
+        || type_bits(&v.ty)? != type_bits(dest_ty)?
+    {
+        return None;
+    }
+    let full = vrp_full_range(dest_ty)?;
+    let source = vrp_operand_range(value, m)?.meet(full);
+    if source.is_empty() {
+        return None;
+    }
+    let modulus = full.hi.checked_add(1)?;
+    let constant = mask_to_type(*constant, dest_ty);
+    let delta = if subtract {
+        (-constant).rem_euclid(modulus)
+    } else {
+        constant
+    };
+    let lo = source.lo.checked_add(delta)?;
+    let hi = source.hi.checked_add(delta)?;
+    let ranges = if hi < modulus {
+        vec![VrpRange { lo, hi }]
+    } else if lo >= modulus {
+        vec![VrpRange {
+            lo: lo - modulus,
+            hi: hi - modulus,
+        }]
+    } else {
+        vec![
+            VrpRange {
+                lo,
+                hi: modulus - 1,
+            },
+            VrpRange {
+                lo: 0,
+                hi: hi - modulus,
+            },
+        ]
+    };
+    Some(vrp_normalize_ranges(ranges))
+}
+
 fn vrp_bin_range(
     op: BinOp,
     l: &Operand,
@@ -3149,6 +3230,15 @@ fn vrp_bin_range(
     m: &VrpMap,
     dest_ty: &Type,
 ) -> Option<VrpRange> {
+    if matches!(op, BinOp::Add | BinOp::Sub) {
+        if let Some(ranges) = vrp_wrapping_bin_ranges(op, l, r, m, dest_ty) {
+            let mut hull = ranges[0];
+            for range in &ranges[1..] {
+                hull = vrp_hull(hull, *range);
+            }
+            return Some(hull);
+        }
+    }
     // 同一 SSA 名的自比较（x==x / x!=x / x<=x ...）：整数恒可判定。
     if let (Operand::Var(lv), Operand::Var(rv)) = (l, r) {
         if lv.name() == rv.name() && type_bits(&lv.ty).is_some() {
@@ -7236,6 +7326,139 @@ void straight_identity_reachable(int i)
             ("merged_anti_zero_reachable", 1),
             ("implicit_parameter_reachable", 1),
             ("straight_identity_reachable", 1),
+        ] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func).unwrap();
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn vrp_folds_unsigned_wrapping_ranges() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+void link_error(void) __attribute__((noreturn));
+void wrap_add_anti_impossible(unsigned int i)
+{
+  if (i < 4294967291u || i > 4294967294u)
+    return;
+  unsigned int v = i + 2u;
+  if (v >= 1u)
+    if (v <= 4294967292u)
+      link_error ();
+  if (v >= 1u && v <= 4294967292u)
+    link_error ();
+}
+void wrap_add_range_impossible(unsigned int i)
+{
+  if (i < 4294967291u || i > 4294967294u)
+    return;
+  unsigned int v = i + 5u;
+  if (v < 0u)
+    link_error ();
+  if (v > 3u)
+    link_error ();
+  if (v < 0u || v > 3u)
+    link_error ();
+}
+void wrap_sub_anti_impossible(unsigned int i)
+{
+  if (i < 2u || i > 4u)
+    return;
+  unsigned int v = i - 4u;
+  if (v >= 1u)
+    if (v <= 4294967293u)
+      link_error ();
+  if (v >= 1u && v <= 4294967293u)
+    link_error ();
+}
+void wrap_sub_range_impossible(unsigned int i)
+{
+  if (i < 2u || i > 4u)
+    return;
+  unsigned int v = i - 8u;
+  if (v < 4294967290u)
+    link_error ();
+  if (v > 4294967292u)
+    link_error ();
+  if (v < 4294967290u || v > 4294967292u)
+    link_error ();
+}
+void wrap_add_anti_reachable(unsigned int i)
+{
+  if (i < 4294967291u || i > 4294967294u)
+    return;
+  unsigned int v = i + 2u;
+  if (v == 4294967293u)
+    link_error ();
+}
+void wrap_add_range_reachable(unsigned int i)
+{
+  if (i < 4294967291u || i > 4294967294u)
+    return;
+  unsigned int v = i + 5u;
+  if (v == 0u)
+    link_error ();
+}
+void wrap_sub_anti_reachable(unsigned int i)
+{
+  if (i < 2u || i > 4u)
+    return;
+  unsigned int v = i - 4u;
+  if (v == 4294967294u)
+    link_error ();
+}
+void wrap_sub_range_reachable(unsigned int i)
+{
+  if (i < 2u || i > 4u)
+    return;
+  unsigned int v = i - 8u;
+  if (v == 4294967290u)
+    link_error ();
+}
+void wrap_add_ordered_reachable(unsigned int i)
+{
+  if (i < 4294967291u || i > 4294967294u)
+    return;
+  unsigned int v = i + 2u;
+  if (v >= 1u && v > 4294967292u)
+    link_error ();
+}
+"#,
+            "unsigned-wrapping-range.c",
+        );
+        for (name, expected) in [
+            ("wrap_add_anti_impossible", 0),
+            ("wrap_add_range_impossible", 0),
+            ("wrap_sub_anti_impossible", 0),
+            ("wrap_sub_range_impossible", 0),
+            ("wrap_add_anti_reachable", 1),
+            ("wrap_add_range_reachable", 1),
+            ("wrap_sub_anti_reachable", 1),
+            ("wrap_sub_range_reachable", 1),
+            ("wrap_add_ordered_reachable", 1),
         ] {
             let func = prog
                 .decls
