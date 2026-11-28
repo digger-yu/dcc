@@ -4686,7 +4686,7 @@ impl NonnullAggregateCtx<'_> {
     }
 }
 
-/// 折叠由不可变静态整数数组加载的局部条件；仅在数组完整初始化且每个可能值给出同一真值时改写。
+/// 折叠由不可变静态整数数组加载的局部条件；仅在每个可能值给出同一真值时改写。
 fn fold_aggregate_value_conditions(module: &mut Module) -> bool {
     let mut arrays = HashMap::new();
     for decl in &module.source().decls {
@@ -4791,16 +4791,16 @@ fn aggregate_int_array(v: &VarDecl) -> Option<(String, Vec<i128>)> {
     let Expr::InitList { inits, .. } = v.init.as_ref()? else {
         return None;
     };
-    if inits.len() != *len {
+    if inits.len() > *len {
         return None;
     }
-    let mut values = Vec::with_capacity(*len);
-    for init in inits {
+    let mut values = vec![0; *len];
+    for (slot, init) in values.iter_mut().zip(inits) {
         let InitItem::Expr(e) = init else {
             return None;
         };
         match const_eval::eval_full(e, false) {
-            Ok(const_eval::ConstValue::Int(value)) => values.push(value),
+            Ok(const_eval::ConstValue::Int(value)) => *slot = value,
             _ => return None,
         }
     }
@@ -20563,6 +20563,12 @@ mod tests {
                                  if (v >= 5 && v <= 11) link_error(); }"#,
             Some(true),
         );
+        assert_aggregate_value_condition(
+            r#"void link_error(void); static const int values[25] = {5, 7, 11};
+               void foo(int i) { const int v = values[i];
+                                 if (v <= -2 || v > 11) link_error(); }"#,
+            Some(false),
+        );
 
         let cases = [
             r#"void link_error(void); static const int values[2] = {1, 5};
@@ -20587,7 +20593,7 @@ mod tests {
                static const int values[2] = {5, 7};
                void foo(int i) { const int v = values[i];
                                  if ((side_effect(), v > 11)) link_error(); }"#,
-            r#"void link_error(void); static const int values[25] = {5, 7, 11};
+            r#"void link_error(void); static const int values[3] = {[2] = 5};
                void foo(int i) { const int v = values[i]; if (v > 11) link_error(); }"#,
         ];
         for src in cases {
