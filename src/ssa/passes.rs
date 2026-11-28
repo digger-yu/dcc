@@ -2249,7 +2249,129 @@ fn vrp_condition_cases(
     }
 }
 
-fn vrp_condition_source_ranges(
+fn vrp_cast_source_ranges(
+    src: &SsaVar,
+    base: VrpRange,
+    result: VrpRange,
+    dst_ty: &Type,
+) -> Vec<VrpRange> {
+    let (Some(bits), Some(dst_full)) = (type_bits(&src.ty), vrp_full_range(dst_ty)) else {
+        return vec![base];
+    };
+    if bits == 0 || bits > 64 || bits != type_bits(dst_ty).unwrap_or(0) {
+        return vec![base];
+    }
+    if matches!(src.ty, Type::Bool) || matches!(dst_ty, Type::Bool) {
+        return vec![base];
+    }
+    let result = result.meet(dst_full);
+    if result.is_empty() {
+        return Vec::new();
+    }
+    let modulus = 1i128 << bits;
+    let sign = 1i128 << (bits - 1);
+    let mut ranges = if is_unsigned_ty(&src.ty) == is_unsigned_ty(dst_ty) {
+        vec![result]
+    } else if is_unsigned_ty(&src.ty) {
+        let mut ranges = Vec::new();
+        let positive = VrpRange {
+            lo: result.lo.max(0),
+            hi: result.hi.min(sign - 1),
+        };
+        let negative = VrpRange {
+            lo: result.lo,
+            hi: result.hi.min(-1),
+        };
+        if !positive.is_empty() {
+            ranges.push(positive);
+        }
+        if !negative.is_empty() {
+            ranges.push(VrpRange {
+                lo: negative.lo + modulus,
+                hi: negative.hi + modulus,
+            });
+        }
+        ranges
+    } else {
+        let mut ranges = Vec::new();
+        let positive = VrpRange {
+            lo: result.lo,
+            hi: result.hi.min(sign - 1),
+        };
+        let negative = VrpRange {
+            lo: result.lo.max(sign),
+            hi: result.hi,
+        };
+        if !positive.is_empty() {
+            ranges.push(positive);
+        }
+        if !negative.is_empty() {
+            ranges.push(VrpRange {
+                lo: negative.lo - modulus,
+                hi: negative.hi - modulus,
+            });
+        }
+        ranges
+    };
+    ranges.retain(|r| !r.is_empty());
+    vrp_normalize_ranges(
+        ranges
+            .into_iter()
+            .map(|r| r.meet(base))
+            .filter(|r| !r.is_empty())
+            .collect(),
+    )
+}
+
+fn vrp_sign_and_source_ranges(
+    src: &SsaVar,
+    base: VrpRange,
+    result: VrpRange,
+    mask: i128,
+) -> Vec<VrpRange> {
+    let Some(bits) = type_bits(&src.ty) else {
+        return vec![base];
+    };
+    if bits == 0 || bits > 64 || matches!(src.ty, Type::Bool) {
+        return vec![base];
+    }
+    let sign = 1i128 << (bits - 1);
+    if mask != sign || result.lo < 0 {
+        return vec![base];
+    }
+    let full = vrp_full_range(&src.ty).unwrap_or(base);
+    let clear = VrpRange {
+        lo: 0,
+        hi: sign - 1,
+    };
+    let set = if is_unsigned_ty(&src.ty) {
+        VrpRange {
+            lo: sign,
+            hi: full.hi,
+        }
+    } else {
+        VrpRange {
+            lo: full.lo,
+            hi: -1,
+        }
+    };
+    let mut ranges = Vec::new();
+    if result.lo <= 0 && result.hi >= 0 {
+        ranges.push(clear);
+    }
+    if result.lo <= sign && result.hi >= sign {
+        ranges.push(set);
+    }
+    vrp_normalize_ranges(
+        ranges
+            .into_iter()
+            .map(|r| r.meet(base))
+            .filter(|r| !r.is_empty())
+            .collect(),
+    )
+}
+
+fn vrp_alias_source_ranges(
     src: &SsaVar,
     base: VrpRange,
     m: &VrpMap,
@@ -2257,6 +2379,65 @@ fn vrp_condition_source_ranges(
 ) -> Vec<VrpRange> {
     let mut best = vec![base];
     let mut best_width = base.hi.wrapping_sub(base.lo) as u128;
+    let src_name = src.name();
+    for (name, result) in m {
+        if name == &src_name {
+            continue;
+        }
+        let candidate = match defs.get(name) {
+            Some(InstKind::Cast { ty, e }) => {
+                let Operand::Var(v) = e else {
+                    continue;
+                };
+                if v.name() != src_name {
+                    continue;
+                }
+                vrp_cast_source_ranges(src, base, *result, ty)
+            },
+            Some(InstKind::Bin {
+                op: BinOp::And,
+                l,
+                r,
+            }) => {
+                let mask = match (l, r) {
+                    (Operand::Var(v), Operand::Int(mask)) if v.name() == src_name => Some(*mask),
+                    (Operand::Int(mask), Operand::Var(v)) if v.name() == src_name => Some(*mask),
+                    _ => None,
+                };
+                let Some(mask) = mask else {
+                    continue;
+                };
+                vrp_sign_and_source_ranges(src, base, *result, mask)
+            },
+            _ => continue,
+        };
+        let candidate = vrp_normalize_ranges(candidate);
+        if candidate.is_empty() {
+            continue;
+        }
+        let width = candidate
+            .iter()
+            .map(|r| r.hi.wrapping_sub(r.lo) as u128)
+            .sum::<u128>();
+        if width < best_width || (width == best_width && candidate.len() > best.len()) {
+            best = candidate;
+            best_width = width;
+        }
+    }
+    best
+}
+
+fn vrp_condition_source_ranges(
+    src: &SsaVar,
+    base: VrpRange,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+) -> Vec<VrpRange> {
+    let mut best = vrp_alias_source_ranges(src, base, m, defs);
+    let mut best_width = best
+        .iter()
+        .map(|r| r.hi.wrapping_sub(r.lo) as u128)
+        .sum::<u128>();
     let src_name = src.name();
     let mut tracked: HashSet<String> = m.keys().cloned().collect();
     tracked.insert(src_name.clone());
@@ -2388,6 +2569,14 @@ fn vrp_bin_range(
         }
     }
     let (a, b) = vrp_bin_operands(l, r, m, dest_ty)?;
+    let (a, b) = match op {
+        BinOp::And => match (l, r) {
+            (Operand::Var(_), Operand::Int(c)) => (a, VrpRange::point(mask_to_type(*c, dest_ty))),
+            (Operand::Int(c), Operand::Var(_)) => (VrpRange::point(mask_to_type(*c, dest_ty)), b),
+            _ => (a, b),
+        },
+        _ => (a, b),
+    };
     let res = match op {
         BinOp::Add => {
             let lo = a.lo.checked_add(b.lo)?;
@@ -2667,8 +2856,33 @@ fn vrp_refine_cmp(
             b2 = hi;
         },
         (BinOp::EqEq, false) | (BinOp::Ne, true) => {
+            for (value, other) in [(l, r), (r, l)] {
+                let (Operand::Var(v), Operand::Int(c)) = (value, other) else {
+                    continue;
+                };
+                let Some(base) = vrp_operand_range(value, m) else {
+                    continue;
+                };
+                let target = mask_to_type(*c, &v.ty);
+                let narrowed = if base.lo == target {
+                    VrpRange {
+                        lo: target + 1,
+                        hi: base.hi,
+                    }
+                } else if base.hi == target {
+                    VrpRange {
+                        lo: base.lo,
+                        hi: target - 1,
+                    }
+                } else {
+                    base
+                };
+                vrp_apply_narrow(m, value, narrowed.lo, narrowed.hi, tracked);
+            }
             vrp_refine_cast_nonzero(m, l, r, tracked, defs);
             vrp_refine_cast_nonzero(m, r, l, tracked, defs);
+            vrp_refine_shift_source(m, l, tracked, defs);
+            vrp_refine_shift_source(m, r, tracked, defs);
             return;
         },
         _ => return,
@@ -5996,6 +6210,208 @@ void signed_sign_reachable(int s)
             ("signed_eq_reachable", 1),
             ("signed_sign_impossible", 0),
             ("signed_sign_reachable", 1),
+        ] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func).unwrap();
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn vrp_folds_sign_bit_and_equalities() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+void link_error(void) __attribute__((noreturn));
+void unsigned_nonzero_impossible(unsigned int s)
+{
+  if ((s & 0x80000000U) != 0)
+    if (s == 0 || s == 5 || s == 2147483647U)
+      link_error ();
+}
+void unsigned_nonzero_reachable(unsigned int s)
+{
+  if ((s & 0x80000000U) != 0)
+    if (s == 0x80000000U)
+      link_error ();
+}
+void unsigned_zero_impossible(unsigned int s)
+{
+  if ((s & 0x80000000U) == 0)
+    if (s == 0x80000000U || s == 0x80000005U || s == 0xffffffffU)
+      link_error ();
+}
+void unsigned_zero_reachable(unsigned int s)
+{
+  if ((s & 0x80000000U) == 0)
+    if (s == 0)
+      link_error ();
+}
+void signed_nonzero_impossible(int s)
+{
+  if ((s & 0x80000000U) != 0)
+    if (s == 0 || s == 5 || s == 2147483647)
+      link_error ();
+}
+void signed_nonzero_reachable(int s)
+{
+  if ((s & 0x80000000U) != 0)
+    if (s == (-2147483647 - 1))
+      link_error ();
+}
+void signed_zero_impossible(int s)
+{
+  if ((s & 0x80000000U) == 0)
+    if (s == -1 || s == -5 || s == (-2147483647 - 1))
+      link_error ();
+}
+void signed_zero_reachable(int s)
+{
+  if ((s & 0x80000000U) == 0)
+    if (s == 0)
+      link_error ();
+}
+"#,
+            "sign-bit-range.c",
+        );
+        for (name, expected) in [
+            ("unsigned_nonzero_impossible", 0),
+            ("unsigned_nonzero_reachable", 1),
+            ("unsigned_zero_impossible", 0),
+            ("unsigned_zero_reachable", 1),
+            ("signed_nonzero_impossible", 0),
+            ("signed_nonzero_reachable", 1),
+            ("signed_zero_impossible", 0),
+            ("signed_zero_reachable", 1),
+        ] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func).unwrap();
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn vrp_folds_cast_comparison_equalities() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+void link_error(void) __attribute__((noreturn));
+void cast_sign_impossible(unsigned int s)
+{
+  if ((int)s < 0)
+    if (s == 0 || s == 5 || s == 2147483647U)
+      link_error ();
+}
+void cast_sign_reachable(unsigned int s)
+{
+  if ((int)s < 0)
+    if (s == 0x80000000U)
+      link_error ();
+}
+void cast_lt_impossible(unsigned int s)
+{
+  if ((int)s < 4)
+    if (s == 4 || s == 6 || s == 2147483647U)
+      link_error ();
+}
+void cast_lt_reachable(unsigned int s)
+{
+  if ((int)s < 4)
+    if (s == 3)
+      link_error ();
+}
+void cast_le_negative_impossible(unsigned int s)
+{
+  if ((int)s <= -7)
+    if (s == 0xfffffffaU || s == 0xffffffffU || s == 0 || s == 4 || s == 6 || s == 2147483647U)
+      link_error ();
+}
+void cast_le_negative_reachable(unsigned int s)
+{
+  if ((int)s <= -7)
+    if (s == 0xfffffff9U)
+      link_error ();
+}
+void cast_gt_negative_impossible(unsigned int s)
+{
+  if ((int)s > -7)
+    if (s == 0xfffffff7U || s == 0xfffffff9U)
+      link_error ();
+}
+void cast_gt_negative_reachable(unsigned int s)
+{
+  if ((int)s > -7)
+    if (s == 0xfffffffaU)
+      link_error ();
+}
+void cast_ge_impossible(unsigned int s)
+{
+  if ((int)s >= 4)
+    if (s == 0 || s == 3)
+      link_error ();
+}
+void cast_ge_reachable(unsigned int s)
+{
+  if ((int)s >= 4)
+    if (s == 4)
+      link_error ();
+}
+"#,
+            "cast-comparison-range.c",
+        );
+        for (name, expected) in [
+            ("cast_sign_impossible", 0),
+            ("cast_sign_reachable", 1),
+            ("cast_lt_impossible", 0),
+            ("cast_lt_reachable", 1),
+            ("cast_le_negative_impossible", 0),
+            ("cast_le_negative_reachable", 1),
+            ("cast_gt_negative_impossible", 0),
+            ("cast_gt_negative_reachable", 1),
+            ("cast_ge_impossible", 0),
+            ("cast_ge_reachable", 1),
         ] {
             let func = prog
                 .decls
