@@ -305,6 +305,14 @@ pub fn optimize_with_full_target(
             fold_nonnull_aggregate_conditions,
         );
     }
+    if level >= 2 && !opt_skipped("fold_aggregate_value_conditions") {
+        crate::facts::run_pass(
+            "fold_aggregate_value_conditions",
+            module,
+            &mut facts,
+            fold_aggregate_value_conditions,
+        );
+    }
     // 死分支折叠与不可达截断从 **-O1** 起就要跑（以前放在 `level >= 2` 里）。
     // 为什么不能等 -O2：内核那一族「编译期尺寸检查」宏（`__cmpxchg_wrong_size` /
     // `__xadd_wrong_size` / `__bad_size_call_parameter` / `__get_user_bad` …）是**故意不定义**
@@ -4672,6 +4680,298 @@ impl NonnullAggregateCtx<'_> {
                     }
                 }
                 None
+            },
+            _ => None,
+        }
+    }
+}
+
+/// 折叠由不可变静态整数数组加载的局部条件；仅在数组完整初始化且每个可能值给出同一真值时改写。
+fn fold_aggregate_value_conditions(module: &mut Module) -> bool {
+    let mut arrays = HashMap::new();
+    for decl in &module.source().decls {
+        if let Decl::Var(v) = decl {
+            if let Some((name, values)) = aggregate_int_array(v) {
+                arrays.insert(name, values);
+            }
+        }
+    }
+    if arrays.is_empty() {
+        return false;
+    }
+    let candidates: HashSet<String> = arrays.keys().cloned().collect();
+    let escaped = nonnull_aggregate_escapees(module.source(), &candidates);
+    arrays.retain(|name, _| !escaped.contains(name));
+    if arrays.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    for decl in &mut module.source_mut().decls {
+        let Decl::Func(f) = decl else { continue };
+        let Some(body_ref) = &f.body else { continue };
+        let dispatch = crate::ast_dispatch::collect(body_ref);
+        if dispatch.any_asm
+            || dispatch.any_nested_func
+            || dispatch.any_indirect_goto
+            || !dispatch.goto_targets.is_empty()
+            || !dispatch.labels.is_empty()
+            || nonnull_function_has_runtime_dim(f)
+            || crate::frame_guard::self_has_returns_twice(f)
+        {
+            continue;
+        }
+        let params: HashSet<String> = f
+            .params
+            .iter()
+            .filter_map(|p| p.name.as_ref().map(|id| id.name.clone()))
+            .collect();
+        let mut decl_counts = HashMap::new();
+        count_var_decls(&body_ref.items, &mut decl_counts);
+        if params.iter().any(|name| arrays.contains_key(name))
+            || decl_counts.keys().any(|name| arrays.contains_key(name))
+        {
+            continue;
+        }
+        let mut writes = HashMap::new();
+        let mut addr_taken = HashSet::new();
+        let mut asm_mentioned = HashSet::new();
+        let mut incdec = HashSet::new();
+        scan_copy_facts_items(
+            &body_ref.items,
+            &mut writes,
+            &mut addr_taken,
+            &mut asm_mentioned,
+            &mut incdec,
+        );
+        let body = &mut f.body.as_mut().unwrap();
+        let mut ctx = AggregateValueCtx {
+            arrays: &arrays,
+            params: &params,
+            decl_counts: &decl_counts,
+            writes: &writes,
+            addr_taken: &addr_taken,
+            asm_mentioned: &asm_mentioned,
+            incdec: &incdec,
+            locals: HashMap::new(),
+        };
+        ctx.fold_items(&mut body.items, &mut changed);
+    }
+    changed
+}
+
+fn aggregate_int_array(v: &VarDecl) -> Option<(String, Vec<i128>)> {
+    if !v.is_static
+        || v.is_extern
+        || v.is_weak
+        || v.is_thread_local
+        || !v.quals.is_const()
+        || v.quals.has_non_const()
+        || v.alias_name.is_some()
+        || v.copy_fn.is_some()
+        || v.asm_label.is_some()
+        || v.register_name.is_some()
+        || v.section.is_some()
+        || v.addr_space.is_segment()
+        || crate::ast::type_has_volatile(&v.ty)
+    {
+        return None;
+    }
+    let Type::Array(elem, ArraySize::Const(len)) = &v.ty else {
+        return None;
+    };
+    if *len == 0
+        || *len > 256
+        || !matches!(elem.base, Type::Int)
+        || elem.quals.has_non_const()
+        || elem.addr_space.is_segment()
+    {
+        return None;
+    }
+    let Expr::InitList { inits, .. } = v.init.as_ref()? else {
+        return None;
+    };
+    if inits.len() != *len {
+        return None;
+    }
+    let mut values = Vec::with_capacity(*len);
+    for init in inits {
+        let InitItem::Expr(e) = init else {
+            return None;
+        };
+        match const_eval::eval_full(e, false) {
+            Ok(const_eval::ConstValue::Int(value)) => values.push(value),
+            _ => return None,
+        }
+    }
+    Some((v.name.name.clone(), values))
+}
+
+struct AggregateValueCtx<'a> {
+    arrays: &'a HashMap<String, Vec<i128>>,
+    params: &'a HashSet<String>,
+    decl_counts: &'a HashMap<String, usize>,
+    writes: &'a HashMap<String, Vec<Expr>>,
+    addr_taken: &'a HashSet<String>,
+    asm_mentioned: &'a HashSet<String>,
+    incdec: &'a HashSet<String>,
+    locals: HashMap<String, Vec<i128>>,
+}
+
+impl AggregateValueCtx<'_> {
+    fn fold_items(&mut self, items: &mut [BlockItem], changed: &mut bool) {
+        for item in items {
+            match item {
+                BlockItem::Decl(Decl::Var(v)) => {
+                    let name = &v.name.name;
+                    self.locals.remove(name);
+                    let values = v.init.as_ref().and_then(|e| self.aggregate_values(e));
+                    if let Some(values) = values.filter(|_| {
+                        matches!(&v.ty, Type::Int)
+                            && !v.is_static
+                            && !v.is_extern
+                            && !v.is_thread_local
+                            && !v.quals.is_volatile()
+                            && !crate::ast::type_has_volatile(&v.ty)
+                            && v.cleanup_fn.is_none()
+                            && v.register_name.is_none()
+                            && v.asm_label.is_none()
+                            && !self.params.contains(name)
+                            && self.decl_counts.get(name).copied() == Some(1)
+                            && self.writes.get(name).is_none_or(|w| w.is_empty())
+                            && !self.addr_taken.contains(name)
+                            && !self.asm_mentioned.contains(name)
+                            && !self.incdec.contains(name)
+                    }) {
+                        self.locals.insert(name.clone(), values.to_vec());
+                    }
+                },
+                BlockItem::Stmt(stmt) => self.fold_stmt(stmt, changed),
+                _ => {},
+            }
+        }
+    }
+
+    fn fold_stmt(&mut self, stmt: &mut Stmt, changed: &mut bool) {
+        match stmt {
+            Stmt::If {
+                cond,
+                then_,
+                else_,
+                span,
+            } => {
+                self.fold_cond(cond, span.clone(), changed);
+                let outer = self.locals.clone();
+                self.fold_stmt(then_, changed);
+                self.locals = outer.clone();
+                if let Some(else_) = else_ {
+                    self.fold_stmt(else_, changed);
+                }
+                self.locals = outer;
+            },
+            Stmt::While {
+                cond, body, span, ..
+            }
+            | Stmt::Do {
+                body, cond, span, ..
+            } => {
+                self.fold_cond(cond, span.clone(), changed);
+                let outer = self.locals.clone();
+                self.fold_stmt(body, changed);
+                self.locals = outer;
+            },
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+                span,
+                ..
+            } => {
+                let outer = self.locals.clone();
+                if let Some(init) = init {
+                    self.fold_stmt(init, changed);
+                }
+                if let Some(cond) = cond {
+                    self.fold_cond(cond, span.clone(), changed);
+                }
+                if let Some(step) = step {
+                    self.fold_expr_conditions(step, changed);
+                }
+                self.fold_stmt(body, changed);
+                self.locals = outer;
+            },
+            Stmt::Block { b, .. } => {
+                let outer = self.locals.clone();
+                self.fold_items(&mut b.items, changed);
+                self.locals = outer;
+            },
+            Stmt::Label { stmt, .. } => self.fold_stmt(stmt, changed),
+            Stmt::Return { val: Some(e), .. } | Stmt::Expr { e, .. } => {
+                self.fold_expr_conditions(e, changed)
+            },
+            _ => {},
+        }
+    }
+
+    fn fold_expr_conditions(&mut self, expr: &mut Expr, changed: &mut bool) {
+        match expr {
+            Expr::Cond { cond, span, .. } => self.fold_cond(cond, span.clone(), changed),
+            Expr::StmtExpr { block, .. } => {
+                let outer = self.locals.clone();
+                self.fold_items(&mut block.items, changed);
+                self.locals = outer;
+            },
+            _ => {},
+        }
+    }
+
+    fn fold_cond(&self, cond: &mut Expr, span: Span, changed: &mut bool) {
+        if self.locals.len() != 1 || !crate::semantics::dropping_value_is_safe(cond) {
+            return;
+        }
+        let (name, values) = self.locals.iter().next().unwrap();
+        let mut idents = HashSet::new();
+        collect_expr_idents(cond, &mut idents);
+        if !idents.contains(name) {
+            return;
+        }
+        let mut expected = None;
+        for &value in values {
+            let mut locals = HashMap::new();
+            locals.insert(name.clone(), value);
+            let Ok(value) = const_eval::eval_with_locals(cond, &locals, false) else {
+                return;
+            };
+            let truth = value != 0;
+            if expected.is_some_and(|old| old != truth) {
+                return;
+            }
+            expected = Some(truth);
+        }
+        let Some(truth) = expected else {
+            return;
+        };
+        *cond = Expr::Int {
+            v: i128::from(truth),
+            ty: Type::Int,
+            span,
+        };
+        *changed = true;
+    }
+
+    fn aggregate_values(&self, expr: &Expr) -> Option<&[i128]> {
+        match expr {
+            Expr::Index {
+                arr, ty: Type::Int, ..
+            } => {
+                let Expr::Ident { name, .. } = arr.as_ref() else {
+                    return None;
+                };
+                self.arrays.get(&name.name).map(Vec::as_slice)
+            },
+            Expr::Cast { ty, e, .. } if matches!(ty, Type::Int) && matches!(e.ty(), Type::Int) => {
+                self.aggregate_values(e)
             },
             _ => None,
         }
@@ -20201,6 +20501,97 @@ mod tests {
         ];
         for src in cases {
             assert_nonnull_condition(src, None);
+        }
+    }
+
+    fn assert_aggregate_value_condition(src: &str, expected: Option<bool>) {
+        let (prog, diags) = crate::parser::parse(src.as_bytes(), "<aggregate-value-test>");
+        let errs: Vec<String> = diags
+            .iter()
+            .filter(|d| matches!(d.sev, crate::diagnostics::Severity::Error))
+            .map(|d| d.msg.clone())
+            .collect();
+        assert!(errs.is_empty(), "夹具不该有错：{errs:?}\n源：{src}");
+        let (mut module, _) = ir::lower(prog).expect("lower");
+        let changed = fold_aggregate_value_conditions(&mut module);
+        let f = module
+            .source()
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Func(f) if f.name.name == "foo" => Some(f),
+                _ => None,
+            })
+            .expect("foo");
+        let cond = f
+            .body
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .find_map(|item| match item {
+                BlockItem::Stmt(Stmt::If { cond, .. }) => Some(cond),
+                _ => None,
+            })
+            .expect("if");
+        match expected {
+            Some(value) => {
+                assert!(changed, "聚合值条件必须折叠：{src}");
+                assert!(
+                    matches!(cond, Expr::Int { v, .. } if *v == i128::from(value)),
+                    "条件折叠结果不对：{cond:?}"
+                );
+            },
+            None => {
+                assert!(!changed, "不安全或不定的事实不该折叠：{src}");
+                assert!(!matches!(cond, Expr::Int { .. }), "条件被错误折叠：{cond:?}");
+            },
+        }
+    }
+
+    #[test]
+    fn aggregate_value_conditions_fold_only_proven_integer_loads() {
+        assert_aggregate_value_condition(
+            r#"void link_error(void); static const int values[3] = {5, 7, 11};
+               void foo(int i) { const int v = values[i];
+                                 if (v <= 2 || v > 11) link_error(); }"#,
+            Some(false),
+        );
+        assert_aggregate_value_condition(
+            r#"void link_error(void); static const int values[3] = {5, 7, 11};
+               void foo(int i) { const int v = values[i];
+                                 if (v >= 5 && v <= 11) link_error(); }"#,
+            Some(true),
+        );
+
+        let cases = [
+            r#"void link_error(void); static const int values[2] = {1, 5};
+               void foo(int i) { const int v = values[i]; if (v <= 2) link_error(); }"#,
+            r#"void link_error(void); static const int values[2] = {5, 7};
+               void mutate(int i) { values[i] = 0; }
+               void foo(int i) { const int v = values[i]; if (v > 11) link_error(); }"#,
+            r#"void link_error(void); static const int values[2] = {5, 7};
+               int *escape(void) { return &values[0]; }
+               void foo(int i) { const int v = values[i]; if (v > 11) link_error(); }"#,
+            r#"void link_error(void); static const int values[2] = {5, 7};
+               extern const int values_alias[2] __asm__("values");
+               void mutate(void) { values_alias[0] = 0; }
+               void foo(int i) { const int v = values[i]; if (v > 11) link_error(); }"#,
+            r#"void link_error(void); static const int values[2] = {5, 7};
+               void foo(int i) { int v = values[i]; v = 0;
+                                 if (v > 11) link_error(); }"#,
+            r#"void link_error(void); static const int values[2] = {5, 7};
+               void foo(int i) { volatile int v = values[i];
+                                 if (v > 11) link_error(); }"#,
+            r#"void side_effect(void); void link_error(void);
+               static const int values[2] = {5, 7};
+               void foo(int i) { const int v = values[i];
+                                 if ((side_effect(), v > 11)) link_error(); }"#,
+            r#"void link_error(void); static const int values[25] = {5, 7, 11};
+               void foo(int i) { const int v = values[i]; if (v > 11) link_error(); }"#,
+        ];
+        for src in cases {
+            assert_aggregate_value_condition(src, None);
         }
     }
 
