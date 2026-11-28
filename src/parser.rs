@@ -5660,11 +5660,17 @@ impl<'a> Parser<'a> {
             }
             let mut arr_attrs = pre_attrs.clone();
             arr_attrs.merge(self.parse_attributes());
-            self.skip_asm_label(); // asm 标签
-                                   // 初始化器可引用当前声明符自身 (如 E e[2] = { {0, &e[1]}, ... })。
-                                   // 必须在 parse_expr_bp 之前注册类型, 否则 lookup_ident_type
-                                   // 查不到 "e" 返回默认 int_t(), 导致 &e[1] 中 Index 元素类型被
-                                   // 当作 int, stride=4 而非 struct E 的 16 字节 (pr39100)。
+            if let Some(asm_label) = self.skip_asm_label() {
+                if storage.is_register && arr_attrs.register_name.is_none() {
+                    arr_attrs.register_name = Some(asm_label);
+                } else {
+                    arr_attrs.asm_label = Some(asm_label);
+                }
+            }
+            // 初始化器可引用当前声明符自身 (如 E e[2] = { {0, &e[1]}, ... })。
+            // 必须在 parse_expr_bp 之前注册类型, 否则 lookup_ident_type
+            // 查不到 "e" 返回默认 int_t(), 导致 &e[1] 中 Index 元素类型被
+            // 当作 int, stride=4 而非 struct E 的 16 字节 (pr39100)。
             let mut decl_q: Option<QualifierFlags> = None;
             if !name_for_decl.name.is_empty() {
                 self.locals
@@ -5785,6 +5791,7 @@ impl<'a> Parser<'a> {
                 }
                 // 初始化器可引用当前声明符（sizeof(*v)、typeof(v) 等）
                 let mut decl_q: Option<QualifierFlags> = None;
+                let saved_var_quals = self.spec_quals | self.decl_quals;
                 if !name_for_decl.name.is_empty() {
                     self.locals.insert(name_for_decl.name.clone(), ty.clone());
                     // For pointer types, spec_quals applies to pointee, not the pointer.
@@ -5848,7 +5855,7 @@ impl<'a> Parser<'a> {
                     copy_fn: attrs.copy_fn.clone(),
                     is_retain: attrs.is_retain,
                     is_used_attr: attrs.is_used,
-                    quals: self.spec_quals.iso_c(),
+                    quals: saved_var_quals.iso_c(),
                     addr_space: self.spec_addr_space,
                     tls_model: attrs.tls_model.clone(),
                     asm_label: attrs.asm_label.clone(),
@@ -16336,6 +16343,34 @@ mod tests {
         assert_eq!(&bytes[0..4], &[0x61, 0, 0, 0]);
         assert_eq!(&bytes[4..8], &[0x62, 0, 0, 0]);
         assert_eq!(&bytes[8..12], &[0x63, 0, 0, 0]);
+    }
+
+    #[test]
+    fn local_var_quals_preserve_pointer_volatile() {
+        let src = "void f(void) { const int *volatile p = 0; const int *q = 0; }";
+        let (prog, diags) = super::parse(src.as_bytes(), "t.c");
+        assert!(diags.is_empty(), "不该有诊断: {:?}", diags);
+        let f = prog
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                crate::ast::Decl::Func(f) => Some(f),
+                _ => None,
+            })
+            .expect("函数声明");
+        let vars: Vec<_> = f
+            .body
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::ast::BlockItem::Decl(crate::ast::Decl::Var(v)) => Some(v),
+                _ => None,
+            })
+            .collect();
+        assert!(vars[0].quals.is_volatile(), "指针本身的 volatile 不能丢");
+        assert!(!vars[1].quals.is_volatile(), "所指对象的 const 不是指针 volatile");
     }
 
     /// 形参的 `quals` 必须真的被填上。

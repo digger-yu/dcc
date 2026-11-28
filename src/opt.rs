@@ -297,6 +297,14 @@ pub fn optimize_with_full_target(
         crate::facts::run_pass("fold_constants", module, &mut facts, fold_constants);
         dump_after_pass("fold_constants", module);
     }
+    if level >= 2 && !opt_skipped("fold_nonnull_aggregate_conditions") {
+        crate::facts::run_pass(
+            "fold_nonnull_aggregate_conditions",
+            module,
+            &mut facts,
+            fold_nonnull_aggregate_conditions,
+        );
+    }
     // 死分支折叠与不可达截断从 **-O1** 起就要跑（以前放在 `level >= 2` 里）。
     // 为什么不能等 -O2：内核那一族「编译期尺寸检查」宏（`__cmpxchg_wrong_size` /
     // `__xadd_wrong_size` / `__bad_size_call_parameter` / `__get_user_bad` …）是**故意不定义**
@@ -4163,10 +4171,513 @@ fn prune_stmt(s: &mut Stmt, observable: &std::collections::HashSet<String>) -> b
     }
 }
 
-/// -O2: 常量条件分支折叠（DCE 的一种）。
-/// 返回值 = 是否改了**语句结构**（分支折叠 / 不可达截除 / 循环拍平）。
-/// 这个口径正好是 `eliminate_unreachable` 的唯一输入：只折表达式（`fold_expr_mut`）
-/// 或做常量代回（`subst_cand_reads_items`）不会产生新的不可达语句，因此不计入。
+/// 折叠由不可变、未逃逸的静态指针数组非空元素初始化的局部指针条件；返回是否有表达式改变。
+fn fold_nonnull_aggregate_conditions(module: &mut Module) -> bool {
+    let defined = nonnull_defined_symbols(module.source());
+    let mut arrays = HashSet::new();
+    for decl in &module.source().decls {
+        if let Decl::Var(v) = decl {
+            if let Some(name) = nonnull_pointer_array_name(v, &defined) {
+                arrays.insert(name);
+            }
+        }
+    }
+    if arrays.is_empty() {
+        return false;
+    }
+    let escaped = nonnull_aggregate_escapees(module.source(), &arrays);
+    arrays.retain(|name| !escaped.contains(name));
+    if arrays.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    for decl in &mut module.source_mut().decls {
+        let Decl::Func(f) = decl else { continue };
+        let Some(body_ref) = &f.body else { continue };
+        let dispatch = crate::ast_dispatch::collect(body_ref);
+        if dispatch.any_asm
+            || dispatch.any_nested_func
+            || dispatch.any_indirect_goto
+            || !dispatch.goto_targets.is_empty()
+            || !dispatch.labels.is_empty()
+            || nonnull_function_has_runtime_dim(f)
+            || crate::frame_guard::self_has_returns_twice(f)
+        {
+            continue;
+        }
+        let params: HashSet<String> = f
+            .params
+            .iter()
+            .filter_map(|p| p.name.as_ref().map(|id| id.name.clone()))
+            .collect();
+        let mut decl_counts = HashMap::new();
+        count_var_decls(&body_ref.items, &mut decl_counts);
+        if params.iter().any(|name| arrays.contains(name))
+            || decl_counts.keys().any(|name| arrays.contains(name))
+        {
+            continue;
+        }
+        let mut writes = HashMap::new();
+        let mut addr_taken = HashSet::new();
+        let mut asm_mentioned = HashSet::new();
+        let mut incdec = HashSet::new();
+        scan_copy_facts_items(
+            &body_ref.items,
+            &mut writes,
+            &mut addr_taken,
+            &mut asm_mentioned,
+            &mut incdec,
+        );
+        let body = &mut f.body.as_mut().unwrap();
+        let mut ctx = NonnullAggregateCtx {
+            arrays: &arrays,
+            params: &params,
+            decl_counts: &decl_counts,
+            writes: &writes,
+            addr_taken: &addr_taken,
+            asm_mentioned: &asm_mentioned,
+            incdec: &incdec,
+            locals: HashSet::new(),
+        };
+        ctx.fold_items(&mut body.items, &mut changed);
+    }
+    changed
+}
+
+fn nonnull_defined_symbols(prog: &Program) -> HashSet<String> {
+    let mut defined = HashSet::new();
+    for decl in &prog.decls {
+        match decl {
+            Decl::Var(v)
+                if !v.is_extern
+                    && !v.is_weak
+                    && !v.is_thread_local
+                    && !v.addr_space.is_segment()
+                    && v.alias_name.is_none()
+                    && v.copy_fn.is_none()
+                    && v.register_name.is_none() =>
+            {
+                defined.insert(v.name.name.clone());
+            },
+            Decl::Func(f)
+                if f.body.is_some()
+                    && !f.is_extern
+                    && !f.is_weak
+                    && f.alias_name.is_none()
+                    && f.ifunc_resolver.is_none() =>
+            {
+                defined.insert(f.name.name.clone());
+            },
+            _ => {},
+        }
+    }
+    defined
+}
+
+fn nonnull_pointer_array_name(v: &VarDecl, defined: &HashSet<String>) -> Option<String> {
+    if !v.is_static
+        || v.is_extern
+        || v.is_weak
+        || v.is_thread_local
+        || v.alias_name.is_some()
+        || v.copy_fn.is_some()
+        || v.asm_label.is_some()
+        || v.register_name.is_some()
+        || v.section.is_some()
+        || v.quals.has_non_const()
+        || v.addr_space.is_segment()
+        || crate::ast::type_has_volatile(&v.ty)
+    {
+        return None;
+    }
+    let Type::Array(elem, ArraySize::Const(len)) = &v.ty else {
+        return None;
+    };
+    if *len == 0
+        || !matches!(elem.base, Type::Ptr(_))
+        || elem.quals.has_non_const()
+        || elem.addr_space.is_segment()
+    {
+        return None;
+    }
+    let Expr::InitList { inits, .. } = v.init.as_ref()? else {
+        return None;
+    };
+    if inits.len() != *len
+        || !inits.iter().all(|init| match init {
+            InitItem::Expr(e) => match const_eval::eval_full(e, false) {
+                Ok(const_eval::ConstValue::Addr { name, .. }) => defined.contains(&name),
+                Ok(const_eval::ConstValue::Str { .. }) => true,
+                _ => false,
+            },
+            _ => false,
+        })
+    {
+        return None;
+    }
+    Some(v.name.name.clone())
+}
+
+fn nonnull_aggregate_escapees(prog: &Program, candidates: &HashSet<String>) -> HashSet<String> {
+    let mut escaped = HashSet::new();
+    for decl in &prog.decls {
+        let aliases = match decl {
+            Decl::Var(v) => [
+                v.alias_name.as_deref(),
+                v.copy_fn.as_deref(),
+                v.asm_label.as_deref(),
+            ],
+            Decl::Func(f) => [f.alias_name.as_deref(), f.asm_label.as_deref(), None],
+            _ => [None, None, None],
+        };
+        for target in aliases.into_iter().flatten() {
+            if candidates.contains(target) {
+                escaped.insert(target.to_string());
+            }
+        }
+        match decl {
+            Decl::Var(v) => {
+                let Some(init) = &v.init else { continue };
+                let mut index_bases = HashSet::new();
+                walk_expr_ref(init, &mut |e| {
+                    collect_nonnull_aggregate_index_base(e, candidates, &mut index_bases)
+                });
+                walk_expr_ref(init, &mut |e| {
+                    mark_nonnull_aggregate_escapes(e, candidates, &index_bases, &mut escaped)
+                });
+            },
+            Decl::Func(f) => {
+                let Some(body) = &f.body else { continue };
+                if crate::ast_dispatch::collect(body).any_asm || nonnull_function_has_runtime_dim(f)
+                {
+                    escaped.extend(candidates.iter().cloned());
+                    continue;
+                }
+                let mut index_bases = HashSet::new();
+                walk_block_ref(body, &mut |e| {
+                    collect_nonnull_aggregate_index_base(e, candidates, &mut index_bases)
+                });
+                walk_block_ref(body, &mut |e| {
+                    mark_nonnull_aggregate_escapes(e, candidates, &index_bases, &mut escaped)
+                });
+            },
+            Decl::GlobalAsm { .. } => {
+                escaped.extend(candidates.iter().cloned());
+            },
+            _ => {},
+        }
+    }
+    escaped
+}
+
+fn nonnull_function_has_runtime_dim(f: &FuncDecl) -> bool {
+    if type_has_vla_dim(&f.ret_ty)
+        || f.params
+            .iter()
+            .any(|p| p.vla_dim.is_some() || type_has_vla_dim(&p.ty))
+    {
+        return true;
+    }
+    let Some(body) = &f.body else { return false };
+    let mut found = nonnull_block_decl_types_have_runtime_dim(body);
+    walk_block_ref(body, &mut |e| {
+        if found {
+            return;
+        }
+        found |= nonnull_expr_ty_has_runtime_dim(e);
+        if let Expr::StmtExpr { block, .. } = e {
+            found |= nonnull_block_decl_types_have_runtime_dim(block);
+        }
+    });
+    found
+}
+
+fn nonnull_block_decl_types_have_runtime_dim(b: &Block) -> bool {
+    b.items.iter().any(|item| match item {
+        BlockItem::Decl(Decl::Var(v)) => type_has_vla_dim(&v.ty),
+        BlockItem::Decl(Decl::Func(f)) => nonnull_function_has_runtime_dim(f),
+        BlockItem::Stmt(s) => nonnull_stmt_decl_types_have_runtime_dim(s),
+        _ => false,
+    })
+}
+
+fn nonnull_stmt_decl_types_have_runtime_dim(s: &Stmt) -> bool {
+    match s {
+        Stmt::Block { b, .. } => nonnull_block_decl_types_have_runtime_dim(b),
+        Stmt::If { then_, else_, .. } => {
+            nonnull_stmt_decl_types_have_runtime_dim(then_)
+                || else_
+                    .as_ref()
+                    .is_some_and(|e| nonnull_stmt_decl_types_have_runtime_dim(e))
+        },
+        Stmt::While { body, .. } | Stmt::Do { body, .. } => {
+            nonnull_stmt_decl_types_have_runtime_dim(body)
+        },
+        Stmt::For { init, body, .. } => {
+            init.as_ref()
+                .is_some_and(|i| nonnull_stmt_decl_types_have_runtime_dim(i))
+                || nonnull_stmt_decl_types_have_runtime_dim(body)
+        },
+        Stmt::Switch { prelude, cases, .. } => {
+            prelude.iter().any(|item| match item {
+                BlockItem::Decl(Decl::Var(v)) => type_has_vla_dim(&v.ty),
+                BlockItem::Decl(Decl::Func(f)) => nonnull_function_has_runtime_dim(f),
+                BlockItem::Stmt(s) => nonnull_stmt_decl_types_have_runtime_dim(s),
+                _ => false,
+            }) || cases
+                .iter()
+                .any(|c| nonnull_block_decl_types_have_runtime_dim(&c.body))
+        },
+        Stmt::Label { stmt, .. } => nonnull_stmt_decl_types_have_runtime_dim(stmt),
+        Stmt::Invoke { call, .. } => nonnull_stmt_decl_types_have_runtime_dim(call),
+        _ => false,
+    }
+}
+
+fn nonnull_expr_ty_has_runtime_dim(e: &Expr) -> bool {
+    let payload = match e {
+        Expr::SizeofTy { ty, .. }
+        | Expr::AlignofTy { ty, .. }
+        | Expr::CompoundLit { ty, .. }
+        | Expr::InitList { ty, .. }
+        | Expr::Offsetof { ty, .. } => type_has_vla_dim(ty),
+        _ => false,
+    };
+    payload || type_has_vla_dim(&e.ty())
+}
+
+fn collect_nonnull_aggregate_index_base(
+    expr: &Expr,
+    candidates: &HashSet<String>,
+    index_bases: &mut HashSet<usize>,
+) {
+    if let Expr::Index { arr, .. } = expr {
+        if let Expr::Ident { name, .. } = arr.as_ref() {
+            if candidates.contains(&name.name) {
+                index_bases.insert(arr.as_ref() as *const Expr as usize);
+            }
+        }
+    }
+}
+
+fn mark_nonnull_aggregate_escapes(
+    expr: &Expr,
+    candidates: &HashSet<String>,
+    index_bases: &HashSet<usize>,
+    escaped: &mut HashSet<String>,
+) {
+    if matches!(
+        expr,
+        Expr::Assign { .. }
+            | Expr::AddrOf { .. }
+            | Expr::AsmExpr { .. }
+            | Expr::PostInc { .. }
+            | Expr::PostDec { .. }
+            | Expr::PreInc { .. }
+            | Expr::PreDec { .. }
+    ) {
+        let mut names = HashSet::new();
+        collect_expr_idents(expr, &mut names);
+        for name in names {
+            if candidates.contains(&name) {
+                escaped.insert(name);
+            }
+        }
+    }
+    if let Expr::Ident { name, .. } = expr {
+        if candidates.contains(&name.name) && !index_bases.contains(&(expr as *const Expr as usize))
+        {
+            escaped.insert(name.name.clone());
+        }
+    }
+}
+
+struct NonnullAggregateCtx<'a> {
+    arrays: &'a HashSet<String>,
+    params: &'a HashSet<String>,
+    decl_counts: &'a HashMap<String, usize>,
+    writes: &'a HashMap<String, Vec<Expr>>,
+    addr_taken: &'a HashSet<String>,
+    asm_mentioned: &'a HashSet<String>,
+    incdec: &'a HashSet<String>,
+    locals: HashSet<String>,
+}
+
+impl NonnullAggregateCtx<'_> {
+    fn fold_items(&mut self, items: &mut [BlockItem], changed: &mut bool) {
+        for item in items {
+            match item {
+                BlockItem::Decl(Decl::Var(v)) => {
+                    let name = &v.name.name;
+                    self.locals.remove(name);
+                    if matches!(&v.ty, Type::Ptr(elem)
+                        if !matches!(elem.base,
+                            Type::Ptr(_) | Type::Array(..) | Type::Vector(..)
+                            | Type::Struct(..) | Type::Union(..) | Type::Func(..)
+                            | Type::Named(_)))
+                        && !v.quals.is_volatile()
+                        && !crate::ast::type_has_volatile(&v.ty)
+                        && v.cleanup_fn.is_none()
+                        && !self.params.contains(name)
+                        && self.decl_counts.get(name).copied() == Some(1)
+                        && self.writes.get(name).is_none_or(|w| w.is_empty())
+                        && !self.addr_taken.contains(name)
+                        && !self.asm_mentioned.contains(name)
+                        && !self.incdec.contains(name)
+                        && v.init.as_ref().is_some_and(|e| self.aggregate_load(e))
+                    {
+                        self.locals.insert(name.clone());
+                    }
+                },
+                BlockItem::Stmt(stmt) => self.fold_stmt(stmt, changed),
+                _ => {},
+            }
+        }
+    }
+
+    fn fold_stmt(&mut self, stmt: &mut Stmt, changed: &mut bool) {
+        match stmt {
+            Stmt::If {
+                cond,
+                then_,
+                else_,
+                span,
+            } => {
+                self.fold_cond(cond, span.clone(), changed);
+                let outer = self.locals.clone();
+                self.fold_stmt(then_, changed);
+                self.locals = outer.clone();
+                if let Some(else_) = else_ {
+                    self.fold_stmt(else_, changed);
+                }
+                self.locals = outer;
+            },
+            Stmt::While {
+                cond, body, span, ..
+            }
+            | Stmt::Do {
+                body, cond, span, ..
+            } => {
+                self.fold_cond(cond, span.clone(), changed);
+                let outer = self.locals.clone();
+                self.fold_stmt(body, changed);
+                self.locals = outer;
+            },
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+                span,
+                ..
+            } => {
+                let outer = self.locals.clone();
+                if let Some(init) = init {
+                    self.fold_stmt(init, changed);
+                }
+                if let Some(cond) = cond {
+                    self.fold_cond(cond, span.clone(), changed);
+                }
+                if let Some(step) = step {
+                    self.fold_expr_conditions(step, changed);
+                }
+                self.fold_stmt(body, changed);
+                self.locals = outer;
+            },
+            Stmt::Block { b, .. } => {
+                let outer = self.locals.clone();
+                self.fold_items(&mut b.items, changed);
+                self.locals = outer;
+            },
+            Stmt::Label { stmt, .. } => self.fold_stmt(stmt, changed),
+            Stmt::Return { val: Some(e), .. } | Stmt::Expr { e, .. } => {
+                self.fold_expr_conditions(e, changed)
+            },
+            _ => {},
+        }
+    }
+
+    fn fold_expr_conditions(&mut self, expr: &mut Expr, changed: &mut bool) {
+        match expr {
+            Expr::Cond { cond, span, .. } => self.fold_cond(cond, span.clone(), changed),
+            Expr::StmtExpr { block, .. } => {
+                let outer = self.locals.clone();
+                self.fold_items(&mut block.items, changed);
+                self.locals = outer;
+            },
+            _ => {},
+        }
+    }
+
+    fn fold_cond(&self, cond: &mut Expr, span: Span, changed: &mut bool) {
+        if expr_side_effects(cond) {
+            return;
+        }
+        let Some(truth) = self.truth(cond) else {
+            return;
+        };
+        *cond = Expr::Int {
+            v: i128::from(truth),
+            ty: Type::Int,
+            span,
+        };
+        *changed = true;
+    }
+
+    fn aggregate_load(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Index { arr, ty, .. } => {
+                matches!(ty, Type::Ptr(_))
+                    && matches!(arr.as_ref(), Expr::Ident { name, .. } if self.arrays.contains(&name.name))
+            },
+            Expr::Cast { ty, e, .. }
+                if matches!(ty, Type::Ptr(_)) && matches!(e.ty(), Type::Ptr(_)) =>
+            {
+                self.aggregate_load(e)
+            },
+            _ => false,
+        }
+    }
+
+    fn nonnull_pointer(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Ident { name, ty, .. } => {
+                matches!(ty, Type::Ptr(_)) && self.locals.contains(&name.name)
+            },
+            Expr::Cast { ty, e, .. }
+                if matches!(ty, Type::Ptr(_)) && matches!(e.ty(), Type::Ptr(_)) =>
+            {
+                self.nonnull_pointer(e)
+            },
+            _ => false,
+        }
+    }
+
+    fn truth(&self, expr: &Expr) -> Option<bool> {
+        match expr {
+            Expr::Ident { name, .. } if self.locals.contains(&name.name) => Some(true),
+            Expr::Unary {
+                op: UnOp::Not, e, ..
+            } => self.truth(e).map(|value| !value),
+            Expr::Cast { ty, e, .. }
+                if matches!(ty, Type::Ptr(_)) && matches!(e.ty(), Type::Ptr(_)) =>
+            {
+                self.truth(e)
+            },
+            Expr::Binop { op, l, r, .. } if matches!(op, BinOp::EqEq | BinOp::Ne) => {
+                for (value, other) in [(l.as_ref(), r.as_ref()), (r.as_ref(), l.as_ref())] {
+                    if self.nonnull_pointer(value) && matches!(const_eval::eval(other), Ok(0)) {
+                        return Some(*op == BinOp::Ne);
+                    }
+                }
+                None
+            },
+            _ => None,
+        }
+    }
+}
+
 fn fold_constant_branches(module: &mut Module) -> bool {
     let prog = module.source_mut();
     let fenv_access = prog.fenv_access;
@@ -7868,6 +8379,15 @@ fn scan_copy_facts_stmt(
         Stmt::Label { stmt, .. } => {
             scan_copy_facts_stmt(stmt, writes, addr_taken, asm_mentioned, incdec)
         },
+        Stmt::Invoke { call, .. } => {
+            scan_copy_facts_stmt(call, writes, addr_taken, asm_mentioned, incdec)
+        },
+        Stmt::EhLandingPad {
+            object, selector, ..
+        } => {
+            scan_copy_facts_expr(object, writes, addr_taken, asm_mentioned, incdec);
+            scan_copy_facts_expr(selector, writes, addr_taken, asm_mentioned, incdec);
+        },
         _ => {},
     }
 }
@@ -7949,6 +8469,11 @@ fn scan_copy_facts_expr(
         },
         Expr::StmtExpr { block, .. } => {
             scan_copy_facts_items(&block.items, writes, addr_taken, asm_mentioned, incdec)
+        },
+        Expr::Offsetof { indices, .. } => {
+            for idx in indices {
+                scan_copy_facts_expr(idx, writes, addr_taken, asm_mentioned, incdec);
+            }
         },
         Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
             for it in inits {
@@ -19566,6 +20091,117 @@ mod tests {
 
     fn int_ty() -> Type {
         Type::Int
+    }
+
+    fn assert_nonnull_condition(src: &str, expected: Option<bool>) {
+        let (prog, diags) = crate::parser::parse(src.as_bytes(), "<nonnull-aggregate-test>");
+        let errs: Vec<String> = diags
+            .iter()
+            .filter(|d| matches!(d.sev, crate::diagnostics::Severity::Error))
+            .map(|d| d.msg.clone())
+            .collect();
+        assert!(errs.is_empty(), "夹具不该有错：{errs:?}\n源：{src}");
+        let (mut module, _) = ir::lower(prog).expect("lower");
+        let changed = fold_nonnull_aggregate_conditions(&mut module);
+        let f = module
+            .source()
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Func(f) if f.name.name == "foo" => Some(f),
+                _ => None,
+            })
+            .expect("foo");
+        let cond = f
+            .body
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .find_map(|item| match item {
+                BlockItem::Stmt(Stmt::If { cond, .. }) => Some(cond),
+                _ => None,
+            })
+            .expect("if");
+        match expected {
+            Some(value) => {
+                assert!(changed, "非空指针条件必须折叠：{src}");
+                assert!(
+                    matches!(cond, Expr::Int { v, .. } if *v == i128::from(value)),
+                    "条件折叠结果不对：{cond:?}"
+                );
+            },
+            None => {
+                assert!(!changed, "不安全的事实不该折叠：{src}");
+                assert!(!matches!(cond, Expr::Int { .. }), "条件被错误折叠：{cond:?}");
+            },
+        }
+    }
+
+    #[test]
+    fn nonnull_aggregate_conditions_fold_only_proven_nonnull_loads() {
+        let prefix = r#"
+            int ga = 1, gb = 2, gc = 3;
+            void link_error(void);
+            static const int *vars[3] = {&ga, &gb, &gc};
+        "#;
+        assert_nonnull_condition(
+            &format!(
+                "{prefix} void foo(int i) {{ const int *p = vars[i]; if (!p) link_error(); }}"
+            ),
+            Some(false),
+        );
+        assert_nonnull_condition(
+            &format!("{prefix} void foo(int i) {{ const int *p = vars[i]; if (p) link_error(); }}"),
+            Some(true),
+        );
+
+        let cases = [
+            r#"int ga; void link_error(void); static const int *vars[2] = {&ga, 0};
+               void foo(int i) { const int *p = vars[i]; if (!p) link_error(); }"#,
+            r#"void link_error(void); static void *vars[1] = {&vars[0]};
+               void mutate(void **p) { *p = 0; }
+               void foo(void) { void **q = (void **)vars[0]; mutate(q);
+                                void *p = vars[0]; if (!p) link_error(); }"#,
+            r#"int ga; void link_error(void); static const int *vars[1] = {&ga};
+               void mutate(int i) { vars[i] = &ga; }
+               void foo(int i) { const int *p = vars[i]; if (!p) link_error(); }"#,
+            r#"int ga; void link_error(void); static const int *vars[1] = {&ga};
+               int **escape(void) { return &vars[0]; }
+               void foo(int i) { const int *p = vars[i]; if (!p) link_error(); }"#,
+            r#"int ga; void link_error(void); static const int *vars[1] = {&ga};
+               extern const int *vars_alias[1] __asm__("vars");
+               void mutate(void) { vars_alias[0] = 0; }
+               void foo(int i) { const int *p = vars[i]; if (!p) link_error(); }"#,
+            r#"extern int weak_value __attribute__((weak)); void link_error(void);
+               static const int *vars[1] = {&weak_value};
+               void foo(int i) { const int *p = vars[i]; if (!p) link_error(); }"#,
+            r#"int ga; void link_error(void); static const int *vars[1] = {&ga};
+               void foo(int i) { const int *p = vars[i]; p = 0; if (!p) link_error(); }"#,
+            r#"int ga; void link_error(void); static const int *vars[1] = {&ga};
+               void foo(int i) { const int *volatile p = vars[i];
+                                 if (!p) link_error(); }"#,
+            r#"int ga; void link_error(void); static const int *vars[1] = {&ga};
+               void cleanup_ptr(int **p) { *p = 0; }
+               void foo(int i) { const int *p __attribute__((cleanup(cleanup_ptr))) = vars[i];
+                                 if (!p) link_error(); }"#,
+            r#"int ga; void link_error(void); static const int *vars[1] = {&ga};
+               void foo(int n) { int a[(vars[0] = &ga, 1)]; const int *p = vars[0];
+                                 if (!p) link_error(); }"#,
+            r#"int ga; const int *p = 0; void link_error(void);
+               static const int *vars[1] = {&ga};
+               void foo(int i) { ({ const int *p = vars[0]; (void)p; });
+                                 if (!p) link_error(); }"#,
+            r#"int ga; const int *p = 0; void link_error(void);
+               static const int *vars[1] = {&ga};
+               void foo(int i) { for (const int *p = vars[0]; ; ) { break; }
+                                 if (!p) link_error(); }"#,
+            r#"void link_error(void); static const int *vars[1] = {(const int *)1};
+               void foo(int i) { const int *p = vars[i]; if (!p) link_error(); }"#,
+        ];
+        for src in cases {
+            assert_nonnull_condition(src, None);
+        }
     }
 
     /// 共享类型 DAG 上 `type_has_vla_dim` 必须只访问每个字段表一次：每层两个
