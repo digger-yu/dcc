@@ -305,7 +305,8 @@ pub fn optimize_with_full_target(
             fold_nonnull_aggregate_conditions,
         );
     }
-    if level >= 2 && !opt_skipped("fold_aggregate_value_conditions") {
+    // 固定聚合路径在 -O1 就可能决定链接期死分支，与下方死分支折叠同一准入。
+    if !opt_skipped("fold_aggregate_value_conditions") {
         crate::facts::run_pass(
             "fold_aggregate_value_conditions",
             module,
@@ -4770,6 +4771,7 @@ enum AggregateValueTree {
     Struct(Vec<(String, AggregateValueTree)>),
 }
 
+#[derive(Clone, PartialEq, Eq)]
 enum AggregatePathPart {
     Index(Option<usize>),
     Field(String),
@@ -4921,6 +4923,72 @@ fn aggregate_value_path(expr: &Expr, path: &mut Vec<AggregatePathPart>) -> Optio
             aggregate_value_path(e, path)
         },
         _ => None,
+    }
+}
+
+fn replace_aggregate_load(
+    expr: &mut Expr,
+    name: &str,
+    path: &[AggregatePathPart],
+    value: &const_eval::ConstValue,
+    ty: &Type,
+    span: &Span,
+) -> bool {
+    if matches!(expr, Expr::Index { .. } | Expr::Member { .. }) {
+        let mut found = Vec::new();
+        if aggregate_value_path(expr, &mut found).as_deref() == Some(name) && found == path {
+            match value {
+                const_eval::ConstValue::Int(v) => {
+                    *expr = Expr::Int {
+                        v: *v,
+                        span: span.clone(),
+                        ty: ty.clone(),
+                    };
+                    return true;
+                },
+                const_eval::ConstValue::Float(c) => {
+                    *expr = Expr::Float {
+                        c: *c,
+                        span: span.clone(),
+                        ty: ty.clone(),
+                    };
+                    return true;
+                },
+                _ => return false,
+            }
+        }
+    }
+    match expr {
+        Expr::Binop { l, r, .. } | Expr::Comma { l, r, .. } => {
+            replace_aggregate_load(l, name, path, value, ty, span)
+                || replace_aggregate_load(r, name, path, value, ty, span)
+        },
+        Expr::Unary { e, .. }
+        | Expr::Cast { e, .. }
+        | Expr::Real { e, .. }
+        | Expr::Imag { e, .. } => replace_aggregate_load(e, name, path, value, ty, span),
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            replace_aggregate_load(cond, name, path, value, ty, span)
+                || replace_aggregate_load(then_, name, path, value, ty, span)
+                || replace_aggregate_load(else_, name, path, value, ty, span)
+        },
+        Expr::Index { arr, idx, .. } => {
+            replace_aggregate_load(arr, name, path, value, ty, span)
+                || replace_aggregate_load(idx, name, path, value, ty, span)
+        },
+        Expr::Member { expr: e, .. } => replace_aggregate_load(e, name, path, value, ty, span),
+        Expr::Call { callee, args, .. } => {
+            if is_syntactic_query_callee(callee) {
+                return false;
+            }
+            replace_aggregate_load(callee, name, path, value, ty, span)
+                || args
+                    .iter_mut()
+                    .any(|arg| replace_aggregate_load(arg, name, path, value, ty, span))
+        },
+        _ => false,
     }
 }
 
@@ -5077,13 +5145,7 @@ impl AggregateValueCtx<'_> {
     }
 
     fn fold_cond(&self, cond: &mut Expr, span: Span, changed: &mut bool) {
-        if self.locals.len() != 1 || !crate::semantics::dropping_value_is_safe(cond) {
-            return;
-        }
-        let (name, values) = self.locals.iter().next().unwrap();
-        let mut idents = HashSet::new();
-        collect_expr_idents(cond, &mut idents);
-        if !idents.contains(name) {
+        if !crate::semantics::dropping_value_is_safe(cond) {
             return;
         }
         let mut unsupported_cast = false;
@@ -5093,6 +5155,18 @@ impl AggregateValueCtx<'_> {
             }
         });
         if unsupported_cast {
+            return;
+        }
+        if self.fold_direct_aggregate_cond(cond, span.clone(), changed) {
+            return;
+        }
+        if self.locals.len() != 1 {
+            return;
+        }
+        let (name, values) = self.locals.iter().next().unwrap();
+        let mut idents = HashSet::new();
+        collect_expr_idents(cond, &mut idents);
+        if !idents.contains(name) {
             return;
         }
         let mut expected = None;
@@ -5116,6 +5190,59 @@ impl AggregateValueCtx<'_> {
             span,
         };
         *changed = true;
+    }
+
+    fn fold_direct_aggregate_cond(&self, cond: &mut Expr, span: Span, changed: &mut bool) -> bool {
+        let mut loads = Vec::new();
+        walk_expr_ref(cond, &mut |e| {
+            if !matches!(e, Expr::Index { .. } | Expr::Member { .. }) {
+                return;
+            }
+            let mut path = Vec::new();
+            let Some(name) = aggregate_value_path(e, &mut path) else {
+                return;
+            };
+            if path
+                .iter()
+                .any(|part| matches!(part, AggregatePathPart::Index(None)))
+            {
+                return;
+            }
+            let Some(values) = self.aggregate_values(e) else {
+                return;
+            };
+            if values.len() != 1
+                || (self.fenv_access && matches!(values[0], const_eval::ConstValue::Float(_)))
+            {
+                return;
+            }
+            let (ty, load_span) = match e {
+                Expr::Index { ty, span, .. } | Expr::Member { ty, span, .. } => {
+                    (ty.clone(), span.clone())
+                },
+                _ => unreachable!(),
+            };
+            loads.push((name, path, values[0].clone(), ty, load_span));
+        });
+        // 多条不定下标 load 可能相关；只代入唯一且完全固定的标量路径。
+        if loads.len() != 1 {
+            return false;
+        }
+        let (name, path, value, ty, load_span) = loads.pop().unwrap();
+        let mut candidate = cond.clone();
+        if !replace_aggregate_load(&mut candidate, &name, &path, &value, &ty, &load_span) {
+            return false;
+        }
+        let Ok(truth) = const_eval::eval_truth_with_env(&candidate, &HashMap::new(), false) else {
+            return false;
+        };
+        *cond = Expr::Int {
+            v: i128::from(truth),
+            ty: Type::Int,
+            span,
+        };
+        *changed = true;
+        true
     }
 
     fn aggregate_values(&self, expr: &Expr) -> Option<Vec<const_eval::ConstValue>> {
@@ -20808,6 +20935,52 @@ mod tests {
         for src in cases {
             assert_aggregate_value_condition(src, None);
         }
+    }
+
+    #[test]
+    fn aggregate_value_conditions_fold_direct_constant_paths() {
+        assert_aggregate_value_condition(
+            r#"void link_error(void);
+               static const struct car { int speed; int tire_pressure[4]; } cars[] = {
+                   {75, {10, 20, 30, 40}}, {35, {12, 34, 56, 78}}, {40, {19, 28, 37, 46}}
+               };
+               void foo(void) { if (cars[1].tire_pressure[2] != 56) link_error(); }"#,
+            Some(false),
+        );
+        assert_aggregate_value_condition(
+            r#"void link_error(void); static const int values[3] = {5, 7, 11};
+               void foo(void) { if (values[1] == 7) link_error(); }"#,
+            Some(true),
+        );
+        assert_aggregate_value_condition(
+            r#"void link_error(void); static const double values[2] = {1.0, 3.0};
+               void foo(void) { if (values[1] != 3.0) link_error(); }"#,
+            Some(false),
+        );
+
+        let cases = [
+            r#"void link_error(void); static const int values[2] = {1, 5};
+               void foo(int i) { if (values[i] > 11) link_error(); }"#,
+            r#"void link_error(void); static const int values[2] = {1, 5};
+               void foo(int i) { if (values[i = 1] > 11) link_error(); }"#,
+            r#"void link_error(void); static const int values[2] = {1, 5};
+               void foo(void) { if (values[0] == values[1]) link_error(); }"#,
+            r#"void link_error(void); static const int values[2] = {1, 5};
+               void foo(void) { if (__builtin_constant_p(values[0])) link_error(); }"#,
+            r#"void link_error(void); static const volatile int values[2] = {1, 5};
+               void foo(void) { if (values[0] > 11) link_error(); }"#,
+            r#"void link_error(void); static const int values[2] = {1, 5};
+               void foo(void) { if (values[9] > 11) link_error(); }"#,
+        ];
+        for src in cases {
+            assert_aggregate_value_condition(src, None);
+        }
+        assert_aggregate_value_condition_with_fenv(
+            r#"void link_error(void); static const double values[2] = {1.0, 3.0};
+               void foo(void) { if (values[1] != 3.0) link_error(); }"#,
+            None,
+            true,
+        );
     }
 
     #[test]
