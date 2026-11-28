@@ -4686,7 +4686,7 @@ impl NonnullAggregateCtx<'_> {
     }
 }
 
-/// 折叠由不可变静态整数数组加载的局部条件；仅在每个可能值给出同一真值时改写。
+/// 折叠由不可变静态标量聚合加载的局部条件；仅在每个可能值给出同一真值时改写。
 fn fold_aggregate_value_conditions(module: &mut Module) -> bool {
     let mut arrays = HashMap::new();
     for decl in &module.source().decls {
@@ -4705,6 +4705,7 @@ fn fold_aggregate_value_conditions(module: &mut Module) -> bool {
     if arrays.is_empty() {
         return false;
     }
+    let fenv_access = module.source().fenv_access;
 
     let mut changed = false;
     for decl in &mut module.source_mut().decls {
@@ -4753,6 +4754,7 @@ fn fold_aggregate_value_conditions(module: &mut Module) -> bool {
             addr_taken: &addr_taken,
             asm_mentioned: &asm_mentioned,
             incdec: &incdec,
+            fenv_access,
             locals: HashMap::new(),
         };
         ctx.fold_items(&mut body.items, &mut changed);
@@ -4763,6 +4765,7 @@ fn fold_aggregate_value_conditions(module: &mut Module) -> bool {
 #[derive(Clone)]
 enum AggregateValueTree {
     Int(i128),
+    Float(crate::ast::FloatConst),
     Array(Vec<AggregateValueTree>),
     Struct(Vec<(String, AggregateValueTree)>),
 }
@@ -4813,6 +4816,23 @@ fn aggregate_value_tree(
                 },
             };
             Some(AggregateValueTree::Int(value))
+        },
+        ty if ty.is_real_float() => {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            let value = match init {
+                None => crate::ast::FloatConst::zero(ty),
+                Some(e) => match const_eval::eval_full(e, false) {
+                    Ok(const_eval::ConstValue::Int(value)) => {
+                        crate::ast::FloatConst::from_int(ty, value)
+                    },
+                    Ok(const_eval::ConstValue::Float(value)) => value.coerce_to(ty),
+                    _ => return None,
+                },
+            };
+            Some(AggregateValueTree::Float(value))
         },
         Type::Array(elem, ArraySize::Const(len)) => {
             if *len > 256 || elem.quals.has_non_const() || elem.addr_space.is_segment() {
@@ -4895,7 +4915,9 @@ fn aggregate_value_path(expr: &Expr, path: &mut Vec<AggregatePathPart>) -> Optio
             path.push(AggregatePathPart::Field(field.name.clone()));
             Some(root)
         },
-        Expr::Cast { ty, e, .. } if matches!(ty, Type::Int) && matches!(e.ty(), Type::Int) => {
+        Expr::Cast { ty, e, .. }
+            if ty == &e.ty() && (matches!(ty, Type::Int) || ty.is_real_float()) =>
+        {
             aggregate_value_path(e, path)
         },
         _ => None,
@@ -4905,13 +4927,14 @@ fn aggregate_value_path(expr: &Expr, path: &mut Vec<AggregatePathPart>) -> Optio
 fn collect_aggregate_values(
     node: &AggregateValueTree,
     path: &[AggregatePathPart],
-    out: &mut Vec<i128>,
+    out: &mut Vec<const_eval::ConstValue>,
 ) -> Option<()> {
     let Some(part) = path.first() else {
-        let AggregateValueTree::Int(value) = node else {
-            return None;
-        };
-        out.push(*value);
+        match node {
+            AggregateValueTree::Int(value) => out.push(const_eval::ConstValue::Int(*value)),
+            AggregateValueTree::Float(value) => out.push(const_eval::ConstValue::Float(*value)),
+            _ => return None,
+        }
         return Some(());
     };
     match (node, part) {
@@ -4940,7 +4963,8 @@ struct AggregateValueCtx<'a> {
     addr_taken: &'a HashSet<String>,
     asm_mentioned: &'a HashSet<String>,
     incdec: &'a HashSet<String>,
-    locals: HashMap<String, Vec<i128>>,
+    fenv_access: bool,
+    locals: HashMap<String, Vec<const_eval::ConstValue>>,
 }
 
 impl AggregateValueCtx<'_> {
@@ -4952,7 +4976,8 @@ impl AggregateValueCtx<'_> {
                     self.locals.remove(name);
                     let values = v.init.as_ref().and_then(|e| self.aggregate_values(e));
                     if let Some(values) = values.filter(|_| {
-                        matches!(&v.ty, Type::Int)
+                        (matches!(&v.ty, Type::Int) || v.ty.is_real_float())
+                            && (!self.fenv_access || matches!(&v.ty, Type::Int))
                             && !v.is_static
                             && !v.is_extern
                             && !v.is_thread_local
@@ -5061,14 +5086,22 @@ impl AggregateValueCtx<'_> {
         if !idents.contains(name) {
             return;
         }
+        let mut unsupported_cast = false;
+        walk_expr_ref(cond, &mut |e| {
+            if let Expr::Cast { ty, e, .. } = e {
+                unsupported_cast |= !matches!(ty, Type::Bool) && ty != &e.ty();
+            }
+        });
+        if unsupported_cast {
+            return;
+        }
         let mut expected = None;
-        for &value in values {
+        for value in values {
             let mut locals = HashMap::new();
-            locals.insert(name.clone(), value);
-            let Ok(value) = const_eval::eval_with_locals(cond, &locals, false) else {
+            locals.insert(name.clone(), value.clone());
+            let Ok(truth) = const_eval::eval_truth_with_env(cond, &locals, false) else {
                 return;
             };
-            let truth = value != 0;
             if expected.is_some_and(|old| old != truth) {
                 return;
             }
@@ -5085,13 +5118,17 @@ impl AggregateValueCtx<'_> {
         *changed = true;
     }
 
-    fn aggregate_values(&self, expr: &Expr) -> Option<Vec<i128>> {
+    fn aggregate_values(&self, expr: &Expr) -> Option<Vec<const_eval::ConstValue>> {
         let mut path = Vec::new();
         let name = aggregate_value_path(expr, &mut path)?;
         let tree = self.arrays.get(&name)?;
         let mut values = Vec::new();
         collect_aggregate_values(tree, &path, &mut values)?;
-        if values.is_empty() {
+        if values.is_empty()
+            || values.iter().any(
+                |value| matches!(value, const_eval::ConstValue::Float(f) if f.as_f64().is_nan()),
+            )
+        {
             None
         } else {
             Some(values)
@@ -20626,6 +20663,14 @@ mod tests {
     }
 
     fn assert_aggregate_value_condition(src: &str, expected: Option<bool>) {
+        assert_aggregate_value_condition_with_fenv(src, expected, false);
+    }
+
+    fn assert_aggregate_value_condition_with_fenv(
+        src: &str,
+        expected: Option<bool>,
+        fenv_access: bool,
+    ) {
         let (prog, diags) = crate::parser::parse(src.as_bytes(), "<aggregate-value-test>");
         let errs: Vec<String> = diags
             .iter()
@@ -20634,6 +20679,7 @@ mod tests {
             .collect();
         assert!(errs.is_empty(), "夹具不该有错：{errs:?}\n源：{src}");
         let (mut module, _) = ir::lower(prog).expect("lower");
+        module.source_mut().fenv_access = fenv_access;
         let changed = fold_aggregate_value_conditions(&mut module);
         let f = module
             .source()
@@ -20762,6 +20808,113 @@ mod tests {
         for src in cases {
             assert_aggregate_value_condition(src, None);
         }
+    }
+
+    #[test]
+    fn aggregate_value_conditions_fold_only_proven_float_loads() {
+        let mut negative_zero = [0u8; 16];
+        negative_zero[15] = 0x80;
+        assert!(crate::ast::FloatConst::Float128(negative_zero).is_zero());
+
+        assert_aggregate_value_condition(
+            r#"void link_error(void);
+               static const double values[4] = {0.5, 1.5, 2.5, 3.5};
+               void foo(int i) { const double v = values[i];
+                                 if (v < 0.5 || v > 3.5) link_error(); }"#,
+            Some(false),
+        );
+        assert_aggregate_value_condition(
+            r#"void link_error(void);
+               static const double values[4] = {0.5, 1.5, 2.5, 3.5};
+               void foo(int i) { const double v = values[i];
+                                 if (v != v) link_error(); }"#,
+            Some(false),
+        );
+        assert_aggregate_value_condition(
+            r#"void link_error(void);
+               static const long double values[2] = {0.5L, 3.5L};
+               void foo(int i) { const long double v = values[i];
+                                 if (v < 0.5L || v > 3.5L) link_error(); }"#,
+            Some(false),
+        );
+        assert_aggregate_value_condition(
+            r#"void link_error(void);
+               static const long double values[1] = {0x1p-16382L};
+               void foo(void) { const long double v = values[0];
+                                if (v) link_error(); }"#,
+            Some(true),
+        );
+
+        let cases = [
+            r#"void link_error(void); static const double values[2] = {1.0, 3.0};
+               void foo(int i) { const double v = values[i];
+                                 if (v < 2.0) link_error(); }"#,
+            r#"void link_error(void); static const double values[2] = {0.5, 1.5};
+               void foo(int i) { const double v = values[i];
+                                 if ((int)v > 0) link_error(); }"#,
+            r#"void link_error(void); static const double values[4] = {0.5, 1.5};
+               void foo(int i) { const double v = values[i];
+                                 if (v < 0.5 || v > 3.5) link_error(); }"#,
+            r#"void link_error(void);
+               static const double values[2] = {1.0, __builtin_nan("")};
+               void foo(int i) { const double v = values[i];
+                                 if (v != v) link_error(); }"#,
+            r#"void link_error(void); static const double values[2] = {1.0, 3.0};
+               void mutate(int i) { values[i] = 0.0; }
+               void foo(int i) { const double v = values[i];
+                                 if (v < 0.5 || v > 3.5) link_error(); }"#,
+            r#"void link_error(void); static const double values[2] = {1.0, 3.0};
+               void foo(int i) { volatile double v = values[i];
+                                 if (v < 0.5 || v > 3.5) link_error(); }"#,
+        ];
+        for src in cases {
+            assert_aggregate_value_condition(src, None);
+        }
+        assert_aggregate_value_condition_with_fenv(
+            r#"void link_error(void); static const double values[2] = {1.0, 3.0};
+               void foo(int i) { const double v = values[i];
+                                 if (v < 0.5 || v > 3.5) link_error(); }"#,
+            None,
+            true,
+        );
+
+        let src = r#"void link_error(void);
+            static const double values[4] = {0.5, 1.5, 2.5, 3.5};
+            void foo(int i) {
+                const double v = values[i];
+                if (v < 0.5 || v > 3.5) link_error();
+                if (v != v) link_error();
+            }"#;
+        let (prog, diags) = crate::parser::parse(src.as_bytes(), "<aggregate-float-test>");
+        assert!(!diags
+            .iter()
+            .any(|d| matches!(d.sev, crate::diagnostics::Severity::Error)));
+        let (mut module, _) = ir::lower(prog).expect("lower");
+        assert!(fold_aggregate_value_conditions(&mut module));
+        let f = module
+            .source()
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Func(f) if f.name.name == "foo" => Some(f),
+                _ => None,
+            })
+            .expect("foo");
+        let conds: Vec<_> = f
+            .body
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                BlockItem::Stmt(Stmt::If { cond, .. }) => Some(cond),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(conds.len(), 2);
+        assert!(conds
+            .iter()
+            .all(|cond| matches!(cond, Expr::Int { v: 0, .. })));
     }
 
     /// 共享类型 DAG 上 `type_has_vla_dim` 必须只访问每个字段表一次：每层两个

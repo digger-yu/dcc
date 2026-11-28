@@ -99,6 +99,15 @@ pub fn eval_with_locals(
     }
 }
 
+/// 在完整常量局部环境里求值条件，保留浮点真值语义。
+pub(crate) fn eval_truth_with_env(
+    expr: &Expr,
+    locals: &HashMap<String, ConstValue>,
+    fenv_access: bool,
+) -> Result<bool, ConstEvalError> {
+    truthy_value(&eval_with_env(expr, locals, fenv_access)?)
+}
+
 /// 一元运算符的常量求值；借用操作数，避免调用方为求值构造 `Expr::Unary` 副本。
 pub fn eval_unary(op: UnOp, e: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEvalError> {
     let v = eval_full(e, fenv_access)?;
@@ -1821,10 +1830,7 @@ fn interp_stmt(
 fn truthy_value(v: &ConstValue) -> Result<bool, ConstEvalError> {
     match v {
         ConstValue::Int(i) => Ok(*i != 0),
-        ConstValue::Float(_) => v
-            .as_float()
-            .map(|f| f != 0.0)
-            .ok_or(ConstEvalError::NotConstant),
+        ConstValue::Float(f) => Ok(!f.is_zero()),
         // 地址常量/字符串字面量指向真实体，C 里恒真。
         ConstValue::Addr { .. } | ConstValue::Str { .. } | ConstValue::Bytes { .. } => Ok(true),
     }
