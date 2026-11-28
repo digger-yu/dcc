@@ -6904,6 +6904,8 @@ struct FwdCtx {
     param_names: std::collections::HashSet<String>,
     /// 标量类型丢限定符，volatile 只能从声明面收：本地/形参/全局一网打尽。
     volatile_names: std::collections::HashSet<String>,
+    addr_taken: std::collections::HashSet<String>,
+    asm_mentioned: std::collections::HashSet<String>,
 }
 
 /// 成员访问的 (是否联合体, 是否位域, 是否 volatile)；类型解析不出来就 None
@@ -7271,6 +7273,120 @@ fn fwd_item(it: &mut BlockItem, facts: &mut HashMap<String, MemVal>, ctx: &FwdCt
     }
 }
 
+fn definite_counted_loop_store(
+    init: Option<&Stmt>,
+    cond: Option<&Expr>,
+    step: Option<&Expr>,
+    body: &Stmt,
+    ctx: &FwdCtx,
+) -> Option<(String, MemVal)> {
+    let Stmt::Expr {
+        e: Expr::Assign { l, r, .. },
+        ..
+    } = init?
+    else {
+        return None;
+    };
+    let Expr::Ident { name, ty, .. } = l.as_ref() else {
+        return None;
+    };
+    if !matches!(r.as_ref(), Expr::Int { v: 0, .. })
+        || !matches!(
+            ty,
+            Type::Int | Type::UInt | Type::Long | Type::ULong | Type::LongLong | Type::ULongLong
+        )
+        || ctx.volatile_names.contains(&name.name)
+        || ctx.addr_taken.contains(&name.name)
+        || ctx.asm_mentioned.contains(&name.name)
+    {
+        return None;
+    }
+    let ivar = name.name.clone();
+    let Expr::Binop {
+        op: BinOp::Lt,
+        l: cond_l,
+        r: cond_r,
+        ..
+    } = cond?
+    else {
+        return None;
+    };
+    if !matches!(cond_l.as_ref(), Expr::Ident { name, .. } if name.name == ivar) {
+        return None;
+    }
+    let bound = const_eval::eval(cond_r).ok()?;
+    let bits = ty.size().checked_mul(8)?;
+    if bits == 0 || bits >= 127 {
+        return None;
+    }
+    let limit = 1i128.checked_shl(bits as u32)?;
+    let unsigned = matches!(ty, Type::UInt | Type::ULong | Type::ULongLong);
+    let fits = if unsigned { bound < limit } else { bound < limit / 2 };
+    if bound <= 0 || !fits {
+        return None;
+    }
+    let increments = match step? {
+        Expr::PostInc { e, .. } | Expr::PreInc { e, .. } => {
+            matches!(e.as_ref(), Expr::Ident { name, .. } if name.name == ivar)
+        },
+        Expr::Assign { l, r, .. } => match (l.as_ref(), r.as_ref()) {
+            (
+                Expr::Ident { name, .. },
+                Expr::Binop {
+                    op: BinOp::Add,
+                    l: lhs,
+                    r: rhs,
+                    ..
+                },
+            ) => {
+                name.name == ivar
+                    && matches!(lhs.as_ref(), Expr::Ident { name, .. } if name.name == ivar)
+                    && matches!(rhs.as_ref(), Expr::Int { v: 1, .. })
+            },
+            _ => false,
+        },
+        _ => false,
+    };
+    if !increments {
+        return None;
+    }
+    let Stmt::Expr {
+        e: Expr::Assign { l, r, .. },
+        ..
+    } = body
+    else {
+        return None;
+    };
+    if expr_side_effects(l) || expr_side_effects(r) || lval_volatile(l, ctx) {
+        return None;
+    }
+    let Expr::Member {
+        expr,
+        field,
+        is_arrow,
+        ..
+    } = l.as_ref()
+    else {
+        return None;
+    };
+    let (is_union, bitfield, _) = member_info(expr, *is_arrow, &field.name)?;
+    let Expr::Ident {
+        name: base_name, ..
+    } = expr.as_ref()
+    else {
+        return None;
+    };
+    if is_union || bitfield || !ctx.stable.contains(&base_name.name) {
+        return None;
+    }
+    let key = mem_lval_key(l)?;
+    let value = mem_value_of(r, &l.ty(), ctx)?;
+    if !matches!(value, MemVal::Lit(..)) {
+        return None;
+    }
+    Some((key, value))
+}
+
 fn fwd_stmt(s: &mut Stmt, facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx) -> bool {
     match s {
         Stmt::Expr { e, .. } => fwd_expr_stmt(e, facts, ctx),
@@ -7315,8 +7431,30 @@ fn fwd_stmt(s: &mut Stmt, facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx) -> 
             facts.clear();
             ch
         },
+        // 规范正次数循环里的唯一纯存储在退出后必然成立；其余循环仍清空事实。
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            if let Some((key, value)) = definite_counted_loop_store(
+                init.as_deref(),
+                cond.as_ref(),
+                step.as_ref(),
+                body.as_ref(),
+                ctx,
+            ) {
+                facts.clear();
+                mem_update_facts(facts, &key, Some(value));
+            } else {
+                facts.clear();
+            }
+            false
+        },
         // 循环体会重复执行、还可能回写：条件与体一律不代，进出都把表清空。
-        Stmt::While { .. } | Stmt::Do { .. } | Stmt::For { .. } => {
+        Stmt::While { .. } | Stmt::Do { .. } => {
             facts.clear();
             false
         },
@@ -7449,6 +7587,8 @@ fn forward_memory_values(module: &mut Module) -> bool {
             decl_counts,
             param_names,
             volatile_names,
+            addr_taken,
+            asm_mentioned,
         };
         let mut facts: HashMap<String, MemVal> = HashMap::new();
         any |= fwd_items(&mut body.items, &mut facts, &ctx);
