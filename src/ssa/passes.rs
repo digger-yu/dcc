@@ -1898,19 +1898,27 @@ fn vrp_eval_inst_range(
 fn vrp_conversion_source<'a>(
     value: &'a Operand,
     defs: &'a HashMap<String, InstKind>,
-) -> Option<&'a Operand> {
+) -> Option<(&'a Operand, i128)> {
     let Operand::Var(v) = value else {
         return None;
     };
     match defs.get(&v.name())? {
-        InstKind::Cast { ty, e } if ty == &v.ty => Some(e),
+        InstKind::Cast { ty, e } if ty == &v.ty => Some((e, 0)),
         InstKind::Bin {
             op: BinOp::Add,
             l,
             r,
         } => match (l, r) {
-            (_, Operand::Int(0)) => Some(l),
-            (Operand::Int(0), _) => Some(r),
+            (Operand::Var(_), Operand::Int(c)) => Some((l, *c)),
+            (Operand::Int(c), Operand::Var(_)) => Some((r, *c)),
+            _ => None,
+        },
+        InstKind::Bin {
+            op: BinOp::Sub,
+            l,
+            r,
+        } => match (l, r) {
+            (Operand::Var(_), Operand::Int(c)) => Some((l, -*c)),
             _ => None,
         },
         _ => None,
@@ -1934,7 +1942,7 @@ fn vrp_conversion_eq_range(
         if matches!(dst.ty, Type::Bool) {
             continue;
         }
-        let Some(src) = vrp_conversion_source(converted, defs) else {
+        let Some((src, offset)) = vrp_conversion_source(converted, defs) else {
             continue;
         };
         let Operand::Var(src_var) = src else {
@@ -1947,17 +1955,156 @@ fn vrp_conversion_eq_range(
         if bits == 0 || bits > 64 {
             continue;
         }
+        if offset != 0 && type_bits(&src_var.ty)? != bits {
+            continue;
+        }
         let source_range = vrp_operand_range(src, m)?;
+        let source_ranges = vrp_condition_source_ranges(src_var, source_range, m, defs);
         let modulus = 1i128 << bits;
         let target = mask_to_type(*constant, &dst.ty);
-        let residue = target.rem_euclid(modulus);
-        let first = source_range.lo + (residue - source_range.lo).rem_euclid(modulus);
-        if first <= source_range.hi {
-            return None;
+        let residue = target.wrapping_sub(offset).rem_euclid(modulus);
+        let possible = source_ranges.iter().any(|range| {
+            range
+                .lo
+                .checked_add(residue.wrapping_sub(range.lo).rem_euclid(modulus))
+                .is_some_and(|first| first <= range.hi)
+        });
+        if !possible {
+            return Some(VrpRange::point(if op == BinOp::Ne { 1 } else { 0 }));
         }
-        return Some(VrpRange::point(if op == BinOp::Ne { 1 } else { 0 }));
     }
     None
+}
+
+fn vrp_normalize_ranges(mut ranges: Vec<VrpRange>) -> Vec<VrpRange> {
+    ranges.retain(|r| !r.is_empty());
+    ranges.sort_by_key(|r| r.lo);
+    let mut merged: Vec<VrpRange> = Vec::new();
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.lo <= last.hi.saturating_add(1) => {
+                last.hi = last.hi.max(range.hi);
+            },
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+const VRP_MAX_CONDITION_CASES: usize = 64;
+
+fn vrp_condition_cases(
+    name: &str,
+    taken: bool,
+    out: &VrpMap,
+    tracked: &HashSet<String>,
+    defs: &HashMap<String, InstKind>,
+    depth: u8,
+    budget: &mut usize,
+) -> Vec<VrpMap> {
+    if depth > 16 || *budget == 0 {
+        return vec![out.clone()];
+    }
+    *budget -= 1;
+    let Some(InstKind::Bin { op, l, r }) = defs.get(name) else {
+        return vec![out.clone()];
+    };
+    let operand_name = |operand: &Operand| match operand {
+        Operand::Var(v) => Some(v.name()),
+        _ => None,
+    };
+    match (*op, taken) {
+        (BinOp::AndAnd, true) | (BinOp::OrOr, false) => {
+            let (Some(left), Some(right)) = (operand_name(l), operand_name(r)) else {
+                return vec![out.clone()];
+            };
+            let first = vrp_condition_cases(&left, true, out, tracked, defs, depth + 1, budget);
+            first
+                .into_iter()
+                .flat_map(|m| {
+                    vrp_condition_cases(&right, true, &m, tracked, defs, depth + 1, budget)
+                })
+                .collect()
+        },
+        (BinOp::AndAnd, false) => {
+            let (Some(left), Some(right)) = (operand_name(l), operand_name(r)) else {
+                return vec![out.clone()];
+            };
+            let mut cases =
+                vrp_condition_cases(&left, false, out, tracked, defs, depth + 1, budget);
+            let first = vrp_condition_cases(&left, true, out, tracked, defs, depth + 1, budget);
+            cases.extend(first.into_iter().flat_map(|m| {
+                vrp_condition_cases(&right, false, &m, tracked, defs, depth + 1, budget)
+            }));
+            cases
+        },
+        (BinOp::OrOr, true) => {
+            let (Some(left), Some(right)) = (operand_name(l), operand_name(r)) else {
+                return vec![out.clone()];
+            };
+            let mut cases = vrp_condition_cases(&left, true, out, tracked, defs, depth + 1, budget);
+            let first = vrp_condition_cases(&left, false, out, tracked, defs, depth + 1, budget);
+            cases.extend(first.into_iter().flat_map(|m| {
+                vrp_condition_cases(&right, true, &m, tracked, defs, depth + 1, budget)
+            }));
+            cases
+        },
+        _ => {
+            let mut m = out.clone();
+            vrp_refine_cmp(&mut m, *op, l, r, taken, tracked, defs);
+            vec![m]
+        },
+    }
+}
+
+fn vrp_condition_source_ranges(
+    src: &SsaVar,
+    base: VrpRange,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+) -> Vec<VrpRange> {
+    let mut best = vec![base];
+    let mut best_width = base.hi.wrapping_sub(base.lo) as u128;
+    let src_name = src.name();
+    let mut tracked = HashSet::new();
+    tracked.insert(src_name.clone());
+    let mut facts: Vec<_> = m
+        .iter()
+        .filter(|(name, range)| {
+            name.as_str() != src_name.as_str()
+                && range.lo == range.hi
+                && (range.lo == 0 || range.lo == 1)
+        })
+        .collect();
+    facts.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, range) in facts {
+        let mut budget = VRP_MAX_CONDITION_CASES;
+        let cases = vrp_condition_cases(name, range.lo != 0, m, &tracked, defs, 0, &mut budget);
+        let mut candidate = Vec::new();
+        for case in cases {
+            let narrowed = case
+                .get(&src_name)
+                .copied()
+                .unwrap_or_else(|| vrp_full_range(&src.ty).unwrap_or(base))
+                .meet(base);
+            if !narrowed.is_empty() {
+                candidate.push(narrowed);
+            }
+        }
+        let candidate = vrp_normalize_ranges(candidate);
+        if candidate.is_empty() {
+            continue;
+        }
+        let width = candidate
+            .iter()
+            .map(|r| r.hi.wrapping_sub(r.lo) as u128)
+            .sum::<u128>();
+        if width < best_width || (width == best_width && candidate.len() > best.len()) {
+            best = candidate;
+            best_width = width;
+        }
+    }
+    best
 }
 
 /// 取 Bin 两个操作数的区间，带类型一致性守卫（混合符号 ⇒ 放弃；Int 字面量按对侧类型解释）。
@@ -2241,19 +2388,9 @@ fn vrp_refine_cmp(
     tracked: &HashSet<String>,
     defs: &HashMap<String, InstKind>,
 ) {
-    let lr = match vrp_operand_range(l, m) {
-        Some(x) => x,
-        None => return,
+    let Some((lr, rr)) = vrp_bin_operands(l, r, m, &Type::Int) else {
+        return;
     };
-    let rr = match vrp_operand_range(r, m) {
-        Some(x) => x,
-        None => return,
-    };
-    if let (Operand::Var(lv), Operand::Var(rv)) = (l, r) {
-        if is_unsigned_ty(&lv.ty) != is_unsigned_ty(&rv.ty) {
-            return;
-        }
-    }
     let (mut a1, mut a2) = (lr.lo, lr.hi);
     let (mut b1, mut b2) = (rr.lo, rr.hi);
     match (op, taken) {
@@ -5382,6 +5519,90 @@ void reachable(int i)
                 })
                 .count();
             assert_eq!(calls, if expected { 0 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn vrp_folds_offset_and_disjoint_conversion_equalities() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+void link_error(void);
+void offset_impossible(int i)
+{
+  if (i >= -5 && i <= 8)
+    {
+      unsigned int j = i + 1;
+      if (j == -5)
+        link_error ();
+      if (j == 10)
+        link_error ();
+    }
+}
+void offset_reachable(int i)
+{
+  if (i >= -5 && i <= 8)
+    {
+      unsigned int j = i + 1;
+      if (j == 0)
+        link_error ();
+    }
+}
+void disjoint_impossible(unsigned int i)
+{
+  if (i >= -5 || i <= 8)
+    {
+      int j = i;
+      if (j == -6)
+        link_error ();
+      if (j == 9)
+        link_error ();
+    }
+}
+void disjoint_reachable(unsigned int i)
+{
+  if (i >= -5 || i <= 8)
+    {
+      int j = i;
+      if (j == -1)
+        link_error ();
+      if (j == 8)
+        link_error ();
+    }
+}
+"#,
+            "disjoint-conversion-range.c",
+        );
+        for (name, expected) in [
+            ("offset_impossible", 0),
+            ("offset_reachable", 1),
+            ("disjoint_impossible", 0),
+            ("disjoint_reachable", 2),
+        ] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func).unwrap();
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, expected, "{name}");
         }
     }
 
