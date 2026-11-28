@@ -1771,16 +1771,18 @@ fn value_range_propagation_with_ranges(
     let mut phi_dests: HashSet<String> = HashSet::new();
     let mut phi_bases: HashSet<String> = HashSet::new();
     let mut phi_incoming: HashMap<String, Vec<String>> = HashMap::new();
+    let mut phi_steps: HashMap<String, i128> = HashMap::new();
     let doms = crate::ssa::cfg::compute_dominators(func);
     for bb in func.blocks.values() {
         for phi in &bb.phis {
             phi_dests.insert(phi.dest.name());
             phi_bases.insert(phi.dest.base.clone());
-            if !vrp_is_monotonic_loop_phi(phi, &bb.name, &doms, &defs, &ty_map) {
+            let Some(step) = vrp_loop_phi_step(phi, &bb.name, &doms, &defs, &ty_map) else {
                 continue;
-            }
+            };
             phi_incoming
                 .insert(phi.dest.name(), phi.incoming.iter().map(|(src, _)| src.name()).collect());
+            phi_steps.insert(phi.dest.name(), step);
         }
     }
 
@@ -1901,6 +1903,7 @@ fn value_range_propagation_with_ranges(
                 };
                 let mut merged: Option<VrpRange> = None;
                 let mut entry: Option<VrpRange> = None;
+                let mut back_lo = None;
                 for (src, pred) in &phi.incoming {
                     let incoming = incoming_range(src, pred);
                     merged = Some(match merged {
@@ -1912,15 +1915,31 @@ fn value_range_propagation_with_ranges(
                             Some(r) => vrp_hull(r, incoming),
                             None => incoming,
                         });
+                    } else {
+                        back_lo = Some(back_lo.map_or(incoming.lo, |lo: i128| lo.min(incoming.lo)));
                     }
                 }
                 if let Some(mut r) = merged {
-                    // 非负步长的有符号归纳变量不会低于入口值。
-                    if let Some(entry) = entry {
-                        r = r.meet(VrpRange {
-                            lo: entry.lo,
-                            hi: full.hi,
-                        });
+                    if let (Some(entry), Some(step)) = (entry, phi_steps.get(&name).copied()) {
+                        if is_unsigned_ty(&phi.dest.ty) {
+                            // 只有入口与回边都不会下溢时，递减循环的入口上界才继续成立。
+                            if let Some(decrement) = step.checked_neg() {
+                                if entry.lo >= decrement
+                                    && back_lo.is_some_and(|lo| lo >= decrement)
+                                {
+                                    r = r.meet(VrpRange {
+                                        lo: full.lo,
+                                        hi: entry.hi,
+                                    });
+                                }
+                            }
+                        } else {
+                            // 非负步长的有符号归纳变量不会低于入口值。
+                            r = r.meet(VrpRange {
+                                lo: entry.lo,
+                                hi: full.hi,
+                            });
+                        }
                     }
                     let r = r.meet(full);
                     if !r.is_empty() {
@@ -2010,38 +2029,43 @@ fn vrp_transfer(
     m
 }
 
-fn vrp_is_monotonic_loop_phi(
+fn vrp_loop_phi_step(
     phi: &Phi,
     bb_name: &str,
     doms: &HashMap<String, HashSet<String>>,
     defs: &HashMap<String, InstKind>,
     ty_map: &HashMap<String, Type>,
-) -> bool {
-    // 窄有符号整数通过提升后转换，回绕不是未定义行为，不能套用非负归纳下界。
-    if is_unsigned_ty(&phi.dest.ty)
-        || type_bits(&phi.dest.ty).is_none_or(|bits| bits < 32)
+) -> Option<i128> {
+    if type_bits(&phi.dest.ty).is_none_or(|bits| bits < 32)
         || ty_map.get(&phi.dest.name()) != Some(&phi.dest.ty)
     {
-        return false;
+        return None;
     }
+    let unsigned = is_unsigned_ty(&phi.dest.ty);
     let mut has_entry = false;
     let mut has_backedge = false;
+    let mut direction_step: Option<i128> = None;
     for (src, pred) in &phi.incoming {
         if src.ty != phi.dest.ty || ty_map.get(&src.name()) != Some(&src.ty) {
-            return false;
+            return None;
         }
         if crate::ssa::cfg::is_back_edge(pred, bb_name, doms) {
             has_backedge = true;
-            if !vrp_induction_step(&src.name(), &phi.dest.name(), &phi.dest.ty, defs, ty_map, 0)
-                .is_some_and(|step| step >= 0)
-            {
-                return false;
+            let step =
+                vrp_induction_step(&src.name(), &phi.dest.name(), &phi.dest.ty, defs, ty_map, 0)?;
+            if (unsigned && step > 0) || (!unsigned && step < 0) {
+                return None;
             }
+            direction_step = Some(match direction_step {
+                Some(previous) if unsigned => previous.min(step),
+                Some(_) => 0,
+                None => step,
+            });
         } else {
             has_entry = true;
         }
     }
-    has_entry && has_backedge
+    (has_entry && has_backedge).then_some(direction_step?)
 }
 
 fn vrp_induction_step(
@@ -2055,7 +2079,7 @@ fn vrp_induction_step(
     if name == phi_name {
         return Some(0);
     }
-    if depth >= 16 || is_unsigned_ty(phi_ty) || ty_map.get(name)? != phi_ty {
+    if depth >= 16 || ty_map.get(name)? != phi_ty {
         return None;
     }
     let (src, delta, subtract) = match defs.get(name)? {
@@ -7936,6 +7960,121 @@ void unsigned_or_inner_bit_reachable(unsigned int s)
                 _ => false,
             });
             assert_eq!(has_logic_branch, expected_logic_branch, "{name}");
+        }
+    }
+
+    #[test]
+    fn vrp_handles_guarded_unsigned_countdowns() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+void link_error(void) __attribute__((noreturn));
+void countdown_anti_impossible(unsigned int n, int r)
+{
+  if (n > 0u)
+    {
+      if (n < 10u)
+        {
+          do
+            {
+              --n;
+              r *= 2;
+              if (n >= 9u)
+                link_error ();
+            }
+          while (n > 0u);
+        }
+    }
+}
+void countdown_wrap_reachable(void)
+{
+  unsigned int n = 0;
+  do
+    {
+      --n;
+      if (n == 0xffffffffU)
+        link_error ();
+    }
+  while (n > 0u);
+}
+void countdown_large_step_wrap_reachable(void)
+{
+  unsigned int n = 1;
+  do
+    {
+      n -= 2;
+      if (n == 0xffffffffU)
+        link_error ();
+    }
+  while (n > 0u);
+}
+"#,
+            "unsigned-countdown-range.c",
+        );
+        for (name, expected) in [
+            ("countdown_anti_impossible", 0),
+            ("countdown_wrap_reachable", 1),
+            ("countdown_large_step_wrap_reachable", 1),
+        ] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func).unwrap();
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, expected, "{name}");
+            if expected != 0 {
+                let wrap_eq_names: HashSet<String> = ssa
+                    .blocks
+                    .values()
+                    .flat_map(|b| &b.insts)
+                    .filter_map(|i| {
+                        let matches_wrap = matches!(
+                            &i.kind,
+                            InstKind::Bin {
+                                op: BinOp::EqEq,
+                                l,
+                                r,
+                            } if matches!(
+                                (l, r),
+                                (Operand::Var(_), Operand::Int(c))
+                                    | (Operand::Int(c), Operand::Var(_))
+                                    if *c == u32::MAX as i128
+                            )
+                        );
+                        if !matches_wrap {
+                            None
+                        } else {
+                            i.dest.as_ref().map(|d| d.name())
+                        }
+                    })
+                    .collect();
+                let has_wrap_branch = ssa.blocks.values().any(|b| match &b.term {
+                    Terminator::Branch {
+                        cond: Operand::Var(v),
+                        ..
+                    } => wrap_eq_names.contains(&v.name()),
+                    _ => false,
+                });
+                assert!(has_wrap_branch, "{name}");
+            }
         }
     }
 
