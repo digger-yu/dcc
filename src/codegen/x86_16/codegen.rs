@@ -32,7 +32,7 @@ const VA_LIST_STRUCT_NAME: &str = "__dcc_sysv_va_list";
 
 fn is_va_list_ty(t: &Type) -> bool {
     match t {
-        Type::Struct(name, _, _, _) => name == VA_LIST_STRUCT_NAME,
+        Type::Struct(name, _, _, _, _) => name == VA_LIST_STRUCT_NAME,
         Type::Array(inner, _) => is_va_list_ty(&inner.base),
         Type::Ptr(inner) => is_va_list_ty(&inner.base),
         _ => false,
@@ -159,7 +159,7 @@ fn sorted_merged(mut v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 /// （实测 `struct T { int a; union { u16 x; }; }` 的 `p->x = 3` 写到了 `p+0`）。
 fn field_offset(ty: &Type, field: &str) -> Option<usize> {
     match ty {
-        Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
+        Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => {
             crate::ast::find_field(fields, field).map(|(f, extra)| f.offset + extra)
         },
         _ => None,
@@ -169,7 +169,7 @@ fn field_offset(ty: &Type, field: &str) -> Option<usize> {
 /// 字段的完整描述（含位域信息）。
 fn field_lookup(ty: &Type, field: &str) -> Option<crate::ast::Field> {
     match ty {
-        Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
+        Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => {
             crate::ast::find_field(fields, field).map(|(f, _)| f.clone())
         },
         _ => None,
@@ -3137,7 +3137,7 @@ impl<'a> Ctx<'a> {
                     }
                 }
             },
-            Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
+            Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => {
                 let is_union = matches!(ty, Type::Union(..));
                 let mut fidx = 0usize;
                 for item in inits {
@@ -3933,7 +3933,7 @@ impl Codegen {
                 }
                 true
             },
-            Type::Struct(_, fields, _, _) => {
+            Type::Struct(_, fields, _, _, _) => {
                 let mut fidx = 0usize;
                 for item in inits {
                     match item {
@@ -3962,7 +3962,7 @@ impl Codegen {
                 }
                 true
             },
-            Type::Union(_, fields, _, _) => {
+            Type::Union(_, fields, _, _, _) => {
                 // 联合：`{ v }` 写第一个成员；指定成员按它的偏移写。
                 let mut first = true;
                 for item in inits {

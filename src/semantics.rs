@@ -611,7 +611,10 @@ fn address_from_storage(storage: StorageInfo, ty: &Type, name: &str) -> AddressD
         .is_some_and(|l| !matches!(l, crate::location::Location::Stack(_)));
     let home_is_object_address = matches!(
         ty,
-        Type::Array(_, _) | Type::Vector(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)
+        Type::Array(_, _)
+            | Type::Vector(_, _)
+            | Type::Struct(_, _, _, _, _)
+            | Type::Union(_, _, _, _, _)
     );
     let base = if non_stack_home && !home_is_object_address {
         AddressBase::HomeLoad {
@@ -640,8 +643,8 @@ fn address_from_storage(storage: StorageInfo, ty: &Type, name: &str) -> AddressD
             // (如 s.v[0] 对含向量字段的结构体参数访问时段错误)。
             (StorageClass::Stack, Type::Array(_, _))
             | (StorageClass::Stack, Type::Vector(_, _))
-            | (StorageClass::Stack, Type::Struct(_, _, _, _))
-            | (StorageClass::Stack, Type::Union(_, _, _, _)) => AddressBase::StackFrame {
+            | (StorageClass::Stack, Type::Struct(_, _, _, _, _))
+            | (StorageClass::Stack, Type::Union(_, _, _, _, _)) => AddressBase::StackFrame {
                 offset: storage.stack_offset.unwrap_or(0),
             },
             // 栈上标量/指针: 需要加载值 (LOAD [FP+offset])
@@ -651,13 +654,15 @@ fn address_from_storage(storage: StorageInfo, ty: &Type, name: &str) -> AddressD
             // 全局数组/聚合: 取符号地址 (RIP-relative LEA)
             (StorageClass::GlobalData, Type::Array(_, _))
             | (StorageClass::GlobalData, Type::Vector(_, _))
-            | (StorageClass::GlobalData, Type::Struct(_, _, _, _))
-            | (StorageClass::GlobalData, Type::Union(_, _, _, _))
+            | (StorageClass::GlobalData, Type::Struct(_, _, _, _, _))
+            | (StorageClass::GlobalData, Type::Union(_, _, _, _, _))
             | (StorageClass::GlobalTLS, Type::Array(_, _))
             | (StorageClass::GlobalTLS, Type::Vector(_, _))
-            | (StorageClass::GlobalTLS, Type::Struct(_, _, _, _))
-            | (StorageClass::GlobalTLS, Type::Union(_, _, _, _)) => AddressBase::GlobalSymbolAddr {
-                symbol_key: storage.symbol_key.unwrap_or_default(),
+            | (StorageClass::GlobalTLS, Type::Struct(_, _, _, _, _))
+            | (StorageClass::GlobalTLS, Type::Union(_, _, _, _, _)) => {
+                AddressBase::GlobalSymbolAddr {
+                    symbol_key: storage.symbol_key.unwrap_or_default(),
+                }
             },
             // 全局标量/指针: 加载符号值
             (StorageClass::GlobalData, _) | (StorageClass::GlobalTLS, _) => {
@@ -753,7 +758,7 @@ fn element_info_from_type(ty: &Type) -> ElementInfo {
             elem_size: elem.size(),
             count: None,
         },
-        Type::Struct(_, _, _, _) | Type::Union(_, _, _, _) => ElementKind::Aggregate { size },
+        Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _) => ElementKind::Aggregate { size },
         Type::Complex(inner) => ElementKind::Complex {
             inner_size: inner.size(),
         },
@@ -792,10 +797,12 @@ fn member_field_offset<R: ObjectResolver>(
     // 前向声明导致的不完整类型: 字段嵌入的实体可能为空, 用完整定义补全。
     let resolved;
     let complete_ty = match struct_ty {
-        Type::Struct(name, fields, _, _) | Type::Union(name, fields, _, _) if fields.is_empty() => {
+        Type::Struct(name, fields, _, _, _) | Type::Union(name, fields, _, _, _)
+            if fields.is_empty() =>
+        {
             resolved = resolver.resolve_complete_ty(struct_ty);
             // 补全失败时退回原类型, 保持旧行为 (偏移 0, 后端可再自行兜底)
-            if matches!(&resolved, Type::Struct(n, f, _, _) | Type::Union(n, f, _, _)
+            if matches!(&resolved, Type::Struct(n, f, _, _, _) | Type::Union(n, f, _, _, _)
                 if n == name && !f.is_empty())
             {
                 &resolved
@@ -806,7 +813,7 @@ fn member_field_offset<R: ObjectResolver>(
         _ => struct_ty,
     };
     match complete_ty {
-        Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
+        Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => {
             find_field(fields, &field.name)
                 .map(|(f, extra)| (f.offset + extra) as i64)
                 .unwrap_or(0)
@@ -827,7 +834,7 @@ fn is_vm_field_after_first_vla(base_ty: &Type, field_name: &str) -> bool {
     };
     // 仅对 reverse_sso=false 的普通 struct 判定 (Union 字段偏移全为 0, 无运行时偏移)
     let fields = match struct_ty {
-        Type::Struct(_, fields, _, false) => fields,
+        Type::Struct(_, fields, _, false, _) => fields,
         _ => return false,
     };
     // 首 VLA 字段位置
@@ -851,7 +858,7 @@ fn base_expr_ty(base: &Expr) -> Type {
 pub fn determine_action(elem_ty: &Type, is_load: bool) -> MaterializeAction {
     match elem_ty {
         Type::Array(_, _) => MaterializeAction::ArrayDecay,
-        Type::Struct(_, _, _, _) | Type::Union(_, _, _, _) if elem_ty.size() > 8 => {
+        Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _) if elem_ty.size() > 8 => {
             if is_load {
                 MaterializeAction::AggregateLoad
             } else {
@@ -900,7 +907,7 @@ pub fn storage_type_from_ast(ty: &Type) -> StorageType {
         Type::Complex(inner) => StorageType::Complex {
             inner_size: inner.size(),
         },
-        Type::Struct(_, _, _, _) | Type::Union(_, _, _, _) => {
+        Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _) => {
             StorageType::Aggregate { size: ty.size() }
         },
         _ => StorageType::Scalar { size: ty.size() },

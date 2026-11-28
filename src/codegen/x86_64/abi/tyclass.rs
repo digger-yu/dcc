@@ -191,7 +191,7 @@ impl Codegen {
     }
     pub(crate) fn compute_offset(ty: &Type, member: &str) -> usize {
         let fields = match ty {
-            Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => fields,
+            Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => fields,
             _ => return 0,
         };
         let parts: Vec<&str> = member.split('.').collect();
@@ -240,7 +240,9 @@ impl Codegen {
                     }
                 }
                 if i < parts.len() - 1 {
-                    if let Type::Struct(_, sub, _, _) | Type::Union(_, sub, _, false) = &cur_ty {
+                    if let Type::Struct(_, sub, _, _, _) | Type::Union(_, sub, _, false, _) =
+                        &cur_ty
+                    {
                         current_fields = sub.as_ref().clone();
                     } else {
                         break;
@@ -269,7 +271,7 @@ impl Codegen {
         indices: &[Box<Expr>],
     ) -> (usize, Vec<(usize, Type)>) {
         let fields = match ty {
-            Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => fields,
+            Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => fields,
             _ => return (0, Vec::new()),
         };
         let parts: Vec<&str> = member.split('.').collect();
@@ -311,7 +313,7 @@ impl Codegen {
                 cur_ty = elem;
             }
             if i + 1 < parts.len() {
-                if let Type::Struct(_, sub, _, _) | Type::Union(_, sub, _, false) = &cur_ty {
+                if let Type::Struct(_, sub, _, _, _) | Type::Union(_, sub, _, false, _) = &cur_ty {
                     current_fields = sub.as_ref().clone();
                 } else {
                     break;
@@ -333,7 +335,7 @@ impl Codegen {
                 other => other,
             };
             match struct_ty {
-                Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => {
+                Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => {
                     find_field(fields, &field.name).and_then(|(f, _)| f.bit_width)
                 },
                 _ => None,
@@ -344,7 +346,7 @@ impl Codegen {
     }
     pub(crate) fn find_offsetof_field_type(ty: &Type, member: &str) -> Type {
         let fields = match ty {
-            Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => fields,
+            Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => fields,
             _ => return Type::Int,
         };
         let parts: Vec<&str> = member.split('.').collect();
@@ -358,7 +360,8 @@ impl Codegen {
             };
             if let Some((field, _)) = find_field(current_fields, name) {
                 result_ty = field.ty.clone();
-                if let Type::Struct(_, sub, _, _) | Type::Union(_, sub, _, false) = &field.ty {
+                if let Type::Struct(_, sub, _, _, _) | Type::Union(_, sub, _, false, _) = &field.ty
+                {
                     current_fields = sub.as_ref();
                 }
             }

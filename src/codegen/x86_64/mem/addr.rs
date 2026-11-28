@@ -105,14 +105,14 @@ impl Codegen {
                 let target_ty =
                     self.resolve_complete_struct_ty(Self::member_target_ty(expr_ty, *is_arrow));
                 let field_off = match &target_ty {
-                    Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => {
+                    Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => {
                         find_field(fields, &field.name).map(|(f, extra)| f.offset + extra)
                     },
                     _ => None,
                 };
                 // VM struct 运行时成员偏移 (目标字段在首 VLA 字段之后,
                 // pr82210): 偏移已加到 dst, 跳过静态偏移加法
-                let vm_off_done = matches!(&target_ty, Type::Struct(_, _, _, _))
+                let vm_off_done = matches!(&target_ty, Type::Struct(_, _, _, _, _))
                     && self.gen_vm_member_offset(&target_ty, &field.name, dst);
                 if vm_off_done {
                     return true;
@@ -227,7 +227,7 @@ impl Codegen {
             // 非聚合返回 (标量/浮点/复数/向量) 一律返回 false, 走原路径。
             Expr::Call { .. } => {
                 let ty = e.ty();
-                if matches!(ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)) {
+                if matches!(ty, Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)) {
                     self.gen_expr(e, dst);
                     let struct_size = ty.size();
                     if struct_size > 16 {
@@ -378,7 +378,7 @@ impl Codegen {
                 let target_ty =
                     self.resolve_complete_struct_ty(Self::member_target_ty(expr_ty, *is_arrow));
                 let field_info = match &target_ty {
-                    Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => {
+                    Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => {
                         find_field(fields, &field.name).map(|(f, extra)| {
                             let mut fc = f.clone();
                             fc.offset += extra;

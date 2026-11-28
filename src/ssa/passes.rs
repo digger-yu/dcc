@@ -40,33 +40,24 @@ pub fn run(func: &mut Function, level: u8) {
     run_with_opts(func, level, true);
 }
 
-/// 带完整选项的 pipeline 入口。
-/// 参数 `_strict_aliasing` 目前**无人消费**：它的唯一消费者是已删的 P4 别名分析
-/// （strict=false 时把所有指针归同一 alias set）。CLI 依旧接受
-/// `-fno-strict-aliasing`/`-fstrict-aliasing`（脚本与内核构建在传这两个标志），
-/// 删掉它们会是用户可见的 API 变更，不在本项范围。将来接 TBAA 消费者时直接
-/// 用回这个名字即可。
-///
-/// 「不默默无效」现在由 CLI 层守：`-fstrict-aliasing` 会发一条警告（用户要的优化
-/// 不存在），而 `-fno-strict-aliasing` 仍静默接受（它要求的保守行为就是现状）。
-/// 判据见 integration 用例 `fstrict_aliasing_is_reported_as_inert_but_fno_is_silent`。
-pub fn run_with_opts(func: &mut Function, level: u8, _strict_aliasing: bool) {
-    run_with_opts_inner(func, level, _strict_aliasing, None);
+/// `strict_aliasing` 只被成员存储转发用于排除不兼容结构体之间的别名；其它内存访问仍保守处理。
+pub fn run_with_opts(func: &mut Function, level: u8, strict_aliasing: bool) {
+    run_with_opts_inner(func, level, strict_aliasing, None);
 }
 
 pub(crate) fn run_with_opts_and_return_ranges(
     func: &mut Function,
     level: u8,
-    _strict_aliasing: bool,
+    strict_aliasing: bool,
     return_ranges: &HashMap<String, SsaReturnRange>,
 ) {
-    run_with_opts_inner(func, level, _strict_aliasing, Some(return_ranges));
+    run_with_opts_inner(func, level, strict_aliasing, Some(return_ranges));
 }
 
 fn run_with_opts_inner(
     func: &mut Function,
     level: u8,
-    _strict_aliasing: bool,
+    strict_aliasing: bool,
     return_ranges: Option<&HashMap<String, SsaReturnRange>>,
 ) {
     if level < 2 {
@@ -116,7 +107,7 @@ fn run_with_opts_inner(
     // 字段的 MemberLoad 折叠成该名 (拷贝传播), 让 `if(c) a.x=i; else a.x=i; if(a.x!=i)`
     // 里的 a.x 变 i。必须排在 VRP 之前: 折叠出的 `i != i` 由 VRP 折恒假、jt/dbe 删除死调用。
     if !ssa_dbg_off("msf") {
-        crate::pass_probe::probe_fn("ssa.msf", || member_store_forward(func));
+        crate::pass_probe::probe_fn("ssa.msf", || member_store_forward(func, strict_aliasing));
     }
     // P15b VRP: SCCP 已把能折的常量落到位 (且 eval_binop 不折比较, 正是 vrp13.c
     // 一类"区间可证但非常量"的条件缺的那一环)。VRP 在此把区间事实沿边传播,
@@ -2462,37 +2453,73 @@ fn vrp_provable_branch_value(
     }
 }
 
-// P15a. member_store_forward: 跨块 MemberStore -> MemberLoad 拷贝传播
+// P15a. member_store_forward: 跨块 MemberStore/MemberAddr+Store -> MemberLoad 拷贝传播
 
-/// 「直接结构体字段」是否值得跟踪: 非 `->`、非位域、标量整数字段, 且所属为 Struct
-/// (Union 字段互相重叠, 不跟踪; 位域共享存储单元, 不跟踪)。
-fn msf_trackable_field(obj_ty: &Type, field: &str, is_arrow: bool) -> bool {
-    if is_arrow {
-        return false;
-    }
-    let fields = match obj_ty {
-        Type::Struct(_, fs, _, _) => fs,
-        _ => return false,
-    };
-    match crate::ast::find_field(fields, field) {
-        Some((f, _)) => f.bit_width.is_none() && type_bits(&f.ty).is_some(),
-        None => false,
-    }
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum MsfBase {
+    Object(String),
+    Pointer(String),
 }
 
-fn msf_obj_base(o: &Operand) -> Option<String> {
-    match o {
-        Operand::Var(v) => Some(v.base.clone()),
-        _ => None,
-    }
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct MsfLoc {
+    base: MsfBase,
+    offset: usize,
+    size: usize,
 }
 
-/// 一条 Store 的地址操作数解析: 干净的结构体字段 ⇒ Field((基,字段), Some(src));
-/// 字段对但 src 非 Var ⇒ Field(loc, None) (记 kill); 其余 (整个对象/指针/数组/
-/// 无法解析) ⇒ Opaque (可能别名 ⇒ 调用方清空全部)。
+#[derive(Clone, PartialEq)]
+struct MsfValue {
+    src: Operand,
+    obj_ty: Type,
+}
+
+type MsfMap = HashMap<MsfLoc, MsfValue>;
+
 enum MsfStore {
-    Field((String, String), Option<SsaVar>),
+    Field(MsfLoc, Type, Operand),
     Opaque,
+}
+
+fn msf_field(obj: &Operand, obj_ty: &Type, field: &str, is_arrow: bool) -> Option<(MsfLoc, Type)> {
+    let Operand::Var(v) = obj else {
+        return None;
+    };
+    let record_ty = if is_arrow {
+        match obj_ty {
+            Type::Ptr(q) => &q.base,
+            _ => return None,
+        }
+    } else {
+        obj_ty
+    };
+    let Type::Struct(_, fields, _, _, _) = record_ty else {
+        return None;
+    };
+    if record_ty.has_vla() {
+        return None;
+    }
+    let (f, extra) = crate::ast::find_field(fields, field)?;
+    if f.bit_width.is_some() || f.quals.is_volatile() || type_bits(&f.ty).is_none() {
+        return None;
+    }
+    let size = f.ty.size();
+    if size == 0 {
+        return None;
+    }
+    let base = if is_arrow {
+        MsfBase::Pointer(v.name())
+    } else {
+        MsfBase::Object(v.base.clone())
+    };
+    Some((
+        MsfLoc {
+            base,
+            offset: f.offset.checked_add(extra)?,
+            size,
+        },
+        record_ty.clone(),
+    ))
 }
 
 fn msf_store_loc(e: &Operand, src: &Operand, defs: &HashMap<String, InstKind>) -> MsfStore {
@@ -2505,26 +2532,108 @@ fn msf_store_loc(e: &Operand, src: &Operand, defs: &HashMap<String, InstKind>) -
             ..
         }) = defs.get(&ev.name())
         {
-            if msf_trackable_field(obj_ty, field, *is_arrow) {
-                let base = msf_obj_base(obj);
-                if let (Some(base), Operand::Var(s)) = (base, src) {
-                    return MsfStore::Field((base, field.clone()), Some(s.clone()));
-                }
-                if let Some(base) = msf_obj_base(obj) {
-                    return MsfStore::Field((base, field.clone()), None);
-                }
+            if let Some((loc, record_ty)) = msf_field(obj, obj_ty, field, *is_arrow) {
+                return MsfStore::Field(loc, record_ty, src.clone());
             }
         }
     }
     MsfStore::Opaque
 }
 
-/// 内存状态: (对象基名, 字段名) -> 最后一次写入该位置的 SSA 名 (全路径成立)。
-type MsfMap = HashMap<(String, String), SsaVar>;
+fn msf_common_initial(a: &Type, b: &Type) -> bool {
+    let (Type::Struct(_, af, _, _, _), Type::Struct(_, bf, _, _, _)) = (a, b) else {
+        return false;
+    };
+    let Some((x, y)) = af.first().zip(bf.first()) else {
+        return false;
+    };
+    if crate::ast::type_equal(&x.ty, &y.ty) {
+        return true;
+    }
+    x.name.is_empty()
+        && y.name.is_empty()
+        && matches!(&x.ty, Type::Struct(..) | Type::Union(..))
+        && matches!(&y.ty, Type::Struct(..) | Type::Union(..))
+        && msf_common_initial(&x.ty, &y.ty)
+}
 
-/// 单条指令对内存状态的影响 (MemberLoad 是读, 不进此函数)。
-fn msf_apply_inst(kind: &InstKind, m: &mut MsfMap, defs: &HashMap<String, InstKind>) {
+fn msf_record_includes(outer: &Type, target: &Type, depth: u8) -> bool {
+    if depth > 16 || crate::ast::type_equal(outer, target) {
+        return true;
+    }
+    let fields = match outer {
+        Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => fields,
+        _ => return false,
+    };
+    fields.iter().any(|f| match &f.ty {
+        Type::Array(elem, _) => msf_record_includes(&elem.base, target, depth + 1),
+        Type::Struct(..) | Type::Union(..) => msf_record_includes(&f.ty, target, depth + 1),
+        _ => false,
+    })
+}
+
+fn msf_contains_may_alias(ty: &Type, depth: u8) -> bool {
+    if depth > 16 || ty.is_may_alias() {
+        return true;
+    }
+    match ty {
+        Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => fields
+            .iter()
+            .any(|f| msf_contains_may_alias(&f.ty, depth + 1)),
+        Type::Array(elem, _) => msf_contains_may_alias(&elem.base, depth + 1),
+        _ => false,
+    }
+}
+
+fn msf_struct_types_noalias(a: &Type, b: &Type) -> bool {
+    if !matches!(a, Type::Struct(..)) || !matches!(b, Type::Struct(..)) {
+        return false;
+    }
+    if msf_contains_may_alias(a, 0) || msf_contains_may_alias(b, 0) {
+        return false;
+    }
+    !crate::ast::type_equal(a, b)
+        && !msf_common_initial(a, b)
+        && !msf_record_includes(a, b, 0)
+        && !msf_record_includes(b, a, 0)
+}
+
+fn msf_may_alias(a: &MsfLoc, a_ty: &Type, b: &MsfLoc, b_ty: &Type, strict_aliasing: bool) -> bool {
+    if let (MsfBase::Object(a), MsfBase::Object(b)) = (&a.base, &b.base) {
+        if a != b {
+            return false;
+        }
+    }
+    if a.base == b.base || crate::ast::type_equal(a_ty, b_ty) {
+        return a.offset < b.offset.saturating_add(b.size)
+            && b.offset < a.offset.saturating_add(a.size);
+    }
+    !strict_aliasing || !msf_struct_types_noalias(a_ty, b_ty)
+}
+
+fn msf_write(m: &mut MsfMap, loc: MsfLoc, obj_ty: Type, src: Operand, strict_aliasing: bool) {
+    let stale: Vec<MsfLoc> = m
+        .iter()
+        .filter_map(|(old, value)| {
+            msf_may_alias(old, &value.obj_ty, &loc, &obj_ty, strict_aliasing).then_some(old.clone())
+        })
+        .collect();
+    for old in stale {
+        m.remove(&old);
+    }
+    m.insert(loc, MsfValue { src, obj_ty });
+}
+
+fn msf_apply_inst(
+    kind: &InstKind,
+    m: &mut MsfMap,
+    defs: &HashMap<String, InstKind>,
+    strict_aliasing: bool,
+) {
     match kind {
+        InstKind::MemberStore {
+            is_volatile: true, ..
+        } => m.clear(),
         InstKind::MemberStore {
             obj,
             obj_ty,
@@ -2533,48 +2642,47 @@ fn msf_apply_inst(kind: &InstKind, m: &mut MsfMap, defs: &HashMap<String, InstKi
             is_arrow,
             ..
         } => {
-            if msf_trackable_field(obj_ty, field, *is_arrow) {
-                match (msf_obj_base(obj), src) {
-                    (Some(base), Operand::Var(s)) => {
-                        m.insert((base, field.clone()), s.clone());
-                    },
-                    (Some(base), _) => {
-                        m.remove(&(base, field.clone()));
-                    },
-                    _ => m.clear(),
-                }
+            if let Some((loc, record_ty)) = msf_field(obj, obj_ty, field, *is_arrow) {
+                msf_write(m, loc, record_ty, src.clone(), strict_aliasing);
             } else {
                 m.clear();
             }
         },
-        InstKind::Store { e, src, .. } => match msf_store_loc(e, src, defs) {
-            MsfStore::Field(loc, Some(s)) => {
-                m.insert(loc, s);
-            },
-            MsfStore::Field(loc, None) => {
-                m.remove(&loc);
+        InstKind::Store {
+            is_volatile: false,
+            e,
+            src,
+            ..
+        } => match msf_store_loc(e, src, defs) {
+            MsfStore::Field(loc, record_ty, src) => {
+                msf_write(m, loc, record_ty, src, strict_aliasing);
             },
             MsfStore::Opaque => m.clear(),
         },
-        // 数组元素写 / 调用 (opaque) /  volatile 之外的未知写一律清空 (保守)。
+        InstKind::Store { .. } => m.clear(),
         InstKind::IndexStore { .. }
         | InstKind::Call { .. }
         | InstKind::Invoke { .. }
         | InstKind::EhLandingPad { .. } => m.clear(),
+        InstKind::InlineAsm {
+            volatile,
+            clobbers,
+            input_constraints,
+            output_constraints,
+            ..
+        } if *volatile
+            || asm_has_memory_clobber(clobbers)
+            || asm_constraints_touch_memory(input_constraints)
+            || asm_constraints_touch_memory(output_constraints) =>
+        {
+            m.clear()
+        },
         _ => {},
     }
 }
 
-/// P15a. member_store_forward: 跨基本块把「全路径最后都写入同一 SSA 名」的结构体
-/// 标量字段的 MemberLoad 替换成那个 SSA 名 (拷贝传播)。这样 `if (c) a.x=i; else
-/// a.x=i; if (a.x != i) link_error();` 里的 `a.x` 折叠成 `i`, `i != i` 再由 VRP
-/// 折成恒假, 死调用被 jt/dbe 删除 (修复 20041008-1.c)。
-///
-/// 保守性: 只跟踪**直接**结构体标量字段 (非 `->`/非位域/非 union); 任何调用、
-/// 指针解引用、数组/不透明写都清空全部状态 (可能别名); 汇合处取交集 (要求所有
-/// 前驱写入**同一个 SSA 名**); 转发要求 src 与 load 目标同类型; 只移除非 volatile
-/// MemberLoad。宁漏勿错。
-pub fn member_store_forward(func: &mut Function) -> bool {
+/// 把全路径最后写入同一标量字段的值转发到非 volatile MemberLoad。
+pub fn member_store_forward(func: &mut Function, strict_aliasing: bool) -> bool {
     let defs = collect_defs(func);
     let preds = preds_from_terminators(func);
     let order = rpo_order(func);
@@ -2601,9 +2709,7 @@ pub fn member_store_forward(func: &mut Function) -> bool {
                             cur = t.clone();
                             init = true;
                         } else {
-                            cur.retain(|k, v| {
-                                t.get(k).map(|x| x.name() == v.name()).unwrap_or(false)
-                            });
+                            cur.retain(|k, v| t.get(k).is_some_and(|x| x == v));
                         }
                     },
                     None => {
@@ -2615,7 +2721,7 @@ pub fn member_store_forward(func: &mut Function) -> bool {
             in_map.insert(bb_name.clone(), cur.clone());
             let mut m = cur;
             for inst in &bb.insts {
-                msf_apply_inst(&inst.kind, &mut m, &defs);
+                msf_apply_inst(&inst.kind, &mut m, &defs, strict_aliasing);
             }
             if out_map.get(bb_name).map(|o| *o != m).unwrap_or(true) {
                 out_map.insert(bb_name.clone(), m);
@@ -2626,38 +2732,54 @@ pub fn member_store_forward(func: &mut Function) -> bool {
 
     // 转发: 逐块从 in 状态重放, 在每个 (非 volatile) MemberLoad 处查当前状态。
     let mut rename: HashMap<String, SsaVar> = HashMap::new();
+    let mut changed = false;
     for bb_name in &order {
-        let Some(bb) = func.blocks.get(bb_name) else {
+        let Some(bb) = func.blocks.get_mut(bb_name) else {
             continue;
         };
         let mut m = in_map.get(bb_name).cloned().unwrap_or_default();
-        for inst in &bb.insts {
+        for inst in &mut bb.insts {
             if let InstKind::MemberLoad {
                 obj,
                 obj_ty,
                 field,
+                ty,
                 is_volatile: false,
                 is_arrow,
                 ..
             } = &inst.kind
             {
                 if let Some(d) = &inst.dest {
-                    if msf_trackable_field(obj_ty, field, *is_arrow) {
-                        if let Some(base) = msf_obj_base(obj) {
-                            if let Some(s) = m.get(&(base, field.clone())) {
-                                if s.ty == d.ty {
+                    if let Some((loc, _)) = msf_field(obj, obj_ty, field, *is_arrow) {
+                        if let Some(value) = m.get(&loc) {
+                            match &value.src {
+                                Operand::Var(s) if s.ty == *ty => {
                                     rename.insert(d.name(), s.clone());
-                                }
+                                },
+                                Operand::Int(i) => {
+                                    let stored = if matches!(ty, Type::Bool) {
+                                        i128::from(*i != 0)
+                                    } else {
+                                        mask_to_type(*i, ty)
+                                    };
+                                    inst.kind = InstKind::Bin {
+                                        op: BinOp::Add,
+                                        l: Operand::Int(stored),
+                                        r: Operand::Int(0),
+                                    };
+                                    changed = true;
+                                },
+                                _ => {},
                             }
                         }
                     }
                 }
             }
-            msf_apply_inst(&inst.kind, &mut m, &defs);
+            msf_apply_inst(&inst.kind, &mut m, &defs, strict_aliasing);
         }
     }
     if rename.is_empty() {
-        return false;
+        return changed;
     }
     rename_uses(func, &rename);
     // 被转发的 MemberLoad 现已无引用, 移除以免留死读。
@@ -3192,7 +3314,7 @@ fn walk_type_refs(
         // `union { u8 bytes[struct_size_t(...)]; type obj; } name_u;`，那个带 VLA bound 的
         // 数组坐的是**匿名联合的字段**，不在 `VarDecl.ty` 的直线上。只走包裹层就漏掉它
         // （实测 `fs/notify/fdinfo.o` 的 `size_mul`/`size_add` 仍然被删）。
-        Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
+        Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => {
             // 同一份字段表只展开一次（见调用点处 `ty_seen` 的理由）。
             // insert-only：这里不判环，只登记，不调 leave。
             if !seen.insert(std::sync::Arc::as_ptr(fields) as usize) {
@@ -4284,7 +4406,7 @@ fn val_key(k: &InstKind, _defs: &HashMap<String, InstKind>, dest_ty: &Type) -> O
             // 先物化成一个普通临时值, 下游再看不到字段宽度。实测 torture
             // `pr34971.c` (`(x.b<<8) + (x.b>>32)`, b 是 40 位位域): -O2 把两次读
             // 归一后移位跳过 40 位掩码, `0x10000000100 + 1` 直接与 `0x101` 比较而 abort。
-            if let Type::Struct(_, fields, _, _) = obj_ty {
+            if let Type::Struct(_, fields, _, _, _) = obj_ty {
                 if crate::ast::find_field(fields, field).is_some_and(|(f, _)| f.bit_width.is_some())
                 {
                     return None;
@@ -5032,6 +5154,117 @@ mod tests {
             is_nodiscard: false,
             asm_label: None,
         }
+    }
+
+    #[test]
+    fn member_store_forward_respects_field_ranges_and_strict_aliasing() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+struct X { double m; int x; };
+struct Y { int y; short d; };
+struct S { int a; int b; };
+struct C1 { int a; int b; };
+struct C2 { int a; int c; };
+struct __attribute__((may_alias)) A { int a; };
+struct __attribute__((may_alias)) F;
+struct F { int a; };
+struct B { int b; };
+struct H { struct A a; int h; };
+struct V { volatile int v; };
+void link_error(void);
+void external(void);
+void disjoint(struct X *x, struct Y *y)
+{
+  x->x = 0;
+  y->y = 1;
+  if (x->x != 0) link_error();
+}
+void same_type_disjoint(struct S *x, struct S *y)
+{
+  x->a = 0;
+  y->b = 1;
+  if (x->a != 0) link_error();
+}
+void common_initial(struct C1 *x, struct C2 *y)
+{
+  x->a = 0;
+  y->a = 1;
+  if (x->a != 0) link_error();
+}
+void may_alias(struct A *x, struct B *y)
+{
+  x->a = 0;
+  y->b = 1;
+  if (x->a != 0) link_error();
+}
+void forward_may_alias(struct F *x, struct B *y)
+{
+  x->a = 0;
+  y->b = 1;
+  if (x->a != 0) link_error();
+}
+void volatile_field(struct V *x)
+{
+  x->v = 0;
+  if (x->v != 0) link_error();
+}
+void contains_may_alias(struct H *x, struct B *y)
+{
+  x->h = 0;
+  y->b = 1;
+  if (x->h != 0) link_error();
+}
+void opaque_call(struct X *x)
+{
+  x->x = 0;
+  external();
+  if (x->x != 0) link_error();
+}
+"#,
+            "member-forward.c",
+        );
+        let build = |name: &str| {
+            prog.decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .map(|f| crate::ssa::build_from_func(f).unwrap())
+                .unwrap()
+        };
+        let calls = |func: &Function| {
+            func.blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count()
+        };
+        for (name, expected) in [
+            ("disjoint", 0),
+            ("same_type_disjoint", 0),
+            ("common_initial", 1),
+            ("may_alias", 1),
+            ("forward_may_alias", 1),
+            ("volatile_field", 1),
+            ("contains_may_alias", 1),
+            ("opaque_call", 1),
+        ] {
+            let mut ssa = build(name);
+            run_with_opts(&mut ssa, 2, true);
+            assert_eq!(calls(&ssa), expected, "{name}");
+        }
+        let mut ssa = build("disjoint");
+        run_with_opts(&mut ssa, 2, false);
+        assert_eq!(calls(&ssa), 1);
     }
 
     #[test]
@@ -6776,6 +7009,7 @@ void reachable(int i)
             std::sync::Arc::new(vec![type_field("arr", leaf_arr)]),
             8,
             false,
+            false,
         );
         for i in 0..20 {
             cur = Type::Struct(
@@ -6785,6 +7019,7 @@ void reachable(int i)
                     type_field("q", ptr_to(cur.clone())),
                 ]),
                 8,
+                false,
                 false,
             );
         }

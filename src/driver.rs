@@ -1194,8 +1194,7 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
     target.stack_protector_guard_reg = cfg.stack_protector_guard_reg;
     target.stack_protector_guard_symbol = cfg.stack_protector_guard_symbol.clone();
     target.stack_clash_protection = cfg.stack_clash_protection;
-    // -fno-strict-aliasing: 优化器当前不做类型双关假设 (TBAA), 标志
-    // 存储于 target 供未来优化 pass 参考.
+    // -fno-strict-aliasing: 关闭标量记录字段存储转发中的跨类型不别名推断。
     target.strict_aliasing = cfg.strict_aliasing;
     // -fno-strict-overflow: 优化器当前不假设有符号溢出为 UB, 常量折叠
     // 使用 wrapping 算术. 标志存储于 target 供未来优化 pass 参考.

@@ -520,7 +520,7 @@ impl Codegen {
                     // use dst directly without spilling.
                     let expr_ty = expr.ty();
                     let is_compound = matches!(expr, Expr::CompoundLit { .. });
-                    if matches!(expr_ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _))
+                    if matches!(expr_ty, Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _))
                         && !is_compound
                     {
                         let struct_size = expr_ty.size();
@@ -555,13 +555,13 @@ impl Codegen {
         // `__attribute__((scalar_storage_order("big-endian")))`：本结构体的**直接标量
         // 字段**按大端存放（位域已在布局阶段镜像到高位起始）。
         let sso = match &target_ty {
-            Type::Struct(_, _, _, r) | Type::Union(_, _, _, r) => *r,
+            Type::Struct(_, _, _, r, _) | Type::Union(_, _, _, r, _) => *r,
             _ => false,
         };
         // 字段表留着给位域容器定宽（`bitfield_unit_size_in` 需要看到同单元
         // 全部位域）；匿名 struct/union 的字段在嵌套表里，顶层表仍按 offset 匹配。
         let (struct_fields, field_info) = match &target_ty {
-            Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => (
+            Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => (
                 fields.as_slice(),
                 find_field(fields, &field.name).map(|(f, extra)| {
                     let mut fc = f.clone();
@@ -573,12 +573,12 @@ impl Codegen {
         };
         // VM struct 运行时成员偏移 (目标字段在首 VLA 字段之后,
         // pr82210): 偏移已加到 dst, 跳过静态偏移加法
-        let vm_off_done = matches!(&target_ty, Type::Struct(_, _, _, _))
+        let vm_off_done = matches!(&target_ty, Type::Struct(_, _, _, _, _))
             && self.gen_vm_member_offset(&target_ty, &field.name, dst);
         // DEBUG: trace field resolution
         if std::env::var("DCC_DEBUG_FIELD").is_ok()
             && (field.name == "pBt"
-                || (matches!(&expr_ty, Type::Ptr(p) if matches!(&p.base, Type::Struct(s,_,_,_) if s.as_str() == "Db"))))
+                || (matches!(&expr_ty, Type::Ptr(p) if matches!(&p.base, Type::Struct(s,_,_,_, _) if s.as_str() == "Db"))))
         {
             eprintln!("[FIELD] name={} arrow={} expr_ty={:?} target_ty={:?} field_info={:?} ty={:?} vm_off_done={}",
                     field.name, is_arrow, expr_ty, target_ty,
@@ -595,7 +595,7 @@ impl Codegen {
         {
             let sname = |t: &Type| -> String {
                 match t {
-                    Type::Struct(n, _, _, _) | Type::Union(n, _, _, _) => n.clone(),
+                    Type::Struct(n, _, _, _, _) | Type::Union(n, _, _, _, _) => n.clone(),
                     _ => crate::ast::type_kind_summary(t),
                 }
             };

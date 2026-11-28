@@ -93,9 +93,7 @@ sources through `zstd-sys`. Host `cc` / `ld` / `objcopy` are used when dcc deleg
 | Accepted, no effect | `-pipe`, `-specs=`, most `-W…`, and `--output-format=binary\|hex\|ihex` (parsed; not wired to the link step yet, output stays ELF) |
 
 Honesty rules the CLI follows: an unrecognized `-f…` warns instead of being swallowed;
-`-fstrict-aliasing` warns because TBAA is not implemented (`-fno-strict-aliasing` is silent —
-that already is the behavior); inline asm that cannot be encoded is `E0311` unless
-`--asm-fallback=gas` is given.
+inline asm that cannot be encoded is `E0311` unless `--asm-fallback=gas` is given.
 
 ## Example
 
@@ -200,7 +198,8 @@ behind each entry) and [`docs/backend_feature_matrix.md`](./docs/backend_feature
   instructions directly. `--asm-fallback=gas` covers unencodable *inline* asm, and
   `scripts/check_asm_text_parity.sh` keeps the two emitters aligned where the back end declares
   `GasTextOutput`.
-- **No TBAA.** The optimizer always assumes conservative aliasing; `-fstrict-aliasing` says so.
+- **TBAA is limited.** Strict aliasing currently enables scalar struct-member store forwarding
+  across provably disjoint fields; there is no general type-based alias analysis.
 - **`target_clones` variants are byte-identical** — there is no per-function ISA context yet.
 - **Unsupported platforms fail in two different ways.** `riscv32-*` parses and then stops with
   `E0399` (no code generator); `powerpc*`, `loongarch64`, `wasm32`, `avr` and similar arch names
@@ -284,7 +283,7 @@ and GCC-tree subsets (libiberty, libcpp, generator programs).
 
 **Next**
 
-- TBAA wired into the optimizer, with real `-fstrict-aliasing` semantics.
+- Broader TBAA coverage beyond scalar struct-member store forwarding.
 - Per-function ISA context so `target_clones` variants differ; PE import tables.
 - Higher C++ native-path coverage (`--cxx-native=on` falling back rarely) and cc1/cc1plus convergence.
 - Profile runtime helpers for AArch64/RISC-V.

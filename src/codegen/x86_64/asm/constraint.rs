@@ -161,7 +161,7 @@ impl Codegen {
                     return None;
                 }
                 let foff = match &target_ty {
-                    Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => {
+                    Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => {
                         find_field(fields, &field.name).map(|(f, extra)| f.offset + extra)?
                     },
                     _ => return None,

@@ -1152,7 +1152,7 @@ impl LateNeed {
     }
 
     /// 块级 struct/union 定义的那次绑定（`gen_vm_struct_bind` 把 `StructDef` 塑成
-    /// `Type::Struct(名字, 字段, 对齐, 非 packed)` 再走同一个入口），键拼法与那里一致。
+    /// `Type::Struct(名字, 字段, 对齐, 非 packed, _)` 再走同一个入口），键拼法与那里一致。
     fn push_vmsize_def(&mut self, tag: &str, fields: &[crate::ast::Field], is_union: bool) {
         let prefix = if is_union { "union" } else { "struct" };
         if !fields.iter().any(|f| f.ty.has_vla()) {
@@ -2473,7 +2473,10 @@ impl Codegen {
                     .filter(|a| {
                         let t = a.ty();
                         Self::type_has_vla(&t)
-                            && matches!(&t, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _))
+                            && matches!(
+                                &t,
+                                Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
+                            )
                     })
                     .count() as i64;
                 let vm_slots = if vm_count > 0 {
@@ -2906,7 +2909,7 @@ impl Codegen {
                     // 实测直接触发 `cx_rvalue_off` 的 fail-closed 断言（dcc abort）。
                     // 这里只补这一种位置，不把判据放宽回「每个聚合返回值都算」。
                     if matches!(e, Expr::Call { .. })
-                        && matches!(v.ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _))
+                        && matches!(v.ty, Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _))
                     {
                         let bytes = v.ty.size();
                         if bytes > 0 && bytes <= 16 {
@@ -2976,7 +2979,7 @@ impl Codegen {
                     Self::late_need_type(&p.base, need);
                 }
             },
-            Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
+            Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => {
                 // insert-only：只判「这份字段表扫过没有」，不判环，不调 leave。
                 if !need.ty_seen.insert(std::sync::Arc::as_ptr(fields) as usize) {
                     return;
@@ -3101,7 +3104,7 @@ impl Codegen {
             base.ty()
         };
         match &base_ty {
-            Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
+            Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => {
                 match crate::ast::find_field(fields, &field.name) {
                     Some((f, _)) => f.bit_width.is_some(),
                     // 发射器能解而本扫解不出（tag 未在本类型树里展开）⇒ 保守当作位域。
@@ -3170,7 +3173,7 @@ impl Codegen {
             return false;
         }
         let ty = e.ty();
-        if !matches!(ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)) {
+        if !matches!(ty, Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)) {
             return false;
         }
         let bytes = ty.size();
@@ -3282,7 +3285,7 @@ impl Codegen {
     /// 证明没有位域，漏答是写带外，多答只是多 32B。
     fn type_contains_bitfield(ty: &Type) -> bool {
         match ty {
-            Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => fields
+            Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => fields
                 .iter()
                 .any(|f| f.bit_width.is_some() || Self::type_contains_bitfield(&f.ty)),
             Type::Array(elem, _) => Self::type_contains_bitfield(&elem.base),
@@ -3595,8 +3598,8 @@ impl Codegen {
     /// 「这个类型有键」，不意味着要分配：字段里没 VLA 时发射点是 `remove`。
     pub fn vm_size_key(ty: &Type) -> Option<String> {
         match ty {
-            Type::Struct(tag, _, _, false) => Some(format!("struct:{}", tag)),
-            Type::Union(tag, _, _, false) => Some(format!("union:{}", tag)),
+            Type::Struct(tag, _, _, false, _) => Some(format!("struct:{}", tag)),
+            Type::Union(tag, _, _, false, _) => Some(format!("union:{}", tag)),
             _ => None,
         }
     }
@@ -3605,7 +3608,7 @@ impl Codegen {
     /// 带 VLA）。与上面同一个理由：口径只住一处。
     pub fn vm_record_needs_size_slot(ty: &Type) -> bool {
         match ty {
-            Type::Struct(_, fields, _, false) | Type::Union(_, fields, _, false) => {
+            Type::Struct(_, fields, _, false, _) | Type::Union(_, fields, _, false, _) => {
                 fields.iter().any(|f| f.ty.has_vla())
             },
             _ => false,
@@ -3621,7 +3624,7 @@ impl Codegen {
     /// （`Codegen::vm_off_scratch`），与成员访问次数无关。
     pub fn vm_off_slots_for(expr_ty: Type, is_arrow: bool, field_name: &str) -> i64 {
         let target_ty = Self::member_target_ty(expr_ty, is_arrow);
-        let Type::Struct(_, fields, _, false) = &target_ty else {
+        let Type::Struct(_, fields, _, false, _) = &target_ty else {
             return 0;
         };
         if !Self::vm_record_needs_size_slot(&target_ty) {
@@ -4078,7 +4081,7 @@ impl Codegen {
                     Self::collect_free_idents_type_seen(&p.base, out, vs);
                 }
             },
-            Type::Struct(name, fields, _, _) | Type::Union(name, fields, _, _) => {
+            Type::Struct(name, fields, _, _, _) | Type::Union(name, fields, _, _, _) => {
                 let key = std::sync::Arc::as_ptr(fields) as usize;
                 match vs.enter(key) {
                     crate::visit_set::Visit::Cycle => {
@@ -5714,6 +5717,7 @@ mod tests {
             std::sync::Arc::new(vec![test_field("arr", leaf_arr)]),
             8,
             false,
+            false,
         );
         // 20 层二叉共享：到叶子的路径数是 2^20。
         for i in 0..20 {
@@ -5724,6 +5728,7 @@ mod tests {
                     test_field("q", test_ptr_to(cur.clone())),
                 ]),
                 8,
+                false,
                 false,
             );
         }
@@ -5738,7 +5743,7 @@ mod tests {
     #[test]
     fn collect_free_idents_type_stops_at_self_referential_record() {
         let fields = std::sync::Arc::new(vec![test_field("next", Type::Int)]);
-        let ty = Type::Struct("list_head".to_string(), fields.clone(), 8, false);
+        let ty = Type::Struct("list_head".to_string(), fields.clone(), 8, false, false);
         let mut vs = crate::visit_set::VisitSet::new();
         let key = std::sync::Arc::as_ptr(&fields) as usize;
         assert_eq!(

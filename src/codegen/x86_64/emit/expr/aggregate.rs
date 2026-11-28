@@ -106,8 +106,8 @@ impl Codegen {
     pub(crate) fn is_aggregate_shape(ty: &Type) -> bool {
         matches!(
             ty,
-            Type::Struct(_, _, _, _)
-                | Type::Union(_, _, _, _)
+            Type::Struct(_, _, _, _, _)
+                | Type::Union(_, _, _, _, _)
                 | Type::Array(_, ArraySize::Const(_))
                 | Type::Atomic(_)
                 | Type::Vector(_, _)
@@ -1207,8 +1207,8 @@ impl Codegen {
             ty,
             Type::Array(_, _)
                 | Type::Vector(_, _)
-                | Type::Struct(_, _, _, _)
-                | Type::Union(_, _, _, _)
+                | Type::Struct(_, _, _, _, _)
+                | Type::Union(_, _, _, _, _)
         ) {
             self.gen_init_list_at(var_off, ty, inits);
         } else if let Some(InitItem::Expr(e)) = inits.first() {
@@ -1288,7 +1288,7 @@ impl Codegen {
                 let effective_inits;
                 if matches!(
                     &elem_ty.base,
-                    Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)
+                    Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
                 ) {
                     // 检查是否需要 brace elision: 首个值是标量 (非 `{}` / `(T){}`)
                     let needs_elision = inits
@@ -1412,7 +1412,7 @@ impl Codegen {
                         }
                         if matches!(
                             &elem_ty.base,
-                            Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)
+                            Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
                         ) {
                             // brace elision (C11 6.7.9p17): 字符串初始化
                             // 聚合元素 → 递归到聚合分支的字符串字段路径
@@ -1502,7 +1502,8 @@ impl Codegen {
                 // C 标准: 初始化器不足时剩余元素零填充
                 self.zero_fill_tail(base, ty, covered);
             },
-            Type::Struct(_, fields, _, reverse_sso) | Type::Union(_, fields, _, reverse_sso) => {
+            Type::Struct(_, fields, _, reverse_sso, _)
+            | Type::Union(_, fields, _, reverse_sso, _) => {
                 // struct 初始化: struct Point p = {1, 2} 或 {.x = 1, .y = 2}
                 // 或链式: {.u.x = 1} / {.key.dd_key_true = ...}
                 // 支持 C99 brace elision: struct { int f[4]; } s = {1,2,3,4}
@@ -1546,8 +1547,8 @@ impl Codegen {
                                 let is_agg_field = matches!(
                                     &f.ty,
                                     Type::Array(_, _)
-                                        | Type::Struct(_, _, _, _)
-                                        | Type::Union(_, _, _, _)
+                                        | Type::Struct(_, _, _, _, _)
+                                        | Type::Union(_, _, _, _, _)
                                 );
                                 let is_plain_value = !Self::is_braced_init(e);
                                 // 字符串 ↔ char 数组字段一对一 (C11 6.7.9p14):
@@ -1574,8 +1575,8 @@ impl Codegen {
                                 let expr_ty = e.ty();
                                 let expr_is_agg = matches!(
                                     &expr_ty,
-                                    Type::Struct(_, _, _, _)
-                                        | Type::Union(_, _, _, _)
+                                    Type::Struct(_, _, _, _, _)
+                                        | Type::Union(_, _, _, _, _)
                                         | Type::Array(_, _)
                                 );
                                 if is_agg_field && is_plain_value && !expr_is_agg {
@@ -2186,8 +2187,10 @@ impl Codegen {
                         // 聚合字段被聚合值初始化 (struct/union 复制):
                         // 用 rep movsb 整块复制, 避免 gen_expr 只加载前 8 字节
                         let val_ty = value.ty();
-                        let val_is_agg =
-                            matches!(&val_ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _));
+                        let val_is_agg = matches!(
+                            &val_ty,
+                            Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
+                        );
                         if val_is_agg && sz > 0 {
                             let mut src_addr_ok = false;
                             if let Expr::Ident { name: src_name, .. } = value {
@@ -2412,7 +2415,7 @@ impl Codegen {
                     self.mov_imm(dst, ty.size() as i128);
                 }
             },
-            Type::Struct(_, fields, salign, false) => {
+            Type::Struct(_, fields, salign, false, _) => {
                 // VM struct (GCC 扩展 variable-sized struct): VLA 字段
                 // 之前的偏移是编译期布局 (parser 不受 VLA fallback 影响),
                 // 首个 VLA 字段起转入运行时累计: 字段偏移 =
@@ -2486,7 +2489,7 @@ impl Codegen {
                     self.emit_insn(&Insn::alu_rm_reg_imm32_b64(4, dst, (!m as u64) as i64));
                 }
             },
-            Type::Union(_, fields, _, false) => {
+            Type::Union(_, fields, _, false, _) => {
                 // VM union: sizeof = max(字段大小)。静态字段取 size(),
                 // VLA 字段运行时求值后取 64 位无符号 max。
                 // scratch 与 dst 互斥 (同 Struct 分支)
@@ -2557,7 +2560,7 @@ impl Codegen {
         // execute/20070919-1.c 运行时 memcmp 失配触发 abort)。
         let sub_count = match elem_ty {
             Type::Array(_, _) => crate::ast::init_scalar_capacity(elem_ty),
-            Type::Struct(_, fields, _, false) => {
+            Type::Struct(_, fields, _, false, _) => {
                 // 注意: 首元素是结构体名 (String), 第二个才是字段列表;
                 // 匿名位域不可初始化, 不计入字段数
                 fields
@@ -2565,7 +2568,7 @@ impl Codegen {
                     .filter(|f| !(f.name.is_empty() && f.bit_width.is_some()))
                     .count()
             },
-            Type::Union(_, _, _, _) => 1,
+            Type::Union(_, _, _, _, _) => 1,
             _ => return inits.to_vec(),
         };
         if sub_count == 0 {
@@ -2701,7 +2704,7 @@ pub(crate) fn designator_bitfield(ty: &Type, d: &Designator) -> Option<(u32, u32
     match d {
         Designator::Field(name) => {
             let fields = match ty {
-                Type::Struct(_, fs, _, _) | Type::Union(_, fs, _, false) => fs.as_ref(),
+                Type::Struct(_, fs, _, _, _) | Type::Union(_, fs, _, false, _) => fs.as_ref(),
                 _ => return None,
             };
             let (f, extra) = find_field(fields, &name.name)?;
@@ -2725,7 +2728,7 @@ pub(crate) fn resolve_designator(ty: &Type, d: &Designator) -> Option<(usize, us
     match d {
         Designator::Field(name) => {
             let fields = match ty {
-                Type::Struct(_, fs, _, _) | Type::Union(_, fs, _, false) => fs.as_ref(),
+                Type::Struct(_, fs, _, _, _) | Type::Union(_, fs, _, false, _) => fs.as_ref(),
                 _ => return None,
             };
             // Use find_field for anonymous struct/union穿透 support

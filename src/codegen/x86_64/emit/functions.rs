@@ -1250,8 +1250,8 @@ impl Codegen {
                 let is_agg_param = matches!(&p.ty, Type::Int128 | Type::UInt128 | Type::Complex(_))
                     || matches!(
                         &p.ty,
-                        Type::Struct(_, _, _, _)
-                            | Type::Union(_, _, _, _)
+                        Type::Struct(_, _, _, _, _)
+                            | Type::Union(_, _, _, _, _)
                             | Type::Array(_, ArraySize::Const(_))
                             | Type::Atomic(_)
                             | Type::Vector(_, _)
@@ -1268,7 +1268,7 @@ impl Codegen {
                 // [off+16]=声明时大小。成员访问/聚合拷贝/`sizeof` 全走
                 // 现有 VM 局部路径，被调方不再需要重算边界表达式。
                 let is_vm_param = Self::type_has_vla(&p.ty)
-                    && matches!(&p.ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _));
+                    && matches!(&p.ty, Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _));
                 if is_vm_param {
                     let used_before = param_used_total;
                     param_used_total += 24;
@@ -2103,7 +2103,8 @@ impl Codegen {
                                 .push((v.name.name.clone(), fn_name.clone()));
                         }
                         // 定义+声明一体的 struct/union 类型绑定 (同 gen_block_items)
-                        if matches!(v.ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)) {
+                        if matches!(v.ty, Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _))
+                        {
                             self.gen_vm_type_bind(&v.ty);
                         }
                         if !self.decl_skips_frame_slot(v) {

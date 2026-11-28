@@ -990,7 +990,7 @@ fn ast_type_to_dwarf_ex(ty: &crate::ast::Type, expand_members: bool) -> debug::D
             byte_size: 0,                     // 未知大小，稍后解析
             kind: debug::DwarfTypeKind::Void, // 占位
         },
-        Type::Struct(name, fields, size, _) => {
+        Type::Struct(name, fields, size, _, _) => {
             let fields: &[_] = if expand_members { fields } else { &[] };
             let members: Vec<debug::DwarfMember> = fields
                 .iter()
@@ -1015,7 +1015,7 @@ fn ast_type_to_dwarf_ex(ty: &crate::ast::Type, expand_members: bool) -> debug::D
                 kind: debug::DwarfTypeKind::Struct { members },
             }
         },
-        Type::Union(name, fields, size, _) => {
+        Type::Union(name, fields, size, _, _) => {
             let fields: &[_] = if expand_members { fields } else { &[] };
             let members: Vec<debug::DwarfMember> = fields
                 .iter()

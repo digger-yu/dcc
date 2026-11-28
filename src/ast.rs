@@ -813,13 +813,13 @@ pub fn init_scalar_capacity(ty: &Type) -> usize {
         Type::Array(elem, ArraySize::Const(n)) => (*n) * init_scalar_capacity(&elem.base),
         // VLA / 未知维度: 保守按 1 (调用方遇到 0/1 都不做分组)
         Type::Array(_, _) => 1,
-        Type::Struct(_, fields, _, _) => fields
+        Type::Struct(_, fields, _, _, _) => fields
             .iter()
             .filter(|f| !(f.name.is_empty() && f.bit_width.is_some()))
             .map(|f| init_scalar_capacity(&f.ty))
             .sum::<usize>()
             .max(1),
-        Type::Union(_, _, _, _) => 1,
+        Type::Union(_, _, _, _, _) => 1,
         _ => 1,
     }
 }
@@ -1482,8 +1482,8 @@ pub enum Type {
     Ptr(Box<QualType>),
     Array(Box<QualType>, ArraySize),
     Vector(Box<QualType>, usize), // SIMD 向量: (元素类型, 元素个数)
-    Struct(String, Arc<Vec<Field>>, usize, bool), // (name, fields, align, reverse_sso)
-    Union(String, Arc<Vec<Field>>, usize, bool), // (name, fields, align, reverse_sso)
+    Struct(String, Arc<Vec<Field>>, usize, bool, bool), // (name, fields, align, reverse_sso, may_alias)
+    Union(String, Arc<Vec<Field>>, usize, bool, bool), // (name, fields, align, reverse_sso, may_alias)
     Enum(String, Arc<Vec<(String, i64)>>, Option<Box<QualType>>), // (name, values, C23 底层类型: None=默认 int, Some(t)=底层类型, packed 编码为 Some(SChar))
     Func(Box<QualType>, Vec<QualType>),
     Named(String),
@@ -1524,8 +1524,8 @@ pub fn type_equal(a: &Type, b: &Type) -> bool {
 
 fn record_kind(t: &Type) -> Option<(u8, &str, &Arc<Vec<Field>>)> {
     match t {
-        Type::Struct(n, f, _, _) => Some((0, n, f)),
-        Type::Union(n, f, _, _) => Some((1, n, f)),
+        Type::Struct(n, f, _, _, _) => Some((0, n, f)),
+        Type::Union(n, f, _, _, _) => Some((1, n, f)),
         _ => None,
     }
 }
@@ -1661,11 +1661,19 @@ impl std::fmt::Debug for Type {
             Ptr(inner) => f.debug_tuple("Ptr").field(inner).finish(),
             Array(inner, size) => f.debug_tuple("Array").field(inner).field(size).finish(),
             Vector(inner, n) => f.debug_tuple("Vector").field(inner).field(n).finish(),
-            Struct(name, fields, align, rev_sso) => {
-                write!(f, "Struct({name:?}, <{} fields>, {align}, {rev_sso})", fields.len())
+            Struct(name, fields, align, rev_sso, may_alias) => {
+                write!(
+                    f,
+                    "Struct({name:?}, <{} fields>, {align}, {rev_sso}, {may_alias})",
+                    fields.len()
+                )
             },
-            Union(name, fields, align, rev_sso) => {
-                write!(f, "Union({name:?}, <{} fields>, {align}, {rev_sso})", fields.len())
+            Union(name, fields, align, rev_sso, may_alias) => {
+                write!(
+                    f,
+                    "Union({name:?}, <{} fields>, {align}, {rev_sso}, {may_alias})",
+                    fields.len()
+                )
             },
             Enum(name, values, under) => {
                 write!(f, "Enum({name:?}, <{} values>, {under:?})", values.len())
@@ -1753,6 +1761,7 @@ pub struct StructDef {
     pub name: Ident,
     pub fields: Vec<Field>,
     pub is_union: bool,
+    pub may_alias: bool,
     pub span: Span,
 }
 
@@ -1771,6 +1780,20 @@ fn qual_identity(q: &QualType, out: &mut String) -> Option<()> {
 }
 
 impl Type {
+    pub fn is_may_alias(&self) -> bool {
+        matches!(self, Self::Struct(_, _, _, _, true) | Self::Union(_, _, _, _, true))
+    }
+
+    pub fn mark_may_alias(mut self) -> Self {
+        match &mut self {
+            Self::Struct(_, _, _, _, may_alias) | Self::Union(_, _, _, _, may_alias) => {
+                *may_alias = true;
+            },
+            _ => {},
+        }
+        self
+    }
+
     pub fn aggregate_align_from_offsets(fields: &[Field]) -> usize {
         // Packed union 哨兵: 零宽度位域字段名 "\0__packed__" 表示该
         // union 使用了 __attribute__((packed)). 此时对齐为 1.
@@ -1844,8 +1867,8 @@ impl Type {
             return None;
         }
         match self {
-            Type::Struct(name, fields, align, rev_sso)
-            | Type::Union(name, fields, align, rev_sso) => {
+            Type::Struct(name, fields, align, rev_sso, may_alias)
+            | Type::Union(name, fields, align, rev_sso, may_alias) => {
                 let is_struct = matches!(self, Type::Struct(..));
                 if !name.is_empty() {
                     // 名义同一律：具名聚合以名字 + 布局摘要为身份，不展开字段。
@@ -1853,16 +1876,18 @@ impl Type {
                     out.push_str(name);
                     let _ = write!(
                         out,
-                        "#sz{}#al{}#nf{}#r{}",
+                        "#sz{}#al{}#nf{}#r{}#ma{}",
                         self.size(),
                         align,
                         fields.len(),
-                        rev_sso
+                        rev_sso,
+                        may_alias
                     );
                     return Some(());
                 }
                 // 匿名聚合：名字为空，只能按字段（名/偏移/位域/限定符/类型）展开。
                 out.push_str(if is_struct { "anon struct{" } else { "anon union{" });
+                let _ = write!(out, "ma{}:", may_alias);
                 for f in fields.iter() {
                     let _ = write!(out, "{}@{}", f.name, f.offset);
                     if let Some(w) = f.bit_width {
@@ -1967,7 +1992,7 @@ impl Type {
             Type::Complex(inner) => inner.size() * 2,
             Type::Imaginary(inner) => inner.size(),
             Type::Atomic(inner) => inner.size(),
-            Type::Struct(_, fields, align, _) => {
+            Type::Struct(_, fields, align, _, _) => {
                 // 计算结构体大小: 考虑所有字段 (包括零宽度位域的位置)
                 // 零宽度位域不贡献存储, 但其位置决定结构体最小大小
                 let size = fields
@@ -1992,7 +2017,7 @@ impl Type {
                     size
                 }
             },
-            Type::Union(_, fields, align, _) => {
+            Type::Union(_, fields, align, _, _) => {
                 let size = fields.iter().map(|f| f.ty.size()).max().unwrap_or(0);
                 if *align > 1 {
                     (size + align - 1) & !(align - 1)
@@ -2044,8 +2069,8 @@ impl Type {
             Type::Complex(inner) => inner.align(),
             Type::Imaginary(inner) => inner.align(),
             Type::Atomic(inner) => inner.align(),
-            Type::Struct(_, _, align, _) => *align,
-            Type::Union(_, _, align, _) => *align,
+            Type::Struct(_, _, align, _, _) => *align,
+            Type::Union(_, _, align, _, _) => *align,
             _ => 8,
         }
     }
@@ -2061,7 +2086,7 @@ impl Type {
         match self {
             Type::Array(_, ArraySize::Var(_)) => true,
             Type::Array(elem, ArraySize::Const(_)) => elem.base.has_vla(),
-            Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
+            Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => {
                 fields.iter().any(|f| f.ty.has_vla())
             },
             _ => false,
@@ -2508,8 +2533,8 @@ pub fn type_kind_summary(ty: &Type) -> String {
             let params: Vec<String> = params.iter().map(|p| type_kind_summary(&p.base)).collect();
             format!("Func({})({})", type_kind_summary(&ret.base), params.join(","))
         },
-        Type::Struct(name, _, _, _) => format!("struct {}", name),
-        Type::Union(name, _, _, _) => format!("union {}", name),
+        Type::Struct(name, _, _, _, _) => format!("struct {}", name),
+        Type::Union(name, _, _, _, _) => format!("union {}", name),
         Type::Enum(name, _, _) => format!("enum {}", name),
         Type::Named(name) => format!("named {}", name),
         Type::Atomic(inner) => format!("atomic({})", type_kind_summary(&inner.base)),
@@ -2563,8 +2588,8 @@ impl std::fmt::Display for Type {
             Type::Vector(inner, n) => {
                 write!(f, "__attribute__((vector_size({}))){}", n * inner.size() * 8, inner)
             },
-            Type::Struct(name, _, _, _) => write!(f, "struct {}", name),
-            Type::Union(name, _, _, _) => write!(f, "union {}", name),
+            Type::Struct(name, _, _, _, _) => write!(f, "struct {}", name),
+            Type::Union(name, _, _, _, _) => write!(f, "union {}", name),
             Type::Enum(name, _, _) => write!(f, "enum {}", name),
             Type::Func(ret, params) => {
                 write!(f, "(")?;
@@ -2592,7 +2617,7 @@ pub fn find_field<'a>(fields: &'a [Field], name: &str) -> Option<(&'a Field, usi
     // 2. 递归查找匿名 struct/union 字段
     for f in fields.iter() {
         if f.name.is_empty() {
-            if let Type::Struct(_, inner, _, _) | Type::Union(_, inner, _, _) = &f.ty {
+            if let Type::Struct(_, inner, _, _, _) | Type::Union(_, inner, _, _, _) = &f.ty {
                 if let Some((found, inner_off)) = find_field(inner, name) {
                     return Some((found, f.offset + inner_off));
                 }
@@ -2822,8 +2847,13 @@ mod tests {
                 field_align: None,
                 field_packed: false,
             };
-            ty =
-                Type::Struct(format!("L{level}"), Arc::new(vec![field("a"), field("b")]), 8, false);
+            ty = Type::Struct(
+                format!("L{level}"),
+                Arc::new(vec![field("a"), field("b")]),
+                8,
+                false,
+                false,
+            );
         }
         let text = format!("{ty:?}");
         assert!(

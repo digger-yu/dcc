@@ -1514,7 +1514,7 @@ impl Codegen {
                     let align = Type::aggregate_align_from_offsets(&sd.fields);
                     self.complete_struct_types.insert(
                         sd.name.name.clone(),
-                        Type::Struct(sd.name.name.clone(), fields, align, false),
+                        Type::Struct(sd.name.name.clone(), fields, align, false, sd.may_alias),
                     );
                 },
                 Decl::UnionDef(sd) if !sd.fields.is_empty() => {
@@ -1522,23 +1522,35 @@ impl Codegen {
                     let align = Type::aggregate_align_from_offsets(&sd.fields);
                     self.complete_struct_types.insert(
                         sd.name.name.clone(),
-                        Type::Union(sd.name.name.clone(), fields, align, false),
+                        Type::Union(sd.name.name.clone(), fields, align, false, sd.may_alias),
                     );
                 },
                 Decl::Typedef { ty, .. } => {
                     // typedef struct S { ... } S; 形式: 提取内层 struct/union
-                    if let Type::Struct(name, fields, align, _) = ty {
+                    if let Type::Struct(name, fields, align, reverse_sso, may_alias) = ty {
                         if !fields.is_empty() {
                             self.complete_struct_types.insert(
                                 name.clone(),
-                                Type::Struct(name.clone(), fields.clone(), *align, false),
+                                Type::Struct(
+                                    name.clone(),
+                                    fields.clone(),
+                                    *align,
+                                    *reverse_sso,
+                                    *may_alias,
+                                ),
                             );
                         }
-                    } else if let Type::Union(name, fields, align, _) = ty {
+                    } else if let Type::Union(name, fields, align, reverse_sso, may_alias) = ty {
                         if !fields.is_empty() {
                             self.complete_struct_types.insert(
                                 name.clone(),
-                                Type::Union(name.clone(), fields.clone(), *align, false),
+                                Type::Union(
+                                    name.clone(),
+                                    fields.clone(),
+                                    *align,
+                                    *reverse_sso,
+                                    *may_alias,
+                                ),
                             );
                         }
                     }

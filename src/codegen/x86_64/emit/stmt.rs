@@ -377,8 +377,8 @@ impl Codegen {
                         } else {
                             matches!(
                                 &ret_ty,
-                                Type::Struct(_, _, _, _)
-                                    | Type::Union(_, _, _, _)
+                                Type::Struct(_, _, _, _, _)
+                                    | Type::Union(_, _, _, _, _)
                                     | Type::Array(_, ArraySize::Const(_))
                                     | Type::Atomic(_)
                                     | Type::Vector(_, _)
@@ -689,8 +689,10 @@ impl Codegen {
                             // （2 B 结构）的地址字节当返回值交回调用方。
                             // `InitList` 单独列出：它没有 `Expr::ty()` 意义上的自身
                             // 类型，谓词回答不了它，而发射端同样只给地址。
-                            if matches!(&ret_ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _))
-                                && ret_sz <= 8
+                            if matches!(
+                                &ret_ty,
+                                Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
+                            ) && ret_sz <= 8
                                 && (matches!(e, Expr::InitList { .. })
                                     || Self::rvalue_is_buffer_addr(e))
                             {
@@ -1910,7 +1912,7 @@ impl Codegen {
                 // 定义+声明一体的 struct/union 类型: 变量声明点即类型
                 // 声明点, 触发 VM 槽绑定/静态清除 (parser 不产生独立
                 // StructDef BlockItem)
-                if matches!(v.ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)) {
+                if matches!(v.ty, Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)) {
                     self.gen_vm_type_bind(&v.ty);
                 }
                 // static local 需要运行时初始化: 发射初始化代码到全局地址

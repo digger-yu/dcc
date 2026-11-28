@@ -370,7 +370,7 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/c_lang.rs` | `implicit_function_decl_is_error_by_default` | (inline) | compile | T0 |
 | `tests/integration/c_lang.rs` | `implicit_function_decl_error_ignores_wno_in_modern_std` | (inline) | compile | T0 |
 | `tests/integration/c_lang.rs` | `gnu89_implicit_function_decl_warns_and_continues` | (inline) | compile | T0 |
-| `tests/integration/c_lang.rs` | `fstrict_aliasing_is_reported_as_inert_but_fno_is_silent` | (inline) | compile | T0 |
+| `tests/integration/c_lang.rs` | `strict_aliasing_flags_are_silent` | (inline) | compile | T0 |
 | `tests/integration/c_lang.rs` | `m15_float_const_eval` | \`fixtures/c/float_const.c\` | run | T0 · cfg(unix) |
 | `tests/integration/c_lang.rs` | `m15_string_literal_and_concat` | \`fixtures/c/string_const.c\` | run | T0 · cfg(unix) |
 | `tests/integration/c_lang.rs` | `m15_address_const` | \`fixtures/c/address_const.c\` | run | T0 · cfg(unix) |

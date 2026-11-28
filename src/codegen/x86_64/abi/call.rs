@@ -253,7 +253,7 @@ impl Codegen {
             // 从 overflow 区拿整块内容），传 (地址, 大小) 会读成指针字节。
             let vm_named = param_ty.as_ref().is_some_and(|t| {
                 Self::type_has_vla(t)
-                    && matches!(t, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _))
+                    && matches!(t, Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _))
             });
             let mut effective_ty = match param_ty.unwrap_or_else(|| arg.ty()) {
                 Type::Array(elem, _) => Type::Ptr(elem),
@@ -718,8 +718,8 @@ impl Codegen {
             let aggregate = matches!(effective_ty, Type::Int128 | Type::UInt128 | Type::Complex(_))
                 || matches!(
                     effective_ty,
-                    Type::Struct(_, _, _, _)
-                        | Type::Union(_, _, _, _)
+                    Type::Struct(_, _, _, _, _)
+                        | Type::Union(_, _, _, _, _)
                         | Type::Array(_, ArraySize::Const(_))
                         | Type::Atomic(_)
                 );
@@ -1016,8 +1016,8 @@ impl Codegen {
                             | Type::UInt128
                             | Type::Complex(_)
                             | Type::Imaginary(_)
-                            | Type::Struct(_, _, _, _)
-                            | Type::Union(_, _, _, _)
+                            | Type::Struct(_, _, _, _, _)
+                            | Type::Union(_, _, _, _, _)
                             | Type::Array(_, ArraySize::Const(_))
                             | Type::Atomic(_)
                             | Type::Float

@@ -365,11 +365,11 @@ impl ScopeChain {
     }
 }
 
-/// struct/union 定义注册项: `(字段列表, 是否 union, 对齐字节数, 是否反转 SSO 序)`。
+/// struct/union 定义注册项: `(字段列表, 是否 union, 对齐字节数, 是否反转 SSO 序, 是否 may_alias)`。
 ///
 /// 键为 `"struct Name"` / `"union Name"` 形式的完整标签名; 字段列表为空表示
 /// 前向声明占位, 待真正的定义出现时再补全 (`resolve_type_latest` 负责回填)。
-type StructDefRecord = (Arc<Vec<Field>>, bool, usize, bool);
+type StructDefRecord = (Arc<Vec<Field>>, bool, usize, bool, bool);
 
 pub struct Parser<'a> {
     lex: Lexer<'a>,
@@ -594,10 +594,10 @@ impl<'a> Parser<'a> {
             }
         }
         match (unwrap(a), unwrap(b)) {
-            (Type::Struct(an, af, _, false), Type::Struct(bn, bf, _, false)) => {
+            (Type::Struct(an, af, _, false, _), Type::Struct(bn, bf, _, false, _)) => {
                 an == bn && (af.is_empty() || bf.is_empty() || af == bf)
             },
-            (Type::Union(an, af, _, false), Type::Union(bn, bf, _, false)) => {
+            (Type::Union(an, af, _, false, _), Type::Union(bn, bf, _, false, _)) => {
                 an == bn && (af.is_empty() || bf.is_empty() || af == bf)
             },
             // enum 同标签兼容: 前向声明 (空 values) 与完整定义视为同一类型
@@ -743,18 +743,34 @@ impl<'a> Parser<'a> {
     /// 撕成互不兼容的两套（内核里 idev->refcnt 一边 0x268 一边 0x280）。
     fn resolve_type_latest(&self, ty: &Type) -> Type {
         match ty {
-            Type::Struct(name, fields, align, _) if fields.is_empty() && !name.is_empty() => {
-                if let Some((f, _, a, reverse_sso)) = self.struct_defs.get(name) {
+            Type::Struct(name, fields, _, _, may_alias)
+                if fields.is_empty() && !name.is_empty() =>
+            {
+                if let Some((f, _, a, reverse_sso, defined_may_alias)) = self.struct_defs.get(name)
+                {
                     if !f.is_empty() {
-                        return Type::Struct(name.clone(), Arc::clone(f), *a, *reverse_sso);
+                        return Type::Struct(
+                            name.clone(),
+                            Arc::clone(f),
+                            *a,
+                            *reverse_sso,
+                            *may_alias || *defined_may_alias,
+                        );
                     }
                 }
                 ty.clone()
             },
-            Type::Union(name, fields, align, _) if fields.is_empty() && !name.is_empty() => {
-                if let Some((f, _, a, reverse_sso)) = self.struct_defs.get(name) {
+            Type::Union(name, fields, _, _, may_alias) if fields.is_empty() && !name.is_empty() => {
+                if let Some((f, _, a, reverse_sso, defined_may_alias)) = self.struct_defs.get(name)
+                {
                     if !f.is_empty() {
-                        return Type::Union(name.clone(), Arc::clone(f), *a, *reverse_sso);
+                        return Type::Union(
+                            name.clone(),
+                            Arc::clone(f),
+                            *a,
+                            *reverse_sso,
+                            *may_alias || *defined_may_alias,
+                        );
                     }
                 }
                 ty.clone()
@@ -1509,11 +1525,13 @@ impl<'a> Parser<'a> {
                     self.advance();
                     // Look up the type
                     let key = format!("{} {}", is_struct, name);
-                    if let Some((fields, is_u, _align, reverse_sso)) = self.struct_defs.get(&key) {
+                    if let Some((fields, is_u, _align, reverse_sso, may_alias)) =
+                        self.struct_defs.get(&key)
+                    {
                         if *is_u {
-                            Some(Type::Union(key, Arc::clone(fields), 1, *reverse_sso))
+                            Some(Type::Union(key, Arc::clone(fields), 1, *reverse_sso, *may_alias))
                         } else {
-                            Some(Type::Struct(key, Arc::clone(fields), 1, *reverse_sso))
+                            Some(Type::Struct(key, Arc::clone(fields), 1, *reverse_sso, *may_alias))
                         }
                     } else {
                         Some(Type::Named(key))
@@ -2938,14 +2956,14 @@ impl<'a> Parser<'a> {
             // 推导与字节序无关，不能把 SSO 结构体排斥在外 —— 旧写法只接
             // `false`，SSO 结构体的每个成员都被抹成 `int`（后续赋值按 4 字节
             // 截断：实测 `char *p` 字段只写入低 32 位）。
-            Type::Struct(ref name, ref fields, _, _)
-            | Type::Union(ref name, ref fields, _, false) => {
+            Type::Struct(ref name, ref fields, _, _, _)
+            | Type::Union(ref name, ref fields, _, false, _) => {
                 // 仅当嵌入字段为空（前向声明）时才查 struct_defs；
                 // 匿名 struct 名同为 ""，不能覆盖已嵌入的正确字段。
                 let resolved = if fields.is_empty() {
                     self.struct_defs
                         .get(name)
-                        .map(|(f, _, _, _)| f.as_ref())
+                        .map(|(f, _, _, _, _)| f.as_ref())
                         .unwrap_or(fields.as_ref())
                 } else {
                     fields.as_ref()
@@ -4434,6 +4452,9 @@ impl<'a> Parser<'a> {
                         ty = mode_ty;
                     }
                 }
+                if attrs.may_alias {
+                    ty = ty.mark_may_alias();
+                }
             }
             let base_ty = ty.clone();
             if !self.register_typedef(&name, ty.clone()) {
@@ -4500,6 +4521,7 @@ impl<'a> Parser<'a> {
         if matches!(self.cur.kind, TokKind::KwStruct | TokKind::KwUnion | TokKind::KwEnum) {
             // 只用声明说明符（不含 *）：每个声明符各自 parse_ptr_suffix
             // 否则 `struct T *a, *b` 会把第一个 * 吃进 ty，导致 b 变成 T**
+            self.decl_attrs.merge(leading_attrs.clone());
             let ty = self.parse_decl_specifiers()?;
             let mut storage = self.decl_storage;
             // struct/union/enum 定义后的存储类说明符:
@@ -4534,7 +4556,7 @@ impl<'a> Parser<'a> {
                 // 单独的 struct/union/enum 定义: 发射类型定义声明以便 IR 层保留类型信息 (5.1 修复)
                 let span = self.cur.span.clone();
                 let type_decl = match &ty {
-                    Type::Struct(name, fields, _, _) => {
+                    Type::Struct(name, fields, _, _, may_alias) => {
                         let tag_name = name.strip_prefix("struct ").unwrap_or(name);
                         Some(Decl::StructDef(crate::ast::StructDef {
                             name: Ident {
@@ -4543,10 +4565,11 @@ impl<'a> Parser<'a> {
                             },
                             fields: (**fields).clone(),
                             is_union: false,
+                            may_alias: *may_alias,
                             span,
                         }))
                     },
-                    Type::Union(name, fields, _, false) => {
+                    Type::Union(name, fields, _, false, may_alias) => {
                         let tag_name = name.strip_prefix("union ").unwrap_or(name);
                         Some(Decl::UnionDef(crate::ast::StructDef {
                             name: Ident {
@@ -4555,6 +4578,7 @@ impl<'a> Parser<'a> {
                             },
                             fields: (**fields).clone(),
                             is_union: true,
+                            may_alias: *may_alias,
                             span,
                         }))
                     },
@@ -4643,12 +4667,12 @@ impl<'a> Parser<'a> {
             // 发射类型定义声明以便 IR 层保留类型信息 (5.1 修复).
             if matches!(
                 ty,
-                Type::Struct(_, _, _, _) | Type::Union(_, _, _, _) | Type::Enum(_, _, _)
+                Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _) | Type::Enum(_, _, _)
             ) && self.cur.kind == TokKind::Semi
             {
                 let span = self.cur.span.clone();
                 let type_decl = match &ty {
-                    Type::Struct(name, fields, _, _) => {
+                    Type::Struct(name, fields, _, _, may_alias) => {
                         let tag_name = name.strip_prefix("struct ").unwrap_or(name);
                         Some(Decl::StructDef(crate::ast::StructDef {
                             name: Ident {
@@ -4657,10 +4681,11 @@ impl<'a> Parser<'a> {
                             },
                             fields: (**fields).clone(),
                             is_union: false,
+                            may_alias: *may_alias,
                             span,
                         }))
                     },
-                    Type::Union(name, fields, _, false) => {
+                    Type::Union(name, fields, _, false, may_alias) => {
                         let tag_name = name.strip_prefix("union ").unwrap_or(name);
                         Some(Decl::UnionDef(crate::ast::StructDef {
                             name: Ident {
@@ -4669,6 +4694,7 @@ impl<'a> Parser<'a> {
                             },
                             fields: (**fields).clone(),
                             is_union: true,
+                            may_alias: *may_alias,
                             span,
                         }))
                     },
@@ -4841,7 +4867,7 @@ impl<'a> Parser<'a> {
         let struct_name = if enabled { "static_key_true" } else { "static_key_false" };
         if !self.struct_defs.contains_key(struct_name) {
             self.struct_defs
-                .insert(struct_name.to_string(), (Arc::new(vec![]), false, 4, false));
+                .insert(struct_name.to_string(), (Arc::new(vec![]), false, 4, false, false));
         }
         if !self.expect(TokKind::LParen, "'('") {
             return None;
@@ -4863,7 +4889,7 @@ impl<'a> Parser<'a> {
         if !self.expect(TokKind::Semi, "';'") {
             return None;
         }
-        let ty = Type::Struct(struct_name.to_string(), Arc::new(vec![]), 8, false);
+        let ty = Type::Struct(struct_name.to_string(), Arc::new(vec![]), 8, false, false);
         self.globals.insert(name.name.clone(), ty.clone());
         Some(vec![Decl::Var(VarDecl {
             ty,
@@ -7003,6 +7029,11 @@ impl<'a> Parser<'a> {
     }
 
     fn finish_type(&mut self, ty: Type, specifiers_only: bool) -> Type {
+        let ty = if self.decl_attrs.may_alias {
+            ty.mark_may_alias()
+        } else {
+            ty
+        };
         // 应用 parse_type_mode 中通过 parse_attributes 存储的 vector_size,
         // 处理 __attribute__((vector_size(N))) 出现在类型之前的场景
         let ty = if let Some(vsize) = self.decl_attrs.vector_size.take() {
@@ -7647,6 +7678,7 @@ impl<'a> Parser<'a> {
                         ]),
                         8, // va_list align: max field = ptr (8)
                         false,
+                        false,
                     );
                     // 包装为单元素数组，使其在传参时退化为指针
                     base = Some(Type::Array(Box::new(va_struct.into()), ArraySize::Const(1)));
@@ -7781,7 +7813,7 @@ impl<'a> Parser<'a> {
             // struct __attribute__((packed/aligned/may_alias)) name
             let mut pack = false;
             let mut align_n: Option<usize> = None;
-            let mut may_alias = false;
+            let mut may_alias = self.decl_attrs.may_alias;
             let mut sso_order: Option<String> = None;
             while self.cur.kind == TokKind::Ident && self.cur.text == "__attribute__" {
                 let pre_attrs = self.parse_attributes();
@@ -7941,6 +7973,10 @@ impl<'a> Parser<'a> {
                 } else {
                     struct_align
                 };
+                // 完成定义时合并前向声明上已经保存的 may_alias。
+                let may_alias = may_alias
+                    || (!nm.is_empty()
+                        && self.struct_defs.get(&nm).is_some_and(|defined| defined.4));
                 // 记录 may_alias 类型属性供后续使用
                 if may_alias {
                     self.decl_attrs.may_alias = true;
@@ -7988,32 +8024,41 @@ impl<'a> Parser<'a> {
                 if !nm.is_empty() {
                     self.struct_defs.insert(
                         nm.clone(),
-                        (Arc::clone(&fields_rc), is_u, struct_align, reverse_sso),
+                        (Arc::clone(&fields_rc), is_u, struct_align, reverse_sso, may_alias),
                     );
                 }
                 let ty = if is_u {
-                    Type::Union(nm, fields_rc, struct_align, reverse_sso)
+                    Type::Union(nm, fields_rc, struct_align, reverse_sso, may_alias)
                 } else {
-                    Type::Struct(nm, fields_rc, struct_align, reverse_sso)
+                    Type::Struct(nm, fields_rc, struct_align, reverse_sso, may_alias)
                 };
                 return Some(self.finish_type(ty, specifiers_only));
             } else if !nm.is_empty() {
-                if let Some((f, _, a, reverse_sso)) = self.struct_defs.get(&nm) {
+                if let Some((f, _, a, reverse_sso, defined_may_alias)) = self.struct_defs.get(&nm) {
+                    let f = Arc::clone(f);
+                    let a = *a;
+                    let reverse_sso = *reverse_sso;
+                    let defined_may_alias = *defined_may_alias;
+                    let may_alias = may_alias || defined_may_alias;
+                    if may_alias != defined_may_alias {
+                        self.struct_defs
+                            .insert(nm.clone(), (Arc::clone(&f), is_u, a, reverse_sso, may_alias));
+                    }
                     let ty = if is_u {
-                        Type::Union(nm, Arc::clone(f), *a, *reverse_sso)
+                        Type::Union(nm, f, a, reverse_sso, may_alias)
                     } else {
-                        Type::Struct(nm, Arc::clone(f), *a, *reverse_sso)
+                        Type::Struct(nm, f, a, reverse_sso, may_alias)
                     };
                     return Some(self.finish_type(ty, specifiers_only));
                 }
                 // 不完整类型: 登记占位，待后续定义补全字段
                 let empty = Arc::new(vec![]);
                 self.struct_defs
-                    .insert(nm.clone(), (Arc::clone(&empty), is_u, 0, false));
+                    .insert(nm.clone(), (Arc::clone(&empty), is_u, 0, false, may_alias));
                 let ty = if is_u {
-                    Type::Union(nm, empty, 0, false)
+                    Type::Union(nm, empty, 0, false, may_alias)
                 } else {
-                    Type::Struct(nm, empty, 0, false)
+                    Type::Struct(nm, empty, 0, false, may_alias)
                 };
                 return Some(self.finish_type(ty, specifiers_only));
             }
@@ -8649,8 +8694,8 @@ impl<'a> Parser<'a> {
         signed: bool,
     ) -> Type {
         if let Some(
-            ty @ (Type::Struct(_, _, _, _)
-            | Type::Union(_, _, _, _)
+            ty @ (Type::Struct(_, _, _, _, _)
+            | Type::Union(_, _, _, _, _)
             | Type::Enum(_, _, _)
             | Type::Atomic(_)
             | Type::Array(_, _)),
@@ -9375,7 +9420,7 @@ impl<'a> Parser<'a> {
             // `typedef void (*regmap_lock)(void *)` 同名）⇒ `sound/hda/core/regmap.c` 里
             // 每一处 `guard(mutex)(&codec->regmap_lock)` 报 W1009（共 10 条）。
             let anon_aggregate = match &ty {
-                Type::Struct(tag, _, _, _) | Type::Union(tag, _, _, _) => tag.is_empty(),
+                Type::Struct(tag, _, _, _, _) | Type::Union(tag, _, _, _, _) => tag.is_empty(),
                 _ => false,
             };
             let nm = if self.cur.kind == TokKind::Ident
@@ -9529,7 +9574,8 @@ impl<'a> Parser<'a> {
                 //   - 标签名非空 + 字段名为空 + 类型无字段: 纯前向声明
                 //     (如 `struct incomplete;`), 不贡献大小, 跳过
                 let should_add = match &ty {
-                    Type::Struct(tag, fields, _, false) | Type::Union(tag, fields, _, false) => {
+                    Type::Struct(tag, fields, _, false, _)
+                    | Type::Union(tag, fields, _, false, _) => {
                         tag.is_empty() || !nm.is_empty() || !fields.is_empty()
                     },
                     _ => true, // 非 struct/union 类型总是添加
@@ -13719,8 +13765,8 @@ impl<'a> Parser<'a> {
                                 | Type::Enum(_, _, _) => 1,
                                 Type::Ptr(_) => 5,
                                 Type::Void => 4,
-                                Type::Struct(_, _, _, _) => 12,
-                                Type::Union(_, _, _, _) => 13,
+                                Type::Struct(_, _, _, _, _) => 12,
+                                Type::Union(_, _, _, _, _) => 13,
                                 Type::Array(_, _) => 14,
                                 Type::Func(_, _) => 7,
                                 Type::Float | Type::Double | Type::LongDouble | Type::Float128 => 8,
@@ -15038,7 +15084,7 @@ impl<'a> Parser<'a> {
             // 普通 struct 的字段类型是全局作用域的（不能吃静态链），但 VM struct
             // 是局部定义的，其字段类型在使用点（sizeof / 变量声明）会被运行时求值，
             // 维度表达式里的标识符因此可能是 upvar。
-            Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
+            Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => {
                 for f in fields.iter() {
                     Self::collect_upvars_type(&f.ty, local_vars, parent_locals, out);
                 }
@@ -15434,7 +15480,7 @@ impl<'a> Parser<'a> {
     fn desugar_cast_to_union(&self, ty: Type, e: Expr, sp: Span) -> Expr {
         let resolved = self.resolve_type_latest(&ty);
         let fields = match &resolved {
-            Type::Union(_, fields, _, _) => fields.clone(),
+            Type::Union(_, fields, _, _, _) => fields.clone(),
             _ => {
                 return Expr::Cast {
                     ty,
@@ -15518,8 +15564,8 @@ impl<'a> Parser<'a> {
             (Type::Void, Type::Void) => true,
             (Type::Fract, Type::Fract) => true,
             (Type::Accum, Type::Accum) => true,
-            (Type::Struct(na, _, _, false), Type::Struct(nb, _, _, false)) => na == nb,
-            (Type::Union(na, _, _, false), Type::Union(nb, _, _, false)) => na == nb,
+            (Type::Struct(na, _, _, false, _), Type::Struct(nb, _, _, false, _)) => na == nb,
+            (Type::Union(na, _, _, false, _), Type::Union(nb, _, _, false, _)) => na == nb,
             (Type::Enum(na, va, _), Type::Enum(nb, vb, _)) => {
                 if na.is_empty() && nb.is_empty() {
                     // Both anonymous: compatible only if same variants

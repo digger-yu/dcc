@@ -1160,9 +1160,9 @@ impl<'a> IrLowerer<'a> {
         let fields_arc = Arc::new(fields);
 
         if is_union {
-            Ok(Type::Union(name, fields_arc, align, false))
+            Ok(Type::Union(name, fields_arc, align, false, false))
         } else {
-            Ok(Type::Struct(name, fields_arc, align, false))
+            Ok(Type::Struct(name, fields_arc, align, false, false))
         }
     }
 
@@ -1355,7 +1355,7 @@ fn type_size(ty: &Type) -> u64 {
         Type::Array(inner, crate::ast::ArraySize::Const(n)) => type_size(&inner.base) * (*n as u64),
         Type::Array(_, _) => POINTER_SIZE,
         Type::Vector(inner, n) => type_size(&inner.base) * (*n as u64),
-        Type::Struct(_name, fields, _align, _) => {
+        Type::Struct(_name, fields, _align, _, _) => {
             let mut max_end: u64 = 0;
             for f in fields.iter() {
                 let fsize = type_size(&f.ty);
@@ -1366,7 +1366,7 @@ fn type_size(ty: &Type) -> u64 {
             }
             max_end.max(1)
         },
-        Type::Union(_name, fields, _align, _) => {
+        Type::Union(_name, fields, _align, _, _) => {
             let mut max_size: u64 = 0;
             for f in fields.iter() {
                 let fsize = type_size(&f.ty);
@@ -1846,7 +1846,10 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         ty: Type,
         src: Operand,
     ) -> Result<Operand, LowerIrError> {
-        if matches!(ty, Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)) {
+        if matches!(
+            ty,
+            Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
+        ) {
             return Err(LowerIrError::Unsupported(format!(
                 "assignment to static aggregate object '{}' by value",
                 lname
@@ -1887,7 +1890,10 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         ty: &Type,
     ) -> Result<Operand, LowerIrError> {
         use UnaryOp::*;
-        if matches!(ty, Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)) {
+        if matches!(
+            ty,
+            Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
+        ) {
             return Err(LowerIrError::Unsupported(
                 "increment/decrement of static aggregate object".to_string(),
             ));
@@ -2085,7 +2091,9 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         return Ok(self.lower_sym_addr(lname, ptr_ty));
                     }
                     match lowered_ty {
-                        Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _) => {
+                        Type::Array(_, _)
+                        | Type::Struct(_, _, _, _, _)
+                        | Type::Union(_, _, _, _, _) => {
                             // 聚合对象本体: 名字即全局符号 (见上面规则 2)
                             return Ok(Operand::Var(SsaVar {
                                 base: lname,
@@ -2121,8 +2129,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         let ty = self.lowerer.lower_type(&sym_ty)?;
                         match ty {
                             Type::Array(_, _)
-                            | Type::Struct(_, _, _, _)
-                            | Type::Union(_, _, _, _) => {
+                            | Type::Struct(_, _, _, _, _)
+                            | Type::Union(_, _, _, _, _) => {
                                 return Ok(Operand::Var(var.clone()));
                             },
                             _ => {},
@@ -2504,7 +2512,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // volatile 标量局部变量: 走内存路径 (load -> op -> store)
         if sym_is_volatile {
             match &ty {
-                Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _) => {},
+                Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _) => {},
                 _ => {
                     let addr =
                         self.fresh_syn("vaddr", Type::Ptr(Box::new(QualType::new(ty.clone()))));
@@ -2899,8 +2907,9 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 // volatile 标量局部变量: 赋值后写回内存
                 if sym_is_volatile {
                     match &ty {
-                        Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _) => {
-                        },
+                        Type::Array(_, _)
+                        | Type::Struct(_, _, _, _, _)
+                        | Type::Union(_, _, _, _, _) => {},
                         _ => {
                             let addr = self
                                 .fresh_var("vaddr", Type::Ptr(Box::new(QualType::new(ty.clone()))));
@@ -8213,7 +8222,7 @@ mod tests {
         let derived_ty = lowerer.lower_type(&CxxType::Class(derived_id)).unwrap();
 
         match derived_ty {
-            Type::Struct(name, fields, align, _) => {
+            Type::Struct(name, fields, align, _, _) => {
                 assert_eq!(name, "Derived");
                 assert_eq!(align, 4);
                 // 展平后应该有 2 个字段：x (base) + y (derived)

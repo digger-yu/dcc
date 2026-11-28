@@ -487,7 +487,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
                         _ => return Err(ConstEvalError::NotConstant),
                     };
                     let field_offset = match &struct_ty {
-                        Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
+                        Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => {
                             crate::ast::find_field(fields, &field.name)
                                 .map(|(f, extra_off)| f.offset + extra_off)
                                 .ok_or(ConstEvalError::NotConstant)?
@@ -515,7 +515,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
                 }
                 // 计算字段在结构体内的偏移
                 let field_offset = match &expr.ty() {
-                    Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
+                    Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => {
                         crate::ast::find_field(fields, &field.name)
                             .map(|(f, extra_off)| f.offset + extra_off)
                             .ok_or(ConstEvalError::NotConstant)?
@@ -2192,7 +2192,7 @@ fn lvalue_is_bitfield_member(e: &Expr) -> bool {
         other => other,
     };
     match struct_ty {
-        Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => {
+        Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => {
             find_field(fields, &field.name)
                 .map(|(f, _)| f.bit_width.is_some())
                 .unwrap_or(false)
@@ -2977,7 +2977,7 @@ pub fn eval_offsetof_opt(ty: &Type, member: &str) -> Option<usize> {
     // 字段表一律拿副本：这一步只在编译期跑几次 offsetof，不值得为借用生命周期
     // 再把函数拆成两段。
     let mut current_fields: Vec<crate::ast::Field> = match ty {
-        Type::Struct(_, f, _, _) | Type::Union(_, f, _, _) => f.as_ref().clone(),
+        Type::Struct(_, f, _, _, _) | Type::Union(_, f, _, _, _) => f.as_ref().clone(),
         _ => return Some(0),
     };
     let parts: Vec<&str> = member.split('.').collect();
@@ -3003,7 +3003,7 @@ pub fn eval_offsetof_opt(ty: &Type, member: &str) -> Option<usize> {
         }
         if i + 1 < parts.len() {
             current_fields = match &cur_ty {
-                Type::Struct(_, f, _, _) | Type::Union(_, f, _, _) => f.as_ref().clone(),
+                Type::Struct(_, f, _, _, _) | Type::Union(_, f, _, _, _) => f.as_ref().clone(),
                 _ => break,
             };
         }
@@ -3410,7 +3410,7 @@ fn object_size_pair(expr: &Expr, addressed: bool) -> (Option<i128>, Option<i128>
                 expr.ty()
             };
             let fields = match &struct_ty {
-                Type::Struct(_, f, _, _) | Type::Union(_, f, _, _) => f,
+                Type::Struct(_, f, _, _, _) | Type::Union(_, f, _, _, _) => f,
                 _ => return (None, None),
             };
             let Some((f, extra)) = find_field(fields, &field.name) else {
@@ -3662,7 +3662,7 @@ mod tests {
                 field_packed: false,
             },
         ]);
-        let flex_ty = Type::Struct("flex".into(), fields, 4, false);
+        let flex_ty = Type::Struct("flex".into(), fields, 4, false, false);
         let field_ty = Type::Array(Box::new(Type::Char.into()), ArraySize::Const(0));
         // `p->buf`（p 是形参指针）：父对象未知 ⇒ mode 0/1 未知，mode 2/3 为 0。
         let p = Expr::Ident {
@@ -3738,7 +3738,7 @@ mod tests {
                 field_packed: false,
             },
         ]);
-        let s_ty = Type::Struct("S".into(), fields, 4, false);
+        let s_ty = Type::Struct("S".into(), fields, 4, false, false);
         let obj = Expr::Ident {
             name: crate::ast::Ident {
                 name: "s".into(),
@@ -3794,7 +3794,7 @@ mod tests {
                 span: Span::point("t.c", 1, 1),
             },
             span: Span::point("t.c", 1, 1),
-            ty: Type::Ptr(Box::new(Type::Struct("S".into(), fields, 4, false).into())),
+            ty: Type::Ptr(Box::new(Type::Struct("S".into(), fields, 4, false, false).into())),
         };
         let a = Expr::Member {
             expr: Box::new(p),

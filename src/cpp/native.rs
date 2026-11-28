@@ -2541,6 +2541,7 @@ fn build_program(
             },
             fields,
             is_union: false,
+            may_alias: false,
             span: dummy_span(),
         });
         prog.decls.push(struct_def);
@@ -3540,7 +3541,7 @@ fn named_object_is_array(name: &str, symbols: &[CxxSymbol]) -> bool {
 fn aggregate_element_ty(ty: &ast::Type, i: usize) -> Option<ast::Type> {
     match ty {
         ast::Type::Array(elem, _) => Some(elem.base.clone()),
-        ast::Type::Struct(_, fields, _, _) | ast::Type::Union(_, fields, _, _) => {
+        ast::Type::Struct(_, fields, _, _, _) | ast::Type::Union(_, fields, _, _, _) => {
             fields.get(i).map(|f| f.ty.clone())
         },
         _ => Some(ty.clone()),

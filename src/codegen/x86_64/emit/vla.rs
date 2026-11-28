@@ -98,7 +98,7 @@ impl Codegen {
         // [off+16]=声明时总大小 (sizeof/聚合拷贝取用)。
         // C11 6.2.4p7: 生命周期开始时类型大小固定, 不随后续维度变量
         // 改变 (20070919-1)
-        if matches!(v.ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _))
+        if matches!(v.ty, Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _))
             && Self::type_has_vla(&v.ty)
         {
             let off = self.var_offset(&v.name.name);
@@ -269,7 +269,7 @@ impl Codegen {
             .filter(|p| p.is_empty() || field_name.contains(p.as_str()));
         if let Some(p) = &trace {
             let tag = match ty {
-                Type::Struct(t, _, _, packed) | Type::Union(t, _, _, packed) => {
+                Type::Struct(t, _, _, packed, _) | Type::Union(t, _, _, packed, _) => {
                     format!("{t} packed={packed}")
                 },
                 _ => "<非记录类型>".to_string(),
@@ -284,7 +284,7 @@ impl Codegen {
             let _ = p;
         }
         let fields = match ty {
-            Type::Struct(_, fields, _, false) => fields,
+            Type::Struct(_, fields, _, false, _) => fields,
             _ => return false,
         };
         if self.vm_size_slot(ty).is_none() {
@@ -424,9 +424,21 @@ impl Codegen {
             .max()
             .unwrap_or(1);
         let vm_ty = if is_union {
-            Type::Union(sd.name.name.clone(), Arc::new(sd.fields.clone()), salign, false)
+            Type::Union(
+                sd.name.name.clone(),
+                Arc::new(sd.fields.clone()),
+                salign,
+                false,
+                sd.may_alias,
+            )
         } else {
-            Type::Struct(sd.name.name.clone(), Arc::new(sd.fields.clone()), salign, false)
+            Type::Struct(
+                sd.name.name.clone(),
+                Arc::new(sd.fields.clone()),
+                salign,
+                false,
+                sd.may_alias,
+            )
         };
         self.gen_vm_type_bind(&vm_ty);
     }
@@ -523,11 +535,11 @@ impl Codegen {
     }
     pub(crate) fn vm_size_slot(&self, ty: &Type) -> Option<i64> {
         match ty {
-            Type::Struct(tag, _, _, false) => self
+            Type::Struct(tag, _, _, false, _) => self
                 .vm_struct_size_slots
                 .get(&format!("struct:{}", tag))
                 .copied(),
-            Type::Union(tag, _, _, false) => self
+            Type::Union(tag, _, _, false, _) => self
                 .vm_struct_size_slots
                 .get(&format!("union:{}", tag))
                 .copied(),
