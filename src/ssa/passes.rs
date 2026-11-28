@@ -1764,7 +1764,7 @@ fn value_range_propagation_with_ranges(
                     *slot = vrp_hull(*slot, r);
                 }
             }
-            let out = vrp_transfer(&cur, &bb.insts, &tracked, return_ranges);
+            let out = vrp_transfer(&cur, &bb.insts, &tracked, &defs, return_ranges);
             out_map.insert(bb_name.clone(), out.clone());
             match &bb.term {
                 Terminator::Branch { cond, t, f } => {
@@ -1823,6 +1823,7 @@ fn vrp_transfer(
     in_: &VrpMap,
     insts: &[Inst],
     tracked: &HashSet<String>,
+    defs: &HashMap<String, InstKind>,
     return_ranges: Option<&HashMap<String, SsaReturnRange>>,
 ) -> VrpMap {
     let mut m = in_.clone();
@@ -1832,7 +1833,7 @@ fn vrp_transfer(
             if !tracked.contains(&d.name()) {
                 continue;
             }
-            if let Some(r) = vrp_eval_inst_range(&inst.kind, &m, &d.ty, return_ranges) {
+            if let Some(r) = vrp_eval_inst_range(&inst.kind, &m, &d.ty, defs, return_ranges) {
                 m.insert(d.name(), r);
             }
         }
@@ -1844,10 +1845,18 @@ fn vrp_eval_inst_range(
     kind: &InstKind,
     m: &VrpMap,
     dest_ty: &Type,
+    defs: &HashMap<String, InstKind>,
     return_ranges: Option<&HashMap<String, SsaReturnRange>>,
 ) -> Option<VrpRange> {
     match kind {
-        InstKind::Bin { op, l, r } => vrp_bin_range(*op, l, r, m, dest_ty),
+        InstKind::Bin { op, l, r } => {
+            if matches!(op, BinOp::EqEq | BinOp::Ne) {
+                if let Some(range) = vrp_conversion_eq_range(*op, l, r, m, defs) {
+                    return Some(range);
+                }
+            }
+            vrp_bin_range(*op, l, r, m, dest_ty)
+        },
         InstKind::Un { op, e } => vrp_un_range(*op, e, m, dest_ty),
         InstKind::Call {
             callee: Operand::SymAddr(name, _),
@@ -1893,6 +1902,71 @@ fn vrp_eval_inst_range(
         },
         _ => None,
     }
+}
+
+fn vrp_conversion_source<'a>(
+    value: &'a Operand,
+    defs: &'a HashMap<String, InstKind>,
+) -> Option<&'a Operand> {
+    let Operand::Var(v) = value else {
+        return None;
+    };
+    match defs.get(&v.name())? {
+        InstKind::Cast { ty, e } if ty == &v.ty => Some(e),
+        InstKind::Bin {
+            op: BinOp::Add,
+            l,
+            r,
+        } => match (l, r) {
+            (_, Operand::Int(0)) => Some(l),
+            (Operand::Int(0), _) => Some(r),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn vrp_conversion_eq_range(
+    op: BinOp,
+    l: &Operand,
+    r: &Operand,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+) -> Option<VrpRange> {
+    for (converted, other) in [(l, r), (r, l)] {
+        let Operand::Int(constant) = other else {
+            continue;
+        };
+        let Operand::Var(dst) = converted else {
+            continue;
+        };
+        if matches!(dst.ty, Type::Bool) {
+            continue;
+        }
+        let Some(src) = vrp_conversion_source(converted, defs) else {
+            continue;
+        };
+        let Operand::Var(src_var) = src else {
+            continue;
+        };
+        if matches!(src_var.ty, Type::Bool) {
+            continue;
+        }
+        let bits = type_bits(&dst.ty)?;
+        if bits == 0 || bits > 64 {
+            continue;
+        }
+        let source_range = vrp_operand_range(src, m)?;
+        let modulus = 1i128 << bits;
+        let target = mask_to_type(*constant, &dst.ty);
+        let residue = target.rem_euclid(modulus);
+        let first = source_range.lo + (residue - source_range.lo).rem_euclid(modulus);
+        if first <= source_range.hi {
+            return None;
+        }
+        return Some(VrpRange::point(if op == BinOp::Ne { 1 } else { 0 }));
+    }
+    None
 }
 
 /// 取 Bin 两个操作数的区间，带类型一致性守卫（混合符号 ⇒ 放弃；Int 字面量按对侧类型解释）。
@@ -2367,7 +2441,13 @@ fn vrp_provable_branch_value(
             let name = v.name();
             let r = out.get(&name).copied().or_else(|| {
                 defs.get(&name).and_then(|k| {
-                    vrp_eval_inst_range(k, out, ty_map.get(&name).unwrap_or(&v.ty), return_ranges)
+                    vrp_eval_inst_range(
+                        k,
+                        out,
+                        ty_map.get(&name).unwrap_or(&v.ty),
+                        defs,
+                        return_ranges,
+                    )
                 })
             })?;
             if r.lo == 0 && r.hi == 0 {
@@ -5007,8 +5087,69 @@ void test(int d) { if (a(d) > 200) link_error(); }
             args: vec![],
             ret_ty: Type::Int,
         };
-        assert!(vrp_eval_inst_range(&call, &VrpMap::new(), &Type::Long, Some(&ranges)).is_none());
-        assert!(vrp_eval_inst_range(&call, &VrpMap::new(), &Type::Int, Some(&ranges)).is_some());
+        let no_defs = HashMap::new();
+        assert!(vrp_eval_inst_range(&call, &VrpMap::new(), &Type::Long, &no_defs, Some(&ranges))
+            .is_none());
+        assert!(vrp_eval_inst_range(&call, &VrpMap::new(), &Type::Int, &no_defs, Some(&ranges))
+            .is_some());
+    }
+
+    #[test]
+    fn vrp_folds_equalities_across_signed_to_unsigned_conversion() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+void link_error(void);
+void impossible(int i)
+{
+  if (i >= -5 && i <= 8)
+    {
+      unsigned int j = i;
+      if (j == -6)
+        link_error ();
+      if (j == 9)
+        link_error ();
+    }
+}
+void reachable(int i)
+{
+  if (i >= -5 && i <= 8)
+    {
+      unsigned int j = i;
+      if (j == -1)
+        link_error ();
+    }
+}
+"#,
+            "conversion-range.c",
+        );
+        for (name, expected) in [("impossible", true), ("reachable", false)] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func).unwrap();
+            assert_eq!(value_range_propagation(&mut ssa), expected);
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, if expected { 0 } else { 1 });
+        }
     }
 
     #[test]
