@@ -161,9 +161,10 @@ impl Codegen {
     /// 所以直接报错而不是静默弄坏帧。
     ///
     /// 注意与 `emit/func_setup.rs::reserved_reg_reason` 的分工：那边拒的是「把保留号当
-    /// 变量的家」（全程不可恢复），这边只拒「守不了的号」—— `%r13`/`%rbp` 作为家不行，
-    /// 但作为一次性的 clobber 是**守得住**的（push/pop 原样还回来），所以这里不能报错；
-    /// 而跳得出的 `asm goto` 守不住它们，那边已由 E0317（守护名单非空即点名）接住。
+    /// 变量的家」（`%r13` 全程不可恢复，`%rbp` 只允许未使用帧指针的文件作用域绑定），
+    /// 这边只拒「守不了的号」—— 它们作为一次性的 clobber 是**守得住**的（push/pop
+    /// 原样还回来），所以这里不能报错；而跳得出的 `asm goto` 守不住它们，那边已由
+    /// E0317（守护名单非空即点名）接住。
     fn asm_reject_reserved_clobber(&mut self, clobbers: &[String]) {
         use crate::diagnostics::{Diagnostic, Severity, Span};
         let (clobber_gp, _, _) = Self::parse_clobber_registers(clobbers);
