@@ -2662,59 +2662,66 @@ fn drop_unused_static_inline_defs(module: &mut Module) {
             _ => None,
         })
         .collect();
-    let mut referenced: HashSet<String> = collect_asm_names(prog);
-    let collect = |e: &Expr, out: &mut HashSet<String>| {
-        if let Expr::Ident { name, .. } = e {
-            out.insert(name.name.clone());
+    loop {
+        let mut referenced: HashSet<String> = collect_asm_names(prog);
+        let collect = |e: &Expr, out: &mut HashSet<String>| {
+            if let Expr::Ident { name, .. } = e {
+                out.insert(name.name.clone());
+            }
+        };
+        for d in &prog.decls {
+            match d {
+                Decl::Func(f) => {
+                    // alias/ifunc/copy 的目标是按**名字**引用的，asm 文本取词器看不见。
+                    if let Some(t) = &f.alias_name {
+                        referenced.insert(t.clone());
+                    }
+                    if let Some(t) = &f.ifunc_resolver {
+                        referenced.insert(t.clone());
+                    }
+                    if let Some(b) = &f.body {
+                        walk_block_ref(b, &mut |e| collect(e, &mut referenced));
+                        // `__cleanup__(fn)` 的回调名只挂在局部变量声明上，表达式遍历看不见；
+                        // 漏掉它就会把「只被 cleanup 用到」的 static inline 定义删掉，而
+                        // codegen 照样发 `call fn` ⇒ 链接期 undefined reference。
+                        collect_cleanup_fn_names(b, &mut referenced);
+                    }
+                },
+                Decl::Var(v) => {
+                    if let Some(init) = &v.init {
+                        walk_expr_ref(init, &mut |e| collect(e, &mut referenced));
+                    }
+                },
+                Decl::GlobalAsm {
+                    outputs, inputs, ..
+                } => {
+                    for e in outputs.iter().chain(inputs.iter()) {
+                        walk_expr_ref(e, &mut |e| collect(e, &mut referenced));
+                    }
+                },
+                _ => {},
+            }
         }
-    };
-    for d in &prog.decls {
-        match d {
+        let before = prog.decls.len();
+        prog.decls.retain(|d| match d {
             Decl::Func(f) => {
-                // alias/ifunc/copy 的目标是按**名字**引用的，asm 文本取词器看不见。
-                if let Some(t) = &f.alias_name {
-                    referenced.insert(t.clone());
+                if !is_droppable_inline_def(f, &extern_decl_names) || f.body.is_none() {
+                    return true;
                 }
-                if let Some(t) = &f.ifunc_resolver {
-                    referenced.insert(t.clone());
+                // 硬根（used/retain/ctor/dtor/非 inline 的 section/alias/ifunc/…）
+                // 与 weak 一律保留：链接期还有别人可能引用它们。
+                if f.is_weak || crate::ssa::passes::is_dce_root_hard(f) {
+                    return true;
                 }
-                if let Some(b) = &f.body {
-                    walk_block_ref(b, &mut |e| collect(e, &mut referenced));
-                    // `__cleanup__(fn)` 的回调名只挂在局部变量声明上，表达式遍历看不见；
-                    // 漏掉它就会把「只被 cleanup 用到」的 static inline 定义删掉，而
-                    // codegen 照样发 `call fn` ⇒ 链接期 undefined reference。
-                    collect_cleanup_fn_names(b, &mut referenced);
-                }
+                referenced.contains(&f.name.name)
             },
-            Decl::Var(v) => {
-                if let Some(init) = &v.init {
-                    walk_expr_ref(init, &mut |e| collect(e, &mut referenced));
-                }
-            },
-            Decl::GlobalAsm {
-                outputs, inputs, ..
-            } => {
-                for e in outputs.iter().chain(inputs.iter()) {
-                    walk_expr_ref(e, &mut |e| collect(e, &mut referenced));
-                }
-            },
-            _ => {},
+            _ => true,
+        });
+        // 死 inline 链要等到引用它的定义也删掉后才能继续删（包长度转发即是一例）。
+        if prog.decls.len() == before {
+            break;
         }
     }
-    prog.decls.retain(|d| match d {
-        Decl::Func(f) => {
-            if !is_droppable_inline_def(f, &extern_decl_names) || f.body.is_none() {
-                return true;
-            }
-            // 硬根（used/retain/ctor/dtor/非 inline 的 section/alias/ifunc/…）
-            // 与 weak 一律保留：链接期还有别人可能引用它们。
-            if f.is_weak || crate::ssa::passes::is_dce_root_hard(f) {
-                return true;
-            }
-            referenced.contains(&f.name.name)
-        },
-        _ => true,
-    });
 }
 
 fn collect_global_func_roots(expr: &Expr, out: &mut Vec<String>) {
@@ -21529,6 +21536,22 @@ fn subst_params_mut(
     pack_args: &[Expr],
     ctx: &mut SubstCtx,
 ) {
+    if is_va_arg_pack_len_call(e)
+        && !pack_args
+            .iter()
+            .any(|a| matches!(a, Expr::VaArgPack { .. }))
+    {
+        let span = match e {
+            Expr::Call { span, .. } => span.clone(),
+            _ => unreachable!(),
+        };
+        *e = Expr::Int {
+            v: pack_args.len() as i128,
+            span,
+            ty: Type::Int,
+        };
+        return;
+    }
     if let Expr::Ident { name, .. } = e {
         let nm = name.name.clone();
         if !ctx.shadows.iter().any(|s| s.contains(&nm)) {
@@ -21631,8 +21654,8 @@ fn subst_params_mut(
         Expr::Call { callee, args, .. } => {
             subst_params_mut(callee, params, pack_args, ctx);
             // `f(a, __builtin_va_arg_pack())` → `f(a, pack0, pack1, ...)`:
-            // pack 占一个实参位, 展开成调用方多余实参的**整串**。
-            if !pack_args.is_empty() && args.iter().any(|a| matches!(a, Expr::VaArgPack { .. })) {
+            // pack 占一个实参位, 展开成调用方多余实参的**整串**。空包删掉这一项。
+            if args.iter().any(|a| matches!(a, Expr::VaArgPack { .. })) {
                 let mut out: Vec<Expr> = Vec::with_capacity(args.len() + pack_args.len());
                 for mut a in std::mem::take(args) {
                     match a {
@@ -22034,7 +22057,7 @@ fn substitute_call(f: &FuncDecl, ret: &Expr, args: &[Expr], name: &str) -> Optio
     Some(cast_to_declared_ty(e, &f.ret_ty, f.span.clone()))
 }
 
-/// 变参 + `__builtin_va_arg_pack ()` 的强制内联 (va-arg-pack-1)。
+/// 变参 + `__builtin_va_arg_pack ()` / `__builtin_va_arg_pack_len ()` 的强制内联。
 ///
 /// 放行条件 (全部满足才展开, 否则返回 None 保留普通调用):
 ///   1. 被调方是变参函数且带 `always_inline` (或调用方 flatten);
@@ -22042,15 +22065,16 @@ fn substitute_call(f: &FuncDecl, ret: &Expr, args: &[Expr], name: &str) -> Optio
 ///   3. 函数体形状是 `[Return(v)]` 或
 ///      `[If{c, then: Return(a), else: None}, Return(b)]`
 ///      (后者等价 `return c ? a : b;`, GCC 的 va_arg_pack 转发函数正是它);
-///   4. 返回值表达式里确实出现 `Expr::VaArgPack` —— 否则多余实参会被
+///   4. 返回值表达式里确实出现 `Expr::VaArgPack` 或包长度调用 —— 否则多余实参会被
 ///      静默丢弃, 必须拒绝。
 ///
 /// 展开: 形参 ← 前 n 个实参; `VaArgPack` ← 剩余实参列表 (原地 splicing 进
-/// 所在 Call 的实参表, 与 GCC「pack 展开为调用方实参」同源)。
+/// 所在 Call 的实参表), `va_arg_pack_len` ← 剩余实参个数。
 fn try_inline_variadic_pack(f: &FuncDecl, args: &[Expr], name: &str) -> Option<Expr> {
     let body = f.body.as_ref()?;
     let ret = inline_body_return_expr(body)?;
-    if !expr_contains_va_arg_pack(&ret) {
+    let has_pack = expr_contains_va_arg_pack(&ret);
+    if !has_pack && !expr_contains_va_arg_pack_len(&ret) {
         trace_inline_decision(name, "REJECT", "variadic body without va_arg_pack");
         return None;
     }
@@ -22075,18 +22099,45 @@ fn try_inline_variadic_pack(f: &FuncDecl, args: &[Expr], name: &str) -> Option<E
         }
     }
     let pack_args = &args[f.params.len()..];
-    if pack_args.is_empty() {
-        // 没有多余实参可转发：`substitute_params` 只在 `pack_args` 非空时
-        // 拼掉 `Expr::VaArgPack`，留下它在调用方是无处求值的。
-        trace_inline_decision(name, "REJECT", "va_arg_pack forward without extra arguments");
-        return None;
+    if is_va_arg_pack_len_call(&ret) {
+        if pack_args
+            .iter()
+            .any(|a| matches!(a, Expr::VaArgPack { .. }))
+        {
+            // 内层转发尚未展开：占位包的实际长度要等外层调用点才知道。
+            trace_inline_decision(name, "REJECT", "va_arg_pack_len with unresolved pack");
+            return None;
+        }
+        let mut e = Expr::Int {
+            v: pack_args.len() as i128,
+            span: f.span.clone(),
+            ty: Type::Int,
+        };
+        // 包长度虽是编译期常量，调用点的实参仍必须求值。嵌套转发时先保留常量，
+        // 等外层 pack 展开成实际实参后再由那一轮补齐求值。
+        if !args.iter().any(|a| matches!(a, Expr::VaArgPack { .. })) {
+            for a in args.iter().rev() {
+                e = Expr::Comma {
+                    l: Box::new(a.clone()),
+                    r: Box::new(e),
+                    span: f.span.clone(),
+                    ty: Type::Int,
+                };
+            }
+        }
+        trace_inline_decision(name, "INLINE", "always_inline variadic + va_arg_pack_len");
+        return Some(cast_to_declared_ty(e, &f.ret_ty, f.span.clone()));
     }
-    trace_inline_decision(name, "INLINE", "always_inline variadic + va_arg_pack");
     let (e, needs_slot) = substitute_params(ret, &bindings, pack_args);
     if needs_slot {
         trace_inline_decision(name, "REJECT", "形参被取址 (&p)，表达式内联给不了独立槽位");
         return None;
     }
+    if expr_contains_va_arg_pack(&e) {
+        trace_inline_decision(name, "REJECT", "va_arg_pack outside forwarded call");
+        return None;
+    }
+    trace_inline_decision(name, "INLINE", "always_inline variadic + va_arg_pack");
     Some(cast_to_declared_ty(e, &f.ret_ty, f.span.clone()))
 }
 
@@ -22123,6 +22174,27 @@ fn inline_body_return_expr(body: &Block) -> Option<Expr> {
         });
     }
     None
+}
+
+/// 表达式里是否出现 `__builtin_va_arg_pack_len ()` (递归扫描, 含 Call 实参表)。
+fn expr_contains_va_arg_pack_len(e: &Expr) -> bool {
+    let mut found = false;
+    walk_expr_ref(e, &mut |x| {
+        found |= is_va_arg_pack_len_call(x);
+    });
+    found
+}
+
+fn is_va_arg_pack_len_call(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Call {
+            callee,
+            args,
+            ..
+        } if matches!(callee.as_ref(), Expr::Ident { name, .. } if name.name == "__builtin_va_arg_pack_len")
+            && args.is_empty()
+    )
 }
 
 /// 表达式里是否出现 `__builtin_va_arg_pack ()` (递归扫描, 含 Call 实参表)。
