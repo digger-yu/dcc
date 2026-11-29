@@ -1532,6 +1532,17 @@ fn opt_static_aggregate_loop_o2_run_returns_zero() {
     let _ = fs::remove_file(exe);
 }
 
+#[test]
+#[cfg(unix)]
+fn opt_pointer_origin_return_load_o2_run_returns_zero() {
+    let source = include_str!("../fixtures/opt/pointer_origin_return_load.c");
+    let (output, exe) = run_compile_o("opt-pointer-origin-return-load", source, "-O2");
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "pointer origin return-load propagation failed: {rc}");
+    let _ = fs::remove_file(exe);
+}
+
 /// 向量循环向量化（-O3）
 #[test]
 #[cfg(unix)]

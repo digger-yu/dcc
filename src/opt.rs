@@ -456,6 +456,18 @@ pub fn optimize_with_full_target(
             dump_after_pass("forward_memory_values", module);
             ch
         };
+        let pointer_origins = if opt_skipped("fold_pointer_origin_comparisons") {
+            false
+        } else {
+            let ch = crate::facts::run_pass(
+                "fold_pointer_origin_comparisons",
+                module,
+                &mut facts,
+                fold_pointer_origin_comparisons,
+            );
+            dump_after_pass("fold_pointer_origin_comparisons", module);
+            ch
+        };
         if !opt_skipped("fold_constant_branches") {
             let folded = crate::facts::run_pass(
                 "fold_constant_branches",
@@ -463,7 +475,7 @@ pub fn optimize_with_full_target(
                 &mut facts,
                 fold_constant_branches,
             );
-            unreach_dirty |= again || narrowed || copied || forwarded || folded;
+            unreach_dirty |= again || narrowed || copied || forwarded || pointer_origins || folded;
             // 本轮的折法（常量代回后的 `if (1) return …;`、空 switch 臂）**留下的常常是
             // 一条 `return`/`goto`**，它后面的语句本轮就该截掉。上面的
             // `eliminate_unreachable` 只跑过一次，位置在 cprop 之前，越不过这一批：
@@ -488,7 +500,7 @@ pub fn optimize_with_full_target(
         } else {
             break;
         }
-        if !again && !narrowed && !copied && !forwarded {
+        if !again && !narrowed && !copied && !forwarded && !pointer_origins {
             break;
         }
     }
@@ -9868,6 +9880,557 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
         any |= fwd_items(&mut body.items, &mut facts, &ctx);
     }
     any
+}
+
+#[derive(Clone, Copy)]
+struct ReturnedPointerLoad {
+    param: usize,
+    n_params: usize,
+}
+
+type PointerOrigins = HashMap<String, String>;
+
+fn pointer_origin_addr_space(ty: &Type) -> Option<AddrSpace> {
+    match ty {
+        Type::Ptr(q) | Type::Array(q, _) => Some(q.addr_space),
+        _ => None,
+    }
+}
+
+/// Tracks automatic-object addresses through pointer locals and exact `return *param` calls.
+/// Calls stay in the AST; only comparisons whose operands are proven side-effect-free are folded.
+fn fold_pointer_origin_comparisons(module: &mut Module) -> bool {
+    let mut returned: HashMap<String, Option<ReturnedPointerLoad>> = HashMap::new();
+    let mut global_names = HashSet::new();
+    for decl in &module.source().decls {
+        match decl {
+            Decl::Var(v) => {
+                global_names.insert(v.name.name.clone());
+            },
+            Decl::Func(f) => {
+                let summary = f
+                    .body
+                    .as_ref()
+                    .and_then(|body| returned_pointer_load(f, body));
+                let name = f.name.name.clone();
+                if returned.insert(name.clone(), summary).is_some() {
+                    returned.insert(name, None);
+                }
+            },
+            _ => {},
+        }
+    }
+    let prog = module.source_mut();
+    let mut changed = false;
+    for decl in &mut prog.decls {
+        let Decl::Func(f) = decl else { continue };
+        let Some(body_ref) = f.body.as_ref() else {
+            continue;
+        };
+        if crate::ast_dispatch::collect(body_ref).any_nested_func
+            || block_mentions_goto_or_label(&body_ref.items)
+        {
+            continue;
+        }
+        let Some(automatic) =
+            pointer_origin_automatic_objects(f, body_ref, &global_names, &returned)
+        else {
+            continue;
+        };
+        if automatic.is_empty() {
+            continue;
+        }
+        let Some(body) = &mut f.body else { continue };
+        let mut origins = PointerOrigins::new();
+        changed |= pointer_origin_items(&mut body.items, &returned, &automatic, &mut origins);
+    }
+    changed
+}
+
+fn returned_pointer_load(f: &FuncDecl, body: &Block) -> Option<ReturnedPointerLoad> {
+    if !matches!(f.ret_ty, Type::Ptr(_))
+        || crate::ast::type_has_volatile(&f.ret_ty)
+        || f.is_extern
+        || f.is_weak
+        || f.is_nested
+        || f.is_variadic
+        || f.is_old_style
+        || f.is_naked
+        || f.returns_twice
+        || f.ifunc_resolver.is_some()
+        || f.alias_name.is_some()
+        || f.asm_label.is_some()
+        || !f.target_clones.is_empty()
+        || (f.is_inline && !f.is_static)
+        || body.items.len() != 1
+    {
+        return None;
+    }
+    let BlockItem::Stmt(Stmt::Return { val: Some(e), .. }) = &body.items[0] else {
+        return None;
+    };
+    let mut returned = e;
+    while let Expr::Cast { ty, e: inner, .. } = returned {
+        if !matches!(ty, Type::Ptr(_))
+            || pointer_origin_addr_space(ty) != pointer_origin_addr_space(&inner.ty())
+        {
+            return None;
+        }
+        returned = inner;
+    }
+    let Expr::Deref { e: inner, .. } = returned else {
+        return None;
+    };
+    if pointer_origin_addr_space(&f.ret_ty) != pointer_origin_addr_space(&returned.ty()) {
+        return None;
+    }
+    let mut inner = inner.as_ref();
+    while let Expr::Cast { ty, e: cast, .. } = inner {
+        if !matches!(ty, Type::Ptr(_))
+            || pointer_origin_addr_space(ty) != pointer_origin_addr_space(&cast.ty())
+        {
+            return None;
+        }
+        inner = cast;
+    }
+    let Expr::Ident { name, .. } = inner else {
+        return None;
+    };
+    let param = f.params.iter().position(|p| {
+        p.name
+            .as_ref()
+            .is_some_and(|candidate| candidate.name == name.name)
+    })?;
+    if crate::ast::type_has_volatile(&f.params[param].ty)
+        || pointer_origin_addr_space(&inner.ty()) != pointer_origin_addr_space(&f.params[param].ty)
+    {
+        return None;
+    }
+    Some(ReturnedPointerLoad {
+        param,
+        n_params: f.params.len(),
+    })
+}
+
+fn pointer_origin_automatic_objects(
+    f: &FuncDecl,
+    body: &Block,
+    global_names: &HashSet<String>,
+    returned: &HashMap<String, Option<ReturnedPointerLoad>>,
+) -> Option<HashSet<String>> {
+    let mut param_names = HashSet::new();
+    let mut automatic = HashSet::new();
+    for p in &f.params {
+        let Some(name) = &p.name else { continue };
+        param_names.insert(name.name.clone());
+        if p.vla_dim.is_none()
+            && p.ty.size() != 0
+            && !p.quals.is_volatile()
+            && !crate::ast::type_has_volatile(&p.ty)
+            && !p.ty.has_vla()
+        {
+            automatic.insert(name.name.clone());
+        }
+    }
+    let mut counts = HashMap::new();
+    count_var_decls(&body.items, &mut counts);
+    if counts.values().any(|count| *count > 1)
+        || counts.keys().any(|name| {
+            param_names.contains(name) || global_names.contains(name) || returned.contains_key(name)
+        })
+        || param_names.iter().any(|name| returned.contains_key(name))
+    {
+        return None;
+    }
+    collect_pointer_origin_automatic_objects(&body.items, &mut automatic);
+    Some(automatic)
+}
+
+fn collect_pointer_origin_automatic_objects(items: &[BlockItem], automatic: &mut HashSet<String>) {
+    for item in items {
+        match item {
+            BlockItem::Decl(Decl::Var(v)) => {
+                if !v.is_static
+                    && !v.is_extern
+                    && !v.is_thread_local
+                    && v.ty.size() != 0
+                    && !v.ty.has_vla()
+                    && !v.quals.is_volatile()
+                    && !crate::ast::type_has_volatile(&v.ty)
+                    && v.cleanup_fn.is_none()
+                    && v.register_name.is_none()
+                    && v.asm_label.is_none()
+                    && v.alias_name.is_none()
+                    && v.copy_fn.is_none()
+                    && v.section.is_none()
+                    && !v.addr_space.is_segment()
+                {
+                    automatic.insert(v.name.name.clone());
+                }
+            },
+            BlockItem::Decl(Decl::Func(f)) => {
+                if let Some(body) = &f.body {
+                    collect_pointer_origin_automatic_objects(&body.items, automatic);
+                }
+            },
+            BlockItem::Stmt(stmt) => collect_pointer_origin_automatic_stmt(stmt, automatic),
+            _ => {},
+        }
+    }
+}
+
+fn collect_pointer_origin_automatic_stmt(stmt: &Stmt, automatic: &mut HashSet<String>) {
+    match stmt {
+        Stmt::Block { b, .. } => collect_pointer_origin_automatic_objects(&b.items, automatic),
+        Stmt::Expr { e, .. } | Stmt::Return { val: Some(e), .. } => {
+            collect_pointer_origin_automatic_expr(e, automatic)
+        },
+        Stmt::If {
+            cond, then_, else_, ..
+        } => {
+            collect_pointer_origin_automatic_expr(cond, automatic);
+            collect_pointer_origin_automatic_stmt(then_, automatic);
+            if let Some(else_) = else_ {
+                collect_pointer_origin_automatic_stmt(else_, automatic);
+            }
+        },
+        Stmt::While { cond, body, .. } | Stmt::Do { body, cond, .. } => {
+            collect_pointer_origin_automatic_expr(cond, automatic);
+            collect_pointer_origin_automatic_stmt(body, automatic);
+        },
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            if let Some(init) = init {
+                collect_pointer_origin_automatic_stmt(init, automatic);
+            }
+            if let Some(cond) = cond {
+                collect_pointer_origin_automatic_expr(cond, automatic);
+            }
+            if let Some(step) = step {
+                collect_pointer_origin_automatic_expr(step, automatic);
+            }
+            collect_pointer_origin_automatic_stmt(body, automatic);
+        },
+        Stmt::Switch {
+            expr,
+            prelude,
+            cases,
+            ..
+        } => {
+            collect_pointer_origin_automatic_expr(expr, automatic);
+            collect_pointer_origin_automatic_objects(prelude, automatic);
+            for case in cases {
+                collect_pointer_origin_automatic_objects(&case.body.items, automatic);
+            }
+        },
+        Stmt::Label { stmt, .. } => collect_pointer_origin_automatic_stmt(stmt, automatic),
+        _ => {},
+    }
+}
+
+fn collect_pointer_origin_automatic_expr(e: &Expr, automatic: &mut HashSet<String>) {
+    if let Expr::StmtExpr { block, .. } = e {
+        collect_pointer_origin_automatic_objects(&block.items, automatic);
+    }
+}
+
+fn pointer_origin_items(
+    items: &mut [BlockItem],
+    returned: &HashMap<String, Option<ReturnedPointerLoad>>,
+    automatic: &HashSet<String>,
+    origins: &mut PointerOrigins,
+) -> bool {
+    let mut changed = false;
+    for item in items {
+        match item {
+            BlockItem::Decl(Decl::Var(v)) => {
+                if let Some(init) = &mut v.init {
+                    if crate::semantics::dropping_value_is_safe(init) {
+                        changed |= fold_pointer_origin_expr(init, origins, automatic);
+                    }
+                }
+                let track = matches!(v.ty, Type::Ptr(_))
+                    && pointer_origin_addr_space(&v.ty) == Some(AddrSpace::None)
+                    && automatic.contains(&v.name.name)
+                    && !crate::ast::type_has_volatile(&v.ty);
+                let origin = track
+                    .then(|| {
+                        v.init.as_ref().and_then(|init| {
+                            pointer_origin_value(init, origins, returned, automatic)
+                        })
+                    })
+                    .flatten();
+                if v.init.as_ref().is_some_and(expr_side_effects) && origin.is_none() {
+                    origins.clear();
+                }
+                if let Some(origin) = origin {
+                    origins.insert(v.name.name.clone(), origin);
+                } else {
+                    origins.remove(&v.name.name);
+                }
+            },
+            BlockItem::Stmt(stmt) => {
+                changed |= pointer_origin_stmt(stmt, returned, automatic, origins)
+            },
+            _ => {},
+        }
+    }
+    changed
+}
+
+fn pointer_origin_stmt(
+    stmt: &mut Stmt,
+    returned: &HashMap<String, Option<ReturnedPointerLoad>>,
+    automatic: &HashSet<String>,
+    origins: &mut PointerOrigins,
+) -> bool {
+    match stmt {
+        Stmt::Expr { e, .. } => {
+            let Expr::Assign { l, r, .. } = e else {
+                if crate::semantics::dropping_value_is_safe(e) {
+                    return fold_pointer_origin_expr(e, origins, automatic);
+                }
+                origins.clear();
+                return false;
+            };
+            let Expr::Ident { name, ty, .. } = l.as_ref() else {
+                origins.clear();
+                return false;
+            };
+            if crate::semantics::dropping_value_is_safe(r) {
+                let changed = fold_pointer_origin_expr(r, origins, automatic);
+                let track = matches!(ty, Type::Ptr(_))
+                    && pointer_origin_addr_space(ty) == Some(AddrSpace::None)
+                    && automatic.contains(&name.name)
+                    && !crate::ast::type_has_volatile(ty);
+                let origin = track
+                    .then(|| pointer_origin_value(r, origins, returned, automatic))
+                    .flatten();
+                if let Some(origin) = origin {
+                    origins.insert(name.name.clone(), origin);
+                } else {
+                    origins.remove(&name.name);
+                }
+                return changed;
+            }
+            let track = matches!(ty, Type::Ptr(_))
+                && pointer_origin_addr_space(ty) == Some(AddrSpace::None)
+                && automatic.contains(&name.name)
+                && !crate::ast::type_has_volatile(ty);
+            let origin = track
+                .then(|| pointer_origin_value(r, origins, returned, automatic))
+                .flatten();
+            if origin.is_none() {
+                origins.clear();
+            }
+            if let Some(origin) = origin {
+                origins.insert(name.name.clone(), origin);
+            } else {
+                origins.remove(&name.name);
+            }
+            false
+        },
+        Stmt::Return { val, .. } => {
+            if let Some(e) = val {
+                if crate::semantics::dropping_value_is_safe(e) {
+                    return fold_pointer_origin_expr(e, origins, automatic);
+                }
+            }
+            origins.clear();
+            false
+        },
+        Stmt::If {
+            cond, then_, else_, ..
+        } => {
+            let mut changed = false;
+            if crate::semantics::dropping_value_is_safe(cond) {
+                changed |= fold_pointer_origin_expr(cond, origins, automatic);
+            }
+            origins.clear();
+            changed |= pointer_origin_stmt(then_, returned, automatic, &mut PointerOrigins::new());
+            if let Some(else_) = else_ {
+                changed |=
+                    pointer_origin_stmt(else_, returned, automatic, &mut PointerOrigins::new());
+            }
+            changed
+        },
+        Stmt::While { cond, body, .. } | Stmt::Do { body, cond, .. } => {
+            origins.clear();
+            let mut changed = false;
+            if crate::semantics::dropping_value_is_safe(cond) {
+                changed |= fold_pointer_origin_expr(cond, origins, automatic);
+            }
+            changed | pointer_origin_stmt(body, returned, automatic, &mut PointerOrigins::new())
+        },
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            let mut changed = false;
+            if let Some(init) = init {
+                changed |= pointer_origin_stmt(init, returned, automatic, origins);
+            }
+            origins.clear();
+            if let Some(cond) = cond {
+                if crate::semantics::dropping_value_is_safe(cond) {
+                    changed |= fold_pointer_origin_expr(cond, origins, automatic);
+                }
+            }
+            if let Some(step) = step {
+                if crate::semantics::dropping_value_is_safe(step) {
+                    changed |= fold_pointer_origin_expr(step, origins, automatic);
+                }
+            }
+            changed | pointer_origin_stmt(body, returned, automatic, &mut PointerOrigins::new())
+        },
+        Stmt::Switch {
+            expr,
+            prelude,
+            cases,
+            ..
+        } => {
+            let mut changed = false;
+            if crate::semantics::dropping_value_is_safe(expr) {
+                changed |= fold_pointer_origin_expr(expr, origins, automatic);
+            }
+            origins.clear();
+            let mut prelude_origins = PointerOrigins::new();
+            changed |= pointer_origin_items(prelude, returned, automatic, &mut prelude_origins);
+            for case in cases {
+                changed |= pointer_origin_items(
+                    &mut case.body.items,
+                    returned,
+                    automatic,
+                    &mut prelude_origins.clone(),
+                );
+            }
+            changed
+        },
+        Stmt::Block { b, .. } => {
+            let changed = pointer_origin_items(&mut b.items, returned, automatic, origins);
+            origins.clear();
+            changed
+        },
+        Stmt::Label { stmt, .. } => {
+            pointer_origin_stmt(stmt, returned, automatic, &mut PointerOrigins::new())
+        },
+        _ => {
+            origins.clear();
+            false
+        },
+    }
+}
+
+fn pointer_origin_value(
+    e: &Expr,
+    origins: &PointerOrigins,
+    returned: &HashMap<String, Option<ReturnedPointerLoad>>,
+    automatic: &HashSet<String>,
+) -> Option<String> {
+    match e {
+        Expr::Ident { name, .. } => origins.get(&name.name).cloned(),
+        Expr::AddrOf { e: inner, .. } => match inner.as_ref() {
+            Expr::Ident { name, .. } if automatic.contains(&name.name) => Some(name.name.clone()),
+            Expr::Deref { e: pointer, .. } => {
+                pointer_origin_value(pointer, origins, returned, automatic)
+            },
+            _ => None,
+        },
+        Expr::Cast { ty, e: inner, .. }
+            if matches!(ty, Type::Ptr(_))
+                && matches!(inner.ty(), Type::Ptr(_) | Type::Array(..))
+                && pointer_origin_addr_space(ty) == pointer_origin_addr_space(&inner.ty()) =>
+        {
+            pointer_origin_value(inner, origins, returned, automatic)
+        },
+        Expr::Deref { e: inner, .. } => {
+            let slot = pointer_origin_value(inner, origins, returned, automatic)?;
+            origins.get(&slot).cloned()
+        },
+        Expr::Comma { l, r, .. } if crate::semantics::dropping_value_is_safe(l) => {
+            pointer_origin_value(r, origins, returned, automatic)
+        },
+        Expr::Call { callee, args, .. } => {
+            let Expr::Ident { name, .. } = callee.as_ref() else {
+                return None;
+            };
+            let summary = returned.get(&name.name)?.as_ref()?;
+            if args.len() != summary.n_params
+                || !args.iter().all(crate::semantics::dropping_value_is_safe)
+            {
+                return None;
+            }
+            let slot = pointer_origin_value(&args[summary.param], origins, returned, automatic)?;
+            origins.get(&slot).cloned()
+        },
+        _ => None,
+    }
+}
+
+fn fold_pointer_origin_expr(
+    e: &mut Expr,
+    origins: &PointerOrigins,
+    automatic: &HashSet<String>,
+) -> bool {
+    if let Expr::Binop { op, l, r, ty, span } = e {
+        if matches!(op, BinOp::EqEq | BinOp::Ne)
+            && crate::semantics::dropping_value_is_safe(l)
+            && crate::semantics::dropping_value_is_safe(r)
+        {
+            let left = pointer_origin_value(l, origins, &HashMap::new(), automatic);
+            let right = pointer_origin_value(r, origins, &HashMap::new(), automatic);
+            if let (Some(left), Some(right)) = (left, right) {
+                let equal = left == right;
+                let value = match op {
+                    BinOp::EqEq => equal,
+                    BinOp::Ne => !equal,
+                    _ => unreachable!(),
+                };
+                let ty = ty.clone();
+                let span = span.clone();
+                *e = Expr::Int {
+                    v: i128::from(value),
+                    span,
+                    ty,
+                };
+                return true;
+            }
+        }
+    }
+    match e {
+        Expr::Binop { l, r, .. } | Expr::Comma { l, r, .. } => {
+            let changed = fold_pointer_origin_expr(l, origins, automatic);
+            changed | fold_pointer_origin_expr(r, origins, automatic)
+        },
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            let changed = fold_pointer_origin_expr(cond, origins, automatic);
+            changed
+                | fold_pointer_origin_expr(then_, origins, automatic)
+                | fold_pointer_origin_expr(else_, origins, automatic)
+        },
+        Expr::Unary { e: inner, .. }
+        | Expr::Cast { e: inner, .. }
+        | Expr::AddrOf { e: inner, .. }
+        | Expr::Deref { e: inner, .. }
+        | Expr::Real { e: inner, .. }
+        | Expr::Imag { e: inner, .. }
+        | Expr::Member { expr: inner, .. } => fold_pointer_origin_expr(inner, origins, automatic),
+        Expr::Index { arr, idx, .. } => {
+            let changed = fold_pointer_origin_expr(arr, origins, automatic);
+            changed | fold_pointer_origin_expr(idx, origins, automatic)
+        },
+        _ => false,
+    }
 }
 
 fn collect_fwd_local_storage(
@@ -22478,6 +23041,126 @@ mod tests {
         static_zero_scalar_values(module.source())
             .into_keys()
             .collect()
+    }
+
+    fn assert_pointer_origin_condition(src: &str, expected: Option<bool>) {
+        let (prog, diags) = crate::parser::parse(src.as_bytes(), "<pointer-origin-test>");
+        let errs: Vec<String> = diags
+            .iter()
+            .filter(|d| matches!(d.sev, crate::diagnostics::Severity::Error))
+            .map(|d| d.msg.clone())
+            .collect();
+        assert!(errs.is_empty(), "夹具不该有错：{errs:?}\n源：{src}");
+        let (mut module, _) = ir::lower(prog).expect("lower");
+        let changed = fold_pointer_origin_comparisons(&mut module);
+        let f = module
+            .source()
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Func(f) if f.name.name == "foo" => Some(f),
+                _ => None,
+            })
+            .expect("foo");
+        let cond = f
+            .body
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .find_map(|item| match item {
+                BlockItem::Stmt(Stmt::If { cond, .. }) => Some(cond),
+                _ => None,
+            })
+            .expect("if");
+        match expected {
+            Some(value) => {
+                assert!(changed, "指针来源条件必须折叠：{src}");
+                assert!(
+                    matches!(cond, Expr::Int { v, .. } if *v == i128::from(value)),
+                    "条件折叠结果不对：{cond:?}"
+                );
+            },
+            None => {
+                assert!(!changed, "不安全或不定的事实不该折叠：{src}");
+                assert!(!matches!(cond, Expr::Int { .. }), "条件被错误折叠：{cond:?}");
+            },
+        }
+    }
+
+    #[test]
+    fn pointer_origin_return_load_folds_proven_addresses() {
+        assert_pointer_origin_condition(
+            r#"void link_error(void); __attribute__((noinline))
+               int *load(int **p) { return *p; }
+               void foo(void) { int val; int *a = &val; int *b = load(&a);
+                                if (b == (int *)&a) link_error(); }"#,
+            Some(false),
+        );
+        assert_pointer_origin_condition(
+            r#"void link_error(void); __attribute__((noinline))
+               int *load(int **p) { return (int *)*p; }
+               void foo(void) { int val; int *a = &val; int *b = load(&a);
+                                if (b != (int *)&a) link_error(); }"#,
+            Some(true),
+        );
+        assert_pointer_origin_condition(
+            r#"void link_error(void);
+               void foo(void) { int val; int *a = &val;
+                                if (a != &val) link_error(); }"#,
+            Some(false),
+        );
+    }
+
+    #[test]
+    fn pointer_origin_return_load_rejects_unsafe_or_unknown_values() {
+        let cases = [
+            r#"void link_error(void); __attribute__((noinline))
+               void *bad(int **p) { return &p; }
+               void foo(void) { int val; int *a = &val; void *b = bad(&a);
+                                if (b == (void *)&a) link_error(); }"#,
+            r#"void link_error(void); __attribute__((noinline))
+               int *bad(int **p) { *p = 0; return *p; }
+               void foo(void) { int val; int *a = &val; int *b = bad(&a);
+                                if (b == (int *)&a) link_error(); }"#,
+            r#"void link_error(void); __attribute__((noinline))
+               int *bad(int * volatile *p) { return *p; }
+               void foo(void) { int val; int *a = &val; int *b = bad(&a);
+                                if (b == (int *)&a) link_error(); }"#,
+            r#"void link_error(void); void clobber(void); __attribute__((noinline))
+               int *load(int **p) { return *p; }
+               void foo(void) { int val; int *a = &val; clobber(); int *b = load(&a);
+                                if (b == (int *)&a) link_error(); }"#,
+            r#"void link_error(void); __attribute__((noinline))
+               int *load(int **p) { return *p; }
+               void foo(void) { int val; int *a = &val; *a = (int *)&a;
+                                int *b = load(&a); if (b != (int *)&a) link_error(); }"#,
+            r#"void link_error(void); __attribute__((noinline))
+               int *load(int **p) { return *p; }
+               void foo(void) { int val; int *a = &val; int *b = load(&a);
+                                if ((b = a) == (int *)&a) link_error(); }"#,
+            r#"void link_error(void); int val; __attribute__((noinline))
+               int *load(int **p) { return *p; }
+               void foo(void) { int *a = &val; int *b = load(&a);
+                                if (b == (int *)&a) link_error(); }"#,
+            r#"void link_error(void);
+               void foo(void) { int val; int *a = &val;
+                                { int val; (void)val; }
+                                if (a == (int *)&a) link_error(); }"#,
+            r#"void link_error(void);
+               void foo(void) { int val;
+                                int __seg_gs *a = (int __seg_gs *)&val;
+                                if (a == (int *)&val) link_error(); }"#,
+            r#"void link_error(void); int *other(int **p); __attribute__((noinline))
+               int *load(int **p) { return *p; }
+               void foo(void) { int val; int *a = &val;
+                                int *(*load)(int **) = other;
+                                int *b = load(&a);
+                                if (b == (int *)&a) link_error(); }"#,
+        ];
+        for src in cases {
+            assert_pointer_origin_condition(src, None);
+        }
     }
 
     fn assert_aggregate_value_condition(src: &str, expected: Option<bool>) {
