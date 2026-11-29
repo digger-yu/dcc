@@ -1900,6 +1900,24 @@ fn builtin_const_fold() {
     let _ = fs::remove_file(&exe);
 }
 
+/// fast-math 下 exp/log 各族及其反函数的单调比较等价；局部被改写或逃逸时不得折叠。
+#[test]
+fn log_exp_ident_fold() {
+    let src = include_str!("../fixtures/c/log_exp_ident_fold.c");
+    let (out, exe) =
+        run_compile_and_run_flags("log-exp-ident", src, &["-O2", "-ffast-math", "-lm"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "compile: {stderr}");
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "exp/log 比较折叠错误或稳定性守门失效");
+    let _ = fs::remove_file(&exe);
+    let (out, exe) = run_compile_and_run_flags("log-exp-ident-nofm", src, &["-O2", "-lm"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "无 -ffast-math 时不得折叠 exp/log 比较");
+    assert!(stderr.contains("link_error"), "预期留下 link_error 引用: {stderr}");
+    let _ = fs::remove_file(&exe);
+}
+
 /// 同一基对象 + 已知字节偏移的指针比较要在默认档折掉（pr15791-1/2）：
 /// 数组退化、结构成员、零长元素数组的地址恒等，link_error 引用必须消失。
 #[test]
