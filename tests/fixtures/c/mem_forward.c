@@ -14,6 +14,7 @@
      volatile 全局存储；已逃逸局部与未知指针实参是反向守门。
    - symbol_alias_guard / cast_pointer_guard / array_call_guard：符号别名、
      不同类型指针转换与数组退化实参不能套用直接对象名或成员后缀的分离证明。
+   - may_alias_guard：显式 may_alias 记录必须继续与标量按可别名处理。
    - constp：`__builtin_constant_p` 是语法查询，源码局部刚存过常量也不
      算 proven。 */
 extern void link_error(void);
@@ -202,6 +203,21 @@ void cast_pointer_guard(void) {
         fwd_bad = 1;
 }
 
+struct __attribute__((may_alias)) alias_record {
+    int v;
+};
+
+void may_alias_guard(void) {
+    int x = 0;
+    struct alias_record *p = (struct alias_record *)&x;
+
+    VX = 0.0f;
+    p->v = 1;
+    x = 2;
+    if (p->v != 2)
+        fwd_bad = 1;
+}
+
 void array_call_guard(void) {
     int a[1] = { 0 };
 
@@ -237,6 +253,7 @@ int main(void) {
     opaque_call_guard();
     symbol_alias_guard();
     cast_pointer_guard();
+    may_alias_guard();
     array_call_guard();
     constp();
     if (fwd_bad)

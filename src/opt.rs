@@ -450,12 +450,9 @@ pub fn optimize_with_full_target(
         let forwarded = if opt_skipped("forward_memory_values") {
             false
         } else {
-            let ch = crate::facts::run_pass(
-                "forward_memory_values",
-                module,
-                &mut facts,
-                forward_memory_values,
-            );
+            let ch = crate::facts::run_pass("forward_memory_values", module, &mut facts, |m| {
+                forward_memory_values(m, strict_aliasing)
+            });
             dump_after_pass("forward_memory_values", module);
             ch
         };
@@ -8093,6 +8090,8 @@ struct FwdCtx {
     call_exposed: std::collections::HashSet<String>,
     opaque_call: bool,
     nondistinct_symbols: std::collections::HashSet<String>,
+    strict_aliasing: bool,
+    var_types: HashMap<String, Type>,
 }
 
 /// 成员访问的 (是否联合体, 是否位域, 是否 volatile)；类型解析不出来就 None
@@ -8249,6 +8248,58 @@ fn mem_direct_roots_disjoint(a: &str, b: &str, ctx: &FwdCtx) -> bool {
     }
 }
 
+fn mem_indirect_key_root(key: &str) -> Option<&str> {
+    let body = key.strip_prefix('*')?.strip_prefix('#')?;
+    let end = body.find(['.', '[', '|']).unwrap_or(body.len());
+    Some(&body[..end])
+}
+
+fn mem_contains_may_alias(ty: &Type, depth: u8) -> bool {
+    if depth > 16 || ty.is_may_alias() {
+        return true;
+    }
+    match ty {
+        Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => fields
+            .iter()
+            .any(|f| mem_contains_may_alias(&f.ty, depth + 1)),
+        Type::Array(elem, _) => mem_contains_may_alias(&elem.base, depth + 1),
+        _ => false,
+    }
+}
+
+/// 普通记录指针与标量的访问使用不同别名集；字符和 may_alias 记录必须继续保守处理。
+fn mem_strict_alias_disjoint(a: &str, b: &str, ctx: &FwdCtx) -> bool {
+    if !ctx.strict_aliasing {
+        return false;
+    }
+    let (direct_key, indirect_key) =
+        if mem_direct_key_root(a).is_some() && mem_indirect_key_root(b).is_some() {
+            (a, b)
+        } else if mem_direct_key_root(b).is_some() && mem_indirect_key_root(a).is_some() {
+            (b, a)
+        } else {
+            return false;
+        };
+    let (Some(direct_root), Some(indirect_root)) =
+        (mem_direct_key_root(direct_key), mem_indirect_key_root(indirect_key))
+    else {
+        return false;
+    };
+    let Some(direct_ty) = ctx.var_types.get(direct_root) else {
+        return false;
+    };
+    if !is_int_scalar_for_cprop(direct_ty)
+        || matches!(direct_ty, Type::Char | Type::SChar | Type::UChar)
+    {
+        return false;
+    }
+    let Some(Type::Ptr(pointee)) = ctx.var_types.get(indirect_root) else {
+        return false;
+    };
+    matches!(&pointee.base, Type::Struct(..) | Type::Union(..))
+        && !mem_contains_may_alias(&pointee.base, 0)
+}
+
 /// 值表达式能不能当事实值：整常量（按左值类型转换）、浮点常量或全函数不改变的整型标量名。
 fn mem_value_of(e: &Expr, lty: &crate::ast::Type, ctx: &FwdCtx) -> Option<MemVal> {
     if crate::ast::type_has_volatile(lty) {
@@ -8332,7 +8383,10 @@ fn mem_keep_on_store(
     nv: &Option<MemVal>,
     ctx: &FwdCtx,
 ) -> bool {
-    if mem_direct_roots_disjoint(old_key, new_key, ctx) || mem_keys_disjoint(old_key, new_key) {
+    if mem_direct_roots_disjoint(old_key, new_key, ctx)
+        || mem_keys_disjoint(old_key, new_key)
+        || mem_strict_alias_disjoint(old_key, new_key, ctx)
+    {
         return true;
     }
     matches!(nv, Some(v) if v == old_val) && !old_key.contains('|') && !new_key.contains('|')
@@ -9564,7 +9618,7 @@ impl StaticZeroScan<'_> {
 ///
 /// 只在**直线**上成立：循环让事实在回边上失效，所以循环的条件与体一律不代、
 /// 进出都清表；有 goto/标号的函数整个放弃（跳转可以绕过存储）。
-fn forward_memory_values(module: &mut Module) -> bool {
+fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
     let static_zero = static_zero_scalar_values(module.source());
     let rt_names: std::collections::HashSet<String> = KNOWN_RETURNS_TWICE
         .iter()
@@ -9580,12 +9634,14 @@ fn forward_memory_values(module: &mut Module) -> bool {
     // volatile 只能从声明面收。
     let mut global_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut global_vol: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut global_types: HashMap<String, Type> = HashMap::new();
     let mut nondistinct_symbols = std::collections::HashSet::new();
     let mut global_asm = false;
     for decl in &prog.decls {
         match decl {
             Decl::Var(v) => {
                 global_names.insert(v.name.name.clone());
+                global_types.insert(v.name.name.clone(), v.ty.clone());
                 if v.quals.is_volatile() || crate::ast::type_has_volatile(&v.ty) {
                     global_vol.insert(v.name.name.clone());
                 }
@@ -9630,9 +9686,11 @@ fn forward_memory_values(module: &mut Module) -> bool {
             .iter()
             .filter_map(|p| p.name.as_ref().map(|id| id.name.clone()))
             .collect();
+        let mut var_types = global_types.clone();
         let mut volatile_names = global_vol.clone();
         for p in &f.params {
             if let Some(id) = &p.name {
+                var_types.insert(id.name.clone(), p.ty.clone());
                 if p.quals.is_volatile() || crate::ast::type_has_volatile(&p.ty) {
                     volatile_names.insert(id.name.clone());
                 }
@@ -9670,6 +9728,7 @@ fn forward_memory_values(module: &mut Module) -> bool {
             &mut asm_mentioned,
             &mut static_symbols,
             &mut function_nondistinct,
+            &mut var_types,
         );
         if global_asm {
             function_nondistinct.extend(static_symbols);
@@ -9721,6 +9780,8 @@ fn forward_memory_values(module: &mut Module) -> bool {
             call_exposed,
             opaque_call,
             nondistinct_symbols: function_nondistinct,
+            strict_aliasing,
+            var_types,
         };
         let mut facts: HashMap<String, MemVal> = static_zero
             .iter()
@@ -9737,6 +9798,7 @@ fn collect_fwd_local_storage(
     asm_mentioned: &mut std::collections::HashSet<String>,
     static_symbols: &mut std::collections::HashSet<String>,
     nondistinct_symbols: &mut std::collections::HashSet<String>,
+    var_types: &mut HashMap<String, Type>,
 ) {
     fn items(
         list: &[BlockItem],
@@ -9744,10 +9806,12 @@ fn collect_fwd_local_storage(
         asm_mentioned: &mut std::collections::HashSet<String>,
         static_symbols: &mut std::collections::HashSet<String>,
         nondistinct_symbols: &mut std::collections::HashSet<String>,
+        var_types: &mut HashMap<String, Type>,
     ) {
         for item in list {
             match item {
                 BlockItem::Decl(Decl::Var(v)) => {
+                    var_types.insert(v.name.name.clone(), v.ty.clone());
                     let has_static_storage = v.is_static || v.is_extern || v.is_thread_local;
                     if has_static_storage {
                         static_symbols.insert(v.name.name.clone());
@@ -9781,6 +9845,7 @@ fn collect_fwd_local_storage(
                             asm_mentioned,
                             static_symbols,
                             nondistinct_symbols,
+                            var_types,
                         );
                     }
                 },
@@ -9792,12 +9857,18 @@ fn collect_fwd_local_storage(
                             asm_mentioned,
                             static_symbols,
                             nondistinct_symbols,
+                            var_types,
                         );
                     }
                 },
-                BlockItem::Stmt(s) => {
-                    stmt(s, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols)
-                },
+                BlockItem::Stmt(s) => stmt(
+                    s,
+                    automatic_names,
+                    asm_mentioned,
+                    static_symbols,
+                    nondistinct_symbols,
+                    var_types,
+                ),
                 _ => {},
             }
         }
@@ -9809,19 +9880,44 @@ fn collect_fwd_local_storage(
         asm_mentioned: &mut std::collections::HashSet<String>,
         static_symbols: &mut std::collections::HashSet<String>,
         nondistinct_symbols: &mut std::collections::HashSet<String>,
+        var_types: &mut HashMap<String, Type>,
     ) {
         match s {
-            Stmt::Block { b, .. } => {
-                items(&b.items, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols)
-            },
-            Stmt::Expr { e, .. } | Stmt::Return { val: Some(e), .. } => {
-                expr(e, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols)
-            },
+            Stmt::Block { b, .. } => items(
+                &b.items,
+                automatic_names,
+                asm_mentioned,
+                static_symbols,
+                nondistinct_symbols,
+                var_types,
+            ),
+            Stmt::Expr { e, .. } | Stmt::Return { val: Some(e), .. } => expr(
+                e,
+                automatic_names,
+                asm_mentioned,
+                static_symbols,
+                nondistinct_symbols,
+                var_types,
+            ),
             Stmt::If {
                 cond, then_, else_, ..
             } => {
-                expr(cond, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
-                stmt(then_, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
+                expr(
+                    cond,
+                    automatic_names,
+                    asm_mentioned,
+                    static_symbols,
+                    nondistinct_symbols,
+                    var_types,
+                );
+                stmt(
+                    then_,
+                    automatic_names,
+                    asm_mentioned,
+                    static_symbols,
+                    nondistinct_symbols,
+                    var_types,
+                );
                 if let Some(else_) = else_ {
                     stmt(
                         else_,
@@ -9829,12 +9925,27 @@ fn collect_fwd_local_storage(
                         asm_mentioned,
                         static_symbols,
                         nondistinct_symbols,
+                        var_types,
                     );
                 }
             },
             Stmt::While { cond, body, .. } | Stmt::Do { body, cond, .. } => {
-                expr(cond, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
-                stmt(body, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
+                expr(
+                    cond,
+                    automatic_names,
+                    asm_mentioned,
+                    static_symbols,
+                    nondistinct_symbols,
+                    var_types,
+                );
+                stmt(
+                    body,
+                    automatic_names,
+                    asm_mentioned,
+                    static_symbols,
+                    nondistinct_symbols,
+                    var_types,
+                );
             },
             Stmt::For {
                 init,
@@ -9844,15 +9955,43 @@ fn collect_fwd_local_storage(
                 ..
             } => {
                 if let Some(init) = init {
-                    stmt(init, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
+                    stmt(
+                        init,
+                        automatic_names,
+                        asm_mentioned,
+                        static_symbols,
+                        nondistinct_symbols,
+                        var_types,
+                    );
                 }
                 if let Some(step) = step {
-                    expr(step, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
+                    expr(
+                        step,
+                        automatic_names,
+                        asm_mentioned,
+                        static_symbols,
+                        nondistinct_symbols,
+                        var_types,
+                    );
                 }
                 if let Some(cond) = cond {
-                    expr(cond, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
+                    expr(
+                        cond,
+                        automatic_names,
+                        asm_mentioned,
+                        static_symbols,
+                        nondistinct_symbols,
+                        var_types,
+                    );
                 }
-                stmt(body, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
+                stmt(
+                    body,
+                    automatic_names,
+                    asm_mentioned,
+                    static_symbols,
+                    nondistinct_symbols,
+                    var_types,
+                );
             },
             Stmt::Switch {
                 expr: value,
@@ -9860,8 +9999,22 @@ fn collect_fwd_local_storage(
                 cases,
                 ..
             } => {
-                expr(value, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
-                items(prelude, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
+                expr(
+                    value,
+                    automatic_names,
+                    asm_mentioned,
+                    static_symbols,
+                    nondistinct_symbols,
+                    var_types,
+                );
+                items(
+                    prelude,
+                    automatic_names,
+                    asm_mentioned,
+                    static_symbols,
+                    nondistinct_symbols,
+                    var_types,
+                );
                 for case in cases {
                     items(
                         &case.body.items,
@@ -9869,24 +10022,44 @@ fn collect_fwd_local_storage(
                         asm_mentioned,
                         static_symbols,
                         nondistinct_symbols,
+                        var_types,
                     );
                 }
             },
-            Stmt::Label { stmt: inner, .. } | Stmt::Invoke { call: inner, .. } => {
-                stmt(inner, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols)
-            },
+            Stmt::Label { stmt: inner, .. } | Stmt::Invoke { call: inner, .. } => stmt(
+                inner,
+                automatic_names,
+                asm_mentioned,
+                static_symbols,
+                nondistinct_symbols,
+                var_types,
+            ),
             Stmt::AsmGoto {
                 inputs, outputs, ..
             } => {
                 for e in inputs.iter().chain(outputs) {
-                    expr(e, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
+                    expr(
+                        e,
+                        automatic_names,
+                        asm_mentioned,
+                        static_symbols,
+                        nondistinct_symbols,
+                        var_types,
+                    );
                 }
             },
             Stmt::EhLandingPad {
                 object, selector, ..
             } => {
                 for e in [object, selector] {
-                    expr(e, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
+                    expr(
+                        e,
+                        automatic_names,
+                        asm_mentioned,
+                        static_symbols,
+                        nondistinct_symbols,
+                        var_types,
+                    );
                 }
             },
             _ => {},
@@ -9899,6 +10072,7 @@ fn collect_fwd_local_storage(
         asm_mentioned: &mut std::collections::HashSet<String>,
         static_symbols: &mut std::collections::HashSet<String>,
         nondistinct_symbols: &mut std::collections::HashSet<String>,
+        var_types: &mut HashMap<String, Type>,
     ) {
         walk_expr_ref(e, &mut |node| {
             if let Expr::StmtExpr { block, .. } = node {
@@ -9908,12 +10082,20 @@ fn collect_fwd_local_storage(
                     asm_mentioned,
                     static_symbols,
                     nondistinct_symbols,
+                    var_types,
                 );
             }
         });
     }
 
-    items(list, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
+    items(
+        list,
+        automatic_names,
+        asm_mentioned,
+        static_symbols,
+        nondistinct_symbols,
+        var_types,
+    );
 }
 
 /// 收本地声明里的 volatile 名（含 `volatile int *p` 这种链上限定的）。
