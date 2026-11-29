@@ -15876,7 +15876,7 @@ pub(crate) struct InlineRequest<'a> {
     pub depth: u32,
     /// 调用点是 `return f(...)`：语句展开那条臂的「结尾 return 可省」判据要用。
     pub in_return: bool,
-    /// 变参 `__builtin_va_arg_pack()` 转发是否允许（只有 [`try_inline_call`] 允许）。
+    /// 变参 `__builtin_va_arg_pack()` 转发/包长度是否允许（逐表达式替换与复杂体整体搬移）。
     pub variadic_pack_ok: bool,
     /// 「单 `return` 体让位给逐表达式替换」的规则（顺序约束，见 [`YieldRule`]）。
     pub yield_rule: YieldRule,
@@ -16362,7 +16362,10 @@ pub(crate) fn inline_decision(req: &InlineRequest<'_>) -> InlineVerdict {
         };
         // 一次扫描同时拿「能不能整体搬」与「有没有 VLA 局部」：两个判据看的是
         // 同一棵树，分两次扫会在每个候选调用点上白付一遍全树遍历。
-        let mut scan = InlineScan::default();
+        let mut scan = InlineScan {
+            allow_va_arg_pack: req.variadic_pack_ok,
+            ..InlineScan::default()
+        };
         scan_block(b, &mut scan);
         if !splicable_scan_ok(&scan) {
             return InlineVerdict::Reject("体不可整体搬移");
@@ -18505,6 +18508,7 @@ fn count_direct_call_sites(
 struct InlineScan {
     calls: Vec<String>,
     blocked: bool,
+    allow_va_arg_pack: bool,
     /// `asm` 输出操作数（以及被内存约束取址的输入操作数）的左值根名。「形参
     /// 直绑实参名」判据用，见 [`asm_written_roots_of`]。
     asm_written_roots: Vec<String>,
@@ -18711,7 +18715,12 @@ fn scan_expr(e: &Expr, acc: &mut InlineScan) {
             }
         },
         // 这两个形态隐含「帧/标签就在本函数里」，搬进调用方就错。
-        Expr::LabelAddr { .. } | Expr::VaArg { .. } | Expr::VaArgPack { .. } => acc.note_blocked(),
+        Expr::LabelAddr { .. } | Expr::VaArg { .. } => acc.note_blocked(),
+        Expr::VaArgPack { .. } => {
+            if !acc.allow_va_arg_pack {
+                acc.note_blocked();
+            }
+        },
         // 表达式位置的 `asm`（`x = asm(...)` 与把 asm 写成语句时 parser 给的形态）
         // **可以搬**：它与不带 goto 标签的 `Stmt::AsmGoto` 是同一个东西，操作数都是普通
         // C 表达式（改名由 `rename_idents_in_expr` 的 AsmExpr 臂负责），不引用本函数的标签。
@@ -20767,6 +20776,14 @@ fn param_written_or_addressed(body: &Block, pname: &str) -> bool {
     hit
 }
 
+fn block_contains_variadic_pack(body: &Block) -> bool {
+    let mut found = false;
+    walk_block_ref(body, &mut |e| {
+        found |= matches!(e, Expr::VaArgPack { .. }) || is_va_arg_pack_len_call(e);
+    });
+    found
+}
+
 /// -O2 起对**小 `static` 函数**做函数体级内联（允许控制流）。
 ///
 /// 为什么单独一条臂而不是改 `always_inline` 那条：那条的准入是「程序员明说」，
@@ -20802,6 +20819,15 @@ fn try_static_inline_general(
             | Dest::Cond { .. }
             | Dest::CompoundAssign { .. }
     );
+    let variadic_pack = f.is_variadic && f.body.as_ref().is_some_and(block_contains_variadic_pack);
+    if variadic_pack
+        && args
+            .iter()
+            .any(|a| expr_contains_va_arg_pack(a) || expr_contains_va_arg_pack_len(a))
+    {
+        trace_inline_decision(&callee_name, "REJECT", "unresolved va_arg_pack in body splice");
+        return false;
+    }
     // 准入全部在 `inline_decision`（`gates::BODY_SPLICE`）。注意 `caller_flatten`
     // 本入口历史上**不看**（只有 `f.is_always_inline` 能免档位/深度/大帧），
     // 所以这里传 `false`；传真的反而会改 -O0 第二轮 flatten 的判决。
@@ -20832,7 +20858,7 @@ fn try_static_inline_general(
         cost_known: false,
         depth,
         in_return: matches!(s, Stmt::Return { .. }),
-        variadic_pack_ok: false,
+        variadic_pack_ok: variadic_pack,
         // 顺序约束：单 `return` 体让位给逐表达式替换**只在**
         // 「整条表达式语句」与「尾位置 return」两种调用点成立 —— 那时逐表达式替换
         // 产出更贴源码的形状，而整块展开会多出标签与 `goto`。
@@ -20963,6 +20989,27 @@ fn try_static_inline_general(
             &p.span,
         ))));
     }
+    let mut pack_values: Vec<Expr> = Vec::new();
+    if variadic_pack {
+        for (i, a) in args.iter().skip(f.params.len()).enumerate() {
+            let tmp = format!("__inl{uid}$_va{i}");
+            let ty = a.ty();
+            bind.push(BlockItem::Decl(Decl::Var(plain_var_decl(
+                ty.clone(),
+                tmp.clone(),
+                Some(a.clone()),
+                &rspan,
+            ))));
+            pack_values.push(Expr::Ident {
+                name: Ident {
+                    name: tmp,
+                    span: rspan.clone(),
+                },
+                span: rspan.clone(),
+                ty,
+            });
+        }
+    }
     // callee 自己的声明与语句整体搬进来（这些才在 callee 作用域里，需要改名）。
     let mut moved: Vec<BlockItem> = body.items.clone();
     // 结果临时量：只在需要把 callee 的返回值送去某地时才建。名字带 uid 且进 `map`，
@@ -21025,6 +21072,36 @@ fn try_static_inline_general(
         let mut seq = 0u32;
         let mut scope = InlineScope::from_map(&map);
         inline_rename_items(&mut moved, uid, &mut seq, &mut scope);
+    }
+    if variadic_pack {
+        let mut ctx = SubstCtx {
+            shadows: Vec::new(),
+            in_addr: false,
+            in_asm_write: false,
+            needs_slot: false,
+        };
+        subst_params_block_items(&mut moved, &[], &pack_values, &mut ctx);
+        let mut unresolved = false;
+        for item in &moved {
+            match item {
+                BlockItem::Stmt(s) => walk_stmt_ref(s, &mut |e| {
+                    unresolved |= matches!(e, Expr::VaArgPack { .. }) || is_va_arg_pack_len_call(e);
+                }),
+                BlockItem::Decl(Decl::Var(v)) => {
+                    if let Some(e) = &v.init {
+                        walk_expr_ref(e, &mut |e| {
+                            unresolved |=
+                                matches!(e, Expr::VaArgPack { .. }) || is_va_arg_pack_len_call(e);
+                        });
+                    }
+                },
+                _ => {},
+            }
+        }
+        if unresolved {
+            trace_inline_decision(&callee_name, "REJECT", "unresolved variadic pack after splice");
+            return false;
+        }
     }
     // asm 只立即数操作数的实参代回统一由 `fold_asm_immediate_consts` 在本轮内联全部
     // 做完后跑一遍（形参临时量就是这里生成的 `VarDecl`），不开两处口径。
@@ -22199,24 +22276,11 @@ fn is_va_arg_pack_len_call(e: &Expr) -> bool {
 
 /// 表达式里是否出现 `__builtin_va_arg_pack ()` (递归扫描, 含 Call 实参表)。
 fn expr_contains_va_arg_pack(e: &Expr) -> bool {
-    match e {
-        Expr::VaArgPack { .. } => true,
-        Expr::Call { callee, args, .. } => {
-            expr_contains_va_arg_pack(callee) || args.iter().any(expr_contains_va_arg_pack)
-        },
-        Expr::Binop { l, r, .. } => expr_contains_va_arg_pack(l) || expr_contains_va_arg_pack(r),
-        Expr::Unary { e, .. } | Expr::Cast { e, .. } => expr_contains_va_arg_pack(e),
-        Expr::Cond {
-            cond, then_, else_, ..
-        } => {
-            expr_contains_va_arg_pack(cond)
-                || expr_contains_va_arg_pack(then_)
-                || expr_contains_va_arg_pack(else_)
-        },
-        Expr::Comma { l, r, .. } => expr_contains_va_arg_pack(l) || expr_contains_va_arg_pack(r),
-        Expr::Assign { l, r, .. } => expr_contains_va_arg_pack(l) || expr_contains_va_arg_pack(r),
-        _ => false,
-    }
+    let mut found = false;
+    walk_expr_ref(e, &mut |x| {
+        found |= matches!(x, Expr::VaArgPack { .. });
+    });
+    found
 }
 
 /// 表达式位置上的一个调用点能不能就地展开：先试「单 return 体」逐表达式替换，

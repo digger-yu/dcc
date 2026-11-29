@@ -2020,6 +2020,19 @@ fn va_arg_pack_len_inline() {
     }
 }
 
+#[test]
+fn va_arg_pack_body_inline() {
+    let src = include_str!("../fixtures/c/va_arg_pack_body_inline.c");
+    for opt in ["-O0", "-O2"] {
+        let (out, exe) = run_compile_and_run_flags("va-arg-pack-body-inline", src, &[opt]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{opt}: compile failed: {stderr}");
+        let rc = run_exe(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "{opt}: 复杂变参体、嵌套包转发或实参副作用错误");
+    }
+}
+
 /// 同一基对象 + 已知字节偏移的指针比较要在默认档折掉（pr15791-1/2）：
 /// 数组退化、结构成员、零长元素数组的地址恒等，link_error 引用必须消失。
 #[test]
