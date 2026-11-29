@@ -34,7 +34,6 @@ torture/pr98219-2.c
 
 # 优化器能力缺口（常量传播 / 别名 / VRP / 折叠）
 tree-ssa/ssa-fre-116.c
-tree-ssa/vrp-from-cst-agg-9.c
 tree-ssa/vrp-from-cst-agg-12.c
 tree-ssa/alias-28.c
 tree-ssa/pr23086.c
