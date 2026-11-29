@@ -111,14 +111,21 @@
 #              只从 `.s` 文本取读数（与 count_mnemonic 同类）；
 #              assert_cold_same_value：只对照已取得的退出码/stdout（与
 #              assert_bytes_present / assert_all_identical 同类）。
+#   compile    assert_bytes_present_pattern：`assert_bytes_present` 的通配字节形
+#              （钉「这条保存没被 patch 成 nop」而放过 disp8），取数面与被它替代
+#              的显式宽度完全一致 ⇒ 同一族、同一标签。上游引入助手时没带登记行，
+#              JAC-UNMAPPED 直到本次同步重新生成索引才暴露。
 #   aux        cg_wrap：只把夹具体包成「带计算转移的 main」，是源文本准备；
 #              regex_like_numeric_ref：纯字符串谓词。
 #
 # 顶层 target 的本地助手同样要登记（JAC-UNMAPPED 拦）：
 #   tests/disasm_snapshot.rs    snapshots_root / is_hex_byte / read_config /
-#                               unified_diff → aux（路径、字符串谓词、配置解析、
-#                               文本 diff 渲染）；run_case → compile（编译 +
+#                               unified_diff / strip_rep_segments → aux（路径、
+#                               字符串谓词、配置解析、文本 diff 渲染、快照行的
+#                               rep 段归一）；run_case → compile（编译 +
 #                               objdump + 快照文本比对，不跑产物）。
+#   tests/integration.rs (壳)   ascii_quotes → aux（把宿主 gcc 的 U+2018/2019/
+#                               201c/201d 引号折成 ASCII，与 strip_ansi 同类）。
 #   tests/g10_snapshot_baseline.rs  sha256 / sha256_hex / sha256_path → aux（纯计算）；
 #                               elf64_text → compile（解析 ELF 文本节）；
 #                               compile_to_o → compile（只编到 .o 取字节）。
@@ -267,6 +274,7 @@ compile_legacy_asm_object compile
 run_cpp_with_mode compile
 path_decision_in compile
 assert_bytes_present compile
+assert_bytes_present_pattern compile
 assert_disasm_present compile
 extract_function_body compile
 object_symbol_size compile
@@ -414,6 +422,8 @@ is_hex_byte aux
 read_config aux
 run_case compile
 unified_diff aux
+strip_rep_segments aux
+ascii_quotes aux
 sha256 aux
 sha256_hex aux
 elf64_text compile
