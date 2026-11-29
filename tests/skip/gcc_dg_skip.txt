@@ -76,7 +76,6 @@ torture/builtin-sqrt-cmp-1.c
 # (b) VRP / 范围传播
 
 # (b) 同族的常量传播 / 别名 / 循环 / 数学恒等
-tree-ssa/log_exp.c
 tree-ssa/loop-37.c
 tree-ssa/modref-10.c
 

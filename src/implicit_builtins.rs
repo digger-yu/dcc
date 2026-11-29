@@ -19,7 +19,7 @@
 // 改写不改变产物的符号引用：非常量实参走到 codegen 后仍由
 // `libm_builtins::libm_symbol` 转发到同名 libm 符号。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
     BinOp, Block, BlockItem, Decl, Designator, Expr, FloatConst, InitItem, Program, Stmt, Type,
@@ -60,6 +60,9 @@ pub fn rewrite(prog: &mut Program, fast_math: bool) {
                     let mut prot = globals.clone();
                     prot.extend(local);
                     rewrite_block(body, &prot, fast_math);
+                    if fast_math {
+                        fold_log_exp_identities(body, &f.params, &prot);
+                    }
                 }
             },
             Decl::Var(v) => {
@@ -1726,6 +1729,358 @@ fn math_call(e: &Expr) -> Option<(&'static str, &Type, &[Expr])> {
         .unwrap_or(name.name.as_str());
     let b = crate::libm_builtins::classify(bare)?;
     Some((b.base, ty, args.as_slice()))
+}
+
+struct LogExpLocal {
+    init: Expr,
+    stable: bool,
+}
+
+struct LogExpFacts<'a> {
+    writes: HashMap<String, Vec<Expr>>,
+    addr_taken: HashSet<String>,
+    incdec: HashSet<String>,
+    stable_params: HashSet<String>,
+    protected: &'a HashSet<String>,
+}
+
+/// `exp/log(x) CMP c` 与 `x CMP log/exp(c)` 在 fast-math 下同真值。
+/// 调用先被存进局部，故只在直接声明顺序确定、对象未逃逸且未被修改时代回证明。
+fn fold_log_exp_identities(
+    body: &mut Block,
+    params: &[crate::ast::Param],
+    protected: &HashSet<String>,
+) {
+    let dispatch = crate::ast_dispatch::collect(body);
+    if dispatch.any_asm
+        || dispatch.any_nested_func
+        || dispatch.any_indirect_goto
+        || !dispatch.goto_targets.is_empty()
+    {
+        return;
+    }
+    let mut returns_twice = false;
+    let mut has_candidate = false;
+    crate::opt::walk_block_ref(body, &mut |e| {
+        if let Expr::Call { callee, .. } = e {
+            if let Expr::Ident { name, .. } = &**callee {
+                returns_twice |= matches!(
+                    name.name.as_str(),
+                    "setjmp" | "_setjmp" | "sigsetjmp" | "__sigsetjmp"
+                );
+            }
+        }
+        has_candidate |= builtin_log_exp_call(e, protected);
+    });
+    if returns_twice || !has_candidate {
+        return;
+    }
+    let mut writes = HashMap::new();
+    let mut addr_taken = HashSet::new();
+    let mut asm_mentioned = HashSet::new();
+    let mut incdec = HashSet::new();
+    crate::opt::scan_copy_facts_items(
+        &body.items,
+        &mut writes,
+        &mut addr_taken,
+        &mut asm_mentioned,
+        &mut incdec,
+    );
+    let stable_params = params
+        .iter()
+        .filter_map(|p| {
+            let name = p.name.as_ref()?;
+            (!p.quals.has_non_const()
+                && !crate::ast::type_has_volatile(&p.ty)
+                && matches!(&p.ty, Type::Float | Type::Double | Type::LongDouble))
+            .then(|| name.name.clone())
+        })
+        .collect();
+    let facts = LogExpFacts {
+        writes,
+        addr_taken,
+        incdec,
+        stable_params,
+        protected,
+    };
+    fold_log_exp_items(&mut body.items, &facts);
+}
+
+fn fold_log_exp_items(items: &mut [BlockItem], facts: &LogExpFacts<'_>) {
+    let mut locals = HashMap::new();
+    for it in items {
+        match it {
+            BlockItem::Decl(Decl::Var(v)) => {
+                if let Some(local) = log_exp_local(v) {
+                    locals.insert(v.name.name.clone(), local);
+                }
+            },
+            BlockItem::Stmt(Stmt::If { cond, .. }) => {
+                fold_log_exp_condition(cond, &locals, facts);
+            },
+            _ => {},
+        }
+    }
+}
+
+fn log_exp_local(v: &crate::ast::VarDecl) -> Option<LogExpLocal> {
+    if !matches!(&v.ty, Type::Bool | Type::Float | Type::Double | Type::LongDouble)
+        || v.is_extern
+        || v.is_static
+        || v.is_thread_local
+        || v.quals.has_non_const()
+        || v.register_name.is_some()
+        || v.cleanup_fn.is_some()
+        || crate::ast::type_has_volatile(&v.ty)
+    {
+        return None;
+    }
+    let init = v.init.clone()?;
+    let stable = can_drop(&init);
+    Some(LogExpLocal { init, stable })
+}
+
+fn fold_log_exp_condition(
+    cond: &mut Expr,
+    locals: &HashMap<String, LogExpLocal>,
+    facts: &LogExpFacts<'_>,
+) {
+    let Expr::Binop {
+        op, l, r, ty, span, ..
+    } = &*cond
+    else {
+        return;
+    };
+    if !matches!(op, BinOp::EqEq | BinOp::Ne)
+        || !matches!(l.ty(), Type::Bool)
+        || !matches!(r.ty(), Type::Bool)
+    {
+        return;
+    }
+    let mut used = HashSet::new();
+    let (Some(left), Some(right)) = (
+        resolve_log_exp_value(l, locals, &mut used, 0),
+        resolve_log_exp_value(r, locals, &mut used, 0),
+    ) else {
+        return;
+    };
+    let (Some(lkey), Some(rkey)) = (
+        log_exp_cmp_key(&left, facts.protected),
+        log_exp_cmp_key(&right, facts.protected),
+    ) else {
+        return;
+    };
+    if lkey != rkey
+        || !used.iter().all(|name| {
+            (facts.stable_params.contains(name)
+                || locals.get(name).is_some_and(|local| local.stable))
+                && facts.writes.get(name).is_none_or(|w| w.is_empty())
+                && !facts.addr_taken.contains(name)
+                && !facts.incdec.contains(name)
+        })
+    {
+        return;
+    }
+    let replacement = Expr::Int {
+        v: if *op == BinOp::EqEq { 1 } else { 0 },
+        span: span.clone(),
+        ty: ty.clone(),
+    };
+    *cond = replacement;
+}
+
+fn resolve_log_exp_value(
+    e: &Expr,
+    locals: &HashMap<String, LogExpLocal>,
+    used: &mut HashSet<String>,
+    depth: usize,
+) -> Option<Expr> {
+    if depth > 16 {
+        return None;
+    }
+    match e {
+        Expr::Ident { name, .. } => {
+            used.insert(name.name.clone());
+            match locals.get(&name.name) {
+                Some(local) => resolve_log_exp_value(&local.init, locals, used, depth + 1),
+                None => Some(e.clone()),
+            }
+        },
+        Expr::Cast { ty, e: inner, span } => Some(Expr::Cast {
+            ty: ty.clone(),
+            e: Box::new(resolve_log_exp_value(inner, locals, used, depth + 1)?),
+            span: span.clone(),
+        }),
+        Expr::Unary {
+            op,
+            e: inner,
+            ty,
+            span,
+        } => Some(Expr::Unary {
+            op: *op,
+            e: Box::new(resolve_log_exp_value(inner, locals, used, depth + 1)?),
+            ty: ty.clone(),
+            span: span.clone(),
+        }),
+        Expr::Binop { op, l, r, ty, span } => Some(Expr::Binop {
+            op: *op,
+            l: Box::new(resolve_log_exp_value(l, locals, used, depth + 1)?),
+            r: Box::new(resolve_log_exp_value(r, locals, used, depth + 1)?),
+            ty: ty.clone(),
+            span: span.clone(),
+        }),
+        Expr::Comma { l, r, ty, span } => Some(Expr::Comma {
+            l: Box::new(resolve_log_exp_value(l, locals, used, depth + 1)?),
+            r: Box::new(resolve_log_exp_value(r, locals, used, depth + 1)?),
+            ty: ty.clone(),
+            span: span.clone(),
+        }),
+        Expr::Cond {
+            cond,
+            then_,
+            else_,
+            ty,
+            span,
+        } => Some(Expr::Cond {
+            cond: Box::new(resolve_log_exp_value(cond, locals, used, depth + 1)?),
+            then_: Box::new(resolve_log_exp_value(then_, locals, used, depth + 1)?),
+            else_: Box::new(resolve_log_exp_value(else_, locals, used, depth + 1)?),
+            ty: ty.clone(),
+            span: span.clone(),
+        }),
+        Expr::Call {
+            callee,
+            args,
+            ty,
+            span,
+        } => {
+            let mut args = args.clone();
+            for arg in &mut args {
+                *arg = resolve_log_exp_value(arg, locals, used, depth + 1)?;
+            }
+            Some(Expr::Call {
+                callee: callee.clone(),
+                args,
+                ty: ty.clone(),
+                span: span.clone(),
+            })
+        },
+        _ => Some(e.clone()),
+    }
+}
+
+fn builtin_log_exp_call(e: &Expr, protected: &HashSet<String>) -> bool {
+    let Expr::Call { callee, .. } = e else {
+        return false;
+    };
+    if !matches!(&**callee, Expr::Ident { name, .. }
+        if name.name.starts_with("__builtin_") && !protected.contains(&name.name))
+    {
+        return false;
+    }
+    matches!(math_call(e), Some((base, _, _)) if matches!(base, "exp" | "exp2" | "exp10" | "log" | "log2" | "log10"))
+}
+
+fn inverse_log_exp_base(base: &str) -> Option<&'static str> {
+    match base {
+        "exp" => Some("log"),
+        "exp2" => Some("log2"),
+        "exp10" => Some("log10"),
+        "log" => Some("exp"),
+        "log2" => Some("exp2"),
+        "log10" => Some("exp10"),
+        _ => None,
+    }
+}
+
+fn swap_log_exp_cmp(op: BinOp) -> Option<BinOp> {
+    match op {
+        BinOp::Le => Some(BinOp::Ge),
+        BinOp::Ge => Some(BinOp::Le),
+        _ => None,
+    }
+}
+
+fn finite_float_constant(e: &Expr, ty: &Type) -> Option<(String, bool)> {
+    let Expr::Float { c, ty: actual, .. } = e else {
+        return None;
+    };
+    if actual != ty {
+        return None;
+    }
+    let positive = match c {
+        FloatConst::F32(v) if v.is_finite() => *v > 0.0,
+        FloatConst::F64(v) if v.is_finite() => *v > 0.0,
+        FloatConst::LongDouble(b) if crate::float80::exp_field(b) != 0x7FFF => {
+            !crate::float80::sign_bit(b) && !crate::float80::is_zero(b)
+        },
+        _ => return None,
+    };
+    Some((format!("f:{c:?}"), positive))
+}
+
+fn log_exp_cmp_key(e: &Expr, protected: &HashSet<String>) -> Option<String> {
+    if !can_drop(e) {
+        return None;
+    }
+    let mut builtin_calls_only = true;
+    crate::opt::walk_expr_ref(e, &mut |node| {
+        if matches!(node, Expr::Call { .. }) && !builtin_log_exp_call(node, protected) {
+            builtin_calls_only = false;
+        }
+    });
+    if !builtin_calls_only {
+        return None;
+    }
+    let Expr::Binop { op, l, r, .. } = e else {
+        return None;
+    };
+    if !matches!(op, BinOp::Le | BinOp::Ge) || l.ty() != r.ty() || !is_float_ty(&l.ty()) {
+        return None;
+    }
+    let (call, other, call_on_left) = if builtin_log_exp_call(l, protected) {
+        (l, r, true)
+    } else if builtin_log_exp_call(r, protected) {
+        (r, l, false)
+    } else {
+        return None;
+    };
+    let (base, call_ty, args) = math_call(call)?;
+    if args.len() != 1 || call_ty != &l.ty() || &args[0].ty() != call_ty {
+        return None;
+    }
+    let (op, family, variable, constant) =
+        match (finite_float_constant(&args[0], call_ty), finite_float_constant(other, call_ty)) {
+            (Some((constant, positive)), None) => {
+                if base.starts_with("log") && !positive {
+                    return None;
+                }
+                (
+                    if call_on_left { swap_log_exp_cmp(*op)? } else { *op },
+                    base,
+                    other.as_ref(),
+                    constant,
+                )
+            },
+            (None, Some((constant, positive))) => {
+                let family = inverse_log_exp_base(base)?;
+                if family.starts_with("log") && !positive {
+                    return None;
+                }
+                (
+                    if call_on_left { *op } else { swap_log_exp_cmp(*op)? },
+                    family,
+                    &args[0],
+                    constant,
+                )
+            },
+            _ => return None,
+        };
+    Some(format!(
+        "{op:?}:{}:{family}:{}:{constant}",
+        call_ty.identity_tag()?,
+        expr_key(variable)?
+    ))
 }
 
 /// 按结果类型选 pow 的裸名：power 用例的 pow 族不走 `__builtin_` 改名

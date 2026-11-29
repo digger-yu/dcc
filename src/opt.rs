@@ -10268,7 +10268,7 @@ fn block_mentions_goto_or_label(list: &[BlockItem]) -> bool {
 }
 
 /// 扫描函数体里的写事实：谁会改、谁被取址、谁进了 asm、谁被 ++/--。
-fn scan_copy_facts_items(
+pub(crate) fn scan_copy_facts_items(
     items: &[BlockItem],
     writes: &mut HashMap<String, Vec<Expr>>,
     addr_taken: &mut std::collections::HashSet<String>,
