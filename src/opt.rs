@@ -8341,6 +8341,7 @@ struct FwdCtx {
     asm_mentioned: std::collections::HashSet<String>,
     automatic_names: std::collections::HashSet<String>,
     pointer_targets: HashMap<String, std::collections::HashSet<String>>,
+    fresh_pointers: std::collections::HashSet<String>,
     call_exposed: std::collections::HashSet<String>,
     opaque_call: bool,
     nondistinct_symbols: std::collections::HashSet<String>,
@@ -8630,6 +8631,19 @@ fn mem_update_facts(
     }
 }
 
+fn mem_fresh_allocation_disjoint(old_key: &str, new_key: &str, ctx: &FwdCtx) -> bool {
+    // 新分配对象不会覆盖调用前仍有效的形参对象。
+    let (Some(old_pointer), Some(new_pointer)) =
+        (mem_indirect_key_root(old_key), mem_indirect_key_root(new_key))
+    else {
+        return false;
+    };
+    old_pointer != new_pointer
+        && ctx.param_names.contains(old_pointer)
+        && ctx.stable.contains(old_pointer)
+        && ctx.fresh_pointers.contains(new_pointer)
+}
+
 fn mem_keep_on_store(
     old_key: &str,
     old_val: &MemVal,
@@ -8640,6 +8654,7 @@ fn mem_keep_on_store(
     if mem_direct_roots_disjoint(old_key, new_key, ctx)
         || mem_keys_disjoint(old_key, new_key)
         || mem_strict_alias_disjoint(old_key, new_key, ctx)
+        || mem_fresh_allocation_disjoint(old_key, new_key, ctx)
     {
         return true;
     }
@@ -8797,6 +8812,20 @@ fn type_has_pointer(ty: &Type, depth: u8) -> bool {
         | Type::Vector(elem, _) => type_has_pointer(&elem.base, depth + 1),
         _ => false,
     }
+}
+
+fn is_fresh_allocation_value(e: &Expr, allocation_functions: &HashSet<String>) -> bool {
+    let mut e = e;
+    while let Expr::Cast { e: inner, .. } = e {
+        e = inner;
+    }
+    let Expr::Call { callee, .. } = e else {
+        return false;
+    };
+    let Expr::Ident { name, .. } = callee.as_ref() else {
+        return false;
+    };
+    matches!(callee.ty(), Type::Func(..)) && allocation_functions.contains(&name.name)
 }
 
 fn pointer_value_targets(
@@ -9873,6 +9902,29 @@ impl StaticZeroScan<'_> {
 /// 只在**直线**上成立：循环让事实在回边上失效，所以循环的条件与体一律不代、
 /// 进出都清表；有 goto/标号的函数整个放弃（跳转可以绕过存储）。
 fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
+    let mut allocation_functions: HashSet<String> =
+        ["malloc", "calloc", "__builtin_malloc", "__builtin_calloc"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+    for decl in &module.source().decls {
+        let Decl::Func(f) = decl else { continue };
+        let names: Vec<String> = [
+            Some(f.name.name.clone()),
+            f.alias_name.clone(),
+            f.asm_label.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if f.is_malloc {
+            allocation_functions.extend(names);
+        } else if f.body.is_some() || f.alias_name.is_some() || f.asm_label.is_some() {
+            for name in names {
+                allocation_functions.remove(&name);
+            }
+        }
+    }
     let static_zero = static_zero_scalar_values(module.source());
     let rt_names: std::collections::HashSet<String> = KNOWN_RETURNS_TWICE
         .iter()
@@ -10022,6 +10074,30 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
             })
             .cloned()
             .collect();
+        let fresh_pointers = body
+            .items
+            .iter()
+            .filter_map(|item| {
+                let BlockItem::Decl(Decl::Var(v)) = item else {
+                    return None;
+                };
+                let name = &v.name.name;
+                (automatic_names.contains(name)
+                    && v.init
+                        .as_ref()
+                        .is_some_and(|init| is_fresh_allocation_value(init, &allocation_functions))
+                    && writes.get(name).is_none_or(Vec::is_empty)
+                    && var_types.get(name).is_some_and(|ty| {
+                        matches!(ty, Type::Ptr(_))
+                            && pointer_origin_addr_space(ty) == Some(AddrSpace::None)
+                    })
+                    && !addr_taken.contains(name)
+                    && !asm_mentioned.contains(name)
+                    && !incdec.contains(name)
+                    && !volatile_names.contains(name))
+                .then(|| name.clone())
+            })
+            .collect();
         let ctx = FwdCtx {
             stable,
             decl_counts,
@@ -10031,6 +10107,7 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
             asm_mentioned,
             automatic_names,
             pointer_targets,
+            fresh_pointers,
             call_exposed,
             opaque_call,
             nondistinct_symbols: function_nondistinct,
@@ -23334,6 +23411,82 @@ mod tests {
         static_zero_scalar_values(module.source())
             .into_keys()
             .collect()
+    }
+
+    fn assert_memory_forward_condition(src: &str, expected: Option<bool>) {
+        let (prog, diags) = crate::parser::parse(src.as_bytes(), "<memory-forward-test>");
+        let errs: Vec<String> = diags
+            .iter()
+            .filter(|d| matches!(d.sev, crate::diagnostics::Severity::Error))
+            .map(|d| d.msg.clone())
+            .collect();
+        assert!(errs.is_empty(), "夹具不该有错：{errs:?}\n源：{src}");
+        let (mut module, _) = ir::lower(prog).expect("lower");
+        forward_memory_values(&mut module, true);
+        let f = module
+            .source()
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Func(f) if f.name.name == "foo" => Some(f),
+                _ => None,
+            })
+            .expect("foo");
+        let cond = f
+            .body
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .find_map(|item| match item {
+                BlockItem::Stmt(Stmt::If { cond, .. }) => Some(cond),
+                _ => None,
+            })
+            .expect("if");
+        let cond = fold_expr(cond.clone(), false);
+        match expected {
+            Some(value) => assert!(
+                matches!(cond, Expr::Int { v, .. } if v == i128::from(value)),
+                "条件折叠结果不对：{cond:?}"
+            ),
+            None => assert!(!matches!(cond, Expr::Int { .. }), "可能别名的存储不该折叠：{cond:?}"),
+        }
+    }
+
+    #[test]
+    fn memory_forwarding_keeps_values_across_fresh_allocation_stores() {
+        let prefix = "extern void *malloc(unsigned long); extern void *calloc(unsigned long, unsigned long);";
+        assert_memory_forward_condition(
+            &format!(
+                "{prefix} void link_error(void); void foo(int *p) {{ int *q = (int *)malloc(sizeof(int)); *p = 1; *q = 2; if (*p != 1) link_error(); }}"
+            ),
+            Some(false),
+        );
+        assert_memory_forward_condition(
+            &format!(
+                "{prefix} void link_error(void); void foo(int *p) {{ int *q = calloc(1, sizeof(int)); *p = 1; q[0] = 2; if (*p != 1) link_error(); }}"
+            ),
+            Some(false),
+        );
+        assert_memory_forward_condition(
+            "extern void *allocate(unsigned long) __attribute__((malloc)); void link_error(void); void foo(int *p) { int *q = allocate(sizeof(int)); *p = 1; *q = 2; if (*p != 1) link_error(); }",
+            Some(false),
+        );
+
+        let cases = [
+            format!("{prefix} void link_error(void); void foo(int *p) {{ int *q = malloc(sizeof(int)); int *r = q; *p = 1; *r = 2; if (*p != 1) link_error(); }}"),
+            format!("{prefix} void link_error(void); void foo(int *p) {{ int *q = malloc(sizeof(int)); q = p; *p = 1; *q = 2; if (*p != 1) link_error(); }}"),
+            format!("{prefix} void link_error(void); void foo(int *p) {{ int *q = malloc(sizeof(int)); p = q; *p = 1; *q = 2; if (*p != 1) link_error(); }}"),
+            format!("{prefix} void link_error(void); void foo(int *p) {{ int *q = malloc(sizeof(int)); int **r = &q; (void)r; *p = 1; *q = 2; if (*p != 1) link_error(); }}"),
+            format!("{prefix} void link_error(void); void foo(int *p) {{ int *volatile q = malloc(sizeof(int)); *p = 1; *q = 2; if (*p != 1) link_error(); }}"),
+            "extern void *allocate(unsigned long); void link_error(void); void foo(int *p) { int *q = allocate(sizeof(int)); *p = 1; *q = 2; if (*p != 1) link_error(); }".to_string(),
+            "extern void *realloc(void *, unsigned long); void link_error(void); void foo(int *p) { int *q = realloc(p, sizeof(int)); *p = 1; *q = 2; if (*p != 1) link_error(); }".to_string(),
+            "extern int *identity(int *); void link_error(void); void foo(int *p) { int *(*malloc)(int *) = identity; int *q = malloc(p); *p = 1; *q = 2; if (*p != 1) link_error(); }".to_string(),
+            "int *saved; static int *malloc(unsigned long n) { (void)n; return saved; } void link_error(void); void foo(int *p) { saved = p; int *q = malloc(sizeof(int)); *p = 1; *q = 2; if (*p != 1) link_error(); }".to_string(),
+        ];
+        for src in cases {
+            assert_memory_forward_condition(&src, None);
+        }
     }
 
     fn assert_pointer_origin_condition(src: &str, expected: Option<bool>) {
