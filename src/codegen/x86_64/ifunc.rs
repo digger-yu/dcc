@@ -961,6 +961,18 @@ impl Codegen {
     /// 写进 GOT / 完成 IRELATIVE —— 这正是「IFUNC 符号 `st_value` 指向真 resolver 体」
     /// 与「运行时真的选中了非 default 变体」两件事的实现点。
     pub fn emit_resolver_body(&mut self, cb: &CloneBase) {
+        // D330: 合成体**不在任何用户函数体内**, 而 `ext_home_saves` / `home_overrides`
+        // 是「正在编译的那个函数」的 ABI 状态 —— 它们只在**下一个函数开头**被清
+        // (`emit/functions.rs` 的 `self.ext_home_saves.clear()`), 而
+        // `emit_ifunc_synthesis` 跑在所有函数之后, 于是这里继承的是最后一个函数的表。
+        // 后果不是多余两条指令而是崩溃：`persist_ext_homes()` 会照那张表发
+        // `mov %r8,-0xc8(%r13)`, 而 resolver 没有 prologue、也就没有帧基 `%r13`;
+        // ld.so 在重定位阶段调 resolver 时那一刻 %r13 根本不是栈基 ⇒ SIGSEGV。
+        // 实测 `tests/fixtures/c/attr_target_clones_selected.c`：`-O0` rc=0,
+        // `-O2`/`-O3` rc=139 —— 寄存器分配是否让那张表非空正由优化档决定,
+        // 所以「-O0 恰好为空」从来不是正确性, 只是运气。
+        let homes = std::mem::take(&mut self.ext_home_saves);
+        let overrides = std::mem::take(&mut self.home_overrides);
         let name = cb.resolver_sym();
         self.align(16);
         let start = self.pos();
@@ -1050,6 +1062,9 @@ impl Codegen {
                  that can only return the default body is the defect this module exists to fix",
             );
         }
+        // 交回上下文：合成 resolver 之后的发射（若有）仍属于它自己的函数。
+        self.ext_home_saves = homes;
+        self.home_overrides = overrides;
     }
 
     /// `.text` 尾部的全部合成：CPUID 缓存 + init 函数 + 每个克隆基名的 resolver。
@@ -1274,7 +1289,7 @@ impl Codegen {
                 format!("__builtin_cpu_is(\"{name}\"): invalid parameter"),
                 lit_span,
                 format!(
-                    "gcc 13.3 accepts exactly these {} names (measured one by one): {}",
+                    "the reference gcc accepts exactly these {} names (measured one by one): {}",
                     cpu_isa::CPU_IS_NAMES.len(),
                     cpu_isa::cpu_is_names().join(", ")
                 ),

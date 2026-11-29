@@ -176,15 +176,17 @@ impl Riscv64Codegen {
             return;
         }
 
-        // 聚合类型返回 > 16 字节, 走 sret (隐藏 a0 = sret slot)
-        // 限制: 仅 caller 分配 <sret> local, callee 写到 [a0]
+        // dcc 内部 ABI: 聚合类型返回统一走 sret (隐藏 a0 = 目标缓冲区指针),
+        // caller 与 callee 对任意大小聚合都采用同一约定。
+        // 隐藏指针必须在实参求值之后、jal 之前才写入 a0, 因为实参
+        // 求值会把临时值放在 a0 (scratch), 会覆盖先写的 &sret。
         let mut sret_reg_idx = 0usize;
-        let needs_sret = is_aggregate(&expr.ty) && aggregate_size(&expr.ty).is_some_and(|s| s > 16);
+        let mut sret_off = 0i32;
+        let needs_sret = is_aggregate(&expr.ty) && aggregate_size(&expr.ty).is_some();
         if needs_sret {
             let size = aggregate_size(&expr.ty).unwrap();
             let aligned = (size + 15) & !15;
-            let off = self.alloc_local("<sret>", aligned as i32);
-            self.mov_a0_sp_off(off);
+            sret_off = self.alloc_local("<sret>", aligned as i32);
             sret_reg_idx = 1;
         }
 
@@ -193,37 +195,72 @@ impl Riscv64Codegen {
         //       sw t0, off(sp)     => S-type, imm[11:5]|rs2|rs1|010|imm[4:0]|0100011
         // 限制: 偏移 12-bit 对齐, 否则需 auipc 序列
         let mut stack_arg_off = self.frame_bytes;
+        // 两趟放置: gen_expr 恒把结果放 a0 (scratch) 且可能算坏 a0..a7, 若把
+        // 已就位的实参留在目标寄存器里再求值下一个会被覆写 (arg0 在 a0 时尤甚)。
+        // 因此先把每个寄存器实参 spill 到独立栈槽, 全部求值完再统一装入 ABI 寄存器。
+        let spill_base = self.alloc_local("<cspill>", (args.len() as i32) * 8 + 8);
         for (i, arg) in args.iter().enumerate() {
+            let target = sret_reg_idx + i;
+            let slot = spill_base + (i as i32) * 8;
             if is_aggregate(&arg.ty) {
+                // 聚合按值 (dcc 内部): 传指向调用方对象的指针, 仍占一个目标槽。
                 if let ExprKind::Local(ref n) = arg.kind {
                     if let Some(&off) = self.locals.get(n) {
-                        let target_reg = (10 + sret_reg_idx + i) as u8;
-                        self.mov_a_reg_sp_off(target_reg, off);
-                        continue;
+                        self.mov_a_reg_sp_off(10, off); // a0 = &local
+                    } else {
+                        self.li_a0(0);
                     }
+                } else {
+                    self.gen_expr(arg); // 其它形态: gen_expr 把地址放 a0
                 }
-                let target_reg = (10 + sret_reg_idx + i) as u8;
-                self.li_reg(target_reg, 0);
-            } else if sret_reg_idx + i >= 8 {
-                // varargs: 溢出的实参压栈 (最小)
-                self.gen_expr(arg);
-                if let ValueType::Float { bits } = &arg.ty {
+                if target >= 8 {
+                    self.emit_sd(10, 2, stack_arg_off);
+                    stack_arg_off += 8;
+                } else {
+                    self.emit_sd(10, 2, slot);
+                }
+            } else if let ValueType::Float { bits } = &arg.ty {
+                self.gen_expr(arg); // 结果在 fa0
+                if target >= 8 {
                     if *bits <= 32 {
                         self.emit_fsw(10, 2, stack_arg_off);
                     } else {
                         self.emit_fsd(10, 2, stack_arg_off);
                     }
+                    stack_arg_off += 8;
+                } else if *bits <= 32 {
+                    self.emit_fsw(10, 2, slot);
                 } else {
-                    self.store_a0(stack_arg_off);
+                    self.emit_fsd(10, 2, slot);
                 }
-                stack_arg_off += 8;
             } else {
-                self.gen_expr(arg);
-                if let ValueType::Float { bits } = &arg.ty {
-                    self.mv_fa_reg((sret_reg_idx + i) as u8, *bits);
+                self.gen_expr(arg); // 结果在 a0
+                if target >= 8 {
+                    self.emit_sd(10, 2, stack_arg_off);
+                    stack_arg_off += 8;
                 } else {
-                    self.mv_a_reg((sret_reg_idx + i) as u8);
+                    self.emit_sd(10, 2, slot);
                 }
+            }
+        }
+        // pass2: 把 spill 槽装入目标寄存器 (此后无后续 gen_expr 覆写)。
+        for (i, arg) in args.iter().enumerate() {
+            let target = sret_reg_idx + i;
+            if target >= 8 {
+                continue; // 溢出实参已在 outgoing 区, 无需装寄存器
+            }
+            let slot = spill_base + (i as i32) * 8;
+            let tr = (10 + target) as u8;
+            if is_aggregate(&arg.ty) {
+                self.emit_ld(tr, 2, slot); // 载入指针
+            } else if let ValueType::Float { bits } = &arg.ty {
+                if *bits <= 32 {
+                    self.emit_flw(tr, 2, slot);
+                } else {
+                    self.emit_fld(tr, 2, slot);
+                }
+            } else {
+                self.emit_ld(tr, 2, slot);
             }
         }
 
@@ -231,6 +268,10 @@ impl Riscv64Codegen {
             ExprKind::Local(ref n) => n.clone(),
             _ => "unknown".to_string(),
         };
+        // 实参已全部就位 (各自 target 寄存器), 现在才把隐藏 sret 指针放入 a0。
+        if needs_sret {
+            self.mov_a0_sp_off(sret_off);
+        }
         self.emit_jal_to(&callee_final);
     }
 }

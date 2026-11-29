@@ -1,8 +1,15 @@
+#pragma once
 // <ranges> - dcc++ C++ 标准库 (C++20, M18, 简化子集)
 //
 // std::ranges / std::views 提供 filter / transform / take / reverse.
 // 简化: view 内部先把元素 collect 到 dccpp_view 缓冲区, 不做真
 // lazy. 这与 C++20 ranges 语义不同, 但能覆盖 80% 真实使用.
+//
+// D183-1 (自包含): 本头用 `::size_t` (dccpp_view_* 与 size()/at()) 与
+// `memcpy` (at() 里把元素按字节取出), 两者都必须自己拉进来.
+
+#include "cstddef"
+#include "cstring"
 
 extern "C" {
     struct dccpp_view;
@@ -24,6 +31,15 @@ namespace std {
     namespace views {
         /* ranges::filter_view 简化: 直接接收 int 元素 + 谓词.
            view 在析构时 free. */
+        //
+        // D183-2 (签名/可用性一致性): 这些 view 是**独占所有权**句柄 (析构里
+        // dccpp_view_free), 所以拷贝必须禁用; 但 `std::ranges::filter(...)` 这类
+        // 工厂要**按值返回**它们. C++14 的按值返回仍要求存在一个可用的拷贝/移动
+        // 构造 (即便最终被拷贝消除 elide 掉), 只写 `= delete` 而没有移动构造时
+        // g++ 直接 "error: use of deleted function
+        // 'std::views::filter_view::filter_view(const std::views::filter_view&)'".
+        // 修法是按 RAII 独占句柄的标准形状补**移动构造/移动赋值** (转移所有权 +
+        // 源置空), 而不是把拷贝放开造成 double free.
         class filter_view {
         public:
             filter_view() : v_(0) {}
@@ -33,6 +49,15 @@ namespace std {
             ~filter_view() { if (v_) dccpp_view_free(v_); }
             filter_view(const filter_view&) = delete;
             filter_view& operator=(const filter_view&) = delete;
+            filter_view(filter_view&& other) : v_(other.v_) { other.v_ = 0; }
+            filter_view& operator=(filter_view&& other) {
+                if (this != &other) {
+                    if (v_) dccpp_view_free(v_);
+                    v_ = other.v_;
+                    other.v_ = 0;
+                }
+                return *this;
+            }
 
             size_t size() const { return dccpp_view_size(v_); }
             int    empty() const { return dccpp_view_empty(v_); }
@@ -54,6 +79,15 @@ namespace std {
             ~transform_view() { if (v_) dccpp_view_free(v_); }
             transform_view(const transform_view&) = delete;
             transform_view& operator=(const transform_view&) = delete;
+            transform_view(transform_view&& other) : v_(other.v_) { other.v_ = 0; }
+            transform_view& operator=(transform_view&& other) {
+                if (this != &other) {
+                    if (v_) dccpp_view_free(v_);
+                    v_ = other.v_;
+                    other.v_ = 0;
+                }
+                return *this;
+            }
 
             size_t size() const { return dccpp_view_size(v_); }
             int    at(size_t i) const {
@@ -72,6 +106,15 @@ namespace std {
             ~take_view() { if (v_) dccpp_view_free(v_); }
             take_view(const take_view&) = delete;
             take_view& operator=(const take_view&) = delete;
+            take_view(take_view&& other) : v_(other.v_) { other.v_ = 0; }
+            take_view& operator=(take_view&& other) {
+                if (this != &other) {
+                    if (v_) dccpp_view_free(v_);
+                    v_ = other.v_;
+                    other.v_ = 0;
+                }
+                return *this;
+            }
 
             size_t size() const { return dccpp_view_size(v_); }
             int    at(size_t i) const {
@@ -90,6 +133,15 @@ namespace std {
             ~reverse_view() { if (v_) dccpp_view_free(v_); }
             reverse_view(const reverse_view&) = delete;
             reverse_view& operator=(const reverse_view&) = delete;
+            reverse_view(reverse_view&& other) : v_(other.v_) { other.v_ = 0; }
+            reverse_view& operator=(reverse_view&& other) {
+                if (this != &other) {
+                    if (v_) dccpp_view_free(v_);
+                    v_ = other.v_;
+                    other.v_ = 0;
+                }
+                return *this;
+            }
 
             size_t size() const { return dccpp_view_size(v_); }
             int    at(size_t i) const {

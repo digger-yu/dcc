@@ -102,6 +102,8 @@ g++ 原生构建运行得到的**退出码 + stdout** 与 dcc 产物（`dcc -c` 
 逐行相等才算通过；只看退出码会放过"算错了但没触发断言"的情况。
 主机没有 g++ 时整组打印跳过说明后 `return`（不误报失败）。
 
+> 小节标题沿用历史的「五主题」叫法，实际主题族已增到 7 个目录（下表逐项列出）；
+> 「判据」列只点出该族代表性形态，逐条清单以 `tests/fixtures/` 磁盘为准。
 下表全部行号为 `tests/cpp_abi_gcc_cross_check.rs` 的实测位置（生成器会用
 `ABI-CITE-STALE` 校验这些引用是否仍然指到对应的 `fn` 定义行与 `check_group()` 调用行）：
 
@@ -136,7 +138,7 @@ g++ 原生构建运行得到的**退出码 + stdout** 与 dcc 产物（`dcc -c` 
 是硬编码常量，发现未登记的新组会直接把该元测试跑红。真实路径是三步：
 
 1. 建目录 `tests/fixtures/cpp_abi_<主题>/` 并放入至少一条自报观察值的 `.cpp` 夹具
-   （`check_group()` 对空目录断言失败，见 `:159`）。
+   （`check_group()` 对空目录断言失败，见 `:171`）。
 2. 在 `tests/cpp_abi_gcc_cross_check.rs` 里写 `#[test] fn cpp_abi_<主题>_group()`
    并让它调用 `check_group("cpp_abi_<主题>")`，同时把同一个组名加进
    `cpp_abi_groups_are_all_covered` 的 `COVERED` 常量。两步缺一不可：
@@ -261,10 +263,10 @@ fixture 列的记录约定：`(inline)` = 源码在函数体内联构造、没�
 | integration/c_pp_cache.rs | 1 | yes |
 | integration/c_abi_vararg.rs | 41 | yes |
 | integration/c_link_debug.rs | 86 | yes |
-| integration/c_cross.rs | 87 | yes |
-| integration/c_sanitizer.rs | 61 | yes |
-| integration/cpp_lang.rs | 84 | yes |
-| integration/cpp_stdlib.rs | 8 | yes |
+| integration/c_cross.rs | 84 | yes |
+| integration/cpp_lang.rs | 263 | yes |
+| integration/cpp_stdlib.rs | 1 | yes |
+| integration/cpp_native.rs | 2 | yes |
 | integration/cpp_runtime.rs | 48 | yes |
 | integration/opt.rs | 103 | yes |
 | integration/opt_licm.rs | 8 | yes |
@@ -312,6 +314,7 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/c_lang.rs` | `switch_range_comparison_correctness` | \`fixtures/c/switch_range_correctness.c\` | run | T0 · cfg(unix) |
 | `tests/integration/c_lang.rs` | `case_label_inside_if_then_block_with_else` | (inline) | run | T0 · cfg(unix) |
 | `tests/integration/c_lang.rs` | `indirect_call_assignment_preserves_lvalue_address` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `index_deref_base_uses_value_not_address` | \`fixtures/c/d80_index_deref_base_value_vs_address.c\` | run | T0 · cfg(unix) |
 | `tests/integration/c_lang.rs` | `function_typedef_parses` | (inline) | compile | T0 |
 | `tests/integration/c_lang.rs` | `restrict_parameter_parses` | (inline) | compile | T0 |
 | `tests/integration/c_lang.rs` | `comma_pointer_declarators_parse` | (inline) | compile | T0 |
@@ -486,7 +489,7 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/c_lang.rs` | `ld_global_read_long_double_uses_80bit_load_and_exact_data` | \`fixtures/c/ld_global_read.c\` | compile | T0 · cfg(unix) |
 | `tests/integration/c_lang.rs` | `permissive_implicit_function_decl_warns_and_continues` | (inline) | compile | T0 |
 | `tests/integration/c_lang.rs` | `permissive_unknown_typedef_warns` | (inline) | compile | T0 |
-| `tests/integration/c_lang.rs` | `unknown_variable_read_is_not_implicit_function_warning` | (inline) | compile | T0 |
+| `tests/integration/c_lang.rs` | `unknown_variable_read_asks_name_lookup_not_implicit_function` | (inline) | compile | T0 |
 | `tests/integration/c_lang.rs` | `user_warning_does_not_break_compile` | \`fixtures/c/user_diag.c\` | compile | T0 |
 | `tests/integration/c_lang.rs` | `deep_right_nested_binops_stay_decodable_and_correct` | (inline) | run | T0 |
 | `tests/integration/c_lang.rs` | `nested_vla_upvar_capture_matches_gcc_at_all_levels` | \`fixtures/opt/nested_vla_upvar_capture.c\` | cross-check | T0 |
@@ -623,7 +626,7 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/c_asm.rs` | `asm_template_modifiers_compile_and_run` | \`fixtures/asm/asm_template_modifiers.c\` | run | T0 |
 | `tests/integration/c_asm.rs` | `asm_raw_modifiers_p_a_text_output` | \`fixtures/asm/asm_raw_modifiers.c\` | compile | T0 |
 | `tests/integration/c_asm.rs` | `asm_warning_location_maps_to_real_source_line` | \`fixtures/asm/asm_warn_loc.h\` \`fixtures/asm/asm_warn_loc.c\` | compile | T0 |
-| `tests/integration/c_asm.rs` | `asm_warning_location_stable_across_header_cache_replay` | \`fixtures/asm/asm_warn_loc.h\` \`fixtures/asm/asm_warn_loc.c\` | compile | T0 |
+| `tests/integration/c_asm.rs` | `asm_warning_location_stable_across_header_cache_replay` | \`fixtures/asm/asm_warn_loc.h\` \`fixtures/asm/asm_warn_loc.c\` | run | T0 |
 | `tests/integration/c_asm.rs` | `asm_unsupported_instructions_error_not_nop` | \`fixtures/asm/asm_unsupported_error.h\` | compile | T0 |
 | `tests/integration/c_asm.rs` | `asm_seg_prefix_and_modifiers_runtime` | \`fixtures/asm/asm_seg_prefix_percpu.c\` | run | T0 · cfg(unix) |
 | `tests/integration/c_asm.rs` | `byte_level_asm_nop_encoding` | (inline) | compile | T0 · cfg(unix) |
@@ -1176,7 +1179,7 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/c_link_debug.rs` | `comdat_group_constants_defined` | (inline) | compile | T0 |
 | `tests/integration/c_link_debug.rs` | `vdso_auto_detect_and_embed` | (inline) | compile | T0 · cfg(unix) |
 | `tests/integration/c_link_debug.rs` | `vdso_embed_note_section_verification` | (inline) | compile | T0 · cfg(unix) |
-| `tests/integration/c_link_debug.rs` | `btf_qualifier_records_and_strtab_track_qualified_declarations` | \`fixtures/c/btf_qualifiers.c\` | compile | T0 · cfg(unix) |
+| `tests/integration/c_link_debug.rs` | `btf_qualifier_records_and_strtab_track_qualified_declarations` | \`fixtures/c/btf_qualifiers.c\` | run | T0 · cfg(unix) |
 | `tests/integration/c_link_debug.rs` | `cfi_directives_survive_asm_text_and_eh_frame_chain` | \`fixtures/c/cfi_directives.c\` | compile | T0 · cfg(unix) |
 | `tests/integration/c_link_debug.rs` | `shf_merge_strings_flags_and_payload_are_read_from_section_headers` | \`fixtures/c/shf_merge_strings.c\` | compile | T0 · cfg(unix) |
 | `tests/integration/c_link_debug.rs` | `tls_model_attr_fixture_lays_out_tbss_and_emits_tlsdesc_on_a64` | \`fixtures/c/tls_model_attr.c\` | compile | T0 · cfg(unix) |
@@ -1374,7 +1377,7 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/cpp_lang.rs` | `cpp_template_depth_ok` | \`fixtures/cpp/template_depth.cpp\` | compile | T0 · cfg(unix) |
 | `tests/integration/cpp_lang.rs` | `cpp_template_depth_limit_rejected` | (inline) | compile | T0 · cfg(unix) |
 | `tests/integration/cpp_lang.rs` | `cpp_sfinae_smoke` | \`fixtures/cpp/sfinae.cpp\` | cross-check | T0 · cfg(unix) |
-| `tests/integration/cpp_lang.rs` | `cpp_enhanced_sfinae_void_t_layer` | \`fixtures/cpp/enhanced_sfinae.cpp\` | compile | T0 · cfg(unix) |
+| `tests/integration/cpp_lang.rs` | `cpp_enhanced_sfinae_void_t_layer` | \`fixtures/cpp/enhanced_sfinae.cpp\` | cross-check | T0 · cfg(unix) |
 | `tests/integration/cpp_lang.rs` | `cpp_g11_template_templates_recognized_not_lowered` | \`fixtures/cpp/g11_template_templates.cpp\` | compile | T0 · cfg(unix) |
 | `tests/integration/cpp_lang.rs` | `cpp_new_arr_mangler` | \`fixtures/cpp/new_arr_mangler.cpp\` | compile | T0 · cfg(unix) |
 | `tests/integration/cpp_lang.rs` | `cpp_new_array_alloc` | \`fixtures/cpp/new_array_alloc.cpp\` | compile | T0 · cfg(unix) |
@@ -1398,6 +1401,11 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/cpp_lang.rs` | `cpp_namespace_typedef_qualify_name_consistent` | (inline) | compile | T3 · cfg(feature = "legacy-strip-debug") |
 | `tests/integration/cpp_lang.rs` | `cpp_switch_case_prefix_exact_gcc_cross_check` | \`fixtures/cpp/switch_case_prefix_exact.cpp\` | cross-check | T0 · cfg(unix) |
 | `tests/integration/cpp_lang.rs` | `cpp_long_mul_wide_const_gcc_cross_check` | \`fixtures/cpp/long_mul_wide_const.cpp\` | cross-check | T0 · cfg(unix) |
+| `tests/integration/cpp_lang.rs` | `cpp_functional_cast_gcc_cross_check` | \`fixtures/cpp/functional_cast.cpp\` | cross-check | T0 · cfg(unix) |
+| `tests/integration/cpp_lang.rs` | `cpp_leading_attributes_gcc_cross_check` | \`fixtures/cpp/leading_attributes.cpp\` | cross-check | T0 · cfg(unix) |
+| `tests/integration/cpp_lang.rs` | `cpp_auto_ptr_deduction_gcc_cross_check` | \`fixtures/cpp/auto_ptr_deduction.cpp\` | cross-check | T0 · cfg(unix) |
+| `tests/integration/cpp_lang.rs` | `cpp_template_id_as_value_gcc_cross_check` | \`fixtures/cpp/template_id_as_value.cpp\` | cross-check | T0 · cfg(unix) |
+| `tests/integration/cpp_lang.rs` | `cpp_static_assert_concat_message_gcc_cross_check` | \`fixtures/cpp/static_assert_concat_message.cpp\` | cross-check | T0 · cfg(unix) |
 | `tests/integration/cpp_lang.rs` | `cpp_coroutine_fat_awaiter_slot_run` | \`fixtures/cpp/coroutine_fat_awaiter_slot.cpp\` | cross-check | T0 · cfg(unix) |
 | `tests/integration/cpp_lang.rs` | `cpp_multi_declarator_local` | \`fixtures/cpp/multi_declarator_local.cpp\` | cross-check | T0 · cfg(unix) |
 | `tests/integration/cpp_lang.rs` | `cpp_multi_declarator_for_init` | \`fixtures/cpp/multi_declarator_for_init.cpp\` | cross-check | T0 · cfg(unix) |
@@ -1459,6 +1467,7 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/cpp_runtime.rs` | `cpp_coroutine_co_await_runtime` | \`fixtures/cpp/coroutine_co_await.cpp\` | cross-check | T0 · cfg(unix) |
 | `tests/integration/cpp_runtime.rs` | `cpp_coroutine_shared_promise_runtime` | \`fixtures/cpp/coroutine_shared_promise.cpp\` | cross-check | T0 · cfg(unix) |
 | `tests/integration/cpp_runtime.rs` | `cpp_global_static_initializers_run` | \`fixtures/cpp/global_static_initializers.cpp\` | cross-check | T0 · cfg(unix) |
+| `tests/integration/cpp_runtime.rs` | `cpp_global_agg_static_init_dtable_run` | \`fixtures/cpp/global_agg_static_init_dtable.cpp\` | cross-check | T0 · cfg(unix) |
 | `tests/integration/cpp_runtime.rs` | `dump_correspondence_report` | (inline) | report-only | T3 · ignored |
 | `tests/integration/cpp_runtime.rs` | `every_defined_entity_is_registered_in_hir` | (inline) | cross-check | T0 |
 | `tests/integration/cpp_runtime.rs` | `every_defined_entity_is_emitted_by_legacy` | (inline) | cross-check | T0 |
@@ -1467,10 +1476,10 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/cpp_runtime.rs` | `hir_dump_exposes_functions_and_stmts` | (inline) | cross-check | T0 |
 | `tests/integration/cpp_runtime.rs` | `help_documents_the_cxx_native_switch` | (inline) | compile | T0 |
 | `tests/integration/cpp_runtime.rs` | `invalid_mode_is_a_hard_error` | (inline) | compile | T0 |
-| `tests/integration/cpp_runtime.rs` | `off_forces_legacy_with_visible_decision_and_summary` | (inline) | compile | T0 |
+| `tests/integration/cpp_runtime.rs` | `off_requests_removed_legacy_backend_with_visible_decision_and_summary` | (inline) | compile | T0 |
 | `tests/integration/cpp_runtime.rs` | `default_and_on_use_the_native_path` | (inline) | compile | T0 |
 | `tests/integration/cpp_runtime.rs` | `on_never_falls_back_silently` | (inline) | compile | T0 |
-| `tests/integration/cpp_runtime.rs` | `auto_fallback_is_visible_in_verbose` | (inline) | compile | T0 |
+| `tests/integration/cpp_runtime.rs` | `auto_has_no_backend_to_fall_back_to` | (inline) | compile | T0 |
 | `tests/integration/cpp_runtime.rs` | `strip_cpp_keywords_is_not_exported_in_default_build` | (inline) | cross-check | T0 · cfg(not(feature = "legacy-strip-debug")) |
 | `tests/integration/cpp_runtime.rs` | `lower_module_remains_accessible_in_default_build` | (inline) | compile | T0 · cfg(not(feature = "legacy-strip-debug")) |
 | `tests/integration/cpp_runtime.rs` | `cpp_strip_keywords_all_removed` | (inline) | compile | T3 · cfg(feature = "legacy-strip-debug") |
@@ -1484,7 +1493,7 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/opt.rs` | `imm32_short_mov_knob_arms_encode_differently_and_agree_in_value` | (inline) | run | T0 |
 | `tests/integration/opt.rs` | `imm_compact_covers_the_hand_written_constructor_sites_too` | (inline) | run | T0 |
 | `tests/integration/opt.rs` | `o2_constant_branch_fold` | (inline) | compile | T0 |
-| `tests/integration/opt.rs` | `parallel_codegen_o2_multi_function` | (inline) | compile | T0 |
+| `tests/integration/opt.rs` | `parallel_codegen_o2_multi_function` | (inline) | run | T0 |
 | `tests/integration/opt.rs` | `vector_binop_non_ident_run_returns_zero` | \`fixtures/c/vec_binop.c\` | run | T0 |
 | `tests/integration/opt.rs` | `vector_global_copy_compiles` | \`fixtures/c/vec_global.c\` | compile | T0 |
 | `tests/integration/opt.rs` | `vector_global_run_returns_zero` | \`fixtures/c/vec_run.c\` | run | T0 |
@@ -1773,6 +1782,13 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/cpp_abi_gcc_cross_check.rs` | `cpp_abi_c_style_decls_group` | \`fixtures/cpp_abi_c_style_decls\` | cross-check | T0 · file-cfg(unix) |
 | `tests/cpp_abi_gcc_cross_check.rs` | `cpp_abi_groups_are_all_covered` | \`fixtures/cpp_abi_virtual\` \`fixtures/cpp_abi_lifecycle\` \`fixtures/cpp_abi_overload\` `+4 more` | compile | T0 · file-cfg(unix) |
 | `tests/cpp_abi_gcc_cross_check.rs` | `cpp_abi_fixtures_are_standard_cxx` | (inline) | cross-check | T0 · file-cfg(unix) |
+| `tests/cpp_mangling_symbol_gap.rs` | `cpp_mangling_fixtures_are_referenced` | \`fixtures/cpp_mangling/link_names.cpp\` | compile | T0 |
+| `tests/cpp_mangling_symbol_gap.rs` | `cpp_mangling_symbol_gap_is_reported` | (inline) | cross-check | T0 |
+| `tests/cpp_native_feature_gap_report.rs` | `script_passes_bash_n` | (inline) | compile | T0 · file-cfg(unix) |
+| `tests/cpp_native_feature_gap_report.rs` | `dry_run_succeeds_and_limits_everything` | (inline) | run | T0 · file-cfg(unix) |
+| `tests/cpp_native_feature_gap_report.rs` | `stale_binary_with_skip_build_hard_errors` | (inline) | run | T0 · file-cfg(unix) |
+| `tests/cpp_native_feature_gap_report.rs` | `fresh_binary_with_skip_build_does_not_error` | (inline) | run | T0 · file-cfg(unix) |
+| `tests/cpp_native_feature_gap_report.rs` | `components_can_be_narrowed` | (inline) | run | T0 · file-cfg(unix) |
 | `tests/disasm_snapshot.rs` | `snapshot_cases_all_pass` | (inline) | compile | T0 |
 | `tests/errors.rs` | `diagnostic_error_snapshots` | (inline) | compile | T0 |
 | `tests/errors.rs` | `e0100_no_input_file_cli` | (inline) | compile | T0 |

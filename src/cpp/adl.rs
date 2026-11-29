@@ -39,9 +39,17 @@ impl AdlResult {
 pub fn collect_adl_namespaces_for_type(ty: &CxxType) -> Vec<String> {
     match ty {
         // Fundamental types have no namespace
-        CxxType::Void | CxxType::Bool | CxxType::Integer { .. } | CxxType::Float { .. } => {
-            Vec::new()
-        },
+        // `Ellipsis` = 形参表里的 `...`, 既不是类型也不是名字, 无命名空间
+        CxxType::Void
+        | CxxType::Bool
+        | CxxType::Integer { .. }
+        | CxxType::Float { .. }
+        | CxxType::Complex(_)
+        | CxxType::Wchar
+        | CxxType::Char16
+        | CxxType::Char32
+        | CxxType::NullPtr
+        | CxxType::Ellipsis => Vec::new(),
 
         // Class type - extract its namespace
         CxxType::Class(class_id) => extract_class_namespace(*class_id),
@@ -61,10 +69,10 @@ pub fn collect_adl_namespaces_for_type(ty: &CxxType) -> Vec<String> {
         },
 
         // Pointer/Reference/Array - recurse into inner type
-        CxxType::Pointer(inner)
-        | CxxType::LValueRef(inner)
-        | CxxType::RValueRef(inner)
-        | CxxType::Array(inner, _) => collect_adl_namespaces_for_type(inner),
+        CxxType::Pointer { to: inner, .. }
+        | CxxType::LValueRef { to: inner, .. }
+        | CxxType::RValueRef { to: inner, .. }
+        | CxxType::Array { to: inner, .. } => collect_adl_namespaces_for_type(inner),
 
         // Alias and complex types - skip for now
         CxxType::Alias(_) | CxxType::Function { .. } | CxxType::MemberPointer { .. } => Vec::new(),
@@ -99,14 +107,15 @@ pub fn collect_adl_namespaces(args: &[(&str, &CxxType)]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cpp::sema::CxxType;
+    use crate::cpp::sema::{CxxType, IntKind};
 
     #[test]
     fn test_fundamental_no_namespace() {
         assert!(collect_adl_namespaces_for_type(&CxxType::Void).is_empty());
         assert!(collect_adl_namespaces_for_type(&CxxType::Integer {
             bits: 32,
-            signed: true
+            signed: true,
+                    kind: IntKind::canonical(32, true),
         })
         .is_empty());
         assert!(collect_adl_namespaces_for_type(&CxxType::Float { bits: 64 }).is_empty());
@@ -114,9 +123,10 @@ mod tests {
 
     #[test]
     fn test_pointer_recurse() {
-        let int_ptr = CxxType::Pointer(Box::new(CxxType::Integer {
+        let int_ptr = CxxType::ptr(Box::new(CxxType::Integer {
             bits: 32,
             signed: true,
+                    kind: IntKind::canonical(32, true),
         }));
         assert!(collect_adl_namespaces_for_type(&int_ptr).is_empty());
     }

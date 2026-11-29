@@ -45,7 +45,8 @@
 - `cpp_abi_` 前缀仅出现在 `cpp_abi_<主题>/` 目录族
 
 扩展名与目录必须一致（`check_fixtures.sh` 的 `DIR-MISMATCH` 项）：`c/` 内不得有 `.cpp`，
-`cpp/` 与 `cpp_abi_*/` 内不得有 `.c`，`asm/` 内只允许 `asm_*` 前缀。
+`cpp/` 与 `cpp_abi_*/` 内不得有 `.c`，`asm/` 内只允许 `asm_*` 前缀（`asm/parity/` 子目录
+除外——那是汇编对拍的整目录 glob 语料，golden 名按 `<triple>_<base>.sha256` 锁定，见 第 4 节）。
 
 ---
 
@@ -79,7 +80,7 @@
 |------|----------|
 | `corpus/` | 二进制样本，按 第 3 节 规则 4 整目录豁免 |
 | `gcc_tools/` | libiberty 探测组合，由 `scripts/*.sh` 与 GCC 源树用例消费 |
-| `asm/parity/` | 汇编对拍语料：`scripts/check_asm_text_parity.sh` **整目录枚举**它（`CORPUS` 默认值），磁盘上逐个 `.c` 不出现在任何字面量里 —— 与 `gcc_tools/` 同一条理由。此前未登记，代价是 Tier 0（`make test`）长期挂着 30 条 `UNREFERENCED` + 30 条 `DIR-MISMATCH` 的假红（exit=1），把下一个真问题埋进噪声里；现已登记并记录于此 |
+| `asm/parity/` | 汇编对拍语料：「`-c` 直产 vs `-S --asm-fallback=gas`」专用语料（含 `known_g4_bugs/` 子目录），由 `scripts/check_asm_text_parity.sh` **整目录枚举**它（`CORPUS` 默认值，并以 `SOURCES=("$CORPUS"/*.c)` 做整目录 glob）；磁盘上逐个 `.c` 不出现在任何字面量里 —— 与 `gcc_tools/` 同一条理由，等价于「整目录被该门禁引用」。此前未登记，代价是 Tier 0（`make test`）长期挂着 30 条 `UNREFERENCED` + 30 条 `DIR-MISMATCH` 的假红（exit=1），把下一个真问题埋进噪声里；现已登记并记录于此。`asm/` 其余文件仍受 第 5 节 `asm_*` 前缀与逐个引用约束 |
 | `probe/` | 后端探针，归 backend 案，不由本体系索引 |
 | `errors/` | `eNNNN.c`/`wNNNN.c` + `*.stderr.snap` 的路径由 `tests/errors.rs` 的 `ErrorCase{name, fixture_ext}` **动态拼接**，逐个文件不出现在字面量中；动态名匹配（Pattern-D）已把它们标进 REFERENCED，白名单只是双保险，避免快照件与负向件被误报 |
 | `cpp_abi_{template,eh,rtti,virtual,overload,lifecycle}/` | GCC 差分 ABI 夹具族，由 `tests/cpp_abi_gcc_cross_check.rs` 按**目录名**动态发现（`cpp_abi_groups_are_all_covered`），等价于「整目录被 `check_group()` 引用」（见 第 3 节）；豁免途径是 `is_whitelisted()` 的 `cpp_abi_*` 前缀匹配 |
@@ -127,8 +128,9 @@ C++ 侧同理：语义属模板等**语言面**的补测进 `cpp_lang.rs`，不�
   `builtin_lowlevel.c` 语义重复」进 `_archive/c/`，所以在 `c/` 里按新名 `builtin_lowlevel_simple.c`
   找不到它是正常的（历史件仍在 `_archive/c/`，禁止引用）。
 - 规则从此生效：**新增 `m\d+_` 前缀 = `FORBIDDEN-NAME` 硬失败**（相对 `git ls-tree HEAD` 的增量判定）。
-- **测试函数名**（`fn m27_attr_alias…`）的改名归
-  [`docs/cpp_test_naming_unification_plan.md`](../../docs/cpp_test_naming_unification_plan.md)；
+- **测试函数名**（`fn m27_attr_alias…`）的改名原载
+  `docs/cpp_test_naming_unification_plan.md`（该「修复过程记录」类文档已随上游 docs 清理
+  退役，见 `docs/architecture.md` 的「退役计划文档的引用归口」）；结论以本文与代码注释为准：
   若 `fn m27_*` 与新夹具名不一致，允许，但必须能在 `docs/test_coverage.md` 索引里检索到。
 
 ---

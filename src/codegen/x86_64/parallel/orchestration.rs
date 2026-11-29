@@ -211,12 +211,10 @@ impl Codegen {
             pending_code_rels: cg.pending_code_rels,
             pending_func_addr_rels: cg.pending_func_addr_rels,
             pending_data_rels: cg.pending_data_rels,
-            // TLS 的 TPOFF32 必须随 chunk 回程（与 `pending_data_rels` 同一条
-            // 理由）：不带回就只剩 `%fs:` 指令、disp32 全是 0。
-            pending_tls_rels: cg.pending_tls_rels,
             pending_data_rel_tails: cg.pending_data_rel_tails.into_iter().collect(),
             pending_sib_data_rels: cg.pending_sib_data_rels,
             pending_data_rels_with_off: cg.pending_data_rels_with_off,
+            pending_tls_rels: cg.pending_tls_rels,
             label_addr_refs: cg.label_addr_refs,
             pending_custom_sec_rels: cg.pending_custom_sec_rels,
             pushsection_code_ranges: cg.pushsection_code_ranges,
@@ -456,15 +454,15 @@ impl Codegen {
         for (pos, sym) in chunk.pending_data_rels {
             self.pending_data_rels.push((base + pos, sym));
         }
-        for (pos, sym) in chunk.pending_tls_rels {
-            self.pending_tls_rels.push((base + pos, sym));
-        }
         for (pos, tail) in chunk.pending_data_rel_tails {
             self.pending_data_rel_tails.insert(base + pos, tail);
         }
         for (pos, sym, elem_off) in chunk.pending_data_rels_with_off {
             self.pending_data_rels_with_off
                 .push((base + pos, sym, elem_off));
+        }
+        for (pos, sym, off) in chunk.pending_tls_rels {
+            self.pending_tls_rels.push((base + pos, sym, off));
         }
         for (pos, lbl) in chunk.label_addr_refs {
             self.label_addr_refs.push((base + pos, lbl));

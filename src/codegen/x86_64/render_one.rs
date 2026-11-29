@@ -846,6 +846,28 @@ impl<'a> Dec<'a> {
             // RDTSC（不带 ModRM、不带立即数）。dcc 的 inline asm `rdtsc` 发射
             // `0f 31`（emit_lines.rs），没这条臂时它会落 fallback 并把后面切碎。
             0x31 => Some((self.pos - start, "rdtsc".into())),
+            // CPUID（不带 ModRM、不带立即数；objdump 同拼写）。上游的 ifunc 解析器与
+            // `__builtin_cpu_*` 的 out-of-line 路径都发 `0f a2`（`ifunc.rs` 的
+            // `NoArgOp::Cpuid`、`asm/emit_lines.rs`），缺这条臂时它整条落 UNKNOWN ——
+            // 实测 disasm-cov 162 条残留里的 144 条（72 个函数 × 两个 -O 档位）。
+            0xA2 => Some((self.pos - start, "cpuid".into())),
+            // `0f 01` 的 mod=3 寄存器形：d0=xgetbv / d1=xsetbv / f9=rdtscp。
+            // `NoArgOp::Xgetbv`（`ifunc.rs` 的 OSXSAVE 探测）落在这一形，缺臂时同样整条
+            // UNKNOWN（162 中的 18 条）。其余子命令（smsw/lmsw/invpcid/monitor/xsave 族）
+            // 本仓不发，交回下面的兜底按 [`Dec::unknown_len`] 切长度，不在这里猜名字。
+            0x01 => {
+                let modrm = self.peek()?;
+                if modrm & 0xC0 != 0xC0 || !matches!(modrm, 0xD0 | 0xD1 | 0xF9) {
+                    return Some(self.unknown_from(start));
+                }
+                let _ = self.take();
+                let name = match modrm {
+                    0xD0 => "xgetbv",
+                    0xD1 => "xsetbv",
+                    _ => "rdtscp",
+                };
+                Some((self.pos - start, name.into()))
+            },
             0x0B => Some((self.pos - start, "ud2".into())),
             0x1F => {
                 let _ = self.take();

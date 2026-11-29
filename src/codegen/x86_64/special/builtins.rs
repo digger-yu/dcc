@@ -1509,6 +1509,9 @@ impl Codegen {
             | "__builtin_strrchr"
             | "__builtin_strstr"
             | "__builtin_strpbrk"
+            // glibc `<strings.h>` 的 C++ inline 重载 (`index` / `rindex`) 同名转发。
+            | "__builtin_index"
+            | "__builtin_rindex"
             | "__builtin_stpcpy"
             | "__builtin_strnlen"
             | "__builtin_strspn"
@@ -2448,7 +2451,14 @@ impl Codegen {
                 true
             },
             // __builtin_va_start(ap, last): 初始化 SysV va_list 结构
-            "__builtin_va_start" => {
+            // C23 的 `va_start(ap)` 允许省略最后一个参数, glibc/GCC 的
+            // `<stdarg.h>` 因此把它展开成**另一个内建名**
+            // (`#define va_start(...) __builtin_c23_va_start(__VA_ARGS__)`)。
+            // 它与传统 `__builtin_va_start` 是同一个操作 (第二个实参在 SysV 下
+            // 只用于诊断, 不参与取参), 所以共用一条拦截分支; 少了它就会
+            // `E0018 unsupported __builtin_ function`, 连带任何含 <stdarg.h>
+            // 的 C TU 全部编译失败。
+            "__builtin_va_start" | "__builtin_c23_va_start" => {
                 if !args.is_empty() {
                     if let Expr::Ident { name, .. } = &args[0] {
                         if matches!(args[0].ty(), Type::Array(_, _)) {
@@ -7336,13 +7346,10 @@ impl Codegen {
                 }
                 true
             },
-            // __builtin_fabs / fabsf / fabsl: 浮点绝对值
-            // 清符号位: double 用 `andpd` + 0x7FFF…（低 64 位），float 用 `andps`
-            // + 0x7FFF_FFFF（旧的 `andps` 路径偷懒沿用了 double 的掩码，
-            // 0x7FFF_FFFF_FFFF_FFFF 的 bit31 是 1 ⇒ float 的符号位清不掉，
-            // `__builtin_fabsf(-3.5f)` 返回 -3.5）；`long double` 走 x87 fabs
-            // （tbyte 的符号位不在低 64 位，见 `emit_x87_abs`）。
-            "__builtin_fabs" | "__builtin_fabsf" | "__builtin_fabsl" => {
+            // __builtin_fabs / fabsf / fabsl / fabsf128: clear the sign bit.
+            // D166 keeps fabsf128 on the long-double approximation path so it
+            // does not become an undefined external symbol.
+            "__builtin_fabs" | "__builtin_fabsf" | "__builtin_fabsl" | "__builtin_fabsf128" => {
                 if args.is_empty() {
                     self.mov_imm(dst, 0);
                     return true;

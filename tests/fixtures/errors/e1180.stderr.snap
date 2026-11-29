@@ -1,0 +1,4 @@
+error[E1180]: conflicting redefinition of enum ‘enum E’
+  --> <file>:1:24
+   1 |enum E { A }; enum E { B };
+     |                        ^

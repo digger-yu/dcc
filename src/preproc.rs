@@ -22,6 +22,200 @@ struct LogicalLine {
     phys_end: u32,
 }
 
+/// C++ raw 字符串的预处理护栏。
+///
+/// 预处理按逻辑行工作, 但 raw 字符串**正文**不是代码: 里面的 `//`、`#`、
+/// 行尾 `\` 都是内容 ([lex.raw]/1)。阶段 2 的续行拼接、阶段 3 的注释删除、
+/// 指令识别与宏展开都必须跨过整段 raw 字面量。这个状态机只负责认出跨度,
+/// 其余字符照旧交给原有逻辑; `in_comment` 与主循环的跨行块注释状态同源,
+/// 保证注释里的 `R"` 不会被误认成 raw 起点。
+#[derive(Default)]
+struct RawTrack {
+    delim: Option<String>,
+    in_comment: bool,
+    /// C 模式没有 raw 字符串 (`R"(x)"` 是标识符 R + 普通字符串)。
+    cpp: bool,
+}
+
+impl RawTrack {
+    fn new(cpp: bool) -> Self {
+        Self {
+            delim: None,
+            in_comment: false,
+            cpp,
+        }
+    }
+
+    /// 在 `i` 处识别 raw 字符串开头 (含 `u8R"` / `uR"` / `UR"` / `LR"` 前缀)。
+    /// 返回 (d-char-seq, `(` 之后的位置)。前缀/`R` 前面不能是标识符续接字符,
+    /// 否则 `fooR"(x)"` 里的 `R` 只是标识符的一部分。
+    fn raw_open(text: &str, i: usize, cpp: bool) -> Option<(String, usize)> {
+        if !cpp {
+            return None;
+        }
+        let b = text.as_bytes();
+        let is_ident = |p: usize| {
+            p < b.len() && (b[p].is_ascii_alphanumeric() || b[p] == b'_')
+        };
+        let rpos = if b.get(i) == Some(&b'R') && b.get(i + 1) == Some(&b'"') {
+            if i > 0 && is_ident(i - 1) {
+                return None;
+            }
+            i
+        } else if i > 0
+            && matches!(b[i - 1], b'u' | b'U' | b'L')
+            && b.get(i) == Some(&b'R')
+            && b.get(i + 1) == Some(&b'"')
+        {
+            if i >= 2 && is_ident(i - 2) {
+                return None;
+            }
+            i
+        } else if i > 1
+            && b[i - 2] == b'u'
+            && b[i - 1] == b'8'
+            && b.get(i) == Some(&b'R')
+            && b.get(i + 1) == Some(&b'"')
+        {
+            if i >= 3 && is_ident(i - 3) {
+                return None;
+            }
+            i
+        } else {
+            return None;
+        };
+        // [lex.raw]/2: d-char-seq 至多 16 字节, 且不含空白/`(`/`)`/`\`/`"`。
+        let mut j = rpos + 2;
+        let ds = j;
+        while j < b.len() && b[j] != b'(' {
+            let c = b[j];
+            if c == b'"'
+                || c.is_ascii_whitespace()
+                || c == b')'
+                || c == b'\\'
+                || c > 127
+                || j - ds >= 16
+            {
+                return None;
+            }
+            j += 1;
+        }
+        if j >= b.len() {
+            return None;
+        }
+        Some((text[ds..j].to_string(), j + 1))
+    }
+
+    /// 一行内 raw 字面量的收尾形态: `)` + d-char-seq + `"`。
+    fn raw_close(delim: &str) -> String {
+        format!("){}\"", delim)
+    }
+
+    /// 逐行扫描; `out` 为 Some 时同时产出阶段 3 文本 (去注释, raw 正文原样)。
+    /// 返回 (行首是否在 raw 内, 行尾是否在 raw 内)。
+    fn walk_line(&mut self, text: &str, mut out: Option<&mut String>) -> (bool, bool) {
+        let starts_in_raw = self.delim.is_some();
+        let b = text.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if let Some(d) = self.delim.clone() {
+                let close = Self::raw_close(&d);
+                match text[i..].find(&close) {
+                    Some(k) => {
+                        let end = i + k + close.len();
+                        if let Some(o) = out.as_deref_mut() {
+                            o.push_str(&text[i..end]);
+                        }
+                        i = end;
+                        self.delim = None;
+                    },
+                    None => {
+                        if let Some(o) = out.as_deref_mut() {
+                            o.push_str(&text[i..]);
+                        }
+                        return (starts_in_raw, true);
+                    },
+                }
+                continue;
+            }
+            if self.in_comment {
+                if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' {
+                    i += 2;
+                    self.in_comment = false;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            let c = b[i];
+            if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+                if let Some(o) = out.as_deref_mut() {
+                    o.push(' ');
+                }
+                break;
+            }
+            if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+                if let Some(o) = out.as_deref_mut() {
+                    o.push(' ');
+                }
+                i += 2;
+                self.in_comment = true;
+                continue;
+            }
+            if c == b'"' || c == b'\'' {
+                let j = Self::skip_quoted(text, i, c);
+                if let Some(o) = out.as_deref_mut() {
+                    o.push_str(&text[i..j]);
+                }
+                i = j;
+                continue;
+            }
+            if let Some((dl, after)) = Self::raw_open(text, i, self.cpp) {
+                self.delim = Some(dl);
+                if let Some(o) = out.as_deref_mut() {
+                    o.push_str(&text[i..after]);
+                }
+                i = after;
+                continue;
+            }
+            let step = utf8_char_len(b[i]);
+            if let Some(o) = out.as_deref_mut() {
+                o.push_str(&text[i..i + step]);
+            }
+            i += step;
+        }
+        (starts_in_raw, self.delim.is_some())
+    }
+
+    /// 跳过普通 (非 raw) 字面量; 反斜杠转义连同下一个字节一起跳过。
+    fn skip_quoted(text: &str, start: usize, quote: u8) -> usize {
+        let b = text.as_bytes();
+        let mut j = start + 1;
+        while j < b.len() && b[j] != quote {
+            if b[j] == b'\\' && j + 1 < b.len() {
+                j += 1;
+            }
+            j += 1;
+        }
+        if j < b.len() {
+            j += 1;
+        }
+        j
+    }
+}
+
+/// UTF-8 首字节 → 字符字节数; 非特殊字节逐字符拷贝时用来落在字符边界上。
+fn utf8_char_len(b: u8) -> usize {
+    match b {
+        0..=0x7F => 1,
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        _ => 1,
+    }
+}
+
+
 /// __LINE__ 行号映射: 把展开文本内的换行计数映射回物理行号。
 /// Block: 顶层块模式 — 行 i (0-based) 对应 phys_lines[i] (flush 时
 /// 传入的物理行号表, 续接行按逻辑行首行计);
@@ -147,6 +341,8 @@ pub struct Preprocessor {
     /// 汇编模式: 若主文件为 .S/.s, 预处理时保留续接行的换行符,
     /// 使 GAS .macro 体内的语句边界不被合并到单行.
     asm_mode: bool,
+    /// C++ 模式 (决定是否识别 raw 字符串; C 里 `R"(x)"` 不是 raw).
+    cpp_mode: bool,
     /// 供头文件缓存的传递依赖校验 (include 图缓存): 缓存条目记录其
     /// 依赖闭包, 命中前逐个重读比对, 任一依赖变更即失效重处理。
     dep_hashes: Vec<(String, u64)>,
@@ -668,6 +864,21 @@ pub fn pua_mapped_byte(bytes: &[u8], i: usize) -> Option<u8> {
     }
 }
 
+/// `-U NAME` 在 `Config::defines` 里的编码（哨兵值）。
+///
+/// CLI 只有 `defines: Vec<(String, Option<String>)>` 一条通往预处理器的宏通道，
+/// 而 `preprocess()` 有 127 个调用点，给它加参数等于改全仓测试。用一枚不可能由
+/// `-D NAME=VALUE` 写出的值把「取消定义」编码进同一条有序列表，顺序语义也自然成立：
+/// `-D FOO -U FOO` 删掉，`-U FOO -D FOO=2` 重新定义。
+///
+/// WHY 需要 `-U`: dcc 为内核源码容错预置了 `likely(x)` / `unlikely(x)` 函数宏
+/// （见本文件 `define_builtin` 段），GCC 15.3 的 `profile-count.h` 恰恰把
+/// `likely`/`unlikely` 用作成员函数名。不解除预置宏时
+/// `static profile_probability unlikely ()` 被展开成 `static profile_probability ()`，
+/// C++ 前端把它读成第二枚无参构造函数 ⇒ `redefinition of 'profile_probability'`，
+/// 一次挡住 `xgcc` 需要的十几个 TU。用户显式 `-U` 必须能删掉**任何**宏，包括内置宏。
+pub const DCC_UNDEF_SENTINEL: &str = "\u{1}dcc-undef-macro\u{1}";
+
 #[allow(clippy::too_many_arguments)]
 pub fn preprocess(
     src: &[u8],
@@ -758,6 +969,7 @@ pub fn preprocess(
         poisoned_ids: HashSet::default(),
         identity_scopes: RefCell::new(Vec::new()),
         asm_mode: file.ends_with(".S") || file.ends_with(".s"),
+        cpp_mode: std_mode.is_cpp(),
         line_remapping: Vec::new(),
         trigraphs,
         // 从 Target 获取类型大小/对齐信息
@@ -909,47 +1121,12 @@ pub fn preprocess(
     if let Some(v) = std_mode.cplusplus_value() {
         pp.define_builtin("__cplusplus", v);
     }
-    // C11 <stdnoreturn.h>: noreturn → _Noreturn (仅 C11/C17/C23, C++ 不需要)
-    // C23 中 noreturn 仍是宏 (非关键字), 映射到 _Noreturn 关键字
-    if matches!(
-        std_mode,
-        StdMode::C11
-            | StdMode::Gnu11
-            | StdMode::C17
-            | StdMode::Gnu17
-            | StdMode::C23
-            | StdMode::Gnu23
-    ) {
-        pp.macros.insert(
-            "noreturn".to_string(),
-            MacroDef {
-                params: None,
-                body: "_Noreturn".to_string(),
-                variadic: false,
-            },
-        );
-    }
-    // C11 <stdalign.h>: alignas/alignof 宏 (仅 C11/C17)
-    // C23 中 alignas/alignof 是关键字, 不需要宏定义;
-    // <stdalign.h> 在 C23 中也不应定义它们
-    if matches!(std_mode, StdMode::C11 | StdMode::Gnu11 | StdMode::C17 | StdMode::Gnu17) {
-        pp.macros.insert(
-            "alignas".to_string(),
-            MacroDef {
-                params: None,
-                body: "_Alignas".to_string(),
-                variadic: false,
-            },
-        );
-        pp.macros.insert(
-            "alignof".to_string(),
-            MacroDef {
-                params: None,
-                body: "_Alignof".to_string(),
-                variadic: false,
-            },
-        );
-    }
+    // 🔴 `D801`：`<stdnoreturn.h>` / `<stdalign.h>` 的**内容不是模式默认** —— gcc 只有
+    // 源文件显式 `#include` 那两枚头时才定义 `noreturn` / `alignas` / `alignof`。
+    // 修前这里按 StdMode 把三枚宏无条件塞进内建表（C11/C17 两枚、C23 又加 `noreturn`）
+    // ⇒ 非 C23 档把普通标识符吃成宏（假收非法程序 / 反向过拒合法声明），
+    // C23 档还与关键字打架。按宿主四档实测整段撤掉（`.work_tmp/st_d801/b_pre_*.jsonl`）；
+    // 需要这两枚头的程序由源码自己 `#include`，本站不替它定义。
     // C23 字节序宏 (C23 7.1.1): 仅 C23 模式定义; 根据 target 字节序设置
     if matches!(std_mode, StdMode::C23 | StdMode::Gnu23) {
         pp.define_builtin("__STDC_ENDIAN_LITTLE__", "1234");
@@ -2081,17 +2258,17 @@ pub fn preprocess(
     pp.define_builtin("__SIGPIPE", "13");
     pp.define_builtin("__SIGALRM", "14");
     pp.define_builtin("__SIGTERM", "15");
-    // User -D definitions
-    //
-    // `-undef` 在这里生效：预定义段已经全部写完，用户 -D 还没进来。gcc 的语义是
-    // 「不预定义系统/编译器特有的宏，C 标准要求的保留」——实测 `gcc -undef -dM`
-    // 只剩 `__STDC__`/`__STDC_*` 这一族，这里就按同一判据裁。内核 dtc 的
-    // `dtc_cpp_flags` 靠它把 `__GNUC__`、`__x86_64__` 一类挡在 .dts 外面。
+    // User -D definitions must follow all builtin macros. `-undef` keeps
+    // only the standard-reserved macros, as GCC does.
     if undef_builtins {
         pp.macros
             .retain(|name, _| name == "__STDC__" || name.starts_with("__STDC_"));
     }
     for (name, val) in defines {
+        if val.as_deref() == Some(DCC_UNDEF_SENTINEL) {
+            pp.macros.remove(name);
+            continue;
+        }
         let v = val.as_deref().unwrap_or("1");
         pp.define_builtin(name, v);
     }
@@ -2564,7 +2741,7 @@ impl Preprocessor {
         // 行续接: 合并以 \ 结尾的行, 同时记录每个逻辑行的物理行号范围
         // (SourceLoc 追踪: 诊断/__LINE__/输出行号一律以物理行为准)
         // 汇编模式下保留换行符, 使 GAS .macro 体内语句边界不被合并到单行.
-        let logical = Self::logical_lines(text, self.asm_mode);
+        let logical = Self::logical_lines(text, self.asm_mode, self.cpp_mode);
 
         let mut active_source = String::new();
         // 与 active_source 中每行对应的物理行号范围 (逻辑行跨度)
@@ -2579,6 +2756,9 @@ impl Preprocessor {
         let mut open_depth: i32 = 0;
         // 跨指令延迟展开的缓冲动作 (本文件的 include 递归各自独立)
         let mut pending: Vec<BufferedDefine> = Vec::new();
+        // raw 字符串跨度护栏: 跨逻辑行保持状态, 供阶段 3 去注释与指令识别使用
+        // (raw 正文里的 `//` / `#` 都不是注释/指令)。
+        let mut raw_track = RawTrack::new(self.cpp_mode);
         for ll in &logical {
             self.cur_line = ll.phys_start;
             // 记录原始源行文本 (未去注释), 供诊断 source_line 附着
@@ -2586,7 +2766,12 @@ impl Preprocessor {
 
             // C translation phase 3 removes comments before preprocessing
             // directives are recognized and before macro expansion.
-            let phase3 = self.strip_comments_line(&ll.text);
+            let (phase3, starts_in_raw) = {
+                let mut s = String::with_capacity(ll.text.len());
+                let (in_raw, _) = raw_track.walk_line(&ll.text, Some(&mut s));
+                self.in_comment = raw_track.in_comment;
+                (s, in_raw)
+            };
             let trimmed = phase3.trim();
 
             // C89 digraph %: is equivalent to # for directive lines
@@ -2599,7 +2784,7 @@ impl Preprocessor {
                 trimmed
             };
 
-            if let Some(directive) = trimmed.strip_prefix('#') {
+            if let Some(directive) = trimmed.strip_prefix('#').filter(|_| !starts_in_raw) {
                 let unclosed = open_depth > 0;
                 if !active_source.is_empty() && !unclosed {
                     self.flush_active_source(&mut active_source, &mut active_spans, &mut pending);
@@ -2670,8 +2855,9 @@ impl Preprocessor {
                 active_spans.push((ll.phys_start, ll.phys_end));
                 open_depth += Self::paren_depth(&phase3);
                 // 检测 _Pragma 操作符: 如果当前行包含 _Pragma, 立即刷新
-                // 以确保 _Pragma 效果能影响后续行
-                if trimmed.starts_with("_Pragma") && open_depth <= 0 {
+                // `_Pragma` must take effect before later lines; raw-string
+                // text containing the word is not an operator.
+                if !starts_in_raw && trimmed.starts_with("_Pragma") && open_depth <= 0 {
                     self.flush_active_source(&mut active_source, &mut active_spans, &mut pending);
                     open_depth = 0;
                 }
@@ -3041,93 +3227,6 @@ impl Preprocessor {
         }
     }
 
-    /// 去除单行中的 C 风格注释 (跨行注释由 in_comment 状态跟踪)
-    fn strip_comments_line(&mut self, text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        let chars: Vec<char> = text.chars().collect();
-        let len = chars.len();
-        let mut i = 0;
-        while i < len {
-            // This check must precede quote handling: quotes have no lexical
-            // meaning while a block comment is active.
-            if self.in_comment {
-                if chars[i] == '*' && i + 1 < len && chars[i + 1] == '/' {
-                    i += 2;
-                    self.in_comment = false;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            // 字符串字面量
-            if chars[i] == '"' {
-                out.push('"');
-                i += 1;
-                while i < len && chars[i] != '"' {
-                    if chars[i] == '\\' && i + 1 < len {
-                        out.push(chars[i]);
-                        i += 1;
-                    }
-                    out.push(chars[i]);
-                    i += 1;
-                }
-                if i < len {
-                    out.push('"');
-                    i += 1;
-                }
-                continue;
-            }
-            // 字符字面量
-            if chars[i] == '\'' {
-                out.push('\'');
-                i += 1;
-                while i < len && chars[i] != '\'' && chars[i] != '\n' {
-                    if chars[i] == '\\' && i + 1 < len {
-                        out.push(chars[i]);
-                        i += 1;
-                    }
-                    out.push(chars[i]);
-                    i += 1;
-                }
-                if i < len && chars[i] == '\'' {
-                    out.push('\'');
-                    i += 1;
-                }
-                continue;
-            }
-            // /* ... */ 注释 (支持跨行)
-            if i + 1 < len && chars[i] == '/' && chars[i + 1] == '*' {
-                out.push(' ');
-                i += 2;
-                self.in_comment = true;
-                while i + 1 < len {
-                    if chars[i] == '*' && chars[i + 1] == '/' {
-                        i += 2;
-                        self.in_comment = false;
-                        break;
-                    }
-                    i += 1;
-                }
-                if self.in_comment {
-                    // 跨行: 当前行剩余部分全部忽略
-                    break;
-                }
-                continue;
-            }
-            // // ... 注释
-            if i + 1 < len && chars[i] == '/' && chars[i + 1] == '/' {
-                out.push(' ');
-                while i < len && chars[i] != '\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            out.push(chars[i]);
-            i += 1;
-        }
-        out
-    }
-
     /// 去除单行文本中的注释 (静态版本, 用于指令/表达式处理)
     fn strip_comments(text: &str) -> String {
         let mut out = String::with_capacity(text.len());
@@ -3264,15 +3363,22 @@ impl Preprocessor {
     /// `error[E0003]: expected type, got RBrace/KwWhile` 指向 `printk.h:441` 的巨列号，
     /// 同时调用点的展开被挖空），直接卡住 `scripts/mod/devicetable-offsets.s`。
     /// 对照：`/tmp/itcase/pp2.c` 同形下 gcc 给出完整展开，旧 dcc 泄漏宏体。
-    fn logical_lines(text: &str, _asm_mode: bool) -> Vec<LogicalLine> {
+    fn logical_lines(text: &str, asm_mode: bool, cpp: bool) -> Vec<LogicalLine> {
+        let _ = asm_mode;
         let mut out = Vec::new();
         let mut phys = 1u32;
         let mut continued: Option<(String, u32)> = None; // (累积文本, 起始物理行)
+        // C++ raw 字符串正文不受阶段 2 拼接影响：正文里的行尾反斜杠是内容而非续行符。
+        let mut raw = RawTrack::new(cpp);
         let mut in_comment = false;
         for line in text.split('\n') {
             let line = line.strip_suffix('\r').unwrap_or(line);
-            let (still_comment, ends_with_bs) = Self::scan_line_comment_state(line, in_comment);
+            let (_raw_start, raw_end) = raw.walk_line(line, None);
+            let (still_comment, scanned_bs) = Self::scan_line_comment_state(line, in_comment);
             in_comment = still_comment;
+            // 扫描结果给出「注释外的行尾反斜杠」，再按本地 `filter(|_| !raw_end)` 的
+            // 口径排除 raw 字符串正文里的那一些；跨行块注释的 `in_comment` 照旧生效。
+            let ends_with_bs = scanned_bs && !raw_end;
             // 摘掉行尾 `\` 的判据只看扫描结果：`ends_with_bs` 已经是「在注释外」的行尾反斜杠
             // （注释里先遇到 `*/` 闭合后，同一行末尾的 `\` 仍然算真续行符）。
             // 不按「本行开头在注释里」一律保留，否则 `*/` + `\` 那一行的 `\` 会被留在输出里。
@@ -3512,6 +3618,14 @@ impl Preprocessor {
                     .push(self.err_at("E0202", "#endif without #if".to_string(), line_no));
             }
         } else if let Some(rest) = directive.strip_prefix("pragma") {
+            // [cpp.cond]/6: 条件为假的分支里只有条件指令有效, pragma 一律跳过。
+            // 此前 #pragma 全家不查 is_active(), 于是 system.h 里
+            // `#if !defined(FLEX_SCANNER) ... #pragma GCC poison malloc realloc`
+            // 在 FLEX_SCANNER 已定义时仍把 malloc 毒掉 —— gengtype-lex 的
+            // `yyalloc` 因此报 E0210 (探针读数 pass → fail)。
+            if !self.is_active() {
+                return;
+            }
             let pragma_text = rest.trim();
             if pragma_text == "once" {
                 // 记录当前文件为 pragma once
@@ -4611,12 +4725,8 @@ impl Preprocessor {
             .map(|t| t.trim())
             .filter(|t| !t.is_empty())
             .filter_map(|t| {
-                let v = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-                    u64::from_str_radix(h, 16).ok()
-                } else {
-                    t.parse::<u64>().ok()
-                };
-                v.map(|x| (x & 0xFF) as u8)
+                // 同一真源: `#embed` 参数字面量也按 [lex.icon] 的全部记法取
+                crate::cpp::const_text::parse_integer_literal_text(t).map(|x| (x & 0xFF) as u8)
             })
             .collect()
     }
@@ -4882,90 +4992,13 @@ impl Preprocessor {
     }
 
     /// 反转义字符串 (用于 _Pragma 操作符)
-    /// 支持: \\ \n \t \r \" \' \x.. \ooo \? \\"
+    ///
+    /// 转义表不在这里复制 —— 走 [`crate::cpp::const_text::decode_string_escapes`] 真源。
+    /// 旧实现是第七份手写 `match`: 把字节当 `char` 直接 push (非 ASCII 字节变 Latin-1
+    /// 乱码), 且 `\x` 硬截 2 位 / 不认 `\a \b \f \v` 之外的部分形态。
     pub fn unescape_string(raw: &str) -> String {
-        let mut out = String::with_capacity(raw.len());
-        let bytes = raw.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b == b'\\' && i + 1 < bytes.len() {
-                match bytes[i + 1] {
-                    b'n' => {
-                        out.push('\n');
-                        i += 2;
-                        continue;
-                    },
-                    b't' => {
-                        out.push('\t');
-                        i += 2;
-                        continue;
-                    },
-                    b'r' => {
-                        out.push('\r');
-                        i += 2;
-                        continue;
-                    },
-                    b'\\' => {
-                        out.push('\\');
-                        i += 2;
-                        continue;
-                    },
-                    b'"' => {
-                        out.push('"');
-                        i += 2;
-                        continue;
-                    },
-                    b'\'' => {
-                        out.push('\'');
-                        i += 2;
-                        continue;
-                    },
-                    b'?' => {
-                        out.push('?');
-                        i += 2;
-                        continue;
-                    },
-                    b'0'..=b'7' => {
-                        // 八进制: 最多 3 位
-                        let mut n = 0u32;
-                        let mut k = 0;
-                        while k < 3
-                            && i + 1 + k < bytes.len()
-                            && (b'0'..=b'7').contains(&bytes[i + 1 + k])
-                        {
-                            n = n * 8 + (bytes[i + 1 + k] - b'0') as u32;
-                            k += 1;
-                        }
-                        out.push(n as u8 as char);
-                        i += 1 + k;
-                        continue;
-                    },
-                    b'x' => {
-                        // 十六进制: \x 后跟尽可能多的十六进制数字 (C11 6.4.4.4),
-                        // 值按 u8 截断。勿限制成 2 位 (会把 \x0002 错拆).
-                        let mut n = 0u32;
-                        let mut k = 0;
-                        while i + 2 + k < bytes.len() && (bytes[i + 2 + k].is_ascii_hexdigit()) {
-                            let d = (bytes[i + 2 + k] as char).to_digit(16).unwrap_or(0);
-                            n = n * 16 + d;
-                            k += 1;
-                        }
-                        out.push(n as u8 as char);
-                        i += 2 + k;
-                        continue;
-                    },
-                    _ => {
-                        out.push(b as char);
-                        i += 1;
-                        continue;
-                    },
-                }
-            }
-            out.push(b as char);
-            i += 1;
-        }
-        out
+        let bytes = crate::cpp::const_text::decode_string_escapes(raw);
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     /// 处理 #pragma STDC FENV_ACCESS / FP_CONTRACT / CX_LIMITED_RANGE
@@ -5436,6 +5469,19 @@ impl Preprocessor {
         let mut nl: u32 = 0;
 
         while i < len {
+            // raw 字符串整段原样拷贝: 正文里的宏名不是展开对象, `"` 也不结束
+            // 字面量 ([lex.raw] 的收尾是 `)` + d-char-seq + `"`)。
+            if let Some((dl, body)) = RawTrack::raw_open(text, i, self.cpp_mode) {
+                let close = RawTrack::raw_close(&dl);
+                let end = match text[body..].find(&close) {
+                    Some(k) => body + k + close.len(),
+                    None => len,
+                };
+                nl += text[i..end].matches('\n').count() as u32;
+                out.push_str(&text[i..end]);
+                i = end;
+                continue;
+            }
             // 跳过字符串字面量
             if bytes[i] == b'"' {
                 out.push('"');
@@ -8216,76 +8262,33 @@ impl Preprocessor {
     }
 
     /// 解析字符常量: 'A', '\n', '\x41', '\0' 等
+    ///
+    /// 转义表不在此复制 —— 走 [`crate::cpp::const_text::decode_string_escapes`] 真源,
+    /// 多字符常量按 [lex.con] 逐字节大端折叠 (同 g++)。旧实现是第八份手写 `match`,
+    /// 且 `b'0'` 分支抢在八进制分支之前, 于是 `#if '\0101'` 静默折成 0 (g++ 是 65);
+    /// `\x` 被硬截 2 位; 多字符常量 `'ab'` 只取第一个字符。
     fn parse_char_const(bytes: &[u8], pos: &mut usize) -> i64 {
         debug_assert!(bytes[*pos] == b'\'');
         *pos += 1; // skip '
-        let ch = if *pos < bytes.len() && bytes[*pos] == b'\\' {
-            *pos += 1;
-            if *pos < bytes.len() {
-                let c = bytes[*pos];
-                *pos += 1;
-                match c {
-                    b'n' => '\n' as i64,
-                    b't' => '\t' as i64,
-                    b'r' => '\r' as i64,
-                    b'0' => 0,
-                    b'\\' => '\\' as i64,
-                    b'\'' => '\'' as i64,
-                    b'"' => '"' as i64,
-                    b'a' => 7,  // bell
-                    b'b' => 8,  // backspace
-                    b'f' => 12, // form feed
-                    b'v' => 11, // vertical tab
-                    b'x' => {
-                        // \x 后跟尽可能多的十六进制数字 (C11 6.4.4.4); 勿限制成 2 位.
-                        let mut val: i64 = 0;
-                        while *pos < bytes.len() && bytes[*pos].is_ascii_hexdigit() {
-                            val = val * 16 + (bytes[*pos] as char).to_digit(16).unwrap() as i64;
-                            *pos += 1;
-                        }
-                        val
-                    },
-                    d if d.is_ascii_digit() => {
-                        // \NNN 八进制
-                        let mut val = (d - b'0') as i64;
-                        for _ in 0..2 {
-                            if *pos < bytes.len()
-                                && bytes[*pos].is_ascii_digit()
-                                && bytes[*pos] < b'8'
-                            {
-                                val = val * 8 + (bytes[*pos] - b'0') as i64;
-                                *pos += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        val
-                    },
-                    _ => c as i64,
-                }
+        let start = *pos;
+        // 扫到收尾引号: 转义序列 (如 `'\''`) 里的引号跟着反斜杠一起跳过
+        while *pos < bytes.len() && bytes[*pos] != b'\'' {
+            if bytes[*pos] == b'\\' && *pos + 1 < bytes.len() {
+                *pos += 2;
             } else {
-                0
+                *pos += 1;
             }
-        } else if *pos < bytes.len()
-            && bytes[*pos] == 0xEE
-            && pua_mapped_byte(bytes, *pos).is_some()
-        {
-            // 非法源字节的 PUA 占位 (U+E000+b): 还原原始字节
-            let c = pua_mapped_byte(bytes, *pos).unwrap() as i64;
-            *pos += 3;
-            c
-        } else if *pos < bytes.len() {
-            let c = bytes[*pos] as i64;
-            *pos += 1;
-            c
-        } else {
-            0
-        };
+        }
+        let body = String::from_utf8_lossy(&bytes[start..*pos]);
+        let mut val: i64 = 0;
+        for &b in &crate::cpp::const_text::decode_string_escapes(&body) {
+            val = (val << 8) | i64::from(b);
+        }
         // skip closing '
         if *pos < bytes.len() && bytes[*pos] == b'\'' {
             *pos += 1;
         }
-        ch
+        val
     }
 
     fn parse_number(bytes: &[u8], pos: &mut usize) -> PPInt {
@@ -8297,37 +8300,18 @@ impl Preprocessor {
             {
                 *pos += 1;
             }
-            let raw = std::str::from_utf8(&bytes[start..*pos]).unwrap_or("0");
-            // 去掉后缀 (L, U, LL, wb/uwb 等)，剩下的部分才是数值
-            let body = strip_int_suffix(raw);
-            let sfx = &raw[body.len()..];
+            let s = std::str::from_utf8(&bytes[start..*pos]).unwrap_or("0");
+            // 规则不在这里复制 —— 走 [`crate::cpp::const_text`] 真源 (多基数 / C++14
+            // `'` 分隔符 / u·l 后缀)。旧实现缺 `0o` 前缀, 于是 `#if 0o17` 会折成 0
+            // 而**走错条件编译分支** (静默错值, 不是干净拒绝)。
+            // 数值仍按上游口径装进 `PPInt`：64 位无符号位模式 + 符号性，否则
+            // `#if ((ULONG_MAX >> 31) >> 31) >= 3` 会判假。真源能解析 64 位全宽，
+            // 不再有 `u64::from_str_radix` 失败后静默变 0 那一支。
+            let v = crate::cpp::const_text::parse_integer_literal_text(s).unwrap_or(0) as u64;
+            let body = crate::tokens::strip_int_suffix(s);
+            let sfx = &s[body.len()..];
             let has_unsigned = sfx.chars().any(|c| c == 'u' || c == 'U');
-
-            // 数值本身必须按 64 位无符号解析：旧实现用 `i64::from_str_radix(..)
-            // .unwrap_or(0)`，`0xffffffffffffffff` 解析失败后静默变成 0，
-            // 于是 `#if ((ULONG_MAX >> 31) >> 31) >= 3` 判假。
-            let radix = if body.len() > 2 && (body.starts_with("0x") || body.starts_with("0X")) {
-                16
-            } else if body.len() > 2 && (body.starts_with("0b") || body.starts_with("0B")) {
-                2
-            } else if body.len() > 1 && body.starts_with('0') {
-                8
-            } else {
-                10
-            };
-            let digits = match radix {
-                16 => &body[2..],
-                2 => &body[2..],
-                8 => &body[1..],
-                _ => body,
-            };
-            let (v, overflow) = match u64::from_str_radix(digits, radix) {
-                Ok(v) => (v, false),
-                Err(_) => (u64::MAX, true),
-            };
-            // 符号性：显式 u 后缀，或数值在 intmax_t 里放不下（十进制溢出时
-            // gcc 也是给 warning 后当 unsigned long long 用）。
-            let uns = has_unsigned || overflow || v > i64::MAX as u64;
+            let uns = has_unsigned || v > i64::MAX as u64;
             PPInt { v, uns }
         } else {
             PPInt::signed(0)
@@ -8827,318 +8811,16 @@ impl Preprocessor {
         }
     }
 
+    /// `__has_builtin` 的判据: 名字集合来自内置符号表 (方案 §0.3 D3 —— 原先这里是
+    /// 一份 287 行 / 266 个名字的 `matches!` 名单, 与 C++ 侧的内置表各写一遍且无交叉
+    /// 校验, 漂移了 25 个名字)。判据 = `__builtin_` 前缀 ∩ 表内名字 ∪ 名字集合名单;
+    /// 未登记的名字 (含未知 `__builtin_*`) 一律答 0, 与合一前一致。
+    /// 表里没建模签名的 GCC 内建仍由 `builtin_symbols::C_NAME_ONLY_BUILTINS` 兜住,
+    /// 那张名单只是**名字集合**, 不定义任何签名。
     fn is_known_builtin(name: &str) -> bool {
-        let name = name.trim();
-        // 注意: 原实现把末尾的 `_ if { guard }` 作为 matches! 的 OR 模式臂, 而 `_`\n        // 是通配, 会覆盖前面所有字符串臂 (字符串臂与 `_` 都匹配, 但需守卫为真才\n        // 成功), 导致整张显式 builtin 名单变死代码 —— `__has_builtin(__builtin_expect)`\n        // 等恒返回 0。这里把“以 _FloatN 后缀结尾的 __builtin_*”守卫拆成独立的\n        // `|| (guard)`, 与显式名单用短路或组合。
-        matches!(
-            name,
-            "__builtin_expect"
-                | "__builtin_memcpy"
-                | "__builtin_memset"
-                | "__builtin_memmove"
-                | "__builtin_memcmp"
-                | "__builtin_malloc"
-                | "__builtin_free"
-                | "__builtin_offsetof"
-                | "__builtin_va_start"
-                | "__builtin_va_end"
-                | "__builtin_va_arg"
-                | "__builtin_va_copy"
-                | "__builtin_add_overflow"
-                | "__builtin_sub_overflow"
-                | "__builtin_mul_overflow"
-                | "__builtin_types_compatible_p"
-                | "__builtin_choose_expr"
-                | "__builtin_constant_p"
-                | "__builtin_abs"
-                | "__builtin_unreachable"
-                | "__builtin_trap"
-                | "__builtin_strcpy"
-                | "__builtin_strncpy"
-                | "__builtin_strcmp"
-                | "__builtin_strlen"
-                | "__builtin_strcat"
-                | "__builtin_strncat"
-                | "__builtin_strchr"
-                | "__builtin_strrchr"
-                | "__builtin_strstr"
-                | "__builtin_strpbrk"
-                | "__builtin_index"
-                | "__builtin_rindex"
-                | "__builtin_memchr"
-                | "__builtin_prefetch"
-                | "__builtin_object_size"
-                | "__builtin_dynamic_object_size"
-                | "__builtin_expect_with_probability"
-                | "__builtin_nonzero_p"
-                | "__builtin_mul_loop"
-                | "__builtin_clz"
-                | "__builtin_clzl"
-                | "__builtin_clzll"
-                | "__builtin_ctz"
-                | "__builtin_ctzl"
-                | "__builtin_ctzll"
-                | "__builtin_popcount"
-                | "__builtin_popcountl"
-                | "__builtin_popcountll"
-                | "__builtin_parity"
-                | "__builtin_parityl"
-                | "__builtin_parityll"
-                | "__builtin_bswap16"
-                | "__builtin_bswap32"
-                | "__builtin_bswap64"
-                | "__builtin_bswap128"
-                | "__builtin_bitreverse8"
-                | "__builtin_bitreverse16"
-                | "__builtin_bitreverse32"
-                | "__builtin_bitreverse64"
-                | "__builtin_frame_address"
-                | "__builtin_return_address"
-                | "__builtin_overflow_p"
-                | "__builtin_add_overflow_p"
-                | "__builtin_sub_overflow_p"
-                | "__builtin_mul_overflow_p"
-                | "__builtin_apply"
-                | "__builtin_return"
-                | "__builtin_ffs"
-                | "__builtin_ffsl"
-                | "__builtin_ffsll"
-                | "__builtin_extract_return_addr"
-                | "__builtin_preserve_access_index"
-                | "__builtin_btf_type_id"
-                | "__builtin_has_attribute"
-                | "__builtin_isdigit"
-                | "__builtin_warning"
-                | "__builtin_counted_by_ref"
-                | "__builtin_alloca"
-                | "__builtin_alloca_uninitialized"
-                | "__builtin_debugtrap"
-                | "__builtin_assume_aligned"
-                | "__builtin_call_with_static_chain"
-                | "__builtin_huge_val"
-                | "__builtin_huge_valf"
-                | "__builtin_huge_vall"
-                | "__builtin_inf"
-                | "__builtin_inff"
-                | "__builtin_infl"
-                | "__builtin_nan"
-                | "__builtin_nanf"
-                | "__builtin_nanl"
-                | "__builtin_isnan"
-                | "__builtin_isnanf"
-                | "__builtin_isnanl"
-                | "__builtin_isinf"
-                | "__builtin_isinff"
-                | "__builtin_isinfl"
-                | "__builtin_finite"
-                | "__builtin_finitef"
-                | "__builtin_finitel"
-                | "__builtin_isunordered"
-                | "__builtin_isgreater"
-                | "__builtin_isgreaterequal"
-                | "__builtin_isless"
-                | "__builtin_islessequal"
-                | "__builtin_islessgreater"
-                | "__builtin_isnormal"
-                | "__builtin_isnormalf"
-                | "__builtin_isnormall"
-                | "__builtin_fpclassify"
-                | "__builtin_signbit"
-                | "__builtin_signbitf"
-                | "__builtin_signbitl"
-                | "__builtin_clrsb"
-                | "__builtin_clrsbl"
-                | "__builtin_clrsbll"
-                | "__builtin_va_list"
-                | "__builtin_FILE"
-                | "__builtin_LINE"
-                | "__builtin_FUNCTION"
-                | "__builtin_FUNCSIG"
-                | "__builtin_PRETTY_FUNCTION"
-                | "__builtin_classify_type"
-                | "__builtin_apply_args"
-                | "__builtin_strcasecmp"
-                | "__builtin_strncasecmp"
-                | "__builtin_fma"
-                | "__builtin_fmaf"
-                | "__builtin_fmal"
-                | "__builtin_rotateleft8"
-                | "__builtin_rotateleft16"
-                | "__builtin_rotateleft32"
-                | "__builtin_rotateleft64"
-                | "__builtin_rotateright8"
-                | "__builtin_rotateright16"
-                | "__builtin_rotateright32"
-                | "__builtin_rotateright64"
-                // 字符串/内存函数 (Commit 5)
-                | "__builtin_mempcpy"
-                | "__builtin_stpcpy"
-                | "__builtin_strnlen"
-                | "__builtin_strspn"
-                | "__builtin_strcspn"
-                | "__builtin_strcasestr"
-                | "__builtin_strncmp"
-                // __sync_* 遗留原子操作 (Commit 6)
-                | "__sync_fetch_and_add"
-                | "__sync_fetch_and_sub"
-                | "__sync_fetch_and_or"
-                | "__sync_fetch_and_and"
-                | "__sync_fetch_and_xor"
-                | "__sync_fetch_and_nand"
-                | "__sync_add_and_fetch"
-                | "__sync_sub_and_fetch"
-                | "__sync_or_and_fetch"
-                | "__sync_and_and_fetch"
-                | "__sync_xor_and_fetch"
-                | "__sync_nand_and_fetch"
-                | "__sync_bool_compare_and_swap"
-                | "__sync_val_compare_and_swap"
-                | "__sync_lock_test_and_set"
-                | "__sync_lock_release"
-                | "__sync_synchronize"
-                // 其他缺失的 __builtin_* (Commit 7)
-                | "__builtin_setjmp"
-                | "__builtin_longjmp"
-                | "__builtin_speculation_safe_value"
-                | "__builtin_addc"
-                | "__builtin_subc"
-                | "__builtin_is_constant_evaluated"
-                | "__builtin_memcpy_inline"
-                | "__builtin_memset_inline"
-                | "__builtin_unwind_init"
-                // IO / bcmp builtins (GCC torture test)
-                | "__builtin_printf"
-                | "__builtin_fprintf"
-                | "__builtin_sprintf"
-                | "__builtin_snprintf"
-                | "__builtin_bcmp"
-                | "__builtin_putc"
-                | "__builtin_putchar"
-                | "__builtin_puts"
-                // abort/exit/copysign/va_arg_pack (GCC torture test)
-                | "__builtin_abort"
-                | "__builtin_exit"
-                | "__builtin_copysign"
-                | "__builtin_copysignf"
-                | "__builtin_copysignl"
-                | "__builtin_va_arg_pack"
-                // modf/fmod family (GCC torture test pr48641)
-                | "__builtin_modf"
-                | "__builtin_modff"
-                | "__builtin_modfl"
-                | "__builtin_fmodf"
-                | "__builtin_fmodl"
-                // fabs/bcopy/bzero/stpncpy/fputs/uabs (GCC torture test)
-                | "__builtin_fabs"
-                | "__builtin_fabsf"
-                | "__builtin_fabsl"
-                | "__builtin_bcopy"
-                | "__builtin_bzero"
-                | "__builtin_stpncpy"
-                | "__builtin_fputs"
-                | "__builtin_uabs"
-                // FP comparison/classification builtins (GCC torture test)
-                | "__builtin_isfinite"
-                | "__builtin_isfinitef"
-                | "__builtin_isfinitel"
-                | "__builtin_isgreater"
-                | "__builtin_isgreaterequal"
-                | "__builtin_isless"
-                | "__builtin_islessequal"
-                | "__builtin_islessgreater"
-                | "__builtin_isunordered"
-                | "__builtin_issignaling"
-                | "__builtin_issignalingf"
-                | "__builtin_issignalingl"
-                // nans/fmax/fputc/fwrite/ulabs (GCC torture test)
-                | "__builtin_nans"
-                | "__builtin_nansf"
-                | "__builtin_nansl"
-                | "__builtin_fmax"
-                | "__builtin_fmaxf"
-                | "__builtin_fmaxl"
-                | "__builtin_fmin"
-                | "__builtin_fminf"
-                | "__builtin_fminl"
-                | "__builtin_fputc"
-                | "__builtin_fwrite"
-                | "__builtin_fread"
-                | "__builtin_ulabs"
-                | "__builtin_ullabs"
-                // 数学 builtin: sqrt/floor/ceil/round/trunc/log/exp/sin
-                | "__builtin_sqrt"
-                | "__builtin_sqrtf"
-                | "__builtin_sqrtl"
-                | "__builtin_floorl"
-                | "__builtin_ceill"
-                | "__builtin_roundl"
-                | "__builtin_trunc"
-                | "__builtin_truncf"
-                | "__builtin_truncl"
-                | "__builtin_log"
-                | "__builtin_logf"
-                | "__builtin_logl"
-                | "__builtin_exp"
-                | "__builtin_expf"
-                | "__builtin_expl"
-                | "__builtin_sin"
-                | "__builtin_sinf"
-                | "__builtin_sinl"
-                // _FloatN/FloatNx builtin variants (GCC torture test)
-                | "__builtin_nansf128"
-                | "__builtin_nansf64"
-                | "__builtin_nansf32"
-                | "__builtin_nansf16"
-                | "__builtin_nansf64x"
-                | "__builtin_nansf32x"
-                | "__builtin_nansf128x"
-                // 'q' 后缀 = binary128（与 f128 变体同义）
-                | "__builtin_nanq"
-                | "__builtin_nansq"
-                | "__builtin_infq"
-                | "__builtin_huge_valq"
-                | "__builtin_nanf128"
-                | "__builtin_nanf64"
-                | "__builtin_nanf32"
-                | "__builtin_nanf16"
-                | "__builtin_nanf64x"
-                | "__builtin_nanf32x"
-                | "__builtin_nanf128x"
-                | "__builtin_issignalingf128"
-                | "__builtin_issignalingf64"
-                | "__builtin_issignalingf32"
-                | "__builtin_issignalingf16"
-                | "__builtin_issignalingf64x"
-                | "__builtin_issignalingf32x"
-                | "__builtin_issignalingf128x"
-                | "__builtin_isfinitef128"
-                | "__builtin_isfinitef64"
-                | "__builtin_isfinitef32"
-                | "__builtin_isfinitef16"
-                // shuffle/convert builtins (GCC torture test)
-                | "__builtin_shuffle"
-                | "__builtin_shufflevector"
-                | "__builtin_convertvector"
-                // cache / CPU builtins
-                | "__builtin_clear_cache"
-                | "__builtin___clear_cache"
-                | "__builtin_cpu_supports"
-                | "__builtin_cpu_init"
-                // shift overflow builtins
-                | "__builtin_shl_overflow"
-                | "__builtin_shr_overflow"
-                | "__builtin_fwrite"
-        ) || (
-            // 兜底: 以 _FloatN / _FloatNx 后缀结尾的 __builtin_* 亦视为已知\n            // (如 __builtin_sqrtf128 / __builtin_isnanf64x)。须与上面的显式名单\n            // 用短路或组合, 不能写成 matches! 的 `_ if { guard }` 臂 (会令\n            // `_` 覆盖显式名单, 见上方函数注释)。
-            name.starts_with("__builtin_")
-                && (name.ends_with("f16")
-                    || name.ends_with("f32x")
-                    || name.ends_with("f128x")
-                    || name.ends_with("f32")
-                    || name.ends_with("f64x")
-                    || name.ends_with("f128")
-                    || name.ends_with("f64"))
-        )
+        // Use the shared C/C++ builtin name table as the single source of
+        // truth, including the `_FloatN` suffix fallback.
+        crate::cpp::builtin_symbols::is_gcc_builtin_name(name.trim())
     }
 
     /// Clang __has_feature: 检测编译器特性支持
@@ -9848,6 +9530,64 @@ mod tests {
             abi: Abi::Gnu,
             x86_bits: TargetTriple::NATIVE_BITS,
         }
+    }
+
+    /// `-U` 必须能删掉**内置**宏（dcc 预置的 likely）与用户自己 `-D` 的宏，
+    /// 且按命令行顺序生效（后写的 `-U` 覆盖先写的 `-D`）。
+    #[test]
+    fn undef_sentinel_removes_builtin_and_user_macros() {
+        let defines = vec![
+            ("KEEP".to_string(), Some("9".to_string())),
+            (
+                "likely".to_string(),
+                Some(super::DCC_UNDEF_SENTINEL.to_string()),
+            ),
+            ("DROP".to_string(), Some("1".to_string())),
+            (
+                "DROP".to_string(),
+                Some(super::DCC_UNDEF_SENTINEL.to_string()),
+            ),
+        ];
+        let src = b"#if defined(likely)\nBAD_LIKELY\n#endif\n\
+                    #if defined(DROP)\nBAD_DROP\n#endif\nint x = KEEP;\n";
+        let out = preprocess(
+            src,
+            "undef.c",
+            &[],
+            &[],
+            &[],
+            &[],
+            &defines,
+            StdMode::Gnu11,
+            &[],
+            false,
+            &PchOptions::default(),
+            false,
+            false,
+            &x86_target(),
+            &[],
+            128,
+            false,
+            false,
+            false, // undef_builtins
+            0,
+        );
+        assert!(out.diags.is_empty(), "{:?}", out.diags);
+        assert!(
+            !out.text.contains("BAD_LIKELY"),
+            "内置宏 likely 没有被 -U 删掉: {}",
+            out.text
+        );
+        assert!(
+            !out.text.contains("BAD_DROP"),
+            "-U 晚于 -D 时必须把定义删掉: {}",
+            out.text
+        );
+        assert!(
+            out.text.contains("int x = 9"),
+            "未被 -U 的宏仍要展开: {}",
+            out.text
+        );
     }
 
     #[test]
@@ -11751,8 +11491,10 @@ n\
     /// `compile/limits-stringlit.c` 报 `E0003: expected type, got Number`）。
     #[test]
     fn logical_lines_track_physical_spans() {
-        let lines = super::Preprocessor::logical_lines("a\\\nb\nc\n", false);
+        let lines = super::Preprocessor::logical_lines("a\\\nb\nc\n", false, false);
         assert_eq!(lines.len(), 3);
+        // 阶段 2 是**删除**反斜杠+换行, 不是替换成空格:
+        // `a\`+`b` 必须是一个 token `ab` (gcc 同)。
         assert_eq!(lines[0].text, "ab");
         assert_eq!(lines[0].phys_start, 1);
         assert_eq!(lines[0].phys_end, 2);
@@ -11777,6 +11519,7 @@ n\
         // 只有最后的 `} while (0)` 不带 —— 它才是这条 directive 的结尾。
         let lines = super::Preprocessor::logical_lines(
             "#define M(x) \\\n\tdo { \\\n\t\tif (1) { \\\n\t\t\t/*\n\t\t\t * one\n\t\t\t * two\n\t\t\t */ \\\n\t\t\tstatic const int e = 1; \\\n\t\t} \\\n\t} while (0)\n",
+            false,
             false,
         );
         // 整段 `#define` 必须是**一条**逻辑行（旧行为：在 `/*` 那行断开，后面泄露成多行）。
@@ -14144,10 +13887,48 @@ int ok = 1;\n";
         );
     }
 
+    /// #pragma GCC poison: 假分支里的 pragma 不生效 ([cpp.cond]/6)。
+    /// gengtype-lex 的 system.h 形: FLEX_SCANNER 已定义 ⇒ poison 指令在
+    /// `#if !defined(FLEX_SCANNER)` 的假分支里, 后续 `malloc` 必须仍可用。
+    #[test]
+    fn gcc_poison_in_inactive_branch_is_skipped() {
+        let out = preprocess(
+            b"#define FLEX_SCANNER\n\
+             #if !defined(FLEX_SCANNER) && !defined(YYBISON)\n\
+             #pragma GCC poison malloc realloc\n\
+             #endif\n\
+             int x = malloc(4);\n",
+            "poison-inactive.c",
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            StdMode::Gnu11,
+            &[],
+            false,
+            &PchOptions::default(),
+            false,
+            false,
+            &x86_target(),
+            &[],
+            128,
+            false,
+            false, // warn_undef
+            false, // undef_builtins
+            0,     // opt_level
+        );
+        let e0210_count = out.diags.iter().filter(|d| d.code == "E0210").count();
+        assert_eq!(
+            e0210_count, 0,
+            "pragma in inactive branch must be skipped, got {}: {:?}",
+            e0210_count, out.diags
+        );
+    }
+
     /// #pragma GCC poison: pragma 前使用不报错
     #[test]
-    fn gcc_poison_before_use_ok() {
-        let out = preprocess(
+    fn gcc_poison_before_use_ok() {        let out = preprocess(
             b"int x = printf(\"ok\");\n\
              #pragma GCC poison printf\n",
             "poison-order.c",

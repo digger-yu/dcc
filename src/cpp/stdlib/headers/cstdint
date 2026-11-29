@@ -1,4 +1,9 @@
 // <cstdint> - C++ wrapper for stdint.h
+//
+// D183-1 (自包含) + 完整名字集: 标准 <cstdint> 除了 intNN_t/uintNN_t 还要有
+// int_leastNN_t/uint_leastNN_t/int_fastNN_t/uint_fastNN_t 三族 (共 24 个名字).
+// 之前本头只引进 12 个, 于是消费者 (<source_location> 的 uint_least32_t) 只能
+// 靠"g++ 解析到 libstdc++ 的同名头"或"dcc 前端预置"蒙过去 —— 替身层自己不闭合.
 #ifndef _DCC_CSTDINT
 #define _DCC_CSTDINT
 
@@ -19,6 +24,26 @@ namespace std {
   
   using ::intmax_t;
   using ::uintmax_t;
+
+  // 至少能装下 NN 位的最小整型 ([cstdint] 的 int_leastNN_t 族).
+  using ::int_least8_t;
+  using ::int_least16_t;
+  using ::int_least32_t;
+  using ::int_least64_t;
+  using ::uint_least8_t;
+  using ::uint_least16_t;
+  using ::uint_least32_t;
+  using ::uint_least64_t;
+
+  // 存取最快的、至少 NN 位的整型 ([cstdint] 的 int_fastNN_t 族).
+  using ::int_fast8_t;
+  using ::int_fast16_t;
+  using ::int_fast32_t;
+  using ::int_fast64_t;
+  using ::uint_fast8_t;
+  using ::uint_fast16_t;
+  using ::uint_fast32_t;
+  using ::uint_fast64_t;
 }
 
 #endif // _DCC_CSTDINT

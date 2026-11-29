@@ -900,7 +900,11 @@ impl Codegen {
             .body
             .as_ref()
             .is_some_and(|b| Self::block_contains_vla(&b.items));
-        // 跳表基址要不要常驻 %rbp：与上面同一批「发射开始之前定完」的
+        self.cur_func_has_alloca = f
+            .body
+            .as_ref()
+            .is_some_and(|b| Self::block_contains_alloca(&b.items));
+        // 跳表基址要不要常驻 %rbp（阶段 6 批 4）：与上面同一批「发射开始之前定完」的
         // 函数级事实。必须在序言之前定，因为序言要插那对存/取，而站点与尾声都读它。
         self.disptab_base_reg_sym = self.decide_disptab_base_reg(f);
         // naked 形态必须在下面那个早返**之前**就定下来：内联 asm 的保存/恢复守护
@@ -1115,26 +1119,47 @@ impl Codegen {
         // （内核 16KB 栈上占多数）不再为它付 8B —— 启动路径实测溢出缺口只有 24–56B。
         let top_cell = self.frame_top_cell();
         // sret/物化槽最大同时存活字节水位 (与运行时分配器同口径静态扫描)
-        let sret_need: i64 = f
+        let mut sret_need: i64 = f
             .body
             .as_ref()
             .map_or(0, |b| Self::max_sret_bytes(&b.items));
-        // 修复：`gen_complex_return` 的转换臂走 `materialize_value_slot`
-        // （`alloc_sret_slot(ty.size().max(16))`），而静态扫描 `max_sret_bytes` 从来没有
-        // 记过这笔。以前每个函数都有至少 1 个 temp 槽 + 16 对齐富余兜住它；
-        // `SpillDepth::NoSite` 把这些余量收走之后，该槽会落到帧底**复数物化带**里，
-        // 随后 `finish_complex_assign_value` 的 slot→band 拷贝会把槽的前 8 字节
-        // （实部）覆盖成虚部 —— 实测 `_Complex double int_to_cd(int n){ return n; }`
-        // 返回 0+0i（集成夹具 `c_complex_component_conv_cross_tu_gcc_interop`）。
-        // 修法是把这份物化槽显式记进预算（与其它 alloc_sret_slot 站点同一纪律）：
-        // 复数返回类型最多一份 `size().max(16)` 的转换槽，预留它之后
-        // `sret_region_base - sret_need` 正好落在复数带顶，槽与带不再相交。
-        // 复数返回在内核 C 里几乎不存在，这点过预留不影响 16KB 栈目标。
-        let sret_need: i64 = if matches!(f.ret_ty, Type::Complex(_)) {
-            sret_need.max(Self::sret_slot_bytes(f.ret_ty.size().max(16) as i64))
-        } else {
-            sret_need
-        };
+        // D(options-urls): 聚合按值返回时, 返回语句会把返回值物化到一个 sret 槽
+        // (stmt.rs:564/593 的 `materialize_value_slot`, 槽尺寸 = `ty.size().max(16)`
+        // 向上取整到 16B, 见 aggregate.rs:525), 而 `max_sret_bytes` 只遍历**表达式
+        // 子树**、看不到返回级别的物料化 ⇒ `sret_need` 偏小 ⇒ 发射期 E1128。
+        // 典型触发: options-urls 的 `cpp_substring_ranges_get_range_iK` 一句
+        // `return m_ranges[idx];` 返回 8 字节 `source_range`, 却被静态扫描算成 0,
+        // 帧没给 sret 区留高度, 第一个 16B 槽即穿帧底。与「宁可多留 16B 也不能少留」
+        // 的纪律一致, 这里在**函数级**补这一笔: 任一 size>0 的聚合按值返回的 TU 都
+        // 多留一个槽 (直接 `return 局部变量;` 走 var_offset 直载、不物料化的情况会
+        // 多预留 16B, 无害 —— 少预留才会 E1128)。
+        // 返回类型还要覆盖 **ABI 本身走 sret** 的那些 (整数内型 `_Complex` 被
+        // `abi_classes` force 成 Memory 类): 它们的返回转换 (`gen_complex_return` →
+        // `materialize_value_slot`) 会在 sret 区分配 16B 槽, 而 `max_sret_bytes`
+        // 同样看不到返回级物料化。漏这一笔时帧不够高, 第一个槽直接压在
+        // `sret_ptr_off` 上 —— 保存的隐藏指针被分量值覆盖, 返回时按那个值写内存
+        // (`_Complex float` → `_Complex int` 的返回函数 rc=139)。
+        // (`_Complex float` → `_Complex int` 的返回函数 rc=139)。上游同一笔取证是
+        // `_Complex double int_to_cd(int n){ return n; }` 返回 0+0i：`SpillDepth::NoSite`
+        // 收走 temp 槽余量后，这份物化槽会落进帧底复数带，被
+        // `finish_complex_assign_value` 的 slot→band 拷贝覆盖实部。
+        if f.ret_ty.size() > 0
+            && (matches!(
+                f.ret_ty,
+                Type::Struct(..)
+                    | Type::Union(..)
+                    | Type::Array(..)
+                    | Type::Complex(_)
+                    | Type::Imaginary(_)
+            ) || Self::needs_memory_return(&f.ret_ty))
+        {
+            sret_need += Self::sret_slot_bytes(f.ret_ty.size().max(16) as i64);
+        }
+        // 复数形参的实参转换格同理：`max_sret_bytes` 只看表达式树，而形参类型住在
+        // `func_param_types` 里（判据与宽度口径见 `cx_param_arg_slots`）。
+        if let Some(body) = &f.body {
+            sret_need += Self::cx_param_arg_slots(body, &self.func_param_types);
+        }
         // KASAN 红区: 每个局部变量后追加 32 字节 (4 个 8 字节槽位)
         let kasan_rz_slots: i32 = if self.kasan { 4 } else { 0 };
         // Static 局部变量: 已由分析 pass 预注册到 data/bss,
@@ -2116,33 +2141,41 @@ impl Codegen {
                             if let Expr::InitList { inits, .. } = init {
                                 self.gen_init_list(&v.name.name, &v.ty, inits);
                             } else if let Expr::String { data: str_data, .. } = init {
-                                // 字符数组用字符串字面量初始化: char s[N] = "str";
-                                // 注意: 指针初始化 (char *p = "str") 不走此路径。
-                                // 生成入口与块内声明共用，两处口径不一致就是把指针字节
-                                // 当数组内容的起点 (见 `gen_char_array_str_init`)。
-                                if matches!(&v.ty, Type::Array(_, _)) {
-                                    let (name, ty) = (v.name.name.clone(), v.ty.clone());
-                                    self.gen_char_array_str_init(&name, &ty, str_data);
-                                } else {
-                                    // 指针初始化: 生成字符串地址
+                                // 字符数组逐字节落镜像并补零 ([dcl.init.string], 与嵌套块
+                                // 共用一份实现); 指针初始化 (`char *p = "str"`) 走普通求值。
+                                // 「是不是数组」的判据内聚在 `gen_char_array_string_init`
+                                // 里（返回 bool），不在每个站点重写 `Type::Array` 匹配 ——
+                                // 生成入口与块内声明共用同一座，口径不会分叉。
+                                if !self.gen_char_array_string_init(&v.name.name, &v.ty, str_data)
+                                {
                                     self.gen_expr(init, Self::EVAL_BASE);
                                     self.mov_to_stack(0, &v.name.name);
                                 }
                             } else {
+                                // **D150 / D157**: 函数体顶层声明初始化端不再自写第二份
+                                // 「是否整块拷贝」判据。旧写法是 `size() > 8` 阈值 +
+                                // 裸 `CompoundLit` 条款, 两者都不剥 no-op `Cast` (D150),
+                                // 且漏掉尺寸 ∈ {3,5,6,7} 的聚合 —— 顶层
+                                // `struct P3 x = h.p;` (packed 3 字节成员左值源) 落到
+                                // 标量 store 阶梯发 8 字节 movq, 读出栈残值
+                                // (实测 dcc `41 51 64` / gcc `4 5 6`, D157)。
+                                // 与内层块 `gen_block_item` 一样只问 D136 立的单一真源
+                                // `agg_assign_is_whole_copy` (它自己剥壳、自己看 CL 形态、
+                                // 自己按存储宽度轴收 {3,5,6,7})。`Type::Vector` 仍在该
+                                // 真源队集之外, 保持原有 SIMD 路径单独拦截。
                                 let is_vec_init = matches!(&v.ty, Type::Vector(_, _));
-                                // 聚合初始化一律问 `assign_needs_whole_copy`（类型轴 ||
-                                // 交付轴，单一真源）。旧写法在这里另抄了一份
-                                // 「尺寸 > 8 或 CompoundLit」的判据，漏掉了**内联展开后的
-                                // StmtExpr**：`__always_inline` 构造器返回的 8 字节聚合在
-                                // rax 里交付的是物化槽地址，标量 `mov_to_stack` 会把地址
-                                // 写进变量（内核 `guard(mutex)` 的 `class_mutex_t`）。
-                                if is_vec_init || Self::assign_needs_whole_copy(&v.ty, init) {
+                                // 聚合初始化一律问 `agg_assign_is_whole_copy`：它已把
+                                // D136 的存储宽度轴（尺寸 ∈ {3,5,6,7} 的越界写）与上游
+                                // §5.15 的交付轴（StmtExpr / 链式赋值在 rax 里交地址）
+                                // 并成一处，两侧实测缺陷都由这一问覆盖；站点不再重写
+                                // 形状/尺寸判据，与内层块 `stmt.rs` 同一口径。
+                                if is_vec_init || Self::agg_assign_is_whole_copy(&v.ty, init) {
                                     // struct/array/vector 初始化: 整体拷贝
                                     let dst_ty = v.ty.clone();
                                     let dst_name = v.name.name.clone();
                                     self.gen_aggregate_assign(&dst_name, &dst_ty, init);
-                                } else if let Type::Complex(inner) = &v.ty {
-                                    self.gen_complex_init(&v.name.name, &inner.base, init);
+                                } else if matches!(&v.ty, Type::Complex(_)) {
+                                    self.gen_complex_decl_init(&v.name.name, &v.ty, init);
                                 } else if let Type::Imaginary(ref inner) = &v.ty {
                                     // _Imaginary 变量初始化: 存储单个浮点值 (虚部)
                                     self.gen_imaginary_init(&v.name.name, &inner.base, init);
@@ -2168,18 +2201,18 @@ impl Codegen {
                                     self.store_int128_value(&v.name.name, &init_ty, true);
                                 } else {
                                     self.gen_expr(init, Self::EVAL_BASE);
-                                    // Implicit float→int conversion
+                                    // D332: 这条路径过去只补了「浮点→整型」这一半,
+                                    // 没有 `bool` 那一半 —— 于是函数体**顶层**的
+                                    // `bool a = 5;` 直接把 5 当数据存进 1 字节对象
+                                    // (内层块的声明走 stmt.rs, 已修; 这是同一判据的第二份拷贝,
+                                    // 见台账 D150)。走声明初始化专用出口：目的槽紧接着就按
+                                    // 对象宽度存, 不需要赋值那侧的宽度归约（理由与实测见
+                                    // `convert_implicit_init_value_in_reg`）。
                                     let init_ty = init.ty();
-                                    if matches!(
-                                        &init_ty,
-                                        Type::Float
-                                            | Type::Double
-                                            | Type::LongDouble
-                                            | Type::Float128
-                                    ) && Self::is_integer_type(&v.ty)
-                                    {
-                                        self.emit_implicit_float_to_int(0, &init_ty, &v.ty);
-                                    }
+                                    // D332：`bool` 真值归一与浮点→整型都收在这一座里。
+                                    // 上游那一臂只在 init 为浮点时触发，漏掉整型的
+                                    // `bool a = 5;`（把 5 直接存进 1 字节对象）。
+                                    self.convert_implicit_init_value_in_reg(0, &v.ty, &init_ty);
                                     self.mov_to_stack(0, &v.name.name);
                                 }
                             }

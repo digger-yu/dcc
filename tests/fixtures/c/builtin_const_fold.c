@@ -1,6 +1,11 @@
 /* const 内建的自反比较折叠：F(x) != F(x) 必须整条消失，
    link_failure 引用不得留下（dg-do link 判据）。浮点/复数依赖
    -ffast-math 的无 NaN 假设；位操作与 abs 族始终成立。 */
+/* abs 族必须带原型：宿主 gcc 15 在 gnu17/gnu23 下都对隐式声明交
+   `error: implicit declaration of function 'abs'`，本户的 E0017 同档。 */
+#include <stdlib.h>
+#include <inttypes.h>
+#include <strings.h>
 extern void link_failure(void);
 
 static void check_fp(double d, float f, long double ld, char *p)

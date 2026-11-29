@@ -312,6 +312,23 @@ impl Codegen {
     /// 调用前：整数在 `src`（默认 rax）、float/double 在 xmm0（sse 模式）或 st(0)（-mno-sse）、
     /// `long double` 在 st(0)。本函数是双通道交界的**唯一入口**。
     pub fn emit_operand_to_st0(&mut self, ty: &Type, src: u8) {
+        // D336：源是复数时，交界的**另一侧**不是「整个复数」而是它的实部 —— 先按
+        // 唯一出处 `complex_to_scalar_take_real` 取实部（整型/`float`/`double` 分别
+        // 落在 rax/xmm0/st(0)），再走下面这唯一一份通道交界判据。这条臂之前不存在，
+        // `long double f(void){ return vc; }` 于是把复数配对地址当整数 `fild` 上栈
+        // （实测 140732930338904.0，gcc 给实部 1.5）。
+        let src_owned;
+        let ty = match ty {
+            Type::Complex(inner) => {
+                self.emit_complex_real_to_own_channel(src, &inner.base);
+                if matches!(&inner.base, Type::LongDouble) {
+                    return; // 实部本来就落在 st(0)
+                }
+                src_owned = inner.base.clone();
+                &src_owned
+            },
+            t => t,
+        };
         if self.float_in_st0(ty) {
             return; // 已在 st(0)
         }
@@ -698,7 +715,7 @@ impl Codegen {
         }
     }
 
-    /// 把 `fucomip` 留下的 CF/ZF/PF 翻译成 rax = 0/1。
+    /// 把 `fucomip` 留下的 CF/ZF/PF 翻译成 rax = 0/1（x87 与 SSE 无序比较共用这一份标志翻译真源）。
     ///
     /// x87 比较**没有 SF**，因此 `setl/setg` 一类有符号 cc 不可用；而 unordered
     /// 时 ZF=PF=CF=1，所以 `<`/`<=`/`==`/`!=` 必须额外用 PF 排除 unordered，
@@ -878,13 +895,15 @@ impl Codegen {
                     _ => CondCode::Eq,         // sete  (ZF=1) —— EqEq 与 Ne 共用
                 };
                 self.emit_insn(&Insn::setcc_reg(cc, 0)); // setcc al
-                self.emit_insn(&Insn::setcc_reg(CondCode::Np, 1)); // setnp cl  (PF=0 → 1)
-                self.emit_insn(&Insn::alu_rm_reg_reg(
-                    crate::codegen::x86_64::opcode::AluOp::And,
-                    crate::codegen::shared::asm_operand::Width::B8,
-                    0,
-                    1,
-                )); // and al, cl  → 排除 unordered
+                // PF 的暂存借用 **rax 自己的高字节**: `%cl` 看着免费, 但 rcx 是第四个整型实参,
+                // `%r11b` 也可能是寄存器分配正绑着的家 —— 两者都完全可能在这次比较之外
+                // 还活着, 而比较的结果本来就占着 rax, `%ah` 是唯一确定无害的槽。
+                self.emit_insn(
+                    &Insn::raw_bytes(&[0x0F, 0x9B, 0xE4]).with_gas("setnp %ah".to_string()),
+                );
+                self.emit_insn(
+                    &Insn::raw_bytes(&[0x20, 0xE0]).with_gas("and %ah, %al".to_string()),
+                ); // and al, ah → 排除 unordered
                 if invert {
                     // xor al, 1 = 34 01 (no REX). 80 /6 ib would grow the insn; keep raw.
                     self.emit_insn(&Insn::raw_bytes(&[0x34, 0x01]));

@@ -318,6 +318,10 @@ fn lvalue_address<R: ObjectResolver>(resolver: &R, expr: &Expr) -> AddressDescri
             ty: elem_ty,
             ..
         } => {
+            // Index 臂按上游成套装法：`is_memory_ptr_lvalue_base` 既服务本臂，也服务
+            // 下面 `Expr::Member` arrow 臂（非冲突区）的 `needs_ptr_load`，两处必须同
+            // 口径；否则 Member 臂会多/少一次解引用。本仓的 `value_address` /
+            // `needs_load_for_value` 仍服务于 `Expr::Deref` 臂，那条真源不在这里丢。
             // 数组/向量对象下标: 基址就是对象地址。
             // 指针下标分两种:
             // - arr 是 Ident Ptr (如 p[0], ep->rx_ring[i]): lvalue_address 已
@@ -512,8 +516,15 @@ fn lvalue_address<R: ObjectResolver>(resolver: &R, expr: &Expr) -> AddressDescri
         },
 
         Expr::Deref { e, ty, .. } => {
-            // *p: p 的值就是目标地址。
-            let ptr_addr = lvalue_address(resolver, e);
+            // *p: p 的值就是目标地址。后端对 [`AddressBase::ExprAddr`] 的承诺是
+            // 「递归物化子描述符即得本 lvalue 的地址」, 所以这里放进去的必须是
+            // **p 的值** 而不是「p 所在的地址」—— 与 `Expr::Index` 的基数同一个
+            // 问题、同一个真源 (见 [`value_address`])。C 前端很少生成 `*` 套 `*`
+            // / `*` 套成员, 但 C++ native 把 lvalue→rvalue 统一降级成
+            // `Deref(AddrOf(x))` 链, 于是 `(*pp)[i]` 变成 `Deref(Deref(AddrOf(pp)))`、
+            // `hp->p` 变成 `Member(Deref(AddrOf(hp)))` —— 少一次加载就是拿「存放
+            // 指针的位置」当指针用 (§0.3 D80 的 C++ 面)。
+            let ptr_addr = value_address(resolver, e);
             AddressDescriptor {
                 base: AddressBase::ExprAddr {
                     sub: Box::new(ptr_addr),
@@ -681,6 +692,87 @@ fn address_from_storage(storage: StorageInfo, ty: &Type, name: &str) -> AddressD
         base,
         offset: ByteOffset::Constant(0),
         element_info: element_info_from_type(ty),
+    }
+}
+
+/// 「取 `expr` 的值」的地址描述符 —— §0.3 D80 的单一真源。
+///
+/// [`lvalue_address`] 回答的是「访问 `expr` 所代表的那个对象时基址从哪里来」:
+/// 标量 / 指针走 [`address_from_storage`] 的 `StackSlotLoad` /
+/// `GlobalSymbolLoad` / `UpvarLoad` 各臂 —— 已经是**加载后的值**; 数组 / 聚合
+/// 走 `StackFrame` / `GlobalSymbolAddr` —— 首元素地址即衰减后的指针值。
+/// 但 [`Expr::Index`] 的下标基数与 [`Expr::Deref`] 的所指对象要的都是
+/// 「`expr` 这个指针表达式的**值**」: 当 `expr` 不是恒等式而是别的算子
+/// (`*pp` / `hp->p` / `gpp[0]` / C++ native 降级出的 `Deref(AddrOf(x))` 链) 时,
+/// [`lvalue_address`] 给的是「存放 `expr` 的那个对象所在的地址」, 必须再从
+/// 那里加载一次才是指针值 —— 少这一次就是拿存放指针的位置当指针用。
+fn value_address<R: ObjectResolver>(resolver: &R, expr: &Expr) -> AddressDescriptor {
+    let addr = lvalue_address(resolver, expr);
+    if !needs_load_for_value(expr, &addr) {
+        return addr;
+    }
+    // 加载后的基址指向「`expr` 所指的那个对象」, element_info 跟着走;
+    // 不是指针类型时进不了这个分支, `_` 仅为穷尽性保留。
+    let ty = expr.ty();
+    let element_info = match &ty {
+        Type::Ptr(pointee) => element_info_from_type(&pointee.base),
+        _ => addr.element_info.clone(),
+    };
+    AddressDescriptor {
+        base: AddressBase::PointerValue {
+            sub: Box::new(addr),
+        },
+        offset: ByteOffset::Constant(0),
+        element_info,
+    }
+}
+
+/// 上面的「要值还是要地址」判据: 只问类型与算子, 不猜描述符的臂型。
+///
+/// [`AddressBase::ComputedAddr`] 直接放过: 那是非 lvalue 的指针 rvalue
+/// (`f()[i]` / `(p + 1)[i]` / `*(p + 2)`), 物化表达式即得指针值, 再加载一次就是
+/// 二次解引用。[`AddressBase::Unknown`] 也放过: 语义层本来就给不出基址时必须
+/// 让后端整体退回自己的旧路径, 本判据不得新增拒绝。
+///
+/// 也不能拿「基址臂是不是 [`AddressBase::PointerValue`]」当值形态的标记:
+/// `gpp[0]` 这种常量下标的 Index 结果就带 `PointerValue` 臂, 但它说的是
+/// 「元素所在的地址」(已经叠过下标), 外层再下标仍要加载一次 —— 值 / 地址
+/// 是相对「哪个表达式」而言的, 不是描述符臂的固有属性。
+///
+///
+/// 为什么不能只看描述符形态: `ghp->p` (字段偏移 0) 与 `gp` 的基臂形状可以完全
+/// 相同, 而「值 / 地址」是相对「哪个表达式」而言的, 不是描述符臂的固有属性 ——
+/// 区分它们的只能是「这个基数是不是恒等表达式」, 即语义层自己的算子分派。
+/// 所以判据跟 [`lvalue_address`] 同层做, 不再把信息丢给后端去猜语法形状。
+///
+/// 唯一的算子例外是 [`Expr::Member`]: 它的两个臂 (`p->f` / `s.f`) 在本层就把
+/// 指针字段包成了值形态 (见上方 arrow 臂的 `needs_ptr_load` 与两个臂末尾那条
+/// 「字段本身是指针 ⇒ 无条件再包一层 `PointerValue`」), 交回来的描述符已经**是**
+/// 指针值而不是「存放字段的那个地址」。这里若再补一跳就是二次解引用
+/// (`ghp->p[i]` 会从 `ga[i]` 变成读 `ga` 的头 8 字节)。数组字段不受影响:
+/// `expr.ty()` 不是 `Ptr`, 第一道守卫已经放它过去了。
+fn needs_load_for_value(expr: &Expr, base_addr: &AddressDescriptor) -> bool {
+    if !matches!(expr.ty(), Type::Ptr(_)) {
+        return false;
+    }
+    if matches!(expr, Expr::Member { .. }) {
+        return false;
+    }
+    match &base_addr.base {
+        AddressBase::Unknown | AddressBase::ComputedAddr { .. } => false,
+        _ => !is_identity_lvalue(expr),
+    }
+}
+
+/// 穿透 `Cast` 后是否仍是 id-expression。
+///
+/// `Cast` 在地址计算里是透传的 (`lvalue_address` 直接用内层描述符), 所以
+/// `(int *)gp[i]` 这类括号强转不改变「基数就是那个对象」的事实。
+fn is_identity_lvalue(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident { .. } => true,
+        Expr::Cast { e, .. } => is_identity_lvalue(e),
+        _ => false,
     }
 }
 
@@ -1404,8 +1496,11 @@ pub mod cpu_isa {
     /// 本表按**权威源**而不是按 `detect_x86()` 写；两者的统一属于跨所有权事项
     /// （`src/cpuid.rs` 不在此范围内，且单元判据 `table_agrees_with_host_detector` 只
     /// 列举两边都有的名字，拓不到上述三项）。
-    /// 名字集合则是对 gcc 13.3 逐个实测 `__builtin_cpu_supports("<n>")` 能否编得过
-    /// 来的。
+    /// 名字集合的参考编译器是**本机宿主 gcc（15.3.0）**，逐个实测
+    /// `__builtin_cpu_supports("<n>")` 能否编过（取数过程记在
+    /// `docs/wp_ifunc_real_fix.md`）。gcc 14 删掉了 Knights Mill 专属的
+    /// `avx512er`/`avx512pf` 两个名字，本表跟着删（见 `FEATURES_TAIL` 里的注释）——
+    /// 名字集必须跟着参考编译器走，否则「dcc 能编而 gcc 拒」这类不对称判据就抓不住。
     /// `clone_priority` 只对 cloneable 条目有意义（取值来自 gcc 13 实测的判定链）。
     pub static FEATURES: &[IsaFeature] = &[
         // CPUID leaf 1, ECX
@@ -1642,11 +1737,18 @@ pub mod cpu_isa {
         },
         // AVX-512 系：只有 avx512f 能作 `target_clones` 的 ISA 名（gcc 13 实测），
         // 其余成员是 `__builtin_cpu_supports` 的扩展名，依赖 avx512f 位。
+        //
+        // 这里**没有** `avx512er`/`avx512pf` 两行，不是漏做：gcc 14 起把 Knights
+        // Mill 专属的这两个特性名从 `i386-isas.h` 的 `isa_names_table` 里整条删掉
+        // （连带删了 `FEATURE_AVX512ER`/`FEATURE_AVX512PF` 枚举；本机 gcc 15.3 实测
+        // `__builtin_cpu_supports("avx512er")` = `error: parameter to builtin not valid`）。
+        // 本表就是「用户可问的名字 → CPUID 位」的唯一真源，名字不存在时留下行也只是
+        // 让 dcc 接受一个 gcc 拒的写法 —— 判据会退化成「一侧能编」。硬件位本身仍然
+        // 真实存在，所以解码层 `src/cpuid.rs`（EBX#26/#27 + `avx512f` 门控）照旧报告，
+        // `-v` 的 `dcc: cpu features:` 也仍能看到它们；被删的只是 builtin 的**对外名字**。
         avx512!("avx512f", REG_EBX, 16, 90, true),
         avx512!("avx512dq", REG_EBX, 17, 0, false),
         avx512!("avx512ifma", REG_EBX, 21, 0, false),
-        avx512!("avx512pf", REG_EBX, 26, 0, false),
-        avx512!("avx512er", REG_EBX, 27, 0, false),
         avx512!("avx512cd", REG_EBX, 28, 0, false),
         avx512!("avx512bw", REG_EBX, 30, 0, false),
         avx512!("avx512vl", REG_EBX, 31, 0, false),
@@ -2296,7 +2398,11 @@ pub mod cpu_isa {
         pub rules: &'static [ClassRule],
     }
 
-    /// 分类表。逐条对应 gcc 13.3 `cpuinfo.h`。
+    /// 分类表。逐条对应 `cpuinfo.h`（gcc 13.3 那份的行号记在
+    /// `docs/wp_ifunc_real_fix.md` 里）。型号**名**集合按本机宿主参考编译器
+    /// （gcc 15.3.0）走：它删了什么名字，这里就删什么规则（`knl`/`knm` 已随之删除，
+    /// 见 `CPU_IS_NAMES` 上面的说明），因为本表只描述「能被 `__builtin_cpu_is` 问到的
+    /// 分类」；逐条的位号/顺序仍按 13.3 那份量出来的实测。
     pub static CLASSIFY: &[ClassGroup] = &[
         // Intel family 6
         // gcc 的 `get_intel_cpu` 开头就是 `if (__cpu_family != 0x6) return NULL;`，
@@ -2339,18 +2445,14 @@ pub mod cpu_isa {
                     cpu_type: "tremont",
                     cpu_subtype: "",
                 },
-                ClassRule {
-                    model: MPred::Eq(0x57),
-                    guard: Guard::None,
-                    cpu_type: "knl",
-                    cpu_subtype: "",
-                },
-                ClassRule {
-                    model: MPred::Eq(0x85),
-                    guard: Guard::None,
-                    cpu_type: "knm",
-                    cpu_subtype: "",
-                },
+                // Knights Landing (0x57) / Knights Mill (0x85) 两条**故意删掉**了。
+                // gcc 14 把 `INTEL_KNL`/`INTEL_KNM` 连同 `get_intel_cpu` 里那两个
+                // `case` 一起删了（本机 gcc 15.3 的 `cpuinfo.h` 已无 0x57/0x85），所以在
+                // 真 KNL/KNM 机器上参考编译器的答案是「两个槽都留 0 = 未分类」；本表删掉
+                // 这两条之后走到组尾无兜底 → 同样未分类，行为与之一字不差。留着的话就
+                // 造出一个没有任何 `__builtin_cpu_is` 名字能问到的 id（见下面 family 1Ah
+                // 那条注释与 `classify_every_id_is_addressable`），而 `CPU_IS_NAMES` 已经
+                // 不收 `knl`/`knm`（gcc 也拒），这张表只描述「能被人问到的分类」。
                 // 以下都是 `INTEL_COREI7` + 一个 subtype（gcc 每行都先
                 // `CHECK___builtin_cpu_is("corei7")` 再查子型名 —— 两个名字分别比较
                 // `__cpu_type` 与 `__cpu_subtype`，与本表同形）。
@@ -2674,12 +2776,15 @@ pub mod cpu_isa {
                 },
             ],
         },
-        // 本表**故意没有** AMD family 1Ah（znver5）那组。不是“还没做”：gcc 13.3 的
-        // 对外名字表里没有 `znver5`/`amdfam1ah` 两个名字（实测：两者都
-        // `__builtin_cpu_is` 编译失败），所以没有任何名字能观察到那个分类结果；
+        // 本表**故意没有** AMD family 1Ah（znver5）那组。不是“还没做”：dcc 的对外名字表
+        // 里没有 `znver5`/`amdfam1ah` 两个名字（它们在 gcc 13.3 里都
+        // `__builtin_cpu_is` 编译失败；gcc 15.3 已经接受 `znver5`，但收名字是另一项决定，
+        // 见 `CPU_IS_NAMES` 上面那段“已知未闭合”），所以没有任何名字能观察到那个分类结果；
         // 而 `classify_every_id_is_addressable` 不允许表里存在“没有名字能问到”的
         // id。要支持 gcc≥14 的名字集时，必须同时往 `CPU_IS_NAMES` 里加那两个名字。
-        // Zhaoxin（包含以 Centaur 厂商串注册的型号）
+        // 同一形状的正面例子是 `knl`/`knm`：名字从 `CPU_IS_NAMES` 删掉时（gcc 14 删的），
+        // Intel family 6 里那两条规则也一起删了 —— 两张表只能一起走。
+        // ---- Zhaoxin（包含以 Centaur 厂商串注册的型号）----
         // gcc：`vendor == CENTAUR && family < 7` → 只记 VENDOR_CENTAUR（不做分类）；
         // 否则（SHANGHAI 串，或 CENTAUR 串且 family>=7）走 `get_zhaoxin_cpu`。
         ClassGroup {
@@ -2886,13 +2991,20 @@ pub mod cpu_isa {
         Subtype(&'static str),
     }
 
-    /// gcc 13.3 实际接受的 51 个 `__builtin_cpu_is` 名字（逐个实测：其余写法如
-    /// `athlon`/`pentium4`/`k6*`/`amdfam10`/`znver5`/`amdfam1ah`/`generic` 均
-    /// 编译失败，dcc 也必须失败 —— 见 `emit_cpu_is` 的 E1125 逐调用点诊断）。
+    /// 宿主参考编译器（本机 gcc 15.3.0）实际接受的 49 个 `__builtin_cpu_is` 名字
+    /// （逐个实测：其余写法如 `athlon`/`pentium4`/`k6*`/`amdfam10`/`amdfam1ah`/
+    /// `generic` 均编译失败，dcc 也必须失败 —— 见 `emit_cpu_is` 的 E1125 逐调用点诊断）。
     ///
     /// 比较哪个槽来自 gcc 源码 `i386-common.cc` 的 `M_CPU_TYPE`/`M_CPU_SUBTYPE`/
-    /// `M_VENDOR`，并用**本机 gcc 13.3 的反汇编交叉验证**（每个名字只发一条
-    /// `cmpl $imm, off(%rax)`）。
+    /// `M_VENDOR`，并用**本机 gcc 的反汇编交叉验证**（每个名字只发一条
+    /// `cmpl $imm, off(%rax)`；取数过程记在 `docs/wp_ifunc_real_fix.md`）。
+    ///
+    /// 这里**没有** `knl`/`knm`，不是漏做：gcc 14 把 Knights Landing/Knights Mill 两个
+    /// 型号名从对外名字表里删了（`cpuinfo.h` 连 family 6 的 `case 0x57`/`case 0x85` 一起
+    /// 删，枚举里也没有 `INTEL_KNL`/`INTEL_KNM`），本机 gcc 15.3 实测两个名字都是
+    /// `error: parameter to builtin not valid`。名字删了就必须同时删 `CLASSIFY` 里对应的
+    /// 两条规则 —— 否则那个 id 变成「发得出但没人问得到」，被
+    /// `classify_every_id_is_addressable` 判死（同一形状已存在于 AMD family 1Ah 那条注释）。
     ///
     /// 有意与 gcc 13.3 的两处**错配**不同：13.3 把 `shanghai`/`istanbul`/`bdver1`/
     /// `bdver2` 发成了「比较 `__cpu_type`」，而 cpuinfo.h 那边它们只在
@@ -2900,6 +3012,12 @@ pub mod cpu_isa {
     /// 那份实现：在本机（Intel）两边的答案逐字相同（都是 0），而在真正的
     /// Shanghai/Bulldozer 上 dcc 与 gcc 13.3 会在这些名字上飘 —— 已知差异，
     /// 不静默复制别人的 bug。
+    ///
+    /// **已知未闭合（与「等于参考编译器接受集」这个目标还差一步）**：gcc 15.3 除了删
+    /// 上面两个名字，还**新增**了 `emeraldrapids`/`raptorlake`/`gracemont`/`znver5` 四个
+    /// 名字（本机逐个实测可编过）。本轮决定只做「四个名字不再接受」这一半，本表仍不收
+    /// 那四个 —— 收 `znver5` 必须同时往 `CLASSIFY` 加 AMD family 1Ah 那一组（见下面
+    /// `CLASSIFY` 里同款注释），否则撞上 `classify_every_id_is_addressable`。
     pub static CPU_IS_NAMES: &[(&str, CpuIsMatch)] = &[
         ("intel", CpuIsMatch::Vendor(VENDOR_INTEL)),
         ("amd", CpuIsMatch::Vendor(VENDOR_AMD)),
@@ -2920,8 +3038,6 @@ pub mod cpu_isa {
         ("goldmont", CpuIsMatch::Type("goldmont")),
         ("goldmont-plus", CpuIsMatch::Type("goldmont-plus")),
         ("tremont", CpuIsMatch::Type("tremont")),
-        ("knl", CpuIsMatch::Type("knl")),
-        ("knm", CpuIsMatch::Type("knm")),
         ("sierraforest", CpuIsMatch::Type("sierraforest")),
         ("grandridge", CpuIsMatch::Type("grandridge")),
         // 子型名：比 `SLOT_CPU_SUBTYPE`
@@ -3336,8 +3452,10 @@ pub mod cpu_isa {
                 ("avx512f", d.avx512f),
                 ("avx512dq", d.avx512dq),
                 ("avx512ifma", d.avx512_ifma),
-                ("avx512pf", d.avx512pf),
-                ("avx512er", d.avx512er),
+                // `avx512pf`/`avx512er` 从比对集里出去了：不是两边算错，而是**本表已经
+                // 没有这两个名字**（gcc 14 删的），`host_supported()` 对它们只能返回
+                // `None`。`src/cpuid.rs` 仍然解码 EBX#26/#27 —— 硬件位是真的，被删的只是
+                // builtin 的对外名字，所以这条「唯一真源」交叉核对的覆盖面跟着名字集走。
                 ("avx512cd", d.avx512cd),
                 ("avx512bw", d.avx512bw),
                 ("avx512vl", d.avx512vl),
@@ -3684,17 +3802,20 @@ pub mod cpu_isa {
             assert_eq!(type_id("no_such_class"), None);
         }
 
-        /// 对外名字集必须与 gcc 13.3 的**实测接受集**逐名字相等。
+        /// 对外名字集必须与宿主参考编译器（本机 gcc 15.3.0）的**实测接受集**逐名字相等。
         ///
-        /// 这张预期名单是量出来的，不是凭印象：gcc 13.3 接受 51 个，拒绝
-        /// `athlon`/`pentium4`/`k6*`/`amdfam10`/
-        /// `znver5`/`amdfam1ah`/`generic`/`centaur`/`zlbb` 等。两个方向都钉：
+        /// 这张预期名单是量出来的（`docs/wp_ifunc_real_fix.md` 记了 gcc 13.3 那份的
+        /// 取数过程；本轮换参考编译器时对每个候选名字在 gcc 15.3.0 上重量了一遍），
+        /// 不是凭印象。gcc 14 起删掉了 Knights Landing/Knights Mill 的两个型号名
+        /// `knl`/`knm`（`__builtin_cpu_is("knl")` → `parameter to builtin not valid`），
+        /// 所以本表从 13.3 的 51 个变成 49 个；其余 49 个在 15.3 上仍逐个可编。
+        /// 两个方向都钉：
         /// 多一个名字 → gcc 侧编译失败而 dcc 侧静默接受（判据会报「一侧能编」）；
         /// 少一个名字 → 真实程序在 dcc 上编不过而 gcc 能。
         #[test]
-        fn cpu_is_names_equal_the_gcc13_measured_set() {
-            // 本机 `gcc 13.3` 对每个候选名字单独编译+链接+运行的实测结果（排序后），
-            // `COMPILE-OR-LINK-FAIL` 的那些不列在这里（dcc 也必须拒）。
+        fn cpu_is_names_equal_the_host_gcc_measured_set() {
+            // 本机 `gcc 15.3.0` 对每个候选名字单独编译的实测结果（排序后），
+            // 编译失败的那些不列在这里（dcc 也必须拒）。
             const EXPECTED: &[&str] = &[
                 "alderlake",
                 "amd",
@@ -3728,8 +3849,6 @@ pub mod cpu_isa {
                 "intel",
                 "istanbul",
                 "ivybridge",
-                "knl",
-                "knm",
                 "lujiazui",
                 "nehalem",
                 "rocketlake",
@@ -3748,7 +3867,7 @@ pub mod cpu_isa {
                 "znver3",
                 "znver4",
             ];
-            assert_eq!(EXPECTED.len(), 51, "实测集本身就是 51 个");
+            assert_eq!(EXPECTED.len(), 49, "gcc 15.3 实测集本身就是 49 个（13.3 的 51 个减去 knl/knm）");
             let mut got: Vec<&str> = cpu_is_names();
             got.sort_unstable();
             assert_eq!(
@@ -3756,24 +3875,71 @@ pub mod cpu_isa {
                 got.iter().collect::<std::collections::HashSet<_>>().len(),
                 "名字重复"
             );
-            assert_eq!(got, EXPECTED, "`__builtin_cpu_is` 名字集与 gcc 13.3 实测集不一致");
-            // gcc 13.3 拒绝的写法也必须被本表拒掉（`emit_cpu_is` 据此逐调用点报 E1125）。
+            assert_eq!(got, EXPECTED, "`__builtin_cpu_is` 名字集与宿主 gcc 15.3 实测集不一致");
+            // 参考编译器**任何版本都拒绝**的写法必须被本表拒掉（`emit_cpu_is` 据此逐
+            // 调用点报 E1125）。`knl`/`knm` 现在也落在这里：gcc 14 起它们是编译错误，
+            // 把它们留在本表里就是「dcc 能编而 gcc 拒」的不对称。
             for n in [
                 "athlon",
                 "pentium4",
                 "k6",
                 "amdfam10",
-                "znver5",
                 "amdfam1ah",
                 "generic",
                 "centaur",
                 "zhaoxin",
-                "emeraldrapids",
-                "raptorlake",
-                "gracemont",
+                "knl",
+                "knm",
                 "",
             ] {
-                assert!(cpu_is_match(n).is_none(), "{n} 在 gcc 13.3 里不合法，dcc 也不能接受");
+                assert!(cpu_is_match(n).is_none(), "{n} 在宿主 gcc 15.3 里不合法，dcc 也不能接受");
+            }
+            // 另一半不对称，单独钉住，免得将来误读成「这些名字 gcc 也拒」：
+            // `emeraldrapids`/`raptorlake`/`gracemont`/`znver5` 在 gcc 15.3 上**能编过**，
+            // dcc 仍然拒 —— 本轮的决定只删名字、不扩名字，所以它们是本表**已知落后于
+            // 参考编译器**的四项（收它们要给 `CLASSIFY` 补 AMD family 1Ah 那一组）。
+            for n in ["emeraldrapids", "raptorlake", "gracemont", "znver5"] {
+                assert!(
+                    cpu_is_match(n).is_none(),
+                    "{n} 目前不在本表里（gcc 15.3 已接受，收它是另一项决定）"
+                );
+            }
+        }
+
+        /// `__builtin_cpu_supports` 的**接受名边界**：`lookup()` 有名字才算接受
+        /// （`emit_cpu_supports` 就以此为唯一判据），Knights Mill 专属的两个名字必须出局。
+        ///
+        /// 为什么单独立一条而不是只靠集成测试：删行这件事同时动到 CPUID 位表，
+        /// 而 `src/cpuid.rs` 仍在解码 EBX#26/#27（硬件位是真的）。没有这条断言，
+        /// 「把两行加回去以恢复解码覆盖」这种看起来很合理的改动不会被任何 lib 判据拦住。
+        /// 正向半边同样要钉：只删错的那两条，别把整个 avx512 系一起删了。
+        #[test]
+        fn cpu_supports_names_drop_only_the_knights_mill_features() {
+            for n in ["avx512er", "avx512pf"] {
+                assert!(
+                    lookup(n).is_none() && host_supported(n).is_none(),
+                    "'{n}' 在 gcc 14 起就不是 builtin 名字（实测报 parameter not valid），\
+                     dcc 的 `lookup`/`host_supported` 也不能认它 —— 否则 unknown-name 诊断 \
+                     会被一个 gcc 拒的写法绕过"
+                );
+            }
+            // 其余 AVX-512 成员仍在（它们才是 `__builtin_cpu_supports` 的合法名）。
+            for n in [
+                "avx512f",
+                "avx512dq",
+                "avx512ifma",
+                "avx512cd",
+                "avx512bw",
+                "avx512vl",
+                "avx512vbmi",
+                "avx512vbmi2",
+                "avx512vnni",
+                "avx512bitalg",
+                "avx512vpopcntdq",
+                "avx512bf16",
+                "avx512vp2intersect",
+            ] {
+                assert!(lookup(n).is_some(), "'{n}' 仍是 `__builtin_cpu_supports` 的合法名字");
             }
         }
 
@@ -3984,10 +4150,12 @@ pub mod cpu_isa {
             }
         }
 
-        /// 宿主上分类结果与 gcc 13.3 实测答案一致（本机的三个正例 + 全部 AMD 名为 0）。
+        /// 宿主上分类结果与 gcc 实测答案一致（本机的三个正例 + 全部 AMD 名为 0）。
         ///
         /// 这是「型号名不是恒假桩」的直接证据：gcc 在参考机报 `intel=1 corei7=1
-        /// rocketlake=1`，其余 48 个全 0。写错解码/分类链/比较槽中任意一处，
+        /// rocketlake=1`，其余 46 个全 0（`CPU_IS_NAMES` 从 51 降到 49 之后，
+        /// 「其余」的个数跟着从 48 变 46；那三个正例在 gcc 13.3 与本机 15.3 上相同）。
+        /// 写错解码/分类链/比较槽中任意一处，
         /// 这里就会与那三个正例对不上。
         ///
         /// 实测答案只对参考机（Intel family 6 model 0xa7）成立：其他宿主没有
@@ -4029,5 +4197,284 @@ pub mod cpu_isa {
             assert!(cpu_is_holds("corei7", kind, &class));
             assert!(!cpu_is_holds("graniterapids", kind, &class));
         }
+    }
+}
+
+/// D80 地址/值判据的单元测试。
+///
+/// 这一组在 `origin/main` 合并解析时被整模块丢掉过（本线 9 条 `d80_*` 全没进
+/// 融合结果），而丢掉的正是本次要防的那一类静默误编译：`(*pp)[i]` / `(gpp[0])[i]`
+/// 的基数「是值还是地址」只在语义层判，后端拿到的描述符臂型完全相同。夹具
+/// `tests/fixtures/c/subobject_addr.c` 与 cpp_abi 的 `d80_index_deref_base_value_vs_address`
+/// 都验的是端到端 stdout，恢复这 9 条是为了让「判据本身」也有读数。
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{Ident, QualType};
+    use crate::diagnostics::Span;
+
+    fn span() -> Span {
+        Span::point("t.c", 1, 1)
+    }
+
+    fn ident(name: &str, ty: Type) -> Expr {
+        Expr::Ident {
+            name: Ident {
+                name: name.into(),
+                span: span(),
+            },
+            span: span(),
+            ty,
+        }
+    }
+
+    fn desc(base: AddressBase, offset: ByteOffset) -> AddressDescriptor {
+        AddressDescriptor {
+            base,
+            offset,
+            element_info: ElementInfo {
+                size: 8,
+                kind: ElementKind::Scalar,
+            },
+        }
+    }
+
+    /// 全局指针 `gp` 的基数描述符 (物化即 gp 的值)。
+    fn loaded_global(symbol: &str) -> AddressDescriptor {
+        desc(
+            AddressBase::GlobalSymbolLoad {
+                symbol_key: symbol.into(),
+            },
+            ByteOffset::Constant(0),
+        )
+    }
+
+    #[test]
+    fn d80_ident_pointer_is_already_value() {
+        // `gp[i]` / `lp[i]`: id-expression 的 `*Load` 臂给出的就是指针值,
+        // 再加载一次就是二次解引用。
+        let gp = ident("gp", Type::Ptr(Box::new(QualType::new(Type::Int))));
+        assert!(!needs_load_for_value(&gp, &loaded_global("gp")));
+        let lp = desc(AddressBase::StackSlotLoad { offset: -16 }, ByteOffset::Constant(0));
+        assert!(!needs_load_for_value(&gp, &lp));
+    }
+
+    #[test]
+    fn d80_deref_base_needs_load() {
+        // D80 正主 `(*pp)[i]`: 基数是 `pp` 所指向的那个指针对象, 描述符是
+        // 「它所在的地址」, 必须加载一次才拿到指针值。
+        let inner = ident("pp", Type::Ptr(Box::new(QualType::new(Type::Int))));
+        let expr = Expr::Deref {
+            e: Box::new(inner),
+            span: span(),
+            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+        };
+        let addr = desc(
+            AddressBase::ExprAddr {
+                sub: Box::new(loaded_global("pp")),
+            },
+            ByteOffset::Constant(0),
+        );
+        assert!(needs_load_for_value(&expr, &addr));
+    }
+
+    #[test]
+    fn d80_member_arrow_field_descriptor_is_already_a_value() {
+        // 与 d80_ident_pointer_is_already_value **完全相同**的描述符
+        // (`GlobalSymbolLoad + Constant(0)`)。本线原版本在这里断言 `true`：那时 arrow 臂
+        // 交回的是「存放字段 `p` 的那块地址」，由本判据补一跳。合并后的契约把那一跳挪进
+        // `lvalue_address` 自己的两臂（`needs_ptr_load` + 「字段本身是指针 ⇒ 包一层
+        // `PointerValue`」），交回来的描述符**已经**是指针值 —— 本判据若再补一跳就是二次
+        // 解引用，`ghp->p[i]` 会去读 `ga` 的头 8 字节而不是 `ga[i]`（实测夹具
+        // tests/fixtures/c/subobject_addr.c）。`Member` 由此成为本判据唯一的算子例外。
+        // 数组字段不受影响：`expr.ty()` 不是 `Ptr`，第一道守卫就放它过去了。
+        let hgp = ident(
+            "ghp",
+            Type::Ptr(Box::new(QualType::new(Type::Struct(
+                "H".into(),
+                Default::default(),
+                8,
+                false,
+                false,
+            )))),
+        );
+        let expr = Expr::Member {
+            expr: Box::new(hgp),
+            field: Ident {
+                name: "p".into(),
+                span: span(),
+            },
+            span: span(),
+            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+            is_arrow: true,
+        };
+        assert!(!needs_load_for_value(&expr, &loaded_global("ghp")));
+    }
+
+    #[test]
+    fn d80_nested_index_base_needs_load() {
+        // `gpp[0][i]` 的外层: 内层下标已经补过一次加载 (基址臂就是
+        // `PointerValue`), 但那条臂说的是「元素所在的地址」, 外层仍要再加载。
+        let gpp = ident(
+            "gpp",
+            Type::Ptr(Box::new(QualType::new(Type::Ptr(Box::new(QualType::new(Type::Int)))))),
+        );
+        let inner = Expr::Index {
+            arr: Box::new(gpp),
+            idx: Box::new(ident("zero", Type::Int)),
+            span: span(),
+            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+        };
+        let addr = desc(
+            AddressBase::PointerValue {
+                sub: Box::new(loaded_global("gpp")),
+            },
+            ByteOffset::Constant(0),
+        );
+        assert!(needs_load_for_value(&inner, &addr));
+    }
+
+    #[test]
+    fn d80_pointer_rvalue_is_already_value() {
+        // `(p + 1)[i]` / `f()[i]`: 非 lvalue 的指针 rvalue, 物化表达式即得值。
+        let expr = Expr::PostInc {
+            e: Box::new(ident("p", Type::Ptr(Box::new(QualType::new(Type::Int))))),
+            span: span(),
+            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+        };
+        let addr = desc(
+            AddressBase::ComputedAddr {
+                expr: Box::new(ident("p", Type::Ptr(Box::new(QualType::new(Type::Int))))),
+            },
+            ByteOffset::Constant(0),
+        );
+        assert!(!needs_load_for_value(&expr, &addr));
+    }
+
+    #[test]
+    fn d80_unknown_base_never_adds_load() {
+        // 语义层给不出基址时必须原样交给后端退回旧路径 —— 本判据不得把
+        // 「能编」的形状变成「编不过」, 也不得用占位地址补一次加载。
+        let inner = ident("q", Type::Ptr(Box::new(QualType::new(Type::Int))));
+        let expr = Expr::Deref {
+            e: Box::new(inner),
+            span: span(),
+            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+        };
+        let addr = desc(AddressBase::Unknown, ByteOffset::Constant(0));
+        assert!(!needs_load_for_value(&expr, &addr));
+    }
+
+    #[test]
+    fn d80_non_pointer_base_never_loads() {
+        // 数组 / 聚合基数: 首元素地址即衰减后的指针值, 加载会把地址当数据读。
+        let arr = ident("ga", Type::Array(Box::new(QualType::new(Type::Int)), ArraySize::Const(4)));
+        let addr = desc(
+            AddressBase::GlobalSymbolAddr {
+                symbol_key: "ga".into(),
+            },
+            ByteOffset::Constant(0),
+        );
+        assert!(!needs_load_for_value(&arr, &addr));
+
+        // `(*row)[j]` (row: `int (*)[3]`): 基数是 `int[3]`, 同样不加载。
+        let row_ty = Type::Ptr(Box::new(QualType::new(Type::Array(
+            Box::new(QualType::new(Type::Int)),
+            ArraySize::Const(3),
+        ))));
+        let deref = Expr::Deref {
+            e: Box::new(ident("row", row_ty)),
+            span: span(),
+            ty: Type::Array(Box::new(QualType::new(Type::Int)), ArraySize::Const(3)),
+        };
+        let addr = desc(
+            AddressBase::ExprAddr {
+                sub: Box::new(desc(
+                    AddressBase::StackSlotLoad { offset: -8 },
+                    ByteOffset::Constant(0),
+                )),
+            },
+            ByteOffset::Constant(0),
+        );
+        assert!(!needs_load_for_value(&deref, &addr));
+    }
+
+    #[test]
+    fn d80_cast_passes_through_identity() {
+        // `(int *)gp[i]` 这类括号强转不改变「基数就是那个对象」: Cast 在地址
+        // 计算里是透传的, 恒等性判断也要跟着穿透。
+        let gp = ident("gp", Type::Ptr(Box::new(QualType::new(Type::Int))));
+        let cast_of_ident = Expr::Cast {
+            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+            e: Box::new(Expr::Cast {
+                ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+                e: Box::new(gp),
+                span: span(),
+            }),
+            span: span(),
+        };
+        assert!(!needs_load_for_value(&cast_of_ident, &loaded_global("gp")));
+        assert!(is_identity_lvalue(&cast_of_ident));
+
+        let deref = Expr::Deref {
+            e: Box::new(ident("pp", Type::Ptr(Box::new(QualType::new(Type::Int))))),
+            span: span(),
+            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+        };
+        let cast_of_deref = Expr::Cast {
+            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+            e: Box::new(deref),
+            span: span(),
+        };
+        assert!(!is_identity_lvalue(&cast_of_deref));
+    }
+
+    /// 只回答「这个名字是全局对象」的最小 resolver, 足以驱动 Layer 2 的递归。
+    struct GlobalResolver;
+
+    impl ObjectResolver for GlobalResolver {
+        fn resolve_identity(&self, name: &str) -> ObjectIdentity {
+            ObjectIdentity::Global {
+                resolved_key: name.into(),
+            }
+        }
+        fn resolve_storage(&self, _id: &ObjectIdentity, name: &str) -> StorageInfo {
+            StorageInfo {
+                class: StorageClass::GlobalData,
+                obj_type: StorageType::Pointer { pointee_size: 4 },
+                symbol_key: Some(name.into()),
+                stack_offset: None,
+                is_tls: false,
+                home: None,
+            }
+        }
+        fn is_local_name(&self, _name: &str) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn d80_value_address_wraps_only_non_identity() {
+        let ptr_ty = || Type::Ptr(Box::new(QualType::new(Type::Int)));
+
+        // 恒等式: 原样返回 `GlobalSymbolLoad`, 一次加载都不补。
+        let gp = ident("gp", ptr_ty());
+        let d = value_address(&GlobalResolver, &gp);
+        assert!(matches!(d.base, AddressBase::GlobalSymbolLoad { .. }));
+
+        // C++ native 的 lvalue→rvalue 降级形态 `Deref(AddrOf(ip))` (写法上就是
+        // 具名全局指针 `ip[i]`): 必须补一次加载。
+        let ip_addr = Expr::AddrOf {
+            e: Box::new(ident("ip", ptr_ty())),
+            span: span(),
+            ty: ptr_ty(),
+        };
+        let wrapped = Expr::Deref {
+            e: Box::new(ip_addr),
+            span: span(),
+            ty: ptr_ty(),
+        };
+        let d = value_address(&GlobalResolver, &wrapped);
+        assert!(matches!(d.base, AddressBase::PointerValue { .. }));
     }
 }

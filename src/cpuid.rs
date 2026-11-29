@@ -31,6 +31,13 @@ pub struct CpuFeatures {
     pub avx512f: bool,
     pub avx512dq: bool,
     pub avx512_ifma: bool,
+    // `avx512pf`/`avx512er` 是 Knights Landing/Knights Mill 的硬件位
+    // (CPUID.(7,0):EBX#26/#27)。它们**故意留在这里**，即使 `__builtin_cpu_supports`
+    // 已经不再接受这两个名字（gcc 14 把它们从 `isa_names_table` 删了）：本文件是**解码
+    // 层**，回答的是「这台机器的 CPUID 报了哪一位」，与「编译器对外接受哪些 builtin
+    // 名字」是两个不同的问题，答案本来就不该相等。要裁剪的是名字边界
+    // （`semantics::cpu_isa::FEATURES`，`emit_cpu_supports` 以它的 `lookup` 为唯一判据），
+    // 不是这里 —— 把解码删掉只会让 `-v` 的 `dcc: cpu features:` 少报真实的硬件能力。
     pub avx512pf: bool,
     pub avx512er: bool,
     pub avx512cd: bool,

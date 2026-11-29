@@ -753,6 +753,9 @@ fn gvn_block_impl(block: &mut Block, fenv_access: bool, scope: &FnScope, coalesc
                 if let Some(init) = &mut v.init {
                     let name = v.name.name.clone();
                     propagate_copies_expr(init, &tr.copies);
+                    // 声明初值是一次「拷贝 + 可能的 [conv]」：只有两边表示相同时，
+                    // `name` 才真的装着被编号的那个值（见 `copy_holds_numbered_value`）。
+                    let holds = copy_holds_numbered_value(&v.ty, &init.ty());
                     let opaque = is_opaque_expr(init);
                     let mut deps = HashSet::new();
                     names_in(init, &mut deps);
@@ -763,18 +766,24 @@ fn gvn_block_impl(block: &mut Block, fenv_access: bool, scope: &FnScope, coalesc
                     // 初值赋给变量时若发生隐式转换（`float fs = s64;`、`long b = x+y;`）,
                     // 变量里装的已不是初值表达式的值, 不能拿它代表那个表达式 ——
                     // 否则后面 `double ds = s64;` 会被换成 `ds = fs`, 拿 float 槽
-                    // 当 long long 读, 得到垃圾。
+                    // 当 long long 读, 得到垃圾。本地 `holds` 与上一条 `no_conversion`
+                    // 是同一问题的两套口径（表示标签 vs 结构相等），取交集最保守。
                     let no_conversion = v.ty == init.ty();
                     if !touches_volatile {
                         if let Some(key) = gvn_key_string(init, fenv_access) {
                             if let Some((prev, _)) = tr.avail.get(&key) {
                                 let prev = prev.clone();
                                 *init = ident_expr(&prev, init.ty());
-                                tr.copies.insert(name, prev);
-                            } else if !opaque
+                                // 隐式转换后 `name` 里装的是另一个值，不能把它登记成
+                                // 被编号表达式的住址（`short s = g0;` 那一族）。
+                                if holds {
+                                    tr.copies.insert(name, prev);
+                                }
+                            } else if holds
+                                && no_conversion
+                                && !opaque
                                 && !deps.contains(&name)
                                 && !key_is_bare_constant(&key)
-                                && no_conversion
                             {
                                 // `x = x + 1` 形态不得入表: 平名字下「旧 x + 1」与「新 x」
                                 // 无法区分, 入表就等于给后面一条错误的替换。
@@ -812,6 +821,9 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
                 propagate_copies_expr(r, &tr.copies);
                 if let Expr::Ident { name, .. } = &**l {
                     let target = name.name.clone();
+                    // 与声明那一臂同一条判据：`s = g0;`（`s` 是 `short`）写进 `s` 的是
+                    // 截断后的值，不能把 `s` 登记成「`g0` 那个值现在住在 `s`」。
+                    let holds = copy_holds_numbered_value(&l.ty(), &r.ty());
                     // 调用/汇编/语句表达式, 或右值里出现过间接写 ⇒ 名字表不可信。
                     let mut rhs_writes = HashSet::new();
                     collect_expr_writes(r, &mut rhs_writes);
@@ -830,11 +842,15 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
                             if let Some((prev, _)) = tr.avail.get(&key) {
                                 let prev = prev.clone();
                                 **r = ident_expr(&prev, r.ty());
-                                tr.copies.insert(target.clone(), prev);
-                            } else if !opaque
+                                // 隐式转换后目标变量装的不是被编号的那个值。
+                                if holds {
+                                    tr.copies.insert(target.clone(), prev);
+                                }
+                            } else if holds
+                                && no_conversion
+                                && !opaque
                                 && !deps.contains(&target)
                                 && !key_is_bare_constant(&key)
-                                && no_conversion
                             {
                                 tr.avail.insert(key, (target.clone(), deps.clone()));
                             }
@@ -1067,35 +1083,38 @@ fn coalesce_block(block: &mut Block, scope: &FnScope) {
     if alias.is_empty() {
         return;
     }
-    // 压平别名链。`gvn_block` 的副本表会把「同一个实参喂给两个形参」的第二份
-    // 直接折到第一份的临时名上, 于是这里拿到 `__inl$dt -> __inl$vt -> target`。
-    // 只做一层替换就删声明的话, `__inl$vt` 会留在使用点上、而它的声明已被
-    // retain 删掉 —— 后端为它新开一个栈槽, 读到的就是未初始化值
-    // (`aux(l, t, 255, t, o)` 内联后 `o[1]` 取到垃圾; lua 的
-    // `luaK_patchlist` 因此把 `dtarget` 传成野指针, `fixjump` 报
-    // "control structure too long")。
-    // 环（自引用）无法压平, 直接放弃该条, 交给 retain 保留它的声明。
-    let mut flat: HashMap<String, String> = HashMap::with_capacity(alias.len());
-    for k in alias.keys() {
-        let mut cur = k.clone();
-        let mut guard = 0usize;
-        let mut ok = true;
-        while let Some(next) = alias.get(&cur) {
-            if next == &cur || guard > alias.len() {
-                ok = false;
+    // 别名必须一次走到底。每一段单独都过了 `stable_copy_source`，但删声明时是**整张
+    // 表一起删**：`b → a → g0` 里若 `b` 只改写一层，它就落在一个声明已被删掉的 `a` 上 ——
+    // 名字留在原地而声明没了，后端只能读一个从未写入的栈槽（-O2 实测
+    // `int g0 = 70000; int a = g0; int b = a;` 打印 `b = 32768`）。
+    // `gvn_block` 的副本表还会把「同一个实参喂给两个形参」的第二份直接折到第一份的
+    // 临时名上，于是这里拿到 `__inl$dt -> __inl$vt -> target`；只改一层同样会留下悬空
+    // 临时名（`aux(l, t, 255, t, o)` 内联后 `o[1]` 取到垃圾，lua `luaK_patchlist`
+    // 因此把 `dtarget` 传成野指针，`fixjump` 报 "control structure too long"）。
+    // 判据两侧都要走：类型比对是逐段做的，而 `s != d` 用的是同一个相等关系，
+    // 所以链末端与链首的类型必然相同，不必再比一次。
+    // 用 `seen` 记走过的节点：自引用和更长的环都无法压平，整条放弃，
+    // 交给下面的 retain 保留它的声明。
+    let mut closed: HashMap<String, String> = HashMap::with_capacity(alias.len());
+    for dst in alias.keys() {
+        let mut cur = dst.clone();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut reached_end = true;
+        while let Some(src) = alias.get(&cur) {
+            if !seen.insert(cur.clone()) {
+                reached_end = false; // 成环 ⇒ 整条放弃
                 break;
             }
-            cur = next.clone();
-            guard += 1;
+            cur = src.clone();
         }
-        if ok && cur != *k {
-            flat.insert(k.clone(), cur);
+        if reached_end && &cur != dst {
+            closed.insert(dst.clone(), cur);
         }
     }
-    if flat.is_empty() {
+    let alias = closed;
+    if alias.is_empty() {
         return;
     }
-    let alias = flat;
     // 原子性: 先在副本上改写, 一旦遇到本重写器覆盖不到的形态就整批丢弃。
     // 「半途改名 + 删声明」就是本函数过去的失效形态: 名字留在原地而它的声明被删,
     // 后端只能把它当外部符号 (`h(3,4)` 编成 `call h` → `undefined reference to 'h'`)。
@@ -1431,6 +1450,19 @@ fn propagate_copies_expr(e: &mut Expr, copies: &HashMap<String, String>) {
     }
 }
 
+/// 「这个值现在住在这个变量里」什么时候为真。
+///
+/// 键的类型来自**被编号的那个表达式**（源值的表示），而被登记进 `avail`/`copies` 的那个是
+/// **目的变量**。一次赋值在两者之间做过 [conv]（`short s = g0;`、`_Complex float cf = cd;`、
+/// `_Bool b = i;`）时，变量里装的是转换后的**另一个值**：字节宽度、精度、连 0/1 都可能不同。
+/// 把目的变量当成源值的住址，后面同键的读就会按源的类型去读那个窄槽 ——
+/// 实测 `int g0 = 70000; short s = g0; int c = g0;` 在 `-O2` 得 `c = 4464`，`_Complex`
+/// 那一族则是按 16 字节去读一对 `float`（`8.00000` / `-nan`）。
+/// SSA 层同一条判据见 `crate::ssa::passes::ValueNumber`。
+fn copy_holds_numbered_value(dst_ty: &Type, numbered_ty: &Type) -> bool {
+    type_tag(dst_ty) == type_tag(numbered_ty)
+}
+
 /// 值编号的键。**必须携带结果类型**: 旧键只记运算与操作数, 于是
 /// `long b = x + y;` 与 `int a = x + y;` 得到同一个键, `b` 被替换成 `a` 后按 `int`
 /// 记账, 高于 32 位的结果直接截断。类型串由 `Type::identity_tag` 给出（确定、有界）,
@@ -1691,6 +1723,41 @@ mod tests {
         if let BlockItem::Decl(Decl::Var(v)) = &body.items[0] {
             assert_eq!(v.name.name, "a");
         }
+    }
+
+    /// D346：别名表必须**一次走到链头**，而不是只解一层。
+    ///
+    /// `g0 ← 常量`、`aa ← g0`、`bb ← aa` 三段各自都过了闸门，而删声明是整张表一起删。
+    /// 只解一层时 `bb` 的每个使用点被改写成 `aa` —— 同一趟改写不会再把 `aa` 换成 `g0`，
+    /// 而 `aa` 的声明正在这一趟里被删掉：名字留在原地而声明没了，后端只能读一个从未
+    /// 写入的栈槽（实测 -O2 下 `int g0 = 70000; int aa = g0; int bb = aa;` 打印
+    /// `bb = 32768`，`printf` 的那个参数读的是 `-0x68(%r13)`）。
+    #[test]
+    fn coalesce_rewrites_alias_chain_to_its_end() {
+        let (prog, _d) = crate::parser::parse(
+            b"int f(void){ int g0 = 70000; int aa = g0; int bb = aa; return bb + aa + g0; }",
+            "t.c",
+        );
+        let (mut module, _) = ir::lower(prog).expect("lower");
+        run(&mut module, 2);
+        let body = match &module.source().decls[0] {
+            Decl::Func(f) => f.body.as_ref().unwrap(),
+            _ => panic!("func"),
+        };
+        let decls: Vec<&str> = body
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                BlockItem::Decl(Decl::Var(v)) => Some(v.name.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        let text = format!("{:?}", body);
+        assert_eq!(decls, vec!["g0"], "两段冗余拷贝应一起消掉：{text}");
+        assert!(
+            !text.contains("\"aa\"") && !text.contains("\"bb\""),
+            "别名链只解一层就会把使用点留在一个已被删除的名字上：{text}"
+        );
     }
 
     /// 取一段源码里某个函数的「地址逸出」集。

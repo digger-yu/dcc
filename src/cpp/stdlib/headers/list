@@ -1,0 +1,115 @@
+#pragma once
+// <list> - dcc++ C++ 标准库
+// std::list<T> — 双向链表 (替身层用**连续数组**实现: 语义与标准一致,
+// 复杂度不同 (push_front 是 O(n) 而非 O(1))。
+//
+// D1075: GCC `gcc/diagnostic-format-sarif.cc:384` 有一枚成员
+// `std::list<worklist_item> m_worklist;`, 而 `gcc/system.h` 里
+// `# include <list>` 被 `#ifdef INCLUDE_LIST` 挡着 ⇒ 那一族 TU 报
+// `include file not found: list`。真实 libstdc++ 有这个头, 替身层补上。
+//
+// 替身实现选「数组 + 游标」而不是真链表: 替身层已经有 `dccpp_vector` 运行时
+// (见 `<vector>`), 复用它 ⇒ 少一份运行时、少一套分配路径; 而 `<list>` 在
+// GCC 里只被当**有序容器**用 (`push_back` / `front` / `pop_back` / `empty`),
+// 不依赖链表的指针稳定性。
+//
+// D183-1 (自包含): 本头用 `::size_t`, 必须自己拉进 <cstddef>
+// (引号形式让替身头之间的包含落在替身层自己这份文件上, 见 <cstring> 的同条注释).
+
+#include "cstddef"
+#include "bits/stl_algobase.h"
+
+extern "C" {
+    struct dccpp_vector;
+    dccpp_vector* dccpp_vector_new(size_t elem_size, void (*dtor)(void*));
+    void          dccpp_vector_free(dccpp_vector* v);
+    size_t        dccpp_vector_size(const dccpp_vector* v);
+    int           dccpp_vector_empty(const dccpp_vector* v);
+    void          dccpp_vector_push_back_copy(dccpp_vector* v, const void* elem);
+    void          dccpp_vector_pop_back(dccpp_vector* v);
+    void*         dccpp_vector_at(const dccpp_vector* v, size_t i);
+    void          dccpp_vector_clear(dccpp_vector* v);
+}
+
+namespace std {
+
+    template <class T>
+    class list {
+    public:
+        // [list.types] 容器需求里的成员 typedef。
+        typedef T value_type;
+        typedef size_t size_type;
+        typedef T* iterator;
+        typedef const T* const_iterator;
+        typedef T& reference;
+        typedef const T& const_reference;
+
+        list() : p_(dccpp_vector_new(sizeof(T), 0)) {}
+        ~list() { dccpp_vector_free(p_); }
+
+        list(const list& other) : p_(0) {
+            size_t n = dccpp_vector_size(other.p_);
+            p_ = dccpp_vector_new(sizeof(T), 0);
+            for (size_t i = 0; i < n; ++i) {
+                dccpp_vector_push_back_copy(p_, dccpp_vector_at((dccpp_vector*)other.p_, i));
+            }
+        }
+
+        list& operator=(const list& other) {
+            if (this != &other) {
+                dccpp_vector_clear(p_);
+                size_t n = dccpp_vector_size(other.p_);
+                for (size_t i = 0; i < n; ++i) {
+                    dccpp_vector_push_back_copy(p_, dccpp_vector_at((dccpp_vector*)other.p_, i));
+                }
+            }
+            return *this;
+        }
+
+        size_t size() const { return dccpp_vector_size(p_); }
+        int    empty() const { return dccpp_vector_empty(p_); }
+        void   clear()      { dccpp_vector_clear(p_); }
+
+        void push_back(const T& elem) {
+            dccpp_vector_push_back_copy(p_, (const void*)&elem);
+        }
+
+        // [list.op]: `push_front` 在替身实现里是「插到最前」—— 用一次
+        // 全量搬移实现 (O(n)), 语义与标准一致 (只是复杂度不同)。
+        void push_front(const T& elem) {
+            size_t n = dccpp_vector_size(p_);
+            dccpp_vector_push_back_copy(p_, (const void*)&elem);
+            for (size_t i = n; i > 0; --i) {
+                *(T*)dccpp_vector_at(p_, i) = *(T*)dccpp_vector_at(p_, i - 1);
+            }
+            *(T*)dccpp_vector_at(p_, 0) = elem;
+        }
+
+        void pop_back() { dccpp_vector_pop_back(p_); }
+
+        void pop_front() {
+            size_t n = dccpp_vector_size(p_);
+            if (n == 0) {
+                return;
+            }
+            for (size_t i = 0; i + 1 < n; ++i) {
+                *(T*)dccpp_vector_at(p_, i) = *(T*)dccpp_vector_at(p_, i + 1);
+            }
+            dccpp_vector_pop_back(p_);
+        }
+
+        T& front() { return *(T*)dccpp_vector_at(p_, 0); }
+        const T& front() const { return *(const T*)dccpp_vector_at((const dccpp_vector*)p_, 0); }
+        T& back() { return *(T*)dccpp_vector_at(p_, size() - 1); }
+        const T& back() const { return *(const T*)dccpp_vector_at((const dccpp_vector*)p_, size() - 1); }
+
+        T* begin() { return (T*)dccpp_vector_at(p_, 0); }
+        T* end() { return (T*)dccpp_vector_at(p_, size()); }
+        const T* begin() const { return (const T*)dccpp_vector_at((const dccpp_vector*)p_, 0); }
+        const T* end() const { return (const T*)dccpp_vector_at((const dccpp_vector*)p_, size()); }
+
+    private:
+        dccpp_vector* p_;
+    };
+
+}  // namespace std

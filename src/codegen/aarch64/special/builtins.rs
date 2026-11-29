@@ -153,10 +153,13 @@ impl Aarch64Codegen {
             Some(&o) => o,
             None => return,
         };
-        // gp_offset = 0
-        self.mov_w0_imm(0);
+        // gp_offset = 命名 GP 参数数 * 8 (跳过 x0.. 中的命名参数)
+        let gp_start = self.va_gp_offs * 8;
+        self.mov_w0_imm(gp_start as u32);
         self.emit_str_x(0, 31, ap_off as u32, 4); // str w0, [sp, #ap_off]
-                                                  // fp_offset = 0
+                                                  // fp_offset = 命名 FP 参数数 * 8
+        let flt_start = self.va_flt_offs * 8;
+        self.mov_w0_imm(flt_start as u32);
         self.emit_str_x(0, 31, (ap_off + 4) as u32, 4); // str w0, [sp, #ap_off+4]
                                                         // overflow_arg_area = sp + frame_bytes
         self.mov_x_reg_sp_off(9, self.frame_bytes);

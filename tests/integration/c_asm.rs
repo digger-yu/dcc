@@ -5279,7 +5279,7 @@ l_yes:
 	return 1;
 }
 
-#define tracepoint_enabled(tp) arch_static_branch(&(__tracepoint_##tp).key, 0)
+#define tracepoint_enabled(tp) arch_static_branch(&(__tracepoint_##tp).key.key, 0)
 
 int f(void)
 {

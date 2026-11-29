@@ -237,7 +237,19 @@ WORK="$(mktemp -d)" || fatal "mktemp 失败"
 trap 'rm -rf "$WORK"' EXIT
 
 # 判据表（与文件头注释逐条对应；label 只允许 run/compile/cross-check/sanitize/aux）
+# Step 0 报告与 D5 符号差距度量的本地助手（方案 cpp_native_gcc_convergence_plan
+# §3 Step 0 / §0.3 D5）。D5 度量只打印符号差距、不要求差距为零；report-only 是
+# 用例语义，不是 CRIT_TABLE 允许的助手标签，下面的助手仍按实际行为登记。
 CRIT_TABLE='
+repo aux
+repo_root aux
+fake_bin_with_mtime aux
+report_text aux
+defined_symbols cross-check
+dcc_bin aux
+fixtures aux
+text aux
+run run
 run_exe run
 run_exe_bounded run
 run_compile_and_run run
@@ -258,6 +270,7 @@ assert_bytes_present compile
 assert_disasm_present compile
 extract_function_body compile
 object_symbol_size compile
+defined_symbols compile
 readelf_relocations compile
 elf64_sections compile
 elf64_shdrs compile
@@ -303,6 +316,8 @@ run_host_link_and_run cross-check
 run_host_link_and_run_with cross-check
 host_link_objects_and_run cross-check
 host_link_cpp_object_and_run cross-check
+host_link_cpp_object_and_run_capture cross-check
+host_link_cpp_object_and_run_capture_with_runtime cross-check
 gxx_truth cross-check
 dcc_result cross-check
 check_one cross-check
@@ -312,12 +327,14 @@ assert_runtime_fails_with sanitize
 assert_exit_code sanitize
 tool_exists aux
 host_cc_available aux
+sanitizer_gcc_extra_args aux
 gcc_src_tree_or_skip aux
 fixtures_dir aux
 fixtures aux
 temp_dir aux
 write_src aux
 dcc_cmd aux
+dcc_runtime_obj aux
 dcc aux
 profile_src aux
 offload_fixture aux

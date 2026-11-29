@@ -1,3 +1,9 @@
+#pragma once
+// D1075: libstdc++ 的这几个头都包含 <bits/stl_algobase.h>, 于是「只 include 了
+// 本头」的程序也能用 std::min / std::max (GCC `gcc/text-art/widget.cc` 依赖这条
+// 传递可见性 —— 它的 `std::max` 并不来自 <algorithm>, 见 bits/stl_algobase.h 注释)。
+#include "bits/stl_algobase.h"
+
 // <array> - dcc++ C++ 标准库
 // std::array<T, N> 固定大小数组容器.
 //
@@ -26,6 +32,13 @@ namespace std {
         const T& back() const { return data_[N - 1]; }
 
         T* data() { return data_; }
+
+        // [container.requirements.general]/1: 序列容器必须提供 begin()/end() 成员 ——
+        // range-based for 的成员优先路径 ([stmt.for]/1) 依赖它们。
+        T* begin() { return data_; }
+        T* end() { return data_ + N; }
+        const T* begin() const { return data_; }
+        const T* end() const { return data_ + N; }
         const T* data() const { return data_; }
 
         // Capacity
@@ -34,11 +47,6 @@ namespace std {
         int empty() const { return N == 0; }
 
         // Iterators (pointer-based)
-        T* begin() { return data_; }
-        const T* begin() const { return data_; }
-        T* end() { return data_ + N; }
-        const T* end() const { return data_ + N; }
-
         const T* cbegin() const { return data_; }
         const T* cend() const { return data_ + N; }
     };

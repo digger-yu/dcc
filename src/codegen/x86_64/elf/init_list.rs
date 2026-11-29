@@ -4,10 +4,40 @@
 use crate::ast::{ArraySize, Designator, Expr, InitItem, Type};
 use crate::codegen::shared::elf::R_X86_64_PC32;
 use crate::codegen::x86_64::emit::expr::aggregate::{designator_bitfield, resolve_designator};
-use crate::codegen::x86_64::{Codegen, GlobalVar};
+use crate::codegen::x86_64::{Codegen, GlobalVar, SlotSec};
 use crate::const_eval;
 
+/// `D822`：`eval_global_init` 把字节铺进**哪一个槽**。一枚 bool（旧 `use_rodata`）只说得清
+/// `ET_EXEC` 的两档；relocatable 的 TLS 那一档落点是 `.tdata`、且槽里的地址**必须发重定位**
+/// （`ET_EXEC` 的 `entry + offset` 绝对虚地址只在自联那一档成立）⇒ 那一档不再叫这座，
+/// 改叫 [`Codegen::d822_tdata_slot_bytes`]（同下）。这里只剩 `ET_EXEC` 的两档。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InitSlot {
+    /// 非 TLS 对象进 rodata 池：字符串槽写池内偏移，事后由 `rodata_string_slots` 回填
+    ExecRodata,
+    /// TLS 对象进单一 TLS 模板（`resolve()` 的 ET_EXEC 半边把 RIP 引用指到模板里）
+    ExecTdata,
+}
+
 impl Codegen {
+    /// `D739`：**一枚字符串字面量摊进定宽元素数组**的字节归一化。窄元素（`char`）
+    /// 逐字节；宽元素（`wchar_t`，实测 gcc 的 `L"ab"` ⇒ 3 枚 4 字节）按元素宽度
+    /// 切块、末块补零。唯一调用点是数组分支的字符串摊开臂 —— 与 `encode_array_elem`
+    /// 里「元素自身是字符数组」那一臂互补，不该把两种写法并成一条。
+    fn d739_spread_string(sd: &[u8], elem_size: usize) -> Vec<u8> {
+        if elem_size <= 1 {
+            return sd.to_vec();
+        }
+        let mut out = Vec::with_capacity(sd.len());
+        for chunk in sd.chunks(elem_size) {
+            out.extend_from_slice(chunk);
+            for _ in chunk.len()..elem_size {
+                out.push(0);
+            }
+        }
+        out
+    }
+
     /// 数组**单个元素**的初始化器 → 该元素的字节编码（单一真源）。
     ///
     /// 两个调用者必须走同一条路：普通元素项，和 GNU 范围设计符
@@ -21,7 +51,7 @@ impl Codegen {
         &mut self,
         elem_ty: &Type,
         value: &Expr,
-        elem_rel: Option<(u64, Option<usize>)>,
+        elem_rel: Option<(u64, SlotSec)>,
         elem_size: usize,
         rodata_slots: bool,
     ) -> Option<Vec<u8>> {
@@ -87,12 +117,12 @@ impl Codegen {
         &mut self,
         ty: &Type,
         inits: &[InitItem],
-        rel: Option<(u64, Option<usize>)>,
+        rel: Option<(u64, SlotSec)>,
         rodata_slots: bool,
     ) -> Option<Vec<u8>> {
         let mut data = Vec::new();
         match ty {
-            Type::Array(elem_ty, _) => {
+            Type::Array(elem_ty, array_len) => {
                 let elem_size = elem_ty.size();
                 // C11 6.7.9p14 brace elision: 元素类型本身是聚合体 (嵌套数组/结构/
                 // 联合) 但初始值未用花括号包裹时, 把扁平标量分组到子聚合中, 例如
@@ -272,11 +302,18 @@ impl Codegen {
                             while data.len() < write_base {
                                 data.push(0);
                             }
-                            let n = bytes.len();
+                            // `D739`：字符串按 C11 6.7.9p14 从当前位置起**横跨连续元素**
+                            // 摊开（含收尾那一枚 0）。上游这条臂比旧判据更宽（不再限于
+                            // `inits.len() == 1 && i == 0`），且只认字符/整型元素，不会把
+                            // `char *a[] = {"xy"}` 的指针槽误摊成内容。宽元素数组的字符串
+                            // 字节本就按元素宽度编码，这里再走一遍归一化保证末块补齐到
+                            // 元素边界；元素自身是字符数组那一形由 `encode_array_elem` 接。
+                            let row = Self::d739_spread_string(bytes, elem_size);
+                            let n = row.len();
                             if data.len() < write_base + n {
                                 data.resize(write_base + n, 0);
                             }
-                            data[write_base..write_base + n].copy_from_slice(bytes);
+                            data[write_base..write_base + n].copy_from_slice(&row);
                             continue;
                         }
                     }
@@ -301,6 +338,14 @@ impl Codegen {
                     }
                     while data.len() < (i + 1) * elem_size {
                         data.push(0);
+                    }
+                }
+                // `D739`：初值列没铺满的那几位是**零**，不是节里紧跟着的下一枚对象
+                //（实测 gcc `char *a3 = (char[4]){"xy"}; a3[2]='Z'` ⇒ 打出 `xyZ`；
+                // 本站旧形打出 `xyZ` 后带残字节 ⇒ 匿名对象的字节数短于它自己声明的大小）。
+                if let crate::ast::ArraySize::Const(n) = *array_len {
+                    if n > 0 {
+                        data.resize(n * elem_size, 0);
                     }
                 }
             },
@@ -708,38 +753,53 @@ impl Codegen {
         }
     }
 
+    /// `ET_EXEC`（自联）那一档的全局对象初值字节：地址一律按 `entry + offset` 算成**绝对虚地址**
+    /// 写死 —— 那一档成立，交真 `ld` 那一档不成立（🔴 `D822` 的读数：同一套算子铺进 `.tdata`
+    /// 就是坏产物）。relocatable 的 TLS 槽因此不叫这座，叫下面那座。
     pub fn eval_global_init(
         &mut self,
         v: &crate::ast::VarDecl,
         sz: usize,
-        use_rodata: bool,
+        slot: InitSlot,
     ) -> Option<Vec<u8>> {
         let init = v.init.as_ref()?;
+        // `slot` 是本地 `D822` 的两档落点判据：上游那枚 bool 参数说不清
+        // ET_EXEC 的 TLS 模板与 rodata 池的区别。这里由 `InitSlot` 派生布尔量，供上游
+        // 新增的指针退化 / 花括号列表两处沿用；槽本身仍写 `SlotSec::Data`。
+        let rodata_slots = matches!(slot, InitSlot::ExecRodata);
         // 指针目标的聚合型字面量是**地址**（C11 6.3.2.1p3 退化，判据见
         // `ptr_decay_literal`）。必须放在 `static_brace_list` 之前：那个判据
         // 只看「有没有花括号」，不看目标类型。
         if Self::ptr_decay_literal(&v.ty, init) {
-            let base = if use_rodata {
+            let base = if rodata_slots {
                 self.rodata.len()
             } else {
                 self.tdata_section.len()
             } as u64;
-            if let Some(bytes) =
-                self.ptr_decay_init(&v.ty, init, Some((base, None)), sz, use_rodata)
-            {
+            if let Some(bytes) = self.ptr_decay_init(
+                &v.ty,
+                init,
+                Some((base, SlotSec::Data)),
+                sz,
+                rodata_slots,
+            ) {
                 return Some(bytes);
             }
         }
         // 花括号列表 (含复合字面量与包裹它的聚合类型转换) 共用同一份字节生成,
-        // 写法判据单点在 [`Self::static_brace_list`]; 对象类型取**声明类型**,
-        // 与下面 `gen_global_init_list(&v.ty, …)` 的旧 `Expr::InitList` 臂一致。
+        // 写法判据单点在 [`Self::static_brace_list`]; 对象类型取**声明类型**。
         if let Some(inits) = Self::static_brace_list(init) {
-            let base = if use_rodata {
+            let base = if rodata_slots {
                 self.rodata.len()
             } else {
                 self.tdata_section.len()
             } as u64;
-            return self.gen_global_init_list(&v.ty, inits, Some((base, None)), use_rodata);
+            return self.gen_global_init_list(
+                &v.ty,
+                inits,
+                Some((base, SlotSec::Data)),
+                rodata_slots,
+            );
         }
         // 静态地址常量统一拦截 (含 cast 包裹与指针算术基址):
         // globals 中的符号按 data 偏移直算虚地址。
@@ -776,22 +836,10 @@ impl Codegen {
                 }
                 // 2. Compound literal 取地址: 发射为匿名静态对象
                 // (&(struct B){...} 是合法的 C99 文件地址常量)
-                if let Some((anon_name, vaddr)) = self.materialize_compound_literal(e, use_rodata) {
-                    // 记录匿名对象到 globals_raw (供后续嵌套 AddrOf 查找)
-                    let sz = e.ty().size().max(1);
-                    let rodata_offset = vaddr - self.entry;
-                    self.globals_raw.insert(
-                        anon_name.clone(),
-                        GlobalVar {
-                            offset: rodata_offset,
-                            size: sz,
-                            ty: e.ty().clone(),
-                            init: None,
-                            section: 1,
-                            is_tls: false,
-                            in_data_section: false,
-                        },
-                    );
+                // `D738`：登记由物化那一座自己完成（节、偏移、可写标记同处算出）；
+                // 这里再 insert 一份等于第二个读者自记同一枚事实 —— 腿 L4 量过：删掉它
+                // 值尺与两本尺都无变化 ⇒ 不留。
+                if let Some((_, vaddr)) = self.materialize_compound_literal(e) {
                     return Some(vaddr.to_le_bytes().to_vec());
                 }
                 None
@@ -799,5 +847,267 @@ impl Codegen {
             // 整数/浮点常量: 统一走 eval_full, 浮点目标转位模式
             _ => Self::global_init_bytes(init, sz, is_float, &v.ty),
         }
+    }
+
+    /// `D822` 唯一一座：relocatable 那一档的 `.tdata` 槽 —— 字节与「这枚槽要哪一条重定位」一起交。
+    /// 编码本身一座都不新写：字符串指针槽叫 `emit_string_ptr_slot`、初始化列叫
+    /// `gen_global_init_list`、标量叫 `global_init_bytes`、地址那一圈叫 `eval_const_expr` ——
+    /// 全是 `.data` 那一圈已经在叫的同一批座。本站只把 `rel` 的第二格换成 `SlotSec::Tdata`，
+    /// 于是那批座登记下来的条目落进 `.rela.tdata` 而不是 `.rela.data`：
+    /// 实测修前 `.rela.data@0:R_X86_64_64:.rodata` 这一条要么被 `ld.bfd` 拒
+    /// （`bad reloc offset (0 > 0x4) for section '.data'` ⇒ 驱动期 `E0202`），
+    /// 要么落在**活的 `.data` 对象**上（`int d[4] = {1,2,3,4};` 被改写成 `4202504 0 3 4`）
+    /// —— 而 `.tdata` 里那一枚指针始终是零，跑时 `139`。
+    pub fn d822_tdata_slot_bytes(
+        &mut self,
+        ty: &crate::ast::Type,
+        init: &crate::ast::Expr,
+        sz: usize,
+    ) -> Option<Vec<u8>> {
+        // `D824`：这一座从前按 `&VarDecl` 说话 ⇒ 块作用域的 `static`（读物在
+        // `crate::static_locals::StaticLocalInfo`，那里没有 `VarDecl`）叫不到它。
+        // 改成只按这座**真正读的两样**（类型与初值）说话；文件作用域那一位读者递 `v.ty`/`v.init`。
+        // 调用前 `.tdata` 已按本枚的宽度补过对齐 ⇒ 此刻的节长就是本枚槽的起点
+        // （与 🟢 `D821` 的 `offset` 同一格，两处都读 `tdata_section.len()`）。
+        let rel = Some((self.tdata_section.len() as u64, SlotSec::Tdata));
+        let is_float = matches!(ty, Type::Float | Type::Double | Type::LongDouble);
+        if let Expr::String { data, .. } = const_eval::unwrap_string_cast(init) {
+            // 指针槽要的是字符串的地址；数组槽要的是**内容字节**（腿 L7 量过：少了这一臂，
+            // `_Thread_local char buf[] = "xy";` 的三字节铺成 `00 00 00` —— 标量那座对字符串
+            // 交回 fold 出的 0，不交内容）。判据与上面 `eval_global_init` 的字符串臂同一格。
+            if matches!(ty, Type::Ptr(_)) {
+                return Some(self.emit_string_ptr_slot(rel, data, false));
+            }
+            return Some(data.clone());
+        }
+        if let Expr::InitList { inits, .. } = init {
+            return self.gen_global_init_list(ty, inits, rel, false);
+        }
+        if let Some(bytes) = Self::global_init_bytes(init, sz, is_float, ty) {
+            return Some(bytes);
+        }
+        // 剩下那一圈是「链接期才知道的地址」（`&g` / `&arr[i]` / 函数名 / cast 包裹 / `&&label`）：
+        // 只有指针与函数槽装得下它，编码器就是 `.data` 那一圈用的那一份。
+        // 非指针槽里的名字位（`int x = g;`）不是地址常量 —— 那一问属 🔴 `D742` 的户头，
+        // 本站不替它答：交回 `None` 由调用方补零，与修前同面。
+        if matches!(ty, Type::Ptr(_) | Type::Func(..)) {
+            return Some(self.eval_const_expr(init, rel, sz, ty, false));
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::Decl;
+    use crate::cli::{Abi, Arch, Os, TargetTriple};
+    use crate::codegen::x86_64::{SlotSec, TDATA_SEC_IDX};
+    use crate::diagnostics::Severity;
+    use crate::parser::{ParseOptions, parse_with_opts};
+    use crate::target::Target;
+
+    fn x86() -> Codegen {
+        Codegen::new(Target::resolve(&TargetTriple {
+            arch: Arch::X86_64,
+            vendor: "unknown".into(),
+            os: Os::Linux,
+            abi: Abi::Gnu,
+            x86_bits: TargetTriple::NATIVE_BITS,
+        }))
+    }
+
+    /// 逐形解析：交回名字为 `want` 的那一枚**对象声明**（本站的判据都在 declarator 这一格）
+    fn var_of(src: &str, want: &str) -> crate::ast::VarDecl {
+        let (prog, diags) = parse_with_opts(src.as_bytes(), "t.c", ParseOptions::default());
+        let errs: Vec<_> = diags
+            .iter()
+            .filter(|d| d.sev == Severity::Error)
+            .map(|d| (d.code, d.msg.clone()))
+            .collect();
+        assert!(errs.is_empty(), "{want}: 解析交错 {errs:?}");
+        for d in prog.decls {
+            if let Decl::Var(v) = d {
+                if v.name.name == want {
+                    return v;
+                }
+            }
+        }
+        panic!("{want}: 源里没找到这一枚对象");
+    }
+
+    /// 槽起点不必是 0：先按 `pad` 撑节，再叫座 ⇒ 读回的偏移应带 `pad`（实测腿 L3 的偏移格）
+    fn encode(src: &str, name: &str, sz: usize, pad: usize) -> (Codegen, Option<Vec<u8>>) {
+        let v = var_of(src, name);
+        let mut cg = x86();
+        cg.relocatable = true;
+        cg.tdata_section.resize(pad, 0);
+        let bytes = v.init.as_ref().and_then(|init| cg.d822_tdata_slot_bytes(&v.ty, init, sz));
+        (cg, bytes)
+    }
+
+    /// 本站登记的条目：**只**问落点与形状，符号名交回给读数（gcc 用节符号、本站用对象符号，
+    /// 两种都合法 ⇒ 判据不能写成「名字必须相同」，实测 A13 那一形照出这一点）
+    fn tdata_entries(cg: &Codegen) -> Vec<(u64, u32, i64)> {
+        let mut out: Vec<(u64, u32, i64)> = cg
+            .pending_data64_rels
+            .iter()
+            .filter(|(_, _, sec, _, _)| *sec == SlotSec::Tdata)
+            .map(|(off, _, _, ty, add)| (*off, *ty, *add))
+            .collect();
+        out.extend(
+            cg.pending_data_rodata_rels
+                .iter()
+                .filter(|(_, _, sec)| *sec == SlotSec::Tdata)
+                .map(|(off, str_off, _)| (*off, crate::codegen::shared::elf::R_X86_64_64, *str_off as i64)),
+        );
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn d822_string_pointer_slot_records_a_reloc_instead_of_zeroes() {
+        let (cg, bytes) = encode("_Thread_local char *s = \"hi\";", "s", 8, 0);
+        assert_eq!(bytes.as_deref(), Some([0u8; 8].as_slice()), "指针槽的字节是占位，值由链接期填");
+        assert_eq!(
+            tdata_entries(&cg),
+            vec![(0, crate::codegen::shared::elf::R_X86_64_64, 0)],
+            "字符串指针槽该登记一条 `.tdata` 里的条目"
+        );
+        assert!(
+            cg.pending_data64_rels.iter().all(|(_, _, s, _, _)| *s != SlotSec::Data)
+                && cg.pending_data_rodata_rels.iter().all(|(_, _, s)| *s != SlotSec::Data),
+            "本站不许同时把条目记到 `.rela.data`（那是别人的节 —— 腿 L1 量过这一格）"
+        );
+        // 字符串本体进 `.rodata`（池），`.tdata` 里只留偏移这一枚 addend
+        let pool: Vec<u8> = cg.rodata.iter().take(3).copied().collect();
+        assert_eq!(pool, b"hi\0".to_vec(), "字符串该进 rodata 池");
+    }
+
+    #[test]
+    fn d822_array_slot_keeps_the_content_bytes_not_an_address() {
+        // 腿 L4 量的正是这一臂：少了它，`char buf[] = "ab"` 铺成 `00 00 00`（值尺当场照出）
+        let (cg, bytes) = encode("_Thread_local char buf[] = \"ab\";", "buf", 3, 0);
+        assert_eq!(bytes.as_deref(), Some(&b"ab\0"[..]), "数组槽要的是内容字节");
+        assert!(tdata_entries(&cg).is_empty(), "内容字节不需要重定位");
+    }
+
+    #[test]
+    fn d822_address_slots_record_symbol_and_addend_at_their_own_offset() {
+        let (cg, bytes) = encode("int g = 1; _Thread_local int *p = &g;", "p", 8, 16);
+        assert_eq!(bytes.as_deref(), Some([0u8; 8].as_slice()));
+        assert_eq!(
+            tdata_entries(&cg),
+            vec![(16, crate::codegen::shared::elf::R_X86_64_64, 0)],
+            "槽起点该读 `.tdata` 的节长（本站与 gcc 的 TLS 铺法不同档 ⇒ 偏移按自己的节算）"
+        );
+        let (cg2, _) = encode("int ga[4]; _Thread_local int *p = &ga[2];", "p", 8, 0);
+        assert_eq!(
+            tdata_entries(&cg2),
+            vec![(0, crate::codegen::shared::elf::R_X86_64_64, 8)],
+            "`&ga[2]` 的 addend 该是 8（元素宽度乘下标）"
+        );
+    }
+
+    #[test]
+    fn d822_function_pointer_slot_records_a_reloc() {
+        let (cg, _) = encode("void f(void); _Thread_local void (*fp)(void) = f;", "fp", 8, 0);
+        assert_eq!(
+            tdata_entries(&cg),
+            vec![(0, crate::codegen::shared::elf::R_X86_64_64, 0)],
+            "函数名那一格也要一条条目 —— 修前本站连这句都不发"
+        );
+    }
+
+    #[test]
+    fn d822_aggregate_members_each_record_their_own_entry() {
+        let src = "struct S { char *s; int n; };\n_Thread_local struct S v = { \"hi\", 7 };";
+        let (cg, bytes) = encode(src, "v", 16, 0);
+        let b = bytes.expect("聚合体初值该交出字节（🟢 D821 的那一半）");
+        assert_eq!(b.len(), 16, "整枚槽都要铺满，缺的部分补零");
+        assert_eq!(b[8..12], [7, 0, 0, 0], "成员 `n` 的字节");
+        assert_eq!(
+            tdata_entries(&cg),
+            vec![(0, crate::codegen::shared::elf::R_X86_64_64, 0)],
+            "成员里的指针槽登记在**元素**的偏移上，不是整枚对象的起点"
+        );
+    }
+
+    #[test]
+    fn d822_scalar_slots_stay_pure_bytes() {
+        let (cg, bytes) = encode("_Thread_local int k = 5;", "k", 4, 0);
+        assert_eq!(bytes.as_deref(), Some([5u8, 0, 0, 0].as_slice()));
+        assert!(tdata_entries(&cg).is_empty());
+        let (_, bytes) = encode("_Thread_local double d = 1.5;", "d", 8, 0);
+        assert_eq!(
+            bytes.as_deref(),
+            Some(1.5f64.to_le_bytes().as_slice()),
+            "浮点目标取位模式（🟢 D821 并账时量的同一格）"
+        );
+    }
+
+    #[test]
+    fn d822_leaves_d742s_question_to_d742() {
+        // 非初值常量那一问属 🔴 D742：本站不许顺手替它答 ⇒ 交回 None、一条条目都不登记
+        let (cg, bytes) = encode("int g; _Thread_local int x = g;", "x", 4, 0);
+        assert_eq!(bytes, None, "名字位落在非指针槽里不是地址常量");
+        assert!(tdata_entries(&cg).is_empty(), "不许为它发一条指向 `g` 的条目");
+    }
+
+    #[test]
+    fn d822_one_seat_and_the_slot_target_is_a_type_not_a_magic_number() {
+        // 本座只问**代码**：测试模块自己写的针（`src.matches("…")` 里的那些字面）不算一份抄本
+        let src = include_str!("init_list.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap();
+        assert_eq!(
+            src.matches("pub fn d822_tdata_slot_bytes(").count(),
+            1,
+            "本站一座（编码全落回已有的三座：标量/初始化列/地址）"
+        );
+        assert_eq!(
+            src.matches("Self::global_init_bytes").count(),
+            2,
+            "标量那座仍只被 ET_EXEC 与本座各叫一次 —— 不许多出一份抄本"
+        );
+        let body = &src[src.find("fn d822_tdata_slot_bytes").unwrap()..];
+        let body = &body[..body.find("\n    }\n}").unwrap_or(body.len())];
+        for fact in ["emit_string_ptr_slot", "gen_global_init_list", "eval_const_expr"] {
+            assert_eq!(body.matches(fact).count(), 1, "{fact}: 本站只叫一次");
+        }
+        assert_eq!(body.matches("SlotSec::Tdata").count(), 1, "落点只在这一格写死一次");
+        assert_eq!(
+            src.matches("use_rodata: bool").count(),
+            0,
+            "`use_rodata` 那枚 bool 参数该被 `InitSlot` 取代（两档 ET_EXEC；relocatable 另有一座）"
+        );
+        // `SlotSec` 的四臂各有归属：`.data` / `.tdata` / 独立节 / `.rodata`（最后一臂无构造者，⚪）
+        let res = include_str!("resolve.rs");
+        for arm in ["SlotSec::Data =>", "SlotSec::Tdata =>", "SlotSec::Extra(", "SlotSec::Rodata =>"] {
+            assert!(res.contains(arm), "resolve 缺 {arm} 那一臂");
+        }
+        assert_eq!(res.matches("SlotSec::Tdata => tdata_relas.push(relocation),").count(), 2, "两座队列各有一条 .tdata 臂");
+        assert!(res.contains("target_sec_index: crate::codegen::x86_64::TDATA_SEC_IDX"));
+        assert_eq!(TDATA_SEC_IDX, 5, "`.tdata` 在 relocatable 布局里是第 5 节（shared/elf.rs 的索引表）");
+        assert!(
+            !include_str!("../emit/expr/utils.rs").contains("usize::MAX"),
+            "旧写法那枚 `Some(usize::MAX)` 魔数该换成 `SlotSec::Rodata`"
+        );
+        // ET_EXEC 的两座读者不许跟着改：relocatable 的 TLS 分支只叫本站这一座
+        let cg = include_str!("../codegen.rs");
+        assert_eq!(cg.matches("Self::eval_global_init(self, v, sz, InitSlot::").count(), 2, "ET_EXEC 仍两处叫那座");
+        assert_eq!(
+            cg.matches("Self::d822_tdata_slot_bytes(self, &v.ty, init, sz)").count(),
+            1,
+            "relocatable 的 TLS 分支在文件作用域那一圈只一处"
+        );
+        // `D824` 之后这座的第二位读者在块作用域那一圈（`elf/static_locals.rs`），整座仍只一份
+        let sl = include_str!("static_locals.rs");
+        assert_eq!(
+            sl.matches(".and_then(|init| self.d822_tdata_slot_bytes(&info.ty, init, sz))").count(),
+            1,
+            "D824: 块作用域那一圈也只叫这一座，不许另写一份 `.tdata` 的字节编码"
+        );
     }
 }

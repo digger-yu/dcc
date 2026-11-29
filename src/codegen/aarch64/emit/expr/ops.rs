@@ -145,7 +145,7 @@ impl Aarch64Codegen {
     pub(crate) fn is_signed_ast_type(ty: &Type) -> bool {
         matches!(
             ty,
-            Type::SChar | Type::Short | Type::Int | Type::Long | Type::LongLong | Type::Int128
+            Type::Char | Type::SChar | Type::Short | Type::Int | Type::Long | Type::LongLong | Type::Int128
         )
     }
 
@@ -210,18 +210,21 @@ impl Aarch64Codegen {
                 self.emit_insn(&Insn::raw(0x9bb083a0)); // msub w0, w1, w0, w14
             },
             BinOp::EqEq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                // cmp w0, w1 = lhs - rhs, 条件码按 ARM A64 编码:
+                //   EQ=0 NE=1 LT=11(0xb) LE=13(0xd) GT=12(0xc) GE=10(0xa)
+                // 旧代码把 EqEq/Ne 与 Le/Ge 全部写反, 且用 `csel w0, w1, wzr, cond`
+                // (把右操作数当结果) → 布尔值错、`x==0` 恒假。改用 cset 产出真 0/1。
                 self.cmp_w0_w1();
                 let cond = match op {
-                    BinOp::EqEq => 0x1,
-                    BinOp::Ne => 0x0,
+                    BinOp::EqEq => 0x0,
+                    BinOp::Ne => 0x1,
                     BinOp::Lt => 0xb,
-                    BinOp::Le => 0xa,
+                    BinOp::Le => 0xd,
                     BinOp::Gt => 0xc,
-                    BinOp::Ge => 0xd,
-                    _ => 0x1,
+                    BinOp::Ge => 0xa,
+                    _ => 0x0,
                 };
-                let insn = 0x1a9f_0000u32 | (cond << 12) | 0x20;
-                self.emit_insn(&Insn::raw(insn));
+                self.cset_w0(cond);
             },
             BinOp::AndAnd | BinOp::OrOr => self.cmp_w0_zero(),
         }

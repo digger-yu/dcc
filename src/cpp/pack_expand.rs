@@ -79,9 +79,16 @@ impl PackCtx {
                     out.push(s);
                 }
             },
-            MangleType::Pointer(t) | MangleType::Reference(t) | MangleType::Array(t, _) => {
-                self.pattern_sizes(t, out)
-            },
+            MangleType::Pointer { to: t, .. }
+            | MangleType::Reference { to: t, .. }
+            // D1054: 万能引用形参包 `Args&&... args` 的展开模式是
+            // `RvalueReference(Class("Args"))`。漏掉这一臂会让 `pattern_sizes`
+            // 收集不到 `Args` 的包长 (即便 sizes 里已经有 `Args: 0`), 从而在
+            // `type_pattern_len` 误报「形参包里没有引用任何参数包」。与左值
+            // `Reference` 同口径递归即可 (pp_token_list::make_token/push_back)。
+            | MangleType::RvalueReference { to: t, .. }
+            | MangleType::Array(t, _)
+            | MangleType::ArrayDyn(t, _) => self.pattern_sizes(t, out),
             MangleType::Template { args: ta, .. } | MangleType::VariadicPack(ta) => {
                 for a in ta {
                     self.pattern_sizes(a, out);
@@ -139,13 +146,25 @@ impl PackCtx {
                     out.push(s);
                 }
             },
-            CppExpr::Cast(ty, _)
-            | CppExpr::TypeidType(ty)
+            // 转换的**类型**与**操作数**都要进尺寸表: `(int)x...` /
+            // `static_cast<int>(x)...` 的包引用在操作数里。只收类型会让
+            // 展开长度无从确定 (实测 `(int)sizeof(a)...` 报「没有引用任何参数包」)。
+            CppExpr::Cast(ty, operand) => {
+                self.pattern_sizes(ty, out);
+                self.collect_expr_pattern_sizes(operand, out);
+            },
+            CppExpr::StaticCast { ty, expr }
+            | CppExpr::ConstCast { ty, expr }
+            | CppExpr::ReinterpretCast { ty, expr }
+            | CppExpr::DynamicCast { ty, expr } => {
+                self.pattern_sizes(ty, out);
+                self.collect_expr_pattern_sizes(expr, out);
+            },
+            CppExpr::TypeidType(ty)
             | CppExpr::Sizeof(SizeofArg::Type(ty))
-            | CppExpr::StaticCast { ty, .. }
-            | CppExpr::ConstCast { ty, .. }
-            | CppExpr::ReinterpretCast { ty, .. }
-            | CppExpr::DynamicCast { ty, .. } => self.pattern_sizes(ty, out),
+            // D358: `alignof` 的类型形与 `sizeof` 同处类型位置，包长收集要看得见它，
+            // 否则模式里 `alignof(Args)...` 那类引用不进尺寸表。
+            | CppExpr::Alignof(SizeofArg::Type(ty)) => self.pattern_sizes(ty, out),
             CppExpr::TemplateIdent { args, .. } | CppExpr::TplStaticAccess { args, .. } => {
                 for a in args {
                     self.pattern_sizes(a, out);
@@ -196,6 +215,10 @@ impl PackCtx {
             CppExpr::Cast(ty, _) => *ty = substitute_type(ty, &self.params, &scalar),
             CppExpr::TypeidType(ty) => *ty = substitute_type(ty, &self.params, &scalar),
             CppExpr::Sizeof(SizeofArg::Type(ty)) => {
+                *ty = substitute_type(ty, &self.params, &scalar)
+            },
+            // D358: 第 k 份实参同样要代进 `alignof` 的类型形。
+            CppExpr::Alignof(SizeofArg::Type(ty)) => {
                 *ty = substitute_type(ty, &self.params, &scalar)
             },
             CppExpr::StaticCast { ty, .. }
@@ -273,6 +296,26 @@ pub fn expand_packs_in(
     expand_decl(decl, &mut ctx)
 }
 
+/// D561-G: 泛型 lambda 的**函数形参包**摊平 —— 与模板实例化同一条改写规则，
+/// 只是这里没有模板形参表 (类型已由调用点的 `auto` 推导给出)，所以只需要
+/// 「包变量名 → 摊平后的逐个变量名」这一张表。
+///
+/// WHY 必须复用本模块而不是在 sema 里另写一份: `args...` 的三处形状
+/// (列表语境展开 / `sizeof...(args)` / 包名作实参) 在同一棵 AST 上互相嵌套，
+/// 两份走查必然漂移，而漂移在这里是**静默错值** (漏展开 = 少一枚实参)。
+pub fn expand_pack_vars_in_body(
+    body: &mut CppBody,
+    vars: &HashMap<String, Vec<String>>,
+) -> Result<(), String> {
+    let mut ctx = PackCtx {
+        params: Vec::new(),
+        args: Vec::new(),
+        sizes: HashMap::new(),
+        vars: vars.clone(),
+    };
+    expand_body(body, &mut ctx)
+}
+
 fn expand_decl(d: &mut CppDecl, ctx: &mut PackCtx) -> Result<(), String> {
     match d {
         CppDecl::FreeFn { params, body, .. } => expand_fn(params, Some(body), None, ctx),
@@ -305,6 +348,13 @@ fn expand_decl(d: &mut CppDecl, ctx: &mut PackCtx) -> Result<(), String> {
             Ok(())
         },
         CppDecl::ExternTemplate(decl) => expand_decl(decl, ctx),
+        // D334 [temp.variadic]: 类内 `static constexpr auto value = N0 + sum<N1toN...>::value`
+        // 的初值里挂着模板实参表上的包展开。它不是 `CppExpr` 的列表语境 (实参表是
+        // `Vec<MangleType>`), 旧的 `expand_list` 走不到; 不摊平就会凭空实例化出
+        // `sum<N1toN>` 这种「还顶着形参名」的类, 其 `N0` 无绑定 -> 硬报错。
+        CppDecl::MemberVar {
+            init: Some(init), ..
+        } => expand_expr(init, ctx),
         // 其余声明 (变量/typedef/枚举/…) 不携带函数体; 包形参若残留在变量类型上
         // 会由下面的 `expand_fn` 之外的调用点检查兜住, 这里不静默改写.
         _ => Ok(()),
@@ -349,9 +399,14 @@ fn expand_fn(
     *params = kept;
     if let Some(inits) = inits {
         for entry in inits.iter_mut() {
-            for e in &mut entry.args {
-                expand_expr(e, ctx)?;
-            }
+            // mem-initializer 的实参表与调用实参表同属**列表语境**
+            // ([dcl.init.list] 的 `coeffs{cs...}` / `base(args...)`: 包展开摊成
+            // 多个初始化子句)。逐元素 `expand_expr` 会把顶层的 `PackExpansion`
+            // 当成「列表之外的展开」直接拒掉 (`expand_expr` 第 3 步), 于是
+            // `poly_int (const Cs&... cs) : coeffs{cs...}` 的实例化体里留下
+            // `PackExpansion(Ident("cs"))`, sema 报
+            // `unsupported expression kind: Discriminant(44)`。
+            expand_list(&mut entry.args, ctx)?;
         }
     }
     if let Some(body) = body {
@@ -406,6 +461,17 @@ fn expand_stmt(s: &mut CppStmt, ctx: &mut PackCtx) -> Result<(), String> {
             ));
         }
     }
+    // D260: 块作用域 typedef 的目标类型不能残留包 (`typedef Pack... A;` 不是合法
+    // C++, 残留同样意味着替换没走这条语境)。
+    if let CppStmt::Typedef { names } = s {
+        for (name, ty, _) in names {
+            if matches!(ty, MangleType::VariadicPack(_)) {
+                return Err(format!(
+                    "块作用域 typedef '{name}' 的目标类型仍是参数包 ({ty:?}): 模板实例化未处理该语境"
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -434,12 +500,76 @@ fn expand_expr(e: &mut CppExpr, ctx: &mut PackCtx) -> Result<(), String> {
             inner_ident_hint(inner)
         ));
     }
+    // D334 [temp.variadic]: template-id 的**实参表**是 `Vec<MangleType>`, 不是
+    // `CppExpr` 列表语境, 上面 `pack_list_mut` 那一趟走不到。`sum<N1toN...>::value`
+    // 在 `substitute_type` 里被刻意保留了包身份 (G12/M52 的 `in_pattern` 语境),
+    // 这里才按包长把每一枚实参摊成具体值。摊不开时原样留着, 不硬报错 ——
+    // 本模块只处理「能确定长度」的包展开, 别的形状仍由各自下游判据负责。
+    match e {
+        CppExpr::TplStaticAccess { args: targs, tail, .. } => {
+            expand_tpl_args(targs, ctx);
+            for seg in tail.iter_mut() {
+                expand_tpl_args(&mut seg.args, ctx);
+            }
+        },
+        CppExpr::TemplateIdent { args: targs, .. } => expand_tpl_args(targs, ctx),
+        _ => {},
+    }
     // 4. 递归子表达式
     let sub = e.sub_exprs_mut();
     for x in sub {
         expand_expr(x, ctx)?;
     }
     Ok(())
+}
+
+/// D334: 把模板实参表里的一枚 `VariadicPack([模式])` 按包长摊成 N 个具体实参
+/// (`sum<N1toN...>` + `N1toN = {2, 3}` -> `sum<2, 3>`)。只改实参表这一处结构,
+/// 不碰表达式的其余部分; 包长求不出时保留原形态, 由下游按既有口径处理。
+fn expand_tpl_args(targs: &mut Vec<MangleType>, ctx: &PackCtx) {
+    if !targs.iter().any(|a| matches!(a, MangleType::VariadicPack(_))) {
+        return;
+    }
+    let old = std::mem::take(targs);
+    let mut out: Vec<MangleType> = Vec::with_capacity(old.len());
+    for a in old {
+        match a {
+            MangleType::VariadicPack(pats) => {
+                let mut sizes = Vec::new();
+                for p in &pats {
+                    ctx.pattern_sizes(p, &mut sizes);
+                }
+                let n = match unify_pack_len(&sizes, "模板实参包") {
+                    Ok(n) => n,
+                    Err(_) => {
+                        out.push(MangleType::VariadicPack(pats));
+                        continue;
+                    },
+                };
+                let mut expanded = Vec::new();
+                let mut ok = true;
+                for k in 0..n {
+                    let scalar = match ctx.scalar_args(k) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        },
+                    };
+                    for p in &pats {
+                        expanded.push(substitute_type(p, &ctx.params, &scalar));
+                    }
+                }
+                if ok {
+                    out.extend(expanded);
+                } else {
+                    out.push(MangleType::VariadicPack(pats));
+                }
+            },
+            other => out.push(other),
+        }
+    }
+    *targs = out;
 }
 
 /// 错误信息里给一个尽量可读的模式提示.
@@ -514,15 +644,22 @@ mod pack_expand_tests {
     /// 手工造一个只有函数体的自由函数声明 (绕过 parser, 专测错误路径)
     fn fn_decl(name: &str, params: Vec<(String, MangleType)>, body: Vec<CppStmt>) -> CppDecl {
         CppDecl::FreeFn {
+            is_inline: false,
+            is_static: false,
             ret: MangleType::Int,
             name: name.to_string(),
             params,
+            param_defaults: Vec::new(),
             body: CppBody {
                 stmts: body,
                 is_decl: false,
             },
             is_noexcept: false,
             trailing_ret_type: None,
+            is_const: false,
+            is_volatile: false,
+            alias_name: None,
+            is_weak: false,
         }
     }
 
@@ -631,7 +768,7 @@ mod pack_expand_tests {
                 idx,
                 "emit",
                 &[
-                    MangleType::Pointer(MangleType::Char.into()),
+                    MangleType::ptr(MangleType::Char.into()),
                     pack_of(&[MangleType::Int, MangleType::Double]),
                 ],
             )
@@ -762,6 +899,9 @@ mod pack_expand_tests {
     /// `TemplateArgs` 只在测试里构造注册表时需要 (保证导入被使用, 也便于扩展).
     #[allow(dead_code)]
     fn _assert_template_args_is_importable() -> TemplateArgs {
-        TemplateArgs { params: vec![] }
+        TemplateArgs {
+            params: vec![],
+            fn_param_defaults: Vec::new(),
+        }
     }
 }

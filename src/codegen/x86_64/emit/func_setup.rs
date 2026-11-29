@@ -2450,6 +2450,36 @@ impl Codegen {
         }
     }
 
+    /// D1072: 一条聚合赋值 `dst = rhs` 的 RHS 是否会落到「通用回退物化」
+    /// (`aggregate.rs:1302-1312` 的 `agg_spill_reg_src` 槽)？发射侧那条路径在
+    /// RHS 既不是 memory-return Call / CompoundLit、又不能 `gen_lvalue_addr`
+    /// 时把值 spill 到帧内临时槽。规划期无法调用会发指令的 `gen_lvalue_addr`,
+    /// 所以用**形态**近似哪些 RHS 一定不需要这个槽:
+    ///  · 走缓冲地址交付的形态 (`rvalue_is_buffer_addr` 真) —— 发射侧 `mov src,rax`
+    ///    直接取 rax 里的地址, 不 spill; 且它们各自的 sret 分支已登记槽。
+    ///  · lvalue 形态 (Ident/Member/Index/Deref/Cast/Comma) —— `gen_lvalue_addr`
+    ///    直接取址, 不 spill。
+    /// 其余 (InitList / StructLit / 零初始化 / 寄存器交付的 Call 等) 保守当作要
+    /// spill —— 与项目「宁可多留帧字节也不能少留」的 honest-scanning 纪律一致,
+    /// 且 `reconcile_sret_watermark` 只要求 peak <= budget, 多留不触发回归。
+    fn agg_rhs_needs_spill_slot(dst_ty: &Type, rhs: &Expr) -> bool {
+        if !Self::assign_needs_whole_copy(dst_ty, rhs) {
+            return false;
+        }
+        if Self::rvalue_is_buffer_addr(rhs) {
+            return false;
+        }
+        !matches!(
+            rhs,
+            Expr::Ident { .. }
+                | Expr::Member { .. }
+                | Expr::Index { .. }
+                | Expr::Deref { .. }
+                | Expr::Cast { .. }
+                | Expr::Comma { .. }
+        )
+    }
+
     /// 诊断（`DCC_SRET_PROBE`）：打印每一笔非零 sret 预算的来源表达式。
     fn sret_probe(e: &Expr, own: i64) {
         if own > 0 && std::env::var_os("DCC_SRET_PROBE").is_some() {
@@ -2554,15 +2584,29 @@ impl Codegen {
                 // `l + r` 两个子表达式（都不是 Call）而报 `sret_need=0`，发射侧第一个槽就压穿
                 // spill 带顶 ⇒ E1128。
                 let lv = crate::ast::peel_instrumented_lvalue(l);
-                let addr_slot = if Self::assign_needs_addr_slot(lv, &lv.ty(), r) {
+                let dst_ty = lv.ty();
+                let addr_slot = if Self::assign_needs_addr_slot(lv, &dst_ty, r) {
                     // 步长用分配器那把尺（`sret_slot_bytes`），不能登记原始 8 字节：
                     // 分配器按 16B 步进，按 8 登记就是预算永远少一半。
                     Self::sret_slot_bytes(8)
                 } else {
                     0
                 };
-                Self::sret_probe(e, addr_slot);
-                addr_slot + Self::sret_bytes_expr(l) + Self::sret_bytes_expr(r)
+                // D1072: RHS 走通用回退物化时还占一个 `agg_spill_reg_src` 槽
+                // (`aggregate.rs:144`, 尺寸 `sz.max(16)`)。构造函数 `output_buffer_ctor_*`
+                // 的 mem-init `m_digit_buffer () = {128B 聚合}` 正是这一形: 旧扫描只算
+                // 上面的 8B 地址槽 (sret_need=16), 发射期再 spill 128B ⇒ E1128。
+                // 谓词与发射侧同源、尺寸与分配器同尺; 不碰变量区/带几何, 只加 sret_need。
+                let rhs_spill_slot = if Self::agg_rhs_needs_spill_slot(&dst_ty, r) {
+                    Self::sret_slot_bytes(dst_ty.size().max(16) as i64)
+                } else {
+                    0
+                };
+                Self::sret_probe(e, addr_slot + rhs_spill_slot);
+                addr_slot
+                    + rhs_spill_slot
+                    + Self::sret_bytes_expr(l)
+                    + Self::sret_bytes_expr(r)
             },
             Expr::StmtExpr { block, ty, .. } => {
                 // 只有**聚合**结果才真的在发射侧物化进 sret 槽：`gen_stmt_expr_value`
@@ -2611,9 +2655,17 @@ impl Codegen {
             // （`smp_text_poke_int3_handler` 实测 32B，且 int3 处理会嵌套，每层都付）。
             // 真要是漏扫导致 sret 不够，发射期的 E1128 / sret 水位断言会当场报。
             Expr::Index { arr, idx, .. } => {
-                Self::sret_bytes_expr(arr).max(Self::sret_bytes_expr(idx))
+                Self::vla_offset_scratch(&arr.ty())
+                    + Self::sret_bytes_expr(arr).max(Self::sret_bytes_expr(idx))
             },
-            Expr::Member { expr, .. } => Self::sret_bytes_expr(expr),
+            Expr::Member { expr, .. } => {
+                // 含 VLA 字段的聚合成员访问的 sret 侧预算。发射侧现在改用了
+                // **晚分配带**的按序号 scratch 池（`Codegen::vm_off_scratch` /
+                // `LateNeed::vm_off_slots`），这里不再有 `alloc_sret_slot` 站点；
+                // 这笔预算保留为过近似（多留不会坏，少留就是 E1128），
+                // 历史依据见 `pr82210.c` 的 `foo`：预算 0B、实际曾要 32B。
+                Self::vla_offset_scratch(&expr.ty()) + Self::sret_bytes_expr(expr)
+            },
             Expr::Cond {
                 cond,
                 then_,
@@ -2769,6 +2821,27 @@ impl Codegen {
         total
     }
 
+    /// 含 VLA 字段的聚合类型做一次成员/下标访问要多少帧内偏移暂存。
+    ///
+    /// 口径：基类型里每个带 VLA 的字段一份，每份走分配器那把尺（`sret_slot_bytes`）。
+    /// 数组基址不是记录类型时也给一份（访问同样要算行偏移）。
+    /// 宁可多给：少给就是发射期 `E1128`，多给只是这一帧大一个槽。
+    fn vla_offset_scratch(ty: &Type) -> i64 {
+        let n: i64 = match ty {
+            Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => {
+                fields.iter().filter(|f| f.ty.has_vla()).count() as i64
+            },
+            other => {
+                if other.has_vla() {
+                    1
+                } else {
+                    0
+                }
+            },
+        };
+        n.max(0) * Self::sret_slot_bytes(8)
+    }
+
     /// `_Complex long double` 表达式在消费端物化一槽的字节数。
     ///
     /// 这是规划期与发射期 (`emit/expr/complex.rs::gen_complex_ld_materialize`
@@ -2779,6 +2852,47 @@ impl Codegen {
         } else {
             0
         }
+    }
+
+    /// **复数形参的转换格**（`abi/call.rs` 的 `cx_convert_slot`）：形参是
+    /// `_Complex` 而实参类型与之不同（标量提升、异内型、整数内型）时，发射侧先走
+    /// 一次 `materialize_value_slot` = `alloc_sret_slot(size().max(16))`，而
+    /// `_Complex long double` 形参随后另付一枚 `gen_complex_ld_materialize` 的 32B。
+    ///
+    /// 为什么在**函数级**补而不是并进 `sret_bytes_expr` 的 `arg_slots`：那条问的是
+    /// **实参**类型（`complex_ld_slot(&a.ty())`），而这条转换的触发条件写在**形参**
+    /// 表上 —— `check_c(1.0f, 1.0, 1.0L)` 的三个实参类型是 `float`/`double`/
+    /// `long double`，静态扫描一棵表达式树看不见原型（它在 `func_param_types` 里），
+    /// 于是三格 16/16/64 无人登记，`builtin_symmetry_fold.c` 的 `main` 第一个槽就
+    /// 压穿帧底。判据与发射侧同源（`complex_src_needs_convert`），宽度取
+    /// `size().max(16)` 经 `sret_slot_bytes`；不同调用不同时存活，故取**最坏一次
+    /// 调用**（多留只花帧字节，少留是 E1128）。
+    pub(crate) fn cx_param_arg_slots(body: &Block, protos: &HashMap<String, Vec<Type>>) -> i64 {
+        let mut worst: i64 = 0;
+        crate::opt::walk_block_ref(body, &mut |e| {
+            let Expr::Call { callee, args, .. } = e else {
+                return;
+            };
+            let name = match callee.as_ref() {
+                Expr::Ident { name, .. } => &name.name,
+                _ => return,
+            };
+            let Some(params) = protos.get(name) else {
+                return;
+            };
+            let sum: i64 = params
+                .iter()
+                .zip(args.iter())
+                .filter(|(p, a)| {
+                    matches!(p, Type::Complex(_)) && Self::complex_src_needs_convert(p, a.ty())
+                })
+                .map(|(p, _)| {
+                    Self::sret_slot_bytes(p.size().max(16) as i64) + Self::complex_ld_slot(p)
+                })
+                .sum();
+            worst = worst.max(sum);
+        });
+        worst
     }
 
     /// 若表达式是 `_Complex long double` 二元 (含一元负/conj 等物化点),
@@ -5166,10 +5280,17 @@ impl Codegen {
         // 三条形状落回旧式：过对齐帧（序言把 %r13 也下调过，帧线不是 `r13 - frame_size`，
         // 得从锚点槽读回）、frame-pointer 模式（序言在 `mov %rsp,%r13` 之后多推了 8 字节，
         // 那 8 不在 `frame_size` 里）、naked（没有本序言的那条 `sub`）。
+        // alloca/VLA 函数的所有尾声都必须走帧基恢复: 线性发射顺序里, 早于那条
+        // 动态 sub rsp 的 Return 尾声在生成时账还是 Some(0), 若选 add $帧长,%rsp,
+        // 运行期 rsp 已经被 alloca 下推, 这一条就少退一截 → pop %r13 / ret 读垃圾。
+        // 两枚函数级标记各自只管一件事：VLA 声明走 `emit_vla_restore`（跳转前丢弃
+        // 动态栈），alloca 只影响尾声形状（生存期是整个函数，不能在中途丢弃）。
         let rsp_at_frame_line = matches!(ledger, Some(0))
             && !self.cur_func_do_align
             && !self.target.frame_pointer
-            && !self.cur_func_is_naked;
+            && !self.cur_func_is_naked
+            && !self.cur_func_has_vla
+            && !self.cur_func_has_alloca;
         if std::env::var_os("DCC_EPI_TRACE").is_some() {
             eprintln!(
                 "[epi] {} frame={} ledger={:?} do_align={} fp={} naked={}",
@@ -5675,6 +5796,44 @@ mod tests {
         );
     }
 
+    /// D1072: 聚合赋值的 RHS 若走「通用回退物化」(`agg_spill_reg_src`), 规划期
+    /// 必须为那枚 spill 槽留预算。GCC `output_buffer_ctor_*` 的 mem-init 把 128B
+    /// 聚合整体写进成员，旧扫描只算了 8B 地址槽 (sret_need=16) ⇒ 发射期 E1128。
+    /// 本用例钉住这条账：大聚合经运行时地址整块赋值必须计入 RHS spill 槽；
+    /// 标量 / lvalue-RHS 的对照不得凭空多留。
+    #[test]
+    fn aggregate_assign_rhs_spill_slot_is_budgeted() {
+        // 大聚合 (>16B) 经指针整块赋值：RHS 是可取址的复合字面量以外的形态时,
+        // 发射侧会走通用回退 `agg_spill_reg_src`, 规划期必须登记一枚 spill 槽。
+        // 用函数返回聚合作 RHS 触发整块拷贝这条路。
+        let big_src = "struct Big { long a, b, c, d; }; \
+                       struct Big make(void); \
+                       void f(struct Big *p){ *p = make(); }";
+        let big_budget = Codegen::max_sret_bytes(&body_of(big_src, "f"));
+        assert!(
+            big_budget >= Codegen::sret_slot_bytes(32),
+            "大聚合 RHS 经运行时地址赋值必须计入地址槽 + RHS spill 槽 \
+             (D1072: 旧扫描漏 spill 槽 ⇒ output_buffer_ctor 的 E1128), 实测 {big_budget}"
+        );
+
+        // 反向对照 1：目标为具名局部 (Ident) 且 RHS 为同形局部 lvalue —— 既不走
+        // 地址槽也不 spill，一格都不许多留。
+        let local_src = "struct Big { long a, b, c, d; }; \
+                         void f(struct Big *p, struct Big s){ struct Big d; d = s; }";
+        assert_eq!(
+            Codegen::max_sret_bytes(&body_of(local_src, "f")),
+            0,
+            "Ident 目标 + lvalue RHS 的聚合赋值不占 sret 槽，不得多留"
+        );
+
+        // 反向对照 2：标量经指针写入不算聚合 spill。
+        let scalar_src = "long f(long *p, long v){ *p = v; return *p; }";
+        assert_eq!(
+            Codegen::max_sret_bytes(&body_of(scalar_src, "f")),
+            0,
+            "标量赋值不得计入聚合 spill 槽"
+        );
+    }
     fn test_ptr_to(base: Type) -> Type {
         Type::Ptr(Box::new(QualType {
             base,

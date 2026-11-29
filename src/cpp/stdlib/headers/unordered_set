@@ -1,0 +1,119 @@
+#pragma once
+// <unordered_set> - dcc++ C++ 标准库
+// std::unordered_set<T> — 不重复集合。替身层用 dccpp_vector 连续数组实现
+// ([unord.set] 语义一致, 查找 O(n) 而非均摊 O(1))。
+//
+// D1085 [unord.set.overview]: GCC `gcc/system.h` 的 C++ 头集里没有 <unordered_set>,
+// 本批 54 个 driver TU 也不直接用它; 但真实 libstdc++ 有这个头, 替身层缺它会让
+// 任何 `std::unordered_set` 用法报 `include file not found: unordered_set`。
+// 与 <set> 同构, 只在「是否有序」上不同 —— 替身实现两者都不排序。
+//
+// 单一真源: 唯一性判据 (operator==) 与数组化存储只在本头定义, 复用
+// <vector>/<list>/<set> 共用的 dccpp_vector 运行时。
+//
+// D183-1 (自包含): 自己拉进 <cstddef>。
+
+#include "cstddef"
+#include "bits/stl_algobase.h"
+
+extern "C" {
+    struct dccpp_vector;
+    dccpp_vector* dccpp_vector_new(size_t elem_size, void (*dtor)(void*));
+    void          dccpp_vector_free(dccpp_vector* v);
+    size_t        dccpp_vector_size(const dccpp_vector* v);
+    int           dccpp_vector_empty(const dccpp_vector* v);
+    void          dccpp_vector_push_back_copy(dccpp_vector* v, const void* elem);
+    void          dccpp_vector_pop_back(dccpp_vector* v);
+    void*         dccpp_vector_at(const dccpp_vector* v, size_t i);
+    void          dccpp_vector_clear(dccpp_vector* v);
+}
+
+namespace std {
+
+    template <class T, class Hash = int, class Eq = int, class Alloc = int>
+    class unordered_set {
+    public:
+        typedef T value_type;
+        typedef size_t size_type;
+        typedef T* iterator;
+        typedef const T* const_iterator;
+
+        unordered_set() : p_(dccpp_vector_new(sizeof(T), 0)) {}
+        ~unordered_set() { dccpp_vector_free(p_); }
+
+        unordered_set(const unordered_set& other) : p_(0) {
+            size_t n = dccpp_vector_size(other.p_);
+            p_ = dccpp_vector_new(sizeof(T), 0);
+            for (size_t i = 0; i < n; ++i) {
+                dccpp_vector_push_back_copy(p_, dccpp_vector_at((dccpp_vector*)other.p_, i));
+            }
+        }
+
+        unordered_set& operator=(const unordered_set& other) {
+            if (this != &other) {
+                dccpp_vector_clear(p_);
+                size_t n = dccpp_vector_size(other.p_);
+                for (size_t i = 0; i < n; ++i) {
+                    dccpp_vector_push_back_copy(p_, dccpp_vector_at((dccpp_vector*)other.p_, i));
+                }
+            }
+            return *this;
+        }
+
+        size_t size() const { return dccpp_vector_size(p_); }
+        int    empty() const { return dccpp_vector_empty(p_); }
+        void   clear() { dccpp_vector_clear(p_); }
+
+        int insert(const T& v) {
+            if (find(v) != end()) {
+                return 0;
+            }
+            dccpp_vector_push_back_copy(p_, (const void*)&v);
+            return 1;
+        }
+
+        size_t erase(const T& v) {
+            size_t n = dccpp_vector_size(p_);
+            for (size_t i = 0; i < n; ++i) {
+                if (*(T*)dccpp_vector_at(p_, i) == v) {
+                    for (size_t j = i; j + 1 < n; ++j) {
+                        *(T*)dccpp_vector_at(p_, j) = *(T*)dccpp_vector_at(p_, j + 1);
+                    }
+                    dccpp_vector_pop_back(p_);
+                    return 1;
+                }
+            }
+            return 0;
+        }
+
+        iterator find(const T& v) {
+            size_t n = dccpp_vector_size(p_);
+            for (size_t i = 0; i < n; ++i) {
+                if (*(T*)dccpp_vector_at(p_, i) == v) {
+                    return (T*)dccpp_vector_at(p_, i);
+                }
+            }
+            return end();
+        }
+        const_iterator find(const T& v) const {
+            size_t n = dccpp_vector_size(p_);
+            for (size_t i = 0; i < n; ++i) {
+                if (*(const T*)dccpp_vector_at((const dccpp_vector*)p_, i) == v) {
+                    return (const T*)dccpp_vector_at((const dccpp_vector*)p_, i);
+                }
+            }
+            return end();
+        }
+
+        size_t count(const T& v) const { return find(v) != end() ? 1u : 0u; }
+
+        T* begin() { return (T*)dccpp_vector_at(p_, 0); }
+        T* end()   { return (T*)dccpp_vector_at(p_, size()); }
+        const T* begin() const { return (const T*)dccpp_vector_at((const dccpp_vector*)p_, 0); }
+        const T* end() const   { return (const T*)dccpp_vector_at((const dccpp_vector*)p_, size()); }
+
+    private:
+        dccpp_vector* p_;
+    };
+
+} // namespace std

@@ -36,23 +36,24 @@ fn static_assert_rejects_runtime_variable() {
 
 #[test]
 fn failed_static_assert_is_a_hard_error() {
-    // 注意：_Static_assert 失败已降级为警告 (W0010) 以支持内核构建
-    // 这个测试现在验证警告是否正确发出
+    // 🟢 `D788`：条件折得出且折成 0 ⇒ gcc `rc=1` 且不落产物。旧形把这降级成警告 W0010
+    // 「以支持内核构建」，于是非法程序带着 `.o` 出去（红线）⇒ 降级位已整条拆掉。
     let output = run_syntax_test(
         "static-assert-fail",
         "_Static_assert(2 * 3 == 7, \"math is broken\");\nint main(void) { return 0; }\n",
     );
-    // 编译应该成功（降级为警告）
     assert!(
-        output.status.success(),
-        "static_assert failure should be a warning, not an error"
+        !output.status.success(),
+        "_Static_assert 折成 0 必须硬拒（旧降级臂让它 `rc=0`）"
     );
-    // 但应该包含警告信息
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("math is broken") || stderr.contains("W0010"),
-        "stderr should mention the assertion or warning code: {}",
-        stderr
+        stderr.contains("error[E1148]: static assertion failed: \"math is broken\""),
+        "那句要逐字与 gcc 同（消息带直引号、不接本站自己的尾巴），stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("W0010") && !stderr.contains("evaluates to"),
+        "降级位与「evaluates to」那条尾巴都不许再出现，stderr:\n{stderr}"
     );
 }
 
@@ -879,6 +880,8 @@ fn c23_has_c_attribute() {
     let _ = std::fs::remove_file(&exe);
 }
 
+/// 🟢 `D965`：`nullptr_t` 由 `<stddef.h>` 带进来（本站从前白送这张名 = 假收）；
+/// `nullptr` 关键字按档识别是 🟢 `D957` 那一格。
 #[test]
 #[cfg(unix)]
 fn c23_nullptr() {
@@ -1404,48 +1407,55 @@ fn c23_stdc_version_value() {
     );
 }
 
-/// C11 <stdnoreturn.h> noreturn macro and <stdalign.h> macros
+/// 🔴 `D801` 改钉（2026-11-08）：`<stdnoreturn.h>` / `<stdalign.h>` 的**内容不是模式默认**。
+/// 无 include 时 `noreturn` / `alignas` / `alignof` 只是普通标识符，宿主与本站都拒；
+/// 显式 include 对应头之后两侧才认。旧腿把头宏当模式默认，撤表后按两侧同量改钉。
 #[test]
 fn c11_stdnoreturn_stdalign_macros() {
-    // Test noreturn macro (works in all C11+ modes)
-    let src = r#"
-noreturn void die(void) { while(1) {} }
-int main(void) { return 0; }
-"#;
-    let output = run_syntax_test("stdnoreturn-macro", src);
-    assert!(
-        output.status.success(),
-        "noreturn macro should expand to _Noreturn. stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let cases = [
+        ("bare", "noreturn void die(void) { while(1) {} }\nint main(void) { return 0; }\n", false),
+        ("header", "#include <stdnoreturn.h>\nnoreturn void die(void) { while(1) {} }\nint main(void) { return 0; }\n", true),
+    ];
+    for (tag, src, want_ok) in cases {
+        let path = dir.join(format!("dcc-d801-noreturn-{tag}-{pid}.c"));
+        fs::write(&path, src).expect("write C fixture");
+        let g = Command::new("gcc")
+            .args(["-std=c11", "-fsyntax-only"]).arg(&path).output().expect("run gcc");
+        let d = Command::new(env!("CARGO_BIN_EXE_dcc"))
+            .args(["-std=c11", "-fsyntax-only"]).arg(&path).output().expect("run dcc");
+        let _ = fs::remove_file(&path);
+        assert_eq!(g.status.success(), want_ok,
+            "D801 {tag}: 宿主前提读数不对: {}", String::from_utf8_lossy(&g.stderr));
+        assert_eq!(d.status.success(), g.status.success(),
+            "D801 {tag}: 与宿主 rc 不一致（头宏不许是模式默认）: {}", String::from_utf8_lossy(&d.stderr));
+    }
 }
 
-/// C11 <stdalign.h> alignas/alignof macros in C11 mode
+/// 🔴 `D801` 改钉：C11 档无头时 `alignas`/`alignof` 不是宏；`<stdalign.h>` 之后才可用。
 #[test]
 fn c11_stdalign_macros_c11_mode() {
     let dir = std::env::temp_dir();
-    let src_path = dir.join(format!("dcc-stdalign-c11-{}.c", std::process::id()));
-    fs::write(
-        &src_path,
-        r#"
-#include <stddef.h>
-alignas(16) int aligned_var;
-int align_check = alignof(int);
-int main(void) { return 0; }
-"#,
-    )
-    .expect("write fixture");
-    let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
-        .args(["-fsyntax-only", "-std=c11"])
-        .arg(&src_path)
-        .output()
-        .expect("run dcc");
-    let _ = fs::remove_file(&src_path);
-    assert!(
-        output.status.success(),
-        "alignas/alignof macros should work in C11 mode. stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let pid = std::process::id();
+    let body = "alignas(16) int aligned_var;\nint align_check = alignof(int);\nint main(void) { return 0; }\n";
+    let cases = [
+        ("bare", body.to_string(), false),
+        ("header", format!("#include <stdalign.h>\n{body}"), true),
+    ];
+    for (tag, src, want_ok) in cases {
+        let path = dir.join(format!("dcc-d801-stdalign-{tag}-{pid}.c"));
+        fs::write(&path, src).expect("write C fixture");
+        let g = Command::new("gcc")
+            .args(["-std=c11", "-fsyntax-only"]).arg(&path).output().expect("run gcc");
+        let d = Command::new(env!("CARGO_BIN_EXE_dcc"))
+            .args(["-std=c11", "-fsyntax-only"]).arg(&path).output().expect("run dcc");
+        let _ = fs::remove_file(&path);
+        assert_eq!(g.status.success(), want_ok,
+            "D801 {tag}: 宿主前提读数不对: {}", String::from_utf8_lossy(&g.stderr));
+        assert_eq!(d.status.success(), g.status.success(),
+            "D801 {tag}: 与宿主 rc 不一致（头宏不许是模式默认）: {}", String::from_utf8_lossy(&d.stderr));
+    }
 }
 
 /// C11/C23 standard library compliance macros
@@ -1658,7 +1668,11 @@ fn c11_anonymous_struct_union_members() {
     );
 }
 
-/// C23 char8_t type support
+/// C23 `char8_t` 类型 + 🟢 `D800` 的那张尺寸表。
+/// 夹具里那 15 枚 `_Static_assert` 走的是 🟢 `D788` 的硬拒位 ⇒ 本站折错读数就是 `rc=1`，
+/// 不再是「降级成警告」年代的假绿。修前实测（`.work_tmp/st_d800/pre_v1.log`）：
+/// `sizeof(char8_t)`=4、`_Alignof`=4、`sizeof(char8_t[4])`=16、`sizeof(struct S8)`=8、`offsetof` 那一枚=4、位段=4。
+/// 反面也钉：把断言写成修前那个错值，必须被硬拒 —— 否则本件只是在「没人问」的年代绿着。
 #[test]
 fn c23_char8_t_type() {
     let src = include_str!("../fixtures/c/c23_char8_t.c");
@@ -1668,6 +1682,21 @@ fn c23_char8_t_type() {
         "char8_t type should be recognized. stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+
+    for wrong in [
+        r#"_Static_assert(sizeof(char8_t) == 4, "old table");"#,
+        r#"_Static_assert(_Alignof(char8_t) == 4, "old table");"#,
+        r#"_Static_assert(sizeof(char8_t[4]) == 16, "old stride");"#,
+        r#"struct S8 { char8_t a; char8_t b; }; _Static_assert(sizeof(struct S8) == 8, "old pack");"#,
+    ] {
+        let out = run_syntax_test("c23-char8t-wrong", wrong);
+        let text = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(
+            !out.status.success() && text.contains("static assertion failed"),
+            "D800: 修前那个错值写进断言必须被硬拒，实到 rc={:?} 报文: {text}",
+            out.status.code()
+        );
+    }
 }
 
 /// C23 constexpr variables are implicitly const with constant initializer check
@@ -2300,7 +2329,8 @@ int main(void) { return 0; }
 }
 
 /// C23 扩展浮点类型 `_FloatN` / `_FloatNx` 与字面量后缀 f16/f32/f64/f128/
-/// f32x/f64x/f128x：类型宽度须遵循 x86-64 的 TS 18661 格式等价，且字面量
+/// f32x/f64x：类型宽度须遵循 x86-64 的 TS 18661 格式等价，且字面量
+/// （`f128x` 那一枚后缀跟着 `_Float128x` 一起才有意义 ⇒ 🔴 `D979` 之后本站同拒，见下面那格）。
 /// 后缀必须被正确剥离并求得正确值（此前 `1.5f16` 因后缀未被识别而被算成 0）。
 #[test]
 fn c23_extended_float_types_and_suffixes() {
@@ -2309,7 +2339,6 @@ fn c23_extended_float_types_and_suffixes() {
 int s32x = sizeof(_Float32x);
 int s64x = sizeof(_Float64x);
 int s128 = sizeof(_Float128);
-int s128x = sizeof(_Float128x);
 int main(void) {
     _Float16 h = 1.5f16;
     _Float32 f32 = 2.5f32;
@@ -2317,14 +2346,17 @@ int main(void) {
     _Float128 f128 = 4.5f128;
     _Float32x f32x = 5.5f32x;
     _Float64x f64x = 6.5f64x;
-    _Float128x f128x = 7.5f128x;
-    int ok = (s32x == 8 && s64x == 16 && s128 == 16 && s128x == 16
+    int ok = (s32x == 8 && s64x == 16 && s128 == 16
               && (int)(h * 2) == 3 && (int)f32 == 2 && (int)f64 == 3
-              && (int)f128 == 4 && (int)f32x == 5 && (int)f64x == 6
-              && (int)f128x == 7);
+              && (int)f128 == 4 && (int)f32x == 5 && (int)f64x == 6);
     return ok ? 0 : 1;
 }
 ";
+    // 🔴 `D979` 挪组有痕：这一族从前还带 `s128x = sizeof(_Float128x)` 与 `_Float128x f128x = 7.5f128x`
+    // 两枚，宿主（x86-64 / aarch64 / riscv64 的 gcc 15.3.0 三枚同读）对那枚拼写一律
+    // `error: ‘_Float128x’ is not supported on this target`、`rc=1` 不落产物 ⇒ 本站同拒之后这两枚
+    // 不再成立（照 🔴 `D979` 的目标支持表删掉；`f128x` 那一枚后缀跟着那枚类型名一起才有意义，
+    // 单独钉它就是把不支持的拼写又请回来）。后缀那一族其余六枚原样保留。
     let (output, exe) = run_compile_and_run_flags("c23-ext-float", src, &[]);
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
     let rc = run_exe(&exe);
@@ -2344,7 +2376,8 @@ fn pp_if_uintmax_arithmetic() {
 }
 
 /// C23 `<stdfloat.h>` 由 dcc 内置提供（宿主 glibc 不一定带）：其 typedef
-/// float16_t..float128x_t 与 bfloat16_t 必须能被识别并正确参与运算。
+/// float16_t..float64x_t 与 bfloat16_t 必须能被识别并正确参与运算（`float128x_t` 不在表里：
+/// 三枚宿主都不支持 `_Float128x` ⇒ 🔴 `D979`）。
 #[test]
 fn c23_stdfloat_h_typedefs_compile_and_run() {
     let src = "\
@@ -2355,12 +2388,14 @@ float64_t c = 3.5f64;
 float128_t d = 4.5f128;
 float32x_t e = 5.5f32x;
 float64x_t f = 6.5f64x;
-float128x_t g = 7.5f128x;
 bfloat16_t h = 0;
 int main(void) {
-    return (int)(a + b + c + d + e + f + g) == 31 ? 0 : 1;
+    return (int)(a + b + c + d + e + f) == 23 ? 0 : 1;
 }
 ";
+    // 🔴 `D979` 挪组有痕：从前这里还写 `float128x_t g = 7.5f128x;`（合计 31）。宿主三枚目标
+    // （x86-64 / aarch64 / riscv64 的 gcc 15.3.0）对 `_Float128x` 一律 `is not supported on this target`
+    // ⇒ 内置 `<stdfloat.h>` 里那枚 typedef 已按宿主的表删掉，这一族余下六枚 typedef 原样跑。
     let (output, exe) = run_compile_and_run_flags("c23-stdfloat-h", src, &[]);
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
     let rc = run_exe(&exe);

@@ -38,7 +38,7 @@ pub fn init() {
     LIMIT.store(v, Ordering::SeqCst);
 }
 
-fn note(size: usize) {
+pub fn note(size: usize) {
     let limit = LIMIT.load(Ordering::Relaxed);
     if limit == 0 || size < limit {
         return;

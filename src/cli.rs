@@ -85,6 +85,12 @@ pub struct Config {
     /// 而不是 `libc.so`；host cc 退路原样透传。内置链接器的 `Executable`
     /// 本来就是静态 ET_EXEC，本旗标在那里无额外语义。
     pub link_static: bool,
+    /// `-static-libstdc++`：链接 C++ 产物时需要 libstdc++ 运行时。
+    ///
+    /// 纯 `.o` 链接（`dcc -o prog a.o b.o`）没有扩展名可判语言, 而
+    /// `_Unwind_Resume` / `__gxx_personality_v0` / `__cxa_pure_virtual` 必须先有
+    /// libstdc++ 才能解析 —— GCC 的 builder 链接一律带这一枚, 它是唯一可靠信号。
+    pub static_libstdcxx: bool,
     pub include_paths: Vec<PathBuf>,
     pub system_paths: Vec<PathBuf>,
     /// -iquote 搜索路径: 仅用于 "..." 引号包含
@@ -400,7 +406,33 @@ pub enum StdMode {
     GnuCpp23,
 }
 
+/// 🔴 `D919`：一枚函数**返回类型**上写下的顶层限定符，按 `-std` 折不折。真源是
+/// `gcc/c/c-decl.cc` 的 `grokdeclarator`（C11 DR#423 之后才折）：
+/// `if (flag_isoc23) quals_used = 0; else if (flag_isoc11) quals_used &= TYPE_QUAL_ATOMIC;`
+/// ⇒ 三档：**全留**（C99 及以前）／**只留 `_Atomic`**（C11／C17）／**全折**（C23）。
+/// 本站实测的落点在 `.work_tmp/st_d919/yy_pre_*.jsonl`（二十形 × 七档）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RetQualFold {
+    /// C99 及以前：写下的顶层 qual 留在返回类型上 ⇒ 两枚名子的 qual 不成对就是 `conflicting types`。
+    Keep,
+    /// C11／C17：只有 `_Atomic` 留下。
+    KeepAtomic,
+    /// C23：全折 ⇒ 本问一字不问。
+    #[default]
+    Fold,
+}
+
 impl StdMode {
+    /// 🔴 `D919` 档位旗的唯一分配处（一枚旗一处分配；C++ 一族不走本问 ⇒ 一律 `Fold`）。
+    pub fn ret_qual_fold(self) -> RetQualFold {
+        match self {
+            StdMode::C23 | StdMode::Gnu23 => RetQualFold::Fold,
+            StdMode::C11 | StdMode::Gnu11 | StdMode::C17 | StdMode::Gnu17 => RetQualFold::KeepAtomic,
+            StdMode::C89 | StdMode::Gnu89 | StdMode::C99 | StdMode::Gnu99 => RetQualFold::Keep,
+            _ => RetQualFold::Fold,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             StdMode::C89 => "c89",
@@ -497,7 +529,22 @@ pub enum Arch {
     Arm,
 }
 
+impl Default for Arch {
+    fn default() -> Self {
+        Arch::host()
+    }
+}
+
 impl Arch {
+    /// 本机目标。`TargetTriple::host()` 与 `ParseOptions::default()` 共用这一枚真源：
+    /// 🔴 `D980` 之后说明符那一族要按目标问「这枚拼写在不在位」，缺省值因此必须是本机而非硬编码。
+    pub fn host() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        return Arch::AArch64;
+        #[allow(unreachable_code)]
+        Arch::X86_64
+    }
+
     /// 全量枚举: 用于任何需要"遍历所有已知架构"的场景 (能力表、清单一致性测试、
     /// `--print-supported-targets`)。**新增架构时必须同步本表**，否则
     /// `codegen::registry::registry_backend_list_is_consistent` 会报错。
@@ -561,7 +608,7 @@ impl TargetTriple {
         // 跨编译由 --target=xxx-... 显式指定
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         return Self {
-            arch: Arch::X86_64,
+            arch: Arch::host(),
             vendor: "unknown".into(),
             os: Os::Linux,
             abi: Abi::Gnu,
@@ -569,7 +616,7 @@ impl TargetTriple {
         };
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
         return Self {
-            arch: Arch::AArch64,
+            arch: Arch::host(),
             vendor: "unknown".into(),
             os: Os::Linux,
             abi: Abi::Gnu,
@@ -577,7 +624,7 @@ impl TargetTriple {
         };
         #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
         return Self {
-            arch: Arch::X86_64,
+            arch: Arch::host(),
             vendor: "pc".into(),
             os: Os::Windows,
             abi: Abi::Msvc,
@@ -588,7 +635,7 @@ impl TargetTriple {
         {
             let _ = Abi::Gnu; // 抑制 Abi unused 警告
             Self {
-                arch: Arch::X86_64,
+                arch: Arch::host(),
                 vendor: "unknown".into(),
                 os: Os::Linux,
                 abi: Abi::Gnu,
@@ -1492,10 +1539,14 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut output_explicit = false;
     let mut opt: u8 = 0;
     let mut size_opt = false;
-    let mut std = StdMode::Gnu11; // 默认 gnu11, 与 Linux 7.1 内核一致 (Documentation/process/programming-language.rst)
+    // `D813`：默认档跟着 gcc 15 走 —— gcc 15.3.0 裸档即 `-std=gnu23`（实测 `__STDC_VERSION__` 交 `202311L`），
+    // 本站从前裸档是 gnu11 ⇒ C23 的拼法（`thread_local`／两参 `static_assert`／推导位 `auto`）在默认档被拒 = 过拒真程序。
+    // 内核那一路不受影响：它自己带 `-std=gnu11`（explicit 那一支照旧走 `StdMode::Gnu11`）。
+    let mut std = StdMode::Gnu23;
     let mut target = TargetTriple::host();
     let mut freestanding = false;
     let mut link_static = false;
+    let mut static_libstdcxx = false;
     let mut permissive = false;
     let mut cxx_native_mode = crate::cpp::feature_matrix::CxxNativeMode::default();
     let mut include_paths: Vec<PathBuf> = vec![];
@@ -1636,6 +1687,11 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut mcpu: Option<String> = None;
     let mut arm_instruction_mode = ArmInstructionMode::default();
     let mut float_abi = FloatAbi::default();
+    // 用户是否显式给了 -mfloat-abi=; 未给时据 --target triple 派生 (gnueabihf → hard)。
+    let mut float_abi_explicit = false;
+    // 记录 --target 原始文本: TargetTriple.abi 把 gnueabihf/gnueabi 都归入 Gnu,
+    // 丢失 hf 信息, 故在此单独保留原始串以便派生硬浮点。
+    let mut target_raw: Option<String> = None;
     let mut fast_math = false;
     let mut fp_contract_mode = FpContractMode::Default;
     let mut profile_parse = false;
@@ -2101,10 +2157,20 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
                         }
                         "-U" => {
                             j += 1;
-                            opts.get(j)
+                            let name = opts
+                                .get(j)
                                 .ok_or_else(|| CliError::new("missing arg after -Wp,-U"))?;
+                            defines.push((
+                                (*name).to_string(),
+                                Some(crate::preproc::DCC_UNDEF_SENTINEL.to_string()),
+                            ));
                         }
-                        option if option.starts_with("-U") && option.len() > 2 => {}
+                        option if option.starts_with("-U") && option.len() > 2 => {
+                            defines.push((
+                                option[2..].to_string(),
+                                Some(crate::preproc::DCC_UNDEF_SENTINEL.to_string()),
+                            ));
+                        }
                         "-P" | "-C" | "-nostdinc" => {}
                         option => {
                             return Err(CliError::new(&format!(
@@ -2492,15 +2558,16 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             },
             "--target" => {
                 i += 1;
-                target = TargetTriple::parse(
-                    args.get(i)
-                        .ok_or_else(|| CliError::new("missing arg after --target"))?,
-                )
-                .map_err(|e| CliError::new(&e))?;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| CliError::new("missing arg after --target"))?;
+                target = TargetTriple::parse(raw).map_err(|e| CliError::new(&e))?;
+                target_raw = Some(raw.clone());
             }
             a if a.starts_with("--target=") => {
-                target =
-                    TargetTriple::parse(&a["--target=".len()..]).map_err(|e| CliError::new(&e))?;
+                let raw = &a["--target=".len()..];
+                target = TargetTriple::parse(raw).map_err(|e| CliError::new(&e))?;
+                target_raw = Some(raw.to_string());
             }
             "-std=c89" => std = StdMode::C89,
             "-std=c90" => std = StdMode::C89, // c90 = c89 别名
@@ -2782,23 +2849,27 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             | "-nostdinc"
             | "-nostdlib"
             | "-nodefaultlibs"
-            // `-static` 不是「已知但无效果」：`host_ld` 直驱要据此去掉
-            // `-dynamic-linker` 并让 `-lc` 落向 `libc.a`（否则产出的就是
-            // 动态可执行文件，`file` 一看就破）。
             => {}
+            // `-static` is not a no-op: `host_ld` uses it to drop the dynamic
+            // linker and select `libc.a`.
             "-static" => link_static = true,
-            "-shared" | "-pie" | "-no-pie" | "-pthread" => {}
-            // `-save-temps[=obj|cwd]`：gcc 驱动的“保留中间文件”开关。dcc 的中间
-            // 产物由驱动按需在临时目录生成, 不落构建目录, 没有对应语义; 但 gcc.dg
-            // inline-mem-* 系列在 dg-options 里普遍携带它 (为配合 dg-final 的
-            // scan-assembler 检查), 构建系统也常见。按“已知但无效果”接受, 不当作
-            // 未知旗标报错——以前直接 unknown flag, inline-mem-cpy/cmp/cpy-cmp 三个
-            // 用例在编译阶段就被拒, 根本没机会跑它们真正的运行期主体。
+            // D318: accept the GCC build system's runtime-library switches so
+            // autoconf link probes can run while dcc ships no libstdc++/libgcc.
+            "-shared"
+            | "-pie"
+            | "-no-pie"
+            | "-pthread"
+            | "-static-libgcc"
+            | "-shared-libgcc"
+            | "-rdynamic" => {}
+            // `-static-libstdc++` 不是 no-op: 纯 `.o` 链接没有扩展名可判语言,
+            // 它是「这次链接需要 C++ 运行时」的唯一信号 (GCC 的 builder 一律带它)。
+            "-static-libstdc++" => static_libstdcxx = true,
+            // `-save-temps[=obj|cwd]` has no dcc effect but appears in gcc.dg
+            // `dg-options`; accept it instead of failing the compile stage.
             "-save-temps" | "-save-temps=obj" | "-save-temps=cwd" => {}
-            // `--ld-path=<ld>` (clang)：指定链接器。dcc 自己驱动的就是宿主 `ld`
-            // （可用 `DCC_LD` 换），内核 `Makefile` 给 userprogs 的
-            // `KBUILD_USERLDFLAGS += --ld-path=$(LD)` 在本构建里恒为 `ld`，
-            // 按已知但无效果接受；换掉 dcc 链接器要写 `DCC_LD`。
+            // The kernel userprogs build passes `--ld-path=ld`; dcc already
+            // drives the host linker from `DCC_LD`.
             a if a.starts_with("--ld-path=") => {}
             // ftrace instrumentation flags
             //
@@ -2939,6 +3010,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
                         )));
                     }
                 };
+                float_abi_explicit = true;
             }
             // GCC 警告/诊断类选项 - 接受但忽略
             "-pedantic"
@@ -2954,8 +3026,26 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             | "-Wcast-qual" => {}
             // -w: 抑制所有警告 (GCC 语义). dcc 默认不因警告而失败, 故接受为无操作.
             "-w" => {}
-            // GCC -U 取消宏定义 - 接受但忽略（预处理阶段已处理）
-            a if a.starts_with("-U") => {}
+            // GCC -U 取消宏定义。此前这一格「接受但忽略」，于是连内置宏都删不掉：
+            // dcc 预置的 likely/unlikely 函数宏会把 GCC 源码里的同名成员函数吞成
+            // 空名（详见 preproc.rs::DCC_UNDEF_SENTINEL 注释）。这里按命令行顺序
+            // 编码进 defines，由预处理阶段统一按序应用。
+            "-U" => {
+                i += 1;
+                let name = args
+                    .get(i)
+                    .ok_or_else(|| CliError::new("missing arg after -U"))?;
+                defines.push((
+                    name.clone(),
+                    Some(crate::preproc::DCC_UNDEF_SENTINEL.to_string()),
+                ));
+            }
+            a if a.starts_with("-U") && a.len() > 2 => {
+                defines.push((
+                    a[2..].to_string(),
+                    Some(crate::preproc::DCC_UNDEF_SENTINEL.to_string()),
+                ));
+            }
             // -fcf-protection: 控制流保护。`branch`/`full` 要在函数入口发 endbr64；
             // `none`/`return` 不发（return 那档是 shadow stack，x86_64 上是别的指令）。
             "-fcf-protection" | "-fcf-protection=full" | "-fcf-protection=branch" => {
@@ -3213,9 +3303,12 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
                 println!("dcc (GCC) {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
-            // GCC 兼容: --print-prog-name=<name> 输出程序路径
-            a if a.starts_with("--print-prog-name=") => {
-                let prog = &a["--print-prog-name=".len()..];
+            // GCC 兼容: --print-prog-name=<name> / -print-prog-name=<name>
+            // 输出程序路径。**单横线连写**那一形是 GCC 的 `configure` 用来找
+            // `ld` 的 (`$CC -print-prog-name=ld`, 见 gcc/configure 的
+            // `gcc_cv_prog_ld`), 旧实现只认双横线 ⇒ 子配置报 unknown flag。
+            a if a.starts_with("--print-prog-name=") || a.starts_with("-print-prog-name=") => {
+                let prog = a.split_once('=').map(|(_, p)| p).unwrap_or("");
                 // 在 PATH 中查找程序, 找到则输出完整路径, 否则输出名字
                 if let Ok(path) = which(prog) {
                     println!("{}", path);
@@ -3274,7 +3367,18 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
         i += 1;
     }
 
-    // -flto 默认开启 per-function section，便于链接期 --gc-sections
+    // 据 --target triple 派生硬浮点: gnueabihf / *-eabihf 隐含 -mfloat-abi=hard,
+    // 与 GCC 行为一致 (用户未显式给 -mfloat-abi= 时)。TargetTriple.abi 不区分
+    // gnueabi/gnueabihf (都归 Gnu), 故用原始 triple 文本判定。
+    if !float_abi_explicit {
+        if let Some(ref raw) = target_raw {
+            let tail = raw.rsplit('-').next().unwrap_or("");
+            if tail == "gnueabihf" || tail == "eabihf" {
+                float_abi = FloatAbi::Hard;
+            }
+        }
+    }
+
     if lto_enabled && !no_function_sections {
         function_sections = true;
     }
@@ -3466,6 +3570,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             target,
             freestanding,
             link_static,
+            static_libstdcxx,
             include_paths,
             system_paths,
             quote_paths,
@@ -3611,6 +3716,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             target,
             freestanding,
             link_static,
+            static_libstdcxx,
             include_paths,
             system_paths,
             quote_paths,
@@ -3820,7 +3926,7 @@ fn print_help() {
     println!("    -o <file>           output file (default a.out)");
     println!("    -j<N>               multi-file parallel compilation jobs (default: auto)");
     println!("    --target <triple>   target triple (e.g. aarch64-linux-gnu)");
-    println!("    -std=c99|gnu11|...  C standard (default gnu11)");
+    println!("    -std=c99|gnu11|...  C standard (default gnu23, 与宿主 gcc 15 同档)");
     println!("    -ffreestanding      freestanding (no libc)");
     println!("    -dump-ast           print AST and exit");
     // C++ 原生后端开关（行为由 tests/integration/cpp_runtime.rs 的 cpp_cxx_native_*
@@ -3850,6 +3956,40 @@ impl CliError {
 mod tests {
     use super::{parse, InputLang};
     use std::path::PathBuf;
+
+    /// `D813`：默认档那一枚旗。尺 = 宿主 gcc 15.3.0 裸档（`-Q--version` 之外实测 `__STDC_VERSION__` 交
+    /// `202311L` ⇒ 其默认是 `-std=gnu23`）；`.work_tmp/st_d813/ruler.py` 十八形 × 两侧同尺。
+    /// 显式那一支不许被带歪：`-std=gnu11` 仍落 `Gnu11`、`-std=gnu2x` 仍折成 `Gnu23` 别名。
+    #[test]
+    fn d813_default_std_follows_the_host_gcc_generation() {
+        let argv = |a: &[&str]| -> Vec<String> { a.iter().map(|x| x.to_string()).collect() };
+        let cfg = parse(&argv(&["-c", "t.c"])).expect("裸档要能解析");
+        assert_eq!(
+            cfg.std.as_str(),
+            "gnu23",
+            "D813: 裸档必须是 gnu23（gcc 15 的默认档）—— 从前是 gnu11 ⇒ C23 拼法在默认档被拒"
+        );
+        for (flag, want) in [
+            ("-std=gnu11", "gnu11"),
+            ("-std=c17", "c17"),
+            ("-std=gnu2x", "gnu23"),
+            ("-std=c23", "c23"),
+            ("-std=gnu23", "gnu23"),
+        ] {
+            let cfg = parse(&argv(&[flag, "-c", "t.c"])).expect("显式档要能解析");
+            assert_eq!(cfg.std.as_str(), want, "D813: 显式 {flag} 那一支不许被带歪");
+        }
+        // `--help` 自陈的那一档要与实际一致（从前写 gnu11 而实测也是 gnu11 ⇒ 两处一起换）
+        let help = include_str!("cli.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert_eq!(
+            help.matches("C standard (default gnu23").count(),
+            1,
+            "D813: --help 那一行只许一处、且要说默认档"
+        );
+    }
 
     #[test]
     fn rpath_is_forwarded_to_host_link_args() {
@@ -3935,7 +4075,44 @@ mod tests {
         assert_eq!(cfg.include_paths, vec![PathBuf::from("include")]);
         assert_eq!(cfg.system_paths, vec![PathBuf::from("sysroot/include")]);
         assert_eq!(cfg.force_includes, vec!["forced.h".to_string()]);
-        assert_eq!(cfg.defines, vec![("VALUE".to_string(), Some("7".to_string()))]);
+        assert_eq!(
+            cfg.defines,
+            vec![
+                ("VALUE".to_string(), Some("7".to_string())),
+                (
+                    "OLD".to_string(),
+                    Some(crate::preproc::DCC_UNDEF_SENTINEL.to_string())
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn u_option_records_macro_removal_in_order() {
+        let undef = crate::preproc::DCC_UNDEF_SENTINEL.to_string();
+        let args = vec![
+            "-Ulikely".to_string(),
+            "-U".to_string(),
+            "unlikely".to_string(),
+            "-DFOO=1".to_string(),
+            "-UFOO".to_string(),
+            "input.c".to_string(),
+        ];
+        let cfg = parse(&args).expect("-U should parse");
+        assert_eq!(
+            cfg.defines,
+            vec![
+                ("likely".to_string(), Some(undef.clone())),
+                ("unlikely".to_string(), Some(undef.clone())),
+                ("FOO".to_string(), Some("1".to_string())),
+                ("FOO".to_string(), Some(undef)),
+            ]
+        );
+        assert_eq!(
+            cfg.inputs,
+            vec![PathBuf::from("input.c")],
+            "-U NAME 的 NAME 不能被当成输入文件"
+        );
     }
 
     #[test]

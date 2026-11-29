@@ -390,10 +390,15 @@ fn parallel_rodata_fixture_main_c_is_byte_identical() {
 /// 内），只是并发度不同。三种度数的产物必须两两相同。没有 `taskset` 的环境跳过。
 #[test]
 fn parallel_rodata_object_independent_of_worker_degree() {
+    // `n10_e1` 原先写的是 `strcmp(...)[0]` —— 这里的 `strcmp` 声明成返回 `int`，
+    // 所以那是「对标量取下标」，gcc 同样拒绝（`subscripted value is neither array nor
+    // pointer nor vector`）。本测试从不与 gcc 对拍，只比不同并发度的产物，所以这形
+    // 一直靠 dcc 的漏判活着；D94 补上下标类型判据后它立刻变红。改成同一条语料里
+    // `n10_a1` 已经在用的合法形（比较结果加一个真下标），rodata 共享的考察点不变。
     let src = "\
 extern int puts(const char *);
 extern int strcmp(const char *, const char *);
-int n10_e1(void) { puts(\"deg-shared\"); return strcmp(\"deg-shared\", \"tail-deg\")[0]; }
+int n10_e1(void) { puts(\"deg-shared\"); return strcmp(\"deg-shared\", \"tail-deg\") + \"tail-deg\"[0]; }
 int n10_e2(void) { puts(\"deg-shared\"); puts(\"tail-deg\"); return 1; }
 int n10_e3(void) { puts(\"tail-deg\"); return 2; }
 int n10_e4(void) { puts(\"deg-shared\"); return 3; }

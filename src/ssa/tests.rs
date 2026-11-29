@@ -14,6 +14,7 @@ use crate::ssa::loop_exit::{
 };
 use crate::ssa::rebuild::{
     branch_join, is_loop_exit_pure_return, is_lower_ir_temp_base, is_pass_hint_inst,
+    needs_flat_rebuild, MAX_STRUCTURED_REBUILD_BLOCKS,
 };
 
 /// 手搭一个「二路分支的其中一条路径本身又是二路分支」的 CFG —— 嵌套三元
@@ -175,6 +176,49 @@ fn branch_join_finds_join_when_both_arms_are_branches() {
         branch_join("entry", "then", "els", &f).as_deref(),
         Some("tail"),
         "两臂各自是分支时也必须找到公共尾部, 否则尾部只活在第一条臂里"
+    );
+}
+
+/// **早退臂是 `Jump` 到共享 return 块 + 正常路径以 `Unreachable` 结尾**
+/// (`gcc.cc::end_going_arg` 的 `if(full_script_path==NULL){error(); return;}`)。
+/// 与 `branch_join_finds_asymmetric_join_when_one_arm_can_return` 不同: 那里 early-return
+/// 臂是**内联**的 `Ret` 块, 这里则先 `Jump` 到共享 `return` 块 (`Ret{None}`); 而且函数的
+/// 正常出口是 `Unreachable` (void 函数无末尾 `return;`), `compute_ipdoms` 只把 `Ret` 连
+/// 虚拟出口 ⇒ 正常半张反向图断开, ipdom 错把 early-return 臂当真实后支配者。
+///
+/// CFG:
+/// ```text
+/// head --Branch(t=early, f=fall)
+/// early --Jump("return")       (preds=1)
+/// return --Ret                 (preds=1, 共享返回块)
+/// fall  --Jump("tail")
+/// outer --Jump("tail")         (tail 的第二个前驱, 令 preds>1)
+/// tail  --Unreachable          (void 正常落通; 内有 store_arg/清零等后续语句)
+/// ```
+/// 正确汇聚点必须是 tail; 若判成 early, If 之后的 `store_arg` 会在 `c==0` 时被跳过。
+#[test]
+fn branch_join_finds_join_when_early_arm_jumps_to_shared_return() {
+    let span = Span::point("t.c", 1, 1);
+    let mut f = Function::new("f".into(), Type::Void, span);
+    for b in ["head", "early", "return", "fall", "outer", "tail"] {
+        f.add_block(b.to_string());
+    }
+    let c = Operand::Int(1);
+    f.blocks.get_mut("head").unwrap().term = Terminator::Branch {
+        cond: c.clone(),
+        t: "early".into(),
+        f: "fall".into(),
+    };
+    f.blocks.get_mut("early").unwrap().term = Terminator::Jump("return".into());
+    f.blocks.get_mut("return").unwrap().term = Terminator::Ret { val: None };
+    f.blocks.get_mut("fall").unwrap().term = Terminator::Jump("tail".into());
+    f.blocks.get_mut("outer").unwrap().term = Terminator::Jump("tail".into());
+    f.blocks.get_mut("tail").unwrap().term = Terminator::Unreachable;
+
+    assert_eq!(
+        branch_join("head", "early", "fall", &f).as_deref(),
+        Some("tail"),
+        "早退臂经 Jump 到共享 return 时, 公共续体仍是 tail, 不能落回 ipdom 判成 early"
     );
 }
 
@@ -1623,6 +1667,113 @@ fn infer_binop_type_keeps_complex_results() {
     );
 }
 
+#[test]
+fn oversized_cfg_bypasses_quadratic_dominator_analysis() {
+    let span = Span::point("t.c", 1, 1);
+    let mut large = Function::new("large".into(), Type::Int, span.clone());
+    for i in 0..MAX_STRUCTURED_REBUILD_BLOCKS {
+        large.add_block(format!("b{i}"));
+    }
+    assert!(
+        needs_flat_rebuild(&large),
+        "超限 CFG 必须在 dominator 分析前直接选择线性重建"
+    );
+
+    let small = Function::new("small".into(), Type::Int, span);
+    assert!(!needs_flat_rebuild(&small), "普通 CFG 仍须走结构化分析");
+}
+
+/// D321: `expressible=false` 的函数在 C/opt 通道可以退回 AST 原形，C++ native 通道
+/// 只有 `ssa::Function`，因此 `rebuild_block` 必须**自己**给出有界的出口 —— 每个基本块
+/// 恰好一枚 Label 的 CFG 直译，而不是按路径把同一批块展开 2^N 份（makeucnid.cc 的
+/// `read_table` 曾 12.8 KB / `read_derivedcore` 198 KB，g++ 分别 816 B / 685 B）。
+#[test]
+fn flat_fallback_emits_each_block_exactly_once() {
+    // 形状取自 `has_multi_exit_cycle` 站实测「两种发法都错、必须整函数退出 SSA」的夹具。
+    let src = "int a(int n){int i=0,s=0;do{s+=i;i++;if(i==3)break;}while(i<n);return s+i;}\n";
+    let func = try_build(src, "a").expect("应能建 IR");
+    assert!(has_multi_exit_cycle(&func), "夹具必须命中不可表达判据");
+    assert!(
+        func.eh_unwind_blocks.is_empty(),
+        "夹具不得带 EH 落地垫（垫区另走 rebuild_eh_blocks）"
+    );
+    let body = crate::ssa::rebuild_block(&func);
+    let labels: Vec<String> = body
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            BlockItem::Stmt(Stmt::Label { name, .. }) => Some(name.name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        labels.len(),
+        func.blocks.len(),
+        "平面化必须逐块发射一次，实得 {} 枚 Label / {} 个块",
+        labels.len(),
+        func.blocks.len()
+    );
+    let uniq: HashSet<&str> = labels.iter().map(|s| s.as_str()).collect();
+    assert_eq!(uniq.len(), labels.len(), "同一块不得被发射两次");
+    for b in func.blocks.keys() {
+        assert!(uniq.contains(b.as_str()), "块 {b} 没有 Label");
+    }
+
+    // 反例：可表达的函数仍走结构化重建，不得被平面化吞掉（退步会让整族 C 循环
+    // 失去原有 while/for 形态，而所有测试都不会因此变红）。
+    let plain = try_build(
+        "int a(int n){int s=0;for(int i=0;i<n;i++)s+=i;return s;}\n",
+        "a",
+    )
+    .expect("应能建 IR");
+    assert!(!has_multi_exit_cycle(&plain), "对照夹具不得被判不可表达");
+    let structured = crate::ssa::rebuild_block(&plain);
+    assert!(
+        !structured
+            .items
+            .iter()
+            .any(|i| matches!(i, BlockItem::Stmt(Stmt::Label { .. }))),
+        "可表达函数不得走平面化"
+    );
+}
+
+/// D321 第二层：`Unreachable` 是 SSA lower 对「函数体自然结束」的记录，结构化
+/// 重建靠 AST 自然落入；平面化的物理顺序却是 `block_order`，不显式终止就会落进
+/// **下一个物理块**。实测 makeucnid.cc 的 `for_end.3` 打印 `};` 后落回循环体，
+/// `i` 越过 0x110000 一路读到数组越界 SIGSEGV。每枚 Label 都必须以控制转移收尾。
+#[test]
+fn flat_fallback_terminates_every_label_block() {
+    let src = "int a(int n){int i=0,s=0;do{s+=i;i++;if(i==3)break;}while(i<n);return s+i;}\n";
+    let func = try_build(src, "a").expect("应能建 IR");
+    assert!(has_multi_exit_cycle(&func), "夹具必须命中不可表达判据");
+    let body = crate::ssa::rebuild_block(&func);
+    let mut labels = 0;
+    for item in &body.items {
+        let BlockItem::Stmt(Stmt::Label { name, stmt, .. }) = item else {
+            continue;
+        };
+        labels += 1;
+        let Stmt::Block { b, .. } = stmt.as_ref() else {
+            panic!("Label {} 的体应是 Block", name.name);
+        };
+        let terminates = matches!(
+            b.items.last(),
+            Some(BlockItem::Stmt(
+                Stmt::Goto { .. }
+                    | Stmt::Return { .. }
+                    | Stmt::If { .. }
+                    | Stmt::Switch { .. }
+            ))
+        );
+        assert!(
+            terminates,
+            "Label {} 的末条语句必须是控制转移，否则会物理落入下一段",
+            name.name
+        );
+    }
+    assert_eq!(labels, func.blocks.len(), "所有块都要被检查到");
+}
+
 /// `Operand::Int(i128)` 是**无类型**的：字面量的类型（含后缀带来的无符号性）只有前端知道。
 /// 这条记录侧的判据必须存在，因为「常量进 IR 时顺手记一下类型」是本仓唯一能让
 /// `0xffffffffUL` 与 `4294967295LL` 分开的地方 —— 两者的 i128 值完全相同，任何只看值的
@@ -1884,7 +2035,9 @@ fn bin_operand_ty_records_arithmetic_width_too() {
 fn call_arg_ty_records_builtin_argument_width() {
     use crate::ssa::ir::InstKind;
 
-    let src = "int clz_probe(void) {\n    return 64 - __builtin_clzll(3ULL);\n}\n";
+    // 内建调用会被 SSA 常量折叠掉（没有 Call 指令可查）⇒ 用一个真实的普通调用，
+    // 实参仍是「阶梯猜错类型的裸字面量」，记账条件与内建那条完全同形。
+    let src = "int sink(unsigned long long);\nint clz_probe(void) {\n    return sink(3ULL);\n}\n";
     let base = try_build(src, "clz_probe").expect("该形态应能进 SSA");
     let mut calls = 0usize;
     for b in &base.block_order {
@@ -1895,7 +2048,7 @@ fn call_arg_ty_records_builtin_argument_width() {
                     base.call_arg_ty(&d.name()),
                     Some(&[Type::ULongLong][..]),
                     "{} 的实参在 AST 里是 unsigned long long：宽度必须在 build 期就按指令\
-                     槽位记下，否则重建后前导零按 32 位口径算",
+                     槽位记下，否则重建按量级阶梯猜成 int",
                     d.name()
                 );
                 calls += 1;

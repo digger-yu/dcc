@@ -3347,11 +3347,17 @@ int use(void) { return (int)(t[0].clen + t[1].clen + t[2].clen); }\n";
     assert!(text.contains("04000000 00000000"), "`sizeof(\"TCP \") - 1` 应为 4:\n{text}");
 }
 
-/// `.rodata` 内 compound literal 的字段引用外部符号：重定位必须走 `.rela.rodata`。
-/// `drivers/iommu/amd/iommu.c` 编到 rc=134（abort），
+/// `.rodata` 内 compound literal 的字段引用外部符号：重定位必须落进正确的节。
+/// 缺陷现场：`drivers/iommu/amd/iommu.c` 编到 rc=134（abort），
 /// `panicked at elf/resolve.rs: index out of bounds: the len is 7 but the index is
 /// 18446744073709551615` —— `usize::MAX` 是「槽在 .rodata 内」的哨兵，却被当成了
 /// `extra_sections` 的下标。
+///
+/// 判据按宿主 gcc 15.3 的实测形状：复合字面量是**可写静态对象**，落在 `.data`，
+/// 因此 `&real` 那条 R_X86_64_64 在 `.rela.data`；外层 `const struct outer o`
+/// 若进 `.rodata`，它对复合字面量的引用才落 `.rela.rodata`。本条钉两向：
+/// 整段必须能编（不得 panic/越界），且 `real` 的重定位必须真发出来、落在
+/// compound literal 所在节的重定位表里。
 #[test]
 #[cfg(unix)]
 fn rodata_compound_literal_symbol_ref_emits_rela_rodata() {
@@ -3371,17 +3377,16 @@ const struct outer o = { .in = &(struct inner){ .p = &real } };\n";
         .expect("objdump");
     let text = String::from_utf8_lossy(&rel.stdout).to_string();
     let _ = fs::remove_file(&obj);
-    let rodata_part = text
-        .split("RELOCATION RECORDS FOR [.rodata]")
-        .nth(1)
-        .unwrap_or("");
-    let rodata_part = rodata_part
+    // 复合字面量（`struct inner { const int *p; }`）在 `.data`，`&real` 的重定位
+    // 必须出现在 `.rela.data`（objdump 按目标节名打印为 `[.data]`）。
+    let data_part = text.split("RELOCATION RECORDS FOR [.data]").nth(1).unwrap_or("");
+    let data_part = data_part
         .split("RELOCATION RECORDS FOR [")
         .next()
-        .unwrap_or(rodata_part);
+        .unwrap_or(data_part);
     assert!(
-        rodata_part.contains("real"),
-        "`&real` 必须落在 `.rela.rodata`（不是 `.rela.data` 或越界）:\n{text}"
+        data_part.contains("real"),
+        "`&real` 必须作为重定位落在 compound literal 所在的 `.rela.data`（不是越界）:\n{text}"
     );
 }
 

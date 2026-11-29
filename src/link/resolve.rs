@@ -179,6 +179,12 @@ pub fn resolve_with_config(
 ) -> (Vec<ResolvedSymbol>, Vec<ResolveError>) {
     let mut candidates: HashMap<String, Candidate> = HashMap::new();
     let mut errors = Vec::new();
+    // 「这条未引用先留成 0，运行时由别人供」只在**真有人来供**时成立：产物带
+    // PT_INTERP（动态加载器按 DT_NEEDED 填 GOT/PLT）或 `-r`（未定义本来就该留给
+    // 下一次链接）。静态 ET_EXEC 里把 `printf` 解成地址 0 就是发一颗必炸的雷 ——
+    // 链「成功」、进不了 main（实测 -fbuiltin-linker + printf ⇒ rc=139）。
+    let loader_can_supply = cfg.dynamic_linker.is_some()
+        || matches!(cfg.output_kind, super::OutputKind::Relocatable);
 
     // Pass 0: 检查 --no-undefined-version (使用 cfg.version_table)
     if cfg.no_undefined_version {
@@ -301,6 +307,7 @@ pub fn resolve_with_config(
             let implicit_undef_ok = matches!(cfg.output_kind, OutputKind::PIE | OutputKind::Shared);
             if extra_undef_allowed.iter().any(|n| *n == name)
                 || (implicit_undef_ok && is_implicit_undef(name))
+                || (loader_can_supply && is_loader_supplied_undef(name))
             {
                 let r = ResolvedSymbol {
                     name: name.clone(),
@@ -419,12 +426,23 @@ pub fn resolve_with_config(
     (resolved, errors)
 }
 
+/// 链接器自己造得出、或按 ELF 惯例本就该留绝对值的符号 —— 与产物是否交给动态
+/// 加载器无关，所以无条件放行。
 fn is_implicit_undef(name: &str) -> bool {
     matches!(
         name,
         "_start" | "__bss_start" | "_edata" | "_end" | "etext" |
         "__data_start" | "__dso_handle" |
-        "_DYNAMIC" | "_GLOBAL_OFFSET_TABLE_" | "_PROCEDURE_LINKAGE_TABLE_" |
+        "_DYNAMIC" | "_GLOBAL_OFFSET_TABLE_" | "_PROCEDURE_LINKAGE_TABLE_"
+    )
+}
+
+/// **只由 libc/libgcc 在运行时供给** 的那一族符号。这里历史上无条件放行，于是
+/// 静态 ET_EXEC 里 `printf` 被解成地址 0：链「成功」、进不了 main，把「没有动态
+/// 加载器」伪装成「链上了」。放行前提写在调用点的 `loader_can_supply`。
+fn is_loader_supplied_undef(name: &str) -> bool {
+    matches!(
+        name,
         // glibc / libgcc 弱入口
         "memcpy" | "memmove" | "memset" | "memcmp" |
         "printf" | "__printf_chk" | "puts" | "exit" | "abort" | "malloc" | "free" |

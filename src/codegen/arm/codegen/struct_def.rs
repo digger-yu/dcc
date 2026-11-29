@@ -20,6 +20,9 @@ pub struct ArmCodegen {
     /// 迁移期: 写入侧继续用此 HashMap; 读取侧请走 `Self::snapshot_layout()`。
     pub(crate) labels: HashMap<String, u64>,
     pub(crate) locals: HashMap<String, i32>,
+    /// 前 4 个标量形参的 (栈槽偏移, GP 寄存器号): 序言把入口 r0-r3 溢出到
+    /// 各自栈槽, 之后按 Ident 名从 [fp+#off] 读取。plan_locals 填充。
+    pub(crate) param_gp_spills: Vec<(i32, u8)>,
     pub(crate) global_rodata: HashMap<String, u64>,
     pub(crate) string_pool: HashMap<Vec<u8>, u64>,
     pub(crate) sym_index: HashMap<String, u32>,
@@ -53,6 +56,8 @@ pub struct ArmCodegen {
     pub(crate) is_current_func_variadic: bool,
     /// va_save 区在 stack_bytes 中的起始偏移 (plan_locals 阶段预留)
     pub(crate) va_save_base_off: i32,
+    /// 变参连续缓冲区在帧内的 fp 相对偏移 (负数): [buf]=r0..r3 然后 caller 栈参。
+    pub(crate) vararg_buf_off: i32,
     /// 下一个 GP va_arg 槽位索引 (0..3, 对应 r0..r3)
     pub(crate) va_gp_offs: i32,
     /// 下一个 float va_arg 槽位索引 (0..3, 对应 s0..s3 或 d0..d3)

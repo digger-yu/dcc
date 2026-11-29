@@ -475,7 +475,14 @@ impl Codegen {
         // force_mem 区起点 (sub 后 rsp) 必须对齐到 force_mem 参数的最大对齐值.
         // 否则 align=32 的 agg 会在 16 对齐的地址上错位.
         let frame_align = max_force_align.max(16); // 至少 16 (SysV ABI call 对齐)
-        let raw_bytes = stage_base + stage_slots * 8;
+        // 当 frame_align > 16 (例如 vector_size(32) 的 32 字节对齐参数),
+        // 静态 sub frame_bytes 只能保证 rsp 16 对齐. 必须动态对齐 rsp 到
+        // frame_align, 否则 force_mem 槽位的 32 对齐保证被破坏.
+        let dynamic_align = frame_align > 16;
+        // 对齐前的 rsp 必须有地方存, 而 `and rsp, mask` 把它算不回来: r10 是
+        // caller-saved (被调方和实参暂存都可以踩), 所以它只能在这一格落栈, 不能跨 `call` 留在寄存器里。
+        let align_save_slot = stage_base + stage_slots * 8;
+        let raw_bytes = align_save_slot + 8 * usize::from(dynamic_align);
         // SysV ABI 要求 call 指令处 rsp 16 对齐. 在 emit_sub_rsp 之前,
         // caller 栈已处于 16 对齐 (函数 prologue sub frame_size 后 rsp 为
         // 16 对齐), **但中途未配平的 push 会把它偏离 8** —— 旧代码的
@@ -839,7 +846,23 @@ impl Codegen {
                     }
                 }
             } else if aggregate {
-                // 大块 force_mem 聚合: 一次性串拷贝, 不逐 chunk 展开
+                // D340 —— 复数实参「内型与形参不同」只有一个判据、一次物化: 先把实参按
+                // **形参**类型物化成一格对象表示, 下面三条交付路径 (LD 的 fldt/fstpt、
+                // f/d 的 SSE eightbyte、整数内型的 GP 块拷贝) 都只从这格里读。
+                // 站上之前这件事只写在 `is_complex_sse` 一支里面 (就地自问一次
+                // `complex_src_needs_convert`), 于是形参是 `_Complex int` 而实参是浮点对
+                // 时走下面的按位块拷贝 (实测 1.5f 的位模式被打印成 1069547520), 形参是
+                // `_Complex long double` 而实参是整数对时走 LD 物化器 (交 0/0)。
+                // 下面那条整块 rep movsb 快路径也必须绕开: 它按**源**的对象表示搬运,
+                // 正是这一族要禁止的东西。
+                let cx_convert_slot: Option<i64> = match &effective_ty {
+                    Type::Complex(_) if Self::complex_src_needs_convert(&effective_ty, arg.ty()) =>
+                    {
+                        Some(self.materialize_value_slot(&effective_ty, arg))
+                    },
+                    _ => None,
+                };
+                // ── 大块 force_mem 聚合: 一次性串拷贝, 不逐 chunk 展开 ───────────
                 // 当实参整体落在一段连续的 overflow 栈槽 (ArgLoc::Stack(base+i*8),
                 // 不混寄存器) 且对象大于阈值时, 源地址取到 rsi, lea rdi,[rsp+base],
                 // 用 cld; rep movsb 整块搬运。否则逐 chunk 路径会为 72MB 结构体
@@ -854,7 +877,10 @@ impl Codegen {
                             .all(|(i, l)| matches!(l, ArgLoc::Stack(off) if *off == b + i * 8))
                     });
                 let copy_size = effective_ty.size();
-                if let (Some(base), true) = (copy_base, copy_size > 16) {
+                if let (Some(base), true) = (
+                    copy_base,
+                    copy_size > 16 && cx_convert_slot.is_none(),
+                ) {
                     // 源地址 → rsi (与 gen_sret_return 同样的取址优先级).
                     let mut got_src = if let Expr::Ident { name, .. } = arg {
                         if self.is_global_not_local(&name.name) {
@@ -870,7 +896,7 @@ impl Codegen {
                         got_src = self.gen_lvalue_addr(arg, 6);
                     }
                     if !got_src
-                        && (matches!(arg, Expr::CompoundLit { .. })
+                        && (Self::agg_retval_src_is_init_form(arg)
                             || Self::rvalue_is_buffer_addr(arg))
                     {
                         self.gen_expr(arg, Self::EVAL_BASE);
@@ -920,7 +946,12 @@ impl Codegen {
                     if let (Some(ArgLoc::Stack(real_off)), Some(ArgLoc::Stack(imag_off))) =
                         (arg_locs.first(), arg_locs.get(1))
                     {
-                        let src = self.gen_complex_ld_materialize(arg);
+                        // 内型不同 ⇒ 分量已在 `cx_convert_slot` 里按 LD 写好,
+                        // 只有同内型 (或实参本来就是 LD 标量) 才需要 LD 物化器。
+                        let src = match cx_convert_slot {
+                            Some(so) => so,
+                            None => self.gen_complex_ld_materialize(arg),
+                        };
                         self.emit_x87_fld_at(13, src as i32, &Type::LongDouble);
                         self.emit_x87_fstp_at(4, *real_off as i32, &Type::LongDouble);
                         self.emit_x87_fld_at(13, src as i32 + 16, &Type::LongDouble);
@@ -949,17 +980,11 @@ impl Codegen {
                     // **逐分量**的。下面按 inner_sz 直读变量槽会把两个 4 字节
                     // float 的位模式当成一个 8 字节 double
                     // (`my_creal(zf)` 得 8.0000019 而 gcc 得 1.25), 标量实参则
-                    // 读穿到隔壁槽 (`take(11)` 两分量皆 0)。转换整体委托
-                    // `materialize_value_slot` (复数分量转换的单一真源, 与 `=`
-                    // 运算共用), 本路径只负责把已按形参类型物化好的对象
-                    // 逐 eightbyte 装到寄存器/栈 —— 不在此重写任何宽度判据。
-                    let needs_component_convert =
-                        Self::complex_src_needs_convert(&effective_ty, arg.ty());
-                    let converted_slot: Option<i64> = if needs_component_convert {
-                        Some(self.materialize_value_slot(&effective_ty, arg))
-                    } else {
-                        None
-                    };
+                    // 读穿到隔壁槽 (`take(11)` 两分量皆 0)。转换整体委托上面那一次
+                    // `cx_convert_slot` (复数分量转换的单一真源, 与 `=` 运算共用),
+                    // 本路径只负责把已按形参类型物化好的对象逐 eightbyte 装到
+                    // 寄存器/栈 —— 不在此重写任何宽度判据。
+                    let converted_slot: Option<i64> = cx_convert_slot;
                     // (Call 实参不再特判: Call 返回已统一物化到 result_off,
                     // 与下方"复杂表达式"路径同构 — gen_expr 后从 result_off
                     // 逐分量加载。旧实现直接从 xmm0/xmm1 取分量, 整数
@@ -1009,6 +1034,16 @@ impl Codegen {
                             },
                         }
                     }
+                } else if cx_convert_slot.is_some() {
+                    // 其余复数形参 = 整数内型 `_Complex` (上面两支覆盖 f/d 与 LD):
+                    // 分量已在 `cx_convert_slot` 里按形参内型写好, 按 8 字节块从这格
+                    // 内存送 staging/栈。旧写法没有这一支, 于是浮点实参的位模式被
+                    // 整数内型形参直接读走。
+                    if let Some(so) = cx_convert_slot {
+                        self.emit_lea_r13(1, so); // rcx = 转换后的对象
+                        self.stage_agg_chunks_from_mem(arg_locs, &mut staged, &mut stage);
+                    }
+                    continue;
                 } else if !matches!(effective_ty, Type::Int128 | Type::UInt128)
                     && !matches!(
                         arg.ty(),
@@ -1115,7 +1150,9 @@ impl Codegen {
                             },
                         }
                     }
-                } else if Self::is_int_complex_rvalue(arg) {
+                } else if Self::agg_retval_src_is_init_form(arg)
+                    || Self::is_int_complex_rvalue(arg)
+                {
                     // 整数内型 `_Complex`（_Complex short/int/long）的 rvalue：
                     // 值物化在帧底复数带，`gen_expr` 交付的是**带地址**
                     // （aggregate.rs 的整数内型 Complex 分支末尾 `lea rax, result_off`）。
@@ -1127,8 +1164,7 @@ impl Codegen {
                     self.gen_expr(arg, Self::EVAL_BASE);
                     self.mov(1, 0); // rcx = rax (复数带地址)
                     self.stage_agg_chunks_from_mem(arg_locs, &mut staged, &mut stage);
-                } else if matches!(arg, Expr::CompoundLit { .. })
-                    || Self::rvalue_is_buffer_addr(arg)
+                } else if Self::rvalue_is_buffer_addr(arg)
                 {
                     // 内存交付的聚合源: gen_expr 后 rax 里是**缓冲地址** (复合字面量 /
                     // 返 memory 类的 `f()` / 缓冲区交付的 `va_arg` / 链式赋值与
@@ -1283,7 +1319,12 @@ impl Codegen {
             } else if matches!(effective_ty, Type::Float | Type::Double) {
                 self.gen_expr(arg, Self::EVAL_BASE);
                 // 隐式整数→浮点转换: 实参是整数但形参是浮点类型
-                let arg_ty = arg.ty();
+                // D336: 实参是复数而形参是标量浮点 ⇒ 先取实部（唯一出处），
+                // 此后 arg_ty 就是那个内型，下面两条精度转换臂才认得它。
+                // 站上之前这一形把复数物化序列留在 xmm0 上的**虚部**直接交给了
+                // 形参（实测 `consume_dbl(vc)` 得 2.5，gcc 给实部 3.7）。
+                let arg_ty =
+                    self.complex_to_scalar_take_real(Self::EVAL_BASE, &arg.ty(), &effective_ty);
                 if Self::is_integer_type(&arg_ty) {
                     self.emit_scalar_to_xmm0_if_needed(arg, &effective_ty);
                 }
@@ -1417,17 +1458,23 @@ impl Codegen {
                 // (bar(d + 4.0): 求值结果在 xmm0, 分类按形参 Integer 走
                 //  GP — 须 cvttsd2si 转回 GP, 否则传入 rax 中的陈旧残留
                 //  值, callconv.c bug: bar(d) 得 12 而非 17)
-                let sc_arg_ty = arg.ty();
+                // D336：实参是复数而形参是标量 ⇒ 先取**实部**（唯一出处
+                // `complex_to_scalar_take_real`），此后源类型就是那个内型；`bool`
+                // 形参由下面那条真值交付另行处理（它按两个分量判）。
+                let sc_arg_ty = self
+                    .complex_to_scalar_take_real(Self::EVAL_BASE, &arg.ty(), &effective_ty);
                 if matches!(sc_arg_ty, Type::Float | Type::Double | Type::LongDouble)
                     && Self::is_integer_type(&effective_ty)
                 {
                     self.emit_implicit_float_to_int(0, &sc_arg_ty, &effective_ty);
                 }
-                // 形参是 `_Bool`：参数初始化是赋值语义（C11 6.5.2.2p4 + 6.3.1.2p1），
-                // 实参必须先归一化为 0/1 再传。旧路径只按 8 位传原值，被调方拿到
-                // `gid(0x200)` 的 512 当 bool 用（`b + 1` 得 513 而非 2）。
+                // D332 [conv.bool]: 形参是 bool 时交付的必须是 0/1, 不是「低字节里
+                // 的任意值」。判据与声明/返回/赋值共用 `convert_implicit_value_in_reg`
+                // (内部再问 `emit_truth_flags_in` 那一份)。上游的 `emit_normalize_bool`
+                // 只按当前 GP 寄存器归一，接不住浮点/复数实参（值不在 GP 里）；
+                // 这里传的 `sc_arg_ty` 已是 `complex_to_scalar_take_real` 之后的内型。
                 if matches!(&effective_ty, Type::Bool) {
-                    self.emit_normalize_bool(0);
+                    self.convert_implicit_value_in_reg(0, &effective_ty, &sc_arg_ty);
                 }
                 // 零大小类型 (如空结构体) 无 ABI 槽位, 只求值不传参
                 if arg_locs.is_empty() {

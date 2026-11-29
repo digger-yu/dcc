@@ -335,8 +335,9 @@ impl Riscv64Codegen {
     }
 
     pub(crate) fn emit_mul(&mut self, rd: u8, rs1: u8, rs2: u8) {
-        let insn =
-            (rs2 as u32) << 20 | (rs1 as u32) << 15 | 0b0000001 << 12 | (rd as u32) << 7 | 0x33;
+        // MUL (RV64M): funct7=0000001 (bit 25 = 0x02000000), funct3=000, opcode=0110011。
+        // 旧代码误把 funct3 设为 0b0000001(=001, 那是 SLL), 导致 `a*b` 编成移位。
+        let insn = (rs2 as u32) << 20 | (rs1 as u32) << 15 | (rd as u32) << 7 | 0x0200_0000 | 0x33;
         self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
     }
 

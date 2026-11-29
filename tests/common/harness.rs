@@ -706,6 +706,40 @@ pub(crate) fn tool_exists(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 本机 gcc 若没装 sanitizer runtime（`-print-file-name=libasan_preinit.o`
+/// 只回名字、不回路径），返回发行版 gcc 库目录的 `-B` 参数；否则返回空。
+/// 供测试里**直接调用 gcc 链接**的那几处使用（dcc 自己链接时 driver 已兜底）。
+pub(crate) fn sanitizer_gcc_extra_args() -> Vec<String> {
+    let out = match Command::new("gcc")
+        .args(["-print-file-name=libasan_preinit.o"])
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return Vec::new(),
+    };
+    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if std::path::Path::new(&p).is_absolute() && std::path::Path::new(&p).exists() {
+        return Vec::new();
+    }
+    let base = std::path::Path::new("/usr/lib/gcc/x86_64-linux-gnu");
+    let mut vers: Vec<String> = match std::fs::read_dir(base) {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|v| {
+                let d = base.join(v);
+                d.join("libasan_preinit.o").exists() || d.join("libubsan_preinit.o").exists()
+            })
+            .collect(),
+        Err(_) => return Vec::new(),
+    };
+    vers.sort();
+    match vers.last() {
+        Some(v) => vec![format!("-B{}/", base.join(v).display())],
+        None => Vec::new(),
+    }
+}
+
 pub(crate) fn qemu_runtime_target(
     name: &str,
     target: &str,
@@ -717,6 +751,26 @@ pub(crate) fn qemu_runtime_target(
         eprintln!("skip {target} runtime: {qemu} not found");
         return None;
     }
+    // 非宿主目标要能链接出可执行文件, 必须有该目标的 gcc (dcc::driver::cross_linker_prefix)。
+    // 缺它时链接期会报 `Relocations in generic ELF (EM: ...)` —— 那是**环境不具备**,
+    // 不是后端 ABI 错, 所以这里诚实跳过而不是让它红。
+    let arch = dcc::cli::TargetTriple::parse(target)
+        .ok()
+        .map(|t| t.arch)
+        .unwrap_or(dcc::cli::TargetTriple::host().arch);
+    if arch != dcc::cli::TargetTriple::host().arch {
+        if let Some(prefix) = dcc::driver::cross_linker_prefix(arch) {
+            let cross_gcc = format!("{prefix}gcc");
+            if !tool_exists(&cross_gcc) {
+                eprintln!("skip {target} runtime: {cross_gcc} not found (交叉工具链未安装)");
+                return None;
+            }
+        }
+    }
+    run_qemu(name, target, qemu, expected, source)
+}
+
+fn run_qemu(name: &str, target: &str, qemu: &str, expected: i32, source: &str) -> Option<()> {
     let dir = std::env::temp_dir();
     let source_path = dir.join(format!("dcc-{name}-{}.c", temp_tag()));
     let exe_path = dir.join(format!("dcc-{name}-{}", temp_tag()));
@@ -733,10 +787,15 @@ pub(crate) fn qemu_runtime_target(
         "target {target}: compile failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let run = Command::new(qemu)
-        .arg(&exe_path)
-        .output()
-        .expect("run qemu");
+    let mut q = Command::new(qemu);
+    // qemu 需要目标 sysroot 才能找到 `ld-linux-<arch>.so.1`; 不传 `-L` 会得到
+    // `Could not open '/lib/ld-linux-aarch64.so.1'` + 退出码 255, 那样测的是
+    // "qemu 能否启动" 而不是后端的 ABI。
+    let sysroot = format!("/usr/{target}");
+    if std::path::Path::new(&sysroot).exists() {
+        q.arg("-L").arg(&sysroot);
+    }
+    let run = q.arg(&exe_path).output().expect("run qemu");
     let _ = fs::remove_file(&exe_path);
     assert_eq!(
         run.status.code().unwrap_or(-1),
@@ -819,21 +878,97 @@ pub(crate) fn run_cpp_object_test(
 /// 链接失败返回 -2, 主机没有 g++ 返回 -100 (便于和夹具自身的断言退出码区分).
 #[allow(dead_code)]
 pub(crate) fn host_link_cpp_object_and_run(name: &str, object: &std::path::Path) -> i32 {
-    if Command::new("g++").arg("--version").output().is_err() {
-        return -100;
-    }
-    let dir = std::env::temp_dir();
-    let exe = dir.join(format!("dcc-m51-link-{name}-{}.bin", temp_tag()));
-    let link = Command::new("g++")
-        .arg("-o")
-        .arg(&exe)
+    host_link_cpp_object_and_run_capture(name, object).0
+}
+
+/// `nm -S --defined-only` 的 (类型, 名字, 尺寸) 三元组.
+///
+/// 供夹具断言「该重载**有定义**」而不是只看到一条调用: 只按字符串 grep 会把
+/// `U` 与 `W` 混在一起, 尺寸也读不出来.
+#[allow(dead_code)]
+pub(crate) fn defined_symbols(object: &std::path::Path) -> Vec<(String, String, u64)> {
+    let out = Command::new("nm")
+        .args(["-S", "--defined-only"])
         .arg(object)
         .output()
-        .expect("run g++");
+        .expect("run nm");
+    assert!(
+        out.status.success(),
+        "nm 失败: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let _addr = fields.next()?;
+            let size = u64::from_str_radix(fields.next()?, 16).ok()?;
+            let ty = fields.next()?.to_string();
+            let name = fields.next()?.to_string();
+            Some((ty, name, size))
+        })
+        .collect()
+}
+
+/// 与 [`host_link_cpp_object_and_run`] 同一座链接通道, 但把运行期 stdout 一并交回:
+/// 夹具的判据是输出文本时走这一座.
+#[allow(dead_code)]
+pub(crate) fn host_link_cpp_object_and_run_capture(
+    name: &str,
+    object: &std::path::Path,
+) -> (i32, String) {
+    link_and_run_cpp_object(name, object, false)
+}
+
+/// 同上, 并额外链上 dcc 的 C++ 运行时 (`src/cpp/stdlib/runtime/dccpp_runtime.c`).
+///
+/// `dcc -c` 不打包运行时; 用到 `std::string` 这类替身头的夹具会引用
+/// `dccpp_string_*`, 只经宿主 g++ 链接会留 undefined reference.
+/// 运行时必须用 **C 编译器** 预编: 把 `.c` 直接丢给 g++ 会按 C++ mangling
+/// `dccpp_*`, 反而自造 undefined reference (与
+/// `tests/cpp_abi_gcc_cross_check.rs` / `scripts/cpp_abi_gcc_cross_check.sh` 同一理由).
+#[allow(dead_code)]
+pub(crate) fn host_link_cpp_object_and_run_capture_with_runtime(
+    name: &str,
+    object: &std::path::Path,
+) -> (i32, String) {
+    link_and_run_cpp_object(name, object, true)
+}
+
+fn link_and_run_cpp_object(
+    name: &str,
+    object: &std::path::Path,
+    with_runtime: bool,
+) -> (i32, String) {
+    if Command::new("g++").arg("--version").output().is_err() {
+        return (-100, String::new());
+    }
+    let dir = std::env::temp_dir().join(format!("dcc-cpp-link-{name}-{}", temp_tag()));
+    let _ = fs::create_dir_all(&dir);
+    let exe = dir.join("a.out");
+    let mut link = Command::new("g++");
+    link.arg("-no-pie").arg("-o").arg(&exe).arg(object);
+    if with_runtime {
+        let rt = dir.join("dccpp_runtime.o");
+        let rt_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/cpp/stdlib/runtime/dccpp_runtime.c");
+        let cc = std::env::var("CC_BIN").unwrap_or_else(|_| "gcc".to_string());
+        let built = Command::new(&cc)
+            .args(["-std=gnu11", "-O0", "-c", "-o"])
+            .arg(&rt)
+            .arg(&rt_src)
+            .output()
+            .expect("run cc on dccpp_runtime.c");
+        if !built.status.success() {
+            let _ = fs::remove_dir_all(&dir);
+            return (-101, String::from_utf8_lossy(&built.stderr).to_string());
+        }
+        link.arg(&rt).arg("-lstdc++");
+    }
+    let link = link.output().expect("run g++");
     if !link.status.success() {
-        let _ = fs::remove_file(&exe);
-        eprintln!("g++ link failed: {}", String::from_utf8_lossy(&link.stderr));
-        return -2;
+        let _ = fs::remove_dir_all(&dir);
+        return (-2, String::from_utf8_lossy(&link.stderr).to_string());
     }
     #[cfg(unix)]
     {
@@ -847,8 +982,11 @@ pub(crate) fn host_link_cpp_object_and_run(name: &str, object: &std::path::Path)
         .env_remove("LD_LIBRARY_PATH")
         .output()
         .expect("run exe");
-    let _ = fs::remove_file(&exe);
-    run.status.code().unwrap_or(-3)
+    let _ = fs::remove_dir_all(&dir);
+    (
+        run.status.code().unwrap_or(-3),
+        String::from_utf8_lossy(&run.stdout).to_string(),
+    )
 }
 
 /// 配套真值: 用主机 g++ **原生**编译并运行同一 C++ 夹具, 返回退出码.
@@ -1281,14 +1419,17 @@ pub(crate) fn host_link_objects_and_run(
     run.status.code().unwrap_or(-1)
 }
 
-// C++ 三态路径 (`--cxx-native=off|on|auto`) 集成测试.
+// =====================================================================
+// C++ 三态路径 (`--cxx-native=off|on|auto`) 集成测试助手.
+// =====================================================================
 //
-// 这些测试只覆盖 plain class / free function (端到端) 与
-// throw/catch, 锁住 driver 调度的对外契约:
+// 这些测试覆盖 plain class / free function (端到端) 与
+// throw/catch, 锁住 driver 调度的对外契约.
+// Step 2 (债务 D1) 之后 native 是**唯一**的 C++ 产物路径, 契约变为:
 //
-//   - `--cxx-native=off`   : 必须走 legacy 路径 (host cc)
+//   - `--cxx-native=off`   : 请求的 legacy 后端已删除 → 硬报 E0505, 不得产出 `.o`
 //   - `--cxx-native=on`    : 必须走 native 路径 (dcc 内置 codegen)
-//   - `--cxx-native=auto`  : 上述两类特性在 Auto 下应全走 native
+//   - `--cxx-native=auto`  : 同样只有 native; native 接不住 → E0500 (不再回落)
 //   - verbose 输出应报告每次调度的最终路径与 reason, 便于审计
 //
 // 这些测试假定机器有 host `cc` (gcc / clang). CI 无 host cc 时整段
@@ -1309,10 +1450,6 @@ pub(crate) fn run_cpp_with_mode(
     source: &str,
     mode: &str,
 ) -> Option<(std::process::Output, std::path::PathBuf)> {
-    if !host_cc_available() {
-        eprintln!("skip {}: no host cc", name);
-        return None;
-    }
     let dir = std::env::temp_dir();
     let source_path = dir.join(format!("dcc-cppmode-{name}-{}.cpp", temp_tag()));
     let object_path = dir.join(format!("dcc-cppmode-{name}-{}.o", temp_tag()));
@@ -1340,8 +1477,11 @@ pub(crate) fn path_decision_in(stderr: &[u8]) -> &'static str {
     let s = String::from_utf8_lossy(stderr);
     for line in s.lines() {
         if line.contains("c++ backend decision") {
-            if line.contains("path=legacy") {
-                return "legacy";
+            // Step 2 (D1): `path=legacy-removed` 里含 "legacy" 子串, 必须先于
+            // `path=native` 之外单独判一次, 否则会把"请求了已删除的后端"
+            // 误读成一条真实存在的 legacy 路径。
+            if line.contains("path=legacy-removed") {
+                return "legacy-removed";
             }
             if line.contains("path=native") {
                 return "native";
@@ -1891,10 +2031,12 @@ pub(crate) fn gdb_batch(exe: &std::path::Path, cmds: &[&str]) -> String {
         cmd.arg("-ex").arg(c);
     }
     // readelf/gdb 在本机 zh_CN.UTF-8 下会翻译固定文案，判据靠英文字面串，必须锁 C locale。
-    cmd.env("LC_ALL", "C").arg(exe);
-    // 宿主环境可能注入库路径（IDE/agent 自带的 libstdc++ 比系统新），
-    // 那会让系统 gdb 起不来（GLIBCXX_3.4.30 not found）。gdb 要用系统库。
-    cmd.env_remove("LD_LIBRARY_PATH");
+    // 宿主环境（IDE/agent）可能注入自带的 libstdc++ 路径；版本不匹配会让系统 gdb
+    // 起不来（GLIBCXX_3.4.30 not found），因此清掉它，并移除可能干扰子进程的 LD_PRELOAD。
+    cmd.env("LC_ALL", "C")
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("LD_PRELOAD")
+        .arg(exe);
     let out = cmd.output().expect("运行 gdb");
     format!(
         "{}{}",

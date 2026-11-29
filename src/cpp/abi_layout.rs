@@ -15,18 +15,37 @@
 
 use std::collections::HashMap;
 
+use crate::bitfield_layout::{BitFieldCursor, BitFieldSpec};
 use crate::cpp::hir::{CtorVariant, DtorVariant};
-use crate::cpp::sema::{ClassId, CxxType};
+use crate::cpp::sema::{ClassId, CxxType, IntKind};
 
 // Layout 描述符
 
 /// 字段布局
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FieldLayout {
     pub name: String,
     pub offset: u64,
     pub size: u64,
     pub align: u64,
+    /// 位域宽度 (位); `None` = 普通对象成员。
+    ///
+    /// 与 [`Self::bit_offset`] 一起由 `crate::bitfield_layout::BitFieldCursor` 的
+    /// **同一次**放置产生: 布局层与发射出去的 C 字段表若各算各的, `offsetof` 折出来
+    /// 的常量与成员读实际落的位就会漂移, 而每一步都说 OK (D193)。
+    pub bit_width: Option<u32>,
+    /// 位域在 `offset` 所指字节内的位偏移 (普通成员为 0)。
+    pub bit_offset: u32,
+}
+
+/// 数据成员的位域元信息 ([class.bit])。
+#[derive(Debug, Clone, Copy)]
+pub struct BitFieldMeta {
+    /// 位宽 (`0` = 零宽度位域, 只刷新存储单元)。
+    pub width: u32,
+    /// 是否**具名**。匿名位域是 padding, 按 GCC `update_alignment_for_field`
+    /// 不参与记录对齐的提升。
+    pub named: bool,
 }
 
 /// 非虚基类布局
@@ -166,6 +185,9 @@ pub struct FlatField {
     pub align: u64,
     /// 该字段**声明所在**的类（用于回查字段类型）
     pub owner: ClassId,
+    /// 位域宽度/位偏移, 来自声明该字段的类的 [`FieldLayout`] 同名字段。
+    pub bit_width: Option<u32>,
+    pub bit_offset: u32,
 }
 
 /// 析构顺序中的一步
@@ -244,6 +266,32 @@ pub fn thunk_symbol_for(
         // `VTableComponent::VCallOffset`), 与静态字节偏移不同轴, 单独编码。
         Some(idx) => Some(format!("dcc_vthunk_{}_{}_{}", idx, non_virtual, final_symbol)),
         None => non_virtual_thunk_symbol(final_symbol, non_virtual),
+    }
+}
+
+/// D578 [class.virtual]/10 + Itanium ABI §3.3.7: 纯虚函数那条槽里放的是**共享陷阱**
+/// `__cxa_pure_virtual`, 不是它的实现符号。
+///
+/// 实测 (g++ 15 -std=c++17, `/tmp/d578b/a.o` 的 `.rodata._ZTV1A` 重定位表):
+/// 槽 0 = `__cxa_pure_virtual`、槽 1 = `_ZN1A1kEv`; 而 `A::f` 的符号表读数里
+/// **根本没有** `_ZN1A1fEv` —— 修前 dcc 把实现符号原样填进槽里, 那条引用因此悬空
+/// (`undefined reference to 'A_f_K'`), 是坏 `.o` 而不是「只是少一个符号」。
+/// 类外给了定义也一样 (`/tmp/d578b/b.o`: `T _ZN1B1fEv` 存在, 槽里仍是陷阱),
+/// 所以「有没有实体」与「槽里放什么」是两条独立的轴 —— 后者只由**声明处写没写
+/// `= 0`** 决定 ([class.virtual]/10 的纯虚定义式)。
+pub const PURE_VIRTUAL_SLOT_SYMBOL: &str = "__cxa_pure_virtual";
+
+/// 虚槽里实际存放的入口符号: 纯虚 ⇒ 共享陷阱, 否则实现符号。
+///
+/// 只此一处做替换, secondary vtable 与 vbase 子对象那几张表都经由同一对
+/// [`VTableComponent::Function`] 构造点, 不需要各自的第二份判据。纯虚槽同时把
+/// this 调整量取零 —— g++ 在 secondary vtable 里也是直接放 `__cxa_pure_virtual`
+/// 而不插 thunk (实测 `/tmp/d578b/d.o` 的 `_ZTV1D` 第二段槽 0 = 陷阱本体)。
+fn slot_entry_symbol(is_pure: bool, symbol: &str) -> String {
+    if is_pure {
+        PURE_VIRTUAL_SLOT_SYMBOL.to_string()
+    } else {
+        symbol.to_string()
     }
 }
 
@@ -662,6 +710,9 @@ impl ClassAbi {
                 size: f.size,
                 align: f.align,
                 owner: self.class_id,
+                // 位内偏移相对于**本字节**; 基类子对象的字节平移不改变它。
+                bit_width: f.bit_width,
+                bit_offset: f.bit_offset,
             });
         }
         if embedded {
@@ -745,6 +796,11 @@ pub struct VSlot {
     pub owner: ClassId,
     /// 声明这条虚槽的类
     pub declaring: ClassId,
+    /// D578 [class.virtual]/10: **最终覆写者**是不是纯虚。
+    ///
+    /// 跟着 `symbol`/`owner` 一起走, 不另立一张「哪些槽是纯的」表 —— 一个槽
+    /// 该不该放陷阱, 取决于它的最终覆写者, 而不是它被谁继承到这张表里。
+    pub is_pure: bool,
 }
 
 // Itanium ABI 计算器
@@ -759,8 +815,10 @@ pub struct VSlot {
 /// - 字段按声明顺序排列在基类之后
 /// - 每个成员按其自然对齐，必要时填充 padding
 /// - 整体大小按最大对齐值对齐
+/// - 位域 ([class.bit] / Itanium §3.1.4): 连续同容器的位域并进**一个**存储单元,
+///   位置算法与 C 前端共用 `crate::bitfield_layout::BitFieldCursor` (D193)
 ///
-/// 当前阶段不支持: 虚函数、虚继承、vtable、bitfield、virtual dispatch。
+/// 当前阶段不支持: 虚函数、虚继承、vtable、virtual dispatch。
 #[derive(Debug, Default)]
 pub struct ItaniumAbiCalculator {
     /// 已注册的类定义
@@ -778,6 +836,12 @@ pub struct ItaniumAbiCalculator {
     /// 好的内部标识 (虚基子对象句柄字段 `__vb_Base`), 那些不能变成限定名。
     /// 未注册时回退到 `class_names`, 保证旧调用路径行为不变。
     class_mangle_names: HashMap<ClassId, String>,
+    /// D492: 枚举 `ClassId` -> **底层整数类型** ([dcl.enum]/5)。枚举在布局层的
+    /// 大小/对齐**就是**其底层类型的大小/对齐 (Itanium ABI §2.2: 枚举按其底层
+    /// 整型的 size/alignment 分类), 旧实现一律给 (4,4) —— `enum E : unsigned char`
+    /// 作为字段时会把后续成员排错位 (夹具 d134 的 `offsetof(Holder, tail)==1`)。
+    /// 未注册 (前向遍没登记 / 匿名枚举) 时回退 `int` 的 (4,4), 与旧行为一致。
+    enum_underlyings: HashMap<ClassId, CxxType>,
 }
 
 /// 单个类的方法信息（用于 vtable 计算）
@@ -786,6 +850,9 @@ struct MethodInfo {
     name: String,
     symbol: String,
     is_virtual: bool,
+    /// D578: 声明处写的是 `= 0` ([class.virtual]/10)。由 native 组装层从符号表
+    /// 读来 (`CxxSymbol::is_pure_virtual`), 布局层自己不猜 —— 这一位的真源只有一处。
+    is_pure: bool,
     slot: Option<usize>,
     owner_class: ClassId,
 }
@@ -799,6 +866,14 @@ struct ClassDef {
     virtual_bases: Vec<ClassId>,
     /// 字段（按声明顺序）
     fields: Vec<(String, CxxType)>,
+    /// 与 `fields` **同序同长**的位域表: `Some` = 该下标是位域 ([class.bit])。
+    ///
+    /// 按位置而不是按名字索引: 匿名位域 (`int : 3;`) 是 padding, 一个类里可以出现
+    /// 多次, 拿名字当键会把后面的 padding 覆盖掉 —— 而它照样参与布局。
+    field_bits: Vec<Option<BitFieldMeta>>,
+    /// 与 `fields` **同序**的 D256 `alignas` 要求表 ([dcl.attr.alignment]);
+    /// 空内层 = 该字段没有声明对齐。按位置索引的理由与 `field_bits` 相同。
+    field_aligns: Vec<Vec<AlignReq>>,
     /// 方法（按声明顺序）
     methods: Vec<MethodInfo>,
     /// 实现符号 -> **声明该类**的映射。
@@ -815,6 +890,28 @@ struct ClassDef {
     is_union: bool,
 }
 
+/// D256 [dcl.attr.alignment]: 一条 `alignas (...)` 说明符带来的**对齐要求**。
+///
+/// 与「类型的自然对齐」取 max 才是字段的最终对齐 ([dcl.attr.alignment]/3), 而且
+/// 要求可能写成类型 (`alignas (vec_prefix)`) 或常量 (`alignas (16)`)。类型形态要
+/// 留到布局期才能换算 —— 类模板里的 `alignas (T)` 是依赖的, 只有实例化后代入了
+/// 具体类型才有对齐可问 (`gcc/vec.h:655`)。
+#[derive(Debug, Clone)]
+pub enum AlignReq {
+    Type(CxxType),
+    Bytes(u64),
+}
+
+impl AlignReq {
+    /// 本条要求换算成字节数; 算不出 (`Type` 指向未注册的类) 时返回 0 = 不抬升。
+    fn bytes(&self, calc: &ItaniumAbiCalculator) -> u64 {
+        match self {
+            AlignReq::Bytes(n) => *n,
+            AlignReq::Type(t) => type_size_align(t, calc).1,
+        }
+    }
+}
+
 /// x86_64 指针大小
 const POINTER_SIZE: u64 = 8;
 /// x86_64 指针对齐
@@ -825,7 +922,21 @@ const POINTER_ALIGN: u64 = 8;
 /// 返回 (size, align)。
 fn type_size_align(ty: &CxxType, calc: &ItaniumAbiCalculator) -> (u64, u64) {
     match ty {
+        // `_Complex T` = 两个 T 分量 (实测 glibc: float→8/4, double→16/8,
+        // long double→32/16), 所以大小是内型的两倍、对齐与内型一致。
+        CxxType::Complex(inner) => {
+            let (isize, ialign) = type_size_align(inner, calc);
+            (isize * 2, ialign)
+        },
+        // x86-64 SysV: wchar_t 与 int 同 size/align, 但类型身份不同 (见 CxxType::Wchar)
+        CxxType::Wchar => (4, 4),
+        CxxType::Char16 => (2, 2),
+        CxxType::Char32 => (4, 4),
         CxxType::Void => (0, 1),
+        // `...` 伪形参不是对象, 没有表示。旧实现里它是一个 `Void` 形参, 尺寸算
+        // (0,1); 这里保持逐字一致 —— 它不得影响任何尺寸/偏移结果, 需要区分
+        // 变参的一侧走 [`crate::cpp::sema::fixed_param_count`]。
+        CxxType::Ellipsis => (0, 1),
         CxxType::Bool => (1, 1),
         CxxType::Integer { bits, .. } => {
             let bytes = match bits {
@@ -848,13 +959,16 @@ fn type_size_align(ty: &CxxType, calc: &ItaniumAbiCalculator) -> (u64, u64) {
             };
             (bytes, bytes)
         },
-        CxxType::Pointer(_) => (POINTER_SIZE, POINTER_ALIGN),
-        CxxType::LValueRef(_) | CxxType::RValueRef(_) => (POINTER_SIZE, POINTER_ALIGN),
-        CxxType::Array(elem, Some(count)) => {
+        CxxType::Pointer { .. } => (POINTER_SIZE, POINTER_ALIGN),
+        // D487 [basic.fundamental]/10: `std::nullptr_t` 是独立对象类型, 但 x86-64
+        // SysV 下大小/对齐与指针相同 (g++ 实测 `sizeof(nullptr_t)==8`)。
+        CxxType::NullPtr => (POINTER_SIZE, POINTER_ALIGN),
+        CxxType::LValueRef { .. } | CxxType::RValueRef { .. } => (POINTER_SIZE, POINTER_ALIGN),
+        CxxType::Array { to: elem, len: Some(count), .. } => {
             let (elem_size, elem_align) = type_size_align(elem, calc);
             (elem_size * *count as u64, elem_align)
         },
-        CxxType::Array(elem, None) => {
+        CxxType::Array { to: elem, len: None, .. } => {
             // 不完整数组类型，大小为 0
             let (_, elem_align) = type_size_align(elem, calc);
             (0, elem_align)
@@ -863,9 +977,11 @@ fn type_size_align(ty: &CxxType, calc: &ItaniumAbiCalculator) -> (u64, u64) {
             let abi = calc.compute_class(*class_id);
             (abi.size, abi.align.max(1))
         },
-        CxxType::Enum(_) => {
-            // 在 Itanium ABI 中，enum 底层类型通常是 int (4 bytes)
-            (4, 4)
+        // D492: 枚举的表示由**底层类型**决定 ([dcl.enum]/5 + Itanium ABI §2.2)。
+        // 回退 `int` 只用于「查询期还没登记」的前向状态, 与旧行为 (4,4) 一致。
+        CxxType::Enum(id) => match calc.enum_underlyings.get(id) {
+            Some(underlying) => type_size_align(underlying, calc),
+            None => (4, 4),
         },
         CxxType::MemberPointer { .. } => {
             // 简化: 成员指针按指针大小处理
@@ -894,6 +1010,12 @@ fn align_up(offset: u64, align: u64) -> u64 {
 impl ItaniumAbiCalculator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// D492: 登记枚举的底层整数类型 —— [`type_size_align`] 的 `Enum` 分支
+    /// **只**从这里取宽度, 不在布局层再猜一次。
+    pub fn register_enum_underlying(&mut self, id: ClassId, underlying: CxxType) {
+        self.enum_underlyings.insert(id, underlying);
     }
 
     /// 注册类的源语言名字，用于生成真实 mangled 的 vtable / typeinfo 符号。
@@ -994,6 +1116,8 @@ impl ItaniumAbiCalculator {
             ClassDef {
                 bases,
                 virtual_bases,
+                field_bits: Vec::new(),
+                field_aligns: Vec::new(),
                 fields,
                 methods: Vec::new(),
                 symbol_decl: HashMap::new(),
@@ -1001,6 +1125,38 @@ impl ItaniumAbiCalculator {
                 is_union: false,
             },
         );
+    }
+
+    /// 登记某类字段表的位域信息 ([class.bit])。
+    ///
+    /// `bits` 必须与注册时的 `fields` **同序同长** (调用方在同一次遍历里同时构造)。
+    /// 长度不符时逐位截断/补 `None` 而不是放弃整张表 —— 少一个位域只是把一个 padding
+    /// 退化成按容器整宽排布 (仍可被布局差分仪器量出), 而放弃整张表会让这个类里
+    /// 所有位域一起错位。
+    pub fn set_class_field_bits(&mut self, class: ClassId, bits: Vec<Option<BitFieldMeta>>) {
+        let Some(def) = self.classes.get_mut(&class) else {
+            return;
+        };
+        let n = def.fields.len();
+        let mut v = bits;
+        v.resize(n, None);
+        v.truncate(n);
+        def.field_bits = v;
+    }
+
+    /// D256: 登记某类字段表的 `alignas` 要求 ([dcl.attr.alignment])。
+    ///
+    /// 与 `set_class_field_bits` 同一「按位置、长度不符逐位补空而不是放弃整表」的
+    /// 设计: 少一条要求只让一个字段退回自然对齐, 放弃整表会让这个类所有声明对齐一起失效。
+    pub fn set_class_field_aligns(&mut self, class: ClassId, reqs: Vec<Vec<AlignReq>>) {
+        let Some(def) = self.classes.get_mut(&class) else {
+            return;
+        };
+        let n = def.fields.len();
+        let mut v = reqs;
+        v.resize(n, Vec::new());
+        v.truncate(n);
+        def.field_aligns = v;
     }
 
     /// 注册一个简单类（无基类、无虚函数）。
@@ -1048,6 +1204,7 @@ impl ItaniumAbiCalculator {
                 name,
                 symbol,
                 is_virtual,
+                is_pure: false,
                 slot: None,
                 owner_class,
             });
@@ -1069,14 +1226,25 @@ impl ItaniumAbiCalculator {
         is_virtual: bool,
         owner_class: ClassId,
     ) {
-        self.register_method_with_decl(class_id, name, symbol, is_virtual, owner_class, None);
+        self.register_method_with_decl(
+            class_id,
+            name,
+            symbol,
+            is_virtual,
+            owner_class,
+            None,
+            false,
+        );
     }
 
-    /// 同上, 额外登记「这个实现符号由哪个类声明」。
+    /// 同上, 额外登记「这个实现符号由哪个类声明」与「它是不是纯虚」。
     ///
     /// 布局层已有信息区分不了二者: `class_id` 是槽位的登记地, `owner_class`
     /// 是被覆写的基方法所属类。声明类只能由调用方 (拿得到符号表的 native
     /// 组装层) 显式告知。
+    ///
+    /// D578: `is_pure` 同理 —— 「声明处写没写 `= 0`」只有 AST/符号表看得见,
+    /// 而 vtable 槽里放实现符号还是陷阱 ([class.virtual]/10) 必须由这一位决定。
     pub fn register_method_with_decl(
         &mut self,
         class_id: ClassId,
@@ -1085,6 +1253,7 @@ impl ItaniumAbiCalculator {
         is_virtual: bool,
         owner_class: ClassId,
         declared_in: Option<ClassId>,
+        is_pure: bool,
     ) {
         if let Some(def) = self.classes.get_mut(&class_id) {
             if is_virtual {
@@ -1104,6 +1273,7 @@ impl ItaniumAbiCalculator {
                 name,
                 symbol,
                 is_virtual,
+                is_pure,
                 slot: None,
                 owner_class,
             });
@@ -1186,6 +1356,10 @@ impl ItaniumAbiCalculator {
                         symbol: m.symbol.clone(),
                         owner: class_id,
                         declaring: slot.declaring,
+                        // D578: 覆写者写 `= 0` 时槽位照旧是陷阱; 派生类给出实体
+                        // (`void f () override {}`) 时陷阱就被真实现换掉 —— 这一位
+                        // 永远跟着**最终覆写者**, 与槽身份无关。
+                        is_pure: m.is_pure,
                     });
                 } else {
                     // 未重写: 继承基类的
@@ -1206,6 +1380,7 @@ impl ItaniumAbiCalculator {
                     symbol: m.symbol.clone(),
                     owner: class_id,
                     declaring: class_id,
+                    is_pure: m.is_pure,
                 });
             }
         }
@@ -1293,7 +1468,7 @@ impl ItaniumAbiCalculator {
         for slot in &vmethods {
             components.push(VTableComponent::Function {
                 name: slot.name.clone(),
-                symbol: slot.symbol.clone(),
+                symbol: slot_entry_symbol(slot.is_pure, &slot.symbol),
                 adjustment: ThisAdjust::default(),
             });
         }
@@ -1355,23 +1530,34 @@ impl ItaniumAbiCalculator {
                 // 检查派生类是否重写
                 if let Some(m) = def.methods.iter().find(|m| m.is_virtual && m.name == *name) {
                     // 派生类重写: 需要 thunk 调整 this 指针（从 base 到 complete object）
+                    // D578: 派生类把这一条又写成 `= 0` 时槽里是陷阱, 而且**不插 thunk**
+                    // —— g++ 在 secondary vtable 里同样直接放 `__cxa_pure_virtual`
+                    // (实测 `/tmp/d578b/d.o` 的 `_ZTV1D` 第二段首槽)。
                     components.push(VTableComponent::Function {
                         name: name.clone(),
-                        symbol: m.symbol.clone(),
-                        adjustment: ThisAdjust::offset(-base_offset),
+                        symbol: slot_entry_symbol(m.is_pure, &m.symbol),
+                        adjustment: if m.is_pure {
+                            ThisAdjust::default()
+                        } else {
+                            ThisAdjust::offset(-base_offset)
+                        },
                     });
                 } else {
                     // 未重写: 使用提供实现的类 (`slot.owner`) 的函数
                     let base_def = &self.classes[&slot.owner];
-                    let sym = base_def
+                    let impl_method = base_def
                         .methods
                         .iter()
-                        .find(|bm| bm.is_virtual && bm.name == *name)
+                        .find(|bm| bm.is_virtual && bm.name == *name);
+                    let sym = impl_method
                         .map(|bm| bm.symbol.clone())
                         .unwrap_or_else(|| format!("{}::{}", self.class_name(slot.owner), name));
+                    // D578: 没被重写时, 这一槽的纯度就是它带来的那份 (查不到实现
+                    // 时回落到 `slot.is_pure`, 不再另猜一次)。
+                    let pure = impl_method.map(|bm| bm.is_pure).unwrap_or(slot.is_pure);
                     components.push(VTableComponent::Function {
                         name: name.clone(),
-                        symbol: sym,
+                        symbol: slot_entry_symbol(pure, &sym),
                         adjustment: ThisAdjust::default(),
                     });
                 }
@@ -1429,22 +1615,28 @@ impl ItaniumAbiCalculator {
                     match m {
                         Some(m) => components.push(VTableComponent::Function {
                             name: name.clone(),
-                            symbol: m.symbol.clone(),
-                            adjustment: ThisAdjust::offset(-sub_offset),
+                            symbol: slot_entry_symbol(m.is_pure, &m.symbol),
+                            adjustment: if m.is_pure {
+                                ThisAdjust::default()
+                            } else {
+                                ThisAdjust::offset(-sub_offset)
+                            },
                         }),
                         None => {
                             let owner_def = &self.classes[&slot.owner];
-                            let sym = owner_def
+                            let impl_method = owner_def
                                 .methods
                                 .iter()
-                                .find(|bm| bm.is_virtual && bm.name == *name)
+                                .find(|bm| bm.is_virtual && bm.name == *name);
+                            let sym = impl_method
                                 .map(|bm| bm.symbol.clone())
                                 .unwrap_or_else(|| {
                                     format!("{}::{}", self.class_name(slot.owner), name)
                                 });
+                            let pure = impl_method.map(|bm| bm.is_pure).unwrap_or(slot.is_pure);
                             components.push(VTableComponent::Function {
                                 name: name.clone(),
-                                symbol: sym,
+                                symbol: slot_entry_symbol(pure, &sym),
                                 adjustment: ThisAdjust::default(),
                             });
                         },
@@ -1880,13 +2072,18 @@ impl AbiCalculator for ItaniumAbiCalculator {
         // 最大成员, 对齐取最严成员 —— 不存在字段间的顺序累加与填充。
         if def.is_union {
             let mut union_size: u64 = 0;
-            for (name, ty) in &def.fields {
+            for (idx, (name, ty)) in def.fields.iter().enumerate() {
                 let (field_size, field_align) = type_size_align(ty, self);
+                // union 里的位域与它的声明类型同宽同对齐, 重叠在偏移 0 ——
+                // 容器的存储单元就是整个 union 的存储, 不需要游标。
+                let bit = def.field_bits.get(idx).copied().flatten();
                 abi.fields.push(FieldLayout {
                     name: name.clone(),
                     offset: 0,
                     size: field_size,
                     align: field_align,
+                    bit_width: bit.map(|m| m.width),
+                    bit_offset: 0,
                 });
                 if field_align > max_align {
                     max_align = field_align;
@@ -1899,11 +2096,57 @@ impl AbiCalculator for ItaniumAbiCalculator {
                 current_offset = union_size;
             }
         } else {
-            for (name, ty) in &def.fields {
-                let (field_size, field_align) = type_size_align(ty, self);
-
-                // 对齐当前 offset
-                let field_offset = align_up(current_offset, field_align);
+            // D193: 位域「存储单元」的位置由 `crate::bitfield_layout::BitFieldCursor`
+            // 决定 —— C 前端 `ast::Type::layout_struct_with_pack` 走的是同一份代码。
+            // 游标从「vptr + 非虚基类之后」的字节位置起走; 没有位域时它与旧的
+            // 「按字节对齐累加」逐字等价 (`bitfield_layout::tests::plain_objects_match_byte_according`),
+            // 所以这条改写不会移动任何非位域类。
+            let mut cur = BitFieldCursor::new(current_offset);
+            for (idx, (name, ty)) in def.fields.iter().enumerate() {
+                let (field_size, natural_align) = type_size_align(ty, self);
+                // D256 [dcl.attr.alignment]/3: 字段的对齐是「声明的 alignas 要求」与
+                // 「类型自然对齐」的**最大值** —— alignas 只抬升、从不降级, 多条要求
+                // 之间也取 max (`gcc/vec.h:655` 一次写了两条: `alignas (T) alignas (vec_prefix)`)。
+                let mut declared_align: u64 = 0;
+                if let Some(reqs) = def.field_aligns.get(idx) {
+                    for r in reqs {
+                        let n = r.bytes(self);
+                        if n > declared_align {
+                            declared_align = n;
+                        }
+                    }
+                }
+                let field_align = natural_align.max(declared_align);
+                let bit = def.field_bits.get(idx).copied().flatten();
+                let (field_offset, bit_offset) = match bit {
+                    Some(m) => {
+                        let spec = BitFieldSpec {
+                            container_bytes: field_size,
+                            align_bytes: field_align,
+                            bit_width: m.width,
+                            // C++ 侧没有 `#pragma pack` 与字段级 packed 属性 (GNU 扩展
+                            // `__attribute__((packed))` 只作用于整个记录, 由 align 折进来),
+                            // 故此处恒 false。
+                            packed: false,
+                            named: m.named,
+                        };
+                        let (o, b) = cur.place_bitfield(&spec);
+                        // 规则 5: 只有具名位域按其声明类型抬升记录对齐。
+                        if m.named {
+                            let ra = spec.record_align_contribution() / 8;
+                            if ra > max_align {
+                                max_align = ra;
+                            }
+                        }
+                        (o, b)
+                    },
+                    None if field_size == 0 => {
+                        // 零尺寸成员 (空基类子对象一类): 只登记位置, 既不推进游标
+                        // 也不做对齐刷新 —— 与改写前的行为逐字一致。
+                        (align_up(cur.used_bytes(), field_align), 0)
+                    },
+                    None => (cur.place_object(field_size, field_align), 0),
+                };
 
                 // 记录字段布局
                 abi.fields.push(FieldLayout {
@@ -1911,18 +2154,16 @@ impl AbiCalculator for ItaniumAbiCalculator {
                     offset: field_offset,
                     size: field_size,
                     align: field_align,
+                    bit_width: bit.map(|m| m.width),
+                    bit_offset,
                 });
 
                 // 更新最大对齐
                 if field_align > max_align {
                     max_align = field_align;
                 }
-
-                // 推进 offset
-                if field_size > 0 {
-                    current_offset = field_offset + field_size;
-                }
             }
+            current_offset = cur.used_bytes();
         }
 
         // Step 2.5: 布局虚基类
@@ -1965,6 +2206,8 @@ impl AbiCalculator for ItaniumAbiCalculator {
                 offset: vb_offset,
                 size: vb_size,
                 align: vb_align,
+                bit_width: None,
+                bit_offset: 0,
             });
             // 记下子对象自己的 vptr 槽位置 (头部第一个指针槽就是 vptr;
             // 若子对象另有 vbptr, vbptr 在偏移 0, vptr 紧随其后)。
@@ -2117,8 +2360,14 @@ impl AbiCalculator for ItaniumAbiCalculator {
                     };
                     comps.push(VTableComponent::Function {
                         name: slot.name.clone(),
-                        symbol: impl_sym,
-                        adjustment: adj,
+                        // D578: 纯虚槽放共享陷阱且不插 thunk (与上面 secondary
+                        // vftable 那两处同一条判据)。
+                        symbol: slot_entry_symbol(resolved.is_pure, &impl_sym),
+                        adjustment: if resolved.is_pure {
+                            ThisAdjust::default()
+                        } else {
+                            adj
+                        },
                     });
                 }
                 let address_point = 2 * POINTER_SIZE as i64;
@@ -2224,6 +2473,52 @@ impl AbiCalculator for ItaniumAbiCalculator {
 mod tests {
     use super::*;
 
+    /// D193: 布局层按 `field_bits` 把连续位域并进**一个**存储单元。
+    ///
+    /// 真值来自 g++ 15.3.0 对 `libcpp/internal.h` 的实测: `cpp_buffer.sysp` = 105
+    /// (四个 `bool : 1` 吃掉 1 字节), `def_pragma_macro` sizeof = 40; 旧实现让每个
+    /// 位域各占整个容器, 得到 108 / 48。
+    #[test]
+    fn d193_bitfield_run_packs_into_one_unit() {
+        let uint = || CxxType::Integer {
+            bits: 32,
+            signed: false,
+                    kind: IntKind::canonical(32, false),
+        };
+        let mut calc = ItaniumAbiCalculator::new();
+        let class_id = ClassId(0);
+        calc.register_simple_class(
+            class_id,
+            vec![
+                ("a".into(), uint()),
+                ("b".into(), uint()),
+                ("s".into(), CxxType::Integer { bits: 8, signed: false , kind: IntKind::canonical(8, false)}),
+            ],
+        );
+        calc.set_class_field_bits(
+            class_id,
+            vec![
+                Some(BitFieldMeta {
+                    width: 1,
+                    named: true,
+                }),
+                Some(BitFieldMeta {
+                    width: 1,
+                    named: true,
+                }),
+                None,
+            ],
+        );
+        let abi = calc.compute_class(class_id);
+        let off = |n: &str| abi.fields.iter().find(|f| f.name == n).map(|f| f.offset);
+        assert_eq!(off("a"), Some(0), "两个位域共享字节 0");
+        assert_eq!(off("s"), Some(1), "g++: run 之后的普通成员落在 ceil(位/8)");
+        assert_eq!(abi.size, 4, "具名 unsigned int 位域把记录对齐抬到 4");
+        let b = abi.fields.iter().find(|f| f.name == "b").unwrap();
+        assert_eq!((b.bit_width, b.bit_offset), (Some(1), 1), "位内偏移要能表达");
+    }
+
+
     #[test]
     fn this_adjust_default_is_zero() {
         let a = ThisAdjust::default();
@@ -2262,6 +2557,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
         );
@@ -2293,6 +2589,7 @@ mod tests {
                     CxxType::Integer {
                         bits: 32,
                         signed: true,
+                                            kind: IntKind::canonical(32, true),
                     },
                 ),
                 (
@@ -2300,6 +2597,7 @@ mod tests {
                     CxxType::Integer {
                         bits: 8,
                         signed: false,
+                                            kind: IntKind::canonical(8, false),
                     },
                 ),
                 ("d".into(), CxxType::Float { bits: 64 }),
@@ -2332,6 +2630,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
         );
@@ -2344,6 +2643,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -2379,6 +2679,7 @@ mod tests {
                     CxxType::Integer {
                         bits: 32,
                         signed: true,
+                                            kind: IntKind::canonical(32, true),
                     },
                 ),
                 (
@@ -2386,6 +2687,7 @@ mod tests {
                     CxxType::Integer {
                         bits: 8,
                         signed: false,
+                                            kind: IntKind::canonical(8, false),
                     },
                 ),
             ],
@@ -2400,6 +2702,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -2450,10 +2753,11 @@ mod tests {
             class_id,
             vec![(
                 "arr".into(),
-                CxxType::Array(
+                CxxType::array(
                     Box::new(CxxType::Integer {
                         bits: 32,
                         signed: true,
+                                            kind: IntKind::canonical(32, true),
                     }),
                     Some(5),
                 ),
@@ -2477,9 +2781,10 @@ mod tests {
             vec![
                 (
                     "p".into(),
-                    CxxType::Pointer(Box::new(CxxType::Integer {
+                    CxxType::ptr(Box::new(CxxType::Integer {
                         bits: 32,
                         signed: true,
+                                            kind: IntKind::canonical(32, true),
                     })),
                 ),
                 (
@@ -2487,6 +2792,7 @@ mod tests {
                     CxxType::Integer {
                         bits: 32,
                         signed: true,
+                                            kind: IntKind::canonical(32, true),
                     },
                 ),
             ],
@@ -2508,9 +2814,10 @@ mod tests {
             class_id,
             vec![(
                 "ref".into(),
-                CxxType::LValueRef(Box::new(CxxType::Integer {
+                CxxType::lref(Box::new(CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 })),
             )],
         );
@@ -2546,6 +2853,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
         );
@@ -2558,6 +2866,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -2586,6 +2895,7 @@ mod tests {
                     CxxType::Integer {
                         bits: 32,
                         signed: true,
+                                            kind: IntKind::canonical(32, true),
                     },
                 ),
                 (
@@ -2593,6 +2903,7 @@ mod tests {
                     CxxType::Integer {
                         bits: 8,
                         signed: false,
+                                            kind: IntKind::canonical(8, false),
                     },
                 ),
             ],
@@ -2607,6 +2918,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -2631,6 +2943,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
         );
@@ -2643,6 +2956,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -2671,6 +2985,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
         );
@@ -2684,6 +2999,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -2709,6 +3025,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
         );
@@ -2721,6 +3038,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -2734,6 +3052,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -2767,6 +3086,7 @@ mod tests {
                     CxxType::Integer {
                         bits: 32,
                         signed: true,
+                                            kind: IntKind::canonical(32, true),
                     },
                 ),
                 ("b".into(), CxxType::Bool),
@@ -2804,6 +3124,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
         );
@@ -2818,6 +3139,7 @@ mod tests {
                     CxxType::Integer {
                         bits: 32,
                         signed: true,
+                                            kind: IntKind::canonical(32, true),
                     },
                 ),
                 ("d".into(), CxxType::Bool),
@@ -2876,6 +3198,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -2959,6 +3282,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -3082,6 +3406,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -3108,6 +3433,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -3209,6 +3535,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
         );
@@ -3348,6 +3675,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -3364,6 +3692,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             false, // 自身没有新的虚函数，但继承了
@@ -3474,6 +3803,7 @@ mod tests {
         let i32_ty = CxxType::Integer {
             bits: 32,
             signed: true,
+                    kind: IntKind::canonical(32, true),
         };
         for id in [v1, v2, v3] {
             calc.register_class(id, vec![], vec![], vec![("x".into(), i32_ty.clone())], true);
@@ -3559,6 +3889,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -3575,6 +3906,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -3590,6 +3922,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -3605,6 +3938,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -3672,6 +4006,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -3688,6 +4023,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -3704,6 +4040,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -3764,6 +4101,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -3779,6 +4117,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -3805,6 +4144,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -3820,6 +4160,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -3853,6 +4194,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -3868,6 +4210,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -3883,6 +4226,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -3913,6 +4257,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
         );
@@ -3940,6 +4285,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
         );
@@ -3952,6 +4298,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -3990,6 +4337,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
         );
@@ -4003,6 +4351,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -4042,6 +4391,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -4057,6 +4407,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -4116,6 +4467,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
+                                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -4229,6 +4581,7 @@ mod tests {
         let i32 = CxxType::Integer {
             bits: 32,
             signed: true,
+                    kind: IntKind::canonical(32, true),
         };
         // V: 自己声明 fv (声明地 = V, 未被任何类覆写)
         calc.register_class_with_name(
@@ -4247,6 +4600,7 @@ mod tests {
             true,
             v_id,
             Some(v_id),
+            false,
         );
         // M: 虚继 V, 自己新增 fm
         calc.register_class_with_name(
@@ -4265,6 +4619,7 @@ mod tests {
             true,
             m_id,
             Some(m_id),
+            false,
         );
 
         let m_abi = calc.compute_class(m_id);
@@ -4322,6 +4677,7 @@ mod tests {
         let i32 = CxxType::Integer {
             bits: 32,
             signed: true,
+                    kind: IntKind::canonical(32, true),
         };
         calc.register_class_with_name(
             v_id,
@@ -4339,6 +4695,7 @@ mod tests {
             true,
             v_id,
             Some(v_id),
+            false,
         );
         calc.register_class_with_name(
             m_id,
@@ -4357,6 +4714,7 @@ mod tests {
             true,
             v_id,
             Some(m_id),
+            false,
         );
 
         let m_abi = calc.compute_class(m_id);
@@ -4391,5 +4749,69 @@ mod tests {
             .find(|t| t.target_symbol == "M_fv")
             .expect("覆写槽的 thunk 必须由布局层分配");
         assert_eq!(thunk.symbol, chain.entry_symbol_at(2).unwrap());
+    }
+
+    /// D578 [class.virtual]/10 + Itanium ABI §3.3.7: **纯虚那条槽放共享陷阱**, 三面各一枚:
+    ///  * 抽象类自己的表: `f` (声明处 `= 0`) 那一槽是 `__cxa_pure_virtual`, 而同一张表里
+    ///    不纯的 `k` 仍放实现符号 —— 少了这后半句, 「整张表都填陷阱」这种变异照常绿。
+    ///  * 覆写者自己的表: `B::f` 把陷阱换成实现符号 —— 纯度跟着**最终覆写者**走, 不跟槽身份。
+    ///  * 继承来的那一槽在覆写者表里不残留陷阱 (`k` 仍是 `A_k`)。
+    #[test]
+    fn d578_pure_slot_holds_the_trap_until_an_override_replaces_it() {
+        let mut calc = ItaniumAbiCalculator::new();
+        let (a_id, b_id) = (ClassId(0), ClassId(1));
+        calc.register_class_with_name(a_id, "A", vec![], vec![], vec![], true, false);
+        calc.register_class_with_name(b_id, "B", vec![a_id], vec![], vec![], true, false);
+        calc.register_method_with_decl(
+            a_id,
+            "f".into(),
+            "A_f".to_string(),
+            true,
+            a_id,
+            Some(a_id),
+            true,
+        );
+        calc.register_method_with_decl(
+            a_id,
+            "k".into(),
+            "A_k".to_string(),
+            true,
+            a_id,
+            Some(a_id),
+            false,
+        );
+        calc.register_method_with_decl(
+            b_id,
+            "f".into(),
+            "B_f".to_string(),
+            true,
+            a_id,
+            Some(b_id),
+            false,
+        );
+
+        let a_abi = calc.compute_class(a_id);
+        let a_slots = a_abi.vtables[0].vfunc_slots();
+        assert_eq!(
+            a_slots[0].1, PURE_VIRTUAL_SLOT_SYMBOL,
+            "D578: `_ZTV1A` 的 `f` 槽必须放陷阱 (修前放的是从不定义的 `A_f` ⇒ 链接期 \
+             `undefined reference`, 是坏 `.o`), 实得 {a_slots:?}"
+        );
+        assert_eq!(
+            a_slots[1].1, "A_k",
+            "D578: 同一张表里**不纯**的那条虚槽照旧放实现符号, 实得 {a_slots:?}"
+        );
+
+        let b_abi = calc.compute_class(b_id);
+        let b_slots = b_abi.vtables[0].vfunc_slots();
+        assert_eq!(
+            b_slots[0].1, "B_f",
+            "D578: `B` 覆写了 `f` ⇒ 那一槽换成 `B_f`, 陷阱不许泄漏到覆写者的表里, \
+             实得 {b_slots:?}"
+        );
+        assert_eq!(
+            b_slots[1].1, "A_k",
+            "D578: 继承来又没被覆写的槽仍是 `A_k`, 实得 {b_slots:?}"
+        );
     }
 }

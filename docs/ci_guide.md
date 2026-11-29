@@ -106,9 +106,22 @@ Tier 3  可选深测
 | Tier 2 | 需要内核级回归时（手动/定时） | 不挡单个 PR | `scripts/kernel_full_check.sh`、`kernel-bench.yml` |
 | Tier 3 | 深测/取证 | 不挡 | `GCC_SRC=~/gcc-src cargo test`、`STRICT_FULL_BUILD=1` |
 
-两条补充规则：
+四条补充规则：
 
 - **优先级**：Tier 2 的内核红灯优先于测试体系自身的整改，不得被 Tier 0 的改造挤占。
 - **元门禁**：Tier 0 里 `check_fixtures_selftest.sh` 的作用是证明 `check_fixtures.sh` **真的会红**（反向注入 5 类违规，逐条 exit 1）；
   它自身失败同样视为主门禁失败。具体注入用例与期望标签见
   [`tests/README.md`](../tests/README.md) 第 7 节 与该脚本头部注释。
+- **fail-fast 会遮住其余 target**：`make test` 第一条红即早退，所以「只要 lib 里有一条已知红」
+  时它给出的是**单个 target 的读数**（integration / cpp_abi / disasm_snapshot 等根本没跑）。
+  要看跨全部 target 的总量得直接 `bash scripts/cargo_test_summary.sh --no-fail-fast`
+  （汇总器退出码仍透传 cargo 的，不判绿，因此这条不会把红项洗成绿）。跨 target 的完整读数就是这么取的。
+- **`make test-all` 的覆盖面大于本表所列，且其中五条根本不在 CI 里**：除 Tier 0 四条与
+  `scripts/test_all.sh` 冒烟外，它还会跑 `check_opt_equivalence.sh`、`check_rex_hygiene.sh`、
+  `check_pipe_structure.sh`、`check_disasm_coverage.sh`（`LEVELS="0 2" CEILING=0`）与
+  `arm_mips_golden_baseline.sh verify`。这五条在任何 `.github/workflows/*.yml` 里都没有调用点
+  （`ci.yml` 只跑 `cargo test --release`、`check_reproducible_output.sh determinism` 与 e2e /
+  parity / matrix 那几件），所以**「CI 绿」不构成对它们的任何保证**：改了 codegen 或交叉后端必须
+  在本机跑 `make test-all`。判据本身的口径写在各脚本头注释与 `Makefile` 对应 target 上方 ——
+  例如 disasm-cov 的 `CEILING` 必须给显式数字（不设就等于本次实测值，判据永不红），
+  golden-cross 的 `verify` 模式明确禁止在 CI 里悄悄重写基线。

@@ -872,12 +872,18 @@ fn is_convertible(from: &MangleType, to: &MangleType) -> bool {
     }
 
     // Pointer conversions (recursive on pointee)
-    if let (MangleType::Pointer(inner_from), MangleType::Pointer(inner_to)) = (from, to) {
+    if let (MangleType::Pointer { to: inner_from, .. }, MangleType::Pointer { to: inner_to, .. }) =
+        (from, to)
+    {
         return is_convertible(inner_from, inner_to);
     }
 
     // Reference conversions (recursive on referent)
-    if let (MangleType::Reference(inner_from), MangleType::Reference(inner_to)) = (from, to) {
+    if let (
+        MangleType::Reference { to: inner_from, .. },
+        MangleType::Reference { to: inner_to, .. },
+    ) = (from, to)
+    {
         return is_convertible(inner_from, inner_to);
     }
 
@@ -1848,16 +1854,16 @@ mod tests {
         use super::MangleType;
         // __is_same<int*, int*> should be true
         let types = vec![
-            MangleType::Pointer(Box::new(MangleType::Int)),
-            MangleType::Pointer(Box::new(MangleType::Int)),
+            MangleType::ptr(Box::new(MangleType::Int)),
+            MangleType::ptr(Box::new(MangleType::Int)),
         ];
         let result = super::evaluate_gcc_type_trait("__is_same", &types);
         assert_eq!(result, Some(true));
 
         // __is_same<int*, long*> should be false
         let types = vec![
-            MangleType::Pointer(Box::new(MangleType::Int)),
-            MangleType::Pointer(Box::new(MangleType::Long)),
+            MangleType::ptr(Box::new(MangleType::Int)),
+            MangleType::ptr(Box::new(MangleType::Long)),
         ];
         let result = super::evaluate_gcc_type_trait("__is_same", &types);
         assert_eq!(result, Some(false));
@@ -1924,16 +1930,16 @@ mod tests {
         use super::MangleType;
         // __is_convertible<int*, int*> should be true (pointer identity)
         let types = vec![
-            MangleType::Pointer(Box::new(MangleType::Int)),
-            MangleType::Pointer(Box::new(MangleType::Int)),
+            MangleType::ptr(Box::new(MangleType::Int)),
+            MangleType::ptr(Box::new(MangleType::Int)),
         ];
         let result = super::evaluate_gcc_type_trait("__is_convertible", &types);
         assert_eq!(result, Some(true));
 
         // __is_convertible<char*, void*> via pointee conversion (char -> any integral)
         let types = vec![
-            MangleType::Pointer(Box::new(MangleType::Char)),
-            MangleType::Pointer(Box::new(MangleType::Int)),
+            MangleType::ptr(Box::new(MangleType::Char)),
+            MangleType::ptr(Box::new(MangleType::Int)),
         ];
         let result = super::evaluate_gcc_type_trait("__is_convertible", &types);
         assert_eq!(result, Some(true));
@@ -2020,8 +2026,8 @@ mod tests {
 
         // __is_assignable<void*, char*> should be true (via pointee: char -> int)
         let types = vec![
-            MangleType::Pointer(Box::new(MangleType::Void)),
-            MangleType::Pointer(Box::new(MangleType::Char)),
+            MangleType::ptr(Box::new(MangleType::Void)),
+            MangleType::ptr(Box::new(MangleType::Char)),
         ];
         let result = super::evaluate_gcc_type_trait("__is_assignable", &types);
         assert_eq!(result, Some(true));

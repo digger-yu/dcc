@@ -1,5 +1,16 @@
+#pragma once
 // <memory> - dcc++ C++ 标准库
 // unique_ptr / shared_ptr (无模板, 通过 dtor 回调管理)
+//
+// D183-1 (自包含): `dccpp_shared_ptr::refcnt` 是 `size_t*`, use_count()/align()
+// 也用 size_t -> 必须自己拉进 <cstddef>.
+
+#include "cstddef"
+#include "utility"
+// D1075: libstdc++ 的这几个头都包含 <bits/stl_algobase.h>, 于是「只 include 了
+// 本头」的程序也能用 std::min / std::max (GCC `gcc/text-art/widget.cc` 依赖这条
+// 传递可见性 —— 它的 `std::max` 并不来自 <algorithm>, 见 bits/stl_algobase.h 注释)。
+#include "bits/stl_algobase.h"
 
 extern "C" {
     struct dccpp_unique_ptr;
@@ -24,24 +35,53 @@ extern "C" {
 }
 
 namespace std {
+    // `unique_ptr<T>` 当成「被擦除的」RAII 句柄: 无论 T 是什么, 实例布局都只是两个
+    // `void*` (裸指针 + 析构回调), 因此对**不完整类型**也安全 (与 libstdc++ 的
+    // `unique_ptr` 语义一致; 不同于 `vector<T>` 需要 `sizeof(T)`)。`operator->`/`get`
+    // 把内部 `void*` 还原成 `T*`, 故 `p->method()` 经由 `T` 的虚表照常分发; 派生 -> 基
+    // 的转移/拷贝通过成员模板构造完成 (布局一致, 仅位拷贝)。这是「类型擦除」简化模型,
+    // 不实际分配 (与 dcc 既有行为一致), 用于让依赖 `std::unique_ptr` 的代码先能编译通过。
+    template <typename T>
     class unique_ptr {
     public:
         unique_ptr() : p_(0), dtor_(0) {}
+        // [unique.ptr.single.ctor]/1: `constexpr unique_ptr(nullptr_t) noexcept`
+        // —— `return nullptr;` / `unique_ptr<T> p = nullptr;` 都走这一枚。形参写成
+        // `void*` 是 dcc 类型擦除模型的落法 (`std::nullptr_t` 在 CxxType 里是
+        // NullPtr 变体, 由 sema 的 [conv.ptr]/1 判据转成指针), 与下面双参构造
+        // 同一套内部表示; 少这一枚会让 GCC `opts-diagnostic.cc` 的
+        // `return nullptr;` 报 `conversion from 'std::nullptr_t' to non-scalar type`。
+        unique_ptr(void* p) : p_(p), dtor_(0) {}
+
+        // D1083 [unique.ptr.single.ctor]/2: `explicit unique_ptr(pointer p) noexcept`
+        // —— 必须能从 `T*` **裸指针**构造。实测复现: GCC `gcc/json.h:116` 的成员模板
+        //   `template<typename JsonType> void set(const char*, std::unique_ptr<JsonType>)`
+        // 在 `gcc/diagnostic-format-json.cc:400` 接 `std::move(children_array)` 时,
+        // dcc 把 `make_unique` 交回的句柄读回内层 `array*`, 因替身层只有
+        // `unique_ptr(void*)` 而报
+        //   `conversion from 'array *' to non-scalar type
+        //    '__dcc_template_std_unique_ptr_json_array' in call argument (使用点: set)`;
+        // `gcc/diagnostic-format-sarif.cc:913` 的 `set("properties", bag)` (`bag` 是
+        // `sarif_property_bag*`) 同因走这一枚 ⇒ 报 `no matching function for call to
+        // 'set(p_char, p_sarif_property_bag)': all template candidates were excluded`。
+        // 单一真源: 裸指针 -> unique_ptr 的转换**只在本头这一处**定义, 不要求每个
+        // 调用点手写 `unique_ptr<T>((void*)p)`; 与 `void*` 版同表示 (两枚 void*),
+        // 只是把 `T*` 按值收下再擦除, 不影响既有 `make_unique` / move 语义。
+        unique_ptr(T* p) : p_((void*)p), dtor_(0) {}
+
         unique_ptr(void* p, void* dtor) : p_(p), dtor_(dtor) {}
-        unique_ptr(const unique_ptr& other) : p_(0), dtor_(0) {
-            (void)other;
-        }
+        // 派生 -> 基 的转移/拷贝构造 (布局一致, 仅位拷贝)
+        template <typename U> unique_ptr(unique_ptr<U>&& o) : p_(o.p_), dtor_(o.dtor_) {}
+        template <typename U> unique_ptr(const unique_ptr<U>& o) : p_(o.p_), dtor_(o.dtor_) {}
         ~unique_ptr() {
             if (p_ && dtor_) {
                 // 通过 dtor_ 释放 (C 运行时负责调用)
             }
         }
 
-        unique_ptr& operator=(const unique_ptr& other) {
-            if (this != &other) {
-                p_ = other.p_;
-                dtor_ = other.dtor_;
-            }
+        template <typename U> unique_ptr& operator=(unique_ptr<U>&& o) {
+            p_ = o.p_;
+            dtor_ = o.dtor_;
             return *this;
         }
 
@@ -50,22 +90,42 @@ namespace std {
             dtor_ = dtor;
         }
 
-        void* get() const { return p_; }
-        void* release() {
+        T* operator->() const { return (T*)p_; }
+        T& operator*() const { return *(T*)p_; }
+        T* get() const { return (T*)p_; }
+        // D1110: 隐式 unique_ptr<T> -> T* 转换。GCC json.h 的模板版
+        // `value::set(const char*, unique_ptr<JsonType>)` 体内再调非模板
+        // `set(const char*, value*)`，替身头的模板体不做 `release()` ⇒
+        // 实参仍是 unique_ptr 句柄，报 `cannot convert ... to 'value *'`。
+        // 隐式转换函数让 UDC 链补齐句柄 -> T* -> 基类 value*；与 `get()`
+        // 同表示，不改 make_unique / move 语义。
+        operator T*() const { return (T*)p_; }
+        T* release() {
             void* p = p_;
             p_ = 0;
             dtor_ = 0;
-            return p;
+            return (T*)p;
         }
 
         int empty() const { return p_ == 0; }
+        explicit operator bool() const { return p_ != 0; }
 
     private:
         void* p_;
         void* dtor_;
+        template <typename U> friend class unique_ptr;
     };
 
     class shared_ptr {
+        // weak_ptr 与 shared_ptr 是同族互访关系。libstdc++ 用
+        // `template<typename> friend class __weak_ptr;` 授予这份访问权, 但
+        // `friend class X;` 的**类名**目前进不了 dcc 的 AST
+        // (parser::parse_friend_decl 只吞 token 不产符号), 所以这里用等价的同族
+        // **友元函数**暴露内部句柄: 类内定义的 friend 函数隐式 inline
+        // ([dcl.fct.spec]/4), 多个 TU 包含本头不会重复定义。
+        friend dccpp_shared_ptr shared_ptr_handle(const shared_ptr& sp) {
+            return sp.s_;
+        }
     public:
         shared_ptr() : s_(dccpp_make_shared(0, 0)) {}
         shared_ptr(void* p, void* dtor)
@@ -98,11 +158,15 @@ namespace std {
         void  deallocate(void* p, size_t n);
     };
 
-    // ===== make_unique<T> (C++14) =====
-    // Simplified: returns unique_ptr wrapping new'd memory
-    template <typename T>
-    unique_ptr make_unique() {
-        return unique_ptr();
+    // ===== make_unique<T>(args...) (C++14) =====
+    // `unique_ptr<T>` 仍是类型擦除句柄 (两个 void*), 但**必须真的构造 T**:
+    // 旧版只 `return unique_ptr<T>()` 交回空句柄, 调用方 `.release()` 拿到 nullptr,
+    // 之后对对象成员的一切读写都落在 0 地址 (GCC 诊断初始化期的 pretty_printer 即此形)。
+    // 形参包按值接收 (dcc 的转发引用包推导已由 D1060 的共用改道补齐), 实参在
+    // `new T(a...)` 里原样交给 T 的构造重载; 构造实体可以在另一个 TU。
+    template <typename T, typename... A>
+    unique_ptr<T> make_unique(A&&... a) {
+        return unique_ptr<T>(new T(std::forward<A>(a)...));
     }
 
     // ===== make_shared<T> (C++11) =====
@@ -115,7 +179,7 @@ namespace std {
     class weak_ptr {
     public:
         weak_ptr() : s_() {}
-        weak_ptr(const shared_ptr& sp) : s_(sp.s_) {}
+        weak_ptr(const shared_ptr& sp) : s_(shared_ptr_handle(sp)) {}
         int expired() const { return this->use_count() == 0; }
         size_t use_count() const { return dccpp_shared_ptr_use_count(&s_); }
         shared_ptr lock() const { shared_ptr __tmp; return __tmp; }
@@ -162,3 +226,22 @@ namespace std {
     }
 
 } // namespace std
+
+// GCC 自带的 `make-unique.h` 在**全局命名空间**定义了一份 `make_unique`
+// (C++11 兼容版, `enable_if<!is_array<T>::value, unique_ptr<T>>` + `new T(...)` +
+// 可变参完美转发 `std::forward<Args>(args)...`)。dcc 的 `is_array` 替身按本项目约定
+// 让其 SFINAE 排除, 因此这里在全局命名空间提供签名兼容的那一版。
+// 与 std 版共用同一座语义: **必须构造 T**, 不能只交回空句柄 ——
+// GCC driver 的 `::make_unique<pretty_printer>().release()` 就靠它拿到已完成构造的对象。
+//
+// D1103: 形参包**按转发引用收** (`A&&... a`), 不再按值收 (`A... a`)。
+// 按值收那一版是编译器缺「转发引用推导」时的**替身式绕行**: 它把实参的引用性
+// 整个吃掉 —— `const theme&` 实参推成 `theme` (按值) ⇒ 抽象类被按值复制 ⇒
+// `cannot declare parameter 'a_1' to be of abstract type 'theme'`
+// (GCC `gcc/text-art/tree-widget.cc` / `gcc/diagnostic-format-json.cc` 的首错)。
+// 转发引用那一版 ([temp.deduct.call]/3) 让 `T` 推成 `U&`(左值实参) / `U`(右值实参),
+// 抽象类只被**绑定**不被复制 —— 这才是标准形态, 也才是唯一正确的签名。
+template <typename T, typename... A>
+std::unique_ptr<T> make_unique(A&&... a) {
+    return std::unique_ptr<T>(new T(std::forward<A>(a)...));
+}

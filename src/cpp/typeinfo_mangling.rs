@@ -10,52 +10,22 @@
 //! 发射侧: `native.rs` 按 [`builtin_typeinfo_symbols`] 的结果发 `_ZTS`/`_ZTI`
 //! 两个 weak 对象 (基本类型用 `__class_type_info` 形态, 即两字: vptr + name)。
 
-use crate::cpp::sema::CxxType;
+use crate::cpp::sema::{CxxType, IntKind};
 
 /// 基本类型的 Itanium 缩写 (ABI 附录 "Builtin types" 表)。
 ///
-/// 注意 `char` / `signed char`: dcc 的类型系统把两者都压成
-/// `Integer { bits: 8, signed: true }`, 因此这里统一发 `c`。这与编译器其余
-/// 部分对 `char` 的处理一致 (重载决议同样区分不了它们), 后果只在
-/// 「同时存在 `catch (char)` 与 `catch (signed char)` 两个分支」这种本身就
-/// 不该出现在合法程序里的写法上。
+/// D64: 编码按**源拼写**取 (`char`=c / `signed char`=a / `long`=l /
+/// `long long`=x / `__int128`=n / `unsigned __int128`=o), 不再由
+/// `(bits, signed)` 反推 —— 后者会把 `long long` 的 typeinfo 编成 `long` 的,
+/// `catch (long long)` 于是匹配到 `long` 的 typeinfo 对象。
 fn builtin_abbrev(ty: &CxxType) -> Option<&'static str> {
     match ty {
         CxxType::Void => Some("v"),
         CxxType::Bool => Some("b"),
-        CxxType::Integer {
-            bits: 8,
-            signed: true,
-        } => Some("c"),
-        CxxType::Integer {
-            bits: 8,
-            signed: false,
-        } => Some("h"),
-        CxxType::Integer {
-            bits: 16,
-            signed: true,
-        } => Some("s"),
-        CxxType::Integer {
-            bits: 16,
-            signed: false,
-        } => Some("t"),
-        CxxType::Integer {
-            bits: 32,
-            signed: true,
-        } => Some("i"),
-        CxxType::Integer {
-            bits: 32,
-            signed: false,
-        } => Some("j"),
-        CxxType::Integer {
-            bits: 64,
-            signed: true,
-        } => Some("l"),
-        CxxType::Integer {
-            bits: 64,
-            signed: false,
-        } => Some("m"),
-        CxxType::Integer { bits: 128, .. } => None,
+        CxxType::Wchar => Some("w"),
+        CxxType::Char16 => Some("Ds"),
+        CxxType::Char32 => Some("Di"),
+        CxxType::Integer { kind, .. } => Some(kind.itanium_code()),
         CxxType::Float { bits: 32 } => Some("f"),
         CxxType::Float { bits: 64 } => Some("d"),
         CxxType::Float { bits: 80 } | CxxType::Float { bits: 128 } => Some("e"),
@@ -76,7 +46,7 @@ pub fn encode_non_class_type(ty: &CxxType) -> Option<String> {
             // mangled 名可用 (`ClassId` 只带类名表), 交给调用方按类名路径处理。
             None
         },
-        CxxType::Pointer(inner) => {
+        CxxType::Pointer { to: inner, .. } => {
             let base = encode_non_class_type(inner)?;
             Some(format!("P{}", base))
         },
@@ -118,30 +88,41 @@ pub fn named_typeinfo_symbols(encoding: &str) -> BuiltinTypeinfoSymbols {
 mod tests {
     use super::*;
 
-    fn int(bits: u16, signed: bool) -> CxxType {
-        CxxType::Integer { bits, signed }
+    fn int(kind: IntKind) -> CxxType {
+        CxxType::integer(kind)
     }
 
     #[test]
     fn fundamental_encodings_match_itanium_table() {
         assert_eq!(encode_non_class_type(&CxxType::Void).as_deref(), Some("v"));
         assert_eq!(encode_non_class_type(&CxxType::Bool).as_deref(), Some("b"));
-        assert_eq!(encode_non_class_type(&int(8, true)).as_deref(), Some("c"));
-        assert_eq!(encode_non_class_type(&int(8, false)).as_deref(), Some("h"));
-        assert_eq!(encode_non_class_type(&int(16, true)).as_deref(), Some("s"));
-        assert_eq!(encode_non_class_type(&int(32, true)).as_deref(), Some("i"));
-        assert_eq!(encode_non_class_type(&int(32, false)).as_deref(), Some("j"));
-        assert_eq!(encode_non_class_type(&int(64, true)).as_deref(), Some("l"));
-        assert_eq!(encode_non_class_type(&int(64, false)).as_deref(), Some("m"));
+        // D64: `char`/`signed char` 是两个类型, 编码分别是 c / a。
+        assert_eq!(encode_non_class_type(&int(IntKind::Char)).as_deref(), Some("c"));
+        assert_eq!(encode_non_class_type(&int(IntKind::SChar)).as_deref(), Some("a"));
+        assert_eq!(encode_non_class_type(&int(IntKind::UChar)).as_deref(), Some("h"));
+        assert_eq!(encode_non_class_type(&int(IntKind::Short)).as_deref(), Some("s"));
+        assert_eq!(encode_non_class_type(&int(IntKind::UShort)).as_deref(), Some("t"));
+        assert_eq!(encode_non_class_type(&int(IntKind::Int)).as_deref(), Some("i"));
+        assert_eq!(encode_non_class_type(&int(IntKind::UInt)).as_deref(), Some("j"));
+        assert_eq!(encode_non_class_type(&int(IntKind::Long)).as_deref(), Some("l"));
+        assert_eq!(encode_non_class_type(&int(IntKind::ULong)).as_deref(), Some("m"));
+        // LP64 上 long 与 long long 同宽, 但 ABI 编码不同。
+        assert_eq!(encode_non_class_type(&int(IntKind::LongLong)).as_deref(), Some("x"));
+        assert_eq!(encode_non_class_type(&int(IntKind::ULongLong)).as_deref(), Some("y"));
+        assert_eq!(encode_non_class_type(&int(IntKind::Int128)).as_deref(), Some("n"));
+        assert_eq!(encode_non_class_type(&int(IntKind::UInt128)).as_deref(), Some("o"));
+        assert_eq!(encode_non_class_type(&CxxType::Wchar).as_deref(), Some("w"));
         assert_eq!(encode_non_class_type(&CxxType::Float { bits: 32 }).as_deref(), Some("f"));
         assert_eq!(encode_non_class_type(&CxxType::Float { bits: 64 }).as_deref(), Some("d"));
     }
 
     #[test]
     fn pointer_encodings_nest_and_class_types_are_rejected() {
-        let char_p = CxxType::Pointer(Box::new(int(8, true)));
+        let char_p = CxxType::ptr(Box::new(int(IntKind::Char)));
         assert_eq!(encode_non_class_type(&char_p).as_deref(), Some("Pc"));
-        let char_pp = CxxType::Pointer(Box::new(char_p));
+        let schar_p = CxxType::ptr(Box::new(int(IntKind::SChar)));
+        assert_eq!(encode_non_class_type(&schar_p).as_deref(), Some("Pa"));
+        let char_pp = CxxType::ptr(Box::new(char_p));
         assert_eq!(encode_non_class_type(&char_pp).as_deref(), Some("PPc"));
         // 类类型必须走布局层 (带限定名的 `_ZTI`), 这里不能给出编码
         assert_eq!(encode_non_class_type(&CxxType::Class(crate::cpp::sema::ClassId(3))), None);
@@ -149,7 +130,7 @@ mod tests {
 
     #[test]
     fn symbol_pair_is_consistent_with_encoding() {
-        let s = builtin_typeinfo_symbols(&int(32, true)).expect("int 应可编码");
+        let s = builtin_typeinfo_symbols(&int(IntKind::Int)).expect("int 应可编码");
         assert_eq!(s.encoding, "i");
         assert_eq!(s.typeinfo_symbol, "_ZTIi");
         assert_eq!(s.name_symbol, "_ZTSi");

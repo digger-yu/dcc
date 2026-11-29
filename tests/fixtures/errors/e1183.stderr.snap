@@ -1,0 +1,8 @@
+error[E1183]: typedef ‘x’ is initialized (use ‘__typeof__’ instead)
+  --> <file>:1:1
+   1 |int typedef x = 1, y = 2;
+     | ^^^
+error[E1183]: typedef ‘y’ is initialized (use ‘__typeof__’ instead)
+  --> <file>:1:1
+   1 |int typedef x = 1, y = 2;
+     | ^^^

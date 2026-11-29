@@ -40,11 +40,15 @@ impl Codegen {
         raw.extend(self.pending_code_rels.iter().map(|r| &r.symbol));
         raw.extend(self.pending_data_rels.iter().map(|(_, n)| n));
         raw.extend(self.pending_sib_data_rels.iter().map(|(_, n)| n));
-        raw.extend(self.pending_tls_rels.iter().map(|(_, n)| n));
+        raw.extend(self.pending_tls_rels.iter().map(|(_, n, _)| n));
         raw.extend(self.pending_data64_rels.iter().map(|(_, n, _, _, _)| n));
         raw.extend(self.pending_rodata_rels.iter().map(|(_, n, _, _)| n));
         raw.extend(self.pending_debug_info_relocs.iter().map(|(_, n)| n));
         raw.extend(self.pending_custom_sec_rels.iter().map(|r| &r.symbol));
+        // `&&label` 取址与 EH LSDA 同样以符号名发重定位, 早期清单漏过这两张表 ——
+        // 漏掉的后果不是「少一条 UND」而是 Phase 3 查不到索引后静默落到索引 0。
+        raw.extend(self.label_addr_refs.iter().map(|(_, n)| n));
+        raw.extend(self.eh_lsda_relocs.iter().map(|(_, n)| n));
         raw.extend(
             self.pending_label_diff_rels
                 .iter()
@@ -75,6 +79,23 @@ impl Codegen {
             }
         }
         out
+    }
+
+    /// 「本 TU 真正引用了哪些名字」的**成员视图** —— 与
+    /// [`Self::referenced_reloc_symbols`] 共用同一份枚举，绝不另起一张表。
+    ///
+    /// 消费侧是抑制判定：遍历 `prog.decls` 时决定某个**声明**要不要发 `SHN_UNDEF`
+    /// （声明本身不产生引用）。它只做集合查询、不参与 symtab 条目排序，所以这里可以用
+    /// HashSet，而产物字节序仍由那一侧的有序 Vec 决定。
+    ///
+    /// 多加一道保险：本 TU 里已有定义的符号（函数体 / 标号）永远算「有引用」，不能被
+    /// 抑制掉。这一条只作用于本视图，**不写回** `referenced_reloc_symbols` —— 否则会给
+    /// 已定义符号补出同名 UND 条目，正是那一份枚举要避免的事。
+    pub(crate) fn referenced_symbol_names(&self) -> std::collections::HashSet<String> {
+        let mut set: std::collections::HashSet<String> =
+            self.referenced_reloc_symbols().into_iter().collect();
+        set.extend(self.labels.keys().cloned());
+        set
     }
 
     /// 把一个 `.text` 发射位置翻译成它最终所在的 ELF 节与节内偏移。
@@ -111,6 +132,8 @@ impl Codegen {
     ) {
         let mut local_syms: Vec<ElfSym> = vec![];
         let mut global_syms: Vec<ElfSym> = vec![];
+        // 「谁真的被引用」的判据, 见 `referenced_symbol_names`。
+        let referenced = self.referenced_symbol_names();
 
         // 全局变量符号（extern 声明 + 同 TU 定义会重复出现在 prog.decls）
         let mut emitted_var_syms: std::collections::HashSet<String> =
@@ -178,6 +201,18 @@ impl Codegen {
                 // `OBJECT` + 声明尺寸（实测全树首批对象 432 条），等于在符号表里凭空描述了
                 // 一个本 TU 并不存在的对象。TLS 也一样：`SHN_UNDEF` 时不发 `STT_TLS`。
                 let is_und = section == SHN_UNDEF;
+                // **仅对本 TU 没有分配存储的 extern 数据引用 (UND) 做引用过滤**：
+                // 声明了 `extern FILE *stderr;` 却从不读它，不该在 .symtab 里留 U 条目
+                // （幽灵 UND）。有定义的变量一律保留条目（跨 TU/调试信息要按名字找它）。
+                // 判据直接读上面的 `is_und`，不再重复写一遍 `section == SHN_UNDEF`。
+                if is_und {
+                    let resolved = self.resolve_asm_label(&v.name.name);
+                    if !referenced.contains(v.name.name.as_str())
+                        && !referenced.contains(resolved)
+                    {
+                        continue;
+                    }
+                }
                 let sym = ElfSym {
                     name: self.resolve_asm_label(&v.name.name).to_string(),
                     section,
@@ -281,6 +316,14 @@ impl Codegen {
                     let has_c = func_has_definition(&f.name.name);
                     let has_resolved = func_has_definition(&resolved);
                     if has_c || has_resolved {
+                        continue;
+                    }
+                    // **引用过滤 (D213)**: 无体声明只在「本 TU 确实有重定位指向它」时
+                    // 才发 SHN_UNDEF 条目。替身头里几百个从未调用的 libc 原型过去统统
+                    // 变成 U 条目, 内置链接器按 symtab 收集未定义引用, 于是把 80 多个
+                    // 假引用当 error (E0302), 「dcc 自己链」这条路径永远过不去。
+                    if !referenced.contains(f.name.name.as_str()) && !referenced.contains(&resolved)
+                    {
                         continue;
                     }
                     if !emitted_func_syms.insert(f.name.name.clone()) {

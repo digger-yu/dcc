@@ -186,6 +186,10 @@ pub enum TokKind {
     Number,          // 123 0x7b 0b101 0o17
     FloatLit,        // 1.5 2.0f 3.14L
     StringLit,       // "abc"
+    // D65/D66: u8"abc" 与裸字面量在 C++17 里都是 char[]，但拼接时 `u8` 是
+    // **独立的前缀** ([lex.string]/13)：`"a" u8"b"` 合法，`L"a" u8"b"` 非法。
+    // 丢了这一位就无法区分两者。
+    U8StringLit,     // u8"abc" (C++17: char string, UTF-8 bytes)
     WideStringLit,   // L"abc" (wchar_t string, UTF-32 on Linux)
     Char16StringLit, // u"abc" (char16_t string)
     Char32StringLit, // U"abc" (char32_t string)

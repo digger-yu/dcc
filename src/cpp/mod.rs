@@ -35,10 +35,11 @@
 //!   - coroutine_lower.rs: C++20 协程 native 降级 (协程帧 + 挂起点 CFG→状态机
 //!     + promise/awaiter 协议), 在通用 native 管线之前把 co_await/co_yield/co_return
 //!       重写为普通函数 + switch 状态机
-//!   - bmf.rs:      C++20 modules BMF 序列化 (模块接口文本格式)
+//!   - bmf.rs:      C++20 modules BMF 序列化 (M26: 模块接口文本格式)
 //!   - gcc_compat.rs: GCC ABI 兼容运行时 (__cxa_guard / typeinfo / dynamic_cast)
-//!   - std/:      C++ 标准库 (头 + C 运行时)
-//!   - driver.rs: 顶层入口, 串 lexer→parser→lower→dcc driver
+//!   - std/:      M11 C++ 标准库 (头 + C 运行时)
+//!   - driver.rs: stdlib 头搜索路径解析 (C++ 编译入口在 `src/driver.rs::run_cpp_driver`,
+//!     只有 native 一条路; Step 2 已删除这里的 legacy C 文本出口)
 //!
 //! 限制: C++ 前端在 阶段只支持 dcc 既有的 C 子集能直接
 //! 表达的特性 (struct-as-class, 成员函数, this 隐式形参化,
@@ -51,6 +52,7 @@ pub mod abi_layout;
 pub mod adl;
 pub mod bmf;
 pub mod builtin_decls_prelude;
+pub mod builtin_symbols;
 pub mod builtins;
 pub mod const_text;
 pub mod coroutine;
@@ -77,6 +79,7 @@ pub mod stdlib;
 pub mod template;
 pub mod template_depth;
 pub mod typeinfo_mangling;
+pub mod va_list_abi_contract;
 
 use crate::diagnostics::Diagnostic;
 use std::path::PathBuf;

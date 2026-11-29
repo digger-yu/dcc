@@ -12,6 +12,8 @@
 //   emit/block.rs         - statement / block-item emission
 //   emit/expr/*           - expression-level emission (lvalue, call,
 //                           unary, binary, literal, bitfield)
+//   elf_attributes.rs     - .riscv.attributes 段与 EF_RISCV_* e_flags
+//                           (ld 的 target specific data 合并必需)
 //   expression_impl*.rs   - gen_expr family (scalar/float/vector/complex/
 //                           from-ast)
 //   special/*             - atomics, TLS, inline asm, float conversions,
@@ -19,6 +21,7 @@
 
 mod backend;
 mod codegen;
+mod elf_attributes;
 mod emit;
 mod expression_impl;
 mod expression_impl2;

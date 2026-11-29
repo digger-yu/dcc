@@ -29,7 +29,25 @@
 extern void* _Znwm(size_t);
 extern void  _ZdlPv(void*);
 
-/* 公共类型: ostream / istream (在 <iostream> 头之前定义) */
+/* Itanium ABI: __cxa_atexit 的 DSO 句柄。正常由 crtbegin.o 提供。
+ * 必须是**有地址的数据符号**: 链接期用 `--defsym=__dso_handle=0` 顶替会让 libc
+ * 的 atexit() 把 GOT 项解析成地址 0, 一调用就段错误 (实测 xgcc --version 卡在
+ * atexit(delete_temp_files))。这里给一枚真实的全局对象即可。
+ *
+ * D1088: 这一枚必须是**弱符号** (weak)。两处链接场景对它的要求相反:
+ *   * dcc 自己链 xgcc: 走 `ld ... crt1.o crti.o ... crtn.o`, **不带** crtbegin.o
+ *     ⇒ 这一枚是唯一的定义 ⇒ 必须是**真符号** (且有地址, 见上)。
+ *   * 宿主 g++ 链 dcc 产物 (替身头交叉对照夹具 `tests/cpp_abi_gcc_cross_check.rs`
+ *     的链接行): g++ 的 crtbegin.o **自带**一枚强定义 ⇒ 两枚强定义撞车 ⇒
+ *     `multiple definition of '__dso_handle'` ⇒ 整组 EH 夹具链接期假红
+ *     (实测 `cpp_abi_eh_group` 六枚夹具全红, 与前端无关)。
+ * 弱符号同时满足两边: 有强定义时让给强的那枚 (crtbegin.o), 没有时用本枚。
+ * dcc 的 C 前端支持 `__attribute__((weak))` (实测产出 `nm` 为 `V` 弱符号)。 */
+__attribute__((weak)) void* __dso_handle = 0;
+
+/* =========================================================================
+ * 公共类型: ostream / istream (在 <iostream> 头之前定义)
+ * ========================================================================= */
 
 struct dccpp_ostream {
     FILE* fp;
@@ -123,10 +141,55 @@ int dccpp_string_eq_cstr(const struct dccpp_string* a, const char* b) {
 
 char dccpp_string_at(const struct dccpp_string* s, size_t i) { return s->data[i]; }
 
+/* [string.access]/1 `charT& operator[](size_type)` 与 [string.capacity]/4
+ * `void resize(size_type n, charT c)` 的运行时真源 (第 18 轮 续 24)。
+ *
+ * GCC `c-family/c-attribs.cc:5833/5838/5867/5870` 的
+ * `spec.resize (specend + len + 1);` + `sprintf (&spec[specend], ...)` +
+ * `spec.resize (specend + len);` 要的是: 先扩容到 n (新格填空字符), 再经
+ * `operator[]` 交出**可写**的第 pos 个字符地址让 sprintf 写进去, 最后按更小的
+ * n 截断。与 C++ 标准一致: 增长时新格填 c, 缩短时只改长度并补 '\0'。
+ * 第二段 resize 在增长之后总是**缩短**一码, 所以不会覆盖 sprintf 写入的内容。 */
+void dccpp_string_resize(struct dccpp_string* s, size_t n, char c) {
+    if (n < s->size) {
+        s->size = n;
+        s->data[n] = '\0';
+        return;
+    }
+    if (n + 1 > s->cap) dccpp_string_grow_long(s, n + 1);
+    for (size_t i = s->size; i < n; ++i) s->data[i] = c;
+    s->size = n;
+    s->data[n] = '\0';
+}
+
+/* `operator[](size_type)` 的非 const 半边: 交出的必须是缓冲区内部地址
+ * (调用点要 `&s[i]` 当 `char*` 用)。SSO / 堆两种模式都指向 s->data。 */
+char* dccpp_string_data_mut(struct dccpp_string* s) { return s->data; }
+
+/* D1080 [string.capacity]/1 + [string.modifiers]: `pop_back()` 去掉末字符 (空串上
+ * 是 UB, 这里按「空则不动」处理, 与 vector 族的同款约定一致 —— 见
+ * dccpp_vector_pop_back)。GCC `gcc/text-art/styled-string.cc:120-122` 的
+ * `m_osc_string.back () == '\033'` + `m_osc_string.pop_back ();` 走这一条。 */
+void dccpp_string_pop_back(struct dccpp_string* s) {
+    if (!s || s->size == 0) return;
+    s->size -= 1;
+    s->data[s->size] = '\0';
+}
+
 void dccpp_string_clear(struct dccpp_string* s) {
     s->size = 0;
     if (s->data != s->buf) s->data[0] = '\0';
     else s->buf[0] = '\0';
+}
+
+/* <string> 的 `string& operator+=(const char*)` 要用 C 侧 strlen (替身头把
+ * 它声明成 dccpp_string_strlen, 因为 lower 后的 C 不一定拉进 <string.h>).
+ * 这个定义此前**缺失**, 于是任何 `s += "lit"` 的 C++ 程序都在链接期报
+ * `undefined reference to dccpp_string_strlen` (取证: 替身头层的两只 TU
+ * 判据 scripts/shim_header_odr_check.sh 的 [3] 段). 形状与同族的
+ * dccpp_string_eq_cstr 保持一致 (NULL 视为空串, 不崩). */
+size_t dccpp_string_strlen(const char* s) {
+    return s ? strlen(s) : 0;
 }
 
 /* 整型转字符串: cout << 42 */
@@ -207,7 +270,7 @@ void dccpp_vector_pop_back(struct dccpp_vector* v) {
     if (v->dtor) v->dtor((char*)v->data + v->size * v->elem_size);
 }
 
-void* dccpp_vector_at(struct dccpp_vector* v, size_t i) {
+void* dccpp_vector_at(const struct dccpp_vector* v, size_t i) {
     return (char*)v->data + i * v->elem_size;
 }
 
@@ -352,6 +415,16 @@ void* dccpp_unique_ptr_release(struct dccpp_unique_ptr* u) {
     return p;
 }
 
+/* <memory> 里声明的 `dccpp_unique_ptr dccpp_make_unique(void* p, void* dtor)`
+ * 此前**没有定义** —— 与 D177 同族 (头声明了、运行时缺, 一调用就 undefined
+ * reference). 语义照同族 dccpp_make_shared: 接手 p 与其析构回调, 不额外分配. */
+struct dccpp_unique_ptr dccpp_make_unique(void* p, void (*dtor)(void*)) {
+    struct dccpp_unique_ptr u;
+    u.ptr = p;
+    u.dtor = dtor;
+    return u;
+}
+
 /* shared_ptr: 简单引用计数 */
 struct dccpp_shared_ptr {
     void* ptr;
@@ -388,7 +461,51 @@ size_t dccpp_shared_ptr_use_count(const struct dccpp_shared_ptr* s) {
     return s->refcnt ? *s->refcnt : 0;
 }
 
-/* Part 5: std::exception / std::stdexcept */
+/* shim struct 的构造/析构变体。
+ *
+ * lower_ir 把「按值嵌入的类的 ctor/dtor」发射成 `<type>_ctor_complete` /
+ * `<type>_ctor_base` / `<type>_dtor_base` 外部调用
+ * (`src/cpp/lower_ir.rs` 的 `CtorVariant`/`DtorVariant` 命名真源)。`std::shared_ptr`
+ * 在替身头里以 `dccpp_shared_ptr` 按值存成员，所以任何把 `shared_ptr` 当成员用的
+ * C++ TU 都会引用这三个符号；运行时不提供就是链接期
+ * `undefined reference to dccpp_shared_ptr_ctor_complete`
+ * （实测 gcc/genversion.cc —— GCC 构建树里第一个要编出来的生成器程序）。
+ *
+ * 语义与上面的 `dccpp_make_shared`/`_dec` 保持一致：给了现成 `refcnt` 就是**共享**
+ * 控制块（计数 +1）；只给 `p` 就是**接手**新对象（分配计数 =1）；`p` 为空就是
+ * 空指针态（不分配控制块）。 */
+void dccpp_shared_ptr_ctor_init(struct dccpp_shared_ptr* self, void* p,
+                               void (*dtor)(void*), size_t* refcnt) {
+    self->ptr = p;
+    self->dtor = dtor;
+    if (refcnt) {
+        self->refcnt = refcnt;
+        (*refcnt)++;
+    } else if (p) {
+        self->refcnt = (size_t*)malloc(sizeof(size_t));
+        *self->refcnt = 1;
+    } else {
+        self->refcnt = NULL;
+    }
+}
+
+void dccpp_shared_ptr_ctor_complete(struct dccpp_shared_ptr* self, void* p,
+                                   void (*dtor)(void*), size_t* refcnt) {
+    dccpp_shared_ptr_ctor_init(self, p, dtor, refcnt);
+}
+
+void dccpp_shared_ptr_ctor_base(struct dccpp_shared_ptr* self, void* p,
+                               void (*dtor)(void*), size_t* refcnt) {
+    dccpp_shared_ptr_ctor_init(self, p, dtor, refcnt);
+}
+
+void dccpp_shared_ptr_dtor_base(struct dccpp_shared_ptr* self) {
+    dccpp_shared_ptr_dec(self);
+}
+
+/* =========================================================================
+ * Part 5: std::exception / std::stdexcept
+ * ========================================================================= */
 
 /* 与 lower.rs 中的 __cxa_throw 配合 */
 extern void __cxa_throw(void*, void*, void(*)(void*));
@@ -893,7 +1010,68 @@ void dccpp_call_once(struct dccpp_once_flag* flag, void (*fn)(void)) {
     pthread_once(&flag->flag, fn);
 }
 
-/* Part 13: std::filesystem
+/* =========================================================================
+ * Part 12b: std::shared_mutex (C++14 读写锁)
+ *
+ * 替身头 <shared_mutex> 里的 `struct dccpp_shared_mutex { void* impl; }` 只持
+ * 一个句柄, 于是本头**不需要** <pthread.h> 的布局知识; rwlock 本体在这里堆上
+ * 分配. 此前头里声明的 5 只 dccpp_shared_mutex_* 一个都没有定义 (lock() 一被
+ * 调用就链接失败), 而 try_lock()/try_lock_shared() 的替身体是 `return 1;` ——
+ * 没拿到锁也报告"拿到了", 属于静默错值. 两处都在这里接回真实现.
+ * ========================================================================= */
+
+/* 与替身头 <shared_mutex> 里那份 `struct dccpp_shared_mutex { void* impl; }`
+ * **逐字同形** (字段名与类型都一致): C++ 侧是按值内嵌该结构体的, 所以两边任何
+ * 一侧改布局都会静默踩内存. 头那边不能命名 pthread_rwlock_t (替身头不拉
+ * <pthread.h>), 故这里也只持 void* 并在内部转换. */
+struct dccpp_shared_mutex {
+    void* impl;             /* 实际类型: pthread_rwlock_t* */
+};
+
+void dccpp_shared_mutex_init(struct dccpp_shared_mutex* m) {
+    pthread_rwlock_t* rw = (pthread_rwlock_t*)malloc(sizeof(pthread_rwlock_t));
+    if (!rw) abort();
+    if (pthread_rwlock_init(rw, NULL) != 0) {
+        free(rw);
+        m->impl = NULL;
+        abort();
+    }
+    m->impl = rw;
+}
+
+void dccpp_shared_mutex_free(struct dccpp_shared_mutex* m) {
+    if (!m || !m->impl) return;
+    pthread_rwlock_destroy((pthread_rwlock_t*)m->impl);
+    free(m->impl);
+    m->impl = NULL;
+}
+
+void dccpp_shared_mutex_lock(struct dccpp_shared_mutex* m) {
+    if (m->impl) pthread_rwlock_wrlock((pthread_rwlock_t*)m->impl);
+}
+void dccpp_shared_mutex_unlock(struct dccpp_shared_mutex* m) {
+    if (m->impl) pthread_rwlock_unlock((pthread_rwlock_t*)m->impl);
+}
+void dccpp_shared_mutex_lock_shared(struct dccpp_shared_mutex* m) {
+    if (m->impl) pthread_rwlock_rdlock((pthread_rwlock_t*)m->impl);
+}
+void dccpp_shared_mutex_unlock_shared(struct dccpp_shared_mutex* m) {
+    if (m->impl) pthread_rwlock_unlock((pthread_rwlock_t*)m->impl);
+}
+
+/* 返回值: 1 = 真的取得了锁, 0 = 没有 (EBUSY). 与 <mutex> 的
+ * dccpp_mutex_trylock 同一约定 (那边是 `pthread_mutex_trylock(...) == 0`). */
+int dccpp_shared_mutex_try_lock(struct dccpp_shared_mutex* m) {
+    if (!m->impl) return 0;
+    return pthread_rwlock_trywrlock((pthread_rwlock_t*)m->impl) == 0;
+}
+int dccpp_shared_mutex_try_lock_shared(struct dccpp_shared_mutex* m) {
+    if (!m->impl) return 0;
+    return pthread_rwlock_tryrdlock((pthread_rwlock_t*)m->impl) == 0;
+}
+
+/* =========================================================================
+ * Part 13: std::filesystem (M18)
  *
  * path 类以字节向量存储, file_status 编码 type/exists. 真实 stat
  * 调用走 stat(2)/opendir(2)/readdir(2) POSIX API.
@@ -1707,5 +1885,27 @@ int __dcc_multi_index_3(int* obj, int i, int j, int k) {
 }
 void __dcc_multi_index_4(int* obj, int i, int j, int k, int l) {
     (void)obj; (void)i; (void)j; (void)k; (void)l;
+}
+
+/* =========================================================================
+ * Part 19: GCC 内部运行时函数兜底 (dcc 复现构建缺口)
+ *
+ * `errors.cc` 不在 dcc 的 20-TU 复现列表里, 于是 `gcc_unreachable` /
+ * `fancy_abort` 这两个断言失败处理器在链接期被 `--unresolved-symbols=ignore-all`
+ * 解析到地址 0; 任何走到断言失败路径的代码都会 `call 0` 段错误 (实测
+ * xgcc-probe 的 `hash_table_higher_prime_index` 断言失败分支就是一例, 反汇编为
+ * `call 0 <__dso_handle>`)。
+ *
+ * 这里用干净的 `abort()` 接回, 让失败从"跳到 0 的段错误"变成"带文件/行的明确
+ * abort", 既是兜底也是诊断手段: 若 xgcc --version 改为干净 abort, 即证实崩溃来自
+ * 断言失败路径 (说明上游传入了非法 `size`), 否则仍是 `prime_tab[index]` 越界读。
+ * 两个符号都是 C 链接 (GCC 侧 errors.cc 以 C 编译), 故此处直接以 C 名字定义即可
+ * 与调用点匹配。 */
+void gcc_unreachable(void) { abort(); }
+
+void fancy_abort(const char* file, int line, const char* function) {
+    fprintf(stderr, "GCC abort in %s:%d (%s)\n",
+            file ? file : "?", line, function ? function : "?");
+    abort();
 }
 

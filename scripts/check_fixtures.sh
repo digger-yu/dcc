@@ -55,7 +55,7 @@ trap 'rm -rf "$WORK"' EXIT
 #   errors     : eNNNN.c/wNNNN.c + *.stderr.snap，路径由 tests/errors.rs 的
 #                ErrorCase{name, fixture_ext} 动态拼接；动态名匹配（Pattern-D）已把
 #                这些件标进 REFERENCED，白名单只是双保险，避免快照件与负向件被误报
-# 注：c/ cpp/ asm/ opt/ c_xfail/ 不豁免 —— 它们必须逐个被引用。
+# 注：c/ cpp/ asm/（`asm/parity/` 除外）/ opt/ c_xfail/ 不豁免 —— 它们必须逐个被引用。
 WHITELIST_DIRS=(
     tests/fixtures/corpus
     tests/fixtures/gcc_tools

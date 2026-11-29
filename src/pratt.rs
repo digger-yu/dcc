@@ -163,6 +163,7 @@ impl PrattParser {
             TokKind::Number => Ok(self.nud_int(tok)),
             TokKind::FloatLit => Ok(self.nud_float(tok)),
             TokKind::StringLit
+            | TokKind::U8StringLit
             | TokKind::WideStringLit
             | TokKind::Char16StringLit
             | TokKind::Char32StringLit => Ok(self.nud_string(tok)),
@@ -194,7 +195,19 @@ impl PrattParser {
     /// 简化解码: 十进制 / 0x.. / 0b.. / 0..(八进制). 后缀 U/L/LL 忽略.
     /// 类型默认 Type::Int; A/B 测试不需要完整推导.
     fn nud_int(&mut self, tok: Tok) -> ast::Expr {
-        let v = parse_int_lit_simple(&tok.text);
+        // 解析失败必须**可见** (D61): 旧形状是 `unwrap_or(0)`, 任何数字分类/词法缺陷
+        // 都从「报错」退化成「给你一个 0 且不吭声」。
+        let v = match parse_int_lit_simple(&tok.text) {
+            Some(v) => v,
+            None => {
+                self.diagnostics.push(Diagnostic::err(
+                    "E0001",
+                    format!("malformed integer literal `{}`", tok.text),
+                    tok.span.clone(),
+                ));
+                0
+            },
+        };
         Expr::Int {
             v,
             span: tok.span.clone(),
@@ -202,10 +215,23 @@ impl PrattParser {
         }
     }
 
-    /// 浮点字面量 nud.
+    /// 浮点字面量 nud。
     fn nud_float(&mut self, tok: Tok) -> ast::Expr {
+        // 十进制/十六进制均走 [`crate::cpp::const_text::float_literal_value`] 真源:
+        // 旧形状 `raw.parse::<f64>().unwrap_or(0.0)` 既不认 `0x1p3` (实测 g++ 8.0 →
+        // 静默 0), 又把解不出的文本一律当 0 (D61)。
         let raw = strip_imag_suffix(&tok.text);
-        let c = FloatConst::F64(raw.parse::<f64>().unwrap_or(0.0));
+        let c = match crate::cpp::const_text::float_literal_value(raw) {
+            Some(v) => FloatConst::F64(v),
+            None => {
+                self.diagnostics.push(Diagnostic::err(
+                    "E0001",
+                    format!("malformed floating literal `{raw}`"),
+                    tok.span.clone(),
+                ));
+                FloatConst::F64(0.0)
+            },
+        };
         Expr::Float {
             c,
             span: tok.span.clone(),
@@ -704,26 +730,12 @@ fn tok_to_binop(kind: TokKind) -> Option<BinOp> {
 // 简易字面量解析 (A/B 测试用). 不复制 parser.rs 内部函数以避免模块耦合.
 
 /// 整数字面量解码: 0x.. (16), 0b.. (2), 0.. (8), 否则 10.
-/// 后缀 U/L/LL 全部忽略.
-fn parse_int_lit_simple(s: &str) -> i128 {
-    let t = strip_int_suffix(s);
-    if let Some(r) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        i128::from_str_radix(r, 16).unwrap_or(0)
-    } else if let Some(r) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
-        i128::from_str_radix(r, 2).unwrap_or(0)
-    } else if let Some(r) = t
-        .strip_prefix("0")
-        .filter(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit()))
-    {
-        i128::from_str_radix(r, 8).unwrap_or(0)
-    } else {
-        t.parse::<i128>().unwrap_or(0)
-    }
-}
-
-/// 移除整数后缀 U/L/LL/i/j 以及 C23 位精确整型后缀 wb/uwb.
-fn strip_int_suffix(s: &str) -> &str {
-    crate::tokens::strip_int_suffix(s)
+/// 后缀 U/L/LL 全部忽略. 解不出时 `None` 交给调用点登记诊断 (D61).
+fn parse_int_lit_simple(s: &str) -> Option<i128> {
+    // 多基数 / 后缀规则走 [`crate::cpp::const_text`] 真源; 本侧只额外剥 GNU 虚数后缀
+    // i/I/j/J (真源只认标准整数后缀 u/l)。
+    let t = s.trim_end_matches(|c: char| "iIjJ".contains(c));
+    crate::cpp::const_text::parse_integer_literal_text(t)
 }
 
 /// 移除浮点虚数后缀 (末尾 i/I/j/J), 用于 nud_float.
@@ -736,34 +748,25 @@ fn strip_imag_suffix(s: &str) -> &str {
     s
 }
 
-/// 简易字符串字面量解码: 取首尾引号之间内容, 不解析转义 (A/B 测试
-/// 不依赖字面量内容, 仅比较结构形态).
+/// 字符串字面量解码: 走 [`crate::cpp::const_text::decode_string_escapes`] 真源。
+///
+/// 旧实现完全不解析转义 (仅剔引号), 于是 `"a\nb"` 在这里是 4 字节而真源是 2。
 fn parse_str_simple(raw: &str) -> Vec<u8> {
     let inner = if raw.len() >= 2 { &raw[1..raw.len() - 1] } else { raw };
-    inner.as_bytes().to_vec()
+    crate::cpp::const_text::decode_string_escapes(inner)
 }
 
-/// 简易字符字面量解码: 单字节 ASCII, \\n \\t 等标准转义.
+/// 字符字面量解码: 转义表与折叠规则均走真源 (见 [`parse_str_simple`])。
+///
+/// 旧实现是第九份手写 `match`: 只认 5 种转义, `\a \b \f \v`、八进制、多字符
+/// 常量全部落到 `_ => bytes[1]` 而**静默得到错值** (实测 `'\a'` 得 97 而 g++ 是 7)。
 fn parse_char_lit_simple(raw: &str) -> u32 {
     let inner = if raw.len() >= 3 { &raw[1..raw.len() - 1] } else { raw };
-    let bytes = inner.as_bytes();
-    if bytes.is_empty() {
-        return 0;
+    let mut val: u32 = 0;
+    for &b in &crate::cpp::const_text::decode_string_escapes(inner) {
+        val = (val << 8) | u32::from(b);
     }
-    if bytes[0] == b'\\' && bytes.len() >= 2 {
-        match bytes[1] {
-            b'n' => b'\n' as u32,
-            b't' => b'\t' as u32,
-            b'r' => b'\r' as u32,
-            b'\\' => b'\\' as u32,
-            b'\'' => b'\'' as u32,
-            b'"' => b'"' as u32,
-            b'0' => 0,
-            _ => bytes[1] as u32,
-        }
-    } else {
-        bytes[0] as u32
-    }
+    val
 }
 
 // 单元测试

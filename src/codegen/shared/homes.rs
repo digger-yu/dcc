@@ -584,7 +584,7 @@ mod tests {
              \x20 for (register int i asm(\"rbx\"); i < 2; i++) { }\n\
              \x20 int t = ({ register int j asm(\"rbx\"); j; });\n\
              \x20 auto int nf(void){ register int k asm(\"rbx\"); return k; }\n\
-             \x20 return t + nf() + i;\n\
+             \x20 return t + nf();\n\
              }\n",
         );
         let diags = check_program_homes(Arch::AArch64, &prog);

@@ -18,6 +18,17 @@ use crate::ssa::ir::{Function, Inst, InstKind, Operand, Phi, SsaVar, Terminator}
 use crate::ssa::lower::{collect_local_decls, insert_label_phis, insert_loop_phis, lower_lvalue};
 use crate::ssa::structure::is_structured;
 
+/// D65/D66: 字符串字面量的**元素类型** —— 从它自己的 AST 类型取出, 交给
+/// [`Operand::Str`] (那条操作数带着元素类型, 重建出的 `Array(elem, n)` 才有正确的
+/// 下标步长)。`Expr::String` 的 `ty` 在两条链上分别是 `char[N]` (C 前端) 与
+/// `T*` (C++ native, 已按 [array-to-pointer] 退化); 都不认时按 `char`, 与改前一致。
+fn string_elem_ty(ty: &Type) -> Type {
+    match ty {
+        Type::Array(q, _) | Type::Ptr(q) => q.base.clone(),
+        _ => Type::Char,
+    }
+}
+
 /// label BB 名的前缀。**定义只有一份**：生产点是 [`label_bb_name`]，消费点是
 /// [`source_label_of`]。
 pub const LABEL_BB_PREFIX: &str = "label.";
@@ -730,6 +741,13 @@ impl Builder {
                 return got;
             }
         }
+        // 表达式整体被丢掉了 (复合字面量 / 语句表达式 / `void` 表达式 …): 返回的是
+        // `Operand::Void`, 补不出正确的值 —— 硬物化只会造出一条 `Void + 0` 的假指令,
+        // 把「没降级」伪装成「已算出」。放弃本函数的 SSA 化, 退回 AST 通道。
+        if matches!(got, Operand::Void) {
+            self.unsupported("表达式整体被丢弃, 初始化目标补不出值");
+            return got;
+        }
         // 其余情形补一次物化, 用与上面 `Expr::Int` / `Expr::Float` 分支同一份
         // 「copy 形态」(`x + 0`): 重建端的 `infer_binop_type` 已保留 `ptr ± int`
         // (含函数名衰减) 的指针类型, 不会把 64 位地址按 `Int` 截断。
@@ -794,10 +812,12 @@ impl Builder {
                 }
                 Operand::Float(*c, ty.clone())
             },
-            Expr::String { data, .. } => Operand::Str(data.clone()),
+            // 本地 IR 的 `Operand::Str` 带元素类型（数组下标步长靠它），`string_elem_ty`
+            // 同时认 C 前端的 `char[N]` 与 C++ native 的 `T*`；上游一元组形状不适用。
+            Expr::String { data, ty, .. } => Operand::Str(data.clone(), string_elem_ty(ty)),
             Expr::Char { v, ty, .. } => {
-                // 字符常量同样落进无类型的 `Operand::Int`: `'a'` 在 C 里是 `int`, 但
-                // L'…' / u8'…' 的原始类型不同, 一并记账。
+                // 上游：字符常量落无类型的 `Operand::Int`，但 L'…' / u8'…' 的
+                // 原始类型不同，一并记进 `const_int_ty` 表（该 API 本地 `ssa::ir` 已有）。
                 self.func.note_const_int_ty(*v, ty);
                 Operand::Int(*v)
             },
@@ -1815,7 +1835,10 @@ impl Builder {
                         },
                         Ok(crate::const_eval::ConstValue::Str { data, .. })
                         | Ok(crate::const_eval::ConstValue::Bytes { data, .. }) => {
-                            imm_ops[idx] = Some(Operand::Str(data));
+                            // `Operand::Str` 带**元素类型** ([lex.string]/1)：重建侧按它补
+                            // `char[]`/`char16_t[]` 数组型，缺这一位会把 `u"ab"` 当字节串。
+                            let elem = string_elem_ty(&e.ty());
+                            imm_ops[idx] = Some(Operand::Str(data, elem));
                         },
                         Ok(crate::const_eval::ConstValue::Addr { name, offset: 0 }) => {
                             // `&x` / 数组名 / 函数名。携带**对象类型**（`&x` 的指针层剥掉），

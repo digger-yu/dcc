@@ -18,6 +18,7 @@ use crate::codegen::x86_64::opcode::{
 };
 use crate::codegen::x86_64::Codegen;
 use crate::semantics::ObjectResolver;
+use crate::codegen::x86_64::SlotSec;
 
 /// 生成期新增家超出帧额度的诊断码（与 `report_internal_bug` 同一条上报通道）。
 /// 它是后端不变量破坏，不是用户代码错误；详见 `check_frame_budget`。
@@ -2744,8 +2745,7 @@ impl Codegen {
         b.push(0x25); // SIB: base=101(无) index=100(无) → 纯 disp32
         b.extend_from_slice(&[0, 0, 0, 0]);
         self.emit_insn(&Insn::raw_bytes(&b));
-        self.pending_tls_rels
-            .push((self.pos() - 4, resolved.to_string()));
+        self.pending_tls_rels.push((self.pos() - 4, resolved.to_string(), 0));
     }
 
     /// TLS 标量读：结果与普通全局同一套宽度/符号扩展约定。
@@ -2832,8 +2832,7 @@ impl Codegen {
         b.push(0x80 | ((reg & 7) << 3) | (reg & 7));
         b.extend_from_slice(&[0, 0, 0, 0]);
         self.emit_insn(&Insn::raw_bytes(&b));
-        self.pending_tls_rels
-            .push((self.pos() - 4, resolved.to_string()));
+        self.pending_tls_rels.push((self.pos() - 4, resolved.to_string(), 0));
     }
 
     /// TLS 浮点读（st0 通道）：`fld %fs:disp32`，宽度 4/8/10。
@@ -2898,7 +2897,15 @@ impl Codegen {
         // disp32 的位量必须在**发射之后**取：发射入口可能在本条字节之前插入存出
         // （区内家 的回写），在发射前算出的绝对位置会被整条推前，补丁就落到
         // 上一条指令中间。所有 RIP 发射点统一走「先发射、再按 `pos()-4` 定位」。
-        // 收敛到 typed Lea (rip_relative=true). 输出 [REX.W|REX.R,
+        // `D795`：TLS 对象**不许**拿 `%rip` 当地址。宿主 gcc 同形交的是 local-exec 两笔
+        // （`movq %fs:0,%rax` + `addq $tarr@tpoff,%rax`，重定位 `R_X86_64_TPOFF32`）；
+        // 本站从前发的是 `lea tarr(%rip)` + `R_X86_64_PC32`，而 PC32 对着 TLS 符号会被
+        // 真 ld 解成「`.tbss` 节在镜像里的地址」——那节是 NOBITS，节址又压在 `.dynamic`
+        // 头上，于是 `tarr[2]=6` 写的不是本线程的槽，是动态表（实测 `segfault at 6 ip 6`：
+        // 崩在被踩坏之后的跳转上）。取到地址之后一切照旧（调用方照常 `add $off`）。
+        // 只在 relocatable（交 `.o` 给真 ld）这一侧换形：ET_EXEC 自联那一侧的 TLS 由
+        // `resolve()` 直接把 disp32 补成模板内绝对偏移，与 `emit_tls_fs_setup` 同旧账。
+        // P11 Bucket O7: 收敛到 typed Lea (rip_relative=true). 输出 [REX.W|REX.R,
         // 0x8D, modrm=0x05|((reg&7)<<3), disp32×4] — 与 raw_with_gas 手写逐字节一致.
         let gas = format!("lea {}(%rip), {}", resolved, GAS_REG64[(reg & 15) as usize]);
         let mut insn = Insn::new(
@@ -2939,13 +2946,22 @@ impl Codegen {
         // 一个符号可以同时带其中之一，也可能只有段（非 TLS 的 per-cpu 对象）。
         self.emit_global_seg(&resolved);
         let tls_exec = is_tls && !self.relocatable;
+        // `D795`：relocatable 这一侧的 TLS 直读走 gcc 那一形 `%fs:<sym>@tpoff`
+        // （重定位 `R_X86_64_TPOFF32`）。旧写法交 `mov sym(%rip)` + PC32 ⇒ 读的是
+        // `.tbss` 节址（压在 `.dynamic` 上），值看着对、脚下是错的。
+        // 宽度/符号那一格与下面的 RIP 形同表，只换操作数那一形。
+        if self.relocatable && is_tls {
+            self.emit_tls_load(reg, &resolved, sz, is_signed, 0);
+            return;
+        }
         // 目标寄存器在 ModRM.reg 上，扩展它的是 REX.R(0x04) 而不是 REX.B(0x01)。
         // 写成 0x41 会同时干两件事：reg 字段留在低 8 个（值被写进 %eax），而 r/m 的
         // `mod=00 rm=101`（RIP 相对）被搬成 `(%r13+disp32)` —— 后者止于错寄存器，
         // 前者是静默错值。
-        // 注: ET_EXEC TLS 走 pending_tls_rels (由 resolve() 修补).
-        // ET_REL TLS 走 pending_data_rels + R_X86_64_PC32 (host linker 处理).
-        // FS 段前缀与 RIP-relative 寻址不兼容, 故不使用.
+        // 注: ET_EXEC（自联）TLS 走 pending_tls_rels (由 resolve() 把 disp32 补成模板内偏移);
+        // ET_REL（交 `.o`）TLS 自 `D795` 起走上面那两形 `%fs:<sym>@tpoff`。
+        // 旧注释写的「ET_REL TLS 走 PC32，由 host linker 正确处理」是本站量出来的假前提：
+        // PC32 对着 TLS 符号解到 `.tbss` 节址，那块和 `.dynamic` 重叠，写进去就是坏产物。
         //
         // 收敛到 typed Insn::mov_rm_rip / mov_ext_rip. disp=0 占位,
         // pending 重定位记录 disp32 在指令流中的绝对位置 (pos 即下一字节偏移).
@@ -2985,7 +3001,7 @@ impl Codegen {
         self.emit_insn(&insn);
         let disp32_pos = self.pos() - 4;
         if tls_exec {
-            self.pending_tls_rels.push((disp32_pos, resolved));
+            self.pending_tls_rels.push((disp32_pos, resolved, 0));
         } else {
             self.pending_data_rels.push((disp32_pos, resolved));
         }
@@ -3039,6 +3055,12 @@ impl Codegen {
             .map(|g| (g.size, g.is_tls, g.offset))
             .unwrap_or((8, false, 0));
         let tls_exec = is_tls && !self.relocatable;
+        // `D795`：直写与直读同形（`mov %reg, %fs:<sym>@tpoff`）；`elem_off` 进重定位的
+        // addend —— disp32 字段会被链接器整格覆写，占位值在这里没有意义。
+        if self.relocatable && is_tls {
+            self.emit_tls_store(reg, &resolved, sz, elem_off);
+            return;
+        }
         // 存回方向的**值**寄存器在 ModRM.reg 上，扩展它的是 REX.R(0x04)：
         // 旧代码 sz==1 对 reg>=8 只发全 0 的 0x40（存了 %al 而不是 %r8b），
         // sz==2/4 干脆不发前缀。8 位那支还要兼顾 %spl..%dil（4..7）只需「存在 REX」。
@@ -3063,7 +3085,7 @@ impl Codegen {
         self.emit_insn(&insn);
         let disp32_pos = self.pos() - 4;
         if tls_exec {
-            self.pending_tls_rels.push((disp32_pos, resolved));
+            self.pending_tls_rels.push((disp32_pos, resolved, elem_off));
         } else if elem_off != 0 {
             self.pending_data_rels_with_off
                 .push((disp32_pos, resolved, elem_off));
@@ -3781,6 +3803,42 @@ impl Codegen {
     /// `emit_scalar_to_xmm0_if_needed` 的类型版（单一真源）：只依赖源类型，
     /// 供 `emit_store_scalar_float_at` 一类已经知道 `src_ty` 而不是 `&Expr` 的出口复用。
     pub fn emit_scalar_to_xmm0_if_needed_ty(&mut self, src_ty: &Type, elem_ty: &Type) {
+        if !matches!(elem_ty, Type::Float | Type::Double | Type::LongDouble) {
+            return;
+        }
+        // D336：源是复数而目标是标量浮点 ⇒ 复数交进标量按 GCC 扩展取**实部**，此后
+        // 源就是它的内型（唯一出处 `complex_to_scalar_take_real` 的同一条动作）。
+        // 站上之前这条轴整棵树都没有出处，于是这里把「复数 rvalue」当成「值已在
+        // `xmm0`」—— 而那里面躺着的其实是复数物化序列**最后**一条指令留下的虚部
+        // （实测 `double d = vc;` 得 2.5，gcc 得实部 3.7）。
+        let src_owned;
+        let src_ty = match src_ty {
+            Type::Complex(inner) => {
+                self.emit_complex_real_to_own_channel(0, &inner.base);
+                if matches!(&inner.base, Type::LongDouble) {
+                    // 实部按内型住在 `st(0)`，目标是 SSE 通道 ⇒ 换轨（`movsd` 读
+                    // 不到 x87 栈上的 80-bit 值）。换轨完成即交付结束 —— 下面的
+                    // 「`long double` 源 ⇒ 再换一次轨」那条同源判据此时不能再触发,
+                    // 否则第二次 `fstp qword` 读的是空 x87 栈 (实测 `double x = vcl;`
+                    // 的声明初值从 3.7 变成 0)。Float 目标按目标宽度单步舍入,
+                    // 与 `emit_store_scalar_float_at` 同一条。
+                    match elem_ty {
+                        Type::Float => {
+                            self.emit_x87_to_xmm0_f32();
+                            return;
+                        },
+                        Type::Double => {
+                            self.emit_x87_to_xmm0();
+                            return;
+                        },
+                        _ => {},
+                    }
+                }
+                src_owned = inner.base.clone();
+                &src_owned
+            },
+            s => s,
+        };
         let expr_is_float = matches!(
             src_ty,
             Type::Float | Type::Double | Type::LongDouble | Type::Complex(_) | Type::Imaginary(_)
@@ -3792,6 +3850,16 @@ impl Codegen {
         if matches!(elem_ty, Type::Float128) {
             self.emit_to_float128(src_ty);
             return;
+        }
+        // D338：目标在 x87 通道（`long double`）而值此刻不在那里 —— 换轨到 `st(0)`，
+        // 由调用方随后的 `fstp tbyte` 落槽。这条臂站上之前不存在，于是**声明初始化**
+        // 这一份拷贝把 f32/f64（或整数）留在 SSE 侧，`gen_float_store` 从 `st(0)`
+        // 取到的是栈上残留：实测 `long double a = dd;` 得 `-nan`（gcc 给 3.5）、
+        // `long double a = 5;` 同样 `-nan`。赋值 / 返回 / 实参三形本来就对 ——
+        // 它们走 `emit_store_scalar_float_at` 与 `emit_operand_to_st0`（那条
+        // 「双通道交界唯一入口」），漏的只有声明初始化这一份。
+        if matches!(elem_ty, Type::LongDouble) && !self.float_in_st0(src_ty) {
+            self.emit_operand_to_st0(src_ty, 0);
         }
         if !matches!(elem_ty, Type::Float | Type::Double | Type::LongDouble) {
             return;
@@ -3809,7 +3877,11 @@ impl Codegen {
         // 整数表达式>` 静默变成 NaN/垃圾。整数源也一并在此转成 st(0)。
         // 通道约定见 emit_operand_to_st0 的文档。
         if matches!(elem_ty, Type::LongDouble) {
-            self.emit_operand_to_st0(src_ty, 0);
+            // 值到这一步**已经**在 st(0): 源本来就在那里 (`float_in_st0`) 时上面
+            // 那一笔不触发; 否则它刚刚完成换轨。此处再调一次 `emit_operand_to_st0`
+            // 会把 f32/f64 源**第二次**压栈 —— 每次调用漏一个 x87 栈项, 8 次后
+            // x87 溢出, 后续 `fstp tbyte` 写入 indefinite QNaN (实测
+            // `complex_inner_matrix.c` 的 ASSIGN-lf/ld/li 全成 `-nan`)。
             return;
         }
         if expr_is_float {
@@ -4956,6 +5028,23 @@ impl Codegen {
             self.mov(dst, 0);
         }
     }
+    /// `mov dst, [base]` —— 宽 8 字节的寄存器间接加载。
+    ///
+    /// 与 `emit_mov_from_mem` (基址固定 rdi) 的唯一差别是基址由调用方给;
+    /// `base` 为 rsp/rbp (含 r12/r13) 时由 `emit_reg_indirect_modrm` 补 SIB /
+    /// disp32=0。宽度不做裁剪: 调用方 (如 D136 的「≤8 聚合 rvalue 按数据交付」)
+    /// 依赖的正是**定宽 8 字节**读, 与同处的定宽 8 字节写对称。
+    pub(crate) fn emit_load_qword_indirect(&mut self, dst: u8, base: u8) {
+        let mut rex = 0x48u8;
+        if dst >= 8 {
+            rex |= 0x04; // REX.R
+        }
+        if base >= 8 {
+            rex |= 0x01; // REX.B
+        }
+        self.emit(&[rex, 0x8B]);
+        self.emit_reg_indirect_modrm(dst, base);
+    }
     pub(crate) fn emit_mov_rcx_r10(&mut self, inner_sz: i64) {
         let width = if inner_sz == 8 { Width::B64 } else { Width::B32 };
         self.emit_insn(&Insn::mov_rm_reg(width, 1, 10));
@@ -5183,7 +5272,7 @@ impl Codegen {
     }
     pub(crate) fn emit_string_ptr_slot(
         &mut self,
-        rel: Option<(u64, Option<usize>)>,
+        rel: Option<(u64, SlotSec)>,
         data: &[u8],
         rodata_slots: bool,
     ) -> Vec<u8> {
@@ -5197,9 +5286,9 @@ impl Codegen {
         let mut slot = vec![0u8; 8];
         if let Some((off, sec)) = rel {
             if self.relocatable {
-                // `Some(usize::MAX)` = 槽本身就在 `.rodata` 里（compound literal 内部），
+                // `SlotSec::Rodata` = 槽本身就在 `.rodata` 里（compound literal 内部），
                 // 必须走 `.rela.rodata`；当成 `extra_sections` 下标用会越界 panic。
-                if matches!(sec, Some(v) if v == usize::MAX) {
+                if matches!(sec, SlotSec::Rodata) {
                     self.pending_rodata_rels.push((
                         off,
                         ".rodata".to_string(),

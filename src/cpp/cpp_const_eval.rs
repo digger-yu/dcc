@@ -115,7 +115,10 @@ const MAX_CONSTEXPR_LOOP_ITERATIONS: usize = 100_000;
 #[derive(Debug, Clone, Default)]
 struct LocalsStack {
     /// 由外向内的作用域帧; 始终至少保留一帧 (见 [`LocalsStack::new`]).
-    frames: Vec<HashMap<String, i128>>,
+    ///
+    /// D320: 帧里存的是 [`ConstVal`] 而不是 `i128` —— 形参 `const char *s` 绑定的
+    /// 是一个**指针值**, 用整数装它就是把地址当值交付 (见 [`ConstVal`] 的说明)。
+    frames: Vec<HashMap<String, ConstVal>>,
 }
 
 impl LocalsStack {
@@ -129,7 +132,7 @@ impl LocalsStack {
     /// 以外部已知常量为顶层帧建栈 (克隆, 因此 callee 的改写不回流).
     fn with_base(base: &HashMap<String, i128>) -> Self {
         Self {
-            frames: vec![base.clone()],
+            frames: vec![base.iter().map(|(k, v)| (k.clone(), ConstVal::Int(*v))).collect()],
         }
     }
 
@@ -147,19 +150,19 @@ impl LocalsStack {
     }
 
     /// 由内向外查名字.
-    fn lookup(&self, name: &str) -> Option<i128> {
+    fn lookup(&self, name: &str) -> Option<ConstVal> {
         self.frames.iter().rev().find_map(|f| f.get(name).copied())
     }
 
     /// 在当前最内层帧声明一个变量 (同名即屏蔽外层).
-    fn declare(&mut self, name: String, value: i128) {
+    fn declare(&mut self, name: String, value: ConstVal) {
         if let Some(frame) = self.frames.last_mut() {
             frame.insert(name, value);
         }
     }
 
     /// 向已存在的绑定写入 (落在声明它的那一帧); 未找到返回 false.
-    fn assign_existing(&mut self, name: &str, value: i128) -> bool {
+    fn assign_existing(&mut self, name: &str, value: ConstVal) -> bool {
         for frame in self.frames.iter_mut().rev() {
             if frame.contains_key(name) {
                 frame.insert(name.to_string(), value);
@@ -170,7 +173,7 @@ impl LocalsStack {
     }
 
     /// 赋值: 已有绑定则改写, 否则在当前最内层帧新建.
-    fn assign_or_declare(&mut self, name: &str, value: i128) {
+    fn assign_or_declare(&mut self, name: &str, value: ConstVal) {
         if !self.assign_existing(name, value) {
             self.declare(name.to_string(), value);
         }
@@ -180,7 +183,7 @@ impl LocalsStack {
     ///
     /// constexpr 函数体内变量数量很小, 这里 O(变量数) 的克隆不是热路径瓶颈,
     /// 换来的是"表达式求值只有一种入口 (`eval_cpp_const`)"的单一真源.
-    fn merged(&self) -> HashMap<String, i128> {
+    fn merged(&self) -> HashMap<String, ConstVal> {
         let mut out = HashMap::new();
         for frame in self.frames.iter() {
             for (k, v) in frame {
@@ -203,7 +206,7 @@ enum StmtFlow {
     /// 待外层循环消费的 `continue;`
     Continue,
     /// `return value;`
-    Return(i128),
+    Return(ConstVal),
 }
 
 // 语句层求值的返回语义 (贯穿本模块 `eval_*` 系列, 类型即 `ConstEvalResult`):
@@ -286,6 +289,27 @@ fn assign_base_op(op: BinOpKind) -> Option<BinOpKind> {
 /// i64 端点好于 panic (解释器不得因常量溢出而中断整次编译).
 fn i128_to_i64(v: i128) -> i64 {
     i64::try_from(v).unwrap_or_else(|_| if v.is_negative() { i64::MIN } else { i64::MAX })
+}
+
+/// 移动一个值: 整数加 delta, 指针移动 delta 个**元素**, 空指针只能加 0。
+///
+/// 三个分支各自对应 C++ 的一条规则, 而不是「把地址当整数算」的捷径:
+/// 指针 `p + k` 的定义域是同一对象内的位置, 越界由 [`ConstMem::elem`] 在读侧挡下。
+fn shift_val(v: ConstVal, delta: i128, positive: bool) -> ConstEvalResult<ConstVal> {
+    let d = i64::try_from(delta)
+        .map_err(|_| format!("constexpr offset {delta} does not fit an element index"))?;
+    let d = if positive { d } else { -d };
+    match v {
+        ConstVal::Int(x) => Ok(ConstVal::Int(x.wrapping_add(i128::from(d)))),
+        ConstVal::Ptr { obj, off } => Ok(ConstVal::Ptr { obj, off: off + d }),
+        ConstVal::Null => {
+            if d == 0 {
+                Ok(ConstVal::Null)
+            } else {
+                Err("arithmetic on a null pointer is not a constant expression".to_string())
+            }
+        },
+    }
 }
 
 /// 造一个整型字面量节点 (宽度适配见 [`i128_to_i64`]).
@@ -411,6 +435,12 @@ pub struct ConstexprContext<'a> {
     max_recursion_depth: usize,
     /// Track violations (consteval calls at runtime)
     pub violations: Vec<ConstevalViolation>,
+    /// D320: 本次求值的**对象表** (字符串字面量 / 具名数组的内容)。
+    /// 归属 context 而不是每次调用新建, 折叠出的指针值才能在同一次求值里一致比较。
+    pub mem: ConstMem,
+    /// 折叠出的**指针值**需要在表达式树里占一个节点: 解释器把它登记成作用域栈里的
+    /// 一个合成名字, 节点用 `Ident(合成名)` 表示 (计数器保证同一轮内不重名)。
+    synth_seq: usize,
 }
 
 impl<'a> ConstexprContext<'a> {
@@ -423,6 +453,8 @@ impl<'a> ConstexprContext<'a> {
             current_depth: 0,
             max_recursion_depth: 64,
             violations: Vec::new(),
+            mem: ConstMem::default(),
+            synth_seq: 0,
         }
     }
 
@@ -440,6 +472,8 @@ impl<'a> ConstexprContext<'a> {
             current_depth: 0,
             max_recursion_depth: 64,
             violations: Vec::new(),
+            mem: ConstMem::default(),
+            synth_seq: 0,
         }
     }
 
@@ -457,6 +491,8 @@ impl<'a> ConstexprContext<'a> {
             current_depth: 0,
             max_recursion_depth: 64,
             violations: Vec::new(),
+            mem: ConstMem::default(),
+            synth_seq: 0,
         }
     }
 
@@ -625,6 +661,21 @@ impl ConstexprContext<'_> {
         func: &ConstexprFunction,
         args: &[i128],
     ) -> ConstEvalResult<i128> {
+        let vals: Vec<ConstVal> = args.iter().copied().map(ConstVal::Int).collect();
+        self.eval_constexpr_function_body_val(func, &vals)?
+            .as_int()
+            .ok_or_else(|| {
+                format!("constexpr function '{}' returns a pointer, not an integer", func.name)
+            })
+    }
+
+    /// [`Self::eval_constexpr_function_body`] 的**带值类型**版: 实参与返回值都可以是
+    /// 指针 ([expr.const]/5 读已知内容的对象正是靠它)。
+    pub fn eval_constexpr_function_body_val(
+        &mut self,
+        func: &ConstexprFunction,
+        args: &[ConstVal],
+    ) -> ConstEvalResult<ConstVal> {
         // Check recursion limit before entering
         self.check_recursion_limit(&func.name)?;
 
@@ -718,7 +769,8 @@ impl ConstexprContext<'_> {
                 // 报错 —— 静默跳过会让后续语句在一条不存在的绑定上继续跑.
                 let value = match init_expr {
                     Some(init) => self.eval_expr_required(init, sc)?,
-                    None => 0,
+                    // [dcl.init]/7: 无初始化式按值初始化, 标量即 0。
+                    None => ConstVal::Int(0),
                 };
                 sc.declare(name.clone(), value);
                 Ok(StmtFlow::Finish)
@@ -733,8 +785,10 @@ impl ConstexprContext<'_> {
 
             CppStmt::Adjust { name, delta } => {
                 // 未声明过的名字按 0 起算 (解释器保持宽容; 真实诊断属于 sema)
-                let cur = sc.lookup(name).unwrap_or(0);
-                sc.assign_or_declare(name, cur.wrapping_add(*delta));
+                // `++s` 对指针是**移动一个元素**, 不是给地址加一 —— 与复合赋值
+                // `s += k` 共用 [`shift_val`], 两侧不可能算出不同的偏移。
+                let next = shift_val(sc.lookup(name).unwrap_or(ConstVal::Int(0)), *delta, true)?;
+                sc.assign_or_declare(name, next);
                 Ok(StmtFlow::Finish)
             },
 
@@ -787,7 +841,7 @@ impl ConstexprContext<'_> {
         match expr {
             Some(e) => Ok(StmtFlow::Return(self.eval_expr_required(e, sc)?)),
             // void return: 统一以 0 交付 (与旧实现一致)
-            None => Ok(StmtFlow::Return(0)),
+            None => Ok(StmtFlow::Return(ConstVal::Int(0))),
         }
     }
 
@@ -845,15 +899,36 @@ impl ConstexprContext<'_> {
         kind: &MutKind,
         sc: &mut LocalsStack,
     ) -> ConstEvalResult<()> {
-        let current = sc.lookup(name).unwrap_or(0);
+        let current = sc.lookup(name).unwrap_or(ConstVal::Int(0));
         let next = match kind {
-            MutKind::Delta(delta) => current.wrapping_add(*delta),
+            MutKind::Delta(delta) => shift_val(current, *delta, true)?,
             MutKind::Set(rhs) => self.eval_expr_required(rhs, sc)?,
             MutKind::Compound(base, rhs) => {
-                // 合成 `current op <rhs>` 后交给 legacy 求值器: 除零 / 移位越界
+                // 指针的 `p += k` / `p -= k` 与 `++p` 同一条规则 (移动元素), 不能
+                // 把地址折进 `int_lit_expr` 交给整数求值器 —— 那正是「拿句柄当值」。
+                if let ConstVal::Ptr { .. } | ConstVal::Null = current {
+                    if matches!(base, BinOpKind::Add | BinOpKind::Sub) {
+                        let k = self.eval_expr_required(rhs, sc)?.as_int().ok_or_else(|| {
+                            "pointer arithmetic needs an integer operand".to_string()
+                        })?;
+                        return shift_val(current, k, matches!(base, BinOpKind::Add))
+                            .map(|v| {
+                                sc.assign_or_declare(name, v);
+                            });
+                    }
+                    return Err(
+                        "a pointer value cannot be used as the operand of this operator".to_string(),
+                    );
+                }
+                // 合成 `current op <rhs>` 后交给既有求值器: 除零 / 移位越界
                 // 等边界语义与纯表达式折叠保持同一份真源.
-                let combined =
-                    CppExpr::BinOp(*base, Box::new(int_lit_expr(current)), Box::new(rhs.clone()));
+                let combined = CppExpr::BinOp(
+                    *base,
+                    Box::new(int_lit_expr(current.as_int().ok_or_else(|| {
+                        format!("'{name}' is a pointer, not an integer")
+                    })?)),
+                    Box::new(rhs.clone()),
+                );
                 self.eval_expr_required(&combined, sc)?
             },
         };
@@ -865,7 +940,7 @@ impl ConstexprContext<'_> {
     /// 分支里的副作用会静默丢失). 条件为 0 即假, 非 0 即真.
     fn eval_branch_taken(&mut self, cond: &CppExpr, sc: &mut LocalsStack) -> ConstEvalResult<bool> {
         let value = self.eval_expr_required(cond, sc)?;
-        Ok(value != 0)
+        Ok(value.truthy() != 0)
     }
 
     /// `for (init; cond; step) body` —— 与 C++ 一致的迭代顺序:
@@ -1032,15 +1107,23 @@ impl ConstexprContext<'_> {
     ///
     /// 返回 `Ok(None)` 表示"折叠后仍非常量" (legacy 语义, 不新增错误);
     /// `Err` 只在命中 func_table 但被调函数无法完成求值时出现.
-    fn eval_expr_in(&mut self, e: &CppExpr, sc: &mut LocalsStack) -> ConstEvalResult<Option<i128>> {
+    fn eval_expr_in(
+        &mut self,
+        e: &CppExpr,
+        sc: &mut LocalsStack,
+    ) -> ConstEvalResult<Option<ConstVal>> {
         let folded = self.fold_constexpr_calls(e, sc)?;
         let merged = sc.merged();
-        Ok(eval_cpp_const(&folded, &merged))
+        Ok(eval_const_val(&folded, &merged, &mut self.mem))
     }
 
     /// 求值表达式并要求它**必须**是常量 (用于影响结果的语境: 初始化式 /
     /// 分支与循环条件 / return 表达式 / 复合赋值的右值).
-    fn eval_expr_required(&mut self, e: &CppExpr, sc: &mut LocalsStack) -> ConstEvalResult<i128> {
+    fn eval_expr_required(
+        &mut self,
+        e: &CppExpr,
+        sc: &mut LocalsStack,
+    ) -> ConstEvalResult<ConstVal> {
         let value = self.eval_expr_in(e, sc)?;
         match value {
             Some(v) => Ok(v),
@@ -1061,7 +1144,7 @@ impl ConstexprContext<'_> {
         callee: &CppExpr,
         args: &[CppExpr],
         sc: &mut LocalsStack,
-    ) -> ConstEvalResult<Option<i128>> {
+    ) -> ConstEvalResult<Option<ConstVal>> {
         // `func_table` 是 `Option<&'a HashMap<_>>` (Copy), 先拷出来再借 `&mut self`,
         // 否则表的不可变借用会穿过递归调用链, 借用检查器不允许.
         let table = match self.func_table {
@@ -1077,7 +1160,7 @@ impl ConstexprContext<'_> {
             None => return Ok(None),
         };
         // 实参先求成常量; 任一实参不是常量 → 这次调用无法折叠 (交回 legacy 语义)
-        let mut arg_values: Vec<i128> = Vec::with_capacity(args.len());
+        let mut arg_values: Vec<ConstVal> = Vec::with_capacity(args.len());
         for a in args {
             let value = self.eval_expr_in(a, sc)?;
             match value {
@@ -1086,7 +1169,7 @@ impl ConstexprContext<'_> {
             }
         }
         // 深度上限与被调入口共用同一份实现 (check_recursion_limit + enter/exit_call)
-        let value = self.eval_constexpr_function_body(func, &arg_values)?;
+        let value = self.eval_constexpr_function_body_val(func, &arg_values)?;
         Ok(Some(value))
     }
 
@@ -1105,7 +1188,7 @@ impl ConstexprContext<'_> {
             CppExpr::Call(callee, args) => {
                 let folded_callee = self.fold_constexpr_calls(callee, sc)?;
                 if let Some(v) = self.try_eval_constexpr_call(&folded_callee, args, sc)? {
-                    return Ok(int_lit_expr(v));
+                    return Ok(self.materialize(v, sc));
                 }
                 let mut folded_args = Vec::with_capacity(args.len());
                 for a in args {
@@ -1129,7 +1212,8 @@ impl ConstexprContext<'_> {
             CppExpr::Ternary { cond, then, els } => {
                 let folded_cond = self.fold_constexpr_calls(cond, sc)?;
                 // 条件已可判定 → 整棵三元式就是真正被求值的那一支
-                let taken = eval_cpp_const(&folded_cond, &sc.merged()).map(|c| c != 0);
+                let taken = eval_const_val(&folded_cond, &sc.merged(), &mut self.mem)
+                    .map(|c| c.truthy() != 0);
                 if let Some(branch) = taken {
                     let keep = if branch { then } else { els };
                     return self.fold_constexpr_calls(keep, sc);
@@ -1181,6 +1265,26 @@ impl ConstexprContext<'_> {
         Ok(folded)
     }
 
+    /// 把一个求出来的值**放回表达式树**: 整数换成字面量叶子, 指针/空指针登记成一个
+    /// 合成名字。
+    ///
+    /// 为什么需要合成名字而不是把地址塞进字面量: 树里只有一个整型叶子节点, 用它的
+    /// 数值编码地址就等于在 `(long)p` 这类语境里把一个错值交给下游 (见 [`ConstVal`]
+    /// 的说明)。合成名写进**本次求值专用**的作用域栈, 只有同一次求值的
+    /// [`eval_const_val`] 看得见它, 因此既不会污染用户可见的名字空间
+    /// (`__dcc_cptr_` 前缀在本项目所有源里都不可能出现), 也不会跨调用泄漏。
+    fn materialize(&mut self, v: ConstVal, sc: &mut LocalsStack) -> CppExpr {
+        match v {
+            ConstVal::Int(x) => int_lit_expr(x),
+            _ => {
+                let name = format!("__dcc_cptr_{}", self.synth_seq);
+                self.synth_seq += 1;
+                sc.declare(name.clone(), v);
+                CppExpr::Ident(name)
+            },
+        }
+    }
+
     /// `&&` / `||` 的左侧若已决定整体结果, 返回该结果 (0/1); 否则 None.
     fn short_circuit_result(
         &self,
@@ -1193,7 +1297,8 @@ impl ConstexprContext<'_> {
         if !is_land && !is_lor {
             return None;
         }
-        let lhs_value = eval_cpp_const(folded_lhs, &sc.merged())?;
+        let lhs_value = eval_const_val(folded_lhs, &sc.merged(), &mut ConstMem::default())?
+            .truthy();
         // `0 && <anything>` 必为 0; `1 || <anything>` 必为 1
         if (is_land && lhs_value == 0) || (is_lor && lhs_value != 0) {
             Some((!is_land) as i128)
@@ -1214,6 +1319,72 @@ impl ConstexprContext<'_> {
 /// 透传进来 (本函数与 `eval_cpp_const` 目前无 target 上下文).
 /// 与 legacy 路径 `Lower::ty_size` 采用同一假设。
 fn sizeof_mangle_type(ty: &crate::cpp::mangle::MangleType) -> Option<i128> {
+    sizeof_mangle_type_with(ty, &mut |_| None)
+}
+
+/// [`alignof_mangle_type`] 的**布局感知版** ([expr.alignof])。
+///
+/// 结构与 [`sizeof_mangle_type_with`] 完全同形：标量/指针/数组/引用/复数的**形状**只有
+/// 这一处，落到 `_ => complete(other)` 的类/模板才交给调用方的布局回调（类对齐的真源是
+/// `ClassAbi::align`，parse 期还不存在）。
+///
+/// 与尺寸表**不能**互相代替的三处，逐条实测过 g++（x86-64 SysV）：
+/// * 引用取**所指类型**的对齐（[expr.alignof]/3）：`alignof(int&)` = 4，而引用对象作为
+///   字段占 8 字节是布局层的另一个问题；
+/// * 数组层的对齐是**元素**的对齐，`alignof(int[4])` 是 4 而不是尺寸 16；
+/// * `_Complex T` 的对齐是**内型**的对齐，不是分量的两倍：`_Complex long double`
+///   尺寸 32 而对齐 16；
+/// * `long double`/`__int128` 是 16（与尺寸同值纯属本 ABI 的巧合，不是规则）。
+pub fn alignof_mangle_type_with(
+    ty: &crate::cpp::mangle::MangleType,
+    complete: &mut dyn FnMut(&crate::cpp::mangle::MangleType) -> Option<i128>,
+) -> Option<i128> {
+    use crate::cpp::mangle::MangleType;
+    // [expr.alignof]/1: 操作数必须是**完整对象类型**。`void` 与函数类型不是对象
+    // 类型 (`alignof (void)` g++ 四档 std 全拒); 三者 (parse / sema / 链接期)
+    // 共用本座, 所以在这一处拒绝, 别处不再重判。
+    if matches!(ty, MangleType::Void | MangleType::Function { .. }) {
+        return None;
+    }
+    match ty {
+        MangleType::Bool | MangleType::Char | MangleType::Schar | MangleType::Uchar => Some(1),
+        MangleType::Short | MangleType::Ushort | MangleType::Char16 => Some(2),
+        MangleType::Int | MangleType::Uint | MangleType::Float | MangleType::Wchar | MangleType::Char32 => Some(4),
+        MangleType::Long
+        | MangleType::Ulong
+        | MangleType::LongLong
+        | MangleType::UlongLong
+        | MangleType::Double
+        | MangleType::Pointer { .. } => Some(8),
+        MangleType::LongDouble | MangleType::Int128 | MangleType::UInt128 => Some(16),
+        // [expr.alignof]/3: 引用类型的对齐是**所指类型**的对齐。
+        MangleType::Reference { to, .. } | MangleType::RvalueReference { to, .. } => {
+            alignof_mangle_type_with(to, complete)
+        },
+        // `_Complex T` 的对齐 = T 的对齐（尺寸才是两倍，见上）。
+        MangleType::Complex(inner) => alignof_mangle_type_with(inner, complete),
+        MangleType::Array(elem, _) => alignof_mangle_type_with(elem, complete),
+        other => complete(other),
+    }
+}
+
+/// [`alignof_mangle_type_with`] 的 parse 期口径（没有布局可问，类形折不出）。
+fn alignof_mangle_type(ty: &crate::cpp::mangle::MangleType) -> Option<i128> {
+    alignof_mangle_type_with(ty, &mut |_| None)
+}
+
+/// [`sizeof_mangle_type`] 的**布局感知版** ([expr.sizeof])。
+///
+/// WHY 需要回调而不是就地再写一张表: 类/union/枚举/typedef 的尺寸真源在布局层
+/// (`ClassAbi::size`), 而布局要到 native 发射前才存在 —— parse 期根本没有。
+/// 于是「哪些形状能折」这条判定必须只有**一处**: 结构 (标量宽度、指针、数组
+/// `元素尺寸 × 边界`) 全在本函数, 落到 `_ => None` 的复杂类型才交给 `complete`。
+/// parse 期传 `|_| None` (与旧行为逐字一致), 链接期初值折叠传布局版
+/// (见 `native.rs` 的 `StaticInitLayout::size_of_mangle`)。
+pub fn sizeof_mangle_type_with(
+    ty: &crate::cpp::mangle::MangleType,
+    complete: &mut dyn FnMut(&crate::cpp::mangle::MangleType) -> Option<i128>,
+) -> Option<i128> {
     use crate::cpp::mangle::MangleType;
     match ty {
         MangleType::Bool | MangleType::Char | MangleType::Schar | MangleType::Uchar => Some(1),
@@ -1225,96 +1396,314 @@ fn sizeof_mangle_type(ty: &crate::cpp::mangle::MangleType) -> Option<i128> {
         | MangleType::UlongLong
         | MangleType::Double => Some(8),
         MangleType::LongDouble => Some(16),
-        MangleType::Pointer(_) | MangleType::Reference(_) => Some(8),
-        MangleType::Array(elem, n) => sizeof_mangle_type(elem).map(|s| s * *n as i128),
+        // GCC 扩展 `__int128` / `unsigned __int128`: 16 字节 (与布局层
+        // `type_size_align` 的 `Integer{bits:128}` 一致)。
+        MangleType::Int128 | MangleType::UInt128 => Some(16),
+        // `wchar_t` 是独立内建类型 ([basic.fundamental]/3), x86-64 SysV 下 4 字节。
+        MangleType::Wchar => Some(4),
+        MangleType::Char16 => Some(2),
+        MangleType::Char32 => Some(4),
+        MangleType::Pointer { .. } => Some(8),
+        // [expr.sizeof]/5: 作用于引用时结果是**所指类型**的大小 (`sizeof(int&)`
+        // 是 4, 不是引用对象自身的 8 字节存储 —— 那是字段布局的问题, 两码事)。
+        MangleType::Reference { to, .. } => sizeof_mangle_type_with(to, complete),
+        // `_Complex T` = 两个 T 分量 (与布局层 `type_size_align` 同式)。
+        MangleType::Complex(inner) => {
+            sizeof_mangle_type_with(inner, complete).map(|s| s * 2)
+        },
+        MangleType::Array(elem, n) => {
+            sizeof_mangle_type_with(elem, complete).map(|s| s * *n as i128)
+        },
+        other => complete(other),
+    }
+}
+
+// ============================================================================
+// D320: 常量求值的**对象模型** ([expr.const]/5)
+// ============================================================================
+
+/// 编译期求值时一个「内容已知的对象」 ([expr.const]/2.11: 求值可以读它的值)。
+///
+/// 存**元素值**而不是字节: `int a[2] = {1, 2}` 的两个元素是 `1`/`2`, `"ab"` 的三个
+/// 元素是 `'a'`/`'b'`/`0`。于是指针偏移一律以**元素**为单位 —— 与 C++ 的 `p + n`
+/// 同口径, 也因此不必在这里复制第二张类型宽度表 (尺寸的唯一真源仍是
+/// [`sizeof_mangle_type_with`])。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConstObject {
+    pub elems: Vec<i128>,
+}
+
+/// 编译期的一个**值**: 整数、指向已知内容对象的指针 (对象 id + 元素偏移), 或空指针。
+///
+/// 为什么不是一个 `i128`: 把指针编码成整数, 就必须让每一个整数语境都能认出「这里
+/// 其实是个地址」并拒绝它 —— 而 [`eval_cpp_const`] 现在对 `Cast` 是**剥壳直取内层**,
+/// `(long)"abc"` 这种非常量表达式就会拿到一个句柄当值交付出去。静默错值正是本项目
+/// 反复钉的红线, 所以值本身必须带上「我是地址」这一位。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConstVal {
+    Int(i128),
+    Ptr { obj: u32, off: i64 },
+    /// `nullptr` / 值为 0 的指针常量。解引用它不是常量表达式, 因此**不**是 `Ptr`。
+    Null,
+}
+
+impl ConstVal {
+    /// 只有整数结果才取得出 —— 指针/空指针在这里就是「不是整型常量表达式」。
+    pub fn as_int(self) -> Option<i128> {
+        match self {
+            ConstVal::Int(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn as_ptr(self) -> Option<(u32, i64)> {
+        match self {
+            ConstVal::Ptr { obj, off } => Some((obj, off)),
+            _ => None,
+        }
+    }
+
+    /// [conv.bool]: 指针的非 0 判定 —— 已知内容的对象恒非空, `nullptr` 为空。
+    fn truthy(self) -> i128 {
+        match self {
+            ConstVal::Int(v) => v,
+            ConstVal::Ptr { .. } => 1,
+            ConstVal::Null => 0,
+        }
+    }
+}
+
+/// 本次求值期间的对象表 (只增不改: 常量求值里对象内容不可变)。
+#[derive(Clone, Debug, Default)]
+pub struct ConstMem {
+    objects: Vec<ConstObject>,
+}
+
+impl ConstMem {
+    /// 登记一个对象, 返回它的 id。**同内容复用同一个 id**: `&"ab" == &"ab"` 这类
+    /// 比较于是有确定答案, 递归折叠也不会为同一个字面量造出两片内存。
+    pub fn intern(&mut self, elems: Vec<i128>) -> u32 {
+        if let Some(i) = self.objects.iter().position(|o| o.elems == elems) {
+            return i as u32;
+        }
+        self.objects.push(ConstObject { elems });
+        (self.objects.len() - 1) as u32
+    }
+
+    pub fn len(&self, obj: u32) -> Option<i64> {
+        self.objects.get(obj as usize).map(|o| o.elems.len() as i64)
+    }
+
+    /// 读 `off` 处的元素。**越界返回 None** (不猜 0): 越过数组末尾的读在 C++ 里
+    /// 本就是未定义行为, 常量求值必须失败而不是交出一个凭空的内容。
+    pub fn elem(&self, obj: u32, off: i64) -> Option<i128> {
+        if off < 0 {
+            return None;
+        }
+        self.objects.get(obj as usize)?.elems.get(off as usize).copied()
+    }
+
+    /// 把 `const` 对象表里的一张内容表登记进来, 返回指针值。
+    pub fn ptr_of(&mut self, elems: Vec<i128>) -> ConstVal {
+        ConstVal::Ptr {
+            obj: self.intern(elems),
+            off: 0,
+        }
+    }
+
+    /// 字符串字面量 (含相邻拼接) 的**码元序列**: 逐段解转义, 末尾补 `'\0'`。
+    ///
+    /// D65/D66: 解码走 [`crate::cpp::const_text::StrEncoding::units`] —— 与发射静态
+    /// 数据 (`native::string_literal_init_expr`) 同一份真源, 两侧不可能算出不同的内容。
+    /// 序列的单位是**元素** (`u"ab"` 是 3 枚 `char16_t`, 不是 6 字节), 所以
+    /// `u"ab"[1]` 这类下标折叠取的正是 g++ 给的那一枚 (98)。
+    pub fn string_elems(lex: &crate::cpp::const_text::StrLexeme) -> Vec<i128> {
+        lex.units().into_iter().map(i128::from).collect()
+    }
+}
+
+/// 目标类型是不是指针 ([dcl.ptr])。用于 `Cast` 那一臂: 地址只有在指针类型之间
+/// 才能流通, 落进整数语境就是「不是常量表达式」。
+fn cast_target_is_pointer(ty: &crate::cpp::mangle::MangleType) -> bool {
+    matches!(ty, crate::cpp::mangle::MangleType::Pointer { .. })
+}
+
+/// [conv.integral]/2: 整数转换的目标类型形状 = (位宽, 是否无符号)。
+///
+/// 常量求值必须带这一步: `(unsigned long) -1` 的值是 `2^64-1`, 随后的 `>>`
+/// 才是无符号（逻辑）移位。旧实现对该 cast 原样交回 `-1`, 于是
+/// `((uint64_t) -1 >> 31) >> 31 == 3` 折成假、`stdint.m4` 的数组边界变成
+/// 负数 —— gcc 子配置直接报 `uint64_t or int64_t not found`。
+///
+/// 只认内建整数类型 (含 cv 包装)。`char` 按 x86-64 SysV 取有符号
+/// (`gcc/config/i386` 的默认)。typedef 名不在这里解析 —— 类型解析点
+/// (`expand_alias_type`) 已把它折成内建类型。
+pub(crate) fn integer_cast_shape(ty: &crate::cpp::mangle::MangleType) -> Option<(u32, bool)> {
+    use crate::cpp::mangle::MangleType as T;
+    match ty {
+        T::Qualified { to, .. } => integer_cast_shape(to),
+        T::Bool => Some((1, true)),
+        T::Char | T::Schar => Some((8, false)),
+        T::Uchar => Some((8, true)),
+        T::Short => Some((16, false)),
+        T::Ushort => Some((16, true)),
+        T::Int | T::Wchar => Some((32, false)),
+        T::Uint | T::Char32 => Some((32, true)),
+        T::Char16 => Some((16, true)),
+        T::Long | T::LongLong => Some((64, false)),
+        T::Ulong | T::UlongLong => Some((64, true)),
+        T::Int128 => Some((128, false)),
+        T::UInt128 => Some((128, true)),
         _ => None,
     }
 }
 
-/// 求值 CppExpr 到 i128. 失败返回 None.
-///
-/// **注意**: 保留以维持向后兼容性。新功能在 eval_cpp_const_full()中实现。
-pub fn eval_cpp_const(e: &CppExpr, locals: &HashMap<String, i128>) -> Option<i128> {
-    match e {
-        CppExpr::IntLit(v) => Some(*v as i128),
-        CppExpr::UnaryOp(op, inner) => {
-            let v = eval_cpp_const(inner, locals)?;
-            let res = match op {
-                UnaryOpKind::Neg => v.wrapping_neg(),
-                UnaryOpKind::Plus => v,
-                UnaryOpKind::LNot => {
-                    if v == 0 {
-                        1
-                    } else {
-                        0
-                    }
-                },
-                UnaryOpKind::Not => !v,
-                _ => return None,
-            };
-            Some(res)
-        },
-        CppExpr::BinOp(op, lhs, rhs) => {
-            let l = eval_cpp_const(lhs, locals)?;
-            let r = eval_cpp_const(rhs, locals)?;
+/// [conv.integral]/2 的取值: 无符号按模 `2^N` 回绕, 有符号再把最高位解释成
+/// 符号位 (二进制补码)。`x` 已经是 `i128`, 128 位目标无需再折。
+pub(crate) fn normalize_int_cast(x: i128, bits: u32, unsigned: bool) -> i128 {
+    if bits >= 128 {
+        return x;
+    }
+    let mask: i128 = (1i128 << bits) - 1;
+    let v = x & mask;
+    if unsigned || (v & (1i128 << (bits - 1))) == 0 {
+        v
+    } else {
+        v - (1i128 << bits)
+    }
+}
 
+/// **带对象模型的**表达式求值: [`eval_cpp_const`] 的真身。
+///
+/// 与只认整数的旧入口相比, 这里多出的是 [expr.const]/5 真正允许的那几形:
+/// 字符串字面量是一个**内容已知的数组对象** (于是 `"ab"[1]` 有值)、
+/// `*p` / `p[i]` 读对象元素、`p + n` / `p - n` 移动元素偏移、
+/// 指针之间以及指针与 `nullptr` 之间可以比较。
+///
+/// 拿不准的一律 `None`, 绝不凭空造内容: 越界读、无关指针相减、把地址当整数
+/// (`(long)p`)、以及本模块不认识的任何节点。
+pub fn eval_const_val(
+    e: &CppExpr,
+    locals: &HashMap<String, ConstVal>,
+    mem: &mut ConstMem,
+) -> Option<ConstVal> {
+    match e {
+        CppExpr::IntLit(v) => Some(ConstVal::Int(*v as i128)),
+        e if crate::cpp::parser::string_lit_parts(e).is_some() => {
+            let lex = crate::cpp::parser::string_lit_parts(e).unwrap();
+            Some(mem.ptr_of(ConstMem::string_elems(&lex)))
+        },
+        CppExpr::Ident(name) => match name.as_str() {
+            "true" => Some(ConstVal::Int(1)),
+            "false" => Some(ConstVal::Int(0)),
+            // `nullptr` 是空指针而不是整数 0: `p == nullptr` 由此才答得出。
+            "nullptr" => Some(ConstVal::Null),
+            _ => locals.get(name).copied(),
+        },
+        CppExpr::UnaryOp(op, inner) => {
+            let v = eval_const_val(inner, locals, mem)?;
             match op {
-                BinOpKind::Add => Some(l + r),
-                BinOpKind::Sub => Some(l - r),
-                BinOpKind::Mul => Some(l * r),
-                BinOpKind::Div => {
-                    if r != 0 {
-                        Some(l / r)
-                    } else {
-                        None
-                    }
+                UnaryOpKind::Neg => Some(ConstVal::Int(v.as_int()?.wrapping_neg())),
+                UnaryOpKind::Plus => Some(v),
+                UnaryOpKind::LNot => Some(ConstVal::Int((v.truthy() == 0) as i128)),
+                UnaryOpKind::Not => Some(ConstVal::Int(!v.as_int()?)),
+                // `*p`: 解引用空指针 / 越界对象都不是常量表达式。
+                UnaryOpKind::Deref => {
+                    let (obj, off) = v.as_ptr()?;
+                    Some(ConstVal::Int(mem.elem(obj, off)?))
                 },
-                BinOpKind::Mod => {
-                    if r != 0 {
-                        Some(l % r)
-                    } else {
-                        None
-                    }
-                },
-                BinOpKind::And => Some(l & r),
-                BinOpKind::Or => Some(l | r),
-                BinOpKind::Xor => Some(l ^ r),
-                BinOpKind::Shl => {
-                    if (0..128).contains(&r) {
-                        Some(l << r)
-                    } else {
-                        None
-                    }
-                },
-                BinOpKind::Shr => {
-                    if (0..128).contains(&r) {
-                        Some(l >> r)
-                    } else {
-                        None
-                    }
-                },
-                BinOpKind::EqEq => Some(if l == r { 1 } else { 0 }),
-                BinOpKind::Ne => Some(if l != r { 1 } else { 0 }),
-                BinOpKind::Lt => Some(if l < r { 1 } else { 0 }),
-                BinOpKind::Le => Some(if l <= r { 1 } else { 0 }),
-                BinOpKind::Gt => Some(if l > r { 1 } else { 0 }),
-                BinOpKind::Ge => Some(if l >= r { 1 } else { 0 }),
-                BinOpKind::LAnd => Some(if l != 0 && r != 0 { 1 } else { 0 }),
-                BinOpKind::LOr => Some(if l != 0 || r != 0 { 1 } else { 0 }),
+                // `&x`: 具名标量对象 intern 成单元素对象 (`*&x` 于是折回 `x`)。
+                // 数组名/字面量本来就是地址, 取址是同一指针值。
+                UnaryOpKind::PreInc | UnaryOpKind::PostInc | UnaryOpKind::PreDec | UnaryOpKind::PostDec => None,
                 _ => None,
             }
         },
-        // sizeof(T) 简化实现
+        CppExpr::AddrOf(inner) => match inner.as_ref() {
+            e if crate::cpp::parser::string_lit_parts(e).is_some() => {
+                let lex = crate::cpp::parser::string_lit_parts(e).unwrap();
+                Some(mem.ptr_of(ConstMem::string_elems(&lex)))
+            },
+            CppExpr::Ident(_) => {
+                let v = eval_const_val(inner, locals, mem)?;
+                match v {
+                    ConstVal::Ptr { .. } | ConstVal::Null => Some(v),
+                    ConstVal::Int(x) => Some(mem.ptr_of(vec![x])),
+                }
+            },
+            _ => None,
+        },
+        // `a[i]` 在 parser 里是一元 `BinOp(Index, a, i)` (仅 C++23 多维写法是
+        // `MultiIndex`), 两支都在这里收 —— 语义与 `*(a + i)` 同一条。
+        CppExpr::BinOp(BinOpKind::Index, base, idx) => {
+            let (obj, off) = eval_const_val(base, locals, mem)?.as_ptr()?;
+            let n = eval_const_val(idx, locals, mem)?.as_int()?;
+            let n = i64::try_from(n).ok()?;
+            Some(ConstVal::Int(mem.elem(obj, off.checked_add(n)?)?))
+        },
+        CppExpr::MultiIndex(base, idxs) if idxs.len() == 1 => {
+            let (obj, off) = eval_const_val(base, locals, mem)?.as_ptr()?;
+            let n = eval_const_val(&idxs[0], locals, mem)?.as_int()?;
+            let n = i64::try_from(n).ok()?;
+            Some(ConstVal::Int(mem.elem(obj, off.checked_add(n)?)?))
+        },
+        CppExpr::BinOp(op, lhs, rhs) => {
+            let l = eval_const_val(lhs, locals, mem)?;
+            let r = eval_const_val(rhs, locals, mem)?;
+            eval_bin_val(*op, l, r)
+        },
+        CppExpr::Ternary { cond, then, els } => {
+            let c = eval_const_val(cond, locals, mem)?.truthy();
+            eval_const_val(if c != 0 { then } else { els }, locals, mem)
+        },
+        CppExpr::Cast(ty, inner)
+        | CppExpr::StaticCast { ty, expr: inner }
+        | CppExpr::ConstCast { ty, expr: inner }
+        | CppExpr::ReinterpretCast { ty, expr: inner } => {
+            let v = eval_const_val(inner, locals, mem)?;
+            // [conv.bool]/1 的**编译期**半边: 折到 `bool` 也是「不等于零」, 不是原值。
+            // 这条臂过去对 cast 一律「形状不变、值照抄」, 于是
+            // `static_assert((bool)5 == 1)` 被折成 `5 == 1` 而**硬错** (实测) ——
+            // 与运行期的 `(bool)5 -> 5` 是同一条规则的两个消费位点。
+            if matches!(ty, crate::cpp::mangle::MangleType::Bool) {
+                return Some(ConstVal::Int((v.truthy() != 0) as i128));
+            }
+            // 地址只能在指针类型之间流通; 整数值转成指针只有空指针这一形。
+            if matches!(v, ConstVal::Ptr { .. }) && !cast_target_is_pointer(ty) {
+                return None;
+            }
+            if let ConstVal::Int(x) = v {
+                if cast_target_is_pointer(ty) {
+                    return if x == 0 { Some(ConstVal::Null) } else { None };
+                }
+                // [conv.integral]/2: 整数 cast 必须把值折到目标宽度/符号性,
+                // 否则 `(unsigned long) -1` 交回 `-1`、其后的 `>>` 成了算术
+                // 移位 (`stdint.m4` 探针因此折成负数边界)。
+                if let Some((bits, unsigned)) = integer_cast_shape(ty) {
+                    return Some(ConstVal::Int(normalize_int_cast(x, bits, unsigned)));
+                }
+            }
+            Some(v)
+        },
+        CppExpr::Sizeof(arg) => match arg {
+            SizeofArg::Type(t) => sizeof_mangle_type(t).map(ConstVal::Int),
+            SizeofArg::Expr(_) | SizeofArg::Pack(_) => None,
+        },
+        // D358: `alignof` 的结果是编译期常量 ([expr.alignof]/2)，本求值器只吃类型形：
+        // 表达式形的类型要到 sema 才知道，那条路走 `Sema::fold_alignof_expr`。
+        CppExpr::Alignof(arg) => match arg {
+            SizeofArg::Type(t) => alignof_mangle_type(t).map(ConstVal::Int),
+            SizeofArg::Expr(_) | SizeofArg::Pack(_) => None,
+        },
         CppExpr::Call(f, args) => {
             if let CppExpr::Ident(name) = &**f {
                 if name == "sizeof" && args.len() == 1 {
                     if let CppExpr::Ident(t) = &args[0] {
                         return match t.as_str() {
-                            "char" | "bool" | "_Bool" => Some(1),
-                            "short" => Some(2),
-                            "int" | "float" | "void*" => Some(4),
-                            "long" => Some(8), // 64-bit Linux
-                            "long long" | "double" | "void**" => Some(8),
+                            "char" | "bool" | "_Bool" => Some(ConstVal::Int(1)),
+                            "short" => Some(ConstVal::Int(2)),
+                            "int" | "float" | "void*" => Some(ConstVal::Int(4)),
+                            "long" => Some(ConstVal::Int(8)),
+                            "long long" | "double" | "void**" => Some(ConstVal::Int(8)),
                             _ => None,
                         };
                     }
@@ -1322,32 +1711,169 @@ pub fn eval_cpp_const(e: &CppExpr, locals: &HashMap<String, i128>) -> Option<i12
             }
             None
         },
-        CppExpr::Sizeof(arg) => match arg {
-            SizeofArg::Type(t) => sizeof_mangle_type(t),
-            // sizeof 表达式形式需要表达式类型信息 (locals 只存常量值)
-            SizeofArg::Expr(_) => None,
-            // sizeof...(pack): 包长度需模板单态化上下文 (由 template 层替成字面量)
-            SizeofArg::Pack(_) => None,
-        },
-        CppExpr::Noexcept(e) => noexcept_operand_status(e).map(|can| if can { 0 } else { 1 }),
-        CppExpr::Ternary { cond, then, els } => {
-            let c = eval_cpp_const(cond, locals)?;
-            if c != 0 {
-                eval_cpp_const(then, locals)
-            } else {
-                eval_cpp_const(els, locals)
-            }
-        },
-        CppExpr::Cast(_, inner) | CppExpr::StaticCast { expr: inner, .. } => {
-            eval_cpp_const(inner, locals)
-        },
-        CppExpr::Ident(name) => match name.as_str() {
-            "true" => Some(1),
-            "false" | "nullptr" => Some(0),
-            _ => locals.get(name).copied(),
-        },
+        CppExpr::Noexcept(e) => noexcept_operand_status(e).map(|can| ConstVal::Int(if can { 0 } else { 1 })),
         _ => None,
     }
+}
+
+/// 二元运算的值规则: 整数算术 / 指针移位 / 指针差 / 比较。
+///
+/// 指针只允许 `+`/`-` 整数、同对象相减与相等性比较; 其余组合 (指针加指针、
+/// 无关指针比大小) 在 C++ 里要么无定义要么 unspecified ⇒ `None`, 不猜。
+fn eval_bin_val(op: BinOpKind, l: ConstVal, r: ConstVal) -> Option<ConstVal> {
+    use ConstVal::*;
+    let bool_of = |b: bool| Some(Int(b as i128));
+    match (op, l, r) {
+        // 指针 + 整数 / 整数 + 指针 (下标的交换律形 `1[a]` 由 Index 一臂收)。
+        (BinOpKind::Add, Ptr { obj, off }, Int(n)) | (BinOpKind::Add, Int(n), Ptr { obj, off }) => {
+            Some(Ptr { obj, off: off.checked_add(i64::try_from(n).ok()?)? })
+        },
+        (BinOpKind::Sub, Ptr { obj, off }, Int(n)) => {
+            Some(Ptr { obj, off: off.checked_sub(i64::try_from(n).ok()?)? })
+        },
+        // `p - q`: 只有同一对象内的两个位置才答得出。
+        (BinOpKind::Sub, Ptr { obj: a, off: x }, Ptr { obj: b, off: y }) if a == b => {
+            Some(Int(i128::from(x - y)))
+        },
+        (BinOpKind::EqEq, Ptr { obj: a, off: x }, Ptr { obj: b, off: y }) => bool_of(a == b && x == y),
+        // [expr.eq]/2: 指针可以和**空指针常量**比, 那个常量在 AST 里就是字面量 `0`
+        // (`nullptr` 在词法层已经是 `IntLit(0)`)。与非零整数比就不是常量表达式。
+        (op @ (BinOpKind::EqEq | BinOpKind::Ne), p, Int(n)) | (op @ (BinOpKind::EqEq | BinOpKind::Ne), Int(n), p)
+            if n == 0 && matches!(p, Ptr { .. } | Null) =>
+        {
+            let eq = matches!(p, Null);
+            bool_of(if matches!(op, BinOpKind::EqEq) { eq } else { !eq })
+        },
+        (BinOpKind::Ne, Ptr { obj: a, off: x }, Ptr { obj: b, off: y }) => bool_of(!(a == b && x == y)),
+        (BinOpKind::EqEq, Null, Null) | (BinOpKind::EqEq, Ptr { .. }, Null) | (BinOpKind::EqEq, Null, Ptr { .. }) => {
+            bool_of(matches!((l, r), (Null, Null)))
+        },
+        (BinOpKind::Ne, Null, Null) | (BinOpKind::Ne, Ptr { .. }, Null) | (BinOpKind::Ne, Null, Ptr { .. }) => {
+            bool_of(!matches!((l, r), (Null, Null)))
+        },
+        // 指针的关系比较只在同对象内有定义 ([expr.rel]/3)。
+        (op @ (BinOpKind::Lt | BinOpKind::Le | BinOpKind::Gt | BinOpKind::Ge), Ptr { obj: a, off: x }, Ptr { obj: b, off: y })
+            if a == b =>
+        {
+            Some(Int(cmp_i64(op, x, y)))
+        },
+        (BinOpKind::LAnd, _, _) => bool_of(l.truthy() != 0 && r.truthy() != 0),
+        (BinOpKind::LOr, _, _) => bool_of(l.truthy() != 0 || r.truthy() != 0),
+        // 其余: 两侧都必须是整数。
+        (op, Int(a), Int(b)) => Some(Int(eval_int_bin(op, a, b)?)),
+        _ => None,
+    }
+}
+
+fn cmp_i64(op: BinOpKind, x: i64, y: i64) -> i128 {
+    let b = match op {
+        BinOpKind::Lt => x < y,
+        BinOpKind::Le => x <= y,
+        BinOpKind::Gt => x > y,
+        _ => x >= y,
+    };
+    b as i128
+}
+
+/// 整数二元运算: [`eval_cpp_const`] 旧表的原样搬迁, 除零 / 移位越界仍返回 `None`。
+fn eval_int_bin(op: BinOpKind, l: i128, r: i128) -> Option<i128> {
+    Some(match op {
+        BinOpKind::Add => l.checked_add(r)?,
+        BinOpKind::Sub => l.checked_sub(r)?,
+        BinOpKind::Mul => l.checked_mul(r)?,
+        // `checked_*`: `i128::MIN / -1` 是会溢出的除法, 用 `/` 会把编译器自己
+        // panic 掉 —— panic 代替诊断同样是红线。
+        BinOpKind::Div => l.checked_div(r)?,
+        BinOpKind::Mod => l.checked_rem(r)?,
+        BinOpKind::And => l & r,
+        BinOpKind::Or => l | r,
+        BinOpKind::Xor => l ^ r,
+        BinOpKind::Shl => if (0..128).contains(&r) { l << r } else { return None },
+        BinOpKind::Shr => if (0..128).contains(&r) { l >> r } else { return None },
+        BinOpKind::EqEq => (l == r) as i128,
+        BinOpKind::Ne => (l != r) as i128,
+        BinOpKind::Lt => (l < r) as i128,
+        BinOpKind::Le => (l <= r) as i128,
+        BinOpKind::Gt => (l > r) as i128,
+        BinOpKind::Ge => (l >= r) as i128,
+        _ => return None,
+    })
+}
+
+/// 求值 CppExpr 到 i128. 失败返回 None.
+///
+/// **注意**: 保留以维持向后兼容性。它是 [`eval_const_val`] 的**整型投影** ——
+/// 折出一个指针 (字符串字面量、数组名衰减来的地址) 时这里如实返回 `None`,
+/// 因为整数语境拿到地址就是静默错值。需要指针语义的调用方直接用后者。
+pub fn eval_cpp_const(e: &CppExpr, locals: &HashMap<String, i128>) -> Option<i128> {
+    let vals: HashMap<String, ConstVal> =
+        locals.iter().map(|(k, v)| (k.clone(), ConstVal::Int(*v))).collect();
+    let mut mem = ConstMem::default();
+    eval_const_val(e, &vals, &mut mem)?.as_int()
+}
+
+/// [`eval_cpp_const`] 的**带对象表**版: `ints` 是标量常量, `objects` 是内容已知的
+/// 数组对象 (名字 → 元素值序列)。命名数组 `constexpr char msg[] = "hi"` 的下标
+/// 因此与字面量 `"hi"[1]` 走同一条求值, 不需要第二套折叠器。
+pub fn eval_cpp_const_with_objects(
+    e: &CppExpr,
+    ints: &HashMap<String, i128>,
+    objects: &HashMap<String, Vec<i128>>,
+) -> Option<i128> {
+    let mut vals: HashMap<String, ConstVal> =
+        ints.iter().map(|(k, v)| (k.clone(), ConstVal::Int(*v))).collect();
+    let mut mem = ConstMem::default();
+    for (name, elems) in objects {
+        let obj = mem.intern(elems.clone());
+        vals.insert(name.clone(), ConstVal::Ptr { obj, off: 0 });
+    }
+    eval_const_val(e, &vals, &mut mem)?.as_int()
+}
+
+/// **限定类常量的外部折入点**: 把表达式树里能由符号表权威折成整数的子式,
+/// 就地替换成 `CppExpr::IntLit`, 于是本模块的 [`eval_cpp_const`] 就看得见它。
+///
+/// ## 为什么需要这一层
+/// [`eval_cpp_const`] 是**纯表达式**求值器: 它手上只有一张 `HashMap<String, i128>`
+/// 的**同名环境表**, 没有符号表。而 `Cls::m` / `Ns::Cls::m` / 单态化后的
+/// `Cls<args>::m` 的取值权威在 sema 侧 (`class_constant_member` 沿基类链、
+/// `tpl_instance_constant_value` 按 `instantiated_class_name` 定位实例类)。
+/// `static const bool is_sign_extended = wi::int_traits<generic_wide_int<storage>>::is_sign_extended;`
+/// (GCC `gcc/wide-int.h:835-838`) 这类**类内初值引用另一个类的编译期常量**的
+/// 形态, 于是两头都够不着: 求值器不认这个节点, 符号表侧又不做算术。
+///
+/// ## 分工 (仍是单一真源)
+/// - **取值**: 一律由调用方 (sema) 的 `fold` 提供, 它只分派到既有权威,
+///   本函数不引入第二条查表路径;
+/// - **算术 / 比较 / 三元**: 仍只有 [`eval_cpp_const`] 一份实现 —— 本函数把
+///   够得着的子式变成**它本来就认识的 `IntLit` 叶子**, 而不是再写一个求值器。
+///
+/// ## 不猜值
+/// `fold` 返回 `None` (不是限定常量访问, 或证不出值) 时**原样保留节点**, 让上层
+/// 照旧折不出 → 由需要常量的语境如实报错。`fold` 给出的 `i128` 若装不进
+/// `CppExpr::IntLit` 的 `i64`, 同样**不改写**: 静默截断会把一个错的常量交付给
+/// 布局与初值, 比报「不是整型常量表达式」更糟。
+///
+/// 遍历复用 [`CppExpr::sub_exprs_mut`] (穷尽 match, 无 `_` 兜底), 因此新增表达式
+/// 变体时编译期就会强制这里同步覆盖 —— 与「依赖名字遍历不得静默漏过」同一理由。
+///
+/// 返回是否发生了至少一次改写。
+pub fn prefold_qualified_consts(
+    e: &mut CppExpr,
+    fold: &dyn Fn(&CppExpr) -> Option<i128>,
+) -> bool {
+    if let Some(v) = fold(e) {
+        if let Ok(i) = i64::try_from(v) {
+            *e = CppExpr::IntLit(i);
+            return true;
+        }
+        return false;
+    }
+    let mut changed = false;
+    for child in e.sub_exprs_mut() {
+        changed |= prefold_qualified_consts(child, fold);
+    }
+    changed
 }
 
 /// [temp.dep.constexpr]: 对**已折成常量叶子**的依赖非类型子式求值。
@@ -1375,6 +1901,15 @@ pub fn eval_nt_expr(
             M::NonType(_) => None,
             ty => sizeof_mangle_type(ty).map(|v| v as i64),
         },
+        // [sizeof.pack]: `sizeof...(Pack)` 是**元素个数**, 不是字节数。代入实参后
+        // 叶子必须是 `VariadicPack` 才求得出; 仍是包名 (还没代入) 时如实返回 None
+        // —— 依赖子式保持依赖, 绝不猜一个数。
+        NtOp::SizeofPack => match &operands[0] {
+            M::VariadicPack(items) => Some(items.len() as i64),
+            _ => None,
+        },
+        // 类布局事实只在 TemplateRegistry / Sema 里; 无上下文时不猜。
+        NtOp::IsStandardLayout => None,
         NtOp::LNot => Some(if val(0)? == 0 { 1 } else { 0 }),
         NtOp::Not => Some(!val(0)?),
         NtOp::Neg => Some(val(0)?.wrapping_neg()),
@@ -1456,10 +1991,13 @@ pub fn noexcept_operand_status(e: &CppExpr) -> Option<bool> {
         | CppExpr::FloatLit(_)
         | CppExpr::StrLit(_)
         | CppExpr::StrConcat(_)
+        | CppExpr::TypedStrLit { .. }
         | CppExpr::Ident(_)
         | CppExpr::This
         | CppExpr::ThisMember(_)
         | CppExpr::Sizeof(_)
+        // D358: 与 `sizeof` 同样不抛（实参是未求值操作数）。
+        | CppExpr::Alignof(_)
         | CppExpr::TypeidType(_)
         | CppExpr::MemberPtr { .. }
         | CppExpr::TemplateIdent { .. }
@@ -1472,7 +2010,7 @@ pub fn noexcept_operand_status(e: &CppExpr) -> Option<bool> {
         | CppExpr::Noexcept(_) => Some(false),
         CppExpr::New(..) | CppExpr::NewArr { .. } => Some(true),
         CppExpr::DynamicCast { ty, expr } => {
-            if matches!(ty, crate::cpp::mangle::MangleType::Reference(_)) {
+            if matches!(ty, crate::cpp::mangle::MangleType::Reference { .. }) {
                 Some(true)
             } else {
                 noexcept_operand_status(expr)
@@ -1589,7 +2127,7 @@ pub fn eval_cpp_const_full_with_calls(
     let mut sc = LocalsStack::with_base(base);
     let folded = context.fold_constexpr_calls(expr, &mut sc).ok()?;
     let merged = sc.merged();
-    eval_cpp_const(&folded, &merged)
+    eval_const_val(&folded, &merged, &mut context.mem)?.as_int()
 }
 
 // Test Cases
@@ -2178,21 +2716,33 @@ mod tests {
     #[test]
     fn test_recursion_depth_exceeded_is_rejected() {
         // int loop(int n) { return loop(n) + 1; } —— 自递归且实参不变, 必超深度
-        let loop_fn = func(
-            "loop",
-            &["n"],
-            vec![ret(bin(
-                BinOpKind::Add,
-                CppExpr::Call(Box::new(var("loop")), vec![var("n")]),
-                lit(1),
-            ))],
-        );
-        let funcs = table_of(vec![loop_fn]);
-        let outer = HashMap::new();
-        let mut ctx = ConstexprContext::with_functions(true, &outer, &funcs);
-        let err = ctx
-            .eval_constexpr_function_body(&funcs["loop"], &[1])
-            .unwrap_err();
+        //
+        // 这一问要取的是**深度护栏**, 而 lib 测试线程的栈只有默认的 2 MiB (`ulimit -s`):
+        // 64 层 × debug 构建里每层好几个 eval 帧先于护栏把栈吃穿, 于是「护栏有没有生效」
+        // 根本取证不到 (实测 `fatal runtime error: stack overflow`)。dcc 自己把整条编译跑在
+        // 一条 256 MiB 显式栈的线程上 (`src/main.rs`)，这里同口径给一条宽栈，量的才是
+        // 护栏本身而不是测试线程的栈上限。AST 在闭包**内部**建: `CppExpr` 带着 `Rc`，
+        // 跨线程搬运过不了 `Send`。
+        let handle = std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let loop_fn = func(
+                    "loop",
+                    &["n"],
+                    vec![ret(bin(
+                        BinOpKind::Add,
+                        CppExpr::Call(Box::new(var("loop")), vec![var("n")]),
+                        lit(1),
+                    ))],
+                );
+                let funcs = table_of(vec![loop_fn]);
+                let outer = HashMap::new();
+                let mut ctx = ConstexprContext::with_functions(true, &outer, &funcs);
+                ctx.eval_constexpr_function_body(&funcs["loop"], &[1])
+                    .unwrap_err()
+            })
+            .expect("起一条带显式栈的测试线程");
+        let err = handle.join().expect("线程内的求值不该 panic");
         assert!(err.contains("recursion limit"), "unexpected: {}", err);
     }
 

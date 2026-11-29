@@ -7,6 +7,7 @@ use crate::codegen::shared::elf::{
     R_X86_64_PLT32, R_X86_64_TPOFF32, STB_LOCAL, STT_GNU_IFUNC,
 };
 use crate::codegen::x86_64::{Codegen, PendingCodeRel};
+use crate::codegen::x86_64::SlotSec;
 
 impl Codegen {
     /// 「符号名 → symtab 索引」的唯一解析路径 (缺陷 D)。
@@ -293,7 +294,7 @@ impl Codegen {
         }
         // 修补 TLS 变量 RIP-relative 引用（ET_EXEC .tdata 模板）
         let tdata_start = rodata_start + self.rodata.len() as u64;
-        for (disp32_pos, var_name) in self.pending_tls_rels.drain(..) {
+        for (disp32_pos, var_name, off) in self.pending_tls_rels.drain(..) {
             // __dcc_tls_base 是合成符号: 指向 TLS 模板起始地址
             if var_name == "__dcc_tls_base" {
                 let rip = self.entry + disp32_pos + 4;
@@ -303,7 +304,7 @@ impl Codegen {
                 continue;
             }
             if let Some(g) = self.globals_raw.get(&var_name) {
-                let var_vaddr = tdata_start + g.offset;
+                let var_vaddr = tdata_start + g.offset + off as u64;
                 let rip = self.entry + disp32_pos + 4;
                 let rel = (var_vaddr as i64) - (rip as i64);
                 let p = disp32_pos as usize;
@@ -662,8 +663,8 @@ impl Codegen {
         //   initial-exec → R_X86_64_TPOFF32 (host linker 会转换为 GOT 访问)
         //   local-dynamic/global-dynamic → R_X86_64_TPOFF32 (降级为 LE,
         //     GD/LD 需要运行时 TLS resolver 支持，内核不使用)
-        for (disp32_pos, var_name) in std::mem::take(&mut self.pending_tls_rels) {
-            let Some((sym_idx, sym_off)) = self.reloc_sym_index(&var_name, "TLS TPOFF32") else {
+        for (disp32_pos, var_name, off) in std::mem::take(&mut self.pending_tls_rels) {
+            let Some(sym_idx) = self.reloc_sym_index(&var_name, "TLS TPOFF32") else {
                 continue;
             };
             let model = self
@@ -678,9 +679,9 @@ impl Codegen {
             };
             self.relocations.push(ElfRela {
                 offset: disp32_pos,
-                sym_index: sym_idx,
+                sym_index: sym_idx.0,
                 rel_type,
-                addend: sym_off,
+                addend: off as i64,
             });
         }
 
@@ -701,6 +702,14 @@ impl Codegen {
         // data 节重定位: rodata 字符串引用 (char *s = "hello") + 符号引用
         let mut custom_data_relas: std::collections::BTreeMap<usize, Vec<ElfRela>> =
             std::collections::BTreeMap::new();
+        // `D822`：`.tdata` 里的指针槽记的是 `.rela.tdata`（目标节 = `TDATA_SEC_IDX`）。
+        // `SlotSec::Rodata` 两臂**没有构造者**（旧写法 `Some(usize::MAX)` 同样一处都不构造，
+        // 读数见 🟢 `D822` 的 landing）⇒ 只把魔数换成名字、把节指对，不替它编新用法。
+        // `SlotSec` 之前只有「`.data` / 独立节」两格 ⇒ TLS 槽的地址只能记到 `.rela.data` 上，
+        // 而那条目的偏移其实是 `.tdata` 内的偏移：`.data` 短就当场被 `ld.bfd` 拒
+        // （`bad reloc offset (0 > 0x4) for section '.data'`），`.data` 够长就把地址铺进
+        // **别人的对象**里（实测 `int d[4] = {1,2,3,4};` 跑成 `4202504 0 3 4`）。
+        let mut tdata_relas: Vec<ElfRela> = Vec::new();
 
         // 解析 data 节引用 rodata 字符串的重定位:
         // R_X86_64_64, 符号 = .rodata section, addend = 字符串 rodata 偏移
@@ -715,13 +724,18 @@ impl Codegen {
                 rel_type: R_X86_64_64,
                 addend: str_off as i64,
             };
-            if let Some(sec_idx) = custom_sec {
-                custom_data_relas
-                    .entry(sec_idx)
-                    .or_default()
-                    .push(relocation);
-            } else {
-                self.data_relocations.push(relocation);
+            match custom_sec {
+                SlotSec::Extra(sec_idx) => {
+                    custom_data_relas.entry(sec_idx).or_default().push(relocation)
+                },
+                SlotSec::Tdata => tdata_relas.push(relocation),
+                SlotSec::Rodata => self.pending_rodata_rels.push((
+                    data_off,
+                    ".rodata".to_string(),
+                    R_X86_64_64,
+                    str_off as i64,
+                )),
+                SlotSec::Data => self.data_relocations.push(relocation),
             }
         }
 
@@ -740,33 +754,41 @@ impl Codegen {
                 rel_type,
                 addend: addend + sym_off,
             };
-            if let Some(sec_idx) = custom_sec {
-                custom_data_relas
-                    .entry(sec_idx)
-                    .or_default()
-                    .push(relocation);
-            } else {
-                self.data_relocations.push(relocation);
+            match custom_sec {
+                SlotSec::Extra(sec_idx) => {
+                    custom_data_relas.entry(sec_idx).or_default().push(relocation)
+                },
+                SlotSec::Tdata => tdata_relas.push(relocation),
+                SlotSec::Rodata => self
+                    .pending_rodata_rels
+                    .push((data_off, var_name, rel_type, addend)),
+                SlotSec::Data => self.data_relocations.push(relocation),
             }
         }
         // data 节里指向本 TU **文本标号**（static local 跳转表 `&&label`）的
         // 64 位槽。`.Ll_*` 按 GAS 约定不进 symtab（`referenced_reloc_symbols` 排除
         // `.L` 前缀），所以符号取 `.text` **节符号**（st_value=0），addend 填标号在
         // 代码段内的偏移 —— 与 `pending_data_rodata_rels` 对字符串字面量同一手法。
-        for (data_off, label_name, extra_addend) in
-            std::mem::take(&mut self.pending_data_textlabel_rels)
+        for (data_off, label_name, addend) in std::mem::take(&mut self.pending_data_textlabel_rels)
         {
-            let Some((sym_idx, _)) = self.reloc_sym_index(".text", "data->text label R_64") else {
+            let Some(&label_off) = self.labels.get(&label_name) else {
                 continue;
             };
-            let Some(&label_off) = self.labels.get(&label_name) else {
+            let Some((sym_idx, _)) = self.reloc_sym_index(".text", "data->text label R_64") else {
                 continue;
             };
             self.data_relocations.push(ElfRela {
                 offset: data_off,
                 sym_index: sym_idx,
                 rel_type: R_X86_64_64,
-                addend: label_off as i64 + extra_addend,
+                addend: label_off as i64 + addend,
+            });
+        }
+        if !tdata_relas.is_empty() {
+            self.extra_rela_sections.push(ExtraRelaSection {
+                name: ".rela.tdata".to_string(),
+                relocations: tdata_relas,
+                target_sec_index: crate::codegen::x86_64::TDATA_SEC_IDX,
             });
         }
         for (sec_idx, relocations) in custom_data_relas {

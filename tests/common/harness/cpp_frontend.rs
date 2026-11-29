@@ -29,6 +29,7 @@ use dcc::cpp::sema::{CxxSymbol, CxxSymbolKind, Sema};
 pub(crate) fn empty_class(name: &str, is_struct: bool) -> ClassDecl {
     ClassDecl {
         name: name.to_string(),
+        align: Vec::new(),
         is_struct,
         is_union: false,
         bases: vec![],

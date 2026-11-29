@@ -1,10 +1,22 @@
+#pragma once
 // <vector> - dcc++ C++ 标准库
 // std::vector<T> — 类模板, 单态化由 M26 模板引擎完成
+//
+// D183-1 (自包含): 本头的 extern "C" 块与 vector<T> 的各成员都用 `size_t`.
+
+#include "cstddef"
+// D1103-3: `emplace_back(Args&&...)` 用 `std::forward` 保住实参的值类别
+// ([forward]/1); 本头自己也要能用它, 不依赖包含方的包含顺序。
+#include "utility"
+// D1075: libstdc++ 的这几个头都包含 <bits/stl_algobase.h>, 于是「只 include 了
+// 本头」的程序也能用 std::min / std::max (GCC `gcc/text-art/widget.cc` 依赖这条
+// 传递可见性 —— 它的 `std::max` 并不来自 <algorithm>, 见 bits/stl_algobase.h 注释)。
+#include "bits/stl_algobase.h"
 
 extern "C" {
     struct dccpp_vector;
 
-    dccpp_vector* dccpp_vector_new(size_t elem_size, void* dtor);
+    dccpp_vector* dccpp_vector_new(size_t elem_size, void (*dtor)(void*));
     void          dccpp_vector_free(dccpp_vector* v);
     size_t        dccpp_vector_size(const dccpp_vector* v);
     size_t        dccpp_vector_cap(const dccpp_vector* v);
@@ -12,7 +24,7 @@ extern "C" {
     void          dccpp_vector_reserve(dccpp_vector* v, size_t n);
     void          dccpp_vector_push_back_copy(dccpp_vector* v, const void* elem);
     void          dccpp_vector_pop_back(dccpp_vector* v);
-    void*         dccpp_vector_at(dccpp_vector* v, size_t i);
+    void*         dccpp_vector_at(const dccpp_vector* v, size_t i);
     void          dccpp_vector_clear(dccpp_vector* v);
     void          dccpp_vector_resize(dccpp_vector* v, size_t n);
 }
@@ -21,8 +33,68 @@ namespace std {
     template <class T>
     class vector {
     public:
+        // [vector.overview] 容器需求里的成员 typedef。GCC 代码用
+        // `std::vector<T>::const_iterator` / `iterator` 作局部遍历变量类型,
+        // 缺了它们 ⇒ `unknown class type: ...vector<...>::const_iterator`
+        // (实测 text-art/styled-string 与 option_enabled_p 路径)。
+        // 迭代器就是元素指针 (连续容器), 与 begin()/end() 的返回同形。
+        typedef T value_type;
+        typedef size_t size_type;
+        typedef T* iterator;
+        typedef const T* const_iterator;
+        typedef T& reference;
+        typedef const T& const_reference;
+
         vector() : p_(dccpp_vector_new(sizeof(T), 0)) {}
         ~vector() { dccpp_vector_free(p_); }
+
+        // D1090 [vector.ctor]/2 + /3: `vector(size_type n, const T& value)` ——
+        // **n 份 value**。缺这枚构造, `std::vector<int> v (n, 0)` 这类最常见的写法
+        // 会报 `no matching function for call to
+        // '__dcc_template_std_vector_int::__dcc_template_std_vector_int(unsigned int,
+        // int)'`。
+        //
+        // 实测复现: GCC `gcc/text-art/table.cc:53` 的
+        //   `table_dimension_sizes::table_dimension_sizes (unsigned num)
+        //      : m_requirements (num, 0)`
+        // (TU `table`; `table.h:68` 的成员是 `std::vector<int> m_requirements`)。
+        //
+        // 语义 ([vector.ctor]/2): 结果含 n 个**等于 value 的**元素。替身层的
+        // `T` 可能是类类型, 所以这里逐个**拷贝构造** (不是 memcpy) —— 元素若有
+        // 非平凡构造/析构, 位拷贝会漏掉构造与析构两次调用。
+        vector(size_type n, const T& value) : p_(dccpp_vector_new(sizeof(T), 0)) {
+            for (size_type i = 0; i < n; ++i) {
+                dccpp_vector_push_back_copy(p_, &value);
+            }
+        }
+
+        // D1090 [vector.ctor]/1: `vector(size_type n)` —— n 个**值初始化**的元素。
+        // 与上面那枚的唯一区别是初值: 值初始化 ⇒ `T()`。
+        vector(size_type n) : p_(dccpp_vector_new(sizeof(T), 0)) {
+            for (size_type i = 0; i < n; ++i) {
+                T v;
+                dccpp_vector_push_back_copy(p_, &v);
+            }
+        }
+
+        // D1103-3 [vector.ctor]/3: `vector(InputIt first, InputIt last)` —— 区间构造。
+        //
+        // 缺这枚的实测症状: GCC `gcc/text-art/styled-string.cc:465`
+        //   m_cur_style_obj.m_url = std::vector<cppchar_t> (begin, end);
+        // 两枚实参都是 `unsigned int *` (本 shim 的 iterator = T*), 唯一能接两参的
+        // 候选只剩 `vector(size_type n, const T& value)` ⇒ 报
+        // `cannot convert 'unsigned int *' to 'unsigned long' in constructor argument`。
+        //
+        // 形态取标准的**模板** InputIt (与 libstdc++ 同形): 同时接住 `iterator` 与
+        // `const_iterator` 两枚实参。两实参是整数时本枚推导失败、计数构造照旧 ——
+        // 分工由标准重载决议完成, 不在这里另写判别。
+        template <class InputIt>
+        vector(InputIt first, InputIt last) : p_(dccpp_vector_new(sizeof(T), 0)) {
+            for (InputIt i = first; i != last; ++i) {
+                T copy = *i;
+                dccpp_vector_push_back_copy(p_, (const void*)&copy);
+            }
+        }
 
         vector(const vector& other) : p_(0) {
             size_t n = dccpp_vector_size(other.p_);
@@ -46,9 +118,29 @@ namespace std {
         T* at(size_t i) { return (T*)dccpp_vector_at(p_, i); }
         const T* at(size_t i) const { return (const T*)dccpp_vector_at((dccpp_vector*)p_, i); }
 
+        // [vector.data]/[vector.elem]: `v[i]` 与 `v.at(i)` 同形 (返回元素引用,
+        // 不做边界检查)。缺了它, `m_styles[id]` 会退化成内建下标, 把整个 vector
+        // 对象当标量操作数 ⇒ `cannot convert 'std::vector<T>' to 'unsigned char'
+        // in built-in operator operand` (实测 GCC text-art/types.h 的
+        // `style_manager::get_style`: `return m_styles[id];`)。
+        T& operator[](size_t i) { return *(T*)dccpp_vector_at(p_, i); }
+        const T& operator[](size_t i) const { return *(const T*)dccpp_vector_at((dccpp_vector*)p_, i); }
+
         size_t size() const  { return dccpp_vector_size(p_); }
         size_t capacity() const { return dccpp_vector_cap(p_); }
         int    empty() const { return dccpp_vector_empty(p_); }
+
+        // D1080 [vector.access]/1: `front()` / `back()` 取首/末元素的**引用**。
+        //
+        // 必须给引用而不是值: GCC `gcc/text-art/styled-string.cc:143` 的
+        // `m_out.back ().set_emoji_variant ();` 要**改**末元素 —— 给值的话
+        // 改的是临时量, 行为静默不对 (g++ 那一处是真的改末元素)。
+        T& front() { return *(T*)dccpp_vector_at(p_, 0); }
+        const T& front() const { return *(const T*)dccpp_vector_at((dccpp_vector*)p_, 0); }
+        T& back() { return *(T*)dccpp_vector_at(p_, dccpp_vector_size(p_) - 1); }
+        const T& back() const {
+            return *(const T*)dccpp_vector_at((dccpp_vector*)p_, dccpp_vector_size(p_) - 1);
+        }
 
         void reserve(size_t n) { dccpp_vector_reserve(p_, n); }
         void clear()           { dccpp_vector_clear(p_); }
@@ -60,7 +152,72 @@ namespace std {
 
         void pop_back() { dccpp_vector_pop_back(p_); }
 
+        // D1103-3 [vector.modifiers]/5: `insert(pos, count, value)` —— 在 pos 前插入
+        // count 份 value。实测站点: GCC `gcc/text-art/types.h:171`
+        // `m_elements.insert (m_elements.end (), m_size.w, element)`。
+        // 用「前缀 + 插入段 + 后缀」重建 (只靠既有 push_back_copy / at 原语),
+        // 每个元素都走**拷贝构造** —— 与 copy ctor 同一纪律, 不做位拷贝。
+        iterator insert(const_iterator pos, size_type count, const T& value) {
+            size_t off = (size_t)(pos - begin());
+            size_t old = dccpp_vector_size(p_);
+            vector tmp;
+            for (size_t i = 0; i < off; ++i) {
+                dccpp_vector_push_back_copy(tmp.p_, dccpp_vector_at(p_, i));
+            }
+            for (size_t i = 0; i < count; ++i) {
+                T copy = value;
+                dccpp_vector_push_back_copy(tmp.p_, (const void*)&copy);
+            }
+            for (size_t i = off; i < old; ++i) {
+                dccpp_vector_push_back_copy(tmp.p_, dccpp_vector_at(p_, i));
+            }
+            *this = tmp;
+            return begin() + off;
+        }
+
+        // D1103-3 [vector.modifiers]/6: `insert(pos, first, last)` —— 区间插入。
+        // 实测站点: GCC `gcc/text-art/styled-string.cc:600`
+        // `m_chars.insert<std::vector<styled_unichar>::const_iterator> (end, b, e)`。
+        // 显式模板实参那一形要求这里必须是**成员模板**。
+        template <class InputIt>
+        iterator insert(const_iterator pos, InputIt first, InputIt last) {
+            size_t off = (size_t)(pos - begin());
+            size_t old = dccpp_vector_size(p_);
+            vector tmp;
+            for (size_t i = 0; i < off; ++i) {
+                dccpp_vector_push_back_copy(tmp.p_, dccpp_vector_at(p_, i));
+            }
+            for (InputIt i = first; i != last; ++i) {
+                T copy = *i;
+                dccpp_vector_push_back_copy(tmp.p_, (const void*)&copy);
+            }
+            for (size_t i = off; i < old; ++i) {
+                dccpp_vector_push_back_copy(tmp.p_, dccpp_vector_at(p_, i));
+            }
+            *this = tmp;
+            return begin() + off;
+        }
+
+        // D1103-3 [vector.modifiers]/7: `emplace_back` —— 就地构造末元素。
+        // 实测站点: GCC `gcc/text-art/table.cc:142` `m_placements.emplace_back (...)`。
+        // 保住值类别 ([forward]/1), 再让 T 的构造/移动构造接管; 与 push_back
+        // 共用同一座拷贝原语 (无原生 emplace 支撑时的等价语义)。
+        template <class... Args>
+        void emplace_back(Args&&... args) {
+            T elem(std::forward<Args>(args)...);
+            dccpp_vector_push_back_copy(p_, (const void*)&elem);
+        }
+
         T* data() { return (T*)dccpp_vector_at(p_, 0); }
+
+        // [iterator.range] / [container.requirements.general]: 序列容器必须提供
+        // begin()/end() 成员 —— range-based for 的成员优先路径 ([stmt.for]/1) 就靠它们,
+        // 缺了它们 `for (auto x : v)` 会退到自由函数 begin(v) 而报 `undeclared identifier: begin`
+        // (实测 161/725 个 GCC 构建集 TU 用 range-for)。迭代器就是元素指针 (连续容器)。
+        T* begin() { return (T*)dccpp_vector_at(p_, 0); }
+        T* end() { return (T*)dccpp_vector_at(p_, size()); }
+        const T* begin() const { return (const T*)dccpp_vector_at((dccpp_vector*)p_, 0); }
+        const T* end() const { return (const T*)dccpp_vector_at((dccpp_vector*)p_, size()); }
 
     private:
         dccpp_vector* p_;

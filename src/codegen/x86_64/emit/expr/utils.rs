@@ -19,6 +19,7 @@ use crate::semantics::{self, *};
 use crate::target::Target;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use crate::codegen::x86_64::SlotSec;
 
 /// 标量写时目标地址的持有方式。
 ///
@@ -1526,24 +1527,21 @@ impl Codegen {
     }
     /// 记录一条「64 位槽 → 符号」的数据重定位。
     ///
-    /// `rel` 的第二个分量是目标位置：`None` = `.data`；`Some(i)` = 自定义节
-    /// `extra_sections[i]`；`Some(usize::MAX)` = **当前就在 `.rodata` 里**
-    /// （`materialize_compound_literal_rel` 传的哨兵）。
-    ///
-    /// 哨兵必须转成 `.rela.rodata` 条目（走 `pending_rodata_rels`）：旧写法把它原样
-    /// 塞进 `pending_data64_rels`，`resolve.rs` 再当 `extra_sections` 下标用，
-    /// `usize::MAX` 直接越界 panic（`drivers/iommu/amd/iommu.c` 实测
-    /// `index out of bounds: the len is 7 but the index is 18446744073709551615`，rc=134）。
-    /// `.rodata` 内部引用字符串时同一个哨兵也要走这条路，见 `emit_string_ptr_slot`。
+    /// `rel` 的第二个分量是 `SlotSec`：`Data` / `Tdata` / `Extra(i)` 落
+    /// `pending_data64_rels`，由 `resolve.rs` 按节分派；`Rodata` 表示槽本身就在
+    /// `.rodata` 里，必须转成 `.rela.rodata` 条目（走 `pending_rodata_rels`）。
+    /// 旧写法用 `Option<usize>` 加魔数哨兵，被 `resolve.rs` 当 `extra_sections`
+    /// 下标用会越界 panic（`drivers/iommu/amd/iommu.c` 实测 rc=134）；`D822`
+    /// 把它换成枚举臂。`.rodata` 内部引用字符串同理，见 `emit_string_ptr_slot`。
     fn push_data_symbol_rel(
         &mut self,
-        rel: Option<(u64, Option<usize>)>,
+        rel: Option<(u64, SlotSec)>,
         sym: String,
         rel_type: u32,
         addend: i64,
     ) {
         let Some((off, sec)) = rel else { return };
-        if matches!(sec, Some(v) if v == usize::MAX) {
+        if matches!(sec, SlotSec::Rodata) {
             self.pending_rodata_rels.push((off, sym, rel_type, addend));
         } else {
             self.pending_data64_rels
@@ -1587,9 +1585,9 @@ impl Codegen {
         &mut self,
         target_ty: &Type,
         e: &Expr,
-        rel: Option<(u64, Option<usize>)>,
+        rel: Option<(u64, SlotSec)>,
         width: usize,
-        rodata_slots: bool,
+        _rodata_slots: bool,
     ) -> Option<Vec<u8>> {
         if !Self::ptr_decay_literal(target_ty, e) {
             return None;
@@ -1600,7 +1598,8 @@ impl Codegen {
             self.push_data_symbol_rel(rel, anon_name, R_X86_64_64, 0);
             Some(vec![0u8; sz])
         } else {
-            let (_, vaddr) = self.materialize_compound_literal(e, rodata_slots)?;
+            // `D738`：匿名数组恒落可写 `.data`，落点不由调用方的 rodata 标志决定。
+            let (_, vaddr) = self.materialize_compound_literal(e)?;
             Some(vaddr.to_le_bytes().to_vec())
         }
     }
@@ -1634,7 +1633,7 @@ impl Codegen {
     pub(crate) fn eval_const_expr(
         &mut self,
         e: &Expr,
-        rel: Option<(u64, Option<usize>)>,
+        rel: Option<(u64, SlotSec)>,
         width: usize,
         target_ty: &Type,
         rodata_slots: bool,
@@ -1776,9 +1775,9 @@ impl Codegen {
                         if let Some((anon_name, _)) = self.materialize_compound_literal_rel(lit) {
                             let sz = width.max(8);
                             let off = rel.map(|(o, _)| o).unwrap_or(0);
-                            let sec = rel.and_then(|(_, s)| s);
+                            let sec = rel.map(|(_, s)| s).unwrap_or(SlotSec::Data);
                             let rel_type = if width <= 4 { R_X86_64_32 } else { R_X86_64_64 };
-                            if matches!(sec, Some(v) if v == usize::MAX) {
+                            if matches!(sec, SlotSec::Rodata) {
                                 self.pending_rodata_rels
                                     .push((off, anon_name, rel_type, addend));
                             } else {
@@ -1788,7 +1787,7 @@ impl Codegen {
                             return vec![0u8; sz];
                         }
                     } else if let Some((anon_name, vaddr)) =
-                        self.materialize_compound_literal(lit, rodata_slots)
+                        self.materialize_compound_literal(lit)
                     {
                         let lit_ty = lit.ty();
                         self.globals_raw.insert(
@@ -1813,14 +1812,14 @@ impl Codegen {
         // 而 eval_full 不支持 CompoundLit 取地址, 必须显式 materialize)
         if let Expr::AddrOf { e: inner, .. } = e {
             if self.relocatable {
-                // ET_REL: 物化到 .rodata, 登记 LOCAL 符号, 返回占位+重定位
-                if let Some((anon_name, rodata_off)) = self.materialize_compound_literal_rel(inner)
+                // ET_REL: 物化到可写节, 登记 LOCAL 符号, 返回占位+重定位
+                if let Some((anon_name, data_off)) = self.materialize_compound_literal_rel(inner)
                 {
                     let sz = width.max(8);
                     let off = rel.map(|(o, _)| o).unwrap_or(0);
-                    let sec = rel.and_then(|(_, s)| s);
+                    let sec = rel.map(|(_, s)| s).unwrap_or(SlotSec::Data);
                     let rel_type = if width <= 4 { R_X86_64_32 } else { R_X86_64_64 };
-                    if matches!(sec, Some(v) if v == usize::MAX) {
+                    if matches!(sec, SlotSec::Rodata) {
                         // 当前在 rodata section 内: 发射 .rela.rodata 重定位
                         self.pending_rodata_rels.push((off, anon_name, rel_type, 0));
                     } else {
@@ -1828,28 +1827,13 @@ impl Codegen {
                         self.pending_data64_rels
                             .push((off, anon_name, sec, rel_type, 0));
                     }
-                    let _ = rodata_off; // 符号已登记, 链接时自动解析
+                    let _ = data_off; // 符号已登记, 链接时自动解析
                     return vec![0u8; sz];
                 }
             } else {
                 // ET_EXEC: 物化, 返回绝对地址字节 (compile_exec 直接写死)
-                if let Some((anon_name, vaddr)) =
-                    self.materialize_compound_literal(inner, rodata_slots)
-                {
-                    let sz = inner.ty().size().max(1);
-                    let rodata_offset = vaddr - self.entry;
-                    self.globals_raw.insert(
-                        anon_name.clone(),
-                        GlobalVar {
-                            offset: rodata_offset,
-                            size: sz,
-                            ty: inner.ty().clone(),
-                            init: None,
-                            section: 1,
-                            is_tls: false,
-                            in_data_section: false,
-                        },
-                    );
+                // `D738`：登记归物化那一座（节与偏移同处算出），此处不再自记一份。
+                if let Some((_, vaddr)) = self.materialize_compound_literal(inner) {
                     return vaddr.to_le_bytes().to_vec();
                 }
             }
@@ -2082,7 +2066,7 @@ impl Codegen {
         &mut self,
         l: &Expr,
         r: &Expr,
-        rel: Option<(u64, Option<usize>)>,
+        rel: Option<(u64, SlotSec)>,
         width: usize,
         rodata_slots: bool,
     ) -> Vec<u8> {
@@ -2439,19 +2423,9 @@ impl Codegen {
             _ => None,
         }
     }
-    /// 把初始化字节写回物化时预留的槽位 `base..base+len`，必要时先撑大容器；
-    /// 多余部分保持 0。字符串字面量等递归产物已追加在预留区之后，不受影响。
-    fn overwrite_reserved_at(buf: &mut Vec<u8>, base: usize, init_data: &[u8]) {
-        let end = base + init_data.len();
-        if buf.len() < end {
-            buf.resize(end, 0);
-        }
-        buf[base..end].copy_from_slice(init_data);
-    }
     pub(crate) fn materialize_compound_literal(
         &mut self,
         e: &Expr,
-        use_rodata: bool,
     ) -> Option<(String, u64)> {
         let (ty, inits) = match e {
             Expr::CompoundLit { ty, inits, .. } => (ty.clone(), inits.clone()),
@@ -2463,40 +2437,25 @@ impl Codegen {
         // 匿名名: .L.compound_<next_label>
         let anon_name = format!(".L.compound.{}", self.next_label);
         self.next_label += 1;
-        // 分配 rodata 空间并对齐
-        let section = if use_rodata {
-            while !self.rodata.len().is_multiple_of(align) {
-                self.rodata.push(0);
-            }
-            let base = self.rodata.len() as u64;
-            // 先预留对象本体: gen_global_init_list 里的字符串字面量会直接追加到
-            // self.rodata (emit_string_ptr_slot), 不预留就会把字符串写在对象体内,
-            // 再 extend 初始化字节时两者互相踩踏 (i915_pmu_format_attrs 实测).
-            self.rodata.resize(self.rodata.len() + sz, 0);
-            // 递归生成初始化数据 (嵌套 AddrOf→CompoundLit 走 eval_const_expr)
-            let init_data = self
-                .gen_global_init_list(&ty, &inits, Some((base, None)), use_rodata)
-                .unwrap_or_else(|| vec![0u8; sz]);
-            Self::overwrite_reserved_at(&mut self.rodata, base as usize, &init_data);
-            while !self.rodata.len().is_multiple_of(align) {
-                self.rodata.push(0);
-            }
-            (base, 1u16)
-        } else {
-            while !self.tdata_section.len().is_multiple_of(align) {
-                self.tdata_section.push(0);
-            }
-            let base = self.tdata_section.len() as u64;
-            self.tdata_section.resize(self.tdata_section.len() + sz, 0);
-            let init_data = self
-                .gen_global_init_list(&ty, &inits, Some((base, None)), use_rodata)
-                .unwrap_or_else(|| vec![0u8; sz]);
-            Self::overwrite_reserved_at(&mut self.tdata_section, base as usize, &init_data);
-            while !self.tdata_section.len().is_multiple_of(align) {
-                self.tdata_section.push(0);
-            }
-            (base, 5u16)
-        };
+        // `D738`：同一格的两份物化路径**都**恒走可写缓冲 —— 只改一份会得到
+        // 「测试全绿但现象不变」。`.tdata` 是可写的假象：它是 TLS 模板映像，
+        // 运行期只读，写穿 ⇒ `SIGSEGV`（退出码 139）。
+        // 上游按 `use_rodata` 分 rodata/tdata 两路并「先预留再覆写」，为的是
+        // 字符串槽与对象同处一节时不互相踩踏；本站对象恒落 `data_section`，而
+        // `emit_string_ptr_slot` 的字符串只追加到 `rodata`，两节天然不重叠 ⇒
+        // 直接 extend 即可，不必预留。
+        while !self.data_section.len().is_multiple_of(align) {
+            self.data_section.push(0);
+        }
+        let base = self.data_section.len() as u64;
+        let init_data = self
+            .gen_global_init_list(&ty, &inits, Some((base, SlotSec::Data)), false)
+            .unwrap_or_else(|| vec![0u8; sz]);
+        self.data_section.extend_from_slice(&init_data);
+        while !self.data_section.len().is_multiple_of(align) {
+            self.data_section.push(0);
+        }
+        let section = (base, 3u16); // .data
         let vaddr = self.entry + section.0;
         // 记录匿名对象 (嵌套 AddrOf→CompoundLit 时 eval_global_lvalue_offset 可查找)
         self.globals_raw.insert(
@@ -2508,7 +2467,7 @@ impl Codegen {
                 init: None,
                 section: section.1,
                 is_tls: false,
-                in_data_section: false,
+                in_data_section: true,
             },
         );
         Some((anon_name, vaddr))
@@ -2538,24 +2497,22 @@ impl Codegen {
         }
         let anon_name = format!(".L.compound.{}", self.next_label);
         self.next_label += 1;
-        // 关键: 先递归物化所有子 AddrOf(CompoundLit), 让 rodata 正确增长,
-        // 再取 base 保证父子对象的偏移不重叠.
-        self.materialize_nested_compound_lits(inits);
-        // 对齐 rodata, 此时所有子对象已经在 rodata 里了
-        while !self.rodata.len().is_multiple_of(align) {
-            self.rodata.push(0);
+        // 关键: 先递归物化所有子 AddrOf(CompoundLit), 让节先长够, 再取 base
+        // 保证父子对象的偏移不重叠.
+        self.materialize_nested_compound_lits(&inits);
+        // `D738`：复合字面量是**可写的静态对象**（C 的规则），gcc 实测把它发在 `.data`
+        //（`int *w = (int[]){5,6}; w[0] = 11;` ⇒ gcc 跑值 `w 11 6`）。旧形状发在 `.rodata`
+        // ⇒ 写穿只读页，跑起来 `SIGSEGV`（退出码 139）。这一格不是读者的自由：座里写死。
+        while !self.data_section.len().is_multiple_of(align) {
+            self.data_section.push(0);
         }
-        let base_usize = self.rodata.len();
-        let base = base_usize as u64;
-        // 预留对象本体, 防止 gen_global_init_list 追加的字符串落进对象内部
-        self.rodata.resize(base_usize + sz, 0);
-        let rodata_marker: Option<usize> = Some(usize::MAX);
+        let base = self.data_section.len() as u64;
         let init_data = self
-            .gen_global_init_list(ty, inits, Some((base, rodata_marker)), false)
+            .gen_global_init_list(&ty, &inits, Some((base, SlotSec::Data)), false)
             .unwrap_or_else(|| vec![0u8; sz]);
-        Self::overwrite_reserved_at(&mut self.rodata, base_usize, &init_data);
-        while !self.rodata.len().is_multiple_of(align) {
-            self.rodata.push(0);
+        self.data_section.extend_from_slice(&init_data);
+        while !self.data_section.len().is_multiple_of(align) {
+            self.data_section.push(0);
         }
         self.globals_raw.insert(
             anon_name.clone(),
@@ -2564,9 +2521,9 @@ impl Codegen {
                 size: sz,
                 ty: ty.clone(),
                 init: None,
-                section: 2,
+                section: 3, // .data
                 is_tls: false,
-                in_data_section: false,
+                in_data_section: true,
             },
         );
         self.compound_lit_cache

@@ -16,29 +16,63 @@ fn temp_path(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("dcc-perf-{}-{}", name, std::process::id()))
 }
 
+/// 跑一次编译, 并在 `limit` 之内**强制**收敛。
+///
+/// 墙钟闸的必要性 (实测): 这个套件里 `perf_function_param_scaling` 的 100k 形参
+/// 用例是**已知失败项** (基线 `scripts/baseline_test_failures.txt` 里有它), 编译一个
+/// 100k 形参的函数要 30 分钟以上。原实现用 `Command::output()` —— 它**没有超时**,
+/// 只会一直等到子进程自己退出 ⇒ 断言 `elapsed < limit` 根本没机会跑, 整个
+/// `cargo test` 会被这一个已知失败项拖住半小时以上, 而且每次跑都留下一批
+/// 还在烧 CPU 的孤儿 `dcc` 进程。
+///
+/// 现在改成「spawn + 轮询 + 到点 kill」: 到点仍未退出就杀掉子进程并让本测试
+/// 失败 (失败结论与原来一致 —— 编译确实超时了), 但**不再**把套件拖住。
+/// 子进程的 stderr 落文件而不是管道: 管道在没人读的时候写满 64K 会把子进程卡死,
+/// 反而制造出「本该很快」的假挂起。
 fn compile_timed(name: &str, source: &str, limit: Duration) -> Duration {
     let src_path = temp_path(&format!("{name}.c"));
     let obj_path = temp_path(&format!("{name}.o"));
+    let err_path = temp_path(&format!("{name}.err"));
     fs::write(&src_path, source).expect("write perf fixture");
     let start = Instant::now();
-    let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
+    let err_file = fs::File::create(&err_path).expect("create perf stderr file");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dcc"))
         .args(["-c", "-o"])
         .arg(&obj_path)
         .arg(&src_path)
-        .stderr(Stdio::piped())
-        .output()
+        .stderr(Stdio::from(err_file))
+        .stdout(Stdio::null())
+        .spawn()
         .expect("run dcc");
+    let deadline = start + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            },
+            Err(e) => panic!("wait dcc ({name}): {e}"),
+        }
+    };
     let elapsed = start.elapsed();
+    let stderr = fs::read_to_string(&err_path).unwrap_or_default();
     let _ = fs::remove_file(&src_path);
+    let _ = fs::remove_file(&err_path);
     let obj_ok = fs::metadata(&obj_path)
         .map(|m| m.len() > 0)
         .unwrap_or(false);
     let _ = fs::remove_file(&obj_path);
-    assert!(
-        output.status.success(),
-        "{name}: dcc failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let Some(status) = status else {
+        panic!(
+            "{name}: dcc compile did not finish within {limit:?} (killed after {elapsed:?})"
+        );
+    };
+    assert!(status.success(), "{name}: dcc failed: {stderr}");
     assert!(obj_ok, "{name}: object file missing or empty");
     assert!(elapsed < limit, "{name}: compile took {elapsed:?} (limit {limit:?})");
     elapsed

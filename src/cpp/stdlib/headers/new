@@ -1,3 +1,4 @@
+#pragma once
 // <new> - dcc++ C++ 标准库 stub
 // GCC libcpp system.h includes <new> for operator new declarations.
 // This stub provides minimal declarations to satisfy the include.

@@ -395,6 +395,7 @@ mod tests {
             // `-static` / `-gmlt` / `-mrecord-mcount` 三个旗标加入 `Config` 后夹具没跟上，
             // `cargo test` 连库都编不过（本处只补字段，不改用例语义）。
             link_static: false,
+            static_libstdcxx: false,
             debug_line_tables_only: false,
             record_mcount: false,
             emit_asm: false,

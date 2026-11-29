@@ -1,0 +1,4 @@
+error[E1148]: static assertion failed: "fail"
+  --> <file>:1:1
+   1 |_Static_assert(0, "fail");
+     | ^^^^^^^^^^^^^^

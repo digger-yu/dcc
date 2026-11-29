@@ -989,6 +989,18 @@ pub fn strip_cpp_keywords(s: &str) -> String {
     final_result
 }
 
+/// 位域声明符后缀 (`: 3`)。文本降级路径若不把它写回去, 发出来的 C 结构就按声明
+/// 类型占满字节 —— 布局与源语言语义不再一致, 而两边都**不会报错**。
+/// `NonConstant` 原样写出原文: 降级路径没有折叠能力, 让 C 前端去判对错, 也比
+/// 这里臆造一个宽度诚实。
+fn bitfield_width_suffix(w: &Option<crate::cpp::parser::BitWidth>) -> String {
+    match w {
+        None => String::new(),
+        Some(crate::cpp::parser::BitWidth::Const(n)) => format!(" : {}", n),
+        Some(crate::cpp::parser::BitWidth::NonConstant(t)) => format!(" : {}", t),
+    }
+}
+
 /// 类型到 C 字符串 (模块级, Lower 内外共用)
 pub fn mangle_to_c(ty: &MangleType) -> String {
     match ty {
@@ -1005,14 +1017,43 @@ pub fn mangle_to_c(ty: &MangleType) -> String {
         MangleType::Ulong => "unsigned long".into(),
         MangleType::LongLong => "long long".into(),
         MangleType::UlongLong => "unsigned long long".into(),
+        MangleType::Int128 => "__int128".into(),
+        MangleType::UInt128 => "unsigned __int128".into(),
+        MangleType::Complex(t) => format!("_Complex {}", mangle_to_c(t)),
+        MangleType::Wchar => "wchar_t".into(),
+        MangleType::Char16 => "char16_t".into(),
+        MangleType::Char32 => "char32_t".into(),
+        // D487: C 侧没有 `std::nullptr_t` 的拼写。legacy 文本降级不是语义权威
+        // (driver 不经过这里), 按相邻 `MemberPointer` 的姿态留毒标记, 不拿
+        // `void*` 冒充 —— 两者对 `bool` / 整型目的的可转换性不同。
+        MangleType::NullPtr => "/*D487 nullptr_t: no C lowering*/".into(),
         MangleType::Float => "float".into(),
         MangleType::Double => "double".into(),
         MangleType::LongDouble => "long double".into(),
-        MangleType::Pointer(t) => format!("{}*", mangle_to_c(t)),
-        MangleType::Reference(t) => format!("{}*", mangle_to_c(t)),
+        MangleType::Pointer { to: t, .. } => format!("{}*", mangle_to_c(t)),
+        // D317: 顶层 cv 在 C 里就是同一个限定符, 直接前置写出 (`const int`)。
+        MangleType::Qualified { cv, to } => {
+            let mut q = String::new();
+            if cv.is_const {
+                q.push_str("const ");
+            }
+            if cv.is_volatile {
+                q.push_str("volatile ");
+            }
+            format!("{}{}", q, mangle_to_c(to))
+        },
+        MangleType::Reference { to: t, .. } => format!("{}*", mangle_to_c(t)),
+        // D311: 旧 C 文本路径**没有**右值引用的表示法。把它近似成 `T*` (与上面
+        // `Reference` 那一支同形) 会产出「编得过、语义错」的代码 —— 引用与指针的
+        // 初始化和解引用不是一套规则, 而这一位错的正是「右值还是左值」。沿用相邻
+        // `MemberPointer` / `VariadicPack` 的姿态: 留一个注释形态的毒标记, 让漏网
+        // 在下游 C 编译期可见, 而不是悄悄发一枚看着像的声明。
+        MangleType::RvalueReference { .. } => "/*D311 rvalue reference: no C lowering*/".into(),
         // 数组类型: C 端声明形如 `T name[N]`, 因此这里只返回元素类型,
         // 具体的 `[N]` 由 emit_local_var / emit_global_var 单独输出.
         MangleType::Array(t, _n) => mangle_to_c(t),
+        // 依赖边界数组 (仅在未实例化的模板定义体里残留): 与定长数组同构, C 降级只输出元素类型。
+        MangleType::ArrayDyn(t, _) => mangle_to_c(t),
         // 函数类型: 旧 C 发射器一直把 `T (*f)(U)` 近似成 `T* f`（形参从不当
         // 作可调用对象使用）。这里只输出返回类型，从而 `Pointer(Function)`
         // 产物与改动前的 `Pointer(ret)` **逐字一致**，不改变 legacy 后端
@@ -1030,7 +1071,12 @@ pub fn mangle_to_c(ty: &MangleType) -> String {
         // Auto / DecltypeAuto 在所有变量声明点都应已被解析;
         // 若此处仍出现, 说明 lower 顺序错误, 输出占位 int 并发出警告.
         MangleType::Auto | MangleType::DecltypeAuto => "int /*unresolved auto*/".into(),
-        // T<U1, U2, ...> 模板实例化 — C 端没有等价表达, 用占位 typedef.
+        // D310: 同一条姿态 —— decltype 的解析在 sema, 走到这里已是 lower 顺序错误。
+        // 占位文本带上操作数原文, 漏网时看得见是哪个 decltype。
+        MangleType::DecltypeOf(d) => {
+            format!("int /*D310 unresolved decltype({})*/", d.text)
+        },
+        // M18: T<U1, U2, ...> 模板实例化 — C 端没有等价表达, 用占位 typedef.
         // 真实单态化由 dcc 模板子系统按需生成; 这里降级为 T_<U1>_<U2> 形态.
         MangleType::Template { name, args } => {
             // Flatten namespace qualifiers: std::vector -> std_vector
@@ -1056,6 +1102,12 @@ pub fn mangle_to_c(ty: &MangleType) -> String {
         // Template template param placeholder - encode as template name
         MangleType::TemplateParam(sym) => format!("tt_{}", sym.0),
         MangleType::VariadicPack(_) => "/*variadic_pack_placeholder*/".into(),
+        // 成员指针在 C 降级路径里**没有**表示法 —— `int (A::*)()` 不是 C 类型,
+        // 近似成 `int*` 会产出「编得过、语义错」的代码。沿用上面 VariadicPack
+        // 的约定: 留注释形态的毒标记, 让下游编译失败可见。
+        MangleType::MemberPointer { .. } | MangleType::MemberPtrConst { .. } => {
+            "/*D215 member pointer: no C lowering*/".into()
+        },
     }
 }
 
@@ -1071,10 +1123,25 @@ fn template_arg_to_c(ty: &MangleType) -> String {
         MangleType::Ulong => "ulong".into(),
         MangleType::LongLong => "llong".into(),
         MangleType::UlongLong => "ullong".into(),
+        MangleType::Int128 => "int128".into(),
+        MangleType::UInt128 => "uint128".into(),
+        MangleType::Complex(t) => format!("c_{}", template_arg_to_c(t)),
+        MangleType::Wchar => "wchar".into(),
+        MangleType::Char16 => "char16".into(),
+        MangleType::Char32 => "char32".into(),
+        MangleType::NullPtr => "nullptr_t".into(),
         MangleType::Float => "float".into(),
         MangleType::Double => "double".into(),
-        MangleType::Pointer(t) => format!("p_{}", template_arg_to_c(t)),
-        MangleType::Reference(t) => format!("r_{}", template_arg_to_c(t)),
+        MangleType::Pointer { to: t, .. } => format!("p_{}", template_arg_to_c(t)),
+        // D317: 顶层 cv 进 C 标识符片段, 与 `template::type_key` 的 `q_` 前缀同形
+        // (`const int` 与 `int` 是两个模板实参, 不许摊成同一个 typedef 名)。
+        MangleType::Qualified { cv, to } => {
+            format!("q_{}{}", cv.key_tag(), template_arg_to_c(to))
+        },
+        MangleType::Reference { to: t, .. } => format!("r_{}", template_arg_to_c(t)),
+        // D311: typedef 名的片段必须可辨 —— `T_` / `r_` / `rr_` 三个前缀各归一类,
+        // 折成 `r_` 会让 `X<int&>` 与 `X<int&&>` 摊成同一个 C typedef 名。
+        MangleType::RvalueReference { to: t, .. } => format!("rr_{}", template_arg_to_c(t)),
         MangleType::Class(n) => n.replace("::", "_"),
         MangleType::Template { name, args } => {
             let flat_name = name.replace("::", "_");
@@ -1086,11 +1153,47 @@ fn template_arg_to_c(ty: &MangleType) -> String {
             s
         },
         MangleType::Array(t, n) => format!("arr{}_{}", n, template_arg_to_c(t)),
+        MangleType::ArrayDyn(t, sz) => {
+            format!("arrdyn_{}_{}", sz.key(), template_arg_to_c(t))
+        },
         // 函数类型在模板实参/类型名里用一个可辨标识 (带完整签名, 以便
         // `void(*)(int)` 与 `void(*)(long)` 不会撞同一个 typedef 名)。
         MangleType::Function { ret, params } => {
             let mut s = format!("fn_{}", template_arg_to_c(ret));
             for p in params {
+                s.push('_');
+                s.push_str(&template_arg_to_c(p));
+            }
+            s
+        },
+        // D215: 成员指针的**标识符片段** (与 `template::type_key` 同一口径:
+        // 所指类、所指签名、函数 cv 三者都进名字, 少一个就是两个不同类型塔成
+        // 同一个 C 标识符的静默碰撞)。
+        MangleType::MemberPointer {
+            class,
+            pointee,
+            fn_cv,
+        } => {
+            format!(
+                "mp_{}{}_{}",
+                fn_cv.sig_suffix(),
+                template_arg_to_c(class),
+                template_arg_to_c(pointee)
+            )
+        },
+        MangleType::MemberPtrConst {
+            class,
+            member,
+            pointee,
+            fn_cv,
+        } => {
+            let mut s = format!(
+                "mpc_{}{}_{}",
+                fn_cv.sig_suffix(),
+                template_arg_to_c(class),
+                member.replace("::", "_")
+            );
+            if let Some(p) = pointee {
                 s.push('_');
                 s.push_str(&template_arg_to_c(p));
             }
@@ -1104,15 +1207,32 @@ fn template_arg_to_c(ty: &MangleType) -> String {
         MangleType::Ellipsis => "ellipsis".into(),
         MangleType::Auto => "auto".into(),
         MangleType::DecltypeAuto => "decltype_auto".into(),
-        MangleType::TplMember { name, args, member } => {
+        // D310: 标识符片段用操作数原文归一化, 两个不同的 decltype 不塌成同一个名字。
+        MangleType::DecltypeOf(d) => {
+            let mut s = String::from("decltype_");
+            for c in d.text.chars() {
+                s.push(if c.is_ascii_alphanumeric() { c } else { '_' });
+            }
+            s
+        },
+        MangleType::TplMember { name, args, tail } => {
             let flat_name = name.replace("::", "_");
             let mut s = format!("tm_{}", flat_name);
             for a in args {
                 s.push('_');
                 s.push_str(&template_arg_to_c(a));
             }
-            s.push('_');
-            s.push_str(member);
+            // D212: 链上**每个**链接都进名字序列化, 与 `template::type_key` 同一口径
+            // (段名 + 它自己的实参表)。旧写法只编码头段与末段, 中间段在名字里不存在,
+            // 于是深度不同的两条链可以塔成同一个 C 标识符 —— 静默碰撞。
+            for link in tail {
+                s.push('_');
+                s.push_str(&link.name);
+                for a in &link.args {
+                    s.push_str("__");
+                    s.push_str(&template_arg_to_c(a));
+                }
+            }
             s
         },
         // 非类型实参序列化为 `n<值>`标识符片段
@@ -1209,7 +1329,7 @@ impl Lower {
                     format!("struct {}", n)
                 }
             },
-            MangleType::Pointer(t) | MangleType::Reference(t) => {
+            MangleType::Pointer { to: t, .. } | MangleType::Reference { to: t, .. } => {
                 format!("{}*", self.mangle_to_c_ns(t))
             },
             // Template 类型直接走 instantiated_class_name, 确保与
@@ -1220,11 +1340,38 @@ impl Lower {
             // TplMember 展开为实例类内 typedef 成员的形参替换后类型.
             // 实例化由 scan_decl_types 的 TplMember 分支提前触发; 若映射
             // 不存在 (模板未注册 / 引用先于扫描), 输出占位.
-            MangleType::TplMember { name, args, member } => {
-                let key = TemplateRegistry::key_for(name, args);
-                if let Some(tds) = self.inst_typedefs.get(&key) {
-                    if let Some((_, target)) = tds.iter().find(|(n, _)| n == member) {
+            MangleType::TplMember { name, args, tail } => {
+                // D212: legacy C 输出路径按 `inst_typedefs` 这张**别名表**逐链接走。
+                // 表里只有 (实例 key → typedef 名 → 目标), 所以链接目标是类名时才能
+                // 继续下钻; 走不下去就把**卡住的那一段**写进占位注释里如实报出
+                // (旧实现只报「unresolved tpl-member」, 三段链与两段链的症状文本相同,
+                // 无法诊断)。带实参表的链接 (`::template type<I, E>`) 的展开发生在
+                // native 流水线的真源 `resolve_type_chain`, legacy 路径没有它。
+                if tail.iter().any(|l| !l.args.is_empty()) {
+                    return "int /*D169 member-template alias*/".into();
+                }
+                let mut key = TemplateRegistry::key_for(name, args);
+                let mut link_names = tail.iter().map(|l| l.name.clone()).peekable();
+                while let Some(member) = link_names.next() {
+                    let Some(tds) = self.inst_typedefs.get(&key) else {
+                        return format!("int /*M30 unresolved tpl-member: {}*/", member).into();
+                    };
+                    let Some((_, target)) = tds.iter().find(|(n, _)| *n == member) else {
+                        return format!("int /*M30 unresolved tpl-member: {}*/", member).into();
+                    };
+                    if link_names.peek().is_none() {
                         return self.mangle_to_c_ns(target);
+                    }
+                    // 还有后续链接: 目标必须是个类名才能继续 (下钻它的别名表)
+                    match target {
+                        MangleType::Class(n) => key = TemplateRegistry::key_for(n, &[]),
+                        other => {
+                            return format!(
+                                "int /*D212 chain through non-class: {:?}*/",
+                                other
+                            )
+                            .into();
+                        },
                     }
                 }
                 "int /*unresolved tpl-member*/".into()
@@ -1362,6 +1509,11 @@ impl Lower {
             CppExpr::Cast(t, a) => {
                 CppExpr::Cast(t.clone(), Box::new(self.fold_static_init_expr(a)))
             },
+            // 静态初值里的 `T()` 就是 `(T)0` 那一形 (标量/聚合零初始化), 折成
+            // Cast 后交回同一条常量折叠路。
+            CppExpr::ValueInit(t) => {
+                CppExpr::Cast(t.clone(), Box::new(CppExpr::IntLit(0)))
+            },
             CppExpr::StaticCast { ty, expr } => CppExpr::StaticCast {
                 ty: ty.clone(),
                 expr: Box::new(self.fold_static_init_expr(expr)),
@@ -1471,8 +1623,8 @@ impl Lower {
             CppExpr::IntLit(_) => MangleType::Int,
             // 浮点字面量推导为 double
             CppExpr::FloatLit(_) => MangleType::Double,
-            CppExpr::StrLit(_) => MangleType::Pointer(Box::new(MangleType::Char)),
-            CppExpr::StrConcat(_) => MangleType::Pointer(Box::new(MangleType::Char)),
+            CppExpr::StrLit(_) => MangleType::ptr(Box::new(MangleType::Char)),
+            CppExpr::StrConcat(_) => MangleType::ptr(Box::new(MangleType::Char)),
             CppExpr::Ident(n) => {
                 // 查 local/param, 若是 Class 则为值类型; 若是 int, 保留 int
                 if let Some(t) = self.local_var_types.get(n) {
@@ -1483,12 +1635,14 @@ impl Lower {
                     MangleType::Int
                 }
             },
-            CppExpr::This => MangleType::Pointer(Box::new(MangleType::Class(
+            CppExpr::This => MangleType::ptr(Box::new(MangleType::Class(
                 self.current_class.clone().unwrap_or_default(),
             ))),
             CppExpr::UnaryOp(_, inner) => self.infer_type(inner, is_decltype_auto),
             CppExpr::BinOp(_, l, _) => self.infer_type(l, is_decltype_auto),
             CppExpr::Cast(t, _) => t.clone(),
+            // `T()` 值初始化的类型就是 T 自己。
+            CppExpr::ValueInit(t) => t.clone(),
             CppExpr::Call(f, _) => {
                 if let CppExpr::Member(_, method) = &**f {
                     // 成员调用 `obj.method()` -> 查方法返回类型注册表
@@ -1508,7 +1662,7 @@ impl Lower {
                         // C 函数: 已知一些返回类型
                         match name.as_str() {
                             "malloc" | "calloc" | "realloc" => {
-                                MangleType::Pointer(Box::new(MangleType::Void))
+                                MangleType::ptr(Box::new(MangleType::Void))
                             },
                             "strlen" | "printf" | "scanf" => MangleType::Int,
                             _ => MangleType::Int,
@@ -1519,12 +1673,10 @@ impl Lower {
                 }
             },
             CppExpr::New(ty, _) | CppExpr::PlacementNew { ty, .. } => {
-                // new T -> T* (不再 Unknown)
-                MangleType::Pointer(Box::new(MangleType::Class(ty.clone())))
+                // M26.1: new T -> T* (不再 Unknown)
+                MangleType::ptr(Box::new(MangleType::Class(ty.clone())))
             },
-            CppExpr::NewArr { ty, .. } => {
-                MangleType::Pointer(Box::new(MangleType::Class(ty.clone())))
-            },
+            CppExpr::NewArr { ty, .. } => MangleType::ptr(Box::new(MangleType::Class(ty.clone()))),
             CppExpr::Member(o, m) | CppExpr::PtrMember(o, m) => {
                 // `auto x = obj.field` -> 查类成员类型
                 self.member_field_type(o, m).unwrap_or(MangleType::Int)
@@ -1575,9 +1727,14 @@ impl Lower {
     /// - 子表达式递归
     fn expr_can_throw(&self, e: &CppExpr) -> bool {
         match e {
+            // D310: `decltype(expr)::name` 是一个限定 id —— 它读的是静态成员/编译期
+            // 常量, 不构造对象, 因此不抛; 而括号里的操作数是**未求值**的。
+            CppExpr::DecltypeQualified { .. } => false,
             CppExpr::IntLit(_)
             | CppExpr::FloatLit(_)
             | CppExpr::StrLit(_)
+            | CppExpr::TypedStrLit { .. }
+            | CppExpr::NullPtr
             | CppExpr::Ident(_)
             | CppExpr::This
             | CppExpr::ThisMember(_)
@@ -1585,10 +1742,18 @@ impl Lower {
             | CppExpr::TemplateIdent { .. }
             | CppExpr::TplStaticAccess { .. }
             | CppExpr::Sizeof(_)
+            // D358: `alignof` 的实参是未求值操作数，与 `sizeof` 同样不可能抛。
+            | CppExpr::Alignof(_)
             | CppExpr::TypeidType(_)
+            | CppExpr::Offsetof { .. }
+            // D302: 类型谓词是编译期常量, 不抛。
+            | CppExpr::TypeTrait { .. }
             | CppExpr::StrConcat(_)
             | CppExpr::Lambda(_) => false,
             CppExpr::New(..) | CppExpr::NewArr { .. } => true,
+            // `T()` 值初始化可能跑一条会抛的构造 (保守口径, 与 `noexcept` 谓词一致
+            // 地宁多报不少报)。
+            CppExpr::ValueInit(_) => true,
             CppExpr::PlacementNew { ptr, ty: _, args } => {
                 self.expr_can_throw(ptr) || args.iter().any(|a| self.expr_can_throw(a))
             },
@@ -1600,8 +1765,11 @@ impl Lower {
                 // 多态表达式 typeid 可能抛 bad_typeid
                 self.expr_can_throw(x) || self.is_polymorphic_expr(x)
             },
+            // D257: 伪析构调用会进用户析构函数 (它可能抛), 递归到操作数。
+            CppExpr::PseudoDtor { obj, .. } => self.expr_can_throw(obj),
             CppExpr::Member(o, _)
             | CppExpr::PtrMember(o, _)
+            | CppExpr::MemberTemplate { obj: o, .. }
             | CppExpr::MemberStar(o, _)
             | CppExpr::PtrMemberStar(o, _)
             | CppExpr::UnaryOp(_, o)
@@ -1612,6 +1780,8 @@ impl Lower {
             | CppExpr::Noexcept(o)
             // pack 展开: 递归到展开体 (单态化后等价于普通表达式)
             | CppExpr::PackExpansion(o) => self.expr_can_throw(o),
+            // B3: va_arg 自身不抛, 但 ap 操作数可能是会抛的表达式
+            CppExpr::VaArg { ap, .. } => self.expr_can_throw(ap),
             CppExpr::BinOp(_, l, r) => self.expr_can_throw(l) || self.expr_can_throw(r),
             CppExpr::Ternary { cond, then, els } => {
                 self.expr_can_throw(cond) || self.expr_can_throw(then) || self.expr_can_throw(els)
@@ -1759,7 +1929,9 @@ impl Lower {
     fn extract_class(ty: &MangleType) -> Option<String> {
         match ty {
             MangleType::Class(c) => Some(c.clone()),
-            MangleType::Pointer(t) | MangleType::Reference(t) => Self::extract_class(t),
+            MangleType::Pointer { to: t, .. } | MangleType::Reference { to: t, .. } => {
+                Self::extract_class(t)
+            },
             MangleType::Template { name, args } => Some(instantiated_class_name(name, args)),
             _ => None,
         }
@@ -1838,20 +2010,21 @@ impl Lower {
                     ty.clone()
                 }
             },
-            MangleType::Pointer(inner) => {
+            // D87: typedef 展开只换叶子, 指针层的所指 cv 是原类型身份的一部分。
+            MangleType::Pointer { to_cv, to: inner } => {
                 let resolved = self.resolve_typedef_chain_inner(inner, depth + 1);
                 if std::mem::discriminant(&resolved) == std::mem::discriminant(inner.as_ref()) {
                     ty.clone()
                 } else {
-                    MangleType::Pointer(Box::new(resolved))
+                    MangleType::ptr_cv(*to_cv, Box::new(resolved))
                 }
             },
-            MangleType::Reference(inner) => {
+            MangleType::Reference { to_cv, to: inner } => {
                 let resolved = self.resolve_typedef_chain_inner(inner, depth + 1);
                 if std::mem::discriminant(&resolved) == std::mem::discriminant(inner.as_ref()) {
                     ty.clone()
                 } else {
-                    MangleType::Reference(Box::new(resolved))
+                    MangleType::lref_cv(*to_cv, Box::new(resolved))
                 }
             },
             _ => ty.clone(),
@@ -1911,7 +2084,7 @@ impl Lower {
 
     /// 类型是否需要 `->` 访问 (指针 / 引用)
     fn is_ptr_like(ty: &MangleType) -> bool {
-        matches!(ty, MangleType::Pointer(_) | MangleType::Reference(_))
+        matches!(ty, MangleType::Pointer { .. } | MangleType::Reference { .. })
     }
 
     /// 入口
@@ -2199,7 +2372,7 @@ impl Lower {
                 // Class(name) 解析到底层类型.
                 // 跳过自引用 typedef (如 `typedef struct X X;`),
                 // 这类 typedef 的 target 是 Class(name) 且 name 相同.
-                if let CppDecl::Typedef { target, name } = d {
+                if let CppDecl::Typedef { target, name, .. } = d {
                     let is_self_ref = matches!(target, MangleType::Class(cn) if cn == name);
                     if !is_self_ref {
                         // 命名空间内的 typedef 使用限定名
@@ -2380,7 +2553,9 @@ impl Lower {
             | MangleType::UlongLong
             | MangleType::Double => 8,
             MangleType::LongDouble => 16,
-            MangleType::Pointer(_) | MangleType::Reference(_) => 8,
+            // D311: 一个 `T&&` 对象与 `T&` / `T*` 同样是一枚机器字 (x86-64: 8/8),
+            // 布局表不再另开一格。
+            MangleType::Pointer { .. } | MangleType::Reference { .. } | MangleType::RvalueReference { .. } => 8,
             MangleType::Class(n) => *self.class_aligns.get(&self.cls_key(n)).unwrap_or(&8),
             MangleType::Template { name, args } => *self
                 .class_aligns
@@ -2402,7 +2577,9 @@ impl Lower {
             | MangleType::UlongLong
             | MangleType::Double => 8,
             MangleType::LongDouble => 16,
-            MangleType::Pointer(_) | MangleType::Reference(_) => 8,
+            // D311: 一个 `T&&` 对象与 `T&` / `T*` 同样是一枚机器字 (x86-64: 8/8),
+            // 布局表不再另开一格。
+            MangleType::Pointer { .. } | MangleType::Reference { .. } | MangleType::RvalueReference { .. } => 8,
             MangleType::Class(n) => *self.class_sizes.get(&self.cls_key(n)).unwrap_or(&8),
             MangleType::Template { name, args } => *self
                 .class_sizes
@@ -2805,7 +2982,9 @@ impl Lower {
                 }
                 self.emit_inst_class(name, args);
             },
-            MangleType::Pointer(t) | MangleType::Reference(t) => self.scan_ty(t),
+            MangleType::Pointer { to: t, .. } | MangleType::Reference { to: t, .. } => {
+                self.scan_ty(t)
+            },
             _ => {},
         }
     }
@@ -2909,8 +3088,12 @@ impl Lower {
                 self.scan_expr_types(expr);
             },
             CppExpr::TypeidType(t) => self.scan_ty(t),
+            CppExpr::Offsetof { ty, .. } => self.scan_ty(ty),
             CppExpr::Sizeof(SizeofArg::Type(t)) => self.scan_ty(t),
             CppExpr::Sizeof(SizeofArg::Expr(x)) => self.scan_expr_types(x),
+            // D358: `alignof` 的实参与 `sizeof` 同形，类型扫描因此同一条。
+            CppExpr::Alignof(SizeofArg::Type(t)) => self.scan_ty(t),
+            CppExpr::Alignof(SizeofArg::Expr(x)) => self.scan_expr_types(x),
             CppExpr::TypedInitList { ty, elems } => {
                 self.scan_ty(ty);
                 for x in elems {
@@ -2919,6 +3102,7 @@ impl Lower {
             },
             CppExpr::Member(o, _)
             | CppExpr::PtrMember(o, _)
+            | CppExpr::MemberTemplate { obj: o, .. }
             | CppExpr::MemberStar(o, _)
             | CppExpr::PtrMemberStar(o, _) => self.scan_expr_types(o),
             CppExpr::Call(f, args) => {
@@ -2933,7 +3117,7 @@ impl Lower {
                     self.scan_expr_types(a);
                 }
             },
-            CppExpr::NewArr { ty, count } => {
+            CppExpr::NewArr { ty, count, .. } => {
                 self.scan_ty(&MangleType::Class(ty.clone()));
                 self.scan_expr_types(count);
             },
@@ -3015,7 +3199,7 @@ impl Lower {
                 .members
                 .iter()
                 .filter_map(|m| match m {
-                    CppDecl::Typedef { target, name } => Some((name.clone(), target.clone())),
+                    CppDecl::Typedef { target, name, .. } => Some((name.clone(), target.clone())),
                     _ => None,
                 })
                 .collect();
@@ -3263,6 +3447,8 @@ impl Lower {
                 is_static,
                 is_volatile: _,
                 is_const: _,
+                is_extern,
+                ..
             } => {
                 // 数组维度必须补成 declarator 后缀. `mangle_to_c` 故意丢掉
                 // 数组性 (它服务 mangled 名), 旧实现因此把 `int g[10];` 发成
@@ -3270,7 +3456,15 @@ impl Lower {
                 // 路径修复前的同一个错).
                 let (elem_ty, dims) = Self::peel_array_dims(ty);
                 let ty_c = self.mangle_to_c_ns(&elem_ty);
-                let st = if *is_static { "static " } else { "" };
+                // D190: 同一条「声明不是定义」的规则在这条文本发射路上也得成立 ——
+                // 写 `extern` 而无初值时发 `extern int g;`，否则这里会落成一枚暂定定义。
+                let st = if *is_static {
+                    "static "
+                } else if *is_extern && init.is_none() {
+                    "extern "
+                } else {
+                    ""
+                };
                 self.out.push_str(st);
                 self.out.push_str(&ty_c);
                 self.out.push(' ');
@@ -3393,7 +3587,7 @@ impl Lower {
                     let class_q = self.qualify_name(class);
                     let n = NestedName::from_dotted(vec![class_q.clone(), name.clone()]);
                     let m = mangle_member_function(&n, &[], ret);
-                    let this_ty = MangleType::Pointer(Box::new(MangleType::Class(class_q.clone())));
+                    let this_ty = MangleType::ptr(Box::new(MangleType::Class(class_q.clone())));
                     let mut all_params: Vec<(String, MangleType)> =
                         vec![("this".to_string(), this_ty)];
                     all_params.extend(params.iter().cloned());
@@ -3405,7 +3599,7 @@ impl Lower {
                 let class_q = self.qualify_name(class);
                 let n = NestedName::from_dotted(vec![class_q.clone(), name.clone()]);
                 let m = mangle_member_function(&n, &[], ret);
-                let this_ty = MangleType::Pointer(Box::new(MangleType::Class(class_q.clone())));
+                let this_ty = MangleType::ptr(Box::new(MangleType::Class(class_q.clone())));
                 let mut all_params: Vec<(String, MangleType)> = vec![("this".to_string(), this_ty)];
                 all_params.extend(params.iter().cloned());
                 // BMF - 导出成员函数 (import 端声明 + class_methods 注册)
@@ -3461,7 +3655,7 @@ impl Lower {
                 let n = NestedName::from_dotted(vec![class_q.clone()]);
                 let param_tys: Vec<MangleType> = params.iter().map(|(_, t)| t.clone()).collect();
                 let m = mangle_ctor(&n, &param_tys, 1);
-                let this_ty = MangleType::Pointer(Box::new(MangleType::Class(class_q.clone())));
+                let this_ty = MangleType::ptr(Box::new(MangleType::Class(class_q.clone())));
                 let mut all_params: Vec<(String, MangleType)> = vec![("this".to_string(), this_ty)];
                 all_params.extend(params.iter().cloned());
                 // BMF - 导出构造函数 (import 端 extern + 类注册)
@@ -3501,7 +3695,7 @@ impl Lower {
                 let class_q = self.qualify_name(class);
                 let n = NestedName::from_dotted(vec![class_q.clone()]);
                 let m = mangle_dtor(&n, 1);
-                let this_ty = MangleType::Pointer(Box::new(MangleType::Class(class_q.clone())));
+                let this_ty = MangleType::ptr(Box::new(MangleType::Class(class_q.clone())));
                 let all_params: Vec<(String, MangleType)> = vec![("this".to_string(), this_ty)];
                 if *is_noexcept {
                     self.out.push_str("__attribute__((nothrow)) ");
@@ -3525,6 +3719,8 @@ impl Lower {
                 is_const: _,
                 is_static,
                 init,
+                bit_width,
+                align: _,
             } => {
                 // [class.static.data]: 静态数据成员**不是子对象字段**, 不能进 C struct
                 // (否则布局与 sizeof 都会错)。类内常量初值已在语义层被折叠使用,
@@ -3549,13 +3745,18 @@ impl Lower {
                             .push(name.clone());
                     }
                     self.out.push_str(&format!(
-                        "    {} {}; /* mutable */\n",
+                        "    {} {}{}; /* mutable */\n",
                         self.mangle_to_c_ns(ty),
-                        name
+                        name,
+                        bitfield_width_suffix(bit_width)
                     ));
                 } else {
-                    self.out
-                        .push_str(&format!("    {} {};\n", self.mangle_to_c_ns(ty), name));
+                    self.out.push_str(&format!(
+                        "    {} {}{};\n",
+                        self.mangle_to_c_ns(ty),
+                        name,
+                        bitfield_width_suffix(bit_width)
+                    ));
                 }
             },
             CppDecl::Namespace { name, body } => {
@@ -3606,7 +3807,7 @@ impl Lower {
                     let param_tys: Vec<MangleType> =
                         params.iter().map(|(_, t)| t.clone()).collect();
                     let m = mangle_operator_member(&class_q, op.clone(), &param_tys);
-                    let this_ty = MangleType::Pointer(Box::new(MangleType::Class(class_q.clone())));
+                    let this_ty = MangleType::ptr(Box::new(MangleType::Class(class_q.clone())));
                     let mut all_params: Vec<(String, MangleType)> =
                         vec![("this".to_string(), this_ty)];
                     all_params.extend(params.iter().cloned());
@@ -3632,6 +3833,7 @@ impl Lower {
                 decl,
                 requires,
                 is_export,
+                ..
             } => {
                 // 模板已在 collect_classes 注册, 按需实例化.
                 // 未被使用的模板不产生 C 输出 (避免 T 未定义占位类型).
@@ -3725,8 +3927,7 @@ impl Lower {
                         let param_tys: Vec<MangleType> =
                             params.iter().map(|(_, t)| t.clone()).collect();
                         let m_d = mangle_ctor(&n_d, &param_tys, 1);
-                        let this_ty =
-                            MangleType::Pointer(Box::new(MangleType::Class(class_q.clone())));
+                        let this_ty = MangleType::ptr(Box::new(MangleType::Class(class_q.clone())));
                         let mut all_params: Vec<(String, MangleType)> =
                             vec![("this".to_string(), this_ty)];
                         all_params.extend(params.iter().cloned());
@@ -3868,14 +4069,19 @@ impl Lower {
                     self.lower_decl(x);
                 }
             },
-            CppDecl::RawExternC(text) => {
-                /* 透传 extern "C" { ... } 块原文.
+            CppDecl::RawExternC(blk, decls) => {
+                /* M18.0: 透传 extern "C" { ... } 块原文.
                  * 内部 C 函数声明 (如 dccpp_dur_from_nanos) 必须保留,
                  * 否则 lower 后的 C 代码会找不到 dccpp_* 运行时符号.
                  *
                  * 注意: dcc C 编译器不识别 `extern "C"` 语法, 所以只
                  * 输出块体内的 C 声明本身 (去掉 `extern "C" {` 和 `}`).
                  *
+                 * D1073: **单声明形态** (`extern "C" int f();`) 没有块体 ——
+                 * 原文里切不出 `{` … `}` (切了就是碎片: 函数体的 `{` 会被
+                 * 当成块体起点)。这一形态改为**逐条**发射内层声明, 否则这条
+                 * 声明在 legacy 路径上凭空消失 (真实后果: `gcc/ggc-none.cc`
+                 * 的 `extern "C" void *ggc_alloc (...)` 整条不见)。
                  * dcc C 同时也不接受 `dccpp_path*` 这种裸结构体名,
                  * 这里对每个出现的 `dccpp_<ident>` (作为类型) 注入
                  * `typedef struct dccpp_<ident> dccpp_<ident>;` 别名,
@@ -3897,10 +4103,10 @@ impl Lower {
                  * 也能被 dcc C 接受. */
                 self.out.push_str("typedef long long int64_t;\n");
                 self.out.push_str("typedef unsigned long long uint64_t;\n");
-                if let Some(open) = text.find('{') {
-                    if let Some(close) = text.rfind('}') {
+                if let Some(open) = blk.text.find('{') {
+                    if let Some(close) = blk.text.rfind('}') {
                         if open < close {
-                            let body = &text[open + 1..close];
+                            let body = &blk.text[open + 1..close];
                             // 收集所有 type 位置的 `dccpp_<ident>`, 注入 typedef
                             let bytes = body.as_bytes();
                             let mut i = 0;
@@ -3965,10 +4171,17 @@ impl Lower {
                         }
                     }
                 }
+                // D1073: 单声明形态 (`extern "C" int f();`) 没有块体可切 ——
+                // 逐条发射内层声明, 否则这条声明在 legacy 路径上凭空消失。
+                if !blk.is_block {
+                    for x in decls {
+                        self.lower_decl(x);
+                    }
+                }
                 self.out.push('\n');
             },
-            CppDecl::Typedef { target, name } => {
-                // 发射 typedef 到 C 输出, 确保后续使用
+            CppDecl::Typedef { target, name, .. } => {
+                // M30.3: 发射 typedef 到 C 输出, 确保后续使用
                 // 该类型名时 C 编译器能识别.
                 // 跳过已在 lower_decls 硬编码的 typedef (避免重复定义)
                 static SKIP_TYPEDEFS: &[&str] = &[
@@ -4524,7 +4737,7 @@ impl Lower {
         self.current_fn_void = matches!(ret, MangleType::Void);
         // 记录引用返回的被引用类型 (用于 return *e → return e 降级)
         self.current_fn_ref_ret = match ret {
-            MangleType::Reference(inner) => Some(inner.clone()),
+            MangleType::Reference { to: inner, .. } => Some(inner.clone()),
             _ => None,
         };
         // 协程真状态机 (Duff's device) - body 含 co_await/co_yield/co_return
@@ -4642,7 +4855,8 @@ impl Lower {
             is_static: spec.is_static,
             is_volatile: spec.is_volatile,
             is_const: spec.is_const,
-        };
+        
+            qual_path: None,};
         // 逐个 declarator: 记录类型 + 生成声明符文本 + 收集 ctor 调用
         let mut decl_text: Vec<String> = Vec::with_capacity(declarators.len());
         // (变量名, ctor 实参)
@@ -4667,7 +4881,25 @@ impl Lower {
             }
             text.push_str(&d.name);
             for n in &d.array_dims {
-                text.push_str(&format!("[{}]", n));
+                match n {
+                    crate::cpp::parser::ArrayDim::Const(k) => text.push_str(&format!("[{}]", k)),
+                    crate::cpp::parser::ArrayDim::Sym(name) => {
+                        text.push_str(&format!("[{}]", name))
+                    },
+                    // [dcl.array]/5 显式边界但前端折不出: C 降级把**原文**照抄回去,
+                    // 由 C 后端 (或宿主编译器) 自己求值。原文取不到时退回 AST 的
+                    // 结构化转写, 绝不输出空的 `[]` (那会让数组长度被初值悄悄推出)。
+                    crate::cpp::parser::ArrayDim::Deferred(b) => {
+                        let t = if b.text.is_empty() {
+                            format!("{:?}", b.expr)
+                        } else {
+                            b.text.clone()
+                        };
+                        text.push_str(&format!("[{}]", t));
+                    },
+                    // 省略/未知边界 `[]` 直接发成 `[]` (不完整数组声明, C 合法)。
+                    crate::cpp::parser::ArrayDim::Unknown => text.push_str("[]"),
+                }
             }
             // 类构造 `T x(args)` 在 C 里是「声明 + 显式调 ctor」两步: 声明处只占位,
             // 初始化式里的 ctor 调用挪到整条声明之后逐个发射 (与单变量路径同构).
@@ -4754,7 +4986,7 @@ impl Lower {
             let param_tys: Vec<MangleType> = args
                 .iter()
                 .map(|a| match self.infer_type(a, false) {
-                    MangleType::Reference(inner) => *inner,
+                    MangleType::Reference { to: inner, .. } => *inner,
                     ty => ty,
                 })
                 .collect();
@@ -4844,14 +5076,25 @@ impl Lower {
                 }
                 self.out.push_str(";\n");
             },
+            // D260: 块作用域 typedef。legacy 路径按 C 文本产出, 类型名在使用点经
+            // `resolve_typedef_chain` 展开, 而 `typedef_aliases` 就是本路径的别名真源
+            // —— 所以这里只登记别名、不产出语句 (typedef 不引入对象)。
+            // 已知局限: 这张表不带作用域, 块结束后别名仍可解析 (legacy 的既有 typedef
+            // 同样如此); GCC 走的 native 路径按 [basic.scope.block] 建块作用域符号。
+            CppStmt::Typedef { names } => {
+                for (name, ty, _) in names {
+                    self.typedef_aliases.insert(name.clone(), ty.clone());
+                }
+            },
             CppStmt::LocalVar {
                 ty,
                 name,
                 init,
                 is_volatile: _,
                 is_const: _,
+                ..
             } => {
-                // auto / decltype(auto) 真类型推导
+                // M17.0: auto / decltype(auto) 真类型推导
                 let resolved_ty = if ty.is_unresolved() {
                     if let Some(e) = init {
                         self.infer_type(e, matches!(ty, MangleType::DecltypeAuto))
@@ -4977,7 +5220,7 @@ impl Lower {
                             let ty = self.infer_type(a, false);
                             // Unwrap reference: constructor args are passed by value
                             match ty {
-                                MangleType::Reference(inner) => *inner,
+                                MangleType::Reference { to: inner, .. } => *inner,
                                 _ => ty,
                             }
                         })
@@ -5001,14 +5244,23 @@ impl Lower {
                     }
                 }
             },
+            // D216: 块作用域 `extern` 声明在 C 降级路径里**不产出**。
+            // 它是「指向外层实体的再声明」, 而本路径没有实体表: 按 `LocalVar`
+            // 打印会把它变成**定义** (`T a[N];` 分配栈槽), 语义与 [dcl.stor.spec]/6
+            // 正好相反 —— 那是静默错码。留一行注释让降级可见。
+            CppStmt::ExternDecl(_) => {
+                self.out
+                    .push_str("/*D216 block-scope extern: not emitted by C lowering*/\n");
+            },
             CppStmt::StaticLocal {
                 ty,
                 name,
                 init,
                 is_volatile: _,
                 is_const: _,
+                ..
             } => {
-                // 静态局部变量 - 触发 __cxa_guard_* 线程安全单次初始化
+                // M10+: 静态局部变量 - 触发 __cxa_guard_* 线程安全单次初始化
                 // Itanium C++ ABI: 静态局部变量存放在 .rodata/.data, 初始化由 guard 保护
                 self.local_var_types.insert(name.clone(), ty.clone());
                 // 生成 guard 变量名: _ZStL<len>name<suffix> (Itanium 风格, 但简化)
@@ -5048,6 +5300,15 @@ impl Lower {
                 self.out
                     .push_str("// structured binding not yet fully implemented: ");
                 self.out.push_str(&format!("{:?}\n", names));
+            },
+            CppStmt::RangeFor { .. } => {
+                // D203: legacy C 文本后端 (已被 Step 2 / D1 摘除, 只在诊断路径可达)
+                // 没有 range-for 的降级。这里**不**输出任何循环体代码 —— 静默丢一个
+                // 循环比报错更糟, 但本路径的输出从来不参与产物 (native 是唯一后端),
+                // 与上面 structured binding 的同一处理方式。
+                self.out
+                    .push_str("// range-based for not emittable by legacy backend: ");
+                self.out.push_str("CppStmt::RangeFor\n");
             },
             CppStmt::If { cond, then, els } => {
                 self.out.push_str("if (");
@@ -5294,6 +5555,62 @@ impl Lower {
                 self.out.push_str(": ");
                 self.emit_stmt(stmt);
             },
+            // GNU asm 语句: 旧文本路径把语法原样交回 C 前端 (C 侧本来就有
+            // `asm` 表达式通道), 约束字符串与操作数按同一套规则重排。
+            CppStmt::Asm {
+                asm_str,
+                volatile,
+                outputs,
+                inputs,
+                clobbers,
+            } => {
+                self.out.push_str("__asm__ ");
+                if *volatile {
+                    self.out.push_str("volatile ");
+                }
+                self.out.push('(');
+                self.out.push_str(&asm_c_string_lit(asm_str));
+                self.out.push_str(" : ");
+                for (i, o) in outputs.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    if let Some(n) = &o.name {
+                        self.out.push('[');
+                        self.out.push_str(n);
+                        self.out.push_str("] ");
+                    }
+                    self.out.push_str(&asm_c_string_lit(&o.constraint));
+                    self.out.push_str(" (");
+                    let e = self.expr_to_c(&o.expr);
+                    self.out.push_str(&e);
+                    self.out.push(')');
+                }
+                self.out.push_str(" : ");
+                for (i, o) in inputs.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    if let Some(n) = &o.name {
+                        self.out.push('[');
+                        self.out.push_str(n);
+                        self.out.push_str("] ");
+                    }
+                    self.out.push_str(&asm_c_string_lit(&o.constraint));
+                    self.out.push_str(" (");
+                    let e = self.expr_to_c(&o.expr);
+                    self.out.push_str(&e);
+                    self.out.push(')');
+                }
+                self.out.push_str(" : ");
+                for (i, c) in clobbers.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.out.push_str(&asm_c_string_lit(c));
+                }
+                self.out.push_str(");\n");
+            },
         }
     }
 
@@ -5306,10 +5623,45 @@ impl Lower {
 
     fn emit_expr(&mut self, e: &CppExpr) {
         match e {
+            // D310: decltype-specifier 作前缀的限定 id 要先在 sema 把前缀折成类型才
+            // 能解析, 旧 C 文本路径没有那条权威。发一个**不存在**的名字 (与下面
+            // `TypeTrait` / `PseudoDtor` 同一姿态): 漏网时链接期点名失败, 而不是
+            // 悄悄发一个看着像的符号。
+            CppExpr::DecltypeQualified { decl, tail } => {
+                self.out.push_str("__dcc_unsupported_decltype_qualified(");
+                self.out.push_str(&decl.text);
+                for t in tail {
+                    self.out.push_str("::");
+                    self.out.push_str(t);
+                }
+                self.out.push(')');
+            },
+            // D302: 类型谓词的求值在 sema (要看类型模型的可见性), 旧 C 文本路径没有这套
+            // 判据。发一个**不存在**的函数名 (与 `__dcc_unsupported_pseudo_dtor` 同一
+            // 姿态): 漏网时链接期点名失败, 而不是折成常量 0 悄悄编过。
+            CppExpr::TypeTrait { k, .. } => {
+                self.out.push_str(&format!(
+                    "__dcc_unsupported_type_trait_{}(",
+                    k.keyword()
+                ));
+            }
             CppExpr::IntLit(v) => self.out.push_str(&v.to_string()),
-            // 浮点字面量原样透传 (含 0x / 指数 / 后缀)
+            // D487: C 文本里 `nullptr` 的等价物是空指针常量 `0` (C 侧没有
+            // nullptr_t 身份; 语义判据已在 sema 完成, 这里只保留值)。
+            CppExpr::NullPtr => self.out.push_str("0"),
+            // M26.1: 浮点字面量原样透传 (含 0x / 指数 / 后缀)
             CppExpr::FloatLit(s) => self.out.push_str(s),
             CppExpr::StrLit(s) => self.out.push_str(&format!("\"{}\"", s)),
+            // D65/D66: 带执行编码前缀的字面量在**C 文本**里没有等价写法 (`u"…"` 不是
+            // C 的字面量)。发一个**不存在**的名字 (与 `__dcc_unsupported_decltype_qualified`
+            // 同一姿态): 漏网时链接期点名失败, 而不是悄悄按窄字面量发出去 —— 那是把
+            // `char16_t` 的内容写成 1 字节一元的串, 与 g++ 逐字节不同。
+            CppExpr::TypedStrLit { enc, .. } => {
+                self.out.push_str(&format!(
+                    "__dcc_unsupported_typed_str_lit_{}(",
+                    enc.char_spelling()
+                ));
+            }
             CppExpr::StrConcat(parts) => {
                 self.out.push('"');
                 for p in parts {
@@ -5348,8 +5700,8 @@ impl Lower {
                 self.out.push_str(&format!("this->{}", s));
             },
             CppExpr::QualifiedAccess(_, s) => self.out.push_str(s),
-            CppExpr::TplStaticAccess { name, args, member } => {
-                // `Tpl<Args>::member` - 先触发模板类实例化 (保证类内
+            CppExpr::TplStaticAccess { name, args, member, .. } => {
+                // M29: `Tpl<Args>::member` - 先触发模板类实例化 (保证类内
                 // enum 常量已发射), 实例类内常量以实例名为前缀, 引用处同步.
                 let inst_name = instantiated_class_name(name, args);
                 self.emit_inst_class(name, args);
@@ -5361,6 +5713,16 @@ impl Lower {
                 } else {
                     self.out.push_str(member);
                 }
+            },
+            // D618: 成员模板**显式实参**形漏到 C 文本路径 (非调用位 / 请求点没有落)。
+            // 发一个**不存在**的名字 (与 `__dcc_unsupported_decltype_qualified` 同一
+            // 姿态): 漏网时链接期点名失败, 而不悄悄按普通成员 `obj.name` 发出去。
+            CppExpr::MemberTemplate { obj, name, .. } => {
+                self.out.push_str("__dcc_unsupported_member_template_");
+                self.out.push_str(name);
+                self.out.push('(');
+                self.emit_expr(obj);
+                self.out.push(')');
             },
             CppExpr::Member(b, s) => {
                 // 若 b 是指针/引用类型 (e.g. const path& 参数, 或 dccpp_* 指针),
@@ -5583,7 +5945,7 @@ impl Lower {
                 ));
                 if !args.is_empty() {
                     let n = NestedName::from_dotted(vec![ty.clone()]);
-                    let m = mangle_ctor(&n, &[MangleType::Pointer(Box::new(MangleType::Void))], 1);
+                    let m = mangle_ctor(&n, &[MangleType::ptr(Box::new(MangleType::Void))], 1);
                     self.out.push_str(&format!(
                         "; {}((struct {}){}(sizeof(struct {}))",
                         m,
@@ -5598,8 +5960,8 @@ impl Lower {
                     self.out.push(')');
                 }
             },
-            // `new T[n]` 真数组分配 - 调用 _Znam (array new) 而非 _Znwm (scalar)
-            CppExpr::NewArr { ty, count } => {
+            // M17.0: `new T[n]` 真数组分配 - 调用 _Znam (array new) 而非 _Znwm (scalar)
+            CppExpr::NewArr { ty, count, .. } => {
                 // _Znam(size): Itanium C++ ABI 数组 operator new;
                 // 我们的 ABI 桩负责分配, 元素 ctor 在使用时由代码显式调用.
                 // 区分内建类型 (int/char/...) 和类类型.
@@ -5659,6 +6021,13 @@ impl Lower {
             CppExpr::DeleteArr(p) => {
                 self.out.push_str(&format!("{}(", mangle_op_delete_array()));
                 self.emit_expr(p);
+                self.out.push(')');
+            }
+            // D257: 伪析构调用在 C 文本降级路径**没有对应实体** (那条路径没有析构
+            // 合成)。发一个永不定义的调用, 让它在链接期响亮失败, 而不是静默丢掉析构。
+            CppExpr::PseudoDtor { obj, .. } => {
+                self.out.push_str("__dcc_unsupported_pseudo_dtor(");
+                self.emit_expr(obj);
                 self.out.push(')');
             },
             CppExpr::BinOp(op, l, r) => {
@@ -5736,12 +6105,17 @@ impl Lower {
                 self.out.push('&');
                 self.emit_expr(e);
             },
+            // `T()` 值初始化: 旧文本路径用 C99 复合字面量 `((T){0})` ——
+            // 标量与聚合都合法, 零初始化语义一致。
+            CppExpr::ValueInit(ty) => {
+                self.out.push_str(&format!("(({}){{0}})", self.mangle_to_c_ns(ty)));
+            },
             CppExpr::Cast(ty, e) => {
                 // 虚基 this-adjust 上转型: (Base*)&obj / (Base*)p / (Base)obj
                 // 目标是源类的传递虚基时, 指针需经 vbtable 调整到虚基子对象
                 let vb_name = match ty {
                     MangleType::Class(vb) => Some(vb.clone()),
-                    MangleType::Pointer(inner) => match &**inner {
+                    MangleType::Pointer { to: inner, .. } => match &**inner {
                         MangleType::Class(vb) => Some(vb.clone()),
                         _ => None,
                     },
@@ -5783,6 +6157,36 @@ impl Lower {
                     // sizeof...(pack) 应由 template 层单态化替成字面量; 兜底防编译中断
                     SizeofArg::Pack(_) => self.out.push('0'),
                 }
+                self.out.push(')');
+            },
+            // D358: 降级成 C 的 `__alignof__` 写法（宿主 C 管线与 dcc 自己的 C 前端都吃这个，
+            // 与上面 `sizeof` / 下面 `__builtin_va_arg` 同一姿态）。本算子没有 Pack 形，
+            // 落到这里只能是解析期折不出常量的依赖形，按类型/表达式两形原样转给 C 侧。
+            CppExpr::Alignof(arg) => {
+                self.out.push_str("__alignof__(");
+                match arg {
+                    SizeofArg::Type(t) => self.out.push_str(&self.mangle_to_c_ns(t)),
+                    SizeofArg::Expr(x) => self.emit_expr(x),
+                    SizeofArg::Pack(_) => self.out.push('0'),
+                }
+                self.out.push(')');
+            },
+            // B3: 降级成 C 的同名内建写法 (宿主 C 管线与 dcc 自己的 C 前端都吃这个)。
+            CppExpr::VaArg { ap, ty } => {
+                self.out.push_str("__builtin_va_arg(");
+                self.emit_expr(ap);
+                self.out.push_str(", ");
+                let ty_c = self.mangle_to_c_ns(ty);
+                self.out.push_str(&ty_c);
+                self.out.push(')');
+            },
+            // D34: __builtin_offsetof(T, member): 降级成 C 同名内建 (宿主 C 管线 + dcc C 前端都吃)。
+            CppExpr::Offsetof { ty, member } => {
+                self.out.push_str("__builtin_offsetof(");
+                let ty_c = self.mangle_to_c_ns(ty);
+                self.out.push_str(&ty_c);
+                self.out.push_str(", ");
+                self.out.push_str(member);
                 self.out.push(')');
             },
             CppExpr::Typeid(e) => {
@@ -5853,6 +6257,8 @@ impl Lower {
                     params: lam.params.clone(),
                     body: lam.body.clone(),
                     closure_name: n.clone(),
+                    is_mutable: lam.is_mutable,
+                    ret: lam.ret.clone(),
                 });
                 // Lambda 表达式: 值, 用闭包类型 + 构造
                 self.out.push_str(&format!("({}){{", n));
@@ -6040,6 +6446,18 @@ impl Lower {
                     },
                     crate::cpp::parser::SizeofArg::Expr(x) => self.emit_static_assert_condition(x),
                     // sizeof...(pack) 应由 template 层单态化替成字面量; 兜底
+                    crate::cpp::parser::SizeofArg::Pack(_) => self.out.push('0'),
+                }
+                self.out.push(')');
+            },
+            // D358: 与上面 `emit_expr` 的 `Alignof` 臂同一条降级。
+            crate::cpp::parser::CppExpr::Alignof(arg) => {
+                self.out.push_str("__alignof__(");
+                match arg {
+                    crate::cpp::parser::SizeofArg::Type(t) => {
+                        self.out.push_str(&format!("{:?}", t))
+                    },
+                    crate::cpp::parser::SizeofArg::Expr(x) => self.emit_static_assert_condition(x),
                     crate::cpp::parser::SizeofArg::Pack(_) => self.out.push('0'),
                 }
                 self.out.push(')');
@@ -6277,7 +6695,7 @@ fn c_decl_type_to_mangle(ty: &str) -> MangleType {
         return MangleType::Class(rest.trim().to_string());
     }
     if let Some(inner) = t.strip_suffix('*') {
-        return MangleType::Pointer(Box::new(c_decl_type_to_mangle(inner.trim())));
+        return MangleType::ptr(Box::new(c_decl_type_to_mangle(inner.trim())));
     }
     match t {
         "void" => MangleType::Void,
@@ -6291,8 +6709,31 @@ fn c_decl_type_to_mangle(ty: &str) -> MangleType {
         "unsigned" => MangleType::Uint,
         "unsigned long" => MangleType::Ulong,
         "unsigned long long" => MangleType::UlongLong,
+        "__int128" => MangleType::Int128,
+        "unsigned __int128" => MangleType::UInt128,
         _ => MangleType::Int,
     }
+}
+
+/// 把 asm 模板 / 约束 / clobber 的**已解码**文本重新写成 C 字符串字面量。
+///
+/// 旧文本路径把整个 asm 语句交回 C 前端, 转义必须按 C 词法再编码一次:
+/// `\n` / `\t` / `\\` / `"` 是 cpuid 模板与常见 clobber 里实际出现的全部形态。
+fn asm_c_string_lit(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(test)]

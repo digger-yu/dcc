@@ -29,6 +29,126 @@ impl Codegen {
             _ => 8,
         }
     }
+    /// `expr_contains_alloca` / `stmt_contains_alloca`: alloca (含 `__builtin_alloca`)
+    /// 和 VLA 声明一样在**运行期下推 rsp**, 必须在函数级静态扫描里一并认出。
+    ///
+    /// 为什么这是函数级事实而不是「发到那条指令时再弃账」: 尾声是按发射顺序线性
+    /// 生成的, 早于 alloca 那条指令的 Return 尾声在生成时账还是 `Some(0)`, 会选
+    /// `add $帧长,%rsp` 形式; 运行期 rsp 已被 alloca 下推, 这一条就少退了一截,
+    /// 随后 `pop %r13` / `ret` 从错误位置取值 → 跳进 ld.so / 堆元数据被写坏。
+    /// GCC `prefix.cc::translate_name` 的 `xgcc --version` 崩溃正是这一形。
+    fn expr_contains_alloca(e: &Expr) -> bool {
+        match e {
+            Expr::Call { callee, args, .. } => {
+                let is_alloca = matches!(
+                    callee.as_ref(),
+                    Expr::Ident { name, .. }
+                        if name.name == "alloca" || name.name == "__builtin_alloca"
+                );
+                is_alloca
+                    || Self::expr_contains_alloca(callee)
+                    || args.iter().any(Self::expr_contains_alloca)
+            },
+            Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } => {
+                Self::expr_contains_alloca(l) || Self::expr_contains_alloca(r)
+            },
+            Expr::Unary { e, .. }
+            | Expr::Cast { e, .. }
+            | Expr::SizeofExpr { e, .. }
+            | Expr::Deref { e, .. }
+            | Expr::AddrOf { e, .. }
+            | Expr::PostInc { e, .. }
+            | Expr::PostDec { e, .. }
+            | Expr::PreInc { e, .. }
+            | Expr::PreDec { e, .. }
+            | Expr::Real { e, .. }
+            | Expr::Imag { e, .. } => Self::expr_contains_alloca(e),
+            Expr::Cond {
+                cond, then_, else_, ..
+            } => {
+                Self::expr_contains_alloca(cond)
+                    || Self::expr_contains_alloca(then_)
+                    || Self::expr_contains_alloca(else_)
+            },
+            Expr::Index { arr, idx, .. } => {
+                Self::expr_contains_alloca(arr) || Self::expr_contains_alloca(idx)
+            },
+            Expr::Member { expr, .. } => Self::expr_contains_alloca(expr),
+            _ => false,
+        }
+    }
+    fn stmt_contains_alloca(s: &Stmt) -> bool {
+        match s {
+            Stmt::Expr { e, .. } => Self::expr_contains_alloca(e),
+            Stmt::Return { val, .. } => val
+                .as_ref()
+                .is_some_and(Self::expr_contains_alloca),
+            Stmt::If {
+                cond, then_, else_, ..
+            } => {
+                Self::expr_contains_alloca(cond)
+                    || Self::stmt_contains_alloca(then_)
+                    || else_
+                        .as_ref()
+                        .is_some_and(|s| Self::stmt_contains_alloca(s))
+            },
+            Stmt::While { cond, body, .. } | Stmt::Do { body, cond, .. } => {
+                Self::expr_contains_alloca(cond) || Self::stmt_contains_alloca(body)
+            },
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+                ..
+            } => {
+                init.as_ref()
+                    .is_some_and(|s| Self::stmt_contains_alloca(s))
+                    || cond.as_ref().is_some_and(Self::expr_contains_alloca)
+                    || step.as_ref().is_some_and(Self::expr_contains_alloca)
+                    || Self::stmt_contains_alloca(body)
+            },
+            Stmt::Block { b, .. } => Self::block_contains_alloca(&b.items),
+            Stmt::Switch {
+                expr,
+                cases,
+                prelude,
+                ..
+            } => {
+                Self::expr_contains_alloca(expr)
+                    || Self::block_contains_alloca(prelude)
+                    || cases
+                        .iter()
+                        .any(|c| Self::block_contains_alloca(&c.body.items))
+            },
+            Stmt::Label { stmt, .. } => Self::stmt_contains_alloca(stmt),
+            Stmt::GotoIndirect { expr, .. } => Self::expr_contains_alloca(expr),
+            Stmt::Invoke { call, .. } => Self::stmt_contains_alloca(call),
+            Stmt::EhLandingPad {
+                object, selector, ..
+            } => {
+                Self::expr_contains_alloca(object) || Self::expr_contains_alloca(selector)
+            },
+            _ => false,
+        }
+    }
+    /// alloca 专用块扫描, 与 `block_contains_vla` 分开: 后者被每个 Block 语句
+    /// 在发 Codegen 时反复调用 (stmt.rs), 把 alloca 递归塞进去会把 opts.cc 这类
+    /// 深 AST 的编译从 3 分钟拖到 15 分钟以上。alloca 只需在**函数级**扫一次。
+    pub(crate) fn block_contains_alloca(items: &[BlockItem]) -> bool {
+        items.iter().any(|item| match item {
+            BlockItem::Decl(Decl::Var(v)) => {
+                v.init.as_ref().is_some_and(Self::expr_contains_alloca)
+            },
+            BlockItem::Decl(Decl::Func(f)) => f
+                .body
+                .as_ref()
+                .is_some_and(|b| Self::block_contains_alloca(&b.items)),
+            BlockItem::Stmt(s) => Self::stmt_contains_alloca(s),
+            _ => false,
+        })
+    }
+
     pub(crate) fn block_contains_vla(items: &[BlockItem]) -> bool {
         items.iter().any(|item| match item {
             BlockItem::Decl(Decl::Var(v)) => Self::type_has_vla(&v.ty),

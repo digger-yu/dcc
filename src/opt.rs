@@ -138,11 +138,20 @@ pub fn optimize_with_full_target(
     pic: bool,
     code16: bool,
 ) {
+    // 体检（`DCC_PASS_STATS=1`，见 `pass_probe` 模块）：记下 -O 档并清空上一模块的累计。
+    // 必须在第一个 `probe` 调用点之前，否则首个 pass 的统计会算进上一个模块。
+    crate::pass_probe::begin(level);
+    // TEMP DIAGNOSTIC (agent2): DCC_OPT_SKIP=prune,gvn,loop,ssa,...
+    // 与下面的 `opt_skipped` 同一开关；保留这个闭包是因为 SSA 门控 (`skip("ssa")`)
+    // 仍在用它，删掉闭包就得连那条调用一起换，属于非冲突区的无谓改动。
+    let skip = |n: &str| -> bool {
+        std::env::var("DCC_OPT_SKIP")
+            .map(|v| v.split(',').any(|p| p.trim() == n))
+            .unwrap_or(false)
+    };
     // 比较恒等式折叠: `(a < b) != (b > a)` 这类关系恒等式在**任何** -O 档都要折掉,
     // 与 GCC 前端 fold-const 一致; 否则 `link_error()` 之类的死调用会留在产物里
     // (gcc.dg pr27302 / pr27302-2 在默认档位链接失败)。必须排在 level==0 提前返回之前。
-    // 体检（`DCC_PASS_STATS=1`，见 `pass_probe` 模块）：记下 -O 档并清空上一模块的累计。
-    crate::pass_probe::begin(level);
     // 本 TU 的「被哪些门跳过」从空表开始（`DCC_GATE_TRACE=1` 时在出口打印）。
     gate_trace_reset();
     // 本 TU 的表达式位置展开预算复位（见 `INLINE_EXPR_SPLICE_NODE_BUDGET`）。
@@ -631,7 +640,7 @@ pub fn optimize_with_full_target(
         // 警告分支都只有注释），删除调用不改产物、只省一次全 AST；若将来真要发诊断，
         // 另立项。
     }
-    if level >= 2 && !code16 {
+    if level >= 2 && !code16 && !skip("ssa") {
         // SSA pass pipeline (strength reduction, IVOP, TCO, etc.)
         //
         // **`-m16` 不走 SSA 往返**（实测，24 个 setup 对象）：SSA 重建出来的
@@ -2580,6 +2589,13 @@ pub(crate) fn cross_function_dce(module: &mut Module) {
     prog.decls = all;
 }
 
+/// Static initialisers name real functions; keep them as DCE roots.
+///
+/// The `addr_of` dimension matters for D366: the C++ front end builds
+/// `AddrOf { e: Ident { ty: Ptr(Void) }, .. }` for `.init_array`, so the
+/// old `Ident { ty: Func(..) }` test missed it and DCE removed the
+/// synthetic init function at `-O2`. An identifier under `AddrOf` is
+/// always a reference; a bare identifier still needs a function type.
 /// 「定义即内联体」：`static inline` / `__always_inline`，**以及**非 static 的 `inline`。
 ///
 /// 非 static 那一条不是猜的：内核在 `include/linux/compiler_types.h` 里把 `inline`
@@ -2624,6 +2640,21 @@ fn is_droppable_inline_def(f: &crate::ast::FuncDecl, extern_decl_names: &HashSet
     // 以前这里对**所有**非 static `__always_inline` 无条件 `return true`，它们的副本
     // 全被删 ⇒ 别的 TU 的外部调用在 vmlinux 链接期变成 undefined reference。
     !(f.is_extern || extern_decl_names.contains(&f.name.name))
+}
+
+/// 收集函数体里「按名引用」的一切实体：表达式标识符（含 `AddrOf`/`InitList`/
+/// vtable 槽/内联 asm 的 outputs+inputs）与局部声明上的 `__cleanup__` 回调名。
+///
+/// 抽成小函数是为了让 C 的 `drop_unused_static_inline_defs` 与 C++ 的
+/// [`drop_unused_cxx_vague_defs`] 用同一份引用采集；行为与原先内联在 C 路径里的
+/// 三行完全一致（`walk_block_ref` + `collect_cleanup_fn_names`）。
+fn collect_body_refs(b: &Block, out: &mut HashSet<String>) {
+    walk_block_ref(b, &mut |e| {
+        if let Expr::Ident { name, .. } = e {
+            out.insert(name.name.clone());
+        }
+    });
+    collect_cleanup_fn_names(b, out);
 }
 
 /// 丢弃「无人引用」的 `static inline` 函数定义。
@@ -2724,14 +2755,315 @@ fn drop_unused_static_inline_defs(module: &mut Module) {
     }
 }
 
+/// C++ native 专用：丢弃**不可达**的 vague（weak）函数定义。
+///
+/// C++ 的 `inline` / 模板实例 / 类体内定义在 native 侧统一由
+/// `CxxLinkage::Vague` => `is_weak` 表达；C 的
+/// [`drop_unused_static_inline_defs`] 只看 `is_inline` 位，并且对 `is_weak`
+/// 一律放行，于是头文件里每个 inline 定义都在每个 TU 发一份 `W`
+/// （`diagnostic-spec.o` 实测 2988 个定义，宿主只有 14 个）。
+///
+/// 只由 `driver::emit_native_program` 在这条 C++ 路径上调用，**不进入**
+/// `optimize()`，C 路径行为逐字不变。候选 = 有体 + `is_weak` + 非 `static`
+/// + 非 `is_inline`（C++ native 没有别的 weak 来源）。
+///
+/// 保守性：从硬根（`is_dce_root_hard` 的 main/used/retain/ctor/dtor/alias/
+/// ifunc、所有全局初始化器、文件级 asm、`__cleanup__` 回调）出发，只沿
+/// **候选函数体里按名引用**做闭包；非候选（含所有无体声明）无条件保留，
+/// 它们体里的引用同样是根。递归/自引用安全，漏删只会多留一份体。
+pub fn drop_unused_cxx_vague_defs(module: &mut Module) {
+    let prog = module.source_mut();
+    // 候选 = 本 TU 私有定义（内部链接 `static`）或模糊链接（`inline`/模板实例）。
+    // 内部链接的未引用定义同样必须丢：GCC 头里的 `static inline` 助手
+    // （如 `build/gcc/tm-preds.h` 的 `lookup_constraint`）在 -O0 下会被
+    // 无条件发射成局部 `t`，其体内引用的后端符号（`lookup_constraint_1` 等）
+    // 于是留在重定位表里，链接期成为 undefined —— 宿主用 -O2 把这些助手内联
+    // 掉了才看不到。删掉不可达的定义既不改语义（内部链接无外部引用），
+    // 也与 GCC 的「未使用 inline 不发副本」一致。
+    let is_candidate = |f: &FuncDecl| {
+        f.body.is_some() && (f.is_weak || f.is_static) && !f.is_inline
+    };
+    // 名字 => decl 下标 (只收候选)。`candidate_index` 供「按名字问是否存在」;
+    // 可达性必须用 `candidate_all`: dcc 的 native 侧「同一链接名只发一条」是
+    // **输出**口径, AST 里仍可能留有多条同名 FuncDecl (懒重放的已知缺陷,
+    // diagnostic-path.o 单个符号 38 条), 而且各条的体**不一定相同**。
+    // 只扫最后一条会漏掉别的副本体里的引用 —— 实测
+    // `diagnostic-format-sarif.cc` 的 `diagnostic_text_output_format`
+    // 构造函数: 写 `&_ZTV29diagnostic_text_output_format` 的那一条不是最后
+    // 一条, vtable 因此被判「无人引用」裁掉, 而构造函数保留 ⇒ vptr 写成
+    // 未声明符号的局部临时地址, xgcc 启动即 SIGSEGV。
+    let mut candidate_index: HashMap<String, usize> = prog
+        .decls
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| match d {
+            Decl::Func(f) if is_candidate(f) => Some((f.name.name.clone(), i)),
+            _ => None,
+        })
+        .collect();
+    let mut candidate_all: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, d) in prog.decls.iter().enumerate() {
+        if let Decl::Func(f) = d {
+            if is_candidate(f) {
+                candidate_all.entry(f.name.name.clone()).or_default().push(i);
+            }
+        }
+    }
+    if candidate_index.is_empty() {
+        return;
+    }
+
+    let mut roots: HashSet<String> = collect_asm_names(prog);
+    let add_expr_refs = |e: &Expr, out: &mut HashSet<String>| {
+        walk_expr_ref(e, &mut |x| {
+            if let Expr::Ident { name, .. } = x {
+                out.insert(name.name.clone());
+            }
+        });
+    };
+    for d in &prog.decls {
+        match d {
+            Decl::Func(f) => {
+                // alias/ifunc 的目标按名字引用，asm 文本取词器看不见。
+                if let Some(t) = &f.alias_name {
+                    roots.insert(t.clone());
+                }
+                if let Some(t) = &f.ifunc_resolver {
+                    roots.insert(t.clone());
+                }
+                if crate::ssa::passes::is_dce_root_hard(f) {
+                    roots.insert(f.name.name.clone());
+                }
+                // 非候选一定保留 => 它体里引用的候选也就是根。
+                if !is_candidate(f) {
+                    if let Some(b) = &f.body {
+                        collect_body_refs(b, &mut roots);
+                    }
+                }
+            },
+            Decl::Var(v) => {
+                // ABI 数据 (`_ZTV` / `_ZTI` / `_ZTS`) 的初值引用**暂不作为根**:
+                // dcc 的保守策略是「见到多态类体就发一份 weak vtable/typeinfo」,
+                // 这些数据本身可能整份无人引用。若把它们的初值也当根, 弱定义里
+                // 指向 vfunc / typeinfo 的槽位会把「本该丢弃的类」的符号拖进链接
+                // (实测 `gcc-urlifier.o` 的 `_ZTV18attribute_urlifier` 槽位引用
+                // `attribute_urlifier::get_url_for_quoted_text`, 定义在另一个
+                // 不进 driver 链接的 TU; 真实 g++ 在这里根本不发 vtable)。
+                // 它们是否保留由下面的不动点按「被保留代码是否引用」决定。
+                if !is_cxx_abi_data_name(&v.name.name) {
+                    if let Some(init) = &v.init {
+                        add_expr_refs(init, &mut roots);
+                    }
+                }
+            },
+            Decl::GlobalAsm { outputs, inputs, .. } => {
+                for e in outputs.iter().chain(inputs.iter()) {
+                    add_expr_refs(e, &mut roots);
+                }
+            },
+            _ => {},
+        }
+    }
+
+    // ABI 构造/析构变体（C1/C2、D1/D2）在**同一签名**内必须成套存在：g++ 在定义
+    // 可见时会同时发 `ctor_base` 与 `ctor_complete`。但只按「类」成组会把同一类
+    // 其它签名的未使用 ctor 也留下（`dump_location_t_ctor_complete_PKCgimple…`
+    // 会拖进 `dump_user_location_t` 的 extern ctor → 链接期 undefined）。因此
+    // 分组键 = 变体标记之前 + 之后（= 类名 + 形参签名），只有**该签名**的某一个
+    // 变体出现在根集合里时，才保留它的兄弟变体。
+    let variant_key = |name: &str| -> Option<String> {
+        for tok in ["_ctor_complete", "_ctor_base", "_dtor_complete", "_dtor_base"] {
+            if let Some(pos) = name.rfind(tok) {
+                return Some(format!("{}{}", &name[..pos], &name[pos + tok.len()..]));
+            }
+        }
+        None
+    };
+    let mut used_variant_keys: HashSet<String> = HashSet::new();
+    for r in &roots {
+        if let Some(k) = variant_key(r) {
+            used_variant_keys.insert(k);
+        }
+    }
+    candidate_index.retain(|name, _| {
+        !matches!(
+            variant_key(name),
+            Some(k) if used_variant_keys.contains(&k)
+        )
+    });
+    candidate_all.retain(|name, _| {
+        !matches!(
+            variant_key(name),
+            Some(k) if used_variant_keys.contains(&k)
+        )
+    });
+    // 被强制保留的变体不再是候选 ⇒ 它们体里的引用也要升为根。
+    for d in &prog.decls {
+        if let Decl::Func(f) = d {
+            if matches!(
+                variant_key(&f.name.name),
+                Some(k) if used_variant_keys.contains(&k)
+            ) {
+                if let Some(b) = &f.body {
+                    collect_body_refs(b, &mut roots);
+                }
+            }
+        }
+    }
+
+    // 不动点：可达候选体里按名引用的其它候选。
+    //
+    // 写成局部闭包是为了在下面「ABI 数据判定」之后用**补过根的种子**重算一次
+    // (vtable 的槽位引用析构/实现函数; 只有被保留的 vtable 才把它们带成根)。
+    let compute_keep = |seed: &HashSet<String>,
+                        candidate_all: &HashMap<String, Vec<usize>>,
+                        prog: &crate::ast::Program|
+     -> HashSet<String> {
+        let mut keep: HashSet<String> = HashSet::new();
+        let mut queue: Vec<String> = Vec::new();
+        for name in seed {
+            if candidate_all.contains_key(name) && keep.insert(name.clone()) {
+                queue.push(name.clone());
+            }
+        }
+        let mut cursor = 0usize;
+        while cursor < queue.len() {
+            let name = queue[cursor].clone();
+            cursor += 1;
+            let Some(idxs) = candidate_all.get(&name) else {
+                continue;
+            };
+            // 同名多条声明 (重复副本) 的**每一个**体都算: 只要其中一条体
+            // 引用了某个候选, 那条候选就是可达的 —— 被裁掉的副本不会进产物,
+            // 但留下来的副本可能是任何一条 (native 按第一条有体的发), 少扫
+            // 一条就少一条引用 (见上面 `candidate_all` 的说明)。
+            for &idx in idxs {
+                let Decl::Func(f) = &prog.decls[idx] else {
+                    continue;
+                };
+                let Some(body) = &f.body else {
+                    continue;
+                };
+                let mut refs = HashSet::new();
+                collect_body_refs(body, &mut refs);
+                for r in refs {
+                    if candidate_all.contains_key(&r) && keep.insert(r.clone()) {
+                        queue.push(r);
+                    }
+                }
+            }
+        }
+        keep
+    };
+    let mut keep = compute_keep(&roots, &candidate_all, prog);
+
+    // ABI 数据 (`_ZTV` / `_ZTI` / `_ZTS`) 只保留「被最终保留的代码/数据按名引用」的
+    // 那些, 并沿它们初值里的引用做闭包 (vtable → typeinfo → 名字串)。dcc 的
+    // vtable/typeinfo 是「每个多态类、每个 TU 各一份 weak 定义」, 但**不构造对象、
+    // 不做虚调用**的 TU 里那一份完全没人引用; 留着它就把槽位里的 vfunc 变成
+    // 链接期未解析符号 (真实 g++ 按 key-function 规则根本不发这份 vtable)。
+    // 判定用**名字**: 代码里的 `&_ZTV…` / `_ZTI…` 引用就是保留依据。
+    //
+    // 两件事必须**迭代到不动点**, 不能各做一遍:
+    //   1) `live` 只扫当前 `keep` 的体;
+    //   2) 保下来的 ABI 数据把槽位里的 vfunc 升为新根, 让 `keep` 变大 —— 而
+    //      新进来的函数体又可能引用**更多** ABI 数据。
+    // 只做一遍时, 第二轮才被保下来的构造函数体里的 `&_ZTV…` 不再参与判定:
+    // 实测 `diagnostic-format-sarif.o` 的 `diagnostic_text_output_format`
+    // 构造函数 (`..._ctor_complete_...`) 由 vtable 槽位引的 vfunc 链带进 keep,
+    // 它的 `&_ZTV29diagnostic_text_output_format` 却晚了一步 ⇒ vtable 被裁,
+    // 而构造函数留下, vptr 写成未声明符号的局部临时地址, xgcc 启动 SIGSEGV。
+    let mut abi_keep: HashSet<String> = HashSet::new();
+    loop {
+        let mut live: HashSet<String> = roots.clone();
+        for name in &keep {
+            let Some(idxs) = candidate_all.get(name) else {
+                continue;
+            };
+            for &idx in idxs {
+                let Decl::Func(f) = &prog.decls[idx] else {
+                    continue;
+                };
+                if let Some(b) = &f.body {
+                    collect_body_refs(b, &mut live);
+                }
+            }
+        }
+        let before_abi = abi_keep.len();
+        loop {
+            let mut changed = false;
+            for d in prog.decls.iter() {
+                let Decl::Var(v) = d else { continue };
+                if !is_cxx_abi_data_name(&v.name.name) || abi_keep.contains(&v.name.name) {
+                    continue;
+                }
+                if !live.contains(&v.name.name) {
+                    continue;
+                }
+                abi_keep.insert(v.name.name.clone());
+                if let Some(init) = &v.init {
+                    add_expr_refs(init, &mut live);
+                }
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+        // 被保留的 vtable 槽位引用了实现函数 (析构 / vfunc / thunk) —— 它们同样是根。
+        let mut seed = roots.clone();
+        for d in prog.decls.iter() {
+            let Decl::Var(v) = d else { continue };
+            if abi_keep.contains(&v.name.name) {
+                if let Some(init) = &v.init {
+                    add_expr_refs(init, &mut seed);
+                }
+            }
+        }
+        let new_keep = compute_keep(&seed, &candidate_all, prog);
+        if new_keep == keep && abi_keep.len() == before_abi {
+            break;
+        }
+        keep = new_keep;
+    }
+
+    prog.decls.retain(|d| match d {
+        Decl::Func(f) => {
+            !is_candidate(f)
+                || keep.contains(&f.name.name)
+                || matches!(
+                    variant_key(&f.name.name),
+                    Some(k) if used_variant_keys.contains(&k)
+                )
+        },
+        // 未命中的 weak vtable/typeinfo 整份丢弃; 其它数据 (普通全局/静态对象)
+        // 一律保留。
+        Decl::Var(v) => !is_cxx_abi_data_name(&v.name.name) || abi_keep.contains(&v.name.name),
+        _ => true,
+    });
+}
+
+/// 本 TU 里由 native 发射的 C++ ABI 弱数据符号 (vtable / typeinfo / 名字串)。
+///
+/// `weak_static_var` 只服务这三族 (`_ZTV…` / `_ZTI…` / `_ZTS…`), 用户声明不会
+/// 以这三个前缀命名。
+fn is_cxx_abi_data_name(name: &str) -> bool {
+    name.starts_with("_ZTV") || name.starts_with("_ZTI") || name.starts_with("_ZTS")
+}
+
 fn collect_global_func_roots(expr: &Expr, out: &mut Vec<String>) {
+    collect_global_func_roots_at(expr, out, false);
+}
+
+fn collect_global_func_roots_at(expr: &Expr, out: &mut Vec<String>, addr_of: bool) {
+    use crate::ast::Type::Func;
     match expr {
         Expr::Ident { name, ty, .. } => {
-            if matches!(ty, crate::ast::Type::Func(_, _)) {
+            if addr_of || matches!(ty, Func(_, _)) {
                 out.push(name.name.clone());
             }
         },
-        Expr::AddrOf { e, .. } => collect_global_func_roots(e, out),
+        Expr::AddrOf { e, .. } => collect_global_func_roots_at(e, out, true),
         Expr::Cast { e, .. }
         | Expr::Unary { e, .. }
         | Expr::SizeofExpr { e, .. }
@@ -2743,29 +3075,29 @@ fn collect_global_func_roots(expr: &Expr, out: &mut Vec<String>) {
         | Expr::PreDec { e, .. }
         | Expr::Real { e, .. }
         | Expr::Imag { e, .. }
-        | Expr::VaArg { ap: e, .. } => collect_global_func_roots(e, out),
+        | Expr::VaArg { ap: e, .. } => collect_global_func_roots_at(e, out, addr_of),
         Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
-            collect_global_func_roots(l, out);
-            collect_global_func_roots(r, out);
+            collect_global_func_roots_at(l, out, addr_of);
+            collect_global_func_roots_at(r, out, addr_of);
         },
         Expr::Cond {
             cond, then_, else_, ..
         } => {
-            collect_global_func_roots(cond, out);
-            collect_global_func_roots(then_, out);
-            collect_global_func_roots(else_, out);
+            collect_global_func_roots_at(cond, out, addr_of);
+            collect_global_func_roots_at(then_, out, addr_of);
+            collect_global_func_roots_at(else_, out, addr_of);
         },
         Expr::Index { arr, idx, .. } => {
-            collect_global_func_roots(arr, out);
-            collect_global_func_roots(idx, out);
+            collect_global_func_roots_at(arr, out, addr_of);
+            collect_global_func_roots_at(idx, out, addr_of);
         },
-        Expr::Member { expr, .. } => collect_global_func_roots(expr, out),
+        Expr::Member { expr, .. } => collect_global_func_roots_at(expr, out, addr_of),
         Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
             for init in inits {
                 match init {
-                    crate::ast::InitItem::Expr(e) => collect_global_func_roots(e, out),
+                    crate::ast::InitItem::Expr(e) => collect_global_func_roots_at(e, out, addr_of),
                     crate::ast::InitItem::Designated { value, .. } => {
-                        collect_global_func_roots(value, out)
+                        collect_global_func_roots_at(value, out, addr_of)
                     },
                 }
             }
@@ -2774,7 +3106,7 @@ fn collect_global_func_roots(expr: &Expr, out: &mut Vec<String>) {
             outputs, inputs, ..
         } => {
             for e in outputs.iter().chain(inputs.iter()) {
-                collect_global_func_roots(e, out);
+                collect_global_func_roots_at(e, out, addr_of);
             }
         },
         _ => {},
@@ -23241,7 +23573,7 @@ mod tests {
                void mutate(int i) { vars[i] = &ga; }
                void foo(int i) { const int *p = vars[i]; if (!p) link_error(); }"#,
             r#"int ga; void link_error(void); static const int *vars[1] = {&ga};
-               int **escape(void) { return &vars[0]; }
+               const int **escape(void) { return &vars[0]; }
                void foo(int i) { const int *p = vars[i]; if (!p) link_error(); }"#,
             r#"int ga; void link_error(void); static const int *vars[1] = {&ga};
                extern const int *vars_alias[1] __asm__("vars");
@@ -23387,8 +23719,8 @@ mod tests {
             r#"static int c; int *foo(int a[c++]); int bar(void) { return c; }"#,
             r#"static int c; void foo(void) { typedef int arr[c++]; arr *p; (void)p; }
                int bar(void) { return c; }"#,
-            r#"static int c; struct S { int a[c++]; };
-               void foo(void) { struct S s; (void)sizeof s; }
+            r#"static int c;
+               void foo(void) { struct S { int a[c++]; }; struct S s; (void)sizeof s; }
                int bar(void) { return c; }"#,
             r#"static int c; void foo(void) { (void)sizeof(int[c++]); }
                int bar(void) { return c; }"#,
@@ -23786,14 +24118,14 @@ mod tests {
             r#"void link_error(void); static const int values[2] = {1, 5};
                void foo(int i) { const int v = values[i]; if (v <= 2) link_error(); }"#,
             r#"void link_error(void); static const int values[2] = {5, 7};
-               void mutate(int i) { values[i] = 0; }
+               void mutate(int i) { *(int *)&values[i] = 0; }
                void foo(int i) { const int v = values[i]; if (v > 11) link_error(); }"#,
             r#"void link_error(void); static const int values[2] = {5, 7};
-               int *escape(void) { return &values[0]; }
+               const int *escape(void) { return &values[0]; }
                void foo(int i) { const int v = values[i]; if (v > 11) link_error(); }"#,
             r#"void link_error(void); static const int values[2] = {5, 7};
                extern const int values_alias[2] __asm__("values");
-               void mutate(void) { values_alias[0] = 0; }
+               void mutate(void) { *(int *)&values_alias[0] = 0; }
                void foo(int i) { const int v = values[i]; if (v > 11) link_error(); }"#,
             r#"void link_error(void); static const int values[2] = {5, 7};
                void foo(int i) { int v = values[i]; v = 0;
@@ -23807,7 +24139,7 @@ mod tests {
                                  if ((side_effect(), v > 11)) link_error(); }"#,
             r#"void link_error(void);
                static const struct { int a; int b; } values[1][1] = {{{1000, 1}}};
-               void mutate(int i, int j) { values[i][j].b = 0; }
+               void mutate(int i, int j) { *(int *)&values[i][j].b = 0; }
                void foo(int i, int j) { const int v = values[i][j].b;
                                         if (v <= 0 || v > 2) link_error(); }"#,
             r#"void link_error(void);
@@ -23962,7 +24294,7 @@ mod tests {
                void foo(int i) { const double v = values[i];
                                  if (v != v) link_error(); }"#,
             r#"void link_error(void); static const double values[2] = {1.0, 3.0};
-               void mutate(int i) { values[i] = 0.0; }
+               void mutate(int i) { *(double *)&values[i] = 0.0; }
                void foo(int i) { const double v = values[i];
                                  if (v < 0.5 || v > 3.5) link_error(); }"#,
             r#"void link_error(void); static const double values[2] = {1.0, 3.0};
@@ -25490,6 +25822,61 @@ mod tests {
         assert!(
             result_hot.is_some(),
             "O2 hot caller should inline non-static callee (profile-relaxed)"
+        );
+    }
+    #[test]
+    fn dce_roots_follow_addresses_in_static_initializers() {
+        // D366: `.init_array` 的那一枚 entry 是 `AddrOf { e: Ident { ty: Ptr(Void) } }`
+        // (C++ 端把初始化函数的类型擦成 `void (*)()` 再取地址)。旧判据只认
+        // `Ident { ty: Func(..) }`, 于是这条真实引用不进根集合, -O2 的跨函数 DCE 把
+        // 被引用的合成函数删掉, `.init_array` 留下悬空重定位 ⇒ 链接期
+        // `undefined reference to '__dcc_global_init_g_p'` (-O0 没有这条 pass 所以绿)。
+        let ptr_void = || Type::Ptr(Box::new(crate::ast::QualType::new(Type::Void)));
+        let ident = |name: &str, ty: Type| Expr::Ident {
+            name: Ident {
+                name: name.into(),
+                span: Span::point("t.cpp", 1, 1),
+            },
+            span: Span::point("t.cpp", 1, 1),
+            ty,
+        };
+        // 承重形: 地址之下、类型被擦成 `void (*)()` —— 必须算引用
+        let erased = Expr::AddrOf {
+            e: Box::new(ident("__dcc_global_init_g_p", ptr_void())),
+            span: Span::point("t.cpp", 1, 1),
+            ty: ptr_void(),
+        };
+        let mut roots = Vec::new();
+        collect_global_func_roots(&erased, &mut roots);
+        assert_eq!(
+            roots,
+            vec!["__dcc_global_init_g_p".to_string()],
+            "静态初始化器里 `&Ident` 必须当跨函数 DCE 的根 (D366 的现场形状)"
+        );
+        // 反向件: 裸 `Ident` 的 ty 是 `int` 时**不**进根集合, 否则把变量名当函数根
+        let mut bare = Vec::new();
+        collect_global_func_roots(&ident("some_int_global", Type::Int), &mut bare);
+        assert!(
+            bare.is_empty(),
+            "非 AddrOf 之下、类型不是函数的 Ident 不该当函数根, 实得 {bare:?}"
+        );
+        // 数组初值列表里的地址 (init_array 就是 `Array[1] = { &fn }`) 也要穿透
+        let mut in_list = Vec::new();
+        collect_global_func_roots(
+            &Expr::InitList {
+                inits: vec![crate::ast::InitItem::Expr(erased)],
+                span: Span::point("t.cpp", 1, 1),
+                ty: Type::Array(
+                    Box::new(crate::ast::QualType::new(ptr_void())),
+                    crate::ast::ArraySize::Const(1),
+                ),
+            },
+            &mut in_list,
+        );
+        assert_eq!(
+            in_list,
+            vec!["__dcc_global_init_g_p".to_string()],
+            "`InitList` 里的 `&fn` 同样必须算引用"
         );
     }
 

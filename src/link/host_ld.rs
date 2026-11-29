@@ -45,6 +45,13 @@ pub struct LinkRequest<'a> {
     /// `libc.a`。此时 crt1/crti/crtbegin 仍要（glibc 的静态路径也需要
     /// `__libc_csu_init` 一类启动代码），只是解不出共享库而是解出归档成员。
     pub static_link: bool,
+    /// 这次链接需要 C++ 运行时（`-lstdc++ -lm`）。
+    ///
+    /// 纯 `.o` 链接没有扩展名可判语言，`_Unwind_Resume` /
+    /// `__gxx_personality_v0` / `__cxa_pure_virtual` 只能靠 libstdc++ 解析；
+    /// g++ 驱动会自动补，直驱必须自己加（GCC 的 builder 链接带
+    /// `-static-libstdc++`，那是唯一可靠信号）。
+    pub link_cpp_runtime: bool,
 }
 
 pub enum Outcome {
@@ -458,6 +465,16 @@ pub fn link(req: &LinkRequest<'_>) -> Result<Outcome, String> {
         if req.whole_archive_libs.contains(lib) {
             cmd.arg("--no-whole-archive");
         }
+    }
+    if req.link_cpp_runtime {
+        // C++ 运行时: `_Unwind_Resume` / `__gxx_personality_v0` /
+        // `__cxa_pure_virtual` 都在 libstdc++ / libgcc_s 里, cc 驱动 (g++) 会自动补,
+        // 直驱必须自己加。顺序同 g++: `-lstdc++ -lm` 在 `-lgcc` / `-lc` 之前。
+        //
+        // `-lgcc_s` 不能省: libstdc++ 的异常路径引用 `_Unwind_Resume`, 那只在
+        // `libgcc_s.so` 而不在静态 `libgcc.a` 里 (实测缺它时 ld 报
+        // `DSO missing from command line: libgcc_s.so.1`)。
+        cmd.arg("-lstdc++").arg("-lm").arg("-lgcc_s");
     }
     // cc 驱动把 `-lgcc` 放在 libc **两侧**：前一次解用户对象里的引用，后一次解
     // libc 内部对 libgcc 的反向引用（如 `__gcc_personality_v0`）。照抄这个顺序。

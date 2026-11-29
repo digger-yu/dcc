@@ -11,7 +11,7 @@ use crate::ir::Module;
 impl Riscv64Codegen {
     pub(crate) fn build_output(&self) -> Vec<u8> {
         if self.relocatable {
-            elf::build_elf_rel_riscv64(
+            crate::codegen::riscv64::elf_attributes::build_rel_object(
                 &self.code,
                 &self.rodata,
                 &self.symbols,
@@ -19,6 +19,7 @@ impl Riscv64Codegen {
                 &self.rodata_relocations,
                 &self.extra_sections,
                 &self.comdat_groups,
+                &self._target,
             )
         } else {
             elf::build_elf_riscv64(&self.code, &self.rodata, self.entry)

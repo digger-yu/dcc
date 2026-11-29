@@ -140,6 +140,7 @@ fn kind_uses(k: &InstKind) -> Vec<SsaVar> {
         }
     };
     match k {
+        InstKind::VaArg { ap, .. } => push(ap, &mut v),
         InstKind::Bin { l, r, .. } => {
             push(l, &mut v);
             push(r, &mut v);
@@ -859,7 +860,7 @@ fn as_var(o: &Operand) -> Option<SsaVar> {
 }
 
 fn as_int(o: &Operand) -> Option<i64> {
-    if let Operand::Int(i) = o {
+    if let Operand::Int(i) | Operand::IntTy(i, _) = o {
         Some(*i as i64)
     } else {
         None
@@ -3015,6 +3016,7 @@ where
     F: Fn(&Operand) -> Result<Operand, &'static str>,
 {
     Ok(match k {
+        InstKind::VaArg { ap, ty } => InstKind::VaArg { ap: f(ap)?, ty: ty.clone() },
         InstKind::Bin { op, l, r } => InstKind::Bin {
             op: *op,
             l: f(l)?,

@@ -49,7 +49,8 @@
  *      逐字对齐那个位值等于复制外部实现的私有 ABI，所以不对齐。
  * 判据本身用 `has != 0` 决定期望变体，因此对 1)/2) 都免疫。
  * 逐字对照由 `attr_target_clones_ifunc_behavior.c`（行为差异）、`attr_target_clones.c`
- * （stdout）与 `attr_target_clones_cpu_matrix.c`（60 名字 `!= 0` 归一后的全交集）承担。
+ * （stdout）与 `attr_target_clones_cpu_matrix.c`（宿主 gcc 15.3 与 dcc 的 58 名字全交集，
+ * `!= 0` 归一）承担。
  */
 #include <stdio.h>
 

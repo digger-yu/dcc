@@ -46,23 +46,44 @@ impl Codegen {
                     section: g.section,
                     value: g.offset,
                     size: g.size as u64,
-                    bind: if v.is_static { STB_LOCAL } else { STB_GLOBAL },
+                    // D190: 数据符号的三档绑定与函数侧同源 (`CxxLinkage` 决定):
+                    // 内部链接 → `t`/`d`, 模糊链接 (inline 变量 / 模板静态数据成员)
+                    // → `V`/`W`, 外部链接 → `D`/`B`。此前只认 `is_static`, 弱链接
+                    // 的变量会被发成强定义, 两个 TU 各发一份即 multiple definition。
+                    bind: if v.is_static {
+                        STB_LOCAL
+                    } else if v.is_weak {
+                        STB_WEAK
+                    } else {
+                        STB_GLOBAL
+                    },
                     ty,
                     visibility: Self::parse_visibility(&v.visibility),
                 });
             }
         }
+        // D213: 与 ET_REL 侧同源 —— `.symtab` 的 SHN_UNDEF 条目代表「本 TU 有一条
+        // 引用指向它」，不代表「某个头文件里声明过它」。替身头里几百个从未调用的
+        // libc 原型过去全部进表，产物符号表与宿主 gcc 差一个数量级，且让任何
+        // 按 symtab 收集未定义引用的下游（dcc 自己的链接器）把假引用当错误。
+        // 「引用」在 ET_EXEC 侧的事实来源是尚未解析的跳转/调用目标 (self.pending)
+        // 与 ET_REL 复用的 pending_* 重定位清单。
+        let mut exec_referenced = self.referenced_symbol_names();
+        for p in &self.pending {
+            exec_referenced.insert(p.target.clone());
+        }
         for decl in &prog.decls {
             if let Decl::Func(f) = decl {
                 let resolved_name = self.resolve_asm_label(&f.name.name).to_string();
                 if f.body.is_none() {
-                    // 外部函数声明: 注册为 undefined 符号 (SHN_UNDEF).
-                    // 使 resolve() 能识别已知外部符号并发出诊断而非 panic.
-                    //
+                    // 外部函数声明: 仅当本 TU 真正引用它时注册为 undefined 符号,
+                    // 避免把纯声明堆成幽灵 UND 条目 (与 link/resolve.rs 的引用过滤同一口径)。
                     // 符号类型必须是 `STT_NOTYPE`，与 ET_REL 那份（`rel_symbols.rs` 的同一条规则）
-                    // 口径一致：GAS 对未定义引用从不标函数类型。两处以前一份发 FUNC、
-                    // 一份发 NOTYPE，同一个事实两个出处 —— 改一边就得改另一边。
-                    if !self.sym_index.contains_key(&resolved_name) {
+                    // 口径一致：GAS 对未定义引用从不标函数类型。
+                    if !self.sym_index.contains_key(&resolved_name)
+                        && (exec_referenced.contains(&f.name.name)
+                            || exec_referenced.contains(&resolved_name))
+                    {
                         self.symbols.push(ElfSym {
                             name: resolved_name,
                             section: SHN_UNDEF,

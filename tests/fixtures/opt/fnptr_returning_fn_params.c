@@ -1,7 +1,7 @@
 #include <stdio.h>
 static int val;
 static int *impl(void) { return &val; }
-static int takes(int a, int b) { val = a * 10 + b; return &val; }
+static int *takes(int a, int b) { val = a * 10 + b; return &val; }
 /* 1) 返回函数指针的函数，自己带形参 */
 int *(*f(int init))(void) { val = init; return impl; }
 /* 2) 同上但两个形参 + 指针返回 */

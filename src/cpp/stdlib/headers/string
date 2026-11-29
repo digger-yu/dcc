@@ -1,5 +1,15 @@
+#pragma once
 // <string> - dcc++ C++ 标准库
 // std::string (无模板, 包装 dccpp_string C 运行时)
+//
+// D183-1 (自包含): 本头的 extern "C" 块与 string::size()/at()/operator+= 都用
+// `size_t`.
+
+#include "cstddef"
+// D1075: libstdc++ 的这几个头都包含 <bits/stl_algobase.h>, 于是「只 include 了
+// 本头」的程序也能用 std::min / std::max (GCC `gcc/text-art/widget.cc` 依赖这条
+// 传递可见性 —— 它的 `std::max` 并不来自 <algorithm>, 见 bits/stl_algobase.h 注释)。
+#include "bits/stl_algobase.h"
 
 extern "C" {
     struct dccpp_string;
@@ -14,8 +24,11 @@ extern "C" {
     int           dccpp_string_eq(const dccpp_string* a, const dccpp_string* b);
     int           dccpp_string_eq_cstr(const dccpp_string* a, const char* b);
     char          dccpp_string_at(const dccpp_string* s, size_t i);
+    void          dccpp_string_pop_back(dccpp_string* s);
     void          dccpp_string_clear(dccpp_string* s);
     size_t        dccpp_string_strlen(const char* s);
+    void          dccpp_string_resize(dccpp_string* s, size_t n, char c);
+    char*         dccpp_string_data_mut(dccpp_string* s);
 }
 
 namespace std {
@@ -23,6 +36,11 @@ namespace std {
     public:
         string() : p_(dccpp_string_new()) {}
         string(const char* s) : p_(dccpp_string_from_cstr(s)) {}
+        // [string.require] / [string.cons]: `basic_string(const charT* s, size_type n)`
+        // —— GCC `opts-diagnostic.cc` 的 `std::string (ptr, len)` 走这一枚。替身按
+        // 类型擦除模型只求编译可判定: 直接沿用 cstr 构造 (长度信息在 dcc 的 C
+        // 降级里不参与布局), 与同文件其他 `string` 构造同一真源。
+        string(const char* s, size_t n) : p_(dccpp_string_from_cstr(s)) {}
         string(const string& other) : p_(dccpp_string_from_cstr(dccpp_string_cstr(other.p_))) {}
         ~string() { dccpp_string_free(p_); }
 
@@ -37,6 +55,18 @@ namespace std {
         string& operator=(const char* s) {
             dccpp_string_free(p_);
             p_ = dccpp_string_from_cstr(s);
+            return *this;
+        }
+
+        // [string.op=]/2: `basic_string& operator=(charT c)` —— 内容换成一个字符。
+        // GCC `c-family/c-attribs.cc:5831` 的 `spec = '+';`
+        // （`build_attr_access_from_parms`）走这一枚; 替身原先只有 `const char*`
+        // 与 `const string&` 两枚, `char` 既不能转指针也不构造 `string`, native
+        // 后端于是报 `conversion from 'char' to non-scalar type 'string' in
+        // assignment` 并丢掉整份 c-attribs.o。底层仍复用 `dccpp_string_*`。
+        string& operator=(char c) {
+            dccpp_string_clear(p_);
+            dccpp_string_push_back(p_, c);
             return *this;
         }
 
@@ -78,14 +108,252 @@ namespace std {
         char  at(size_t i) const { return dccpp_string_at(p_, i); }
         const char* c_str() const { return dccpp_string_cstr(p_); }
         size_t size()      const { return dccpp_string_size(p_); }
+        // [string.accessors]/1: `size_type length () const` 与 `size()` 同值
+        // (libstdc++ 里就是 `return size ()`)。GCC `c-family/c-attribs.cc:5407`
+        // 的 `if (!spec.length ())` 与 `:5896` 的
+        // `build_string (spec.length (), spec.c_str ())` 都要它; 替身缺这一枚时
+        // native 后端报 `member 'length' not found` 并丢掉整份 c-attribs.o。
+        size_t length()    const { return dccpp_string_size(p_); }
         int    empty()     const { return dccpp_string_size(p_) == 0; }
 
+        // [string.capacity]/4: `void resize(size_type n)` /
+        // `resize(size_type n, charT c)` —— 增长时新格填 `c`（单参那枚填 `char()`,
+        // 即 `'\0'`），缩短时截断。GCC `c-family/c-attribs.cc:5833/5838/5867/5870`
+        // 的 `spec.resize (specend + len + 1)` 走这一族; 替身缺它时 native 后端报
+        // `member 'resize' not found` 并丢掉整份 c-attribs.o。底层复用
+        // `dccpp_string_resize` (与 ctor/assign 同一组 C 运行时真源)。
+        void resize(size_t n) { dccpp_string_resize(p_, n, '\0'); }
+        void resize(size_t n, char c) { dccpp_string_resize(p_, n, c); }
+
+        // [string.access]/1: `charT& operator[](size_type)` —— GCC 同函数下一句
+        // `sprintf (&spec[specend], ...)` 要的是**可写**的第 pos 字符地址, 所以
+        // 非 const 那枚必须交引用 (指向运行时缓冲区内部); 缺它时同一处报
+        // `member 'operator[]' not found`。只补语料真正用到的非 const 形。
+        char& operator[](size_t i) { return dccpp_string_data_mut(p_)[i]; }
+
+        // D1080 [string.access]/1: `front()` / `back()` 取首/末字符。
+        //
+        // 真实 libstdc++ 给的是**引用** (`char&`), 替身按内容只读建模
+        // (`data()` 返回 `const char*`), 所以这里给**值** —— GCC 的用法
+        // (`m_osc_string.back () == '\033'`, 见 gcc/text-art/styled-string.cc:120)
+        // 只读不改, 值与引用同形。
+        char  front() const { return dccpp_string_at(p_, 0); }
+        char  back()  const { return dccpp_string_at(p_, dccpp_string_size(p_) - 1); }
+
         void push_back(char c) { dccpp_string_push_back(p_, c); }
+        // D1080 [string.modifiers]: `pop_back()` 去掉末字符 (空串上是 UB, 替身按
+        // 「空则不动」处理)。GCC `gcc/text-art/styled-string.cc:122` 的
+        // `m_osc_string.pop_back ();` 走这一条。
+        void pop_back() { dccpp_string_pop_back(p_); }
         void append(const char* s) { *this += s; }
         void append(const string& other) { *this += other; }
         void clear() { dccpp_string_clear(p_); }
 
+        // [string.modifiers] `assign` 一族。GCC `gensupport.cc:680` 的
+        // `name.assign (ns, len)` 是 `(const char*, size_t)` —— 替身缺这一族时
+        // native 后端报 `member 'assign' not found` 并丢掉整份 gensupport.o。
+        // 与 find/rfind 同一条理由: **精确参数个数**、不写默认实参、彼此不转发,
+        // 绕开 dcc 重载决议对「默认实参补齐 / 同名再解析」的误选。
+        void assign(const char* s) {
+            dccpp_string_clear(p_);
+            dccpp_string_append(p_, s, dccpp_string_strlen(s));
+        }
+        void assign(const char* s, size_t n) {
+            dccpp_string_clear(p_);
+            dccpp_string_append(p_, s, n);
+        }
+        void assign(const string& other) {
+            dccpp_string_clear(p_);
+            dccpp_string_append(p_, dccpp_string_cstr(other.p_), dccpp_string_size(other.p_));
+        }
+        void assign(size_t n, char c) {
+            dccpp_string_clear(p_);
+            for (size_t i = 0; i < n; ++i) dccpp_string_push_back(p_, c);
+        }
+
+        // [string.modifiers]/2: `basic_string& insert(size_type pos, const CharT* s)`
+        // —— 在 pos 处插入 C 字符串。GCC `c/c-decl.cc:6395` 的
+        // `spec.insert (0, "[");`（`get_parm_array_spec`）走这一枚;
+        // 替身原先完全没有 `insert`, native 后端报 `member 'insert' not found`
+        // 并丢掉整份 c-decl.o。C 运行时没有原地插入, 于是新建缓冲按
+        // 「前缀 + 插入串 + 后缀」拼好后整体换掉 p_ (与 ctor/assign 同一真源)。
+        string& insert(size_t pos, const char* s) {
+            dccpp_string* np = dccpp_string_new();
+            size_t n = size();
+            dccpp_string_append(np, c_str(), pos);
+            dccpp_string_append(np, s, dccpp_string_strlen(s));
+            dccpp_string_append(np, c_str() + pos, n - pos);
+            dccpp_string_free(p_);
+            p_ = np;
+            return *this;
+        }
+
         const char* data() const { return dccpp_string_cstr(p_); }
+
+        // D(jobserver): <string> 替身原先只有 append/size/compare 一族, 缺
+        // find/rfind/substr/npos —— GCC opts-common.cc 的 jobserver_info 构造
+        // (MAKEFLAGS 里找 --jobserver-auth=) 全靠这四个, 缺一个就在 native 后端
+        // 报 `member 'rfind' not found`。语义与 <string_view> 的对应操作同口径,
+        // 底层复用 dccpp_string_* C 运行时 (substr 直接 append 到 r.p_, 同类内
+        // 访问其他实例私有成员合法, <string_view>::compare 已如此)。
+        //
+        // 注意: 这里刻意用「精确参数个数」的重载, **不写默认实参**。dcc 的重载
+        // 决议对「多个同名重载各自带默认实参、调用点又补足短实参」这一形会选错
+        // 候选 (把 `find(const string&)` 误配成 `find(char)`, 报 cannot convert
+        // 'string' to 'char')。真实 std::basic_string 也用默认实参, 但本替身只需
+        // 覆盖 GCC 实际用到的调用形态: 1 实参 / 2 实参各一份即可, 由调用点参数
+        // 个数精确选中, 绕开补齐路径。
+        static const size_t npos = (size_t)-1;
+
+        // 每个重载独立实现, **不互相转发调用**: dcc 在类成员函数体内对同名
+        // 重载的再解析同样会选错候选 (实测 `find(str){return find(str,0);}` 报
+        // cannot convert 'string' to 'char' 使用点 find)。全部内联可绕开该路径。
+        size_t find(char c) const {
+            const char* s = c_str();
+            size_t n = size();
+            for (size_t i = 0; i < n; ++i)
+                if (s[i] == c) return i;
+            return npos;
+        }
+        size_t find(const string& str) const {
+            const char* s = c_str();
+            const char* sub = str.c_str();
+            size_t n = size();
+            size_t m = str.size();
+            if (m == 0) return 0;
+            if (m > n) return npos;
+            for (size_t i = 0; i <= n - m; ++i) {
+                size_t j = 0;
+                while (j < m && s[i + j] == sub[j]) ++j;
+                if (j == m) return i;
+            }
+            return npos;
+        }
+        size_t find(char c, size_t pos) const {
+            const char* s = c_str();
+            size_t n = size();
+            for (size_t i = pos; i < n; ++i)
+                if (s[i] == c) return i;
+            return npos;
+        }
+        size_t find(const string& str, size_t pos) const {
+            const char* s = c_str();
+            const char* sub = str.c_str();
+            size_t n = size();
+            size_t m = str.size();
+            if (m == 0) return pos;
+            if (m > n) return npos;
+            for (size_t i = pos; i <= n - m; ++i) {
+                size_t j = 0;
+                while (j < m && s[i + j] == sub[j]) ++j;
+                if (j == m) return i;
+            }
+            return npos;
+        }
+        // [string.find]: `find(const charT* s)` / `find(const charT* s, size_type pos)`
+        // —— GCC `gensupport.cc:884` 的 `line.find ("^")` / `line.find ("<<")` 是
+        // `const char*` 实参; 替身缺这两枚时重载决议退到 `find(char)`, 报
+        // `cannot convert 'char *' to 'char' in call argument`。仍按上面那一条
+        // 「独立实现、不转发」的纪律写, 避免 dcc 在成员体内再解析同名重载。
+        size_t find(const char* sub) const {
+            const char* s = c_str();
+            size_t n = size();
+            size_t m = dccpp_string_strlen(sub);
+            if (m == 0) return 0;
+            if (m > n) return npos;
+            for (size_t i = 0; i <= n - m; ++i) {
+                size_t j = 0;
+                while (j < m && s[i + j] == sub[j]) ++j;
+                if (j == m) return i;
+            }
+            return npos;
+        }
+        size_t find(const char* sub, size_t pos) const {
+            const char* s = c_str();
+            size_t n = size();
+            size_t m = dccpp_string_strlen(sub);
+            if (m == 0) return pos;
+            if (m > n) return npos;
+            for (size_t i = pos; i <= n - m; ++i) {
+                size_t j = 0;
+                while (j < m && s[i + j] == sub[j]) ++j;
+                if (j == m) return i;
+            }
+            return npos;
+        }
+
+        size_t rfind(char c) const {
+            const char* s = c_str();
+            size_t n = size();
+            for (size_t i = n; i > 0; --i)
+                if (s[i - 1] == c) return i - 1;
+            return npos;
+        }
+        size_t rfind(const string& str) const {
+            const char* s = c_str();
+            const char* sub = str.c_str();
+            size_t n = size();
+            size_t m = str.size();
+            if (m == 0) return n;
+            if (m > n) return npos;
+            for (size_t i = n - m + 1; i > 0; --i) {
+                size_t k = i - 1;
+                size_t j = 0;
+                while (j < m && s[k + j] == sub[j]) ++j;
+                if (j == m) return k;
+            }
+            return npos;
+        }
+        size_t rfind(char c, size_t pos) const {
+            const char* s = c_str();
+            size_t n = size();
+            if (n == 0) return npos;
+            size_t start = pos < n ? pos : n - 1;
+            for (size_t i = start + 1; i > 0; --i)
+                if (s[i - 1] == c) return i - 1;
+            return npos;
+        }
+        size_t rfind(const string& str, size_t pos) const {
+            const char* s = c_str();
+            const char* sub = str.c_str();
+            size_t n = size();
+            size_t m = str.size();
+            if (m == 0) return pos < n ? pos : n;
+            if (m > n) return npos;
+            size_t last = n - m;
+            size_t start = pos < last ? pos : last;
+            for (size_t i = start + 1; i > 0; --i) {
+                size_t k = i - 1;
+                size_t j = 0;
+                while (j < m && s[k + j] == sub[j]) ++j;
+                if (j == m) return k;
+            }
+            return npos;
+        }
+
+        string substr(size_t pos) const {
+            string r;
+            size_t n = size();
+            if (pos >= n) return r;
+            dccpp_string_append(r.p_, c_str() + pos, n - pos);
+            return r;
+        }
+        string substr(size_t pos, size_t count) const {
+            string r;
+            size_t n = size();
+            if (pos >= n) return r;
+            size_t avail = n - pos;
+            if (count > avail) count = avail;
+            dccpp_string_append(r.p_, c_str() + pos, count);
+            return r;
+        }
+
+        // [container.requirements.general]/1 + range-based for 的成员优先路径
+        // ([stmt.for]/1)。本替身把内容建模为只读 (data() 返回 `const char*`),
+        // 所以 begin/end 也返回 `const char*` —— 与 `for (char c : s)` /
+        // `for (const char &c : s)` 的用法一致; 经 range-for 改写内容不在本替身范围。
+        const char* begin() const { return data(); }
+        const char* end() const { return data() + size(); }
 
     private:
         dccpp_string* p_;
@@ -101,3 +369,13 @@ namespace std {
         string r(a); r += b; return r;
     }
 }
+
+// D(jobserver): GCC 的 opts-jobserver.h 写 `using namespace std;` 后用裸 `string`
+// 作类型与限定符前缀 (`string::npos`)。dcc 的限定名首段查找只认全限定类名,
+// using-directive 引入的 `std::string` 在 `string::npos` 的限定链首段解析不到
+// (`'string' not found in qualified name`)。补一条**全局** typedef: 它同时让
+// `string` 成为全局 TypeAlias 符号 (可作限定符, resolve_qualified_syms 的
+// TypeAlias 臂会转到被指向类的作用域), 裸类型名 / `string::npos` 两用都成立。
+// 与真实 libstdc++ 的全局 `string` 可见性一致 (system.h 引入 <string> 后 GCC
+// 长期使用裸 string)。
+typedef std::string string;

@@ -1,10 +1,25 @@
+#pragma once
 // <cstddef> - dcc++ C++ 标准库
-// 常用类型与宏 (与 C11 <stddef.h> 对齐)
-// 注: dcc++ 暂不处理预处理器指令, NULL 在 lower 后的 C
-// 代码中由 stddef.h 提供.
+// 常用类型 (与 C <stddef.h> 对齐).
+//
+// 为什么不再自己写 `typedef unsigned long size_t;` (D183-1/D183-2 取证):
+//   ① 旧写法只定义 `std::size_t`, **不定义 `::size_t`** —— 而所有替身头的
+//      `extern "C" { size_t strlen(const char*) … }` 块用的正是 `::size_t`,
+//      于是本头对自己的消费者并不自洽 (包含它仍然编不过, 等于没修).
+//   ② 旧写法的 `typedef int max_align_t` 与 glibc 的
+//      `struct { long long __ll; long double __ld; }` 完全不符 ——
+//      替身层里"名字对、类型错"就是静默错值类缺陷.
+//   ③ 自己 typedef 还与真实系统头 (glibc <stddef.h> / libstdc++ <cstddef>) 的
+//      重复包含互斥: 同一 TU 里两份 `std::size_t` 定义会互相冲突.
+// 真实 libstdc++ <cstddef> 的做法是「包含 C 头 + 用 using 引进 std::」, 照抄:
+// 名字的唯一真源是 <stddef.h>, 本头只负责 std:: 别名.
+//
+// 注: `NULL` 在 lower 后的 C 代码中同样由 <stddef.h> 提供.
+
+#include <stddef.h>
 
 namespace std {
-    typedef unsigned long size_t;
-    typedef long          ptrdiff_t;
-    typedef int           max_align_t;
+    using ::size_t;
+    using ::ptrdiff_t;
+    using ::max_align_t;
 }

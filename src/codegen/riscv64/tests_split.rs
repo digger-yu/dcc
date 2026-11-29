@@ -20,7 +20,8 @@ fn riscv64_ir_return_add() {
 
 // div/mod 真实 RV64M 指令 (div/rem) 替代 0
 // div rd, rs1, rs2: funct7=0000001, funct3=100 (有符号)
-// 编码 (rd=a0, rs1=a0, rs2=a1): 0x02B54533 LE 编码 = 33 45 B5 02
+// 后端约定: 非交换运算 lhs=a1, rhs=a0 → div a0, a1, a0
+// 编码 (rd=a0, rs1=a1, rs2=a0): 0x02A5C533 LE = 33 C5 A5 02
 // 注: 使用 opaque 函数防止常量折叠
 #[test]
 fn riscv64_ir_div_mod_emit_rv64m() {
@@ -36,18 +37,19 @@ fn riscv64_ir_div_mod_emit_rv64m() {
     let mut cg = Riscv64Codegen::new(crate::target::Target::resolve(&triple), true);
     cg.compile(&module);
     let obj = cg.build_output();
-    // div a0, a0, a1: 0x02B54533 LE = 33 45 B5 02
-    let has_div = obj.windows(4).any(|w| w == [0x33, 0x45, 0xb5, 0x02]);
-    // rem a0, a0, a1: 0x02B56533 LE = 33 65 B5 02
-    let has_rem = obj.windows(4).any(|w| w == [0x33, 0x65, 0xb5, 0x02]);
+    // div a0, a1, a0: 0x02A5C533 LE = 33 C5 A5 02
+    let has_div = obj.windows(4).any(|w| w == [0x33, 0xc5, 0xa5, 0x02]);
+    // rem a0, a1, a0: 0x02A5E533 LE = 33 E5 A5 02
+    let has_rem = obj.windows(4).any(|w| w == [0x33, 0xe5, 0xa5, 0x02]);
     assert!(has_div || has_rem, "expected div/rem in riscv64 text");
 }
 
-// 移位真实 sll/srl 替代 0
-// sll a0, a0, a1: funct7=0000000, funct3=001
-//   insn = (11<<20)|(10<<15)|(1<<12)|(10<<7)|0x33 = 0x00B51533 LE = 33 15 B5 00
-// srl a0, a0, a1: funct7=0000000, funct3=101
-//   insn = 0x00B55533 LE = 33 55 B5 00
+// 移位真实 sll/sra 替代 0
+// 后端约定: lhs=a1, shift amount=a0
+// sll a0, a1, a0: funct7=0000000, funct3=001
+//   insn = (10<<20)|(11<<15)|(1<<12)|(10<<7)|0x33 = 0x00A59533 LE = 33 95 A5 00
+// sra a0, a1, a0 (有符号 int >>): funct7=0100000, funct3=101
+//   insn = 0x40A5D533 LE = 33 D5 A5 40
 #[test]
 fn riscv64_ir_shifts_emit_sll_srl() {
     let (program, diags) = crate::parser::parse(
@@ -62,9 +64,9 @@ fn riscv64_ir_shifts_emit_sll_srl() {
     let mut cg = Riscv64Codegen::new(crate::target::Target::resolve(&triple), true);
     cg.compile(&module);
     let obj = cg.build_output();
-    let has_sll = obj.windows(4).any(|w| w == [0x33, 0x15, 0xb5, 0x00]);
-    let has_srl = obj.windows(4).any(|w| w == [0x33, 0x55, 0xb5, 0x00]);
-    assert!(has_sll || has_srl, "expected sll/srl in riscv64 text");
+    let has_sll = obj.windows(4).any(|w| w == [0x33, 0x95, 0xa5, 0x00]);
+    let has_sra = obj.windows(4).any(|w| w == [0x33, 0xd5, 0xa5, 0x40]);
+    assert!(has_sll || has_sra, "expected sll/sra in riscv64 text");
 }
 
 // 聚合类型参数按引用传递
@@ -407,7 +409,7 @@ fn riscv64_compress_ld_to_c_ld() {
         "LD with x8-x15 and aligned offset should compress to C.LD (2 bytes)"
     );
     let insn = u16::from_le_bytes([cg.code[0], cg.code[1]]);
-    assert_eq!(insn & 0x3, 0x01, "C.LD opcode should be 01");
+    assert_eq!(insn & 0x3, 0x00, "C.LD opcode should be 00 (quadrant 0, CL format)");
     assert_eq!((insn >> 13) & 0x7, 0b011, "C.LD funct3 should be 011");
 }
 
@@ -423,7 +425,7 @@ fn riscv64_compress_sd_to_c_sd() {
         "SD with x8-x15 and aligned offset should compress to C.SD (2 bytes)"
     );
     let insn = u16::from_le_bytes([cg.code[0], cg.code[1]]);
-    assert_eq!(insn & 0x3, 0x01, "C.SD opcode should be 01");
+    assert_eq!(insn & 0x3, 0x00, "C.SD opcode should be 00 (quadrant 0, CS format)");
     assert_eq!((insn >> 13) & 0x7, 0b111, "C.SD funct3 should be 111");
 }
 

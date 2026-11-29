@@ -75,8 +75,12 @@ static int __attribute__((noinline)) check_edge128(void) {
 }
 
 static int __attribute__((noinline)) check_union160(void) {
-    union wide160 u = { .s = { 5, 6 } };
-    if (u.s.a != 5 || u.s.b != 6)
+    /* union 的**首成员**才享有「剩余部分隐式清零」（C11 6.7.9p21 的 aggregate
+     * remainder）；指定初始化第二成员 `.s` 时 gcc 不保证并集其余字节被写，
+     * 实测 gcc 15.3 在 -O0..-O3 都把 `.s` 之外的字节留在原值。判据仍钉 160 B
+     * 大对象的整块清零，但走首成员 `.all` 的数组 remainder（gcc 与 dcc 同为 0）。 */
+    union wide160 u = { .all = { 5, 6 } };
+    if (u.all[0] != 5 || u.all[1] != 6)
         return 8;
     for (int i = 2; i < 20; i++)
         if (u.all[i] != 0)

@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{BinOp, Expr};
+use crate::ast::{BinOp, Expr, InitItem};
 
 use crate::ssa::expr_rebuild::{
     collect_op_uses, collect_op_uses_op, inst_to_expr_resolved, op_count_in_kind, op_count_in_op,
@@ -19,6 +19,58 @@ use crate::ssa::ir::{
     kind_operand_ssa_vars, Function, Inst, InstKind, Operand, OrderedNameSet, Terminator,
 };
 use crate::ssa::rebuild::{inst_has_side_effect, is_lower_ir_temp_base, is_pass_hint_inst};
+
+// 每个 subst 条目都拥有整棵展开树；不设上限会让长链形成平方级复制。
+const MAX_INLINE_EXPR_NODES: usize = 256;
+
+fn expr_nodes(expr: &Expr) -> usize {
+    match expr {
+        Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => 1usize
+            .saturating_add(expr_nodes(l))
+            .saturating_add(expr_nodes(r)),
+        Expr::Unary { e, .. }
+        | Expr::Cast { e, .. }
+        | Expr::SizeofExpr { e, .. }
+        | Expr::Member { expr: e, .. }
+        | Expr::AddrOf { e, .. }
+        | Expr::Deref { e, .. }
+        | Expr::PostInc { e, .. }
+        | Expr::PostDec { e, .. }
+        | Expr::PreInc { e, .. }
+        | Expr::PreDec { e, .. }
+        | Expr::Real { e, .. }
+        | Expr::Imag { e, .. }
+        | Expr::AlignofExpr { e, .. }
+        | Expr::VaArg { ap: e, .. } => 1usize.saturating_add(expr_nodes(e)),
+        Expr::Index { arr, idx, .. } => 1usize
+            .saturating_add(expr_nodes(arr))
+            .saturating_add(expr_nodes(idx)),
+        Expr::Call { callee, args, .. } => args.iter().fold(1usize, |n, arg| {
+            n.saturating_add(expr_nodes(arg))
+        }).saturating_add(expr_nodes(callee)),
+        Expr::Cond { cond, then_, else_, .. } => 1usize
+            .saturating_add(expr_nodes(cond))
+            .saturating_add(expr_nodes(then_))
+            .saturating_add(expr_nodes(else_)),
+        Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
+            inits.iter().fold(1usize, |n, item| {
+                let value = match item {
+                    InitItem::Expr(value) | InitItem::Designated { value, .. } => value,
+                };
+                n.saturating_add(expr_nodes(value))
+            })
+        },
+        Expr::AsmExpr { outputs, inputs, .. } => outputs
+            .iter()
+            .chain(inputs.iter())
+            .fold(1usize, |n, value| n.saturating_add(expr_nodes(value))),
+        Expr::Offsetof { indices, .. } => indices
+            .iter()
+            .fold(1usize, |n, value| n.saturating_add(expr_nodes(value))),
+        Expr::StmtExpr { block, .. } => usize::saturating_add(1, block.items.len()),
+        _ => 1,
+    }
+}
 
 /// `name` 在指令/terminator 中的**首个**使用点: (块名, 序号), 序号 == insts.len()
 /// 表示它出现在该块的 terminator 上。
@@ -70,8 +122,12 @@ struct ExpandedTemp {
     read_bases: HashSet<String>,
     reads_mem: bool,
     has_side_effect: bool,
+    /// 展开链上是否有**不可整条丢弃**的指令 (Call/Store/volatile 访问)。
+    /// 与 `has_side_effect` 分开: 后者只管「重算时机」, 这一格管「能不能不发射」。
+    unremovable: bool,
     /// 展开链上最早一环在本块内的序号 (安全窗口的左边界)
     min_idx: usize,
+    expr_nodes: usize,
 }
 
 /// 判定「把 `inst` 的结果内联到它唯一的使用点」是否保持语义。
@@ -98,7 +154,9 @@ fn inline_window_safe(
         read_bases: HashSet::new(),
         reads_mem: inst_reads_memory(&inst.kind),
         has_side_effect: inst_has_side_effect(&inst.kind),
+        unremovable: inst_unremovable(&inst.kind),
         min_idx: def_idx,
+        expr_nodes: 1,
     };
     for uvar in kind_operand_ssa_vars(&inst.kind) {
         let uname = uvar.name();
@@ -115,7 +173,9 @@ fn inline_window_safe(
         info.read_bases.extend(inner.read_bases.iter().cloned());
         info.reads_mem |= inner.reads_mem;
         info.has_side_effect |= inner.has_side_effect;
+        info.unremovable |= inner.unremovable;
         info.min_idx = info.min_idx.min(inner.min_idx).min(idx);
+        info.expr_nodes = info.expr_nodes.saturating_add(inner.expr_nodes);
     }
     let (u_bb, u_pos) = match find_use_site(func, ssa_name) {
         Some(p) => p,
@@ -430,7 +490,7 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
                 && !addr_temp_folds_at_sole_memop(func, &ssa_name, bb_name, idx, &inst.kind)
                 && !asm_mem_operand_addr(func, &ssa_name);
             let mut chain: Option<ExpandedTemp> = None;
-            let inlineable = is_temp
+            let mut inlineable = is_temp
                 && use_count <= 1
                 && !side_effect_unused
                 && !is_eh_pinned
@@ -448,8 +508,16 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
                         &expanded,
                     ) {
                         Some(info) => {
+                            // `D560` ①: 「无人使用」这一格必须问**整条展开链**，不能只问本条。
+                            // `t1 = call g; t2 = t1 + 0;` 里 `t2` 自己只是一条 Bin（可消除），
+                            // 可它展开成的表达式带着那条 Call —— 把它内联进 `subst` 之后没有
+                            // 任何使用点消费，重建时整条不发射，于是 `g () + 0;` 这一句**一次也
+                            // 不跑**（实测 `v` 停在 0 而 g++ 是 2；`v += 1` 后 dcc `1`/g++ `3`）。
+                            // 上面那道 `side_effect_unused` 只问得到「本条是不是 Call/Store」，
+                            // 问不到链，所以这一格只能落在窗口判据的出口上。
+                            let chain_unremovable = info.unremovable;
                             chain = Some(info);
-                            true
+                            !(use_count == 0 && chain_unremovable)
                         },
                         None => false,
                     }
@@ -461,11 +529,26 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
                 // 实测它不是必需的：-O2 丢 `__seg_gs` 的真因在 `ast_gvn::coalesce_block`
                 // 类型判据（见那里的说明），修完之后它只会把 C++ 降级里大量合法的
                 // 类型转换拷贝阻挡在链式内联之外，实测表现为 `g + 6 - g` 算错。)
-                subst.insert(ssa_name.clone(), Some(resolved));
-                if let Some(info) = chain {
-                    expanded.insert(ssa_name, info);
+                let nodes = expr_nodes(&resolved);
+                if nodes > MAX_INLINE_EXPR_NODES {
+                    inlineable = false;
+                    if std::env::var_os("DCC_DBG_MEM").is_some() {
+                        eprintln!(
+                            "DBGINLINE cap fn={} ssa={} nodes={nodes}",
+                            func.name, ssa_name
+                        );
+                    }
+                } else {
+                    if let Some(info) = chain.as_mut() {
+                        info.expr_nodes = nodes;
+                    }
+                    subst.insert(ssa_name.clone(), Some(resolved));
+                    if let Some(info) = chain {
+                        expanded.insert(ssa_name.clone(), info);
+                    }
                 }
-            } else {
+            }
+            if !inlineable {
                 subst.insert(ssa_name, None);
                 // 未内联的合成临时值会发射成对 `_xxx`/`dcc_tX_xxx` 的赋值: 必须有
                 // 声明, 否则后端按隐式 int 处理。用户自己的 `_s` 不在这里 (它已在
@@ -624,5 +707,110 @@ mod tests {
         assert!(find_use_site(&f, "nobody.reads.me").is_none());
         assert!(!read_by_phi(&f, "a.9"), "不存在的版本当然没被读");
         assert!(read_by_phi(&f, "a.1"), "preheader 侧那份是被读的");
+    }
+
+    /// `D560` ①: 「无人使用」那一问必须问**整条展开链**, 不能只问本条指令。
+    /// `t1 = call g; t2 = t1 + 0;` 里 `t2` 自己只是一条 `Bin`（在「可消除」那一格里），
+    /// 可它展开成的表达式树带着那条 `Call` —— 存进 `subst` 后没有任何使用点消费它,
+    /// 重建时整条不发射, 于是 `g () + 0;` 这一句**一次也不跑**（实测修前 C 夹具
+    /// `tests/fixtures/opt/discarded_call_stmt.c` 四档同判 `1` 而 gcc 是 `45`,
+    /// C++ 侧 `/tmp/d560/t02`–`t05`/`t13` 五形同判 `1`/`3`）。
+    /// 反向件一并钉住: 链里没有不可消除指令的临时值**必须继续被内联** —— 那是本 pass
+    /// 的收益来源, 把它一并关掉等于把这条判据换成「永不内联」。
+    #[test]
+    fn an_unused_temp_whose_expanded_chain_holds_a_call_is_not_inlined() {
+        use crate::ast::Type;
+        let mut f = func(Vec::new());
+        {
+            let bb = f.blocks.get_mut("head").expect("head 块");
+            bb.insts.push(Inst {
+                dest: Some(v("_tcall", 1)),
+                kind: InstKind::Call {
+                    callee: Operand::SymAddr("g".to_string(), Type::Int),
+                    args: Vec::new(),
+                    ret_ty: Type::Int,
+                },
+                span: Span::point("", 0, 0),
+            });
+            bb.insts.push(Inst {
+                dest: Some(v("_tbin", 2)),
+                kind: InstKind::Bin {
+                    op: BinOp::Add,
+                    l: Operand::Var(v("_tcall", 1)),
+                    r: Operand::Int(0),
+                },
+                span: Span::point("", 0, 0),
+            });
+            // 纯链那一枚: 无人使用, 但展开后只有常量 ⇒ 必须照旧内联。
+            bb.insts.push(Inst {
+                dest: Some(v("_tpure", 3)),
+                kind: InstKind::Bin {
+                    op: BinOp::Add,
+                    l: Operand::Int(1),
+                    r: Operand::Int(2),
+                },
+                span: Span::point("", 0, 0),
+            });
+            bb.term = Terminator::Ret { val: Some(Operand::Int(0)) };
+        }
+        let plan = plan_inlined_temps(&f);
+        assert!(
+            matches!(plan.subst.get("_tbin.2"), Some(&None)),
+            "D560 ①: 展开链带 Call 的临时值在无使用点时不许内联 —— 内联就等于让那次调用消失"
+        );
+        assert!(
+            matches!(plan.subst.get("_tpure.3"), Some(Some(_))),
+            "D560 ①: 纯链仍须内联 (反向件, 否则这条判据退化成「整条 pass 不干活」)"
+        );
+    }
+
+    #[test]
+    fn long_inline_chains_stop_at_the_node_budget() {
+        let mut f = func(Vec::new());
+        let count = MAX_INLINE_EXPR_NODES + 32;
+        {
+            let bb = f.blocks.get_mut("head").expect("head 块");
+            bb.insts.push(Inst {
+                dest: Some(v("_t0", 1)),
+                kind: InstKind::Bin {
+                    op: BinOp::Add,
+                    l: Operand::Int(1),
+                    r: Operand::Int(1),
+                },
+                span: Span::point("", 0, 0),
+            });
+            for i in 1..count {
+                bb.insts.push(Inst {
+                    dest: Some(v(&format!("_t{i}"), (i + 1) as u32)),
+                    kind: InstKind::Bin {
+                        op: BinOp::Add,
+                        l: Operand::Var(v(&format!("_t{}", i - 1), i as u32)),
+                        r: Operand::Int(1),
+                    },
+                    span: Span::point("", 0, 0),
+                });
+            }
+            bb.term = Terminator::Ret {
+                val: Some(Operand::Var(v(
+                    &format!("_t{}", count - 1),
+                    count as u32,
+                ))),
+            };
+        }
+
+        let plan = plan_inlined_temps(&f);
+        let first_over = (MAX_INLINE_EXPR_NODES - 1) / 2;
+        assert!(matches!(
+            plan.subst.get(&format!("_t{}.{}", first_over - 1, first_over)),
+            Some(Some(_))
+        ));
+        assert!(matches!(
+            plan.subst.get(&format!("_t{}.{}", first_over, first_over + 1)),
+            Some(&None)
+        ));
+        assert!(plan.kept_temp_bases.contains(&format!("_t{first_over}")));
+        for expr in plan.subst.values().flatten() {
+            assert!(expr_nodes(expr) <= MAX_INLINE_EXPR_NODES);
+        }
     }
 }

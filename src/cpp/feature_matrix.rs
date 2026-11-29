@@ -350,6 +350,29 @@ impl CppFeature {
     ];
 }
 
+/// Step 0 报告出口: 能力矩阵的纯文本行 (每个特性一行, 制表符分隔).
+///
+/// 为什么做成库函数而不是 CLI 子命令: `driver.rs` / `cli.rs` 正在被并行修改,
+/// 而矩阵真源就在本文件; 直接导出函数可以让"缺口报告"与"路径决策"读同一份
+/// `level()` / `native_supported()`, 不会出现第二套统计口径 (方案的数字矛盾正
+/// 来自人工统计).
+///
+/// 每行格式: `VariantName<TAB>native=0|1<TAB>e2e=0|1<TAB>level=<档位名>`
+pub fn report_lines() -> Vec<String> {
+    CppFeature::ALL_FEATURES
+        .iter()
+        .map(|f| {
+            format!(
+                "{}\tnative={}\te2e={}\tlevel={}",
+                f.variant_name(),
+                if f.native_supported() { 1 } else { 0 },
+                if f.end_to_end_supported() { 1 } else { 0 },
+                f.level().name(),
+            )
+        })
+        .collect()
+}
+
 /// capability tracing 结果：某个 TU 编译时使用的路径
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CppPath {
@@ -507,5 +530,28 @@ mod tests {
         for f in ALL {
             assert!(!f.end_to_end_supported() || f.native_supported());
         }
+    }
+
+    /// Step 0 缺口报告的出口: 把能力矩阵落到 `<repo>/.work_tmp/feature_matrix_report.txt`,
+    /// 供 `scripts/cpp_native_feature_gap_report.sh` 消费 (脚本不重复统计, 只搬运).
+    #[test]
+    fn dump_feature_matrix_report() {
+        let lines = report_lines();
+        assert_eq!(lines.len(), CppFeature::ALL_FEATURES.len());
+        // 变体名必须一一对应, 否则报告里的一行无法回溯到矩阵条目.
+        for (line, f) in lines.iter().zip(CppFeature::ALL_FEATURES) {
+            assert!(
+                line.starts_with(&format!("{}\t", f.variant_name())),
+                "报告行与矩阵顺序不一致: {line}"
+            );
+        }
+        let out_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".work_tmp");
+        std::fs::create_dir_all(&out_dir).expect("创建 .work_tmp 失败");
+        let out = out_dir.join("feature_matrix_report.txt");
+        std::fs::write(&out, format!("{}\n", lines.join("\n"))).expect("写报告失败");
+        for line in &lines {
+            println!("{line}");
+        }
+        println!("feature_matrix_report: {}", out.display());
     }
 }

@@ -28,7 +28,7 @@ lea -0x238(%r13),%rax
 lea -0x238(%r13),%rsi
 lea -0x48(%r13),%rdi
 mov $0x2,%ecx
-rep movsq %ds:(%rsi),%es:(%rdi)
+rep movsq (%rsi),(%rdi)
 movups -0x48(%r13),%xmm0
 add $0x240,%rsp
 pop %r13
@@ -64,7 +64,7 @@ lea -0x238(%r13),%rax
 lea -0x238(%r13),%rsi
 lea -0x48(%r13),%rdi
 mov $0x2,%ecx
-rep movsq %ds:(%rsi),%es:(%rdi)
+rep movsq (%rsi),(%rdi)
 movups -0x48(%r13),%xmm0
 add $0x240,%rsp
 pop %r13
@@ -73,34 +73,34 @@ ret
 vdot:
 push %r13
 mov %rsp,%r13
-sub $0x260,%rsp
+sub $0x270,%rsp
 movups %xmm0,-0x40(%r13)
 movups %xmm1,-0x50(%r13)
 movss -0x40(%r13),%xmm0
-movss %xmm0,-0x248(%r13)
+movss %xmm0,-0x258(%r13)
 movss -0x3c(%r13),%xmm0
-movss %xmm0,-0x244(%r13)
+movss %xmm0,-0x254(%r13)
 movss -0x38(%r13),%xmm0
-movss %xmm0,-0x240(%r13)
+movss %xmm0,-0x250(%r13)
 movss -0x34(%r13),%xmm0
-movss %xmm0,-0x23c(%r13)
+movss %xmm0,-0x24c(%r13)
 movss -0x50(%r13),%xmm0
-movss %xmm0,-0x238(%r13)
+movss %xmm0,-0x248(%r13)
 movss -0x4c(%r13),%xmm0
-movss %xmm0,-0x234(%r13)
+movss %xmm0,-0x244(%r13)
 movss -0x48(%r13),%xmm0
-movss %xmm0,-0x230(%r13)
+movss %xmm0,-0x240(%r13)
 movss -0x44(%r13),%xmm0
-movss %xmm0,-0x22c(%r13)
-movdqu -0x248(%r13),%xmm0
-movdqu -0x238(%r13),%xmm1
+movss %xmm0,-0x23c(%r13)
+movdqu -0x258(%r13),%xmm0
+movdqu -0x248(%r13),%xmm1
 mulps %xmm1,%xmm0
-movdqu %xmm0,-0x258(%r13)
-lea -0x258(%r13),%rax
-lea -0x258(%r13),%rsi
+movdqu %xmm0,-0x268(%r13)
+lea -0x268(%r13),%rax
+lea -0x268(%r13),%rsi
 lea -0x30(%r13),%rdi
 mov $0x2,%ecx
-rep movsq %ds:(%rsi),%es:(%rdi)
+rep movsq (%rsi),(%rdi)
 lea -0x30(%r13),%rax
 lea -0x30(%r13),%rax
 movss (%rax),%xmm0
@@ -131,6 +131,6 @@ movapd %xmm0,%xmm1
 movss (%rsp),%xmm0
 add $0x8,%rsp
 addss %xmm1,%xmm0
-add $0x260,%rsp
+add $0x270,%rsp
 pop %r13
 ret

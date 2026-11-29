@@ -1,4 +1,4 @@
-error[E1006]: global initializer for 'g' is not a supported constant expression
-  --> <file>:2:5
+error[E1006]: initializer element is not constant
+  --> <file>:2:9
    2 |int g = main();
-     |     ^
+     |         ^^^^

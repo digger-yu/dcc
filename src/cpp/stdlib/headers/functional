@@ -1,3 +1,4 @@
+#pragma once
 // <functional> - dcc++ C++ 标准库
 // std::function<R(Args...)> 类型擦除函数包装器 + 常用函数对象.
 //

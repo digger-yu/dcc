@@ -1,3 +1,4 @@
+#pragma once
 // <filesystem> - Minimal enums for DCC compatibility
 // Smoke test only
 

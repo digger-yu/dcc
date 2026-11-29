@@ -95,8 +95,50 @@ fn gxx_truth(fixture: &Path, dir: &Path, std: &str) -> RunResult {
     }
 }
 
+/// dcc 自己的运行时 (`src/cpp/stdlib/runtime/dccpp_runtime.c`) 预编一次并缓存。
+///
+/// 与 `scripts/cpp_abi_gcc_cross_check.sh` 里同名的那一段是**同一真源、同一理由**:
+/// dcc 的非 `-c` 驱动 (`src/driver.rs`) 会把运行时源一并交给宿主链接器, 而本测试走
+/// `dcc -c` + 宿主链接, 绕过了驱动 —— 不补这一步, 任何引用 stdlib 替身头里 inline
+/// runtime 符号 (`dccpp_*`, 如 `<utility>` 的 `std::swap_bytes`) 的夹具都会在链接期
+/// **假红**, 把基建短板误报成前端缺陷。
+/// 必须单独用 **C 编译器** 预编: 把 `.c` 直接丢给 g++ 会按 C++ mangling `dccpp_*`,
+/// 反而自己造出 undefined reference (脚本里那条注释是实测踩过的坑, 这里同一口径)。
+fn dcc_runtime_obj() -> Option<&'static std::path::Path> {
+    static CACHED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/cpp/stdlib/runtime/dccpp_runtime.c");
+            if !src.exists() {
+                return None;
+            }
+            let dir = work_dir("dccpp_runtime");
+            let obj = dir.join("dccpp_runtime.o");
+            let cc = std::env::var("CC_BIN").unwrap_or_else(|_| "gcc".to_string());
+            let built = Command::new(&cc)
+                .arg("-std=gnu11")
+                .arg("-O0")
+                .arg("-c")
+                .arg("-o")
+                .arg(&obj)
+                .arg(&src)
+                .output()
+                .expect("run cc on dccpp_runtime.c");
+            // 基建不达标就别跑: 预编失败时运行时为空, 后面凡引用 `dccpp_*` 的夹具都会
+            // 以 link 失败计入 fail —— 那正是本段想避免的误报。
+            assert!(
+                built.status.success(),
+                "dccpp_runtime.c 预编失败 (cc={cc}), 拒绝继续以免链接期假红: {}",
+                String::from_utf8_lossy(&built.stderr)
+            );
+            Some(obj)
+        })
+        .as_deref()
+}
+
 /// 用 dcc 编译出 .o, 再由宿主链接器链 libc++/libstdc++ 运行。
-fn dcc_result(fixture: &Path, dir: &Path) -> RunResult {
+fn dcc_result(fixture: &Path, dir: &Path) -> Result<RunResult, String> {
     let obj = dir.join("dcc.o");
     let compile = Command::new(env!("CARGO_BIN_EXE_dcc"))
         .arg("-c")
@@ -105,29 +147,36 @@ fn dcc_result(fixture: &Path, dir: &Path) -> RunResult {
         .arg(fixture)
         .output()
         .expect("run dcc");
-    assert!(
-        compile.status.success(),
-        "dcc -c 失败: {}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
+    // 编不过 / 链不上 = **一枚夹具的失败**, 不是整组的终止条件。以前这里直接 `assert!`,
+    // 于是一枚夹具的硬错把同组其余全部夹具的检查一起抹掉 (实测 `cpp_abi_template` 组里
+    // `d115_*` 一条红就挡住了新加的 `member_operator_subscript_element_type` ——
+    // 新牙在修好的那一版上根本不会被跑到)。汇总口径由 [`check_group`] 负责, 判据不变:
+    // 这一枚仍然计为失败。
+    if !compile.status.success() {
+        return Err(format!(
+            "dcc -c 失败: {}",
+            String::from_utf8_lossy(&compile.stderr).trim()
+        ));
+    }
     let exe = dir.join("dcc.bin");
-    let link = Command::new("g++")
-        .arg("-no-pie")
-        .arg("-o")
-        .arg(&exe)
-        .arg(&obj)
-        .output()
-        .expect("run g++ link");
-    assert!(
-        link.status.success(),
-        "链接 dcc 产物失败: {}",
-        String::from_utf8_lossy(&link.stderr)
-    );
+    let mut link = Command::new("g++");
+    link.arg("-no-pie").arg("-o").arg(&exe).arg(&obj);
+    if let Some(rt) = dcc_runtime_obj() {
+        // runtime 里的 `dccpp_throw_*` 用 `__cxa_*` 异常接口 (在 libstdc++)
+        link.arg(rt).arg("-lstdc++");
+    }
+    let link = link.output().expect("run g++ link");
+    if !link.status.success() {
+        return Err(format!(
+            "链接 dcc 产物失败: {}",
+            String::from_utf8_lossy(&link.stderr).trim()
+        ));
+    }
     let run = Command::new(&exe).output().expect("run dcc binary");
-    RunResult {
+    Ok(RunResult {
         code: run.status.code().unwrap_or(-3),
         stdout: String::from_utf8_lossy(&run.stdout).to_string(),
-    }
+    })
 }
 
 /// 对单个夹具跑一遍 GCC 对照; 返回不一致的描述, `None` = 一致。
@@ -135,7 +184,25 @@ fn check_one(fixture: &Path) -> Option<String> {
     let name = fixture.file_stem()?.to_string_lossy().into_owned();
     let dir = work_dir(&name);
     let want = gxx_truth(fixture, &dir, "c++17");
-    let got = dcc_result(fixture, &dir);
+    // g++ 自己就没跑完 -> 夹具不是有效 oracle。少了这道检查, 「两侧同样崩」会
+    // 被当成一致而静默放行: 实测一个含 UB 的新夹具 (语句表达式里 `__o = (__o)`
+    // 自引用) 在 g++ 与 dcc 下都段错误且 stdout 都是空, 于是交叉验证报 SAME ——
+    // 而它什么都没验证。信号死亡在 `ExitStatus::code()` 里是 `None` (落 -3);
+    // 而**故意**返回非 0 的夹具是合法的 (relational_vs_template_id 返 7), 因此
+    // 只拒异常终止, 不拒「退出码不等于 0」。
+    if want.code < 0 {
+        return Some(format!(
+            "{name}: g++ 真值异常终止 (退出码={}, 可能被信号杀) —— 夹具不是有效 oracle\n--- gcc stdout ---\n{}",
+            want.code, want.stdout
+        ));
+    }
+    let got = match dcc_result(fixture, &dir) {
+        Ok(r) => r,
+        Err(msg) => {
+            let _ = fs::remove_dir_all(&dir);
+            return Some(format!("{name}: {msg}"));
+        }
+    };
     let _ = fs::remove_dir_all(&dir);
     if want.code != got.code {
         return Some(format!("{name}: 退出码 gcc={} dcc={}", want.code, got.code));

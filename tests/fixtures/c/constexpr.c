@@ -1,7 +1,7 @@
-// C23 constexpr 函数: 仅解析, 不强制编译期求值
-constexpr int square(int n) { return n * n; }
+// C23 constexpr 对象（M15）：🔴 `D958` 站按宿主重钉 —— 从前这枚夹具是 `constexpr` 函数，
+// 宿主 `gcc -std=gnu23` 交 `‘constexpr’ requires an initialized data declaration` 不落产物。
+constexpr int square_v = 25;
 
 int main(void) {
-    int r = square(5);
-    return r == 25 ? 0 : 1;
+    return square_v == 25 ? 0 : 1;
 }

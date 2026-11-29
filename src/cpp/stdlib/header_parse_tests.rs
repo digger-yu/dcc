@@ -6,7 +6,23 @@
 
 use crate::cpp::parser::CppParser;
 
+/// 剥掉以 `#` 开头的预处理器指令行 (`#pragma once` / `#ifndef` / `#define` /
+/// `#endif` / `#include` ...)。
+///
+/// 本文件的头文件守卫测试直接把**头文件原文**喂给 `CppParser`, 绕过了生产流水线
+/// 里的预处理阶段; 而真实编译中 `CppParser` 永远看不到任何 `#` 指令 (预处理先行
+/// 消费). 头文件加上 `#pragma once` 防二次包含 (与真实 libstdc++ 一致, 且修的是
+/// GCC `#pragma GCC poison` 撞二次 `<cstdlib>` 的真实缺陷), 属预处理职责而非解析器
+/// 职责 —— 故测试侧与生产对齐: 解析前先按行剥指令, 绝不在解析器里为测试开后门.
+fn strip_pp_directives(src: &str) -> String {
+    src.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn parse_header(name: &str, src: &str) -> bool {
+    let src = strip_pp_directives(src);
     let mut p = CppParser::new(src.as_bytes(), name);
     match p.parse_top_level() {
         Ok(_) => true,
@@ -154,6 +170,7 @@ fn all_stdlib_headers_parse() {
             Ok(s) => s,
             Err(e) => panic!("cannot read {}: {}", path, e),
         };
+        let src = strip_pp_directives(&src);
         let mut p = CppParser::new(src.as_bytes(), h);
         match p.parse_top_level() {
             Ok(_) => {},
@@ -235,6 +252,7 @@ fn stdlib_iostream_cout_usage_parses() {
 use crate::cpp::parser::CppDecl;
 
 fn parse_decls(name: &str, src: &str) -> Vec<CppDecl> {
+    let src = strip_pp_directives(src);
     let mut p = CppParser::new(src.as_bytes(), name);
     match p.parse_top_level() {
         Ok(d) => d,

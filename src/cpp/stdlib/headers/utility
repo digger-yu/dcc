@@ -1,3 +1,10 @@
+#pragma once
+// GCC 15.3 的 opts.cc / opts-common.cc 会把 <utility> 与 <cstddef>/<memory> 等
+// 头交叉包含；实测同一 TU 里本头会被二次展开，`class pair_void` 的非模板定义
+// 于是变成 `redefinition of 'pair_void'`。`#pragma once` 只按被解析路径去重，
+// 补一枚宏守卫保证「同一份内容只进一次」——这是 C++ 头本身的幂等性要求。
+#ifndef DCC_STDLIB_UTILITY_H
+#define DCC_STDLIB_UTILITY_H
 // <utility> - dcc++ C++ 标准库
 // pair / move / forward / swap / declval / integer_sequence.
 //
@@ -8,6 +15,15 @@
 //   - swap: 交换两个值.
 //   - declval<T>: 返回 T&& (仅用于 decltype 上下文).
 //   - integer_sequence / index_sequence (C++14).
+//
+// D183-1 (自包含): `dccpp_swap_bytes(size_t)` 与 index_sequence 的
+// `size_t... Ints` 都需要 `size_t`.
+
+#include "cstddef"
+// D1075: libstdc++ 的这几个头都包含 <bits/stl_algobase.h>, 于是「只 include 了
+// 本头」的程序也能用 std::min / std::max (GCC `gcc/text-art/widget.cc` 依赖这条
+// 传递可见性 —— 它的 `std::max` 并不来自 <algorithm>, 见 bits/stl_algobase.h 注释)。
+#include "bits/stl_algobase.h"
 
 extern "C" {
     struct dccpp_pair {
@@ -58,21 +74,29 @@ namespace std {
     }
 
     // ===== move / forward =====
-    // move<T>: cast to rvalue reference. In dcc's C lowering,
-    // this is equivalent to identity (no real move semantics in C).
+    // [utility]/[forward]: `std::move` 返回 `remove_reference_t<T>&&` —— 把任意实参
+    // 变成 xvalue, 好让 `T&&` 形参 / 移动构造能接住。dcc 的 C 降级里没有真正的
+    // move 语义 (值不变), 但**值类别必须是对的**: 旧替身写 `T& move(T& x)` 会让
+    // `f(std::move(x))` 的实参被算成左值 ⇒ `cannot bind rvalue reference of type
+    // 'T&&' to lvalue of type 'T'`。返回类型按标准写成右值引用, 体仍是恒等返回
+    // (C 后端按位搬运, 不生成真正的移动)。
     template <typename T>
-    T& move(T& x) { return x; }
+    T&& move(T& x) { return (T&&)x; }
 
     template <typename T>
     const T& move(const T& x) { return x; }
 
-    // forward<T>: perfect forwarding. In dcc's C lowering,
-    // equivalent to identity.
-    template <typename T>
-    T& forward(T& x) { return x; }
+    // forward<T>: perfect forwarding. In dcc's C lowering the body is
+    // still identity (references lower to pointers), but the RETURN TYPE
+    // must carry T's value category: std::forward<T> yields T&& (an xvalue)
+    // when T is a non-reference type, and T& (an lvalue) when T is T&.
+    // Returning plain T& here made `std::forward<label_text>(x)` an lvalue,
+    // which rvalue_ref_binding_error then rejected at `sink(label_text&&)`.
+        template <typename T>
+        T&& forward(T& x) { return (T&&)x; }
 
-    template <typename T>
-    const T& forward(const T& x) { return x; }
+        template <typename T>
+        const T& forward(const T& x) { return x; }
 
     // ===== swap =====
     template <typename T>
@@ -110,3 +134,5 @@ namespace std {
     }
 
 }  // namespace std
+
+#endif  // DCC_STDLIB_UTILITY_H

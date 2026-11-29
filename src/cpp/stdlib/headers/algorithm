@@ -1,33 +1,593 @@
+#pragma once
 // <algorithm> - dcc++ C++ 标准库
-// 排序 / 查找 / 计数 / min / max
+// 排序 / 查找 / 计数 / min / max / 迭代器算法
+//
+// D1075: 本头过去只有**固定实参类型**的 `min`/`max`/`sort`/`find`/`count`
+// (`inline long long max(int,int)` 这种手写形态)。GCC 自己的源码按**标准**
+// 用法调用它们 (`std::max (result.w, child_req_size.w)` —— 实参类型是
+// `size<class canvas>` 那种模板实例), 手写形态一个都匹配不上 ⇒ dcc 报
+// `'max' not found in qualified name`。
+//
+// 真实 libstdc++ 的 `<algorithm>` 给的是**模板**; 本头现在也照标准给模板。
+// 两实参的 `min`/`max` 另有一份在 `bits/stl_algobase.h` (libstdc++ 也是那样
+// 放的, 见该头注释) —— 本头包含它, 于是「`<algorithm>` 被包含」与「只是被
+// `<string>`/`<vector>` 顺带带进来」两种情形下可见性一致。
+//
+// D183-1 (自包含): 本头用 `::size_t`/`std::size_t`, 必须自己拉进 <cstddef>
+// (引号形式让替身头之间的包含落在替身层自己这份文件上, 见 <cstring> 的同条注释).
 
-extern "C" {
-    void dccpp_sort(void* base, size_t n, size_t esz, void* cmp);
-    void* dccpp_find(void* base, size_t n, size_t esz, const void* key, void* cmp);
-    size_t dccpp_count(void* base, size_t n, size_t esz, const void* key, void* cmp);
-    long long dccpp_min_ll(long long a, long long b);
-    long long dccpp_max_ll(long long a, long long b);
-    double    dccpp_min_f (double a, double b);
-    double    dccpp_max_f (double a, double b);
-}
+#include "cstddef"
+#include "bits/stl_algobase.h"
+// 排序的移动语义需要 `std::move` (定义在 <utility>); 替身层不自带传递包含,
+// 这里显式拉进来, 不让「能不能用 move」取决于包含顺序。
+#include "utility"
+// D1109: 真实 libstdc++ 的 <algorithm> 经 <bits/stl_algobase.h> 传递提供
+// std::distance / std::advance (定义在 <bits/stl_iterator_base_funcs.h>,
+// 本替身层收在 <iterator>)。GCC 源码 (text-art/style.cc) 在只 include
+// <vector>/<algorithm> 后直接用 std::distance, 缺这一行时 distance 模板
+// 根本没登记 ⇒ 调用点留到 sema 的限定查找报 'distance' not found。
+#include "iterator"
 
 namespace std {
-    inline void sort(void* base, size_t n, size_t esz, void* cmp) {
-        dccpp_sort(base, n, esz, cmp);
+
+    namespace __dcc_algo_detail {
+        // 替身层的迭代器是**元素指针** (`<vector>`: `typedef T* iterator`),
+        // 没有 `value_type` 成员。用偏特化把元素类型从指针里剥出来。
+        template <typename T> struct elem { typedef T type; };
+        template <typename T> struct elem<T*> { typedef T type; };
+
+        // 默认比较器 (`<`), 与 libstdc++ 的 `std::less<T>` 同形: `operator()`
+        // 是**非模板**成员, 形参是元素类型。D1082 曾把 `operator()` 写成成员模板
+        // (`template<class A,class B> operator()`), 但 dcc 的函数对象调用路径只
+        // 在类作用域里找普通 `operator()` —— 成员模板在 sema 不建符号, 于是
+        // `sort(first,last)` 的默认比较器报 `no matching function for call to
+        // object of type ...` (实测 text-art/ruler.cc 首错)。改成非模板后,
+        // 元素类型由上面的 `elem<It>` 剥出, 调用形状与真实 `std::less` 一致。
+        template <typename It>
+        struct less_op {
+            typedef typename elem<It>::type value_type;
+            bool operator()(const value_type& a, const value_type& b) const {
+                return a < b;
+            }
+        };
+
+        template <typename It, typename Compare>
+        inline void insertion_sort(It first, It last, Compare comp) {
+            for (It i = first + 1; i != last; ++i) {
+                // [alg.sort]: 元素在排序过程中可以被**移动** (MoveConstructible /
+                // MoveAssignable), 这里必须照此实现 —— 替身头里的 `T key = *i;`
+                // 是拷贝, 对「拷贝构造 = delete、只可移动」的元素 (GCC
+                // `text-art/types.h:434` 的 `styled_string`) 会发出一次
+                // `styled_string_ctor_complete_RKC…` 调用而那个实体永不定义
+                // (label 的拷贝构造经成员拷贝把它带出来, ruler/table 的链接期
+                // 缺符号即此)。移动不改变排序语义: key 仍持有被移动元素的值,
+                // 后面只与 `comp` 比较、再移动回去。
+                typename elem<It>::type key = std::move(*i);
+                It j = i;
+                while (j != first && comp(key, *(j - 1))) {
+                    *j = std::move(*(j - 1));
+                    --j;
+                }
+                *j = std::move(key);
+            }
+        }
     }
 
-    inline void* find(void* base, size_t n, size_t esz, const void* key, void* cmp) {
-        return dccpp_find(base, n, esz, key, cmp);
+    // ===== 排序 =====
+    //
+    // 标准形态: `sort(It first, It last)` / `sort(It first, It last, Compare comp)`。
+    // 替身层的迭代器普遍就是元素指针 (`<vector>`: `typedef T* iterator`),
+    // 所以按**指针区间 + 插入排序**实现即可 —— 语义与标准一致 (O(n²) 但正确)。
+    template <typename It, typename Compare>
+    inline void sort(It first, It last, Compare comp) {
+        __dcc_algo_detail::insertion_sort(first, last, comp);
     }
 
-    inline size_t count(void* base, size_t n, size_t esz, const void* key, void* cmp) {
-        return dccpp_count(base, n, esz, key, cmp);
+    template <typename It>
+    inline void sort(It first, It last) {
+        __dcc_algo_detail::insertion_sort(first, last, __dcc_algo_detail::less_op<It>());
     }
 
-    inline long long min(long long a, long long b) { return dccpp_min_ll(a, b); }
-    inline long long max(long long a, long long b) { return dccpp_max_ll(a, b); }
-    inline long long min(int a, int b) { return dccpp_min_ll(a, b); }
-    inline long long max(int a, int b) { return dccpp_max_ll(a, b); }
-    inline double    min(double a, double b) { return dccpp_min_f(a, b); }
-    inline double    max(double a, double b) { return dccpp_max_f(a, b); }
-}
+    template <typename It, typename Compare>
+    inline void stable_sort(It first, It last, Compare comp) {
+        __dcc_algo_detail::insertion_sort(first, last, comp);
+    }
+
+    template <typename It>
+    inline void stable_sort(It first, It last) {
+        __dcc_algo_detail::insertion_sort(first, last, __dcc_algo_detail::less_op<It>());
+    }
+
+    // ===== 查找 =====
+    template <typename It, typename T>
+    inline It find(It first, It last, const T& value) {
+        while (first != last) {
+            if (*first == value) {
+                return first;
+            }
+            ++first;
+        }
+        return last;
+    }
+
+    template <typename It, typename Pred>
+    inline It find_if(It first, It last, Pred pred) {
+        while (first != last) {
+            if (pred(*first)) {
+                return first;
+            }
+            ++first;
+        }
+        return last;
+    }
+
+    template <typename It, typename Pred>
+    inline It find_if_not(It first, It last, Pred pred) {
+        while (first != last) {
+            if (!pred(*first)) {
+                return first;
+            }
+            ++first;
+        }
+        return last;
+    }
+
+    template <typename It, typename T>
+    inline bool binary_search(It first, It last, const T& value) {
+        while (first != last) {
+            It mid = first + (last - first) / 2;
+            if (*mid == value) {
+                return true;
+            }
+            if (*mid < value) {
+                first = mid + 1;
+            } else {
+                last = mid;
+            }
+        }
+        return false;
+    }
+
+    template <typename It, typename T>
+    inline It lower_bound(It first, It last, const T& value) {
+        while (first != last) {
+            It mid = first + (last - first) / 2;
+            if (*mid < value) {
+                first = mid + 1;
+            } else {
+                last = mid;
+            }
+        }
+        return first;
+    }
+
+    template <typename It, typename T>
+    inline It upper_bound(It first, It last, const T& value) {
+        while (first != last) {
+            It mid = first + (last - first) / 2;
+            if (value < *mid) {
+                last = mid;
+            } else {
+                first = mid + 1;
+            }
+        }
+        return first;
+    }
+
+    template <typename It, typename It2>
+    inline bool includes(It first1, It last1, It2 first2, It2 last2) {
+        while (first2 != last2) {
+            if (first1 == last1 || !(*first1 == *first2)) {
+                return false;
+            }
+            ++first1;
+            ++first2;
+        }
+        return true;
+    }
+
+    // ===== 计数 =====
+    template <typename It, typename T>
+    inline size_t count(It first, It last, const T& value) {
+        size_t n = 0;
+        while (first != last) {
+            if (*first == value) {
+                ++n;
+            }
+            ++first;
+        }
+        return n;
+    }
+
+    template <typename It, typename Pred>
+    inline size_t count_if(It first, It last, Pred pred) {
+        size_t n = 0;
+        while (first != last) {
+            if (pred(*first)) {
+                ++n;
+            }
+            ++first;
+        }
+        return n;
+    }
+
+    // ===== min / max (三参: 带比较器) =====
+    template <typename T, typename Compare>
+    inline const T& min(const T& a, const T& b, Compare comp) {
+        return comp(b, a) ? b : a;
+    }
+
+    template <typename T, typename Compare>
+    inline const T& max(const T& a, const T& b, Compare comp) {
+        return comp(a, b) ? b : a;
+    }
+
+    template <typename It>
+    inline It min_element(It first, It last) {
+        if (first == last) {
+            return last;
+        }
+        It best = first;
+        ++first;
+        while (first != last) {
+            if (*first < *best) {
+                best = first;
+            }
+            ++first;
+        }
+        return best;
+    }
+
+    template <typename It, typename Compare>
+    inline It min_element(It first, It last, Compare comp) {
+        if (first == last) {
+            return last;
+        }
+        It best = first;
+        ++first;
+        while (first != last) {
+            if (comp(*first, *best)) {
+                best = first;
+            }
+            ++first;
+        }
+        return best;
+    }
+
+    template <typename It>
+    inline It max_element(It first, It last) {
+        if (first == last) {
+            return last;
+        }
+        It best = first;
+        ++first;
+        while (first != last) {
+            if (*best < *first) {
+                best = first;
+            }
+            ++first;
+        }
+        return best;
+    }
+
+    template <typename It, typename Compare>
+    inline It max_element(It first, It last, Compare comp) {
+        if (first == last) {
+            return last;
+        }
+        It best = first;
+        ++first;
+        while (first != last) {
+            if (comp(*best, *first)) {
+                best = first;
+            }
+            ++first;
+        }
+        return best;
+    }
+
+    template <typename T>
+    inline T clamp(const T& v, const T& lo, const T& hi) {
+        return v < lo ? lo : (hi < v ? hi : v);
+    }
+
+    // ===== 谓词 =====
+    template <typename It, typename Pred>
+    inline bool all_of(It first, It last, Pred pred) {
+        while (first != last) {
+            if (!pred(*first)) {
+                return false;
+            }
+            ++first;
+        }
+        return true;
+    }
+
+    template <typename It, typename Pred>
+    inline bool any_of(It first, It last, Pred pred) {
+        while (first != last) {
+            if (pred(*first)) {
+                return true;
+            }
+            ++first;
+        }
+        return false;
+    }
+
+    template <typename It, typename Pred>
+    inline bool none_of(It first, It last, Pred pred) {
+        while (first != last) {
+            if (pred(*first)) {
+                return false;
+            }
+            ++first;
+        }
+        return true;
+    }
+
+    // ===== 变换 / 遍历 =====
+    template <typename It, typename Out, typename Op>
+    inline Out transform(It first, It last, Out d_first, Op op) {
+        while (first != last) {
+            *d_first = op(*first);
+            ++d_first;
+            ++first;
+        }
+        return d_first;
+    }
+
+    template <typename It, typename Op>
+    inline void for_each(It first, It last, Op op) {
+        while (first != last) {
+            op(*first);
+            ++first;
+        }
+    }
+
+    // ===== 复制 / 填充 =====
+    template <typename It, typename Out, typename Pred>
+    inline Out copy_if(It first, It last, Out d_first, Pred pred) {
+        while (first != last) {
+            if (pred(*first)) {
+                *d_first = *first;
+                ++d_first;
+            }
+            ++first;
+        }
+        return d_first;
+    }
+
+    template <typename It, typename Out>
+    inline Out copy_n(It first, size_t n, Out d_first) {
+        while (n > 0) {
+            *d_first = *first;
+            ++d_first;
+            ++first;
+            --n;
+        }
+        return d_first;
+    }
+
+    template <typename It, typename Out>
+    inline Out copy_backward(It first, It last, Out d_last) {
+        while (first != last) {
+            --d_last;
+            --last;
+            *d_last = *last;
+        }
+        return d_last;
+    }
+
+    template <typename It, typename T>
+    inline void fill(It first, It last, const T& value) {
+        while (first != last) {
+            *first = value;
+            ++first;
+        }
+    }
+
+    template <typename It, typename T>
+    inline It fill_n(It first, size_t n, const T& value) {
+        while (n > 0) {
+            *first = value;
+            ++first;
+            --n;
+        }
+        return first;
+    }
+
+    // ===== 反转 / 旋转 =====
+    template <typename It>
+    inline void reverse(It first, It last) {
+        if (first == last) {
+            return;
+        }
+        --last;
+        while (first != last) {
+            auto tmp = *first;
+            *first = *last;
+            *last = tmp;
+            ++first;
+            --last;
+        }
+    }
+
+    template <typename It, typename Out>
+    inline Out reverse_copy(It first, It last, Out d_first) {
+        while (first != last) {
+            --last;
+            *d_first = *last;
+            ++d_first;
+        }
+        return d_first;
+    }
+
+    template <typename It>
+    inline It rotate(It first, It middle, It last) {
+        if (first == middle || middle == last) {
+            return middle;
+        }
+        It write = first;
+        It next = middle;
+        while (next != last) {
+            auto tmp = *write;
+            *write = *next;
+            *next = tmp;
+            ++write;
+            ++next;
+            if (write == middle) {
+                write = first;
+            }
+        }
+        return write;
+    }
+
+    // ===== 删除 / 去重 =====
+    template <typename It, typename T>
+    inline It remove(It first, It last, const T& value) {
+        It out = first;
+        while (first != last) {
+            if (!(*first == value)) {
+                *out = *first;
+                ++out;
+            }
+            ++first;
+        }
+        return out;
+    }
+
+    template <typename It, typename Pred>
+    inline It remove_if(It first, It last, Pred pred) {
+        It out = first;
+        while (first != last) {
+            if (!pred(*first)) {
+                *out = *first;
+                ++out;
+            }
+            ++first;
+        }
+        return out;
+    }
+
+    template <typename It>
+    inline It unique(It first, It last) {
+        if (first == last) {
+            return last;
+        }
+        It out = first;
+        ++first;
+        while (first != last) {
+            if (!(*out == *first)) {
+                ++out;
+                *out = *first;
+            }
+            ++first;
+        }
+        ++out;
+        return out;
+    }
+
+    // ===== 归约 =====
+    //
+    // D1081: `accumulate` **不在** <algorithm> 里 —— 真实 libstdc++ 把它放在
+    // <numeric> ([numeric.ops.accumulate])。两处都定义 ⇒ 同一 TU 里同时 include
+    // 这两个头就是**重定义** (g++ 报 `redefinition of 'template<class InputIt,
+    // class T> T std::accumulate(InputIt, InputIt, T)'`; 替身头的 ODR 检查
+    // scripts/shim_header_odr_check.sh 抓到这一条)。归约一族里只有 `accumulate`
+    // 归 <numeric>, `merge` / `adjacent_find` 仍归 <algorithm>。
+    // 需要 `accumulate` 的程序请 include <numeric>。
+
+    // ===== 归并 =====
+    template <typename It1, typename It2, typename Out>
+    inline Out merge(It1 first1, It1 last1, It2 first2, It2 last2, Out d_first) {
+        while (first1 != last1 && first2 != last2) {
+            if (*first2 < *first1) {
+                *d_first = *first2;
+                ++first2;
+            } else {
+                *d_first = *first1;
+                ++first1;
+            }
+            ++d_first;
+        }
+        while (first1 != last1) {
+            *d_first = *first1;
+            ++first1;
+            ++d_first;
+        }
+        while (first2 != last2) {
+            *d_first = *first2;
+            ++first2;
+            ++d_first;
+        }
+        return d_first;
+    }
+
+    // [alg.set.union]: 有序区间的并集。等价元素先拷第一区间的, 第一区间耗尽后
+    // 拷第二区间 (与 libstdc++ 的 _GLIBCXX20_CONSTEXPR 版本同一次序)。
+    // 真源: GCC `gcc/genrecog.cc:3670` 的
+    // `std::set_union (trans1->labels.begin (), …, next->begin ())` —— 输出迭代器
+    // 是预先 `safe_grow` 过的 `int_set` 裸指针, 不依赖插入器。
+    template <typename It1, typename It2, typename Out>
+    inline Out set_union(It1 first1, It1 last1, It2 first2, It2 last2, Out d_first) {
+        while (first1 != last1 && first2 != last2) {
+            if (*first1 < *first2) {
+                *d_first = *first1;
+                ++first1;
+            } else if (*first2 < *first1) {
+                *d_first = *first2;
+                ++first2;
+            } else {
+                *d_first = *first1;
+                ++first1;
+                ++first2;
+            }
+            ++d_first;
+        }
+        while (first1 != last1) {
+            *d_first = *first1;
+            ++first1;
+            ++d_first;
+        }
+        while (first2 != last2) {
+            *d_first = *first2;
+            ++first2;
+            ++d_first;
+        }
+        return d_first;
+    }
+
+    // ===== 相邻查找 =====
+    template <typename It, typename T>
+    inline It adjacent_find(It first, It last, const T& value) {
+        if (first == last) {
+            return last;
+        }
+        ++first;
+        while (first != last) {
+            if (*first == value) {
+                return first;
+            }
+            ++first;
+        }
+        return last;
+    }
+
+    template <typename It>
+    inline It adjacent_find(It first, It last) {
+        if (first == last) {
+            return last;
+        }
+        It prev = first;
+        ++first;
+        while (first != last) {
+            if (*prev == *first) {
+                return first;
+            }
+            ++prev;
+            ++first;
+        }
+        return last;
+    }
+
+}  // namespace std

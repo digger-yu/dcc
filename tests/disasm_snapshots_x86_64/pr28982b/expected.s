@@ -8,7 +8,7 @@ push %rdi
 mov $0x40000,%ecx
 lea 0x10(%r13),%rsi
 lea -0x40020(%r13),%rdi
-rep movsb %ds:(%rsi),%es:(%rdi)
+rep movsb (%rsi),(%rdi)
 pop %rdi
 pop %rsi
 pop %rcx
@@ -56,7 +56,7 @@ push %rdi
 mov $0x0,%eax
 mov $0x8000,%ecx
 lea -0x400e8(%r13),%rdi
-rep stos %rax,%es:(%rdi)
+rep stos %rax,(%rdi)
 pop %rdi
 pop %rcx
 pop %rax
@@ -722,7 +722,7 @@ sub $0xc0000,%rsp
 lea -0x400e8(%r13),%rsi
 lea 0x0(%rsp),%rdi
 mov $0x40000,%ecx
-rep movsb %ds:(%rsi),%es:(%rdi)
+rep movsb (%rsi),(%rdi)
 call <foo>
 add $0xc0000,%rsp
 mov -0x40100(%r13),%r8
@@ -837,9 +837,10 @@ movapd %xmm0,%xmm1
 movss (%rsp),%xmm0
 add $0x8,%rsp
 ucomiss %xmm1,%xmm0
-setne %al
-setp %cl
-or %cl,%al
+sete %al
+setnp %ah
+and %ah,%al
+xor $0x1,%al
 movzbq %al,%rax
 test %eax,%eax
 je <main>

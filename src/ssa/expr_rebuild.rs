@@ -94,8 +94,17 @@ fn restore_int_operand_ty(e: &mut Expr, ty: &Type) {
 }
 
 /// SSA 重建时修正基址表达式的类型。
-/// 当 SSA 变量的类型与原始结构体类型不一致时 (如变量被简化为 int),
-/// 用原始类型覆盖, 确保后续 IR lowering 能正确解析成员访问。
+///
+/// 契约 (`obj_ty` 的**唯一**定义, 见 `src/ssa/ir.rs` 的 `Member*{obj_ty}`): `obj_ty`
+/// 必须是**基址操作数自身的类型** —— 点访问是类/数组类型, 箭头访问是 `Ptr(类)`。
+/// 因此这里对 `is_arrow` 同样写回、**不得**加 `if *is_arrow` 守卫: SSA 变量会被简化
+/// 掉指针类型 (`arr[i]->f` 的基址在 -O2 落成 `Int`/`Ptr(Int)`), 少了这次写回语义层的
+/// 箭头臂就认不出「基址是指针」, 读写整体搬进帧临时 (实测
+/// `arrow_on_array_member_keeps_field_type_matches_gcc` 读出栈地址字节)。
+/// 写回对诚实的 `obj_ty` 是幂等的类型修复; 生产端 (`src/ssa/build.rs`、
+/// `src/ssa/lower.rs`、`src/cpp/lower_ir.rs::arrow_member_obj_ty`) 交回类类型时,
+/// 同一处写回会把指针钉成类, `src/semantics.rs` 的箭头臂于是取存放指针的那个槽的
+/// **地址**而不是指针值 —— `p->v[i]` 全部落在指针变量自己的帧位上 (实测 m136)。
 fn set_expr_ty_if_compatible(expr: &mut Expr, desired_ty: &Type) {
     // 只对 Ident / Deref 等叶子节点修正类型; 复杂表达式保留其计算类型
     match expr {
@@ -405,6 +414,11 @@ pub(super) fn inst_to_expr_resolved(
     let dest_ty: Option<&Type> = inst_dest.map(|d| &d.ty);
     let fake_env: HashMap<String, SsaVar> = HashMap::new();
     match kind {
+        InstKind::VaArg { ap, ty } => Expr::VaArg {
+            ap: Box::new(resolve_operand(ap, &fake_env, subst, func)),
+            ty: ty.clone(),
+            span: sp.clone(),
+        },
         InstKind::Bin { op, l, r } => {
             let mut l_expr = resolve_operand(l, &fake_env, subst, func);
             let mut r_expr = resolve_operand(r, &fake_env, subst, func);
@@ -946,6 +960,13 @@ fn operand_to_expr(o: &Operand, env: &HashMap<String, SsaVar>, func: &Function) 
                 ssa_ident_expr(&func.local_splits.ast_name(v), v)
             }
         },
+        // 🔴 `D963`：代入时带进来的类型原样交回 ⇒ `infer_binop_type` 从操作数类型推出的
+        // 常见算术转换才与 C 一致（无符号侧不许被量级猜成带符号）。
+        Operand::IntTy(v, ty) => Expr::Int {
+            v: *v,
+            span: Span::point("ssa", 0, 0),
+            ty: ty.clone(),
+        },
         Operand::Int(v) => Expr::Int {
             v: *v,
             span: Span::point("ssa", 0, 0),
@@ -963,12 +984,15 @@ fn operand_to_expr(o: &Operand, env: &HashMap<String, SsaVar>, func: &Function) 
             span: Span::point("ssa", 0, 0),
             ty: ty.clone(),
         },
-        Operand::Str(d) => Expr::String {
+        Operand::Str(d, elem) => Expr::String {
             data: d.clone(),
             span: Span::point("ssa", 0, 0),
+            // D65/D66: 元素类型跟着字面量的执行编码走, 长度是**元素数**而不是字节数
+            // —— `u"ab"` 是 3 个 `char16_t` (6 字节), 按 `Array(Char, 6)` 建形会让
+            // `u"ab"[1]` 取到第 2 个字节 (0) 而 g++ 给第 2 个码元 (98)。
             ty: Type::Array(
-                Box::new(QualType::new(Type::Char)),
-                crate::ast::ArraySize::Const(d.len()),
+                Box::new(QualType::new(elem.clone())),
+                crate::ast::ArraySize::Const(d.len() / elem.size().max(1)),
             ),
         },
         Operand::SymAddr(n, ty) => Expr::Ident {
@@ -1009,6 +1033,11 @@ fn operand_to_expr(o: &Operand, env: &HashMap<String, SsaVar>, func: &Function) 
 fn inst_to_expr(kind: &InstKind, env: &HashMap<String, SsaVar>, func: &Function) -> Expr {
     let sp = Span::point("ssa", 0, 0);
     match kind {
+        InstKind::VaArg { ap, ty } => Expr::VaArg {
+            ap: Box::new(operand_to_expr(ap, env, func)),
+            ty: ty.clone(),
+            span: sp.clone(),
+        },
         InstKind::Bin { op, l, r } => {
             let l_expr = operand_to_expr(l, env, func);
             let r_expr = operand_to_expr(r, env, func);
@@ -1036,6 +1065,7 @@ fn inst_to_expr(kind: &InstKind, env: &HashMap<String, SsaVar>, func: &Function)
                     Operand::SymAddr(_, t) => t.clone(),
                     Operand::FnAddr(_, t) => t.clone(),
                     Operand::Int(_) => Type::Int,
+                    Operand::IntTy(_, t) => t.clone(),
                     _ => Type::Int,
                 },
             ),

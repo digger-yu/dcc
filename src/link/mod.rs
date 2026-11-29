@@ -393,7 +393,15 @@ pub fn link_from_bundle(
             },
         }
     }
-    cfg_owned.allowed_undef.extend(dso_symbols);
+    // DSO 名字的放行前提与 `resolve::resolve_with_config` 里的 `loader_can_supply`
+    // 同一条：没有 PT_INTERP（也不是 `-r`）时，把 `-lxxx` 的动态符号塞进允许未定义
+    // 列表只是把「未定义」洗成「白名单」，产物里那些调用点永远没人接 —— 链「成功」
+    // 等于交付一个进不了 main 的二进制。
+    if cfg_owned.dynamic_linker.is_some()
+        || matches!(cfg_owned.output_kind, OutputKind::Relocatable)
+    {
+        cfg_owned.allowed_undef.extend(dso_symbols);
+    }
     let cfg = &cfg_owned;
     // 0.9 COMDAT 组去重 (在符号解析之前, 丢弃重复 COMDAT 组的节)
     let comdat_discarded = resolve::resolve_comdat_groups(bundle);

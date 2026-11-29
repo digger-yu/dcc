@@ -577,7 +577,9 @@ pub fn instrument_program_with_sites(prog: &mut Program, cfg: &PgoConfig, sites:
                         span: f.span.clone(),
                     },
                     span: f.span.clone(),
-                    ty: Type::Void,
+                    // 🔴 `D851`：合成的 callee 要记成函数类型（`void __dcc_pgo_count_fn(uint32_t)`），
+                    // 记成 `Type::Void` 会被 `called object …` 那句问死。理由与 `profile::gcov::counter_call` 同。
+                    ty: Type::Func(Box::new(Type::Void.into()), vec![Type::UInt.into()]),
                 }),
                 args: vec![Expr::Int {
                     v: idx as i128,
@@ -596,7 +598,8 @@ pub fn instrument_program_with_sites(prog: &mut Program, cfg: &PgoConfig, sites:
                                 span: f.span.clone(),
                             },
                             span: f.span.clone(),
-                            ty: Type::Void,
+                            // 🔴 `D851`：同 `__dcc_pgo_count_fn` 那一处 —— 合成的 callee 记函数类型。
+                            ty: Type::Func(Box::new(Type::Void.into()), vec![Type::UInt.into()]),
                         }),
                         args: vec![Expr::Int {
                             v: idx as i128,

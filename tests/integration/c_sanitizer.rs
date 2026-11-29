@@ -442,6 +442,7 @@ fn ubsan_shift_kernel_abi_runtime() {
         fs::write(&src, include_str!("../fixtures/c/ubsan_shift_kernel_abi.c"))
             .expect("write gcc control source");
         let cc = Command::new("gcc")
+            .args(harness::sanitizer_gcc_extra_args())
             .args(["-O2", "-fsanitize=shift", "-o"])
             .arg(&exe)
             .arg(&src)
@@ -2109,6 +2110,7 @@ int main(void) {\n\
         String::from_utf8_lossy(&compile.stderr)
     );
     let link = Command::new("gcc")
+        .args(harness::sanitizer_gcc_extra_args())
         .args(["-fsanitize=address", "-no-pie", "-o"])
         .arg(&exe)
         .arg(dir.join(format!("dcc-asan-args-{}.o", std::process::id())))
@@ -2183,6 +2185,7 @@ int main(void){
         String::from_utf8_lossy(&compile.stderr)
     );
     let link = Command::new("gcc")
+        .args(harness::sanitizer_gcc_extra_args())
         .args(["-fsanitize=address", "-no-pie", "-o"])
         .arg(&exe)
         .arg(&op)
@@ -2275,6 +2278,7 @@ int main(void){
         String::from_utf8_lossy(&compile.stderr)
     );
     let link = Command::new("gcc")
+        .args(harness::sanitizer_gcc_extra_args())
         .args(["-fsanitize=address", "-no-pie", "-o"])
         .arg(&exe)
         .arg(&op)
@@ -2335,6 +2339,7 @@ int main(void){
         String::from_utf8_lossy(&compile.stderr)
     );
     let link = Command::new("gcc")
+        .args(harness::sanitizer_gcc_extra_args())
         .args(["-fsanitize=address", "-no-pie", "-o"])
         .arg(&exe)
         .arg(&op)

@@ -606,7 +606,11 @@ fn counter_call(idx: u32, span: &Span) -> Expr {
                 span: span.clone(),
             },
             span: span.clone(),
-            ty: Type::Void,
+            // 🔴 `D851`：这一枚 callee 必须记成**函数类型**（签名就是下面 `RUNTIME_SOURCE` 里那句
+            // `void __dcc_gcov_counter_inc(uint32_t idx)`）。记成 `Type::Void` 时它是「非可调用对象」，
+            // 被 `ir::validate_expr` 那句 `called object …` 当场问死：实测插桩编译 `profile_gcov.c`
+            // 修前交 `E1155` 且不落产物，修后与宿主 gcc 编同一份源同档（`rc=0` 落产物）。
+            ty: Type::Func(Box::new(Type::Void.into()), vec![Type::UInt.into()]),
         }),
         args: vec![Expr::Int {
             v: idx as i128,
