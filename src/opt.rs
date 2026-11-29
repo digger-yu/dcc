@@ -4921,39 +4921,26 @@ fn aggregate_value_tree(
                 return None;
             }
             let inits = aggregate_init_list(init)?;
-            if inits.len() > *len {
-                return None;
-            }
             let mut values = Vec::with_capacity(*len);
-            for index in 0..*len {
-                let child_init = inits.get(index).and_then(|item| match item {
-                    InitItem::Expr(e) => Some(e),
-                    _ => None,
-                });
-                values.push(aggregate_value_tree(&elem.base, child_init, budget)?);
+            for _ in 0..*len {
+                values.push(aggregate_value_tree(&elem.base, None, budget)?);
             }
-            Some(AggregateValueTree::Array(values))
+            let mut tree = AggregateValueTree::Array(values);
+            apply_array_inits(&mut tree, ty, inits)?;
+            Some(tree)
         },
         Type::Struct(_, fields, ..) => {
             let inits = aggregate_init_list(init)?;
-            if inits.len() > fields.len() {
-                return None;
-            }
             let mut values = Vec::with_capacity(fields.len());
-            for (index, field) in fields.iter().enumerate() {
+            for field in fields.iter() {
                 if field.bit_width.is_some() || field.quals.has_non_const() {
                     return None;
                 }
-                let child_init = inits.get(index).and_then(|item| match item {
-                    InitItem::Expr(e) => Some(e),
-                    _ => None,
-                });
-                values.push((
-                    field.name.clone(),
-                    aggregate_value_tree(&field.ty, child_init, budget)?,
-                ));
+                values.push((field.name.clone(), aggregate_value_tree(&field.ty, None, budget)?));
             }
-            Some(AggregateValueTree::Struct(values))
+            let mut tree = AggregateValueTree::Struct(values);
+            apply_struct_inits(&mut tree, ty, inits)?;
+            Some(tree)
         },
         _ => None,
     }
@@ -4966,10 +4953,155 @@ fn aggregate_init_list(init: Option<&Expr>) -> Option<&[InitItem]> {
     let Expr::InitList { inits, .. } = init else {
         return None;
     };
-    if inits.iter().any(|item| !matches!(item, InitItem::Expr(_))) {
-        return None;
-    }
     Some(inits)
+}
+
+fn apply_array_inits(tree: &mut AggregateValueTree, ty: &Type, inits: &[InitItem]) -> Option<()> {
+    let Type::Array(elem, _) = ty else {
+        return None;
+    };
+    let mut cursor = 0usize;
+    for item in inits {
+        match item {
+            InitItem::Expr(value) => {
+                let AggregateValueTree::Array(values) = tree else {
+                    return None;
+                };
+                apply_aggregate_init_value(values.get_mut(cursor)?, &elem.base, value)?;
+                cursor += 1;
+            },
+            InitItem::Designated {
+                designator, value, ..
+            } => {
+                apply_designated_chain(tree, ty, std::slice::from_ref(designator), value)?;
+                cursor = aggregate_designator_next_slot(ty, designator)?;
+            },
+        }
+    }
+    Some(())
+}
+
+fn apply_struct_inits(tree: &mut AggregateValueTree, ty: &Type, inits: &[InitItem]) -> Option<()> {
+    let Type::Struct(_, fields, ..) = ty else {
+        return None;
+    };
+    let mut cursor = 0usize;
+    for item in inits {
+        match item {
+            InitItem::Expr(value) => {
+                let field = fields.get(cursor)?;
+                let AggregateValueTree::Struct(values) = tree else {
+                    return None;
+                };
+                apply_aggregate_init_value(&mut values[cursor].1, &field.ty, value)?;
+                cursor += 1;
+            },
+            InitItem::Designated {
+                designator, value, ..
+            } => {
+                apply_designated_chain(tree, ty, std::slice::from_ref(designator), value)?;
+                cursor = aggregate_designator_next_slot(ty, designator)?;
+            },
+        }
+    }
+    Some(())
+}
+
+fn apply_aggregate_init_value(
+    tree: &mut AggregateValueTree,
+    ty: &Type,
+    value: &Expr,
+) -> Option<()> {
+    let mut budget = usize::MAX;
+    *tree = aggregate_value_tree(ty, Some(value), &mut budget)?;
+    Some(())
+}
+
+fn aggregate_index(expr: &Expr) -> Option<usize> {
+    match const_eval::eval_full(expr, false) {
+        Ok(const_eval::ConstValue::Int(value)) => usize::try_from(value).ok(),
+        _ => None,
+    }
+}
+
+fn apply_designated_chain(
+    tree: &mut AggregateValueTree,
+    ty: &Type,
+    parts: &[crate::ast::Designator],
+    value: &Expr,
+) -> Option<()> {
+    let Some((first, rest)) = parts.split_first() else {
+        return apply_aggregate_init_value(tree, ty, value);
+    };
+    match first {
+        crate::ast::Designator::Field(name) => {
+            let Type::Struct(_, fields, ..) = ty else {
+                return None;
+            };
+            let index = fields.iter().position(|field| field.name == name.name)?;
+            let AggregateValueTree::Struct(values) = tree else {
+                return None;
+            };
+            apply_designated_chain(&mut values.get_mut(index)?.1, &fields[index].ty, rest, value)
+        },
+        crate::ast::Designator::Index(index) => {
+            let Type::Array(elem, _) = ty else {
+                return None;
+            };
+            let index = aggregate_index(index)?;
+            let AggregateValueTree::Array(values) = tree else {
+                return None;
+            };
+            apply_designated_chain(values.get_mut(index)?, &elem.base, rest, value)
+        },
+        crate::ast::Designator::Range(first, last) => {
+            let Type::Array(elem, _) = ty else {
+                return None;
+            };
+            let first = aggregate_index(first)?;
+            let last = aggregate_index(last)?;
+            if last < first {
+                return None;
+            }
+            let AggregateValueTree::Array(values) = tree else {
+                return None;
+            };
+            let elements = values.get_mut(first..=last)?;
+            for value_tree in elements {
+                apply_designated_chain(value_tree, &elem.base, rest, value)?;
+            }
+            Some(())
+        },
+        crate::ast::Designator::Chain(chain) => {
+            let mut parts = Vec::with_capacity(chain.len() + rest.len());
+            parts.extend_from_slice(chain);
+            parts.extend_from_slice(rest);
+            apply_designated_chain(tree, ty, &parts, value)
+        },
+    }
+}
+
+fn aggregate_designator_next_slot(ty: &Type, designator: &crate::ast::Designator) -> Option<usize> {
+    let first = match designator {
+        crate::ast::Designator::Chain(parts) => parts.first()?,
+        other => other,
+    };
+    match (ty, first) {
+        (Type::Array(_, ArraySize::Const(len)), crate::ast::Designator::Index(index)) => {
+            let index = aggregate_index(index)?;
+            (index < *len).then_some(index + 1)
+        },
+        (Type::Array(_, ArraySize::Const(len)), crate::ast::Designator::Range(first, last)) => {
+            let first = aggregate_index(first)?;
+            let last = aggregate_index(last)?;
+            (last >= first && last < *len).then_some(last + 1)
+        },
+        (Type::Struct(_, fields, ..), crate::ast::Designator::Field(name)) => fields
+            .iter()
+            .position(|field| field.name == name.name)
+            .map(|index| index + 1),
+        _ => None,
+    }
 }
 
 fn aggregate_value_path(expr: &Expr, path: &mut Vec<AggregatePathPart>) -> Option<String> {
@@ -23398,6 +23530,39 @@ mod tests {
                                  if (v < 0 || v > 2) link_error(); }"#,
             Some(false),
         );
+        assert_aggregate_value_condition(
+            r#"void link_error(void); static const int values[8] = {[2] = 5, [5] = 9};
+               void foo(int i) { const int v = values[i];
+                                 if (v != 0 && v != 5 && v != 9) link_error(); }"#,
+            Some(false),
+        );
+        assert_aggregate_value_condition(
+            r#"void link_error(void);
+               static const int values[8] = {[1 ... 3] = 5, [6] = 9};
+               void foo(int i) { const int v = values[i];
+                                 if (v != 0 && v != 5 && v != 9) link_error(); }"#,
+            Some(false),
+        );
+        assert_aggregate_value_condition(
+            r#"void link_error(void); static const int values[8] = {[2] = 5, 9};
+               void foo(int i) { const int v = values[i];
+                                 if (v != 0 && v != 5 && v != 9) link_error(); }"#,
+            Some(false),
+        );
+        assert_aggregate_value_condition(
+            r#"void link_error(void);
+               static const struct { int a; int b; } values[2] = {{.b = 2}, {.b = 4}};
+               void foo(int i) { const int v = values[i].b;
+                                 if (v <= 0 || v > 4) link_error(); }"#,
+            Some(false),
+        );
+        assert_aggregate_value_condition(
+            r#"void link_error(void);
+               static const struct { int a; int b; } values[1] = {{.a = 1, 3}};
+               void foo(void) { const int v = values[0].b;
+                                if (v != 3) link_error(); }"#,
+            Some(false),
+        );
 
         let cases = [
             r#"void link_error(void); static const int values[2] = {1, 5};
@@ -23439,8 +23604,6 @@ mod tests {
                static const struct { int a; int b; } values[2] = {{1000, 1}, {1001, 3}};
                void foo(int i) { const int v = values[i].b;
                                  if (v <= 2) link_error(); }"#,
-            r#"void link_error(void); static const int values[3] = {[2] = 5};
-               void foo(int i) { const int v = values[i]; if (v > 11) link_error(); }"#,
         ];
         for src in cases {
             assert_aggregate_value_condition(src, None);
