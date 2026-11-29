@@ -10,6 +10,10 @@
      否则运行时校验会失败。
    - ordered：同一表达式里的调用可能写穿已存对象，调用之后的读不得
      拿调用前的事实。
+   - call_fields：调用只拿到其它局部对象时，浮点字段事实跨过调用与
+     volatile 全局存储；已逃逸局部与未知指针实参是反向守门。
+   - symbol_alias_guard / cast_pointer_guard / array_call_guard：符号别名、
+     不同类型指针转换与数组退化实参不能套用直接对象名或成员后缀的分离证明。
    - constp：`__builtin_constant_p` 是语法查询，源码局部刚存过常量也不
      算 proven。 */
 extern void link_error(void);
@@ -100,6 +104,114 @@ void ordered(void) {
         fwd_bad = 1;
 }
 
+struct pair {
+    int x;
+    float y;
+};
+
+volatile float VX, VY;
+static struct pair *saved;
+float symbol_a;
+float symbol_b __attribute__((alias("symbol_a")));
+
+__attribute__((noinline)) static int bump_pair(struct pair *z, struct pair *y) {
+    z->x++;
+    y->x++;
+    return 1;
+}
+
+void call_fields(int i) {
+    struct pair x = { 0, 3.0f }, y = { 0, 4.0f }, z = { 0, 5.0f };
+    struct pair *p;
+
+    p = i ? &x : &z;
+    x.y = 3.0f;
+    p->x += bump_pair(&z, &y);
+    VX = z.y;
+    VY = p->y;
+    if (x.y != 3.0f)
+        link_error();
+}
+
+__attribute__((noinline)) static void save_pair(struct pair *p) {
+    saved = p;
+}
+
+__attribute__((noinline)) static void change_saved(void) {
+    saved->y = 9.0f;
+}
+
+__attribute__((noinline)) static void write_pair_float(struct pair *p) {
+    p->y = 8.0f;
+}
+
+__attribute__((noinline)) static void write_float(float *p, float v) {
+    *p = v;
+}
+
+__attribute__((noinline)) static void write_int(int *p, int v) {
+    *p = v;
+}
+
+void escaped_call_guard(void) {
+    struct pair x = { 0, 3.0f };
+
+    save_pair(&x);
+    x.y = 3.0f;
+    change_saved();
+    if (x.y != 9.0f)
+        fwd_bad = 1;
+}
+
+void known_pointer_call_guard(void) {
+    struct pair x = { 0, 3.0f };
+    struct pair *p;
+
+    p = &x;
+    x.y = 3.0f;
+    write_pair_float(p);
+    if (x.y != 8.0f)
+        fwd_bad = 1;
+}
+
+void opaque_call_guard(void) {
+    struct pair x = { 0, 3.0f };
+
+    x.y = 3.0f;
+    write_float(&x.y, 7.0f);
+    if (x.y != 7.0f)
+        fwd_bad = 1;
+}
+
+void symbol_alias_guard(void) {
+    symbol_a = 1.0f;
+    symbol_b = 2.0f;
+    if (symbol_a != 2.0f)
+        fwd_bad = 1;
+}
+
+void cast_pointer_guard(void) {
+    struct pair x = { 0, 3.0f };
+    volatile unsigned char *p;
+
+    VX = 0.0f;
+    p = (volatile unsigned char *)&x;
+    x.y = 3.0f;
+    p[4] = 1;
+    if (x.y == 3.0f)
+        fwd_bad = 1;
+}
+
+void array_call_guard(void) {
+    int a[1] = { 0 };
+
+    VX = 0.0f;
+    a[0] = 2;
+    write_int(a, 9);
+    if (a[0] != 9)
+        fwd_bad = 1;
+}
+
 /* 源码局部即使刚存过常量，`__builtin_constant_p` 也必须答 0。 */
 void constp(void) {
     int x = 1;
@@ -118,6 +230,14 @@ int main(void) {
     join(-1);
     alias(&x, &y, 7);
     ordered();
+    call_fields(0);
+    call_fields(20);
+    escaped_call_guard();
+    known_pointer_call_guard();
+    opaque_call_guard();
+    symbol_alias_guard();
+    cast_pointer_guard();
+    array_call_guard();
     constp();
     if (fwd_bad)
         return 1;
