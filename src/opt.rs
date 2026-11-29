@@ -4916,6 +4916,21 @@ fn aggregate_value_tree(
             };
             Some(AggregateValueTree::Float(value))
         },
+        Type::Ptr(_) => {
+            // 只证明空指针；地址可能来自弱符号，不能据此折叠。
+            if *budget == 0 || pointer_origin_addr_space(ty) != Some(AddrSpace::None) {
+                return None;
+            }
+            *budget -= 1;
+            let value = match init {
+                None => 0,
+                Some(e) => match const_eval::eval_full(e, false) {
+                    Ok(const_eval::ConstValue::Int(0)) => 0,
+                    _ => return None,
+                },
+            };
+            Some(AggregateValueTree::Int(value))
+        },
         Type::Array(elem, ArraySize::Const(len)) => {
             if *len > 256 || elem.quals.has_non_const() || elem.addr_space.is_segment() {
                 return None;
@@ -5467,17 +5482,13 @@ impl AggregateValueCtx<'_> {
             let Some(name) = aggregate_value_path(e, &mut path) else {
                 return;
             };
-            if path
-                .iter()
-                .any(|part| matches!(part, AggregatePathPart::Index(None)))
-            {
-                return;
-            }
             let Some(values) = self.aggregate_values(e) else {
                 return;
             };
-            if values.len() != 1
-                || (self.fenv_access && matches!(values[0], const_eval::ConstValue::Float(_)))
+            if self.fenv_access
+                && values
+                    .iter()
+                    .any(|value| matches!(value, const_eval::ConstValue::Float(_)))
             {
                 return;
             }
@@ -5487,18 +5498,32 @@ impl AggregateValueCtx<'_> {
                 },
                 _ => unreachable!(),
             };
-            loads.push((name, path, values[0].clone(), ty, load_span));
+            loads.push((name, path, values, ty, load_span));
         });
-        // 多条不定下标 load 可能相关；只代入唯一且完全固定的标量路径。
+        // 多条不定下标 load 可能相关；只枚举一个加载的值域。
         if loads.len() != 1 {
             return false;
         }
-        let (name, path, value, ty, load_span) = loads.pop().unwrap();
-        let mut candidate = cond.clone();
-        if !replace_aggregate_load(&mut candidate, &name, &path, &value, &ty, &load_span) {
+        let (name, path, values, ty, load_span) = loads.pop().unwrap();
+        if values.len() != 1 && !matches!(ty, Type::Ptr(_)) {
             return false;
         }
-        let Ok(truth) = const_eval::eval_truth_with_env(&candidate, &HashMap::new(), false) else {
+        let mut expected = None;
+        for value in values {
+            let mut candidate = cond.clone();
+            if !replace_aggregate_load(&mut candidate, &name, &path, &value, &ty, &load_span) {
+                return false;
+            }
+            let Ok(truth) = const_eval::eval_truth_with_env(&candidate, &HashMap::new(), false)
+            else {
+                return false;
+            };
+            if expected.is_some_and(|old| old != truth) {
+                return false;
+            }
+            expected = Some(truth);
+        }
+        let Some(truth) = expected else {
             return false;
         };
         *cond = Expr::Int {
@@ -23604,6 +23629,44 @@ mod tests {
                static const struct { int a; int b; } values[2] = {{1000, 1}, {1001, 3}};
                void foo(int i) { const int v = values[i].b;
                                  if (v <= 2) link_error(); }"#,
+        ];
+        for src in cases {
+            assert_aggregate_value_condition(src, None);
+        }
+    }
+
+    #[test]
+    fn aggregate_value_conditions_fold_only_all_null_pointer_loads() {
+        assert_aggregate_value_condition(
+            r#"void link_error(void);
+               struct op { int code; void (*handler)(void); };
+               static const struct op ops[3] = {{1, 0}, {2}, {3, 0}};
+               void foo(int i) { if (ops[i].handler) link_error(); }"#,
+            Some(false),
+        );
+        assert_aggregate_value_condition(
+            r#"void link_error(void);
+               static void *const fns[4] = {0};
+               void foo(int i) { if (fns[i]) link_error(); }"#,
+            Some(false),
+        );
+        assert_aggregate_value_condition(
+            r#"void link_error(void);
+               static void *const fns[2] = {0};
+               void foo(int i) { if (!fns[i]) link_error(); }"#,
+            Some(true),
+        );
+
+        let cases = [
+            r#"void link_error(void); static void handle(void) { }
+               static void *const fns[2] = {0, handle};
+               void foo(int i) { if (fns[i]) link_error(); }"#,
+            r#"int value; void link_error(void);
+               static int *const ptrs[1] = {&value};
+               void foo(int i) { if (ptrs[i]) link_error(); }"#,
+            r#"void link_error(void);
+               static int *const ptrs[1] = {(int *)1};
+               void foo(int i) { if (ptrs[i]) link_error(); }"#,
         ];
         for src in cases {
             assert_aggregate_value_condition(src, None);
