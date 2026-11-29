@@ -23,6 +23,10 @@
  *     一次。六个 `"=q"` 输出因此互相重叠：修前实测 `six_q_outputs()` 得
  *     `six=297 o0=66`，修后与 gcc 一致：`six=231 o0=11`。这一条四个档位都坏
  *     （它与表达式形状无关，不像第 1~3 条只在 -O0/-O1 暴露）。
+ *  6. 绑定的号同时是**模板/被调方的硬 ABI** 时，SSA 往返把 `<register_name>` 清空，
+ *     `"=r"` 输出被改发到别的号上 —— 读回的是残值。内核 `do_get_user_call` 的
+ *     `__val_gu asm("dx")`（`__get_user_8` 把值写进 %rdx）正是这个形状，修前实测
+ *     -O2 下 execve 全量 EFAULT。修法：含局部 register asm 声明的函数不进 SSA。
  *
  * 反向对照 `pinned()`：不逸出、不冲突时绑定必须仍然生效（值真的落在 %rbx 里），
  * 判据不能退化成「把 register asm 整个特性关掉」。
@@ -99,6 +103,18 @@ __attribute__((noinline)) static long asm_output_into_bound(void) {
     return v;                              /* 6 */
 }
 
+/* 缺陷 6：绑定的号是模板/被调方的硬 ABI（内核 `do_get_user_call` 的 `__val_gu
+ * asm("dx")`）。SSA 往返清空 `register_name` 后，`"=r"` 输出被改发到别的号，
+ * 模板写进 %rdx 的值没人读 —— 读回的是残值。 */
+__attribute__((noinline)) static long rdx_hard_abi_output(void) {
+    long err;
+    register long val asm("dx") = -1;
+    __asm__ volatile("movq $77, %%rdx\n\txorl %%eax, %%eax"
+                     : "=a"(err), "=r"(val)
+                     : "0"(0L));
+    return val + err;                      /* 77 */
+}
+
 /* 反向对照：绑定必须仍然生效（值在 %rbx 里，而不是被悄悄退回内存）。 */
 __attribute__((noinline)) static long pinned(long q) {
     register long v asm("rbx") = q;
@@ -115,8 +131,9 @@ int main(void) {
     long xv = q_pool_vs_binding(&qsum);       /* v=100, qsum=110 */
     long x6 = six_q_outputs(&o0);             /* 231, o0=11 */
     long x5 = asm_output_into_bound();          /* 5 + 1 = 6 */
-    printf("x1=%ld x2=%ld x3=%ld x4=%ld x5=%ld v=%ld qsum=%ld six=%ld o0=%ld sink0=%ld\n",
-           x1, x2, x3, x4, x5, xv, qsum, x6, o0, sink[0]);
+    long x7 = rdx_hard_abi_output();            /* 77 */
+    printf("x1=%ld x2=%ld x3=%ld x4=%ld x5=%ld v=%ld qsum=%ld six=%ld o0=%ld sink0=%ld x7=%ld\n",
+           x1, x2, x3, x4, x5, xv, qsum, x6, o0, sink[0], x7);
     return (x1 == 32 && x2 == 500 && x3 == 87 && x4 == 42 && x5 == 6 && xv == 100 && qsum == 110 &&
-            x6 == 231 && o0 == 11 && sink[0] == 7) ? 0 : 1;
+            x6 == 231 && o0 == 11 && sink[0] == 7 && x7 == 77) ? 0 : 1;
 }

@@ -1,10 +1,10 @@
 // src/ssa/structure.rs - 进 SSA 之前的 AST 侧政策与降级
 //
 //   - 结构化控制流判据 is_structured*: 含 asm-goto/switch 的函数不进 SSA, 降级回 AST pass。
-//     goto/label/computed-goto **从 2026-10 第三轮起放行**：它们不再被拒，而是由
+//     goto/label/computed-goto 一律放行：它们不再被拒，而是由
 //     `has_unstructured_flow` 标记为「非结构化」，在 `opt::run_ssa_passes` 里走
 //     analysis-only 路径（借 SSA 算活性/家，函数体本身不重建）。
-//   - **两个问题两个主人（搞混就会错值，本轮评审又撞上一次）**：
+//   - **两个问题两个主人（搞混就会错值，评审时又撞上一次）**：
 //       * 「这个函数能不能**进** SSA」由 `src/opt.rs::func_has_unsafe_ssa_pattern` 决定
 //         （它看的是危险形态：位域 RMW、可写取址、vararg…；第二参数 `allow_static_locals`
 //         就是 analysis-only 通道对静态局部的豁免）；
@@ -99,7 +99,7 @@ fn item_has_unstructured_flow(item: &BlockItem) -> bool {
 ///
 /// 写成对 `Expr` 的**穷尽** `match`（无 `_` 臂）是故意的编译钉子：以后加变体不填
 /// 本函数就编不过，而不是静默少扫一类子树（`Stmt::Switch.prelude` 那一族漏扫就是同一
-/// 种错，已在方案 §4.5 记账）。
+/// 种错，已在记账）。
 fn expr_has_unstructured(e: &Expr) -> bool {
     use Expr as E;
     match e {
@@ -228,9 +228,7 @@ fn stmt_has_unstructured_flow(s: &Stmt) -> bool {
     }
 }
 
-// ============================================================
 // Switch -> If-chain 降级 pass
-// ============================================================
 
 /// 将函数体中的 switch 语句转换为 if-else 链.
 /// 密集 case 值的 switch 保留原样, 由 SSA Builder 生成 SwitchTable 终结符.
@@ -313,6 +311,104 @@ struct SwitchArm {
     is_default: bool,
     body: Vec<BlockItem>,
     span: Span,
+}
+
+/// selector 逐臂 clone 时，重复求值是否**结构上就不可接受**。
+///
+/// [`crate::semantics::expr_has_side_effects`] 的默认臂对 `StmtExpr`/`AsmExpr`/`VaArg`
+/// 一律答「无副作用」（它表达的是「重复读一个值是否有害」）。但 switch 降级是把
+/// selector **整棵 clone 进每个臂**：语句表达式会整段重复执行、`asm` 会重复发、
+/// `va_arg` 会重复推进。表达式位置内联把 `({ … })` 放进 selector 之后，这条就从
+/// 潜在问题变成现场：`tests/fixtures/opt/switch_selector_effects.c` 在 -O2/-O3 选错臂
+/// （内联出来的 `({ calls++; … })` 被判「无副作用」⇒ 按臂位重复自增）。
+///
+/// 只补「结构上不可 clone」这几类，**无副作用的语句表达式仍保持原形态**
+/// （`({ int t = a; t; })` 这类 `min()/max()` 形状 clone 多少次都一样），
+/// 以免绝大多数 switch 因这条修复而产物漂移。
+fn selector_clone_unsafe(e: &Expr) -> bool {
+    // volatile 对象的读本身就是可观察效果（C11 6.7.3p6），clone 会多读。
+    if crate::ast::type_has_volatile(&e.ty()) {
+        return true;
+    }
+    match e {
+        Expr::Int { .. }
+        | Expr::Char { .. }
+        | Expr::Float { .. }
+        | Expr::ComplexLit { .. }
+        | Expr::ComplexIntLit { .. }
+        | Expr::String { .. }
+        | Expr::Ident { .. }
+        | Expr::SizeofTy { .. }
+        | Expr::AlignofTy { .. } => false,
+        Expr::StmtExpr { block, .. } => !stmt_expr_clone_safe(&block.items),
+        // 这三类每次求值都有外部效应（发指令 / 推进变参 / 标签地址）。
+        Expr::AsmExpr { .. }
+        | Expr::VaArg { .. }
+        | Expr::VaArgPack { .. }
+        | Expr::LabelAddr { .. } => true,
+        Expr::PostInc { .. }
+        | Expr::PostDec { .. }
+        | Expr::PreInc { .. }
+        | Expr::PreDec { .. }
+        | Expr::Assign { .. }
+        | Expr::Call { .. } => true,
+        Expr::Unary { e: x, .. }
+        | Expr::Real { e: x, .. }
+        | Expr::Imag { e: x, .. }
+        | Expr::Cast { e: x, .. }
+        | Expr::AddrOf { e: x, .. }
+        | Expr::Deref { e: x, .. }
+        | Expr::SizeofExpr { e: x, .. }
+        | Expr::AlignofExpr { e: x, .. }
+        | Expr::Member { expr: x, .. } => selector_clone_unsafe(x),
+        Expr::Binop { l, r, .. } | Expr::Comma { l, r, .. } => {
+            selector_clone_unsafe(l) || selector_clone_unsafe(r)
+        },
+        Expr::Index { arr, idx, .. } => selector_clone_unsafe(arr) || selector_clone_unsafe(idx),
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            selector_clone_unsafe(cond)
+                || selector_clone_unsafe(then_)
+                || selector_clone_unsafe(else_)
+        },
+        Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
+            inits.iter().any(|it| match it {
+                InitItem::Expr(x) => selector_clone_unsafe(x),
+                InitItem::Designated { value, designator } => {
+                    let idx_unsafe = match designator {
+                        crate::ast::Designator::Index(x) => selector_clone_unsafe(x),
+                        _ => false,
+                    };
+                    idx_unsafe || selector_clone_unsafe(value)
+                },
+            })
+        },
+        Expr::Offsetof { indices, .. } => indices.iter().any(|x| selector_clone_unsafe(x)),
+        // 认不准就保守：宁可多一个临时量，不要重复求值。
+        _ => true,
+    }
+}
+
+/// 语句表达式体 clone 是否等价于求值一次：只放行「声明 + 纯表达式语句」这一族
+/// （`min()/max()` 宏的典型形状）。控制流、标签、`asm`、`return` 一律答否。
+fn stmt_expr_clone_safe(items: &[BlockItem]) -> bool {
+    items.iter().all(|it| match it {
+        BlockItem::Decl(Decl::Var(v)) => {
+            !v.is_static
+                && !v.is_extern
+                && !v.is_thread_local
+                && v.cleanup_fn.is_none()
+                && v.register_name.is_none()
+                && v.alias_name.is_none()
+                && v.asm_label.is_none()
+                && !crate::ast::type_has_volatile(&v.ty)
+                && v.init.as_ref().is_none_or(|e| !selector_clone_unsafe(e))
+        },
+        BlockItem::Stmt(Stmt::Expr { e, .. }) => !selector_clone_unsafe(e),
+        BlockItem::Stmt(Stmt::Block { b, .. }) => stmt_expr_clone_safe(&b.items),
+        _ => false,
+    })
 }
 
 /// 将单个 switch 语句转换为 if-else 链。
@@ -421,7 +517,7 @@ fn lower_switch_stmt(s: &Stmt) -> Option<Stmt> {
     //     残留：`switch (volatile 对象)` 仍会逐臂重读一次。含 volatile 的函数本来就被
     //     `opt::func_refs_volatile` 整函数挡在 SSA 外，这条不在本判据的射程内。
     let (sel, sel_decl): (Expr, Option<BlockItem>) =
-        if crate::semantics::expr_has_side_effects(expr) {
+        if crate::semantics::expr_has_side_effects(expr) || selector_clone_unsafe(expr) {
             let name = format!("__sw_sel_{}_{}_{}", span.line, span.col, span.len);
             let decl = BlockItem::Decl(Decl::Var(crate::opt::plain_var_decl(
                 expr_ty(expr),
@@ -582,12 +678,12 @@ fn bound_flow(s: &Stmt, want_continue: bool) -> bool {
         } => {
             expr_has_loop_control(cond, want_continue)
                 || stmt(then_)
-                || else_.as_ref().map_or(false, |e| stmt(e))
+                || else_.as_ref().is_some_and(|e| stmt(e))
         },
         Stmt::For { init, .. } => {
             // 内层循环屏蔽 break; continue 在 for-init (声明) 里不可能出现。
             if want_continue {
-                init.as_ref().map_or(false, |i| stmt(i))
+                init.as_ref().is_some_and(|i| stmt(i))
             } else {
                 false
             }
@@ -614,10 +710,7 @@ fn bound_flow(s: &Stmt, want_continue: bool) -> bool {
 
 /// 表达式里的 `break`/`continue` 只能来自语句表达式 `({...})` —— 保守报「有」。
 fn expr_has_loop_control(e: &Expr, _want_continue: bool) -> bool {
-    match e {
-        Expr::StmtExpr { .. } => true,
-        _ => false,
-    }
+    matches!(e, Expr::StmtExpr { .. })
 }
 
 /// 判断 switch 的 case 值是否密集 (适合跳转表优化).
@@ -678,24 +771,22 @@ fn expr_ty(e: &Expr) -> Type {
     }
 }
 
-// ===========================================================================
-// 阶扵6 批1：稠密 switch → 跳表分派（只给「已经在 AST 通道上」的非结构化函数）
-// ===========================================================================
+// 稠密 switch → 跳表分派（只给「已经在 AST 通道上」的非结构化函数）
 //
 // 为什么不做到结构化函数上：结构化函数的 switch 会被上面的 `lower_switches_in_func`
 // 降级成 if 链交给 SSA 重建；这里若塞进 label / goto / 静态局部表，重建端要能忠实
-// 还原它们（那正是 §0 判死的那件事）。非结构化函数（`opt::run_ssa_passes` 里
+// 还原它们（那正是 判死的那件事）。非结构化函数（`opt::run_ssa_passes` 里
 // `unstructured == true`）不重建，AST 改写成什么样就发什么样 ⇒ `&&label` + 静态局部
 // 表 + `goto *` 就是 Lua 解释器每天在走的那一条通路，两个通道（ELF 与 .s 文本）与
 // 并行发射都不需要新增任何机制。反过来说，MIPS 那个 `lower_switch_with_jump_table`
 // 是 `_cases` 未用的 TODO 空壳（且 `shared/control_flow.rs` 全仓零个
 // `impl ControlFlowBackend`），不能「接回」。
 //
-// 开关 `DCC_SWITCHTABLE`：**默认开**。这个默认值只由实测决定（批0c/批1）：
-// 链/表两臂在同一轮内交替跑 15 轮（`scripts/ab_pair.sh`，被测是 sqlite3.c 的 20 万行负载），
+// 开关 `DCC_SWITCHTABLE`：**默认开**。这个默认值只由实测决定：
+// 链/表两臂交替跑 15 轮（`scripts/ab_pair.sh`，被测是 sqlite3.c 的 20 万行负载），
 // median(r) = 0.7245、95%CI = [0.713, 0.755]、15/15 轮同向，同二进制 dup 臂
-// 与表臂只差 0.3% ⇒ 这是 -27.5% 的真实收益，不是布局运气（同批实测：纯布局
-// 就能让 SQLite 动 10%，所以必须同轮配对）。要关掉只写 `DCC_SWITCHTABLE=0`：
+// 与表臂只差 0.3% ⇒ 这是 -27.5% 的真实收益，不是布局运气（实测：纯布局
+// 就能让 SQLite 动 10%，所以必须配对实测）。要关掉只写 `DCC_SWITCHTABLE=0`：
 // 链那一臂保留作为回退定位的把手，不是默认产物。
 
 fn jumptable_enabled() -> bool {
@@ -800,7 +891,7 @@ fn switch_jt_plan(expr: &Expr, cases: &[Case], prelude: &[BlockItem]) -> Option<
 /// 返回 `None` = 不上表，保持原来的 `Stmt::Switch`（发链）。
 /// `hoisted_table`：表声明递出去，由调用方拼到函数体顶层（原因见下面写入处的注释）。
 /// `seq`：本函数内的改写序号。**名字不能按源码位置取**：sqlite3.c 里 111 个不同
-/// 的 switch 共享同一个 `Span`（实测 `__swt_78929_3` 在 `sqlite3Select` 一个函数里
+/// switch 共享同一个 `Span`（实测 `__swt_78929_3` 在 `sqlite3Select` 一个函数里
 /// 就被 hoist 了 8 次），而标签名只到函数为止隔离（发射器加 `.Ll_<func>_`），
 /// 所以同函数内同名 ⇒ `self.labels` 后写覆盖前写 ⇒ 表项跳到错的臂体
 /// （实测链到 sqlite3 里一跑就是 SIGSEGV，倒在 `finalizeAggFunctions`）。序号由
@@ -1043,7 +1134,7 @@ pub fn lower_switches_to_jumptable_in_func(f: &mut FuncDecl) -> bool {
         }
     }
     // 表声明全部拼到函数体最前（静态局部在顶层才能拿到 `pre_register_static_locals`
-    // 的登记）。多个 switch 时各自一张表，位置相邻即可。
+    // 登记）。多个 switch 时各自一张表，位置相邻即可。
     if !hoisted.is_empty() {
         body.items.splice(0..0, hoisted);
     }

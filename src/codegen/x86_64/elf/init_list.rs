@@ -42,11 +42,11 @@ impl Codegen {
     ///
     /// 两个调用者必须走同一条路：普通元素项，和 GNU 范围设计符
     /// `[f ... l] = v` 展开出的每个 k。范围分支曾经自己内联了一份「只认标量」
-    /// 的编码，于是 `[0 ... 1023] = { .first = NULLS_MARKER(0) }`（内核
+    /// 编码，于是 `[0 ... 1023] = { .first = NULLS_MARKER(0) }`（内核
     /// `kernel/ucount.c` 的 `ucounts_hashtable`）被 `eval_const_expr` 当成
     /// 不支持的表达式写成了全 0：空链表的 NULLS 哨兵（`1`）退化成 NULL，
     /// `hlist_nulls_for_each_entry_rcu` 把 NULL 当节点，`iter->uid` 读 +0x18
-    /// 当场 #PF（报告 §5.37）。
+    /// 当场 #PF。
     fn encode_array_elem(
         &mut self,
         elem_ty: &Type,
@@ -57,7 +57,7 @@ impl Codegen {
     ) -> Option<Vec<u8>> {
         // 带花括号的聚合元素（`{ .first = 1 }` / `(T){…}`）必须递归生成；
         // 判据与数组分支顶部的 is_braced_init 同源，否则复合字面量元素会被
-        // 当成标量平铺（§5.34 的同一条口径）。
+        // 当成标量平铺（同一条口径）。
         //
         // 例外：**指针元素**收到聚合型字面量是 C11 6.3.2.1p3 的退化取地址
         // （`ptr_decay_literal`），必须落到 `eval_const_expr` 的物化+重定位路径；
@@ -129,10 +129,10 @@ impl Codegen {
                 // int a[8][6] = {14 个标量} → 每行 6 个分一组。否则每个标量会被
                 // 当成一整行 (elem_size 字节) 错铺 (pr58626.c 全局数组全零)。
                 // 与局部初始化路径 gen_init_list_at 的 group_for_brace_elision 保持一致。
-                let effective_inits;
-                if matches!(
+
+                let effective_inits = if matches!(
                     &elem_ty.base,
-                    Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)
+                    Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
                 ) {
                     // 判断是否需要 brace elision: 存在「扁平标量」时才分组。但一个
                     // `Expr::String` 直接初始化 char 数组元素时是**整行**初始化
@@ -141,28 +141,28 @@ impl Codegen {
                     // 把两个字符串挤进第 0 行, 再各按标量只写首字节 (得 "hw")。
                     // 同理 `(T){…}` 复合字面量也自带花括号 (判据单一真源 is_braced_init);
                     // 旧判据只认 `Expr::InitList`, 内核 `static_calls_table` 的
-                    // `(struct lsm_static_call){…}` 元素因此被平铺写坏 (§5.34)。
+                    // `(struct lsm_static_call){…}` 元素因此被平铺写坏 ()。
                     let needs_elision = inits.iter().any(|item| {
                         matches!(item, InitItem::Expr(e)
                             if !Self::is_braced_init(e)
                                 && !(Self::is_char_array(&elem_ty.base)
                                     && matches!(e, Expr::String { .. })))
                     });
-                    effective_inits = if needs_elision {
+                    if needs_elision {
                         Self::group_for_brace_elision(&elem_ty.base, inits)
                     } else {
                         inits.to_vec()
-                    };
+                    }
                 } else {
-                    effective_inits = inits.to_vec();
-                }
+                    inits.to_vec()
+                };
                 let inits = &effective_inits;
                 // GNU 范围设计符的**链式**形式 `[f ... l].field = v` 等价于对
                 // k∈[f,l] 依次写 `[k].field = v`。顶层 `[f ... l] = v` 由下面的
                 // Range 早退分支处理；链式形式此前交给 resolve_designator，而
                 // Range 在那里固定返回 None ⇒ 整项被静默跳过，目标槽位停在 0。
                 // 展开成显式 Index 项后，它们走通用的指定符路径（含位域、链式
-                // 子成员、乱序回写），不再需要第二套编码（报告 §5.37）。
+                // 子成员、乱序回写），不再需要第二套编码。
                 let expanded;
                 let inits = if inits.iter().any(|it| {
                     matches!(
@@ -187,7 +187,8 @@ impl Codegen {
                             out.push(it.clone());
                             continue;
                         };
-                        let (Ok(f), Ok(l)) = (const_eval::eval(first), const_eval::eval(last)) else {
+                        let (Ok(f), Ok(l)) = (const_eval::eval(first), const_eval::eval(last))
+                        else {
                             out.push(it.clone());
                             continue;
                         };
@@ -236,7 +237,7 @@ impl Codegen {
                             let elem_rel = rel.map(|(base, sec)| (base + data.len() as u64, sec));
                             // 元素值编码走与普通元素同一个入口：范围设计符只是
                             // 「同一个值写到多个下标」，不该有自己的一套编码
-                            // （§5.37：内联标量编码把聚合值写成全 0）。
+                            // （内联标量编码把聚合值写成全 0）。
                             let Some(elem_data) = self.encode_array_elem(
                                 &elem_ty.base,
                                 value,
@@ -348,7 +349,7 @@ impl Codegen {
                     }
                 }
             },
-            Type::Struct(_name, fields, _, _) | Type::Union(_name, fields, _, false) => {
+            Type::Struct(_name, fields, _, _, _) | Type::Union(_name, fields, _, false, _) => {
                 let total_size = ty.size();
                 data.resize(total_size, 0);
                 let mut field_idx = 0;
@@ -375,7 +376,7 @@ impl Codegen {
                         },
                         InitItem::Designated { designator, value } => {
                             // C11 6.7.9p17: 设计符之后的**位置**初始化项从「刚描述的子对象
-                            // 的下一个」继续，而不是从结构体首字段重新开始。旧实现只更新了
+                            // 下一个」继续，而不是从结构体首字段重新开始。旧实现只更新了
                             // 目标偏移、没推进 field_idx，于是
                             //   `{ .a=1, .b=2, .c=3, .d=4, 5, 6, (unsigned long)&bd }`
                             // 后面的位置项全部写回 a/b/c（且按字段宽度截断：&bd 被当成
@@ -384,7 +385,9 @@ impl Codegen {
                             // 链式设计符（`.a.b = …`）的 next subobject 在同一父对象内，
                             // 顶层 field_idx 不能简单 +1，这里保持旧行为不动。
                             if let Designator::Field(name) = designator {
-                                if let Type::Struct(_, fs, _, _) | Type::Union(_, fs, _, false) = ty {
+                                if let Type::Struct(_, fs, _, _, _)
+                                | Type::Union(_, fs, _, false, _) = ty
+                                {
                                     if let Some(idx) =
                                         fs.iter().position(|f| f.name.as_str() == name.name)
                                     {
@@ -396,7 +399,7 @@ impl Codegen {
                                 Some((o, s, ft)) => {
                                     // 位域信息：链式设计符（`.bits.p = 1`）必须沿链
                                     // 下潜到最终字段，否则退化成普通标量写 —— 值落在
-                                    // 字段起始字节、丢掉单元内移位（报告 §5.25：内核
+                                    // 字段起始字节、丢掉单元内移位（内核
                                     // `def_idts[]` 的 IDT 门因此 p=0，首个 ud2 即 triple fault）。
                                     let bf_info = designator_bitfield(ty, designator);
                                     (o, s, value, Some(ft), bf_info)
@@ -470,13 +473,13 @@ impl Codegen {
                                 // `n == 0` 的数组字段），在 release 下则回绕成一个天文数字，把
                                 // 后面的初始化元素全部吃进本字段（静默误编译）。
                                 let remaining = match &field_ty {
-                                    Some(Type::Array(elem_ty, ArraySize::Const(n))) => (elem_ty
-                                        .size()
-                                        .saturating_mul(*n))
-                                        .saturating_sub(elem_ty.size()),
-                                    _ => field_ty
-                                        .as_ref()
-                                        .map_or(0, |t| t.size().saturating_sub(sz)),
+                                    Some(Type::Array(elem_ty, ArraySize::Const(n))) => {
+                                        (elem_ty.size().saturating_mul(*n))
+                                            .saturating_sub(elem_ty.size())
+                                    },
+                                    _ => {
+                                        field_ty.as_ref().map_or(0, |t| t.size().saturating_sub(sz))
+                                    },
                                 };
                                 // 对于数组: 每个标量占 elem_size 字节
                                 if let Some(Type::Array(elem_ty, _)) = &field_ty {
@@ -733,7 +736,7 @@ impl Codegen {
     ///
     /// 内核全树都在用这条写法: `#define __SPIN_LOCK_UNLOCKED(x) (spinlock_t)
     /// __SPIN_LOCK_INITIALIZER(x)`, 而 `early_pfn_lock` 的 boot 缺陷正是它的
-    /// 函数局部 static 版本 (报告 §5.14)。
+    /// 函数局部 static 版本 ()。
     /// 标量目标的转换 (`(int){1}`) 语义上仍是标量, **不**算列表。
     pub fn static_brace_list(init: &Expr) -> Option<&[InitItem]> {
         match init {
@@ -741,7 +744,7 @@ impl Codegen {
             Expr::Cast { ty, e, .. }
                 if matches!(
                     *ty,
-                    Type::Struct(_, _, _, _) | Type::Union(_, _, _, _) | Type::Array(_, _)
+                    Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _) | Type::Array(_, _)
                 ) =>
             {
                 Self::static_brace_list(e)

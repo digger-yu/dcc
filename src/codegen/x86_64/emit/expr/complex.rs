@@ -1,5 +1,5 @@
 //! emit/expr/complex.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -340,9 +340,8 @@ impl Codegen {
                 _ => None,
             }
         };
-        let is_fp_cand = |t: &Type| {
-            matches!(t, Type::Float | Type::Double | Type::LongDouble | Type::Float128)
-        };
+        let is_fp_cand =
+            |t: &Type| matches!(t, Type::Float | Type::Double | Type::LongDouble | Type::Float128);
         let inner_ty = match (cand(&l.ty()), cand(&r.ty())) {
             (Some(a), Some(b)) => {
                 // C99 6.3.1.8: 浮点类别优先于整数 (整数操作数提升到浮点
@@ -373,8 +372,14 @@ impl Codegen {
             // AST 的 int 布局在 result_off+4 读 imag → 垃圾
             // (compat 11/12 号 `t = g + 1` 虚部 255、比较整槽含地址位,
             // Scc2/Scs2 全 F; `y + 1` 实参比较同错)。提升唯一真源放这里。
-            Type::Bool | Type::Char | Type::SChar | Type::UChar | Type::Char8 | Type::Char16
-            | Type::Short | Type::UShort => Type::Int,
+            Type::Bool
+            | Type::Char
+            | Type::SChar
+            | Type::UChar
+            | Type::Char8
+            | Type::Char16
+            | Type::Short
+            | Type::UShort => Type::Int,
             other => other,
         };
         let inner_sz = inner_ty.size() as i64;
@@ -823,7 +828,7 @@ impl Codegen {
         // 重叠（实测 `_Complex long double c = mk(a, b);`：result_off=-152，
         // dst=-136 恰好就是源虚部槽）。旧顺序「读实部→写 dst→读虚部」把
         // 虚部源先踩成实部，于是 `__imag__ c` 读到实部（builtin-complex-1
-        // 的 comparecl abort）。x87 栈有 8 项，压两枚再弹两枚没有代价。
+        // comparecl abort）。x87 栈有 8 项，压两枚再弹两枚没有代价。
         let (base_reg, real_base) = if is_lvalue {
             (0u8, 0i64)
         } else {
@@ -967,7 +972,7 @@ impl Codegen {
     /// 把一个分量从 `[base+disp]` 读进 xmm0 并拓宽到 binary128。
     ///
     /// 源内型按实际宽度读（不能一律 movups：`_Complex double + _Complex _Float128`
-    /// 的左操作数分量只有 8 字节）；整数内型走 rax 基址的通用加载后再 \
+    /// 左操作数分量只有 8 字节）；整数内型走 rax 基址的通用加载后再 \
     /// `__floattitf/__floatditf` 拓宽。
     fn load_f128_component(&mut self, base: u8, disp: i32, src_inner: &Type) {
         match src_inner {
@@ -1160,10 +1165,7 @@ impl Codegen {
         // 虚数字面量 (4.0i / 3j): 实部+虚部都来自字面量, 通用路径
         // (gen_expr 后只存实部并清零虚部) 无法表达, 直接分存两分量
         if let Expr::ComplexLit { real, imag, .. } = init {
-            if matches!(
-                inner,
-                Type::Float | Type::Double | Type::LongDouble | Type::Float128
-            ) {
+            if matches!(inner, Type::Float | Type::Double | Type::LongDouble | Type::Float128) {
                 self.gen_float_imm_load(*real, inner);
                 self.gen_float_store_at(off, inner);
                 self.gen_float_imm_load(*imag, inner);
@@ -1232,10 +1234,7 @@ impl Codegen {
         // 旧实现信任 gen_expr 后实部在 xmm0 — 对 binop/字面量成立
         // (尾部重载), 对 sret Call 返回 (Memory 类, xmm0 未定义)
         // 不成立: rr = cl2(x) 实部被垃圾污染 (B 打印 0.0)。
-        if matches!(
-            inner,
-            Type::Float | Type::Double | Type::LongDouble | Type::Float128
-        ) {
+        if matches!(inner, Type::Float | Type::Double | Type::LongDouble | Type::Float128) {
             let result_off = self.complex_result_off();
             if init_is_complex {
                 // 读取宽度按源内型: 产出端 (binop 等) 按运算 inner 写
@@ -1279,7 +1278,7 @@ impl Codegen {
                 }
                 let s_isz = src_inner_sz as usize;
                 self.emit_store(0, result_off, s_isz);
-                // P11: xor rax, rax via typed opcode (虚部 = 0)
+                // xor rax, rax via typed opcode (虚部 = 0)
                 {
                     let insn = Insn::new(
                         crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -1340,10 +1339,7 @@ impl Codegen {
         // 标量初始化保持清零
         let imag_base = off + inner_sz;
         let imag_bytes = inner_sz as usize;
-        if matches!(
-            inner,
-            Type::Float | Type::Double | Type::LongDouble | Type::Float128
-        ) {
+        if matches!(inner, Type::Float | Type::Double | Type::LongDouble | Type::Float128) {
             if init_is_complex {
                 self.gen_complex_imag_into_xmm0(init, inner);
             } else {
@@ -1372,7 +1368,7 @@ impl Codegen {
                     );
                 }
             } else {
-                // P11: xor rax, rax via typed opcode.
+                // xor rax, rax via typed opcode.
                 {
                     let insn = Insn::new(
                         crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -1535,7 +1531,7 @@ impl Codegen {
                     &[],
                 )); // mov rcx, rax
                 self.emit_insn(&Insn::shift_reg_imm8_c1_b64(0b111, 1, 0x3F)); // sar rcx, 63
-                                                                              // P11: xor rax, rcx via typed opcode.
+                                                                              // xor rax, rcx via typed opcode.
                 {
                     let insn = Insn::new(
                         crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -1570,7 +1566,7 @@ impl Codegen {
                         )); // xor rax, rcx
                     }
                 }
-                // P11: sub rax, rcx via typed opcode.
+                // sub rax, rcx via typed opcode.
                 {
                     let insn = Insn::new(
                         crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -1612,7 +1608,7 @@ impl Codegen {
                     &[],
                 )); // mov rcx, rdx
                 self.emit_insn(&Insn::shift_reg_imm8_c1_b64(0b111, 1, 0x3F)); // sar rcx, 63
-                                                                              // P11: xor rdx, rcx via typed opcode.
+                                                                              // xor rdx, rcx via typed opcode.
                 {
                     let insn = Insn::new(
                         crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -1647,7 +1643,7 @@ impl Codegen {
                         )); // xor rdx, rcx
                     }
                 }
-                // P11: sub rdx, rcx via typed opcode.
+                // sub rdx, rcx via typed opcode.
                 {
                     let insn = Insn::new(
                         crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -1804,7 +1800,7 @@ impl Codegen {
             )); // cmp eax, edx
         }
         self.jmp_rel32(&lc, JumpKind::Ja);
-        // ---- |d| >= |c| 分支: r = c/d ----
+        // |d| >= |c| 分支: r = c/d
         self.label(&ld_);
         if inner_sz == 8 {
             self.emit_insn(&Insn::mov_rm_mem(
@@ -1931,7 +1927,7 @@ impl Codegen {
         self.emit_div_rm(inner_sz, is_signed, 0xF7);
         self.emit_store_rspi(inner_sz); // store imag
         self.jmp_rel32(&lend, JumpKind::Jmp);
-        // ---- |c| > |d| 分支: r = d/c ----
+        // |c| > |d| 分支: r = d/c
         self.label(&lc);
         if inner_sz == 8 {
             self.emit_insn(&Insn::mov_rm_mem(
@@ -2226,9 +2222,9 @@ impl Codegen {
                 },
                 &[],
             )); // mov [rsp+0], rdi
-            // 虚部在 rax (add rax, r8 之后), 旧写法这里也写 rdi ——
-            // `_Complex long` 乘法虚部恒等于实部
-            // (cc5: lm = 2999999992,2999999992 应为 ...,4000000006)。
+                // 虚部在 rax (add rax, r8 之后), 旧写法这里也写 rdi ——
+                // `_Complex long` 乘法虚部恒等于实部
+                // (cc5: lm = 2999999992,2999999992 应为 ...,4000000006)。
             self.emit_insn(&Insn::mov_rm_mem(
                 false,
                 crate::codegen::shared::asm_operand::Width::B64,
@@ -2395,8 +2391,8 @@ impl Codegen {
                 8,
             )); // add eax, r8d (imag)
                 // 存回 (截断到分量宽度): real 在 edi, imag 在 eax。
-            // 旧实现三个宽度分支的第二个 store 都写 edi —— 虚部
-            // 恒等于实部 (cc4: `_Complex char * 3` 输出 6,6 而非 6,0)。
+                // 旧实现三个宽度分支的第二个 store 都写 edi —— 虚部
+                // 恒等于实部 (cc4: `_Complex char * 3` 输出 6,6 而非 6,0)。
             let w = Self::int_complex_component_width(inner_sz);
             self.emit_insn(&Insn::mov_rm_mem(false, w, 7, 4, 0));
             self.emit_insn(&Insn::mov_rm_mem(false, w, 0, 4, inner_sz as i32));
@@ -2546,10 +2542,7 @@ impl Codegen {
             // 标量: __real__ = 自身, __imag__ = 0
             if is_real {
                 self.gen_expr(e, dst);
-            } else if matches!(
-                ty,
-                Type::Float | Type::Double | Type::LongDouble | Type::Float128
-            ) {
+            } else if matches!(ty, Type::Float | Type::Double | Type::LongDouble | Type::Float128) {
                 self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::Xorps, SimdWidth::PS, 0, 0));
             // xorps xmm0, xmm0
             } else {
@@ -2558,10 +2551,8 @@ impl Codegen {
             return;
         }
         let inner_sz = inner.size() as i64;
-        let is_float = matches!(
-            inner,
-            Type::Float | Type::Double | Type::LongDouble | Type::Float128
-        );
+        let is_float =
+            matches!(inner, Type::Float | Type::Double | Type::LongDouble | Type::Float128);
         // 分量在变量/字段内存中的偏移: 统一连续布局, 虚部槽 = off+inner_sz
         // (旧 LongDouble 向后 -8-inner_sz 与整体拷贝窗口 [off, off+size) 错位)
         let part_off = if is_real { 0 } else { inner_sz };
@@ -2691,7 +2682,7 @@ impl Codegen {
             let off = if is_real { result_off } else { result_off + inner_sz };
             self.load_stack(0, off);
         }
-        // ── 分量类型 → 表达式类型 的标量转换 ────────────────────────────────
+        // 分量类型 → 表达式类型 的标量转换
         // `creal(z)` / `cimag(z)` 在 C 里是**函数** `double creal(double
         // _Complex)`: 实参先做复数算术转换, 结果再按返回类型交付。本函数把它
         // 们内联成 `__real__`/`__imag__` 求值, 省掉的是调用, 不能省掉那两层
@@ -2924,7 +2915,7 @@ impl Codegen {
                     // cvttsd2si rax, xmm0
                 }
                 self.emit_store(0, result_off, isz as usize);
-                // P11: xor rax, rax via typed opcode (虚部 = 0)
+                // xor rax, rax via typed opcode (虚部 = 0)
                 {
                     let insn = Insn::new(
                         crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -3013,7 +3004,7 @@ impl Codegen {
             inner_b
         };
         let is_float_inner = matches!(inner_ty, Type::Float | Type::Double | Type::LongDouble);
-        // P4 V2: `_Imaginary long double` 全程走 x87。80-bit tbyte 无法由
+        // `_Imaginary long double` 全程走 x87。80-bit tbyte 无法由
         // xmm0-f64 无损承载, 下方 SSE 臂（addsd/mulsd + movsd）会把 fldt 压进
         // st(0) 的 tbyte 当 f64 截断, 还留下无人配平的 fldt 对。gen_expr 对
         // 标量 ild 的 rvalue 约定就是「fldt 压进 st(0)」, 所以两个操作数连续
@@ -3189,7 +3180,7 @@ impl Codegen {
         let _ = is_float_inner;
     }
 
-    /// P4 V2: `_Imaginary long double` 二元运算的 x87 实现。
+    /// `_Imaginary long double` 二元运算的 x87 实现。
     ///
     /// `gen_expr` 对 80-bit 标量（含 ild）的 rvalue 约定是「fldt 压进 st(0)」，
     /// 于是先算 r、再算 l 之后栈为 st(0)=r、st(1)=l。配对的 faddp/fsubrp/
@@ -3324,7 +3315,7 @@ impl Codegen {
     /// 任何宽于 inner 的 store 都会踩掉相邻分量；工作区末尾的溢出还会
     /// 越过 `sub rsp` 给自己的空间，覆盖调用方 `push` 保存的目标地址
     /// (compat/struct-by-value-11..13 的 `p->b = y + 1`，`_Complex short`
-    /// 的 8B store 把压栈的 &p->b 写成 0/半截，收尾 `pop rcx` 拿它当
+    /// 8B store 把压栈的 &p->b 写成 0/半截，收尾 `pop rcx` 拿它当
     /// 写目标 → `rep movsb` 落 NULL，SIGSEGV)。分量搬运一律走本函数。
     fn int_complex_component_width(inner_sz: i64) -> crate::codegen::shared::asm_operand::Width {
         use crate::codegen::shared::asm_operand::Width;
@@ -3401,7 +3392,7 @@ impl Codegen {
                         self.emit_global_addr(0, &name.name);
                         self.emit_load_mem_typed(v_isz as usize, &v_inner);
                     } else {
-                        // 经「家」的**单一读入口**取值：变量可能被 P12 分配器放到
+                        // 经「家」的**单一读入口**取值：变量可能被分配器放到
                         // 寄存器里（`home`），那个 `r13+off` 栈槽从声明起就没人写过——
                         // 直接 lea 会读到栈上残留。实测 torture `pr104604`：
                         //     unsigned char v = g;  return v + _Complex unsigned t;
@@ -3787,12 +3778,6 @@ impl Codegen {
         self.emit_insn(&Insn::mov_rm_mem(true, w, 0, 4, 0));
         self.emit_insn(&Insn::mov_rm_mem(false, w, 0, 13, result_off as i32));
         self.emit_insn(&Insn::mov_rm_mem(true, w, 0, 4, inner_sz as i32));
-        self.emit_insn(&Insn::mov_rm_mem(
-            false,
-            w,
-            0,
-            13,
-            (result_off + inner_sz) as i32,
-        ));
+        self.emit_insn(&Insn::mov_rm_mem(false, w, 0, 13, (result_off + inner_sz) as i32));
     }
 }

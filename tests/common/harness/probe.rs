@@ -2,7 +2,7 @@
 //! `.s` 文本或 `readelf` 输出里取判据需要的读数。
 //!
 //! 由 `tests/common/harness.rs` 以 `#[path]` 挂载并 `pub(crate) use` 重导出。
-//! 这些助手原先散在 `tests/integration/` 的主题子文件里，而 §14 要求主题子文件只含
+//! 这些助手原先散在 `tests/integration/` 的主题子文件里，而要求主题子文件只含
 //! `#[test] fn`（`scripts/gen_coverage_index.sh` 的 STRUCT-HELPER 会拦），所以统一
 //! 收到这里。类别按「助手自己做什么」定，不按调用方最终证明了什么定：编译/取产物/
 //! 解析产物的记 compile，真的把产物跑起来的记 run，只做源文本包装的记 aux。
@@ -107,10 +107,7 @@ pub(crate) fn cold_outline_pair(
             o.status.code(),
             String::from_utf8_lossy(&o.stderr)
         );
-        (
-            o.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&o.stdout).to_string(),
-        )
+        (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).to_string())
     };
     let (rc_off, out_off) = rc(&exe_off);
     let (rc_on, out_on) = rc(&exe_on);
@@ -120,10 +117,7 @@ pub(crate) fn cold_outline_pair(
 }
 
 /// 值判据：两档必须给出完全相同的退出码与 stdout。
-pub(crate) fn assert_cold_same_value(
-    t: &(i32, i32, String, String, Vec<u8>, Vec<u8>),
-    what: &str,
-) {
+pub(crate) fn assert_cold_same_value(t: &(i32, i32, String, String, Vec<u8>, Vec<u8>), what: &str) {
     let (rc_off, rc_on, out_off, out_on) = (t.0, t.1, t.2.clone(), t.3.clone());
     assert_eq!(rc_off, rc_on, "{what}: 旋钮开后的退出码与关时不同（{rc_off} vs {rc_on}）");
     assert_eq!(out_off, out_on, "{what}: 旋钮开后的 stdout 与关时不同");
@@ -206,7 +200,7 @@ pub(crate) fn insn_count(text: &str) -> usize {
             !l.is_empty()
                 && !l.starts_with('.')
                 && !l.starts_with('#')
-                && l.chars().next().map_or(false, |c| c.is_ascii_lowercase())
+                && l.chars().next().is_some_and(|c| c.is_ascii_lowercase())
         })
         .count()
 }
@@ -231,7 +225,12 @@ pub(crate) fn region_obj_with_env(
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let out = cmd.args(["-o"]).arg(&obj).arg(&src).output().expect("run dcc");
+    let out = cmd
+        .args(["-o"])
+        .arg(&obj)
+        .arg(&src)
+        .output()
+        .expect("run dcc");
     assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).unwrap_or_default();
     let _ = fs::remove_file(src);
@@ -259,7 +258,7 @@ pub(crate) fn elf_section_names(obj: &[u8]) -> String {
 /// 把某个节 dump 成人读文本（用于「能不能解」这一类结构判据）。
 pub(crate) fn elf_dump_section(obj: &[u8], sec: &str) -> String {
     let name = sec.trim_start_matches('.');
-    elf_readelf(obj, &["--wide", "--debug-dump", &format!("{name}")])
+    elf_readelf(obj, &["--wide", "--debug-dump", name])
 }
 
 /// 把对象字节落到临时文件喂给 `readelf`，返回 stdout 文本。
@@ -297,9 +296,15 @@ pub(crate) fn call_site_rsp_offsets(asm: &str) -> Vec<i64> {
         if l == "mov %r13, %rsp" {
             break;
         }
-        if let Some(n) = l.strip_prefix("sub $").and_then(|r| r.strip_suffix(", %rsp")) {
+        if let Some(n) = l
+            .strip_prefix("sub $")
+            .and_then(|r| r.strip_suffix(", %rsp"))
+        {
             off -= n.trim().parse::<i64>().expect("sub rsp 立即数");
-        } else if let Some(n) = l.strip_prefix("add $").and_then(|r| r.strip_suffix(", %rsp")) {
+        } else if let Some(n) = l
+            .strip_prefix("add $")
+            .and_then(|r| r.strip_suffix(", %rsp"))
+        {
             off += n.trim().parse::<i64>().expect("add rsp 立即数");
         } else if l.starts_with("push ") {
             off -= 8;

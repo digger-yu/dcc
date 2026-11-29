@@ -14,6 +14,7 @@ use crate::ssa::loop_exit::{
 };
 use crate::ssa::rebuild::{
     branch_join, is_loop_exit_pure_return, is_lower_ir_temp_base, is_pass_hint_inst,
+    needs_flat_rebuild, MAX_STRUCTURED_REBUILD_BLOCKS,
 };
 
 /// 手搭一个「二路分支的其中一条路径本身又是二路分支」的 CFG —— 嵌套三元
@@ -26,7 +27,7 @@ use crate::ssa::rebuild::{
 /// B:     if c2 -> B1, B2      <- 汇聚点不在「唯一前驱+无条件跳转」链上
 /// B1:    goto M2
 /// B2:    goto M2
-/// M2:    goto M
+/// goto M
 /// M:     goto E
 /// E:     return
 /// ```
@@ -59,7 +60,7 @@ fn nested_branch_cfg() -> Function {
 }
 
 /// 后支配者必须把嵌套分支的凝聚点判对: `entry` 的凝聚点是 `M` (而不是内层
-/// 的 `M2`), `B` 的是 `M2`。`branch_join` 的旧启发式从 `B` 出发直接放弃
+/// `M2`), `B` 的是 `M2`。`branch_join` 的旧启发式从 `B` 出发直接放弃
 /// (它是个二分支), 因此 `entry` 这一层只能靠后支配者兜底 —— 判错或直接
 /// 判空都会让 `M` 被内联进一条路径, `If` 之后的代码在另一条路径上丢失。
 #[test]
@@ -429,6 +430,7 @@ fn simple_function_builds_ssa() {
         no_sanitize: vec![],
         target_clones: vec![],
         returns_nonnull: false,
+        nonnull_params: Vec::new(),
         ctor_priority: None,
         dtor_priority: None,
         is_retain: false,
@@ -475,30 +477,71 @@ fn if_else_structured() {
         },
         params: vec![],
         body: Some(Block {
-            items: vec![BlockItem::Stmt(Stmt::If {
-                cond: Expr::Int {
-                    v: 1,
-                    span: span.clone(),
+            items: vec![
+                // 条件用局部变量：常量条件会被 SSA build 前置裁剪
+                // （与 opt.rs 的 fold_branches_block 同口径），本测试
+                // 验证的是结构化 if 的 CFG 形状。
+                BlockItem::Decl(Decl::Var(crate::ast::VarDecl {
                     ty: Type::Int,
-                },
-                then_: Box::new(Stmt::Return {
-                    val: Some(Expr::Int {
+                    name: crate::ast::Ident {
+                        name: "g".into(),
+                        span: span.clone(),
+                    },
+                    init: Some(Expr::Int {
                         v: 1,
                         span: span.clone(),
                         ty: Type::Int,
                     }),
                     span: span.clone(),
-                }),
-                else_: Some(Box::new(Stmt::Return {
-                    val: Some(Expr::Int {
-                        v: 0,
+                    is_extern: false,
+                    is_static: false,
+                    section: None,
+                    alignment: None,
+                    is_weak: false,
+                    visibility: None,
+                    is_unused: false,
+                    register_name: None,
+                    home: None,
+                    cleanup_fn: None,
+                    is_thread_local: false,
+                    alias_name: None,
+                    copy_fn: None,
+                    is_retain: false,
+                    is_used_attr: false,
+                    quals: crate::ast::QualifierFlags::NONE,
+                    no_sanitize: vec![],
+                    addr_space: crate::ast::AddrSpace::None,
+                    tls_model: None,
+                    asm_label: None,
+                })),
+                BlockItem::Stmt(Stmt::If {
+                    cond: Expr::Ident {
+                        name: crate::ast::Ident {
+                            name: "g".into(),
+                            span: span.clone(),
+                        },
                         span: span.clone(),
                         ty: Type::Int,
+                    },
+                    then_: Box::new(Stmt::Return {
+                        val: Some(Expr::Int {
+                            v: 1,
+                            span: span.clone(),
+                            ty: Type::Int,
+                        }),
+                        span: span.clone(),
                     }),
+                    else_: Some(Box::new(Stmt::Return {
+                        val: Some(Expr::Int {
+                            v: 0,
+                            span: span.clone(),
+                            ty: Type::Int,
+                        }),
+                        span: span.clone(),
+                    })),
                     span: span.clone(),
-                })),
-                span: span.clone(),
-            })],
+                }),
+            ],
             span: span.clone(),
         }),
         span: span.clone(),
@@ -527,6 +570,7 @@ fn if_else_structured() {
         no_sanitize: vec![],
         target_clones: vec![],
         returns_nonnull: false,
+        nonnull_params: Vec::new(),
         ctor_priority: None,
         dtor_priority: None,
         is_retain: false,
@@ -609,6 +653,7 @@ fn goto_is_admitted_but_lands_analysis_only() {
         no_sanitize: vec![],
         target_clones: vec![],
         returns_nonnull: false,
+        nonnull_params: Vec::new(),
         ctor_priority: None,
         dtor_priority: None,
         is_retain: false,
@@ -750,7 +795,7 @@ fn eh_pads_are_never_loop_members_or_continuations() {
 
 /// 子对象地址现在**有 IR 表示**（`InstKind::MemberAddr`）：`p->fld[i]`（fld 是零长/
 /// 柔性数组）的基址 = 对象地址 + 字段偏移。以前 IR 表达不了，只能整函数退 SSA
-/// （§7.29），本节把「退路」的断言换成「表示存在」的断言。
+/// 本节把「退路」的断言换成「表示存在」的断言。
 ///
 /// 为什么不只断言「能进 SSA」：退路删掉后，发一个看起来能跑的错形状也能做绿。
 /// 所以这里钉「IR 里确实出现了 `MemberAddr`」，而**值对不对**交给
@@ -778,7 +823,7 @@ fn subobject_array_decay_is_represented_as_member_addr() {
         n_member_addr(flex, "t") >= 1,
         "柔性数组成员的**写**同样要拿到子对象地址（与读同一机制，不能只做一边）"
     );
-    // `&成员` 取址（不是数组字段）也必须能表达：这是 §7.29 同一缺口的另一侧。
+    // `&成员` 取址（不是数组字段）也必须能表达：这是 同一缺口的另一侧。
     let addr_of_scalar_member = "struct P { int a; int b; };\n\
                                  int* t(struct P* p){ return &p->b; }\n";
     assert!(
@@ -810,10 +855,10 @@ fn subobject_array_decay_is_represented_as_member_addr() {
 /// 方向），下半是「该挡的必须挡」。
 #[test]
 fn multi_exit_cycle_predicate_is_narrow_and_sound() {
-    // ---- 一面：这些形状都必须**不挡**（逐个都有四档 gcc 实测支撑）----
+    // 一面：这些形状都必须**不挡**（逐个都有四档 gcc 实测支撑）
     let unblocked: &[(&str, &str, &str)] = &[
         (
-            "普通 for（P12-B 验收夹具就是这个形状）",
+            "普通 for（验收夹具就是这个形状）",
             "s",
             "long s(long n){long acc=0;for(long i=0;i<n;i++)acc+=i*3;return acc+n;}\n",
         ),
@@ -892,7 +937,7 @@ fn multi_exit_cycle_predicate_is_narrow_and_sound() {
         assert!(!has_multi_exit_cycle(&func), "{why}: 不该被判为不可表达");
     }
 
-    // ---- 二面：钉住「谁当自然落点、其余边走哪种落地方式」----
+    // 二面：钉住「谁当自然落点、其余边走哪种落地方式」
     // `for(int i=0;i<n;i++){if(i==2)return 7;} return 1;`
     //   自然落点 = for.end（循环外也有前驱进入，只能发一次）
     //   侧出口 if.then = 体内纯 return ⇒ 在到达边就地发 `return`
@@ -912,7 +957,7 @@ fn multi_exit_cycle_predicate_is_narrow_and_sound() {
         "循环落出的那条边只能发 `break`，续体在循环之后发一次"
     );
     // 提升许可：本形状的循环头是**体内块** for.body，它的出口边 `if.then` 不是续体，
-    // 提升就会把那条 `return` 随丢弃的头块分支一起丢掉（§7.32 那 14 条错值的根因），
+    // 提升就会把那条 `return` 随丢弃的头块分支一起丢掉（那 14 条错值的根因），
     // 所以计划必须说「不许提升」，发射器退回 `while(1){ if(i==2) return 7; … }`。
     assert!(
         !plan.allow_header_lift,
@@ -940,7 +985,7 @@ fn multi_exit_cycle_predicate_is_narrow_and_sound() {
         plan2.reason
     );
 
-    // ---- 三面：仍不可表达的那一族必须挡（退回 AST，不优化但正确）----
+    // 三面：仍不可表达的那一族必须挡（退回 AST，不优化但正确）
     // 节点头自己就是循环体块（旋转 do-while）、带对具名存储的写、而它那条出口边是
     // `break`（折到续体）。实测：提升会丢头块的写（`do_break(3)` 得 9 而 gcc 得 6），
     // 退回 `while(1){if(c)…}` 同样错 ⇒ 只能整函数退出 SSA 往返。
@@ -1026,7 +1071,7 @@ fn owner_of_edge(owners: &[(String, String, LoopExitOwner)], target: &str) -> Lo
 /// 运行：`cargo test --lib --release -- --ignored --nocapture multi_exit_shape_probe`
 ///
 /// 为什么需要它：`has_multi_exit_cycle` 挡的是「循环外后继 > 1」，而历史两次被 gcc 差分
-/// 证伪都源于**拿猜测的形状当边界**（§7.28 的三条改法、§7.32 的放松）。这张表逐条打印
+/// 证伪都源于**拿猜测的形状当边界**（三条改法、放松）。这张表逐条打印
 /// 每个出口边的客观读数（terminator / phi / 语句数 / 前驱集合 / 是否头块直出 / 是否
 /// latch 落出 / 桩块折叠后的目标），出口所有权模型的每一层放行都必须对着它说话。
 #[test]
@@ -1093,7 +1138,7 @@ fn multi_exit_shape_probe() {
             "S15_pure_infinite_no_fallthrough",
             "int a(int n){for(;;){if(n<=0)return 3;n--;}}\n",
         ),
-        // ---- 对抗样本 (本轮新加的「应当仍被挡」形状; 拿不到它们就证明不了退路变窄而不是没了) ----
+        // 对抗样本 (本轮新加的「应当仍被挡」形状; 拿不到它们就证明不了退路变窄而不是没了)
         (
             "T1_multi_pred_ret_plus_merge",
             "int a(int n){int s=0;for(int i=0;i<n;i++){if(i==1||i==2)return 5;s+=i;}return s;}\n",
@@ -1263,13 +1308,13 @@ fn shape_probe_report(func: &Function) -> String {
                     .preds
                     .iter()
                     .all(|p| p.as_str() == header || body.contains(p.as_str()));
-                let head_direct = term_succs(&hb.term).iter().any(|x| *x == s);
+                let head_direct = term_succs(&hb.term).contains(&s);
                 let latch_exit = body.iter().any(|m| {
                     m != header
                         && func
                             .blocks
                             .get(m)
-                            .map(|b| term_succs(&b.term).iter().any(|x| *x == s))
+                            .map(|b| term_succs(&b.term).contains(&s))
                             .unwrap_or(false)
                 });
                 let folded = probe_fold_stub(s, func, &body);
@@ -1300,7 +1345,7 @@ fn shape_probe_report(func: &Function) -> String {
             fd,
             distinct.len() > 1
         ));
-        // ---- 本轮的所有权计划读数 (设计段每一条放行都必须对着这里说话) ----
+        // 本轮的所有权计划读数 (设计段每一条放行都必须对着这里说话)
         if let Some((pl_latches, pl_body)) = loop_shape(func, header, &doms) {
             let plan = loop_exit_plan(func, header, &pl_body, &pl_latches, &doms);
             out.push_str(&format!(
@@ -1419,7 +1464,7 @@ fn nested_lvalue_addr_goes_through_ssa_as_index_addr_chain() {
 
 /// 内存左值的**读—改—写**必须在 IR 里同时出现一次读与一次写回。
 ///
-/// 这条钉的是一个 P0 静默误编译：`Expr::PostInc/PreInc` 那条 arm 只认 `Expr::Ident`
+/// 这条钉的是一个静默误编译：`Expr::PostInc/PreInc` 那条 arm 只认 `Expr::Ident`
 /// 操作数，其余形态直接 `return Operand::Int(one)` —— 既不读也不写、连 `unsupported`
 /// 都不标，函数照样进 SSA。实测 -O2 下 `int r = ++*p;` 得到常量 1 且 `*p` 没被写。
 ///
@@ -1620,6 +1665,22 @@ fn infer_binop_type_keeps_complex_results() {
         matches!(infer_binop_type(&BinOp::EqEq, &cx(), &cx()), Type::Int),
         "复数相等运算结果必须是 int"
     );
+}
+
+#[test]
+fn oversized_cfg_bypasses_quadratic_dominator_analysis() {
+    let span = Span::point("t.c", 1, 1);
+    let mut large = Function::new("large".into(), Type::Int, span.clone());
+    for i in 0..MAX_STRUCTURED_REBUILD_BLOCKS {
+        large.add_block(format!("b{i}"));
+    }
+    assert!(
+        needs_flat_rebuild(&large),
+        "超限 CFG 必须在 dominator 分析前直接选择线性重建"
+    );
+
+    let small = Function::new("small".into(), Type::Int, span);
+    assert!(!needs_flat_rebuild(&small), "普通 CFG 仍须走结构化分析");
 }
 
 /// D321: `expressible=false` 的函数在 C/opt 通道可以退回 AST 原形，C++ native 通道
@@ -1896,7 +1957,7 @@ fn bin_operand_ty_is_keyed_by_inst_dest_not_by_value() {
 /// 重建只好评量级阶梯把乘法认成 32 位，发射序因此成了
 /// `imul %r8,%rax; mov %eax,%eax; shr $0x20,%rax` —— 先截低 32 位再右移 32 恒得 0，
 /// 下一句 `decpair[r - 100*q]` 拿 4 千万做下标越界，启动在 `put_dec_full8+0x8a`
-/// 以 #DF 收场（报告 §5.17）。比较那一支今天已记账，乘法这一支以前不记。
+/// 以 #DF 收场。比较那一支今天已记账，乘法这一支以前不记。
 #[test]
 fn bin_operand_ty_records_arithmetic_width_too() {
     use crate::ssa::ir::InstKind;
@@ -1928,7 +1989,12 @@ fn bin_operand_ty_records_arithmetic_width_too() {
     let pbase = try_build(psrc, "p_shift").expect("指针算术形态应能进 SSA");
     for b in &pbase.block_order {
         for inst in &pbase.blocks[b].insts {
-            if let InstKind::Bin { op: BinOp::Add, l, r } = &inst.kind {
+            if let InstKind::Bin {
+                op: BinOp::Add,
+                l,
+                r,
+            } = &inst.kind
+            {
                 let operand_ty = |o: &crate::ssa::ir::Operand| -> Option<Type> {
                     match o {
                         crate::ssa::ir::Operand::Var(v) => Some(v.ty.clone()),
@@ -1936,9 +2002,8 @@ fn bin_operand_ty_records_arithmetic_width_too() {
                         _ => None,
                     }
                 };
-                let is_ptr = |o: &crate::ssa::ir::Operand| {
-                    matches!(operand_ty(o), Some(Type::Ptr(_)))
-                };
+                let is_ptr =
+                    |o: &crate::ssa::ir::Operand| matches!(operand_ty(o), Some(Type::Ptr(_)));
                 if !(is_ptr(l) || is_ptr(r)) {
                     continue;
                 }
@@ -1964,7 +2029,7 @@ fn bin_operand_ty_records_arithmetic_width_too() {
 /// `3ULL` 降到 IR 就是裸 `Operand::Int(3)`，重建只能按量级阶梯认成 `int`，前导零
 /// 于是按 32 位口径算（`31 - bsr` 而非 `63 - bsr`）⇒ `1UL << 34`：usemap 向 memblock
 /// 申请 1 TB 失败，`sparse_init_subsection_map` 在 NULL 的 `ms->usage` 上取 `->map`，
-/// 启动在 `__bitmap_set+0x183` 以 #GP 收场（报告 §5.18）。发射端已改成按内建名答，
+/// 启动在 `__bitmap_set+0x183` 以 #GP 收场。发射端已改成按内建名答，
 /// 这张表是第二道防线（`__builtin_clzg` 这类真正按实参定宽的内建只能靠它）。
 #[test]
 fn call_arg_ty_records_builtin_argument_width() {

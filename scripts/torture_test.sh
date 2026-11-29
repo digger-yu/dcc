@@ -23,7 +23,7 @@ SKIP_FILE="$REPO_ROOT/tests/skip/torture_skip.txt"
 SUB="${1:-all}"
 SUITE_DIR="$TORTURE_DIR/gcc/testsuite/gcc.c-torture"
 
-# ── 前置检查 ──
+# 前置检查
 if [[ ! -x "$DCC" ]]; then
     echo "错误: dcc 不存在或不可执行: $DCC" >&2
     echo "请先运行: cargo build --release" >&2
@@ -36,7 +36,7 @@ if [[ ! -d "$SUITE_DIR" ]]; then
     exit 1
 fi
 
-# ── 跳过列表 ──
+# 跳过列表
 declare -a SKIP_PATTERNS=()
 if [[ -f "$SKIP_FILE" ]]; then
     while IFS= read -r line; do
@@ -65,7 +65,7 @@ should_skip() {
 # 上根本不参与，而 `{ target { { i?86-*-* x86_64-*-* } && { ! ia32 } } }` 参与。
 # dcc 的 torture 驱动直接遍历整个目录，必须自己补这一步，否则会把「目标专属
 # 语料」误记成跳过（mipscop-1..4）。判据只认三元组族与几个宿主特性名；认不出
-# 的条件按「适用」处理（保持原有覆盖），所以排除只会来自明确写出的非宿主目标。
+# 条件按「适用」处理（保持原有覆盖），所以排除只会来自明确写出的非宿主目标。
 dg_target_applicable() {
     local src="$1"
     local expr
@@ -97,15 +97,15 @@ sibling_include_missing() {
     return 1
 }
 
-# ── 临时目录 ──
+# 临时目录
 TMPDIR_TORTURE=$(mktemp -d /tmp/dcc-torture.XXXXXX)
 trap 'rm -rf "$TMPDIR_TORTURE"' EXIT
 
-# ── 结果收集 ──
+# 结果收集
 RESULT_DIR="$TMPDIR_TORTURE/results"
 mkdir -p "$RESULT_DIR"
 
-# ── 提取 GCC dg-options 指令 (仅保留 dcc 支持的选项) ──
+# 提取 GCC dg-options 指令 (仅保留 dcc 支持的选项)
 extract_dg_options() {
     local src="$1"
     local raw_opts=""
@@ -133,7 +133,7 @@ extract_dg_options() {
 }
 export -f extract_dg_options
 
-# ── compile 测试 ──
+# compile 测试
 run_compile_test() {
     local src="$1"
     local name
@@ -168,7 +168,7 @@ run_compile_test() {
 export -f run_compile_test
 export DCC TMPDIR_TORTURE
 
-# ── execute 测试 ──
+# execute 测试
 run_execute_test() {
     local src="$1"
     local name
@@ -200,7 +200,7 @@ run_execute_test() {
 export -f run_execute_test
 export DCC TMPDIR_TORTURE
 
-# ── 运行一组测试 ──
+# 运行一组测试
 run_suite() {
     local category="$1"
     local dir="$SUITE_DIR/$category"
@@ -321,7 +321,7 @@ run_suite() {
     fi
 }
 
-# ── 主流程 ──
+# 主流程
 echo "== GCC C Torture Suite =="
 echo "   dcc: $DCC"
 echo "   suite: $SUITE_DIR"
@@ -348,7 +348,7 @@ esac
 
 echo ""
 
-# ── 总汇总 ──
+# 总汇总
 if [[ -f "$RESULT_DIR/summary.txt" ]]; then
     total_pass=0 total_fail=0 total_skip=0 total_na=0
     while read -r _ parts; do

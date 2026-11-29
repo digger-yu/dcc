@@ -1,6 +1,6 @@
 // src/ast.rs - 抽象语法树
-// 第一性原理: AST = 程序的"结构骨架"。类型系统必须能表达 C 的全部类型。
-// suckless 准则: 节点种类尽量少;一个节点表示"一个语义概念"。
+// AST = 程序的"结构骨架"。类型系统必须能表达 C 的全部类型。
+// 节点种类尽量少;一个节点表示"一个语义概念"。
 
 use crate::diagnostics::Span;
 use std::fmt::Write as _;
@@ -66,7 +66,7 @@ pub struct VarDecl {
     pub visibility: Option<String>,
     pub is_unused: bool,
     pub register_name: Option<String>, // register asm("rN")
-    /// P12 Phase 4：这个声明的**家**，由 IR 侧的位置表折叠而来（`ssa::regalloc::apply_bindings`
+    /// 这个声明的**家**，由 IR 侧的位置表折叠而来（`ssa::regalloc::apply_bindings`
     /// 是唯一写入点）。后端读到它就**照办**，不再自己分配。
     ///
     /// 与上面 `register_name` 的分工不是「两套真源」：`register_name` 是用户写的
@@ -181,6 +181,8 @@ pub struct FuncDecl {
     pub target_clones: Vec<String>,
     /// __attribute__((returns_nonnull))
     pub returns_nonnull: bool,
+    /// __attribute__((nonnull)) 展开后的零基形参下标。
+    pub nonnull_params: Vec<usize>,
     /// __attribute__((constructor(N))) / __attribute__((destructor(N)))
     pub ctor_priority: Option<u16>,
     pub dtor_priority: Option<u16>,
@@ -265,7 +267,7 @@ pub struct Param {
     /// 都不是，序言只能把入站寄存器存进栈槽、此后每次读都是一次访存。
     ///
     /// 由 `ssa::regalloc::deliver` 在 `DCC_HOME_PARAMS=1` 时写入（第一版只发 callee-saved
-    /// 的 POOL 号，与 SysV 入站号 `rdi,rsi,rdx,rcx,r8,r9` 不相交，所以序言里「先存 callee-saved
+    /// POOL 号，与 SysV 入站号 `rdi,rsi,rdx,rcx,r8,r9` 不相交，所以序言里「先存 callee-saved
     /// 再搬形参」不会互相踩）；后端读它把形参直接落在号上，`home_for`/`mov_to_stack` 那套
     /// 现有机制自动跟着走，不需要为形参再造一套寻址。
     pub home: Option<crate::location::Location>,
@@ -484,7 +486,7 @@ impl FloatConst {
             FloatConst::F32(f) => f == 0.0,
             FloatConst::F64(f) => f == 0.0,
             FloatConst::LongDouble(ref b) => crate::float80::is_zero(b),
-            FloatConst::Float128(ref b) => b.iter().all(|&x| x == 0),
+            FloatConst::Float128(ref b) => b[15] & 0x7f == 0 && b[..15].iter().all(|&x| x == 0),
         }
     }
 
@@ -517,7 +519,7 @@ impl FloatConst {
     /// 整型常量 → 指定目标浮点类型，全程精确 RNE。
     ///
     /// 旧路径是 `F64(i as f64)` / `from_f64(i as f64)`：对 `|i| >= 2^53`
-    /// 的整数会先丢精度再“拓宽”。统一走 float80 的整数转换入口；
+    /// 整数会先丢精度再“拓宽”。统一走 float80 的整数转换入口；
     /// LongDouble 对 `|i| < 2^64` 完全精确。
     pub fn from_int(ty: &Type, i: i128) -> FloatConst {
         match ty {
@@ -810,18 +812,16 @@ pub enum InitItem {
 /// 匿名位域不可初始化, 不计入; 联合只占 1 个标量槽。
 pub fn init_scalar_capacity(ty: &Type) -> usize {
     match ty {
-        Type::Array(elem, ArraySize::Const(n)) => {
-            (*n).max(0) as usize * init_scalar_capacity(&elem.base)
-        },
+        Type::Array(elem, ArraySize::Const(n)) => (*n) * init_scalar_capacity(&elem.base),
         // VLA / 未知维度: 保守按 1 (调用方遇到 0/1 都不做分组)
         Type::Array(_, _) => 1,
-        Type::Struct(_, fields, _, _) => fields
+        Type::Struct(_, fields, _, _, _) => fields
             .iter()
             .filter(|f| !(f.name.is_empty() && f.bit_width.is_some()))
             .map(|f| init_scalar_capacity(&f.ty))
             .sum::<usize>()
             .max(1),
-        Type::Union(_, _, _, _) => 1,
+        Type::Union(_, _, _, _, _) => 1,
         _ => 1,
     }
 }
@@ -936,12 +936,11 @@ pub fn deduce_incomplete_array_dim(ty: Type, init: Option<&Expr>) -> Type {
     // C11 6.7.9p14：字符数组可以由字符串字面量初始化，而且**字面量可以带一层花括号**
     // （`static char s[] = { "ab" };`）。花括号版在 AST 里是 `InitList[String]`，如果
     // 按「一项一个元素」数，数组会被定成 1 字节：初始化器实际写 `len+1` 字节，把后面
-    // 的静态变量踩掉，`sizeof(s)` 也退化成 1。内核 `fs/coredump.c` 的
+    // 静态变量踩掉，`sizeof(s)` 也退化成 1。内核 `fs/coredump.c` 的
     // `static char core_modes[] = { "file\npipe" "\nsocket" };` 正是这个形状，
     // `sizeof(core_modes) - 1` 变成 0，sysctl 注册时报 `core_modes No maxlen`。
     // 宽字符串（`wchar_t` = int）同一规则，按元素宽度折算个数。
-    if let (Type::Array(elem, ArraySize::Const(0)), Expr::InitList { inits, .. }) = (&ty, init)
-    {
+    if let (Type::Array(elem, ArraySize::Const(0)), Expr::InitList { inits, .. }) = (&ty, init) {
         if let [InitItem::Expr(Expr::String { data, .. })] = inits.as_slice() {
             if is_char_array_element(&elem.base) {
                 let elem_sz = elem.size().max(1);
@@ -1051,7 +1050,7 @@ pub enum UnOp {
     Plus,
 }
 
-// ===== 类型系统 =====
+// 类型系统
 // 数组大小: 编译期常量 或 运行时表达式 (VLA)
 #[derive(Debug, Clone)]
 pub enum ArraySize {
@@ -1485,8 +1484,8 @@ pub enum Type {
     Ptr(Box<QualType>),
     Array(Box<QualType>, ArraySize),
     Vector(Box<QualType>, usize), // SIMD 向量: (元素类型, 元素个数)
-    Struct(String, Arc<Vec<Field>>, usize, bool), // (name, fields, align, reverse_sso)
-    Union(String, Arc<Vec<Field>>, usize, bool), // (name, fields, align, reverse_sso)
+    Struct(String, Arc<Vec<Field>>, usize, bool, bool), // (name, fields, align, reverse_sso, may_alias)
+    Union(String, Arc<Vec<Field>>, usize, bool, bool), // (name, fields, align, reverse_sso, may_alias)
     Enum(String, Arc<Vec<(String, i64)>>, Option<Box<QualType>>), // (name, values, C23 底层类型: None=默认 int, Some(t)=底层类型, packed 编码为 Some(SChar))
     Func(Box<QualType>, Vec<QualType>),
     Named(String),
@@ -1527,8 +1526,8 @@ pub fn type_equal(a: &Type, b: &Type) -> bool {
 
 fn record_kind(t: &Type) -> Option<(u8, &str, &Arc<Vec<Field>>)> {
     match t {
-        Type::Struct(n, f, _, _) => Some((0, n, f)),
-        Type::Union(n, f, _, _) => Some((1, n, f)),
+        Type::Struct(n, f, _, _, _) => Some((0, n, f)),
+        Type::Union(n, f, _, _, _) => Some((1, n, f)),
         _ => None,
     }
 }
@@ -1624,7 +1623,7 @@ impl Eq for Type {}
 /// 表里又含有指向别的聚合的指针，而那些聚合的字段表被许多上层类型共享。派生 `Debug`
 /// 把它当树逐层展开，宽度按层数相乘 —— 实测 `ivtv-mailbox.c` 里
 /// `itv->api_cache[i].last_jiffies = 0` 的 `IndexAddr` 一次
-/// `format!("{:?}", kind)` 就申请 10 GiB（单进程被 OOM killer 杀掉）。P16 的
+/// `format!("{:?}", kind)` 就申请 10 GiB（单进程被 OOM killer 杀掉）。
 /// `apply_into`（区域同形比较）以及 `DCC_PIPE_DUMP` / `DCC_SSA_IR_DUMP` 的转储都
 /// 踩在这上面（`type_equal` 与 `identity_tag` 早已各自绕开，理由见它们的注释）。
 ///
@@ -1664,11 +1663,19 @@ impl std::fmt::Debug for Type {
             Ptr(inner) => f.debug_tuple("Ptr").field(inner).finish(),
             Array(inner, size) => f.debug_tuple("Array").field(inner).field(size).finish(),
             Vector(inner, n) => f.debug_tuple("Vector").field(inner).field(n).finish(),
-            Struct(name, fields, align, rev_sso) => {
-                write!(f, "Struct({name:?}, <{} fields>, {align}, {rev_sso})", fields.len())
+            Struct(name, fields, align, rev_sso, may_alias) => {
+                write!(
+                    f,
+                    "Struct({name:?}, <{} fields>, {align}, {rev_sso}, {may_alias})",
+                    fields.len()
+                )
             },
-            Union(name, fields, align, rev_sso) => {
-                write!(f, "Union({name:?}, <{} fields>, {align}, {rev_sso})", fields.len())
+            Union(name, fields, align, rev_sso, may_alias) => {
+                write!(
+                    f,
+                    "Union({name:?}, <{} fields>, {align}, {rev_sso}, {may_alias})",
+                    fields.len()
+                )
             },
             Enum(name, values, under) => {
                 write!(f, "Enum({name:?}, <{} values>, {under:?})", values.len())
@@ -1708,18 +1715,18 @@ impl Field {
     ///
     /// `offset` 落在存储单元起点、`bit_offset` 是单元内位偏移（见字段注释），
     /// 因此容器必须覆盖到 `bit_offset + bit_width` 位，而不是字段声明类型自身
-    /// 的宽度。混装声明类型时二者会不一致：
+    /// 宽度。混装声明类型时二者会不一致：
     ///   `uint64_t mant_high:47; unsigned exponent:15;`
     /// gcc 把小类型的 `exponent` 继续打包进那个 8 字节单元的 48..62 位
     /// （`offset=8, bit_offset=48`）。若仍按 `unsigned` 取 4 字节容器，读时
     /// `mov eax,[+8]` 只拿到低 32 位再 `shr 48` 得到 0，写时也只回写低 4 字节
     /// 抹掉同单元的 `mant_high` 高位 —— float128-nan.c 的 `u.nan.exponent`
     /// 正卡在这里。取「覆盖到最高位所需、且不小于声明类型、向上对齐到 1/2/4/8」
-    /// 的宽度即可命中真实单元；普通位域（字段在自身类型单元内）结果不变。
+    /// 宽度即可命中真实单元；普通位域（字段在自身类型单元内）结果不变。
     pub fn bitfield_unit_size(&self) -> usize {
         let bw = self.bit_width.unwrap_or(0);
         let end_bits = self.bit_offset + bw;
-        let needed = (end_bits as usize + 7) / 8;
+        let needed = (end_bits as usize).div_ceil(8);
         needed.max(self.ty.size()).next_power_of_two().min(8)
     }
 
@@ -1756,6 +1763,7 @@ pub struct StructDef {
     pub name: Ident,
     pub fields: Vec<Field>,
     pub is_union: bool,
+    pub may_alias: bool,
     pub span: Span,
 }
 
@@ -1774,6 +1782,20 @@ fn qual_identity(q: &QualType, out: &mut String) -> Option<()> {
 }
 
 impl Type {
+    pub fn is_may_alias(&self) -> bool {
+        matches!(self, Self::Struct(_, _, _, _, true) | Self::Union(_, _, _, _, true))
+    }
+
+    pub fn mark_may_alias(mut self) -> Self {
+        match &mut self {
+            Self::Struct(_, _, _, _, may_alias) | Self::Union(_, _, _, _, may_alias) => {
+                *may_alias = true;
+            },
+            _ => {},
+        }
+        self
+    }
+
     pub fn aggregate_align_from_offsets(fields: &[Field]) -> usize {
         // Packed union 哨兵: 零宽度位域字段名 "\0__packed__" 表示该
         // union 使用了 __attribute__((packed)). 此时对齐为 1.
@@ -1847,8 +1869,8 @@ impl Type {
             return None;
         }
         match self {
-            Type::Struct(name, fields, align, rev_sso)
-            | Type::Union(name, fields, align, rev_sso) => {
+            Type::Struct(name, fields, align, rev_sso, may_alias)
+            | Type::Union(name, fields, align, rev_sso, may_alias) => {
                 let is_struct = matches!(self, Type::Struct(..));
                 if !name.is_empty() {
                     // 名义同一律：具名聚合以名字 + 布局摘要为身份，不展开字段。
@@ -1856,16 +1878,18 @@ impl Type {
                     out.push_str(name);
                     let _ = write!(
                         out,
-                        "#sz{}#al{}#nf{}#r{}",
+                        "#sz{}#al{}#nf{}#r{}#ma{}",
                         self.size(),
                         align,
                         fields.len(),
-                        rev_sso
+                        rev_sso,
+                        may_alias
                     );
                     return Some(());
                 }
                 // 匿名聚合：名字为空，只能按字段（名/偏移/位域/限定符/类型）展开。
                 out.push_str(if is_struct { "anon struct{" } else { "anon union{" });
+                let _ = write!(out, "ma{}:", may_alias);
                 for f in fields.iter() {
                     let _ = write!(out, "{}@{}", f.name, f.offset);
                     if let Some(w) = f.bit_width {
@@ -1937,6 +1961,10 @@ impl Type {
     }
 
     pub fn size(&self) -> usize {
+        // 数据模型决定指针/long/long long/double/long double 的尺寸。
+        // 默认 LP64 时下面各分支与改动前逐字节一致；只有 `-m16` 的编译在
+        // 作用域守卫里切到 I386（见 target::DataModel）。
+        let dm = crate::target::active_data_model();
         match self {
             Type::Void => 0,
             Type::Bool | Type::Char | Type::SChar | Type::UChar | Type::Char8 => 1,
@@ -1948,25 +1976,25 @@ impl Type {
                 Some(t) => t.size(),
                 None => 4,
             },
-            Type::Long
-            | Type::ULong
-            | Type::Ptr(_)
-            | Type::LongLong
-            | Type::ULongLong
-            | Type::Double => 8,
+            Type::Long | Type::ULong => dm.long as usize,
+            Type::Ptr(_) => dm.ptr as usize,
+            Type::LongLong | Type::ULongLong => dm.long_long as usize,
+            Type::Double => 8,
             Type::Int128 | Type::UInt128 => 16,
             Type::Array(elem, ArraySize::Const(n)) => {
                 let elem_sz = elem.size();
                 // 防止超大数组大小导致内存分配失败 (如 [100000000000000001][3])
                 elem_sz.saturating_mul(*n)
             },
-            Type::Array(_, ArraySize::Var(_)) => 8, // VLA 退化为指针
+            Type::Array(_, ArraySize::Var(_)) => dm.ptr as usize, // VLA 退化为指针
             Type::Vector(elem, n) => elem.size() * n,
-            Type::LongDouble | Type::Float128 => 16,
+            Type::LongDouble => dm.long_double as usize,
+            Type::Float128 => 16,
+            Type::Func(..) | Type::Named(_) => dm.ptr as usize,
             Type::Complex(inner) => inner.size() * 2,
             Type::Imaginary(inner) => inner.size(),
             Type::Atomic(inner) => inner.size(),
-            Type::Struct(_, fields, align, _) => {
+            Type::Struct(_, fields, align, _, _) => {
                 // 计算结构体大小: 考虑所有字段 (包括零宽度位域的位置)
                 // 零宽度位域不贡献存储, 但其位置决定结构体最小大小
                 //
@@ -1996,7 +2024,7 @@ impl Type {
                     size
                 }
             },
-            Type::Union(_, fields, align, _) => {
+            Type::Union(_, fields, align, _, _) => {
                 let size = fields.iter().map(|f| f.ty.size()).max().unwrap_or(0);
                 if *align > 1 {
                     (size + align - 1) & !(align - 1)
@@ -2018,6 +2046,7 @@ impl Type {
     }
 
     pub fn align(&self) -> usize {
+        let dm = crate::target::active_data_model();
         match self {
             Type::Void => 1,
             Type::Bool | Type::Char | Type::SChar | Type::UChar | Type::Char8 => 1,
@@ -2029,12 +2058,10 @@ impl Type {
                 Some(t) => t.size(),
                 None => 4,
             },
-            Type::Long
-            | Type::ULong
-            | Type::Ptr(_)
-            | Type::LongLong
-            | Type::ULongLong
-            | Type::Double => 8,
+            Type::Long | Type::ULong => dm.long as usize,
+            Type::Ptr(_) => dm.ptr as usize,
+            Type::LongLong | Type::ULongLong => dm.long_long_align as usize,
+            Type::Double => dm.double_align as usize,
             Type::Int128 | Type::UInt128 => 16,
             Type::Array(elem, ArraySize::Const(_)) => elem.align(),
             Type::Array(elem, ArraySize::Var(_)) => elem.align(),
@@ -2043,12 +2070,14 @@ impl Type {
             // 逃过 "对齐 > 16 字节 ⇒ 整体走内存" 规则 (SysV ABI 3.2.3 与 GCC
             // `classify_argument` 的 `if (align > 128) return CLASS_MEMORY`)。
             Type::Vector(elem, n) => (elem.size() * n).max(1),
-            Type::LongDouble | Type::Float128 => 16,
+            Type::LongDouble => dm.long_double_align as usize,
+            Type::Float128 => 16,
+            Type::Func(..) | Type::Named(_) => dm.ptr as usize,
             Type::Complex(inner) => inner.align(),
             Type::Imaginary(inner) => inner.align(),
             Type::Atomic(inner) => inner.align(),
-            Type::Struct(_, _, align, _) => *align,
-            Type::Union(_, _, align, _) => *align,
+            Type::Struct(_, _, align, _, _) => *align,
+            Type::Union(_, _, align, _, _) => *align,
             _ => 8,
         }
     }
@@ -2064,7 +2093,7 @@ impl Type {
         match self {
             Type::Array(_, ArraySize::Var(_)) => true,
             Type::Array(elem, ArraySize::Const(_)) => elem.base.has_vla(),
-            Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
+            Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => {
                 fields.iter().any(|f| f.ty.has_vla())
             },
             _ => false,
@@ -2385,8 +2414,8 @@ pub fn type_kind_summary(ty: &Type) -> String {
             let params: Vec<String> = params.iter().map(|p| type_kind_summary(&p.base)).collect();
             format!("Func({})({})", type_kind_summary(&ret.base), params.join(","))
         },
-        Type::Struct(name, _, _, _) => format!("struct {}", name),
-        Type::Union(name, _, _, _) => format!("union {}", name),
+        Type::Struct(name, _, _, _, _) => format!("struct {}", name),
+        Type::Union(name, _, _, _, _) => format!("union {}", name),
         Type::Enum(name, _, _) => format!("enum {}", name),
         Type::Named(name) => format!("named {}", name),
         Type::Atomic(inner) => format!("atomic({})", type_kind_summary(&inner.base)),
@@ -2440,8 +2469,8 @@ impl std::fmt::Display for Type {
             Type::Vector(inner, n) => {
                 write!(f, "__attribute__((vector_size({}))){}", n * inner.size() * 8, inner)
             },
-            Type::Struct(name, _, _, _) => write!(f, "struct {}", name),
-            Type::Union(name, _, _, _) => write!(f, "union {}", name),
+            Type::Struct(name, _, _, _, _) => write!(f, "struct {}", name),
+            Type::Union(name, _, _, _, _) => write!(f, "union {}", name),
             Type::Enum(name, _, _) => write!(f, "enum {}", name),
             Type::Func(ret, params) => {
                 write!(f, "(")?;
@@ -2469,7 +2498,7 @@ pub fn find_field<'a>(fields: &'a [Field], name: &str) -> Option<(&'a Field, usi
     // 2. 递归查找匿名 struct/union 字段
     for f in fields.iter() {
         if f.name.is_empty() {
-            if let Type::Struct(_, inner, _, _) | Type::Union(_, inner, _, _) = &f.ty {
+            if let Type::Struct(_, inner, _, _, _) | Type::Union(_, inner, _, _, _) = &f.ty {
                 if let Some((found, inner_off)) = find_field(inner, name) {
                     return Some((found, f.offset + inner_off));
                 }
@@ -2526,7 +2555,9 @@ impl Expr {
             // gcc 给 `unsigned long`，见 `.work_tmp/auto_type_probe.c` 的 a3/a4 两形），
             // 于是内核 `min()/max()` 里的 `is_signed_type(typeof(...))` 判定走错臂，
             // `__compiletime_assert_NNN` 那一族死臂折不掉（实测 `lib/kstrtox.o` 11 条）。
-            Expr::SizeofTy { .. } | Expr::SizeofExpr { .. } | Expr::AlignofTy { .. }
+            Expr::SizeofTy { .. }
+            | Expr::SizeofExpr { .. }
+            | Expr::AlignofTy { .. }
             | Expr::AlignofExpr { .. } => Type::ULong,
             // `offsetof` 自带 `result_ty`（parser 写的），跟着它走而不是另定一套。
             Expr::Offsetof { result_ty, .. } => result_ty.clone(),
@@ -2697,13 +2728,14 @@ mod tests {
                 Arc::new(vec![field("a"), field("b")]),
                 8,
                 false,
+                false,
             );
         }
         let text = format!("{ty:?}");
         assert!(
             text.len() < 1024,
             "Type 的 Debug 展开了聚合字段表（{} 字节）—— 共享 DAG 会被逐层展开成指数级字符串；\
-             P16 的 apply_into / DCC_PIPE_DUMP 正是被它打爆的。实际: {text}",
+             apply_into / DCC_PIPE_DUMP 正是被它打爆的。实际: {text}",
             text.len()
         );
         assert!(

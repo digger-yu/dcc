@@ -4,7 +4,7 @@
  * access memory through a non-default segment register (Linux kernel per-cpu
  * access goes through %gs:, TLS through %fs:).
  *
- * 契约（第 26 轮改过一次，这里写的是**当前**契约）:
+ * 契约（改过一次，这里写的是**当前**契约）:
  *   1. 解析: 限定符可出现在 decl-specifier、基类型与 `*` 之间、`*` 与名字之间,
  *      以及 typedef / typeof / cast / 结构体字段 / 函数指针声明符等位置; 六个段名
  *      (fs/gs/cs/ds/es/ss) 都接受 (gcc 只接受 fs/gs, dcc 更宽松 —— 见下面第 4 条)。

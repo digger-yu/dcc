@@ -1246,7 +1246,7 @@ impl LayoutBuilder {
         let mut seg0: Option<OutputSegment> = None;
         let mut seg1: Option<OutputSegment> = None;
         for sec in sections {
-            // :NONE 标记的节不属于任何 LOAD 段
+            // NONE 标记的节不属于任何 LOAD 段
             if sec.load_segment == u8::MAX {
                 continue;
             }

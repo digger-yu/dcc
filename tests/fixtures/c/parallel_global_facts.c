@@ -4,7 +4,7 @@
  *
  * 1. 全局变量的**声明类型**。`uc_tab` 是 `unsigned char[]`、`flag` 是 `_Bool`：
  *    读它们的那条 1 字节加载必须是 `movzbl`。并行 worker 重建 `Codegen` 时如果拿
- *    `Type::Int` 占位，同一条加载会变成 `movsbl`（§11.13 的 N12，与 N1 同一类：
+ *    `Type::Int` 占位，同一条加载会变成 `movsbl`（N12，与 N1 同一类：
  *    程序级事实没有随下行快照走）。
  * 2. **静态局部变量地图**。`counter` / `hist` 的 mangle 名与「实体在 data/bss」的
  *    分派都读 `static_local_map`；worker 里这张表是空的时，函数体会走「懒初始化 +

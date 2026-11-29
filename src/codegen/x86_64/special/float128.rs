@@ -13,7 +13,7 @@
 //
 // SysV AMD64 ABI 的实测真值（`gcc -O0 -S`，见提交说明）：
 //   - `__float128` 分类是 `[Sse, SseUp]` —— `SseUp` 是**前面那个** SSE 寄存器
-//     的高 8 字节，所以一个实参只占**一个** xmm 寄存器：
+//     高 8 字节，所以一个实参只占**一个** xmm 寄存器：
 //     `f(a,b,c,d)` 装 a→xmm0、b→xmm1、c→xmm2、d→xmm3。
 //   - 返回值同样只在 xmm0（16 字节）。
 //   - libgcc 的 TF 例程因此签名是 `__addtf3(xmm0, xmm1) → xmm0`。
@@ -92,7 +92,7 @@ impl Codegen {
     ///
     /// 前置：xmm0 = binary128。
     /// 后置：float/double → xmm0；`long double` → st(0)；整数 → rax
-    ///（128 位整数低 64 在 rax、高 64 在 rdx）。
+    /// （128 位整数低 64 在 rax、高 64 在 rdx）。
     pub fn emit_from_float128(&mut self, dst_ty: &Type) {
         match dst_ty {
             Type::Float128 => {},
@@ -121,7 +121,7 @@ impl Codegen {
             },
             _ => {
                 // 32 位及以下整数：先取 32 位结果，再按符号性扩展到 64 位
-                //（libgcc 返回的 SItype 只保证 eax 的低 32 位）。
+                // （libgcc 返回的 SItype 只保证 eax 的低 32 位）。
                 let unsigned = matches!(
                     dst_ty,
                     Type::UChar | Type::UShort | Type::UInt | Type::Char16 | Type::Char32
@@ -144,7 +144,7 @@ impl Codegen {
     /// 把 16 字节的 binary128 常量放进 `.rodata`，并把它装进 **xmm0**（完整的 16 字节）。
     ///
     /// 用**两条 8 字节指令**而不是一条 `movups`：`movups xmm0, [rip+disp32]`
-    /// 的编码是 `F3 REX.W 0F 10 05 disp32`（9 字节，disp32 在 +5）—— 没有
+    /// 编码是 `F3 REX.W 0F 10 05 disp32`（9 字节，disp32 在 +5）—— 没有
     /// REX.W 时 `F3 0F 10` 是 **movss**（只读 4 字节，静默取到半个常量）。
     /// 而 `float_refs` 通道假定的是「指令 8 字节、disp32 在 +4」
     /// （见 `elf/resolve.rs` 的回填与 `compile_rel` 的 addend `off-4`），

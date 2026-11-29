@@ -646,8 +646,10 @@ pub static BUILTIN_SYMBOLS: &[BuiltinSymbol] = &[
     // 内联 `sub rsp` 完成 (glibc 不导出 alloca 符号, 故不能转发 `call alloca`)。
     ef("__builtin_alloca", VoidPtr, &[ULong], false, Some(VoidPtr)),
     cr("__builtin_clear_padding", Void),
+    // `f`/`l` 后缀就是返回宽度（`libm_builtins::result_type` 同源）：`__builtin_expf`
+    // 记成 Double 会让 C 前端把 xmm0 里的 f32 当 f64 读，浮点结果静默变形。
     cr("__builtin_exp", Double),
-    cr("__builtin_expf", Double),
+    cr("__builtin_expf", Float),
     cr("__builtin_expl", LongDouble),
     cr("__builtin_fmodf", Float),
     cr("__builtin_fmodl", LongDouble),
@@ -659,7 +661,7 @@ pub static BUILTIN_SYMBOLS: &[BuiltinSymbol] = &[
     cr("__builtin_iseqsigf", Int),
     cr("__builtin_iseqsigl", Int),
     cr("__builtin_log", Double),
-    cr("__builtin_logf", Double),
+    cr("__builtin_logf", Float),
     cr("__builtin_logl", LongDouble),
     cr("__builtin_memcmp", Int),
     cr("__builtin_memcmp_eq", Int),
@@ -673,7 +675,7 @@ pub static BUILTIN_SYMBOLS: &[BuiltinSymbol] = &[
     cr("__builtin_printf", Int),
     cr("__builtin_setjmp", Int),
     cr("__builtin_sin", Double),
-    cr("__builtin_sinf", Double),
+    cr("__builtin_sinf", Float),
     cr("__builtin_sinl", LongDouble),
     cr("__builtin_snprintf", Int),
     cr("__builtin_sprintf", Int),

@@ -1,6 +1,6 @@
 // included from tests/integration.rs — not a standalone cargo target
 
-// ===== 冷格外置（`DCC_COLD_OUTLINE`）的执行级与结构级判据 =====
+// 冷格外置（`DCC_COLD_OUTLINE`）的执行级与结构级判据
 //
 // 这一族用例守的是「把一条冷边搬到函数尾」这个动作的语义不变性。发射器是单遍直写，
 // 外置只能「先记下分支体、到函数尾再发」，于是有四类只有跑起来才会暴露的错：
@@ -270,9 +270,11 @@ fn cold_outline_is_off_by_default() {
         exit(s);",
     );
     let (o1, b1) = run_compile_object_env("cold-default-a", &src, "-O2", &[]);
-    let (o2, b2) = run_compile_object_env("cold-default-b", &src, "-O2", &[("DCC_COLD_OUTLINE", "0")]);
+    let (o2, b2) =
+        run_compile_object_env("cold-default-b", &src, "-O2", &[("DCC_COLD_OUTLINE", "0")]);
     assert!(o1.status.success() && o2.status.success(), "编译失败");
     assert_eq!(b1, b2, "默认位与显式关不一致 ⇒ 旋钮在默认路径上漏生效");
-    let (_o3, b3) = run_compile_object_env("cold-default-c", &src, "-O2", &[("DCC_COLD_OUTLINE", "1")]);
+    let (_o3, b3) =
+        run_compile_object_env("cold-default-c", &src, "-O2", &[("DCC_COLD_OUTLINE", "1")]);
     assert_ne!(b1, b3, "旋钮开了产物却没变 ⇒ 冷格通道根本没接上");
 }

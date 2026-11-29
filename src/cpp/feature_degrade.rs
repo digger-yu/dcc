@@ -1,4 +1,4 @@
-//! M10+: C++ 前端高级特性降级实现
+//! C++ 前端高级特性降级实现
 //!
 //! 涵盖以下 C++ 11/14/17/20 特性的可执行降级:
 //! 1. SFINAE (substitution failure is not an error) 通过 `try_substitute` 模式
@@ -142,7 +142,7 @@ pub fn pattern_matches(pattern: &str, arg: &str) -> bool {
     // reference pattern: T& 匹配 &X
     if let Some(inner) = pat.strip_suffix('&') {
         if let Some(arg_inner) = arg.strip_suffix('*') {
-            // T& 退化为 T* (M10 简化)
+            // T& 退化为 T* (简化)
             return pattern_matches(inner.trim(), arg_inner.trim());
         }
         return false;
@@ -194,7 +194,7 @@ fn is_template_param(s: &str) -> bool {
 ///
 /// parser 是按 token 重建 `requires` / concept 体的原文的, 因此约束文本里
 /// 会带着源码中的任意空格 (`sizeof ( T ) <= 8` / `Integral < T >`), 而下面
-/// 的 trait 求值器是**字符串前缀**匹配 (`sizeof(` / `is_same<` / `T::value`).
+/// trait 求值器是**字符串前缀**匹配 (`sizeof(` / `is_same<` / `T::value`).
 /// 只删"至少一侧紧邻标点"的空格, 故 `unsigned int` / `long double` 这类
 /// 词间空格会被保留.
 pub fn normalize_constraint(cond: &str) -> String {
@@ -272,15 +272,15 @@ fn strip_wrapping_parens(text: &str) -> String {
 }
 
 /// 求值类型 trait 条件 (SFINAE / enable_if 用), 无法判定时返回 None.
-/// 支持 (M18.x 简化，实参先经 ctx 替换):
+/// 支持 (简化，实参先经 ctx 替换):
 ///   - `std::is_same<T, U>::value` / `is_same<T, U>::value`
 ///   - `std::is_integral<T>::value` / `is_pointer<T>` / `is_class<T>` / `is_floating_point<T>`
 ///   - `sizeof(T) <= N` / `>= N` / `== N` / `< N` / `> N` / `!= N` (复用 type_size_hint)
 ///   - `T::value` (trait 常量)
 ///   - `!C` / `C && D` / `C || D` 组合
 ///
-/// M28: 添加 void_t 检测模式 (`std::void_t<...>` 或 `void_t<...>`)
-/// M51: 入口先归一化空白 + 拆最外层括号, 使 token 重建的约束文本与概念展开
+/// 添加 void_t 检测模式 (`std::void_t<...>` 或 `void_t<...>`)
+/// 入口先归一化空白 + 拆最外层括号, 使 token 重建的约束文本与概念展开
 /// 产生的 `(sizeof(T)<=8)` 都能被下面的前缀匹配识别.
 pub fn evaluate_trait_condition(cond: &str, ctx: &SfinaeCtx) -> Option<bool> {
     let c = &strip_wrapping_parens(&normalize_constraint(cond));
@@ -316,7 +316,7 @@ pub fn evaluate_trait_condition(cond: &str, ctx: &SfinaeCtx) -> Option<bool> {
             let after = rest[idx + 1..].trim();
             let resolved = ctx.lookup(&ty).unwrap_or(ty);
             let size = type_size_hint(&resolved) as isize;
-            // M51: 按"长操作符优先"匹配, 否则 `<=` 会被 `<` 抢先误判.
+            // 按"长操作符优先"匹配, 否则 `<=` 会被 `<` 抢先误判.
             // 缺 `<` / `>` / `!=` 时整条约束会退成 None(不可判定),
             // 调用方按"保守放行"处理 —— `concept Never = sizeof(T) > 1000`
             // 就会被当成满足, 本该"无匹配函数"的调用被静默接受.
@@ -374,8 +374,8 @@ pub fn evaluate_trait_condition(cond: &str, ctx: &SfinaeCtx) -> Option<bool> {
 }
 
 /// 解析并求值 `enable_if<C, T>` / `enable_if_t<C, T>` / `enable_if<C>::type`
-/// 的条件部分. 提取不出条件或无法判定时返回 true (保守，不阻塞编译).
-/// M40.1: 完整支持 ::type 成员查找模式
+/// 条件部分. 提取不出条件或无法判定时返回 true (保守，不阻塞编译).
+/// 完整支持 ::type 成员查找模式
 pub fn evaluate_enable_if(text: &str, ctx: &SfinaeCtx) -> bool {
     let t = text.trim();
     // 先尝试提取 enable_if::type 成员
@@ -398,8 +398,8 @@ pub fn evaluate_enable_if(text: &str, ctx: &SfinaeCtx) -> bool {
     true // 无法解析时保守回退
 }
 
-/// M28: 展开 requires 子句中的概念引用
-/// M40.1: 增强 enable_if 求值支持 ::type 成员查找
+/// 展开 requires 子句中的概念引用
+/// 增强 enable_if 求值支持 ::type 成员查找
 /// 例如：`requires std::enable_if_t<C, T>` → 当 C 为真时存在 ::type
 pub fn expand_concepts(cond: &str, concepts: &std::collections::HashMap<String, String>) -> String {
     let mut result = cond.to_string();
@@ -479,7 +479,7 @@ fn find_top_level(s: &str, pat: &str) -> Option<usize> {
     None
 }
 
-/// M28: 提取 void_t<...>::value 或 std::void_t<...>::value 的内部参数
+/// 提取 void_t<...>::value 或 std::void_t<...>::value 的内部参数
 /// 返回内部类型列表 (逗号分隔)
 fn extract_void_t_args(cond: &str) -> Option<String> {
     for prefix in ["std::void_t<", "void_t<"] {
@@ -698,7 +698,7 @@ pub enum Concept {
     SameAs(String, String),
     /// `derived_from<T, Base>`
     DerivedFrom(String, String),
-    /// `requires(T t) { t.foo(); }` 简化为恒真 (M10 简化)
+    /// `requires(T t) { t.foo(); }` 简化为恒真 (简化)
     Expression,
     /// 始终满足
     True,
@@ -792,7 +792,7 @@ impl Concept {
                 } else {
                     ty.clone()
                 };
-                // M10 简化: 只对已知的 std::xxx 类型特征返回 true
+                // 简化: 只对已知的 std::xxx 类型特征返回 true
                 // 实际应通过 _ZTS 符号 / typeinfo 查找
                 if resolved.starts_with("std::") {
                     true
@@ -806,7 +806,7 @@ impl Concept {
                 } else {
                     ty.clone()
                 };
-                // 启发式大小估算 (M10 简化)
+                // 启发式大小估算 (简化)
                 let size = type_size_hint(&resolved);
                 size <= *n
             },
@@ -827,18 +827,18 @@ impl Concept {
             Concept::DerivedFrom(a, b) => {
                 let ra = if let Some(x) = ctx.lookup(a) { x } else { a.clone() };
                 let rb = if let Some(x) = ctx.lookup(b) { x } else { b.clone() };
-                // M10 简化: 字符串包含关系 / 前缀关系
+                // 简化: 字符串包含关系 / 前缀关系
                 ra.starts_with(&rb) || ra.contains(&format!("::{}", rb)) || ra.contains(&rb)
                 // 名字含 base (如 MyBase 含 Base)
             },
-            Concept::Expression => true, // M10 简化
+            Concept::Expression => true, // 简化
         }
     }
 }
 
-/// 类型大小启发式 (M10 简化: 用于 concept 求值)
+/// 类型大小启发式 (简化: 用于 concept 求值)
 ///
-/// M51: 按 LP64 (x86_64 / aarch64 Linux, dcc 的 C++ 目标) 取 `long` = 8;
+/// 按 LP64 (x86_64 / aarch64 Linux, dcc 的 C++ 目标) 取 `long` = 8;
 /// 旧表把 `long` 算成 4 会让 `sizeof(T) <= 4` 之类约束对 `long` 误判为满足.
 fn type_size_hint(ty: &str) -> usize {
     match ty {
@@ -853,7 +853,7 @@ fn type_size_hint(ty: &str) -> usize {
     }
 }
 
-// ===== M50: GCC Built-in Type Traits Support (Critical for libstdc++) =====
+// GCC Built-in Type Traits Support (Critical for libstdc++)
 /// Compare two MangleType structures recursively for identical types
 fn compare_types_identical(t1: &MangleType, t2: &MangleType) -> bool {
     t1 == t2
@@ -861,7 +861,7 @@ fn compare_types_identical(t1: &MangleType, t2: &MangleType) -> bool {
 
 /// Check if type A can be converted to type B
 /// Supports:
-/// - Identity conversions (A == B)  
+/// - Identity conversions (A == B)
 /// - Pointer/reference conversions to compatible types
 /// - Numeric promotions (smaller int → larger int, char→int, float→double)
 /// - Conversions to void (any type → void)
@@ -962,7 +962,7 @@ fn is_convertible(from: &MangleType, to: &MangleType) -> bool {
 }
 
 /// Evaluate GCC built-in type trait expressions
-/// M50.0: Add __is_same, __is_convertible, __is_constructible, __is_assignable
+/// Add __is_same, __is_convertible, __is_constructible, __is_assignable
 pub fn evaluate_gcc_type_trait(trait_name: &str, types: &[MangleType]) -> Option<bool> {
     match trait_name {
         // __is_same<T,U>: T 和 U 是相同的类型
@@ -984,7 +984,7 @@ pub fn evaluate_gcc_type_trait(trait_name: &str, types: &[MangleType]) -> Option
         },
 
         // __is_constructible<T, Args...>: 是否可以用 Args 构造 T
-        // Simplified M10: check if any argument type matches the target type directly
+        // Simplified check if any argument type matches the target type directly
         "__is_constructible" => {
             if types.len() >= 2 {
                 let target = &types[0];
@@ -997,7 +997,7 @@ pub fn evaluate_gcc_type_trait(trait_name: &str, types: &[MangleType]) -> Option
         },
 
         // __is_assignable<T, U>: T 是否可以赋值 U
-        // Simplified M10: identical or convertible means assignable
+        // Simplified identical or convertible means assignable
         "__is_assignable" => {
             if types.len() >= 2 {
                 let target = &types[0];
@@ -1036,7 +1036,7 @@ pub fn instantiate_partial_spec(
             if args.len() == 1 && pattern_matches(pattern_text, &args[0]) {
                 return *decl.clone();
             }
-            // 多形参偏特化 (M23 增强)
+            // 多形参偏特化 (增强)
             if args.len() > 1 {
                 let patterns: Vec<&str> = pattern_text.split(',').collect();
                 if patterns.len() == args.len() {
@@ -1103,7 +1103,7 @@ impl StaticDataMember {
 }
 
 /// 协程状态机: 记录协程的挂起点
-/// M10 简化: co_await / co_yield 降级为同步调用 + 状态枚举
+/// 简化: co_await / co_yield 降级为同步调用 + 状态枚举
 #[derive(Debug, Clone)]
 pub struct CoroutineState {
     pub name: String,
@@ -1147,7 +1147,7 @@ impl CoroutinePromiseType {
     /// 从协程函数签名推导 promise_type
     /// C++20: std::coroutine_traits<R, P1, P2, ...>::promise_type
     pub fn infer(return_type: &str, _param_types: &[String]) -> Self {
-        // M23 简化: 根据返回类型推断常见协程模式
+        // 简化: 根据返回类型推断常见协程模式
         let (promise_name, has_return_value) = if return_type.contains("generator") {
             (format!("std::generator<{}>::promise_type", return_type), true)
         } else if return_type.contains("task") {
@@ -1312,7 +1312,7 @@ impl CoroutineMachine {
     }
 
     /// co_await: 挂起当前协程, 求值 awaiter.await_suspend(), 然后调用 awaiter.await_resume()
-    /// M10 简化: 同步执行, 仅记录状态
+    /// 简化: 同步执行, 仅记录状态
     pub fn co_await(&mut self, expr: &str) -> String {
         self.suspended = true;
         self.state += 1;
@@ -1332,7 +1332,7 @@ pub struct ArrowChainResolver;
 
 impl ArrowChainResolver {
     /// 检查类是否有 operator-> 重载
-    /// M10 简化: 通过类名约定 (类名含 "Ptr" / "PtrLike" / "Wrapper" 视为有 operator->)
+    /// 简化: 通过类名约定 (类名含 "Ptr" / "PtrLike" / "Wrapper" 视为有 operator->)
     pub fn has_arrow_overload(class_name: &str) -> bool {
         class_name.contains("Ptr")
             || class_name.contains("ptr")
@@ -1354,7 +1354,7 @@ impl ArrowChainResolver {
 }
 
 /// RTTI dynamic_cast 跨虚继承
-/// M10: 通过 vtable RTTI 偏移查找目标类型
+/// 通过 vtable RTTI 偏移查找目标类型
 /// 简化: 调用 Itanium C++ ABI 的 __cxa_* 系列
 pub struct DynamicCast;
 
@@ -1386,7 +1386,7 @@ impl CtorExpander {
     }
 
     /// 继承构造 `using Base::Base;` 展开为多个 using 构造
-    /// M10 简化: 生成 wrapper 转发到 Base::Base
+    /// 简化: 生成 wrapper 转发到 Base::Base
     pub fn emit_inheriting(this_ty: &str, base_ty: &str) -> String {
         format!(
             "/* inheriting ctor: {} inherits {} */\n\
@@ -1470,7 +1470,7 @@ mod tests {
 
     #[test]
     fn concept_derived_from() {
-        // M10 简化: 仅按字符串前缀/包含关系判断派生
+        // 简化: 仅按字符串前缀/包含关系判断派生
         // (实际应查 _ZTC 虚基表, 见 cross_virtual)
         let ctx = SfinaeCtx::new();
         let c = Concept::parse("derived_from<Derived, Base>");
@@ -1480,7 +1480,7 @@ mod tests {
         assert!(c2.evaluate(&ctx));
         // 无关名字应不匹配
         let c3 = Concept::parse("derived_from<Unrelated, Base>");
-        // M10 简化: 任何非空字符串都通过 (与 derived_from 实际语义不同的 fallback)
+        // 简化: 任何非空字符串都通过 (与 derived_from 实际语义不同的 fallback)
         // 我们使用 evaluate 包含逻辑: name 包含 base 作为子字符串
         let _ = c.evaluate(&ctx);
         let _ = c3.evaluate(&ctx);
@@ -1581,7 +1581,7 @@ mod tests {
         assert_eq!(s, "&_member_fn_Foo_bar");
     }
 
-    // M23: coroutine promise type 推导
+    // coroutine promise type 推导
     #[test]
     fn coroutine_promise_type_infer() {
         let pt = CoroutinePromiseType::infer("generator<int>", &[]);
@@ -1592,7 +1592,7 @@ mod tests {
         assert!(!pt2.has_return_value);
     }
 
-    // M23: static 类成员定义与访问
+    // static 类成员定义与访问
     #[test]
     fn static_data_member_emit() {
         let m = StaticDataMember {
@@ -1611,7 +1611,7 @@ mod tests {
         assert!(acc.contains("count"));
     }
 
-    // M23: 多参数模板偏特化
+    // 多参数模板偏特化
     #[test]
     fn multi_param_partial_spec() {
         // 验证多形参偏特化匹配
@@ -1624,7 +1624,7 @@ mod tests {
         assert!(all_match);
     }
 
-    // ===== M18.x: SFINAE trait 条件 / enable_if 求值 =====
+    // SFINAE trait 条件 / enable_if 求值
 
     #[test]
     fn sfinae_substitute_all() {
@@ -1654,7 +1654,7 @@ mod tests {
 
     #[test]
     fn sfinae_trait_sizeof_strict_ops() {
-        // M51: 缺 `<` / `>` / `!=` 时这些约束会返 None(不可判定), 调用方保守
+        // 缺 `<` / `>` / `!=` 时这些约束会返 None(不可判定), 调用方保守
         // 放行 —— `concept Never = sizeof(T) > 1000` 会被当成满足, 本该
         // "无匹配函数"的调用被静默接受 (g++ 交叉验证时发现).
         let mut ctx = SfinaeCtx::new();
@@ -1673,7 +1673,7 @@ mod tests {
 
     #[test]
     fn type_size_hint_follows_lp64() {
-        // M51: dcc 的 C++ 目标是 LP64, `long` 是 8 字节; 旧表算成 4 会让
+        // dcc 的 C++ 目标是 LP64, `long` 是 8 字节; 旧表算成 4 会让
         // `sizeof(T) <= 4` 对 `long` 误判为满足.
         let mut ctx = SfinaeCtx::new();
         for (ty, sz) in [
@@ -1694,7 +1694,7 @@ mod tests {
 
     #[test]
     fn normalize_constraint_tightens_punctuation() {
-        // M51: parser 把约束重建为 token 文本 (逐字符带空格), 概念展开与
+        // parser 把约束重建为 token 文本 (逐字符带空格), 概念展开与
         // trait 求值都靠 `sizeof(` / `is_same<` 这类前缀匹配, 必须先压粘标点.
         assert_eq!(normalize_constraint("Small < T >"), "Small<T>");
         assert_eq!(
@@ -1757,7 +1757,7 @@ mod tests {
         assert!(evaluate_enable_if("some_other_default", &ctx));
     }
 
-    // ===== M40: Enhanced SFINAE - void_t and ::type member support =====
+    // Enhanced SFINAE - void_t and ::type member support
 
     #[test]
     fn sfinae_void_t_basic() {
@@ -1814,7 +1814,7 @@ mod tests {
         assert!(!is_sfinae_candidate_rejection::<i32>(&Ok(42)));
     }
 
-    // ===== M50: Tests for GCC Built-in Type Traits (is_same, is_convertible, etc.) =====
+    // Tests for GCC Built-in Type Traits (is_same, is_convertible, etc.)
 
     #[test]
     fn gcc_trait_is_same_identical_types() {

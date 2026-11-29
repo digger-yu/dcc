@@ -46,3 +46,17 @@ path = "src/fixdep.rs"
 [workspace]
 default-members = ["."]
 members         = []
+
+# clippy 基线：`cargo clippy --all-targets -- -D warnings` 必须零告警（pre-commit 门禁）。
+# 这里只放「本项目的写法本身就是刻意的」几条，其余一律按 clippy 的建议改。
+[lints.clippy]
+# 中文注释按「一句话一行」排版，不跟 clippy 的 markdown 列表续行规则。
+doc_lazy_continuation       = "allow"
+doc_overindented_list_items = "allow"
+# 后端/发射器的分派与递归函数天然参数多、返回类型复杂；抽类型只会让调用点更难读。
+too_many_arguments = "allow"
+type_complexity    = "allow"
+# AST 枚举按值传递：大变体刻意不装箱（Box 会给每次匹配加一层间接）。
+large_enum_variant = "allow"
+# 位布局/寄存器池这类代码要同时索引多个数组，`for i in 0..n` 比 zip 更直白。
+needless_range_loop = "allow"

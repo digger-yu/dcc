@@ -1,6 +1,5 @@
 /* 「值被丢弃的纯读」必须一个字节都不发 —— 内核 context-analysis token 变量的形状。
  *
- * 缺陷现场（report/linux71-dcc-fulltree-build-2026-10-28.md §3.30）：
  * 内核 include/linux/compiler-context-analysis.h:242 的
  * `token_context_lock(name, ...)` 展开成
  *     context_lock_struct(__ctx_lock_##name, ##__VA_ARGS__) {};
@@ -29,7 +28,7 @@
  * 因为只有那一层拿得到**声明**（`VarDecl::quals`）——「丢弃值的纯读能不能整条不发」必须
  * 与「这条读是不是 volatile」同处一层判，否则就会把后者误删（发射器侧试过，实测
  * `(void)(vglob)` 的引用从 1 条变成 0 条，已退回）。-O0 仍会发那一条，而内核不用 -O0 编；
- * 真树的 -O2 判据另拿 `io_uring/tw.o` 的单 TU 回放（见报告 §3.30）。
+ * 真树的 -O2 判据另拿 `io_uring/tw.o` 的单 TU 回放。
  */
 struct __ctx_lock_RCU;
 extern const struct __ctx_lock_RCU *RCU;

@@ -19,7 +19,7 @@
 use super::layout::Layout;
 use crate::codegen::shared::elf::{SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHT_NOBITS};
 
-// ===== PE constants =====
+// PE constants
 
 /// DOS header magic
 const IMAGE_DOS_SIGNATURE: u16 = 0x5A4D; // "MZ"
@@ -180,7 +180,7 @@ pub fn write_pe_exec_x86_64(layout: &Layout) -> Vec<u8> {
         .map(|s| s.virtual_address)
         .unwrap_or(0);
 
-    // ===== Emit =====
+    // Emit
     let total_size = data_start
         + pe_secs_with_offsets
             .iter()

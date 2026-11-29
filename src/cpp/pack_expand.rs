@@ -1,4 +1,4 @@
-//! G12/M52: 函数模板**参数包摊平** (parameter-pack flattening).
+//! 函数模板**参数包摊平** (parameter-pack flattening).
 //!
 //! 单态化的前半段 (`template::substitute_*`) 只做"名字 → 类型"的替换, 它无法
 //! 表达"一个形参变成 N 个形参"这种**结构**变化. 本模块是后半段: 输入已经替换
@@ -372,7 +372,7 @@ fn expand_fn(
     for (vn, ty) in old {
         if let MangleType::VariadicPack(pat) = &ty {
             // parser 约定: `VariadicPack` 的 payload 在**形参类型**位置上是单元素
-            // 的展开模式 (`Args... args` → `VariadicPack([Class("Args")])`).
+            // 展开模式 (`Args... args` → `VariadicPack([Class("Args")])`).
             let pat = match pat.as_slice() {
                 [one] => one.clone(),
                 others => {
@@ -606,7 +606,7 @@ fn expand_list(list: &mut Vec<CppExpr>, ctx: &mut PackCtx) -> Result<(), String>
     Ok(())
 }
 
-// ===== M52: 参数包摊平单元测试 =====
+// 参数包摊平单元测试
 
 #[cfg(test)]
 mod pack_expand_tests {

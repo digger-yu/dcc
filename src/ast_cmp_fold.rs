@@ -8,15 +8,22 @@
 //! 只在 -O1+ 跑，且只折两侧都是常量的表达式，所以默认档位下把调用留进了产物。
 //!
 //! 判据（单一真源在这里，别处不要复制）：
-//!   把比较两侧化成同一整数类型下的线性形式 Σ c_i·x_i + k（x_i 为纯原子表达式），
-//!   再把关系规范成 `Σ terms <= bound` / `>=` / `==` / `!=`，并统一「首项系数为正」
-//!   的取向；两个比较的规范形式相同 ⇒ 恒等 ⇒ 外层 `==`/`!=` 折成常量。
+//!   1. 整数：把比较两侧化成同一整数类型下的线性形式 Σ c_i·x_i + k（x_i 为纯原子
+//!      表达式），再把关系规范成 `Σ terms <= bound` / `>=` / `==` / `!=`，并统一
+//!      「首项系数为正」取向；两个比较的规范形式相同 ⇒ 恒等 ⇒ 外层 `==`/`!=`
+//!      折成常量。
+//!   2. 指针：把两侧规范成「基对象 + 字节偏移」。同基对象、同偏移 ⇒ 地址相等；
+//!      同基对象、不同偏移 ⇒ 地址不等（地址就是基址+偏移，逐字节不同）。
+//!      数组表达式按退化取数组自身地址；零长元素数组的不同下标落在同一偏移，
+//!      因此 `&b[0] != &b[1]` 在空 struct 数组上折成假（与 GCC 一致）。
 //!
 //! 安全边界：
 //!   - 只处理**有符号整数**、且两侧操作数类型相同的比较；
 //!   - 排序类比较（< <= > >=）依赖「有符号不溢出」语义，`-fno-strict-overflow`
 //!     时整遍关闭排序推理（等值推理只用到环公理，wrapping 下仍成立）；
-//!   - 浮点 / 指针 / 可能读 volatile 的原子 / 有副作用的表达式一律放弃；
+//!   - 浮点 / 指针值未知 / 可能读 volatile 的原子 / 有副作用的表达式一律放弃；
+//!   - 指针只做**同一基对象**内的比较：union 成员有别名、跨对象别名无法排除，
+//!     含 VLA 的聚合偏移是运行时值 —— 这些形态直接放弃；
 //!   - 只折外层 `==`/`!=`，不 rewrite 单个比较，改动面最小。
 
 use std::collections::{BTreeMap, HashSet};
@@ -36,9 +43,7 @@ pub fn run(module: &mut Module, strict_overflow: bool) {
     fold_program(prog, &volatiles, strict_overflow);
 }
 
-// ---------------------------------------------------------------------------
 // 原子与线性形式
-// ---------------------------------------------------------------------------
 
 /// 有符号整数类型的规范键；非有符号整数返回 None。
 fn sint_key(ty: &Type) -> Option<&'static str> {
@@ -191,9 +196,7 @@ fn linearize(e: &Expr, volatiles: &HashSet<String>) -> Option<Lin> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 关系规范形式
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RelKind {
@@ -274,9 +277,99 @@ fn rel_key(e: &Expr, volatiles: &HashSet<String>, strict_overflow: bool) -> Opti
     })
 }
 
-// ---------------------------------------------------------------------------
+// 指针地址恒等式
+
+/// 指针或（会退化的）数组类型的比较可以走地址恒等折叠。
+fn pointerish(ty: &Type) -> bool {
+    matches!(ty, Type::Ptr(_) | Type::Array(..))
+}
+
+/// 字面整数（含取负），供下标地址计算用。
+fn const_int(e: &Expr) -> Option<i128> {
+    match e {
+        Expr::Int { v, .. } | Expr::Char { v, .. } => Some(*v),
+        Expr::Unary {
+            op: UnOp::Neg, e, ..
+        } => const_int(e)?.checked_neg(),
+        _ => None,
+    }
+}
+
+/// 指针**值**的规范地址：`&lvalue`、指针转换（地址不变）或数组退化。
+fn ptr_addr_key(e: &Expr, volatiles: &HashSet<String>) -> Option<(String, i128)> {
+    match e {
+        Expr::AddrOf { e: inner, .. } => lvalue_addr_key(inner, volatiles),
+        Expr::Cast { ty, e: inner, .. }
+            if matches!(ty, Type::Ptr(_)) && pointerish(&inner.ty()) =>
+        {
+            ptr_addr_key(inner, volatiles)
+        },
+        _ if matches!(e.ty(), Type::Array(..)) => lvalue_addr_key(e, volatiles),
+        _ => None,
+    }
+}
+
+/// 左值对象的规范地址：变量 / 常量下标元素 / 结构成员。
+///
+/// 偏移单位是字节，算法与后端取地址一致（`Index` 按元素类型尺寸缩放，
+/// `Member` 用布局阶段的 `Field.offset` 加匿名穿透的额外偏移）。
+fn lvalue_addr_key(e: &Expr, volatiles: &HashSet<String>) -> Option<(String, i128)> {
+    match e {
+        Expr::Ident { name, .. } => {
+            if volatiles.contains(&name.name) {
+                return None;
+            }
+            Some((format!("v:{}", name.name), 0))
+        },
+        Expr::Index { arr, idx, .. } => {
+            let i = const_int(idx)?;
+            let elem_ty = e.ty();
+            if elem_ty.has_vla() {
+                return None;
+            }
+            let elem_sz = i128::try_from(elem_ty.size()).ok()?;
+            let (base, off) = ptr_addr_key(arr, volatiles)?;
+            Some((base, off.checked_add(i.checked_mul(elem_sz)?)?))
+        },
+        Expr::Member {
+            expr,
+            field,
+            is_arrow: false,
+            ..
+        } => {
+            let base_ty = expr.ty();
+            if base_ty.has_vla() {
+                return None;
+            }
+            let fields = match &base_ty {
+                Type::Struct(_, fields, _, _, _) => fields,
+                // union 成员地址全部重叠，不能用作身份判据。
+                _ => return None,
+            };
+            let (f, extra) = crate::ast::find_field(fields, &field.name)?;
+            let (base, off) = lvalue_addr_key(expr, volatiles)?;
+            Some((base, off.checked_add(i128::try_from(f.offset + extra).ok()?)?))
+        },
+        Expr::Deref { e: p, .. } => ptr_addr_key(p, volatiles),
+        _ => None,
+    }
+}
+
+/// 两侧都是可静态定址的指针值时，判定地址是否相等；不可判定 → None。
+fn addr_cmp(l: &Expr, r: &Expr, volatiles: &HashSet<String>) -> Option<bool> {
+    if !pointerish(&l.ty()) || !pointerish(&r.ty()) {
+        return None;
+    }
+    let a = ptr_addr_key(l, volatiles)?;
+    let b = ptr_addr_key(r, volatiles)?;
+    if a.0 != b.0 {
+        // 不同基对象：跨对象推理不做（零长对象、别名等边界太多）。
+        return None;
+    }
+    Some(a.1 == b.1)
+}
+
 // volatile 名字收集
-// ---------------------------------------------------------------------------
 
 fn collect_volatiles(prog: &Program) -> HashSet<String> {
     let mut out = HashSet::new();
@@ -323,11 +416,8 @@ fn collect_volatiles_block(b: &Block, out: &mut HashSet<String>) {
 
 fn collect_volatiles_stmt(s: &Stmt, out: &mut HashSet<String>) {
     match s {
-        Stmt::Return { val, .. } => {
-            if let Some(e) = val {
-                collect_volatiles_expr(e, out);
-            }
-        },
+        Stmt::Return { val: Some(e), .. } => collect_volatiles_expr(e, out),
+        Stmt::Return { val: None, .. } => {},
         Stmt::Expr { e, .. } => collect_volatiles_expr(e, out),
         Stmt::If {
             cond, then_, else_, ..
@@ -496,9 +586,7 @@ fn collect_volatiles_designator(d: &Designator, out: &mut HashSet<String>) {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 折叠遍历
-// ---------------------------------------------------------------------------
 
 fn fold_program(prog: &mut Program, volatiles: &HashSet<String>, strict_overflow: bool) {
     for decl in &mut prog.decls {
@@ -529,7 +617,7 @@ fn fold_decl(decl: &mut Decl, volatiles: &HashSet<String>, so: bool) {
     }
 }
 
-fn fold_block(items: &mut Vec<BlockItem>, volatiles: &HashSet<String>, so: bool) {
+fn fold_block(items: &mut [BlockItem], volatiles: &HashSet<String>, so: bool) {
     for item in items.iter_mut() {
         match item {
             BlockItem::Stmt(s) => fold_stmt(s, volatiles, so),
@@ -540,11 +628,8 @@ fn fold_block(items: &mut Vec<BlockItem>, volatiles: &HashSet<String>, so: bool)
 
 fn fold_stmt(s: &mut Stmt, volatiles: &HashSet<String>, so: bool) {
     match s {
-        Stmt::Return { val, .. } => {
-            if let Some(e) = val {
-                fold_expr(e, volatiles, so);
-            }
-        },
+        Stmt::Return { val: Some(e), .. } => fold_expr(e, volatiles, so),
+        Stmt::Return { val: None, .. } => {},
         Stmt::Expr { e, .. } => fold_expr(e, volatiles, so),
         Stmt::If {
             cond, then_, else_, ..
@@ -684,13 +769,16 @@ fn fold_expr(e: &mut Expr, volatiles: &HashSet<String>, so: bool) {
         _ => {},
     }
 
-    // 恒等式折叠：`(关系 A) == (关系 B)` / `!=`，A、B 规范形式相同即常量。
+    // 恒等式折叠：`(关系 A) == (关系 B)` / `!=`，A、B 规范形式相同即常量；
+    // 整数关系推不出时，再看两侧是不是可静态定址的同一对象地址。
     let folded = if let Expr::Binop { op, l, r, span, .. } = e {
         if *op == BinOp::EqEq || *op == BinOp::Ne {
             let is_eq = *op == BinOp::EqEq;
             match (rel_key(l, volatiles, so), rel_key(r, volatiles, so)) {
                 (Some(a), Some(b)) if a == b => Some((i128::from(is_eq), span.clone())),
-                _ => None,
+                _ => {
+                    addr_cmp(l, r, volatiles).map(|same| (i128::from(same == is_eq), span.clone()))
+                },
             }
         } else {
             None
@@ -735,9 +823,7 @@ fn fold_designator(d: &mut Designator, volatiles: &HashSet<String>, so: bool) {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 测试
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -810,5 +896,42 @@ mod tests {
     fn ordering_not_folded_without_strict_overflow() {
         let e = fold_src("int f(int a, int b) { return (a - 1 < b) != (a <= b); }", false);
         assert!(matches!(e, Expr::Binop { op: BinOp::Ne, .. }), "got {e:?}");
+    }
+
+    #[test]
+    fn folds_pointer_address_identities() {
+        // tree-ssa/pr15791-1.c / pr15791-2.c 的七种形态：同对象 + 已知字节偏移。
+        for (decls, body, want) in [
+            ("int b[2];", "return &b[1] != &b[1];", 0),
+            ("int b[2];", "return &b[0] != b;", 0),
+            ("int b[2];", "return b == &b[2];", 0),
+            ("int b[2];", "return b != b;", 0),
+            ("struct S { int b[2]; } x;", "return &x.b[1] == &x.b[0];", 0),
+            ("struct S { int b[2]; } x;", "return x.b != &x.b[0];", 0),
+            ("struct S { int b[2]; } x;", "return &x.b[1] == x.b;", 0),
+            // 空 struct 元素尺寸为 0，不同下标落在同一偏移 ⇒ 地址相等。
+            ("struct E {} eb[2];", "return &eb[0] != &eb[1];", 0),
+            ("int b[2];", "return &b[0] == b;", 1),
+        ] {
+            let src = format!("{decls} int f(void) {{ {body} }}");
+            assert_int(&fold_src(&src, true), want);
+        }
+    }
+
+    #[test]
+    fn keeps_volatile_and_cross_object_pointer_comparisons() {
+        let e = fold_src("volatile int b[2]; int f(void) { return &b[0] != &b[1]; }", true);
+        assert!(matches!(e, Expr::Binop { op: BinOp::Ne, .. }), "got {e:?}");
+        let e = fold_src("int a[2], b[2]; int f(void) { return &a[0] == &b[0]; }", true);
+        assert!(
+            matches!(
+                e,
+                Expr::Binop {
+                    op: BinOp::EqEq,
+                    ..
+                }
+            ),
+            "got {e:?}"
+        );
     }
 }

@@ -18,7 +18,7 @@ fn riscv64_ir_return_add() {
     assert_eq!(u16::from_le_bytes([obj[18], obj[19]]), 243);
 }
 
-// M7 修复: div/mod 真实 RV64M 指令 (div/rem) 替代 0
+// div/mod 真实 RV64M 指令 (div/rem) 替代 0
 // div rd, rs1, rs2: funct7=0000001, funct3=100 (有符号)
 // 后端约定: 非交换运算 lhs=a1, rhs=a0 → div a0, a1, a0
 // 编码 (rd=a0, rs1=a1, rs2=a0): 0x02A5C533 LE = 33 C5 A5 02
@@ -44,7 +44,7 @@ fn riscv64_ir_div_mod_emit_rv64m() {
     assert!(has_div || has_rem, "expected div/rem in riscv64 text");
 }
 
-// M7 修复: 移位真实 sll/sra 替代 0
+// 移位真实 sll/sra 替代 0
 // 后端约定: lhs=a1, shift amount=a0
 // sll a0, a1, a0: funct7=0000000, funct3=001
 //   insn = (10<<20)|(11<<15)|(1<<12)|(10<<7)|0x33 = 0x00A59533 LE = 33 95 A5 00
@@ -69,7 +69,7 @@ fn riscv64_ir_shifts_emit_sll_srl() {
     assert!(has_sll || has_sra, "expected sll/sra in riscv64 text");
 }
 
-// M7 修复: 聚合类型参数按引用传递
+// 聚合类型参数按引用传递
 // 验证: 调函数时,若参数是 local struct, 发射 addi rd, sp, #off
 // addi rd, sp, #off 编码: opcode=0x13, funct3=0, rs1=2 (sp)
 // 重建 insn 后检查: (insn & 0x7F) == 0x13 && (insn>>12)&7 == 0 && (insn>>15)&0x1F == 2
@@ -96,10 +96,10 @@ fn riscv64_aggregate_arg_by_ref() {
             (w[0] as u32) | ((w[1] as u32) << 8) | ((w[2] as u32) << 16) | ((w[3] as u32) << 24);
         (insn & 0x7F) == 0x13 && ((insn >> 12) & 7) == 0 && ((insn >> 15) & 0x1F) == 2
     });
-    assert!(has_addi_sp, "expected addi rd, sp, #off (M7 by-ref aggregate)");
+    assert!(has_addi_sp, "expected addi rd, sp, #off (by-ref aggregate)");
 }
 
-// M8: JAL 范围校验
+// JAL 范围校验
 #[test]
 fn riscv64_jal_range_check() {
     assert!(Riscv64Codegen::jal_offset_in_range(0));
@@ -109,7 +109,7 @@ fn riscv64_jal_range_check() {
     assert!(!Riscv64Codegen::jal_offset_in_range(-(1 << 20) - 1));
 }
 
-// M8: 压缩指令 C.ADDI 编码验证
+// 压缩指令 C.ADDI 编码验证
 // C.ADDI x10, 5: funct3=000, imm[5]=0, rd=10, imm[4:0]=00101, op=01
 // = 0b000_0_01010_00101_01 = 0x0511
 #[test]
@@ -125,7 +125,7 @@ fn riscv64_compressed_c_addi_emit() {
     assert_eq!((insn >> 7) & 0x1f, 10, "rd should be a0 (x10)");
 }
 
-// M8: 双精度 FP D 扩展指令编码
+// 双精度 FP D 扩展指令编码
 // FADD.D fa0, fa0, fa1: funct7=0000001, rs2=11, rs1=10, rd=10
 // insn = 0x02B57553
 #[test]
@@ -140,7 +140,7 @@ fn riscv64_fadd_d_emit() {
     assert_eq!((insn >> 25) & 0x7f, 0x01, "funct7 should be 0000001 (FADD.D)");
 }
 
-// M8: CSR 访问指令 CSRRS 编码
+// CSR 访问指令 CSRRS 编码
 // CSRRS a0, mstatus(0x300), zero: csr=0x300, rs1=0, rd=10
 #[test]
 fn riscv64_csrrs_mstatus_emit() {
@@ -155,7 +155,7 @@ fn riscv64_csrrs_mstatus_emit() {
     assert_eq!((insn >> 20) & 0xfff, 0x300, "csr should be mstatus (0x300)");
 }
 
-// M8: RVV VSETVLI 指令编码
+// RVV VSETVLI 指令编码
 #[test]
 fn riscv64_vsetvli_emit() {
     let triple = crate::cli::TargetTriple::parse("riscv64-linux-gnu").expect("triple");
@@ -168,7 +168,7 @@ fn riscv64_vsetvli_emit() {
     assert_eq!((insn >> 12) & 0x7, 0b111, "funct3 should be 111");
 }
 
-// M8: FENCE 内存屏障编码
+// FENCE 内存屏障编码
 #[test]
 fn riscv64_fence_emit() {
     let triple = crate::cli::TargetTriple::parse("riscv64-linux-gnu").expect("triple");
@@ -180,7 +180,7 @@ fn riscv64_fence_emit() {
     assert_eq!(insn, 0x0ff0000f, "FENCE encoding: 0x0ff0000f");
 }
 
-// M8: MRET 特权返回编码
+// MRET 特权返回编码
 #[test]
 fn riscv64_mret_emit() {
     let triple = crate::cli::TargetTriple::parse("riscv64-linux-gnu").expect("triple");
@@ -192,7 +192,7 @@ fn riscv64_mret_emit() {
     assert_eq!(insn, 0x30200073, "MRET encoding: 0x30200073");
 }
 
-// M8: Zicsr 完整 CSR 指令集测试
+// Zicsr 完整 CSR 指令集测试
 #[test]
 fn riscv64_zicsr_full() {
     let triple = crate::cli::TargetTriple::parse("riscv64-linux-gnu").expect("triple");
@@ -213,7 +213,7 @@ fn riscv64_zicsr_full() {
     assert_eq!(insn2 & 0x7f, 0x73, "CSRRCI opcode=0x73");
 }
 
-// M8: D 扩展完整指令集测试
+// D 扩展完整指令集测试
 #[test]
 fn riscv64_d_extension_full() {
     let triple = crate::cli::TargetTriple::parse("riscv64-linux-gnu").expect("triple");
@@ -257,7 +257,7 @@ fn riscv64_d_extension_full() {
     assert_eq!((insn_le >> 12) & 0x7, 0b000, "FLE.D funct3=000");
 }
 
-// M25: RISC-V va_list 寄存器保存区 单元测试
+// RISC-V va_list 寄存器保存区 单元测试
 // 验证变参函数入口发出 8 条 sd a0..a7, off(sp) 保存指令.
 #[test]
 fn riscv64_va_save_area_stores_a0_through_a7() {
@@ -283,7 +283,7 @@ fn riscv64_va_save_area_stores_a0_through_a7() {
     assert_eq!(sd_count, 8, "expected 8 SD instructions, got {sd_count}");
 }
 
-// M25: RISC-V va_arg 整数路径 单元测试
+// RISC-V va_arg 整数路径 单元测试
 // 验证 gen_va_arg_int 生成运行时偏移读取代码
 #[test]
 fn riscv64_va_arg_int_reads_sequentially_from_save_area() {
@@ -304,7 +304,7 @@ fn riscv64_va_arg_int_reads_sequentially_from_save_area() {
     assert!(cg.code.len() > 20, "expected > 20 bytes of code, got {}", cg.code.len());
 }
 
-// ===== 压缩指令自动选择测试 =====
+// 压缩指令自动选择测试
 
 #[test]
 fn riscv64_compress_addi_to_c_addi() {

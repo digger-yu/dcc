@@ -3,7 +3,6 @@
 // 目的: 让 `__builtin_constant_p(V)` 在"V 是地址被取用的局部、且其地址逃逸点
 // 全部是**已证明不会写该位置**的调用实参"时折叠成 1 (修复 gcc-dg modref-2.c)。
 //
-// 第一性原理:
 //   * 一个指针形参 p 的"被写穿" (mod) 意味: 函数的执行可能通过 p 写它指向的对象。
 //   * 摘要 mods[f][i] 必须是被写形参集的**超集** (漏报 ⇒ 误判某局部未改写 ⇒ 误折
 //     constant_p ⇒ 静默误编译)。因此遍历对拿不准的形态一律保守 (记 opaque)。
@@ -248,9 +247,7 @@ fn collect_asm_ident_names(e: &Expr, facts: &mut BodyFacts) {
         | Expr::PostDec { e: expr, .. }
         | Expr::PreInc { e: expr, .. }
         | Expr::PreDec { e: expr, .. } => collect_asm_ident_names(expr, facts),
-        Expr::Binop { l, r, .. }
-        | Expr::Assign { l, r, .. }
-        | Expr::Comma { l, r, .. } => {
+        Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
             collect_asm_ident_names(l, facts);
             collect_asm_ident_names(r, facts);
         },
@@ -361,10 +358,10 @@ fn scan_expr(e: &Expr, ctx: Ctx, params: &HashMap<String, usize>, facts: &mut Bo
         },
         Expr::Deref { e: inner, .. } => {
             // 解引用的**结果**是 pointee 的值, 不是 inner 指针本身。赋值右值
-            // 的 Ctx::Store 只说明"这个值被存走", 与 inner 指针是否被存无关
+            // Ctx::Store 只说明"这个值被存走", 与 inner 指针是否被存无关
             // (`*a = *b` 的右值 `*b` 只是**读** b 的 pointee)。旧写法把 Store
             // ctx 透传给 note, 于是 `void copy(int *a, int *b) { *a = *b; }`
-            // 的形参 b 被误记成"可能被写" ⇒ 调用点 `copy(&a,&b)` 不再是安全
+            // 形参 b 被误记成"可能被写" ⇒ 调用点 `copy(&a,&b)` 不再是安全
             // 实参 ⇒ modref-5 的 b 无法证明不变。故 note 一律按 Value。
             note(Ctx::Value, ptr_prov(inner, params), facts);
             scan_expr(inner, Ctx::DerefRead, params, facts);
@@ -1001,7 +998,7 @@ fn constp_trace() -> bool {
 /// `int *p = ({ …__inl1$…; … });` —— 形参临时量声明在那个**语句表达式**里，而它
 /// 正是 `__builtin_constant_p(形参)` 唯一的答案来源。旧写法在这里只 `out.push(v)`，
 /// 于是 `.work_tmp/cp3.c` 那一形（内联 + `restart:` 标号的 `__rhashtable_lookup`）
-/// 的临时量连候选表都进不了 ⇒ constp 一律答 0 ⇒ `BUILD_BUG_ON` 变成真引用
+/// 临时量连候选表都进不了 ⇒ constp 一律答 0 ⇒ `BUILD_BUG_ON` 变成真引用
 /// （实测 `fs/xattr.o`/`fs/pidfs.o`/`kernel/events/hw_breakpoint.o` 各留 2–4 条
 /// `__compiletime_assert_473/487`）。
 fn collect_vars_in_block<'a>(b: &'a Block, out: &mut Vec<&'a VarDecl>) {
@@ -1096,7 +1093,7 @@ fn collect_vars_in_expr<'a>(e: &'a Expr, out: &mut Vec<&'a VarDecl>) {
     crate::opt::visit_expr_stmtexprs(e, &mut |items| collect_vars_in_items(items, out));
 }
 
-// ---- __builtin_constant_p 折叠 ----
+// __builtin_constant_p 折叠
 
 /// 把 proven 常量局部替换成字面量 (仅用于 __builtin_constant_p 实参判定)。
 fn subst_proven_locals(e: &Expr, proven: &HashMap<String, i128>) -> Expr {
@@ -1175,7 +1172,7 @@ fn fold_constant_p_expr(e: &mut Expr, proven: &HashMap<String, i128>) {
                             "CONSTP-ZERO| proven({})={:?} arg={:?}",
                             keys.len(),
                             keys,
-                            &args[0]
+                            args[0]
                         );
                     }
                     *e = Expr::Int {
@@ -1291,7 +1288,10 @@ fn fold_constant_p_stmt(s: &mut Stmt, proven: &HashMap<String, i128>) {
         },
         Stmt::Block { b, .. } => fold_constant_p_block(b, proven),
         Stmt::Switch {
-            expr, prelude, cases, ..
+            expr,
+            prelude,
+            cases,
+            ..
         } => {
             fold_constant_p_expr(expr, proven);
             for it in prelude.iter_mut() {
@@ -1329,9 +1329,12 @@ fn fold_constant_p_item(it: &mut BlockItem, proven: &HashMap<String, i128>) {
 }
 
 /// 入口: 对整个 module 跑 IPA modref + 折叠 __builtin_constant_p。
-pub fn run(module: &mut Module, level: u8) {
+///
+/// 返回值是本次算出的全模块摘要（`ModuleFacts.modref` 的独立存储用）；调用方
+/// 不消费时忽略即可。
+pub fn run(module: &mut Module, level: u8) -> HashMap<String, ModRefSummary> {
     if level < 2 {
-        return;
+        return HashMap::new();
     }
     let prog = module.source_mut();
     let (summaries, facts) = compute_summaries(prog);
@@ -1372,4 +1375,5 @@ pub fn run(module: &mut Module, level: u8) {
             }
         }
     }
+    summaries
 }

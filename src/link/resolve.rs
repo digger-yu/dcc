@@ -186,7 +186,7 @@ pub fn resolve_with_config(
     let loader_can_supply = cfg.dynamic_linker.is_some()
         || matches!(cfg.output_kind, super::OutputKind::Relocatable);
 
-    // ----- Pass 0: 检查 --no-undefined-version (使用 cfg.version_table) -----
+    // Pass 0: 检查 --no-undefined-version (使用 cfg.version_table)
     if cfg.no_undefined_version {
         // 收集所有未定义的 name@ver 引用
         let mut undef_refs: Vec<String> = Vec::new();
@@ -304,8 +304,7 @@ pub fn resolve_with_config(
             // 以前这个硬错是**幽灵 UND 条目替它报的**（不在名单里的 libc 名字如
             // `getc_unlocked`/`asprintf` 会先撞进来报错），所以下面这条判据长期被遮蔽；
             // 去掉幽灵条目时它就直接变成静默坏产物。修的是这里，而不是把幽灵留着。
-            let implicit_undef_ok =
-                matches!(cfg.output_kind, OutputKind::PIE | OutputKind::Shared);
+            let implicit_undef_ok = matches!(cfg.output_kind, OutputKind::PIE | OutputKind::Shared);
             if extra_undef_allowed.iter().any(|n| *n == name)
                 || (implicit_undef_ok && is_implicit_undef(name))
                 || (loader_can_supply && is_loader_supplied_undef(name))
@@ -453,14 +452,14 @@ fn is_loader_supplied_undef(name: &str) -> bool {
         // implicit undefined 以让测试编译通过 (运行时由 libc 提供).
         "strcasecmp" | "strncasecmp" | "fma" | "fmaf" | "fmal" |
         "__mulsc3" | "__muldc3" | "__divsc3" | "__divdc3" |
-        // wchar_t 字符串/内存库 (Section 11 P0.1): wcscpy/wcscmp/wcslen/wcschr/
+        // wchar_t 字符串/内存库: wcscpy/wcscmp/wcslen/wcschr/
         // wcsncmp/wcsrchr/wcscat/wmemcpy/wmemmove/wmemset/wmemcmp.
         "wcscpy" | "wcscat" | "wcscmp" | "wcsncmp" | "wcslen" | "wcschr" | "wcsrchr" |
         "wmemcpy" | "wmemmove" | "wmemset" | "wmemcmp" |
-        // POSIX signal (Section 11 P0.2): sigaction / sigaltstack / signal.
+        // POSIX signal: sigaction / sigaltstack / signal.
         // 这些函数由 libc 提供, 列为 implicit undefined 以使 host gcc 链接成功.
         "sigaction" | "sigaltstack" | "signal" |
-        // 复杂数学 (Section 11 P0.3): cproj / cabs / carg 走 libm.
+        // 复杂数学: cproj / cabs / carg 走 libm.
         "cproj" | "cabs" | "carg"
     )
 }

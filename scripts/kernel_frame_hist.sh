@@ -1,6 +1,6 @@
 #!/bin/bash
 # 序言帧大小直方图：只统计每个函数**第一条** sub rsp，用来对比 dcc 与参考编译器
-# 的帧开销（docs/dcc-kernel-build-verify-report.md §5.12）。
+# 帧开销（docs/dcc-kernel-build-verify-report.md）。
 #
 # 用法: bash scripts/kernel_frame_hist.sh <构建树> [对象子目录...]
 #   bash scripts/kernel_frame_hist.sh /root/pvh-lmc kernel mm lib

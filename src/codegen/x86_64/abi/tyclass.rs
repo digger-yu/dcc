@@ -1,5 +1,5 @@
 //! abi/tyclass.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -90,7 +90,7 @@ impl Codegen {
             ty,
             Type::Complex(c) if matches!(&c.base, Type::Float | Type::Double)
         );
-        // P4 V4: `_Imaginary` 标量与同内型实型同 ABI。`_Imaginary long double`
+        // `_Imaginary` 标量与同内型实型同 ABI。`_Imaginary long double`
         // 是 80-bit x87 tbyte, st(0) 返回, 参数走内存 (与 `long double` 对称);
         // `_Imaginary float/double` 走 SSE 单 eightbyte, 不需要独立分类臂。
         let is_imag_ld = matches!(
@@ -191,7 +191,7 @@ impl Codegen {
     }
     pub(crate) fn compute_offset(ty: &Type, member: &str) -> usize {
         let fields = match ty {
-            Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => fields,
+            Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => fields,
             _ => return 0,
         };
         let parts: Vec<&str> = member.split('.').collect();
@@ -240,7 +240,9 @@ impl Codegen {
                     }
                 }
                 if i < parts.len() - 1 {
-                    if let Type::Struct(_, sub, _, _) | Type::Union(_, sub, _, false) = &cur_ty {
+                    if let Type::Struct(_, sub, _, _, _) | Type::Union(_, sub, _, false, _) =
+                        &cur_ty
+                    {
                         current_fields = sub.as_ref().clone();
                     } else {
                         break;
@@ -269,7 +271,7 @@ impl Codegen {
         indices: &[Box<Expr>],
     ) -> (usize, Vec<(usize, Type)>) {
         let fields = match ty {
-            Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => fields,
+            Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => fields,
             _ => return (0, Vec::new()),
         };
         let parts: Vec<&str> = member.split('.').collect();
@@ -291,7 +293,10 @@ impl Codegen {
             };
             offset += field.offset + inner_off;
             let mut cur_ty = field.ty.clone();
-            for _ in bracket_part.split(['[', ']']).filter(|s| !s.trim().is_empty()) {
+            for _ in bracket_part
+                .split(['[', ']'])
+                .filter(|s| !s.trim().is_empty())
+            {
                 let elem = match &cur_ty {
                     Type::Array(elem, _) => elem.base.clone(),
                     _ => break,
@@ -308,7 +313,7 @@ impl Codegen {
                 cur_ty = elem;
             }
             if i + 1 < parts.len() {
-                if let Type::Struct(_, sub, _, _) | Type::Union(_, sub, _, false) = &cur_ty {
+                if let Type::Struct(_, sub, _, _, _) | Type::Union(_, sub, _, false, _) = &cur_ty {
                     current_fields = sub.as_ref().clone();
                 } else {
                     break;
@@ -330,7 +335,7 @@ impl Codegen {
                 other => other,
             };
             match struct_ty {
-                Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => {
+                Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => {
                     find_field(fields, &field.name).and_then(|(f, _)| f.bit_width)
                 },
                 _ => None,
@@ -341,7 +346,7 @@ impl Codegen {
     }
     pub(crate) fn find_offsetof_field_type(ty: &Type, member: &str) -> Type {
         let fields = match ty {
-            Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => fields,
+            Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => fields,
             _ => return Type::Int,
         };
         let parts: Vec<&str> = member.split('.').collect();
@@ -355,7 +360,8 @@ impl Codegen {
             };
             if let Some((field, _)) = find_field(current_fields, name) {
                 result_ty = field.ty.clone();
-                if let Type::Struct(_, sub, _, _) | Type::Union(_, sub, _, false) = &field.ty {
+                if let Type::Struct(_, sub, _, _, _) | Type::Union(_, sub, _, false, _) = &field.ty
+                {
                     current_fields = sub.as_ref();
                 }
             }
@@ -503,9 +509,9 @@ impl Codegen {
             // rep movsb
         }
     }
-    /// 号 → 64 位裸规范名。名字表只有一份（`abi/regnames.rs::bare_name_of_num`，
-    /// Phase 6.1 的后半）。这里以前是它的又一份副本，而且 `0..15` 之外**静默折成
-    /// "rax"** —— 那是把「无此号」变成一个合法寄存器（与 §11.15 担心的同一个形状）。
+    /// 号 → 64 位裸规范名。名字表只有一份（`abi/regnames.rs::bare_name_of_num`）。
+    /// 这里以前是它的又一份副本，而且 `0..15` 之外**静默折成 "rax"** —— 那是把
+    /// 「无此号」变成一个合法寄存器。
     /// 现在查不到就是 `None`，由调用方点名（见 `asm_reg_name_or_report`）。
     pub(crate) fn gp_reg_name(idx: u8) -> Option<&'static str> {
         crate::codegen::x86_64::abi::regnames::bare_name_of_num(idx, 64)
@@ -576,7 +582,7 @@ impl Codegen {
     pub(crate) fn mask_imm_to_type(v: i128, ty: &Type) -> i128 {
         let (bits, signed) = match ty {
             // `_Bool` 不是「无符号 8 位整数」：C11 6.3.1.2p1 的结果是 `(v != 0)`。
-            // 按宽度截断会把 0x200 折成 0（§5.30：`static _Bool g = 512;` 的
+            // 按宽度截断会把 0x200 折成 0（`static _Bool g = 512;` 的
             // 静态初始化与 SSA 常量折叠都走这里）。
             Type::Bool => return if v != 0 { 1 } else { 0 },
             Type::Char | Type::SChar => (8, true),
@@ -690,7 +696,7 @@ impl Codegen {
         if matches!(ty, Type::LongDouble) {
             return false;
         }
-        // P4 V4: `_Imaginary long double` 与 `long double` 对称 — st(0) 返回,
+        // `_Imaginary long double` 与 `long double` 对称 — st(0) 返回,
         // 参数走内存 (force_memory 已置位)。
         if matches!(ty, Type::Imaginary(i) if matches!(&i.base, Type::LongDouble)) {
             return false;
@@ -714,7 +720,7 @@ impl Codegen {
         }
     }
     /// 一条**左值表达式**的最终访问需要哪个段前缀：沿 `Deref`/`Index`/`Member`/`Cast`
-    /// 的基址链下潜，取第一个 pointee 带 `__seg_gs`/`__seg_fs` 的指针。
+    /// 基址链下潜，取第一个 pointee 带 `__seg_gs`/`__seg_fs` 的指针。
     ///
     /// 单一入口。所有「先算地址、再访问内存」的站点（语义层 `materialize_address`、
     /// 解引用、下标/成员的旧路径、inc/dec、聚合写入）都必须走它，而不是各自只瞥
@@ -893,7 +899,7 @@ impl Codegen {
         }
     }
     /// `Self::rex()` 恒返回 ≥0x40，因此「一个字段都不用扩」时它给出的是一枚**不扩任何字段
-    /// 的裸前缀**。它不改变语义，但会被 objdump 标成 `rex add %ebx,%eax` —— 那是多余位的
+    /// 裸前缀**。它不改变语义，但会被 objdump 标成 `rex add %ebx,%eax` —— 那是多余位的
     /// 唯一读数，也是下一个人照抄的源头。这个助手把「按需才发」集中到一处。
     ///
     /// 8 位上下文**不走这里**：%spl/%bpl/%sil/%dil（字段值 4..7）需要的是「存在 REX」，

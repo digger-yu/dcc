@@ -16,13 +16,13 @@
 /// C++ runtime 所需的外部符号
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CxxRuntimeSymbol {
-    // --- 基础 runtime ---
+    // 基础 runtime
     /// `__cxa_pure_virtual`
     PureVirtual,
     /// `__cxa_atexit`
     AtExit,
 
-    // --- 静态初始化 guard ---
+    // 静态初始化 guard
     /// `__cxa_guard_acquire`
     GuardAcquire,
     /// `__cxa_guard_release`
@@ -30,7 +30,7 @@ pub enum CxxRuntimeSymbol {
     /// `__cxa_guard_abort`
     GuardAbort,
 
-    // --- operator new / delete ---
+    // operator new / delete
     /// `operator new(size_t)`
     New,
     /// `operator delete(void*)`
@@ -41,7 +41,7 @@ pub enum CxxRuntimeSymbol {
     DeleteArray,
     /// placement new 不需要 runtime 调用（只是 cast）
 
-    // --- 异常 ---
+    // 异常
     /// `__cxa_allocate_exception`
     AllocException,
     /// `__cxa_free_exception`
@@ -61,7 +61,7 @@ pub enum CxxRuntimeSymbol {
     /// cleanup-only 区域必须有它才能既执行本帧析构又不吞掉异常。
     UnwindResume,
 
-    // --- RTTI ---
+    // RTTI
     /// `__cxa_bad_cast`
     BadCast,
     /// `__cxa_bad_typeid`
@@ -69,7 +69,7 @@ pub enum CxxRuntimeSymbol {
     /// `__dynamic_cast`
     DynamicCast,
 
-    // --- Chrono (C++17) ---
+    // Chrono (C++17)
     /// `dccpp_dur_free`
     ChronoDurFree,
     /// `dccpp_tp_free`
@@ -81,7 +81,7 @@ pub enum CxxRuntimeSymbol {
     /// `dccpp_hrclock_now`
     ChronoHrClockNow,
 
-    // --- Threading / Mutex (C++11) ---
+    // Threading / Mutex (C++11)
     /// `dccpp_mutex_create`
     ThreadMutexCreate,
     /// `dccpp_mutex_destroy`
@@ -119,14 +119,14 @@ impl CxxRuntimeSymbol {
             Self::BadTypeid => "__cxa_bad_typeid",
             Self::DynamicCast => "__dynamic_cast",
 
-            // --- Chrono (C++17) ---
+            // Chrono (C++17)
             Self::ChronoDurFree => "dccpp_dur_free",
             Self::ChronoTpFree => "dccpp_tp_free",
             Self::ChronoSysClockNow => "dccpp_sysclock_now",
             Self::ChronoSteadyClockNow => "dccpp_steadyclock_now",
             Self::ChronoHrClockNow => "dccpp_hrclock_now",
 
-            // --- Threading / Mutex (C++11) ---
+            // Threading / Mutex (C++11)
             Self::ThreadMutexCreate => "dccpp_mutex_create",
             Self::ThreadMutexDestroy => "dccpp_mutex_destroy",
             Self::ThreadMutexLock => "dccpp_mutex_lock",

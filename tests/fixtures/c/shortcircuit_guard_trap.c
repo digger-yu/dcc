@@ -1,6 +1,6 @@
 /* 夹具：短路运算符**不被求值的那一侧**，以及「常量存进局部 → 跨过有 goto 指向的标号后代回」。
  *
- * 两条独立现场（§5.0o）：
+ * 两条独立现场：
  *   1) `include/linux/jump_label.h` 的 `static_key_enabled()` 写成
  *      `if (!types_compatible_p(…) && !types_compatible_p(…) && !types_compatible_p(…))
  *              ____wrong_branch_error();` —— 第一个 `!` 折成 0 之后，按 C11 6.5.13 右侧

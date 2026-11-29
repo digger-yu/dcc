@@ -1,6 +1,6 @@
 // src/incremental.rs - 增量编译: 源文件哈希 + 目标文件更新检查
 //
-// 第一性原理: 编译是纯函数 (源 + 标志 -> 目标). 若输入未变, 输出无需重算.
+// 编译是纯函数 (源 + 标志 -> 目标). 若输入未变, 输出无需重算.
 // 实现: 对 (源内容, 相关编译标志) 计算哈希, 与缓存对比; 命中则跳过编译.
 
 use std::collections::hash_map::DefaultHasher;
@@ -321,6 +321,51 @@ pub fn should_use_incremental(cfg: &Config, input: &Path) -> bool {
     true
 }
 
+/// 把「当前这个编译器二进制」的身份混进任意 hasher。**只留一份实现**：compile 缓存
+/// （本模块 `compute_fingerprint`）与 include 预处理缓存（`preproc.rs::hash_macro_state`）
+/// 都必须带这一层。
+///
+/// 为什么必须：指纹原本只覆盖「源内容 + 影响输出的选项」，于是改一行前端/codegen 重编
+/// dcc 之后，全树仍会命中上一版编译器写下的条目。两个实测现场：
+///   * 修好解析器缺陷、`make clean` 重跑，产物里还是旧编译器的字节（几千条旧条目）；
+///   * 修好预处理器「宏体内跨行注释」的缺陷后，真树仍报同一个错 —— 因为 `~/.dcc` 里 12 GB
+///     旧预处理输出在回放。当时只能手删缓存目录；而「记得手动清缓存」是纪律条款不是机制，
+///     目标要求「每一个字节都由当前这版 dcc 产生」，所以必须自动化。
+///
+/// 取**内容**而不是 size+mtime。两条都有实测代价：
+///   * 想要的判据是「字节相同的编译器 ⇒ 产物字节相同 ⇒ 缓存可继续用」。mtime 给不出这个
+///     判据，而且反向也不成立：按 用 `install -m 0755` 把 `target/release/dcc` 装成
+///     全树只读快照时，两个文件 md5 逐字相同、mtime 不同一 ⇒ 12 GB 预处理缓存整批作废。
+///     量到的代价：一个内核 TU 冷读 46.2 s、同一份输出命中缓存 0.8 s；~1 万个对象就是
+///     几十小时纯重复劳动（本机实测：`/tmp/twice.sh`）。
+///   * 读一次 12 MB 是毫秒级（`[u8]` 的 `Hash` 走 `write` 批量路径，不是逐字节），相对
+///     它省下的一次全树重预处理可以忽略。
+/// 拿不到就退回 size + mtime（只少一层精度，与旧行为一致），再拿不到就不混这一项。
+pub fn hash_compiler_binary<H: std::hash::Hasher>(hasher: &mut H) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    if let Ok(bytes) = fs::read(&exe) {
+        bytes.hash(hasher);
+        return;
+    }
+    if let Ok(md) = fs::metadata(&exe) {
+        md.len().hash(hasher);
+        if let Ok(t) = md.modified() {
+            match t.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => {
+                    d.as_secs().hash(hasher);
+                    d.subsec_nanos().hash(hasher);
+                },
+                Err(_) => {
+                    // 系统时钟早于 epoch：拿不到单调可用的读数，这一层保护本轮不生效
+                    0u64.hash(hasher);
+                },
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,6 +442,8 @@ mod tests {
             as_options: vec![],
             m32: false,
             m16: false,
+            // `-mregparm` 加入 `Config` 后夹具跟着补齐（只补字段，不改用例语义）。
+            mregparm: None,
             parallel_codegen: false,
             jobs: None,
             permissive: false,
@@ -634,48 +681,5 @@ mod tests {
 
         let _ = fs::remove_file(&src);
         let _ = fs::remove_file(&out);
-    }
-}
-
-/// 把「当前这个编译器二进制」的身份混进任意 hasher。**只留一份实现**：compile 缓存
-/// （本模块 `compute_fingerprint`）与 include 预处理缓存（`preproc.rs::hash_macro_state`）
-/// 都必须带这一层。
-///
-/// 为什么必须：指纹原本只覆盖「源内容 + 影响输出的选项」，于是改一行前端/codegen 重编
-/// dcc 之后，全树仍会命中上一版编译器写下的条目。两个实测现场：
-///   * 修好解析器缺陷、`make clean` 重跑，产物里还是旧编译器的字节（几千条旧条目）；
-///   * 修好预处理器「宏体内跨行注释」的缺陷后，真树仍报同一个错 —— 因为 `~/.dcc` 里 12 GB
-///     的旧预处理输出在回放。当时只能手删缓存目录；而「记得手动清缓存」是纪律条款不是机制，
-///     目标要求「每一个字节都由当前这版 dcc 产生」，所以必须自动化。
-///
-/// 取**内容**而不是 size+mtime。两条都有实测代价：
-///   * 想要的判据是「字节相同的编译器 ⇒ 产物字节相同 ⇒ 缓存可继续用」。mtime 给不出这个
-///     判据，而且反向也不成立：按 §5.0e 用 `install -m 0755` 把 `target/release/dcc` 装成
-///     全树只读快照时，两个文件 md5 逐字相同、mtime 不同一 ⇒ 12 GB 预处理缓存整批作废。
-///     量到的代价：一个内核 TU 冷读 46.2 s、同一份输出命中缓存 0.8 s；~1 万个对象就是
-///     几十小时纯重复劳动（本机实测：`/tmp/twice.sh`）。
-///   * 读一次 12 MB 是毫秒级（`[u8]` 的 `Hash` 走 `write` 批量路径，不是逐字节），相对
-///     它省下的一次全树重预处理可以忽略。
-/// 拿不到就退回 size + mtime（只少一层精度，与旧行为一致），再拿不到就不混这一项。
-pub fn hash_compiler_binary<H: std::hash::Hasher>(hasher: &mut H) {
-    let Ok(exe) = std::env::current_exe() else { return };
-    if let Ok(bytes) = fs::read(&exe) {
-        bytes.hash(hasher);
-        return;
-    }
-    if let Ok(md) = fs::metadata(&exe) {
-        md.len().hash(hasher);
-        if let Ok(t) = md.modified() {
-            match t.duration_since(std::time::UNIX_EPOCH) {
-                Ok(d) => {
-                    d.as_secs().hash(hasher);
-                    d.subsec_nanos().hash(hasher);
-                },
-                Err(_) => {
-                    // 系统时钟早于 epoch：拿不到单调可用的读数，这一层保护本轮不生效
-                    0u64.hash(hasher);
-                },
-            }
-        }
     }
 }

@@ -1,4 +1,4 @@
-// 第 18 轮（续 20）：wide-int / poly_int 的**转换**族（四根因各钉一形）。
+// 第 18 轮（续 20）：wide-int / poly_int 的**转换**族（五根因各钉一形）。
 //
 // 真源 `gcc/wide-int.h` / `gcc/tree.h`：
 //   1. `tree.h:6400-6409` 的同名重载 —— `tree_to_wide_ref to_wide (const_tree)`
@@ -13,8 +13,12 @@
 //      ([over.match.best]/2 要求按逐位等级取支配者，声明序/注入序不算数)。
 //   4. `wide-int.h:1057-1105` 的 `wide_int_ref_storage<SE,HDP>` 与
 //      `tree.h:6649` 的 `poly_int` 转换构造 —— 引用绑定要物化临时量。
+//   5. `value-range.h:1044-1048 / 1348-1352` 的成员调用实参转换：
+//      `contains_p (wi::to_wide (cst))` 要把 ref-storage 临时量转成 `wide_int`，
+//      同名 `contains_p(tree)` 与 `contains_p(const wide_int&)` 还是一元重载；
+//      dot / arrow / 继承 / 成员体内非限定调用都必须登记同一枚构造需求。
 //
-// 两编译器都必须逐值相同地打印 `42 5 2 42 2 5 / 42 5`。
+// 两编译器都必须逐值相同地打印 `42 5 2 42 2 5 / 42 5 / 42 5 42 5`。
 
 #include <stdio.h>
 
@@ -36,6 +40,15 @@ struct int_storage
   template <typename T> int_storage (const T &x) : p (x.p) {}
 };
 
+// 成员调用用独立存储类，避免前面的 wide_int 初始化提前物化同一枚构造。
+struct member_int_storage
+{
+  unsigned long *p;
+  member_int_storage () : p (0) {}
+  member_int_storage (unsigned long *q) : p (q) {}
+  template <typename T> member_int_storage (const T &x) : p (x.p) {}
+};
+
 template <typename storage>
 struct generic_wide_int : storage
 {
@@ -46,6 +59,7 @@ struct generic_wide_int : storage
 };
 
 typedef generic_wide_int<int_storage> wide_int;
+typedef generic_wide_int<member_int_storage> member_wide_int;
 typedef generic_wide_int<ref_storage<false> > wide_int_ref;
 typedef const generic_wide_int<ref_storage<false, false> > tree_to_wide_ref;
 
@@ -130,6 +144,21 @@ emit (const wide_int_ref &wi, FILE *file)
   fprintf (file, "%lu", *wi.p);
 }
 
+struct tree_node
+{
+};
+
+struct reader
+{
+  int read (const member_wide_int &wi) { return (int) *wi.p; }
+  int read (const tree_node *) { return -1; }
+  int read_unqualified (const wide_int_r &wi) { return read (wi); }
+};
+
+struct derived_reader : reader
+{
+};
+
 int
 main ()
 {
@@ -150,7 +179,12 @@ main ()
   wide_int_r r1 (to_offset_ref (&first), 0u);
   wide_int_r r2 (to_widest_ref (&second), 0u);
 
-  printf ("%lu %lu %c %lu %c %lu / %lu %lu\n",
-          *wi.p, *w2.p, buf[0], first, '0' + *r1.p % 10, *r2.p, *r1.p, *r2.p);
+  reader r;
+  reader *rp = &r;
+  derived_reader dr;
+
+  printf ("%lu %lu %c %lu %c %lu / %lu %lu / %d %d %d %d\n",
+          *wi.p, *w2.p, buf[0], first, '0' + *r1.p % 10, *r2.p, *r1.p, *r2.p,
+          r.read (r1), rp->read (r2), dr.read (r1), r.read_unqualified (r2));
   return 0;
 }

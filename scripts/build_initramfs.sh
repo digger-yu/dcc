@@ -24,7 +24,7 @@ echo "busybox: $BUSYBOX"
 echo "dcc:     $DCC_BIN"
 echo "output:  $OUTPUT"
 
-# --- 前置检查 -----------------------------------------------------------
+# 前置检查
 if [[ "$USE_DCC_INIT" == 1 ]]; then
     if [[ ! -x "$DCC_BIN" ]]; then
         echo "FAIL: neither busybox ($BUSYBOX) nor dcc ($DCC_BIN) available"
@@ -45,12 +45,12 @@ for tool in cpio gzip; do
     fi
 done
 
-# --- 清理并创建目录结构 --------------------------------------------------
+# 清理并创建目录结构
 rm -rf "$ROOTFS"
 mkdir -p "$ROOTFS"/{bin,dev,proc,sys,etc}
 
-# --- 复制 busybox --------------------------------------------------------
-# --- 复制 busybox（或用 dcc 编静态 init） ---------------------------------
+# 复制 busybox
+# 复制 busybox（或用 dcc 编静态 init）
 if [[ "$USE_DCC_INIT" == 1 ]]; then
     # `-static`：initramfs 里没有动态 loader，必须自包含。
     # 这个旗标本轮才在 dcc 里真正落地（此前被解析但静默忽略，产物仍是动态 ELF）。
@@ -65,10 +65,10 @@ else
     cp "$BUSYBOX" "$ROOTFS/bin/busybox"
     chmod 755 "$ROOTFS/bin/busybox"
 
-    # --- 创建符号链接 --------------------------------------------------------
+    # 创建符号链接
     ln -sf busybox "$ROOTFS/bin/sh"
 
-    # --- 生成 /init 脚本 -----------------------------------------------------
+    # 生成 /init 脚本
     cat > "$ROOTFS/init" << 'INITEOF'
 #!/bin/sh
 # DCC minimal initramfs init — 验证内核成功到达用户空间
@@ -85,11 +85,11 @@ INITEOF
     chmod 755 "$ROOTFS/init"
 fi
 
-# --- 打包为 cpio.gz ------------------------------------------------------
+# 打包为 cpio.gz
 cd "$ROOTFS"
 find . | cpio -H newc -o --quiet | gzip -9 > "$OUTPUT"
 
-# --- 验证产物 ------------------------------------------------------------
+# 验证产物
 size=$(stat -c%s "$OUTPUT" 2>/dev/null || stat -f%z "$OUTPUT" 2>/dev/null)
 echo "PASS: initramfs built ($size bytes): $OUTPUT"
 

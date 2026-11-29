@@ -1,10 +1,9 @@
-//!# Copyright (C) 2025 DCC Project
-//!# MIT License - See LICENSE file for details
+//! # Copyright (C) 2025 DCC Project
+//! # MIT License - See LICENSE file for details
 
 // src/codegen/shared/types.rs - 共享类型系统
-// Phase C: 数据驱动代码生成架构重构
 //
-// 第一性原理：类型提升规则在所有 ISA 后端中都是相同的
+// 类型提升规则在所有 ISA 后端中都是相同的
 // 目标：提取通用类型逻辑，减少重复代码
 
 use crate::ast::Type;

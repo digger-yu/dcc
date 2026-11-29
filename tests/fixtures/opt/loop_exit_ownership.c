@@ -1,6 +1,6 @@
 /* 多出口循环「出口所有权」逐形实测夹具（第一版：打印形态，期望值取自 gcc 实测）。
  *
- * 逐形覆盖 docs/wp_multi_exit_loop.md §2.1 的 S1–S15 与对抗样本 T1–T6：
+ * 逐形覆盖下列 21 种形态与对抗样本：
  * 体内 return / return+break / 多个 break 合并 / continue-only / 旋转 do-while
  * （节点头即分支点）/ 无限循环 / break 落到零语句桩块 / 循环内 switch 的 case 出边 /
  * 多前驱 return 块。

@@ -1,8 +1,8 @@
 // included from tests/integration.rs — not a standalone cargo target
 
-// ===== 帧槽事实 / 屏障重划 / 非局部控制流护栏 的「能变红」判据（方案 §5）=====
+// 帧槽事实 / 屏障重划 / 非局部控制流护栏的「能变红」判据
 //
-// 这一族对应方案 §5 点名的五条用例。每条都把「红法」写在头上的注释里，因为一条永远
+// 这一族对应方案点名的五条用例。每条都把「红法」写在头上的注释里，因为一条永远
 // 不会红的判据比没有判据更糟：它会让后面的轮次以为自己被保护过。
 //
 //   1. `raw_facts_survive_after_raw_insn`（S1 facts 层）
@@ -13,7 +13,7 @@
 //   3. `slot_fact_crosses_join_label`（S2 A2 的落空继承那一臂）
 //   4. `slot_fact_not_kept_at_loop_head`（A2 的反面：循环头必须重载）
 //      3 与 4 必须同时存在：只写 3，实现会顺手把所有标签都继承掉。
-//   5. `nonlocal_home_longjmp_ext`（§4.1）
+//   5. `nonlocal_home_longjmp_ext`
 //      红法：把 `__builtin_setjmp`/`__builtin_longjmp` 从 `RETURNS_TWICE_NAMES` 删掉
 //      ⇒ 值判据与结构判据同时变红。
 //
@@ -55,9 +55,20 @@ fn raw_facts_survive_after_raw_insn() {
         "关掉 R_RAW 之后帧载入没有变多（关 {n_off} / 开 {n_on}）⇒ S1 补全的写集其实没有被 \
          任何热路径用到，本条判据会永远绿；这时应当删掉这一位而不是留着它"
     );
+    // 载入必须**真的**少一截（不是一次换一条的偶然）：开启转发后这两臂的读数分别是
+    // 62/54 与 115/107，两次都稳定差 8；门槛写 6 是为了留一点形状漂移的余地，
+    // 仍能把「转发只顶掉一条 mov」那种假收益挡在外面。
     assert!(
-        insn_count(&on) < insn_count(&off),
-        "R_RAW 不减少总指令数（关 {} / 开 {}）",
+        n_off - n_on >= 6,
+        "R_RAW 的收益太小（关 {n_off} / 开 {n_on}）：这条事实大概只顶掉了一两条 mov\n"
+    );
+    // 总指令条数只钉**上界**：转发一次帧载入有时是把它换成一条寄存器间 `movq`
+    //（实测开启后 `bootstrap_selftest.c` 里 `mov -160(%r13), %rcx` → `movq %rax, %rcx`
+    // 一条换一条，总数不变），所以「必须严格变少」不是这条事实的性质。
+    // 反过来「变多」必然是错的（放宽只能少发），所以严格方向仍然是红法。
+    assert!(
+        insn_count(&on) <= insn_count(&off),
+        "R_RAW 反而增加了总指令数（关 {} / 开 {}）",
         insn_count(&off),
         insn_count(&on)
     );
@@ -99,13 +110,23 @@ int main(void) {
     let gcc = run_gcc_cross_check("a1-equiv", SRC);
     for (lvl, tag) in [("-O0", "O0"), ("-O1", "O1"), ("-O2", "O2"), ("-O3", "O3")] {
         for (rules, name) in [(A1_ON, "a1"), (DEF_NOW, "base")] {
-            let (o, e) = run_compile_and_run_env(&format!("a1-{tag}-{name}"), SRC, &[lvl], &[("DCC_BLOCKOPT_RULES", rules)]);
-            assert!(o.status.success(), "{lvl}/{name} 编译失败: {}", String::from_utf8_lossy(&o.stderr));
+            let (o, e) = run_compile_and_run_env(
+                &format!("a1-{tag}-{name}"),
+                SRC,
+                &[lvl],
+                &[("DCC_BLOCKOPT_RULES", rules)],
+            );
+            assert!(
+                o.status.success(),
+                "{lvl}/{name} 编译失败: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
             assert_eq!(run_exe(&e), gcc, "{lvl} 开 {name} 档算出与 gcc 不同的结果");
         }
     }
     // 门控不变量：关 A1 必须与今天逐字节相同（否则 5454 组合的门关档就漂了）。
-    let base = compile_asm_text_with_env("a1-base", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", DEF_NOW)]).0;
+    let base =
+        compile_asm_text_with_env("a1-base", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", DEF_NOW)]).0;
     let a1 = compile_asm_text_with_env("a1-on", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", A1_ON)]).0;
     let (b, a) = (frame_loads_in_asm(&base), frame_loads_in_asm(&a1));
     assert!(
@@ -128,7 +149,8 @@ int run(int n) {
 }
 int main(void) { return run(3) == 106 ? 0 : 1; }
 "#;
-    let base = compile_asm_text_with_env("a2-base", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", DEF_NOW)]).0;
+    let base =
+        compile_asm_text_with_env("a2-base", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", DEF_NOW)]).0;
     let a2 = compile_asm_text_with_env("a2-on", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", A2_ON)]).0;
     let gcc = run_gcc_cross_check("a2-equiv", SRC);
     assert_eq!(run_exe_and_check("a2-run", SRC, A2_ON), gcc, "A2 开着就算错值");
@@ -139,7 +161,7 @@ int main(void) { return run(3) == 106 ? 0 : 1; }
     );
 }
 
-/// 判据 3b：多前驱取交那一臂（方案 §8.3-2 要求的「发射后 pass」的另一半天）。
+/// 判据 3b：多前驱取交那一臂（方案要求的「发射后 pass」的另一半天）。
 ///
 /// 形状：两条**前向** `goto` 落进同一个用户标签。那个标签的前驱集在定义它之前已经
 /// 全部数到 ⇒ 可以按取交保留，而不是整体清。反面（循环头/边还没发完）由判据 4 钉。
@@ -187,7 +209,12 @@ int main(void) { return join(1, 3) + join(2, 5) + join(7, 9) >= -3 ? 0 : 1; }
     // 值判据：与 gcc 交叉对拍，两臂都要对。
     let gcc = run_gcc_cross_check("a2j-equiv", SRC);
     for (rules, tag) in [(DEF_NOW, "off"), (A2_ON, "on")] {
-        let (o, e) = run_compile_and_run_env(&format!("a2j-{tag}"), SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", rules)]);
+        let (o, e) = run_compile_and_run_env(
+            &format!("a2j-{tag}"),
+            SRC,
+            &["-O2"],
+            &[("DCC_BLOCKOPT_RULES", rules)],
+        );
         assert!(o.status.success(), "{tag} 编译失败: {}", String::from_utf8_lossy(&o.stderr));
         assert_eq!(run_exe(&e), gcc, "{tag} 档与 gcc 结果不同");
     }
@@ -207,12 +234,13 @@ int run(int n) {
 }
 int main(void) { return run(3) != 0 ? 0 : 1; }
 "#;
-    let base = compile_asm_text_with_env("lh-base", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", DEF_NOW)]).0;
+    let base =
+        compile_asm_text_with_env("lh-base", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", DEF_NOW)]).0;
     let a2 = compile_asm_text_with_env("lh-a2", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", A2_ON)]).0;
     let body = |t: &str| {
         t.split_inclusive("\nrun:")
             .nth(1)
-            .map(|s| frame_loads_in_asm(s))
+            .map(frame_loads_in_asm)
             .unwrap_or_else(|| panic!("夹具里没有 run 的函数体"))
     };
     assert_eq!(
@@ -226,7 +254,7 @@ int main(void) { return run(3) != 0 ? 0 : 1; }
     assert_eq!(run_exe_and_check("lh-run", SRC, A2_ON), gcc, "循环头那一臂算错值");
 }
 
-/// 判据 5：`__builtin_setjmp` 的接收帧不得绑 caller-saved 家（方案 §4.1）。
+/// 判据 5：`__builtin_setjmp` 的接收帧不得绑 caller-saved 家（方案）。
 ///
 /// 快照只存 callee-saved 那六个号（rbx/rbp/r12–r15）与 rsp/r13，而 `__builtin_longjmp`
 /// 只恢复 rsp/r13 再跳 —— 落在 r8/r9 上的家没有任何地方恢复它。
@@ -251,30 +279,32 @@ int main(void) {
 }
 "#;
 
-/// 判据 5：`__builtin_setjmp` 必须被当成二次返回点（方案 §4.1）。
+/// 判据 5：`__builtin_setjmp` 必须被当成二次返回点（方案）。
 ///
 /// 为什么拿「影响域认得」而不是「跳回来值对」做判据：实测叓现一个与本方案无关的
 /// **既有缺陷**——dcc 的 `__builtin_longjmp` 会让 longjmp 之前对全局的写入丢掉
 /// （`thrown = 42; __builtin_longjmp(...)` 之后 `thrown` 读回 0，gcc 是 42；该缺陷在
 /// `DCC_BLOCKOPT=0` 的 -O0 下同样存在，不属本轮任何一条改动）。所以那一部分不能写成
 /// 断言（写了就是把一个已知不成立的期望伪造成“已验证”），已单独立项记进报告。本条只钉
-/// §4.1 真正修的那件事：二次返回点被认出来 ⇒ 接收帧不再有任何寄存器家（包含 r8/r9）。
+/// 真正修的那件事：二次返回点被认出来 ⇒ 接收帧不再有任何寄存器家（包含 r8/r9）。
 #[test]
 fn nonlocal_home_longjmp_ext() {
     // 正面判据：含 `__builtin_setjmp` 的函数必须落进 returns_twice 影响域（被拉出 SSA）。
     // 红法：从 `RETURNS_TWICE_NAMES` 删掉这两个名字 ⇒ 下面那句 assert 立即变红。
-    let (_, err) = compile_asm_text_with_env("lj-bail", LONGJMP_SRC, &["-O2"], &[("DCC_SSA_BAIL", "1")]);
+    let (_, err) =
+        compile_asm_text_with_env("lj-bail", LONGJMP_SRC, &["-O2"], &[("DCC_SSA_BAIL", "1")]);
     assert!(
         err.contains("SSA bail: returns_twice cone (main)"),
         "__builtin_setjmp 没被认成二次返回点，因此它的接收帧仍可绑 caller-saved 家，\n\
-         而快照只存 callee-saved 那六个号 ⇒ 跨 longjmp 就是错值（方案 §4.1）。stderr=\n{err}"
+         而快照只存 callee-saved 那六个号 ⇒ 跨 longjmp 就是错值。stderr=\n{err}"
     );
     // 反面判据（同一个形状换成普通函数）：影响域不是「把所有函数都拉出去」。
     const PLAIN: &str = r#"
 static int mark(int v) { return v + 1; }
 int main(void) { int acc = 7; acc = acc + mark(acc); return acc == 15 ? 0 : 1; }
 "#;
-    let (_, err_plain) = compile_asm_text_with_env("plain-bail", PLAIN, &["-O2"], &[("DCC_SSA_BAIL", "1")]);
+    let (_, err_plain) =
+        compile_asm_text_with_env("plain-bail", PLAIN, &["-O2"], &[("DCC_SSA_BAIL", "1")]);
     assert!(
         !err_plain.contains("returns_twice cone (main)"),
         "不含二次返回点的普通函数也被拉出了影响域 ⇒ 认得判据发成了「全部拒绝」"
@@ -355,7 +385,11 @@ int main(void) { return run(5) > 0 ? 0 : 1; }
         s.lines()
             .filter(|l| l.contains("regionstat"))
             .filter_map(|l| l.split(key).nth(1))
-            .filter_map(|t| t.trim_start_matches('=').split(|c: char| !c.is_ascii_digit()).next())
+            .filter_map(|t| {
+                t.trim_start_matches('=')
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+            })
             .map(|v| v.parse::<u64>().unwrap_or(0))
             .sum()
     };
@@ -401,21 +435,19 @@ int main(void) { return wide(2) > 0 ? 0 : 1; }
         let r = run_exe_and_check(&format!("a3-{tag}"), SRC, rules);
         assert_eq!(r, gcc, "{tag} 档与 gcc 结果不同");
     }
-    let off = compile_asm_text_with_env("a3-off", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", DEF_NOW)]).0;
+    let off =
+        compile_asm_text_with_env("a3-off", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", DEF_NOW)]).0;
     let on = compile_asm_text_with_env("a3-on", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", A3_ON)]).0;
     let (a, b) = (frame_loads_in_asm(&off), frame_loads_in_asm(&on));
-    assert!(
-        b <= a,
-        "开 A3 帧载入变多了（关 {a} / 开 {b}）：容量淘汰不能新增任何一次访存"
-    );
+    assert!(b <= a, "开 A3 帧载入变多了（关 {a} / 开 {b}）：容量淘汰不能新增任何一次访存");
 }
 
-/// 方案 §4.4：`-g` 下的位置必须能分段（loclist），而区内家不得依赖它。
+/// 方案 `-g` 下的位置必须能分段（loclist），而区内家不得依赖它。
 ///
 /// 两件分开的事，本条同时钉住：
 ///   1. **区内家（S4）带 `-g` 可以开工**：本层从不推迟存出（内存一直是权威），单
 ///      `DW_AT_location` 就是正确答案。红法：拿硬互斥把 `-g` 那一档关掉 ⇒ 下面的
-///      `allowed=true` 断言变红（那等于本层还在逃 §4.4，而不是满上它）；
+///      `allowed=true` 断言变红（那等于本层还在逃，而不是满上它）；
 ///   2. **今天确实有分段位置要描述**：延伸池（caller-saved）家在 call 序列里会被存进
 ///      保存槽，那段区间里号里的值会被 callee 破坏。不开 loclist 时 `-g` 产物里根本
 ///      不会有 `.debug_loc`，而调试器在调用期间会读一个错号。
@@ -445,7 +477,7 @@ int main(void) { return run(5) > 0 ? 0 : 1; }
     assert!(!asm_on.is_empty(), "带 -g 编译失败: {err_on}");
     assert!(
         err_on.contains("allowed=true"),
-        "带 -g 时区内家不开工 ⇒ 本层还靠硬互斥逃面，没有真去满足 §4.4"
+        "带 -g 时区内家不开工 ⇒ 本层还靠硬互斥逃面，没有真去满足 loclist 那条要求"
     );
     // 2) 带 -g 且确实有延伸池存/取窗口时，产物里必须有解得开的 `.debug_loc`。
     //    拿仓库里真语料（POOL 满 + 多个跳 call 的活变量才能把家挤到 caller-saved
@@ -485,7 +517,7 @@ int main(void) { return run(5) > 0 ? 0 : 1; }
     assert!(
         sections.contains(".debug_loc"),
         "夹具 {picked} 的 -g 产物里没有 `.debug_loc`，而它确实有延伸池存/取窗口 ⇒ \n\
-         调用期间调试器会读一个被 callee 破坏的号（§4.4 要 loclist 的那个理由）。节表：{sections}"
+         调用期间调试器会读一个被 callee 破坏的号（要 loclist 的那个理由）。节表：{sections}"
     );
     // 区间必须单调且能解（写错地址口径时 readelf 报 unused bytes 或 begin>end）。
     let dump = elf_dump_section(&obj, ".debug_loc");
@@ -505,17 +537,23 @@ int main(void) { return run(5) > 0 ? 0 : 1; }
     );
     // 值判据：开与关、带不带 -g 都算得与 gcc 一样。
     let gcc = run_gcc_cross_check("g-loc-equ", SRC);
-    for (tag, flags, knob) in
-        [("g0", &["-O2", "-g"][..], "1"), ("g1", &["-O2", "-g"][..], "0"), ("g2", &["-O2"][..], "1")]
-    {
-        let (o, e) =
-            run_compile_and_run_env(&format!("g-loc-{tag}"), SRC, flags, &[("DCC_REGION_HOME", knob)]);
+    for (tag, flags, knob) in [
+        ("g0", &["-O2", "-g"][..], "1"),
+        ("g1", &["-O2", "-g"][..], "0"),
+        ("g2", &["-O2"][..], "1"),
+    ] {
+        let (o, e) = run_compile_and_run_env(
+            &format!("g-loc-{tag}"),
+            SRC,
+            flags,
+            &[("DCC_REGION_HOME", knob)],
+        );
         assert!(o.status.success(), "{tag} 编译失败: {}", String::from_utf8_lossy(&o.stderr));
         assert_eq!(run_exe(&e), gcc, "{tag} 档与 gcc 结果不同");
     }
 }
 
-/// 判据 5b（方案 §5 点名的 `region_home_volatile_memops`）：volatile 局部必须零绑定，
+/// 判据 5b（方案点名的 `region_home_volatile_memops`）：volatile 局部必须零绑定，
 /// 而且它那六次访问一次都不能被合提。
 ///
 /// 为什么与单位那条 `volatile_slot_is_neither_forwarded_nor_deduplicated` 分开：那条只验
@@ -558,12 +596,12 @@ int main(void) { return run(3) == 8 ? 0 : 1; }
         "volatile 槽的六次访问被提掉了（只剩 {memops} 次访 %r13 的行）：volatile 的每一次访问\n\
          都是可观察事件，转发/合并它就是改变语义。函数体：\n{body}"
     );
-    // 区内家必须真的不碰这个函数：护栏里 volatile 是**函数级**判定（§4.2），所以这里要
+    // 区内家必须真的不碰这个函数：护栏里 volatile 是**函数级**判定，所以这里要
     // 看到的是「护栏=false ⇒ allowed=false」，而不是“进了见证层再拒”。两种都叫零绑定，
     // 但只有前者才是护栏真正接上了线（后者说明 `volatile_obj` 没被算出来）。
     assert!(
         err_on.contains("fn=run 护栏=false") && err_on.contains("allowed=false"),
-        "带 volatile 局部的函数仍然进了区内家 ⇒ §4.2 的函数级护栏没接上（零绑定不成立）。\n\
+        "带 volatile 局部的函数仍然进了区内家 ⇒ 函数级护栏没接上（零绑定不成立）。\n\
          读数：{err_on}"
     );
     // 调试信息：volatile 局部只能被说成栈槽位置，不能是寄存器家。
@@ -587,7 +625,12 @@ int main(void) { return run(3) == 8 ? 0 : 1; }
         !loc_line.is_empty(),
         "在 `.debug_info` 里找不到局部 `v` 的 DIE（那等于 -g 下这个变量根本来就不存在）。\n\
          dump 开头：\n{}",
-        lines.iter().take(20).cloned().collect::<Vec<_>>().join("\n")
+        lines
+            .iter()
+            .take(20)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
     );
     assert!(
         loc_line.contains("DW_OP_fbreg") && !loc_line.contains("DW_OP_reg"),
@@ -649,7 +692,7 @@ int main(void) { return run(5) == 5 ? 0 : 1; }
     );
 }
 
-// ===== 调用点栈对齐（SysV AMD64：`call` 指令处 rsp ≡ 0 mod 16）=====
+// 调用点栈对齐（SysV AMD64：`call` 指令处 rsp ≡ 0 mod 16）
 //
 // 红法：删掉 `emit_insn` 里 `stack_shift` 对 `sub/add rsp, imm` 的记账
 // （instructions.rs 的 `rsp_imm_delta`）⇒ 外层调用已下推出参区之后，内层调用
@@ -672,8 +715,7 @@ int main(void) { return 0; }
 
 #[test]
 fn nested_call_sites_are_16_byte_aligned() {
-    let (out, asm) =
-        run_asm_output_test_flags("nested-call-align", NESTED_CALL_ALIGN_SRC, "-O1");
+    let (out, asm) = run_asm_output_test_flags("nested-call-align", NESTED_CALL_ALIGN_SRC, "-O1");
     assert!(
         out.status.success(),
         "dcc -O1 -S 失败: {}",
@@ -688,16 +730,15 @@ fn nested_call_sites_are_16_byte_aligned() {
         "预期 f 里两次调用（内层 lasterr + 外层 logerr），实际 {} 次:\n{body}",
         offs.len()
     );
-    let bad: Vec<i64> = offs.iter().copied().filter(|o| o.rem_euclid(16) != 0).collect();
-    assert!(
-        bad.is_empty(),
-        "call 处 rsp 未 16 对齐（偏移 {bad:?}；合法值只有 0）:\n{body}"
-    );
+    let bad: Vec<i64> = offs
+        .iter()
+        .copied()
+        .filter(|o| o.rem_euclid(16) != 0)
+        .collect();
+    assert!(bad.is_empty(), "call 处 rsp 未 16 对齐（偏移 {bad:?}；合法值只有 0）:\n{body}");
 }
 
-// ============================================================================
-// §5.26 帧槽复用（frame economy）
-// ============================================================================
+// 帧槽复用（frame economy）
 
 /// 块作用域退出即回收水位：兄弟块 / 已退出的内联块共用同一批栈槽。
 ///
@@ -727,18 +768,14 @@ fn block_scopes_reuse_frame_slots() {
     assert!(frame > 0, "没找到 frame_subject 的 `sub $N, %rsp`:\n{body}");
     assert!(
         frame <= 0x180,
-        "§5.26: frame_subject 的帧 {frame}B 超过 0x180 —— 块作用域的槽没有被复用\n\
+        "frame_subject 的帧 {frame}B 超过 0x180 —— 块作用域的槽没有被复用\n\
          （扁平水位下这份夹具是 1312B；作用域复用后实测 256B）:\n{body}"
     );
     // 语义半边：复用只能发生在生命周期不相交的变量之间，四档与 gcc 对拍。
-    assert_all_levels_match_gcc(
-        "scoped-frame-reuse",
-        SRC,
-        "§5.26 帧槽复用后活变量被已退出块的变量覆盖",
-    );
+    assert_all_levels_match_gcc("scoped-frame-reuse", SRC, "帧槽复用后活变量被已退出块的变量覆盖");
 }
 
-// ===== §5.29 过对齐帧锚点：必须在零初始化**之后**写 =====
+// 过对齐帧锚点：必须在零初始化**之后**写
 
 /// 过对齐帧（`aligned(32/64)` 局部对象）的序言先把「对齐前的帧顶」存进锚点槽，
 /// 再 `and $-64, %r13` / `mov %r13, %rsp`；尾声用 `mov -N(%r13), %rsp` 恢复。
@@ -797,7 +834,7 @@ __attribute__((noinline)) int f(void)
     assert!(
         anchor > zero,
         "锚点写在第 {anchor} 行、零初始化在第 {zero} 行：{off}(%r13) 会被清成 0\
-         （§5.29 回归）:\n{asm}"
+         （回归）:\n{asm}"
     );
 }
 
@@ -840,9 +877,99 @@ int main(void){
     for flags in [&["-O0"][..], &["-O1"][..], &["-O2"][..], &["-O3"][..]] {
         let code = run_gcc_cross_check_opt("switch-case-deep-expr", SRC, flags);
         assert_eq!(
-            code, 0,
+            code,
+            0,
             "switch-case-deep-expr [{}]: case 体里的深表达式结果错（scratch 槽压到了参数）",
             flags.join(" ")
         );
     }
+}
+
+// 帧几何重构的验收判据
+
+/// `DCC_FRAME_SKIP_HOMED=0/1` 两臂 × 四档的执行结果必须一致（产物允许不同）。
+///
+/// 这条同时守住两件事：
+///   1. 帧槽裁剪（与 `DCC_FRAME_SKIP_HOMED` 同一条判据）只影响帧几何，不影响值；
+///   2. 两臂都是可跑的（`0` 是 A/B 关臂，不是一条死代码路径）。
+///
+/// 参照系取 gcc 的 `-O0` 结果（同样的夹具、同样的 main 返回值），不拿 dcc 自证。
+#[test]
+fn frame_skip_homed_arms_are_value_equivalent() {
+    const SRC: &str = r#"
+static long mix(long a, long b, long c) { return a * 3 + b * 5 + c; }
+long run(long n) {
+    long a = n + 1, b = n * 2, c = n - 3, s = 0;
+    for (int i = 0; i < 8; i++) {
+        s += mix(a, b, c);      /* 三个跨 call 活变量：正是寄存器家/帧槽的分歧点 */
+        a += i;
+        b ^= s;
+        c -= i;
+    }
+    return a + b + c + s;
+}
+int main(void) { return run(5) > 0 ? 0 : 1; }
+"#;
+    let gcc = run_gcc_cross_check("skip-homed-equiv", SRC);
+    for lvl in ["-O0", "-O1", "-O2", "-O3"] {
+        for arm in ["0", "1"] {
+            let (o, e) = run_compile_and_run_env(
+                &format!("skip-homed-{lvl}-{arm}"),
+                SRC,
+                &[lvl],
+                &[("DCC_FRAME_SKIP_HOMED", arm)],
+            );
+            assert!(
+                o.status.success(),
+                "{lvl}/DCC_FRAME_SKIP_HOMED={arm} 编译失败: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            assert_eq!(
+                run_exe(&e),
+                gcc,
+                "{lvl}/DCC_FRAME_SKIP_HOMED={arm} 与 gcc 结果不同（帧槽裁剪改变了值）"
+            );
+        }
+    }
+}
+
+/// 没有 Binop 溅出站点的零参零局部叶函数不得再 `sub rsp`（`frame_size == 0`）。
+///
+/// 判据取 `.s` 文本：函数体里没有 `sub $N, %rsp`（序言的 `push %r13` / `mov %rsp,%r13`
+/// 仍在）。红法：把 `SpillDepth::NoSite` 按 1 槽处理（`DCC_FRAME_TEMP_ZERO=0` 就是那条
+/// 回退臂的显式形式），或让它退回 `(max_expr_depth+1).max(2)` ⇒ `sub` 再次出现。
+///
+/// 夹具里不能写内联 asm：`compute_callee_plan` 对含 asm 的函数恒留 4 个 callee-saved
+/// 槽（32B，见该函数的注释），那会让本用例的帧非零而与这条判据无关。
+#[test]
+fn leaf_without_spill_site_has_no_sub_rsp() {
+    const SRC: &str = "void leaf(void) { }\nint main(void) { leaf(); return 0; }\n";
+    let (asm, err) = compile_asm_text_with_env(
+        "leaf-zero-frame",
+        SRC,
+        &["-O0"],
+        &[("DCC_FRAME_TEMP_ZERO", "1")],
+    );
+    assert!(!asm.is_empty(), "dcc -S 失败: {err}");
+    let body = extract_function_body(&asm, "leaf");
+    assert!(!body.is_empty(), "汇编里找不到 leaf:\n{asm}");
+    let has_sub = body
+        .lines()
+        .any(|l| l.trim_start().starts_with("sub") && l.contains("%rsp"));
+    assert!(!has_sub, "零参零局部、无 Binop 的叶函数仍在 `sub $N, %rsp`:\n{body}");
+    // 回退臂：显式关掉 temp 归零 ⇒ 至少 1 个 temp 槽 ⇒ 重新出现 sub（证明上面那条不是空跑）。
+    let (asm_old, err_old) = compile_asm_text_with_env(
+        "leaf-zero-frame-old",
+        SRC,
+        &["-O0"],
+        &[("DCC_FRAME_TEMP_ZERO", "0")],
+    );
+    assert!(!asm_old.is_empty(), "dcc -S 失败: {err_old}");
+    let body_old = extract_function_body(&asm_old, "leaf");
+    assert!(
+        body_old
+            .lines()
+            .any(|l| l.trim_start().starts_with("sub") && l.contains("%rsp")),
+        "DCC_FRAME_TEMP_ZERO=0 没有回到「至少 1 槽」的旧地板:\n{body_old}"
+    );
 }

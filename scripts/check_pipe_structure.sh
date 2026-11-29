@@ -46,14 +46,14 @@ if ! command -v objdump >/dev/null 2>&1; then
     exit 1
 fi
 
-# ---- 编译两份：默认（流水开）与 DCC_SSA_OFF=pipe（本 pass 的开关） ----
+# 编译两份：默认（流水开）与 DCC_SSA_OFF=pipe（本 pass 的开关）
 DCC_PIPE_DUMP=1 "$DCC" -O2 "-std=$STD" -c -o "$TMP/on.o" "$FIXTURE" > "$TMP/dump.txt" 2>&1
 [ $? -eq 0 ] || fail "默认编译夹具失败"
 DCC_SSA_OFF=pipe "$DCC" -O2 "-std=$STD" -c -o "$TMP/off.o" "$FIXTURE" > /dev/null 2>&1
 [ $? -eq 0 ] || fail "关闭 pipe 后编译夹具失败"
 [ -f "$TMP/dump.txt" ] || fail "DCC_PIPE_DUMP 没有产生任何输出：可观测面丢失"
 
-# ---- 取单个函数的反汇编文本，抹掉绝对地址与符号偏移以便跨二进制比较 ----
+# 取单个函数的反汇编文本，抹掉绝对地址与符号偏移以便跨二进制比较
 fn_asm() {
     objdump -d --no-show-raw-insn "$1" \
       | awk -v f="$2" 'index($0, "<" f ">:") { infn = 1; next }
@@ -64,7 +64,7 @@ fn_asm() {
                 s/[ \t]+/ /g'
 }
 
-# ---- 1. 被流水的循环：既要有接受记录，也要真的改变产物 ----
+# 1. 被流水的循环：既要有接受记录，也要真的改变产物
 PIPES=(ch chain6_10)
 for fn in "${PIPES[@]}"; do
     if ! grep -q "^fn $fn header=" "$TMP/dump.txt"; then
@@ -82,7 +82,7 @@ for fn in "${PIPES[@]}"; do
     fi
 done
 
-# ---- 2. 不该流水的循环：必须给出**具体**拒因，而不是静默不跑 ----
+# 2. 不该流水的循环：必须给出**具体**拒因，而不是静默不跑
 # 每条都是 (函数:头部:拒因关键字)。拒因换了措辞也算回归：这段清单就是
 # 「为什么这个形状没被流水」的唯一文档化答案。
 REJECTS=(
@@ -101,14 +101,14 @@ for r in "${REJECTS[@]}"; do
     esac
 done
 
-# ---- 3. 产物必须可被权威反汇编器完整读出 ----
+# 3. 产物必须可被权威反汇编器完整读出
 # 只认 objdump 自己的 `(bad)` 标记：宽匹配 `bad` 会撞上符号名里的子串（假红）。
 for o in on off; do
     bad=$(objdump -d "$TMP/$o.o" 2>/dev/null | grep -c "(bad)")
     [ "$bad" -eq 0 ] || fail "$o.o 的 objdump 有 $bad 条 (bad) 指令"
 done
 
-# ---- 4. 自检：上面的比较 machinery 不是空转 ----
+# 4. 自检：上面的比较 machinery 不是空转
 # 拿两个不同函数的反汇编比一下：如果它们被判为相同，说明 `fn_asm` 取到的是空串
 # 或根本没能区分函数，那第 1 节的「不同」就没有意义。
 if [ "$(fn_asm "$TMP/on.o" ch)" = "$(fn_asm "$TMP/on.o" chain6_10)" ]; then

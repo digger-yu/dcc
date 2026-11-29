@@ -89,40 +89,59 @@ impl BitFieldSpec {
 /// 位域 run 的位置状态机: 从记录起点算的连续位位置。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BitFieldCursor {
-    /// 下一个可用位置 (位)。
-    pos: u64,
+    /// 下一个可用位置 (位)。**u128 而不是 u64**: 普通成员的推进量是 `size * 8`,
+    /// 含超大数组成员的结构体 (`short buf[2^62-256]` ⇒ 2^63 字节) 在 u64 下必然
+    /// 回绕, 把后续成员排进数组内部 (offset/size 全错); `saturating_*` 只是把回绕
+    /// 换成「塌到 u64::MAX」另一种错法。u128 下 byte+size < 2^64, ×8 < 2^67 不溢出。
+    pos: u128,
 }
 
-fn round_up(v: u64, a: u64) -> u64 {
+/// 位位置 → 对外承诺的 `u64` 偏移: 真实对象永远落得下, 越界只可能来自上面那种
+/// 病态尺寸, 此时饱和比回绕诚实 (回绕会把成员塞进别的成员里面)。
+fn fit_bits(v: u128) -> u64 {
+    u64::try_from(v).unwrap_or(u64::MAX)
+}
+
+fn round_up(v: u128, a: u128) -> u128 {
     if a == 0 {
         return v;
     }
     (v + a - 1) / a * a
 }
 
+/// 字节尺的向上取整 (规则 6: 记录尺寸取整到记录对齐) —— 与游标内部位位置的
+/// u128 无关, 输入输出都是对外承诺的 `u64` 字节。
+fn round_up_bytes(v: u64, a: u64) -> u64 {
+    if a == 0 {
+        return v;
+    }
+    v.div_ceil(a) * a
+}
+
 /// GCC `stor-layout.cc:excess_unit_span`: 一个从 `pos` 开始、宽 `size` 位、
 /// 对齐 `align` 的位域, 是否会比它的声明类型**多跨**一个对齐单元。
-fn excess_unit_span(pos: u64, size: u64, align: u64, type_bits: u64) -> bool {
+fn excess_unit_span(pos: u128, size: u64, align: u64, type_bits: u64) -> bool {
+    let align = u128::from(align);
     let o = pos % align;
-    (o + size + align - 1) / align > type_bits / align
+    (o + u128::from(size) + align - 1) / align > u128::from(type_bits) / align
 }
 
 impl BitFieldCursor {
     /// 从字节 `byte_offset` 起一段新的字段序列 (`pos = byte_offset * 8`)。
     pub fn new(byte_offset: u64) -> Self {
         Self {
-            pos: byte_offset.saturating_mul(8),
+            pos: u128::from(byte_offset).saturating_mul(8),
         }
     }
 
     /// 当前位位置 (从记录起点)。
     pub fn pos_bits(&self) -> u64 {
-        self.pos
+        fit_bits(self.pos)
     }
 
     /// 已用字节数 = `ceil(pos / 8)`: 位域 run 之后放普通成员时的位置。
     pub fn used_bytes(&self) -> u64 {
-        self.pos.div_ceil(8)
+        fit_bits(self.pos.div_ceil(8))
     }
 
     /// 放入一个位域, 返回 (所在字节偏移, 该字节内的位偏移)。
@@ -130,21 +149,22 @@ impl BitFieldCursor {
     /// 对应 C 侧 `Field::{offset, bit_offset}` 与 C++ 侧
     /// `FieldLayout::{offset, bit_offset}` —— 两边由**同一次**调用产生。
     pub fn place_bitfield(&mut self, spec: &BitFieldSpec) -> (u64, u32) {
-        let align = spec.align_bits();
+        let align_bits_u64 = spec.align_bits();
+        let align = u128::from(align_bits_u64);
         if spec.bit_width == 0 {
             // 零宽度: GCC 先按 do_type_align 把它当成「容器对齐的普通成员」来对齐
             // 位置 (尺寸为 0 所以不推进), 效果就是刷新当前单元 (规则 4)。
             self.pos = round_up(self.pos, align);
-            return (self.pos / 8, (self.pos % 8) as u32);
+            return (fit_bits(self.pos / 8), (self.pos % 8) as u32);
         }
         if !spec.packed
-            && excess_unit_span(self.pos, spec.bit_width as u64, align, spec.container_bits())
+            && excess_unit_span(self.pos, spec.bit_width as u64, align_bits_u64, spec.container_bits())
         {
             // 规则 2: 放不下就向上跨到下一个容器对齐边界。
             self.pos = round_up(self.pos, align);
         }
-        let placed = (self.pos / 8, (self.pos % 8) as u32);
-        self.pos += spec.bit_width as u64;
+        let placed = (fit_bits(self.pos / 8), (self.pos % 8) as u32);
+        self.pos += u128::from(spec.bit_width);
         placed
     }
 
@@ -154,20 +174,20 @@ impl BitFieldCursor {
     /// `current_offset`), 用返回的偏移自己算 —— 位置推进在本游标里完成, 保证两侧
     /// 不会因为「谁忘了刷新单元」而漂移。
     pub fn place_object(&mut self, size_bytes: u64, align_bytes: u64) -> u64 {
-        self.pos = round_up(self.pos, align_bytes.max(1) * 8);
-        let offset = self.pos / 8;
-        self.pos += size_bytes * 8;
+        self.pos = round_up(self.pos, u128::from(align_bytes.max(1)) * 8);
+        let offset = fit_bits(self.pos / 8);
+        self.pos = self.pos.saturating_add(u128::from(size_bytes) * 8);
         offset
     }
 
     /// 把位置向上取整到 `align_bytes` 边界 (柔性数组 / 尾部对齐用)。
     pub fn align_to(&mut self, align_bytes: u64) {
-        self.pos = round_up(self.pos, align_bytes.max(1) * 8);
+        self.pos = round_up(self.pos, u128::from(align_bytes.max(1)) * 8);
     }
 
     /// 记录尺寸 = `ceil(pos / 8)` 取整到记录对齐 (规则 6)。
     pub fn size_of(&self, record_align_bytes: u64) -> u64 {
-        round_up(self.used_bytes(), record_align_bytes.max(1))
+        round_up_bytes(self.used_bytes(), record_align_bytes.max(1))
     }
 }
 

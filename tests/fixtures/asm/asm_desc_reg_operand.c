@@ -5,7 +5,7 @@
  * 编码、长度只差一个前缀字节，objdump 也照常反汇编，只是含义从“用这个
  * 选择子”变成“读这个选择子指向的地址”。
  *
- * 现场（报告 §5.19）：内核 `arch/x86/include/asm/desc.h` 的
+ * 现场：内核 `arch/x86/include/asm/desc.h` 的
  *   static inline void native_load_tr_desc(void)
  *   { ...; asm volatile("ltr %w0"::"q" (GDT_ENTRY_TSS*8)); ... }
  * 在 `-c` 直发对象里被编成 `40 0f 00 18` = `ltr (%rax)`，rax 正好是选择子

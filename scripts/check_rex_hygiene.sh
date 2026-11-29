@@ -1,5 +1,4 @@
 #!/bin/bash
-# ===========================================================================
 # scripts/check_rex_hygiene.sh — x86_64 产物 REX 卫生不变式
 #
 # 两条判据都以 **objdump 为权威**（不是自家解码器 —— 自家解码器看不见「该发 REX 却没发」，
@@ -27,7 +26,6 @@
 #
 # 输出: 每条违规打印「夹具 - 档位 - 助记符 + 字节」；有任何一条即 exit 1。
 # 用法: DCC=... DCC_REPO=... JOBS=4 bash scripts/check_rex_hygiene.sh
-# ===========================================================================
 set -o pipefail
 DCC=${DCC:-/root/dcc/target/release/dcc}
 REPO=${DCC_REPO:-/root/dcc}

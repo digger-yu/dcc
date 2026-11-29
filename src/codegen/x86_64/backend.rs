@@ -167,7 +167,7 @@ fn apply_emit_options(cg: &mut Codegen, input: &CompileInput<'_>) {
     cg.source_name = opts.source_name.clone();
     cg.line_map = opts.line_map.to_vec();
     cg.debug_level = opts.debug_level;
-    // 优化档同样下行：区内家与 A2 的护栏读的是 `Codegen::opt_level`，而 -O0 与 -O2
+    // 优化档同样下行：区内家与标签汇合的护栏读的是 `Codegen::opt_level`，而 -O0 与 -O2
     // 对同一个形状给出不同的保守决定就是「四档结果必须一致」这条口径的违反。
     cg.opt_level = opts.opt_level;
     cg.emit_cfi = opts.debug_level > 0 || input.target.frame_pointer;
@@ -354,7 +354,7 @@ fn build_aux_sections(cg: &mut Codegen, input: &CompileInput<'_>) {
     }
 }
 
-/// 把发射器采集的「局部 → 位置」表填进 DWARF 的函数信息（Phase 6.2）。
+/// 把发射器采集的「局部 → 位置」表填进 DWARF 的函数信息。
 ///
 /// 三条换算规则（其余一律**不发**，宁缺不错）：
 /// * `Stack(off)`（`%r13 + off`：变量区槽，或在采集时就已翻译回来的溢出槽）→
@@ -524,7 +524,7 @@ fn build_debug_sections(
         combined_line_entries,
         opts.debug_line_tables_only,
     );
-    // Phase 6.2：把发射器采集的「局部 → 帧内位置」表填进 DWARF。以前这一步根本不存在
+    // 把发射器采集的「局部 → 帧内位置」表填进 DWARF。以前这一步根本不存在
     // （`local_vars` 恒空），于是 `-g` 下变量一个 DIE 都没有，而 `src/ssa/regalloc.rs` 也
     // 因此必须禁止寄存器家。位置只有一个出处（`Codegen::debug_var_facts`），本函数只把它
     // 翻译成 DWARF 的说法：`%r13+off` → `DW_OP_fbreg(off - cfa)`，寄存器 → `DW_OP_regN`，
@@ -599,7 +599,7 @@ fn build_debug_sections(
             target_sec_index,
         });
     }
-    // `.debug_loc`（方案 §4.4 的 loclist）：每一对 begin/end 都是函数**中间**的 pc，
+    // `.debug_loc`（loclist）：每一对 begin/end 都是函数**中间**的 pc，
     // 所以必须带加数（S(f) + 函数内偏移）。与上面同一套符号解析与节索引口径。
     if !dbg.loc_relocs.is_empty() {
         let target_sec_index = sec_index_of(".debug_loc");

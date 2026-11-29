@@ -1,6 +1,6 @@
 /* 未被引用的 `visibility("hidden")` 声明不得变成 UND 条目。
  *
- * 背景（`report/linux71-dcc-fulltree-build-2026-10-28.md` §3.25）：内核
+ * 背景：内核
  * `include/vdso/datapage.h:161` 有
  *     extern struct vdso_arch_data vdso_u_arch_data __attribute__((visibility("hidden")));
  * 在 x86 的 `drivers/char/random.c` 里**只是声明**（用户是 riscv/loongarch），dcc 以前按

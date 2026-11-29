@@ -34,7 +34,7 @@ impl Codegen {
                             self.emit_insn(&Insn::raw_bytes(&(ioff as i32).to_le_bytes()));
                         } else {
                             self.mov_imm(10, ioff as i128);
-                            // lea r11, [r11+r10] — P11 Bucket P typed Lea SIB.
+                            // lea r11, [r11+r10] — typed Lea SIB.
                             let insn = Insn::new(
                                 X86_64Opcode::Lea {
                                     dst: Operand::Reg(11, Width::B64),
@@ -72,7 +72,7 @@ impl Codegen {
                     } else {
                         if parent_off != 0 {
                             // add dst, imm32: 走 alu_rm_reg_imm32_b64 (恒 0x81 id)
-                            self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, dst, parent_off as i64));
+                            self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, dst, parent_off));
                         }
                     }
                     return true;
@@ -120,14 +120,14 @@ impl Codegen {
                 let target_ty =
                     self.resolve_complete_struct_ty(Self::member_target_ty(expr_ty, *is_arrow));
                 let field_off = match &target_ty {
-                    Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => {
+                    Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => {
                         find_field(fields, &field.name).map(|(f, extra)| f.offset + extra)
                     },
                     _ => None,
                 };
                 // VM struct 运行时成员偏移 (目标字段在首 VLA 字段之后,
                 // pr82210): 偏移已加到 dst, 跳过静态偏移加法
-                let vm_off_done = matches!(&target_ty, Type::Struct(_, _, _, _))
+                let vm_off_done = matches!(&target_ty, Type::Struct(_, _, _, _, _))
                     && self.gen_vm_member_offset(&target_ty, &field.name, dst);
                 if vm_off_done {
                     return true;
@@ -225,7 +225,7 @@ impl Codegen {
             // 走 `gen_expr`。以前本函数没有这一臂，`gen_lvalue_addr(Member{CompoundLit})`
             // 返回 false ⇒ 聚合赋值只能退回「先物化到向量槽 0 再 rep movsb」那条臂，
             // 而那条臂对复合字面量成员什么都没发射，于是把未填充的槽 0 整体拷进目标
-            //（实测 `V0 = ((union { V src; W dst; }){ .src = s }).dst` 恒得 0）。
+            // （实测 `V0 = ((union { V src; W dst; }){ .src = s }).dst` 恒得 0）。
             Expr::CompoundLit { .. } => {
                 self.gen_expr(e, dst);
                 true
@@ -242,7 +242,7 @@ impl Codegen {
             // 非聚合返回 (标量/浮点/复数/向量) 一律返回 false, 走原路径。
             Expr::Call { .. } => {
                 let ty = e.ty();
-                if matches!(ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)) {
+                if matches!(ty, Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)) {
                     self.gen_expr(e, dst);
                     let struct_size = ty.size();
                     // 空聚合（GNU `struct {}`，size 0）没有字节可搬，也无可访问成员：
@@ -274,7 +274,7 @@ impl Codegen {
             // 把 `f.w[0]` 里的 `f` 换成 StmtExpr 后的常见形）：交付形态只问
             // `rvalue_is_buffer_addr`，成立时 `gen_expr` 的结果就是对象缓冲地址，
             // 直接当基址用。少了这一臂，成员 rvalue 的回退分支会把**缓冲地址本身**
-            // 当数据存回结果槽、再取槽地址，读回的是一个栈指针（§5.52 夹具 rc=31）。
+            // 当数据存回结果槽、再取槽地址，读回的是一个栈指针（夹具 rc=31）。
             _ if Self::rvalue_is_buffer_addr(e) => {
                 self.gen_expr(e, dst);
                 true
@@ -402,7 +402,7 @@ impl Codegen {
                 let target_ty =
                     self.resolve_complete_struct_ty(Self::member_target_ty(expr_ty, *is_arrow));
                 let field_info = match &target_ty {
-                    Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => {
+                    Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => {
                         find_field(fields, &field.name).map(|(f, extra)| {
                             let mut fc = f.clone();
                             fc.offset += extra;

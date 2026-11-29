@@ -22,7 +22,7 @@ esac
 
 # `-mllvm` / `--mllvm=` 是 LLVM 后端的私有开关（内核 `scripts/Makefile.autofdo` 在
 # `CONFIG_AUTOFDO_CLANG` 下无条件递过来），dcc 不是 LLVM，这组开关只影响调试信息
-# 的 discrimin ——— 成对丢掉，不要把它当未知旗标砸在命令行上。
+# discrimin ——— 成对丢掉，不要把它当未知旗标砸在命令行上。
 _keep=()
 _skip_next=false
 for _a in "$@"; do
@@ -46,7 +46,7 @@ set -- "${_keep[@]}"
 #   * `-mstack-protector-guard-reg=gs -mstack-protector-guard-symbol=__ref_stack_chk_guard`
 #     被吞 ⇒ dcc 退回 `%fs:0x28` 形态。内核里 `%fs` 基址是 0（不是 glibc 的 TLS 指针），
 #     任何带金丝雀的函数首次读 guard 就取到地址 0x28 ⇒ 开 `-fstack-protector-strong`
-#     的内核连 `start_kernel` 都进不去。这是**致命**的一条。
+#     内核连 `start_kernel` 都进不去。这是**致命**的一条。
 #   * `-fpatchable-function-entry=16,16` 被吞 ⇒ `CONFIG_FTRACE` 的函数入口 NOP 区不存在，
 #     ftrace/`-mfentry` 全树失效（`__fentry__` 站点数为 0）。
 #   * `-ftrivial-auto-var-init=zero` 被吞 ⇒ `CONFIG_INIT_STACK_ALL_ZERO` 名存实亡。

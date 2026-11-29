@@ -1,6 +1,6 @@
 //! Legacy C++ lowering 子模块
 //!
-//! Stage 1 拆分: 把 lower.rs 按职责拆分为多个子模块，行为保持不变。
+//! 拆分: 把 lower.rs 按职责拆分为多个子模块，行为保持不变。
 //!
 //! 子模块:
 //! - runtime:       typedef / runtime prologue / extern 声明
@@ -13,11 +13,13 @@
 //!
 //! ## Step 2 (债务 D1) 之后: 这里只剩**文本**入口
 //!
-//! 本模块提供 `lower_to_c`, 把 C++ 声明降到 C 源码字符串。它**不再是编译路径**:
-//! 原先 driver 会把它输出的 C 文本交宿主 `cc -c` 编成 `.o` (E0504), 那条借宿主
-//! 编译器的落地代码与配套 runtime 拼接 (`lower_to_c_with_runtime`) 已整体删除,
-//! 因此"legacy 编过"不再有任何证据价值 (见
-//! `docs/cpp_native_gcc_convergence_plan.md` §0.3 D1 / §3 Step 2)。
+//! 本模块提供稳定的文本入口 `lower_to_c`, 封装
+//! `cpp::lower::Lower::lower_decls` + `Lower::finish`, 把 C++ 声明降到 C 源码字符串。
+//! 它**不再是编译路径**: 原先 driver 会把它输出的 C 文本交宿主 `cc -c` 编成 `.o`
+//! (E0504), 那条借宿主编译器的落地代码与配套 runtime 拼接
+//! (`lower_to_c_with_runtime`) 已整体删除, 因此"legacy 编过"不再有任何证据价值
+//! (见 `docs/cpp_native_gcc_convergence_plan.md` §0.3 D1 / §3 Step 2)。
+//! lower.rs 的实现可逐步迁入 `expr` / `layout` / `runtime` 子模块, 但本入口的签名保持稳定。
 //!
 //! 现在唯一的调用方是 native/legacy **实体集合对照**测试
 //! (`tests/common/harness/cpp_frontend.rs` 的 `lower_both`), 用来检查 native 认下的
@@ -47,7 +49,7 @@ use crate::cpp::parser::CppDecl;
 /// - 接受完整 C++ AST (`&[CppDecl]`) 与 constexpr 函数表, 经
 ///   `cpp::lower::Lower` 降级.
 /// - 输出纯 C 源码字符串 (仅用于文本级对照).
-/// - Stage 1 要求保留 `Lower::lower_decls` 的公共 API, 因此这里只是
+/// - 保留 `Lower::lower_decls` 的公共 API, 因此这里只是
 ///   薄封装, 不复制实现.
 ///
 /// 错误以 `Err(String)` 返回, 让对照测试能报出可读的失败原因.

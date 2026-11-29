@@ -1,10 +1,10 @@
 atomic_add:
 push %r13
 mov %rsp,%r13
-sub $0x50,%rsp
-mov %rbx,-0x10(%r13)
-mov %rdi,-0x38(%r13)
-mov %rsi,-0x40(%r13)
+sub $0x30,%rsp
+mov %rbx,-0x8(%r13)
+mov %rdi,-0x18(%r13)
+mov %rsi,-0x20(%r13)
 mov %rdi,%rax
 movslq (%rax),%rax
 mov %eax,%ebx
@@ -16,18 +16,18 @@ movslq %eax,%rax
 mov %rdi,%rcx
 mov %eax,(%rcx)
 movslq %ebx,%rax
-mov -0x10(%r13),%rbx
-add $0x50,%rsp
+mov -0x8(%r13),%rbx
+add $0x30,%rsp
 pop %r13
 ret
 <nop padding>
 atomic_swap:
 push %r13
 mov %rsp,%r13
-sub $0x50,%rsp
-mov %rbx,-0x10(%r13)
-mov %rdi,-0x30(%r13)
-mov %rsi,-0x38(%r13)
+sub $0x20,%rsp
+mov %rbx,-0x8(%r13)
+mov %rdi,-0x10(%r13)
+mov %rsi,-0x18(%r13)
 mov %rdi,%rax
 mov (%rax),%rax
 mov %rax,%rbx
@@ -36,7 +36,7 @@ mov %rax,%rcx
 mov %rsi,%rax
 mov %rax,(%rcx)
 mov %rbx,%rax
-mov -0x10(%r13),%rbx
-add $0x50,%rsp
+mov -0x8(%r13),%rbx
+add $0x20,%rsp
 pop %r13
 ret

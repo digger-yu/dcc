@@ -16,7 +16,7 @@ impl Riscv64Codegen {
         }
     }
 
-    // M7 修复: 计算 sp + off 的地址到指定 a 寄存器
+    // 计算 sp + off 的地址到指定 a 寄存器
     // 编码: add rd, sp, #off   (off >= 0)   => 0x0000_? ? ?B 形式 addi
     //       addi rd, sp, #off  (off 在 ±2048)
     // 限制: 偏移 12-bit 有符号; 越界需 auipc+addi 序列
@@ -134,7 +134,7 @@ impl Riscv64Codegen {
     }
 
     pub(crate) fn emit_jal_placeholder(&mut self, rd: u8) {
-        // M8: JAL 范围占位, 后续 patch_jal 填充偏移
+        // JAL 范围占位, 后续 patch_jal 填充偏移
         // JAL 偏移范围: ±1MiB (21-bit 有符号, bit 0 恒为 0)
         self.emit_jal(rd, 0);
     }
@@ -265,7 +265,7 @@ impl Riscv64Codegen {
         self.emit_jal_to("__stack_chk_fail");
     }
 
-    // ===== RISC-V 指令编码 =====
+    // RISC-V 指令编码
 
     pub(crate) fn emit_addi(&mut self, rd: u8, rs1: u8, imm: i32) {
         // 压缩指令自动选择: C.ADDI / C.LI / C.NOP
@@ -341,7 +341,7 @@ impl Riscv64Codegen {
         self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
     }
 
-    // M7 修复: 整数除/取模 (RV64M 扩展)
+    // 整数除/取模 (RV64M 扩展)
     // div  : funct7=0000001, funct3=100 (有符号)
     // divu : funct7=0000001, funct3=101 (无符号)
     // rem  : funct7=0000001, funct3=110 (有符号)
@@ -389,7 +389,7 @@ impl Riscv64Codegen {
         self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
     }
 
-    // M7 修复: 移位指令 (RV64I 基础)
+    // 移位指令 (RV64I 基础)
     // sll : funct7=0000000, funct3=001 (逻辑左移)
     // srl : funct7=0000000, funct3=101 (逻辑右移)
     // sra : funct7=0100000, funct3=101 (算术右移)

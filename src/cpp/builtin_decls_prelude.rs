@@ -14,6 +14,14 @@
 //! 使类登记 / ABI 布局 / 类型降级 / 调用点发射全部走既有机制, 不需要在 sema 里为
 //! 内置名字开查找特例。文本只是**可读视图**, 真源是表里的结构化签名。
 //!
+//! 这同时解决两类真实头文件失败:
+//!  - `typedef __builtin_va_list va_list;` (glibc `<stdarg.h>` 原文) 被解析成
+//!    `MangleType::Class("__builtin_va_list")`, sema 查不到类符号 →
+//!    `unknown class type: __builtin_va_list`;
+//!  - `__builtin_bswap16(x)` 之类的内建调用在 C++ 里没有隐式函数声明, 直接
+//!    `undeclared identifier: __builtin_bswap16` —— 而它是 glibc `<sys/byteorder.h>`
+//!    `__bswap_16` 宏展开后的形态, 只要包含系统头文件就必然遇到。
+//!
 //! # 注入策略是数据, 不是文件位置 (方案 §0.3 D4)
 //!
 //! eager (前导无条件拼进每个 TU, 会改变符号 id 分配与栈槽账) 与 OnDemand
@@ -23,10 +31,12 @@
 //!
 //! # Eager 注入点的顺序敏感性 (owner 文件, 本步不动)
 //!
-//! `src/cpp/native.rs` 的 `lower_decls_native` (约 2130 行) 把 [`decls`] 拼在 TU
-//! 声明最前面。因为是 eager 注入, 任何一条 eager 条目的**增删或换序**都会平移后续
-//! 符号的 SymbolId / ClassId —— 这正是测试里 `user_struct_count()` 要排除
-//! `VA_LIST_STRUCT_NAME` 的原因 (`native.rs` 约 4204 行)。表里的顺序即前导顺序。
+//! `src/cpp/native.rs` 的 `lower_decls_native` 把 [`decls`] 拼在 TU 声明最前面。
+//! 因为是 eager 注入, 任何一条 eager 条目的**增删或换序**都会平移后续符号的
+//! SymbolId / ClassId —— 这正是测试里 `user_struct_count()` 要排除
+//! `VA_LIST_STRUCT_NAME` 的原因。表里的顺序即前导顺序。类登记、ABI 布局、类型降级、
+//! 调用点发射全部走既有机制; `__builtin_*` 函数的**代码生成**由后端按名字拦截
+//! (`src/codegen/*/special/builtins.rs`), 这里只负责让名字查找通过。
 //!
 //! # 与后端 ABI 的耦合点
 //!
@@ -70,6 +80,24 @@ pub use crate::cpp::builtin_symbols::VA_BUILTIN_FUNCS;
 /// 文本形态与原手写版一致 (内置类型 + 内置函数原型), 但没有任何一条签名写在这里:
 /// `struct __dcc_sysv_va_list` 来自 ABI 契约的字段表, `typedef` 来自表里的
 /// `TypeAlias` 条目, 原型来自表里的 `Func` 条目 (返回类型 + 参数类型 + 是否变参)。
+/// 返回类型决定表达式结果的宽度记账, 因此表使用 GCC 文档的准确签名
+/// (`__builtin_expect` 返 `long`, `__builtin_clz` 返 `int`,
+/// `__builtin_bswap16` 收/返 `unsigned short` ...), 不能统一降格成 `int`。
+
+/// 该名字是否是 va_list / 变参内建符号 (供错误信息与特性判定使用)。
+pub fn is_va_builtin_name(name: &str) -> bool {
+    name == VA_LIST_TYPE_NAME
+        || name == GNUC_VA_LIST_TYPE_NAME
+        || name == VA_LIST_STRUCT_NAME
+        || VA_BUILTIN_FUNCS.contains(&name)
+}
+
+/// 内置符号前导的源文本: 内置类型 + Eager 分区里的全部函数原型。
+///
+/// `__builtin_va_list` 必须是**单元素数组**而不是裸结构体: SysV AMD64 规定
+/// `va_list` 作为函数形参时按指针传递 (数组退化), `va_start` 在调用者帧里则是
+/// 24 字节对象。C 前端用 `ArraySize::Const(1)` 表达同一件事, 这里用
+/// `typedef <struct> __builtin_va_list[1]` 走 C++ 自己的数组 typedef 通道。
 pub fn prelude_source() -> String {
     builtin_symbols::render_eager_decls()
 }

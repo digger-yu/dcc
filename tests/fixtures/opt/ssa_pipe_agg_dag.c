@@ -1,9 +1,9 @@
-/* P16 诊断转储的聚合类型有界性：`ivtv-mailbox.c` 的最小触发形状。
+/* 诊断转储的聚合类型有界性：`ivtv-mailbox.c` 的最小触发形状。
  *
  * 内核里 `struct ivtv` 一类具名聚合是**共享 DAG**：上层结构体的字段表里含有指向
  * 别的聚合的指针，而那些聚合的字段表又被许多上层类型共享。派生 `Debug` 把它当
  * 树逐层展开，宽度按层数相乘。实测 `ivtv-mailbox.c::ivtv_mailbox_cache_invalidate`
- * （`for (i = 0; i < 256; i++) itv->api_cache[i].last_jiffies = 0;`）被 P16 接受后，
+ * （`for (i = 0; i < 256; i++) itv->api_cache[i].last_jiffies = 0;`）被接受后，
  * 一次 `format!("{:?}", kind)` 就要 10 GiB —— 整个 TU 被 OOM killer 杀掉。
  *
  * 这里把同一形状缩到十几行：`struct l16` 是 2^16 个 `int` 的宽度，而 `struct dev`
@@ -43,7 +43,7 @@ struct dev {
 static struct dev d;
 
 /* 与 ivtv_mailbox_cache_invalidate 同形：trip=256 的常量上界 + 成员/下标寻址，
- * P16 会接受它（nodes=9），而节点类型里带着 `struct dev` 这棵 DAG。 */
+ * 会接受它（nodes=9），而节点类型里带着 `struct dev` 这棵 DAG。 */
 void invalidate(void)
 {
 	for (int i = 0; i < 256; i++)

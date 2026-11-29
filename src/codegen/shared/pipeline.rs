@@ -1,7 +1,6 @@
 // src/codegen/shared/pipeline.rs - 完整编译流水线
-// Phase C: 数据驱动代码生成架构重构
 //
-// 第一性原理：编译阶段划分在所有 ISA 后端中是相同的
+// 编译阶段划分在所有 ISA 后端中是相同的
 // 目标：提取通用编译器流水线逻辑
 
 use crate::codegen::EmitOptions;

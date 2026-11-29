@@ -1,12 +1,11 @@
 #!/bin/bash
-# ===========================================================================
 # scripts/region_home_sweep.sh — 区内家（S4）开着时的值等价全语料扇扫
 #
 # 为什么单独有一条脚本而不是复用 `check_opt_equivalence.sh`：那条比的是「同一份产物在
 # 四个 -O 档之间行为不变」，而本机制的判据是「**开与关**两档行为不变」。区内家一旦把某个
 # 前提破坏掉，症状是别处读到垃圾，只有拿门关当参照才看得见。
 #
-# 判据是方案 §5 的**四元组**，不是「rc + stdout」两条：
+# 判据是**四元组**，不是「rc + stdout」两条：
 #   1. 退出码
 #   2. stdout 的 sha256（先按指针打印归一化，手法与 `check_opt_equivalence.sh` 一致）
 #   3. stderr 的 sha256（同上）
@@ -20,7 +19,6 @@
 # 用法: DCC=/root/dcc/target/release/dcc JOBS=2 bash scripts/region_home_sweep.sh
 #       ONLY=percpu_offset.c bash scripts/region_home_sweep.sh   # 定点复查
 #       DEFER=0 bash scripts/region_home_sweep.sh                # 只扇读侧服务那一半
-# ===========================================================================
 set -o pipefail
 DCC=${DCC:-/root/dcc/target/release/dcc}
 REPO=${DCC_REPO:-/root/dcc}

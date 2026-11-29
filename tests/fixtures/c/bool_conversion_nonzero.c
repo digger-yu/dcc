@@ -1,6 +1,6 @@
 /* tests/fixtures/c/bool_conversion_nonzero.c
  *
- * §5.30：任何标量转换成 `_Bool` 的结果是 `(value != 0)`（C11 6.3.1.2p1），
+ * 任何标量转换成 `_Bool` 的结果是 `(value != 0)`（C11 6.3.1.2p1），
  * 不是「按宽度截断到 8 位」。`_Bool` 只占 1 字节，所以 `movzbq %al` 看着像
  * 同一个转换，实际是另一个运算：0x200 的低字节是 0，截断把真值变成假。
  *
@@ -51,7 +51,7 @@
 
 typedef unsigned long ulong;
 
-/* ---- 内核 irq_data 的形状（kernel/irq/chip.c:__irqd_to_state 同构） ---- */
+/* 内核 irq_data 的形状（kernel/irq/chip.c:__irqd_to_state 同构） */
 #define IRQD_ACTIVATED (1UL << 9) /* 0x200 */
 #define IRQD_PER_CPU (1UL << 11)
 
@@ -75,7 +75,7 @@ __attribute__((noinline)) static _Bool irqd_is_activated_local(struct irq_data *
 	return d->common->state & IRQD_ACTIVATED;
 }
 
-/* ---- 其它 _Bool 通道 ---- */
+/* 其它 _Bool 通道 */
 static _Bool gb;
 static struct {
 	_Bool b;

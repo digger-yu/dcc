@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 
-// ─── Token ──────────────────────────────────────────────────────────────────
+// Token
 
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
@@ -119,7 +119,7 @@ enum Token {
     Eof,
 }
 
-// ─── Lexer ──────────────────────────────────────────────────────────────────
+// Lexer
 
 struct Lexer {
     chars: Vec<char>,
@@ -531,7 +531,7 @@ impl Lexer {
     }
 }
 
-// ─── AST ────────────────────────────────────────────────────────────────────
+// AST
 
 /// 链接器脚本顶层结构
 #[derive(Debug, Clone)]
@@ -891,7 +891,7 @@ pub enum TrailingCommand {
     LocationAssign(Expr),
 }
 
-// ─── Parser ─────────────────────────────────────────────────────────────────
+// Parser
 
 struct Parser {
     tokens: Vec<Token>,
@@ -2113,7 +2113,7 @@ impl Parser {
         phdrs
     }
 
-    // ─── Expression parser (precedence climbing) ─────────────────────────
+    // Expression parser (precedence climbing)
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
         self.parse_ternary()
@@ -2377,7 +2377,7 @@ impl Parser {
     }
 }
 
-// ─── Expression Evaluator ───────────────────────────────────────────────────
+// Expression Evaluator
 
 /// 表达式求值内部值类型，支持整数和浮点混合运算
 #[derive(Debug, Clone, Copy)]
@@ -2800,7 +2800,7 @@ impl EvalContext {
     }
 }
 
-// ─── Public API ─────────────────────────────────────────────────────────────
+// Public API
 
 impl LinkerScript {
     /// 解析预处理后的链接器脚本文本
@@ -2820,7 +2820,7 @@ impl LinkerScript {
     }
 }
 
-// ─── Linker Script Executor ─────────────────────────────────────────────────
+// Linker Script Executor
 
 use super::object::InputBundle;
 use super::resolve::ResolvedSymbol;
@@ -3716,7 +3716,7 @@ fn match_char_class(c: &char, pattern: &[char]) -> Option<(bool, usize)> {
     }
 }
 
-// ─── Tests ──────────────────────────────────────────────────────────────────
+// Tests
 
 #[cfg(test)]
 mod tests {
@@ -4929,7 +4929,7 @@ mod tests {
                 }
             })
             .expect("should have .debug_info section");
-        // :NONE 应被解析为 phdrs 列表中的 "NONE"
+        // NONE 应被解析为 phdrs 列表中的 "NONE"
         assert!(
             debug_sec.phdrs.contains(&"NONE".to_string()),
             "phdrs should contain NONE: {:?}",
@@ -5015,7 +5015,7 @@ mod tests {
         assert!(debug_sec.is_none_phdr, ".debug_info should be :NONE");
     }
 
-    // ─── SORT 组合/嵌套/KEEP 交互测试 ─────────────────────────────────────
+    // SORT 组合/嵌套/KEEP 交互测试
 
     #[test]
     fn parse_nested_sort_by_name_sort_by_alignment() {
@@ -5489,7 +5489,7 @@ mod tests {
         assert_eq!(aligns, vec![32, 16, 4, 1]);
     }
 
-    // ─── Linker Script Execution Verification Tests ───────────────────
+    // Linker Script Execution Verification Tests
 
     /// Helper: build a minimal InputBundle with given section names/data.
     fn make_bundle(sections: &[(&str, u32, u32, u64, usize)]) -> InputBundle {

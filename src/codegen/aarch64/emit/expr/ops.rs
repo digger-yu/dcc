@@ -36,7 +36,7 @@ impl Aarch64Codegen {
             let rodata_start = self.entry + align_up_u64(self.code.len() as u64, 8);
             let target = rodata_start + off;
             // 统一预留 8 字节 (ADRP + ADD): 无论最终是否越 ±1MiB 都能原地填,
-            // 避免越界时页内偏移丢失 (G11 A.13)。未越界时 patch_adr 会把 at 覆写
+            // 避免越界时页内偏移丢失。未越界时 patch_adr 会把 at 覆写
             // 为 ADR, at+4 处的 add 占位覆写为 NOP。
             self.emit_adr_large(0, target);
         }
@@ -169,7 +169,7 @@ impl Aarch64Codegen {
             BinOp::Xor => {
                 self.emit_insn(&Insn::raw(0x4a010020));
             },
-            // M7 修复: 移位指令正确编码
+            // 移位指令正确编码
             // lslv w0, w0, w1: 0x1A302000 LE = 00 20 30 1A
             //   bits[31:21] = 0b00011010001 (lslv op)
             //   bits[20:16] = Rm (1 for w1)
@@ -195,7 +195,7 @@ impl Aarch64Codegen {
                     self.emit_insn(&Insn::raw(0x1a342000));
                 }
             },
-            // M7 修复: 真 sdiv / msub 替代 0
+            // 真 sdiv / msub 替代 0
             // binop_w0_w1 之前已把 w0=left, w1=right, w14=left (保存)
             //   Div: sdiv w0, w0, w1   => 0x9AC00C20
             //   Mod: sdiv w0, w0, w1   (w0 = quotient)

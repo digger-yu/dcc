@@ -24,7 +24,8 @@ jobs:
           git clone --depth 1 --filter=blob:none --sparse \
             https://github.com/gcc-mirror/gcc.git tests/gcc-dg
           cd tests/gcc-dg && git sparse-checkout set \
-            gcc/testsuite/gcc.dg
+            gcc/testsuite/gcc.dg \
+            gcc/testsuite/c-c++-common/torture
 
       - name: Run gcc.dg compile tests
         # 同 torture.yml: `... | tee log || true` 把退出码吞干净。注意

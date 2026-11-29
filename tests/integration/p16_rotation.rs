@@ -1,6 +1,6 @@
 // included from tests/integration.rs — not a standalone cargo target
 
-// ===== P16 真轮转寄存器（Phase 6.3）的接受、产物排布与反向对照 =====
+// 真轮转寄存器的接受、产物排布与反向对照
 //
 // 这条主题钉的是「保守拒收被解除之后，收益真的到了产物，而且没有变成错值」。两类
 // 失败各自都骗过测试，所以三段判据缺一不可：
@@ -10,7 +10,7 @@
 //       汇编 sha256 完全相同）。所以必须有「`DCC_PIPE_DUMP` 的接受读数」+「反汇编里
 //       出现了只有轮转才排得出来的形状」两条产物级断言。
 //   (b) **只测接受读数**：计划排出来了、值却是错的（chain6_10 当年 -O2 得 7006 而真值
-//       5005，§7.6）。所以同一夹具必须逐档与 gcc 对照。
+//       5005）。所以同一夹具必须逐档与 gcc 对照。
 //
 // 轮转的产物指纹（判据在这里写死，测试里就是这么算的）：把 `rot_load4` 的函数体按
 // **回边**切成 `prologue / kernel / epilogue` 三段，数每段里对 `idx` 的下标载入次数。
@@ -28,12 +28,12 @@
 // ⇒ 静默读未初始化。判据取它的产物形态：沿发射序扫函数体，任何栈槽在**第一次被读
 // 之前必须已被写过**。
 //
-// 主题子文件内不得写行首 `fn`（tests/README.md §2.1 规则 2；
+// 主题子文件内不得写行首 `fn`（tests/README.md 规则 2；
 // scripts/gen_coverage_index.sh 的 STRUCT-HELPER 要求行首 `fn` 数与测试属性数相等；
 // 注：那条自检是**子串**计数，所以本注释里也不得写出那个属性字面串，否则会多出
 // 一条幽灵用例。所以下面的解析器都就近嵌套在测试体里，重复一处换不污染命名面。
 
-/// P16 轮转夹具的四档执行对照（期望值 375/467/403/53/475027 全部取自 gcc 实测，
+/// 轮转夹具的四档执行对照（期望值 375/467/403/53/475027 全部取自 gcc 实测，
 /// 见夹具头部注释）。
 #[test]
 fn p16_rotation_fixture_matches_gcc_at_all_levels() {
@@ -66,16 +66,22 @@ fn p16_rotation_accepts_depth_two_loops_with_own_cells() {
     for (func, cells) in expect {
         assert!(
             dump.contains(&format!("fn {func} header=")),
-            "{func}：没有接受记录 ⇒ depth>1 的旧保守判据还没解除（本条正是 Phase 6.3 的正面判据）\ndump={dump}"
+            "{func}：没有接受记录 ⇒ depth>1 的旧保守判据还没解除（本条正是该判据的正面用例）\ndump={dump}"
         );
         let line = dump
             .lines()
             .skip_while(|l| !l.starts_with(&format!("fn {func} header=")))
             .find_map(|l| {
                 let t = l.trim_start();
-                if t.starts_with("rot_cells=") { Some(t) } else { None }
+                if t.starts_with("rot_cells=") {
+                    Some(t)
+                } else {
+                    None
+                }
             })
-            .unwrap_or_else(|| panic!("{func}：接受了却没有 rot_cells 读数（格子表的可观测面丢失）\ndump={dump}"));
+            .unwrap_or_else(|| {
+                panic!("{func}：接受了却没有 rot_cells 读数（格子表的可观测面丢失）\ndump={dump}")
+            });
         assert!(
             line.starts_with("rot_cells=[") && line.contains("lag1->"),
             "{func}：格子表应为真轮转而不是 `none(基名塌缩)`，实际「{line}」"
@@ -193,7 +199,9 @@ fn p16_rotation_off_reverts_to_the_old_conservative_rejection() {
         let line = dump
             .lines()
             .find(|l| l.contains(&format!("[P16] {func}#for.body 未流水")))
-            .unwrap_or_else(|| panic!("{func}：关掉轮转后必须有拒因记录（旧行为里它被 depth>1 拒）\n{dump}"));
+            .unwrap_or_else(|| {
+                panic!("{func}：关掉轮转后必须有拒因记录（旧行为里它被 depth>1 拒）\n{dump}")
+            });
         assert!(
             line.contains("需要超过一级轮转寄存器（本层不做）"),
             "{func}：`DCC_SSA_OFF=rot` 应逐字退回旧判据文案，实际「{line}」"
@@ -231,7 +239,13 @@ fn p16_pipe_off_gives_the_pre_pipelining_product() {
         &["-O2", "-std=gnu2x"],
         &[("DCC_PIPE_DUMP", "1"), ("DCC_SSA_OFF", "pipe")],
     );
-    for func in ["rot_load4", "rot_load5", "rot_clash", "rot_short", "rot_flat"] {
+    for func in [
+        "rot_load4",
+        "rot_load5",
+        "rot_clash",
+        "rot_short",
+        "rot_flat",
+    ] {
         assert!(
             !dump.contains(&format!("fn {func} header=")),
             "{func}：`DCC_SSA_OFF=pipe` 下不应有任何流水接受记录（那是本 pass 的总开关）\n{dump}"
@@ -265,7 +279,11 @@ fn p16_rotation_cell_names_respect_existing_user_locals() {
         .skip_while(|l| !l.starts_with("fn rot_clash header="))
         .find_map(|l| {
             let t = l.trim_start();
-            if t.starts_with("rot_cells=") { Some(t) } else { None }
+            if t.starts_with("rot_cells=") {
+                Some(t)
+            } else {
+                None
+            }
         })
         .expect("rot_clash 被接受了却没有 rot_cells 读数（可观测面丢失）");
     assert!(
@@ -307,14 +325,11 @@ fn p16_gate_fixture_acceptance_count_grows_by_the_rotated_loop() {
         2,
         "旧行为里 ssa_pipe_chain.c 只该收 ch 与 chain6_10（反向对照基线）\n{off}"
     );
-    assert_eq!(
-        accepted(&on),
-        3,
-        "真轮转应把 chain_load4 也收进来（接受数 2 → 3）\n{on}"
-    );
+    assert_eq!(accepted(&on), 3, "真轮转应把 chain_load4 也收进来（接受数 2 → 3）\n{on}");
     assert!(
         on.contains("fn chain_load4 header=")
-            && off.contains("[P16] chain_load4#for.body 未流水：需要超过一级轮转寄存器（本层不做）"),
+            && off
+                .contains("[P16] chain_load4#for.body 未流水：需要超过一级轮转寄存器（本层不做）"),
         "chain_load4 必须是「旧拒 → 新收」的那一条，否则接受数的变化与轮转无关"
     );
     // 四条既有拒因不得因本轮改动而漂移（check_pipe_structure.sh 硬编码同一条清单）。
@@ -328,10 +343,7 @@ fn p16_gate_fixture_acceptance_count_grows_by_the_rotated_loop() {
             .lines()
             .find(|l| l.contains(&format!("[P16] {func}#for.body 未流水")))
             .unwrap_or_else(|| panic!("{func}：拒因记录消失（准入判定变得不可解释）\n{on}"));
-        assert!(
-            line.contains(why),
-            "{func}：拒因漂移，期望含「{why}」，实际「{line}」"
-        );
+        assert!(line.contains(why), "{func}：拒因漂移，期望含「{why}」，实际「{line}」");
     }
 }
 
@@ -354,10 +366,7 @@ fn p16_rotation_every_slot_is_written_before_its_first_read() {
             &["-O2", "-std=gnu2x"],
             &[("DCC_PIPE_DUMP", "1")],
         );
-        assert!(
-            dump.contains(&format!("fn {func} header=")),
-            "前置：{func} 未被接受\n{dump}"
-        );
+        assert!(dump.contains(&format!("fn {func} header=")), "前置：{func} 未被接受\n{dump}");
         let body = harness::extract_function_body(&asm, func);
         assert!(!body.is_empty(), "取不到 {func} 的函数体");
 
@@ -365,11 +374,21 @@ fn p16_rotation_every_slot_is_written_before_its_first_read() {
         // `cmp`/`test` 例外（它们的目的也不写）。`lea` 的目的只会是寄存器。
         let offset_of = |s: &str| -> Option<i64> {
             let i = s.find("(%r13)")?;
-            let digits: String = s[..i].chars().rev().take_while(|c| c.is_ascii_digit()).collect();
+            let digits: String = s[..i]
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
             if digits.is_empty() {
                 return None;
             }
-            digits.chars().rev().collect::<String>().parse::<i64>().ok().map(|v| -v)
+            digits
+                .chars()
+                .rev()
+                .collect::<String>()
+                .parse::<i64>()
+                .ok()
+                .map(|v| -v)
         };
         let mut written: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
         let mut offenders: Vec<i64> = Vec::new();

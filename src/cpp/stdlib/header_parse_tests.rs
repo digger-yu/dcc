@@ -59,7 +59,7 @@ fn header_cstdio_parses() {
 
 #[test]
 fn header_type_traits_parses() {
-    // M30.1: type_traits 头 (conditional/enable_if 非类型模板实参,
+    // type_traits 头 (conditional/enable_if 非类型模板实参,
     // is_same 偏特化, enum value 成员) 应完整解析
     let src =
         std::fs::read_to_string("src/cpp/stdlib/headers/type_traits").expect("read type_traits");
@@ -239,7 +239,6 @@ fn stdlib_iostream_cout_usage_parses() {
     assert!(has_main, "expected main function");
 }
 
-// ============================================================================
 // 头部「非空过」守卫: Opaque 降级检测
 //
 // 类成员循环遇到无法识别的声明时, 会把从该点起的**整段剩余文本**降级成
@@ -249,7 +248,6 @@ fn stdlib_iostream_cout_usage_parses() {
 //     被吞 -> 夹具 iostream_basic.cpp 报 "this used outside member function";
 //   - `int operator++()` / `operator!` / `operator~` 之后的数据成员被吞
 //     -> 夹具 iterator_traits.cpp 的 `CountIt::p_` 报 "undeclared identifier".
-// ============================================================================
 
 use crate::cpp::parser::CppDecl;
 

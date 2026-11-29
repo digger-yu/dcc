@@ -48,7 +48,7 @@ static void rt(const char *line) {
     dprintf(1, "RT|%s\n", line);
 }
 
-/* ---- 1. 基本系统调用 ------------------------------------------------ */
+/* 1. 基本系统调用 */
 static int test_basic(void) {
     struct utsname u;
     if (getpid() <= 0)
@@ -64,7 +64,7 @@ static int test_basic(void) {
     return 0;
 }
 
-/* ---- 2. initramfs 上的文件往返 -------------------------------------- */
+/* 2. initramfs 上的文件往返 */
 static int test_file(void) {
     const char *msg = "dcc-runtime-probe\n";
     char buf[64];
@@ -90,7 +90,7 @@ static int test_file(void) {
     return 0;
 }
 
-/* ---- 3. fork + wait4 ------------------------------------------------ */
+/* 3. fork + wait4 */
 static int test_fork(void) {
     int st = 0;
     pid_t p = fork();
@@ -106,7 +106,7 @@ static int test_fork(void) {
     return 0;
 }
 
-/* ---- 4. fork + execve + wait4（exec 后的子进程自己打印一行） --------- */
+/* 4. fork + execve + wait4（exec 后的子进程自己打印一行） */
 static int test_exec(void) {
     int st = 0;
     pid_t p = fork();
@@ -124,7 +124,7 @@ static int test_exec(void) {
     return 0;
 }
 
-/* ---- 5. pipe + fork ------------------------------------------------- */
+/* 5. pipe + fork */
 static int test_pipe(void) {
     int fds[2];
     char buf[8];
@@ -153,7 +153,7 @@ static int test_pipe(void) {
     return 0;
 }
 
-/* ---- 6. setitimer + SIGALRM ----------------------------------------- */
+/* 6. setitimer + SIGALRM */
 static volatile sig_atomic_t alarm_count;
 
 static void on_alarm(int sig) {
@@ -198,7 +198,7 @@ static int test_timer(void) {
     return 0;
 }
 
-/* ---- 7. CLOCK_MONOTONIC + nanosleep --------------------------------- */
+/* 7. CLOCK_MONOTONIC + nanosleep */
 static int test_clock(void) {
     struct timespec a, b;
     long long delta;
@@ -214,7 +214,7 @@ static int test_clock(void) {
     return 0;
 }
 
-/* ---- 8. /proc/interrupts 的 LOC 计数 --------------------------------- */
+/* 8. /proc/interrupts 的 LOC 计数 */
 static long long read_loc(void) {
     char line[512];
     long long v = -1;
@@ -255,7 +255,7 @@ static int test_irq(void) {
     return 0;
 }
 
-/* ---- 10. 多核：online / cpuinfo / 每 CPU 列数三者一致 ----------------- */
+/* 10. 多核：online / cpuinfo / 每 CPU 列数三者一致 */
 static int count_online_cpus(void) {
     char buf[128] = {0};
     FILE *f = fopen("/sys/devices/system/cpu/online", "r");
@@ -344,7 +344,7 @@ static int test_smp(void) {
     return 0;
 }
 
-/* ---- 11. 8 进程并发原子累加（共享内存 barrier + 精确总数） ---------- */
+/* 11. 8 进程并发原子累加（共享内存 barrier + 精确总数） */
 struct sched_shm {
     int ready;
     int go;
@@ -399,7 +399,7 @@ static int test_sched_parallel(void) {
     return 0;
 }
 
-/* ---- 12. 4 线程并发原子累加（clone + TLS + 调度） -------------------- */
+/* 12. 4 线程并发原子累加（clone + TLS + 调度） */
 struct thr_shm {
     long counter;
 };
@@ -434,7 +434,7 @@ static int test_threads(void) {
     return 0;
 }
 
-/* ---- 13. 块设备 I/O：ext4 上分块写 + fsync + 回读，4 进程并发写 ------ */
+/* 13. 块设备 I/O：ext4 上分块写 + fsync + 回读，4 进程并发写 */
 static void blk_pattern(unsigned char *b, size_t n, int seed) {
     for (size_t i = 0; i < n; i++)
         b[i] = (unsigned char)((seed * 31 + (int)i * 7) & 0xff);
@@ -553,7 +553,7 @@ static int test_blk_stress(void) {
     return 0;
 }
 
-/* ---- 9. ext4（/dev/vda）挂载 + 往返 ---------------------------------- */
+/* 9. ext4（/dev/vda）挂载 + 往返 */
 static int test_ext4(void) {
     const char *msg = "dcc-ext4-probe\n";
     char buf[64];
@@ -601,7 +601,7 @@ static int test_ext4(void) {
     return blk_fail;
 }
 
-/* ---- 14. virtio-net：配 IP + UP，发 UDP 触发 ARP --------------------- */
+/* 14. virtio-net：配 IP + UP，发 UDP 触发 ARP */
 static int net_first_iface(char *out, size_t n) {
     DIR *d = opendir("/sys/class/net");
     if (!d)

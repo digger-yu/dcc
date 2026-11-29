@@ -14,13 +14,13 @@
 #   - .o 的 mtime 早于 dcc 二进制 ⇒ 旧产物，删。
 #   - .o 里带 GCC 的 .comment ⇒ gcc 回退产物，删。
 #
-# 管辖边界：只动内核 TU 的产物。宿主工具目录（scripts/、tools/）整棵不碰。
+# 管辖边界：只动内核 TU 的产物。宿主工具目录（scripts/、tools）整棵不碰。
 #
 # 「有意交给 gcc」的产物也不能按 dcc 的判据删 —— 它们的 .comment 天然是 GCC、mtime 也可能
 # 早于 dcc 二进制，删了只会每轮重编一遍：
-#   - arch/x86/boot/ 顶层 *.o      ：-m16 的 setup 代码（gcc 代编）
-#   - arch/x86/realmode/rm/*       ：-m16 的 rm 代码（gcc 代编）
-#   - arch/x86/realmode/rmpiggy.o  ：objcopy 产物，没有 .comment
+#   - arch/x86/boot/ 顶层 *.o：-m16 的 setup 代码（gcc 代编）
+#   - arch/x86/realmode/rm/*：-m16 的 rm 代码（gcc 代编）
+#   - arch/x86/realmode/rmpiggy.o：objcopy 产物，没有 .comment
 # 反过来，arch/x86/boot/startup/、arch/x86/boot/compressed/ 与 arch/x86/realmode/init.o 是
 # 普通 64 位 TU、必须由 dcc 编，所以**不能**按目录一刀切排除（那是 dcc 产物，要参与判据）。
 #
@@ -95,7 +95,7 @@ DCC_BIN="${2:-${DCC:-$DCC_REPO/target/release/dcc}}"
 [[ -x "$DCC_BIN" ]] || { echo "dcc 二进制不存在: $DCC_BIN" >&2; exit 1; }
 
 # **防踩 gcc 参照树**（本轮实踩：缺省值曾写的是 `$HOME/linux-7.1`，一次缺省调用把参照树
-# 的 1101 个 .o 全删了）。本脚本的语义是「清掉不是当前 dcc 二进制编的 .o」，只对 dcc 树
+# 1101 个 .o 全删了）。本脚本的语义是「清掉不是当前 dcc 二进制编的 .o」，只对 dcc 树
 # 成立；拿它扫参照树会把 gcc 基线拆掉，而两边的 .o 外观完全同构，事后看不出区别。
 # 守卫拿二进制级证据：树里必须有 `.cmd` 指纹写着 `dcc-kernel-cc.sh`。全新树（还没编过）
 # 没有指纹可查，确认无误后用 DCC_PURGE_ALLOW_NO_DCC_FINGERPRINT=1 显式放行。
@@ -134,7 +134,7 @@ filter_delegated() {
 
 purged=0
 
-# ── 定向模式: 只清「.o.cmd 命中 --deps/--src 子串」的 TU ──────────────────
+# 定向模式: 只清「.o.cmd 命中 --deps/--src 子串」的 TU
 #
 # 判据取 .o.cmd **全文**: `deps_<obj> :=` 行是 kbuild 记下的完整依赖文件清单
 # (含 $(wildcard include/config/…) 展开后的绝对路径)，头文件改动的影响面就是它；

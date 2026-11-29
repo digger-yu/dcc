@@ -1,6 +1,6 @@
 //! Legacy 限定名展平: `A::b` / `E<T>::x` 等 C++ 名字到 C 标识符的文本映射。
 //!
-//! Stage 1 拆分: 从 `lower.rs` 原样搬来, 行为不变。native path 由 `cpp::sema` 的作用域链
+//! 拆分: 从 `lower.rs` 原样搬来, 行为不变。native path 由 `cpp::sema` 的作用域链
 //! 解析限定名 (`resolve_qualified`), 不做文本替换。
 
 use crate::cpp::legacy::{

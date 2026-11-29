@@ -1,4 +1,4 @@
-// src/ssa/defassign.rs - 「必定已赋值」数据流（P12 非结构化函数的准入判据）
+// src/ssa/defassign.rs - 「必定已赋值」数据流（非结构化函数的准入判据）
 //
 // 放什么: `definitely_assigned` —— 每个基名是否在**每一条**通往使用的路径上都已被
 //   定义过。只回答这个事实，不做任何分配决定（那在 regalloc.rs）。
@@ -108,7 +108,7 @@ pub fn definitely_assigned(func: &Function) -> HashSet<String> {
     // 这一步不能从空集或「前驱已定义集」往上长：求交是单调减的方向，从小的初值
     // 出发会把自己锁在一个过小的不动点上（循环里的块永远拿不回走过一圈才有的
     // 赋值）。实测就是这个错法：`luaV_execute` 的 799 个块里 `label.startfunc`
-    // 的 IN 被算成不含形参 `L`，连带 `base/pc/cl/k` 全被拒。正确做法是标准
+    // IN 被算成不含形参 `L`，连带 `base/pc/cl/k` 全被拒。正确做法是标准
     // must 分析的初值：全部可达块 = 全集，入口 = 形参，再迭代求交。
     let mut universe: HashSet<String> = params.clone();
     let note = |s: &mut HashSet<String>, v: &crate::ssa::SsaVar| {

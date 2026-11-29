@@ -1,4 +1,4 @@
-//! G10 快照门禁: 步骤 0.
+//! 快照门禁: 步骤 0.
 //!
 //! 第一性原理: x86_64 后端每一步"把发射助手从手写字节改成构造类型化枚举"都必须
 //! **逐字节保持 .text 输出不变**. 本测试对每个选定 fixture 用 `dcc -c` 编译出 .o,
@@ -10,7 +10,7 @@
 //! 为什么不用外部 sha2 依赖: dcc 是 suckless 风格, Cargo.toml 无 sha2 crate;
 //! 本测试自带一份与 RFC 6234 一致的最小 sha256 实现, 避免为测试引入依赖.
 
-// ---- minimal sha256 (RFC 6234) ----
+// minimal sha256 (RFC 6234)
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -34,9 +34,9 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         padded.push(0);
     }
     padded.extend_from_slice(&bitlen.to_be_bytes());
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
         }
         for i in 16..64 {
@@ -95,8 +95,8 @@ fn sha256_hex(data: &[u8]) -> String {
     sha256(data).iter().map(|b| format!("{:02x}", b)).collect()
 }
 
-// ---- ELF64 .text extraction (mirrors tests/common/harness/elf.rs minimal slice) ----
-fn elf64_text<'a>(data: &'a [u8]) -> Option<&'a [u8]> {
+// ELF64 .text extraction (mirrors tests/common/harness/elf.rs minimal slice)
+fn elf64_text(data: &[u8]) -> Option<&[u8]> {
     fn read_cstr(b: &[u8]) -> String {
         let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
         String::from_utf8_lossy(&b[..end]).into_owned()
@@ -111,7 +111,7 @@ fn elf64_text<'a>(data: &'a [u8]) -> Option<&'a [u8]> {
     if e_shoff + e_shentsize * e_shnum > data.len() {
         return None;
     }
-    let shstr = e_shoff + e_shstrndx as usize * e_shentsize;
+    let shstr = e_shoff + e_shstrndx * e_shentsize;
     let shstr_off = u64::from_le_bytes(data[shstr + 24..shstr + 32].try_into().ok()?) as usize;
     for i in 0..e_shnum {
         let off = e_shoff + i * e_shentsize;
@@ -133,7 +133,7 @@ fn elf64_text<'a>(data: &'a [u8]) -> Option<&'a [u8]> {
     None
 }
 
-// ---- fixtures ----
+// fixtures
 const FIXTURES: &[&str] = &[
     "struct.c",
     "float.c",

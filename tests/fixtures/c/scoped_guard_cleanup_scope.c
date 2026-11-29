@@ -1,6 +1,6 @@
 /*
  * 语法：`for` 初始化子句里的声明带 __attribute__((cleanup)) 时，析构必须落在
- * **整个 for 语句**结束时，而不是初始化子句结束时（报告 §5.36）。
+ * **整个 for 语句**结束时，而不是初始化子句结束时。
  *
  * 现场：内核 include/linux/cleanup.h 的 __scoped_guard：
  *

@@ -1,6 +1,6 @@
 // tests/integration/c_pp_cache.rs — 预处理 include 缓存的跨 TU 复用边界。
 //
-// 导入权归 `tests/integration.rs` 本壳（§5.2 规则 2），此文件只放用例。
+// 导入权归 `tests/integration.rs` 本壳（规则 2），此文件只放用例。
 
 /// include 缓存**只共享真没读过身份宏的文件**：`KBUILD_*` 的值已从缓存键里摘掉
 /// （否则 kbuild 每个 TU 的键都不同 —— 实测冷读一个内核 TU 的 `-E` 要 143 s、

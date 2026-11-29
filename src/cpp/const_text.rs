@@ -493,7 +493,7 @@ pub fn char_escape_body_value(body: &str) -> i64 {
 ///
 /// * `src/cpp/sema.rs` 给整数字面量推 HIR 类型 (以前硬写 `Integer{bits:32}`);
 /// * `src/ssa/expr_rebuild.rs` 的 SSA→AST 重建 —— `Operand::Int(i128)` 本身无类型, 常量节点
-///   的 `ty` 决定立即数物化宽度与 `usual_arith_type` 的推导结果。
+///   `ty` 决定立即数物化宽度与 `usual_arith_type` 的推导结果。
 ///
 /// 局限 (已记录): 本函数只看量级。字面量的**后缀** (`1L << 40` 这类小量级 +
 /// 宽后缀) 与基数 (十六进制 > INT_MAX 在标准里是 `unsigned int`) 在

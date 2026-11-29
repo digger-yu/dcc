@@ -54,7 +54,7 @@ struct ioremap_desc {
 	unsigned int flags;
 };
 
-/* ---- 形状 1：内联后死尾段（ioremap.c:130 的原始形状） ---- */
+/* 形状 1：内联后死尾段（ioremap.c:130 的原始形状） */
 static void check_other(unsigned long addr, struct ioremap_desc *desc)
 {
 	if (!IS_ENABLED(CONFIG_EFI))
@@ -72,7 +72,7 @@ int probe_other(unsigned long addr, struct ioremap_desc *desc)
 	return (int)desc->flags;
 }
 
-/* ---- 形状 2：反向对照 —— 调用在 return 之前，活路 ---- */
+/* 形状 2：反向对照 —— 调用在 return 之前，活路 */
 static void check_keep(unsigned long addr, struct ioremap_desc *desc)
 {
 	live_touch(desc);
@@ -87,7 +87,7 @@ int probe_keep(unsigned long addr, struct ioremap_desc *desc)
 	return (int)desc->flags;
 }
 
-/* ---- 形状 3：反向对照 —— 配置项真的开着，整段是活代码 ---- */
+/* 形状 3：反向对照 —— 配置项真的开着，整段是活代码 */
 static void check_enabled(unsigned long addr, struct ioremap_desc *desc)
 {
 	if (!IS_ENABLED(CONFIG_LIVE_FEATURE))
@@ -102,7 +102,7 @@ int probe_enabled(unsigned long addr, struct ioremap_desc *desc)
 	return (int)desc->flags;
 }
 
-/* ---- 形状 4：不内联的 `goto` 形状（`if (1) goto out;` 后的尾段不可达） ---- */
+/* 形状 4：不内联的 `goto` 形状（`if (1) goto out;` 后的尾段不可达） */
 int goto_tail(unsigned long addr, struct ioremap_desc *desc)
 {
 	if (!IS_ENABLED(CONFIG_EFI))
@@ -114,7 +114,7 @@ out:
 	return (int)desc->flags;
 }
 
-/* ---- 形状 5：`break` 后的尾段不可达 ---- */
+/* 形状 5：`break` 后的尾段不可达 */
 int break_tail(unsigned long addr)
 {
 	int i, n = 0;
@@ -127,7 +127,7 @@ int break_tail(unsigned long addr)
 	return n;
 }
 
-/* ---- 形状 6：无条件 `goto` 跳进后面嵌套块里的标号 ⇒ 整段尾部都不能删 ---- */
+/* 形状 6：无条件 `goto` 跳进后面嵌套块里的标号 ⇒ 整段尾部都不能删 */
 int nested_label_keep(unsigned long addr)
 {
 	goto inner;
@@ -139,7 +139,7 @@ int nested_label_keep(unsigned long addr)
 	}
 }
 
-/* ---- 形状 7：`continue` 后的尾段不可达（外层还有活路） ---- */
+/* 形状 7：`continue` 后的尾段不可达（外层还有活路） */
 int continue_tail(unsigned long addr)
 {
 	int i, n = 0;

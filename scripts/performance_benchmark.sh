@@ -1,6 +1,5 @@
 #!/bin/bash
 # scripts/performance_benchmark.sh - Quick Performance Test
-# Phase 4: Immediate optimization validation
 
 set -e
 

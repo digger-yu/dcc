@@ -1,4 +1,4 @@
-//! C++ token 流 (M7 最小扩展).
+//! C++ token 流 (最小扩展).
 //!
 //! dcc 的 C 词法 (src/tokens.rs) 足以识别 C++ 绝大部分标点 / 标识符
 //! / 数字 / 字符串 / 字符字面量. 真正的 C++ 扩展点仅在关键字:
@@ -15,7 +15,7 @@ use crate::diagnostics::Span;
 use crate::tokens::{Tok, TokKind};
 use std::sync::Arc;
 
-/// C 关键字 → TokKind (M9 共享, 避免 C++ lexer 漏识别 return 等关键字)
+/// C 关键字 → TokKind (共享, 避免 C++ lexer 漏识别 return 等关键字)
 fn c_keyword_kind(s: &str) -> Option<TokKind> {
     Some(match s {
         "int" => TokKind::KwInt,
@@ -93,7 +93,7 @@ pub enum CppKw {
     Static,
     Const,
     Friend,
-    // M8 新增
+    // 新增
     Template,
     Typename,
     Override,
@@ -113,7 +113,7 @@ pub enum CppKw {
     Volatile,
     Noexcept,
     ExplicitSpec,
-    // M9 新增 (C++20)
+    // 新增 (C++20)
     Concept,
     Requires,
     CoAwait,
@@ -302,7 +302,7 @@ impl<'a> CppLexer<'a> {
     /// 约定: 各 `next_tok` 分支先把 `pos`/`col` 前进 token 长度, 再调用
     /// 本函数, 因此 token 起始列 = `self.col - len`。之前直接取 `self.col`
     /// 导致所有 C++ 诊断的列号整体右移一个 token 长度 (例如 `case` 关键字
-    /// 的 span 指向它后面的空白), 与 C 端诊断位置不一致。
+    /// span 指向它后面的空白), 与 C 端诊断位置不一致。
     fn mk_span(&self, len: u32) -> Span {
         Span {
             file: self.file.clone(),
@@ -712,7 +712,7 @@ impl<'a> CppLexer<'a> {
             }));
         }
         if b == b'.' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'*' {
-            // C++ 成员指针访问: `obj.*ptr_to_member` (M17.0)
+            // C++ 成员指针访问: `obj.*ptr_to_member`
             // `->*` 已被 `->` Arrow + `*` Star 组合表示, parser 端组合处理
             self.pos += 2;
             self.col += 2;
@@ -840,7 +840,7 @@ impl<'a> CppLexer<'a> {
             if let Some(kw) = CppKw::from_ident(s) {
                 return Some(CppTok::Kw(kw, span));
             }
-            // M9: 也识别 C 关键字 (return, if, while, ...)
+            // 也识别 C 关键字 (return, if, while, ...)
             if let Some(kind) = c_keyword_kind(s) {
                 let tok = Tok {
                     kind,
@@ -1238,7 +1238,7 @@ mod tests {
     }
     #[test]
     fn cpp_lex_number_with_separators() {
-        // G4: Number separators (C++14)
+        // Number separators (C++14)
         let mut lx = CppLexer::new(b"1'000'000", "t.cpp");
         let t = lx.next_tok().unwrap();
         match t {

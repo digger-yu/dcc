@@ -1,6 +1,6 @@
 // src/profile/pgo_integration.rs - PGO 集成: 概要数据与优化决策的桥梁
 //
-// 第一性原理: PGO (Profile-Guided Optimization) 的核心价值在于把
+// PGO (Profile-Guided Optimization) 的核心价值在于把
 // 运行时采集的 profile 计数值转化为编译器的优化决策。本模块是
 // 现有 profile 读/写基础设施 (pgo.rs / weights.rs) 与优化 pass
 // 之间的桥梁。
@@ -410,6 +410,7 @@ mod tests {
             no_sanitize: vec![],
             target_clones: vec![],
             returns_nonnull: false,
+            nonnull_params: Vec::new(),
             ctor_priority: None,
             dtor_priority: None,
             is_retain: false,

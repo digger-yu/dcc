@@ -45,7 +45,7 @@ impl Aarch64Codegen {
 
     /// MTE: Store Allocation Tag (STG, signed-offset 形式)
     /// `stg xt, [xn, #imm9*16]`: 把 xt 顶字节的 tag 写入 [xn+off] 所在 16B granule
-    /// 的 tag 内存. imm9 是有符号 granule 偏移 (乘 16, 范围 -256..255).
+    /// tag 内存. imm9 是有符号 granule 偏移 (乘 16, 范围 -256..255).
     /// 编码 (Store tag, signed offset):
     ///   `1 1 0 1 1 0 0 1 0 0 1 imm9 1 0 Rn Rt`
     ///   = 0xD9200000 | (imm9 << 12) | (0b10 << 10) | (Rn << 5) | Rt

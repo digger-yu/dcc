@@ -49,7 +49,8 @@ fn o1_constant_folding_emits_immediate() {
         "常量折叠后应发 5 字节 `mov $5, %eax`"
     );
     assert!(
-        !obj.windows(7).any(|w| w == [0x48, 0xC7, 0xC0, 0x05, 0x00, 0x00, 0x00]),
+        !obj.windows(7)
+            .any(|w| w == [0x48, 0xC7, 0xC0, 0x05, 0x00, 0x00, 0x00]),
         "非负常量不该再发 7 字节符号扩展形"
     );
 }
@@ -68,7 +69,9 @@ fn imm32_short_mov_knob_arms_encode_differently_and_agree_in_value() {
         let obj = dir.join(format!("dcc-immshort-{pid}-{tag}.o"));
         let exe = dir.join(format!("dcc-immshort-{pid}-{tag}"));
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_dcc"));
-        cmd.args(["-std=gnu23", "-O2", "-o"]).arg(&exe).arg(&source_path);
+        cmd.args(["-std=gnu23", "-O2", "-o"])
+            .arg(&exe)
+            .arg(&source_path);
         for (k, v) in extra {
             cmd.env(k, v);
         }
@@ -99,8 +102,11 @@ fn imm32_short_mov_knob_arms_encode_differently_and_agree_in_value() {
         "门开臂应能看到 5 字节短形"
     );
     assert!(
-        off.windows(7).any(|w| w == [0x48, 0xC7, 0xC0, 0x05, 0x00, 0x00, 0x00])
-            || off.windows(7).any(|w| w == [0x48, 0xC7, 0xC0, 0x2d, 0x00, 0x00, 0x00]),
+        off.windows(7)
+            .any(|w| w == [0x48, 0xC7, 0xC0, 0x05, 0x00, 0x00, 0x00])
+            || off
+                .windows(7)
+                .any(|w| w == [0x48, 0xC7, 0xC0, 0x2d, 0x00, 0x00, 0x00]),
         "门关臂应退回 7 字节 REX.W C7 /0"
     );
 }
@@ -160,24 +166,21 @@ int main(void){ struct P p = mk(10); char b[16]; memset(b, 0, sizeof b);
         t.lines()
             .map(str::trim)
             .filter(|l| {
-                !l.is_empty()
-                    && !l.starts_with('.')
-                    && !l.starts_with('#')
-                    && !l.ends_with(':')
+                !l.is_empty() && !l.starts_with('.') && !l.starts_with('#') && !l.ends_with(':')
             })
             .count()
     };
-    assert_eq!(
-        n_lines(&off),
-        n_lines(&on),
-        "两臂指令条数不同 ⇒ 这一档不再是纯体量交换"
-    );
+    assert_eq!(n_lines(&off), n_lines(&on), "两臂指令条数不同 ⇒ 这一档不再是纯体量交换");
 
     // 值必须与 gcc 一致（迁移过的站点如果错改符号，这里就红）。注意
     // `run_compile_and_run` 返回的是**编译**那一步的 Output，退出码得从真跑一遍拿；
     // 而 `run_exe_bounded` 必须带超时 —— 静默误编译最常见的形态就是死循环。
     let (compile, exe) = crate::harness::run_compile_and_run("immx-value", SRC);
-    assert!(compile.status.success(), "编译失败：{}", String::from_utf8_lossy(&compile.stderr));
+    assert!(
+        compile.status.success(),
+        "编译失败：{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
     let (code, _stdout, _stderr) = crate::harness::run_exe_bounded(&exe);
     let _ = std::fs::remove_file(&exe);
     assert_eq!(code, 117, "门开臂执行值错（gcc -O0 也是 117）");
@@ -377,7 +380,7 @@ double f(double a, double b, double c) { return a * b + c; }
 #[test]
 fn vector_size_cast_in_expression_run_returns_zero() {
     let source = include_str!("../fixtures/c/vec_cast.c");
-    // 必须逐档跑：-O3 的 P5 调度器曾把 `v2si v = {..}` 这条 PreservedDecl 排到读它的
+    // 必须逐档跑：-O3 的调度器曾把 `v2si v = {..}` 这条 PreservedDecl 排到读它的
     // Cast 之后（声明没有 dest，因此名字→基名表与基名序链都看不见它），实测拿到
     // 全 0 位模式。只跑 -O0 时这类缺陷对测试套件完全不可见。
     for flag in ["-O0", "-O1", "-O2", "-O3"] {
@@ -496,7 +499,7 @@ fn lto_link_strips_unreferenced_static() {
     assert!(!symtab.contains("dead_fn"), "dead_fn should be stripped: {symtab}");
 }
 
-// ===== M16: SSA IR + 优化 pass (DCE / SR / SCCP / TCO / ...) =====
+// SSA IR + 优化 pass (DCE / SR / SCCP / TCO / ...)
 
 /// SSA IR 基础 - if/else/while/for 控制流正确转换
 #[test]
@@ -542,7 +545,11 @@ fn vrp_wide_literal_cmp_not_masked_to_dest() {
     let src = include_str!("../fixtures/opt/vrp_wide_literal_cmp.c");
     for level in ["-O0", "-O1", "-O2", "-O3"] {
         let (out, exe) = run_compile_and_run_flags("vrp-wide-lit", src, &[level]);
-        assert!(out.status.success(), "compile {level}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "compile {level}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let rc = run_exe(&exe);
         assert_eq!(rc, 0, "{level}: wide-literal comparison folded wrong");
         let _ = fs::remove_file(&exe);
@@ -558,7 +565,11 @@ fn float_cmp_does_not_clobber_register_home() {
     let src = include_str!("../fixtures/opt/float_cmp_home_clobber.c");
     for level in ["-O0", "-O1", "-O2", "-O3"] {
         let (out, exe) = run_compile_and_run_flags("float-cmp-home", src, &[level]);
-        assert!(out.status.success(), "compile {level}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "compile {level}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let rc = run_exe(&exe);
         assert_eq!(rc, 0, "{level}: float compare clobbered a register home (rc={rc})");
         let _ = fs::remove_file(&exe);
@@ -567,7 +578,7 @@ fn float_cmp_does_not_clobber_register_home() {
 
 /// 内联 asm 输出操作数的绑定必须穿过 SSA→AST 往返。
 ///
-/// 两个缺陷（docs/dcc-kernel-build-verify-report.md §5.11）：
+/// 两个缺陷：
 ///   * `InstKind::InlineAsm::output_vars` 只为 Ident 输出 push 一项，重建时按 `idx`
 ///     代回就把命名 `"+m"(*v)` 换成了不可见 `"=@ccz"(c)` 的名字 —— 内核
 ///     `arch_atomic_try_cmpxchg()` 因此写错地址，dcc-only vmlinux 在 0.15 s #GP；
@@ -580,7 +591,11 @@ fn ssa_asm_output_operand_binding_survives_roundtrip() {
     let src = include_str!("../fixtures/opt/ssa_asm_output_slot_alignment.c");
     for level in ["-O0", "-O1", "-O2", "-O3"] {
         let (out, exe) = run_compile_and_run_flags("ssa-asm-binding", src, &[level]);
-        assert!(out.status.success(), "compile {level}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "compile {level}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let rc = run_exe(&exe);
         assert_eq!(rc, 0, "{level}: inline asm output bound to the wrong slot/register");
         let _ = fs::remove_file(&exe);
@@ -716,7 +731,7 @@ fn array_dim_const_fold_compiles() {
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
 }
 
-// ====== SSA pass coverage: alias / SCCP / TCO / DAE / IPA-SRA ======
+// SSA pass coverage: alias / SCCP / TCO / DAE / IPA-SRA
 
 /// alias analysis: 非别名指针在 O2 下应允许编译器重排加载
 /// 正面测试: 两个独立指针写入不影响彼此, 结果应正确
@@ -879,9 +894,7 @@ fn qualifier_aware_optimization() {
     // future alias analysis improvements).
 }
 
-// ==========================================================================
 // P1-3: IR→SSA volatile qualifier preservation
-// ==========================================================================
 
 #[test]
 fn ssa_preserves_volatile_qualifier() {
@@ -927,9 +940,7 @@ int main(void) {
     );
 }
 
-// ==========================================================================
 // P1-1: LTO cross-TU inline candidate enhancement
-// ==========================================================================
 
 #[test]
 fn lto_inline_config_default() {
@@ -960,7 +971,7 @@ int main(void) {
     );
 }
 
-// ===== Commit 7: -Ofast / -ffast-math / -ffp-contract =====
+// -Ofast / -ffast-math / -ffp-contract
 
 #[test]
 fn ofast_implies_o3_fast_math() {
@@ -1008,7 +1019,7 @@ fn fp_contract_off_cli() {
     assert_eq!(cfg.fp_contract_mode, dcc::cli::FpContractMode::Off);
 }
 
-// ===== Commit 8: Auto-vectorization VNNI =====
+// Commit 8: Auto-vectorization VNNI
 
 #[test]
 fn auto_vectorize_vnni_int16_pattern() {
@@ -1024,7 +1035,7 @@ fn auto_vectorize_vnni_int16_pattern() {
     assert_eq!(cfg.opt, 3);
 }
 
-// ===== Commit 11: Vectorization Directives =====
+// Commit 11: Vectorization Directives
 
 #[test]
 fn dir_vector_always() {
@@ -1050,18 +1061,17 @@ fn dir_unroll() {
     assert_eq!(cfg.opt, 0);
 }
 
-// ===== Commit 9: Software Pipelining =====
+// Commit 9: Software Pipelining
 
 #[test]
 fn software_pipelining_simple_loop() {
     // Verify that -O3 enables the software pipelining pass
-    // (P16 in SSA pass pipeline)
     let args = vec!["-O3".to_string(), "-c".to_string(), "input.c".to_string()];
     let cfg = dcc::cli::parse(&args).expect("should parse");
     assert_eq!(cfg.opt, 3);
 }
 
-// ── Linear scan register allocator integration tests ──
+// Linear scan register allocator integration tests
 
 /// Verify -O3 compilation with many local variables succeeds and
 /// produces correct results. The register allocator must handle
@@ -1510,6 +1520,29 @@ fn opt_loop_unroll_o3_run_returns_zero() {
     let _ = fs::remove_file(exe);
 }
 
+/// 不可变静态聚合读取的固定小循环在 -O2 展开并代入；改写、控制流与遮蔽形态保持保守。
+#[test]
+#[cfg(unix)]
+fn opt_static_aggregate_loop_o2_run_returns_zero() {
+    let source = include_str!("../fixtures/opt/static_aggregate_loop.c");
+    let (output, exe) = run_compile_o("opt-static-aggregate-loop", source, "-O2");
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "static aggregate loop propagation failed: {rc}");
+    let _ = fs::remove_file(exe);
+}
+
+#[test]
+#[cfg(unix)]
+fn opt_pointer_origin_return_load_o2_run_returns_zero() {
+    let source = include_str!("../fixtures/opt/pointer_origin_return_load.c");
+    let (output, exe) = run_compile_o("opt-pointer-origin-return-load", source, "-O2");
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "pointer origin return-load propagation failed: {rc}");
+    let _ = fs::remove_file(exe);
+}
+
 /// 向量循环向量化（-O3）
 #[test]
 #[cfg(unix)]
@@ -1568,7 +1601,7 @@ fn ffast_math_cli() {
 /// 常量选择子的 `switch` 必须折成命中的那条臂 —— 否则内核的「编译期尺寸检查」陷阱函数
 /// 会被发成未定义引用，最终链接直接失败。
 ///
-/// 现场（`report/linux71-dcc-fulltree-build-2026-10-28.md` §3.11）：Linux 7.1 全树链接报
+/// 现场：Linux 7.1 全树链接报
 /// `__xadd_wrong_size` 269 处、`__cmpxchg_wrong_size` 242 处、`__bad_size_call_parameter`
 /// 261 处、`__get_user_bad`/`__put_user_bad` 各 ~50 处。这些函数**故意不存在**：
 /// ```c
@@ -1614,10 +1647,7 @@ static int lk2(int x)
 int probe(void *p) { return sz(p, 1) + lk(2) + lk2(3) + debug_flags; }
 "#;
     let (out, obj) = run_object_test_flags("const-switch-traps", src, &["-O2"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}", String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).expect("read .o");
     let _ = fs::remove_file(&obj);
     let syms = elf64_syms_by_type(&bytes);
@@ -1625,7 +1655,9 @@ int probe(void *p) { return sz(p, 1) + lk(2) + lk2(3) + debug_flags; }
     let rels = elf64_all_rela(&bytes);
     for trap in ["trap_size", "trap_lock"] {
         let referenced = rels.iter().any(|(_, idx, _, _)| {
-            syms.get(*idx as usize).map(|s| s.name == trap).unwrap_or(false)
+            syms.get(*idx as usize)
+                .map(|s| s.name == trap)
+                .unwrap_or(false)
         });
         assert!(
             !referenced,
@@ -1681,17 +1713,16 @@ int main(void)
 "#;
     // 花括号臂的 break 必须被看到 ⇒ 命中 case 8 后不得拼进 default 的 trap_d()
     let (out, obj) = run_object_test_flags("const-switch-braced", src, &["-O2"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}", String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).expect("read .o");
     let _ = fs::remove_file(&obj);
     let syms = elf64_syms_by_type(&bytes);
     let rels = elf64_all_rela(&bytes);
-    let referenced = rels
-        .iter()
-        .any(|(_, idx, _, _)| syms.get(*idx as usize).map(|s| s.name == "trap_d").unwrap_or(false));
+    let referenced = rels.iter().any(|(_, idx, _, _)| {
+        syms.get(*idx as usize)
+            .map(|s| s.name == "trap_d")
+            .unwrap_or(false)
+    });
     assert!(
         !referenced,
         "花括号臂里（case 8 后紧跟的块）的 break 必须被当成终止；否则会拼出不该发码的 \
@@ -1701,6 +1732,72 @@ int main(void)
     // ⇒ 7*100+11 = 711；与 gcc 逐字相同（两个档位都跑）。
     assert_eq!(run_gcc_cross_check_opt("const-switch-braced-o2", src, &["-O2"]), 711 & 0xff);
     let _ = run_gcc_cross_check_opt("const-switch-braced-o1", src, &["-O1"]);
+}
+
+/// 常量 switch 坐在**另一个 switch 的选择子**里时，同样必须被折掉。
+///
+/// 现场（Linux 7.1 全树链接，`drivers/usb/gadget/function/f_fs.o`）：
+/// ```c
+/// switch (ffs_setup_state_clear_cancelled(ffs))   // ← 选择子是内联后的 ({... cmpxchg ... })
+/// ```
+/// 内联把 `cmpxchg()` 的 `({ switch (sizeof(*(p))) { … default: __cmpxchg_wrong_size(); } })`
+/// 整个塞进外层 switch 的选择子。`fold_branches_stmt` 的 `Stmt::Switch` 臂当时只折
+/// `prelude`/`cases` 与选择子的 `fold_expr`，没有对选择子再跑 `fold_branches_in_expr`
+/// ⇒ 里面那层常量 switch 一次都没被访问，`default` 里的陷阱调用作为真引用留到 modpost：
+/// `ERROR: modpost: "__cmpxchg_wrong_size" [drivers/usb/gadget/function/usb_f_fs.ko] undefined!`
+#[test]
+#[cfg(unix)]
+fn const_switch_inside_switch_selector_leave_no_trap_references() {
+    let src = r#"
+extern void trap_sel(void);
+static inline __attribute__((always_inline)) unsigned pick_val(unsigned *p, unsigned nw)
+{
+	return ({
+		unsigned __ret;
+		unsigned __old = 0, __new = nw;
+		switch (sizeof(*p)) {
+		case 1: __ret = __old + 1; break;
+		case 4: __ret = __old + 4; break;
+		case 8: __ret = __old + 8; break;
+		default: trap_sel(); __ret = 0;
+		}
+		(void)__new;
+		__ret;
+	});
+}
+static unsigned dispatch(unsigned *p, unsigned v)
+{
+	switch ((unsigned)pick_val(p, v)) {
+	case 0: return 1;
+	case 4: return 2;
+	default: return 3;
+	}
+}
+int main(void) { unsigned x = 0; return (int)(dispatch(&x, 7) + x); }
+"#;
+    for level in ["-O2", "-O1"] {
+        let (out, obj) = run_object_test_flags("const-switch-in-selector", src, &[level]);
+        assert!(
+            out.status.success(),
+            "编译失败[{level}]: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let bytes = fs::read(&obj).expect("read .o");
+        let _ = fs::remove_file(&obj);
+        let syms = elf64_syms_by_type(&bytes);
+        let rels = elf64_all_rela(&bytes);
+        let referenced = rels.iter().any(|(_, idx, _, _)| {
+            syms.get(*idx as usize)
+                .map(|s| s.name == "trap_sel")
+                .unwrap_or(false)
+        });
+        assert!(
+            !referenced,
+            "[{level}] 外层 switch 选择子里的常量 switch 没被折：trap_sel 仍被重定位引用"
+        );
+    }
+    // 运行期与 gcc 同值：x86-64 上 sizeof(*p)==4 ⇒ pick_val=4 ⇒ dispatch 命中 case 4 ⇒ 2
+    assert_eq!(run_gcc_cross_check_opt("const-switch-in-selector-o2", src, &["-O2"]), 2);
 }
 
 /// 反向护栏：常量 switch 折叠**不得**改变 C 语义。判据是运行期与 gcc 同值，覆盖
@@ -1745,7 +1842,7 @@ int main(void)
 /// 修复点：`src/opt.rs::rewrite_returns_to_dest` 报告「本次是否真改写掉过 `return`」，
 /// `try_static_inline_general` 据此决定是否发那条出口标签 —— 没人引用的死标签会让整个
 /// caller 被 `ssa/structure.rs` 判为非结构化、走 analysis-only 分支不回写 AST，
-/// 于是它的常量 switch 进不了 SCCP（详见 `report/linux71-dcc-fulltree-build-2026-10-28.md` §3.16）。
+/// 于是它的常量 switch 进不了 SCCP（详见早前报告）。
 #[test]
 #[cfg(unix)]
 fn forced_inline_void_switch_leaves_no_trap_relocation() {
@@ -1754,7 +1851,8 @@ fn forced_inline_void_switch_leaves_no_trap_relocation() {
         let (out, obj) = run_object_test_flags("inline-void-trap-reloc", src, &[flag]);
         assert!(
             out.status.success(),
-            "{flag}: 编译失败: {}", String::from_utf8_lossy(&out.stderr)
+            "{flag}: 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
         let bytes = fs::read(&obj).expect("read .o");
         let _ = fs::remove_file(&obj);
@@ -1784,7 +1882,7 @@ fn forced_inline_void_switch_leaves_no_trap_relocation() {
 /// 真 fall-through 链（B 形）、花括号臂的 `break`（C 形）、带标签臂 + `goto`（D 形）
 /// 都没被弄坏，那只有运行期能证明。本修复让 caller 函数从 analysis-only 通道转入
 /// 「SSA + 重建 + 回写 AST」通道 —— 那条通道虽有 correct-by-bail 退路，但也有误编译
-/// 历史（`docs/wp_multi_exit_loop.md`），所以语义护栏必须与产物判据成对存在。
+/// 历史，所以语义护栏必须与产物判据成对存在。
 #[test]
 #[cfg(unix)]
 fn inline_void_switch_trap_matches_gcc_at_all_levels() {
@@ -1805,7 +1903,7 @@ fn inline_void_switch_trap_matches_gcc_at_all_levels() {
 
 /// `return f(...);` 且 `f` 返回 **void**：展开后必须仍是「调完就返回」。
 ///
-/// 缺陷现场（kbuild22 的 `--boot`）：`lib/maple_tree.c::mas_topiary_replace` 里
+/// 实测（kbuild22 的 `--boot`）：`lib/maple_tree.c::mas_topiary_replace` 里
 /// `if (mte_is_leaf(old_enode)) return mas_free(mas, old_enode);`（`mas_free` 为
 /// `static inline void`）被 `try_static_inline_general` 的 `Dest::ReturnValue` 臂
 /// 整条吞掉：它假设「callee 的 return 就是本层的 return」，而 void callee 的体里
@@ -1873,7 +1971,7 @@ int main(void)
 /// 同名两条 `FuncDecl`（`static inline` 定义 + 后面的非 static 声明）不得让跨函数 DCE
 /// 把定义体里**被取地址**的 `static inline` 判成不可达。
 ///
-/// 缺陷现场（`report/linux71-dcc-fulltree-build-2026-10-28.md` §3.17）：全树链接报
+/// 全树链接报
 /// 231 处 `undefined reference to 'btf_id_cmp_func'`。内核里
 /// `include/linux/btf.h:514` 的 `static inline bool btf_id_set_contains(...)` 把
 /// `btf_id_cmp_func` 的地址交给 `bsearch`，而 `include/linux/bpf.h:3873` 又有一条
@@ -1915,7 +2013,7 @@ fn extern_decl_after_inline_def_keeps_addr_taken_static_defined() {
             .collect();
         assert!(
             bad.is_empty(),
-            "{flag}: .rela.text 里有 {} 条重定位指向未定义的 cmp_fn", 
+            "{flag}: .rela.text 里有 {} 条重定位指向未定义的 cmp_fn",
             bad.len()
         );
     }
@@ -1944,7 +2042,7 @@ fn extern_decl_after_inline_def_matches_gcc_at_all_levels() {
 
 /// 内联 asm 里 `sym±N` 的写法不得变成一个「名字叫 `cpu_data+8`」的符号。
 ///
-/// 缺陷现场（`report/linux71-dcc-fulltree-build-2026-10-28.md` §3.17）：全树链接
+/// 全树链接
 /// 417 处 `undefined reference to 'boot_cpu_data+114'`。两条发射路径都要盖到：
 /// 代码里的 `movl sym+N(%rip)`（`pending_code_rels`）与 `.pushsection` 里的
 /// `.quad sym+N`（`pending_custom_sec_rels`）—— 早期只修了后者与 `pending_data_rels`，
@@ -1982,11 +2080,9 @@ fn asm_symbol_offset_does_not_become_a_symbol_name() {
                 .get(*idx as usize)
                 .unwrap_or_else(|| panic!("{flag}: .rela.my_aux+{off:#x} 的符号索引 {idx} 越界"));
             assert_eq!(
-                s.name,
-                "cpu_data",
+                s.name, "cpu_data",
                 "{flag}: .rela.my_aux 绑到了错误的符号 (idx={idx} name={} shndx={})",
-                s.name,
-                s.shndx
+                s.name, s.shndx
             );
             assert_ne!(s.shndx, 0, "{flag}: .rela.my_aux 绑到了未定义的 cpu_data");
             assert_eq!(*addend, 8, "{flag}: .quad cpu_data+8 的位移必须并进 addend");
@@ -2015,7 +2111,7 @@ fn asm_symbol_offset_matches_gcc_at_all_levels() {
 
 /// 内核「编译期断言」惯用法（块作用域 `extern` 原型 + 常量条件）必须连引用都不发。
 ///
-/// 缺陷现场（`report/linux71-dcc-fulltree-build-2026-10-28.md` §3.19）：全树链接
+/// 全树链接
 /// 181 处 `undefined reference to '__compiletime_assert_NNN'`（外加同惯用法的
 /// `__scoped_seqlock_*` / `__BUILD_BUG_*`）。根因不是链接侧也不是折叠器缺臂，而是
 /// `opt.rs::items_have_unsafe_ssa_pattern` 把「块里出现过 `Decl::Func`」一律当成
@@ -2030,12 +2126,14 @@ fn asm_symbol_offset_matches_gcc_at_all_levels() {
 /// 仍不折**：`({...})` 把函数顶出 SSA 通道，而 AST 层只代回 asm `"i"` 操作数——想把它拉到
 /// AST 层的条件位置（`subst_const_reads_in_cond`）时，integration 里 10 条用例连带
 /// `m5_bootstrap_selftest` 挂死（误折活分支型的回归），已回退；该缺口连同挂死复现方法记在
-/// 报告 §3.23。`trap_r1`/`trap_r2` 是运行期活臂，引用必须在。
+/// `trap_r1`/`trap_r2` 是运行期活臂，引用必须在。
 #[test]
 #[cfg(unix)]
 fn compiletime_assert_block_scope_proto_calls_leave_no_relocation() {
     let src = include_str!("../fixtures/opt/compiletime_assert_block_proto.c");
-    let dead_arms: [&str; 6] = ["trap_c1", "trap_c2", "trap_c3", "trap_c4", "trap_c5", "trap_c6"];
+    let dead_arms: [&str; 6] = [
+        "trap_c1", "trap_c2", "trap_c3", "trap_c4", "trap_c5", "trap_c6",
+    ];
     for flag in ["-O2", "-O3"] {
         let (out, obj) = run_object_test_flags("cta-block-proto", src, &[flag]);
         assert!(
@@ -2082,7 +2180,7 @@ fn compiletime_assert_block_scope_proto_calls_leave_no_relocation() {
 
 /// 未被引用的 `visibility("hidden")` 声明不得变成 UND 条目（ld 对此是硬错）。
 ///
-/// 缺陷现场（`report/linux71-dcc-fulltree-build-2026-10-28.md` §3.25）：内核
+/// 内核
 /// `include/vdso/datapage.h:161` 的 `extern struct vdso_arch_data vdso_u_arch_data
 /// __attribute__((visibility("hidden")));` 在 x86 的 `drivers/char/random.c` 里只是声明
 /// （用户是 riscv/loongarch），但 dcc 按「无定义声明」逐条登 UND ⇒ 最终链接硬错
@@ -2108,11 +2206,7 @@ fn unreferenced_hidden_declaration_is_not_emitted_as_undefined() {
         let bytes = fs::read(&obj).expect("read .o");
         let _ = fs::remove_file(&obj);
         let syms = elf64_syms_by_type(&bytes);
-        let und_of = |n: &str| {
-            syms.iter()
-                .filter(|s| s.name == n && s.shndx == 0)
-                .count()
-        };
+        let und_of = |n: &str| syms.iter().filter(|s| s.name == n && s.shndx == 0).count();
         assert_eq!(
             und_of("vdso_u_arch_data"),
             0,
@@ -2120,11 +2214,7 @@ fn unreferenced_hidden_declaration_is_not_emitted_as_undefined() {
              `hidden symbol 'vdso_u_arch_data' isn't defined`）"
         );
         // 反向护栏：被真引用的符号不得被误删（否则就是静默指错地址）。
-        assert_eq!(
-            und_of("use_other"),
-            1,
-            "{flag}: 被调用的 `use_other` 的 UND 条目被误删了"
-        );
+        assert_eq!(und_of("use_other"), 1, "{flag}: 被调用的 `use_other` 的 UND 条目被误删了");
     }
 }
 
@@ -2176,11 +2266,7 @@ static int pick(int c, int *p)
 int probe(int c, int *p) { return pick(c, p); }
 "#;
     let (out, obj) = run_object_test_flags("dce-switch-tail", src, &["-O2"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).expect("read .o");
     let _ = fs::remove_file(&obj);
     let syms = elf64_syms_by_type(&bytes);
@@ -2199,7 +2285,10 @@ int probe(int c, int *p) { return pick(c, p); }
     assert!(
         elf64_rela(&bytes, ".rela.text")
             .iter()
-            .any(|(_, idx, _, _)| syms.get(*idx as usize).map(|s| s.name == "fmt_arg").unwrap_or(false)),
+            .any(|(_, idx, _, _)| syms
+                .get(*idx as usize)
+                .map(|s| s.name == "fmt_arg")
+                .unwrap_or(false)),
         "活臂 `fmt_arg` 的引用被一并抹掉了（过修）"
     );
     assert!(
@@ -2237,11 +2326,7 @@ __inl1__end:
 int probe(int x) { return early(x); }
 "#;
     let (out, obj) = run_object_test_flags("dce-inl-label", src, &["-O2"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).expect("read .o");
     let _ = fs::remove_file(&obj);
     let syms = elf64_syms_by_type(&bytes);
@@ -2292,11 +2377,7 @@ int probe(unsigned int *rd)
 }
 "#;
     let (out, obj) = run_object_test_flags("const-stub-param", src, &["-O2"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).expect("read .o");
     let _ = fs::remove_file(&obj);
     let syms = elf64_syms_by_type(&bytes);
@@ -2347,10 +2428,7 @@ int probe(unsigned int *rd)
 #[cfg(unix)]
 fn opteq_contract_fixtures_are_level_independent() {
     for (name, src) in [
-        (
-            "chained-trunc",
-            include_str!("../fixtures/c/chained_assign_truncation.c"),
-        ),
+        ("chained-trunc", include_str!("../fixtures/c/chained_assign_truncation.c")),
         ("ptr-initlist-takeaddr", include_str!("../fixtures/c/pointer.c")),
         ("constp-source-local", include_str!("../fixtures/c/constp.c")),
         ("builtins-levels", include_str!("../fixtures/c/builtins.c")),
@@ -2497,8 +2575,7 @@ int main(void)
         let rc = crate::harness::run_exe_bounded(&exe).0;
         let _ = std::fs::remove_file(&exe);
         assert_eq!(
-            rc,
-            0,
+            rc, 0,
             "{level}: 常量存前代越过了控制流边界（rc={rc}：1=回边上把 `yystate != 0` 代成了 \
              假，2=多进入边的标号后被递表代坏，3=另一条边代坏，4=该保留的折叠被一并清掉）"
         );
@@ -2507,11 +2584,7 @@ int main(void)
     // 产物级的反向护栏：回边清表不得连「跳回跨度内没被写过的名字」一起清掉。
     // 判据只看 `trap_flag` 的重定位条数（它在 -O1 必须是 0，因为 `flag` 恒为 0）。
     let (out, obj) = run_object_test_flags("cprop-keep-fold", src, &["-O1"]);
-    assert!(
-        out.status.success(),
-        "-O1: 编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "-O1: 编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = std::fs::read(&obj).expect("read .o");
     let _ = std::fs::remove_file(&obj);
     let syms = elf64_syms_by_type(&bytes);
@@ -2609,7 +2682,7 @@ int use(void)
             .filter_map(|(_, idx, _, _)| syms.get(*idx as usize).map(|s| s.name.as_str()))
             .collect();
         assert!(
-            names.iter().any(|n| *n == "K"),
+            names.contains(&"K"),
             "{level}: `%c0 + %c1` 没代成 `K + 0`（符号键丢了），实测符号: {:?}",
             names
         );
@@ -2685,11 +2758,8 @@ int use(void)
 }
 "#;
     for level in ["-O2", "-O3"] {
-        let (out, obj) = run_object_test_flags(
-            "jumplabel-kcov",
-            src,
-            &[level, "-fsanitize-coverage=trace-pc"],
-        );
+        let (out, obj) =
+            run_object_test_flags("jumplabel-kcov", src, &[level, "-fsanitize-coverage=trace-pc"]);
         assert!(
             out.status.success(),
             "{level}: KCOV 下编译失败: {}",
@@ -2782,10 +2852,10 @@ int main(void)
 }
 
 /// `asm` 会写的形参同样不能直绑实参：内核 `mm/memblock.c::__free_pages_memory` 的
-/// 页游标就是被它改掉的（§5.41）。
+/// 页游标就是被它改掉的。
 ///
 /// 现场形状：`__ffs(word)` 是「`asm("tzcnt %1,%0" : "=r"(word) : "rm"(word))` +
-/// `return word`」的 `always_inline`，走语句级内联；§5.39 的直绑把 `word` 换成调用者
+/// `return word`」的 `always_inline`，走语句级内联；直绑把 `word` 换成调用者
 /// 的 `start`，于是 `tzcnt` 的结果（8）落回 `start`，下一轮拿 `__ffs(8+256)` 继续算，
 /// 循环既不前进也不退出，`memblock_free_all()` 里永远在释放同一页。
 ///
@@ -3049,11 +3119,7 @@ int main(void)
 fn dce_unused_section_static_is_dropped() {
     let src = include_str!("../fixtures/opt/dce_unused_section_static.c");
     let (out, obj) = run_object_test_flags("dce-unused-section", src, &["-O2"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).expect("read .o");
     let _ = fs::remove_file(&obj);
 
@@ -3082,11 +3148,7 @@ fn dce_unused_section_static_is_dropped() {
 fn dce_used_section_static_is_kept() {
     let src = include_str!("../fixtures/opt/dce_used_section_static.c");
     let (out, obj) = run_object_test_flags("dce-used-section", src, &["-O2"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).expect("read .o");
     let _ = fs::remove_file(&obj);
 
@@ -3109,19 +3171,12 @@ fn dce_used_section_static_is_kept() {
 fn dce_referenced_section_static_is_kept() {
     let src = include_str!("../fixtures/opt/dce_referenced_section_static.c");
     let (out, obj) = run_object_test_flags("dce-referenced-section", src, &["-O2"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).expect("read .o");
     let _ = fs::remove_file(&obj);
 
     let secs = elf64_sections(&bytes);
-    assert!(
-        secs.contains_key("__earlycon_table"),
-        "被取地址的 static + section 必须保留"
-    );
+    assert!(secs.contains_key("__earlycon_table"), "被取地址的 static + section 必须保留");
     let syms = elf64_syms(&bytes);
     assert!(
         syms.iter().any(|s| s.name == "kept_referenced"),
@@ -3141,19 +3196,12 @@ fn dce_referenced_section_static_is_kept() {
 fn dce_unused_section_function_is_dropped() {
     let src = include_str!("../fixtures/opt/dce_section_function.c");
     let (out, obj) = run_object_test_flags("dce-section-function", src, &["-O2"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).expect("read .o");
     let _ = fs::remove_file(&obj);
 
     let secs = elf64_sections(&bytes);
-    assert!(
-        secs.contains_key(".dce_init_probe"),
-        "被引用/带 used 的 section 函数仍要定节"
-    );
+    assert!(secs.contains_key(".dce_init_probe"), "被引用/带 used 的 section 函数仍要定节");
     let syms = elf64_syms(&bytes);
     let names: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
     assert!(
@@ -3188,8 +3236,10 @@ fn always_inline_external_def_is_emitted() {
         );
         let bytes = fs::read(&obj).expect("read .o");
         let _ = fs::remove_file(&obj);
-        let defined: Vec<String> =
-            elf64_func_symbols(&bytes).into_iter().map(|(n, _, _)| n).collect();
+        let defined: Vec<String> = elf64_func_symbols(&bytes)
+            .into_iter()
+            .map(|(n, _, _)| n)
+            .collect();
         assert!(
             defined.iter().any(|n| n == "alw_ext_provider"),
             "{opt}: 非 static `__always_inline` 的 out-of-line 定义丢了（别的 TU 的外部调用\
@@ -3237,8 +3287,10 @@ fn always_inline_static_unused_and_extern_gnu_inline_are_dropped() {
         );
         let bytes = fs::read(&obj).expect("read .o");
         let _ = fs::remove_file(&obj);
-        let defined: Vec<String> =
-            elf64_func_symbols(&bytes).into_iter().map(|(n, _, _)| n).collect();
+        let defined: Vec<String> = elf64_func_symbols(&bytes)
+            .into_iter()
+            .map(|(n, _, _)| n)
+            .collect();
         assert!(
             !defined.iter().any(|n| n == "alw_static_unused"),
             "{opt}: 未引用的 `static __always_inline` 必须丢弃；实测定义符号: {defined:?}"
@@ -3252,5 +3304,180 @@ fn always_inline_static_unused_and_extern_gnu_inline_are_dropped() {
             defined.iter().any(|n| n == "alw_static_keep"),
             "{opt}: alw_static_keep 必须发射；实测: {defined:?}"
         );
+    }
+}
+
+/// `for` 的 init 是**声明**且初值是另一个局部/形参（`for (int x = v; …)`）时，
+/// `-O2` 的 `ast_gvn`（`coalesce_block`）曾在 for-init 的合成块上把 `x` 与 `v`
+/// 合并并删掉 `x` 的声明 —— 而 cond/step/body 里的 `x` 仍是旧名，SSA 构建
+/// 于是把它当文件作用域符号（`SymAddr("x")`），init 的 store 也不见了。
+///
+/// 现场：`static int a2(int v){int out=-1;for(int x=v;out<0;)out=x;return out;}`
+/// 在 `-O2` 返回 `x` 的地址（垃圾值 / 偶发死循环），`-O0`/`-O1` 与 gcc 都返回 12。
+/// 红法：把 `gvn_stmt` 的 `Stmt::For` 臂改回 `gvn_stmt(i, tr, …)` ⇒ 本用例在
+/// `-O2`/`-O3` 断言失败（输出不是 `12`，或被 `run_exe_bounded` 判为 HANG）。
+#[test]
+#[cfg(unix)]
+fn for_init_decl_copy_survives_o2_coalesce() {
+    let src = r#"
+#include <stdio.h>
+static int a2(int v) { int out = -1; for (int x = v; out < 0; ) out = x; return out; }
+static int a6(int v) { int seed = v + 1; int out = -1; for (int x = seed; out < 0; ) out = x; return out; }
+int main(void)
+{
+    int r2 = a2(12), r6 = a6(20);
+    printf("%d %d\n", r2, r6);
+    return (r2 == 12 && r6 == 21) ? 0 : 1;
+}
+"#;
+    for opt in ["-O0", "-O1", "-O2", "-O3"] {
+        let (out, exe) = run_compile_and_run_flags("for-init-decl-copy", src, &[opt]);
+        assert!(
+            out.status.success(),
+            "{opt}: 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (rc, stdout, _) = run_exe_bounded(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(
+            String::from_utf8_lossy(&stdout),
+            "12 21\n",
+            "{opt}: for-init 声明被误编译（x 被当成文件作用域符号）"
+        );
+        assert_eq!(rc, 0, "{opt}: for-init 声明用例退出码应为 0");
+    }
+}
+
+/// 嵌套形态：外层 `for` 的 init 也是声明（`bool done = false`），内层
+/// `for (int x = v; …)`。两层 init 都落在 for-init 合成块里，`-O2` 曾把内层的
+/// `x`/外层 `done` 的声明一并删掉（`a1=1310720 a4=1310720` 那族现场）。
+#[test]
+#[cfg(unix)]
+fn nested_for_init_decls_survive_o2_coalesce() {
+    let src = r#"
+#include <stdio.h>
+#include <stdbool.h>
+static int a1(int v)
+{
+    int out = -1;
+    for (bool done = false; !done; done = true)
+        for (int x = v; !done; done = true)
+            out = x;
+    return out;
+}
+static int a4(int v)
+{
+    int out = -1;
+    for (int i = 0; i < 1; i++)
+        for (int x = v; out < 0; )
+            out = x;
+    return out;
+}
+static int a5(int v)
+{
+    int out = -1;
+    for (int i = 0; i < 2; i++) {
+        for (int x = v; out < 0; )
+            out = x;
+    }
+    return out;
+}
+int main(void)
+{
+    int r1 = a1(11), r4 = a4(14), r5 = a5(15);
+    printf("%d %d %d\n", r1, r4, r5);
+    return (r1 == 11 && r4 == 14 && r5 == 15) ? 0 : 1;
+}
+"#;
+    for opt in ["-O0", "-O1", "-O2", "-O3"] {
+        let (out, exe) = run_compile_and_run_flags("nested-for-init-decl", src, &[opt]);
+        assert!(
+            out.status.success(),
+            "{opt}: 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (rc, stdout, _) = run_exe_bounded(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(
+            String::from_utf8_lossy(&stdout),
+            "11 14 15\n",
+            "{opt}: 嵌套 for-init 声明被误编译"
+        );
+        assert_eq!(rc, 0, "{opt}: 嵌套 for-init 声明用例退出码应为 0");
+    }
+}
+
+/// `for` 首次条件在编译期恒假、init 为**表达式**：循环体一次都不该执行。
+///
+/// builder 在循环之后沿用「体内最后那个版本」(`out.2`)，但首次条件
+/// 为假时那条出口路径上并没有 `out.2` 的定义 —— IR 不是合法 SSA。`-O2` 的
+/// jump_threading 把常量分支折成 `Jump(for.end)`、dbe 再删掉循环体后，只剩一条
+/// 悬空读；regalloc 的活性因此看不到 `out` 还活着，把 `x` 复用到同一个号，
+/// `return out` 读到 `x` 的值 (e1–e4 得 12，应为 5)。`-O0/-O1/-O3` 不暴露是
+/// 因为那条 pass 组合没跑全。
+///
+/// 同时保留一条「首次条件为真」的对照 (`run`)，确认出口 phi 不会把真会执行的
+/// 循环改坏。
+#[test]
+#[cfg(unix)]
+fn for_false_first_condition_expr_init_never_enters_body() {
+    let src = r#"
+#include <stdio.h>
+static int e1(int v) { int out = 5, x; for (x = v; out < 0; ) out = x; return out; }
+static int e3(int v) { int out = 5, x; for (x = v; out < 0; x++) out = x; return out; }
+static int run(int v) { int out = -1, x; for (x = v; out < 0; ) out = x; return out; }
+int main(void)
+{
+    printf("%d %d %d\n", e1(12), e3(12), run(12));
+    return (e1(12) == 5 && e3(12) == 5 && run(12) == 12) ? 0 : 1;
+}
+"#;
+    for opt in ["-O0", "-O1", "-O2", "-O3"] {
+        let (out, exe) = run_compile_and_run_flags("for-false-cond-expr", src, &[opt]);
+        assert!(
+            out.status.success(),
+            "{opt}: 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (rc, stdout, _) = run_exe_bounded(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(
+            String::from_utf8_lossy(&stdout),
+            "5 5 12\n",
+            "{opt}: 首次条件恒假的 for 仍执行了循环体 (或循环后读到错误定义)"
+        );
+        assert_eq!(rc, 0, "{opt}: for 常量假条件用例退出码应为 0");
+    }
+}
+
+/// 同上，但 init 是**声明** (`for (int x = v; …)`)：两种 init 形态都必须覆盖。
+#[test]
+#[cfg(unix)]
+fn for_false_first_condition_decl_init_never_enters_body() {
+    let src = r#"
+#include <stdio.h>
+static int e2(int v) { int out = 5; for (int x = v; out < 0; ) out = x; return out; }
+static int e4(int v) { int out = 5; for (int x = v; out < 0; x++) out = x; return out; }
+int main(void)
+{
+    printf("%d %d\n", e2(12), e4(12));
+    return (e2(12) == 5 && e4(12) == 5) ? 0 : 1;
+}
+"#;
+    for opt in ["-O0", "-O1", "-O2", "-O3"] {
+        let (out, exe) = run_compile_and_run_flags("for-false-cond-decl", src, &[opt]);
+        assert!(
+            out.status.success(),
+            "{opt}: 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (rc, stdout, _) = run_exe_bounded(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(
+            String::from_utf8_lossy(&stdout),
+            "5 5\n",
+            "{opt}: 声明式 init + 首次条件恒假的 for 仍执行了循环体"
+        );
+        assert_eq!(rc, 0, "{opt}: for 声明 init 常量假条件用例退出码应为 0");
     }
 }

@@ -335,7 +335,10 @@ fn collect_from_stmt(map: &mut StaticLocalMap, func_name: &str, s: &Stmt, counte
             collect_from_stmt(map, func_name, body, counter);
         },
         Stmt::Switch {
-            expr, cases, prelude, ..
+            expr,
+            cases,
+            prelude,
+            ..
         } => {
             collect_from_expr(map, func_name, expr, counter);
             collect_from_block(map, func_name, prelude, counter);
@@ -345,7 +348,9 @@ fn collect_from_stmt(map: &mut StaticLocalMap, func_name: &str, s: &Stmt, counte
         },
         Stmt::Label { stmt, .. } => collect_from_stmt(map, func_name, stmt, counter),
         Stmt::GotoIndirect { expr, .. } => collect_from_expr(map, func_name, expr, counter),
-        Stmt::AsmGoto { outputs, inputs, .. } => {
+        Stmt::AsmGoto {
+            outputs, inputs, ..
+        } => {
             for e in outputs.iter().chain(inputs.iter()) {
                 collect_from_expr(map, func_name, e, counter);
             }

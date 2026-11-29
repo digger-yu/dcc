@@ -102,7 +102,7 @@ mod tests {
     }
 }
 
-// Backend trait implementation (Phase 3b)
+// Backend trait implementation
 mod backend {
     use super::*;
     use crate::cli::Arch;
@@ -119,7 +119,7 @@ mod backend {
         fn features(&self) -> FeatureSet {
             // NOTE: 本集里的 ObjectFormat(Elf) 与 Dwarf(4) 断言目前**无法由行为探针确证**：
             // mips64 的 `-c` 产出物 e_ident 声为大端而 ELF 头数值字段以小端写入，
-            // readelf/objdump 均不可识别 (见 CURRENT_STATUS_AND_NEXT_STEPS.md 的 P0 清单)。
+            // readelf/objdump 均不可识别。
             // 在该端序不一致修复前，mips64 的实际可用级低于本表。
             FeatureSet::tier2_cross()
         }
@@ -212,12 +212,12 @@ mod backend {
                 ..crate::debug::DebugOptions::default()
             };
             let cu = crate::codegen::build_dwarf_cu(
-            module,
-            &opts.source_name,
-            &func_pcs,
-            vec![],
-            opts.debug_line_tables_only,
-        );
+                module,
+                &opts.source_name,
+                &func_pcs,
+                vec![],
+                opts.debug_line_tables_only,
+            );
             let dbg = crate::debug::build_dwarf_full(cu, &dbg_opts);
             let extra_secs = crate::debug::dwarf_elf_sections(&dbg);
             // 不再在这里手工 push `.debug_info`：它与 `extra_secs`（来自

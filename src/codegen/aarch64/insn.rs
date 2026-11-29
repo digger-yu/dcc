@@ -2,11 +2,11 @@
 //
 // AArch64 指令枚举与类型化构造子。
 //
-// 第一性原理: 每一个 self.emit(&[u8;4]) 调用点都应该被替换为
+// 每一个 self.emit(&[u8;4]) 调用点都应该被替换为
 // `self.emit_insn(Insn::Xxx(...))`。构造子本身负责按 AArch64 手册把操作数
 // 打包成 u32 机器字, 再交给共享引擎装填字节。
 //
-// 迁移纪律 (G11): 现阶段纯移动, 即 "构造子编码 == 现有 self.emit(...) 字节"。
+// 现阶段纯移动, 即 "构造子编码 == 现有 self.emit(...) 字节"。
 // 发现 "意图 ⊻ 现字节" 只登记不修, 由 bug-fix 阶段单独处理。
 
 use crate::codegen::shared::asm_operand::{InsnRec, Operand, Width};
@@ -269,7 +269,7 @@ impl Insn {
     }
 }
 
-// ===== 便捷构造子 =====
+// 便捷构造子
 impl Insn {
     pub fn nop() -> Self {
         Insn::new(Aarch64Opcode::Nop, &[])

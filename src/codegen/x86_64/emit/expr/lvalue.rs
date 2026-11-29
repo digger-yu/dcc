@@ -292,7 +292,7 @@ impl Codegen {
         } = arr
         {
             // 仅全局数组走 SIB 索引快速路径; 全局指针 (char *s = "hello")
-            // 的下标访问必须先加载指针值再解引用, 不能对符号本身绝对寻址。
+            // 下标访问必须先加载指针值再解引用, 不能对符号本身绝对寻址。
             // 修复: 使用 resolve_global_key 解析 static local -> mangled 名,
             // 避免源名称与文件级全局同名时的错误路由 (BUG-A)。
             // 注意: SIB 快速路径仅用于文件级全局数组 (RIP-relative 寻址)。
@@ -315,7 +315,7 @@ impl Codegen {
             } else {
                 // 统一基址计算 (修复 BUG-B: 使用 resolve_global_key 解析 static local)
                 //
-                // 阶段2：不开 -fbounds-check 时先算下标、后算基址。基址这一路
+                // 不开 -fbounds-check 时先算下标、后算基址。基址这一路
                 // `emit_ident_base_addr` 只会写 `rax`，不再需要把基址押到栈上去躲
                 // `gen_expr(idx, 1)`（C11 里 `a` 与 `i` 本就 unsequenced，交换顺序不改
                 // 变可观察行为）。开 bounds-check 时保留今天的押栈顺序：那一段里有
@@ -381,7 +381,7 @@ impl Codegen {
                         // n_imm 溢出/0/未知大小: 跳过检查 (留待运行时)
                     }
                 }
-                // P11: add rax, rcx via typed opcode.
+                // add rax, rcx via typed opcode.
                 {
                     let insn = Insn::new(
                         crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -440,7 +440,7 @@ impl Codegen {
             self.gen_expr(idx, 1);
             self.pop(0);
             self.emit_index_scale(es, arr, elem_ty);
-            // P11: add rax, rcx via typed opcode.
+            // add rax, rcx via typed opcode.
             {
                 let insn = Insn::new(
                     crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -523,7 +523,7 @@ impl Codegen {
                     // 于是 9..16 字节的聚合赋值结果 (`(aB = s).v[2]`) 被把**地址**
                     // 当数据物化, 读出指针字节 (实测 gcc 42 / dcc 0)。
                     let expr_ty = expr.ty();
-                    if matches!(expr_ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _))
+                    if matches!(expr_ty, Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _))
                         && !Self::agg_src_is_buffer_addr(expr)
                     {
                         let struct_size = expr_ty.size();
@@ -555,13 +555,13 @@ impl Codegen {
         // `__attribute__((scalar_storage_order("big-endian")))`：本结构体的**直接标量
         // 字段**按大端存放（位域已在布局阶段镜像到高位起始）。
         let sso = match &target_ty {
-            Type::Struct(_, _, _, r) | Type::Union(_, _, _, r) => *r,
+            Type::Struct(_, _, _, r, _) | Type::Union(_, _, _, r, _) => *r,
             _ => false,
         };
         // 字段表留着给位域容器定宽（`bitfield_unit_size_in` 需要看到同单元
-        // 的全部位域）；匿名 struct/union 的字段在嵌套表里，顶层表仍按 offset 匹配。
+        // 全部位域）；匿名 struct/union 的字段在嵌套表里，顶层表仍按 offset 匹配。
         let (struct_fields, field_info) = match &target_ty {
-            Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => (
+            Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => (
                 fields.as_slice(),
                 find_field(fields, &field.name).map(|(f, extra)| {
                     let mut fc = f.clone();
@@ -573,17 +573,16 @@ impl Codegen {
         };
         // VM struct 运行时成员偏移 (目标字段在首 VLA 字段之后,
         // pr82210): 偏移已加到 dst, 跳过静态偏移加法
-        let vm_off_done = matches!(&target_ty, Type::Struct(_, _, _, _))
+        let vm_off_done = matches!(&target_ty, Type::Struct(_, _, _, _, _))
             && self.gen_vm_member_offset(&target_ty, &field.name, dst);
         // DEBUG: trace field resolution
-        if std::env::var("DCC_DEBUG_FIELD").is_ok() {
-            if field.name == "pBt"
-                || (matches!(&expr_ty, Type::Ptr(p) if matches!(&p.base, Type::Struct(s,_,_,_) if s.as_str() == "Db")))
-            {
-                eprintln!("[FIELD] name={} arrow={} expr_ty={:?} target_ty={:?} field_info={:?} ty={:?} vm_off_done={}",
+        if std::env::var("DCC_DEBUG_FIELD").is_ok()
+            && (field.name == "pBt"
+                || (matches!(&expr_ty, Type::Ptr(p) if matches!(&p.base, Type::Struct(s,_,_,_, _) if s.as_str() == "Db"))))
+        {
+            eprintln!("[FIELD] name={} arrow={} expr_ty={:?} target_ty={:?} field_info={:?} ty={:?} vm_off_done={}",
                     field.name, is_arrow, expr_ty, target_ty,
                     field_info.as_ref().map(|f| (f.offset, format!("{:?}", f.ty))), ty, vm_off_done);
-            }
         }
         if std::env::var("DCC_DBG_NOFIELD").is_ok() && field_info.is_none() {
             eprintln!(
@@ -596,7 +595,7 @@ impl Codegen {
         {
             let sname = |t: &Type| -> String {
                 match t {
-                    Type::Struct(n, _, _, _) | Type::Union(n, _, _, _) => n.clone(),
+                    Type::Struct(n, _, _, _, _) | Type::Union(n, _, _, _, _) => n.clone(),
                     _ => crate::ast::type_kind_summary(t),
                 }
             };
@@ -653,7 +652,7 @@ impl Codegen {
                     // 大单元的 高半时），否则只加载低字节再右移会把字段抹成 0。
                     let container_size = f.bitfield_unit_size_in(struct_fields);
                     // 加载容器值：自反 ModRM（同一个号既在 reg 又在 r/m）+ rm==4/5
-                    // 的 SIB/ disp8 规则，全部收收在 `emit_load_self_typed` 里（单一真源，
+                    // SIB/ disp8 规则，全部收收在 `emit_load_self_typed` 里（单一真源，
                     // 理由见那个入口的注释）。
                     self.emit_seg(seg);
                     if matches!(container_size, 1 | 2 | 4 | 8) {
@@ -690,7 +689,7 @@ impl Codegen {
                             // 使用 rcx 作为临时寄存器 (如 dst==rcx 则用 rdx)
                             let tmp = if dst != 1 { 1 } else { 2 }; // rcx or rdx
                                                                     // movabs tmp, imm64: Bucket T 强制 B8+rd 形式 (不能走 mov_imm
-                                                                    // 的 C7 /0 符号扩展短形式, 否则高 32 位 mask 会被截断).
+                                                                    // C7 /0 符号扩展短形式, 否则高 32 位 mask 会被截断).
                             self.emit_insn(&Insn::movabs_reg_imm64(tmp, mask));
                             // and dst, tmp: tmp 在 reg 字段(REX.R), dst 在 r/m(REX.B).
                             self.emit_insn(&Insn::alu_rm_reg_reg(
@@ -1043,7 +1042,7 @@ impl Codegen {
             let parent_off = self.upvar_offsets.get(&name.name).copied().unwrap_or(0);
             self.load_upvar(dst, parent_off, ty.size(), &name.name);
         } else {
-            // P1-4: __int128 变量加载 (两个 64 位槽)
+            // __int128 变量加载 (两个 64 位槽)
             if matches!(ty, Type::Int128 | Type::UInt128) {
                 let off = self.var_offset(&name.name);
                 self.load_stack(dst, off); // low 64 bits

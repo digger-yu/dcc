@@ -2,11 +2,11 @@
 //
 // RISC-V 64 指令枚举与类型化构造子 (统一发射入口)。
 //
-// 第一性原理: 每一个 self.emit(&[u8]) 调用点都应该被替换为
+// 每一个 self.emit(&[u8]) 调用点都应该被替换为
 // `self.emit_insn(Insn::raw(word))` 或类型化构造子。构造子负责按 RISC-V 手册
 // 把操作数打包成 u32 / u16 机器字, 再交给共享引擎装填字节 (小端)。
 //
-// 迁移纪律 (G11): 现阶段纯移动, 即 "构造子编码 == 现有 self.emit(...) 字节"。
+// 现阶段纯移动, 即 "构造子编码 == 现有 self.emit(...) 字节"。
 // 发现 "意图 ⊻ 现字节" 只登记不修, 由后续 bug-fix 阶段单独处理。
 //
 // RISC-V 变长: 32/64 位指令固定 4 字节; 压缩 (C 扩展) 指令 2 字节.
@@ -55,8 +55,8 @@ impl Insn {
     /// 未覆盖的操作码返回 None, 调用方自行走旧路径.
     pub fn encode_bytes(&self) -> Option<Vec<u8>> {
         match self.op {
-            Riscv64Opcode::Nop => Some(0x0000_13u32.to_le_bytes().to_vec()),
-            Riscv64Opcode::Ecall => Some(0x0000_73u32.to_le_bytes().to_vec()),
+            Riscv64Opcode::Nop => Some(0x0000_0013u32.to_le_bytes().to_vec()),
+            Riscv64Opcode::Ecall => Some(0x0000_0073u32.to_le_bytes().to_vec()),
             Riscv64Opcode::Ebreak => Some(0x0010_0073u32.to_le_bytes().to_vec()),
             Riscv64Opcode::Mret => Some(0x3020_0073u32.to_le_bytes().to_vec()),
             Riscv64Opcode::Wfi => Some(0x1050_0073u32.to_le_bytes().to_vec()),
@@ -80,7 +80,7 @@ impl Insn {
     }
 }
 
-// ===== 便捷构造子 =====
+// 便捷构造子
 impl Insn {
     pub fn nop() -> Self {
         Insn::new(Riscv64Opcode::Nop, &[])

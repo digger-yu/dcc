@@ -1,6 +1,6 @@
 // src/ipa_sra.rs - IPA-SRA (Interprocedural Scalar Replacement of Aggregates)
 //
-// 第一性原理: 把按值传递的聚合类型 (struct/union) 参数拆分为标量字段,
+// 把按值传递的聚合类型 (struct/union) 参数拆分为标量字段,
 // 消除不必要的内存拷贝, 并为后续标量优化 (SROA / GVN / 内联) 创造机会。
 // 与 GCC -fipa-sra 行为一致: 仅作用于 static (内部链接) 函数, 保证
 // 不会修改跨 TU 的 ABI。
@@ -69,13 +69,13 @@ struct StructParamAnalysis {
 
 /// 判断类型是否为按值传递的 struct/union
 fn is_aggregate_by_value(ty: &Type) -> bool {
-    matches!(ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _))
+    matches!(ty, Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _))
 }
 
 /// 从参数类型中提取字段列表
 fn extract_fields(ty: &Type) -> Vec<(String, Type)> {
     match ty {
-        Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => fields
+        Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => fields
             .iter()
             .filter(|f| f.bit_width.is_none()) // 跳过位域
             .map(|f| (f.name.clone(), f.ty.clone()))
@@ -1110,7 +1110,7 @@ mod tests {
             })
             .collect();
         let align = field_vec.iter().map(|f| f.ty.align()).max().unwrap_or(1);
-        Type::Struct(name.to_string(), std::sync::Arc::new(field_vec), align, false)
+        Type::Struct(name.to_string(), std::sync::Arc::new(field_vec), align, false, false)
     }
 
     /// 测试分析函数: 检测 struct 参数中哪些字段被访问
@@ -1183,6 +1183,7 @@ mod tests {
             no_sanitize: vec![],
             target_clones: vec![],
             returns_nonnull: false,
+            nonnull_params: Vec::new(),
             ctor_priority: None,
             dtor_priority: None,
             is_retain: false,
@@ -1287,6 +1288,7 @@ mod tests {
             no_sanitize: vec![],
             target_clones: vec![],
             returns_nonnull: false,
+            nonnull_params: Vec::new(),
             ctor_priority: None,
             dtor_priority: None,
             is_retain: false,
@@ -1423,6 +1425,7 @@ mod tests {
             no_sanitize: vec![],
             target_clones: vec![],
             returns_nonnull: false,
+            nonnull_params: Vec::new(),
             ctor_priority: None,
             dtor_priority: None,
             is_retain: false,
@@ -1539,6 +1542,7 @@ mod tests {
             no_sanitize: vec![],
             target_clones: vec![],
             returns_nonnull: false,
+            nonnull_params: Vec::new(),
             ctor_priority: None,
             dtor_priority: None,
             is_retain: false,
@@ -1641,6 +1645,7 @@ mod tests {
             no_sanitize: vec![],
             target_clones: vec![],
             returns_nonnull: false,
+            nonnull_params: Vec::new(),
             ctor_priority: None,
             dtor_priority: None,
             is_retain: false,

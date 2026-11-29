@@ -1,4 +1,4 @@
-/* wchar_t 函数 codegen (Section 11.3)
+/* wchar_t 函数 codegen
  * __builtin_wcslen / wcscpy / wcscmp / wmemcpy / wmemset 等
  * 转发到 libc, 与 __builtin_str* 形式一致.
  * 编译为 -c 后, 验证未定义符号. */

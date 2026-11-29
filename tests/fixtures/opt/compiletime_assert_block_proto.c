@@ -1,6 +1,6 @@
 /* 内核「编译期断言」惯用法夹具：块作用域 `extern` 原型 + 常量条件。
  *
- * 背景（`report/linux71-dcc-fulltree-build-2026-10-28.md` §3.19）：内核每一层编译期检查都是
+ * 背景：内核每一层编译期检查都是
  * 这个形状 —— `include/linux/compiler_types.h:668-678` 的 `__compiletime_assert`，经
  * `include/linux/build_bug.h:40` 的 `BUILD_BUG_ON_MSG` 展开：
  *
@@ -35,7 +35,7 @@
 
 static int hits;
 
-/* --- 死臂专用：折叠后根本不该被引用 --- */
+/* 死臂专用：折叠后根本不该被引用 */
 void trap_c1(void) { hits += 1; }
 void trap_c2(void) { hits += 2; }
 void trap_c3(void) { hits += 4; }
@@ -105,8 +105,7 @@ static void shape_file_proto(void)
  * SSA 通道（IR 表达不了语句表达式，`DCC_SSA_BAIL=1` 直接打出这一条），而 AST 层只代回
  * asm `"i"` 操作数、不代回普通读。试过把条件/选择子位置的普通读也纳入代回（一次就折），
  * 但它把 integration 里 10 条用例打回（含 `m5_bootstrap_selftest` 挂死），已回退。
- * 所以断言只盖到 `trap_c1..trap_c6`，本形的复现方法与缺口一并记在
- * `report/linux71-dcc-fulltree-build-2026-10-28.md` §3.23。*/
+ * 所以断言只盖到 `trap_c1..trap_c6`，本形的复现方法与缺口见早前报告。*/
 static int shape_stmt_expr_init(int keep)
 {
     extern void trap_c7(void);
@@ -116,7 +115,7 @@ static int shape_stmt_expr_init(int keep)
     return t + keep;
 }
 
-/* --- 活臂专用：运行期条件把守，引用必须在、也必须真跑 --- */
+/* 活臂专用：运行期条件把守，引用必须在、也必须真跑 */
 void trap_r1(void) { hits += 1000; }
 void trap_r2(void) { hits += 2000; }
 

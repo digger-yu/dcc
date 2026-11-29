@@ -2,18 +2,18 @@
 //
 // x86_64 后端 - 指令记录模型 (统一发射入口).
 //
-// 第一性原理: x86_64 指令**变长** (1~15 字节, 含 REX / ModRM / SIB / disp / imm / 前缀),
+// x86_64 指令**变长** (1~15 字节, 含 REX / ModRM / SIB / disp / imm / 前缀),
 // 不能像定长 ISA (aarch64/mips/arm/riscv32) 那样用 `u32` 字面值装. 因此本模型用
-// `Raw` 承接迁移期所有 `self.emit(&[..])` 调用点; P9 步骤 1 起, 常用族 (AluRm /
+// `Raw` 承接迁移期所有 `self.emit(&[..])` 调用点; 常用族 (AluRm /
 // MovRm / UnaryRm / Shift / Lea / Call / Jmp / Jcc / Ret / Stack / SimdArith /
 // SimdMov / X87) 逐步抽为类型化构造子, 其 encode/render 真源集中在 `opcode.rs`.
 //
-// 迁移纪律 (G11): 纯移动, 构造子编码 == 现有字节. 不变更任何位型.
+// 纯移动, 构造子编码 == 现有字节. 不变更任何位型.
 
 use crate::codegen::shared::asm_operand::{InsnRec, Operand};
 use crate::codegen::x86_64::opcode::X86_64Opcode;
 
-/// 体量档旋钮（方案 §3 S3c / §11）：非负 imm32 是否可以走 5 字节零扩展短形。
+/// 体量档旋钮：非负 imm32 是否可以走 5 字节零扩展短形。
 ///
 /// 放在 `insn.rs` 而不是发射器里：两个发射点（`Codegen::mov_imm` 与构造子批）都要问同
 /// 一个答案，写两份就会有一份漏掉旋钮。与同族闸门同一纪律：`OnceLock` 只读一次 env，
@@ -27,7 +27,7 @@ pub(crate) fn imm32_short_mov_on() -> bool {
     })
 }
 
-/// P12-A: explicit expect on `emit_insn() -> bool`.
+/// explicit expect on `emit_insn() -> bool`.
 ///
 /// `emit_insn` returns `false` when `encode()` returns `None` (an uncovered
 /// opcode shape). Callers must not silently drop that signal.  Typed
@@ -58,13 +58,13 @@ pub(crate) struct Insn {
     /// 兼容字段: 迁移期内 Raw 变体的字节序.
     /// 类型化变体的字节由 op.encode() 现场算, 不存这里.
     pub bytes: Vec<u8>,
-    /// P9 方案 C: 发射点携带的 -S GAS 渲染文本.
+    /// 发射点携带的 -S GAS 渲染文本.
     ///
     /// 真源语义: 一旦某条指令在 emit_insn 时带了 gas_text, -S 渲染器就**直接**
     /// 拿这一行输出 (不含前导 tab / 换行), 不再跑 disasm 反推. 没有这个字段,
     /// 渲染器必须退回字节反推. 这就是最终删除 disasm.rs 的前置条件.
     ///
-    /// 注意: 这个字段**只影响 -S 文本**, 不参与 .text 段字节生成. 所以 G10 快照
+    /// 注意: 这个字段**只影响 -S 文本**, 不参与 .text 段字节生成. 所以 .text 快照
     /// (校验 .text sha256) 对它零敏感.
     pub gas_text: Option<String>,
 }
@@ -85,7 +85,7 @@ impl Insn {
     /// 直接用字节切片构造 (迁移期兜底, 逐步替换为类型化构造子).
     /// x86_64 变长, 因此直接保留字节切片, 不做 u32/u16 拼装.
     ///
-    /// P10 收敛: 原生发射路径一律用 raw_bytes (语义等价于 raw), 保留 raw
+    /// 原生发射路径一律用 raw_bytes (语义等价于 raw), 保留 raw
     /// 这个名字仅供 asm/ 内联汇编编码器继续使用 (那里走 raw_with_mnemonic).
     /// 新代码不要直接调这个构造子, 用 raw_with_gas(bytes, "gas text") 携带
     /// 发射点已知的 GAS 文本, 或类型化构造子 Insn::new(X86_64Opcode::...).
@@ -100,7 +100,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket AK: 段覆盖前缀 (FS=0x64 / GS=0x65). 单字节, 仅作用于下一条
+    /// 段覆盖前缀 (FS=0x64 / GS=0x65). 单字节, 仅作用于下一条
     /// 指令. 取代散落的 `Insn::raw_bytes(&[seg])` 调用点.
     pub fn seg_prefix(seg: u8) -> Self {
         let mnemonic = match seg {
@@ -115,12 +115,12 @@ impl Insn {
         Insn::raw_with_mnemonic(&[seg], mnemonic)
     }
 
-    /// P11 Bucket I: 无操作数/固定前缀指令 (cld/mfence/rep movsb/stosb/movsq).
+    /// 无操作数/固定前缀指令 (cld/mfence/rep movsb/stosb/movsq).
     pub fn noarg(op: crate::codegen::x86_64::opcode::NoArgOp) -> Self {
         Insn::new(X86_64Opcode::NoArg { op }, &[])
     }
 
-    /// P11 Bucket K: movd/movq GPR↔XMM reg-reg.
+    /// movd/movq GPR↔XMM reg-reg.
     /// to_xmm=true: GPR→XMM (0x6E). width=B64 → movq (66 REX.W); B32 → movd.
     pub fn gpr_xmm(
         to_xmm: bool,
@@ -156,7 +156,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket N6: BSF/BSR reg, reg (0F BC/BD).
+    /// BSF/BSR reg, reg (0F BC/BD).
     /// is_bsr=true → BSR (0F BD); false → BSF (0F BC).
     /// width=B64 发 REX.W; B32 不发. dst ModRM.reg, src ModRM.r/m.
     pub fn bit_scan_reg_reg(
@@ -177,7 +177,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket N6: CMOVcc reg, reg (B64/B32).
+    /// CMOVcc reg, reg (B64/B32).
     pub fn cmovcc_reg_reg(
         cc: crate::codegen::x86_64::opcode::CondCode,
         width: crate::codegen::shared::asm_operand::Width,
@@ -196,7 +196,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket O3: LOCK CMPXCHG [base], reg — 手写形态 (base-only, disp=0).
+    /// LOCK CMPXCHG [base], reg — 手写形态 (base-only, disp=0).
     pub fn lock_cmpxchg_base(
         width: crate::codegen::shared::asm_operand::Width,
         reg_idx: u8,
@@ -218,7 +218,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket O3: LOCK XCHG [base], reg — 手写形态 (base-only, disp=0).
+    /// LOCK XCHG [base], reg — 手写形态 (base-only, disp=0).
     pub fn lock_xchg_base(
         width: crate::codegen::shared::asm_operand::Width,
         reg_idx: u8,
@@ -240,7 +240,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket N8: LOCK XADD [base], reg — 手写形态 (base-only, disp=0).
+    /// LOCK XADD [base], reg — 手写形态 (base-only, disp=0).
     pub fn lock_xadd_base(
         width: crate::codegen::shared::asm_operand::Width,
         reg_idx: u8,
@@ -262,7 +262,7 @@ impl Insn {
         )
     }
 
-    /// asm/ 内联汇编路径专用 (P10 起原生路径已改用 raw_bytes).
+    /// asm/ 内联汇编路径专用 (原生路径已改用 raw_bytes).
     /// 语义与 raw_bytes 一致, 仅名字不同 —— 保留以避免改动内联汇编编码器的
     /// 几百处字面调用.
     pub fn raw(b: &[u8]) -> Self {
@@ -279,9 +279,9 @@ impl Insn {
         )
     }
 
-    /// P9 步骤 5: 内联汇编发射完一段字节后, 用 (bytes, mnemonic) 就地包装成 Raw。
+    /// 内联汇编发射完一段字节后, 用 (bytes, mnemonic) 就地包装成 Raw。
     /// 与 raw_bytes 的差别只是 mnemonic 字段填 Some, 供 render() 出 GAS 文本。
-    /// 不改变任何发射字节 —— 只影响 -S 文本渲染 (步骤 6 起读 asm_insn_log)。
+    /// 不改变任何发射字节 —— 只影响 -S 文本渲染（读 asm_insn_log）。
     pub fn raw_with_mnemonic(bytes: &[u8], mnemonic: &str) -> Self {
         let ops = [Operand::None, Operand::None, Operand::None, Operand::None];
         Insn {
@@ -295,7 +295,7 @@ impl Insn {
         }
     }
 
-    /// P9 方案 C: 发射点已经知道这条指令最终在 -S 里要渲染成哪一行 GAS 文本,
+    /// 发射点已经知道这条指令最终在 -S 里要渲染成哪一行 GAS 文本,
     /// 直接携带. 渲染器不再需要反推字节.
     pub fn raw_with_gas(bytes: &[u8], gas_line: &str) -> Self {
         let ops = [Operand::None, Operand::None, Operand::None, Operand::None];
@@ -310,27 +310,27 @@ impl Insn {
         }
     }
 
-    /// P11: 给已构造的类型化 Insn 附加 GAS 文本 (等价于 raw_with_gas, 但不走 Raw 兜底).
+    /// 给已构造的类型化 Insn 附加 GAS 文本 (等价于 raw_with_gas, 但不走 Raw 兜底).
     pub fn with_gas(mut self, gas_line: String) -> Self {
         self.gas_text = Some(gas_line);
         self
     }
 
-    /// P11: 构造 `sub rsp, imm8` (imm 可装进 i8, 走 0x83 短形式, 48 83 EC ib).
+    /// 构造 `sub rsp, imm8` (imm 可装进 i8, 走 0x83 短形式, 48 83 EC ib).
     /// 注意: 这个形态**不**走 AluRm.encode() (因为 AluRm 默认走 0x81 imm32),
-    /// 直接内联手写字节以保持 G10 快照逐字节一致.
+    /// 直接内联手写字节以保持快照逐字节一致.
     pub fn sub_rsp_imm(imm: i64) -> Self {
         let v = imm as i8 as u8;
         Insn::raw_bytes(&[0x48, 0x83, 0xEC, v])
     }
 
-    /// P11: 构造 `add rsp, imm8` (imm 可装进 i8, 走 0x83 短形式, 48 83 C4 ib).
+    /// 构造 `add rsp, imm8` (imm 可装进 i8, 走 0x83 短形式, 48 83 C4 ib).
     pub fn add_rsp_imm(imm: i64) -> Self {
         let v = imm as i8 as u8;
         Insn::raw_bytes(&[0x48, 0x83, 0xC4, v])
     }
 
-    /// P11 Bucket Z: add/sub rsp, imm8 with attached GAS text.
+    /// add/sub rsp, imm8 with attached GAS text.
     pub fn add_rsp_imm_gas(imm: i64, gas: &str) -> Self {
         let v = imm as i8 as u8;
         let mut insn = Insn::raw_bytes(&[0x48, 0x83, 0xC4, v]);
@@ -345,7 +345,7 @@ impl Insn {
         insn
     }
 
-    /// P11 Bucket A: mov reg, reg (mod=11). width controls REX.W (B64) + REX.B/R (reg>=8).
+    /// mov reg, reg (mod=11). width controls REX.W (B64) + REX.B/R (reg>=8).
     /// Encoding: MOV r/m, r (0x89 for non-byte; 0x88 for B8).
     pub fn mov_rm_reg(
         width: crate::codegen::shared::asm_operand::Width,
@@ -363,7 +363,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket A: MovRm reg <-> mem [base+disp] (load or store).
+    /// MovRm reg <-> mem [base+disp] (load or store).
     /// load=true: mov reg, [base+disp] (0x8B / 0x8A). load=false: mov [base+disp], reg (0x89 / 0x88).
     /// width: B8/B16/B32/B64. base: Intel reg number 0..15. disp: byte displacement (sign-ext).
     pub fn mov_rm_mem(
@@ -393,7 +393,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket AE: MovRm reg <-> mem [base+index*scale] (load or store, disp=0).
+    /// MovRm reg <-> mem [base+index*scale] (load or store, disp=0).
     /// scale ∈ {1,2,4,8}. base: Intel reg number 0..15 (含 r11=11 等).
     pub fn mov_rm_mem_sib(
         load: bool,
@@ -423,7 +423,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket O8: MovRm reg <-> [rip+disp32] (RIP-relative load/store).
+    /// MovRm reg <-> [rip+disp32] (RIP-relative load/store).
     /// load=true: mov reg, [rip+disp32]; load=false: mov [rip+disp32], reg.
     /// width: B8/B16/B32/B64. disp: 32-bit displacement (usually 0, patched later).
     pub fn mov_rm_rip(
@@ -452,7 +452,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket O8: MovExt reg <- [rip+disp32] (RIP-relative movzx/movsx/movsxd).
+    /// MovExt reg <- [rip+disp32] (RIP-relative movzx/movsx/movsxd).
     /// sign: true=movsx/movsxd, false=movzx.
     /// from: source memory width (B8/B16/B32). to: dest width (B32/B64).
     pub fn mov_ext_rip(
@@ -481,7 +481,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket B: AluRm reg, reg (mod=11) — add/sub/and/or/xor/cmp.
+    /// AluRm reg, reg (mod=11) — add/sub/and/or/xor/cmp.
     pub fn alu_rm_reg_reg(
         op: crate::codegen::x86_64::opcode::AluOp,
         width: crate::codegen::shared::asm_operand::Width,
@@ -499,7 +499,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket C: AluRm reg, [base+disp] (reg <- mem) — add/sub/and/or/xor/cmp.
+    /// AluRm reg, [base+disp] (reg <- mem) — add/sub/and/or/xor/cmp.
     /// width: B64 (REX.W) or B32. base: Intel reg number 0..15. disp: byte displacement.
     pub fn alu_rm_mem(
         op: crate::codegen::x86_64::opcode::AluOp,
@@ -525,7 +525,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket D: push/pop reg64 via Stack typed opcode (50+rd / 41 50+(rd&7)).
+    /// push/pop reg64 via Stack typed opcode (50+rd / 41 50+(rd&7)).
     pub fn stack_op_reg(op: crate::codegen::x86_64::opcode::StackOp, reg_idx: u8) -> Self {
         Insn::new(
             crate::codegen::x86_64::opcode::X86_64Opcode::Stack {
@@ -540,8 +540,8 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket V: LEA reg64, [base+disp]. disp 可为任意大小.
-    /// 复用 Lea.encode() 路径 A/A2 (无 index).
+    /// LEA reg64, [base+disp]. disp 可为任意大小.
+    /// 复用 Lea.encode() 的路径（无 index）。
     pub fn lea_reg_base_disp(dst_reg: u8, base: u8, disp: i32) -> Self {
         use crate::codegen::x86_64::opcode::{MemOperand, Operand, X86_64Opcode};
         Insn::new(
@@ -559,16 +559,16 @@ impl Insn {
         )
     }
 
-    /// P11: 构造 B32 `and/eor/or/cmp eax|ecx|edx, imm8` (0x83 / ib, mod=11).
+    /// 构造 B32 `and/eor/or/cmp eax|ecx|edx, imm8` (0x83 / ib, mod=11).
     /// modrm_reg 字段编码 AluOp, modrm_rm 字段编码低 3 位寄存器索引.
-    /// 与 rsp 不同, 非 rsp 寄存器 0x83 形态不常带 REX.W (G10 快照逐字节约定).
+    /// 与 rsp 不同, 非 rsp 寄存器 0x83 形态不常带 REX.W (快照逐字节约定).
     pub fn alu_rm_reg_imm8(op: u8, reg_idx: u8, imm: i64) -> Self {
         let modrm = 0xC0 | ((op & 0x7) << 3) | (reg_idx & 0x7);
         let v = imm as i8 as u8;
         Insn::raw_bytes(&[0x83, modrm, v])
     }
 
-    /// P11 Bucket K: 构造 B64 `add/or/and/sub/xor/cmp reg, imm8` (REX.W 0x83 / ib, 短形式).
+    /// 构造 B64 `add/or/and/sub/xor/cmp reg, imm8` (REX.W 0x83 / ib, 短形式).
     /// 与 `alu_rm_reg_imm8` (B32 无 REX.W) 不同: 本构造器固定 REX.W, 用于
     /// 全局地址/帧指针等 64 位寄存器的小立即数加 (如 `add rax, offset`).
     /// op 编码: /0=add, /1=or, /4=and, /5=sub, /6=xor, /7=cmp.
@@ -582,7 +582,7 @@ impl Insn {
         Insn::raw_bytes(&[rex, 0x83, modrm, v])
     }
 
-    /// P11 Bucket B: 构造 B64 `add/or/and/sub/xor/cmp reg, imm32` (0x81 / id 形式).
+    /// 构造 B64 `add/or/and/sub/xor/cmp reg, imm32` (0x81 / id 形式).
     /// 与 rsp 的 0x81 imm32 一致, 但任意 reg; 手写常拆成两条 emit_insn (opcode 三元组 + imm32).
     /// op 编码: /0=add, /1=or, /4=and, /5=sub, /6=xor, /7=cmp.
     pub fn alu_rm_reg_imm32_b64(op: u8, reg_idx: u8, imm: i64) -> Self {
@@ -614,7 +614,7 @@ impl Insn {
         insn
     }
 
-    /// P11 Bucket X: cmp eax, imm32 (0x3D id, no ModRM). 用于 va_arg 中与
+    /// cmp eax, imm32 (0x3D id, no ModRM). 用于 va_arg 中与
     /// fp_offset / gp_offset 边界值的直接比较. imm 是 32 位有符号数.
     pub fn cmp_eax_imm32(imm: i32) -> Self {
         let imm32 = imm.to_le_bytes();
@@ -624,7 +624,7 @@ impl Insn {
         Insn::raw_bytes(&out)
     }
 
-    /// P11 Bucket AK: mov eax, imm32 (B8 id, no ModRM). 用于 ifunc CPUID 分类链.
+    /// mov eax, imm32 (B8 id, no ModRM). 用于 ifunc CPUID 分类链.
     pub fn mov_eax_imm32(v: u32) -> Self {
         let imm32 = v.to_le_bytes();
         let mut out = Vec::with_capacity(5);
@@ -633,7 +633,7 @@ impl Insn {
         Insn::raw_bytes(&out)
     }
 
-    /// P11 Bucket AK: mov ecx, imm32 (B9 id, no ModRM). 用于 ifunc CPUID 分类链.
+    /// mov ecx, imm32 (B9 id, no ModRM). 用于 ifunc CPUID 分类链.
     pub fn mov_ecx_imm32(v: u32) -> Self {
         let imm32 = v.to_le_bytes();
         let mut out = Vec::with_capacity(5);
@@ -642,7 +642,7 @@ impl Insn {
         Insn::raw_bytes(&out)
     }
 
-    /// P11 Bucket AK: and eax, imm32 (25 id, no ModRM). 固定 32 位立即数形式,
+    /// and eax, imm32 (25 id, no ModRM). 固定 32 位立即数形式,
     /// 用于 XCR0 掩码 (如 0xE6) 超出 sign-extended imm8 范围的场景.
     pub fn and_eax_imm32(v: u32) -> Self {
         let imm32 = v.to_le_bytes();
@@ -652,7 +652,7 @@ impl Insn {
         Insn::raw_bytes(&out)
     }
 
-    /// P11 Bucket X: B32 `alu dword [base+disp], imm8` (0x83 / ib, no REX.W).
+    /// B32 `alu dword [base+disp], imm8` (0x83 / ib, no REX.W).
     /// 用于 va_arg gp_offset / fp_offset 字段的就地加 (如 `add dword [r13+disp], imm8`).
     /// op 编码: /0=add, /4=and, /5=sub, /7=cmp. base>=8 时自动加 REX.B.
     /// disp 必须能装入 i32 (本函数不做长度选择; 由 callsite 决定 mod=01/10).
@@ -704,7 +704,7 @@ impl Insn {
         insn
     }
 
-    /// P11 Bucket X: B64 `alu qword [base+disp], imm32` (0x81 / id, REX.W).
+    /// B64 `alu qword [base+disp], imm32` (0x81 / id, REX.W).
     /// 用于 va_arg overflow_arg_area / reg_save_area 字段的就地加.
     pub fn alu_mem_imm32_b64(op: u8, base: u8, disp: i32, imm: i32) -> Self {
         let mut rex: u8 = 0x48;
@@ -749,7 +749,7 @@ impl Insn {
         insn
     }
 
-    /// P11 Bucket O2: `mov dword [base+disp], imm32` (C7 /0 id).
+    /// `mov dword [base+disp], imm32` (C7 /0 id).
     /// 手写约定 (va_arg_store / builtins): REX.B 置位当 base>=8;
     /// mod=01 disp8 if fits, 否则 mod=10 disp32. 无 REX.W (imm32 形式).
     pub fn store_imm32_mem(base: u8, disp: i32, imm: i32) -> Self {
@@ -767,7 +767,7 @@ impl Insn {
                 (2, disp.to_le_bytes(), 4)
             };
         // /0 = C7 mov m32, imm32.
-        let modrm = (modrm_mod << 6) | 0x00 | rm_field;
+        let modrm = (modrm_mod << 6) | rm_field;
         let imm32 = imm.to_le_bytes();
         let mut out = Vec::with_capacity(11);
         out.push(rex);
@@ -787,7 +787,7 @@ impl Insn {
         insn
     }
 
-    /// P11 Bucket N7: `mov [base+disp], imm` (C6 /0 ib / C7 /0 id).
+    /// `mov [base+disp], imm` (C6 /0 ib / C7 /0 id).
     /// width ∈ B8/B16/B32/B64. base: 0..15. disp: 任意 i32. imm: 立即数 (按宽度截断).
     /// 手写约定 (builtins.rs / atomic clear / longjmp / fenv default env):
     ///   B8  → C6 /0 ib (imm8)
@@ -846,7 +846,7 @@ impl Insn {
         }
         let modrm_rm = if need_sib { 4 } else { rm_field };
         // /0 = mov m8/m16/m32/m64, imm. reg field = 0.
-        let modrm = (modrm_mod << 6) | 0x00 | modrm_rm;
+        let modrm = (modrm_mod << 6) | modrm_rm;
         let mut out = Vec::with_capacity(16);
         if is_b16 {
             out.push(0x66);
@@ -858,7 +858,7 @@ impl Insn {
         out.push(modrm);
         if need_sib {
             // SIB: scale=0 (scale=1), index=4 (ESP=无 index), base=rm_field.
-            let sib = (0u8 << 6) | (4u8 << 3) | rm_field;
+            let sib = (4u8 << 3) | rm_field;
             out.push(sib);
         }
         out.extend_from_slice(&disp_bytes[..disp_len]);
@@ -893,7 +893,7 @@ impl Insn {
         insn
     }
 
-    /// P11 Bucket T: 构造 B64 `shl/shr/sar reg, imm8` 强制 C1 形式 (总是带 imm8 字节).
+    /// 构造 B64 `shl/shr/sar reg, imm8` 强制 C1 形式 (总是带 imm8 字节).
     /// 与 typed `Shift{amount: Imm8(1)}` 自动走 D1 短形式不同, 位域读取点
     /// (lvalue.rs 位域右移) 固定使用 `REX.W C1 /r ib` 形态 (即使 imm=1 也发 4 字节).
     /// op 编码: /4=shl, /5=shr, /7=sar.
@@ -906,7 +906,7 @@ impl Insn {
         Insn::raw_bytes(&[rex, 0xC1, modrm, imm8])
     }
 
-    /// P11 Bucket V: B64 `shl/shr/sar reg, cl` 强制 D3 形式 (REX.W D3 /r).
+    /// B64 `shl/shr/sar reg, cl` 强制 D3 形式 (REX.W D3 /r).
     /// op 编码: /4=shl, /5=shr, /7=sar.
     pub fn shift_reg_cl_b64(op_field: u8, reg_idx: u8) -> Self {
         let mut rex: u8 = 0x48;
@@ -917,7 +917,7 @@ impl Insn {
         Insn::raw_bytes(&[rex, 0xD3, modrm])
     }
 
-    /// P11 Bucket W: B32 `shl/shr/sar reg, imm8` (C1 /r ib, no REX.W).
+    /// B32 `shl/shr/sar reg, imm8` (C1 /r ib, no REX.W).
     /// op 编码: /4=shl, /5=shr, /7=sar.
     pub fn shift_reg_imm8_c1_b32(op_field: u8, reg_idx: u8, imm8: u8) -> Self {
         let rex: u8 = 0x40;
@@ -933,14 +933,14 @@ impl Insn {
         Insn::raw_bytes(&out)
     }
 
-    /// P11 Bucket N9: B16 `shl/shr/sar reg, imm8` (66 C1 /r ib, no REX).
+    /// B16 `shl/shr/sar reg, imm8` (66 C1 /r ib, no REX).
     /// op 编码: /4=shl, /5=shr, /7=sar.
     pub fn shift_reg_imm8_c1_b16(op_field: u8, reg_idx: u8, imm8: u8) -> Self {
         let modrm = 0xC0 | ((op_field & 0x7) << 3) | (reg_idx & 0x7);
         Insn::raw_bytes(&[0x66, 0xC1, modrm, imm8])
     }
 
-    /// P11 Bucket T: 构造 B64 `test reg, imm32` (REX.W F7 /0 id).
+    /// 构造 B64 `test reg, imm32` (REX.W F7 /0 id).
     /// 与 `test_rm_reg` (reg,reg 形态 85) 不同, 这是 TEST r/m64, imm32.
     /// 位域符号位测试 (sign_bit <= 0xFFFFFFFF) 固定走这个形态.
     pub fn test_rm_reg_imm32_b64(reg_idx: u8, imm: i64) -> Self {
@@ -959,7 +959,7 @@ impl Insn {
         Insn::raw_bytes(&out)
     }
 
-    /// P11 Bucket T: 构造 `movabs r64, imm64` (REX.W B8+rd, 10 字节).
+    /// 构造 `movabs r64, imm64` (REX.W B8+rd, 10 字节).
     /// 与 `mov_imm` 不同: mov_imm 在 |imm|<=i32 时走 C7 /0 符号扩展短形式;
     /// 位域 mask/inv_mask 路径需要立即数就是完整 64 位 (不能符号扩展),
     /// 故固定走 B8+rd 形式.
@@ -981,7 +981,7 @@ impl Insn {
         insn
     }
 
-    /// P11 Bucket AI: short conditional jump (jcc rel8, 2 bytes).
+    /// short conditional jump (jcc rel8, 2 bytes).
     /// cc_byte = 0x70..0x7F (jo/jno/jb/jae/je/jne/jbe/ja/js/jns/jp/jnp/jl/jge/jle/jg).
     /// rel8: signed byte displacement (already accounts for next-instruction PC).
     /// Used by fixed-offset loops/skips (mem/access.rs, builtins.rs, lvalue.rs,
@@ -1013,19 +1013,19 @@ impl Insn {
         insn
     }
 
-    /// P11 Bucket P11R: direct call rel32 (E8 00 00 00 00).
+    /// direct call rel32 (E8 00 00 00 00).
     /// Emits 5 bytes; rel32 is patched later via pending_func_rels.
     /// Used by trapv/ubsan call sites that emit a call to a known symbol.
     pub fn call_rel32() -> Self {
         Insn::new(X86_64Opcode::CallRel32, &[])
     }
 
-    /// P11 Bucket P11R: direct jmp rel32 (E9 00 00 00 00).
+    /// direct jmp rel32 (E9 00 00 00 00).
     pub fn jmp_rel32() -> Self {
         Insn::new(X86_64Opcode::JmpRel32, &[])
     }
 
-    /// P11 Bucket P11R: jmp r/m64 reg form (FF /4).
+    /// jmp r/m64 reg form (FF /4).
     /// jmp rax = FF E0, jmp r8 = 41 FF E0.
     pub fn jmp_rm_reg(reg_idx: u8) -> Self {
         Insn::new(
@@ -1040,7 +1040,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket P11R: jmp r/m64 mem form (FF /4 [base+disp]).
+    /// jmp r/m64 mem form (FF /4 [base+disp]).
     /// jmp [rdi] = FF 27. modrm_mod auto-selected by disp size.
     pub fn jmp_rm_mem(base: u8, disp: i32) -> Self {
         Insn::new(
@@ -1055,8 +1055,8 @@ impl Insn {
 
     /// FF /4 `[base + index*scale]`：跳表分派的那一条 `jmp *tbl(,idx,8)`。
     ///
-    /// 存在理由（阶段 6 批 4）：computed goto 原本发三条 `lea 表基址` + `mov (基,变,8)` +
-    /// `jmp *rax`，而基址在一个函数里是不变量。基址常驻一个寄存器后，三条塌成这一条。
+    /// computed goto 原本发三条 `lea 表基址` + `mov (基,变,8)` + `jmp *rax`，
+    /// 而基址在一个函数里是不变量；基址常驻一个寄存器后，三条塌成这一条。
     /// `scale` 传**真实乘数**（1/2/4/8），与 `mov_rm_mem_sib` 同口径。
     pub fn jmp_rm_mem_sib(base: u8, index: u8, scale: u8) -> Self {
         Insn::new(
@@ -1069,12 +1069,12 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket P11R: ud2 (0F 0B).
+    /// ud2 (0F 0B).
     pub fn ud2() -> Self {
         Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::Ud2)
     }
 
-    /// P11 Bucket P11R: LEA reg64, [rip+disp32] (mod=00 r/m=101).
+    /// LEA reg64, [rip+disp32] (mod=00 r/m=101).
     /// disp32 placeholder 0; patched by pending_data_rels/label_addr_refs.
     pub fn lea_rip(dst_reg: u8) -> Self {
         use crate::codegen::x86_64::opcode::{MemOperand, Operand};
@@ -1093,7 +1093,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket P11R: LEA reg64, [base + index*scale=1] (SIB form, disp=0).
+    /// LEA reg64, [base + index*scale=1] (SIB form, disp=0).
     /// Example: lea r11, [rbx+r10] = 4F 8D 1C D3.
     pub fn lea_base_index(dst: u8, base: u8, index: u8) -> Self {
         use crate::codegen::x86_64::opcode::{MemOperand, Operand};
@@ -1112,13 +1112,13 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket P11R: push m64 [rsp+disp8] (FF /6, SIB form).
+    /// push m64 [rsp+disp8] (FF /6, SIB form).
     /// push [rsp+disp] = FF 74 24 disp.
     pub fn push_mem_disp8(base: u8, disp: i8) -> Self {
         Insn::new(X86_64Opcode::PushMemDisp8 { base, disp }, &[])
     }
 
-    /// P11 Bucket P11R: movss/movsd xmm, [rip+disp32] load/store.
+    /// movss/movsd xmm, [rip+disp32] load/store.
     /// store=true: movss/movsd [rip+disp32], xmm (0F 11).
     /// store=false: movss/movsd xmm, [rip+disp32] (0F 10).
     /// width: SimdWidth::SS (F3 pfx) or SD (F2 pfx).
@@ -1130,7 +1130,7 @@ impl Insn {
         Insn::new(X86_64Opcode::SimdMovRip { store, width, xmm }, &[])
     }
 
-    /// P11 Bucket AI: popcnt r64, r64 reflexive (F3 [REX.W] 0F B8 /r).
+    /// popcnt r64, r64 reflexive (F3 [REX.W] 0F B8 /r).
     /// dst==src (both held by `reg_idx`); reflexive ModRM. Self-absorbs REX.R+B
     /// when reg>=8 (0x4D when reg>=8, 0x48 otherwise).
     pub fn popcnt_reg_reg_b64(reg_idx: u8) -> Self {
@@ -1139,7 +1139,7 @@ impl Insn {
         Insn::raw_bytes(&[0xF3, rex, 0x0F, 0xB8, modrm])
     }
 
-    /// P11 Bucket AI: movmskps r32, xmm (0F 50 /r).
+    /// movmskps r32, xmm (0F 50 /r).
     /// dst_idx: Intel GPR register number (0=eax..15=r15d). src_idx: xmm register.
     pub fn movmskps_gpr_xmm(dst_idx: u8, src_idx: u8) -> Self {
         let mut rex: u8 = 0x40;
@@ -1161,7 +1161,7 @@ impl Insn {
         Insn::raw_bytes(&out)
     }
 
-    /// P11 Bucket W: bswap r32/r64 (0F C8+rd / REX.W 0F C8+rd).
+    /// bswap r32/r64 (0F C8+rd / REX.W 0F C8+rd).
     /// width: B32 or B64 (REX.W). reg_idx: intel register number.
     ///
     /// 寄存器号编在 opcode 低 3 位 + REX.B，**没有 modrm** —— 所以 r8–r15 在
@@ -1170,7 +1170,7 @@ impl Insn {
     /// 寄存器里的值**一个字节都没翻转**，`__builtin_bswap32` 于是返回原值。
     /// 内核里 `sb->s_header.h_magic != cpu_to_be32(JBD2_MAGIC_NUMBER)` 的右值
     /// 正好落进 %r8，比较恒不相等 → 报 "no valid journal superblock found"，
-    /// ext4 挂载失败（§5.58）。
+    /// ext4 挂载失败。
     pub fn bswap_reg(width: crate::codegen::shared::asm_operand::Width, reg_idx: u8) -> Self {
         use crate::codegen::shared::asm_operand::Width;
         let mut out = Vec::with_capacity(3);
@@ -1193,20 +1193,14 @@ impl Insn {
         // 带 gas_text：不带时 -S 只能渲染成 "/* raw */"，-S 与 -c 的 .text
         // 文本就对不上了（check_asm_text_parity.sh 的判据正是逐行对齐）。
         let gas = if matches!(width, Width::B64) {
-            format!(
-                "bswap {}",
-                crate::codegen::x86_64::emit::gas::REG64[(reg_idx & 15) as usize]
-            )
+            format!("bswap {}", crate::codegen::x86_64::emit::gas::REG64[(reg_idx & 15) as usize])
         } else {
-            format!(
-                "bswap {}",
-                crate::codegen::x86_64::emit::gas::REG32[(reg_idx & 15) as usize]
-            )
+            format!("bswap {}", crate::codegen::x86_64::emit::gas::REG32[(reg_idx & 15) as usize])
         };
         Insn::raw_bytes(&out).with_gas(gas)
     }
 
-    /// P11 Bucket W: rol r16, imm8 (66 C1 /0 ib). Used for SSO 2-byte
+    /// rol r16, imm8 (66 C1 /0 ib). Used for SSO 2-byte
     /// byte-swap: rol cx, 8 (or any other r16).
     pub fn rol_reg_imm8_b16(reg_idx: u8, imm8: u8) -> Self {
         let mut out = Vec::with_capacity(5);
@@ -1224,7 +1218,7 @@ impl Insn {
         Insn::raw_bytes(&out)
     }
 
-    /// P11 Bucket W: mov r64, imm32 (REX.W C7 /0 id, sign-extended 32-bit
+    /// mov r64, imm32 (REX.W C7 /0 id, sign-extended 32-bit
     /// immediate). Used for small immediates (rep counters, small ints)
     /// where the imm64 form would waste bytes. Self-absorbs REX.B for
     /// reg_idx >= 8.
@@ -1250,7 +1244,7 @@ impl Insn {
         insn
     }
 
-    /// 体量档（方案 §3 S3c / §11）：写「dst = (i64)imm32」这件事的**最窄**编码。
+    /// 体量档：写「dst = (i64)imm32」这件事的**最窄**编码。
     ///
     /// * `imm >= 0` ⇒ `B8+r id`（5 字节；r8-r15 加 REX.B = 6 字节）。32 位写自动把高 32 位
     ///   清零，而非负 imm32 的零扩展与符号扩展**同值** —— 两者同值就是这一条规则的全部
@@ -1282,7 +1276,7 @@ impl Insn {
         Self::mov_reg_imm32_b64(reg_idx, imm)
     }
 
-    /// P11 Bucket Z: B64 `add/and/or/sub/xor/cmp rax, imm32` accumulator-only
+    /// B64 `add/and/or/sub/xor/cmp rax, imm32` accumulator-only
     /// form (REX.W 0x05 / 0x25 / 0x0D / 0x2D / 0x35 / 0x3D, no ModRM).
     /// op_encoding: 0x05=add, 0x0D=or, 0x11=adc (unused), 0x19=sbb,
     /// 0x21=and, 0x29=sub, 0x31=xor, 0x39=cmp (rm-reg) etc. For imm32-only
@@ -1297,7 +1291,7 @@ impl Insn {
         Insn::raw_bytes(&out)
     }
 
-    /// P11 Bucket N9: B32 `add/and/or/sub/xor/cmp eax, imm32` accumulator-only
+    /// B32 `add/and/or/sub/xor/cmp eax, imm32` accumulator-only
     /// form (0x05 / 0x25 / 0x0D / 0x2D / 0x35 / 0x3D, no REX, no ModRM).
     /// op_encoding same as `alu_acc_imm32_b64_acc` but without REX.W.
     pub fn alu_acc_imm32_b32_acc(opcode_no_modrm: u8, imm: i32) -> Self {
@@ -1308,7 +1302,7 @@ impl Insn {
         Insn::raw_bytes(&out)
     }
 
-    /// P11 Bucket N9: B16 `add/and/or/sub/xor/cmp ax, imm16` accumulator-only
+    /// B16 `add/and/or/sub/xor/cmp ax, imm16` accumulator-only
     /// form (0x66 0x05 / 0x25 / 0x0D / 0x2D / 0x35 / 0x3D, no REX, no ModRM).
     /// imm16 LE. op_encoding same as `alu_acc_imm32_b32_acc` but with 0x66 prefix.
     pub fn alu_acc_imm16_b16_acc(opcode_no_modrm: u8, imm: i16) -> Self {
@@ -1320,7 +1314,7 @@ impl Insn {
         Insn::raw_bytes(&out)
     }
 
-    /// P11 Bucket Z: accumulator ALU with gas text (preserves -S rendering).
+    /// accumulator ALU with gas text (preserves -S rendering).
     /// Constructs the same bytes as [`Self::alu_acc_imm32_b64_acc`] but
     /// attaches the provided GAS text so the -S renderer emits it verbatim.
     pub fn alu_acc_imm32_b64_acc_gas(opcode_no_modrm: u8, imm: i32, gas: &str) -> Self {
@@ -1334,7 +1328,7 @@ impl Insn {
         insn
     }
 
-    /// P11 Bucket Z: B64 `cmovcc r_dst, r_src` (REX.W 0F 40+cc mod=11).
+    /// B64 `cmovcc r_dst, r_src` (REX.W 0F 40+cc mod=11).
     /// cc: condition code byte offset, e.g. 0x47 = cmova. Self-absorbs
     /// REX.R (dst>=8) / REX.B (src>=8).
     pub fn cmovcc_reg_reg_b64(cc: u8, dst_reg: u8, src_reg: u8) -> Self {
@@ -1349,14 +1343,14 @@ impl Insn {
         Insn::raw_bytes(&[rex, 0x0F, cc, modrm])
     }
 
-    /// P11 Bucket Z: encode movzx/movsx prefix (REX.B, optional REX.R if dst>=8)
+    /// encode movzx/movsx prefix (REX.B, optional REX.R if dst>=8)
     /// plus 0F B6/B7/BE/BF, without the ModRM byte — used by upvar reload fallbacks
     /// that emit ModRM in a separate emit_insn call. REX.B=0x01 (src/base>=8).
     pub fn mov_ext_prefix_no_modrm(rex_b: u8, opcode: u8) -> Self {
         Insn::raw_bytes(&[rex_b, 0x0F, opcode])
     }
 
-    /// P11 Bucket Z: alu reg64, imm32 (REX.W 81 /0 add /5 sub) — imm32 LE.
+    /// alu reg64, imm32 (REX.W 81 /0 add /5 sub) — imm32 LE.
     /// op_ext: 0=add (/0), 5=sub (/5). REX.W=0x48, REX.B=0x01 if reg>=8.
     pub fn alu_rm_reg_imm32_b64_full(op_ext: u8, reg_idx: u8, imm: i32) -> Self {
         let mut rex: u8 = 0x48;
@@ -1373,37 +1367,37 @@ impl Insn {
         Insn::raw_bytes(&out)
     }
 
-    /// P11 Bucket Z: alu reg64, imm32 with attached gas text.
+    /// alu reg64, imm32 with attached gas text.
     pub fn alu_rm_reg_imm32_b64_full_gas(op_ext: u8, reg_idx: u8, imm: i32, gas: &str) -> Self {
         let mut insn = Self::alu_rm_reg_imm32_b64_full(op_ext, reg_idx, imm);
         insn.gas_text = Some(gas.to_string());
         insn
     }
 
-    /// P11: 构造 `movsd xmm_dst, xmm_src` (F2 0F 10 mod=11).
+    /// 构造 `movsd xmm_dst, xmm_src` (F2 0F 10 mod=11).
     /// 源/目的都在 xmm0..xmm15 (>=8 时带 REX.R/B 由 ModRM 低 3 位 + 前缀编码).
     pub fn movsd_xmm(dst_xmm: u8, src_xmm: u8) -> Self {
         // F2 0F 10 modrm; mod=11, reg=dst, r/m=src.
         Self::simd_xmm_reg_reg(0xF2, 0x10, dst_xmm, src_xmm)
     }
 
-    /// P11: 构造 `movss xmm_dst, xmm_src` (F3 0F 10 mod=11).
+    /// 构造 `movss xmm_dst, xmm_src` (F3 0F 10 mod=11).
     pub fn movss_xmm(dst_xmm: u8, src_xmm: u8) -> Self {
         Self::simd_xmm_reg_reg(0xF3, 0x10, dst_xmm, src_xmm)
     }
 
-    /// P11: 构造 `movsd xmm_dst, xmm_src` 存储方向 (F2 0F 11 mod=11):
+    /// 构造 `movsd xmm_dst, xmm_src` 存储方向 (F2 0F 11 mod=11):
     ///   mod=11, reg=src (源 xmm), r/m=dst (目的 xmm).
     pub fn movsd_xmm_store(dst_xmm: u8, src_xmm: u8) -> Self {
         Self::simd_xmm_reg_reg(0xF2, 0x11, dst_xmm, src_xmm)
     }
 
-    /// P11: 构造 `movss xmm_dst, xmm_src` 存储方向 (F3 0F 11 mod=11).
+    /// 构造 `movss xmm_dst, xmm_src` 存储方向 (F3 0F 11 mod=11).
     pub fn movss_xmm_store(dst_xmm: u8, src_xmm: u8) -> Self {
         Self::simd_xmm_reg_reg(0xF3, 0x11, dst_xmm, src_xmm)
     }
 
-    /// P11 Bucket B/E3: SimdMov [base+disp] store/load.
+    /// SimdMov [base+disp] store/load.
     /// store=true: movss/movsd/movups [base+disp], xmm (0F 11).
     /// store=false: movss/movsd/movups xmm, [base+disp] (0F 10).
     /// width: SimdWidth::{SS, SD, O/PS, PD, DQ}. base=gpr(4=rsp), disp=i32.
@@ -1434,7 +1428,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket AE: SimdMov [base + index*scale] load/store (SIB form).
+    /// SimdMov [base + index*scale] load/store (SIB form).
     pub fn simd_mov_mem_base_sib(
         store: bool,
         width: crate::codegen::x86_64::opcode::SimdWidth,
@@ -1463,7 +1457,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket B: SimdMov [rsp+disp] store/load. base 固定=4 (rsp).
+    /// SimdMov [rsp+disp] store/load. base 固定=4 (rsp).
     pub fn simd_mov_mem(
         store: bool,
         width: crate::codegen::x86_64::opcode::SimdWidth,
@@ -1473,7 +1467,7 @@ impl Insn {
         Self::simd_mov_mem_base(store, width, xmm_reg, 4, disp)
     }
 
-    /// P11 Bucket G: movapd xmm_dst, xmm_src (66 0F 28 mod=11, load direction).
+    /// movapd xmm_dst, xmm_src (66 0F 28 mod=11, load direction).
     pub fn movapd_xmm(dst_xmm: u8, src_xmm: u8) -> Self {
         Insn::new(
             crate::codegen::x86_64::opcode::X86_64Opcode::SimdMov {
@@ -1492,7 +1486,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket G: movaps xmm_dst, xmm_src (0F 28 mod=11, load direction).
+    /// movaps xmm_dst, xmm_src (0F 28 mod=11, load direction).
     pub fn movaps_xmm(dst_xmm: u8, src_xmm: u8) -> Self {
         Insn::new(
             crate::codegen::x86_64::opcode::X86_64Opcode::SimdMov {
@@ -1511,7 +1505,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket C+E: SimdArith reg-reg (addsd/subsd/mulsd/divsd/addss/subss/mulss/divss/xorps/xorpd).
+    /// SimdArith reg-reg (addsd/subsd/mulsd/divsd/addss/subss/mulss/divss/xorps/xorpd).
     /// op: SimdArithOp::{Add, Sub, Mul, Div, Xorps, Xorpd}. width: SimdWidth::{SD, SS}.
     pub fn simd_arith_reg(
         op: crate::codegen::x86_64::opcode::SimdArithOp,
@@ -1536,7 +1530,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket G2: psllq/psrlq/psrad xmm, imm8.
+    /// psllq/psrlq/psrad xmm, imm8.
     ///   width: SimdWidth::Q=psllq, D=psrlq, W=psrad.
     pub fn simd_shift_imm8(
         width: crate::codegen::x86_64::opcode::SimdWidth,
@@ -1557,7 +1551,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket E: stmxcsr/ldmxcsr [base+disp] (0F AE /3 or /2).
+    /// stmxcsr/ldmxcsr [base+disp] (0F AE /3 or /2).
     pub fn mxcsr_mem(store: bool, base: u8, disp: i32) -> Self {
         Insn::new(
             crate::codegen::x86_64::opcode::X86_64Opcode::X87 {
@@ -1573,7 +1567,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket E: fnstcw/fldcw [base+disp] (D9 /7 or /5).
+    /// fnstcw/fldcw [base+disp] (D9 /7 or /5).
     pub fn fcw_mem(store: bool, base: u8, disp: i32) -> Self {
         Insn::new(
             crate::codegen::x86_64::opcode::X86_64Opcode::X87 {
@@ -1589,7 +1583,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket H: fixed x87 escap sequence with no memory operand.
+    /// fixed x87 escap sequence with no memory operand.
     /// Example: faddp=(0xDE,0xC1), fmulp=(0xDE,0xC9), fsubrp=(0xDE,0xE1),
     /// fdivrp=(0xDE,0xF1), fucomip=(0xDF,0xE9), fxch st(1)=(0xD9,0xC9).
     pub fn x87_fixed(escap: u8, modrm: u8) -> Self {
@@ -1602,7 +1596,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket W: x87 load/store memory form (fld/fstp/fild [base+disp]).
+    /// x87 load/store memory form (fld/fstp/fild [base+disp]).
     /// width: 4=m32fp, 8=m64fp, 10=m80fp. base: intel reg number (4=rsp).
     pub fn x87_mem(op: crate::codegen::x86_64::opcode::X87Op, base: u8, disp: i32) -> Self {
         Insn::new(
@@ -1619,7 +1613,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket AE: x87 mem [base + index*scale] SIB form. disp=0.
+    /// x87 mem [base + index*scale] SIB form. disp=0.
     pub fn x87_mem_sib(
         op: crate::codegen::x86_64::opcode::X87Op,
         base: u8,
@@ -1640,7 +1634,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket N8: x87 fnstenv/fldenv [base+disp].
+    /// x87 fnstenv/fldenv [base+disp].
     ///   store=true  → fnstenv [mem] (D9 /7).
     ///   store=false → fldenv  [mem] (D9 /4).
     pub fn x87_env_mem(store: bool, base: u8, disp: i32) -> Self {
@@ -1658,7 +1652,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket H: setcc r8 (0F 9x /0, mod=11).
+    /// setcc r8 (0F 9x /0, mod=11).
     /// reg_idx: Intel reg number (0=al,1=cl,2=dl,3=bl,4=ah..15=r15b).
     pub fn setcc_reg(cc: crate::codegen::x86_64::opcode::CondCode, reg_idx: u8) -> Self {
         Insn::new(
@@ -1673,7 +1667,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket B: cvtsi2sd/cvtsi2ss (r64->xmm) or cvttsd2si/cvttss2si (xmm->r64).
+    /// cvtsi2sd/cvtsi2ss (r64->xmm) or cvttsd2si/cvttss2si (xmm->r64).
     /// to_xmm=true: r64->xmm (cvtsi2sd/cvtsi2ss). to_xmm=false: xmm->r64 (cvttsd2si/cvttss2si).
     /// width=SimdWidth::SD uses F2 prefix, width=SimdWidth::SS uses F3 prefix.
     pub fn cvt2sd_reg(
@@ -1695,7 +1689,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket AL: B32 variant of cvt2sd (no REX.W, e.g. cvttss2si r32, xmm0).
+    /// B32 variant of cvt2sd (no REX.W, e.g. cvttss2si r32, xmm0).
     pub fn cvt2sd_reg_b32(
         to_xmm: bool,
         width: crate::codegen::x86_64::opcode::SimdWidth,
@@ -1715,7 +1709,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket AH: xchg reg, reg (B8/B16/B32/B64).
+    /// xchg reg, reg (B8/B16/B32/B64).
     /// prefer_shortcut=true → dst=rax 走 accumulator-shortcut 0x90+src;
     /// prefer_shortcut=false → 强制 ModRM form (与 int_ops.rs 手写 48 87 C1 对齐).
     pub fn xchg_reg(
@@ -1735,7 +1729,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket D: roundsd/roundss reg-reg with imm8 (rounding mode).
+    /// roundsd/roundss reg-reg with imm8 (rounding mode).
     /// width=SimdWidth::SD → roundsd (66 0F 3A 0B /r ib).
     /// width=SimdWidth::SS → roundss (66 0F 3A 0A /r ib).
     pub fn simd_round_reg(
@@ -1782,7 +1776,7 @@ impl Insn {
         )
     }
 
-    /// P11: cqo / cdq / cwd sign-extend rax→rdx:rax.
+    /// cqo / cdq / cwd sign-extend rax→rdx:rax.
     /// width=B64 → 48 99 (cqo); width=B32 → 99 (cdq); width=B16 → 66 99 (cwd).
     pub fn sign_extend_rax_to_rdx(width: crate::codegen::shared::asm_operand::Width) -> Self {
         let mut out = Vec::with_capacity(3);
@@ -1795,7 +1789,7 @@ impl Insn {
         Insn::raw_bytes(&out)
     }
 
-    /// P11: movzx/movsx/movsxd via MovExt typed opcode (reg-reg form).
+    /// movzx/movsx/movsxd via MovExt typed opcode (reg-reg form).
     /// sign: true=movsx/movsxd, false=movzx.
     /// from: source width (B8/B16/B32). to: dest width (B32/B64).
     pub fn mov_ext(
@@ -1818,7 +1812,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket 1: movzx/movsx/movsxd via MovExt typed opcode (mem-load form).
+    /// movzx/movsx/movsxd via MovExt typed opcode (mem-load form).
     /// sign: true=movsx/movsxd, false=movzx.
     /// from: source memory width (B8/B16/B32). to: dest width (B32/B64).
     /// base: x86_64 physical register index 0..15. disp: byte displacement.
@@ -1850,7 +1844,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket X: movzx/movsx/movsxd via MovExt typed opcode, mem-load SIB form
+    /// movzx/movsx/movsxd via MovExt typed opcode, mem-load SIB form
     /// `dst, [base+index*scale]`. scale ∈ {1,2,4,8}. 其余走手写回退.
     pub fn mov_ext_mem_sib(
         sign: bool,
@@ -1881,7 +1875,7 @@ impl Insn {
         )
     }
 
-    /// P11: NOT / NEG single-register unary via UnaryRm typed opcode.
+    /// NOT / NEG single-register unary via UnaryRm typed opcode.
     /// op: UnaryOp::Not or UnaryOp::Neg. width: B16/B32/B64. reg_idx: x86_64
     /// physical register index 0..15.
     pub fn unary_rm_reg(
@@ -1899,7 +1893,7 @@ impl Insn {
         )
     }
 
-    /// P11: TEST reg, reg via AluRm typed opcode.
+    /// TEST reg, reg via AluRm typed opcode.
     /// width: B32/B64 (common forms). dst/src: x86_64 physical register indices 0..15.
     pub fn test_rm_reg(
         width: crate::codegen::shared::asm_operand::Width,
@@ -1917,7 +1911,7 @@ impl Insn {
         )
     }
 
-    /// P11: IMUL r64, r/m64, imm32 (REX.W 69 /r id). Reflexive form where
+    /// IMUL r64, r/m64, imm32 (REX.W 69 /r id). Reflexive form where
     /// dst==src (both held by `reg_idx`); self-absorbs REX.R+B when reg>=8.
     pub fn imul_rm_reg_imm32_b64(reg_idx: u8, imm: i32) -> Self {
         let rex = 0x48u8 | if reg_idx >= 8 { 0x05 } else { 0 };
@@ -1936,7 +1930,7 @@ impl Insn {
         insn
     }
 
-    /// P11: IDIV r/m64 (REX.W F7 /7). Only r/m field holds `reg_idx`; reg
+    /// IDIV r/m64 (REX.W F7 /7). Only r/m field holds `reg_idx`; reg
     /// field is the /7 opcode extension. Self-absorbs REX.B when reg>=8
     /// (do NOT set REX.R -- it would shift /7 out of range).
     pub fn idiv_rm_reg_b64(reg_idx: u8) -> Self {
@@ -1949,7 +1943,7 @@ impl Insn {
         insn
     }
 
-    /// P11: DIV r/m64 (REX.W F7 /6). Same encoding shape as IDIV but /6.
+    /// DIV r/m64 (REX.W F7 /6). Same encoding shape as IDIV but /6.
     pub fn div_rm_reg_b64(reg_idx: u8) -> Self {
         let rex = 0x48u8 | if reg_idx >= 8 { 0x01 } else { 0 };
         let bytes = [rex, 0xF7, 0xF0 | (reg_idx & 7)];
@@ -1960,7 +1954,7 @@ impl Insn {
         insn
     }
 
-    /// P11: IMUL reg, reg (0F AF /r) via ImulRm typed opcode.
+    /// IMUL reg, reg (0F AF /r) via ImulRm typed opcode.
     /// width: B32/B64. dst/src: x86_64 physical register indices 0..15.
     pub fn imul_rm_reg(
         width: crate::codegen::shared::asm_operand::Width,
@@ -1977,7 +1971,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket G: unpcklps xmm_dst, xmm_src (0F 14 /r).
+    /// unpcklps xmm_dst, xmm_src (0F 14 /r).
     pub fn unpcklps_xmm(dst_xmm: u8, src_xmm: u8) -> Self {
         Insn::simd_arith_reg(
             crate::codegen::x86_64::opcode::SimdArithOp::Unpcklps,
@@ -1987,7 +1981,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket AF: cmpss/cmpsd xmm_dst, xmm_src, imm8 predicate.
+    /// cmpss/cmpsd xmm_dst, xmm_src, imm8 predicate.
     /// width=SimdWidth::SS → cmpss (F3 prefix); SimdWidth::SD → cmpsd (F2 prefix).
     pub fn simd_cmp_imm8(
         width: crate::codegen::x86_64::opcode::SimdWidth,
@@ -2012,7 +2006,7 @@ impl Insn {
         )
     }
 
-    /// P11 Bucket AF: pmulld xmm_dst, xmm_src (66 0F 38 40 /r).
+    /// pmulld xmm_dst, xmm_src (66 0F 38 40 /r).
     pub fn pmulld_xmm(dst_xmm: u8, src_xmm: u8) -> Self {
         Insn::new(
             crate::codegen::x86_64::opcode::X86_64Opcode::Pmulld {
@@ -2081,7 +2075,7 @@ mod tests {
         assert_eq!(Insn::raw_bytes(&[]).encode_bytes(), Some(Vec::new()));
     }
 
-    /// P11 Bucket T: shift_reg_imm8_c1_b64 强制 C1 形式 (即使 imm=1 也带 imm8 字节).
+    /// shift_reg_imm8_c1_b64 强制 C1 形式 (即使 imm=1 也带 imm8 字节).
     #[test]
     fn shift_reg_imm8_c1_b64_basic() {
         // shr rax, 1: 48 C1 E8 01 (reg=0=rax, op=/5, imm8=1)
@@ -2101,7 +2095,7 @@ mod tests {
         );
     }
 
-    /// P11 Bucket T: test_rm_reg_imm32_b64 = REX.W F7 /0 id.
+    /// test_rm_reg_imm32_b64 = REX.W F7 /0 id.
     #[test]
     fn test_rm_reg_imm32_b64_basic() {
         // test rax, 0x8000 (0x00008000, imm32 LE = 00 80 00 00)
@@ -2118,7 +2112,7 @@ mod tests {
         assert_eq!(&bytes[3..], &[0x34, 0x12, 0x00, 0x00]);
     }
 
-    /// P11 Bucket T: movabs_reg_imm64 = REX.W B8+rd imm64.
+    /// movabs_reg_imm64 = REX.W B8+rd imm64.
     #[test]
     fn movabs_reg_imm64_basic() {
         // movabs rax, 0x0000000080000000
@@ -2134,7 +2128,7 @@ mod tests {
         assert_eq!(&bytes[..2], &[0x49, 0xBB]);
     }
 
-    /// P11 Bucket K: alu_rm_reg_imm8_b64 = REX.W 0x83 / ib.
+    /// alu_rm_reg_imm8_b64 = REX.W 0x83 / ib.
     #[test]
     fn alu_rm_reg_imm8_b64_basic() {
         // add rax, 8: 48 83 C0 08 (op=/0, reg=0=rax)
@@ -2154,7 +2148,7 @@ mod tests {
         );
     }
 
-    /// P11 Bucket L: imul_rm_reg_imm32_b64 reflexive = REX.W 69 /r id.
+    /// imul_rm_reg_imm32_b64 reflexive = REX.W 69 /r id.
     #[test]
     fn imul_rm_reg_imm32_b64_basic() {
         // imul rcx, rcx, 4: 48 69 C9 04 00 00 00 (reg=1=rcx)
@@ -2169,7 +2163,7 @@ mod tests {
         );
     }
 
-    /// P11 Bucket L: idiv_rm_reg_b64 = REX.W F7 /7.
+    /// idiv_rm_reg_b64 = REX.W F7 /7.
     #[test]
     fn idiv_rm_reg_b64_basic() {
         // idiv rcx: 48 F7 F9 (reg field = /7 = 111b << 3 = 0x38; r/m = 1)
@@ -2178,7 +2172,7 @@ mod tests {
         assert_eq!(Insn::idiv_rm_reg_b64(8).encode_bytes(), Some(vec![0x49, 0xF7, 0xF8]),);
     }
 
-    /// P11 Bucket AN: div_rm_reg_b64 = REX.W F7 /6.
+    /// div_rm_reg_b64 = REX.W F7 /6.
     #[test]
     fn div_rm_reg_b64_basic() {
         // div rcx: 48 F7 F1 (reg field = /6 = 110b << 3 = 0x30; r/m = 1)
@@ -2187,7 +2181,7 @@ mod tests {
         assert_eq!(Insn::div_rm_reg_b64(8).encode_bytes(), Some(vec![0x49, 0xF7, 0xF0]),);
     }
 
-    /// P11 Bucket W: mov_reg_imm32_b64 = REX.W C7 /0 id.
+    /// mov_reg_imm32_b64 = REX.W C7 /0 id.
     #[test]
     fn mov_reg_imm32_b64_basic() {
         // mov rcx, 0x10: 48 C7 C1 10 00 00 00
@@ -2337,7 +2331,7 @@ mod tests {
         );
     }
 
-    /// P11 Bucket N6: bit_scan_reg_reg (BSF/BSR B64/B32 reflexive + cross).
+    /// bit_scan_reg_reg (BSF/BSR B64/B32 reflexive + cross).
     #[test]
     fn bit_scan_reg_reg_basic() {
         use crate::codegen::shared::asm_operand::Width::*;
@@ -2369,7 +2363,7 @@ mod tests {
         );
     }
 
-    /// P11 Bucket N6: cmovcc_reg_reg (B64/B32).
+    /// cmovcc_reg_reg (B64/B32).
     #[test]
     fn cmovcc_reg_reg_basic() {
         use crate::codegen::shared::asm_operand::Width::*;
@@ -2396,7 +2390,7 @@ mod tests {
         );
     }
 
-    /// P11 Bucket N7: store_imm_mem C6 /0 / C7 /0.
+    /// store_imm_mem C6 /0 / C7 /0.
     #[test]
     fn store_imm_mem_basic() {
         use crate::codegen::shared::asm_operand::Width::*;
@@ -2434,7 +2428,7 @@ mod tests {
         );
     }
 
-    /// P11 Bucket AF: simd_cmp_imm8 cmpss/cmpsd reg-reg with imm8 predicate.
+    /// simd_cmp_imm8 cmpss/cmpsd reg-reg with imm8 predicate.
     #[test]
     fn simd_cmp_imm8_basic() {
         use crate::codegen::x86_64::opcode::SimdWidth;
@@ -2456,7 +2450,7 @@ mod tests {
         );
     }
 
-    /// P11 Bucket AF: pmulld xmm_dst, xmm_src (66 0F 38 40 /r).
+    /// pmulld xmm_dst, xmm_src (66 0F 38 40 /r).
     #[test]
     fn pmulld_basic() {
         // pmulld xmm0, xmm1: 66 0F 38 40 C1
@@ -2469,7 +2463,7 @@ mod tests {
         );
     }
 
-    /// P11 Bucket AI: short_jump_rel8 (jcc rel8, 2 bytes).
+    /// short_jump_rel8 (jcc rel8, 2 bytes).
     #[test]
     fn short_jump_rel8_basic() {
         // jz +16: 74 10
@@ -2480,7 +2474,7 @@ mod tests {
         assert_eq!(Insn::short_jump_rel8(0x79, 3).encode_bytes(), Some(vec![0x79, 0x03]),);
     }
 
-    /// P11 Bucket AI: popcnt_reg_reg_b64 reflexive (F3 [REX.W] 0F B8 /r).
+    /// popcnt_reg_reg_b64 reflexive (F3 [REX.W] 0F B8 /r).
     #[test]
     fn popcnt_reg_reg_b64_basic() {
         // popcnt rax, rax: F3 48 0F B8 C0 (reg=0, reflexive)
@@ -2500,7 +2494,7 @@ mod tests {
         );
     }
 
-    /// P11 Bucket AI: movmskps_gpr_xmm (0F 50 /r).
+    /// movmskps_gpr_xmm (0F 50 /r).
     #[test]
     fn movmskps_gpr_xmm_basic() {
         // movmskps eax, xmm0: 0F 50 C0 (no REX)
@@ -2513,19 +2507,19 @@ mod tests {
         assert_eq!(Insn::movmskps_gpr_xmm(0, 8).encode_bytes(), Some(vec![0x44, 0x0F, 0x50, 0xC0]),);
     }
 
-    /// P11 Bucket P11R: call_rel32 emits E8 00 00 00 00 (patched later).
+    /// call_rel32 emits E8 00 00 00 00 (patched later).
     #[test]
     fn call_rel32_basic() {
         assert_eq!(Insn::call_rel32().encode_bytes(), Some(vec![0xE8, 0, 0, 0, 0]));
     }
 
-    /// P11 Bucket P11R: jmp_rel32 emits E9 00 00 00 00.
+    /// jmp_rel32 emits E9 00 00 00 00.
     #[test]
     fn jmp_rel32_basic() {
         assert_eq!(Insn::jmp_rel32().encode_bytes(), Some(vec![0xE9, 0, 0, 0, 0]));
     }
 
-    /// P11 Bucket P11R: jmp_rm_reg (FF /4).
+    /// jmp_rm_reg (FF /4).
     #[test]
     fn jmp_rm_reg_basic() {
         // jmp rax: FF E0 (mod=11, /4, r/m=0)
@@ -2534,7 +2528,7 @@ mod tests {
         assert_eq!(Insn::jmp_rm_reg(8).encode_bytes(), Some(vec![0x41, 0xFF, 0xE0]));
     }
 
-    /// P11 Bucket P11R: jmp_rm_mem (FF /4 [base+disp]).
+    /// jmp_rm_mem (FF /4 [base+disp]).
     #[test]
     fn jmp_rm_mem_basic() {
         // jmp [rdi]: FF 27 (mod=00, /4, r/m=rdi=7)
@@ -2548,7 +2542,7 @@ mod tests {
         );
     }
 
-    /// 批 4：带变址的间接跳转。字节全部按 `as` 的实际输出对拍
+    /// 带变址的间接跳转。字节全部按 `as` 的实际输出对拍
     /// （`.work_tmp` 里那份 intel 语法源 → `FF 64 CD 00` 等四条）。
     #[test]
     fn jmp_rm_mem_sib_matches_as() {
@@ -2655,13 +2649,13 @@ mod tests {
         );
     }
 
-    /// P11 Bucket P11R: ud2 (0F 0B).
+    /// ud2 (0F 0B).
     #[test]
     fn ud2_basic() {
         assert_eq!(Insn::ud2().encode_bytes(), Some(vec![0x0F, 0x0B]));
     }
 
-    /// P11 Bucket P11R: lea_rip (REX.W 8D /r mod=00 r/m=101 + disp32).
+    /// lea_rip (REX.W 8D /r mod=00 r/m=101 + disp32).
     #[test]
     fn lea_rip_basic() {
         // lea rax, [rip+0]: 48 8D 05 00 00 00 00
@@ -2681,36 +2675,14 @@ mod tests {
         );
     }
 
-    /// P11 Bucket P11R: lea_base_index (SIB form).
+    /// lea_base_index (SIB form).
     #[test]
     fn lea_base_index_basic() {
-        // lea r11, [rbx+r10]: 4F 8D 1C D3
-        //   REX.W=0x48 | R(dst=r11>=8)=0x04 | X(index=r10>=8)=0x02 | B(base=rbx<8)=0x00 = 0x4E
-        //   Wait, let's verify: r11 = 11 >= 8, rbx = 3, r10 = 10 >= 8.
-        //   rex: 0x48 | R(dst>=8) | X(index>=8) | B(base>=8)
-        //   = 0x48 | 0x04 | 0x02 | 0x00 = 0x4E
-        //   modrm: mod=00, reg=11&7=3, r/m=100(SIB) = 0x00 | (3<<3) | 0x04 = 0x1C
-        //   sib: scale=0, index=10&7=2, base=3&7=3 = 0x00 | (2<<3) | 0x03 = 0x13
-        //   Hmm, expected: 4F 8D 1C D3. Let's recompute:
-        //   Actually looking at mem/access.rs L660: raw_bytes [0x4F, 0x8D, 0x1C, 0xD3]
-        //   modrm = 0x1C: mod=00, reg=011(=r11&7=3), r/m=100(SIB follow)
-        //   sib = 0xD3: scale=11 (scale=8?), index=1010(r10&7=2 <<3 = 0x10), base=011(rbx=3)
-        //   Wait: D3 = 1101 0011. scale=11, index=010=2, base=011=3. scale=11 means scale=8.
-        //   But the user said scale=1 fixed. Let me re-check:
-        //   Looking at complex.rs pairs: lea r11,[rbx+r10] is for VLA.
-        //   But the user explicitly said scale=1. Let's check actual bytes:
-        //   0xD3 = 1101_0011. scale bits (top 2) = 11 = 3 → scale=8. Hmm.
-        //   Actually wait - the byte 0xD3 was emitted by existing raw_bytes. The user
-        //   says "例: lea r11,[rbx+r10] = 4F 8D 1C D3" - but scale=8 is wrong
-        //   for rbx+r10 (no scale). However since rbx+r10*8 is just the bytes they
-        //   were emitting, and our encode path uses scale=1, we'd emit 0xD3? No:
-        //   our scale=1 → scale bits=0 → SIB = 0x00 | (2<<3) | 3 = 0x13.
-        //   This is a discrepancy. Let me NOT auto-replace mem/access.rs L660 —
-        //   that's the "fallback" path and the bytes don't match our scale=1
-        //   encoding. Keep it as raw_bytes.
-        //
-        // For this test we use a simpler case: lea rax, [rbx+rcx] (scale=1).
-        //   rex: 0x48 (B64), no REX.R/X/B since all regs < 8 = 0x48
+        // 同形状的 `lea r11,[rbx+r10]` 在 mem/access.rs 走 raw_bytes 回退路径,
+        // 其字节按 rbx+r10*8 的 SIB 发射 (scale 位 = 11), 与 scale=1 形状不同;
+        // 那条路径保持 raw_bytes 不动. 本测试用 scale=1 的简单形状:
+        // lea rax, [rbx+rcx] (scale=1).
+        //   rex: 0x48 (B64), 全寄存器 < 8
         //   modrm: mod=00, reg=0, r/m=4(SIB) = 0x04
         //   sib: scale=0, index=1, base=3 = 0x00 | (1<<3) | 3 = 0x0B
         assert_eq!(
@@ -2719,7 +2691,7 @@ mod tests {
         );
     }
 
-    /// P11 Bucket P11R: push_mem_disp8 (FF /6 [rsp+disp8] SIB).
+    /// push_mem_disp8 (FF /6 [rsp+disp8] SIB).
     #[test]
     fn push_mem_disp8_basic() {
         // push [rsp+0]: FF 74 24 00 (mod=01, /6, r/m=4 SIB, sib=24, disp8=0)
@@ -2728,7 +2700,7 @@ mod tests {
         assert_eq!(Insn::push_mem_disp8(4, 8).encode_bytes(), Some(vec![0xFF, 0x74, 0x24, 0x08]),);
     }
 
-    /// P11 Bucket P11R: simd_mov_rip (movss/movsd xmm, [rip+disp32]).
+    /// simd_mov_rip (movss/movsd xmm, [rip+disp32]).
     #[test]
     fn simd_mov_rip_basic() {
         // movsd xmm0, [rip+0]: F2 0F 10 05 00 00 00 00

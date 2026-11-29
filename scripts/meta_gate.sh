@@ -1,12 +1,11 @@
 #!/bin/bash
-# ===========================================================================
-# meta_gate.sh — 方案 §5 的 S−1 元判据：代理量到底能不能预测墙钟
+# meta_gate.sh — 的 S−1 元判据：代理量到底能不能预测墙钟
 #
 # 为什么必须先跑这个再谈任何机制：本机没有 PMU，我们只有三类静态代理（体量 KB、
 # 每步执行条数、每步 taken 分支）与一个墙钟比值。历史上「静态条数变好而墙钟变差」
 # 已经发生过不止一次（删 135 条 to-next jmp 慢 3.8%；R_RAW 11397 比 11366 慢）。如果
 # 代理与墙钟的秩相关立不住，后面每个阶段的「静态判据」都只是换个单位的墙钟，
-# 会形成方案第 4 轮指出的循环论证。所以这道判据放在所有机制之前：**不成立就先修判据。**
+# 会形成循环论证。所以这道判据放在所有机制之前：**不成立就先修判据。**
 #
 # 做法：用三根正交滴定砝码造出已知大小的扰动，联立解出三个斜率
 #   DCC_HANDLER_PAD=k  在臂标签**之前**插 k 个 nop ⇒ 只长体量，动态一条不执行
@@ -19,7 +18,7 @@
 # 判读：
 #   * ρ（预测 vs 实测的 Spearman 秩相关）≥ 0.8 ⇒ 代理可用，进入 S0；
 #   * |ρ| < 0.8 ⇒ 代理失效，**停在判据层**，不许开始任何机制；
-#   * |a| < 0.3 ms/KB ⇒ 前端不是瓶颈，方案 §3 的 P2/P3/P6 全部字节叙事预期收益归零，
+#   * |a| < 0.3 ms/KB ⇒ 前端不是瓶颈，全部字节叙事预期收益归零，
 #     必须重写每步预算（这一条与 `aa_layout.sh` 的既有阈值同口径，不要另立标准）。
 #
 # 用法:
@@ -29,7 +28,6 @@
 #   OUTDIR=/tmp/meta_gate  RAW=/tmp/meta_gate.raw
 # 口径：计时与判据全部走 scripts/ab_pair.sh（轮内配对 + median + 95%CI + 符号检验），
 # 本脚本不自己 best-of-N。绑核沿用 CPU=3（与 bench_lua_sqlite.sh 历史数据同口径）。
-# ===========================================================================
 set -o pipefail
 set -u
 
@@ -48,7 +46,7 @@ mkdir -p "$OUTDIR"
 die() { echo "meta_gate: $*" >&2; exit 1; }
 [ -x "$DCC" ] || die "DCC 不存在: $DCC（先 cargo build --release -j2）"
 
-# ---- 臂组：三根砝码各两档 + 组合验证臂 + FN_SHIFT 噪声对照 ----
+# 臂组：三根砝码各两档 + 组合验证臂 + FN_SHIFT 噪声对照
 if [ -z "${ARMSPEC:-}" ]; then
   ARMSPEC="pad32:DCC_HANDLER_PAD=32 pad128:DCC_HANDLER_PAD=128 exec2:DCC_EXEC_PAD=2 exec5:DCC_EXEC_PAD=5 take1:DCC_TAKEN_PAD=1 take3:DCC_TAKEN_PAD=3 mix:DCC_EXEC_PAD=2:DCC_TAKEN_PAD=2 null:DCC_FN_SHIFT=0 sh64:DCC_FN_SHIFT=64 sh256:DCC_FN_SHIFT=256"
 fi
@@ -63,7 +61,7 @@ knob_take() { # 取本臂的 DCC_TAKEN_PAD 值 = 每步多出的 taken 分支数
   case "$1" in *DCC_TAKEN_PAD=*) x="${1##*DCC_TAKEN_PAD=}"; echo "${x%%:*}";; *) echo 0;; esac
 }
 
-# ---- 造臂：只重编含大 switch/标签的那个 TU，再让 make 只重链接 ----
+# 造臂：只重编含大 switch/标签的那个 TU，再让 make 只重链接
 build_arm() { # $1=dst $2=env 串（可空）
   local dst="$1" envs="$2"
   if [ "$MODE" = sqlite ]; then
@@ -94,7 +92,7 @@ BB=$(sym_bytes "$OUTDIR/base"); BI=$(sym_insns "$OUTDIR/base")
 [ "${BB:-0}" -gt 0 ] || die "拿不到 $SYM 的大小（nm 里没这个符号？）"
 echo "base: $SYM bytes=$BB insns=$BI"
 
-# ---- 逐臂构建并记录三轴 ----
+# 逐臂构建并记录三轴
 : > "$OUTDIR/axes"
 for spec in $ARMSPEC; do
   name="${spec%%:*}"
@@ -110,7 +108,7 @@ for spec in $ARMSPEC; do
   printf "臂 %-8s env=[%s] bytes=%s insns=%s Δ条/步=%s Δtaken/步=%s\n" "$name" "$envs" "$b" "$i" "$x2" "$x3" >&2
 done
 
-# ---- 同场配对计时：base 是下标 0，gcc 作为漂移协变量一起跑 ----
+# 同场配对计时：base 是下标 0，gcc 作为漂移协变量一起跑
 GCC="${GCC:-/tmp/bench_lua_sqlite.txt.artifacts/lua_gcc_O2}"
 ARG_LUA=/tmp/fib.lua
 [ -f "$ARG_LUA" ] || { printf 'local function fib(n) if n<2 then return n end return fib(n-1)+fib(n-2) end print(fib(32))\n' > "$ARG_LUA"; }
@@ -128,7 +126,7 @@ echo "--- ab_pair: $ARMSTR"
 ARMS="$ARMSTR" R="$R" CPU="$CPU" BASE=0 RAW="$RAW" ARG="$RUNARG" \
   bash "$HERE/ab_pair.sh" "$MODE" | tee "$OUTDIR/ab.txt"
 
-# ---- 拟合三斜率 + Spearman ρ ----
+# 拟合三斜率 + Spearman ρ
 BB0=$(sym_bytes "$OUTDIR/base")   # ΔKB 的零点：必须是基准臂，不是第一个扰动臂
 echo "--- 拟合与秩相关（见下方表格）---"
 # 组装「臂下标 → 名字」的顺序（与 ab_pair 的 ARMS 顺序严格一致）

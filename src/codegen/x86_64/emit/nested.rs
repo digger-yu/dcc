@@ -1,5 +1,5 @@
 //! emit/nested.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -312,7 +312,7 @@ impl Codegen {
                 ));
             } else {
                 self.mov_imm(10, off as i128);
-                // lea r11, [r11 + r10] — P11 Bucket P typed Lea SIB.
+                // lea r11, [r11 + r10] — typed Lea SIB.
                 let insn = Insn::new(
                     X86_64Opcode::Lea {
                         dst: Operand::Reg(11, crate::codegen::shared::asm_operand::Width::B64),
@@ -365,7 +365,7 @@ impl Codegen {
             };
         } else {
             self.mov_imm(10, parent_off as i128);
-            // lea r11, [r11 + r10] — P11 Bucket P typed Lea SIB.
+            // lea r11, [r11 + r10] — typed Lea SIB.
             let insn = Insn::new(
                 X86_64Opcode::Lea {
                     dst: Operand::Reg(11, crate::codegen::shared::asm_operand::Width::B64),
@@ -501,7 +501,7 @@ impl Codegen {
                 ));
             } else {
                 self.mov_imm(10, off as i128);
-                // lea r11, [r11 + r10] — P11 Bucket P typed Lea SIB.
+                // lea r11, [r11 + r10] — typed Lea SIB.
                 let insn = Insn::new(
                     X86_64Opcode::Lea {
                         dst: Operand::Reg(11, crate::codegen::shared::asm_operand::Width::B64),
@@ -533,7 +533,7 @@ impl Codegen {
             self.emit_insn(&Insn::mov_rm_mem(false, width, reg, 11, parent_off as i32));
         } else {
             self.mov_imm(10, parent_off as i128);
-            // lea r11, [r11 + r10] — P11 Bucket P typed Lea SIB.
+            // lea r11, [r11 + r10] — typed Lea SIB.
             let insn = Insn::new(
                 X86_64Opcode::Lea {
                     dst: Operand::Reg(11, crate::codegen::shared::asm_operand::Width::B64),

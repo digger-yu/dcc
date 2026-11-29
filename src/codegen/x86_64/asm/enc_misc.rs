@@ -1,5 +1,5 @@
 //! asm/enc_misc.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -23,10 +23,10 @@ impl Codegen {
     ///
     /// AT&T 的 `mnemonic` + `mnemonic64` 两种写法都要认：内核
     /// `arch/x86/kernel/fpu/xstate.h` 把 `REX_SUFFIX` 在 x86-64 展开成 `"64"`，于是 ALTERNATIVE
-    /// 的原文与替代码是 `xsave64`/`xsaveopt64`/`xsavec64`/`xsaves64`/`xrstor64`/`xrstors64`；
+    /// 原文与替代码是 `xsave64`/`xsaveopt64`/`xsavec64`/`xsaves64`/`xrstor64`/`xrstors64`；
     /// `64` 后缀只多一个 REX.W（GAS 实测：`xsave64 (%rdx)` = `48 0f ae 32`，
     /// `xsave (%rax)` = `0f ae 20`）。没有这条编码时那一行会被静默丢弃，ALTERNATIVE 条目
-    /// 的原文长/替换长都算成 0，`vmlinux.o` 在 objtool 那关报 `empty alternative entry`。
+    /// 原文长/替换长都算成 0，`vmlinux.o` 在 objtool 那关报 `empty alternative entry`。
     pub(crate) fn emit_asm_xsave(&mut self, op: &AsmOperand, opcode: u8, ext: u8, rexw: bool) {
         let emit_mem = |c: &mut Self, disp: i32, base: u8, index: Option<u8>, scale: u8| {
             c.emit_insn(&Insn::raw(&[Self::rex(rexw, 0, index.unwrap_or(0), base), 0x0F, opcode]));

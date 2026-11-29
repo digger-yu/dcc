@@ -1,9 +1,7 @@
 // included from tests/integration.rs — not a standalone cargo target
 
-// =========================================================================
 // C++: Standard Library Extensions (filesystem / thread / mutex / chrono / expected /
 // flat_map / multi_index / regex / ranges / concepts / modules)
-// =========================================================================
 
 #[test]
 #[cfg(unix)]
@@ -32,7 +30,7 @@ fn cpp_thread_mutex() {
     let _ = fs::remove_file(_obj);
 }
 
-/// §7.4-B 判定：`tests/fixtures/cpp/condition_variable.cpp` 此前**零引用**，在此挂载。
+/// 判定：`tests/fixtures/cpp/condition_variable.cpp` 此前**零引用**，在此挂载。
 ///
 /// 为什么落 `cpp_stdlib.rs` 而不是 `cpp_lang.rs`：夹具的主体是**线程库面的类型名** ——
 /// `std::mutex` / `std::condition_variable` 在 dcc 里的替身 (`std::dccpp_mutex` /
@@ -98,7 +96,7 @@ fn cpp_expected() {
     let _ = fs::remove_file(_obj);
 }
 
-/// M52: `<flat_map>` 不仅要不报 "unknown class type: flat_map_ii", 夹具里的
+/// `<flat_map>` 不仅要不报 "unknown class type: flat_map_ii", 夹具里的
 /// 行为断言 (`at` / `key_at` / `contains` / `erase` / 排序不变量) 也必须成立:
 /// 夹具用 `return 1..13` 编码失败点, 所以这里链接并**运行**它, 要求退出码 0.
 #[test]

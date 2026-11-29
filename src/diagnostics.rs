@@ -1,5 +1,5 @@
 // src/diagnostics.rs - 精准错误诊断
-// 第一性原理: 错误必须精确到"字符位置",且必须可修复。
+// 错误必须精确到"字符位置",且必须可修复。
 // 每个 Diagnostic 携带 file/line/col/len,以及建议。
 //
 // 公共 API:
@@ -25,10 +25,29 @@ pub struct Span {
     pub len: u32,  // 字节长度,1-based
 }
 
+/// 空文件名的共享 `Arc<str>`。
+///
+/// `Arc<str>` 从 `&str` 构造要**分配**一次（`ArcInner` 头 + 数据），即使字符串是空的。
+/// `Span::point("", …)` 是「无位置」占位形态，被折叠占位节点、IR lowering、驱动层
+/// 合成节点大量使用：`fs/open.i` 单次 `-O2` 实测约 70 万次，16 B 尺寸类的分配里
+/// 有一大块就是它。名字是常量，缓存一份、之后只做引用计数增减即可。
+fn empty_file() -> Arc<str> {
+    static EMPTY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(|| Arc::from("")).clone()
+}
+
+fn file_arc(file: &str) -> Arc<str> {
+    if file.is_empty() {
+        empty_file()
+    } else {
+        file.into()
+    }
+}
+
 impl Span {
     pub fn point(file: &str, line: u32, col: u32) -> Self {
         Self {
-            file: file.into(),
+            file: file_arc(file),
             line,
             col,
             len: 1,
@@ -36,7 +55,7 @@ impl Span {
     }
     pub fn range(file: &str, line: u32, col: u32, len: u32) -> Self {
         Self {
-            file: file.into(),
+            file: file_arc(file),
             line,
             col,
             len,
@@ -145,9 +164,7 @@ impl Diagnostic {
     }
 }
 
-// ============================================================================
 // 颜色 / 格式 配置
-// ============================================================================
 
 /// 颜色策略 (--diagnostics-color / -fdiagnostics-color=)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,9 +252,7 @@ impl Default for DiagnosticsConfig {
     }
 }
 
-// ============================================================================
 // GitHub 风格（默认）
-// ============================================================================
 //
 // 格式:
 // ```text
@@ -286,9 +301,7 @@ impl fmt::Display for Diagnostic {
     }
 }
 
-// ============================================================================
 // 格式化器
-// ============================================================================
 
 /// GitHub 风格首行标签 (无 ANSI)
 fn gh_first_line(d: &Diagnostic) -> String {
@@ -407,9 +420,7 @@ pub fn render(d: &Diagnostic, fmt: FormatStyle) -> String {
     }
 }
 
-// ============================================================================
 // SARIF 2.1.0 输出
-// ============================================================================
 
 /// 把一组 diagnostic 渲染为 SARIF 2.1.0 JSON 字符串
 pub fn render_sarif(diags: &[Diagnostic]) -> String {
@@ -530,9 +541,7 @@ fn sarif_result(d: &Diagnostic) -> String {
     }
 }
 
-// ============================================================================
 // 模板树 (-fdiagnostics-show-template-tree)
-// ============================================================================
 //
 // 简单 C 前端没有真实模板;语义上为占位实现: 当开关开启且 msg 含
 // 尖括号嵌套（形如 `Foo<int, Bar<float>>`）时,在 hint 后面追加一个
@@ -642,9 +651,7 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     out
 }
 
-// ============================================================================
 // 终端输出
-// ============================================================================
 
 /// 旧 print() 入口保持不变：默认 GitHub + Always 颜色
 impl Diagnostic {

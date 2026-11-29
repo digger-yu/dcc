@@ -1,8 +1,8 @@
 // included from tests/integration.rs — not a standalone cargo target
 
-// ===== M17: C++ 修饰符与类型推导 (14 项) =====
+// C++ 修饰符与类型推导 (14 项)
 
-/// M17.0: auto 真类型推导 (int / StringLit / class)
+/// auto 真类型推导 (int / StringLit / class)
 #[test]
 #[cfg(unix)]
 fn cpp_auto_deduce() {
@@ -12,7 +12,7 @@ fn cpp_auto_deduce() {
     let _ = fs::remove_file(_obj);
 }
 
-/// M17.0: decltype(expr) 真类型查询
+/// decltype(expr) 真类型查询
 #[test]
 #[cfg(unix)]
 fn cpp_decltype() {
@@ -22,7 +22,7 @@ fn cpp_decltype() {
     let _ = fs::remove_file(_obj);
 }
 
-/// M17.0: decltype(auto) 变量类型推导
+/// decltype(auto) 变量类型推导
 #[test]
 #[cfg(unix)]
 fn cpp_decltype_auto() {
@@ -32,7 +32,7 @@ fn cpp_decltype_auto() {
     let _ = fs::remove_file(_obj);
 }
 
-/// M17.0: final / override 关键字
+/// final / override 关键字
 #[test]
 #[cfg(unix)]
 fn cpp_final_override() {
@@ -42,7 +42,7 @@ fn cpp_final_override() {
     let _ = fs::remove_file(_obj);
 }
 
-/// M17.0: friend 关键字 (lower 接受 friend 声明，不强求链接)
+/// friend 关键字 (lower 接受 friend 声明，不强求链接)
 #[test]
 #[cfg(unix)]
 fn cpp_friend() {
@@ -52,7 +52,7 @@ fn cpp_friend() {
     let _ = fs::remove_file(_obj);
 }
 
-/// M17.0: if constexpr 编译期分支
+/// if constexpr 编译期分支
 #[test]
 #[cfg(unix)]
 fn cpp_if_constexpr() {
@@ -62,7 +62,7 @@ fn cpp_if_constexpr() {
     let _ = fs::remove_file(_obj);
 }
 
-/// M17.0: 成员指针 obj.*ptr_to_member
+/// 成员指针 obj.*ptr_to_member
 #[test]
 #[cfg(unix)]
 fn cpp_member_ptr() {
@@ -72,7 +72,7 @@ fn cpp_member_ptr() {
     let _ = fs::remove_file(_obj);
 }
 
-/// M17.0: mutable 独立字段
+/// mutable 独立字段
 #[test]
 #[cfg(unix)]
 fn cpp_mutable() {
@@ -82,7 +82,7 @@ fn cpp_mutable() {
     let _ = fs::remove_file(_obj);
 }
 
-/// M27: mutable 成员 const 方法中可写
+/// mutable 成员 const 方法中可写
 #[test]
 #[cfg(unix)]
 fn cpp_mutable_const_method() {
@@ -92,7 +92,7 @@ fn cpp_mutable_const_method() {
     let _ = fs::remove_file(_obj);
 }
 
-/// M27: MemberStar/PtrMemberStar 真实字段类型解引
+/// MemberStar/PtrMemberStar 真实字段类型解引
 #[test]
 #[cfg(unix)]
 fn cpp_member_ptr_deref() {
@@ -102,7 +102,7 @@ fn cpp_member_ptr_deref() {
     let _ = fs::remove_file(_obj);
 }
 
-/// M27: typeid 动态 RTTI (多态类 vtable RTTI slot)
+/// typeid 动态 RTTI (多态类 vtable RTTI slot)
 #[test]
 #[cfg(unix)]
 fn cpp_typeid_dynamic_rtti() {
@@ -135,7 +135,7 @@ fn cpp_typeid_dynamic_rtti() {
     );
 }
 
-/// M27: 模板偏特化 specialization 排序
+/// 模板偏特化 specialization 排序
 #[test]
 #[cfg(unix)]
 fn cpp_template_specialization() {
@@ -145,7 +145,7 @@ fn cpp_template_specialization() {
     let _ = fs::remove_file(_obj);
 }
 
-/// M27: C++20 Modules ODR 检查
+/// C++20 Modules ODR 检查
 #[test]
 #[cfg(unix)]
 fn cpp_modules_odr() {
@@ -155,7 +155,7 @@ fn cpp_modules_odr() {
     let _ = fs::remove_file(_obj);
 }
 
-/// M17.0: new T[n] 数组分配 + operator new[]/delete[]
+/// new T[n] 数组分配 + operator new[]/delete[]
 #[test]
 #[cfg(unix)]
 fn cpp_new_array() {
@@ -165,7 +165,7 @@ fn cpp_new_array() {
     let _ = fs::remove_file(_obj);
 }
 
-/// M17.0: smoke 测试 (最小可工作 C++ 程序)
+/// smoke 测试 (最小可工作 C++ 程序)
 #[test]
 #[cfg(unix)]
 fn cpp_smoke() {
@@ -175,7 +175,7 @@ fn cpp_smoke() {
     let _ = fs::remove_file(_obj);
 }
 
-/// M17.0: typeid(e) vtable RTTI
+/// typeid(e) vtable RTTI
 #[test]
 #[cfg(unix)]
 fn cpp_typeid() {
@@ -185,7 +185,7 @@ fn cpp_typeid() {
     let _ = fs::remove_file(_obj);
 }
 
-/// M17.0: volatile 成员函数
+/// volatile 成员函数
 #[test]
 #[cfg(unix)]
 fn cpp_volatile_member() {
@@ -260,7 +260,7 @@ fn cpp_ssa_volatile_semantics() {
 #[test]
 #[cfg(unix)]
 fn cpp_template_nttp_member_use() {
-    // M53 任务 2: `template <int N> struct S { int n() const { return N; } };` ——
+    // `template <int N> struct S { int n() const { return N; } };` ——
     // 非类型形参在**成员函数体**里的替换 (曾在实例化时报 undeclared identifier: N),
     // 含括号常量表达式实参 `S<(2 + 5)>` 与多个实例并存.
     let src = include_str!("../fixtures/cpp/template_nttp_member_use.cpp");
@@ -270,7 +270,7 @@ fn cpp_template_nttp_member_use() {
 #[test]
 #[cfg(unix)]
 fn cpp_alias_template_expansion() {
-    // M53 任务 3: 别名模板展开 ([temp.alias]) —— `using X = ...` 含模板别名.
+    // 别名模板展开 ([temp.alias]) —— `using X = ...` 含模板别名.
     // `std::enable_if_t<cond, T>` / `std::conditional_t` / 限定名别名返回类型都
     // 必须在使用点展开成目标类型, 而不是当未知类型名.
     let src = include_str!("../fixtures/cpp/alias_template_expansion.cpp");
@@ -280,7 +280,7 @@ fn cpp_alias_template_expansion() {
 #[test]
 #[cfg(unix)]
 fn cpp_template_braced_init_var() {
-    // M53 任务 4: 类模板对象的花括号初始化 `wrap<int> x{5};` (曾被读成
+    // 类模板对象的花括号初始化 `wrap<int> x{5};` (曾被读成
     // `(wrap<int>) x < 5 ...` 比较表达式), 同时锁住反向情形: 未知类型名开头的
     // `l < r` 与 `if (n < 4) { ... }` 仍是表达式/复合语句 —— 消歧只用"已知类型名
     // 集合"这一真源.
@@ -291,7 +291,7 @@ fn cpp_template_braced_init_var() {
 #[test]
 #[cfg(unix)]
 fn cpp_template_nested_call_arg() {
-    // M53 任务 5: 嵌套函数模板调用 `pick(pick(5))` —— 实参本身是待实例化调用,
+    // 嵌套函数模板调用 `pick(pick(5))` —— 实参本身是待实例化调用,
     // 实例化工作表必须递归收内层 (modules 专家移交: 无模块的普通 TU 同样需要).
     let src = include_str!("../fixtures/cpp/template_nested_call_arg.cpp");
     cpp_std20_exit_code_cross_check("cpp-template-nested-call-arg", src);
@@ -300,7 +300,7 @@ fn cpp_template_nested_call_arg() {
 #[test]
 #[cfg(unix)]
 fn cpp_coroutine_std_qualified_awaiter_return() {
-    // M53 任务 7: promise 成员函数直接用**限定名**返回 awaiter
+    // promise 成员函数直接用**限定名**返回 awaiter
     // (`std::suspend_always initial_suspend()`), 不借道 typedef 绕法.
     // 走协程专用的三轮自洽 + stdout 对照骨架 (状态机对发射顺序敏感).
     let src = include_str!("../fixtures/cpp/coroutine_std_qualified_awaiter_return.cpp");
@@ -322,7 +322,7 @@ fn cpp_concept() {
     let src = include_str!("../fixtures/cpp/concept.cpp");
     let (out, _obj) = run_cpp_object_test("cpp-concept", src);
     assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
-    // M51: 夹具自带运行断言 `identity(42) == 42`. concept 约束被误判不满足
+    // 夹具自带运行断言 `identity(42) == 42`. concept 约束被误判不满足
     // (候选整体被 SFINAE 剔除) 或实例化丢失, 都只在链接/运行期暴露,
     // 所以必须真正跑起来, 而不只是"编译过".
     let code = host_link_cpp_object_and_run("cpp-concept", &_obj);
@@ -342,8 +342,8 @@ fn cpp_modules() {
     let _ = fs::remove_file(_obj);
 }
 
-/// P2.1: C++ `obj.*ptr_to_member` 和 `obj->*ptr_to_member` 解析
-/// + codegen (Section 6). 验证 dcc 解析器接受 `.*` 单 token
+/// C++ `obj.*ptr_to_member` 和 `obj->*ptr_to_member` 解析
+/// + codegen. 验证 dcc 解析器接受 `.*` 单 token
 ///   (lexer 产生 TokKind::DotStar) 和 `->*` (`->` + `*` 两 token),
 ///   并走 MemberStar / PtrMemberStar 路径.
 #[test]
@@ -359,10 +359,10 @@ fn cpp_member_ptr_dotstar() {
     );
 }
 
-/// P2.2: typeid(e) 真 RTTI 取类型 (Section 6). 验证 dcc lower
+/// typeid(e) 真 RTTI 取类型. 验证 dcc lower
 /// 阶段为 `typeid(T)` 静态路径和 `typeid(e)` 动态路径都生成
-/// `(&__dcc_ti_<class>)` 真实 typeinfo 符号 (M17.0 阶段实装),
-/// 而非 M8 简化版的 `((_ZTI*)(((void*)e)->__vptr + 0))` stub.
+/// `(&__dcc_ti_<class>)` 真实 typeinfo 符号 (已实装),
+/// 而非简化版的 `((_ZTI*)(((void*)e)->__vptr + 0))` stub.
 #[test]
 #[cfg(unix)]
 fn cpp_typeid_rtti() {
@@ -399,7 +399,7 @@ fn cpp_typeid_rtti() {
     );
 }
 
-/// Stage 7 任务 4: **非限定继承成员调用** (C++ [basic.lookup.unqual]/1 +
+/// **非限定继承成员调用** (C++ [basic.lookup.unqual]/1 +
 /// [class.member.lookup]/1): 成员函数体里的裸名字除词法作用域外必须沿
 /// 「本类 → 全部基类 (含虚基, 逐层)」查找, 且隐式 `this` 必须转换到
 /// **成员所属子对象** (非虚基 → 编译期偏移, 虚基 → vbtable 运行期偏移)。
@@ -480,7 +480,7 @@ fn cpp_derived_member_unqualified_lookup() {
     assert_eq!(dcc_exit, 0, "非限定继承成员调用 (单继承链 / MI 次基类 / 虚基类) 运行断言未通过");
 }
 
-/// Stage 7 任务 2: type_info 对象的 name() / before() 运行期语义.
+/// type_info 对象的 name() / before() 运行期语义.
 /// dcc 发射的 typeinfo 对象按 Itanium ABI 叠层 (偏移 0 = type_info 虚表槽,
 /// 偏移 8 = __name 指向 mangled 类型名字符串), 因此 `name()` 必须读到与 g++
 /// 在同一个 `_ZTI<T>` 对象上读到的同一个字符串; `before()` 则是该字符串的
@@ -553,11 +553,11 @@ fn cpp_typeid_rtti_name_before() {
     assert_eq!(dcc_exit, 0, "type_info name()/before() 运行断言未通过");
 }
 
-/// P2.3: C++ 模板实参语法 T<U> (Section 6 表格 模板实例化行).
-/// 验证 dcc cpp 解析器 `parse_mangle_type` (M18 阶段实装)
+/// C++ 模板实参语法 T<U>.
+/// 验证 dcc cpp 解析器 `parse_mangle_type` (已实装)
 /// 在 ident 后识别 `<` 触发 `MangleType::Template` 分支，接受
 /// `Holder<int>` / `Holder<Holder<int>>` (嵌套 >>视作两层 `>)
-/// 语法，不再走 M8 简化版对模板实参的剥离.
+/// 语法，不再走简化版对模板实参的剥离.
 #[test]
 #[cfg(unix)]
 fn cpp_template_arg_syntax() {
@@ -571,7 +571,7 @@ fn cpp_template_arg_syntax() {
     );
 }
 
-/// M18.x: 模板嵌套深度限制 - 正常深度 (≤ MAX_TEMPLATE_DEPTH)
+/// 模板嵌套深度限制 - 正常深度 (≤ MAX_TEMPLATE_DEPTH)
 /// 应在类型上下文 (形参) 与表达式上下文 (局部声明) 都能编译;
 /// 同时覆盖深层嵌套 `>>` 拆 token 的正确闭合 (template_depth.cpp).
 #[test]
@@ -587,11 +587,11 @@ fn cpp_template_depth_ok() {
     );
 }
 
-/// M18.x: 模板嵌套深度超限 (MAX_TEMPLATE_DEPTH + 1) 应报模板深度错误
+/// 模板嵌套深度超限 (MAX_TEMPLATE_DEPTH + 1) 应报模板深度错误
 /// (C0004), 而非挂起/栈溢出。
 #[test]
 #[cfg(unix)]
-/// M18.x: 模板深度限制验证 (正常深度 vs 超限深度的双向断言)
+/// 模板深度限制验证 (正常深度 vs 超限深度的双向断言)
 fn cpp_template_depth_limit_rejected() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -661,7 +661,7 @@ fn cpp_template_depth_limit_rejected() {
     );
 }
 
-/// M18.x: SFINAE 简化支持 - 匿名默认类型形参 (`typename = T`,
+/// SFINAE 简化支持 - 匿名默认类型形参 (`typename = T`,
 /// enable_if 惯用法) / 模板默认实参 / 多形参模板 (sfinae.cpp).
 /// 求值层 (enable_if 条件 / trait 检测) 由 feature_degrade.rs 单元测试覆盖.
 #[test]
@@ -674,7 +674,7 @@ fn cpp_sfinae_smoke() {
         "cpp_sfinae_smoke compile failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    // M51: 夹具自带运行断言 (匿名默认形参 / 默认模板实参 / 多形参推导).
+    // 夹具自带运行断言 (匿名默认形参 / 默认模板实参 / 多形参推导).
     // 候选被 SFINAE 误剔 or 重载选错都会改变运行结果, 因此必须实跑.
     let code = host_link_cpp_object_and_run("cpp-sfinae", &obj);
     let _ = fs::remove_file(&obj);
@@ -684,7 +684,7 @@ fn cpp_sfinae_smoke() {
     );
 }
 
-/// 零引用件处置判定（tests/fixtures/README.md §5）: `tests/fixtures/cpp/enhanced_sfinae.cpp` 此前**零引用**, 在此挂载。
+/// 零引用件处置判定（tests/fixtures/README.md）: `tests/fixtures/cpp/enhanced_sfinae.cpp` 此前**零引用**, 在此挂载。
 ///
 /// 为什么落 `cpp_lang.rs`: 按 `docs/test_coverage.md`「C++ ABI 五主题」的口径，
 /// 本夹具是模板语义, 不进 `cpp_abi_*`。具体地,
@@ -698,7 +698,7 @@ fn cpp_sfinae_smoke() {
 ///      dcc 方言。挂载时发现夹具**自身**缺 `is_floating_point<double>` 偏特化, 于是
 ///      `test_enable_if_float(3.14)` 在 g++ 与 dcc native 里都被 SFINAE 剔成"无可行候选",
 ///      已补齐 (见夹具头部注释)。
-///   2. [正] `dcc -fsyntax-only` 必须接受 —— parser/sema 认 M40 全部惯用法形态, 包括无名
+///   2. [正] `dcc -fsyntax-only` 必须接受 —— parser/sema 认全部惯用法形态, 包括无名
 ///      可变参数形参 `template<typename...>` 与 `void_t` 检测偏特化。
 ///   3. [正] `dcc --cxx-native=on -c` **成功**并产出目标文件。这条以前钉的是 E0500
 ///      `unsupported opaque declaration`, 根因不是"无名变参形参没 lowering", 而是
@@ -742,7 +742,7 @@ fn cpp_enhanced_sfinae_void_t_layer() {
         );
     }
 
-    // 2. dcc 前端接受全部 M40 惯用法形态。
+    // 2. dcc 前端接受全部惯用法形态。
     let syn = dcc_cmd()
         .arg("-fsyntax-only")
         .arg(&src_path)
@@ -888,7 +888,7 @@ int main() {
     let _ = std::fs::remove_dir_all(&ddir);
 }
 
-/// 零引用件处置判定（tests/fixtures/README.md §5）: `tests/fixtures/cpp/g11_template_templates.cpp` 此前**零引用**, 在此挂载。
+/// 零引用件处置判定（tests/fixtures/README.md）: `tests/fixtures/cpp/g11_template_templates.cpp` 此前**零引用**, 在此挂载。
 ///
 /// 为什么落 `cpp_lang.rs`（按 `docs/test_coverage.md`「C++ ABI 五主题」的口径，
 /// 模板相关不进 `cpp_abi_*`）: 夹具主体是**模板模板
@@ -2502,7 +2502,7 @@ fn cpp_new_arr_mangler() {
     );
 }
 
-/// P2.5: new T[n] 数组分配 (Section 6). 验证 dcc parser
+/// new T[n] 数组分配. 验证 dcc parser
 /// 在 `new T[n]` 形式下识别 `[` 触发 CppExpr::NewArr, lower
 /// 阶段 emit `((T*)mangle_op_new_array()(sizeof(T) * n))`, 即
 /// Itanium C++ ABI 数组分配符号 _Znam 调用。配合
@@ -2536,7 +2536,7 @@ fn cpp_coroutine_state_machine() {
 #[test]
 #[cfg(unix)]
 fn cpp_modules_bmf() {
-    // M26.4/M26.5: BMF 格式 + export/import 解析 + ODR 校验.
+    // BMF 格式 + export/import 解析 + ODR 校验.
     // fixture 是 `export module bmf_test;` 的接口单元:
     //   1) 编译时经 --emit-module-file 写出模块接口 (M / E F / E C 记录);
     //   2) 另起导入 TU 从该 BMF 回放声明 (只引用符号, 不重复定义);
@@ -2564,13 +2564,13 @@ fn cpp_modules_bmf() {
     assert!(text.starts_with("DCC_BMF_V1\n"), "magic: {}", text);
     assert!(text.contains("M bmf_test"), "{}", text);
     assert!(text.contains("E F add"), "{}", text);
-    // M28.3/M28.5/M28.6: `E C` 布局首 token 是 class/struct/union 标记,
+    // `E C` 布局首 token 是 class/struct/union 标记,
     // public 字段不写访问标记; `E F` 签名里带 mangled 链接名
     assert!(text.contains("E C Point @class int x; int y;"), "类布局: {}", text);
     assert!(text.contains("int _Z3addii(int, int)"), "mangled 签名: {}", text);
     assert!(!text.contains("main"), "main 不是模块导出: {}", text);
 
-    // 导入 TU: 声明自 BMF 回放 -> `add` 为外部引用 (M28.6: 按 mangled 名),
+    // 导入 TU: 声明自 BMF 回放 -> `add` 为外部引用 (按 mangled 名),
     // 本 TU 不重复定义
     let use_src = dir.join("use.cpp");
     fs::write(
@@ -2599,7 +2599,7 @@ fn cpp_modules_bmf() {
         defined
     );
 
-    // ODR 校验 (M28.6): 另一模块导出**同名同类但布局不同**的 `Point` ——
+    // ODR 校验 另一模块导出**同名同类但布局不同**的 `Point` ——
     // 这是真实 ODR 违例 (同类型在两个 TU 里布局不一致). 函数重载
     // (`add(int,int)` vs `add(int)`) 反而不再撞键: mangled 名不同 = 不同实体.
     let other_src = dir.join("other.cpp");
@@ -2651,7 +2651,7 @@ fn cpp_modules_bmf() {
 #[test]
 #[cfg(unix)]
 fn cpp_module_cross_tu_import() {
-    // M26.4: 跨 TU module import.
+    // 跨 TU module import.
     // 导出 TU (export module) 经 --emit-module-file 写出 BMF 接口;
     // 导入 TU (import mymod) 从 BMF 生成 extern 声明 + 类布局;
     // dcc -c 两个 TU 后 host gcc 链接运行.
@@ -2734,10 +2734,10 @@ int main() {
 #[test]
 #[cfg(unix)]
 fn cpp_module_import_not_found_diagnostic() {
-    // M28.1: `import foo;` 找不到 BMF 接口文件时必须给明确诊断 (旧行为是
+    // `import foo;` 找不到 BMF 接口文件时必须给明确诊断 (旧行为是
     // 静默当普通外部符号处理 -> 未声明实体全程不报错, ODR 冲突也就无从校验).
     // g++ -fmodules-ts 对照: `error: failed to read compiled module: ...` +
-    // 非零退出, 同样是硬诊断 (无逃生门), dcc 侧对应 E0104.
+    // 非零退出, 同样是硬诊断 (无绕过途径), dcc 侧对应 E0104.
     let dir = std::env::temp_dir().join(format!("dcc-mod-notfound-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let out = dcc_compile_module(
@@ -2771,7 +2771,7 @@ fn cpp_module_import_not_found_diagnostic() {
 #[test]
 #[cfg(unix)]
 fn cpp_module_cross_tu_private_access_rejected() {
-    // M28.3: BMF 现在逐成员记录访问级 (`E C` 布局里的 `@private` 尾标记,
+    // BMF 现在逐成员记录访问级 (`E C` 布局里的 `@private` 尾标记,
     // `E F` 尾部的 `@private`/`@protected`/`@const`), 导入端回放时还原
     // public/protected/private 与 const 限定. 跨 TU 访问 private/protected
     // 成员必须被拒, public/const 成员必须可用.
@@ -2857,15 +2857,15 @@ private:
 #[test]
 #[cfg(unix)]
 fn cpp_odr_conflict_rejected() {
-    // M26.5/M28.6: 两个模块导出**同一链接身份但定义不同**的实体, 同时 import
+    // 两个模块导出**同一链接身份但定义不同**的实体, 同时 import
     // 二者时 driver 必须报 E0103 ODR violations, 而不是静默生成代码.
     //
-    // 为什么改夹具: M28.6 把 ODR 比较键从源名切到 mangled 链接名后,
+    // 为什么改夹具: 把 ODR 比较键从源名切到 mangled 链接名后,
     // 旧形式 (`int foo()` vs `int foo(int)`) 是 `_Z3foov` / `_Z3fooi` ——
     // 两个不同的合法重载实体, 不该被拒 (见下面 cpp_odr_overload_not_conflict).
     // 现在用两种真实 ODR 违例:
     //   1) 同名同类 `Point` 但**布局不同** (字段数不同 -> 对象尺寸不同);
-    //   2) 同名同模板形参表 `Box<T>` 但**定义体不同** (M28.4 随 `E T` 带走原文,
+    //   2) 同名同模板形参表 `Box<T>` 但**定义体不同** (随 `E T` 带走原文,
     //      因而可比较). Itanium 不把返回类型编进 mangled 名, 同名的两个
     //      实体只能靠签名/布局文本才能区分.
     //
@@ -2924,7 +2924,7 @@ fn cpp_odr_conflict_rejected() {
 #[test]
 #[cfg(unix)]
 fn cpp_odr_overload_not_conflict() {
-    // M28.6: ODR 检测随 mangling 调整 —— `foo()` 与 `foo(int)` 分属两个
+    // ODR 检测随 mangling 调整 —— `foo()` 与 `foo(int)` 分属两个
     // 模块时不再“撞名”, 因为比较键是 mangled 链接名 (`_Z3foov` vs `_Z3fooi`).
     // 同时验证两个模块的发射符号名就是 mangled 名 (类名前缀不丢).
     // g++ -std=c++20 -fmodules-ts 对照: 同一夹具三 TU 全部编译通过 (exit 0).
@@ -2970,7 +2970,7 @@ fn cpp_odr_overload_not_conflict() {
 #[test]
 #[cfg(unix)]
 fn cpp_odr_identical_imports_ok() {
-    // M26.5: 两个模块导出同名同定义 (签名一致) 的 foo, 同时 import 不报错
+    // 两个模块导出同名同定义 (签名一致) 的 foo, 同时 import 不报错
     let dir = std::env::temp_dir().join(format!("dcc-odr-ok-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
 
@@ -3092,7 +3092,7 @@ T max_val(T a, T b) { return a > b ? a : b; }
     );
 }
 
-/// Phase 5.1: C++98 iostream - clog and ws manipulator
+/// C++98 iostream - clog and ws manipulator
 #[test]
 #[cfg(unix)]
 fn cpp98_iostream_clog_ws_compile() {
@@ -3130,7 +3130,7 @@ fn cpp98_iostream_clog_ws_compile() {
     );
 }
 
-/// Phase 5.2: C++98/11 implicit destructor noexcept
+/// C++98/11 implicit destructor noexcept
 #[test]
 #[cfg(unix)]
 fn cpp98_dtor_implicit_noexcept_compile() {
@@ -3140,7 +3140,7 @@ fn cpp98_dtor_implicit_noexcept_compile() {
     let _ = fs::remove_file(obj);
 }
 
-/// Phase 5.2/5.3: C++98 iterator_traits and iterator category tags
+/// C++98 iterator_traits and iterator category tags
 #[test]
 #[cfg(unix)]
 fn cpp98_iterator_traits_compile() {
@@ -3177,7 +3177,7 @@ fn cpp98_iterator_traits_compile() {
     );
 }
 
-/// Phase 6.5: C++11 using type alias (using Name = Type;)
+/// C++11 using type alias (using Name = Type;)
 #[test]
 #[cfg(unix)]
 fn cpp11_using_type_alias_compile() {
@@ -3187,7 +3187,7 @@ fn cpp11_using_type_alias_compile() {
     let _ = fs::remove_file(obj);
 }
 
-/// Phase 9: C++20 features (using enum, consteval, constinit, <span>, <concepts>, <compare>)
+/// C++20 features (using enum, consteval, constinit, <span>, <concepts>, <compare>)
 #[test]
 #[cfg(unix)]
 fn cpp20_features_compile() {
@@ -3197,7 +3197,7 @@ fn cpp20_features_compile() {
     let _ = fs::remove_file(obj);
 }
 
-/// Phase 10: C++23 features (<expected>, <flat_map>, <print>, <stdfloat>)
+/// C++23 features (<expected>, <flat_map>, <print>, <stdfloat>)
 #[test]
 #[cfg(unix)]
 fn cpp23_features_compile() {
@@ -3207,14 +3207,14 @@ fn cpp23_features_compile() {
     let _ = fs::remove_file(obj);
 }
 
-// ===== C++ Feature Keyword Checklist Validation =====
+// C++ Feature Keyword Checklist Validation
 
 /// Verify every entry in CPP_FEATURE_KEYWORDS is detected by has_cpp_feature.
 /// This prevents the recurring bug where new C++ feature test fixtures are
 /// added but the detection heuristic is not updated.
 #[test]
 fn cpp_feature_keywords_all_detected() {
-    // §5.2 规则 2: 子文件内不写 use / mod, 这里直接走全量路径名 (导入权归壳)。
+    // 规则 2: 子文件内不写 use / mod, 这里直接走全量路径名 (导入权归壳)。
     for &kw in dcc::cpp::lower::CPP_FEATURE_KEYWORDS {
         // Wrap keyword in spaces to simulate real source context.
         // For patterns already containing spaces (e.g. "class "),
@@ -3231,7 +3231,7 @@ fn cpp_feature_keywords_all_detected() {
 /// Verify namespace typedef handling is consistent between AST lower
 /// (qualify_name) and strip path (flatten :: to _).
 /// Both paths must produce the same flattened name for namespace typedefs.
-/// Stage 10.4: 仅在 `legacy-strip-debug` feature 下编译.
+/// 仅在 `legacy-strip-debug` feature 下编译.
 #[cfg(feature = "legacy-strip-debug")]
 #[test]
 fn cpp_namespace_typedef_qualify_name_consistent() {
@@ -3247,7 +3247,7 @@ fn cpp_namespace_typedef_qualify_name_consistent() {
     );
 }
 
-// ====== x86_64 后端缺陷清单收口 (缺陷 1-8) 的运行期对照 ======
+// x86_64 后端缺陷清单收口 (缺陷 1-8) 的运行期对照
 // 每条测试都指向一个真实失效形态, 夹具名即缺陷类别; 严禁在编译器或本文件
 // 按夹具名特判 (根因修复 + 单一真源, 见各实现处注释)。
 
@@ -3412,7 +3412,7 @@ fn cpp_multi_declarator_typedef() {
     cpp_std20_exit_code_cross_check("cpp-multi-declarator-typedef", src);
 }
 
-// ===== M54: C++ 嵌套循环 SSA→AST 重建栈溢出根因回归 =====
+// C++ 嵌套循环 SSA→AST 重建栈溢出根因回归
 // 旧缺陷: `rebuild_bb` 在循环内模式下不识别嵌套内层循环的 header (回边被
 // 当普通边递归), 任意两层 for/while 嵌套的 C++ 程序无限互递归直到栈溢出;
 // 修后又暴露出单 latch 循环体收集漏掉 `continue` 分支区域的第二层根因。
@@ -3459,7 +3459,7 @@ fn cpp_nested_loop_deep_stress_run() {
     cpp_std20_exit_code_cross_check("cpp-nested-loop-deep-stress", src);
 }
 
-// === M54: C++ 路径全局 / 命名空间作用域对象的建模与发射 ===
+// C++ 路径全局 / 命名空间作用域对象的建模与发射
 
 #[test]
 #[cfg(unix)]
@@ -3527,8 +3527,7 @@ fn cpp_global_object_symbol_sizes_in_object_file() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// G12: Variadic Templates + Parameter Packs
+// Variadic Templates + Parameter Packs
 //
 // 验证可变参数模板的解析和实例化。原 `tests/test_g12_variadic_templates.rs`
 // 独立 target 并入本主题文件（模板属语言面，与 ABI 差分主题 cpp_abi_* 不同源）。
@@ -3536,7 +3535,6 @@ fn cpp_global_object_symbol_sizes_in_object_file() {
 // 用例：真正让 `<print>`/`<tuple>` 整条命名空间退化成 Opaque 的是解析器对
 // `Args... args` / `args...` / `sizeof...(Args)` 的支持，这几个用例锁定 AST 形状，
 // 解析一旦退化 (变 Opaque / 形参丢包) 就会红。
-// ---------------------------------------------------------------------------
 
 /// 测试基础 variadic template 解析
 #[test]
@@ -3743,7 +3741,7 @@ fn test_parse_pack_expansion_and_sizeof_pack_ast_shape() {
     );
 }
 
-/// G22: 类模板体的 `member_access` 必须逐成员记录访问说明符 ——
+/// 类模板体的 `member_access` 必须逐成员记录访问说明符 ——
 /// 变参类模板 (`class Tuple { T... }`) 的私有实现成员如果被误判为
 /// public, sema 的访问检查就整体失效.
 #[test]
@@ -12415,10 +12413,12 @@ fn cpp_cc1_same_spelling_entities() {
 /// 第 18 轮（续 16）: **上下文关键字 `final` 作声明符名** ——
 /// 真源 `gcc/output.h:70` 的 `extern void final (rtx_insn *, FILE *, int);`。
 /// [lex.key]/1 把 `final`/`override` 定为「有特别含义的标识符」：只有
-/// virt-specifier 位置是关键字。修前顶层「函数 vs 变量」前瞻只认
+/// 类头与 virt-specifier 位置是关键字。修前顶层「函数 vs 变量」前瞻只认
 /// `TokKind::Ident`，`Kw(Final)` 在名字位被判成「既非函数亦非变量」⇒
 /// 整条降级 Opaque ⇒ `unsupported opaque declaration:  void final (…)`。
-/// 夹具同时钉住 virt-specifier 位（`int kind () final;`）仍是关键字。
+/// 夹具同时钉住 virt-specifier 位（`int kind () final;`）仍是关键字，以及
+/// `template<unsigned N, bool RESIZABLE = false> class int_range final : …`
+/// 的类头关键字与非类型默认实参（`int_range<4>::capacity()` 必须为 4）。
 #[test]
 #[cfg(unix)]
 fn cpp_cc1_contextual_final() {
@@ -12462,11 +12462,13 @@ fn cpp_cc1_adhoc_loc_if() {
 /// 的 `ASSIGNMENT_OPERATOR` 宏（`generic_wide_int::operator|=` 等）与
 /// `c/gimple-parser.cc` 的 `no match for 'operator|='`。
 ///
-/// 两条根因各钉一形：① 赋值家族不能改写成自由函数调用（写入语义），sema 的
+/// 三条根因各钉一形：① 赋值家族不能改写成自由函数调用（写入语义），sema 的
 /// 类候选表又看不到 `CppDecl::Template` ⇒ 必须先登记 D426 的成员物化需求；
 /// ② 类模板实例的成员运算符模板带 `class: Some(实例名)`，而 `decl_from` 只收
-/// `class: None` ⇒ `{实例}::operator|=` 从未登记。夹具要求产物逐值正确
-/// （注入的特化体真的执行）：两编译器都打印 `82 18`。
+/// `class: None` ⇒ `{实例}::operator|=` 从未登记；③ 真源的 `operator~` / `operator&`
+/// 是自由函数模板，native 只改写了二元模板，`~m_mask` 推不出类型（旧实现还会误推成
+/// `bool`）。夹具用独立 `mask_storage` 实例隔开已物化的 `operator|=`，并要求产物逐值
+/// 正确（注入的特化体真的执行）：两编译器都打印 `82 18 0`。
 #[test]
 #[cfg(unix)]
 fn cpp_cc1_wideint_operators() {
@@ -12481,13 +12483,144 @@ fn cpp_cc1_wideint_operators() {
 /// 不能因为「签名不唯一」被整条掐掉（`print_hex (wi, buf)`）；
 /// ③ `wide-int.h:1395` 目标类同元数构造按 [over.match.best]/2 的逐位等级取支配者
 /// （`extended_tree<128>` vs `<131072>`）；
-/// ④ `poly_int` + `wide_int_ref_storage` 的引用绑定（要物化临时量）。
-/// 两编译器逐值相同：`42 5 2 42 2 5 / 42 5`。
+/// ④ `poly_int` + `wide_int_ref_storage` 的引用绑定（要物化临时量）；
+/// ⑤ `value-range.h` 的成员调用实参转换，同类一元 `tree` 重载不能一并跳过；
+/// dot / arrow / 继承 / 非限定成员调用都要把 ref-storage 临时量转成 `wide_int`。
+/// 两编译器逐值相同：`42 5 2 42 2 5 / 42 5 / 42 5 42 5`。
 #[test]
 #[cfg(unix)]
 fn cpp_cc1_wideint_conv() {
     let src = include_str!("../fixtures/cpp/cc1_wideint_conv.cpp");
     cpp_gcc_cross_check("cpp-cc1-wideint-conv", src);
+}
+
+/// 默认实参候选按写出的实参前缀分级，不能落回同元数的不相容重载。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_defaulted_overload_prefix_rank() {
+    let src = r#"
+#include <stdio.h>
+struct tree_node { int value; };
+struct wide_int { int value; wide_int(int v) : value(v) {} };
+enum value_range_kind { VR_RANGE };
+int set(tree_node *type, tree_node *, value_range_kind = VR_RANGE) { return 1; }
+int set(tree_node *type, const wide_int &lo, const wide_int &hi,
+        value_range_kind = VR_RANGE) {
+    return type->value + lo.value * 10 + hi.value;
+}
+int free_call(tree_node *type) {
+    wide_int zero(7);
+    return set(type, zero, zero);
+}
+struct range {
+    int result;
+    range() : result(0) {}
+protected:
+    void set(tree_node *, tree_node *, value_range_kind = VR_RANGE) { result = 1; }
+public:
+    void set(tree_node *type, const wide_int &lo, const wide_int &hi,
+             value_range_kind = VR_RANGE) {
+        result = type->value + lo.value * 10 + hi.value;
+    }
+    void set_zero(tree_node *type) {
+        wide_int zero(7);
+        set(type, zero, zero);
+    }
+    void set_nodes(tree_node *type, tree_node *lo) {
+        set(type, lo);
+    }
+};
+int main() {
+    tree_node type = { 5 }, lo = { 2 };
+    range r;
+    r.set_zero(&type);
+    int member_default = r.result;
+    r.set_nodes(&type, &lo);
+    printf("%d %d %d %d\n", free_call(&type), member_default,
+           set(&type, &lo), r.result);
+    return 0;
+}
+"#;
+    cpp_gcc_cross_check("cpp-cc1-defaulted-overload-prefix-rank", src);
+}
+
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_member_class_to_pointer_viability() {
+    let src = r#"
+#include <stdio.h>
+struct tree_node { int value; };
+struct wide_ref {
+    int value;
+    wide_ref(int v) : value(v) {}
+};
+struct wide_int {
+    int value;
+    wide_int(const wide_ref &v) : value(v.value) {}
+};
+wide_ref make_wide_ref(int v) { return wide_ref(v); }
+struct pointer_source {
+    operator tree_node *() const { return 0; }
+};
+struct range {
+    bool contains_p(tree_node *) const { return true; }
+    bool contains_p(const wide_int &v) const { return v.value == 42; }
+    bool pointer_overload(tree_node *) const { return true; }
+    bool pointer_overload(int) const { return false; }
+    bool check_ref() { return contains_p(make_wide_ref(42)); }
+    bool check_pointer(pointer_source p) { return pointer_overload(p); }
+};
+int main() {
+    range r;
+    pointer_source p;
+    printf("%d %d\n", r.check_ref(), r.check_pointer(p));
+    return 0;
+}
+"#;
+    cpp_gcc_cross_check("cpp-cc1-member-class-to-pointer-viability", src);
+}
+
+/// 首参的更优 cv 匹配不能被次参数的 Inexact 抹掉。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_pointer_cv_overload_keeps_per_arg_rank() {
+    let src = r#"
+#include <stdio.h>
+struct ssa_use_operand_t { int value; };
+typedef ssa_use_operand_t *use_operand_p;
+struct phi_arg_d { ssa_use_operand_t imm_use; };
+struct gimple { int tag; };
+struct gphi : gimple { phi_arg_d args[1]; };
+
+inline phi_arg_d *gimple_phi_arg(gphi *gs, unsigned index) { return &gs->args[index]; }
+inline const phi_arg_d *gimple_phi_arg(const gphi *gs, unsigned index) { return &gs->args[index]; }
+inline const phi_arg_d *gimple_phi_arg(const gimple *gs, unsigned index) {
+    gphi *p = (gphi *)gs;
+    return &p->args[index];
+}
+inline phi_arg_d *gimple_phi_arg(gimple *gs, unsigned index) {
+    gphi *p = (gphi *)gs;
+    return &p->args[index];
+}
+
+inline use_operand_p gimple_phi_arg_imm_use_ptr(gimple *gs, int i) {
+    return &gimple_phi_arg(gs, i)->imm_use;
+}
+
+int main() {
+    gphi phi = {};
+    phi.args[0].imm_use.value = 42;
+    gimple *base = &phi;
+    const gimple *const_base = base;
+    use_operand_p p = gimple_phi_arg_imm_use_ptr(base, 0);
+    int derived = gimple_phi_arg(&phi, 0)->imm_use.value;
+    int mutable_base = gimple_phi_arg(base, 0)->imm_use.value;
+    int const_base_value = gimple_phi_arg(const_base, 0)->imm_use.value;
+    printf("%d %d %d %d\n", p->value, derived, mutable_base, const_base_value);
+    return 0;
+}
+"#;
+    cpp_gcc_cross_check("cpp-cc1-pointer-cv-overload-keeps-per-arg-rank", src);
 }
 
 /// 第 18 轮（续 44）: `poly_int` 的引用绑定与**实例类继承来的静态成员函数**调用。
@@ -12598,7 +12731,9 @@ fn cpp_cc1_gty_unused_attr() {
 /// `int_bit_position`：`((wi::to_offset (…) << 3) + wi::to_offset (…)).to_shwi ()`。
 /// 旧判据按名字整体交回 sema ⇒ 内建二元运算按类类型记账 ⇒ 隐式 `this` 处报
 /// `address of complex expression`；修后内层 `<<` 与外层 `+` 都改写成模板
-/// 实例调用，返回类型里的依赖成员别名在外层推导前折开。
+/// 实例调用，返回类型里的依赖成员别名在外层推导前折开。回归同时覆盖
+/// `binary_traits` 默认实参对 `int_traits` 偏特化常量的求值：必须保留主模板
+/// 的 `wi` 限定名，否则命名空间枚举不可见，SFINAE 会拒掉运算符模板。
 /// 两编译器逐值相同（rc=0）。
 #[test]
 #[cfg(unix)]
@@ -12960,6 +13095,110 @@ fn cpp_cc1_base_qualified_member_call() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// 限定 operator-id 调用必须命中声明的规范名，并保留成员调用的 this 调整与重载选定。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_qualified_operator_call() {
+    let src = r#"
+#include <stdio.h>
+struct Base
+{
+  int value;
+  int calls;
+  Base (): value (0), calls (0) {}
+  Base &operator= (const Base &src)
+  { value = src.value + 1; ++calls; return *this; }
+  Base &operator= (int n)
+  { value = n * 3; ++calls; return *this; }
+};
+
+struct Derived : Base
+{
+  int marker;
+  Derived (): marker (0) {}
+  Derived (const Derived &src): marker (0) { Derived::operator= (src); }
+  Derived &operator= (const Derived &src)
+  { Base::operator= (src); marker = src.marker + 1; return *this; }
+  Derived &operator= (int n)
+  { Base::operator= (n); marker = 0; return *this; }
+  void assign_base (const Base &src) { Base::operator= (src); }
+  void assign_int (int n) { Derived::operator= (n); }
+};
+
+int
+main ()
+{
+  Derived a;
+  a.value = 40;
+  a.marker = 7;
+  Derived b (a);
+  Derived c;
+  c.assign_base (b);
+  c.assign_int (4);
+  printf ("%d %d %d %d %d\n", b.value, b.marker, c.value, c.calls, c.marker);
+  return 0;
+}
+"#;
+    cpp_gcc_cross_check("cpp-cc1-qualified-operator-call", src);
+
+    let dir = std::env::temp_dir().join(format!("dcc-qualified-operator-neg-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let bad = "struct A { int x; A (): x (0) {}\n\
+               A &operator= (const A &src) { x = src.x; return *this; } };\n\
+               void f (const A &src) { A::operator= (src); }\n";
+    let sp = dir.join("neg.cpp");
+    fs::write(&sp, bad).expect("写负对照");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-std=c++14", "-c", "-o"])
+        .arg(dir.join("neg.o"))
+        .arg(&sp)
+        .output()
+        .expect("跑 dcc");
+    assert!(
+        !out.status.success(),
+        "自由函数里的限定非静态 operator= 必须被拒: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if harness::tool_exists("g++") {
+        let g = Command::new("g++")
+            .args(["-std=c++14", "-fsyntax-only"])
+            .arg(&sp)
+            .output()
+            .expect("跑 g++");
+        assert!(!g.status.success(), "负对照本身要 g++ 也拒绝");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 显式限定虚运算符调用是静态绑定；非限定调用仍必须走虚派发。
+#[test]
+#[cfg(unix)]
+fn cpp_qualified_virtual_operator_call_is_statically_bound() {
+    let src = r#"
+#include <stdio.h>
+extern "C" void __gxx_personality_v0 () {}
+struct V
+{
+  virtual int operator() (int n) { return n + 1; }
+  int qualified (int n) { return V::operator() (n); }
+  int unqualified (int n) { return (*this) (n); }
+};
+struct W : V
+{
+  int operator() (int n) override { return n + 10; }
+};
+int
+main ()
+{
+  W w;
+  printf ("%d %d\n", w.qualified (5), w.unqualified (5));
+  return 0;
+}
+"#;
+    cpp_gcc_cross_check("cpp-qualified-virtual-operator-call", src);
+}
+
 /// 第 18 轮（续 40）: using 声明经**成员 typedef/别名**解析基类名。
 ///
 /// 首错来自 `gcc/int-vector-builder.h:39`（GCC 15.3.0）的
@@ -12996,6 +13235,20 @@ fn cpp_cc1_using_base_alias() {
 fn cpp_cc1_tpl_static_test() {
     let src = include_str!("../fixtures/cpp/cc1_tpl_static_test.cpp");
     cpp_gcc_cross_check("cpp-cc1-tpl-static-test", src);
+}
+
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_function_template_full_spec() {
+    let src = include_str!("../fixtures/cpp/cc1_function_template_full_spec.cpp");
+    cpp_gcc_cross_check("cpp-cc1-function-template-full-spec", src);
+}
+
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_is_standard_layout() {
+    let src = include_str!("../fixtures/cpp/cc1_is_standard_layout.cpp");
+    cpp_gcc_cross_check("cpp-cc1-is-standard-layout", src);
 }
 
 /// 第 18 轮（续 41）: 整型 / 枚举实参交**指针**形参不可行 —— 重载集里那枚

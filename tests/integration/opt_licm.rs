@@ -1,6 +1,6 @@
 // included from tests/integration.rs — not a standalone cargo target
 
-// ===== LICM（循环不变式外提）执行级门禁 =====
+// LICM（循环不变式外提）执行级门禁
 //
 // 这一组测试补的是本项目门禁最大的空洞：`tests/integration/opt.rs` 里的 m16_*
 // 「优化测试」全部走 `run_compile_and_run`（零参数 = **-O0**），于是它们证明的是

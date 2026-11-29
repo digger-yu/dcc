@@ -16,7 +16,7 @@ if [[ -z "$COMPILE_LOG" || -z "$EXECUTE_LOG" ]]; then
     exit 1
 fi
 
-# ── 从日志中提取统计数据 ──
+# 从日志中提取统计数据
 # 匹配格式: total=N  pass=N  fail=N  skip=N
 parse_stats() {
     local log="$1"
@@ -39,7 +39,7 @@ parse_stats() {
     echo "${total:-0} ${pass:-0} ${fail:-0} ${skip:-0} ${na:-0}"
 }
 
-# ── 从日志中提取失败列表 ──
+# 从日志中提取失败列表
 parse_failures() {
     local log="$1"
     if [[ ! -f "$log" ]]; then
@@ -49,7 +49,7 @@ parse_failures() {
     grep -E '^\s+FAIL\s+' "$log" | sed 's/^\s*FAIL\s\+//' || true
 }
 
-# ── 从日志中提取跳过列表 ──
+# 从日志中提取跳过列表
 parse_skips() {
     local log="$1"
     if [[ ! -f "$log" ]]; then
@@ -59,7 +59,7 @@ parse_skips() {
     grep -E '^\s+SKIP\s+' "$log" | sed 's/^\s*SKIP\s\+//' || true
 }
 
-# ── 计算通过率 ──
+# 计算通过率
 calc_rate() {
     local total="$1" pass="$2"
     if [[ "$total" -eq 0 ]]; then
@@ -70,7 +70,7 @@ calc_rate() {
     awk "BEGIN { printf \"%.2f%%\", ($pass / $total) * 100 }"
 }
 
-# ── 仓库内文件的可点击链接 ──
+# 仓库内文件的可点击链接
 # Job Summary 里的相对链接按仓库根页面解析, `tests/skip/x.txt` 会被拼成
 # https://github.com/<owner>/<repo>/tests/skip/x.txt (缺 /blob/<sha>/),
 # 因此用 Actions 注入的环境变量拼绝对地址; 本地运行退回相对路径。
@@ -83,7 +83,7 @@ repo_blob_url() {
     fi
 }
 
-# ── 解析两组日志 ──
+# 解析两组日志
 read -r c_total c_pass c_fail c_skip c_na <<< "$(parse_stats "$COMPILE_LOG")"
 read -r e_total e_pass e_fail e_skip e_na <<< "$(parse_stats "$EXECUTE_LOG")"
 
@@ -97,13 +97,13 @@ c_rate=$(calc_rate "$c_total" "$c_pass")
 e_rate=$(calc_rate "$e_total" "$e_pass")
 g_rate=$(calc_rate "$g_total" "$g_pass")
 
-# ── 提取失败和跳过列表 ──
+# 提取失败和跳过列表
 compile_failures=$(parse_failures "$COMPILE_LOG")
 execute_failures=$(parse_failures "$EXECUTE_LOG")
 compile_skips=$(parse_skips "$COMPILE_LOG")
 execute_skips=$(parse_skips "$EXECUTE_LOG")
 
-# ── 输出 Markdown ──
+# 输出 Markdown
 echo "# GCC Torture Test Results"
 echo ""
 echo "## Summary"
@@ -117,7 +117,7 @@ echo ""
 echo "N/A = the case's \`{ dg-do ... { target ... } }\` names a non-host family (mips/arm/...);"
 echo "GCC's own testsuite does not run it on x86_64 either, so it is outside Total."
 
-# ── 失败列表 ──
+# 失败列表
 if [[ -n "$compile_failures" || -n "$execute_failures" ]]; then
     echo "## Failures"
     echo ""
@@ -142,7 +142,7 @@ else
     echo ""
 fi
 
-# ── 跳过列表 ──
+# 跳过列表
 if [[ -n "$compile_skips" || -n "$execute_skips" ]]; then
     echo "## Skipped Tests"
     echo ""

@@ -23,7 +23,7 @@ impl Codegen {
     ///
     /// 返回 `(symtab 索引, 需要并进 addend 的尾部位移)`；返回 `None` 时调用方必须
     /// **跳过这条重定位并让诊断说话** (诊断是 `Severity::Error`, 会在 `codegen::emit`
-    /// 的 fatal 检查处终止编译), 绝不拿 0 当兼底值继续往下发。
+    /// fatal 检查处终止编译), 绝不拿 0 当兼底值继续往下发。
     ///
     /// 位移剥解也放在这里 (`sym±N`, 见 [`split_sym_offset`])：内联 asm 的内存操作数与
     /// `.pushsection` 数据表达式都会把 `boot_cpu_data+114` 这种**整串**当成符号名交下来。
@@ -218,7 +218,7 @@ impl Codegen {
                     rodata_start + g.offset
                 };
                 // RIP 基准是指令尾：disp32 后面若还跟着立即数（`addl $imm, sym(%rip)`），
-                // 必须把尾字节数补上，否则有效地址整体多偏一个立即数长度（§5.28）。
+                // 必须把尾字节数补上，否则有效地址整体多偏一个立即数长度。
                 let tail = *self.pending_data_rel_tails.get(&disp32_pos).unwrap_or(&0) as u64;
                 let rip = self.entry + disp32_pos + 4 + tail;
                 let rel = (var_vaddr as i64) - (rip as i64);
@@ -254,6 +254,42 @@ impl Codegen {
                 };
                 let p = disp32_pos as usize;
                 self.code[p..p + 4].copy_from_slice(&(var_vaddr as u32).to_le_bytes());
+            }
+        }
+        // 修补内联 asm「符号位移 + 寄存器基址」（`sym(%rax)` / `16+sym(%rax)` /
+        // `sym(,%rdi,8)`）的 disp32：语义是符号的**绝对地址**（GAS 发
+        // R_X86_64_32S），不是 RIP 相对。ET_REL 由 `patch_local_jumps` 末尾发 32S
+        // 重定位；ET_EXEC 没有外部链接器，必须在这里直接求值写死 —— 漏掉就停留
+        // 编码期的占位 0，指令静默读错地址（与 SymDisp 走 `pending_data_rels`
+        // 在下方有同类ET_EXEC 结算构成对称）。
+        for (disp_pos, sym, addend) in std::mem::take(&mut self.pending_asm_abs32_rels) {
+            let vaddr = if let Some(g) = self.globals_raw.get(&sym) {
+                if g.is_tls {
+                    continue;
+                }
+                let base = if g.in_data_section { data_start } else { rodata_start };
+                Some(base + g.offset)
+            } else {
+                self.labels.get(&sym).map(|&off| self.entry + off)
+            };
+            match vaddr {
+                Some(v) => {
+                    let abs = (v as i64 + addend as i64) as u32;
+                    let p = disp_pos as usize;
+                    self.code[p..p + 4].copy_from_slice(&abs.to_le_bytes());
+                },
+                None => self.diagnostics.push(crate::diagnostics::Diagnostic {
+                    sev: crate::diagnostics::Severity::Error,
+                    code: "E1100",
+                    msg: format!(
+                        "unresolved symbol '{}' in inline asm absolute operand at \
+                         code+{:#x}: ET_EXEC mode cannot resolve external symbols",
+                        sym, disp_pos
+                    ),
+                    span: crate::diagnostics::Span::point("<link>", 0, 0),
+                    hint: Some("compile with -c or use host cc for linking".into()),
+                    source_line: None,
+                }),
             }
         }
         // 修补 TLS 变量 RIP-relative 引用（ET_EXEC .tdata 模板）
@@ -331,7 +367,7 @@ impl Codegen {
         }
     }
 
-    /// ET_REL Phase 3 (自 monolith compile_rel 尾部恢复): 符号表定稿后
+    /// ET_REL 重定位构建: 符号表定稿后
     /// 把所有 pending_* 引用转换为最终 ElfRela 条目 + init/fini_array 节
     /// + 自定义节重定位搬迁。由 compile_rel 在 collect_exec_symbols 后调用。
     pub fn emit_rel_relocations(
@@ -376,7 +412,8 @@ impl Codegen {
             // 同样可能引用 `sym±N` 这种内联 asm 写法（实测全树 417 处
             // `undefined reference to 'boot_cpu_data+100'`，站点在 `main.o:(.altinstr_aux+0x2)`）。
             // 剥位移已收进 [`reloc_sym_index`] 本身，这里只需把它返回的位移并进 addend。
-            let Some((sym_idx, sym_off)) = self.reloc_sym_index(&rel.symbol, ".rela<custom section>")
+            let Some((sym_idx, sym_off)) =
+                self.reloc_sym_index(&rel.symbol, ".rela<custom section>")
             else {
                 continue;
             };
@@ -407,7 +444,7 @@ impl Codegen {
             }
         }
 
-        // Phase 3: 构建重定位 (使用正确的符号索引)
+        // 构建重定位 (使用正确的符号索引)
         //
         // 节符号 (`.rodata` / `.data`) 由 rel_symbols 在对应节非空时才创建, 所以
         // 不在这里统一提前解析: 没有字符串/浮点引用时 `.rodata` 本就可以不存在,
@@ -535,7 +572,7 @@ impl Codegen {
             // PLT（由 ld 为 IFUNC 生成 PLT 条目 + 一条 `R_X86_64_IRELATIVE`）。
             // 实测 gcc 13.3 对 `static` + target_clones 也发 `R_X86_64_PLT32 fstatic - 4`
             // （符号表里 `fstatic` 是 IFUNC LOCAL），所以「LOCAL 就用 PC32」这条启发
-            // 式对 IFUNC 不成立。（取数过程见 docs/wp_ifunc_real_fix.md）
+            // 式对 IFUNC 不成立。
             let rel_type = if is_local && !is_ifunc {
                 R_X86_64_PC32
             } else {
@@ -607,7 +644,8 @@ impl Codegen {
         // (sym + elem_off) - rip 地址.
         for (disp32_pos, var_name, elem_off) in std::mem::take(&mut self.pending_data_rels_with_off)
         {
-            let Some((sym_idx, sym_off)) = self.reloc_sym_index(&var_name, "global var PC32 (elem)")
+            let Some((sym_idx, sym_off)) =
+                self.reloc_sym_index(&var_name, "global var PC32 (elem)")
             else {
                 continue;
             };
@@ -701,7 +739,7 @@ impl Codegen {
             }
         }
 
-        // P1-6: 解析 data 节 64 位符号引用重定位
+        // 解析 data 节 64 位符号引用重定位
         for (data_off, var_name, custom_sec, rel_type, addend) in
             std::mem::take(&mut self.pending_data64_rels)
         {
@@ -727,11 +765,10 @@ impl Codegen {
                 SlotSec::Data => self.data_relocations.push(relocation),
             }
         }
-        // static local 跳转表（`static void *tbl[] = {&&L, …}`）里指向本 TU 文本标号的槽：
-        // 标号是 `.Ll_<func>_<name>` 内部标号，按 GAS 约定不进 symtab，所以发
-        // R_X86_64_64 时符号取 `.text` 节符号、addend 填标号在 `.text` 内的偏移。
-        // 从前的消费点只有 ET_EXEC 的绝对地址回填（`resolve()`），`-c` 产物里这些槽
-        // 恒为 0 —— 链出的可执行文件一跳表就跳进 0 地址。
+        // data 节里指向本 TU **文本标号**（static local 跳转表 `&&label`）的
+        // 64 位槽。`.Ll_*` 按 GAS 约定不进 symtab（`referenced_reloc_symbols` 排除
+        // `.L` 前缀），所以符号取 `.text` **节符号**（st_value=0），addend 填标号在
+        // 代码段内的偏移 —— 与 `pending_data_rodata_rels` 对字符串字面量同一手法。
         for (data_off, label_name, addend) in std::mem::take(&mut self.pending_data_textlabel_rels)
         {
             let Some(&label_off) = self.labels.get(&label_name) else {
@@ -914,12 +951,7 @@ impl Codegen {
         let move_ranges: Vec<(u64, u64, usize, u64)> = custom_func_ranges
             .iter()
             .map(|(_, emitted_start, emitted_size, sec_idx, sec_off)| {
-                (
-                    *emitted_start,
-                    *emitted_size as u64,
-                    *sec_idx as usize,
-                    *sec_off,
-                )
+                (*emitted_start, *emitted_size as u64, *sec_idx as usize, *sec_off)
             })
             .chain(self.pushsection_code_ranges.iter().copied())
             .collect();
@@ -966,7 +998,7 @@ impl Codegen {
             }
         }
 
-        // 解析内部跳转 (本地标签) 已全部完成 (patch_local_jumps 在 Phase 2
+        // 解析内部跳转 (本地标签) 已全部完成 (patch_local_jumps 在建表
         // 前), 现在把最终机器码覆盖到自定义节副本并将 .text 原位置 NOP。
         // (自 monolith compile_rel 尾部恢复: 缺失时 .fixup 等可执行
         // pushsection 节只有对齐填充, 真实代码留在 .text。)
@@ -1166,10 +1198,7 @@ mod tests {
         cg.sym_index.insert(".rodata".to_string(), 2);
         cg.sym_index.insert(".data".to_string(), 4);
         assert_eq!(cg.reloc_sym_index(".rodata", "string literal PC32"), Some((2, 0)));
-        assert_eq!(
-            cg.reloc_sym_index(".data", "ubsan OutOfBoundsData PC32"),
-            Some((4, 0))
-        );
+        assert_eq!(cg.reloc_sym_index(".data", "ubsan OutOfBoundsData PC32"), Some((4, 0)));
         assert!(cg.diagnostics.is_empty(), "unexpected: {:?}", error_codes(&cg));
     }
 
@@ -1181,14 +1210,8 @@ mod tests {
     fn trailing_symbol_offset_is_stripped_and_returned_as_addend_delta() {
         let mut cg = x86();
         cg.sym_index.insert("boot_cpu_data".to_string(), 11);
-        assert_eq!(
-            cg.reloc_sym_index("boot_cpu_data+114", "global var PC32"),
-            Some((11, 114))
-        );
-        assert_eq!(
-            cg.reloc_sym_index("boot_cpu_data-0x10", "pending code reloc"),
-            Some((11, -16))
-        );
+        assert_eq!(cg.reloc_sym_index("boot_cpu_data+114", "global var PC32"), Some((11, 114)));
+        assert_eq!(cg.reloc_sym_index("boot_cpu_data-0x10", "pending code reloc"), Some((11, -16)));
         // 整名命中优先：即使 symtab 里真有个带位移的名字也不该被拆。
         cg.sym_index.insert("weird+8".to_string(), 12);
         assert_eq!(cg.reloc_sym_index("weird+8", "data 64-bit symbol R_64"), Some((12, 0)));

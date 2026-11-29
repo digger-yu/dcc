@@ -1,6 +1,6 @@
 /* 跨函数 DCE「同名两条 FuncDecl」夹具（内核形状）。
  *
- * 背景（`report/linux71-dcc-fulltree-build-2026-10-28.md` §3.17）：全树链接曾报
+ * 背景：全树链接曾报
  * 231 处 `undefined reference to 'btf_id_cmp_func'`。形状是内核里
  *
  *     include/linux/btf.h:514   static inline bool btf_id_set_contains(...)
@@ -17,7 +17,7 @@
  *
  * 判据为什么是「symtab 里不许有名为 cmp_fn 的 UND 条目」而不是「重定位必须绑定到
  * 定义」：`cmp_fn` 是 static（内部链接），按 C/ELF 语义它**任何**未定义引用都是错的；
- * 而「本 TU 到底要不要为没人调用的 inline 发体」是体积策略，将来会改（见 §10 成本
+ * 而「本 TU 到底要不要为没人调用的 inline 发体」是体积策略，将来会改（见成本
  * 模型项）。绑在「重定位必须指到定义」上会让那个正交改动误红这个缺陷用例。
  *
  * `probe` 那条真实调用路径用来证明语义没坏：比较函数必须真的跑过（`cmp_calls > 0`），

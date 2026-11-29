@@ -1,5 +1,5 @@
 // src/mmap_io.rs - ADR-006: Unix mmap 零拷贝读源，Windows 回退 read
-// 第一性原理: 大文件预处理不必先复制到堆；映射只读私有页即可。
+// 大文件预处理不必先复制到堆；映射只读私有页即可。
 
 use std::io::{self, Read};
 use std::path::Path;

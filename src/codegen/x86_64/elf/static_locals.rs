@@ -144,7 +144,7 @@ impl Codegen {
         // `disptab`）此前只能运行时初始化 —— 函数**每次被调用**都把整张表重填一遍
         // （60 个 opcode = ~120 条 `lea+mov`）。fib(32) 约 7M 次调用 ≈ 8.4 亿条
         // 指令，实测占 dcc/gcc 性能差距的约四分之一。数据节 + 链接期重定位是 GCC
-        // 的做法（`.data.rel.ro`），零运行时代价。
+        // 做法（`.data.rel.ro`），零运行时代价。
         //
         // 嵌套函数属主一律退回旧路：它的初始化式可能引用**父函数**的标签，而预注册期
         // 没有 `local_labels` 事实，算不准命名空间（算错就是指向别的函数的跳转表）。
@@ -152,7 +152,7 @@ impl Codegen {
         let has_label_ref = info
             .init
             .as_ref()
-            .map_or(false, |e| Self::init_contains_label_addr(e));
+            .is_some_and(Self::init_contains_label_addr);
         let label_owner_ok = has_label_ref
             && !self.nested_func_parent.contains_key(&info.owner_func)
             && !info.owner_func.is_empty();
@@ -160,10 +160,10 @@ impl Codegen {
             true // 由下面的初始化发射成败决定（失败则回退 BSS + 运行时初始化）
         } else if initialized && !has_label_ref {
             let init = info.init.as_ref().unwrap();
-            if Self::static_brace_list(init).is_some() {
+            // 花括号初始化表与字符串字面量都先按 DAT 试一次（真正的可行性由
+            // `global_init_bytes` 在下面兜底）。
+            if Self::static_brace_list(init).is_some() || matches!(init, Expr::String { .. }) {
                 true // 尝试, 可能失败
-            } else if matches!(init, Expr::String { .. }) {
-                true
             } else {
                 let is_float = info.ty.is_real_float();
                 global_init_bytes(init, sz, is_float, &info.ty).is_some()
@@ -196,6 +196,8 @@ impl Codegen {
         // &&label 的情况 (label_owner_ok 仅为 &&label 的编译期静态化判断服务)。
         let prev_owner = self.static_local_label_owner.take();
         self.static_local_label_owner = Some(info.owner_func.clone());
+        let prev_self = self.static_local_init_self.take();
+        self.static_local_init_self = Some((info.source_name.clone(), info.mangled_name.clone()));
         // 尝试写入初始值
         let has_init = if use_data {
             if let Some(init) = &info.init {
@@ -305,6 +307,7 @@ impl Codegen {
             false
         };
         self.static_local_label_owner = prev_owner;
+        self.static_local_init_self = prev_self;
         if !has_init {
             if use_data {
                 self.data_section.resize(self.data_section.len() + sz, 0);

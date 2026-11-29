@@ -1,4 +1,4 @@
-// 补齐 GCC 预定义宏 (M19)
+// 补齐 GCC 预定义宏 
 // 验证 __amd64__/__amd64/__x86_64/__k8__/__k8/__x86_64__/__USER_LABEL_PREFIX__/
 // __VERSION__/__SEG_GS/__SEG_FS 全部已预定义。
 //

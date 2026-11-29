@@ -39,7 +39,7 @@ fn struct_size_rounds_up_to_alignment() {
             field_packed: false,
         },
     ];
-    assert_eq!(Type::Struct("s".into(), Arc::new(fields), 8, false).size(), 24);
+    assert_eq!(Type::Struct("s".into(), Arc::new(fields), 8, false, false).size(), 24);
 }
 
 #[test]
@@ -68,7 +68,7 @@ fn union_size_rounds_up_to_alignment() {
             field_packed: false,
         },
     ];
-    assert_eq!(Type::Union("u".into(), Arc::new(fields), 8, false).size(), 16);
+    assert_eq!(Type::Union("u".into(), Arc::new(fields), 8, false, false).size(), 16);
 }
 
 #[test]
@@ -97,12 +97,12 @@ fn packed_struct_size_uses_observed_alignment() {
             field_packed: false,
         },
     ];
-    let ty = Type::Struct("packed".into(), Arc::new(fields), 1, false);
+    let ty = Type::Struct("packed".into(), Arc::new(fields), 1, false, false);
     assert_eq!(ty.align(), 1);
     assert_eq!(ty.size(), 5);
 }
 
-// ===== QualifierFlags 测试 =====
+// QualifierFlags 测试
 
 #[test]
 fn qualflags_default_is_empty() {
@@ -173,7 +173,7 @@ fn qualflags_display_empty_is_blank() {
     );
 }
 
-// ===== QualType 测试 =====
+// QualType 测试
 
 #[test]
 fn qualtype_new_wraps_type_with_no_quals() {
@@ -303,7 +303,7 @@ fn tfield(name: &str, ty: Type, offset: usize) -> Field {
 }
 
 fn tstruct(name: &str, fields: Vec<Field>) -> Type {
-    Type::Struct(name.into(), Arc::new(fields), 8, false)
+    Type::Struct(name.into(), Arc::new(fields), 8, false, false)
 }
 
 /// 具名聚合相等 = 名义同一律：同一个 tag「先前向声明、后补全」的两份副本必须是同一
@@ -319,7 +319,7 @@ fn named_struct_equality_is_nominal_across_completion() {
 
     let other = tstruct("irq_data", vec![]);
     assert_ne!(incomplete, other, "不同 tag 名不得相等");
-    let union_of_same_name = Type::Union("irq_desc".into(), Arc::new(vec![]), 8, false);
+    let union_of_same_name = Type::Union("irq_desc".into(), Arc::new(vec![]), 8, false, false);
     assert_ne!(incomplete, union_of_same_name, "struct 与 union 是不同类型");
 }
 

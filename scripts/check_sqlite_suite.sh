@@ -1,5 +1,4 @@
 #!/bin/bash
-# ===========================================================================
 # scripts/check_sqlite_suite.sh — SQLite 官方 TCL 套件（gcc 基线 vs dcc 各档）
 #
 # 判据:
@@ -17,9 +16,9 @@
 #       4 INCOMPLETE    只有「没跑到汇总行」这一类问题，且**无新增失败名**。
 #                     历史上这一档是为了容住「dcc 在 quick.test 中途 SIGSEGV」那族
 #                     缺陷（最后一个已在 2026-10-27 修完：四档都能跑到汇总行，见
-#                     docs/dcc-lua-sqlite-build-verify-report.md §4.4）。今天再出现
+#                     docs/dcc-lua-sqlite-build-verify-report.md）。今天再出现
 #                     rc=4 就是新问题，必须看日志，而不是当已知项吞掉；把它归 exit 1
-#                     的话，超时/机器抖动也会判红，所以仍留一档，由调用方决定当黄当红。
+#                     话，超时/机器抖动也会判红，所以仍留一档，由调用方决定当黄当红。
 #                     中途停止本身依旧在日志与汇总表里点名（SUITE-INCOMPLETE / INCOMPLETE）。
 #
 # 为什么必须非 root: test/attach.test 的 attach-6.2 会把文件 chmod 0000 再
@@ -49,7 +48,6 @@
 #   LEVELS="0 1 2 3" bash scripts/check_sqlite_suite.sh
 #   LEVELS="0,1,2,3" bash scripts/check_sqlite_suite.sh   # 逗号同样接受
 #   SUITE="test/quick.test test/veryquick.test" bash scripts/check_sqlite_suite.sh
-# ===========================================================================
 set -o pipefail
 
 DCC=${DCC:-/root/dcc/target/release/dcc}
@@ -69,7 +67,7 @@ BUILD_ONLY=${BUILD_ONLY:-0}
 mkdir -p "$OUT" || exit 1
 # 与 check_lua_suite_diff.sh 共用同一把机器级独占锁：两个官方套件测试用例脚本都靠墙钟/CPU
 # 才能稳定（套件里 recoverfault/timeout 一类用例对机器负载敏感），并发互跑会把对方
-# 的基线污染成假红。整段跑完之前独占机器。
+# 基线污染成假红。整段跑完之前独占机器。
 #
 # `DCC_GATE_LOCK_HELD=1` 表示调用方（同一台机器上的上层脚本）**已经**持着这把锁：
 # 此时不得再抢（flock 同文件会让子进程死等，父进程在等子进程返回 ⇒ 自锁）。锁的
@@ -101,7 +99,7 @@ die() {
   exit 2
 }
 
-# ---- 列表入参归一 ---------------------------------------------------------
+# 列表入参归一
 # SUITE / LEVELS 既可能来自命令行 env（习惯写空格分隔），也可能来自 CI 的
 # workflow_dispatch 输入框（人手很容易写成 "0,1,2,3"）。而 `for L in $LEVELS` 只按
 # 空白切词：逗号版整串变成一个档，最后拼给编译器的是 `-O0,1,2,3`，dcc 报
@@ -137,7 +135,7 @@ for L in $LEVELS; do
   esac
 done
 
-# ---- 依赖检查 -------------------------------------------------------------
+# 依赖检查
 case "${BASH_VERSINFO[0]:-0}" in
   '' | 0 | 1 | 2 | 3) die "bash >= 4 required" ;;
 esac
@@ -165,7 +163,7 @@ say "run: SUITE='$SUITE' LEVELS='$LEVELS'"
 # 或中途把 target/release/dcc 换掉，都能靠这一行查出「证据不是同一个编译器出的」。
 say "compiler: $DCC sha256=$(sha256sum "$DCC" | awk '{print $1}')"
 
-# ---- 工作副本 + 降权 ------------------------------------------------------
+# 工作副本 + 降权
 WORK="$OUT/run"
 rm -rf "$WORK"
 mkdir -p "$WORK" || die "cannot create $WORK"
@@ -425,7 +423,7 @@ for L in $LEVELS; do
   fi
 done
 
-# ---- 汇总 -----------------------------------------------------------------
+# 汇总
 say ""
 say "=== summary ==="
 say "$(printf '%-12s %-10s %-10s %s' tag build fails-new status)"
@@ -442,7 +440,7 @@ if [ "$fails" -eq 0 ] && [ "$incomplete" -eq 0 ]; then
   exit 0
 fi
 if [ "$fails" -eq 0 ]; then
-  say "RESULT: INCOMPLETE ($incomplete 档没跑到汇总行，无新增失败名 — 中途停止，需查原因；本轮起四档均应能跑到汇总行，见报告 §4.4)"
+  say "RESULT: INCOMPLETE ($incomplete 档没跑到汇总行，无新增失败名 — 中途停止，需查原因；本轮起四档均应能跑到汇总行)"
   exit 4
 fi
 say "RESULT: FAIL ($fails issue(s))"

@@ -325,7 +325,7 @@ const CASES: &[ErrorCase] = &[
         extra_args: &[],
         fixture_ext: "c",
     },
-    // §5.11 那一族静默错绑的 fail-closed 闸门：同一条 asm 的两个输出不得落到
+    // 那一族静默错绑的 fail-closed 闸门：同一条 asm 的两个输出不得落到
     // 同一块存储（不走 E0311 的「编不出来」透传通道，那里会附一个 `--asm-fallback=gas`
     // 的提示，而错的是绑定不是编码器）。
     ErrorCase {
@@ -1083,9 +1083,7 @@ fn diagnostic_format_has_location_and_caret() {
     assert!(normalized.contains("hint:"));
 }
 
-// ============================================================================
 // -fdiagnostics-* 选项回归
-// ============================================================================
 
 /// 颜色策略: -fdiagnostics-color=never 必须剥掉所有 ANSI 转义
 #[test]

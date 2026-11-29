@@ -5,7 +5,7 @@
 //! - 使用 abi_layout 提供的布局描述符
 //! - 不生成临时 C 文件，不走 C parser
 //!
-//! 当前阶段: Stage 3 基础 lowering。
+//! 当前阶段: 基础 lowering。
 //! 支持: 基本类型、变量、二元运算、赋值、调用、成员访问、
 //! 取址/解引用、类型转换、控制流 (if/while)。
 
@@ -25,7 +25,7 @@ use crate::ssa::{BasicBlock, Function, Inst, InstKind, Operand, Phi, SsaVar, Ter
 /// `switch` 语句的标签收集结果: `(常量 case 值 → 目标 BB 名, default 目标 BB 名)`。
 type SwitchTargets = (Vec<(i128, String)>, Option<String>);
 
-// === LowerIrOutput ===
+// LowerIrOutput
 
 /// vtable 数据条目
 #[derive(Debug, Clone)]
@@ -92,7 +92,7 @@ pub struct LowerIrOutput {
     pub builtin_typeinfos: Vec<crate::cpp::typeinfo_mangling::BuiltinTypeinfoSymbols>,
 }
 
-// === zero-cost EH: 作用域模型 ===
+// zero-cost EH: 作用域模型
 
 /// 一条清理动作。
 #[derive(Debug, Clone)]
@@ -627,11 +627,11 @@ pub fn symbol_link_name(symbols: &[CxxSymbol], sym: &CxxSymbol) -> String {
     symbol_link_name_with_plan(symbols, sym, None, None)
 }
 
-/// Stage 10.1: 与 [`symbol_link_name`] 同语义, 但在模块 TU 上下文里
+/// 与 [`symbol_link_name`] 同语义, 但在模块 TU 上下文里
 /// 优先走 [`crate::cpp::modules::ModuleLinkagePlan::mangled_name_of`] 反查的
 /// mangled 名; 非模块 TU 或不在改名表里时与原版完全等价。
 ///
-/// `mangled_override` 非空时短路直接返回 (供 Stage 10.5 等需要「显式
+/// `mangled_override` 非空时短路直接返回 (供需要「显式
 /// 链接名覆盖」的接入点使用)。
 pub fn symbol_link_name_with_plan(
     symbols: &[CxxSymbol],
@@ -639,7 +639,7 @@ pub fn symbol_link_name_with_plan(
     mangled_override: Option<&str>,
     plan: Option<&crate::cpp::modules::ModuleLinkagePlan>,
 ) -> String {
-    // Stage 10.1: 如果是模块 TU 且存在反向映射, 使用 mangled 名
+    // 如果是模块 TU 且存在反向映射, 使用 mangled 名
     if let Some(plan) = plan {
         let backend_name = symbol_link_name(symbols, sym);
         if let Some(mangled) = plan.mangled_name_of(&backend_name) {
@@ -767,7 +767,7 @@ fn free_function_has_rival(symbols: &[CxxSymbol], sym: &CxxSymbol, sig: &str) ->
 /// 一级, 同名重载 (`S::S()` 与 `S::S(int)`) 因此得到**同一个**链接名 ——
 /// 两个定义被链接器合并成一个, 另一个静默消失 (实测 `S s; S t(2);` 打出
 /// `491541736 2` 而不是 `1 2`: 默认构造的定义被 `S(int)` 覆盖, 无参调用
-/// 跑进了带参实现) 。C++ 里重载的身份就是「名字 + 参数类型序列 + const」,
+/// 跑进了带参实现)。C++ 里重载的身份就是「名字 + 参数类型序列 + const」,
 /// 所以这里按同一口径编码。
 ///
 /// 零参数不产生后缀, 与已有单重载类的名字完全兼容。
@@ -869,7 +869,7 @@ fn type_sig(symbols: &[CxxSymbol], ty: &CxxType) -> String {
     }
 }
 
-// === LowerIrError ===
+// LowerIrError
 
 /// Lowering 错误
 #[derive(Debug, Clone)]
@@ -891,7 +891,7 @@ impl std::fmt::Display for LowerIrError {
 
 impl std::error::Error for LowerIrError {}
 
-// === IrLowerer ===
+// IrLowerer
 
 /// IR Lower
 pub struct IrLowerer<'a> {
@@ -1037,7 +1037,7 @@ impl<'a> IrLowerer<'a> {
         }
     }
 
-    /// 发射 this-adjust thunk 作为真实函数符号 (Stage 5/6)。
+    /// 发射 this-adjust thunk 作为真实函数符号。
     ///
     /// 一个 thunk 就是 Itanium ABI 里 vtable 槽实际指向的入口: 把 `this`
     /// 从基类子对象调回最终覆写者期望的子对象, 再尾调用实现。以前
@@ -1210,7 +1210,7 @@ impl<'a> IrLowerer<'a> {
         self.output
     }
 
-    // --- helpers ---
+    // helpers
 
     fn get_symbol(&self, id: SymbolId) -> Result<&CxxSymbol, LowerIrError> {
         self.symbols
@@ -1316,7 +1316,7 @@ impl<'a> IrLowerer<'a> {
             || matches!(sym.ty, CxxType::Function { .. })
     }
 
-    // === type conversion: CxxType -> ast::Type ===
+    // type conversion: CxxType -> ast::Type
 
     /// 把 C++ 类型降到 ast::Type（ABI 降级后）。
     pub fn lower_type(&self, ty: &CxxType) -> Result<Type, LowerIrError> {
@@ -1390,7 +1390,7 @@ impl<'a> IrLowerer<'a> {
                 }
                 // dcc ast::Type 没有单独的函数类型，用指针表示
                 // 这里降级为 void* 指针（函数指针的 ABI 表示）
-                // TODO(Stage 4): 引入 Proper function type
+                // TODO: 引入 Proper function type
                 Ok(Type::Ptr(Box::new(QualType::new(Type::Void))))
             },
             CxxType::Class(id) => {
@@ -1598,9 +1598,9 @@ impl<'a> IrLowerer<'a> {
         if already {
             let empty = std::sync::Arc::new(Vec::new());
             return Ok(if is_union {
-                Type::Union(name, empty, align, false)
+                Type::Union(name, empty, align, false, false)
             } else {
-                Type::Struct(name, empty, align, false)
+                Type::Struct(name, empty, align, false, false)
             });
         }
 
@@ -1658,15 +1658,15 @@ impl<'a> IrLowerer<'a> {
         let fields_arc = Arc::new(fields);
 
         if is_union {
-            Ok(Type::Union(name, fields_arc, align, false))
+            Ok(Type::Union(name, fields_arc, align, false, false))
         } else {
-            Ok(Type::Struct(name, fields_arc, align, false))
+            Ok(Type::Struct(name, fields_arc, align, false, false))
         }
     }
 
     /// 递归收集类及其所有基类的字段，展平成单一字段列表。
     /// 基类字段按基类偏移重新计算最终偏移。
-    /// Stage 6: 也包含虚基类字段。
+    /// 也包含虚基类字段。
     ///
     /// 展平顺序与偏移全部由布局层 ([`ClassAbi::flatten_fields`]) 决定，
     /// 这里只把 `FlatField` 翻译成 `ast::Field`（补上类型）。
@@ -1751,7 +1751,7 @@ impl<'a> IrLowerer<'a> {
 
     /// 检查字段是否属于某个基类（非当前类自身字段）。
     fn field_belongs_to_base(&self, _class_id: ClassId, _field_name: &str) -> Option<ClassId> {
-        // Stage 4 简化：字段展平后统一通过 MemberLoad 访问，
+        // 简化：字段展平后统一通过 MemberLoad 访问，
         // 不需要区分是否属于基类。
         None
     }
@@ -2413,7 +2413,7 @@ fn stores_bool(ty: &CxxType) -> bool {
 fn ir_ty_is_aggregate(ty: &Type) -> bool {
     matches!(
         ty,
-        Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)
+        Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
     )
 }
 
@@ -2583,7 +2583,7 @@ fn type_size(ty: &Type) -> u64 {
         Type::Array(inner, crate::ast::ArraySize::Const(n)) => type_size(&inner.base) * (*n as u64),
         Type::Array(_, _) => POINTER_SIZE,
         Type::Vector(inner, n) => type_size(&inner.base) * (*n as u64),
-        Type::Struct(_name, fields, _align, _) => {
+        Type::Struct(_name, fields, _align, _, _) => {
             let mut max_end: u64 = 0;
             for f in fields.iter() {
                 let fsize = type_size(&f.ty);
@@ -2594,7 +2594,7 @@ fn type_size(ty: &Type) -> u64 {
             }
             max_end.max(1)
         },
-        Type::Union(_name, fields, _align, _) => {
+        Type::Union(_name, fields, _align, _, _) => {
             let mut max_size: u64 = 0;
             for f in fields.iter() {
                 let fsize = type_size(&f.ty);
@@ -2614,7 +2614,7 @@ fn type_size(ty: &Type) -> u64 {
     }
 }
 
-// === Function lowerer ===
+// Function lowerer
 
 /// 一个 `switch` 的 `case`/`default` 标签 → 入口块名 **精确** 映射。
 ///
@@ -2683,7 +2683,7 @@ struct FuncLowerer<'a, 'b> {
     label_map: HashMap<String, String>,
     /// init_list 临时变量计数器
     init_list_counter: u32,
-    /// M53: 引用形参绑定右值时物化的临时量计数器 (每个函数独立)
+    /// 引用形参绑定右值时物化的临时量计数器 (每个函数独立)
     ref_temp_counter: u32,
     /// `D645`/`D556`/`D646` [class.temporary]/3: 这一层由**降级侧**物化、还没走到全表达式末的
     /// 类临时量。能走到这里的前提是「源本身没有槽」—— sema 已物化的临时量在
@@ -2701,7 +2701,7 @@ struct FuncLowerer<'a, 'b> {
     temp_seq: u32,
     /// 短路求值 (`&&` / `||`) 结果变量的全局序号, 每个函数独立
     logical_seq: u32,
-    // === zero-cost EH 状态 (每个函数独立) ===
+    // zero-cost EH 状态 (每个函数独立)
     /// EH 清理链, 由外向内; 既含存活对象的清理项也含 `try` 的 handler 组。
     eh_chain: Vec<EhChainEntry>,
     /// 语句 -> 该语句执行完后进入清理集合的清理单元 (构造完成点)。
@@ -2993,7 +2993,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         }
     }
 
-    // === BB helpers ===
+    // BB helpers
 
     fn unique_bb(&mut self, prefix: &str) -> String {
         let name = format!("{}.{}", prefix, self.bb_counter);
@@ -3109,7 +3109,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         self.ssa.blocks.get_mut(&bb).unwrap().insts.push(inst);
     }
 
-    // === SSA var helpers ===
+    // SSA var helpers
 
     fn fresh_var(&mut self, base: &str, ty: Type) -> SsaVar {
         let base = self.dedup_base(base, &ty);
@@ -3195,7 +3195,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // D525: 地址只求一次 —— 标量臂 (写后交回) 与聚合臂 (整宽拷贝) 共用这一枚。
         let ptr_ty = Type::Ptr(Box::new(QualType::new(ty.clone())));
         let addr = self.lower_sym_addr(lname, ptr_ty);
-        if matches!(ty, Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)) {
+        if matches!(ty, Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)) {
             // [expr.ass]/1 整体赋值: 聚合赋值在后端已是一条按宽度整体拷贝
             // (`ssa::expr_rebuild::store_pointee_ty` 保留 `Struct`/`Union` 指型,
             // D126/D580 放开), 唯一要求是**地址带着聚合指型** —— 与
@@ -3263,7 +3263,10 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         deliver_addr: bool,
     ) -> Result<Operand, LowerIrError> {
         use UnaryOp::*;
-        if matches!(ty, Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)) {
+        if matches!(
+            ty,
+            Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
+        ) {
             return Err(LowerIrError::Unsupported(
                 "increment/decrement of static aggregate object".to_string(),
             ));
@@ -3377,7 +3380,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         }
     }
 
-    // === expression lowering ===
+    // expression lowering
 
     /// 降低表达式，返回一个 Operand（如果表达式有值）。
     fn lower_expr(&mut self, expr_id: HirExprId) -> Result<Operand, LowerIrError> {
@@ -3459,7 +3462,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 //
                 // 一律经地址访问, 三条规则都建立在「引用表达式的 ABI 表示就是
                 // 所指对象的地址」(与 lower_object_lvalue_addr / lower_address_of
-                // 的判定同源) 上:
+                // 判定同源) 上:
                 //   1. 表达式类型是 `T&`/`T&&` (如 `ostream& cout(){ static ostream
                 //      os; return os; }`): 值就是对象地址, 发 `&lname`;
                 //   2. 聚合 (class/union/数组) 按对象使用: 直接以全局符号名充当
@@ -3519,7 +3522,9 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         ));
                     }
                     match lowered_ty {
-                        Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _) => {
+                        Type::Array(_, _)
+                        | Type::Struct(_, _, _, _, _)
+                        | Type::Union(_, _, _, _, _) => {
                             // 聚合对象本体: 名字即全局符号 (见上面规则 2)
                             return Ok(Operand::Var(SsaVar {
                                 base: lname,
@@ -3555,8 +3560,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         let ty = self.lowerer.lower_type(&sym_ty)?;
                         match ty {
                             Type::Array(_, _)
-                            | Type::Struct(_, _, _, _)
-                            | Type::Union(_, _, _, _) => {
+                            | Type::Struct(_, _, _, _, _)
+                            | Type::Union(_, _, _, _, _) => {
                                 return Ok(Operand::Var(var.clone()));
                             },
                             _ => {},
@@ -3937,7 +3942,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             .ok_or_else(|| LowerIrError::Internal(format!("body {} not found", id.0)))
     }
 
-    // --- binary ops ---
+    // binary ops
 
     /// 把**已经降好两侧操作数**的二元运算发射成一条 `Bin` (结果临时值)。
     ///
@@ -4173,7 +4178,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     kind => {
                         let val_is_aggregate = matches!(
                             result_ty,
-                            Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)
+                            Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
                         );
                         match mem_lvalue_incdec_form(kind, val_is_aggregate) {
                             Some(mem) => self.lower_incdec_mem(mem, op, result_ty, deliver_addr),
@@ -4213,7 +4218,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // volatile 标量局部变量: 走内存路径 (load -> op -> store)
         if sym_is_volatile {
             match &ty {
-                Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _) => {},
+                Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _) => {},
                 _ => {
                     let addr =
                         self.fresh_syn("vaddr", Type::Ptr(Box::new(QualType::new(ty.clone()))));
@@ -4784,7 +4789,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         }))
     }
 
-    // --- assignment ---
+    // assignment
 
     /// D508 [expr.ass]/1: 赋值表达式的结果是「左侧在赋值之后的值」。存储型臂
     /// (`Dereference` / `UnaryOp{Deref}` / `FieldAccess` / `Index`) 交回的就是这里那一枚:
@@ -5298,7 +5303,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 let mut volatile_slot: Option<Operand> = None;
                 if sym_is_volatile {
                     match &ty {
-                        Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _) => {},
+                        Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _) => {},
                         _ => {
                             let addr = self
                                 .fresh_var("vaddr", Type::Ptr(Box::new(QualType::new(ty.clone()))));
@@ -6009,7 +6014,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // (含聚合元素/字段、`ast_bin_op` 认不出的算子) 一律逐字退回上面的分解。
         let val_is_aggregate = matches!(
             result_ty,
-            Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)
+            Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
         );
         // D525 [expr.ass]/1: 复合赋值的结果同样是左侧那枚 lvalue —— 与 `lower_assign`
         // 问同一座判据, 各臂只在它为真时改交地址。
@@ -6078,7 +6083,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         self.lower_assign(lhs_id, Operand::Var(value))
     }
 
-    // --- call ---
+    // call
 
     /// 取函数符号的**显式形参类型表** (单一真源: sema 的 `CxxType::Function.params`)。
     ///
@@ -6264,7 +6269,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         Ok(Operand::Var(dest))
     }
 
-    /// M53: 把一个**已算好的标量值**存进一个新物化的局部临时量, 返回它的地址.
+    /// 把一个**已算好的标量值**存进一个新物化的局部临时量, 返回它的地址.
     ///
     /// 这是 `f(7)` 绑定 `const int&` 缺的那一步: 之前直接把值 7 塞进指针槽,
     /// 被调函数解引用地址 7 -> SIGSEGV (`std::flat_map` 夹具里每条
@@ -6905,7 +6910,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         self.compute_member_ptr(ptr, offset, result_ty)
     }
 
-    // --- field access ---
+    // field access
 
     fn lower_field_access(
         &mut self,
@@ -8168,7 +8173,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         }
     }
 
-    // --- address of / dereference ---
+    // address of / dereference
 
     /// D91: 成员左值的**字段地址** (`&o.f` / `&p->f`): 对象基址 + 字段偏移。
     ///
@@ -8528,7 +8533,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         Ok(Operand::Var(dest))
     }
 
-    // --- cast ---
+    // cast
 
     /// 降级显式转换。
     ///
@@ -8582,7 +8587,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         Ok(Operand::Var(dest))
     }
 
-    // --- base cast (non-virtual inheritance) ---
+    // base cast (non-virtual inheritance)
 
     /// 非虚基类转换 lowering。
     /// 派生类指针/引用 → 基类指针/引用：加上 base offset。
@@ -8677,7 +8682,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         Ok(Operand::Var(dest))
     }
 
-    // --- vbase adjust (virtual inheritance) ---
+    // vbase adjust (virtual inheritance)
 
     /// 虚基类调整 lowering。
     /// 从派生类指针调整到虚基类指针：从 vtable 中读取 vbase offset，然后加到 this 指针上。
@@ -8861,7 +8866,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         Ok(Operand::Var(dest))
     }
 
-    // --- dynamic_cast ---
+    // dynamic_cast
 
     /// `typeid(e)` 的动态路径 (Itanium ABI)。
     ///
@@ -9154,7 +9159,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         }))
     }
 
-    // --- construct / destroy ---
+    // construct / destroy
 
     /// 构造函数实参交付的**唯一**真源: 引用形参走 [`lower_call_arg`] (具名引用取值、
     /// 可坐实左值取址、右值物化临时量), 非引用形参逐字走 `lower_expr`。
@@ -9436,7 +9441,6 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
     // ==================================================================
     // zero-cost EH: 作用域栈 / 受保护调用 / 落地垫
-    // ==================================================================
 
     /// 函数作用域入口: 预扫「哪些局部量需要在异常路径清理」及其进出界语句。
     ///
@@ -10015,7 +10019,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         let void_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
         let fn_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
 
-        // --- rethrow: `throw;` ---
+        // rethrow: `throw;`
         let Some(obj_id) = object else {
             // `throw;` 走 `__cxa_rethrow`, 而且**必须**照普通抛出一样受本帧剩余
             // action 链保护 (与 `_Unwind_Resume` 不同): 重抛的异常要被**同一帧更
@@ -10132,7 +10136,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             },
             // 编码不出来 (依赖类型等): 传 null。`__cxa_throw` 会照原样把异常
             // 递出去, 任何 typed catch 都不匹配 —— 与「该类型不可被命名捕获」
-            // 的语义一致, 且 `catch (...)` 仍然有效。
+            // 语义一致, 且 `catch (...)` 仍然有效。
             None => Operand::Int(0),
         };
         let dtor_operand = self.eh_exception_dtor_operand(ty, fn_ptr_ty.clone());
@@ -10183,7 +10187,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         self.lower_sym_addr(dtor_name, fn_ptr_ty)
     }
 
-    // --- new / delete ---
+    // new / delete
 
     /// new 表达式 lowering。
     ///
@@ -11636,7 +11640,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         }
     }
 
-    // === statement lowering ===
+    // statement lowering
 
     fn lower_stmt(&mut self, stmt_id: HirStmtId) -> Result<(), LowerIrError> {
         let stmt = self.get_stmt(stmt_id)?;
@@ -12764,13 +12768,12 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     /// 生成的形状与 g++ 产物逐块对齐 (对照样本 `tmp_eh/nested.cpp`):
     ///
     /// ```text
-    /// ; 正常路径
+    /// 正常路径
     ///   <try body>            ; 体内每个可能抛出的调用都被登记成 invoke
     ///   goto try_end
-    /// ; 落地垫区 (只由 unwinder 按 LSDA call-site 区间进入)
+    /// 落地垫区 (只由 unwinder 按 LSDA call-site 区间进入)
     /// eh_lp.N:  <对象, selector> = [%rax, %rdx]
     ///           if (selector == <本 try 的 handler 索引>) goto catch_i
-    ///           ...
     ///           goto eh_resume
     /// catch_i:  p = __cxa_begin_catch(exc_object); <绑定参数>; <catch 体>
     ///           __cxa_end_catch(); goto try_end
@@ -13011,7 +13014,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         None
     }
 
-    // --- ctor initializer lowering ---
+    // ctor initializer lowering
 
     /// 构造函数：基类初始化。
     fn lower_ctor_init_base(
@@ -13150,7 +13153,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     /// 多继承时每个基类子对象都有自己的 vptr，需要分别设置。
     ///
     /// `complete = false` (基子对象构造 C2 / 析构) 时跳过 `complete_only`
-    /// 的 vptr: 那些是虚基子对象的 secondary vbptr, 只有在构造完整对象时
+    /// vptr: 那些是虚基子对象的 secondary vbptr, 只有在构造完整对象时
     /// 才能用最派生类的 secondary vbtable 写入。
     fn lower_set_vtable_ptr(
         &mut self,
@@ -13575,7 +13578,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         Ok(Operand::Var(dest))
     }
 
-    // === main function lowering ===
+    // main function lowering
 
     fn lower_body(&mut self, body_id: HirBodyId) -> Result<(), LowerIrError> {
         let body = self.get_body(body_id)?.clone();
@@ -13824,7 +13827,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     }
 }
 
-// === helper traits/functions ===
+// helper traits/functions
 
 impl Operand {
     fn into_var(self) -> Option<SsaVar> {
@@ -13904,7 +13907,7 @@ fn dummy_span() -> Span {
     Span::point("<hir>", 1, 1)
 }
 
-// === IrLowerer: function lowering entry point ===
+// IrLowerer: function lowering entry point
 
 impl<'a> IrLowerer<'a> {
     fn lower_function(&mut self, func: &HirFunction) -> Result<Function, LowerIrError> {
@@ -13914,7 +13917,7 @@ impl<'a> IrLowerer<'a> {
     }
 }
 
-// === tests ===
+// tests
 
 #[cfg(test)]
 mod tests {
@@ -15618,7 +15621,7 @@ mod tests {
         }
     }
 
-    // === Stage 4: 非虚继承 lowering 测试 ===
+    // 非虚继承 lowering 测试
 
     /// 创建一个简单的继承层次：Base { x: int }, Derived : Base { y: int }
     /// 返回 (hir, symbols, base_class_id, derived_class_id)
@@ -15769,7 +15772,7 @@ mod tests {
         let derived_ty = lowerer.lower_type(&CxxType::Class(derived_id)).unwrap();
 
         match derived_ty {
-            Type::Struct(name, fields, align, _) => {
+            Type::Struct(name, fields, align, _, _) => {
                 assert_eq!(name, "Derived");
                 assert_eq!(align, 4);
                 // 展平后应该有 2 个字段：x (base) + y (derived)
@@ -16677,7 +16680,7 @@ mod tests {
         );
     }
 
-    // === Stage 5: 虚函数调用 & vptr 测试 ===
+    // 虚函数调用 & vptr 测试
 
     /// 构造一个有虚函数的简单类的 ABI（使用 ItaniumAbiCalculator）
     fn make_virtual_class_abi(
@@ -17306,7 +17309,7 @@ mod tests {
             Type::Complex(Box::new(QualType::new(Type::Double))),
             Type::Vector(Box::new(QualType::new(Type::Int)), 4),
             Type::Array(Box::new(QualType::new(Type::Int)), crate::ast::ArraySize::Const(3)),
-            Type::Struct("P".to_string(), std::sync::Arc::new(Vec::new()), 4, false),
+            Type::Struct("P".to_string(), std::sync::Arc::new(Vec::new()), 4, false, false),
         ];
         for t in no_zero {
             assert!(zero_scalar_operand(&t).is_none(), "{t:?} 给不出类型正确的零值");
@@ -17711,11 +17714,13 @@ mod tests {
                 std::sync::Arc::new(Vec::new()),
                 4,
                 false,
+                false,
             ),
             Type::Union(
                 "U".to_string(),
                 std::sync::Arc::new(Vec::new()),
                 4,
+                false,
                 false,
             ),
             Type::Array(Box::new(QualType::new(Type::Int)), ArraySize::Const(2)),

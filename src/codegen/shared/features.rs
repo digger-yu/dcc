@@ -1,5 +1,5 @@
 // src/codegen/features.rs - FeatureSet and Feature enum definitions
-// 第一性原理：显式声明每个架构的能力，避免"静默 no-op"或虚假宣称支持
+// 显式声明每个架构的能力，避免"静默 no-op"或虚假宣称支持
 
 /// Feature flags for codegen capabilities
 ///
@@ -192,7 +192,7 @@ impl FeatureSet {
                 Feature::Dwarf(4),
                 // 2026-10 本机已具备 aarch64-linux-gnu-as:
                 // -S 渲染由 shared/asm_engine 完成, 透传行逐字来自同一次 analyze,
-                // 因此产出的 .s 可被真 GAS 接受 (G4/G5 反假绿由门禁脚本钉住)。
+                // 因此产出的 .s 可被真 GAS 接受 (反假绿由门禁脚本钉住)。
                 Feature::GasTextOutput,
             ],
         }

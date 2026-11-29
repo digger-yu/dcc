@@ -1,11 +1,11 @@
-// P12-B: encode() 矩阵单测基础设施.
+// encode() 矩阵单测基础设施.
 //
 // 目的: 对每个已声明"覆盖"的 X86_64Opcode 变体, 在其关键形态组合矩阵上
 //       调用 encode(), 断言返回 Some. 对历史踩过的 bug (SimdMov scale=8
 //       SIB, AluRm B8 ah/spl 二义, Shift Shl /4 op_field) 加专门回归断言.
 //
 // 本文件不修改主代码. 若 encode() 对某些形态返回 None, 测试会把形态
-// 记入 KNOWN_BLIND_SPOTS, 不在本批次修 (P12 后续批次处理).
+// 记入 KNOWN_BLIND_SPOTS, 留待后续处理.
 //
 // 运行: cargo test --release --lib opcode::encode_matrix
 
@@ -16,7 +16,7 @@ mod encode_matrix {
         AluOp, MemOperand, Operand, ShiftAmount, ShiftOp, SimdWidth, StackOp, UnaryOp, X86_64Opcode,
     };
 
-    // ---- helpers ----
+    // helpers
 
     fn reg(r: u8, w: Width) -> Operand {
         Operand::Reg(r, w)
@@ -40,7 +40,7 @@ mod encode_matrix {
     // 其它形态必须 Some; 若新增 None 命中这里, 视为未登记盲区 → panic.
     #[allow(dead_code)]
     const KNOWN_BLIND_SPOTS: &[(&str, &str)] = &[
-        // 目前为空; 运行时若有 None, 我们将在报告里列出并补进本数组.
+        // 目前为空; 运行时若有 None, 将列出并补进本数组.
     ];
 
     /// 通用断言: 给定 opcode, 期望 encode() 返回 Some(bytes), 长度合理.
@@ -48,7 +48,7 @@ mod encode_matrix {
         match op.encode() {
             Some(b) => {
                 assert!(
-                    b.len() >= 1 && b.len() <= 16,
+                    !b.is_empty() && b.len() <= 16,
                     "{}: 字节长度异常 {}: {:02X?}",
                     ctx,
                     b.len(),
@@ -60,9 +60,7 @@ mod encode_matrix {
         }
     }
 
-    // ====================================================================
     // 1. SimdMov 矩阵 (scale bug 回归)
-    // ====================================================================
     //
     // 形态: SimdMov { width ∈ {SS, SD, O, PD, DQ}, opcode10: load/store,
     //                  dst=Mem, src=Reg(xmm) 或反向,
@@ -215,9 +213,7 @@ mod encode_matrix {
         }
     }
 
-    // ====================================================================
     // 2. AluRm B8 矩阵 (ah/ch/dh/bh vs spl/bpl/sil/dil 二义回归)
-    // ====================================================================
     //
     // src/dst 全集: al=0, cl=1, dl=2, bl=3, spl=4, bpl=5, sil=6, dil=7,
     //              ah=4, ch=5, dh=6, bh=7 (物理号复用), r8b..r15b=8..15.
@@ -230,7 +226,7 @@ mod encode_matrix {
     fn alu_rm_b8_reg_reg_full_src_dst_matrix() {
         // 我们测试 src ∈ {0..15}, dst ∈ {0..15} 全 256 组合.
         // 对 B8, encoder 会在 (src|dst) >= 4 时发 REX=0x40 (即把字段 4..7 解释成
-        // spl/bpl/sil/dil 而非 ah/ch/dh/bh). 这一行为在 P11 时被定为目标 (int128
+        // spl/bpl/sil/dil 而非 ah/ch/dh/bh). 这一行为是既定目标 (int128
         // 需要 sil/dil). 我们只要求 encode() 返回 Some, 不断言具体物理字节
         // (因为 ah/ch/dh/bh 实际"无 REX"形态当前 encoder 没有显式区分).
         let ops = [
@@ -308,9 +304,7 @@ mod encode_matrix {
         }
     }
 
-    // ====================================================================
     // 3. Shift 矩阵 (op_field 提取位错误回归)
-    // ====================================================================
     //
     // shift_op ∈ {Shl, Shr, Sar, Rol, Ror}; count ∈ {Imm8(1), Imm8(n>1), CL};
     // width ∈ {B8, B16, B32, B64}; dst=reg (mem 形态 encoder 未覆盖, 记录盲区).
@@ -403,9 +397,7 @@ mod encode_matrix {
         assert_eq!(o.encode().unwrap(), vec![0x41, 0xD2, 0xE0]);
     }
 
-    // ====================================================================
     // 4. MovExt 矩阵 (zext/sext 各宽度组合)
-    // ====================================================================
     //
     // from ∈ {B8, B16, B32}; to ∈ {B32, B64}; sign ∈ {true, false};
     // 方向: reg-reg, reg-mem (load). mem store 不支持 (dst=Mem src=Reg 未实现).
@@ -471,9 +463,7 @@ mod encode_matrix {
         }
     }
 
-    // ====================================================================
     // 5. MovRm / AluRm mem / Lea / Stack 通用形状
-    // ====================================================================
 
     #[test]
     fn mov_rm_mem_load_store_all_shapes() {

@@ -6,7 +6,7 @@ use crate::ir::{ExprKind, ExprLiteral, TypedExpr, ValueType};
 
 impl Riscv64Codegen {
     pub(crate) fn gen_call(&mut self, expr: &TypedExpr) {
-        // M25: 识别 __builtin_va_start / __builtin_va_end / __builtin_va_copy
+        // 识别 __builtin_va_start / __builtin_va_end / __builtin_va_copy
         // 内置函数, 不生成实际 jal 调用.
         let callee = match expr.children[0].kind {
             ExprKind::Local(ref n) => n.clone(),
@@ -176,10 +176,9 @@ impl Riscv64Codegen {
             return;
         }
 
-        // M7 修复: 聚合类型返回走 sret (隐藏 a0 = 目标缓冲区指针)。
-        // 阈值放宽到任意大小 (原先 >16): 小结构体同样经内存返回, caller
-        // 与 callee 自洽即可 (dcc 编译的两个函数之间调用, 无需匹配 gcc)。
-        // 注意: 隐藏指针必须在实参求值之后、jal 之前才写入 a0, 因为实参
+        // dcc 内部 ABI: 聚合类型返回统一走 sret (隐藏 a0 = 目标缓冲区指针),
+        // caller 与 callee 对任意大小聚合都采用同一约定。
+        // 隐藏指针必须在实参求值之后、jal 之前才写入 a0, 因为实参
         // 求值会把临时值放在 a0 (scratch), 会覆盖先写的 &sret。
         let mut sret_reg_idx = 0usize;
         let mut sret_off = 0i32;
@@ -191,7 +190,7 @@ impl Riscv64Codegen {
             sret_reg_idx = 1;
         }
 
-        // M7 修复: 聚合类型参数 by-ref; > 8 args 走栈 (varargs 基础)
+        // 聚合类型参数 by-ref; > 8 args 走栈 (varargs 基础)
         // 编码: add aN, sp, #off   (RV64I 形式: addi + 大常量走 mv + addi)
         //       sw t0, off(sp)     => S-type, imm[11:5]|rs2|rs1|010|imm[4:0]|0100011
         // 限制: 偏移 12-bit 对齐, 否则需 auipc 序列

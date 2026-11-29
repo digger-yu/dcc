@@ -1,8 +1,8 @@
 #!/bin/bash
-# scripts/check_asm_text_parity.sh - G4: `-c` 直产 vs. `-S --asm-fallback=gas`
+# scripts/check_asm_text_parity.sh - `-c` 直产 vs. `-S --asm-fallback=gas`
 # 经 <triple>-as 汇编后, `.text` 段字节必须一致.
 #
-# 第一性原理: dcc 有两条产出真指令的路径 —— 二进制 renderer 直发 ELF
+# dcc 有两条产出真指令的路径 —— 二进制 renderer 直发 ELF
 # (-c) 与文本 renderer 渲染成 .s 再喂给真 GAS (-S --asm-fallback=gas).
 # 两条路径读的是同一个 CommonImage, 但各自有独立的 emitter; 一旦某条
 # 路径有 bug (比如压缩指令前缀写反、透传行丢 tab), 单跑 `-c` 或单跑 `-S`
@@ -14,7 +14,7 @@
 # 改为对比 objdump -d 产出的指令 mnemonic + 操作数文本 (归一化后), 这样两条路径
 # 只在真指令/寄存器/操作数语义不同时才 drift.
 #
-# G5 反假绿: 缺少 `<triple>-as` 时显式打印 ASM-PARITY-SKIP, 不允许静默通过.
+# 反假绿: 缺少 `<triple>-as` 时显式打印 ASM-PARITY-SKIP, 不允许静默通过.
 # 这是本门禁的核心价值 —— 交叉后端的 parity 只有在工具链齐全时才能判定,
 # 假绿的门禁等于没有门禁.
 #
@@ -41,10 +41,10 @@ cd "$REPO_ROOT"
 DCC="${DCC:-target/release/dcc}"
 # 本门禁先不接 corpus —— 完整 tests/fixtures/c 有几百个边界 case (wchar/vla/weak 等)
 # 尚未下沉到交叉后端, 拿来当门禁会刷屏红. 门禁的作用是"已下沉的部分",
-# 所以这里只跑**显式列举的 fixture**, 允许空 (空时输出 "全部 skip", 由 G5 显式打印).
+# 所以这里只跑**显式列举的 fixture**, 允许空 (空时输出 "全部 skip", 并显式打印).
 #
 # 默认 corpus: tests/fixtures/asm/parity —— 专门为本门禁下沉的"5 后端都能 -c/-S"
-# 的纯 C fixture (无 stdio 头、无 arch 内联 asm、无未支持 IR). 想临时扩大:
+# 纯 C fixture (无 stdio 头、无 arch 内联 asm、无未支持 IR). 想临时扩大:
 #   CORPUS=tests/fixtures/c scripts/check_asm_text_parity.sh
 CORPUS="${CORPUS:-tests/fixtures/asm/parity}"
 # 5 个声明了 Feature::GasTextOutput 的后端 (见 docs/backend_feature_matrix.md).
@@ -66,7 +66,7 @@ if [ -n "$CORPUS" ]; then
 fi
 
 # 收集 fixture —— 只取 .c (交叉后端的 -S 文本对 *.cpp 的 ABI 变体尚未稳定,
-# 避免拿不确定的边界当门禁). 允许空 corpus (显式 skip, 见 G5).
+# 避免拿不确定的边界当门禁). 允许空 corpus (显式 skip).
 shopt -s nullglob
 SOURCES=()
 if [ -n "$CORPUS" ]; then
@@ -76,7 +76,7 @@ shopt -u nullglob
 
 # triple → <triple>-as 命令名; host 归一成 "as".
 # 与 src/driver.rs::assembler_cmd_name 保持一致 —— 若二者漂移, 本门禁就
-# 守不住 P7-3 的串接.
+# 守不住这条串接.
 assembler_for() { # $1=triple
     case "$1" in
         x86_64-linux-gnu) echo "as" ;;
@@ -208,7 +208,7 @@ for src in "${SOURCES[@]}"; do
             continue
         fi
         if ! "$as" -o "$o_b" "$s_b" >/dev/null 2>&1; then
-            echo "PARITY-FAIL $name | $arch: $as 拒绝了 dcc 产出的 .s (G4 破)"
+            echo "PARITY-FAIL $name | $arch: $as 拒绝了 dcc 产出的 .s"
             bad=$((bad + 1))
             continue
         fi

@@ -1,4 +1,4 @@
-/* P13 阶段2 尾项：地址临时值豁免窗口（`inline_temps::addr_temp_folds_at_sole_memop` +
+/* 尾项：地址临时值豁免窗口（`inline_temps::addr_temp_folds_at_sole_memop` +
  * `expr_rebuild::fold_direct_named_access`）的行为锁。
  *
  * 放开的是**一种**父子形态：SSA 里 `AddrOf{base}` 的结果被紧邻的一条 `Store`/`Load`

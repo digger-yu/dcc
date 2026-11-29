@@ -68,7 +68,7 @@ pub struct SanitizerFlags {
     /// 后果不止是体积：`&静态对象.成员` 这种**本来没有内存访问**的地址表达式被包成
     /// `(ptr == 0 ? handler(0) : 0, …)` 之后就不再是编译期常量 —— 内联把它落进
     /// `__inlN$_x` 临时量，`asm goto` 的 `"i"` 约束当场折不出来（实测 `init/main.c`
-    /// 的 9 条 `arch/x86/include/asm/jump_label.h:37` E0311，全是 `pr_debug()` 的
+    /// 9 条 `arch/x86/include/asm/jump_label.h:37` E0311，全是 `pr_debug()` 的
     /// `static_branch_unlikely(&descriptor.key.dd_key_false)`）。
     pub ubsan_checks: u32,
     /// `-fsanitize=thread` / `kernel-kcsan`
@@ -171,10 +171,7 @@ pub const UBSAN_CHECK_ALL: u32 = UBSAN_CHECK_SHIFT
     | UBSAN_CHECK_TYPE_MISMATCH;
 
 /// 位 → 可读的检查名（按固定顺序，给警告用）。
-const UBSAN_ONLY_NAMES: &[(u32, &str)] = &[
-    (UBSAN_ONLY_BOOL, "bool"),
-    (UBSAN_ONLY_ENUM, "enum"),
-];
+const UBSAN_ONLY_NAMES: &[(u32, &str)] = &[(UBSAN_ONLY_BOOL, "bool"), (UBSAN_ONLY_ENUM, "enum")];
 
 impl SanitizerFlags {
     /// 从 `-fsanitize=*` / `-fsanitize-coverage` 等 CLI 字符串解析。
@@ -419,10 +416,7 @@ impl SanitizerFlags {
     /// 局部声明会把 `__always_inline` 的体内联全灭）。`fuzzer`/`8bit-counters`/`pc-table`
     /// 确实需要每边计数器，保持原样。
     pub fn needs_edge_coverage(&self) -> bool {
-        self.cov_trace_pc_guard
-            || self.cov_8bit_counters
-            || self.cov_pc_table
-            || self.fuzzer
+        self.cov_trace_pc_guard || self.cov_8bit_counters || self.cov_pc_table || self.fuzzer
     }
 
     /// KCSAN 内存访问 watchpoint。
@@ -545,6 +539,19 @@ struct InstrumentCtx {
     ubsan_data_objs: HashMap<String, String>,
     /// 元数据/临时量名字序号。
     ubsan_seq: usize,
+    /// KCOV trace-cmp 临时量名字序号。
+    ///
+    /// 名字必须**逐包装器唯一**：`__dcc_cmp_a` 这种固定名在嵌套比较里会被
+    /// 多层 StmtExpr 同名遮蔽，而后端的家分配以名字为键，内层临时量会拿到
+    /// 外层同名量的同一个栈槽（内核 `d_is_dir(a) != d_is_dir(b)` 的右操作数
+    /// 把左值槽覆盖，graft_tree 误判 -ENOTDIR）。
+    cmp_seq: usize,
+    /// 预处理输出行号 → 源文件行号的映射。
+    ///
+    /// UBSan 的 `source_location` 是**写进目标文件的数据**，不能在诊断打印时才
+    /// 回映射；`span.line` 此刻是预处理流的行号（内核 cgroup.c 的 6319 会变成
+    /// 130146），必须先经这张表换算，否则运行期报告指向不存在的源码行。
+    line_map: Vec<crate::preproc::LineSpan>,
 }
 
 impl InstrumentCtx {
@@ -562,6 +569,8 @@ impl InstrumentCtx {
             ubsan_type_descs: HashMap::new(),
             ubsan_data_objs: HashMap::new(),
             ubsan_seq: 0,
+            cmp_seq: 0,
+            line_map: Vec::new(),
         }
     }
 
@@ -582,12 +591,18 @@ impl InstrumentCtx {
 
 /// 顶层入口:在 driver parse 之后、IR lower 之前调用。
 /// `arch` 用于 KASAN-kernel shadow 偏移选择与 HWASAN 内联 tag 检查。
-pub fn instrument_program(prog: &mut Program, flags: SanitizerFlags, arch: Arch) {
+pub fn instrument_program(
+    prog: &mut Program,
+    flags: SanitizerFlags,
+    arch: Arch,
+    line_map: &[crate::preproc::LineSpan],
+) {
     if !flags.any() {
         return;
     }
     let mut ctx = InstrumentCtx {
         tu_init_pending: flags.needs_tu_init(),
+        line_map: line_map.to_vec(),
         ..InstrumentCtx::new(arch)
     };
     // KCOV 跨函数 inline 合并: 预扫描识别 always_inline 函数
@@ -1398,7 +1413,8 @@ fn instrument_expr(
         ExprKind::Binop(op) => {
             // 比较 trace (fuzzer)
             if flags.needs_compare_trace() && is_compare_op(op) {
-                let wrapped = wrap_with_compare_trace(expr, &span);
+                let wrapped = wrap_with_compare_trace(expr, &span, ctx.cmp_seq);
+                ctx.cmp_seq += 1;
                 *expr = wrapped;
             }
             // UBSAN 检查
@@ -1409,7 +1425,8 @@ fn instrument_expr(
             }
         },
         ExprKind::Unary(op, ty) => {
-            if flags.needs_ubsan_signed_overflow() && matches!(op, UnOp::Neg) && is_signed_int(&ty) {
+            if flags.needs_ubsan_signed_overflow() && matches!(op, UnOp::Neg) && is_signed_int(&ty)
+            {
                 let wrapped = wrap_ubsan_negate(expr, &span, ctx);
                 *expr = wrapped;
             }
@@ -1643,10 +1660,7 @@ impl Expr {
 /// 实测夹具：`dcc -O2 -fsanitize-coverage=trace-cmp` 编 nf_hook 那一形，去掉这两个
 /// 运算符后死臂照 gcc 一样整块消失。
 fn is_compare_op(op: BinOp) -> bool {
-    matches!(
-        op,
-        BinOp::EqEq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge
-    )
+    matches!(op, BinOp::EqEq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge)
 }
 
 fn is_integer_ty(ty: &Type) -> bool {
@@ -1709,7 +1723,7 @@ fn classify_store_target(l: &Expr) -> Option<MemCheckKind> {
     }
 }
 
-// ===== UBSan 诊断元数据对象 =====
+// UBSan 诊断元数据对象
 //
 // 内核（以及 userspace libubsan）的 handler 第一个参数都是**数据指针**，一进去就
 // 解引用：
@@ -1749,7 +1763,7 @@ fn ubsan_field(name: &str, ty: Type, offset: usize) -> Field {
 }
 
 fn ubsan_anon_struct(fields: Vec<Field>, align: usize) -> Type {
-    Type::Struct(String::new(), Arc::new(fields), align, false)
+    Type::Struct(String::new(), Arc::new(fields), align, false, false)
 }
 
 fn ubsan_source_location_ty() -> Type {
@@ -1853,7 +1867,7 @@ fn ubsan_type_display_name(ty: &Type) -> String {
         Type::LongDouble => "long double".into(),
         Type::Ptr(inner) => format!("{} *", ubsan_type_display_name(&inner.base)),
         Type::Array(inner, _) => format!("{} []", ubsan_type_display_name(&inner.base)),
-        Type::Struct(name, _, _, _) | Type::Union(name, _, _, _) | Type::Enum(name, _, _) => {
+        Type::Struct(name, _, _, _, _) | Type::Union(name, _, _, _, _) | Type::Enum(name, _, _) => {
             if name.is_empty() {
                 "struct".into()
             } else {
@@ -1920,7 +1934,12 @@ fn ubsan_static_var(name: String, ty: Type, init: Expr, span: &Span) -> Decl {
     })
 }
 
-fn ubsan_location_init(span: &Span) -> InitItem {
+fn ubsan_location_init(span: &Span, line_map: &[crate::preproc::LineSpan]) -> InitItem {
+    // `span` 来自预处理流坐标；写进目标文件的 source_location 必须是源文件坐标，
+    // 否则运行期打印的是预处理行号（cgroup.c:6319 → 130146）。
+    let mut located = span.clone();
+    crate::driver::remap_span(&mut located, line_map);
+    let span = &located;
     InitItem::Designated {
         designator: Designator::Field(ubsan_ident("location", span)),
         value: Expr::InitList {
@@ -2031,7 +2050,7 @@ fn ubsan_pair_data_var(
     let init = Expr::InitList {
         ty: ty.clone(),
         inits: vec![
-            ubsan_location_init(span),
+            ubsan_location_init(span, &ctx.line_map),
             InitItem::Designated {
                 designator: Designator::Field(ubsan_ident("lhs_type", span)),
                 value: ubsan_addr_of_var(&lhs_desc, span),
@@ -2051,20 +2070,12 @@ fn ubsan_pair_data_var(
 
 /// `struct overflow_data` 全局对象（divrem / add/sub/mul / vla 共用布局），
 /// 返回符号名。`tag` 只参与去重键，避免不同通道复用同一对象。
-fn ubsan_overflow_data_var(
-    ctx: &mut InstrumentCtx,
-    tag: &str,
-    ty: &Type,
-    span: &Span,
-) -> String {
+fn ubsan_overflow_data_var(ctx: &mut InstrumentCtx, tag: &str, ty: &Type, span: &Span) -> String {
     let type_name = match ubsan_int_desc(ty) {
         Some((n, _, _)) => n.to_string(),
         None => ubsan_type_display_name(ty),
     };
-    let key = format!(
-        "{}\0{}\0{}\0{}\0{}",
-        tag, span.file, span.line, span.col, type_name
-    );
+    let key = format!("{}\0{}\0{}\0{}\0{}", tag, span.file, span.line, span.col, type_name);
     if let Some(v) = ctx.ubsan_data_objs.get(&key) {
         return v.clone();
     }
@@ -2075,7 +2086,7 @@ fn ubsan_overflow_data_var(
     let init = Expr::InitList {
         ty: data_ty.clone(),
         inits: vec![
-            ubsan_location_init(span),
+            ubsan_location_init(span, &ctx.line_map),
             InitItem::Designated {
                 designator: Designator::Field(ubsan_ident("type", span)),
                 value: ubsan_addr_of_var(&desc, span),
@@ -2115,7 +2126,7 @@ fn ubsan_type_mismatch_data_var(
     let init = Expr::InitList {
         ty: data_ty.clone(),
         inits: vec![
-            ubsan_location_init(span),
+            ubsan_location_init(span, &ctx.line_map),
             InitItem::Designated {
                 designator: Designator::Field(ubsan_ident("type", span)),
                 value: ubsan_addr_of_var(&desc, span),
@@ -2176,7 +2187,12 @@ fn ubsan_cast_to(e: &Expr, ty: &Type, span: &Span) -> Expr {
 }
 
 /// 根据 `op` 决定是否需要 UBSAN 包装。
-fn try_wrap_ubsan(expr: &Expr, op: BinOp, flags: SanitizerFlags, ctx: &mut InstrumentCtx) -> Option<Expr> {
+fn try_wrap_ubsan(
+    expr: &Expr,
+    op: BinOp,
+    flags: SanitizerFlags,
+    ctx: &mut InstrumentCtx,
+) -> Option<Expr> {
     let span = expr.span();
     match op {
         BinOp::Div | BinOp::Mod => {
@@ -2244,18 +2260,12 @@ fn try_wrap_ubsan(expr: &Expr, op: BinOp, flags: SanitizerFlags, ctx: &mut Instr
 ///
 /// ```c
 /// (rhs < 0 || rhs >= bitwidth(lhs)) ? (__ubsan_handle_shift_out_of_bounds(&data, lhs, rhs), lhs << rhs)
-///                                  : (lhs << rhs)
+///                                  (lhs << rhs)
 /// ```
 ///
 /// 只有越界时才调 handler（clang 语义）。操作数不是无副作用的廉价表达式时先落
 /// 临时量，保证每个操作数只求值一次。
-fn wrap_ubsan_shift(
-    expr: &Expr,
-    l: &Expr,
-    r: &Expr,
-    span: &Span,
-    ctx: &mut InstrumentCtx,
-) -> Expr {
+fn wrap_ubsan_shift(expr: &Expr, l: &Expr, r: &Expr, span: &Span, ctx: &mut InstrumentCtx) -> Expr {
     let op = if let Expr::Binop { op, .. } = expr {
         *op
     } else {
@@ -3210,12 +3220,7 @@ fn make_kernel_hwasan_check(addr: Expr, size: usize, is_write: bool, span: &Span
 /// 生成 `__ubsan_handle_type_mismatch_v1(&data, ptr)` 对齐违规调用表达式。
 /// 当指针地址不满足类型对齐要求时由 runtime 报告。
 /// 与 null_deref_check 共用同一 handler (GCC/LLVM UBSAN 约定)。
-fn alignment_check_handler(
-    ptr: &Expr,
-    align: usize,
-    span: &Span,
-    ctx: &mut InstrumentCtx,
-) -> Expr {
+fn alignment_check_handler(ptr: &Expr, align: usize, span: &Span, ctx: &mut InstrumentCtx) -> Expr {
     null_deref_check(ptr, align, 0, span, ctx)
 }
 
@@ -3360,7 +3365,7 @@ fn hwasan_store_fn(sz: usize) -> String {
     }
 }
 
-// ── MSAN (MemorySanitizer) helpers ─────────────────────────────────────
+// MSAN (MemorySanitizer) helpers
 
 /// MSAN load check: `__msan_check_load_N(addr)`.
 /// 在内存加载前调用，检查加载的值是否已初始化。
@@ -3442,7 +3447,7 @@ fn msan_check_fn_name(sz: usize, is_store: bool) -> String {
     format!("{}{}", prefix, sz)
 }
 
-// ── DFSan (DataFlowSanitizer) helpers ──────────────────────────────────
+// DFSan (DataFlowSanitizer) helpers
 
 /// DFSan load label: `__dfsan_load_label_N(addr)` 返回 `dfsan_label` (i16)。
 /// 在内存加载前调用，获取该内存位置关联的 taint 标签。
@@ -3534,7 +3539,7 @@ fn wrap_with_dfsan_store_label(lhs: &Expr, assign: &Expr, size: usize, span: &Sp
     }
 }
 
-// ── CFI (Control Flow Integrity) helpers ───────────────────────────────
+// CFI (Control Flow Integrity) helpers
 
 /// CFI indirect call check: `__cfi_check(callee_ptr, type_hash)`。
 /// 在间接调用前插入，验证目标函数签名是否与预期类型匹配。
@@ -3649,10 +3654,50 @@ fn stmt_expr_with_temps(
     ty: Type,
     span: &Span,
 ) -> Expr {
-    let mut items: Vec<BlockItem> = Vec::with_capacity(binds.len() + stmts.len() + 1);
+    let mut items: Vec<BlockItem> = Vec::with_capacity(binds.len() * 2 + stmts.len() + 1);
+    // 先声明、再赋值，而不是「声明带初值」：后者在**嵌套**语句表达式里会把
+    // 初值写进帧临时槽、而后续读按变量家取（`home_for` 与 regalloc 交付的
+    // `Location::Spill` 不一致）。KCOV 的 `trace_cmp(a,b)` 于是拿到未初始化
+    // 值 —— 内核 `graft_tree()` 的 `d_is_dir(mp) != d_is_dir(mnt_root)` 恒等，
+    // devtmpfs 挂载因此返回 -ENOTDIR。拆成 Decl(无初值)+Assign 后走普通
+    // 赋值通道，读写共用同一份 home。
+    for (name, init) in binds.iter() {
+        let bty = init.ty();
+        let mut item = local_decl_with_init(
+            name,
+            bty.clone(),
+            Expr::Int {
+                v: 0,
+                span: span.clone(),
+                ty: bty.clone(),
+            },
+            span,
+        );
+        // 只要声明，不带初值（指针/聚合类型的 0 初值也不合适）。
+        if let BlockItem::Decl(Decl::Var(v)) = &mut item {
+            v.init = None;
+        }
+        items.push(item);
+    }
     for (name, init) in binds {
         let bty = init.ty();
-        items.push(local_decl_with_init(name, bty, init, span));
+        items.push(BlockItem::Stmt(Stmt::Expr {
+            e: Expr::Assign {
+                op: crate::ast::BinOp::Add,
+                l: Box::new(Expr::Ident {
+                    name: Ident {
+                        name: name.to_string(),
+                        span: span.clone(),
+                    },
+                    span: span.clone(),
+                    ty: bty.clone(),
+                }),
+                r: Box::new(init),
+                span: span.clone(),
+                ty: bty,
+            },
+            span: span.clone(),
+        }));
     }
     for s in stmts {
         items.push(BlockItem::Stmt(Stmt::Expr {
@@ -3710,12 +3755,16 @@ fn is_cheap_repeatable(e: &Expr) -> bool {
         | Expr::AlignofTy { .. }
         | Expr::Ident { .. } => true,
         Expr::Member { expr, .. } => is_cheap_repeatable(expr),
+        // `*p` 与 `p->f` 是同一类访问（都是经指针读一次内存），`Member` 早就放行，
+        // `Deref` 漏了它 —— `return *p == 7;` 因此既没有 cmp 回调也没有任何插桩。
+        // 只放行「指针一侧本身廉价」的形态，`*f(x)` / `**g()` 仍在白名单外。
+        Expr::Deref { e: inner, .. } => is_cheap_repeatable(inner),
         Expr::Cast { e, .. } | Expr::Unary { e, .. } => is_cheap_repeatable(e),
         _ => false,
     }
 }
 
-fn wrap_with_compare_trace(expr: &Expr, span: &Span) -> Expr {
+fn wrap_with_compare_trace(expr: &Expr, span: &Span, seq: usize) -> Expr {
     if let Expr::Binop { l, r, ty, .. } = expr {
         let (a, b) = (l.as_ref().clone(), r.as_ref().clone());
         // 两侧都是编译期常量 ⇒ 这条比较活不到运行期（后续 `fold_constants` 会把它
@@ -3725,7 +3774,7 @@ fn wrap_with_compare_trace(expr: &Expr, span: &Span) -> Expr {
         // 不跳过的现场代价：KUnit 的 `_KUNIT_SAVE_LOC` 每次断言都带
         // `sizeof(x) == sizeof(char) || … ` 五连比较，全被包成
         // `({ __dcc_cmp_a = 8; … })` ⇒ 常量折不掉 ⇒ `lib/tests/overflow_kunit.o`
-        // 的 `same_type_test` 1.6 MB / 2.7 万次条件跳转，objtool 的
+        // `same_type_test` 1.6 MB / 2.7 万次条件跳转，objtool 的
         // `validate_branch` 深递归把 8 MB 栈耗尽（`SIGSEGV: objtool stack overflow!`）。
         if is_const_operand(&a) && is_const_operand(&b) {
             return expr.clone();
@@ -3780,12 +3829,22 @@ fn wrap_with_compare_trace(expr: &Expr, span: &Span) -> Expr {
                 ty: ty.clone(),
             };
         }
+        // 非廉价操作数（调用、嵌套 StmtExpr、位运算……）需要临时量语句表达式。
+        // 这条路径在**嵌套**插桩里不可靠：`Decl(无初值)+Assign` 的写家走
+        // `home_for` / regalloc 交付的 `Location::Spill`，而尾部的读用另一个家，
+        // 结果是「比较两个未初始化值」。内核 `graft_tree()` 的
+        // `d_is_dir(mp->mp->m_dentry) != d_is_dir(mnt->mnt.mnt_root)` 因此恒等，
+        // devtmpfs 挂载被拒 -ENOTDIR（2026-11-21，allmodconfig #25）。
+        // 在编译器修好家分配之前，**宁可不插桩**：扫到的是覆盖率，错的是语义。
+        if !(is_cheap_repeatable(&a) && is_cheap_repeatable(&b)) {
+            return expr.clone();
+        }
         // 两个操作数落临时：回调与比较结果共用同一份值，各求值一次。
         // 旧写法 `(call(a, b), a < b)` 把 a/b 各复制两份，嵌套比较指数膨胀。
         if can_bind_temp(&a) && can_bind_temp(&b) {
             let ta = Expr::Ident {
                 name: Ident {
-                    name: "__dcc_cmp_a".to_string(),
+                    name: format!("__dcc_cmp_a_{seq}"),
                     span: span.clone(),
                 },
                 span: span.clone(),
@@ -3793,7 +3852,7 @@ fn wrap_with_compare_trace(expr: &Expr, span: &Span) -> Expr {
             };
             let tb = Expr::Ident {
                 name: Ident {
-                    name: "__dcc_cmp_b".to_string(),
+                    name: format!("__dcc_cmp_b_{seq}"),
                     span: span.clone(),
                 },
                 span: span.clone(),
@@ -4073,8 +4132,9 @@ fn sanitizer_call(name: &str, span: &Span) -> BlockItem {
 }
 
 /// 根据 no_sanitize 属性计算本函数实际启用的 sanitizer 通道。
-/// KCOV / Fuzzer 不受 no_sanitize 控制 (coverage 反馈不影响
-/// 代码语义,总是插入)。
+/// KCOV 的 *值* 语义不受 `no_sanitize` 影响，但 GCC 的 `no_sanitize("coverage")`
+/// / `__no_sanitize_coverage__` 确实关掉覆盖率插桩 —— 内核 `noinstr` 就靠它把
+/// 中断入口那一段（`preempt_count` 尚未更新）排除在 `trace-pc` 之外。
 fn effective_flags(no_sanitize: &[String], flags: SanitizerFlags) -> SanitizerFlags {
     let mut out = flags;
     for tag in no_sanitize {
@@ -4092,6 +4152,12 @@ fn effective_flags(no_sanitize: &[String], flags: SanitizerFlags) -> SanitizerFl
             "thread" | "kernel-kcsan" | "no_sanitize_thread" => out.kcsan = false,
             "memory" | "no_sanitize_memory" => out.msan = false,
             "dataflow" => out.dfsan = false,
+            "coverage" | "no_sanitize_coverage" => {
+                out.kcov = false;
+                out.cov_trace_cmp = false;
+                out.cov_trace_switch = false;
+                out.cov_8bit_counters = false;
+            },
             "cfi" | "cfi-icall" => out.cfi_icall = false,
             "cfi-vcall" => out.cfi_vcall = false,
             "cfi-nvcall" => out.cfi_nvcall = false,
@@ -4185,6 +4251,7 @@ mod tests {
             no_sanitize: vec![],
             target_clones: vec![],
             returns_nonnull: false,
+            nonnull_params: Vec::new(),
             ctor_priority: None,
             dtor_priority: None,
             is_retain: false,
@@ -4437,7 +4504,7 @@ mod tests {
             kcov: true,
             ..Default::default()
         };
-        instrument_program(&mut prog, flags, Arch::X86_64);
+        instrument_program(&mut prog, flags, Arch::X86_64, &[]);
         let Decl::Func(f0) = &prog.decls[0] else {
             panic!()
         };
@@ -4469,6 +4536,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         for decl in &prog.decls {
             let Decl::Func(f) = decl else { continue };
@@ -4530,6 +4598,7 @@ mod tests {
                 no_sanitize: vec![],
                 target_clones: vec![],
                 returns_nonnull: false,
+                nonnull_params: Vec::new(),
                 ctor_priority: None,
                 dtor_priority: None,
                 is_retain: false,
@@ -4572,6 +4641,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -4637,6 +4707,7 @@ mod tests {
                 ],
                 target_clones: vec![],
                 returns_nonnull: false,
+                nonnull_params: Vec::new(),
                 ctor_priority: None,
                 dtor_priority: None,
                 is_retain: false,
@@ -4678,7 +4749,7 @@ mod tests {
             kcov: true,
             ..Default::default()
         };
-        instrument_program(&mut prog, flags, Arch::X86_64);
+        instrument_program(&mut prog, flags, Arch::X86_64, &[]);
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
         };
@@ -4736,6 +4807,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -4789,6 +4861,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -4835,6 +4908,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -4885,6 +4959,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -4977,6 +5052,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5028,6 +5104,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5079,6 +5156,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5134,6 +5212,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5187,6 +5266,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5240,6 +5320,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5275,7 +5356,7 @@ mod tests {
         assert!(!is_float_to_int_cast(&Type::Double, &Type::Bool));
     }
 
-    // P1.1: 16 字节以下 KASAN load/store 函数名映射。
+    // 16 字节以下 KASAN load/store 函数名映射。
     #[test]
     fn kasan_load_fn_maps_known_sizes() {
         assert_eq!(kasan_load_fn(1), "__asan_load1");
@@ -5285,7 +5366,7 @@ mod tests {
         assert_eq!(kasan_load_fn(16), "__asan_load16");
     }
 
-    // P1.1: 16 字节以上走 `__asan_loadN` 通用名,运行时提供
+    // 16 字节以上走 `__asan_loadN` 通用名,运行时提供
     // `__asan_loadN(addr, size)` 双参 variant.
     #[test]
     fn kasan_load_fn_emits_generic_for_aggregate_sizes() {
@@ -5295,7 +5376,7 @@ mod tests {
         assert_eq!(kasan_load_fn(64), "__asan_loadN");
     }
 
-    // P1.1: store 侧 16 字节以下函数名映射。
+    // store 侧 16 字节以下函数名映射。
     #[test]
     fn kasan_store_fn_maps_known_sizes() {
         assert_eq!(kasan_store_fn(1), "__asan_store1");
@@ -5305,7 +5386,7 @@ mod tests {
         assert_eq!(kasan_store_fn(16), "__asan_store16");
     }
 
-    // P1.1: store 侧 16 字节以上走 `__asan_storeN` 通用名。
+    // store 侧 16 字节以上走 `__asan_storeN` 通用名。
     #[test]
     fn kasan_store_fn_emits_generic_for_aggregate_sizes() {
         assert_eq!(kasan_store_fn(24), "__asan_storeN");
@@ -5314,7 +5395,7 @@ mod tests {
         assert_eq!(kasan_store_fn(64), "__asan_storeN");
     }
 
-    // P1.1: 16 字节以上 emit 双参调用 (addr + size).
+    // 16 字节以上 emit 双参调用 (addr + size).
     #[test]
     fn make_mem_check_call_emits_size_arg_for_aggregate_kasan() {
         let addr = Expr::Ident {
@@ -5351,7 +5432,7 @@ mod tests {
         }
     }
 
-    // P1.1: 16 字节及以下 emit 单参调用 (只 addr).
+    // 16 字节及以下 emit 单参调用 (只 addr).
     #[test]
     fn make_mem_check_call_emits_single_arg_for_small_kasan() {
         let addr = Expr::Ident {
@@ -5385,7 +5466,7 @@ mod tests {
         }
     }
 
-    // ── Kernel KASAN shadow address computation ──────────────────────
+    // Kernel KASAN shadow address computation
 
     #[test]
     fn kernel_kasan_uses_inline_shadow_check() {
@@ -5427,6 +5508,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5485,6 +5567,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5545,6 +5628,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5574,6 +5658,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5599,7 +5684,7 @@ mod tests {
         assert!(shadow > 0, "shadow address must be positive");
     }
 
-    // ── HWASAN ────────────────────────────────────────────────────────
+    // HWASAN
 
     #[test]
     fn hwasan_uses_hwasan_load_store_names() {
@@ -5666,6 +5751,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5713,7 +5799,7 @@ mod tests {
         assert_eq!(hwasan_load_fn(32), "__hwasan_loadN");
     }
 
-    // ── KCSAN ─────────────────────────────────────────────────────────
+    // KCSAN
 
     #[test]
     fn kcsan_store_check_passes_is_write_one() {
@@ -5836,6 +5922,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5894,6 +5981,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5958,6 +6046,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5970,7 +6059,7 @@ mod tests {
         );
     }
 
-    // ── Fuzzer ────────────────────────────────────────────────────────
+    // Fuzzer
 
     #[test]
     fn fuzzer_injects_switch_trace() {
@@ -6026,6 +6115,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6067,7 +6157,7 @@ mod tests {
         );
     }
 
-    // ── KCOV edge coverage ────────────────────────────────────────────
+    // KCOV edge coverage
 
     #[test]
     fn kcov_injects_guard_at_if_branches() {
@@ -6110,6 +6200,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6139,33 +6230,55 @@ mod tests {
             fp_contract: false,
             cx_limited_range: false,
         };
-        let Decl::Func(f) = &mut prog.decls[0] else { panic!() };
+        let Decl::Func(f) = &mut prog.decls[0] else {
+            panic!()
+        };
         f.body = Some(Block {
             items: vec![BlockItem::Stmt(Stmt::If {
-                cond: Expr::Int { v: 1, span: Span::point("t.c", 1, 1), ty: Type::Int },
-                then_: Box::new(Stmt::Return { val: None, span: Span::point("t.c", 2, 1) }),
-                else_: Some(Box::new(Stmt::Return { val: None, span: Span::point("t.c", 3, 1) })),
+                cond: Expr::Int {
+                    v: 1,
+                    span: Span::point("t.c", 1, 1),
+                    ty: Type::Int,
+                },
+                then_: Box::new(Stmt::Return {
+                    val: None,
+                    span: Span::point("t.c", 2, 1),
+                }),
+                else_: Some(Box::new(Stmt::Return {
+                    val: None,
+                    span: Span::point("t.c", 3, 1),
+                })),
                 span: Span::point("t.c", 1, 1),
             })],
             span: Span::point("t.c", 1, 1),
         });
         instrument_program(
             &mut prog,
-            SanitizerFlags { kcov: true, ..Default::default() },
+            SanitizerFlags {
+                kcov: true,
+                ..Default::default()
+            },
             Arch::X86_64,
+            &[],
         );
-        let Decl::Func(f) = &prog.decls[0] else { panic!() };
+        let Decl::Func(f) = &prog.decls[0] else {
+            panic!()
+        };
         let names = call_names_in_block(f.body.as_ref().unwrap());
         assert!(
             names.iter().any(|n| n == "__sanitizer_cov_trace_pc"),
             "trace-pc 应在函数入口发 PC 回调，got: {names:?}"
         );
         assert!(
-            !names.iter().any(|n| n.starts_with("__sanitizer_cov_trace_pc_guard")),
+            !names
+                .iter()
+                .any(|n| n.starts_with("__sanitizer_cov_trace_pc_guard")),
             "trace-pc 不该发 guard 回调（那是 trace-pc-guard 的活），got: {names:?}"
         );
         // 体内也不能留 `static` 数组声明：那正是内联被否决的那一条。
-        let Decl::Func(f) = &prog.decls[0] else { panic!() };
+        let Decl::Func(f) = &prog.decls[0] else {
+            panic!()
+        };
         for it in &f.body.as_ref().unwrap().items {
             if let BlockItem::Decl(Decl::Var(v)) = it {
                 assert!(!v.is_static, "trace-pc 不该往函数体里塞静态声明：{}", v.name.name);
@@ -6173,7 +6286,7 @@ mod tests {
         }
     }
 
-    // ── Effective flags / no_sanitize ─────────────────────────────────
+    // Effective flags / no_sanitize
 
     #[test]
     fn effective_flags_kernel_kcsan_disables_kcsan() {
@@ -6196,7 +6309,7 @@ mod tests {
         assert!(!eff.hwasan);
     }
 
-    // ── Assign with Deref LHS (KASAN store path) ──────────────────────
+    // Assign with Deref LHS (KASAN store path)
 
     #[test]
     fn kasan_store_check_on_deref_assign() {
@@ -6248,6 +6361,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6312,6 +6426,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6324,7 +6439,7 @@ mod tests {
         );
     }
 
-    // ── SanitizerFlags parsing ────────────────────────────────────────
+    // SanitizerFlags parsing
 
     #[test]
     fn from_args_kernel_hwaddress() {
@@ -6347,7 +6462,7 @@ mod tests {
         assert!(f.kcov);
     }
 
-    // ── MSAN (MemorySanitizer) ───────────────────────────────────────
+    // MSAN (MemorySanitizer)
 
     #[test]
     fn from_args_parses_msan() {
@@ -6395,6 +6510,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6422,6 +6538,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         for decl in &prog.decls {
             let Decl::Func(f) = decl else { continue };
@@ -6450,6 +6567,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6470,7 +6588,7 @@ mod tests {
         assert_eq!(msan_check_fn_name(16, true), "__msan_check_store_16");
     }
 
-    // ── DFSan (DataFlowSanitizer) ────────────────────────────────────
+    // DFSan (DataFlowSanitizer)
 
     #[test]
     fn from_args_parses_dfsan() {
@@ -6517,6 +6635,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6544,6 +6663,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6556,7 +6676,7 @@ mod tests {
         );
     }
 
-    // ── CFI (Control Flow Integrity) ─────────────────────────────────
+    // CFI (Control Flow Integrity)
 
     #[test]
     fn from_args_parses_cfi_variants() {
@@ -6624,6 +6744,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6687,6 +6808,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6710,7 +6832,7 @@ mod tests {
         assert_ne!(cfi_type_hash(&ty), cfi_type_hash(&ty2));
     }
 
-    // ── no_sanitize for new sanitizers ───────────────────────────────
+    // no_sanitize for new sanitizers
 
     #[test]
     fn effective_flags_memory_disables_msan() {
@@ -6760,7 +6882,7 @@ mod tests {
         assert!(!eff.cfi_vcall);
     }
 
-    // ── Metadata v3 ───────────────────────────────────────────────────
+    // Metadata v3
 
     #[test]
     fn metadata_v3_includes_msan_dfsan_cfi() {
@@ -6801,7 +6923,7 @@ mod tests {
         .any());
     }
 
-    // ── KASAN shadow offset per architecture ────────────────────────────
+    // KASAN shadow offset per architecture
 
     #[test]
     fn kasan_shadow_offset_x86_64() {
@@ -6823,7 +6945,7 @@ mod tests {
         assert_eq!(kasan_shadow_offset_for_arch(Arch::Mips64), 0xdffffc0000000000u64 as i128);
     }
 
-    // ── HWASAN kernel inline tag check ────────────────────────────────
+    // HWASAN kernel inline tag check
 
     #[test]
     fn kernel_hwasan_generates_inline_tag_check() {
@@ -6864,6 +6986,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::AArch64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6927,6 +7050,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::AArch64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6939,7 +7063,7 @@ mod tests {
         );
     }
 
-    // ── KCOV cross-function inline merging ─────────────────────────────
+    // KCOV cross-function inline merging
 
     #[test]
     fn kcov_inline_merge_reuses_caller_guard_array() {
@@ -6990,6 +7114,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         // main should have its own guard array declaration
         let mut main_guard_var: Option<String> = None;

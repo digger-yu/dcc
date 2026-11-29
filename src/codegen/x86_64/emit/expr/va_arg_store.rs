@@ -1,5 +1,5 @@
 //! emit/expr/va_arg_store.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -122,7 +122,7 @@ impl Codegen {
     /// 分组规则同 [`Self::va_arg_reg_counts`]：`Sse` 开一个新的 16 字节槽取低半，
     /// `SseUp` 续用上一个 `Sse` 的槽取高半（+8）。旧实现用“SSE 家族个数的奇
     /// 偶”近似：对 `[Sse, SseUp]` 恰好对，对 `[Sse, Sse]` 则让第二块从**同一槽
-    /// 的 +8** 读（应从下一个槽的 +0），游标也只推 16（应推 32），与 GCC 不同源。
+    /// +8** 读（应从下一个槽的 +0），游标也只推 16（应推 32），与 GCC 不同源。
     fn va_arg_sse_disp(classes: &[AbiClass], c: usize) -> i32 {
         let n_sse_before = classes[..c].iter().filter(|k| **k == AbiClass::Sse).count() as i32;
         match classes[c] {
@@ -338,7 +338,7 @@ impl Codegen {
     pub(crate) fn emit_va_start(&mut self, ap_name: &str) {
         if self.is_global_not_local(ap_name) {
             // 全局 va_list: rip 相对写真全局内存, 与 gen_va_arg_global
-            // 的读取路径一致 (跨函数可见, 如 stdarg-1 f2: va_start(gap)
+            // 读取路径一致 (跨函数可见, 如 stdarg-1 f2: va_start(gap)
             // 后 bar 内 va_arg(gap,...))。懒分配栈槽是函数私有的, 读写
             // 跨函数不一致。
             self.emit_global_addr(10, ap_name); // r10 = &gap
@@ -734,7 +734,7 @@ impl Codegen {
         self.emit_insn(&Insn::alu_rm_reg_imm8(7, 0, 0x27)); // cmp $39, %eax
         self.jmp_rel32(&mem, JumpKind::Ja);
 
-        // ---- 寄存器保存区路径 ----
+        // 寄存器保存区路径
         // rdx = reg_save_area; rax = rdx + gp_offset; gp_offset += 16
         match loc {
             VaListLoc::Slot(off) => {
@@ -768,7 +768,7 @@ impl Codegen {
                 ));
             },
         }
-        // P11 Bucket P: lea rax, (%rdx,%rax) → typed Lea SIB.
+        // lea rax, (%rdx,%rax) → typed Lea SIB.
         self.emit_insn(&Insn::new(
             X86_64Opcode::Lea {
                 dst: Operand::Reg(0, crate::codegen::shared::asm_operand::Width::B64),
@@ -795,7 +795,7 @@ impl Codegen {
         }
         self.jmp_rel32(&done, JumpKind::Jmp);
 
-        // ---- 内存路径: rax = 对齐后的溢出区地址, 游标 += 16 (gp_offset 不动) ----
+        // 内存路径: rax = 对齐后的溢出区地址, 游标 += 16 (gp_offset 不动)
         self.label(&mem);
         match loc {
             VaListLoc::Slot(off) => {
@@ -861,7 +861,7 @@ impl Codegen {
             },
         }
 
-        // ---- done: __int128 固定以 rdx:rax 交付 (SysV) ----
+        // done: __int128 固定以 rdx:rax 交付 (SysV)
         self.label(&done);
         // mov rdx, 8(%rax)
         self.emit_insn(&Insn::mov_rm_mem(
@@ -1449,7 +1449,7 @@ impl Codegen {
         // 而那份固定以 `(%rcx,%rax)` / `(%rcx,%rdx)` 解引用。此前这里把
         // reg_save_area 装进 r9 却让装载体用 rcx 当基址 (编码 `4C 8B 0C 01`
         // 缺 REX.B)，于是读的是 **va_list 结构体自身 + gp_offset** 的栈垃圾
-        // (D1：指针型 va_list 参数读聚合全错)。
+        // (指针型 va_list 参数读聚合全错)。
         self.push(3); // push r11
         self.emit_insn(&Insn::mov_rm_reg(crate::codegen::shared::asm_operand::Width::B64, 11, 1)); // mov r11, rcx (保存 va_list 指针)
         self.emit_insn(&Insn::mov_rm_mem(
@@ -1548,7 +1548,7 @@ impl Codegen {
             self.jmp_rel32(&regs, JumpKind::Jmp);
         }
 
-        // ---- 溢出区路径: 对齐 + rep movsb + 推进 ----
+        // 溢出区路径: 对齐 + rep movsb + 推进
         // SysV ABI: caller (emit_sysv_call) force_mem 的参数按其声明对齐放置.
         // callee 必须在 overflow_arg_area 上做相同对齐, 否则中间有 padding
         // 时 (如 align=16 的 agg 前面有 force_mem int) 会错位.
@@ -1630,7 +1630,7 @@ impl Codegen {
         // `done` 标号注册在此处），于是 fall through 进寄存器装载体。
         self.jmp_rel32(&done, JumpKind::Jmp);
 
-        // ---- 寄存器保存区路径：按分类逐 eightbyte 搬运 ----
+        // 寄存器保存区路径：按分类逐 eightbyte 搬运
         self.label(&regs);
         self.emit_va_arg_reg_save_load(classes);
         // 回写推进后的游标 (rax/rdx 已是最终值)

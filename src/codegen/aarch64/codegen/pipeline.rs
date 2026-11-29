@@ -584,11 +584,11 @@ impl Aarch64Codegen {
 
     pub(crate) fn finalize_exec(&mut self) {
         let rodata_start = self.entry + align_up_u64(self.code.len() as u64, 8);
-        let refs: Vec<_> = self.float_refs.drain(..).collect();
+        let refs: Vec<_> = std::mem::take(&mut self.float_refs);
         for (code_pos, rodata_off) in refs {
             self.patch_ldr_u32(code_pos, rodata_start + rodata_off);
         }
-        let adr_pending: Vec<_> = self.pending_adr_exec.drain(..).collect();
+        let adr_pending: Vec<_> = std::mem::take(&mut self.pending_adr_exec);
         for (at, rd, target) in adr_pending {
             self.patch_adr(at, rd, target);
         }
@@ -597,7 +597,7 @@ impl Aarch64Codegen {
     }
 
     pub(crate) fn finalize_pending_bl(&mut self) {
-        let pending: Vec<_> = self.pending_bl_calls.drain(..).collect();
+        let pending: Vec<_> = std::mem::take(&mut self.pending_bl_calls);
         for (at, name) in pending {
             if let Some(&target) = self.labels.get(&name) {
                 self.patch_bl(at, target);
@@ -606,7 +606,7 @@ impl Aarch64Codegen {
     }
 
     pub(crate) fn finalize_branches(&mut self) {
-        let pending: Vec<_> = self.pending_branches.drain(..).collect();
+        let pending: Vec<_> = std::mem::take(&mut self.pending_branches);
         for (at, label, kind) in pending {
             if let Some(&target) = self.labels.get(&label) {
                 match kind {
@@ -615,7 +615,7 @@ impl Aarch64Codegen {
                 }
             }
         }
-        let bcond_pending: Vec<_> = self.pending_bcond.drain(..).collect();
+        let bcond_pending: Vec<_> = std::mem::take(&mut self.pending_bcond);
         for (at, label, cond) in bcond_pending {
             if let Some(&target) = self.labels.get(&label) {
                 self.patch_bcond(at, target, cond);

@@ -1,5 +1,5 @@
 #!/bin/bash
-# 帧带漏扫探针（docs/dcc-kernel-build-verify-report.md §5.12）
+# 帧带漏扫探针（docs/dcc-kernel-build-verify-report.md）
 #
 # 帧底那几条带（complex / 位域 RMW / 向量临时槽 / trampoline）现在是**按需**给的：
 # 尺寸来自一次穷举静态扫描。扫漏一种形态的后果不是「帧小了一点」，而是发射期算出
@@ -15,7 +15,7 @@
 #       DCC=target/debug/dcc LEVELS="-O0 -O2" bash scripts/frame_band_probe.sh
 # 退出码：0 = 无命中；非 0 = 命中的文件数（每个命中打印一行 文件名 档位 诊断）。
 #
-# 与 HEAD 对照才算结论：本语料有一批**既存**的 debug-only 崩溃（见报告 §7），
+# 与 HEAD 对照才算结论：本语料有一批**既存**的 debug-only 崩溃（见），
 # 所以判据是「命中集合与 HEAD 一致」，不是「命中数为 0」。做法：
 #   git worktree add /tmp/dcc_head HEAD
 #   cargo build --manifest-path /tmp/dcc_head/Cargo.toml --target-dir /tmp/head_t

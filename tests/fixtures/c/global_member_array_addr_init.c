@@ -13,7 +13,7 @@
  *   2. 兜底按**表达式类型**（数组长度）返回零字节，`gen_global_init_list` 的
  *      字段写回把它当柔性数组扩容，整个元素被撑到数组长度 ——
  *      数组 stride 从 sizeof(struct) 变成 sizeof(成员数组)。
- * 内核现场（报告 §5.33）：`capability_hooks[]` 元素 stride 64（= [2] 数组），
+ * 内核现场：`capability_hooks[]` 元素 stride 64（= [2] 数组），
  * 消费侧 `security_add_hooks` 按 24 走，`hl->scalls == NULL`，
  * boot 在 security_add_hooks+0xc5 空指针崩（CR2=0x10）。
  *

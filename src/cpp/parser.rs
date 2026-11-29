@@ -1,10 +1,9 @@
-//! C++ 解析器 (M7 + M8).
+//! C++ 解析器 .
 //!
-//! M7 范围: class 声明 / 成员函数 / 成员变量 / this / :: / 引用 /
+//! 范围: class 声明 / 成员函数 / 成员变量 / this / :: / 引用 /
 //! 构造 / 析构.
 //!
-//! M8 扩展:
-//!   - 命名空间: `namespace foo {}` / `using namespace bar` / `::name`
+//! //!   - 命名空间: `namespace foo {}` / `using namespace bar` / `::name`
 //!   - 运算符重载: `operator + (T const&)` / `operator () (T)` / `operator T*`
 //!   - 继承: `class Derived : public Base {}` (单 / 多 / 虚)
 //!   - 虚函数 + vtable 生成
@@ -107,7 +106,7 @@ impl CppParseError {
             Self::Unsupported(what, _) => {
                 Diagnostic::err("C0002", format!("C++ feature not yet supported: {}", what), span)
                     .with_hint(
-                        "M8 implements most C++ features; some advanced patterns may still fail",
+                        "dcc implements most C++ features; some advanced patterns may still fail",
                     )
             },
             Self::Illegal(what, _) => Diagnostic::err("C0006", what.clone(), span),
@@ -135,7 +134,7 @@ impl CppParseError {
 /// 继承基类描述
 #[derive(Debug, Clone)]
 pub struct BaseSpec {
-    /// `public` / `private` / `protected` (M8 简化: 仅记录)
+    /// `public` / `private` / `protected` (简化: 仅记录)
     pub access: Access,
     /// `virtual` 标记 (虚基类)
     pub is_virtual: bool,
@@ -281,12 +280,12 @@ pub struct ClassDecl {
     pub align: Vec<AlignSpec>,
     /// `class` 或 `struct` (M8: 统一为 struct 在 C 中表达)
     pub is_struct: bool,
-    /// M30.2: `union` 聚合 - lower 发射 union 关键字 (成员重叠语义).
+    /// `union` 聚合 - lower 发射 union 关键字 (成员重叠语义).
     pub is_union: bool,
-    /// 基类列表 (M8: 含普通 / 虚基)
+    /// 基类列表 (含普通 / 虚基)
     pub bases: Vec<BaseSpec>,
     pub members: Vec<CppDecl>,
-    /// G22: 类体内每个成员的访问级别 `(成员名, access)`.
+    /// 类体内每个成员的访问级别 `(成员名, access)`.
     /// 访问说明符 (`public:` / `private:` / `protected:`) 只影响其**后**面的
     /// 成员, 起点默认 `struct`/`union` = public, `class` = private.
     /// 表按声明顺序记录, 允许同名 (重载) 多项; 未记录 = 该成员访问级别未知,
@@ -411,19 +410,19 @@ pub fn member_decl_access(cd: &ClassDecl, member: &CppDecl) -> Access {
     default
 }
 
-/// 模板参数 (M8 简化: 仅类型参数)
+/// 模板参数 (简化: 仅类型参数)
 #[derive(Debug, Clone)]
 pub struct TemplateParam {
     pub name: String,
-    /// 默认实参 (M8: 简化, 解析但不强求)
+    /// 默认实参 (简化, 解析但不强求)
     pub default: Option<MangleType>,
-    /// M30.1: 非类型形参种类 (`template <typename T, bool B>` 的 B 为
+    /// 非类型形参种类 (`template <typename T, bool B>` 的 B 为
     /// Some(Bool)). None = 类型形参. 种类仅用于解析/默认值求值,
     /// 实例化管道统一用 MangleType::NonType 表示值.
     pub non_type: Option<MangleType>,
     /// C++11 参数包 (typename... Args). 解析时容忍, lower 时忽略 `...`.
     pub is_pack: bool,
-    /// G11: 是否为模板模板参数 (`template<typename> class C`)
+    /// 是否为模板模板参数 (`template<typename> class C`)
     /// Some(n) = 接受 n 个类型形参的模板模板参数 (如 `vector` 接受 1 个)
     /// None = 普通类型参数
     pub template_params: Option<usize>,
@@ -677,9 +676,9 @@ pub enum CppDecl {
         /// 调 `f()` 得 2, g++ 得 6)。长度与 `params` 一致; 空表 = 本条声明没有默认实参。
         param_defaults: Vec<ParamDefault>,
         body: CppBody,
-        /// M26.1: `noexcept` / `noexcept(expr)` 修饰 - 异常不外传
+        /// `noexcept` / `noexcept(expr)` 修饰 - 异常不外传
         is_noexcept: bool,
-        /// M30.5: trailing return type `auto f() -> Ret`
+        /// trailing return type `auto f() -> Ret`
         trailing_ret_type: Option<MangleType>,
         /// 链接性: 命名空间作用域的 `static` => **内部链接** ([basic.link]/3)。
         ///
@@ -713,7 +712,7 @@ pub enum CppDecl {
         /// 同一声明上的 `__attribute__((weak))` (别名符号按 weak 发射)。
         is_weak: bool,
     },
-    /// M30.9: static_assert(constant-expr, "message")
+    /// static_assert(constant-expr, "message")
     StaticAssert {
         condition: CppExpr,
         message: Option<String>,
@@ -736,17 +735,17 @@ pub enum CppDecl {
         body: CppBody,
         /// 是否有 `virtual` 修饰
         is_virtual: bool,
-        /// 是否有 `override` / `final` 修饰 (M17.0: 区分 `override` vs `final`)
+        /// 是否有 `override` / `final` 修饰 (区分 `override` vs `final`)
         is_override: bool,
-        /// M17.0: `final` 修饰 - vtable 项关闭, 阻止派生类覆盖
+        /// `final` 修饰 - vtable 项关闭, 阻止派生类覆盖
         is_final: bool,
         /// 是否 const 方法
         is_const: bool,
-        /// M17.0: `noexcept` 修饰 - 异常不外传
+        /// `noexcept` 修饰 - 异常不外传
         is_noexcept: bool,
-        /// M17.0: `volatile` 成员函数 - 体内 this 访问走 volatile load/store
+        /// `volatile` 成员函数 - 体内 this 访问走 volatile load/store
         is_volatile: bool,
-        /// M17.0: `friend` 标记 - 不属于 this 类成员, 但有访问权限
+        /// `friend` 标记 - 不属于 this 类成员, 但有访问权限
         is_friend: bool,
         /// `static` 标记 - 类作用域成员函数, **没有 `this`**
         ///
@@ -796,9 +795,9 @@ pub enum CppDecl {
         inits: Vec<CppCtorInit>,
         body: CppBody,
         is_virtual: bool,
-        /// M17.0: `explicit` 标记 - 阻止隐式转换
+        /// `explicit` 标记 - 阻止隐式转换
         is_explicit: bool,
-        /// M17.0: `noexcept` 标记
+        /// `noexcept` 标记
         is_noexcept: bool,
         /// 链接性: 构造函数的模糊链接判据, 与 [`Self::MemberFn`] 的 `is_inline`
         /// 同法 (类体内定义隐式 inline / 类体外需显式 `inline`) => STB_WEAK。
@@ -829,7 +828,7 @@ pub enum CppDecl {
         class: String,
         body: CppBody,
         is_virtual: bool,
-        /// M17.0: `noexcept` 标记
+        /// `noexcept` 标记
         is_noexcept: bool,
         /// 链接性: 析构函数的模糊链接判据, 同 [`Self::Ctor`] 的 `is_inline`。
         is_inline: bool,
@@ -854,7 +853,7 @@ pub enum CppDecl {
     MemberVar {
         ty: MangleType,
         name: String,
-        /// M17.0: `mutable` 标记 - 即使在 const 方法中也可修改
+        /// `mutable` 标记 - 即使在 const 方法中也可修改
         is_mutable: bool,
         /// `volatile` 标记 - 成员变量为 volatile 限定
         is_volatile: bool,
@@ -875,7 +874,7 @@ pub enum CppDecl {
         /// `alignas (T) alignas (vec_prefix) vec_prefix m_vecpfx;` 就是两条。
         align: Vec<AlignSpec>,
     },
-    /// M30.2: 匿名聚合实例成员 `union { ... } temp;` / `struct {...} x;`
+    /// 匿名聚合实例成员 `union { ... } temp;` / `struct {...} x;`
     /// (obstack temp/chunkfun/freefun, cpp_hash_table val) - 定义与
     /// 实例变量一体, lower 原样发射 C 匿名聚合 (字段重叠保留).
     AnonAggr {
@@ -885,7 +884,7 @@ pub enum CppDecl {
     },
     /// 类 / 结构体声明
     Class(ClassDecl),
-    /// 命名空间 (M8)
+    /// 命名空间
     Namespace {
         /// 命名空间名; None 表示匿名
         name: Option<String>,
@@ -901,7 +900,7 @@ pub enum CppDecl {
     /// C++20: `using enum Color;` - 将枚举值引入当前作用域
     /// 降级: C 枚举值已在同一作用域, 故为 no-op.
     UsingEnum { name: String },
-    /// 运算符重载函数 (M8)
+    /// 运算符重载函数
     OperatorFn {
         /// 限定名 (含 class 与 operator 名)
         class: Option<String>,
@@ -967,17 +966,18 @@ pub enum CppDecl {
         /// —— 运算符函数同样可以又虚又纯，判据与 [`Self::MemberFn::is_pure_virtual`] 同一条。
         is_pure_virtual: bool,
     },
-    /// 模板声明 (M8: 简化, 仅作语法占位 + 立即展开)
-    /// requires: 模板头后的 `requires 约束` 文本 (M26: 实例化时求值过滤)
-    /// is_export: `export template` 时为 true (M26: BMF 导出标记)
+    /// 模板声明 (简化, 仅作语法占位 + 立即展开)
+    /// requires: 模板头后的 `requires 约束` 文本 (实例化时求值过滤)
+    /// is_export: `export template` 时为 true (BMF 导出标记)
     Template {
         params: TemplateArgs,
         decl: Box<CppDecl>,
         requires: Option<String>,
         is_export: bool,
+        /// 函数模板全特化的实参表；主模板与类模板恒为 `None`。
+        explicit_spec_args: Option<Vec<MangleType>>,
     },
-    /// C++20 partial specialization (M10+):
-    ///   `template <typename T> class Foo<T*> { ... }`
+    /// C++20 partial specialization     ///   `template <typename T> class Foo<T*> { ... }`
     ///   `template <typename T> void foo<T>(T) { ... }` 不被支持
     PartialSpec {
         params: TemplateArgs,
@@ -985,7 +985,7 @@ pub enum CppDecl {
         pattern_text: String,
         decl: Box<CppDecl>,
     },
-    /// G13: Full specialization (显式特化)
+    /// Full specialization (显式特化)
     /// `template<> class Foo<void> { ... }`
     /// `template<> struct Allocator<int> { typedef int value_type; };`
     /// 注意：<>() 为空表示全特化；有具体参数也是全特化
@@ -1016,28 +1016,28 @@ pub enum CppDecl {
         /// `has_body == false` 时本字段只携带**被特化的主模板名**, 成员/基类恒空。
         class: ClassDecl,
     },
-    /// `using Base::Base;` 继承构造函数 (M10+)
+    /// `using Base::Base;` 继承构造函数
     InheritingCtor { class: String, base: String },
-    /// C++20 concept 定义 (M9: 占位, 立即展开为 no-op)
+    /// C++20 concept 定义 (占位, 立即展开为 no-op)
     Concept {
         name: String,
-        /// constraint expression 文本 (M10+ 解析为简单 constraint 树)
+        /// constraint expression 文本 (解析为简单 constraint 树)
         body_text: String,
     },
-    /// C++20 module 声明 (M9: 占位, 立即展开为 no-op)
+    /// C++20 module 声明 (占位, 立即展开为 no-op)
     /// `module foo;` / `export module foo;` / `module;`
-    /// M10+: 支持分区 `module foo:part1;`
+    /// 支持分区 `module foo:part1;`
     Module {
         name: Option<String>,
         partition: Option<String>,
         is_export: bool,
     },
-    /// C++20 import 声明 (M9: 占位, 立即展开为 no-op)
+    /// C++20 import 声明 (占位, 立即展开为 no-op)
     /// `import foo;` / `import <iostream>;` / `import "header.h";`
     Import { path: Vec<String> },
-    /// M26.4: `module :private;` 私有片段 - 之后的声明不导出
+    /// `module :private;` 私有片段 - 之后的声明不导出
     PrivateFragment,
-    /// C++20 export 块声明 (M9: 占位, 立即展开为 no-op)
+    /// C++20 export 块声明 (占位, 立即展开为 no-op)
     ExportBlock(Vec<CppDecl>),
     /// M11: extern "C" { ... } 块 (M18: 透传原文到 lower 输出).
     ///
@@ -1081,7 +1081,7 @@ pub enum CppDecl {
         /// 同一声明上的 `__attribute__((weak))` (别名符号按 weak 发射)。
         is_weak: bool,
     },
-    /// M30: typedef 声明。M30: 带目标类型与别名，使模板实例别名
+    /// typedef 声明。带目标类型与别名，使模板实例别名
     /// (`typedef Name<Args> alias`) 和模板类内 typedef
     /// (`typedef T type;`) 可被记录与实例化替换; lower 对普通
     /// typedef 仍不产生 C 输出 (类型由后续引用处展开).
@@ -1100,9 +1100,9 @@ pub enum CppDecl {
         name: Option<String>,
         body: Vec<CppDecl>,
     },
-    /// G10: extern template (suppresses implicit instantiation)
+    /// extern template (suppresses implicit instantiation)
     ExternTemplate(Box<CppDecl>),
-    /// M18.0: 空占位声明 (enum / 修饰后无实际声明时使用)
+    /// 空占位声明 (enum / 修饰后无实际声明时使用)
     Empty,
     /// C++ enum declaration with scoped members and optional underlying type.
     Enum {
@@ -1149,7 +1149,7 @@ struct PendingTemplateMember {
 #[derive(Debug, Clone, Default)]
 pub struct CppBody {
     pub stmts: Vec<CppStmt>,
-    /// M30.2: true = 纯声明 (类内 `Ret m() const;` 无 body). lower 端据此
+    /// true = 纯声明 (类内 `Ret m() const;` 无 body). lower 端据此
     /// 输出原型而非空 weak 定义 (空定义会与类外定义产生重复符号, 链接器
     /// 可能选空的那个, 静默吞掉正确实现).
     pub is_decl: bool,
@@ -1441,7 +1441,7 @@ pub enum CppStmt {
         then: Box<CppBody>,
         els: Option<Box<CppBody>>,
     },
-    /// M17.0: `if constexpr (cond) { ... }` 编译期分支 - lower 时 const 求值并选分支
+    /// `if constexpr (cond) { ... }` 编译期分支 - lower 时 const 求值并选分支
     IfConstexpr {
         cond: CppExpr,
         then: Box<CppBody>,
@@ -1484,7 +1484,7 @@ pub enum CppStmt {
     Block(CppBody),
     /// `this->member = expr` 或 `this->member(args)`
     ThisMember(String, Box<CppStmt>),
-    /// M9: 局部变量声明 `T name;` / `T name = init;` / `auto name = init;`
+    /// 局部变量声明 `T name;` / `T name = init;` / `auto name = init;`
     LocalVar {
         ty: MangleType,
         name: String,
@@ -1496,7 +1496,7 @@ pub enum CppStmt {
         /// 属主走这一格, **不进** `ty` 的拼写 (D612 的末段口径一个字都不许动)。
         qual_path: Option<String>,
     },
-    /// M10+: 静态局部变量 `static T name = init;`
+    /// 静态局部变量 `static T name = init;`
     /// 触发 `__cxa_guard_*` 调用 (C++ ABI 线程安全单次初始化)
     StaticLocal {
         ty: MangleType,
@@ -1564,12 +1564,12 @@ pub enum CppStmt {
         spec: DeclSpec,
         declarators: Vec<InitDeclarator>,
     },
-    /// `try { ... } catch (T& e) { ... }` (M8)
+    /// `try { ... } catch (T& e) { ... }`
     Try {
         body: Box<CppBody>,
         catches: Vec<CatchClause>,
     },
-    /// `throw expr;` (M8)
+    /// `throw expr;`
     Throw(Option<CppExpr>),
     /// `do stmt while (expr);`
     DoWhile {
@@ -1583,9 +1583,9 @@ pub enum CppStmt {
         label: String,
         stmt: Box<CppStmt>,
     },
-    /// `break;` (M8)
+    /// `break;`
     Break,
-    /// `continue;` (M8)
+    /// `continue;`
     Continue,
     /// C++17 `[[fallthrough]];` / GCC `__attribute__((fallthrough));`
     /// 显式标记 switch case 有意贯穿.
@@ -1608,11 +1608,11 @@ pub enum CppStmt {
         /// 用于 `-Wimplicit-fallthrough` 把 W0501 定位到 case 标签 (对齐 C 端).
         label_spans: Vec<Span>,
     },
-    /// `co_await expr;` (C++20 协程, M9 占位)
+    /// `co_await expr;` (C++20 协程, 占位)
     CoAwait(CppExpr),
-    /// `co_yield expr;` (C++20 协程, M9 占位)
+    /// `co_yield expr;` (C++20 协程, 占位)
     CoYield(CppExpr),
-    /// `co_return expr;` (C++20 协程，M9 占位)
+    /// `co_return expr;` (C++20 协程，占位)
     CoReturn(Option<CppExpr>),
     /// C++17 结构化绑定 `auto [a, b, c] = expr;`
     StructuredBinding {
@@ -1725,13 +1725,13 @@ pub enum CppExpr {
         class: String,
         name: String,
     },
-    /// M26: 带显式模板实参的模板名 `foo<int>` / `Box<T>` (作为 callee 出现)
+    /// 带显式模板实参的模板名 `foo<int>` / `Box<T>` (作为 callee 出现)
     /// lower 阶段按实参实例化模板函数并调用.
     TemplateIdent {
         name: String,
         args: Vec<MangleType>,
     },
-    /// M29: 模板实例静态成员/枚举常量访问 `Tpl<Args>::member`.
+    /// 模板实例静态成员/枚举常量访问 `Tpl<Args>::member`.
     /// 类内 enum 常量降级为全局名, 引用处按短名输出; 访问前需触发实例化.
     ///
     /// D616: `tail` 是 head 与 `member` 之间的限定链接 ([basic.lookup.qual] 的
@@ -1745,17 +1745,17 @@ pub enum CppExpr {
         tail: Vec<TplSegment>,
         member: String,
     },
-    /// M10+: 大括号初始化列表 `{1, 2, 3}` (initializer_list)
+    /// 大括号初始化列表 `{1, 2, 3}` (initializer_list)
     InitList(Vec<CppExpr>),
-    /// M10+: 类型化的大括号初始化列表 `T{1, 2, 3}` (initializer_list<T>)
+    /// 类型化的大括号初始化列表 `T{1, 2, 3}` (initializer_list<T>)
     TypedInitList {
         ty: MangleType,
         elems: Vec<CppExpr>,
     },
-    /// M17.0: `obj.*ptr_to_member` 真解引用 (指针到数据成员)
+    /// `obj.*ptr_to_member` 真解引用 (指针到数据成员)
     /// 成员指针以 size_t 偏移表示; lower 阶段查表得到 offsetof(struct T, f)
     MemberStar(Box<CppExpr>, String),
-    /// M17.0: `obj->*ptr_to_member` 真解引用 (obj 是指针, member 是偏移)
+    /// `obj->*ptr_to_member` 真解引用 (obj 是指针, member 是偏移)
     PtrMemberStar(Box<CppExpr>, String),
     Call(Box<CppExpr>, Vec<CppExpr>),
     /// M17.0: `new T[n]` 数组分配
@@ -1766,14 +1766,14 @@ pub enum CppExpr {
         init: Vec<CppExpr>,
     },
     New(String, Vec<CppExpr>),
-    /// M17.0: `new (ptr) T(args)` placement new
+    /// `new (ptr) T(args)` placement new
     PlacementNew {
         ptr: Box<CppExpr>,
         ty: String,
         args: Vec<CppExpr>,
     },
     Delete(Box<CppExpr>),
-    /// M17.0: `delete[] p` 数组释放
+    /// `delete[] p` 数组释放
     DeleteArr(Box<CppExpr>),
     /// D257 [expr.pseudo]: 伪析构调用 `obj.~type-id ()` / `obj->~type-id ()`。
     ///
@@ -1814,50 +1814,50 @@ pub enum CppExpr {
     Alignof(SizeofArg),
     /// `typeid(e)` (M8) -> M17.0 真 RTTI
     Typeid(Box<CppExpr>),
-    /// M17.0: `typeid(T)` 静态类型 RTTI (无运行时, 取静态 typeinfo)
+    /// `typeid(T)` 静态类型 RTTI (无运行时, 取静态 typeinfo)
     TypeidType(MangleType),
-    /// `dynamic_cast<T*>(e)` (M8)
+    /// `dynamic_cast<T*>(e)`
     DynamicCast {
         ty: MangleType,
         expr: Box<CppExpr>,
     },
-    /// M18: C++23 多维下标 `obj[i, j, k]` -> `MultiIndex(obj, [i, j, k])`
+    /// C++23 多维下标 `obj[i, j, k]` -> `MultiIndex(obj, [i, j, k])`
     /// lower 阶段改写为 C 函数调用 `__dcc_multi_index_<n>(obj, ...)`
     MultiIndex(Box<CppExpr>, Vec<CppExpr>),
-    /// `static_cast<T>(e)` (M8)
+    /// `static_cast<T>(e)`
     StaticCast {
         ty: MangleType,
         expr: Box<CppExpr>,
     },
-    /// `const_cast<T>(e)` (M8)
+    /// `const_cast<T>(e)`
     ConstCast {
         ty: MangleType,
         expr: Box<CppExpr>,
     },
-    /// `reinterpret_cast<T>(e)` (M8)
+    /// `reinterpret_cast<T>(e)`
     ReinterpretCast {
         ty: MangleType,
         expr: Box<CppExpr>,
     },
-    /// Lambda 表达式 (M8: 降级为闭包类型)
+    /// Lambda 表达式 (降级为闭包类型)
     Lambda(LambdaExpr),
-    /// 运算符调用 (M8: 解析时合成, lower 时按运算符分派)
+    /// 运算符调用 (解析时合成, lower 时按运算符分派)
     OpCall {
         op: crate::cpp::mangle::Operator,
         /// 显式形参 (含左操作数); 一元/转型时只 1 个
         args: Vec<CppExpr>,
     },
-    /// 三元 `cond ? a : b` (M8: 解析器支持, 留作降级)
+    /// 三元 `cond ? a : b` (解析器支持, 留作降级)
     Ternary {
         cond: Box<CppExpr>,
         then: Box<CppExpr>,
         els: Box<CppExpr>,
     },
-    /// 逗号 `(a, b)` (M8: 表达式级)
+    /// 逗号 `(a, b)` (表达式级)
     Comma(Vec<CppExpr>),
     /// 字符串字面量拼接: `"a" "b"` -> "ab"
     StrConcat(Vec<String>),
-    /// G12: 参数包展开 `args...` —— 出现在实参列表 / 初始化列表 / 基类实参
+    /// 参数包展开 `args...` —— 出现在实参列表 / 初始化列表 / 基类实参
     /// 等**列表**语境, 由模板单态化 (`template::substitute_*`) 按推导出的包
     /// 大小摊平成 N 个元素. 孤立于列表之外 (如 `args... + 1`) 是非法 C++,
     /// 摊平阶段会硬报错, 不静默丢代码.
@@ -1912,6 +1912,8 @@ pub enum TraitKind {
     /// [class.dtor]/16-18: 析构函数是否平凡 (没有 user-provided 析构、没有虚函数与
     /// 虚基类, 且所有直接基类与所有非静态数据成员都平凡可析构)。
     HasTrivialDestructor,
+    /// [class]/7: 类型是否满足标准布局的全部条件。
+    IsStandardLayout,
 }
 
 impl TraitKind {
@@ -1919,15 +1921,16 @@ impl TraitKind {
     pub fn keyword(self) -> &'static str {
         match self {
             TraitKind::HasTrivialDestructor => "__has_trivial_destructor",
+            TraitKind::IsStandardLayout => "__is_standard_layout",
         }
     }
-
 }
 
 /// 一个标识符是不是类型谓词关键字。
 pub fn trait_kind_of(n: &str) -> Option<TraitKind> {
     match n {
         "__has_trivial_destructor" => Some(TraitKind::HasTrivialDestructor),
+        "__is_standard_layout" => Some(TraitKind::IsStandardLayout),
         _ => None,
     }
 }
@@ -1936,7 +1939,7 @@ pub fn trait_kind_of(n: &str) -> Option<TraitKind> {
 pub enum SizeofArg {
     Type(MangleType),
     Expr(Box<CppExpr>),
-    /// G12: `sizeof...(Pack)` —— 包中元素个数, 单态化时替成字面量.
+    /// `sizeof...(Pack)` —— 包中元素个数, 单态化时替成字面量.
     Pack(String),
 }
 
@@ -1952,7 +1955,7 @@ fn sizeor_align(arg: SizeofArg, is_alignof: bool) -> CppExpr {
 }
 
 impl CppExpr {
-    /// G12: 借出所有**直接子表达式**, 供重写式遍历使用.
+    /// 借出所有**直接子表达式**, 供重写式遍历使用.
     ///
     /// 穷尽 match (无 `_` 兼底): 新增变体时编译失败会强制这里同步更新,
     /// 否则模板体里的依赖名字 / 包展开会被遍历静默漏过 —— 与禁止
@@ -2036,7 +2039,7 @@ impl CppExpr {
         }
     }
 
-    /// G12: 借出所有**允许参数包展开的列表语境** (实参列表 / 初始化列表 /
+    /// 借出所有**允许参数包展开的列表语境** (实参列表 / 初始化列表 /
     /// 函数式转换实参). `T{a, args...}` / `f(a, args...)` 里的 `args...` 就
     /// 在这类位置被摊平成 N 个元素.
     pub fn pack_list_mut(&mut self) -> Vec<&mut Vec<CppExpr>> {
@@ -2073,7 +2076,7 @@ impl CppStmt {
         }
     }
 
-    /// G12: 同 [`CppExpr::sub_exprs_mut`], 语句版.
+    /// 同 [`CppExpr::sub_exprs_mut`], 语句版.
     pub fn sub_exprs_mut(&mut self) -> Vec<&mut CppExpr> {
         match self {
             CppStmt::Expr(e)
@@ -2132,13 +2135,13 @@ impl CppStmt {
         }
     }
 
-    /// G12: 同 [`CppExpr::pack_list_mut`], 语句版 (语句本身不含列表, 递归到
+    /// 同 [`CppExpr::pack_list_mut`], 语句版 (语句本身不含列表, 递归到
     /// 子表达式里的列表由 [`Self::sub_exprs_mut`] 驱动).
     pub fn pack_list_mut(&mut self) -> Vec<&mut Vec<CppExpr>> {
         Vec::new()
     }
 
-    /// G12: 借出所有**嵌套语句体** (含 try/catch 的处理器体).
+    /// 借出所有**嵌套语句体** (含 try/catch 的处理器体).
     pub fn sub_bodies_mut(&mut self) -> Vec<&mut CppBody> {
         match self {
             CppStmt::If { then, els, .. } | CppStmt::IfConstexpr { then, els, .. } => {
@@ -2169,7 +2172,7 @@ impl CppStmt {
         }
     }
 
-    /// G12: 借出子**语句** (`for` 的 init/step, 标签语句).
+    /// 借出子**语句** (`for` 的 init/step, 标签语句).
     pub fn sub_stmts_mut(&mut self) -> Vec<&mut CppStmt> {
         match self {
             CppStmt::For { init, step, .. } => {
@@ -2223,7 +2226,7 @@ pub enum BinOpKind {
     AndAssign,
     OrAssign,
     XorAssign,
-    /// 索引下标 `a[b]` (M8: 解析为 BinOp)
+    /// 索引下标 `a[b]` (解析为 BinOp)
     Index,
 }
 
@@ -2240,9 +2243,9 @@ pub enum UnaryOpKind {
     Deref,
 }
 
-/// M17.0: skip_specifiers 返回三态 (override / final / noexcept)
+/// skip_specifiers 返回三态 (override / final / noexcept)
 /// `= 0` / `= delete` / `= default` 三种函数尾缀同样由 `skip_specifiers` 这个
-/// **单一真源**消化并回传 (M30.6): 它们都意味着"无函数体的声明", ctor/dtor /
+/// **单一真源**消化并回传: 它们都意味着"无函数体的声明", ctor/dtor /
 /// 成员函数 / 自由函数四条路径共用同一份判定, 不再各自实现。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpecKinds {
@@ -2257,7 +2260,7 @@ pub struct SpecKinds {
     pub is_pure_virtual: bool,
 }
 
-/// M53: 别名模板表项: (形参名表, 形参默认值表, 目标类型).
+/// 别名模板表项: (形参名表, 形参默认值表, 目标类型).
 /// 抽出类型别名是为了避免在字段上写嵌套过深的泛型
 /// (`HashMap<String, (Vec<String>, Vec<Option<MangleType>>, MangleType)>`).
 type AliasTemplate = (Vec<String>, Vec<Option<MangleType>>, MangleType);
@@ -2271,13 +2274,13 @@ pub struct CppParser<'a> {
     pub diags: Vec<Diagnostic>,
     /// -Wimplicit-fallthrough: switch case 隐式贯穿警告
     pub warn_implicit_fallthrough: bool,
-    /// 解析期间记下的 lambda (M8: lower 时分配闭包类型名)
+    /// 解析期间记下的 lambda (lower 时分配闭包类型名)
     pub lambdas: Vec<LambdaExpr>,
-    /// 嵌套模板 `>>` 拆出的待闭合 `>` 计数 (M18.x, 见 parse_mangle_type_depth)
+    /// 嵌套模板 `>>` 拆出的待闭合 `>` 计数 (见 parse_mangle_type_depth)
     deferred_gt: u32,
-    /// M53: 正在解析**非类型模板实参里的常量表达式** ([temp.arg.nontype]) 的深度.
+    /// 正在解析**非类型模板实参里的常量表达式** ([temp.arg.nontype]) 的深度.
     /// > 0 时 `>` / `>>` 是模板实参列表的收尾而不是二元运算符: 否则
-    /// > `parse_expr` 会把 `S<(2 + 5)> s;` 吃成 `(2 + 5) > s` 、把
+    /// > `parse_expr` 会把 `S<(2 + 5)> s;` 吃成 `(2 + 5) > s`、把
     /// > `buffer<sizeof(int) * 2>` 的闭合 `>` 吞掉.
     nttp_angle_stop: u32,
     /// D16: 当前正在解析的模板的**非类型形参名** (含外层嵌套模板累计)。
@@ -2300,11 +2303,11 @@ pub struct CppParser<'a> {
     /// 形参表 (body 之前) 捕获, 供 `parse_template_decl` 读入 `TemplateArgs.fn_param_defaults`,
     /// 最终供 `deduce_args` 判定「少给实参是否合法」+ native 调用点补齐。
     decl_fn_param_defaults: Vec<ParamDefault>,
-    /// M29: 模板实例 typedef 别名 `typedef Tpl<Args> Alias;`
+    /// 模板实例 typedef 别名 `typedef Tpl<Args> Alias;`
     /// (Alias -> 模板名 + 实参). 表达式 `Alias::member` 展开为
     /// TplStaticAccess, 以触发实例化并引用带前缀的常量.
     pub typedef_alias: std::collections::HashMap<String, (String, Vec<MangleType>)>,
-    /// M53: 别名模板 `template <params> using Name = Type;` ([temp.alias]).
+    /// 别名模板 `template <params> using Name = Type;` ([temp.alias]).
     /// Name → (形参名表, 形参默认值, 目标类型). `<type_traits>` 里的
     /// `enable_if_t` / `conditional_t` / `remove_reference_t` 等 `*_t` 全由它展开.
     /// 展开在**类型解析点**完成 (见 [`CppParser::expand_alias_type`]), 下游
@@ -2360,7 +2363,7 @@ pub struct CppParser<'a> {
     /// 原始源文本引用, 用于容错恢复时提取被跳过区域的原文.
     /// 与 lex.src 相同, 但 parser 级别直接访问更方便.
     src: &'a [u8],
-    /// M31: 已知类型名集合 (class/struct/union/enum tag、typedef/using 别名、
+    /// 已知类型名集合 (class/struct/union/enum tag、typedef/using 别名、
     /// 模板类型参数、namespace 名). `typeid(T)` / `sizeof(T)` 括号内是 type-id
     /// 还是 expression 的消歧必须有这个信息: 语法上 `typeid(a)` 与 `typeid(T)`
     /// 无法区分, 只有"该标识符是否是一个已声明类型的名字"能决定
@@ -2404,7 +2407,7 @@ pub struct CppParser<'a> {
     /// 与具名数组下标走**同一个**求值器, 不立第二条折叠通路。
     /// 同名内容冲突 -> 整条作废 (与 `int_consts` 的歧义规则一致), 绝不猜内容。
     const_arrays: Vec<(String, Option<Vec<i128>>)>, 
-    /// M54: **constexpr 自由函数**表 (名字 → 可解释执行的函数体).
+    /// **constexpr 自由函数**表 (名字 → 可解释执行的函数体).
     ///
     /// 常量表达式里出现函数调用 (`char buf[square(12)];`) 时,
     /// [`CppParser::fold_int_const_expr`] 查这张表把调用折成字面量 ——
@@ -2414,12 +2417,12 @@ pub struct CppParser<'a> {
     /// 只在函数体**完整转换成功**时才登记 ([`Self::to_constexpr_body_stmts`]
     /// 返回 `None` 就不登记): 宁可不折叠, 也绝不给出错的常量值.
     constexpr_fns: std::collections::HashMap<String, ConstexprFunction>,
-    /// M54: **重载歧义**的 constexpr 函数名. 表只以名字为键, 而同一名字的两个
+    /// **重载歧义**的 constexpr 函数名. 表只以名字为键, 而同一名字的两个
     /// 重载 (`constexpr int f(int)` / `constexpr int f(int, int)`) 无法共处一格;
     /// 一旦冲突就把名字放进本集合并从 [`Self::constexpr_fns`] 删掉,
     /// 之后该名的调用永不折叠 (而不是拿错签名去算)。
     constexpr_fn_ambiguous: std::collections::HashSet<String>,
-    /// M54: 当前声明的 decl-specifier-seq 里**已剥掉但仍有语义**的说明符.
+    /// 当前声明的 decl-specifier-seq 里**已剥掉但仍有语义**的说明符.
     /// `parse_decl_list` 过去把 `constexpr`/`consteval`/`constinit` 当成纯语法
     /// 噪声丢掉 ("剥离即遗忘"), 于是同一关键字承载的两条语义 —— 对象的
     /// 常量性 (可登记进 [`Self::int_consts`]) 与函数的可编译期求值性 (可登记进
@@ -2448,7 +2451,7 @@ pub struct CppParser<'a> {
     /// 一直在长, 抄第二份必然漂移; 而真正缺的只是**头之后那一步**该交给谁。
     /// 旗只改那一步, 头部机器一份不破。
     tpl_entity_via_member_arms: bool,
-    /// M54: 全局 / 命名空间作用域对象的**声明类型**表 (声明名 → 完整类型).
+    /// 全局 / 命名空间作用域对象的**声明类型**表 (声明名 → 完整类型).
     ///
     /// `sizeof(全局数组)` 需要表达式类型信息, 而 [cpp_const_eval] 的公共求值器
     /// 只做 `sizeof(类型)` ([expr.sizeof] 的两种形式里 `sizeof(e)` 必须知道
@@ -2470,7 +2473,7 @@ pub struct CppParser<'a> {
     /// 没有符号表, 只能读本表。同名不同目标按“歧义”记成 `None` (与
     /// [`Self::int_consts`] / [`Self::global_obj_tys`] 同一纪律: 宁可折不出, 不猜)。
     typedef_targets: std::collections::HashMap<String, Option<MangleType>>,
-    /// M54: 函数体嵌套深度 (>0 表示正在解析某个函数/lambda 体内的一条语句).
+    /// 函数体嵌套深度 (>0 表示正在解析某个函数/lambda 体内的一条语句).
     /// 局部声明会**遮蔽**全局对象 (`void f(){ int g[3]; char b[sizeof(g)]; }`
     /// 里的 `g` 不是全局 `g`), 而本解析器没有作用域链, 故函数体内一律
     /// **不**使用 [`Self::global_obj_tys`] 折 sizeof 表达式形式。
@@ -2505,9 +2508,11 @@ pub struct CppParser<'a> {
     /// 非保留字 Ident 都放行, 于是 `flag && other;` 这类表达式语句会被读成
     /// 「类型 `flag` 的引用变量 `other`」。用本字段把例外关在语法位置上。
     for_range_decl_depth: u32,
+    /// 仅在解析 `template <> declaration` 的那一条声明时为真。
+    full_fn_spec: bool,
 }
 
-/// M54: 一条声明里被提前剥掉、需交给终端解析函数消费的 decl-specifier.
+/// 一条声明里被提前剥掉、需交给终端解析函数消费的 decl-specifier.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PendingDeclSpec {
     /// `constexpr` / `consteval` / `constinit`
@@ -2528,7 +2533,7 @@ pub struct PendingDeclSpec {
     pub is_extern: bool,
 }
 
-/// M54: 一条全局变量声明的存储期 / cv / 常量性说明符集合.
+/// 一条全局变量声明的存储期 / cv / 常量性说明符集合.
 ///
 /// 旧签名用四个位旗参数 (`is_static`, `is_volatile`, ...) 传递, 新增“常量性”
 /// 需再加两个平行参数且很容易在某个调用点漏一个 —— 改为一个构造器参数。
@@ -2579,7 +2584,7 @@ pub struct GnuSuffix {
     pub is_weak: bool,
 }
 
-/// M54: C++20 的三个"常量"说明符, 剥离语法时需要留住语义.
+/// C++20 的三个"常量"说明符, 剥离语法时需要留住语义.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstexprSpec {
     /// `constexpr` —— 函数: 可编译期求值; 对象: 隐含 `const`.
@@ -2598,8 +2603,8 @@ impl ConstexprSpec {
     }
 }
 
-/// M52: 从 [`CppParser::parse_qualified_name`] 的结果里去掉表示**全局作用域**
-/// 的空首段, 并剥掉末段 (它才是被访问的名字), 得到 `QualifiedAccess` 的 path.
+/// 从 [`CppParser::parse_qualified_name`] 的结果里去掉表示**全局作用域**
+/// 空首段, 并剥掉末段 (它才是被访问的名字), 得到 `QualifiedAccess` 的 path.
 ///
 /// `parse_qualified_name` 用 `parts[0] == ""` 标记 `::` 前缀 (名字/类型文本路径
 /// 需要保留该信息), 但 `CppExpr::QualifiedAccess(path, name)` 的 path 存空段会让
@@ -2743,18 +2748,19 @@ impl<'a> CppParser<'a> {
             block_local_scopes: Vec::new(),
             block_local_serial: 0,
             for_range_decl_depth: 0,
+            full_fn_spec: false,
         };
-        // M54: 构造时直接取的首 token 不过 `bump`, 补一次同样的指数接回.
+        // 构造时直接取的首 token 不过 `bump`, 补一次同样的指数接回.
         p.absorb_truncated_exponent();
         p
     }
 
-    /// M54: 取走 TU 级 constexpr 函数表 (driver 交给下游折叠用).
+    /// 取走 TU 级 constexpr 函数表 (driver 交给下游折叠用).
     pub fn into_constexpr_fns(self) -> std::collections::HashMap<String, ConstexprFunction> {
         self.constexpr_fns
     }
 
-    /// M54: 借用 constexpr 函数表 (求值器只读, 解析过程中折叠用同一张表).
+    /// 借用 constexpr 函数表 (求值器只读, 解析过程中折叠用同一张表).
     pub fn constexpr_fns(&self) -> &std::collections::HashMap<String, ConstexprFunction> {
         &self.constexpr_fns
     }
@@ -2866,7 +2872,7 @@ impl<'a> CppParser<'a> {
     /// `const int`) / `Enum::V` 限定名 / 一元 `+ - !` / `+ - * / % << >> & | ^`
     /// / `&& ||` / 三元 `?:` / 整形 cast。不在表里的名字一律折叠失败 (保守, 不猜值).
     ///
-    /// M54: 新增 **constexpr 函数调用**分支 —— `char buf[square(12)];` 的维度、
+    /// 新增 **constexpr 函数调用**分支 —— `char buf[square(12)];` 的维度、
     /// `constexpr int sq12 = square(12);` 的初值都靠它折叠。实参先各自走一遍
     /// 本函数 (因此嵌套调用 `square(square(3))` 自内向外化简), 再交给
     /// [`eval_cpp_const_full_with_calls`] 的函数体解释器求值.
@@ -3091,7 +3097,7 @@ impl<'a> CppParser<'a> {
         }
     }
 
-    /// M54: 折叠 `sizeof(...)` 两种形式 ([expr.sizeof]).
+    /// 折叠 `sizeof(...)` 两种形式 ([expr.sizeof]).
     ///
     /// 尺寸**唯一真源**是 [`crate::cpp::cpp_const_eval`] 的公共求值器 (它已支持
     /// `sizeof(类型)` 的标量/指针/数组层); 本解析器不再另立一张宽度表, 只负责
@@ -3119,7 +3125,7 @@ impl<'a> CppParser<'a> {
         }
     }
 
-    /// M54: 一个**完整类型**的 `sizeof`; 不完整 (数组边界未知) 或求值器不认的
+    /// 一个**完整类型**的 `sizeof`; 不完整 (数组边界未知) 或求值器不认的
     /// 类型返回 `None`.
     fn sizeof_of_type(ty: &MangleType) -> Option<i128> {
         if !Self::array_bounds_known(ty) {
@@ -3131,7 +3137,7 @@ impl<'a> CppParser<'a> {
         )
     }
 
-    /// M54: 类型是否完整 ([basic.types]): 数组层必须有已知边界
+    /// 类型是否完整 ([basic.types]): 数组层必须有已知边界
     /// (`0` 是 parser 对**不完整数组** `extern char e[];` 的编码,
     /// 它的 `sizeof` 在标准里是非法的, 折成 `0` 比折不出更糟).
     ///
@@ -3148,7 +3154,7 @@ impl<'a> CppParser<'a> {
         }
     }
 
-    /// M54: `sizeof(表达式)` 里表达式的类型 —— 只覆盖**全局/命名空间作用域对象**
+    /// `sizeof(表达式)` 里表达式的类型 —— 只覆盖**全局/命名空间作用域对象**
     /// 可直接查表得到的形态: 名字、限定名、下标、解引用。其余 (`a.b`、函数调用
     /// 结果、依赖模板参数的表达式) 一律 `None`.
     fn sizeof_global_obj_type(&self, e: &CppExpr) -> Option<MangleType> {
@@ -3174,7 +3180,7 @@ impl<'a> CppParser<'a> {
         }
     }
 
-    /// M54: 下标 / 解引用剥掉一层数组 (指针) 或指针间接层, 得到元素类型.
+    /// 下标 / 解引用剥掉一层数组 (指针) 或指针间接层, 得到元素类型.
     fn sizeof_element_type(ty: MangleType) -> Option<MangleType> {
         match ty {
             MangleType::Array(inner, _) | MangleType::Pointer { to: inner, .. } => Some(*inner),
@@ -3190,7 +3196,7 @@ impl<'a> CppParser<'a> {
         self.cur_nttp_names.iter().any(|p| p == name)
     }
 
-    /// M54: 登记一个全局 / 命名空间作用域对象的声明类型.
+    /// 登记一个全局 / 命名空间作用域对象的声明类型.
     ///
     /// 同名多条声明的规则与整型常量池一致 —— **一致就保留, 冲突就删除**:
     /// 删除后该名字的 `sizeof(表达式)` 永不折叠, 宁可退回警告也不给错尺寸。
@@ -3220,7 +3226,7 @@ impl<'a> CppParser<'a> {
         }
     }
 
-    /// M54: 折叠一个 constexpr 函数调用 (含实参里嵌套的调用).
+    /// 折叠一个 constexpr 函数调用 (含实参里嵌套的调用).
     ///
     /// 保守策略: 被调名不在 [`CppParser::constexpr_fns`] 表里、实参个数不匹配、
     /// 解释器报错或循环/递归超限 —— 一律返回 `None` (折叠失败), 绝不给值.
@@ -3265,7 +3271,7 @@ impl<'a> CppParser<'a> {
         eval_cpp_const_full_with_calls(&call, &mut ctx)
     }
 
-    /// M54: 递归把**初始化式**里可编译期求值的常量子树换成字面量.
+    /// 递归把**初始化式**里可编译期求值的常量子树换成字面量.
     ///
     /// 全局对象的初值必须是静态可表示的量: native 后端只认字面量 / 字符串 /
     /// `&具名全局` / 大括号列表。一个 `Call` 混进列表 (例
@@ -3382,7 +3388,7 @@ impl<'a> CppParser<'a> {
         }
     }
 
-    /// M54: 取 `Call` 节点的被调名 (裸名 / 限定名末段 / 模板名).
+    /// 取 `Call` 节点的被调名 (裸名 / 限定名末段 / 模板名).
     fn constexpr_callee_name(e: &CppExpr) -> Option<String> {
         match e {
             CppExpr::Call(callee, _) => match callee.as_ref() {
@@ -3395,7 +3401,7 @@ impl<'a> CppParser<'a> {
         }
     }
 
-    /// M54: 当前是否处于 `static_assert (...)` 声明起点.
+    /// 当前是否处于 `static_assert (...)` 声明起点.
     ///
     /// 词法器把 `static_assert` 当成**普通标识符** (它不是 CppKw), 所以只能在这里
     /// 按「声明起点」收下: 否则它会走 [`Self::parse_free_fn`] 并在 `(` 处失败,
@@ -3418,7 +3424,7 @@ impl<'a> CppParser<'a> {
         )
     }
 
-    /// M54: 解析 `static_assert ( cond [, "msg"] ) ;` ([assert]).
+    /// 解析 `static_assert ( cond [, "msg"] ) ;` ([assert]).
     ///
     /// 条件在**本解析点**就用 [`Self::fold_int_const_expr`] 求值 —— 这条路径已带
     /// constexpr 函数调用折叠 (`static_assert(square(12) == 144);`), 也带整型
@@ -3487,7 +3493,7 @@ impl<'a> CppParser<'a> {
         }
     }
 
-    /// M54: 一条声明里已剥掉的说明符交给终端解析函数消费 (取后即清空,
+    /// 一条声明里已剥掉的说明符交给终端解析函数消费 (取后即清空,
     /// 避免泄到下一条声明)。
     fn take_pending_decl_spec(&mut self) -> PendingDeclSpec {
         std::mem::take(&mut self.pending_decl_spec)
@@ -3500,7 +3506,7 @@ impl<'a> CppParser<'a> {
         std::mem::take(&mut self.type_top_cv)
     }
 
-    /// M54: 当前 token 是否为 `constexpr` / `consteval` / `constinit` 之一.
+    /// 当前 token 是否为 `constexpr` / `consteval` / `constinit` 之一.
     /// 词法器把 `consteval auto` 折叠成单独变体 [`CppKw::ConstevalAuto`],
     /// 它同样是 constexpr 函数说明符, 一并认下.
     fn at_constexpr_spec(&self) -> Option<ConstexprSpec> {
@@ -3586,7 +3592,7 @@ impl<'a> CppParser<'a> {
         out
     }
 
-    /// M54: 该类型是否是可以安全交给整型常量折叠器的**整数标量**.
+    /// 该类型是否是可以安全交给整型常量折叠器的**整数标量**.
     ///
     /// constexpr 函数表只收录“整数进 / 整数出”的函数: 解释器的变量模型是
     /// `HashMap<String, i128>`, 浮点 / 指针 / 类类型在其里没有合法表示,
@@ -3628,7 +3634,7 @@ impl<'a> CppParser<'a> {
         )
     }
 
-    /// M54: 把一个 constexpr 自由函数的**函数体**转换成编译期解释器的语句序列.
+    /// 把一个 constexpr 自由函数的**函数体**转换成编译期解释器的语句序列.
     ///
     /// 两边的 `CppStmt` 是**不同的**枚举 ([`crate::cpp::cpp_const_eval`] 自己建模
     /// 了赋值 / `Adjust` / `Break` 等解释器需要的副作用), 本函数是唯一桥梁.
@@ -3644,7 +3650,7 @@ impl<'a> CppParser<'a> {
         self.to_constexpr_body_stmts(body)
     }
 
-    /// M54: 语句序列 → 解释器语句 (不做 return 检查: 嵌套块 / switch 分支
+    /// 语句序列 → 解释器语句 (不做 return 检查: 嵌套块 / switch 分支
     /// 本身可以只 `break`, return 只需存在于**函数体顶层语句序列**的某处).
     fn to_constexpr_body_stmts(&self, body: &CppBody) -> Option<Vec<ConstEvalStmt>> {
         let mut out = Vec::with_capacity(body.stmts.len());
@@ -3654,7 +3660,7 @@ impl<'a> CppParser<'a> {
         Some(out)
     }
 
-    /// M54: 语句序列里是否至少有一条 `return` (含嵌套块/循环/switch 内).
+    /// 语句序列里是否至少有一条 `return` (含嵌套块/循环/switch 内).
     fn stmt_seq_has_return(stmts: &[CppStmt]) -> bool {
         stmts.iter().any(|s| match s {
             CppStmt::Return(_) => true,
@@ -3677,7 +3683,7 @@ impl<'a> CppParser<'a> {
         })
     }
 
-    /// M54: 单条语句 → 解释器语句列表 (一条声明展开成多条 `Decl`).
+    /// 单条语句 → 解释器语句列表 (一条声明展开成多条 `Decl`).
     fn to_constexpr_stmts(&self, s: &CppStmt) -> Option<Vec<ConstEvalStmt>> {
         let boxed = |v: Vec<ConstEvalStmt>| -> Vec<Box<ConstEvalStmt>> {
             v.into_iter().map(Box::new).collect()
@@ -3782,7 +3788,7 @@ impl<'a> CppParser<'a> {
         })
     }
 
-    /// M54: 表达式语句 → 解释器语句 (赋值 / 增减 → 副作用节点, 其余原样).
+    /// 表达式语句 → 解释器语句 (赋值 / 增减 → 副作用节点, 其余原样).
     ///
     /// 只有**能完整建模副作用**的赋值形态才放行: 左值必须是具名变量,
     /// 否则 (`a[i] = x` / `p->m = x`) 返回 `None` 让整函数不登记 ——
@@ -3848,7 +3854,7 @@ impl<'a> CppParser<'a> {
         Some(vec![ConstEvalStmt::Expr(e.clone())])
     }
 
-    /// M54: for/while 的 init / step 位置只需**一条**语句 (多声明不建模).
+    /// for/while 的 init / step 位置只需**一条**语句 (多声明不建模).
     fn to_constexpr_stmt_single(&self, s: &CppStmt) -> Option<ConstEvalStmt> {
         let mut v = self.to_constexpr_stmts(s)?;
         if v.len() != 1 {
@@ -3857,7 +3863,7 @@ impl<'a> CppParser<'a> {
         v.pop()
     }
 
-    /// M54: 登记一个 **constexpr 自由函数**到编译期求值表.
+    /// 登记一个 **constexpr 自由函数**到编译期求值表.
     ///
     /// 登记门槛 (任一不合条件就**不登记**, 折叠时该调用只会得不到常量而退回
     /// 原有路径, 绝不会拿到错的值):
@@ -3919,7 +3925,7 @@ impl<'a> CppParser<'a> {
         );
     }
 
-    /// M54: 把枚举量初值的 token 拼接文本折成编译期整数.
+    /// 把枚举量初值的 token 拼接文本折成编译期整数.
     ///
     /// 字面量走 [`Self::parse_int_literal_text`]; 不行则把文本**重新**语法分析
     /// 成表达式, 再交给 [`Self::fold_int_const_expr`] —— 这让
@@ -4039,7 +4045,7 @@ impl<'a> CppParser<'a> {
         self.type_names.contains(name)
     }
 
-    /// M54: `sizeof ( ... )` 括号内是否是一个**限定名值** (`ns::a` / `ns::arr`).
+    /// `sizeof ( ... )` 括号内是否是一个**限定名值** (`ns::a` / `ns::arr`).
     ///
     /// 形状必须恰好是 `Ident (:: Ident)* )` —— 末段后面紧跟 `)` 才参与消歧,
     /// 否则 (`ns::a[2]` / `ns::x + 1`) 交给后面的类型试解析 + 回滚路径。
@@ -4248,7 +4254,7 @@ impl<'a> CppParser<'a> {
         cur
     }
 
-    /// M54: 把被词法器**截断的浮点指数**重新接回同一个字面量.
+    /// 把被词法器**截断的浮点指数**重新接回同一个字面量.
     ///
     /// `src/cpp/lexer.rs` 扫数字时只续接字母数字 / `.` / `'` / `p`, 指数符号
     /// `+`/`-` 处直接断词, 于是 `1.0e-05f` 被切成 `1.0e` `-` `05f` 三个 token.
@@ -4340,6 +4346,25 @@ impl<'a> CppParser<'a> {
     /// struct 可能来自 C lexer 的 KwStruct 或裸 Ident)
     fn at_aggr_kw(&self) -> bool {
         Self::is_aggr_kw_tok(self.peek.as_ref())
+    }
+
+    fn class_final_definition_at(&self, i: usize) -> bool {
+        matches!(
+            self.peek_token_at(i),
+            Some(CppTok::Kw(CppKw::Final, _))
+        ) && matches!(
+            self.peek_token_at(i + 1),
+            Some(CppTok::C(Tok {
+                kind: TokKind::LBrace | TokKind::Colon,
+                ..
+            }))
+        )
+    }
+
+    fn take_class_final(&mut self) {
+        if self.class_final_definition_at(0) {
+            self.bump();
+        }
     }
 
     /// 聚合关键字判据的**唯一一份**书写: 主流 (`at_aggr_kw`) 与任意前瞻位共用,
@@ -4737,48 +4762,11 @@ impl<'a> CppParser<'a> {
         }
     }
 
-    /// 解析 `operator` 关键字开头的运算符函数名, 用于 qualified-name 末段
-    /// (例: `storage::operator =` → `"operator="`、`BaseCT::operator[]` →
-    /// `"operator[]"`)。此前 `expect_ident` 把 `operator` 当作 `Kw(Operator)`
-    /// 拒绝, 于是 `storage::operator = (x);` 这类成员调用被顶层降级成
-    /// `OpaqueStmt` (GCC `generic_wide_int::operator=`、`wide_int_storage::
-    /// operator[]` 等遍在)。这里只把 `operator <sym>` 折成一个名字段, 后续
-    /// 作为普通限定名访问/调用处理。
+    /// 限定调用与声明、非限定调用共用同一个 operator-id 解析和身份名公式。
     fn expect_operator_fn_name(&mut self) -> Result<String, CppParseError> {
         self.bump(); // 吞 `operator`
-        match self.bump() {
-            Some(CppTok::C(Tok { kind: TokKind::Assign, .. })) => Ok("operator=".into()),
-            Some(CppTok::C(Tok { kind: TokKind::LBracket, .. })) => {
-                if matches!(self.peek, Some(CppTok::C(Tok { kind: TokKind::RBracket, .. }))) {
-                    self.bump();
-                }
-                Ok("operator[]".into())
-            }
-            Some(CppTok::C(Tok { kind: TokKind::LParen, .. })) => {
-                if matches!(self.peek, Some(CppTok::C(Tok { kind: TokKind::RParen, .. }))) {
-                    self.bump();
-                }
-                Ok("operator()".into())
-            }
-            Some(CppTok::C(Tok { kind: TokKind::Lt, .. })) => Ok("operator<".into()),
-            Some(CppTok::C(Tok { kind: TokKind::Gt, .. })) => Ok("operator>".into()),
-            Some(CppTok::C(Tok { kind: TokKind::Plus, .. })) => Ok("operator+".into()),
-            Some(CppTok::C(Tok { kind: TokKind::Minus, .. })) => Ok("operator-".into()),
-            Some(CppTok::C(Tok { kind: TokKind::Star, .. })) => Ok("operator*".into()),
-            Some(CppTok::C(Tok { kind: TokKind::Amp, .. })) => Ok("operator&".into()),
-            Some(CppTok::C(Tok { kind: TokKind::EqEq, .. })) => Ok("operator==".into()),
-            Some(CppTok::C(Tok { kind: TokKind::Arrow, .. })) => Ok("operator->".into()),
-            Some(CppTok::C(Tok { kind: TokKind::Tilde, .. })) => Ok("operator~".into()),
-            Some(CppTok::Kw(CppKw::New, _)) => Ok("operator new".into()),
-            Some(CppTok::Kw(CppKw::Delete, _)) => Ok("operator delete".into()),
-            Some(CppTok::Kw(kw, _)) => Ok(format!("operator {}", kw.as_str())),
-            Some(CppTok::C(Tok { kind: TokKind::Ident, text, .. })) => Ok(format!("operator {}", text)),
-            other => {
-                let got = format!("{:?}", other);
-                self.peek = other;
-                Err(CppParseError::Unexpected("operator symbol", got, self.span()))
-            }
-        }
+        let op = self.parse_operator_name()?;
+        Ok(format!("operator{}", op.identity_suffix()))
     }
 
     /// 期望一个 (可限定的) 名字: `Base` / `ns::Base` / `A::B::C`。
@@ -4869,7 +4857,7 @@ impl<'a> CppParser<'a> {
         Ok(CppExpr::QualifiedAccess(path, last))
     }
 
-    /// M55: 返回类型位置的限定名解析 —— 与 [`Self::parse_qualified_name`] 的唯一
+    /// 返回类型位置的限定名解析 —— 与 [`Self::parse_qualified_name`] 的唯一
     /// 区别是**声明符边界规则**.
     ///
     /// `[decl-specifier-seq] <nested-name-specifier>? declarator` 在词法上都是
@@ -5028,7 +5016,7 @@ impl<'a> CppParser<'a> {
         let mut clone = self.lex.clone();
         let mut prev = self.peek.clone();
         let mut depth: i32 = 1;
-        // M53: 括号内的 `<` `>` `;` `,` 不参与模板实参判定: `enable_if_t<sizeof(T) == 4, T>`
+        // 括号内的 `<` `>` `;` `,` 不参与模板实参判定: `enable_if_t<sizeof(T) == 4, T>`
         // 这类带括号的非类型实参里, `sizeof(T)` 闭合的那个 `)` 不是语句结束.
         let mut paren: i32 = 0;
         loop {
@@ -5085,7 +5073,7 @@ impl<'a> CppParser<'a> {
                         );
                     }
                 },
-                // M53: 括号/方括号嵌套内的 token 一律不影响尖括号平衡判断
+                // 括号/方括号嵌套内的 token 一律不影响尖括号平衡判断
                 CppTok::C(Tok {
                     kind: TokKind::LParen | TokKind::LBracket,
                     ..
@@ -6062,7 +6050,14 @@ impl<'a> CppParser<'a> {
         let mut inner: Option<(TemplateArgs, Option<String>, bool)> = None;
         let mut entity = d;
         loop {
-            let CppDecl::Template { params, decl, requires, is_export } = entity else {
+            let CppDecl::Template {
+                params,
+                decl,
+                requires,
+                is_export,
+                ..
+            } = entity
+            else {
                 break;
             };
             headers += 1;
@@ -6090,6 +6085,7 @@ impl<'a> CppParser<'a> {
             decl: Box::new(entity),
             requires,
             is_export,
+            explicit_spec_args: None,
         })
     }
 
@@ -6302,28 +6298,34 @@ impl<'a> CppParser<'a> {
         }
     }
 
-    /// M30.2: `struct/union [Name]` 后是否是聚合定义/前向/继承形态
+    /// `struct/union [Name]` 后是否是聚合定义/前向/继承形态
     /// (`{` / `:` / `;`)；`struct tm *gmtime(...)` 等类型使用形态返回
     /// false，交由函数/变量声明解析。
     fn aggr_looks_like_def(&self) -> bool {
-        let k = self.skip_aggr_head_prefix_at(1);
-        match self.peek_token_at(k) {
+        let mut k = self.skip_aggr_head_prefix_at(1);
+        if matches!(
+            self.peek_token_at(k),
             Some(CppTok::C(Tok {
                 kind: TokKind::LBrace | TokKind::Colon | TokKind::Semi,
                 ..
-            })) => true,
-            Some(CppTok::C(Tok {
-                kind: TokKind::Ident,
-                ..
-            })) => matches!(
-                self.peek_token_at(k + 1),
-                Some(CppTok::C(Tok {
-                    kind: TokKind::LBrace | TokKind::Colon | TokKind::Semi,
-                    ..
-                }))
-            ),
-            _ => false,
+            }))
+        ) {
+            return true;
         }
+        if !Self::tok_is_name_ident(self.peek_token_at(k).as_ref()) {
+            return false;
+        }
+        k += 1;
+        if self.class_final_definition_at(k) {
+            k += 1;
+        }
+        matches!(
+            self.peek_token_at(k),
+            Some(CppTok::C(Tok {
+                kind: TokKind::LBrace | TokKind::Colon | TokKind::Semi,
+                ..
+            }))
+        )
     }
 
     /// [dcl.attr]/1: tag 关键字与 tag 名之间可以夹杂 `alignas (...)` 与
@@ -6683,7 +6685,7 @@ impl<'a> CppParser<'a> {
     /// (`src/parser.rs::parse_decl` 返回 `Vec<Decl>`) 保持同一形状。
     /// 其余形态 (函数 / class / 模板 / namespace / using / module ...) 都是单元素。
     fn parse_decl_list(&mut self) -> Result<Vec<CppDecl>, CppParseError> {
-        // M54: 一条**新**声明从干净的说明符状态开始 —— 上一跳残留的
+        // 一条**新**声明从干净的说明符状态开始 —— 上一跳残留的
         // `constexpr` 不能泄到不相关的声明上 (否则一个标量会被当成常量池登记,
         // 给出错的数组维度 / 初值). 同一跳内的内部递归走
         // [`Self::parse_decl_list_carrying_spec`], 说明符因此得以保留.
@@ -6696,7 +6698,7 @@ impl<'a> CppParser<'a> {
         self.parse_decl_list_carrying_spec()
     }
 
-    /// M54: [`Self::parse_decl_list`] 的实现体 —— 不清除
+    /// [`Self::parse_decl_list`] 的实现体 —— 不清除
     /// [`CppParser::pending_decl_spec`], 供需要回到**同一条**声明剩余
     /// decl-specifier (`constexpr` / `extern` 之后继续解析同一跳) 时使用.
     fn parse_decl_list_carrying_spec(&mut self) -> Result<Vec<CppDecl>, CppParseError> {
@@ -6718,12 +6720,12 @@ impl<'a> CppParser<'a> {
         ) {
             return self.parse_typedef_decl();
         }
-        // M54: `static_assert (...)` 必须先于「Ident 开头 => 函数」的分流收掉:
+        // `static_assert (...)` 必须先于「Ident 开头 => 函数」的分流收掉:
         // 它在词法层只是普通标识符, 落到 parse_free_fn 会失败并降级成 Opaque.
         if self.at_static_assert_decl() {
             return self.parse_static_assert_decl();
         }
-        // 模板声明 (M8: 简化为占位)
+        // 模板声明 (简化为占位)
         if self.at(CppKw::Template) {
             return self.parse_template_decl(false);
         }
@@ -6743,19 +6745,19 @@ impl<'a> CppParser<'a> {
         {
             return Ok(vec![self.parse_namespace_decl()?]);
         }
-        // using 声明 (M8)
+        // using 声明
         if self.at(CppKw::Using) {
             return Ok(vec![self.parse_using_decl(true)?]);
         }
-        // C++20 module / export module (M9: 占位)
+        // C++20 module / export module (占位)
         if self.at(CppKw::Module) {
             return Ok(vec![self.parse_module_decl()?]);
         }
-        // C++20 import (M9: 占位)
+        // C++20 import (占位)
         if self.at(CppKw::Import) {
             return Ok(vec![self.parse_import_decl()?]);
         }
-        // C++20 export { ... } (M9: 占位)
+        // C++20 export { ... } (占位)
         if self.at(CppKw::Export) {
             return self.parse_export_decl();
         }
@@ -6843,7 +6845,7 @@ impl<'a> CppParser<'a> {
             }
             return Ok(out);
         }
-        // C++20 concept (M9: 占位, 仅顶层)
+        // C++20 concept (占位, 仅顶层)
         if self.at(CppKw::Concept) {
             return Ok(vec![self.parse_concept_decl()?]);
         }
@@ -6851,9 +6853,9 @@ impl<'a> CppParser<'a> {
         if self.at_linkage_spec() {
             return self.parse_linkage_spec();
         }
-        // M30.2: `extern` 链接性说明 + 普通声明 (`extern void f(...);`,
+        // `extern` 链接性说明 + 普通声明 (`extern void f(...);`,
         // `extern T g;`) - 无 "C" 字面量时跳过 extern, 按普通声明解析.
-        // G10: 特殊处理 `extern template ...;`
+        // 特殊处理 `extern template ...;`
         if matches!(
             &self.peek,
             Some(CppTok::C(Tok {
@@ -6889,7 +6891,7 @@ impl<'a> CppParser<'a> {
                 return self.parse_decl_list_carrying_spec();
             }
         }
-        // M54: 说明符可以任意顺序交错 (`static constexpr int N = 5;` /
+        // 说明符可以任意顺序交错 (`static constexpr int N = 5;` /
         // `constexpr static int M = 6;`)。已经进入 constexpr 剥离状态时,
         // 同一条声明里的 `static` / `const` 也得在本跳吃掉 (否则会撞上
         // 不认识它们的类型解析器), 并把存储期信息一并带到终端。
@@ -6915,7 +6917,7 @@ impl<'a> CppParser<'a> {
                 return self.parse_decl_list_carrying_spec();
             }
         }
-        // M30.2: `__extension__` GNU 前缀 - 无语义, 跳过后按普通声明
+        // `__extension__` GNU 前缀 - 无语义, 跳过后按普通声明
         // 解析 (`__extension__ typedef struct {...} lldiv_t;` 等).
         if let Some(CppTok::C(Tok {
             kind: TokKind::Ident,
@@ -6928,32 +6930,12 @@ impl<'a> CppParser<'a> {
                 return self.parse_decl_list();
             }
         }
-        // class / struct Name (M8: 可继承)
-        // M30.2: `class Name *fn()` / `class Name var` 是 elaborated type
+        // class / struct Name (可继承)
+        // `class Name *fn()` / `class Name var` 是 elaborated type
         // 说明符 (函数声明/变量声明), 不是类定义. 只有 `class Name {` /
         // `class Name :` / `class Name ;` 才是类定义/前向声明.
         if self.at(CppKw::Class) {
-            // 前瞻用与 `aggr_looks_like_def` 同一座「跨过 alignas/属性」的形状判定
-            // (`class [[attr]] X {` 的属性序列在名字之前)。
-            let k = self.skip_aggr_head_prefix_at(1);
-            let is_def = match self.peek_token_at(k) {
-                Some(CppTok::C(Tok {
-                    kind: TokKind::LBrace | TokKind::Colon | TokKind::Semi,
-                    ..
-                })) => true,
-                Some(CppTok::C(Tok {
-                    kind: TokKind::Ident,
-                    ..
-                })) => matches!(
-                    self.peek_token_at(k + 1),
-                    Some(CppTok::C(Tok {
-                        kind: TokKind::LBrace | TokKind::Colon | TokKind::Semi,
-                        ..
-                    }))
-                ),
-                _ => false,
-            };
-            if is_def {
+            if self.aggr_looks_like_def() {
                 return Ok(vec![self.parse_class_decl()?]);
             }
             // elaborated type: fall through 到 free fn / global var
@@ -6982,7 +6964,7 @@ impl<'a> CppParser<'a> {
         {
             return self.emit_top_aggr(false);
         }
-        // M30.2: 顶层 union 定义 (`union U { ... };`) - 复用聚合解析,
+        // 顶层 union 定义 (`union U { ... };`) - 复用聚合解析,
         // is_union 标记 lower 发射 union 关键字. 之前 KwUnion 只在类型
         // 关键字列表里走变量声明回退, 遇 `{` 直接 declaration form 错误.
         if matches!(
@@ -7036,8 +7018,8 @@ impl<'a> CppParser<'a> {
             }
             return self.parse_free_fn();
         }
-        // M9: 顶层声明以类型关键字开头 (`void f()`, `int g(int)`)
-        // M11 stdlib: 支持返回类型带指针/引用, 如 `char* strcpy(char* dst, ...)`
+        // 顶层声明以类型关键字开头 (`void f()`, `int g(int)`)
+        // stdlib: 支持返回类型带指针/引用, 如 `char* strcpy(char* dst, ...)`
         // 同时支持 C++ 关键字 (CppTok::Kw) 与 C 关键字 (CppTok::C)
         let is_type_kw_or_spec = matches!(
             &self.peek,
@@ -7076,7 +7058,7 @@ impl<'a> CppParser<'a> {
                     | CppKw::Const
                     | CppKw::Volatile
                     | CppKw::Class
-                    // M55: `typename` 消歧义前缀开头的声明 (`typename enable_if<..>::type
+                    // `typename` 消歧义前缀开头的声明 (`typename enable_if<..>::type
                     // f(T)`) 与限定类型同形, 必须一起进入「函数 vs 变量」前瞻分流;
                     // 否则既不命中 Ident 分支也不命中类型关键字分支, 整条降级 Opaque.
                     | CppKw::Typename
@@ -7157,7 +7139,7 @@ impl<'a> CppParser<'a> {
                         j += 1;
                         continue;
                     }
-                    // M30.2: elaborated type `class Name` 在返回类型位置
+                    // elaborated type `class Name` 在返回类型位置
                     // (`class mkdeps *cpp_get_deps(...)`).
                     if matches!(k, CppKw::Class) {
                         j += 1;
@@ -7197,7 +7179,7 @@ impl<'a> CppParser<'a> {
                         j += 1;
                         continue;
                     }
-                    // M30.2: elaborated type `struct S` / `union U` / `enum E`
+                    // elaborated type `struct S` / `union U` / `enum E`
                     // 在返回类型位置 (如 `const struct line_map *fn(...)`).
                     // 吞关键字 + 后续标识符 (类型名).
                     if matches!(t.kind, TokKind::KwStruct | TokKind::KwUnion | TokKind::KwEnum) {
@@ -7263,7 +7245,7 @@ impl<'a> CppParser<'a> {
                         j += 1;
                         continue;
                     }
-                    // M26: `Holder<int>` 模板类型 (跳过后再验证是函数名)
+                    // `Holder<int>` 模板类型 (跳过后再验证是函数名)
                     if matches!(
                         next,
                         Some(CppTok::C(Tok {
@@ -7272,6 +7254,17 @@ impl<'a> CppParser<'a> {
                         }))
                     ) {
                         if let Some(after) = self.skip_template_args_at(j + 1) {
+                            if self.full_fn_spec
+                                && matches!(
+                                    self.peek_token_at(after),
+                                    Some(CppTok::C(Tok {
+                                        kind: TokKind::LParen,
+                                        ..
+                                    }))
+                                )
+                            {
+                                break;
+                            }
                             // D11: `int V<T>::cnt = 0;` —— template-id 之后还有 `::`,
                             // 而那条限定链的末尾是 `=` / `,` / `;` (不是 `(`), 说明
                             // `V<T>` 是**嵌套名说明符**而不是返回类型: 前瞻必须停在
@@ -7306,7 +7299,7 @@ impl<'a> CppParser<'a> {
                         }
                     }
                 }
-                // M55: nested-name-specifier 的 `::` 分隔符 —— 跳过它继续看后一段
+                // nested-name-specifier 的 `::` 分隔符 —— 跳过它继续看后一段
                 // (`typename A::B::type f()` / `A<int>::type f()` 等多段限定名);
                 // 不跳则前瞻停在首段, 将类型误判为函数名。
                 if matches!(tok, CppTok::ColonColon(_)) {
@@ -7341,15 +7334,29 @@ impl<'a> CppParser<'a> {
             // 受益, builtin 关键字与 elaborated-specifier 开头的同一条文法仍整条被判给函数,
             // 在形参表里撞开字面量后降级 `unsupported opaque declaration:  q(9);`(实测)。
             let object_init_ahead = is_name_ident && self.toplevel_paren_list_is_object_init();
-            let is_fn = (is_name_ident
-                && matches!(
-                    self.peek_token_at(name_pos + 1),
-                    Some(CppTok::C(Tok {
-                        kind: TokKind::LParen,
-                        ..
-                    }))
-                )
-                && !object_init_ahead)
+            let full_spec_fn = self.full_fn_spec
+                && is_name_ident
+                && self
+                    .skip_template_args_at(name_pos + 1)
+                    .is_some_and(|after| {
+                        matches!(
+                            self.peek_token_at(after),
+                            Some(CppTok::C(Tok {
+                                kind: TokKind::LParen,
+                                ..
+                            }))
+                        )
+                    });
+            let is_fn = full_spec_fn
+                || (is_name_ident
+                    && matches!(
+                        self.peek_token_at(name_pos + 1),
+                        Some(CppTok::C(Tok {
+                            kind: TokKind::LParen,
+                            ..
+                        }))
+                    )
+                    && !object_init_ahead)
                 || is_qualified_fn;
             if is_fn {
                 return self.parse_free_fn();
@@ -7379,7 +7386,7 @@ impl<'a> CppParser<'a> {
                 return Ok(vec![self.parse_operator_fn()?]);
             }
         }
-        // M30: 类型关键字起始的全局变量声明 `int g = 5;` /
+        // 类型关键字起始的全局变量声明 `int g = 5;` /
         // `static unsigned long h = 7;`. 之前直接 Unsupported → 整个
         // 文件降级 strip-keywords 模式; 现在显式解析 (失败仍报原错).
         {
@@ -7490,7 +7497,7 @@ impl<'a> CppParser<'a> {
         pattern_text.trim().to_string()
     }
 
-    /// G10: Parse 'extern template <...>;'
+    /// Parse 'extern template <...>;'
     /// Suppresses implicit instantiation of template (explicit instantiation TU has it)
     /// D215: [dcl.mptr] 成员指针声明符。
     ///
@@ -7711,7 +7718,7 @@ impl<'a> CppParser<'a> {
         let entity_via_member_arms = std::mem::take(&mut self.tpl_entity_via_member_arms);
         self.expect_kw(CppKw::Template)?;
 
-        // G13: Check if this is a full specialization: `template<>` or `template<int>`
+        // Check if this is a full specialization: `template<>` or `template<int>`
         // Key difference: no type parameters between <>
         if !matches!(
             &self.peek,
@@ -7758,17 +7765,21 @@ impl<'a> CppParser<'a> {
             // 不改变被定义成员的符号身份, 所以这里丢弃头而不新建 AST 形状。
             if !Self::is_aggr_kw_tok(self.peek_token_at(1).as_ref()) {
                 self.bump(); // 空形参表的闭合 `>` (开 `<` 已在上面吃掉)
-                if self.at(CppKw::Template) {
-                    return self.parse_template_decl(false);
-                }
-                return self.parse_decl_list();
+                let prev_full_fn_spec = std::mem::replace(&mut self.full_fn_spec, true);
+                let parsed = if self.at(CppKw::Template) {
+                    self.parse_template_decl(false)
+                } else {
+                    self.parse_decl_list()
+                };
+                self.full_fn_spec = prev_full_fn_spec;
+                return parsed;
             }
             // 全特化: `template<> struct X<实参> { ... }`
             return Ok(vec![self.parse_full_specialization()?]);
         }
 
         // Regular partial/primary template with type parameters
-        // M51: 这里原本再 bump 一次并注释为 "consume <" —— 但 `<` 在上面已经吃掉了,
+        // 这里原本再 bump 一次并注释为 "consume <" —— 但 `<` 在上面已经吃掉了,
         // 于是参数表的**第一个 token** 被无条件丢弃:
         //   * `template <int N>`   -> `int` 被吞, N 退成一个普通类型形参 (非类型信息丢失);
         //   * `template <typename... Args>` -> `typename` 被吞, `...` 落在形参名位置
@@ -7918,7 +7929,7 @@ impl<'a> CppParser<'a> {
                 break;
             }
             // class / typename Name (= default)?
-            // M18.0: 接受 CppKw::Class (C++ 词法) 和 Ident "class" (C 词法)
+            // 接受 CppKw::Class (C++ 词法) 和 Ident "class" (C 词法)
             let has_kw = self.at(CppKw::Typename)
                 || self.at(CppKw::Class)
                 || matches!(&self.peek, Some(CppTok::C(Tok { kind: TokKind::Ident, text, .. })) if text == "class");
@@ -8133,10 +8144,10 @@ impl<'a> CppParser<'a> {
             }
             // M30.1: 非类型形参 (`template <typename T, bool B>` /
             // `<int N>` / `<unsigned long N>` / `<size_t N>`).
-            // Step 2 (A) 扩展: 同时支持非类型参数 pack
+            // 扩展: 同时支持非类型参数 pack
             // (`template <typename T, T... Ints>` 与 `template <int... N>`),
             // 这是 libstdc++ `integer_sequence<T, Ints...>` 与 `make_index_sequence<N>`
-            // 的实现地基 —— pair 的 piecewise ctor 签名依赖它。
+            // 实现地基 —— pair 的 piecewise ctor 签名依赖它。
             // 尝试 <类型> [...] <名> 形态; 失败回退原路径 (保留旧容忍度)。
             let mut non_type_pack = false;
             // D215: 成员指针形参 (`T *(T::*Next) () const`) —— 类型与声明符**一次**
@@ -8280,7 +8291,7 @@ impl<'a> CppParser<'a> {
                 }))
             ) {
                 self.bump();
-                // M30.1: 非类型形参默认值是编译期字面量 (`= true` / `= 42`)
+                // 非类型形参默认值是编译期字面量 (`= true` / `= 42`)
                 if non_type.is_some() {
                     // D109: NTTP 默认值不限于字面量 —— [temp.arg.nontype] 允许依赖
                     // /限定常量表达式（`bool has_constant_size = Traits::has_constant_size`,
@@ -8309,7 +8320,7 @@ impl<'a> CppParser<'a> {
                 default,
                 non_type: non_type.clone(),
                 is_pack: is_pack || non_type_pack,
-                // G11: Simple heuristic - class keyword without typename suggests template template param
+                // Simple heuristic - class keyword without typename suggests template template param
                 template_params: if has_kw && !is_pack && !non_type.is_some() {
                     Some(1)
                 } else {
@@ -8338,8 +8349,8 @@ impl<'a> CppParser<'a> {
             return Err(CppParseError::Unexpected(">", format!("{:?}", self.peek), self.span()));
         }
         self.bump();
-        // M18.0: `template <T> requires Concept<T>` 后跟 `requires` 子句
-        // M26: 约束文本保存到 CppDecl::Template, 实例化时求值过滤
+        // `template <T> requires Concept<T>` 后跟 `requires` 子句
+        // 约束文本保存到 CppDecl::Template, 实例化时求值过滤
         let requires = self.parse_requires_clause();
         // D16: 把本模板的非类型形参名压入 `cur_nttp_names` (累计外层嵌套), 供接下
         // 来解析的模板体 (偏特化内联体 或 `parse_decl_list`) 里的声明符识别依赖边界。
@@ -8551,6 +8562,7 @@ impl<'a> CppParser<'a> {
                 decl: Box::new(decl),
                 requires: requires.clone(),
                 is_export,
+                explicit_spec_args: None,
             });
         }
         self.cur_nttp_names = saved_nttps;
@@ -9177,7 +9189,7 @@ impl<'a> CppParser<'a> {
         // `parse_member_decl_with_class` 同构): 块内一个成员解析失败**不得**
         // 把整块降级成一个 Opaque, 否则真实 libstdc++ 头 (`namespace std { ... }`
         // 上百个成员) 只要有一处暂不支持的构造就会把整块吞掉, 首错永远停在块头
-        // (如 `std {`) 而无法定位到具体成员 —— 这与 Step 1 (L) 「惰性成员体 /
+        // (如 `std {`) 而无法定位到具体成员 —— 这与「惰性成员体 /
         // 两阶段查找」的时序前提配套: 先把失败局部化, 后续每项能力的落地才能
         // 各自推进, 不存在"一个缺口把整块拖倒"这种缺口。
         while let Some(t) = &self.peek {
@@ -9309,7 +9321,7 @@ impl<'a> CppParser<'a> {
                 body_cv,
             });
         }
-        // M10+: using Base::Base 形式 (继承构造)
+        // using Base::Base 形式 (继承构造)
         if path.len() == 2 && path[0] == path[1] {
             // `using Base::Base;` 继承构造
             if matches!(
@@ -9338,13 +9350,13 @@ impl<'a> CppParser<'a> {
         Ok(CppDecl::Using { is_namespace, path })
     }
 
-    /// G13: Look ahead to determine if we have full specialization syntax
+    /// Look ahead to determine if we have full specialization syntax
     /// Full specializations are:
     /// 1. `template<> identifier ...` (empty parens)
     /// 2. `template<specific_type> identifier ...` (explicit types like template<void>)
     ///
     /// Not full spec: `template<typename T> identifier<T*> ...` (partial with type params + pattern)
-    /// G11: Look ahead to detect template template parameter pattern
+    /// Look ahead to detect template template parameter pattern
     fn lookahead_is_template_template(&self) -> bool {
         // Check pattern: `< typename/class Name > class/typename Name`
         self.peek_token_at(0).is_some_and(|t0| {
@@ -9397,10 +9409,10 @@ impl<'a> CppParser<'a> {
     }
 
     fn lookahead_is_full_specialization(&self) -> bool {
-        // M51: 类模板/函数模板全特化唯一合法书写是 `template <>` (空参数表).
+        // 类模板/函数模板全特化唯一合法书写是 `template <>` (空参数表).
         // 调用点已吃掉开尖括号, 所以 peek 直接是 `>` 就是空表.
         //
-        // G13 原实现"扫到闭合 `>` 前没看见 typename/class 就算全特化", 于是
+        // 原实现"扫到闭合 `>` 前没看见 typename/class 就算全特化", 于是
         // `template <int N> struct Buf { ... }` (非类型形参主模板) 也被吞进
         // 全特化分支: 主模板不进入注册表, `Buf<8>` 退成"未知类型".
         matches!(
@@ -9412,14 +9424,14 @@ impl<'a> CppParser<'a> {
         )
     }
 
-    /// G13: 解析类模板的显式 (全) 特化体.
+    /// 解析类模板的显式 (全) 特化体.
     ///
     /// 形态: `template <> struct X<具体实参> [: 基类列表] { 成员 }`.
     /// 调用方已消费 `template` 与 `<`, 而 `lookahead_is_full_specialization`
     /// 保证此处 `template` 的形参表恰为空 (`>`), 因此直接吃掉它.
     ///
     /// 特化实参来自**名字之后**的 `<...>`: `template<> struct is_integral<int>`
-    /// 的实参是 `[int]`. 早先的实现从 `template<...>` 里取实参, 于是
+    /// 实参是 `[int]`. 早先的实现从 `template<...>` 里取实参, 于是
     ///   * 实参恒为空 -> `find_full_spec` 的 `specific_args.len() != args.len()`
     ///     永不匹配, 全特化形同不存在;
     ///   * 只在 `Ident` token 上累加文本 -> `X<T*>` / `X<const char*>` 的
@@ -9427,7 +9439,7 @@ impl<'a> CppParser<'a> {
     ///   * 顶层逗号处 `break` 且不消费逗号 -> `X<int, double>` 剩下的 token 吐回
     ///     主流, 整个声明解析错位降级成 Opaque.
     ///
-    /// 现在统一走 `parse_template_args_text_list` (与 M51 偏特化收集同源).
+    /// 现在统一走 `parse_template_args_text_list` (与 偏特化收集同源).
     ///
     /// 特化体是一个**完整**的类声明: 基类子句必须解析 (全特化的基类不从主模板
     /// 继承), 成员按类体规则解析 (访问说明符 / 一条声明多声明符 / 失败降级
@@ -9590,7 +9602,7 @@ impl<'a> CppParser<'a> {
         })
     }
 
-    /// M51: 收集位于当前位置的 `<...>` (平衡尖括号, 顶层逗号分隔), 逐段解析成
+    /// 收集位于当前位置的 `<...>` (平衡尖括号, 顶层逗号分隔), 逐段解析成
     /// MangleType; 返回时 `...>` 已被消费. 不在 `<` 处则返回空表.
     ///
     /// 与 `parse_template_decl` 里偏特化的 pattern_text 收集不同, 这里必须走
@@ -9664,7 +9676,7 @@ impl<'a> CppParser<'a> {
         }
     }
 
-    /// 解析 `module foo;` / `module foo:part1;` / `module;` / `module :private;` / `export module foo;` (M9 占位)
+    /// 解析 `module foo;` / `module foo:part1;` / `module;` / `module :private;` / `export module foo;` (占位)
     fn parse_module_decl(&mut self) -> Result<CppDecl, CppParseError> {
         let is_export = false; // 顶层 parse_decl 不带 export 前缀
         self.expect_kw(CppKw::Module)?;
@@ -9677,7 +9689,7 @@ impl<'a> CppParser<'a> {
                 ..
             }))
         ) {
-            // M26.4: `module :private;` - 私有片段 (之后声明不导出)
+            // `module :private;` - 私有片段 (之后声明不导出)
             if matches!(
                 &self.peek,
                 Some(CppTok::C(Tok {
@@ -9723,11 +9735,11 @@ impl<'a> CppParser<'a> {
             })) = &self.peek
             {
                 if text == ":" {
-                    // 跳过 : 之后的 partition 名 (M9 占位)
+                    // 跳过 : 之后的 partition 名 (占位)
                     let _ = self.parse_qualified_name();
                 } else {
                     name = Some(self.expect_ident()?);
-                    // M10+: 检查是否有 : 分区符 (注意: 是 `:` 单冒号, 不是 `::`)
+                    // 检查是否有 : 分区符 (注意: 是 `:` 单冒号, 不是 `::`)
                     if matches!(
                         &self.peek,
                         Some(CppTok::C(Tok {
@@ -9757,7 +9769,7 @@ impl<'a> CppParser<'a> {
         })
     }
 
-    /// 解析 `import foo;` / `import <iostream>;` / `import "header.h";` / `import :part;` (M9 占位)
+    /// 解析 `import foo;` / `import <iostream>;` / `import "header.h";` / `import :part;` (占位)
     fn parse_import_decl(&mut self) -> Result<CppDecl, CppParseError> {
         self.expect_kw(CppKw::Import)?;
         let path = if matches!(
@@ -9767,7 +9779,7 @@ impl<'a> CppParser<'a> {
                 ..
             }))
         ) {
-            // M26.4: `import :part;` - 分区导入 (path 记作 ":part")
+            // `import :part;` - 分区导入 (path 记作 ":part")
             self.bump(); // ':'
             vec![format!(":{}", self.expect_ident()?)]
         } else if matches!(
@@ -9819,15 +9831,15 @@ impl<'a> CppParser<'a> {
         Ok(CppDecl::Import { path })
     }
 
-    /// 解析 `export { ... }` / `export module foo;` / `export template <...>` (M9 占位)
+    /// 解析 `export { ... }` / `export module foo;` / `export template <...>` (占位)
     /// 返回 `Vec<CppDecl>`: `export template` 本身可能展开成多个声明.
     fn parse_export_decl(&mut self) -> Result<Vec<CppDecl>, CppParseError> {
         self.expect_kw(CppKw::Export)?;
-        // M26: `export template <...>` - export 修饰模板声明, 标记 is_export=true
+        // `export template <...>` - export 修饰模板声明, 标记 is_export=true
         if self.at(CppKw::Template) {
             return self.parse_template_decl(true);
         }
-        // M53: 声明级 export (`export int f();` / `export class S {};` /
+        // 声明级 export (`export int f();` / `export class S {};` /
         // `export constexpr int g = 1;`). [module.global.frag] 里
         // `export decl` 与 `export { decl }` 语义等价, 而 dcc 内部"导出"
         // 这个事实的唯一载体是 `CppDecl::ExportBlock` (modules 收集侧 /
@@ -9874,7 +9886,7 @@ impl<'a> CppParser<'a> {
                         let _ = self.parse_qualified_name();
                     } else {
                         name = Some(self.expect_ident()?);
-                        // M10+: 支持 export module foo:part1;
+                        // 支持 export module foo:part1;
                         if matches!(
                             &self.peek,
                             Some(CppTok::C(Tok {
@@ -9919,7 +9931,7 @@ impl<'a> CppParser<'a> {
         // `parse_member_decl_with_class` 同构): 块内一个成员解析失败**不得**
         // 把整块降级成一个 Opaque, 否则真实 libstdc++ 头 (`namespace std { ... }`
         // 上百个成员) 只要有一处暂不支持的构造就会把整块吞掉, 首错永远停在块头
-        // (如 `std {`) 而无法定位到具体成员 —— 这与 Step 1 (L) 「惰性成员体 /
+        // (如 `std {`) 而无法定位到具体成员 —— 这与「惰性成员体 /
         // 两阶段查找」的时序前提配套: 先把失败局部化, 后续每项能力的落地才能
         // 各自推进, 不存在"一个缺口把整块拖倒"这种缺口。
         while let Some(t) = &self.peek {
@@ -9962,7 +9974,7 @@ impl<'a> CppParser<'a> {
         Ok(vec![CppDecl::ExportBlock(body)])
     }
 
-    /// 解析 `concept Name = ...;` (M9 占位)
+    /// 解析 `concept Name = ...;` (占位)
     fn parse_concept_decl(&mut self) -> Result<CppDecl, CppParseError> {
         self.expect_kw(CppKw::Concept)?;
         let name = self.expect_ident()?;
@@ -9977,8 +9989,8 @@ impl<'a> CppParser<'a> {
         }
         self.bump();
         // 简化: 把 = 之后到 **顶层** `;` 之前的 token 收为 body_text (不解析表达式).
-        // M51: 必须按括号深度找收尾分号 —— `concept C = requires(T a) { a + a; };`
-        // 的分号在 `{}` 里还有一个, 早退会把 `} ;` 剩给顶层解析器,
+        // 必须按括号深度找收尾分号 —— `concept C = requires(T a) { a + a; };`
+        // 分号在 `{}` 里还有一个, 早退会把 `} ;` 剩给顶层解析器,
         // 变成 Opaque 并在 native 后端报 "unsupported opaque declaration: ;".
         let mut body_text = String::new();
         let mut depth = 0i32;
@@ -10021,7 +10033,7 @@ impl<'a> CppParser<'a> {
         })
     }
 
-    /// 解析模板 `requires` 子句 (M26), 返回约束表达式文本 (未命中 None).
+    /// 解析模板 `requires` 子句 , 返回约束表达式文本 (未命中 None).
     ///
     /// 约束文本必须**完整**, 因为实例化阶段要把它交给
     /// `feature_degrade::evaluate_trait_condition` 求值 (concept 过滤 / SFINAE).
@@ -10226,7 +10238,7 @@ impl<'a> CppParser<'a> {
         // [dcl.attr]/1: `class [[attr]] X { … }` 的属性序列写在 tag 名之前。
         self.skip_attribute_specifier_seq();
         let name = self.expect_ident()?;
-        // M30.2: 前置声明 `class X;` - no-op (Typedef 占位, lower 不输出;
+        // 前置声明 `class X;` - no-op (Typedef 占位, lower 不输出;
         // 后续完整定义正常处理). GCC 头大量使用前向声明.
         if matches!(
             &self.peek,
@@ -10254,7 +10266,7 @@ impl<'a> CppParser<'a> {
         }
         self.bump();
         let mut members = vec![];
-        // G22: `class` 体内默认 private, 访问说明符只影响其后的成员
+        // `class` 体内默认 private, 访问说明符只影响其后的成员
         let mut cur_access = Access::Private;
         let mut member_access: Vec<(String, Access)> = vec![];
         while let Some(t) = &self.peek {
@@ -10287,7 +10299,7 @@ impl<'a> CppParser<'a> {
                     if e.is_fatal() {
                         return Err(e);
                     }
-                    // M30.2: 记录错误但继续解析, 跳过无法解析的成员到下一个
+                    // 记录错误但继续解析, 跳过无法解析的成员到下一个
                     // `;` 或 `}` (与 parse_top_level 容错一致).
                     self.diags.push(e.to_diag(&self.file));
                     self.skip_to_member_end();
@@ -10353,15 +10365,24 @@ impl<'a> CppParser<'a> {
     }
 
     fn aggr_definition_follows(&self) -> bool {
-        let k = self.skip_aggr_head_prefix_at(1);
-        match self.peek_token_at(k) {
-            Some(CppTok::C(Tok { kind: TokKind::LBrace, .. })) => true,
-            Some(CppTok::C(Tok { kind: TokKind::Ident, .. })) => matches!(
-                self.peek_token_at(k + 1),
-                Some(CppTok::C(Tok { kind: TokKind::LBrace, .. }))
-            ),
-            _ => false,
+        let mut k = self.skip_aggr_head_prefix_at(1);
+        if matches!(
+            self.peek_token_at(k),
+            Some(CppTok::C(Tok { kind: TokKind::LBrace, .. }))
+        ) {
+            return true;
         }
+        if !Self::tok_is_name_ident(self.peek_token_at(k).as_ref()) {
+            return false;
+        }
+        k += 1;
+        if self.class_final_definition_at(k) {
+            k += 1;
+        }
+        matches!(
+            self.peek_token_at(k),
+            Some(CppTok::C(Tok { kind: TokKind::LBrace, .. }))
+        )
     }
 
     /// `class Tag : base-list { ... };` —— [class.name]/1 的 `:` 引入基类表,
@@ -10373,13 +10394,13 @@ impl<'a> CppParser<'a> {
     fn class_base_clause_definition_follows(&self) -> bool {
         let mut k = self.skip_aggr_head_prefix_at(1);
         // 匿名 class 不可能带基类; tag 必须是标识符。
-        if !matches!(
-            self.peek_token_at(k),
-            Some(CppTok::C(Tok { kind: TokKind::Ident, .. }))
-        ) {
+        if !Self::tok_is_name_ident(self.peek_token_at(k).as_ref()) {
             return false;
         }
         k += 1;
+        if self.class_final_definition_at(k) {
+            k += 1;
+        }
         if !matches!(
             self.peek_token_at(k),
             Some(CppTok::C(Tok { kind: TokKind::Colon, .. }))
@@ -10540,18 +10561,12 @@ impl<'a> CppParser<'a> {
         self.skip_attribute_specifier_seq();
         self.aggr_def_terminated_by_semi = false;
         // M30.2: tag 名可选 (`union { ... } temp;` 匿名定义实例成员)
-        let name = if matches!(
-            &self.peek,
-            Some(CppTok::C(Tok {
-                kind: TokKind::Ident,
-                ..
-            }))
-        ) {
+        let name = if self.at_name_ident() {
             Some(self.expect_ident()?)
         } else {
             None
         };
-        // M30.2: 前置声明 `struct X;` - 同 class, no-op 占位.
+        // 前置声明 `struct X;` - 同 class, no-op 占位.
         if let Some(n) = &name {
             if matches!(
                 &self.peek,
@@ -10583,7 +10598,7 @@ impl<'a> CppParser<'a> {
             return Err(CppParseError::Unexpected("{", format!("{:?}", self.peek), self.span()));
         }
         self.bump();
-        // M30.4: 匿名聚合体分配唯一名 (`__anon_aggr_1`, `__anon_aggr_2`, ...)
+        // 匿名聚合体分配唯一名 (`__anon_aggr_1`, `__anon_aggr_2`, ...)
         // 避免多个匿名 union/struct 共享同名导致构造函数/typeinfo 重复定义.
         let anon_name = name.clone().unwrap_or_else(|| match anon_fallback_name {
             Some(given) => given,
@@ -10594,7 +10609,7 @@ impl<'a> CppParser<'a> {
         });
         let ctx_name = anon_name.clone();
         let mut members = vec![];
-        // G22: `struct`/`union` 体内默认 public
+        // `struct`/`union` 体内默认 public
         let mut cur_access = Access::Public;
         let mut member_access: Vec<(String, Access)> = vec![];
         while let Some(t) = &self.peek {
@@ -10702,7 +10717,7 @@ impl<'a> CppParser<'a> {
                 Some(n),
                 inst_opt,
             )),
-            // M30.4: 匿名纯定义: 使用唯一占位名 (避免同名构造函数冲突)
+            // 匿名纯定义: 使用唯一占位名 (避免同名构造函数冲突)
             (None, None) => Ok((
                 CppDecl::Class(ClassDecl {
                     name: anon_name,
@@ -10776,7 +10791,7 @@ impl<'a> CppParser<'a> {
             .collect())
     }
 
-    /// G22: 类体循环里的访问说明符处理.
+    /// 类体循环里的访问说明符处理.
     /// 命中 `public:` / `private:` / `protected:` 时更新 `cur` 并返回 true
     /// (调用方应 `continue`); 其它情况不消耗 token 并返回 false.
     /// 缺 `:` 的畸形输入不会被当作访问说明符 (原样交给成员解析报错).
@@ -10808,6 +10823,7 @@ impl<'a> CppParser<'a> {
 
     /// 解析基类列表: `: public Base, private virtual B2`
     fn parse_base_list(&mut self) -> Result<Vec<BaseSpec>, CppParseError> {
+        self.take_class_final();
         if !matches!(
             &self.peek,
             Some(CppTok::C(Tok {
@@ -10839,7 +10855,7 @@ impl<'a> CppParser<'a> {
                 is_virtual = true;
             }
             // 基类名允许限定名 (`: ns::Base`, `: A::B::C`) —— [class.derived]/2
-            // 的 elaborated-type-specifier 本身就是限定-id。
+            // elaborated-type-specifier 本身就是限定-id。
             let name = self.expect_qualifiable_ident()?;
             // 解析模板实参: Base<T, U>
             let template_args = if matches!(
@@ -10989,6 +11005,7 @@ impl<'a> CppParser<'a> {
             decl,
             requires,
             is_export,
+            explicit_spec_args,
         } = decl
         else {
             return decl;
@@ -11033,6 +11050,7 @@ impl<'a> CppParser<'a> {
             decl: Box::new(inner),
             requires,
             is_export,
+            explicit_spec_args,
         }
     }
 
@@ -11084,7 +11102,7 @@ impl<'a> CppParser<'a> {
                 return self.parse_member_decl();
             }
         }
-        // M18.0: 类内允许 template 成员 (member template), 透传到 parse_template_decl
+        // 类内允许 template 成员 (member template), 透传到 parse_template_decl
         if self.at(CppKw::Template) {
             // D328 (承 D327): 类内「模板头 + X」的正确形状是**先把头消化一次，再按
             // X 这个实体分派**，交给**早已认识该实体**的那一臂，而不是按 X 的拼写
@@ -11155,7 +11173,7 @@ impl<'a> CppParser<'a> {
         if self.at(CppKw::Typename) {
             return self.parse_member_decl_qualified();
         }
-        // M54: 类内 `static_assert (...)` ([assert]): 与顶层同一份解析器,
+        // 类内 `static_assert (...)` ([assert]): 与顶层同一份解析器,
         // 否则它在类体里也会被当成成员变量/成员函数起点而失败.
         if self.at_static_assert_decl() {
             return self.parse_static_assert_decl();
@@ -11380,7 +11398,7 @@ impl<'a> CppParser<'a> {
         if self.is_operator_fn_start() {
             return Ok(vec![self.parse_operator_fn()?]);
         }
-        // M30: 类内 typedef 成员 (`typedef T type;`) — 解析并记录
+        // 类内 typedef 成员 (`typedef T type;`) — 解析并记录
         // 目标类型 (实例化时形参替换), 供 TplMember 引用展开;
         // 本身不产生 C 输出.
         if matches!(
@@ -11424,7 +11442,7 @@ impl<'a> CppParser<'a> {
         if self.at(CppKw::Mutable) {
             return self.parse_member_var();
         }
-        // M30.2: `__extension__` GNU 前缀成员 - 跳过后按普通成员解析
+        // `__extension__` GNU 前缀成员 - 跳过后按普通成员解析
         // (`__extension__ unsigned long long int __a;` rand48 组合).
         if let Some(CppTok::C(Tok {
             kind: TokKind::Ident,
@@ -11437,7 +11455,7 @@ impl<'a> CppParser<'a> {
                 return self.parse_member_decl();
             }
         }
-        // M17.0: `explicit` 是 ctor 修饰, 跳过然后 parse_ctor
+        // `explicit` 是 ctor 修饰, 跳过然后 parse_ctor
         if self.at(CppKw::Explicit) {
             self.bump();
             // D363 [class.conv.fct]/2: `explicit` 不只修饰构造函数 —— 转型函数
@@ -11463,16 +11481,16 @@ impl<'a> CppParser<'a> {
             }
             return Ok(ds);
         }
-        // M17.0: `friend` 是自由函数/类声明标记, 跳过然后递归
+        // `friend` 是自由函数/类声明标记, 跳过然后递归
         if self.at(CppKw::Friend) {
             self.bump();
             return Ok(vec![self.parse_friend_decl()?]);
         }
-        // M17.0: `using Base::Base;` 继承构造 - 类内合法
+        // `using Base::Base;` 继承构造 - 类内合法
         if self.at(CppKw::Using) {
             return Ok(vec![self.parse_using_decl(true)?]);
         }
-        // M17.0: `volatile` 单独出现时可能是 volatile 成员函数限定,
+        // `volatile` 单独出现时可能是 volatile 成员函数限定,
         // 但通常与 const 连用 (const volatile); 这里当 cv 限定跳过
         //
         // `D534`: 「跳过」本身就是把限定丢了。实测 `struct W { volatile int vm; };`
@@ -11574,7 +11592,7 @@ impl<'a> CppParser<'a> {
             }
             return Ok(vec![self.parse_member_fn_inline()?]);
         }
-        // M30.2: 通用函数指针成员检测 `RetType (*name)(params);`
+        // 通用函数指针成员检测 `RetType (*name)(params);`
         // 支持关键字返回类型 (`bool (*f)(...)`, `int (*f)(...)`,
         // `void (*f)(...)`) 和多 token 返回类型 (`const char *(*f)(...)`,
         // `cpp_hashnode *(*f)(...)`).  扫描 `(*` 模式, 在 `;` 前找到
@@ -11629,7 +11647,7 @@ impl<'a> CppParser<'a> {
                     kind: TokKind::LParen,
                     ..
                 })) => {
-                    // M30.2: `Ret (*name)(args);` 类内函数指针成员
+                    // `Ret (*name)(args);` 类内函数指针成员
                     // (cpp_hash_table::alloc_node 等) - ctor 形态是 `Name(`,
                     // fnptr 形态是 `Name (*`, 以 `(` 后是否 `*` 区分.
                     if matches!(
@@ -11707,17 +11725,17 @@ impl<'a> CppParser<'a> {
                     return Err(CppParseError::Unsupported("class member", self.span()));
                 },
                 Some(CppTok::ColonColon(_)) => {
-                    // M52: 限定名开头的成员声明 (`std::suspend_always m() { ... }`
+                    // 限定名开头的成员声明 (`std::suspend_always m() { ... }`
                     // / `Inner::value_type v_;`) —— 详见 parse_member_decl_qualified.
                     return self.parse_member_decl_qualified();
                 },
                 Some(CppTok::C(Tok {
                     kind: TokKind::Amp | TokKind::AndAnd, ..
                 })) => {
-                    // M11 stdlib: `T& operator=()` - 返回引用的 operator
+                    // stdlib: `T& operator=()` - 返回引用的 operator
                     // 必须确保 & 后面是 `operator` 关键字, 不是普通 ident
                     // (避免 `ostream& cout();` 这种自由函数被误判)
-                    // M26.1: 引用成员 `T& m_;` 保留类型 T (不再丢失为占位)
+                    // 引用成员 `T& m_;` 保留类型 T (不再丢失为占位)
                     let ty_text = if let Some(CppTok::C(Tok { text, .. })) = &self.peek {
                         text.clone()
                     } else {
@@ -11744,7 +11762,7 @@ impl<'a> CppParser<'a> {
                     if matches!(&self.peek, Some(CppTok::Kw(CppKw::Operator, _))) {
                         return Ok(vec![self.parse_operator_fn()?]);
                     }
-                    // M18.0: `T& m_;` 类内引用成员变量
+                    // `T& m_;` 类内引用成员变量
                     if let Some(CppTok::C(Tok {
                         kind: TokKind::Ident,
                         text,
@@ -11813,12 +11831,12 @@ impl<'a> CppParser<'a> {
                 _ => return Err(CppParseError::Unsupported("class member", self.span())),
             }
         }
-        // M52: 前导 `::` 的限定名成员声明 (`::std::true_type is_ok() { ... }`)
+        // 前导 `::` 的限定名成员声明 (`::std::true_type is_ok() { ... }`)
         if matches!(&self.peek, Some(CppTok::ColonColon(_))) {
             return self.parse_member_decl_qualified();
         }
-        // M9: 成员函数以类型关键字开头 (`int get() ...`, `void set(int) ...` 等)
-        // M11 stdlib: 同样支持 C++ 关键字开头 (`const T& method()`) 与类型关键字 +
+        // 成员函数以类型关键字开头 (`int get() ...`, `void set(int) ...` 等)
+        // stdlib: 同样支持 C++ 关键字开头 (`const T& method()`) 与类型关键字 +
         // * + 名 (`const void* data()`)
         let is_type_kw_or_qual = matches!(
             &self.peek,
@@ -11854,7 +11872,7 @@ impl<'a> CppParser<'a> {
             Some(CppTok::Kw(CppKw::Const | CppKw::Volatile | CppKw::Static, _))
         );
         if is_type_kw_or_qual {
-            // M11 stdlib: 如果是 `Type operator ...` 模式, 走 parse_operator_fn
+            // stdlib: 如果是 `Type operator ...` 模式, 走 parse_operator_fn
             if self.is_operator_fn_start() {
                 return Ok(vec![self.parse_operator_fn()?]);
             }
@@ -12088,7 +12106,7 @@ impl<'a> CppParser<'a> {
                     ..
                 }))
             );
-            // M30.2: `Ret (*name)(args);` 函数指针成员 (类型词起始形态)
+            // `Ret (*name)(args);` 函数指针成员 (类型词起始形态)
             let is_fnptr = matches!(
                 name_tok,
                 Some(CppTok::C(Tok {
@@ -12149,7 +12167,7 @@ impl<'a> CppParser<'a> {
         Err(CppParseError::Unsupported("class member", self.span()))
     }
 
-    /// M52: 类内**限定名类型**成员声明的统一分发入口.
+    /// 类内**限定名类型**成员声明的统一分发入口.
     ///
     /// 根因: `parse_member_decl` 的 ident 起始分支只枚举了第二 token 为
     /// `(` / ident / `*` / `&` / 关键字 五种形态, `Ident ::` (限定名) 直接落进
@@ -12492,14 +12510,14 @@ impl<'a> CppParser<'a> {
         }
     }
 
-    /// 解析 typedef <decl-specifier> <init-declarator 列表>; (M11 stdlib)
+    /// 解析 typedef <decl-specifier> <init-declarator 列表>; (stdlib)
     ///
     /// typedef 的声明同样遵守「一条声明 = decl-specifier + init-declarator 列表」
-    /// 的文法, 故按声明符展开成 N 个 [`CppDecl::Typedef`] 返回。
+    /// 文法, 故按声明符展开成 N 个 [`CppDecl::Typedef`] 返回。
     fn parse_typedef_decl(&mut self) -> Result<Vec<CppDecl>, CppParseError> {
         // 跳过 `typedef`
         self.bump();
-        // M30.2: `typedef __typeof__(expr) Name;` (glibc nullptr_t) -
+        // `typedef __typeof__(expr) Name;` (glibc nullptr_t) -
         // depth 跳过 __typeof__ 的括号表达式, 与 decltype 同等处理.
         if let Some(CppTok::C(Tok {
             kind: TokKind::Ident,
@@ -12542,7 +12560,7 @@ impl<'a> CppParser<'a> {
                         }
                     }
                 }
-                // M30.2: __typeof__(expr) 即目标类型本身; 跳过后的下一
+                // __typeof__(expr) 即目标类型本身; 跳过后的下一
                 // 个 ident 是 typedef 名 (glibc nullptr_t)。逗号之后还可以跟更多
                 // declarator (`typedef __typeof__(x) A, *B;`) —— 同一条声明的
                 // init-declarator 列表, 逐个展开成各自的别名。
@@ -12609,7 +12627,7 @@ impl<'a> CppParser<'a> {
         if self.at_aggr_definition() {
             return self.parse_typedef_aggr_decl();
         }
-        // M30: 解析目标类型 (parse_mangle_type 覆盖 builtin/类名/
+        // 解析目标类型 (parse_mangle_type 覆盖 builtin/类名/
         // 模板实例/限定名/指针). 失败时回退 lex 状态并退化为旧跳过
         // 逻辑: 其余无法简单解析的 typedef 仍走 no-op 路径 (target 置 Int)。
         let saved_lex = self.lex.clone();
@@ -12619,7 +12637,7 @@ impl<'a> CppParser<'a> {
         let mut fp_fn_ty: Option<MangleType> = None;
         let target = match self.parse_mangle_type() {
             Ok(t) => {
-                // M30.2: 函数指针 typedef `Ret (*name)(args);` - 返回类型
+                // 函数指针 typedef `Ret (*name)(args);` - 返回类型
                 // 解析成功后名字在括号内 (`void (*new_handler)()`).
                 if matches!(
                     &self.peek,
@@ -12724,7 +12742,7 @@ impl<'a> CppParser<'a> {
                         })));
                     }
                 }
-                // M30.2: `typedef struct Tag { ... } Name;` - 带 tag 的
+                // `typedef struct Tag { ... } Name;` - 带 tag 的
                 // 定义形态 parse_mangle_type 消费 `struct Tag` 后返回 Ok,
                 // typedef 真名在 brace 定义之后; depth 跳过成员体.
                 if matches!(
@@ -12773,7 +12791,7 @@ impl<'a> CppParser<'a> {
                 }
                 self.lex = saved_lex;
                 self.peek = saved_peek;
-                // M30.2: 回退路径统一 "定位 typedef 名". 形态覆盖:
+                // 回退路径统一 "定位 typedef 名". 形态覆盖:
                 //   a. `struct/union/enum [Tag] { ... } Name;` (定义,
                 //      glibc max_align_t / __fsid_t; body 内成员名会提前
                 //      终止简单跳过, 必须先按定义形态处理)
@@ -13192,7 +13210,7 @@ impl<'a> CppParser<'a> {
                     },
                 }
             }
-            // M30.2: typedef 尾部 GNU 尾缀 (`typedef int register_t
+            // typedef 尾部 GNU 尾缀 (`typedef int register_t
             // __attribute__ ((__mode__ (__word__)));`)
             self.skip_gnu_suffixes();
             declarators.push(InitDeclarator {
@@ -13229,7 +13247,7 @@ impl<'a> CppParser<'a> {
         ) {
             self.bump();
         }
-        // M30: typedef 仍不在 lower 阶段产生 C 输出; 目标类型随声明
+        // typedef 仍不在 lower 阶段产生 C 输出; 目标类型随声明
         // 保留, 模板类内的 typedef 成员经 instantiate_decl 替换形参后
         // 由 TplMember 类型引用展开 (见 Lower::inst_typedefs).
         let mut out: Vec<CppDecl> = Vec::with_capacity(declarators.len());
@@ -13753,7 +13771,7 @@ impl<'a> CppParser<'a> {
             if let Some(CppTok::Kw(CppKw::Operator, _)) = self.peek_token_at(j + 1) {
                 return true;
             }
-            // M18.0: `Class& operator...` / `Class* operator...` 也算
+            // `Class& operator...` / `Class* operator...` 也算
             if matches!(
                 self.peek_token_at(j + 1),
                 Some(CppTok::C(Tok {
@@ -13772,7 +13790,7 @@ impl<'a> CppParser<'a> {
                 }
             }
         }
-        // M26.1: 形式 B/C: 类型关键字开头, 中间可有 * / & / const / 类型 token,
+        // 形式 B/C: 类型关键字开头, 中间可有 * / & / const / 类型 token,
         // 之后是 `operator`. 例: `int operator+`, `void* operator new`,
         // `const T& operator=`.
         if self.is_type_start_token(self.peek_token_at(j)) {
@@ -14345,14 +14363,14 @@ impl<'a> CppParser<'a> {
         // 形式 3: Type operator+(...)          (全局)
         // 形式 4: Class::operator()(...)        (类内 inline)
         // 形式 5: operator()(...)               (类内 inline, 无返回类型)
-        // 形式 6: const Type operator()(...)    (M11 stdlib: 限定符 + 类型)
-        // 形式 7: Class& operator/(...)         (M18: 类引用返回)
-        // 形式 8: Class* operator()(...)        (M18: 类指针返回)
+        // 形式 6: const Type operator()(...)    (stdlib: 限定符 + 类型)
+        // 形式 7: Class& operator/(...)         (类引用返回)
+        // 形式 8: Class* operator()(...)        (类指针返回)
         let mut ret = MangleType::Void;
         // 判断是否需要解析返回类型
         // 1) Ident 后面是 `operator` (不是 `:: operator`)  -> 解析为返回类型
         // 2) Ident 后面是 `::` `operator`  -> 不解析 (Ident 是类名)
-        // 3) Ident 后面是 `&` / `*` `operator`  -> 解析为返回类型 (M18)
+        // 3) Ident 后面是 `&` / `*` `operator`  -> 解析为返回类型
         // 4) 关键字后面是 `operator`  -> 解析为返回类型
         let need_ret = match &self.peek {
             Some(CppTok::C(Tok {
@@ -14382,7 +14400,7 @@ impl<'a> CppParser<'a> {
                     | TokKind::KwRestrict,
                 ..
             })) => true,
-            // M30.2: Cpp lexer 的 Kw 形式限定符 (`const T& operator[]`)
+            // Cpp lexer 的 Kw 形式限定符 (`const T& operator[]`)
             // 同样是返回类型起始; 之前仅认 C(Tok) 形式导致
             // "expected operator, got Const".
             Some(CppTok::Kw(CppKw::Const | CppKw::Volatile, _)) => true,
@@ -14394,7 +14412,7 @@ impl<'a> CppParser<'a> {
                 if let Some(CppTok::Kw(CppKw::Operator, _)) = self.peek_token_at(1) {
                     true
                 }
-                // M52: 限定名返回类型 + operator (`std::string operator+(...)`).
+                // 限定名返回类型 + operator (`std::string operator+(...)`).
                 // 形式 2 (`Class::operator+`, 返回类型被略) 的特征是 `::` 之后
                 // **直接**是 operator; 只要 `::` 后面还有名字, 首段就是命名空间
                 // 限定, 整串是返回类型, 必须解析 (否则 expect_kw(operator) 撞在
@@ -14433,7 +14451,7 @@ impl<'a> CppParser<'a> {
         let need_ret = need_ret || self.operator_decl_has_return_type();
         if need_ret {
             ret = self.parse_mangle_type()?;
-            // M18: 跳过返回类型后的 * / & (例: `Class& operator/=`)
+            // 跳过返回类型后的 * / & (例: `Class& operator/=`)
             while matches!(
                 &self.peek,
                 Some(CppTok::C(Tok {
@@ -14613,10 +14631,10 @@ impl<'a> CppParser<'a> {
         let t1 = self.bump();
         if let Some(t1) = t1 {
             // 先看 t1 自己是否已经是组合 token (如 PlusEq, Shl, EqEq 等)
-            // M11 stdlib: 直接按 TokKind 映射, 避免多字符组合错误.
+            // stdlib: 直接按 TokKind 映射, 避免多字符组合错误.
             if let CppTok::C(tok) = &t1 {
                 if let Some(op) = crate::cpp::mangle::from_tok_kind(&tok.kind) {
-                    // M30.2: operator[] / operator() 的 `[`/`(` 在
+                    // operator[] / operator() 的 `[`/`(` 在
                     // from_tok_kind 命中提前返回, 需补吃配对的 `]` / `)`. 之前
                     // parse_param_list 撞上 RBracket 报 "expected (".
                     if matches!(tok.kind, TokKind::LBracket | TokKind::LParen) {
@@ -14700,7 +14718,7 @@ impl<'a> CppParser<'a> {
                 }
             }
             if let Some(op) = Operator::from_token(s1) {
-                // M30.2: operator[] / operator() 的 `[`/`(` 已消费,
+                // operator[] / operator() 的 `[`/`(` 已消费,
                 // 补吃配对的 `]` / `)` (否则后续 parse_param_list 撞上
                 // RBracket 报 "expected (").
                 if s1 == "[]" || s1 == "()" {
@@ -14709,7 +14727,7 @@ impl<'a> CppParser<'a> {
                 return Ok(op);
             }
         }
-        // M26.1: `operator new` / `operator delete` (含 `[]` 数组形式)
+        // `operator new` / `operator delete` (含 `[]` 数组形式)
         // 注意: t1 已被上面的 if-let 部分移走, 这里回看保存的 peek.
         if matches!(&saved, Some(CppTok::Kw(CppKw::New, _))) {
             if self.peek_is_lbracket() {
@@ -15542,7 +15560,7 @@ impl<'a> CppParser<'a> {
     }
 
     /// 解析成员变量 (支持 `int a, b, c;`)
-    /// M17.0: 识别 `mutable int n;` 修饰, 标记 is_mutable=true.
+    /// 识别 `mutable int n;` 修饰, 标记 is_mutable=true.
     /// 解析类内成员变量声明: `<decl-specifier-seq> init-declarator-list ;`
     ///
     /// D256 [dcl.attr.alignment]/1: 吃掉 decl-specifier-seq 里的**全部** `alignas (...)`。
@@ -15805,7 +15823,7 @@ impl<'a> CppParser<'a> {
                     (layers, self.expect_ident()?, top)
                 },
             };
-            // M52: 数组成员 `Key keys_[1024];` / `char _shortbuf[1];`.
+            // 数组成员 `Key keys_[1024];` / `char _shortbuf[1];`.
             //
             // 之前这里只按 bracket depth 把下标**整段跳过** (注释说"数组成员退化为
             // 指针", 实际连指针都不是 —— 字段类型就是元素类型), 于是 `keys_[i]` 在
@@ -16477,7 +16495,7 @@ impl<'a> CppParser<'a> {
                 self.bump();
                 continue;
             }
-            // M30.2: `__attribute__ ((...))` 后缀 - 跳过整个属性
+            // `__attribute__ ((...))` 后缀 - 跳过整个属性
             // (gcc 回调函数指针成员大量使用 __format__/__nonnull__ 等).
             if let Some(CppTok::C(Tok {
                 kind: TokKind::Ident,
@@ -16539,7 +16557,7 @@ impl<'a> CppParser<'a> {
 
     /// 名字段是否是**嵌套名说明符 + 形参表**: `Ident (:: [~] Ident [<模板实参>])* (`。
     ///
-    /// M30.2 的原实现只看**一段**限定 (`Class::method(`), 于是
+    /// 的原实现只看**一段**限定 (`Class::method(`), 于是
     /// `ns::Class::method(` / `ns::Class<T>::method(` / `A::B::~A(` 全部掉出分类器,
     /// 整条声明降级成 Opaque (实测 `int geo::Point::sum() const { ... }` 这类
     /// 命名空间内类的类外定义在 native 路径完全不可用)。
@@ -17113,7 +17131,7 @@ impl<'a> CppParser<'a> {
     }
 
     fn parse_ctor(&mut self) -> Result<CppDecl, CppParseError> {
-        // M17.0: 检测 `explicit` 修饰
+        // 检测 `explicit` 修饰
         let is_explicit = if self.at(CppKw::Explicit) {
             self.bump();
             true
@@ -17125,10 +17143,10 @@ impl<'a> CppParser<'a> {
         // D392: 紧接本次形参表的默认表达式快照 (嵌套形参表在外层返回前已完成)。
         let param_defaults = std::mem::take(&mut self.param_default_exprs);
         let is_virtual = self.skip_cv_qual() || false;
-        // M17.0: 可能有 `noexcept` / `final` (override 对 ctor 无意义)
+        // 可能有 `noexcept` / `final` (override 对 ctor 无意义)
         let mut spec = self.skip_specifiers();
         let is_noexcept = spec.is_noexcept;
-        // 解析 ctor 初始化列表 `: re(r), im(i)` (M30.2: 逻辑抽出共用)
+        // 解析 ctor 初始化列表 `: re(r), im(i)` (逻辑抽出共用)
         let inits = self.parse_ctor_init_list()?;
         // C++11 `X(const X&) = delete;` / `X() = 0;` / `X() = default;` —— 删除、
         // 纯虚与默认化的构造函数都是**无函数体**的合法声明。之前此分支缺失:
@@ -17303,7 +17321,7 @@ impl<'a> CppParser<'a> {
         })
     }
 
-    /// M53: [temp.arg.nontype] 模板实参位置的**常量表达式**起点.
+    /// [temp.arg.nontype] 模板实参位置的**常量表达式**起点.
     /// 只收不能是类型说明符开头的形态 (`sizeof`/`alignof`/`(`/`!`/`~`),
     /// 以及字面量后还跟着运算符的情况 (`buffer<1024 * 2>`).
     /// ident 开头 (`N + 1` / `sizeof(T)` 里的 T) 不揽: 那仍是依赖型
@@ -17354,7 +17372,7 @@ impl<'a> CppParser<'a> {
         false
     }
 
-    /// M30.1: 解析单个模板实参 (类型或非类型字面量).
+    /// 解析单个模板实参 (类型或非类型字面量).
     /// 实参位置的统一入口: true/false/整数/常量表达式走 NonType, 其余走类型解析.
     /// parse_mangle_type 内部循环 / 局部变量 qualified 分支 /
     /// 基类列表 / 函数显式实参共用.
@@ -17372,7 +17390,7 @@ impl<'a> CppParser<'a> {
         {
             return self.parse_non_type_value();
         }
-        // M53: [temp.arg.nontype] 非类型实参不限于字面量, 可以是常量表达式:
+        // [temp.arg.nontype] 非类型实参不限于字面量, 可以是常量表达式:
         // `enable_if_t<sizeof(int) == 4, int>` / `buffer<1024 * 2>` /
         // `enable_if<is_same<T,int>::value || is_same<T,long>::value, T>`.
         // 旧实现把这些一律送进类型分支: `sizeof` / `(` / `!` 不是类型起点而报错,
@@ -17514,8 +17532,29 @@ impl<'a> CppParser<'a> {
     /// 不可能是类型一部分的运算符时判定为表达式。
     ///
     /// 故意不把 `*` / `&` 当作判据: 它们既可是乘/与运算, 也可是指针/引用类型
-    /// 的一部分 (`T*`), 而后者在实参位置常见得多 —— 误判会把类型换成表达式。
+    /// 一部分 (`T*`), 而后者在实参位置常见得多 —— 误判会把类型换成表达式。
     fn at_nt_expr_arg(&self) -> bool {
+        // 类型谓词是保留标识符, 语法上必为 `keyword(type-id)`; 普通标识符调用
+        // 仍可能是类型实参, 不能一概当表达式。标准布局谓词没有顶层运算符,
+        // 只能从这条词法起点认。
+        let trait_call = matches!(
+            &self.peek,
+            Some(CppTok::C(Tok {
+                kind: TokKind::Ident,
+                text,
+                ..
+            })) if crate::cpp::parser::trait_kind_of(text)
+                == Some(crate::cpp::parser::TraitKind::IsStandardLayout)
+        ) && matches!(
+            self.peek_token_at(1),
+            Some(CppTok::C(Tok {
+                kind: TokKind::LParen,
+                ..
+            }))
+        );
+        if trait_call {
+            return true;
+        }
         // 扫描**单遍且有界**: `peek_token_at(k)` 每次都要 clone 词法机重走 k 步,
         // 按下标探会退化成 O(k²); 深层嵌套实参 (`Wrap<Wrap<..>>` 900 层) 因此能
         // 把一个合法编译拖到百秒级 (性能回归测试钉住了这条)。超过预算仍无结论
@@ -17644,6 +17683,13 @@ impl<'a> CppParser<'a> {
                     vec![MangleType::Class(n.clone())],
                 ))
             },
+            CppExpr::TypeTrait {
+                k: crate::cpp::parser::TraitKind::IsStandardLayout,
+                ty,
+            } => Some(MangleType::NtExpr(
+                NtOp::IsStandardLayout,
+                vec![ty.clone()],
+            )),
             CppExpr::UnaryOp(op, inner) => {
                 let nt = match op {
                     UnaryOpKind::LNot => NtOp::LNot,
@@ -17827,7 +17873,7 @@ impl<'a> CppParser<'a> {
                 span: self.span(),
             });
         }
-        // M30.2: `__restrict` 仅是优化提示, 类型上等同无限制 (glibc
+        // `__restrict` 仅是优化提示, 类型上等同无限制 (glibc
         // string.h 参数列表大量使用); 作为类型前缀/`*` 后缀跳过.
         // D665: 「跳过」的前提是**它限的确实是指针**，那一问由下面 `KwRestrict` 臂先问。
         // D87: `volatile` 前缀限定**不再是可跳过的提示** —— 它进 `lead_cv`,
@@ -18131,7 +18177,7 @@ impl<'a> CppParser<'a> {
                 kind: TokKind::KwStruct,
                 ..
             })) => "struct".to_string(),
-            // M30.2: elaborated type specifier `class X` 参数/成员
+            // elaborated type specifier `class X` 参数/成员
             // (Cpp lexer 把 class 标为 Kw(Class), 非 C(Tok))
             Some(CppTok::Kw(CppKw::Class, _)) => "class".to_string(),
             Some(CppTok::C(Tok {
@@ -18212,10 +18258,10 @@ impl<'a> CppParser<'a> {
                 ..
             })) = &self.peek
             {
-                // Step 2 (A) 地基: `class` 与 `struct`/`union`/`enum` 一视同仁，
+                // `class` 与 `struct`/`union`/`enum` 一视同仁，
                 // 把 tag key 存进 Class 名 (与下面 enum/struct/union 同形式)，
                 // 下游 sema `convert_type` 才能靠 `elaborated_tag_kind()` 区分
-                // 「首次引入 tag」(B4 按需登记为不完整类) 与「未声明名字」。
+                // 「首次引入 tag」(按需登记为不完整类) 与「未声明名字」。
                 // 旧注里 “C 输出无 class 关键字” 的 legacy 路径已下线 (native 为唯一后端),
                 // 不再需要为它提前剥除 tag。
                 full_name = format!("{} {}", full_name, text);
@@ -18242,7 +18288,7 @@ impl<'a> CppParser<'a> {
                     ..
                 }))
             ) {
-                // M30.2: 匿名 tag 定义 `struct { ... }` 在类型位置
+                // 匿名 tag 定义 `struct { ... }` 在类型位置
                 // (typedef struct {...} N;) 不是可命名类型, 之前被当
                 // Class("struct") 返回 Ok 导致 typedef 取名撞上 `{`.
                 // 返回 Err 让调用方 (parse_typedef_decl 回退) 跳过定义体.
@@ -18264,7 +18310,7 @@ impl<'a> CppParser<'a> {
             });
             self.bump();
         }
-        // M30: 吞组合关键字类型并按 [dcl.type.simple] 归一。
+        // 吞组合关键字类型并按 [dcl.type.simple] 归一。
         // 仅当首个类型词是内建基类型时才组合 (避免吞类名后的类型词)。
         let is_builtin_base = matches!(
             full_name.as_str(),
@@ -18301,7 +18347,7 @@ impl<'a> CppParser<'a> {
                     TokKind::KwInt => "int",
                     TokKind::KwSigned => "signed",
                     TokKind::KwUnsigned => "unsigned",
-                    // M30.2: `long double` 组合 (strtold 等) - 缺失时
+                    // `long double` 组合 (strtold 等) - 缺失时
                     // double 被误认为下一个 ident 名.
                     TokKind::KwDouble => "double",
                     // `unsigned __int128` 的长度词出现在符号词之后
@@ -18336,7 +18382,7 @@ impl<'a> CppParser<'a> {
                 },
             }
         };
-        // M18: `T<U1, U2, ...>` 模板实例化语法
+        // `T<U1, U2, ...>` 模板实例化语法
         // 判别: ident/类名 后紧跟 `<` 且形参合法 (递归到匹配 `>`)
         if matches!(
             &self.peek,
@@ -18581,7 +18627,7 @@ impl<'a> CppParser<'a> {
                 pending = pending.union_with(cv);
                 continue;
             }
-            // M30.2: `*` 后的 __restrict 同 cv 位置 (`char * __restrict p`)
+            // `*` 后的 __restrict 同 cv 位置 (`char * __restrict p`)
             if matches!(
                 &self.peek,
                 Some(CppTok::C(Tok {
@@ -18653,7 +18699,7 @@ impl<'a> CppParser<'a> {
             ty = MangleType::rref_cv(pending, Box::new(ty));
             pending = CvBits::NONE;
         }
-        // M52 根因修复: `const T` (无 `&`) 之前被包成 `Reference(T)`, 而紧跟的
+        // 根因修复: `const T` (无 `&`) 之前被包成 `Reference(T)`, 而紧跟的
         // 注释写的却是"简化: 按值传递, const 无影响" —— 代码与注释相反.
         // 后果是整个前端把 `const int* f()` 看成"指针的引用"
         // (`Reference(Pointer(Int))`), 于是 `f()[0]` 报
@@ -18833,7 +18879,7 @@ impl<'a> CppParser<'a> {
         // D387: 紧接本次形参表的默认表达式快照 (嵌套形参表在外层返回前已完成)。
         let param_defaults = std::mem::take(&mut self.param_default_exprs);
         let is_const = self.skip_cv_qual();
-        // M17.0: volatile 成员函数 - 在 const 之后可加 volatile
+        // volatile 成员函数 - 在 const 之后可加 volatile
         let is_volatile = if self.at(CppKw::Volatile) {
             self.bump();
             true
@@ -18841,7 +18887,7 @@ impl<'a> CppParser<'a> {
             false
         };
         let mut spec = self.skip_specifiers();
-        // M18.0 / M30.6: `= 0` / `= delete` / `= default` —— 占位无体声明。
+        // `= 0` / `= delete` / `= default` —— 占位无体声明。
         // `skip_specifiers` 已在单一真源处消化尾缀 (旧实现只吃 `=`、把 `delete`
         // 留在流里 → 整条声明被降级成 Opaque)。
         if spec.is_deleted
@@ -18935,7 +18981,7 @@ impl<'a> CppParser<'a> {
         })
     }
 
-    /// M17.0: 解析 `friend` 声明
+    /// 解析 `friend` 声明
     /// 形式:
     ///   friend class Foo;       -> 接受 (无 mangle)
     ///   friend int peek(S&);    -> 自由函数声明 (无 this 形参, 不 mangle)
@@ -19115,7 +19161,7 @@ impl<'a> CppParser<'a> {
             false
         };
         let spec = self.skip_specifiers();
-        // M30.5: trailing return type 一般不在 friend 声明中使用，初始化为 None
+        // trailing return type 一般不在 friend 声明中使用，初始化为 None
         let trailing_ret_type: Option<MangleType> = None;
         // 函数体 或 ;
         if matches!(
@@ -19286,6 +19332,7 @@ impl<'a> CppParser<'a> {
     /// 变量分支可能是一条 init-declarator 列表 (`int a = 0, b = 1;`), 故返回
     /// `Vec<CppDecl>`; 函数分支永远是单个声明.
     fn parse_free_fn(&mut self) -> Result<Vec<CppDecl>, CppParseError> {
+        let full_fn_spec = std::mem::take(&mut self.full_fn_spec);
         // 跳过函数说明符 (inline, static, virtual, explicit, ...)
         // M30: 记录 static (Ident 起始的顶层变量声明需要内部链接信息)
         //
@@ -19315,7 +19362,7 @@ impl<'a> CppParser<'a> {
         // M54: 本函数的 constexpr 说明符 (常量求值表的登记资格)
         let mut constexpr_spec: Option<ConstexprSpec> = None;
         loop {
-            // M30.2: 说明符同认 C 形式关键字 (KwStatic/KwInline/KwAuto/
+            // 说明符同认 C 形式关键字 (KwStatic/KwInline/KwAuto/
             // KwRegister) 与 GNU 宏 Ident `__inline` / `__extension__`
             // (glibc bits/byteswap.h `static __inline __uint16_t ...`).
             let is_spec = matches!(
@@ -19407,12 +19454,12 @@ impl<'a> CppParser<'a> {
                 is_volatile = true;
                 self.bump();
             } else if self.at(CppKw::Typename) {
-                // M55: 返回类型位置的 `typename` ([dependent.name]/2 消歧义关键字)
+                // 返回类型位置的 `typename` ([dependent.name]/2 消歧义关键字)
                 // 不改变类型本身. 不在这里吞掉, `typename enable_if<B,T>::type f(T)`
                 // 会落到变量解析路径并失败 -> 顶层容错降级成 Opaque.
                 self.bump();
             } else if let Some(cs) = self.at_constexpr_spec() {
-                // M54: `constexpr` / `consteval` 不是语法噪声: 它决定本函数能否
+                // `constexpr` / `consteval` 不是语法噪声: 它决定本函数能否
                 // 登记进编译期求值表. 旧代码在 `parse_decl_list` 入口就把它们
                 // 吐掉 (“剥离即遗忘”), 于是 `constexpr int square(int x)` 根本
                 // 不会被视为可折叠函数.
@@ -19460,7 +19507,7 @@ impl<'a> CppParser<'a> {
                 break;
             }
         }
-        // M54: 合并 `parse_decl_list` 已提前剥掉的说明符 (`constexpr int f()`
+        // 合并 `parse_decl_list` 已提前剥掉的说明符 (`constexpr int f()`
         // 走的是那条跳; `static constexpr int g = 1;` 的 `static` 也存于此)。
         let pend = self.take_pending_decl_spec();
         is_static |= pend.is_static;
@@ -19541,7 +19588,7 @@ impl<'a> CppParser<'a> {
             let parts = self.parse_qualified_type_name()?;
             let last = parts.last().cloned().unwrap_or_default();
             qualified_class_prefix = Some(parts.join("::"));
-            // M53: 限定名后紧跟 `<` 时那是 template-id (`std::enable_if_t<B, T> h()`
+            // 限定名后紧跟 `<` 时那是 template-id (`std::enable_if_t<B, T> h()`
             // / `std::optional<int> f()`). 旧实现只把限定名折成 `Class(last)`,
             // 于是名字前的 `<` 撞上 expect_ident, 整条全局声明被顶层容错
             // 降级成 `CppDecl::Opaque` (sema: "unsupported opaque declaration").
@@ -19638,7 +19685,7 @@ impl<'a> CppParser<'a> {
                     // 类型变成 `type_info*`。后果: 引用变量作 `T&` 形参的实参时按
                     // 「具名左值取地址」降级 —— 传的是存放指针的那个**栈槽** (双重
                     // 间接), 实测 `ti.before(ti)` 直接 SIGSEGV。`parse_mangle_type`
-                    // 的同位置已区分 Star/Amp, 此处属漏改。
+                    // 同位置已区分 Star/Amp, 此处属漏改。
                     ty = if is_ref {
                         MangleType::lref_cv(pending, Box::new(ty))
                     } else {
@@ -19691,7 +19738,7 @@ impl<'a> CppParser<'a> {
                 constexpr_spec = post.constexpr;
             }
         }
-        // M55: 限定类型链在**声明符边界**停住 (见 `parse_qualified_type_name`),
+        // 限定类型链在**声明符边界**停住 (见 `parse_qualified_type_name`),
         // 此处剩下的就是 `:: name` —— 类外定义 (`B::B(int)` / `B::~B()`),
         // 交回 `parse_out_of_class_member` 统一绑定. 旧实现把整条链贪心吞成
         // 类型, 于是所有**类外构造/析构定义**在 expect_ident 处失败并降级成
@@ -19712,7 +19759,7 @@ impl<'a> CppParser<'a> {
             return self.parse_out_of_class_member(first, ret, ret_top_cv, is_inline);
         }
         let name = self.expect_ident()?;
-        // M30.2: 名字后是 `::` → 类外成员定义 `Ret Class::method(...)` /
+        // 名字后是 `::` → 类外成员定义 `Ret Class::method(...)` /
         // `Class::Class(...)` / `Class::~Class(...)`.
         // D11: 类名段可以是 template-id (`Ret V<T>::method(...)` /
         // `int V<T>::cnt = 0;`) —— 只有闭合 `>` 后紧跟 `::` 时才并入, 因此
@@ -19721,6 +19768,19 @@ impl<'a> CppParser<'a> {
         if matches!(&self.peek, Some(CppTok::ColonColon(_))) {
             return self.parse_out_of_class_member(name, ret, ret_top_cv, is_inline);
         }
+        let explicit_spec_args = if full_fn_spec
+            && matches!(
+                &self.peek,
+                Some(CppTok::C(Tok {
+                    kind: TokKind::Lt,
+                    ..
+                }))
+            )
+        {
+            Some(self.parse_template_args_text_list()?)
+        } else {
+            None
+        };
         // M30: 名字后不是 `(` → 全局变量声明 (`Tpl<Args>::member g = 5;`
         // / `MyType g;`). 变量与函数共用 Ident 起始的声明入口, 变量
         // 尾部 (init / `;`) 由 finish_global_var 完成.
@@ -19796,6 +19856,22 @@ impl<'a> CppParser<'a> {
         if constexpr_spec.is_some() {
             is_inline = true;
         }
+        let wrap_explicit_spec = |decl: CppDecl| {
+            if let Some(args) = &explicit_spec_args {
+                CppDecl::Template {
+                    params: TemplateArgs {
+                        params: vec![],
+                        fn_param_defaults: vec![],
+                    },
+                    decl: Box::new(decl),
+                    requires: None,
+                    is_export: false,
+                    explicit_spec_args: Some(args.clone()),
+                }
+            } else {
+                decl
+            }
+        };
         // M18.0: 函数声明 (无 body) `int foo(...);` 接受为声明, 不强制 body
         if matches!(
             &self.peek,
@@ -19805,7 +19881,7 @@ impl<'a> CppParser<'a> {
             }))
         ) {
             self.bump();
-            return Ok(vec![CppDecl::FreeFn {
+            return Ok(vec![wrap_explicit_spec(CppDecl::FreeFn {
                 ret,
                 name,
                 params,
@@ -19822,11 +19898,11 @@ impl<'a> CppParser<'a> {
                 is_volatile: decl_is_volatile,
                 alias_name,
                 is_weak,
-            }]);
+            })]);
         }
         self.note_body_param_names(&params);
         let body = self.parse_body()?;
-        // M54: constexpr 自由函数登记到编译期求值表 (转换失败即不登记).
+        // constexpr 自由函数登记到编译期求值表 (转换失败即不登记).
         // `auto f() -> int` 的真实返回类型在 trailing 部分.
         self.register_constexpr_fn(
             constexpr_spec,
@@ -19835,7 +19911,7 @@ impl<'a> CppParser<'a> {
             &params,
             &body,
         );
-        Ok(vec![CppDecl::FreeFn {
+        Ok(vec![wrap_explicit_spec(CppDecl::FreeFn {
             ret,
             name,
             params,
@@ -19849,10 +19925,10 @@ impl<'a> CppParser<'a> {
             is_volatile: decl_is_volatile,
             alias_name,
             is_weak,
-        }])
+        })])
     }
 
-    /// M30: 解析顶层全局变量声明 `<decl-specifier> init-declarator-list ;`
+    /// 解析顶层全局变量声明 `<decl-specifier> init-declarator-list ;`
     /// 由 parse_free_fn (Ident 起始类型) 与 parse_decl_list (类型关键字起始)
     /// 共用. 按 init-declarator 列表展开成 N 个 `CppDecl::GlobalVar`.
     fn parse_global_var_decl(&mut self) -> Result<Vec<CppDecl>, CppParseError> {
@@ -19889,7 +19965,7 @@ impl<'a> CppParser<'a> {
                 // codegen 的既有取舍一致), 故只消费不回录、按普通 `GlobalVar` 定义发射。
                 self.bump();
             } else if let Some(cs) = self.at_constexpr_spec() {
-                // M54: 本循环原本只认 static/const/volatile, `constexpr` 靠
+                // 本循环原本只认 static/const/volatile, `constexpr` 靠
                 // `parse_decl_list` 吐掉后语义就丢了 —— 此处同态收下,
                 // 使 `constexpr int N = 5;` 能与 `const int N = 5;` 同样
                 // 进入整型常量池 (数组维度 / static_assert 都依赖它)。
@@ -19899,7 +19975,7 @@ impl<'a> CppParser<'a> {
                 break;
             }
         }
-        // M54: 合并 `parse_decl_list` 已提前剥掉的说明符
+        // 合并 `parse_decl_list` 已提前剥掉的说明符
         let pend = self.take_pending_decl_spec();
         quals.is_static |= pend.is_static;
         quals.is_const |= pend.is_const;
@@ -20049,7 +20125,7 @@ impl<'a> CppParser<'a> {
             }
         }
         let name = self.expect_ident()?;
-        // M54: 全局变量名后的 `[...]` 不再“跳过”, 而是把维度套进类型
+        // 全局变量名后的 `[...]` 不再“跳过”, 而是把维度套进类型
         // (`int g[10]` => `Array(Int, 10)`), 否则目标文件里只有元素大小的存储。
         self.finish_global_var(ty, name, quals, first_top_cv, None)
     }
@@ -20281,7 +20357,7 @@ impl<'a> CppParser<'a> {
         }])
     }
 
-    /// M30: 完成全局变量声明尾部: 名后的 `[...]` / `= init` 与逗号之后的
+    /// 完成全局变量声明尾部: 名后的 `[...]` / `= init` 与逗号之后的
     /// 其余 declarator, 整条声明按 init-declarator 列表展开成 N 个
     /// `CppDecl::GlobalVar` (顶层声明容器本来就是 `Vec<CppDecl>`).
     ///
@@ -20358,7 +20434,7 @@ impl<'a> CppParser<'a> {
                 alias_name: None,
                 is_weak: false,
             };
-            // M54: 维度必须套进类型 (与局部路径 `parse_init_declarator` 共用
+            // 维度必须套进类型 (与局部路径 `parse_init_declarator` 共用
             // 同一个后缀解析器): 旧实现调 `skip_array_suffix()` 把 `[10]`
             // 整个吞掉, 于是 `int g[10];` 在目标文件里只有 4 字节存储,
             // 并且 `g[3] = 7;` 因类型不是数组而在 sema 报“不可下标”。
@@ -20440,7 +20516,7 @@ impl<'a> CppParser<'a> {
             ) {
                 declarator.init = Some(self.parse_init_list()?);
             }
-            // M54: 最外层边界省略 (`char s[] = "abc";`) 由初始化式长度推出
+            // 最外层边界省略 (`char s[] = "abc";`) 由初始化式长度推出
             // [dcl.init]: 字符串推 N+1 (含 `\0`), 列表推元素个数。
             if suffix.deduce_outer && !suffix.unmodeled {
                 if let Some(init) = &declarator.init {
@@ -20486,7 +20562,7 @@ impl<'a> CppParser<'a> {
             return Err(CppParseError::Unsupported("global variable declarator", self.span()));
         }
         self.bump();
-        // M54: 常量性对象登记整型常量池. 旧代码只认 `CppExpr::IntLit`,
+        // 常量性对象登记整型常量池. 旧代码只认 `CppExpr::IntLit`,
         // 所以 `constexpr int sq12 = square(12);` 永远进不了池,
         // 依赖它的 `char buf[sq12];` 维度也就折不出来。
         // 现在走 [`Self::fold_int_const_expr`] (含 constexpr 函数调用),
@@ -20500,7 +20576,7 @@ impl<'a> CppParser<'a> {
         let mut out: Vec<CppDecl> = Vec::with_capacity(declarators.len());
         for d in declarators {
             let full_ty = d.full_ty(&spec);
-            // M54: 登记声明类型, 供**后续**常量上下文里的 `sizeof(名字)` 折叠
+            // 登记声明类型, 供**后续**常量上下文里的 `sizeof(名字)` 折叠
             // (`static_assert(sizeof(g) == 40)` / `char b[sizeof(g)];`)。
             self.record_global_obj_ty(&d.name, &full_ty);
             let mut init = d.init;
@@ -20529,7 +20605,7 @@ impl<'a> CppParser<'a> {
                     }
                 }
             }
-            // M54: 上面只处理「整个初值是一个整数标量常量」; 数组/聚合初值里的
+            // 上面只处理「整个初值是一个整数标量常量」; 数组/聚合初值里的
             // constexpr 调用与常量算术 (`int a[4] = {square(2), -1, 2, 3};`) 同样
             // 必须折成字面量, 否则后端判为不可静态表示.
             if let Some(e) = init.take() {
@@ -20550,7 +20626,7 @@ impl<'a> CppParser<'a> {
         Ok(out)
     }
 
-    /// M18.0: 探测当前位置是否是带限定返回类型的自由函数声明
+    /// 探测当前位置是否是带限定返回类型的自由函数声明
     /// 形式: [inline|static]* [::] ident (:: ident)* ident '('
     ///   例如: `views::filter_view f()` / `inline std::foo bar()`
     ///   不要求 `*`/`&` 修饰 (那是 ident 后的事)
@@ -21107,7 +21183,7 @@ impl<'a> CppParser<'a> {
             return Err(CppParseError::Unexpected("{", format!("{:?}", self.peek), self.span()));
         }
         self.bump();
-        // M54: 函数体内的声明会**遮蔽**全局对象, 而本阶段没有作用域链,
+        // 函数体内的声明会**遮蔽**全局对象, 而本阶段没有作用域链,
         // 故进入体后关掉 `sizeof(表达式)` 的全局查表 (见 `fold_sizeof`)。
         self.fn_body_depth += 1;
         // D97: 每个体一层值名遮蔽: 用函数定义站点留下的形参名播种 (take 即清空,
@@ -21857,7 +21933,7 @@ impl<'a> CppParser<'a> {
         ) {
             return self.parse_switch_stmt();
         }
-        // C++20 协程 (M9: 占位, 直接走对应 C 表达式)
+        // C++20 协程 (占位, 直接走对应 C 表达式)
         if self.at(CppKw::CoAwait) {
             self.bump();
             let e = self.parse_expr()?;
@@ -21972,7 +22048,7 @@ impl<'a> CppParser<'a> {
             }
             return Ok(CppStmt::ExternDecl(Box::new(CppStmt::OpaqueStmt(String::new()))));
         }
-        // M9: 局部变量声明 `Type name;` / `Type name = expr;` / `auto name = expr;`
+        // 局部变量声明 `Type name;` / `Type name = expr;` / `auto name = expr;`
         // 严格说应单独走 CppStmt::LocalVar, 这里降级为 Lower 阶段识别:
         // 暂作为 Expr 处理 (Lower 阶段根据 ty/=expr 重写)
         if self.is_local_var_decl_start() {
@@ -22204,7 +22280,7 @@ impl<'a> CppParser<'a> {
     fn parse_if_stmt(&mut self) -> Result<CppStmt, CppParseError> {
         // if 已在 peek 中
         self.bump();
-        // M17.0: `if constexpr (cond) { ... }` 编译期分支
+        // `if constexpr (cond) { ... }` 编译期分支
         let is_constexpr = if self.at(CppKw::Constexpr) {
             self.bump();
             true
@@ -22699,7 +22775,7 @@ impl<'a> CppParser<'a> {
                     ));
                 }
                 self.bump();
-                // M54: `case square(2):` / `case E:` 的标签按 [stmt.switch] 必须是
+                // `case square(2):` / `case E:` 的标签按 [stmt.switch] 必须是
                 // 整型常量表达式, 但 sema 的折叠器 (`eval_cpp_const`) 只认字面量
                 // 运算树 —— 既不查枚举常量表也不接 constexpr 函数表。常量名与
                 // constexpr 调用的**唯一真源**在 parser (`int_consts` +
@@ -22892,7 +22968,7 @@ impl<'a> CppParser<'a> {
         })
     }
 
-    // === fallthrough 诊断辅助函数 ===
+    // fallthrough 诊断辅助函数
 
     /// 从 case body 末尾向前查找最后一条"有效语句"（跳过空语句、空块）.
     /// 返回找到的语句的引用，空 body 返回 None.
@@ -23636,7 +23712,7 @@ impl<'a> CppParser<'a> {
                 ..
             }))
         ) {
-            // M10+: 检查是否是 `&Class::method` (成员函数指针)
+            // 检查是否是 `&Class::method` (成员函数指针)
             if let Some(CppTok::C(Tok {
                 kind: TokKind::Ident,
                 ..
@@ -23732,7 +23808,7 @@ impl<'a> CppParser<'a> {
                     self.span(),
                 ));
             }
-            // G12: `sizeof...(Pack)` —— 参数包元素个数. 括号里既可能是模板
+            // `sizeof...(Pack)` —— 参数包元素个数. 括号里既可能是模板
             // 形参名 (`sizeof...(Args)`) 也可能是包变量名 (`sizeof...(args)`),
             // 统一存成 `SizeofArg::Pack(name)`, 单态化时按包长度替成字面量;
             // 未实例化的模板体里保留该节点 (不参与求值, 不静默归 0).
@@ -23787,9 +23863,9 @@ impl<'a> CppParser<'a> {
                 }))
             ) {
                 self.bump();
-                // M31: `sizeof(e)` 与 `sizeof(T)` 词法同形. 只有"括号里是一个
+                // `sizeof(e)` 与 `sizeof(T)` 词法同形. 只有"括号里是一个
                 // 非类型的裸标识符"时才按表达式解析 (保持未知类型名原有行为不变).
-                // M54: 同一个启发式必须覆盖**限定名** (`sizeof(ns::a)`):
+                // 同一个启发式必须覆盖**限定名** (`sizeof(ns::a)`):
                 // 旧写法只看一个裸 Ident, 于是 `ns::a` 落到类型路径被解析成
                 // `Class("ns::a")` —— 命名空间里的变量/数组在 sizeof 里报
                 // "unknown class type". 末段不是已知类型名即为值.
@@ -23836,7 +23912,7 @@ impl<'a> CppParser<'a> {
                         self.pack_expand_suffix(sizeor_align(SizeofArg::Expr(Box::new(e)), is_alignof))
                     );
                 }
-                // M54: 先按**类型**试, 只有类型解析成功且**正好**吃到 `)` 才是
+                // 先按**类型**试, 只有类型解析成功且**正好**吃到 `)` 才是
                 // `sizeof(T)`; 否则回滚词法状态改按表达式解析。旧实现只留类型
                 // 一条路, 于是 `sizeof(g[0])` / `sizeof(*g)` / `sizeof(ns::a)`
                 // 这类下标/解引用/限定名实参直接报错, 整条语句被顶层容错降级成
@@ -23937,7 +24013,7 @@ impl<'a> CppParser<'a> {
                 ));
             }
             self.bump();
-            // M17.0/M31: typeid(T) 静态类型 RTTI vs typeid(e) 表达式.
+            // typeid(T) 静态类型 RTTI vs typeid(e) 表达式.
             // 见 typeid_arg_is_type_id: 必须查已知类型名集合, 不能把任意 Ident
             // 当类型名 (否则 `typeid(a)` 会被误判成 `typeid(class a)`).
             if self.typeid_arg_is_type_id() {
@@ -23977,7 +24053,7 @@ impl<'a> CppParser<'a> {
             self.bump();
             return self.parse_postfix_tail(CppExpr::Typeid(Box::new(e)));
         }
-        // M17.0: `noexcept(expr)` 一元操作符
+        // `noexcept(expr)` 一元操作符
         if self.at(CppKw::Noexcept) {
             self.bump();
             if !matches!(
@@ -24337,7 +24413,7 @@ impl<'a> CppParser<'a> {
 
     fn parse_postfix_tail(&mut self, mut e: CppExpr) -> Result<CppExpr, CppParseError> {
         loop {
-            // G12: 包展开后缀 `args...` (只能在实参 / 初始化列表等列表语境
+            // 包展开后缀 `args...` (只能在实参 / 初始化列表等列表语境
             // 出现, 由单态化摊平; 出现在其它位置时展平阶段会硬报错).
             if matches!(
                 &self.peek,
@@ -24558,7 +24634,7 @@ impl<'a> CppParser<'a> {
                 }))
             ) {
                 self.bump();
-                // M18: 检测多维下标 `obj[i, j, k]`
+                // 检测多维下标 `obj[i, j, k]`
                 let mut indices = vec![self.parse_expr()?];
                 while matches!(
                     &self.peek,
@@ -24601,8 +24677,8 @@ impl<'a> CppParser<'a> {
                     ..
                 }))
             ) {
-                // M17.0: `.*` 成员指针访问 (区别于 `.` 成员访问)
-                // P2.1: 接受 lexer 产生的 `DotStar` 单 token 以及
+                // `.*` 成员指针访问 (区别于 `.` 成员访问)
+                // 接受 lexer 产生的 `DotStar` 单 token 以及
                 // 手动合成的 `Dot` + `Star` (老路径).
                 if matches!(
                     &self.peek,
@@ -24673,7 +24749,7 @@ impl<'a> CppParser<'a> {
                 }))
             ) {
                 self.bump();
-                // M17.0: `->*` 成员指针访问
+                // `->*` 成员指针访问
                 if matches!(
                     &self.peek,
                     Some(CppTok::C(Tok {
@@ -24856,7 +24932,7 @@ impl<'a> CppParser<'a> {
         }
         if self.at(CppKw::Delete) {
             self.bump();
-            // M17.0: `delete[] p` 数组释放
+            // `delete[] p` 数组释放
             if matches!(
                 &self.peek,
                 Some(CppTok::C(Tok {
@@ -24891,7 +24967,7 @@ impl<'a> CppParser<'a> {
             ..
         })) = &self.peek
         {
-            // M26.1: 区分浮点字面量与整数字面量; 整数支持 0x/0b/0o 前缀与
+            // 区分浮点字面量与整数字面量; 整数支持 0x/0b/0o 前缀与
             // u/l/ll 等后缀 (之前 text.parse::<i64>() 只支持十进制, 其余全变 0).
             // 整/浮分类走 const_text 真源 (见 [`crate::cpp::const_text::is_floating_literal_text`])
             if crate::cpp::const_text::is_floating_literal_text(text) {
@@ -25051,7 +25127,7 @@ impl<'a> CppParser<'a> {
             ..
         })) = &self.peek
         {
-            // M11 stdlib: 区分 C 风格转换 `(T)expr` 与括号表达式 `(expr)`.
+            // stdlib: 区分 C 风格转换 `(T)expr` 与括号表达式 `(expr)`.
             // 先保存 lexer 状态 + 当前 LParen token, 尝试解析类型, 如果类型后是 `)` 则认为是转换.
             // 否则回退为括号表达式.
             // 但: 若 `(` 后第一个 token 是 `!` / 字面量 / ident-with-following-EqEq 等
@@ -25300,7 +25376,7 @@ impl<'a> CppParser<'a> {
             ..
         })) = &self.peek
         {
-            // M10+: 大括号初始化列表 `{1, 2, 3}` (initializer_list)
+            // 大括号初始化列表 `{1, 2, 3}` (initializer_list)
             return self.parse_init_list();
         }
         if let Some(CppTok::C(Tok {
@@ -25357,7 +25433,7 @@ impl<'a> CppParser<'a> {
         {
             // qualified name?
             if matches!(&self.peek_token_at(1), Some(CppTok::ColonColon(_))) {
-                // M29: 模板实例 typedef 别名 `alias::member` -> TplStaticAccess
+                // 模板实例 typedef 别名 `alias::member` -> TplStaticAccess
                 if let Some(CppTok::C(Tok { text, .. })) = &self.peek {
                     if let Some((tname, targs)) = self.typedef_alias.get(text).cloned() {
                         self.bump(); // alias
@@ -25389,7 +25465,7 @@ impl<'a> CppParser<'a> {
             ) && self.looks_like_template_args_after_lt(false)
             && !self.template_args_have_top_level_logical()
             {
-                // M26: 解析并保存显式模板实参 (供 lower 阶段实例化模板函数)
+                // 解析并保存显式模板实参 (供 lower 阶段实例化模板函数)
                 self.bump(); // 吞 `<`
                              // D196: 实参表闭合统一走 [`Self::parse_template_args_until_gt`]
                              // (D169 起它是单一真源)。此前这里留了一份**手写副本**, 它只认
@@ -25419,14 +25495,14 @@ impl<'a> CppParser<'a> {
             }
             return Ok(CppExpr::Ident(self.apply_block_rename(&name)));
         }
-        // M11 stdlib: `::name` 全局作用域访问
+        // stdlib: `::name` 全局作用域访问
         if matches!(&self.peek, Some(CppTok::ColonColon(_))) {
             // D441: 与 `ident :: …` 那一条分支同一个出口 —— `::f<T>(x)` 是 template-id
             // 调用 (`gcc/hash-table.h:767`), 不是 `(::f) < T > (x)` 的比较运算。
             let parts = self.parse_qualified_name()?;
             return self.finish_qualified_name_as_expr(parts);
         }
-        // 把 `auto` 当作类型占位 (M8: 不做实际类型推断)
+        // 把 `auto` 当作类型占位 (不做实际类型推断)
         if let Some(CppTok::C(Tok {
             kind: TokKind::KwAuto,
             ..
@@ -25970,7 +26046,7 @@ impl<'a> CppParser<'a> {
     /// 解析 new T(args) 或 new T[](args)
     fn parse_new(&mut self) -> Result<CppExpr, CppParseError> {
         self.bump(); // new
-                     // M17.0: placement new - `new (ptr) T(args)`
+                     // placement new - `new (ptr) T(args)`
         if matches!(
             &self.peek,
             Some(CppTok::C(Tok {
@@ -26172,7 +26248,7 @@ impl<'a> CppParser<'a> {
         Ok(CppExpr::New(ty, args))
     }
 
-    /// 解析大括号初始化列表 `{1, 2, 3}` (M10+: initializer_list)
+    /// 解析大括号初始化列表 `{1, 2, 3}` (initializer_list)
     fn parse_init_list(&mut self) -> Result<CppExpr, CppParseError> {
         // 已经在 {
         self.bump();
@@ -26258,7 +26334,7 @@ impl<'a> CppParser<'a> {
     }
 
     /// 跳过 override / final / noexcept / = 0 / 纯虚
-    /// M17.0: 区分 override / final / noexcept 三种状态, 改返回元组.
+    /// 区分 override / final / noexcept 三种状态, 改返回元组.
     fn skip_specifiers(&mut self) -> SpecKinds {
         let mut kinds = SpecKinds::default();
         loop {
@@ -26473,14 +26549,14 @@ impl<'a> CppParser<'a> {
         }
     }
 
-    /// M9: 判断当前位置是否是局部变量声明
+    /// 判断当前位置是否是局部变量声明
     /// 形式: `Type name;` / `Type name = init;` / `Type name(args);`
     /// 要求: 第一段是类型关键字 / auto / 用户自定义类型 ident (允许 const/volatile
     ///      限定, char/short/int/long 等类型说明符, * 与 & 修饰), 后面跟 ident
     ///      作为变量名, 再跟 `;` `=` 或 `(`.
     /// 用户自定义类型 ident 不能是 C/C++ 关键字或保留字 (避免与 `if (...)` 冲突).
-    /// M10+: 支持 `static Type name = init;` 静态局部变量
-    /// M11: 支持多 token 类型如 `const char* p = ...;` 与 `ostream& r = ...;`
+    /// 支持 `static Type name = init;` 静态局部变量
+    /// 支持多 token 类型如 `const char* p = ...;` 与 `ostream& r = ...;`
     /// 同时识别 C++ 关键字 (CppTok::Kw: const, volatile, static) 和 C 关键字
     /// (CppTok::C: int, char, void 等).
     /// D413 第③片: 「这一串 `<>` 是**模板形参表**（紧跟 `template` 关键字那一枚）」
@@ -26506,11 +26582,11 @@ impl<'a> CppParser<'a> {
 
     /// M26: 从 token 索引 i 起跳过一串 `<>`; 该处不是 `<>` 表时返回 None。
     ///
-    /// M53: 「`<` 是模板实参还是小于号」的判定**单一真源** = 已知类型名集合
+    /// 「`<` 是模板实参还是小于号」的判定**单一真源** = 已知类型名集合
     /// (`type_names`, 与 `typeid` / `sizeof` 的消歧共用一条渠道, [basic.type.ident]):
     /// `wrap<int> x{5};` 里 `wrap` 已在集合内 → 模板实参; 而 `a < b` 里的 `a`
     /// 只是变量. 名字**不**在集合内时不能反向判否 —— 类型名可能来自 `import`
-    /// 的模块片段或未展开进 `self.src` 的头 (如 `std::coroutine_handle<P> h;`),
+    /// 模块片段或未展开进 `self.src` 的头 (如 `std::coroutine_handle<P> h;`),
     /// 因此退回尖括号平衡扫描.
     /// `header` 那一问多收一枚 `class`，判据与后果写在
     /// [`Self::skip_template_header_at`] 的函数头里。
@@ -26622,7 +26698,7 @@ impl<'a> CppParser<'a> {
 
     /// 尖括号平衡扫描: `i` 处是 `<`, 返回闭合 `>` 之后的索引; 不平衡 → None.
     ///
-    /// M53: 括号/方括号**嵌套内部**的 `)` / `;` 不是语句终结符: 非类型实参
+    /// 括号/方括号**嵌套内部**的 `)` / `;` 不是语句终结符: 非类型实参
     /// 可以是一个括起来的常量表达式 (`S<(2 + 5)> s;`), 那个 `)` 属于
     /// `(` 的配对. 与 [`CppParser::looks_like_template_args_after_lt`] 同一规则,
     /// 两处都是 [basic.type.ident] 的 `<` 消歧真源.
@@ -26714,12 +26790,12 @@ impl<'a> CppParser<'a> {
         let mut i = 0;
         // 第一个类型说明符是否是内置类型关键字 (决定能否跟数组声明符)
         let mut first_is_builtin = false;
-        // M53: 第一个类型说明符是否命中已知类型名集合 (决定能否跟花括号初始化符:
+        // 第一个类型说明符是否命中已知类型名集合 (决定能否跟花括号初始化符:
         // `Foo bar{1};` 只在 `Foo` 确为类型时才是声明, 否则是 `Foo{1}` 函数式转换)
         let mut first_is_known_type = false;
         let mut first_is_deduced = false;
         // 第一个类型说明符是否是 tag 关键字 (`struct`/`union`/`enum`)。tag 关键字开头
-        // 的词法上**不可能**是表达式, 因此它与内置类型同样可以无歧义地
+        // 词法上**不可能**是表达式, 因此它与内置类型同样可以无歧义地
         // 允许数组声明符 / 花括号初始化符 (`struct S arr[3];` / `union U u{1};`)。
         let mut first_is_tag_spec = false;
         // 跳过 static
@@ -26837,7 +26913,7 @@ impl<'a> CppParser<'a> {
                 }
                 i += 1;
             }
-            // M26: 限定名后的模板实参 `std::vector<int>`:
+            // 限定名后的模板实参 `std::vector<int>`:
             // 跳过 `<...>` 尖括号
             if let Some(after) = self.skip_template_args_at(i) {
                 i = after;
@@ -26848,7 +26924,7 @@ impl<'a> CppParser<'a> {
             if !self.is_type_specifier(first.as_ref()) {
                 return false;
             }
-            // M53: 用户类型名 (`wrap<int> x{5};`) 要认出 `wrap` 是已知类型名,
+            // 用户类型名 (`wrap<int> x{5};`) 要认出 `wrap` 是已知类型名,
             // 与 `typeid` / `sizeof` 共用 `type_names` 单一真源.
             if let Some(CppTok::C(Tok {
                 kind: TokKind::Ident,
@@ -26935,7 +27011,7 @@ impl<'a> CppParser<'a> {
             if let Some(after_brace) = self.skip_braced_body_at(i) {
                 i = after_brace;
             }
-            // M26: 模板实例化类型 `Holder<int>` / `Holder<Holder<int>>`:
+            // 模板实例化类型 `Holder<int>` / `Holder<Holder<int>>`:
             // 类型名后紧跟 `<` 且尖括号平衡 → 跳过模板实参
             if let Some(after) = self.skip_template_args_at(i) {
                 i = after;
@@ -26943,7 +27019,7 @@ impl<'a> CppParser<'a> {
                 // 不平衡: 是表达式 (如 `a < b`) 而非声明
                 return false;
             }
-            // M17.0: `decltype(expr)` 整体作为一个类型说明符
+            // `decltype(expr)` 整体作为一个类型说明符
             // 需要跳过 `(` expr `)` (含 auto 占位 + 嵌套括号) 才能继续看下一段类型
             if matches!(first, Some(CppTok::Kw(CppKw::Decltype, _))) {
                 // 必须是 (
@@ -26983,7 +27059,7 @@ impl<'a> CppParser<'a> {
                 }
             }
         }
-        // M30: `Tpl<Args>::member` 类型 (模板类内 typedef 成员):
+        // `Tpl<Args>::member` 类型 (模板类内 typedef 成员):
         // 模板实参后可拖 `::member`, 同样属于类型部分
         // (两个分支共享: qualified 与裸 Ident + 模板实参)
         while matches!(self.peek_token_at(i), Some(CppTok::ColonColon(_))) {
@@ -27251,7 +27327,7 @@ impl<'a> CppParser<'a> {
         }
         // 第 i+1 个 token 必须是 `;` `=` `(` `{` 之一; 内置类型开头时还允许
         // `[` (数组声明 `int name[N];`, 由 parse_local_var_decl 处理).
-        // M53: `{` (列表初始化 `T name{v};`) 只对「类型说明符来源明确」的声明
+        // `{` (列表初始化 `T name{v};`) 只对「类型说明符来源明确」的声明
         // 放行 —— 内置关键字 / 已知类型名 / 限定名 / `auto`, 因为 `Foo{1,2};`
         // 这种函数式转换表达式与 `Foo f{1,2};` 只差一个名字 token.
         // 名字之后先跨过 GNU/C++11 属性尾缀 (`int *p __attribute__((__unused__));`)
@@ -27799,7 +27875,7 @@ impl<'a> CppParser<'a> {
     }
 
     /// 第 i 个 token 是否是类型说明符 (int/char/.../auto/用户类型 ident)
-    /// M17.0: 包含 CppKw::Decltype 用于 `decltype(expr)` 类型查询
+    /// 包含 CppKw::Decltype 用于 `decltype(expr)` 类型查询
     fn is_type_specifier(&self, t: Option<&CppTok>) -> bool {
         match t {
             Some(CppTok::C(Tok {
@@ -27843,7 +27919,7 @@ impl<'a> CppParser<'a> {
         }
     }
 
-    /// M18.0: 探测当前位置是否是限定类型名
+    /// 探测当前位置是否是限定类型名
     /// 即: `::ident`, `ident::ident`, `std::duration` 等形式
     fn is_qualified_type_start(&self) -> bool {
         if matches!(&self.peek, Some(CppTok::ColonColon(_))) {
@@ -28085,7 +28161,7 @@ impl<'a> CppParser<'a> {
         } else {
             MangleType::Template { name, args }
         };
-        // M53: [temp.alias] 别名模板使用点就地展开 (`std::enable_if_t<B, T>`
+        // [temp.alias] 别名模板使用点就地展开 (`std::enable_if_t<B, T>`
         // -> `typename enable_if<B, T>::type`)
         Ok(self.expand_alias_type(ty))
     }
@@ -28102,7 +28178,7 @@ impl<'a> CppParser<'a> {
     fn split_declarator_layers(ty: MangleType) -> (MangleType, Vec<DeclaratorLayer>) {
         // 由外向内逐层剥离: `int *&p` 的 ty 是 Reference(Pointer(Int)),
         // 剥出来是 [Reference, Pointer]; 而 declarator 的层级按「从内向外应用」
-        // 的源码顺序保存 ([Pointer, Reference]), 所以最后反转一次。
+        // 源码顺序保存 ([Pointer, Reference]), 所以最后反转一次。
         let mut outer_to_inner: Vec<DeclaratorLayer> = Vec::new();
         let mut base = ty;
         loop {
@@ -28365,16 +28441,10 @@ impl<'a> CppParser<'a> {
             }
         }
         // tag 名 (`struct U`) 与可选 `final` 之后才可能是 `{` 或基类子句。
-        if matches!(
-            self.peek_token_at(k),
-            Some(CppTok::C(Tok { kind: TokKind::Ident, text, .. })) if text != "final"
-        ) {
+        if Self::tok_is_name_ident(self.peek_token_at(k).as_ref()) {
             k += 1;
         }
-        if matches!(
-            self.peek_token_at(k),
-            Some(CppTok::C(Tok { kind: TokKind::Ident, text, .. })) if text == "final"
-        ) {
+        if self.class_final_definition_at(k) {
             k += 1;
         }
         match self.peek_token_at(k) {
@@ -28668,7 +28738,7 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
     }
 }
 
-    /// M9: 解析局部变量声明
+    /// 解析局部变量声明
     ///
     /// 一条声明 = decl-specifier + **init-declarator 列表** ([dcl.dcls]):
     /// `int a = 0, *b, c[2];` 整体是**一条**语句 (见 [`CppStmt::LocalVarList`]),
@@ -28786,7 +28856,7 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
             }
             self.bump();
         }
-        // M30.2: 先跳过 const/volatile 前缀，否则 `const bidi::context &x`
+        // 先跳过 const/volatile 前缀，否则 `const bidi::context &x`
         // `const` 既进 `was_const` (整型常量折叠表) 也进 `is_const` (对象的顶层
         // cv 限定, 重载决议要看它: `const M c; c.f()` 必须选 `f() const`)。
         let mut is_volatile = false;
@@ -28799,7 +28869,7 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
             }
             self.bump();
         }
-        // M30.4: 结构化绑定 `auto [a, b] = expr;`
+        // 结构化绑定 `auto [a, b] = expr;`
         // 检查：类型后紧跟 `[` 而不是标识符
         //
         // D1102: 本条声明的**书写限定链** (`canvas::size_t` 那一类) —— 属主走这一格
@@ -28843,7 +28913,7 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
                 }))
             ) && self.looks_like_template_args_after_lt(true)
             {
-                // M26: 限定名后的模板实参 `std::vector<int>` (M53: 与全局
+                // 限定名后的模板实参 `std::vector<int>` (与全局
                 // 声明位置共用 parse_template_id_tail)
                 // D612: 这里送**末段裸名**是 D292 在类型真源 (`parse_mangle_type_depth`)
                 // 修过的同一个缺陷的第二份副本 —— template-id 的名字是整个
@@ -29096,7 +29166,7 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
                     // 类型变成 `type_info*`。后果: 引用变量作 `T&` 形参的实参时按
                     // 「具名左值取地址」降级 —— 传的是存放指针的那个**栈槽** (双重
                     // 间接), 实测 `ti.before(ti)` 直接 SIGSEGV。`parse_mangle_type`
-                    // 的同位置已区分 Star/Amp, 此处属漏改。
+                    // 同位置已区分 Star/Amp, 此处属漏改。
                     ty = if is_ref {
                         MangleType::lref_cv(pending, Box::new(ty))
                     } else {
@@ -29162,7 +29232,7 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
             }
         }
 
-        // M30.4: 检测结构化绑定 - 下一个 token 是 `[` 而非 ident
+        // 检测结构化绑定 - 下一个 token 是 `[` 而非 ident
         if matches!(
             &self.peek,
             Some(CppTok::C(Tok {
@@ -30122,7 +30192,7 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
             return Ok(declarator);
         }
         // 初始化式: `{...}` (列表) / `(args)` (直接) / `= expr` (拷贝) ([dcl.init]).
-        // M53: 花括号初始化 `T name{a, b};` / `T name{};` 该形态过去只被
+        // 花括号初始化 `T name{a, b};` / `T name{};` 该形态过去只被
         // is_local_var_decl_start 认成表达式 (`(T) name < a , b ...`),
         // 现在按声明解析并构造初始化式.
         let init = if matches!(
@@ -30213,7 +30283,7 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
         Ok(declarator)
     }
 
-    /// M30.4: 解析结构化绑定 `auto [a, b, c] = init;`
+    /// 解析结构化绑定 `auto [a, b, c] = init;`
     fn parse_structured_binding(
         &mut self,
         ty: &MangleType,
@@ -31199,7 +31269,11 @@ fn canonical_simple_type(words: &[&str]) -> Option<MangleType> {
     }
     // `void` / `bool` 只能单独出现
     if void_ || bool_ {
-        return (words.len() == 1).then(|| if void_ { MangleType::Void } else { MangleType::Bool });
+        return (words.len() == 1).then_some(if void_ {
+            MangleType::Void
+        } else {
+            MangleType::Bool
+        });
     }
     if wchar {
         if long != 0 || short || char_ || int_ || double_ || float_ || i128 {
@@ -31440,6 +31514,48 @@ fn int_literal_expr(text: &str, v: i64) -> CppExpr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn class_level_final_parses_across_definition_paths() {
+        let src = b"struct Base {}; \
+                    class C final : Base {}; \
+                    struct S final { int x; }; \
+                    template<class T> class P final : Base { public: int x; }; \
+                    template<class T> class P<T*> final : Base { public: int x; }; \
+                    template<> class P<int> final : Base { public: int x; }; \
+                    struct Outer { class Nested final : Base {}; struct Data final { int x; }; }; \
+                    class final {};";
+        let mut p = CppParser::new(src, "test.cpp");
+        let decls = p.parse_top_level().unwrap();
+        assert_eq!(decls.len(), 8, "不得残留容错 Opaque: {decls:?}");
+        assert!(matches!(&decls[1], CppDecl::Class(c) if c.name == "C" && c.bases.len() == 1));
+        assert!(matches!(&decls[2], CppDecl::Class(c) if c.name == "S"));
+        assert!(matches!(&decls[3], CppDecl::Template { .. }));
+        assert!(matches!(&decls[4], CppDecl::PartialSpec { .. }));
+        assert!(matches!(&decls[5], CppDecl::FullSpec { has_body: true, .. }));
+        let CppDecl::Class(outer) = &decls[6] else {
+            panic!("expected Outer, got {:?}", decls[6])
+        };
+        assert!(matches!(&outer.members[0], CppDecl::Class(c) if c.name == "Nested"));
+        assert!(matches!(&outer.members[1], CppDecl::Class(c) if c.name == "Data"));
+        assert!(matches!(&decls[7], CppDecl::Class(c) if c.name == "final"));
+    }
+
+    #[test]
+    fn local_class_final_lookahead_keeps_declarator_names_contextual() {
+        for src in [
+            &b"class L final : Base {}"[..],
+            &b"struct L final {}"[..],
+            &b"class final {}"[..],
+        ] {
+            let p = CppParser::new(src, "test.cpp");
+            assert!(p.at_local_inline_aggr_def(), "应识别类定义: {src:?}");
+        }
+        for src in [&b"class X final;"[..], &b"class X final *p;"[..]] {
+            let p = CppParser::new(src, "test.cpp");
+            assert!(!p.at_local_inline_aggr_def(), "final 仍是声明符名: {src:?}");
+        }
+    }
 
     /// D447: 偏特化体就是**普通类体** —— 类体循环必须与 `parse_class_decl` 同口径, 把访问
     /// 说明符逐条成员登记进 `member_access`。
@@ -31984,7 +32100,7 @@ mod tests {
         assert_eq!(stmt_count, 3, "后面的语句必须存活 (不得吞体): {:?}", d2);
     }
 
-    /// M54: 全局数组声明符的**维度必须折进类型** —— 旧实现把 `[...]` 整段
+    /// 全局数组声明符的**维度必须折进类型** —— 旧实现把 `[...]` 整段
     /// `skip_array_suffix()` 吞掉, `int g[10];` 的类型退化成 `int`, 目标文件里
     /// 只分配 4 字节存储 (真实内存踩踏), 且 `g[3]=7;` 在 sema 报“不可下标”。
     /// 同时卡多维从内向外的套层与边界推导 ([dcl.init]/[dcl.array])。
@@ -32013,7 +32129,7 @@ mod tests {
         assert_eq!(tys[3], MangleType::Array(Box::new(MangleType::Char), 0));
     }
 
-    /// M54: constexpr 函数调用必须在**解析期**就折叠 —— `constexpr int sq12 =
+    /// constexpr 函数调用必须在**解析期**就折叠 —— `constexpr int sq12 =
     /// square(12);` 既要进整型常量池 (供后续数组维度/switch 标签/enum 用),
     /// 初值本身也要**回写成字面量** (静态初始化后端不接受函数调用)。
     #[test]
@@ -32145,7 +32261,7 @@ mod tests {
         assert!(!has_sa, "非字符串消息必须被拒, 不得静默接受为 StaticAssert");
     }
 
-    /// M54: `&&` / `||` / 三元也必须参与常量折叠 —— 否则
+    /// `&&` / `||` / 三元也必须参与常量折叠 —— 否则
     /// `static_assert(A && B)` 只会报“不可求值”警告而放行, 常量上下文里的
     /// 逻辑表达式形同未实现。
     #[test]
@@ -32159,7 +32275,7 @@ mod tests {
         assert_eq!(p.int_const_value("D"), Some(0));
     }
 
-    /// M54: “转换失败即不登记”的两条边界 —— 同名不同参的重载两边一起拉黑,
+    /// “转换失败即不登记”的两条边界 —— 同名不同参的重载两边一起拉黑,
     /// 体内有解释器无法建模的语句 (`do {} while ()`) 则整函数不登记。两者都
     /// 只能**不折叠** (退回运行期路径), 绝不拿近似值当常量。
     #[test]
@@ -32349,8 +32465,8 @@ mod tests {
     /// Step 1 (L) 架构地基: 命名空间体里一个成员解析失败**不得**把整块
     /// 降级成一条 Opaque, 而应像顶层 [`parse_top_level`] 与类体
     /// [`parse_member_decl_with_class`] 同构地逐成员局部恢复。真实 libstdc++ 头
-    /// 的 `namespace std { ... }` 上百个成员, 若整体吞成一个 Opaque, 首错永远
-    /// 停在 `std {`, 无法定位到具体成员 —— 后续每项能力 (A~K) 的增量都失去
+    /// `namespace std { ... }` 上百个成员, 若整体吞成一个 Opaque, 首错永远
+    /// 停在 `std {`, 无法定位到具体成员 —— 后续每项能力的增量都失去
     /// 立足点。测试中 `class ;` 强制让一个成员失败, 好成员 `struct Good`
     /// 仍必须作为独立 `CppDecl::Class` 存在在命名空间体内。
     #[test]
@@ -32360,7 +32476,7 @@ mod tests {
         let d = p.parse_top_level().unwrap_or_default();
         // 关键不变量: 一个成员失败不得让整块 namespace 变成顶层的一条
         // Opaque; namespace 之后的顶层声明也必须被继续解析。两者同时验证了
-        // Step 1 (L) 把失败局部化、后续每项能力能各自推进的架构前提。
+        // 把失败局部化、后续每项能力能各自推进的架构前提。
         assert!(
             d.iter().any(|x| matches!(x, CppDecl::Namespace { .. })),
             "整块 namespace 被降级成顶层 Opaque, 逐成员恢复未生效: {:?}",
@@ -32400,7 +32516,7 @@ mod tests {
         }
     }
 
-    /// Step 2 (A) 首个增量: 非类型**参数 pack** (`typename T, T... Ints` 与
+    /// 非类型**参数 pack** (`typename T, T... Ints` 与
     /// `int... N`) 必须能解析。libstdc++ `integer_sequence<T, Ints...>` / `make_index_sequence<N>`
     /// 与 pair 的 piecewise ctor 签名 (`tuple<_Args1...>&`) 都依赖它 ——
     /// 修前 `--component=libcpp` 首错直接卡在 `<typename T, T... Ints>`。
@@ -32422,7 +32538,7 @@ mod tests {
         }
     }
 
-    /// Step 8 (F) 地基: `skip_specifiers` 单一真源现在同时消化
+    /// `skip_specifiers` 单一真源现在同时消化
     /// `noexcept` / `override` / `final` 与其后的 GNU 属性 / C++11 `[[...]]`。
     /// libcpp 卡点形态 `void terminate() noexcept __attribute__((__noreturn__));`
     /// 直接依赖。修前仅能吃 “属性在 noexcept 之前” 一种顺序。
@@ -32712,6 +32828,76 @@ mod tests {
         assert!(matches!(&d[0], CppDecl::Template { .. }));
     }
 
+    #[test]
+    fn parse_function_template_full_specialization() {
+        let src = b"struct vrange {}; struct irange {}; \
+                    template <typename T> bool is_a (vrange &); \
+                    template <> inline bool is_a <irange> (vrange &v); \
+                    template <> bool is_a <irange> (vrange &v) { return true; }";
+        let mut p = CppParser::new(src, "test.cpp");
+        let decls = p.parse_top_level().expect("full specializations must parse");
+        assert!(
+            decls.iter().all(|d| !matches!(d, CppDecl::Opaque(_))),
+            "函数模板全特化不得降级 Opaque: {decls:?}"
+        );
+        let specs: Vec<_> = decls
+            .iter()
+            .filter_map(|d| match d {
+                CppDecl::Template {
+                    params,
+                    decl,
+                    explicit_spec_args,
+                    ..
+                } => Some((params, decl, explicit_spec_args)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(specs.len(), 3, "主模板与两条全特化都要保留: {decls:?}");
+        assert!(specs[0].2.is_none(), "主模板不能带全特化实参标记");
+        for (i, (params, decl, args)) in specs.iter().enumerate().skip(1) {
+            assert!(params.params.is_empty(), "template <> 的形参表必须为空");
+            assert_eq!(
+                args.as_ref(),
+                Some(&vec![MangleType::Class("irange".to_string())]),
+                "全特化实参必须来自函数名后的 template-id"
+            );
+            let CppDecl::FreeFn { name, body, .. } = decl.as_ref() else {
+                panic!("expected free function specialization, got {decl:?}")
+            };
+            assert_eq!(name, "is_a");
+            assert_eq!(body.is_decl, i == 1, "声明式与带体形态不得混淆");
+        }
+    }
+
+    #[test]
+    fn double_empty_template_header_stays_a_member_specialization() {
+        let src = b"template <typename T> struct helper { \
+                        template <typename U> static bool test (U *p); \
+                    }; \
+                    template <> template <> bool helper <int>::test (int *p) { return true; }";
+        let mut p = CppParser::new(src, "test.cpp");
+        let decls = p.parse_top_level().expect("member specialization must parse");
+        assert!(
+            decls.iter().all(|d| !matches!(d, CppDecl::Opaque(_))),
+            "双空模板头不得降级 Opaque: {decls:?}"
+        );
+        assert!(
+            decls.iter().any(|d| matches!(
+                d,
+                CppDecl::MemberFn { class, name, .. }
+                    if class == "helper<int>" && name == "test"
+            )),
+            "D269 成员特化必须保持裸 MemberFn 形态: {decls:?}"
+        );
+        assert!(
+            decls.iter().all(|d| !matches!(
+                d,
+                CppDecl::Template { explicit_spec_args: Some(_), .. }
+            )),
+            "成员特化不能误登记成非成员函数全特化: {decls:?}"
+        );
+    }
+
     /// Step 2 / B5: 偏特化实参列表里的**嵌套 template-id** 必须按尖括号配平扫描。
     ///
     /// 根因不是"某个名字没认", 而是 `>>` 的切词: 词法器把 `A<B<T>>>` 尾部发成
@@ -32787,7 +32973,7 @@ mod tests {
 
     #[test]
     fn parse_concept_with_requires_expression_body() {
-        // M51: 概念体里带 requires-expression 时, 真正的收尾分号在 `{}` 之外.
+        // 概念体里带 requires-expression 时, 真正的收尾分号在 `{}` 之外.
         // 旧实现撞到 `a + a;` 里那个分号就停, 残留 `} ;` 被降级成 Opaque 声明,
         // 概念没登记进注册表 (表现为 "unsupported opaque declaration: ;").
         let src = b"template <typename T> concept Addable = requires (T a) { a + a; };";
@@ -32808,7 +32994,7 @@ mod tests {
 
     #[test]
     fn parse_requires_clause_captured_in_full() {
-        // M51: `requires` 子句必须完整捕获并交到 TemplateDecl.requires,
+        // `requires` 子句必须完整捕获并交到 TemplateDecl.requires,
         // 否则实例化阶段无从求值约束 (concept 过滤直接失效).
         let src = b"template <typename T> requires Integral<T> T identity(T x) { return x; }";
         let mut p = CppParser::new(src, "test.cpp");
@@ -32827,7 +33013,7 @@ mod tests {
 
     #[test]
     fn deep_template_nesting_is_a_fatal_parse_error() {
-        // M51: 超深嵌套必须是硬错误 (is_fatal), 不参与"跳到分隔符后继续"的
+        // 超深嵌套必须是硬错误 (is_fatal), 不参与"跳到分隔符后继续"的
         // 容错恢复 —— 否则整棵超深类型会被降级成超长 Opaque 原文, 既丢了
         // C0004 诊断码, 又拖慢后续阶段 (表现为挂起).
         let depth = MAX_TEMPLATE_DEPTH as usize + 1;
@@ -32859,8 +33045,8 @@ mod tests {
 
     #[test]
     fn parse_class_template_full_specialization() {
-        // M51: `template <> struct X<int> { ... }` 是 `<stdfloat>` / `<print>` 等
-        // 标准头的惯用法. 旧实现 (G13) 以为 `<>` 之后直接是名字, expect_ident()
+        // `template <> struct X<int> { ... }` 是 `<stdfloat>` / `<print>` 等
+        // 标准头的惯用法. 旧实现以为 `<>` 之后直接是名字, expect_ident()
         // 撞在 struct 关键字上报错 -> 整个 namespace std 降级成 Opaque,
         // native 后端只能硬拒 (一个未解析声明拖垮一整个头).
         //
@@ -33327,6 +33513,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn qualified_operator_call_uses_the_declaration_spelling() {
+        let mut p = CppParser::new(b"A::operator=(src)", "test.cpp");
+        let expr = p.parse_expr().unwrap();
+        let CppExpr::Call(callee, args) = expr else {
+            panic!("expected operator call, got {expr:?}");
+        };
+        assert_eq!(args.len(), 1);
+        match callee.as_ref() {
+            CppExpr::QualifiedAccess(path, name) => {
+                assert_eq!(path, &["A".to_string()]);
+                assert_eq!(name, "operatoraS");
+            },
+            other => panic!("expected qualified operator callee, got {other:?}"),
+        }
+    }
+
     /// D266 [expr.type.conv]/1-2 + [dcl.init]/7.1: **NNTP 默认值写成函数式转换**
     /// `template <typename T, T zero = T (0)>` (`gcc/wide-int.h` 的
     /// `generic_wide_int`, 实测 **18/34** 只 generator TU 的榜首
@@ -33464,7 +33667,7 @@ mod tests {
 
     #[test]
     fn parse_out_of_line_ctor_and_dtor_definitions() {
-        // M55: 类外的构造/析构**定义** —— `B::B(int a) {}` / `B::~B() {}` /
+        // 类外的构造/析构**定义** —— `B::B(int a) {}` / `B::~B() {}` /
         // `ns::Cls::Cls(int)`。这类写法没有 decl-specifier: `B::` 是
         // nested-name-specifier, 紧跟的 `B` 是声明符名字。旧实现把整条限定链
         // 贪心吞成返回类型, 于是在取名字处撞上 `(` 失败, 整条定义降级成 Opaque
@@ -33562,7 +33765,7 @@ mod tests {
 
     #[test]
     fn full_specialization_probe_keeps_primary_templates() {
-        // M51: 只有 `template <>` (空参数表) 才是全特化. 旧实现"扫到闭合 > 前没看见
+        // 只有 `template <>` (空参数表) 才是全特化. 旧实现"扫到闭合 > 前没看见
         // typename/class 就算全特化", 于是 `template <int N> struct Buf` (非类型
         // 形参主模板) 被吞进全特化分支, 主模板根本不进注册表.
         let src = b"template <int N> struct Buf { int cap() const { return N; } };";
@@ -33626,7 +33829,7 @@ mod tests {
         assert!(d.len() == 1);
     }
 
-    // M26: enum 保留枚举名 + 枚举值 + 底层类型 + scoped 标记
+    // enum 保留枚举名 + 枚举值 + 底层类型 + scoped 标记
     #[test]
     fn parse_enum_keeps_variants() {
         let src = b"enum Color { RED, GREEN = 5, BLUE };";
@@ -33677,7 +33880,7 @@ mod tests {
                 assert_eq!(underlying.as_deref(), Some("unsigned char"));
                 assert_eq!(variants.len(), 2);
                 assert_eq!(variants[0], ("A".to_string(), Some("1".to_string())));
-                // M54: 枚举量初值文本在 parser 就折成字面量 (与前值引用
+                // 枚举量初值文本在 parser 就折成字面量 (与前值引用
                 // `A + 2` 等价, 但下游 sema 文本求值器 / legacy C 发射只需
                 // 认整数字面量, 不再重复一套求值规则).
                 assert_eq!(variants[1], ("B".to_string(), Some("3".to_string())));
@@ -33803,7 +34006,7 @@ mod tests {
         }
     }
 
-    // M26.1: 数字 / 字符字面量解析 (hex/oct/bin/float/转义)
+    // 数字 / 字符字面量解析 (hex/oct/bin/float/转义)
     /// 取整字面量的值, 必要时剥掉 [`int_literal_expr`] 为携带 [lex.icon] 类型而包的
     /// `Cast` 壳 (`42ULL` → `Cast(UlongLong, IntLit(42))`) —— 常量语境里 Cast 透明。
     fn int_lit_value(e: Option<&CppExpr>) -> Option<i64> {
@@ -34007,7 +34210,7 @@ mod tests {
         assert!(d.is_ok(), "parse failed: {:?}", d.as_ref().map(|v| v[0].clone()));
     }
 
-    // M18.1: T<U1, U2, ...> 模板实参语法解析
+    // T<U1, U2, ...> 模板实参语法解析
     // 注: 模板类型出现在自由函数参数中, 类成员声明 parser 尚不支持.
     #[test]
     fn parse_template_arg_single() {
@@ -34045,7 +34248,7 @@ mod tests {
 
     #[test]
     fn parse_qualified_template_type() {
-        // M26: std::vector<int> 等限定名模板实参
+        // std::vector<int> 等限定名模板实参
         // 测试函数参数中的限定名模板类型
         let src = b"void f(std::vector<int> v) {}";
         let mut p = CppParser::new(src, "test.cpp");
@@ -34651,7 +34854,7 @@ mod tests {
 
     #[test]
     fn qualified_alias_template_return_type_is_not_opaque() {
-        // M53 任务 3 [temp.alias]: 限定名别名模板用在**全局函数返回类型**位置.
+        // 任务 3 [temp.alias]: 限定名别名模板用在**全局函数返回类型**位置.
         // 旧实现 parse_free_fn 的限定名分支只把 `ns::type_of` 折成 Class(最后一段),
         // 名字前的 `<` 撞上 expect_ident -> 整条声明被顶层容错降级成 Opaque
         // (sema 侧表现为 "unsupported opaque declaration").
@@ -34701,7 +34904,7 @@ template <typename T> using raw_t = T;\nraw_t<int> one(int v) { return v; }\n";
 
     #[test]
     fn parenthesized_const_expr_nttp_is_a_value_not_opaque() {
-        // M53 任务 3 [temp.arg.nontype]: 非类型实参可以是常量表达式,
+        // 任务 3 [temp.arg.nontype]: 非类型实参可以是常量表达式,
         // 不限于字面量 (`S<(2 + 5)>`). 旧实现把它送进类型分支 -> 报错 -> Opaque.
         let src = b"\
 template <int N> struct S { int n() const { return N; } };\n\
@@ -34753,7 +34956,7 @@ template <int N> struct S { int n() const { return N; } };\nint f() { S<7> s; re
 
     #[test]
     fn class_template_braced_init_is_local_var_decl() {
-        // M53 任务 4: `wrap<int> x{5};` 在语句位置必须是"类型跟随的花括号初始化"
+        // `wrap<int> x{5};` 在语句位置必须是"类型跟随的花括号初始化"
         // 局部变量声明, 而不是 `x < 5` 比较表达式.
         let src = b"\
 template <typename T> struct wrap { T v; wrap(T x) : v(x) {} };\nint f() { wrap<int> x{5}; return x.v; }\n";
@@ -34779,7 +34982,7 @@ template <typename T> struct wrap { T v; wrap(T x) : v(x) {} };\nint f() { wrap<
 
     #[test]
     fn single_declaration_export_becomes_export_block() {
-        // M53 任务 6 [module.global.frag]: `export decl` 与 `export { decl }` 等价.
+        // 任务 6 [module.global.frag]: `export decl` 与 `export { decl }` 等价.
         // 旧实现把 `export` 关键字透传丢弃, 模块收集侧 (exported_interface_names)
         // 看不见导出标记 -> "接口里声明 + 私有片段里定义"被误降为内部链接.
         let src = b"\
@@ -37681,7 +37884,7 @@ int main(){ return gr; }
     }
 }
 
-// ===== G14: Dependent Name Analysis (Two-Phase Lookup Support) =====
+// Dependent Name Analysis (Two-Phase Lookup Support)
 
 use std::collections::HashSet;
 

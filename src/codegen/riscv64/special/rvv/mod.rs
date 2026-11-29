@@ -4,7 +4,7 @@
 use crate::codegen::riscv64::codegen::Riscv64Codegen;
 
 impl Riscv64Codegen {
-    // ===== M8 新增: 向量扩展 (V) 基础 RVV 指令 =====
+    // 向量扩展 (V) 基础 RVV 指令
 
     /// VSETVLI rd, rs1, vtype: 设置向量类型
     pub(crate) fn emit_vsetvli(&mut self, rd: u8, rs1: u8, vtype: u32) {
@@ -74,7 +74,7 @@ impl Riscv64Codegen {
         self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
     }
 
-    // ===== RVV 扩展: 完整向量指令集 =====
+    // RVV 扩展: 完整向量指令集
 
     /// VLE8.V vd, (rs1), vm: 向量 8-bit 元素加载
     pub(crate) fn emit_vle8_v(&mut self, vd: u8, rs1: u8, vm: bool) {
@@ -212,7 +212,7 @@ impl Riscv64Codegen {
         self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
     }
 
-    // --- 宽化/窄化指令 ---
+    // 宽化/窄化指令
 
     /// VWADD.VV vd, vs2, vs1, vm: 宽化加法 (2*SEW)
     pub(crate) fn emit_vwadd_vv(&mut self, vd: u8, vs2: u8, vs1: u8, vm: bool) {
@@ -283,7 +283,7 @@ impl Riscv64Codegen {
         self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
     }
 
-    // --- 窄化钳位指令 ---
+    // 窄化钳位指令
 
     /// VNCLIP.WV vd, vs2, vs1, vm: 有符号窄化钳位右移
     pub(crate) fn emit_vnclip_vv(&mut self, vd: u8, vs2: u8, vs1: u8, vm: bool) {
@@ -311,7 +311,7 @@ impl Riscv64Codegen {
         self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
     }
 
-    // --- 掩码指令 ---
+    // 掩码指令
 
     /// VMAND.MM vd, vs2, vs1: 掩码 AND
     pub(crate) fn emit_vmand_mm(&mut self, vd: u8, vs2: u8, vs1: u8) {
@@ -353,7 +353,7 @@ impl Riscv64Codegen {
         self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
     }
 
-    // --- 浮点向量指令 ---
+    // 浮点向量指令
 
     /// VFADD.VV vd, vs2, vs1, vm: 浮点向量加法
     pub(crate) fn emit_vfadd_vv(&mut self, vd: u8, vs2: u8, vs1: u8, vm: bool) {
@@ -459,5 +459,5 @@ impl Riscv64Codegen {
         self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
     }
 
-    // ===== M8 新增: 特权指令 / CSR 访问 =====
+    // 特权指令 / CSR 访问
 }

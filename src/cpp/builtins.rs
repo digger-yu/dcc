@@ -35,6 +35,7 @@ pub use crate::cpp::builtin_symbols::{BuiltinSignature, Injection};
 ///
 /// 必须**只**看 OnDemand: `__builtin_*` 那批属于前导 / 后端拦截, 若这里也命中,
 /// sema 的「查找失败才登记」会把它们登记成普通库函数。
+/// 类型集合与 `CxxType` 保持映射 (const 限定不参与 dcc 的类型区分)。
 pub fn lookup(name: &str) -> Option<&'static BuiltinFunc> {
     on_demand_funcs().iter().find(|b| b.name == name)
 }

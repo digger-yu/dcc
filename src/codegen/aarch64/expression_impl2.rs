@@ -71,7 +71,7 @@ impl Aarch64Codegen {
                 }
                 return true;
             },
-            // M25: 浮点型 __builtin_va_arg(ap, T) — v0..v7 已在入口保存到 va_save_base+64
+            // 浮点型 __builtin_va_arg(ap, T) — v0..v7 已在入口保存到 va_save_base+64
             // 按类型分派: double 用 ldr d0 (64-bit), float 用 ldr s0 (32-bit)
             ExprKind::VaArg { ap, ref arg_ty, .. } => {
                 match arg_ty {
@@ -85,7 +85,7 @@ impl Aarch64Codegen {
                 self.gen_call(expr);
                 return true;
             },
-            // M25: 浮点局部变量从栈加载到 s0 (避免回退 0.0)
+            // 浮点局部变量从栈加载到 s0 (避免回退 0.0)
             ExprKind::Local(ref name) => {
                 if let Some(&off) = self.locals.get(name) {
                     self.ldr_s0_sp(off);
@@ -152,7 +152,7 @@ impl Aarch64Codegen {
                     }
                 }
             },
-            // M25: 浮点条件表达式: cond ? true_val : false_val
+            // 浮点条件表达式: cond ? true_val : false_val
             // 用分支实现, 避免 fcsel 寄存器约束
             ExprKind::Conditional if expr.children.len() >= 3 => {
                 let lbl_false = self.fresh_label(".Lflt_cond_f");

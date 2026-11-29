@@ -9,7 +9,7 @@
 
 use std::process::Command;
 
-// 驱动启动与夹具路径统一复用公共 harness（§6.2 profile.rs 附项），不再自带一份。
+// 驱动启动与夹具路径统一复用公共 harness（profile.rs 附项），不再自带一份。
 //
 // `dead_code` 是**结构性的**，不是遗漏：harness 是单一入口、被多个 test target
 // （`integration` 与本 `profile`）共用的真源，而每个 target 只用到其中一部分助手
@@ -242,9 +242,7 @@ fn gcov_end_to_end_counter_gate() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---------------------------------------------------------------------------
 // AutoFDO / LBR / MemProf / Topdown CLI integration
-// ---------------------------------------------------------------------------
 
 /// AutoFDO 文本格式 profile 输入: -fauto-profile= 应接受并解析.
 #[test]
@@ -678,9 +676,7 @@ fn topdown_metrics_with_optimization() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---------------------------------------------------------------------------
 // Offload driver/link tests
-// ---------------------------------------------------------------------------
 
 /// OffloadDriverLinker: nvcc 缺失路径不影响 host 链接标志生成.
 #[test]
@@ -960,9 +956,7 @@ fn offload_compile_without_nvcc_succeeds() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---------------------------------------------------------------------------
 // Offload runtime expected-fail tests
-// ---------------------------------------------------------------------------
 
 /// Offload runtime: 无 CUDA 驱动时 kernel 启动返回 RuntimeNotAvailable.
 /// 此测试锁定当前行为: 在真实驱动实现之前, 所有 offload kernel 启动
@@ -1299,9 +1293,7 @@ fn cli_lbr_profile_rejects_missing() {
     assert!(!out_path.exists(), "被拒的命令行不得留下产物");
 }
 
-// ---------------------------------------------------------------------------
 // Offloading (-fopenmp / -fcuda / -fhip / -fopenmp-targets= / --offload-arch=)
-// ---------------------------------------------------------------------------
 
 /// 测试用 `.dcc.offload` 节解析结果 (与 src/profile/offload.rs 布局一致,
 /// 集成测试无法 use 内部模块, 故在测试内独立实现小端解析)。
@@ -1618,9 +1610,7 @@ fn offload_hip_emits_section_with_amd_triple() {
     let _ = std::fs::remove_file(obj);
 }
 
-// ---------------------------------------------------------------------------
 // PGO E2E: compile → run → profraw → merge/profdata → profile-use
-// ---------------------------------------------------------------------------
 
 /// -fprofile-values 端到端硬门禁: 编译器必须自动生成 PGO runtime,
 /// 运行后 runtime 必须把 value histogram 写入 profraw v2。
@@ -2247,9 +2237,7 @@ fn pgo_end_to_end_profraw_merge_profdata_use_gate() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---------------------------------------------------------------------------
 // Offload device codegen pipeline integration
-// ---------------------------------------------------------------------------
 
 /// Device codegen is called during compilation: verbose output should
 /// report generated device code for CUDA targets.

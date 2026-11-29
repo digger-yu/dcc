@@ -1,6 +1,6 @@
 /* 夹具：条件位上的**语句表达式**（`static __always_inline` 被内联后的形状）。
  *
- * 现场（§5.0o）：`drivers/iommu/generic_pt/fmt/iommu_amdv1.o` 的
+ * 现场：`drivers/iommu/generic_pt/fmt/iommu_amdv1.o` 的
  *   if (pts_feature(&pts, PT_FEAT_DMA_INCOHERENT) && !pt_test_sw_bit_acquire(&pts, …))
  *           flush_writes_item(&pts);
  * `pts_feature()`/`pt_feature()` 是「早退链 + 一条运行期返回」的 `__always_inline`：

@@ -1,5 +1,4 @@
 #!/bin/bash
-# ===========================================================================
 # scripts/build_sqlite_wide_fixture.sh — 造一份「宽能力」testfixture（FTS3/4/5、STAT4…）
 #
 # 为什么需要它：
@@ -30,7 +29,6 @@
 # 之后：
 #   SQ_RUN=/tmp/sqlite_wide/run OUT=/tmp/sqlite_allfiles_wide \
 #     FILES="$(cat /tmp/sqlite_allfiles/wide-files.txt)" bash scripts/check_sqlite_allfiles.sh
-# ===========================================================================
 set -o pipefail
 LC_ALL=C
 export LC_ALL
@@ -45,7 +43,7 @@ LEVELS=${LEVELS:-2}
 DCC_USER=${DCC_USER:-sqltest}
 BUILD_TIMEOUT=${BUILD_TIMEOUT:-3600}
 # 默认打开的能力，与 test/ 下 174 个 NO-CAP 文件的 ifcapable 依赖对齐（见
-# docs/dcc-lua-sqlite-build-verify-report.md §7）：
+# docs/dcc-lua-sqlite-build-verify-report.md）：
 #   fts3/fts4        → 94 个 fts*.test（唯一的整族空白）
 #   stat4            → analyze*.test 一族
 #   snapshot/rtree/scanstatus/unlock_notify → snapshot*/wherelimit/scanstatus 等
@@ -65,7 +63,7 @@ EXTRA_DEFS=${EXTRA_DEFS:-"-DSQLITE_ENABLE_FTS3 -DSQLITE_ENABLE_FTS3_PARENTHESIS 
 say() { echo "$*"; }
 die() { echo "ERROR: $*" >&2; exit 2; }
 
-# ---- 机器级互斥：与三个套件脚本同一把锁 -------------------------------------
+# 机器级互斥：与三个套件脚本同一把锁
 # 本脚本要长时间压 CPU（sqlite3.c 单 TU 峰值 RSS ~2.7G），与其他验证任务并发会把
 # recoverfault/timeout 一类用例的墙钟判据污染成假红。
 if [ -z "${DCC_GATE_LOCK_HELD:-}" ]; then
@@ -81,7 +79,7 @@ for L in $LEVELS; do
     case $L in '' | *[!0-9]*) die "bad level '$L' (want 0-9)" ;; esac
 done
 
-# ---- 前置 ----------------------------------------------------------------
+# 前置
 SRC=$SQ_RUN/src
 [ -d "$SRC" ] || die "no $SQ_RUN/src — run scripts/check_sqlite_suite.sh first"
 [ -f "$SQ_RUN/argv-ref.txt" ] || die "no $SQ_RUN/argv-ref.txt — run scripts/check_sqlite_suite.sh first"
@@ -92,7 +90,7 @@ if [ -n "$suite_sha" ] && [ "$suite_sha" != "$DCC_SHA" ]; then
     die "对象集来自 dcc sha256=$suite_sha，当前 $DCC 是 $DCC_SHA；先用同一编译器重跑 check_sqlite_suite.sh"
 fi
 
-# ---- 从 argv-ref.txt 还原编译参数 -----------------------------------------
+# 从 argv-ref.txt 还原编译参数
 # 与 check_sqlite_suite.sh 里的 build-tu.sh 同一套解析：`-o testfixture` 之前是编译
 # 主参数，之后是链接尾部；尾部的 -I/-D 也要参与编译（TCL_INCLUDE_SPEC 就在那里）。
 mapfile -t A <"$SQ_RUN/argv-ref.txt" || die "cannot read argv-ref.txt"

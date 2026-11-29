@@ -1,5 +1,4 @@
 #!/bin/bash
-# ===========================================================================
 # scripts/check_lua_suite_diff.sh — Lua 5.5 官方测试套件：gcc 基线 vs dcc 各档
 #
 # 判据（全部通过才 PASS）：
@@ -40,7 +39,6 @@
 #            独立解释器/写失败/动态模块那些用例被**跳过**（这一路径只证明 stock
 #            构建能跑完套件，不覆盖那些区域）。
 #   KEEP=1 ...                                        # 保留运行目录
-# ===========================================================================
 set -o pipefail
 
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -64,7 +62,7 @@ KEEP=${KEEP:-}
 
 mkdir -p "$OUT" || exit 1
 # 两个官方套件门禁（本脚本与 check_sqlite_suite.sh）都靠墙钟/CPU 才能稳定：main.lua
-# 的 Ctrl-C 用例在机器被压满时会「读串管道」（`& echo $!` 与子进程的 `print(15)` 抢同
+# Ctrl-C 用例在机器被压满时会「读串管道」（`& echo $!` 与子进程的 `print(15)` 抢同
 # 一条管道，pid 被读成 15），实测就是这么出现假红的。整段门禁持一把机器级独占锁，
 # 禁止两个门禁同时跑。
 exec 8>"${DCC_GATE_LOCK:-/tmp/dcc-suite-gate.lock}" || exit 1
@@ -90,7 +88,7 @@ die() {
   exit 2
 }
 
-# ---- 依赖 -----------------------------------------------------------------
+# 依赖
 [ -x "$DCC" ] || die "DCC not executable: $DCC"
 command -v "$REFCC" >/dev/null 2>&1 || die "reference compiler missing: $REFCC"
 command -v make >/dev/null 2>&1 || die "make missing"
@@ -107,7 +105,7 @@ say "lua tests:  $LUA_TESTS"
 say "variants:   $VARIANTS   levels: $LEVELS"
 say ""
 
-# ---- 归一化器自测 ---------------------------------------------------------
+# 归一化器自测
 say "=== normalizer selftest ==="
 if ! bash "$NORM" --selftest >"$OUT/norm-selftest.txt" 2>&1; then
   say "NORM-SELFTEST-FAIL（见 $OUT/norm-selftest.txt）"
@@ -117,7 +115,7 @@ fi
 tail -1 "$OUT/norm-selftest.txt" | sed 's/^/  /' | tee -a "$SUMMARY"
 say ""
 
-# ---- 构建 -----------------------------------------------------------------
+# 构建
 # $1=cc $2=level $3=variant(ltests|plain) $4=tag ⇒ stdout 输出版构建目录
 build_one() {
   local cc=$1 L=$2 var=$3 tag=$4
@@ -188,7 +186,7 @@ build_one() {
   echo "$dir"
 }
 
-# ---- 运行 -----------------------------------------------------------------
+# 运行
 # $1=builddir $2=tag $3=log $4=传给 lua 的额外参数（用户模式用 `-e _U=true`）
 # ⇒ stdout 输出版 rc
 run_one() {
@@ -228,7 +226,7 @@ dots() { sed -E 's/[0-9]\.[0-9]+//g' "$1" | tr -cd '.' | wc -c; }
 # 只能拦住“少跑几百个点”那种跳闸。
 DOT_SLACK=${DOT_SLACK:-16}
 
-# ---- 主流程 ---------------------------------------------------------------
+# 主流程
 say "=== builds & runs ==="
 declare -A LOG=() RC=() BUILDOK=()
 for var in $VARIANTS; do
@@ -344,7 +342,7 @@ for var in $VARIANTS; do
   done
 done
 
-# ---- 元门禁：证明本脚本会红 -----------------------------------------------
+# 元门禁：证明本脚本会红
 say ""
 say "=== meta check（注入真差异必须判红）==="
 probe=$(ls "$OUT"/log-ref-*-r1.txt 2>/dev/null | head -1)
@@ -389,7 +387,7 @@ else
   fi
 fi
 
-# ---- 汇总 -----------------------------------------------------------------
+# 汇总
 say ""
 say "=== summary ==="
 for var in $VARIANTS; do

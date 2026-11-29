@@ -1,4 +1,4 @@
-/* 浮点值当条件用（`if (double)`）的真值判据夹具（P13 阶段3 的直接后果）
+/* 浮点值当条件用（`if (double)`）的真值判据夹具（直接后果）
  *
  * `emit_truth_flags` 曾没有 SSE 浮点那一臂：`if (d)` 只把 d 装进 xmm0，然后
  * `test rax,rax` —— 读的是**上上次求值留在 rax 里的残留**。HEAD 与 gcc 一致纯属
@@ -12,8 +12,7 @@
  * 本夹具覆盖：if / while / for / do-while / 三元 五种条件语境 × 零 / 非零 / 负值 /
  * 运行时 NaN / float 与 double 两种宽度；每处都同时问「真值」与「走没走 else」。
  * 值语境下的 `!d`、`d && x` 与 `long double`（x87 通道）/`__float128` 条件
- * **不在本夹具里**——同族缺陷仍未修，记录在
- * `.trae/documents/x86_64-p13-hot-path-emission-optimization-plan.md` §9.3b。
+ * **不在本夹具里**——同族缺陷仍未修。
  *
  * 通过: exit 0（末行 `float_truth_condition: OK`），四档与 gcc 一致。
  */

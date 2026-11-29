@@ -1,6 +1,6 @@
 // src/profile/perf_data.rs - Linux perf.data 二进制读取
 //
-// 第一性原理: Linux `perf record` 落盘的 perf.data 是 ELF-like 容器:
+// Linux `perf record` 落盘的 perf.data 是 ELF-like 容器:
 //   magic "PERFILE2" (8 bytes) + header size + event attrs (perf_event_attr)
 //   + data section (mmap'd samples).
 //

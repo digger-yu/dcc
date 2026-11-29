@@ -7,7 +7,7 @@ use crate::codegen::arm::codegen::ArmCodegen;
 use crate::codegen::arm::insn::Insn;
 
 impl ArmCodegen {
-    // ===== VFP 浮点指令发射器 (ARMv7 VFPv3) =====
+    // VFP 浮点指令发射器 (ARMv7 VFPv3)
 
     /// VLDR: 加载单精度浮点数到 VFP 寄存器
     /// VLDR Sd, [fp, #offset*4] (单精度)

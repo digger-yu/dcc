@@ -1,4 +1,4 @@
-// signal/sigaction/sigaltstack libc forwarding fixture (Section 11 P0.2).
+// signal/sigaction/sigaltstack libc forwarding fixture.
 // fixture 只测 signal(); sigaction/sigaltstack 运行时验证由集成测试
 // sigaction_sigaltstack_fixture_runs 覆盖.
 #include <signal.h>

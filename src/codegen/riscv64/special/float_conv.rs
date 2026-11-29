@@ -93,7 +93,7 @@ impl Riscv64Codegen {
         }
     }
 
-    // ===== M8 新增: 压缩指令 (C 扩展) =====
+    // 压缩指令 (C 扩展)
 
     /// C.ADDI rd, imm (rd != 0, imm != 0): CI 格式
     /// 编码: funct3[15:13]=000, imm[5] bit12, rd bit11-7, imm[4:0] bit6-2, op bit1-0=01
@@ -247,5 +247,5 @@ impl Riscv64Codegen {
         self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw16(insn));
     }
 
-    // ===== M8 新增: FP 扩展子集 (D 扩展双精度) =====
+    // FP 扩展子集 (D 扩展双精度)
 }

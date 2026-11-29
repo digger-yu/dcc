@@ -1,6 +1,6 @@
 // src/link/host_ld.rs - 宿主 GNU ld 直驱（链接步骤不起 gcc/cc）
 //
-// 背景：`dcc a.c -o prog` 的历史实现是「先编临时 .o，再调 host cc 链接」。
+// `dcc a.c -o prog` 的历史实现是「先编临时 .o，再调 host cc 链接」。
 // 那样链接一步仍会起 gcc，于是内核构建里 HOSTCC 走到链接时无法满足「全链不许出现
 // gcc」，`scripts/dcc-host-wrapper.sh` 只好在 bash 里自己拼 crt1/crti/crtn + `-lc`
 // + `-dynamic-linker` —— 同一套链接语义被迫存在两份（bash 一份、cc 一份）。
@@ -147,7 +147,10 @@ fn find_crt_dir(sysroot: Option<&Path>) -> Option<(PathBuf, Option<PathBuf>)> {
 /// 该符号由 crtbegin.o 提供；gcc 驱动自动加，直接 `ld` 必须自己加。实测缺它时
 /// `scripts/sign-file`/`objtool` 报 `undefined reference to __dso_handle`。
 /// 找不到**不判失败**（静态桩场景仍可链），只是少了 ABI 支撑对象。
-fn find_crt_begin_end(crt_dir: &Path, sysroot: Option<&Path>) -> (Option<PathBuf>, Option<PathBuf>) {
+fn find_crt_begin_end(
+    crt_dir: &Path,
+    sysroot: Option<&Path>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
     find_crt_begin_end_named(crt_dir, sysroot, "")
 }
 
@@ -167,7 +170,7 @@ fn find_crt_begin_end_named(
     let ok = |d: &Path| {
         let b = d.join(&bn);
         let e = d.join(&en);
-        (b.is_file() && e.is_file()).then(|| (b, e))
+        (b.is_file() && e.is_file()).then_some((b, e))
     };
     // 环境变量覆盖按后缀区分：`DCC_HOST_CRT_BEGIN_DIR` 依旧只管可执行文件那套，
     // 免得旧用法被静默改到 .so 上。
@@ -193,7 +196,11 @@ fn find_crt_begin_end_named(
     for base in ["/usr/lib/gcc/x86_64-linux-gnu", "/usr/lib/gcc"] {
         let base = Path::new(base);
         let mut versions: Vec<PathBuf> = match std::fs::read_dir(base) {
-            Ok(rd) => rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect(),
+            Ok(rd) => rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect(),
             Err(_) => continue,
         };
         versions.sort();
@@ -201,9 +208,13 @@ fn find_crt_begin_end_named(
             if let Some(pair) = ok(v) {
                 return (Some(pair.0), Some(pair.1));
             }
-            // /usr/lib/gcc/*/<target>/* ：多一层 target 目录
+            // /usr/lib/gcc/*/<target>/*：多一层 target 目录
             let mut subs: Vec<PathBuf> = match std::fs::read_dir(v) {
-                Ok(rd) => rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect(),
+                Ok(rd) => rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect(),
                 Err(_) => continue,
             };
             subs.sort();
@@ -226,10 +237,14 @@ fn find_interp(explicit: Option<&str>, sysroot: Option<&Path>) -> Option<String>
     if let Some(p) = explicit {
         return Some(p.to_string());
     }
-    if let Some(p) = env_nonempty("DCC_HOST_DYN_LINKER").or_else(|| env_nonempty("DCC_HOST_LD_SO")) {
+    if let Some(p) = env_nonempty("DCC_HOST_DYN_LINKER").or_else(|| env_nonempty("DCC_HOST_LD_SO"))
+    {
         return Some(p);
     }
-    for cand in ["/lib64/ld-linux-x86-64.so.2", "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"] {
+    for cand in [
+        "/lib64/ld-linux-x86-64.so.2",
+        "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+    ] {
         let visible = match sysroot {
             Some(sr) => sr.join(cand.trim_start_matches('/')).is_file(),
             None => Path::new(cand).is_file(),
@@ -254,10 +269,18 @@ fn find_libgcc_dir() -> Option<PathBuf> {
             return Some(d);
         }
     }
-    for base in ["/usr/lib/gcc/x86_64-linux-gnu", "/usr/lib/gcc/x86_64-pc-linux-gnu", "/usr/lib/gcc"] {
+    for base in [
+        "/usr/lib/gcc/x86_64-linux-gnu",
+        "/usr/lib/gcc/x86_64-pc-linux-gnu",
+        "/usr/lib/gcc",
+    ] {
         let base = Path::new(base);
         let mut versions: Vec<PathBuf> = match std::fs::read_dir(base) {
-            Ok(rd) => rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect(),
+            Ok(rd) => rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect(),
             Err(_) => continue,
         };
         versions.sort();
@@ -266,7 +289,11 @@ fn find_libgcc_dir() -> Option<PathBuf> {
                 return Some(v.clone());
             }
             let mut subs: Vec<PathBuf> = match std::fs::read_dir(v) {
-                Ok(rd) => rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect(),
+                Ok(rd) => rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect(),
                 Err(_) => continue,
             };
             subs.sort();
@@ -320,7 +347,7 @@ fn translate_wl(arg: &str) -> Vec<String> {
 /// 尝试用宿主 `ld` 直接链接。
 ///
 /// 返回 `Ok(Unavailable)` 表示「这条路不适用」，调用方应退回 host cc 并如实告知；
-/// `Err` 表示确实尝试过且链接失败 —— 不许静默改道（那正是本轮要消灭的形状）。
+/// `Err` 表示确实尝试过且链接失败 —— 不许静默改道（那正是要消灭的形状）。
 pub fn link(req: &LinkRequest<'_>) -> Result<Outcome, String> {
     if let Some(why) = driver_forced_away() {
         return Ok(Outcome::Unavailable(why));
@@ -375,7 +402,8 @@ pub fn link(req: &LinkRequest<'_>) -> Result<Outcome, String> {
             // （`libc.a`）而不是共享库。
             cmd.arg("-static");
         } else {
-            cmd.arg("-dynamic-linker").arg(interp.as_deref().unwrap_or_default());
+            cmd.arg("-dynamic-linker")
+                .arg(interp.as_deref().unwrap_or_default());
         }
     }
     if let Some(sr) = &tc.ld_sysroot {
@@ -410,7 +438,10 @@ pub fn link(req: &LinkRequest<'_>) -> Result<Outcome, String> {
     // 显式 dynamic-linker 已经在上面统一处理，这里跳过重复项。
     for a in req.host_link_args {
         let parts = translate_wl(a);
-        if parts.iter().any(|p| p == "-dynamic-linker" || p.starts_with("--dynamic-linker=")) {
+        if parts
+            .iter()
+            .any(|p| p == "-dynamic-linker" || p.starts_with("--dynamic-linker="))
+        {
             continue;
         }
         for p in parts {
@@ -491,7 +522,7 @@ pub fn link(req: &LinkRequest<'_>) -> Result<Outcome, String> {
         Ok(o) => o,
         Err(e) => {
             return Ok(Outcome::Unavailable(format!("cannot invoke {}: {}", tc.ld, e)));
-        }
+        },
     };
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -534,9 +565,6 @@ mod tests {
 
     #[test]
     fn explicit_interp_wins_over_probing() {
-        assert_eq!(
-            find_interp(Some("/custom/ld.so"), None).as_deref(),
-            Some("/custom/ld.so")
-        );
+        assert_eq!(find_interp(Some("/custom/ld.so"), None).as_deref(), Some("/custom/ld.so"));
     }
 }

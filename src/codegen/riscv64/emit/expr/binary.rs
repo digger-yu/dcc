@@ -83,7 +83,8 @@ impl Riscv64Codegen {
                 self.emit_sub(12, 11, 10);
                 self.emit_sltu(10, 0, 12);
             },
-            // M7 修复: 真 div/divu/rem/remu (RV64M)。非交换: lhs=a1, rhs=a0。
+            // RV64M 真 div/rem 指令。非交换运算: lhs=a1, rhs=a0;
+            // 除零与溢出行为由 RISC-V 硬件规范定义。
             BinOp::Div => self.emit_div(10, 11, 10),
             BinOp::Mod => self.emit_rem(10, 11, 10),
             // 移位: RV64I SLL/SRL/SRA 使用 64 位寄存器, 移位量

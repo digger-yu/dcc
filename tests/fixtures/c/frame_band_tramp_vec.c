@@ -1,10 +1,10 @@
-/* F4 — P2: trampoline band relocation (H3 fix).
+/* trampoline band relocation.
  *
  * Escaping nested function (forces trampoline emission) combined with a
  * deep vector binop chain (forces vec_temp band to grow up into the region
- * where trampolines used to live). Before P2, both bands sat in the bottom
+ * where trampolines used to live). Before this change, both bands sat in the bottom
  * 256 bytes of the frame and overlapped once vec_temp offset >= ~10 slots;
- * after P2 they are disjoint by construction.
+ * after it they are disjoint by construction.
  *
  * This fixture is a smoke test: it must compile and run cleanly under dcc.
  */

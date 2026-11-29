@@ -10,7 +10,7 @@
 //   - 检查未定义版本引用 (--no-undefined-version)
 //   - 生成 .gnu.version 节数据
 //
-// 第一性原理：版本化在 ELF 层面只是「给每个 dynsym 加一个 16-bit 索引」。
+// 版本化在 ELF 层面只是「给每个 dynsym 加一个 16-bit 索引」。
 // 真正难的是建立 name@ver -> 真实符号名 的映射, 以及保证 referenced before defined。
 
 use std::collections::HashMap;

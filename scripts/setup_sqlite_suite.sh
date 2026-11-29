@@ -1,9 +1,8 @@
 #!/bin/bash
-# ===========================================================================
 # scripts/setup_sqlite_suite.sh — 准备 SQLite 官方 TCL 测试套件源码树
 #
 # 和 scripts/setup_torture.sh 同一角色：本地与 CI 走同一个入口，避免两边拿到
-# 的套件不一样。输出是**完整源码树**（含 test/*.test 与 configure），不是
+# 套件不一样。输出是**完整源码树**（含 test/*.test 与 configure），不是
 # amalgamation —— amalgamation 只有 shell.c / sqlite3.c，没有测试。
 #
 # 默认落在 $HOME 下，因为 CI runner 的用户没有 /root 写权限。
@@ -15,7 +14,6 @@
 #   bash scripts/setup_sqlite_suite.sh
 #   SQLITE_SRC=/tmp/sq SQLITE_ZIP=/path/sqlite-src-3540000.zip \
 #     bash scripts/setup_sqlite_suite.sh
-# ===========================================================================
 set -o pipefail
 
 SQLITE_SRC=${SQLITE_SRC:-$HOME/sqlite-src-3540000}

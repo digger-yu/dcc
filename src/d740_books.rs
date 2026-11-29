@@ -135,7 +135,7 @@ fn d740_c_initializer_elements_reuse_the_d730_verdict() {
         "D740: array elements all take the array's element type"
     );
     assert!(
-        s.contains("Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _)"),
+        s.contains("Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _)"),
         "D740: struct/union element positions must resolve a field type"
     );
     assert!(

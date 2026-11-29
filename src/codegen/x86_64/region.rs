@@ -1,4 +1,4 @@
-// src/codegen/x86_64/region.rs — 区内家（L2 家模型，方案 §3 S4）
+// src/codegen/x86_64/region.rs — 区内家（L2 家模型）
 //
 // 双层家模型的另一半：L1 是「全函数家」（`ssa/regalloc.rs` 的 `POOL`，实测四个号只买回
 // 7%），L2 是本文件的「区内家」—— 一个值在**本区内**住进一个号，区内对该槽的读都走那个号。
@@ -7,9 +7,9 @@
 //   * `blockopt` 的转发是**机会主义**的：某条指令刚好把值写进过那个槽，之后同槽的读才可能
 //     被换成寄存器搬运。它活在事实表里，一次 `kill_all`、一个标签就没了。
 //   * 区内家是**承诺**：家是一个具体的寄存器号，只要那个号没被写过、那个槽没被以本层认不得
-//     的方式碰过，家就一直有效 —— 它能活过 `blockopt` 认不得的 raw 指令（Gate 0b 量出的那桶）。
+//     方式碰过，家就一直有效 —— 它能活过 `blockopt` 认不得的 raw 指令（影子表量出的那桶）。
 //
-// ## 为什么本版**不**推迟存出（方案 §3 S4 原文的「区尾 1 存出」那一半）
+// ## 为什么本版**不**推迟存出（「区尾 1 存出」那一半）
 //
 // 上一版按字面做了推迟存出，两处结构性错误：
 //
@@ -21,13 +21,13 @@
 //
 // 修好这两条之后（每次转换先回写上一处、再把保留区前移到本条），剩下的结论是硬的：
 // **推迟一次存出要么仍然留一次存出（条数与访存都不省，还要多垫 `nop`），要么必须在区出口
-// 插一条存出** —— 而「在 `emit_insn` 中间插字节」这条路本轮逐点改到第 12 处仍不收敛
+// 插一条存出** —— 而「在 `emit_insn` 中间插字节」这条路逐点改到第 12 处仍不收敛
 // （`.text` 的补丁台账有十几处形状是「发射前先取 `pos()`、发射完再登记」，插字节会让那些
 // 绝对位置落到别的指令中间）。既然推迟存出在零插入下不省任何东西，它就只剩代价，本模块
-// 因此**只做读侧服务**。这也是 §5 止损②（「密度 3 轮未降 10% ⇒ 停区域家」）能直接用读数
+// 因此**只做读侧服务**。这也是「密度 3 轮未降 10% ⇒ 停区域家」能直接用读数
 // 判掉的形状原因。
 //
-// 由此得到一个对 §4.4 的重要后果：**本层从不让内存落后于家**（存出照常发）。所以带 `-g`
+// 由此得到一个重要后果：**本层从不让内存落后于家**（存出照常发）。所以带 `-g`
 // 时本层不需要 loclist 描述任何区间 —— 内存永远是权威，单 `DW_AT_location` 就是正确答案。
 // loclist（`debug.rs` 的 `LocSink`）今天的生产者是延伸池家在 call 序列里的那段窗口
 // （`Codegen::debug_loc_windows`），与本层无关；本层任何时候都不会往那张表里写东西。
@@ -44,14 +44,14 @@
 //      `goto *表[…]`、函数尾声 —— 全部先丢家再动作。丢家不发任何字节，所以边界处不存在
 //      「字节插到哪」的问题。
 //
-// 反例守卫（方案 §3 S4 明文要求）：读多写少、且覆盖很多个区的槽**永不**降级成区内家，
+// 反例守卫：读多写少、且覆盖很多个区的槽**永不**降级成区内家，
 // 否则「1 载入」变成「N 载入 + N 存出」。守卫是 `heat`：一个槽被提升过的区数到达
 // `REGION_HEAT_CAP` 就进 `blacklisted`，本函数剩余部分永不再提升它。
 //
 // 旋钮 `DCC_REGION_HOME`：默认关。开与关的产物字节必须逐字相同是硬要求，由
 // `region_home_is_gated_off_and_live_when_on` 与门关的 5454 组合一起守。
 // `DCC_REGION_CALLEE=0` 关掉「家号必须 callee-saved」那道门，专用于重现「任意号建家 ⇒
-// 服务为零」那个读数（见报告 §6.16.1）。
+// 服务为零」那个读数。
 
 use crate::codegen::shared::asm_operand::Width;
 use crate::codegen::x86_64::blockopt::{raw_frame, written_gp, MemDir, RawFrame, RegWrites};
@@ -79,7 +79,7 @@ impl RegionHome {
     }
 }
 
-/// 覆盖多少个区之后就永久黑名单一个槽（方案 §3 S4 的「≥70 个区」）。
+/// 覆盖多少个区之后就永久黑名单一个槽（「≥70 个区」）。
 pub const REGION_HEAT_CAP: u32 = 70;
 
 /// 区内家状态。逐函数重建（`region_begin_func`），逐区推进（`region_at_label`）。
@@ -117,7 +117,7 @@ pub struct RegionStats {
     pub blacklisted_slots: u64,
     /// 提升被拒的理由分开计：「有但主人查不到」「有但主人取过址」「有但被 volatile /
     /// 地址导出抟住」「那个号是 caller-saved」是四种完全不同的修法的入口。合成一个计数
-    /// 就读不出区别（本轮就是靠这几个读数把「机制未命中」与「护栏过宽」分开的）。
+    /// 就读不出区别（就是靠这几个读数把「机制未命中」与「护栏过宽」分开的）。
     pub refuse_volatile: u64,
     pub refuse_no_owner: u64,
     pub refuse_escaped: u64,
@@ -494,7 +494,7 @@ enum SlotOwner {
 }
 
 impl crate::codegen::x86_64::codegen::Codegen {
-    /// 逐函数开工。`allowed` 由调用方从**同一个**护栏算出（方案 §4.7 的同源要求），
+    /// 逐函数开工。`allowed` 由调用方从**同一个**护栏算出（同源要求），
     /// 本模块不写第二份控制流形状判据。
     pub fn region_begin_func(&mut self, allowed: bool, fname: &str) {
         self.region = RegionState::default();
@@ -554,7 +554,7 @@ impl crate::codegen::x86_64::codegen::Codegen {
         }
         let use_ = frame_use(insn);
         // 本条自己那一次「将由下面某个分支直接处置」的访问：它不算义务（否则会把自己
-        // 的家拆掉再重新建一个，白丢一次服务）。
+        // 家拆掉再重新建一个，白丢一次服务）。
         let self_store = promotable_store(insn);
         let self_read = readable_load(insn);
         if self.region.live > 0 {
@@ -607,7 +607,7 @@ impl crate::codegen::x86_64::codegen::Codegen {
             self.region.no_defer = true;
         }
 
-        // ---- 存出侧：存出照发，家就建在这条的源号上 ----
+        // 存出侧：存出照发，家就建在这条的源号上
         if let Some((slot, src)) = self_store {
             if let Some(why) = self.reject_reason(slot, src) {
                 self.note_reject(why);
@@ -630,7 +630,7 @@ impl crate::codegen::x86_64::codegen::Codegen {
             return RegionVerdict::Keep;
         }
 
-        // ---- 读侧 ----
+        // 读侧
         if let Some((form, slot)) = self_read {
             if let Some(h) = self.region.homes.get(&slot).copied() {
                 if !h.serves(form.needs()) {
@@ -640,7 +640,7 @@ impl crate::codegen::x86_64::codegen::Codegen {
                 }
                 self.region.stats.loads_saved += 1;
                 // 换形后的文本不手写：类型化变体的 `op.render()` 是 `-S` 的第一级真源
-                // （见 `elf/output.rs` 的 P10 闭环），自己拼一份就是第二份真源。
+                // （见 `elf/output.rs` 的反汇编回填），自己拼一份就是第二份真源。
                 let n = match form {
                     ReadForm::MovRm { dst, width, .. } => {
                         if dst == h.reg {
@@ -696,7 +696,7 @@ impl crate::codegen::x86_64::codegen::Codegen {
 
     /// 这一号能不能成为某个槽的家。返回 `Some(理由)` = 拒。
     ///
-    /// 家号必须是 callee-saved 这道门是本轮读数逼出来的：`luaV_execute` 上以任意号建家
+    /// 家号必须是 callee-saved 这道门是读数逼出来的：`luaV_execute` 上以任意号建家
     /// 606 次，其中 521 次下一条求值就把那个号踩了（`Codegen` 把求值结果恒落 `%rax`），
     /// 一次服务都拿不到 ⇒ 建家只剩簿记成本。门关掉后可以重现那个读数（`DCC_REGION_CALLEE=0`）。
     fn reject_reason(&self, slot: i64, reg: u8) -> Option<&'static str> {
@@ -791,7 +791,7 @@ impl crate::codegen::x86_64::codegen::Codegen {
     ///
     /// 为什么必须逐函数打而不是全进程累加：本层的每一张表都是逐函数的，一个「全局平均」
     /// 会被 `luaV_execute` 这种大函数掩盖掉真正拦住它的那一个函数（上面那张服务读数就
-    /// 是逐函数打的：报告 §6.16.1，归因在方案 §12.6）。
+    /// 是逐函数打的：，归因在）。
     pub fn region_dump_stats(&mut self, fname: &str) {
         if std::env::var_os("DCC_REGION_STAT").is_none() {
             return;

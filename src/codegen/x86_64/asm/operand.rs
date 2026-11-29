@@ -3,6 +3,9 @@
 
 /// Assembly register base constants
 pub const ASM_BASE_RIP: u8 = 255;
+/// 无基址（`disp(,%idx,scale)` 的空 base 位；编码成 SIB base=101 + disp32）。
+/// 与 `ASM_BASE_RIP` 的区别是后者表示 `(%rip)` 的 PC 相对寻址。
+pub const ASM_BASE_NONE: u8 = 254;
 pub const ASM_REG_XMM: u8 = 128;
 pub const ASM_REG_YMM: u8 = 129;
 pub const ASM_REG_ZMM: u8 = 130;
@@ -25,9 +28,24 @@ pub enum AsmOperand {
         scale: u8,
     },
     Sym(String),          // Symbol reference
-    SymDisp(String, i32), // Symbol with displacement
-    Imm(i64),             // Immediate value
-    Seg(u8),              // Segment code
+    SymDisp(String, i32), // Symbol with displacement（RIP 相对，PC32 重定位）
+    /// 符号位移 + 寄存器基址/索引：`sym(%rax)`、`sym(,%rdi,8)`、`16+sym(%rax)`。
+    ///
+    /// 这类操作数的地址是「符号的**绝对地址**(R_X86_64_32S) + base + index*scale」，
+    /// 绝无 RIP 相对语义 —— GAS 对 `sym(%reg)` 发的是 32S 重定位而不是 PC32。
+    /// 旧解析把符号位移一律折成 `SymDisp`（只发 PC32 + `(%rip)`），base/index
+    /// 被静默丢掉：内核 `arch/x86/kernel/kvm.c` 的
+    /// `movq __per_cpu_offset(,%rdi,8), %rax` / `cmpb $0, 16+steal_time(%rax)`
+    /// 因此编成 `0x0(%rip)` 两条，-smp 2 启动时在 `mark_readonly` 阶段 #PF panic。
+    SymMem {
+        sym: String,
+        addend: i32,
+        base: u8, // ASM_BASE_NONE = 无基址（绝对 disp32）
+        index: Option<u8>,
+        scale: u8,
+    },
+    Imm(i64), // Immediate value
+    Seg(u8),  // Segment code
     SegMem {
         seg: u8,
         disp: i32,
@@ -391,73 +409,143 @@ pub(crate) fn parse_asm_mem(s: &str) -> AsmOperand {
     let disp_str = s[..paren_pos].trim();
     let rest = &s[paren_pos..];
 
-    let mut disp: i32 = 0;
+    // 没有寻址组（`rest` 为空）：只有两种情况——纯符号（`mov sym, %rax`）或纯数值
+    // 绝对地址。前者保持旧行为（`SymDisp`，链接期按 RIP 相对 PC32 兼底），后者继续
+    // 不作支持（返回 None，由调用方报不支持），都不在本函数扩大语义。
+    if !(rest.starts_with('(') && rest.ends_with(')')) {
+        if !disp_str.is_empty() && fold_asm_disp_number(disp_str).is_none() {
+            return AsmOperand::SymDisp(disp_str.to_string(), 0);
+        }
+        return AsmOperand::None;
+    }
+
+    // 括号内寻址组：`base[,index[,scale]]`。空 base（`(,%rax,8)`）是**无基址**
+    // （绝对 disp32 + index*scale），不是 rbp —— 旧实现 `unwrap_or((5, 64))` 把它
+    // 默认成 `%rbp`，`jmp *tbl(,%rax,8)` 一类形态会静默算错地址。
+    let (base, index, scale) = parse_asm_mem_regs(&rest[1..rest.len() - 1]);
+
     if !disp_str.is_empty() {
         // 纯数值位移（包含 `0*8`、`(4+1)*8` 这类四则式）留在 `Mem{disp, base, …}` 形式里；
         // 判据与 `$N` 那一条同源，见 [`fold_asm_disp_number`]。
         if let Some(v) = fold_asm_disp_number(disp_str) {
-            disp = v;
-        } else {
-            // Symbol name: convert to SymDisp with symbol name (RIP-relative default)
-            return AsmOperand::SymDisp(disp_str.to_string(), 0);
+            return AsmOperand::Mem {
+                disp: v,
+                base,
+                index,
+                scale,
+            };
         }
-    }
-
-    // Extract content inside parentheses
-    let inner = if rest.starts_with('(') && rest.ends_with(')') {
-        &rest[1..rest.len() - 1]
-    } else {
-        return AsmOperand::None;
-    };
-
-    let parts: Vec<&str> = inner.split(',').collect();
-    let base_str = parts.first().map(|s| s.trim()).unwrap_or("");
-
-    if base_str == "%rip" || base_str == "rip" {
-        // Check for index/scale: disp(%rip,%idx,scale)
-        let mut idx: Option<u8> = None;
-        let mut scale: u8 = 1;
-
-        if parts.len() > 1 {
-            let idx_str = parts[1].trim();
-            if !idx_str.is_empty() {
-                idx = parse_asm_reg(idx_str).map(|(r, _)| r);
-            }
+        // 符号位移：拆成 (符号, 常数加数)。
+        let (sym, addend) = split_symbolic_disp(disp_str);
+        if base == ASM_BASE_RIP {
+            // `sym(%rip)` / `16+sym(%rip)`：RIP 相对，保留既有 PC32 路径
+            // （`push_asm_symdisp_rel`）。
+            let name = if addend == 0 { sym } else { format!("{sym}{addend:+}") };
+            return AsmOperand::SymDisp(name, 0);
         }
-
-        if parts.len() > 2 {
-            scale = parts[2].trim().parse::<u8>().unwrap_or(1);
-        }
-
-        return AsmOperand::Mem {
-            disp,
-            base: ASM_BASE_RIP,
-            index: idx,
+        // `sym(%reg)` / `16+sym(%reg)` / `sym(,%idx,scale)`：符号的**绝对地址**
+        // （R_X86_64_32S）+ base + index*scale。这台路径绝不能发 PC32。
+        return AsmOperand::SymMem {
+            sym,
+            addend,
+            base,
+            index,
             scale,
         };
     }
 
-    let (base, _bsz) = parse_asm_reg(base_str).unwrap_or((5, 64)); // Default rbp
+    AsmOperand::Mem {
+        disp: 0,
+        base,
+        index,
+        scale,
+    }
+}
 
+/// 解析寻址组内部（`(` 与 `)` 之间）的 `base[,index[,scale]]` 三元组。
+/// 空 base → [`ASM_BASE_NONE`]（无基址，绝对 disp32）；空 index → 无索引。
+fn parse_asm_mem_regs(inner: &str) -> (u8, Option<u8>, u8) {
+    let parts: Vec<&str> = inner.split(',').collect();
+    let base_str = parts.first().map(|s| s.trim()).unwrap_or("");
+    let base = if base_str == "%rip" || base_str == "rip" {
+        ASM_BASE_RIP
+    } else if base_str.is_empty() {
+        ASM_BASE_NONE
+    } else {
+        parse_asm_reg(base_str).map(|(r, _)| r).unwrap_or(5)
+    };
     let mut idx: Option<u8> = None;
-    let mut scale: u8 = 1;
-
     if parts.len() > 1 {
         let idx_str = parts[1].trim();
         if !idx_str.is_empty() {
             idx = parse_asm_reg(idx_str).map(|(r, _)| r);
         }
     }
-
+    let mut scale: u8 = 1;
     if parts.len() > 2 {
         scale = parts[2].trim().parse::<u8>().unwrap_or(1);
     }
+    (base, idx, scale)
+}
 
-    AsmOperand::Mem {
-        disp,
-        base,
-        index: idx,
-        scale,
+/// 把位移串拆成 `(符号名, 常数加数)`。
+///
+/// 只接受「至多一个标识符项 + 任意个纯数值项」的线性组合：`16+steal_time` →
+/// `("steal_time", 16)`，`foo-8` → `("foo", -8)`，`foo` → `("foo", 0)`。
+/// 两个标识符或系数不是 1（`foo*8`）时退回「整串作符号名」（链接期报未定义符号，
+/// 不静默错值）。调用方保证整串不是纯数值（已经过 [`fold_asm_disp_number`]）。
+fn split_symbolic_disp(s: &str) -> (String, i32) {
+    let is_ident = |t: &str| -> bool {
+        let mut cs = t.chars();
+        match cs.next() {
+            Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '.' || c == '$' => {},
+            _ => return false,
+        }
+        t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '$')
+    };
+    let mut sym: Option<String> = None;
+    let mut addend: i32 = 0;
+    let mut sign = 1i32;
+    let mut start = 0usize;
+    let bytes = s.as_bytes();
+    // 用 `+`/`-` 切项；首项的负号由 sign 吸收。
+    let mut i = 0usize;
+    let mut do_term = |term: &str, sign: i32| -> bool {
+        let t = term.trim();
+        if t.is_empty() {
+            return false;
+        }
+        if let Some(v) = fold_asm_disp_number(t) {
+            addend = addend.saturating_add(sign.saturating_mul(v));
+            return true;
+        }
+        if is_ident(t) && sym.is_none() {
+            sym = Some(t.to_string());
+            return true;
+        }
+        false
+    };
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' | b'-' => {
+                let t = &s[start..i];
+                if !do_term(t, sign) {
+                    return (s.trim().to_string(), 0);
+                }
+                sign = if bytes[i] == b'-' { -1 } else { 1 };
+                start = i + 1;
+            },
+            _ => {},
+        }
+        i += 1;
+    }
+    if !do_term(&s[start..], sign) {
+        return (s.trim().to_string(), 0);
+    }
+    match sym {
+        Some(name) => (name, addend),
+        None => (s.trim().to_string(), 0),
     }
 }
 
@@ -539,5 +627,79 @@ mod tests {
         assert_eq!(fold_asm_disp_number("foo*8"), None);
         assert_eq!(fold_asm_disp_number(""), None);
         assert_eq!(fold_asm_disp_number("99999999999999"), None);
+    }
+
+    /// `sym(%reg)` / `16+sym(%reg)` / `sym(,%idx,scale)` 必须保留 base/index，
+    /// 走 `SymMem`（链接期 32S 绝对重定位）；绝不能退化成只发 PC32 的 `SymDisp`。
+    /// 旧行为把这三条全折成 `SymDisp("…", 0)`，base/index 静默丢失 ——
+    /// 内核 `arch/x86/kernel/kvm.c` 的 PV_VCPU_PREEMPTED_ASM 因此编成 `0x0(%rip)`，
+    /// `-smp 2` 启动时在 `mark_readonly` 阶段 #PF panic。
+    #[test]
+    fn symbolic_mem_with_register_base_keeps_base_and_index() {
+        let rax = parse_asm_reg("%rax").map(|(r, _)| r).unwrap();
+        let rdi = parse_asm_reg("%rdi").map(|(r, _)| r).unwrap();
+        let rsi = parse_asm_reg("%rsi").map(|(r, _)| r).unwrap();
+
+        match parse_asm_operand_str("16+steal_time(%rax)") {
+            AsmOperand::SymMem {
+                sym,
+                addend,
+                base,
+                index,
+                scale,
+            } => {
+                assert_eq!(
+                    (sym.as_str(), addend, base, index, scale),
+                    ("steal_time", 16, rax, None, 1),
+                    "`16+steal_time(%rax)` 必须拆出符号/加数/基址"
+                );
+            },
+            other => panic!("解析成了 {other:?}，不是 SymMem（base 被丢了就是寻址错误）"),
+        }
+
+        match parse_asm_operand_str("__per_cpu_offset(,%rdi,8)") {
+            AsmOperand::SymMem {
+                sym,
+                addend,
+                base,
+                index,
+                scale,
+            } => {
+                assert_eq!(
+                    (sym.as_str(), addend, base, index, scale),
+                    ("__per_cpu_offset", 0, ASM_BASE_NONE, Some(rdi), 8),
+                    "空 base 是**无基址**（SIB base=5 + disp32），不是 rbp"
+                );
+            },
+            other => panic!("解析成了 {other:?}，不是 SymMem"),
+        }
+
+        // 符号在前、常数在后，同样拆对。
+        match parse_asm_operand_str("other-8(,%rsi,4)") {
+            AsmOperand::SymMem {
+                sym,
+                addend,
+                base,
+                index,
+                scale,
+            } => {
+                assert_eq!(
+                    (sym.as_str(), addend, base, index, scale),
+                    ("other", -8, ASM_BASE_NONE, Some(rsi), 4)
+                );
+            },
+            other => panic!("解析成了 {other:?}，不是 SymMem"),
+        }
+
+        // `(%reg)` 无位移仍然是数值 0 位移的 Mem（不能被本次修改波及）。
+        assert!(matches!(
+            parse_asm_operand_str("(%rax)"),
+            AsmOperand::Mem {
+                disp: 0,
+                base,
+                index: None,
+                ..
+            } if base == rax
+        ));
     }
 }

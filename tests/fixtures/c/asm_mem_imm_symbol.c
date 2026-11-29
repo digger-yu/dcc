@@ -1,4 +1,4 @@
-/* §5.28: `op $imm, sym(%rip)` 的重定位加数必须按「disp32 后面还有立即数」算。
+/* `op $imm, sym(%rip)` 的重定位加数必须按「disp32 后面还有立即数」算。
  *
  * 旧实现里 `pending_data_rels` 的 PC32 加数恒为 -4，而 CPU 取 RIP 的位置是
  * **指令尾**：`addl $9, g(%rip)` 后面还跟着 imm8，基准就后移 1 字节 ⇒ 写到了

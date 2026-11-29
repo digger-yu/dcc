@@ -4,7 +4,7 @@
 #
 # 用法:
 #   bash scripts/cleanup_disk.sh          # 交互式（默认清理 1-6）
-#   bash scripts/cleanup_disk.sh --all    # 全量清理（含 Rust target/）
+#   bash scripts/cleanup_disk.sh --all    # 全量清理（含 Rust target）
 #   bash scripts/cleanup_disk.sh --dry    # 仅显示占用，不删除
 #   bash scripts/cleanup_disk.sh --only 1 # 只清指定项（逗号分隔，如 --only 1,2）
 #                                         # 全树构建中途腾磁盘请用这一条：默认模式会连
@@ -21,7 +21,7 @@
 #   （单份实现）把当前编译器二进制的**内容**同时混进 compile 缓存与预处理缓存的指纹，
 #   预处理缓存版本号也在 `preproc.rs::hash_macro_state` 里（当前 V14）。所以改完 dcc
 #   不需要跑本脚本项 1 来保正确性。
-#   取内容而不是 size+mtime 是有原因的：按 §5.0e 把 target/release/dcc 装成全树只读快照时
+#   取内容而不是 size+mtime 是有原因的：按 把 target/release/dcc 装成全树只读快照时
 #   字节相同、mtime 不同，旧写法会把整批预处理缓存作废（实测一个内核 TU 冷读 46 s、
 #   命中 0.8 s）。本脚本项 1 现在的定位是**腾磁盘**（缓存可达 40+ GB），不是保正确性。
 #
@@ -37,7 +37,7 @@ set -euo pipefail
 
 DCC_ROOT="${DCC_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 
-# ── 颜色 ──────────────────────────────────────────────
+# 颜色
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
@@ -45,7 +45,7 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m'
 
-# ── 工具函数 ──────────────────────────────────────────
+# 工具函数
 human_size() {
     local bytes=$1
     if (( bytes >= 1073741824 )); then
@@ -100,7 +100,7 @@ count_files() {
     find "$@" 2>/dev/null | wc -l
 }
 
-# ── 统计各项大小 ──────────────────────────────────────
+# 统计各项大小
 declare -a SIZES=()
 declare -a LABELS=()
 declare -a DETAILS=()
@@ -179,7 +179,7 @@ SIZES+=("$s")
 LABELS+=("${CYAN}target/${NC}  (Rust 构建缓存，清理后需 cargo build 重新编译)")
 DETAILS+=("路径: $TARGET_DIR")
 
-# ── 显示摘要 ──────────────────────────────────────────
+# 显示摘要
 total=0
 echo ""
 echo -e "${BOLD}═══ dcc 磁盘占用分析 ═══${NC}"
@@ -197,7 +197,7 @@ echo ""
 echo -e "  ${BOLD}合计${NC}  $(human_size "$total")"
 echo ""
 
-# ── 模式判断 ──────────────────────────────────────────
+# 模式判断
 MODE="${1:-interactive}"
 # 只删旧缓存条目（按 mtime 截断）。构建进行中腾磁盘时，比 `--only 1` 温和：本次构建
 # 正在命中的条目全都留着，不会把预处理缓存打成冷读。
@@ -234,7 +234,7 @@ if [[ "$MODE" == "--dry" ]]; then
     exit 0
 fi
 
-# ── 清理函数 ──────────────────────────────────────────
+# 清理函数
 clean_dcc_cache() {
     echo -e "${YELLOW}[1/6] 清理 ~/.dcc/ ...${NC}"
     if [[ -d "$DCC_CACHE" ]]; then
@@ -362,7 +362,7 @@ run_items() {
     done
 }
 
-# ── 执行 ──────────────────────────────────────────────
+# 执行
 if [[ "$MODE" == "--all" ]]; then
     echo -e "${RED}${BOLD}═══ 全量清理（含 Rust target/）═══${NC}"
     echo ""
@@ -372,7 +372,7 @@ elif [[ "$MODE" == "select" ]]; then
     echo ""
     run_items "$ITEMS"
 else
-    # 交互式：默认清理 1-6（不含 target/）
+    # 交互式：默认清理 1-6（不含 target）
     echo -e "${GREEN}${BOLD}═══ 安全清理（不含 Rust target/）═══${NC}"
     echo -e "  使用 ${CYAN}--all${NC} 可额外清理 target/（需重新 cargo build）"
     echo ""

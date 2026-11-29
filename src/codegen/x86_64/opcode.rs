@@ -1,20 +1,20 @@
 // src/codegen/x86_64/opcode.rs
 //
-// 类型化 x86_64 指令枚举 (P9 方案 C 步骤 1 打样).
+// 类型化 x86_64 指令枚举 (步骤 1 打样).
 //
-// 第一性原理: 每个变体的 encode() 与 render() 都在此文件定义, 是单份真相:
+// 每个变体的 encode() 与 render() 都在此文件定义, 是单份真相:
 // 同一 (kind, operands) 只在这里描述一次, 不再需要"手写 REX/ModRM 发字节 +
 // disasm.rs 逐字节反向解码"两份表永远同步.
 //
-// 迁移纪律 (G11): 本步 (步骤 1) 只对 AluRm{Add/Sub, B64, Rsp, Imm32} 形态
+// 迁移纪律: 只对 AluRm{Add/Sub, B64, Rsp, Imm32} 形态
 // 输出与原手写逐字节相同的字节; 其余变体先定义不实现 (render 返回占位串,
 // encode 走 None → 发射方必须先用上再切), 禁止一次性铺开.
 
-//! # x86_64 编码约定 (P11 实战踩坑钉死, P12-C)
+//! # x86_64 编码约定 （实战踩坑钉死）
 //!
 //! 本文件的类型化 Opcode 构造子对以下常见编码陷阱有明确约定. 后续维护者
-//! 不能"凭直觉"改寄存器号、REX 条件或 op_field 提取位 — 每条都是 P11 期
-//! 间 gcc-torture 真实回归换来的教训.
+//! 不能"凭直觉"改寄存器号、REX 条件或 op_field 提取位 — 每条都是
+//! gcc-torture 真实回归换来的教训.
 //!
 //! 物理寄存器号 (Intel 约定): rax=0, rcx=1, rdx=2, rbx=3, rsp=4, rbp=5,
 //! rsi=6, rdi=7, r8..r15 = 8..15. XMM0..XMM15 同号编号.
@@ -35,10 +35,8 @@
 //!
 //! **如果调用方真的需要 ah/ch/dh/bh (无 REX 的高字节)**, 不能走任何类型化
 //! 构造子 — 因为类型化构造子看到 src/dst ∈ {4,5,6,7} 就会强发 REX, 把它
-//! 重映射成 spl/bpl/sil/dil (P11 回归 #7: uint128 `and al, ah` 被编成
+//! 重映射成 spl/bpl/sil/dil (回归 #7: uint128 `and al, ah` 被编成
 //! `and al, spl` 的根因). 这种情况必须用 `X86_64Opcode::Raw` 手写字节.
-//!
-//! 对应 P11 回归: #7 int128 and al,ah.
 //!
 //! ## Shift Group op_field 提取位
 //!
@@ -55,7 +53,7 @@
 //! - SAL=SHL, SAR = /7 (bit[5:3] = 0b111)
 //!
 //! **提取公式**: `op_field = (sub_byte >> 3) & 7`, **不是** `sub_byte & 7`.
-//! (P11 回归 #2: shl 被编成 rol 就是因为写成了 `sub & 7` — 取到了 r/m
+//! (回归 #2: shl 被编成 rol 就是因为写成了 `sub & 7` — 取到了 r/m
 //! 字段而不是 reg 字段.)
 //!
 //! ## SimdMov SIB scale 白名单
@@ -63,7 +61,7 @@
 //! SimdMov (movsd/movss/movaps/movapd/movdqa/movdqu) 的内存寻址带 SIB 时,
 //! scale 必须是全集 {1, 2, 4, 8}, 不能只放行 scale=1.
 //!
-//! P11 回归 #4: `movsd (%r11,%rcx,8),%xmm0` (double 数组下标) 因编码器只
+//! 回归 #4: `movsd (%r11,%rcx,8),%xmm0` (double 数组下标) 因编码器只
 //! 认 scale=1 而 encode() 返回 None, 整条指令被 `let _ = emit_insn(...)`
 //! 静默吞掉, 后续 store 把未初始化的 xmm0 写回栈, 表现为 gcc-torture 用
 //! 例随机崩溃.
@@ -84,7 +82,7 @@
 //!   ModRM.r/m 字段 = **源内存**.
 //!
 //! REX.R / REX.B 跟随物理字段位置 (reg → REX.R, r/m → REX.B), 而不是
-//! 语义上的 dst/src. P11 回归 #1: store 方向字段被交换成"reg=mem,
+//! 语义上的 dst/src. 回归 #1: store 方向字段被交换成"reg=mem,
 //! r/m=xmm", 导致 store 字节流在 Intel 眼里是把 xmm 当 r/m 基址 — 语义
 //! 完全错位.
 //!
@@ -100,7 +98,7 @@
 //! (操作 mm0..mm7), 与 XMM 完全不等价 — 而且 dcc 的 XMM 寄存器状态在
 //! 错误解码下会被静默破坏.
 //!
-//! P11 回归 #3: B32 MOVD 缺 66 前缀, 在 SSE2 目标上行为未定义.
+//! 回归 #3: B32 MOVD 缺 66 前缀, 在 SSE2 目标上行为未定义.
 //!
 //! 任何 GprXmm / SimdMov B32 变体都不能省 66 前缀.
 
@@ -115,9 +113,9 @@ pub(crate) enum AluOp {
     Xor,
     Cmp,
     Test,
-    /// P11 Bucket M: ADC r/m64, r64 (0x11 /r) and r64, r/m64 (0x13 /r).
+    /// ADC r/m64, r64 (0x11 /r) and r64, r/m64 (0x13 /r).
     Adc,
-    /// P11 Bucket M: SBB r/m64, r64 (0x19 /r) and r64, r/m64 (0x1B /r).
+    /// SBB r/m64, r64 (0x19 /r) and r64, r/m64 (0x1B /r).
     Sbb,
 }
 
@@ -135,7 +133,7 @@ pub(crate) enum UnaryOp {
     Idiv,
 }
 
-/// P11 Bucket M: UnaryOp::Mul uses /4 modrm_reg_field. Neg/Not are covered above.
+// UnaryOp::Mul uses /4 modrm_reg_field. Neg/Not are covered above.
 // (no change to enum body; we just lift the #[allow(dead_code)] for Mul usage)
 
 /// 移位族 — 步骤 1 不实现.
@@ -159,7 +157,7 @@ pub(crate) enum StackOp {
     Pop,
 }
 
-/// P11 Bucket I: 无操作数/固定前缀指令 (cld/mfence/rep movsb/rep stosb/rep movsq).
+/// 无操作数/固定前缀指令 (cld/mfence/rep movsb/rep stosb/rep movsq).
 /// 所有形态均为固定字节序列, 无 ModRM/SIB/imm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -188,9 +186,9 @@ pub(crate) enum NoArgOp {
     Cpuid,
     /// ret near: C3 (return to caller).
     RetNear,
-    /// P11 Bucket M: ud2 = 0F 0B (explicit undefined for zero-div UB).
+    /// ud2 = 0F 0B (explicit undefined for zero-div UB).
     Ud2,
-    /// P11 Bucket AS: fwait = 9B (x87 synchronization prefix).
+    /// fwait = 9B (x87 synchronization prefix).
     Fwait,
 }
 
@@ -209,26 +207,26 @@ pub(crate) enum SimdArithOp {
     Comi,
     Xorps,
     Xorpd,
-    /// P11 Bucket F: pand/por/pxor (66 0F DB/EB/EF /r).
+    /// pand/por/pxor (66 0F DB/EB/EF /r).
     Pand,
     Por,
     Pxor,
-    /// P11 Bucket C: cvtsd2ss/cvtss2sd (F2/F3 0F 5A /r).
+    /// cvtsd2ss/cvtss2sd (F2/F3 0F 5A /r).
     /// Convert between scalar double and scalar float in xmm.
     CvtSdSs,
-    /// P11 Bucket J: andps/andpd (0F 54 /r / 66 0F 54 /r) — bitwise AND of packed
+    /// andps/andpd (0F 54 /r / 66 0F 54 /r) — bitwise AND of packed
     /// single/double-precision floats. Used by isinf/fabs fast paths.
     Andps,
     Andpd,
-    /// P11 Bucket A2: orps/orpd (0F 56 /r / 66 0F 56 /r) — bitwise OR packed.
+    /// orps/orpd (0F 56 /r / 66 0F 56 /r) — bitwise OR packed.
     Orps,
     Orpd,
-    /// P11 Bucket B: packed integer add/sub across widths (paddb/w/d/q).
+    /// packed integer add/sub across widths (paddb/w/d/q).
     /// paddb=66 0F FC /r, paddw=66 0F FD /r, paddd=66 0F FE /r, paddq=66 0F D4 /r.
     /// psubb=66 0F F8 /r, psubw=66 0F F9 /r, psubd=66 0F FA /r, psubq=66 0F FB /r.
     PAdd,
     PSub,
-    /// P11 Bucket B: packed float arithmetic (addps/subps/mulps/divps / pd variants).
+    /// packed float arithmetic (addps/subps/mulps/divps / pd variants).
     Addps,
     Subps,
     Mulps,
@@ -237,22 +235,22 @@ pub(crate) enum SimdArithOp {
     Subpd,
     Mulpd,
     Divpd,
-    /// P11 Bucket G: unpcklps xmm_dst, xmm_src (0F 14 /r) — low-half interleave.
+    /// unpcklps xmm_dst, xmm_src (0F 14 /r) — low-half interleave.
     Unpcklps,
-    /// P11 Bucket G2: packed shift by imm8 (psllq/psrlq/psrad).
+    /// packed shift by imm8 (psllq/psrlq/psrad).
     ///   psllq: 66 0F F3 /r ib, psrlq: 66 0F D3 /r ib, psrad: 66 0F E2 /r ib.
     PShiftImm8,
-    /// P11 Bucket G2: packed compare equal (pcmpeqb/w/d).
+    /// packed compare equal (pcmpeqb/w/d).
     ///   pcmpeqb: 66 0F 74 /r, pcmpeqw: 66 0F 75 /r, pcmpeqd: 66 0F 76 /r.
     PCmpEq,
-    /// P11 Bucket G2: unsigned byte min/max (pminub/pmaxub).
+    /// unsigned byte min/max (pminub/pmaxub).
     ///   pminub: 0F DA /r, pmaxub: 0F DE /r.
     PMinMaxUb,
-    /// P11 Bucket G2: pmaddwd 66 0F F5 /r.
+    /// pmaddwd 66 0F F5 /r.
     PMaddwd,
-    /// P11 Bucket G2: psadbw 66 0F F6 /r.
+    /// psadbw 66 0F F6 /r.
     PSadbw,
-    /// P11 Bucket G2: signed/unsigned saturating add/sub word.
+    /// signed/unsigned saturating add/sub word.
     ///   paddsw: 66 0F ED /r, psubsw: 66 0F E9 /r
     ///   paddusw: 66 0F DD /r, psubusw: 66 0F D9 /r.
     PSatW,
@@ -273,7 +271,7 @@ pub(crate) enum SimdWidth {
     DQ,
     /// 128-bit 通用 (movups/movaps 无 legacy 前缀)
     O,
-    /// P11 Bucket B: packed-integer element sizes (used by PAdd/PSub).
+    /// packed-integer element sizes (used by PAdd/PSub).
     B, // 8-bit elements (paddb/psubb)
     W, // 16-bit elements (paddw/psubw)
     D, // 32-bit elements (paddd/psubd)
@@ -307,14 +305,14 @@ pub(crate) enum X87Op {
     /// 用于将 x87 st(0) 按当前舍入模式截断存入整数内存 (long double → 无符号 64 位
     /// 精确转换时配合 fldcw 置截断模式使用).
     FistpMem { width: u8 },
-    /// P11 Bucket E: stmxcsr/ldmxcsr m32 — 0F AE /3 (store) or /2 (load).
+    /// stmxcsr/ldmxcsr m32 — 0F AE /3 (store) or /2 (load).
     /// Encoding: 0F AE modrm(mod=00, reg=2|3, r/m=base) + SIB(disp8|disp32).
     MxcsrMem { store: bool },
-    /// P11 Bucket E: fnstcw/fldcw m16 — D9 /7 (store) or /5 (load).
+    /// fnstcw/fldcw m16 — D9 /7 (store) or /5 (load).
     ///   fnstcw [rsp]: D9 3C 24 (SIB mod=00, reg=7, rm=4, disp8=0).
     ///   fldcw  [rsp]: D9 2C 24 (SIB mod=00, reg=5, rm=4, disp8=0).
     FcwMem { store: bool },
-    /// P11 Bucket N8: fnstenv/fldenv m14/28 — D9 /7 (store) or /4 (load).
+    /// fnstenv/fldenv m14/28 — D9 /7 (store) or /4 (load).
     ///  mem 为 base-only [base+disp0], base∈{rdi(7)} 本批使用. 无 SIB.
     ///   fnstenv [rdi]: D9 37
     ///   fldenv  [rdi]: D9 27
@@ -450,7 +448,7 @@ pub(crate) enum X86_64Opcode {
         rip_relative: bool,
     },
 
-    /// IMUL r64, r/m64 (0F AF /r) — P11.
+    /// IMUL r64, r/m64 (0F AF /r).
     ImulRm {
         width: crate::codegen::shared::asm_operand::Width,
         dst: Operand,
@@ -506,7 +504,7 @@ pub(crate) enum X86_64Opcode {
         src: Operand,
     },
 
-    /// P11 Bucket G2: psllq/psrlq/psrad xmm, imm8.
+    /// psllq/psrlq/psrad xmm, imm8.
     ///   psllq: 66 0F F3 /r ib, psrlq: 66 0F D3 /r ib, psrad: 66 0F E2 /r ib.
     /// op in {PShift::L/Q, R/Q, R/D} encoded via width.
     SimdShiftImm8 {
@@ -516,7 +514,7 @@ pub(crate) enum X86_64Opcode {
         imm8: u8,
     },
 
-    /// P11 Bucket H: setcc r/m8 (0F 9x /0, mod=11 reg8).
+    /// setcc r/m8 (0F 9x /0, mod=11 reg8).
     /// dst: Reg(reg_idx, B8) — reg_idx is Intel reg number (0=al..15=r15b).
     Setcc { cc: CondCode, dst: Operand },
 
@@ -530,7 +528,7 @@ pub(crate) enum X86_64Opcode {
         src: Operand,
     },
 
-    /// P11 Bucket 7: shld/shrd (double shift) reg-reg form with CL count.
+    /// shld/shrd (double shift) reg-reg form with CL count.
     /// shld 0F A5 / shrd 0F AD. dst=Reg(dst), src=Reg(src), count=CL implicitly.
     ShldShrd {
         is_shld: bool,
@@ -539,7 +537,7 @@ pub(crate) enum X86_64Opcode {
         src: Operand,
     },
 
-    /// P11 Bucket B: SSE 整数<->浮点转换 reg-reg.
+    /// SSE 整数<->浮点转换 reg-reg.
     ///   cvtsi2sd: F2 REX.W 0F 2A /r (r64 -> xmm) — integer_to_scalar_double.
     ///   cvtsi2ss: F3 REX.W 0F 2A /r (r64 -> xmm) — integer_to_scalar_float.
     ///   cvttsd2si: F2 REX.W 0F 2C /r (xmm -> r64, truncate).
@@ -555,7 +553,7 @@ pub(crate) enum X86_64Opcode {
         src: Operand,
     },
 
-    /// P11 Bucket D: roundsd/roundss reg-reg with imm8.
+    /// roundsd/roundss reg-reg with imm8.
     ///   roundsd xmm0,xmm0,imm8: 66 0F 3A 0B /r ib
     ///   roundss xmm0,xmm0,imm8: 66 0F 3A 0A /r ib
     /// width=SimdWidth::SD → opc2=0x0B; SS → opc2=0x0A. imm8 = rounding mode.
@@ -577,10 +575,10 @@ pub(crate) enum X86_64Opcode {
         mnemonic: Option<String>,
     },
 
-    /// P11 Bucket I: 无操作数/固定前缀指令 (cld/mfence/rep movsb/stosb/movsq).
+    /// 无操作数/固定前缀指令 (cld/mfence/rep movsb/stosb/movsq).
     NoArg { op: NoArgOp },
 
-    /// P11 Bucket K: movd/movq GPR↔XMM reg-reg (0F 6E / 0F 7E, with 66 prefix +
+    /// movd/movq GPR↔XMM reg-reg (0F 6E / 0F 7E, with 66 prefix +
     /// optional REX.W).
     ///   movq r64->xmm:  66 REX.W 0F 6E /r  (modrm.reg=xmm, r/m=gpr)
     ///   movq xmm->r64:  66 REX.W 0F 7E /r  (modrm.reg=xmm, r/m=gpr)
@@ -594,7 +592,7 @@ pub(crate) enum X86_64Opcode {
         src: Operand,
     },
 
-    /// P11 Bucket N6: BSF/BSR reg, reg (0F BC / 0F BD).
+    /// BSF/BSR reg, reg (0F BC / 0F BD).
     ///   BSF r64,r/m64:  REX.W 0F BC /r
     ///   BSR r64,r/m64:  REX.W 0F BD /r
     ///   BSF r32,r/m32:    0F BC /r
@@ -607,7 +605,7 @@ pub(crate) enum X86_64Opcode {
         src: Operand,
     },
 
-    /// P11 Bucket N6: CMOVcc r64,r/m64 (0F 40..4F /r).
+    /// CMOVcc r64,r/m64 (0F 40..4F /r).
     ///  B64 强制 REX.W=0x48. dst ModRM.reg (destination), src ModRM.r/m (source).
     ///  B32 无 REX.W.
     Cmovcc {
@@ -617,7 +615,7 @@ pub(crate) enum X86_64Opcode {
         src: Operand,
     },
 
-    /// P11 Bucket O3: LOCK CMPXCHG r/m8/16/32/64, r8/16/32/64.
+    /// LOCK CMPXCHG r/m8/16/32/64, r8/16/32/64.
     ///  手写约定 (instructions.rs emit_lock_cmpxchg_rdi_rdx/rsi):
     ///    B8:  F0 40 0F B0 ModRM   (REX=0x40 用于 sil/dil 高字节, W=0)
     ///    B16: 66 F0 0F B1 ModRM
@@ -630,7 +628,7 @@ pub(crate) enum X86_64Opcode {
         mem: MemOperand,
     },
 
-    /// P11 Bucket O3: LOCK XCHG r/m8/16/32/64, r8/16/32/64.
+    /// LOCK XCHG r/m8/16/32/64, r8/16/32/64.
     ///  手写约定 (emit_lock_xchg_rdi_rsi):
     ///    B8:  F0 40 86 ModRM
     ///    B16: 66 F0 87 ModRM
@@ -642,7 +640,7 @@ pub(crate) enum X86_64Opcode {
         mem: MemOperand,
     },
 
-    /// P11 Bucket N8: LOCK XADD r/m8/16/32/64, r8/16/32/64.
+    /// LOCK XADD r/m8/16/32/64, r8/16/32/64.
     ///  手写约定 (emit_atomic_xadd in special/builtins.rs):
     ///    B8:  F0 40 0F C0 ModRM     (REX=0x40 用于 sil/dil 高字节)
     ///    B16: 66 F0 0F C1 ModRM
@@ -655,7 +653,7 @@ pub(crate) enum X86_64Opcode {
         mem: MemOperand,
     },
 
-    /// P11 Bucket AH: XCHG r8/16/32/64, r8/16/32/64 (reg↔reg only).
+    /// XCHG r8/16/32/64, r8/16/32/64 (reg↔reg only).
     ///  手写约定 (int_ops.rs / vector.rs):
     ///    B8:  [REX] 86 ModRM      (REX=0x40 on byte ops for sil/dil high-byte)
     ///    B16: 66 [REX] 87 ModRM
@@ -668,11 +666,11 @@ pub(crate) enum X86_64Opcode {
         dst: Operand,
         src: Operand,
         /// 若 true 且 dst=rax, 走 accumulator-shortcut (0x90+src).
-        /// 若 false, 强制走 ModRM form (用于 G10 快照字节一致).
+        /// 若 false, 强制走 ModRM form (用于快照字节一致).
         prefer_shortcut: bool,
     },
 
-    /// P11 Bucket AF: cmpss/cmpsd xmm_dst, xmm_src, imm8 (C2 /r ib).
+    /// cmpss/cmpsd xmm_dst, xmm_src, imm8 (C2 /r ib).
     ///   cmpss: F3 0F C2 /r ib   cmpsd: F2 0F C2 /r ib.
     /// width=SimdWidth::SS → F3, SimdWidth::SD → F2. imm8 = comparison predicate.
     SimdCmpImm8 {
@@ -682,22 +680,22 @@ pub(crate) enum X86_64Opcode {
         src: Operand,
     },
 
-    /// P11 Bucket AF: pmulld xmm_dst, xmm_src (SSE4.1: 66 0F 38 40 /r).
+    /// pmulld xmm_dst, xmm_src (SSE4.1: 66 0F 38 40 /r).
     Pmulld { dst: Operand, src: Operand },
 
-    /// P11 Bucket P11R: direct call rel32 (E8 id). Emits `E8 00 00 00 00`;
+    /// direct call rel32 (E8 id). Emits `E8 00 00 00 00`;
     /// the rel32 field is patched later via PendingJump/pending_func_rels.
     /// No REX, no ModRM — opcode is fixed.
     CallRel32,
 
-    /// P11 Bucket P11R: direct jmp rel32 (E9 id). Emits `E9 00 00 00 00`;
+    /// direct jmp rel32 (E9 id). Emits `E9 00 00 00 00`;
     /// rel32 field patched later via PendingJump/pending_func_rels.
     JmpRel32,
 
-    /// P11 Bucket P11R: jmp r/m64 (FF /4). Used for indirect jumps through
+    /// jmp r/m64 (FF /4). Used for indirect jumps through
     /// memory [base+disp] (reg form already covered by Jmp).
     /// modrm_mod chosen by disp size (00/01/10); SIB emitted when base=rsp/r12
-    /// 或带了 `index`（阶段 6 批 4：跳表分派的一条 `jmp *tbl(,idx,8)`，基址常驻寄存器）。
+    /// 或带了 `index`（跳表分派的一条 `jmp *tbl(,idx,8)`，基址常驻寄存器）。
     /// `index` 的第二元是**真实乘数**（1/2/4/8），与 `MemOperand::index` 同口径。
     JmpRmMem {
         base: u8,
@@ -705,11 +703,11 @@ pub(crate) enum X86_64Opcode {
         index: Option<(u8, u8)>,
     },
 
-    /// P11 Bucket P11R: push m64 [rsp+disp8] (FF /6). Only base=rsp(4) SIB
+    /// push m64 [rsp+disp8] (FF /6). Only base=rsp(4) SIB
     /// form is encoded here (used by complex.rs spill pushes).
     PushMemDisp8 { base: u8, disp: i8 },
 
-    /// P11 Bucket P11R: movss/movsd [rip+disp32], xmm or xmm, [rip+disp32].
+    /// movss/movsd [rip+disp32], xmm or xmm, [rip+disp32].
     /// mod=00 r/m=101 (rip-relative). disp32 is patched via float_refs /
     /// pending_tls_rels / pending_data_rels.
     SimdMovRip {
@@ -754,7 +752,7 @@ impl X86_64Opcode {
                 //   需要 ah/ch/dh/bh 的调用方必须走 Raw.
                 // 形态分支 A: (Add|Sub, B64, Rsp=Reg(4), Imm).
                 // 手写约定: 所有 emit_sub_rsp / emit_add_rsp 走 0x81 / id (imm32 LE),
-                // 即使 imm 很小也带 4 字节立即数 (G10 快照依赖此行为).
+                // 即使 imm 很小也带 4 字节立即数 (快照依赖此行为).
                 //   sub rsp, imm32:  48 81 EC <imm32 LE>
                 //   add rsp, imm32:  48 81 C4 <imm32 LE>
                 if let (Operand::Reg(reg_idx, Width::B64), Operand::Imm(imm)) = (dst, src) {
@@ -775,7 +773,7 @@ impl X86_64Opcode {
                         return Some(out);
                     }
                 }
-                // 形态分支 A3 (P11 Bucket B): 非 RSP reg, imm32 — 走 0x81 / id 形式.
+                // 形态分支 A3 : 非 RSP reg, imm32 — 走 0x81 / id 形式.
                 //   手写形态: 48 81 Cx / Dx / Ex (mod=11, /0 /1 /4 /5 /6 /7) + imm32 LE.
                 //   仅当 imm 超出 i8 范围或调用方明确用 imm32 形式时走这里;
                 //   本步保留调用点显式选择 (raw_bytes 双字节模式: 先发 opcode 三元组,
@@ -820,7 +818,7 @@ impl X86_64Opcode {
                         }
                     }
                 }
-                // 形态分支 A2: 非 RSP 的 reg, imm. 只在 imm 可符号扩展到 i8 时收敛
+                // 形态: 非 RSP 的 reg, imm. 只在 imm 可符号扩展到 i8 时收敛
                 // (即与手写 0x83 / ib 分支逐字节一致); 否则回退手写 (避免和
                 // 既有 emit_sub_rsp 的 0x81 / id 形态产生歧义).
                 //   0x83 / ib:  REX.W|B (B64) + 0x83 + ModRM(mod=11,reg=op,r/m=reg) + imm8
@@ -868,7 +866,7 @@ impl X86_64Opcode {
                         }
                     }
                 }
-                // 形态分支 A4 (P11 Bucket B): reg, [base+disp] (mem -> reg).
+                // 形态: reg, [base+disp] (mem -> reg).
                 //   常见手写: 48 03 4X XX (add r64, [reg+disp8])
                 //             48 2B 4X XX (sub r64, [reg+disp8])
                 //             48 23 4X XX (and r64, [reg+disp8])
@@ -878,10 +876,7 @@ impl X86_64Opcode {
                     if mem.index.is_some() || mem.seg.is_some() {
                         return None;
                     }
-                    let base = match mem.base {
-                        Some(b) => b,
-                        None => return None,
-                    };
+                    let base = mem.base?;
                     let is_b64 = matches!(width, Width::B64);
                     let is_b16 = matches!(width, Width::B16);
                     let is_b8 = matches!(width, Width::B8);
@@ -929,8 +924,7 @@ impl X86_64Opcode {
                         rex |= 0x01;
                     }
                     let need_high_byte = is_b8 && (*dst_idx >= 4 || base >= 4);
-                    let need_rex =
-                        is_b64 || *dst_idx >= 8 || base >= 8 || need_high_byte;
+                    let need_rex = is_b64 || *dst_idx >= 8 || base >= 8 || need_high_byte;
                     // disp 长度: base=rbp(5)/r13(13) mod=00 → rip-relative, 需 disp=0 时走 mod=01.
                     // base=rsp(4) 在本分支不产 SIB (rm=100 在 mod=00 是 SIB 标记) ⇒ 同样要 disp.
                     let disp = mem.disp;
@@ -1024,7 +1018,7 @@ impl X86_64Opcode {
                             0x09
                         }
                     },
-                    // P11 Bucket M: ADC r/m,r = 10/11; SBB r/m,r = 18/19.
+                    // ADC r/m,r = 10/11; SBB r/m,r = 18/19.
                     AluOp::Adc => {
                         if is_byte8 {
                             0x10
@@ -1104,7 +1098,7 @@ impl X86_64Opcode {
                 mem,
                 rip_relative,
             } => {
-                // P11 Bucket P: 扩展 Lea.encode() 支持 SIB index.
+                // 扩展 Lea.encode() 支持 SIB index.
                 // 已有形态: LEA reg64, [base+disp] (无 index, base != rsp/r12).
                 // 新增形态: LEA reg64, [base + index*scale + disp] (scale=1 无 disp).
                 //   - REX: W=1(B64) R=dst>=8 X=index>=8 B=base>=8.
@@ -1116,7 +1110,7 @@ impl X86_64Opcode {
                 if mem.seg.is_some() {
                     return None;
                 }
-                // P11: LEA reg64, [rip+disp32] (mod=00 r/m=101). disp32 reloc is patched
+                // LEA reg64, [rip+disp32] (mod=00 r/m=101). disp32 reloc is patched
                 // by callers (pending_data_rels). REX only carries REX.R for dst>=8;
                 // REX.B is irrelevant (no base register).
                 if *rip_relative {
@@ -1162,7 +1156,7 @@ impl X86_64Opcode {
                     out.extend_from_slice(disp_bytes);
                     Some(out)
                 } else if mem.index.is_none() && (base == 4 || base == 12) {
-                    // 路径 A2: base=rsp(4) 或 r12(12) 且无 index — 必须插 SIB
+                    // base=rsp(4) 或 r12(12) 且无 index — 必须插 SIB
                     // (SIB base=base&7=4, index=4=ESP 编码=无 index). 支持任意 disp.
                     let (modrm_mod, disp_bytes): (u8, &[u8]) = if i8::try_from(disp).is_ok() {
                         (1, &disp.to_le_bytes()[..1])
@@ -1222,13 +1216,13 @@ impl X86_64Opcode {
                     UnaryOp::Dec => (if is_byte { 0xFE } else { 0xFF }, 0b001),
                     UnaryOp::Not => (if is_byte { 0xF6 } else { 0xF7 }, 0b010),
                     UnaryOp::Neg => (if is_byte { 0xF6 } else { 0xF7 }, 0b011),
-                    // P11 Bucket M: MUL r64 = F7 /4 (REX.W=1, modrm mod=11 reg=/4 r/m=reg).
+                    // MUL r64 = F7 /4 (REX.W=1, modrm mod=11 reg=/4 r/m=reg).
                     // Uses RAX:RDX implicitly. No B8 form for MUL, so gate via is_byte.
                     UnaryOp::Mul => (0xF7, 0b100),
-                    // P11 Bucket N5: IMUL r32/r64 (single-operand, RAX implicit) = F7 /5.
+                    // IMUL r32/r64 (single-operand, RAX implicit) = F7 /5.
                     // B8 uses F6 like MUL/NOT/NEG (byte form).
                     UnaryOp::Imul => (if is_byte { 0xF6 } else { 0xF7 }, 0b101),
-                    // P11 Bucket O: DIV r/m = F7 /6; IDIV r/m = F7 /7. B8 uses F6.
+                    // DIV r/m = F7 /6; IDIV r/m = F7 /7. B8 uses F6.
                     UnaryOp::Div => (if is_byte { 0xF6 } else { 0xF7 }, 0b110),
                     UnaryOp::Idiv => (if is_byte { 0xF6 } else { 0xF7 }, 0b111),
                     _ => return None,
@@ -1268,7 +1262,7 @@ impl X86_64Opcode {
             } => {
                 // [约定] 见顶部 "Shift Group op_field 提取位": op_field 位于
                 //   ModRM.reg (bit[5:3]), 提取公式 = (sub >> 3) & 7, 不
-                //   是 sub & 7 (否则 shl 会被错编成 rol, P11 回归 #2).
+                //   是 sub & 7 (否则 shl 会被错编成 rol, 回归 #2).
                 //   同时 B8 形态遵守 "B8 REX 二义" 约定 (4..7 → spl/...).
                 // 步骤 2d: 收敛 emit/expr/dispatch.rs 里的 imm8/CL 移位.
                 //   SHL/SAL: /4; SHR: /5; SAR: /7.
@@ -1280,9 +1274,9 @@ impl X86_64Opcode {
                     ShiftOp::Shl | ShiftOp::Sal => 0b100,
                     ShiftOp::Shr => 0b101,
                     ShiftOp::Sar => 0b111,
-                    // P11 Bucket M: RCL by imm8/CL — modrm_reg_field = /2.
+                    // RCL by imm8/CL — modrm_reg_field = /2.
                     ShiftOp::Rcl => 0b010,
-                    // P11 Bucket N5: ROL= /0, ROR= /1 (D3/D1/C1 ModRM=11.. field).
+                    // ROL= /0, ROR= /1 (D3/D1/C1 ModRM=11.. field).
                     ShiftOp::Rol => 0b000,
                     ShiftOp::Ror => 0b001,
                     ShiftOp::Rcr => 0b011,
@@ -1347,7 +1341,7 @@ impl X86_64Opcode {
             } => {
                 // [约定] 见顶部 "B8 寄存器字段 4..7 的 REX 二义": B8 mov 形
                 //   态 src/dst ∈ {4,5,6,7} 一律当 spl/bpl/sil/dil 并发 REX.
-                // P11 Bucket O8: rip-relative mov reg, [rip+disp32] / mov [rip+disp32], reg.
+                // rip-relative mov reg, [rip+disp32] / mov [rip+disp32], reg.
                 //   load (dst=Reg, src=Mem): 0x8B, ModRM = 00_ddd_101 (reg=dst, r/m=101=rip).
                 //   store (dst=Mem, src=Reg): 0x89, ModRM = 00_ddd_101 (reg=src, r/m=101=rip).
                 //   B16: 0x66 prefix. B64: REX.W=0x48. B8: 0x8A/0x88, spl/bpl/sil/dil 需 REX.
@@ -1456,7 +1450,7 @@ impl X86_64Opcode {
                         }
                         out.push(rex);
                         out.push(0xB8 + (reg_idx & 7));
-                        out.extend_from_slice(&(*imm as i64).to_le_bytes());
+                        out.extend_from_slice(&(*imm).to_le_bytes());
                     } else {
                         // B32
                         if *reg_idx >= 8 {
@@ -1526,11 +1520,15 @@ impl X86_64Opcode {
                 // 判断是否需要真的发 REX 前缀: 没有任何字段被扩展, 且 width!=B64,
                 // 那就保持裸 opcode (避免多一个 0x40 前缀). B64 总是发 REX.W.
                 // B8 特殊: reg 字段 ∈ {4,5,6,7} 是 spl/bpl/sil/dil 高 8 字节, 必须 REX.
-                let need_high_byte = matches!(width, Width::B8) && (reg_idx >= 4 || base >= 4);
+                // base/index 恒为 64 位地址寄存器: >=8 只要求 REX.B/X（上面已算），
+                // 与「字节寄存器 4..7 是 spl/bpl/sil/dil」的二义无关。旧判据把
+                // base>=4 也算进 need_high_byte，`movb %al,-0x48(%r13)` 因此多发
+                // REX.W（`49 88 45`），被 REX 卫生判据 A（空/多余 REX 位）抓出。
+                let need_high_byte = matches!(width, Width::B8) && reg_idx >= 4;
                 let need_rex = need_rex_w
                     || reg_idx >= 8
                     || base >= 8
-                    || index_reg.map_or(false, |ir| ir >= 8)
+                    || index_reg.is_some_and(|ir| ir >= 8)
                     || need_high_byte;
 
                 // ModRM / SIB / disp: 有 index 时必须发 SIB; 无 index 时仅 base=rsp(4)
@@ -1602,7 +1600,7 @@ impl X86_64Opcode {
                 // [约定] 见顶部 "B8 寄存器字段 4..7 的 REX 二义": 从 B8 源
                 //   (movzx/movsx from B8) 读取 spl/bpl/sil/dil (src&7 ∈
                 //   4..7) 必须发 REX; 读 ah/ch/dh/bh 走 Raw.
-                // P11: 收敛 movzx/movsx/movsxd 的 reg-reg 与 reg-mem 形态.
+                // 收敛 movzx/movsx/movsxd 的 reg-reg 与 reg-mem 形态.
                 //   MOVZX r32, r/m8 (B8):  0F B6 /r
                 //   MOVZX r32, r/m16 (B16): 0F B7 /r
                 //   MOVSX r32, r/m8 (B8):  0F BE /r
@@ -1627,7 +1625,7 @@ impl X86_64Opcode {
                     (true, W::B16, W::B64) => (0x0F, 0xBF, true),
                     _ => return None,
                 };
-                // P11 Bucket O8: rip-relative movzx/movsx/movsxd reg, [rip+disp32].
+                // rip-relative movzx/movsx/movsxd reg, [rip+disp32].
                 //   dst=Reg, src=Mem. ModRM r/m=101 (rip). REX.R = dst>=8.
                 //   手写约定: B8/B16 无 REX.W; movsxd 有 REX.W=0x48/0x4C.
                 if *rip_relative {
@@ -1705,10 +1703,7 @@ impl X86_64Opcode {
                         if mem.seg.is_some() && mem.index.is_none() {
                             return None;
                         }
-                        let base = match mem.base {
-                            Some(b) => b,
-                            None => return None,
-                        };
+                        let base = mem.base?;
                         // REX: W (B64), R=dst>=8, B=base>=8, X=index>=8.
                         let mut rex: u8 = 0x40;
                         if rex_w {
@@ -1728,7 +1723,7 @@ impl X86_64Opcode {
                         let need_rex = rex_w
                             || *dst_idx >= 8
                             || base >= 8
-                            || index_reg.map_or(false, |ir| ir >= 8);
+                            || index_reg.is_some_and(|ir| ir >= 8);
                         // ModRM mod / disp 长度: 基址低 3 位是 101 (rbp/r13) 时 mod=00 不是
                         // 「[基址+0]」（带 SIB 也一样），必须落 disp；判据单一入口见
                         // [`modrm_needs_disp`]。旧写法在这里额外开了一个
@@ -1777,7 +1772,7 @@ impl X86_64Opcode {
                 }
             },
             X86_64Opcode::ImulRm { width, dst, src } => {
-                // P11: IMUL r, r/m — 0F AF /r.
+                // IMUL r, r/m — 0F AF /r.
                 //   B32: 0F AF /r (无 REX.W)
                 //   B64: REX.W(0x48) 0F AF /r
                 // dst ModRM.reg; src ModRM.r/m.
@@ -1977,9 +1972,13 @@ impl X86_64Opcode {
                             (X87Op::FstpMem { .. }, 8) => (0xDD, 3, false), // fstp m64fp
                             (X87Op::FstpMem { .. }, 10) => (0xDB, 7, false), // fstp m80fp
                             (X87Op::FildMem { .. }, 4) => (0xDB, 0, false), // fild m32int (DB /0)
-                            (X87Op::FildMem { .. }, 8) => (0xDF, 5, true), // fild m64int (DF /5 + REX.W)
+                            // x87 指令的位宽由 escap/reg 字段决定，**不使用 REX.W**：
+                            // `48 df /5` 里的 0x48 不扩任何字段，objdump 会把它读成
+                            // `rex.W fistpll`，属 REX 卫生判据 A（多余 REX 位）。
+                            // GAS 对同一源码只发 `df /5`。
+                            (X87Op::FildMem { .. }, 8) => (0xDF, 5, false), // fild m64int (DF /5)
                             (X87Op::FistpMem { .. }, 4) => (0xDB, 7, false), // fistp m32int (DB /7)
-                            (X87Op::FistpMem { .. }, 8) => (0xDF, 7, true), // fistp m64int (DF /7 + REX.W)
+                            (X87Op::FistpMem { .. }, 8) => (0xDF, 7, false), // fistp m64int (DF /7)
                             _ => return None,
                         };
                         // REX: base>=8 → REX.B; index>=8 → REX.X; rexw → REX.W.
@@ -2002,7 +2001,7 @@ impl X86_64Opcode {
                             out.push(rex);
                         }
                         out.push(escap);
-                        // P11 Bucket H2: 按 disp 大小选 mod, 支持任意 base (含 r12).
+                        // 按 disp 大小选 mod, 支持任意 base (含 r12).
                         //   disp=0 且基址低 3 位不是 101 → mod=00; 否则强制 disp.
                         //   i8 范围 → mod=01 + disp8. 其余 → mod=10 + disp32.
                         // rm=4 (rsp/r12) 必须插 SIB; rm=5 (rbp/r13) 在 mod=00 下无论
@@ -2068,7 +2067,7 @@ impl X86_64Opcode {
                             out.push(0x0F);
                         }
                         out.push(escap);
-                        // P11 Bucket H2: 按 disp 大小选 mod, 支持任意 base (含 r12).
+                        // 按 disp 大小选 mod, 支持任意 base (含 r12).
                         // rm=100 时下面会补一个 SIB(0x24)，所以只有 101 (rbp/r13) 要强制 disp。
                         let rm = base & 7;
                         let disp = mem.disp;
@@ -2100,11 +2099,11 @@ impl X86_64Opcode {
                 //   - store (0x11/0x29/0x7F) ModRM.reg=源 xmm, r/m=目的 mem;
                 //     load (0x10/0x28/0x6F) 相反. REX.R/REX.B 跟随物理位段.
                 //   - SIB scale 必须全集 {1,2,4,8}; 只放行 scale=1 会导致
-                //     movsd(%r11,%rcx,8) 整条被静默吞掉 (P11 回归 #4).
-                // P11 Bucket 6: reg↔reg xmm↔xmm (mod=11).
+                //     movsd(%r11,%rcx,8) 整条被静默吞掉 (回归 #4).
+                // reg↔reg xmm↔xmm (mod=11).
                 //   dst=Reg(dst_xmm, Xmm), src=Reg(src_xmm, Xmm).
                 //   opcode2 = 0x10 (load) / 0x11 (store direction).
-                //   P11 Bucket G: opcode10=false, opcode2=0x6F (movdqu load) / 0x7F (movdqu store).
+                //   opcode10=false, opcode2=0x6F (movdqu load) / 0x7F (movdqu store).
                 //   prefix: F3=SS, F2=SD, 66=PD/DQ, none=PS/O.
                 if let (Operand::Reg(dst_xmm, _), Operand::Reg(src_xmm, _)) = (dst, src) {
                     let (pfx, opc2): (u8, u8) = match (width, *opcode10) {
@@ -2113,7 +2112,7 @@ impl X86_64Opcode {
                         (SimdWidth::SS, false) => (0xF3, 0x11),
                         (SimdWidth::SD, true) => (0xF2, 0x10),
                         (SimdWidth::SD, false) => (0xF2, 0x11),
-                        // P11 Bucket G: movaps(PS/O)/movapd(PD)/movdqa(DQ) load/store reg-reg.
+                        // movaps(PS/O)/movapd(PD)/movdqa(DQ) load/store reg-reg.
                         //   movaps: 无 pfx, 0F 28 (load) / 0F 29 (store).
                         //   movapd/movdqa: 66 pfx, 0F 28 / 0F 29.
                         //   movdqu load: F3 pfx, 0F 6F; store: F3 pfx, 0F 7F.
@@ -2123,7 +2122,7 @@ impl X86_64Opcode {
                         (SimdWidth::PD, false) => (0x66, 0x29),
                         (SimdWidth::DQ, true) => (0x66, 0x6F),
                         (SimdWidth::DQ, false) => (0x66, 0x7F),
-                        // P11 Bucket B: B/W/D/Q widths are only valid in SimdArith,
+                        // B/W/D/Q widths are only valid in SimdArith,
                         // not SimdMov; reject to keep this match exhaustive.
                         _ => return None,
                     };
@@ -2160,7 +2159,7 @@ impl X86_64Opcode {
                     out.push(modrm);
                     return Some(out);
                 }
-                // P11 Bucket C: 收敛 xmm store/load 到 [base+disp] (base 任意, 含 rsp).
+                // 收敛 xmm store/load 到 [base+disp] (base 任意, 含 rsp).
                 //   load:  dst=Reg(xmm, B128), src=Mem(base, disp)
                 //   store: dst=Mem(base, disp), src=Reg(xmm, B128)
                 // 与 emit_xmm_store_rsp / emit_xmm_load_rsp 逐字节对齐.
@@ -2183,7 +2182,7 @@ impl X86_64Opcode {
                 };
                 let base = mem.base?;
                 // legacy 前缀: SS=F3, SD=F2, O/PS=无, PD/DQ=66.
-                // P11 Bucket G: DQ 在内存形态下 = movdqu (F3 pfx, 0F 6F/7F).
+                // DQ 在内存形态下 = movdqu (F3 pfx, 0F 6F/7F).
                 //   reg-reg 分支仍走 66 pfx (movdqa).
                 let pfx: u8 = match width {
                     SimdWidth::SS => 0xF3,
@@ -2229,7 +2228,7 @@ impl X86_64Opcode {
                 // ModRM mod / disp 长度: 基址低 3 位是 101 (rbp/r13) 时 mod=00 不是
                 // 「[基址+0]」，带 SIB 也一样（单一判据见 [`modrm_needs_disp`]）。
                 // base=rsp(4) 必须 SIB; 当 disp=0 时 SIB(base=rsp,index=none) 配合
-                // mod=00 即编码为 `modrm=0x04|xmm<<3, sib=0x24` (G10 快照约定).
+                // mod=00 即编码为 `modrm=0x04|xmm<<3, sib=0x24` (快照约定).
                 let need_sib = index_reg.is_some() || (base & 7) == 4;
                 let (modrm_mod, disp_bytes): (u8, &[u8]) =
                     if disp == 0 && !modrm_needs_disp(base, need_sib) {
@@ -2274,7 +2273,7 @@ impl X86_64Opcode {
                 dst,
                 src,
             } => {
-                // P11 Bucket C+E: SIMD scalar arith reg-reg (addsd/subss etc) + xorps/xorpd.
+                // SIMD scalar arith reg-reg (addsd/subss etc) + xorps/xorpd.
                 //   addsd: F2 0F 58 /r   subsd: F2 0F 5C /r   mulsd: F2 0F 59 /r   divsd: F2 0F 5E /r
                 //   addss: F3 0F 58 /r   subss: F3 0F 5C /r   mulss: F3 0F 59 /r   divss: F3 0F 5E /r
                 //   xorps: 0F 57 /r (无 legacy 前缀)   xorpd: 66 0F 57 /r
@@ -2292,7 +2291,7 @@ impl X86_64Opcode {
                     (SimdArithOp::Div, SimdWidth::SS) => (0xF3, 0x5E),
                     (SimdArithOp::Xorps, _) => (0x00, 0x57),
                     (SimdArithOp::Xorpd, _) => (0x66, 0x57),
-                    // P11 Bucket A: ucomiss/ucomisd/comiss/comisd reg-reg.
+                    // ucomiss/ucomisd/comiss/comisd reg-reg.
                     //   ucomiss xmm1,xmm0:  0F 2E C8
                     //   ucomisd xmm1,xmm0:  66 0F 2E C8
                     //   comiss xmm1,xmm0:   0F 2F C8
@@ -2301,40 +2300,40 @@ impl X86_64Opcode {
                     (SimdArithOp::Ucomi, SimdWidth::SD) => (0x66, 0x2E),
                     (SimdArithOp::Comi, SimdWidth::SS) => (0x00, 0x2F),
                     (SimdArithOp::Comi, SimdWidth::SD) => (0x66, 0x2F),
-                    // P11 Bucket F: pand/por/pxor reg-reg (all use 66 prefix + 128-bit).
+                    // pand/por/pxor reg-reg (all use 66 prefix + 128-bit).
                     //   pand xmm0,xmm1:  66 0F DB C1
                     //   por  xmm0,xmm1:  66 0F EB C1
                     //   pxor xmm0,xmm1:  66 0F EF C1
                     (SimdArithOp::Pand, _) => (0x66, 0xDB),
                     (SimdArithOp::Por, _) => (0x66, 0xEB),
                     (SimdArithOp::Pxor, _) => (0x66, 0xEF),
-                    // P11 Bucket E: sqrtsd/sqrtss reg-reg.
+                    // sqrtsd/sqrtss reg-reg.
                     //   sqrtsd xmm0,xmm1:  F2 0F 51 C1
                     //   sqrtss xmm0,xmm1:  F3 0F 51 C1
                     (SimdArithOp::Sqrt, SimdWidth::SD) => (0xF2, 0x51),
                     (SimdArithOp::Sqrt, SimdWidth::SS) => (0xF3, 0x51),
-                    // P11 Bucket C: cvtsd2ss/cvtss2sd reg-reg.
+                    // cvtsd2ss/cvtss2sd reg-reg.
                     //   cvtsd2ss xmm0,xmm1:  F2 0F 5A C1
                     //   cvtss2sd xmm0,xmm1:  F3 0F 5A C1
                     (SimdArithOp::CvtSdSs, SimdWidth::SD) => (0xF2, 0x5A),
                     (SimdArithOp::CvtSdSs, SimdWidth::SS) => (0xF3, 0x5A),
-                    // P11 Bucket J: andps/andpd reg-reg.
+                    // andps/andpd reg-reg.
                     //   andps xmm0,xmm1:  0F 54 C1
                     //   andpd xmm0,xmm1:  66 0F 54 C1
                     (SimdArithOp::Andps, _) => (0x00, 0x54),
                     (SimdArithOp::Andpd, _) => (0x66, 0x54),
-                    // P11 Bucket A2: maxsd/maxss/minsd/minss scalar.
+                    // maxsd/maxss/minsd/minss scalar.
                     //   maxsd xmm0,xmm1: F2 0F 5F C1   maxss xmm0,xmm1: F3 0F 5F C1
                     //   minsd xmm0,xmm1: F2 0F 5D C1   minss xmm0,xmm1: F3 0F 5D C1
                     (SimdArithOp::Max, SimdWidth::SD) => (0xF2, 0x5F),
                     (SimdArithOp::Max, SimdWidth::SS) => (0xF3, 0x5F),
                     (SimdArithOp::Min, SimdWidth::SD) => (0xF2, 0x5D),
                     (SimdArithOp::Min, SimdWidth::SS) => (0xF3, 0x5D),
-                    // P11 Bucket A2: orps/orpd bitwise OR.
+                    // orps/orpd bitwise OR.
                     //   orps xmm0,xmm1: 0F 56 C1   orpd xmm0,xmm1: 66 0F 56 C1
                     (SimdArithOp::Orps, _) => (0x00, 0x56),
                     (SimdArithOp::Orpd, _) => (0x66, 0x56),
-                    // P11 Bucket B: packed float arith (addps/subps/mulps/divps / pd).
+                    // packed float arith (addps/subps/mulps/divps / pd).
                     //   addps 0F 58, subps 0F 5C, mulps 0F 59, divps 0F 5E
                     //   addpd 66 0F 58, subpd 66 0F 5C, mulpd 66 0F 59, divpd 66 0F 5E
                     (SimdArithOp::Addps, _) => (0x00, 0x58),
@@ -2345,7 +2344,7 @@ impl X86_64Opcode {
                     (SimdArithOp::Subpd, _) => (0x66, 0x5C),
                     (SimdArithOp::Mulpd, _) => (0x66, 0x59),
                     (SimdArithOp::Divpd, _) => (0x66, 0x5E),
-                    // P11 Bucket B: packed integer add/sub (paddb/w/d/q, psubb/w/d/q).
+                    // packed integer add/sub (paddb/w/d/q, psubb/w/d/q).
                     //   All use 66 prefix; opcode varies by element width.
                     (SimdArithOp::PAdd, SimdWidth::B) => (0x66, 0xFC),
                     (SimdArithOp::PAdd, SimdWidth::W) => (0x66, 0xFD),
@@ -2355,19 +2354,19 @@ impl X86_64Opcode {
                     (SimdArithOp::PSub, SimdWidth::W) => (0x66, 0xF9),
                     (SimdArithOp::PSub, SimdWidth::D) => (0x66, 0xFA),
                     (SimdArithOp::PSub, SimdWidth::Q) => (0x66, 0xFB),
-                    // P11 Bucket G: unpcklps xmm_dst, xmm_src (0F 14 /r, no legacy prefix).
+                    // unpcklps xmm_dst, xmm_src (0F 14 /r, no legacy prefix).
                     (SimdArithOp::Unpcklps, _) => (0x00, 0x14),
-                    // P11 Bucket G2: pcmpeqb/w/d (66 0F 74/75/76 /r).
+                    // pcmpeqb/w/d (66 0F 74/75/76 /r).
                     (SimdArithOp::PCmpEq, SimdWidth::B) => (0x66, 0x74),
                     (SimdArithOp::PCmpEq, SimdWidth::W) => (0x66, 0x75),
                     (SimdArithOp::PCmpEq, SimdWidth::D) => (0x66, 0x76),
-                    // P11 Bucket G2: pminub/pmaxub (0F DA/DE /r, no legacy prefix).
+                    // pminub/pmaxub (0F DA/DE /r, no legacy prefix).
                     (SimdArithOp::PMinMaxUb, SimdWidth::B) => (0x00, 0xDA),
                     (SimdArithOp::PMinMaxUb, SimdWidth::W) => (0x00, 0xDE),
-                    // P11 Bucket G2: pmaddwd/psadbw (66 0F F5/F6 /r).
+                    // pmaddwd/psadbw (66 0F F5/F6 /r).
                     (SimdArithOp::PMaddwd, _) => (0x66, 0xF5),
                     (SimdArithOp::PSadbw, _) => (0x66, 0xF6),
-                    // P11 Bucket G2: paddsw/psubsw/paddusw/psubusw (66 0F ED/E9/DD/D9 /r).
+                    // paddsw/psubsw/paddusw/psubusw (66 0F ED/E9/DD/D9 /r).
                     //   Encode signed/unsigned + add/sub via SimdWidth:
                     //   W=add signed, Q=sub signed, D=add unsigned, B=sub unsigned.
                     (SimdArithOp::PSatW, SimdWidth::W) => (0x66, 0xED), // paddsw
@@ -2402,7 +2401,7 @@ impl X86_64Opcode {
                 dst,
                 imm8,
             } => {
-                // P11 Bucket G2: psllq/psrlq/psrad xmm, imm8.
+                // psllq/psrlq/psrad xmm, imm8.
                 // 立即数形式走**移位组**编码（/ext 在 ModRM.reg 字段），不是
                 // 寄存器形式的 0F F3/D3/E2 —— 后者不带 imm8，会把 imm8 字节
                 // 留给下一条指令当 REX 前缀（实测 `psrlq $64` 被解码成
@@ -2438,7 +2437,7 @@ impl X86_64Opcode {
                 dst,
                 src,
             } => {
-                // P11 Bucket 7: shld/shrd reg-reg with CL count.
+                // shld/shrd reg-reg with CL count.
                 //  shld r64,r64,cl:  REX.W 0F A5 modrm(mod=11,reg=src,r/m=dst)
                 //  shrd r64,r64,cl:  REX.W 0F AD modrm(mod=11,reg=src,r/m=dst)
                 let (dst_idx, src_idx) = match (dst, src) {
@@ -2475,7 +2474,7 @@ impl X86_64Opcode {
                 dst,
                 src,
             } => {
-                // P11 Bucket B: cvtsi2sd/cvtsi2ss (r64->xmm) / cvttsd2si/cvttss2si (xmm->r64).
+                // cvtsi2sd/cvtsi2ss (r64->xmm) / cvttsd2si/cvttss2si (xmm->r64).
                 //   cvtsi2sd r64,xmm:  F2 REX.W 0F 2A /r  modrm: reg=xmm, r/m=r64
                 //   cvtsi2ss r64,xmm:  F3 REX.W 0F 2A /r
                 //   cvttsd2si r64,xmm: F2 REX.W 0F 2C /r  modrm: reg=r64, r/m=xmm
@@ -2513,7 +2512,7 @@ impl X86_64Opcode {
                 let modrm: u8 = 0xC0 | ((reg_idx & 7) << 3) | (rm_idx & 7);
                 let mut out = Vec::with_capacity(6);
                 out.push(pfx);
-                // P11: 只在真有字段扩位时才发 REX 字节 (B32 路径若两 idx 均<8 则裸 REX 是多余的).
+                // 只在真有字段扩位时才发 REX 字节 (B32 路径若两 idx 均<8 则裸 REX 是多余的).
                 let needs_rex = *gpr_64 || reg_idx >= 8 || rm_idx >= 8;
                 if needs_rex {
                     out.push(rex);
@@ -2529,7 +2528,7 @@ impl X86_64Opcode {
                 dst,
                 src,
             } => {
-                // P11 Bucket D: roundsd/roundss reg-reg with imm8.
+                // roundsd/roundss reg-reg with imm8.
                 //   roundsd xmm0,xmm0,imm: 66 0F 3A 0B /r ib
                 //   roundss xmm0,xmm0,imm: 66 0F 3A 0A /r ib
                 let (Operand::Reg(dst_idx, _), Operand::Reg(src_idx, _)) = (dst, src) else {
@@ -2567,7 +2566,7 @@ impl X86_64Opcode {
                 dst,
                 src,
             } => {
-                // P11 Bucket AF: cmpss/cmpsd xmm_dst, xmm_src, imm8.
+                // cmpss/cmpsd xmm_dst, xmm_src, imm8.
                 //   cmpss: F3 0F C2 /r ib   cmpsd: F2 0F C2 /r ib.
                 let (Operand::Reg(dst_idx, _), Operand::Reg(src_idx, _)) = (dst, src) else {
                     return None;
@@ -2597,7 +2596,7 @@ impl X86_64Opcode {
                 Some(out)
             },
             X86_64Opcode::Pmulld { dst, src } => {
-                // P11 Bucket AF: pmulld xmm_dst, xmm_src (66 0F 38 40 /r).
+                // pmulld xmm_dst, xmm_src (66 0F 38 40 /r).
                 let (Operand::Reg(dst_idx, _), Operand::Reg(src_idx, _)) = (dst, src) else {
                     return None;
                 };
@@ -2620,12 +2619,12 @@ impl X86_64Opcode {
                 out.push(0xC0 | ((*dst_idx & 7) << 3) | (*src_idx & 7));
                 Some(out)
             },
-            // P11 Bucket P11R: direct call rel32 (E8 00 00 00 00).
+            // direct call rel32 (E8 00 00 00 00).
             // 5 bytes total; rel32 field is patched later by pending_func_rels.
             X86_64Opcode::CallRel32 => Some(vec![0xE8, 0, 0, 0, 0]),
-            // P11 Bucket P11R: direct jmp rel32 (E9 00 00 00 00).
+            // direct jmp rel32 (E9 00 00 00 00).
             X86_64Opcode::JmpRel32 => Some(vec![0xE9, 0, 0, 0, 0]),
-            // P11 Bucket P11R: jmp r/m64 (FF /4).
+            // jmp r/m64 (FF /4).
             // Used for indirect jump through memory [base+disp].
             // modrm_mod chosen by disp size; SIB emitted when base=rsp(4)/r12(12).
             X86_64Opcode::JmpRmMem { base, disp, index } => {
@@ -2692,7 +2691,7 @@ impl X86_64Opcode {
                 out.extend_from_slice(&disp_bytes);
                 Some(out)
             },
-            // P11 Bucket P11R: push m64 [rsp+disp8] (FF /6).
+            // push m64 [rsp+disp8] (FF /6).
             // Only base=rsp(4) SIB form is encoded (used by complex.rs spills).
             X86_64Opcode::PushMemDisp8 { base, disp } => {
                 let rm_field = *base & 7;
@@ -2711,7 +2710,7 @@ impl X86_64Opcode {
                 out.push(*disp as u8);
                 Some(out)
             },
-            // P11 Bucket P11R: movss/movsd [rip+disp32] load/store.
+            // movss/movsd [rip+disp32] load/store.
             // pfx: SS=F3, SD=F2. store=true: 0F 11, false: 0F 10.
             // mod=00 r/m=101, reg=xmm (REX.R if xmm>=8).
             X86_64Opcode::SimdMovRip { store, width, xmm } => {
@@ -2734,7 +2733,7 @@ impl X86_64Opcode {
                 Some(out)
             },
             X86_64Opcode::Setcc { cc, dst } => {
-                // P11 Bucket H: setcc r8 (0F 9x /0, mod=11).
+                // setcc r8 (0F 9x /0, mod=11).
                 //   sete al = 0F 94 C0; setne bl = 0F 95 C3; setb cl = 0F 92 C1.
                 let Operand::Reg(reg_idx, _) = dst else {
                     return None;
@@ -2769,7 +2768,7 @@ impl X86_64Opcode {
                 out.push(0xC0 | (reg_idx & 7));
                 Some(out)
             },
-            // P11 Bucket I: 无操作数/固定前缀指令.
+            // 无操作数/固定前缀指令.
             X86_64Opcode::NoArg { op } => {
                 let bytes: &[u8] = match op {
                     NoArgOp::Cld => &[0xFC],
@@ -2789,7 +2788,7 @@ impl X86_64Opcode {
                 };
                 Some(bytes.to_vec())
             },
-            // P11 Bucket K: movd/movq GPR↔XMM reg-reg.
+            // movd/movq GPR↔XMM reg-reg.
             X86_64Opcode::GprXmm {
                 to_xmm,
                 width,
@@ -2836,7 +2835,7 @@ impl X86_64Opcode {
                 out.push(0xC0 | ((xmm_idx & 7) << 3) | (gpr_idx & 7));
                 Some(out)
             },
-            // P11 Bucket N6: BSF/BSR reg, reg.
+            // BSF/BSR reg, reg.
             X86_64Opcode::BitScan {
                 is_bsr,
                 width,
@@ -2872,7 +2871,7 @@ impl X86_64Opcode {
                 out.push(0xC0 | ((*dst_idx & 7) << 3) | (*src_idx & 7));
                 Some(out)
             },
-            // P11 Bucket N6: CMOVcc reg, reg (B64/B32).
+            // CMOVcc reg, reg (B64/B32).
             X86_64Opcode::Cmovcc {
                 cc,
                 width,
@@ -2925,7 +2924,7 @@ impl X86_64Opcode {
                 out.push(0xC0 | ((*dst_idx & 7) << 3) | (*src_idx & 7));
                 Some(out)
             },
-            // P11 Bucket O3: LOCK CMPXCHG r/m, reg.
+            // LOCK CMPXCHG r/m, reg.
             //  手写约定: 立即数/内存形态为 [base+disp0] base-only.
             //  字节序: [66?] [REX?] F0 0F (B0|B1) ModRM.
             //    B8:  REX=0x40 强制发 (sil/dil 高字节); opc2=B0; 无 66.
@@ -2979,7 +2978,7 @@ impl X86_64Opcode {
                 out.push(modrm);
                 Some(out)
             },
-            // P11 Bucket O3: LOCK XCHG r/m, reg.
+            // LOCK XCHG r/m, reg.
             //  B8:  REX=0x40 强制发, opcode=0x86.
             //  B16: 66 + opcode=0x87.
             //  B32: opcode=0x87.
@@ -3025,7 +3024,7 @@ impl X86_64Opcode {
                 out.push(modrm);
                 Some(out)
             },
-            // P11 Bucket N8: LOCK XADD r/m, reg. 与 LockXchgRm 平行, 但 escap=0F,
+            // LOCK XADD r/m, reg. 与 LockXchgRm 平行, 但 escap=0F,
             // opc2: B8=C0 / B16/B32/B64=C1. LOCK 前缀放在 REX 之前.
             X86_64Opcode::LockXaddRm {
                 width,
@@ -3069,7 +3068,7 @@ impl X86_64Opcode {
                 out.push(modrm);
                 Some(out)
             },
-            // P11 Bucket AH: XCHG reg, reg.
+            // XCHG reg, reg.
             //  字节序: [66] [REX] (0x86|B8 | 0x87|else) [ModRM=11 reg rm].
             //  若 dst=rax(0) 则走 accumulator-shortcut 0x90+src (无 ModRM).
             X86_64Opcode::XchgRm {
@@ -3135,7 +3134,7 @@ impl X86_64Opcode {
     ///
     /// 真源语义: 类型化构造子发射时若没挂 gas_text, 渲染期会用本函数兜底.
     /// 输出必须是**合法 AT&T 语法**, 且与 render_one.rs 的反推文本对齐 —— 这样
-    /// -S 输出才能被宿主 `as` 接受 (门禁 G4).
+    /// -S 输出才能被宿主 `as` 接受 (门禁).
     ///
     /// 未知/占位形态返回 `/* unimplemented opcode variant */`, 不冒充合法指令.
     pub(crate) fn render(&self) -> String {
@@ -3272,7 +3271,7 @@ impl X86_64Opcode {
         };
 
         match self {
-            // ---- ALU reg/mem/imm ----
+            // ALU reg/mem/imm
             X86_64Opcode::AluRm {
                 op,
                 width,
@@ -3300,7 +3299,7 @@ impl X86_64Opcode {
                 }
             },
 
-            // ---- MOV family ----
+            // MOV family
             X86_64Opcode::MovRm {
                 width,
                 dst,
@@ -3328,7 +3327,7 @@ impl X86_64Opcode {
                 format!("{m}\t{s}, {d}")
             },
 
-            // ---- MOVSX/MOVZX ----
+            // MOVSX/MOVZX
             X86_64Opcode::MovExt {
                 sign,
                 from,
@@ -3363,7 +3362,7 @@ impl X86_64Opcode {
                 format!("{m}\t{s}, {d}")
             },
 
-            // ---- IMUL r64, r/m64 ----
+            // IMUL r64, r/m64
             X86_64Opcode::ImulRm { width, dst, src } => {
                 let m = match width {
                     Width::B16 => "imulw",
@@ -3373,7 +3372,7 @@ impl X86_64Opcode {
                 format!("{m}\t{}, {}", fmt_operand(src), fmt_operand(dst))
             },
 
-            // ---- Unary (INC/DEC/NOT/NEG/MUL/IMUL/DIV/IDIV) ----
+            // Unary (INC/DEC/NOT/NEG/MUL/IMUL/DIV/IDIV)
             X86_64Opcode::UnaryRm { op, width, dst } => {
                 let s = width_suffix(*width);
                 let m = match op {
@@ -3419,7 +3418,7 @@ impl X86_64Opcode {
                 format!("{m}\t{}", fmt_operand(dst))
             },
 
-            // ---- Shift (SHL/SHR/SAR/ROL/ROR) ----
+            // Shift (SHL/SHR/SAR/ROL/ROR)
             X86_64Opcode::Shift {
                 op,
                 width,
@@ -3444,7 +3443,7 @@ impl X86_64Opcode {
                 }
             },
 
-            // ---- LEA ----
+            // LEA
             X86_64Opcode::Lea {
                 dst,
                 mem,
@@ -3464,7 +3463,7 @@ impl X86_64Opcode {
                 format!("leaq\t{s}, {d}")
             },
 
-            // ---- CALL ----
+            // CALL
             X86_64Opcode::Call {
                 target,
                 pending_rel,
@@ -3480,7 +3479,7 @@ impl X86_64Opcode {
             },
             X86_64Opcode::CallRel32 => String::from("call\t<target>"),
 
-            // ---- JMP ----
+            // JMP
             X86_64Opcode::Jmp {
                 target,
                 pending_rel,
@@ -3509,7 +3508,7 @@ impl X86_64Opcode {
                 format!("push\t{}", gas_mem_disp(*base, *disp as i64))
             },
 
-            // ---- JCC ----
+            // JCC
             X86_64Opcode::Jcc { cc, .. } => {
                 let m = match cc {
                     CondCode::Eq => "je",
@@ -3532,13 +3531,13 @@ impl X86_64Opcode {
                 format!("{m}\t<target>")
             },
 
-            // ---- RET ----
+            // RET
             X86_64Opcode::Ret { add_imm } => match add_imm {
                 None => String::from("ret"),
                 Some(imm) => format!("ret\t${imm}"),
             },
 
-            // ---- PUSH/POP ----
+            // PUSH/POP
             X86_64Opcode::Stack { op, width, dst } => {
                 let s = width_suffix(*width);
                 let m = match op {
@@ -3548,7 +3547,7 @@ impl X86_64Opcode {
                 format!("{m}\t{}", fmt_operand(dst))
             },
 
-            // ---- SSE/AVX arithmetic ----
+            // SSE/AVX arithmetic
             X86_64Opcode::SimdArith {
                 op,
                 width,
@@ -3628,20 +3627,20 @@ impl X86_64Opcode {
                     | SimdArithOp::Unpcklps
                     | SimdArithOp::PMinMaxUb
                     | SimdArithOp::PMaddwd
-                    | SimdArithOp::PSadbw => format!("{base}"),
+                    | SimdArithOp::PSadbw => base.to_string(),
                     _ => format!("{base}{w}"),
                 };
                 format!("{m}\t{}, {}", fmt_operand(src), fmt_operand(dst))
             },
 
-            // ---- PSLLQ/PSRLQ/PSRAD (xmm, imm8) ----
+            // PSLLQ/PSRLQ/PSRAD (xmm, imm8)
             X86_64Opcode::SimdShiftImm8 {
                 op,
                 width,
                 dst,
                 imm8,
             } => {
-                // 精确按 (op, width) 出助记符 (psllq / pslld 在 P11 Bucket G2 注释里).
+                // 精确按 (op, width) 出助记符 (psllq / pslld 在本文件注释里).
                 let m = match (op, width) {
                     (SimdArithOp::PShiftImm8, SimdWidth::Q) => "psllq",
                     (SimdArithOp::PShiftImm8, SimdWidth::D) => "psrlq",
@@ -3651,7 +3650,7 @@ impl X86_64Opcode {
                 format!("{m}\t${imm8}, {}", fmt_operand(dst))
             },
 
-            // ---- SETcc r8 ----
+            // SETcc r8
             X86_64Opcode::Setcc { cc, dst } => {
                 let m = match cc {
                     CondCode::Eq => "sete",
@@ -3674,7 +3673,7 @@ impl X86_64Opcode {
                 format!("{m}\t{}", fmt_operand(dst))
             },
 
-            // ---- SSE MOV (movss/movsd/movups/movupd/movaps/movapd) ----
+            // SSE MOV (movss/movsd/movups/movupd/movaps/movapd)
             X86_64Opcode::SimdMov {
                 width,
                 opcode10,
@@ -3709,7 +3708,7 @@ impl X86_64Opcode {
                 }
             },
 
-            // ---- SHLD/SHRD ----
+            // SHLD/SHRD
             X86_64Opcode::ShldShrd {
                 is_shld,
                 width,
@@ -3725,7 +3724,7 @@ impl X86_64Opcode {
                 format!("{m}\t{}, {}, %cl", fmt_operand(src), fmt_operand(dst))
             },
 
-            // ---- CVT GPR<->XMM ----
+            // CVT GPR<->XMM
             X86_64Opcode::Cvt2Sd {
                 to_xmm,
                 width,
@@ -3768,7 +3767,7 @@ impl X86_64Opcode {
                 }
             },
 
-            // ---- ROUNDSS/ROUNDSD ----
+            // ROUNDSS/ROUNDSD
             X86_64Opcode::SimdRound {
                 width,
                 imm8,
@@ -3783,7 +3782,7 @@ impl X86_64Opcode {
                 format!("{m}\t${imm8}, {}, {}", fmt_operand(src), fmt_operand(dst))
             },
 
-            // ---- X87 ----
+            // X87
             X86_64Opcode::X87 { op, mem } => {
                 match op {
                     X87Op::Fixed { escap, modrm } => {
@@ -3859,12 +3858,12 @@ impl X86_64Opcode {
                 }
             },
 
-            // ---- Raw (内嵌字节 + mnemonic) ----
+            // Raw (内嵌字节 + mnemonic)
             X86_64Opcode::Raw { mnemonic, .. } => {
                 mnemonic.clone().unwrap_or_else(|| "/* raw */".into())
             },
 
-            // ---- NoArg (固定无操作数) ----
+            // NoArg (固定无操作数)
             X86_64Opcode::NoArg { op } => {
                 let s: &str = match op {
                     NoArgOp::Cld => "cld",
@@ -3885,7 +3884,7 @@ impl X86_64Opcode {
                 String::from(s)
             },
 
-            // ---- MOVD/MOVQ GPR<->XMM ----
+            // MOVD/MOVQ GPR<->XMM
             X86_64Opcode::GprXmm {
                 to_xmm,
                 width,
@@ -3901,7 +3900,7 @@ impl X86_64Opcode {
                 format!("{m}\t{}, {}", fmt_operand(src), fmt_operand(dst))
             },
 
-            // ---- BSF/BSR ----
+            // BSF/BSR
             X86_64Opcode::BitScan {
                 is_bsr,
                 width,
@@ -3913,7 +3912,7 @@ impl X86_64Opcode {
                 format!("{m}\t{}, {}", fmt_operand(src), fmt_operand(dst))
             },
 
-            // ---- CMOVcc ----
+            // CMOVcc
             X86_64Opcode::Cmovcc {
                 cc,
                 width,
@@ -3942,7 +3941,7 @@ impl X86_64Opcode {
                 format!("cmov{c}{s}\t{}, {}", fmt_operand(src), fmt_operand(dst))
             },
 
-            // ---- LOCK CMPXCHG / XCHG / XADD ----
+            // LOCK CMPXCHG / XCHG / XADD
             X86_64Opcode::LockCmpxchgRm {
                 width,
                 reg_idx,
@@ -3980,7 +3979,7 @@ impl X86_64Opcode {
                 format!("xchg{s}\t{}, {}", fmt_operand(src), fmt_operand(dst))
             },
 
-            // ---- CMPSs/CMPSd (xmm, xmm, imm8) ----
+            // CMPSs/CMPSd (xmm, xmm, imm8)
             X86_64Opcode::SimdCmpImm8 {
                 width,
                 imm8,
@@ -3995,7 +3994,7 @@ impl X86_64Opcode {
                 format!("{m}\t${imm8}, {}, {}", fmt_operand(src), fmt_operand(dst))
             },
 
-            // ---- PMULLD ----
+            // PMULLD
             X86_64Opcode::Pmulld { dst, src } => {
                 format!("pmulld\t{}, {}", fmt_operand(src), fmt_operand(dst))
             },
@@ -4128,7 +4127,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x81, 0xFA, 0xFF, 0xFF, 0xFF, 0x7F]));
     }
 
-    // ---- reg-reg form (P11 Batch 2 opening) ----
+    // reg-reg form (Batch 2 opening)
 
     #[test]
     fn alu_rm_reg_reg_and_b8_sil_dl() {
@@ -4270,7 +4269,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x48, 0x31, 0xD2]));
     }
 
-    // ---- reg, imm form (P11 Batch 2r) ----
+    // reg, imm form (Batch 2r)
 
     #[test]
     fn alu_rm_sub_rsp_imm8_b64() {
@@ -4356,7 +4355,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x49, 0x83, 0xC1, 0x10]));
     }
 
-    // ---- AluRm imm32 (0x81 / id) for arbitrary B64 reg (P11 Bucket B) ----
+    // AluRm imm32 (0x81 / id) for arbitrary B64 reg
 
     #[test]
     fn alu_rm_add_rcx_imm32_b64() {
@@ -4406,7 +4405,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x48, 0x81, 0xEF, 0x00, 0x10, 0, 0]));
     }
 
-    // ---- MovRm reg-reg (P11 Batch 2r) ----
+    // MovRm reg-reg (Batch 2r)
 
     #[test]
     fn mov_rm_mov_rsi_rax_b64() {
@@ -4444,7 +4443,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x89, 0xC0]));
     }
 
-    // ---- MovRm imm->reg (P11 Batch 2r) ----
+    // MovRm imm->reg (Batch 2r)
 
     #[test]
     fn mov_rm_mov_eax_imm32_zero() {
@@ -4489,7 +4488,7 @@ mod tests {
         );
     }
 
-    // ---- MovRm mem->reg [rax+0] load forms (P11 Batch 2x) ----
+    // MovRm mem->reg [rax+0] load forms (Batch 2x)
 
     #[test]
     fn mov_rm_mov_rax_load_rax_b64() {
@@ -4559,7 +4558,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x8B, 0x04, 0x24]));
     }
 
-    // ---- P11 Bucket A: MovRm reg<->mem with disp8/disp32 ----
+    // MovRm reg<->mem with disp8/disp32
 
     #[test]
     fn mov_rm_load_r64_base_disp8() {
@@ -4680,7 +4679,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x4C, 0x89, 0x4C, 0x24, 0x10]));
     }
 
-    // ---- P11 Bucket J: SIB [base+index*1] forms ----
+    // SIB [base+index*1] forms
 
     #[test]
     fn mov_rm_load_r64_base_index_no_rex() {
@@ -4755,7 +4754,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0xF3, 0x41, 0x0F, 0x10, 0x04, 0x03]));
     }
 
-    // ---- MovExt reg-reg (P11) ----
+    // MovExt reg-reg
 
     #[test]
     fn mov_ext_movzx_r32_r8_no_rex() {
@@ -4912,7 +4911,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x48, 0x0F, 0xBF, 0xC0]));
     }
 
-    // ---- MovExt reg-mem (P11) ----
+    // MovExt reg-mem
 
     #[test]
     fn mov_ext_movzx_load_byte_b32_disp8() {
@@ -5012,7 +5011,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x4D, 0x0F, 0xB6, 0x03]));
     }
 
-    // ---- MovExt reg, [base+index*1] SIB form (P11 Bucket X) ----
+    // MovExt reg, [base+index*1] SIB form
 
     #[test]
     fn mov_ext_movsx_load_byte_b32_sib_rcx_rax() {
@@ -5131,7 +5130,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x49, 0x63, 0x04, 0x03]));
     }
 
-    // ---- TEST reg,reg (P11) ----
+    // TEST reg,reg
 
     #[test]
     fn test_rm_eax_eax_b32() {
@@ -5193,7 +5192,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x4D, 0x85, 0xC9]));
     }
 
-    // ---- IMUL reg,reg (P11) ----
+    // IMUL reg,reg
 
     #[test]
     fn imul_rm_eax_ecx_b32() {
@@ -5282,7 +5281,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x0F, 0xAF, 0x44, 0x24, 0x08]));
     }
 
-    // ---- SimdArith reg-reg (P11 Bucket C+E) ----
+    // SimdArith reg-reg
 
     fn xmm(r: u8) -> Operand {
         Operand::Reg(r, Width::B128)
@@ -5396,7 +5395,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x45, 0x0F, 0x57, 0xFF]));
     }
 
-    // ---- SimdArith max/min/orps/orpd (P11 Bucket A2) ----
+    // SimdArith max/min/orps/orpd
 
     #[test]
     fn simd_minsd_xmm0_xmm2() {
@@ -5470,7 +5469,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x66, 0x0F, 0x56, 0xC1]));
     }
 
-    // ---- SimdArith packed integer (P11 Bucket B) ----
+    // SimdArith packed integer
 
     #[test]
     fn simd_paddq_xmm0_xmm1() {
@@ -5508,7 +5507,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x0F, 0x14, 0xC1]));
     }
 
-    // ---- SimdArith packed float (P11 Bucket B) ----
+    // SimdArith packed float
 
     #[test]
     fn simd_addps_xmm0_xmm1() {
@@ -5534,7 +5533,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x66, 0x0F, 0x59, 0xC1]));
     }
 
-    // ---- SimdArith ucomi/comi (P11 Bucket A) ----
+    // SimdArith ucomi/comi
 
     #[test]
     fn simd_ucomiss_xmm1_xmm0() {
@@ -5584,7 +5583,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x66, 0x0F, 0x2F, 0xC1]));
     }
 
-    // ---- Cvt2Sd (P11 Bucket B) ----
+    // Cvt2Sd
 
     #[test]
     fn cvttsd2si_rax_xmm0() {
@@ -5679,7 +5678,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0xF3, 0x41, 0x0F, 0x2C, 0xC0]));
     }
 
-    // ---- SimdArith pand/por/pxor (P11 Bucket F) ----
+    // SimdArith pand/por/pxor
 
     #[test]
     fn pand_xmm0_xmm1() {
@@ -5717,7 +5716,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x66, 0x0F, 0xEF, 0xC1]));
     }
 
-    // ---- SimdArith sqrtsd/sqrtss (P11 Bucket E) ----
+    // SimdArith sqrtsd/sqrtss
 
     #[test]
     fn sqrtsd_xmm0_xmm1() {
@@ -5743,7 +5742,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0xF3, 0x0F, 0x51, 0xC1]));
     }
 
-    // ---- SimdArith cvtsd2ss/cvtss2sd (P11 Bucket C) ----
+    // SimdArith cvtsd2ss/cvtss2sd
 
     #[test]
     fn cvtsd2ss_xmm0_xmm1() {
@@ -5769,7 +5768,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0xF3, 0x0F, 0x5A, 0xC1]));
     }
 
-    // ---- SimdRound roundsd/roundss (P11 Bucket D) ----
+    // SimdRound roundsd/roundss
 
     #[test]
     fn roundsd_xmm0_xmm0_imm01() {
@@ -5795,7 +5794,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x66, 0x0F, 0x3A, 0x0A, 0xC0, 0x02]));
     }
 
-    // ---- P11 Bucket G: movaps/movapd reg-reg ----
+    // movaps/movapd reg-reg
 
     #[test]
     fn movaps_xmm1_xmm0() {
@@ -5821,7 +5820,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x66, 0x0F, 0x28, 0xC8]));
     }
 
-    // ---- Setcc r8 (P11 Bucket H) ----
+    // Setcc r8
 
     #[test]
     fn setcc_eq_al() {
@@ -5893,7 +5892,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x0F, 0x90, 0xC2]));
     }
 
-    // ---- P11 Bucket I: NoArg (cld/mfence/rep movsb/stosb/movsq) ----
+    // NoArg (cld/mfence/rep movsb/stosb/movsq)
     #[test]
     fn noarg_cld() {
         let o = X86_64Opcode::NoArg { op: NoArgOp::Cld };
@@ -5940,7 +5939,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0xF3, 0x48, 0xA5]));
     }
 
-    // ---- P11 Bucket J: andps/andpd reg-reg ----
+    // andps/andpd reg-reg
     #[test]
     fn simd_andps_xmm0_xmm1() {
         // andps xmm0, xmm1: 0F 54 C1
@@ -5965,7 +5964,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x66, 0x0F, 0x54, 0xC1]));
     }
 
-    // ---- P11 Bucket G2: pcmpeqb/w/d, pminub/pmaxub, pmaddwd/psadbw, sat w ----
+    // pcmpeqb/w/d, pminub/pmaxub, pmaddwd/psadbw, sat w
     #[test]
     fn simd_pcmpeqb_xmm0_xmm1() {
         let o = X86_64Opcode::SimdArith {
@@ -6123,7 +6122,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x66, 0x0F, 0x72, 0xE0, 0x03]));
     }
 
-    // ---- P11 Bucket K: movd/movq GPR↔XMM reg-reg ----
+    // movd/movq GPR↔XMM reg-reg
     #[test]
     fn gprxmm_movq_rax_to_xmm1() {
         // movq xmm1, rax: 66 48 0F 6E C8  (xmm=1, gpr=0; modrm=0xC8)
@@ -6160,7 +6159,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x66, 0x0F, 0x6E, 0xC0]));
     }
 
-    // ---- P11 Bucket B: AluRm reg, [base+disp] ----
+    // AluRm reg, [base+disp]
 
     #[test]
     fn alu_rm_add_r64_rsp_disp8() {
@@ -6213,7 +6212,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x49, 0x23, 0x45, 0x10]));
     }
 
-    // ---- P11 Bucket C: SimdMov any base+disp ----
+    // SimdMov any base+disp
 
     #[test]
     fn simd_mov_store_sd_xmm0_rax_disp8() {
@@ -6249,7 +6248,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0xF3, 0x0F, 0x10, 0x04, 0x24]));
     }
 
-    // ---- P11 Bucket E2: SimdMov [rsp+disp8] sweep ----
+    // SimdMov [rsp+disp8] sweep
 
     #[test]
     fn simd_mov_store_sd_xmm0_rsp_disp8() {
@@ -6336,7 +6335,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0xF3, 0x0F, 0x6F, 0x54, 0x24, 0x10]));
     }
 
-    // ---- P11 Bucket E3: SimdMov [rax+disp8] sweep ----
+    // SimdMov [rax+disp8] sweep
 
     #[test]
     fn simd_mov_load_ss_xmm0_rax_disp0() {
@@ -6372,7 +6371,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0xF3, 0x0F, 0x10, 0x40, 0x04]));
     }
 
-    // ---- P11 Bucket H2: X87 fld/fstp/fild [base+disp] sweep ----
+    // X87 fld/fstp/fild [base+disp] sweep
 
     #[test]
     fn x87_fld_m32_rsp_disp0() {
@@ -6465,8 +6464,10 @@ mod tests {
     }
 
     #[test]
-    fn x87_fild_m64_rsp_disp8_rexw() {
-        // fild qword [rsp+8]: 48 DF 6C 24 08 (REX.W, DF /5, mod=01, reg=101, SIB)
+    fn x87_fild_m64_rsp_disp8_no_rexw() {
+        // fild qword [rsp+8]: DF 6C 24 08 (DF /5, mod=01, reg=101, SIB)。
+        // x87 的位宽由 escap/reg 字段决定，**不使用 REX.W**：`48 DF /5` 里的
+        // 0x48 不扩任何字段，objdump 读作 `rex.W fistpll`，属 REX 卫生判据 A。
         let o = X86_64Opcode::X87 {
             op: X87Op::FildMem { width: 8 },
             mem: Some(MemOperand {
@@ -6476,7 +6477,7 @@ mod tests {
                 seg: None,
             }),
         };
-        assert_eq!(o.encode(), Some(vec![0x48, 0xDF, 0x6C, 0x24, 0x08]));
+        assert_eq!(o.encode(), Some(vec![0xDF, 0x6C, 0x24, 0x08]));
     }
 
     #[test]
@@ -6524,7 +6525,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0xDD, 0x47, 0x1C]));
     }
 
-    // ---- Lea SIB index (P11 Bucket P) ----
+    // Lea SIB index
 
     #[test]
     fn lea_rax_rdx_rax_sib_scale1() {
@@ -6643,7 +6644,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x4C, 0x8D, 0x05, 0, 0, 0, 0]));
     }
 
-    // ---- P11 Bucket O8: MovRm / MovExt rip-relative (global load/store) ----
+    // MovRm / MovExt rip-relative (global load/store)
 
     #[test]
     fn mov_rm_load_b64_rip_rel() {
@@ -6930,7 +6931,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x4C, 0x63, 0x05, 0, 0, 0, 0]));
     }
 
-    // ---- P11 Bucket M: Adc/Sbb/Mul/Rcl/Ud2 ----
+    // Adc/Sbb/Mul/Rcl/Ud2
 
     #[test]
     fn alu_rm_adc_r8_r11_b64() {
@@ -7173,7 +7174,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x0F, 0x0B]));
     }
 
-    // ---- P11 Bucket O3: LOCK CMPXCHG / XCHG r/m ----
+    // LOCK CMPXCHG / XCHG r/m
 
     #[test]
     fn lock_cmpxchg_rdi_rdx_b8() {
@@ -7429,7 +7430,7 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0xD9, 0x27]));
     }
 
-    // ---- P11 Bucket AH: xchg reg, reg ----
+    // xchg reg, reg
 
     #[test]
     fn xchg_rcx_rax_b64_modrm() {
@@ -7516,20 +7517,18 @@ mod tests {
         assert_eq!(o.encode(), Some(vec![0x66, 0x87, 0xD6]));
     }
 
-    // ────────────────────────────────────────────────────────────────────────
-    // G6 穷举可逆性: render() → as() → 字节 == encode() 字节.
+    // 穷举可逆性: render() → as() → 字节 == encode() 字节.
     //
-    // 这是 G6 的硬门禁（产物级的同类门禁见 scripts/check_asm_text_parity.sh）:
+    // 这是硬门禁（产物级的同类门禁见 scripts/check_asm_text_parity.sh）:
     // "render() 输出的 AT&T 文本经本机 as 汇编
     // 得到的机器码, 必须与同 Opcode 经 encode() 手写字节完全一致". 不一致
     // 说明 render() 输出有二义/语法错误/操作数方向错.
     //
     // 前提: 本机装了 x86_64 GNU as (apt install binutils). 没装则 skip.
-    // ────────────────────────────────────────────────────────────────────────
 
     /// 把一条 Opcode 的 render() 文本送进 `as` 汇编, 提取 .text 字节.
     /// 返回 encode() 字节 vs as 产字节, 便于断言.
-    fn g6_roundtrip(o: &X86_64Opcode) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    fn roundtrip(o: &X86_64Opcode) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
         let enc = o.encode();
         let text = o.render();
         // 每个 Opcode 用独立 tmp 文件, 防并行测试并发写同一个 stub.
@@ -7542,11 +7541,11 @@ mod tests {
             }
             format!("{:016x}", h)
         };
-        let sfile = format!("/tmp/dcc_g6_{}.s", tag);
-        let ofile = format!("/tmp/dcc_g6_{}.o", tag);
-        let bfile = format!("/tmp/dcc_g6_{}.bin", tag);
-        let src = format!("\t.text\n_g6_{}:\n\t{}\n\tret\n", &tag[..8], text);
-        std::fs::write(&sfile, src).expect("write g6 stub");
+        let sfile = format!("/tmp/dcc_roundtrip_{}.s", tag);
+        let ofile = format!("/tmp/dcc_roundtrip_{}.o", tag);
+        let bfile = format!("/tmp/dcc_roundtrip_{}.bin", tag);
+        let src = format!("\t.text\n_roundtrip_{}:\n\t{}\n\tret\n", &tag[..8], text);
+        std::fs::write(&sfile, src).expect("write roundtrip stub");
         let out = std::process::Command::new("as")
             .arg("-o")
             .arg(&ofile)
@@ -7575,8 +7574,8 @@ mod tests {
         (enc, as_bytes)
     }
 
-    /// 验证 G6: 仅当 as/objcopy 可用时执行. 否则静默 skip (G5 反假绿).
-    fn g6_assert(o: &X86_64Opcode) {
+    /// 验证可逆性: 仅当 as/objcopy 可用时执行, 否则静默 skip.
+    fn roundtrip_assert(o: &X86_64Opcode) {
         // 前置: as 和 objcopy 都存在才跑; 否则 println skip 并 return.
         let as_ok = std::process::Command::new("as").arg("--version").output();
         let oc_ok = std::process::Command::new("objcopy")
@@ -7585,16 +7584,16 @@ mod tests {
         let tools_ok = matches!(&as_ok, Ok(o) if o.status.success())
             && matches!(&oc_ok, Ok(o) if o.status.success());
         if !tools_ok {
-            eprintln!("G6-SKIP: as/objcopy 不在本机, 跳过可逆性验证");
+            eprintln!("roundtrip SKIP: as/objcopy 不在本机, 跳过可逆性验证");
             return;
         }
-        let (enc, asb) = g6_roundtrip(o);
+        let (enc, asb) = roundtrip(o);
         match (enc, asb) {
             (Some(e), Some(a)) => {
                 // 指令字节应是 .text 的前缀 (后面可能还有 ret 等)
                 assert!(
                     a.starts_with(&e),
-                    "G6 FAIL: render 产字节 != encode 手写字节\n\
+                    "roundtrip FAIL: render 产字节 != encode 手写字节\n\
                      render text: {}\nencode bytes: {:02x?}\nas bytes:     {:02x?}",
                     o.render(),
                     e,
@@ -7602,17 +7601,17 @@ mod tests {
                 );
             },
             (None, _) => {
-                // encode 走 None = 该变体未实现, G6 不适用 (不在 P9 完成集)
+                // encode 走 None = 该变体未实现, 不适用
             },
             (Some(_), None) => {
-                panic!("G6 FAIL: as 拒绝了 render 文本 '{}'", o.render());
+                panic!("roundtrip FAIL: as 拒绝了 render 文本 '{}'", o.render());
             },
         }
     }
 
     #[test]
-    fn g6_alu_rsp_sub_b64() {
-        g6_assert(&X86_64Opcode::AluRm {
+    fn roundtrip_alu_rsp_sub_b64() {
+        roundtrip_assert(&X86_64Opcode::AluRm {
             op: AluOp::Sub,
             width: Width::B64,
             dst: reg(4, Width::B64),
@@ -7621,9 +7620,9 @@ mod tests {
     }
 
     #[test]
-    fn g6_alu_rsp_add_b64() {
-        // 用 imm32 (>=2^16) 避免 as 自动选 imm8 短编码 (dcc 强制 imm32 是 G10 约定).
-        g6_assert(&X86_64Opcode::AluRm {
+    fn roundtrip_alu_rsp_add_b64() {
+        // 用 imm32 (>=2^16) 避免 as 自动选 imm8 短编码 (dcc 强制 imm32 是快照约定).
+        roundtrip_assert(&X86_64Opcode::AluRm {
             op: AluOp::Add,
             width: Width::B64,
             dst: reg(4, Width::B64),
@@ -7632,8 +7631,8 @@ mod tests {
     }
 
     #[test]
-    fn g6_alu_ecx_and_b32() {
-        g6_assert(&X86_64Opcode::AluRm {
+    fn roundtrip_alu_ecx_and_b32() {
+        roundtrip_assert(&X86_64Opcode::AluRm {
             op: AluOp::And,
             width: Width::B32,
             dst: reg(1, Width::B32),
@@ -7642,9 +7641,9 @@ mod tests {
     }
 
     #[test]
-    fn g6_mov_rbp_rsp_b64() {
+    fn roundtrip_mov_rbp_rsp_b64() {
         // mov rbp, rsp: 48 89 E5
-        g6_assert(&X86_64Opcode::MovRm {
+        roundtrip_assert(&X86_64Opcode::MovRm {
             width: Width::B64,
             dst: reg(5, Width::B64),
             src: reg(4, Width::B64),
@@ -7653,13 +7652,13 @@ mod tests {
     }
 
     #[test]
-    fn g6_ret() {
-        g6_assert(&X86_64Opcode::Ret { add_imm: None });
+    fn roundtrip_ret() {
+        roundtrip_assert(&X86_64Opcode::Ret { add_imm: None });
     }
 
     #[test]
-    fn g6_push_rbp_b64() {
-        g6_assert(&X86_64Opcode::Stack {
+    fn roundtrip_push_rbp_b64() {
+        roundtrip_assert(&X86_64Opcode::Stack {
             op: StackOp::Push,
             width: Width::B64,
             dst: reg(5, Width::B64),
@@ -7667,8 +7666,8 @@ mod tests {
     }
 
     #[test]
-    fn g6_pop_rbp_b64() {
-        g6_assert(&X86_64Opcode::Stack {
+    fn roundtrip_pop_rbp_b64() {
+        roundtrip_assert(&X86_64Opcode::Stack {
             op: StackOp::Pop,
             width: Width::B64,
             dst: reg(5, Width::B64),

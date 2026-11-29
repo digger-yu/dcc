@@ -1,4 +1,4 @@
-/* M2.5: float support - float/double/long double ABI */
+/* float support - float/double/long double ABI */
 #include <stdio.h>
 
 static int fails = 0;

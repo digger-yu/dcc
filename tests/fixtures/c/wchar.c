@@ -1,4 +1,4 @@
-// wchar_t wcs* / wmem* libc forwarding fixture (Section 11 P0.1).
+// wchar_t wcs* / wmem* libc forwarding fixture.
 // Each step returns a non-zero value on failure; main() returns 0 on success.
 // wchar_t 在 Linux 为 4 字节 (int).
 #include <wchar.h>

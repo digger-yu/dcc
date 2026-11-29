@@ -1,12 +1,12 @@
 // included from tests/integration.rs — not a standalone cargo target
 
-/// C++ 前端 M7/M8: 简单 class + 构造函数 + 虚析构链路能 lowered, 且产物里 ctor 符号与
-/// **调用**真实存在。
+/// C++ 前端: 简单 class + 构造函数 + 虚析构链路能 lowered, 且产物里 ctor 符号与
+/// **调用**真实存在；native 产物经宿主链接后的退出码与 g++ 原生一致。
 ///
-/// 历史 (为什么以前是死件): 本用例写于 M7「dcc 主入口还没开放 C++ 子命令」时期,
+/// 历史 (为什么以前是死件): 本用例写于「dcc 主入口还没开放 C++ 子命令」时期,
 /// 当时只能直接调 driver 模块, 而 integration target 拿不到 `dcc::cpp`, 于是被一个
-/// 恒假条件属性永久排除编译 + 空函数体 (覆盖索引里的 JAC-DISABLED)。该前提在 M8
-/// 之后已失效: `dcc` 现在接 `.cpp` 与 `--cxx-native=off|on|auto`, 所以删掉 cfg 门,
+/// 恒假条件属性永久排除编译 + 空函数体 (覆盖索引里的 JAC-DISABLED)。该前提已失效:
+/// `dcc` 现在接 `.cpp` 与 `--cxx-native=off|on|auto`, 所以删掉 cfg 门,
 /// 用真实 CLI 判据重写 (函数名不变 —— 覆盖索引与其它文档引用它)。
 ///
 /// 判据 (每条都是可回归的具体证据, 不是对常量取真):
@@ -47,7 +47,9 @@ int main() { Counter c; c.bump(); c.bump(); return c.n; }
     let is_defined = |dump: &str, name: &str| -> bool {
         dump.lines().any(|l| {
             let fields: Vec<&str> = l.split_whitespace().collect();
-            fields.len() == 3 && fields[2] == name && fields[0].starts_with(|c: char| c.is_ascii_hexdigit())
+            fields.len() == 3
+                && fields[2] == name
+                && fields[0].starts_with(|c: char| c.is_ascii_hexdigit())
         })
     };
     let nm_of = |obj: &std::path::Path| -> String {
@@ -65,7 +67,7 @@ int main() { Counter c; c.bump(); c.bump(); return c.n; }
         String::from_utf8_lossy(&out.stdout).to_string()
     };
 
-    // ---------------- native 路径 ----------------
+    // native 路径
     let ndir = temp_dir("ctor-native");
     let nsrc = write_src(&ndir, "counter.cpp", src);
     let nobj = ndir.join("counter_native.o");
@@ -166,7 +168,7 @@ int main() { Counter c; c.bump(); c.bump(); return c.n; }
     }
 }
 
-/// M17.0: explicit 构造函数
+/// explicit 构造函数
 #[test]
 #[cfg(unix)]
 fn cpp_explicit_ctor() {
@@ -176,7 +178,7 @@ fn cpp_explicit_ctor() {
     let _ = fs::remove_file(_obj);
 }
 
-/// M17.0: using Base::Base; 继承构造
+/// using Base::Base; 继承构造
 #[test]
 #[cfg(unix)]
 fn cpp_inheriting_ctor() {
@@ -186,7 +188,7 @@ fn cpp_inheriting_ctor() {
     let _ = fs::remove_file(_obj);
 }
 
-/// M17.0: noexcept 关键字
+/// noexcept 关键字
 #[test]
 #[cfg(unix)]
 fn cpp_noexcept() {
@@ -196,7 +198,7 @@ fn cpp_noexcept() {
     let _ = fs::remove_file(_obj);
 }
 
-/// M17.0: placement new
+/// placement new
 #[test]
 #[cfg(unix)]
 fn cpp_placement_new() {
@@ -206,7 +208,7 @@ fn cpp_placement_new() {
     let _ = fs::remove_file(_obj);
 }
 
-/// M17.0: vtable/typeinfo/member-offset 符号多文件链接不重复定义
+/// vtable/typeinfo/member-offset 符号多文件链接不重复定义
 /// 两个 TU 包含相同 class 定义，链接器应通过 weak 解析而非报 multiple definition
 #[test]
 #[cfg(unix)]
@@ -294,7 +296,7 @@ int main() {{ Foo g; g.x = 2; if (helper() != 43) return 1; return g.val() + g.x
     );
 }
 
-/// Stage 7 任务 3: 构造/析构期虚派发绑定当前类 vtable.
+/// 构造/析构期虚派发绑定当前类 vtable.
 /// ctor/dtor 体内对虚函数的调用必须绑定"当前正在构造/析构的类"的 vtable
 /// (而非最派生类). 用 dcc 产出的 .o 经 g++ 链接后运行, 退出码必须为 0, 且与
 /// g++ 原生编译运行的退出码交叉一致 (证明语义等价).
@@ -344,7 +346,7 @@ fn cpp_ctor_dtor_virtual_dispatch() {
     assert_eq!(dcc_exit, 0, "构造/析构期虚派发断言未通过");
 }
 
-/// Stage 5/7: `delete p` 必须先跑析构再释放存储 ([expr.delete]/3).
+/// `delete p` 必须先跑析构再释放存储 ([expr.delete]/3).
 ///
 /// 三层证据:
 ///   1) 符号层 (nm): 最派生类的 complete 析构以 weak 定义发射, `operator new` /
@@ -465,7 +467,7 @@ fn cpp_delete_runs_virtual_dtor() {
     assert_eq!(dcc_exit, 0, "`delete` 的析构语义运行断言未通过");
 }
 
-/// Stage 7 任务 2: `dynamic_cast<T*>` 与 libstdc++ 运行期互操作.
+/// `dynamic_cast<T*>` 与 libstdc++ 运行期互操作.
 ///
 /// dcc 只把 `dynamic_cast` 降级为对 `__dynamic_cast(src, src_ti, dst_ti, hint)`
 /// 的调用, 类型遍历完全由 libstdc++ 按 Itanium ABI 读 dcc 发射的 typeinfo 对象
@@ -617,11 +619,11 @@ fn cpp_dynamic_cast_runtime_interop() {
     assert_eq!(dcc_exit, 0, "dynamic_cast upcast/downcast/crosscast/null 四分支运行断言未通过");
 }
 
-/// P2.6: placement new 走裸 malloc 替身 (Section 6). 验证 dcc
+/// placement new 走裸 malloc 替身. 验证 dcc
 /// parser 检测 `new (ptr) T(args)` 形式，lower 阶段 emit 构造
 /// 链 `(void*)(ptr), mangle_ctor(&n, ...)(ptr, args)`, 不调用
 /// operator new 分配新内存，模拟 Itanium C++ ABI placement
-/// new 语义 (M17.0 阶段实装).
+/// new 语义.
 #[test]
 #[cfg(unix)]
 fn cpp_placement_new_ctor() {
@@ -798,7 +800,7 @@ fn cpp_virtual_inheritance_runtime() {
 #[test]
 #[cfg(unix)]
 fn cpp_module_partition_import_runtime() {
-    // M26.4: module partition 跨 TU.
+    // module partition 跨 TU.
     // part TU `export module mymod:part;` -> mymod.part.bmf (P 行);
     // primary TU `export module mymod; import :part;` -> mymod.bmf (X 行),
     // 分区导出并入; main `import mymod;` 链接全部三个对象文件.
@@ -888,7 +890,7 @@ fn cpp_module_partition_import_runtime() {
 #[test]
 #[cfg(unix)]
 fn cpp_module_export_single_declaration_private_fragment_runtime() {
-    // M53 任务 6: **声明级** export (`export int f();` 不带 `export { }` 块) 与
+    // **声明级** export (`export int f();` 不带 `export { }` 块) 与
     // `export { int g(); }` 块路径必须同形: 两条都进 BMF `E F` 记录, 都保持外部
     // 链接, 导入 TU 能链接能跑. 接手前的基线会把裸 export 声明的标记丢掉
     // (parse_export_decl 透传不落逐声明标记), 于是 "接口里声明 + 私有片段里
@@ -954,7 +956,7 @@ int main() {
 #[test]
 #[cfg(unix)]
 fn cpp_module_private_fragment_internal_linkage() {
-    // M28.2: `module :private;` 片段里的实体必须是模块内部链接 (STB_LOCAL),
+    // `module :private;` 片段里的实体必须是模块内部链接 (STB_LOCAL),
     // 不得以全局符号 `T` 泄漏到导出 TU 的 .o; 也不得进入 BMF 接口
     // (否则导入端会重放出指向 LOCAL 定义的 extern).
     let dir = std::env::temp_dir().join(format!("dcc-mod-privfrag-{}", std::process::id()));
@@ -1037,7 +1039,7 @@ int hidden_helper() { return 41; }
 #[test]
 #[cfg(unix)]
 fn cpp_module_cross_tu_template_runtime() {
-    // M28.4: BMF 随 `E T` 带走模板原文 (`@body=`), 导入端注入解析 ->
+    // BMF 随 `E T` 带走模板原文 (`@body=`), 导入端注入解析 ->
     // 实例化管线能重建成员. 任务书指定场景: Box<int> b; b.v=3; return b.get()!=3.
     // g++ -std=c++20 -fmodules-ts 对照: 同一夹具编译+链接+运行 exit 0 (支持).
     // 注意: 必须写 `export template` (裸 `template` 在 purview 里不导出,
@@ -1095,7 +1097,7 @@ int main() {
     );
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(exit, 0, "跨 TU 类模板成员 + 函数模板调用必须各自返回预期值");
-    // M53 转正: **嵌套**函数模板调用 `pick(pick(5))` (实参本身就是待实例化调用)
+    // **嵌套**函数模板调用 `pick(pick(5))` (实参本身就是待实例化调用)
     // 现已走通 —— 实例化工作表会递归收内层 (无模块的单 TU 见
     // `cpp_template_nested_call_arg`)。这里连同内层类型不同的 `pick(pick(L))`
     // 一起验证跨模块回放后的模板也能逐层实例化。
@@ -1104,7 +1106,7 @@ int main() {
 #[test]
 #[cfg(unix)]
 fn cpp_module_cross_tu_virtual_runtime() {
-    // M28.5: 虚函数类跨 TU. BMF 要记录基类/virtuality (`@base:` + `@virtual`),
+    // 虚函数类跨 TU. BMF 要记录基类/virtuality (`@base:` + `@virtual`),
     // 导入端回放后虚调用必须打到派生类 override; 本 TU 不得发射空壳
     // `_ZTV`/`_ZTI`/`_ZTS` (否则链接期与导出 TU 的 weak 副本随机二选一 -> 段错).
     // g++ -std=c++20 -fmodules-ts 对照: 同一夹具 (含 new/delete 多态)
@@ -1184,7 +1186,7 @@ int main() {
 #[test]
 #[cfg(unix)]
 fn cpp_module_imported_polymorphic_ctor_not_duplicated() {
-    // M28.5 补: 导入 TU 不得**定义**导入多态类的隐式 ctor/dtor.
+    // 导入 TU 不得**定义**导入多态类的隐式 ctor/dtor.
     // 缺陷形状: 重放出的类是纯声明, native 管线合成的本地隐式 ctor 不写 vptr
     // (虚表不在本 TU), 却与导出 TU 的 weak 定义**同名不同内容** —— weak 符号
     // 链接期任选其一, 选中本地副本时在导入 TU 里构造的对象 vptr 未初始化,
@@ -1272,7 +1274,7 @@ int main() {
 #[test]
 #[cfg(unix)]
 fn cpp_module_mangled_linkage_no_name_collision() {
-    // M28.6: 模块导出/导入实体统一走 mangled 链接名. 旧缺陷: `Widget::get`
+    // 模块导出/导入实体统一走 mangled 链接名. 旧缺陷: `Widget::get`
     // 与全局 `get` 在发射层面重名 (都用源名 `get`), 链接期相互吃掉.
     // g++ -std=c++20 -fmodules-ts 对照: 同一夹具运行 exit 0 (支持;
     // g++ 额外把模块作用域也编进名字 `_ZW5wmod...`, dcc 暂不模拟, 见报告).
@@ -1331,7 +1333,7 @@ fn cpp_template_vector_int_instantiation() {
     let dir = std::env::temp_dir();
     let source_path = dir.join(format!("dcc-cpp-vec-int-{}.cpp", std::process::id()));
     let asm_path = dir.join(format!("dcc-cpp-vec-int-{}.s", std::process::id()));
-    // M51: dcc 只把 src/cpp/stdlib/headers 加进 include 搜索路径, 不会预包含,
+    // dcc 只把 src/cpp/stdlib/headers 加进 include 搜索路径, 不会预包含,
     // 所以必须像真实 C++ 一样写 `#include <vector>` (g++ 同样要求).
     let source = "\
 #include <vector>
@@ -1393,7 +1395,7 @@ int main() {
     // Compile-only: verify compilation works for multiple template instantiations
 }
 
-// ====== Coroutine co_await runtime: promise + awaiter 协议 ======
+// Coroutine co_await runtime: promise + awaiter 协议
 #[test]
 #[cfg(unix)]
 fn cpp_coroutine_co_await_runtime() {
@@ -1413,7 +1415,7 @@ fn cpp_coroutine_co_await_runtime() {
     cpp_coroutine_cross_check("cpp-coroutine-coawait-runtime", src);
 }
 
-// ====== Coroutine shared promise: 多协程函数共用 promise_type 的帧归属路由 ======
+// Coroutine shared promise: 多协程函数共用 promise_type 的帧归属路由
 #[test]
 #[cfg(unix)]
 fn cpp_coroutine_shared_promise_runtime() {
@@ -1447,12 +1449,11 @@ fn cpp_global_agg_static_init_dtable_run() {
 }
 
 // ---------------------------------------------------------------------------
-// Stage 2 验收: sema/HIR 与 legacy C 文本降级的**自动对照**
+// 验收: sema/HIR 与 legacy C 文本降级的**自动对照**
 //
 // 原 `tests/cpp_hir_legacy_correspondence.rs` 独立 target 并入本主题文件。
 // 人工比对 dump 挡不住回归, 所以这里是可复跑的三向断言; 对照键、样本语料
 // 与两路径降级助手均在 `tests/common/harness/cpp_frontend.rs`。
-// ---------------------------------------------------------------------------
 
 #[test]
 #[ignore = "对照明细: cargo test --test integration dump_correspondence_report -- --ignored --nocapture"]
@@ -1555,7 +1556,7 @@ fn every_native_class_has_a_legacy_struct_definition() {
     }
 }
 
-/// HIR dump 本身可用 (Stage 2 第一条验收): 结构化 dump 里能看到函数与语句节点。
+/// HIR dump 本身可用 (第一条验收): 结构化 dump 里能看到函数与语句节点。
 #[test]
 fn hir_dump_exposes_functions_and_stmts() {
     let (_decls, _symbols, hir, _legacy) = lower_both(CORPUS[0]);
@@ -1569,8 +1570,7 @@ fn hir_dump_exposes_functions_and_stmts() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Stage 3b 验收: `--cxx-native=auto|off|on` 的 **CLI 落地契约**
+// 验收: `--cxx-native=auto|off|on` 的 **CLI 落地契约**
 //
 // 原 `tests/driver_cxx_native_cli_contract.rs` 独立 target 并入本主题文件。
 // 本文件就是这三条硬要求的机器判据，它们只能在真实命令行上验证:
@@ -1580,17 +1580,13 @@ fn hir_dump_exposes_functions_and_stmts() {
 //   verbose 诊断输出, 不再用来提前判死一个 TU)。
 // 另外 `--cxx-native` 必须出现在 `--help` 里: 用户与脚本选不出这个开关,
 // 就等于它没落地。非法取值也必须是硬失败 (非 0 退出), 不能默默退回默认值。
-// ---------------------------------------------------------------------------
 
 #[test]
 fn help_documents_the_cxx_native_switch() {
     let out = dcc_cmd().arg("--help").output().expect("运行 dcc --help");
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        text.contains("--cxx-native"),
-        "--help 没有列出 --cxx-native:\n{text}"
-    );
+    assert!(text.contains("--cxx-native"), "--help 没有列出 --cxx-native:\n{text}");
 }
 
 #[test]
@@ -1610,7 +1606,8 @@ fn invalid_mode_is_a_hard_error() {
         assert!(!out.status.success(), "{arg} 被接受了 (应当报错退出)");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
-            err.contains("unknown C++ native mode") || err.contains("missing value after --cxx-native"),
+            err.contains("unknown C++ native mode")
+                || err.contains("missing value after --cxx-native"),
             "{arg} 的错误信息不对: {err}"
         );
     }
@@ -1715,10 +1712,7 @@ fn on_never_falls_back_silently() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "on 模式静默接住了它不该支持的 TU:\n{err}");
     assert!(err.contains("E0500"), "on 模式必须报 E0500:\n{err}");
-    assert!(
-        !err.contains("using C++ legacy backend path"),
-        "on 模式偷偷走了 legacy:\n{err}"
-    );
+    assert!(!err.contains("using C++ legacy backend path"), "on 模式偷偷走了 legacy:\n{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1771,18 +1765,16 @@ fn auto_has_no_backend_to_fall_back_to() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---------------------------------------------------------------------------
-// Stage 10.4 验收: 默认编译 (无 `legacy-strip-debug` feature) 下，主路径不得再
+// 验收: 默认编译 (无 `legacy-strip-debug` feature) 下，主路径不得再
 // 依赖 `cpp::lower::strip_cpp_keywords` 的字符级关键字剖离。
 //
 // 原 `tests/legacy_strip_not_in_main_path.rs` 的整文件 `#![cfg(not(feature = ...))]`
 // 并入主题文件后降级为逐测试门控 —— 语义完全一致：只有在该 feature **未启用**
 // 时才编译运行这些不变式。
-// ---------------------------------------------------------------------------
 
 /// 默认 feature 下，主路径产物不得带上 `strip_cpp_keywords` 的字符级剖离痕迹。
 ///
-/// Stage 10.4 的不变式本形是一个编译期事实（该函数只在
+/// 不变式本形是一个编译期事实（该函数只在
 /// `#[cfg(feature = "legacy-strip-debug")]` 下存在），但只对常量取真
 /// (`assert!(!cfg!(...))`) 是个永真断言，拦不住任何回归。所以这里把它换成
 /// **可执行判据**：用主路径真降级一份 C++ 样本，断言产物里不会出现
@@ -1795,30 +1787,26 @@ fn strip_cpp_keywords_is_not_exported_in_default_build() {
     assert!(!legacy_src.is_empty(), "主路径必须仍能降级出 C 文本");
     assert!(
         !legacy_src.contains("#define std_swap(a, b)"),
-        "Stage 10.4 不变式: 默认构建的主路径产物里不得出现 strip_cpp_keywords 的脉冲:\n{legacy_src}"
+        "不变式: 默认构建的主路径产物里不得出现 strip_cpp_keywords 的脉冲:\n{legacy_src}"
     );
 }
 
-/// 进一步: `cpp::lower` 模块在默认 feature 下仍可用 (即 Stage 10.4
-/// 只移除 strip 路径, 不会破坏 native path 依赖的 lower 模块本身) ——
+/// 进一步: `cpp::lower` 模块在默认 feature 下仍可用 (即只移除 strip 路径, 不会破坏 native path 依赖的 lower 模块本身) ——
 /// 直接调用其公开入口并对真实产出做断言，而不是对字符串字面量取真。
 #[test]
 #[cfg(not(feature = "legacy-strip-debug"))]
 fn lower_module_remains_accessible_in_default_build() {
     let c_ty = dcc::cpp::lower::mangle_to_c(&MangleType::Int);
-    assert!(
-        !c_ty.is_empty(),
-        "`cpp::lower::mangle_to_c` 在默认构建下必须可用并产出类型名"
-    );
+    assert!(!c_ty.is_empty(), "`cpp::lower::mangle_to_c` 在默认构建下必须可用并产出类型名");
 }
 
 /// Verify strip_cpp_keywords removes all entries in CPP_STRIP_KEYWORDS.
-/// Stage 10.4: 仅在 `legacy-strip-debug` feature 下编译; 默认 cargo 默认仅编译
+/// 仅在 `legacy-strip-debug` feature 下编译; 默认 cargo 默认仅编译
 /// native 路径, 该函数不存在.
 #[cfg(feature = "legacy-strip-debug")]
 #[test]
 fn cpp_strip_keywords_all_removed() {
-    // §5.2 规则 2: 子文件内不写 use / mod, 这里直接走全量路径名 (导入权归壳)。
+    // 规则 2: 子文件内不写 use / mod, 这里直接走全量路径名 (导入权归壳)。
     for &kw in dcc::cpp::lower::CPP_STRIP_KEYWORDS {
         // Some keywords are replaced rather than deleted
         // (decltype -> void*, nullptr -> ((void*)0)).

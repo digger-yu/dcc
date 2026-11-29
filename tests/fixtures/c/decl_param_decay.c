@@ -3,8 +3,7 @@
  * 本夹具存在的原因：`int (*pa)[3]` 作为**形参**曾被解析成 Array(Ptr(Int),3)
  * （3 个 int* 的数组）而不是 Ptr(Array(Int,3))（指向 3 个 int 的数组的指针），
  * 于是 `pa[i][j]` 的步长与 `(*pa)[i]` 的衰减全错，**连 -O0 都静默错值**，
- * 而同一声明放在局部变量里是对的（真因与取证见
- * docs/ssa-pass-upgrade-plan.md §7.34）。
+ * 而同一声明放在局部变量里是对的。
  *
  * 为什么每族都同时钉两件事：
  *   1) sizeof —— 直接观测类型模型本身，是最便宜的探针；
@@ -19,7 +18,7 @@
 
 #include <stdio.h>
 
-/* --- 形参衰减：数组形参的类型是「指向其元素类型的指针」 --- */
+/* 形参衰减：数组形参的类型是「指向其元素类型的指针」 */
 static int bp1(int a[3])         { return (int)sizeof(a); }    /* -> 8  */
 static int bp2(int a[3][4])      { return (int)sizeof(a); }    /* -> 8  */
 static int bp3(int (*a)[4])      { return (int)sizeof(*a); }   /* -> 16 */
@@ -53,11 +52,11 @@ int setcell3(int (*p)[4])
 	return p[0][0];
 }
 
-/* --- 指针指数组的 typedef（曾解析不了，报 E0004/E0001/E0003） --- */
+/* 指针指数组的 typedef（曾解析不了，报 E0004/E0001/E0003） */
 typedef int  (*arrp)[3];
 typedef char (*rowp)[16];
 
-/* --- 函数指针数组 / 指向函数指针数组的指针 --- */
+/* 函数指针数组 / 指向函数指针数组的指针 */
 static int  f0(void) { return 7; }
 
 int main(void)

@@ -1,6 +1,6 @@
 // src/codegen/x86_64/render_one.rs - 单条 x86-64 机器码 → AT&T 汇编文本渲染.
 //
-// P9 方案 C 收尾: 本文件由 src/codegen/disasm.rs 迁移而来. 生产路径只需要
+// 收尾: 本文件由 src/codegen/disasm.rs 迁移而来. 生产路径只需要
 // `disassemble_one_at` (单指令解码) 与 label_map / directive_map (纯 BTreeMap
 // 工具) 两组函数. `disassemble_range` 老入口已从生产路径撤下 (render_byte_range
 // 直接调用 disassemble_one_at), 文件内 `#[cfg(test)]` 模块在本迁移中一并删除 ——
@@ -58,7 +58,7 @@ struct Prefixes {
     /// 被读成两段残渣，percpu 那一族整页错位。
     ///
     /// 渲染位置不是我们定的，是 `as` + `objdump -d` 反读出来的（见 seg_operand/seg_word
-    /// 的注释）：FS/GS 贴在内存操作数上，ES/CS/SS/DS 贴在助记符前。
+    /// 注释）：FS/GS 贴在内存操作数上，ES/CS/SS/DS 贴在助记符前。
     seg: Option<u8>,
 }
 
@@ -358,7 +358,7 @@ impl<'a> Dec<'a> {
     }
 
     /// 已经把整条消费干净（ModRM/SIB/位移都读掉、`self.pos` 在指令末尾）之后，按本文件
-    /// 的兜底出口格式报 UNKNOWN。与 [`Self::unknown_from`] 的差别：那条自己算长度，
+    /// 兜底出口格式报 UNKNOWN。与 [`Self::unknown_from`] 的差别：那条自己算长度，
     /// 这一条用调用方已经走到的位置，只负责把 `start..pos` 打成 `# UNKNOWN 0x.., 0x..`。
     fn unknown_consumed(&self, start: usize) -> String {
         let bytes: Vec<String> = self.code[start..self.pos]
@@ -1208,7 +1208,7 @@ impl<'a> Dec<'a> {
             0x6F | 0x7F => {
                 // `F3 0F 6F /r` = movdqu xmm ← r/m，`F3 0F 7F /r` = movdqu r/m ← xmm；
                 // 0x66 同形但是 movdqa。后端存/取 SSE 临时值就走这两条，解码器不认它们
-                // 的话，整个 vector 帧通路在 `-S` 里是一片 UNKNOWN。
+                // 话，整个 vector 帧通路在 `-S` 里是一片 UNKNOWN。
                 let (reg_name, mem) = self.modrm_xmm(&rex)?;
                 let mn = if pfx.rep {
                     "movdqu"
@@ -1273,7 +1273,7 @@ impl<'a> Dec<'a> {
     ///
     /// 返回 ModRM 的 `reg` 字段在 AT&T 读数里是**源**还是**目的**。两字节指令没有
     /// 单字节那种「方向位」，次序只能按 opcode 逐族钉死 —— 靠读代码猜方向必然出错，
-    /// 本轮用 `as` + `objdump -d` 产物级反读核对（探针见 §11.54）：
+    /// 用 `as` + `objdump -d` 产物级反读核对：
     ///
     /// `reg` 字段是**目的**（AT&T 打印 `rm, reg`）：
     ///   * `0F AF` imul r, r/m
@@ -1298,7 +1298,7 @@ impl<'a> Dec<'a> {
     /// [`Self::two_byte_reg_role`] 钉死的次序排成 AT&T 操作数串 `src, dst`。
     ///
     /// `reg_is_dst` 必须直接取自 [`Self::two_byte_reg_role`]，不在调用处再猜一次
-    /// 方向 —— 这正是本轮 imul/cmov（reg 是目的）与 cmpxchg/xadd（reg 是源）
+    /// 方向 —— 这正是 imul/cmov（reg 是目的）与 cmpxchg/xadd（reg 是源）
     /// 一度整族印反的那一位。集中到这一个函数后，六条臂只声明 opcode 与宽度，
     /// 不再各自手写解构顺序。
     fn two_byte_att_operands(reg_field: &str, rm_field: &str, reg_is_dst: bool) -> String {
@@ -1332,6 +1332,10 @@ impl<'a> Dec<'a> {
         let (_, mem) = self.modrm_gp(rex, width)?;
         let text = if imm8 {
             format!("mov ${}, {mem}", self.take()? as i32)
+        } else if width == 2 {
+            // `66 C7 /0` 的立即数跟操作数宽度走：16 位操作数只有 imm16。
+            // 按 imm32 读会多吞两个字节，整份反汇编从这条起错位。
+            format!("mov ${}, {mem}", self.take_i16()?)
         } else {
             format!("mov ${}, {mem}", self.take_i32()?)
         };
@@ -1351,7 +1355,7 @@ impl<'a> Dec<'a> {
             return self.decode_two_byte_rex(start, pfx, &rex);
         }
         match op {
-            // --- MOV ---
+            // MOV
             0x89 => {
                 let (src, dst) = self.modrm_gp(&rex, width)?;
                 Some(self.finish(start, pfx, &format!("mov {src}, {dst}")))
@@ -1369,7 +1373,7 @@ impl<'a> Dec<'a> {
                 Some(self.finish(start, pfx, &format!("mov {src}, {dst}")))
             },
             0xC6 => self.decode_mov_rm_imm(start, pfx, &rex, 1, true),
-            // --- XCHG / LEA ---
+            // XCHG / LEA
             0x87 => {
                 let (src, dst) = self.modrm_gp(&rex, width)?;
                 Some(self.finish(start, pfx, &format!("xchg {src}, {dst}")))
@@ -1378,7 +1382,7 @@ impl<'a> Dec<'a> {
                 let (dst, src) = self.modrm_gp(&rex, width)?;
                 Some(self.finish(start, pfx, &format!("lea {src}, {dst}")))
             },
-            // --- ALU `/r` 全族（见 [`Self::alu_rm_r`]）---
+            // ALU `/r` 全族（见 [`Self::alu_rm_r`]）
             // AT&T 打印序恒为 `{src},{dst}`，所以由方向位决定 reg 字段落在哪一侧：
             // `ALU r/m,r` 时 reg 是源，`ALU r,r/m` 时 reg 是目的。
             op @ 0x00..=0x3B if Self::alu_rm_r(op).is_some() => {
@@ -1391,7 +1395,7 @@ impl<'a> Dec<'a> {
                 };
                 Some(self.finish(start, pfx, &text))
             },
-            // --- ALU rax/eax, imm32 ---
+            // ALU rax/eax, imm32
             0x05 | 0x0D | 0x25 | 0x2D | 0x35 | 0x3D => {
                 let mn = match op {
                     0x05 => "add",
@@ -1406,25 +1410,25 @@ impl<'a> Dec<'a> {
                 let imm = self.take_i32()?;
                 Some(self.finish(start, pfx, &format!("{mn} ${imm}, {r}")))
             },
-            // --- TEST r/m, r（CMP 的 39 形已由上面的 ALU 表覆盖）---
+            // TEST r/m, r（CMP 的 39 形已由上面的 ALU 表覆盖）
             // 操作数序按 objdump 反读：`48 85 c8` → `test %rcx,%rax`，即 **reg 在前**。
             // 这里曾与 `0x39` 共用一条臂并把两侧打印成 `{rm},{reg}`，那是把 reg 当目的
-            // 的 `ALU r,r/m` 拼法 —— 名字对、两侧互换，属于「有名字但读错」那一类。
+            // `ALU r,r/m` 拼法 —— 名字对、两侧互换，属于「有名字但读错」那一类。
             0x85 => {
                 let (reg_name, rm_name) = self.modrm_gp(&rex, width)?;
                 Some(self.finish(start, pfx, &format!("test {reg_name}, {rm_name}")))
             },
-            // --- TEST 8-bit ---
+            // TEST 8-bit
             0x84 => {
                 let (reg_name, rm_name) = self.modrm_gp(&rex, 1)?;
                 Some(self.finish(start, pfx, &format!("test {reg_name}, {rm_name}")))
             },
-            // --- XCHG 8-bit ---
+            // XCHG 8-bit
             0x86 => {
                 let (src, dst) = self.modrm_gp(&rex, 1)?;
                 Some(self.finish(start, pfx, &format!("xchg {src}, {dst}")))
             },
-            // --- ALU r/m, imm32 ---
+            // ALU r/m, imm32
             0x81 => {
                 let modrm = self.code.get(self.pos)?;
                 let reg = (modrm >> 3) & 7;
@@ -1443,7 +1447,7 @@ impl<'a> Dec<'a> {
                 let imm = self.take_i32()?;
                 Some(self.finish(start, pfx, &format!("{mn} ${imm}, {mem}")))
             },
-            // --- ALU r/m, imm8 ---
+            // ALU r/m, imm8
             0x83 => {
                 let modrm = self.code.get(self.pos)?;
                 let reg = (modrm >> 3) & 7;
@@ -1462,7 +1466,7 @@ impl<'a> Dec<'a> {
                 let imm = self.take_i8()? as i32;
                 Some(self.finish(start, pfx, &format!("{mn} ${imm}, {mem}")))
             },
-            // --- ALU r/m8, imm8 ---
+            // ALU r/m8, imm8
             0x80 => {
                 let modrm = self.code.get(self.pos)?;
                 let reg = (modrm >> 3) & 7;
@@ -1481,9 +1485,9 @@ impl<'a> Dec<'a> {
                 let imm = self.take()? as i32;
                 Some(self.finish(start, pfx, &format!("{mn} ${imm}, {mem}")))
             },
-            // --- MOV r/m, imm32 ---
+            // MOV r/m, imm32
             0xC7 => self.decode_mov_rm_imm(start, pfx, &rex, width, false),
-            // --- MOV r, imm ---
+            // MOV r, imm
             0xB8..=0xBF => {
                 // `B8+rd` 的寄存器编号在 **opcode 低 3 位**，扩展它的是 REX.B 而不是 REX.R.
                 let reg = op - 0xB8;
@@ -1501,14 +1505,14 @@ impl<'a> Dec<'a> {
                 };
                 Some(self.finish(start, pfx, &format!("mov ${imm}, {r}")))
             },
-            // --- MOV r8, imm8 ---
+            // MOV r8, imm8
             0xB0..=0xB7 => {
                 let reg = op - 0xB0;
                 let r = self.reg(&rex, reg | if rex.b { 8 } else { 0 }, 1);
                 let imm = self.take()? as i32;
                 Some(self.finish(start, pfx, &format!("mov ${imm}, {r}")))
             },
-            // --- MOVSXD r64, r/m32 ---
+            // MOVSXD r64, r/m32
             0x63 => {
                 let modrm = self.take()?;
                 let mod_ = modrm >> 6;
@@ -1538,7 +1542,7 @@ impl<'a> Dec<'a> {
                 let imm = self.take_i8()? as i32;
                 Some(self.finish(start, pfx, &format!("imul ${imm}, {src}, {dst}")))
             },
-            // --- Shift/Rotate r/m, imm8 ---
+            // Shift/Rotate r/m, imm8
             0xC0 | 0xC1 => {
                 let sw = if op == 0xC1 { width } else { 1 };
                 let modrm = self.code.get(self.pos)?;
@@ -1547,7 +1551,7 @@ impl<'a> Dec<'a> {
                 let imm = self.take()? as i32;
                 Some(self.finish(start, pfx, &format!("{mn} ${imm}, {mem}")))
             },
-            // --- Shift/Rotate r/m, 1 ---
+            // Shift/Rotate r/m, 1
             0xD0 | 0xD1 => {
                 let sw = if op == 0xD1 { width } else { 1 };
                 let modrm = self.code.get(self.pos)?;
@@ -1555,7 +1559,7 @@ impl<'a> Dec<'a> {
                 let (_, mem) = self.modrm_gp(&rex, sw)?;
                 Some(self.finish(start, pfx, &format!("{mn} $1, {mem}")))
             },
-            // --- Shift/Rotate r/m, cl ---
+            // Shift/Rotate r/m, cl
             0xD2 | 0xD3 => {
                 let sw = if op == 0xD3 { width } else { 1 };
                 let modrm = self.code.get(self.pos)?;
@@ -1563,13 +1567,13 @@ impl<'a> Dec<'a> {
                 let (_, mem) = self.modrm_gp(&rex, sw)?;
                 Some(self.finish(start, pfx, &format!("{mn} %cl, {mem}")))
             },
-            // --- TEST r/m, imm ---
+            // TEST r/m, imm
             0xF6 => {
                 let (_, mem) = self.modrm_gp(&rex, 1)?;
                 let imm = self.take()? as i32;
                 Some(self.finish(start, pfx, &format!("test ${imm}, {mem}")))
             },
-            // --- NOT/NEG/MUL/IMUL/DIV/IDIV ---
+            // NOT/NEG/MUL/IMUL/DIV/IDIV
             0xF7 => {
                 let modrm = self.code.get(self.pos)?;
                 let reg = (modrm >> 3) & 7;
@@ -1589,7 +1593,7 @@ impl<'a> Dec<'a> {
                 };
                 Some(self.finish(start, pfx, &format!("{mn} {mem}")))
             },
-            // --- INC/DEC ---
+            // INC/DEC
             // /2../7 在 64 位模式下没有编码（见 [`Self::group_fe_ff_name`]）。
             0xFE => {
                 let modrm = self.code.get(self.pos)?;
@@ -1601,7 +1605,7 @@ impl<'a> Dec<'a> {
                     None => Some(self.finish(start, pfx, &self.unknown_consumed(start))),
                 }
             },
-            // --- INC/DEC/ CALL/JMP/PUSH ---
+            // INC/DEC/ CALL/JMP/PUSH
             0xFF => {
                 let modrm = self.code.get(self.pos)?;
                 let reg = (modrm >> 3) & 7;
@@ -1625,7 +1629,7 @@ impl<'a> Dec<'a> {
                     )),
                 }
             },
-            // --- Sign extension ---
+            // Sign extension
             // 本路径的 `op` 已在函数开头 take 过：下面四条以前各带一句 `self.take()`，
             // 那等于**多吞下一条指令的首字节**并把长度报大 1 —— 从这一条起整页错位
             // （残留清单里那批 `4d 11 d8`、`4d c8 49 63 4d`、`4d 19 df`、`4d a0/a8` 零碎
@@ -1642,10 +1646,10 @@ impl<'a> Dec<'a> {
                 Some((self.pos - start, mn.into()))
             },
             0x99 => Some((self.pos - start, "cqo".into())),
-            // --- INT3 ---
+            // INT3
             // inline asm 的 `int3`（`emit_asm_*` 里有发射点）与陷阱填充都走这条。
             0xCC => Some((self.pos - start, "int3".into())),
-            // --- PUSHF/POPF ---
+            // PUSHF/POPF
             0x9C => Some((self.pos - start, "pushfq".into())),
             0x9D => Some((self.pos - start, "popfq".into())),
             // 字符串族：`f3 48 ab`（dcc 自己发射的 rep stos %rax 清零循环）以前没臂，
@@ -1654,16 +1658,16 @@ impl<'a> Dec<'a> {
             // 写法，同一族指令两种拼法就是下一次漂移的起点）。
             // 注意 `op` 已在函数开头 take 过，这里不能再 take。
             op @ (0xA4 | 0xA5 | 0xA6 | 0xA7 | 0xAA | 0xAB | 0xAE | 0xAF) => {
-                Some((self.pos - start, Self::string_op_text(op, &pfx, rex.w)?))
+                Some((self.pos - start, Self::string_op_text(op, pfx, rex.w)?))
             },
-            0xD8..=0xDF => self.decode_x87(start, &pfx, &rex, op),
+            0xD8..=0xDF => self.decode_x87(start, pfx, &rex, op),
             0xF8 => Some((self.pos - start, "clc".into())),
             0xF9 => Some((self.pos - start, "stc".into())),
             0xFA => Some((self.pos - start, "cli".into())),
             0xFB => Some((self.pos - start, "sti".into())),
             0xFC => Some((self.pos - start, "cld".into())),
             0xFD => Some((self.pos - start, "std".into())),
-            // --- Fallback ---
+            // Fallback
             // 唯一兜底出口：整条长度由 [`Dec::unknown_len`] 算完再报 UNKNOWN（方法论
             // ③：不消费完 ModRM+disp+imm 就会把一条指令切成两段残渣）。
             _ => Some(self.unknown_from(start)),
@@ -2505,8 +2509,8 @@ impl<'a> Dec<'a> {
     /// x87 寄存器形（mod=3）读数。`None` = objdump 读 `(bad)`（该编码未定义）。
     ///
     /// 这张表不是按 ISA 手册抄的，是把 `D8..DF × mod=3` 的**全部 512 个组合**交给
-    /// `as` + `objdump -d` 跑一遍再逐格对齐的结果（原始读数见 `docs/wp_disasm.md`，
-    /// 常驻的对账判据是 `decodes_all_x87_space_against_objdump_sweep`）。
+    /// `as` + `objdump -d` 跑一遍再逐格对齐的结果（常驻的对账判据是
+    /// `decodes_all_x87_space_against_objdump_sweep`）。
     /// 两处与手册记忆不同的地方，都以 objdump 为准：
     ///   * `DD E0` 是 `fucom %st(0)`（`ffree` 在 `DD C0`，即 DD/0）；
     ///   * `DF E0` 是 `fnstsw %ax`，只有 rm=0 有定义（rm=1..7 是 `(bad)`）。
@@ -2835,7 +2839,7 @@ impl<'a> Dec<'a> {
     ///   * 字符串族 `a4..=af` 一律**无 ModRM**（`a6` → `cmpsb %es:(%rdi),%ds:(%rsi)`，
     ///     `ae` → `scas %es:(%rdi),%al`），只有 `a8`(imm8) / `a9`(imm32) 带立即数；
     ///   * `90..=97` 是 `xchg eax, r`（无 ModRM）；`e0..=e3` 是 loopne/loope/loop/jecxz
-    ///     的 rel8（2 字节）。
+    ///     rel8（2 字节）。
     fn legacy_opcode_props(op1: u8) -> (bool, usize) {
         match op1 {
             // 无 ModRM、无立即数
@@ -2875,7 +2879,7 @@ impl<'a> Dec<'a> {
     }
 }
 
-/// P9 方案 C: 解码**单条**指令, 返回 (字节长度, GAS 文本).
+/// 解码**单条**指令, 返回 (字节长度, GAS 文本).
 ///
 /// 与 `disassemble_range` 的差别:
 /// - 不打印 labels / directives (那些由 v2 渲染器按 pc 自行查表);

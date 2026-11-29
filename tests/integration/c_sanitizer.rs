@@ -320,8 +320,21 @@ fn ubsan_shift_guard_and_metadata() {
         line.split_whitespace().any(|t| {
             matches!(
                 t,
-                "jb" | "jae" | "jl" | "jge" | "jne" | "je" | "jbe" | "ja" | "jle" | "jg" | "js"
-                    | "jns" | "jo" | "jno" | "jp" | "jnp"
+                "jb" | "jae"
+                    | "jl"
+                    | "jge"
+                    | "jne"
+                    | "je"
+                    | "jbe"
+                    | "ja"
+                    | "jle"
+                    | "jg"
+                    | "js"
+                    | "jns"
+                    | "jo"
+                    | "jno"
+                    | "jp"
+                    | "jnp"
             )
         })
     };
@@ -384,16 +397,10 @@ fn ubsan_shift_guard_and_metadata() {
     }
     let (sym_line, sec) = data_sym.expect("no __dcc_ubsan_data_* object symbol in ELF");
     assert!(
-        matches!(
-            sec.as_str(),
-            ".data" | ".data.rel.local" | ".data.rel.ro" | ".rodata"
-        ),
+        matches!(sec.as_str(), ".data" | ".data.rel.local" | ".data.rel.ro" | ".rodata"),
         "metadata object in unexpected section {sec}: {sym_line}"
     );
-    assert!(
-        !sec.starts_with(".discard"),
-        "metadata must not land in .discard.*: {sym_line}"
-    );
+    assert!(!sec.starts_with(".discard"), "metadata must not land in .discard.*: {sym_line}");
     assert!(
         sym_text.lines().any(|l| l.contains("__dcc_ubsan_type_")),
         "type descriptor object missing:\n{sym_text}"
@@ -500,7 +507,7 @@ fn hwasan_software_tag_path() {
     );
 }
 
-// ---------- unknown sanitizer ----------
+// unknown sanitizer
 
 /// unknown sanitizer: 未知 sanitizer/coverage 名称的负向诊断测试.
 /// dcc 应输出明确 unsupported sanitizer 诊断并拒绝产生目标文件.
@@ -624,7 +631,7 @@ fn sanitizer_host_link_adds_runtime_flags() {
     assert!(run.status.success(), "runtime status: {:?}", run.status.code());
 }
 
-// ====== M27: Linux FORTIFY __builtin___*_chk 链接行为 ======
+// Linux FORTIFY __builtin___*_chk 链接行为
 /// Linux FORTIFY: __builtin___memcpy_chk 应剥离前缀链接到 __memcpy_chk
 #[test]
 #[cfg(unix)]
@@ -652,7 +659,7 @@ fn m27_fortify_memcpy_chk_links_correctly() {
     );
 }
 
-/// M25 增量: PCH (预编译头) 集成测试. 验证 -fpch-create 与
+/// PCH (预编译头) 集成测试. 验证 -fpch-create 与
 /// -fpch-include 两条路径能端到端工作:
 /// 1. 编译 preamble.c 头引用 + 函数体, 用 -fpch-create 生成 PCH.
 /// 2. 编译 main.c 用 -fpch-include 加载 PCH, 验证头宏/typedef
@@ -764,7 +771,6 @@ fn pch_create_then_include_compiles_and_runs() {
 /// PCH 降级: 加载失败应仅输出 warning, 并按普通无 PCH 路径继续。
 #[test]
 fn pch_missing_include_warns_and_compiles() {
-
     let dir = env::temp_dir();
     let source_path = dir.join(format!("dcc-pch-missing-{}.c", std::process::id()));
     let object_path = dir.join(format!("dcc-pch-missing-{}.o", std::process::id()));
@@ -791,7 +797,6 @@ fn pch_missing_include_warns_and_compiles() {
 /// PCH 降级: 写入失败应仅输出 warning, 编译产物仍正常生成。
 #[test]
 fn pch_create_write_failure_warns_and_compiles() {
-
     let dir = env::temp_dir();
     let source_path = dir.join(format!("dcc-pch-writefail-{}.c", std::process::id()));
     let object_path = dir.join(format!("dcc-pch-writefail-{}.o", std::process::id()));
@@ -821,7 +826,6 @@ fn pch_create_write_failure_warns_and_compiles() {
 /// PCH 降级: 预处理错误仍是原错误, 但 PCH 创建跳过以 warning 告知。
 #[test]
 fn pch_create_preproc_error_warns_without_pch() {
-
     let dir = env::temp_dir();
     let source_path = dir.join(format!("dcc-pch-preerr-{}.c", std::process::id()));
     let object_path = dir.join(format!("dcc-pch-preerr-{}.o", std::process::id()));
@@ -846,7 +850,7 @@ fn pch_create_preproc_error_warns_without_pch() {
     let _ = fs::remove_file(&object_path);
 }
 
-/// P1.2: VLA bound UBSAN trap. 编译带 VLA 的代码, 验证
+/// VLA bound UBSAN trap. 编译带 VLA 的代码, 验证
 /// 生成的汇编中插入 `call __ubsan_handle_vla_bound_not_positive`
 /// (LLVM compiler-rt 符号名). runtime 时用户需链接 ubsan
 /// runtime, dcc 只 emit 调用. 测试只验证编译路径
@@ -893,7 +897,7 @@ int main(void) { return f(4); }
     );
 }
 
-/// P1.3: Null deref UBSAN trap. 编译通过指针解引用的代码,
+/// Null deref UBSAN trap. 编译通过指针解引用的代码,
 /// 验证生成的汇编中插入 `call __ubsan_handle_type_mismatch_v1`
 /// (LLVM compiler-rt 符号名). runtime 时用户需链接 ubsan
 /// runtime, dcc 只 emit 调用. 测试只验证编译路径
@@ -931,7 +935,7 @@ int main(void) { int x = 42; return f(&x); }
     );
 }
 
-/// P1.4: Float-cast UBSAN trap. 编译 float→int 强制转换的代码,
+/// Float-cast UBSAN trap. 编译 float→int 强制转换的代码,
 /// 验证生成的汇编中插入 `call __ubsan_handle_float_cast_overflow`
 /// (LLVM compiler-rt 符号名). runtime 时用户需链接 ubsan
 /// runtime, dcc 只 emit 调用. 测试只验证编译路径
@@ -969,7 +973,7 @@ int main(void) { return f(3.14); }
     );
 }
 
-/// P1.5: user-mode ThreadSanitizer path. 编译 TSan-only 代码
+/// user-mode ThreadSanitizer path. 编译 TSan-only 代码
 /// (`-fsanitize=thread`, 不启 address), 验证生成的汇编中插入
 /// libtsan-compatible `__tsan_readN`, 而不是走 KASAN runtime。
 #[test]
@@ -1011,7 +1015,7 @@ int main(void) { int x = 42; return f(&x); }
     );
 }
 
-/// M3.10: Stack canary (-fstack-protector) support.
+/// Stack canary (-fstack-protector) support.
 /// Tests canary prologue/epilogue with ET_EXEC inline exit on failure.
 #[test]
 #[cfg(unix)]
@@ -1035,11 +1039,8 @@ fn m3_10_stack_canary() {
 #[cfg(unix)]
 fn bitfield_rmw_canary() {
     let src = include_str!("../fixtures/c/bitfield_rmw_canary.c");
-    let (out, exe) = run_compile_and_run_flags(
-        "bitfield-rmw-canary",
-        src,
-        &["-fstack-protector=all"],
-    );
+    let (out, exe) =
+        run_compile_and_run_flags("bitfield-rmw-canary", src, &["-fstack-protector=all"]);
     assert!(
         out.status.success(),
         "bitfield_rmw_canary compile failed: {}",
@@ -1053,7 +1054,6 @@ fn bitfield_rmw_canary() {
 /// PCH 损坏内容 (非合法 PCH 格式): 验证 W0401 warning 回退
 #[test]
 fn pch_negative_corrupted_content() {
-
     let dir = std::env::temp_dir();
     let src = dir.join(format!("dcc-pch-corrupt-src-{}.c", std::process::id()));
     let pch = dir.join(format!("dcc-pch-corrupt-{}.pch", std::process::id()));
@@ -1082,7 +1082,6 @@ fn pch_negative_corrupted_content() {
 /// PCH 写入失败 snapshot: 父目录不存在时写 PCH 应发 warning 但不阻塞编译
 #[test]
 fn pch_negative_write_failure_snapshot() {
-
     let dir = std::env::temp_dir();
     let src = dir.join(format!("dcc-pch-wf-src-{}.c", std::process::id()));
     // 路径深层嵌套导致父目录不存在
@@ -1111,9 +1110,7 @@ fn pch_negative_write_failure_snapshot() {
     assert!(!pch.exists(), "PCH file should not be created on write failure");
 }
 
-// ============================================================================
 // depfile/fixdep tests (spaces, backslashes, escaped paths, -MP phony)
-// ============================================================================
 
 /// fixdep 反解析: 路径含空格 (GCC 转义格式) 应正确还原
 #[test]
@@ -1167,7 +1164,6 @@ fn fixdep_skips_mp_phony_targets() {
 /// depfile 反斜杠续行 + 转义路径综合测试
 #[test]
 fn depfile_backslash_continuation_with_escaped_paths() {
-
     let dir = std::env::temp_dir();
     // 创建含空格的目录和文件
     let inc = dir.join(format!("dcc-dep-inc-{}", std::process::id()));
@@ -1243,7 +1239,7 @@ int func(void) {
     let _ = fs::remove_file(&obj_path);
 }
 
-// ----- Incremental compilation (-fcached) tests -----
+// Incremental compilation (-fcached) tests
 
 #[test]
 fn incremental_first_compile_produces_object() {
@@ -1620,7 +1616,6 @@ fn sanitizer_builtin_pie_records_runtime_needed() {
 /// PCH hash mismatch with additional -D flag: 验证 W0400 warning 回退
 #[test]
 fn pch_negative_hash_mismatch_with_define() {
-
     let dir = std::env::temp_dir();
     let header = dir.join(format!("dcc-pch-neg-hdr-{}.h", std::process::id()));
     let src = dir.join(format!("dcc-pch-neg-src-{}.c", std::process::id()));
@@ -1670,7 +1665,6 @@ fn pch_negative_hash_mismatch_with_define() {
 /// PCH 版本不兼容 (模拟旧版本 PCH 魔数): 验证回退路径
 #[test]
 fn pch_negative_version_incompatibility() {
-
     let dir = std::env::temp_dir();
     let src = dir.join(format!("dcc-pch-ver-src-{}.c", std::process::id()));
     let pch = dir.join(format!("dcc-pch-ver-{}.pch", std::process::id()));
@@ -1794,7 +1788,6 @@ fn mmd_excludes_isystem_headers_from_depfile() {
 /// fixdep 文件打开失败应返回非零退出码且不写 stub 输出
 #[test]
 fn fixdep_file_open_failure_exits_nonzero() {
-
     let temp = std::env::temp_dir().join(format!("dcc-fixdep-open-{}", std::process::id()));
     fs::create_dir_all(&temp).expect("create temp");
 
@@ -1883,11 +1876,8 @@ fn gcov_profile_fixture_emits_gcno_and_counts_blocks() {
     let dir = std::env::temp_dir().join(format!("dcc-gcov-fixture-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create gcov temp dir");
-    fs::write(
-        dir.join("profile_gcov.c"),
-        include_str!("../fixtures/c/profile_gcov.c"),
-    )
-    .expect("write fixture");
+    fs::write(dir.join("profile_gcov.c"), include_str!("../fixtures/c/profile_gcov.c"))
+        .expect("write fixture");
 
     let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
         .current_dir(&dir)
@@ -1908,25 +1898,15 @@ fn gcov_profile_fixture_emits_gcno_and_counts_blocks() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // ---- 1) .gcno / .gcovrt.c 产物与内容 ----
+    // 1) .gcno / .gcovrt.c 产物与内容
     let gcno = fs::read(dir.join("profile_gcov.gcno")).expect("应产出 .gcno");
-    assert!(
-        dir.join("profile_gcov.gcovrt.c").exists(),
-        "应产出配对的 gcov 运行时 C"
-    );
+    assert!(dir.join("profile_gcov.gcovrt.c").exists(), "应产出配对的 gcov 运行时 C");
     assert!(dir.join("profile_gcov.o").exists(), "应产出插桩目标文件");
     assert!(gcno.len() > 24, ".gcno 至少应有头部 + 记录, 实际 {}", gcno.len());
-    assert_eq!(
-        &gcno[0..4],
-        &[0x6f, 0x6e, 0x63, 0x67],
-        ".gcno magic 应为 'gcno'"
-    );
+    assert_eq!(&gcno[0..4], &[0x6f, 0x6e, 0x63, 0x67], ".gcno magic 应为 'gcno'");
     let gcno_text = String::from_utf8_lossy(&gcno).into_owned();
     for want in ["profile_gcov.c", "square", "main"] {
-        assert!(
-            gcno_text.contains(want),
-            ".gcno 应记录 {want}, 实际内容: {gcno_text:?}"
-        );
+        assert!(gcno_text.contains(want), ".gcno 应记录 {want}, 实际内容: {gcno_text:?}");
     }
 
     if !tool_exists("cc") {
@@ -1935,7 +1915,7 @@ fn gcov_profile_fixture_emits_gcno_and_counts_blocks() {
         return;
     }
 
-    // ---- 2) 链接运行时并运行: 语义不变, 退出码 == square(3) ----
+    // 2) 链接运行时并运行: 语义不变, 退出码 == square(3)
     let link = Command::new("cc")
         .current_dir(&dir)
         .args([
@@ -1963,13 +1943,9 @@ fn gcov_profile_fixture_emits_gcno_and_counts_blocks() {
         String::from_utf8_lossy(&run.stderr)
     );
 
-    // ---- 3) 解析 .gcda 的逐函数 counter ----
+    // 3) 解析 .gcda 的逐函数 counter
     let gcda = fs::read(dir.join("profile_gcov.gcda")).expect("运行后应产出 .gcda");
-    assert_eq!(
-        &gcda[0..4],
-        &[0x61, 0x64, 0x63, 0x67],
-        ".gcda magic 应为 'gcda'"
-    );
+    assert_eq!(&gcda[0..4], &[0x61, 0x64, 0x63, 0x67], ".gcda magic 应为 'gcda'");
     assert!(gcda.len() > 24, ".gcda 太短: {}", gcda.len());
     // 布局: magic/version/stamp(12) + runs/sums(8) + source(pascal) + 函数记录
     let mut p = 20usize;
@@ -2008,21 +1984,9 @@ fn gcov_profile_fixture_emits_gcno_and_counts_blocks() {
             .map(|(_, cs)| cs.clone())
             .unwrap_or_else(|| panic!(".gcda 缺少函数 {want}: {counters:?}"))
     };
-    assert_eq!(
-        counters.len(),
-        2,
-        "应记录 square/main 两个函数的 counter, 实际: {counters:?}"
-    );
-    assert_eq!(
-        lookup("square"),
-        vec![1u64, 1u64],
-        "square 只被调用一次: 入口/返回块各应计数 1"
-    );
-    assert_eq!(
-        lookup("main")[0],
-        1,
-        "main 入口块应恰好执行一次: {counters:?}"
-    );
+    assert_eq!(counters.len(), 2, "应记录 square/main 两个函数的 counter, 实际: {counters:?}");
+    assert_eq!(lookup("square"), vec![1u64, 1u64], "square 只被调用一次: 入口/返回块各应计数 1");
+    assert_eq!(lookup("main")[0], 1, "main 入口块应恰好执行一次: {counters:?}");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -2092,14 +2056,8 @@ long dup(struct List *p, struct List *q){
             .output()
             .expect("run dcc");
         let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-        assert!(
-            out.status.success(),
-            "sanitizer 插桩不得打爆帧预算（{extra:?}）: {stderr}"
-        );
-        assert!(
-            !stderr.contains("E1133"),
-            "不得出现晚分配预算超出（{extra:?}）: {stderr}"
-        );
+        assert!(out.status.success(), "sanitizer 插桩不得打爆帧预算（{extra:?}）: {stderr}");
+        assert!(!stderr.contains("E1133"), "不得出现晚分配预算超出（{extra:?}）: {stderr}");
     }
     let _ = fs::remove_file(&sp);
     let _ = fs::remove_file(&op);
@@ -2158,11 +2116,7 @@ int main(void) {\n\
         .arg(dir.join(format!("dcc-asan-args-{}.o", std::process::id())))
         .output()
         .expect("link");
-    assert!(
-        link.status.success(),
-        "链接失败: {}",
-        String::from_utf8_lossy(&link.stderr)
-    );
+    assert!(link.status.success(), "链接失败: {}", String::from_utf8_lossy(&link.stderr));
     let run = Command::new(&exe).output().expect("run");
     let _ = fs::remove_file(&sp);
     let _ = fs::remove_file(dir.join(format!("dcc-asan-args-{}.o", std::process::id())));
@@ -2237,24 +2191,14 @@ int main(void){
         .arg(&op)
         .output()
         .expect("link");
-    assert!(
-        link.status.success(),
-        "链接失败: {}",
-        String::from_utf8_lossy(&link.stderr)
-    );
+    assert!(link.status.success(), "链接失败: {}", String::from_utf8_lossy(&link.stderr));
     let run = Command::new(&exe).output().expect("run");
     let stderr = String::from_utf8_lossy(&run.stderr).to_string();
     let _ = fs::remove_file(&sp);
     let _ = fs::remove_file(&op);
     let _ = fs::remove_file(&exe);
-    assert!(
-        !stderr.contains("AddressSanitizer"),
-        "不得把自己的帧内活对象报成红区: {stderr}"
-    );
-    assert!(
-        run.status.success(),
-        "ASan 构建里局部存/取错值或崩溃: stderr={stderr}"
-    );
+    assert!(!stderr.contains("AddressSanitizer"), "不得把自己的帧内活对象报成红区: {stderr}");
+    assert!(run.status.success(), "ASan 构建里局部存/取错值或崩溃: stderr={stderr}");
     assert_eq!(
         String::from_utf8_lossy(&run.stdout).trim(),
         "ok",
@@ -2401,11 +2345,7 @@ int main(void){
         .arg(&op)
         .output()
         .expect("link");
-    assert!(
-        link.status.success(),
-        "链接失败: {}",
-        String::from_utf8_lossy(&link.stderr)
-    );
+    assert!(link.status.success(), "链接失败: {}", String::from_utf8_lossy(&link.stderr));
     let run = Command::new(&exe).output().expect("run");
     let stderr = String::from_utf8_lossy(&run.stderr).to_string();
     let _ = fs::remove_file(&sp);

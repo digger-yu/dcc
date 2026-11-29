@@ -1,6 +1,6 @@
 // G11 + D440: 模板模板形参 (template template parameter) 的**端到端**夹具。
 //
-// 挂载说明 (§7.4-B): 本夹具原先 `#include <vector>` + `#include <deque>`, 而 dcc 的
+// 挂载说明: 本夹具原先 `#include <vector>` + `#include <deque>`, 而 dcc 的
 // std 头注册表 (src/cpp/stdlib/mod.rs 的 STD_HEADERS) 里没有 `deque` —— `#include <deque>`
 // 会以 E0206 "include file not found" 先失败, 把 G11 真正要验的东西 (模板模板形参) 全部
 // 挡住, 使夹具既不是正例也无从判定. 之后它长期只用一枚 std 容器 (`std::vector`) 作第二个

@@ -1,6 +1,6 @@
-/* 「常量存进局部 → 后面拿它当条件读」的**产物级**双向判据（§3.51）。
+/* 「常量存进局部 → 后面拿它当条件读」的**产物级**双向判据。
  *
- * 缺陷现场（`mm/shmem.c::shmem_alloc_and_add_folio`，THP 关闭）：内核先写成
+ * 实测来源（`mm/shmem.c::shmem_alloc_and_add_folio`，THP 关闭）：内核先写成
  *     if (!IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE))
  *             orders = 0;
  *     if (orders > 0) { … if (pages == HPAGE_PMD_NR) BUILD_BUG() … }

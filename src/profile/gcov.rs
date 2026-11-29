@@ -1,6 +1,6 @@
 // src/profile/gcov.rs - GCOV notes (.gcno) + 块/弧计数器
 //
-// 第一性原理: GCOV 用一个静态数组 (每基本块一个 counter) + 一个
+// GCOV 用一个静态数组 (每基本块一个 counter) + 一个
 // "边表" 决定哪些 counter 在跳转时被重置 (见 GCC libgcc/libgcov),
 // 从而用 O(N) 个 counter 计算出 O(E) 条边的执行次数。
 //
@@ -338,7 +338,7 @@ pub fn instrument_program(prog: &mut Program, source_name: &str, cfg: &GcovConfi
             line_counts: HashMap::new(),
         };
         // 插入 counter 自增调用: entry counter 在 body 顶部, 每条语句
-        // 的 counter 插在其正前方。
+        // counter 插在其正前方。
         if cfg.standalone {
             insert_counter_bump(&mut f.body, 0, idx, total_counters, &span);
         } else {
@@ -399,7 +399,13 @@ fn counter_array_decl(total: usize, span: Span) -> Decl {
 }
 
 /// standalone: 把 `__dcc_gcov_counter_inc(idx)` 换成 `__dcc_gcov_counters[idx]++`。
-fn insert_counter_bump(body: &mut Option<crate::ast::Block>, pos: usize, idx: u32, total: usize, span: &Span) {
+fn insert_counter_bump(
+    body: &mut Option<crate::ast::Block>,
+    pos: usize,
+    idx: u32,
+    total: usize,
+    span: &Span,
+) {
     let Some(b) = body else { return };
     let arr = Expr::Ident {
         name: Ident {
@@ -1534,6 +1540,7 @@ mod tests {
                 no_sanitize: vec![],
                 target_clones: vec![],
                 returns_nonnull: false,
+                nonnull_params: Vec::new(),
                 ctor_priority: None,
                 dtor_priority: None,
                 is_retain: false,
@@ -1654,6 +1661,7 @@ mod tests {
                 no_sanitize: vec![],
                 target_clones: vec![],
                 returns_nonnull: false,
+                nonnull_params: Vec::new(),
                 ctor_priority: None,
                 dtor_priority: None,
                 is_retain: false,

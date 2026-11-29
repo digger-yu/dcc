@@ -38,7 +38,7 @@ pub(super) fn term_succs(term: &Terminator) -> Vec<&str> {
 /// Derive predecessor block names from all BB terminators.
 /// Same rationale as `term_succs`: `bb.preds` can become stale.
 ///
-/// 已 pub：P16 的循环识别同样只能从终结符派生前驱 —— `bb.preds` 是构造期缓存，改过
+/// 已 pub：循环识别同样只能从终结符派生前驱 —— `bb.preds` 是构造期缓存，改过
 /// terminator 即脏，另写一份派生逻辑必然与这里漂移。
 pub(super) fn collect_all_preds(func: &Function) -> HashMap<String, Vec<String>> {
     let mut preds: HashMap<String, Vec<String>> = HashMap::new();
@@ -141,10 +141,10 @@ fn dfs_rpo(bb: &str, func: &Function, visited: &mut HashSet<String>, order: &mut
 
 /// 结构不变式检查: SSA IR 里每个被引用的名字都必须有定义。
 ///
-/// 为什么需要一个「自己检查自己」的函数: 删除指令的 pass (值编号、死代码消除) 都是
+/// 自检谓词的用途: 删除指令的 pass (值编号、死代码消除) 都是
 /// 「改写引用 + 删除定义」两步动作, 其中任一步因guards/去重而被跳过时, 留下的就是
 /// 指向已删定义的悬空引用 —— 重建后表现为读一个从未赋值的临时名/槽位, 是**静默**错值。
-/// 本轮 GVN 就因「拒绝第二次改写同一源名但仍记录删除」造出过 `if (_tbin_2)` 这种引用。
+/// GVN 曾因「拒绝第二次改写同一源名但仍记录删除」造出过 `if (_tbin_2)` 这种引用。
 /// 把它做成可调用的谓词, 单测就能把该不变式长期钉住。
 pub(super) fn dangling_refs(func: &Function) -> Vec<String> {
     let mut defined: HashSet<String> = HashSet::new();
@@ -227,7 +227,7 @@ pub(super) fn duplicate_ssa_defs(func: &Function) -> Vec<String> {
 ///
 /// 为什么必须由本函数统一维护: `preds`/`succs` 是在接线时逐个 `push` 上去的, 而任何
 /// 改写 terminator 的动作 (for 循环的旋转、`lower_switches_in_func`、SCCP 的常量 switch
-/// 折叠、P19 跳转穿线) 都**不会**同步它们。而 `find_loop_body_multi` 这类分析又是沿
+/// 折叠、跳转穿线) 都**不会**同步它们。而 `find_loop_body_multi` 这类分析又是沿
 /// `preds` 反向走的 —— 读到的就是旧边。实测后果不是「少优化一点」而是重建出错:
 /// `for (...) { if (i==1) continue; ... }` 的回边被发成空的 `if (i<n) {}`, 循环一次也不跑。
 /// 本模块开头 `term_succs` / `collect_all_preds` 的注释早就写明「preds 会陈旧」,
@@ -256,7 +256,7 @@ pub(super) fn term_succs_pub(term: &Terminator) -> Vec<String> {
 ///
 /// 已 pub：「在环内」与「受头支配」不是同一个关系 —— 循环出口也受头支配
 /// （实测 `while.end` 的支配集含 `while.cond`），拿支配关系当环内判据会把出口
-/// 误当成环内后继，然后把整个 `while` 形态错拒。P16 的循环识别必须用这里的结果；
+/// 误当成环内后继，然后把整个 `while` 形态错拒。循环识别必须用这里的结果；
 /// 另写一份自然循环收集只会与这里漂移。
 ///
 /// 返回值按名字排序: 调用方会用它决定 phi 插入序, 直接 `HashSet::into_iter()`
@@ -431,8 +431,9 @@ pub(super) fn compute_ipdoms(func: &Function) -> HashMap<String, String> {
     let mut visited: HashSet<&str> = HashSet::new();
     visited.insert(EXIT);
     let mut stack: Vec<(&str, usize)> = vec![(EXIT, 0)];
-    loop {
-        let Some(&(n, idx)) = stack.last() else { break };
+    // `last().copied()`：`(&str, usize)` 是 Copy，先取值再匹配，循环体里
+    // `stack.last_mut()` / `stack.pop()` 就不会和循环条件里的借用打架。
+    while let Some((n, idx)) = stack.last().copied() {
         let children: &[&str] = match rev.get(n) {
             Some(v) => v.as_slice(),
             None => &[],
@@ -481,7 +482,7 @@ pub(super) fn compute_ipdoms(func: &Function) -> HashMap<String, String> {
                 }
                 cand = Some(match cand {
                     None => *p,
-                    Some(x) => intersect_post_dom(x, *p, &idom, &num),
+                    Some(x) => intersect_post_dom(x, p, &idom, &num),
                 });
             }
             if let Some(d) = cand {

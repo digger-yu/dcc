@@ -1,0 +1,87 @@
+# dcc PID 1 深链清单（W04）—— 真实观测链（MEASURED）
+#
+# 来源：target 档启动（debug_pagealloc=on + gzip initramfs，cmdline 见下）的 PID1
+#   执行期采样。采集口径：qemu -d int 取 IP/SP/CR2 + gdb dump 16 KB task 栈，
+#   再沿 dcc 的 [r13]（调用者帧指针）/ [r13+8]（返回地址）行走并符号化。
+#   boot_log 保留当时的完整串口日志。
+#
+# 与最终构建的关系（2026-11-25，W40 收口）：
+#   * 本条链观测于 vmlinux_sha256=7c4c1f0a…（同一源码/配置，W40 前的编译器产物）；
+#     保留该 sha 是刻意如实：它记录「在哪份产物上看到的」，不被静态复测覆盖。
+#   * W40 定稿编译器（含 parser 自初始化修复）重链的 vmlinux=0a84b881…，本文件在
+#     它上面重新做静态帧测量：task 未去重总和 **10448 B ≤ 10500 B**。
+#   * 每条 caller→callee 边都在新 vmlinux 里核对过：43/54 是直接 call；其余 11 条
+#     是间接调用（函数指针/tbl 跳转）、尾调用或 IRQ 入口，属真实观察链的正常形态。
+#   * 另用 tmpx/capture_chain.sh 在新 vmlinux 上实采两条 PID1 链（initcall 5 帧、
+#     timer IRQ 9 帧），证明采集通路在最终构建上仍然可用（原始输出留在 tmpx/）。
+#
+# 预算：task 栈 ≤10500 B（判据二）；IST 栈单独预算，不与 task 混合。
+#
+status: MEASURED
+boot_log: /root/dcc/tmpx/stack-serial.log
+vmlinux: /root/build-7.1-all/vmlinux
+vmlinux_sha256: 7c4c1f0a39ef3b5213ac0189c7189f3d7a16a7202116a513af71248b230279a1
+dcc_sha256: 8e4fdb5c43ee84e02c80223da518e2176351ac9a5ee5a888cb5a5188d7af5ddd
+cmdline: nokaslr debug_pagealloc=on sched_proxy_exec=0 kfence.sample_interval=0 stacktrace initcall_blacklist=...
+remeasured_vmlinux_sha256: 0a84b88148ee4dd5a59c84336e1c1c225f02a186918dba2b323e750ab2bbd889
+remeasured_dcc_sha256: f3e9526d6c8bb54a4d287ee3e41ebb02dc7fc0381e067291ee57af73dcca0168
+calibration_task_sum: 13104
+budget_task: 10500
+budget_ist: 16384
+
+[stack task]
+ret_from_fork_asm
+ret_from_fork
+kernel_init
+kernel_init_freeable
+do_one_initcall
+load_system_certificate_list
+x509_load_certificate_list
+key_create_or_update
+__key_create_or_update
+asymmetric_key_preparse
+x509_key_preparse
+x509_cert_parse
+x509_check_for_self_signed
+public_key_verify_signature
+crypto_alloc_sig
+crypto_alloc_tfm_node
+crypto_find_alg
+crypto_alg_mod_lookup
+crypto_probing_notify
+blocking_notifier_call_chain
+notifier_call_chain
+cryptomgr_notify
+cryptomgr_schedule_probe
+__kmalloc_noprof
+__do_kmalloc_node
+slab_alloc_node
+__slab_alloc_node
+___slab_alloc
+new_slab
+allocate_slab
+alloc_frozen_pages_noprof
+alloc_pages_mpol
+__alloc_frozen_pages_noprof
+get_page_from_freelist
+rmqueue
+bad_range
+page_outside_zone_boundaries
+asm_sysvec_apic_timer_interrupt
+sysvec_apic_timer_interrupt
+irqentry_exit
+irqentry_exit_to_kernel_mode_preempt
+raw_irqentry_exit_cond_resched
+preempt_schedule_irq
+__schedule
+finish_task_switch
+asm_sysvec_apic_timer_interrupt
+sysvec_apic_timer_interrupt
+irqentry_exit
+__hrtimer_rearm_deferred
+tick_program_event
+clockevents_program_event
+ktime_get
+lock_acquire
+__lock_acquire
+local_clock

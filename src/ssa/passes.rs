@@ -1,4 +1,4 @@
-// src/ssa/passes.rs - M16 优化 pass 集合
+// src/ssa/passes.rs - 优化 pass 集合
 //
 // 全部 pass 在新 SSA IR 上工作 (`crate::ssa`)。返回 `true` 表示该 pass 改了 IR,
 // 调度器 (`Pipeline::run`) 用来决定是否需要再跑一次上游 pass。
@@ -14,7 +14,7 @@
 //   P8  loop_tiling                 - 已删除 (伪实现, 见下文说明)
 //   P9  loop_interchange            - 已删除 (伪实现, 见下文说明)
 //   P10 tail_call_optimization      - TCO
-//   P11 (已删除) 函数属性传播      - 热/冷/noreturn 由后端直读 AST 属性, 见下文 P11 注释
+//   P11 (已删除) 函数属性传播      - 热/冷/noreturn 由后端直读 AST 属性, 见下文说明
 //   P12 (已删除) 寄存器分配        - hint 对机器码零影响且误报 changed, 见下文 P12 注释
 //   P12b ubsan_ir_instrument        - UBSAN 在 IR 层插桩
 //   P13 (已删除) alias_set          - 三档判别只被自己的单测调用，无产物消费者
@@ -31,7 +31,7 @@ use crate::ast::{
     BinOp, BlockItem, Decl, Designator, Expr, FuncDecl, InitItem, QualType, Stmt, Type, UnOp,
 };
 use crate::diagnostics::Span;
-use crate::ssa::{ordered_block_names, Function, Inst, InstKind, Operand, SsaVar, Terminator};
+use crate::ssa::{ordered_block_names, Function, Inst, InstKind, Operand, Phi, SsaVar, Terminator};
 
 /// 调度 pipeline 入口: 在 -O2 / -O3 时由 `opt::optimize` 调用。
 ///
@@ -40,20 +40,31 @@ pub fn run(func: &mut Function, level: u8) {
     run_with_opts(func, level, true);
 }
 
-/// 带完整选项的 pipeline 入口。
-/// 参数 `_strict_aliasing` 目前**无人消费**：它的唯一消费者是已删的 P4 别名分析
-/// （strict=false 时把所有指针归同一 alias set）。CLI 依旧接受
-/// `-fno-strict-aliasing`/`-fstrict-aliasing`（脚本与内核构建在传这两个标志），
-/// 删掉它们会是用户可见的 API 变更，不在本项范围。将来接 TBAA 消费者时直接
-/// 用回这个名字即可。
-///
-/// 「不默默无效」现在由 CLI 层守：`-fstrict-aliasing` 会发一条警告（用户要的优化
-/// 不存在），而 `-fno-strict-aliasing` 仍静默接受（它要求的保守行为就是现状）。
-/// 判据见 integration 用例 `fstrict_aliasing_is_reported_as_inert_but_fno_is_silent`。
-pub fn run_with_opts(func: &mut Function, level: u8, _strict_aliasing: bool) {
+/// `strict_aliasing` 只被成员存储转发用于排除不兼容结构体之间的别名；其它内存访问仍保守处理。
+pub fn run_with_opts(func: &mut Function, level: u8, strict_aliasing: bool) {
+    run_with_opts_inner(func, level, strict_aliasing, None);
+}
+
+pub(crate) fn run_with_opts_and_return_ranges(
+    func: &mut Function,
+    level: u8,
+    strict_aliasing: bool,
+    return_ranges: &HashMap<String, SsaReturnRange>,
+) {
+    run_with_opts_inner(func, level, strict_aliasing, Some(return_ranges));
+}
+
+fn run_with_opts_inner(
+    func: &mut Function,
+    level: u8,
+    strict_aliasing: bool,
+    return_ranges: Option<&HashMap<String, SsaReturnRange>>,
+) {
     if level < 2 {
         return;
     }
+    // 本函数的 SSA 迭代记账（`DCC_PASS_COUNT=1` 才累计）。
+    let metrics = crate::pass_metrics::function_enter(func.blocks.len());
     // P16 软件流水：**必须在其它改写循环的 pass 之前跑**。放到管线末尾时实测产物
     // 与关闭时逐字节相同（-O2 下一个循环也没流水）：ivop / GVN / SCCP / 展开 / 分块
     // 早就把归纳变量链与 latch 改成了分类器不认识的形状。流水本身要重建循环结构
@@ -96,14 +107,16 @@ pub fn run_with_opts(func: &mut Function, level: u8, _strict_aliasing: bool) {
     // 字段的 MemberLoad 折叠成该名 (拷贝传播), 让 `if(c) a.x=i; else a.x=i; if(a.x!=i)`
     // 里的 a.x 变 i。必须排在 VRP 之前: 折叠出的 `i != i` 由 VRP 折恒假、jt/dbe 删除死调用。
     if !ssa_dbg_off("msf") {
-        crate::pass_probe::probe_fn("ssa.msf", || member_store_forward(func));
+        crate::pass_probe::probe_fn("ssa.msf", || member_store_forward(func, strict_aliasing));
     }
     // P15b VRP: SCCP 已把能折的常量落到位 (且 eval_binop 不折比较, 正是 vrp13.c
     // 一类"区间可证但非常量"的条件缺的那一环)。VRP 在此把区间事实沿边传播,
     // 只把可证恒定的 Branch cond 写成 Operand::Int; 死块/死调用由随后的
     // P19 穿线 + P18/P20 die/dbe 收尾。只改条件操作数, 不改 CFG, 形状与 SCCP 同构。
     if !ssa_dbg_off("vrp") {
-        crate::pass_probe::probe_fn("ssa.vrp", || value_range_propagation(func));
+        crate::pass_probe::probe_fn("ssa.vrp", || {
+            value_range_propagation_with_ranges(func, return_ranges)
+        });
     }
     // P17 GVN: SCCP 已把能折的常量落到位, 值编号因此能多归一一批同形计算。
     if !ssa_dbg_off("gvn") {
@@ -134,6 +147,10 @@ pub fn run_with_opts(func: &mut Function, level: u8, _strict_aliasing: bool) {
     // 控制流但会改变块内容)。`rebuild_block` 与 `find_loop_body_multi` 沿 `preds` 走,
     // 所以管线**结束前必须刷一次 CFG 缓存**, 否则重建拿到的是旧边。
     refresh_cfg_caches(func);
+    // 结束本函数记账；debug 构建在这里断言块访问次数上界，release 不断言。
+    crate::pass_metrics::function_leave(metrics);
+    // SSA 每函数往返后再检查一次 RSS（大 TU 的主要增长点）。
+    crate::debug::rss_budget_check("ssa");
 }
 
 /// P16 软件流水的执行入口：对每个候选头跑闸门，通过就落地。
@@ -148,6 +165,13 @@ pub fn run_pipelining(func: &mut Function) -> bool {
             continue;
         }
         headers.push(name);
+    }
+    // 候选头必须**真有回边**：循环出口块现在也会带出口 phi，只按「有 phi」筛会把
+    // 它们送进闸门，白算一遍支配集并制造「没有回边」的噪声拒因。无 phi 的函数
+    // 在这里提前结束，不必为这条筛选付一次支配集计算。
+    if !headers.is_empty() {
+        let doms = crate::ssa::compute_dominators(func);
+        headers.retain(|h| crate::ssa::pipelining::is_loop_header(func, h, &doms));
     }
     let mut changed = false;
     // 诊断窗口：流水的错值只在真实管线里出现，单测看的是未经其它 pass 的 SSA，
@@ -190,17 +214,15 @@ pub fn run_pipelining(func: &mut Function) -> bool {
     changed
 }
 
-/// 临时诊断用: `DCC_SSA_OFF=dse,gvn,jt,die,dbe` 逐个关掉本轮新增的 pass 以二分定位。
+/// 临时诊断用: `DCC_SSA_OFF=dse,gvn,jt,die,dbe` 逐个关掉新增的 pass 以二分定位。
 pub fn ssa_dbg_off(name: &str) -> bool {
     std::env::var("DCC_SSA_OFF")
         .map(|v| v.split(',').any(|s| s.trim() == name))
         .unwrap_or(false)
 }
 
-// =====================================================================
 // P1. 跨函数 DCE - 简化: 在 driver 层基于 call graph 做; 本函数仅做
 //      函数内未使用指令裁剪 + 死 BB 消除
-// =====================================================================
 
 /// 函数内死代码: 移除产生但未使用的 pure 指令 (保守: 仅删除 dest 无后续
 /// 引用的 Binop/Unary/Cast/Select, 不动 Store/Call/Load)。
@@ -321,9 +343,7 @@ pub fn dead_bb_elim(func: &mut Function) -> bool {
     func.blocks.len() != before
 }
 
-// =====================================================================
 // P2. 强度削减
-// =====================================================================
 
 /// `i * 2^N`  -> `i << N` ; `i / 2^N` -> `i >> N` (仅无符号)。
 /// Mul→Shl 对有符号/无符号均安全; Div→Shr 仅对无符号类型执行,
@@ -419,9 +439,7 @@ fn const_pow2(o: &Operand) -> Option<u32> {
     None
 }
 
-// =====================================================================
 // P3. 归纳变量优化
-// =====================================================================
 
 /// 识别 for 循环里的 `i * C` 与 `i + K` 模式, 把乘法换成对 i 的步长调整。
 /// 真正的归纳变量检测: 找到循环回边中定义的变量 (induction var),
@@ -487,9 +505,7 @@ fn find_induction_vars(func: &Function) -> HashSet<String> {
     ivs
 }
 
-// =====================================================================
 // P5. 指令调度 (list scheduling within basic block)
-// =====================================================================
 
 /// 在每个 BB 内做局部 list scheduling。调度器显式建模 SSA def-use、
 /// 内存顺序和 inline asm clobber：`memory` clobber 只作为内存屏障，
@@ -894,9 +910,7 @@ fn asm_constraints_touch_memory(constraints: &[String]) -> bool {
     constraints.iter().any(|c| c.contains('m'))
 }
 
-// =====================================================================
 // P8 循环分块 / P9 循环交换 —— 已删除 (伪实现会静默误编译)
-// =====================================================================
 //
 // 两个旧 pass 都只按 **BB 名字** 猜测循环形态，且都不产生真实变换：
 //
@@ -916,9 +930,7 @@ fn asm_constraints_touch_memory(constraints: &[String]) -> bool {
 // 变量边界形态的误编译，缺口记录见 `docs/missing_features.md`)，
 // 保留“看起来在做”的伪实现只会把错值交给后端，故删。追踪项: P9/P10。
 
-// =====================================================================
 // P10. TCO (Tail Call Optimization)
-// =====================================================================
 
 /// 检测函数末尾 `return f(...)` 形式: 如果 `f` 名字与当前函数相同,
 /// 将尾递归调用转换为跳转到函数入口 BB (用 goto start 代替 call + ret)。
@@ -974,9 +986,7 @@ pub fn tail_call_optimization(func: &mut Function) -> bool {
     true
 }
 
-// =====================================================================
 // P11. 函数属性 (cold / hot / noreturn) —— 不在本层做
-// =====================================================================
 //
 // 旧 P11 `function_attribute_propagation` 在 entry BB 顶端伪造三条
 // `Store{e: SymAddr("__dcc_section_cold"), src: 1}` / `__dcc_section_hot` /
@@ -992,9 +1002,7 @@ pub fn tail_call_optimization(func: &mut Function) -> bool {
 // `f.body` —— SSA 层的属性位改动本来就不会回到 AST。因此正确做法不是「把 hint
 // 发对」, 而是删掉这个 pass: 它既改不动真源, 又在产物里造了一条会崩的写。
 
-// =====================================================================
 // P12. 寄存器分配 —— 占位实现已删, 真正的分配不属本层
-// =====================================================================
 //
 // 旧 P12 在 entry BB 塑一条 `Store{e: SymAddr("__dcc_regalloc_done"), src: <统计量>}`
 // 并 `return true`。三件事同时不成立:
@@ -1015,9 +1023,7 @@ pub fn tail_call_optimization(func: &mut Function) -> bool {
 // 删而非留的理由: 不影响产物的 pass 不叫「已完成」, 叫死代码; 而它的区间计算与扫描
 // 算法已在 git 历史里, 后端重写时可直接取回。本文件的头注释同步修正了 P12 的条目。
 
-// =====================================================================
 // P12b. UBSAN IR 层插桩
-// =====================================================================
 
 /// UBSAN IR 层插桩: 在优化后的 SSA IR 上扫描可能产生未定义行为的
 /// 指令, 插入运行时检查 guard。与 AST 层 sanitizer 互补:
@@ -1164,9 +1170,7 @@ fn ubsan_kind_hash(kind: &str) -> i128 {
     hash as i128
 }
 
-// =====================================================================
 // P14. Speculative execution
-// =====================================================================
 
 /// 投机执行: 把「分支条件真正需要、且提前求值不新增可观察行为」的纯计算提到 BB 顶端,
 /// 让分支尽早算出 (在本块内把这条链上提, 后端便能尽早发分支)。
@@ -1327,7 +1331,7 @@ fn slice_is_movable(insts: &[Inst], picked: &HashSet<usize>) -> bool {
             // 4. 上提项的 dest 被被跨过指令以**同名 SSA** 读写 (版本级冲突)。
             if let Some(d) = &insts[i].dest {
                 let dn = d.name();
-                if j_uses.iter().any(|u| *u == dn) {
+                if j_uses.contains(&dn) {
                     return false;
                 }
             }
@@ -1349,9 +1353,7 @@ fn may_trap(kind: &InstKind) -> bool {
     }
 }
 
-// =====================================================================
 // P15. SCCP (Sparse Conditional Constant Propagation)
-// =====================================================================
 
 /// 简化版 SCCP: 单函数内, 对每个 SSA 值维护 lattice { Undef, Const(v), Top }。
 /// 工作流:
@@ -1385,10 +1387,14 @@ pub fn sparse_conditional_constant_propagation(func: &mut Function) -> bool {
     while changed && iter < 16 {
         changed = false;
         iter += 1;
+        // 一次不动点迭代 = 一轮整树扫描（SCCP 最多 16 轮，这是「同一块被
+        // 访问 >2 次即 panic」那条判据会误报的地方）。
+        crate::pass_metrics::round();
         for bb_name in &sweep_order {
             let Some(b) = func.blocks.get(bb_name) else {
                 continue;
             };
+            crate::pass_metrics::block_visit();
             for inst in &b.insts {
                 let v = match &inst.kind {
                     InstKind::Bin { op, l, r } => {
@@ -1549,9 +1555,7 @@ pub fn sparse_conditional_constant_propagation(func: &mut Function) -> bool {
     modified
 }
 
-// =====================================================================
 // P15b. VRP (Value Range Propagation)
-// =====================================================================
 
 /// 闭整数区间 `[lo, hi]`（恒有 `lo <= hi`；永不用"空区间"表达不可达）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1594,6 +1598,59 @@ fn vrp_full_range(ty: &Type) -> Option<VrpRange> {
     })
 }
 
+pub(crate) struct SsaReturnRange {
+    ret_ty: Type,
+    range: VrpRange,
+}
+
+fn single_param_return_range(f: &FuncDecl) -> Option<SsaReturnRange> {
+    if f.is_nested
+        || f.is_naked
+        || f.is_weak
+        || f.returns_twice
+        || f.alias_name.is_some()
+        || f.ifunc_resolver.is_some()
+        || (f.is_inline && !f.is_static)
+    {
+        return None;
+    }
+    let [BlockItem::Stmt(Stmt::Return {
+        val: Some(Expr::Ident { name, ty, .. }),
+        ..
+    })] = f.body.as_ref()?.items.as_slice()
+    else {
+        return None;
+    };
+    let param = f
+        .params
+        .iter()
+        .find(|p| p.name.as_ref().is_some_and(|n| n.name == name.name))?;
+    // DCC 的 Char 按有符号处理；_Bool 的真实值域是 0/1，不能借用这里的 8 位全域。
+    if ty != &param.ty || matches!(&param.ty, Type::Bool) || matches!(&f.ret_ty, Type::Bool) {
+        return None;
+    }
+    let range = vrp_full_range(&param.ty)?;
+    let ret_range = vrp_full_range(&f.ret_ty)?;
+    // 只在返回转换不改变任一参数值时才保留区间；截断与符号环绕先不摘要。
+    if range.lo < ret_range.lo || range.hi > ret_range.hi {
+        return None;
+    }
+    Some(SsaReturnRange {
+        ret_ty: f.ret_ty.clone(),
+        range,
+    })
+}
+
+pub(crate) fn direct_return_ranges(prog: &crate::ast::Program) -> HashMap<String, SsaReturnRange> {
+    prog.decls
+        .iter()
+        .filter_map(|d| match d {
+            Decl::Func(f) => single_param_return_range(f).map(|range| (f.name.name.clone(), range)),
+            _ => None,
+        })
+        .collect()
+}
+
 type VrpMap = HashMap<String, VrpRange>;
 
 /// 两个范围表的并（hull）：只在任一边出现的键上保留（缺省 = 全区间）。
@@ -1604,9 +1661,85 @@ fn vrp_hull(a: VrpRange, b: VrpRange) -> VrpRange {
     }
 }
 
+/// 分支内赋值在合并后仍沿用较高版本号；其值可能来自该定义，也可能来自此前版本。
+fn vrp_implicit_merge_range(
+    v: &SsaVar,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+    var_table: &HashMap<String, SsaVar>,
+    known_names: &HashSet<String>,
+    return_ranges: Option<&HashMap<String, SsaReturnRange>>,
+    depth: u8,
+) -> Option<VrpRange> {
+    if v.version == 0 || depth > 16 {
+        return None;
+    }
+    let full = vrp_full_range(&v.ty)?;
+    let kind = defs.get(&v.name())?;
+    let mut defined_map = m.clone();
+    for input in operand_uses(kind) {
+        if defined_map.contains_key(&input) {
+            continue;
+        }
+        let Some(previous) = var_table.get(&input) else {
+            continue;
+        };
+        if let Some(range) = vrp_implicit_merge_range(
+            previous,
+            &defined_map,
+            defs,
+            var_table,
+            known_names,
+            return_ranges,
+            depth + 1,
+        ) {
+            defined_map.insert(input, range);
+        }
+    }
+    let defined = vrp_eval_inst_range(kind, &defined_map, &v.ty, defs, known_names, return_ranges)?
+        .meet(full);
+    if defined.is_empty() {
+        return None;
+    }
+    let mut hull = defined;
+    for version in 0..v.version {
+        let name = if version == 0 {
+            v.base.clone()
+        } else {
+            format!("{}.{}", v.base, version)
+        };
+        let Some(previous) = var_table.get(&name) else {
+            continue;
+        };
+        if previous.ty != v.ty {
+            return None;
+        }
+        let range = m
+            .get(&name)
+            .copied()
+            .or_else(|| {
+                vrp_implicit_merge_range(
+                    previous,
+                    m,
+                    defs,
+                    var_table,
+                    known_names,
+                    return_ranges,
+                    depth + 1,
+                )
+            })?
+            .meet(full);
+        if range.is_empty() {
+            return None;
+        }
+        hull = vrp_hull(hull, range);
+    }
+    Some(hull)
+}
+
 /// P15b. VRP: 对每个 SSA 名维护闭整数区间，沿 CFG 做**边敏感**前向数据流，
 /// 在 Branch 的真/假出边对比较操作数做反向精化；不动点后把可证恒为 0 / 恒非 0
-/// 的 `Branch{cond}` 写成 `Operand::Int`。死块与死调用的删除交给既有的
+/// `Branch{cond}` 写成 `Operand::Int`。死块与死调用的删除交给既有的
 /// P19 jump_threading + P18/P20 die/dbe —— 本 pass **只改分支条件操作数**，
 /// 不替换任何普通操作数、不改 CFG 拓扑（与 SCCP 制造过的形状同构）。
 ///
@@ -1614,14 +1747,33 @@ fn vrp_hull(a: VrpRange, b: VrpRange) -> VrpRange {
 /// `eval_binop` 不折比较（正是 vrp13.c 一类"区间可证但非常量"的条件缺的一环）；
 /// 折出的常量条件紧接着被 jt → die → dbe 消费，链路无需新代码。
 pub fn value_range_propagation(func: &mut Function) -> bool {
+    value_range_propagation_with_ranges(func, None)
+}
+
+fn value_range_propagation_with_ranges(
+    func: &mut Function,
+    return_ranges: Option<&HashMap<String, SsaReturnRange>>,
+) -> bool {
     let defs = collect_defs(func);
     let ty_map = build_ssa_type_map(func);
+    let var_table = collect_var_table(func);
+    let known_names: HashSet<String> = ty_map.keys().cloned().collect();
 
-    // phi dest 一律不跟踪（保守）：汇合值不在本 pass 的射程内。
     let mut phi_dests: HashSet<String> = HashSet::new();
+    let mut phi_bases: HashSet<String> = HashSet::new();
+    let mut phi_incoming: HashMap<String, Vec<String>> = HashMap::new();
+    let mut phi_steps: HashMap<String, i128> = HashMap::new();
+    let doms = crate::ssa::cfg::compute_dominators(func);
     for bb in func.blocks.values() {
         for phi in &bb.phis {
             phi_dests.insert(phi.dest.name());
+            phi_bases.insert(phi.dest.base.clone());
+            let Some(step) = vrp_loop_phi_step(phi, &bb.name, &doms, &defs, &ty_map) else {
+                continue;
+            };
+            phi_incoming
+                .insert(phi.dest.name(), phi.incoming.iter().map(|(src, _)| src.name()).collect());
+            phi_steps.insert(phi.dest.name(), step);
         }
     }
 
@@ -1638,7 +1790,13 @@ pub fn value_range_propagation(func: &mut Function) -> bool {
         }
     }
     while let Some(n) = work.pop() {
-        if let Some(kind) = defs.get(&n) {
+        if let Some(inputs) = phi_incoming.get(&n) {
+            for u in inputs {
+                if tracked.insert(u.clone()) {
+                    work.push(u.clone());
+                }
+            }
+        } else if let Some(kind) = defs.get(&n) {
             for u in operand_uses(kind) {
                 if tracked.insert(u.clone()) {
                     work.push(u);
@@ -1646,13 +1804,17 @@ pub fn value_range_propagation(func: &mut Function) -> bool {
             }
         }
     }
-    tracked.retain(|n| !phi_dests.contains(n) && ty_map.get(n).and_then(vrp_full_range).is_some());
+    tracked.retain(|n| {
+        (!phi_dests.contains(n) || phi_incoming.contains_key(n))
+            && ty_map.get(n).and_then(vrp_full_range).is_some()
+    });
     if tracked.is_empty() {
         return false;
     }
 
     let preds = preds_from_terminators(func);
     let order = rpo_order(func);
+    let reachable: HashSet<String> = order.iter().cloned().collect();
 
     // edge[(pred,succ)] = pred 的 out 沿该边精化后的范围表；out_map 供折叠用。
     let mut edge: HashMap<(String, String), VrpMap> = HashMap::new();
@@ -1668,8 +1830,16 @@ pub fn value_range_propagation(func: &mut Function) -> bool {
                 continue;
             };
             // in = 各前驱出边的**并**（区间传播是 may 分析: 值可来自任一路径，
-            // 故用 hull 而非交集）。某前驱缺该名 ⇒ 该路径可取任意值 ⇒ 记全区间。
-            let ps = preds.get(bb_name).cloned().unwrap_or_default();
+            // 故用 hull 而非交集）。缺该名通常取全区间；分支内版本可按定义与此前版本合并。
+            // 不可达前驱没有真实入边，不能把缺失值当成全区间。
+            let ps = preds
+                .get(bb_name)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|pred| reachable.contains(pred))
+                .collect::<Vec<_>>();
+            let empty = VrpMap::new();
             let mut cur: VrpMap = HashMap::new();
             for p in &ps {
                 let ep = edge.get(&(p.clone(), bb_name.clone()));
@@ -1677,12 +1847,98 @@ pub fn value_range_propagation(func: &mut Function) -> bool {
                     let Some(full) = ty_map.get(x).and_then(vrp_full_range) else {
                         continue;
                     };
-                    let r = ep.and_then(|e| e.get(x).copied()).unwrap_or(full);
+                    let r = ep
+                        .and_then(|e| e.get(x).copied())
+                        .or_else(|| {
+                            // phi 基名在重建后共享同一可变量，循环内的旧版本可能已被 phi 更新。
+                            var_table
+                                .get(x)
+                                .filter(|v| v.version > 0 && !phi_bases.contains(&v.base))
+                                .and_then(|v| {
+                                    vrp_implicit_merge_range(
+                                        v,
+                                        ep.unwrap_or(&empty),
+                                        &defs,
+                                        &var_table,
+                                        &known_names,
+                                        return_ranges,
+                                        0,
+                                    )
+                                })
+                        })
+                        .unwrap_or(full);
                     let slot = cur.entry(x.clone()).or_insert(r);
                     *slot = vrp_hull(*slot, r);
                 }
             }
-            let out = vrp_transfer(&cur, &bb.insts, &tracked);
+            for phi in &bb.phis {
+                let name = phi.dest.name();
+                if !tracked.contains(&name) {
+                    continue;
+                }
+                let Some(full) = ty_map.get(&name).and_then(vrp_full_range) else {
+                    continue;
+                };
+                let incoming_range = |src: &SsaVar, pred: &String| {
+                    edge.get(&(pred.clone(), bb_name.clone()))
+                        .and_then(|ep| {
+                            if src.ty == phi.dest.ty {
+                                ep.get(&src.name())
+                                    .copied()
+                                    .or_else(|| vrp_full_range(&src.ty))
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(full)
+                };
+                let mut merged: Option<VrpRange> = None;
+                let mut entry: Option<VrpRange> = None;
+                let mut back_lo = None;
+                for (src, pred) in &phi.incoming {
+                    let incoming = incoming_range(src, pred);
+                    merged = Some(match merged {
+                        Some(r) => vrp_hull(r, incoming),
+                        None => incoming,
+                    });
+                    if !crate::ssa::cfg::is_back_edge(pred, bb_name, &doms) {
+                        entry = Some(match entry {
+                            Some(r) => vrp_hull(r, incoming),
+                            None => incoming,
+                        });
+                    } else {
+                        back_lo = Some(back_lo.map_or(incoming.lo, |lo: i128| lo.min(incoming.lo)));
+                    }
+                }
+                if let Some(mut r) = merged {
+                    if let (Some(entry), Some(step)) = (entry, phi_steps.get(&name).copied()) {
+                        if is_unsigned_ty(&phi.dest.ty) {
+                            // 只有入口与回边都不会下溢时，递减循环的入口上界才继续成立。
+                            if let Some(decrement) = step.checked_neg() {
+                                if entry.lo >= decrement
+                                    && back_lo.is_some_and(|lo| lo >= decrement)
+                                {
+                                    r = r.meet(VrpRange {
+                                        lo: full.lo,
+                                        hi: entry.hi,
+                                    });
+                                }
+                            }
+                        } else {
+                            // 非负步长的有符号归纳变量不会低于入口值。
+                            r = r.meet(VrpRange {
+                                lo: entry.lo,
+                                hi: full.hi,
+                            });
+                        }
+                    }
+                    let r = r.meet(full);
+                    if !r.is_empty() {
+                        cur.insert(name, r);
+                    }
+                }
+            }
+            let out = vrp_transfer(&cur, &bb.insts, &tracked, &defs, &known_names, return_ranges);
             out_map.insert(bb_name.clone(), out.clone());
             match &bb.term {
                 Terminator::Branch { cond, t, f } => {
@@ -1712,7 +1968,9 @@ pub fn value_range_propagation(func: &mut Function) -> bool {
             None => continue,
         };
         if let Terminator::Branch { cond, .. } = &mut func.blocks.get_mut(&bb_name).unwrap().term {
-            if let Some(v) = vrp_provable_branch_value(cond, out, &defs, &ty_map) {
+            if let Some(v) =
+                vrp_provable_branch_value(cond, out, &defs, &known_names, &ty_map, return_ranges)
+            {
                 *cond = Operand::Int(v);
                 folded = true;
             }
@@ -1737,7 +1995,14 @@ fn vrp_set_edge(
 }
 
 /// 块内逐指令 kill/gen：dest 一律先 kill，仅 tracked 的整数 dest 才算区间。
-fn vrp_transfer(in_: &VrpMap, insts: &[Inst], tracked: &HashSet<String>) -> VrpMap {
+fn vrp_transfer(
+    in_: &VrpMap,
+    insts: &[Inst],
+    tracked: &HashSet<String>,
+    defs: &HashMap<String, InstKind>,
+    known_names: &HashSet<String>,
+    return_ranges: Option<&HashMap<String, SsaReturnRange>>,
+) -> VrpMap {
     let mut m = in_.clone();
     for inst in insts {
         if let Some(d) = &inst.dest {
@@ -1745,7 +2010,9 @@ fn vrp_transfer(in_: &VrpMap, insts: &[Inst], tracked: &HashSet<String>) -> VrpM
             if !tracked.contains(&d.name()) {
                 continue;
             }
-            if let Some(r) = vrp_eval_inst_range(&inst.kind, &m, &d.ty) {
+            if let Some(r) =
+                vrp_eval_inst_range(&inst.kind, &m, &d.ty, defs, known_names, return_ranges)
+            {
                 m.insert(d.name(), r);
             }
         }
@@ -1753,11 +2020,1198 @@ fn vrp_transfer(in_: &VrpMap, insts: &[Inst], tracked: &HashSet<String>) -> VrpM
     m
 }
 
-fn vrp_eval_inst_range(kind: &InstKind, m: &VrpMap, dest_ty: &Type) -> Option<VrpRange> {
+fn vrp_loop_phi_step(
+    phi: &Phi,
+    bb_name: &str,
+    doms: &HashMap<String, HashSet<String>>,
+    defs: &HashMap<String, InstKind>,
+    ty_map: &HashMap<String, Type>,
+) -> Option<i128> {
+    if type_bits(&phi.dest.ty).is_none_or(|bits| bits < 32)
+        || ty_map.get(&phi.dest.name()) != Some(&phi.dest.ty)
+    {
+        return None;
+    }
+    let unsigned = is_unsigned_ty(&phi.dest.ty);
+    let mut has_entry = false;
+    let mut has_backedge = false;
+    let mut direction_step: Option<i128> = None;
+    for (src, pred) in &phi.incoming {
+        if src.ty != phi.dest.ty || ty_map.get(&src.name()) != Some(&src.ty) {
+            return None;
+        }
+        if crate::ssa::cfg::is_back_edge(pred, bb_name, doms) {
+            has_backedge = true;
+            let step =
+                vrp_induction_step(&src.name(), &phi.dest.name(), &phi.dest.ty, defs, ty_map, 0)?;
+            if (unsigned && step > 0) || (!unsigned && step < 0) {
+                return None;
+            }
+            direction_step = Some(match direction_step {
+                Some(previous) if unsigned => previous.min(step),
+                Some(_) => 0,
+                None => step,
+            });
+        } else {
+            has_entry = true;
+        }
+    }
+    (has_entry && has_backedge).then_some(direction_step?)
+}
+
+fn vrp_induction_step(
+    name: &str,
+    phi_name: &str,
+    phi_ty: &Type,
+    defs: &HashMap<String, InstKind>,
+    ty_map: &HashMap<String, Type>,
+    depth: u8,
+) -> Option<i128> {
+    if name == phi_name {
+        return Some(0);
+    }
+    if depth >= 16 || ty_map.get(name)? != phi_ty {
+        return None;
+    }
+    let (src, delta, subtract) = match defs.get(name)? {
+        InstKind::Bin {
+            op: BinOp::Add,
+            l,
+            r,
+        } => match (l, r) {
+            (Operand::Var(src), Operand::Int(c) | Operand::IntTy(c, _)) => (src, *c, false),
+            (Operand::Int(c) | Operand::IntTy(c, _), Operand::Var(src)) => (src, *c, false),
+            _ => return None,
+        },
+        InstKind::Bin {
+            op: BinOp::Sub,
+            l: Operand::Var(src),
+            r: Operand::Int(c) | Operand::IntTy(c, _),
+        } => (src, *c, true),
+        _ => return None,
+    };
+    if src.ty != *phi_ty {
+        return None;
+    }
+    let step = vrp_induction_step(&src.name(), phi_name, phi_ty, defs, ty_map, depth + 1)?;
+    if subtract {
+        step.checked_sub(delta)
+    } else {
+        step.checked_add(delta)
+    }
+}
+
+fn vrp_eval_inst_range(
+    kind: &InstKind,
+    m: &VrpMap,
+    dest_ty: &Type,
+    defs: &HashMap<String, InstKind>,
+    known_names: &HashSet<String>,
+    return_ranges: Option<&HashMap<String, SsaReturnRange>>,
+) -> Option<VrpRange> {
     match kind {
-        InstKind::Bin { op, l, r } => vrp_bin_range(*op, l, r, m, dest_ty),
+        InstKind::Bin { op, l, r } => {
+            if matches!(op, BinOp::EqEq | BinOp::Ne) {
+                if let Some(range) = vrp_conversion_eq_range(*op, l, r, m, defs, known_names) {
+                    return Some(range);
+                }
+                if let Some(range) = vrp_value_eq_range(*op, l, r, m, defs, known_names) {
+                    return Some(range);
+                }
+            }
+            if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                if let Some(range) = vrp_masked_comparison_range(*op, l, r, m, defs) {
+                    return Some(range);
+                }
+                if let Some(range) = vrp_disjoint_comparison_range(*op, l, r, m, defs, known_names)
+                {
+                    return Some(range);
+                }
+            }
+            if matches!(op, BinOp::AndAnd | BinOp::OrOr) {
+                if let Some(range) = vrp_masked_logic_range(*op, l, r, m, defs) {
+                    return Some(range);
+                }
+                if let Some(range) = vrp_disjoint_logic_range(*op, l, r, m, defs, known_names) {
+                    return Some(range);
+                }
+            }
+            vrp_bin_range(*op, l, r, m, dest_ty)
+        },
         InstKind::Un { op, e } => vrp_un_range(*op, e, m, dest_ty),
+        InstKind::Call {
+            callee: Operand::SymAddr(name, _),
+            args,
+            ..
+        } if name == "__builtin_abs" && args.len() == 1 => {
+            let full = vrp_full_range(dest_ty)?;
+            let mut er = vrp_operand_range(&args[0], m)?;
+            // abs(INT_MIN) is undefined, so that input is outside the defined range.
+            if er.lo <= full.lo {
+                er.lo = full.lo + 1;
+            }
+            if er.is_empty() {
+                return None;
+            }
+            let res = if er.hi < 0 {
+                VrpRange {
+                    lo: er.hi.checked_neg()?,
+                    hi: er.lo.checked_neg()?,
+                }
+            } else if er.lo >= 0 {
+                er
+            } else {
+                VrpRange {
+                    lo: 0,
+                    hi: er.lo.checked_neg()?.max(er.hi),
+                }
+            };
+            let res = res.meet(full);
+            (!res.is_empty()).then_some(res)
+        },
+        InstKind::Call {
+            callee: Operand::SymAddr(name, _) | Operand::FnAddr(name, _),
+            ret_ty,
+            ..
+        } => {
+            let summary = return_ranges?.get(name)?;
+            if dest_ty != ret_ty || &summary.ret_ty != ret_ty {
+                return None;
+            }
+            let range = summary.range.meet(vrp_full_range(dest_ty)?);
+            (!range.is_empty()).then_some(range)
+        },
         _ => None,
+    }
+}
+
+fn vrp_conversion_source<'a>(
+    value: &'a Operand,
+    defs: &'a HashMap<String, InstKind>,
+) -> Option<(&'a Operand, i128)> {
+    let Operand::Var(v) = value else {
+        return None;
+    };
+    match defs.get(&v.name())? {
+        InstKind::Cast { ty, e } if ty == &v.ty => Some((e, 0)),
+        InstKind::Bin {
+            op: BinOp::Add,
+            l,
+            r,
+        } => match (l, r) {
+            (Operand::Var(_), Operand::Int(c) | Operand::IntTy(c, _)) => Some((l, *c)),
+            (Operand::Int(c) | Operand::IntTy(c, _), Operand::Var(_)) => Some((r, *c)),
+            _ => None,
+        },
+        InstKind::Bin {
+            op: BinOp::Sub,
+            l,
+            r,
+        } => match (l, r) {
+            (Operand::Var(_), Operand::Int(c) | Operand::IntTy(c, _)) => Some((l, -*c)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn vrp_value_eq_range(
+    op: BinOp,
+    l: &Operand,
+    r: &Operand,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+    known_names: &HashSet<String>,
+) -> Option<VrpRange> {
+    for (value, other) in [(l, r), (r, l)] {
+        let (Operand::Var(v), Operand::Int(constant) | Operand::IntTy(constant, _)) = (value, other) else {
+            continue;
+        };
+        if matches!(v.ty, Type::Bool) {
+            continue;
+        }
+        let Some(base) = vrp_operand_range(value, m) else {
+            continue;
+        };
+        let target = mask_to_type(*constant, &v.ty);
+        if target < base.lo || target > base.hi {
+            continue;
+        }
+        let ranges = vrp_condition_source_ranges(v, base, m, defs);
+        let possible = ranges
+            .iter()
+            .any(|range| range.lo <= target && target <= range.hi);
+        if !possible {
+            return Some(VrpRange::point(if op == BinOp::Ne { 1 } else { 0 }));
+        }
+        let masked = vrp_masked_alias_constraint(&v.name(), m, defs);
+        if let Some((mask, result_ranges)) = masked {
+            let satisfiable =
+                vrp_masked_source_satisfiable(v, VrpRange::point(target), mask, &result_ranges);
+            if !satisfiable {
+                return Some(VrpRange::point(if op == BinOp::Ne { 1 } else { 0 }));
+            }
+        }
+        if let Some(ranges) = vrp_identity_merge_source_ranges(v, m, defs, known_names, 0) {
+            if !ranges
+                .iter()
+                .any(|range| range.lo <= target && target <= range.hi)
+            {
+                return Some(VrpRange::point(if op == BinOp::Ne { 1 } else { 0 }));
+            }
+        }
+    }
+    None
+}
+
+fn vrp_conversion_eq_range(
+    op: BinOp,
+    l: &Operand,
+    r: &Operand,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+    known_names: &HashSet<String>,
+) -> Option<VrpRange> {
+    for (converted, other) in [(l, r), (r, l)] {
+        let (Operand::Int(constant) | Operand::IntTy(constant, _)) = other else {
+            continue;
+        };
+        let Operand::Var(dst) = converted else {
+            continue;
+        };
+        if matches!(dst.ty, Type::Bool)
+            || vrp_identity_merge_source_ranges(dst, m, defs, known_names, 0).is_some()
+        {
+            continue;
+        }
+        let Some((src, offset)) = vrp_conversion_source(converted, defs) else {
+            continue;
+        };
+        let Operand::Var(src_var) = src else {
+            continue;
+        };
+        if matches!(src_var.ty, Type::Bool) {
+            continue;
+        }
+        let bits = type_bits(&dst.ty)?;
+        if bits == 0 || bits > 64 {
+            continue;
+        }
+        if offset != 0 && type_bits(&src_var.ty)? != bits {
+            continue;
+        }
+        let source_range = vrp_operand_range(src, m)?;
+        let source_ranges = vrp_condition_source_ranges(src_var, source_range, m, defs);
+        let modulus = 1i128 << bits;
+        let target = mask_to_type(*constant, &dst.ty);
+        let residue = target.wrapping_sub(offset).rem_euclid(modulus);
+        let possible = source_ranges.iter().any(|range| {
+            range
+                .lo
+                .checked_add(residue.wrapping_sub(range.lo).rem_euclid(modulus))
+                .is_some_and(|first| first <= range.hi)
+        });
+        if !possible {
+            return Some(VrpRange::point(if op == BinOp::Ne { 1 } else { 0 }));
+        }
+    }
+    None
+}
+
+fn vrp_normalize_ranges(mut ranges: Vec<VrpRange>) -> Vec<VrpRange> {
+    ranges.retain(|r| !r.is_empty());
+    ranges.sort_by_key(|r| r.lo);
+    let mut merged: Vec<VrpRange> = Vec::new();
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.lo <= last.hi.saturating_add(1) => {
+                last.hi = last.hi.max(range.hi);
+            },
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+const VRP_MAX_CONDITION_CASES: usize = 64;
+
+fn vrp_logic_condition_cases(
+    op: BinOp,
+    taken: bool,
+    l: &Operand,
+    r: &Operand,
+    out: &VrpMap,
+    tracked: &HashSet<String>,
+    defs: &HashMap<String, InstKind>,
+    depth: u8,
+    budget: &mut usize,
+) -> Vec<VrpMap> {
+    let (Operand::Var(left), Operand::Var(right)) = (l, r) else {
+        return vec![out.clone()];
+    };
+    match (op, taken) {
+        (BinOp::AndAnd, true) | (BinOp::OrOr, false) => {
+            let both = matches!(op, BinOp::AndAnd);
+            let first =
+                vrp_condition_cases(&left.name(), both, out, tracked, defs, depth + 1, budget);
+            first
+                .into_iter()
+                .flat_map(|m| {
+                    vrp_condition_cases(&right.name(), both, &m, tracked, defs, depth + 1, budget)
+                })
+                .collect()
+        },
+        (BinOp::AndAnd, false) => {
+            let mut cases =
+                vrp_condition_cases(&left.name(), false, out, tracked, defs, depth + 1, budget);
+            let first =
+                vrp_condition_cases(&left.name(), true, out, tracked, defs, depth + 1, budget);
+            cases.extend(first.into_iter().flat_map(|m| {
+                vrp_condition_cases(&right.name(), false, &m, tracked, defs, depth + 1, budget)
+            }));
+            cases
+        },
+        (BinOp::OrOr, true) => {
+            let mut cases =
+                vrp_condition_cases(&left.name(), true, out, tracked, defs, depth + 1, budget);
+            let first =
+                vrp_condition_cases(&left.name(), false, out, tracked, defs, depth + 1, budget);
+            cases.extend(first.into_iter().flat_map(|m| {
+                vrp_condition_cases(&right.name(), true, &m, tracked, defs, depth + 1, budget)
+            }));
+            cases
+        },
+        _ => vec![out.clone()],
+    }
+}
+
+fn vrp_condition_cases(
+    name: &str,
+    taken: bool,
+    out: &VrpMap,
+    tracked: &HashSet<String>,
+    defs: &HashMap<String, InstKind>,
+    depth: u8,
+    budget: &mut usize,
+) -> Vec<VrpMap> {
+    if depth > 16 || *budget == 0 {
+        return vec![out.clone()];
+    }
+    *budget -= 1;
+    let Some(InstKind::Bin { op, l, r }) = defs.get(name) else {
+        return vec![out.clone()];
+    };
+    match (*op, taken) {
+        (BinOp::EqEq, false) | (BinOp::Ne, true) => {
+            let Some((a, b)) = vrp_bin_operands(l, r, out, &Type::Int) else {
+                return vec![out.clone()];
+            };
+            let mut cases = Vec::new();
+            if a.lo < b.hi {
+                let mut m = out.clone();
+                vrp_refine_cmp(&mut m, BinOp::Lt, l, r, true, tracked, defs);
+                cases.push(m);
+            }
+            if a.hi > b.lo {
+                let mut m = out.clone();
+                vrp_refine_cmp(&mut m, BinOp::Gt, l, r, true, tracked, defs);
+                cases.push(m);
+            }
+            if cases.is_empty() {
+                return vec![out.clone()];
+            }
+            cases
+        },
+        (BinOp::AndAnd, _) | (BinOp::OrOr, _) => {
+            vrp_logic_condition_cases(*op, taken, l, r, out, tracked, defs, depth, budget)
+        },
+        _ => {
+            if matches!(
+                *op,
+                BinOp::EqEq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            ) {
+                if let Some(range) = vrp_bin_range(*op, l, r, out, &Type::Int) {
+                    if (taken && range == VrpRange::point(0))
+                        || (!taken && range == VrpRange::point(1))
+                    {
+                        return Vec::new();
+                    }
+                }
+            }
+            let mut m = out.clone();
+            vrp_refine_cmp(&mut m, *op, l, r, taken, tracked, defs);
+            vec![m]
+        },
+    }
+}
+
+fn vrp_cast_source_ranges(
+    src: &SsaVar,
+    base: VrpRange,
+    result: VrpRange,
+    dst_ty: &Type,
+) -> Vec<VrpRange> {
+    let (Some(bits), Some(dst_full)) = (type_bits(&src.ty), vrp_full_range(dst_ty)) else {
+        return vec![base];
+    };
+    if bits == 0 || bits > 64 || bits != type_bits(dst_ty).unwrap_or(0) {
+        return vec![base];
+    }
+    if matches!(src.ty, Type::Bool) || matches!(dst_ty, Type::Bool) {
+        return vec![base];
+    }
+    let result = result.meet(dst_full);
+    if result.is_empty() {
+        return Vec::new();
+    }
+    let modulus = 1i128 << bits;
+    let sign = 1i128 << (bits - 1);
+    let mut ranges = if is_unsigned_ty(&src.ty) == is_unsigned_ty(dst_ty) {
+        vec![result]
+    } else if is_unsigned_ty(&src.ty) {
+        let mut ranges = Vec::new();
+        let positive = VrpRange {
+            lo: result.lo.max(0),
+            hi: result.hi.min(sign - 1),
+        };
+        let negative = VrpRange {
+            lo: result.lo,
+            hi: result.hi.min(-1),
+        };
+        if !positive.is_empty() {
+            ranges.push(positive);
+        }
+        if !negative.is_empty() {
+            ranges.push(VrpRange {
+                lo: negative.lo + modulus,
+                hi: negative.hi + modulus,
+            });
+        }
+        ranges
+    } else {
+        let mut ranges = Vec::new();
+        let positive = VrpRange {
+            lo: result.lo,
+            hi: result.hi.min(sign - 1),
+        };
+        let negative = VrpRange {
+            lo: result.lo.max(sign),
+            hi: result.hi,
+        };
+        if !positive.is_empty() {
+            ranges.push(positive);
+        }
+        if !negative.is_empty() {
+            ranges.push(VrpRange {
+                lo: negative.lo - modulus,
+                hi: negative.hi - modulus,
+            });
+        }
+        ranges
+    };
+    ranges.retain(|r| !r.is_empty());
+    vrp_normalize_ranges(
+        ranges
+            .into_iter()
+            .map(|r| r.meet(base))
+            .filter(|r| !r.is_empty())
+            .collect(),
+    )
+}
+
+fn vrp_sign_and_source_ranges(
+    src: &SsaVar,
+    base: VrpRange,
+    result: VrpRange,
+    mask: i128,
+) -> Vec<VrpRange> {
+    let Some(bits) = type_bits(&src.ty) else {
+        return vec![base];
+    };
+    if bits == 0 || bits > 64 || matches!(src.ty, Type::Bool) {
+        return vec![base];
+    }
+    let sign = 1i128 << (bits - 1);
+    if mask != sign || result.lo < 0 {
+        return vec![base];
+    }
+    let full = vrp_full_range(&src.ty).unwrap_or(base);
+    let clear = VrpRange {
+        lo: 0,
+        hi: sign - 1,
+    };
+    let set = if is_unsigned_ty(&src.ty) {
+        VrpRange {
+            lo: sign,
+            hi: full.hi,
+        }
+    } else {
+        VrpRange {
+            lo: full.lo,
+            hi: -1,
+        }
+    };
+    let mut ranges = Vec::new();
+    if result.lo <= 0 && result.hi >= 0 {
+        ranges.push(clear);
+    }
+    if result.lo <= sign && result.hi >= sign {
+        ranges.push(set);
+    }
+    vrp_normalize_ranges(
+        ranges
+            .into_iter()
+            .map(|r| r.meet(base))
+            .filter(|r| !r.is_empty())
+            .collect(),
+    )
+}
+
+fn vrp_masked_alias(
+    src_name: &str,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+) -> Option<(String, i128)> {
+    let mut found = None;
+    for name in m.keys() {
+        if name == src_name {
+            continue;
+        }
+        let Some(InstKind::Bin {
+            op: BinOp::And,
+            l,
+            r,
+        }) = defs.get(name)
+        else {
+            continue;
+        };
+        let mask = match (l, r) {
+            (Operand::Var(v), Operand::Int(mask) | Operand::IntTy(mask, _)) if v.name() == src_name => Some(*mask),
+            (Operand::Int(mask) | Operand::IntTy(mask, _), Operand::Var(v)) if v.name() == src_name => Some(*mask),
+            _ => None,
+        };
+        if let Some(mask) = mask {
+            if found.as_ref().is_none_or(|(n, _)| name < n) {
+                found = Some((name.clone(), mask));
+            }
+        }
+    }
+    found
+}
+
+fn vrp_masked_alias_constraint(
+    src_name: &str,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+) -> Option<(i128, Vec<VrpRange>)> {
+    let (alias, mask) = vrp_masked_alias(src_name, m, defs)?;
+    let initial = *m.get(&alias)?;
+    let mut best = vec![initial];
+    let mut best_width = initial.hi.wrapping_sub(initial.lo) as u128;
+    let mut tracked: HashSet<String> = m.keys().cloned().collect();
+    tracked.insert(src_name.to_string());
+    let mut facts: Vec<_> = m
+        .iter()
+        .filter(|(name, range)| {
+            name.as_str() != alias.as_str()
+                && name.as_str() != src_name
+                && range.lo == range.hi
+                && (range.lo == 0 || range.lo == 1)
+        })
+        .collect();
+    facts.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, range) in facts {
+        let mut budget = VRP_MAX_CONDITION_CASES;
+        let cases = vrp_condition_cases(name, range.lo != 0, m, &tracked, defs, 0, &mut budget);
+        if cases.iter().any(|case| !case.contains_key(&alias)) {
+            continue;
+        }
+        let candidate = vrp_normalize_ranges(
+            cases
+                .into_iter()
+                .filter_map(|case| {
+                    let range = case.get(&alias)?.meet(initial);
+                    (!range.is_empty()).then_some(range)
+                })
+                .collect(),
+        );
+        if candidate.is_empty() {
+            continue;
+        }
+        let width = candidate
+            .iter()
+            .map(|r| r.hi.wrapping_sub(r.lo) as u128)
+            .sum::<u128>();
+        if width < best_width || (width == best_width && candidate.len() > best.len()) {
+            best = candidate;
+            best_width = width;
+        }
+    }
+    Some((mask, best))
+}
+
+fn vrp_unsigned_type_ranges(range: VrpRange, bits: usize) -> Vec<VrpRange> {
+    let modulus = 1i128 << bits;
+    let max = modulus - 1;
+    let mut ranges = Vec::new();
+    if range.lo < 0 {
+        let lo = range.lo.max(-modulus);
+        let hi = range.hi.min(-1);
+        if lo <= hi {
+            ranges.push(VrpRange {
+                lo: lo + modulus,
+                hi: hi + modulus,
+            });
+        }
+    }
+    if range.hi >= 0 {
+        let lo = range.lo.max(0);
+        let hi = range.hi.min(max);
+        if lo <= hi {
+            ranges.push(VrpRange { lo, hi });
+        }
+    }
+    vrp_normalize_ranges(ranges)
+}
+
+fn vrp_fixed_bits_in_range(
+    value: i128,
+    mask: i128,
+    lo: i128,
+    hi: i128,
+    bit: i32,
+    tight_lo: bool,
+    tight_hi: bool,
+) -> bool {
+    if bit < 0 {
+        return true;
+    }
+    let lo_bit = (lo >> bit) & 1;
+    let hi_bit = (hi >> bit) & 1;
+    let fixed = (mask >> bit) & 1 != 0;
+    let value_bit = (value >> bit) & 1;
+    for candidate in 0..=1 {
+        if fixed && candidate != value_bit {
+            continue;
+        }
+        if tight_lo && candidate < lo_bit {
+            continue;
+        }
+        if tight_hi && candidate > hi_bit {
+            continue;
+        }
+        if vrp_fixed_bits_in_range(
+            value,
+            mask,
+            lo,
+            hi,
+            bit - 1,
+            tight_lo && candidate == lo_bit,
+            tight_hi && candidate == hi_bit,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn vrp_masked_source_satisfiable(
+    src: &SsaVar,
+    base: VrpRange,
+    mask: i128,
+    result_ranges: &[VrpRange],
+) -> bool {
+    let Some(bits) = type_bits(&src.ty) else {
+        return true;
+    };
+    if bits == 0 || bits > 64 || matches!(src.ty, Type::Bool) {
+        return true;
+    }
+    let mask = mask & ((1i128 << bits) - 1);
+    let mut values = vec![0i128];
+    for bit in 0..bits {
+        let bit_value = 1i128 << bit;
+        if mask & bit_value == 0 {
+            continue;
+        }
+        let len = values.len();
+        for i in 0..len {
+            values.push(values[i] + bit_value);
+        }
+        if values.len() > 256 {
+            return true;
+        }
+    }
+    let source_ranges = vrp_unsigned_type_ranges(base, bits);
+    let result_ranges = vrp_normalize_ranges(
+        result_ranges
+            .iter()
+            .flat_map(|range| vrp_unsigned_type_ranges(*range, bits))
+            .collect(),
+    );
+    for source in source_ranges {
+        for result in &result_ranges {
+            for value in &values {
+                if *value < result.lo
+                    || *value > result.hi
+                    || !vrp_fixed_bits_in_range(
+                        *value,
+                        mask,
+                        source.lo,
+                        source.hi,
+                        bits as i32 - 1,
+                        true,
+                        true,
+                    )
+                {
+                    continue;
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn vrp_masked_comparison_range(
+    op: BinOp,
+    l: &Operand,
+    r: &Operand,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+) -> Option<VrpRange> {
+    let (op, value, constant) = match (l, r) {
+        (Operand::Var(_), Operand::Int(_) | Operand::IntTy(..)) => (op, l, r),
+        (Operand::Int(_) | Operand::IntTy(..), Operand::Var(_)) => (
+            match op {
+                BinOp::Lt => BinOp::Gt,
+                BinOp::Le => BinOp::Ge,
+                BinOp::Gt => BinOp::Lt,
+                BinOp::Ge => BinOp::Le,
+                _ => return None,
+            },
+            r,
+            l,
+        ),
+        _ => return None,
+    };
+    let Operand::Var(v) = value else {
+        return None;
+    };
+    let (Operand::Int(constant) | Operand::IntTy(constant, _)) = constant else {
+        return None;
+    };
+    let base = vrp_operand_range(value, m)?;
+    let target = mask_to_type(*constant, &v.ty);
+    let (mask, result_ranges) = vrp_masked_alias_constraint(&v.name(), m, defs)?;
+    let (true_lo, true_hi, false_lo, false_hi) = match op {
+        BinOp::Lt => (base.lo, base.hi.min(target - 1), base.lo.max(target), base.hi),
+        BinOp::Le => (base.lo, base.hi.min(target), base.lo.max(target + 1), base.hi),
+        BinOp::Gt => (base.lo.max(target + 1), base.hi, base.lo, base.hi.min(target)),
+        BinOp::Ge => (base.lo.max(target), base.hi, base.lo, base.hi.min(target - 1)),
+        _ => return None,
+    };
+    let true_range = VrpRange {
+        lo: true_lo,
+        hi: true_hi,
+    };
+    let false_range = VrpRange {
+        lo: false_lo,
+        hi: false_hi,
+    };
+    let true_possible = !true_range.is_empty()
+        && vrp_masked_source_satisfiable(v, true_range, mask, &result_ranges);
+    if !true_possible {
+        return Some(VrpRange::point(0));
+    }
+    let false_possible = !false_range.is_empty()
+        && vrp_masked_source_satisfiable(v, false_range, mask, &result_ranges);
+    if !false_possible {
+        return Some(VrpRange::point(1));
+    }
+    None
+}
+
+fn vrp_find_masked_source(
+    operand: &Operand,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+    depth: u8,
+) -> Option<SsaVar> {
+    let Operand::Var(v) = operand else {
+        return None;
+    };
+    if vrp_masked_alias(&v.name(), m, defs).is_some() {
+        return Some(v.clone());
+    }
+    if depth >= 16 {
+        return None;
+    }
+    match defs.get(&v.name())? {
+        InstKind::Bin { l, r, .. } => vrp_find_masked_source(l, m, defs, depth + 1)
+            .or_else(|| vrp_find_masked_source(r, m, defs, depth + 1)),
+        InstKind::Un { e, .. } | InstKind::Cast { e, .. } => {
+            vrp_find_masked_source(e, m, defs, depth + 1)
+        },
+        _ => None,
+    }
+}
+
+fn vrp_masked_logic_range(
+    op: BinOp,
+    l: &Operand,
+    r: &Operand,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+) -> Option<VrpRange> {
+    if !matches!(op, BinOp::AndAnd | BinOp::OrOr) {
+        return None;
+    }
+    let src =
+        vrp_find_masked_source(l, m, defs, 0).or_else(|| vrp_find_masked_source(r, m, defs, 0))?;
+    let full = vrp_full_range(&src.ty)?;
+    let mut tracked: HashSet<String> = m.keys().cloned().collect();
+    tracked.insert(src.name());
+    let possible = |taken| {
+        let mut budget = VRP_MAX_CONDITION_CASES;
+        let cases = vrp_logic_condition_cases(op, taken, l, r, m, &tracked, defs, 0, &mut budget);
+        cases.iter().any(|case| {
+            let base = case.get(&src.name()).copied().unwrap_or(full);
+            let Some((mask, result_ranges)) = vrp_masked_alias_constraint(&src.name(), case, defs)
+            else {
+                return true;
+            };
+            vrp_masked_source_satisfiable(&src, base, mask, &result_ranges)
+        })
+    };
+    let true_possible = possible(true);
+    let false_possible = possible(false);
+    if !true_possible {
+        Some(VrpRange::point(0))
+    } else if !false_possible {
+        Some(VrpRange::point(1))
+    } else {
+        None
+    }
+}
+
+fn vrp_alias_source_ranges(
+    src: &SsaVar,
+    base: VrpRange,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+) -> Vec<VrpRange> {
+    let mut best = vec![base];
+    let mut best_width = base.hi.wrapping_sub(base.lo) as u128;
+    let src_name = src.name();
+    for (name, result) in m {
+        if name == &src_name {
+            continue;
+        }
+        let candidate = match defs.get(name) {
+            Some(InstKind::Cast { ty, e }) => {
+                let Operand::Var(v) = e else {
+                    continue;
+                };
+                if v.name() != src_name {
+                    continue;
+                }
+                vrp_cast_source_ranges(src, base, *result, ty)
+            },
+            Some(InstKind::Bin {
+                op: BinOp::And,
+                l,
+                r,
+            }) => {
+                let mask = match (l, r) {
+                    (Operand::Var(v), Operand::Int(mask) | Operand::IntTy(mask, _)) if v.name() == src_name => Some(*mask),
+                    (Operand::Int(mask) | Operand::IntTy(mask, _), Operand::Var(v)) if v.name() == src_name => Some(*mask),
+                    _ => None,
+                };
+                let Some(mask) = mask else {
+                    continue;
+                };
+                vrp_sign_and_source_ranges(src, base, *result, mask)
+            },
+            _ => continue,
+        };
+        let candidate = vrp_normalize_ranges(candidate);
+        if candidate.is_empty() {
+            continue;
+        }
+        let width = candidate
+            .iter()
+            .map(|r| r.hi.wrapping_sub(r.lo) as u128)
+            .sum::<u128>();
+        if width < best_width || (width == best_width && candidate.len() > best.len()) {
+            best = candidate;
+            best_width = width;
+        }
+    }
+    best
+}
+
+fn vrp_condition_source_ranges(
+    src: &SsaVar,
+    base: VrpRange,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+) -> Vec<VrpRange> {
+    let mut best = vrp_alias_source_ranges(src, base, m, defs);
+    let mut best_width = best
+        .iter()
+        .map(|r| r.hi.wrapping_sub(r.lo) as u128)
+        .sum::<u128>();
+    let src_name = src.name();
+    let mut tracked: HashSet<String> = m.keys().cloned().collect();
+    tracked.insert(src_name.clone());
+    let mut facts: Vec<_> = m
+        .iter()
+        .filter(|(name, range)| {
+            name.as_str() != src_name.as_str()
+                && range.lo == range.hi
+                && (range.lo == 0 || range.lo == 1)
+        })
+        .collect();
+    facts.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, range) in facts {
+        let mut budget = VRP_MAX_CONDITION_CASES;
+        let cases = vrp_condition_cases(name, range.lo != 0, m, &tracked, defs, 0, &mut budget);
+        let mut candidate = Vec::new();
+        for case in cases {
+            let narrowed = case
+                .get(&src_name)
+                .copied()
+                .unwrap_or_else(|| vrp_full_range(&src.ty).unwrap_or(base))
+                .meet(base);
+            if !narrowed.is_empty() {
+                candidate.push(narrowed);
+            }
+        }
+        let candidate = vrp_normalize_ranges(candidate);
+        if candidate.is_empty() {
+            continue;
+        }
+        let width = candidate
+            .iter()
+            .map(|r| r.hi.wrapping_sub(r.lo) as u128)
+            .sum::<u128>();
+        if width < best_width || (width == best_width && candidate.len() > best.len()) {
+            best = candidate;
+            best_width = width;
+        }
+    }
+    best
+}
+
+fn vrp_identity_source(v: &SsaVar, defs: &HashMap<String, InstKind>) -> Option<SsaVar> {
+    let InstKind::Bin { op, l, r } = defs.get(&v.name())? else {
+        return None;
+    };
+    match (op, l, r) {
+        (BinOp::Add | BinOp::Sub, Operand::Var(src), Operand::Int(0) | Operand::IntTy(0, _))
+        | (BinOp::Add, Operand::Int(0) | Operand::IntTy(0, _), Operand::Var(src))
+            if src.ty == v.ty =>
+        {
+            Some(src.clone())
+        },
+        _ => None,
+    }
+}
+
+fn vrp_identity_merge_source_ranges(
+    v: &SsaVar,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+    known_names: &HashSet<String>,
+    depth: u8,
+) -> Option<Vec<VrpRange>> {
+    if depth > 16 {
+        return None;
+    }
+    let src = vrp_identity_source(v, defs)?;
+    let src_full = vrp_full_range(&src.ty)?;
+    let recursive = vrp_identity_merge_source_ranges(&src, m, defs, known_names, depth + 1);
+    let has_recursive_merge = recursive.is_some();
+    let mut ranges =
+        recursive.unwrap_or_else(|| vrp_condition_source_ranges(&src, src_full, m, defs));
+    let mut has_merge = false;
+    for version in 0..v.version {
+        let previous = SsaVar {
+            base: v.base.clone(),
+            version,
+            ty: v.ty.clone(),
+            span: v.span.clone(),
+        };
+        if !known_names.contains(&previous.name()) {
+            continue;
+        }
+        let full = vrp_full_range(&previous.ty)?;
+        let previous_ranges =
+            vrp_identity_merge_source_ranges(&previous, m, defs, known_names, depth + 1)
+                .unwrap_or_else(|| vrp_condition_source_ranges(&previous, full, m, defs));
+        ranges.extend(previous_ranges);
+        has_merge = true;
+    }
+    (has_merge || has_recursive_merge).then(|| vrp_normalize_ranges(ranges))
+}
+
+fn vrp_wrapping_source_ranges(
+    v: &SsaVar,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+) -> Option<Vec<VrpRange>> {
+    let InstKind::Bin { op, l, r } = defs.get(&v.name())? else {
+        return None;
+    };
+    let ranges = vrp_wrapping_bin_ranges(*op, l, r, m, &v.ty)?;
+    (ranges.len() > 1).then_some(ranges)
+}
+
+fn vrp_disjoint_source_ranges(
+    v: &SsaVar,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+    known_names: &HashSet<String>,
+) -> Option<Vec<VrpRange>> {
+    vrp_identity_merge_source_ranges(v, m, defs, known_names, 0)
+        .or_else(|| vrp_wrapping_source_ranges(v, m, defs))
+}
+
+fn vrp_disjoint_comparison_range(
+    op: BinOp,
+    l: &Operand,
+    r: &Operand,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+    known_names: &HashSet<String>,
+) -> Option<VrpRange> {
+    let (op, value, constant) = match (l, r) {
+        (Operand::Var(_), Operand::Int(_) | Operand::IntTy(..)) => (op, l, r),
+        (Operand::Int(_) | Operand::IntTy(..), Operand::Var(_)) => (
+            match op {
+                BinOp::Lt => BinOp::Gt,
+                BinOp::Le => BinOp::Ge,
+                BinOp::Gt => BinOp::Lt,
+                BinOp::Ge => BinOp::Le,
+                _ => return None,
+            },
+            r,
+            l,
+        ),
+        _ => return None,
+    };
+    let Operand::Var(v) = value else {
+        return None;
+    };
+    let (Operand::Int(constant) | Operand::IntTy(constant, _)) = constant else {
+        return None;
+    };
+    let ranges = vrp_disjoint_source_ranges(v, m, defs, known_names)?;
+    let current = vrp_operand_range(value, m)?;
+    let ranges = vrp_normalize_ranges(
+        ranges
+            .into_iter()
+            .map(|range| range.meet(current))
+            .filter(|range| !range.is_empty())
+            .collect(),
+    );
+    if ranges.is_empty() {
+        return None;
+    }
+    let full = vrp_full_range(&v.ty)?;
+    let target = mask_to_type(*constant, &v.ty);
+    let (true_lo, true_hi, false_lo, false_hi) = match op {
+        BinOp::Lt => (full.lo, full.hi.min(target - 1), full.lo.max(target), full.hi),
+        BinOp::Le => (full.lo, full.hi.min(target), full.lo.max(target + 1), full.hi),
+        BinOp::Gt => (full.lo.max(target + 1), full.hi, full.lo, full.hi.min(target)),
+        BinOp::Ge => (full.lo.max(target), full.hi, full.lo, full.hi.min(target - 1)),
+        _ => return None,
+    };
+    let true_range = VrpRange {
+        lo: true_lo,
+        hi: true_hi,
+    };
+    let false_range = VrpRange {
+        lo: false_lo,
+        hi: false_hi,
+    };
+    let true_possible = ranges
+        .iter()
+        .any(|range| !range.meet(true_range).is_empty());
+    if !true_possible {
+        return Some(VrpRange::point(0));
+    }
+    let false_possible = ranges
+        .iter()
+        .any(|range| !range.meet(false_range).is_empty());
+    if !false_possible {
+        return Some(VrpRange::point(1));
+    }
+    None
+}
+
+fn vrp_find_disjoint_source(
+    operand: &Operand,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+    known_names: &HashSet<String>,
+    depth: u8,
+) -> Option<SsaVar> {
+    let Operand::Var(v) = operand else {
+        return None;
+    };
+    if vrp_disjoint_source_ranges(v, m, defs, known_names).is_some() {
+        return Some(v.clone());
+    }
+    if depth >= 16 {
+        return None;
+    }
+    match defs.get(&v.name())? {
+        InstKind::Bin { l, r, .. } => vrp_find_disjoint_source(l, m, defs, known_names, depth + 1)
+            .or_else(|| vrp_find_disjoint_source(r, m, defs, known_names, depth + 1)),
+        InstKind::Un { e, .. } | InstKind::Cast { e, .. } => {
+            vrp_find_disjoint_source(e, m, defs, known_names, depth + 1)
+        },
+        _ => None,
+    }
+}
+
+fn vrp_disjoint_logic_range(
+    op: BinOp,
+    l: &Operand,
+    r: &Operand,
+    m: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+    known_names: &HashSet<String>,
+) -> Option<VrpRange> {
+    if !matches!(op, BinOp::AndAnd | BinOp::OrOr) {
+        return None;
+    }
+    let src = vrp_find_disjoint_source(l, m, defs, known_names, 0)
+        .or_else(|| vrp_find_disjoint_source(r, m, defs, known_names, 0))?;
+    let full = vrp_full_range(&src.ty)?;
+    let mut tracked: HashSet<String> = m.keys().cloned().collect();
+    tracked.insert(src.name());
+    let possible = |taken| {
+        let mut budget = VRP_MAX_CONDITION_CASES;
+        let cases = vrp_logic_condition_cases(op, taken, l, r, m, &tracked, defs, 0, &mut budget);
+        cases.iter().any(|case| {
+            let base = case.get(&src.name()).copied().unwrap_or(full);
+            let Some(ranges) = vrp_disjoint_source_ranges(&src, case, defs, known_names) else {
+                return true;
+            };
+            ranges.iter().any(|range| !range.meet(base).is_empty())
+        })
+    };
+    let true_possible = possible(true);
+    let false_possible = possible(false);
+    if !true_possible {
+        Some(VrpRange::point(0))
+    } else if !false_possible {
+        Some(VrpRange::point(1))
+    } else {
+        None
     }
 }
 
@@ -1783,21 +3237,21 @@ fn vrp_bin_operands(
                 .or_else(|| vrp_full_range(&rv.ty))?;
             Some((lr, rr))
         },
-        (Operand::Int(c), Operand::Var(rv)) => {
+        (Operand::Int(c) | Operand::IntTy(c, _), Operand::Var(rv)) => {
             let rr = m
                 .get(&rv.name())
                 .copied()
                 .or_else(|| vrp_full_range(&rv.ty))?;
             Some((VrpRange::point(mask_to_type(*c, &rv.ty)), rr))
         },
-        (Operand::Var(lv), Operand::Int(c)) => {
+        (Operand::Var(lv), Operand::Int(c) | Operand::IntTy(c, _)) => {
             let lr = m
                 .get(&lv.name())
                 .copied()
                 .or_else(|| vrp_full_range(&lv.ty))?;
             Some((lr, VrpRange::point(mask_to_type(*c, &lv.ty))))
         },
-        (Operand::Int(a), Operand::Int(b)) => {
+        (Operand::Int(a) | Operand::IntTy(a, _), Operand::Int(b) | Operand::IntTy(b, _)) => {
             // 两个字面量都没有自带类型（SCCP 的 `replace_op` 把带类型的 Var 换成
             // 无类型的 Int 时丢了宽度），只能借 dest 的类型解释。但 dest 对**比较**
             // 恒为 `int`，而操作数可以是有理据的 64 位：`long long a = 1LL << 40;
@@ -1832,6 +3286,100 @@ fn vrp_cmp_range<F: Fn(i128, i128) -> bool>(pred: F, a: VrpRange, b: VrpRange) -
     }
 }
 
+fn vrp_wrapping_bin_ranges(
+    op: BinOp,
+    l: &Operand,
+    r: &Operand,
+    m: &VrpMap,
+    dest_ty: &Type,
+) -> Option<Vec<VrpRange>> {
+    if !is_unsigned_ty(dest_ty) || matches!(dest_ty, Type::Bool) {
+        return None;
+    }
+    let (value, constant, subtract) = match (op, l, r) {
+        (BinOp::Add, Operand::Var(_), Operand::Int(_) | Operand::IntTy(..))
+        | (BinOp::Sub, Operand::Var(_), Operand::Int(_) | Operand::IntTy(..)) => (l, r, op == BinOp::Sub),
+        (BinOp::Add, Operand::Int(_) | Operand::IntTy(..), Operand::Var(_)) => (r, l, false),
+        _ => return None,
+    };
+    let Operand::Var(v) = value else {
+        return None;
+    };
+    let (Operand::Int(constant) | Operand::IntTy(constant, _)) = constant else {
+        return None;
+    };
+    if !is_unsigned_ty(&v.ty)
+        || matches!(v.ty, Type::Bool)
+        || type_bits(&v.ty)? != type_bits(dest_ty)?
+    {
+        return None;
+    }
+    let full = vrp_full_range(dest_ty)?;
+    let source = vrp_operand_range(value, m)?.meet(full);
+    if source.is_empty() {
+        return None;
+    }
+    let modulus = full.hi.checked_add(1)?;
+    let constant = mask_to_type(*constant, dest_ty);
+    let delta = if subtract {
+        (-constant).rem_euclid(modulus)
+    } else {
+        constant
+    };
+    let lo = source.lo.checked_add(delta)?;
+    let hi = source.hi.checked_add(delta)?;
+    let ranges = if hi < modulus {
+        vec![VrpRange { lo, hi }]
+    } else if lo >= modulus {
+        vec![VrpRange {
+            lo: lo - modulus,
+            hi: hi - modulus,
+        }]
+    } else {
+        vec![
+            VrpRange {
+                lo,
+                hi: modulus - 1,
+            },
+            VrpRange {
+                lo: 0,
+                hi: hi - modulus,
+            },
+        ]
+    };
+    Some(vrp_normalize_ranges(ranges))
+}
+
+fn vrp_unsigned_shl_range(a: VrpRange, b: VrpRange, dest_ty: &Type) -> Option<VrpRange> {
+    let full = vrp_full_range(dest_ty)?;
+    let a = a.meet(full);
+    if a.is_empty() {
+        return None;
+    }
+    let modulus = full.hi.checked_add(1)?;
+    let mut hull: Option<VrpRange> = None;
+    for shift in b.lo..=b.hi {
+        let lo = a.lo.checked_shl(shift as u32)?;
+        let hi = a.hi.checked_shl(shift as u32)?;
+        let range = if hi.checked_sub(lo)? >= modulus {
+            full
+        } else {
+            let lo = lo.rem_euclid(modulus);
+            let hi = hi.rem_euclid(modulus);
+            if lo <= hi {
+                VrpRange { lo, hi }
+            } else {
+                full
+            }
+        };
+        hull = Some(match hull {
+            Some(current) => vrp_hull(current, range),
+            None => range,
+        });
+    }
+    hull
+}
+
 fn vrp_bin_range(
     op: BinOp,
     l: &Operand,
@@ -1839,6 +3387,15 @@ fn vrp_bin_range(
     m: &VrpMap,
     dest_ty: &Type,
 ) -> Option<VrpRange> {
+    if matches!(op, BinOp::Add | BinOp::Sub) {
+        if let Some(ranges) = vrp_wrapping_bin_ranges(op, l, r, m, dest_ty) {
+            let mut hull = ranges[0];
+            for range in &ranges[1..] {
+                hull = vrp_hull(hull, *range);
+            }
+            return Some(hull);
+        }
+    }
     // 同一 SSA 名的自比较（x==x / x!=x / x<=x ...）：整数恒可判定。
     if let (Operand::Var(lv), Operand::Var(rv)) = (l, r) {
         if lv.name() == rv.name() && type_bits(&lv.ty).is_some() {
@@ -1850,10 +3407,41 @@ fn vrp_bin_range(
         }
     }
     let (a, b) = vrp_bin_operands(l, r, m, dest_ty)?;
+    let (a, b) = match op {
+        BinOp::And => match (l, r) {
+            (Operand::Var(_), Operand::Int(c) | Operand::IntTy(c, _)) => (a, VrpRange::point(mask_to_type(*c, dest_ty))),
+            (Operand::Int(c) | Operand::IntTy(c, _), Operand::Var(_)) => (VrpRange::point(mask_to_type(*c, dest_ty)), b),
+            _ => (a, b),
+        },
+        _ => (a, b),
+    };
     let res = match op {
-        BinOp::Add => VrpRange {
-            lo: a.lo.checked_add(b.lo)?,
-            hi: a.hi.checked_add(b.hi)?,
+        BinOp::Add => {
+            let lo = a.lo.checked_add(b.lo)?;
+            let hi = a.hi.checked_add(b.hi)?;
+            let signed = !is_unsigned_ty(dest_ty)
+                && type_bits(dest_ty).is_some_and(|bits| bits >= 32)
+                && match (l, r) {
+                    (Operand::Var(lv), Operand::Var(rv)) => {
+                        !is_unsigned_ty(&lv.ty) && !is_unsigned_ty(&rv.ty)
+                    },
+                    (Operand::Var(v), Operand::Int(_) | Operand::IntTy(..)) | (Operand::Int(_) | Operand::IntTy(..), Operand::Var(v)) => {
+                        !is_unsigned_ty(&v.ty)
+                    },
+                    _ => false,
+                };
+            if signed {
+                // 有符号加法溢出是 UB；裁剪上界可保留循环归纳变量的非负下界。
+                let full = vrp_full_range(dest_ty)?;
+                let lo = lo.max(full.lo);
+                let hi = hi.min(full.hi);
+                if lo > hi {
+                    return None;
+                }
+                VrpRange { lo, hi }
+            } else {
+                VrpRange { lo, hi }
+            }
         },
         BinOp::Sub => VrpRange {
             lo: a.lo.checked_sub(b.hi)?,
@@ -1905,7 +3493,66 @@ fn vrp_bin_range(
                 VrpRange { lo: 0, hi: 1 }
             }
         },
-        // Mod/Shl/Shr/And/Or/Xor/AndAnd/OrOr：不算区间（保守）。
+        BinOp::Shl => {
+            let bits = type_bits(dest_ty)?;
+            if b.lo < 0 || b.hi >= bits as i128 || a.is_empty() {
+                return None;
+            }
+            if is_unsigned_ty(dest_ty) {
+                let unsigned_lhs = match l {
+                    Operand::Var(v) => is_unsigned_ty(&v.ty),
+                    Operand::Int(value) | Operand::IntTy(value, _) => *value >= 0,
+                    _ => false,
+                };
+                if !unsigned_lhs || matches!(dest_ty, Type::Bool) {
+                    return None;
+                }
+                vrp_unsigned_shl_range(a, b, dest_ty)?
+            } else {
+                let mut lo = i128::MAX;
+                let mut hi = i128::MIN;
+                for value in [a.lo, a.hi] {
+                    for shift in [b.lo, b.hi] {
+                        let shifted = value.checked_shl(shift as u32)?;
+                        lo = lo.min(shifted);
+                        hi = hi.max(shifted);
+                    }
+                }
+                VrpRange { lo, hi }
+            }
+        },
+        BinOp::Shr => {
+            let bits = type_bits(dest_ty)?;
+            if b.lo < 0 || b.hi >= bits as i128 {
+                return None;
+            }
+            VrpRange {
+                lo: a.lo.checked_shr(b.hi as u32)?,
+                hi: a.hi.checked_shr(b.lo as u32)?,
+            }
+        },
+        BinOp::And if b.lo == b.hi && b.lo >= 0 => VrpRange { lo: 0, hi: b.lo },
+        BinOp::And if a.lo == a.hi && a.lo >= 0 => VrpRange { lo: 0, hi: a.lo },
+        BinOp::Or if a == VrpRange::point(0) => b,
+        BinOp::Or if b == VrpRange::point(0) => a,
+        BinOp::Or if is_unsigned_ty(dest_ty) && !matches!(dest_ty, Type::Bool) => VrpRange {
+            lo: a.lo.max(b.lo),
+            hi: vrp_full_range(dest_ty)?.hi,
+        },
+        BinOp::AndAnd | BinOp::OrOr => {
+            let l_false = a.lo == 0 && a.hi == 0;
+            let r_false = b.lo == 0 && b.hi == 0;
+            let l_true = a.lo > 0 || a.hi < 0;
+            let r_true = b.lo > 0 || b.hi < 0;
+            match op {
+                BinOp::AndAnd if l_false || r_false => VrpRange::point(0),
+                BinOp::AndAnd if l_true && r_true => VrpRange::point(1),
+                BinOp::OrOr if l_true || r_true => VrpRange::point(1),
+                BinOp::OrOr if l_false && r_false => VrpRange::point(0),
+                _ => VrpRange { lo: 0, hi: 1 },
+            }
+        },
+        // Mod/Or/Xor：不算区间（保守）。
         _ => return None,
     };
     // 结果必须落在目标类型值域内，否则说明回绕/溢出，放弃（退回全区间）。
@@ -1917,14 +3564,22 @@ fn vrp_bin_range(
 }
 
 fn vrp_un_range(op: UnOp, e: &Operand, m: &VrpMap, dest_ty: &Type) -> Option<VrpRange> {
-    let er = match e {
+    let full = vrp_full_range(dest_ty)?;
+    let mut er = match e {
         Operand::Var(v) => m
             .get(&v.name())
             .copied()
             .or_else(|| vrp_full_range(&v.ty))?,
-        Operand::Int(c) => VrpRange::point(*c),
+        Operand::Int(c) | Operand::IntTy(c, _) => VrpRange::point(*c),
         _ => return None,
     };
+    if op == UnOp::Neg && !is_unsigned_ty(dest_ty) && er.lo <= full.lo {
+        // -INT_MIN is undefined.
+        er.lo = full.lo + 1;
+    }
+    if er.is_empty() {
+        return None;
+    }
     let res = match op {
         UnOp::Neg => VrpRange {
             lo: er.hi.checked_neg()?,
@@ -1943,7 +3598,6 @@ fn vrp_un_range(op: UnOp, e: &Operand, m: &VrpMap, dest_ty: &Type) -> Option<Vrp
         // BitNot / Plus：不算。
         _ => return None,
     };
-    let full = vrp_full_range(dest_ty)?;
     if res.lo < full.lo || res.hi > full.hi {
         return None;
     }
@@ -1964,17 +3618,29 @@ fn vrp_refine(
     };
     let cname = cv.name();
     if tracked.contains(&cname) {
-        let cr = if taken { VrpRange::point(1) } else { VrpRange::point(0) };
-        if let Some(base) = m.get(&cname).copied().or_else(|| vrp_full_range(&cv.ty)) {
-            let nr = base.meet(cr);
-            // 空区间 = 该边不可达; 不据此下结论, 退回未精化值 (保守)。
-            if !nr.is_empty() {
-                m.insert(cname.clone(), nr);
-            }
+        let Some(base) = m.get(&cname).copied().or_else(|| vrp_full_range(&cv.ty)) else {
+            return m;
+        };
+        let cr = if !taken {
+            VrpRange::point(0)
+        } else if matches!(cv.ty, Type::Bool) || (base.lo >= 0 && base.hi <= 1) {
+            VrpRange::point(1)
+        } else {
+            base
+        };
+        let nr = base.meet(cr);
+        // 空区间 = 该边不可达; 不据此下结论, 退回未精化值 (保守)。
+        if !nr.is_empty() {
+            m.insert(cname.clone(), nr);
         }
     }
     if let Some(InstKind::Bin { op, l, r }) = defs.get(&cname) {
-        vrp_refine_cmp(&mut m, *op, l, r, taken, tracked);
+        if matches!((op, taken), (BinOp::AndAnd, true) | (BinOp::OrOr, false)) {
+            m = vrp_refine(&m, l, taken, tracked, defs);
+            m = vrp_refine(&m, r, taken, tracked, defs);
+        } else {
+            vrp_refine_cmp(&mut m, *op, l, r, taken, tracked, defs);
+        }
     }
     m
 }
@@ -1982,7 +3648,7 @@ fn vrp_refine(
 fn vrp_operand_range(o: &Operand, m: &VrpMap) -> Option<VrpRange> {
     match o {
         Operand::Var(v) => m.get(&v.name()).copied().or_else(|| vrp_full_range(&v.ty)),
-        Operand::Int(c) => Some(VrpRange::point(*c)),
+        Operand::Int(c) | Operand::IntTy(c, _) => Some(VrpRange::point(*c)),
         _ => None,
     }
 }
@@ -1996,20 +3662,11 @@ fn vrp_refine_cmp(
     r: &Operand,
     taken: bool,
     tracked: &HashSet<String>,
+    defs: &HashMap<String, InstKind>,
 ) {
-    let lr = match vrp_operand_range(l, m) {
-        Some(x) => x,
-        None => return,
+    let Some((lr, rr)) = vrp_bin_operands(l, r, m, &Type::Int) else {
+        return;
     };
-    let rr = match vrp_operand_range(r, m) {
-        Some(x) => x,
-        None => return,
-    };
-    if let (Operand::Var(lv), Operand::Var(rv)) = (l, r) {
-        if is_unsigned_ty(&lv.ty) != is_unsigned_ty(&rv.ty) {
-            return;
-        }
-    }
     let (mut a1, mut a2) = (lr.lo, lr.hi);
     let (mut b1, mut b2) = (rr.lo, rr.hi);
     match (op, taken) {
@@ -2053,11 +3710,143 @@ fn vrp_refine_cmp(
             b1 = lo;
             b2 = hi;
         },
-        // EqEq false / Ne true / 其它：无可用精化。
+        (BinOp::EqEq, false) | (BinOp::Ne, true) => {
+            for (value, other) in [(l, r), (r, l)] {
+                let (Operand::Var(v), Operand::Int(c) | Operand::IntTy(c, _)) = (value, other) else {
+                    continue;
+                };
+                let Some(base) = vrp_operand_range(value, m) else {
+                    continue;
+                };
+                let target = mask_to_type(*c, &v.ty);
+                let narrowed = if base.lo == target {
+                    VrpRange {
+                        lo: target + 1,
+                        hi: base.hi,
+                    }
+                } else if base.hi == target {
+                    VrpRange {
+                        lo: base.lo,
+                        hi: target - 1,
+                    }
+                } else {
+                    base
+                };
+                vrp_apply_narrow(m, value, narrowed.lo, narrowed.hi, tracked);
+            }
+            vrp_refine_cast_nonzero(m, l, r, tracked, defs);
+            vrp_refine_cast_nonzero(m, r, l, tracked, defs);
+            vrp_refine_shift_source(m, l, tracked, defs);
+            vrp_refine_shift_source(m, r, tracked, defs);
+            return;
+        },
         _ => return,
     }
     vrp_apply_narrow(m, l, a1, a2, tracked);
     vrp_apply_narrow(m, r, b1, b2, tracked);
+    vrp_refine_shift_source(m, l, tracked, defs);
+    vrp_refine_shift_source(m, r, tracked, defs);
+}
+
+fn vrp_refine_shift_source(
+    m: &mut VrpMap,
+    value: &Operand,
+    tracked: &HashSet<String>,
+    defs: &HashMap<String, InstKind>,
+) {
+    let Operand::Var(dst) = value else {
+        return;
+    };
+    let Some(InstKind::Bin {
+        op: BinOp::Shr,
+        l,
+        r: Operand::Int(shift),
+    }) = defs.get(&dst.name())
+    else {
+        return;
+    };
+    let Operand::Var(src) = l else {
+        return;
+    };
+    if dst.ty != src.ty {
+        return;
+    }
+    let (Some(bits), Some(full)) = (type_bits(&src.ty), vrp_full_range(&src.ty)) else {
+        return;
+    };
+    if *shift < 0 || *shift >= bits as i128 {
+        return;
+    }
+    let Some(result) = m.get(&dst.name()).copied() else {
+        return;
+    };
+    let (Some(possible_lo), Some(possible_hi)) =
+        (full.lo.checked_shr(*shift as u32), full.hi.checked_shr(*shift as u32))
+    else {
+        return;
+    };
+    let possible = VrpRange {
+        lo: possible_lo,
+        hi: possible_hi,
+    };
+    let result = result.meet(possible);
+    if result.is_empty() {
+        return;
+    }
+    let (Some(lo), Some(hi)) = (
+        result.lo.checked_shl(*shift as u32),
+        result
+            .hi
+            .checked_add(1)
+            .and_then(|v| v.checked_shl(*shift as u32))
+            .and_then(|v| v.checked_sub(1)),
+    ) else {
+        return;
+    };
+    let cur = m.get(&src.name()).copied().unwrap_or(full);
+    let narrowed = VrpRange { lo, hi }.meet(full).meet(cur);
+    vrp_apply_narrow(m, l, narrowed.lo, narrowed.hi, tracked);
+}
+
+fn vrp_refine_cast_nonzero(
+    m: &mut VrpMap,
+    value: &Operand,
+    zero: &Operand,
+    tracked: &HashSet<String>,
+    defs: &HashMap<String, InstKind>,
+) {
+    if !matches!(zero, Operand::Int(0) | Operand::IntTy(0, _)) {
+        return;
+    }
+    let Operand::Var(cast_var) = value else {
+        return;
+    };
+    let Some(InstKind::Cast { ty, e }) = defs.get(&cast_var.name()) else {
+        return;
+    };
+    let Operand::Var(src) = e else {
+        return;
+    };
+    let (Some(cast_bits), Some(src_bits)) = (type_bits(ty), type_bits(&src.ty)) else {
+        return;
+    };
+    if cast_bits > src_bits || !tracked.contains(&src.name()) {
+        return;
+    }
+    let Some(full) = vrp_full_range(&src.ty) else {
+        return;
+    };
+    let cur = m.get(&src.name()).copied().unwrap_or(full);
+    if cur.lo < 0 {
+        return;
+    }
+    let narrowed = VrpRange {
+        lo: cur.lo.max(1),
+        hi: cur.hi,
+    };
+    if !narrowed.is_empty() {
+        m.insert(src.name(), narrowed);
+    }
 }
 
 /// 把窄化后的区间写回 tracked 的 Var 操作数（空区间或越界 ⇒ 不写）。
@@ -2086,15 +3875,25 @@ fn vrp_provable_branch_value(
     cond: &Operand,
     out: &VrpMap,
     defs: &HashMap<String, InstKind>,
+    known_names: &HashSet<String>,
     ty_map: &HashMap<String, Type>,
+    return_ranges: Option<&HashMap<String, SsaReturnRange>>,
 ) -> Option<i128> {
     match cond {
-        Operand::Int(v) => Some(if *v != 0 { 1 } else { 0 }),
+        Operand::Int(v) | Operand::IntTy(v, _) => Some(if *v != 0 { 1 } else { 0 }),
         Operand::Var(v) => {
             let name = v.name();
             let r = out.get(&name).copied().or_else(|| {
-                defs.get(&name)
-                    .and_then(|k| vrp_eval_inst_range(k, out, ty_map.get(&name).unwrap_or(&v.ty)))
+                defs.get(&name).and_then(|k| {
+                    vrp_eval_inst_range(
+                        k,
+                        out,
+                        ty_map.get(&name).unwrap_or(&v.ty),
+                        defs,
+                        known_names,
+                        return_ranges,
+                    )
+                })
             })?;
             if r.lo == 0 && r.hi == 0 {
                 Some(0)
@@ -2108,39 +3907,73 @@ fn vrp_provable_branch_value(
     }
 }
 
-// =====================================================================
-// P15a. member_store_forward: 跨块 MemberStore -> MemberLoad 拷贝传播
-// =====================================================================
+// P15a. member_store_forward: 跨块 MemberStore/MemberAddr+Store -> MemberLoad 拷贝传播
 
-/// 「直接结构体字段」是否值得跟踪: 非 `->`、非位域、标量整数字段, 且所属为 Struct
-/// (Union 字段互相重叠, 不跟踪; 位域共享存储单元, 不跟踪)。
-fn msf_trackable_field(obj_ty: &Type, field: &str, is_arrow: bool) -> bool {
-    if is_arrow {
-        return false;
-    }
-    let fields = match obj_ty {
-        Type::Struct(_, fs, _, _) => fs,
-        _ => return false,
-    };
-    match crate::ast::find_field(fields, field) {
-        Some((f, _)) => f.bit_width.is_none() && type_bits(&f.ty).is_some(),
-        None => false,
-    }
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum MsfBase {
+    Object(String),
+    Pointer(String),
 }
 
-fn msf_obj_base(o: &Operand) -> Option<String> {
-    match o {
-        Operand::Var(v) => Some(v.base.clone()),
-        _ => None,
-    }
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct MsfLoc {
+    base: MsfBase,
+    offset: usize,
+    size: usize,
 }
 
-/// 一条 Store 的地址操作数解析: 干净的结构体字段 ⇒ Field((基,字段), Some(src));
-/// 字段对但 src 非 Var ⇒ Field(loc, None) (记 kill); 其余 (整个对象/指针/数组/
-/// 无法解析) ⇒ Opaque (可能别名 ⇒ 调用方清空全部)。
+#[derive(Clone, PartialEq)]
+struct MsfValue {
+    src: Operand,
+    obj_ty: Type,
+}
+
+type MsfMap = HashMap<MsfLoc, MsfValue>;
+
 enum MsfStore {
-    Field((String, String), Option<SsaVar>),
+    Field(MsfLoc, Type, Operand),
     Opaque,
+}
+
+fn msf_field(obj: &Operand, obj_ty: &Type, field: &str, is_arrow: bool) -> Option<(MsfLoc, Type)> {
+    let Operand::Var(v) = obj else {
+        return None;
+    };
+    let record_ty = if is_arrow {
+        match obj_ty {
+            Type::Ptr(q) => &q.base,
+            _ => return None,
+        }
+    } else {
+        obj_ty
+    };
+    let Type::Struct(_, fields, _, _, _) = record_ty else {
+        return None;
+    };
+    if record_ty.has_vla() {
+        return None;
+    }
+    let (f, extra) = crate::ast::find_field(fields, field)?;
+    if f.bit_width.is_some() || f.quals.is_volatile() || type_bits(&f.ty).is_none() {
+        return None;
+    }
+    let size = f.ty.size();
+    if size == 0 {
+        return None;
+    }
+    let base = if is_arrow {
+        MsfBase::Pointer(v.name())
+    } else {
+        MsfBase::Object(v.base.clone())
+    };
+    Some((
+        MsfLoc {
+            base,
+            offset: f.offset.checked_add(extra)?,
+            size,
+        },
+        record_ty.clone(),
+    ))
 }
 
 fn msf_store_loc(e: &Operand, src: &Operand, defs: &HashMap<String, InstKind>) -> MsfStore {
@@ -2153,26 +3986,108 @@ fn msf_store_loc(e: &Operand, src: &Operand, defs: &HashMap<String, InstKind>) -
             ..
         }) = defs.get(&ev.name())
         {
-            if msf_trackable_field(obj_ty, field, *is_arrow) {
-                let base = msf_obj_base(obj);
-                if let (Some(base), Operand::Var(s)) = (base, src) {
-                    return MsfStore::Field((base, field.clone()), Some(s.clone()));
-                }
-                if let Some(base) = msf_obj_base(obj) {
-                    return MsfStore::Field((base, field.clone()), None);
-                }
+            if let Some((loc, record_ty)) = msf_field(obj, obj_ty, field, *is_arrow) {
+                return MsfStore::Field(loc, record_ty, src.clone());
             }
         }
     }
     MsfStore::Opaque
 }
 
-/// 内存状态: (对象基名, 字段名) -> 最后一次写入该位置的 SSA 名 (全路径成立)。
-type MsfMap = HashMap<(String, String), SsaVar>;
+fn msf_common_initial(a: &Type, b: &Type) -> bool {
+    let (Type::Struct(_, af, _, _, _), Type::Struct(_, bf, _, _, _)) = (a, b) else {
+        return false;
+    };
+    let Some((x, y)) = af.first().zip(bf.first()) else {
+        return false;
+    };
+    if crate::ast::type_equal(&x.ty, &y.ty) {
+        return true;
+    }
+    x.name.is_empty()
+        && y.name.is_empty()
+        && matches!(&x.ty, Type::Struct(..) | Type::Union(..))
+        && matches!(&y.ty, Type::Struct(..) | Type::Union(..))
+        && msf_common_initial(&x.ty, &y.ty)
+}
 
-/// 单条指令对内存状态的影响 (MemberLoad 是读, 不进此函数)。
-fn msf_apply_inst(kind: &InstKind, m: &mut MsfMap, defs: &HashMap<String, InstKind>) {
+fn msf_record_includes(outer: &Type, target: &Type, depth: u8) -> bool {
+    if depth > 16 || crate::ast::type_equal(outer, target) {
+        return true;
+    }
+    let fields = match outer {
+        Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => fields,
+        _ => return false,
+    };
+    fields.iter().any(|f| match &f.ty {
+        Type::Array(elem, _) => msf_record_includes(&elem.base, target, depth + 1),
+        Type::Struct(..) | Type::Union(..) => msf_record_includes(&f.ty, target, depth + 1),
+        _ => false,
+    })
+}
+
+fn msf_contains_may_alias(ty: &Type, depth: u8) -> bool {
+    if depth > 16 || ty.is_may_alias() {
+        return true;
+    }
+    match ty {
+        Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => fields
+            .iter()
+            .any(|f| msf_contains_may_alias(&f.ty, depth + 1)),
+        Type::Array(elem, _) => msf_contains_may_alias(&elem.base, depth + 1),
+        _ => false,
+    }
+}
+
+fn msf_struct_types_noalias(a: &Type, b: &Type) -> bool {
+    if !matches!(a, Type::Struct(..)) || !matches!(b, Type::Struct(..)) {
+        return false;
+    }
+    if msf_contains_may_alias(a, 0) || msf_contains_may_alias(b, 0) {
+        return false;
+    }
+    !crate::ast::type_equal(a, b)
+        && !msf_common_initial(a, b)
+        && !msf_record_includes(a, b, 0)
+        && !msf_record_includes(b, a, 0)
+}
+
+fn msf_may_alias(a: &MsfLoc, a_ty: &Type, b: &MsfLoc, b_ty: &Type, strict_aliasing: bool) -> bool {
+    if let (MsfBase::Object(a), MsfBase::Object(b)) = (&a.base, &b.base) {
+        if a != b {
+            return false;
+        }
+    }
+    if a.base == b.base || crate::ast::type_equal(a_ty, b_ty) {
+        return a.offset < b.offset.saturating_add(b.size)
+            && b.offset < a.offset.saturating_add(a.size);
+    }
+    !strict_aliasing || !msf_struct_types_noalias(a_ty, b_ty)
+}
+
+fn msf_write(m: &mut MsfMap, loc: MsfLoc, obj_ty: Type, src: Operand, strict_aliasing: bool) {
+    let stale: Vec<MsfLoc> = m
+        .iter()
+        .filter_map(|(old, value)| {
+            msf_may_alias(old, &value.obj_ty, &loc, &obj_ty, strict_aliasing).then_some(old.clone())
+        })
+        .collect();
+    for old in stale {
+        m.remove(&old);
+    }
+    m.insert(loc, MsfValue { src, obj_ty });
+}
+
+fn msf_apply_inst(
+    kind: &InstKind,
+    m: &mut MsfMap,
+    defs: &HashMap<String, InstKind>,
+    strict_aliasing: bool,
+) {
     match kind {
+        InstKind::MemberStore {
+            is_volatile: true, ..
+        } => m.clear(),
         InstKind::MemberStore {
             obj,
             obj_ty,
@@ -2181,48 +4096,47 @@ fn msf_apply_inst(kind: &InstKind, m: &mut MsfMap, defs: &HashMap<String, InstKi
             is_arrow,
             ..
         } => {
-            if msf_trackable_field(obj_ty, field, *is_arrow) {
-                match (msf_obj_base(obj), src) {
-                    (Some(base), Operand::Var(s)) => {
-                        m.insert((base, field.clone()), s.clone());
-                    },
-                    (Some(base), _) => {
-                        m.remove(&(base, field.clone()));
-                    },
-                    _ => m.clear(),
-                }
+            if let Some((loc, record_ty)) = msf_field(obj, obj_ty, field, *is_arrow) {
+                msf_write(m, loc, record_ty, src.clone(), strict_aliasing);
             } else {
                 m.clear();
             }
         },
-        InstKind::Store { e, src, .. } => match msf_store_loc(e, src, defs) {
-            MsfStore::Field(loc, Some(s)) => {
-                m.insert(loc, s);
-            },
-            MsfStore::Field(loc, None) => {
-                m.remove(&loc);
+        InstKind::Store {
+            is_volatile: false,
+            e,
+            src,
+            ..
+        } => match msf_store_loc(e, src, defs) {
+            MsfStore::Field(loc, record_ty, src) => {
+                msf_write(m, loc, record_ty, src, strict_aliasing);
             },
             MsfStore::Opaque => m.clear(),
         },
-        // 数组元素写 / 调用 (opaque) /  volatile 之外的未知写一律清空 (保守)。
+        InstKind::Store { .. } => m.clear(),
         InstKind::IndexStore { .. }
         | InstKind::Call { .. }
         | InstKind::Invoke { .. }
         | InstKind::EhLandingPad { .. } => m.clear(),
+        InstKind::InlineAsm {
+            volatile,
+            clobbers,
+            input_constraints,
+            output_constraints,
+            ..
+        } if *volatile
+            || asm_has_memory_clobber(clobbers)
+            || asm_constraints_touch_memory(input_constraints)
+            || asm_constraints_touch_memory(output_constraints) =>
+        {
+            m.clear()
+        },
         _ => {},
     }
 }
 
-/// P15a. member_store_forward: 跨基本块把「全路径最后都写入同一 SSA 名」的结构体
-/// 标量字段的 MemberLoad 替换成那个 SSA 名 (拷贝传播)。这样 `if (c) a.x=i; else
-/// a.x=i; if (a.x != i) link_error();` 里的 `a.x` 折叠成 `i`, `i != i` 再由 VRP
-/// 折成恒假, 死调用被 jt/dbe 删除 (修复 20041008-1.c)。
-///
-/// 保守性: 只跟踪**直接**结构体标量字段 (非 `->`/非位域/非 union); 任何调用、
-/// 指针解引用、数组/不透明写都清空全部状态 (可能别名); 汇合处取交集 (要求所有
-/// 前驱写入**同一个 SSA 名**); 转发要求 src 与 load 目标同类型; 只移除非 volatile
-/// 的 MemberLoad。宁漏勿错。
-pub fn member_store_forward(func: &mut Function) -> bool {
+/// 把全路径最后写入同一标量字段的值转发到非 volatile MemberLoad。
+pub fn member_store_forward(func: &mut Function, strict_aliasing: bool) -> bool {
     let defs = collect_defs(func);
     let preds = preds_from_terminators(func);
     let order = rpo_order(func);
@@ -2249,9 +4163,7 @@ pub fn member_store_forward(func: &mut Function) -> bool {
                             cur = t.clone();
                             init = true;
                         } else {
-                            cur.retain(|k, v| {
-                                t.get(k).map(|x| x.name() == v.name()).unwrap_or(false)
-                            });
+                            cur.retain(|k, v| t.get(k).is_some_and(|x| x == v));
                         }
                     },
                     None => {
@@ -2263,7 +4175,7 @@ pub fn member_store_forward(func: &mut Function) -> bool {
             in_map.insert(bb_name.clone(), cur.clone());
             let mut m = cur;
             for inst in &bb.insts {
-                msf_apply_inst(&inst.kind, &mut m, &defs);
+                msf_apply_inst(&inst.kind, &mut m, &defs, strict_aliasing);
             }
             if out_map.get(bb_name).map(|o| *o != m).unwrap_or(true) {
                 out_map.insert(bb_name.clone(), m);
@@ -2274,38 +4186,54 @@ pub fn member_store_forward(func: &mut Function) -> bool {
 
     // 转发: 逐块从 in 状态重放, 在每个 (非 volatile) MemberLoad 处查当前状态。
     let mut rename: HashMap<String, SsaVar> = HashMap::new();
+    let mut changed = false;
     for bb_name in &order {
-        let Some(bb) = func.blocks.get(bb_name) else {
+        let Some(bb) = func.blocks.get_mut(bb_name) else {
             continue;
         };
         let mut m = in_map.get(bb_name).cloned().unwrap_or_default();
-        for inst in &bb.insts {
+        for inst in &mut bb.insts {
             if let InstKind::MemberLoad {
                 obj,
                 obj_ty,
                 field,
+                ty,
                 is_volatile: false,
                 is_arrow,
                 ..
             } = &inst.kind
             {
                 if let Some(d) = &inst.dest {
-                    if msf_trackable_field(obj_ty, field, *is_arrow) {
-                        if let Some(base) = msf_obj_base(obj) {
-                            if let Some(s) = m.get(&(base, field.clone())) {
-                                if s.ty == d.ty {
+                    if let Some((loc, _)) = msf_field(obj, obj_ty, field, *is_arrow) {
+                        if let Some(value) = m.get(&loc) {
+                            match &value.src {
+                                Operand::Var(s) if s.ty == *ty => {
                                     rename.insert(d.name(), s.clone());
-                                }
+                                },
+                                Operand::Int(i) | Operand::IntTy(i, _) => {
+                                    let stored = if matches!(ty, Type::Bool) {
+                                        i128::from(*i != 0)
+                                    } else {
+                                        mask_to_type(*i, ty)
+                                    };
+                                    inst.kind = InstKind::Bin {
+                                        op: BinOp::Add,
+                                        l: Operand::Int(stored),
+                                        r: Operand::Int(0),
+                                    };
+                                    changed = true;
+                                },
+                                _ => {},
                             }
                         }
                     }
                 }
             }
-            msf_apply_inst(&inst.kind, &mut m, &defs);
+            msf_apply_inst(&inst.kind, &mut m, &defs, strict_aliasing);
         }
     }
     if rename.is_empty() {
-        return false;
+        return changed;
     }
     rename_uses(func, &rename);
     // 被转发的 MemberLoad 现已无引用, 移除以免留死读。
@@ -2552,9 +4480,7 @@ fn eval_unop(op: UnOp, v: i128) -> Option<i128> {
     })
 }
 
-// =====================================================================
 // 跨函数 DCE: 在 module 层面做, 由 driver 调用 (不放在 run)
-// =====================================================================
 
 /// 跨函数 DCE: 给定函数集合 + 已知的入口，标记可达函数，
 /// 删除不可达的 internal static 函数 (FuncDecl)。
@@ -2583,8 +4509,14 @@ pub fn cross_function_dce_with_roots(
     let mut addr_edges: HashMap<String, HashSet<String>> = HashMap::new();
     for f in funcs.iter() {
         let (calls, addrs) = collect_func_refs(f, &func_names);
-        callee_edges.entry(f.name.name.clone()).or_default().extend(calls);
-        addr_edges.entry(f.name.name.clone()).or_default().extend(addrs);
+        callee_edges
+            .entry(f.name.name.clone())
+            .or_default()
+            .extend(calls);
+        addr_edges
+            .entry(f.name.name.clone())
+            .or_default()
+            .extend(addrs);
     }
 
     // 排障用：`DCC_DCE_TRACE=<函数名>` 打出「谁把这个 static 函数钉成了根」。
@@ -2593,7 +4525,7 @@ pub fn cross_function_dce_with_roots(
     if let Some(who) = std::env::var_os("DCC_DCE_TRACE") {
         let who = who.to_string_lossy().into_owned();
         for (caller, cs) in &callee_edges {
-            if cs.iter().any(|c| *c == who) {
+            if cs.contains(&who) {
                 eprintln!("DCE-REF| {caller} -> {who}");
             }
         }
@@ -2633,8 +4565,7 @@ pub fn cross_function_dce_with_roots(
         }
         // 裸声明（`body.is_none()`）不给同名 static 定义续命：C 里这两种 decl 可以共存，
         // 名字的链接归属归定义那一侧，发不发射只看有没有人真用它。
-        if f.body.is_none() && !is_dce_root_hard(f) && static_defs.contains(f.name.name.as_str())
-        {
+        if f.body.is_none() && !is_dce_root_hard(f) && static_defs.contains(f.name.name.as_str()) {
             continue;
         }
         roots.insert(f.name.name.clone());
@@ -2685,7 +4616,7 @@ pub fn cross_function_dce_with_roots(
 /// 「无论如何都得留着」的硬根。除了传统的非 static/main/extern/`__used`/`retain`/ctor/dtor，
 /// 还必须包含下面这些「C 层没人调用是常态」的形状——误删它们的代价远比少删一点大：
 ///   * `alias_name.is_some()`：`__attribute__((alias/copy))` 的**持有者**自己。旧版只把 alias
-///     的目标当根（`opt.rs` 里做了），持有者却因「没人直接调用」被删 ⇒ `.set` 消失、
+///     目标当根（`opt.rs` 里做了），持有者却因「没人直接调用」被删 ⇒ `.set` 消失、
 ///     弱桩不可见；
 ///   * `ifunc_resolver.is_some()` / `!target_clones.is_empty()`：这两个字段本身就代表
 ///     「产物里有对外可见的实体」（IFUNC 基名、CPUID 变体族）；
@@ -2752,7 +4683,7 @@ fn walk_block_refs(
 
 /// 一个「项列表」层面的引用采集。拆出来是因为 `Stmt::Switch` 除了 `cases` 还有一份
 /// `prelude`（`switch (x) { a = f(); case 1: … }` 里第一个 case 之前的那些语句），而调用图
-/// 以前只看 `expr` + `cases` ⇒ **只被 prelude 调用的 `static` 函数会被 M16 跨函数 DCE 当作
+/// 以前只看 `expr` + `cases` ⇒ **只被 prelude 调用的 `static` 函数会被 跨函数 DCE 当作
 /// 不可达删掉，而 `call` 照样发射**（实测 `-O2` 链接报 `undefined reference to 'addone'`，
 /// `-O0/-O1` 正常）。同一个不穷尽在 `structure.rs`（发射）与 `ast_dispatch.rs`（事实收集）里
 /// 都已经走 `prelude`，只有这里没走。
@@ -2789,7 +4720,7 @@ fn walk_items_refs(
                 // size_mul(count, sizeof))`）。那里 `count` 是常量，但尺寸表达式里的 `Call`
                 // 不进常量求值（bound 在 sema 阶段就算，早于内联/常量折叠）⇒ 类型被当成
                 // VLA、codegen 真的发出 `call size_mul`；而这份 walker 以前只看 `v.init`，
-                // 看不到 bound 里的调用 ⇒ `size_mul`/`size_add` 被 M16 跨函数 DCE 当不可达
+                // 看不到 bound 里的调用 ⇒ `size_mul`/`size_add` 被 跨函数 DCE 当不可达
                 // 删掉，链接报 `undefined reference to 'size_mul'`（实测 `fs/notify/fdinfo.o`；
                 // 五秒夹具：`unsigned char buf[mul_sz(3,4)];`）。
                 // VLA bound 的调用收集必须下探结构体字段（`__DEFINE_FLEX` 的匿名 union
@@ -2798,7 +4729,9 @@ fn walk_items_refs(
                 // 重复展开，规模是指数级。实测 `net/ipv4/tcp_input.o` 因此 25 分钟不出产物，
                 // perf/gdb 一直停在 `walk_type_refs` 的 Struct 分支上。一次展开内按字段表
                 // 地址去重：同一份字段表里的 VLA bound 只会被收一遍，收集本身是幂等的。
-                let mut ty_seen: HashSet<usize> = HashSet::new();
+                // `VisitSet` 实例作用域是**一个声明根**，不得跨声明共享（变量槽按
+                // 首次出现序分配，跨根去重会改变 `var_bytes`/帧）。
+                let mut ty_seen = crate::visit_set::VisitSet::new();
                 walk_type_refs(&v.ty, func_names, calls, address_taken, &mut ty_seen);
                 // `__attribute__((cleanup(f)))` 是一个**调用**，只是不写成 `Expr::Call`。
                 // 不记进调用图，DCE 就会把只被 cleanup 用的 static 函数删掉：实测
@@ -2827,7 +4760,7 @@ fn walk_type_refs(
     func_names: &HashSet<String>,
     calls: &mut Vec<String>,
     address_taken: &mut HashSet<String>,
-    seen: &mut HashSet<usize>,
+    seen: &mut crate::visit_set::VisitSet,
 ) {
     use crate::ast::{ArraySize, Type};
     match ty {
@@ -2838,18 +4771,16 @@ fn walk_type_refs(
         Type::Array(inner, ArraySize::Const(_)) => {
             walk_type_refs(&inner.base, func_names, calls, address_taken, seen)
         },
-        Type::Ptr(inner)
-        | Type::Complex(inner)
-        | Type::Imaginary(inner)
-        | Type::Atomic(inner) => {
+        Type::Ptr(inner) | Type::Complex(inner) | Type::Imaginary(inner) | Type::Atomic(inner) => {
             walk_type_refs(&inner.base, func_names, calls, address_taken, seen)
         },
         // **结构/联合的字段类型也要下探**：内核 `__DEFINE_FLEX()` 展开的是
         // `union { u8 bytes[struct_size_t(...)]; type obj; } name_u;`，那个带 VLA bound 的
         // 数组坐的是**匿名联合的字段**，不在 `VarDecl.ty` 的直线上。只走包裹层就漏掉它
         // （实测 `fs/notify/fdinfo.o` 的 `size_mul`/`size_add` 仍然被删）。
-        Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
+        Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => {
             // 同一份字段表只展开一次（见调用点处 `ty_seen` 的理由）。
+            // insert-only：这里不判环，只登记，不调 leave。
             if !seen.insert(std::sync::Arc::as_ptr(fields) as usize) {
                 return;
             }
@@ -3170,7 +5101,7 @@ fn collect_uses(k: &InstKind, out: &mut Vec<String>) {
 /// 收集表达式里**按名字**读到的对象（基名，不是 SSA 名）。
 ///
 /// 可见性放到 `ssa` 模块级：`liveness` 要用它回答「这条 `PreservedDecl` 的
-/// 初始化式读了哪些基名」—— 那些读取在 IR 里没有 use 边（报告 §5.38）。
+/// 初始化式读了哪些基名」—— 那些读取在 IR 里没有 use 边。
 pub(super) fn collect_expr_uses(e: &Expr, out: &mut Vec<String>) {
     match e {
         Expr::Ident { name, .. } => out.push(name.name.clone()),
@@ -3367,9 +5298,7 @@ fn operand_uses_op(o: &Operand) -> Vec<String> {
     v
 }
 
-// =====================================================================
 // 通用 CFG / 重命名工具 (P17 / P18 / P19 共用)
-// =====================================================================
 
 /// 从终结符派生后继。**不得**读 `bb.succs`: `succs`/`preds` 是 SSA 构造时填的缓存,
 /// 任何改 terminator 的 pass 之后即为脏 (见 `crate::ssa::cfg::term_succs` 的同一说明)。
@@ -3475,7 +5404,7 @@ fn operand_identity(o: &Operand) -> String {
 /// 类型标签: 参与值号时必须能区分不同类型 (`Cast` 的目标准类型与 `Bin` 的宽度)。
 ///
 /// 走 `Type::identity_tag`（确定且有界）而不是派生 `Debug`：`Debug` 按树展开聚合类型
-/// 的字段, 内核里的共享 DAG 类型（`struct page` 等）会按层翻倍, 实测单次申请 3.4 GB
+/// 字段, 内核里的共享 DAG 类型（`struct page` 等）会按层翻倍, 实测单次申请 3.4 GB
 /// 直接分配失败。`None` = 本次不参与值编号, 由调用方的 `Option` 链自然吞掉。
 fn type_tag_of(ty: &Type) -> Option<String> {
     ty.identity_tag()
@@ -3625,9 +5554,7 @@ fn access_loc(addr: &Operand, defs: &HashMap<String, InstKind>) -> StoreLoc {
     }
 }
 
-// =====================================================================
 // P17. GVN (全局值编号)
-// =====================================================================
 
 /// 一个纯运算的「表达式形状」: 运算 + 各操作数的值身份。
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -3800,7 +5727,7 @@ pub fn gvn(func: &mut Function) -> bool {
                                     //
                                     // 不同基名同样危险：`target` 的基名只要在函数里还有
                                     // **别的版本**，塌缩后那条赋值语句就排在 `dest = …` 之前
-                                    // 的某处，读到的不是 `target` 这个版本而是它后来的重写。
+                                    // 某处，读到的不是 `target` 这个版本而是它后来的重写。
                                     // 实测 sqlite3.c：`main` 里 `List *r = 0` 被归一到更早的
                                     // `p = 0`（`r.1 = p.1 + 0`），重建后成为 `r = p`，于是
                                     // `sqlite3SrcListAppend` 拿到一个早已 free/realloc 过的
@@ -3958,11 +5885,7 @@ fn collect_var_table(func: &Function) -> HashMap<String, SsaVar> {
 /// 「数组对象在自己的槽里」取址, 读到的却是槽里存的地址。实测 torture
 /// `pr38048-2.c` (`det += a[j][0] + a[j][1]`): -O2 把 `a[j][0]` 读成指针本身的
 /// 低 4 字节, `inv_J` 由 15 变 3。
-fn val_key(
-    k: &InstKind,
-    _defs: &HashMap<String, InstKind>,
-    dest_ty: &Type,
-) -> Option<ValKey> {
+fn val_key(k: &InstKind, _defs: &HashMap<String, InstKind>, dest_ty: &Type) -> Option<ValKey> {
     if matches!(dest_ty, Type::Array(..)) {
         return None;
     }
@@ -3996,9 +5919,8 @@ fn val_key(
             // 先物化成一个普通临时值, 下游再看不到字段宽度。实测 torture
             // `pr34971.c` (`(x.b<<8) + (x.b>>32)`, b 是 40 位位域): -O2 把两次读
             // 归一后移位跳过 40 位掩码, `0x10000000100 + 1` 直接与 `0x101` 比较而 abort。
-            if let Type::Struct(_, fields, _, _) = obj_ty {
-                if crate::ast::find_field(fields, field)
-                    .is_some_and(|(f, _)| f.bit_width.is_some())
+            if let Type::Struct(_, fields, _, _, _) = obj_ty {
+                if crate::ast::find_field(fields, field).is_some_and(|(f, _)| f.bit_width.is_some())
                 {
                     return None;
                 }
@@ -4040,18 +5962,13 @@ fn inst_reads_symbol_value(k: &InstKind) -> bool {
         InstKind::Bin { l, r, .. } => hit(l) || hit(r),
         InstKind::Un { e, .. } | InstKind::Cast { e, .. } => hit(e),
         InstKind::Select {
-            cond,
-            then_,
-            else_,
-            ..
+            cond, then_, else_, ..
         } => hit(cond) || hit(then_) || hit(else_),
         _ => false,
     }
 }
 
-// =====================================================================
 // P18. DSE (死存储消除)
-// =====================================================================
 
 /// 从某条写往后的「访问序列」元素。
 #[derive(Clone, PartialEq, Debug)]
@@ -4068,7 +5985,7 @@ enum FutureAccess {
 ///
 /// 判据 (局部 + 沿单入链的全局):
 ///   * 从本写往后走: 先遇到「同位置的写」⇒ 本写被覆盖 ⇒ 死; 先遇到任何可能读该位置
-///     的访问 ⇒ 活。走到一条**无后继**的终点 (Ret/Unreachable) 且全程无人读 ⇒ 死。
+///     访问 ⇒ 活。走到一条**无后继**的终点 (Ret/Unreachable) 且全程无人读 ⇒ 死。
 ///   * 链只沿「后继唯一前驱」扩展, 分支处直接截断当不完整 ⇒ 宁少删不错删。
 ///   * `is_volatile` 写永不删 (可观测副作用, 与有没有人读无关); volatile 读一律当读者。
 ///   * 位置不可名 (`*p` / `p->f` / 计算出的地址) 的写永不删 —— 本层没有 memory SSA,
@@ -4421,9 +6338,7 @@ where
     }
 }
 
-// =====================================================================
 // P19. Jump Threading (跳转穿线)
-// =====================================================================
 
 /// 跳转穿线: 消除常量分支与空跳转链, 减少冗余跳转与不可达块。
 ///
@@ -4634,9 +6549,7 @@ fn refresh_cfg_caches(func: &mut Function) {
     crate::ssa::refresh_cfg(func);
 }
 
-// =====================================================================
 // P16. 软件流水 —— 真实现已接入（上面 `run_pipelining`），旧占位已删
-// =====================================================================
 //
 // 旧 P16 是空函数体 + 无条件 `modified = true`: 它不改 IR 却报告「改了」,
 // 与旧 P12 同一种骗调度器的形态。当年留下三条前置，现在的状态：
@@ -4725,6 +6638,7 @@ mod tests {
             no_sanitize: vec![],
             target_clones: vec![],
             returns_nonnull: false,
+            nonnull_params: Vec::new(),
             ctor_priority: None,
             dtor_priority: None,
             is_retain: false,
@@ -4755,6 +6669,1598 @@ mod tests {
             is_nodiscard: false,
             asm_label: None,
         }
+    }
+
+    #[test]
+    fn member_store_forward_respects_field_ranges_and_strict_aliasing() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+struct X { double m; int x; };
+struct Y { int y; short d; };
+struct S { int a; int b; };
+struct C1 { int a; int b; };
+struct C2 { int a; int c; };
+struct __attribute__((may_alias)) A { int a; };
+struct __attribute__((may_alias)) F;
+struct F { int a; };
+struct B { int b; };
+struct H { struct A a; int h; };
+struct V { volatile int v; };
+void link_error(void);
+void external(void);
+void disjoint(struct X *x, struct Y *y)
+{
+  x->x = 0;
+  y->y = 1;
+  if (x->x != 0) link_error();
+}
+void same_type_disjoint(struct S *x, struct S *y)
+{
+  x->a = 0;
+  y->b = 1;
+  if (x->a != 0) link_error();
+}
+void common_initial(struct C1 *x, struct C2 *y)
+{
+  x->a = 0;
+  y->a = 1;
+  if (x->a != 0) link_error();
+}
+void may_alias(struct A *x, struct B *y)
+{
+  x->a = 0;
+  y->b = 1;
+  if (x->a != 0) link_error();
+}
+void forward_may_alias(struct F *x, struct B *y)
+{
+  x->a = 0;
+  y->b = 1;
+  if (x->a != 0) link_error();
+}
+void volatile_field(struct V *x)
+{
+  x->v = 0;
+  if (x->v != 0) link_error();
+}
+void contains_may_alias(struct H *x, struct B *y)
+{
+  x->h = 0;
+  y->b = 1;
+  if (x->h != 0) link_error();
+}
+void opaque_call(struct X *x)
+{
+  x->x = 0;
+  external();
+  if (x->x != 0) link_error();
+}
+"#,
+            "member-forward.c",
+        );
+        let build = |name: &str| {
+            prog.decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .map(|f| crate::ssa::build_from_func(f).unwrap())
+                .unwrap()
+        };
+        let calls = |func: &Function| {
+            func.blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count()
+        };
+        for (name, expected) in [
+            ("disjoint", 0),
+            ("same_type_disjoint", 0),
+            ("common_initial", 1),
+            ("may_alias", 1),
+            ("forward_may_alias", 1),
+            ("volatile_field", 1),
+            ("contains_may_alias", 1),
+            ("opaque_call", 1),
+        ] {
+            let mut ssa = build(name);
+            run_with_opts(&mut ssa, 2, true);
+            assert_eq!(calls(&ssa), expected, "{name}");
+        }
+        let mut ssa = build("disjoint");
+        run_with_opts(&mut ssa, 2, false);
+        assert_eq!(calls(&ssa), 1);
+    }
+
+    #[test]
+    fn direct_return_ranges_fold_narrow_parameter_return() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+int a(signed char c) { return c; }
+int wide(unsigned char c) { return c; }
+unsigned int wrap(signed char c) { return c; }
+int computed(int c) { return c + 1; }
+_Bool truth(int c) { return c; }
+void link_error(void);
+void test(int d) { if (a(d) > 200) link_error(); }
+"#,
+            "return-range.c",
+        );
+        let ranges = direct_return_ranges(&prog);
+        assert_eq!(ranges["a"].ret_ty, Type::Int);
+        assert_eq!(ranges["a"].range, VrpRange { lo: -128, hi: 127 });
+        assert_eq!(ranges["wide"].range, VrpRange { lo: 0, hi: 255 });
+        assert!(!ranges.contains_key("wrap"));
+        assert!(!ranges.contains_key("computed"));
+        assert!(!ranges.contains_key("truth"));
+
+        let test = prog
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Func(f) if f.name.name == "test" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        let mut ssa = crate::ssa::build_from_func(test).unwrap();
+        let mut baseline = ssa.fork();
+        assert!(!value_range_propagation(&mut baseline));
+        assert!(value_range_propagation_with_ranges(&mut ssa, Some(&ranges)));
+        let branches: Vec<_> = ssa
+            .blocks
+            .values()
+            .filter_map(|b| match &b.term {
+                Terminator::Branch { cond, .. } => Some(cond),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(branches.len(), 1);
+        assert_eq!(*branches[0], Operand::Int(0));
+
+        let call = InstKind::Call {
+            callee: Operand::SymAddr(
+                "a".into(),
+                Type::Func(Box::new(Type::Int.into()), vec![Type::Char.into()]),
+            ),
+            args: vec![],
+            ret_ty: Type::Int,
+        };
+        let no_defs = HashMap::new();
+        let no_known_names = HashSet::new();
+        assert!(vrp_eval_inst_range(
+            &call,
+            &VrpMap::new(),
+            &Type::Long,
+            &no_defs,
+            &no_known_names,
+            Some(&ranges)
+        )
+        .is_none());
+        assert!(vrp_eval_inst_range(
+            &call,
+            &VrpMap::new(),
+            &Type::Int,
+            &no_defs,
+            &no_known_names,
+            Some(&ranges)
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn vrp_folds_equalities_across_signed_to_unsigned_conversion() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+void link_error(void);
+void impossible(int i)
+{
+  if (i >= -5 && i <= 8)
+    {
+      unsigned int j = i;
+      if (j == -6)
+        link_error ();
+      if (j == 9)
+        link_error ();
+    }
+}
+void reachable(int i)
+{
+  if (i >= -5 && i <= 8)
+    {
+      unsigned int j = i;
+      if (j == -1)
+        link_error ();
+    }
+}
+"#,
+            "conversion-range.c",
+        );
+        for (name, expected) in [("impossible", true), ("reachable", false)] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func).unwrap();
+            assert_eq!(value_range_propagation(&mut ssa), expected);
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, if expected { 0 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn vrp_folds_offset_and_disjoint_conversion_equalities() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+void link_error(void);
+void offset_impossible(int i)
+{
+  if (i >= -5 && i <= 8)
+    {
+      unsigned int j = i + 1;
+      if (j == -5)
+        link_error ();
+      if (j == 10)
+        link_error ();
+    }
+}
+void offset_reachable(int i)
+{
+  if (i >= -5 && i <= 8)
+    {
+      unsigned int j = i + 1;
+      if (j == 0)
+        link_error ();
+    }
+}
+void disjoint_impossible(unsigned int i)
+{
+  if (i >= -5 || i <= 8)
+    {
+      int j = i;
+      if (j == -6)
+        link_error ();
+      if (j == 9)
+        link_error ();
+    }
+}
+void disjoint_reachable(unsigned int i)
+{
+  if (i >= -5 || i <= 8)
+    {
+      int j = i;
+      if (j == -1)
+        link_error ();
+      if (j == 8)
+        link_error ();
+    }
+}
+"#,
+            "disjoint-conversion-range.c",
+        );
+        for (name, expected) in [
+            ("offset_impossible", 0),
+            ("offset_reachable", 1),
+            ("disjoint_impossible", 0),
+            ("disjoint_reachable", 2),
+        ] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func).unwrap();
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn vrp_folds_nonnegative_loop_phi_increments() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+int n;
+float *x;
+void link_error(void) __attribute__((noreturn));
+void loop_positive(void)
+{
+  if (n > 0)
+    {
+      int i = 0;
+      do
+        {
+          long long index;
+          i = i + 1;
+          index = i;
+          if (index <= 0)
+            link_error ();
+          x[index] = 0;
+          i = i + 1;
+          index = i;
+          if (index <= 0)
+            link_error ();
+          x[index] = 0;
+        }
+      while (i < n);
+    }
+}
+void loop_reachable(void)
+{
+  int i = -1;
+  do
+    {
+      i = i + 1;
+      if (i <= 0)
+        link_error ();
+    }
+  while (i < 0);
+}
+"#,
+            "loop-phi-range.c",
+        );
+        for (name, expected) in [("loop_positive", 0), ("loop_reachable", 1)] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func).unwrap();
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn vrp_folds_shift_comparison_equalities() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+void link_error(void) __attribute__((noreturn));
+void unsigned_ne_impossible(unsigned int s)
+{
+  if ((s >> 4) != 3)
+    if (s == 48 || s == 57 || s == 63)
+      link_error ();
+}
+void unsigned_ne_reachable(unsigned int s)
+{
+  if ((s >> 4) != 3)
+    if (s == 64)
+      link_error ();
+}
+void unsigned_lt_impossible(unsigned int s)
+{
+  if ((s >> 4) < 3)
+    if (s == 48)
+      link_error ();
+}
+void unsigned_lt_reachable(unsigned int s)
+{
+  if ((s >> 4) < 3)
+    if (s == 47)
+      link_error ();
+}
+void signed_ne_impossible(int s)
+{
+  if ((s >> 3) != -2)
+    if (s == -16 || s == -12 || s == -9)
+      link_error ();
+}
+void signed_eq_impossible(int s)
+{
+  if ((s >> 3) == -2)
+    if (s == -8 || s == -17)
+      link_error ();
+}
+void signed_eq_reachable(int s)
+{
+  if ((s >> 3) == -2)
+    if (s == -12)
+      link_error ();
+}
+void signed_sign_impossible(int s)
+{
+  if ((s >> 31) != 0)
+    if (s == 5)
+      link_error ();
+}
+void signed_sign_reachable(int s)
+{
+  if ((s >> 31) != 0)
+    if (s == -5)
+      link_error ();
+}
+"#,
+            "shift-equality-range.c",
+        );
+        for (name, expected) in [
+            ("unsigned_ne_impossible", 0),
+            ("unsigned_ne_reachable", 1),
+            ("unsigned_lt_impossible", 0),
+            ("unsigned_lt_reachable", 1),
+            ("signed_ne_impossible", 0),
+            ("signed_eq_impossible", 0),
+            ("signed_eq_reachable", 1),
+            ("signed_sign_impossible", 0),
+            ("signed_sign_reachable", 1),
+        ] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func).unwrap();
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn vrp_folds_sign_bit_and_equalities() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+void link_error(void) __attribute__((noreturn));
+void unsigned_nonzero_impossible(unsigned int s)
+{
+  if ((s & 0x80000000U) != 0)
+    if (s == 0 || s == 5 || s == 2147483647U)
+      link_error ();
+}
+void unsigned_nonzero_reachable(unsigned int s)
+{
+  if ((s & 0x80000000U) != 0)
+    if (s == 0x80000000U)
+      link_error ();
+}
+void unsigned_zero_impossible(unsigned int s)
+{
+  if ((s & 0x80000000U) == 0)
+    if (s == 0x80000000U || s == 0x80000005U || s == 0xffffffffU)
+      link_error ();
+}
+void unsigned_zero_reachable(unsigned int s)
+{
+  if ((s & 0x80000000U) == 0)
+    if (s == 0)
+      link_error ();
+}
+void signed_nonzero_impossible(int s)
+{
+  if ((s & 0x80000000U) != 0)
+    if (s == 0 || s == 5 || s == 2147483647)
+      link_error ();
+}
+void signed_nonzero_reachable(int s)
+{
+  if ((s & 0x80000000U) != 0)
+    if (s == (-2147483647 - 1))
+      link_error ();
+}
+void signed_zero_impossible(int s)
+{
+  if ((s & 0x80000000U) == 0)
+    if (s == -1 || s == -5 || s == (-2147483647 - 1))
+      link_error ();
+}
+void signed_zero_reachable(int s)
+{
+  if ((s & 0x80000000U) == 0)
+    if (s == 0)
+      link_error ();
+}
+"#,
+            "sign-bit-range.c",
+        );
+        for (name, expected) in [
+            ("unsigned_nonzero_impossible", 0),
+            ("unsigned_nonzero_reachable", 1),
+            ("unsigned_zero_impossible", 0),
+            ("unsigned_zero_reachable", 1),
+            ("signed_nonzero_impossible", 0),
+            ("signed_nonzero_reachable", 1),
+            ("signed_zero_impossible", 0),
+            ("signed_zero_reachable", 1),
+        ] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func).unwrap();
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn vrp_folds_masked_value_conditions() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+void link_error(void) __attribute__((noreturn));
+void unsigned_nonzero_impossible(unsigned int s)
+{
+  if ((s & 0x3cc0U) != 0)
+    if (s == 0 || s == 0x20 || s == 0x3f)
+      link_error ();
+}
+void unsigned_nonzero_reachable(unsigned int s)
+{
+  if ((s & 0x3cc0U) != 0)
+    if (s == 0x40)
+      link_error ();
+}
+void unsigned_zero_impossible(unsigned int s)
+{
+  if ((s & 0x3cc0U) == 0)
+    if (s == 0x40)
+      link_error ();
+}
+void unsigned_zero_reachable(unsigned int s)
+{
+  if ((s & 0x3cc0U) == 0)
+    if (s == 0)
+      link_error ();
+}
+void unsigned_equal_impossible(unsigned int s)
+{
+  if ((s & 0x3cc0U) == 0x3cc0U)
+    if (s <= 0x3cbfU)
+      link_error ();
+}
+void unsigned_equal_reachable(unsigned int s)
+{
+  if ((s & 0x3cc0U) == 0x3cc0U)
+    if (s == 0x3cc0U || s == 0xffffffffU)
+      link_error ();
+}
+void unsigned_ge_impossible(unsigned int s)
+{
+  if ((s & 0x3cc0U) >= 0x1cc0U)
+    if (s <= 0x1cbfU)
+      link_error ();
+}
+void unsigned_ge_reachable(unsigned int s)
+{
+  if ((s & 0x3cc0U) >= 0x1cc0U)
+    if (s == 0x1cc0U)
+      link_error ();
+}
+void unsigned_gt_impossible(unsigned int s)
+{
+  if ((s & 0x3cc0U) > 0x1cc0U)
+    if (s <= 0x1fffU)
+      link_error ();
+}
+void unsigned_gt_reachable(unsigned int s)
+{
+  if ((s & 0x3cc0U) > 0x1cc0U)
+    if (s == 0x3cc0U)
+      link_error ();
+}
+void signed_or_impossible(int s)
+{
+  if ((s & 0x3cc0) != 0)
+    if (s == 0 || s == 0x20 || s == 0x3f)
+      link_error ();
+}
+void signed_or_reachable(int s)
+{
+  if ((s & 0x3cc0) != 0)
+    if (s == 0x40)
+      link_error ();
+}
+void signed_and_impossible(int s)
+{
+  if ((s & 0x3cc0) == 0)
+    if (s >= -15552 && s < 0)
+      link_error ();
+}
+void signed_and_reachable(int s)
+{
+  if ((s & 0x3cc0) != 0)
+    if (s >= -15552 && s < 0)
+      link_error ();
+}
+void signed_mask_eq_impossible(int s)
+{
+  if ((s & (-0x1000 << 16)) == (-0x1000 << 16))
+    if (s >= 0)
+      link_error ();
+}
+void signed_mask_eq_reachable(int s)
+{
+  if ((s & (-0x1000 << 16)) == (-0x1000 << 16))
+    if (s == (-0x1000 << 16))
+      link_error ();
+}
+void signed_mask_ne_impossible(int s)
+{
+  if ((s & (-0x1000 << 16)) != (-0x1000 << 16))
+    if (s >= (-0x1000 << 16) && s < 0)
+      link_error ();
+}
+void signed_mask_ne_reachable(int s)
+{
+  if ((s & (-0x1000 << 16)) != (-0x1000 << 16))
+    if (s == 0)
+      link_error ();
+}
+void signed_ordered_impossible(int s)
+{
+  if ((s & 0x3cc0) >= 0x1cc0)
+    if (s >= 0 && s <= 0x1cbf)
+      link_error ();
+}
+void signed_ordered_reachable(int s)
+{
+  if ((s & 0x3cc0) >= 0x1cc0)
+    if (s == 0x1cc0)
+      link_error ();
+}
+void sparse_gt_impossible(unsigned int s)
+{
+  if ((s & (0xe071U << 16)) > (0xb030U << 16))
+    if (s <= ((0xc000U << 16) - 1))
+      link_error ();
+}
+void sparse_gt_reachable(unsigned int s)
+{
+  if ((s & (0xe071U << 16)) > (0xb030U << 16))
+    if (s == (0xc000U << 16))
+      link_error ();
+}
+void signed_sparse_gt_impossible(int s)
+{
+  if ((s & ((-0x1f8f) << 16)) > ((-0x4fd0) << 16))
+    if (s <= ((-0x4000 << 16) - 1))
+      link_error ();
+}
+void signed_sparse_gt_reachable(int s)
+{
+  if ((s & ((-0x1f8f) << 16)) > ((-0x4fd0) << 16))
+    if (s == (-0x4000 << 16))
+      link_error ();
+}
+"#,
+            "masked-value-range.c",
+        );
+        for (name, expected) in [
+            ("unsigned_nonzero_impossible", 0),
+            ("unsigned_nonzero_reachable", 1),
+            ("unsigned_zero_impossible", 0),
+            ("unsigned_zero_reachable", 1),
+            ("unsigned_equal_impossible", 0),
+            ("unsigned_equal_reachable", 1),
+            ("unsigned_ge_impossible", 0),
+            ("unsigned_ge_reachable", 1),
+            ("unsigned_gt_impossible", 0),
+            ("unsigned_gt_reachable", 1),
+            ("signed_or_impossible", 0),
+            ("signed_or_reachable", 1),
+            ("signed_and_impossible", 0),
+            ("signed_and_reachable", 1),
+            ("signed_mask_eq_impossible", 0),
+            ("signed_mask_eq_reachable", 1),
+            ("signed_mask_ne_impossible", 0),
+            ("signed_mask_ne_reachable", 1),
+            ("signed_ordered_impossible", 0),
+            ("signed_ordered_reachable", 1),
+            ("sparse_gt_impossible", 0),
+            ("sparse_gt_reachable", 1),
+            ("signed_sparse_gt_impossible", 0),
+            ("signed_sparse_gt_reachable", 1),
+        ] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func).unwrap();
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn vrp_folds_identity_merge_anti_ranges() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+void link_error(void) __attribute__((noreturn));
+void merged_anti_impossible(int i, int j, int b)
+{
+  if (i < 2 || i > 6)
+    return;
+  if (j >= 1 && j <= 7)
+    return;
+  if (b)
+    i = j;
+  if (i >= 1)
+    if (i <= 1)
+      link_error ();
+  if (i >= 1 && i <= 1)
+    link_error ();
+}
+void merged_anti_equality_impossible(int i, int j, int b)
+{
+  if (i < 2 || i > 6)
+    return;
+  if (j >= 1 && j <= 7)
+    return;
+  if (b)
+    i = j;
+  if (i == 1)
+    link_error ();
+}
+void merged_anti_original_reachable(int i, int j, int b)
+{
+  if (i < 2 || i > 6)
+    return;
+  if (j >= 1 && j <= 7)
+    return;
+  if (b)
+    i = j;
+  if (i == 2)
+    link_error ();
+}
+void merged_anti_assigned_reachable(int i, int j, int b)
+{
+  if (i < 2 || i > 6)
+    return;
+  if (j >= 1 && j <= 7)
+    return;
+  if (b)
+    i = j;
+  if (i == 8)
+    link_error ();
+}
+void merged_anti_zero_reachable(int i, int j, int b)
+{
+  if (i < 2 || i > 6)
+    return;
+  if (j >= 1 && j <= 7)
+    return;
+  if (b)
+    i = j;
+  if (i == 0)
+    link_error ();
+}
+void implicit_parameter_reachable(int i, int j, int b)
+{
+  if (j == 1)
+    return;
+  if (b)
+    i = j;
+  if (i == 1)
+    link_error ();
+}
+void straight_identity_reachable(int i)
+{
+  i = i + 0;
+  if (i == 1)
+    link_error ();
+}
+"#,
+            "identity-merge-range.c",
+        );
+        for (name, expected) in [
+            ("merged_anti_impossible", 0),
+            ("merged_anti_equality_impossible", 0),
+            ("merged_anti_original_reachable", 1),
+            ("merged_anti_assigned_reachable", 1),
+            ("merged_anti_zero_reachable", 1),
+            ("implicit_parameter_reachable", 1),
+            ("straight_identity_reachable", 1),
+        ] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func).unwrap();
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn vrp_folds_unsigned_wrapping_ranges() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+void link_error(void) __attribute__((noreturn));
+void wrap_add_anti_impossible(unsigned int i)
+{
+  if (i < 4294967291u || i > 4294967294u)
+    return;
+  unsigned int v = i + 2u;
+  if (v >= 1u)
+    if (v <= 4294967292u)
+      link_error ();
+  if (v >= 1u && v <= 4294967292u)
+    link_error ();
+}
+void wrap_add_range_impossible(unsigned int i)
+{
+  if (i < 4294967291u || i > 4294967294u)
+    return;
+  unsigned int v = i + 5u;
+  if (v < 0u)
+    link_error ();
+  if (v > 3u)
+    link_error ();
+  if (v < 0u || v > 3u)
+    link_error ();
+}
+void wrap_sub_anti_impossible(unsigned int i)
+{
+  if (i < 2u || i > 4u)
+    return;
+  unsigned int v = i - 4u;
+  if (v >= 1u)
+    if (v <= 4294967293u)
+      link_error ();
+  if (v >= 1u && v <= 4294967293u)
+    link_error ();
+}
+void wrap_sub_range_impossible(unsigned int i)
+{
+  if (i < 2u || i > 4u)
+    return;
+  unsigned int v = i - 8u;
+  if (v < 4294967290u)
+    link_error ();
+  if (v > 4294967292u)
+    link_error ();
+  if (v < 4294967290u || v > 4294967292u)
+    link_error ();
+}
+void wrap_add_anti_reachable(unsigned int i)
+{
+  if (i < 4294967291u || i > 4294967294u)
+    return;
+  unsigned int v = i + 2u;
+  if (v == 4294967293u)
+    link_error ();
+}
+void wrap_add_range_reachable(unsigned int i)
+{
+  if (i < 4294967291u || i > 4294967294u)
+    return;
+  unsigned int v = i + 5u;
+  if (v == 0u)
+    link_error ();
+}
+void wrap_sub_anti_reachable(unsigned int i)
+{
+  if (i < 2u || i > 4u)
+    return;
+  unsigned int v = i - 4u;
+  if (v == 4294967294u)
+    link_error ();
+}
+void wrap_sub_range_reachable(unsigned int i)
+{
+  if (i < 2u || i > 4u)
+    return;
+  unsigned int v = i - 8u;
+  if (v == 4294967290u)
+    link_error ();
+}
+void wrap_add_ordered_reachable(unsigned int i)
+{
+  if (i < 4294967291u || i > 4294967294u)
+    return;
+  unsigned int v = i + 2u;
+  if (v >= 1u && v > 4294967292u)
+    link_error ();
+}
+"#,
+            "unsigned-wrapping-range.c",
+        );
+        for (name, expected) in [
+            ("wrap_add_anti_impossible", 0),
+            ("wrap_add_range_impossible", 0),
+            ("wrap_sub_anti_impossible", 0),
+            ("wrap_sub_range_impossible", 0),
+            ("wrap_add_anti_reachable", 1),
+            ("wrap_add_range_reachable", 1),
+            ("wrap_sub_anti_reachable", 1),
+            ("wrap_sub_range_reachable", 1),
+            ("wrap_add_ordered_reachable", 1),
+        ] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func).unwrap();
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn vrp_preserves_narrow_signed_loop_wraparound() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+void link_error(void) __attribute__((noreturn));
+void char_loop_exit(void)
+{
+  char c = 0;
+  for (; c != 3; c = c + 7)
+    {
+    }
+  link_error ();
+}
+"#,
+            "narrow-signed-loop-range.c",
+        );
+        let func = prog
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Func(f) if f.name.name == "char_loop_exit" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        let mut ssa = crate::ssa::build_from_func(func).unwrap();
+        run_with_opts(&mut ssa, 2, false);
+        let calls = ssa
+            .blocks
+            .values()
+            .flat_map(|b| &b.insts)
+            .filter(|i| {
+                matches!(
+                    &i.kind,
+                    InstKind::Call {
+                        callee: Operand::SymAddr(name, _),
+                        ..
+                    } if name == "link_error"
+                )
+            })
+            .count();
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn vrp_folds_switch_anti_ranges() {
+        let (mut prog, _) = crate::parser::parse(
+            br#"
+void link_error(void);
+void switch_anti_impossible(int s)
+{
+  if (s >> 3 == -2)
+    ;
+  else
+    {
+      switch (s)
+        {
+        case -16:
+        case -12:
+        case -9:
+          link_error ();
+          break;
+        default:
+          break;
+        }
+    }
+}
+void switch_anti_reachable(int s)
+{
+  switch (s)
+    {
+    case -16:
+    case -12:
+    case -9:
+      link_error ();
+      break;
+    default:
+      break;
+    }
+}
+void switch_anti_other_impossible(int s)
+{
+  if (s >> 4 == -1)
+    ;
+  else
+    {
+      switch (s)
+        {
+        case -16:
+        case -12:
+        case -9:
+          link_error ();
+          break;
+        default:
+          break;
+        }
+    }
+}
+void switch_anti_other_reachable(int s)
+{
+  if (s >> 2 == -2)
+    ;
+  else
+    {
+      switch (s)
+        {
+        case -16:
+        case -12:
+        case -9:
+          link_error ();
+          break;
+        default:
+          break;
+        }
+    }
+}
+"#,
+            "switch-anti-range.c",
+        );
+        for decl in &mut prog.decls {
+            if let Decl::Func(f) = decl {
+                crate::ssa::lower_switches_in_func(f);
+            }
+        }
+        for (name, expected) in [
+            ("switch_anti_impossible", 0),
+            ("switch_anti_reachable", 1),
+            ("switch_anti_other_impossible", 0),
+            ("switch_anti_other_reachable", 1),
+        ] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func)
+                .unwrap_or_else(|| panic!("failed to build SSA for {name}"));
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn vrp_folds_shift_and_unsigned_or_ranges() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+void link_error(void) __attribute__((noreturn));
+void merged_shift_anti_impossible(int c, int b)
+{
+  int s = 0;
+  if (c == 0)
+    s += 1;
+  else if (c < 1)
+    s -= 1;
+  b = (b & 1) + 1;
+  b = s << b;
+  if (b == -5 || b == 5)
+    link_error ();
+}
+void merged_shift_boundary_reachable(int c, int b)
+{
+  int s = 0;
+  if (c == 0)
+    s += 1;
+  else if (c < 1)
+    s -= 1;
+  b = (b & 1) + 1;
+  b = s << b;
+  if (b == -4 || b == 4)
+    link_error ();
+}
+void negative_shift_anti_impossible(int s, int b)
+{
+  if (s >> 3 == -2)
+    {
+      b = (b & 1) + 1;
+      b = s << b;
+      if (b == -65 || b == -17)
+        link_error ();
+    }
+}
+void negative_shift_boundary_reachable(int s, int b)
+{
+  if (s >> 3 == -2)
+    {
+      b = (b & 1) + 1;
+      b = s << b;
+      if (b == -64 || b == -18)
+        link_error ();
+    }
+}
+void unsigned_or_shift_anti_impossible(unsigned int s, unsigned int b)
+{
+  s |= ~0xffU;
+  b = (b & 1) + 1;
+  b = s << b;
+  if (b == ~0x3ffU - 1 || b == ~0x1U + 1)
+    link_error ();
+}
+void unsigned_or_shift_boundary_reachable(unsigned int s, unsigned int b)
+{
+  s |= ~0xffU;
+  b = (b & 1) + 1;
+  b = s << b;
+  if (b == 0xfffffc00U || b == 0xfffffffeU)
+    link_error ();
+}
+void unsigned_or_inner_bit_reachable(unsigned int s)
+{
+  if (s <= 2u)
+    {
+      unsigned int v = s | 2u;
+      if (v == 3u)
+        link_error ();
+    }
+}
+"#,
+            "shift-or-range.c",
+        );
+        for (name, expected, expected_logic_branch) in [
+            ("merged_shift_anti_impossible", 0, false),
+            ("merged_shift_boundary_reachable", 1, true),
+            ("negative_shift_anti_impossible", 0, false),
+            ("negative_shift_boundary_reachable", 1, true),
+            ("unsigned_or_shift_anti_impossible", 0, false),
+            ("unsigned_or_shift_boundary_reachable", 1, true),
+            ("unsigned_or_inner_bit_reachable", 1, false),
+        ] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func)
+                .unwrap_or_else(|| panic!("failed to build SSA for {name}"));
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, expected, "{name}");
+            let logic_names: HashSet<String> = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter_map(|i| match &i.kind {
+                    InstKind::Bin {
+                        op: BinOp::OrOr, ..
+                    } => i.dest.as_ref().map(|d| d.name()),
+                    _ => None,
+                })
+                .collect();
+            let has_logic_branch = ssa.blocks.values().any(|b| match &b.term {
+                Terminator::Branch {
+                    cond: Operand::Var(v),
+                    ..
+                } => logic_names.contains(&v.name()),
+                _ => false,
+            });
+            assert_eq!(has_logic_branch, expected_logic_branch, "{name}");
+        }
+    }
+
+    #[test]
+    fn vrp_handles_guarded_unsigned_countdowns() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+void link_error(void) __attribute__((noreturn));
+void countdown_anti_impossible(unsigned int n, int r)
+{
+  if (n > 0u)
+    {
+      if (n < 10u)
+        {
+          do
+            {
+              --n;
+              r *= 2;
+              if (n >= 9u)
+                link_error ();
+            }
+          while (n > 0u);
+        }
+    }
+}
+void countdown_wrap_reachable(void)
+{
+  unsigned int n = 0;
+  do
+    {
+      --n;
+      if (n == 0xffffffffU)
+        link_error ();
+    }
+  while (n > 0u);
+}
+void countdown_large_step_wrap_reachable(void)
+{
+  unsigned int n = 1;
+  do
+    {
+      n -= 2;
+      if (n == 0xffffffffU)
+        link_error ();
+    }
+  while (n > 0u);
+}
+"#,
+            "unsigned-countdown-range.c",
+        );
+        for (name, expected) in [
+            ("countdown_anti_impossible", 0),
+            ("countdown_wrap_reachable", 1),
+            ("countdown_large_step_wrap_reachable", 1),
+        ] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func).unwrap();
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, expected, "{name}");
+            if expected != 0 {
+                let wrap_eq_names: HashSet<String> = ssa
+                    .blocks
+                    .values()
+                    .flat_map(|b| &b.insts)
+                    .filter_map(|i| {
+                        let matches_wrap = matches!(
+                            &i.kind,
+                            InstKind::Bin {
+                                op: BinOp::EqEq,
+                                l,
+                                r,
+                            } if matches!(
+                                (l, r),
+                                (Operand::Var(_), Operand::Int(c))
+                                    | (Operand::Int(c), Operand::Var(_))
+                                    if *c == u32::MAX as i128
+                            )
+                        );
+                        if !matches_wrap {
+                            None
+                        } else {
+                            i.dest.as_ref().map(|d| d.name())
+                        }
+                    })
+                    .collect();
+                let has_wrap_branch = ssa.blocks.values().any(|b| match &b.term {
+                    Terminator::Branch {
+                        cond: Operand::Var(v),
+                        ..
+                    } => wrap_eq_names.contains(&v.name()),
+                    _ => false,
+                });
+                assert!(has_wrap_branch, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn vrp_folds_cast_comparison_equalities() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+void link_error(void) __attribute__((noreturn));
+void cast_sign_impossible(unsigned int s)
+{
+  if ((int)s < 0)
+    if (s == 0 || s == 5 || s == 2147483647U)
+      link_error ();
+}
+void cast_sign_reachable(unsigned int s)
+{
+  if ((int)s < 0)
+    if (s == 0x80000000U)
+      link_error ();
+}
+void cast_lt_impossible(unsigned int s)
+{
+  if ((int)s < 4)
+    if (s == 4 || s == 6 || s == 2147483647U)
+      link_error ();
+}
+void cast_lt_reachable(unsigned int s)
+{
+  if ((int)s < 4)
+    if (s == 3)
+      link_error ();
+}
+void cast_le_negative_impossible(unsigned int s)
+{
+  if ((int)s <= -7)
+    if (s == 0xfffffffaU || s == 0xffffffffU || s == 0 || s == 4 || s == 6 || s == 2147483647U)
+      link_error ();
+}
+void cast_le_negative_reachable(unsigned int s)
+{
+  if ((int)s <= -7)
+    if (s == 0xfffffff9U)
+      link_error ();
+}
+void cast_gt_negative_impossible(unsigned int s)
+{
+  if ((int)s > -7)
+    if (s == 0xfffffff7U || s == 0xfffffff9U)
+      link_error ();
+}
+void cast_gt_negative_reachable(unsigned int s)
+{
+  if ((int)s > -7)
+    if (s == 0xfffffffaU)
+      link_error ();
+}
+void cast_ge_impossible(unsigned int s)
+{
+  if ((int)s >= 4)
+    if (s == 0 || s == 3)
+      link_error ();
+}
+void cast_ge_reachable(unsigned int s)
+{
+  if ((int)s >= 4)
+    if (s == 4)
+      link_error ();
+}
+"#,
+            "cast-comparison-range.c",
+        );
+        for (name, expected) in [
+            ("cast_sign_impossible", 0),
+            ("cast_sign_reachable", 1),
+            ("cast_lt_impossible", 0),
+            ("cast_lt_reachable", 1),
+            ("cast_le_negative_impossible", 0),
+            ("cast_le_negative_reachable", 1),
+            ("cast_gt_negative_impossible", 0),
+            ("cast_gt_negative_reachable", 1),
+            ("cast_ge_impossible", 0),
+            ("cast_ge_reachable", 1),
+        ] {
+            let func = prog
+                .decls
+                .iter()
+                .find_map(|d| match d {
+                    Decl::Func(f) if f.name.name == name => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let mut ssa = crate::ssa::build_from_func(func).unwrap();
+            run_with_opts(&mut ssa, 2, false);
+            let calls = ssa
+                .blocks
+                .values()
+                .flat_map(|b| &b.insts)
+                .filter(|i| {
+                    matches!(
+                        &i.kind,
+                        InstKind::Call {
+                            callee: Operand::SymAddr(name, _),
+                            ..
+                        } if name == "link_error"
+                    )
+                })
+                .count();
+            assert_eq!(calls, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn vrp_refine_preserves_general_nonzero_conditions() {
+        let x = SsaVar {
+            base: "x".into(),
+            version: 0,
+            ty: Type::Int,
+            span: span(),
+        };
+        let name = x.name();
+        let tracked = HashSet::from([name.clone()]);
+        let defs = HashMap::new();
+        let range = VrpRange { lo: 2, hi: 9 };
+        let out = HashMap::from([(name.clone(), range)]);
+        let taken = vrp_refine(&out, &Operand::Var(x.clone()), true, &tracked, &defs);
+        assert_eq!(taken.get(&name), Some(&range));
+        let not_taken = vrp_refine(&out, &Operand::Var(x.clone()), false, &tracked, &defs);
+        assert_eq!(not_taken.get(&name), Some(&range));
+
+        let boolean = HashMap::from([(name.clone(), VrpRange { lo: 0, hi: 1 })]);
+        let taken = vrp_refine(&boolean, &Operand::Var(x.clone()), true, &tracked, &defs);
+        assert_eq!(taken.get(&name), Some(&VrpRange::point(1)));
+        let not_taken = vrp_refine(&boolean, &Operand::Var(x), false, &tracked, &defs);
+        assert_eq!(not_taken.get(&name), Some(&VrpRange::point(0)));
     }
 
     #[test]
@@ -5453,7 +8959,7 @@ mod tests {
         let bb = f.blocks.get("entry").unwrap();
         assert_eq!(bb.insts.len(), 1, "asm with memory clobber must be preserved");
     }
-    // ── P12b ubsan_ir_instrument tests ──
+    // P12b ubsan_ir_instrument tests
 
     /// 除/模可能陷阱: 上提后会跳过原本保护它的控制流, 整个块放弃。
     #[test]
@@ -5573,12 +9079,10 @@ mod tests {
         let mut f = Function::new("g".into(), Type::Int, span.clone());
         let a = sv("_a", 0, Type::Int);
         let b = sv("_b", 0, Type::Int);
-        let read = || {
-            InstKind::Bin {
-                op: BinOp::Add,
-                l: Operand::SymAddr("g".into(), Type::Int),
-                r: Operand::Int(0),
-            }
+        let read = || InstKind::Bin {
+            op: BinOp::Add,
+            l: Operand::SymAddr("g".into(), Type::Int),
+            r: Operand::Int(0),
         };
         let addr = sv("_addr", 0, Type::Ptr(Box::new(QualType::new(Type::Int))));
         let bb = f.blocks.get_mut("entry").unwrap();
@@ -5607,10 +9111,7 @@ mod tests {
                 kind: InstKind::Call {
                     callee: Operand::SymAddr(
                         "f".into(),
-                        Type::Func(
-                            Box::new(QualType::new(Type::Void)),
-                            Vec::new(),
-                        ),
+                        Type::Func(Box::new(QualType::new(Type::Void)), Vec::new()),
                     ),
                     args: Vec::new(),
                     ret_ty: Type::Int,
@@ -5628,7 +9129,9 @@ mod tests {
         };
         gvn(&mut f);
         let insts = &f.blocks.get("entry").unwrap().insts;
-        let def = insts.iter().find(|i| i.dest.as_ref().map(|d| d.name()) == Some(b.name()));
+        let def = insts
+            .iter()
+            .find(|i| i.dest.as_ref().map(|d| d.name()) == Some(b.name()));
         match &def.expect("第二条读不见了").kind {
             InstKind::Bin { l, .. } => assert!(
                 matches!(l, Operand::SymAddr(n, _) if n == "g"),
@@ -5990,7 +9493,7 @@ mod tests {
         assert!(!f.blocks.contains_key(&mid), "空跳板块应不可达而被剔除");
     }
 
-    /// 本轮 P14 根因的回归守卫: 上提必须沿依赖关包络, 不得按 dest 名字字典序重排。
+    /// P14 根因的回归守卫: 上提必须沿依赖关包络, 不得按 dest 名字字典序重排。
     #[test]
     fn speculative_execution_never_moves_a_use_before_its_def() {
         let span = span();
@@ -6115,7 +9618,7 @@ mod tests {
     /// 含循环的函数现在无条件走 SSA 管线，本测试又直接调用 build + pipeline + rebuild，
     /// 所以它与「准入闸门」完全无关：即使今后某条准入判据把这类函数挡回 AST 路径，
     /// 这里仍然守住在 SSA 层必须成立的不变式。它的价值在于把这类检查从「行为对照
-    /// 能不能碰上这条路径」解耦出来（本轮解锁过程中，GVN 造出悬空引用与 phi 不覆盖
+    /// 能不能碰上这条路径」解耦出来（解锁过程中，GVN 造出悬空引用与 phi 不覆盖
     /// 体内使用两个真缺陷就是先由这类结构检查抢到的）。
     #[test]
     fn loop_ir_pipeline_keeps_ssa_invariants() {
@@ -6558,7 +10061,8 @@ mod tests {
         );
     }
 
-    /// 🔴 `D963` 形状本：带类型那一形**只有一座生产位**（`replace_op`），读者全走同一枚 `int_operand_val`，
+    /// 🔴 `D963` 形状本：带类型那一形**只有一座生产位**（`replace_op`），读者要么走同一枚
+    /// `int_operand_val`，要么在两形同读的模式里并列写出（`(Var, Int|IntTy)` 那一族形状叫不出助手），
     /// 汇印文本两形逐字节同（`#i{值}` ⇒ 别站钉着的 IR 印本一枚都不许被本站动到），量级规则仍只一座。
     #[test]
     fn d963_the_typed_constant_has_one_producer_and_the_readers_are_enumerated() {
@@ -6573,7 +10077,11 @@ mod tests {
         assert_eq!(code_only.matches("*o = Operand::IntTy(*c, v.ty.clone());").count(), 1,
                    "生产位只许 `replace_op` 那一处");
         assert_eq!(code_only.matches("fn int_operand_val(").count(), 1, "整数常量两形的读者只许一座");
-        assert_eq!(code_only.matches("Operand::IntTy(").count(), 8,
+        // 同步 origin/main 之后是 47 枚：那批 C 侧新读数（VRP 的 `(Var, Int)` 一族、
+        // SCCP 的 switch/条件改写、GVN 的值编号）原先只认无类型那形 ⇒ SCCP 之后第二轮
+        // VRP 看不见 `IntTy(-6)`，8 枚 `vrp_folds_*` 各留一次 `link_error`。逐枚把两形
+        // 并列写回（`Int` 单独出现的构造位不动），计数因此从 8 涨到 47。
+        assert_eq!(code_only.matches("Operand::IntTy(").count(), 47,
                    "带类型那形的出现次数变了 ⇒ 逐枚点名重核（不留没量到的读者）");
         // 分裂拼接：这一枚针自己就带着被寻的那串字面，写成一句会自我命中（🟢 `D966` 那轮的课）
         let dump_needle = ["Operand::Int(i) | Operand::IntTy(i, _) => format!(", "\"#i{i}", "\")"].concat();
@@ -6598,6 +10106,75 @@ mod tests {
             }
         }
         panic!("找不到函数");
+    }
+
+    fn type_field(name: &str, ty: Type) -> Field {
+        Field {
+            name: name.to_string(),
+            ty,
+            offset: 0,
+            bit_width: None,
+            bit_offset: 0,
+            quals: QualifierFlags::empty(),
+            ptr_quals: Vec::new(),
+            field_align: None,
+            field_packed: false,
+        }
+    }
+
+    fn ptr_to(t: Type) -> Type {
+        Type::Ptr(Box::new(QualType {
+            base: t,
+            quals: QualifierFlags::empty(),
+            addr_space: AddrSpace::None,
+        }))
+    }
+
+    /// `walk_type_refs` 与 `collect_free_idents_type` 同形 —— 20 层共享 DAG 的
+    /// 叶子（VLA bound 里的调用）只能被收集一次。不去重时路径数是 2^20。
+    #[test]
+    fn walk_type_refs_dedupes_shared_type_dag() {
+        let leaf_call = Expr::Call {
+            callee: Box::new(Expr::Ident {
+                name: Ident {
+                    name: "leaf".to_string(),
+                    span: span(),
+                },
+                span: span(),
+                ty: Type::Int,
+            }),
+            args: vec![],
+            span: span(),
+            ty: Type::Int,
+        };
+        let leaf_arr =
+            Type::Array(Box::new(QualType::new(Type::Int)), ArraySize::Var(Box::new(leaf_call)));
+        let mut cur = Type::Struct(
+            "leaf".to_string(),
+            std::sync::Arc::new(vec![type_field("arr", leaf_arr)]),
+            8,
+            false,
+            false,
+        );
+        for i in 0..20 {
+            cur = Type::Struct(
+                format!("a{i}"),
+                std::sync::Arc::new(vec![
+                    type_field("p", ptr_to(cur.clone())),
+                    type_field("q", ptr_to(cur.clone())),
+                ]),
+                8,
+                false,
+                false,
+            );
+        }
+        let func_names: HashSet<String> = HashSet::new();
+        let mut calls: Vec<String> = Vec::new();
+        let mut address_taken: HashSet<String> = HashSet::new();
+        let mut seen = crate::visit_set::VisitSet::new();
+        walk_type_refs(&cur, &func_names, &mut calls, &mut address_taken, &mut seen);
+        assert_eq!(calls.len(), 1, "共享叶子只能被收集一次（不去重时是 2^20 条路径）");
+        assert_eq!(calls[0], "leaf");
     }
 
 }

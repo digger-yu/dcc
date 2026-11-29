@@ -27,7 +27,7 @@ struct mixed {
 };
 
 int main(void) {
-    // === 基本读写 ===
+    // 基本读写
     struct bits s;
     s.a = 3;   // 最大 3 位有符号 = 3
     s.b = 15;  // 最大 5 位有符号 = 15
@@ -36,19 +36,19 @@ int main(void) {
     if (s.b != 15) return 2;
     if (s.c != 42) return 3;
 
-    // === 有符号负数 ===
+    // 有符号负数
     s.a = -1;  // 3 位: -1 补码 = 111 = 7 无符号, 但有符号 = -1
     s.b = -8;  // 5 位: -8
     if (s.a != -1) return 4;
     if (s.b != -8) return 5;
 
-    // === 零值 ===
+    // 零值
     s.a = 0;
     s.b = 0;
     if (s.a != 0) return 6;
     if (s.b != 0) return 7;
 
-    // === 跨容器边界 ===
+    // 跨容器边界
     struct cross cr;
     cr.x = 63;   // 6 位最大: 63
     cr.y = 1023; // 10 位最大: 1023
@@ -57,14 +57,14 @@ int main(void) {
     if (cr.y != 1023) return 11;
     if (cr.z != 65535) return 12;
 
-    // === 小容器 (short) ===
+    // 小容器 (short)
     struct small sm;
     sm.a = 7;    // 4 位有符号最大 7
     sm.b = 2047; // 12 位有符号最大 2047
     if (sm.a != 7) return 20;
     if (sm.b != 2047) return 21;
 
-    // === 混合字段 ===
+    // 混合字段
     struct mixed mx;
     mx.flag = 1;   // 1 位有符号: 位模式 1 = -1
     mx.mode = 5;   // 3 位无符号: 5
@@ -75,13 +75,13 @@ int main(void) {
     if (mx.count != 200) return 32;
     if (mx.normal != 99) return 33;
 
-    // === 位域运算 ===
+    // 位域运算
     s.a = 2;
     s.b = 10;
     int sum = s.a + s.b;
     if (sum != 12) return 40;
 
-    // === sizeof 验证 ===
+    // sizeof 验证
     // struct bits: int(4) 容器含 a:3+b:5, 然后 int c(4) = 8 字节
     if (sizeof(struct bits) != 8) return 50;
     // struct cross: 一个 unsigned int = 4 字节

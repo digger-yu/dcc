@@ -1,8 +1,7 @@
 /* tests/fixtures/c/global_reg_call_clobbered.c
  *
  * 文件作用域 `register asm` 绑到**会被调用毁掉**的寄存器上：本夹具钉的是「这句话必须
- * 说，而且只在 gcc 说的地方说」（`docs/p12-physreg-spill-design.md` §11.29，Phase 5.1
- * 前置三的第一块）。
+ * 说，而且只在 gcc 说的地方说」（`docs/p12-physreg-spill-design.md`）。
  *
  * 语义形状与 gcc 逐字对齐：`lost` 绑在 `%r11`（SysV caller-saved）上，两侧都**不**为它
  * 插保存/恢复 —— 调用确实会毁掉它，这是这个语言扩展本身的行为，不是编译器的错。差别只能

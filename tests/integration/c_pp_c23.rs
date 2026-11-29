@@ -17,11 +17,7 @@ fn static_assert_accepts_const_local_with_constant_initialiser() {
              return (int)label_len;\n\
          }\n",
     );
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
 }
 
 /// 反过来：运行时值不能进常量表，否则假的静态断言会被当成真。
@@ -35,10 +31,7 @@ fn static_assert_rejects_runtime_variable() {
              return n;\n\
          }\n",
     );
-    assert!(
-        !output.status.success(),
-        "runtime value must not be folded into a constant"
-    );
+    assert!(!output.status.success(), "runtime value must not be folded into a constant");
 }
 
 #[test]
@@ -186,7 +179,7 @@ fn typeof_generic_read_once_compiles() {
     assert_eq!(run_exe(&exe), 0);
 }
 
-// =================== C23 constexpr ===================
+// C23 constexpr
 
 /// constexpr 与 static 组合应正确解析
 #[test]
@@ -203,7 +196,7 @@ fn c23_constexpr_static_compile_and_run() {
     let _ = fs::remove_file(exe);
 }
 
-// =================== C23 constexpr 函数 ===================
+// C23 constexpr 函数
 
 /// C23 constexpr 函数: 解析为声明说明符, 等价 inline + always_inline
 #[test]
@@ -357,7 +350,12 @@ int b = mymin(2, 3);
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn dcc");
-    child.stdin.as_mut().unwrap().write_all(src.as_bytes()).unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(src.as_bytes())
+        .unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8_lossy(&out.stdout);
@@ -541,7 +539,7 @@ fn m19_pragma_locale_accepted() {
     let _ = fs::remove_file(exe);
 }
 
-// ====== M26: C23 预处理全家族端到端 ======
+// C23 预处理全家族端到端
 // #elifdef / #elifndef 分支选择
 #[test]
 #[cfg(unix)]
@@ -756,7 +754,7 @@ fn fenv_pragma_parses_without_error() {
     );
 }
 
-/// M3.4: typeof / __typeof__ operator.
+/// typeof / __typeof__ operator.
 #[test]
 #[cfg(unix)]
 fn m3_4_typeof() {
@@ -983,7 +981,7 @@ fn preprocess_only_stdout() {
     );
 }
 
-// =================== __pragma ===================
+// __pragma
 
 /// __pragma(...) 应被接受 (无操作)
 #[test]
@@ -1006,7 +1004,6 @@ int main(void) { return 0; }
 /// #error 宏展开后消息: 宏参数应出现在 error 消息中
 #[test]
 fn error_message_after_macro_expansion() {
-
     let dir = std::env::temp_dir();
     let src = dir.join(format!("dcc-err-macro-{}.c", std::process::id()));
     // 使用函数式宏展开后触发 #error
@@ -1040,7 +1037,6 @@ int main(void) { CHECK(1); return 0; }
 /// #error 在头文件中的诊断应携带头文件源码行 (回归测试)
 #[test]
 fn error_in_header_carries_header_source_line_regression() {
-
     let dir = std::env::temp_dir();
     let hdr = dir.join(format!("dcc-err-hdr-{}.h", std::process::id()));
     let src = dir.join(format!("dcc-err-hdr-src-{}.c", std::process::id()));
@@ -1067,11 +1063,11 @@ fn error_in_header_carries_header_source_line_regression() {
     assert!(stderr.contains("E0203"), "should have E0203: {stderr}");
 }
 
-// ====== debug consumers: DWARF / BTF / addr2line validation ======
+// debug consumers: DWARF / BTF / addr2line validation
 
-// ===== COMDAT group (SHF_GROUP) integration tests =====
+// COMDAT group (SHF_GROUP) integration tests
 
-// ===== Cross-compile predefined macro tests =====
+// Cross-compile predefined macro tests
 
 /// Verify that -fmacro-backtrace-limit=N configures the macro expansion
 /// recursion depth limit.
@@ -1130,7 +1126,7 @@ fn macro_backtrace_limit_configurable() {
 
 /// 顺序出现的「简单标识符别名」调用**不得**消耗宏递归深度。
 ///
-/// 缺陷现场：`security/selinux/ss/policydb.c` 用 dcc 编出的 `.o` 里
+/// `security/selinux/ss/policydb.c` 用 dcc 编出的 `.o` 里
 /// `.discard.annotate_insn` 的第 2 条重定位指向未定义符号 `__COUNTER__b`，objtool 报
 /// `bad .discard.annotate_insn entry: 1 of type 3`，整棵树的构建卡在
 /// `security/selinux/ss/policydb.o`。
@@ -1182,7 +1178,7 @@ fn sequential_alias_calls_do_not_consume_macro_depth() {
     );
 }
 
-// ====== vDSO integration tests ======
+// vDSO integration tests
 
 /// C99 hexadecimal floating-point constants: 0x1.5p3 form
 #[test]
@@ -1554,10 +1550,7 @@ _Static_assert(offsetof(union u, c[3]) == 3, "top-level union + subscript");
         String::from_utf8_lossy(&output.stderr)
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !stderr.contains("W0010"),
-        "这些断言 gcc 全部成立，不该有 W0010:\n{stderr}"
-    );
+    assert!(!stderr.contains("W0010"), "这些断言 gcc 全部成立，不该有 W0010:\n{stderr}");
 }
 
 /// 反向对照：下标算出的偏移与断言不符时必须照样报 W0010 —— 修 `[...]` 不能顺手
@@ -2048,7 +2041,7 @@ fn c23_attributes_compile_and_run() {
     assert!(stdout.contains("PASS"), "c23 attrs test should print PASS. got: {stdout}");
 }
 
-// ===== Commit 10: OpenMP parallelization =====
+// Commit 10: OpenMP parallelization
 
 #[test]
 fn openmp_parallel_for_pragma() {
@@ -2116,7 +2109,7 @@ int main(void) { return 0; }
     );
 }
 
-/// M1.3: preprocessor verification — macro expansion, conditional
+/// preprocessor verification — macro expansion, conditional
 /// compilation, token pasting, stringification, #undef, #ifndef,
 /// defined() operator.  Compare dcc -E output with gcc -E.
 #[test]
@@ -2188,10 +2181,7 @@ fn c11_std_headers_compat_macros_compile() {
         String::from_utf8_lossy(&coutput.stderr)
     );
     let bytes = fs::read(&obj).expect("read object");
-    let names: Vec<String> = elf64_syms(&bytes)
-        .into_iter()
-        .map(|s| s.name)
-        .collect();
+    let names: Vec<String> = elf64_syms(&bytes).into_iter().map(|s| s.name).collect();
     for expected in ["a", "x", "foo", "main"] {
         assert!(
             names.iter().any(|n| n == expected),
@@ -2335,11 +2325,7 @@ int ok = 1;
 int main(void) { return 0; }
 ";
     let output = run_syntax_test("bitint-lit-suffix-if", src);
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
 }
 
 /// C23 扩展浮点类型 `_FloatN` / `_FloatNx` 与字面量后缀 f16/f32/f64/f128/
@@ -2452,11 +2438,7 @@ int main(void) {
 }
 "#;
     let (output, exe) = run_compile_and_run("pp-define-inside-macro-args", src);
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
     let rc = run_exe(&exe);
     assert_eq!(rc, 0, "宏实参里的 #define 后成员列表/布局不对");
     let _ = std::fs::remove_file(&exe);
@@ -2541,11 +2523,7 @@ void f(void *push, unsigned addr, unsigned data) {
 }
 "##;
     let output = run_syntax_test("pp-cross-boundary-chain", src);
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
 }
 
 /// 对象式宏的替换体里也要执行 `##`（C11 6.10.3.3 对两类宏都适用；
@@ -2568,11 +2546,7 @@ int main(void) {
 }
 "#;
     let (output, exe) = run_compile_and_run("pp-object-like-paste", src);
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
     let rc = run_exe(&exe);
     assert_eq!(rc, 0, "对象式宏替换体里的 ## 没有拼成标识符");
     let _ = std::fs::remove_file(&exe);
@@ -2609,11 +2583,7 @@ int main(void) {
 }
 "#;
     let (output, exe) = run_compile_and_run("pp-comma-elision", src);
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
     let rc = run_exe(&exe);
     assert_eq!(rc, 0, ",##A 非空时应把 A 的多个实参原样并入调用点参数列表");
     let _ = std::fs::remove_file(&exe);
@@ -2640,11 +2610,7 @@ int main(void) {
 }
 "#;
     let (output, exe) = run_compile_and_run("pp-vaargs-no-resubst", src);
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
     let rc = run_exe(&exe);
     assert_eq!(rc, 0);
     let _ = std::fs::remove_file(&exe);

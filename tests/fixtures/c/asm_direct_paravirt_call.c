@@ -1,4 +1,4 @@
-// §5.32：`call *%[opptr]` 的**字节形状**。
+// `call *%[opptr]` 的**字节形状**。
 //
 // 内核 x86 alternatives 对 `ALT_FLAG_DIRECT_CALL` 站点的替换器
 // `arch/x86/kernel/alternative.c::alt_replace_call()` 只认 6 字节的

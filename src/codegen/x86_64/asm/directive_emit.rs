@@ -1,5 +1,5 @@
 //! asm/directive_emit.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -226,7 +226,7 @@ impl Codegen {
             AsmOperand::Reg(r, bits) => {
                 // 描述符表指令的寄存器形式：ModRM 的 mod **必须是 11**。
                 // 旧代码只写 `(ext<<3)|(r&7)`（mod=00），于是 `ltr %ax` 被编成
-                // `ltr (%rax)` —— 操作数变成内存地址，读线性地址 0x40 而 #PF（§5.19）。
+                // `ltr (%rax)` —— 操作数变成内存地址，读线性地址 0x40 而 #PF。
                 // `0F 00 /x` 没有 32 位寄存器形式，寄存器操作数永远是 r/m16，
                 // 所以 ModRM 直接 `0xC0 | reg`。
                 //
@@ -244,11 +244,7 @@ impl Codegen {
                 if *r >= 8 {
                     self.emit_insn(&Insn::raw(&[Self::rex(false, 0, 0, *r)]));
                 }
-                self.emit_insn(&Insn::raw(&[
-                    0x0F,
-                    0x00,
-                    0xC0 | ((ext & 7) << 3) | (r & 7),
-                ]));
+                self.emit_insn(&Insn::raw(&[0x0F, 0x00, 0xC0 | ((ext & 7) << 3) | (r & 7)]));
             },
             AsmOperand::Mem {
                 disp,
@@ -258,9 +254,7 @@ impl Codegen {
             } => {
                 // 同上：空 REX 不发，只在 base/index 真的在 %r8-%r15 时发。
                 if *base >= 8 || index.map_or(false, |i| i >= 8) {
-                    self.emit_insn(&Insn::raw(&[
-                        Self::rex(false, 0, index.unwrap_or(0), *base),
-                    ]));
+                    self.emit_insn(&Insn::raw(&[Self::rex(false, 0, index.unwrap_or(0), *base)]));
                 }
                 self.emit_insn(&Insn::raw(&[0x0F, 0x00]));
                 self.emit_asm_modrm_mem_only(ext, *disp, *base, *index, *scale);
@@ -293,7 +287,7 @@ impl Codegen {
             // 文件级 `asm(".pushsection .rodata\n.global tmpl\ntmpl:\n.byte …\n")`
             // （`arch/x86/kernel/callthunks.c:65-74` 的 `skl_call_thunk_template`/`_tail` 就是
             // 这一形，数据节那一侧走的是本函数而不是 `emit_lines.rs` 里可执行 pushsection
-            // 的那两个分支）：名字被静默吞掉 ⇒ 产物里只有 `UND tmpl`，链接期
+            // 那两个分支）：名字被静默吞掉 ⇒ 产物里只有 `UND tmpl`，链接期
             // `undefined reference to 'skl_call_thunk_template'`（全树 4 处，同形状
             // `int3_selftest_asm` 3 处），而同一个文件靠 `tail - template` 算的尺寸也拿不到值。
             // 定义坐标与绑定在 `elf/rel_symbols.rs` 里按 `pushsection_label_offsets` 补齐
@@ -325,7 +319,7 @@ impl Codegen {
             // `.skip <n>[, <填充>]` / `.space`：往当前坐标流里插 n 个填充字节。
             //
             // GAS 语义照抄：n 可以是表达式（含前向标签差，由 `emit_resolved_asm_lines`
-            // 的测距遍折成数）、n 为负 ⇒ 0、填充省略时为 0。
+            // 测距遍折成数）、n 为负 ⇒ 0、填充省略时为 0。
             // 内核 ALTERNATIVE 用 `.skip -(((新长)-(旧长)) > 0) * (...),0x90` 把旧指令区
             // 补到与新指令同长；不实现就等于**空 oldinstr 的替代没补齐**：
             // apply_alternatives 会盖掉后面的指令，且 `.byte 773b-771b` 算成 0 使 objtool

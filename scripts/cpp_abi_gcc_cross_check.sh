@@ -3,12 +3,12 @@
 # 编译运行, 对比 stdout 与退出码。
 #
 # 覆盖 tests/fixtures/cpp_abi_* 下的全部阶段验证域:
-# - cpp_abi_virtual   (Stage 5/6: vtable / 多继承 thunk / 虚继承 chain / 对象尺寸)
-# - cpp_abi_lifecycle (Stage 4: 构造析构顺序 / 委托构造 / 拷贝构造 / 全局对象初始化)
-# - cpp_abi_overload  (Stage 2/4: 重载成员/构造的链接名与派发)
-# - cpp_abi_rtti      (Stage 7: typeinfo / typeid / dynamic_cast)
-# - cpp_abi_eh        (Stage 9: zero-cost EH 抛出-栈展开-捕获与清理顺序)
-# - cpp_abi_template  (Stage 8: 模板实例的编译期常量与依赖名折叠)
+# - cpp_abi_virtual   (vtable / 多继承 thunk / 虚继承 chain / 对象尺寸)
+# - cpp_abi_lifecycle (构造析构顺序 / 委托构造 / 拷贝构造 / 全局对象初始化)
+# - cpp_abi_overload  (重载成员/构造的链接名与派发)
+# - cpp_abi_rtti      (typeinfo / typeid / dynamic_cast)
+# - cpp_abi_eh        (zero-cost EH 抛出-栈展开-捕获与清理顺序)
+# - cpp_abi_template  (模板实例的编译期常量与依赖名折叠)
 #
 # 新增分组目录会被自动纳入 (find cpp_abi_*/*.cpp); tests/cpp_abi_gcc_cross_check.rs
 # 里的 cpp_abi_groups_are_all_covered 会强制新分组同时登记成 cargo 测试。
@@ -97,7 +97,7 @@ for src in "${SRCS[@]}"; do
     continue
   fi
 
-  # --- 真值: g++ 直接编译运行 ---
+  # 真值: g++ 直接编译运行
   if ! "$CXX" -std="$CXXSTD" -O0 -no-pie -o "$WORK/$name.gxx" "$src" \
       > "$WORK/$name.gxx.log" 2>&1; then
     echo "SKIP  $name  (g++ 无法编译该夹具)"
@@ -106,7 +106,7 @@ for src in "${SRCS[@]}"; do
   "$WORK/$name.gxx" > "$WORK/$name.gxx.out" 2>&1
   gxx_rc=$?
 
-  # --- 被测: dcc 出 .o, 宿主链接器链 libc++ 运行 ---
+  # 被测: dcc 出 .o, 宿主链接器链 libc++ 运行
   if ! "$DCC_BIN" -c -o "$WORK/$name.dcc.o" "$src" > "$WORK/$name.dcc.log" 2>&1; then
     echo "FAIL  $name  dcc 编译失败"
     sed -e 's/^/      /' "$WORK/$name.dcc.log" | head -15

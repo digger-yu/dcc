@@ -1,7 +1,7 @@
 // included from tests/integration.rs — not a standalone cargo target
 // N10：并行发射下的 `.rodata` 内部化必须与串行发射**产出同一个 `.o`**。
 //
-// 缺陷本体（`docs/p12-physreg-spill-design.md` §11.13 的 N10 行 / 设计见 §11.33）：
+// 缺陷本体（`docs/p12-physreg-spill-design.md` N10 行 / 设计见）：
 // 函数级并行发射给每个 worker 下发一份 `rodata` + `string_pool` 快照，worker 只对
 // **自己的快照**去重；主线程原先还把每个 chunk 的增量**整块追加**到全局 `rodata`。
 // 于是跨 worker 重复的字符串（以及浮点常量）各存一份 —— `tests/fixtures/c/main.c`
@@ -486,7 +486,7 @@ extern int puts(const char *);\nint n10_proto(void);\nint n10_impl(void) { puts(
 /// 没有带回 `Codegen::{stmt_line_entries, asm_line_entries, asm_insn_debug_entries}`
 /// 三张行表。修它要给 `codegen.rs` 里的 chunk 结构加 debug 面字段并动 `src/debug.rs`，
 /// 两者都在本轮禁改清单里 ⇒ 本用例**只**断言非 debug/BTF 节，并显式跳过那三节
-/// （口径与数字见 `docs/p12-physreg-spill-design.md` §11.33）。
+/// （口径与数字见 `docs/p12-physreg-spill-design.md`）。
 #[test]
 fn parallel_rodata_g_build_non_debug_sections_match_serial() {
     let src = "\

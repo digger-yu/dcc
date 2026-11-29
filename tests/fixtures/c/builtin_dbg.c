@@ -1,4 +1,4 @@
-// M23: __builtin_debugtrap / __builtin_assume_aligned / __builtin_alloca
+// __builtin_debugtrap / __builtin_assume_aligned / __builtin_alloca
 // 测试目标: 编译通过, 程序可执行
 // 注意: __builtin_debugtrap 实际触发 int3, 这里把它放在不会执行的分支
 //       __builtin_alloca 分配栈空间并写入读出 (使用简单指针操作, 避免 for 循环)

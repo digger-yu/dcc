@@ -1,4 +1,4 @@
-/* Phase 2: inspect with readelf -SWsWr and run after linking with gcc. */
+/* inspect with readelf -SWsWr and run after linking with gcc. */
 int global_value = 7;
 
 int *custom_pointer

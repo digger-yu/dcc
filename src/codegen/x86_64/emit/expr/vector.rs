@@ -1,5 +1,5 @@
 //! emit/expr/vector.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -61,8 +61,8 @@ impl Codegen {
                 0,
                 1,
             )); // mov rax, rcx
-            // movss/movsd [rax], xmm0 (store=true 才是存储方向；
-            // emit_xmm_rax_disp 是加载方向，会把全局值读进 xmm0 覆盖结果)
+                // movss/movsd [rax], xmm0 (store=true 才是存储方向；
+                // emit_xmm_rax_disp 是加载方向，会把全局值读进 xmm0 覆盖结果)
             let width = if is_float {
                 crate::codegen::x86_64::opcode::SimdWidth::SS
             } else {
@@ -398,7 +398,7 @@ impl Codegen {
                 BinOp::Div => (if is_float { 0xF3 } else { 0xF2 }, 0x5E), // divss/divsd
                 _ => return,
             };
-            // P11 Bucket AF: 通过 SimdArith typed 编码 scalar ss/sd arith.
+            // 通过 SimdArith typed 编码 scalar ss/sd arith.
             let simd_op = match op {
                 BinOp::Add => SimdArithOp::Add,
                 BinOp::Sub => SimdArithOp::Sub,
@@ -511,7 +511,12 @@ impl Codegen {
                         elem_ty,
                         // plain `char` 元素：值表示有符号（与 `signed char` 同），符号性判据
                         // 必须把它算进来，否则 `vector char` 的 `>>` 会走逻辑移位那条臂。
-                        Type::Char | Type::SChar | Type::Short | Type::Int | Type::Long | Type::LongLong
+                        Type::Char
+                            | Type::SChar
+                            | Type::Short
+                            | Type::Int
+                            | Type::Long
+                            | Type::LongLong
                     )
                 {
                     let from = match elem_size {
@@ -563,7 +568,7 @@ impl Codegen {
             )); // pop rcx (恢复 l 值)
             match op {
                 BinOp::Add => {
-                    // P11: 收敛到 AluRm{Add, B64, rcx, rax}.
+                    // 收敛到 AluRm{Add, B64, rcx, rax}.
                     let insn = Insn::new(
                         crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
                             op: crate::codegen::x86_64::opcode::AluOp::Add,
@@ -589,7 +594,7 @@ impl Codegen {
                     }
                 },
                 BinOp::Sub => {
-                    // P11: 收敛到 AluRm{Sub, B64, rcx, rax}.
+                    // 收敛到 AluRm{Sub, B64, rcx, rax}.
                     let insn = Insn::new(
                         crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
                             op: crate::codegen::x86_64::opcode::AluOp::Sub,
@@ -624,7 +629,7 @@ impl Codegen {
                 BinOp::Div | BinOp::Mod => {
                     // 整数除法: xchg 后 rax=被除数, rcx=除数
                     let is_mod = matches!(op, BinOp::Mod);
-                    // P11 Bucket AH: typed xchg rax, rcx B64 (shortcut form = 48 91).
+                    // typed xchg rax, rcx B64 (shortcut form = 48 91).
                     self.emit_insn(&Insn::xchg_reg(
                         crate::codegen::shared::asm_operand::Width::B64,
                         0,
@@ -789,7 +794,7 @@ impl Codegen {
                     }
                 },
                 BinOp::Xor => {
-                    // P11: 收敛到 AluRm{Xor, B64, rcx, rax}.
+                    // 收敛到 AluRm{Xor, B64, rcx, rax}.
                     let insn = Insn::new(
                         crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
                             op: crate::codegen::x86_64::opcode::AluOp::Xor,
@@ -824,7 +829,7 @@ impl Codegen {
                     }
                 },
                 BinOp::And => {
-                    // P11: 收敛到 AluRm{And, B64, rcx, rax}.
+                    // 收敛到 AluRm{And, B64, rcx, rax}.
                     let insn = Insn::new(
                         crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
                             op: crate::codegen::x86_64::opcode::AluOp::And,
@@ -850,7 +855,7 @@ impl Codegen {
                     }
                 },
                 BinOp::Or => {
-                    // P11: 收敛到 AluRm{Or, B64, rcx, rax}.
+                    // 收敛到 AluRm{Or, B64, rcx, rax}.
                     let insn = Insn::new(
                         crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
                             op: crate::codegen::x86_64::opcode::AluOp::Or,
@@ -878,7 +883,7 @@ impl Codegen {
                 BinOp::Shl | BinOp::Shr => {
                     // rcx=l_val, rax=r_val. x86 shift: shl/sar r/m, cl
                     // xchg -> rax=l, rcx=r; shift rax by cl; mov rcx,rax
-                    // P11 Bucket AH: typed xchg rax, rcx B64 (shortcut form = 48 91).
+                    // typed xchg rax, rcx B64 (shortcut form = 48 91).
                     self.emit_insn(&Insn::xchg_reg(
                         crate::codegen::shared::asm_operand::Width::B64,
                         0,
@@ -887,7 +892,12 @@ impl Codegen {
                     ));
                     let signed = matches!(
                         elem_ty,
-                        Type::Char | Type::SChar | Type::Short | Type::Int | Type::Long | Type::LongLong
+                        Type::Char
+                            | Type::SChar
+                            | Type::Short
+                            | Type::Int
+                            | Type::Long
+                            | Type::LongLong
                     );
                     match op {
                         BinOp::Shl => {
@@ -972,7 +982,7 @@ impl Codegen {
                     self.mov(1, 0); // rcx = 结果 (循环尾统一存 rcx)
                 },
                 _ => {
-                    // P11: 收敛到 AluRm{Add, B64, rcx, rax}.
+                    // 收敛到 AluRm{Add, B64, rcx, rax}.
                     let insn = Insn::new(
                         crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
                             op: crate::codegen::x86_64::opcode::AluOp::Add,
@@ -1342,7 +1352,13 @@ impl Codegen {
                 self.emit_load_mem(elem_size);
             }
             if is_global {
-                self.emit_global_vector_elem_store(name, i, elem_size, is_float_elem, is_double_elem);
+                self.emit_global_vector_elem_store(
+                    name,
+                    i,
+                    elem_size,
+                    is_float_elem,
+                    is_double_elem,
+                );
             } else {
                 let var_off = self.var_offset(name);
                 let dst_off = var_off + (i * elem_size) as i64;
@@ -1489,7 +1505,7 @@ impl Codegen {
             Pmulld,
         }
         let plan: Plan = if is_float {
-            // packed single: addps/subps/mulps/divps (P11 Bucket B typed).
+            // packed single: addps/subps/mulps/divps .
             match op {
                 BinOp::Add => Plan::Arith(SimdArithOp::Addps, SimdWidth::PS),
                 BinOp::Sub => Plan::Arith(SimdArithOp::Subps, SimdWidth::PS),
@@ -1498,7 +1514,7 @@ impl Codegen {
                 _ => return false,
             }
         } else if is_double {
-            // packed double: addpd/subpd/mulpd/divpd (P11 Bucket B typed).
+            // packed double: addpd/subpd/mulpd/divpd .
             match op {
                 BinOp::Add => Plan::Arith(SimdArithOp::Addpd, SimdWidth::PD),
                 BinOp::Sub => Plan::Arith(SimdArithOp::Subpd, SimdWidth::PD),

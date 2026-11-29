@@ -64,7 +64,7 @@ pub enum ExprKind {
     Index,
     Member(String),
     Call,
-    /// M25: `__builtin_va_arg(ap, T)` 在 aarch64/riscv64 后端
+    /// `__builtin_va_arg(ap, T)` 在 aarch64/riscv64 后端
     /// 需特殊处理 (走寄存器保存区, 跟普通 Call 区别开).
     /// `ap` 保留 ap 变量名便于 codegen 查 var_map.
     /// `arg_ty` 保留要读取的类型信息, 便于 codegen 层类型分派.
@@ -469,12 +469,12 @@ fn best_effort_lower_type(ty: &ast::Type) -> ValueType {
             let elem = best_effort_lower_type(&inner.base);
             ValueType::Vector(Box::new(elem), *count)
         },
-        ast::Type::Struct(name, _, _, _) => ValueType::Aggregate {
+        ast::Type::Struct(name, _, _, _, _) => ValueType::Aggregate {
             name: name.clone(),
             size: ty.size().max(1),
             is_union: false,
         },
-        ast::Type::Union(name, _, _, _) => ValueType::Aggregate {
+        ast::Type::Union(name, _, _, _, _) => ValueType::Aggregate {
             name: name.clone(),
             size: ty.size().max(1),
             is_union: true,
@@ -515,6 +515,26 @@ fn best_effort_lower_type(ty: &ast::Type) -> ValueType {
 /// Returns `Err(errors)` only when there are actual `Severity::Error`
 /// diagnostics that prevent further compilation.
 pub fn lower(source: ast::Program) -> Result<(Module, Vec<Diagnostic>), Vec<Diagnostic>> {
+    let (functions, globals, type_defs, warnings) = lower_ir(&source)?;
+    Ok((
+        Module {
+            functions,
+            globals,
+            type_defs,
+            type_info_cache: Vec::new(),
+            source,
+        },
+        warnings,
+    ))
+}
+
+/// 只读地从 AST 生成 IR 分量；`lower` 与 `resync` 共用。
+///
+/// 之所以单独拆出，是为了让 `resync` 能借 `Module::source` 重新 lower，
+/// 而不必先 `Program::clone()` 整棵树。
+pub(crate) type LoweredIr = (Vec<Function>, Vec<Global>, Vec<ast::Decl>, Vec<Diagnostic>);
+
+fn lower_ir(source: &ast::Program) -> Result<LoweredIr, Vec<Diagnostic>> {
     // Pre-scan type definitions for Type::Named resolution
     let mut type_map: HashMap<String, Type> = HashMap::new();
     for decl in &source.decls {
@@ -527,6 +547,7 @@ pub fn lower(source: ast::Program) -> Result<(Module, Vec<Diagnostic>), Vec<Diag
                         std::sync::Arc::new(sd.fields.clone()),
                         1,
                         false,
+                        sd.may_alias,
                     )
                 });
             },
@@ -538,6 +559,7 @@ pub fn lower(source: ast::Program) -> Result<(Module, Vec<Diagnostic>), Vec<Diag
                         std::sync::Arc::new(sd.fields.clone()),
                         1,
                         false,
+                        sd.may_alias,
                     )
                 });
             },
@@ -565,7 +587,7 @@ pub fn lower(source: ast::Program) -> Result<(Module, Vec<Diagnostic>), Vec<Diag
         }
     }
     // 预分析 static local 变量, 用于 IR 层名字解析
-    let sl_map = crate::static_locals::analyze_static_locals(&source);
+    let sl_map = crate::static_locals::analyze_static_locals(source);
     let mut cx = Lowering {
         diagnostics: Vec::new(),
         type_defs: type_map,
@@ -734,16 +756,7 @@ pub fn lower(source: ast::Program) -> Result<(Module, Vec<Diagnostic>), Vec<Diag
         }
     }
     if errors.is_empty() {
-        Ok((
-            Module {
-                functions,
-                globals,
-                type_defs,
-                type_info_cache: Vec::new(),
-                source,
-            },
-            warnings,
-        ))
+        Ok((functions, globals, type_defs, warnings))
     } else {
         // Include warnings alongside fatal errors so the user sees them.
         errors.extend(warnings);
@@ -834,10 +847,19 @@ pub fn validate_with(module: &Module, opts: ValidateOptions) -> Result<(), Vec<D
 
 /// opt 改写 AST 后，从 `Module::source` 重新 lower 函数/全局 IR 图。
 pub fn resync(module: &mut Module) -> Result<(), Vec<Diagnostic>> {
-    let (fresh, _warnings) = lower(module.source().clone())?;
-    module.functions = fresh.functions;
-    module.globals = fresh.globals;
-    module.type_defs = fresh.type_defs;
+    // 默认借 source 重新 lower，避免整棵 Program 深拷。
+    // DCC_RESYNC_CLONE=1 保留旧的 clone 路径作为回退。
+    let cloned;
+    let source: &ast::Program = if std::env::var_os("DCC_RESYNC_CLONE").is_some() {
+        cloned = module.source().clone();
+        &cloned
+    } else {
+        module.source()
+    };
+    let (functions, globals, type_defs, _warnings) = lower_ir(source)?;
+    module.functions = functions;
+    module.globals = globals;
+    module.type_defs = type_defs;
     module.type_info_cache = Vec::new(); // invalidate cache
     Ok(())
 }
@@ -1445,25 +1467,21 @@ struct Lowering {
     current_func: Option<String>,
 }
 
-// ============================================================================
 // IMPLEMENTATIONS FOR VALUE TYPES
-// ============================================================================
 
 impl ValueType {
     /// Compute the size in bytes of this type.
     pub fn size(&self) -> usize {
+        let dm = crate::target::active_data_model();
         match self {
             Self::Void => 0,
             Self::Integer { bits, .. } => (*bits as usize).div_ceil(8),
             Self::Float { bits } => (*bits as usize).div_ceil(8),
             Self::Float128 => 16,
-            Self::Pointer(_pointee) => {
-                // On all supported targets, pointers are 8 bytes (64-bit)
-                std::mem::size_of::<usize>()
-            },
+            Self::Pointer(_pointee) => dm.ptr as usize,
             Self::Array(elem, count) => elem.size().saturating_mul(count.unwrap_or(0)),
             Self::Aggregate { size, .. } => *size,
-            Self::Function { .. } => std::mem::size_of::<usize>(), // Function pointer
+            Self::Function { .. } => dm.ptr as usize, // Function pointer
             Self::Vector(elem, len) => elem.size().saturating_mul(*len),
             Self::Complex(inner) => inner.size().saturating_mul(2),
             Self::Imaginary(inner) => inner.size(),
@@ -1472,6 +1490,7 @@ impl ValueType {
 
     /// Get alignment requirement in bytes.
     pub fn align(&self) -> usize {
+        let dm = crate::target::active_data_model();
         match self {
             Self::Void => 1,
             Self::Integer { bits, .. } | Self::Float { bits } => {
@@ -1479,10 +1498,10 @@ impl ValueType {
                 bytes.min(8)
             },
             Self::Float128 => 16,
-            Self::Pointer(_) => 8,
+            Self::Pointer(_) => dm.ptr as usize,
             Self::Array(elem, _) => elem.align(),
             Self::Aggregate { .. } => 1,
-            Self::Function { .. } => 8,
+            Self::Function { .. } => dm.ptr as usize,
             Self::Vector(elem, _) => elem.align(),
             Self::Complex(inner) => inner.align(),
             Self::Imaginary(inner) => inner.align(),
@@ -1562,9 +1581,7 @@ impl ValueType {
     }
 }
 
-// ============================================================================
 // IMPLEMENTATION FOR TYPED EXPR
-// ============================================================================
 
 impl TypedExpr {
     /// Get byte representation size.
@@ -1588,9 +1605,7 @@ impl TypedExpr {
     }
 }
 
-// ============================================================================
 // IMPLEMENTATION FOR EXPR LITERAL
-// ============================================================================
 
 impl ExprLiteral {
     /// Convert to i128 value.
@@ -1702,12 +1717,12 @@ impl Lowering {
                     },
                 },
             ),
-            Type::Struct(name, _, _, _) => ValueType::Aggregate {
+            Type::Struct(name, _, _, _, _) => ValueType::Aggregate {
                 name: name.clone(),
                 size: ty.size(),
                 is_union: false,
             },
-            Type::Union(name, _, _, _) => ValueType::Aggregate {
+            Type::Union(name, _, _, _, _) => ValueType::Aggregate {
                 name: name.clone(),
                 size: ty.size(),
                 is_union: true,
@@ -1967,7 +1982,9 @@ impl Lowering {
                 } else {
                     base.ty()
                 };
-                if let Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) = aggregate {
+                if let Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) =
+                    aggregate
+                {
                     if let Some((found, _)) = ast::find_field(&fields, &field.name) {
                         ty = self.lower_type(&found.ty, &field.span);
                     } else if !fields.is_empty() {
@@ -2886,7 +2903,7 @@ mod tests {
         if let Decl::Var(v) = &program.decls[0] {
             assert!(v.is_extern);
             assert_eq!(v.name.name, "init_on_alloc");
-            assert!(matches!(v.ty, Type::Struct(ref n, _, _, _) if n == "static_key_false"));
+            assert!(matches!(v.ty, Type::Struct(ref n, _, _, _, _) if n == "static_key_false"));
         } else {
             panic!("expected VarDecl, got {:?}", program.decls[0]);
         }

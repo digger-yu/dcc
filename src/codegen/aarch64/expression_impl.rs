@@ -248,7 +248,7 @@ impl Aarch64Codegen {
                 return true;
             },
             ExprKind::VaArg { ap, ref arg_ty, .. } => {
-                // M25: __builtin_va_arg(ap, T)
+                // __builtin_va_arg(ap, T)
                 // 聚合类型走 gen_va_arg_struct, 整数/指针走 gen_va_arg_int
                 if is_aggregate(arg_ty) {
                     self.gen_va_arg_struct(ap, arg_ty);

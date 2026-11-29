@@ -1,7 +1,6 @@
 // src/codegen/shared/expressions.rs - 表达式求值框架
-// Phase C: 数据驱动代码生成架构重构
 //
-// 第一性原理：表达式求值逻辑在所有 ISA 后端中是相同的
+// 表达式求值逻辑在所有 ISA 后端中是相同的
 // 目标：提取通用表达式处理逻辑
 
 use crate::ast::{BinOp, Expr, Type, UnOp};
@@ -42,7 +41,7 @@ fn is_signed_int(ty: &Type) -> bool {
 /// Byte offset of a named field inside a struct/union type (0 if not found).
 fn struct_field_offset(ty: &Type, name: &str) -> usize {
     match ty {
-        Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
+        Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => {
             crate::ast::find_field(fields, name)
                 .map(|(field, nested_off)| nested_off + field.offset)
                 .unwrap_or(0)

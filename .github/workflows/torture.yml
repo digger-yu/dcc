@@ -60,6 +60,53 @@ jobs:
             exit 1
           fi
 
+      # `DCC_FACTS_OFF=1` 必须真跑一条腿，否则这个开关等于不存在。
+      # 判据与 `scripts/check_opt_equivalence.sh` 同一口径：同一份源码 -O0/-O1/-O2/-O3
+      # 的 stdout（抹掉地址）与退出码必须一致，以 -O0 为基准。
+      # 同时跑 `DCC_FACTS_STRICT=1`：让 PreservesFacts 安全网参与真实产物编译。
+      - name: Facts combinations torture60 four-level equivalence
+        run: |
+          set -euo pipefail
+          dcc=target/release/dcc
+          [ -x "$dcc" ] || { echo "::error::$dcc 不存在"; exit 1; }
+          tmp=$(mktemp -d)
+          norm() { sed -E 's/0x[0-9a-fA-F]{4,}/0xADDR/g; s/\b[0-9a-fA-F]{8,}\b/HEX/g' "$1"; }
+          fail=0
+          for combo in "1 0" "0 1"; do
+            set -- $combo; off=$1; strict=$2
+            while IFS=$'\t' read -r rel _sha _abs; do
+              case "$rel" in '#'*|"") continue;; esac
+              base="$tmp/$(basename "$rel" .c).off${off}s${strict}"
+              ok=1
+              for L in 0 1 2 3; do
+                if ! DCC_FACTS_OFF=$off DCC_FACTS_STRICT=$strict \
+                     "$dcc" -O$L -std=gnu2x -w "$rel" -o "${base}.d$L" \
+                     >"${base}.d$L.build" 2>&1; then
+                  echo "COMPILE-FAIL $rel -O$L off=$off strict=$strict"
+                  ok=0
+                  break
+                fi
+              done
+              [ "$ok" = 1 ] || { fail=1; continue; }
+              base_rc=0
+              ( cd "$tmp" && timeout 20 "./${base}.d0" > "${base}.d0.out" 2>/dev/null ) 2>/dev/null || base_rc=$?
+              for L in 1 2 3; do
+                rc=0
+                ( cd "$tmp" && timeout 20 "./${base}.d$L" > "${base}.d$L.out" 2>/dev/null ) 2>/dev/null || rc=$?
+                if [ "$rc" -ne "$base_rc" ] || ! cmp -s <(norm "${base}.d0.out") <(norm "${base}.d$L.out"); then
+                  echo "OPT-DIFF $rel -O$L off=$off strict=$strict base_rc=$base_rc rc=$rc"
+                  fail=1
+                fi
+              done
+            done < scripts/baselines/torture60.txt
+          done
+          if [ "$fail" = 0 ]; then
+            echo "torture60 facts combos: OK"
+          else
+            echo "::error::torture60 facts combos 不等价"
+            exit 1
+          fi
+
       - name: Generate summary
         if: always()
         run: bash scripts/torture_summary.sh compile_test.log execute_test.log >> "$GITHUB_STEP_SUMMARY"

@@ -18,7 +18,7 @@ pub(crate) fn dcc_cmd() -> Command {
 }
 
 /// 夹具根目录（`tests/fixtures`）。运行时路径一律基于 `CARGO_MANIFEST_DIR`，
-/// 与源文件位置无关（§5.2 规则 4）。
+/// 与源文件位置无关（规则 4）。
 pub(crate) fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }

@@ -12,7 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-/* ── 1. 结构体 + 指针 + 函数指针 ── */
+/* 1. 结构体 + 指针 + 函数指针 */
 
 typedef struct {
     int x, y;
@@ -27,14 +27,14 @@ static int apply(binary_fn fn, int a, int b) {
     return fn(a, b);
 }
 
-/* ── 2. 递归: Fibonacci ── */
+/* 2. 递归: Fibonacci */
 
 static long fib(int n) {
     if (n <= 1) return n;
     return fib(n - 1) + fib(n - 2);
 }
 
-/* ── 3. 链表操作 ── */
+/* 3. 链表操作 */
 
 typedef struct Node {
     int val;
@@ -64,7 +64,7 @@ static void list_free(Node *head) {
     }
 }
 
-/* ── 4. 位运算 ── */
+/* 4. 位运算 */
 
 static unsigned int bit_reverse(unsigned int v) {
     unsigned int r = 0;
@@ -85,7 +85,7 @@ static int popcount(unsigned int v) {
     return c;
 }
 
-/* ── 5. 枚举 + 联合体 ── */
+/* 5. 枚举 + 联合体 */
 
 typedef enum { TOK_NUM, TOK_ADD, TOK_SUB, TOK_MUL } TokenKind;
 
@@ -121,7 +121,7 @@ static int eval_token(Token t, int acc) {
     }
 }
 
-/* ── 6. 字符串只读操作 ── */
+/* 6. 字符串只读操作 */
 
 static int my_strlen(const char *s) {
     int n = 0;
@@ -143,7 +143,7 @@ static int my_strcmp(const char *a, const char *b) {
     return (unsigned char)*a - (unsigned char)*b;
 }
 
-/* ── 7. long long 大数运算 ── */
+/* 7. long long 大数运算 */
 
 static int test_longlong(void) {
     long long a = 1LL << 40;
@@ -156,7 +156,7 @@ static int test_longlong(void) {
     return 0;
 }
 
-/* ── 8. 内联汇编 (x86_64) ── */
+/* 8. 内联汇编 (x86_64) */
 
 #if defined(__x86_64__) || defined(__amd64__)
 static int asm_add(int a, int b) {
@@ -171,22 +171,22 @@ static int asm_add(int a, int b) {
 }
 #endif
 
-/* ── 9. 变参宏 ── */
+/* 9. 变参宏 */
 
 #define MAX_OF_2(a, b)       ((a) > (b) ? (a) : (b))
 #define MAX_OF_3(a, b, c)    MAX_OF_2(MAX_OF_2(a, b), c)
 
-/* ── 10. _Static_assert + typeof ── */
+/* 10. _Static_assert + typeof */
 
 _Static_assert(sizeof(int) == 4, "int must be 4 bytes");
 _Static_assert(sizeof(long) == 8, "long must be 8 bytes on x86_64");
 
-/* ── 11. 复合语句表达式 (GNU 扩展) ── */
+/* 11. 复合语句表达式 (GNU 扩展) */
 
 #define MAX_STMT_EXPR(a, b) \
     ({ __typeof__(a) _a = (a); __typeof__(b) _b = (b); _a > _b ? _a : _b; })
 
-/* ── 12. goto 前向跳转 ── */
+/* 12. goto 前向跳转 */
 
 static int goto_test(int n) {
     int sum = 0;
@@ -200,7 +200,7 @@ loop_end:
     return sum;
 }
 
-/* ── 13. switch 范围 (GNU case range) ── */
+/* 13. switch 范围 (GNU case range) */
 
 static int classify_char(char c) {
     switch (c) {
@@ -211,7 +211,7 @@ static int classify_char(char c) {
     }
 }
 
-/* ── 14. 静态数组 + 初始化器 ── */
+/* 14. 静态数组 + 初始化器 */
 
 static const int primes[] = {2, 3, 5, 7, 11, 13, 17, 19, 23, 29};
 
@@ -223,7 +223,7 @@ static int sum_primes(void) {
     return s;
 }
 
-/* ── 主测试入口 ── */
+/* 主测试入口 */
 
 int main(void) {
     int fail = 0;

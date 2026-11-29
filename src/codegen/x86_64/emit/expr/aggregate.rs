@@ -1,5 +1,5 @@
 //! emit/expr/aggregate.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -205,8 +205,8 @@ impl Codegen {
     pub(crate) fn is_aggregate_shape(ty: &Type) -> bool {
         matches!(
             ty,
-            Type::Struct(_, _, _, _)
-                | Type::Union(_, _, _, _)
+            Type::Struct(_, _, _, _, _)
+                | Type::Union(_, _, _, _, _)
                 | Type::Array(_, ArraySize::Const(_))
                 | Type::Atomic(_)
                 | Type::Vector(_, _)
@@ -272,8 +272,8 @@ impl Codegen {
     pub(crate) fn agg_store_is_whole_copy(ty: &Type) -> bool {
         matches!(
             ty,
-            Type::Struct(_, _, _, _)
-                | Type::Union(_, _, _, _)
+            Type::Struct(_, _, _, _, _)
+                | Type::Union(_, _, _, _, _)
                 | Type::Array(_, _)
                 | Type::Atomic(_)
         ) && (ty.has_vla() || !matches!(ty.size(), 1 | 2 | 4 | 8))
@@ -396,10 +396,7 @@ impl Codegen {
             if !matches!(c.base, Type::Float | Type::Double | Type::LongDouble | Type::Float128))
             && !matches!(
                 e,
-                Expr::Ident { .. }
-                    | Expr::Member { .. }
-                    | Expr::Index { .. }
-                    | Expr::Deref { .. }
+                Expr::Ident { .. } | Expr::Member { .. } | Expr::Index { .. } | Expr::Deref { .. }
             )
     }
 
@@ -411,7 +408,7 @@ impl Codegen {
     ///    (复合字面量 / 语句表达式 / 已被整块拷贝的链式赋值 / 物化过的聚合三元)，
     ///    与对象大小无关。
     ///
-    /// 交付轴是报告 §5.15 的那条错误：旧写法在**每个站点**各自把「小尺寸 + CompoundLit」
+    /// 交付轴是那条错误：旧写法在**每个站点**各自把「小尺寸 + CompoundLit」
     /// 硬写一遍（`dispatch.rs` 的 `is_aggregate`、本文件的 `assign_needs_addr_slot`、
     /// `abi/call.rs` 的两处实参分类），于是 `g = ({ struct s t; …; t; })`（语句表达式，
     /// 2 B 结构）三条都不命中，rax 里的**地址**被当 8 字节数据写进 `g`。现在两条轴各自
@@ -438,10 +435,10 @@ impl Codegen {
     ///
     /// 旧写法把 `value_is_whole_copy`（尺寸轴）放在最前面当总门, 于是**小聚合**的
     /// 上述前/后三形一律被报成「寄存器交付」: `g = ({ struct s t; …; t; })` 把
-    /// 物化槽地址当 8 字节数据写进 `g`（报告 §5.15）。
+    /// 物化槽地址当 8 字节数据写进 `g`。
     ///
     /// 调用侧按值存实参、下标/成员基址、返值转发等所有「拿 rvalue 当源」
-    /// 的地方都只准问本函数, 不得各自重写形态队集 —— 否则会出现
+    /// 地方都只准问本函数, 不得各自重写形态队集 —— 否则会出现
     /// 「把缓冲地址当数据存槽」同型错误 (被调方读出指针字节)。
     pub(crate) fn rvalue_is_buffer_addr(e: &Expr) -> bool {
         // 复数这一位取**剥壳之前**的类型: no-op `Cast` 的内层可能是 lvalue
@@ -698,7 +695,7 @@ impl Codegen {
             if complex_needs_component_convert {
                 // 本块的返回端快路径按**源** (`call_ty`) 的 ABI 分类存寄存器,
                 // 而复数分量转换需要的是按**目标**内型重新物化: `_Complex float`
-                // 的返回值是打包在一个 8 字节 eightbyte 里的两个 float, 与
+                // 返回值是打包在一个 8 字节 eightbyte 里的两个 float, 与
                 // `_Complex double` 的 [double, double] 不是同一对象表示,
                 // 直存即位模式误读 (`my_cimag_d(reassemble_fc(7.5f,8.5f))` 得 3
                 // 而 gcc 得 8.5)。落到下方分量物化路径 (只求值一次)。
@@ -722,6 +719,20 @@ impl Codegen {
                     // E0018，而同一内建在标量交付路径上工作正常。真正未实现的内建仍会在
                     // `gen_expr` → `emit_call` 里得到 E0018，不损失任何诊断。
                 } else if Self::needs_memory_return(call_ty) {
+                    if call_ty.has_vla() {
+                        // VM 聚合的尺寸是运行时的，装不进按 `Type::size()`（VLA 只算
+                        // 8B）分配的定长 sret 槽：被调方按真实尺寸写回时会踩掉相邻
+                        // `__vmsize_*` 槽（实测 `a = copy_b()` 把 10 字节写进 8 字节
+                        // 槽，随后 `-0x80` 从 10 变成 0x0a09，`a = ...` 的重复拷贝
+                        // 长度变成 2569，一路碾过 b 的元数据）。
+                        // 直接把目标的运行时地址当隐藏返回缓冲交给被调方。
+                        let ptr_slot = self.alloc_sret_slot(8);
+                        self.emit_agg_dst_addr(dst, 7);
+                        self.store_stack(7, ptr_slot);
+                        self.emit_sysv_call_sret_ptr_slot(name, args, ptr_slot);
+                        self.emit_agg_dst_addr(dst, 0);
+                        return;
+                    }
                     // sret 返回: 分配隐藏指针槽, 调用后从槽拷贝到目标变量
                     let sret_off = self.alloc_sret_slot(call_ty.size());
                     self.emit_sysv_call(Some(name), None, args, Some(sret_off));
@@ -937,8 +948,7 @@ impl Codegen {
                 // rdx 从未装载), sqlite3 的 `tok = (a.n==0 ? a : b);` 即此。
                 // 向量目标同上一臂, 一律交给 `!got_src` 的 Vector 分支。
                 Expr::Cond { .. }
-                    if !matches!(dst_ty, Type::Vector(_, _))
-                        && Self::rvalue_is_buffer_addr(r) =>
+                    if !matches!(dst_ty, Type::Vector(_, _)) && Self::rvalue_is_buffer_addr(r) =>
                 {
                     self.gen_expr(r, Self::EVAL_BASE);
                     self.mov(6, 0); // rsi = rax (临时槽地址)
@@ -1284,7 +1294,7 @@ impl Codegen {
                                 self.emit_insn(&Insn::cvt2sd_reg(false, SimdWidth::SD, 0, 0));
                             }
                             self.emit_store(0, result_off, scalar_isz);
-                            // P11: 收敛到 AluRm{Xor, B64, rax, rax}.
+                            // 收敛到 AluRm{Xor, B64, rax, rax}.
                             {
                                 let insn = Insn::new(
                                     crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -1403,8 +1413,8 @@ impl Codegen {
                 // 表达式」，于是走通用路：假定 `gen_expr` 后前 16 字节在 `rax:rdx`。而内存
                 // 聚合的求值给出的是**地址**，`%rdx` 是从未装载过的垃圾；临时区又按
                 // `dst_off - padded` 算，对 `y = x` 恰好落在**源对象自己身上**，于是先把
-                // `x.b` 写成垃圾才开始拷贝 —— N13 的实测形状（`struct S{long a,b;} x={1,2};
-                // y=x;` gcc 给 3、dcc 给 201/249 且垃圾值随环境变），见设计 §11.40/§11.42。
+                // `x.b` 写成垃圾才开始拷贝 —— 实测形状（`struct S{long a,b;} x={1,2};
+                // y=x;` gcc 给 3、dcc 给 201/249 且垃圾值随环境变）。
                 let rhs: &Expr = match r {
                     Expr::Binop {
                         op: BinOp::Add,
@@ -1430,6 +1440,22 @@ impl Codegen {
                     // the source address for the copy.
                     self.gen_expr(rhs, Self::EVAL_BASE);
                     self.mov(6, 0); // rsi = rax (compound lit temp address)
+                } else if matches!(rhs, Expr::Assign { .. }) && Self::rvalue_is_buffer_addr(rhs) {
+                    // 聚合赋值的表达式值 = 结果对象地址（交付形态由本函数的
+                    // 单一真源 [`Self::emit_agg_assign_value`] 定下，与上方
+                    // Assign/StmtExpr 臂同一条判据），
+                    // 与 CompoundLit / sret 调用同构：直接拿 rax 当源地址。
+                    // 走通用路径会把「地址的低 32 位」当值物化 ——
+                    // `new->suid = new->uid = kuid` 因此把指针写进 cred。
+                    // 门与上方 Assign/StmtExpr 臂同一条单一真源：尺寸 ∈{3,5,6,7}
+                    // 且 RHS 是具名 lvalue 的内层赋值只因**存储宽度轴**整块拷贝,
+                    // 表达式值仍按 `emit_agg_assign_value` 在 rax 里交**数据**，
+                    // 这时把 rax 当源地址 `rep movsb` 即段错误
+                    // (`packed_3byte_bitfield_struct_assign_keeps_neighbor_global`)。
+                    // 本臂仍要保留: 上面那臂只看未剥 `+ 0` 的 `r`, SSA 重建套壳的
+                    // 形状只有这里看得到。
+                    self.gen_expr(rhs, Self::EVAL_BASE);
+                    self.mov(6, 0); // rsi = rax (内层赋值的结果对象地址)
                 } else if self.gen_lvalue_addr(rhs, 6) {
                     // 右值本身就是一个内存对象（`y = x` 剥掉 `+0` 后就是 `x`）：
                     // `gen_lvalue_addr` 已经把它的地址发到 rsi（同文件第 73 行用的同一个助手），
@@ -1487,7 +1513,7 @@ impl Codegen {
     /// 打了「逐元素写」的补丁, 其余聚合一律 `gen_expr(EVAL_BASE)` + 一次标量
     /// `emit_global_store` —— 而聚合 rvalue 的交付物是**物化缓冲地址** (与
     /// [`Self::rvalue_is_buffer_addr`] 同一条约定), 于是存进去的是地址而不是值。
-    /// 实测形状 (报告 §5.14, boot 卡死的真因):
+    /// 实测形状 (, boot 卡死的真因):
     ///
     /// ```c
     /// static DEFINE_SPINLOCK(early_pfn_lock);   // = (spinlock_t){ .raw_lock = … }
@@ -1533,8 +1559,8 @@ impl Codegen {
             ty,
             Type::Array(_, _)
                 | Type::Vector(_, _)
-                | Type::Struct(_, _, _, _)
-                | Type::Union(_, _, _, _)
+                | Type::Struct(_, _, _, _, _)
+                | Type::Union(_, _, _, _, _)
         ) {
             self.gen_init_list_at(var_off, ty, inits);
         } else if let Some(InitItem::Expr(e)) = inits.first() {
@@ -1559,7 +1585,7 @@ impl Codegen {
     /// 这是 `__int128`/`unsigned __int128` 成员/元素初始化的**唯一** store 口径。
     /// 为什么要单列一个入口：`emit_store` 对 size 不在 {1,2,4,8} 的值**不发任何指令**
     /// （整块静默丢失，不是截断）。数组/向量分支各自拷过一份同样的补齐逻辑，
-    /// struct/union 字段分支却漏了 —— 现场（§5.22）：内核
+    /// struct/union 字段分支却漏了 —— 现场：内核
     /// ```c
     /// union __u128_halves o = { .full = *(_oldp) }, n = { .full = (_new) };
     /// ```
@@ -1614,7 +1640,7 @@ impl Codegen {
                 let effective_inits;
                 if matches!(
                     &elem_ty.base,
-                    Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)
+                    Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
                 ) {
                     // 检查是否需要 brace elision: 首个值是标量 (非 `{}` / `(T){}`)
                     let needs_elision = inits
@@ -1711,7 +1737,7 @@ impl Codegen {
                         // emit_store 会把指针存入数组/字段 (原有缺陷:
                         // char t[2][8] = {"abc"} 存地址)。
                         // 目标块: 2D 时是一行 (elem_size), elision 传入
-                        // 的 1D char 数组是整个 ty (ty.size())
+                        // 1D char 数组是整个 ty (ty.size())
                         let blk = if Self::is_char_array(&elem_ty.base) {
                             Some((base + (i * elem_size) as i64, elem_size))
                         } else if Self::is_char_array(ty) {
@@ -1738,7 +1764,7 @@ impl Codegen {
                         }
                         if matches!(
                             &elem_ty.base,
-                            Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)
+                            Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
                         ) {
                             // brace elision (C11 6.7.9p17): 字符串初始化
                             // 聚合元素 → 递归到聚合分支的字符串字段路径
@@ -1756,7 +1782,7 @@ impl Codegen {
                     // 聚合元素被聚合 rvalue 初始化（标识符 / 语句表达式 / 复合字面量 /
                     // 链式赋值 / 聚合三元）：整块拷贝。尺寸轴在这里不够用 —— 8 字节
                     // 结构体的语句表达式在 rax 里交付的是**缓冲地址**，下面
-                    // `gen_expr + emit_store` 会把地址当值存进元素（报告 §5.35）。
+                    // `gen_expr + emit_store` 会把地址当值存进元素。
                     if Self::is_aggregate_shape(&value.ty())
                         && Self::assign_needs_whole_copy(&elem_ty.base, value)
                     {
@@ -1828,7 +1854,8 @@ impl Codegen {
                 // C 标准: 初始化器不足时剩余元素零填充
                 self.zero_fill_tail(base, ty, covered);
             },
-            Type::Struct(_, fields, _, reverse_sso) | Type::Union(_, fields, _, reverse_sso) => {
+            Type::Struct(_, fields, _, reverse_sso, _)
+            | Type::Union(_, fields, _, reverse_sso, _) => {
                 // struct 初始化: struct Point p = {1, 2} 或 {.x = 1, .y = 2}
                 // 或链式: {.u.x = 1} / {.key.dd_key_true = ...}
                 // 支持 C99 brace elision: struct { int f[4]; } s = {1,2,3,4}
@@ -1872,8 +1899,8 @@ impl Codegen {
                                 let is_agg_field = matches!(
                                     &f.ty,
                                     Type::Array(_, _)
-                                        | Type::Struct(_, _, _, _)
-                                        | Type::Union(_, _, _, _)
+                                        | Type::Struct(_, _, _, _, _)
+                                        | Type::Union(_, _, _, _, _)
                                 );
                                 let is_plain_value = !Self::is_braced_init(e);
                                 // 字符串 ↔ char 数组字段一对一 (C11 6.7.9p14):
@@ -1900,8 +1927,8 @@ impl Codegen {
                                 let expr_ty = e.ty();
                                 let expr_is_agg = matches!(
                                     &expr_ty,
-                                    Type::Struct(_, _, _, _)
-                                        | Type::Union(_, _, _, _)
+                                    Type::Struct(_, _, _, _, _)
+                                        | Type::Union(_, _, _, _, _)
                                         | Type::Array(_, _)
                                 );
                                 if is_agg_field && is_plain_value && !expr_is_agg {
@@ -1956,7 +1983,7 @@ impl Codegen {
                             // 位域信息：沿链式设计符下潜到**最终字段**（与全局静态
                             // 初始化路径同一真源 `designator_bitfield`）。旧写法只认
                             // 单层 `.field`，`.bits.p = 1` 于是被当成普通标量写到字段
-                            // 起始字节上、丢掉单元内移位（报告 §5.25 的 IDT 门 p=0）。
+                            // 起始字节上、丢掉单元内移位（IDT 门 p=0）。
                             let (bf_w, bf_o) = match designator_bitfield(ty, designator) {
                                 Some((o, w)) => (Some(w), o),
                                 None => (None, 0),
@@ -1989,7 +2016,7 @@ impl Codegen {
                         }
                         // **必须前移**：`continue` 跳过的是循环底部的 `init_idx += 1`。
                         // 漏了这句，同一个初始化项会被无限重放 —— 每圈重发一遍字符串
-                        // 的逐字节 store，`(u64, Insn)` 缓冲一路翻倍到 4.8 GiB。
+                        // 逐字节 store，`(u64, Insn)` 缓冲一路翻倍到 4.8 GiB。
                         // 实测 `fs/proc/kcore.c` 的
                         // `struct elf_prpsinfo prpsinfo = { .pr_fname = "vmlinux" }`
                         // 就是这样被 OOM 杀掉的（rc=137）。位置初始化（`InitItem::Expr`
@@ -2003,7 +2030,7 @@ impl Codegen {
                         // `Field::{offset, bit_offset}` 的语义（`BitFieldCursor` 唯一真源）是
                         // 「首个位所在**字节** + 该字节内的位号」，不是「单元起点 + 单元内位号」。
                         // 先折成绝对位，再按声明类型的自然容器求单元起点与单元内位号。
-                        let unit_bytes0 = if sz <= 1 {
+                        let declared_unit_bytes0 = if sz <= 1 {
                             1usize
                         } else if sz <= 2 {
                             2
@@ -2012,6 +2039,38 @@ impl Codegen {
                         } else {
                             8
                         };
+                        // 大端 SSO 的位偏移已在布局阶段镜像，单元里靠后的字段可能落在
+                        // 低位；只看本字段会把 16 位单元缩成 1 字节。扫描同 offset 的
+                        // 全部位域，取 ceil(total_bits/8) 与 max_ty_size 的较大值，
+                        // 再对齐到 {1,2,4,8}，作为自然容器宽度的下界。
+                        let sso_min_container = {
+                            let mut max_ty_size = sz;
+                            let mut bits_end = bit_o + bw;
+                            for nf in fields.iter() {
+                                if nf.bit_width.is_some() && nf.offset == off {
+                                    let ts = nf.ty.size();
+                                    if ts > max_ty_size {
+                                        max_ty_size = ts;
+                                    }
+                                    let end = nf.bit_offset + nf.bit_width.unwrap();
+                                    if end > bits_end {
+                                        bits_end = end;
+                                    }
+                                }
+                            }
+                            let bytes_for_container = bits_end.div_ceil(8);
+                            let raw = (bytes_for_container as usize).max(max_ty_size);
+                            if raw <= 1 {
+                                1
+                            } else if raw <= 2 {
+                                2
+                            } else if raw <= 4 {
+                                4
+                            } else {
+                                8
+                            }
+                        };
+                        let unit_bytes0 = declared_unit_bytes0.max(sso_min_container);
                         let abs_bit = (off as u64) * 8 + bit_o as u64;
                         let unit_start =
                             (abs_bit / (unit_bytes0 as u64 * 8)) * unit_bytes0 as u64;
@@ -2034,7 +2093,7 @@ impl Codegen {
                         // 那三个格是帧头的 callee-saved 保存区（cs 槽 j @ -(16+8j)）：
                         // 以前 cs=4 恒存，本路径写进去等于毁掉被调者寄存器——只是
                         // 大多数测试函数没用到池号、保存/恢复被 nop 掉了才没炸。
-                        // §5.42 把帧头收紧到 `16+8*cs+8*temps` 后，cs=0 的函数
+                        // 把帧头收紧到 `16+8*cs+8*temps` 后，cs=0 的函数
                         // 帧头只有 32B，这三个格直接落进变量区：实测
                         // `struct tmp a = {0x123, 0xFFF000FFF000F}` 里值槽 -0x28
                         // 与下面的结构体 b 同格、地址槽 -0x18/容器槽 -0x20 与 a 同格，
@@ -2175,7 +2234,7 @@ impl Codegen {
                             let mask: u64 = (1u64 << bw) - 1;
                             if mask <= 0xFFFFFFFF {
                                 // and rax, imm32 (zero-extended): 48 25 id. Preserve
-                                // G10 byte-exact emission (REX.W forced by codegen even
+                                // byte-exact emission (REX.W forced by codegen even
                                 // though upper 32 bits are already 0).
                                 self.emit_insn(&Insn::alu_acc_imm32_b64_acc(
                                     0x25,
@@ -2227,7 +2286,7 @@ impl Codegen {
                             ));
                         }
                         // 合并: or rcx, rax
-                        // P11: 收敛到 AluRm{Or, B64, rcx, rax}.
+                        // 收敛到 AluRm{Or, B64, rcx, rax}.
                         {
                             let insn = Insn::new(
                                 crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -2269,11 +2328,11 @@ impl Codegen {
                             13,
                             addr_off,
                         )); // mov rdx, [r13+addr_off]
-                        // 存储容器
-                        // SSO 大端：写回前统一把解码值翻成内存字节序。旧写法按
-                        // “是否本容器最后一个位域”判断，多字段同容器时前面的
-                        // 赋值只进容器槽不落内存，后续位域从内存重载时丢掉它。
-                        // 每次 RMW 都从内存重载，反复翻转是自洽的。
+                            // 存储容器
+                            // SSO 大端：写回前统一把解码值翻成内存字节序。旧写法按
+                            // “是否本容器最后一个位域”判断，多字段同容器时前面的
+                            // 赋值只进容器槽不落内存，后续位域从内存重载时丢掉它。
+                            // 每次 RMW 都从内存重载，反复翻转是自洽的。
                         if reverse_sso {
                             // 从容器槽重载解码值，翻转成内存字节序后再存
                             self.emit_insn(&Insn::mov_rm_mem(
@@ -2500,8 +2559,10 @@ impl Codegen {
                         // 聚合字段被聚合值初始化 (struct/union 复制):
                         // 用 rep movsb 整块复制, 避免 gen_expr 只加载前 8 字节
                         let val_ty = value.ty();
-                        let val_is_agg =
-                            matches!(&val_ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _));
+                        let val_is_agg = matches!(
+                            &val_ty,
+                            Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
+                        );
                         if val_is_agg && sz > 0 {
                             let mut src_addr_ok = false;
                             if let Expr::Ident { name: src_name, .. } = value {
@@ -2610,7 +2671,7 @@ impl Codegen {
                             }
                             // __int128 成员 (16B)：与数组/向量元素同一条 store 口径。
                             // 漏了这一臂时 `emit_store(_, _, 16)` 静默丢掉整块 store，
-                            // 成员只剩前面的零初始化（§5.22 的内核现场）。
+                            // 成员只剩前面的零初始化（内核现场）。
                             if matches!(ft, Type::Int128 | Type::UInt128) {
                                 self.store_i128_from_rax_rdx(value, store_off);
                                 init_idx += 1;
@@ -2680,8 +2741,8 @@ impl Codegen {
         // 物化带 (CX_FRAME_BAND)。complex 类型不进 `LateNeed::max_vec_bytes`,
         // 拿向量带当复合体 scratch 会触发 `vec_temp` 的 fail-closed 断言 ——
         // 实测 `(_Complex int)some_complex` 在无向量函数里编译期 panic。
-        let involves_vector = matches!(src_ty, Type::Vector(_, _))
-            || matches!(to, Type::Vector(_, _));
+        let involves_vector =
+            matches!(src_ty, Type::Vector(_, _)) || matches!(to, Type::Vector(_, _));
         let slot_off = if involves_vector {
             self.vector_temp_base(2, src_ty.size().max(to.size()))
         } else {
@@ -2726,7 +2787,7 @@ impl Codegen {
                     self.mov_imm(dst, ty.size() as i128);
                 }
             },
-            Type::Struct(_, fields, salign, false) => {
+            Type::Struct(_, fields, salign, false, _) => {
                 // VM struct (GCC 扩展 variable-sized struct): VLA 字段
                 // 之前的偏移是编译期布局 (parser 不受 VLA fallback 影响),
                 // 首个 VLA 字段起转入运行时累计: 字段偏移 =
@@ -2845,7 +2906,7 @@ impl Codegen {
                     self.emit_insn(&Insn::alu_rm_reg_imm32_b64(4, dst, (!m as u64) as i64));
                 }
             },
-            Type::Union(_, fields, _, false) => {
+            Type::Union(_, fields, _, false, _) => {
                 // VM union: sizeof = max(字段大小)。静态字段取 size(),
                 // VLA 字段运行时求值后取 64 位无符号 max。
                 // scratch 与 dst 互斥 (同 Struct 分支)
@@ -2899,7 +2960,7 @@ impl Codegen {
     /// 拆散并与相邻元素合并：`capable[0].trampoline` 槽拿到 `capable[1].key`、
     /// `capable[0].hl` 拿到 `capable[1].trampoline`（非 NULL ⇒ `security_add_hooks`
     /// 跳过该槽），`capable[1].key` 拿到 static_key 地址 ⇒ boot 在
-    /// `__static_call_update` 里 `mod->static_call_sites` double fault（§5.34）。
+    /// `__static_call_update` 里 `mod->static_call_sites` double fault。
     pub(crate) fn is_braced_init(e: &Expr) -> bool {
         matches!(e, Expr::InitList { .. } | Expr::CompoundLit { .. })
     }
@@ -2916,7 +2977,7 @@ impl Codegen {
         // execute/20070919-1.c 运行时 memcmp 失配触发 abort)。
         let sub_count = match elem_ty {
             Type::Array(_, _) => crate::ast::init_scalar_capacity(elem_ty),
-            Type::Struct(_, fields, _, false) => {
+            Type::Struct(_, fields, _, false, _) => {
                 // 注意: 首元素是结构体名 (String), 第二个才是字段列表;
                 // 匿名位域不可初始化, 不计入字段数
                 fields
@@ -2924,7 +2985,7 @@ impl Codegen {
                     .filter(|f| !(f.name.is_empty() && f.bit_width.is_some()))
                     .count()
             },
-            Type::Union(_, _, _, _) => 1,
+            Type::Union(_, _, _, _, _) => 1,
             _ => return inits.to_vec(),
         };
         if sub_count == 0 {
@@ -3055,16 +3116,17 @@ impl Codegen {
 /// `Designator::Field` 取这一对，链式设计符（`.bits.p = 1`）于是落进普通标量
 /// 写：值被放在字段起始字节、单元内移位丢失。内核 `arch/x86/kernel/idt.c` 的
 /// `def_idts[]` 正是这个形状 —— IDT 门的 p 位为 0，第一个 `ud2` 就
-/// #GP(0x0032) → #DF → triple fault（报告 §5.25）。
+/// #GP(0x0032) → #DF → triple fault。
 pub(crate) fn designator_bitfield(ty: &Type, d: &Designator) -> Option<(u32, u32)> {
     match d {
         Designator::Field(name) => {
             let fields = match ty {
-                Type::Struct(_, fs, _, _) | Type::Union(_, fs, _, false) => fs.as_ref(),
+                Type::Struct(_, fs, _, _, _) | Type::Union(_, fs, _, false, _) => fs.as_ref(),
                 _ => return None,
             };
             let (f, extra) = find_field(fields, &name.name)?;
-            f.bit_width.map(|bw| (f.bit_offset + (extra as u32) * 8, bw))
+            f.bit_width
+                .map(|bw| (f.bit_offset + (extra as u32) * 8, bw))
         },
         Designator::Chain(items) => {
             let (last, parents) = items.split_last()?;
@@ -3083,7 +3145,7 @@ pub(crate) fn resolve_designator(ty: &Type, d: &Designator) -> Option<(usize, us
     match d {
         Designator::Field(name) => {
             let fields = match ty {
-                Type::Struct(_, fs, _, _) | Type::Union(_, fs, _, false) => fs.as_ref(),
+                Type::Struct(_, fs, _, _, _) | Type::Union(_, fs, _, false, _) => fs.as_ref(),
                 _ => return None,
             };
             // Use find_field for anonymous struct/union穿透 support
@@ -3140,7 +3202,7 @@ mod tests {
     }
     /// 12 字节聚合 (`ret_sz∈(8,16]` → Integer-class 两半返回)。
     fn agg() -> Type {
-        Type::Struct("P".into(), Arc::new(Vec::<crate::ast::Field>::new()), 12, false)
+        Type::Struct("P".into(), Arc::new(Vec::<crate::ast::Field>::new()), 12, false, false)
     }
     fn id(name: &str, ty: Type) -> Expr {
         Expr::Ident {
@@ -3290,7 +3352,7 @@ mod tests {
     /// `Type::Struct` 的第三参数是 align 而非 size, 故尺寸必须由字段推出 ——
     /// 本组单测钉的是 `size()` 的结论, 不能靠捏造 align 蒙混。
     fn agg_n(n: usize) -> Type {
-        Type::Struct(format!("S{n}").into(), Arc::new(vec![field("v", char_array(n), 0)]), 1, false)
+        Type::Struct(format!("S{n}").into(), Arc::new(vec![field("v", char_array(n), 0)]), 1, false, false)
     }
 
     fn char_array(n: usize) -> Type {
@@ -3381,7 +3443,7 @@ mod tests {
         );
 
         // 联合体 / 数组同样在宽度轴上。
-        let u3 = Type::Union("U3".into(), Arc::new(vec![field("v", char_array(3), 0)]), 1, false);
+        let u3 = Type::Union("U3".into(), Arc::new(vec![field("v", char_array(3), 0)]), 1, false, false);
         assert!(Codegen::agg_store_is_whole_copy(&u3), "Union 尺寸 3 必须整体拷贝");
         assert!(
             Codegen::agg_store_is_whole_copy(&char_array(3)),
@@ -3589,8 +3651,8 @@ mod tests {
         let legacy_site_predicate = |ty: &Type| {
             matches!(
                 ty,
-                Type::Struct(_, _, _, _)
-                    | Type::Union(_, _, _, _)
+                Type::Struct(_, _, _, _, _)
+                    | Type::Union(_, _, _, _, _)
                     | Type::Array(_, ArraySize::Const(_))
                     | Type::Atomic(_)
             ) && ty.size() > 8

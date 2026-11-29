@@ -12,7 +12,7 @@ use crate::ir::Function;
 use super::struct_def::ArmCodegen;
 
 impl ArmCodegen {
-    // ===== 函数生成 =====
+    // 函数生成
 
     pub(crate) fn gen_function(&mut self, func: &Function, ast: Option<&FuncDecl>) {
         // -fpatchable-function-entry: emit NOPs before and after label
@@ -348,7 +348,7 @@ impl ArmCodegen {
         self.emit_str_fp_off(1, ap_off); // 存回 ap
     }
 
-    // M25: ARM va_arg 整数路径 — 从保存区顺序读 r0
+    // ARM va_arg 整数保存区路径
     // AAPCS ABI: r0-r3 在函数入口保存到 va_save 区,
     // va_arg 依次读取, 超出 4 个则从 caller 栈读.
     pub(crate) fn gen_va_arg_int(&mut self, _ap_name: &str) {
