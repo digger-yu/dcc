@@ -8076,6 +8076,7 @@ fn copy_rhs_ok(e: &Expr, stable: &std::collections::HashSet<String>, self_name: 
 #[derive(Clone, PartialEq)]
 enum MemVal {
     Lit(i128, crate::ast::Type),
+    Float(crate::ast::FloatConst, crate::ast::Type),
     Stable(String, crate::ast::Type),
 }
 
@@ -8087,6 +8088,11 @@ struct FwdCtx {
     volatile_names: std::collections::HashSet<String>,
     addr_taken: std::collections::HashSet<String>,
     asm_mentioned: std::collections::HashSet<String>,
+    automatic_names: std::collections::HashSet<String>,
+    pointer_targets: HashMap<String, std::collections::HashSet<String>>,
+    call_exposed: std::collections::HashSet<String>,
+    opaque_call: bool,
+    nondistinct_symbols: std::collections::HashSet<String>,
 }
 
 /// 成员访问的 (是否联合体, 是否位域, 是否 volatile)；类型解析不出来就 None
@@ -8160,7 +8166,12 @@ fn mem_lval_key(e: &Expr) -> Option<String> {
         Expr::Deref { e, .. } => Some(format!("*{}", mem_lval_key(e)?)),
         Expr::Index { arr, idx, .. } => {
             let i = const_eval::eval(idx).ok()?;
-            Some(format!("{}[{i}]", mem_lval_key(arr)?))
+            let base = mem_lval_key(arr)?;
+            if arr.ty().is_ptr() {
+                Some(format!("*{base}[{i}]"))
+            } else {
+                Some(format!("{base}[{i}]"))
+            }
         },
         _ => None,
     }
@@ -8176,9 +8187,28 @@ fn mem_lval_span(e: &Expr) -> Span {
     }
 }
 
-/// 两个键是否**一定不重叠**：同一基对象上、在某个成员处分叉（`#s.a` vs
-/// `#s.b`）。基对象不同、一方是另一方的前缀（`#s` vs `#s.a`）、或分叉点落在
-/// 联合体那一层时按可能重叠处理（联合体的成员互相压在同一段字节上）。
+fn mem_direct_key_root(key: &str) -> Option<&str> {
+    let body = key.strip_prefix('#')?;
+    let end = body.find(['.', '[', '|']).unwrap_or(body.len());
+    Some(&body[..end])
+}
+
+fn mem_direct_lval_root(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Ident { name, .. } => Some(&name.name),
+        Expr::Index { arr, .. } if !arr.ty().is_ptr() => mem_direct_lval_root(arr),
+        Expr::Member {
+            expr,
+            is_arrow: false,
+            ..
+        } => mem_direct_lval_root(expr),
+        _ => None,
+    }
+}
+
+/// 两个键是否**一定不重叠**：同一基对象上在非联合成员处分叉（`#s.a` vs
+/// `#s.b`）。一方是另一方的前缀（`#s` vs `#s.a`）、分叉点落在联合体那一层、
+/// 或基对象不同时按可能重叠处理；不同直接对象的证明在 [`mem_update_facts`]。
 fn mem_keys_disjoint(a: &str, b: &str) -> bool {
     fn split(k: &str) -> (&str, Vec<&str>) {
         let mut it = k.split('.');
@@ -8200,12 +8230,39 @@ fn mem_keys_disjoint(a: &str, b: &str) -> bool {
     !fa[i].contains('|') && !fb[i].contains('|')
 }
 
-/// 值表达式能不能当事实值：整常量（按左值类型转换）或全函数不改变的整型标量名。
+fn mem_direct_roots_disjoint(a: &str, b: &str, ctx: &FwdCtx) -> bool {
+    let (Some(ra), Some(rb)) = (mem_direct_key_root(a), mem_direct_key_root(b)) else {
+        return false;
+    };
+    if ra == rb {
+        return false;
+    }
+    let a_auto = ctx.automatic_names.contains(ra) || ctx.param_names.contains(ra);
+    let b_auto = ctx.automatic_names.contains(rb) || ctx.param_names.contains(rb);
+    match (a_auto, b_auto) {
+        (true, true) => !ctx.asm_mentioned.contains(ra) && !ctx.asm_mentioned.contains(rb),
+        (true, false) => !ctx.asm_mentioned.contains(ra),
+        (false, true) => !ctx.asm_mentioned.contains(rb),
+        (false, false) => {
+            !ctx.nondistinct_symbols.contains(ra) && !ctx.nondistinct_symbols.contains(rb)
+        },
+    }
+}
+
+/// 值表达式能不能当事实值：整常量（按左值类型转换）、浮点常量或全函数不改变的整型标量名。
 fn mem_value_of(e: &Expr, lty: &crate::ast::Type, ctx: &FwdCtx) -> Option<MemVal> {
-    if !is_int_scalar_for_cprop(lty) || crate::ast::type_has_volatile(lty) {
+    if crate::ast::type_has_volatile(lty) {
+        return None;
+    }
+    let float_ty = matches!(lty, Type::Float | Type::Double | Type::LongDouble | Type::Float128);
+    if !float_ty && !is_int_scalar_for_cprop(lty) {
         return None;
     }
     match e {
+        Expr::Int { v, .. } | Expr::Char { v, .. } if float_ty => {
+            Some(MemVal::Float(crate::ast::FloatConst::from_int(lty, *v), lty.clone()))
+        },
+        Expr::Float { c, .. } if float_ty => Some(MemVal::Float(c.coerce_to(lty), lty.clone())),
         Expr::Int { v, .. } | Expr::Char { v, .. } => {
             Some(MemVal::Lit(mv_convert(*v, lty), lty.clone()))
         },
@@ -8224,6 +8281,11 @@ fn mem_val_expr(v: &MemVal, span: &Span) -> Expr {
             span: span.clone(),
             ty: ty.clone(),
         },
+        MemVal::Float(c, ty) => Expr::Float {
+            c: *c,
+            span: span.clone(),
+            ty: ty.clone(),
+        },
         MemVal::Stable(name, ty) => Expr::Ident {
             name: crate::ast::Ident {
                 name: name.clone(),
@@ -8239,10 +8301,15 @@ fn mem_val_expr(v: &MemVal, span: &Span) -> Expr {
 /// 可能重叠的两个键只有在**存的是同一个值**时才能保留：`*p = 1; *q = 1;`
 /// 之后读 `*p` 仍是 1（ssa-fre-61 test1）。联合体成员不享受这条：两个成员在
 /// 字节上的偏移/宽度可以不同，等值不代表同字节。
-fn mem_update_facts(facts: &mut HashMap<String, MemVal>, k: &str, nv: Option<MemVal>) {
+fn mem_update_facts(
+    facts: &mut HashMap<String, MemVal>,
+    k: &str,
+    nv: Option<MemVal>,
+    ctx: &FwdCtx,
+) {
     let dead: Vec<String> = facts
         .iter()
-        .filter(|(key, val)| key.as_str() != k && !mem_keep_on_store(key, val, k, &nv))
+        .filter(|(key, val)| key.as_str() != k && !mem_keep_on_store(key, val, k, &nv, ctx))
         .map(|(key, _)| key.clone())
         .collect();
     for d in dead {
@@ -8258,8 +8325,14 @@ fn mem_update_facts(facts: &mut HashMap<String, MemVal>, k: &str, nv: Option<Mem
     }
 }
 
-fn mem_keep_on_store(old_key: &str, old_val: &MemVal, new_key: &str, nv: &Option<MemVal>) -> bool {
-    if mem_keys_disjoint(old_key, new_key) {
+fn mem_keep_on_store(
+    old_key: &str,
+    old_val: &MemVal,
+    new_key: &str,
+    nv: &Option<MemVal>,
+    ctx: &FwdCtx,
+) -> bool {
+    if mem_direct_roots_disjoint(old_key, new_key, ctx) || mem_keys_disjoint(old_key, new_key) {
         return true;
     }
     matches!(nv, Some(v) if v == old_val) && !old_key.contains('|') && !new_key.contains('|')
@@ -8400,6 +8473,351 @@ fn mem_join(a: &HashMap<String, MemVal>, b: &HashMap<String, MemVal>) -> HashMap
         .collect()
 }
 
+fn type_has_pointer(ty: &Type, depth: u8) -> bool {
+    if depth > 16 {
+        return true;
+    }
+    match ty {
+        Type::Ptr(_) => true,
+        Type::Array(elem, _) => type_has_pointer(&elem.base, depth + 1),
+        Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => fields
+            .iter()
+            .any(|field| type_has_pointer(&field.ty, depth + 1)),
+        Type::Complex(elem)
+        | Type::Imaginary(elem)
+        | Type::Atomic(elem)
+        | Type::Vector(elem, _) => type_has_pointer(&elem.base, depth + 1),
+        _ => false,
+    }
+}
+
+fn pointer_value_targets(
+    e: &Expr,
+    targets: &HashMap<String, HashSet<String>>,
+    seen: &mut HashSet<String>,
+) -> Option<HashSet<String>> {
+    match e {
+        Expr::AddrOf { e: inner, .. } => match inner.as_ref() {
+            Expr::Ident { name, .. } if !type_has_pointer(&inner.ty(), 0) => {
+                Some(HashSet::from([name.name.clone()]))
+            },
+            _ => None,
+        },
+        Expr::Cast { ty, e, .. } => {
+            if ty.is_ptr() && (!e.ty().is_ptr() || !crate::ast::type_equal(ty, &e.ty())) {
+                None
+            } else {
+                pointer_value_targets(e, targets, seen)
+            }
+        },
+        Expr::Cond { then_, else_, .. } => {
+            let mut out = pointer_value_targets(then_, targets, seen)?;
+            out.extend(pointer_value_targets(else_, targets, seen)?);
+            Some(out)
+        },
+        Expr::Ident { name, ty, .. } if ty.is_ptr() && seen.insert(name.name.clone()) => {
+            targets.get(&name.name).cloned()
+        },
+        Expr::Int { v: 0, .. } if e.ty().is_ptr() => Some(HashSet::new()),
+        Expr::String { .. } => Some(HashSet::new()),
+        _ => None,
+    }
+}
+
+/// 只跟踪能唯一归到直接对象的局部指针；声明初值、成员地址、指针算术和取址
+/// 都保持未知。集合是函数内所有赋值的并集，宁可多失效，不可漏掉可能的基对象。
+fn known_pointer_targets(
+    writes: &HashMap<String, Vec<Expr>>,
+    addr_taken: &HashSet<String>,
+    asm_mentioned: &HashSet<String>,
+    incdec: &HashSet<String>,
+) -> HashMap<String, HashSet<String>> {
+    let mut targets: HashMap<String, HashSet<String>> = HashMap::new();
+    loop {
+        let mut changed = false;
+        for (name, values) in writes {
+            if addr_taken.contains(name) || asm_mentioned.contains(name) || incdec.contains(name) {
+                continue;
+            }
+            let mut union = HashSet::new();
+            let mut known = true;
+            for value in values {
+                let Some(found) = pointer_value_targets(value, &targets, &mut HashSet::new())
+                else {
+                    known = false;
+                    break;
+                };
+                union.extend(found);
+            }
+            if known {
+                let slot = targets.entry(name.clone()).or_default();
+                let old_len = slot.len();
+                slot.extend(union);
+                changed |= slot.len() != old_len;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    targets
+}
+
+fn call_arg_targets(
+    e: &Expr,
+    targets: &HashMap<String, HashSet<String>>,
+) -> Option<HashSet<String>> {
+    match e {
+        Expr::AddrOf { e: inner, .. } => match inner.as_ref() {
+            Expr::Ident { name, .. } if !type_has_pointer(&inner.ty(), 0) => {
+                Some(HashSet::from([name.name.clone()]))
+            },
+            _ => None,
+        },
+        Expr::Ident { name, ty, .. } => {
+            if ty.is_ptr() {
+                targets.get(&name.name).cloned()
+            } else if let Type::Array(elem, _) = ty {
+                if type_has_pointer(&elem.base, 0) {
+                    None
+                } else {
+                    Some(HashSet::from([name.name.clone()]))
+                }
+            } else if type_has_pointer(ty, 0) || matches!(ty, Type::Func(..)) {
+                None
+            } else {
+                Some(HashSet::new())
+            }
+        },
+        Expr::Cast { ty, e, .. } => {
+            if ty.is_ptr() && !e.ty().is_ptr() {
+                match e.as_ref() {
+                    Expr::Int { v: 0, .. } => Some(HashSet::new()),
+                    _ => None,
+                }
+            } else {
+                call_arg_targets(e, targets)
+            }
+        },
+        Expr::Unary { e, .. } | Expr::Real { e, .. } | Expr::Imag { e, .. } => {
+            call_arg_targets(e, targets)
+        },
+        Expr::Binop { l, r, .. } | Expr::Comma { l, r, .. } => {
+            let mut out = call_arg_targets(l, targets)?;
+            out.extend(call_arg_targets(r, targets)?);
+            Some(out)
+        },
+        Expr::Cond { then_, else_, .. } => {
+            let mut out = call_arg_targets(then_, targets)?;
+            out.extend(call_arg_targets(else_, targets)?);
+            Some(out)
+        },
+        Expr::Int { v, .. } if e.ty().is_ptr() => (*v == 0).then_some(HashSet::new()),
+        Expr::Int { .. }
+        | Expr::Float { .. }
+        | Expr::Char { .. }
+        | Expr::ComplexLit { .. }
+        | Expr::ComplexIntLit { .. }
+        | Expr::String { .. }
+        | Expr::SizeofExpr { .. }
+        | Expr::AlignofExpr { .. }
+        | Expr::SizeofTy { .. }
+        | Expr::AlignofTy { .. } => Some(HashSet::new()),
+        _ => None,
+    }
+}
+
+fn analyze_call_exposure(
+    body: &Block,
+    automatic_names: &HashSet<String>,
+    targets: &HashMap<String, HashSet<String>>,
+) -> (HashSet<String>, bool) {
+    let mut exposed = HashSet::new();
+    let mut opaque = false;
+    walk_block_ref(body, &mut |e| match e {
+        Expr::Call { args, .. } => {
+            for arg in args {
+                if let Some(roots) = call_arg_targets(arg, targets) {
+                    exposed.extend(roots);
+                } else {
+                    opaque = true;
+                }
+            }
+        },
+        Expr::AsmExpr { .. } => opaque = true,
+        Expr::Assign { l, r, .. } => {
+            let scalar_pointer_target = match l.as_ref() {
+                Expr::Ident { name, .. } if l.ty().is_ptr() => automatic_names.contains(&name.name),
+                _ => false,
+            };
+            if !scalar_pointer_target && (r.ty().is_ptr() || type_has_pointer(&r.ty(), 0)) {
+                opaque = true;
+            }
+        },
+        _ => {},
+    });
+    (exposed, opaque)
+}
+
+fn mem_indirect_pointer(e: &Expr) -> Option<(String, String)> {
+    match e {
+        Expr::Ident { name, .. } => Some((name.name.clone(), String::new())),
+        Expr::Deref { e, .. } => mem_indirect_pointer(e),
+        Expr::Member {
+            expr,
+            field,
+            is_arrow,
+            ..
+        } => {
+            let (base, mut suffix) = mem_indirect_pointer(expr)?;
+            let (is_union, bitfield, _) = member_info(expr, *is_arrow, &field.name)?;
+            if bitfield {
+                return None;
+            }
+            suffix.push(if is_union { '|' } else { '.' });
+            suffix.push_str(&field.name);
+            Some((base, suffix))
+        },
+        Expr::Index { arr, idx, .. } => {
+            let index = const_eval::eval(idx).ok()?;
+            let (base, mut suffix) = mem_indirect_pointer(arr)?;
+            suffix.push('[');
+            suffix.push_str(&index.to_string());
+            suffix.push(']');
+            Some((base, suffix))
+        },
+        _ => None,
+    }
+}
+
+fn mem_invalidate_call(facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx) {
+    if ctx.opaque_call {
+        facts.clear();
+        return;
+    }
+    let dead: Vec<String> = facts
+        .keys()
+        .filter(|key| match mem_direct_key_root(key) {
+            Some(root) => {
+                !(ctx.automatic_names.contains(root) || ctx.param_names.contains(root))
+                    || ctx.call_exposed.contains(root)
+            },
+            None => true,
+        })
+        .cloned()
+        .collect();
+    for key in dead {
+        facts.remove(&key);
+    }
+}
+
+fn mem_invalidate_lval(e: &Expr, facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx) {
+    if mem_direct_lval_root(e).is_some() {
+        match mem_lval_key(e) {
+            Some(key) => mem_update_facts(facts, &key, None, ctx),
+            None => facts.clear(),
+        }
+        return;
+    }
+    let Some((pointer, suffix)) = mem_indirect_pointer(e) else {
+        facts.clear();
+        return;
+    };
+    let Some(targets) = ctx.pointer_targets.get(&pointer) else {
+        facts.clear();
+        return;
+    };
+    for root in targets {
+        mem_update_facts(facts, &format!("#{root}{suffix}"), None, ctx);
+    }
+}
+
+fn invalidate_designator_effects(
+    designator: &crate::ast::Designator,
+    facts: &mut HashMap<String, MemVal>,
+    ctx: &FwdCtx,
+) {
+    match designator {
+        crate::ast::Designator::Index(e) => invalidate_expr_effects(e, facts, ctx),
+        crate::ast::Designator::Field(_) => {},
+        crate::ast::Designator::Range(first, last) => {
+            invalidate_expr_effects(first, facts, ctx);
+            invalidate_expr_effects(last, facts, ctx);
+        },
+        crate::ast::Designator::Chain(parts) => {
+            for part in parts {
+                invalidate_designator_effects(part, facts, ctx);
+            }
+        },
+    }
+}
+
+fn invalidate_expr_effects(e: &Expr, facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx) {
+    match e {
+        Expr::Assign { l, r, .. } => {
+            invalidate_expr_effects(l, facts, ctx);
+            invalidate_expr_effects(r, facts, ctx);
+            mem_invalidate_lval(l, facts, ctx);
+        },
+        Expr::PreInc { e, .. }
+        | Expr::PreDec { e, .. }
+        | Expr::PostInc { e, .. }
+        | Expr::PostDec { e, .. } => {
+            invalidate_expr_effects(e, facts, ctx);
+            mem_invalidate_lval(e, facts, ctx);
+        },
+        Expr::Call { callee, args, .. } => {
+            invalidate_expr_effects(callee, facts, ctx);
+            for arg in args {
+                invalidate_expr_effects(arg, facts, ctx);
+            }
+            mem_invalidate_call(facts, ctx);
+        },
+        Expr::AsmExpr { .. } | Expr::StmtExpr { .. } | Expr::VaArg { .. } => facts.clear(),
+        Expr::Binop { l, r, .. }
+        | Expr::Comma { l, r, .. }
+        | Expr::Index { arr: l, idx: r, .. } => {
+            invalidate_expr_effects(l, facts, ctx);
+            invalidate_expr_effects(r, facts, ctx);
+        },
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            invalidate_expr_effects(cond, facts, ctx);
+            invalidate_expr_effects(then_, facts, ctx);
+            invalidate_expr_effects(else_, facts, ctx);
+        },
+        Expr::Unary { e, .. }
+        | Expr::Cast { e, .. }
+        | Expr::AddrOf { e, .. }
+        | Expr::Deref { e, .. }
+        | Expr::Real { e, .. }
+        | Expr::Imag { e, .. }
+        | Expr::SizeofExpr { e, .. }
+        | Expr::AlignofExpr { e, .. }
+        | Expr::Member { expr: e, .. } => invalidate_expr_effects(e, facts, ctx),
+        Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
+            for init in inits {
+                match init {
+                    InitItem::Expr(e) => invalidate_expr_effects(e, facts, ctx),
+                    InitItem::Designated {
+                        designator, value, ..
+                    } => {
+                        invalidate_designator_effects(designator, facts, ctx);
+                        invalidate_expr_effects(value, facts, ctx);
+                    },
+                }
+            }
+        },
+        Expr::Offsetof { indices, .. } => {
+            for index in indices {
+                invalidate_expr_effects(index, facts, ctx);
+            }
+        },
+        _ => {},
+    }
+}
+
 fn fwd_items(items: &mut [BlockItem], facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx) -> bool {
     let mut changed = false;
     for it in items {
@@ -8419,7 +8837,7 @@ fn fwd_item(it: &mut BlockItem, facts: &mut HashMap<String, MemVal>, ctx: &FwdCt
             // （specex 夹具：`getvarint(&v) != 1 || v != 5` 的右操作数读到调用
             // 写之前的值）。
             if expr_side_effects(init) {
-                facts.clear();
+                invalidate_expr_effects(init, facts, ctx);
                 return false;
             }
             let ch = mem_subst_reads(init, facts, ctx);
@@ -8573,7 +8991,7 @@ fn fwd_stmt(s: &mut Stmt, facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx) -> 
         Stmt::Expr { e, .. } => fwd_expr_stmt(e, facts, ctx),
         Stmt::Return { val: Some(e), .. } => {
             if expr_side_effects(e) {
-                facts.clear();
+                invalidate_expr_effects(e, facts, ctx);
                 return false;
             }
             mem_subst_reads(e, facts, ctx)
@@ -8582,7 +9000,7 @@ fn fwd_stmt(s: &mut Stmt, facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx) -> 
             cond, then_, else_, ..
         } => {
             let mut ch = if expr_side_effects(cond) {
-                facts.clear();
+                invalidate_expr_effects(cond, facts, ctx);
                 false
             } else {
                 mem_subst_reads(cond, facts, ctx)
@@ -8605,7 +9023,7 @@ fn fwd_stmt(s: &mut Stmt, facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx) -> 
         Stmt::Block { b, .. } => fwd_items(&mut b.items, facts, ctx),
         Stmt::Switch { expr, .. } => {
             if expr_side_effects(expr) {
-                facts.clear();
+                invalidate_expr_effects(expr, facts, ctx);
                 return false;
             }
             let ch = mem_subst_reads(expr, facts, ctx);
@@ -8628,7 +9046,7 @@ fn fwd_stmt(s: &mut Stmt, facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx) -> 
                 ctx,
             ) {
                 facts.clear();
-                mem_update_facts(facts, &key, Some(value));
+                mem_update_facts(facts, &key, Some(value), ctx);
             } else {
                 facts.clear();
             }
@@ -8645,32 +9063,36 @@ fn fwd_stmt(s: &mut Stmt, facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx) -> 
 
 fn fwd_expr_stmt(e: &mut Expr, facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx) -> bool {
     let Expr::Assign { l, r, .. } = e else {
-        // 同 `fwd_item` 的声明分支：含副作用的表达式整条不代。
         if expr_side_effects(e) {
-            facts.clear();
+            invalidate_expr_effects(e, facts, ctx);
             return false;
         }
         return mem_subst_reads(e, facts, ctx);
     };
-    if expr_side_effects(l) || expr_side_effects(r) {
-        facts.clear();
+    let l_effects = expr_side_effects(l);
+    let r_effects = expr_side_effects(r);
+    if l_effects || r_effects {
+        if l_effects {
+            invalidate_expr_effects(l, facts, ctx);
+        }
+        if r_effects {
+            invalidate_expr_effects(r, facts, ctx);
+        }
+        mem_invalidate_lval(l, facts, ctx);
         return false;
     }
     let mut ch = mem_subst_designator(l, facts, ctx);
     ch |= mem_subst_reads(r, facts, ctx);
-    // 值或目标带不透明副作用时别的位置也可能被改：整表作废。volatile 目标
-    // 既不记也不代（真的访存不能被消掉）。
     if lval_volatile(l, ctx) {
-        facts.clear();
+        mem_invalidate_lval(l, facts, ctx);
         return ch;
     }
     match mem_lval_key(l) {
         Some(k) => {
             let nv = mem_value_of(r, &l.ty(), ctx);
-            mem_update_facts(facts, &k, nv);
+            mem_update_facts(facts, &k, nv, ctx);
         },
-        // 写的位置未知（`a[i]` 的 i 是运行期值、`*(p+1)`）：所有事实都可能失效。
-        None => facts.clear(),
+        None => mem_invalidate_lval(l, facts, ctx),
     }
     ch
 }
@@ -9144,19 +9566,61 @@ impl StaticZeroScan<'_> {
 /// 进出都清表；有 goto/标号的函数整个放弃（跳转可以绕过存储）。
 fn forward_memory_values(module: &mut Module) -> bool {
     let static_zero = static_zero_scalar_values(module.source());
+    let rt_names: std::collections::HashSet<String> = KNOWN_RETURNS_TWICE
+        .iter()
+        .map(|name| (*name).to_string())
+        .chain(module.source().decls.iter().filter_map(|decl| match decl {
+            Decl::Func(f) if f.returns_twice => Some(f.name.name.clone()),
+            _ => None,
+        }))
+        .collect();
     let prog = module.source_mut();
     // 键是按名字建的：本地声明遮蔽全局时，同一个键会指到两个对象（块前读全局、
     // 块内读局部），所以先把模块级名字与 volatile 名字收出来。标量类型丢限定符，
     // volatile 只能从声明面收。
     let mut global_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut global_vol: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut nondistinct_symbols = std::collections::HashSet::new();
+    let mut global_asm = false;
     for decl in &prog.decls {
-        if let Decl::Var(v) = decl {
-            global_names.insert(v.name.name.clone());
-            if v.quals.is_volatile() || crate::ast::type_has_volatile(&v.ty) {
-                global_vol.insert(v.name.name.clone());
-            }
+        match decl {
+            Decl::Var(v) => {
+                global_names.insert(v.name.name.clone());
+                if v.quals.is_volatile() || crate::ast::type_has_volatile(&v.ty) {
+                    global_vol.insert(v.name.name.clone());
+                }
+                if v.alias_name.is_some()
+                    || v.copy_fn.is_some()
+                    || v.asm_label.is_some()
+                    || v.register_name.is_some()
+                {
+                    nondistinct_symbols.insert(v.name.name.clone());
+                    for target in [
+                        v.alias_name.as_deref(),
+                        v.copy_fn.as_deref(),
+                        v.asm_label.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        nondistinct_symbols.insert(target.to_string());
+                    }
+                }
+            },
+            Decl::Func(f) => {
+                for target in [f.alias_name.as_deref(), f.asm_label.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    nondistinct_symbols.insert(target.to_string());
+                }
+            },
+            Decl::GlobalAsm { .. } => global_asm = true,
+            _ => {},
         }
+    }
+    if global_asm {
+        nondistinct_symbols.extend(global_names.iter().cloned());
     }
     let mut any = false;
     for decl in &mut prog.decls {
@@ -9174,8 +9638,16 @@ fn forward_memory_values(module: &mut Module) -> bool {
                 }
             }
         }
+        if func_contains_rt_call(f, &rt_names) {
+            continue;
+        }
         let Some(body) = &mut f.body else { continue };
         if block_mentions_goto_or_label(&body.items) {
+            continue;
+        }
+        let mut cleanup_fns = std::collections::HashSet::new();
+        collect_cleanup_fn_names(body, &mut cleanup_fns);
+        if !cleanup_fns.is_empty() {
             continue;
         }
         let mut decl_counts: HashMap<String, usize> = HashMap::new();
@@ -9188,10 +9660,23 @@ fn forward_memory_values(module: &mut Module) -> bool {
         {
             continue;
         }
+        let mut automatic_names = std::collections::HashSet::new();
+        let mut static_symbols = std::collections::HashSet::new();
+        let mut asm_mentioned: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut function_nondistinct = nondistinct_symbols.clone();
+        collect_fwd_local_storage(
+            &body.items,
+            &mut automatic_names,
+            &mut asm_mentioned,
+            &mut static_symbols,
+            &mut function_nondistinct,
+        );
+        if global_asm {
+            function_nondistinct.extend(static_symbols);
+        }
         collect_fwd_volatile_locals(&body.items, &mut volatile_names);
         let mut writes: HashMap<String, Vec<Expr>> = HashMap::new();
         let mut addr_taken: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut asm_mentioned: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut incdec: std::collections::HashSet<String> = std::collections::HashSet::new();
         scan_copy_facts_items(
             &body.items,
@@ -9200,6 +9685,10 @@ fn forward_memory_values(module: &mut Module) -> bool {
             &mut asm_mentioned,
             &mut incdec,
         );
+        let pointer_targets = known_pointer_targets(&writes, &addr_taken, &asm_mentioned, &incdec);
+        let (call_exposed, mut opaque_call) =
+            analyze_call_exposure(body, &automatic_names, &pointer_targets);
+        opaque_call |= crate::ast_dispatch::collect(body).any_nested_func;
         let stable: std::collections::HashSet<String> = param_names
             .iter()
             .chain(decl_counts.keys())
@@ -9211,6 +9700,7 @@ fn forward_memory_values(module: &mut Module) -> bool {
                     decls == 1
                 };
                 unambig
+                    && (param_names.contains(*n) || automatic_names.contains(*n))
                     && !addr_taken.contains(*n)
                     && !asm_mentioned.contains(*n)
                     && !incdec.contains(*n)
@@ -9226,6 +9716,11 @@ fn forward_memory_values(module: &mut Module) -> bool {
             volatile_names,
             addr_taken,
             asm_mentioned,
+            automatic_names,
+            pointer_targets,
+            call_exposed,
+            opaque_call,
+            nondistinct_symbols: function_nondistinct,
         };
         let mut facts: HashMap<String, MemVal> = static_zero
             .iter()
@@ -9234,6 +9729,191 @@ fn forward_memory_values(module: &mut Module) -> bool {
         any |= fwd_items(&mut body.items, &mut facts, &ctx);
     }
     any
+}
+
+fn collect_fwd_local_storage(
+    list: &[BlockItem],
+    automatic_names: &mut std::collections::HashSet<String>,
+    asm_mentioned: &mut std::collections::HashSet<String>,
+    static_symbols: &mut std::collections::HashSet<String>,
+    nondistinct_symbols: &mut std::collections::HashSet<String>,
+) {
+    fn items(
+        list: &[BlockItem],
+        automatic_names: &mut std::collections::HashSet<String>,
+        asm_mentioned: &mut std::collections::HashSet<String>,
+        static_symbols: &mut std::collections::HashSet<String>,
+        nondistinct_symbols: &mut std::collections::HashSet<String>,
+    ) {
+        for item in list {
+            match item {
+                BlockItem::Decl(Decl::Var(v)) => {
+                    let has_static_storage = v.is_static || v.is_extern || v.is_thread_local;
+                    if has_static_storage {
+                        static_symbols.insert(v.name.name.clone());
+                    } else {
+                        automatic_names.insert(v.name.name.clone());
+                    }
+                    if v.alias_name.is_some()
+                        || v.copy_fn.is_some()
+                        || v.asm_label.is_some()
+                        || v.register_name.is_some()
+                    {
+                        asm_mentioned.insert(v.name.name.clone());
+                        if has_static_storage {
+                            nondistinct_symbols.insert(v.name.name.clone());
+                            for target in [
+                                v.alias_name.as_deref(),
+                                v.copy_fn.as_deref(),
+                                v.asm_label.as_deref(),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            {
+                                nondistinct_symbols.insert(target.to_string());
+                            }
+                        }
+                    }
+                    if let Some(init) = &v.init {
+                        expr(
+                            init,
+                            automatic_names,
+                            asm_mentioned,
+                            static_symbols,
+                            nondistinct_symbols,
+                        );
+                    }
+                },
+                BlockItem::Decl(Decl::Func(f)) => {
+                    if let Some(body) = &f.body {
+                        items(
+                            &body.items,
+                            automatic_names,
+                            asm_mentioned,
+                            static_symbols,
+                            nondistinct_symbols,
+                        );
+                    }
+                },
+                BlockItem::Stmt(s) => {
+                    stmt(s, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols)
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn stmt(
+        s: &Stmt,
+        automatic_names: &mut std::collections::HashSet<String>,
+        asm_mentioned: &mut std::collections::HashSet<String>,
+        static_symbols: &mut std::collections::HashSet<String>,
+        nondistinct_symbols: &mut std::collections::HashSet<String>,
+    ) {
+        match s {
+            Stmt::Block { b, .. } => {
+                items(&b.items, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols)
+            },
+            Stmt::Expr { e, .. } | Stmt::Return { val: Some(e), .. } => {
+                expr(e, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols)
+            },
+            Stmt::If {
+                cond, then_, else_, ..
+            } => {
+                expr(cond, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
+                stmt(then_, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
+                if let Some(else_) = else_ {
+                    stmt(
+                        else_,
+                        automatic_names,
+                        asm_mentioned,
+                        static_symbols,
+                        nondistinct_symbols,
+                    );
+                }
+            },
+            Stmt::While { cond, body, .. } | Stmt::Do { body, cond, .. } => {
+                expr(cond, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
+                stmt(body, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
+            },
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+                ..
+            } => {
+                if let Some(init) = init {
+                    stmt(init, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
+                }
+                if let Some(step) = step {
+                    expr(step, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
+                }
+                if let Some(cond) = cond {
+                    expr(cond, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
+                }
+                stmt(body, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
+            },
+            Stmt::Switch {
+                expr: value,
+                prelude,
+                cases,
+                ..
+            } => {
+                expr(value, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
+                items(prelude, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
+                for case in cases {
+                    items(
+                        &case.body.items,
+                        automatic_names,
+                        asm_mentioned,
+                        static_symbols,
+                        nondistinct_symbols,
+                    );
+                }
+            },
+            Stmt::Label { stmt: inner, .. } | Stmt::Invoke { call: inner, .. } => {
+                stmt(inner, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols)
+            },
+            Stmt::AsmGoto {
+                inputs, outputs, ..
+            } => {
+                for e in inputs.iter().chain(outputs) {
+                    expr(e, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
+                }
+            },
+            Stmt::EhLandingPad {
+                object, selector, ..
+            } => {
+                for e in [object, selector] {
+                    expr(e, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
+                }
+            },
+            _ => {},
+        }
+    }
+
+    fn expr(
+        e: &Expr,
+        automatic_names: &mut std::collections::HashSet<String>,
+        asm_mentioned: &mut std::collections::HashSet<String>,
+        static_symbols: &mut std::collections::HashSet<String>,
+        nondistinct_symbols: &mut std::collections::HashSet<String>,
+    ) {
+        walk_expr_ref(e, &mut |node| {
+            if let Expr::StmtExpr { block, .. } = node {
+                items(
+                    &block.items,
+                    automatic_names,
+                    asm_mentioned,
+                    static_symbols,
+                    nondistinct_symbols,
+                );
+            }
+        });
+    }
+
+    items(list, automatic_names, asm_mentioned, static_symbols, nondistinct_symbols);
 }
 
 /// 收本地声明里的 volatile 名（含 `volatile int *p` 这种链上限定的）。
