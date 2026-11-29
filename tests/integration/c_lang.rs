@@ -1918,6 +1918,95 @@ fn log_exp_ident_fold() {
     let _ = fs::remove_file(&exe);
 }
 
+/// fast-math sqrt 零比较、即时存储转发及稳定性守门。
+#[test]
+fn sqrt_comparison_fold() {
+    let src = include_str!("../fixtures/c/sqrt_comparison_fold.c");
+    for opt in ["-O0", "-O2"] {
+        let (out, exe) =
+            run_compile_and_run_flags("sqrt-comparison-fold", src, &[opt, "-ffast-math", "-lm"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{opt}: compile failed: {stderr}");
+        let rc = run_exe(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "{opt}: sqrt 零比较折叠错误");
+    }
+
+    let (out, exe) = run_compile_and_run_flags("sqrt-comparison-fold-nofm", src, &["-lm"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "无 -ffast-math 时不得折叠 sqrt 零比较");
+    assert!(stderr.contains("link_error"), "预期留下 link_error 引用: {stderr}");
+    let _ = fs::remove_file(&exe);
+
+    let guards = [
+        (
+            "modified",
+            r#"
+extern void link_error(int);
+extern double sqrt(double);
+void f(double x) {
+    double root = sqrt(x);
+    root = 1.0;
+    if (root < 0.0) link_error();
+}
+"#,
+        ),
+        (
+            "addr-taken",
+            r#"
+extern void link_error(int);
+extern double sqrt(double);
+void f(double x) {
+    double root = sqrt(x);
+    double *p = &root;
+    if (root < 0.0 || *p != root) link_error();
+}
+"#,
+        ),
+        (
+            "side-effect",
+            r#"
+extern void link_error(int);
+extern double sqrt(double);
+void f(double x) {
+    double root = sqrt(x++);
+    if (root < 0.0) link_error();
+}
+"#,
+        ),
+        (
+            "compound-store",
+            r#"
+extern void link_error(int);
+extern double sqrt(double);
+void f(double x, int *res) {
+    double root = sqrt(x);
+    res[0] += root < 0.0;
+    if (res[0]) link_error();
+}
+"#,
+        ),
+        (
+            "shadowed-sqrt",
+            r#"
+extern void link_error(int);
+double sqrt(double x) { return x + 1.0; }
+void f(double x) {
+    double root = sqrt(x);
+    if (root < 0.0) link_error();
+}
+"#,
+        ),
+    ];
+    for (name, guarded) in guards {
+        let (out, exe) = run_compile_and_run_flags(name, guarded, &["-O0", "-ffast-math", "-lm"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{name}: 不稳定的 sqrt 值被折叠");
+        assert!(stderr.contains("link_error"), "{name}: 预期留下 link_error 引用: {stderr}");
+        let _ = fs::remove_file(&exe);
+    }
+}
+
 /// 同一基对象 + 已知字节偏移的指针比较要在默认档折掉（pr15791-1/2）：
 /// 数组退化、结构成员、零长元素数组的地址恒等，link_error 引用必须消失。
 #[test]
