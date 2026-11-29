@@ -30,7 +30,6 @@ torture/hardbool-vi.c
 torture/pr117363-1.c
 torture/pr123175-1.c
 torture/pr80122.c
-torture/pr86505.c
 torture/pr98219-1.c
 torture/pr98219-2.c
 
