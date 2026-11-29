@@ -1003,6 +1003,103 @@ fn unroll_block(block: &mut Block, max_trip: usize) {
     block.items = out;
 }
 
+pub(crate) fn unroll_aggregate_loops(prog: &mut Program, aggregates: &HashSet<String>) -> bool {
+    let mut changed = false;
+    for decl in &mut prog.decls {
+        if let Decl::Func(f) = decl {
+            if let Some(body) = &mut f.body {
+                changed |= unroll_aggregate_block(body, aggregates);
+            }
+        }
+    }
+    changed
+}
+
+fn unroll_aggregate_block(block: &mut Block, aggregates: &HashSet<String>) -> bool {
+    let mut out = Vec::new();
+    let mut changed = false;
+    for item in block.items.drain(..) {
+        match item {
+            BlockItem::Stmt(Stmt::For {
+                init,
+                cond,
+                step,
+                mut body,
+                span,
+            }) => {
+                if let Some(unrolled) = try_unroll_aggregate_for_stmt(
+                    init.as_deref(),
+                    cond.as_ref(),
+                    step.as_ref(),
+                    body.as_ref(),
+                    aggregates,
+                ) {
+                    out.extend(unrolled);
+                    changed = true;
+                    continue;
+                }
+                if let Stmt::Block { b, .. } = body.as_mut() {
+                    changed |= unroll_aggregate_block(b, aggregates);
+                }
+                out.push(BlockItem::Stmt(Stmt::For {
+                    init,
+                    cond,
+                    step,
+                    body,
+                    span,
+                }));
+            },
+            BlockItem::Stmt(Stmt::Block { mut b, span }) => {
+                changed |= unroll_aggregate_block(&mut b, aggregates);
+                out.push(BlockItem::Stmt(Stmt::Block { b, span }));
+            },
+            other => out.push(other),
+        }
+    }
+    block.items = out;
+    changed
+}
+
+fn try_unroll_aggregate_for_stmt(
+    init: Option<&Stmt>,
+    cond: Option<&Expr>,
+    step: Option<&Expr>,
+    body: &Stmt,
+    aggregates: &HashSet<String>,
+) -> Option<Vec<BlockItem>> {
+    let mut reads_aggregate = false;
+    crate::opt::walk_stmt_ref(body, &mut |e| {
+        if let Expr::Index { arr, .. } = e {
+            reads_aggregate |=
+                matches!(arr.as_ref(), Expr::Ident { name, .. } if aggregates.contains(&name.name));
+        }
+    });
+    if !reads_aggregate {
+        return None;
+    }
+    let (ivar, _) = parse_counted_for(init, cond, step, 4)?;
+    let body_items = loop_body_items(body)?;
+    let mut writes = HashMap::new();
+    let mut addr_taken = HashSet::new();
+    let mut asm_mentioned = HashSet::new();
+    let mut incdec = HashSet::new();
+    crate::opt::scan_copy_facts_items(
+        &body_items,
+        &mut writes,
+        &mut addr_taken,
+        &mut asm_mentioned,
+        &mut incdec,
+    );
+    if writes.contains_key(&ivar)
+        || incdec.contains(&ivar)
+        || addr_taken.contains(&ivar)
+        || asm_mentioned.contains(&ivar)
+    {
+        return None;
+    }
+    try_unroll_for_stmt(init, cond, step, body, 4)
+}
+
 fn unroll_in_stmt(body: &mut Stmt, max_trip: usize) {
     if let Stmt::Block { b, .. } = body {
         unroll_block(b, max_trip);
