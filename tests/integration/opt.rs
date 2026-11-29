@@ -1520,6 +1520,18 @@ fn opt_loop_unroll_o3_run_returns_zero() {
     let _ = fs::remove_file(exe);
 }
 
+/// 不可变静态聚合读取的固定小循环在 -O2 展开并代入；改写、控制流与遮蔽形态保持保守。
+#[test]
+#[cfg(unix)]
+fn opt_static_aggregate_loop_o2_run_returns_zero() {
+    let source = include_str!("../fixtures/opt/static_aggregate_loop.c");
+    let (output, exe) = run_compile_o("opt-static-aggregate-loop", source, "-O2");
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "static aggregate loop propagation failed: {rc}");
+    let _ = fs::remove_file(exe);
+}
+
 /// 向量循环向量化（-O3）
 #[test]
 #[cfg(unix)]

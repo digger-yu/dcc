@@ -598,6 +598,15 @@ pub fn optimize_with_full_target(
                 });
             }
         }
+        if !opt_skipped("fold_aggregate_values_after_loops") {
+            crate::facts::run_pass(
+                "fold_aggregate_values_after_loops",
+                module,
+                &mut facts,
+                fold_aggregate_values_after_loops,
+            );
+            dump_after_pass("fold_aggregate_values_after_loops", module);
+        }
         // 跨函数 DCE (call graph reachability)
         if !opt_skipped("cross_variable_dce") {
             crate::facts::run_pass("cross_variable_dce", module, &mut facts, cross_variable_dce);
@@ -4473,23 +4482,31 @@ fn mark_nonnull_aggregate_escapes(
     index_bases: &HashSet<usize>,
     escaped: &mut HashSet<String>,
 ) {
-    if matches!(
-        expr,
-        Expr::Assign { .. }
-            | Expr::AddrOf { .. }
-            | Expr::AsmExpr { .. }
-            | Expr::PostInc { .. }
-            | Expr::PostDec { .. }
-            | Expr::PreInc { .. }
-            | Expr::PreDec { .. }
-    ) {
-        let mut names = HashSet::new();
-        collect_expr_idents(expr, &mut names);
-        for name in names {
-            if candidates.contains(&name) {
-                escaped.insert(name);
+    match expr {
+        Expr::Assign { l, .. } => {
+            let mut names = HashSet::new();
+            collect_expr_idents(l, &mut names);
+            for name in names {
+                if candidates.contains(&name) {
+                    escaped.insert(name);
+                }
             }
-        }
+        },
+        Expr::AddrOf { .. }
+        | Expr::AsmExpr { .. }
+        | Expr::PostInc { .. }
+        | Expr::PostDec { .. }
+        | Expr::PreInc { .. }
+        | Expr::PreDec { .. } => {
+            let mut names = HashSet::new();
+            collect_expr_idents(expr, &mut names);
+            for name in names {
+                if candidates.contains(&name) {
+                    escaped.insert(name);
+                }
+            }
+        },
+        _ => {},
     }
     if let Expr::Ident { name, .. } = expr {
         if candidates.contains(&name.name) && !index_bases.contains(&(expr as *const Expr as usize))
@@ -4682,6 +4699,28 @@ impl NonnullAggregateCtx<'_> {
             _ => None,
         }
     }
+}
+
+fn fold_aggregate_values_after_loops(module: &mut Module) -> bool {
+    let mut aggregates = HashSet::new();
+    for decl in &module.source().decls {
+        if let Decl::Var(v) = decl {
+            if aggregate_value_array(v).is_some() {
+                aggregates.insert(v.name.name.clone());
+            }
+        }
+    }
+    if aggregates.is_empty() {
+        return false;
+    }
+    let escaped = nonnull_aggregate_escapees(module.source(), &aggregates);
+    aggregates.retain(|name| !escaped.contains(name));
+    if aggregates.is_empty() {
+        return false;
+    }
+    let unrolled = crate::loop_opt::unroll_aggregate_loops(module.source_mut(), &aggregates);
+    let folded = fold_aggregate_value_conditions(module);
+    unrolled || folded
 }
 
 /// 折叠由不可变静态标量聚合加载或非空形参证明的条件。
@@ -4981,7 +5020,7 @@ fn replace_aggregate_load(
         }
     }
     match expr {
-        Expr::Binop { l, r, .. } | Expr::Comma { l, r, .. } => {
+        Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
             replace_aggregate_load(l, name, path, value, ty, span)
                 || replace_aggregate_load(r, name, path, value, ty, span)
         },
@@ -5163,7 +5202,46 @@ impl AggregateValueCtx<'_> {
                 self.fold_items(&mut block.items, changed);
                 self.locals = outer;
             },
-            _ => {},
+            _ => self.fold_aggregate_loads(expr, changed),
+        }
+    }
+
+    fn fold_aggregate_loads(&self, expr: &mut Expr, changed: &mut bool) {
+        let mut loads = Vec::new();
+        walk_expr_ref(expr, &mut |e| {
+            if !matches!(e, Expr::Index { .. } | Expr::Member { .. }) {
+                return;
+            }
+            let mut path = Vec::new();
+            let Some(name) = aggregate_value_path(e, &mut path) else {
+                return;
+            };
+            if path
+                .iter()
+                .any(|part| matches!(part, AggregatePathPart::Index(None)))
+            {
+                return;
+            }
+            let Some(values) = self.aggregate_values(e) else {
+                return;
+            };
+            if values.len() != 1
+                || (self.fenv_access && matches!(values[0], const_eval::ConstValue::Float(_)))
+            {
+                return;
+            }
+            let (ty, load_span) = match e {
+                Expr::Index { ty, span, .. } | Expr::Member { ty, span, .. } => {
+                    (ty.clone(), span.clone())
+                },
+                _ => unreachable!(),
+            };
+            loads.push((name, path, values[0].clone(), ty, load_span));
+        });
+        for (name, path, value, ty, load_span) in loads {
+            if replace_aggregate_load(expr, &name, &path, &value, &ty, &load_span) {
+                *changed = true;
+            }
         }
     }
 
