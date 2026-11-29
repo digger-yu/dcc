@@ -1993,6 +1993,54 @@ fn mem_forward() {
     let _ = fs::remove_file(&exe);
 }
 
+/// 未初始化静态整型的零值可消掉链接期死分支；局部指针链不构成逃逸，
+/// 但跨函数写入的符号必须保留真实读取。
+#[test]
+#[cfg(unix)]
+fn static_zero_scalar_conditions() {
+    let src = r#"
+        extern void link_error(void);
+        static int zero;
+        static int written;
+
+        __attribute__((noinline)) void set_written(void) { written = 1; }
+        __attribute__((noinline)) int read_written(void) { return written != 1; }
+
+        void zero_guard(void) {
+            if (zero)
+                link_error();
+            int *g = &zero;
+            int **h = &g;
+            int ***h1 = &h;
+            (void)h1;
+        }
+
+        void zero_array_guard(void) {
+            int *g = &zero;
+            int **h[1] = {&g};
+            (void)h;
+        }
+
+        int main(void) {
+            set_written();
+            if (read_written())
+                return 1;
+            zero_guard();
+            zero_array_guard();
+            if (__builtin_constant_p(zero))
+                return 2;
+            return 0;
+        }
+    "#;
+    for opt in ["-O1", "-O2"] {
+        let (out, exe) = run_compile_and_run_flags("static-zero-scalar", src, &[opt]);
+        assert!(out.status.success(), "compile {opt}: {}", String::from_utf8_lossy(&out.stderr));
+        let rc = run_exe(&exe);
+        assert_eq!(rc, 0, "{opt}: 静态零值传播或反向守门失败");
+        let _ = fs::remove_file(&exe);
+    }
+}
+
 /// noreturn 调用后的死代码消除：abort/exit/_exit/_Exit 调用之后的
 /// 同级语句必须一格码都不发（夹具里 link_failure 无定义，保留引用
 /// 即链接失败）；同时死代码里的 label 是 goto 目标，必须照发。

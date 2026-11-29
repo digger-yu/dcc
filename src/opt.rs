@@ -8675,6 +8675,461 @@ fn fwd_expr_stmt(e: &mut Expr, facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx
     ch
 }
 
+/// 未初始化静态整型的零事实：只接受全模块无写入且地址未逃逸的符号。
+fn static_zero_scalar_values(prog: &Program) -> HashMap<String, Type> {
+    let mut values = HashMap::new();
+    for decl in &prog.decls {
+        if let Decl::Var(v) = decl {
+            if let Some(ty) = static_zero_scalar_type(v) {
+                values.entry(v.name.name.clone()).or_insert(ty);
+            }
+        }
+    }
+    if values.is_empty() {
+        return values;
+    }
+    let candidates: HashSet<String> = values.keys().cloned().collect();
+    let mut rejected = HashSet::new();
+    let mut reject_all = false;
+    for decl in &prog.decls {
+        match decl {
+            Decl::Var(v) => {
+                for target in [
+                    v.alias_name.as_deref(),
+                    v.copy_fn.as_deref(),
+                    v.asm_label.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if candidates.contains(target) {
+                        rejected.insert(target.to_string());
+                    }
+                }
+                if candidates.contains(&v.name.name) {
+                    let same_zero_decl = static_zero_scalar_type(v)
+                        .as_ref()
+                        .is_some_and(|ty| values.get(&v.name.name) == Some(ty));
+                    if !same_zero_decl {
+                        rejected.insert(v.name.name.clone());
+                    }
+                }
+                if v.init
+                    .as_ref()
+                    .is_some_and(|init| expr_mentions_name(init, &|name| candidates.contains(name)))
+                {
+                    reject_all = true;
+                }
+            },
+            Decl::Func(f) => {
+                for target in [f.alias_name.as_deref(), f.asm_label.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if candidates.contains(target) {
+                        rejected.insert(target.to_string());
+                    }
+                }
+                let mut signature_types = HashSet::new();
+                if type_has_runtime_array(&f.ret_ty, &mut signature_types)
+                    || f.params.iter().any(|param| {
+                        param.vla_dim.is_some()
+                            || type_has_runtime_array(&param.ty, &mut signature_types)
+                    })
+                {
+                    reject_all = true;
+                }
+                let Some(body) = &f.body else { continue };
+                let dispatch = crate::ast_dispatch::collect(body);
+                if dispatch.any_asm || dispatch.any_nested_func {
+                    reject_all = true;
+                    continue;
+                }
+                for param in &f.params {
+                    if let Some(name) = &param.name {
+                        if candidates.contains(&name.name) {
+                            rejected.insert(name.name.clone());
+                        }
+                    }
+                }
+                let mut decl_counts = HashMap::new();
+                count_var_decls(&body.items, &mut decl_counts);
+                let local_names: HashSet<String> = decl_counts.keys().cloned().collect();
+                let mut addr_sensitive = false;
+                walk_block_ref(body, &mut |e| {
+                    if let Expr::AddrOf { e: base, .. } = e {
+                        addr_sensitive |=
+                            addr_base_name(base).is_some_and(|name| candidates.contains(name));
+                    }
+                });
+                let mut scan = StaticZeroScan {
+                    candidates: &candidates,
+                    local_names: &local_names,
+                    addr_sensitive,
+                    rejected: HashSet::new(),
+                    reject_all: false,
+                    seen_records: HashSet::new(),
+                };
+                scan.block(&body.items);
+                rejected.extend(scan.rejected);
+                reject_all |= scan.reject_all;
+            },
+            Decl::GlobalAsm { .. } => reject_all = true,
+            _ => {},
+        }
+    }
+    if reject_all {
+        return HashMap::new();
+    }
+    values.retain(|name, _| !rejected.contains(name));
+    values
+}
+
+fn static_zero_scalar_type(v: &VarDecl) -> Option<Type> {
+    if !v.is_static
+        || v.is_extern
+        || v.is_weak
+        || v.is_thread_local
+        || v.init.is_some()
+        || v.cleanup_fn.is_some()
+        || v.register_name.is_some()
+        || v.asm_label.is_some()
+        || v.alias_name.is_some()
+        || v.copy_fn.is_some()
+        || v.section.is_some()
+        || v.addr_space.is_segment()
+        || v.quals.is_volatile()
+        || crate::ast::type_has_volatile(&v.ty)
+        || !is_int_scalar_for_cprop(&v.ty)
+    {
+        return None;
+    }
+    Some(v.ty.clone())
+}
+
+fn static_zero_expr_has_addr(e: &Expr, candidates: &HashSet<String>) -> bool {
+    let mut found = false;
+    walk_expr_ref(e, &mut |node| {
+        if let Expr::AddrOf { e: base, .. } = node {
+            found |= addr_base_name(base).is_some_and(|name| candidates.contains(name));
+        }
+    });
+    found
+}
+
+fn static_zero_expr_mentions_local(e: &Expr, local_names: &HashSet<String>) -> bool {
+    expr_mentions_name(e, &|name| local_names.contains(name))
+}
+
+fn type_has_runtime_array(ty: &Type, seen: &mut HashSet<*const crate::ast::Field>) -> bool {
+    match ty {
+        Type::Array(_, ArraySize::Var(_)) => true,
+        Type::Array(elem, ArraySize::Const(_))
+        | Type::Ptr(elem)
+        | Type::Complex(elem)
+        | Type::Imaginary(elem)
+        | Type::Atomic(elem)
+        | Type::Vector(elem, _) => type_has_runtime_array(&elem.base, seen),
+        Type::Func(ret, params) => {
+            type_has_runtime_array(&ret.base, seen)
+                || params
+                    .iter()
+                    .any(|param| type_has_runtime_array(&param.base, seen))
+        },
+        Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => {
+            seen.insert(fields.as_slice().as_ptr())
+                && fields
+                    .iter()
+                    .any(|field| type_has_runtime_array(&field.ty, seen))
+        },
+        _ => false,
+    }
+}
+
+struct StaticZeroScan<'a> {
+    candidates: &'a HashSet<String>,
+    local_names: &'a HashSet<String>,
+    addr_sensitive: bool,
+    rejected: HashSet<String>,
+    reject_all: bool,
+    seen_records: HashSet<*const crate::ast::Field>,
+}
+
+impl StaticZeroScan<'_> {
+    fn block(&mut self, items: &[BlockItem]) {
+        for item in items {
+            match item {
+                BlockItem::Decl(Decl::Var(v)) => {
+                    for target in [v.asm_label.as_deref(), v.alias_name.as_deref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if self.candidates.contains(target) {
+                            self.rejected.insert(target.to_string());
+                        }
+                    }
+                    if self.candidates.contains(&v.name.name) {
+                        self.rejected.insert(v.name.name.clone());
+                    }
+                    self.reject_runtime_type(&v.ty);
+                    if self.addr_sensitive
+                        && (v.is_static
+                            || v.is_extern
+                            || v.is_thread_local
+                            || v.cleanup_fn.is_some()
+                            || v.asm_label.is_some()
+                            || v.alias_name.is_some())
+                    {
+                        self.reject_all = true;
+                    }
+                    if let Some(init) = &v.init {
+                        self.expr(init);
+                    }
+                },
+                BlockItem::Decl(Decl::Func(f)) => {
+                    self.reject_all = true;
+                    self.reject_runtime_type(&f.ret_ty);
+                    for param in &f.params {
+                        self.reject_runtime_type(&param.ty);
+                    }
+                },
+                BlockItem::Decl(Decl::Typedef { ty, .. }) => self.reject_runtime_type(ty),
+                BlockItem::Decl(Decl::StructDef(sd) | Decl::UnionDef(sd)) => {
+                    for field in &sd.fields {
+                        self.reject_runtime_type(&field.ty);
+                    }
+                },
+                BlockItem::Stmt(stmt) => self.stmt(stmt),
+                _ => {},
+            }
+        }
+    }
+
+    fn stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Return { val: Some(e), .. } => {
+                if self.addr_sensitive && self.value_escapes(e) {
+                    self.reject_all = true;
+                }
+                self.expr(e);
+            },
+            Stmt::Return { val: None, .. } => {},
+            Stmt::Expr { e, .. } => self.expr(e),
+            Stmt::If {
+                cond, then_, else_, ..
+            } => {
+                self.expr(cond);
+                self.stmt(then_);
+                if let Some(else_) = else_ {
+                    self.stmt(else_);
+                }
+            },
+            Stmt::While { cond, body, .. } | Stmt::Do { body, cond, .. } => {
+                self.expr(cond);
+                self.stmt(body);
+            },
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+                ..
+            } => {
+                if let Some(init) = init {
+                    self.stmt(init);
+                }
+                if let Some(cond) = cond {
+                    self.expr(cond);
+                }
+                if let Some(step) = step {
+                    self.expr(step);
+                }
+                self.stmt(body);
+            },
+            Stmt::Block { b, .. } => self.block(&b.items),
+            Stmt::GotoIndirect { expr, .. } => self.expr(expr),
+            Stmt::Label { stmt, .. } => self.stmt(stmt),
+            Stmt::Switch {
+                expr,
+                cases,
+                prelude,
+                ..
+            } => {
+                self.expr(expr);
+                self.block(prelude);
+                for case in cases {
+                    if let Some(val) = &case.val {
+                        self.expr(val);
+                    }
+                    if let Some(range_end) = &case.range_end {
+                        self.expr(range_end);
+                    }
+                    self.block(&case.body.items);
+                }
+            },
+            Stmt::AsmGoto { .. } => self.reject_all = true,
+            Stmt::Invoke { call, .. } => self.stmt(call),
+            Stmt::EhLandingPad {
+                object, selector, ..
+            } => {
+                self.expr(object);
+                self.expr(selector);
+            },
+            Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::Goto { .. }
+            | Stmt::Fallthrough { .. } => {},
+        }
+    }
+
+    fn reject_runtime_type(&mut self, ty: &Type) {
+        // VLA 维度可含语句表达式，无法在类型遍历里安全模拟其求值顺序。
+        if type_has_runtime_array(ty, &mut self.seen_records) {
+            self.reject_all = true;
+        }
+    }
+
+    fn expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Cast { ty, .. }
+            | Expr::SizeofTy { ty, .. }
+            | Expr::AlignofTy { ty, .. }
+            | Expr::VaArg { ty, .. }
+            | Expr::VaArgPack { ty, .. }
+            | Expr::Offsetof { ty, .. }
+            | Expr::StmtExpr { ty, .. }
+            | Expr::CompoundLit { ty, .. }
+            | Expr::InitList { ty, .. } => self.reject_runtime_type(ty),
+            _ => {},
+        }
+        match expr {
+            Expr::Assign { l, r, .. } => {
+                self.expr(l);
+                self.expr(r);
+                if let Expr::Ident { name, .. } = l.as_ref() {
+                    if self.candidates.contains(&name.name) {
+                        self.rejected.insert(name.name.clone());
+                    }
+                    if self.addr_sensitive
+                        && !self.local_names.contains(&name.name)
+                        && (static_zero_expr_has_addr(r, self.candidates)
+                            || static_zero_expr_mentions_local(r, self.local_names))
+                    {
+                        self.reject_all = true;
+                    }
+                } else {
+                    self.reject_all = true;
+                }
+            },
+            Expr::PreInc { e, .. }
+            | Expr::PostInc { e, .. }
+            | Expr::PreDec { e, .. }
+            | Expr::PostDec { e, .. } => {
+                self.expr(e);
+                if let Expr::Ident { name, .. } = e.as_ref() {
+                    if self.candidates.contains(&name.name) {
+                        self.rejected.insert(name.name.clone());
+                    }
+                } else {
+                    self.reject_all = true;
+                }
+            },
+            Expr::Call { callee, args, .. } => {
+                self.expr(callee);
+                for arg in args {
+                    self.expr(arg);
+                }
+                if self.addr_sensitive
+                    && (self.value_escapes(callee)
+                        || args.iter().any(|arg| self.value_escapes(arg)))
+                {
+                    self.reject_all = true;
+                }
+            },
+            Expr::AsmExpr { .. } => self.reject_all = true,
+            Expr::StmtExpr { block, .. } => self.block(&block.items),
+            Expr::Binop { l, r, .. } | Expr::Comma { l, r, .. } => {
+                self.expr(l);
+                self.expr(r);
+            },
+            Expr::Cond {
+                cond, then_, else_, ..
+            } => {
+                self.expr(cond);
+                self.expr(then_);
+                self.expr(else_);
+            },
+            Expr::Index { arr, idx, .. } => {
+                self.expr(arr);
+                self.expr(idx);
+            },
+            Expr::AddrOf { e, .. } => {
+                if addr_base_name(e).is_some_and(|name| self.candidates.contains(name)) {
+                    self.addr_sensitive = true;
+                }
+                self.expr(e);
+            },
+            Expr::Unary { e, .. }
+            | Expr::Cast { e, .. }
+            | Expr::Deref { e, .. }
+            | Expr::Real { e, .. }
+            | Expr::Imag { e, .. }
+            | Expr::SizeofExpr { e, .. }
+            | Expr::AlignofExpr { e, .. }
+            | Expr::Member { expr: e, .. }
+            | Expr::VaArg { ap: e, .. } => self.expr(e),
+            Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
+                for init in inits {
+                    match init {
+                        InitItem::Expr(e) => self.expr(e),
+                        InitItem::Designated { designator, value } => {
+                            self.designator(designator);
+                            self.expr(value);
+                        },
+                    }
+                }
+            },
+            Expr::Offsetof { indices, .. } => {
+                for index in indices {
+                    self.expr(index);
+                }
+            },
+            Expr::Int { .. }
+            | Expr::Char { .. }
+            | Expr::Float { .. }
+            | Expr::ComplexLit { .. }
+            | Expr::ComplexIntLit { .. }
+            | Expr::String { .. }
+            | Expr::Ident { .. }
+            | Expr::SizeofTy { .. }
+            | Expr::AlignofTy { .. }
+            | Expr::LabelAddr { .. }
+            | Expr::VaArgPack { .. } => {},
+        }
+    }
+
+    fn designator(&mut self, designator: &crate::ast::Designator) {
+        match designator {
+            crate::ast::Designator::Index(e) => self.expr(e),
+            crate::ast::Designator::Range(first, last) => {
+                self.expr(first);
+                self.expr(last);
+            },
+            crate::ast::Designator::Chain(parts) => {
+                for part in parts {
+                    self.designator(part);
+                }
+            },
+            crate::ast::Designator::Field(_) => {},
+        }
+    }
+
+    fn value_escapes(&self, expr: &Expr) -> bool {
+        static_zero_expr_has_addr(expr, self.candidates)
+            || static_zero_expr_mentions_local(expr, self.local_names)
+    }
+}
+
 /// 直线内存转发（store → load）。
 ///
 /// 现场理由：
@@ -8688,6 +9143,7 @@ fn fwd_expr_stmt(e: &mut Expr, facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx
 /// 只在**直线**上成立：循环让事实在回边上失效，所以循环的条件与体一律不代、
 /// 进出都清表；有 goto/标号的函数整个放弃（跳转可以绕过存储）。
 fn forward_memory_values(module: &mut Module) -> bool {
+    let static_zero = static_zero_scalar_values(module.source());
     let prog = module.source_mut();
     // 键是按名字建的：本地声明遮蔽全局时，同一个键会指到两个对象（块前读全局、
     // 块内读局部），所以先把模块级名字与 volatile 名字收出来。标量类型丢限定符，
@@ -8771,7 +9227,10 @@ fn forward_memory_values(module: &mut Module) -> bool {
             addr_taken,
             asm_mentioned,
         };
-        let mut facts: HashMap<String, MemVal> = HashMap::new();
+        let mut facts: HashMap<String, MemVal> = static_zero
+            .iter()
+            .map(|(name, ty)| (format!("#{name}"), MemVal::Lit(0, ty.clone())))
+            .collect();
         any |= fwd_items(&mut body.items, &mut facts, &ctx);
     }
     any
@@ -11707,7 +12166,10 @@ pub(crate) fn walk_expr_ref<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
             for it in inits {
                 match it {
                     InitItem::Expr(x) => walk_expr_ref(x, f),
-                    InitItem::Designated { value, .. } => walk_expr_ref(value, f),
+                    InitItem::Designated { designator, value } => {
+                        walk_designator_ref(designator, f);
+                        walk_expr_ref(value, f);
+                    },
                 }
             }
         },
@@ -11735,6 +12197,22 @@ pub(crate) fn walk_expr_ref<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
         | Expr::AlignofTy { .. }
         | Expr::LabelAddr { .. }
         | Expr::VaArgPack { .. } => {},
+    }
+}
+
+fn walk_designator_ref<'a>(d: &'a crate::ast::Designator, f: &mut dyn FnMut(&'a Expr)) {
+    match d {
+        crate::ast::Designator::Index(e) => walk_expr_ref(e, f),
+        crate::ast::Designator::Range(first, last) => {
+            walk_expr_ref(first, f);
+            walk_expr_ref(last, f);
+        },
+        crate::ast::Designator::Chain(parts) => {
+            for part in parts {
+                walk_designator_ref(part, f);
+            }
+        },
+        crate::ast::Designator::Field(_) => {},
     }
 }
 
@@ -12478,11 +12956,7 @@ fn count_var_decls_stmt(s: &Stmt, out: &mut HashMap<String, usize>) {
             ..
         } => {
             count_var_decls_expr(expr, out);
-            for it in prelude {
-                if let BlockItem::Stmt(st) = it {
-                    count_var_decls_stmt(st, out);
-                }
-            }
+            count_var_decls(prelude, out);
             for c in cases {
                 count_var_decls(&c.body.items, out);
             }
@@ -12541,11 +13015,35 @@ fn count_var_decls_expr(e: &Expr, out: &mut HashMap<String, usize>) {
             for it in inits {
                 match it {
                     InitItem::Expr(x) => count_var_decls_expr(x, out),
-                    InitItem::Designated { value, .. } => count_var_decls_expr(value, out),
+                    InitItem::Designated { designator, value } => {
+                        count_var_decls_designator(designator, out);
+                        count_var_decls_expr(value, out);
+                    },
                 }
             }
         },
+        Expr::Offsetof { indices, .. } => {
+            for index in indices {
+                count_var_decls_expr(index, out);
+            }
+        },
         _ => {},
+    }
+}
+
+fn count_var_decls_designator(d: &crate::ast::Designator, out: &mut HashMap<String, usize>) {
+    match d {
+        crate::ast::Designator::Index(e) => count_var_decls_expr(e, out),
+        crate::ast::Designator::Range(first, last) => {
+            count_var_decls_expr(first, out);
+            count_var_decls_expr(last, out);
+        },
+        crate::ast::Designator::Chain(parts) => {
+            for part in parts {
+                count_var_decls_designator(part, out);
+            }
+        },
+        crate::ast::Designator::Field(_) => {},
     }
 }
 
@@ -13278,11 +13776,27 @@ fn expr_mentions_name(e: &Expr, hit: &dyn Fn(&str) -> bool) -> bool {
         Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
             inits.iter().any(|it| match it {
                 InitItem::Expr(x) => expr_mentions_name(x, hit),
-                InitItem::Designated { value, .. } => expr_mentions_name(value, hit),
+                InitItem::Designated { designator, value } => {
+                    designator_mentions_name(designator, hit) || expr_mentions_name(value, hit)
+                },
             })
         },
         Expr::StmtExpr { block, .. } => block.items.iter().any(|it| item_mentions_name(it, hit)),
+        Expr::Offsetof { indices, .. } => indices.iter().any(|e| expr_mentions_name(e, hit)),
         _ => false,
+    }
+}
+
+fn designator_mentions_name(d: &crate::ast::Designator, hit: &dyn Fn(&str) -> bool) -> bool {
+    match d {
+        crate::ast::Designator::Index(e) => expr_mentions_name(e, hit),
+        crate::ast::Designator::Range(first, last) => {
+            expr_mentions_name(first, hit) || expr_mentions_name(last, hit)
+        },
+        crate::ast::Designator::Chain(parts) => {
+            parts.iter().any(|part| designator_mentions_name(part, hit))
+        },
+        crate::ast::Designator::Field(_) => false,
     }
 }
 
@@ -20919,6 +21433,111 @@ mod tests {
                { if ((side_effect(), s == 0)) link_error(); }"#,
             None,
         );
+    }
+
+    #[test]
+    fn static_zero_scalars_accept_unwritten_local_pointer_chains() {
+        let names = static_zero_names(
+            r#"void link_error(void); static int c, d;
+               void foo(void) {
+                   if (c) link_error();
+                   int *g = &c;
+                   int **h = &g;
+                   int ***h1 = &h;
+                   int **a[1] = {&g};
+                   (void)h1;
+                   (void)a;
+               }
+               int bar(void) { return d; }"#,
+        );
+        assert_eq!(names, HashSet::from(["c".to_string(), "d".to_string()]));
+    }
+
+    #[test]
+    fn static_zero_scalars_keep_global_when_local_shadows_it() {
+        let names = static_zero_names(
+            r#"static int c; int foo(void) { int c = 1; return c; }
+               int bar(void) { return c; }"#,
+        );
+        assert_eq!(names, HashSet::from(["c".to_string()]));
+    }
+
+    #[test]
+    fn static_zero_scalars_reject_writes_and_escaping_addresses() {
+        let cases = [
+            r#"static int c; void set(void) { c = 1; } int foo(void) { return c; }"#,
+            r#"static int c; void set(void) { c++; } int foo(void) { return c; }"#,
+            r#"static int c; void set(int *p) { *p = 1; } int foo(void) { return c; }"#,
+            r#"static int c; void escape(int *p); void foo(void) { escape(&c); }
+               int bar(void) { return c; }"#,
+            r#"static int c; void escape(int *p); void foo(void) { int *g = &c; escape(g); }
+               int bar(void) { return c; }"#,
+            r#"static int c; int *foo(void) { return &c; }"#,
+            r#"static int c; int *p = &c; int foo(void) { return c; }"#,
+            r#"static int c; void foo(void) { static int *p = &c; (void)p; }
+               int bar(void) { return c; }"#,
+            r#"static int c; int *p; void foo(void) { int *g = &c; p = g; }
+               int bar(void) { return c; }"#,
+            r#"static int c; int *p; void foo(void) { p = &c; }
+               int bar(void) { return c; }"#,
+            r#"static int c; void use(int x); void foo(void) { int *g = &c; int x = 1; use(x); }
+               int bar(void) { return c; }"#,
+            r#"static int c; void foo(void) { __asm__(""); } int bar(void) { return c; }"#,
+            r#"static int c; void foo(void) { int x __asm__("c") = 1; (void)x; }
+               int bar(void) { return c; }"#,
+            r#"static int c; void foo(void) { int a[c++]; (void)a; }
+               int bar(void) { return c; }"#,
+            r#"static int c; void foo(int a[c++]) { (void)a; }
+               int bar(void) { return c; }"#,
+            r#"static int c; int *foo(int a[c++]); int bar(void) { return c; }"#,
+            r#"static int c; void foo(void) { typedef int arr[c++]; arr *p; (void)p; }
+               int bar(void) { return c; }"#,
+            r#"static int c; struct S { int a[c++]; };
+               void foo(void) { struct S s; (void)sizeof s; }
+               int bar(void) { return c; }"#,
+            r#"static int c; void foo(void) { (void)sizeof(int[c++]); }
+               int bar(void) { return c; }"#,
+            r#"static int c; int escape(int *p);
+               void foo(void) { int a[escape(&c)]; (void)a; }
+               int bar(void) { return c; }"#,
+            r#"static int c; int escape(int *p);
+               void foo(void) { int a[({ int *g = &c; escape(g); 1; })]; (void)a; }
+               int bar(void) { return c; }"#,
+            r#"static int c; int escape(int *p);
+               void foo(int x) {
+                   switch (x) {
+                       int *g = &c;
+                       case 1: escape(g); break;
+                   }
+               }
+               int bar(void) { return c; }"#,
+            r#"static int c; void foo(void) { int a[1] = {[c++] = 7}; (void)a; }
+               int bar(void) { return c; }"#,
+            r#"static int c; int foo(int c) { return c; }"#,
+            r#"static volatile int c; int foo(void) { return c; }"#,
+            r#"static int c = 1; int foo(void) { return c; }"#,
+            r#"extern int c; int foo(void) { return c; }"#,
+            r#"static _Thread_local int c; int foo(void) { return c; }"#,
+            r#"int c; int foo(void) { return c; }"#,
+            r#"static int c; extern int alias __asm__("c"); int foo(void) { return c; }"#,
+        ];
+        for src in cases {
+            assert!(static_zero_names(src).is_empty(), "不应接受：{src}");
+        }
+    }
+
+    fn static_zero_names(src: &str) -> HashSet<String> {
+        let (prog, diags) = crate::parser::parse(src.as_bytes(), "<static-zero-test>");
+        let errs: Vec<String> = diags
+            .iter()
+            .filter(|d| matches!(d.sev, crate::diagnostics::Severity::Error))
+            .map(|d| d.msg.clone())
+            .collect();
+        assert!(errs.is_empty(), "夹具不该有错：{errs:?}\n源：{src}");
+        let (module, _) = ir::lower(prog).expect("lower");
+        static_zero_scalar_values(module.source())
+            .into_keys()
+            .collect()
     }
 
     fn assert_aggregate_value_condition(src: &str, expected: Option<bool>) {

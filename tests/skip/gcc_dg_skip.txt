@@ -86,6 +86,5 @@ tree-ssa/modref-10.c
 tree-ssa/ssa-ccp-33.c
 tree-ssa/ssa-copyprop-3.c
 tree-ssa/ssa-dce-7.c
-tree-ssa/ssa-dse-44.c
 tree-ssa/ssa-dse-45.c
 tree-ssa/pr100359.c
