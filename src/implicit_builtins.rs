@@ -61,6 +61,7 @@ pub fn rewrite(prog: &mut Program, fast_math: bool) {
                     prot.extend(local);
                     rewrite_block(body, &prot, fast_math);
                     if fast_math {
+                        fold_sqrt_comparison_identities(body, &f.params, &prot);
                         fold_log_exp_identities(body, &f.params, &prot);
                     }
                 }
@@ -1729,6 +1730,292 @@ fn math_call(e: &Expr) -> Option<(&'static str, &Type, &[Expr])> {
         .unwrap_or(name.name.as_str());
     let b = crate::libm_builtins::classify(bare)?;
     Some((b.base, ty, args.as_slice()))
+}
+
+fn fold_sqrt_comparison_identities(
+    body: &mut Block,
+    params: &[crate::ast::Param],
+    protected: &HashSet<String>,
+) {
+    let dispatch = crate::ast_dispatch::collect(body);
+    if dispatch.any_asm
+        || dispatch.any_nested_func
+        || dispatch.any_indirect_goto
+        || !dispatch.goto_targets.is_empty()
+    {
+        return;
+    }
+    let mut has_candidate = false;
+    crate::opt::walk_block_ref(body, &mut |e| {
+        has_candidate |= sqrt_call_parts(e, protected).is_some();
+    });
+    if !has_candidate {
+        return;
+    }
+    let mut writes = HashMap::new();
+    let mut addr_taken = HashSet::new();
+    let mut asm_mentioned = HashSet::new();
+    let mut incdec = HashSet::new();
+    crate::opt::scan_copy_facts_items(
+        &body.items,
+        &mut writes,
+        &mut addr_taken,
+        &mut asm_mentioned,
+        &mut incdec,
+    );
+    let stable_names: HashSet<String> = params
+        .iter()
+        .filter_map(|p| {
+            let name = p.name.as_ref()?;
+            (!p.quals.has_non_const()
+                && !crate::ast::type_has_volatile(&p.ty)
+                && !addr_taken.contains(&name.name)
+                && !asm_mentioned.contains(&name.name)
+                && !incdec.contains(&name.name)
+                && writes.get(&name.name).is_none_or(|w| w.is_empty()))
+            .then(|| name.name.clone())
+        })
+        .collect();
+    let mut locals: HashMap<String, LogExpLocal> = HashMap::new();
+    for item in &body.items {
+        let BlockItem::Decl(Decl::Var(v)) = item else {
+            continue;
+        };
+        if stable_names.contains(&v.name.name)
+            || addr_taken.contains(&v.name.name)
+            || asm_mentioned.contains(&v.name.name)
+            || incdec.contains(&v.name.name)
+            || !writes.get(&v.name.name).is_none_or(|w| w.is_empty())
+        {
+            continue;
+        }
+        if let Some(local) = log_exp_local(v) {
+            if local.stable && sqrt_call_parts(&local.init, protected).is_some() {
+                locals.insert(v.name.name.clone(), local);
+            }
+        }
+    }
+    if locals.is_empty() {
+        return;
+    }
+    let mut stored: Option<(String, Expr)> = None;
+    for item in &mut body.items {
+        match item {
+            BlockItem::Decl(Decl::Var(v)) => {
+                if v.init.as_ref().is_some_and(|e| !can_drop(e)) {
+                    stored = None;
+                }
+            },
+            BlockItem::Stmt(Stmt::Expr { e, .. }) => {
+                if let Expr::Assign { l, r, span, .. } = e {
+                    fold_sqrt_value_expr(r, &locals, &stable_names, stored.as_ref(), protected);
+                    stored = sqrt_lvalue_key(l, &stable_names)
+                        .filter(|_| {
+                            // Assign.op 对 = 与 += 都是 Add 哨兵，只有单字节运算符是普通存储。
+                            span.len == 1 && l.ty() == r.ty() && can_drop(r)
+                        })
+                        .map(|key| (key, r.as_ref().clone()));
+                } else {
+                    stored = None;
+                }
+            },
+            BlockItem::Stmt(Stmt::If {
+                cond,
+                then_,
+                else_,
+                span,
+            }) => {
+                fold_sqrt_value_expr(cond, &locals, &stable_names, stored.as_ref(), protected);
+                if matches!(cond, Expr::Int { v: 0, .. })
+                    && else_.is_none()
+                    && crate::ast_dispatch::label_defs_of_stmt(then_).is_empty()
+                {
+                    *item = BlockItem::Stmt(Stmt::Block {
+                        b: Block {
+                            items: Vec::new(),
+                            span: span.clone(),
+                        },
+                        span: span.clone(),
+                    });
+                }
+                stored = None;
+            },
+            _ => stored = None,
+        }
+    }
+}
+
+fn sqrt_call_parts<'a>(e: &'a Expr, protected: &HashSet<String>) -> Option<(&'a Type, &'a Expr)> {
+    let Expr::Call {
+        callee, args, ty, ..
+    } = e
+    else {
+        return None;
+    };
+    let Expr::Ident { name, .. } = &**callee else {
+        return None;
+    };
+    if protected.contains(&name.name) {
+        return None;
+    }
+    let bare = name
+        .name
+        .strip_prefix("__builtin_")
+        .unwrap_or(name.name.as_str());
+    if crate::libm_builtins::classify(bare)?.base != "sqrt"
+        || args.len() != 1
+        || args[0].ty() != *ty
+        || !is_float_ty(ty)
+    {
+        return None;
+    }
+    Some((ty, &args[0]))
+}
+
+fn sqrt_lvalue_key(e: &Expr, stable_names: &HashSet<String>) -> Option<String> {
+    if crate::ast::type_has_volatile(&e.ty()) {
+        return None;
+    }
+    match e {
+        Expr::Ident { name, .. } if stable_names.contains(&name.name) => {
+            Some(format!("v:{}", name.name))
+        },
+        Expr::Index { arr, idx, .. } => {
+            let Expr::Ident { name, .. } = &**arr else {
+                return None;
+            };
+            if !stable_names.contains(&name.name) || !can_drop(idx) {
+                return None;
+            }
+            Some(format!("v:{}[{}]", name.name, crate::const_eval::eval(idx).ok()?))
+        },
+        _ => None,
+    }
+}
+
+fn fold_sqrt_value_expr(
+    e: &mut Expr,
+    locals: &HashMap<String, LogExpLocal>,
+    stable_names: &HashSet<String>,
+    stored: Option<&(String, Expr)>,
+    protected: &HashSet<String>,
+) {
+    if let Some((key, value)) = stored {
+        if sqrt_lvalue_key(e, stable_names).as_ref() == Some(key) && e.ty() == value.ty() {
+            *e = value.clone();
+            return;
+        }
+    }
+    match e {
+        Expr::Binop { op, l, r, ty, span } => {
+            fold_sqrt_value_expr(l, locals, stable_names, stored, protected);
+            fold_sqrt_value_expr(r, locals, stable_names, stored, protected);
+            let mut used = HashSet::new();
+            let (Some(left), Some(right)) = (
+                resolve_log_exp_value(l, locals, &mut used, 0),
+                resolve_log_exp_value(r, locals, &mut used, 0),
+            ) else {
+                return;
+            };
+            if !used
+                .iter()
+                .all(|name| stable_names.contains(name) || locals.contains_key(name))
+            {
+                return;
+            }
+            if let Some(rep) = sqrt_zero_cmp(*op, &left, &right, ty, span, protected) {
+                *e = rep;
+            } else if let Some(rep) = self_cmp(*op, &left, &right, ty, span, true) {
+                *e = rep;
+            }
+        },
+        Expr::Unary {
+            op, e: inner, span, ..
+        } => {
+            fold_sqrt_value_expr(inner, locals, stable_names, stored, protected);
+            if *op == UnOp::Not {
+                if let Expr::Int { v, .. } = inner.as_ref() {
+                    let v = i128::from(*v == 0);
+                    *e = Expr::Int {
+                        v,
+                        span: span.clone(),
+                        ty: Type::Int,
+                    };
+                }
+            }
+        },
+        Expr::Cast { e: inner, .. }
+        | Expr::Deref { e: inner, .. }
+        | Expr::Member { expr: inner, .. } => {
+            fold_sqrt_value_expr(inner, locals, stable_names, stored, protected)
+        },
+        Expr::Index { arr, idx, .. } => {
+            fold_sqrt_value_expr(arr, locals, stable_names, stored, protected);
+            fold_sqrt_value_expr(idx, locals, stable_names, stored, protected);
+        },
+        Expr::Comma { l, r, .. } => {
+            fold_sqrt_value_expr(l, locals, stable_names, stored, protected);
+            fold_sqrt_value_expr(r, locals, stable_names, stored, protected);
+        },
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            fold_sqrt_value_expr(cond, locals, stable_names, stored, protected);
+            fold_sqrt_value_expr(then_, locals, stable_names, stored, protected);
+            fold_sqrt_value_expr(else_, locals, stable_names, stored, protected);
+        },
+        _ => {},
+    }
+}
+
+fn float_zero(e: &Expr) -> bool {
+    match e {
+        Expr::Int { v: 0, .. } | Expr::Char { v: 0, .. } => true,
+        Expr::Float { c, .. } => c.is_zero(),
+        _ => false,
+    }
+}
+
+fn sqrt_zero_cmp(
+    op: BinOp,
+    l: &Expr,
+    r: &Expr,
+    ty: &Type,
+    span: &crate::diagnostics::Span,
+    protected: &HashSet<String>,
+) -> Option<Expr> {
+    let (call, zero, call_on_left) = if sqrt_call_parts(l, protected).is_some() {
+        (l, r, true)
+    } else if sqrt_call_parts(r, protected).is_some() {
+        (r, l, false)
+    } else {
+        return None;
+    };
+    if !float_zero(zero) || !can_drop(call) || !can_drop(zero) {
+        return None;
+    }
+    let (_, arg) = sqrt_call_parts(call, protected)?;
+    let constant = |v| Expr::Int {
+        v,
+        span: span.clone(),
+        ty: ty.clone(),
+    };
+    let arg_cmp = |op| Expr::Binop {
+        op,
+        l: Box::new(arg.clone()),
+        r: Box::new(zero.clone()),
+        span: span.clone(),
+        ty: ty.clone(),
+    };
+    let rep = match (op, call_on_left) {
+        (BinOp::Lt, true) | (BinOp::Gt, false) => constant(0),
+        (BinOp::Ge, true) | (BinOp::Le, false) => constant(1),
+        (BinOp::Le, true) | (BinOp::Ge, false) | (BinOp::EqEq, _) => arg_cmp(BinOp::EqEq),
+        (BinOp::Ne, _) => arg_cmp(BinOp::Ne),
+        (BinOp::Gt, true) | (BinOp::Lt, false) => arg_cmp(BinOp::Gt),
+        _ => return None,
+    };
+    Some(rep)
 }
 
 struct LogExpLocal {
