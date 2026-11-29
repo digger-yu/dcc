@@ -8644,6 +8644,27 @@ fn mem_fresh_allocation_disjoint(old_key: &str, new_key: &str, ctx: &FwdCtx) -> 
         && ctx.fresh_pointers.contains(new_pointer)
 }
 
+fn mem_automatic_param_disjoint(a: &str, b: &str, ctx: &FwdCtx) -> bool {
+    let (direct_key, indirect_key) =
+        if mem_direct_key_root(a).is_some() && mem_indirect_key_root(b).is_some() {
+            (a, b)
+        } else if mem_direct_key_root(b).is_some() && mem_indirect_key_root(a).is_some() {
+            (b, a)
+        } else {
+            return false;
+        };
+    let (Some(local), Some(param)) =
+        (mem_direct_key_root(direct_key), mem_indirect_key_root(indirect_key))
+    else {
+        return false;
+    };
+    // 入参指针不可能指向本次调用才创建的自动对象；形参变量本身被改写或取址时不推断。
+    ctx.automatic_names.contains(local)
+        && !ctx.asm_mentioned.contains(local)
+        && ctx.param_names.contains(param)
+        && ctx.stable.contains(param)
+}
+
 fn mem_keep_on_store(
     old_key: &str,
     old_val: &MemVal,
@@ -8654,6 +8675,7 @@ fn mem_keep_on_store(
     if mem_direct_roots_disjoint(old_key, new_key, ctx)
         || mem_keys_disjoint(old_key, new_key)
         || mem_strict_alias_disjoint(old_key, new_key, ctx)
+        || mem_automatic_param_disjoint(old_key, new_key, ctx)
         || mem_fresh_allocation_disjoint(old_key, new_key, ctx)
     {
         return true;
@@ -23486,6 +23508,24 @@ mod tests {
         ];
         for src in cases {
             assert_memory_forward_condition(&src, None);
+        }
+    }
+
+    #[test]
+    fn memory_forwarding_separates_locals_from_unchanged_params() {
+        assert_memory_forward_condition(
+            "extern void g(int *); void link_error(void); void foo(int *a) { int b; b = 1; g(&b); b = 2; *a = 1; if (b != 2) link_error(); }",
+            Some(false),
+        );
+
+        let cases = [
+            "extern void g(int *); void link_error(void); void foo(int *a) { int b; b = 1; g(&b); b = 2; a = &b; *a = 1; if (b != 2) link_error(); }",
+            "extern void g(int *); void link_error(void); void foo(int *a) { static int b; b = 1; g(&b); b = 2; *a = 1; if (b != 2) link_error(); }",
+            "extern void g(int *); void link_error(void); void foo(int *a) { int b; b = 1; g(&b); b = 2; int *q = a; *q = 1; if (b != 2) link_error(); }",
+            "extern void escape(int **); void link_error(void); void foo(int *a) { int b; escape(&a); b = 2; *a = 1; if (b != 2) link_error(); }",
+        ];
+        for src in cases {
+            assert_memory_forward_condition(src, None);
         }
     }
 
