@@ -1569,6 +1569,27 @@ pub fn preprocess(
     } else {
         pp.define_builtin("__UINT_LEAST64_MAX__", "18446744073709551615ULL");
     }
+    // fast 系列类型宏 (GCC 兼容): x86_64 LP64 上 int_fast16/32/64 = long int,
+    // x86-32 ILP32 上 int_fast16/32 = int、int_fast64 = long long。
+    // 缺少这组 __INT_FAST*_TYPE__ 会让 gcc.dg/format/format.h 这类直接用
+    // 预定义宏构造 stdint typedef 的用例整片编译失败。
+    pp.define_builtin("__INT_FAST8_TYPE__", "signed char");
+    pp.define_builtin("__UINT_FAST8_TYPE__", "unsigned char");
+    if is_lp64 {
+        pp.define_builtin("__INT_FAST16_TYPE__", "long int");
+        pp.define_builtin("__INT_FAST32_TYPE__", "long int");
+        pp.define_builtin("__INT_FAST64_TYPE__", "long int");
+        pp.define_builtin("__UINT_FAST16_TYPE__", "long unsigned int");
+        pp.define_builtin("__UINT_FAST32_TYPE__", "long unsigned int");
+        pp.define_builtin("__UINT_FAST64_TYPE__", "long unsigned int");
+    } else {
+        pp.define_builtin("__INT_FAST16_TYPE__", "int");
+        pp.define_builtin("__INT_FAST32_TYPE__", "int");
+        pp.define_builtin("__INT_FAST64_TYPE__", "long long int");
+        pp.define_builtin("__UINT_FAST16_TYPE__", "unsigned int");
+        pp.define_builtin("__UINT_FAST32_TYPE__", "unsigned int");
+        pp.define_builtin("__UINT_FAST64_TYPE__", "long long unsigned int");
+    }
     // fast 系列: LP64 上 int_fast16/32/64 = long int; ILP32 上 = long long
     pp.define_builtin("__INT_FAST8_MAX__", "127");
     pp.define_builtin("__INT_FAST8_MIN__", "(-__INT_FAST8_MAX__ - 1)");
@@ -1577,8 +1598,9 @@ pub fn preprocess(
         pp.define_builtin("__INT_FAST32_MAX__", "9223372036854775807L");
         pp.define_builtin("__INT_FAST64_MAX__", "9223372036854775807L");
     } else {
-        pp.define_builtin("__INT_FAST16_MAX__", "9223372036854775807LL");
-        pp.define_builtin("__INT_FAST32_MAX__", "9223372036854775807LL");
+        // ILP32: fast16/fast32 是 int, fast64 才是 long long。
+        pp.define_builtin("__INT_FAST16_MAX__", "2147483647");
+        pp.define_builtin("__INT_FAST32_MAX__", "2147483647");
         pp.define_builtin("__INT_FAST64_MAX__", "9223372036854775807LL");
     }
     pp.define_builtin("__INT_FAST16_MIN__", "(-__INT_FAST16_MAX__ - 1)");
@@ -1590,8 +1612,8 @@ pub fn preprocess(
         pp.define_builtin("__UINT_FAST32_MAX__", "18446744073709551615UL");
         pp.define_builtin("__UINT_FAST64_MAX__", "18446744073709551615UL");
     } else {
-        pp.define_builtin("__UINT_FAST16_MAX__", "18446744073709551615ULL");
-        pp.define_builtin("__UINT_FAST32_MAX__", "18446744073709551615ULL");
+        pp.define_builtin("__UINT_FAST16_MAX__", "4294967295U");
+        pp.define_builtin("__UINT_FAST32_MAX__", "4294967295U");
         pp.define_builtin("__UINT_FAST64_MAX__", "18446744073709551615ULL");
     }
     // 原子内存序常量 (GCC __atomic 内置函数用)
