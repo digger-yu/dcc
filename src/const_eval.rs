@@ -1188,6 +1188,10 @@ fn eval_math_builtin(name: &str, args: &[Expr]) -> Result<Option<ConstValue>, Co
         "exp" if argc == 1 => Some(libm::exp(fa(0)?)),
         "exp2" if argc == 1 => Some(libm::exp2(fa(0)?)),
         "expm1" if argc == 1 => Some(libm::expm1(fa(0)?)),
+        // exp10/pow10: GNU aliases for 10^x.  GCC folds these at compile time;
+        // leaving them as calls would keep the CKSGN guards in
+        // torture/builtin-math-3.c from collapsing to constants.
+        "exp10" | "pow10" if argc == 1 => Some(libm::pow(10.0, fa(0)?)),
         "log" if argc == 1 => Some(libm::log(fa(0)?)),
         "log2" if argc == 1 => Some(libm::log2(fa(0)?)),
         "log10" if argc == 1 => Some(libm::log10(fa(0)?)),
