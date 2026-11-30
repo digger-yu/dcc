@@ -964,6 +964,9 @@ pub struct Parser<'a> {
     /// 🔴 `D867`：初值列里是否出现了柔性数组成员这一项（`d879_walk` 顺手标，
     /// 由 `d879_check_decl` 按对象存储期决定是否发 `U8`）。
     d867_fam: Option<Span>,
+    /// 真正以 `[]` 写下的柔性数组字段名。`[0]` 是 GNU 零长数组，gcc 允许在
+    /// 自动存储期初始化；只有 `[]` 那一族才触发 `-Wimplicit-int` 风格的 U8。
+    d867_true_fam_fields: HashSet<String>,
 
     // 与 `pending_close_brace` 同步的收尾表 (内层块先入先出, '}' 也按此顺序被
     // parse_cases 消费)。表项非空表示该块是某个 `if` 的 then 块且因 case 标签
@@ -1124,6 +1127,7 @@ impl<'a> Parser<'a> {
             d885_element_asked: Vec::new(),
             d879_asked: Vec::new(),
             d867_fam: None,
+            d867_true_fam_fields: HashSet::new(),
 
             duff_close_fixups: Vec::new(),
             hoisted_externs: Vec::new(),
@@ -12830,7 +12834,10 @@ impl<'a> Parser<'a> {
                     };
                     pos += 1;
                     if let Some(next) = next {
-                        if is_zero_sized_array(&next) {
+                        let fam_name = fields.get(pos - 1).map(|(n, _)| n.as_str());
+                        if is_zero_sized_array(&next)
+                            && fam_name.is_some_and(|n| self.d867_true_fam_fields.contains(n))
+                        {
                             self.d867_fam = Some(Self::d879_expr_span(v));
                         }
                         self.d879_check_value(&next, v);
@@ -12838,7 +12845,9 @@ impl<'a> Parser<'a> {
                 },
                 InitItem::Designated { designator, value } => {
                     if let Some(idx) = Self::d879_field_index(designator, fields) {
-                        if is_zero_sized_array(&fields[idx].1) {
+                        if is_zero_sized_array(&fields[idx].1)
+                            && self.d867_true_fam_fields.contains(&fields[idx].0)
+                        {
                             self.d867_fam = Some(Self::d879_first_token(designator));
                         }
                         pos = idx + 1;
@@ -17182,6 +17191,7 @@ impl<'a> Parser<'a> {
                 self.d767_check_align_reduce(d767_field_asked, &ty, &nm, &d755_sp);
                 if d693_flex {
                     d693_pending = Some(decl_sp);
+                    self.d867_true_fam_fields.insert(nm.clone());
                 }
                 if should_add {
                     fs.push(Field {
