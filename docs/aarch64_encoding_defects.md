@@ -55,13 +55,14 @@ G11 修复进展:
 等对应形态即命中, 产字节但语义可能错。
 
 为何未暴露: 无 runtime 执行验证; 输出被冻结基线
-`encode_freeze_is_byte_identical` (mini_asm.rs:1352, golden:
+`encode_freeze_is_byte_identical` (mini_asm.rs:1359, golden:
 `tests/fixtures/asm/mini_asm_encode_freeze.txt`) 按现状逐字节钉死,
 错误字节与正确字节同样稳定, 测试永远绿。
 
 处置: 本次不改编码。修法需对照 ARM 架构参考手册逐条重算基址, 并配合
 A.14 的 runtime objdump 复核; 改编码行为属有意变更, 需显式重新生成
-冻结基线并人工审阅 diff (mini_asm.rs:1365 `regenerate_encode_freeze`)。
+冻结基线并人工审阅 diff
+(`DCC_REGEN_MINI_ASM_FREEZE=1 cargo test --lib encode_freeze`)。
 
 ## A.13 patch_adr 越界退化已发生失效 (已修复于 G11)
 

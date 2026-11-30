@@ -1,5 +1,5 @@
 # mini_asm 编码行为冻结基线 (双向表改造的差分对照)
-# 重新生成: cargo test --lib encode_freeze -- --ignored
+# 重新生成: DCC_REGEN_MINI_ASM_FREEZE=1 cargo test --lib encode_freeze
 # DIGEST 行钉住「全部可编码输入 -> 字节」的完整行为; SAMPLE 行为等距抽样, 供人工定位。
 DIGEST aarch64 rows=148254 bytes=5147483 fnv1a64=c89eef41b2a64e29
 DIGEST riscv64 rows=93904 bytes=3373325 fnv1a64=4da15f81372ce5b2

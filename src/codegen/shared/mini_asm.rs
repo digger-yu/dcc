@@ -1132,7 +1132,7 @@ mod tests {
     // tests/fixtures/asm/mini_asm_encode_freeze.txt; 改造后逐字节比对,
     // 要求 diff = 0 (backend_refactor_plan.md 「行为 diff = 失败」)。
     //
-    // 重新生成: cargo test --lib encode_freeze -- --ignored
+    // 重新生成: DCC_REGEN_MINI_ASM_FREEZE=1 cargo test --lib encode_freeze
 
     /// 各 ISA 的候选助记符 (含已移除的静默 NOP 项, 以钉住它们确实不再产字节)。
     fn freeze_candidates(isa: &str) -> (&'static [&'static str], &'static [&'static str]) {
@@ -1317,7 +1317,7 @@ mod tests {
     fn freeze_report() -> String {
         let mut out = String::new();
         out.push_str("# mini_asm 编码行为冻结基线 (双向表改造的差分对照)\n");
-        out.push_str("# 重新生成: cargo test --lib encode_freeze -- --ignored\n");
+        out.push_str("# 重新生成: DCC_REGEN_MINI_ASM_FREEZE=1 cargo test --lib encode_freeze\n");
         out.push_str("# DIGEST 行钉住「全部可编码输入 -> 字节」的完整行为; SAMPLE 行为等距抽样, 供人工定位。\n");
         // 每个 ISA 只算一次: (标签, mini_asm 架构键, is_64bit)
         let sets = [
@@ -1351,24 +1351,26 @@ mod tests {
     }
 
     /// 钉住改造前后的编码行为完全一致 (行数 + 逐字节摘要)。
+    ///
+    /// 重新生成走同一个入口: `DCC_REGEN_MINI_ASM_FREEZE=1 cargo test --lib
+    /// encode_freeze` 就地重写基线 (随后必须人工审阅 diff)。不再单设一个
+    /// `#[ignore]` 维护测试 —— 被常态跳过的测试等于没人跑, 基线漂了也没人发现。
     #[test]
     fn encode_freeze_is_byte_identical() {
-        let golden = include_str!("../../../tests/fixtures/asm/mini_asm_encode_freeze.txt");
         let got = freeze_report();
+        if std::env::var_os("DCC_REGEN_MINI_ASM_FREEZE").is_some() {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/asm/mini_asm_encode_freeze.txt");
+            std::fs::write(&path, &got).unwrap();
+            eprintln!("已重写冻结基线 {}，请审阅 diff", path.display());
+            return;
+        }
+        let golden = include_str!("../../../tests/fixtures/asm/mini_asm_encode_freeze.txt");
         assert_eq!(
             got, golden,
-            "mini_asm 编码行为与冻结基线不一致; 若为有意变更, 跑 --ignored regen 并审阅 diff",
+            "mini_asm 编码行为与冻结基线不一致; 若为有意变更, 用 \
+             DCC_REGEN_MINI_ASM_FREEZE=1 重写基线并审阅 diff",
         );
-    }
-
-    /// 维护入口: 显式重新生成冻结基线。只有在**有意**改变编码行为时才运行,
-    /// 随后必须人工审阅 diff。
-    #[test]
-    #[ignore = "regenerates the golden freeze baseline; run deliberately"]
-    fn regenerate_encode_freeze() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/asm/mini_asm_encode_freeze.txt");
-        std::fs::write(path, freeze_report()).unwrap();
     }
 
     #[test]

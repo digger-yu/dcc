@@ -1,0 +1,25 @@
+# SSA 多出口循环形状表 (出口边读数 + 所有权计划的冻结基线)
+# 重新生成: DCC_REGEN_SSA_SHAPE_TABLE=1 cargo test --lib multi_exit_shape_table
+# 每行摘要把该形的全部读数 (块清单 + 出口边 + 所有权计划) 压成一枚 digest;
+# 失配时判据会打出该形全文供人工定位。
+DIGEST S1_plain_for lines=14 bytes=1616 fnv1a64=a0fa10e86c052daf
+DIGEST S2_continue_only lines=18 bytes=2119 fnv1a64=fafe2b4ec2a0f00f
+DIGEST S3_early_return lines=21 bytes=2353 fnv1a64=6cd436003d7f3333
+DIGEST S4_ret_and_break lines=27 bytes=3317 fnv1a64=79ea6eded7d70bd9
+DIGEST S5_break_only lines=21 bytes=2558 fnv1a64=78e1d087689a60c1
+DIGEST S6_side_stmt_break lines=21 bytes=2572 fnv1a64=77569ae005a0040f
+DIGEST S7_two_breaks_merge lines=27 bytes=3334 fnv1a64=be7eb7e01ab8234a
+DIGEST S8_do_while_rotated lines=20 bytes=2289 fnv1a64=014b45411a52771c
+DIGEST S9_infinite_loop_head_branch lines=27 bytes=2929 fnv1a64=5c7a7c833fe2387d
+DIGEST S10_ret_twopaths_same_block lines=27 bytes=3283 fnv1a64=edb2f14b815a7fc3
+DIGEST S11_ret_depends_on_loop_var lines=21 bytes=2823 fnv1a64=77a657880c5d309f
+DIGEST S12_nested_inner_early_return lines=33 bytes=4133 fnv1a64=410b400bdfeeb071
+DIGEST S13_break_then_outer_code lines=25 bytes=2940 fnv1a64=85e0109a33dde1bd
+DIGEST S14_while_carried_header_inst lines=20 bytes=2453 fnv1a64=885e66ff869121f7
+DIGEST S15_pure_infinite_no_fallthrough lines=20 bytes=2075 fnv1a64=ab328679c60d3ca2
+DIGEST T1_multi_pred_ret_plus_merge lines=21 bytes=2541 fnv1a64=5dc8ef4e260e3cdd
+DIGEST T2_multi_pred_ret_only lines=20 bytes=2275 fnv1a64=9adcc94ab90633e8
+DIGEST T3_break_and_return_and_continue lines=30 bytes=3637 fnv1a64=e29d46e9a374280f
+DIGEST T4_nested_two_breaks lines=37 bytes=4831 fnv1a64=f38d6a1c11e465b4
+DIGEST T5_do_while_break_tail lines=20 bytes=2290 fnv1a64=85ca87c8773fcd84
+DIGEST T6_two_shared_exits lines=27 bytes=3565 fnv1a64=0de044515fdee21a

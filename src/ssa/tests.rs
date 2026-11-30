@@ -1066,18 +1066,16 @@ fn owner_of_edge(owners: &[(String, String, LoopExitOwner)], target: &str) -> Lo
     panic!("出口边里没有 {target}");
 }
 
-/// **取证窗口**（`#[ignore]`，不进任何判据）：把多出口循环各形状的**真实 CFG** 打出来。
-///
-/// 运行：`cargo test --lib --release -- --ignored --nocapture multi_exit_shape_probe`
+/// 多出口循环各形状的**真实 CFG** 读数（逐形一份全文）。
 ///
 /// 为什么需要它：`has_multi_exit_cycle` 挡的是「循环外后继 > 1」，而历史两次被 gcc 差分
-/// 证伪都源于**拿猜测的形状当边界**（三条改法、放松）。这张表逐条打印
+/// 证伪都源于**拿猜测的形状当边界**（三条改法、放松）。这张表逐条记下
 /// 每个出口边的客观读数（terminator / phi / 语句数 / 前驱集合 / 是否头块直出 / 是否
 /// latch 落出 / 桩块折叠后的目标），出口所有权模型的每一层放行都必须对着它说话。
-#[test]
-#[ignore]
-fn multi_exit_shape_probe() {
-    let shapes: &[(&str, &str)] = &[
+///
+/// 这里只出读数；判据在 [`multi_exit_shape_table_matches_frozen_baseline`]。
+fn multi_exit_shape_reports() -> Vec<(&'static str, String)> {
+    let shapes: &'static [(&'static str, &'static str)] = &[
         (
             "S1_plain_for",
             "long a(long n){long acc=0;for(long i=0;i<n;i++)acc+=i*3;return acc+n;}\n",
@@ -1164,18 +1162,95 @@ fn multi_exit_shape_probe() {
             "int a(int n){int s=0;for(int i=0;i<n;i++){if(i==1){s=9;return s;}if(i==3)return 4;s+=i;}return s;}\n",
         ),
     ];
+    let mut rows = Vec::new();
     for (tag, src) in shapes {
-        let Some(func) = try_build(src, "a") else {
-            println!("==== {tag}: BUILD-FAIL (函数根本没进 SSA) ====");
-            continue;
+        let text = match try_build(src, "a") {
+            None => "BUILD-FAIL (函数根本没进 SSA)".to_string(),
+            Some(func) => format!(
+                "blocked_before(unbounded outsides) = {} / blocked_after(plan inexpressible) = {}\n{}",
+                has_multi_exit_cycle_before_shape_gate(&func),
+                has_multi_exit_cycle(&func),
+                shape_probe_report(&func)
+            ),
         };
-        println!("\n==== SHAPE {tag} ====");
-        println!(
-            "blocked_before(unbounded outsides) = {} / blocked_after(plan inexpressible) = {}",
-            has_multi_exit_cycle_before_shape_gate(&func),
-            has_multi_exit_cycle(&func)
+        rows.push((*tag, text));
+    }
+    rows
+}
+
+/// 形状表的入库形态：每形一行摘要（行数 + 字节数 + 全文 fnv1a64）。
+///
+/// 摘要钉住该形的**全部**读数，但基线只有几十行，评审时能一眼看完；失配时由判据
+/// 把该形全文打出来定位。有意变更读数时重新生成基线：
+/// `DCC_REGEN_SSA_SHAPE_TABLE=1 cargo test --lib multi_exit_shape_table`。
+fn multi_exit_shape_table() -> String {
+    let mut out = String::from(
+        "# SSA 多出口循环形状表 (出口边读数 + 所有权计划的冻结基线)\n\
+         # 重新生成: DCC_REGEN_SSA_SHAPE_TABLE=1 cargo test --lib multi_exit_shape_table\n\
+         # 每行摘要把该形的全部读数 (块清单 + 出口边 + 所有权计划) 压成一枚 digest;\n\
+         # 失配时判据会打出该形全文供人工定位。\n",
+    );
+    for (tag, text) in multi_exit_shape_reports() {
+        out.push_str(&format!(
+            "DIGEST {tag} lines={} bytes={} fnv1a64={:016x}\n",
+            text.lines().count(),
+            text.len(),
+            fnv1a64(&text)
+        ));
+    }
+    out
+}
+
+/// FNV-1a 64bit: 与 `codegen::shared::mini_asm` 的冻结基线同一摘要, 无依赖。
+fn fnv1a64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
+/// 形状表与冻结基线逐形一致：**常态跑**，不是取证窗口。
+///
+/// 此前这张表是 `#[ignore]` 的打印器，等于没人跑；而它恰好是「出口所有权模型凭什么
+/// 放行」的唯一客观凭据。现在按形摘要入库，任何 CFG 形状或 owner 判定的漂移都会红，
+/// 红的时候把该形全文打出来，仍保留原来的取证能力。
+#[test]
+fn multi_exit_shape_table_matches_frozen_baseline() {
+    let golden: Vec<&str> = include_str!("../../tests/fixtures/ssa/multi_exit_shape_table.txt")
+        .lines()
+        .filter(|l| l.starts_with("DIGEST "))
+        .collect();
+    let got = multi_exit_shape_table();
+    let rows: Vec<&str> = got.lines().filter(|l| l.starts_with("DIGEST ")).collect();
+
+    if std::env::var_os("DCC_REGEN_SSA_SHAPE_TABLE").is_some() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/ssa/multi_exit_shape_table.txt");
+        std::fs::write(&path, &got).unwrap();
+        eprintln!("已重写形状表基线 {}，请审阅 diff", path.display());
+        return;
+    }
+
+    if rows != golden {
+        let reports: Vec<(&str, String)> = multi_exit_shape_reports();
+        eprintln!("### 形状表与冻结基线不一致：");
+        for (i, line) in rows.iter().enumerate() {
+            let same = golden.get(i).map(|g| g == line).unwrap_or(false);
+            if !same {
+                eprintln!("--- 第 {i} 形：期望 {:?}，实得 {line}", golden.get(i));
+                if let Some((tag, text)) = reports.get(i) {
+                    eprintln!("### {tag} 当前读数 ###\n{text}");
+                }
+            }
+        }
+        panic!(
+            "SSA 多出口形状表与冻结基线不一致（实得 {} 形 / 基线 {} 形）；\
+             若为有意变更, 用 DCC_REGEN_SSA_SHAPE_TABLE=1 重写基线并审阅 diff",
+            rows.len(),
+            golden.len()
         );
-        print!("{}", shape_probe_report(&func));
     }
 }
 
@@ -1226,7 +1301,7 @@ fn has_multi_exit_cycle_before_shape_gate(func: &Function) -> bool {
     false
 }
 
-/// [`multi_exit_shape_probe`] 的读数器：块清单 + 每个自然循环的出口边分类表。
+/// [`multi_exit_shape_reports`] 的读数器：块清单 + 每个自然循环的出口边分类表。
 fn shape_probe_report(func: &Function) -> String {
     let doms = compute_dominators(func);
     let mut out = String::new();
