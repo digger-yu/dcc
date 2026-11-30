@@ -475,9 +475,9 @@ impl Codegen {
         // force_mem 区起点 (sub 后 rsp) 必须对齐到 force_mem 参数的最大对齐值.
         // 否则 align=32 的 agg 会在 16 对齐的地址上错位.
         let frame_align = max_force_align.max(16); // 至少 16 (SysV ABI call 对齐)
-        // 当 frame_align > 16 (例如 vector_size(32) 的 32 字节对齐参数),
-        // 静态 sub frame_bytes 只能保证 rsp 16 对齐. 必须动态对齐 rsp 到
-        // frame_align, 否则 force_mem 槽位的 32 对齐保证被破坏.
+                                                   // 当 frame_align > 16 (例如 vector_size(32) 的 32 字节对齐参数),
+                                                   // 静态 sub frame_bytes 只能保证 rsp 16 对齐. 必须动态对齐 rsp 到
+                                                   // frame_align, 否则 force_mem 槽位的 32 对齐保证被破坏.
         let dynamic_align = frame_align > 16;
         // 对齐前的 rsp 必须有地方存, 而 `and rsp, mask` 把它算不回来: r10 是
         // caller-saved (被调方和实参暂存都可以踩), 所以它只能在这一格落栈, 不能跨 `call` 留在寄存器里。
@@ -856,7 +856,8 @@ impl Codegen {
                 // 下面那条整块 rep movsb 快路径也必须绕开: 它按**源**的对象表示搬运,
                 // 正是这一族要禁止的东西。
                 let cx_convert_slot: Option<i64> = match &effective_ty {
-                    Type::Complex(_) if Self::complex_src_needs_convert(&effective_ty, arg.ty()) =>
+                    Type::Complex(_)
+                        if Self::complex_src_needs_convert(&effective_ty, arg.ty()) =>
                     {
                         Some(self.materialize_value_slot(&effective_ty, arg))
                     },
@@ -877,10 +878,8 @@ impl Codegen {
                             .all(|(i, l)| matches!(l, ArgLoc::Stack(off) if *off == b + i * 8))
                     });
                 let copy_size = effective_ty.size();
-                if let (Some(base), true) = (
-                    copy_base,
-                    copy_size > 16 && cx_convert_slot.is_none(),
-                ) {
+                if let (Some(base), true) = (copy_base, copy_size > 16 && cx_convert_slot.is_none())
+                {
                     // 源地址 → rsi (与 gen_sret_return 同样的取址优先级).
                     let mut got_src = if let Expr::Ident { name, .. } = arg {
                         if self.is_global_not_local(&name.name) {
@@ -1150,8 +1149,7 @@ impl Codegen {
                             },
                         }
                     }
-                } else if Self::agg_retval_src_is_init_form(arg)
-                    || Self::is_int_complex_rvalue(arg)
+                } else if Self::agg_retval_src_is_init_form(arg) || Self::is_int_complex_rvalue(arg)
                 {
                     // 整数内型 `_Complex`（_Complex short/int/long）的 rvalue：
                     // 值物化在帧底复数带，`gen_expr` 交付的是**带地址**
@@ -1164,8 +1162,7 @@ impl Codegen {
                     self.gen_expr(arg, Self::EVAL_BASE);
                     self.mov(1, 0); // rcx = rax (复数带地址)
                     self.stage_agg_chunks_from_mem(arg_locs, &mut staged, &mut stage);
-                } else if Self::rvalue_is_buffer_addr(arg)
-                {
+                } else if Self::rvalue_is_buffer_addr(arg) {
                     // 内存交付的聚合源: gen_expr 后 rax 里是**缓冲地址** (复合字面量 /
                     // 返 memory 类的 `f()` / 缓冲区交付的 `va_arg` / 链式赋值与
                     // 语句表达式的目标地址), 必须按 8 字节块从 `[addr + chunk*8]`
@@ -1461,8 +1458,8 @@ impl Codegen {
                 // D336：实参是复数而形参是标量 ⇒ 先取**实部**（唯一出处
                 // `complex_to_scalar_take_real`），此后源类型就是那个内型；`bool`
                 // 形参由下面那条真值交付另行处理（它按两个分量判）。
-                let sc_arg_ty = self
-                    .complex_to_scalar_take_real(Self::EVAL_BASE, &arg.ty(), &effective_ty);
+                let sc_arg_ty =
+                    self.complex_to_scalar_take_real(Self::EVAL_BASE, &arg.ty(), &effective_ty);
                 if matches!(sc_arg_ty, Type::Float | Type::Double | Type::LongDouble)
                     && Self::is_integer_type(&effective_ty)
                 {

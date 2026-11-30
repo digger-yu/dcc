@@ -1091,4 +1091,3 @@ int main () { static int arr[kf (2)]; return 3; }
 EOF
 
 echo "generated $N cases into $OUT"
-

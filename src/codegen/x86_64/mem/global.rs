@@ -5,8 +5,8 @@
 use crate::ast::*;
 use crate::codegen::x86_64::{const_eval, Codegen, GlobalVar};
 
-use std::collections::HashMap;
 use crate::codegen::x86_64::SlotSec;
+use std::collections::HashMap;
 
 /// Evaluate an lvalue expression to (base_global_name, byte_offset).
 /// Handles Ident, Index (with constant indices), Member, and Deref chains.

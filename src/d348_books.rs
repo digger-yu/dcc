@@ -68,7 +68,9 @@ fn d348_residual_scope_is_pinned() {
     // The operator arm sits inside the . postfix branch (after the Dot / DotStar match).
     assert!(
         p.contains("Some(CppTok::Kw(CppKw::Operator, _))")
-            && p.contains("self.bump();\n                        let op = self.parse_operator_name()?;"),
+            && p.contains(
+                "self.bump();\n                        let op = self.parse_operator_name()?;"
+            ),
         "D348 residual: operator case lives inside the . / -> postfix branch"
     );
 }

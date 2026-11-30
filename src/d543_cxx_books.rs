@@ -7,15 +7,28 @@
 #[test]
 fn d543_cxx_one_seat_normalize_add_order() {
     let s = include_str!("cpp/sema.rs");
-    assert_eq!(s.matches("std::mem::swap(&mut lhs_id, &mut rhs_id);").count(), 1,
-               "D543(C++) 操作数换序座位不唯一");
-    assert_eq!(s.matches("std::mem::swap(&mut lhs_ty, &mut rhs_ty);").count(), 1,
-               "D543(C++) 类型换序座位不唯一");
-    assert_eq!(s.matches("if matches!(bin_op, BinaryOp::Add)").count(), 1,
-               "D543(C++) 只补 Add 一格");
+    assert_eq!(
+        s.matches("std::mem::swap(&mut lhs_id, &mut rhs_id);")
+            .count(),
+        1,
+        "D543(C++) 操作数换序座位不唯一"
+    );
+    assert_eq!(
+        s.matches("std::mem::swap(&mut lhs_ty, &mut rhs_ty);")
+            .count(),
+        1,
+        "D543(C++) 类型换序座位不唯一"
+    );
+    assert_eq!(
+        s.matches("if matches!(bin_op, BinaryOp::Add)").count(),
+        1,
+        "D543(C++) 只补 Add 一格"
+    );
     assert!(s.contains("D543（C++ 侧）[expr.add]/4.2"), "D543(C++) 判据注释在");
-    assert!(s.contains("[ptr.sub]/1: 两枚**对象指针**相减"),
-            "D543(C++) 不许摘掉 🟢 D478 的指针相减结果类型臂");
+    assert!(
+        s.contains("[ptr.sub]/1: 两枚**对象指针**相减"),
+        "D543(C++) 不许摘掉 🟢 D478 的指针相减结果类型臂"
+    );
     assert!(s.contains("fn is_int_like_ty("), "D543(C++) 复用既有整型判据");
 }
 

@@ -349,15 +349,21 @@ impl Codegen {
                 | Type::Func(_, _)
         );
         if src_is_value && Self::complex_src_needs_convert(ty, src_ty.clone()) {
-            let (Some(dst_c), Some(si)) = (match ty {
-                Type::Complex(ref c) | Type::Imaginary(ref c) => Some(c),
-                _ => None,
-            }, match src_ty {
-                Type::Complex(ref c) | Type::Imaginary(ref c) => Some(c.base.clone()),
-                _ => None,
-            }) else {
+            let (Some(dst_c), Some(si)) = (
+                match ty {
+                    Type::Complex(ref c) | Type::Imaginary(ref c) => Some(c),
+                    _ => None,
+                },
+                match src_ty {
+                    Type::Complex(ref c) | Type::Imaginary(ref c) => Some(c.base.clone()),
+                    _ => None,
+                },
+            ) else {
                 let slot = self.alloc_sret_slot(ty.size().max(16));
-                let cdst = AggDst::Local { off: slot, vla: None };
+                let cdst = AggDst::Local {
+                    off: slot,
+                    vla: None,
+                };
                 self.gen_aggregate_assign_to(&cdst, ty, e);
                 self.finish_complex_assign_value(&cdst, ty);
                 if dst != 0 {

@@ -31,9 +31,7 @@ impl Codegen {
         let mut out = Vec::with_capacity(sd.len());
         for chunk in sd.chunks(elem_size) {
             out.extend_from_slice(chunk);
-            for _ in chunk.len()..elem_size {
-                out.push(0);
-            }
+            out.resize(out.len() + elem_size - chunk.len(), 0);
         }
         out
     }
@@ -776,13 +774,9 @@ impl Codegen {
             } else {
                 self.tdata_section.len()
             } as u64;
-            if let Some(bytes) = self.ptr_decay_init(
-                &v.ty,
-                init,
-                Some((base, SlotSec::Data)),
-                sz,
-                rodata_slots,
-            ) {
+            if let Some(bytes) =
+                self.ptr_decay_init(&v.ty, init, Some((base, SlotSec::Data)), sz, rodata_slots)
+            {
                 return Some(bytes);
             }
         }
@@ -904,7 +898,7 @@ mod tests {
     use crate::cli::{Abi, Arch, Os, TargetTriple};
     use crate::codegen::x86_64::{SlotSec, TDATA_SEC_IDX};
     use crate::diagnostics::Severity;
-    use crate::parser::{ParseOptions, parse_with_opts};
+    use crate::parser::{parse_with_opts, ParseOptions};
     use crate::target::Target;
 
     fn x86() -> Codegen {
@@ -942,7 +936,10 @@ mod tests {
         let mut cg = x86();
         cg.relocatable = true;
         cg.tdata_section.resize(pad, 0);
-        let bytes = v.init.as_ref().and_then(|init| cg.d822_tdata_slot_bytes(&v.ty, init, sz));
+        let bytes = v
+            .init
+            .as_ref()
+            .and_then(|init| cg.d822_tdata_slot_bytes(&v.ty, init, sz));
         (cg, bytes)
     }
 
@@ -959,7 +956,9 @@ mod tests {
             cg.pending_data_rodata_rels
                 .iter()
                 .filter(|(_, _, sec)| *sec == SlotSec::Tdata)
-                .map(|(off, str_off, _)| (*off, crate::codegen::shared::elf::R_X86_64_64, *str_off as i64)),
+                .map(|(off, str_off, _)| {
+                    (*off, crate::codegen::shared::elf::R_X86_64_64, *str_off as i64)
+                }),
         );
         out.sort();
         out
@@ -975,8 +974,13 @@ mod tests {
             "字符串指针槽该登记一条 `.tdata` 里的条目"
         );
         assert!(
-            cg.pending_data64_rels.iter().all(|(_, _, s, _, _)| *s != SlotSec::Data)
-                && cg.pending_data_rodata_rels.iter().all(|(_, _, s)| *s != SlotSec::Data),
+            cg.pending_data64_rels
+                .iter()
+                .all(|(_, _, s, _, _)| *s != SlotSec::Data)
+                && cg
+                    .pending_data_rodata_rels
+                    .iter()
+                    .all(|(_, _, s)| *s != SlotSec::Data),
             "本站不许同时把条目记到 `.rela.data`（那是别人的节 —— 腿 L1 量过这一格）"
         );
         // 字符串本体进 `.rodata`（池），`.tdata` 里只留偏移这一枚 addend
@@ -1073,7 +1077,11 @@ mod tests {
         );
         let body = &src[src.find("fn d822_tdata_slot_bytes").unwrap()..];
         let body = &body[..body.find("\n    }\n}").unwrap_or(body.len())];
-        for fact in ["emit_string_ptr_slot", "gen_global_init_list", "eval_const_expr"] {
+        for fact in [
+            "emit_string_ptr_slot",
+            "gen_global_init_list",
+            "eval_const_expr",
+        ] {
             assert_eq!(body.matches(fact).count(), 1, "{fact}: 本站只叫一次");
         }
         assert_eq!(body.matches("SlotSec::Tdata").count(), 1, "落点只在这一格写死一次");
@@ -1084,28 +1092,48 @@ mod tests {
         );
         // `SlotSec` 的四臂各有归属：`.data` / `.tdata` / 独立节 / `.rodata`（最后一臂无构造者，⚪）
         let res = include_str!("resolve.rs");
-        for arm in ["SlotSec::Data =>", "SlotSec::Tdata =>", "SlotSec::Extra(", "SlotSec::Rodata =>"] {
+        for arm in [
+            "SlotSec::Data =>",
+            "SlotSec::Tdata =>",
+            "SlotSec::Extra(",
+            "SlotSec::Rodata =>",
+        ] {
             assert!(res.contains(arm), "resolve 缺 {arm} 那一臂");
         }
-        assert_eq!(res.matches("SlotSec::Tdata => tdata_relas.push(relocation),").count(), 2, "两座队列各有一条 .tdata 臂");
+        assert_eq!(
+            res.matches("SlotSec::Tdata => tdata_relas.push(relocation),")
+                .count(),
+            2,
+            "两座队列各有一条 .tdata 臂"
+        );
         assert!(res.contains("target_sec_index: crate::codegen::x86_64::TDATA_SEC_IDX"));
-        assert_eq!(TDATA_SEC_IDX, 5, "`.tdata` 在 relocatable 布局里是第 5 节（shared/elf.rs 的索引表）");
+        assert_eq!(
+            TDATA_SEC_IDX, 5,
+            "`.tdata` 在 relocatable 布局里是第 5 节（shared/elf.rs 的索引表）"
+        );
         assert!(
             !include_str!("../emit/expr/utils.rs").contains("usize::MAX"),
             "旧写法那枚 `Some(usize::MAX)` 魔数该换成 `SlotSec::Rodata`"
         );
         // ET_EXEC 的两座读者不许跟着改：relocatable 的 TLS 分支只叫本站这一座
         let cg = include_str!("../codegen.rs");
-        assert_eq!(cg.matches("Self::eval_global_init(self, v, sz, InitSlot::").count(), 2, "ET_EXEC 仍两处叫那座");
         assert_eq!(
-            cg.matches("Self::d822_tdata_slot_bytes(self, &v.ty, init, sz)").count(),
+            cg.matches("Self::eval_global_init(self, v, sz, InitSlot::")
+                .count(),
+            2,
+            "ET_EXEC 仍两处叫那座"
+        );
+        assert_eq!(
+            cg.matches("Self::d822_tdata_slot_bytes(self, &v.ty, init, sz)")
+                .count(),
             1,
             "relocatable 的 TLS 分支在文件作用域那一圈只一处"
         );
         // `D824` 之后这座的第二位读者在块作用域那一圈（`elf/static_locals.rs`），整座仍只一份
         let sl = include_str!("static_locals.rs");
         assert_eq!(
-            sl.matches(".and_then(|init| self.d822_tdata_slot_bytes(&info.ty, init, sz))").count(),
+            sl.matches(".and_then(|init| self.d822_tdata_slot_bytes(&info.ty, init, sz))")
+                .count(),
             1,
             "D824: 块作用域那一圈也只叫这一座，不许另写一份 `.tdata` 的字节编码"
         );

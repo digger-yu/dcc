@@ -447,6 +447,7 @@ mod tests {
             parallel_codegen: false,
             jobs: None,
             permissive: false,
+            gnu89_inline: false,
             raw_args: vec![],
             built_link: false,
             output_kind: crate::cli::LinkerOutputKind::Executable,

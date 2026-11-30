@@ -94,12 +94,10 @@ impl Codegen {
         // `gen_sizeof_runtime(_, 11)` **之后** (它把结果写在 r11)。
         self.mov(11, 7);
         self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::Cld)); // cld
-        // rep movsb 走类型化发射：`f3 a4` 才是正确编码。旧的裸字节 `f3 48 a4` 给
-        // 字符串指令多挂一枚 REX.W —— 字节粒度由 opcode A4 决定，REX.W 在此纯属
-        // 冗余位（objdump 打成 `rep rex.W movsb`），被 rex-hygiene 判据 A 点名。
-        self.emit_insn(&Insn::noarg(
-            crate::codegen::x86_64::opcode::NoArgOp::RepMovsb,
-        )); // rep movsb
+                                                                                    // rep movsb 走类型化发射：`f3 a4` 才是正确编码。旧的裸字节 `f3 48 a4` 给
+                                                                                    // 字符串指令多挂一枚 REX.W —— 字节粒度由 opcode A4 决定，REX.W 在此纯属
+                                                                                    // 冗余位（objdump 打成 `rep rex.W movsb`），被 rex-hygiene 判据 A 点名。
+        self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::RepMovsb)); // rep movsb
         self.emit_agg_assign_value(dst, 11, elem_ty, r);
     }
 
@@ -184,13 +182,7 @@ impl Codegen {
     /// 轴 6, 实测 rc=6)。尺寸 ∈{3,5,6,7} 且 RHS 是具名 lvalue 的那种赋值仍交数据:
     /// 那一形状的 `assign_needs_whole_copy` 本来就不成立 (拷贝只因存储宽度轴而发)。
     /// ≤8 时按 8 字节读回目标: 与修前标量臂按 8 字节**写**同一宽度, 不比修前更越界。
-    pub(crate) fn emit_agg_assign_value(
-        &mut self,
-        dst: u8,
-        addr_reg: u8,
-        ty: &Type,
-        rhs: &Expr,
-    ) {
+    pub(crate) fn emit_agg_assign_value(&mut self, dst: u8, addr_reg: u8, ty: &Type, rhs: &Expr) {
         if Self::assign_needs_whole_copy(ty, rhs) {
             if dst != addr_reg {
                 self.mov(dst, addr_reg);
@@ -488,9 +480,7 @@ impl Codegen {
             // 报告成寄存器交付会让消费端把 rax 当数据存槽 —— sqlite3 lemon
             // parser 的 `tok = (a.n==0 ? a : b);` 因此只写对 `Token.z`,
             // `Token.n` 留残值, CREATE TRIGGER 算出 7.9MB 的拷贝长度。
-            Expr::Cond { .. } => {
-                Self::cond_materializes_aggregate(&ty) || complex_by_addr
-            },
+            Expr::Cond { .. } => Self::cond_materializes_aggregate(&ty) || complex_by_addr,
             // 具名变量 / 成员 / 下标 / 解引用等 lvalue 形态由各自的源分支
             // (取地址后按块装载) 处理, 不走 rvalue 通道。
             _ => false,
@@ -935,8 +925,7 @@ impl Codegen {
                 // 的 `f = c[46] = h;` 若把数据当 rsi 会 rep movsb 到段错误)。
                 // `StmtExpr` 在聚合上恒交块值地址, 所以同一判据对它恒真。
                 Expr::Assign { .. } | Expr::StmtExpr { .. }
-                    if !matches!(dst_ty, Type::Vector(_, _))
-                        && Self::rvalue_is_buffer_addr(r) =>
+                    if !matches!(dst_ty, Type::Vector(_, _)) && Self::rvalue_is_buffer_addr(r) =>
                 {
                     self.gen_expr(r, Self::EVAL_BASE);
                     self.mov(6, 0); // rsi = rax (聚合源地址)
@@ -1055,9 +1044,7 @@ impl Codegen {
                                                     seg: None,
                                                 },
                                             ),
-                                            src: crate::codegen::x86_64::opcode::Operand::Reg(
-                                                0, w,
-                                            ),
+                                            src: crate::codegen::x86_64::opcode::Operand::Reg(0, w),
                                         },
                                         &[],
                                     ));
@@ -1874,9 +1861,6 @@ impl Codegen {
                     self.zero_mem(base, struct_size);
                 }
                 let mut field_idx = 0;
-                // 跟踪已清零的位域容器偏移, 避免重复清零
-                let mut zeroed_containers: std::collections::HashSet<usize> =
-                    std::collections::HashSet::new();
                 let mut init_idx = 0;
                 while init_idx < inits.len() {
                     let item = &inits[init_idx];
@@ -2028,67 +2012,19 @@ impl Codegen {
                     if let Some(bw) = bit_w {
                         // ── 位域字段初始化: 读-改-写 ──
                         // `Field::{offset, bit_offset}` 的语义（`BitFieldCursor` 唯一真源）是
-                        // 「首个位所在**字节** + 该字节内的位号」，不是「单元起点 + 单元内位号」。
-                        // 先折成绝对位，再按声明类型的自然容器求单元起点与单元内位号。
-                        let declared_unit_bytes0 = if sz <= 1 {
-                            1usize
-                        } else if sz <= 2 {
-                            2
-                        } else if sz <= 4 {
-                            4
-                        } else {
-                            8
-                        };
-                        // 大端 SSO 的位偏移已在布局阶段镜像，单元里靠后的字段可能落在
-                        // 低位；只看本字段会把 16 位单元缩成 1 字节。扫描同 offset 的
-                        // 全部位域，取 ceil(total_bits/8) 与 max_ty_size 的较大值，
-                        // 再对齐到 {1,2,4,8}，作为自然容器宽度的下界。
-                        let sso_min_container = {
-                            let mut max_ty_size = sz;
-                            let mut bits_end = bit_o + bw;
-                            for nf in fields.iter() {
-                                if nf.bit_width.is_some() && nf.offset == off {
-                                    let ts = nf.ty.size();
-                                    if ts > max_ty_size {
-                                        max_ty_size = ts;
-                                    }
-                                    let end = nf.bit_offset + nf.bit_width.unwrap();
-                                    if end > bits_end {
-                                        bits_end = end;
-                                    }
-                                }
-                            }
-                            let bytes_for_container = bits_end.div_ceil(8);
-                            let raw = (bytes_for_container as usize).max(max_ty_size);
-                            if raw <= 1 {
-                                1
-                            } else if raw <= 2 {
-                                2
-                            } else if raw <= 4 {
-                                4
-                            } else {
-                                8
-                            }
-                        };
-                        let unit_bytes0 = declared_unit_bytes0.max(sso_min_container);
-                        let abs_bit = (off as u64) * 8 + bit_o as u64;
-                        let unit_start =
-                            (abs_bit / (unit_bytes0 as u64 * 8)) * unit_bytes0 as u64;
-                        let unit_bit = (abs_bit - unit_start * 8) as u32;
-                        let need_bytes = ((unit_bit + bw) as usize).div_ceil(8);
-                        let container_size = if need_bytes <= unit_bytes0 {
-                            unit_bytes0
-                        } else {
-                            8
-                        };
-                        let store_off = base + unit_start as i64;
-                        let off = unit_start as usize;
-                        let bit_o = unit_bit;
-                        // 首次使用此容器时先清零整个容器 (确保非本字域的位 = 0)
-                        if zeroed_containers.insert(off) {
-                            self.mov_imm(0, 0); // rax = 0
-                            self.emit_store(0, store_off, container_size);
-                        }
+                        // 「首个位所在**字节** + 该字节内的位号」。容器就从该字节起，宽度取
+                        // 「覆盖到 bit_offset+bit_width 所需、且不小于声明类型、向上对齐到
+                        // 1/2/4/8」的字节数（与读路径 `bitfield_unit_size` 同一口径）。
+                        //
+                        // **不能**把绝对位按声明类型的对齐向下取整成单元起点：packed 位域的
+                        // 单元起点只是个字节，`pr57344-3.c` 的 `long long a:43; b:22;` 里 b
+                        // 落在字节 5 位 3，按 8 字节网格取整会退回字节 0，把 b 的第 22 位
+                        // （绝对位 64）挤出 64 位容器 —— 值 0x3F3A7 被截成 0x1FF3A7。
+                        // 整个结构在函数开头已 `zero_mem`，无需再逐容器清零（那会抹掉
+                        // 指定初始化器里先写入的相邻字段）。
+                        let need_bytes = (bit_o as usize + bw as usize).div_ceil(8);
+                        let container_size = need_bytes.max(sz).next_power_of_two().min(8);
+                        let store_off = base + off as i64;
                         // 三个重写槽走位域 RMW 带（每层 3 槽），不再写死 -40/-24/-32。
                         // 那三个格是帧头的 callee-saved 保存区（cs 槽 j @ -(16+8j)）：
                         // 以前 cs=4 恒存，本路径写进去等于毁掉被调者寄存器——只是
@@ -3352,7 +3288,13 @@ mod tests {
     /// `Type::Struct` 的第三参数是 align 而非 size, 故尺寸必须由字段推出 ——
     /// 本组单测钉的是 `size()` 的结论, 不能靠捏造 align 蒙混。
     fn agg_n(n: usize) -> Type {
-        Type::Struct(format!("S{n}").into(), Arc::new(vec![field("v", char_array(n), 0)]), 1, false, false)
+        Type::Struct(
+            format!("S{n}").into(),
+            Arc::new(vec![field("v", char_array(n), 0)]),
+            1,
+            false,
+            false,
+        )
     }
 
     fn char_array(n: usize) -> Type {
@@ -3443,7 +3385,8 @@ mod tests {
         );
 
         // 联合体 / 数组同样在宽度轴上。
-        let u3 = Type::Union("U3".into(), Arc::new(vec![field("v", char_array(3), 0)]), 1, false, false);
+        let u3 =
+            Type::Union("U3".into(), Arc::new(vec![field("v", char_array(3), 0)]), 1, false, false);
         assert!(Codegen::agg_store_is_whole_copy(&u3), "Union 尺寸 3 必须整体拷贝");
         assert!(
             Codegen::agg_store_is_whole_copy(&char_array(3)),

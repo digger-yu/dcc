@@ -878,7 +878,8 @@ fn tls_local_exec_matrix() {
     for r in 0..16u8 {
         let mut c = cg();
         c.relocatable = true;
-        c.globals_raw.insert("t".to_string(), tls_var(8, Type::Long));
+        c.globals_raw
+            .insert("t".to_string(), tls_var(8, Type::Long));
         c.emit_tls_addr(r, "t");
         let ls = lines_of(&c.code);
         assert!(ls.len() >= 2, "r{r}: 取址该是两笔，实际 {ls:?}（字节 {:?}）", c.code);
@@ -915,7 +916,8 @@ fn tls_local_exec_matrix() {
         for r in 0..16u8 {
             let mut c = cg();
             c.relocatable = true;
-            c.globals_raw.insert("t".to_string(), tls_var(sz, ty.clone()));
+            c.globals_raw
+                .insert("t".to_string(), tls_var(sz, ty.clone()));
             c.emit_tls_load(r, "t", sz, matches!(ty, Type::Char | Type::Short | Type::Int), 0);
             assert_eq!(c.code[0], 0x64, "sz={sz} r{r}: 直读没发 `%fs` 前缀");
             let line = &lines_of(&c.code)[0];
@@ -945,7 +947,8 @@ fn tls_local_exec_matrix() {
         for r in 0..16u8 {
             let mut c = cg();
             c.relocatable = true;
-            c.globals_raw.insert("t".to_string(), tls_var(sz, ty.clone()));
+            c.globals_raw
+                .insert("t".to_string(), tls_var(sz, ty.clone()));
             c.emit_tls_store(r, "t", sz, 16);
             assert_eq!(c.code[0], 0x64, "sz={sz} r{r}: 直写没发 `%fs` 前缀");
             let line = &lines_of(&c.code)[0];
@@ -966,7 +969,8 @@ fn tls_local_exec_matrix() {
     for (ss, is_store) in [(true, false), (true, true), (false, false), (false, true)] {
         let mut c = cg();
         c.relocatable = true;
-        c.globals_raw.insert("td".to_string(), tls_var(if ss { 4 } else { 8 }, Type::Double.clone()));
+        c.globals_raw
+            .insert("td".to_string(), tls_var(if ss { 4 } else { 8 }, Type::Double.clone()));
         c.emit_tls_simd_mov(is_store, ss, 3, "td", 0);
         assert_eq!(c.code[0], 0x64, "simd {ss}/{is_store}: 没发 `%fs` 前缀");
         assert_eq!(
@@ -977,10 +981,18 @@ fn tls_local_exec_matrix() {
         assert_eq!(c.pending_tls_rels[0].0, c.code.len() as u64 - 4);
         assert_eq!(c.pending_tls_rels[0].1, "td");
     }
-    for (op, ext) in [(0xD9u8, 0u8), (0xDD, 0), (0xDB, 5), (0xD9, 3), (0xDD, 3), (0xDB, 7)] {
+    for (op, ext) in [
+        (0xD9u8, 0u8),
+        (0xDD, 0),
+        (0xDB, 5),
+        (0xD9, 3),
+        (0xDD, 3),
+        (0xDB, 7),
+    ] {
         let mut c = cg();
         c.relocatable = true;
-        c.globals_raw.insert("tl".to_string(), tls_var(16, Type::LongDouble));
+        c.globals_raw
+            .insert("tl".to_string(), tls_var(16, Type::LongDouble));
         // 传进来的是 RIP 形那一格的 ModRM：/号一致，r/m 从 101 换成 100+SIB。
         let modrm_rip = 0x05 | ((ext & 7) << 3);
         c.emit_tls_x87(op, modrm_rip, "tl", 0);
@@ -998,7 +1010,8 @@ fn tls_local_exec_matrix() {
     // 非 relocatable（自联）那一侧**不许**走这三形：那是 `resolve()` 补模板偏移的另一本账。
     let mut c = cg();
     c.relocatable = false;
-    c.globals_raw.insert("t".to_string(), tls_var(8, Type::Long));
+    c.globals_raw
+        .insert("t".to_string(), tls_var(8, Type::Long));
     c.emit_global_addr(0, "t");
     assert_eq!(c.pending_tls_rels.len(), 0, "自联那一侧不该登记 local-exec 重定位");
     assert_eq!(c.pending_data_rels.len(), 1, "自联那一侧仍走 RIP 相对那一本账");

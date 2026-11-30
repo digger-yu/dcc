@@ -171,6 +171,9 @@ pub struct Config {
     pub parallel_codegen: bool, // -O2+ 默认多线程并行 emit（DCC_NO_PARALLEL=1 关闭）
     pub jobs: Option<usize>,    // -j<N>: 多文件并行编译线程数 (None=auto)
     pub permissive: bool,       // -fpermissive：未知 typedef 降级为 int
+    /// `-fgnu89-inline`：`inline`/`extern inline` 按 GNU89 语义（非 static 的 inline
+    /// 定义不产生外部定义，因此后面再写一枚普通定义不算 redefinition）。
+    pub gnu89_inline: bool,
     pub cxx_native_mode: crate::cpp::feature_matrix::CxxNativeMode,
     pub raw_args: Vec<String>, // 原始参数（sanitizer/LTO 探测）
 
@@ -427,7 +430,9 @@ impl StdMode {
     pub fn ret_qual_fold(self) -> RetQualFold {
         match self {
             StdMode::C23 | StdMode::Gnu23 => RetQualFold::Fold,
-            StdMode::C11 | StdMode::Gnu11 | StdMode::C17 | StdMode::Gnu17 => RetQualFold::KeepAtomic,
+            StdMode::C11 | StdMode::Gnu11 | StdMode::C17 | StdMode::Gnu17 => {
+                RetQualFold::KeepAtomic
+            },
             StdMode::C89 | StdMode::Gnu89 | StdMode::C99 | StdMode::Gnu99 => RetQualFold::Keep,
             _ => RetQualFold::Fold,
         }
@@ -1548,6 +1553,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut link_static = false;
     let mut static_libstdcxx = false;
     let mut permissive = false;
+    let mut gnu89_inline = false;
     let mut cxx_native_mode = crate::cpp::feature_matrix::CxxNativeMode::default();
     let mut include_paths: Vec<PathBuf> = vec![];
     let mut system_paths: Vec<PathBuf> = vec![];
@@ -2614,6 +2620,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             "-std=gnu++23" | "-std=gnu++2b" => std = StdMode::GnuCpp23,
             "-ffreestanding" => freestanding = true,
             "-fpermissive" => permissive = true,
+            "-fgnu89-inline" => gnu89_inline = true,
             "--cxx-native" => {
                 i += 1;
                 let value = args
@@ -3627,6 +3634,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             parallel_codegen,
             jobs,
             permissive,
+            gnu89_inline,
             cxx_native_mode,
             raw_args: args.to_vec(),
             built_link,
@@ -3773,6 +3781,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             parallel_codegen,
             jobs,
             permissive,
+            gnu89_inline,
             cxx_native_mode,
             raw_args: args.to_vec(),
             built_link: false,
@@ -4079,10 +4088,7 @@ mod tests {
             cfg.defines,
             vec![
                 ("VALUE".to_string(), Some("7".to_string())),
-                (
-                    "OLD".to_string(),
-                    Some(crate::preproc::DCC_UNDEF_SENTINEL.to_string())
-                ),
+                ("OLD".to_string(), Some(crate::preproc::DCC_UNDEF_SENTINEL.to_string())),
             ]
         );
     }

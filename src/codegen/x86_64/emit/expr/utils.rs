@@ -10,6 +10,7 @@ use crate::codegen::x86_64::asm::*;
 use crate::codegen::x86_64::emit::gas::{gp as gas_gp, REG32 as GAS_REG32, REG64 as GAS_REG64};
 use crate::codegen::x86_64::insn::Insn;
 use crate::codegen::x86_64::Codegen;
+use crate::codegen::x86_64::SlotSec;
 use crate::codegen::x86_64::*;
 use crate::const_eval::{self, ConstValue};
 use crate::debug::*;
@@ -19,7 +20,6 @@ use crate::semantics::{self, *};
 use crate::target::Target;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use crate::codegen::x86_64::SlotSec;
 
 /// 标量写时目标地址的持有方式。
 ///
@@ -1786,8 +1786,7 @@ impl Codegen {
                             }
                             return vec![0u8; sz];
                         }
-                    } else if let Some((anon_name, vaddr)) =
-                        self.materialize_compound_literal(lit)
+                    } else if let Some((anon_name, vaddr)) = self.materialize_compound_literal(lit)
                     {
                         let lit_ty = lit.ty();
                         self.globals_raw.insert(
@@ -1813,8 +1812,7 @@ impl Codegen {
         if let Expr::AddrOf { e: inner, .. } = e {
             if self.relocatable {
                 // ET_REL: 物化到可写节, 登记 LOCAL 符号, 返回占位+重定位
-                if let Some((anon_name, data_off)) = self.materialize_compound_literal_rel(inner)
-                {
+                if let Some((anon_name, data_off)) = self.materialize_compound_literal_rel(inner) {
                     let sz = width.max(8);
                     let off = rel.map(|(o, _)| o).unwrap_or(0);
                     let sec = rel.map(|(_, s)| s).unwrap_or(SlotSec::Data);
@@ -2423,10 +2421,7 @@ impl Codegen {
             _ => None,
         }
     }
-    pub(crate) fn materialize_compound_literal(
-        &mut self,
-        e: &Expr,
-    ) -> Option<(String, u64)> {
+    pub(crate) fn materialize_compound_literal(&mut self, e: &Expr) -> Option<(String, u64)> {
         let (ty, inits) = match e {
             Expr::CompoundLit { ty, inits, .. } => (ty.clone(), inits.clone()),
             Expr::InitList { inits, ty, .. } => (ty.clone(), inits.clone()),

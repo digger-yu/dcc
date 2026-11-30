@@ -110,21 +110,35 @@ extract_dg_options() {
     local src="$1"
     local raw_opts=""
     local dg_opts
-    dg_opts=$(grep -oP '\{ dg-options "\K[^"]+' "$src" 2>/dev/null | head -1)
+    # 同一文件可能写多条 `dg-options` / `dg-additional-options`（gcc 是全部生效的），
+    # 只取 `head -1` 会丢掉 `-std=gnu89` 之类，故整串收下。
+    dg_opts=$(grep -oP '\{ dg-options "\K[^"]+' "$src" 2>/dev/null | tr '\n' ' ')
     if [[ -n "$dg_opts" ]]; then
         raw_opts="$dg_opts"
     fi
     local add_opts
-    add_opts=$(grep -oP '\{ dg-additional-options "\K[^"]+' "$src" 2>/dev/null | head -1)
+    add_opts=$(grep -oP '\{ dg-additional-options "\K[^"]+' "$src" 2>/dev/null | tr '\n' ' ')
     if [[ -n "$add_opts" ]]; then
         raw_opts="$raw_opts $add_opts"
     fi
-    # 只保留 dcc 支持的选项: -finstrument-functions, -fno-instrument-functions, -std=gnu89
+    # 只保留 dcc 支持的选项: -finstrument-functions, -fno-instrument-functions,
+    # -std=gnu89, -fpermissive
+    #
+    # `-fpermissive` 必须透传：GCC testsuite 会把 dg-options/dg-additional-options
+    # 原样交给编译器，而 gcc.c-torture 里有一批老式 K&R 代码显式写了
+    # `{ dg-additional-options "-fpermissive" }` 来让 gcc 把 implicit-int /
+    # implicit-function-declaration 降回 warning（gcc 14+ 默认 error）。
+    # 这里丢掉它就会把这些用例误判成编译失败。
     local filtered=""
     local opt
     for opt in $raw_opts; do
         case "$opt" in
-            -finstrument-functions|-fno-instrument-functions|-std=gnu89)
+            -finstrument-functions|-fno-instrument-functions|-fgnu89-inline|-fpermissive)
+                filtered="$filtered $opt"
+                ;;
+            # 语言档位（`-std=gnu23` 的 `enum e : bool`、`-std=gnu89` 的 K&R 等）与
+            # `-Wno-*` 都原样透传：gcc testsuite 本来就是这么交给编译器的。
+            -std=*|-Wno-*)
                 filtered="$filtered $opt"
                 ;;
         esac

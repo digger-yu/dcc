@@ -196,7 +196,7 @@ pub(crate) fn elf_flags(_target: &Target) -> u32 {
 }
 
 /// 覆写 ET_REL 头的 e_flags (只动 ARM 自己的产物路径, 理由同 riscv 侧)。
-pub(crate) fn patch_elf_flags(out: &mut Vec<u8>, flags: u32) {
+pub(crate) fn patch_elf_flags(out: &mut [u8], flags: u32) {
     if out.len() < ELF32_E_FLAGS_OFF + 4 {
         return;
     }

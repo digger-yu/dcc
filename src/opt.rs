@@ -2780,9 +2780,8 @@ pub fn drop_unused_cxx_vague_defs(module: &mut Module) {
     // 于是留在重定位表里，链接期成为 undefined —— 宿主用 -O2 把这些助手内联
     // 掉了才看不到。删掉不可达的定义既不改语义（内部链接无外部引用），
     // 也与 GCC 的「未使用 inline 不发副本」一致。
-    let is_candidate = |f: &FuncDecl| {
-        f.body.is_some() && (f.is_weak || f.is_static) && !f.is_inline
-    };
+    let is_candidate =
+        |f: &FuncDecl| f.body.is_some() && (f.is_weak || f.is_static) && !f.is_inline;
     // 名字 => decl 下标 (只收候选)。`candidate_index` 供「按名字问是否存在」;
     // 可达性必须用 `candidate_all`: dcc 的 native 侧「同一链接名只发一条」是
     // **输出**口径, AST 里仍可能留有多条同名 FuncDecl (懒重放的已知缺陷,
@@ -2805,7 +2804,10 @@ pub fn drop_unused_cxx_vague_defs(module: &mut Module) {
     for (i, d) in prog.decls.iter().enumerate() {
         if let Decl::Func(f) = d {
             if is_candidate(f) {
-                candidate_all.entry(f.name.name.clone()).or_default().push(i);
+                candidate_all
+                    .entry(f.name.name.clone())
+                    .or_default()
+                    .push(i);
             }
         }
     }
@@ -2856,7 +2858,9 @@ pub fn drop_unused_cxx_vague_defs(module: &mut Module) {
                     }
                 }
             },
-            Decl::GlobalAsm { outputs, inputs, .. } => {
+            Decl::GlobalAsm {
+                outputs, inputs, ..
+            } => {
                 for e in outputs.iter().chain(inputs.iter()) {
                     add_expr_refs(e, &mut roots);
                 }
@@ -2872,7 +2876,12 @@ pub fn drop_unused_cxx_vague_defs(module: &mut Module) {
     // 分组键 = 变体标记之前 + 之后（= 类名 + 形参签名），只有**该签名**的某一个
     // 变体出现在根集合里时，才保留它的兄弟变体。
     let variant_key = |name: &str| -> Option<String> {
-        for tok in ["_ctor_complete", "_ctor_base", "_dtor_complete", "_dtor_base"] {
+        for tok in [
+            "_ctor_complete",
+            "_ctor_base",
+            "_dtor_complete",
+            "_dtor_base",
+        ] {
             if let Some(pos) = name.rfind(tok) {
                 return Some(format!("{}{}", &name[..pos], &name[pos + tok.len()..]));
             }

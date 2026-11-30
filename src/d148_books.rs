@@ -97,7 +97,9 @@ fn d148_green_delivery_arms_are_untouched() {
         "member/index lvalue sources must keep taking their real address"
     );
     assert!(
-        code.contains("Self::agg_store_is_whole_copy(ty)\n            || Self::value_is_whole_copy(ty)"),
+        code.contains(
+            "Self::agg_store_is_whole_copy(ty)\n            || Self::value_is_whole_copy(ty)"
+        ),
         "D136's three axes remain the only whole-copy dispatch"
     );
 }

@@ -506,7 +506,9 @@ fn expand_expr(e: &mut CppExpr, ctx: &mut PackCtx) -> Result<(), String> {
     // 这里才按包长把每一枚实参摊成具体值。摊不开时原样留着, 不硬报错 ——
     // 本模块只处理「能确定长度」的包展开, 别的形状仍由各自下游判据负责。
     match e {
-        CppExpr::TplStaticAccess { args: targs, tail, .. } => {
+        CppExpr::TplStaticAccess {
+            args: targs, tail, ..
+        } => {
             expand_tpl_args(targs, ctx);
             for seg in tail.iter_mut() {
                 expand_tpl_args(&mut seg.args, ctx);
@@ -527,7 +529,10 @@ fn expand_expr(e: &mut CppExpr, ctx: &mut PackCtx) -> Result<(), String> {
 /// (`sum<N1toN...>` + `N1toN = {2, 3}` -> `sum<2, 3>`)。只改实参表这一处结构,
 /// 不碰表达式的其余部分; 包长求不出时保留原形态, 由下游按既有口径处理。
 fn expand_tpl_args(targs: &mut Vec<MangleType>, ctx: &PackCtx) {
-    if !targs.iter().any(|a| matches!(a, MangleType::VariadicPack(_))) {
+    if !targs
+        .iter()
+        .any(|a| matches!(a, MangleType::VariadicPack(_)))
+    {
         return;
     }
     let old = std::mem::take(targs);

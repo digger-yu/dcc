@@ -163,8 +163,9 @@ fn decl_local(ty: MangleType, name: &str) -> CppStmt {
         init: None,
         is_volatile: false,
         is_const: false,
-    
-        qual_path: None,}
+
+        qual_path: None,
+    }
 }
 fn member_var(ty: MangleType, name: &str) -> CppDecl {
     CppDecl::MemberVar {

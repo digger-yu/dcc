@@ -1299,12 +1299,12 @@ impl Codegen {
                         self.gen_expr_decay(r, dst); // 数组衰减: int *p = arr
                                                      // Implicit float→int conversion when RHS is
                                                      // float but LHS is integer (e.g. `a = 0.0;`).
-                        // D336: 复数右值交进标量左值 = 取**实部**，唯一出处
-                        // `complex_to_scalar_take_real`；此后下面每一条臂看到的源类型
-                        // 就是那个内型。站上之前这四条臂没有一条认得复数（既不是
-                        // 「浮点」也不是「整数」），于是 `g = vc;` 直接把复数物化序列
-                        // **最后**一条指令留在 xmm0 上的虚部存进目标（实测 2.5，gcc 给
-                        // 实部 3.7），整数目标存的则是配对地址。
+                                                     // D336: 复数右值交进标量左值 = 取**实部**，唯一出处
+                                                     // `complex_to_scalar_take_real`；此后下面每一条臂看到的源类型
+                                                     // 就是那个内型。站上之前这四条臂没有一条认得复数（既不是
+                                                     // 「浮点」也不是「整数」），于是 `g = vc;` 直接把复数物化序列
+                                                     // **最后**一条指令留在 xmm0 上的虚部存进目标（实测 2.5，gcc 给
+                                                     // 实部 3.7），整数目标存的则是配对地址。
                         let r_ty = self.complex_to_scalar_take_real(dst, &r.ty(), l_ty);
                         // D336 修正：**全局**浮点对象的换轨只许 `emit_global_float_store`
                         // 做（它内部就调 `emit_operand_to_st0`）。下面两处换轨若也做，
@@ -1816,11 +1816,9 @@ impl Codegen {
                         //    那种 rvalue 的 rax 是**数据**, 当地址解引用即段错误。
                         self.gen_agg_src_addr(r, 6); // rsi = 源地址
                         self.pop(7); // rdi = 目标地址
-                        self.emit_insn(&Insn::noarg(
-                            crate::codegen::x86_64::opcode::NoArgOp::Cld,
-                        )); // cld
-                        // 拷贝大小: VM struct/union 为运行时值 (声明点绑定槽优先),
-                        // 其余为编译期 size
+                        self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::Cld)); // cld
+                                                                                                    // 拷贝大小: VM struct/union 为运行时值 (声明点绑定槽优先),
+                                                                                                    // 其余为编译期 size
                         if assign_l_ty.has_vla() {
                             if let Some(slot) = self.vm_size_slot(&assign_l_ty) {
                                 self.emit_mov_mem_r13(1, slot);
@@ -1845,10 +1843,10 @@ impl Codegen {
                                     crate::codegen::x86_64::opcode::NoArgOp::RepMovsb,
                                 ))
                                 .expect("typed-opcode: noarg");
-                            } // rep movsb
+                            }, // rep movsb
                             Some(seg) if assign_l_ty.has_vla() => {
                                 self.copy_bytes_to_seg_runtime(seg)
-                            }
+                            },
                             Some(seg) => self.copy_agg_to_seg(agg_sz, seg),
                         }
                         // 3. 表达式值交付 (单一真源)
@@ -2453,8 +2451,7 @@ impl Codegen {
                         // (入口契约: 目标地址在 rcx)。
                         let agg_fty = field_info.as_ref().map(|f| f.ty.clone());
                         if let Some(ft) = agg_fty.filter(|ft| {
-                            matches!(ft, Type::Array(_, _))
-                                || Self::agg_assign_is_whole_copy(ft, r)
+                            matches!(ft, Type::Array(_, _)) || Self::agg_assign_is_whole_copy(ft, r)
                         }) {
                             self.mov(1, 0); // rcx = 目标地址 (gen_agg_elem_store 的入口契约)
                             self.gen_agg_elem_store(r, &ft, ft.size() as i32, dst);

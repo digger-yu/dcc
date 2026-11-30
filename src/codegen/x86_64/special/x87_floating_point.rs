@@ -895,9 +895,9 @@ impl Codegen {
                     _ => CondCode::Eq,         // sete  (ZF=1) —— EqEq 与 Ne 共用
                 };
                 self.emit_insn(&Insn::setcc_reg(cc, 0)); // setcc al
-                // PF 的暂存借用 **rax 自己的高字节**: `%cl` 看着免费, 但 rcx 是第四个整型实参,
-                // `%r11b` 也可能是寄存器分配正绑着的家 —— 两者都完全可能在这次比较之外
-                // 还活着, 而比较的结果本来就占着 rax, `%ah` 是唯一确定无害的槽。
+                                                         // PF 的暂存借用 **rax 自己的高字节**: `%cl` 看着免费, 但 rcx 是第四个整型实参,
+                                                         // `%r11b` 也可能是寄存器分配正绑着的家 —— 两者都完全可能在这次比较之外
+                                                         // 还活着, 而比较的结果本来就占着 rax, `%ah` 是唯一确定无害的槽。
                 self.emit_insn(
                     &Insn::raw_bytes(&[0x0F, 0x9B, 0xE4]).with_gas("setnp %ah".to_string()),
                 );

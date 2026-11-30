@@ -14,6 +14,7 @@ use std::fs;
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 #[path = "common/harness.rs"]
@@ -24,10 +25,8 @@ use harness::*;
 /// dcc 始终输出弯引号（`‘x’`）⇒ 两侧逐字对比前先统一成 ASCII。只动引号，
 /// 句子文字、行列号不受影响。
 fn ascii_quotes(s: &str) -> String {
-    s.replace('\u{2018}', "'")
-        .replace('\u{2019}', "'")
-        .replace('\u{201c}', "\"")
-        .replace('\u{201d}', "\"")
+    s.replace(['\u{2018}', '\u{2019}'], "'")
+        .replace(['\u{201c}', '\u{201d}'], "\"")
 }
 
 include!("integration/c_lang.rs");

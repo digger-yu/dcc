@@ -5,7 +5,8 @@
 
 #![allow(dead_code, unreachable_patterns, dropping_references)]
 
-pub mod bigalloc;
+#[cfg(test)]
+mod alignas_books;
 pub mod ast;
 pub mod ast_asm;
 pub mod ast_cmp_fold;
@@ -13,16 +14,57 @@ pub mod ast_dispatch;
 pub mod ast_gvn;
 #[cfg(test)]
 mod ast_tests;
+pub mod bigalloc;
+pub mod bitfield_layout;
+pub mod bootstrap;
+pub mod c23_keywords;
+pub mod cli;
+pub mod codegen;
+pub mod const_eval;
+#[cfg(test)]
+mod conv_func_books;
+pub mod cpp;
+pub mod cpuid;
+#[cfg(test)]
+mod d1005_books;
+#[cfg(test)]
+mod d1007_books;
+#[cfg(test)]
+mod d141_books;
+#[cfg(test)]
+mod d142_books;
+#[cfg(test)]
+mod d148_books;
+#[cfg(test)]
+mod d183_books;
 #[cfg(test)]
 mod d334_books;
 #[cfg(test)]
-mod conv_func_books;
+mod d348_books;
+#[cfg(test)]
+mod d350_books;
+#[cfg(test)]
+mod d356_books;
+#[cfg(test)]
+mod d357_books;
+#[cfg(test)]
+mod d359_books;
+#[cfg(test)]
+mod d418_books;
+#[cfg(test)]
+mod d531_books;
 #[cfg(test)]
 mod d543_cxx_books;
 #[cfg(test)]
-mod d682_books;
+mod d546_books;
 #[cfg(test)]
-mod d183_books;
+mod d589_books;
+#[cfg(test)]
+mod d636_books;
+#[cfg(test)]
+mod d638_books;
+#[cfg(test)]
+mod d654_books;
 #[cfg(test)]
 mod d670_books;
 #[cfg(test)]
@@ -30,73 +72,31 @@ mod d671_books;
 #[cfg(test)]
 mod d681_books;
 #[cfg(test)]
-mod d654_books;
-#[cfg(test)]
-mod d357_books;
-#[cfg(test)]
-mod d868_books;
-#[cfg(test)]
-mod d348_books;
-#[cfg(test)]
-mod d589_books;
-#[cfg(test)]
-mod d350_books;
-#[cfg(test)]
-mod d546_books;
-#[cfg(test)]
-mod d636_books;
-#[cfg(test)]
-mod d638_books;
+mod d682_books;
 #[cfg(test)]
 mod d740_books;
 #[cfg(test)]
-mod d531_books;
+mod d777_books;
 #[cfg(test)]
 mod d789_books;
 #[cfg(test)]
-mod alignas_books;
+mod d801_books;
 #[cfg(test)]
-mod d148_books;
+mod d806_books;
 #[cfg(test)]
-mod d418_books;
+mod d809_books;
 #[cfg(test)]
-mod d142_books;
+mod d812_books;
 #[cfg(test)]
-mod d141_books;
+mod d867_books;
 #[cfg(test)]
-mod d359_books;
+mod d868_books;
 #[cfg(test)]
-mod d356_books;
-#[cfg(test)]
-mod d1005_books;
-#[cfg(test)]
-mod d1007_books;
+mod d872_books;
 #[cfg(test)]
 mod d899_books;
 #[cfg(test)]
 mod d922_books;
-#[cfg(test)]
-mod d809_books;
-#[cfg(test)]
-mod d801_books;
-#[cfg(test)]
-mod d812_books;
-#[cfg(test)]
-mod d777_books;
-#[cfg(test)]
-mod d806_books;
-#[cfg(test)]
-mod d867_books;
-#[cfg(test)]
-mod d872_books;
-pub mod c23_keywords;
-pub mod bitfield_layout;
-pub mod bootstrap;
-pub mod cli;
-pub mod codegen;
-pub mod const_eval;
-pub mod cpp;
-pub mod cpuid;
 pub mod debug;
 pub mod diagnostics;
 // 进程环境不变式的闸门 (只看得到测试, 不进产物)

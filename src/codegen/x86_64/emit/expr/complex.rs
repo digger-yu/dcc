@@ -3746,12 +3746,12 @@ impl Codegen {
             self.gen_expr(r, Self::EVAL_BASE);
             self.pop(1); // rcx = dst addr
         }
+        // 实部的交付与换轨全在 `emit_scalar_to_xmm0_if_needed` 里（D336 那条轴：
+        // 复数源先取实部到自有通道，再按目标内型 `inner` 换轨）。此处**不得**再补一次
+        // `emit_float_convert(源内型, 目标内型)`：那是对已经换到目标宽度的值再做一次
+        // 换轨，`cvtss2sd` 会把 double 的低 32 位（全 0）当 float 转 ⇒ 实部归零
+        // （torture `20020411-1.c` 的 `d[0] = foo();`）。
         self.emit_scalar_to_xmm0_if_needed(r, inner);
-        // 源为不同内型 complex/imaginary 时实部需精度转换
-        // (标量源的转换已由 emit_scalar_to_xmm0_if_needed 处理)
-        if let Type::Complex(ref c) | Type::Imaginary(ref c) = r.ty() {
-            self.emit_float_convert(&c.base, inner);
-        }
         let swidth = if matches!(inner, Type::Float) {
             crate::codegen::x86_64::opcode::SimdWidth::SS
         } else {

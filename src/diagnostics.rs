@@ -939,7 +939,10 @@ struct WorkBuf {
 
 impl Default for WorkBuf {
     fn default() -> Self {
-        Self { bytes: [0; WORK_CAP], len: 0 }
+        Self {
+            bytes: [0; WORK_CAP],
+            len: 0,
+        }
     }
 }
 
@@ -948,7 +951,10 @@ impl Default for WorkBuf {
 /// 为什么是**进程级**而不是 thread-local: 编译主体跑在 `main.rs` 另起的大栈线程上, 而
 /// 分配失败可能落在任何一次分配上; thread-local 会让现场读到一个空串 —— 那正是本条要
 /// 消除的「什么都没写」。
-static CURRENT_WORK: Mutex<WorkBuf> = Mutex::new(WorkBuf { bytes: [0; WORK_CAP], len: 0 });
+static CURRENT_WORK: Mutex<WorkBuf> = Mutex::new(WorkBuf {
+    bytes: [0; WORK_CAP],
+    len: 0,
+});
 
 /// 登记当前工作。调用方拼一句**能指回源码构造**的短语。
 ///
@@ -1047,16 +1053,20 @@ fn report_allocation_failure(size: usize) -> ! {
     let n = current_work_bytes(&mut work_buf);
     let work = std::str::from_utf8(&work_buf[..n]).unwrap_or("<no compiler work recorded>");
     let mut out = [0u8; 1024];
-    let mut w = StackWriter { buf: &mut out, pos: 0 };
-    let _ = write!(
-        w,
-        "dcc: fatal error[E1137]: compiler ran out of memory allocating {size} bytes while {work}\n\
-         dcc: note: unbounded resource use **inside the compiler**, not a source error; \
-         this class of defect is tracked as debt D321.\n"
-    );
-    // 先取出长度再放开对 `out` 的可变借用：`w` 借用着 `out`，而下面要以不可变方式读它。
-    let len = w.pos;
-    drop(w);
+    // 先取出长度再放开对 `out` 的可变借用：`w` 只在写消息的块内借用 `out`。
+    let len = {
+        let mut w = StackWriter {
+            buf: &mut out,
+            pos: 0,
+        };
+        let _ = write!(
+            w,
+            "dcc: fatal error[E1137]: compiler ran out of memory allocating {size} bytes while {work}\n\
+             dcc: note: unbounded resource use **inside the compiler**, not a source error; \
+             this class of defect is tracked as debt D321.\n"
+        );
+        w.pos
+    };
     let _ = std::io::stderr().write_all(&out[..len]);
     std::process::abort()
 }
@@ -1207,10 +1217,7 @@ mod tests {
         assert!(plan[1].1, "D758: 连着第二枚只许交头");
         let full = render(&a, FormatStyle::Github);
         let head = d758_head_text(&full, true);
-        assert!(
-            full.lines().count() > 2,
-            "D758: 整段本来带源码与 caret（否则这枚断言空转）"
-        );
+        assert!(full.lines().count() > 2, "D758: 整段本来带源码与 caret（否则这枚断言空转）");
         assert_eq!(head.lines().count(), 2, "D758: 只交头那一档 = 句子 + 位置两行");
         assert!(!head.contains('^'), "D758: 那一档不许重贴 caret");
         assert!(head.contains("error["), "D758: 那一档不许把句子本身也截掉");
@@ -1232,10 +1239,7 @@ mod tests {
         b.msg = "second sentence".to_string();
         let plan = d758_render_plan(&[a.clone(), w.clone(), a.clone()]);
         assert_eq!(plan.len(), 3, "D758: 隔了一枚也要照 gcc 交三句");
-        assert!(
-            plan.iter().all(|(_, h)| !h),
-            "D758: 不相邻 ⇒ 一枚都不许只交头"
-        );
+        assert!(plan.iter().all(|(_, h)| !h), "D758: 不相邻 ⇒ 一枚都不许只交头");
         let plan2 = d758_render_plan(&[a.clone(), b.clone()]);
         assert_eq!(plan2.len(), 2, "D758: 同位置不同句两枚都要交");
         assert!(plan2.iter().all(|(_, h)| !h), "D758: 句子不同 ⇒ 各交整段");

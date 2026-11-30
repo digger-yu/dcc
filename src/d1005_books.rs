@@ -4,10 +4,12 @@
 
 /// 档位读者：`c89_mode` / `permissive` 两张旗按参数给（软硬那一岔只在 ①②族）。
 fn d1005_read_tier(src: &str, c89: bool, permissive: bool) -> Vec<(char, u32, u32, String)> {
-    let mut opts = crate::parser::ParseOptions::default();
-    opts.is_c23 = !c89;
-    opts.c89_mode = c89;
-    opts.permissive = permissive;
+    let opts = crate::parser::ParseOptions {
+        is_c23: !c89,
+        c89_mode: c89,
+        permissive,
+        ..Default::default()
+    };
     let (_p, ds) = crate::parser::parse_with_opts(src.as_bytes(), "t.c", opts);
     ds.iter()
         .map(|d| {
@@ -23,7 +25,8 @@ fn d1005_read_tier(src: &str, c89: bool, permissive: bool) -> Vec<(char, u32, u3
 }
 
 fn d1005_has_own_sentence(got: &[(char, u32, u32, String)]) -> bool {
-    got.iter().any(|x| x.3.contains("returning ‘") || x.3.contains("incompatible types when returning"))
+    got.iter()
+        .any(|x| x.3.contains("returning ‘") || x.3.contains("incompatible types when returning"))
 }
 
 /// 🔴 `D1005` 正面本（硬档）：三族的种类/行/列/文字逐枚钉宿主
@@ -51,7 +54,9 @@ fn d1005_return_class_conversion_matches_gcc_in_the_hard_tier() {
     assert_eq!(cases.len(), 8, "正面枚数与尺不符");
     for (tag, s, want) in cases {
         let exp: Vec<(char, u32, u32, String)> = want
-            .iter().map(|(k, l, c, m)| (*k, *l, *c, (*m).to_string())).collect();
+            .iter()
+            .map(|(k, l, c, m)| (*k, *l, *c, (*m).to_string()))
+            .collect();
         assert_eq!(d1005_read_tier(s, false, false), exp, "D1005 硬档句子/落点与宿主不齐: {tag}");
     }
 }
@@ -79,22 +84,28 @@ fn d1005_only_the_int_conversion_arms_soften_by_tier() {
     assert_eq!(soft.len(), 7, "软档枚数与尺不符");
     for (tag, s, want) in soft {
         let exp: Vec<(char, u32, u32, String)> = want
-            .iter().map(|(k, l, c, m)| (*k, *l, *c, (*m).to_string())).collect();
+            .iter()
+            .map(|(k, l, c, m)| (*k, *l, *c, (*m).to_string()))
+            .collect();
         assert_eq!(d1005_read_tier(s, true, false), exp, "D1005 `gnu89` 档没降回 warning: {tag}");
-        assert_eq!(d1005_read_tier(s, false, true), exp, "D1005 `-fpermissive` 没降回 warning: {tag}");
+        assert_eq!(
+            d1005_read_tier(s, false, true),
+            exp,
+            "D1005 `-fpermissive` 没降回 warning: {tag}"
+        );
         let hard = d1005_read_tier(s, false, false);
         assert!(hard.iter().all(|x| x.0 == 'E'), "D1005 硬档被降成 warning: {tag}");
     }
-    let hard_cases: &[(&str, &str)] = &[
-        ("Y21", "double f(void){ int *p; return p; }"),
-
-    ];
+    let hard_cases: &[(&str, &str)] = &[("Y21", "double f(void){ int *p; return p; }")];
     for (tag, s) in hard_cases {
         for (c89, perm) in [(false, false), (true, false), (false, true), (true, true)] {
             let got = d1005_read_tier(s, c89, perm);
             assert!(got.iter().all(|x| x.0 == 'E'), "D1005 ③族被软硬旗降下来了: {tag}");
-            assert!(got.iter().any(|x| x.3.contains("incompatible types when returning")),
-                    "D1005 ③族那一句没了: {tag}");
+            assert!(
+                got.iter()
+                    .any(|x| x.3.contains("incompatible types when returning")),
+                "D1005 ③族那一句没了: {tag}"
+            );
         }
     }
 }
@@ -105,27 +116,18 @@ fn d1005_only_the_int_conversion_arms_soften_by_tier() {
 fn d1005_legal_return_conversions_are_never_asked() {
     let cases: &[(&str, &str)] = &[
         ("Y5", "int f(void){ return (int)(long)&f; }"),
-
         ("Y6", "char *f(void){ return (void *)0; }"),
-
         ("Y7", "int f(void){ return 1; }"),
-
         ("Y8", "char *f(void){ char *p; return p; }"),
-
         ("Y9", "int f(void){ return 1.5; }"),
-
         ("Y10", "double f(void){ return 1; }"),
-
         ("Y11", "int *f(void){ return 0; }"),
-
         ("Y22", "int f(void){ return sizeof(\"a\"); }"),
-
     ];
     assert_eq!(cases.len(), 8, "反面锚枚数与尺不符");
     for (tag, s) in cases {
         for (c89, perm) in [(false, false), (true, false), (false, true)] {
-            assert!(d1005_read_tier(s, c89, perm).is_empty(),
-                    "D1005 合法的返回被问出句子: {tag}");
+            assert!(d1005_read_tier(s, c89, perm).is_empty(), "D1005 合法的返回被问出句子: {tag}");
         }
     }
 }
@@ -149,9 +151,14 @@ fn d1005_residual_readings_are_pinned_as_measured_with_owners() {
     assert_eq!(cases.len(), 5, "残面枚数与尺不符");
     for (tag, s, want, owner) in cases {
         let exp: Vec<(char, u32, u32, String)> = want
-            .iter().map(|(k, l, c, m)| (*k, *l, *c, (*m).to_string())).collect();
-        assert_eq!(d1005_read_tier(s, false, false), exp,
-                   "D1005 残面现读动了（户主 {owner}）: {tag}");
+            .iter()
+            .map(|(k, l, c, m)| (*k, *l, *c, (*m).to_string()))
+            .collect();
+        assert_eq!(
+            d1005_read_tier(s, false, false),
+            exp,
+            "D1005 残面现读动了（户主 {owner}）: {tag}"
+        );
     }
 }
 
@@ -161,18 +168,44 @@ fn d1005_residual_readings_are_pinned_as_measured_with_owners() {
 fn d1005_deferred_faces_are_pinned_by_behaviour() {
     let cases: &[(&str, &str, &str)] = &[
         ("_Bool 目标", "_Bool f(int *p){ return p; }", "A：宿主两档零句 `rc=0`"),
-        ("只差限定符的指针", "int *f(const int *p){ return p; }", "B：宿主交 `[-Wdiscarded-qualifiers]` 那族，非本户"),
-        ("值含调用", "int main(void){ int arr[2]; return arr(0); }", "F：`E1155`「called object…」是本站另派的读者"),
-        ("值含下标", "int f(void (*fp)(void)){ return fp[0]; }", "E：`E1003`「subscripted value…」是本站另派的读者"),
-        ("内建返回类型未知", "int f(void){ return __builtin_abs(1) + 0; }", "G：`W1015` 那一格（内建表缺签名）"),
+        (
+            "只差限定符的指针",
+            "int *f(const int *p){ return p; }",
+            "B：宿主交 `[-Wdiscarded-qualifiers]` 那族，非本户",
+        ),
+        (
+            "值含调用",
+            "int main(void){ int arr[2]; return arr(0); }",
+            "F：`E1155`「called object…」是本站另派的读者",
+        ),
+        (
+            "值含下标",
+            "int f(void (*fp)(void)){ return fp[0]; }",
+            "E：`E1003`「subscripted value…」是本站另派的读者",
+        ),
+        (
+            "内建返回类型未知",
+            "int f(void){ return __builtin_abs(1) + 0; }",
+            "G：`W1015` 那一格（内建表缺签名）",
+        ),
         ("算术↔算术", "int f(void){ return 1.5; }", "Y9/Y10：宿主走通常算术转换"),
-        ("不完整类型值", "int f(void){ struct S s; return s; }", "Y12：宿主只有 `storage size` 一句"),
-        ("值自己解析出错", "typedef int T; int f(void){ return T; }", "I：`expected expression before` 之后宿主不追问"),
+        (
+            "不完整类型值",
+            "int f(void){ struct S s; return s; }",
+            "Y12：宿主只有 `storage size` 一句",
+        ),
+        (
+            "值自己解析出错",
+            "typedef int T; int f(void){ return T; }",
+            "I：`expected expression before` 之后宿主不追问",
+        ),
     ];
     for (tag, s, why) in cases {
         let got = d1005_read_tier(s, false, false);
-        assert!(!d1005_has_own_sentence(&got),
-                "D1005 让位格漏了本户的句子: {tag}（{why}）⇒ {got:?}");
+        assert!(
+            !d1005_has_own_sentence(&got),
+            "D1005 让位格漏了本户的句子: {tag}（{why}）⇒ {got:?}"
+        );
     }
     // 一枚反面锚：真的不兼容的指针 ⇒ 本户**必须**作答（撤掉第二族就哑）。
     let got = d1005_read_tier("char *f(int *p){ return p; }", false, false);
@@ -190,15 +223,21 @@ fn d1005_deferred_faces_are_pinned_by_behaviour() {
 fn d1005_one_predicate_three_copies_one_soft_flag_and_one_reader() {
     let src = include_str!("parser.rs");
     let prod = src.split("\n#[cfg(test)]").next().unwrap_or("");
-    let lines: Vec<&str> = prod.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+    let lines: Vec<&str> = prod
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect();
     let code = lines.join("\n");
     let count = |s: &str| code.matches(s).count();
     assert_eq!(count("fn d1005_ask_return("), 1, "判据座只一枚");
     assert_eq!(count("self.d1005_ask_return(&val, d1005_val_failed);"), 1, "读者只一枚");
     assert_eq!(count("Diagnostic::err(\"E1207\""), 1, "一枚码一处分配");
     assert_eq!(count("Diagnostic::warn(\"W1207\""), 1, "软档码一处分配");
-    assert_eq!(count("self.opts.permissive || self.opts.c89_mode"), 3,
-               "软硬旗复用同一枚方言旗（🟢 `D863` + 🟢 `D1024` + 本户），不另立档位判断");
+    assert_eq!(
+        count("self.opts.permissive || self.opts.c89_mode"),
+        3,
+        "软硬旗复用同一枚方言旗（🟢 `D863` + 🟢 `D1024` + 本户），不另立档位判断"
+    );
     // ①②两句在 🟢 `D1024`（`ic_argpass`）与本户（`ic_return`）各一份抄本 ⇒ 实数 2；
     // ③句是 `ic_return` 专有 ⇒ 1。两户不同 errtype，不并成一枚。
     for (s, want) in [

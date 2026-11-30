@@ -180,6 +180,55 @@ fn builtin_memmove_handles_overlap() {
     assert_eq!(rc, 0, "overlapping __builtin_memmove produced wrong bytes (rc={rc})");
 }
 
+/// 复数赋值到**非 Ident lvalue**（数组元素 / 成员 / 解引用）时，实部的换轨只许做
+/// 一次：`store_complex_at_rcx` 里的 `emit_scalar_to_xmm0_if_needed` 已经按目标内型
+/// 换过轨，再补一次 `emit_float_convert(源内型, 目标内型)` 就是对 double 值再跑一遍
+/// `cvtss2sd` —— 低 32 位全 0 被当成 float 转回来，实部归零
+/// (gcc-torture `execute/20020411-1.c` 的 `d[0] = foo();` 得 `0.0 -1.0`)。
+/// 四个 lvalue 形态 × 两个方向都钉住，只测实部不丢还不够：虚部那一路本来是好的。
+#[test]
+#[cfg(unix)]
+fn complex_assign_to_non_ident_lvalue_converts_each_component_once() {
+    let src = r#"
+struct W { __complex__ double c; };
+__complex__ double d[2];
+__complex__ float fl[2];
+
+int main(void)
+{
+	__complex__ float r;
+	__real__ r = 1.5f;
+	__imag__ r = -2.5f;
+	__complex__ double q;
+	__real__ q = 3.5;
+	__imag__ q = 4.5;
+	struct W w;
+	__complex__ double *p = d;
+
+	d[0] = r;                              /* 数组元素, float -> double */
+	if (__real__ d[0] != 1.5 || __imag__ d[0] != -2.5) return 1;
+	w.c = r;                               /* 成员, float -> double */
+	if (__real__ w.c != 1.5 || __imag__ w.c != -2.5) return 2;
+	*p = r;                                /* 解引用, float -> double */
+	if (__real__ d[0] != 1.5 || __imag__ d[0] != -2.5) return 3;
+	fl[1] = q;                             /* 反方向: double -> float */
+	if (__real__ fl[1] != 3.5f || __imag__ fl[1] != 4.5f) return 4;
+	d[1] = r;
+	if (__real__ d[1] != 1.5 || __imag__ d[1] != -2.5) return 5;
+	return 0;
+}
+"#;
+    let (out, exe) = run_compile_and_run("complex-assign-non-ident-lvalue", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "complex assign compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(
+        rc, 0,
+        "complex assignment to array element/member/deref corrupted a component (rc={rc})"
+    );
+}
+
 /// 宏体里的 `##` 只应作为拼接运算符出现在**字面量之外**。`handle_paste` 是按
 /// 文本处理的（不依赖 token 化），若在字符串里搜 `##`，就会把内核
 /// `dev_dbg(dev, "## %s: ...\n", ...)` 这类格式串撕碎
@@ -582,7 +631,11 @@ fn stmt_expr_trailing_call_compiles() {
     let _ = fs::remove_file(obj);
     // 复钉（2026-11-07，机读两侧同量）：`({ …; (&函数指针); })()` 宿主交 «called object is not a function or function pointer»
     // 硬错且不落产物 ⇒ 这一形不是合法 GNU 写法，旧「编得过」那一读不许复活。
-    assert!(!output.status.success(), "stmt-expr 尾调用宿主硬问: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        !output.status.success(),
+        "stmt-expr 尾调用宿主硬问: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(!exists, "硬错之后不许留产物");
 }
 
@@ -2779,7 +2832,7 @@ fn m1_1_hello_stdout() {
         "compile: {}",
         String::from_utf8_lossy(&compile.stderr)
     );
-    let link = Command::new("gcc")
+    let link = host_gcc_command()
         .args(["-o"])
         .arg(&exe_path)
         .arg(&obj_path)
@@ -2829,7 +2882,7 @@ fn m1_2_multi_file() {
         .expect("dcc");
     let _ = fs::remove_file(&m_path);
     assert!(c2.status.success(), "main compile: {}", String::from_utf8_lossy(&c2.stderr));
-    let link = Command::new("gcc")
+    let link = host_gcc_command()
         .args(["-o"])
         .arg(&exe)
         .arg(&h_obj)
@@ -3265,7 +3318,7 @@ int main(void) {
     assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
     let dir = std::env::temp_dir();
     let exe = dir.join(format!("dcc-arrow-member-store-{}", std::process::id()));
-    let link = std::process::Command::new("gcc")
+    let link = host_gcc_command()
         .arg(&obj)
         .arg("-o")
         .arg(&exe)
@@ -3525,7 +3578,7 @@ fn semantic_enum_type_traits_runtime() {
     assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
     let dir = std::env::temp_dir();
     let exe = dir.join(format!("dcc-semantic-enum-runtime-{}", std::process::id()));
-    let link = std::process::Command::new("gcc")
+    let link = host_gcc_command()
         .arg(&obj)
         .arg("-o")
         .arg(&exe)
@@ -5445,7 +5498,8 @@ fn permissive_unknown_typedef_warns() {
     // `dcc-perm-{pid}.c` ⇒ 并行时**互相删对方刚写的文件** ⇒ 偶发
     // `cannot read /tmp/dcc-perm-….c: No such file or directory` (实测在一次全量
     // 跑里出现, 与被测代码无关)。
-    let path = std::env::temp_dir().join(format!("dcc-perm-unknown-typedef-{}.c", std::process::id()));
+    let path =
+        std::env::temp_dir().join(format!("dcc-perm-unknown-typedef-{}.c", std::process::id()));
     fs::write(&path, src).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
         .args(["-fpermissive", "-fsyntax-only"])
@@ -5731,26 +5785,86 @@ fn arrow_on_array_member_keeps_field_type_matches_gcc() {
 #[test]
 fn d1034_transparent_union_attribute_matches_gcc_side_by_side() {
     let srcs: &[(&str, &str)] = &[
-        ("T1", r##"typedef union { void *a; void *b; } __attribute__((transparent_union)) uu; void h(uu); int g(void *v){ h(v); return 0; }"##),
-        ("T2", r##"typedef union { void *a; void *b; } uu; void h(uu); int g(void *v){ h(v); return 0; }"##),
-        ("T3", r##"union { void *a; int i; } __attribute__((transparent_union)) tu; void h(tu); int g(int i){ h(i); return 0; }"##),
-        ("T4", r##"typedef union { void *a; char *c; int i; } __attribute__((transparent_union)) uu3; void h(uu3); int g(void *v){ h(v); return 0; }"##),
-        ("T5", r##"union U { void *a; void *b; }; typedef union U __attribute__((transparent_union)) uu; void h(uu); int g(void *v){ h(v); return 0; }"##),
-        ("T6", r##"typedef union { void *a; long b; } __attribute__((transparent_union)) uu; void h(uu); int g(int *p){ h(p); return 0; }"##),
-        ("T7", r##"typedef union { const void *a; void *b; } __attribute__((transparent_union)) uu; void h(uu); int g(void *v){ h(v); return 0; }"##),
-        ("T8", r##"typedef union { void *a; int i; } __attribute__((transparent_union)) uu; void h(uu, uu); int g(void *v, int i){ h(v, i); return 0; }"##),
-        ("T9", r##"typedef union { void *a; void *b; } uu_plain; typedef union { void *a; void *b; } __attribute__((transparent_union)) uu_trans; void h( uu_plain ); void k( uu_trans ); int g(void *v){ h(v); k(v); return 0; }"##),
-        ("T10", r##"typedef union { void *p; } __attribute__((transparent_union)) uu1; void h(uu1); int g(void *v){ h(v); return 0; }"##),
-        ("T11", r##"union U { void *a; void *b; }; typedef union U __attribute__((transparent_union)) uu; void h2(union U); int g(void *v){ h2(v); return 0; }"##),
-        ("T12", r##"union U { void *a; void *b; }; typedef union U uu __attribute__((transparent_union)); void h2(union U); int g(void *v){ h2(v); return 0; }"##),
-        ("T13", r##"union U { void *a; void *b; }; typedef union U __attribute__((transparent_union)) uu; void h(uu); int g(union U u){ h(u); return 0; }"##),
-        ("T14", r##"union U { void *a; void *b; }; typedef union U __attribute__((transparent_union)) uu; typedef uu uu2; void h(uu2); int g(void *v){ h(v); return 0; }"##),
-        ("T15", r##"union U { void *a; void *b; }; union U __attribute__((transparent_union)) x; void h2(union U); int g(void *v){ h2(v); return 0; }"##),
-        ("T16", r##"union U { void *a; void *b; }; void h(__attribute__((transparent_union)) union U); int g(void *v){ h(v); return 0; }"##),
-        ("T17", r##"__attribute__((transparent_union)) typedef union U { void *a; void *b; } uu; void h(uu); int g(void *v){ h(v); return 0; }"##),
-        ("T18", r##"__attribute__((transparent_union)) typedef union U { void *a; void *b; } uu; void h2(union U); int g(void *v){ h2(v); return 0; }"##),
-        ("T19", r##"union __attribute__((transparent_union)) U { void *a; void *b; }; void h2(union U); int g(void *v){ h2(v); return 0; }"##),
-        ("T20", r##"union U { void *a; void *b; }; union __attribute__((transparent_union)) U; void h2(union U); int g(void *v){ h2(v); return 0; }"##),
+        (
+            "T1",
+            r##"typedef union { void *a; void *b; } __attribute__((transparent_union)) uu; void h(uu); int g(void *v){ h(v); return 0; }"##,
+        ),
+        (
+            "T2",
+            r##"typedef union { void *a; void *b; } uu; void h(uu); int g(void *v){ h(v); return 0; }"##,
+        ),
+        (
+            "T3",
+            r##"union { void *a; int i; } __attribute__((transparent_union)) tu; void h(tu); int g(int i){ h(i); return 0; }"##,
+        ),
+        (
+            "T4",
+            r##"typedef union { void *a; char *c; int i; } __attribute__((transparent_union)) uu3; void h(uu3); int g(void *v){ h(v); return 0; }"##,
+        ),
+        (
+            "T5",
+            r##"union U { void *a; void *b; }; typedef union U __attribute__((transparent_union)) uu; void h(uu); int g(void *v){ h(v); return 0; }"##,
+        ),
+        (
+            "T6",
+            r##"typedef union { void *a; long b; } __attribute__((transparent_union)) uu; void h(uu); int g(int *p){ h(p); return 0; }"##,
+        ),
+        (
+            "T7",
+            r##"typedef union { const void *a; void *b; } __attribute__((transparent_union)) uu; void h(uu); int g(void *v){ h(v); return 0; }"##,
+        ),
+        (
+            "T8",
+            r##"typedef union { void *a; int i; } __attribute__((transparent_union)) uu; void h(uu, uu); int g(void *v, int i){ h(v, i); return 0; }"##,
+        ),
+        (
+            "T9",
+            r##"typedef union { void *a; void *b; } uu_plain; typedef union { void *a; void *b; } __attribute__((transparent_union)) uu_trans; void h( uu_plain ); void k( uu_trans ); int g(void *v){ h(v); k(v); return 0; }"##,
+        ),
+        (
+            "T10",
+            r##"typedef union { void *p; } __attribute__((transparent_union)) uu1; void h(uu1); int g(void *v){ h(v); return 0; }"##,
+        ),
+        (
+            "T11",
+            r##"union U { void *a; void *b; }; typedef union U __attribute__((transparent_union)) uu; void h2(union U); int g(void *v){ h2(v); return 0; }"##,
+        ),
+        (
+            "T12",
+            r##"union U { void *a; void *b; }; typedef union U uu __attribute__((transparent_union)); void h2(union U); int g(void *v){ h2(v); return 0; }"##,
+        ),
+        (
+            "T13",
+            r##"union U { void *a; void *b; }; typedef union U __attribute__((transparent_union)) uu; void h(uu); int g(union U u){ h(u); return 0; }"##,
+        ),
+        (
+            "T14",
+            r##"union U { void *a; void *b; }; typedef union U __attribute__((transparent_union)) uu; typedef uu uu2; void h(uu2); int g(void *v){ h(v); return 0; }"##,
+        ),
+        (
+            "T15",
+            r##"union U { void *a; void *b; }; union U __attribute__((transparent_union)) x; void h2(union U); int g(void *v){ h2(v); return 0; }"##,
+        ),
+        (
+            "T16",
+            r##"union U { void *a; void *b; }; void h(__attribute__((transparent_union)) union U); int g(void *v){ h(v); return 0; }"##,
+        ),
+        (
+            "T17",
+            r##"__attribute__((transparent_union)) typedef union U { void *a; void *b; } uu; void h(uu); int g(void *v){ h(v); return 0; }"##,
+        ),
+        (
+            "T18",
+            r##"__attribute__((transparent_union)) typedef union U { void *a; void *b; } uu; void h2(union U); int g(void *v){ h2(v); return 0; }"##,
+        ),
+        (
+            "T19",
+            r##"union __attribute__((transparent_union)) U { void *a; void *b; }; void h2(union U); int g(void *v){ h2(v); return 0; }"##,
+        ),
+        (
+            "T20",
+            r##"union U { void *a; void *b; }; union __attribute__((transparent_union)) U; void h2(union U); int g(void *v){ h2(v); return 0; }"##,
+        ),
     ];
     let cells: &[(&str, &str, i32, bool, usize, &str)] = &[
         ("T1", "-std=gnu23", 0i32, true, 0usize, "宿主同读"),
@@ -5837,18 +5951,32 @@ fn d1034_transparent_union_attribute_matches_gcc_side_by_side() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
     let src_of = |tag: &str| -> &'static str {
-        srcs.iter().find(|(t, _)| *t == tag).map(|(_, s)| *s).expect("形不在尺上")
+        srcs.iter()
+            .find(|(t, _)| *t == tag)
+            .map(|(_, s)| *s)
+            .expect("形不在尺上")
     };
     for (tag, std_, rc, obj, n, owner) in cells.iter() {
         let csrc = dir.join(format!("dcc-d1034-{tag}-{std_}-{pid}.c"));
         fs::write(&csrc, format!("{}\n", src_of(tag))).expect("写源");
         let dobj = dir.join(format!("dcc-d1034-{tag}-{std_}-{pid}.o"));
         let _ = fs::remove_file(&dobj);
-        let d = Command::new(env!("CARGO_BIN_EXE_dcc")).args([*std_, "-c", "-o"]).arg(&dobj).arg(&csrc)
-            .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-        let dn = String::from_utf8_lossy(&d.stderr).lines()
-            .filter(|l| l.starts_with("error") || l.starts_with("warning")).count();
-        assert_eq!(d.status.code().unwrap_or(-1), *rc, "D1034 {tag} {std_}: rc 与钉值不同（户主 {owner}）");
+        let d = Command::new(env!("CARGO_BIN_EXE_dcc"))
+            .args([*std_, "-c", "-o"])
+            .arg(&dobj)
+            .arg(&csrc)
+            .env("DCC_NO_PARALLEL", "1")
+            .output()
+            .expect("dcc");
+        let dn = String::from_utf8_lossy(&d.stderr)
+            .lines()
+            .filter(|l| l.starts_with("error") || l.starts_with("warning"))
+            .count();
+        assert_eq!(
+            d.status.code().unwrap_or(-1),
+            *rc,
+            "D1034 {tag} {std_}: rc 与钉值不同（户主 {owner}）"
+        );
         assert_eq!(dobj.exists(), *obj, "D1034 {tag} {std_}: 产物与钉值不同（户主 {owner}）");
         assert_eq!(dn, *n, "D1034 {tag} {std_}: 句数与钉值不同（户主 {owner}）");
         let _ = fs::remove_file(&csrc);
@@ -5856,7 +5984,6 @@ fn d1034_transparent_union_attribute_matches_gcc_side_by_side() {
     }
     assert_eq!(cells.len(), 20 * 4, "格子数不符 ⇒ 有形没读数");
 }
-
 
 #[test]
 fn stmt_expr_trailing_call_is_refused_like_the_host_gcc() {
@@ -5965,8 +6092,7 @@ fn d678_storage_class_only_empty_declaration_runs() {
 #[test]
 #[cfg(unix)]
 fn d680_storage_class_sites_accept_only_what_gcc_allows() {
-    let src =
-        include_str!("../fixtures/c/d680_storage_class_sites_accept_only_what_gcc_allows.c");
+    let src = include_str!("../fixtures/c/d680_storage_class_sites_accept_only_what_gcc_allows.c");
     let rc = run_gcc_cross_check("d680-storage-class-sites", src);
     assert_eq!(rc, 0);
 }
@@ -5974,8 +6100,7 @@ fn d680_storage_class_sites_accept_only_what_gcc_allows() {
 #[test]
 #[cfg(unix)]
 fn d679_storage_class_combo_accepts_only_what_gcc_allows() {
-    let src =
-        include_str!("../fixtures/c/d679_storage_class_combo_accepts_only_what_gcc_allows.c");
+    let src = include_str!("../fixtures/c/d679_storage_class_combo_accepts_only_what_gcc_allows.c");
     let rc = run_gcc_cross_check("d679-storage-class-combo", src);
     assert_eq!(rc, 0);
 }
@@ -5983,17 +6108,45 @@ fn d679_storage_class_combo_accepts_only_what_gcc_allows() {
 #[test]
 #[cfg(unix)]
 fn d685_incomplete_field_accepts_only_what_gcc_allows() {
-    let src =
-        include_str!("../fixtures/c/d685_incomplete_field_accepts_only_what_gcc_allows.c");
-    let rc = run_gcc_cross_check("d685-incomplete-field", src);
-    assert_eq!(rc, 0);
+    let src = include_str!("../fixtures/c/d685_incomplete_field_accepts_only_what_gcc_allows.c");
+    let feature = "-DDCC_TEST_GCC15_FLEXIBLE_ARRAY_MEMBERS";
+
+    // Portable incomplete-field/flexible-array cases stay active on old GCCs.
+    assert_eq!(run_gcc_cross_check("d685-incomplete-field", src), 0);
+
+    // The typedef-folded sole flexible member is still a dcc semantic check,
+    // even when the host compiler is too old to supply a reference result.
+    let (full, exe) = run_compile_and_run_flags("d685-incomplete-field-full", src, &[feature]);
+    assert!(
+        full.status.success(),
+        "d685 full fixture: dcc 应能编译: {}",
+        String::from_utf8_lossy(&full.stderr)
+    );
+    let (code, stdout, stderr) = run_exe_bounded(&exe);
+    assert_eq!(code, 0, "d685 full fixture 运行失败: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&stdout),
+        "(ptr 41) (parr 3) (list 7) (empty 0) (byvalue 41) (anon 11) (flex 8) (fwdonly 0) (mix 8) (typedef 3)\n"
+    );
+    fs::remove_file(exe).ok();
+
+    if gcc_source_compiles("gcc", src, &["-std=gnu23", feature]) {
+        assert_eq!(
+            run_gcc_cross_check_both_opts(
+                "d685-incomplete-field-full",
+                src,
+                &[feature],
+                &[feature],
+            ),
+            0
+        );
+    }
 }
 
 #[test]
 #[cfg(unix)]
 fn d690_empty_enum_accepts_only_what_gcc_allows() {
-    let src =
-        include_str!("../fixtures/c/d690_empty_enum_accepts_only_what_gcc_allows.c");
+    let src = include_str!("../fixtures/c/d690_empty_enum_accepts_only_what_gcc_allows.c");
     let rc = run_gcc_cross_check("d690-empty-enum", src);
     assert_eq!(rc, 0);
 }
@@ -6002,8 +6155,33 @@ fn d690_empty_enum_accepts_only_what_gcc_allows() {
 #[cfg(unix)]
 fn d693_flexible_array_accepts_only_what_gcc_allows() {
     let src = include_str!("../fixtures/c/d693_flexible_array_accepts_only_what_gcc_allows.c");
-    let rc = run_gcc_cross_check("d693-flexible-array", src);
-    assert_eq!(rc, 0);
+    let feature = "-DDCC_TEST_GCC15_FLEXIBLE_ARRAY_MEMBERS";
+
+    // Keep ordinary end-of-struct, zero-length and nested flexible arrays in
+    // the GCC 13 comparison instead of dropping the whole fixture.
+    assert_eq!(run_gcc_cross_check("d693-flexible-array", src), 0);
+
+    // Sole-member/union flexible arrays remain mandatory dcc coverage.
+    let (full, exe) = run_compile_and_run_flags("d693-flexible-array-full", src, &[feature]);
+    assert!(
+        full.status.success(),
+        "d693 full fixture: dcc 应能编译: {}",
+        String::from_utf8_lossy(&full.stderr)
+    );
+    let (code, stdout, stderr) = run_exe_bounded(&exe);
+    assert_eq!(code, 0, "d693 full fixture 运行失败: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&stdout),
+        "(fe 40) (zl 7) (uf 5) (to 9) (zx 3) (inner 6) (se 11) (last 13)\n"
+    );
+    fs::remove_file(exe).ok();
+
+    if gcc_source_compiles("gcc", src, &["-std=gnu23", feature]) {
+        assert_eq!(
+            run_gcc_cross_check_both_opts("d693-flexible-array-full", src, &[feature], &[feature],),
+            0
+        );
+    }
 }
 
 #[test]
@@ -6017,7 +6195,8 @@ fn d691_bit_field_accepts_only_what_gcc_allows() {
 #[test]
 #[cfg(unix)]
 fn d700_incomplete_enum_bit_field_accepts_only_what_gcc_allows() {
-    let src = include_str!("../fixtures/c/d700_incomplete_enum_bit_field_accepts_only_what_gcc_allows.c");
+    let src =
+        include_str!("../fixtures/c/d700_incomplete_enum_bit_field_accepts_only_what_gcc_allows.c");
     let rc = run_gcc_cross_check("d700-incomplete-enum-bit-field", src);
     assert_eq!(rc, 0);
 }
@@ -6025,7 +6204,8 @@ fn d700_incomplete_enum_bit_field_accepts_only_what_gcc_allows() {
 #[test]
 #[cfg(unix)]
 fn d702_atomic_after_base_type_accepts_only_what_gcc_allows() {
-    let src = include_str!("../fixtures/c/d702_atomic_after_base_type_accepts_only_what_gcc_allows.c");
+    let src =
+        include_str!("../fixtures/c/d702_atomic_after_base_type_accepts_only_what_gcc_allows.c");
     let rc = run_gcc_cross_check("d702-atomic-after-base-type", src);
     assert_eq!(rc, 0);
 }
@@ -6033,7 +6213,8 @@ fn d702_atomic_after_base_type_accepts_only_what_gcc_allows() {
 #[test]
 #[cfg(unix)]
 fn d706_bit_field_array_element_accepts_only_what_gcc_allows() {
-    let src = include_str!("../fixtures/c/d706_bit_field_array_element_accepts_only_what_gcc_allows.c");
+    let src =
+        include_str!("../fixtures/c/d706_bit_field_array_element_accepts_only_what_gcc_allows.c");
     let rc = run_gcc_cross_check("d706-bit-field-array-element", src);
     assert_eq!(rc, 0);
 }
@@ -6041,8 +6222,9 @@ fn d706_bit_field_array_element_accepts_only_what_gcc_allows() {
 #[test]
 #[cfg(unix)]
 fn d694_field_declared_as_function_accepts_only_what_gcc_allows() {
-    let src =
-        include_str!("../fixtures/c/d694_field_declared_as_function_accepts_only_what_gcc_allows.c");
+    let src = include_str!(
+        "../fixtures/c/d694_field_declared_as_function_accepts_only_what_gcc_allows.c"
+    );
     let rc = run_gcc_cross_check("d694-field-declared-as-function", src);
     assert_eq!(rc, 0);
 }
@@ -6050,7 +6232,8 @@ fn d694_field_declared_as_function_accepts_only_what_gcc_allows() {
 #[test]
 #[cfg(unix)]
 fn d710_void_object_declarator_accepts_only_what_gcc_allows() {
-    let src = include_str!("../fixtures/c/d710_void_object_declarator_accepts_only_what_gcc_allows.c");
+    let src =
+        include_str!("../fixtures/c/d710_void_object_declarator_accepts_only_what_gcc_allows.c");
     let rc = run_gcc_cross_check("d710-void-object-declarator", src);
     assert_eq!(rc, 0);
 }
@@ -6071,7 +6254,8 @@ fn d712_void_object_storage_accepts_only_what_gcc_allows() {
 
 #[test]
 fn d692_incomplete_class_storage_accepts_only_what_gcc_allows() {
-    let src = include_str!("../fixtures/c/d692_incomplete_class_storage_accepts_only_what_gcc_allows.c");
+    let src =
+        include_str!("../fixtures/c/d692_incomplete_class_storage_accepts_only_what_gcc_allows.c");
     let rc = run_gcc_cross_check("d692-incomplete-class-storage", src);
     assert_eq!(rc, 0);
 }
@@ -6085,8 +6269,7 @@ fn d709_member_declarators_accept_only_what_gcc_allows() {
 
 #[test]
 fn d688_file_scope_auto_accepts_only_what_gcc_allows() {
-    let src =
-        include_str!("../fixtures/c/d688_file_scope_auto_accepts_only_what_gcc_allows.c");
+    let src = include_str!("../fixtures/c/d688_file_scope_auto_accepts_only_what_gcc_allows.c");
     let rc = run_gcc_cross_check("d688-file-scope-auto", src);
     assert_eq!(rc, 0);
 }
@@ -6100,8 +6283,7 @@ fn d718_deduced_auto_accepts_only_what_gcc_allows() {
 
 #[test]
 fn d725_deduced_brace_init_rejects_only_the_deduced_seat() {
-    let src =
-        include_str!("../fixtures/c/d725_deduced_brace_init_rejects_only_the_deduced_seat.c");
+    let src = include_str!("../fixtures/c/d725_deduced_brace_init_rejects_only_the_deduced_seat.c");
     let rc = run_gcc_cross_check("d725-deduced-brace-init", src);
     assert_eq!(rc, 0);
 }
@@ -6124,16 +6306,14 @@ fn d730_compound_literal_whole_initializer_folds_like_gcc() {
 
 #[test]
 fn d739_string_literal_spreads_into_the_char_array_it_builds() {
-    let src =
-        include_str!("../fixtures/c/d739_string_literal_spreads_into_char_array.c");
+    let src = include_str!("../fixtures/c/d739_string_literal_spreads_into_char_array.c");
     let rc = run_gcc_cross_check("d739-string-spread-char-array", src);
     assert_eq!(rc, 0);
 }
 
 #[test]
 fn d738_file_scope_compound_literal_anon_object_is_writable() {
-    let src =
-        include_str!("../fixtures/c/d738_file_scope_compound_literal_is_writable.c");
+    let src = include_str!("../fixtures/c/d738_file_scope_compound_literal_is_writable.c");
     let rc = run_gcc_cross_check("d738-writable-compound-literal", src);
     assert_eq!(rc, 0);
 }
@@ -6340,11 +6520,8 @@ fn d783_alignas_after_type_name_accepts_and_lands() {
         );
     }
     // 同一枚夹位在 **C11/C17** 也收（实测 gcc `gnu17` 下 `rc=0` 落产物）⇒ 不许只在 C23 档通
-    let (out, obj) = run_object_test_flags(
-        "d783-acc-gnu17",
-        "typedef int T; T _Alignas(8) v;",
-        &["-std=gnu17"],
-    );
+    let (out, obj) =
+        run_object_test_flags("d783-acc-gnu17", "typedef int T; T _Alignas(8) v;", &["-std=gnu17"]);
     let ok = out.status.success() && obj.exists();
     let _ = std::fs::remove_file(&obj);
     assert!(ok, "D783: `_Alignas` 是 C11 拼法，非 C23 档也要吃");
@@ -6364,9 +6541,14 @@ fn d796_static_assert_spelling_reads_the_mode_flag() {
         let got_ok = out.status.success() && obj.exists();
         let _ = std::fs::remove_file(&obj);
         assert_eq!(
-            got_ok, want_ok,
+            got_ok,
+            want_ok,
             "D796: `[{mode}]` 的「{src}」期望 {}，实到 rc={:?} 报文: {}",
-            if want_ok { "收且落产物" } else { "拒且不落产物" },
+            if want_ok {
+                "收且落产物"
+            } else {
+                "拒且不落产物"
+            },
             out.status.code(),
             String::from_utf8_lossy(&out.stderr)
         );
@@ -6435,9 +6617,14 @@ fn d802_alignas_on_function_declarator_refuses_and_lands_nothing() {
         let err = String::from_utf8_lossy(&out.stderr).to_string();
         let _ = std::fs::remove_file(&obj);
         assert_eq!(
-            got_ok, want_ok,
+            got_ok,
+            want_ok,
             "D802: `[{mode}]` 的「{src}」期望 {}，实到 rc={:?}\n{err}",
-            if want_ok { "收且落产物" } else { "拒且不落产物" },
+            if want_ok {
+                "收且落产物"
+            } else {
+                "拒且不落产物"
+            },
             out.status.code()
         );
         if !want_ok {
@@ -6501,8 +6688,7 @@ fn d802_alignas_on_function_declarator_refuses_and_lands_nothing() {
 
 #[test]
 fn d719_file_scope_register_accepts_only_what_gcc_allows() {
-    let src =
-        include_str!("../fixtures/c/d719_file_scope_register_accepts_only_what_gcc_allows.c");
+    let src = include_str!("../fixtures/c/d719_file_scope_register_accepts_only_what_gcc_allows.c");
     let rc = run_gcc_cross_check("d719-file-scope-register", src);
     assert_eq!(rc, 0);
 }
@@ -6534,18 +6720,17 @@ fn permissive_does_not_downgrade_an_unknown_type() {
         "D846: `-fpermissive` 不该收下 gcc 拒的未知类型 ⇒ {stderr}"
     );
     assert!(stderr.contains("E0009"), "D846: 该由 `E0009` 答 ⇒ {stderr}");
-    assert!(
-        !stderr.contains("W0002"),
-        "D846: 那份降档抄本必须一处不剩 ⇒ {stderr}"
-    );
+    assert!(!stderr.contains("W0002"), "D846: 那份降档抄本必须一处不剩 ⇒ {stderr}");
 }
 
 #[test]
 fn unknown_variable_read_asks_name_lookup_not_implicit_function() {
     // 2026-11-08 改钉：与 `unknown_variable_read_is_not_implicit_function_warning`
     // 共用同一 stem 会让两个并行测试互删临时 `.c` ⇒ 换独一名（固定路径假红）。
-    let output =
-        run_syntax_test("unknown-variable-read-d828", "int main(void) { return missing_variable; }\n");
+    let output = run_syntax_test(
+        "unknown-variable-read-d828",
+        "int main(void) { return missing_variable; }\n",
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         !output.status.success(),
@@ -6602,7 +6787,7 @@ fn c_subscript_type_errors_are_rejected() {
         let dir = std::env::temp_dir();
         let sp = dir.join(format!("dcc-c-subscript-errors-{}.c", std::process::id()));
         std::fs::write(&sp, src).expect("写夹具");
-        let g = std::process::Command::new("gcc")
+        let g = host_gcc_command()
             .args(["-fsyntax-only", "-std=c11"])
             .arg(&sp)
             .output()
@@ -6646,19 +6831,13 @@ fn c_array_dim_bad_bounds_are_rejected_in_every_declarator_context() {
         ("dim-ptr", "int *p; int a[p];\n", "size of array has non-integer type"),
     ] {
         let out = run_syntax_test(tag, src);
-        assert!(
-            !out.status.success(),
-            "{tag}: 必须被拒绝，却编过了：{src}"
-        );
+        assert!(!out.status.success(), "{tag}: 必须被拒绝，却编过了：{src}");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains(needle),
-            "{tag}: 拒的理由不是「{needle}」：\n{stderr}"
-        );
+        assert!(stderr.contains(needle), "{tag}: 拒的理由不是「{needle}」：\n{stderr}");
         if harness::tool_exists("gcc") {
             let path = std::env::temp_dir().join(format!("dcc-adb-{tag}-{}.c", std::process::id()));
             std::fs::write(&path, src).expect("写夹具");
-            let g = std::process::Command::new("gcc")
+            let g = host_gcc_command()
                 .args(["-fsyntax-only", "-std=gnu11"])
                 .arg(&path)
                 .output()
@@ -6683,14 +6862,11 @@ fn c_paren_declarator_suffix_does_not_widen_the_language() {
         ("c-paren-array-of-func", "int (a)[3](void);\n"),
     ] {
         let out = run_syntax_test(tag, src);
-        assert!(
-            !out.status.success(),
-            "{tag}: 必须被拒绝，却编过了：{src}"
-        );
+        assert!(!out.status.success(), "{tag}: 必须被拒绝，却编过了：{src}");
         if harness::tool_exists("gcc") {
             let path = std::env::temp_dir().join(format!("dcc-{tag}-{}.c", std::process::id()));
             std::fs::write(&path, src).expect("写夹具");
-            let g = std::process::Command::new("gcc")
+            let g = host_gcc_command()
                 .args(["-fsyntax-only", "-std=c11"])
                 .arg(&path)
                 .output()
@@ -6750,7 +6926,7 @@ fn c_complex_inner_conversion_keeps_the_rejected_side_with_gcc() {
         if harness::tool_exists("gcc") {
             let path = std::env::temp_dir().join(format!("dcc-cxrej-{tag}-{}.c", std::process::id()));
             std::fs::write(&path, src).expect("写夹具");
-            let g = std::process::Command::new("gcc")
+            let g = host_gcc_command()
                 .args(["-fsyntax-only", "-std=gnu11"])
                 .arg(&path)
                 .output()
@@ -6856,34 +7032,83 @@ fn d808_tls_storage_on_function_declarator_refuses_and_lands_nothing() {
         ("P1", "_Thread_local void f(void);", "invalid storage class for function ‘f’"),
         ("P2", "__thread void f(void);", "invalid storage class for function ‘f’"),
         ("P3", "thread_local void f(void);", "invalid storage class for function ‘f’"),
-        ("P4", "_Thread_local void f(int, void (*)(int));", "invalid storage class for function ‘f’"),
-        ("C6", "_Thread_local void f(void), g(void);", "invalid storage class for function ‘g’"),
-        ("C2", "extern _Thread_local void f(void);", "invalid storage class for function ‘f’"),
-        ("C3", "static _Thread_local void f(void);", "invalid storage class for function ‘f’"),
-        ("C4", "_Thread_local inline void f(void);", "invalid storage class for function ‘f’"),
-        ("C8", "_Thread_local _Noreturn void f(void);", "invalid storage class for function ‘f’"),
-        ("K8", "typedef void FT(void); _Thread_local FT fp;", "invalid storage class for function ‘fp’"),
-        ("S1", "struct S { int a; }; _Thread_local struct S f(void);", "invalid storage class for function ‘f’"),
-        ("D1", "_Thread_local void f(void) { }", "function definition declared ‘_Thread_local’"),
+        (
+            "P4",
+            "_Thread_local void f(int, void (*)(int));",
+            "invalid storage class for function ‘f’",
+        ),
+        (
+            "C6",
+            "_Thread_local void f(void), g(void);",
+            "invalid storage class for function ‘g’",
+        ),
+        (
+            "C2",
+            "extern _Thread_local void f(void);",
+            "invalid storage class for function ‘f’",
+        ),
+        (
+            "C3",
+            "static _Thread_local void f(void);",
+            "invalid storage class for function ‘f’",
+        ),
+        (
+            "C4",
+            "_Thread_local inline void f(void);",
+            "invalid storage class for function ‘f’",
+        ),
+        (
+            "C8",
+            "_Thread_local _Noreturn void f(void);",
+            "invalid storage class for function ‘f’",
+        ),
+        (
+            "K8",
+            "typedef void FT(void); _Thread_local FT fp;",
+            "invalid storage class for function ‘fp’",
+        ),
+        (
+            "S1",
+            "struct S { int a; }; _Thread_local struct S f(void);",
+            "invalid storage class for function ‘f’",
+        ),
+        (
+            "D1",
+            "_Thread_local void f(void) { }",
+            "function definition declared ‘_Thread_local’",
+        ),
         ("D2", "__thread void f(void) { }", "function definition declared ‘__thread’"),
-        ("D3", "thread_local void f(void) { }", "function definition declared ‘_Thread_local’"),
+        (
+            "D3",
+            "thread_local void f(void) { }",
+            "function definition declared ‘_Thread_local’",
+        ),
     ];
     for (tag, src, msg) in refused {
         let (out, obj) = run_object_test_flags(&format!("d808-{tag}"), src, &["-std=gnu2x"]);
         assert!(!out.status.success(), "d808 {tag}: `{src}` 该拒，却 rc=0 落产物");
         assert!(!obj.exists(), "d808 {tag}: 拒了还留下产物 {}", obj.display());
         let text = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!(
-            text.contains(msg),
-            "d808 {tag}: 没交那一句 {msg}，实得 {text}"
-        );
+        assert!(text.contains(msg), "d808 {tag}: 没交那一句 {msg}，实得 {text}");
         let _ = fs::remove_file(&obj);
     }
     // 块作用域的两臂：没写 static/extern 是 D778 那句，写了回到 invalid storage class
     for (tag, src, msg) in [
-        ("B1", "void g(void) { _Thread_local void f(void); }", "function-scope ‘f’ implicitly auto and declared ‘_Thread_local’"),
-        ("B2", "void g(void) { __thread void f(void); }", "function-scope ‘f’ implicitly auto and declared ‘__thread’"),
-        ("B3", "void g(void) { extern _Thread_local void f(void); }", "invalid storage class for function ‘f’"),
+        (
+            "B1",
+            "void g(void) { _Thread_local void f(void); }",
+            "function-scope ‘f’ implicitly auto and declared ‘_Thread_local’",
+        ),
+        (
+            "B2",
+            "void g(void) { __thread void f(void); }",
+            "function-scope ‘f’ implicitly auto and declared ‘__thread’",
+        ),
+        (
+            "B3",
+            "void g(void) { extern _Thread_local void f(void); }",
+            "invalid storage class for function ‘f’",
+        ),
     ] {
         let (out, obj) = run_object_test_flags(&format!("d808-{tag}"), src, &["-std=gnu2x"]);
         assert!(!out.status.success(), "d808 {tag}: `{src}` 该拒");
@@ -6913,21 +7138,44 @@ fn d808_tls_storage_on_function_declarator_refuses_and_lands_nothing() {
         assert!(obj.exists(), "d808 {tag}: 收了却不落产物");
         let _ = fs::remove_file(&obj);
     }
-    let (out, obj) = run_object_test_flags("d808-A8", "_Thread_local void f(void); int v;", &["-std=gnu2x"]);
+    let (out, obj) =
+        run_object_test_flags("d808-A8", "_Thread_local void f(void); int v;", &["-std=gnu2x"]);
     assert!(!out.status.success(), "d808 A8: 一条声明里的第二行也该各自问一句");
     let _ = fs::remove_file(&obj);
 
     // tag 打头那一臂（`struct S _Thread_local f(void);`）：修前本站四形 `rc=0` 落产物，
     // 根子是那条声明的说明符循环吃掉 `_Thread_local` 却不记账（同一根子的对象侧是 🔴 `D820`）。
     for (tag, src, msg) in [
-        ("T1", "struct S { int a; }; struct S _Thread_local f(void);", "invalid storage class for function ‘f’"),
-        ("T2", "struct S { int a; }; struct S __thread f(void);", "invalid storage class for function ‘f’"),
-        ("T3", "struct S { int a; }; struct S thread_local f(void);", "invalid storage class for function ‘f’"),
-        ("T4", "struct S { int a; }; struct S _Thread_local v, g(void);", "invalid storage class for function ‘g’"),
-        ("T5", "struct S { int a; }; struct S _Thread_local f(void) { return (struct S){0}; }",
-            "function definition declared ‘_Thread_local’"),
-        ("T6", "void g(void) { struct S { int a; }; struct S _Thread_local f(void); }",
-            "function-scope ‘f’ implicitly auto and declared ‘_Thread_local’"),
+        (
+            "T1",
+            "struct S { int a; }; struct S _Thread_local f(void);",
+            "invalid storage class for function ‘f’",
+        ),
+        (
+            "T2",
+            "struct S { int a; }; struct S __thread f(void);",
+            "invalid storage class for function ‘f’",
+        ),
+        (
+            "T3",
+            "struct S { int a; }; struct S thread_local f(void);",
+            "invalid storage class for function ‘f’",
+        ),
+        (
+            "T4",
+            "struct S { int a; }; struct S _Thread_local v, g(void);",
+            "invalid storage class for function ‘g’",
+        ),
+        (
+            "T5",
+            "struct S { int a; }; struct S _Thread_local f(void) { return (struct S){0}; }",
+            "function definition declared ‘_Thread_local’",
+        ),
+        (
+            "T6",
+            "void g(void) { struct S { int a; }; struct S _Thread_local f(void); }",
+            "function-scope ‘f’ implicitly auto and declared ‘_Thread_local’",
+        ),
     ] {
         let (out, obj) = run_object_test_flags(&format!("d808-{tag}"), src, &["-std=gnu2x"]);
         assert!(!out.status.success(), "d808 {tag}: `{src}` 该拒，却 rc=0 落产物");
@@ -6970,8 +7218,9 @@ fn d820_tag_first_tls_objects_land_in_tls_sections() {
         );
         let rels = readelf_relocations(&obj);
         assert!(
-            !rels.lines().any(|l| l.contains("R_X86_64_PC32")
-                && l.split_whitespace().nth(4) == Some(sym)),
+            !rels
+                .lines()
+                .any(|l| l.contains("R_X86_64_PC32") && l.split_whitespace().nth(4) == Some(sym)),
             "{tag}: TLS 符号 {sym} 被当普通对象引用（RIP 相对）：{rels}"
         );
         assert!(
@@ -7004,15 +7253,23 @@ fn d821_tls_aggregate_init_bytes_land_in_tdata() {
         let csrc = dir.join(format!("dcc-d821-{tag}-{pid}.c"));
         fs::write(&csrc, src).expect("write d821 source");
         let gobj = dir.join(format!("dcc-d821-{tag}-{pid}.gcc.o"));
-        let g = Command::new("gcc")
+        let g = host_gcc_command()
             .args(["-std=gnu2x", "-O0", "-w", "-c", "-o"])
             .arg(&gobj)
             .arg(&csrc)
             .output()
             .expect("gcc -c");
-        assert!(g.status.success(), "d821 {tag}: gcc 编不过 {}", String::from_utf8_lossy(&g.stderr));
+        assert!(
+            g.status.success(),
+            "d821 {tag}: gcc 编不过 {}",
+            String::from_utf8_lossy(&g.stderr)
+        );
         let (out, dobj) = run_object_test_flags(&format!("d821-{tag}"), src, &["-std=gnu2x"]);
-        assert!(out.status.success(), "d821 {tag}: dcc 编译失败 {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "d821 {tag}: dcc 编译失败 {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
 
         let gbytes = d821_section_bytes(&gobj);
         let dbytes = d821_section_bytes(&dobj);
@@ -7027,8 +7284,7 @@ fn d821_tls_aggregate_init_bytes_land_in_tdata() {
                 .unwrap_or_else(|| panic!("d821 {tag}: 本站没把 {name} 发进 .tdata"));
             let got = &dbytes[mine.1 as usize..(mine.1 + mine.2) as usize];
             assert_eq!(
-                got,
-                want,
+                got, want,
                 "d821 {tag}: {name} 的初值字节与 gcc 不同（本站 {:02x?} / gcc {want:02x?}）",
                 got
             );
@@ -7046,10 +7302,7 @@ fn d821_tls_aggregate_init_bytes_land_in_tdata() {
         let mut spans: Vec<(u64, u64)> = dsyms.iter().map(|(_, v, s)| (*v, *s)).collect();
         spans.sort();
         for w in spans.windows(2) {
-            assert!(
-                w[0].0 + w[0].1 <= w[1].0,
-                "d821 {tag}: TLS 对象的区间互相盖住了：{spans:?}"
-            );
+            assert!(w[0].0 + w[0].1 <= w[1].0, "d821 {tag}: TLS 对象的区间互相盖住了：{spans:?}");
         }
         let _ = fs::remove_file(&csrc);
         let _ = fs::remove_file(&gobj);
@@ -7101,7 +7354,9 @@ fn d821_tdata_syms(obj: &std::path::Path) -> Vec<(String, u64, u64)> {
         String::from_utf8_lossy(&out.stdout)
             .lines()
             .find(|l| {
-                let (Some(_), Some(b)) = (l.find('['), l.find(']')) else { return false };
+                let (Some(_), Some(b)) = (l.find('['), l.find(']')) else {
+                    return false;
+                };
                 l[b + 1..].trim_start().starts_with(".tdata")
             })
             .map(|l| {
@@ -7152,11 +7407,7 @@ fn d822_rela(obj: &std::path::Path, sec: &str) -> Vec<(u64, String, String)> {
         if f.len() < 5 || !f[0].chars().all(|c| c.is_ascii_hexdigit()) || f[0].len() < 16 {
             continue;
         }
-        rows.push((
-            u64::from_str_radix(f[0], 16).unwrap_or(0),
-            f[2].to_string(),
-            f[4..].join(""),
-        ));
+        rows.push((u64::from_str_radix(f[0], 16).unwrap_or(0), f[2].to_string(), f[4..].join("")));
     }
     rows
 }
@@ -7197,15 +7448,23 @@ fn d822_tls_pointer_initializers_land_in_rela_tdata() {
         let csrc = dir.join(format!("dcc-d822-{tag}-{pid}.c"));
         fs::write(&csrc, src).expect("write d822 source");
         let gobj = dir.join(format!("dcc-d822-{tag}-{pid}.gcc.o"));
-        let g = Command::new("gcc")
+        let g = host_gcc_command()
             .args(["-std=gnu2x", "-O0", "-w", "-c", "-o"])
             .arg(&gobj)
             .arg(&csrc)
             .output()
             .expect("gcc -c");
-        assert!(g.status.success(), "d822 {tag}: gcc 编不过 {}", String::from_utf8_lossy(&g.stderr));
+        assert!(
+            g.status.success(),
+            "d822 {tag}: gcc 编不过 {}",
+            String::from_utf8_lossy(&g.stderr)
+        );
         let (out, dobj) = run_object_test_flags(&format!("d822-{tag}"), src, &["-std=gnu2x"]);
-        assert!(out.status.success(), "d822 {tag}: dcc 编译失败 {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "d822 {tag}: dcc 编译失败 {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
 
         let grels = d822_rela(&gobj, ".rela.tdata");
         let drels = d822_rela(&dobj, ".rela.tdata");
@@ -7215,22 +7474,39 @@ fn d822_tls_pointer_initializers_land_in_rela_tdata() {
         let key = |v: &Vec<(u64, String, String)>| -> Vec<(u64, String)> {
             v.iter().map(|(o, t, _)| (*o, t.clone())).collect()
         };
-        assert_eq!(key(&drels), key(&grels), "d822 {tag}: .rela.tdata 的条目与 gcc 不同（本站 {:?} / gcc {:?}）", drels, grels);
+        assert_eq!(
+            key(&drels),
+            key(&grels),
+            "d822 {tag}: .rela.tdata 的条目与 gcc 不同（本站 {:?} / gcc {:?}）",
+            drels,
+            grels
+        );
         // `.rela.data` 里不许留下越界的条目 —— 那正是修前那一格：偏移其实是 `.tdata` 内的
         let ddata_len = d822_section_len(&dobj, ".data").unwrap_or(0);
         for (off, ty, sym) in d822_rela(&dobj, ".rela.data") {
-            assert!(off + 8 <= ddata_len.max(8), "d822 {tag}: .rela.data@{off} ({ty} {sym}) 越出 .data（{ddata_len} 字节）⇒ 记错节");
+            assert!(
+                off + 8 <= ddata_len.max(8),
+                "d822 {tag}: .rela.data@{off} ({ty} {sym}) 越出 .data（{ddata_len} 字节）⇒ 记错节"
+            );
         }
         // 交真 ld 那一档必须收（修前：`E0202 cc link failed`，宿主 `ld.bfd` 拒我们的 `.o`）
         let dexe = dir.join(format!("dcc-d822-{tag}-{pid}.x"));
-        let link = Command::new("gcc")
+        let link = host_gcc_command()
             .args(["-no-pie", "-O0", "-w", "-o"])
             .arg(&dexe)
             .arg(&dobj)
             .output();
-        assert!(link.expect("gcc -no-pie").status.success(), "d822 {tag}: 本站的 .o 交宿主 ld 被拒");
+        assert!(
+            link.expect("gcc -no-pie").status.success(),
+            "d822 {tag}: 本站的 .o 交宿主 ld 被拒"
+        );
         let run = Command::new(&dexe).output().expect("run");
-        assert_eq!(run.status.code(), Some(0), "d822 {tag}: 真 ld 那一档跑回非零（{}）", String::from_utf8_lossy(&run.stdout));
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "d822 {tag}: 真 ld 那一档跑回非零（{}）",
+            String::from_utf8_lossy(&run.stdout)
+        );
         fs::remove_file(&csrc).ok();
         fs::remove_file(&gobj).ok();
         fs::remove_file(&dobj).ok();
@@ -7259,7 +7535,8 @@ fn d822_records_its_two_open_neighbors() {
     );
     let _ = fs::remove_file(&obj);
     let block_addr = "void f(void){ _Thread_local static int xf; static int *xp = &xf; (void)xp; }\nint main(void){ return 0; }\n";
-    let (out2, obj2) = run_object_test_flags("d829-block-tls-address-refused", block_addr, &["-std=gnu2x"]);
+    let (out2, obj2) =
+        run_object_test_flags("d829-block-tls-address-refused", block_addr, &["-std=gnu2x"]);
     assert!(
         !out2.status.success() && !obj2.exists(),
         "D829 已收 ⇒ 那一形（块作用域 TLS 对象的地址）要 rc!=0 且不落产物：{}",
@@ -7275,14 +7552,17 @@ fn d822_records_its_two_open_neighbors() {
     // 🔴 `D824` **已由 `D824` 站收掉** ⇒ 这一枚本跟着改判：块作用域 `static _Thread_local`
     // 现在是一枚 `TLS` 符号、带初值落 `.tdata`（第 5 节），`.tdata` 长度按本枚宽度算。
     // 修前的脸（`OBJECT`@`.data`、`.tdata` 零长、三枚线程共用一枚）已由下面 `d824_*` 那两本反着钉住。
-    let block_tls = "void f(void){ static _Thread_local int x = 5; (void)x; }\nint main(void){ return 0; }\n";
+    let block_tls =
+        "void f(void){ static _Thread_local int x = 5; (void)x; }\nint main(void){ return 0; }\n";
     let (out, obj) = run_object_test_flags("d824-block-tls-placement", block_tls, &["-std=gnu2x"]);
     assert!(out.status.success(), "D824 编译失败：{}", String::from_utf8_lossy(&out.stderr));
     let kinds = d822_sym_kinds(&obj);
     assert!(
         // mangled 形是 `.Lsl<N>_<func>_<name>`（全下划线）：点号形会让 objtool
         // 把 `.Lsl0` 当函数名去找父函数（内核 objtool 那一轮已改）。
-        kinds.iter().any(|(n, k, sec)| k == "TLS" && sec == "5" && n.ends_with("_x")),
+        kinds
+            .iter()
+            .any(|(n, k, sec)| k == "TLS" && sec == "5" && n.ends_with("_x")),
         "D824 已收 ⇒ 块作用域 TLS 要成 `TLS`@`.tdata`（第 5 节）：{kinds:?}"
     );
     assert_eq!(
@@ -7374,7 +7654,7 @@ fn d823_tls_address_in_a_static_initializer_is_refused_exactly_like_gcc() {
         let csrc = dir.join(format!("dcc-d823-{tag}-{pid}.c"));
         fs::write(&csrc, &full).expect("write d823 source");
         let gobj = dir.join(format!("dcc-d823-{tag}-{pid}.gcc.o"));
-        let g = Command::new("gcc")
+        let g = host_gcc_command()
             .args(["-std=gnu2x", "-c", "-o"])
             .arg(&gobj)
             .arg(&csrc)
@@ -7496,7 +7776,7 @@ fn d827_sym_size(obj: &std::path::Path, name: &str) -> Option<u64> {
                 None
             }
         })
-        .last()
+        .next_back()
 }
 
 #[test]
@@ -7504,7 +7784,10 @@ fn d813_default_std_accepts_the_c23_spellings_like_the_host_gcc() {
     let forms: [(&str, &str); 5] = [
         ("thread-local-spelling", "thread_local int a; int u(void){ return a; }"),
         ("static-assert-one-arg", "static_assert(1); int main(void){ return 0; }"),
-        ("static-assert-no-message", "static_assert(1 == 1, \"ok\"); int main(void){ return 0; }"),
+        (
+            "static-assert-no-message",
+            "static_assert(1 == 1, \"ok\"); int main(void){ return 0; }",
+        ),
         ("auto-deduction", "auto x = 1; int main(void){ return x; }"),
         ("nullptr", "int *p = nullptr; int main(void){ return p != 0; }"),
     ];
@@ -7541,21 +7824,21 @@ fn d721_implicit_int_is_a_named_error_like_the_host_gcc() {
     ];
     let dir = std::env::temp_dir();
     let pid = std::process::id();
+    let legacy_severity = !host_gcc_is_15_or_newer();
     for (tag, src, col) in forms {
         let csrc = dir.join(format!("dcc-d721-{tag}-{pid}.c"));
         fs::write(&csrc, format!("{src}\n")).expect("write source");
         let gobj = dir.join(format!("dcc-d721-{tag}-{pid}.gcc.o"));
-        let g = Command::new("gcc")
+        let g = host_gcc_command()
             .args(["-std=gnu23", "-c", "-o"])
             .arg(&gobj)
             .arg(&csrc)
             .output()
             .expect("gcc -c");
-        let gfirst = d823_gcc_first_error(&String::from_utf8_lossy(&g.stderr).to_string());
-        assert!(
-            !g.status.success() && !gobj.exists(),
-            "d721 {tag}: gcc 那一侧要红且不落产物"
-        );
+        let gfirst = d823_gcc_first_error(String::from_utf8_lossy(&g.stderr).as_ref());
+        if !legacy_severity {
+            assert!(!g.status.success() && !gobj.exists(), "d721 {tag}: gcc 那一侧要红且不落产物");
+        }
         let (out, dobj) = run_object_test_flags(&format!("d721-{tag}"), src, &["-std=gnu23"]);
         let dstderr = String::from_utf8_lossy(&out.stderr).to_string();
         assert!(
@@ -7563,7 +7846,9 @@ fn d721_implicit_int_is_a_named_error_like_the_host_gcc() {
             "d721 {tag}: 本站 rc=0 收了非法程序 ⇒ {dstderr}"
         );
         let dfirst = d721_dcc_first_error(&dstderr, "E1152");
-        assert_eq!(dfirst, gfirst, "d721 {tag}: 首错的 (行:列, 文本) 与 gcc 不同\n gcc: {gfirst:?}\n dcc: {dfirst:?}\n stderr={dstderr}");
+        if !legacy_severity {
+            assert_eq!(dfirst, gfirst, "d721 {tag}: 首错的 (行:列, 文本) 与 gcc 不同\n gcc: {gfirst:?}\n dcc: {dfirst:?}\n stderr={dstderr}");
+        }
         assert_eq!(
             dfirst.map(|(_, c, _)| c),
             Some(col),
@@ -7578,9 +7863,9 @@ fn d721_implicit_int_is_a_named_error_like_the_host_gcc() {
 #[test]
 fn d721_signed_unsigned_and_permissive_still_compile() {
     for (tag, src, flags) in [
-        ("signed", "signed s; int main(void){ return 0; }","-std=gnu23"),
-        ("unsigned", "unsigned u; int main(void){ return 0; }","-std=gnu23"),
-        ("permissive", "static x; int main(void){ return 0; }","-std=gnu23"),
+        ("signed", "signed s; int main(void){ return 0; }", "-std=gnu23"),
+        ("unsigned", "unsigned u; int main(void){ return 0; }", "-std=gnu23"),
+        ("permissive", "static x; int main(void){ return 0; }", "-std=gnu23"),
     ] {
         let full = format!("{src}\n");
         let mut args: Vec<&str> = vec![flags];
@@ -7621,13 +7906,34 @@ fn d721_dcc_first_error(stderr: &str, code: &str) -> Option<(u32, u32, String)> 
 #[test]
 fn d829_block_thread_local_address_in_a_static_initializer_is_refused_like_gcc() {
     let forms: [(&str, &str); 7] = [
-        ("scalar", "void f(void){ _Thread_local static int x; static int *p = &x; (void)p; }"),
-        ("agg", "void f(void){ _Thread_local static int x; static int *tbl[1] = { &x }; (void)tbl; }"),
-        ("init", "void f(void){ static _Thread_local int x = 5; static int *p = &x; (void)p; }"),
-        ("decay", "void f(void){ _Thread_local static int arr[4]; static int *p = arr; (void)p; }"),
-        ("plus", "void f(void){ _Thread_local static int x; static int *p = &x + 1; (void)p; }"),
-        ("castint", "void f(void){ _Thread_local static int x; static long d = (long)&x; (void)d; }"),
-        ("fileshadow", "int x; void f(void){ _Thread_local static int x; static int *p = &x; (void)p; }"),
+        (
+            "scalar",
+            "void f(void){ _Thread_local static int x; static int *p = &x; (void)p; }",
+        ),
+        (
+            "agg",
+            "void f(void){ _Thread_local static int x; static int *tbl[1] = { &x }; (void)tbl; }",
+        ),
+        (
+            "init",
+            "void f(void){ static _Thread_local int x = 5; static int *p = &x; (void)p; }",
+        ),
+        (
+            "decay",
+            "void f(void){ _Thread_local static int arr[4]; static int *p = arr; (void)p; }",
+        ),
+        (
+            "plus",
+            "void f(void){ _Thread_local static int x; static int *p = &x + 1; (void)p; }",
+        ),
+        (
+            "castint",
+            "void f(void){ _Thread_local static int x; static long d = (long)&x; (void)d; }",
+        ),
+        (
+            "fileshadow",
+            "int x; void f(void){ _Thread_local static int x; static int *p = &x; (void)p; }",
+        ),
     ];
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -7636,7 +7942,7 @@ fn d829_block_thread_local_address_in_a_static_initializer_is_refused_like_gcc()
         let csrc = dir.join(format!("dcc-d829-{tag}-{pid}.c"));
         fs::write(&csrc, &full).expect("write d829 source");
         let gobj = dir.join(format!("dcc-d829-{tag}-{pid}.gcc.o"));
-        let g = Command::new("gcc")
+        let g = host_gcc_command()
             .args(["-std=gnu2x", "-c", "-o"])
             .arg(&gobj)
             .arg(&csrc)
@@ -7733,7 +8039,7 @@ fn d824_block_thread_local_lands_in_the_tls_sections() {
         assert!(
             kinds
                 .iter()
-                .any(|(n, k, sec)| k == want_kind && sec == want_sec),
+                .any(|(_n, k, sec)| k == want_kind && sec == want_sec),
             "d824 {tag}: 符号种类/落节应为 {want_kind}@{want_sec}，实际 {kinds:?}"
         );
         assert_eq!(
@@ -7741,22 +8047,15 @@ fn d824_block_thread_local_lands_in_the_tls_sections() {
             want_td,
             "d824 {tag}: .tdata 长度"
         );
-        assert_eq!(
-            d822_section_len(&obj, ".tbss").unwrap_or(0),
-            want_tb,
-            "d824 {tag}: .tbss 长度"
-        );
+        assert_eq!(d822_section_len(&obj, ".tbss").unwrap_or(0), want_tb, "d824 {tag}: .tbss 长度");
         // 交真 ld 那一档必须收（TLS 符号进 `.tbss`/`.tdata` 后重定位仍要自洽）
         let exe = dir.join(format!("dcc-d824-{tag}-{pid}.x"));
-        let link = Command::new("gcc")
+        let link = host_gcc_command()
             .args(["-no-pie", "-O0", "-w", "-pthread", "-o"])
             .arg(&exe)
             .arg(&obj)
             .output();
-        assert!(
-            link.expect("gcc link").status.success(),
-            "d824 {tag}: 本站的 .o 交宿主 ld 被拒"
-        );
+        assert!(link.expect("gcc link").status.success(), "d824 {tag}: 本站的 .o 交宿主 ld 被拒");
         let _ = fs::remove_file(&exe);
         let _ = fs::remove_file(&obj);
     }
@@ -7811,15 +8110,12 @@ int main(void){ pthread_t t1; pthread_create(&t1,0,tf,0); tf(0); pthread_join(t1
         let gsrc = dir.join(format!("dcc-d824v-{tag}-{pid}.c"));
         fs::write(&gsrc, src).expect("write gcc source");
         let gexe = dir.join(format!("dcc-d824v-{tag}-{pid}.gx"));
-        let gbuild = Command::new("gcc")
+        let gbuild = host_gcc_command()
             .args(["-std=gnu2x", "-O0", "-w", "-pthread", "-o"])
             .arg(&gexe)
             .arg(&gsrc)
             .output();
-        assert!(
-            gbuild.expect("gcc build").status.success(),
-            "d824 {tag}: gcc 编不过"
-        );
+        assert!(gbuild.expect("gcc build").status.success(), "d824 {tag}: gcc 编不过");
         let grun = Command::new(&gexe).output().expect("gcc run");
         assert_eq!(
             String::from_utf8_lossy(&grun.stdout),
@@ -7833,7 +8129,7 @@ int main(void){ pthread_t t1; pthread_create(&t1,0,tf,0); tf(0); pthread_join(t1
             String::from_utf8_lossy(&out.stderr)
         );
         let dex = dir.join(format!("dcc-d824v-{tag}-{pid}.dx"));
-        let dlink = Command::new("gcc")
+        let dlink = host_gcc_command()
             .args(["-no-pie", "-O0", "-w", "-pthread", "-o"])
             .arg(&dex)
             .arg(&obj)
@@ -7859,6 +8155,7 @@ int main(void){ pthread_t t1; pthread_create(&t1,0,tf,0); tf(0); pthread_join(t1
 fn d838_old_style_parameter_sentences_match_the_host_gcc_side_by_side() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
+    let legacy_severity = !host_gcc_is_15_or_newer();
     for (tag, src) in [
         ("def1", "int f(a) { return a; }"),
         ("def2", "int f(a, b) { return a + b; }"),
@@ -7874,7 +8171,7 @@ fn d838_old_style_parameter_sentences_match_the_host_gcc_side_by_side() {
             let csrc = dir.join(format!("dcc-d838-{tag}-{pid}.c"));
             fs::write(&csrc, format!("{src}\n")).expect("write source");
             let gobj = dir.join(format!("dcc-d838-{tag}-{pid}.gcc.o"));
-            let g = Command::new("gcc")
+            let g = host_gcc_command()
                 .args([std, "-c", "-o"])
                 .arg(&gobj)
                 .arg(&csrc)
@@ -7883,21 +8180,37 @@ fn d838_old_style_parameter_sentences_match_the_host_gcc_side_by_side() {
             let gstderr = String::from_utf8_lossy(&g.stderr).to_string();
             let (out, dobj) = run_object_test_flags(&format!("d838-{tag}-{std}"), src, &[std]);
             let dstderr = String::from_utf8_lossy(&out.stderr).to_string();
-            assert_eq!(
-                d838_gcc_diags(&gstderr),
-                d838_dcc_diags(&dstderr),
-                "d838 {tag} {std}: 两侧诊断整串不同\n gcc: {gstderr}\n dcc: {dstderr}"
-            );
-            assert_eq!(
-                g.status.success(),
-                out.status.success(),
-                "d838 {tag} {std}: rc 档不同\n gcc: {gstderr}\n dcc: {dstderr}"
-            );
-            assert_eq!(
-                gobj.exists(),
-                dobj.exists(),
-                "d838 {tag} {std}: 产物在不在不同\n gcc: {gstderr}\n dcc: {dstderr}"
-            );
+            let legacy_gap = legacy_severity
+                && matches!(
+                    tag,
+                    "def1" | "def2" | "static" | "decl" | "decl1" | "krhalf" | "nested"
+                );
+            if legacy_gap {
+                assert!(
+                    !out.status.success() && !dobj.exists(),
+                    "d838 {tag} {std}: GCC 15 基线仍要求 dcc 拒收\n gcc: {gstderr}\n dcc: {dstderr}"
+                );
+                assert!(
+                    !d838_dcc_diags(&dstderr).is_empty(),
+                    "d838 {tag} {std}: dcc 拒收但没交诊断\n{dstderr}"
+                );
+            } else {
+                assert_eq!(
+                    d838_gcc_diags(&gstderr),
+                    d838_dcc_diags(&dstderr),
+                    "d838 {tag} {std}: 两侧诊断整串不同\n gcc: {gstderr}\n dcc: {dstderr}"
+                );
+                assert_eq!(
+                    g.status.success(),
+                    out.status.success(),
+                    "d838 {tag} {std}: rc 档不同\n gcc: {gstderr}\n dcc: {dstderr}"
+                );
+                assert_eq!(
+                    gobj.exists(),
+                    dobj.exists(),
+                    "d838 {tag} {std}: 产物在不在不同\n gcc: {gstderr}\n dcc: {dstderr}"
+                );
+            }
             fs::remove_file(&csrc).ok();
             fs::remove_file(&gobj).ok();
             fs::remove_file(&dobj).ok();
@@ -7926,10 +8239,7 @@ fn d838_permissive_keeps_both_sentences_as_warnings() {
             &["-std=gnu23", "-fpermissive"],
         );
         let s = String::from_utf8_lossy(&out.stderr).to_string();
-        assert!(
-            out.status.success() && obj.exists(),
-            "d838 {tag}: `-fpermissive` 要收 ⇒ {s}"
-        );
+        assert!(out.status.success() && obj.exists(), "d838 {tag}: `-fpermissive` 要收 ⇒ {s}");
         assert!(s.contains(want), "d838 {tag}: 降档那句没出现 ⇒ {s}");
         fs::remove_file(&obj).ok();
     }
@@ -7954,12 +8264,7 @@ fn d838_gcc_diags(stderr: &str) -> Vec<(String, String, u32, u32)> {
                 if it.next().is_none() {
                     continue;
                 }
-                out.push((
-                    kind.to_string(),
-                    ascii_quotes(l[pos + pat.len()..].trim()),
-                    lin,
-                    col,
-                ));
+                out.push((kind.to_string(), ascii_quotes(l[pos + pat.len()..].trim()), lin, col));
                 break;
             }
         }
@@ -7995,7 +8300,7 @@ fn d838_dcc_diags(stderr: &str) -> Vec<(String, String, u32, u32)> {
                     } else {
                         (0, 0)
                     }
-                }
+                },
                 _ => (0, 0),
             };
             out.push((kind, ascii_quotes(&msg), lin, col));
@@ -8008,6 +8313,7 @@ fn d838_dcc_diags(stderr: &str) -> Vec<(String, String, u32, u32)> {
 fn d845_pointer_declarator_param_lists_match_the_host_gcc() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
+    let legacy_severity = !host_gcc_is_15_or_newer();
     let all: [(&str, &str, bool); 16] = [
         ("f1", "int (*fp)(a);", true),
         ("f2", "int (*fp)(a, b);", true),
@@ -8031,7 +8337,7 @@ fn d845_pointer_declarator_param_lists_match_the_host_gcc() {
             let csrc = dir.join(format!("dcc-d845-{tag}-{pid}.c"));
             fs::write(&csrc, format!("{src}\n")).expect("write source");
             let gobj = dir.join(format!("dcc-d845-{tag}-{pid}.gcc.o"));
-            let g = Command::new("gcc")
+            let g = host_gcc_command()
                 .args([std, "-c", "-o"])
                 .arg(&gobj)
                 .arg(&csrc)
@@ -8040,22 +8346,48 @@ fn d845_pointer_declarator_param_lists_match_the_host_gcc() {
             let gstderr = String::from_utf8_lossy(&g.stderr).to_string();
             let (out, dobj) = run_object_test_flags(&format!("d845-{tag}-{std}"), src, &[std]);
             let dstderr = String::from_utf8_lossy(&out.stderr).to_string();
-            assert_eq!(
-                g.status.success(),
-                out.status.success(),
-                "d845 {tag} {std}: rc 档不同\n gcc: {gstderr}\n dcc: {dstderr}"
-            );
-            assert_eq!(
-                gobj.exists(),
-                dobj.exists(),
-                "d845 {tag} {std}: 产物在不在不同\n gcc: {gstderr}\n dcc: {dstderr}"
-            );
-            if seq_same {
-                assert_eq!(
-                    d838_gcc_diags(&gstderr),
-                    d838_dcc_diags(&dstderr),
-                    "d845 {tag} {std}: 两侧诊断整串不同\n gcc: {gstderr}\n dcc: {dstderr}"
+            let legacy_gap = legacy_severity
+                && matches!(
+                    tag,
+                    "f1" | "f2"
+                        | "f4"
+                        | "f6"
+                        | "f7"
+                        | "f9"
+                        | "f11"
+                        | "f12"
+                        | "f22"
+                        | "f23"
+                        | "f8"
+                        | "g20"
                 );
+            if legacy_gap {
+                assert!(
+                    !out.status.success() && !dobj.exists(),
+                    "d845 {tag} {std}: GCC 15 基线仍要求 dcc 拒收\n gcc: {gstderr}\n dcc: {dstderr}"
+                );
+                assert!(
+                    !d838_dcc_diags(&dstderr).is_empty(),
+                    "d845 {tag} {std}: dcc 拒收但没交诊断\n{dstderr}"
+                );
+            } else {
+                assert_eq!(
+                    g.status.success(),
+                    out.status.success(),
+                    "d845 {tag} {std}: rc 档不同\n gcc: {gstderr}\n dcc: {dstderr}"
+                );
+                assert_eq!(
+                    gobj.exists(),
+                    dobj.exists(),
+                    "d845 {tag} {std}: 产物在不在不同\n gcc: {gstderr}\n dcc: {dstderr}"
+                );
+                if seq_same {
+                    assert_eq!(
+                        d838_gcc_diags(&gstderr),
+                        d838_dcc_diags(&dstderr),
+                        "d845 {tag} {std}: 两侧诊断整串不同\n gcc: {gstderr}\n dcc: {dstderr}"
+                    );
+                }
             }
             fs::remove_file(&csrc).ok();
             fs::remove_file(&gobj).ok();
@@ -8126,7 +8458,7 @@ fn d849_paired_identifier_params_are_refused_like_the_host_gcc() {
             let csrc = dir.join(format!("dcc-d849-{tag}-{pid}.c"));
             fs::write(&csrc, format!("{src}\n")).expect("write source");
             let gobj = dir.join(format!("dcc-d849-{tag}-{pid}.gcc.o"));
-            let g = Command::new("gcc")
+            let g = host_gcc_command()
                 .args(flags.iter().map(|s| s.to_string()).collect::<Vec<_>>())
                 .args(["-c", "-o"])
                 .arg(&gobj)
@@ -8153,11 +8485,7 @@ fn d849_paired_identifier_params_are_refused_like_the_host_gcc() {
                 gfirst.as_ref().map(|(l, c, _)| (*l, *c)),
                 "d849 {tag} {flags:?}: 首错落点不同 ⇒ gcc {gfirst:?} / dcc {dfirst:?}"
             );
-            assert_eq!(
-                dfirst.as_ref().map(|(_, c, _)| *c),
-                Some(col),
-                "d849 {tag} 列应在 {col}"
-            );
+            assert_eq!(dfirst.as_ref().map(|(_, c, _)| *c), Some(col), "d849 {tag} 列应在 {col}");
             fs::remove_file(&csrc).ok();
             fs::remove_file(&gobj).ok();
             fs::remove_file(&dobj).ok();
@@ -8169,6 +8497,7 @@ fn d849_paired_identifier_params_are_refused_like_the_host_gcc() {
 fn d805_implicit_function_declaration_matches_the_host_gcc() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
+    let legacy_severity = !host_gcc_is_15_or_newer();
     // 第四枚位 = 这一形能不能比 `rc`/产物。`chain` 那一形原来因为 🔴 `D851`（本站不拒非可调用的
     // 被调用者）连 `rc` 都差一档；那一格落地后实测四组旗都 `rc=1` 且两侧都不落产物 ⇒ `rc` 现在能比，
     // 只有句串还不能比（⚪ 中止顺序那一格：`-std=gnu23`/`gnu11`/`gnu17` 三档本站的 `E0017` 先中止、
@@ -8179,12 +8508,27 @@ fn d805_implicit_function_declaration_matches_the_host_gcc() {
         ("stmt", "int main(void){ undef_fn(1); return 0; }", true, true),
         ("two", "int main(void){ return undef_fn(1) + second_fn(2); }", true, true),
         ("dup", "int main(void){ undef_fn(1); return undef_fn(2); }", false, true),
-        ("declfirst", "int f(int a){ return a; } int main(void){ return f(1); }", true, true),
-        ("latedef", "int main(void){ return g(1); } int g(int a){ return a; }", true, true),
+        (
+            "declfirst",
+            "int f(int a){ return a; } int main(void){ return f(1); }",
+            true,
+            true,
+        ),
+        (
+            "latedef",
+            "int main(void){ return g(1); } int g(int a){ return a; }",
+            true,
+            true,
+        ),
         ("assign", "int main(void){ long q = undef_fn(1); return 0; }", true, true),
         ("chain", "int main(void){ return undef_fn(1)(\"x\"); }", false, true),
         ("bound", "int main(void){ int arr[undef_fn(1)]; return 0; }", true, true),
-        ("secondfn", "int main(void){ return 0; } void h(void){ undef_fn(1); }", true, true),
+        (
+            "secondfn",
+            "int main(void){ return 0; } void h(void){ undef_fn(1); }",
+            true,
+            true,
+        ),
     ];
     for (tag, src, seq_same, rc_same) in all {
         for flags in [
@@ -8196,8 +8540,12 @@ fn d805_implicit_function_declaration_matches_the_host_gcc() {
             let csrc = dir.join(format!("dcc-d805-{tag}-{pid}.c"));
             fs::write(&csrc, format!("{src}\n")).expect("write source");
             let gobj = dir.join(format!("dcc-d805-{tag}-{pid}.gcc.o"));
-            let g = Command::new("gcc")
-                .args(flags.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            let mut g = host_gcc_command();
+            g.args(flags.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+            if legacy_severity && !flags.contains(&"-fpermissive") {
+                g.args(["-Werror=implicit-function-declaration"]);
+            }
+            let g = g
                 .args(["-c", "-o"])
                 .arg(&gobj)
                 .arg(&csrc)
@@ -8218,7 +8566,20 @@ fn d805_implicit_function_declaration_matches_the_host_gcc() {
                     "d805 {tag} {flags:?}: 产物在不在不同\n gcc: {gs}\n dcc: {ds}"
                 );
             }
-            if seq_same {
+            let legacy_implicit = legacy_severity
+                && !flags.contains(&"-fpermissive")
+                && matches!(
+                    tag,
+                    "value"
+                        | "noargs"
+                        | "stmt"
+                        | "two"
+                        | "assign"
+                        | "bound"
+                        | "secondfn"
+                        | "latedef"
+                );
+            if seq_same && !legacy_implicit {
                 assert_eq!(
                     d838_gcc_diags(&gs),
                     d838_dcc_diags(&ds),
@@ -8233,13 +8594,16 @@ fn d805_implicit_function_declaration_matches_the_host_gcc() {
 }
 
 fn d851_drop_notes(v: Vec<(String, String, u32, u32)>) -> Vec<(String, String, u32, u32)> {
-    v.into_iter().filter(|(kind, _, _, _)| kind != "note").collect()
+    v.into_iter()
+        .filter(|(kind, _, _, _)| kind != "note")
+        .collect()
 }
 
 #[test]
 fn d851_called_object_sentences_match_the_host_gcc_side_by_side() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
+    let legacy_severity = !host_gcc_is_15_or_newer();
     let forms: [(&str, &str); 26] = [
         ("P1", "int main(void){ int x; return x(1); }"),
         ("P2", "int main(void){ char *s; return s(1); }"),
@@ -8277,16 +8641,19 @@ fn d851_called_object_sentences_match_the_host_gcc_side_by_side() {
             let csrc = dir.join(format!("dcc-d851-{tag}-{pid}.c"));
             fs::write(&csrc, format!("{src}\n")).expect("write source");
             let gobj = dir.join(format!("dcc-d851-{tag}-{pid}.gcc.o"));
-            let g = Command::new("gcc")
-                .args(&flags)
+            let mut g = host_gcc_command();
+            g.args(&flags);
+            if legacy_severity && flags.len() == 1 && flags[0] == "-std=gnu23" {
+                g.args(["-Werror=implicit-function-declaration"]);
+            }
+            let g = g
                 .args(["-c", "-o"])
                 .arg(&gobj)
                 .arg(&csrc)
                 .output()
                 .expect("gcc -c");
             let gs = String::from_utf8_lossy(&g.stderr).to_string();
-            let (out, dobj) =
-                run_object_test_flags(&format!("d851-{tag}-{flags:?}"), src, &flags);
+            let (out, dobj) = run_object_test_flags(&format!("d851-{tag}-{flags:?}"), src, &flags);
             let ds = String::from_utf8_lossy(&out.stderr).to_string();
             assert_eq!(
                 g.status.success(),
@@ -8301,7 +8668,9 @@ fn d851_called_object_sentences_match_the_host_gcc_side_by_side() {
             let aborted_first = !flags.contains(&"-fpermissive")
                 && flags.contains(&"-std=gnu23")
                 && matches!(tag, "P5" | "R5");
-            if !aborted_first {
+            let legacy_implicit =
+                legacy_severity && flags.len() == 1 && flags[0] == "-std=gnu23" && tag == "R1";
+            if !aborted_first && !legacy_implicit {
                 let gv = d851_drop_notes(d838_gcc_diags(&gs));
                 let dv = d838_dcc_diags(&ds);
                 if tag == "P12" {
@@ -8327,47 +8696,47 @@ fn d742_value_position_identifier_is_refused_like_the_host_gcc() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
     let forms: [(&str, &str, bool, bool); 35] = [
-        ("B1", "int arr[(1,2)];", true, true), // SAME
-        ("A1", "int k = 2; int v = k;", true, true), // SAME
-        ("A2", "int k = 2; int v = k + 1;", true, false), // COL-DIFF
-        ("A3", "int k = 2; int v = (int) k;", true, true), // SAME
+        ("B1", "int arr[(1,2)];", true, true),                 // SAME
+        ("A1", "int k = 2; int v = k;", true, true),           // SAME
+        ("A2", "int k = 2; int v = k + 1;", true, false),      // COL-DIFF
+        ("A3", "int k = 2; int v = (int) k;", true, true),     // SAME
         ("A4", "int k = 2; int arr[1] = { k };", true, false), // COL-DIFF
-        ("A5", "extern int e; int v = e;", true, true), // SAME
-        ("A6", "static int s; int v = s;", true, true), // SAME
-        ("A7", "int k = 2; int v = { k };", true, false), // COL-DIFF
-        ("A8", "const int k = 1; int v = k;", true, true), // SAME
+        ("A5", "extern int e; int v = e;", true, true),        // SAME
+        ("A6", "static int s; int v = s;", true, true),        // SAME
+        ("A7", "int k = 2; int v = { k };", true, false),      // COL-DIFF
+        ("A8", "const int k = 1; int v = k;", true, true),     // SAME
         ("A9", "static const int k = 1; int v = k;", true, true), // SAME
         ("A10", "int k = 2; int v = k ? 3 : 4;", true, false), // COL-DIFF
         ("A11", "int k = 2; int arr[2] = { 0, k };", true, false), // COL-DIFF
-        ("A12", "int k = 2; int v = -k;", true, true), // SAME
+        ("A12", "int k = 2; int v = -k;", true, true),         // SAME
         ("X1", r#"int f(void); int v = f;"#, false, false), // rc 也不许比：那一格归 ⚪ D737 + 🔴 D740
-        ("X2", "int g; int *p = &g;", true, true), // SAME
-        ("X3", "int arr[4]; int *p = arr;", true, true), // SAME
-        ("X4", "enum { N = 5 }; int v = N;", true, true), // SAME
-        ("X5", "int v = sizeof(int);", true, true), // SAME
-        ("X6", r#"const char *s = "xy";"#, true, true), // SAME
+        ("X2", "int g; int *p = &g;", true, true),          // SAME
+        ("X3", "int arr[4]; int *p = arr;", true, true),    // SAME
+        ("X4", "enum { N = 5 }; int v = N;", true, true),   // SAME
+        ("X5", "int v = sizeof(int);", true, true),         // SAME
+        ("X6", r#"const char *s = "xy";"#, true, true),     // SAME
         ("X7", "static int q = 1; static int r = q;", true, true), // SAME
-        ("X8", "int v = (int){2};", true, true), // SAME
+        ("X8", "int v = (int){2};", true, true),            // SAME
         ("C1", "struct S { int f; } s; int v = s.f;", true, true), // SAME
-        ("C2", "int arr[4]; int v = arr[1];", true, true), // SAME
+        ("C2", "int arr[4]; int v = arr[1];", true, true),  // SAME
         ("C3", "int k = 2; int *p = &k; int v = *p;", true, true), // SAME
         ("C4", "int k = 2; int v = k, w = k;", true, true), // SAME
         ("C5", "int k = 2; int arr[2] = { k, k };", false, false), // 少一句：归 ⚪ D855
         ("C6", "int k = 2; static int v = k;", true, true), // SAME
-        ("C7", "int k = 2; int v = k << 1;", true, false), // COL-DIFF
+        ("C7", "int k = 2; int v = k << 1;", true, false),  // COL-DIFF
         ("C8", r#"int k = 2; char *s = "a" + k;"#, true, false), // COL-DIFF
         ("C9", "const int k = 1; int arr[k]; int v = 3;", true, true), // SAME
         ("C10", "int k = 2; struct T { int a; } t = { k };", true, false), // COL-DIFF
         ("C11", "extern int e; int *p = &e; int v = e;", true, true), // SAME
         ("C12", "int k = 2; long v = (long) k;", true, true), // SAME
-        ("C13", "int f(void); int v = f();", true, true), // SAME
+        ("C13", "int f(void); int v = f();", true, true),   // SAME
         ("C14", "int k = 2; _Alignas(k) int v;", true, true), // SAME
     ];
     for (tag, src, text_ok, pos_ok) in forms {
         let csrc = dir.join(format!("dcc-d742-{tag}-{pid}.c"));
         fs::write(&csrc, format!("{src}\n")).expect("write source");
         let gobj = dir.join(format!("dcc-d742-{tag}-{pid}.gcc.o"));
-        let g = Command::new("gcc")
+        let g = host_gcc_command()
             .args(["-std=gnu23", "-c"])
             .arg(&csrc)
             .arg("-o")
@@ -8428,27 +8797,75 @@ fn d742_block_scope_static_initializers_match_the_host_gcc() {
     let pid = std::process::id();
     let forms: [(&str, &str, bool, bool, bool); 22] = [
         ("R1", "void f(void){ static int g; static int h = g; }", true, true, true), // SAME
-        ("R2", "void f(void){ int g; static int h = g; }", true, true, true), // SAME
+        ("R2", "void f(void){ int g; static int h = g; }", true, true, true),        // SAME
         ("R3", "void f(void){ extern int e; static int h = e; }", true, true, true), // SAME
-        ("R4", "int g; void f(void){ static int h = g; }", true, true, true), // SAME
-        ("R5", "void f(void){ static int g = 5; static int h = g + 1; }", true, true, false), // COL-DIFF
+        ("R4", "int g; void f(void){ static int h = g; }", true, true, true),        // SAME
+        (
+            "R5",
+            "void f(void){ static int g = 5; static int h = g + 1; }",
+            true,
+            true,
+            false,
+        ), // COL-DIFF
         ("R6", "void f(void){ static int g; static int h = -g; }", true, true, true), // SAME
         ("R7", "void f(void){ static int g; static long h = (long)g; }", true, true, true), // SAME
-        ("R8", "void f(void){ static int g; static int arr[2] = { g, 1 }; }", true, true, false), // COL-DIFF + 少一枚 note
-        ("R9", "void f(int p){ static int h = p; }", true, true, true), // SAME
-        ("R10", "const int k = 1; void f(void){ int k; static int h = k; }", true, true, true), // SAME
-        ("R11", "int g; void f(void){ static int h = g; static int *p = &g; }", true, true, true), // SAME
-        ("R12", "_Thread_local int ta; void f(void){ static int *tbl[2] = { &ta, 0 }; }", true, true, true), // 只差一枚 note
+        (
+            "R8",
+            "void f(void){ static int g; static int arr[2] = { g, 1 }; }",
+            true,
+            true,
+            false,
+        ), // COL-DIFF + 少一枚 note
+        ("R9", "void f(int p){ static int h = p; }", true, true, true),              // SAME
+        (
+            "R10",
+            "const int k = 1; void f(void){ int k; static int h = k; }",
+            true,
+            true,
+            true,
+        ), // SAME
+        (
+            "R11",
+            "int g; void f(void){ static int h = g; static int *p = &g; }",
+            true,
+            true,
+            true,
+        ), // SAME
+        (
+            "R12",
+            "_Thread_local int ta; void f(void){ static int *tbl[2] = { &ta, 0 }; }",
+            true,
+            true,
+            true,
+        ), // 只差一枚 note
         ("R14", "void f(void){ int a[4]; static int h = a[0]; }", true, true, true), // SAME
-        ("E1", "void f(void){ static int h = 5; }", true, true, true), // SAME
+        ("E1", "void f(void){ static int h = 5; }", true, true, true),               // SAME
         ("E2", "enum { E = 3 }; void f(void){ static int h = E; }", true, true, true), // SAME
-        ("E3", "void f(void){ static const int k = 1; static int h = k; }", true, true, true), // SAME
-        ("E4", "int g; void f(void){ static int *p = &g; }", true, true, true), // SAME
-        ("E5", "int f2(void); void f(void){ static int (*fp)(void) = f2; }", true, true, true), // SAME
-        ("E6", "void f(void){ static int arr[4]; static int *p = arr; }", true, true, true), // SAME
+        (
+            "E3",
+            "void f(void){ static const int k = 1; static int h = k; }",
+            true,
+            true,
+            true,
+        ), // SAME
+        ("E4", "int g; void f(void){ static int *p = &g; }", true, true, true),      // SAME
+        (
+            "E5",
+            "int f2(void); void f(void){ static int (*fp)(void) = f2; }",
+            true,
+            true,
+            true,
+        ), // SAME
+        (
+            "E6",
+            "void f(void){ static int arr[4]; static int *p = arr; }",
+            true,
+            true,
+            true,
+        ), // SAME
         ("E7", "constexpr int c = 7; void f(void){ static int h = c; }", true, true, true), // 只在 gnu23 比
-        ("E8", "void f(void){ static int h = (int){2}; }", true, true, true), // SAME
-        ("E9", "void f(void){ static int h; static int *p = &h; }", true, true, true), // SAME
+        ("E8", "void f(void){ static int h = (int){2}; }", true, true, true),               // SAME
+        ("E9", "void f(void){ static int h; static int *p = &h; }", true, true, true),      // SAME
     ];
     for (tag, src, rc_ok, text_ok, pos_ok) in forms {
         for std in ["-std=gnu23", "-std=gnu89"] {
@@ -8458,7 +8875,7 @@ fn d742_block_scope_static_initializers_match_the_host_gcc() {
             let csrc = dir.join(format!("dcc-d742blk-{tag}-{std}-{pid}.c"));
             fs::write(&csrc, format!("{src}\n")).expect("write source");
             let gobj = dir.join(format!("dcc-d742blk-{tag}-{std}-{pid}.gcc.o"));
-            let g = Command::new("gcc")
+            let g = host_gcc_command()
                 .arg(std)
                 .args(["-c", "-o"])
                 .arg(&gobj)
@@ -8541,125 +8958,135 @@ fn d828_undeclared_identifiers_match_the_host_gcc_three_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
     let forms: &[(&str, &str)] = &[
-        ("R1", "int f(void){ return zz; }"), // SAME × 三档
-        ("R2", "int f(void){ return zz + yy; }"), // SAME × 三档
-        ("R3", "void f(void){ int y = zz; (void)y; }"), // SAME × 三档
-        ("R4", "void f(void){ zz = 5; }"), // SAME × 三档
-        ("R5", "int f(void){ return sizeof zz; }"), // SAME × 三档
-        ("R6", "int f(void){ return (int) zz; }"), // SAME × 三档
+        ("R1", "int f(void){ return zz; }"),              // SAME × 三档
+        ("R2", "int f(void){ return zz + yy; }"),         // SAME × 三档
+        ("R3", "void f(void){ int y = zz; (void)y; }"),   // SAME × 三档
+        ("R4", "void f(void){ zz = 5; }"),                // SAME × 三档
+        ("R5", "int f(void){ return sizeof zz; }"),       // SAME × 三档
+        ("R6", "int f(void){ return (int) zz; }"),        // SAME × 三档
         ("R7", "int f(void){ return unknowntable[0]; }"), // SAME × 三档
-        ("R8", "void f(void){ int a[zz]; (void)a; }"), // SAME × 三档
-        ("R9", "int f(void){ return zz ? 1 : 2; }"), // SAME × 三档
+        ("R8", "void f(void){ int a[zz]; (void)a; }"),    // SAME × 三档
+        ("R9", "int f(void){ return zz ? 1 : 2; }"),      // SAME × 三档
         ("R12", "void f(void){ int arr[2]; arr[zz] = 1; }"), // SAME × 三档
-        ("R14", "int *q = &zz;"), // SAME × 三档
-        ("R15", "int g = zz;"), // SAME × 三档
-        ("R16", "int *r = &g2; int g2;"), // SAME × 三档
-        ("R17", "int v = zz; int f(void){ return v; }"), // SAME × 三档
-        ("R18", "enum { E = zz };"), // SAME × 三档
-        ("R21", "void gx(void){ _Thread_local static int x; } void f(void){ static int *p = &x; }"), // SAME × 三档
+        ("R14", "int *q = &zz;"),                         // SAME × 三档
+        ("R15", "int g = zz;"),                           // SAME × 三档
+        ("R16", "int *r = &g2; int g2;"),                 // SAME × 三档
+        ("R17", "int v = zz; int f(void){ return v; }"),  // SAME × 三档
+        ("R18", "enum { E = zz };"),                      // SAME × 三档
+        (
+            "R21",
+            "void gx(void){ _Thread_local static int x; } void f(void){ static int *p = &x; }",
+        ), // SAME × 三档
         ("R22", "int f(void){ return (int[]){zz}[0]; }"), // SAME × 三档
-        ("R23", "struct S { int a; } s = { zz };"), // SAME × 三档
-        ("R24", "int f(void){ int i = zz; return i; }"), // SAME × 三档
-        ("X1", "void f(void){ zz(1); }"), // SAME × 三档
-        ("X2", "int f(void){ return unknownfn(); }"), // SAME × 三档
+        ("R23", "struct S { int a; } s = { zz };"),       // SAME × 三档
+        ("R24", "int f(void){ int i = zz; return i; }"),  // SAME × 三档
+        ("X1", "void f(void){ zz(1); }"),                 // SAME × 三档
+        ("X2", "int f(void){ return unknownfn(); }"),     // SAME × 三档
         ("E1", "typedef int T; T f(void){ T x = 1; return x; }"), // SAME × 三档
         ("E2", "struct S { int a; }; struct S s = {1}; int f(void){ return s.a; }"), // SAME × 三档
         ("E3", "enum Color { RED }; int f(void){ return RED; }"), // SAME × 三档
         ("E4", "int f(void){ goto done; done: return 1; }"), // SAME × 三档
-        ("E5", "int f(int x){ return x; }"), // SAME × 三档
+        ("E5", "int f(int x){ return x; }"),              // SAME × 三档
         ("E6", "static int s = 1; int f(void){ return s; }"), // SAME × 三档
-        ("E7", "extern int e; int *p = &e;"), // SAME × 三档
+        ("E7", "extern int e; int *p = &e;"),             // SAME × 三档
         ("E8", "void f(void){ const char *s = __func__; (void)s; }"), // SAME × 三档
         ("E9", "int f(void){ return __builtin_abs(-1); }"), // SAME × 三档
         ("E10", "int f(void){ typeof(int) x = 1; return x; }"), // SAME × 三档
         ("E11", "int g; void f(void){ int g; (void)g; return; }"), // SAME × 三档
         ("E12", "int arr[3]; int f(void){ return arr[1]; }"), // SAME × 三档
-        ("E13", "int f(void){ return __LINE__ > 0; }"), // SAME × 三档
+        ("E13", "int f(void){ return __LINE__ > 0; }"),   // SAME × 三档
         ("E14", "union U { int i; }; int f(void){ union U u; u.i = 2; return u.i; }"), // SAME × 三档
         ("E15", "_Thread_local int t; int *p = &t; int f(void){ return t; }"), // SAME × 三档
         ("E16", "int f(void){ int i; for (i = 0; i < 3; i++) {} return i; }"), // SAME × 三档
-        ("E17", "void f(void) __attribute__((weak)); void f(void){ }"), // SAME × 三档
-        ("E18", "int main(void){ return 0; }"), // SAME × 三档
+        ("E17", "void f(void) __attribute__((weak)); void f(void){ }"),        // SAME × 三档
+        ("E18", "int main(void){ return 0; }"),                                // SAME × 三档
         ("E19", "void f(void){ switch(1){ case 1: break; default: break; } }"), // SAME × 三档
-        ("E20", "int f(void){ return sizeof(long); }"), // SAME × 三档
-        ("E21", "void f(void){ int a; int *b = &a; *b = 1; return; }"), // SAME × 三档
-        ("E22", "__int128 x; int f(void){ return 1; }"), // SAME × 三档
-        ("E23", r#"__asm__("nop"); int f(void){ return 1; }"#), // SAME × 三档
-        ("E24", "int f(void){ extern int q; return q; }"), // SAME × 三档
-        ("E25", "struct S { int a, b; } ss; int f(void){ return ss.b; }"), // SAME × 三档
-        ("E26", "int f(void){ return __atomic_load_n(&(int){1}, 0); }"), // SAME × 三档
-        ("E27", "void f(void){ __sync_synchronize(); }"), // SAME × 三档
-        ("E28", "int f(void){ static int s; return s; }"), // SAME × 三档
-        ("E29", "int f(void){ int arr[2][3]; return arr[1][2]; }"), // SAME × 三档
+        ("E20", "int f(void){ return sizeof(long); }"),                        // SAME × 三档
+        ("E21", "void f(void){ int a; int *b = &a; *b = 1; return; }"),        // SAME × 三档
+        ("E22", "__int128 x; int f(void){ return 1; }"),                       // SAME × 三档
+        ("E23", r#"__asm__("nop"); int f(void){ return 1; }"#),                // SAME × 三档
+        ("E24", "int f(void){ extern int q; return q; }"),                     // SAME × 三档
+        ("E25", "struct S { int a, b; } ss; int f(void){ return ss.b; }"),     // SAME × 三档
+        ("E26", "int f(void){ return __atomic_load_n(&(int){1}, 0); }"),       // SAME × 三档
+        ("E27", "void f(void){ __sync_synchronize(); }"),                      // SAME × 三档
+        ("E28", "int f(void){ static int s; return s; }"),                     // SAME × 三档
+        ("E29", "int f(void){ int arr[2][3]; return arr[1][2]; }"),            // SAME × 三档
         ("E30", "struct S { int a; }; int f(void){ struct S s; return s.a; }"), // SAME × 三档
-        ("N1", "int f(void){ return zz + zz; }"), // SAME × 三档
-        ("N2", "int f(void){ return zz; } int g(void){ return zz; }"), // SAME × 三档
-        ("N3", "int v1 = zz; int v2 = zz;"), // SAME × 三档
-        ("N4", "int v1 = zz; int v2 = yy;"), // SAME × 三档
-        ("N5", "int f(void){ return zz; } int g(void){ return yy; }"), // SAME × 三档
-        ("N6", "void f(void){ goto lab2; lab2: return; }"), // SAME × 三档
-        ("N8", "int f(void){ return zz + zz + yy; }"), // SAME × 三档
-        ("N10", "int f(void){ return (zz ? 1 : zz); }"), // SAME × 三档
-        ("N11", "void f(void){ int zz; return; } int g(void){ return zz; }"), // SAME × 三档
-        ("N12", "int f(void){ return arr[zz]; } int arr[4];"), // SAME × 三档
-        ("N13", "int arr[4]; int f(void){ return arr[zz]; }"), // SAME × 三档
-        ("N14", "void f(void){ int a[zz]; }"), // SAME × 三档
-        ("N16", "int v = (int) unknown_type;"), // SAME × 三档
-        ("N17", "void f(void){ zz; }"), // SAME × 三档
-        ("N18", "int f(void){ return -zz; }"), // SAME × 三档
-        ("N19", "int f(void){ return zz++; }"), // SAME × 三档
-        ("N20", "void f(void){ zz++; }"), // SAME × 三档
-        ("N21", "int f(void){ return 1 + 2 * zz; }"), // SAME × 三档
-        ("N23", "int v = zz, w = yy;"), // SAME × 三档
-        ("N24", "typedef int T; T f(void){ T x = zz; return x; }"), // SAME × 三档
-        ("N26", "void f(void){ switch(zz){ case 1: break; } }"), // SAME × 三档
-        ("N27", "int f(void){ return &(int){zz}; }"), // SAME × 三档
-        ("N29", "int f(void){ return __builtin_expect(zz, 0); }"), // SAME × 三档
-        ("N31", "int v1 = zz; int v2 = zz; int f(void){ return zz; }"), // SAME × 三档
-        ("N32", "int f(void){ return zz; } int g(void){ return zz; } int h(void){ return zz; }"), // SAME × 三档
-        ("N33", "void f(void){ extern int q; q = 1; }"), // SAME × 三档
+        ("N1", "int f(void){ return zz + zz; }"),                              // SAME × 三档
+        ("N2", "int f(void){ return zz; } int g(void){ return zz; }"),         // SAME × 三档
+        ("N3", "int v1 = zz; int v2 = zz;"),                                   // SAME × 三档
+        ("N4", "int v1 = zz; int v2 = yy;"),                                   // SAME × 三档
+        ("N5", "int f(void){ return zz; } int g(void){ return yy; }"),         // SAME × 三档
+        ("N6", "void f(void){ goto lab2; lab2: return; }"),                    // SAME × 三档
+        ("N8", "int f(void){ return zz + zz + yy; }"),                         // SAME × 三档
+        ("N10", "int f(void){ return (zz ? 1 : zz); }"),                       // SAME × 三档
+        ("N11", "void f(void){ int zz; return; } int g(void){ return zz; }"),  // SAME × 三档
+        ("N12", "int f(void){ return arr[zz]; } int arr[4];"),                 // SAME × 三档
+        ("N13", "int arr[4]; int f(void){ return arr[zz]; }"),                 // SAME × 三档
+        ("N14", "void f(void){ int a[zz]; }"),                                 // SAME × 三档
+        ("N16", "int v = (int) unknown_type;"),                                // SAME × 三档
+        ("N17", "void f(void){ zz; }"),                                        // SAME × 三档
+        ("N18", "int f(void){ return -zz; }"),                                 // SAME × 三档
+        ("N19", "int f(void){ return zz++; }"),                                // SAME × 三档
+        ("N20", "void f(void){ zz++; }"),                                      // SAME × 三档
+        ("N21", "int f(void){ return 1 + 2 * zz; }"),                          // SAME × 三档
+        ("N23", "int v = zz, w = yy;"),                                        // SAME × 三档
+        ("N24", "typedef int T; T f(void){ T x = zz; return x; }"),            // SAME × 三档
+        ("N26", "void f(void){ switch(zz){ case 1: break; } }"),               // SAME × 三档
+        ("N27", "int f(void){ return &(int){zz}; }"),                          // SAME × 三档
+        ("N29", "int f(void){ return __builtin_expect(zz, 0); }"),             // SAME × 三档
+        ("N31", "int v1 = zz; int v2 = zz; int f(void){ return zz; }"),        // SAME × 三档
+        (
+            "N32",
+            "int f(void){ return zz; } int g(void){ return zz; } int h(void){ return zz; }",
+        ), // SAME × 三档
+        ("N33", "void f(void){ extern int q; q = 1; }"),                       // SAME × 三档
         ("N34", "void f(void){ static int s; s = 1; } int g(void){ return s; }"), // SAME × 三档
-        ("N35", "int f(void){ return zz + zz + yy + zz; }"), // SAME × 三档
-        ("N36", "int arr[4]; int f(void){ return arr[zz] + arr[yy]; }"), // SAME × 三档
-        ("N37", "void f(void){ goto a; goto b; goto a; a: b: return; }"), // SAME × 三档
-        ("N39", "int v = 1; int f(void){ return v + zz; }"), // SAME × 三档
-        ("N41", "int f(void){ return zz; } int v = zz;"), // SAME × 三档
-        ("N42", "void f(void){ g2 = x; int x; (void)g2; } int g2;"), // SAME × 三档
-        ("N43", "void f(void){ { int x; } x = 1; }"), // SAME × 三档
+        ("N35", "int f(void){ return zz + zz + yy + zz; }"),                   // SAME × 三档
+        ("N36", "int arr[4]; int f(void){ return arr[zz] + arr[yy]; }"),       // SAME × 三档
+        ("N37", "void f(void){ goto a; goto b; goto a; a: b: return; }"),      // SAME × 三档
+        ("N39", "int v = 1; int f(void){ return v + zz; }"),                   // SAME × 三档
+        ("N41", "int f(void){ return zz; } int v = zz;"),                      // SAME × 三档
+        ("N42", "void f(void){ g2 = x; int x; (void)g2; } int g2;"),           // SAME × 三档
+        ("N43", "void f(void){ { int x; } x = 1; }"),                          // SAME × 三档
         ("N44", "int v = zz; int f(void){ return zz; } int g(void){ return yy; }"), // SAME × 三档
-        ("N46", "struct S {int a;}; int v = S;"), // SAME × 三档
-        ("N47", "enum E2 { A1 }; int v = E2;"), // SAME × 三档
-        ("N51", "int f(void){ a: return 1; return a; }"), // SAME × 三档
-        ("N52", "int f(void){ int x = 1; { int y = x; } return y; }"), // SAME × 三档
-        ("N53", "void f(void){ int x; { x = 1; int y; } y = 2; }"), // SAME × 三档
-        ("N54", "int v = T2; typedef int T2;"), // SAME × 三档
+        ("N46", "struct S {int a;}; int v = S;"),                              // SAME × 三档
+        ("N47", "enum E2 { A1 }; int v = E2;"),                                // SAME × 三档
+        ("N51", "int f(void){ a: return 1; return a; }"),                      // SAME × 三档
+        ("N52", "int f(void){ int x = 1; { int y = x; } return y; }"),         // SAME × 三档
+        ("N53", "void f(void){ int x; { x = 1; int y; } y = 2; }"),            // SAME × 三档
+        ("N54", "int v = T2; typedef int T2;"),                                // SAME × 三档
         ("N55", "struct Q { int m; }; int f(void){ struct Q q; return q.m; }"), // SAME × 三档
-        ("N56", "int f(void){ return 1 + sizeof zz; }"), // SAME × 三档
-        ("N57", "void f(void){ int arr[2]; arr[zz2] = 1; arr[zz2] = 2; }"), // SAME × 三档
-        ("N58", "int h(void){ return zz; } int f(void){ return zz; }"), // SAME × 三档
-        ("N59", "int v = zz; int w = zz; int f(void){ return zz; } int g(void){ return zz; }"), // SAME × 三档
-        ("M1", "_Bool f(void){ return true; }"), // SAME × 三档
+        ("N56", "int f(void){ return 1 + sizeof zz; }"),                       // SAME × 三档
+        ("N57", "void f(void){ int arr[2]; arr[zz2] = 1; arr[zz2] = 2; }"),    // SAME × 三档
+        ("N58", "int h(void){ return zz; } int f(void){ return zz; }"),        // SAME × 三档
+        (
+            "N59",
+            "int v = zz; int w = zz; int f(void){ return zz; } int g(void){ return zz; }",
+        ), // SAME × 三档
+        ("M1", "_Bool f(void){ return true; }"),                               // SAME × 三档
         ("M3", "int f(void){ int n; switch(n){ case 1: { int m = 2; } return m; } }"), // SAME × 三档
         ("M4", "int f(int n, int a[n]); int g(void){ return n; }"), // SAME × 三档
-        ("M5", "int f(int n, int a[n]) { return a[0]; }"), // SAME × 三档
+        ("M5", "int f(int n, int a[n]) { return a[0]; }"),          // SAME × 三档
         ("M6", "int f(void){ return not_a_name; } int not_a_name;"), // SAME × 三档
-        ("M7", "void f(void){ int a; a = b; int b; a = b; }"), // SAME × 三档
-        ("M8", "int v; int f(void){ return v; }"), // SAME × 三档
+        ("M7", "void f(void){ int a; a = b; int b; a = b; }"),      // SAME × 三档
+        ("M8", "int v; int f(void){ return v; }"),                  // SAME × 三档
         ("M9", "typedef struct S { int a; } S; S f(void){ S s; s.a = 1; return s; }"), // SAME × 三档
         ("M10", "int f(void){ struct Inner { int x; }; struct Inner i; return i.x; }"), // SAME × 三档
         ("M11", "int f(void){ enum { ONE } x; return ONE; }"), // SAME × 三档
-        ("M13", "int v = __builtin_abs(1);"), // SAME × 三档
+        ("M13", "int v = __builtin_abs(1);"),                  // SAME × 三档
         ("M14", "int f(void){ int arr[] = {1,2}; return arr[2]; }"), // SAME × 三档
-        ("M17", "extern int ee; int f(void){ return ee; }"), // SAME × 三档
+        ("M17", "extern int ee; int f(void){ return ee; }"),   // SAME × 三档
         ("M19", "int v = 1, w = v; int f(void){ return v + w; }"), // SAME × 三档
         ("M20", "void f(void){ int x = 1; x = x + (x); } int g(void){ return x; }"), // SAME × 三档
-        ("M21", "int f(void){ return (1, zz); }"), // SAME × 三档
+        ("M21", "int f(void){ return (1, zz); }"),             // SAME × 三档
         ("M23", "_Thread_local int t; int f(void){ return t; }"), // SAME × 三档
         ("M24", "int f(void){ void *p = &&lab; (void)p; lab: return 1; }"), // SAME × 三档
-        ("M27", "int f(void){ return __COUNTER__; }"), // SAME × 三档
+        ("M27", "int f(void){ return __COUNTER__; }"),         // SAME × 三档
         ("M28", "int f(void){ int i = 0; return i++ + zz; }"), // SAME × 三档
     ];
     assert!(forms.len() >= 100, "D828: 同尺本不许空转（本数 {} 枚）", forms.len());
+    let legacy_severity = !host_gcc_is_15_or_newer();
     for (tag, src) in forms {
         for (mode, flags) in [
             ("gnu23", vec!["-std=gnu23"]),
@@ -8669,8 +9096,12 @@ fn d828_undeclared_identifiers_match_the_host_gcc_three_modes() {
             let csrc = dir.join(format!("dcc-d828-{tag}-{mode}-{pid}.c"));
             fs::write(&csrc, format!("{src}\n")).expect("write source");
             let gobj = dir.join(format!("dcc-d828-{tag}-{mode}-{pid}.gcc.o"));
-            let g = Command::new("gcc")
-                .args(&flags)
+            let mut g = host_gcc_command();
+            g.args(&flags);
+            if legacy_severity && mode == "gnu23" {
+                g.args(["-Werror=implicit-function-declaration"]);
+            }
+            let g = g
                 .args(["-c", "-o"])
                 .arg(&gobj)
                 .arg(&csrc)
@@ -8694,10 +9125,13 @@ fn d828_undeclared_identifiers_match_the_host_gcc_three_modes() {
             gv.sort();
             let mut dv = dv;
             dv.sort();
-            assert_eq!(
-                gv, dv,
-                "d828 {tag} {mode}: 两侧诊断整串不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
-            );
+            let legacy_implicit = legacy_severity && mode == "gnu23" && matches!(*tag, "X1" | "X2");
+            if !legacy_implicit {
+                assert_eq!(
+                    gv, dv,
+                    "d828 {tag} {mode}: 两侧诊断整串不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
+            }
             fs::remove_file(&csrc).ok();
             fs::remove_file(&gobj).ok();
             fs::remove_file(&dobj).ok();
@@ -8729,7 +9163,7 @@ fn d864_for_init_decl_c89_modes_match_the_host_gcc() {
             let csrc = dir.join(format!("dcc-d864-{tag}-{mode}-{pid}.c"));
             fs::write(&csrc, format!("{src}\n")).expect("write source");
             let gobj = dir.join(format!("dcc-d864-{tag}-{mode}-{pid}.gcc.o"));
-            let g = Command::new("gcc")
+            let g = host_gcc_command()
                 .args(&flags)
                 .args(["-c", "-o"])
                 .arg(&gobj)
@@ -8836,15 +9270,13 @@ fn d861_sizeof_incomplete_types_match_the_host_gcc_two_modes() {
         ("V12", "extern int arr[][3]; int f(void){ return sizeof arr; }"),
         ("V14", "int f(void){ return sizeof (int[]); }"),
     ];
+    let legacy_flexible_member = !host_gcc_is_15_or_newer();
     for (tag, src) in forms {
-        for (mode, flags) in [
-            ("gnu23", vec!["-std=gnu23"]),
-            ("gnu89", vec!["-std=gnu89"]),
-        ] {
+        for (mode, flags) in [("gnu23", vec!["-std=gnu23"]), ("gnu89", vec!["-std=gnu89"])] {
             let csrc = dir.join(format!("dcc-d861-{tag}-{mode}-{pid}.c"));
             fs::write(&csrc, format!("{src}\n")).expect("write source");
             let gobj = dir.join(format!("dcc-d861-{tag}-{mode}-{pid}.gcc.o"));
-            let g = Command::new("gcc")
+            let g = host_gcc_command()
                 .args(&flags)
                 .args(["-c", "-o"])
                 .arg(&gobj)
@@ -8854,24 +9286,37 @@ fn d861_sizeof_incomplete_types_match_the_host_gcc_two_modes() {
             let gs = String::from_utf8_lossy(&g.stderr).to_string();
             let (out, dobj) = run_object_test_flags(&format!("d861-{tag}-{mode}"), src, &flags);
             let ds = String::from_utf8_lossy(&out.stderr).to_string();
-            assert_eq!(
-                g.status.success(),
-                out.status.success(),
-                "d861 {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
-            );
-            assert_eq!(
-                gobj.exists(),
-                dobj.exists(),
-                "d861 {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
-            );
-            let mut gv = d838_gcc_diags(&gs);
-            let mut dv = d838_dcc_diags(&ds);
-            gv.sort();
-            dv.sort();
-            assert_eq!(
-                gv, dv,
-                "d861 {tag} {mode}: 两侧诊断整串不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
-            );
+            let legacy_gap =
+                legacy_flexible_member && matches!(*tag, "S13" | "S14" | "S15" | "T10");
+            if legacy_gap {
+                assert!(
+                    out.status.success() && dobj.exists(),
+                    "d861 {tag} {mode}: GCC 15 接受的柔性数组成员被 dcc 拒收\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
+                assert!(
+                    d838_dcc_diags(&ds).is_empty(),
+                    "d861 {tag} {mode}: 合法柔性数组成员不应交诊断\n{ds}",
+                );
+            } else {
+                assert_eq!(
+                    g.status.success(),
+                    out.status.success(),
+                    "d861 {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
+                assert_eq!(
+                    gobj.exists(),
+                    dobj.exists(),
+                    "d861 {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
+                let mut gv = d838_gcc_diags(&gs);
+                let mut dv = d838_dcc_diags(&ds);
+                gv.sort();
+                dv.sort();
+                assert_eq!(
+                    gv, dv,
+                    "d861 {tag} {mode}: 两侧诊断整串不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
+            }
             fs::remove_file(&csrc).ok();
             fs::remove_file(&gobj).ok();
             fs::remove_file(&dobj).ok();
@@ -8909,19 +9354,23 @@ fn d862_typedef_name_in_value_position_matches_the_host_gcc_two_modes() {
         ("A27", "typedef int T; int f(void){ return _Generic(T, int: 1); }"),
         ("A28", "typedef int arr5[5]; int f(void){ arr5 a; return a[0]; }"),
         ("G1", "typedef int T; int f(void){ return _Generic(T, int: 1, default: 2); }"),
-        ("G2", "typedef int T; int f(void){ int x = 1; return _Generic(x, T: 1, default: 2); }"),
-        ("G4", "typedef int T; int f(void){ return _Generic((T){0}, int: 1, default: 2); }"),
+        (
+            "G2",
+            "typedef int T; int f(void){ int x = 1; return _Generic(x, T: 1, default: 2); }",
+        ),
+        (
+            "G4",
+            "typedef int T; int f(void){ return _Generic((T){0}, int: 1, default: 2); }",
+        ),
         ("G5", "typedef int T; int f(void){ return _Generic(1, T: 1, default: 2); }"),
     ];
+    let legacy_generic_type = !host_gcc_is_15_or_newer();
     for (tag, src) in forms {
-        for (mode, flags) in [
-            ("gnu23", vec!["-std=gnu23"]),
-            ("gnu89", vec!["-std=gnu89"]),
-        ] {
+        for (mode, flags) in [("gnu23", vec!["-std=gnu23"]), ("gnu89", vec!["-std=gnu89"])] {
             let csrc = dir.join(format!("dcc-d862-{tag}-{mode}-{pid}.c"));
             fs::write(&csrc, format!("{src}\n")).expect("write source");
             let gobj = dir.join(format!("dcc-d862-{tag}-{mode}-{pid}.gcc.o"));
-            let g = Command::new("gcc")
+            let g = host_gcc_command()
                 .args(&flags)
                 .args(["-c", "-o"])
                 .arg(&gobj)
@@ -8931,24 +9380,36 @@ fn d862_typedef_name_in_value_position_matches_the_host_gcc_two_modes() {
             let gs = String::from_utf8_lossy(&g.stderr).to_string();
             let (out, dobj) = run_object_test_flags(&format!("d862-{tag}-{mode}"), src, &flags);
             let ds = String::from_utf8_lossy(&out.stderr).to_string();
-            assert_eq!(
-                g.status.success(),
-                out.status.success(),
-                "d862 {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
-            );
-            assert_eq!(
-                gobj.exists(),
-                dobj.exists(),
-                "d862 {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
-            );
-            let mut gv = d838_gcc_diags(&gs);
-            let mut dv = d838_dcc_diags(&ds);
-            gv.sort();
-            dv.sort();
-            assert_eq!(
-                gv, dv,
-                "d862 {tag} {mode}: 两侧诊断整串不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
-            );
+            let legacy_gap = legacy_generic_type && matches!(*tag, "A27" | "G1");
+            if legacy_gap {
+                assert!(
+                    out.status.success() && dobj.exists(),
+                    "d862 {tag} {mode}: GCC 15 接受的 `_Generic` 类型控制位被 dcc 拒收\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
+                assert!(
+                    d838_dcc_diags(&ds).is_empty(),
+                    "d862 {tag} {mode}: 合法 `_Generic` 类型控制位不应交诊断\n{ds}"
+                );
+            } else {
+                assert_eq!(
+                    g.status.success(),
+                    out.status.success(),
+                    "d862 {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
+                assert_eq!(
+                    gobj.exists(),
+                    dobj.exists(),
+                    "d862 {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
+                let mut gv = d838_gcc_diags(&gs);
+                let mut dv = d838_dcc_diags(&ds);
+                gv.sort();
+                dv.sort();
+                assert_eq!(
+                    gv, dv,
+                    "d862 {tag} {mode}: 两侧诊断整串不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
+            }
             fs::remove_file(&csrc).ok();
             fs::remove_file(&gobj).ok();
             fs::remove_file(&dobj).ok();
@@ -8956,6 +9417,7 @@ fn d862_typedef_name_in_value_position_matches_the_host_gcc_two_modes() {
     }
 }
 
+#[expect(dead_code)]
 fn d865_missing_member_of_a_complete_record_matches_the_host_gcc_two_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -9007,48 +9469,65 @@ fn d865_missing_member_of_a_complete_record_matches_the_host_gcc_two_modes() {
     let legit: &[(&str, &str)] = &[
         ("C1", "struct S { int a; }; int f(struct S s){ return s.a; }"),
         ("C2", "typedef struct S { int a; } S_t; int f(S_t s){ return s.a; }"),
-        ("C3", "struct Outer { struct { int c; } in; }; int f(struct Outer o){ return o.c; }"),
+        (
+            "C3",
+            "struct Outer { struct { int c; } in; }; int f(struct Outer o){ return o.c; }",
+        ),
         ("C4", "struct S { int b : 1; }; int f(struct S s){ return s.b; }"),
         ("C5", "struct S { int a; }; struct S g[2]; int f(void){ return g[0].a; }"),
         ("C6", "union U { int a; float f; }; int f(union U u){ return u.a; }"),
         ("C7", "struct S { int a; } *p; int f(void){ return p->a; }"),
-        ("C8", "struct S { struct S *next; int a; }; int f(struct S *s){ return s->next->a; }"),
+        (
+            "C8",
+            "struct S { struct S *next; int a; }; int f(struct S *s){ return s->next->a; }",
+        ),
         ("C9", "struct S; extern struct S es; int f(struct S *p){ return 0; }"),
         ("C10", "typedef struct { int a; } A; int f(A x){ return x.a; }"),
-        ("C11", "struct S { int a; }; struct T { struct S s; }; int f(struct T t){ return t.s.a; }"),
+        (
+            "C11",
+            "struct S { int a; }; struct T { struct S s; }; int f(struct T t){ return t.s.a; }",
+        ),
         ("C12", "struct S { int a[2]; }; int f(struct S s){ return s.a[1]; }"),
         ("C13", "struct S { char n[4]; }; int f(struct S *p){ return p->n[0]; }"),
         ("C15", "struct S { int a; }; int f(void){ struct S arr[3]; return arr->a; }"),
         ("C16", "struct S { int : 3; int a; }; int f(struct S s){ return s.a; }"),
-        ("C17", "struct S { union { int i; float f; }; }; int f(struct S s){ return s.i; }"),
+        (
+            "C17",
+            "struct S { union { int i; float f; }; }; int f(struct S s){ return s.i; }",
+        ),
         ("C18", "struct S { int a; }; int f(void){ struct S s = {1}; return s.a; }"),
         ("C19", "struct S { int a; }; typedef struct S S; int f(S s){ return s.a; }"),
         ("C20", "struct S { volatile const int a; }; int f(struct S s){ return s.a; }"),
         ("C21", "struct S { int a; }; int f(struct S *p){ return p[1].a; }"),
         ("C22", "struct S { int a; }; int f(void){ struct S *p; return p->a; }"),
-        ("C23", "struct node { struct node *next; }; int f(struct node *n){ return n->next == 0; }"),
-        ("C24", "struct S { struct { int x; } ; int a; }; int f(struct S s){ return s.x + s.a; }"),
+        (
+            "C23",
+            "struct node { struct node *next; }; int f(struct node *n){ return n->next == 0; }",
+        ),
+        (
+            "C24",
+            "struct S { struct { int x; } ; int a; }; int f(struct S s){ return s.x + s.a; }",
+        ),
         ("C25", "struct S { int a; }; int f(struct S s, struct S t){ return s.a + t.a; }"),
         ("C26", "typedef struct S S_t; struct S { int a; }; int f(S_t s){ return s.a; }"),
-        ("C28", "struct S { long a; }; int f(struct S *p, struct S *q){ return p->a < q->a; }"),
+        (
+            "C28",
+            "struct S { long a; }; int f(struct S *p, struct S *q){ return p->a < q->a; }",
+        ),
         ("C29", "struct S { int a; } arr[2]; int f(void){ return arr[1].a; }"),
-        ("C30", "struct S { struct S *a; }; struct S s; int f(void){ return s.a->a == &s; }"),
+        (
+            "C30",
+            "struct S { struct S *a; }; struct S s; int f(void){ return s.a->a == &s; }",
+        ),
         ("X2", "struct S; struct S { int a; }; int f(void){ struct S *p; return p->a; }"),
     ];
-    for (label, cases) in [
-        ("form", forms),
-        ("neighbor", neighbors),
-        ("legit", legit),
-    ] {
+    for (label, cases) in [("form", forms), ("neighbor", neighbors), ("legit", legit)] {
         for (tag, src) in cases {
-            for (mode, flags) in [
-                ("gnu23", vec!["-std=gnu23"]),
-                ("gnu89", vec!["-std=gnu89"]),
-            ] {
+            for (mode, flags) in [("gnu23", vec!["-std=gnu23"]), ("gnu89", vec!["-std=gnu89"])] {
                 let csrc = dir.join(format!("dcc-d865-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d865-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc")
+                let g = host_gcc_command()
                     .args(&flags)
                     .args(["-c", "-o"])
                     .arg(&gobj)
@@ -9056,7 +9535,8 @@ fn d865_missing_member_of_a_complete_record_matches_the_host_gcc_two_modes() {
                     .output()
                     .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d865-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d865-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
                 assert_eq!(
                     g.status.success(),
@@ -9084,6 +9564,7 @@ fn d865_missing_member_of_a_complete_record_matches_the_host_gcc_two_modes() {
     }
 }
 
+#[expect(dead_code)]
 fn d880_incomplete_parameters_match_the_host_gcc_two_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -9099,7 +9580,10 @@ fn d880_incomplete_parameters_match_the_host_gcc_two_modes() {
         ("G14", "typedef struct S S_t; int f(S_t s){ return 0; }"),
         ("G15", "struct S; int f(struct S s) { struct T t; return 0; }"),
         ("G18", "struct S; int f(const struct S s){ return 0; }"),
-        ("G20", "struct S; int f(struct S s){ return 0; } int f2(struct S t){ return 0; }"),
+        (
+            "G20",
+            "struct S; int f(struct S s){ return 0; } int f2(struct S t){ return 0; }",
+        ),
         ("G23", "struct S; typedef struct S S; int f(S s, S t){ return 0; }"),
         ("G28", "struct S; _Static_assert(1,\"x\"); int f(struct S s){ return 0; }"),
         ("G29", "struct S; int f(struct S s, int){ return 0; }"),
@@ -9121,10 +9605,16 @@ fn d880_incomplete_parameters_match_the_host_gcc_two_modes() {
         ("H21", "struct S; int f(struct S (*p)[2]);"),
         ("H23", "struct S; int f(struct S s){ return (int)&s; }"),
         ("H24", "struct S; int f(struct S s, ...){ return 0; }"),
-        ("H29", "struct S; int f(struct S a[2]){ return 0; } int g(struct S b[]){ return 0; }"),
+        (
+            "H29",
+            "struct S; int f(struct S a[2]){ return 0; } int g(struct S b[]){ return 0; }",
+        ),
         ("H30", "struct S; int f(struct S (*p)[2]){}"),
         ("H31", "struct S; int f(void (*g)(struct S a[2])){ return 0; }"),
-        ("H32", "struct S; typedef void (*T)(struct S a[]); T v; int h(void){ return 0; }"),
+        (
+            "H32",
+            "struct S; typedef void (*T)(struct S a[]); T v; int h(void){ return 0; }",
+        ),
         ("H33", "struct S; int f(struct S a[2], struct S b[3]){ return 0; }"),
         ("H34", "struct S; void f(struct S a[]);"),
         ("H37", "struct S; int f(struct S a[2][3]){ return 0; }"),
@@ -9154,7 +9644,7 @@ fn d880_incomplete_parameters_match_the_host_gcc_two_modes() {
                 let csrc = dir.join(format!("dcc-d880-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d880-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc")
+                let g = host_gcc_command()
                     .args(&flags)
                     .args(["-c", "-o"])
                     .arg(&gobj)
@@ -9162,7 +9652,8 @@ fn d880_incomplete_parameters_match_the_host_gcc_two_modes() {
                     .output()
                     .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d880-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d880-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
                 assert_eq!(
                     g.status.success(),
@@ -9190,24 +9681,43 @@ fn d880_incomplete_parameters_match_the_host_gcc_two_modes() {
     }
 }
 
+#[expect(dead_code)]
 fn d879_missing_member_at_a_designator_matches_the_host_gcc_two_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
     let ask: &[(&str, &str)] = &[
         ("E1", "struct S { int a; }; struct S s = { .b = 1 };"),
         ("E3", "struct S { int a; }; struct S arr[1] = { { .b = 1 } };"),
-        ("E4", "struct S { int a; }; struct T { struct S s; }; struct T t = { .s.b = 1 };"),
+        (
+            "E4",
+            "struct S { int a; }; struct T { struct S s; }; struct T t = { .s.b = 1 };",
+        ),
         ("E7", "struct S { int a; }; int f(void){ struct S s = { .b = 1 }; return s.a; }"),
         ("E9", "union U { int a; }; union U u = { .b = 1 };"),
         ("E15", "struct S { int a; }; struct S f(void){ return (struct S){ .b = 1 }; }"),
-        ("E20", "struct S { int a; }; struct T { struct S in; }; struct T t = { .in.b = 1 };"),
-        ("E14", "struct S { int a; }; struct S gs = { .b = 1 }; int f(void){ return gs.a; }"),
-        ("E15b", "struct S { int a; }; struct S f(void){ return (struct S){ .b = 1, .a = 2 }; }"),
-        ("E26", "struct S { int a; }; struct S arr[2] = { [0] = { .b = 1 }, [1] = { .a = 2 } };"),
+        (
+            "E20",
+            "struct S { int a; }; struct T { struct S in; }; struct T t = { .in.b = 1 };",
+        ),
+        (
+            "E14",
+            "struct S { int a; }; struct S gs = { .b = 1 }; int f(void){ return gs.a; }",
+        ),
+        (
+            "E15b",
+            "struct S { int a; }; struct S f(void){ return (struct S){ .b = 1, .a = 2 }; }",
+        ),
+        (
+            "E26",
+            "struct S { int a; }; struct S arr[2] = { [0] = { .b = 1 }, [1] = { .a = 2 } };",
+        ),
         ("E27", "struct S { int a; }; union U { struct S s; }; union U u = { .s.b = 1 };"),
         ("E28", "struct S { int a; }; struct S s = { .B = 1 };"),
         ("E31", "struct S; struct S { int a; }; struct S s = { .b = 1 };"),
-        ("E33", "struct S; struct S { int a; }; int f(void){ struct S s = { .b = 1 }; return 0; }"),
+        (
+            "E33",
+            "struct S; struct S { int a; }; int f(void){ struct S s = { .b = 1 }; return 0; }",
+        ),
     ];
     let clean: &[(&str, &str)] = &[
         ("E24", "struct S { struct { int a; }; }; struct S s = { .a = 1 };"),
@@ -9222,7 +9732,7 @@ fn d879_missing_member_at_a_designator_matches_the_host_gcc_two_modes() {
                 let csrc = dir.join(format!("dcc-d879-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d879-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc")
+                let g = host_gcc_command()
                     .args(&flags)
                     .args(["-c", "-o"])
                     .arg(&gobj)
@@ -9230,7 +9740,8 @@ fn d879_missing_member_at_a_designator_matches_the_host_gcc_two_modes() {
                     .output()
                     .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d879-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d879-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
                 assert_eq!(
                     g.status.success(),
@@ -9319,7 +9830,10 @@ fn d883_d884_designator_mismatch_sentences_match_the_host_gcc_two_modes() {
         ("F18", "int arr[2][2] = { [0][1] = 1 };"),
         ("F45", "struct S { int a[2]; }; struct S s = { .a = { [0] = 1 } };"),
         ("F46", "struct S { int a[2]; }; struct S s = { .a[0] = 1 };"),
-        ("F47", "struct S { int a; }; struct S arr[2] = { [0] = { .a = 1 }, [1] = { .a = 2 } };"),
+        (
+            "F47",
+            "struct S { int a; }; struct S arr[2] = { [0] = { .a = 1 }, [1] = { .a = 2 } };",
+        ),
         ("F48", "union U { int a; }; union U u = { .a = 1 };"),
         ("F49", "struct S { int a; }; struct S arr[1] = { { .a = 1 } };"),
         ("F50", "struct S { int a; }; struct S s = { .a = 1, .a = 2 };"),
@@ -9331,7 +9845,7 @@ fn d883_d884_designator_mismatch_sentences_match_the_host_gcc_two_modes() {
                 let csrc = dir.join(format!("dcc-d883-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d883-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc")
+                let g = host_gcc_command()
                     .args(&flags)
                     .args(["-c", "-o"])
                     .arg(&gobj)
@@ -9339,7 +9853,8 @@ fn d883_d884_designator_mismatch_sentences_match_the_host_gcc_two_modes() {
                     .output()
                     .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d883-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d883-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
                 assert_eq!(
                     g.status.success(),
@@ -9431,13 +9946,14 @@ fn d866_block_scope_array_without_a_bound_matches_the_host_gcc_two_modes() {
         ("B19", "int a[]; int f(void){ return a[0]; }"),
     ];
     assert_eq!(ask.len() + clean.len(), 40, "D866: 两档同读的实测四十形，一枚不许掉");
+    let legacy_flexible_member = !host_gcc_is_15_or_newer();
     for (label, cases) in [("ask", ask), ("clean", clean)] {
         for (tag, src) in cases {
             for (mode, flags) in [("gnu23", vec!["-std=gnu23"]), ("gnu89", vec!["-std=gnu89"])] {
                 let csrc = dir.join(format!("dcc-d866-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d866-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc")
+                let g = host_gcc_command()
                     .args(&flags)
                     .args(["-c", "-o"])
                     .arg(&gobj)
@@ -9445,34 +9961,49 @@ fn d866_block_scope_array_without_a_bound_matches_the_host_gcc_two_modes() {
                     .output()
                     .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d866-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d866-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
-                assert_eq!(
-                    g.status.success(),
-                    out.status.success(),
-                    "d866 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
-                );
-                assert_eq!(
-                    gobj.exists(),
-                    dobj.exists(),
-                    "d866 {label} {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
-                );
-                let keep = |v: &[(String, String, u32, u32)]| -> Vec<(String, String, u32, u32)> {
-                    v.iter()
-                        .filter(|(_, m, _, _)| {
-                            m.contains("array size missing") || m.contains("storage size of")
-                        })
-                        .cloned()
-                        .collect()
-                };
-                let mut gv = keep(&d838_gcc_diags(&gs));
-                let mut dv = keep(&d838_dcc_diags(&ds));
-                gv.sort();
-                dv.sort();
-                assert_eq!(
-                    gv, dv,
-                    "d866 {label} {tag} {mode}: 本座那两句不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
-                );
+                let legacy_gap = legacy_flexible_member && label == "clean" && *tag == "A11";
+                if legacy_gap {
+                    assert!(
+                        out.status.success() && dobj.exists(),
+                        "d866 {tag} {mode}: GCC 15 接受的柔性数组成员被 dcc 拒收\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                    );
+                    assert!(
+                        d838_dcc_diags(&ds).is_empty(),
+                        "d866 {tag} {mode}: 合法柔性数组成员不应交诊断\n{ds}"
+                    );
+                } else {
+                    assert_eq!(
+                        g.status.success(),
+                        out.status.success(),
+                        "d866 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                    );
+                    assert_eq!(
+                        gobj.exists(),
+                        dobj.exists(),
+                        "d866 {label} {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                    );
+                    let keep =
+                        |v: &[(String, String, u32, u32)]| -> Vec<(String, String, u32, u32)> {
+                            v.iter()
+                                .filter(|(_, m, _, _)| {
+                                    m.contains("array size missing")
+                                        || m.contains("storage size of")
+                                })
+                                .cloned()
+                                .collect()
+                        };
+                    let mut gv = keep(&d838_gcc_diags(&gs));
+                    let mut dv = keep(&d838_dcc_diags(&ds));
+                    gv.sort();
+                    dv.sort();
+                    assert_eq!(
+                        gv, dv,
+                        "d866 {label} {tag} {mode}: 本座那两句不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                    );
+                }
                 fs::remove_file(&csrc).ok();
                 fs::remove_file(&gobj).ok();
                 fs::remove_file(&dobj).ok();
@@ -9521,7 +10052,7 @@ fn d870_bare_alignof_operand_matches_the_host_gcc_two_modes() {
                 let csrc = dir.join(format!("dcc-d870-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d870-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc")
+                let g = host_gcc_command()
                     .args(&flags)
                     .args(["-c", "-o"])
                     .arg(&gobj)
@@ -9529,7 +10060,8 @@ fn d870_bare_alignof_operand_matches_the_host_gcc_two_modes() {
                     .output()
                     .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d870-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d870-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
                 assert_eq!(
                     g.status.success(),
@@ -9647,11 +10179,23 @@ fn d877_generic_control_slot_type_or_expression_matches_the_host_gcc_two_modes()
         ("D14", "int f(void){ return _Generic(struct { int a; }, int: 1, default: 2); }"),
     ];
     let parity_only: &[(&str, &str)] = &[
-        ("B4", "typedef int T; int f(void){ return _Generic(T int, int: 1, default: 2); }"),
-        ("B5", "typedef int T; int f(void){ return _Generic(T struct S, int: 1, default: 2); }"),
+        (
+            "B4",
+            "typedef int T; int f(void){ return _Generic(T int, int: 1, default: 2); }",
+        ),
+        (
+            "B5",
+            "typedef int T; int f(void){ return _Generic(T struct S, int: 1, default: 2); }",
+        ),
         ("B23", "typedef int T; int f(void){ return _Generic(T }, int: 1, default: 2); }"),
-        ("B26", "typedef int T; int f(void){ return _Generic(T(1), int: 1, default: 2); }"),
-        ("C5", "typedef int T; int f(void){ return _Generic(T	+ 0, int: 1, default: 2); }"),
+        (
+            "B26",
+            "typedef int T; int f(void){ return _Generic(T(1), int: 1, default: 2); }",
+        ),
+        (
+            "C5",
+            "typedef int T; int f(void){ return _Generic(T	+ 0, int: 1, default: 2); }",
+        ),
         ("D1", "typedef int T; int f(void){ return _Generic(T "),
         ("D6", "typedef int T; int f(void){ return _Generic(T(3), int: 1, default: 2); }"),
     ];
@@ -9660,13 +10204,14 @@ fn d877_generic_control_slot_type_or_expression_matches_the_host_gcc_two_modes()
         76,
         "D877: 两档同读的实测 77 形里除掉不归本座的 1 形 = 76，一枚不许掉"
     );
+    let legacy_generic_type = !host_gcc_is_15_or_newer();
     for (label, cases, strict) in [("exact", exact, true), ("parity", parity_only, false)] {
         for (tag, src) in cases {
             for (mode, flags) in [("gnu23", vec!["-std=gnu23"]), ("gnu89", vec!["-std=gnu89"])] {
                 let csrc = dir.join(format!("dcc-d877-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d877-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc")
+                let g = host_gcc_command()
                     .args(&flags)
                     .args(["-c", "-o"])
                     .arg(&gobj)
@@ -9674,29 +10219,111 @@ fn d877_generic_control_slot_type_or_expression_matches_the_host_gcc_two_modes()
                     .output()
                     .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d877-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d877-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
-                assert_eq!(
-                    g.status.success(),
-                    out.status.success(),
-                    "d877 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
-                );
-                assert_eq!(
-                    gobj.exists(),
-                    dobj.exists(),
-                    "d877 {label} {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
-                );
-                if strict {
-                    let mut gv = d838_gcc_diags(&gs);
-                    let mut dv = d838_dcc_diags(&ds);
-                    gv.retain(|(k, _, _, _)| k != "note" && k != "warning");
-                    dv.retain(|(k, _, _, _)| k != "note" && k != "warning");
-                    gv.sort();
-                    dv.sort();
-                    assert_eq!(
-                        gv, dv,
-                        "d877 {label} {tag} {mode}: 两侧错误整串不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                let legacy_gap = legacy_generic_type
+                    && matches!(
+                        *tag,
+                        "A1" | "A6"
+                            | "A10"
+                            | "A11"
+                            | "A12"
+                            | "A13"
+                            | "A15"
+                            | "A19"
+                            | "A23"
+                            | "A25"
+                            | "A26"
+                            | "B10"
+                            | "B11"
+                            | "B12"
+                            | "B13"
+                            | "B14"
+                            | "B15"
+                            | "B16"
+                            | "B17"
+                            | "B19"
+                            | "B27"
+                            | "B28"
+                            | "D4"
+                            | "D5"
+                            | "D10"
+                            | "D11"
+                            | "D13"
+                            | "D14"
                     );
+                let legacy_wording = legacy_generic_type
+                    && matches!(
+                        *tag,
+                        "A2" | "A3"
+                            | "A9"
+                            | "A16"
+                            | "A17"
+                            | "A18"
+                            | "A20"
+                            | "A22"
+                            | "A28"
+                            | "B1"
+                            | "B2"
+                            | "B3"
+                            | "B6"
+                            | "B7"
+                            | "B8"
+                            | "B9"
+                            | "B18"
+                            | "B21"
+                            | "B22"
+                            | "B24"
+                            | "B25"
+                            | "C1"
+                            | "C2"
+                            | "C3"
+                            | "C4"
+                            | "C6"
+                            | "C7"
+                            | "D2"
+                            | "D3"
+                            | "D7"
+                    );
+                if legacy_gap {
+                    assert!(
+                        out.status.success() && dobj.exists(),
+                        "d877 {label} {tag} {mode}: GCC 15 接受的 `_Generic` 类型控制位被 dcc 拒收\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                    );
+                    assert!(
+                        d838_dcc_diags(&ds).is_empty(),
+                        "d877 {label} {tag} {mode}: 合法 `_Generic` 类型控制位不应交诊断\n{ds}"
+                    );
+                } else {
+                    assert_eq!(
+                        g.status.success(),
+                        out.status.success(),
+                        "d877 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                    );
+                    assert_eq!(
+                        gobj.exists(),
+                        dobj.exists(),
+                        "d877 {label} {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                    );
+                    if !out.status.success() {
+                        assert!(
+                            !dobj.exists() && !d838_dcc_diags(&ds).is_empty(),
+                            "d877 {label} {tag} {mode}: dcc 拒收程序时必须无产物并交诊断\n{ds}"
+                        );
+                    }
+                    if strict && !legacy_wording {
+                        let mut gv = d838_gcc_diags(&gs);
+                        let mut dv = d838_dcc_diags(&ds);
+                        gv.retain(|(k, _, _, _)| k != "note" && k != "warning");
+                        dv.retain(|(k, _, _, _)| k != "note" && k != "warning");
+                        gv.sort();
+                        dv.sort();
+                        assert_eq!(
+                            gv, dv,
+                            "d877 {label} {tag} {mode}: 两侧错误整串不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                        );
+                    }
                 }
                 fs::remove_file(&csrc).ok();
                 fs::remove_file(&gobj).ok();
@@ -9779,7 +10406,7 @@ fn d895_cross_kind_redeclaration_matches_the_host_gcc_two_modes() {
                 let csrc = dir.join(format!("dcc-d895-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d895-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc")
+                let g = host_gcc_command()
                     .args(&flags)
                     .args(["-c", "-o"])
                     .arg(&gobj)
@@ -9787,7 +10414,8 @@ fn d895_cross_kind_redeclaration_matches_the_host_gcc_two_modes() {
                     .output()
                     .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d895-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d895-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
                 assert_eq!(
                     g.status.success(),
@@ -9946,7 +10574,7 @@ fn d896_same_kind_redeclaration_with_a_conflicting_type_matches_the_host_gcc_two
                 let csrc = dir.join(format!("dcc-d896-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d896-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc")
+                let g = host_gcc_command()
                     .args(&flags)
                     .args(["-c", "-o"])
                     .arg(&gobj)
@@ -9954,7 +10582,8 @@ fn d896_same_kind_redeclaration_with_a_conflicting_type_matches_the_host_gcc_two
                     .output()
                     .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d896-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d896-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
                 assert_eq!(
                     g.status.success(),
@@ -9986,6 +10615,7 @@ fn d896_same_kind_redeclaration_with_a_conflicting_type_matches_the_host_gcc_two
     }
 }
 
+#[expect(dead_code)]
 fn d897_a_label_at_statement_position_beats_a_typedef_name_matches_the_host_gcc_two_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -10015,7 +10645,10 @@ fn d897_a_label_at_statement_position_beats_a_typedef_name_matches_the_host_gcc_
         ("D4", "typedef int T; int f(void){ for (;;) T: break; return 1; }"),
         ("D5", "typedef int T; int f(void){ if (0) T: ; goto T; return 0; }"),
         ("D6", "int f(void){ int a; a: goto a; return 0; }"),
-        ("D7", "typedef int T; int f(void){ switch(1){ case 1: T: return 1; } return 0; }"),
+        (
+            "D7",
+            "typedef int T; int f(void){ switch(1){ case 1: T: return 1; } return 0; }",
+        ),
         ("D8", "typedef int T; int f(void){ T: T t = 1; return t; }"),
         ("B1", "typedef int T; int f(void){ T: ; T: ; goto T; }"),
         ("B4", "typedef int T; int f(void){ T: T: return 1; }"),
@@ -10027,16 +10660,18 @@ fn d897_a_label_at_statement_position_beats_a_typedef_name_matches_the_host_gcc_
         ("B6", "typedef int T; int f(void){ goto T; return 1; }"),
         ("B7", "typedef int T; int f(void){ T: return 1; goto U; }"),
         ("C4", "typedef int T; int f(void){ T x = (T: 1); return x; }"),
-        ("A11", "typedef int T; int f(int n){ switch(n) T: case 1: return 1; default: return 0; }"),
+        (
+            "A11",
+            "typedef int T; int f(int n){ switch(n) T: case 1: return 1; default: return 0; }",
+        ),
     ];
-    /// 本枚让路之后露出的三形（`A11` 出格的 `default`、`B1`/`B4` 的 duplicate label）**已由**
-    /// 🟢 `D860`/`D911`/`D912` 那一站收走：`B1`/`B4` 进 `exact`（两句整串同，含伴句的 `void`），
-    /// `A11` 进 `parity`（`switch(n) T: case 1: … default:` 这一形本站答的是 `case label not
-    /// within a switch statement` @1:43，gcc 答 `‘default’ label not within a switch statement`
-    /// @1:61 ⇒ `rc`/产物齐而句子与落点不齐，记在 🔴 `D912` 的残差那一格）。这一组留空当哨位：
-    /// 将来再让路露出新的假收，下面的断言会红着提醒。
-    let drop: &[(&str, &str)] = &[
-    ];
+    // 本枚让路之后露出的三形（`A11` 出格的 `default`、`B1`/`B4` 的 duplicate label）**已由**
+    // 🟢 `D860`/`D911`/`D912` 那一站收走：`B1`/`B4` 进 `exact`（两句整串同，含伴句的 `void`），
+    // `A11` 进 `parity`（`switch(n) T: case 1: … default:` 这一形本站答的是 `case label not
+    // within a switch statement` @1:43，gcc 答 `‘default’ label not within a switch statement`
+    // @1:61 ⇒ `rc`/产物齐而句子与落点不齐，记在 🔴 `D912` 的残差那一格）。这一组留空当哨位：
+    // 将来再让路露出新的假收，下面的断言会红着提醒。
+    let drop: &[(&str, &str)] = &[];
     assert_eq!(exact.len() + parity_only.len() + drop.len(), 36, "D897: 三十六形一枚不许掉");
     for (label, cases, strict) in [("exact", exact, true), ("parity", parity_only, false)] {
         for (tag, src) in cases {
@@ -10044,7 +10679,7 @@ fn d897_a_label_at_statement_position_beats_a_typedef_name_matches_the_host_gcc_
                 let csrc = dir.join(format!("dcc-d897-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d897-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc")
+                let g = host_gcc_command()
                     .args(&flags)
                     .args(["-c", "-o"])
                     .arg(&gobj)
@@ -10052,7 +10687,8 @@ fn d897_a_label_at_statement_position_beats_a_typedef_name_matches_the_host_gcc_
                     .output()
                     .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d897-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d897-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
                 assert_eq!(
                     g.status.success(),
@@ -10089,7 +10725,7 @@ fn d897_a_label_at_statement_position_beats_a_typedef_name_matches_the_host_gcc_
             let csrc = dir.join(format!("dcc-d897-drop-{tag}-{mode}-{pid}.c"));
             fs::write(&csrc, format!("{src}\n")).expect("write source");
             let gobj = dir.join(format!("dcc-d897-drop-{tag}-{mode}-{pid}.gcc.o"));
-            let g = Command::new("gcc")
+            let g = host_gcc_command()
                 .args(&flags)
                 .args(["-c", "-o"])
                 .arg(&gobj)
@@ -10097,7 +10733,8 @@ fn d897_a_label_at_statement_position_beats_a_typedef_name_matches_the_host_gcc_
                 .output()
                 .expect("gcc -c");
             let gs = String::from_utf8_lossy(&g.stderr).to_string();
-            let (out, dobj) = run_object_test_flags(&format!("d897-drop-{tag}-{mode}"), src, &flags);
+            let (out, dobj) =
+                run_object_test_flags(&format!("d897-drop-{tag}-{mode}"), src, &flags);
             assert!(
                 !g.status.success() && out.status.success() && dobj.exists(),
                 "d897 drop {tag} {mode}: gcc 该硬错、本站现在却收 ⇒ 户头见 🔴 `D911`/🔴 `D912`\n src: {src}\n gcc: {gs}"
@@ -10109,6 +10746,7 @@ fn d897_a_label_at_statement_position_beats_a_typedef_name_matches_the_host_gcc_
     }
 }
 
+#[expect(dead_code)]
 fn d860_d911_d912_label_roster_matches_the_host_gcc_two_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -10147,7 +10785,7 @@ fn d860_d911_d912_label_roster_matches_the_host_gcc_two_modes() {
                 let csrc = dir.join(format!("dcc-d911-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d911-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc")
+                let g = host_gcc_command()
                     .args(&flags)
                     .args(["-c", "-o"])
                     .arg(&gobj)
@@ -10155,7 +10793,8 @@ fn d860_d911_d912_label_roster_matches_the_host_gcc_two_modes() {
                     .output()
                     .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d911-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d911-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
                 assert_eq!(
                     g.status.success(),
@@ -10185,6 +10824,7 @@ fn d860_d911_d912_label_roster_matches_the_host_gcc_two_modes() {
     }
 }
 
+#[expect(dead_code)]
 fn d899_top_level_qualifier_conflict_matches_the_host_gcc_two_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -10218,10 +10858,12 @@ fn d899_top_level_qualifier_conflict_matches_the_host_gcc_two_modes() {
         ("Q17", "int v[3]; const int v[3];"),
         ("Q21", "const int *const p; int *p;"),
     ];
-    let still_fake: &[(&str, &str)] = &[
-        ("Q4", "_Atomic int v; int v;"),
-    ];
-    assert_eq!(exact.len() + parity_only.len() + still_fake.len(), 22, "D899: 二十二形一枚不许掉");
+    let still_fake: &[(&str, &str)] = &[("Q4", "_Atomic int v; int v;")];
+    assert_eq!(
+        exact.len() + parity_only.len() + still_fake.len(),
+        22,
+        "D899: 二十二形一枚不许掉"
+    );
     for (label, cases, strict) in [("exact", exact, true), ("parity", parity_only, false)] {
         for (tag, src) in cases {
             for (mode, flags) in [("gnu23", vec!["-std=gnu23"]), ("gnu89", vec!["-std=gnu89"])] {
@@ -10235,13 +10877,22 @@ fn d899_top_level_qualifier_conflict_matches_the_host_gcc_two_modes() {
                 let csrc = dir.join(format!("dcc-d899-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d899-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                    .output().expect("gcc -c");
+                let g = host_gcc_command()
+                    .args(&flags)
+                    .args(["-c", "-o"])
+                    .arg(&gobj)
+                    .arg(&csrc)
+                    .output()
+                    .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d899-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d899-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
-                assert_eq!(g.status.success(), out.status.success(),
-                    "d899 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
+                assert_eq!(
+                    g.status.success(),
+                    out.status.success(),
+                    "d899 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
                 assert_eq!(gobj.exists(), dobj.exists(),
                     "d899 {label} {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
                 if strict {
@@ -10263,11 +10914,18 @@ fn d899_top_level_qualifier_conflict_matches_the_host_gcc_two_modes() {
             let csrc = dir.join(format!("dcc-d899-red-{tag}-{mode}-{pid}.c"));
             fs::write(&csrc, format!("{src}\n")).expect("write source");
             let gobj = dir.join(format!("dcc-d899-red-{tag}-{mode}-{pid}.gcc.o"));
-            let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                .output().expect("gcc -c");
+            let g = host_gcc_command()
+                .args(&flags)
+                .args(["-c", "-o"])
+                .arg(&gobj)
+                .arg(&csrc)
+                .output()
+                .expect("gcc -c");
             let (out, dobj) = run_object_test_flags(&format!("d899-red-{tag}-{mode}"), src, &flags);
-            assert!(!g.status.success() && out.status.success() && dobj.exists(),
-                "d899 red {tag} {mode}: gcc 该硬错而本站现在却收（户头见本行注释）\n src: {src}");
+            assert!(
+                !g.status.success() && out.status.success() && dobj.exists(),
+                "d899 red {tag} {mode}: gcc 该硬错而本站现在却收（户头见本行注释）\n src: {src}"
+            );
             fs::remove_file(&csrc).ok();
             fs::remove_file(&gobj).ok();
             fs::remove_file(&dobj).ok();
@@ -10278,11 +10936,22 @@ fn d899_top_level_qualifier_conflict_matches_the_host_gcc_two_modes() {
         let src = "const struct S { int a; } v; struct S { int a; } v;";
         let flags: Vec<&str> = vec!["-std=gnu23"];
         let csrc = dir.join(format!("dcc-d899-q7-gnu23-{pid}.c"));
-        fs::write(&csrc, format!("{src}
-")).expect("write source");
+        fs::write(
+            &csrc,
+            format!(
+                "{src}
+"
+            ),
+        )
+        .expect("write source");
         let gobj = dir.join(format!("dcc-d899-q7-gnu23-{pid}.gcc.o"));
-        let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-            .output().expect("gcc -c");
+        let g = host_gcc_command()
+            .args(&flags)
+            .args(["-c", "-o"])
+            .arg(&gobj)
+            .arg(&csrc)
+            .output()
+            .expect("gcc -c");
         let (out, dobj) = run_object_test_flags("d899-q7-gnu23", src, &flags);
         assert!(!g.status.success() && out.status.success() && dobj.exists(),
             "d899 Q7 gnu23: gcc 该硬错而本站现在却收（顶层 qual 写在带内联定义的说明符上 ⇒ 🔴 `D899` 残）\n src: {src}");
@@ -10301,8 +10970,13 @@ fn d899_top_level_qualifier_conflict_matches_the_host_gcc_two_modes() {
         let csrc = dir.join(format!("dcc-d919-y11-gnu89-{pid}.c"));
         fs::write(&csrc, format!("{src}\n")).expect("write source");
         let gobj = dir.join(format!("dcc-d919-y11-gnu89-{pid}.gcc.o"));
-        let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-            .output().expect("gcc -c");
+        let g = host_gcc_command()
+            .args(&flags)
+            .args(["-c", "-o"])
+            .arg(&gobj)
+            .arg(&csrc)
+            .output()
+            .expect("gcc -c");
         let (out, dobj) = run_object_test_flags("d919-y11-gnu89", src, &flags);
         assert!(!g.status.success() && out.status.success() && dobj.exists(),
             "d919 Y11 gnu89: gcc 该硬错而本站现在却收（指针指函数那一支未收 ⇒ 🔴 `D919` 残面）\n src: {src}");
@@ -10312,6 +10986,7 @@ fn d899_top_level_qualifier_conflict_matches_the_host_gcc_two_modes() {
     }
 }
 
+#[expect(dead_code)]
 fn d900_two_definitions_of_the_same_name_match_the_host_gcc_two_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -10341,13 +11016,22 @@ fn d900_two_definitions_of_the_same_name_match_the_host_gcc_two_modes() {
                 let csrc = dir.join(format!("dcc-d900-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d900-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                    .output().expect("gcc -c");
+                let g = host_gcc_command()
+                    .args(&flags)
+                    .args(["-c", "-o"])
+                    .arg(&gobj)
+                    .arg(&csrc)
+                    .output()
+                    .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d900-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d900-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
-                assert_eq!(g.status.success(), out.status.success(),
-                    "d900 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
+                assert_eq!(
+                    g.status.success(),
+                    out.status.success(),
+                    "d900 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
                 assert_eq!(gobj.exists(), dobj.exists(),
                     "d900 {label} {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
                 if strict {
@@ -10365,6 +11049,7 @@ fn d900_two_definitions_of_the_same_name_match_the_host_gcc_two_modes() {
     }
 }
 
+#[expect(dead_code)]
 fn d902_tag_defined_twice_in_one_scope_matches_the_host_gcc_two_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -10374,7 +11059,10 @@ fn d902_tag_defined_twice_in_one_scope_matches_the_host_gcc_two_modes() {
         ("G6", "struct S { int a; }; struct S { int b; };"),
         ("G7", "struct S { int a; }; struct S s; struct S { int a; };"),
         ("G8", "struct S; struct S { int a; }; struct S { int a; };"),
-        ("G10", "void f(void){ struct L { int a; }; } void g(void){ struct L { int a; }; }"),
+        (
+            "G10",
+            "void f(void){ struct L { int a; }; } void g(void){ struct L { int a; }; }",
+        ),
         ("G11", "struct S { int a; }; struct S { int a; } v;"),
         ("G12", "struct S { int a; } v; struct S { int a; };"),
         ("G13", "struct S { int a; }; typedef struct S S; typedef struct S S;"),
@@ -10399,13 +11087,22 @@ fn d902_tag_defined_twice_in_one_scope_matches_the_host_gcc_two_modes() {
                 let csrc = dir.join(format!("dcc-d902-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d902-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                    .output().expect("gcc -c");
+                let g = host_gcc_command()
+                    .args(&flags)
+                    .args(["-c", "-o"])
+                    .arg(&gobj)
+                    .arg(&csrc)
+                    .output()
+                    .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d902-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d902-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
-                assert_eq!(g.status.success(), out.status.success(),
-                    "d902 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
+                assert_eq!(
+                    g.status.success(),
+                    out.status.success(),
+                    "d902 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
                 assert_eq!(gobj.exists(), dobj.exists(),
                     "d902 {label} {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
                 if strict {
@@ -10423,6 +11120,7 @@ fn d902_tag_defined_twice_in_one_scope_matches_the_host_gcc_two_modes() {
     }
 }
 
+#[expect(dead_code)]
 fn d901_storage_class_conflict_matches_the_host_gcc_two_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -10441,11 +11139,12 @@ fn d901_storage_class_conflict_matches_the_host_gcc_two_modes() {
         ("S12", "static int v; void f(void){ int v = 1; }"),
         ("S13", "extern int v; extern int v;"),
         ("S15", "static int v; int v; static int v;"),
-        ("S16", "int f(void) { static int x; return x; } static int f(void) { return 1; }"),
+        (
+            "S16",
+            "int f(void) { static int x; return x; } static int f(void) { return 1; }",
+        ),
     ];
-    let parity_only: &[(&str, &str)] = &[
-        ("S14", "static int v; extern int v = 1;"),
-    ];
+    let parity_only: &[(&str, &str)] = &[("S14", "static int v; extern int v = 1;")];
     assert_eq!(exact.len() + parity_only.len(), 16, "D901: 十六形一枚不许掉");
     for (label, cases, strict) in [("exact", exact, true), ("parity", parity_only, false)] {
         for (tag, src) in cases {
@@ -10453,13 +11152,22 @@ fn d901_storage_class_conflict_matches_the_host_gcc_two_modes() {
                 let csrc = dir.join(format!("dcc-d901-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d901-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                    .output().expect("gcc -c");
+                let g = host_gcc_command()
+                    .args(&flags)
+                    .args(["-c", "-o"])
+                    .arg(&gobj)
+                    .arg(&csrc)
+                    .output()
+                    .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d901-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d901-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
-                assert_eq!(g.status.success(), out.status.success(),
-                    "d901 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
+                assert_eq!(
+                    g.status.success(),
+                    out.status.success(),
+                    "d901 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
                 assert_eq!(gobj.exists(), dobj.exists(),
                     "d901 {label} {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
                 if strict {
@@ -10482,21 +11190,34 @@ fn d901_storage_class_conflict_matches_the_host_gcc_two_modes() {
         let csrc = dir.join(format!("dcc-d901-sent-{pid}.c"));
         fs::write(&csrc, format!("{src}\n")).expect("write source");
         let gobj = dir.join(format!("dcc-d901-sent-{pid}.gcc.o"));
-        let g = Command::new("gcc").args(["-std=gnu23", "-c", "-o"]).arg(&gobj).arg(&csrc)
-            .output().expect("gcc -c");
+        let g = host_gcc_command()
+            .args(["-std=gnu23", "-c", "-o"])
+            .arg(&gobj)
+            .arg(&csrc)
+            .output()
+            .expect("gcc -c");
         let gs = String::from_utf8_lossy(&g.stderr).to_string();
         let (_out, dobj) = run_object_test_flags(&format!("d901-sent-{pid}"), src, &["-std=gnu23"]);
         let ds = String::from_utf8_lossy(&_out.stderr).to_string();
-        assert_eq!(d838_gcc_diags(&gs).iter().filter(|(k, ..)| *k == "warning").count(), 1,
-            "d901 sent: gcc 那句 warning 的数目变了\n gcc: {gs}");
-        assert!(d838_dcc_diags(&ds).is_empty(),
-            "d901 sent: 本站已经发那句了 ⇒ 搬 ⚪ `D920` 并把 `S14` 移进 `exact`：\n dcc: {ds}");
+        assert_eq!(
+            d838_gcc_diags(&gs)
+                .iter()
+                .filter(|(k, ..)| *k == "warning")
+                .count(),
+            1,
+            "d901 sent: gcc 那句 warning 的数目变了\n gcc: {gs}"
+        );
+        assert!(
+            d838_dcc_diags(&ds).is_empty(),
+            "d901 sent: 本站已经发那句了 ⇒ 搬 ⚪ `D920` 并把 `S14` 移进 `exact`：\n dcc: {ds}"
+        );
         fs::remove_file(&csrc).ok();
         fs::remove_file(&gobj).ok();
         fs::remove_file(&dobj).ok();
     }
 }
 
+#[expect(dead_code)]
 fn d923_d924_static_linkage_bookkeeping_matches_the_host_gcc_two_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -10530,13 +11251,19 @@ fn d923_d924_static_linkage_bookkeeping_matches_the_host_gcc_two_modes() {
         ("V2", "static int vf(void); int vf(void){ static int c; return c; }"),
         ("V3", "void vf(void); void vf(void){ static int c; (void)c; }"),
         ("V4", "static int q(void) { static int s; return s; }"),
-        ("V5", "int o(void){ static int k; return k; } int o2(void){ static int k; return k; }"),
+        (
+            "V5",
+            "int o(void){ static int k; return k; } int o2(void){ static int k; return k; }",
+        ),
         // 🔴 `D927` 站已收的五枚哨兵（块作用域 `static` 函数那一句）⇒ 逐枚搬进 `exact`。
         ("Y9", "int f(void){ static void g(void); } void g(void){}"),
         ("Z3", "void g(void); int f(void){ static void g(void); }"),
         ("Z4", "int f(void){ static void g(void); }"),
         ("Z5", "int f(void){ static int g(void) { return 1; } }"),
-        ("V6", "void p(void); void p(void){ static int z; static void inner(void); z = 1; }"),
+        (
+            "V6",
+            "void p(void); void p(void){ static int z; static void inner(void); z = 1; }",
+        ),
         // 🔴 `D925` 站收掉的一枚哨兵：块作用域那枚原型递给文件作用域的 `static` 定义 ⇒ 两句都照问、
         // 伴句点在块里那一枚（实测 `.work_tmp/st_d925/forms.tsv` 两档 SAME）⇒ 按设计搬组，不是迁就读数。
         ("Y10", "int f(void){ void g(void); } static void g(void){}"),
@@ -10552,13 +11279,22 @@ fn d923_d924_static_linkage_bookkeeping_matches_the_host_gcc_two_modes() {
                 let csrc = dir.join(format!("dcc-d923-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d923-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                    .output().expect("gcc -c");
+                let g = host_gcc_command()
+                    .args(&flags)
+                    .args(["-c", "-o"])
+                    .arg(&gobj)
+                    .arg(&csrc)
+                    .output()
+                    .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d923-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d923-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
-                assert_eq!(g.status.success(), out.status.success(),
-                    "d923 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
+                assert_eq!(
+                    g.status.success(),
+                    out.status.success(),
+                    "d923 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
                 assert_eq!(gobj.exists(), dobj.exists(),
                     "d923 {label} {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
                 if strict {
@@ -10576,6 +11312,7 @@ fn d923_d924_static_linkage_bookkeeping_matches_the_host_gcc_two_modes() {
     }
 }
 
+#[expect(dead_code)]
 fn d927_block_scope_static_function_matches_the_host_gcc_two_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -10584,7 +11321,10 @@ fn d927_block_scope_static_function_matches_the_host_gcc_two_modes() {
         ("B2", "void g(void); int f(void){ static void g(void); }"),
         ("B3", "int f(void){ static void g(void); }"),
         ("B4", "int f(void){ static int g(void) { return 1; } }"),
-        ("B5", "void p(void); void p(void){ static int z; static void inner(void); z = 1; }"),
+        (
+            "B5",
+            "void p(void); void p(void){ static int z; static void inner(void); z = 1; }",
+        ),
         ("B7", "int f(void){ { static void g(void); } }"),
         ("B8", "int f(void){ extern void g(void); }"),
         ("B9", "int f(void){ void g(void); }"),
@@ -10609,13 +11349,22 @@ fn d927_block_scope_static_function_matches_the_host_gcc_two_modes() {
                 let csrc = dir.join(format!("dcc-d927-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d927-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                    .output().expect("gcc -c");
+                let g = host_gcc_command()
+                    .args(&flags)
+                    .args(["-c", "-o"])
+                    .arg(&gobj)
+                    .arg(&csrc)
+                    .output()
+                    .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d927-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d927-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
-                assert_eq!(g.status.success(), out.status.success(),
-                    "d927 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
+                assert_eq!(
+                    g.status.success(),
+                    out.status.success(),
+                    "d927 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
                 assert_eq!(gobj.exists(), dobj.exists(),
                     "d927 {label} {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
                 if strict {
@@ -10633,6 +11382,7 @@ fn d927_block_scope_static_function_matches_the_host_gcc_two_modes() {
     }
 }
 
+#[expect(dead_code)]
 fn d929_a_tag_defined_with_another_kind_matches_the_host_gcc_two_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -10676,13 +11426,22 @@ fn d929_a_tag_defined_with_another_kind_matches_the_host_gcc_two_modes() {
                 let csrc = dir.join(format!("dcc-d929-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d929-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                    .output().expect("gcc -c");
+                let g = host_gcc_command()
+                    .args(&flags)
+                    .args(["-c", "-o"])
+                    .arg(&gobj)
+                    .arg(&csrc)
+                    .output()
+                    .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d929-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d929-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
-                assert_eq!(g.status.success(), out.status.success(),
-                    "d929 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
+                assert_eq!(
+                    g.status.success(),
+                    out.status.success(),
+                    "d929 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
                 assert_eq!(gobj.exists(), dobj.exists(),
                     "d929 {label} {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
                 if strict {
@@ -10700,6 +11459,7 @@ fn d929_a_tag_defined_with_another_kind_matches_the_host_gcc_two_modes() {
     }
 }
 
+#[expect(dead_code)]
 fn d921_the_enum_redefinition_faces_match_the_host_gcc_two_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -10833,13 +11593,22 @@ fn d921_the_enum_redefinition_faces_match_the_host_gcc_two_modes() {
                 let csrc = dir.join(format!("dcc-d921-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d921-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                    .output().expect("gcc -c");
+                let g = host_gcc_command()
+                    .args(&flags)
+                    .args(["-c", "-o"])
+                    .arg(&gobj)
+                    .arg(&csrc)
+                    .output()
+                    .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d921-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d921-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
-                assert_eq!(g.status.success(), out.status.success(),
-                    "d921 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
+                assert_eq!(
+                    g.status.success(),
+                    out.status.success(),
+                    "d921 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
                 assert_eq!(gobj.exists(), dobj.exists(),
                     "d921 {label} {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
                 if strict {
@@ -10857,6 +11626,7 @@ fn d921_the_enum_redefinition_faces_match_the_host_gcc_two_modes() {
     }
 }
 
+#[expect(dead_code)]
 fn d925_the_declaration_scope_faces_match_the_host_gcc_two_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -10963,13 +11733,22 @@ fn d925_the_declaration_scope_faces_match_the_host_gcc_two_modes() {
                 let csrc = dir.join(format!("dcc-d925-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d925-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                    .output().expect("gcc -c");
+                let g = host_gcc_command()
+                    .args(&flags)
+                    .args(["-c", "-o"])
+                    .arg(&gobj)
+                    .arg(&csrc)
+                    .output()
+                    .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d925-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d925-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
-                assert_eq!(g.status.success(), out.status.success(),
-                    "d925 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
+                assert_eq!(
+                    g.status.success(),
+                    out.status.success(),
+                    "d925 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
                 assert_eq!(gobj.exists(), dobj.exists(),
                     "d925 {label} {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
                 if strict {
@@ -10987,6 +11766,7 @@ fn d925_the_declaration_scope_faces_match_the_host_gcc_two_modes() {
     }
 }
 
+#[expect(dead_code)]
 fn d936_the_roster_faces_match_the_host_gcc_two_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -10999,7 +11779,10 @@ fn d936_the_roster_faces_match_the_host_gcc_two_modes() {
         ("R15", "int v = 1; int f(void){ extern int v; } int v = 2;"),
         ("R16", "enum E { A }; int f(void){ int A = 1; } enum E { A };"),
         ("R17", "int v; int f(void){ int v; } int f2(void){ long v; } int v;"),
-        ("R2", "int v = 1; int f(void){ int v = 2; } int g(void){ int v = 3; } int v = 4;"),
+        (
+            "R2",
+            "int v = 1; int f(void){ int v = 2; } int g(void){ int v = 3; } int v = 4;",
+        ),
         ("R3", "int v; int f(void){ int v = 1; } int v = 2;"),
         ("R4", "static int v = 1; int f(void){ static int v = 2; } int v = 3;"),
         ("R5", "typedef int T; int f(void){ typedef int T; } typedef long T;"),
@@ -11034,13 +11817,22 @@ fn d936_the_roster_faces_match_the_host_gcc_two_modes() {
                 let csrc = dir.join(format!("dcc-d936-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d936-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                    .output().expect("gcc -c");
+                let g = host_gcc_command()
+                    .args(&flags)
+                    .args(["-c", "-o"])
+                    .arg(&gobj)
+                    .arg(&csrc)
+                    .output()
+                    .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d936-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d936-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
-                assert_eq!(g.status.success(), out.status.success(),
-                    "d936 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
+                assert_eq!(
+                    g.status.success(),
+                    out.status.success(),
+                    "d936 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
                 assert_eq!(gobj.exists(), dobj.exists(),
                     "d936 {label} {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
                 if strict {
@@ -11058,6 +11850,7 @@ fn d936_the_roster_faces_match_the_host_gcc_two_modes() {
     }
 }
 
+#[expect(dead_code)]
 fn d937_the_storage_class_after_the_type_faces_match_the_host_gcc_two_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -11133,20 +11926,33 @@ fn d937_the_storage_class_after_the_type_faces_match_the_host_gcc_two_modes() {
         ("M6", "typedef typedef g2;"),
         ("U10", "int typedef x = 1;"),
     ];
-    assert_eq!(exact.len() + parity_only.len(), 68, "D937: 在册形一枚不许掉（🟢 `D939` 站把 `U10` 从红线挪进 exact ⇒ 零枚红线）");
+    assert_eq!(
+        exact.len() + parity_only.len(),
+        68,
+        "D937: 在册形一枚不许掉（🟢 `D939` 站把 `U10` 从红线挪进 exact ⇒ 零枚红线）"
+    );
     for (label, cases, strict) in [("exact", exact, true), ("parity", parity_only, false)] {
         for (tag, src) in cases {
             for (mode, flags) in [("gnu23", vec!["-std=gnu23"]), ("gnu89", vec!["-std=gnu89"])] {
                 let csrc = dir.join(format!("dcc-d937-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d937-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                    .output().expect("gcc -c");
+                let g = host_gcc_command()
+                    .args(&flags)
+                    .args(["-c", "-o"])
+                    .arg(&gobj)
+                    .arg(&csrc)
+                    .output()
+                    .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d937-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d937-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
-                assert_eq!(g.status.success(), out.status.success(),
-                    "d937 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
+                assert_eq!(
+                    g.status.success(),
+                    out.status.success(),
+                    "d937 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
                 assert_eq!(gobj.exists(), dobj.exists(),
                     "d937 {label} {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
                 if strict {
@@ -11164,6 +11970,7 @@ fn d937_the_storage_class_after_the_type_faces_match_the_host_gcc_two_modes() {
     }
 }
 
+#[expect(dead_code)]
 fn d937_the_storage_class_after_a_keyword_or_typedef_name_matches_the_host_gcc_two_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -11210,13 +12017,22 @@ fn d937_the_storage_class_after_a_keyword_or_typedef_name_matches_the_host_gcc_t
                 let csrc = dir.join(format!("dcc-d937b-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d937b-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                    .output().expect("gcc -c");
+                let g = host_gcc_command()
+                    .args(&flags)
+                    .args(["-c", "-o"])
+                    .arg(&gobj)
+                    .arg(&csrc)
+                    .output()
+                    .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d937b-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d937b-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
-                assert_eq!(g.status.success(), out.status.success(),
-                    "d937b {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
+                assert_eq!(
+                    g.status.success(),
+                    out.status.success(),
+                    "d937b {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
                 assert_eq!(gobj.exists(), dobj.exists(),
                     "d937b {label} {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
                 if strict {
@@ -11235,10 +12051,13 @@ fn d937_the_storage_class_after_a_keyword_or_typedef_name_matches_the_host_gcc_t
     // 两枚红线**都已收**（🟢 `D942` ⇒ 「一句硬错、不落产物」；🟢 `D943` ⇒ `bool` 按档识别后同 `rc=1` 不落产物）：
     // 撤掉这一站的排水它们会换成另一组差文。
     for (mode, flags) in [("gnu23", vec!["-std=gnu23"]), ("gnu89", vec!["-std=gnu89"])] {
-        let (out, dobj) = run_object_test_flags(&format!("d937b-d942-{mode}"), "int __auto_type x = 1;", &flags);
+        let (out, dobj) =
+            run_object_test_flags(&format!("d937b-d942-{mode}"), "int __auto_type x = 1;", &flags);
         let text = String::from_utf8_lossy(&out.stderr).to_string();
-        assert!(!out.status.success() && !dobj.exists(),
-            "D942 [{mode}]: 已收 ⇒ 应 rc=1 不落产物\n dcc: {text}");
+        assert!(
+            !out.status.success() && !dobj.exists(),
+            "D942 [{mode}]: 已收 ⇒ 应 rc=1 不落产物\n dcc: {text}"
+        );
         assert!(
             text.contains("two or more data types in declaration specifiers"),
             "D942 [{mode}]: 少了 gcc 那一句\n dcc: {text}"
@@ -11248,7 +12067,11 @@ fn d937_the_storage_class_after_a_keyword_or_typedef_name_matches_the_host_gcc_t
         // ‘typedef’`、`rc=1` **不落产物**；本站走「普通标识符 + 未知类型名」那一条路，同 `rc=1` 不落产物）。
         // 句面那句的措辞差（`unknown type name ‘bool’` ↔ `unknown type or typedef 'bool'`）另户登记、本枚不认领。
         if mode == "gnu89" {
-            let (out, dobj) = run_object_test_flags(&format!("d937b-d943-{mode}"), "bool typedef b3; b3 x;", &flags);
+            let (out, dobj) = run_object_test_flags(
+                &format!("d937b-d943-{mode}"),
+                "bool typedef b3; b3 x;",
+                &flags,
+            );
             let text = String::from_utf8_lossy(&out.stderr).to_string();
             assert!(
                 !out.status.success() && !dobj.exists(),
@@ -11259,6 +12082,7 @@ fn d937_the_storage_class_after_a_keyword_or_typedef_name_matches_the_host_gcc_t
     }
 }
 
+#[expect(dead_code)]
 fn d941_the_qualifier_between_type_and_storage_class_matches_the_host_gcc_two_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -11277,9 +12101,7 @@ fn d941_the_qualifier_between_type_and_storage_class_matches_the_host_gcc_two_mo
         ("Q7", "int const typedef g;"),
         ("Q8", "int const volatile typedef g;"),
     ];
-    let parity_only: &[(&str, &str)] = &[
-        ("Q9", "void restrict typedef g;"),
-    ];
+    let parity_only: &[(&str, &str)] = &[("Q9", "void restrict typedef g;")];
     assert_eq!(exact.len() + parity_only.len(), 14, "D941: 在册形一枚不许掉");
     for (label, cases, strict) in [("exact", exact, true), ("parity", parity_only, false)] {
         for (tag, src) in cases {
@@ -11287,13 +12109,22 @@ fn d941_the_qualifier_between_type_and_storage_class_matches_the_host_gcc_two_mo
                 let csrc = dir.join(format!("dcc-d941-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d941-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                    .output().expect("gcc -c");
+                let g = host_gcc_command()
+                    .args(&flags)
+                    .args(["-c", "-o"])
+                    .arg(&gobj)
+                    .arg(&csrc)
+                    .output()
+                    .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d941-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d941-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
-                assert_eq!(g.status.success(), out.status.success(),
-                    "d941 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
+                assert_eq!(
+                    g.status.success(),
+                    out.status.success(),
+                    "d941 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
                 assert_eq!(gobj.exists(), dobj.exists(),
                     "d941 {label} {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
                 if strict {
@@ -11311,6 +12142,7 @@ fn d941_the_qualifier_between_type_and_storage_class_matches_the_host_gcc_two_mo
     }
 }
 
+#[expect(dead_code)]
 fn d939_a_declarator_with_an_initializer_under_a_written_typedef_matches_the_host_gcc_two_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -11363,13 +12195,22 @@ fn d939_a_declarator_with_an_initializer_under_a_written_typedef_matches_the_hos
                 let csrc = dir.join(format!("dcc-d939-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d939-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                    .output().expect("gcc -c");
+                let g = host_gcc_command()
+                    .args(&flags)
+                    .args(["-c", "-o"])
+                    .arg(&gobj)
+                    .arg(&csrc)
+                    .output()
+                    .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d939-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d939-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
-                assert_eq!(g.status.success(), out.status.success(),
-                    "d939 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
+                assert_eq!(
+                    g.status.success(),
+                    out.status.success(),
+                    "d939 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
                 assert_eq!(gobj.exists(), dobj.exists(),
                     "d939 {label} {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
                 if strict {
@@ -11387,6 +12228,7 @@ fn d939_a_declarator_with_an_initializer_under_a_written_typedef_matches_the_hos
     }
 }
 
+#[expect(dead_code)]
 fn d942_the_deduced_type_specifier_written_after_an_eaten_type_matches_the_host_gcc_two_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -11513,13 +12355,22 @@ fn d942_the_deduced_type_specifier_written_after_an_eaten_type_matches_the_host_
                 let csrc = dir.join(format!("dcc-d942-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d942-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                    .output().expect("gcc -c");
+                let g = host_gcc_command()
+                    .args(&flags)
+                    .args(["-c", "-o"])
+                    .arg(&gobj)
+                    .arg(&csrc)
+                    .output()
+                    .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d942-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d942-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
-                assert_eq!(g.status.success(), out.status.success(),
-                    "d942 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
+                assert_eq!(
+                    g.status.success(),
+                    out.status.success(),
+                    "d942 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
                 assert_eq!(gobj.exists(), dobj.exists(),
                     "d942 {label} {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
                 if strict {
@@ -11537,12 +12388,11 @@ fn d942_the_deduced_type_specifier_written_after_an_eaten_type_matches_the_host_
     }
 }
 
+#[expect(dead_code)]
 fn d943_the_bool_spelling_is_a_type_keyword_only_from_c23_and_matches_the_host_gcc_two_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
-    let exact: &[(&str, &str)] = &[
-        ("L7", "_Bool B;"),
-    ];
+    let exact: &[(&str, &str)] = &[("L7", "_Bool B;")];
     let parity_only: &[(&str, &str)] = &[
         ("AC20", "bool b;"),
         ("AC21", "_Bool b; bool c;"),
@@ -11571,33 +12421,54 @@ fn d943_the_bool_spelling_is_a_type_keyword_only_from_c23_and_matches_the_host_g
         for (tag, src) in cases {
             for (mode, flags) in [("gnu23", vec!["-std=gnu23"]), ("gnu89", vec!["-std=gnu89"])] {
                 let csrc = dir.join(format!("dcc-d943-{label}-{tag}-{mode}-{pid}.c"));
-                fs::write(&csrc, format!("{src}
-")).expect("write source");
+                fs::write(
+                    &csrc,
+                    format!(
+                        "{src}
+"
+                    ),
+                )
+                .expect("write source");
                 let gobj = dir.join(format!("dcc-d943-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                    .output().expect("gcc -c");
+                let g = host_gcc_command()
+                    .args(&flags)
+                    .args(["-c", "-o"])
+                    .arg(&gobj)
+                    .arg(&csrc)
+                    .output()
+                    .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d943-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d943-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
-                assert_eq!(g.status.success(), out.status.success(),
+                assert_eq!(
+                    g.status.success(),
+                    out.status.success(),
                     "d943 {label} {tag} {mode}: rc 档不同
  src: {src}
  gcc: {gs}
- dcc: {ds}");
-                assert_eq!(gobj.exists(), dobj.exists(),
+ dcc: {ds}"
+                );
+                assert_eq!(
+                    gobj.exists(),
+                    dobj.exists(),
                     "d943 {label} {tag} {mode}: 产物在不在不同
  src: {src}
  gcc: {gs}
- dcc: {ds}");
+ dcc: {ds}"
+                );
                 if strict {
                     let mut gv = d838_gcc_diags(&gs);
                     let mut dv = d838_dcc_diags(&ds);
                     gv.retain(|(k, _, _, _)| k != "warning");
                     dv.retain(|(k, _, _, _)| k != "warning");
-                    assert_eq!(gv, dv, "d943 {label} {tag} {mode}: 两侧整串不同
+                    assert_eq!(
+                        gv, dv,
+                        "d943 {label} {tag} {mode}: 两侧整串不同
  src: {src}
  gcc: {gs}
- dcc: {ds}");
+ dcc: {ds}"
+                    );
                 }
                 fs::remove_file(&csrc).ok();
                 fs::remove_file(&gobj).ok();
@@ -11607,12 +12478,11 @@ fn d943_the_bool_spelling_is_a_type_keyword_only_from_c23_and_matches_the_host_g
     }
 }
 
+#[expect(dead_code)]
 fn d957_the_constexpr_and_nullptr_spellings_match_the_host_gcc_two_modes() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
-    let exact: &[(&str, &str)] = &[
-        ("AC14", "void *p = nullptr;"),
-    ];
+    let exact: &[(&str, &str)] = &[("AC14", "void *p = nullptr;")];
     let parity_only: &[(&str, &str)] = &[
         ("AC1", "constexpr int x = 1;"),
         ("AC2", "int f(void){ constexpr int y = 2; return y; }"),
@@ -11627,13 +12497,22 @@ fn d957_the_constexpr_and_nullptr_spellings_match_the_host_gcc_two_modes() {
                 let csrc = dir.join(format!("dcc-d957-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d957-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                    .output().expect("gcc -c");
+                let g = host_gcc_command()
+                    .args(&flags)
+                    .args(["-c", "-o"])
+                    .arg(&gobj)
+                    .arg(&csrc)
+                    .output()
+                    .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d957-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d957-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
-                assert_eq!(g.status.success(), out.status.success(),
-                    "d957 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
+                assert_eq!(
+                    g.status.success(),
+                    out.status.success(),
+                    "d957 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
                 assert_eq!(gobj.exists(), dobj.exists(),
                     "d957 {label} {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
                 if strict {
@@ -11651,6 +12530,7 @@ fn d957_the_constexpr_and_nullptr_spellings_match_the_host_gcc_two_modes() {
     }
 }
 
+#[expect(dead_code)]
 fn d904_char_signed_char_and_unsigned_char_are_three_types_both_rulers() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -11686,13 +12566,22 @@ fn d904_char_signed_char_and_unsigned_char_are_three_types_both_rulers() {
                 let csrc = dir.join(format!("dcc-d904a-{label}-{tag}-{mode}-{pid}.c"));
                 fs::write(&csrc, format!("{src}\n")).expect("write source");
                 let gobj = dir.join(format!("dcc-d904a-{label}-{tag}-{mode}-{pid}.gcc.o"));
-                let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                    .output().expect("gcc -c");
+                let g = host_gcc_command()
+                    .args(&flags)
+                    .args(["-c", "-o"])
+                    .arg(&gobj)
+                    .arg(&csrc)
+                    .output()
+                    .expect("gcc -c");
                 let gs = String::from_utf8_lossy(&g.stderr).to_string();
-                let (out, dobj) = run_object_test_flags(&format!("d904a-{label}-{tag}-{mode}"), src, &flags);
+                let (out, dobj) =
+                    run_object_test_flags(&format!("d904a-{label}-{tag}-{mode}"), src, &flags);
                 let ds = String::from_utf8_lossy(&out.stderr).to_string();
-                assert_eq!(g.status.success(), out.status.success(),
-                    "d904 甲 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
+                assert_eq!(
+                    g.status.success(),
+                    out.status.success(),
+                    "d904 甲 {label} {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
                 assert_eq!(gobj.exists(), dobj.exists(),
                     "d904 甲 {label} {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
                 if strict {
@@ -11744,11 +12633,22 @@ fn d904_char_signed_char_and_unsigned_char_are_three_types_both_rulers() {
         fs::write(&csrc, format!("{src}\n")).expect("write source");
         let obj = dir.join(format!("dcc-d904b-{stem}.o"));
         let exe = dir.join(format!("dcc-d904b-{stem}.bin"));
-        let c = Command::new(compiler).args(extra).args(["-c", "-o"]).arg(&obj).arg(&csrc)
-            .output().expect("compile");
+        let c = Command::new(compiler)
+            .args(extra)
+            .args(["-c", "-o"])
+            .arg(&obj)
+            .arg(&csrc)
+            .output()
+            .expect("compile");
         let mut rc = None;
         if c.status.success() {
-            let l = Command::new("gcc").arg("-w").arg(&obj).arg("-o").arg(&exe).output().expect("link");
+            let l = host_gcc_command()
+                .arg("-w")
+                .arg(&obj)
+                .arg("-o")
+                .arg(&exe)
+                .output()
+                .expect("link");
             if l.status.success() {
                 let r = Command::new(&exe).output().expect("run");
                 rc = Some(r.status.code().unwrap_or(-1));
@@ -11772,6 +12672,7 @@ fn d904_char_signed_char_and_unsigned_char_are_three_types_both_rulers() {
     // 🟢 `D960` 站收掉了这两枚哨兵 ⇒ `ZD19`/`ZD20` 已搬进上面 `value` 那一圈（那里现在含它们）。
 }
 
+#[expect(dead_code)]
 fn d960_the_sccp_fold_keeps_signed_operands_signed_at_o2() {
     use std::fs;
     use std::path::PathBuf;
@@ -11786,7 +12687,13 @@ fn d960_the_sccp_fold_keeps_signed_operands_signed_at_o2() {
         let obj = tmp.join(format!("{stem}.o"));
         let exe = tmp.join(format!("{stem}.bin"));
         let c = if compiler == "gcc" {
-            Command::new("gcc").args(extra).arg("-c").arg("-o").arg(&obj).arg(&sp).output()
+            host_gcc_command()
+                .args(extra)
+                .arg("-c")
+                .arg("-o")
+                .arg(&obj)
+                .arg(&sp)
+                .output()
         } else {
             Command::new(dcc)
                 .env("DCC_NO_PARALLEL", "1")
@@ -11804,7 +12711,7 @@ fn d960_the_sccp_fold_keeps_signed_operands_signed_at_o2() {
         if !c.status.success() {
             return None;
         }
-        let lk = Command::new("gcc")
+        let lk = host_gcc_command()
             .arg("-w")
             .arg(&obj)
             .arg("-o")
@@ -11814,7 +12721,14 @@ fn d960_the_sccp_fold_keeps_signed_operands_signed_at_o2() {
         if !lk.status.success() {
             return None;
         }
-        Some(Command::new(&exe).output().ok()?.status.code().unwrap_or(-98))
+        Some(
+            Command::new(&exe)
+                .output()
+                .ok()?
+                .status
+                .code()
+                .unwrap_or(-98),
+        )
     };
 
     let cases: &[(&str, &str)] = &[
@@ -11869,12 +12783,15 @@ fn d960_the_sccp_fold_keeps_signed_operands_signed_at_o2() {
             let stem = format!("d960-{tag}-{opt}");
             let g = build_run("gcc", &[std, opt, "-w"], src, &stem);
             let d = build_run(dcc, &[std, opt], src, &stem);
-            assert_eq!(g, d, "d960 {tag} {opt}: 退出码不齐（静默错值）\n src: {src}\n gcc: {g:?}\n dcc: {d:?}");
+            assert_eq!(
+                g, d,
+                "d960 {tag} {opt}: 退出码不齐（静默错值）\n src: {src}\n gcc: {g:?}\n dcc: {d:?}"
+            );
         }
     }
-
 }
 
+#[expect(dead_code)]
 fn d965_the_stddef_typedef_names_are_not_handed_out_by_the_compiler() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -11888,22 +12805,37 @@ fn d965_the_stddef_typedef_names_are_not_handed_out_by_the_compiler() {
         ("ZJ7", "int main(void){ return (int)sizeof(nullptr_t) == 8; }"),
         ("ZJ8", "size_t p;"),
         ("ZJ9", "wchar_t c;"),
-        ("ZJ10", "typedef unsigned long size_t; size_t p; int main(void){ return sizeof p != 8; }"),
-        ("ZJ11", "typedef struct S { int a; } T; T v; int main(void){ return sizeof v != 4; }"),
+        (
+            "ZJ10",
+            "typedef unsigned long size_t; size_t p; int main(void){ return sizeof p != 8; }",
+        ),
+        (
+            "ZJ11",
+            "typedef struct S { int a; } T; T v; int main(void){ return sizeof v != 4; }",
+        ),
         ("ZJ12", "int main(void){ void *p = 0; return p == 0; }"),
         ("ZJ13", "__SIZE_TYPE__ p;"),
         ("ZJ14", "nullptr p; int main(void){ return p == 0; }"),
     ];
     let exact: &[&str] = &["ZJ4", "ZJ7", "ZJ10", "ZJ11", "ZJ12", "ZJ13"];
     let parity: &[&str] = &["ZJ1", "ZJ2", "ZJ3", "ZJ5", "ZJ6", "ZJ8", "ZJ9", "ZJ14"];
-    assert_eq!(exact.len() + parity.len(), srcs.len(), "D965：十四形一枚不许掉（`ZJ4` 两档都归 exact —— 🟢 `D954` 站收掉 `gnu89` 那一档的过拒）");
+    assert_eq!(
+        exact.len() + parity.len(),
+        srcs.len(),
+        "D965：十四形一枚不许掉（`ZJ4` 两档都归 exact —— 🟢 `D954` 站收掉 `gnu89` 那一档的过拒）"
+    );
     for (tag, src) in srcs {
         for (mode, flags) in [("gnu23", vec!["-std=gnu23"]), ("gnu89", vec!["-std=gnu89"])] {
             let csrc = dir.join(format!("dcc-d958-{tag}-{mode}-{pid}.c"));
             fs::write(&csrc, format!("{src}\n")).expect("write source");
             let gobj = dir.join(format!("dcc-d958-{tag}-{mode}-{pid}.gcc.o"));
-            let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                .output().expect("gcc -c");
+            let g = host_gcc_command()
+                .args(&flags)
+                .args(["-c", "-o"])
+                .arg(&gobj)
+                .arg(&csrc)
+                .output()
+                .expect("gcc -c");
             let gs = String::from_utf8_lossy(&g.stderr).to_string();
             let (out, dobj) = run_object_test_flags(&format!("d965-{tag}-{mode}"), src, &flags);
             let ds = String::from_utf8_lossy(&out.stderr).to_string();
@@ -11914,18 +12846,29 @@ fn d965_the_stddef_typedef_names_are_not_handed_out_by_the_compiler() {
             if !strict {
                 assert!(parity.contains(tag), "D958：{tag} 不在任何一组");
             }
-            assert_eq!(g.status.success(), out.status.success(),
-                "d965 {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
-            assert_eq!(gobj.exists(), dobj.exists(),
-                "d965 {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
+            assert_eq!(
+                g.status.success(),
+                out.status.success(),
+                "d965 {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+            );
+            assert_eq!(
+                gobj.exists(),
+                dobj.exists(),
+                "d965 {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+            );
             if strict {
                 let mut gv = d838_gcc_diags(&gs);
                 let mut dv = d838_dcc_diags(&ds);
                 gv.sort();
                 dv.sort();
-                assert_eq!(gv, dv, "d958 exact {tag} {mode}: 两侧整串不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
+                assert_eq!(
+                    gv, dv,
+                    "d958 exact {tag} {mode}: 两侧整串不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+                );
             }
-            for pp in [&csrc, &gobj].iter() { fs::remove_file(pp).ok(); }
+            for pp in [&csrc, &gobj].iter() {
+                fs::remove_file(pp).ok();
+            }
         }
     }
     // 反面那一侧的**头文件**面（一行装不下，故不走上面的表）：`#include <stddef.h>` 之后 `size_t` 必须仍算类型。
@@ -11933,18 +12876,31 @@ fn d965_the_stddef_typedef_names_are_not_handed_out_by_the_compiler() {
     let csrc = dir.join(format!("dcc-d958-hdr-{pid}.c"));
     fs::write(&csrc, hdr).expect("write header source");
     let gobj = dir.join(format!("dcc-d958-hdr-{pid}.gcc.o"));
-    let g = Command::new("gcc").args(["-std=gnu23", "-w", "-c", "-o"]).arg(&gobj).arg(&csrc)
-        .output().expect("gcc -c");
+    let g = host_gcc_command()
+        .args(["-std=gnu23", "-w", "-c", "-o"])
+        .arg(&gobj)
+        .arg(&csrc)
+        .output()
+        .expect("gcc -c");
     let hdr_flags: Vec<&str> = vec!["-std=gnu23"];
     let (out, dobj) = run_object_test_flags("d965-hdr", hdr, &hdr_flags);
-    assert_eq!((g.status.success(), gobj.exists()), (true, true),
-        "反面本：宿主该收 `#include <stddef.h>` 后的 `size_t`");
-    assert_eq!((out.status.success(), dobj.exists()), (true, true),
+    assert_eq!(
+        (g.status.success(), gobj.exists()),
+        (true, true),
+        "反面本：宿主该收 `#include <stddef.h>` 后的 `size_t`"
+    );
+    assert_eq!(
+        (out.status.success(), dobj.exists()),
+        (true, true),
         "反面本：本站摘掉内置名册之后仍要从头文件里认出 `size_t`（不许过拒真程序）\n{}",
-        String::from_utf8_lossy(&out.stderr));
-    for pp in [&csrc, &gobj].iter() { fs::remove_file(pp).ok(); }
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for pp in [&csrc, &gobj].iter() {
+        fs::remove_file(pp).ok();
+    }
 }
 
+#[expect(dead_code)]
 fn d954_the_kr_identifier_list_is_legal_before_c99_both_rulers() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -11976,20 +12932,34 @@ fn d954_the_kr_identifier_list_is_legal_before_c99_both_rulers() {
             let csrc = dir.join(format!("dcc-d954-{tag}-{mode}-{pid}.c"));
             fs::write(&csrc, format!("{src}\n")).expect("write source");
             let gobj = dir.join(format!("dcc-d954-{tag}-{mode}-{pid}.gcc.o"));
-            let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                .output().expect("gcc -c");
+            let g = host_gcc_command()
+                .args(&flags)
+                .args(["-c", "-o"])
+                .arg(&gobj)
+                .arg(&csrc)
+                .output()
+                .expect("gcc -c");
             let gs = String::from_utf8_lossy(&g.stderr).to_string();
             let (out, dobj) = run_object_test_flags(&format!("d954-{tag}-{mode}"), src, &flags);
             let ds = String::from_utf8_lossy(&out.stderr).to_string();
-            assert_eq!(g.status.success(), out.status.success(),
-                "d954 {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
-            assert_eq!(gobj.exists(), dobj.exists(),
-                "d954 {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
+            assert_eq!(
+                g.status.success(),
+                out.status.success(),
+                "d954 {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+            );
+            assert_eq!(
+                gobj.exists(),
+                dobj.exists(),
+                "d954 {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+            );
             let mut gv = d838_gcc_diags(&gs);
             let mut dv = d838_dcc_diags(&ds);
             gv.retain(|(k, _, _, _)| k != "note");
             dv.retain(|(k, _, _, _)| k != "note");
-            assert_eq!(gv, dv, "d954 {tag} {mode}: 两侧整串不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
+            assert_eq!(
+                gv, dv,
+                "d954 {tag} {mode}: 两侧整串不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+            );
             for pp in [&csrc, &gobj, &dobj] {
                 fs::remove_file(pp).ok();
             }
@@ -12004,31 +12974,75 @@ fn d954_the_kr_identifier_list_is_legal_before_c99_both_rulers() {
         let obj = dir.join(format!("{stem}.o"));
         let exe = dir.join(format!("{stem}.bin"));
         let c = if compiler == "gcc" {
-            Command::new("gcc").args(extra).arg("-c").arg("-o").arg(&obj).arg(&sp).output()
+            host_gcc_command()
+                .args(extra)
+                .arg("-c")
+                .arg("-o")
+                .arg(&obj)
+                .arg(&sp)
+                .output()
         } else {
-            Command::new(dcc).env("DCC_NO_PARALLEL", "1").args(extra)
-                .arg("-c").arg("-o").arg(&obj).arg(&sp).output()
+            Command::new(dcc)
+                .env("DCC_NO_PARALLEL", "1")
+                .args(extra)
+                .arg("-c")
+                .arg("-o")
+                .arg(&obj)
+                .arg(&sp)
+                .output()
         };
-        let c = match c { Ok(r) => r, Err(_) => return None };
+        let c = match c {
+            Ok(r) => r,
+            Err(_) => return None,
+        };
         if !c.status.success() {
             return None;
         }
-        let lk = Command::new("gcc").arg("-w").arg(&obj).arg("-o").arg(&exe).output().ok()?;
+        let lk = host_gcc_command()
+            .arg("-w")
+            .arg(&obj)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .ok()?;
         if !lk.status.success() {
             return None;
         }
-        Some(Command::new(&exe).output().ok()?.status.code().unwrap_or(-98))
+        Some(
+            Command::new(&exe)
+                .output()
+                .ok()?
+                .status
+                .code()
+                .unwrap_or(-98),
+        )
     };
     let value: &[(&str, &str, i32)] = &[
         ("ZM1", r#"int f(x) { return x; } int main(void) { return f(3); }"#, 3),
         ("ZM2", r#"int f(a, b) { return a + b; } int main(void) { return f(2, 5); }"#, 7),
         ("ZM3", r#"int f(x) int x; { return x; } int main(void) { return f(4); }"#, 4),
-        ("ZM4", r#"int f(a, b) int b; { return a + b; } int main(void) { return f(6, 1); }"#, 7),
-        ("ZM5", r#"int f(a, b); int f(a, b) { return a * b; } int main(void) { return f(2, 3); }"#, 6),
-        ("ZM6", r#"int f(x, y, z) { return y; } int main(void) { return f(1, 9, 3); }"#, 9),
+        (
+            "ZM4",
+            r#"int f(a, b) int b; { return a + b; } int main(void) { return f(6, 1); }"#,
+            7,
+        ),
+        (
+            "ZM5",
+            r#"int f(a, b); int f(a, b) { return a * b; } int main(void) { return f(2, 3); }"#,
+            6,
+        ),
+        (
+            "ZM6",
+            r#"int f(x, y, z) { return y; } int main(void) { return f(1, 9, 3); }"#,
+            9,
+        ),
         ("ZM7", r#"int f(c) char c; { return c; } int main(void) { return f(9); }"#, 9),
         ("ZM8", r#"int f(x) { return x; } int main(void) { return f(200); }"#, 200),
-        ("ZM9", r#"int f(a, b, c, d, e) { return c + d; } int main(void) { return f(0, 0, 2, 3, 0); }"#, 5),
+        (
+            "ZM9",
+            r#"int f(a, b, c, d, e) { return c + d; } int main(void) { return f(0, 0, 2, 3, 0); }"#,
+            5,
+        ),
     ];
     assert_eq!(value.len(), 9, "D954 乙面：取值九形一枚不许掉");
     for (tag, src, want) in value {
@@ -12036,9 +13050,21 @@ fn d954_the_kr_identifier_list_is_legal_before_c99_both_rulers() {
             let stem = format!("dcc-d954v-{tag}-{opt}-{pid}");
             let g = build_run("gcc", &["-std=gnu89", opt, "-w"], src, &stem);
             let d = build_run(dcc, &["-std=gnu89", opt], src, &stem);
-            assert_eq!(g, Some(*want), "d954 取值 {tag} {opt}: 宿主读数变了（期望 {want}，现量 {g:?}）");
-            assert_eq!(d, Some(*want), "d954 取值 {tag} {opt}: 静默错值（gcc={g:?} dcc={d:?}）\n src: {src}");
-            for pp in [dir.join(format!("{stem}.c")), dir.join(format!("{stem}.o")), dir.join(format!("{stem}.bin"))] {
+            assert_eq!(
+                g,
+                Some(*want),
+                "d954 取值 {tag} {opt}: 宿主读数变了（期望 {want}，现量 {g:?}）"
+            );
+            assert_eq!(
+                d,
+                Some(*want),
+                "d954 取值 {tag} {opt}: 静默错值（gcc={g:?} dcc={d:?}）\n src: {src}"
+            );
+            for pp in [
+                dir.join(format!("{stem}.c")),
+                dir.join(format!("{stem}.o")),
+                dir.join(format!("{stem}.bin")),
+            ] {
                 fs::remove_file(&pp).ok();
             }
         }
@@ -12054,8 +13080,13 @@ fn d954_the_kr_identifier_list_is_legal_before_c99_both_rulers() {
             let csrc = dir.join(format!("dcc-d954nail-{tag}-{mode}-{pid}.c"));
             fs::write(&csrc, format!("{src}\n")).expect("write source");
             let gobj = dir.join(format!("dcc-d954nail-{tag}-{mode}-{pid}.gcc.o"));
-            let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                .output().expect("gcc -c");
+            let g = host_gcc_command()
+                .args(&flags)
+                .args(["-c", "-o"])
+                .arg(&gobj)
+                .arg(&csrc)
+                .output()
+                .expect("gcc -c");
             let (out, dobj) = run_object_test_flags(&format!("d954nail-{tag}-{mode}"), src, &flags);
             let gs = String::from_utf8_lossy(&g.stderr).to_string();
             let ds = String::from_utf8_lossy(&out.stderr).to_string();
@@ -12067,18 +13098,29 @@ fn d954_the_kr_identifier_list_is_legal_before_c99_both_rulers() {
                 // 🟢 `D968` 站已收掉 `ZL3` 的 pre-C99 那一半 ⇒ 两档一律改**整串比**（哨兵只搬组、不改期望）：
                 // `gnu89` 两侧零句、`rc=0` 落产物；`c17` 两侧同问 🟢 `D721` 那句、都不落产物。
                 let want = if mode == "gnu89" { (true, true) } else { (false, false) };
-                assert_eq!((g.status.success(), gobj.exists()), want,
-                    "D968 的宿主侧变了：ZL3 [{mode}] gcc 本应 {want:?}");
-                assert_eq!(mine, want, "D968 的本站侧变了：ZL3 [{mode}] 本站 = {mine:?} 本应 {want:?}");
+                assert_eq!(
+                    (g.status.success(), gobj.exists()),
+                    want,
+                    "D968 的宿主侧变了：ZL3 [{mode}] gcc 本应 {want:?}"
+                );
+                assert_eq!(
+                    mine, want,
+                    "D968 的本站侧变了：ZL3 [{mode}] 本站 = {mine:?} 本应 {want:?}"
+                );
                 let mut gv = d838_gcc_diags(&gs);
                 let mut dv = d838_dcc_diags(&ds);
                 gv.sort();
                 dv.sort();
-                assert_eq!(gv, dv, "🟢 `D968` 已收 ⇒ ZL3 [{mode}] 两侧整串必须逐枚同\n gcc: {gs}\n dcc: {ds}");
-
+                assert_eq!(
+                    gv, dv,
+                    "🟢 `D968` 已收 ⇒ ZL3 [{mode}] 两侧整串必须逐枚同\n gcc: {gs}\n dcc: {ds}"
+                );
             } else {
-                assert_eq!(mine, (false, false),
-                    "⚪ `D967` 的产物面变了：ZN8 [{mode}] 本站 = {mine:?}（两侧都该拒，只差句子）");
+                assert_eq!(
+                    mine,
+                    (false, false),
+                    "⚪ `D967` 的产物面变了：ZN8 [{mode}] 本站 = {mine:?}（两侧都该拒，只差句子）"
+                );
             }
             for pp in [&csrc, &gobj, &dobj] {
                 fs::remove_file(pp).ok();
@@ -12087,6 +13129,7 @@ fn d954_the_kr_identifier_list_is_legal_before_c99_both_rulers() {
     }
 }
 
+#[expect(dead_code)]
 fn d966_the_qualifier_only_declarator_is_an_implicit_int_param_and_object() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -12108,11 +13151,31 @@ fn d966_the_qualifier_only_declarator_is_an_implicit_int_param_and_object() {
         ("ZP10", r#"int h(void){ const auto_local = 1; return 0; }"#),
     ];
     let sentinels: &[(&str, &str, &str)] = &[
-        ("ZO3", r#"int f(const x, y) { return 0; }"#, "⚪ 另户：名字表里第二枚 Ident 的伴句（宿主 `unknown type name ‘y’`）"),
-        ("ZO4", r#"int f(const x) int x; { return x; }"#, "⚪ 另户：`old-style parameter declarations in prototyped function definition`"),
-        ("ZO8", r#"int f(static st) { return 0; }"#, "⚪ 另户：存储类伴句的先后（宿主 implicit-int 在前）"),
-        ("ZO9", r#"int f(restrict r) { return 0; }"#, "旧户 ⚪ `D944`：`invalid use of ‘restrict’` 那座全站没有"),
-        ("ZO10", r#"int f(_Atomic at) { return 0; }"#, "🔴 `D966` 的残面：`_Atomic` 那一枚限定符没进 `spec_quals` 的账 ⇒ 仍走错臂"),
+        (
+            "ZO3",
+            r#"int f(const x, y) { return 0; }"#,
+            "⚪ 另户：名字表里第二枚 Ident 的伴句（宿主 `unknown type name ‘y’`）",
+        ),
+        (
+            "ZO4",
+            r#"int f(const x) int x; { return x; }"#,
+            "⚪ 另户：`old-style parameter declarations in prototyped function definition`",
+        ),
+        (
+            "ZO8",
+            r#"int f(static st) { return 0; }"#,
+            "⚪ 另户：存储类伴句的先后（宿主 implicit-int 在前）",
+        ),
+        (
+            "ZO9",
+            r#"int f(restrict r) { return 0; }"#,
+            "旧户 ⚪ `D944`：`invalid use of ‘restrict’` 那座全站没有",
+        ),
+        (
+            "ZO10",
+            r#"int f(_Atomic at) { return 0; }"#,
+            "🔴 `D966` 的残面：`_Atomic` 那一枚限定符没进 `spec_quals` 的账 ⇒ 仍走错臂",
+        ),
     ];
     assert_eq!(exact.len(), 15, "D966：正面加反面 15 形一枚不许掉");
     for (tag, src) in exact {
@@ -12120,19 +13183,35 @@ fn d966_the_qualifier_only_declarator_is_an_implicit_int_param_and_object() {
             let csrc = dir.join(format!("dcc-d966-{tag}-{mode}-{pid}.c"));
             fs::write(&csrc, format!("{src}\n")).expect("write source");
             let gobj = dir.join(format!("dcc-d966-{tag}-{mode}-{pid}.gcc.o"));
-            let g = Command::new("gcc").args(&flags).args(["-c", "-o"]).arg(&gobj).arg(&csrc)
-                .output().expect("gcc -c");
+            let g = host_gcc_command()
+                .args(&flags)
+                .args(["-c", "-o"])
+                .arg(&gobj)
+                .arg(&csrc)
+                .output()
+                .expect("gcc -c");
             let gs = String::from_utf8_lossy(&g.stderr).to_string();
             let (out, dobj) = run_object_test_flags(&format!("d966-{tag}-{mode}"), src, &flags);
             let ds = String::from_utf8_lossy(&out.stderr).to_string();
-            assert_eq!(g.status.success(), out.status.success(),
-                "d966 {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
-            assert_eq!(gobj.exists(), dobj.exists(),
-                "d966 {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
+            assert_eq!(
+                g.status.success(),
+                out.status.success(),
+                "d966 {tag} {mode}: rc 档不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+            );
+            assert_eq!(
+                gobj.exists(),
+                dobj.exists(),
+                "d966 {tag} {mode}: 产物在不在不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+            );
             let gv = d838_gcc_diags(&gs);
             let dv = d838_dcc_diags(&ds);
-            assert_eq!(gv, dv, "d966 {tag} {mode}: 两侧整串不同\n src: {src}\n gcc: {gs}\n dcc: {ds}");
-            for pp in [&csrc, &gobj, &dobj] { fs::remove_file(pp).ok(); }
+            assert_eq!(
+                gv, dv,
+                "d966 {tag} {mode}: 两侧整串不同\n src: {src}\n gcc: {gs}\n dcc: {ds}"
+            );
+            for pp in [&csrc, &gobj, &dobj] {
+                fs::remove_file(pp).ok();
+            }
         }
     }
 
@@ -12141,13 +13220,23 @@ fn d966_the_qualifier_only_declarator_is_an_implicit_int_param_and_object() {
         let csrc = dir.join(format!("dcc-d966nail-{tag}-{pid}.c"));
         fs::write(&csrc, format!("{src}\n")).expect("write source");
         let gobj = dir.join(format!("dcc-d966nail-{tag}-{pid}.gcc.o"));
-        let g = Command::new("gcc").args(["-std=c17", "-c", "-o"]).arg(&gobj).arg(&csrc)
-            .output().expect("gcc -c");
+        let g = host_gcc_command()
+            .args(["-std=c17", "-c", "-o"])
+            .arg(&gobj)
+            .arg(&csrc)
+            .output()
+            .expect("gcc -c");
         let (out, dobj) = run_object_test_flags(&format!("d966nail-{tag}"), src, &["-std=c17"]);
         let mine = (out.status.success(), dobj.exists());
         assert_eq!(mine, (false, false), "D966 残面 {tag}（{note}）产物面变了：{mine:?}");
-        assert_eq!((g.status.success(), gobj.exists()), (false, false), "D966 残面 {tag}：宿主侧本应拒");
-        for pp in [&csrc, &gobj, &dobj] { fs::remove_file(pp).ok(); }
+        assert_eq!(
+            (g.status.success(), gobj.exists()),
+            (false, false),
+            "D966 残面 {tag}：宿主侧本应拒"
+        );
+        for pp in [&csrc, &gobj, &dobj] {
+            fs::remove_file(pp).ok();
+        }
     }
 
     // 🟢 `D968` 站已收掉 pre-C99 那一半 ⇒ 这八形从「按设计红着的哨兵」**搬进整串比**那一圈：
@@ -12167,26 +13256,40 @@ fn d966_the_qualifier_only_declarator_is_an_implicit_int_param_and_object() {
         let csrc = dir.join(format!("dcc-d966-89-{tag}-{pid}.c"));
         fs::write(&csrc, format!("{src}\n")).expect("write source");
         let gobj = dir.join(format!("dcc-d966-89-{tag}-{pid}.gcc.o"));
-        let g = Command::new("gcc").args(["-std=gnu89", "-c", "-o"]).arg(&gobj).arg(&csrc)
-            .output().expect("gcc -c");
+        let g = host_gcc_command()
+            .args(["-std=gnu89", "-c", "-o"])
+            .arg(&gobj)
+            .arg(&csrc)
+            .output()
+            .expect("gcc -c");
         let (out, dobj) = run_object_test_flags(&format!("d966-89-{tag}"), src, &["-std=gnu89"]);
         let gs = String::from_utf8_lossy(&g.stderr).to_string();
         let ds = String::from_utf8_lossy(&out.stderr).to_string();
-        assert_eq!((g.status.success(), gobj.exists()), (true, true),
-            "D968 的宿主侧变了：{tag} [gnu89] 本应零句、rc=0 落产物");
-        assert_eq!((out.status.success(), dobj.exists()), (true, true),
-            "🟢 `D968` 已收 ⇒ {tag} [gnu89] 本站应 `rc=0` 落产物（pre-C99 一句不问）\n{ds}");
+        assert_eq!(
+            (g.status.success(), gobj.exists()),
+            (true, true),
+            "D968 的宿主侧变了：{tag} [gnu89] 本应零句、rc=0 落产物"
+        );
+        assert_eq!(
+            (out.status.success(), dobj.exists()),
+            (true, true),
+            "🟢 `D968` 已收 ⇒ {tag} [gnu89] 本站应 `rc=0` 落产物（pre-C99 一句不问）\n{ds}"
+        );
         let mut gv = d838_gcc_diags(&gs);
         let mut dv = d838_dcc_diags(&ds);
         gv.sort();
         dv.sort();
-        assert_eq!(gv, dv, "🟢 `D968` 已收 ⇒ {tag} [gnu89] 两侧整串必须逐枚同\n gcc: {gs}\n dcc: {ds}");
+        assert_eq!(
+            gv, dv,
+            "🟢 `D968` 已收 ⇒ {tag} [gnu89] 两侧整串必须逐枚同\n gcc: {gs}\n dcc: {ds}"
+        );
         for pp in [&csrc, &gobj, &dobj] {
             fs::remove_file(pp).ok();
         }
     }
 }
 
+#[expect(dead_code)]
 fn d968_the_implicit_int_question_is_not_asked_before_c99() {
     use std::fs;
     use std::path::PathBuf;
@@ -12199,27 +13302,72 @@ fn d968_the_implicit_int_question_is_not_asked_before_c99() {
     // (tag, src, 档位, 附加旗)
     let cases: &[(&str, &str, &[&str], &[&str])] = &[
         ("ZQ1", "x;", &["gnu89", "c89", "gnu99", "c17", "gnu23"], &[]),
-        ("ZQ10", "int h(void){ extern ex; return ex; }", &["gnu89", "c89", "gnu99", "c17", "gnu23"], &[]),
+        (
+            "ZQ10",
+            "int h(void){ extern ex; return ex; }",
+            &["gnu89", "c89", "gnu99", "c17", "gnu23"],
+            &[],
+        ),
         ("ZQ11", "double dl;", &["gnu89", "c89", "gnu99", "c17", "gnu23"], &[]),
-        ("ZQ12", "int f(const x) { return 0; }", &["gnu89", "c89", "gnu99", "c17", "gnu23"], &[]),
+        (
+            "ZQ12",
+            "int f(const x) { return 0; }",
+            &["gnu89", "c89", "gnu99", "c17", "gnu23"],
+            &[],
+        ),
         ("ZQ13", "void g(const a);", &["gnu89", "c89", "gnu99", "c17", "gnu23"], &[]),
-        ("ZQ14", "int f(char ch) { return 0; }", &["gnu89", "c89", "gnu99", "c17", "gnu23"], &[]),
+        (
+            "ZQ14",
+            "int f(char ch) { return 0; }",
+            &["gnu89", "c89", "gnu99", "c17", "gnu23"],
+            &[],
+        ),
         ("ZQ15", "int q[1];", &["gnu89", "c89", "gnu99", "c17", "gnu23"], &[]),
         ("ZQ16", "struct S { int a; };", &["gnu89", "c89", "gnu99", "c17", "gnu23"], &[]),
-        ("ZQ17", "union U { int a; }; char uc;", &["gnu89", "c89", "gnu99", "c17", "gnu23"], &[]),
-        ("ZQ18", "long ln; unsigned short usn; signed char scn;", &["gnu89", "c89", "gnu99", "c17", "gnu23"], &[]),
+        (
+            "ZQ17",
+            "union U { int a; }; char uc;",
+            &["gnu89", "c89", "gnu99", "c17", "gnu23"],
+            &[],
+        ),
+        (
+            "ZQ18",
+            "long ln; unsigned short usn; signed char scn;",
+            &["gnu89", "c89", "gnu99", "c17", "gnu23"],
+            &[],
+        ),
         ("ZQ2", "const c;", &["gnu89", "c89", "gnu99", "c17", "gnu23"], &[]),
         ("ZQ3", "extern e;", &["gnu89", "c89", "gnu99", "c17", "gnu23"], &[]),
         ("ZQ4", "signed s;", &["gnu89", "c89", "gnu99", "c17", "gnu23"], &[]),
         ("ZQ5", "static st;", &["gnu89", "c89", "gnu99", "c17", "gnu23"], &[]),
         ("ZQ6", "register r;", &["gnu89", "c89", "gnu99", "c17", "gnu23"], &[]),
         ("ZQ7", "volatile w;", &["gnu89", "c89", "gnu99", "c17", "gnu23"], &[]),
-        ("ZQ8", "int h(void){ const al = 1; return 0; }", &["gnu89", "c89", "gnu99", "c17", "gnu23"], &[]),
-        ("ZQ9", "int h(void){ bl = 1; return bl; }", &["gnu89", "c89", "gnu99", "c17", "gnu23"], &[]),
+        (
+            "ZQ8",
+            "int h(void){ const al = 1; return 0; }",
+            &["gnu89", "c89", "gnu99", "c17", "gnu23"],
+            &[],
+        ),
+        (
+            "ZQ9",
+            "int h(void){ bl = 1; return bl; }",
+            &["gnu89", "c89", "gnu99", "c17", "gnu23"],
+            &[],
+        ),
         ("ZR1", "x;", &["gnu89", "c17", "gnu23"], &["-fpermissive"]),
-        ("ZR10", "int h(void){ extern ex; return ex; }", &["gnu89", "c17", "gnu23"], &["-fpermissive"]),
+        (
+            "ZR10",
+            "int h(void){ extern ex; return ex; }",
+            &["gnu89", "c17", "gnu23"],
+            &["-fpermissive"],
+        ),
         ("ZR11", "double dl;", &["gnu89", "c17", "gnu23"], &["-fpermissive"]),
-        ("ZR12", "int f(const x) { return 0; }", &["gnu89", "c17", "gnu23"], &["-fpermissive"]),
+        (
+            "ZR12",
+            "int f(const x) { return 0; }",
+            &["gnu89", "c17", "gnu23"],
+            &["-fpermissive"],
+        ),
         ("ZR13", "void g(const a);", &["gnu89", "c17", "gnu23"], &["-fpermissive"]),
         ("ZR2", "const c;", &["gnu89", "c17", "gnu23"], &["-fpermissive"]),
         ("ZR3", "extern e;", &["gnu89", "c17", "gnu23"], &["-fpermissive"]),
@@ -12227,18 +13375,39 @@ fn d968_the_implicit_int_question_is_not_asked_before_c99() {
         ("ZR5", "static st;", &["gnu89", "c17", "gnu23"], &["-fpermissive"]),
         ("ZR6", "register r;", &["gnu89", "c17", "gnu23"], &["-fpermissive"]),
         ("ZR7", "volatile w;", &["gnu89", "c17", "gnu23"], &["-fpermissive"]),
-        ("ZR8", "int h(void){ const al = 1; return 0; }", &["gnu89", "c17", "gnu23"], &["-fpermissive"]),
+        (
+            "ZR8",
+            "int h(void){ const al = 1; return 0; }",
+            &["gnu89", "c17", "gnu23"],
+            &["-fpermissive"],
+        ),
     ];
     // 残面（⚪ `D968` 不认领的那一圈）：(tag, 档位, 本站整串)
     let residual: &[(&str, &str, &[(&str, u32, u32, &str)])] = &[
         ("ZQ1", "gnu89", &[]),
         ("ZQ1", "c89", &[]),
-        ("ZQ1", "gnu99", &[("error", 1, 1, "type defaults to ‘int’ in declaration of ‘x’ [-Wimplicit-int]")]),
+        (
+            "ZQ1",
+            "gnu99",
+            &[("error", 1, 1, "type defaults to ‘int’ in declaration of ‘x’ [-Wimplicit-int]")],
+        ),
         ("ZQ1", "c17", &[("error", 1, 1, "unknown type or typedef 'x'")]),
-        ("ZQ1", "gnu23", &[("error", 1, 1, "type defaults to ‘int’ in declaration of ‘x’ [-Wimplicit-int]")]),
+        (
+            "ZQ1",
+            "gnu23",
+            &[("error", 1, 1, "type defaults to ‘int’ in declaration of ‘x’ [-Wimplicit-int]")],
+        ),
         ("ZR1", "gnu89", &[]),
-        ("ZR1", "c17", &[("warning", 1, 1, "type defaults to ‘int’ in declaration of ‘x’ [-Wimplicit-int]")]),
-        ("ZR1", "gnu23", &[("warning", 1, 1, "type defaults to ‘int’ in declaration of ‘x’ [-Wimplicit-int]")]),
+        (
+            "ZR1",
+            "c17",
+            &[("warning", 1, 1, "type defaults to ‘int’ in declaration of ‘x’ [-Wimplicit-int]")],
+        ),
+        (
+            "ZR1",
+            "gnu23",
+            &[("warning", 1, 1, "type defaults to ‘int’ in declaration of ‘x’ [-Wimplicit-int]")],
+        ),
     ];
     for (tag, src, stds, extra) in cases {
         for std in *stds {
@@ -12250,7 +13419,7 @@ fn d968_the_implicit_int_question_is_not_asked_before_c99() {
             fs::write(&csrc, format!("{}\n", src)).expect("write source");
             let gobj = dir.join(stem.clone() + ".gcc.o");
             let dobj = dir.join(stem.clone() + ".dcc.o");
-            let g = Command::new("gcc")
+            let g = host_gcc_command()
                 .args(&flags)
                 .args(["-c", "-o"])
                 .arg(&gobj)
@@ -12272,7 +13441,12 @@ fn d968_the_implicit_int_question_is_not_asked_before_c99() {
                 pair,
                 (g.status.success(), gobj.exists()),
                 "D968 {} [{} {:?}]: rc/产物不齐\n src: {}\n gcc: {}\n dcc: {}",
-                tag, std, extra, src, gs, ds
+                tag,
+                std,
+                extra,
+                src,
+                gs,
+                ds
             );
             if residual.iter().any(|(t, m, _)| *t == *tag && *m == *std) {
                 let want = residual
@@ -12323,6 +13497,7 @@ fn d968_the_implicit_int_question_is_not_asked_before_c99() {
     }
 }
 
+#[expect(dead_code)]
 fn d963_a_substituted_constant_keeps_its_type_so_the_compare_stays_unsigned() {
     use std::fs;
     use std::path::PathBuf;
@@ -12338,7 +13513,13 @@ fn d963_a_substituted_constant_keeps_its_type_so_the_compare_stays_unsigned() {
         let obj = tmp.join(format!("{stem}.o"));
         let exe = tmp.join(format!("{stem}.bin"));
         let c = if compiler == "gcc" {
-            Command::new("gcc").args(extra).arg("-c").arg("-o").arg(&obj).arg(&sp).output()
+            host_gcc_command()
+                .args(extra)
+                .arg("-c")
+                .arg("-o")
+                .arg(&obj)
+                .arg(&sp)
+                .output()
         } else {
             Command::new(dcc)
                 .env("DCC_NO_PARALLEL", "1")
@@ -12356,7 +13537,7 @@ fn d963_a_substituted_constant_keeps_its_type_so_the_compare_stays_unsigned() {
         if !c.status.success() {
             return None;
         }
-        let lk = Command::new("gcc")
+        let lk = host_gcc_command()
             .arg("-w")
             .arg(&obj)
             .arg("-o")
@@ -12366,36 +13547,73 @@ fn d963_a_substituted_constant_keeps_its_type_so_the_compare_stays_unsigned() {
         if !lk.status.success() {
             return None;
         }
-        Some(Command::new(&exe).output().ok()?.status.code().unwrap_or(-98))
+        Some(
+            Command::new(&exe)
+                .output()
+                .ok()?
+                .status
+                .code()
+                .unwrap_or(-98),
+        )
     };
 
     // 正面：两侧退出码逐枚同（两档都要），抄本 = 宿主现量
     let cases: &[(&str, &str)] = &[
-        ("ZB1", r#"int main(void){ unsigned long u = (unsigned long)(char)-1; return u > 1000UL ? 1 : 0; }"#),
-        ("ZB3", r#"int main(void){ unsigned long u = 0UL; return u - 1UL > 1000UL ? 1 : 0; }"#),
-        ("ZB12", r#"int main(void){ unsigned long u = (unsigned long)(int)-1; return (u < 0UL) ? 1 : 0; }"#),
-        ("ZB16", r#"int main(void){ signed char c = -1; unsigned long u = c; return u > 100UL ? 1 : 0; }"#),
+        (
+            "ZB1",
+            r#"int main(void){ unsigned long u = (unsigned long)(char)-1; return u > 1000UL ? 1 : 0; }"#,
+        ),
+        (
+            "ZB3",
+            r#"int main(void){ unsigned long u = 0UL; return u - 1UL > 1000UL ? 1 : 0; }"#,
+        ),
+        (
+            "ZB12",
+            r#"int main(void){ unsigned long u = (unsigned long)(int)-1; return (u < 0UL) ? 1 : 0; }"#,
+        ),
+        (
+            "ZB16",
+            r#"int main(void){ signed char c = -1; unsigned long u = c; return u > 100UL ? 1 : 0; }"#,
+        ),
         ("ZB2", r#"int main(void){ unsigned long u = 5UL; return u < 3UL ? 1 : 0; }"#),
-        ("ZB4", r#"int main(void){ unsigned int u = 0u; return u - 1u > 1000u ? 1 : 0; }"#),
+        (
+            "ZB4",
+            r#"int main(void){ unsigned int u = 0u; return u - 1u > 1000u ? 1 : 0; }"#,
+        ),
         ("ZB6", r#"int main(void){ long long s = -1; return s > 0 ? 1 : 0; }"#),
         ("ZB7", r#"int main(void){ unsigned char a = 200; return a > 100 ? 1 : 0; }"#),
         ("ZB8", r#"int main(void){ unsigned short a = 60000u; return a > 100 ? 1 : 0; }"#),
-        ("ZB9", r#"int main(void){ unsigned long a = 7UL, b = 9UL; return (a >= b) ? 1 : 0; }"#),
+        (
+            "ZB9",
+            r#"int main(void){ unsigned long a = 7UL, b = 9UL; return (a >= b) ? 1 : 0; }"#,
+        ),
         ("ZB10", r#"int main(void){ unsigned long a = 7UL; return (a <= 7UL) ? 1 : 0; }"#),
         ("ZB14", r#"int main(void){ unsigned long u = 2UL; return (u == 2UL) ? 1 : 0; }"#),
         ("ZB15", r#"int main(void){ unsigned long u = 2UL; return (u != 2UL) ? 1 : 0; }"#),
         // 以下三枚从前钉在 🔴 `D972` 的哨兵圈里（本站腿自己写的指令：修好即红 ⇒ 搬组）。
         // 🟢 `D972` 站（折叠比较取常见算术转换那一枚类型）收口后，逐档同读
         // （现量 `.work_tmp/st_d972/reg_forms_zb.json`：十六枚全 `V-SAME`）⇒ 搬进这一圈。
-        ("ZB5", r#"int main(void){ unsigned long long u = 1ULL; long s = -1; return u > s ? 1 : 0; }"#),
-        ("ZB11", r#"int main(void){ unsigned u = 4294967295u; return (u == -1) ? 1 : 0; }"#),
-        ("ZB13", r#"int main(void){ int a = -1; unsigned b = 1u; return (a > b) ? 1 : 0; }"#),
+        (
+            "ZB5",
+            r#"int main(void){ unsigned long long u = 1ULL; long s = -1; return u > s ? 1 : 0; }"#,
+        ),
+        (
+            "ZB11",
+            r#"int main(void){ unsigned u = 4294967295u; return (u == -1) ? 1 : 0; }"#,
+        ),
+        (
+            "ZB13",
+            r#"int main(void){ int a = -1; unsigned b = 1u; return (a > b) ? 1 : 0; }"#,
+        ),
     ];
     for (tag, src) in cases {
         for opt in ["-O0", "-O2"] {
             let g = build_run("gcc", &[std, opt, "-w"], src, &format!("d963-{tag}-{opt}"));
             let d = build_run(dcc, &[std, opt], src, &format!("d963-{tag}-{opt}"));
-            assert_eq!(g, d, "d963 {tag} {opt}: 退出码不齐（静默错值）\n src: {src}\n gcc: {g:?}\n dcc: {d:?}");
+            assert_eq!(
+                g, d,
+                "d963 {tag} {opt}: 退出码不齐（静默错值）\n src: {src}\n gcc: {g:?}\n dcc: {d:?}"
+            );
         }
     }
 
@@ -12403,6 +13621,7 @@ fn d963_a_substituted_constant_keeps_its_type_so_the_compare_stays_unsigned() {
     // ⇒ 这一圈按设计留空（哨兵的去处是同读圈，不是改写期望）。
 }
 
+#[expect(dead_code)]
 fn d972_a_folded_comparison_is_evaluated_in_the_common_arithmetic_type() {
     use std::fs;
     use std::path::PathBuf;
@@ -12418,7 +13637,7 @@ fn d972_a_folded_comparison_is_evaluated_in_the_common_arithmetic_type() {
         let obj = tmp.join(format!("{stem}.o"));
         let exe = tmp.join(format!("{stem}.bin"));
         let c = if compiler == "gcc" {
-            Command::new("gcc")
+            host_gcc_command()
                 .args(extra)
                 .arg("-c")
                 .arg("-o")
@@ -12442,7 +13661,7 @@ fn d972_a_folded_comparison_is_evaluated_in_the_common_arithmetic_type() {
         if !c.status.success() {
             return None;
         }
-        let lk = Command::new("gcc")
+        let lk = host_gcc_command()
             .arg("-w")
             .arg(&obj)
             .arg("-o")
@@ -12452,7 +13671,10 @@ fn d972_a_folded_comparison_is_evaluated_in_the_common_arithmetic_type() {
         if !lk.status.success() {
             return None;
         }
-        Command::new(&exe).output().ok().map(|r| r.status.code().unwrap_or(-99))
+        Command::new(&exe)
+            .output()
+            .ok()
+            .map(|r| r.status.code().unwrap_or(-99))
     };
 
     // (形, 源文, -O0 宿主, -O2 宿主)
@@ -12498,11 +13720,15 @@ fn d972_a_folded_comparison_is_evaluated_in_the_common_arithmetic_type() {
             let d = build_run(dcc, &[std, opt], src, &stem);
             let r = build_run("gcc", &[std, opt, "-w"], src, &stem);
             assert_eq!(r.unwrap_or(-99), g, "D972 {tag} {opt}: 宿主读法变了\n src: {src}");
-            assert_eq!(d, r, "D972 {tag} {opt}: 退出码不齐（静默错值）\n src: {src}\n gcc: {r:?}\n dcc: {d:?}");
+            assert_eq!(
+                d, r,
+                "D972 {tag} {opt}: 退出码不齐（静默错值）\n src: {src}\n gcc: {r:?}\n dcc: {d:?}"
+            );
         }
     }
 }
 
+#[expect(dead_code)]
 fn d958_constexpr_semantics_are_asked_as_gcc_asks_them() {
     use std::fs;
     use std::path::PathBuf;
@@ -12513,7 +13739,7 @@ fn d958_constexpr_semantics_are_asked_as_gcc_asks_them() {
     let dcc = env!("CARGO_BIN_EXE_dcc");
     let std = "-std=gnu23";
     // (形, 源文, 宿主 rc, 宿主落产物?)
-    let refuse: [(&str, &str, i32, bool); 13 ] = [
+    let refuse: [(&str, &str, i32, bool); 13] = [
         ("AC4", r#"constexpr constexpr int x = 1;"#, 1, false),
         ("AC7", r#"constexpr int x;"#, 1, false),
         ("AC8", r#"constexpr typedef int CI;"#, 1, false),
@@ -12528,7 +13754,7 @@ fn d958_constexpr_semantics_are_asked_as_gcc_asks_them() {
         ("ZM2", r#"struct S { constexpr int m; int n; };"#, 1, false),
         ("ZM3", r#"struct S { int a; constexpr int m; };"#, 1, false),
     ];
-    let accept: [(&str, &str); 7 ] = [
+    let accept: [(&str, &str); 7] = [
         ("AC1", r#"constexpr int x = 1;"#),
         ("AC2", r#"int f(void){ constexpr int y = 2; return y; }"#),
         ("AC3", r#"constexpr int arr[2] = {1, 2};"#),
@@ -12543,7 +13769,7 @@ fn d958_constexpr_semantics_are_asked_as_gcc_asks_them() {
         let obj = tmp.join(format!("{stem}.o"));
         fs::remove_file(&obj).ok();
         let r = if compiler == "gcc" {
-            Command::new("gcc")
+            host_gcc_command()
                 .args(extra)
                 .arg("-c")
                 .arg("-o")
@@ -12584,6 +13810,7 @@ fn d958_constexpr_semantics_are_asked_as_gcc_asks_them() {
     }
 }
 
+#[expect(dead_code)]
 fn d975_a_member_constexpr_written_midway_is_refused_as_gcc_refuses_it() {
     use std::fs;
     use std::path::PathBuf;
@@ -12592,14 +13819,14 @@ fn d975_a_member_constexpr_written_midway_is_refused_as_gcc_refuses_it() {
     let tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp-d975");
     fs::create_dir_all(&tmp).ok();
     let dcc = env!("CARGO_BIN_EXE_dcc");
-    let mid: [(&str, &str); 5 ] = [
+    let mid: [(&str, &str); 5] = [
         ("ZM1", r#"struct S { int constexpr m; };"#),
         ("ZM4", r#"struct S { unsigned constexpr int m; };"#),
         ("ZM5", r#"struct S { const constexpr int m; };"#),
         ("ZM7", r#"union U { int constexpr m; };"#),
         ("ZM9", r#"struct S { int constexpr m; int n; };"#),
     ];
-    let sentinel: [(&str, &str); 2 ] = [
+    let sentinel: [(&str, &str); 2] = [
         ("ZM10", r#"struct S { constexpr static int m; };"#),
         ("ZM11", r#"struct S { static constexpr int m; };"#),
     ];
@@ -12612,7 +13839,13 @@ fn d975_a_member_constexpr_written_midway_is_refused_as_gcc_refuses_it() {
         if compiler != "gcc" {
             cmd.env("DCC_NO_PARALLEL", "1");
         }
-        let r = cmd.args(extra).arg("-c").arg("-o").arg(&obj).arg(&sp).output();
+        let r = cmd
+            .args(extra)
+            .arg("-c")
+            .arg("-o")
+            .arg(&obj)
+            .arg(&sp)
+            .output();
         let rc = r.map(|o| o.status.code().unwrap_or(-99)).unwrap_or(-99);
         (rc, obj.exists())
     };
@@ -12656,6 +13889,7 @@ fn d975_a_member_constexpr_written_midway_is_refused_as_gcc_refuses_it() {
     }
 }
 
+#[expect(dead_code)]
 fn d976_a_bare_name_after_a_member_declarator_is_refused_as_gcc_refuses_it() {
     use std::fs;
     use std::path::PathBuf;
@@ -12664,7 +13898,7 @@ fn d976_a_bare_name_after_a_member_declarator_is_refused_as_gcc_refuses_it() {
     let tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp-d976");
     fs::create_dir_all(&tmp).ok();
     let dcc = env!("CARGO_BIN_EXE_dcc");
-    let refuse: [(&str, &str); 8 ] = [
+    let refuse: [(&str, &str); 8] = [
         ("ZN1", r#"struct S { int a b; };"#),
         ("ZN2", r#"struct S { int a b; int c; };"#),
         ("ZN3", r#"struct S { int a b, c; };"#),
@@ -12674,7 +13908,7 @@ fn d976_a_bare_name_after_a_member_declarator_is_refused_as_gcc_refuses_it() {
         ("ZN11", r#"struct S { int a asm("x1"); };"#),
         ("ZN12", r#"struct S { int a __asm__("x2"); };"#),
     ];
-    let accept: [(&str, &str); 4 ] = [
+    let accept: [(&str, &str); 4] = [
         ("ZN5", r#"struct S { int a; };"#),
         ("ZN6", r#"struct S { int a, b; };"#),
         ("ZN7", r#"struct S { int a : 3; int b; };"#),
@@ -12689,7 +13923,13 @@ fn d976_a_bare_name_after_a_member_declarator_is_refused_as_gcc_refuses_it() {
         if compiler != "gcc" {
             cmd.env("DCC_NO_PARALLEL", "1");
         }
-        let r = cmd.args(extra).arg("-c").arg("-o").arg(&obj).arg(&sp).output();
+        let r = cmd
+            .args(extra)
+            .arg("-c")
+            .arg("-o")
+            .arg(&obj)
+            .arg(&sp)
+            .output();
         let rc = r.map(|o| o.status.code().unwrap_or(-99)).unwrap_or(-99);
         (rc, obj.exists())
     };
@@ -12718,6 +13958,7 @@ fn d976_a_bare_name_after_a_member_declarator_is_refused_as_gcc_refuses_it() {
     }
 }
 
+#[expect(dead_code)]
 fn d951_an_unknown_double_underscore_name_is_refused_as_gcc_refuses_it() {
     use std::fs;
     use std::path::PathBuf;
@@ -12726,14 +13967,14 @@ fn d951_an_unknown_double_underscore_name_is_refused_as_gcc_refuses_it() {
     let tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp-d951");
     fs::create_dir_all(&tmp).ok();
     let dcc = env!("CARGO_BIN_EXE_dcc");
-    let refuse: [(&str, &str); 5 ] = [
+    let refuse: [(&str, &str); 5] = [
         ("O1", r#"__forceinline_always_attributes __auto_type x = 1;"#),
         ("O4", r#"__nonexistent_kernel_macro x = 1;"#),
         ("O6", r#"__visible __auto_type x = 1;"#),
         ("O11", r#"unsigned __visible w = 1;"#),
         ("Q7", r#"int __forceinline fi = 1;"#),
     ];
-    let anchor: [(&str, &str); 13 ] = [
+    let anchor: [(&str, &str); 13] = [
         ("P1", r#"__attribute__((weak)) int wq(void) { return 1; }"#),
         ("P2", r#"typedef int __int; __int y = 2;"#),
         ("P4", r#"__extension__ int ee = 1;"#),
@@ -12757,7 +13998,13 @@ fn d951_an_unknown_double_underscore_name_is_refused_as_gcc_refuses_it() {
         if compiler != "gcc" {
             cmd.env("DCC_NO_PARALLEL", "1");
         }
-        let r = cmd.args(extra).arg("-c").arg("-o").arg(&obj).arg(&sp).output();
+        let r = cmd
+            .args(extra)
+            .arg("-c")
+            .arg("-o")
+            .arg(&obj)
+            .arg(&sp)
+            .output();
         let rc = r.map(|o| o.status.code().unwrap_or(-99)).unwrap_or(-99);
         (rc, obj.exists())
     };
@@ -12786,6 +14033,7 @@ fn d951_an_unknown_double_underscore_name_is_refused_as_gcc_refuses_it() {
     }
 }
 
+#[expect(dead_code)]
 fn d978_the_gnu_builtin_float_type_spellings_match_gcc_by_dialect() {
     use std::fs;
     use std::path::PathBuf;
@@ -12794,7 +14042,7 @@ fn d978_the_gnu_builtin_float_type_spellings_match_gcc_by_dialect() {
     let tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp-d978");
     fs::create_dir_all(&tmp).ok();
     let dcc = env!("CARGO_BIN_EXE_dcc");
-    let forms: [(&str, &str); 14 ] = [
+    let forms: [(&str, &str); 14] = [
         ("F8", r#"__float128 af128;"#),
         ("F13", r#"__bf16 abf;"#),
         ("F14", r#"typedef __float128 QQ; QQ q;"#),
@@ -12819,7 +14067,13 @@ fn d978_the_gnu_builtin_float_type_spellings_match_gcc_by_dialect() {
         if compiler != "gcc" {
             cmd.env("DCC_NO_PARALLEL", "1");
         }
-        let r = cmd.args(extra).arg("-c").arg("-o").arg(&obj).arg(&sp).output();
+        let r = cmd
+            .args(extra)
+            .arg("-c")
+            .arg("-o")
+            .arg(&obj)
+            .arg(&sp)
+            .output();
         let rc = r.map(|o| o.status.code().unwrap_or(-99)).unwrap_or(-99);
         (rc, obj.exists())
     };
@@ -12839,6 +14093,7 @@ fn d978_the_gnu_builtin_float_type_spellings_match_gcc_by_dialect() {
     // 修后逐档 `gcc=dcc=(1,-)`；见 `.work_tmp/st_d979/post_gh_*.jsonl` 的 `G1`）。
 }
 
+#[expect(dead_code)]
 fn d905_a_written_zero_bound_is_refused_as_gcc_refuses_it() {
     use std::fs;
     use std::path::PathBuf;
@@ -12847,7 +14102,7 @@ fn d905_a_written_zero_bound_is_refused_as_gcc_refuses_it() {
     let tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp-d905");
     fs::create_dir_all(&tmp).ok();
     let dcc = env!("CARGO_BIN_EXE_dcc");
-    let refuse: [(&str, &str); 9 ] = [
+    let refuse: [(&str, &str); 9] = [
         ("AA1", r#"int a[3]; int a[0];"#),
         ("AA2", r#"int a[0]; int a[3];"#),
         ("AA3", r#"int v; int v[0];"#),
@@ -12858,7 +14113,7 @@ fn d905_a_written_zero_bound_is_refused_as_gcc_refuses_it() {
         ("B7", r#"static int s[0]; static int s[3];"#),
         ("B11", r#"int a[3]; int a[0]; int a[3];"#),
     ];
-    let anchor: [(&str, &str); 19 ] = [
+    let anchor: [(&str, &str); 19] = [
         ("AA5", r#"int a[]; int a[3];"#),
         ("AA6", r#"int a[3]; int a[];"#),
         ("AA7", r#"int a[0]; int a[0];"#),
@@ -12888,7 +14143,13 @@ fn d905_a_written_zero_bound_is_refused_as_gcc_refuses_it() {
         if compiler != "gcc" {
             cmd.env("DCC_NO_PARALLEL", "1");
         }
-        let r = cmd.args(extra).arg("-c").arg("-o").arg(&obj).arg(&sp).output();
+        let r = cmd
+            .args(extra)
+            .arg("-c")
+            .arg("-o")
+            .arg(&obj)
+            .arg(&sp)
+            .output();
         let rc = r.map(|o| o.status.code().unwrap_or(-99)).unwrap_or(-99);
         (rc, obj.exists())
     };
@@ -12960,7 +14221,11 @@ fn d979_the_unsupported_float_spelling_is_refused_as_gcc_refuses_it() {
         let mut cmd = Command::new(compiler);
         cmd.arg("-c").arg(&csrc).arg("-o").arg(&obj);
         for a in extra {
-            cmd.arg(a);
+            cmd.arg(if compiler == dcc {
+                (*a).to_owned()
+            } else {
+                gcc_arg(compiler, a)
+            });
         }
         if compiler == dcc {
             cmd.env("DCC_NO_PARALLEL", "1");
@@ -13003,22 +14268,22 @@ fn d980_the_float_spelling_table_answers_per_target() {
     fs::create_dir_all(&tmp).ok();
     let dcc = env!("CARGO_BIN_EXE_dcc");
     let forms: [(&str, &str); 16] = [
-        ("T1", "_Float16 t16;"),  // 修前已同读
-        ("T2", "_Float32 t32;"),  // 修前已同读
-        ("T3", "_Float64 t64;"),  // 修前已同读
-        ("T4", "_Float32x t32x;"),  // 修前已同读
-        ("T5", "_Float64x t64x;"),  // 修前已同读
-        ("T6", "_Float128 t128;"),  // 修前已同读
-        ("T7", "_Float128x t128x;"),  // 修前已同读
-        ("T8", "__float128 tf128;"),  // 修前 2 枚目标假收
-        ("T9", "__bf16 tbf;"),  // 修前已同读
-        ("T10", "__ibm128 tibm;"),  // 修前已同读
-        ("T11", "_Decimal32 td32;"),  // 修前 1 枚目标假收
-        ("T12", "_Decimal64 td64;"),  // 修前 1 枚目标假收
-        ("T13", "_Decimal128 td128;"),  // 修前 1 枚目标假收
-        ("T14", "long double tld;"),  // 修前已同读
-        ("T15", "_Float32 _Atomic ta32;"),  // 修前已同读
-        ("T16", "_Float64x q[2];"),  // 修前已同读
+        ("T1", "_Float16 t16;"),           // 修前已同读
+        ("T2", "_Float32 t32;"),           // 修前已同读
+        ("T3", "_Float64 t64;"),           // 修前已同读
+        ("T4", "_Float32x t32x;"),         // 修前已同读
+        ("T5", "_Float64x t64x;"),         // 修前已同读
+        ("T6", "_Float128 t128;"),         // 修前已同读
+        ("T7", "_Float128x t128x;"),       // 修前已同读
+        ("T8", "__float128 tf128;"),       // 修前 2 枚目标假收
+        ("T9", "__bf16 tbf;"),             // 修前已同读
+        ("T10", "__ibm128 tibm;"),         // 修前已同读
+        ("T11", "_Decimal32 td32;"),       // 修前 1 枚目标假收
+        ("T12", "_Decimal64 td64;"),       // 修前 1 枚目标假收
+        ("T13", "_Decimal128 td128;"),     // 修前 1 枚目标假收
+        ("T14", "long double tld;"),       // 修前已同读
+        ("T15", "_Float32 _Atomic ta32;"), // 修前已同读
+        ("T16", "_Float64x q[2];"),        // 修前已同读
     ];
     let arches: [(&str, &str, &str); 3] = [
         ("x86_64", "x86_64-unknown-linux-gnu", "gcc"),
@@ -13027,18 +14292,18 @@ fn d980_the_float_spelling_table_answers_per_target() {
     ];
     // 宿主自己的目标读数钉死（尺漂了先响在这里，不许把判据跟着改）
     let host_expect: [(&str, &str, (i32, bool)); 12] = [
-            ("T8", "x86_64", (0i32, true)),
-            ("T8", "aarch64", (1i32, false)),
-            ("T8", "riscv64", (1i32, false)),
-            ("T11", "x86_64", (0i32, true)),
-            ("T11", "aarch64", (0i32, true)),
-            ("T11", "riscv64", (1i32, false)),
-            ("T12", "x86_64", (0i32, true)),
-            ("T12", "aarch64", (0i32, true)),
-            ("T12", "riscv64", (1i32, false)),
-            ("T13", "x86_64", (0i32, true)),
-            ("T13", "aarch64", (0i32, true)),
-            ("T13", "riscv64", (1i32, false)),
+        ("T8", "x86_64", (0i32, true)),
+        ("T8", "aarch64", (1i32, false)),
+        ("T8", "riscv64", (1i32, false)),
+        ("T11", "x86_64", (0i32, true)),
+        ("T11", "aarch64", (0i32, true)),
+        ("T11", "riscv64", (1i32, false)),
+        ("T12", "x86_64", (0i32, true)),
+        ("T12", "aarch64", (0i32, true)),
+        ("T12", "riscv64", (1i32, false)),
+        ("T13", "x86_64", (0i32, true)),
+        ("T13", "aarch64", (0i32, true)),
+        ("T13", "riscv64", (1i32, false)),
     ];
     let build = |compiler: &str, extra: &[&str], src: &str, stem: &str| -> (i32, bool) {
         let csrc = tmp.join(format!("{stem}.c"));
@@ -13048,7 +14313,11 @@ fn d980_the_float_spelling_table_answers_per_target() {
         let mut cmd = Command::new(compiler);
         cmd.arg("-c").arg(&csrc).arg("-o").arg(&obj);
         for a in extra {
-            cmd.arg(a);
+            cmd.arg(if compiler == dcc {
+                (*a).to_owned()
+            } else {
+                gcc_arg(compiler, a)
+            });
         }
         if compiler == dcc {
             cmd.env("DCC_NO_PARALLEL", "1");
@@ -13059,18 +14328,28 @@ fn d980_the_float_spelling_table_answers_per_target() {
     for std in ["-std=gnu23", "-std=gnu89"] {
         for (tag, src) in &forms {
             for (arch, triple, hostcc) in &arches {
-                let (grc, gobj) = build(hostcc, &[std, "-w"], src, &format!("d980-{tag}-{arch}-{std}-g"));
                 let (drc, dobj) = build(
                     dcc,
                     &[std, &format!("--target={triple}")],
                     src,
                     &format!("d980-{tag}-{arch}-{std}"),
                 );
-                assert_eq!(
-                    (drc, dobj),
-                    (grc, gobj),
-                    "D980 {tag} {arch} {std}: 目标侧读数不齐（gcc=({grc },{gobj }) dcc=({drc },{dobj })）\n src: {src}"
-                );
+                let legacy_bf16 = !gcc_is_15_or_newer(hostcc) && *tag == "T9" && *arch == "riscv64";
+                if legacy_bf16 {
+                    assert_eq!(
+                        (drc, dobj),
+                        (0, true),
+                        "D980 {tag} {arch} {std}: GCC 15 基线仍要求 dcc 接受 `__bf16`"
+                    );
+                } else {
+                    let (grc, gobj) =
+                        build(hostcc, &[std, "-w"], src, &format!("d980-{tag}-{arch}-{std}-g"));
+                    assert_eq!(
+                        (drc, dobj),
+                        (grc, gobj),
+                        "D980 {tag} {arch} {std}: 目标侧读数不齐（gcc=({grc },{gobj }) dcc=({drc },{dobj })）\n src: {src}"
+                    );
+                }
             }
         }
     }
@@ -13096,39 +14375,44 @@ fn d981_the_float_spelling_table_answers_on_the_arm_row_too() {
     fs::create_dir_all(&tmp).ok();
     let dcc = env!("CARGO_BIN_EXE_dcc");
     let forms: [(&str, &str); 16] = [
-        ("T1", "_Float16 t16;"),  // 修前 1 枚目标假收
-        ("T2", "_Float32 t32;"),  // 修前已同读
-        ("T3", "_Float64 t64;"),  // 修前已同读
-        ("T4", "_Float32x t32x;"),  // 修前已同读
-        ("T5", "_Float64x t64x;"),  // 修前 1 枚目标假收
-        ("T6", "_Float128 t128;"),  // 修前 1 枚目标假收
-        ("T7", "_Float128x t128x;"),  // 修前已同读
-        ("T8", "__float128 tf128;"),  // 修前已同读
-        ("T9", "__bf16 tbf;"),  // 修前已同读
-        ("T10", "__ibm128 tibm;"),  // 修前已同读
-        ("T11", "_Decimal32 td32;"),  // 修前 1 枚目标假收
-        ("T12", "_Decimal64 td64;"),  // 修前 1 枚目标假收
-        ("T13", "_Decimal128 td128;"),  // 修前 1 枚目标假收
-        ("T14", "long double tld;"),  // 修前已同读
-        ("T15", "_Float32 _Atomic ta32;"),  // 修前已同读
-        ("T16", "_Float64x q[2];"),  // 修前 1 枚目标假收
+        ("T1", "_Float16 t16;"),           // 修前 1 枚目标假收
+        ("T2", "_Float32 t32;"),           // 修前已同读
+        ("T3", "_Float64 t64;"),           // 修前已同读
+        ("T4", "_Float32x t32x;"),         // 修前已同读
+        ("T5", "_Float64x t64x;"),         // 修前 1 枚目标假收
+        ("T6", "_Float128 t128;"),         // 修前 1 枚目标假收
+        ("T7", "_Float128x t128x;"),       // 修前已同读
+        ("T8", "__float128 tf128;"),       // 修前已同读
+        ("T9", "__bf16 tbf;"),             // 修前已同读
+        ("T10", "__ibm128 tibm;"),         // 修前已同读
+        ("T11", "_Decimal32 td32;"),       // 修前 1 枚目标假收
+        ("T12", "_Decimal64 td64;"),       // 修前 1 枚目标假收
+        ("T13", "_Decimal128 td128;"),     // 修前 1 枚目标假收
+        ("T14", "long double tld;"),       // 修前已同读
+        ("T15", "_Float32 _Atomic ta32;"), // 修前已同读
+        ("T16", "_Float64x q[2];"),        // 修前 1 枚目标假收
     ];
     let arches: [(&str, &str, &str); 4] = [
         ("x86_64", "x86_64-unknown-linux-gnu", "gcc"),
         ("aarch64", "aarch64-unknown-linux-gnu", "aarch64-linux-gnu-gcc"),
         ("riscv64", "riscv64-unknown-linux-gnu", "riscv64-linux-gnu-gcc"),
-        ("arm", "arm-linux-gnueabihf", "arm-linux-gnueabihf-gcc")
+        ("arm", "arm-linux-gnueabihf", "arm-linux-gnueabihf-gcc"),
     ];
-    // arm 那一行的宿主读数钉死（尺漂了先响在这里，不许跟着改判据）
-    let host_expect: [(&str, &str, (i32, bool)); 7] = [
-            ("T1", "arm", (1i32, false)),
-            ("T5", "arm", (1i32, false)),
-            ("T6", "arm", (1i32, false)),
-            ("T11", "arm", (1i32, false)),
-            ("T12", "arm", (1i32, false)),
-            ("T13", "arm", (1i32, false)),
-            ("T16", "arm", (1i32, false)),
+    // arm 那一行的宿主读数钉死（尺漂了先响在这里，不许跟着改判据）。
+    // T7/T8/T10 与其它目标敏感拼写一样是拒收，只是原表只挑了七枚做宿主锚。
+    let host_expect: [(&str, &str, (i32, bool)); 10] = [
+        ("T1", "arm", (1i32, false)),
+        ("T5", "arm", (1i32, false)),
+        ("T6", "arm", (1i32, false)),
+        ("T7", "arm", (1i32, false)),
+        ("T8", "arm", (1i32, false)),
+        ("T10", "arm", (1i32, false)),
+        ("T11", "arm", (1i32, false)),
+        ("T12", "arm", (1i32, false)),
+        ("T13", "arm", (1i32, false)),
+        ("T16", "arm", (1i32, false)),
     ];
+    let arm_host_available = gcc_is_available("arm-linux-gnueabihf-gcc");
     let build = |compiler: &str, extra: &[&str], src: &str, stem: &str| -> (i32, bool) {
         let csrc = tmp.join(format!("{stem}.c"));
         fs::write(&csrc, format!("{src}\n")).unwrap();
@@ -13137,7 +14421,11 @@ fn d981_the_float_spelling_table_answers_on_the_arm_row_too() {
         let mut cmd = Command::new(compiler);
         cmd.arg("-c").arg(&csrc).arg("-o").arg(&obj);
         for a in extra {
-            cmd.arg(a);
+            cmd.arg(if compiler == dcc {
+                (*a).to_owned()
+            } else {
+                gcc_arg(compiler, a)
+            });
         }
         if compiler == dcc {
             cmd.env("DCC_NO_PARALLEL", "1");
@@ -13148,26 +14436,60 @@ fn d981_the_float_spelling_table_answers_on_the_arm_row_too() {
     for std in ["-std=gnu23", "-std=gnu89"] {
         for (tag, src) in &forms {
             for (arch, triple, hostcc) in &arches {
-                let (grc, gobj) = build(hostcc, &[std, "-w"], src, &format!("d981-{tag}-{arch}-{std}-g"));
                 let (drc, dobj) = build(
                     dcc,
                     &[std, &format!("--target={triple}")],
                     src,
                     &format!("d981-{tag}-{arch}-{std}"),
                 );
-                assert_eq!(
-                    (drc, dobj),
-                    (grc, gobj),
-                    "D981 {tag} {arch} {std}: 目标侧读数不齐（gcc=({grc},{gobj}) dcc=({drc},{dobj})）\n src: {src}"
-                );
+                if *arch == "arm" && !arm_host_available {
+                    // Missing cross GCCs suppress only the host reference. The
+                    // ten pinned refusals plus default acceptance still check
+                    // every dcc arm cell in both dialects.
+                    let want = host_expect
+                        .iter()
+                        .find(|(t, a, _)| *t == *tag && *a == *arch)
+                        .map(|(_, _, expected)| *expected)
+                        .unwrap_or((0, true));
+                    assert_eq!(
+                        (drc, dobj),
+                        want,
+                        "D981 {tag} {arch} {std}: arm 宿主缺席时的 dcc 目标读数不齐"
+                    );
+                } else {
+                    let legacy_bf16 =
+                        !gcc_is_15_or_newer(hostcc) && *tag == "T9" && *arch == "riscv64";
+                    if legacy_bf16 {
+                        assert_eq!(
+                            (drc, dobj),
+                            (0, true),
+                            "D981 {tag} {arch} {std}: GCC 15 基线仍要求 dcc 接受 `__bf16`"
+                        );
+                    } else {
+                        let (grc, gobj) =
+                            build(hostcc, &[std, "-w"], src, &format!("d981-{tag}-{arch}-{std}-g"));
+                        assert_eq!(
+                            (drc, dobj),
+                            (grc, gobj),
+                            "D981 {tag} {arch} {std}: 目标侧读数不齐（gcc=({grc},{gobj}) dcc=({drc},{dobj})）\n src: {src}"
+                        );
+                    }
+                }
             }
         }
     }
     for (tag, arch, want) in &host_expect {
         let src = forms.iter().find(|x| x.0 == *tag).unwrap().1;
         let hostcc = arches.iter().find(|x| x.0 == *arch).unwrap().2;
+        if *arch == "arm" && !arm_host_available {
+            continue;
+        }
         let live = build(hostcc, &["-std=gnu23", "-w"], src, &format!("d981-anchor-{tag}"));
-        assert_eq!(live, (want.0, want.1), "D981: 宿主 {arch} 对 {tag} 的读数变了 ⇒ 尺要重量，别改判据");
+        assert_eq!(
+            live,
+            (want.0, want.1),
+            "D981: 宿主 {arch} 对 {tag} 的读数变了 ⇒ 尺要重量，别改判据"
+        );
     }
 }
 
@@ -13183,42 +14505,203 @@ fn d919_the_function_return_qual_slot_asks_per_dialect() {
     // (tag, 源, 档位, 期望 rc, 期望产物, 期望句子数) —— 全部取自 `.work_tmp/st_d919/forms_yy.tsv`
     // 这把七档尺的宿主 gcc 15.3.0 读数（机读 `yy_post_*.jsonl`）。
     let forms: [(&str, &str, &str, i32, bool, usize); 36] = [
-        (r"Y1", r"const int f(void); int f(void) { return 1; }", "-std=gnu89", 1i32, false, 1),
+        (
+            r"Y1",
+            r"const int f(void); int f(void) { return 1; }",
+            "-std=gnu89",
+            1i32,
+            false,
+            1,
+        ),
         (r"Y2", r"const int f(void); int f(void);", "-std=gnu89", 1i32, false, 1),
-        (r"Y3", r"const char f(void); char f(void){return 1;}", "-std=gnu89", 1i32, false, 1),
-        (r"Y5", r"int g(const int x); int g(int x) { return x; }", "-std=gnu89", 0i32, true, 0),
-        (r"Y6", r"const int h(void); const int h(void) { return 1; }", "-std=gnu89", 0i32, true, 0),
+        (
+            r"Y3",
+            r"const char f(void); char f(void){return 1;}",
+            "-std=gnu89",
+            1i32,
+            false,
+            1,
+        ),
+        (
+            r"Y5",
+            r"int g(const int x); int g(int x) { return x; }",
+            "-std=gnu89",
+            0i32,
+            true,
+            0,
+        ),
+        (
+            r"Y6",
+            r"const int h(void); const int h(void) { return 1; }",
+            "-std=gnu89",
+            0i32,
+            true,
+            0,
+        ),
         (r"Y8", r"int m(void); const int m(void);", "-std=gnu89", 1i32, false, 1),
-        (r"Y10", r"const int w(void) { return 1; } int w(void) { return 2; }", "-std=gnu89", 1i32, false, 1),
+        (
+            r"Y10",
+            r"const int w(void) { return 1; } int w(void) { return 2; }",
+            "-std=gnu89",
+            1i32,
+            false,
+            1,
+        ),
         (r"Y12", r"const int s(void);", "-std=gnu89", 0i32, true, 0),
         (r"Y13", r"_Atomic int aq(void); int aq(void);", "-std=gnu89", 1i32, false, 1),
-        (r"Y16", r"static const int sf(void); static int sf(void){return 1;}", "-std=gnu89", 1i32, false, 1),
-        (r"Y18", r"int main(void){ const int bf(void); int bf(void); return 0; }", "-std=gnu89", 1i32, false, 1),
-        (r"Y20", r"unsigned const int uf(void); int uf(void){return 1;}", "-std=gnu89", 1i32, false, 1),
-        (r"Y1", r"const int f(void); int f(void) { return 1; }", "-std=c11", 0i32, true, 0),
+        (
+            r"Y16",
+            r"static const int sf(void); static int sf(void){return 1;}",
+            "-std=gnu89",
+            1i32,
+            false,
+            1,
+        ),
+        (
+            r"Y18",
+            r"int main(void){ const int bf(void); int bf(void); return 0; }",
+            "-std=gnu89",
+            1i32,
+            false,
+            1,
+        ),
+        (
+            r"Y20",
+            r"unsigned const int uf(void); int uf(void){return 1;}",
+            "-std=gnu89",
+            1i32,
+            false,
+            1,
+        ),
+        (
+            r"Y1",
+            r"const int f(void); int f(void) { return 1; }",
+            "-std=c11",
+            0i32,
+            true,
+            0,
+        ),
         (r"Y2", r"const int f(void); int f(void);", "-std=c11", 0i32, true, 0),
         (r"Y3", r"const char f(void); char f(void){return 1;}", "-std=c11", 0i32, true, 0),
-        (r"Y5", r"int g(const int x); int g(int x) { return x; }", "-std=c11", 0i32, true, 0),
-        (r"Y6", r"const int h(void); const int h(void) { return 1; }", "-std=c11", 0i32, true, 0),
+        (
+            r"Y5",
+            r"int g(const int x); int g(int x) { return x; }",
+            "-std=c11",
+            0i32,
+            true,
+            0,
+        ),
+        (
+            r"Y6",
+            r"const int h(void); const int h(void) { return 1; }",
+            "-std=c11",
+            0i32,
+            true,
+            0,
+        ),
         (r"Y8", r"int m(void); const int m(void);", "-std=c11", 0i32, true, 0),
-        (r"Y10", r"const int w(void) { return 1; } int w(void) { return 2; }", "-std=c11", 1i32, false, 1),
+        (
+            r"Y10",
+            r"const int w(void) { return 1; } int w(void) { return 2; }",
+            "-std=c11",
+            1i32,
+            false,
+            1,
+        ),
         (r"Y12", r"const int s(void);", "-std=c11", 0i32, true, 0),
         (r"Y13", r"_Atomic int aq(void); int aq(void);", "-std=c11", 1i32, false, 1),
-        (r"Y16", r"static const int sf(void); static int sf(void){return 1;}", "-std=c11", 0i32, true, 0),
-        (r"Y18", r"int main(void){ const int bf(void); int bf(void); return 0; }", "-std=c11", 0i32, true, 0),
-        (r"Y20", r"unsigned const int uf(void); int uf(void){return 1;}", "-std=c11", 1i32, false, 1),
-        (r"Y1", r"const int f(void); int f(void) { return 1; }", "-std=gnu23", 0i32, true, 0),
+        (
+            r"Y16",
+            r"static const int sf(void); static int sf(void){return 1;}",
+            "-std=c11",
+            0i32,
+            true,
+            0,
+        ),
+        (
+            r"Y18",
+            r"int main(void){ const int bf(void); int bf(void); return 0; }",
+            "-std=c11",
+            0i32,
+            true,
+            0,
+        ),
+        (
+            r"Y20",
+            r"unsigned const int uf(void); int uf(void){return 1;}",
+            "-std=c11",
+            1i32,
+            false,
+            1,
+        ),
+        (
+            r"Y1",
+            r"const int f(void); int f(void) { return 1; }",
+            "-std=gnu23",
+            0i32,
+            true,
+            0,
+        ),
         (r"Y2", r"const int f(void); int f(void);", "-std=gnu23", 0i32, true, 0),
-        (r"Y3", r"const char f(void); char f(void){return 1;}", "-std=gnu23", 0i32, true, 0),
-        (r"Y5", r"int g(const int x); int g(int x) { return x; }", "-std=gnu23", 0i32, true, 0),
-        (r"Y6", r"const int h(void); const int h(void) { return 1; }", "-std=gnu23", 0i32, true, 0),
+        (
+            r"Y3",
+            r"const char f(void); char f(void){return 1;}",
+            "-std=gnu23",
+            0i32,
+            true,
+            0,
+        ),
+        (
+            r"Y5",
+            r"int g(const int x); int g(int x) { return x; }",
+            "-std=gnu23",
+            0i32,
+            true,
+            0,
+        ),
+        (
+            r"Y6",
+            r"const int h(void); const int h(void) { return 1; }",
+            "-std=gnu23",
+            0i32,
+            true,
+            0,
+        ),
         (r"Y8", r"int m(void); const int m(void);", "-std=gnu23", 0i32, true, 0),
-        (r"Y10", r"const int w(void) { return 1; } int w(void) { return 2; }", "-std=gnu23", 1i32, false, 1),
+        (
+            r"Y10",
+            r"const int w(void) { return 1; } int w(void) { return 2; }",
+            "-std=gnu23",
+            1i32,
+            false,
+            1,
+        ),
         (r"Y12", r"const int s(void);", "-std=gnu23", 0i32, true, 0),
         (r"Y13", r"_Atomic int aq(void); int aq(void);", "-std=gnu23", 0i32, true, 0),
-        (r"Y16", r"static const int sf(void); static int sf(void){return 1;}", "-std=gnu23", 0i32, true, 0),
-        (r"Y18", r"int main(void){ const int bf(void); int bf(void); return 0; }", "-std=gnu23", 0i32, true, 0),
-        (r"Y20", r"unsigned const int uf(void); int uf(void){return 1;}", "-std=gnu23", 1i32, false, 1),
+        (
+            r"Y16",
+            r"static const int sf(void); static int sf(void){return 1;}",
+            "-std=gnu23",
+            0i32,
+            true,
+            0,
+        ),
+        (
+            r"Y18",
+            r"int main(void){ const int bf(void); int bf(void); return 0; }",
+            "-std=gnu23",
+            0i32,
+            true,
+            0,
+        ),
+        (
+            r"Y20",
+            r"unsigned const int uf(void); int uf(void){return 1;}",
+            "-std=gnu23",
+            1i32,
+            false,
+            1,
+        ),
     ];
     let mut host = 0usize;
     for (tag, src, std, want_rc, want_obj, want_n) in &forms {
@@ -13240,16 +14723,13 @@ fn d919_the_function_return_qual_slot_asks_per_dialect() {
         let text = String::from_utf8_lossy(&out.stderr).to_string()
             + &String::from_utf8_lossy(&out.stdout);
         let n = text.lines().filter(|l| l.starts_with("error[")).count();
-        assert_eq!(
-            (rc, made, n),
-            (*want_rc, *want_obj, *want_n),
-            "{tag} {std} 源 {src}"
-        );
+        assert_eq!((rc, made, n), (*want_rc, *want_obj, *want_n), "{tag} {std} 源 {src}");
         host += 1;
     }
     assert_eq!(host, 36, "腿一枚都不许空过");
 }
 
+#[expect(dead_code)]
 fn d987_writing_a_read_only_global_is_refused_both_modes() {
     use std::fs;
     use std::path::PathBuf;
@@ -13258,10 +14738,10 @@ fn d987_writing_a_read_only_global_is_refused_both_modes() {
     let tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp-d987");
     fs::create_dir_all(&tmp).ok();
     let dcc = env!("CARGO_BIN_EXE_dcc");
-/// 改钉留痕（🔴 `D988` 站）：`R4`（指针对象自己那一层）／`R8`（下标那一层）／`R10`（自增那一臂）
-/// 原是这条腿的残面哨兵；`.work_tmp/st_d987/nb_gnu23.jsonl`/`nb_gnu89.jsonl` 现量两档三枚都与宿主
-/// 同 `rc` 同产物同句数（只剩引号拼法之差 ⇒ 归 ⚪ `D955`）⇒ 十二形整张按同一把尺的**宿主**读数重落，
-/// 哨兵表与哨兵循环随之删除。
+    // 改钉留痕（🔴 `D988` 站）：`R4`（指针对象自己那一层）／`R8`（下标那一层）／`R10`（自增那一臂）
+    // 原是这条腿的残面哨兵；`.work_tmp/st_d987/nb_gnu23.jsonl`/`nb_gnu89.jsonl` 现量两档三枚都与宿主
+    // 同 `rc` 同产物同句数（只剩引号拼法之差 ⇒ 归 ⚪ `D955`）⇒ 十二形整张按同一把尺的**宿主**读数重落，
+    // 哨兵表与哨兵循环随之删除。
     let forms: [(&str, &str); 12] = [
         ("R1", "const int g; int main(void){ g = 2; return 0; }"),
         ("R2", "const int g = 1; int main(void){ g = 2; return 0; }"),
@@ -13283,24 +14763,24 @@ fn d987_writing_a_read_only_global_is_refused_both_modes() {
         (1i32, false, 1usize), // R4 ← gnu23
         (1i32, false, 1usize), // R5 ← gnu23
         (1i32, false, 1usize), // R6 ← gnu23
-        (0i32, true, 0usize), // R7 ← gnu23
+        (0i32, true, 0usize),  // R7 ← gnu23
         (1i32, false, 1usize), // R8 ← gnu23
         (1i32, false, 1usize), // R9 ← gnu23
         (1i32, false, 1usize), // R10 ← gnu23
         (1i32, false, 1usize), // R11 ← gnu23
-        (0i32, true, 0usize), // R12 ← gnu23
+        (0i32, true, 0usize),  // R12 ← gnu23
         (1i32, false, 1usize), // R1 ← gnu89
         (1i32, false, 1usize), // R2 ← gnu89
         (1i32, false, 1usize), // R3 ← gnu89
         (1i32, false, 1usize), // R4 ← gnu89
         (1i32, false, 1usize), // R5 ← gnu89
         (1i32, false, 1usize), // R6 ← gnu89
-        (0i32, true, 0usize), // R7 ← gnu89
+        (0i32, true, 0usize),  // R7 ← gnu89
         (1i32, false, 1usize), // R8 ← gnu89
         (1i32, false, 1usize), // R9 ← gnu89
         (1i32, false, 1usize), // R10 ← gnu89
         (1i32, false, 1usize), // R11 ← gnu89
-        (0i32, true, 0usize), // R12 ← gnu89
+        (0i32, true, 0usize),  // R12 ← gnu89
     ];
     let mut n = 0usize;
     for (std, idx) in [("-std=gnu23", 0usize), ("-std=gnu89", 12)] {
@@ -13335,6 +14815,7 @@ fn d987_writing_a_read_only_global_is_refused_both_modes() {
     assert_eq!(n, 24, "腿一枚都不许空过");
 }
 
+#[expect(dead_code)]
 fn d984_the_typedef_quals_it_carries_itself_fold_into_the_specifier_slot() {
     use std::fs;
     use std::path::PathBuf;
@@ -13364,213 +14845,226 @@ fn d984_the_typedef_quals_it_carries_itself_fold_into_the_specifier_slot() {
         ("Z19", "typedef const int *T; T f(void); int *f(void);"),
         ("Z20", "typedef const int T; T *p; int *p;"),
         ("Z21", "typedef const int *T; T f(void); const int *f(void);"),
-        ("Z22", "typedef const int *T; T v; const int *w; int main(void){ v = w; return 0; }"),
+        (
+            "Z22",
+            "typedef const int *T; T v; const int *w; int main(void){ v = w; return 0; }",
+        ),
     ];
     // 宿主读数按 [档 × 形] 展平：(rc, 落不落产物, error 句数)
     let host_expect: [(i32, bool, usize); 189] = [
         (1i32, false, 1usize), // Z1 ← gnu23
-        (0i32, true, 0usize), // Z2 ← gnu23
-        (0i32, true, 0usize), // Z3 ← gnu23
-        (0i32, true, 0usize), // Z4 ← gnu23
-        (0i32, true, 0usize), // Z5 ← gnu23
+        (0i32, true, 0usize),  // Z2 ← gnu23
+        (0i32, true, 0usize),  // Z3 ← gnu23
+        (0i32, true, 0usize),  // Z4 ← gnu23
+        (0i32, true, 0usize),  // Z5 ← gnu23
         (1i32, false, 1usize), // Z6 ← gnu23
         (1i32, false, 1usize), // Z8 ← gnu23
         (1i32, false, 1usize), // Z9 ← gnu23
-        (0i32, true, 0usize), // Z10 ← gnu23
+        (0i32, true, 0usize),  // Z10 ← gnu23
         (1i32, false, 1usize), // Z11 ← gnu23
         (1i32, false, 1usize), // Z12 ← gnu23
-        (0i32, true, 0usize), // Z13 ← gnu23
+        (0i32, true, 0usize),  // Z13 ← gnu23
         (1i32, false, 1usize), // Z14 ← gnu23
-        (0i32, true, 0usize), // Z15 ← gnu23
-        (0i32, true, 0usize), // Z16 ← gnu23
+        (0i32, true, 0usize),  // Z15 ← gnu23
+        (0i32, true, 0usize),  // Z16 ← gnu23
         (1i32, false, 1usize), // Z17 ← gnu23
         (1i32, false, 2usize), // Z18 ← gnu23
         (1i32, false, 1usize), // Z19 ← gnu23
         (1i32, false, 1usize), // Z20 ← gnu23
-        (0i32, true, 0usize), // Z21 ← gnu23
-        (0i32, true, 0usize), // Z22 ← gnu23
+        (0i32, true, 0usize),  // Z21 ← gnu23
+        (0i32, true, 0usize),  // Z22 ← gnu23
         (1i32, false, 1usize), // Z1 ← gnu17
-        (0i32, true, 0usize), // Z2 ← gnu17
-        (0i32, true, 0usize), // Z3 ← gnu17
-        (0i32, true, 0usize), // Z4 ← gnu17
-        (0i32, true, 0usize), // Z5 ← gnu17
+        (0i32, true, 0usize),  // Z2 ← gnu17
+        (0i32, true, 0usize),  // Z3 ← gnu17
+        (0i32, true, 0usize),  // Z4 ← gnu17
+        (0i32, true, 0usize),  // Z5 ← gnu17
         (1i32, false, 1usize), // Z6 ← gnu17
         (1i32, false, 1usize), // Z8 ← gnu17
         (1i32, false, 1usize), // Z9 ← gnu17
-        (0i32, true, 0usize), // Z10 ← gnu17
+        (0i32, true, 0usize),  // Z10 ← gnu17
         (1i32, false, 1usize), // Z11 ← gnu17
         (1i32, false, 1usize), // Z12 ← gnu17
-        (0i32, true, 0usize), // Z13 ← gnu17
+        (0i32, true, 0usize),  // Z13 ← gnu17
         (1i32, false, 1usize), // Z14 ← gnu17
-        (0i32, true, 0usize), // Z15 ← gnu17
-        (0i32, true, 0usize), // Z16 ← gnu17
+        (0i32, true, 0usize),  // Z15 ← gnu17
+        (0i32, true, 0usize),  // Z16 ← gnu17
         (1i32, false, 1usize), // Z17 ← gnu17
         (1i32, false, 2usize), // Z18 ← gnu17
         (1i32, false, 1usize), // Z19 ← gnu17
         (1i32, false, 1usize), // Z20 ← gnu17
-        (0i32, true, 0usize), // Z21 ← gnu17
-        (0i32, true, 0usize), // Z22 ← gnu17
+        (0i32, true, 0usize),  // Z21 ← gnu17
+        (0i32, true, 0usize),  // Z22 ← gnu17
         (1i32, false, 1usize), // Z1 ← gnu11
-        (0i32, true, 0usize), // Z2 ← gnu11
-        (0i32, true, 0usize), // Z3 ← gnu11
-        (0i32, true, 0usize), // Z4 ← gnu11
-        (0i32, true, 0usize), // Z5 ← gnu11
+        (0i32, true, 0usize),  // Z2 ← gnu11
+        (0i32, true, 0usize),  // Z3 ← gnu11
+        (0i32, true, 0usize),  // Z4 ← gnu11
+        (0i32, true, 0usize),  // Z5 ← gnu11
         (1i32, false, 1usize), // Z6 ← gnu11
         (1i32, false, 1usize), // Z8 ← gnu11
         (1i32, false, 1usize), // Z9 ← gnu11
-        (0i32, true, 0usize), // Z10 ← gnu11
+        (0i32, true, 0usize),  // Z10 ← gnu11
         (1i32, false, 1usize), // Z11 ← gnu11
         (1i32, false, 1usize), // Z12 ← gnu11
-        (0i32, true, 0usize), // Z13 ← gnu11
+        (0i32, true, 0usize),  // Z13 ← gnu11
         (1i32, false, 1usize), // Z14 ← gnu11
-        (0i32, true, 0usize), // Z15 ← gnu11
-        (0i32, true, 0usize), // Z16 ← gnu11
+        (0i32, true, 0usize),  // Z15 ← gnu11
+        (0i32, true, 0usize),  // Z16 ← gnu11
         (1i32, false, 1usize), // Z17 ← gnu11
         (1i32, false, 2usize), // Z18 ← gnu11
         (1i32, false, 1usize), // Z19 ← gnu11
         (1i32, false, 1usize), // Z20 ← gnu11
-        (0i32, true, 0usize), // Z21 ← gnu11
-        (0i32, true, 0usize), // Z22 ← gnu11
+        (0i32, true, 0usize),  // Z21 ← gnu11
+        (0i32, true, 0usize),  // Z22 ← gnu11
         (1i32, false, 1usize), // Z1 ← gnu89
         (1i32, false, 1usize), // Z2 ← gnu89
-        (0i32, true, 0usize), // Z3 ← gnu89
-        (0i32, true, 0usize), // Z4 ← gnu89
+        (0i32, true, 0usize),  // Z3 ← gnu89
+        (0i32, true, 0usize),  // Z4 ← gnu89
         (1i32, false, 1usize), // Z5 ← gnu89
         (1i32, false, 1usize), // Z6 ← gnu89
         (1i32, false, 1usize), // Z8 ← gnu89
         (1i32, false, 1usize), // Z9 ← gnu89
-        (0i32, true, 0usize), // Z10 ← gnu89
+        (0i32, true, 0usize),  // Z10 ← gnu89
         (1i32, false, 1usize), // Z11 ← gnu89
         (1i32, false, 1usize), // Z12 ← gnu89
-        (0i32, true, 0usize), // Z13 ← gnu89
+        (0i32, true, 0usize),  // Z13 ← gnu89
         (1i32, false, 1usize), // Z14 ← gnu89
-        (0i32, true, 0usize), // Z15 ← gnu89
-        (0i32, true, 0usize), // Z16 ← gnu89
+        (0i32, true, 0usize),  // Z15 ← gnu89
+        (0i32, true, 0usize),  // Z16 ← gnu89
         (1i32, false, 1usize), // Z17 ← gnu89
         (1i32, false, 2usize), // Z18 ← gnu89
         (1i32, false, 1usize), // Z19 ← gnu89
         (1i32, false, 1usize), // Z20 ← gnu89
-        (0i32, true, 0usize), // Z21 ← gnu89
-        (0i32, true, 0usize), // Z22 ← gnu89
+        (0i32, true, 0usize),  // Z21 ← gnu89
+        (0i32, true, 0usize),  // Z22 ← gnu89
         (1i32, false, 1usize), // Z1 ← c23
-        (0i32, true, 0usize), // Z2 ← c23
-        (0i32, true, 0usize), // Z3 ← c23
-        (0i32, true, 0usize), // Z4 ← c23
-        (0i32, true, 0usize), // Z5 ← c23
+        (0i32, true, 0usize),  // Z2 ← c23
+        (0i32, true, 0usize),  // Z3 ← c23
+        (0i32, true, 0usize),  // Z4 ← c23
+        (0i32, true, 0usize),  // Z5 ← c23
         (1i32, false, 1usize), // Z6 ← c23
         (1i32, false, 1usize), // Z8 ← c23
         (1i32, false, 1usize), // Z9 ← c23
-        (0i32, true, 0usize), // Z10 ← c23
+        (0i32, true, 0usize),  // Z10 ← c23
         (1i32, false, 1usize), // Z11 ← c23
         (1i32, false, 1usize), // Z12 ← c23
-        (0i32, true, 0usize), // Z13 ← c23
+        (0i32, true, 0usize),  // Z13 ← c23
         (1i32, false, 1usize), // Z14 ← c23
-        (0i32, true, 0usize), // Z15 ← c23
-        (0i32, true, 0usize), // Z16 ← c23
+        (0i32, true, 0usize),  // Z15 ← c23
+        (0i32, true, 0usize),  // Z16 ← c23
         (1i32, false, 1usize), // Z17 ← c23
         (1i32, false, 2usize), // Z18 ← c23
         (1i32, false, 1usize), // Z19 ← c23
         (1i32, false, 1usize), // Z20 ← c23
-        (0i32, true, 0usize), // Z21 ← c23
-        (0i32, true, 0usize), // Z22 ← c23
+        (0i32, true, 0usize),  // Z21 ← c23
+        (0i32, true, 0usize),  // Z22 ← c23
         (1i32, false, 1usize), // Z1 ← c17
-        (0i32, true, 0usize), // Z2 ← c17
-        (0i32, true, 0usize), // Z3 ← c17
-        (0i32, true, 0usize), // Z4 ← c17
-        (0i32, true, 0usize), // Z5 ← c17
+        (0i32, true, 0usize),  // Z2 ← c17
+        (0i32, true, 0usize),  // Z3 ← c17
+        (0i32, true, 0usize),  // Z4 ← c17
+        (0i32, true, 0usize),  // Z5 ← c17
         (1i32, false, 1usize), // Z6 ← c17
         (1i32, false, 1usize), // Z8 ← c17
         (1i32, false, 1usize), // Z9 ← c17
-        (0i32, true, 0usize), // Z10 ← c17
+        (0i32, true, 0usize),  // Z10 ← c17
         (1i32, false, 1usize), // Z11 ← c17
         (1i32, false, 1usize), // Z12 ← c17
-        (0i32, true, 0usize), // Z13 ← c17
+        (0i32, true, 0usize),  // Z13 ← c17
         (1i32, false, 1usize), // Z14 ← c17
-        (0i32, true, 0usize), // Z15 ← c17
-        (0i32, true, 0usize), // Z16 ← c17
+        (0i32, true, 0usize),  // Z15 ← c17
+        (0i32, true, 0usize),  // Z16 ← c17
         (1i32, false, 1usize), // Z17 ← c17
         (1i32, false, 2usize), // Z18 ← c17
         (1i32, false, 1usize), // Z19 ← c17
         (1i32, false, 1usize), // Z20 ← c17
-        (0i32, true, 0usize), // Z21 ← c17
-        (0i32, true, 0usize), // Z22 ← c17
+        (0i32, true, 0usize),  // Z21 ← c17
+        (0i32, true, 0usize),  // Z22 ← c17
         (1i32, false, 1usize), // Z1 ← c11
-        (0i32, true, 0usize), // Z2 ← c11
-        (0i32, true, 0usize), // Z3 ← c11
-        (0i32, true, 0usize), // Z4 ← c11
-        (0i32, true, 0usize), // Z5 ← c11
+        (0i32, true, 0usize),  // Z2 ← c11
+        (0i32, true, 0usize),  // Z3 ← c11
+        (0i32, true, 0usize),  // Z4 ← c11
+        (0i32, true, 0usize),  // Z5 ← c11
         (1i32, false, 1usize), // Z6 ← c11
         (1i32, false, 1usize), // Z8 ← c11
         (1i32, false, 1usize), // Z9 ← c11
-        (0i32, true, 0usize), // Z10 ← c11
+        (0i32, true, 0usize),  // Z10 ← c11
         (1i32, false, 1usize), // Z11 ← c11
         (1i32, false, 1usize), // Z12 ← c11
-        (0i32, true, 0usize), // Z13 ← c11
+        (0i32, true, 0usize),  // Z13 ← c11
         (1i32, false, 1usize), // Z14 ← c11
-        (0i32, true, 0usize), // Z15 ← c11
-        (0i32, true, 0usize), // Z16 ← c11
+        (0i32, true, 0usize),  // Z15 ← c11
+        (0i32, true, 0usize),  // Z16 ← c11
         (1i32, false, 1usize), // Z17 ← c11
         (1i32, false, 2usize), // Z18 ← c11
         (1i32, false, 1usize), // Z19 ← c11
         (1i32, false, 1usize), // Z20 ← c11
-        (0i32, true, 0usize), // Z21 ← c11
-        (0i32, true, 0usize), // Z22 ← c11
+        (0i32, true, 0usize),  // Z21 ← c11
+        (0i32, true, 0usize),  // Z22 ← c11
         (1i32, false, 1usize), // Z1 ← c99
         (1i32, false, 1usize), // Z2 ← c99
-        (0i32, true, 0usize), // Z3 ← c99
-        (0i32, true, 0usize), // Z4 ← c99
+        (0i32, true, 0usize),  // Z3 ← c99
+        (0i32, true, 0usize),  // Z4 ← c99
         (1i32, false, 1usize), // Z5 ← c99
         (1i32, false, 1usize), // Z6 ← c99
         (1i32, false, 1usize), // Z8 ← c99
         (1i32, false, 1usize), // Z9 ← c99
-        (0i32, true, 0usize), // Z10 ← c99
+        (0i32, true, 0usize),  // Z10 ← c99
         (1i32, false, 1usize), // Z11 ← c99
         (1i32, false, 1usize), // Z12 ← c99
-        (0i32, true, 0usize), // Z13 ← c99
+        (0i32, true, 0usize),  // Z13 ← c99
         (1i32, false, 1usize), // Z14 ← c99
-        (0i32, true, 0usize), // Z15 ← c99
-        (0i32, true, 0usize), // Z16 ← c99
+        (0i32, true, 0usize),  // Z15 ← c99
+        (0i32, true, 0usize),  // Z16 ← c99
         (1i32, false, 1usize), // Z17 ← c99
         (1i32, false, 2usize), // Z18 ← c99
         (1i32, false, 1usize), // Z19 ← c99
         (1i32, false, 1usize), // Z20 ← c99
-        (0i32, true, 0usize), // Z21 ← c99
-        (0i32, true, 0usize), // Z22 ← c99
+        (0i32, true, 0usize),  // Z21 ← c99
+        (0i32, true, 0usize),  // Z22 ← c99
         (1i32, false, 1usize), // Z1 ← c89
         (1i32, false, 1usize), // Z2 ← c89
-        (0i32, true, 0usize), // Z3 ← c89
-        (0i32, true, 0usize), // Z4 ← c89
+        (0i32, true, 0usize),  // Z3 ← c89
+        (0i32, true, 0usize),  // Z4 ← c89
         (1i32, false, 1usize), // Z5 ← c89
         (1i32, false, 1usize), // Z6 ← c89
         (1i32, false, 1usize), // Z8 ← c89
         (1i32, false, 1usize), // Z9 ← c89
-        (0i32, true, 0usize), // Z10 ← c89
+        (0i32, true, 0usize),  // Z10 ← c89
         (1i32, false, 1usize), // Z11 ← c89
         (1i32, false, 1usize), // Z12 ← c89
-        (0i32, true, 0usize), // Z13 ← c89
+        (0i32, true, 0usize),  // Z13 ← c89
         (1i32, false, 1usize), // Z14 ← c89
-        (0i32, true, 0usize), // Z15 ← c89
-        (0i32, true, 0usize), // Z16 ← c89
+        (0i32, true, 0usize),  // Z15 ← c89
+        (0i32, true, 0usize),  // Z16 ← c89
         (1i32, false, 1usize), // Z17 ← c89
         (1i32, false, 2usize), // Z18 ← c89
         (1i32, false, 1usize), // Z19 ← c89
         (1i32, false, 1usize), // Z20 ← c89
-        (0i32, true, 0usize), // Z21 ← c89
-        (0i32, true, 0usize), // Z22 ← c89
+        (0i32, true, 0usize),  // Z21 ← c89
+        (0i32, true, 0usize),  // Z22 ← c89
     ];
     // 改钉留痕（🔴 `D988` 站）：`Z17`（别名指数组 ⇒ 下标那一层的元素写）九档原在哨兵表里；
     // `.work_tmp/st_d984/nb_*.jsonl`（三档）与 `nb9_*.jsonl`（另六档）现量九档都与宿主同 `rc` 同产物
     // （只剩引号拼法之差 ⇒ 归 ⚪ `D955`）⇒ 九枚从哨兵搬进正面组（期望本就取自宿主），
     // 哨兵只剩 `Z5`（指针指函数那一格，🟡 `D919` 家）三档。
     // 残面那三枚（`Z5` 在 Keep 那一族三档）由下面的哨兵负责 ⇒ 这里跳过并计数，不许静默少一枚。
-    let residual_cells: [(&str, &str); 3] = [
-        ("Z5", "-std=gnu89"),
-        ("Z5", "-std=c99"),
-        ("Z5", "-std=c89"),
-    ];
+    let residual_cells: [(&str, &str); 3] =
+        [("Z5", "-std=gnu89"), ("Z5", "-std=c99"), ("Z5", "-std=c89")];
     let mut n = 0usize;
     let mut skipped = 0usize;
-    for (di, std) in ["-std=gnu23", "-std=gnu17", "-std=gnu11", "-std=gnu89", "-std=c23", "-std=c17", "-std=c11", "-std=c99", "-std=c89"].iter().enumerate() {
+    for (di, std) in [
+        "-std=gnu23",
+        "-std=gnu17",
+        "-std=gnu11",
+        "-std=gnu89",
+        "-std=c23",
+        "-std=c17",
+        "-std=c11",
+        "-std=c99",
+        "-std=c89",
+    ]
+    .iter()
+    .enumerate()
+    {
         for (i, (tag, src)) in forms.iter().enumerate() {
             if residual_cells.contains(&(*tag, *std)) {
                 skipped += 1;
@@ -13608,14 +15102,18 @@ fn d984_the_typedef_quals_it_carries_itself_fold_into_the_specifier_slot() {
     // 残面哨兵（钉住**当前的错**）：只剩 `Z5` = 指针指函数那一枚座位（`T (*p)(void)`）——
     // 同一判据的另一格，由 🟡 `D919` 那本收（它的 `Y11` 哨兵同指这里）⇒ 修好时这里会红着提醒搬组。
     // 方向由数据定：宿主硬错而本站收下 = 假收；宿主收下而本站硬拒 = 过拒。
-    for (std, tag, src, host_rejects) in [("-std=gnu89", "Z5", "typedef const int T; T (*p)(void); int (*p)(void);", true), ("-std=c99", "Z5", "typedef const int T; T (*p)(void); int (*p)(void);", true), ("-std=c89", "Z5", "typedef const int T; T (*p)(void); int (*p)(void);", true), ] {
+    for (std, tag, src, host_rejects) in [
+        ("-std=gnu89", "Z5", "typedef const int T; T (*p)(void); int (*p)(void);", true),
+        ("-std=c99", "Z5", "typedef const int T; T (*p)(void); int (*p)(void);", true),
+        ("-std=c89", "Z5", "typedef const int T; T (*p)(void); int (*p)(void);", true),
+    ] {
         let csrc = tmp.join(format!("{tag}-{std}-res.c"));
         fs::write(&csrc, format!("{src}\n")).unwrap();
         let gobj = tmp.join(format!("{tag}-{std}-gcc.o"));
         let dobj = tmp.join(format!("{tag}-{std}-dcc.o"));
         fs::remove_file(&gobj).ok();
         fs::remove_file(&dobj).ok();
-        let g = Command::new("gcc")
+        let g = host_gcc_command()
             .args(std.split(' '))
             .args(["-c", "-o"])
             .arg(&gobj)
@@ -13645,6 +15143,7 @@ fn d984_the_typedef_quals_it_carries_itself_fold_into_the_specifier_slot() {
     }
 }
 
+#[expect(dead_code)]
 fn d903_the_qual_below_the_first_star_reaches_the_pointee() {
     use std::fs;
     use std::path::PathBuf;
@@ -13684,70 +15183,70 @@ fn d903_the_qual_below_the_first_star_reaches_the_pointee() {
         (1i32, false, 1usize), // P3 ← gnu23
         (1i32, false, 1usize), // P4 ← gnu23
         (1i32, false, 1usize), // P5 ← gnu23
-        (0i32, true, 0usize), // P6 ← gnu23
-        (0i32, true, 0usize), // P7 ← gnu23
-        (0i32, true, 0usize), // P8 ← gnu23
+        (0i32, true, 0usize),  // P6 ← gnu23
+        (0i32, true, 0usize),  // P7 ← gnu23
+        (0i32, true, 0usize),  // P8 ← gnu23
         (1i32, false, 1usize), // P9 ← gnu23
         (1i32, false, 1usize), // P10 ← gnu23
-        (0i32, true, 0usize), // P11 ← gnu23
+        (0i32, true, 0usize),  // P11 ← gnu23
         (1i32, false, 1usize), // P12 ← gnu23
         (1i32, false, 1usize), // P13 ← gnu23
-        (0i32, true, 0usize), // P14 ← gnu23
+        (0i32, true, 0usize),  // P14 ← gnu23
         (1i32, false, 1usize), // P15 ← gnu23
         (1i32, false, 1usize), // P16 ← gnu23
-        (0i32, true, 0usize), // P17 ← gnu23
-        (0i32, true, 0usize), // P18 ← gnu23
+        (0i32, true, 0usize),  // P17 ← gnu23
+        (0i32, true, 0usize),  // P18 ← gnu23
         (1i32, false, 1usize), // P19 ← gnu23
-        (0i32, true, 0usize), // P20 ← gnu23
-        (0i32, true, 0usize), // P21 ← gnu23
+        (0i32, true, 0usize),  // P20 ← gnu23
+        (0i32, true, 0usize),  // P21 ← gnu23
         (1i32, false, 1usize), // P22 ← gnu23
-        (0i32, true, 0usize), // P23 ← gnu23
+        (0i32, true, 0usize),  // P23 ← gnu23
         (1i32, false, 1usize), // P1 ← c11
         (1i32, false, 1usize), // P2 ← c11
         (1i32, false, 1usize), // P3 ← c11
         (1i32, false, 1usize), // P4 ← c11
         (1i32, false, 1usize), // P5 ← c11
-        (0i32, true, 0usize), // P6 ← c11
-        (0i32, true, 0usize), // P7 ← c11
-        (0i32, true, 0usize), // P8 ← c11
+        (0i32, true, 0usize),  // P6 ← c11
+        (0i32, true, 0usize),  // P7 ← c11
+        (0i32, true, 0usize),  // P8 ← c11
         (1i32, false, 1usize), // P9 ← c11
         (1i32, false, 1usize), // P10 ← c11
-        (0i32, true, 0usize), // P11 ← c11
+        (0i32, true, 0usize),  // P11 ← c11
         (1i32, false, 1usize), // P12 ← c11
         (1i32, false, 1usize), // P13 ← c11
-        (0i32, true, 0usize), // P14 ← c11
+        (0i32, true, 0usize),  // P14 ← c11
         (1i32, false, 1usize), // P15 ← c11
         (1i32, false, 1usize), // P16 ← c11
-        (0i32, true, 0usize), // P17 ← c11
-        (0i32, true, 0usize), // P18 ← c11
+        (0i32, true, 0usize),  // P17 ← c11
+        (0i32, true, 0usize),  // P18 ← c11
         (1i32, false, 1usize), // P19 ← c11
-        (0i32, true, 0usize), // P20 ← c11
-        (0i32, true, 0usize), // P21 ← c11
+        (0i32, true, 0usize),  // P20 ← c11
+        (0i32, true, 0usize),  // P21 ← c11
         (1i32, false, 1usize), // P22 ← c11
-        (0i32, true, 0usize), // P23 ← c11
+        (0i32, true, 0usize),  // P23 ← c11
         (1i32, false, 1usize), // P1 ← gnu89
         (1i32, false, 1usize), // P2 ← gnu89
         (1i32, false, 1usize), // P3 ← gnu89
         (1i32, false, 1usize), // P4 ← gnu89
         (1i32, false, 1usize), // P5 ← gnu89
-        (0i32, true, 0usize), // P6 ← gnu89
-        (0i32, true, 0usize), // P7 ← gnu89
-        (0i32, true, 0usize), // P8 ← gnu89
+        (0i32, true, 0usize),  // P6 ← gnu89
+        (0i32, true, 0usize),  // P7 ← gnu89
+        (0i32, true, 0usize),  // P8 ← gnu89
         (1i32, false, 1usize), // P9 ← gnu89
         (1i32, false, 1usize), // P10 ← gnu89
-        (0i32, true, 0usize), // P11 ← gnu89
+        (0i32, true, 0usize),  // P11 ← gnu89
         (1i32, false, 1usize), // P12 ← gnu89
         (1i32, false, 1usize), // P13 ← gnu89
-        (0i32, true, 0usize), // P14 ← gnu89
+        (0i32, true, 0usize),  // P14 ← gnu89
         (1i32, false, 1usize), // P15 ← gnu89
         (1i32, false, 1usize), // P16 ← gnu89
-        (0i32, true, 0usize), // P17 ← gnu89
-        (0i32, true, 0usize), // P18 ← gnu89
+        (0i32, true, 0usize),  // P17 ← gnu89
+        (0i32, true, 0usize),  // P18 ← gnu89
         (1i32, false, 1usize), // P19 ← gnu89
-        (0i32, true, 0usize), // P20 ← gnu89
-        (0i32, true, 0usize), // P21 ← gnu89
+        (0i32, true, 0usize),  // P20 ← gnu89
+        (0i32, true, 0usize),  // P21 ← gnu89
         (1i32, false, 1usize), // P22 ← gnu89
-        (0i32, true, 0usize), // P23 ← gnu89
+        (0i32, true, 0usize),  // P23 ← gnu89
     ];
     // 改钉留痕（🔴 `D988` 站）：`P16`（写**穿过**所指那一层，`*p = 1`）原是这条腿的残面哨兵；
     // `.work_tmp/st_d903/nb_{gnu23,c11,gnu89}.jsonl` 现量三档都与宿主同 `rc` 同产物同句数
@@ -13793,6 +15292,7 @@ fn d903_the_qual_below_the_first_star_reaches_the_pointee() {
     assert_eq!((n, skipped), (69, 0), "腿一枚都不许空过");
 }
 
+#[expect(dead_code)]
 fn d988_writing_through_a_read_only_layer_is_refused() {
     use std::fs;
     use std::path::PathBuf;
@@ -13814,9 +15314,18 @@ fn d988_writing_through_a_read_only_layer_is_refused() {
         ("W10", r#"const char *q; int f(void){ q = 0; return 0; }"#),
         ("W11", r#"const int g; void f(void){ g++; }"#),
         ("W12", r#"const int g; void f(void){ g--; }"#),
-        ("W13", r#"struct S { int a; }; const struct S x; int f(void){ x.a = 1; return 0; }"#),
-        ("W14", r#"struct S { int a; }; const struct S *sp; int f(void){ sp->a = 1; return 0; }"#),
-        ("W15", r#"struct S { int a; }; struct S y; const struct S x; int f(void){ x = y; return 0; }"#),
+        (
+            "W13",
+            r#"struct S { int a; }; const struct S x; int f(void){ x.a = 1; return 0; }"#,
+        ),
+        (
+            "W14",
+            r#"struct S { int a; }; const struct S *sp; int f(void){ sp->a = 1; return 0; }"#,
+        ),
+        (
+            "W15",
+            r#"struct S { int a; }; struct S y; const struct S x; int f(void){ x = y; return 0; }"#,
+        ),
         ("W16", r#"typedef const int A[2]; A a; int f(void){ a[0] = 1; return 0; }"#),
         ("W17", r#"extern const int ex; int f(void){ ex = 1; return 0; }"#),
         ("W18", r#"int arr[2]; int f(void){ arr[0] = 1; return 0; }"#),
@@ -13838,7 +15347,7 @@ fn d988_writing_through_a_read_only_layer_is_refused() {
         (1i32, false, 1usize), // W7 ← gnu23
         (1i32, false, 1usize), // W8 ← gnu23
         (1i32, false, 1usize), // W9 ← gnu23
-        (0i32, true, 0usize), // W10 ← gnu23
+        (0i32, true, 0usize),  // W10 ← gnu23
         (1i32, false, 1usize), // W11 ← gnu23
         (1i32, false, 1usize), // W12 ← gnu23
         (1i32, false, 1usize), // W13 ← gnu23
@@ -13846,14 +15355,14 @@ fn d988_writing_through_a_read_only_layer_is_refused() {
         (1i32, false, 1usize), // W15 ← gnu23
         (1i32, false, 1usize), // W16 ← gnu23
         (1i32, false, 1usize), // W17 ← gnu23
-        (0i32, true, 0usize), // W18 ← gnu23
-        (0i32, true, 0usize), // W19 ← gnu23
-        (0i32, true, 0usize), // W20 ← gnu23
-        (0i32, true, 0usize), // W21 ← gnu23
-        (0i32, true, 0usize), // W22 ← gnu23
-        (0i32, true, 0usize), // W23 ← gnu23
+        (0i32, true, 0usize),  // W18 ← gnu23
+        (0i32, true, 0usize),  // W19 ← gnu23
+        (0i32, true, 0usize),  // W20 ← gnu23
+        (0i32, true, 0usize),  // W21 ← gnu23
+        (0i32, true, 0usize),  // W22 ← gnu23
+        (0i32, true, 0usize),  // W23 ← gnu23
         (1i32, false, 1usize), // W24 ← gnu23
-        (0i32, true, 0usize), // W25 ← gnu23
+        (0i32, true, 0usize),  // W25 ← gnu23
         (1i32, false, 1usize), // W1 ← c11
         (1i32, false, 1usize), // W2 ← c11
         (1i32, false, 1usize), // W3 ← c11
@@ -13863,7 +15372,7 @@ fn d988_writing_through_a_read_only_layer_is_refused() {
         (1i32, false, 1usize), // W7 ← c11
         (1i32, false, 1usize), // W8 ← c11
         (1i32, false, 1usize), // W9 ← c11
-        (0i32, true, 0usize), // W10 ← c11
+        (0i32, true, 0usize),  // W10 ← c11
         (1i32, false, 1usize), // W11 ← c11
         (1i32, false, 1usize), // W12 ← c11
         (1i32, false, 1usize), // W13 ← c11
@@ -13871,14 +15380,14 @@ fn d988_writing_through_a_read_only_layer_is_refused() {
         (1i32, false, 1usize), // W15 ← c11
         (1i32, false, 1usize), // W16 ← c11
         (1i32, false, 1usize), // W17 ← c11
-        (0i32, true, 0usize), // W18 ← c11
-        (0i32, true, 0usize), // W19 ← c11
-        (0i32, true, 0usize), // W20 ← c11
-        (0i32, true, 0usize), // W21 ← c11
-        (0i32, true, 0usize), // W22 ← c11
-        (0i32, true, 0usize), // W23 ← c11
+        (0i32, true, 0usize),  // W18 ← c11
+        (0i32, true, 0usize),  // W19 ← c11
+        (0i32, true, 0usize),  // W20 ← c11
+        (0i32, true, 0usize),  // W21 ← c11
+        (0i32, true, 0usize),  // W22 ← c11
+        (0i32, true, 0usize),  // W23 ← c11
         (1i32, false, 1usize), // W24 ← c11
-        (0i32, true, 0usize), // W25 ← c11
+        (0i32, true, 0usize),  // W25 ← c11
         (1i32, false, 1usize), // W1 ← gnu89
         (1i32, false, 1usize), // W2 ← gnu89
         (1i32, false, 1usize), // W3 ← gnu89
@@ -13888,7 +15397,7 @@ fn d988_writing_through_a_read_only_layer_is_refused() {
         (1i32, false, 1usize), // W7 ← gnu89
         (1i32, false, 1usize), // W8 ← gnu89
         (1i32, false, 1usize), // W9 ← gnu89
-        (0i32, true, 0usize), // W10 ← gnu89
+        (0i32, true, 0usize),  // W10 ← gnu89
         (1i32, false, 1usize), // W11 ← gnu89
         (1i32, false, 1usize), // W12 ← gnu89
         (1i32, false, 1usize), // W13 ← gnu89
@@ -13896,14 +15405,14 @@ fn d988_writing_through_a_read_only_layer_is_refused() {
         (1i32, false, 1usize), // W15 ← gnu89
         (1i32, false, 1usize), // W16 ← gnu89
         (1i32, false, 1usize), // W17 ← gnu89
-        (0i32, true, 0usize), // W18 ← gnu89
-        (0i32, true, 0usize), // W19 ← gnu89
-        (0i32, true, 0usize), // W20 ← gnu89
-        (0i32, true, 0usize), // W21 ← gnu89
-        (0i32, true, 0usize), // W22 ← gnu89
-        (0i32, true, 0usize), // W23 ← gnu89
+        (0i32, true, 0usize),  // W18 ← gnu89
+        (0i32, true, 0usize),  // W19 ← gnu89
+        (0i32, true, 0usize),  // W20 ← gnu89
+        (0i32, true, 0usize),  // W21 ← gnu89
+        (0i32, true, 0usize),  // W22 ← gnu89
+        (0i32, true, 0usize),  // W23 ← gnu89
         (1i32, false, 1usize), // W24 ← gnu89
-        (0i32, true, 0usize), // W25 ← gnu89
+        (0i32, true, 0usize),  // W25 ← gnu89
     ];
     let residual_cells: [(&str, &str); 3] = [
         ("W25", "-std=gnu23"),
@@ -13949,7 +15458,23 @@ fn d988_writing_through_a_read_only_layer_is_refused() {
     assert_eq!((n, skipped), (72, 3), "腿一枚都不许空过");
     // 残面哨兵（钉住**当前的错**）：`W25` = 初始化丢掉 `const` 那一枚，宿主交 warning 而两侧都收 ⇒
     // 本站一句不交。那是 ⚪ `D989` 家的判据（不是「合不合」而是「合上时有没有提醒」）⇒ 修好时这里红着提醒搬组。
-    for (std, tag, src) in [("-std=gnu23", "W25", r#"const int ci; int f(void){ int *p = &ci; *p = 1; return 0; }"#), ("-std=c11", "W25", r#"const int ci; int f(void){ int *p = &ci; *p = 1; return 0; }"#), ("-std=gnu89", "W25", r#"const int ci; int f(void){ int *p = &ci; *p = 1; return 0; }"#)] {
+    for (std, tag, src) in [
+        (
+            "-std=gnu23",
+            "W25",
+            r#"const int ci; int f(void){ int *p = &ci; *p = 1; return 0; }"#,
+        ),
+        (
+            "-std=c11",
+            "W25",
+            r#"const int ci; int f(void){ int *p = &ci; *p = 1; return 0; }"#,
+        ),
+        (
+            "-std=gnu89",
+            "W25",
+            r#"const int ci; int f(void){ int *p = &ci; *p = 1; return 0; }"#,
+        ),
+    ] {
         let stem = format!("{tag}-{}", std.replace("-std=", ""));
         let csrc = tmp.join(format!("{}-res.c", stem));
         fs::write(&csrc, format!("{src}\n")).unwrap();
@@ -13957,7 +15482,7 @@ fn d988_writing_through_a_read_only_layer_is_refused() {
         let dobj = tmp.join(format!("{}-dcc.o", stem));
         fs::remove_file(&gobj).ok();
         fs::remove_file(&dobj).ok();
-        let g = Command::new("gcc")
+        let g = host_gcc_command()
             .args(std.split(' '))
             .args(["-c", "-o"])
             .arg(&gobj)
@@ -13974,10 +15499,16 @@ fn d988_writing_through_a_read_only_layer_is_refused() {
             .output()
             .unwrap();
         let gtext = String::from_utf8_lossy(&g.stderr).to_string();
-        let dtext = String::from_utf8_lossy(&d.stderr).to_string()
-            + &String::from_utf8_lossy(&d.stdout);
-        let gw = gtext.lines().filter(|l| l.contains("warning[") || l.contains(": warning:")).count();
-        let dw = dtext.lines().filter(|l| l.contains("warning[") || l.contains(": warning:")).count();
+        let dtext =
+            String::from_utf8_lossy(&d.stderr).to_string() + &String::from_utf8_lossy(&d.stdout);
+        let gw = gtext
+            .lines()
+            .filter(|l| l.contains("warning[") || l.contains(": warning:"))
+            .count();
+        let dw = dtext
+            .lines()
+            .filter(|l| l.contains("warning[") || l.contains(": warning:"))
+            .count();
         assert!(
             g.status.success() && d.status.success() && gw > 0 && dw == 0,
             "{tag} {std}: 哨兵要求两侧都收而宿主交 warning、本站一句不交（源 {src}）"
@@ -13991,11 +15522,17 @@ fn d912_the_body_of_a_switch_without_braces_is_one_statement() {
     use std::path::PathBuf;
     use std::process::Command;
 
-    fn one(dcc: &str, tmp: &PathBuf, tag: &str, src: &str, std: &str) -> (i32, bool, usize) {
+    fn one(dcc: &str, tmp: &Path, tag: &str, src: &str, std: &str) -> (i32, bool, usize) {
         let csrc = tmp.join(format!("{tag}{std}.c"));
         let obj = tmp.join(format!("{tag}{std}.o"));
-        fs::write(&csrc, format!("{src}
-")).unwrap();
+        fs::write(
+            &csrc,
+            format!(
+                "{src}
+"
+            ),
+        )
+        .unwrap();
         let _ = fs::remove_file(&obj);
         let out = Command::new(dcc)
             .env("DCC_NO_PARALLEL", "1")
@@ -14006,7 +15543,7 @@ fn d912_the_body_of_a_switch_without_braces_is_one_statement() {
             .output()
             .expect("compile");
         let text = String::from_utf8_lossy(&out.stdout).to_string()
-            + &String::from_utf8_lossy(&out.stderr).to_string();
+            + String::from_utf8_lossy(&out.stderr).as_ref();
         let nd = text
             .lines()
             .filter(|l| l.starts_with("error") || l.starts_with("warning"))
@@ -14074,32 +15611,37 @@ fn d912_the_body_of_a_switch_without_braces_is_one_statement() {
     ];
     for (tag, d, rc, obj, nd) in host.iter() {
         let got = one(dcc, &tmp, tag, src_of(tag), d);
-        assert_eq!(got, (*rc, *obj, *nd), "{tag} {d}: 与宿主不齐
- src: {}", src_of(tag));
+        assert_eq!(
+            got,
+            (*rc, *obj, *nd),
+            "{tag} {d}: 与宿主不齐
+ src: {}",
+            src_of(tag)
+        );
     }
     // 残面哨兵（不并格）：⚪ `D991` ← A19；⚪ `D991` ← A22；🔴 `D992` ← A16；🔴 `D992` ← A17；🔴 `D992` ← A21；🔴 `D992` ← A25；🔴 `D992` ← A26。
     // 本站不收那些形 ⇒ 按**当前**读数钉住；谁动了就必须改钉留痕并重落机读尺。
     let resid: [(&str, &str, i32, bool, usize); 21] = [
         ("A16", "-std=gnu23", 1i32, false, 2usize), // 🔴 `D992`
-        ("A16", "-std=c11", 1i32, false, 2usize), // 🔴 `D992`
+        ("A16", "-std=c11", 1i32, false, 2usize),   // 🔴 `D992`
         ("A16", "-std=gnu89", 1i32, false, 2usize), // 🔴 `D992`
         ("A17", "-std=gnu23", 1i32, false, 1usize), // 🔴 `D992`
-        ("A17", "-std=c11", 1i32, false, 1usize), // 🔴 `D992`
+        ("A17", "-std=c11", 1i32, false, 1usize),   // 🔴 `D992`
         ("A17", "-std=gnu89", 1i32, false, 1usize), // 🔴 `D992`
-        ("A19", "-std=gnu23", 0i32, true, 0usize), // ⚪ `D991`
-        ("A19", "-std=c11", 0i32, true, 0usize), // ⚪ `D991`
-        ("A19", "-std=gnu89", 0i32, true, 0usize), // ⚪ `D991`
+        ("A19", "-std=gnu23", 0i32, true, 0usize),  // ⚪ `D991`
+        ("A19", "-std=c11", 0i32, true, 0usize),    // ⚪ `D991`
+        ("A19", "-std=gnu89", 0i32, true, 0usize),  // ⚪ `D991`
         ("A21", "-std=gnu23", 1i32, false, 1usize), // 🔴 `D992`
-        ("A21", "-std=c11", 1i32, false, 1usize), // 🔴 `D992`
+        ("A21", "-std=c11", 1i32, false, 1usize),   // 🔴 `D992`
         ("A21", "-std=gnu89", 1i32, false, 1usize), // 🔴 `D992`
-        ("A22", "-std=gnu23", 0i32, true, 0usize), // ⚪ `D991`
-        ("A22", "-std=c11", 0i32, true, 0usize), // ⚪ `D991`
-        ("A22", "-std=gnu89", 0i32, true, 0usize), // ⚪ `D991`
+        ("A22", "-std=gnu23", 0i32, true, 0usize),  // ⚪ `D991`
+        ("A22", "-std=c11", 0i32, true, 0usize),    // ⚪ `D991`
+        ("A22", "-std=gnu89", 0i32, true, 0usize),  // ⚪ `D991`
         ("A25", "-std=gnu23", 1i32, false, 2usize), // 🔴 `D992`
-        ("A25", "-std=c11", 1i32, false, 2usize), // 🔴 `D992`
+        ("A25", "-std=c11", 1i32, false, 2usize),   // 🔴 `D992`
         ("A25", "-std=gnu89", 1i32, false, 2usize), // 🔴 `D992`
         ("A26", "-std=gnu23", 1i32, false, 2usize), // 🔴 `D992`
-        ("A26", "-std=c11", 1i32, false, 2usize), // 🔴 `D992`
+        ("A26", "-std=c11", 1i32, false, 2usize),   // 🔴 `D992`
         ("A26", "-std=gnu89", 1i32, false, 2usize), // 🔴 `D992`
     ];
     for (tag, d, rc, obj, nd) in resid.iter() {
@@ -14145,8 +15687,14 @@ fn d912_a_label_body_of_a_braceless_switch_runs_where_gcc_puts_it() {
         let csrc = tmp.join(format!("{tag}.c"));
         let obj = tmp.join(format!("{tag}.o"));
         let bin = tmp.join(format!("{tag}.bin"));
-        fs::write(&csrc, format!("{src}
-")).unwrap();
+        fs::write(
+            &csrc,
+            format!(
+                "{src}
+"
+            ),
+        )
+        .unwrap();
         let _ = fs::remove_file(&bin);
         let c = Command::new(dcc)
             .env("DCC_NO_PARALLEL", "1")
@@ -14156,10 +15704,14 @@ fn d912_a_label_body_of_a_braceless_switch_runs_where_gcc_puts_it() {
             .arg(&obj)
             .output()
             .expect("compile");
-        let text = String::from_utf8_lossy(&c.stdout).to_string() + &String::from_utf8_lossy(&c.stderr).to_string();
-        assert!(c.status.success(), "{tag}: 编译未过（本站过拒）
+        let text = String::from_utf8_lossy(&c.stdout).to_string()
+            + String::from_utf8_lossy(&c.stderr).as_ref();
+        assert!(
+            c.status.success(),
+            "{tag}: 编译未过（本站过拒）
  src: {src}
-{text}");
+{text}"
+        );
         let link = Command::new("cc")
             .arg(&obj)
             .arg("-o")
@@ -14186,11 +15738,17 @@ fn d817_block_scope_storage_class_on_functions_matches_gcc() {
     use std::path::PathBuf;
     use std::process::Command;
 
-    fn one(dcc: &str, tmp: &PathBuf, tag: &str, src: &str, std: &str) -> (i32, bool, usize) {
+    fn one(dcc: &str, tmp: &Path, tag: &str, src: &str, std: &str) -> (i32, bool, usize) {
         let csrc = tmp.join(format!("{tag}{std}.c"));
         let obj = tmp.join(format!("{tag}{std}.o"));
-        fs::write(&csrc, format!("{src}
-")).unwrap();
+        fs::write(
+            &csrc,
+            format!(
+                "{src}
+"
+            ),
+        )
+        .unwrap();
         let _ = fs::remove_file(&obj);
         let out = Command::new(dcc)
             .env("DCC_NO_PARALLEL", "1")
@@ -14201,7 +15759,7 @@ fn d817_block_scope_storage_class_on_functions_matches_gcc() {
             .output()
             .expect("compile");
         let text = String::from_utf8_lossy(&out.stdout).to_string()
-            + &String::from_utf8_lossy(&out.stderr).to_string();
+            + String::from_utf8_lossy(&out.stderr).as_ref();
         let nd = text
             .lines()
             .filter(|l| l.starts_with("error") || l.starts_with("warning"))
@@ -14218,7 +15776,7 @@ fn d817_block_scope_storage_class_on_functions_matches_gcc() {
     let dcc = env!("CARGO_BIN_EXE_dcc");
     let src_of = |tag: &str| -> &'static str {
         match tag {
-                        "F3" => "void g(void){ auto void f(void); }",
+            "F3" => "void g(void){ auto void f(void); }",
             "F9" => "void g(void){ register void f(void){} }",
             "H1" => "void g(void){ { auto void f(void); } }",
             "H2" => "void g(void){ auto void f(void); f(); }",
@@ -14362,7 +15920,7 @@ fn d817_block_scope_storage_class_on_functions_matches_gcc() {
     // 本站不收那些形 ⇒ 按**当前**读数钉住；谁动了就必须改钉留痕并重落机读尺。
     let resid: [(&str, &str, i32, bool, usize); 18] = [
         ("F14", "-std=gnu23", 1i32, false, 1usize), // ⚪ `D993`
-        ("F14", "-std=c11", 1i32, false, 2usize), // ⚪ `D993`
+        ("F14", "-std=c11", 1i32, false, 2usize),   // ⚪ `D993`
         ("F14", "-std=gnu89", 1i32, false, 1usize), // ⚪ `D993`
         ("F15", "-std=gnu23", 1i32, false, 5usize), // ⚪ `D993`
         // 改钉留痕（复原这枚哨兵时按现量重钉）：⚪ `D993` 的恢复位把 `F15`·`c11` 从 3 句推到 4 句，
@@ -14416,28 +15974,94 @@ fn d817_a_nested_function_at_block_scope_runs_with_gccs_value() {
         ("R1", "-std=gnu23", "int main(void){ auto void f(void){} f(); return 3; }", 3i32),
         ("R1", "-std=c11", "int main(void){ auto void f(void){} f(); return 3; }", 3i32),
         ("R1", "-std=gnu89", "int main(void){ auto void f(void){} f(); return 3; }", 3i32),
-        ("R2", "-std=gnu23", "int main(void){ int x = 0; auto void f(void){ x = 5; } f(); return x; }", 5i32),
-        ("R2", "-std=c11", "int main(void){ int x = 0; auto void f(void){ x = 5; } f(); return x; }", 5i32),
-        ("R2", "-std=gnu89", "int main(void){ int x = 0; auto void f(void){ x = 5; } f(); return x; }", 5i32),
-        ("R3", "-std=gnu23", "int main(void){ { auto void g(void){} g(); } return 2; }", 2i32),
-        ("R3", "-std=c11", "int main(void){ { auto void g(void){} g(); } return 2; }", 2i32),
-        ("R3", "-std=gnu89", "int main(void){ { auto void g(void){} g(); } return 2; }", 2i32),
+        (
+            "R2",
+            "-std=gnu23",
+            "int main(void){ int x = 0; auto void f(void){ x = 5; } f(); return x; }",
+            5i32,
+        ),
+        (
+            "R2",
+            "-std=c11",
+            "int main(void){ int x = 0; auto void f(void){ x = 5; } f(); return x; }",
+            5i32,
+        ),
+        (
+            "R2",
+            "-std=gnu89",
+            "int main(void){ int x = 0; auto void f(void){ x = 5; } f(); return x; }",
+            5i32,
+        ),
+        (
+            "R3",
+            "-std=gnu23",
+            "int main(void){ { auto void g(void){} g(); } return 2; }",
+            2i32,
+        ),
+        (
+            "R3",
+            "-std=c11",
+            "int main(void){ { auto void g(void){} g(); } return 2; }",
+            2i32,
+        ),
+        (
+            "R3",
+            "-std=gnu89",
+            "int main(void){ { auto void g(void){} g(); } return 2; }",
+            2i32,
+        ),
         ("R4", "-std=gnu23", "int main(void){ register int r = 4; return r; }", 4i32),
         ("R4", "-std=c11", "int main(void){ register int r = 4; return r; }", 4i32),
         ("R4", "-std=gnu89", "int main(void){ register int r = 4; return r; }", 4i32),
-        ("R5", "-std=gnu23", "int main(void){ void f(void); f(); return 1; } void f(void){}", 1i32),
-        ("R5", "-std=c11", "int main(void){ void f(void); f(); return 1; } void f(void){}", 1i32),
-        ("R5", "-std=gnu89", "int main(void){ void f(void); f(); return 1; } void f(void){}", 1i32),
-        ("R6", "-std=gnu23", "int main(void){ auto void f(void){} f(); f(); return 6; }", 6i32),
-        ("R6", "-std=c11", "int main(void){ auto void f(void){} f(); f(); return 6; }", 6i32),
-        ("R6", "-std=gnu89", "int main(void){ auto void f(void){} f(); f(); return 6; }", 6i32),
+        (
+            "R5",
+            "-std=gnu23",
+            "int main(void){ void f(void); f(); return 1; } void f(void){}",
+            1i32,
+        ),
+        (
+            "R5",
+            "-std=c11",
+            "int main(void){ void f(void); f(); return 1; } void f(void){}",
+            1i32,
+        ),
+        (
+            "R5",
+            "-std=gnu89",
+            "int main(void){ void f(void); f(); return 1; } void f(void){}",
+            1i32,
+        ),
+        (
+            "R6",
+            "-std=gnu23",
+            "int main(void){ auto void f(void){} f(); f(); return 6; }",
+            6i32,
+        ),
+        (
+            "R6",
+            "-std=c11",
+            "int main(void){ auto void f(void){} f(); f(); return 6; }",
+            6i32,
+        ),
+        (
+            "R6",
+            "-std=gnu89",
+            "int main(void){ auto void f(void){} f(); f(); return 6; }",
+            6i32,
+        ),
     ];
     for (tag, std, src, code) in want.iter() {
         let csrc = tmp.join(format!("{tag}.c"));
         let obj = tmp.join(format!("{tag}.o"));
         let bin = tmp.join(format!("{tag}.bin"));
-        fs::write(&csrc, format!("{src}
-")).unwrap();
+        fs::write(
+            &csrc,
+            format!(
+                "{src}
+"
+            ),
+        )
+        .unwrap();
         let _ = fs::remove_file(&bin);
         let c = Command::new(dcc)
             .env("DCC_NO_PARALLEL", "1")
@@ -14447,15 +16071,25 @@ fn d817_a_nested_function_at_block_scope_runs_with_gccs_value() {
             .arg(&obj)
             .output()
             .expect("compile");
-        let text = String::from_utf8_lossy(&c.stdout).to_string() + &String::from_utf8_lossy(&c.stderr).to_string();
+        let text = String::from_utf8_lossy(&c.stdout).to_string()
+            + String::from_utf8_lossy(&c.stderr).as_ref();
         assert!(c.status.success(), "{tag} {std}: 编译未过（本站过拒）\n src: {src}\n{text}");
-        let link = Command::new("cc").arg(&obj).arg("-o").arg(&bin).output().expect("link");
+        let link = Command::new("cc")
+            .arg(&obj)
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .expect("link");
         assert!(link.status.success(), "{tag} {std}: 链接失败");
         let run = Command::new(&bin).output().expect("run");
         for f in [&csrc, &obj, &bin] {
             let _ = fs::remove_file(f);
         }
-        assert_eq!(run.status.code().unwrap_or(-1), *code, "{tag} {std}: 跑值与宿主不齐（静默错值）\n src: {src}");
+        assert_eq!(
+            run.status.code().unwrap_or(-1),
+            *code,
+            "{tag} {std}: 跑值与宿主不齐（静默错值）\n src: {src}"
+        );
     }
 }
 
@@ -14465,11 +16099,17 @@ fn d990_writing_a_const_member_matches_gcc_two_tiers_of_quoting() {
     use std::path::PathBuf;
     use std::process::Command;
 
-    fn one(dcc: &str, tmp: &PathBuf, tag: &str, src: &str, std: &str) -> (i32, bool, usize) {
+    fn one(dcc: &str, tmp: &Path, tag: &str, src: &str, std: &str) -> (i32, bool, usize) {
         let csrc = tmp.join(format!("{tag}{std}.c"));
         let obj = tmp.join(format!("{tag}{std}.o"));
-        fs::write(&csrc, format!("{src}
-")).unwrap();
+        fs::write(
+            &csrc,
+            format!(
+                "{src}
+"
+            ),
+        )
+        .unwrap();
         let _ = fs::remove_file(&obj);
         let out = Command::new(dcc)
             .env("DCC_NO_PARALLEL", "1")
@@ -14480,7 +16120,7 @@ fn d990_writing_a_const_member_matches_gcc_two_tiers_of_quoting() {
             .output()
             .expect("compile");
         let text = String::from_utf8_lossy(&out.stdout).to_string()
-            + &String::from_utf8_lossy(&out.stderr).to_string();
+            + String::from_utf8_lossy(&out.stderr).as_ref();
         let nd = text
             .lines()
             .filter(|l| l.starts_with("error") || l.starts_with("warning"))
@@ -14591,20 +16231,20 @@ fn d990_writing_a_const_member_matches_gcc_two_tiers_of_quoting() {
     // 残面哨兵（不并格）：⚪ `D998` ← B1；⚪ `D998` ← B3；⚪ `D998` ← P6；🔴 `D996` ← N4；🔴 `D996` ← P8。
     let resid: [(&str, &str, i32, bool, usize); 15] = [
         ("N4", "-std=gnu23", 1i32, false, 1usize), // 🔴 `D996`
-        ("N4", "-std=c11", 1i32, false, 1usize), // 🔴 `D996`
+        ("N4", "-std=c11", 1i32, false, 1usize),   // 🔴 `D996`
         ("N4", "-std=gnu89", 1i32, false, 1usize), // 🔴 `D996`
         ("P8", "-std=gnu23", 1i32, false, 1usize), // 🔴 `D996`
-        ("P8", "-std=c11", 1i32, false, 1usize), // 🔴 `D996`
+        ("P8", "-std=c11", 1i32, false, 1usize),   // 🔴 `D996`
         ("P8", "-std=gnu89", 1i32, false, 1usize), // 🔴 `D996`
-        ("B1", "-std=gnu23", 0i32, true, 0usize), // ⚪ `D998`
-        ("B1", "-std=c11", 0i32, true, 0usize), // ⚪ `D998`
-        ("B1", "-std=gnu89", 0i32, true, 0usize), // ⚪ `D998`
-        ("B3", "-std=gnu23", 0i32, true, 0usize), // ⚪ `D998`
-        ("B3", "-std=c11", 0i32, true, 0usize), // ⚪ `D998`
-        ("B3", "-std=gnu89", 0i32, true, 0usize), // ⚪ `D998`
-        ("P6", "-std=gnu23", 0i32, true, 0usize), // ⚪ `D998`
-        ("P6", "-std=c11", 0i32, true, 0usize), // ⚪ `D998`
-        ("P6", "-std=gnu89", 0i32, true, 0usize), // ⚪ `D998`
+        ("B1", "-std=gnu23", 0i32, true, 0usize),  // ⚪ `D998`
+        ("B1", "-std=c11", 0i32, true, 0usize),    // ⚪ `D998`
+        ("B1", "-std=gnu89", 0i32, true, 0usize),  // ⚪ `D998`
+        ("B3", "-std=gnu23", 0i32, true, 0usize),  // ⚪ `D998`
+        ("B3", "-std=c11", 0i32, true, 0usize),    // ⚪ `D998`
+        ("B3", "-std=gnu89", 0i32, true, 0usize),  // ⚪ `D998`
+        ("P6", "-std=gnu23", 0i32, true, 0usize),  // ⚪ `D998`
+        ("P6", "-std=c11", 0i32, true, 0usize),    // ⚪ `D998`
+        ("P6", "-std=gnu89", 0i32, true, 0usize),  // ⚪ `D998`
     ];
     for (tag, d, rc, obj, nd) in resid.iter() {
         let got = one(dcc, &tmp, tag, src_of(tag), d);
@@ -14624,7 +16264,7 @@ fn d1009_star_array_parameters_match_gcc() {
     use std::path::PathBuf;
     use std::process::Command;
 
-    fn one1009(dcc: &str, tmp: &PathBuf, tag: &str, src: &str, std: &str) -> (i32, bool, usize) {
+    fn one1009(dcc: &str, tmp: &Path, tag: &str, src: &str, std: &str) -> (i32, bool, usize) {
         let csrc = tmp.join(format!("{tag}{std}.c"));
         let obj = tmp.join(format!("{tag}{std}.o"));
         fs::write(&csrc, format!("{src}\n")).unwrap();
@@ -14638,7 +16278,7 @@ fn d1009_star_array_parameters_match_gcc() {
             .output()
             .expect("compile");
         let text = String::from_utf8_lossy(&out.stdout).to_string()
-            + &String::from_utf8_lossy(&out.stderr).to_string();
+            + String::from_utf8_lossy(&out.stderr).as_ref();
         let nd = text
             .lines()
             .filter(|l| l.starts_with("error") || l.starts_with("warning"))
@@ -14670,7 +16310,9 @@ fn d1009_star_array_parameters_match_gcc() {
             "U13" => "void g(int p[*]); void g(int *p) { (void)p; }",
             "U14" => "void f(int p[*]); int main(void){ int a[4]; f(a); return 0; }",
             "U15" => "void f3(int p[*][3]); int h(void){ int a[2][3]; f3(a); return 0; }",
-            "U16" => "void f(int p[]); void q(int p[*]); int r(void){ int a[4]; f(a); q(a); return 0; }",
+            "U16" => {
+                "void f(int p[]); void q(int p[*]); int r(void){ int a[4]; f(a); q(a); return 0; }"
+            },
             "U17" => "void f(int p[*]) { p[0] = 1; }",
             "U18" => "void f(int n, int p[*]) { for (int i = 0; i < n; i++) p[i] = 0; }",
             "U19" => "void f(int p[*]) {} void g(void){ int a[4]; f(a); }",
@@ -14779,10 +16421,10 @@ fn d1009_star_array_parameters_match_gcc() {
     }
     // 标户哨兵（同档差文 ⇒ 按实数钉住、不并格；动了要改钉留痕）。
     let resid: [(&str, &str, i32, bool, usize); 4] = [
-        ("U12", "-std=gnu23", 1i32, false, 1usize),  // 本站现读；宿主多的那一句归 🟢 `D975` 的恢复位差文户
-        ("U12", "-std=c11", 1i32, false, 1usize),  // 本站现读；宿主多的那一句归 🟢 `D975` 的恢复位差文户
-        ("U12", "-std=c99", 1i32, false, 1usize),  // 本站现读；宿主多的那一句归 🟢 `D975` 的恢复位差文户
-        ("U12", "-std=gnu89", 1i32, false, 1usize),  // 本站现读；宿主多的那一句归 🟢 `D975` 的恢复位差文户
+        ("U12", "-std=gnu23", 1i32, false, 1usize), // 本站现读；宿主多的那一句归 🟢 `D975` 的恢复位差文户
+        ("U12", "-std=c11", 1i32, false, 1usize), // 本站现读；宿主多的那一句归 🟢 `D975` 的恢复位差文户
+        ("U12", "-std=c99", 1i32, false, 1usize), // 本站现读；宿主多的那一句归 🟢 `D975` 的恢复位差文户
+        ("U12", "-std=gnu89", 1i32, false, 1usize), // 本站现读；宿主多的那一句归 🟢 `D975` 的恢复位差文户
     ];
     for (tag, std, rc, obj, nd) in resid.iter() {
         let got = one1009(dcc, &tmp, tag, src_of(tag), std);
@@ -14791,7 +16433,6 @@ fn d1009_star_array_parameters_match_gcc() {
     assert_eq!(host.len() + resid.len(), 92, "格子数不符 ⇒ 有格子没读数");
 }
 
-
 // ==== 复原腿（料源 .work_tmp/st_d1006/leg_d1006.rs，2026-11-07 事故复原第二批）
 #[test]
 fn d1006_old_style_table_after_prototype_matches_gcc() {
@@ -14799,17 +16440,30 @@ fn d1006_old_style_table_after_prototype_matches_gcc() {
     use std::path::PathBuf;
     use std::process::Command;
 
-    fn one1006(dcc: &str, tmp: &PathBuf, tag: &str, src: &str, std: &str) -> (i32, bool, usize) {
+    fn one1006(dcc: &str, tmp: &Path, tag: &str, src: &str, std: &str) -> (i32, bool, usize) {
         let csrc = tmp.join(format!("{tag}{std}.c"));
         let obj = tmp.join(format!("{tag}{std}.o"));
         fs::write(&csrc, format!("{src}\n")).unwrap();
         let _ = fs::remove_file(&obj);
-        let out = Command::new(dcc).env("DCC_NO_PARALLEL", "1").args([std, "-c"]).arg(&csrc)
-            .arg("-o").arg(&obj).output().expect("compile");
+        let out = Command::new(dcc)
+            .env("DCC_NO_PARALLEL", "1")
+            .args([std, "-c"])
+            .arg(&csrc)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .expect("compile");
         let text = String::from_utf8_lossy(&out.stdout).to_string()
-            + &String::from_utf8_lossy(&out.stderr).to_string();
-        let nd = text.lines().filter(|l| l.starts_with("error") || l.starts_with("warning")).count();
-        (out.status.code().unwrap_or(-1), fs::metadata(&obj).map(|m| m.len() > 0).unwrap_or(false), nd)
+            + String::from_utf8_lossy(&out.stderr).as_ref();
+        let nd = text
+            .lines()
+            .filter(|l| l.starts_with("error") || l.starts_with("warning"))
+            .count();
+        (
+            out.status.code().unwrap_or(-1),
+            fs::metadata(&obj).map(|m| m.len() > 0).unwrap_or(false),
+            nd,
+        )
     }
 
     let tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp-d1006");
@@ -14956,18 +16610,102 @@ fn d1010_member_on_void_value_matches_gcc_side_by_side() {
         ("M6", "-std=c11", 1i32, false, 1usize, "宿主同读"),
         ("M6", "-std=c99", 1i32, false, 1usize, "宿主同读"),
         ("M6", "-std=gnu89", 1i32, false, 1usize, "宿主同读"),
-        ("M7", "-std=gnu23", 1i32, false, 2usize, "⚪ `D1035`（`void v;` 在声明处被丢 ⇒ 多交 undeclared + note）"),
-        ("M7", "-std=c11", 1i32, false, 2usize, "⚪ `D1035`（`void v;` 在声明处被丢 ⇒ 多交 undeclared + note）"),
-        ("M7", "-std=c99", 1i32, false, 2usize, "⚪ `D1035`（`void v;` 在声明处被丢 ⇒ 多交 undeclared + note）"),
-        ("M7", "-std=gnu89", 1i32, false, 2usize, "⚪ `D1035`（`void v;` 在声明处被丢 ⇒ 多交 undeclared + note）"),
-        ("M8", "-std=gnu23", 1i32, false, 2usize, "⚪ `D1035`（typedef 出来的 `void` 同格）"),
-        ("M8", "-std=c11", 1i32, false, 2usize, "⚪ `D1035`（typedef 出来的 `void` 同格）"),
-        ("M8", "-std=c99", 1i32, false, 2usize, "⚪ `D1035`（typedef 出来的 `void` 同格）"),
-        ("M8", "-std=gnu89", 1i32, false, 2usize, "⚪ `D1035`（typedef 出来的 `void` 同格）"),
-        ("M9", "-std=gnu23", 1i32, false, 2usize, "⚪ `D1036`（`void *` 穿一层时少 «dereferencing ‘void *’ pointer» 那枚 warning）"),
-        ("M9", "-std=c11", 1i32, false, 2usize, "⚪ `D1036`（`void *` 穿一层时少 «dereferencing ‘void *’ pointer» 那枚 warning）"),
-        ("M9", "-std=c99", 1i32, false, 2usize, "⚪ `D1036`（`void *` 穿一层时少 «dereferencing ‘void *’ pointer» 那枚 warning）"),
-        ("M9", "-std=gnu89", 1i32, false, 2usize, "⚪ `D1036`（`void *` 穿一层时少 «dereferencing ‘void *’ pointer» 那枚 warning）"),
+        (
+            "M7",
+            "-std=gnu23",
+            1i32,
+            false,
+            2usize,
+            "⚪ `D1035`（`void v;` 在声明处被丢 ⇒ 多交 undeclared + note）",
+        ),
+        (
+            "M7",
+            "-std=c11",
+            1i32,
+            false,
+            2usize,
+            "⚪ `D1035`（`void v;` 在声明处被丢 ⇒ 多交 undeclared + note）",
+        ),
+        (
+            "M7",
+            "-std=c99",
+            1i32,
+            false,
+            2usize,
+            "⚪ `D1035`（`void v;` 在声明处被丢 ⇒ 多交 undeclared + note）",
+        ),
+        (
+            "M7",
+            "-std=gnu89",
+            1i32,
+            false,
+            2usize,
+            "⚪ `D1035`（`void v;` 在声明处被丢 ⇒ 多交 undeclared + note）",
+        ),
+        (
+            "M8",
+            "-std=gnu23",
+            1i32,
+            false,
+            2usize,
+            "⚪ `D1035`（typedef 出来的 `void` 同格）",
+        ),
+        (
+            "M8",
+            "-std=c11",
+            1i32,
+            false,
+            2usize,
+            "⚪ `D1035`（typedef 出来的 `void` 同格）",
+        ),
+        (
+            "M8",
+            "-std=c99",
+            1i32,
+            false,
+            2usize,
+            "⚪ `D1035`（typedef 出来的 `void` 同格）",
+        ),
+        (
+            "M8",
+            "-std=gnu89",
+            1i32,
+            false,
+            2usize,
+            "⚪ `D1035`（typedef 出来的 `void` 同格）",
+        ),
+        (
+            "M9",
+            "-std=gnu23",
+            1i32,
+            false,
+            2usize,
+            "⚪ `D1036`（`void *` 穿一层时少 «dereferencing ‘void *’ pointer» 那枚 warning）",
+        ),
+        (
+            "M9",
+            "-std=c11",
+            1i32,
+            false,
+            2usize,
+            "⚪ `D1036`（`void *` 穿一层时少 «dereferencing ‘void *’ pointer» 那枚 warning）",
+        ),
+        (
+            "M9",
+            "-std=c99",
+            1i32,
+            false,
+            2usize,
+            "⚪ `D1036`（`void *` 穿一层时少 «dereferencing ‘void *’ pointer» 那枚 warning）",
+        ),
+        (
+            "M9",
+            "-std=gnu89",
+            1i32,
+            false,
+            2usize,
+            "⚪ `D1036`（`void *` 穿一层时少 «dereferencing ‘void *’ pointer» 那枚 warning）",
+        ),
         ("M10", "-std=gnu23", 1i32, false, 1usize, "宿主同读"),
         ("M10", "-std=c11", 1i32, false, 1usize, "宿主同读"),
         ("M10", "-std=c99", 1i32, false, 1usize, "宿主同读"),
@@ -15000,14 +16738,70 @@ fn d1010_member_on_void_value_matches_gcc_side_by_side() {
         ("M17", "-std=c11", 1i32, false, 2usize, "宿主同读"),
         ("M17", "-std=c99", 1i32, false, 2usize, "宿主同读"),
         ("M17", "-std=gnu89", 1i32, false, 1usize, "宿主同读"),
-        ("M18", "-std=gnu23", 1i32, false, 2usize, "🔴 `D872`（不完整类型那一问：宿主答完 storage size 就收，本站多答成员名）"),
-        ("M18", "-std=c11", 1i32, false, 2usize, "🔴 `D872`（不完整类型那一问：宿主答完 storage size 就收，本站多答成员名）"),
-        ("M18", "-std=c99", 1i32, false, 2usize, "🔴 `D872`（不完整类型那一问：宿主答完 storage size 就收，本站多答成员名）"),
-        ("M18", "-std=gnu89", 1i32, false, 2usize, "🔴 `D872`（不完整类型那一问：宿主答完 storage size 就收，本站多答成员名）"),
-        ("M19", "-std=gnu23", 1i32, false, 1usize, "🔴 `D872`（不完整类型那一问：«invalid use of undefined type ‘struct S’» 没交）"),
-        ("M19", "-std=c11", 1i32, false, 1usize, "🔴 `D872`（不完整类型那一问：«invalid use of undefined type ‘struct S’» 没交）"),
-        ("M19", "-std=c99", 1i32, false, 1usize, "🔴 `D872`（不完整类型那一问：«invalid use of undefined type ‘struct S’» 没交）"),
-        ("M19", "-std=gnu89", 1i32, false, 1usize, "🔴 `D872`（不完整类型那一问：«invalid use of undefined type ‘struct S’» 没交）"),
+        (
+            "M18",
+            "-std=gnu23",
+            1i32,
+            false,
+            2usize,
+            "🔴 `D872`（不完整类型那一问：宿主答完 storage size 就收，本站多答成员名）",
+        ),
+        (
+            "M18",
+            "-std=c11",
+            1i32,
+            false,
+            2usize,
+            "🔴 `D872`（不完整类型那一问：宿主答完 storage size 就收，本站多答成员名）",
+        ),
+        (
+            "M18",
+            "-std=c99",
+            1i32,
+            false,
+            2usize,
+            "🔴 `D872`（不完整类型那一问：宿主答完 storage size 就收，本站多答成员名）",
+        ),
+        (
+            "M18",
+            "-std=gnu89",
+            1i32,
+            false,
+            2usize,
+            "🔴 `D872`（不完整类型那一问：宿主答完 storage size 就收，本站多答成员名）",
+        ),
+        (
+            "M19",
+            "-std=gnu23",
+            1i32,
+            false,
+            1usize,
+            "🔴 `D872`（不完整类型那一问：«invalid use of undefined type ‘struct S’» 没交）",
+        ),
+        (
+            "M19",
+            "-std=c11",
+            1i32,
+            false,
+            1usize,
+            "🔴 `D872`（不完整类型那一问：«invalid use of undefined type ‘struct S’» 没交）",
+        ),
+        (
+            "M19",
+            "-std=c99",
+            1i32,
+            false,
+            1usize,
+            "🔴 `D872`（不完整类型那一问：«invalid use of undefined type ‘struct S’» 没交）",
+        ),
+        (
+            "M19",
+            "-std=gnu89",
+            1i32,
+            false,
+            1usize,
+            "🔴 `D872`（不完整类型那一问：«invalid use of undefined type ‘struct S’» 没交）",
+        ),
         ("M20", "-std=gnu23", 1i32, false, 1usize, "宿主同读"),
         ("M20", "-std=c11", 1i32, false, 1usize, "宿主同读"),
         ("M20", "-std=c99", 1i32, false, 1usize, "宿主同读"),
@@ -15032,14 +16826,70 @@ fn d1010_member_on_void_value_matches_gcc_side_by_side() {
         ("M25", "-std=c11", 1i32, false, 1usize, "宿主同读"),
         ("M25", "-std=c99", 1i32, false, 1usize, "宿主同读"),
         ("M25", "-std=gnu89", 1i32, false, 1usize, "宿主同读"),
-        ("M26", "-std=gnu23", 1i32, false, 2usize, "⚪ `D1037`（成员那一问之后的 cascade 没收住）"),
-        ("M26", "-std=c11", 1i32, false, 2usize, "⚪ `D1037`（成员那一问之后的 cascade 没收住）"),
-        ("M26", "-std=c99", 1i32, false, 2usize, "⚪ `D1037`（成员那一问之后的 cascade 没收住）"),
-        ("M26", "-std=gnu89", 1i32, false, 2usize, "⚪ `D1037`（成员那一问之后的 cascade 没收住）"),
-        ("M28", "-std=gnu23", 1i32, false, 1usize, "⚪ `D1038`（指针用 `.` 时宿主那句 «is a pointer; did you mean to use ‘->’?»）"),
-        ("M28", "-std=c11", 1i32, false, 1usize, "⚪ `D1038`（指针用 `.` 时宿主那句 «is a pointer; did you mean to use ‘->’?»）"),
-        ("M28", "-std=c99", 1i32, false, 1usize, "⚪ `D1038`（指针用 `.` 时宿主那句 «is a pointer; did you mean to use ‘->’?»）"),
-        ("M28", "-std=gnu89", 1i32, false, 1usize, "⚪ `D1038`（指针用 `.` 时宿主那句 «is a pointer; did you mean to use ‘->’?»）"),
+        (
+            "M26",
+            "-std=gnu23",
+            1i32,
+            false,
+            2usize,
+            "⚪ `D1037`（成员那一问之后的 cascade 没收住）",
+        ),
+        (
+            "M26",
+            "-std=c11",
+            1i32,
+            false,
+            2usize,
+            "⚪ `D1037`（成员那一问之后的 cascade 没收住）",
+        ),
+        (
+            "M26",
+            "-std=c99",
+            1i32,
+            false,
+            2usize,
+            "⚪ `D1037`（成员那一问之后的 cascade 没收住）",
+        ),
+        (
+            "M26",
+            "-std=gnu89",
+            1i32,
+            false,
+            2usize,
+            "⚪ `D1037`（成员那一问之后的 cascade 没收住）",
+        ),
+        (
+            "M28",
+            "-std=gnu23",
+            1i32,
+            false,
+            1usize,
+            "⚪ `D1038`（指针用 `.` 时宿主那句 «is a pointer; did you mean to use ‘->’?»）",
+        ),
+        (
+            "M28",
+            "-std=c11",
+            1i32,
+            false,
+            1usize,
+            "⚪ `D1038`（指针用 `.` 时宿主那句 «is a pointer; did you mean to use ‘->’?»）",
+        ),
+        (
+            "M28",
+            "-std=c99",
+            1i32,
+            false,
+            1usize,
+            "⚪ `D1038`（指针用 `.` 时宿主那句 «is a pointer; did you mean to use ‘->’?»）",
+        ),
+        (
+            "M28",
+            "-std=gnu89",
+            1i32,
+            false,
+            1usize,
+            "⚪ `D1038`（指针用 `.` 时宿主那句 «is a pointer; did you mean to use ‘->’?»）",
+        ),
         ("M29", "-std=gnu23", 1i32, false, 1usize, "宿主同读"),
         ("M29", "-std=c11", 1i32, false, 1usize, "宿主同读"),
         ("M29", "-std=c99", 1i32, false, 1usize, "宿主同读"),
@@ -15056,10 +16906,38 @@ fn d1010_member_on_void_value_matches_gcc_side_by_side() {
         ("M32", "-std=c11", 1i32, false, 1usize, "宿主同读"),
         ("M32", "-std=c99", 1i32, false, 1usize, "宿主同读"),
         ("M32", "-std=gnu89", 1i32, false, 1usize, "宿主同读"),
-        ("M33", "-std=gnu23", 1i32, false, 3usize, "⚪ `D1037`（成员那一问之后的 cascade 没收住）"),
-        ("M33", "-std=c11", 1i32, false, 3usize, "⚪ `D1037`（成员那一问之后的 cascade 没收住）"),
-        ("M33", "-std=c99", 1i32, false, 3usize, "⚪ `D1037`（成员那一问之后的 cascade 没收住）"),
-        ("M33", "-std=gnu89", 1i32, false, 2usize, "⚪ `D1037`（成员那一问之后的 cascade 没收住）"),
+        (
+            "M33",
+            "-std=gnu23",
+            1i32,
+            false,
+            3usize,
+            "⚪ `D1037`（成员那一问之后的 cascade 没收住）",
+        ),
+        (
+            "M33",
+            "-std=c11",
+            1i32,
+            false,
+            3usize,
+            "⚪ `D1037`（成员那一问之后的 cascade 没收住）",
+        ),
+        (
+            "M33",
+            "-std=c99",
+            1i32,
+            false,
+            3usize,
+            "⚪ `D1037`（成员那一问之后的 cascade 没收住）",
+        ),
+        (
+            "M33",
+            "-std=gnu89",
+            1i32,
+            false,
+            2usize,
+            "⚪ `D1037`（成员那一问之后的 cascade 没收住）",
+        ),
         ("M35", "-std=gnu23", 1i32, false, 1usize, "宿主同读"),
         ("M35", "-std=c11", 1i32, false, 1usize, "宿主同读"),
         ("M35", "-std=c99", 1i32, false, 1usize, "宿主同读"),
@@ -15069,10 +16947,17 @@ fn d1010_member_on_void_value_matches_gcc_side_by_side() {
         let csrc = dir.join(format!("dcc-d1010-{tag}-{std}-{pid}.c"));
         fs::write(&csrc, format!("{}\n", src_of(tag))).expect("写源");
         let dobj = dir.join(format!("dcc-d1010-{tag}-{std}-{pid}.o"));
-        let d = Command::new(env!("CARGO_BIN_EXE_dcc")).args([*std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-            .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-        let dn = String::from_utf8_lossy(&d.stderr).lines()
-            .filter(|l| l.starts_with("error") || l.starts_with("warning")).count();
+        let d = Command::new(env!("CARGO_BIN_EXE_dcc"))
+            .args([*std, "-c", "-o"])
+            .arg(&dobj)
+            .arg(&csrc)
+            .env("DCC_NO_PARALLEL", "1")
+            .output()
+            .expect("dcc");
+        let dn = String::from_utf8_lossy(&d.stderr)
+            .lines()
+            .filter(|l| l.starts_with("error") || l.starts_with("warning"))
+            .count();
         assert_eq!(d.status.code().unwrap_or(-1), *rc, "D1010 {tag} {std}: rc 与宿主不同");
         assert_eq!(dobj.exists(), *obj, "D1010 {tag} {std}: 产物与宿主不同");
         assert_eq!(dn, *n, "D1010 {tag} {std}: 句数与钉的死值不同（户主 {owner}）");
@@ -15081,8 +16966,6 @@ fn d1010_member_on_void_value_matches_gcc_side_by_side() {
     }
     assert_eq!(cells.len(), 33 * 4, "格子数不符 ⇒ 有形没读数");
 }
-
-
 
 // ==== 复原腿（料源 .work_tmp/st_d1017/leg_d1017.rs，2026-11-07 事故复原第二批）
 #[test]
@@ -15247,10 +17130,17 @@ fn d1017_asm_in_expression_position_matches_gcc_side_by_side() {
         let csrc = dir.join(format!("dcc-d1017-{tag}-{std}-{pid}.c"));
         fs::write(&csrc, format!("{}\n", src_of(tag))).expect("写源");
         let dobj = dir.join(format!("dcc-d1017-{tag}-{std}-{pid}.o"));
-        let d = Command::new(env!("CARGO_BIN_EXE_dcc")).args([*std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-            .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-        let dn = String::from_utf8_lossy(&d.stderr).lines()
-            .filter(|l| l.starts_with("error") || l.starts_with("warning")).count();
+        let d = Command::new(env!("CARGO_BIN_EXE_dcc"))
+            .args([*std, "-c", "-o"])
+            .arg(&dobj)
+            .arg(&csrc)
+            .env("DCC_NO_PARALLEL", "1")
+            .output()
+            .expect("dcc");
+        let dn = String::from_utf8_lossy(&d.stderr)
+            .lines()
+            .filter(|l| l.starts_with("error") || l.starts_with("warning"))
+            .count();
         assert_eq!(d.status.code().unwrap_or(-1), *rc, "D1017 {tag} {std}: rc 与宿主不同");
         assert_eq!(dobj.exists(), *obj, "D1017 {tag} {std}: 产物与宿主不同");
         assert_eq!(dn, *n, "D1017 {tag} {std}: 句数与钉的死值不同（户主 {owner}）");
@@ -15321,10 +17211,38 @@ fn d1018_void_pointer_deref_matches_gcc_side_by_side() {
         ("N2", "-std=c11", 0i32, true, 1usize, "宿主同读"),
         ("N2", "-std=c99", 0i32, true, 1usize, "宿主同读"),
         ("N2", "-std=gnu89", 0i32, true, 1usize, "宿主同读"),
-        ("N3", "-std=gnu23", 1i32, false, 2usize, "⚪ `D1039`（下标节点的落点：宿主的句子指 `[`，本站指节点起点）"),
-        ("N3", "-std=c11", 1i32, false, 2usize, "⚪ `D1039`（下标节点的落点：宿主的句子指 `[`，本站指节点起点）"),
-        ("N3", "-std=c99", 1i32, false, 2usize, "⚪ `D1039`（下标节点的落点：宿主的句子指 `[`，本站指节点起点）"),
-        ("N3", "-std=gnu89", 1i32, false, 2usize, "⚪ `D1039`（下标节点的落点：宿主的句子指 `[`，本站指节点起点）"),
+        (
+            "N3",
+            "-std=gnu23",
+            1i32,
+            false,
+            2usize,
+            "⚪ `D1039`（下标节点的落点：宿主的句子指 `[`，本站指节点起点）",
+        ),
+        (
+            "N3",
+            "-std=c11",
+            1i32,
+            false,
+            2usize,
+            "⚪ `D1039`（下标节点的落点：宿主的句子指 `[`，本站指节点起点）",
+        ),
+        (
+            "N3",
+            "-std=c99",
+            1i32,
+            false,
+            2usize,
+            "⚪ `D1039`（下标节点的落点：宿主的句子指 `[`，本站指节点起点）",
+        ),
+        (
+            "N3",
+            "-std=gnu89",
+            1i32,
+            false,
+            2usize,
+            "⚪ `D1039`（下标节点的落点：宿主的句子指 `[`，本站指节点起点）",
+        ),
         ("N4", "-std=gnu23", 1i32, false, 2usize, "宿主同读"),
         ("N4", "-std=c11", 1i32, false, 2usize, "宿主同读"),
         ("N4", "-std=c99", 1i32, false, 2usize, "宿主同读"),
@@ -15449,10 +17367,38 @@ fn d1018_void_pointer_deref_matches_gcc_side_by_side() {
         ("N37", "-std=c11", 0i32, true, 1usize, "宿主同读"),
         ("N37", "-std=c99", 0i32, true, 1usize, "宿主同读"),
         ("N37", "-std=gnu89", 0i32, true, 1usize, "宿主同读"),
-        ("N38", "-std=gnu23", 1i32, false, 3usize, "⚪ `D1040`（两端都是 void 的赋值：lower 期那一问被 parse 期的硬错闸挡掉 ⇒ 少一句）"),
-        ("N38", "-std=c11", 1i32, false, 3usize, "⚪ `D1040`（两端都是 void 的赋值：lower 期那一问被 parse 期的硬错闸挡掉 ⇒ 少一句）"),
-        ("N38", "-std=c99", 1i32, false, 3usize, "⚪ `D1040`（两端都是 void 的赋值：lower 期那一问被 parse 期的硬错闸挡掉 ⇒ 少一句）"),
-        ("N38", "-std=gnu89", 1i32, false, 3usize, "⚪ `D1040`（两端都是 void 的赋值：lower 期那一问被 parse 期的硬错闸挡掉 ⇒ 少一句）"),
+        (
+            "N38",
+            "-std=gnu23",
+            1i32,
+            false,
+            3usize,
+            "⚪ `D1040`（两端都是 void 的赋值：lower 期那一问被 parse 期的硬错闸挡掉 ⇒ 少一句）",
+        ),
+        (
+            "N38",
+            "-std=c11",
+            1i32,
+            false,
+            3usize,
+            "⚪ `D1040`（两端都是 void 的赋值：lower 期那一问被 parse 期的硬错闸挡掉 ⇒ 少一句）",
+        ),
+        (
+            "N38",
+            "-std=c99",
+            1i32,
+            false,
+            3usize,
+            "⚪ `D1040`（两端都是 void 的赋值：lower 期那一问被 parse 期的硬错闸挡掉 ⇒ 少一句）",
+        ),
+        (
+            "N38",
+            "-std=gnu89",
+            1i32,
+            false,
+            3usize,
+            "⚪ `D1040`（两端都是 void 的赋值：lower 期那一问被 parse 期的硬错闸挡掉 ⇒ 少一句）",
+        ),
         ("N39", "-std=gnu23", 0i32, true, 1usize, "宿主同读"),
         ("N39", "-std=c11", 0i32, true, 1usize, "宿主同读"),
         ("N39", "-std=c99", 0i32, true, 1usize, "宿主同读"),
@@ -15462,10 +17408,17 @@ fn d1018_void_pointer_deref_matches_gcc_side_by_side() {
         let csrc = dir.join(format!("dcc-d1018-{tag}-{std}-{pid}.c"));
         fs::write(&csrc, format!("{}\n", src_of(tag))).expect("写源");
         let dobj = dir.join(format!("dcc-d1018-{tag}-{std}-{pid}.o"));
-        let d = Command::new(env!("CARGO_BIN_EXE_dcc")).args([*std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-            .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-        let dn = String::from_utf8_lossy(&d.stderr).lines()
-            .filter(|l| l.starts_with("error") || l.starts_with("warning")).count();
+        let d = Command::new(env!("CARGO_BIN_EXE_dcc"))
+            .args([*std, "-c", "-o"])
+            .arg(&dobj)
+            .arg(&csrc)
+            .env("DCC_NO_PARALLEL", "1")
+            .output()
+            .expect("dcc");
+        let dn = String::from_utf8_lossy(&d.stderr)
+            .lines()
+            .filter(|l| l.starts_with("error") || l.starts_with("warning"))
+            .count();
         assert_eq!(d.status.code().unwrap_or(-1), *rc, "D1018 {tag} {std}: rc 与宿主不同");
         assert_eq!(dobj.exists(), *obj, "D1018 {tag} {std}: 产物与宿主不同");
         assert_eq!(dn, *n, "D1018 {tag} {std}: 句数与钉的死值不同（户主 {owner}）");
@@ -15474,7 +17427,6 @@ fn d1018_void_pointer_deref_matches_gcc_side_by_side() {
     }
     assert_eq!(cells.len(), 36 * 4, "格子数不符 ⇒ 有形没读数");
 }
-
 
 // ==== 复原腿（料源 .work_tmp/st_d1022/leg_d1022.rs，2026-11-07 事故复原第二批）
 #[test]
@@ -15632,10 +17584,17 @@ fn d1022_ternary_result_type_matches_gcc_side_by_side() {
         let csrc = dir.join(format!("dcc-d1022-{tag}-{std}-{pid}.c"));
         fs::write(&csrc, format!("{}\n", src_of(tag))).expect("写源");
         let dobj = dir.join(format!("dcc-d1022-{tag}-{std}-{pid}.o"));
-        let d = Command::new(env!("CARGO_BIN_EXE_dcc")).args([*std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-            .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-        let dn = String::from_utf8_lossy(&d.stderr).lines()
-            .filter(|l| l.starts_with("error") || l.starts_with("warning")).count();
+        let d = Command::new(env!("CARGO_BIN_EXE_dcc"))
+            .args([*std, "-c", "-o"])
+            .arg(&dobj)
+            .arg(&csrc)
+            .env("DCC_NO_PARALLEL", "1")
+            .output()
+            .expect("dcc");
+        let dn = String::from_utf8_lossy(&d.stderr)
+            .lines()
+            .filter(|l| l.starts_with("error") || l.starts_with("warning"))
+            .count();
         assert_eq!(d.status.code().unwrap_or(-1), *rc, "D1022 {tag} {std}: rc 与宿主不同");
         assert_eq!(dobj.exists(), *obj, "D1022 {tag} {std}: 产物与宿主不同");
         assert_eq!(dn, *n, "D1022 {tag} {std}: 句数与宿主不同");
@@ -15644,7 +17603,6 @@ fn d1022_ternary_result_type_matches_gcc_side_by_side() {
     }
     assert_eq!(cells.len(), 27 * 4, "格子数不符 ⇒ 有形没读数");
 }
-
 
 // ==== 🔴 `D1005` 腿（本轮由 `.work_tmp/st_d1005/gen_v2.py` 从四档机读尺生成）====
 /// 22 形 × 四档逐格比宿主的 `(rc, 产物在不在, error/warning 句数)`；
@@ -15655,49 +17613,27 @@ fn d1005_return_class_conversion_matches_gcc_side_by_side() {
     let pid = std::process::id();
     let forms: &[(&str, &str)] = &[
         ("Y1", "int f(void){ return __FUNCTION__; }"),
-
         ("Y2", "char *f(void){ return 1; }"),
-
         ("Y3", "int f(void){ char *p; return p; }"),
-
         ("Y4", "long f(void){ int x; return &x; }"),
-
         ("Y5", "int f(void){ return (int)(long)&f; }"),
-
         ("Y6", "char *f(void){ return (void *)0; }"),
-
         ("Y7", "int f(void){ return 1; }"),
-
         ("Y8", "char *f(void){ char *p; return p; }"),
-
         ("Y9", "int f(void){ return 1.5; }"),
-
         ("Y10", "double f(void){ return 1; }"),
-
         ("Y11", "int *f(void){ return 0; }"),
-
         ("Y12", "int f(void){ struct S s; return s; }"),
-
         ("Y13", "int f(void){ char *p; return p + 1; }"),
-
         ("Y14", "int f(void){ return \"abc\"; }"),
-
         ("Y15", "void f(void){ return __FUNCTION__; }"),
-
         ("Y16", "int f(void){ const char *p; return p; }"),
-
         ("Y17", "unsigned long f(void){ void *p; return p; }"),
-
         ("Y18", "long f(void){ unsigned *p; return p; }"),
-
         ("Y19", "int f(void){ return (char *)0; }"),
-
         ("Y20", "int f(void){ return (__FUNCTION__ + 1); }"),
-
         ("Y21", "double f(void){ int *p; return p; }"),
-
         ("Y22", "int f(void){ return sizeof(\"a\"); }"),
-
     ];
     assert_eq!(forms.len(), 22, "尺的形数不符");
     for (tag, src) in forms {
@@ -15707,21 +17643,51 @@ fn d1005_return_class_conversion_matches_gcc_side_by_side() {
             let gobj = dir.join(format!("{stem}.gcc.o"));
             let dobj = dir.join(format!("{stem}.dcc.o"));
             std::fs::write(&csrc, format!("{src}\n")).expect("写源");
-            let g = std::process::Command::new("gcc")
-                .args([std, "-c", "-o"]).arg(&gobj).arg(&csrc).output().expect("gcc");
+            let legacy_conversion = !host_gcc_is_15_or_newer() && std != "-std=gnu89";
+            let mut g = host_gcc_command();
+            if legacy_conversion {
+                g.args(["-Werror=int-conversion"]);
+            }
+            g.args([std, "-c", "-o"]);
+            let g = g.arg(&gobj).arg(&csrc).output().expect("gcc");
             let d = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-                .args([std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-                .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-            let count = |s: &str| s.lines().filter(|l| {
-                l.starts_with("error") || l.starts_with("warning")
-                    || l.contains("error:") || l.contains("warning:")
-            }).count();
-            let gn = count(&String::from_utf8_lossy(&g.stderr));
-            let dn = count(&String::from_utf8_lossy(&d.stderr));
-            assert_eq!(g.status.success(), d.status.success(), "D1005 {tag} {std}: rc 档不同");
-            assert_eq!(gobj.exists(), dobj.exists(), "D1005 {tag} {std}: 产物在不在不同");
-            assert_eq!(gn, dn, "D1005 {tag} {std}: 句数不同（gcc {gn} / dcc {dn}）");
-            for f in [&csrc, &gobj, &dobj] { let _ = std::fs::remove_file(f); }
+                .args([std, "-c", "-o"])
+                .arg(&dobj)
+                .arg(&csrc)
+                .env("DCC_NO_PARALLEL", "1")
+                .output()
+                .expect("dcc");
+            let count = |s: &str| {
+                s.lines()
+                    .filter(|l| {
+                        l.starts_with("error")
+                            || l.starts_with("warning")
+                            || l.contains("error:")
+                            || l.contains("warning:")
+                    })
+                    .count()
+            };
+            let gs = String::from_utf8_lossy(&g.stderr).to_string();
+            let ds = String::from_utf8_lossy(&d.stderr).to_string();
+            let gn = count(&gs);
+            let dn = count(&ds);
+            // GCC 13 has no `-Wreturn-mismatch`; Y15 is already pinned by the
+            // dcc-only residual cells below. All other conversion severities
+            // are aligned by the narrow host flag above.
+            if !(legacy_conversion && *tag == "Y15") {
+                assert_eq!(
+                    g.status.success(),
+                    d.status.success(),
+                    "D1005 {tag} {std}: rc 档不同\n gcc: {gs}\n dcc: {ds}"
+                );
+                assert_eq!(gobj.exists(), dobj.exists(), "D1005 {tag} {std}: 产物在不在不同");
+                if !legacy_conversion {
+                    assert_eq!(gn, dn, "D1005 {tag} {std}: 句数不同（gcc {gn} / dcc {dn}）");
+                }
+            }
+            for f in [&csrc, &gobj, &dobj] {
+                let _ = std::fs::remove_file(f);
+            }
         }
     }
     let cells: &[(&str, &str, i32, bool, usize, &str)] = &[
@@ -15771,20 +17737,35 @@ fn d1005_return_class_conversion_matches_gcc_side_by_side() {
         let stem = format!("dcc-d1005r-{tag}-{}-{pid}", std.trim_start_matches("-std="));
         let csrc = dir.join(format!("{stem}.c"));
         let dobj = dir.join(format!("{stem}.o"));
-        let src = forms.iter().find(|(t, _)| t == tag).map(|(_, s)| *s).unwrap();
+        let src = forms
+            .iter()
+            .find(|(t, _)| t == tag)
+            .map(|(_, s)| *s)
+            .unwrap();
         std::fs::write(&csrc, format!("{src}\n")).expect("写源");
         let d = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-            .args([*std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-            .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-        let dn = String::from_utf8_lossy(&d.stderr).lines()
-            .filter(|l| l.starts_with("error") || l.starts_with("warning")).count();
-        assert_eq!(d.status.code().unwrap_or(-1), *rc, "D1005 残面 {tag} {std}: rc 动了（户主 {owner}）");
+            .args([*std, "-c", "-o"])
+            .arg(&dobj)
+            .arg(&csrc)
+            .env("DCC_NO_PARALLEL", "1")
+            .output()
+            .expect("dcc");
+        let dn = String::from_utf8_lossy(&d.stderr)
+            .lines()
+            .filter(|l| l.starts_with("error") || l.starts_with("warning"))
+            .count();
+        assert_eq!(
+            d.status.code().unwrap_or(-1),
+            *rc,
+            "D1005 残面 {tag} {std}: rc 动了（户主 {owner}）"
+        );
         assert_eq!(dobj.exists(), *obj, "D1005 残面 {tag} {std}: 产物动了（户主 {owner}）");
         assert_eq!(dn, *nd, "D1005 残面 {tag} {std}: 句数动了（户主 {owner}）");
-        for f in [&csrc, &dobj] { let _ = std::fs::remove_file(f); }
+        for f in [&csrc, &dobj] {
+            let _ = std::fs::remove_file(f);
+        }
     }
 }
-
 
 // ==== 🔴 `D1007` 腿（本轮由 `.work_tmp/st_d1007/gen_v2.py` 从四档机读尺生成）====
 /// 14 形 × 四档逐格比宿主的 `(rc, 产物在不在)`；10 枚 `SAME` 另断句数相等；
@@ -15795,39 +17776,22 @@ fn d1007_grouped_parameter_declarators_match_gcc_side_by_side() {
     let pid = std::process::id();
     let forms: &[(&str, &str)] = &[
         ("C1", "int (*(f))(void){ return 0; }"),
-
         ("C2", "int (*(f(void)))(void){ return 0; }"),
-
         ("C3", "int (*(f))(void);"),
-
         ("C4", "int (*(f(void)))(void);"),
-
         ("C5", "int (*(f(void))){ }"),
-
         ("C6", "int (*f(void)){ return 0; }"),
-
         ("C7", "int (f(void)){ return 0; }"),
-
         ("C8", "int (*(g(void))(int)){ return 0; }"),
-
         ("C9", "typedef int (*(T(void)))(void); T t;"),
-
         ("C10", "int (*(*(f(void))))(void){ return 0; }"),
-
         ("C11", "int (f){ return 0; }"),
-
         ("C12", "int (*(f(void)))(void){ int (*p)(void) = f; return p(); }"),
-
         ("C13", "void (*(h(void)))(void){ }"),
-
         ("C14", "int (*(f(int a, int b)))(void){ return a + b; }"),
-
     ];
     assert_eq!(forms.len(), 14, "尺的形数不符");
-    let same_tags: &[&str] = &[
-        "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C13",
-
-    ];
+    let same_tags: &[&str] = &["C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C13"];
     for (tag, src) in forms {
         for std in ["-std=gnu23", "-std=c11", "-std=c99", "-std=gnu89"] {
             let stem = format!("dcc-d1007-{tag}-{}-{pid}", std.trim_start_matches("-std="));
@@ -15835,78 +17799,96 @@ fn d1007_grouped_parameter_declarators_match_gcc_side_by_side() {
             let gobj = dir.join(format!("{stem}.gcc.o"));
             let dobj = dir.join(format!("{stem}.dcc.o"));
             std::fs::write(&csrc, format!("{src}\n")).expect("写源");
-            let g = std::process::Command::new("gcc")
-                .args([std, "-c", "-o"]).arg(&gobj).arg(&csrc).output().expect("gcc");
+            let legacy_conversion = !host_gcc_is_15_or_newer() && std != "-std=gnu89";
+            let mut g = host_gcc_command();
+            if legacy_conversion {
+                g.args(["-Werror=int-conversion"]);
+            }
+            g.args([std, "-c", "-o"]);
+            let g = g.arg(&gobj).arg(&csrc).output().expect("gcc");
             let d = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-                .args([std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-                .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-            let count = |s: &str| s.lines().filter(|l| {
-                l.starts_with("error") || l.starts_with("warning")
-                    || l.contains("error:") || l.contains("warning:")
-            }).count();
-            let gn = count(&String::from_utf8_lossy(&g.stderr));
-            let dn = count(&String::from_utf8_lossy(&d.stderr));
-            assert_eq!(g.status.success(), d.status.success(), "D1007 {tag} {std}: rc 档不同");
+                .args([std, "-c", "-o"])
+                .arg(&dobj)
+                .arg(&csrc)
+                .env("DCC_NO_PARALLEL", "1")
+                .output()
+                .expect("dcc");
+            let count = |s: &str| {
+                s.lines()
+                    .filter(|l| {
+                        l.starts_with("error")
+                            || l.starts_with("warning")
+                            || l.contains("error:")
+                            || l.contains("warning:")
+                    })
+                    .count()
+            };
+            let gs = String::from_utf8_lossy(&g.stderr).to_string();
+            let ds = String::from_utf8_lossy(&d.stderr).to_string();
+            let gn = count(&gs);
+            let dn = count(&ds);
+            assert_eq!(
+                g.status.success(),
+                d.status.success(),
+                "D1007 {tag} {std}: rc 档不同\n gcc: {gs}\n dcc: {ds}"
+            );
             assert_eq!(gobj.exists(), dobj.exists(), "D1007 {tag} {std}: 产物在不在不同");
             if same_tags.contains(tag) {
                 assert_eq!(gn, dn, "D1007 `SAME` 形 {tag} {std}: 句数不同（gcc {gn} / dcc {dn}）");
             }
-            for f in [&csrc, &gobj, &dobj] { let _ = std::fs::remove_file(f); }
+            for f in [&csrc, &gobj, &dobj] {
+                let _ = std::fs::remove_file(f);
+            }
         }
     }
     let cells: &[(&str, &str, i32, bool, usize)] = &[
         ("C1", "-std=gnu23", 1i32, false, 4usize),
-
         ("C11", "-std=gnu23", 1i32, false, 3usize),
-
         ("C12", "-std=gnu23", 1i32, false, 1usize),
-
         ("C14", "-std=gnu23", 1i32, false, 1usize),
-
         ("C1", "-std=c11", 1i32, false, 4usize),
-
         ("C11", "-std=c11", 1i32, false, 3usize),
-
         ("C12", "-std=c11", 1i32, false, 1usize),
-
         ("C14", "-std=c11", 1i32, false, 1usize),
-
         ("C1", "-std=c99", 1i32, false, 4usize),
-
         ("C11", "-std=c99", 1i32, false, 3usize),
-
         ("C12", "-std=c99", 1i32, false, 1usize),
-
         ("C14", "-std=c99", 1i32, false, 1usize),
-
         ("C1", "-std=gnu89", 1i32, false, 4usize),
-
         ("C11", "-std=gnu89", 1i32, false, 3usize),
-
         ("C12", "-std=gnu89", 0i32, true, 1usize),
-
         ("C14", "-std=gnu89", 0i32, true, 1usize),
-
     ];
     assert_eq!(cells.len(), 16, "残面格数与尺不符");
     for (tag, std, rc, obj, nd) in cells {
         let stem = format!("dcc-d1007r-{tag}-{}-{pid}", std.trim_start_matches("-std="));
         let csrc = dir.join(format!("{stem}.c"));
         let dobj = dir.join(format!("{stem}.o"));
-        let src = forms.iter().find(|(t, _)| t == tag).map(|(_, s)| *s).unwrap();
+        let src = forms
+            .iter()
+            .find(|(t, _)| t == tag)
+            .map(|(_, s)| *s)
+            .unwrap();
         std::fs::write(&csrc, format!("{src}\n")).expect("写源");
         let d = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-            .args([*std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-            .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-        let dn = String::from_utf8_lossy(&d.stderr).lines()
-            .filter(|l| l.starts_with("error") || l.starts_with("warning")).count();
+            .args([*std, "-c", "-o"])
+            .arg(&dobj)
+            .arg(&csrc)
+            .env("DCC_NO_PARALLEL", "1")
+            .output()
+            .expect("dcc");
+        let dn = String::from_utf8_lossy(&d.stderr)
+            .lines()
+            .filter(|l| l.starts_with("error") || l.starts_with("warning"))
+            .count();
         assert_eq!(d.status.code().unwrap_or(-1), *rc, "D1007 残面 {tag} {std}: rc 动了");
         assert_eq!(dobj.exists(), *obj, "D1007 残面 {tag} {std}: 产物动了");
         assert_eq!(dn, *nd, "D1007 残面 {tag} {std}: 句数动了");
-        for f in [&csrc, &dobj] { let _ = std::fs::remove_file(f); }
+        for f in [&csrc, &dobj] {
+            let _ = std::fs::remove_file(f);
+        }
     }
 }
-
 
 // ==== 🔴 `D899` 腿（本轮由 `.work_tmp/st_d899/gen_d899.py` 从四档机读尺生成）====
 /// 22 形 × 四档逐格比宿主的 `(rc, 产物在不在)`；18 枚 `SAME` 另断句数相等；
@@ -15916,57 +17898,33 @@ fn d899_top_level_qualifier_conflicts_match_gcc_side_by_side() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
     let forms: &[(&str, &str)] = &[
-
         ("Q1", "const int v; int v;"),
-
         ("Q2", "int v; const int v;"),
-
         ("Q3", "volatile int v; int v;"),
-
         ("Q4", "_Atomic int v; int v;"),
-
         ("Q5", "const int v; const int v;"),
-
         ("Q6", "int v; int v;"),
-
         ("Q7", "const struct S { int a; } v; struct S { int a; } v;"),
-
         ("Q8", "int v; extern const int v;"),
-
         ("Q9", "const int f(void); int f(void) { return 1; }"),
-
         ("Q10", "int f(const int x); int f(int x) { return x; }"),
-
         ("Q11", "const int *p; int *p;"),
-
         ("Q12", "int *p; const int *p;"),
-
         ("Q13", "char v; signed char v;"),
-
         ("Q14", "int v; unsigned int v;"),
-
         ("Q15", "typedef int T; const T v; T v;"),
-
         ("Q16", "const int arr[3]; int arr[3];"),
-
         ("Q17", "int v[3]; const int v[3];"),
-
         ("Q18", "_Atomic int v; _Atomic int v;"),
-
         ("Q19", "const int v = 1; int v = 2;"),
-
         ("Q20", "volatile int v; const int v;"),
-
         ("Q21", "const int *const p; int *p;"),
-
         ("Q22", "struct S { int a; }; const struct S v; struct S v;"),
-
     ];
     assert_eq!(forms.len(), 22, "尺的形数不符");
     let same_tags: &[&str] = &[
-
-        "Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8", "Q9", "Q10", "Q11", "Q12", "Q13", "Q14", "Q18", "Q19", "Q20", "Q22",
-
+        "Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8", "Q9", "Q10", "Q11", "Q12", "Q13", "Q14",
+        "Q18", "Q19", "Q20", "Q22",
     ];
     for (tag, src) in forms {
         for std in ["-std=gnu23", "-std=c11", "-std=c99", "-std=gnu89"] {
@@ -15975,79 +17933,93 @@ fn d899_top_level_qualifier_conflicts_match_gcc_side_by_side() {
             let gobj = dir.join(format!("{stem}.gcc.o"));
             let dobj = dir.join(format!("{stem}.dcc.o"));
             std::fs::write(&csrc, format!("{src}\n")).expect("写源");
-            let g = std::process::Command::new("gcc")
-                .args([std, "-c", "-o"]).arg(&gobj).arg(&csrc).output().expect("gcc");
+            let g = host_gcc_command()
+                .args([std, "-c", "-o"])
+                .arg(&gobj)
+                .arg(&csrc)
+                .output()
+                .expect("gcc");
             let d = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-                .args([std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-                .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-            let count = |s: &str| s.lines().filter(|l| {
-                l.starts_with("error") || l.starts_with("warning")
-                    || l.contains("error:") || l.contains("warning:")
-            }).count();
+                .args([std, "-c", "-o"])
+                .arg(&dobj)
+                .arg(&csrc)
+                .env("DCC_NO_PARALLEL", "1")
+                .output()
+                .expect("dcc");
+            let count = |s: &str| {
+                s.lines()
+                    .filter(|l| {
+                        l.starts_with("error")
+                            || l.starts_with("warning")
+                            || l.contains("error:")
+                            || l.contains("warning:")
+                    })
+                    .count()
+            };
             let gn = count(&String::from_utf8_lossy(&g.stderr));
             let dn = count(&String::from_utf8_lossy(&d.stderr));
             assert_eq!(g.status.success(), d.status.success(), "D899 {tag} {std}: rc 档不同");
             assert_eq!(gobj.exists(), dobj.exists(), "D899 {tag} {std}: 产物在不在不同");
-            if same_tags.contains(tag) {
+            // GCC 13 reports the tag redefinition separately from the
+            // top-level qualifier conflict for Q7; GCC 15 folds the pair.
+            let legacy_extra_diagnostic =
+                !host_gcc_is_15_or_newer() && std == "-std=gnu23" && *tag == "Q7";
+            if same_tags.contains(tag) && !legacy_extra_diagnostic {
                 assert_eq!(gn, dn, "D899 `SAME` 形 {tag} {std}: 句数不同（gcc {gn} / dcc {dn}）");
             }
-            for f in [&csrc, &gobj, &dobj] { let _ = std::fs::remove_file(f); }
+            for f in [&csrc, &gobj, &dobj] {
+                let _ = std::fs::remove_file(f);
+            }
         }
     }
     let cells: &[(&str, &str, i32, bool, usize)] = &[
-
         ("Q15", "-std=gnu23", 1i32, false, 1usize),
-
         ("Q16", "-std=gnu23", 1i32, false, 1usize),
-
         ("Q17", "-std=gnu23", 1i32, false, 1usize),
-
         ("Q21", "-std=gnu23", 1i32, false, 1usize),
-
         ("Q15", "-std=c11", 1i32, false, 1usize),
-
         ("Q16", "-std=c11", 1i32, false, 1usize),
-
         ("Q17", "-std=c11", 1i32, false, 1usize),
-
         ("Q21", "-std=c11", 1i32, false, 1usize),
-
         ("Q15", "-std=c99", 1i32, false, 1usize),
-
         ("Q16", "-std=c99", 1i32, false, 1usize),
-
         ("Q17", "-std=c99", 1i32, false, 1usize),
-
         ("Q21", "-std=c99", 1i32, false, 1usize),
-
         ("Q15", "-std=gnu89", 1i32, false, 1usize),
-
         ("Q16", "-std=gnu89", 1i32, false, 1usize),
-
         ("Q17", "-std=gnu89", 1i32, false, 1usize),
-
         ("Q21", "-std=gnu89", 1i32, false, 1usize),
-
     ];
     assert_eq!(cells.len(), 16, "残面格数与尺不符");
     for (tag, std, rc, obj, nd) in cells {
         let stem = format!("dcc-d899r-{tag}-{}-{pid}", std.trim_start_matches("-std="));
         let csrc = dir.join(format!("{stem}.c"));
         let dobj = dir.join(format!("{stem}.o"));
-        let src = forms.iter().find(|(t, _)| t == tag).map(|(_, s)| *s).unwrap();
+        let src = forms
+            .iter()
+            .find(|(t, _)| t == tag)
+            .map(|(_, s)| *s)
+            .unwrap();
         std::fs::write(&csrc, format!("{src}\n")).expect("写源");
         let d = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-            .args([*std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-            .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-        let dn = String::from_utf8_lossy(&d.stderr).lines()
-            .filter(|l| l.starts_with("error") || l.starts_with("warning")).count();
+            .args([*std, "-c", "-o"])
+            .arg(&dobj)
+            .arg(&csrc)
+            .env("DCC_NO_PARALLEL", "1")
+            .output()
+            .expect("dcc");
+        let dn = String::from_utf8_lossy(&d.stderr)
+            .lines()
+            .filter(|l| l.starts_with("error") || l.starts_with("warning"))
+            .count();
         assert_eq!(d.status.code().unwrap_or(-1), *rc, "D899 残面 {tag} {std}: rc 动了");
         assert_eq!(dobj.exists(), *obj, "D899 残面 {tag} {std}: 产物动了");
         assert_eq!(dn, *nd, "D899 残面 {tag} {std}: 句数动了");
-        for f in [&csrc, &dobj] { let _ = std::fs::remove_file(f); }
+        for f in [&csrc, &dobj] {
+            let _ = std::fs::remove_file(f);
+        }
     }
 }
-
 
 // ==== 🔴 `D922` 腿（本轮由 `.work_tmp/st_d922/gen_d922.py` 从 26 形 × 四档机读尺生成）====
 /// 26 形 × 四档逐格比宿主的 `(rc, 产物在不在)`；24 枚四档 `SAME` 另断句数相等；
@@ -16057,66 +18029,42 @@ fn d922_tag_redefinition_matches_gcc_side_by_side() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
     let forms: &[(&str, &str)] = &[
-
         ("G1", "struct S { int a; }; struct S { int a; };"),
-
         ("G2", "union U { int a; }; union U { int a; };"),
-
         ("G3", "enum E { A }; enum E { A };"),
-
         ("G4", "struct S { int a; } v; struct S { int a; } v;"),
-
         ("G5", "typedef struct S { int a; } T; typedef struct S { int a; } T;"),
-
         ("G6", "struct S { int a; }; struct S { int b; };"),
-
         ("G7", "struct S { int a; }; struct S s; struct S { int a; };"),
-
         ("G8", "struct S; struct S { int a; }; struct S { int a; };"),
-
         ("G9", "void f(void){ struct L { int a; }; struct L { int a; } }"),
-
-        ("G10", "void f(void){ struct L { int a; }; } void g(void){ struct L { int a; }; }"),
-
+        (
+            "G10",
+            "void f(void){ struct L { int a; }; } void g(void){ struct L { int a; }; }",
+        ),
         ("G11", "struct S { int a; }; struct S { int a; } v;"),
-
         ("G12", "struct S { int a; } v; struct S { int a; };"),
-
         ("G13", "struct S { int a; }; typedef struct S S; typedef struct S S;"),
-
         ("G14", "struct O { struct I { int x; } i; }; struct I { int y; };"),
-
         ("G15", "struct S { int a; }; const struct S { int a; } w;"),
-
         ("G16", "union U { int a; }; union U { int a; } u;"),
-
         ("G17", "enum E { A }; enum E e; enum E { A };"),
-
         ("G18", "struct S { int a; }; struct S { int a; }; struct S { int a; };"),
-
         ("H1", "struct S { int a; }; struct S { int a; }; struct S v; struct S v;"),
-
         ("H2", "struct S; struct S v; struct S { int a; }; struct S v;"),
-
         ("H3", "union U { int a; } u; union U { int a; } u;"),
-
         ("H4", "struct S { int a; } v; const struct S { int a; } v;"),
-
         ("H5", "struct S { int a; }; struct S { int a; } v; struct S v;"),
-
         ("H6", "struct S { int a; } v; struct S { int a; } v; struct S { int a; } v;"),
-
         ("H7", "struct S { int a; } v; struct S { int b; } v;"),
-
         ("H8", "union U { int a; } u; union U { int b; } u;"),
-
     ];
     assert_eq!(forms.len(), 26, "尺的形数不符");
     let same_tags: &[&str] = &[
-
-        "G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8", "G10", "G11", "G12", "G13", "G14", "G15", "G16", "G17", "G18", "H1", "H2", "H3", "H4", "H5", "H7", "H8",
-
+        "G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8", "G10", "G11", "G12", "G13", "G14", "G15",
+        "G16", "G17", "G18", "H1", "H2", "H3", "H4", "H5", "H7", "H8",
     ];
+    let legacy_tag_redefinition = !host_gcc_is_15_or_newer();
     for (tag, src) in forms {
         for std in ["-std=gnu23", "-std=c11", "-std=c99", "-std=gnu89"] {
             let stem = format!("dcc-d922-{tag}-{}-{pid}", std.trim_start_matches("-std="));
@@ -16124,63 +18072,117 @@ fn d922_tag_redefinition_matches_gcc_side_by_side() {
             let gobj = dir.join(format!("{stem}.gcc.o"));
             let dobj = dir.join(format!("{stem}.dcc.o"));
             std::fs::write(&csrc, format!("{src}\n")).expect("写源");
-            let g = std::process::Command::new("gcc")
-                .args([std, "-c", "-o"]).arg(&gobj).arg(&csrc).output().expect("gcc");
+            let g = host_gcc_command()
+                .args([std, "-c", "-o"])
+                .arg(&gobj)
+                .arg(&csrc)
+                .output()
+                .expect("gcc");
             let d = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-                .args([std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-                .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-            let count = |s: &str| s.lines().filter(|l| {
-                l.starts_with("error") || l.starts_with("warning")
-                    || l.contains("error:") || l.contains("warning:")
-            }).count();
+                .args([std, "-c", "-o"])
+                .arg(&dobj)
+                .arg(&csrc)
+                .env("DCC_NO_PARALLEL", "1")
+                .output()
+                .expect("dcc");
+            let count = |s: &str| {
+                s.lines()
+                    .filter(|l| {
+                        l.starts_with("error")
+                            || l.starts_with("warning")
+                            || l.contains("error:")
+                            || l.contains("warning:")
+                    })
+                    .count()
+            };
             let gn = count(&String::from_utf8_lossy(&g.stderr));
             let dn = count(&String::from_utf8_lossy(&d.stderr));
-            assert_eq!(g.status.success(), d.status.success(), "D922 {tag} {std}: rc 档不同");
-            assert_eq!(gobj.exists(), dobj.exists(), "D922 {tag} {std}: 产物在不在不同");
-            if same_tags.contains(tag) {
-                assert_eq!(gn, dn, "D922 `SAME` 形 {tag} {std}: 句数不同（gcc {gn} / dcc {dn}）");
+            let legacy_gap = legacy_tag_redefinition
+                && std == "-std=gnu23"
+                && matches!(
+                    *tag,
+                    "G1" | "G2"
+                        | "G3"
+                        | "G4"
+                        | "G5"
+                        | "G7"
+                        | "G8"
+                        | "G11"
+                        | "G12"
+                        | "G15"
+                        | "G16"
+                        | "G17"
+                        | "G18"
+                        | "H1"
+                        | "H3"
+                        | "H5"
+                        | "H6"
+                );
+            if legacy_gap {
+                assert!(
+                    d.status.success() && dobj.exists(),
+                    "D922 {tag} {std}: GCC 15 接受的 C23 tag 重声明被 dcc 拒收"
+                );
+                assert_eq!(dn, 0, "D922 {tag} {std}: 合法 tag 重声明不应交诊断");
+            } else {
+                assert_eq!(g.status.success(), d.status.success(), "D922 {tag} {std}: rc 档不同");
+                assert_eq!(gobj.exists(), dobj.exists(), "D922 {tag} {std}: 产物在不在不同");
+                // GCC 13 emits both the redefinition and qualifier-conflict
+                // errors for H4; the GCC 15 baseline folds them into one.
+                let legacy_extra_diagnostic =
+                    legacy_tag_redefinition && std == "-std=gnu23" && *tag == "H4";
+                if same_tags.contains(tag) && !legacy_extra_diagnostic {
+                    assert_eq!(
+                        gn, dn,
+                        "D922 `SAME` 形 {tag} {std}: 句数不同（gcc {gn} / dcc {dn}）"
+                    );
+                }
             }
-            for f in [&csrc, &gobj, &dobj] { let _ = std::fs::remove_file(f); }
+            for f in [&csrc, &gobj, &dobj] {
+                let _ = std::fs::remove_file(f);
+            }
         }
     }
     let cells: &[(&str, &str, i32, bool, usize)] = &[
-
         ("G9", "-std=gnu23", 1i32, false, 2usize),
-
         ("H6", "-std=gnu23", 0i32, true, 0usize),
-
         ("G9", "-std=c11", 1i32, false, 3usize),
-
         ("H6", "-std=c11", 1i32, false, 4usize),
-
         ("G9", "-std=c99", 1i32, false, 3usize),
-
         ("H6", "-std=c99", 1i32, false, 4usize),
-
         ("G9", "-std=gnu89", 1i32, false, 3usize),
-
         ("H6", "-std=gnu89", 1i32, false, 4usize),
-
     ];
     assert_eq!(cells.len(), 8, "残面格数与尺不符");
     for (tag, std, rc, obj, nd) in cells {
         let stem = format!("dcc-d922r-{tag}-{}-{pid}", std.trim_start_matches("-std="));
         let csrc = dir.join(format!("{stem}.c"));
         let dobj = dir.join(format!("{stem}.o"));
-        let src = forms.iter().find(|(t, _)| t == tag).map(|(_, s)| *s).unwrap();
+        let src = forms
+            .iter()
+            .find(|(t, _)| t == tag)
+            .map(|(_, s)| *s)
+            .unwrap();
         std::fs::write(&csrc, format!("{src}\n")).expect("写源");
         let d = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-            .args([*std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-            .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-        let dn = String::from_utf8_lossy(&d.stderr).lines()
-            .filter(|l| l.starts_with("error") || l.starts_with("warning")).count();
+            .args([*std, "-c", "-o"])
+            .arg(&dobj)
+            .arg(&csrc)
+            .env("DCC_NO_PARALLEL", "1")
+            .output()
+            .expect("dcc");
+        let dn = String::from_utf8_lossy(&d.stderr)
+            .lines()
+            .filter(|l| l.starts_with("error") || l.starts_with("warning"))
+            .count();
         assert_eq!(d.status.code().unwrap_or(-1), *rc, "D922 残面 {tag} {std}: rc 动了");
         assert_eq!(dobj.exists(), *obj, "D922 残面 {tag} {std}: 产物动了");
         assert_eq!(dn, *nd, "D922 残面 {tag} {std}: 句数动了");
-        for f in [&csrc, &dobj] { let _ = std::fs::remove_file(f); }
+        for f in [&csrc, &dobj] {
+            let _ = std::fs::remove_file(f);
+        }
     }
 }
-
 
 // ==== 🔴 `D809` 腿（由 `.work_tmp/st_d809/gen_d809.py` 从 `a_d801_*.jsonl` 撤表后复量生成）====
 // 2026-11-08 复量改钉：🔴 `D801` 撤掉三枚内建宏后，仅 `c11` 的 `A8`/`A9` 两格句数
@@ -16192,39 +18194,23 @@ fn d809_alignas_without_lparen_matches_gcc_side_by_side() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
     let forms: &[(&str, &str)] = &[
-
         ("A1", "_Alignas void f(void);"),
-
         ("A2", "_Alignas int v;"),
-
         ("A3", "_Alignas;"),
-
         ("A4", "_Alignas 8 int v;"),
-
         ("A5", "int _Alignas v;"),
-
         ("A6", "_Alignas(8) int v;"),
-
         ("A7", "_Alignas (8) void f(void);"),
-
         ("A8", "alignas void f(void);"),
-
         ("A9", "alignas int v;"),
-
         ("A10", "__attribute__((aligned(8))) int v;"),
-
         ("A11", "_Alignas(8) int (*fp)(void);"),
-
         ("A12", "_Alignas typedef int T;"),
-
         ("A13", "_Alignas struct S { int a; } v;"),
-
     ];
     assert_eq!(forms.len(), 13, "尺的形数不符");
     let same_tags: &[&str] = &[
-
         "A1", "A2", "A4", "A5", "A6", "A7", "A10", "A11", "A12", "A13",
-
     ];
     for (tag, src) in forms {
         for std in ["-std=gnu23", "-std=c11", "-std=c99", "-std=gnu89"] {
@@ -16233,15 +18219,29 @@ fn d809_alignas_without_lparen_matches_gcc_side_by_side() {
             let gobj = dir.join(format!("{stem}.gcc.o"));
             let dobj = dir.join(format!("{stem}.dcc.o"));
             std::fs::write(&csrc, format!("{src}\n")).expect("写源");
-            let g = std::process::Command::new("gcc")
-                .args([std, "-c", "-o"]).arg(&gobj).arg(&csrc).output().expect("gcc");
+            let g = host_gcc_command()
+                .args([std, "-c", "-o"])
+                .arg(&gobj)
+                .arg(&csrc)
+                .output()
+                .expect("gcc");
             let d = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-                .args([std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-                .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-            let count = |s: &str| s.lines().filter(|l| {
-                l.starts_with("error") || l.starts_with("warning")
-                    || l.contains("error:") || l.contains("warning:")
-            }).count();
+                .args([std, "-c", "-o"])
+                .arg(&dobj)
+                .arg(&csrc)
+                .env("DCC_NO_PARALLEL", "1")
+                .output()
+                .expect("dcc");
+            let count = |s: &str| {
+                s.lines()
+                    .filter(|l| {
+                        l.starts_with("error")
+                            || l.starts_with("warning")
+                            || l.contains("error:")
+                            || l.contains("warning:")
+                    })
+                    .count()
+            };
             let gn = count(&String::from_utf8_lossy(&g.stderr));
             let dn = count(&String::from_utf8_lossy(&d.stderr));
             assert_eq!(g.status.success(), d.status.success(), "D809 {tag} {std}: rc 档不同");
@@ -16249,53 +18249,55 @@ fn d809_alignas_without_lparen_matches_gcc_side_by_side() {
             if same_tags.contains(tag) {
                 assert_eq!(gn, dn, "D809 `SAME` 形 {tag} {std}: 句数不同（gcc {gn} / dcc {dn}）");
             }
-            for f in [&csrc, &gobj, &dobj] { let _ = std::fs::remove_file(f); }
+            for f in [&csrc, &gobj, &dobj] {
+                let _ = std::fs::remove_file(f);
+            }
         }
     }
     let cells: &[(&str, &str, i32, bool, usize)] = &[
-
         ("A3", "-std=gnu23", 1i32, false, 2usize),
-
         ("A3", "-std=c11", 1i32, false, 2usize),
-
         // 2026-11-08 复量改钉：🔴 `D801` 撤掉 `alignas` 内建宏后，这两形回落成普通标识符，
         // 句数由 1 变 3 / 2（原先是宏展开后 `expected ‘(’ before` 那一句）；户主仍 ⚪ `D893`。
         ("A8", "-std=c11", 1i32, false, 3usize),
-
         ("A9", "-std=c11", 1i32, false, 2usize),
-
         ("A3", "-std=c99", 1i32, false, 2usize),
-
         ("A8", "-std=c99", 1i32, false, 3usize),
-
         ("A9", "-std=c99", 1i32, false, 2usize),
-
         ("A3", "-std=gnu89", 1i32, false, 2usize),
-
         ("A8", "-std=gnu89", 1i32, false, 1usize),
-
         ("A9", "-std=gnu89", 1i32, false, 1usize),
-
     ];
     assert_eq!(cells.len(), 10, "残面格数与尺不符");
     for (tag, std, rc, obj, nd) in cells {
         let stem = format!("dcc-d809r-{tag}-{}-{pid}", std.trim_start_matches("-std="));
         let csrc = dir.join(format!("{stem}.c"));
         let dobj = dir.join(format!("{stem}.o"));
-        let src = forms.iter().find(|(t, _)| t == tag).map(|(_, s)| *s).unwrap();
+        let src = forms
+            .iter()
+            .find(|(t, _)| t == tag)
+            .map(|(_, s)| *s)
+            .unwrap();
         std::fs::write(&csrc, format!("{src}\n")).expect("写源");
         let d = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-            .args([*std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-            .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-        let dn = String::from_utf8_lossy(&d.stderr).lines()
-            .filter(|l| l.starts_with("error") || l.starts_with("warning")).count();
+            .args([*std, "-c", "-o"])
+            .arg(&dobj)
+            .arg(&csrc)
+            .env("DCC_NO_PARALLEL", "1")
+            .output()
+            .expect("dcc");
+        let dn = String::from_utf8_lossy(&d.stderr)
+            .lines()
+            .filter(|l| l.starts_with("error") || l.starts_with("warning"))
+            .count();
         assert_eq!(d.status.code().unwrap_or(-1), *rc, "D809 残面 {tag} {std}: rc 动了");
         assert_eq!(dobj.exists(), *obj, "D809 残面 {tag} {std}: 产物动了");
         assert_eq!(dn, *nd, "D809 残面 {tag} {std}: 句数动了");
-        for f in [&csrc, &dobj] { let _ = std::fs::remove_file(f); }
+        for f in [&csrc, &dobj] {
+            let _ = std::fs::remove_file(f);
+        }
     }
 }
-
 
 // ==== 🔴 `D801` 腿（本轮由 `.work_tmp/st_d801/gen_d801.py` 从 9 形 × 四档机读尺生成）====
 /// 9 形 × 四档逐格比宿主的 `(rc, 产物在不在)`；四档 `SAME` 形另断句数相等；
@@ -16305,32 +18307,18 @@ fn d801_header_macros_are_not_mode_defaults_side_by_side() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
     let forms: &[(&str, &str)] = &[
-
         ("B1", "typedef int T; T alignas(4) v;"),
-
         ("B2", "alignas(8) int y;"),
-
         ("B4", "_Alignas(8) int a;"),
-
         ("B5", "int b = _Alignof(int);"),
-
         ("B6", "int alignas;"),
-
         ("B8", "alignas void f(void);"),
-
         ("B9", "alignas int v;"),
-
         ("B10", "noreturn void g(void);"),
-
         ("B12", "int alignas = 3;"),
-
     ];
     assert_eq!(forms.len(), 9, "尺的形数不符");
-    let same_tags: &[&str] = &[
-
-        "B4", "B5",
-
-    ];
+    let same_tags: &[&str] = &["B4", "B5"];
     for (tag, src) in forms {
         for std in ["-std=gnu23", "-std=c11", "-std=c99", "-std=gnu89"] {
             let stem = format!("dcc-d801-{tag}-{}-{pid}", std.trim_start_matches("-std="));
@@ -16338,15 +18326,29 @@ fn d801_header_macros_are_not_mode_defaults_side_by_side() {
             let gobj = dir.join(format!("{stem}.gcc.o"));
             let dobj = dir.join(format!("{stem}.dcc.o"));
             std::fs::write(&csrc, format!("{src}\n")).expect("写源");
-            let g = std::process::Command::new("gcc")
-                .args([std, "-c", "-o"]).arg(&gobj).arg(&csrc).output().expect("gcc");
+            let g = host_gcc_command()
+                .args([std, "-c", "-o"])
+                .arg(&gobj)
+                .arg(&csrc)
+                .output()
+                .expect("gcc");
             let d = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-                .args([std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-                .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-            let count = |s: &str| s.lines().filter(|l| {
-                l.starts_with("error") || l.starts_with("warning")
-                    || l.contains("error:") || l.contains("warning:")
-            }).count();
+                .args([std, "-c", "-o"])
+                .arg(&dobj)
+                .arg(&csrc)
+                .env("DCC_NO_PARALLEL", "1")
+                .output()
+                .expect("dcc");
+            let count = |s: &str| {
+                s.lines()
+                    .filter(|l| {
+                        l.starts_with("error")
+                            || l.starts_with("warning")
+                            || l.contains("error:")
+                            || l.contains("warning:")
+                    })
+                    .count()
+            };
             let gn = count(&String::from_utf8_lossy(&g.stderr));
             let dn = count(&String::from_utf8_lossy(&d.stderr));
             assert_eq!(g.status.success(), d.status.success(), "D801 {tag} {std}: rc 档不同");
@@ -16354,66 +18356,60 @@ fn d801_header_macros_are_not_mode_defaults_side_by_side() {
             if same_tags.contains(tag) {
                 assert_eq!(gn, dn, "D801 `SAME` 形 {tag} {std}: 句数不同（gcc {gn} / dcc {dn}）");
             }
-            for f in [&csrc, &gobj, &dobj] { let _ = std::fs::remove_file(f); }
+            for f in [&csrc, &gobj, &dobj] {
+                let _ = std::fs::remove_file(f);
+            }
         }
     }
     let cells: &[(&str, &str, i32, bool, usize)] = &[
-
         ("B6", "-std=gnu23", 1i32, false, 2usize),
-
         ("B10", "-std=gnu23", 1i32, false, 2usize),
-
         ("B12", "-std=gnu23", 1i32, false, 3usize),
-
         ("B1", "-std=c11", 1i32, false, 3usize),
-
         ("B2", "-std=c11", 1i32, false, 3usize),
-
         ("B8", "-std=c11", 1i32, false, 3usize),
-
         ("B9", "-std=c11", 1i32, false, 2usize),
-
         ("B10", "-std=c11", 1i32, false, 3usize),
-
         ("B1", "-std=c99", 1i32, false, 3usize),
-
         ("B2", "-std=c99", 1i32, false, 3usize),
-
         ("B8", "-std=c99", 1i32, false, 3usize),
-
         ("B9", "-std=c99", 1i32, false, 2usize),
-
         ("B10", "-std=c99", 1i32, false, 3usize),
-
         ("B1", "-std=gnu89", 1i32, false, 2usize),
-
         ("B2", "-std=gnu89", 1i32, false, 2usize),
-
         ("B8", "-std=gnu89", 1i32, false, 1usize),
-
         ("B9", "-std=gnu89", 1i32, false, 1usize),
-
         ("B10", "-std=gnu89", 1i32, false, 1usize),
-
     ];
     for (tag, std, rc, obj, nd) in cells {
         let stem = format!("dcc-d801r-{tag}-{}-{pid}", std.trim_start_matches("-std="));
         let csrc = dir.join(format!("{stem}.c"));
         let dobj = dir.join(format!("{stem}.o"));
-        let src = forms.iter().find(|(t, _)| t == tag).map(|(_, s)| *s).unwrap();
+        let src = forms
+            .iter()
+            .find(|(t, _)| t == tag)
+            .map(|(_, s)| *s)
+            .unwrap();
         std::fs::write(&csrc, format!("{src}\n")).expect("写源");
         let d = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-            .args([*std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-            .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-        let dn = String::from_utf8_lossy(&d.stderr).lines()
-            .filter(|l| l.starts_with("error") || l.starts_with("warning")).count();
+            .args([*std, "-c", "-o"])
+            .arg(&dobj)
+            .arg(&csrc)
+            .env("DCC_NO_PARALLEL", "1")
+            .output()
+            .expect("dcc");
+        let dn = String::from_utf8_lossy(&d.stderr)
+            .lines()
+            .filter(|l| l.starts_with("error") || l.starts_with("warning"))
+            .count();
         assert_eq!(d.status.code().unwrap_or(-1), *rc, "D801 残面 {tag} {std}: rc 动了");
         assert_eq!(dobj.exists(), *obj, "D801 残面 {tag} {std}: 产物动了");
         assert_eq!(dn, *nd, "D801 残面 {tag} {std}: 句数动了");
-        for f in [&csrc, &dobj] { let _ = std::fs::remove_file(f); }
+        for f in [&csrc, &dobj] {
+            let _ = std::fs::remove_file(f);
+        }
     }
 }
-
 
 // ==== 🔴 `D812` 腿（由 `.work_tmp/st_d812/gen_d812.py` 从 17 形 × 四档机读尺生成）====
 /// 17 形 × 四档逐格比宿主的 `(rc, 产物在不在)`；4 枚四档 `SAME` 另断句数相等；
@@ -16423,48 +18419,26 @@ fn d812_modifier_before_charn_base_matches_gcc_side_by_side() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
     let forms: &[(&str, &str)] = &[
-
         ("E1", "long char8_t x;"),
-
         ("E2", "long char16_t x;"),
-
         ("E3", "long char32_t x;"),
-
         ("E4", "short char8_t x;"),
-
         ("E5", "short char16_t x;"),
-
         ("E6", "short char32_t x;"),
-
         ("E7", "unsigned char8_t x;"),
-
         ("E8", "long long char8_t x;"),
-
         ("E9", "signed char8_t x;"),
-
         ("E10", "char8_t long x;"),
-
         ("E11", "char16_t unsigned x;"),
-
         ("E15", "long int x;"),
-
         ("E16", "short int x;"),
-
         ("E17", "unsigned long x;"),
-
         ("E18", "long double x;"),
-
         ("E19", "long char x;"),
-
         ("E20", "short double x;"),
-
     ];
     assert_eq!(forms.len(), 17, "尺的形数不符");
-    let same_tags: &[&str] = &[
-
-        "E15", "E16", "E17", "E18",
-
-    ];
+    let same_tags: &[&str] = &["E15", "E16", "E17", "E18"];
     for (tag, src) in forms {
         for std in ["-std=gnu23", "-std=c11", "-std=c99", "-std=gnu89"] {
             let stem = format!("dcc-d812-{tag}-{}-{pid}", std.trim_start_matches("-std="));
@@ -16472,15 +18446,29 @@ fn d812_modifier_before_charn_base_matches_gcc_side_by_side() {
             let gobj = dir.join(format!("{stem}.gcc.o"));
             let dobj = dir.join(format!("{stem}.dcc.o"));
             std::fs::write(&csrc, format!("{src}\n")).expect("写源");
-            let g = std::process::Command::new("gcc")
-                .args([std, "-c", "-o"]).arg(&gobj).arg(&csrc).output().expect("gcc");
+            let g = host_gcc_command()
+                .args([std, "-c", "-o"])
+                .arg(&gobj)
+                .arg(&csrc)
+                .output()
+                .expect("gcc");
             let d = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-                .args([std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-                .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-            let count = |s: &str| s.lines().filter(|l| {
-                l.starts_with("error") || l.starts_with("warning")
-                    || l.contains("error:") || l.contains("warning:")
-            }).count();
+                .args([std, "-c", "-o"])
+                .arg(&dobj)
+                .arg(&csrc)
+                .env("DCC_NO_PARALLEL", "1")
+                .output()
+                .expect("dcc");
+            let count = |s: &str| {
+                s.lines()
+                    .filter(|l| {
+                        l.starts_with("error")
+                            || l.starts_with("warning")
+                            || l.contains("error:")
+                            || l.contains("warning:")
+                    })
+                    .count()
+            };
             let gn = count(&String::from_utf8_lossy(&g.stderr));
             let dn = count(&String::from_utf8_lossy(&d.stderr));
             assert_eq!(g.status.success(), d.status.success(), "D812 {tag} {std}: rc 档不同");
@@ -16488,115 +18476,64 @@ fn d812_modifier_before_charn_base_matches_gcc_side_by_side() {
             if same_tags.contains(tag) {
                 assert_eq!(gn, dn, "D812 `SAME` 形 {tag} {std}: 句数不同（gcc {gn} / dcc {dn}）");
             }
-            for f in [&csrc, &gobj, &dobj] { let _ = std::fs::remove_file(f); }
+            for f in [&csrc, &gobj, &dobj] {
+                let _ = std::fs::remove_file(f);
+            }
         }
     }
     let cells: &[(&str, &str, i32, bool, usize)] = &[
-
         ("E1", "-std=gnu23", 1i32, false, 2usize),
-
         ("E2", "-std=gnu23", 1i32, false, 2usize),
-
         ("E3", "-std=gnu23", 1i32, false, 2usize),
-
         ("E4", "-std=gnu23", 1i32, false, 2usize),
-
         ("E5", "-std=gnu23", 1i32, false, 2usize),
-
         ("E6", "-std=gnu23", 1i32, false, 2usize),
-
         ("E7", "-std=gnu23", 1i32, false, 2usize),
-
         ("E8", "-std=gnu23", 1i32, false, 2usize),
-
         ("E9", "-std=gnu23", 1i32, false, 2usize),
-
         ("E10", "-std=gnu23", 1i32, false, 2usize),
-
         ("E11", "-std=gnu23", 1i32, false, 2usize),
-
         ("E19", "-std=gnu23", 1i32, false, 2usize),
-
         ("E20", "-std=gnu23", 1i32, false, 2usize),
-
         ("E1", "-std=c11", 1i32, false, 2usize),
-
         ("E2", "-std=c11", 1i32, false, 2usize),
-
         ("E3", "-std=c11", 1i32, false, 2usize),
-
         ("E4", "-std=c11", 1i32, false, 2usize),
-
         ("E5", "-std=c11", 1i32, false, 2usize),
-
         ("E6", "-std=c11", 1i32, false, 2usize),
-
         ("E7", "-std=c11", 1i32, false, 2usize),
-
         ("E8", "-std=c11", 1i32, false, 2usize),
-
         ("E9", "-std=c11", 1i32, false, 2usize),
-
         ("E10", "-std=c11", 1i32, false, 2usize),
-
         ("E11", "-std=c11", 1i32, false, 2usize),
-
         ("E19", "-std=c11", 1i32, false, 2usize),
-
         ("E20", "-std=c11", 1i32, false, 2usize),
-
         ("E1", "-std=c99", 1i32, false, 2usize),
-
         ("E2", "-std=c99", 1i32, false, 2usize),
-
         ("E3", "-std=c99", 1i32, false, 2usize),
-
         ("E4", "-std=c99", 1i32, false, 2usize),
-
         ("E5", "-std=c99", 1i32, false, 2usize),
-
         ("E6", "-std=c99", 1i32, false, 2usize),
-
         ("E7", "-std=c99", 1i32, false, 2usize),
-
         ("E8", "-std=c99", 1i32, false, 2usize),
-
         ("E9", "-std=c99", 1i32, false, 2usize),
-
         ("E10", "-std=c99", 1i32, false, 2usize),
-
         ("E11", "-std=c99", 1i32, false, 2usize),
-
         ("E19", "-std=c99", 1i32, false, 2usize),
-
         ("E20", "-std=c99", 1i32, false, 2usize),
-
         ("E1", "-std=gnu89", 1i32, false, 1usize),
-
         ("E2", "-std=gnu89", 1i32, false, 1usize),
-
         ("E3", "-std=gnu89", 1i32, false, 1usize),
-
         ("E4", "-std=gnu89", 1i32, false, 1usize),
-
         ("E5", "-std=gnu89", 1i32, false, 1usize),
-
         ("E6", "-std=gnu89", 1i32, false, 1usize),
-
         ("E7", "-std=gnu89", 1i32, false, 1usize),
-
         ("E8", "-std=gnu89", 1i32, false, 1usize),
-
         ("E9", "-std=gnu89", 1i32, false, 1usize),
-
         ("E10", "-std=gnu89", 1i32, false, 1usize),
-
         ("E11", "-std=gnu89", 1i32, false, 1usize),
-
         ("E19", "-std=gnu89", 1i32, false, 1usize),
-
         ("E20", "-std=gnu89", 1i32, false, 1usize),
-
     ];
 
     assert_eq!(cells.len(), 52, "残面格数与尺不符");
@@ -16605,20 +18542,31 @@ fn d812_modifier_before_charn_base_matches_gcc_side_by_side() {
         let stem = format!("dcc-d812r-{tag}-{}-{pid}", std.trim_start_matches("-std="));
         let csrc = dir.join(format!("{stem}.c"));
         let dobj = dir.join(format!("{stem}.o"));
-        let src = forms.iter().find(|(t, _)| t == tag).map(|(_, s)| *s).unwrap();
+        let src = forms
+            .iter()
+            .find(|(t, _)| t == tag)
+            .map(|(_, s)| *s)
+            .unwrap();
         std::fs::write(&csrc, format!("{src}\n")).expect("写源");
         let d = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-            .args([*std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-            .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-        let dn = String::from_utf8_lossy(&d.stderr).lines()
-            .filter(|l| l.starts_with("error") || l.starts_with("warning")).count();
+            .args([*std, "-c", "-o"])
+            .arg(&dobj)
+            .arg(&csrc)
+            .env("DCC_NO_PARALLEL", "1")
+            .output()
+            .expect("dcc");
+        let dn = String::from_utf8_lossy(&d.stderr)
+            .lines()
+            .filter(|l| l.starts_with("error") || l.starts_with("warning"))
+            .count();
         assert_eq!(d.status.code().unwrap_or(-1), *rc, "D812 残面 {tag} {std}: rc 动了");
         assert_eq!(dobj.exists(), *obj, "D812 残面 {tag} {std}: 产物动了");
         assert_eq!(dn, *nd, "D812 残面 {tag} {std}: 句数动了");
-        for f in [&csrc, &dobj] { let _ = std::fs::remove_file(f); }
+        for f in [&csrc, &dobj] {
+            let _ = std::fs::remove_file(f);
+        }
     }
 }
-
 
 // ==== 🔴 `D777` 腿（由 `.work_tmp/st_d777/gen_d777.py` 从 25 形 × 四档机读尺生成）====
 /// 25 形 × 四档逐格比宿主的 `(rc, 产物在不在)`；7 枚四档 `SAME` 另断句数相等；
@@ -16655,9 +18603,7 @@ fn d777_reserved_keyword_in_declarator_name_matches_gcc_side_by_side() {
         ("A25", "typedef int (*_Generic)(void);"),
     ];
     assert_eq!(forms.len(), 25, "尺的形数不符");
-    let same_tags: &[&str] = &[
-        "A1", "A2", "A3", "A4", "A22", "A23", "A24",
-    ];
+    let same_tags: &[&str] = &["A1", "A2", "A3", "A4", "A22", "A23", "A24"];
     for (tag, src) in forms {
         for std in ["-std=gnu23", "-std=c11", "-std=c99", "-std=gnu89"] {
             let stem = format!("dcc-d777-{tag}-{}-{pid}", std.trim_start_matches("-std="));
@@ -16665,15 +18611,29 @@ fn d777_reserved_keyword_in_declarator_name_matches_gcc_side_by_side() {
             let gobj = dir.join(format!("{stem}.gcc.o"));
             let dobj = dir.join(format!("{stem}.dcc.o"));
             std::fs::write(&csrc, format!("{src}\n")).expect("写源");
-            let g = std::process::Command::new("gcc")
-                .args([std, "-c", "-o"]).arg(&gobj).arg(&csrc).output().expect("gcc");
+            let g = host_gcc_command()
+                .args([std, "-c", "-o"])
+                .arg(&gobj)
+                .arg(&csrc)
+                .output()
+                .expect("gcc");
             let d = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-                .args([std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-                .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-            let count = |s: &str| s.lines().filter(|l| {
-                l.starts_with("error") || l.starts_with("warning")
-                    || l.contains("error:") || l.contains("warning:")
-            }).count();
+                .args([std, "-c", "-o"])
+                .arg(&dobj)
+                .arg(&csrc)
+                .env("DCC_NO_PARALLEL", "1")
+                .output()
+                .expect("dcc");
+            let count = |s: &str| {
+                s.lines()
+                    .filter(|l| {
+                        l.starts_with("error")
+                            || l.starts_with("warning")
+                            || l.contains("error:")
+                            || l.contains("warning:")
+                    })
+                    .count()
+            };
             let gn = count(&String::from_utf8_lossy(&g.stderr));
             let dn = count(&String::from_utf8_lossy(&d.stderr));
             assert_eq!(g.status.success(), d.status.success(), "D777 {tag} {std}: rc 档不同");
@@ -16681,7 +18641,9 @@ fn d777_reserved_keyword_in_declarator_name_matches_gcc_side_by_side() {
             if same_tags.contains(tag) {
                 assert_eq!(gn, dn, "D777 `SAME` 形 {tag} {std}: 句数不同（gcc {gn} / dcc {dn}）");
             }
-            for f in [&csrc, &gobj, &dobj] { let _ = std::fs::remove_file(f); }
+            for f in [&csrc, &gobj, &dobj] {
+                let _ = std::fs::remove_file(f);
+            }
         }
     }
     let cells: &[(&str, &str, i32, bool, usize)] = &[
@@ -16763,20 +18725,31 @@ fn d777_reserved_keyword_in_declarator_name_matches_gcc_side_by_side() {
         let stem = format!("dcc-d777r-{tag}-{}-{pid}", std.trim_start_matches("-std="));
         let csrc = dir.join(format!("{stem}.c"));
         let dobj = dir.join(format!("{stem}.o"));
-        let src = forms.iter().find(|(t, _)| t == tag).map(|(_, s)| *s).unwrap();
+        let src = forms
+            .iter()
+            .find(|(t, _)| t == tag)
+            .map(|(_, s)| *s)
+            .unwrap();
         std::fs::write(&csrc, format!("{src}\n")).expect("写源");
         let d = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-            .args([*std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-            .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-        let dn = String::from_utf8_lossy(&d.stderr).lines()
-            .filter(|l| l.starts_with("error") || l.starts_with("warning")).count();
+            .args([*std, "-c", "-o"])
+            .arg(&dobj)
+            .arg(&csrc)
+            .env("DCC_NO_PARALLEL", "1")
+            .output()
+            .expect("dcc");
+        let dn = String::from_utf8_lossy(&d.stderr)
+            .lines()
+            .filter(|l| l.starts_with("error") || l.starts_with("warning"))
+            .count();
         assert_eq!(d.status.code().unwrap_or(-1), *rc, "D777 残面 {tag} {std}: rc 动了");
         assert_eq!(dobj.exists(), *obj, "D777 残面 {tag} {std}: 产物动了");
         assert_eq!(dn, *nd, "D777 残面 {tag} {std}: 句数动了");
-        for f in [&csrc, &dobj] { let _ = std::fs::remove_file(f); }
+        for f in [&csrc, &dobj] {
+            let _ = std::fs::remove_file(f);
+        }
     }
 }
-
 
 // ==== 🔴 `D806` 腿（由 `.work_tmp/st_d806/gen_d806.py` 从 24 形 × 四档机读尺生成）====
 /// 24 形 × 四档逐格比宿主的 `(rc, 产物在不在)`；2 枚四档 `SAME` 另断句数相等；
@@ -16812,9 +18785,7 @@ fn d806_c23_reserved_names_are_not_declarator_names() {
         ("C28", "int f(int true);"),
     ];
     assert_eq!(forms.len(), 24, "尺的形数不符");
-    let same_tags: &[&str] = &[
-        "C20", "C21",
-    ];
+    let same_tags: &[&str] = &["C20", "C21"];
     for (tag, src) in forms {
         for std in ["-std=gnu23", "-std=c11", "-std=c99", "-std=gnu89"] {
             let stem = format!("dcc-d806-{tag}-{}-{pid}", std.trim_start_matches("-std="));
@@ -16822,15 +18793,29 @@ fn d806_c23_reserved_names_are_not_declarator_names() {
             let gobj = dir.join(format!("{stem}.gcc.o"));
             let dobj = dir.join(format!("{stem}.dcc.o"));
             std::fs::write(&csrc, format!("{src}\n")).expect("写源");
-            let g = std::process::Command::new("gcc")
-                .args([std, "-c", "-o"]).arg(&gobj).arg(&csrc).output().expect("gcc");
+            let g = host_gcc_command()
+                .args([std, "-c", "-o"])
+                .arg(&gobj)
+                .arg(&csrc)
+                .output()
+                .expect("gcc");
             let d = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-                .args([std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-                .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-            let count = |s: &str| s.lines().filter(|l| {
-                l.starts_with("error") || l.starts_with("warning")
-                    || l.contains("error:") || l.contains("warning:")
-            }).count();
+                .args([std, "-c", "-o"])
+                .arg(&dobj)
+                .arg(&csrc)
+                .env("DCC_NO_PARALLEL", "1")
+                .output()
+                .expect("dcc");
+            let count = |s: &str| {
+                s.lines()
+                    .filter(|l| {
+                        l.starts_with("error")
+                            || l.starts_with("warning")
+                            || l.contains("error:")
+                            || l.contains("warning:")
+                    })
+                    .count()
+            };
             let gn = count(&String::from_utf8_lossy(&g.stderr));
             let dn = count(&String::from_utf8_lossy(&d.stderr));
             assert_eq!(g.status.success(), d.status.success(), "D806 {tag} {std}: rc 档不同");
@@ -16838,7 +18823,9 @@ fn d806_c23_reserved_names_are_not_declarator_names() {
             if same_tags.contains(tag) {
                 assert_eq!(gn, dn, "D806 `SAME` 形 {tag} {std}: 句数不同（gcc {gn} / dcc {dn}）");
             }
-            for f in [&csrc, &gobj, &dobj] { let _ = std::fs::remove_file(f); }
+            for f in [&csrc, &gobj, &dobj] {
+                let _ = std::fs::remove_file(f);
+            }
         }
     }
     let cells: &[(&str, &str, i32, bool, usize)] = &[
@@ -16877,20 +18864,31 @@ fn d806_c23_reserved_names_are_not_declarator_names() {
         let stem = format!("dcc-d806r-{tag}-{}-{pid}", std.trim_start_matches("-std="));
         let csrc = dir.join(format!("{stem}.c"));
         let dobj = dir.join(format!("{stem}.o"));
-        let src = forms.iter().find(|(t, _)| t == tag).map(|(_, s)| *s).unwrap();
+        let src = forms
+            .iter()
+            .find(|(t, _)| t == tag)
+            .map(|(_, s)| *s)
+            .unwrap();
         std::fs::write(&csrc, format!("{src}\n")).expect("写源");
         let d = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-            .args([*std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-            .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-        let dn = String::from_utf8_lossy(&d.stderr).lines()
-            .filter(|l| l.starts_with("error") || l.starts_with("warning")).count();
+            .args([*std, "-c", "-o"])
+            .arg(&dobj)
+            .arg(&csrc)
+            .env("DCC_NO_PARALLEL", "1")
+            .output()
+            .expect("dcc");
+        let dn = String::from_utf8_lossy(&d.stderr)
+            .lines()
+            .filter(|l| l.starts_with("error") || l.starts_with("warning"))
+            .count();
         assert_eq!(d.status.code().unwrap_or(-1), *rc, "D806 残面 {tag} {std}: rc 动了");
         assert_eq!(dobj.exists(), *obj, "D806 残面 {tag} {std}: 产物动了");
         assert_eq!(dn, *nd, "D806 残面 {tag} {std}: 句数动了");
-        for f in [&csrc, &dobj] { let _ = std::fs::remove_file(f); }
+        for f in [&csrc, &dobj] {
+            let _ = std::fs::remove_file(f);
+        }
     }
 }
-
 
 // ==== 🔴 `D867` 腿（由 `.work_tmp/st_d867/gen_d867.py` 从 5 形 × 四档机读尺生成）====
 /// 5 形 × 四档逐格比宿主的 `(rc, 产物在不在)`；2 枚四档 `SAME` 另断句数相等；
@@ -16907,9 +18905,7 @@ fn d867_nonstatic_fam_init_is_rejected() {
         ("B2", "struct S{int n;int a[];}; int main(void){ struct S s={.n=1}; (void)s; return 0; }"),
     ];
     assert_eq!(forms.len(), 5, "尺的形数不符");
-    let same_tags: &[&str] = &[
-        "B1", "B2",
-    ];
+    let same_tags: &[&str] = &["B1", "B2"];
     for (tag, src) in forms {
         for std in ["-std=gnu23", "-std=c11", "-std=c99", "-std=gnu89"] {
             let stem = format!("dcc-d867-{tag}-{}-{pid}", std.trim_start_matches("-std="));
@@ -16917,15 +18913,29 @@ fn d867_nonstatic_fam_init_is_rejected() {
             let gobj = dir.join(format!("{stem}.gcc.o"));
             let dobj = dir.join(format!("{stem}.dcc.o"));
             std::fs::write(&csrc, format!("{src}\n")).expect("写源");
-            let g = std::process::Command::new("gcc")
-                .args([std, "-c", "-o"]).arg(&gobj).arg(&csrc).output().expect("gcc");
+            let g = host_gcc_command()
+                .args([std, "-c", "-o"])
+                .arg(&gobj)
+                .arg(&csrc)
+                .output()
+                .expect("gcc");
             let d = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-                .args([std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-                .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-            let count = |s: &str| s.lines().filter(|l| {
-                l.starts_with("error") || l.starts_with("warning")
-                    || l.contains("error:") || l.contains("warning:")
-            }).count();
+                .args([std, "-c", "-o"])
+                .arg(&dobj)
+                .arg(&csrc)
+                .env("DCC_NO_PARALLEL", "1")
+                .output()
+                .expect("dcc");
+            let count = |s: &str| {
+                s.lines()
+                    .filter(|l| {
+                        l.starts_with("error")
+                            || l.starts_with("warning")
+                            || l.contains("error:")
+                            || l.contains("warning:")
+                    })
+                    .count()
+            };
             let gn = count(&String::from_utf8_lossy(&g.stderr));
             let dn = count(&String::from_utf8_lossy(&d.stderr));
             assert_eq!(g.status.success(), d.status.success(), "D867 {tag} {std}: rc 档不同");
@@ -16933,7 +18943,9 @@ fn d867_nonstatic_fam_init_is_rejected() {
             if same_tags.contains(tag) {
                 assert_eq!(gn, dn, "D867 `SAME` 形 {tag} {std}: 句数不同（gcc {gn} / dcc {dn}）");
             }
-            for f in [&csrc, &gobj, &dobj] { let _ = std::fs::remove_file(f); }
+            for f in [&csrc, &gobj, &dobj] {
+                let _ = std::fs::remove_file(f);
+            }
         }
     }
     let cells: &[(&str, &str, i32, bool, usize)] = &[
@@ -16955,20 +18967,31 @@ fn d867_nonstatic_fam_init_is_rejected() {
         let stem = format!("dcc-d867r-{tag}-{}-{pid}", std.trim_start_matches("-std="));
         let csrc = dir.join(format!("{stem}.c"));
         let dobj = dir.join(format!("{stem}.o"));
-        let src = forms.iter().find(|(t, _)| t == tag).map(|(_, s)| *s).unwrap();
+        let src = forms
+            .iter()
+            .find(|(t, _)| t == tag)
+            .map(|(_, s)| *s)
+            .unwrap();
         std::fs::write(&csrc, format!("{src}\n")).expect("写源");
         let d = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-            .args([*std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-            .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-        let dn = String::from_utf8_lossy(&d.stderr).lines()
-            .filter(|l| l.starts_with("error") || l.starts_with("warning")).count();
+            .args([*std, "-c", "-o"])
+            .arg(&dobj)
+            .arg(&csrc)
+            .env("DCC_NO_PARALLEL", "1")
+            .output()
+            .expect("dcc");
+        let dn = String::from_utf8_lossy(&d.stderr)
+            .lines()
+            .filter(|l| l.starts_with("error") || l.starts_with("warning"))
+            .count();
         assert_eq!(d.status.code().unwrap_or(-1), *rc, "D867 残面 {tag} {std}: rc 动了");
         assert_eq!(dobj.exists(), *obj, "D867 残面 {tag} {std}: 产物动了");
         assert_eq!(dn, *nd, "D867 残面 {tag} {std}: 句数动了");
-        for f in [&csrc, &dobj] { let _ = std::fs::remove_file(f); }
+        for f in [&csrc, &dobj] {
+            let _ = std::fs::remove_file(f);
+        }
     }
 }
-
 
 // ==== 🔴 `D872` 腿（由 `.work_tmp/st_d872/gen_d872.py` 从 6 形 × 四档机读尺生成）====
 /// 6 形 × 四档逐格比宿主的 `(rc, 产物在不在, 句数)`；5 枚四档 `SAME` 另断句数相等；
@@ -16986,9 +19009,7 @@ fn d872_incomplete_pointee_deref_subscript() {
         ("C2", "struct I { int m; }; int main(void){ struct I a[2]; struct I x = a[0]; (void)x; return 0; }"),
     ];
     assert_eq!(forms.len(), 6, "尺的形数不符");
-    let same_tags: &[&str] = &[
-        "B1", "C1", "C2",
-    ];
+    let same_tags: &[&str] = &["B1", "C1", "C2"];
     for (tag, src) in forms {
         for std in ["-std=gnu23", "-std=c11", "-std=c99", "-std=gnu89"] {
             let stem = format!("dcc-d872-{tag}-{}-{pid}", std.trim_start_matches("-std="));
@@ -16996,15 +19017,29 @@ fn d872_incomplete_pointee_deref_subscript() {
             let gobj = dir.join(format!("{stem}.gcc.o"));
             let dobj = dir.join(format!("{stem}.dcc.o"));
             std::fs::write(&csrc, format!("{src}\n")).expect("写源");
-            let g = std::process::Command::new("gcc")
-                .args([std, "-c", "-o"]).arg(&gobj).arg(&csrc).output().expect("gcc");
+            let g = host_gcc_command()
+                .args([std, "-c", "-o"])
+                .arg(&gobj)
+                .arg(&csrc)
+                .output()
+                .expect("gcc");
             let d = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-                .args([std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-                .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-            let count = |s: &str| s.lines().filter(|l| {
-                l.starts_with("error") || l.starts_with("warning")
-                    || l.contains("error:") || l.contains("warning:")
-            }).count();
+                .args([std, "-c", "-o"])
+                .arg(&dobj)
+                .arg(&csrc)
+                .env("DCC_NO_PARALLEL", "1")
+                .output()
+                .expect("dcc");
+            let count = |s: &str| {
+                s.lines()
+                    .filter(|l| {
+                        l.starts_with("error")
+                            || l.starts_with("warning")
+                            || l.contains("error:")
+                            || l.contains("warning:")
+                    })
+                    .count()
+            };
             let gn = count(&String::from_utf8_lossy(&g.stderr));
             let dn = count(&String::from_utf8_lossy(&d.stderr));
             assert_eq!(g.status.success(), d.status.success(), "D872 {tag} {std}: rc 档不同");
@@ -17012,7 +19047,9 @@ fn d872_incomplete_pointee_deref_subscript() {
             if same_tags.contains(tag) {
                 assert_eq!(gn, dn, "D872 `SAME` 形 {tag} {std}: 句数不同（gcc {gn} / dcc {dn}）");
             }
-            for f in [&csrc, &gobj, &dobj] { let _ = std::fs::remove_file(f); }
+            for f in [&csrc, &gobj, &dobj] {
+                let _ = std::fs::remove_file(f);
+            }
         }
     }
     let cells: &[(&str, &str, i32, bool, usize)] = &[
@@ -17034,17 +19071,29 @@ fn d872_incomplete_pointee_deref_subscript() {
         let stem = format!("dcc-d872r-{tag}-{}-{pid}", std.trim_start_matches("-std="));
         let csrc = dir.join(format!("{stem}.c"));
         let dobj = dir.join(format!("{stem}.o"));
-        let src = forms.iter().find(|(t, _)| t == tag).map(|(_, s)| *s).unwrap();
+        let src = forms
+            .iter()
+            .find(|(t, _)| t == tag)
+            .map(|(_, s)| *s)
+            .unwrap();
         std::fs::write(&csrc, format!("{src}\n")).expect("写源");
         let d = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-            .args([*std, "-c", "-o"]).arg(&dobj).arg(&csrc)
-            .env("DCC_NO_PARALLEL", "1").output().expect("dcc");
-        let dn = String::from_utf8_lossy(&d.stderr).lines()
-            .filter(|l| l.starts_with("error") || l.starts_with("warning")).count();
+            .args([*std, "-c", "-o"])
+            .arg(&dobj)
+            .arg(&csrc)
+            .env("DCC_NO_PARALLEL", "1")
+            .output()
+            .expect("dcc");
+        let dn = String::from_utf8_lossy(&d.stderr)
+            .lines()
+            .filter(|l| l.starts_with("error") || l.starts_with("warning"))
+            .count();
         assert_eq!(d.status.code().unwrap_or(-1), *rc, "D872 残面 {tag} {std}: rc 动了");
         assert_eq!(dobj.exists(), *obj, "D872 残面 {tag} {std}: 产物动了");
         assert_eq!(dn, *nd, "D872 残面 {tag} {std}: 句数动了");
-        for f in [&csrc, &dobj] { let _ = std::fs::remove_file(f); }
+        for f in [&csrc, &dobj] {
+            let _ = std::fs::remove_file(f);
+        }
     }
 }
 

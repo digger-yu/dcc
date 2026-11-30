@@ -6,8 +6,8 @@ use crate::codegen::shared::elf::{
     ElfRela, ExtraRelaSection, R_X86_64_32S, R_X86_64_64, R_X86_64_GOTPCREL, R_X86_64_PC32,
     R_X86_64_PLT32, R_X86_64_TPOFF32, STB_LOCAL, STT_GNU_IFUNC,
 };
-use crate::codegen::x86_64::{Codegen, PendingCodeRel};
 use crate::codegen::x86_64::SlotSec;
+use crate::codegen::x86_64::{Codegen, PendingCodeRel};
 
 impl Codegen {
     /// 「符号名 → symtab 索引」的唯一解析路径 (缺陷 D)。
@@ -725,9 +725,10 @@ impl Codegen {
                 addend: str_off as i64,
             };
             match custom_sec {
-                SlotSec::Extra(sec_idx) => {
-                    custom_data_relas.entry(sec_idx).or_default().push(relocation)
-                },
+                SlotSec::Extra(sec_idx) => custom_data_relas
+                    .entry(sec_idx)
+                    .or_default()
+                    .push(relocation),
                 SlotSec::Tdata => tdata_relas.push(relocation),
                 SlotSec::Rodata => self.pending_rodata_rels.push((
                     data_off,
@@ -755,9 +756,10 @@ impl Codegen {
                 addend: addend + sym_off,
             };
             match custom_sec {
-                SlotSec::Extra(sec_idx) => {
-                    custom_data_relas.entry(sec_idx).or_default().push(relocation)
-                },
+                SlotSec::Extra(sec_idx) => custom_data_relas
+                    .entry(sec_idx)
+                    .or_default()
+                    .push(relocation),
                 SlotSec::Tdata => tdata_relas.push(relocation),
                 SlotSec::Rodata => self
                     .pending_rodata_rels

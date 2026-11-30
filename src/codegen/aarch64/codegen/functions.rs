@@ -23,6 +23,7 @@ struct MeasureState {
     pending_bcond: usize,
     pending_bl_calls: usize,
     pending_adr_exec: usize,
+    relocations: usize,
     rodata_relocations: usize,
     float_refs: usize,
     line_entries: usize,
@@ -390,6 +391,7 @@ impl Aarch64Codegen {
             pending_bcond: self.pending_bcond.len(),
             pending_bl_calls: self.pending_bl_calls.len(),
             pending_adr_exec: self.pending_adr_exec.len(),
+            relocations: self.relocations.len(),
             rodata_relocations: self.rodata_relocations.len(),
             float_refs: self.float_refs.len(),
             line_entries: self.line_entries.len(),
@@ -415,6 +417,7 @@ impl Aarch64Codegen {
         self.pending_bcond.truncate(s.pending_bcond);
         self.pending_bl_calls.truncate(s.pending_bl_calls);
         self.pending_adr_exec.truncate(s.pending_adr_exec);
+        self.relocations.truncate(s.relocations);
         self.rodata_relocations.truncate(s.rodata_relocations);
         self.float_refs.truncate(s.float_refs);
         self.line_entries.truncate(s.line_entries);

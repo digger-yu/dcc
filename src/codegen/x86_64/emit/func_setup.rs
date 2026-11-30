@@ -2603,10 +2603,7 @@ impl Codegen {
                     0
                 };
                 Self::sret_probe(e, addr_slot + rhs_spill_slot);
-                addr_slot
-                    + rhs_spill_slot
-                    + Self::sret_bytes_expr(l)
-                    + Self::sret_bytes_expr(r)
+                addr_slot + rhs_spill_slot + Self::sret_bytes_expr(l) + Self::sret_bytes_expr(r)
             },
             Expr::StmtExpr { block, ty, .. } => {
                 // 只有**聚合**结果才真的在发射侧物化进 sret 槽：`gen_stmt_expr_value`

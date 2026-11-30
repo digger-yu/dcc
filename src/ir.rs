@@ -654,7 +654,7 @@ fn lower_ir(source: &ast::Program) -> Result<LoweredIr, Vec<Diagnostic>> {
                                     trace_static_init(init, &v.name.name, 0, &d742_names);
                                 }
                                 Some(expr_span(init))
-                            }
+                            },
                             None => None,
                         }
                     };
@@ -1126,10 +1126,10 @@ fn d851_callee_needs_sentence(callee: &TypedExpr) -> bool {
 /// 本站修前两句（内层 `g()(2)` 与外层 `g()(2)("y")` 各一句）⇒ 同侧多一句，本站一并按实测收成一句。
 fn d851_asked_deeper(callee: &TypedExpr) -> bool {
     match &callee.kind {
-        ExprKind::Call if callee.children.len() >= 1 => {
+        ExprKind::Call if !callee.children.is_empty() => {
             let inner = &callee.children[0];
             d851_callee_needs_sentence(inner) || d851_asked_deeper(inner)
-        }
+        },
         _ => false,
     }
 }
@@ -1155,7 +1155,7 @@ fn d742_walk_block(items: &[ast::BlockItem], out: &mut Vec<String>) {
                 if !v.is_static {
                     out.push(v.name.name.clone());
                 }
-            }
+            },
             ast::BlockItem::Decl(_) => {},
             ast::BlockItem::Stmt(s) => d742_walk_stmt(s, out),
         }
@@ -1268,10 +1268,7 @@ fn validate_expr(expr: &TypedExpr, diagnostics: &mut Vec<Diagnostic>, opts: Vali
             // N38 宿主交两句）。本站旧形是由 🟢 `D94` 的下标臂代答（那一臂不分「值被要不被要」
             // 一律硬错 ⇒ 过拒真程序），故这一问挪到赋值位、按实测重钉。
             if matches!(lhs.ty, ValueType::Void)
-                && matches!(
-                    lhs.kind,
-                    ExprKind::Index | ExprKind::Dereference | ExprKind::Member(_)
-                )
+                && matches!(lhs.kind, ExprKind::Index | ExprKind::Dereference | ExprKind::Member(_))
             {
                 diagnostics.push(Diagnostic::err(
                     "E1003",
@@ -1297,8 +1294,17 @@ fn validate_expr(expr: &TypedExpr, diagnostics: &mut Vec<Diagnostic>, opts: Vali
                     expr.span.clone(),
                 ));
             }
-            if is_complex_ty(&expr.ty) && (!is_complex_ty(&then_e.ty) || !is_complex_ty(&else_e.ty))
-            {
+            // C11 6.5.15p5：一侧是复数、另一侧是**实数**时，实数那一支隐式转成复数
+            // （GCC 同）⇒ 只有一支**既不沾复数也不是算术标量**（指针／记录）才拒。
+            // `pr30132.c` 的 `*t == 0.0 ? 0.0 : -*t` 正是「实数 vs 复数」。
+            let complex_ok = |ty: &ValueType| {
+                is_complex_ty(ty)
+                    || matches!(
+                        ty,
+                        ValueType::Integer { .. } | ValueType::Float { .. } | ValueType::Float128
+                    )
+            };
+            if is_complex_ty(&expr.ty) && (!complex_ok(&then_e.ty) || !complex_ok(&else_e.ty)) {
                 diagnostics.push(Diagnostic::err(
                     "E1008",
                     "complex conditional requires complex branches",
@@ -1317,7 +1323,7 @@ fn validate_expr(expr: &TypedExpr, diagnostics: &mut Vec<Diagnostic>, opts: Vali
         // 反面（过拒控制，实测同尺 Q2/Q3/Q6/P6/P7/P8 全 `rc=0`）：函数指针、数组退化出的函数指针、
         //  casts 到函数指针、`(void)` 原型调用都不许问这一句 ⇒ 可调用形只有 `Function` 与
         // `Pointer(Function)` 两枚，其余**照 gcc 拒**（`Pointer(对象)` 也拒，实测 Q1）。
-        ExprKind::Call if opts.c_call_typing && expr.children.len() >= 1 => {
+        ExprKind::Call if opts.c_call_typing && !expr.children.is_empty() => {
             let callee = &expr.children[0];
             if d851_callee_needs_sentence(callee) && !d851_asked_deeper(callee) {
                 let who = match &callee.kind {
@@ -1327,7 +1333,7 @@ fn validate_expr(expr: &TypedExpr, diagnostics: &mut Vec<Diagnostic>, opts: Vali
                 let msg = format!("called object{who} is not a function or function pointer");
                 diagnostics.push(Diagnostic::err("E1155", msg, callee.span.clone()));
             }
-        }
+        },
         ExprKind::Index if opts.c_subscript_typing && expr.children.len() == 2 => {
             // D94（C11 6.5.2.1/1 + 6.3.2.1/2）：`E1[E2]` 严格等价于 `*((E1)+(E2))`。
             // 合法形只有三种口径 —— 一侧是「指向**完整对象类型**的指针 / 数组 / 向量」，
@@ -2209,11 +2215,7 @@ fn d734_eats_cl_value(e: &Expr) -> bool {
         Expr::Member { expr, .. } => d734_eats_cl_value(expr),
         Expr::Cond {
             cond, then_, else_, ..
-        } => {
-            d734_eats_cl_value(cond)
-                || d734_eats_cl_value(then_)
-                || d734_eats_cl_value(else_)
-        }
+        } => d734_eats_cl_value(cond) || d734_eats_cl_value(then_) || d734_eats_cl_value(else_),
         Expr::Comma { l, r, .. } => d734_eats_cl_value(l) || d734_eats_cl_value(r),
         _ => false,
     }
@@ -2257,34 +2259,30 @@ fn d744_has_braced_group(e: &Expr) -> bool {
         | Expr::Comma { l, r, .. }
         | Expr::Index { arr: l, idx: r, .. } => {
             d744_has_braced_group(l) || d744_has_braced_group(r)
-        }
+        },
         Expr::Cond {
             cond, then_, else_, ..
         } => {
             d744_has_braced_group(cond)
                 || d744_has_braced_group(then_)
                 || d744_has_braced_group(else_)
-        }
+        },
         Expr::Call { callee, args, .. } => {
             d744_has_braced_group(callee) || args.iter().any(d744_has_braced_group)
-        }
+        },
         Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
             inits.iter().any(|item| match item {
                 InitItem::Expr(e) => d744_has_braced_group(e),
                 InitItem::Designated { value, .. } => d744_has_braced_group(value),
             })
-        }
+        },
         Expr::AsmExpr {
             outputs, inputs, ..
-        } => {
-            outputs
-                .iter()
-                .chain(inputs.iter())
-                .any(d744_has_braced_group)
-        }
-        Expr::Offsetof { indices, .. } => {
-            indices.iter().any(|x| d744_has_braced_group(x))
-        }
+        } => outputs
+            .iter()
+            .chain(inputs.iter())
+            .any(d744_has_braced_group),
+        Expr::Offsetof { indices, .. } => indices.iter().any(|x| d744_has_braced_group(x)),
     }
 }
 
@@ -2318,9 +2316,7 @@ pub(crate) fn d748_eats_comma_value(e: &Expr) -> bool {
         Expr::Binop { l, r, .. } => d748_eats_comma_value(l) || d748_eats_comma_value(r),
         Expr::Unary { e: x, .. } => d748_eats_comma_value(x),
         Expr::Cast { e: x, .. } => d748_eats_comma_value(x),
-        Expr::Index { arr, idx, .. } => {
-            d748_eats_comma_value(arr) || d748_eats_comma_value(idx)
-        }
+        Expr::Index { arr, idx, .. } => d748_eats_comma_value(arr) || d748_eats_comma_value(idx),
         Expr::Member { expr, .. } => d748_eats_comma_value(expr),
         Expr::Cond {
             cond, then_, else_, ..
@@ -2328,7 +2324,7 @@ pub(crate) fn d748_eats_comma_value(e: &Expr) -> bool {
             d748_eats_comma_value(cond)
                 || d748_eats_comma_value(then_)
                 || d748_eats_comma_value(else_)
-        }
+        },
         _ => false,
     }
 }
@@ -2371,7 +2367,7 @@ fn d752_offense_spans(ty: &Type, init: &Expr, out: &mut Vec<Span>) {
                 out.push(expr_span(init));
             }
             return;
-        }
+        },
     };
     let Some(cap) = d752_capacity(ty, inits.len()) else {
         return;
@@ -2556,21 +2552,17 @@ fn d742_names(decls: &[Decl]) -> D742Names {
             Decl::Func(f) => {
                 out.declared.insert(f.name.name.clone());
                 out.addr.insert(f.name.name.clone());
-            }
+            },
             Decl::EnumDef(e) => {
                 for (name, _) in &e.variants {
                     out.declared.insert(name.name.clone());
                     out.value.insert(name.name.clone());
                 }
-            }
-            Decl::Var(v) => out.d742_add_var(
-                &v.name.name,
-                &v.ty,
-                v.quals,
-                v.init.as_ref(),
-                v.is_extern,
-            ),
-            _ => {}
+            },
+            Decl::Var(v) => {
+                out.d742_add_var(&v.name.name, &v.ty, v.quals, v.init.as_ref(), v.is_extern)
+            },
+            _ => {},
         }
     }
     out
@@ -2625,7 +2617,10 @@ impl D742Names {
     /// 🔴 `D742` 的第二位读者：块作用域 `static` 的名册 = 文件作用域那本**再按本函数的遮蔽改一遍**。
     /// 必须改而不是并：实测 `int g = 1; void f(void){ static int g; static int h = g; }` gcc 拒
     /// （函数里那枚 `g` 是不带 const 的块作用域对象），并进文件名册会把这一形放过。
-    fn d742_shadowed_by_static_locals(&self, infos: &[crate::static_locals::StaticLocalInfo]) -> D742Names {
+    fn d742_shadowed_by_static_locals(
+        &self,
+        infos: &[crate::static_locals::StaticLocalInfo],
+    ) -> D742Names {
         let mut out = D742Names {
             value: self.value.clone(),
             addr: self.addr.clone(),
@@ -2770,7 +2765,7 @@ fn trace_static_init(e: &Expr, path: &str, depth: usize, names: &D742Names) {
                             eprintln!("[static-init] {} [{}] = {}", path, i, brief(x));
                             trace_static_init(x, &format!("{} [{}]", path, i), depth + 1, names);
                         }
-                    }
+                    },
                     InitItem::Designated { designator, value } => {
                         if !is_static_initializer(value, names) {
                             eprintln!("[static-init] {} {:?} = {}", path, designator, brief(value));
@@ -2781,10 +2776,10 @@ fn trace_static_init(e: &Expr, path: &str, depth: usize, names: &D742Names) {
                                 names,
                             );
                         }
-                    }
+                    },
                 }
             }
-        }
+        },
         _ => eprintln!("[static-init] {} = {}", path, brief(e)),
     }
 }
@@ -2990,11 +2985,7 @@ mod tests {
             let err = lower(program).expect_err("值位的复合字面量必须拒");
             let hits: Vec<&Diagnostic> = err.iter().filter(|d| d.code == "E1006").collect();
             assert_eq!(hits.len(), 1, "{src} 期望一枚 E1006, 实际 {err:?}");
-            assert_eq!(
-                hits[0].msg,
-                "initializer element is not constant",
-                "一句一抄本: {src}"
-            );
+            assert_eq!(hits[0].msg, "initializer element is not constant", "一句一抄本: {src}");
             if let Some(c) = col {
                 assert_eq!((hits[0].span.line, hits[0].span.col), (1, *c), "落点: {src}");
             }
@@ -3030,12 +3021,9 @@ mod tests {
         ];
         for src in ok {
             let (program, perr) = crate::parser::parse(src.as_bytes(), "d734-ok.c");
-            assert!(
-                perr.iter().all(|d| d.sev != Severity::Error),
-                "解析侧: {src} => {perr:?}"
-            );
+            assert!(perr.iter().all(|d| d.sev != Severity::Error), "解析侧: {src} => {perr:?}");
             match lower(program) {
-                Ok(_) => {}
+                Ok(_) => {},
                 Err(err) => panic!(
                     "gcc 收的形被多拒: {src} => {:?}",
                     err.iter().map(|d| (d.code, &d.msg)).collect::<Vec<_>>()
@@ -3074,11 +3062,7 @@ mod tests {
             1,
             "D734: 一句一抄本"
         );
-        assert_eq!(
-            code_only.matches("\"E1006\"").count(),
-            1,
-            "D734: 一枚码一处分配"
-        );
+        assert_eq!(code_only.matches("\"E1006\"").count(), 1, "D734: 一枚码一处分配");
         assert_eq!(
             code_only
                 .matches("not a supported constant expression")
@@ -3557,10 +3541,7 @@ int main(void) { return fa() + fb(); }
         ];
         for src in ok {
             let (program, perr) = crate::parser::parse(src.as_bytes(), "d743.c");
-            assert!(
-                perr.iter().all(|d| d.sev != Severity::Error),
-                "解析侧: {src} => {perr:?}"
-            );
+            assert!(perr.iter().all(|d| d.sev != Severity::Error), "解析侧: {src} => {perr:?}");
             if let Err(err) = lower(program) {
                 panic!(
                     "decay 那一格被过拒: {src} => {:?}",
@@ -3584,10 +3565,7 @@ int main(void) { return fa() + fb(); }
         for src in bad {
             let (program, _) = crate::parser::parse(src.as_bytes(), "d743-bad.c");
             let err = lower(program).expect_err("标量位上的取值仍不算常量表达式");
-            assert!(
-                err.iter().any(|d| d.code == "E1006"),
-                "{src} 期望 E1006, 实际 {err:?}"
-            );
+            assert!(err.iter().any(|d| d.code == "E1006"), "{src} 期望 E1006, 实际 {err:?}");
         }
     }
 
@@ -3607,7 +3585,9 @@ int main(void) { return fa() + fb(); }
             "D743: decay 那一臂只许一座"
         );
         let n = ce
-            .matches("let scale = pointee_byte_scale(&arr.ty()).ok_or(ConstEvalError::NotConstant)?;")
+            .matches(
+                "let scale = pointee_byte_scale(&arr.ty()).ok_or(ConstEvalError::NotConstant)?;",
+            )
             .count();
         assert!(
             n >= 1 && !ce.contains("fn d743_addr_of"),
@@ -3677,7 +3657,9 @@ int main(void) { return fa() + fb(); }
             "D744: 这一问只许一座"
         );
         assert_eq!(
-            code_only.matches("if d744_has_braced_group(init) {").count(),
+            code_only
+                .matches("if d744_has_braced_group(init) {")
+                .count(),
             1,
             "D744: 只许 E1006 那一座读它"
         );
@@ -3728,11 +3710,7 @@ int main(void) { return fa() + fb(); }
             let err = lower(program).expect_err("文件作用域的逗号表达式必须拒: {src}");
             let hits: Vec<&Diagnostic> = err.iter().filter(|d| d.code == "E1006").collect();
             assert_eq!(hits.len(), 1, "{src} 期望一枚 E1006, 实际 {err:?}");
-            assert_eq!(
-                hits[0].msg,
-                "initializer element is not constant",
-                "一句一抄本: {src}"
-            );
+            assert_eq!(hits[0].msg, "initializer element is not constant", "一句一抄本: {src}");
             if let Some(c) = col {
                 assert_eq!((hits[0].span.line, hits[0].span.col), (1, *c), "落点: {src}");
             }
@@ -3786,7 +3764,9 @@ int main(void) { return fa() + fb(); }
             "D748: 这一问只许一座"
         );
         assert_eq!(
-            code_only.matches("else if d748_eats_comma_value(init) {").count(),
+            code_only
+                .matches("else if d748_eats_comma_value(init) {")
+                .count(),
             1,
             "D748: 只许 E1006 那一座读它（一枚读者）"
         );
@@ -3847,21 +3827,14 @@ int main(void) { return fa() + fb(); }
             ("int arr[2] = { [0] = (1, 2), 3 };", 1),
             ("int arr[2] = { 1, 2 + (3, 4) };", 1),
             ("int arr[2][2] = { {1, 2}, {3, (4, 5)} };", 1),
-            (
-                "struct T { int a; struct S { int x, y; } b; } t = { 1, { (2, 3), 4 } };",
-                1,
-            ),
+            ("struct T { int a; struct S { int x, y; } b; } t = { 1, { (2, 3), 4 } };", 1),
             ("static int arr[2] = { 1, (2, 3) };", 1),
             ("int arr[2] = { 1, (2, 3) }; int other = 4;", 1),
             ("struct S { int a; }; struct S s = { (1, 2), 3, (4, 5) };", 1),
             ("struct S { int a; } s2 = { (1, 2), 3, (4, 5) };", 1),
             ("int arr[2] = { 1, (2, (3, 4)) };", 1),
         ];
-        assert!(
-            cases.len() >= 18,
-            "D752: 拒本不许空转（本数 {} 枚）",
-            cases.len()
-        );
+        assert!(cases.len() >= 18, "D752: 拒本不许空转（本数 {} 枚）", cases.len());
         for (src, want) in cases {
             let got = d752_e1006(src);
             assert_eq!(got.len(), *want, "D752: 句数不对: {src} -> {got:?}");
@@ -3894,11 +3867,7 @@ int main(void) { return fa() + fb(); }
             "char m[3] = { 1, 2 };",
             "int arr[2] = { (int){1}, 2 };",
         ];
-        assert!(
-            clean.len() >= 14,
-            "D756: 收本不许空转（本数 {} 枚）",
-            clean.len()
-        );
+        assert!(clean.len() >= 14, "D756: 收本不许空转（本数 {} 枚）", clean.len());
         for src in clean {
             assert_eq!(
                 d752_e1006(src),
@@ -3917,11 +3886,7 @@ int main(void) { return fa() + fb(); }
             "int v = (1, 2) + 3;",
             "int g; int v = (g, 1);",
         ] {
-            assert_eq!(
-                d752_e1006(src).len(),
-                1,
-                "D752: 非列的初值仍归 D748 那一臂一句: {src}"
-            );
+            assert_eq!(d752_e1006(src).len(), 1, "D752: 非列的初值仍归 D748 那一臂一句: {src}");
         }
     }
 
@@ -3941,24 +3906,20 @@ int main(void) { return fa() + fb(); }
             "fn d752_capacity(",
             "fn d752_elem_ty(",
         ] {
-            assert_eq!(
-                code_only.matches(name).count(),
-                1,
-                "D752: {name} 只许一座"
-            );
+            assert_eq!(code_only.matches(name).count(), 1, "D752: {name} 只许一座");
         }
         assert_eq!(
-            code_only.matches("\"initializer element is not constant\".to_string()").count(),
+            code_only
+                .matches("\"initializer element is not constant\".to_string()")
+                .count(),
             1,
             "D752: 那句只许一抄本（两枚分支汇进同一座发射）"
         );
+        assert_eq!(code_only.matches("\"E1006\"").count(), 1, "D752: 一枚码一处分配");
         assert_eq!(
-            code_only.matches("\"E1006\"").count(),
-            1,
-            "D752: 一枚码一处分配"
-        );
-        assert_eq!(
-            code_only.matches("d752_offense_spans(&v.ty, init, &mut d752_at)").count(),
+            code_only
+                .matches("d752_offense_spans(&v.ty, init, &mut d752_at)")
+                .count(),
             1,
             "D752: 这一问只许 E1006 那一座的 else 一枚读者"
         );
@@ -3978,7 +3939,9 @@ int main(void) { return fa() + fb(); }
             "D752: 元素位那一眼只许本站一处"
         );
         assert_eq!(
-            code_only.matches("else if d748_eats_comma_value(init) {").count(),
+            code_only
+                .matches("else if d748_eats_comma_value(init) {")
+                .count(),
             1,
             "D752: 不许把 D748 那一臂挪位或复制"
         );
@@ -3994,8 +3957,10 @@ int main(void) { return fa() + fb(); }
     /// `thread_local` 那一枚拼法只在 C23 档是关键字（实测 gcc `-std=gnu2x` 与 `_Thread_local` 同格）
     /// ⇒ 采集器要能带档，否则本站的解析把它当普通标识符，判据根本走不到。
     fn d823_hits_mode(src: &str, c23: bool) -> Vec<(u32, u32)> {
-        let mut opts = crate::parser::ParseOptions::default();
-        opts.is_c23 = c23;
+        let opts = crate::parser::ParseOptions {
+            is_c23: c23,
+            ..Default::default()
+        };
         let (program, perr) = crate::parser::parse_with_opts(src.as_bytes(), "d823.c", opts);
         let mut hits: Vec<(u32, u32)> = perr
             .iter()
@@ -4029,30 +3994,18 @@ int main(void) { return fa() + fb(); }
             ("_Thread_local int ta; int *p = (int*)(char*)&ta;", vec![(1, 32)]),
             ("_Thread_local int ta; void *v = &ta;", vec![(1, 33)]),
             ("__thread int tb; int *p = &tb;", vec![(1, 27)]),
-            (
-                "_Thread_local int ta; struct W{int *q;} w = { &ta };",
-                vec![(1, 47)],
-            ),
+            ("_Thread_local int ta; struct W{int *q;} w = { &ta };", vec![(1, 47)]),
             (
                 "_Thread_local int ta; struct W{int *q; int *r;} w = { .q = &ta };",
                 vec![(1, 60)],
             ),
-            (
-                "_Thread_local int ta; int *tbl[2] = { &ta, &ta };",
-                vec![(1, 39), (1, 44)],
-            ),
-            (
-                "_Thread_local int ta; int *p[2][2] = { { &ta }, { } };",
-                vec![(1, 42)],
-            ),
+            ("_Thread_local int ta; int *tbl[2] = { &ta, &ta };", vec![(1, 39), (1, 44)]),
+            ("_Thread_local int ta; int *p[2][2] = { { &ta }, { } };", vec![(1, 42)]),
             (
                 "_Thread_local int ta; struct V{struct {int *q;} in;} v = { { &ta } };",
                 vec![(1, 62)],
             ),
-            (
-                "_Thread_local struct L{struct L *n;} l = { &l };",
-                vec![(1, 44)],
-            ),
+            ("_Thread_local struct L{struct L *n;} l = { &l };", vec![(1, 44)]),
             (
                 "_Thread_local int ta; _Thread_local struct L{struct L *n;} l = { &l };",
                 vec![(1, 66)],
@@ -4061,22 +4014,10 @@ int main(void) { return fa() + fb(); }
                 "_Thread_local struct S{int k;char *m;} v = {7,\"hi\"}; struct S *vp = &v;",
                 vec![(1, 69)],
             ),
-            (
-                "_Thread_local int ta; _Thread_local int *arr[2] = { &ta, 0 };",
-                vec![(1, 53)],
-            ),
-            (
-                "_Thread_local int ta; _Static_assert(1, \"x\"); int *p = &ta;",
-                vec![(1, 56)],
-            ),
-            (
-                "_Thread_local int ta __attribute__((weak)); int *p = &ta;",
-                vec![(1, 54)],
-            ),
-            (
-                "_Thread_local int ta; _Thread_local int *tp; int **pp = &tp;",
-                vec![(1, 57)],
-            ),
+            ("_Thread_local int ta; _Thread_local int *arr[2] = { &ta, 0 };", vec![(1, 53)]),
+            ("_Thread_local int ta; _Static_assert(1, \"x\"); int *p = &ta;", vec![(1, 56)]),
+            ("_Thread_local int ta __attribute__((weak)); int *p = &ta;", vec![(1, 54)]),
+            ("_Thread_local int ta; _Thread_local int *tp; int **pp = &tp;", vec![(1, 57)]),
         ] {
             assert_eq!(d823_hits(src), want, "落点逐位同 gcc: {src}");
         }
@@ -4100,10 +4041,7 @@ int main(void) { return fa() + fb(); }
                 "_Thread_local int ta; void f(void){ static struct W{int *q;} w = { &ta }; }",
                 vec![(1, 68)],
             ),
-            (
-                "_Thread_local int ta; void f(void){ static int *p = &ta; }",
-                vec![(1, 53)],
-            ),
+            ("_Thread_local int ta; void f(void){ static int *p = &ta; }", vec![(1, 53)]),
         ] {
             assert_eq!(d823_hits(src), want, "块作用域那一圈同尺: {src}");
         }
@@ -4137,14 +4075,8 @@ int main(void) { return fa() + fb(); }
     fn d823_never_double_answers_the_same_initializer() {
         for (src, want) in [
             // `?:` 那一格：本站仍只一句，落点仍是 `?`（异位归新登的 ⚪）
-            (
-                "_Thread_local int ta; int *p = &ta ? &ta : 0;",
-                vec![(1, 45)],
-            ),
-            (
-                "int g; int *p = g==0 ? 0 : &g;",
-                vec![(1, 30)],
-            ),
+            ("_Thread_local int ta; int *p = &ta ? &ta : 0;", vec![(1, 45)]),
+            ("int g; int *p = g==0 ? 0 : &g;", vec![(1, 30)]),
             // 值位那几问的落点不许被本站抢走（`D734` 那一问有落点时本站闭嘴；那一枚的异位另登）
             ("_Thread_local int ta; long v = (long)(int){7} + (long)&ta;", vec![(1, 58)]),
             ("_Thread_local int ta; int *p = (int*)(1, &ta);", vec![(1, 32)]),
@@ -4196,7 +4128,8 @@ int main(void) { return fa() + fb(); }
         );
         // 🟢 `D827`：同一座的**严重度**臂已由那一枚本站收掉 ⇒ 反着钉住现在这张好脸
         // （`int g; int arr[(long)&g ? 2 : 3];` gcc 一句 warning@1:1 且落产物）
-        let (program, perr) = crate::parser::parse(b"int g; int arr[(long)&g ? 2 : 3];", "d823-vla.c");
+        let (program, perr) =
+            crate::parser::parse(b"int g; int arr[(long)&g ? 2 : 3];", "d823-vla.c");
         let mut diags: Vec<Diagnostic> = perr;
         match lower(program) {
             Ok((_, w)) => diags.extend(w),
@@ -4235,19 +4168,13 @@ int main(void) { return fa() + fb(); }
             "fn d823_addr_chain(",
             "fn e1006_emit(",
         ] {
-            assert_eq!(
-                code_only.matches(name).count(),
-                1,
-                "D823: {name} 只许一座"
-            );
+            assert_eq!(code_only.matches(name).count(), 1, "D823: {name} 只许一座");
         }
+        assert_eq!(code_only.matches("\"E1006\"").count(), 1, "D823: 一枚码一处分配");
         assert_eq!(
-            code_only.matches("\"E1006\"").count(),
-            1,
-            "D823: 一枚码一处分配"
-        );
-        assert_eq!(
-            code_only.matches("initializer element is not constant\".to_string()").count(),
+            code_only
+                .matches("initializer element is not constant\".to_string()")
+                .count(),
             1,
             "D823: 那句只许一抄本（两圈读者汇进同一座发射）"
         );
@@ -4418,10 +4345,7 @@ int main(void) { return fa() + fb(); }
                 "int g(void){return 1;} int h(void){ return g()(2)(\"y\")(\"z\"); }",
                 vec![(1, 44, d851_anon())],
             ),
-            (
-                "int main(void){ int x; return x(1)(2); }",
-                vec![(1, 31, d851_named("x"))],
-            ),
+            ("int main(void){ int x; return x(1)(2); }", vec![(1, 31, d851_named("x"))]),
         ] {
             assert_eq!(d851_ask(src), want, "D851 最内侧那一层: {src}");
         }
@@ -4484,25 +4408,19 @@ int main(void) { return fa() + fb(); }
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(
-            code_only.matches("is not a function or function pointer").count(),
+            code_only
+                .matches("is not a function or function pointer")
+                .count(),
             1,
             "D851: 一句一抄本（点名与不点名共用同一份句子）"
         );
-        assert_eq!(
-            code_only.matches("\"E1155\"").count(),
-            1,
-            "D851: 一枚码一处分配"
-        );
+        assert_eq!(code_only.matches("\"E1155\"").count(), 1, "D851: 一枚码一处分配");
         for name in [
             "fn d851_is_callable(",
             "fn d851_callee_needs_sentence(",
             "fn d851_asked_deeper(",
         ] {
-            assert_eq!(
-                code_only.matches(name).count(),
-                1,
-                "D851: 那道闸只许一座（{name}）"
-            );
+            assert_eq!(code_only.matches(name).count(), 1, "D851: 那道闸只许一座（{name}）");
         }
         let pcode = include_str!("parser.rs")
             .split("\n#[cfg(test)]")
@@ -4519,7 +4437,9 @@ int main(void) { return fa() + fb(); }
             "D851: 打函数类型那一座"
         );
         assert_eq!(
-            pcode_only.matches("Self::d851_stamp_implicit_callee(").count(),
+            pcode_only
+                .matches("Self::d851_stamp_implicit_callee(")
+                .count(),
             1,
             "D851: 读者只许一位（隐式声明那一闸之后）"
         );
@@ -4613,11 +4533,7 @@ int main(void) { return fa() + fb(); }
     /// ⇒ 本枚不替那一格答，也不许把它算成自己的读数。
     #[test]
     fn d742_undeclared_names_are_not_this_cells_question() {
-        assert_eq!(
-            d742_hits("int v = zz;"),
-            vec![],
-            "D742: 未声明名归 D828，不在这一问里"
-        );
+        assert_eq!(d742_hits("int v = zz;"), vec![], "D742: 未声明名归 D828，不在这一问里");
     }
 
     /// 形状账：名册一座、constexpr 那一座一处、十一处 VarDecl 的 `quals` 同一个读者，
@@ -4656,7 +4572,9 @@ int main(void) { return fa() + fb(); }
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(
-            pcode_only.matches("fn d742_decl_quals_with(&self, is_constexpr: bool)").count(),
+            pcode_only
+                .matches("fn d742_decl_quals_with(&self, is_constexpr: bool)")
+                .count(),
             1,
             "D742: 补 CONST 那一座判据只许一份"
         );
@@ -4753,7 +4671,9 @@ int main(void) { return fa() + fb(); }
             assert_eq!(code_only.matches(name).count(), 1, "D742: {name} 只许一座");
         }
         assert_eq!(
-            code_only.matches("is_static_initializer(init, &d742_here)").count(),
+            code_only
+                .matches("is_static_initializer(init, &d742_here)")
+                .count(),
             1,
             "D742: 块作用域那一圈只叫一次值位问"
         );

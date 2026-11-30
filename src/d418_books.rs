@@ -58,9 +58,8 @@ fn d418_class_and_array_new_arms_are_untouched() {
     let code = s.split("\n#[cfg(test)]\nmod tests").next().unwrap_or("");
     assert!(
         code.contains("if elided_src.is_some()")
-            && code.contains(
-                "self.ctor_call_required(*class_id, ctor, CtorVariant::Complete, args)?"
-            ),
+            && code
+                .contains("self.ctor_call_required(*class_id, ctor, CtorVariant::Complete, args)?"),
         "the class ctor gate must stay, now via the shared ctor_call_required"
     );
     assert!(
@@ -84,10 +83,7 @@ fn d418_the_reverted_sema_experiment_left_no_trace() {
         s.contains("} else if self.class_is_aggregate(class_id) && self.class_needs_construction(class_id) {"),
         "D405's condition stays as it was; D141/D142 need a dedicated round"
     );
-    assert!(
-        !s.contains("**D141 / D142**"),
-        "no leftover comment from the reverted widening"
-    );
+    assert!(!s.contains("**D141 / D142**"), "no leftover comment from the reverted widening");
 }
 
 /// Residual (honest ledger): D418 is green, the still-red households stay
@@ -95,10 +91,7 @@ fn d418_the_reverted_sema_experiment_left_no_trace() {
 #[test]
 fn d418_residual_households_are_documented() {
     let ledger = include_str!("../docs/cpp_native_gcc_ledger_local.md");
-    assert!(
-        ledger.contains("- [x] 🟢 **D418**"),
-        "D418 is closed against real g++ 15.3.0"
-    );
+    assert!(ledger.contains("- [x] 🟢 **D418**"), "D418 is closed against real g++ 15.3.0");
     // D142 and D141 were closed by the following rounds (d142_books.rs /
     // d141_books.rs).
     for id in ["D420", "D519", "D651", "D786"] {

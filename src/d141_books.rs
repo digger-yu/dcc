@@ -38,8 +38,9 @@ fn d141_aggregate_clauses_is_narrow_and_unnests_one_bare_list() {
     let s = include_str!("cpp/sema.rs");
     assert!(s.contains("fn d141_aggregate_clauses("), "one guard seat");
     assert!(
-        s.contains("if !self.class_is_aggregate(class_id) || self.class_needs_construction(class_id)")
-            && s.contains("self.aggregate_field_slots(class_id)?;")
+        s.contains(
+            "if !self.class_is_aggregate(class_id) || self.class_needs_construction(class_id)"
+        ) && s.contains("self.aggregate_field_slots(class_id)?;")
             && s.contains("let [one] = args else")
             && s.contains("CppExpr::InitList(elems) => Some(elems.clone()),"),
         "D141: pure aggregate + usable slot table + exactly one bare InitList"
@@ -79,10 +80,7 @@ fn d141_the_new_arm_reuses_the_d405_single_sources() {
 #[test]
 fn d141_ledger_residual_is_documented() {
     let ledger = include_str!("../docs/cpp_native_gcc_ledger_local.md");
-    assert!(
-        ledger.contains("- [x] 🟢 **D141**"),
-        "D141 is closed against real g++ 15.3.0"
-    );
+    assert!(ledger.contains("- [x] 🟢 **D141**"), "D141 is closed against real g++ 15.3.0");
     assert!(
         ledger.contains("Outer{Inner{{1,2,3}}}") && ledger.contains("-103 114 86"),
         "both residual shapes stay in the closing entries"

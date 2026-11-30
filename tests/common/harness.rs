@@ -26,8 +26,165 @@ pub(crate) use elf::*;
 #[allow(unused_imports)]
 pub(crate) use probe::*;
 
+use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
-use std::process::Command;
+use std::io::Write;
+use std::ops::{Deref, DerefMut};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+
+#[derive(Clone, Copy, Default)]
+struct GccCapabilities {
+    major: Option<u32>,
+    accepts_gnu23: bool,
+}
+
+/// Host GCC capabilities are process-wide test state, not properties of a source
+/// file. Cache them per executable so native and cross GCCs can coexist.
+fn gcc_capabilities(compiler: &str) -> GccCapabilities {
+    static CACHE: OnceLock<Mutex<HashMap<String, GccCapabilities>>> = OnceLock::new();
+    let mut cache = CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .expect("gcc capability cache");
+    if let Some(capabilities) = cache.get(compiler) {
+        return *capabilities;
+    }
+
+    let major = Command::new(compiler)
+        .arg("-dumpfullversion")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|version| version.trim().split('.').next()?.parse().ok());
+    let accepts_gnu23 = Command::new(compiler)
+        .args(["-std=gnu23", "-x", "c", "-fsyntax-only", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    let capabilities = GccCapabilities {
+        major,
+        accepts_gnu23,
+    };
+    cache.insert(compiler.to_owned(), capabilities);
+    capabilities
+}
+
+pub(crate) fn gcc_is_available(compiler: &str) -> bool {
+    gcc_capabilities(compiler).major.is_some()
+}
+
+/// The side-by-side diagnostic baselines in `c_lang.rs` were recorded with
+/// GCC 15. Older GCCs need row-level gates where warning severity or wording
+/// changed; this predicate keeps those gates independent of machine paths.
+pub(crate) fn gcc_is_15_or_newer(compiler: &str) -> bool {
+    gcc_capabilities(compiler)
+        .major
+        .is_some_and(|major| major >= 15)
+}
+
+pub(crate) fn host_gcc_is_15_or_newer() -> bool {
+    gcc_is_15_or_newer("gcc")
+}
+
+/// Normalize one host-GCC argument. Only the exact C23 spelling is aliased,
+/// and only when that executable rejected the capability probe above. Dcc
+/// callers must never use this helper for their own arguments.
+pub(crate) fn gcc_arg(compiler: &str, arg: &str) -> String {
+    if arg == "-std=gnu23" && !gcc_capabilities(compiler).accepts_gnu23 {
+        "-std=gnu2x".to_owned()
+    } else {
+        arg.to_owned()
+    }
+}
+
+pub(crate) fn gcc_args(compiler: &str, args: &[&str]) -> Vec<String> {
+    args.iter().map(|arg| gcc_arg(compiler, arg)).collect()
+}
+
+/// A `Command` whose GCC arguments pass through [`gcc_arg`]. All other
+/// `Command` APIs remain available through `Deref`; add language-mode flags
+/// before chaining APIs that return the underlying `Command`.
+pub(crate) struct GccCommand {
+    inner: Command,
+    compiler: String,
+}
+
+impl GccCommand {
+    pub(crate) fn new(compiler: &str) -> Self {
+        Self {
+            inner: Command::new(compiler),
+            compiler: compiler.to_owned(),
+        }
+    }
+
+    pub(crate) fn arg<S: AsRef<OsStr>>(&mut self, arg: S) -> &mut Self {
+        let arg = arg.as_ref();
+        if arg == OsStr::new("-std=gnu23") && !gcc_capabilities(&self.compiler).accepts_gnu23 {
+            self.inner.arg("-std=gnu2x");
+        } else {
+            self.inner.arg(arg);
+        }
+        self
+    }
+
+    pub(crate) fn args<I, S>(&mut self, args: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        for arg in args {
+            self.arg(arg);
+        }
+        self
+    }
+}
+
+impl Deref for GccCommand {
+    type Target = Command;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl DerefMut for GccCommand {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
+pub(crate) fn host_gcc_command() -> GccCommand {
+    GccCommand::new("gcc")
+}
+
+/// Probe a small C extension without leaving a temporary source file behind.
+/// This is used only to gate the host half of a comparison; dcc still compiles
+/// the complete fixture unconditionally.
+pub(crate) fn gcc_source_compiles(compiler: &str, source: &str, flags: &[&str]) -> bool {
+    let mut child = match GccCommand::new(compiler)
+        .args(gcc_args(compiler, flags))
+        .args(["-x", "c", "-fsyntax-only", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    let write_result = child
+        .stdin
+        .take()
+        .expect("probe stdin")
+        .write_all(source.as_bytes());
+    write_result.is_ok() && child.wait().map(|status| status.success()).unwrap_or(false)
+}
 
 /// 每个临时文件都必须带一个**每次调用都不同**的序号。
 ///
@@ -350,15 +507,16 @@ pub(crate) fn run_exe(path: &std::path::Path) -> i32 {
 /// ABI 互操作性最坏的失效形态。外部权威实现 (gcc) 的逐字节输出对照能把这类
 /// "内部一致但与世不符"的错误照出来。
 ///
-/// 注: 本机系统 gcc 尚无 `-std=gnu23`, 用 `-std=gnu2x` 对应 dcc 的默认 `gnu23`;
-/// 两边链接都用主机 cc, 因而 libc 的 `printf` 格式化行为一致。
+/// 注: 宿主 GCC 的 `-std=gnu23` 由 [`host_gcc_command`] 探测并按需别名成
+/// `-std=gnu2x`; dcc 始终收到原来的 `-std=gnu23`。两边链接都用主机 cc,
+/// 因而 libc 的 `printf` 格式化行为一致。
 pub(crate) fn run_gcc_cross_check(name: &str, source: &str) -> i32 {
     let dir = std::env::temp_dir();
     let gsrc = dir.join(format!("dcc-xcheck-{name}-{}.c", temp_tag()));
     let gexe = dir.join(format!("dcc-xcheck-{name}-{}.gcc", temp_tag()));
     fs::write(&gsrc, source).expect("write C fixture for gcc");
-    let gbuild = Command::new("gcc")
-        .args(["-O0", "-std=gnu2x", "-w", "-o"])
+    let gbuild = host_gcc_command()
+        .args(["-O0", "-std=gnu23", "-w", "-o"])
         .arg(&gexe)
         .arg(&gsrc)
         .output()
@@ -405,8 +563,8 @@ pub(crate) fn run_gcc_cross_check_opt(name: &str, source: &str, dcc_flags: &[&st
     let gsrc = dir.join(format!("dcc-xopt-{name}-{pid}.c"));
     let gexe = dir.join(format!("dcc-xopt-{name}-{pid}.gcc"));
     fs::write(&gsrc, source).expect("write C fixture for gcc");
-    let gbuild = Command::new("gcc")
-        .args(["-O0", "-std=gnu2x", "-w", "-o"])
+    let gbuild = host_gcc_command()
+        .args(["-O0", "-std=gnu23", "-w", "-o"])
         .arg(&gexe)
         .arg(&gsrc)
         .output()
@@ -457,10 +615,10 @@ pub(crate) fn run_gcc_cross_check_both_opts(
     let gsrc = dir.join(format!("dcc-xboth-{name}-{pid}.c"));
     let gexe = dir.join(format!("dcc-xboth-{name}-{pid}.gcc"));
     fs::write(&gsrc, source).expect("write C fixture for gcc");
-    let mut gbuild = Command::new("gcc");
+    let mut gbuild = host_gcc_command();
     gbuild
         .args(gcc_flags)
-        .args(["-std=gnu2x", "-w", "-o"])
+        .args(["-std=gnu23", "-w", "-o"])
         .arg(&gexe)
         .arg(&gsrc);
     let gbuild = gbuild.output().expect("run gcc");
@@ -563,14 +721,18 @@ pub(crate) fn run_gcc_two_tu_cross_check(name: &str, provider: &str, consumer: &
     let dcc_bin = env!("CARGO_BIN_EXE_dcc");
     let mut objs: Vec<(char, std::path::PathBuf)> = Vec::new();
     for (compiler, tag, extra) in [
-        ("gcc", 'g', vec!["-O0", "-std=gnu2x", "-w"]),
+        ("gcc", 'g', vec!["-O0", "-std=gnu23", "-w"]),
         (dcc_bin, 'd', vec!["-std=gnu23"]),
     ] {
         for (src, which) in [(&psrc, "p"), (&csrc, "c")] {
             let obj = dir.join(format!("dcc-2tu-{name}-{pid}-{tag}-{which}.o"));
             let mut cmd = Command::new(compiler);
             for f in &extra {
-                cmd.arg(f);
+                cmd.arg(if compiler == "gcc" {
+                    gcc_arg(compiler, f)
+                } else {
+                    f.to_string()
+                });
             }
             let out = cmd
                 .args(["-c", "-o"])
@@ -892,11 +1054,7 @@ pub(crate) fn defined_symbols(object: &std::path::Path) -> Vec<(String, String, 
         .arg(object)
         .output()
         .expect("run nm");
-    assert!(
-        out.status.success(),
-        "nm 失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "nm 失败: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|line| {

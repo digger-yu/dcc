@@ -9,14 +9,18 @@
 fn d682_one_seat_strip_single_reference_layer() {
     let s = include_str!("cpp/sema.rs");
     // D682 判据注释唯一存在，且就在这座实参→类型函数里。
-    assert!(s.contains("D682: [expr.sizeof]/1 + [expr.alignof]/2"),
-            "D682 判据座注释缺失");
+    assert!(s.contains("D682: [expr.sizeof]/1 + [expr.alignof]/2"), "D682 判据座注释缺失");
     // 剥引用的那一支：`let referenced = match &sym.ty {` 唯一一处，且产出 `(**to).clone()`。
-    assert_eq!(s.matches("let referenced = match &sym.ty {").count(), 1,
-               "D682 剥引用座位不唯一");
     assert_eq!(
-        s.matches("CxxType::LValueRef { to, .. } | CxxType::RValueRef { to, .. } => (**to).clone(),")
-            .count(),
+        s.matches("let referenced = match &sym.ty {").count(),
+        1,
+        "D682 剥引用座位不唯一"
+    );
+    assert_eq!(
+        s.matches(
+            "CxxType::LValueRef { to, .. } | CxxType::RValueRef { to, .. } => (**to).clone(),"
+        )
+        .count(),
         3,
         "D682 剥引用臂计数漂移（既有两处 + 本户一处）"
     );
@@ -27,12 +31,18 @@ fn d682_one_seat_strip_single_reference_layer() {
 #[test]
 fn d682_upstream_green_seats_are_untouched() {
     let s = include_str!("cpp/sema.rs");
-    assert!(s.contains("crate::cpp::parser::string_lit_parts(e)"),
-            "D682 不许摘掉 D65/D66 字符串字面量分支");
-    assert!(s.contains("D65/D66 [expr.sizeof]/1 + [expr.unary.op]"),
-            "D682 不许摘掉 D65/D66 注释");
-    assert!(s.contains("CxxType::Array { to: inner, .. } | CxxType::Pointer { to: inner, .. } => {"),
-            "D682 不许摘掉 elem_of 的数组/指针取元素分支");
+    assert!(
+        s.contains("crate::cpp::parser::string_lit_parts(e)"),
+        "D682 不许摘掉 D65/D66 字符串字面量分支"
+    );
+    assert!(
+        s.contains("D65/D66 [expr.sizeof]/1 + [expr.unary.op]"),
+        "D682 不许摘掉 D65/D66 注释"
+    );
+    assert!(
+        s.contains("CxxType::Array { to: inner, .. } | CxxType::Pointer { to: inner, .. } => {"),
+        "D682 不许摘掉 elem_of 的数组/指针取元素分支"
+    );
     assert!(s.contains("fn fold_sizeof_type("), "D682 不许摘掉类型形 sizeof 路径");
     assert!(s.contains("fn fold_sizeof_expr("), "D682 不许摘掉表达式形 sizeof 路径");
 }
@@ -43,8 +53,12 @@ fn d682_upstream_green_seats_are_untouched() {
 fn d682_residual_scope_is_pinned() {
     let s = include_str!("cpp/sema.rs");
     // 类型形走既有真源：`size_of_cxx_type` 仍认引用（本户未动它）。
-    assert!(s.contains("fn size_of_cxx_with_layout("),
-            "D682 不许摘掉 size_of_cxx_with_layout 闸门");
-    assert!(s.contains("fn align_of_cxx_with_layout("),
-            "D682 不许摘掉 align_of_cxx_with_layout 闸门");
+    assert!(
+        s.contains("fn size_of_cxx_with_layout("),
+        "D682 不许摘掉 size_of_cxx_with_layout 闸门"
+    );
+    assert!(
+        s.contains("fn align_of_cxx_with_layout("),
+        "D682 不许摘掉 align_of_cxx_with_layout 闸门"
+    );
 }

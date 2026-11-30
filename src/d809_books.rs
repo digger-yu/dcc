@@ -4,7 +4,10 @@
 // 逐字读数只在命令行腿里钉。
 
 fn d809_read(src: &str, c23: bool) -> Vec<(char, u32, u32, String)> {
-    let opts = crate::parser::ParseOptions { is_c23: c23, ..Default::default() };
+    let opts = crate::parser::ParseOptions {
+        is_c23: c23,
+        ..Default::default()
+    };
     let (_p, ds) = crate::parser::parse_with_opts(src.as_bytes(), "t.c", opts);
     ds.iter()
         .map(|d| {
@@ -27,27 +30,40 @@ fn d809_has(got: &[(char, u32, u32, String)], needle: &str) -> bool {
 #[test]
 fn d809_alignas_without_lparen_matches_gcc() {
     let cases: &[(&str, &str, usize, usize, &str)] = &[
-
         ("A1", "_Alignas void f(void);", 1usize, 1usize, "expected ‘(’ before ‘void’"),
-
         ("A2", "_Alignas int v;", 1usize, 1usize, "expected ‘(’ before ‘int’"),
-
-        ("A4", "_Alignas 8 int v;", 1usize, 1usize, "expected ‘(’ before numeric constant"),
-
+        (
+            "A4",
+            "_Alignas 8 int v;",
+            1usize,
+            1usize,
+            "expected ‘(’ before numeric constant",
+        ),
         ("A5", "int _Alignas v;", 1usize, 1usize, "expected ‘(’ before ‘v’"),
-
         ("A6", "_Alignas(8) int v;", 0usize, 0usize, ""),
-
-        ("A7", "_Alignas (8) void f(void);", 1usize, 1usize, "alignment specified for function ‘f’"),
-
+        (
+            "A7",
+            "_Alignas (8) void f(void);",
+            1usize,
+            1usize,
+            "alignment specified for function ‘f’",
+        ),
         ("A10", "__attribute__((aligned(8))) int v;", 0usize, 0usize, ""),
-
         ("A11", "_Alignas(8) int (*fp)(void);", 0usize, 0usize, ""),
-
-        ("A12", "_Alignas typedef int T;", 1usize, 1usize, "expected ‘(’ before ‘typedef’"),
-
-        ("A13", "_Alignas struct S { int a; } v;", 1usize, 1usize, "expected ‘(’ before ‘struct’"),
-
+        (
+            "A12",
+            "_Alignas typedef int T;",
+            1usize,
+            1usize,
+            "expected ‘(’ before ‘typedef’",
+        ),
+        (
+            "A13",
+            "_Alignas struct S { int a; } v;",
+            1usize,
+            1usize,
+            "expected ‘(’ before ‘struct’",
+        ),
     ];
     assert_eq!(cases.len(), 10, "四档 SAME 枚数与尺不符");
     for (tag, s, n23, n11, needle) in cases {
@@ -69,13 +85,13 @@ fn d809_alignas_without_lparen_matches_gcc() {
     for (tag, s) in refused {
         let got = d809_read(s, false);
         assert_eq!(got.len(), 1, "D809 {tag} 只交一句: {got:?}");
-        assert!(got[0].0 == 'E' && got[0].3.starts_with("expected ‘(’ before ‘"),
-                "D809 {tag} 拒句主干: {got:?}");
+        assert!(
+            got[0].0 == 'E' && got[0].3.starts_with("expected ‘(’ before ‘"),
+            "D809 {tag} 拒句主干: {got:?}"
+        );
     }
-    assert_eq!(d809_read("_Alignas 8 int v;", false).len(), 1,
-               "D809 A4: recovery 之后只一句");
-    assert_eq!(d809_read("_Alignas(8) int v;", false).len(), 0,
-               "D809 A6: 带括号那一形照旧零句");
+    assert_eq!(d809_read("_Alignas 8 int v;", false).len(), 1, "D809 A4: recovery 之后只一句");
+    assert_eq!(d809_read("_Alignas(8) int v;", false).len(), 0, "D809 A6: 带括号那一形照旧零句");
 }
 
 /// 🔴 `D809` 档位本：`_Alignas` 四档同句（旧 C 也认这枚关键字）；
@@ -108,11 +124,8 @@ fn d809_residual_readings_are_pinned_as_measured_with_owners() {
     assert!(d809_has(&a3, "expected ‘(’ before ‘;’ token"), "D809 A3 主句: {a3:?}");
     assert!(d809_has(&a3, "expected type, got Eof"), "D809 A3 级联句: {a3:?}");
     let owners: &[(&str, &str)] = &[
-
         ("A8", "⚪ `D893`（`D801` 撤表后非 C23 档 `alignas` 回落成普通标识符的措辞）"),
-
         ("A9", "⚪ `D893`（同上）"),
-
     ];
     for (tag, owner) in owners {
         assert!(owner.contains("`D893`"), "D809 残面 {tag} 户主未登记: {owner}");
@@ -126,7 +139,10 @@ fn d809_residual_readings_are_pinned_as_measured_with_owners() {
 fn d809_one_seat_one_reader_and_shared_wording() {
     let src = include_str!("parser.rs");
     let prod = src.split("\n#[cfg(test)]").next().unwrap_or("");
-    let lines: Vec<&str> = prod.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+    let lines: Vec<&str> = prod
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect();
     let code = lines.join("\n");
     let count = |s: &str| code.matches(s).count();
     let pins: &[(&str, usize)] = &[

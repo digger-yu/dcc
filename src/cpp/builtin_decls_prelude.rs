@@ -75,15 +75,6 @@ pub use crate::cpp::va_list_abi_contract::{
 /// "至少一个后端", 所以多后端缺失不会让它失败。
 pub use crate::cpp::builtin_symbols::VA_BUILTIN_FUNCS;
 
-/// 内置符号前导的源文本: **完全由内置符号表的 Eager 分区渲染**。
-///
-/// 文本形态与原手写版一致 (内置类型 + 内置函数原型), 但没有任何一条签名写在这里:
-/// `struct __dcc_sysv_va_list` 来自 ABI 契约的字段表, `typedef` 来自表里的
-/// `TypeAlias` 条目, 原型来自表里的 `Func` 条目 (返回类型 + 参数类型 + 是否变参)。
-/// 返回类型决定表达式结果的宽度记账, 因此表使用 GCC 文档的准确签名
-/// (`__builtin_expect` 返 `long`, `__builtin_clz` 返 `int`,
-/// `__builtin_bswap16` 收/返 `unsigned short` ...), 不能统一降格成 `int`。
-
 /// 该名字是否是 va_list / 变参内建符号 (供错误信息与特性判定使用)。
 pub fn is_va_builtin_name(name: &str) -> bool {
     name == VA_LIST_TYPE_NAME

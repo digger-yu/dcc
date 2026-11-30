@@ -1674,10 +1674,7 @@ fn oversized_cfg_bypasses_quadratic_dominator_analysis() {
     for i in 0..MAX_STRUCTURED_REBUILD_BLOCKS {
         large.add_block(format!("b{i}"));
     }
-    assert!(
-        needs_flat_rebuild(&large),
-        "超限 CFG 必须在 dominator 分析前直接选择线性重建"
-    );
+    assert!(needs_flat_rebuild(&large), "超限 CFG 必须在 dominator 分析前直接选择线性重建");
 
     let small = Function::new("small".into(), Type::Int, span);
     assert!(!needs_flat_rebuild(&small), "普通 CFG 仍须走结构化分析");
@@ -1721,11 +1718,8 @@ fn flat_fallback_emits_each_block_exactly_once() {
 
     // 反例：可表达的函数仍走结构化重建，不得被平面化吞掉（退步会让整族 C 循环
     // 失去原有 while/for 形态，而所有测试都不会因此变红）。
-    let plain = try_build(
-        "int a(int n){int s=0;for(int i=0;i<n;i++)s+=i;return s;}\n",
-        "a",
-    )
-    .expect("应能建 IR");
+    let plain = try_build("int a(int n){int s=0;for(int i=0;i<n;i++)s+=i;return s;}\n", "a")
+        .expect("应能建 IR");
     assert!(!has_multi_exit_cycle(&plain), "对照夹具不得被判不可表达");
     let structured = crate::ssa::rebuild_block(&plain);
     assert!(
@@ -1759,17 +1753,10 @@ fn flat_fallback_terminates_every_label_block() {
         let terminates = matches!(
             b.items.last(),
             Some(BlockItem::Stmt(
-                Stmt::Goto { .. }
-                    | Stmt::Return { .. }
-                    | Stmt::If { .. }
-                    | Stmt::Switch { .. }
+                Stmt::Goto { .. } | Stmt::Return { .. } | Stmt::If { .. } | Stmt::Switch { .. }
             ))
         );
-        assert!(
-            terminates,
-            "Label {} 的末条语句必须是控制转移，否则会物理落入下一段",
-            name.name
-        );
+        assert!(terminates, "Label {} 的末条语句必须是控制转移，否则会物理落入下一段", name.name);
     }
     assert_eq!(labels, func.blocks.len(), "所有块都要被检查到");
 }

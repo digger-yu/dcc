@@ -307,7 +307,7 @@ impl ArmCodegen {
     /// 必须在本模块所有函数体生成完毕、`self.labels` 收录了全部函数入口地址
     /// 之后调用, 否则本模块前向调用的目标地址尚未确定。
     pub(crate) fn resolve_pending_bl_calls(&mut self) {
-        let pending: Vec<_> = self.pending_bl_calls.drain(..).collect();
+        let pending: Vec<_> = std::mem::take(&mut self.pending_bl_calls);
         for (at, name) in pending {
             if let Some(&target) = self.labels.get(&name) {
                 // 本模块定义的函数: 段内直接写回 BL 偏移。

@@ -3867,7 +3867,11 @@ pub mod cpu_isa {
                 "znver3",
                 "znver4",
             ];
-            assert_eq!(EXPECTED.len(), 49, "gcc 15.3 实测集本身就是 49 个（13.3 的 51 个减去 knl/knm）");
+            assert_eq!(
+                EXPECTED.len(),
+                49,
+                "gcc 15.3 实测集本身就是 49 个（13.3 的 51 个减去 knl/knm）"
+            );
             let mut got: Vec<&str> = cpu_is_names();
             got.sort_unstable();
             assert_eq!(

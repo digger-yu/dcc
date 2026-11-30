@@ -589,7 +589,7 @@ parse_dg_directives() {
     local opt
     for opt in $raw_opts; do
         case "$opt" in
-            -finstrument-functions|-fno-instrument-functions|-std=gnu89|-std=c89|\
+            -finstrument-functions|-fno-instrument-functions|-std=gnu89|-std=c89|-fpermissive|-fgnu89-inline|\
             -std=c99|-std=gnu99|-std=c11|-std=gnu11|-std=c17|-std=gnu17|\
             -std=c23|-std=gnu23|-std=c2x|-std=gnu2x|-std=c2y|-std=gnu2y|\
             -O|-O0|-O1|-O2|-O3|-Os|\

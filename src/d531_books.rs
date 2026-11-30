@@ -34,7 +34,9 @@ fn d531_bin_dest_is_normalized_to_a_pointer() {
         "D531: the Bin dest type needs exactly one normalization seat"
     );
     assert!(
-        s.contains("(BinaryOp::Add | BinaryOp::Sub, Type::Array(elem, _)) => Type::Ptr(elem.clone())"),
+        s.contains(
+            "(BinaryOp::Add | BinaryOp::Sub, Type::Array(elem, _)) => Type::Ptr(elem.clone())"
+        ),
         "D531: array-typed pointer arithmetic must yield Ptr(elem), not Array"
     );
     assert_eq!(
@@ -76,8 +78,7 @@ fn d531_decay_site_and_aggregate_predicate_untouched() {
     );
     let agg = include_str!("codegen/x86_64/emit/expr/aggregate.rs");
     assert!(
-        agg.contains("ty.has_vla() || sz > 8")
-            && !agg.contains("!matches!(sz, 1 | 2 | 4 | 8)"),
+        agg.contains("ty.has_vla() || sz > 8") && !agg.contains("!matches!(sz, 1 | 2 | 4 | 8)"),
         "D531: value_is_whole_copy must not be widened as a workaround"
     );
     let lower = include_str!("cpp/lower_ir.rs");
@@ -103,7 +104,9 @@ fn d531_sema_array_cv_seat_untouched() {
 /// passed the broken build (D530 station learned this the hard way).
 #[test]
 fn d531_fixture_reads_the_object_back_after_the_write() {
-    let f = include_str!("../tests/fixtures/cpp_abi_lifecycle/d531_pointer_arithmetic_result_is_a_pointer.cpp");
+    let f = include_str!(
+        "../tests/fixtures/cpp_abi_lifecycle/d531_pointer_arithmetic_result_is_a_pointer.cpp"
+    );
     assert!(
         f.contains("*(garr + 1) += 5;") && f.contains("printf(\"A %d\\n\", garr[1]);"),
         "D531: fixture must read garr[1] after the compound assignment"
@@ -113,7 +116,8 @@ fn d531_fixture_reads_the_object_back_after_the_write() {
         "D531: postfix increment must be checked in memory too"
     );
     assert!(
-        f.contains("int m = (*(garr + 2) += 5);") && f.contains("printf(\"M %d %d\\n\", m, garr[2]);"),
+        f.contains("int m = (*(garr + 2) += 5);")
+            && f.contains("printf(\"M %d %d\\n\", m, garr[2]);"),
         "D531: the two-consumer shape (value + storage) is the broken one"
     );
     assert!(
@@ -128,7 +132,9 @@ fn d531_fixture_reads_the_object_back_after_the_write() {
 /// and other households; they are not claimed here.
 #[test]
 fn d531_residual_scope_is_documented() {
-    let f = include_str!("../tests/fixtures/cpp_abi_lifecycle/d531_pointer_arithmetic_result_is_a_pointer.cpp");
+    let f = include_str!(
+        "../tests/fixtures/cpp_abi_lifecycle/d531_pointer_arithmetic_result_is_a_pointer.cpp"
+    );
     assert!(
         f.contains("不许动的对照格"),
         "D531 residual: the fixture must spell out the untouched control seats"

@@ -13,10 +13,17 @@
 #[test]
 fn d868_compound_literal_incomplete_type_is_rejected() {
     let p = include_str!("cpp/sema.rs");
+    let compact = |text: &str| {
+        text.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+    };
+    let code = compact(p);
     // The check only fires for class targets whose initializer is a brace init list.
     assert!(
-        p.contains("if matches!(expr.as_ref(), CppExpr::InitList(_) | CppExpr::TypedInitList { .. }) {")
-            && p.contains("self.first_incomplete_class(&target)")
+        code.contains(&compact(
+            "if matches!(expr.as_ref(), CppExpr::InitList(_) | CppExpr::TypedInitList { .. }) {"
+        )) && p.contains("self.first_incomplete_class(&target)")
             && p.contains("self.incomplete_type_msg(bad)"),
         "D868: class-target compound literal must require the target class complete"
     );

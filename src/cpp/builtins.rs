@@ -124,7 +124,7 @@ mod tests {
                     crate::cpp::sema::CxxType::Integer {
                         bits: 32,
                         signed: true,
-                                            kind: IntKind::canonical(32, true),
+                        kind: IntKind::canonical(32, true),
                     }
                 );
                 assert_eq!(params.len(), 3);
@@ -140,7 +140,7 @@ mod tests {
                     crate::cpp::sema::CxxType::Integer {
                         bits: 64,
                         signed: false,
-                                            kind: IntKind::canonical(64, false),
+                        kind: IntKind::canonical(64, false),
                     }
                 );
             },

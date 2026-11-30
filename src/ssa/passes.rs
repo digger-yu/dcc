@@ -1152,12 +1152,12 @@ fn gen_ubsan_guard(kind: &InstKind, dest: &SsaVar, span: &Span) -> Option<Inst> 
 
 /// 检查 Operand 是否为编译期已知的非零常量。
 fn is_const_nonzero(op: &Operand) -> bool {
-    int_operand_val(op).map_or(false, |v| v != 0)
+    int_operand_val(op).is_some_and(|v| v != 0)
 }
 
 /// 检查移位操作数是否为编译期已知的有效移位量 (0 <= shift < 64)。
 fn is_const_valid_shift(op: &Operand) -> bool {
-    int_operand_val(op).map_or(false, |v| v >= 0 && v < 64)
+    int_operand_val(op).is_some_and(|v| (0..64).contains(&v))
 }
 
 /// FNV-1a hash 用于将 check kind 名称映射到唯一整数 ID。
@@ -1348,7 +1348,7 @@ fn may_trap(kind: &InstKind) -> bool {
             op: BinOp::Div | BinOp::Mod,
             r,
             ..
-        } => !int_operand_val(r).map_or(false, |v| v != 0),
+        } => !int_operand_val(r).is_some_and(|v| v != 0),
         _ => false,
     }
 }
@@ -2224,7 +2224,9 @@ fn vrp_value_eq_range(
     known_names: &HashSet<String>,
 ) -> Option<VrpRange> {
     for (value, other) in [(l, r), (r, l)] {
-        let (Operand::Var(v), Operand::Int(constant) | Operand::IntTy(constant, _)) = (value, other) else {
+        let (Operand::Var(v), Operand::Int(constant) | Operand::IntTy(constant, _)) =
+            (value, other)
+        else {
             continue;
         };
         if matches!(v.ty, Type::Bool) {
@@ -2586,8 +2588,16 @@ fn vrp_masked_alias(
             continue;
         };
         let mask = match (l, r) {
-            (Operand::Var(v), Operand::Int(mask) | Operand::IntTy(mask, _)) if v.name() == src_name => Some(*mask),
-            (Operand::Int(mask) | Operand::IntTy(mask, _), Operand::Var(v)) if v.name() == src_name => Some(*mask),
+            (Operand::Var(v), Operand::Int(mask) | Operand::IntTy(mask, _))
+                if v.name() == src_name =>
+            {
+                Some(*mask)
+            },
+            (Operand::Int(mask) | Operand::IntTy(mask, _), Operand::Var(v))
+                if v.name() == src_name =>
+            {
+                Some(*mask)
+            },
             _ => None,
         };
         if let Some(mask) = mask {
@@ -2924,8 +2934,16 @@ fn vrp_alias_source_ranges(
                 r,
             }) => {
                 let mask = match (l, r) {
-                    (Operand::Var(v), Operand::Int(mask) | Operand::IntTy(mask, _)) if v.name() == src_name => Some(*mask),
-                    (Operand::Int(mask) | Operand::IntTy(mask, _), Operand::Var(v)) if v.name() == src_name => Some(*mask),
+                    (Operand::Var(v), Operand::Int(mask) | Operand::IntTy(mask, _))
+                        if v.name() == src_name =>
+                    {
+                        Some(*mask)
+                    },
+                    (Operand::Int(mask) | Operand::IntTy(mask, _), Operand::Var(v))
+                        if v.name() == src_name =>
+                    {
+                        Some(*mask)
+                    },
                     _ => None,
                 };
                 let Some(mask) = mask else {
@@ -3298,7 +3316,9 @@ fn vrp_wrapping_bin_ranges(
     }
     let (value, constant, subtract) = match (op, l, r) {
         (BinOp::Add, Operand::Var(_), Operand::Int(_) | Operand::IntTy(..))
-        | (BinOp::Sub, Operand::Var(_), Operand::Int(_) | Operand::IntTy(..)) => (l, r, op == BinOp::Sub),
+        | (BinOp::Sub, Operand::Var(_), Operand::Int(_) | Operand::IntTy(..)) => {
+            (l, r, op == BinOp::Sub)
+        },
         (BinOp::Add, Operand::Int(_) | Operand::IntTy(..), Operand::Var(_)) => (r, l, false),
         _ => return None,
     };
@@ -3409,8 +3429,12 @@ fn vrp_bin_range(
     let (a, b) = vrp_bin_operands(l, r, m, dest_ty)?;
     let (a, b) = match op {
         BinOp::And => match (l, r) {
-            (Operand::Var(_), Operand::Int(c) | Operand::IntTy(c, _)) => (a, VrpRange::point(mask_to_type(*c, dest_ty))),
-            (Operand::Int(c) | Operand::IntTy(c, _), Operand::Var(_)) => (VrpRange::point(mask_to_type(*c, dest_ty)), b),
+            (Operand::Var(_), Operand::Int(c) | Operand::IntTy(c, _)) => {
+                (a, VrpRange::point(mask_to_type(*c, dest_ty)))
+            },
+            (Operand::Int(c) | Operand::IntTy(c, _), Operand::Var(_)) => {
+                (VrpRange::point(mask_to_type(*c, dest_ty)), b)
+            },
             _ => (a, b),
         },
         _ => (a, b),
@@ -3425,7 +3449,8 @@ fn vrp_bin_range(
                     (Operand::Var(lv), Operand::Var(rv)) => {
                         !is_unsigned_ty(&lv.ty) && !is_unsigned_ty(&rv.ty)
                     },
-                    (Operand::Var(v), Operand::Int(_) | Operand::IntTy(..)) | (Operand::Int(_) | Operand::IntTy(..), Operand::Var(v)) => {
+                    (Operand::Var(v), Operand::Int(_) | Operand::IntTy(..))
+                    | (Operand::Int(_) | Operand::IntTy(..), Operand::Var(v)) => {
                         !is_unsigned_ty(&v.ty)
                     },
                     _ => false,
@@ -3712,7 +3737,8 @@ fn vrp_refine_cmp(
         },
         (BinOp::EqEq, false) | (BinOp::Ne, true) => {
             for (value, other) in [(l, r), (r, l)] {
-                let (Operand::Var(v), Operand::Int(c) | Operand::IntTy(c, _)) = (value, other) else {
+                let (Operand::Var(v), Operand::Int(c) | Operand::IntTy(c, _)) = (value, other)
+                else {
                     continue;
                 };
                 let Some(base) = vrp_operand_range(value, m) else {
@@ -5663,10 +5689,8 @@ pub fn gvn(func: &mut Function) -> bool {
                     continue;
                 };
                 // `shape` 马上被 move 进 `ValueNumber`，内存读那一问要在 move 之前算。
-                let is_memory_read = matches!(
-                    &shape,
-                    ValKey::Load(_) | ValKey::Member(..) | ValKey::Index(..)
-                );
+                let is_memory_read =
+                    matches!(&shape, ValKey::Load(_) | ValKey::Member(..) | ValKey::Index(..));
                 let key = ValueNumber {
                     shape,
                     res: type_tag_of(&dest.ty).unwrap_or_default(),
@@ -9199,7 +9223,8 @@ void cast_ge_reachable(unsigned int s)
     }
 
     #[test]
-    fn gvn_respects_fenv_access_for_float_expressions() {        let mk = || {
+    fn gvn_respects_fenv_access_for_float_expressions() {
+        let mk = || {
             let span = span();
             let mut f = Function::new("g".into(), Type::Double, span.clone());
             let x = sv("x", 0, Type::Double);
@@ -9996,7 +10021,6 @@ void cast_ge_reachable(unsigned int s)
         }
     }
 
-
     /// 🔴 `D963` 正面本：常量传播替掉一枚变量时**必须带走那一枚变量的 SSA 类型**。
     /// 现量（`DCC_SSA_IR_DUMP=1`，`-std=gnu23 -O2`）：`unsigned long u = (unsigned long)(char)-1; u > 1000UL`
     /// ⇒ `_tbin_3 = Bin { op: Gt, l: IntTy(18446744073709551615, ULong), r: Int(1000) }`。
@@ -10009,7 +10033,12 @@ void cast_ge_reachable(unsigned int s)
         let mut hit = None;
         for b in f.blocks.values() {
             for i in &b.insts {
-                if let InstKind::Bin { op: BinOp::Gt, l, r } = &i.kind {
+                if let InstKind::Bin {
+                    op: BinOp::Gt,
+                    l,
+                    r,
+                } = &i.kind
+                {
                     hit = Some((l.clone(), r.clone()));
                 }
             }
@@ -10019,7 +10048,10 @@ void cast_ge_reachable(unsigned int s)
             matches!(&l, Operand::IntTy(v, Type::ULong) if *v == 18446744073709551615i128),
             "被替掉的 `u` 必须带着它自己的 `unsigned long`：{l:?}"
         );
-        assert!(matches!(&r, Operand::Int(1000)), "`1000UL` 那一枚仍走无类型那臂（量级规则 = 🟢 `D960`）：{r:?}");
+        assert!(
+            matches!(&r, Operand::Int(1000)),
+            "`1000UL` 那一枚仍走无类型那臂（量级规则 = 🟢 `D960`）：{r:?}"
+        );
     }
 
     /// 🔴 `D963` 反面本：新那一形**只碰整数类**——指针与 `long double` 那一圈一枚都不许被换成整数常量
@@ -10031,7 +10063,10 @@ void cast_ge_reachable(unsigned int s)
         let mut eq = None;
         for b in f.blocks.values() {
             for i in &b.insts {
-                if let InstKind::Bin { op: BinOp::EqEq, l, .. } = &i.kind {
+                if let InstKind::Bin {
+                    op: BinOp::EqEq, l, ..
+                } = &i.kind
+                {
                     eq = Some(l.clone());
                 }
             }
@@ -10045,18 +10080,22 @@ void cast_ge_reachable(unsigned int s)
         let mut ld = None;
         for b in g.blocks.values() {
             for i in &b.insts {
-                if let InstKind::Call { callee, args, .. } = &i.kind {
-                    if let Operand::SymAddr(n, _) = callee {
-                        if n == "g" {
-                            ld = args.first().cloned();
-                        }
+                if let InstKind::Call {
+                    callee: Operand::SymAddr(n, _),
+                    args,
+                    ..
+                } = &i.kind
+                {
+                    if n == "g" {
+                        ld = args.first().cloned();
                     }
                 }
             }
         }
         let ld = ld.expect("应有对 g 的调用");
         assert!(
-            matches!(&ld, Operand::Var(v) if matches!(v.ty, Type::LongDouble)) || matches!(&ld, Operand::Float(..)),
+            matches!(&ld, Operand::Var(v) if matches!(v.ty, Type::LongDouble))
+                || matches!(&ld, Operand::Float(..)),
             "`long double` 实参不得被换成整数常量：{ld:?}"
         );
     }
@@ -10074,21 +10113,44 @@ void cast_ge_reachable(unsigned int s)
             .filter(|l| !l.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
             .join("\n");
-        assert_eq!(code_only.matches("*o = Operand::IntTy(*c, v.ty.clone());").count(), 1,
-                   "生产位只许 `replace_op` 那一处");
-        assert_eq!(code_only.matches("fn int_operand_val(").count(), 1, "整数常量两形的读者只许一座");
+        assert_eq!(
+            code_only
+                .matches("*o = Operand::IntTy(*c, v.ty.clone());")
+                .count(),
+            1,
+            "生产位只许 `replace_op` 那一处"
+        );
+        assert_eq!(
+            code_only.matches("fn int_operand_val(").count(),
+            1,
+            "整数常量两形的读者只许一座"
+        );
         // 同步 origin/main 之后是 47 枚：那批 C 侧新读数（VRP 的 `(Var, Int)` 一族、
         // SCCP 的 switch/条件改写、GVN 的值编号）原先只认无类型那形 ⇒ SCCP 之后第二轮
         // VRP 看不见 `IntTy(-6)`，8 枚 `vrp_folds_*` 各留一次 `link_error`。逐枚把两形
         // 并列写回（`Int` 单独出现的构造位不动），计数因此从 8 涨到 47。
-        assert_eq!(code_only.matches("Operand::IntTy(").count(), 47,
-                   "带类型那形的出现次数变了 ⇒ 逐枚点名重核（不留没量到的读者）");
+        assert_eq!(
+            code_only.matches("Operand::IntTy(").count(),
+            47,
+            "带类型那形的出现次数变了 ⇒ 逐枚点名重核（不留没量到的读者）"
+        );
         // 分裂拼接：这一枚针自己就带着被寻的那串字面，写成一句会自我命中（🟢 `D966` 那轮的课）
-        let dump_needle = ["Operand::Int(i) | Operand::IntTy(i, _) => format!(", "\"#i{i}", "\")"].concat();
-        assert!(code_only.contains(dump_needle.as_str()),
-                "IR 汇印必须两形同文本（别站的印本靠这一枚）");
+        let dump_needle = [
+            "Operand::Int(i) | Operand::IntTy(i, _) => format!(",
+            "\"#i{i}",
+            "\")",
+        ]
+        .concat();
+        assert!(
+            code_only.contains(dump_needle.as_str()),
+            "IR 汇印必须两形同文本（别站的印本靠这一枚）"
+        );
         let ir = include_str!("ir.rs");
-        assert_eq!(ir.matches("IntTy(i128, Type),").count(), 1, "变体声明只许一处（`src/ssa/ir.rs`）");
+        assert_eq!(
+            ir.matches("IntTy(i128, Type),").count(),
+            1,
+            "变体声明只许一处（`src/ssa/ir.rs`）"
+        );
     }
 
     /// 🔴 `D963` 的尺架：解析 + 降级 + SSA + SCCP，交回那张 SSA 图（上面三本共用）。
@@ -10176,5 +10238,4 @@ void cast_ge_reachable(unsigned int s)
         assert_eq!(calls.len(), 1, "共享叶子只能被收集一次（不去重时是 2^20 条路径）");
         assert_eq!(calls[0], "leaf");
     }
-
 }

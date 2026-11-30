@@ -181,8 +181,7 @@ impl Riscv64Codegen {
             | (((offset >> 3) & 0x7) as u16) << 10
             | ((rs1_prime & 7) as u16) << 7
             | (((offset >> 6) & 3) as u16) << 5
-            | ((rd_prime & 7) as u16) << 2
-            | 0x00;
+            | ((rd_prime & 7) as u16) << 2;
         self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw16(insn));
     }
 
@@ -194,8 +193,7 @@ impl Riscv64Codegen {
             | (((offset >> 3) & 0x7) as u16) << 10
             | ((rs1_prime & 7) as u16) << 7
             | (((offset >> 6) & 3) as u16) << 5
-            | ((rs2_prime & 7) as u16) << 2
-            | 0x00;
+            | ((rs2_prime & 7) as u16) << 2;
         self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw16(insn));
     }
 

@@ -153,10 +153,7 @@ fn dcc_result(fixture: &Path, dir: &Path) -> Result<RunResult, String> {
     // 新牙在修好的那一版上根本不会被跑到)。汇总口径由 [`check_group`] 负责, 判据不变:
     // 这一枚仍然计为失败。
     if !compile.status.success() {
-        return Err(format!(
-            "dcc -c 失败: {}",
-            String::from_utf8_lossy(&compile.stderr).trim()
-        ));
+        return Err(format!("dcc -c 失败: {}", String::from_utf8_lossy(&compile.stderr).trim()));
     }
     let exe = dir.join("dcc.bin");
     let mut link = Command::new("g++");
@@ -167,10 +164,7 @@ fn dcc_result(fixture: &Path, dir: &Path) -> Result<RunResult, String> {
     }
     let link = link.output().expect("run g++ link");
     if !link.status.success() {
-        return Err(format!(
-            "链接 dcc 产物失败: {}",
-            String::from_utf8_lossy(&link.stderr).trim()
-        ));
+        return Err(format!("链接 dcc 产物失败: {}", String::from_utf8_lossy(&link.stderr).trim()));
     }
     let run = Command::new(&exe).output().expect("run dcc binary");
     Ok(RunResult {
@@ -201,7 +195,7 @@ fn check_one(fixture: &Path) -> Option<String> {
         Err(msg) => {
             let _ = fs::remove_dir_all(&dir);
             return Some(format!("{name}: {msg}"));
-        }
+        },
     };
     let _ = fs::remove_dir_all(&dir);
     if want.code != got.code {

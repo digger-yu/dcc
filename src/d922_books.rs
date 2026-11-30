@@ -4,7 +4,10 @@
 
 /// 档位读者：只换 `is_c23` 一枚旗，余按 `ParseOptions::default()`。
 fn d922_read(src: &str, c23: bool) -> Vec<(char, u32, u32, String)> {
-    let opts = crate::parser::ParseOptions { is_c23: c23, ..Default::default() };
+    let opts = crate::parser::ParseOptions {
+        is_c23: c23,
+        ..Default::default()
+    };
     let (_p, ds) = crate::parser::parse_with_opts(src.as_bytes(), "t.c", opts);
     ds.iter()
         .map(|d| {
@@ -27,55 +30,168 @@ fn d922_has(got: &[(char, u32, u32, String)], needle: &str) -> bool {
 #[test]
 fn d922_tag_redefinition_matches_gcc() {
     let cases: &[(&str, &str, usize, usize, &str)] = &[
-
-        ("G1", "struct S { int a; }; struct S { int a; };", 0usize, 2usize, "redefinition of ‘struct S’"),
-
-        ("G2", "union U { int a; }; union U { int a; };", 0usize, 2usize, "redefinition of ‘union U’"),
-
+        (
+            "G1",
+            "struct S { int a; }; struct S { int a; };",
+            0usize,
+            2usize,
+            "redefinition of ‘struct S’",
+        ),
+        (
+            "G2",
+            "union U { int a; }; union U { int a; };",
+            0usize,
+            2usize,
+            "redefinition of ‘union U’",
+        ),
         ("G3", "enum E { A }; enum E { A };", 0usize, 4usize, "redeclaration of ‘enum E’"),
-
-        ("G4", "struct S { int a; } v; struct S { int a; } v;", 0usize, 4usize, "redefinition of ‘struct S’"),
-
-        ("G5", "typedef struct S { int a; } T; typedef struct S { int a; } T;", 0usize, 4usize, "redefinition of ‘struct S’"),
-
-        ("G6", "struct S { int a; }; struct S { int b; };", 2usize, 2usize, "redefinition of ‘struct S’"),
-
-        ("G7", "struct S { int a; }; struct S s; struct S { int a; };", 0usize, 2usize, "redefinition of ‘struct S’"),
-
-        ("G8", "struct S; struct S { int a; }; struct S { int a; };", 0usize, 2usize, "redefinition of ‘struct S’"),
-
-        ("G10", "void f(void){ struct L { int a; }; } void g(void){ struct L { int a; }; }", 0usize, 0usize, ""),
-
-        ("G11", "struct S { int a; }; struct S { int a; } v;", 0usize, 2usize, "redefinition of ‘struct S’"),
-
-        ("G12", "struct S { int a; } v; struct S { int a; };", 0usize, 2usize, "redefinition of ‘struct S’"),
-
-        ("G13", "struct S { int a; }; typedef struct S S; typedef struct S S;", 0usize, 0usize, ""),
-
-        ("G14", "struct O { struct I { int x; } i; }; struct I { int y; };", 2usize, 2usize, "redefinition of ‘struct I’"),
-
-        ("G15", "struct S { int a; }; const struct S { int a; } w;", 0usize, 2usize, "redefinition of ‘struct S’"),
-
-        ("G16", "union U { int a; }; union U { int a; } u;", 0usize, 2usize, "redefinition of ‘union U’"),
-
-        ("G17", "enum E { A }; enum E e; enum E { A };", 0usize, 4usize, "redeclaration of ‘enum E’"),
-
-        ("G18", "struct S { int a; }; struct S { int a; }; struct S { int a; };", 0usize, 4usize, "redefinition of ‘struct S’"),
-
-        ("H1", "struct S { int a; }; struct S { int a; }; struct S v; struct S v;", 0usize, 2usize, "redefinition of ‘struct S’"),
-
-        ("H2", "struct S; struct S v; struct S { int a; }; struct S v;", 0usize, 0usize, ""),
-
-        ("H3", "union U { int a; } u; union U { int a; } u;", 0usize, 4usize, "redefinition of ‘union U’"),
-
-        ("H4", "struct S { int a; } v; const struct S { int a; } v;", 2usize, 4usize, "redefinition of ‘struct S’"),
-
-        ("H5", "struct S { int a; }; struct S { int a; } v; struct S v;", 0usize, 2usize, "redefinition of ‘struct S’"),
-
-        ("H7", "struct S { int a; } v; struct S { int b; } v;", 4usize, 4usize, "redefinition of ‘struct S’"),
-
-        ("H8", "union U { int a; } u; union U { int b; } u;", 4usize, 4usize, "redefinition of ‘union U’"),
-
+        (
+            "G4",
+            "struct S { int a; } v; struct S { int a; } v;",
+            0usize,
+            4usize,
+            "redefinition of ‘struct S’",
+        ),
+        (
+            "G5",
+            "typedef struct S { int a; } T; typedef struct S { int a; } T;",
+            0usize,
+            4usize,
+            "redefinition of ‘struct S’",
+        ),
+        (
+            "G6",
+            "struct S { int a; }; struct S { int b; };",
+            2usize,
+            2usize,
+            "redefinition of ‘struct S’",
+        ),
+        (
+            "G7",
+            "struct S { int a; }; struct S s; struct S { int a; };",
+            0usize,
+            2usize,
+            "redefinition of ‘struct S’",
+        ),
+        (
+            "G8",
+            "struct S; struct S { int a; }; struct S { int a; };",
+            0usize,
+            2usize,
+            "redefinition of ‘struct S’",
+        ),
+        (
+            "G10",
+            "void f(void){ struct L { int a; }; } void g(void){ struct L { int a; }; }",
+            0usize,
+            0usize,
+            "",
+        ),
+        (
+            "G11",
+            "struct S { int a; }; struct S { int a; } v;",
+            0usize,
+            2usize,
+            "redefinition of ‘struct S’",
+        ),
+        (
+            "G12",
+            "struct S { int a; } v; struct S { int a; };",
+            0usize,
+            2usize,
+            "redefinition of ‘struct S’",
+        ),
+        (
+            "G13",
+            "struct S { int a; }; typedef struct S S; typedef struct S S;",
+            0usize,
+            0usize,
+            "",
+        ),
+        (
+            "G14",
+            "struct O { struct I { int x; } i; }; struct I { int y; };",
+            2usize,
+            2usize,
+            "redefinition of ‘struct I’",
+        ),
+        (
+            "G15",
+            "struct S { int a; }; const struct S { int a; } w;",
+            0usize,
+            2usize,
+            "redefinition of ‘struct S’",
+        ),
+        (
+            "G16",
+            "union U { int a; }; union U { int a; } u;",
+            0usize,
+            2usize,
+            "redefinition of ‘union U’",
+        ),
+        (
+            "G17",
+            "enum E { A }; enum E e; enum E { A };",
+            0usize,
+            4usize,
+            "redeclaration of ‘enum E’",
+        ),
+        (
+            "G18",
+            "struct S { int a; }; struct S { int a; }; struct S { int a; };",
+            0usize,
+            4usize,
+            "redefinition of ‘struct S’",
+        ),
+        (
+            "H1",
+            "struct S { int a; }; struct S { int a; }; struct S v; struct S v;",
+            0usize,
+            2usize,
+            "redefinition of ‘struct S’",
+        ),
+        (
+            "H2",
+            "struct S; struct S v; struct S { int a; }; struct S v;",
+            0usize,
+            0usize,
+            "",
+        ),
+        (
+            "H3",
+            "union U { int a; } u; union U { int a; } u;",
+            0usize,
+            4usize,
+            "redefinition of ‘union U’",
+        ),
+        (
+            "H4",
+            "struct S { int a; } v; const struct S { int a; } v;",
+            2usize,
+            4usize,
+            "redefinition of ‘struct S’",
+        ),
+        (
+            "H5",
+            "struct S { int a; }; struct S { int a; } v; struct S v;",
+            0usize,
+            2usize,
+            "redefinition of ‘struct S’",
+        ),
+        (
+            "H7",
+            "struct S { int a; } v; struct S { int b; } v;",
+            4usize,
+            4usize,
+            "redefinition of ‘struct S’",
+        ),
+        (
+            "H8",
+            "union U { int a; } u; union U { int b; } u;",
+            4usize,
+            4usize,
+            "redefinition of ‘union U’",
+        ),
     ];
     assert_eq!(cases.len(), 24, "四档 SAME 枚数与尺不符");
     for (tag, s, n23, n11, needle) in cases {
@@ -133,7 +249,10 @@ fn d922_tag_identity_is_tiered_and_not_overbroad() {
     }
     // 顶层限定符不同时 🟢 `D899` 那一问抢在本户之前（`H4` 四档 SAME）。
     let h4 = d922_read("struct S { int a; } v; const struct S { int a; } v;", false);
-    assert!(d922_has(&h4, "conflicting type qualifiers for ‘v’"), "D922 H4 qual 抢先: {h4:?}");
+    assert!(
+        d922_has(&h4, "conflicting type qualifiers for ‘v’"),
+        "D922 H4 qual 抢先: {h4:?}"
+    );
     assert!(!d922_has(&h4, "conflicting types for"), "D922 H4 不许被本户抢掉: {h4:?}");
     for src in [
         "struct S { int a; }; struct S { int a; }; struct S v; struct S v;",
@@ -141,8 +260,7 @@ fn d922_tag_identity_is_tiered_and_not_overbroad() {
         "struct S { int a; }; struct S { int a; } v; struct S v;",
     ] {
         let pre = d922_read(src, false);
-        assert!(!d922_has(&pre, "conflicting types for"),
-                "D922 反面锚被过拒: {src} ⇒ {pre:?}");
+        assert!(!d922_has(&pre, "conflicting types for"), "D922 反面锚被过拒: {src} ⇒ {pre:?}");
     }
 }
 
@@ -172,7 +290,10 @@ fn d922_residual_readings_are_pinned_as_measured_with_owners() {
 fn d922_one_seat_two_readers_and_one_roster() {
     let src = include_str!("parser.rs");
     let prod = src.split("\n#[cfg(test)]").next().unwrap_or("");
-    let lines: Vec<&str> = prod.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+    let lines: Vec<&str> = prod
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect();
     let code = lines.join("\n");
     let count = |s: &str| code.matches(s).count();
     let pins: &[(&str, usize)] = &[
@@ -189,13 +310,24 @@ fn d922_one_seat_two_readers_and_one_roster() {
     for (seat, want) in pins {
         assert_eq!(count(seat), *want, "D922 座位计数不齐: {seat}");
     }
-    let seat_body = code.split("fn d922_tag_redefined_pair(").nth(1).unwrap_or("")
-        .split("\n    fn ").next().unwrap_or("");
-    assert!(!seat_body.contains("self.opts.is_c23"),
-            "D922 判据座里不许另立档位门");
-    let body = code.split("fn d896_conflicting(").nth(1).unwrap_or("")
-        .split("\n    fn ").next().unwrap_or("");
-    let a = body.find("if self.d922_tag_redefined_pair(prev, new)").unwrap_or(usize::MAX);
+    let seat_body = code
+        .split("fn d922_tag_redefined_pair(")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n    fn ")
+        .next()
+        .unwrap_or("");
+    assert!(!seat_body.contains("self.opts.is_c23"), "D922 判据座里不许另立档位门");
+    let body = code
+        .split("fn d896_conflicting(")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n    fn ")
+        .next()
+        .unwrap_or("");
+    let a = body
+        .find("if self.d922_tag_redefined_pair(prev, new)")
+        .unwrap_or(usize::MAX);
     let b = body.find("if prev == new {").unwrap_or(usize::MAX);
     assert!(a < b, "D922 判据必须排在 `prev == new` 短路之前");
 }

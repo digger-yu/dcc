@@ -34,11 +34,7 @@ fn builtin_fold_table_widths_run_returns_zero() {
         "compile stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(
-        run_exe(&exe),
-        0,
-        "折叠宽度与种类逐格须与 gcc 同 (非 0 = 失败那行的行号)"
-    );
+    assert_eq!(run_exe(&exe), 0, "折叠宽度与种类逐格须与 gcc 同 (非 0 = 失败那行的行号)");
     let _ = fs::remove_file(exe);
 }
 
@@ -1384,11 +1380,7 @@ fn target_clones_runtime_resolves_to_non_default_variant() {
                 .find_map(|w| w.strip_prefix(&format!("{key}=")))
                 .and_then(|v| v.parse::<i64>().ok())
         };
-        let (delta, has, call) = (
-            field("delta"),
-            field("has_sse42"),
-            field("call"),
-        );
+        let (delta, has, call) = (field("delta"), field("has_sse42"), field("call"));
         let (delta, has, call) = (
             delta.unwrap_or_else(|| panic!("输出里没有 delta=：{text}")),
             has.unwrap_or_else(|| panic!("输出里没有 has_sse42=：{text}")),
@@ -1571,15 +1563,64 @@ fn attr_target_clones_cpu_builtin_is_real_implementation() {
 fn attr_target_clones_cpu_supports_matrix_matches_gcc() {
     /// 宿主 gcc 15.3 (`i386-isas.h`) 与 dcc (`src/semantics.rs::FEATURES`) 都接受的特性名。
     const NAMES: &[&str] = &[
-        "3dnow", "abm", "adx", "aes", "avx", "avx2", "avx512bf16", "avx512bitalg",
-        "avx512bw", "avx512cd", "avx512dq", "avx512f", "avx512ifma",
-        "avx512vbmi", "avx512vbmi2", "avx512vl", "avx512vnni",
-        "avx512vp2intersect", "avx512vpopcntdq", "bmi", "bmi2", "clwb", "clzero",
-        "cmov", "f16c", "fma", "gfni", "ibt", "lm", "lzcnt", "mmx", "movbe",
-        "movdiri", "osxsave", "pclmul", "pku", "popcnt", "rdrnd", "rdseed",
-        "serialize", "sha", "shstk", "sse", "sse2", "sse3", "sse4.1", "sse4.2",
-        "sse4a", "ssse3", "vaes", "vpclmulqdq", "waitpkg", "wbnoinvd", "xop",
-        "xsave", "xsavec", "xsaveopt", "xsaves",
+        "3dnow",
+        "abm",
+        "adx",
+        "aes",
+        "avx",
+        "avx2",
+        "avx512bf16",
+        "avx512bitalg",
+        "avx512bw",
+        "avx512cd",
+        "avx512dq",
+        "avx512f",
+        "avx512ifma",
+        "avx512vbmi",
+        "avx512vbmi2",
+        "avx512vl",
+        "avx512vnni",
+        "avx512vp2intersect",
+        "avx512vpopcntdq",
+        "bmi",
+        "bmi2",
+        "clwb",
+        "clzero",
+        "cmov",
+        "f16c",
+        "fma",
+        "gfni",
+        "ibt",
+        "lm",
+        "lzcnt",
+        "mmx",
+        "movbe",
+        "movdiri",
+        "osxsave",
+        "pclmul",
+        "pku",
+        "popcnt",
+        "rdrnd",
+        "rdseed",
+        "serialize",
+        "sha",
+        "shstk",
+        "sse",
+        "sse2",
+        "sse3",
+        "sse4.1",
+        "sse4.2",
+        "sse4a",
+        "ssse3",
+        "vaes",
+        "vpclmulqdq",
+        "waitpkg",
+        "wbnoinvd",
+        "xop",
+        "xsave",
+        "xsavec",
+        "xsaveopt",
+        "xsaves",
     ];
     let src = include_str!("../fixtures/c/attr_target_clones_cpu_matrix.c");
     assert_eq!(NAMES.len(), 58, "交集名字表本身要按数量钉住（夹具头写着 58 个）");

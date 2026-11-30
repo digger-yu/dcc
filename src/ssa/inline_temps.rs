@@ -45,10 +45,13 @@ fn expr_nodes(expr: &Expr) -> usize {
         Expr::Index { arr, idx, .. } => 1usize
             .saturating_add(expr_nodes(arr))
             .saturating_add(expr_nodes(idx)),
-        Expr::Call { callee, args, .. } => args.iter().fold(1usize, |n, arg| {
-            n.saturating_add(expr_nodes(arg))
-        }).saturating_add(expr_nodes(callee)),
-        Expr::Cond { cond, then_, else_, .. } => 1usize
+        Expr::Call { callee, args, .. } => args
+            .iter()
+            .fold(1usize, |n, arg| n.saturating_add(expr_nodes(arg)))
+            .saturating_add(expr_nodes(callee)),
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => 1usize
             .saturating_add(expr_nodes(cond))
             .saturating_add(expr_nodes(then_))
             .saturating_add(expr_nodes(else_)),
@@ -60,7 +63,9 @@ fn expr_nodes(expr: &Expr) -> usize {
                 n.saturating_add(expr_nodes(value))
             })
         },
-        Expr::AsmExpr { outputs, inputs, .. } => outputs
+        Expr::AsmExpr {
+            outputs, inputs, ..
+        } => outputs
             .iter()
             .chain(inputs.iter())
             .fold(1usize, |n, value| n.saturating_add(expr_nodes(value))),
@@ -533,10 +538,7 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
                 if nodes > MAX_INLINE_EXPR_NODES {
                     inlineable = false;
                     if std::env::var_os("DCC_DBG_MEM").is_some() {
-                        eprintln!(
-                            "DBGINLINE cap fn={} ssa={} nodes={nodes}",
-                            func.name, ssa_name
-                        );
+                        eprintln!("DBGINLINE cap fn={} ssa={} nodes={nodes}", func.name, ssa_name);
                     }
                 } else {
                     if let Some(info) = chain.as_mut() {
@@ -751,7 +753,9 @@ mod tests {
                 },
                 span: Span::point("", 0, 0),
             });
-            bb.term = Terminator::Ret { val: Some(Operand::Int(0)) };
+            bb.term = Terminator::Ret {
+                val: Some(Operand::Int(0)),
+            };
         }
         let plan = plan_inlined_temps(&f);
         assert!(
@@ -791,21 +795,20 @@ mod tests {
                 });
             }
             bb.term = Terminator::Ret {
-                val: Some(Operand::Var(v(
-                    &format!("_t{}", count - 1),
-                    count as u32,
-                ))),
+                val: Some(Operand::Var(v(&format!("_t{}", count - 1), count as u32))),
             };
         }
 
         let plan = plan_inlined_temps(&f);
         let first_over = (MAX_INLINE_EXPR_NODES - 1) / 2;
         assert!(matches!(
-            plan.subst.get(&format!("_t{}.{}", first_over - 1, first_over)),
+            plan.subst
+                .get(&format!("_t{}.{}", first_over - 1, first_over)),
             Some(Some(_))
         ));
         assert!(matches!(
-            plan.subst.get(&format!("_t{}.{}", first_over, first_over + 1)),
+            plan.subst
+                .get(&format!("_t{}.{}", first_over, first_over + 1)),
             Some(&None)
         ));
         assert!(plan.kept_temp_bases.contains(&format!("_t{first_over}")));

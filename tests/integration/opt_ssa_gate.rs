@@ -1145,11 +1145,11 @@ fn rhs_stage_fallback_exercises_both_paths_and_never_e1135() {
         &["-O2"],
         &[("DCC_STAGE_PROBE", "1")],
     );
-    let fb: Vec<&str> = diag.lines().filter(|l| l.starts_with("STAGE-FALLBACK ")).collect();
-    assert!(
-        !diag.contains("E1135"),
-        "右操作数取不到号仍然报错 —— 退路没接上：\n{diag}"
-    );
+    let fb: Vec<&str> = diag
+        .lines()
+        .filter(|l| l.starts_with("STAGE-FALLBACK "))
+        .collect();
+    assert!(!diag.contains("E1135"), "右操作数取不到号仍然报错 —— 退路没接上：\n{diag}");
     assert!(
         fb.iter().any(|l| l.ends_with("dead-dst")),
         "夹具没走到「拿 dst 那份死副本」这条退路（本用例成了空跑）。读数={fb:?}\ndiag={diag}"
@@ -1178,8 +1178,14 @@ fn rhs_stage_rcx_borrow_leaves_the_stack_balanced() {
         &["-O2"],
         &[],
     );
-    let pushes = asm.lines().filter(|l| l.trim_start().starts_with("push ")).count();
-    let pops = asm.lines().filter(|l| l.trim_start().starts_with("pop ")).count();
+    let pushes = asm
+        .lines()
+        .filter(|l| l.trim_start().starts_with("push "))
+        .count();
+    let pops = asm
+        .lines()
+        .filter(|l| l.trim_start().starts_with("pop "))
+        .count();
     assert!(pushes > 0, "夹具里没有成对的暂存窗口，本用例空跑：push={pushes}");
     assert_eq!(
         pushes, pops,
@@ -1417,7 +1423,8 @@ fn c_complex_to_scalar_component_loads_are_emitted() {
     for func in ["decl_ld_from_dbl", "assign_ld_from_dbl"] {
         let body = gate_fn_body(&asm, func);
         assert!(
-            gate_body_has("movsd", "%xmm0, (%rsp)", &body) && gate_body_has("fldl", "(%rsp)", &body),
+            gate_body_has("movsd", "%xmm0, (%rsp)", &body)
+                && gate_body_has("fldl", "(%rsp)", &body),
             "{func} 缺 SSE→x87 的换轨那一步 —— `long double` 目标会存 -nan：\n{body}"
         );
     }

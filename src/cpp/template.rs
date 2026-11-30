@@ -121,7 +121,9 @@ pub fn split_template_id_segment(seg: &str) -> (&str, Option<&str>) {
             _ => {},
         }
     }
-    let Some(gt) = close else { return (seg.trim(), None) };
+    let Some(gt) = close else {
+        return (seg.trim(), None);
+    };
     // `<...>` 之后除空白不能有别的 (`A<B> x` 不是一个类名段)。
     if !seg[gt + 1..].trim().is_empty() {
         return (seg.trim(), None);
@@ -351,7 +353,7 @@ impl TemplateDecl {
                 }
                 s.push_str("):");
                 s.push_str(&type_key(ret));
-            }
+            },
             // D374: 运算符模板的身份是「名字 + 函数类型」, 与 FreeFn 同形
             // ([over.load]); 掉进 `_` 会让 `operator*` 的两条声明按退化指纹互并。
             CppDecl::OperatorFn {
@@ -391,7 +393,9 @@ fn fn_decl_param_types(decl: &CppDecl) -> Option<Vec<MangleType>> {
         | CppDecl::MemberFn { params, .. }
         | CppDecl::Ctor { params, .. }
         | CppDecl::OperatorFn {
-            class: None, params, ..
+            class: None,
+            params,
+            ..
         } => Some(params.iter().map(|(_, ty)| ty.clone()).collect()),
         _ => None,
     }
@@ -441,7 +445,7 @@ fn decl_param_defaults_mut(decl: &mut CppDecl) -> Option<&mut Vec<ParamDefault>>
 }
 
 /// D387: 只补缺位。长度不齐 (= 两份表指的不是同一张形参表) 时整份跳过 —— 宁可不并。
-fn merge_missing_defaults(dst: &mut Vec<ParamDefault>, src: &[ParamDefault]) {
+fn merge_missing_defaults(dst: &mut [ParamDefault], src: &[ParamDefault]) {
     if dst.len() != src.len() {
         return;
     }
@@ -503,16 +507,16 @@ pub enum PatternArg {
     /// 自己的一层 ([`MangleType::Qualified`]): `const T*` 的 const 属于**所指**,
     /// `T* const` 的 const 属于指针自身 —— 并成一格就让这两条偏特化塌成同一个模式
     /// (实测 g++ 对 `Q<const int*>` 给 `T*` 那一支、对 `Q<int* const>` 给 `const T`)。
-    Cv {
-        cv: CvBits,
-        to: Box<PatternArg>,
-    },
+    Cv { cv: CvBits, to: Box<PatternArg> },
     /// 具体类型模式: 存的是 [`type_key`] 形态的键 (`int` / `void` / `Foo` / `n5`)
     Concrete(String),
     /// 非类型字面量模式 (`true` / `false` / `4`)
     Const(i64),
     /// **特化模式**: 主模板 `primary` 带 `args` 个模式实参
-    Spec { primary: String, args: Vec<PatternArg> },
+    Spec {
+        primary: String,
+        args: Vec<PatternArg>,
+    },
     /// D334: 末段的**形参包展开** (`Nrest...` / `Ts...`)。`...` 不是类型语法,
     /// 交给 `MangleType::parse` 只会退化成一枚 identifier, 于是偏特化退回旧文本
     /// 通道、静默不选, 类内 `static constexpr` 初值折不出值 (GCC configure 的
@@ -566,9 +570,9 @@ fn find_lt_at_depth0(bytes: &[u8]) -> Option<usize> {
 fn is_pattern_ident_chars(s: &str) -> bool {
     let mut bytes = s.as_bytes().iter();
     match bytes.next() {
-        Some(&b'_') | Some(b'a'..=b'z') | Some(b'A'..=b'Z') => {
-            s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')
-        },
+        Some(&b'_') | Some(b'a'..=b'z') | Some(b'A'..=b'Z') => s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':'),
         _ => false,
     }
 }
@@ -617,10 +621,7 @@ fn parse_pattern_arg(raw: &str, param_names: &[String]) -> Option<PatternArg> {
         if rest.is_empty() {
             return None;
         }
-        return Some(PatternArg::Pack(Box::new(parse_pattern_arg(
-            rest,
-            param_names,
-        )?)));
+        return Some(PatternArg::Pack(Box::new(parse_pattern_arg(rest, param_names)?)));
     }
     // 指针 / 引用后缀: `T*`、`int *`、`T&`、`T&&`
     if let Some(rest) = s.strip_suffix('*') {
@@ -629,16 +630,10 @@ fn parse_pattern_arg(raw: &str, param_names: &[String]) -> Option<PatternArg> {
     // D311: `&&` 必须先于 `&` 判 —— 反过来时 `T&&` 会被剥成 `T&` 再套两层 `Ref`,
     // 而 `Ref(Ref(_))` 匹配不上任何真实类型 ([dcl.ref]/9 之后根本没有「引用的引用」)。
     if let Some(rest) = s.strip_suffix("&&") {
-        return Some(PatternArg::RvalueRef(Box::new(parse_pattern_arg(
-            rest,
-            param_names,
-        )?)));
+        return Some(PatternArg::RvalueRef(Box::new(parse_pattern_arg(rest, param_names)?)));
     }
     if let Some(rest) = s.strip_suffix('&') {
-        return Some(PatternArg::Ref(Box::new(parse_pattern_arg(
-            rest,
-            param_names,
-        )?)));
+        return Some(PatternArg::Ref(Box::new(parse_pattern_arg(rest, param_names)?)));
     }
     // D576 [dcl.type.cv]: 走到这里说明**这一层**没有指针/引用后缀, 于是剩下的
     // `const` / `volatile` (前置 `const T` 或后置 `T const`) 就是这一层的顶层 cv。
@@ -990,8 +985,7 @@ pub struct TemplateRegistry {
     /// 身份单源性: 键就是 `instantiated_class_name` 的产物, 值就是当次算 `key_for`
     /// 用的实参表, 与 `type_key`/`key_for`/`instance_class_name` 同一份口径;
     /// 表只增不改 (`entry().or_insert_with`), 因此不同特化也不可能互相覆盖.
-    pub instance_identity:
-        std::collections::HashMap<String, (String, Vec<MangleType>)>,
+    pub instance_identity: std::collections::HashMap<String, (String, Vec<MangleType>)>,
     /// D440: 实例类名 → 生成它的那个类模板**实际形参名**集合。
     ///
     /// 偏特化存**被选中那枚特化**的形参名, 主模板存主模板的; 全特化没有形参 (空集)。
@@ -1001,8 +995,7 @@ pub struct TemplateRegistry {
     /// `template<typename K, typename V>` 的形参 `K`) 在实例体里被判成依赖,
     /// `std::move (value_type &x)` 永不单态化。作用域实测: 体被走查时形参早已代入,
     /// 唯一可能残留的形参名只能来自生成它的那枚模板 —— 就是本表。
-    pub instance_dep_params:
-        std::collections::HashMap<String, std::collections::HashSet<String>>,
+    pub instance_dep_params: std::collections::HashMap<String, std::collections::HashSet<String>>,
     /// D451: 摊平后的**嵌套实例名** → 产出它的那枚实例类名。
     ///
     /// `hash_map<…>::hash_entry` 一旦按 D301 的 [`nested_instance_name`] 铸成
@@ -1307,12 +1300,7 @@ pub fn type_key(ty: &MangleType) -> String {
             pointee,
             fn_cv,
         } => {
-            format!(
-                "mp_{}{}_{}",
-                fn_cv.sig_suffix(),
-                type_key(class),
-                type_key(pointee)
-            )
+            format!("mp_{}{}_{}", fn_cv.sig_suffix(), type_key(class), type_key(pointee))
         },
         // D215: 成员指针**实参** `&C::m` 的 key。身份是「哪个类的哪个成员」——
         // 成员名必进 key (否则 `&A::f` 与 `&A::g` 同一个实例); 已解析的签名**也**
@@ -1385,14 +1373,14 @@ fn mentions_params(ty: &MangleType, names: &[String], depth: u32) -> bool {
         MangleType::Template { name, args } => {
             names.iter().any(|p| p == name) || args.iter().any(rec)
         },
-        MangleType::TplMember { name, tail: _, .. } => {
+        MangleType::TplMember { name, .. } => {
             // 短名口径与 `Class(_)` 一支保持一致 (限定头名的首段)。
             let head = name.split("::").next().unwrap_or(name);
             names.iter().any(|p| p == name)
                 || names.iter().any(|p| p == head)
                 // D212: 链上**每一段**的实参表都要查 (`traits<C>::init_cast<T>::type`
                 // 的依赖性同时来自 C 与 T), 口径由 `tpl_all_args` 这唯一入口给出。
-                || ty.tpl_all_args().into_iter().flatten().any(|a| rec(a))
+                || ty.tpl_all_args().into_iter().flatten().any(&rec)
             // 链接名是**类作用域**里的名字 ([temp.dep.type]/5), 不是形参:
             // `poly_int_traits<T1>::is_poly` 的 `is_poly` 与主模板形参同名只是巧合,
             // 把它当未绑定形参会让默认实参 `bool is_poly = poly_int_traits<T1>::is_poly`
@@ -1626,11 +1614,7 @@ impl TemplateRegistry {
             // 根本不进注册表, 限定调用点也就无从推导。名字要按**限定**口径登记
             // (`class` 字段就是所属类): 类内声明与类外定义于是同一个键, 后到的
             // 定义覆盖前到的声明 (同一 fingerprint, 见 `register_with_prefix`)。
-            CppDecl::MemberFn {
-                class,
-                name,
-                ..
-            } => {
+            CppDecl::MemberFn { class, name, .. } => {
                 if class.is_empty() {
                     name.clone()
                 } else {
@@ -1664,7 +1648,9 @@ impl TemplateRegistry {
             // sema 的 `build_class_member` / `try_binary_operator_overload`)。
             // 成员运算符模板 (`class: Some`) 不在此列: 它的身份是所属类的成员,
             // 由类实例化随体携带 (`substitute_decl`), 不能当自由函数单态化。
-            CppDecl::OperatorFn { class: None, op, .. } => {
+            CppDecl::OperatorFn {
+                class: None, op, ..
+            } => {
                 format!("operator{}", op.identity_suffix())
             },
             _ => return None,
@@ -1808,7 +1794,12 @@ impl TemplateRegistry {
                 }
             };
             // 定义已给出该形参默认 -> 不覆盖.
-            if td.defaults.get(target).map(|d| d.is_some()).unwrap_or(false) {
+            if td
+                .defaults
+                .get(target)
+                .map(|d| d.is_some())
+                .unwrap_or(false)
+            {
                 continue;
             }
             let d = if rename.is_empty() {
@@ -2082,11 +2073,8 @@ impl TemplateRegistry {
                     return None;
                 }
                 let resolved = self.resolve_args(candidate, &written)?;
-                let signature = free_fn_signature(
-                    &candidate.decl,
-                    &candidate.param_names,
-                    &resolved,
-                )?;
+                let signature =
+                    free_fn_signature(&candidate.decl, &candidate.param_names, &resolved)?;
                 (signature == spec_signature).then(|| candidate.clone())
             })?;
         let resolved = self.resolve_args(&primary, &written)?;
@@ -2183,9 +2171,7 @@ impl TemplateRegistry {
                     .strip_suffix(short)
                     .unwrap_or("")
                     .trim_end_matches("::");
-                if !want.is_empty()
-                    && prefixes.iter().any(|p| *p == want)
-                    && self.has_bare_declaration(short)
+                if !want.is_empty() && prefixes.contains(&want) && self.has_bare_declaration(short)
                 {
                     return short.to_string();
                 }
@@ -2363,7 +2349,10 @@ impl TemplateRegistry {
             },
             MangleType::Function { ret, params } => MangleType::Function {
                 ret: Box::new(self.unfold_instance_type(ret)),
-                params: params.iter().map(|p| self.unfold_instance_type(p)).collect(),
+                params: params
+                    .iter()
+                    .map(|p| self.unfold_instance_type(p))
+                    .collect(),
             },
             MangleType::VariadicPack(p) => {
                 MangleType::VariadicPack(p.iter().map(|t| self.unfold_instance_type(t)).collect())
@@ -2487,7 +2476,12 @@ impl TemplateRegistry {
     /// `params` 是那枚特化的函数形参表。实参文本走 [`Self::written_spec_args`]
     /// 这**同一条**编码器 —— 与 `instance_class_name` / 使用点归一化同一份口径,
     /// 否则使用点写的 `const insn *` 与声明侧编出两个键, 特化永远命中不了。
-    pub fn register_member_expl_spec(&mut self, class: &str, member: &str, params: &[(String, MangleType)]) {
+    pub fn register_member_expl_spec(
+        &mut self,
+        class: &str,
+        member: &str,
+        params: &[(String, MangleType)],
+    ) {
         let Some(seg) = split_qualified_depth0(class).last().copied() else {
             return;
         };
@@ -2532,13 +2526,15 @@ impl TemplateRegistry {
                 let p = self.fold_arg(p, 0);
                 // 调用实参带的是**左值引用层** (推导口径); 形参不是引用时按
                 // [temp.deduct.call]/1 剥掉那一层再比 (同一口径见 `collect_bindings`)。
-                let a0 = if matches!(p, MangleType::Reference { .. } | MangleType::RvalueReference { .. }) {
+                let a0 = if matches!(
+                    p,
+                    MangleType::Reference { .. } | MangleType::RvalueReference { .. }
+                ) {
                     a.clone()
                 } else {
                     match a {
-                        MangleType::Reference { to, .. } | MangleType::RvalueReference { to, .. } => {
-                            (**to).clone()
-                        },
+                        MangleType::Reference { to, .. }
+                        | MangleType::RvalueReference { to, .. } => (**to).clone(),
                         other => other.clone(),
                     }
                 };
@@ -2657,11 +2653,7 @@ impl TemplateRegistry {
                     if !matches!(d, CppDecl::Class(_)) {
                         return None;
                     }
-                    let flat = format!(
-                        "{}{}",
-                        INSTANCE_NAME_PREFIX,
-                        t.name.replace("::", "_")
-                    );
+                    let flat = format!("{}{}", INSTANCE_NAME_PREFIX, t.name.replace("::", "_"));
                     // 实例名 = 前缀 + `_` + 实参键; 必须正好落在分隔符上, 否则
                     // `A_b` 会被 `A` 的前缀吞掉。
                     class_name
@@ -2769,7 +2761,7 @@ impl TemplateRegistry {
                     if user < b_user || (user == b_user && prefix > b_prefix) {
                         best = Some((user, prefix, i, r));
                     }
-                }
+                },
                 None => best = Some((user, prefix, i, r)),
             }
         }
@@ -2826,7 +2818,7 @@ impl TemplateRegistry {
             }
             prefix += 1;
             match self.concrete_param_serves(p, &call_arg_tys[i]) {
-                ConcreteServe::Identity => {}
+                ConcreteServe::Identity => {},
                 ConcreteServe::User => user += 1,
                 // 单候选时这一挡不许开火 (`D497` 那格留的就是它)：没有别的候选可问，
                 // 拒掉就是把「今天能编」升级成硬错，而排序在这一格没有意义。
@@ -2854,8 +2846,8 @@ impl TemplateRegistry {
         }
         let peeled = match param {
             MangleType::Reference { to, .. } | MangleType::RvalueReference { to, .. } => {
-                (&**to).clone()
-            }
+                (**to).clone()
+            },
             other => other.clone(),
         };
         if !matches!(peeled, MangleType::Class(_) | MangleType::Template { .. }) {
@@ -3193,14 +3185,14 @@ impl TemplateRegistry {
     fn fwd_class_params_for_id(&self, name: &str) -> Option<&[TemplateParam]> {
         let canon = self.canonical_name(name);
         let fwd = self.fwd_class_templates.get(short_name(&canon))?;
-        if !fwd.unambiguous()
-            || (fwd.total != usize::MAX && fwd.params.len() != fwd.total)
-        {
+        if !fwd.unambiguous() || (fwd.total != usize::MAX && fwd.params.len() != fwd.total) {
             return None;
         }
-        let prefix = canon.rsplit_once("::").map(|(prefix, _)| prefix).unwrap_or("");
-        (fwd.prefixes.first().map(String::as_str) == Some(prefix))
-            .then_some(fwd.params.as_slice())
+        let prefix = canon
+            .rsplit_once("::")
+            .map(|(prefix, _)| prefix)
+            .unwrap_or("");
+        (fwd.prefixes.first().map(String::as_str) == Some(prefix)).then_some(fwd.params.as_slice())
     }
 
     fn class_template_for_id(&self, name: &str) -> Option<&TemplateDecl> {
@@ -3257,9 +3249,10 @@ impl TemplateRegistry {
                         continue;
                     }
                 }
-                if !args[ai..end].iter().all(|arg| {
-                    self.arg_matches_template_param(param, arg, params, depth + 1)
-                }) {
+                if !args[ai..end]
+                    .iter()
+                    .all(|arg| self.arg_matches_template_param(param, arg, params, depth + 1))
+                {
                     return false;
                 }
                 names.push(param.name.clone());
@@ -3289,7 +3282,11 @@ impl TemplateRegistry {
         true
     }
 
-    fn raw_args_match_template_params(&self, params: &[TemplateParam], args: &[MangleType]) -> bool {
+    fn raw_args_match_template_params(
+        &self,
+        params: &[TemplateParam],
+        args: &[MangleType],
+    ) -> bool {
         let mut ai = 0usize;
         let mut names = Vec::<String>::with_capacity(params.len());
         let mut bound = Vec::<MangleType>::with_capacity(params.len());
@@ -3427,7 +3424,10 @@ impl TemplateRegistry {
             | MangleType::Complex(to)
             | MangleType::Array(to, _)
             | MangleType::ArrayDyn(to, _) => self.raw_non_type_arg_is_closed(to, params),
-            MangleType::Function { ret, params: fn_params } => {
+            MangleType::Function {
+                ret,
+                params: fn_params,
+            } => {
                 self.raw_non_type_arg_is_closed(ret, params)
                     && fn_params
                         .iter()
@@ -3439,9 +3439,9 @@ impl TemplateRegistry {
             },
             MangleType::MemberPtrConst { class, pointee, .. } => {
                 self.raw_non_type_arg_is_closed(class, params)
-                    && pointee.as_ref().is_none_or(|pointee| {
-                        self.raw_non_type_arg_is_closed(pointee, params)
-                    })
+                    && pointee
+                        .as_ref()
+                        .is_none_or(|pointee| self.raw_non_type_arg_is_closed(pointee, params))
             },
             MangleType::DecltypeOf(deferred) => deferred
                 .denoted()
@@ -3489,9 +3489,9 @@ impl TemplateRegistry {
             },
             MangleType::MemberPtrConst { class, pointee, .. } => {
                 self.raw_type_is_materializable(class, depth + 1)
-                    && pointee.as_ref().is_none_or(|pointee| {
-                        self.raw_type_is_materializable(pointee, depth + 1)
-                    })
+                    && pointee
+                        .as_ref()
+                        .is_none_or(|pointee| self.raw_type_is_materializable(pointee, depth + 1))
             },
             MangleType::VariadicPack(items) => items
                 .iter()
@@ -3537,10 +3537,9 @@ impl TemplateRegistry {
                     return true;
                 }
                 match tail.as_slice() {
-                    [link] if link.args.is_empty() => {
-                        self.class_member_constant(name, args, &link.name, 0)
-                            .is_none()
-                    },
+                    [link] if link.args.is_empty() => self
+                        .class_member_constant(name, args, &link.name, 0)
+                        .is_none(),
                     links if links.last().is_some_and(|link| link.args.is_empty()) => self
                         .class_member_chain_constant(name, args, links, 0)
                         .is_none(),
@@ -3555,7 +3554,8 @@ impl TemplateRegistry {
                 if self.qualified_const_value(&normalized).is_some() {
                     return false;
                 }
-                let bare = crate::cpp::sema::elaborated_tag_name(&normalized).unwrap_or(&normalized);
+                let bare =
+                    crate::cpp::sema::elaborated_tag_name(&normalized).unwrap_or(&normalized);
                 params.iter().any(|param| {
                     !param.name.is_empty()
                         && bare
@@ -3630,7 +3630,11 @@ impl TemplateRegistry {
         }
         let td = TemplateDecl {
             name: link.name.clone(),
-            param_names: params.params.iter().map(|param| param.name.clone()).collect(),
+            param_names: params
+                .params
+                .iter()
+                .map(|param| param.name.clone())
+                .collect(),
             defaults: params
                 .params
                 .iter()
@@ -3648,11 +3652,7 @@ impl TemplateRegistry {
         Some(self.fill_slots(&td, &link.name, &folded, depth + 1))
     }
 
-    fn class_member_template_params(
-        &self,
-        class: &ClassDecl,
-        name: &str,
-    ) -> Option<TemplateArgs> {
+    fn class_member_template_params(&self, class: &ClassDecl, name: &str) -> Option<TemplateArgs> {
         self.find_class_member_template_params(class, name, &mut Vec::new(), 0)
     }
 
@@ -3685,13 +3685,11 @@ impl TemplateRegistry {
             let qname = format!("{owner}::{name}");
             if let Some(params) = self.template_indices(&qname).iter().find_map(|&idx| {
                 let td = &self.templates[idx];
-                matches!(
-                    td.decl,
-                    CppDecl::Class(_) | CppDecl::Typedef { .. }
-                )
-                .then(|| TemplateArgs {
-                    params: td.template_params.clone(),
-                    fn_param_defaults: Vec::new(),
+                matches!(td.decl, CppDecl::Class(_) | CppDecl::Typedef { .. }).then(|| {
+                    TemplateArgs {
+                        params: td.template_params.clone(),
+                        fn_param_defaults: Vec::new(),
+                    }
                 })
             }) {
                 return Some(params);
@@ -3786,9 +3784,9 @@ impl TemplateRegistry {
             },
             MangleType::MemberPtrConst { class, pointee, .. } => {
                 self.type_is_materializable(class, depth + 1)
-                    && pointee.as_ref().is_none_or(|pointee| {
-                        self.type_is_materializable(pointee, depth + 1)
-                    })
+                    && pointee
+                        .as_ref()
+                        .is_none_or(|pointee| self.type_is_materializable(pointee, depth + 1))
             },
             MangleType::VariadicPack(items) => items
                 .iter()
@@ -3847,9 +3845,9 @@ impl TemplateRegistry {
                 resolved.push(d);
             } else if i == 0 && args.is_empty() {
                 // 单默认形参模板 `template <typename T = int>` 且无实参
-                match td.defaults.first().cloned().flatten() {
-                    Some(d) => resolved.push(d),
-                    None => return None,
+                {
+                    let d = td.defaults.first().cloned().flatten()?;
+                    resolved.push(d)
                 }
             } else {
                 return None; // 实参不足且无默认值
@@ -3864,10 +3862,8 @@ impl TemplateRegistry {
                 .iter()
                 .map(type_key)
                 .collect();
-            let explicit_keys: Vec<String> = merge_expanded_args(explicit)
-                .iter()
-                .map(type_key)
-                .collect();
+            let explicit_keys: Vec<String> =
+                merge_expanded_args(explicit).iter().map(type_key).collect();
             if resolved_keys != explicit_keys {
                 return None;
             }
@@ -3970,7 +3966,9 @@ impl TemplateRegistry {
                     .collect(),
             },
             MangleType::VariadicPack(ps) => MangleType::VariadicPack(
-                ps.iter().map(|p| self.qualify_pattern_templates(p, ns)).collect(),
+                ps.iter()
+                    .map(|p| self.qualify_pattern_templates(p, ns))
+                    .collect(),
             ),
             other => other.clone(),
         }
@@ -4061,15 +4059,11 @@ impl TemplateRegistry {
             params.clone()
         } else {
             match &td.decl {
-                CppDecl::FreeFn { params, .. } => {
-                    params.iter().map(|(_, t)| t.clone()).collect()
-                },
+                CppDecl::FreeFn { params, .. } => params.iter().map(|(_, t)| t.clone()).collect(),
                 // D376 [temp.deduct.call]: 类外定义的成员函数模板 (`Tpl<A>::m`) 在 AST 里是
                 // `MemberFn` (类内声明那条是 `FreeFn`, D273), 推导看的都是**书写形参表**;
                 // 漏这一臂时 `deduce_for_call` 对实例类名键的候选恒返回 None。
-                CppDecl::MemberFn { params, .. } => {
-                    params.iter().map(|(_, t)| t.clone()).collect()
-                },
+                CppDecl::MemberFn { params, .. } => params.iter().map(|(_, t)| t.clone()).collect(),
                 // D413: 构造函数模板的形参表与自由函数同形，推导同法（[over.match.funcs]/6:
                 // 候选的函数类型就是书写的那张形参表）。
                 CppDecl::Ctor { params, .. } => params.iter().map(|(_, t)| t.clone()).collect(),
@@ -4092,10 +4086,7 @@ impl TemplateRegistry {
         // 按替换失败剔除: 实测 `ns::vec<int> *v; id (v)` 报
         // `no matching function for call to 'id(r_p_t_ns_vec_int)'`。补全只认
         // **精确登记名** (声明侧确有 `ns::vec`), 不猜、也不动已带前缀的写法。
-        let fn_params: Vec<MangleType> = match td
-            .name
-            .rfind("::")
-            .map(|i| td.name[..i].to_string())
+        let fn_params: Vec<MangleType> = match td.name.rfind("::").map(|i| td.name[..i].to_string())
         {
             Some(ns) => fn_params
                 .iter()
@@ -4157,7 +4148,7 @@ impl TemplateRegistry {
                     // 候选 (宁可保守硬拒, 绝不发出缺参调用)。省略段全 Some 后 native 才能逐位补齐。
                     let omitted_ok = !has_pack
                         && td.fn_param_defaults.len() == fn_params.len()
-                        && td.fn_param_defaults.get(pi).map_or(false, |d| d.has_leaf());
+                        && td.fn_param_defaults.get(pi).is_some_and(|d| d.has_leaf());
                     if !omitted_ok {
                         return None;
                     }
@@ -4232,13 +4223,15 @@ impl TemplateRegistry {
         name: &str,
         args: &[MangleType],
     ) -> Option<(usize, Vec<MangleType>)> {
-        self.call_candidates_named(name).into_iter().find_map(|(i, td)| {
-            let r = self.resolve_args(td, args)?;
-            if !self.signature_is_viable(td, &r) {
-                return None;
-            }
-            Some((i, r))
-        })
+        self.call_candidates_named(name)
+            .into_iter()
+            .find_map(|(i, td)| {
+                let r = self.resolve_args(td, args)?;
+                if !self.signature_is_viable(td, &r) {
+                    return None;
+                }
+                Some((i, r))
+            })
     }
 
     /// [`Self::normalize_args`] 的**部分显式实参**形态 (D222, [temp.arg.explicit]/3)。
@@ -4310,8 +4303,7 @@ impl TemplateRegistry {
                 let has_empty_pack = r
                     .iter()
                     .any(|a| matches!(a, MangleType::VariadicPack(v) if v.is_empty()));
-                let all_known: Option<Vec<MangleType>> =
-                    deduce_arg_tys.iter().map(|t| t.clone()).collect();
+                let all_known: Option<Vec<MangleType>> = deduce_arg_tys.iter().cloned().collect();
                 if has_empty_pack && !arg_tys.is_empty() {
                     if let Some(known) = all_known {
                         if let Some(p) = self.normalize_args_partial(name, args, &known) {
@@ -4418,8 +4410,9 @@ impl TemplateRegistry {
     fn class_ref_derives_to_param(&self, param: &MangleType, arg: &MangleType) -> bool {
         fn ref_cv(t: &MangleType) -> Option<crate::cpp::mangle::CvBits> {
             match t {
-                MangleType::Reference { to_cv, .. }
-                | MangleType::RvalueReference { to_cv, .. } => Some(*to_cv),
+                MangleType::Reference { to_cv, .. } | MangleType::RvalueReference { to_cv, .. } => {
+                    Some(*to_cv)
+                },
                 _ => None,
             }
         }
@@ -4437,10 +4430,9 @@ impl TemplateRegistry {
         if !pcv.covers(acv) {
             return false;
         }
-        let (Some(p), Some(a)) = (
-            self.class_identity(peel(param), 0),
-            self.class_identity(peel(arg), 0),
-        ) else {
+        let (Some(p), Some(a)) =
+            (self.class_identity(peel(param), 0), self.class_identity(peel(arg), 0))
+        else {
             return false;
         };
         p.0 != a.0 && self.derives_from(&a, &p.0, 0)
@@ -4630,10 +4622,7 @@ impl TemplateRegistry {
                 }
                 sig.extend(params.iter().map(|(_, t)| t));
             },
-            CppDecl::MemberFn { ret, params, .. }
-            | CppDecl::OperatorFn {
-                ret, params, ..
-            } => {
+            CppDecl::MemberFn { ret, params, .. } | CppDecl::OperatorFn { ret, params, .. } => {
                 sig.push(ret);
                 sig.extend(params.iter().map(|(_, t)| t));
             },
@@ -4743,12 +4732,7 @@ impl TemplateRegistry {
     ///
     /// 失败时保留原树但记下原因 (`pack_expand_error`), 由调用端 (native 后端 /
     /// lower) 硬报错 —— 静默交出去就会在背深处变成莫名的符号错误.
-    fn finish_inst(
-        &mut self,
-        inst: CppDecl,
-        params: &[String],
-        args: &[MangleType],
-    ) -> CppDecl {
+    fn finish_inst(&mut self, inst: CppDecl, params: &[String], args: &[MangleType]) -> CppDecl {
         let (inst, err) = self.finish_inst_pure(inst, params, args);
         if let Some(msg) = err {
             if self.pack_expand_error.is_none() {
@@ -4812,7 +4796,7 @@ impl TemplateRegistry {
             if let CppDecl::Typedef { name, target, .. } = m {
                 // 自指 (`typedef X X;` 前置形态) 折了不改变身份; 目标是**依赖名**时
                 // 折过去只是把一种依赖写法换成另一种 —— 都留给既有路径, 不在这里猜。
-                if type_mentions_name(target, &[name.clone()]) {
+                if type_mentions_name(target, std::slice::from_ref(name)) {
                     continue;
                 }
                 // D(opts-diagnostic): target 是复合类型 (函数指针) 时, 内层可能裸引用
@@ -4829,12 +4813,10 @@ impl TemplateRegistry {
 
     /// 按**类名** (实例名) 在实例缓存里取那枚类体: 成员函数的类作用域就是它。
     fn class_decl_by_name(&self, name: &str) -> Option<crate::cpp::parser::ClassDecl> {
-        self.inst_cache
-            .iter()
-            .find_map(|(_, d)| match d {
-                CppDecl::Class(c) if c.name == name => Some(c.clone()),
-                _ => None,
-            })
+        self.inst_cache.iter().find_map(|(_, d)| match d {
+            CppDecl::Class(c) if c.name == name => Some(c.clone()),
+            _ => None,
+        })
     }
 
     /// M51: 实例化**指定候选**的函数模板 (重载集里的那个下标).
@@ -4849,9 +4831,7 @@ impl TemplateRegistry {
         let canon = self.canonical_name(name);
         let name = canon.as_str();
         let td = self.templates.get(idx)?.clone();
-        if td.name != name
-            || !self.template_decl_args_are_materializable(&td, args, 0)
-        {
+        if td.name != name || !self.template_decl_args_are_materializable(&td, args, 0) {
             return None;
         }
         let folded = self.fold_args(args);
@@ -4888,15 +4868,18 @@ impl TemplateRegistry {
         name: &str,
         call_arg_tys: &[MangleType],
     ) -> Option<(usize, Vec<MangleType>)> {
-        let found = self.call_candidates_named(name).into_iter().find_map(|(i, td)| {
-            let r = self.deduce_args(td, call_arg_tys)?;
-            // [temp.deduct]/8: 推导成功但签名里的依赖名代入后不存在 —— 替换
-            // 失败, 该候选从候选集剔除 (下一个候选仍可能被选中)
-            if !self.signature_is_viable(td, &r) {
-                return None;
-            }
-            Some((i, r))
-        })?;
+        let found = self
+            .call_candidates_named(name)
+            .into_iter()
+            .find_map(|(i, td)| {
+                let r = self.deduce_args(td, call_arg_tys)?;
+                // [temp.deduct]/8: 推导成功但签名里的依赖名代入后不存在 —— 替换
+                // 失败, 该候选从候选集剔除 (下一个候选仍可能被选中)
+                if !self.signature_is_viable(td, &r) {
+                    return None;
+                }
+                Some((i, r))
+            })?;
         Some(self.prefer_definition(name, found))
     }
 
@@ -5014,7 +4997,7 @@ impl TemplateRegistry {
                     known.push(t.clone()?);
                 }
                 self.normalize_args_partial(name, explicit, &known)?
-            }
+            },
         };
         Some(self.prefer_definition(name, found))
     }
@@ -5077,7 +5060,13 @@ impl TemplateRegistry {
         if std::env::var("DCC_TPL_DEBUG").is_ok() {
             let dbg: Vec<String> = viable
                 .iter()
-                .map(|(i, r)| format!("#{i}({})=[{}]", self.templates[*i].name, r.iter().map(type_key).collect::<Vec<_>>().join(",")))
+                .map(|(i, r)| {
+                    format!(
+                        "#{i}({})=[{}]",
+                        self.templates[*i].name,
+                        r.iter().map(type_key).collect::<Vec<_>>().join(",")
+                    )
+                })
                 .collect();
             eprintln!(
                 "[tpl] op-cands {name} viable=[{}] specialize(302,244)={:?} specialize(244,302)={:?}",
@@ -5506,12 +5495,14 @@ impl TemplateRegistry {
         // First try full specialization (exact match)
         if let Some(full) = self.find_full_spec(name, args) {
             if ntf_trace_on() {
-                eprintln!("[ntf]   -> FULL SPEC (specific_args=[{}])", full
-                    .specific_args
-                    .iter()
-                    .map(type_key)
-                    .collect::<Vec<_>>()
-                    .join(","));
+                eprintln!(
+                    "[ntf]   -> FULL SPEC (specific_args=[{}])",
+                    full.specific_args
+                        .iter()
+                        .map(type_key)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
             }
             // 全特化体已具体, 无需代入形参; 但实例名仍按主模板路径的
             // `instantiated_class_name` 生成 —— 同一个 `X<int>` 在程序里只能
@@ -5621,7 +5612,9 @@ impl TemplateRegistry {
                             CppDecl::MemberVar { name, init, .. } => format!(
                                 "{}:{:?}",
                                 name,
-                                init.as_ref().map(|e| format!("{:?}", e)).unwrap_or_default()
+                                init.as_ref()
+                                    .map(|e| format!("{:?}", e))
+                                    .unwrap_or_default()
                             ),
                             o => format!("{:?}", o),
                         })
@@ -5701,8 +5694,7 @@ impl TemplateRegistry {
                         {
                             Some(inner) if inner.len() == args.len() => PatternArg::Spec {
                                 primary: primary.clone(),
-                                args: self
-                                    .resolve_pattern_consts(&inner, args, scope_prefix),
+                                args: self.resolve_pattern_consts(&inner, args, scope_prefix),
                             },
                             _ => pat.clone(),
                         }
@@ -5725,7 +5717,9 @@ impl TemplateRegistry {
         if s.is_empty() || s.contains(' ') {
             return None;
         }
-        if self.class_decl_of_type(&MangleType::Class(s.to_string())).is_some()
+        if self
+            .class_decl_of_type(&MangleType::Class(s.to_string()))
+            .is_some()
             || self.type_aliases.contains_key(s)
             || self.member_typedefs.contains_key(s)
             || self.has_template_exact(s)
@@ -5931,17 +5925,18 @@ impl TemplateRegistry {
                 return pats.to_vec();
             };
             let d_key = type_key(&d);
-            let padded: Option<PatternArg> = if matches!(d, MangleType::Auto | MangleType::DecltypeAuto) {
-                None
-            } else if let Some(j) = pseudo.iter().position(|p| type_key(p) == d_key) {
-                Some(out[j].clone())
-            } else if let MangleType::NonType(v) = d {
-                Some(PatternArg::Const(v))
-            } else if mentions_params(&d, &pattern_formal_names(&out), 0) {
-                None
-            } else {
-                Some(PatternArg::Concrete(d_key))
-            };
+            let padded: Option<PatternArg> =
+                if matches!(d, MangleType::Auto | MangleType::DecltypeAuto) {
+                    None
+                } else if let Some(j) = pseudo.iter().position(|p| type_key(p) == d_key) {
+                    Some(out[j].clone())
+                } else if let MangleType::NonType(v) = d {
+                    Some(PatternArg::Const(v))
+                } else if mentions_params(&d, &pattern_formal_names(&out), 0) {
+                    None
+                } else {
+                    Some(PatternArg::Concrete(d_key))
+                };
             match padded {
                 Some(p) => {
                     out.push(p);
@@ -5963,19 +5958,19 @@ impl TemplateRegistry {
         &self,
         pat: &PatternArg,
         arg: &MangleType,
-        param_names: &[String],
         scope_prefix: &str,
         bindings: &mut Vec<(String, MangleType)>,
         score: &mut usize,
     ) -> bool {
         // 绑定检查: 同形参二次出现时实参键必须一致 (M29), 否则整条模式不匹配.
-        let bind = |name: &str, ty: &MangleType, bindings: &mut Vec<(String, MangleType)>| -> bool {
-            if let Some((_, prev)) = bindings.iter().find(|(n, _)| n == name) {
-                return type_key(prev) == type_key(ty);
-            }
-            bindings.push((name.to_string(), ty.clone()));
-            true
-        };
+        let bind =
+            |name: &str, ty: &MangleType, bindings: &mut Vec<(String, MangleType)>| -> bool {
+                if let Some((_, prev)) = bindings.iter().find(|(n, _)| n == name) {
+                    return type_key(prev) == type_key(ty);
+                }
+                bindings.push((name.to_string(), ty.clone()));
+                true
+            };
         match pat {
             PatternArg::Formal(name) => {
                 *score += 1;
@@ -6010,7 +6005,7 @@ impl TemplateRegistry {
                 // 与上面 Formal 短路同一口径: 先把 `to_cv` 并进所指类型再递归
                 // (`qualified` 对 NONE 原样返回, 既有匹配的键与分数都不动)。
                 let inner_arg = MangleType::qualified(*to_cv, Box::new(to.as_ref().clone()));
-                self.match_pattern_arg(inner, &inner_arg, param_names, scope_prefix, bindings, score)
+                self.match_pattern_arg(inner, &inner_arg, scope_prefix, bindings, score)
             },
             PatternArg::Ref(inner) => {
                 // D311: 只认**左值**引用 —— 与 `PatternArg::RvalueRef` 分家后,
@@ -6022,7 +6017,7 @@ impl TemplateRegistry {
                 if let PatternArg::Formal(name) = &**inner {
                     return bind(name, to, bindings);
                 }
-                self.match_pattern_arg(inner, to, param_names, scope_prefix, bindings, score)
+                self.match_pattern_arg(inner, to, scope_prefix, bindings, score)
             },
             PatternArg::RvalueRef(inner) => {
                 // D311: 右值引用模式 (`T&&`), 与上一支同数 (剥一层引用记 2 分)。
@@ -6033,7 +6028,7 @@ impl TemplateRegistry {
                 if let PatternArg::Formal(name) = &**inner {
                     return bind(name, to, bindings);
                 }
-                self.match_pattern_arg(inner, to, param_names, scope_prefix, bindings, score)
+                self.match_pattern_arg(inner, to, scope_prefix, bindings, score)
             },
             PatternArg::Cv { cv, to } => {
                 // D576 [temp.class.spec] + [temp.deduct]/4: 模式写的这一位必须真的在
@@ -6052,7 +6047,7 @@ impl TemplateRegistry {
                 if let PatternArg::Formal(name) = &**to {
                     return bind(name, base, bindings);
                 }
-                self.match_pattern_arg(to, base, param_names, scope_prefix, bindings, score)
+                self.match_pattern_arg(to, base, scope_prefix, bindings, score)
             },
             PatternArg::Concrete(key) => {
                 let key_hit = |candidate: &str| {
@@ -6108,7 +6103,7 @@ impl TemplateRegistry {
                 if let PatternArg::Formal(name) = &**inner {
                     return bind(name, &MangleType::VariadicPack(vec![arg.clone()]), bindings);
                 }
-                self.match_pattern_arg(inner, arg, param_names, scope_prefix, bindings, score)
+                self.match_pattern_arg(inner, arg, scope_prefix, bindings, score)
             },
             PatternArg::Spec { primary, args } => {
                 let (owner, concrete) = match self.destructure_specialization(arg) {
@@ -6130,14 +6125,7 @@ impl TemplateRegistry {
                 }
                 *score += 3;
                 for (sub, actual) in sub_pats.iter().zip(concrete.iter()) {
-                    if !self.match_pattern_arg(
-                        sub,
-                        actual,
-                        param_names,
-                        scope_prefix,
-                        bindings,
-                        score,
-                    ) {
+                    if !self.match_pattern_arg(sub, actual, scope_prefix, bindings, score) {
                         return false;
                     }
                 }
@@ -6160,7 +6148,7 @@ impl TemplateRegistry {
         // D2xx: 与 `instantiate_class` 同一口径 —— 实参表先过折叠 + 省略默认实参补齐
         // (嵌套 template-id 由 `fold_args` 的 `Template` 臂归一), 才能和按完整元数
         // 书写的模式比段数。`pick_partial` 也是 `lower.rs` 的直接入口, 不能只靠调用方。
-        let filled = self.fill_default_args_for_matching(&name, &self.fold_args(args));
+        let filled = self.fill_default_args_for_matching(name, &self.fold_args(args));
         let args = filled.as_slice();
         let arg_keys: Vec<String> = args.iter().map(type_key).collect();
         if ntf_trace_on() {
@@ -6172,11 +6160,7 @@ impl TemplateRegistry {
             );
             for p in self.partials.iter().filter(|p| p.name == name) {
                 let pat = match &p.patterns {
-                    Some(ps) => ps
-                        .iter()
-                        .map(ntf_pat_key)
-                        .collect::<Vec<_>>()
-                        .join(","),
+                    Some(ps) => ps.iter().map(ntf_pat_key).collect::<Vec<_>>().join(","),
                     None => format!("<text-only {:?}>", p.pattern_text),
                 };
                 eprintln!(
@@ -6243,7 +6227,6 @@ impl TemplateRegistry {
                         if !self.match_pattern_arg(
                             pt,
                             aty,
-                            &p.param_names,
                             &p.scope_prefix,
                             &mut sbindings,
                             &mut sscore,
@@ -6258,7 +6241,6 @@ impl TemplateRegistry {
                             if !self.match_pattern_arg(
                                 inner,
                                 &rest,
-                                &p.param_names,
                                 &p.scope_prefix,
                                 &mut sbindings,
                                 &mut sscore,
@@ -6548,7 +6530,10 @@ impl TemplateRegistry {
                 args.iter().map(type_key).collect::<Vec<_>>().join(","),
                 key,
                 self.inst_cache.contains_key(&key),
-                tail.iter().map(|s| s.name.clone()).collect::<Vec<_>>().join("::")
+                tail.iter()
+                    .map(|s| s.name.clone())
+                    .collect::<Vec<_>>()
+                    .join("::")
             );
         }
         let class = self.instance_class_of(name, args)?;
@@ -6665,10 +6650,7 @@ impl TemplateRegistry {
     /// (`CppExpr::TplStaticAccess.args`) 是同一份源码书写的两个副本, 只归一前者
     /// 会让 `replace_template_types_in_expr` 仍按裸名去查一枚不存在的实例,
     /// 原节点漏到 sema 报 `undeclared tpl static access`。两处必须同源。
-    pub fn member_typedef_bindings(
-        &self,
-        owner: Option<&str>,
-    ) -> (Vec<String>, Vec<MangleType>) {
+    pub fn member_typedef_bindings(&self, owner: Option<&str>) -> (Vec<String>, Vec<MangleType>) {
         let Some(owner) = owner else {
             return (Vec::new(), Vec::new());
         };
@@ -6721,7 +6703,12 @@ impl TemplateRegistry {
     /// D212: 在类体 `class` 的作用域里解释链接序列 `tail` (见
     /// [`Self::resolve_type_chain`] 的语义)。`hop` 只是防环预算: 别名目标指向另一个
     /// 类再往下钻时, 递归深度由源文本的链长决定, 但 `Class(n)` 回查实例可能自指。
-    fn resolve_links(&self, class: &ClassDecl, tail: &[TplSegment], hop: u32) -> Option<MangleType> {
+    fn resolve_links(
+        &self,
+        class: &ClassDecl,
+        tail: &[TplSegment],
+        hop: u32,
+    ) -> Option<MangleType> {
         const MAX_CHAIN_HOPS: u32 = 16;
         if tail.is_empty() || hop >= MAX_CHAIN_HOPS {
             return None;
@@ -6778,7 +6765,7 @@ impl TemplateRegistry {
         depth: u32,
     ) -> Option<MangleType> {
         const MAX_BASE_DEPTH: u32 = 16;
-        if depth >= MAX_BASE_DEPTH || seen.iter().any(|s| *s == class.name) {
+        if depth >= MAX_BASE_DEPTH || seen.contains(&class.name) {
             return None;
         }
         seen.push(class.name.clone());
@@ -6787,9 +6774,7 @@ impl TemplateRegistry {
         }
         for base in &class.bases {
             let base_name = match &base.template_args {
-                Some(args) if !args.is_empty() => {
-                    instantiated_class_name(&base.name, args)
-                },
+                Some(args) if !args.is_empty() => instantiated_class_name(&base.name, args),
                 _ => base.name.clone(),
             };
             let Some(bc) = self.base_class_decl(base) else {
@@ -6809,9 +6794,7 @@ impl TemplateRegistry {
             if let Some(target) = self.find_class_alias(&bc, member, member_args, seen, depth + 1) {
                 return Some(target);
             }
-            if let Some(target) =
-                self.find_plain_class_alias(&base_name, member, seen, depth + 1)
-            {
+            if let Some(target) = self.find_plain_class_alias(&base_name, member, seen, depth + 1) {
                 return Some(target);
             }
         }
@@ -6851,9 +6834,10 @@ impl TemplateRegistry {
                 if let Some(t) = self.find_plain_class_alias(nb, member, seen, depth + 1) {
                     return Some(t);
                 }
-            } else if let Some(bc) =
-                self.class_decl_of_type(&MangleType::Template { name: nb.clone(), args: ab.clone() })
-            {
+            } else if let Some(bc) = self.class_decl_of_type(&MangleType::Template {
+                name: nb.clone(),
+                args: ab.clone(),
+            }) {
                 if let Some(t) = self.find_class_alias(&bc, member, &[], seen, depth + 1) {
                     return Some(t);
                 }
@@ -6892,7 +6876,9 @@ impl TemplateRegistry {
     ) -> Option<MangleType> {
         let raw = if member_args.is_empty() {
             class.members.iter().find_map(|m| match m {
-                CppDecl::Typedef { name: tn, target, .. } if tn == member => Some(target.clone()),
+                CppDecl::Typedef {
+                    name: tn, target, ..
+                } if tn == member => Some(target.clone()),
                 // D232 [dcl.enum]/2: 类体里写 `enum E { … };` 同样把 `E` 引入成**类型名**
                 // —— 它是成员类型名, 与 typedef 同一地位 (scoped enum 亦同)。过去这条
                 // 查找只认 `Typedef`, 于是 GCC `machmode.h:36` 的
@@ -6922,10 +6908,13 @@ impl TemplateRegistry {
                     params: targs,
                     ..
                 } => match &**decl {
-                    CppDecl::Typedef { name: tn, target, .. } if tn == member => {
+                    CppDecl::Typedef {
+                        name: tn, target, ..
+                    } if tn == member => {
                         // 按位配对: 成员模板形参名 (含未命名空串) 与实参一一对应,
                         // 未命名形参不会与任何类型名匹配, 代入自然无副作用。
-                        let names: Vec<String> = targs.params.iter().map(|p| p.name.clone()).collect();
+                        let names: Vec<String> =
+                            targs.params.iter().map(|p| p.name.clone()).collect();
                         Some(substitute_type(target, &names, member_args))
                     },
                     _ => None,
@@ -6973,7 +6962,9 @@ impl TemplateRegistry {
         match target {
             MangleType::Class(n) => {
                 let Some(next) = class.members.iter().find_map(|m| match m {
-                    CppDecl::Typedef { name: tn, target, .. } if tn == &n => Some(target.clone()),
+                    CppDecl::Typedef {
+                        name: tn, target, ..
+                    } if tn == &n => Some(target.clone()),
                     _ => None,
                 }) else {
                     return MangleType::Class(n);
@@ -7044,7 +7035,12 @@ impl TemplateRegistry {
     /// 所以这里把 (owner, 源短名) 再交给**同一个**编码器 [`nested_instance_name`] 问一次,
     /// 不新增第二条命名规则; 且**只对实例名**生效 (见 [`is_instance_class_name`]),
     /// 否则普通类里 `Outer` 的嵌套类 `Outer_inner` 会被 `Outer::inner` 误命中。
-    fn class_member_class(&self, class: &ClassDecl, name: &str, args: &[MangleType]) -> Option<ClassDecl> {
+    fn class_member_class(
+        &self,
+        class: &ClassDecl,
+        name: &str,
+        args: &[MangleType],
+    ) -> Option<ClassDecl> {
         if !args.is_empty() {
             let link = TplSegment::with_args(name.to_string(), args.to_vec());
             if !self.member_link_args_are_materializable(class, &link, 0) {
@@ -7067,7 +7063,7 @@ impl TemplateRegistry {
         depth: u32,
     ) -> Option<ClassDecl> {
         const MAX_BASE_DEPTH: u32 = 16;
-        if depth >= MAX_BASE_DEPTH || seen.iter().any(|s| *s == class.name) {
+        if depth >= MAX_BASE_DEPTH || seen.contains(&class.name) {
             return None;
         }
         seen.push(class.name.clone());
@@ -7075,7 +7071,9 @@ impl TemplateRegistry {
             return Some(nested);
         }
         for base in &class.bases {
-            let Some(bc) = self.base_class_decl(base) else { continue };
+            let Some(bc) = self.base_class_decl(base) else {
+                continue;
+            };
             if let Some(nested) = self.find_class_member_class(&bc, name, args, seen, depth + 1) {
                 return Some(nested);
             }
@@ -7084,10 +7082,13 @@ impl TemplateRegistry {
     }
 
     /// [`Self::class_member_class`] 的**本层**实体 (不查基类)。
-    fn class_member_class_here(&self, class: &ClassDecl, name: &str, args: &[MangleType]) -> Option<ClassDecl> {
-        let Some((decl, targs)) = self.class_member_decl_here(class, name) else {
-            return None;
-        };
+    fn class_member_class_here(
+        &self,
+        class: &ClassDecl,
+        name: &str,
+        args: &[MangleType],
+    ) -> Option<ClassDecl> {
+        let (decl, targs) = self.class_member_decl_here(class, name)?;
         if args.is_empty() {
             return match (decl, targs) {
                 (CppDecl::Class(c), None) => Some(c.clone()),
@@ -7121,15 +7122,10 @@ impl TemplateRegistry {
             CppDecl::Class(inner) if inner.name == name || inner.name == flat => {
                 Some((member, None))
             },
-            CppDecl::Template {
-                decl,
-                params,
-                ..
-            } => {
+            CppDecl::Template { decl, params, .. } => {
                 let matches = match decl.as_ref() {
                     CppDecl::Class(inner) => {
-                        inner.name == name
-                            || inner.name == nested_instance_name(&class.name, name)
+                        inner.name == name || inner.name == nested_instance_name(&class.name, name)
                     },
                     CppDecl::Typedef { name: inner, .. } => inner == name,
                     _ => false,
@@ -7197,12 +7193,10 @@ impl TemplateRegistry {
                         self.canonical_name(name).as_str(),
                         &self.fold_args(args),
                     );
-                    self.inst_cache
-                        .iter()
-                        .find_map(|(_, d)| match d {
-                            CppDecl::Class(c) if c.name == n => Some(c.clone()),
-                            _ => None,
-                        })
+                    self.inst_cache.iter().find_map(|(_, d)| match d {
+                        CppDecl::Class(c) if c.name == n => Some(c.clone()),
+                        _ => None,
+                    })
                 })
             },
             _ => None,
@@ -7280,8 +7274,10 @@ impl TemplateRegistry {
             None => String::new(),
         };
         let norm = |spec_args: &[MangleType]| -> Vec<MangleType> {
-            let q: Vec<MangleType> =
-                spec_args.iter().map(|a| self.qualify_bare(&scope, a)).collect();
+            let q: Vec<MangleType> = spec_args
+                .iter()
+                .map(|a| self.qualify_bare(&scope, a))
+                .collect();
             self.fill_default_args_for_matching(name, &self.fold_args(&q))
         };
         let req = norm(args);
@@ -7312,13 +7308,17 @@ impl TemplateRegistry {
                     name.clone()
                 } else {
                     let q = format!("{scope}::{name}");
-                    if self.is_known_in_scope(&q) { q } else { name.clone() }
+                    if self.is_known_in_scope(&q) {
+                        q
+                    } else {
+                        name.clone()
+                    }
                 };
                 MangleType::Template {
                     name: qn,
                     args: args.iter().map(|a| self.qualify_bare(scope, a)).collect(),
                 }
-            }
+            },
             MangleType::Class(n) => {
                 if n.contains("::") {
                     return ty.clone();
@@ -7329,25 +7329,23 @@ impl TemplateRegistry {
                 } else {
                     ty.clone()
                 }
-            }
+            },
             MangleType::Pointer { to_cv, to } => {
                 MangleType::ptr_cv(*to_cv, Box::new(self.qualify_bare(scope, to)))
-            }
+            },
             MangleType::Reference { to_cv, to } => {
                 MangleType::lref_cv(*to_cv, Box::new(self.qualify_bare(scope, to)))
-            }
+            },
             MangleType::RvalueReference { to_cv, to } => {
                 MangleType::rref_cv(*to_cv, Box::new(self.qualify_bare(scope, to)))
-            }
-            MangleType::Array(t, n) => {
-                MangleType::Array(Box::new(self.qualify_bare(scope, t)), *n)
-            }
+            },
+            MangleType::Array(t, n) => MangleType::Array(Box::new(self.qualify_bare(scope, t)), *n),
             MangleType::ArrayDyn(t, sz) => {
                 MangleType::ArrayDyn(Box::new(self.qualify_bare(scope, t)), sz.clone())
-            }
+            },
             MangleType::Qualified { cv, to } => {
                 MangleType::qualified(*cv, Box::new(self.qualify_bare(scope, to)))
-            }
+            },
             other => other.clone(),
         }
     }
@@ -7356,7 +7354,9 @@ impl TemplateRegistry {
     /// 用于 `qualify_bare` 的「只补已知实体」护栏, 避免误改基础类型或无关裸名。
     fn is_known_in_scope(&self, qn: &str) -> bool {
         self.qualified_const_value(qn).is_some()
-            || self.class_decl_of_type(&MangleType::Class(qn.to_string())).is_some()
+            || self
+                .class_decl_of_type(&MangleType::Class(qn.to_string()))
+                .is_some()
             || self.type_aliases.contains_key(qn)
             || self.has_template_exact(qn)
             || self.partials.iter().any(|p| p.name == qn)
@@ -7512,11 +7512,10 @@ fn pattern_arg_to_type(p: &PatternArg) -> Option<MangleType> {
         // 正是本变体要消灭的那一塌。
         PatternArg::RvalueRef(inner) => {
             Some(MangleType::rref(Box::new(pattern_arg_to_type(inner)?)))
-        }
-        PatternArg::Cv { cv, to } => Some(MangleType::qualified(
-            *cv,
-            Box::new(pattern_arg_to_type(to)?),
-        )),
+        },
+        PatternArg::Cv { cv, to } => {
+            Some(MangleType::qualified(*cv, Box::new(pattern_arg_to_type(to)?)))
+        },
         PatternArg::Spec { primary, args } => Some(MangleType::Template {
             name: primary.clone(),
             args: args
@@ -7555,9 +7554,7 @@ impl TemplateRegistry {
                             *class = inst.to_string();
                         }
                     },
-                    CppDecl::OperatorFn {
-                        class: Some(c), ..
-                    } if *c == written => {
+                    CppDecl::OperatorFn { class: Some(c), .. } if *c == written => {
                         *c = inst.to_string();
                     },
                     CppDecl::Template { decl, .. } => retag(decl, written, inst),
@@ -7677,7 +7674,9 @@ impl TemplateRegistry {
                     format!("{}::{}", qualified, name),
                     format!("{}::{}", c.name, name),
                 ] {
-                    self.member_typedefs.entry(key).or_insert_with(|| target.clone());
+                    self.member_typedefs
+                        .entry(key)
+                        .or_insert_with(|| target.clone());
                 }
             }
         }
@@ -7713,7 +7712,10 @@ impl TemplateRegistry {
                 } else {
                     format!("{scope}::{name}")
                 };
-                let chains = self.enum_types.entry(short_name(name).to_string()).or_default();
+                let chains = self
+                    .enum_types
+                    .entry(short_name(name).to_string())
+                    .or_default();
                 if !chains.contains(&key) {
                     chains.push(key.clone());
                 }
@@ -7768,7 +7770,9 @@ impl TemplateRegistry {
         if scope.is_empty() || member.is_empty() || name.contains(' ') {
             return None;
         }
-        if self.class_decl_of_type(&MangleType::Class(name.to_string())).is_some()
+        if self
+            .class_decl_of_type(&MangleType::Class(name.to_string()))
+            .is_some()
             || self.type_aliases.contains_key(name)
             || self.member_typedefs.contains_key(name)
         {
@@ -7779,7 +7783,10 @@ impl TemplateRegistry {
         let bare_prefix_count = if scope.contains("::") {
             0
         } else {
-            self.const_scope_prefixes.get(scope).map(|v| v.len()).unwrap_or(0)
+            self.const_scope_prefixes
+                .get(scope)
+                .map(|v| v.len())
+                .unwrap_or(0)
         };
         if bare_prefix_count > 1 {
             return None;
@@ -7858,7 +7865,9 @@ impl TemplateRegistry {
         // 最长前缀优先: 整串也可能是身份表里的键 (实例名直接作 primary 的形)。
         for k in (1..=parts.len()).rev() {
             let prefix = parts[..k].join("::");
-            let Some((primary, _)) = self.instance_identity.get(&prefix) else { continue };
+            let Some((primary, _)) = self.instance_identity.get(&prefix) else {
+                continue;
+            };
             let head = self.resolve_instance_prefixes(primary, depth + 1);
             return if k == parts.len() {
                 head
@@ -7881,7 +7890,12 @@ impl TemplateRegistry {
     /// 只在「限定符是**单段**」时开火: 书写里已经给出多段 (`A::Shadow::v`) 就不是相对拼写,
     /// 拿使用点的链去重解它是**另一条**静默错值的路 (与 `D208` 给 `resolve_bare_nttp_name`
     /// 立的护栏同一条理由)。链走不到就交回 `None`, 调用侧的既有回退一字不动。
-    pub fn const_in_owner_chain(&self, class_name: &str, qualifier: &str, member: &str) -> Option<i64> {
+    pub fn const_in_owner_chain(
+        &self,
+        class_name: &str,
+        qualifier: &str,
+        member: &str,
+    ) -> Option<i64> {
         if class_name.is_empty()
             || qualifier.is_empty()
             || member.is_empty()
@@ -8049,9 +8063,10 @@ impl TemplateRegistry {
     fn prefix_names_a_class(&self, prefix: &str) -> bool {
         !prefix.is_empty()
             && (self.class_outer_scopes.contains_key(prefix)
-                || self.template_indices(prefix).iter().any(|&i| {
-                    matches!(self.templates[i].decl, CppDecl::Class(_))
-                })
+                || self
+                    .template_indices(prefix)
+                    .iter()
+                    .any(|&i| matches!(self.templates[i].decl, CppDecl::Class(_)))
                 || self.partials.iter().any(|p| p.name == prefix)
                 || self.full_specs.iter().any(|f| f.name == prefix))
     }
@@ -8095,14 +8110,15 @@ impl TemplateRegistry {
     /// 同一条护栏)。
     pub fn const_written_at_scope(&self, scope: &str, written: &str) -> Option<i64> {
         let (qual, member) = written.rsplit_once("::")?;
-        if qual.is_empty() || member.is_empty() || qual.contains("::") || written.contains(' ')
-        {
+        if qual.is_empty() || member.is_empty() || qual.contains("::") || written.contains(' ') {
             return None;
         }
         // 「这一串其实是个类型名」时必须不动 —— 三条问话与 [`Self::qualified_const_value`]
         // 逐字同源 (D595 的四条不许猜), 否则 `Base::Node` 这种**类型**实参会被当成
         // `Base::Node` 这枚常量, 折成一个数 ⇒ 同一个特化两枚实体 (D170 红线)。
-        if self.class_decl_of_type(&MangleType::Class(written.to_string())).is_some()
+        if self
+            .class_decl_of_type(&MangleType::Class(written.to_string()))
+            .is_some()
             || self.type_aliases.contains_key(written)
             || self.member_typedefs.contains_key(written)
         {
@@ -8161,7 +8177,10 @@ impl TemplateRegistry {
         if !scope.is_empty() && (scope == bare || scope.ends_with(&format!("::{bare}"))) {
             return;
         }
-        let e = self.const_scope_prefixes.entry(bare.to_string()).or_default();
+        let e = self
+            .const_scope_prefixes
+            .entry(bare.to_string())
+            .or_default();
         if !e.iter().any(|p| p == scope) {
             e.push(scope.to_string());
         }
@@ -8439,10 +8458,7 @@ impl TemplateRegistry {
                 if v.is_some() {
                     folded_any.set(true);
                 } else if std::env::var("DCC_TPL_DEBUG").is_ok()
-                    && matches!(
-                        node,
-                        CppExpr::TplStaticAccess { .. } | CppExpr::Member(..)
-                    )
+                    && matches!(node, CppExpr::TplStaticAccess { .. } | CppExpr::Member(..))
                 {
                     eprintln!("[tpl] d375 node miss: {:?}", node);
                 }
@@ -8718,12 +8734,10 @@ impl TemplateRegistry {
                 init: Some(init),
                 ..
             } if name == member => match init {
-                CppExpr::Ident(v) => params
-                    .iter()
-                    .any(|p| p == v || p == short_name(v)),
-                CppExpr::QualifiedAccess(path, _) => path
-                    .iter()
-                    .any(|seg| params.iter().any(|p| p == seg)),
+                CppExpr::Ident(v) => params.iter().any(|p| p == v || p == short_name(v)),
+                CppExpr::QualifiedAccess(path, _) => {
+                    path.iter().any(|seg| params.iter().any(|p| p == seg))
+                },
                 _ => false,
             },
             _ => false,
@@ -8800,7 +8814,10 @@ impl TemplateRegistry {
         if ntf_trace_on() {
             eprintln!(
                 "[ntf] member_const_written_name {}::{} 初值具名为 -> Class(\"{}{}\")",
-                canon, member, full, if full.is_empty() { "" } else { "::" }
+                canon,
+                member,
+                full,
+                if full.is_empty() { "" } else { "::" }
             );
         }
         // 目标形状**只有一个选择**: 使用点手写 `pct<int, wi::VAR>` 时 parser 给的实参节点
@@ -8918,9 +8935,7 @@ impl TemplateRegistry {
             // 实参里残留未绑定模板形参时同样判定不了, 保守放行。
             (CppDecl::Empty, _, _) => {
                 let known = self.find(name).is_some()
-                    || self
-                        .fwd_class_templates
-                        .contains_key(short_name(name));
+                    || self.fwd_class_templates.contains_key(short_name(name));
                 if !known {
                     // 名字不在注册表 (模板模板形参占位等): 不剪候选
                     return true;
@@ -8957,8 +8972,7 @@ impl TemplateRegistry {
                         return true;
                     }
                 }
-                args.iter().any(rec)
-                    || tail.iter().any(|l| l.args.iter().any(rec))
+                args.iter().any(rec) || tail.iter().any(|l| l.args.iter().any(rec))
             },
             MangleType::Template { args, .. } => args.iter().any(rec),
             MangleType::Pointer { to: t, .. }
@@ -8968,9 +8982,7 @@ impl TemplateRegistry {
             | MangleType::ArrayDyn(t, _)
             | MangleType::Complex(t) => rec(t),
             MangleType::VariadicPack(p) => p.iter().any(rec),
-            MangleType::Function { ret, params } => {
-                rec(ret) || params.iter().any(rec)
-            },
+            MangleType::Function { ret, params } => rec(ret) || params.iter().any(rec),
             MangleType::NtExpr(_, operands) => operands.iter().any(rec),
             // D317: 顶层 cv 不影响「类型是否提到这个名字」。
             MangleType::Qualified { to, .. } => rec(to),
@@ -8979,7 +8991,8 @@ impl TemplateRegistry {
     }
 
     /// 类体 (含沿基类链) 是否有名为 `member` 的成员。
-    fn class_decl_has_member(        &self,
+    fn class_decl_has_member(
+        &self,
         c: &crate::cpp::parser::ClassDecl,
         member: &str,
         depth: u32,
@@ -9143,7 +9156,9 @@ impl TemplateRegistry {
             MangleType::Complex(inner)
             | MangleType::Qualified { to: inner, .. }
             | MangleType::Array(inner, _)
-            | MangleType::ArrayDyn(inner, _) => self.standard_layout_type_rec(inner, depth + 1, stack),
+            | MangleType::ArrayDyn(inner, _) => {
+                self.standard_layout_type_rec(inner, depth + 1, stack)
+            },
             MangleType::Class(name) => {
                 let name = crate::cpp::sema::elaborated_tag_name(name).unwrap_or(name);
                 if self.standard_layout_enum_name(name).is_some() {
@@ -9219,20 +9234,13 @@ impl TemplateRegistry {
                 if let Some(id) = self.standard_layout_plain_class_name(name) {
                     return Some(format!("class:{id}"));
                 }
-                self.class_decl_of_type(ty)
-                    .map(|_| format!("class:{name}"))
+                self.class_decl_of_type(ty).map(|_| format!("class:{name}"))
             },
             MangleType::Template { name, args } => {
                 let name = self.canonical_name(name);
-                let args = self.fill_template_id(
-                    &name,
-                    &self.fold_args_inner(args, depth),
-                    depth + 1,
-                );
-                Some(format!(
-                    "template:{}",
-                    type_key(&MangleType::Template { name, args })
-                ))
+                let args =
+                    self.fill_template_id(&name, &self.fold_args_inner(args, depth), depth + 1);
+                Some(format!("template:{}", type_key(&MangleType::Template { name, args })))
             },
             _ => None,
         }
@@ -9396,10 +9404,8 @@ impl TemplateRegistry {
                         if let Some(v) = self.qualified_const_value(&format!("{q}::{}", member)) {
                             return MangleType::NonType(v);
                         }
-                        if self.qualifier_is_not_a_type(name) {
-                            if !q.contains(' ') {
-                                return MangleType::Class(format!("{q}::{member}"));
-                            }
+                        if self.qualifier_is_not_a_type(name) && !q.contains(' ') {
+                            return MangleType::Class(format!("{q}::{member}"));
                         }
                     } else if let Some(c) =
                         self.member_const_written_name(name, &inner, member, depth)
@@ -9600,10 +9606,8 @@ impl TemplateRegistry {
                 // 就够了。零条 (`type_aliases` 只有短名回退键) 或多条 (跨命名空间同名
                 // 别名) 一律不折 —— 短名键是先登记者赢, 拿它折叠就是静默错类型。
                 // 形参名是依赖名 ([temp.dep.type]), 一律不动。
-                let bare_prefix_unique = matches!(
-                    self.type_name_prefixes.get(n).map(|v| v.len()),
-                    Some(1)
-                );
+                let bare_prefix_unique =
+                    matches!(self.type_name_prefixes.get(n).map(|v| v.len()), Some(1));
                 // D(cross-ns-alias): 裸名的「唯一类链」与别名目标一致时, 前缀表
                 // 里的**歧义**只是「同名的别名与类分处两个作用域」, 不是两个类型 ——
                 // 把这类裸名也折到唯一类链上, 使它与已经写成限定形的使用点同一身份。
@@ -9830,8 +9834,7 @@ fn substitute_class_consts(
 
     for m in &mut out.members {
         if let CppDecl::MemberVar {
-            init: Some(old),
-            ..
+            init: Some(old), ..
         } = m
         {
             let sub = substitute_expr(old, params, args);
@@ -9936,10 +9939,10 @@ fn substitute_base_specs(
                         nb.template_args
                             .get_or_insert_with(Vec::new)
                             .extend(ta.clone());
-                    }
+                    },
                     // 标量 / 非类型 / 引用实参不能当基类 ([class.derived]/2 要求完整
                     // 类类型): 保留原名, 让既有的「base class not found」如实报出。
-                    _ => {}
+                    _ => {},
                 }
             }
             if let Some(ta) = &mut nb.template_args {
@@ -10003,10 +10006,9 @@ fn collect_plain_class_layout(
                 ty,
                 is_static: false,
                 ..
-            } => layout.fields.push((
-                ty.clone(),
-                crate::cpp::parser::member_decl_access(class, member),
-            )),
+            } => layout
+                .fields
+                .push((ty.clone(), crate::cpp::parser::member_decl_access(class, member))),
             CppDecl::MemberFn { is_virtual, .. }
             | CppDecl::OperatorFn { is_virtual, .. }
             | CppDecl::Dtor { is_virtual, .. } => layout.has_virtual_fn |= *is_virtual,
@@ -10131,9 +10133,11 @@ fn fn_template_param_types(td: &TemplateDecl) -> Option<Vec<MangleType>> {
     match &td.decl {
         CppDecl::FreeFn { params, .. }
         | CppDecl::Ctor { params, .. }
-        | CppDecl::OperatorFn { class: None, params, .. } => {
-            Some(params.iter().map(|(_, t)| t.clone()).collect())
-        },
+        | CppDecl::OperatorFn {
+            class: None,
+            params,
+            ..
+        } => Some(params.iter().map(|(_, t)| t.clone()).collect()),
         _ => None,
     }
 }
@@ -10177,10 +10181,9 @@ fn pattern_accepts(pat: &MangleType, arg: &MangleType, names: &[String]) -> bool
             _ => false,
         },
         MangleType::Template { name, args } => match arg {
-            MangleType::Template {
-                name: an,
-                args: aa,
-            } => name == an && patterns_accept(args, aa, names),
+            MangleType::Template { name: an, args: aa } => {
+                name == an && patterns_accept(args, aa, names)
+            },
             _ => false,
         },
         MangleType::TplMember { name, args, tail } => match arg {
@@ -10192,9 +10195,10 @@ fn pattern_accepts(pat: &MangleType, arg: &MangleType, names: &[String]) -> bool
                 name == an
                     && patterns_accept(args, aa, names)
                     && tail.len() == at.len()
-                    && tail.iter().zip(at.iter()).all(|(l, r)| {
-                        l.name == r.name && patterns_accept(&l.args, &r.args, names)
-                    })
+                    && tail
+                        .iter()
+                        .zip(at.iter())
+                        .all(|(l, r)| l.name == r.name && patterns_accept(&l.args, &r.args, names))
             },
             _ => false,
         },
@@ -10212,11 +10216,9 @@ fn pattern_accepts(pat: &MangleType, arg: &MangleType, names: &[String]) -> bool
         // D317 [temp.deduct.type]: 模式侧的顶层 cv 必须逐位相等 —— `const int` 与
         // `int` 在类型身份上不同 ([basic.type.qualifier]/1), 只有形参名才容纳两者。
         MangleType::Qualified { cv: pc, to: p } => match arg {
-            MangleType::Qualified { cv: ac, to: a } => {
-                pc == ac && pattern_accepts(p, a, names)
-            },
+            MangleType::Qualified { cv: ac, to: a } => pc == ac && pattern_accepts(p, a, names),
             _ => false,
-        },        // 形参包 (以及未列出的依赖形态) 不参与偏序: 保守返回 false,
+        }, // 形参包 (以及未列出的依赖形态) 不参与偏序: 保守返回 false,
         // 调用方据此维持原选择顺序。
         MangleType::VariadicPack(_) => false,
         // 非依赖部分要求逐字一致。
@@ -10245,8 +10247,12 @@ pub(crate) fn nondependent_template_args_match(
 ) -> bool {
     match (pt, at) {
         (
-            MangleType::Template { name: pn, args: pa, .. },
-            MangleType::Template { name: an, args: aa, .. },
+            MangleType::Template {
+                name: pn, args: pa, ..
+            },
+            MangleType::Template {
+                name: an, args: aa, ..
+            },
         ) if strip_global_qual(pn) == strip_global_qual(an) => {
             // 实参侧常省略尾部默认模板实参: `vec<char*, va_heap>` 省略的第三位是
             // `va_heap::default_layout` (= vl_ptr)。不补齐就 zip 短一截, 模式里那枚
@@ -10358,7 +10364,9 @@ fn collect_bindings_at(
     // 的话, `T&&` 形参在推导里既不是「保留原样」也不是「剥一层再推」, 直接落进
     // `_ => {}` 什么都不绑, 于是 `f(0)` 对 `template<class T> f(T&&)` 推不出 `T`
     // (与 D237 那条「值形参 ← 引用实参」的空档同一形状)。
-    let is_ref = |t: &MangleType| matches!(t, MangleType::Reference { .. } | MangleType::RvalueReference { .. });
+    let is_ref = |t: &MangleType| {
+        matches!(t, MangleType::Reference { .. } | MangleType::RvalueReference { .. })
+    };
     // D317 [temp.deduct.call]/4: 非引用形参按**表达式的类型**推导, 而左值到右值转换
     // 丢掉顶层 cv —— `const int c` 实参推 `T = int`, 不是 `const int`。形参本身是
     // 引用时原样保留 (转发引用要让 `T` 吃掉引用那一层)。
@@ -10403,7 +10411,16 @@ fn collect_bindings_at(
         // D317: 形参自己写着顶层 cv (`const T`) 时, cv 属于形参而不属于要推导的
         // 类型, 脱下它再按内部形状推导。
         (MangleType::Qualified { to: a, .. }, _) => collect_bindings_at(a, at, names, out, false),
-        (MangleType::Pointer { to: a, to_cv: pat_cv }, MangleType::Pointer { to_cv: arg_cv, to: b }) => {
+        (
+            MangleType::Pointer {
+                to: a,
+                to_cv: pat_cv,
+            },
+            MangleType::Pointer {
+                to_cv: arg_cv,
+                to: b,
+            },
+        ) => {
             // D(is-a) [temp.deduct.type]: 模式自己写的**所指 cv** 不进入形参绑定 ——
             // `const T *` 对 `const X *` 推 `T = X`, 对 `const volatile X *` 推
             // `T = volatile X` (参数代入后仍是 `const [volatile] X *`, 多出来的 cv 由
@@ -10427,9 +10444,14 @@ fn collect_bindings_at(
         // sema（`ctorinst …::ctor args=[Class("machine_mode")]`）—— 真正该中的那一枚
         // `template<typename... Cs> poly (const Cs &...)` 因此永远问不到（`D470`）。
         // 名字比较只允许可选的前导 `::`：命名空间不同的两枚模板不许并成一枚。
-        (MangleType::Template { name: pn, args: pa, .. }, MangleType::Template { name: an, args: aa, .. })
-            if strip_global_qual(pn) == strip_global_qual(an) =>
-        {
+        (
+            MangleType::Template {
+                name: pn, args: pa, ..
+            },
+            MangleType::Template {
+                name: an, args: aa, ..
+            },
+        ) if strip_global_qual(pn) == strip_global_qual(an) => {
             for (x, y) in pa.iter().zip(aa.iter()) {
                 collect_bindings_at(x, y, names, out, false);
             }
@@ -10441,8 +10463,7 @@ fn collect_bindings_at(
         // (*event_id)` 撞 `push_back(unique_ptr<pp_token>)` ⇒ 假拒)。只认「RvalueReference
         // 直接套着本模板形参名」这一转发引用形态; 写死的引用 / 实参本就是右值 (`U&&`) 都
         // 走原分支, 逐字不变。
-        (MangleType::RvalueReference { to: a, .. }, MangleType::Reference { .. })
-            if matches!(a.as_ref(), MangleType::Class(n) if names.iter().any(|x| x == n)) =>
+        (MangleType::RvalueReference { to: a, .. }, MangleType::Reference { .. }) if matches!(a.as_ref(), MangleType::Class(n) if names.iter().any(|x| x == n)) =>
         {
             let n = match a.as_ref() {
                 MangleType::Class(n) => n.clone(),
@@ -10461,11 +10482,16 @@ fn collect_bindings_at(
         // `add_object (op_info->mode)`, `op_info` 是 `const operand_data *`)。
         // 形参自己带 cv (`const T&`) 或实参无 cv 时都不吃这一臂: 前者 cv 属于
         // 形参 (T 是去 cv 的 X), 后者与旧口径逐字相同。
-        (MangleType::Reference { to_cv, to: a }, MangleType::Reference { to_cv: arg_cv, to: b })
-            if !to_cv.is_const
-                && !to_cv.is_volatile
-                && (arg_cv.is_const || arg_cv.is_volatile)
-                && matches!(a.as_ref(), MangleType::Class(n) if names.iter().any(|x| x == n)) =>
+        (
+            MangleType::Reference { to_cv, to: a },
+            MangleType::Reference {
+                to_cv: arg_cv,
+                to: b,
+            },
+        ) if !to_cv.is_const
+            && !to_cv.is_volatile
+            && (arg_cv.is_const || arg_cv.is_volatile)
+            && matches!(a.as_ref(), MangleType::Class(n) if names.iter().any(|x| x == n)) =>
         {
             let n = match a.as_ref() {
                 MangleType::Class(n) => n.clone(),
@@ -10477,7 +10503,8 @@ fn collect_bindings_at(
         | (MangleType::RvalueReference { to: a, .. }, MangleType::RvalueReference { to: b, .. }) => {
             collect_bindings_at(a, b, names, out, false)
         },
-        (MangleType::Reference { to: a, .. }, _) | (MangleType::RvalueReference { to: a, .. }, _) => {
+        (MangleType::Reference { to: a, .. }, _)
+        | (MangleType::RvalueReference { to: a, .. }, _) => {
             // D317: 引用形参收**数组**实参 (字符串字面量) 时保留既有的「推成指针」
             // 口径 —— dcc 的 `std::make_pair` 是 `pair<T1,T2> make_pair (const T1&,
             // const T2&)`, `make_pair (n, "…")` 的 T2 必须是 `const char *`
@@ -10766,9 +10793,7 @@ pub fn call_arg_compatible(param: &MangleType, arg: &MangleType) -> bool {
             // machmode 的 `is_a (machine_mode)`, 实例体里 `T::includes_p` 的 T 是
             // `capture *` ⇒ `'T' not found in qualified name` (genmatch)。
             // 引用层可以逐跳剥尽, 指针仍只认**一层** (`record` 的定义见上)。
-            MangleType::Reference { to, .. } | MangleType::RvalueReference { to, .. } => {
-                record(to)
-            },
+            MangleType::Reference { to, .. } | MangleType::RvalueReference { to, .. } => record(to),
             MangleType::Pointer { to, .. } => match &**to {
                 MangleType::Class(n) => Some(n.as_str()),
                 // D374 已把 `Template` 记成类族 (它和裸类名没有同一性), 这里同样要认
@@ -10797,10 +10822,8 @@ pub fn call_arg_compatible(param: &MangleType, arg: &MangleType) -> bool {
     // 的 `GIMPLE_CHECK2 (gimple *)` / `GIMPLE_CHECK2 (const gimple *)`，两只 TU
     // c-gimplify.cc / c-pretty-print.cc 的首错）。判据用既定真源 `CvBits::covers`：
     // 加 cv 可以、剥 cv 不行，只否决确定不可行的一形。
-    if let (
-        MangleType::Pointer { to_cv: pcv, .. },
-        MangleType::Pointer { to_cv: acv, .. },
-    ) = (param, arg)
+    if let (MangleType::Pointer { to_cv: pcv, .. }, MangleType::Pointer { to_cv: acv, .. }) =
+        (param, arg)
     {
         if !pcv.covers(*acv) {
             return false;
@@ -10861,10 +10884,14 @@ pub fn call_arg_compatible(param: &MangleType, arg: &MangleType) -> bool {
             // 同族模板实例: 模板实参也必须逐位相容。段数不一致 (调用方可能还没补齐
             // 默认实参) 时保守不剪, 维持旧口径 —— 只否决「段数相同且确有实参不同」。
             if let (Some((pn, pa)), Some((an, aa))) = (tpl_view(param), tpl_view(arg)) {
-                if pn == an && pa.len() == aa.len() {
-                    if !pa.iter().zip(aa.iter()).all(|(x, y)| call_arg_compatible(x, y)) {
-                        return false;
-                    }
+                if pn == an
+                    && pa.len() == aa.len()
+                    && !pa
+                        .iter()
+                        .zip(aa.iter())
+                        .all(|(x, y)| call_arg_compatible(x, y))
+                {
+                    return false;
                 }
             }
             // 值与指针/引用之间没有隐式转换 (0/NULL 那一类实参推出来是标量, 走不到这里)。
@@ -11107,18 +11134,17 @@ fn substitute_type_ex(
             // `text` 保持**源码原文**: 该字段的定义就是「parser 从 `[` 与 `]` 之间精确
             // 切出的原文」, 诊断与类型键引用它; 求值一律走 `expr`。
             let bound = match sz {
-                ArrayBound::Deferred(b) => ArrayBound::Deferred(std::rc::Rc::new(DeferredArrayBound {
-                    text: b.text.clone(),
-                    expr: substitute_expr(&b.expr, params, args),
-                })),
+                ArrayBound::Deferred(b) => {
+                    ArrayBound::Deferred(std::rc::Rc::new(DeferredArrayBound {
+                        text: b.text.clone(),
+                        expr: substitute_expr(&b.expr, params, args),
+                    }))
+                },
                 other => other.clone(),
             };
             MangleType::ArrayDyn(Box::new(elem), bound)
         },
-        MangleType::Template {
-            name,
-            args: targs,
-        } => {
+        MangleType::Template { name, args: targs } => {
             let new_args: Vec<MangleType> = targs.iter().map(sub).collect();
             // D440 [temp.arg.template]: 模板模板形参作 template-id 的**头段**时,
             // 头段名同样要代入 —— 旧实现只换实参不换名, 实例体里留下
@@ -11274,7 +11300,10 @@ pub fn substitute_expr(e: &CppExpr, params: &[String], args: &[MangleType]) -> C
                 .map(|l| {
                     TplSegment::with_args(
                         l.name.clone(),
-                        l.args.iter().map(|a| substitute_type(a, params, args)).collect(),
+                        l.args
+                            .iter()
+                            .map(|a| substitute_type(a, params, args))
+                            .collect(),
                     )
                 })
                 .collect(),
@@ -11382,7 +11411,7 @@ pub fn substitute_expr(e: &CppExpr, params: &[String], args: &[MangleType]) -> C
             ty: substitute_type_spelling(ty, params, args),
             count: Box::new(substitute_expr(count, params, args)),
             init: init
-                .into_iter()
+                .iter()
                 .map(|e| substitute_expr(e, params, args))
                 .collect(),
         },
@@ -11453,10 +11482,7 @@ pub fn substitute_expr(e: &CppExpr, params: &[String], args: &[MangleType]) -> C
             body: substitute_body(&lam.body, params, args),
             closure_name: lam.closure_name.clone(),
             is_mutable: lam.is_mutable,
-            ret: lam
-                .ret
-                .as_ref()
-                .map(|t| substitute_type(t, params, args)),
+            ret: lam.ret.as_ref().map(|t| substitute_type(t, params, args)),
         }),
         // D219: 限定名 `T::m` 里**与模板形参同名的段**必须一起代入。单态化后留下裸
         // `T` 的话, sema 的 QualifiedAccess 解析在第一段就报
@@ -11519,7 +11545,11 @@ pub fn substitute_expr(e: &CppExpr, params: &[String], args: &[MangleType]) -> C
             }
             let mut new_path = Vec::with_capacity(path.len());
             for seg in path {
-                match params.iter().position(|p| p == seg).and_then(|idx| args.get(idx)) {
+                match params
+                    .iter()
+                    .position(|p| p == seg)
+                    .and_then(|idx| args.get(idx))
+                {
                     Some(MangleType::Class(n)) => new_path.push(n.clone()),
                     _ => new_path.push(seg.clone()),
                 }
@@ -11627,7 +11657,7 @@ pub fn substitute_stmt(s: &CppStmt, params: &[String], args: &[MangleType]) -> C
                     init: init.clone(),
                     is_volatile: *is_volatile,
                     is_const: *is_const,
-                
+
                     qual_path: None,
                 };
             }
@@ -11637,7 +11667,7 @@ pub fn substitute_stmt(s: &CppStmt, params: &[String], args: &[MangleType]) -> C
                 init: init.as_ref().map(|x| substitute_expr(x, params, args)),
                 is_volatile: *is_volatile,
                 is_const: *is_const,
-            
+
                 qual_path: None,
             }
         },
@@ -11654,8 +11684,8 @@ pub fn substitute_stmt(s: &CppStmt, params: &[String], args: &[MangleType]) -> C
             init: init.as_ref().map(|x| substitute_expr(x, params, args)),
             is_volatile: *is_volatile,
             is_const: *is_const,
-        
-                qual_path: None,
+
+            qual_path: None,
         },
         CppStmt::LocalVarList { spec, declarators } => {
             // 共享的 decl-specifier 替换一次; 每个 declarator 只替换自己的初始化式
@@ -11668,8 +11698,9 @@ pub fn substitute_stmt(s: &CppStmt, params: &[String], args: &[MangleType]) -> C
                     is_static: spec.is_static,
                     is_volatile: spec.is_volatile,
                     is_const: spec.is_const,
-                
-                    qual_path: None,},
+
+                    qual_path: None,
+                },
                 declarators: declarators
                     .iter()
                     .map(|d| InitDeclarator {
@@ -11811,25 +11842,24 @@ pub fn substitute_body(b: &CppBody, params: &[String], args: &[MangleType]) -> C
     let mut active: Vec<(String, MangleType)> = Vec::new();
     // 被本层块作用域类型定义遮蔽的名字: 外层别名不再代入它们。
     let mut shadowed: Vec<String> = Vec::new();
-    let with_aliases = |active: &[(String, MangleType)],
-                        shadowed: &[String]|
-     -> (Vec<String>, Vec<MangleType>) {
-        let mut p: Vec<String> = Vec::with_capacity(params.len() + active.len());
-        let mut a: Vec<MangleType> = Vec::with_capacity(args.len() + active.len());
-        // 逆序 = 后声明的在前, 与 [`substitute_type`] 的「首个匹配获胜」配套。
-        for (n, t) in active.iter().rev() {
-            p.push(n.clone());
-            a.push(t.clone());
-        }
-        for (n, t) in params.iter().zip(args.iter()) {
-            if shadowed.iter().any(|s| s == n) {
-                continue;
+    let with_aliases =
+        |active: &[(String, MangleType)], shadowed: &[String]| -> (Vec<String>, Vec<MangleType>) {
+            let mut p: Vec<String> = Vec::with_capacity(params.len() + active.len());
+            let mut a: Vec<MangleType> = Vec::with_capacity(args.len() + active.len());
+            // 逆序 = 后声明的在前, 与 [`substitute_type`] 的「首个匹配获胜」配套。
+            for (n, t) in active.iter().rev() {
+                p.push(n.clone());
+                a.push(t.clone());
             }
-            p.push(n.clone());
-            a.push(t.clone());
-        }
-        (p, a)
-    };
+            for (n, t) in params.iter().zip(args.iter()) {
+                if shadowed.iter().any(|s| s == n) {
+                    continue;
+                }
+                p.push(n.clone());
+                a.push(t.clone());
+            }
+            (p, a)
+        };
     let mut stmts = Vec::with_capacity(b.stmts.len());
     for s in &b.stmts {
         // 别名声明: 先按**当前**别名表代入目标, 再把新别名加进活动表。
@@ -11846,7 +11876,12 @@ pub fn substitute_body(b: &CppBody, params: &[String], args: &[MangleType]) -> C
             stmts.push(CppStmt::Typedef { names: resolved });
             continue;
         }
-        if let CppStmt::Decl(CppDecl::Typedef { target, name, body_cv }) = s {
+        if let CppStmt::Decl(CppDecl::Typedef {
+            target,
+            name,
+            body_cv,
+        }) = s
+        {
             let (p, a) = with_aliases(&active, &shadowed);
             let target = substitute_type(target, &p, &a);
             active.retain(|(an, _)| an != name);
@@ -12310,8 +12345,7 @@ pub fn substitute_decl(
                 // 实例化产物: 模糊链接 (见上面 FreeFn 臂的同一依据)。
                 is_inline: true,
                 // D578: 改写/实例化/合并不动「这条声明写的是 `= 0`」这一位。
-
-                is_pure_virtual: *is_pure_virtual
+                is_pure_virtual: *is_pure_virtual,
             }
         },
         CppDecl::Ctor {
@@ -12361,10 +12395,11 @@ pub fn substitute_decl(
                             // D436: id 写成 template-id 时, 实参表在这里只代入依赖名、
                             // **保持 Some** —— 与 [`substitute_base_specs`] 对基类子句同一
                             // 处理: 摊成实例名是 native 类型替换那一层的事, 不在这里比字符串。
-                            template_args: i
-                                .template_args
-                                .as_ref()
-                                .map(|ta| ta.iter().map(|t| substitute_type(t, params, args)).collect()),
+                            template_args: i.template_args.as_ref().map(|ta| {
+                                ta.iter()
+                                    .map(|t| substitute_type(t, params, args))
+                                    .collect()
+                            }),
                             args: i
                                 .args
                                 .iter()
@@ -12410,8 +12445,7 @@ pub fn substitute_decl(
                 // D302: 实例化出来的析构与源体那一枚是同一个实体, `= default` 位跟着走。
                 is_defaulted: *is_defaulted,
                 // D578: 改写/实例化/合并不动「这条声明写的是 `= 0`」这一位。
-
-                is_pure_virtual: *is_pure_virtual
+                is_pure_virtual: *is_pure_virtual,
             }
         },
         CppDecl::MemberVar {
@@ -12495,8 +12529,7 @@ pub fn substitute_decl(
                 // —— 实例的拷贝赋值仍是拷贝赋值。
                 is_defaulted: *is_defaulted,
                 // D578: 改写/实例化/合并不动「这条声明写的是 `= 0`」这一位。
-
-                is_pure_virtual: *is_pure_virtual
+                is_pure_virtual: *is_pure_virtual,
             }
         },
         CppDecl::Namespace { name, body } => CppDecl::Namespace {
@@ -12531,7 +12564,11 @@ pub fn substitute_decl(
         // typedef 目标类型形参替换 (`typedef T type;` 在实例
         // 类中变为 `typedef <Arg> type;`, 供 TplMember 引用展开)
         // `D535`: 类型替换不改别名体的顶层 cv, 这一位跟着目标一起换进实例。
-        CppDecl::Typedef { target, name, body_cv } => CppDecl::Typedef {
+        CppDecl::Typedef {
+            target,
+            name,
+            body_cv,
+        } => CppDecl::Typedef {
             target: substitute_type(target, params, args),
             name: name.clone(),
             body_cv: *body_cv,
@@ -12607,13 +12644,16 @@ mod tests {
             "volatile 与 const 不能塔成同一个键 (/tmp/d275/p3.cpp 的原形状)"
         );
         assert_eq!(
-            type_key(&ptr(CvBits { is_const: true, is_volatile: true }, MangleType::Int)),
+            type_key(&ptr(
+                CvBits {
+                    is_const: true,
+                    is_volatile: true
+                },
+                MangleType::Int
+            )),
             "p_cv_int"
         );
-        assert_eq!(
-            type_key(&ptr(CvBits::CONST, MangleType::Class("base_t".into()))),
-            "p_c_base_t"
-        );
+        assert_eq!(type_key(&ptr(CvBits::CONST, MangleType::Class("base_t".into()))), "p_c_base_t");
         assert_eq!(
             type_key(&MangleType::Reference {
                 to_cv: CvBits::CONST,
@@ -12711,7 +12751,10 @@ mod tests {
         let mut reg = TemplateRegistry::default();
         for d in &decls {
             let CppDecl::Template {
-                params, decl, requires, ..
+                params,
+                decl,
+                requires,
+                ..
             } = d
             else {
                 continue;
@@ -12721,7 +12764,10 @@ mod tests {
         }
 
         assert_eq!(
-            reg.templates.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            reg.templates
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
             ["ns::f", "ns::last", "ns::middle", "ns::f"],
             "重复项先删后追加，不能让 swap_remove 打乱其余候选"
         );
@@ -12743,7 +12789,10 @@ mod tests {
         }
         for d in &decls {
             let CppDecl::Template {
-                params, decl, requires, ..
+                params,
+                decl,
+                requires,
+                ..
             } = d
             else {
                 continue;
@@ -12782,7 +12831,7 @@ mod tests {
              template<typename T> struct holder : T {};\n",
         );
         let arg = MangleType::Class("derived_plain".to_string());
-        reg.instantiate_class("holder", &[arg.clone()])
+        reg.instantiate_class("holder", std::slice::from_ref(&arg))
             .expect("holder<derived_plain> 必须产得出实例");
         assert_eq!(
             reg.resolve_type_chain("holder", &[arg], &[TplSegment::new("value_type")]),
@@ -12805,7 +12854,10 @@ mod tests {
         // 拷贝构造, 报 `invalid initialization of reference ... from 'int'`(canvas TU)。
         let e = CppExpr::Call(
             Box::new(CppExpr::Ident("coord_t".to_string())),
-            vec![CppExpr::Ident("x".to_string()), CppExpr::Ident("y".to_string())],
+            vec![
+                CppExpr::Ident("x".to_string()),
+                CppExpr::Ident("y".to_string()),
+            ],
         );
         let tpl = MangleType::Template {
             name: "coord".to_string(),
@@ -12901,10 +12953,8 @@ mod tests {
             "限定名里与模板形参同名的段必须代入实参类名 ([temp.dep.type])"
         );
         // 命名空间段不与形参同名 → 逐字不变
-        let ns = CppExpr::QualifiedAccess(
-            vec!["std".to_string(), "move".to_string()],
-            "x".to_string(),
-        );
+        let ns =
+            CppExpr::QualifiedAccess(vec!["std".to_string(), "move".to_string()], "x".to_string());
         assert_eq!(
             format!("{:?}", substitute_expr(&ns, &params, &args)),
             format!(
@@ -13175,18 +13225,12 @@ mod tests {
         // 依赖边界 `Dep("N")` 与写了 `N` 的显式边界也不互认 (判别式进入 key):
         // 前者要等单态化代实参, 后者当场就得是常量, 语义不同就不许共用实例 key。
         assert_ne!(
-            type_key(&MangleType::ArrayDyn(
-                Box::new(MangleType::Int),
-                ArrayBound::Dep("N".into())
-            )),
+            type_key(&MangleType::ArrayDyn(Box::new(MangleType::Int), ArrayBound::Dep("N".into()))),
             key_of("N")
         );
         // `Dep` 的 key **与本轮改动前逐字节相同** (既有实例名/偏特化 pattern 不受影响)。
         assert_eq!(
-            type_key(&MangleType::ArrayDyn(
-                Box::new(MangleType::Int),
-                ArrayBound::Dep("N".into())
-            )),
+            type_key(&MangleType::ArrayDyn(Box::new(MangleType::Int), ArrayBound::Dep("N".into()))),
             "arrdyn_N_int"
         );
     }
@@ -13254,7 +13298,7 @@ mod tests {
                     is_static: false,
                     init: None,
                     bit_width: None,
-                    },
+                },
                 CppDecl::Ctor {
                     is_ctor_template: false,
                     is_defaulted: false,
@@ -13692,11 +13736,7 @@ mod tests {
             name: "S".to_string(),
             args: vec![MangleType::NonType(0), MangleType::NonType(1)],
         }];
-        assert_eq!(
-            reg.fold_args(&elided),
-            written,
-            "省略的默认实参必须在折叠时就补齐到完整元数"
-        );
+        assert_eq!(reg.fold_args(&elided), written, "省略的默认实参必须在折叠时就补齐到完整元数");
         // 偏特化必须被选中 (两种书写同一份类体, 而不是退回只有前置声明的主模板)
         for args in [elided.as_slice(), written.as_slice()] {
             let inst = reg
@@ -13868,7 +13908,9 @@ mod tests {
             using IntAlias = int;
         "#;
         let mut p = crate::cpp::parser::CppParser::new(SRC.as_bytes(), "unit.cpp");
-        let decls = p.parse_top_level().expect("standard-layout fixture must parse");
+        let decls = p
+            .parse_top_level()
+            .expect("standard-layout fixture must parse");
         assert!(
             !decls.iter().any(|d| matches!(d, CppDecl::Opaque(_))),
             "the trait definition must not be recovered as Opaque: {decls:#?}"
@@ -13887,10 +13929,12 @@ mod tests {
         let trait_class = trait_class.expect("is_standard_layout template definition");
         assert_eq!(
             trait_class.bases[0].template_args.as_deref(),
-            Some(&[MangleType::NtExpr(
-                NtOp::IsStandardLayout,
-                vec![MangleType::Class("T".into())],
-            )][..]),
+            Some(
+                &[MangleType::NtExpr(
+                    NtOp::IsStandardLayout,
+                    vec![MangleType::Class("T".into())],
+                )][..]
+            ),
             "the dependent builtin must remain a structured non-type expression"
         );
 
@@ -14014,8 +14058,7 @@ mod tests {
             .enumerate()
             .filter(|(_, td)| {
                 td.name == "is_a"
-                    && td.explicit_spec_args
-                        == Some(vec![MangleType::Class("irange".to_string())])
+                    && td.explicit_spec_args == Some(vec![MangleType::Class("irange".to_string())])
             })
             .map(|(idx, _)| idx)
             .collect();
@@ -14101,10 +14144,7 @@ mod tests {
             .deduce_for_call("pick", &[MangleType::Int])
             .expect("隐式调用必须借主模板形参推导")
             .0;
-        assert_eq!(
-            reg.templates[pick_spec].explicit_spec_args,
-            Some(vec![MangleType::Int])
-        );
+        assert_eq!(reg.templates[pick_spec].explicit_spec_args, Some(vec![MangleType::Int]));
         let pick_primary = reg
             .deduce_for_call("pick", &[MangleType::Long])
             .expect("其他类型仍须选中主模板")
@@ -14115,11 +14155,7 @@ mod tests {
             .instantiate_fn_at(is_a_spec, "is_a", &[MangleType::Class("irange".to_string())])
             .expect("全特化体必须实例化");
         let primary_inst = reg
-            .instantiate_fn_at(
-                primary_mutable,
-                "is_a",
-                &[MangleType::Class("prange".to_string())],
-            )
+            .instantiate_fn_at(primary_mutable, "is_a", &[MangleType::Class("prange".to_string())])
             .expect("主模板体必须实例化");
         assert_eq!(returned_int(&spec_inst), Some(1));
         assert_eq!(returned_int(&primary_inst), Some(0));
@@ -14182,7 +14218,8 @@ mod tests {
             _ => None,
         };
         let ask = |reg: &TemplateRegistry, arg: &str| -> Option<String> {
-            let (idx, _) = reg.deduce_for_ctor("A", &[MangleType::Class(arg.to_string()), MangleType::Int])?;
+            let (idx, _) =
+                reg.deduce_for_ctor("A", &[MangleType::Class(arg.to_string()), MangleType::Int])?;
             tag_of(&reg.templates[idx]).map(|t| format!("{t:?}"))
         };
         let in_order = d208_reg(
@@ -14199,7 +14236,10 @@ mod tests {
              template<typename C0> A (hungry, const C0 &x) {}\n\
              template<typename C0> A (full, const C0 &x) {}\n};\n",
         );
-        for reg in [(&in_order, "声明序 full 在前"), (&swapped, "声明序 hungry 在前")] {
+        for reg in [
+            (&in_order, "声明序 full 在前"),
+            (&swapped, "声明序 hungry 在前"),
+        ] {
             let (r, label) = reg;
             assert_eq!(
                 r.ctor_candidates_of("A").len(),
@@ -14257,17 +14297,12 @@ mod tests {
         };
         let inst_name = body.name.clone();
         let flat = nested_instance_name(&inst_name, "from_int");
-        assert_ne!(
-            flat, "from_int",
-            "D591: 摊平名必须带上实例属主 (实例名 `{inst_name}`)"
-        );
+        assert_ne!(flat, "from_int", "D591: 摊平名必须带上实例属主 (实例名 `{inst_name}`)");
         let (enum_name, variants) = body
             .members
             .iter()
             .find_map(|m| match m {
-                CppDecl::Enum {
-                    name, variants, ..
-                } => Some((name.clone(), variants.clone())),
+                CppDecl::Enum { name, variants, .. } => Some((name.clone(), variants.clone())),
                 _ => None,
             })
             .expect("D591: 实例体里必须留着那枚成员枚举");
@@ -14353,27 +14388,11 @@ mod tests {
         );
 
         for (who, ty, want) in [
-            (
-                "head",
-                chain("tr_typedef", MangleType::Int, "val"),
-                MangleType::Int,
-            ),
-            (
-                "through",
-                chain("use_p", MangleType::Int, "ty"),
-                MangleType::Int,
-            ),
-            (
-                "deep",
-                chain("deep", MangleType::Short, "ty2"),
-                MangleType::Short,
-            ),
+            ("head", chain("tr_typedef", MangleType::Int, "val"), MangleType::Int),
+            ("through", chain("use_p", MangleType::Int, "ty"), MangleType::Int),
+            ("deep", chain("deep", MangleType::Short, "ty2"), MangleType::Short),
             // 反向①: 换一枚实参就是换一个类型, 折叠只认目标, 不认短名。
-            (
-                "diff",
-                chain("tr_typedef", MangleType::Long, "val"),
-                MangleType::Long,
-            ),
+            ("diff", chain("tr_typedef", MangleType::Long, "val"), MangleType::Long),
         ] {
             assert_eq!(
                 reg.fold_args(std::slice::from_ref(&ty))[0],
@@ -14420,9 +14439,7 @@ mod tests {
         // 刻度只量**生产侧**: 本件自己就把判据写在源码文本里，整文件计数会把自己算进去。
         let text = include_str!("template.rs");
         let production = text.split("\n#[cfg(test)]").next().unwrap_or(text);
-        let count = |needle: &str| -> usize {
-            production.split(needle).count().saturating_sub(1)
-        };
+        let count = |needle: &str| -> usize { production.split(needle).count().saturating_sub(1) };
         assert_eq!(count("fn plan_class_inst("), 1, "D592: 三臂匹配只能有一座");
         assert_eq!(
             count(".plan_class_inst("),
@@ -14489,7 +14506,7 @@ template<typename T> struct it { static const enum precision_type pt = VAR; };
             ("同一枚举的另一项", cls("Ow::K_B"), MangleType::NonType(2)),
         ] {
             assert_eq!(
-                reg.fold_args(&[written.clone()])[0],
+                reg.fold_args(std::slice::from_ref(&written))[0],
                 want,
                 "D595: `{who}` 必须折成值 ([temp.arg.nontype])"
             );
@@ -14502,7 +14519,10 @@ template<typename T> struct it { static const enum precision_type pt = VAR; };
         );
 
         // 反向②③: 类型名与认不出的名字一律不动。
-        for (who, n) in [("枚举类型名", "Ow::kind"), ("表里没有的名字", "Ow::NOT_THERE")] {
+        for (who, n) in [
+            ("枚举类型名", "Ow::kind"),
+            ("表里没有的名字", "Ow::NOT_THERE"),
+        ] {
             let got = &reg.fold_args(&[cls(n)])[0];
             assert!(
                 matches!(got, MangleType::Class(_)),
@@ -14582,8 +14602,8 @@ template<typename T> struct it { static const enum precision_type pt = VAR; };
             panic!("D595: 实例必须是类体");
         };
         assert!(
-            !qd_names.contains(&c.name) &&
-                c.members.iter().any(|m| matches!(
+            !qd_names.contains(&c.name)
+                && c.members.iter().any(|m| matches!(
                     m,
                     CppDecl::MemberVar { name, init: Some(e), .. }
                         if name == "rank" && matches!(e, CppExpr::IntLit(0))
@@ -14616,10 +14636,11 @@ template<typename T> struct it { static const enum precision_type pt = VAR; };
             bt.push((
                 c.name.clone(),
                 c.members.iter().find_map(|m| match m {
-                    CppDecl::MemberVar { name, init, .. } if name == "mark" => match init {
-                        Some(CppExpr::IntLit(v)) => Some(*v),
-                        _ => None,
-                    },
+                    CppDecl::MemberVar {
+                        name,
+                        init: Some(CppExpr::IntLit(v)),
+                        ..
+                    } if name == "mark" => Some(*v),
                     _ => None,
                 }),
             ));
@@ -14640,19 +14661,14 @@ template<typename T> struct it { static const enum precision_type pt = VAR; };
             Some(9),
             "D595: `bt<A, B, wi::FLEX, wi::FLEX>` (=0,0) 必须落进 `FLEX, FLEX` 那一枚, 不许并进 `VAR` (=3)"
         );
-        assert_ne!(
-            bt[3].0, bt[0].0,
-            "D595: 两枚偏特化的实例名必须不同 (同名 = 值被并成一格)"
-        );
+        assert_ne!(bt[3].0, bt[0].0, "D595: 两枚偏特化的实例名必须不同 (同名 = 值被并成一格)");
 
         // 形状件: 一张表, 一个读取口。填表侧只许从 `index_scope_consts` 走 (定义一次 +
         // 类体两个键形两处); 命名空间/全局那两处填表在 native 侧, 由行为件的
         // `ns::K_A` 那一格钉住 —— 它红就说明命名空间那一处没填上。
         let text = include_str!("template.rs");
         let production = text.split("\n#[cfg(test)]").next().unwrap_or(text);
-        let count = |needle: &str| -> usize {
-            production.split(needle).count().saturating_sub(1)
-        };
+        let count = |needle: &str| -> usize { production.split(needle).count().saturating_sub(1) };
         assert_eq!(
             count("fn index_scope_consts("),
             1,
@@ -14664,10 +14680,7 @@ template<typename T> struct it { static const enum precision_type pt = VAR; };
             "D595: template.rs 侧的填表点固定是「限定名 + 短名」两形 (native 侧另有全局/命名空间两处)"
         );
         let native = include_str!("native.rs");
-        let native_prod = native
-            .split("\n#[cfg(test)]")
-            .next()
-            .unwrap_or(native);
+        let native_prod = native.split("\n#[cfg(test)]").next().unwrap_or(native);
         assert_eq!(
             native_prod
                 .split(".index_scope_consts(")
@@ -14792,23 +14805,21 @@ template <int V> struct Box { static const int got = V; };
         let text = include_str!("template.rs");
         let production = text.split("\n#[cfg(test)]").next().unwrap_or(text);
         let count = |needle: &str| production.split(needle).count() - 1;
-        assert_eq!(
-            count("fn note_const_scope("),
-            1,
-            "D610: 前缀表只有一座写入口 (定义一次)"
-        );
+        assert_eq!(count("fn note_const_scope("), 1, "D610: 前缀表只有一座写入口 (定义一次)");
         assert_eq!(
             count("self.note_const_scope("),
             1,
             "D610: 填表点只有 `index_scope_consts` 的枚举那一处, 别处再填就是第二套口径"
         );
+        // rustfmt 会把字段与方法拆成多行；按非空白 token 数生产代码里的唯一读写口。
+        let compact: String = production.split_whitespace().collect();
         assert_eq!(
-            count("self.const_scope_prefixes.entry("),
+            compact.matches("self.const_scope_prefixes.entry(").count(),
             1,
             "D610: 这张表的写入只在 `note_const_scope` 里"
         );
         assert_eq!(
-            count("self.const_scope_prefixes.get("),
+            compact.matches("self.const_scope_prefixes.get(").count(),
             1,
             "D610: 这张表的读取只在歧义判定那一处"
         );
@@ -14849,11 +14860,7 @@ template <int N> struct Box { static const int got = N; };
         let mut reg = d208_reg(src);
         // 生产路正是这一形: 读取口手上只有**实例类名**, 链要经 `instance_identity` 回到主模板
         // 书写名 (`A::Box`) 才带得上属主 `A`。不种这一格, 实例名就只能落到全局那一格。
-        reg.note_instance_identity(
-            "__dcc_template_A_Box_n9",
-            "A::Box",
-            &[MangleType::NonType(9)],
-        );
+        reg.note_instance_identity("__dcc_template_A_Box_n9", "A::Box", &[MangleType::NonType(9)]);
         assert_eq!(
             reg.const_in_owner_chain("__dcc_template_A_Box_n9", "Shadow", "v"),
             Some(9),
@@ -14931,7 +14938,9 @@ template <int N> struct Box { static const int got = N; };
              struct Base { template <int V> struct Box { static const int got = V; }; };\n\
              struct Derived : Base { int f () { return (int) Box<3>::got; } };\n";
         let mut p = crate::cpp::parser::CppParser::new(SRC.as_bytes(), "unit.cpp");
-        let decls = p.parse_top_level().expect("D613: 裸名成员模板书写必须 parse 通过");
+        let decls = p
+            .parse_top_level()
+            .expect("D613: 裸名成员模板书写必须 parse 通过");
         let reg = crate::cpp::native::collect_templates(&decls);
         // ① 同一枚裸名在两枚书写点作用域里是两个答案 —— 这正是 `z1`/`z3` 那一形修不动的原因。
         assert_eq!(
@@ -14963,11 +14972,14 @@ template <int N> struct Box { static const int got = N; };
             "D613: `B` 根本没有成员模板 `Box` ⇒ 一个字都不许改"
         );
         // ④ 同一层两枚基类各自命中 ⇒ 真歧义, 不按声明顺序抢。
-        const AMBIG: &str = "struct P { template <int V> struct Box { static const int got = V; }; };\n\
+        const AMBIG: &str =
+            "struct P { template <int V> struct Box { static const int got = V; }; };\n\
              struct Q { template <int V> struct Box { static const int got = V; }; };\n\
              struct R : P, Q { int f () { return (int) Box<1>::got; } };\n";
         let mut p = crate::cpp::parser::CppParser::new(AMBIG.as_bytes(), "unit.cpp");
-        let decls = p.parse_top_level().expect("D613: 双基类同形成员模板必须 parse 通过");
+        let decls = p
+            .parse_top_level()
+            .expect("D613: 双基类同形成员模板必须 parse 通过");
         let reg = crate::cpp::native::collect_templates(&decls);
         assert_eq!(
             reg.member_template_home("R", "Box"),
@@ -15011,7 +15023,9 @@ template <int N> struct Box { static const int got = N; };
              namespace n { enum Shadow : int { v = 3 };\n\
              struct E { int q () { return (int) Shadow::v; } }; }\n";
         let mut p = crate::cpp::parser::CppParser::new(SRC.as_bytes(), "unit.cpp");
-        let decls = p.parse_top_level().expect("D613: 遮蔽形成员枚必须 parse 通过");
+        let decls = p
+            .parse_top_level()
+            .expect("D613: 遮蔽形成员枚必须 parse 通过");
         let reg = crate::cpp::native::collect_templates(&decls);
         assert_eq!(
             reg.const_written_at_scope("A", "Shadow::v"),
@@ -15076,7 +15090,9 @@ template <int N> struct Box { static const int got = N; };
              template <typename T> struct tr; }\n\
              template <> struct ns::tr<ns::X> { static int f(const ns::X &c); };\n";
         let mut p = crate::cpp::parser::CppParser::new(src.as_bytes(), "unit.cpp");
-        let decls = p.parse_top_level().expect("D612: 限定头特化必须 parse 通过");
+        let decls = p
+            .parse_top_level()
+            .expect("D612: 限定头特化必须 parse 通过");
         let reg = crate::cpp::native::collect_templates(&decls);
         // 书写形态的使用点 = 声明侧那条裸键 (两侧都由这一座归一)。
         assert_eq!(
@@ -15102,7 +15118,8 @@ template <int N> struct Box { static const int got = N; };
              namespace b { template <typename T> struct it; }\n";
         let mut p = crate::cpp::parser::CppParser::new(two.as_bytes(), "unit.cpp");
         let reg2 = crate::cpp::native::collect_templates(
-            &p.parse_top_level().expect("D612: 两枚同名前置声明必须 parse 通过"),
+            &p.parse_top_level()
+                .expect("D612: 两枚同名前置声明必须 parse 通过"),
         );
         assert_eq!(reg2.canonical_name("a::it"), "a::it");
         assert_eq!(reg2.canonical_name("b::it"), "b::it");
@@ -15163,11 +15180,7 @@ template <int N> struct Box { static const int got = N; };
         // 同一枚链接**不带实参** (`init_cast::type`) 在 g++ 里本身就是非法书写
         // (`init_cast` 是成员模板, 不吃实参就得写 `template` 消歧且仍不完整) ——
         // 注册表这一层如实交回 `None`, 不在这里猜。
-        assert_eq!(
-            chain(vec![]),
-            None,
-            "D122: 成员模板链接不给实参表时不许折成任何类型"
-        );
+        assert_eq!(chain(vec![]), None, "D122: 成员模板链接不给实参表时不许折成任何类型");
         assert_eq!(
             reg.resolve_type_chain(
                 "traits",
@@ -15193,9 +15206,7 @@ template <int N> struct Box { static const int got = N; };
             subst.matches("nested_instance_name(").count()
         );
         assert_eq!(
-            subst
-                .matches("let nested: Vec<(String, String)> =")
-                .count(),
+            subst.matches("let nested: Vec<(String, String)> =").count(),
             1,
             "D122: 改名表只许有一份"
         );
@@ -15221,7 +15232,9 @@ template <int N> struct Box { static const int got = N; };
             params
                 .iter()
                 .map(|(_, p)| p)
-                .find(|p| !matches!(p, MangleType::VariadicPack(_)) && !type_mentions_name(p, names))
+                .find(|p| {
+                    !matches!(p, MangleType::VariadicPack(_)) && !type_mentions_name(p, names)
+                })
                 .map(|p| format!("{p:?}"))
         };
         let ask = |reg: &TemplateRegistry| {
@@ -15242,7 +15255,10 @@ template <int N> struct Box { static const int got = N; };
              template<typename C0, typename... Cs> A (tag, const C0 &c0, const Cs &...cs) {}\n\
              template<typename... Cs> A (const Cs &...cs) {}\n};\n",
         );
-        for (reg, label) in [(&pack_first, "catch-all 先登记"), (&tag_first, "具体 tag 先登记")] {
+        for (reg, label) in [
+            (&pack_first, "catch-all 先登记"),
+            (&tag_first, "具体 tag 先登记"),
+        ] {
             assert_eq!(
                 ask(reg),
                 Some("Class(\"tag\")".to_string()),
@@ -15265,7 +15281,10 @@ template <int N> struct Box { static const int got = N; };
                 .expect("带书写前缀的 tag 实参也必须有落点");
             leading_concrete_tag(reg, i)
         };
-        for (reg, label) in [(&pack_first, "catch-all 先登记"), (&tag_first, "具体 tag 先登记")] {
+        for (reg, label) in [
+            (&pack_first, "catch-all 先登记"),
+            (&tag_first, "具体 tag 先登记"),
+        ] {
             assert_eq!(
                 elaborated(reg),
                 Some("Class(\"tag\")".to_string()),
@@ -15444,7 +15463,9 @@ template<typename T, typename U> inline T safe_as_a (U *p) { return p; }
             "B".to_string(),
         )))];
         // 实参类型 = A* (推导 U = A)
-        let call_arg_tys = [MangleType::ptr(Box::new(MangleType::Class("A".to_string())))];
+        let call_arg_tys = [MangleType::ptr(Box::new(MangleType::Class(
+            "A".to_string(),
+        )))];
         let got = reg
             .normalize_args_partial("safe_as_a", &explicit, &call_arg_tys)
             .expect("省略可推导的尾部形参是合法写法");
@@ -15582,14 +15603,19 @@ template<typename T> struct pct<T, wi::VAR> { static const int rank = 7; };
             panic!("not a class");
         };
         assert!(
-            c.members.iter().any(|m| matches!(m, CppDecl::MemberVar { name, .. } if name == "rank")),
+            c.members
+                .iter()
+                .any(|m| matches!(m, CppDecl::MemberVar { name, .. } if name == "rank")),
             "偏特化体 (rank) 必须被选中, 实得 {:?}",
             c.members
         );
         // 根因 5: 实例类名查询路径与补齐同源 (少一段就查不到已登记的实例)
         let elided = reg.instance_class_name("pct", &[MangleType::Int]);
         let full = reg.instance_class_name("pct", &norm.clone());
-        assert!(elided.is_some(), "`pct<int>` 的实例名必须查得到 (少一段就是 undeclared tpl static access)");
+        assert!(
+            elided.is_some(),
+            "`pct<int>` 的实例名必须查得到 (少一段就是 undeclared tpl static access)"
+        );
         assert_eq!(elided, full, "省略式与写全式必须落到同一个实例类名 (一个类只有一个实体)");
     }
 
@@ -15610,7 +15636,12 @@ template<typename T> struct pct<T, wi::VAR> { static const int rank = 7; };
             .expect("偏特化必须登记");
         assert_eq!(
             p.patterns.as_deref(),
-            Some(&[PatternArg::Formal("T".to_string()), PatternArg::Concrete("wi_VAR".to_string())][..]),
+            Some(
+                &[
+                    PatternArg::Formal("T".to_string()),
+                    PatternArg::Concrete("wi_VAR".to_string())
+                ][..]
+            ),
             "带 token 空白的模式段 (`wi :: VAR`) 必须归一成结构化模式, 实得 {:?}",
             p.patterns
         );
@@ -15651,10 +15682,7 @@ struct int_traits<wide_int_ref_storage<SE, HDP>> {
                 ],
             );
             let folded = reg.fold_constant(&dependent);
-            assert_eq!(
-                folded, dependent,
-                "未绑定的非类型形参必须保持依赖式，不能改写成 wi::SE"
-            );
+            assert_eq!(folded, dependent, "未绑定的非类型形参必须保持依赖式，不能改写成 wi::SE");
             assert_eq!(
                 reg.fold_constant(&folded),
                 folded,
@@ -15715,20 +15743,14 @@ template<typename T> wrap<storage<traits<T>::flag, false> > make (const T &);
             name: "wi::storage".to_string(),
             args: vec![unresolved.clone(), MangleType::NonType(0)],
         };
-        assert!(!reg.template_args_are_materializable(
-            "wi::wrap",
-            &[nested.clone()],
-        ));
+        assert!(!reg.template_args_are_materializable("wi::wrap", std::slice::from_ref(&nested),));
 
         let dependent_type = MangleType::tpl_member(
             "wi::traits",
             vec![MangleType::Class("X".to_string())],
             TplSegment::new("type"),
         );
-        assert!(reg.template_args_are_materializable(
-            "wi::wrap",
-            &[dependent_type],
-        ));
+        assert!(reg.template_args_are_materializable("wi::wrap", &[dependent_type],));
 
         let make = reg.find("wi::make").expect("function template");
         assert!(!reg.signature_is_viable(make, &[MangleType::Class("X".to_string())]));
@@ -15739,27 +15761,17 @@ template<typename T> wrap<storage<traits<T>::flag, false> > make (const T &);
             vec![MangleType::NonType(1)],
             TplSegment::with_args("inner", vec![unresolved.clone()]),
         );
-        assert!(!reg.template_args_are_materializable(
-            "wi::wrap",
-            &[member_instance],
-        ));
+        assert!(!reg.template_args_are_materializable("wi::wrap", &[member_instance],));
         let valid_member_instance = MangleType::tpl_member(
             "wi::holder",
             vec![MangleType::NonType(1)],
             TplSegment::with_args("inner", vec![MangleType::NonType(1)]),
         );
-        assert!(reg.template_args_are_materializable(
-            "wi::wrap",
-            &[valid_member_instance],
-        ));
+        assert!(reg.template_args_are_materializable("wi::wrap", &[valid_member_instance],));
 
         assert!(!reg.template_args_are_materializable(
             "wi::pack",
-            &[
-                MangleType::Int,
-                unresolved.clone(),
-                MangleType::NonType(0),
-            ],
+            &[MangleType::Int, unresolved.clone(), MangleType::NonType(0),],
         ));
         assert!(!reg.template_args_are_materializable(
             "wi::pack",
@@ -15777,11 +15789,7 @@ template<typename T> wrap<storage<traits<T>::flag, false> > make (const T &);
         ));
         assert!(!reg.template_args_are_materializable(
             "wi::tail_pack",
-            &[
-                unresolved,
-                MangleType::NonType(0),
-                MangleType::Int,
-            ],
+            &[unresolved, MangleType::NonType(0), MangleType::Int,],
         ));
 
         assert!(reg.find("wi::forward_only").is_none());
@@ -15793,10 +15801,7 @@ template<typename T> wrap<storage<traits<T>::flag, false> > make (const T &);
                 TplSegment::new("flag"),
             )],
         ));
-        assert!(!reg.template_args_are_materializable(
-            "wi::forward_only",
-            &[nested],
-        ));
+        assert!(!reg.template_args_are_materializable("wi::forward_only", &[nested],));
     }
 
     #[test]
@@ -15825,30 +15830,27 @@ template<typename T> struct wrap {};
             vec![MangleType::NonType(1)],
             TplSegment::with_args("inner", vec![unresolved.clone()]),
         );
-        assert!(!reg.template_args_are_materializable(
-            "wi::wrap",
-            &[specialized.clone()],
-        ));
+        assert!(
+            !reg.template_args_are_materializable("wi::wrap", std::slice::from_ref(&specialized),)
+        );
         let valid_specialized = MangleType::tpl_member(
             "wi::holder",
             vec![MangleType::NonType(1)],
             TplSegment::with_args("inner", vec![MangleType::NonType(1)]),
         );
-        assert!(reg.template_args_are_materializable(
-            "wi::wrap",
-            &[valid_specialized],
-        ));
+        assert!(reg.template_args_are_materializable("wi::wrap", &[valid_specialized],));
 
         let (decl, _, _) = reg.matched_class_body("wi::holder", &[MangleType::NonType(1)]);
         let CppDecl::Class(owner) = decl else {
             panic!("holder<true> 必须选中特化类体");
         };
-        assert!(reg
-            .member_link_instance(
+        assert!(
+            reg.member_link_instance(
                 &owner,
                 &TplSegment::with_args("inner", vec![unresolved.clone()]),
             )
-            .is_none());
+            .is_none()
+        );
         assert!(reg
             .member_link_instance(
                 &owner,
@@ -15864,19 +15866,13 @@ template<typename T> struct wrap {};
             vec![MangleType::NonType(1)],
             TplSegment::with_args("inner", vec![unresolved.clone()]),
         );
-        assert!(!reg.template_args_are_materializable(
-            "wi::wrap",
-            &[inherited],
-        ));
+        assert!(!reg.template_args_are_materializable("wi::wrap", &[inherited],));
         let inherited = MangleType::tpl_member(
             "wi::derived",
             vec![MangleType::NonType(1)],
             TplSegment::with_args("inner", vec![MangleType::NonType(1)]),
         );
-        assert!(reg.template_args_are_materializable(
-            "wi::wrap",
-            &[inherited],
-        ));
+        assert!(reg.template_args_are_materializable("wi::wrap", &[inherited],));
 
         assert!(!reg.template_args_are_materializable(
             "wi::with_default",
@@ -15912,12 +15908,12 @@ template<typename T> auto trailing(wrap<traits<T>::flag>) -> wrap<traits<T>::fla
         let host = decls
             .iter()
             .find_map(|d| match d {
-                CppDecl::Namespace { name, body } if name.as_deref() == Some("wi") => body
-                    .iter()
-                    .find_map(|d| match d {
+                CppDecl::Namespace { name, body } if name.as_deref() == Some("wi") => {
+                    body.iter().find_map(|d| match d {
                         CppDecl::Class(c) if c.name == "host" => Some(c),
                         _ => None,
-                    }),
+                    })
+                },
                 _ => None,
             })
             .expect("host 类体必须保留");
@@ -15927,10 +15923,7 @@ template<typename T> auto trailing(wrap<traits<T>::flag>) -> wrap<traits<T>::fla
             let CppDecl::Template { params, decl, .. } = member else {
                 continue;
             };
-            if !matches!(
-                decl.as_ref(),
-                CppDecl::MemberFn { .. } | CppDecl::Ctor { .. }
-            ) {
+            if !matches!(decl.as_ref(), CppDecl::MemberFn { .. } | CppDecl::Ctor { .. }) {
                 continue;
             }
             let mut td = seed.clone();
@@ -15944,10 +15937,7 @@ template<typename T> auto trailing(wrap<traits<T>::flag>) -> wrap<traits<T>::fla
                 "{:?} 的依赖非类型实参必须剔除候选",
                 decl
             );
-            assert!(reg.signature_is_viable(
-                &td,
-                &[MangleType::Class("wi::concrete".to_string())],
-            ));
+            assert!(reg.signature_is_viable(&td, &[MangleType::Class("wi::concrete".to_string())],));
             checked += 1;
         }
         assert_eq!(checked, 1, "构造模板必须覆盖");
@@ -15963,8 +15953,7 @@ template<typename T> auto trailing(wrap<traits<T>::flag>) -> wrap<traits<T>::fla
             let mut decl = member.clone();
             let mut changed = false;
             match &mut decl {
-                CppDecl::MemberFn { params, ret, .. }
-                | CppDecl::OperatorFn { params, ret, .. } => {
+                CppDecl::MemberFn { params, ret, .. } | CppDecl::OperatorFn { params, ret, .. } => {
                     *params = vec![("value".to_string(), dependent.clone())];
                     *ret = dependent.clone();
                     changed = true;
@@ -15977,18 +15966,12 @@ template<typename T> auto trailing(wrap<traits<T>::flag>) -> wrap<traits<T>::fla
             let mut td = seed.clone();
             td.decl = decl;
             assert!(!reg.signature_is_viable(&td, &[MangleType::Class("X".to_string())]));
-            assert!(reg.signature_is_viable(
-                &td,
-                &[MangleType::Class("wi::concrete".to_string())],
-            ));
+            assert!(reg.signature_is_viable(&td, &[MangleType::Class("wi::concrete".to_string())],));
         }
         for name in ["wi::free", "wi::trailing"] {
             let td = reg.find(name).expect("函数模板");
             assert!(!reg.signature_is_viable(td, &[MangleType::Class("X".to_string())]));
-            assert!(reg.signature_is_viable(
-                td,
-                &[MangleType::Class("wi::concrete".to_string())],
-            ));
+            assert!(reg.signature_is_viable(td, &[MangleType::Class("wi::concrete".to_string())],));
         }
         let idx = reg
             .templates
@@ -16002,10 +15985,7 @@ template<typename T> auto trailing(wrap<traits<T>::flag>) -> wrap<traits<T>::fla
             .instantiate_fn("wi::free", &[MangleType::Class("X".to_string())])
             .is_none());
         assert!(reg
-            .instantiate_fn(
-                "wi::free",
-                &[MangleType::Class("wi::concrete".to_string())],
-            )
+            .instantiate_fn("wi::free", &[MangleType::Class("wi::concrete".to_string())],)
             .is_some());
     }
 
@@ -16026,10 +16006,7 @@ template<typename X, bool B> struct deep {};
             TplSegment::new("flag"),
         );
         for _ in 0..MAX_FOLD_DEPTH {
-            nested = MangleType::NtExpr(
-                NtOp::Add,
-                vec![nested, MangleType::NonType(0)],
-            );
+            nested = MangleType::NtExpr(NtOp::Add, vec![nested, MangleType::NonType(0)]);
         }
         assert!(!reg.template_args_are_materializable(
             "wi::deep",
@@ -16037,15 +16014,9 @@ template<typename X, bool B> struct deep {};
         ));
         let mut closed = MangleType::NonType(1);
         for _ in 0..MAX_FOLD_DEPTH {
-            closed = MangleType::NtExpr(
-                NtOp::Add,
-                vec![closed, MangleType::NonType(0)],
-            );
+            closed = MangleType::NtExpr(NtOp::Add, vec![closed, MangleType::NonType(0)]);
         }
-        assert!(reg.template_args_are_materializable(
-            "wi::deep",
-            &[MangleType::Int, closed],
-        ));
+        assert!(reg.template_args_are_materializable("wi::deep", &[MangleType::Int, closed],));
     }
 
     #[test]
@@ -16059,15 +16030,9 @@ template<typename flag, bool B> struct holder {};
         let reg = d208_reg(src);
         let mut value = MangleType::Class("wi::flag".to_string());
         for _ in 0..MAX_FOLD_DEPTH {
-            value = MangleType::NtExpr(
-                NtOp::Add,
-                vec![value, MangleType::NonType(0)],
-            );
+            value = MangleType::NtExpr(NtOp::Add, vec![value, MangleType::NonType(0)]);
         }
-        assert!(reg.template_args_are_materializable(
-            "holder",
-            &[MangleType::Int, value],
-        ));
+        assert!(reg.template_args_are_materializable("holder", &[MangleType::Int, value],));
     }
 
     #[test]
@@ -16090,10 +16055,7 @@ template<int N> struct wrap {};
             ],
         );
         assert_eq!(reg.fold_constant(&chain), MangleType::NonType(9));
-        assert!(reg.template_args_are_materializable(
-            "wi::wrap",
-            &[chain],
-        ));
+        assert!(reg.template_args_are_materializable("wi::wrap", &[chain],));
     }
 
     /// 守零静默错值: 默认式折不出常量身份时**不许**凑出一个值、也不许让模式被
@@ -16145,7 +16107,10 @@ template<typename T> struct pct<T, wi::VAR> { static const int rank = 7; };
     }
     #[test]
     fn d602_instance_body_substitutes_the_variant_init_text() {
-        let enum_of = |reg: &mut TemplateRegistry, name: &str, args: &[MangleType]| -> (String, Vec<(String, Option<String>)>) {
+        let enum_of = |reg: &mut TemplateRegistry,
+                       name: &str,
+                       args: &[MangleType]|
+         -> (String, Vec<(String, Option<String>)>) {
             let CppDecl::Class(body) = reg
                 .instantiate_class(name, args)
                 .unwrap_or_else(|| panic!("D602: 实例 {name} 必须能成形"))
@@ -16156,17 +16121,17 @@ template<typename T> struct pct<T, wi::VAR> { static const int rank = 7; };
             body.members
                 .iter()
                 .find_map(|m| match m {
-                    CppDecl::Enum { name, variants, .. } => {
-                        Some((name.clone(), variants.clone()))
-                    }
+                    CppDecl::Enum { name, variants, .. } => Some((name.clone(), variants.clone())),
                     _ => None,
                 })
                 .expect("D602: 实例体里必须留着那枚成员枚举")
         };
         // 本义件①：匿名枚（旧臂走 `None => m.clone()`，整条不动的那一形）。
         let (nm, vs) = enum_of(
-            &mut d208_reg("template <int V> struct Box { enum { got = V, nxt }; };
-"),
+            &mut d208_reg(
+                "template <int V> struct Box { enum { got = V, nxt }; };
+",
+            ),
             "Box",
             &[MangleType::NonType(7)],
         );
@@ -16174,14 +16139,18 @@ template<typename T> struct pct<T, wi::VAR> { static const int rank = 7; };
         // 本站只量初值文本, 所以不锁名字。
         let _ = nm;
         assert_eq!(
-            vs.iter().map(|(n, i)| (n.as_str(), i.as_deref())).collect::<Vec<_>>(),
+            vs.iter()
+                .map(|(n, i)| (n.as_str(), i.as_deref()))
+                .collect::<Vec<_>>(),
             vec![("got", Some("7")), ("nxt", None)],
             "D602: `enum {{ got = V, nxt }}` 的实例体要把 `V` 代成 `7`；无初值那一枚不许被造出初值"
         );
         // 本义件②：具名枚（旧臂走 `Some(nn)` 那一支，同样原样 clone）。
         let (_, vs) = enum_of(
-            &mut d208_reg("template <int V> struct Box { enum E { v = V * 2 }; };
-"),
+            &mut d208_reg(
+                "template <int V> struct Box { enum E { v = V * 2 }; };
+",
+            ),
             "Box",
             &[MangleType::NonType(7)],
         );
@@ -16192,12 +16161,13 @@ template<typename T> struct pct<T, wi::VAR> { static const int rank = 7; };
         );
         // 消费面：代入之后，registry 侧那座只认字面量的常量表也才看得见这枚枚举常量
         // —— 这是「`Box<7>::got` 能当别处的非类型实参用」的前提。
-        let CppDecl::Class(body) = d208_reg("template <int V> struct Box { enum { got = V }; };
-")
-            .instantiate_class("Box", &[MangleType::NonType(6)])
-            .unwrap()
-            .clone()
-        else {
+        let CppDecl::Class(body) = d208_reg(
+            "template <int V> struct Box { enum { got = V }; };
+",
+        )
+        .instantiate_class("Box", &[MangleType::NonType(6)])
+        .unwrap()
+        .clone() else {
             unreachable!()
         };
         let mut consts = Vec::new();
@@ -16430,7 +16400,7 @@ mod g14_tests {
                     },
                     is_virtual: false,
                     is_noexcept: false,
-                is_defaulted: false,
+                    is_defaulted: false,
                 },
             ],
             // ctor 的访问表键是**类名**、dtor 的键是 `~类名` (见 `member_access_key`),
@@ -16704,9 +16674,9 @@ mod g14_tests {
             _ => panic!("expected class"),
         };
         assert_eq!(c.name, "mp");
-        let he = d115_first_nested(&c);
+        let he = d115_first_nested(c);
         assert_eq!(he.name, "he");
-        assert_eq!(d115_var_ty(&c, "h"), MangleType::Class("he".to_string()));
+        assert_eq!(d115_var_ty(c, "h"), MangleType::Class("he".to_string()));
         assert_eq!(d115_var_ty(he, "v"), MangleType::Int);
         assert_eq!(d115_ctor_class(he), "he");
         assert_eq!(he.member_access[0].0, "he");
@@ -16732,12 +16702,12 @@ mod g14_tests {
             CppDecl::Class(ref c) => c,
             _ => panic!("expected class"),
         };
-        let he = d115_first_nested(&c);
+        let he = d115_first_nested(c);
         assert_eq!(he.name, "he", "被占用的短名不该只把嵌套类改掉");
         assert_eq!(d115_ctor_class(he), "he", "被占用时成员归属该整条留着源短名");
         assert_eq!(he.member_access[0].0, "he", "被占用时访问表键不该单方面改名");
         assert_eq!(
-            d115_var_ty(&c, "h"),
+            d115_var_ty(c, "h"),
             MangleType::Class("Foreign".to_string()),
             "已占用的短名被静默覆盖"
         );
@@ -16800,8 +16770,8 @@ mod g14_tests {
             vec!["__dcc_template_mp_int_he", "__dcc_template_mp_int_ho"],
             "多嵌套类的实例名互相踩了"
         );
-        assert_eq!(d115_var_ty(&c, "a"), MangleType::Class("__dcc_template_mp_int_he".to_string()));
-        assert_eq!(d115_var_ty(&c, "b"), MangleType::Class("__dcc_template_mp_int_ho".to_string()));
+        assert_eq!(d115_var_ty(c, "a"), MangleType::Class("__dcc_template_mp_int_he".to_string()));
+        assert_eq!(d115_var_ty(c, "b"), MangleType::Class("__dcc_template_mp_int_ho".to_string()));
         assert_eq!(c.member_access[0].0, "__dcc_template_mp_int_he");
         assert_eq!(c.member_access[1].0, "__dcc_template_mp_int_ho");
     }
@@ -16866,10 +16836,15 @@ mod g14_tests {
                     if let CppDecl::Typedef { target, .. } = member {
                         // The target should still be TplMember pattern (text substitution doesn't fully resolve)
                         match target {
-                            MangleType::TplMember { name: _name, tail, .. } => {
+                            MangleType::TplMember {
+                                name: _name, tail, ..
+                            } => {
                                 // Name stays as template param name (_Iterator), but type args would be substituted
                                 // For this test, we just verify it's still a TplMember after instantiation
-                                assert_eq!(tail.last().map(|s| s.name.as_str()), Some("difference_type"));
+                                assert_eq!(
+                                    tail.last().map(|s| s.name.as_str()),
+                                    Some("difference_type")
+                                );
                             },
                             _ => panic!("Expected TplMember after instantiation, got {:?}", target),
                         }
@@ -16983,13 +16958,15 @@ fn substitute_template_refs_in_type(
             // 的依赖名永远替换不掉」。
             let new_tail: Vec<TplSegment> = tail
                 .iter()
-                .map(|l| TplSegment::with_args(
-                    l.name.clone(),
-                    l.args
-                        .iter()
-                        .map(|a| substitute_template_refs_in_type(a, bindings))
-                        .collect(),
-                ))
+                .map(|l| {
+                    TplSegment::with_args(
+                        l.name.clone(),
+                        l.args
+                            .iter()
+                            .map(|a| substitute_template_refs_in_type(a, bindings))
+                            .collect(),
+                    )
+                })
                 .collect();
             MangleType::tpl_chain(head, new_args, new_tail)
         },
@@ -17671,7 +17648,13 @@ mod d577_pattern_cv_tests {
         // 重复关键字合并进**同一格**, 不套两层 (与 `MangleType::qualified` 的幂等同口径)。
         assert_eq!(
             parse_pattern_arg("const volatile T", &p),
-            Some(cv(CvBits { is_const: true, is_volatile: true }, formal()))
+            Some(cv(
+                CvBits {
+                    is_const: true,
+                    is_volatile: true
+                },
+                formal()
+            ))
         );
         // `const T*`: const 属于所指 —— 先剥 `*`, 递归层才看见 const。
         assert_eq!(
@@ -17710,15 +17693,13 @@ mod d577_pattern_cv_tests {
     /// 因为这条墙正是「实例体成形的那一步」漏掉的：`substitute_decl` 的 `CppDecl::Enum` 臂
     /// 把 `variants` 整条 clone（匿名枚那一形更是 `None => m.clone()` 整条不动），
     /// 于是实例体里留着裸 `V`，`register_enum` 折不出 ⇒ `Box<7>::got` 静默读 0。
-
     /// D602：枚的 `variants` 初值是**文本**（parser 那句 `v.join(" ")`），不是 AST，
     /// 所以形参代入只能在文本位做。这一测锁的正是「文本位上代换能做多干净」的边界：
     /// **整 token 相等**才换，两处刻意不换（限定名的一段、非 `NonType` 的实参）。
     #[test]
     fn d602_variant_init_text_substitution_is_token_scoped() {
-        let params = |names: &[&str]| -> Vec<String> {
-            names.iter().map(|s| s.to_string()).collect()
-        };
+        let params =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|s| s.to_string()).collect() };
         let ask = |text: &str, ps: &[&str], args: &[super::MangleType]| -> String {
             let variants = vec![("x".to_string(), Some(text.to_string()))];
             super::substitute_variant_inits(&variants, &params(ps), args)
@@ -17730,18 +17711,14 @@ mod d577_pattern_cv_tests {
         let seven = || vec![super::MangleType::NonType(7)];
         // 本义面：裸形参、依赖式、隐式递增要的前一枚都按代入后的文本走。
         assert_eq!(ask("V", &["V"], &seven()), "7", "D602: 裸形参必须代入");
-        assert_eq!(
-            ask("V * 2", &["V"], &seven()),
-            "7 * 2",
-            "D602: 依赖式里的形参逐 token 代入"
-        );
+        assert_eq!(ask("V * 2", &["V"], &seven()), "7 * 2", "D602: 依赖式里的形参逐 token 代入");
         assert_eq!(
             ask("V + ov", &["V"], &seven()),
             "7 + ov",
             "D602: 外层枚量 `ov` 不在形参表里, 一个字都不许动 —— 它由 `register_enum` 的 `known` 解"
         );
         assert_eq!(
-            ask("-3", &["V"], &vec![super::MangleType::NonType(-3)]),
+            ask("-3", &["V"], &[super::MangleType::NonType(-3)]),
             "-3",
             "D602: 初值本来就非依赖时文本原样 (实参用不上)"
         );
@@ -17760,22 +17737,43 @@ mod d577_pattern_cv_tests {
         // 反向面②：实参不是 `NonType` ⇒ 不换。类型形参 (`Class`) 与依赖式 (`NtExpr`)
         // 都交回原样, 让 `register_enum` 走 `D598` 那句「折不出就维持旧口径」的响亮分支。
         assert_eq!(
-            ask("T", &["T"], &vec![super::MangleType::Class("int".into())]),
+            ask("T", &["T"], &[super::MangleType::Class("int".into())]),
             "T",
             "D602: 类型实参不是值, 不许代换"
         );
         assert_eq!(
-            ask("V", &["V"], &vec![super::MangleType::NtExpr(crate::cpp::mangle::NtOp::Neg, vec![])]),
+            ask(
+                "V",
+                &["V"],
+                &[super::MangleType::NtExpr(
+                    crate::cpp::mangle::NtOp::Neg,
+                    vec![]
+                )]
+            ),
             "V",
             "D602: 还没折出来的依赖实参不许被当成值代换"
         );
         assert_eq!(
-            ask("V", &["T", "V"], &[super::MangleType::Class("int".into()), super::MangleType::NonType(7)]),
+            ask(
+                "V",
+                &["T", "V"],
+                &[
+                    super::MangleType::Class("int".into()),
+                    super::MangleType::NonType(7)
+                ]
+            ),
             "7",
             "D602: 代换按下标取**同名那一个**形参的实参 (`V` 是第 1 枚 ⇒ 7, 不是 `T` 的 int)"
         );
         assert_eq!(
-            ask("T", &["T", "V"], &[super::MangleType::Class("int".into()), super::MangleType::NonType(7)]),
+            ask(
+                "T",
+                &["T", "V"],
+                &[
+                    super::MangleType::Class("int".into()),
+                    super::MangleType::NonType(7)
+                ]
+            ),
             "T",
             "D602: 同一张表里类型形参那一个仍不动"
         );
@@ -17790,11 +17788,7 @@ mod d577_pattern_cv_tests {
             "0xVL",
             "D602: 含形参名字母的字面量不许被拆开误换"
         );
-        assert_eq!(
-            ask("VOID", &["V"], &seven()),
-            "VOID",
-            "D602: 子串匹配 (VOID 里含 V) 不是判据"
-        );
+        assert_eq!(ask("VOID", &["V"], &seven()), "VOID", "D602: 子串匹配 (VOID 里含 V) 不是判据");
         // 无名初值 (`enum { a, b }`) 没有文本可换, 必须原样交回。
         let implicit = vec![("a".to_string(), None), ("b".to_string(), None)];
         let got = super::substitute_variant_inits(&implicit, &params(&["V"]), &seven());
@@ -17804,17 +17798,15 @@ mod d577_pattern_cv_tests {
         );
         // 收口面：这座代换只许在 `substitute_decl` 的枚那一臂被用一次 (第二处就是第二份真源)。
         let src = include_str!("template.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         assert_eq!(
             code.matches("fn substitute_variant_inits(").count(),
             1,
             "D602: 枚量初值的代换只许有一座定义"
         );
         assert_eq!(
-            code.matches("substitute_variant_inits(variants, &mem_params, &mem_args)").count(),
+            code.matches("substitute_variant_inits(variants, &mem_params, &mem_args)")
+                .count(),
             1,
             "D602: 使用点只许在实例体成形的那一臂"
         );

@@ -77,7 +77,8 @@ fn defined_symbols(compile: &mut Command, obj: &Path) -> Option<BTreeSet<String>
 #[test]
 fn cpp_mangling_fixtures_are_referenced() {
     let base = repo_root();
-    for path in ["tests/fixtures/cpp_mangling/link_names.cpp"] {
+    {
+        let path = "tests/fixtures/cpp_mangling/link_names.cpp";
         assert!(base.join(path).exists(), "夹具 {path} 缺失");
     }
 }

@@ -743,6 +743,7 @@ impl MangleType {
     ///   在引用节点的 `to_cv` 上, 再套一层会把「所指 cv」与「对象 cv」混成两层;
     /// * 已是 `Qualified` ⇒ 合并 cv 只留一层 ([basic.type.qualifier]/1 的幂等 +
     ///   `const volatile` 叠加)。
+    #[allow(clippy::boxed_local)]
     pub fn qualified(cv: CvBits, to: Box<MangleType>) -> Self {
         if cv.is_none() {
             return *to;
@@ -909,7 +910,11 @@ impl MangleType {
 
     /// D212: 构造限定类型 id 链。**唯一**的 `TplMember` 构造入口 —— 由它保证
     /// `tail` 非空这条构造不变量 (只有一段的名字不是成员访问, 那是 `Template`/`Class`)。
-    pub fn tpl_chain(name: impl Into<String>, args: Vec<MangleType>, tail: Vec<TplSegment>) -> Self {
+    pub fn tpl_chain(
+        name: impl Into<String>,
+        args: Vec<MangleType>,
+        tail: Vec<TplSegment>,
+    ) -> Self {
         debug_assert!(!tail.is_empty(), "TplMember 的链尾至少有一个链接");
         Self::TplMember {
             name: name.into(),
@@ -926,7 +931,11 @@ impl MangleType {
     /// D212: 把已有链的最后一段之后再接一段 (解析器逐链接延长链时用)。
     pub fn tpl_push(self, link: TplSegment) -> Self {
         match self {
-            Self::TplMember { name, args, mut tail } => {
+            Self::TplMember {
+                name,
+                args,
+                mut tail,
+            } => {
                 tail.push(link);
                 Self::TplMember { name, args, tail }
             },
@@ -1709,6 +1718,58 @@ pub fn mangle_template_args(prefix: &str, args: &[MangleType]) -> String {
     out
 }
 
+/// D1102: 把类型树里的**基类名**换成**书写限定链**给出的形态。
+///
+/// 背景: D1091 的「末段口径」 (D612) 让 `canvas::size_t` 这类**限定写的类成员
+/// typedef** 在 AST 里只剩裸名 `size_t` ⇒ 属主不可逆地丢了 ⇒ sema / native 只能
+/// 拿裸名做**非限定**查找 ⇒ 命中全局 `size_t` (`unsigned long`)。
+///
+/// 本函数是**平行通道**的消费端: `qual_path` 是 parser 记下的**书写限定链**
+/// (`DeclSpec::qual_path`), 它**不改** AST 里 `MangleType` 的拼写 (D612 一字不动),
+/// 只在**解析类型**的那一刻把**基类名**换成限定形态, 让下游走**限定链**那条
+/// 唯一真源 (`sema::resolve_nested_type_name` / `native` 的成员别名表)。
+///
+/// 判据:
+/// * 只换**基类名** (类型树里最内层那个 `Class`), 指针 / 引用 / 数组 / cv 层
+///   逐层透传 —— 那些是**声明符**的层级, 不携带名字 ([dcl.name]/[dcl.aoffset])。
+/// * `qual_path` 必须是**真限定名** (含 `::`) 才换; 裸名 (`None`) ⇒ 原样返回。
+/// * `Template` / `TplMember` 原样返回 —— template-id 的名字**本来就**带整段
+///   限定链 (D292 的类型真源), 不缺属主。
+pub fn qualify_base_class_name(ty: &MangleType, qual_path: Option<&str>) -> MangleType {
+    let Some(q) = qual_path else {
+        return ty.clone();
+    };
+    if !q.contains("::") {
+        return ty.clone();
+    }
+    match ty {
+        MangleType::Class(_) => MangleType::Class(q.to_string()),
+        MangleType::Pointer { to_cv, to } => MangleType::Pointer {
+            to_cv: *to_cv,
+            to: Box::new(qualify_base_class_name(to, Some(q))),
+        },
+        MangleType::Reference { to_cv, to } => MangleType::Reference {
+            to_cv: *to_cv,
+            to: Box::new(qualify_base_class_name(to, Some(q))),
+        },
+        MangleType::RvalueReference { to_cv, to } => MangleType::RvalueReference {
+            to_cv: *to_cv,
+            to: Box::new(qualify_base_class_name(to, Some(q))),
+        },
+        MangleType::Qualified { cv, to } => MangleType::Qualified {
+            cv: *cv,
+            to: Box::new(qualify_base_class_name(to, Some(q))),
+        },
+        MangleType::Array(elem, n) => {
+            MangleType::Array(Box::new(qualify_base_class_name(elem, Some(q))), *n)
+        },
+        MangleType::ArrayDyn(elem, b) => {
+            MangleType::ArrayDyn(Box::new(qualify_base_class_name(elem, Some(q))), b.clone())
+        },
+        _ => ty.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1772,10 +1833,7 @@ mod tests {
             fn_cv: CvBits::default(),
         }
         .encode(&mut out);
-        assert_eq!(
-            out, "M1NAEiE",
-            "数据成员指针: M <class> <pointee> E (g++ 同结构 M1AiE)"
-        );
+        assert_eq!(out, "M1NAEiE", "数据成员指针: M <class> <pointee> E (g++ 同结构 M1AiE)");
 
         let mut out = String::new();
         MangleType::MemberPointer {
@@ -1836,18 +1894,16 @@ mod tests {
     #[test]
     fn member_pointer_type_key_is_injective() {
         use crate::cpp::template::type_key;
-        let mp = |class: &str, ret: MangleType, cv: (bool, bool)| {
-            MangleType::MemberPointer {
-                class: Box::new(MangleType::Class(class.into())),
-                pointee: Box::new(MangleType::Function {
-                    ret: Box::new(ret),
-                    params: Vec::new(),
-                }),
-                fn_cv: CvBits {
-                    is_const: cv.0,
-                    is_volatile: cv.1,
-                },
-            }
+        let mp = |class: &str, ret: MangleType, cv: (bool, bool)| MangleType::MemberPointer {
+            class: Box::new(MangleType::Class(class.into())),
+            pointee: Box::new(MangleType::Function {
+                ret: Box::new(ret),
+                params: Vec::new(),
+            }),
+            fn_cv: CvBits {
+                is_const: cv.0,
+                is_volatile: cv.1,
+            },
         };
         let plain = mp("A", MangleType::Int, (false, false));
         let keys = [
@@ -1858,17 +1914,15 @@ mod tests {
         ];
         for i in 0..keys.len() {
             for j in i + 1..keys.len() {
-                assert_ne!(keys[i], keys[j], "成员指针 key 碰撞: {:?}", &keys[i]);
+                assert_ne!(keys[i], keys[j], "成员指针 key 碰撞: {:?}", keys[i]);
             }
         }
         // 实参身份: 同类的两个不同成员必须不同 key (`&A::f` vs `&A::g`)
-        let mc = |member: &str| {
-            MangleType::MemberPtrConst {
-                class: Box::new(MangleType::Class("A".into())),
-                member: member.into(),
-                pointee: None,
-                fn_cv: CvBits::default(),
-            }
+        let mc = |member: &str| MangleType::MemberPtrConst {
+            class: Box::new(MangleType::Class("A".into())),
+            member: member.into(),
+            pointee: None,
+            fn_cv: CvBits::default(),
         };
         assert_ne!(type_key(&mc("f")), type_key(&mc("g")));
     }
@@ -1925,8 +1979,11 @@ mod tests {
             name(MangleType::rref(Box::new(MangleType::Int))),
         ];
         assert_eq!(three, ["_Z1fRi", "_Z1fRKi", "_Z1fOi"]);
-        assert_eq!(three.len(), three.iter().collect::<std::collections::HashSet<_>>().len(),
-            "三枚重载必须给出三枚不同的链接名");
+        assert_eq!(
+            three.len(),
+            three.iter().collect::<std::collections::HashSet<_>>().len(),
+            "三枚重载必须给出三枚不同的链接名"
+        );
     }
 
     /// D311 [dcl.ref]/9: 引用坍缩的四格真值表。`&` 恒得左值引用, 只有 `&& &&` 保住右值。
@@ -2037,55 +2094,5 @@ mod tests {
         assert_eq!(Operator::from_token("!"), Some(Operator::LNot));
         assert_eq!(Operator::from_token("~"), Some(Operator::Not));
         assert_eq!(mangle_operator_global(Operator::Inc, &[]), "_Zppv");
-    }
-}
-
-/// D1102: 把类型树里的**基类名**换成**书写限定链**给出的形态。
-///
-/// 背景: D1091 的「末段口径」 (D612) 让 `canvas::size_t` 这类**限定写的类成员
-/// typedef** 在 AST 里只剩裸名 `size_t` ⇒ 属主不可逆地丢了 ⇒ sema / native 只能
-/// 拿裸名做**非限定**查找 ⇒ 命中全局 `size_t` (`unsigned long`)。
-///
-/// 本函数是**平行通道**的消费端: `qual_path` 是 parser 记下的**书写限定链**
-/// (`DeclSpec::qual_path`), 它**不改** AST 里 `MangleType` 的拼写 (D612 一字不动),
-/// 只在**解析类型**的那一刻把**基类名**换成限定形态, 让下游走**限定链**那条
-/// 唯一真源 (`sema::resolve_nested_type_name` / `native` 的成员别名表)。
-///
-/// 判据:
-/// * 只换**基类名** (类型树里最内层那个 `Class`), 指针 / 引用 / 数组 / cv 层
-///   逐层透传 —— 那些是**声明符**的层级, 不携带名字 ([dcl.name]/[dcl.aoffset])。
-/// * `qual_path` 必须是**真限定名** (含 `::`) 才换; 裸名 (`None`) ⇒ 原样返回。
-/// * `Template` / `TplMember` 原样返回 —— template-id 的名字**本来就**带整段
-///   限定链 (D292 的类型真源), 不缺属主。
-pub fn qualify_base_class_name(ty: &MangleType, qual_path: Option<&str>) -> MangleType {
-    let Some(q) = qual_path else { return ty.clone(); };
-    if !q.contains("::") {
-        return ty.clone();
-    }
-    match ty {
-        MangleType::Class(_) => MangleType::Class(q.to_string()),
-        MangleType::Pointer { to_cv, to } => MangleType::Pointer {
-            to_cv: *to_cv,
-            to: Box::new(qualify_base_class_name(to, Some(q))),
-        },
-        MangleType::Reference { to_cv, to } => MangleType::Reference {
-            to_cv: *to_cv,
-            to: Box::new(qualify_base_class_name(to, Some(q))),
-        },
-        MangleType::RvalueReference { to_cv, to } => MangleType::RvalueReference {
-            to_cv: *to_cv,
-            to: Box::new(qualify_base_class_name(to, Some(q))),
-        },
-        MangleType::Qualified { cv, to } => MangleType::Qualified {
-            cv: *cv,
-            to: Box::new(qualify_base_class_name(to, Some(q))),
-        },
-        MangleType::Array(elem, n) => {
-            MangleType::Array(Box::new(qualify_base_class_name(elem, Some(q))), *n)
-        },
-        MangleType::ArrayDyn(elem, b) => {
-            MangleType::ArrayDyn(Box::new(qualify_base_class_name(elem, Some(q))), b.clone())
-        }
-        _ => ty.clone(),
     }
 }

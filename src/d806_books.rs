@@ -7,10 +7,15 @@
 #[test]
 fn d806_one_table_one_predicate_six_readers() {
     let parser = include_str!("parser.rs");
-    let prod = parser.split("\n#[cfg(test)]\nmod tests").next().unwrap_or("");
-    let code: String = prod.lines()
+    let prod = parser
+        .split("\n#[cfg(test)]\nmod tests")
+        .next()
+        .unwrap_or("");
+    let code: String = prod
+        .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
-        .collect::<Vec<_>>().join("\n");
+        .collect::<Vec<_>>()
+        .join("\n");
     let count = |s: &str| code.matches(s).count();
     let pins: &[(&str, usize)] = &[
         ("fn is_reserved(", 0),
@@ -23,8 +28,11 @@ fn d806_one_table_one_predicate_six_readers() {
     for (seat, want) in pins {
         assert_eq!(count(seat), *want, "D806 表/座位/读者计数不齐: {seat}");
     }
-    assert_eq!(count("\"static_assert\""), 1,
-               "D806 不许在 `parser.rs` 再抄一份 C23 拼法（🟢 `D796` 形状本钉 1）");
+    assert_eq!(
+        count("\"static_assert\""),
+        1,
+        "D806 不许在 `parser.rs` 再抄一份 C23 拼法（🟢 `D796` 形状本钉 1）"
+    );
     let table = include_str!("c23_keywords.rs");
     assert_eq!(table.matches("\"static_assert\"").count(), 1, "D806 表只许一份");
     assert_eq!(table.matches("\"typeof_unqual\"").count(), 1, "D806 表按实数只装 typeof_unqual");
@@ -35,10 +43,18 @@ fn d806_one_table_one_predicate_six_readers() {
 /// 串首断言 / `bool` 类型 / `constexpr` 声明 / 表达式位 `true` / 相似拼写一枚不误伤。
 #[test]
 fn d806_mode_gate_and_legal_names_are_not_blocked() {
-    let opts = |c23: bool| crate::parser::ParseOptions { is_c23: c23, ..Default::default() };
+    let opts = |c23: bool| crate::parser::ParseOptions {
+        is_c23: c23,
+        ..Default::default()
+    };
     for src in [
-        "int static_assert_x;", "int true_x;", "bool x;", "static_assert(1, \"x\"); int ok;",
-        "constexpr int c = 7;", "int f(void){ return true; }", "int (*fp)(void);",
+        "int static_assert_x;",
+        "int true_x;",
+        "bool x;",
+        "static_assert(1, \"x\"); int ok;",
+        "constexpr int c = 7;",
+        "int f(void){ return true; }",
+        "int (*fp)(void);",
     ] {
         let (_p, ds) = crate::parser::parse_with_opts(src.as_bytes(), "t.c", opts(true));
         assert!(ds.is_empty(), "D806 C23 合法形 {src} 被误拦: {ds:?}");
@@ -55,11 +71,17 @@ fn d806_mode_gate_and_legal_names_are_not_blocked() {
 #[test]
 fn d806_upstream_green_seats_are_untouched() {
     let src = include_str!("parser.rs");
-    assert!(src.contains("fn d777_reserved_declarator_name("), "D806 不许摘掉 🟢 `D777` 的判据座");
+    assert!(
+        src.contains("fn d777_reserved_declarator_name("),
+        "D806 不许摘掉 🟢 `D777` 的判据座"
+    );
     assert!(src.contains("fn d796_static_assert_ahead("), "D806 不许摘掉 🟢 `D796` 的判据座");
     assert!(src.contains("fn d783_alignas_ahead("), "D806 不许摘掉 🟢 `D783` 的对齐入口");
     assert!(src.contains("fn d812_prefix_conflicts("), "D806 不许摘掉 🟢 `D812` 的判据座");
-    assert!(src.contains("fn is_type_specifier_ident("), "D806 不许改写 🟢 `D943` 的按档词表");
+    assert!(
+        src.contains("fn is_type_specifier_ident("),
+        "D806 不许改写 🟢 `D943` 的按档词表"
+    );
     let fixture = include_str!("../tests/fixtures/c/c23_char8_t.c");
     assert!(fixture.contains("char8_t"), "D806 不许改写 🟢 `D800` 的绿件");
 }
@@ -97,7 +119,10 @@ fn d806_residual_and_external_owners_are_pinned() {
     }
     let external: &[(&str, &str)] = &[
         ("C11", "🔴 `D819`（`typeof` 那一圈：gnu23/gnu89 两档宿主都要求 `(`、本站仍收）"),
-        ("C14", "⚪ `D893`（`alignof` 拼法在非 C23 三档被本站当关键字过拒、gnu23 只差措辞）"),
+        (
+            "C14",
+            "⚪ `D893`（`alignof` 拼法在非 C23 三档被本站当关键字过拒、gnu23 只差措辞）",
+        ),
         ("C16", "🔴 `D811` 同族（`_BitInt` 这一枚 C 拼法四档都被本站当类型词收下）"),
         ("C17", "🔴 `D811` 同族（`auto` 在说明符位四档被收成空声明）"),
         ("C29", "🔴 `D811` 同族（`_Decimal32` 这一枚 C 拼法四档都被本站当类型词收下）"),
@@ -107,8 +132,12 @@ fn d806_residual_and_external_owners_are_pinned() {
     ];
     assert_eq!(external.len(), 8, "移出尺的形数不符");
     for (tag, owner) in external {
-        assert!(owner.contains("`D811`") || owner.contains("`D819`")
-                || owner.contains("`D893`") || owner.contains("`D955`"),
-                "D806 别户形 {tag} 户主未登记: {owner}");
+        assert!(
+            owner.contains("`D811`")
+                || owner.contains("`D819`")
+                || owner.contains("`D893`")
+                || owner.contains("`D955`"),
+            "D806 别户形 {tag} 户主未登记: {owner}"
+        );
     }
 }

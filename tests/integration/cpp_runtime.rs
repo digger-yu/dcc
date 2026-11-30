@@ -145,11 +145,7 @@ int main() { Counter c; c.bump(); c.bump(); return c.n; }
         !lerr.contains("host-cc") && !lerr.contains("host cc"),
         "诊断里不得再出现宿主 cc 编译失败 (E0504 已随 D1 一起删除):\n{lerr}"
     );
-    assert!(
-        !lobj.exists(),
-        "legacy 后端已删除, 不得产出目标文件: {}",
-        lobj.display()
-    );
+    assert!(!lobj.exists(), "legacy 后端已删除, 不得产出目标文件: {}", lobj.display());
 
     // ---------------- 运行语义 (native 与 g++ 一致) ----------------
     let native_code = host_link_cpp_object_and_run("cpp-ctor-native", &nobj);
@@ -1737,10 +1733,7 @@ fn auto_has_no_backend_to_fall_back_to() {
         .output()
         .expect("运行 dcc");
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !out.status.success(),
-        "auto 接不住该 TU 却产出了目标文件:\n{err}"
-    );
+    assert!(!out.status.success(), "auto 接不住该 TU 却产出了目标文件:\n{err}");
     assert!(
         err.contains("E0500") && err.contains("C++ native backend:"),
         "auto 必须直接露出 native 的 E0500 诊断:\n{err}"
@@ -1845,11 +1838,7 @@ fn cpp_cxx_native_off_forces_legacy() {
         err.contains("E0505") && err.contains("C++ legacy backend removed"),
         "off 必须报 E0505; stderr={err}"
     );
-    assert!(
-        !obj.exists(),
-        "已删除的后端不得产出目标文件: {}",
-        obj.display()
-    );
+    assert!(!obj.exists(), "已删除的后端不得产出目标文件: {}", obj.display());
 }
 
 #[test]
@@ -2025,7 +2014,8 @@ int main() {
 fn cpp_extern_object_declaration_is_a_reference_not_a_definition() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
-    let hdr = "extern int g_shared;\nextern const int g_ro;\nint bump(int by);\nint read_shared();\n";
+    let hdr =
+        "extern int g_shared;\nextern const int g_ro;\nint bump(int by);\nint read_shared();\n";
     // TU1: 定义侧 —— 只有它拥有 g_shared 的存储。
     let tu_def = format!(
         "#include <cstdio>\n{hdr}int g_shared = 0;\nconst int g_ro = 41;\n\
@@ -2072,7 +2062,9 @@ fn cpp_extern_object_declaration_is_a_reference_not_a_definition() {
     };
     let use_sym = nm(&objs[1]);
     assert!(
-        use_sym.lines().any(|l| l.trim_end().ends_with("U g_shared")),
+        use_sym
+            .lines()
+            .any(|l| l.trim_end().ends_with("U g_shared")),
         "D190: 声明侧 TU 必须把 `extern int g_shared;` 落成未定义外部引用 `U g_shared`，\
          实际:\n{use_sym}"
     );
@@ -2084,8 +2076,10 @@ fn cpp_extern_object_declaration_is_a_reference_not_a_definition() {
     }
     let def_sym = nm(&objs[0]);
     assert!(
-        def_sym.lines().any(|l| l.split_whitespace().last() == Some("g_shared")
-            && l.split_whitespace().nth(1) == Some("D")),
+        def_sym
+            .lines()
+            .any(|l| l.split_whitespace().last() == Some("g_shared")
+                && l.split_whitespace().nth(1) == Some("D")),
         "D190: 定义侧必须发外部链接的强定义 `D g_shared`，实际:\n{def_sym}"
     );
 
@@ -2152,7 +2146,11 @@ fn cpp_cv_qualified_argument_selects_the_cv_overload() {
         ("vol-elt", "ov (varr [1]); ov (w.vm); ov (gi); return seen;", 221),
         // V L I —— const volatile 引用接住 volatile 源 (seen = 421, 退出码按 mod 256 是 165,
         // 两侧实测同一枚 165)
-        ("cv-arg", "ov (const_cast<const volatile int&>(vl)); ov (vl); ov (gi); return seen;", 165),
+        (
+            "cv-arg",
+            "ov (const_cast<const volatile int&>(vl)); ov (vl); ov (gi); return seen;",
+            165,
+        ),
     ];
     for (name, body, want) in forms {
         let sp = dir.join(format!("{name}.cpp"));
@@ -2164,7 +2162,11 @@ fn cpp_cv_qualified_argument_selects_the_cv_overload() {
             .arg(&sp)
             .output()
             .expect("dcc");
-        assert!(c.status.success(), "{name}: dcc 编译 {name} 失败 {}", String::from_utf8_lossy(&c.stderr));
+        assert!(
+            c.status.success(),
+            "{name}: dcc 编译 {name} 失败 {}",
+            String::from_utf8_lossy(&c.stderr)
+        );
         let exe = dir.join(format!("{name}.dcc"));
         let l = Command::new("g++")
             .arg("-no-pie")
@@ -2173,8 +2175,16 @@ fn cpp_cv_qualified_argument_selects_the_cv_overload() {
             .arg(&exe)
             .output()
             .expect("link dcc");
-        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
-        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert!(
+            l.status.success(),
+            "{name}: 链接 dcc 产物 {}",
+            String::from_utf8_lossy(&l.stderr)
+        );
+        let rc = Command::new(&exe)
+            .status()
+            .expect("跑")
+            .code()
+            .unwrap_or(-1);
         assert_eq!(rc, want, "{name}: dcc 跑的分支必须与 g++ 同（期望 {want}）");
         if harness::tool_exists("g++") {
             let gexe = dir.join(format!("{name}.gxx"));
@@ -2186,7 +2196,11 @@ fn cpp_cv_qualified_argument_selects_the_cv_overload() {
                 .output()
                 .expect("g++");
             assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
-            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            let grc = Command::new(&gexe)
+                .status()
+                .expect("跑 g++")
+                .code()
+                .unwrap_or(-1);
             assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
         }
     }
@@ -2239,7 +2253,11 @@ fn cpp_alias_cv_argument_selects_the_cv_overload() {
             .arg(&sp)
             .output()
             .expect("dcc");
-        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        assert!(
+            c.status.success(),
+            "{name}: dcc 编译失败 {}",
+            String::from_utf8_lossy(&c.stderr)
+        );
         let exe = dir.join(format!("{name}.dcc"));
         let l = Command::new("g++")
             .arg("-no-pie")
@@ -2248,8 +2266,16 @@ fn cpp_alias_cv_argument_selects_the_cv_overload() {
             .arg(&exe)
             .output()
             .expect("link dcc");
-        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
-        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert!(
+            l.status.success(),
+            "{name}: 链接 dcc 产物 {}",
+            String::from_utf8_lossy(&l.stderr)
+        );
+        let rc = Command::new(&exe)
+            .status()
+            .expect("跑")
+            .code()
+            .unwrap_or(-1);
         assert_eq!(rc, want, "{name}: dcc 跑的分支必须与 g++ 同（期望 {want}）");
         if harness::tool_exists("g++") {
             let gexe = dir.join(format!("{name}.gxx"));
@@ -2261,7 +2287,11 @@ fn cpp_alias_cv_argument_selects_the_cv_overload() {
                 .output()
                 .expect("g++");
             assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
-            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            let grc = Command::new(&gexe)
+                .status()
+                .expect("跑 g++")
+                .code()
+                .unwrap_or(-1);
             assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
         }
     }
@@ -2311,7 +2341,11 @@ fn cpp_array_decay_selects_the_cv_overload_and_writes_back() {
             .arg(&sp)
             .output()
             .expect("dcc");
-        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        assert!(
+            c.status.success(),
+            "{name}: dcc 编译失败 {}",
+            String::from_utf8_lossy(&c.stderr)
+        );
         let exe = dir.join(format!("{name}.dcc"));
         let l = Command::new("g++")
             .arg("-no-pie")
@@ -2320,8 +2354,16 @@ fn cpp_array_decay_selects_the_cv_overload_and_writes_back() {
             .arg(&exe)
             .output()
             .expect("link dcc");
-        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
-        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert!(
+            l.status.success(),
+            "{name}: 链接 dcc 产物 {}",
+            String::from_utf8_lossy(&l.stderr)
+        );
+        let rc = Command::new(&exe)
+            .status()
+            .expect("跑")
+            .code()
+            .unwrap_or(-1);
         assert_eq!(rc, want, "{name}: dcc 跑的分支必须与 g++ 同（期望 {want}）");
         if harness::tool_exists("g++") {
             let gexe = dir.join(format!("{name}.gxx"));
@@ -2333,7 +2375,11 @@ fn cpp_array_decay_selects_the_cv_overload_and_writes_back() {
                 .output()
                 .expect("g++");
             assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
-            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            let grc = Command::new(&gexe)
+                .status()
+                .expect("跑 g++")
+                .code()
+                .unwrap_or(-1);
             assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
         }
     }
@@ -2360,9 +2406,21 @@ fn cpp_conditional_after_array_decay_delivers_the_same_pointer() {
     );
     // (名字, main 体, g++ 实测退出码)
     let forms: [(&str, &str, i32); 8] = [
-        ("tern-write-through-common", "int* p = n ? a : b; p [0] = 9; return a [0] + b [0];", 12),
-        ("tern-read-after-decay", "const int* q = n ? a : ca; a [1] = 8; return q [1];", 8),
-        ("tern-pick-second-branch", "n = 0; int* r = n ? a : b; r [0] = 7; return a [0] + b [0];", 8),
+        (
+            "tern-write-through-common",
+            "int* p = n ? a : b; p [0] = 9; return a [0] + b [0];",
+            12,
+        ),
+        (
+            "tern-read-after-decay",
+            "const int* q = n ? a : ca; a [1] = 8; return q [1];",
+            8,
+        ),
+        (
+            "tern-pick-second-branch",
+            "n = 0; int* r = n ? a : b; r [0] = 7; return a [0] + b [0];",
+            8,
+        ),
         ("tern-null-arm", "const int* q = n ? 0 : ca; return q ? q [1] : 99;", 99),
         (
             "tern-const-method-picks-pointer",
@@ -2389,7 +2447,11 @@ fn cpp_conditional_after_array_decay_delivers_the_same_pointer() {
             .arg(&sp)
             .output()
             .expect("dcc");
-        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        assert!(
+            c.status.success(),
+            "{name}: dcc 编译失败 {}",
+            String::from_utf8_lossy(&c.stderr)
+        );
         let exe = dir.join(format!("{name}.dcc"));
         let l = Command::new("g++")
             .arg("-no-pie")
@@ -2398,8 +2460,16 @@ fn cpp_conditional_after_array_decay_delivers_the_same_pointer() {
             .arg(&exe)
             .output()
             .expect("link dcc");
-        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
-        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert!(
+            l.status.success(),
+            "{name}: 链接 dcc 产物 {}",
+            String::from_utf8_lossy(&l.stderr)
+        );
+        let rc = Command::new(&exe)
+            .status()
+            .expect("跑")
+            .code()
+            .unwrap_or(-1);
         assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 同（期望 {want}）");
         if harness::tool_exists("g++") {
             let gexe = dir.join(format!("{name}.gxx"));
@@ -2411,7 +2481,11 @@ fn cpp_conditional_after_array_decay_delivers_the_same_pointer() {
                 .output()
                 .expect("g++");
             assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
-            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            let grc = Command::new(&gexe)
+                .status()
+                .expect("跑 g++")
+                .code()
+                .unwrap_or(-1);
             assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
         }
     }
@@ -2494,39 +2568,20 @@ fn cpp_class_pointer_upcast_tiers_pick_the_same_overload_as_gcc() {
         ("q", "g10_multi_const_src", "M mm; const M* mp = &mm; m_two (mp);", 2),
         ("q", "g11_ref_identity", "D2 d; B* bp = &d; by_ref (bp);", 1),
         ("q", "g12_ref_const_src", "D2 d; const B* cbp = &d; by_ref (cbp);", 2),
-        (
-            "q",
-            "g14_member_through_base",
-            "D2 d; B* bp = &d; bp->fb ();",
-            7,
-        ),
-        (
-            "e",
-            "g14_unrelated_ptr_not_viable",
-            "C c; C* p = &c; f14 (p);",
-            2,
-        ),
+        ("q", "g14_member_through_base", "D2 d; B* bp = &d; bp->fb ();", 7),
+        ("e", "g14_unrelated_ptr_not_viable", "C c; C* p = &c; f14 (p);", 2),
         ("e", "g15_void_ptr_vs_base", "C c; C* p = &c; f15 (p);", 2),
         ("e", "g17_unrelated_class", "C c; C* p = &c; f17 (p);", 2),
-        (
-            "e",
-            "g18_only_const_viable",
-            "C c; const C* cp = &c; f18 (cp);",
-            2,
-        ),
+        ("e", "g18_only_const_viable", "C c; const C* cp = &c; f18 (cp);", 2),
         ("e", "g09_vbase_upcast", "D1 d; f09 (&d);", 1),
         ("e", "g11_ctor_axis", "C c; C* p = &c; W w (p);", 1),
-        (
-            "e",
-            "g12_method_tier",
-            "S s; C c; C* p = &c; s.m (p);",
-            1,
-        ),
+        ("e", "g12_method_tier", "S s; C c; C* p = &c; s.m (p);", 1),
     ];
     for (which, name, body, want) in forms {
         let head = if which == "q" { head_q } else { head_e };
         let sp = dir.join(format!("{name}.cpp"));
-        fs::write(&sp, format!("{head}int main () {{ {body} return seen % 1000; }}\n")).expect("写夹具");
+        fs::write(&sp, format!("{head}int main () {{ {body} return seen % 1000; }}\n"))
+            .expect("写夹具");
         let o = dir.join(format!("{name}.o"));
         let c = Command::new(dcc)
             .args(["-std=c++14", "-c", "-o"])
@@ -2534,7 +2589,11 @@ fn cpp_class_pointer_upcast_tiers_pick_the_same_overload_as_gcc() {
             .arg(&sp)
             .output()
             .expect("dcc");
-        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        assert!(
+            c.status.success(),
+            "{name}: dcc 编译失败 {}",
+            String::from_utf8_lossy(&c.stderr)
+        );
         let exe = dir.join(format!("{name}.dcc"));
         let l = Command::new("g++")
             .arg("-no-pie")
@@ -2543,8 +2602,16 @@ fn cpp_class_pointer_upcast_tiers_pick_the_same_overload_as_gcc() {
             .arg(&exe)
             .output()
             .expect("link dcc");
-        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
-        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert!(
+            l.status.success(),
+            "{name}: 链接 dcc 产物 {}",
+            String::from_utf8_lossy(&l.stderr)
+        );
+        let rc = Command::new(&exe)
+            .status()
+            .expect("跑")
+            .code()
+            .unwrap_or(-1);
         assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 同（期望 {want}）");
         if harness::tool_exists("g++") {
             let gexe = dir.join(format!("{name}.gxx"));
@@ -2556,7 +2623,11 @@ fn cpp_class_pointer_upcast_tiers_pick_the_same_overload_as_gcc() {
                 .output()
                 .expect("g++");
             assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
-            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            let grc = Command::new(&gexe)
+                .status()
+                .expect("跑 g++")
+                .code()
+                .unwrap_or(-1);
             assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
         }
     }
@@ -2644,12 +2715,7 @@ fn cpp_ref_binding_cv_tier_picks_the_same_overload_as_gcc() {
         ("d", "d20_rvalue_ref_prvalue", "rr (7);", 11),
         ("d", "d21_only_const_lref_lvalue", "only_c (gi);", 3),
         ("d", "d22_only_const_lref_prvalue", "only_c (7);", 9),
-        (
-            "e",
-            "e01_only_nonconst_ref_global_deref",
-            "on (*pi);",
-            2,
-        ),
+        ("e", "e01_only_nonconst_ref_global_deref", "on (*pi);", 2),
         ("e", "e05_subscript_of_global_ptr", "fr (pi[0]);", 2),
         ("e", "e07_plain_lvalue_control", "fr (gi);", 2),
         ("e", "e11_freefn_pair_const_src", "const TA a (1); fc (a);", 100),
@@ -2664,7 +2730,8 @@ fn cpp_ref_binding_cv_tier_picks_the_same_overload_as_gcc() {
     for (which, name, body, want) in forms {
         let head = if which == "d" { head_d } else { head_e };
         let sp = dir.join(format!("{name}.cpp"));
-        fs::write(&sp, format!("{head}int main () {{ {body} return seen % 1000; }}\n")).expect("写夹具");
+        fs::write(&sp, format!("{head}int main () {{ {body} return seen % 1000; }}\n"))
+            .expect("写夹具");
         let o = dir.join(format!("{name}.o"));
         let c = Command::new(dcc)
             .args(["-std=c++14", "-c", "-o"])
@@ -2672,7 +2739,11 @@ fn cpp_ref_binding_cv_tier_picks_the_same_overload_as_gcc() {
             .arg(&sp)
             .output()
             .expect("dcc");
-        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        assert!(
+            c.status.success(),
+            "{name}: dcc 编译失败 {}",
+            String::from_utf8_lossy(&c.stderr)
+        );
         let exe = dir.join(format!("{name}.dcc"));
         let l = Command::new("g++")
             .arg("-no-pie")
@@ -2681,8 +2752,16 @@ fn cpp_ref_binding_cv_tier_picks_the_same_overload_as_gcc() {
             .arg(&exe)
             .output()
             .expect("link dcc");
-        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
-        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert!(
+            l.status.success(),
+            "{name}: 链接 dcc 产物 {}",
+            String::from_utf8_lossy(&l.stderr)
+        );
+        let rc = Command::new(&exe)
+            .status()
+            .expect("跑")
+            .code()
+            .unwrap_or(-1);
         assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
         if harness::tool_exists("g++") {
             let gexe = dir.join(format!("{name}.gxx"));
@@ -2694,7 +2773,11 @@ fn cpp_ref_binding_cv_tier_picks_the_same_overload_as_gcc() {
                 .output()
                 .expect("g++");
             assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
-            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            let grc = Command::new(&gexe)
+                .status()
+                .expect("跑 g++")
+                .code()
+                .unwrap_or(-1);
             assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
         }
     }
@@ -2729,16 +2812,8 @@ fn cpp_ctor_argument_reference_cv_feasibility_picks_like_gcc() {
     let forms: [(&str, &str, i32); 13] = [
         ("n01_ctor_pair_const_src", "const TA a (1); TB b (a);", 122),
         ("n02_ctor_pair_lvalue_src", "TA a (1); TB b (a);", 211),
-        (
-            "n03_ctor_decl_order_const_first",
-            "const TA a (1); TD d (a);",
-            122,
-        ),
-        (
-            "n04_ctor_decl_order_const_first_lvalue",
-            "TA a (1); TD d (a);",
-            211,
-        ),
+        ("n03_ctor_decl_order_const_first", "const TA a (1); TD d (a);", 122),
+        ("n04_ctor_decl_order_const_first_lvalue", "TA a (1); TD d (a);", 211),
         (
             "n06_ctor_only_const_lvalue_src",
             "TA a (1); TD d2 (a); TA a2 (2); TC c2 (a2);",
@@ -2755,7 +2830,8 @@ fn cpp_ctor_argument_reference_cv_feasibility_picks_like_gcc() {
     ];
     for (name, body, want) in forms {
         let sp = dir.join(format!("{name}.cpp"));
-        fs::write(&sp, format!("{head}int main () {{ {body} return seen % 1000; }}\n")).expect("写夹具");
+        fs::write(&sp, format!("{head}int main () {{ {body} return seen % 1000; }}\n"))
+            .expect("写夹具");
         let o = dir.join(format!("{name}.o"));
         let c = Command::new(dcc)
             .args(["-std=c++14", "-c", "-o"])
@@ -2763,7 +2839,11 @@ fn cpp_ctor_argument_reference_cv_feasibility_picks_like_gcc() {
             .arg(&sp)
             .output()
             .expect("dcc");
-        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        assert!(
+            c.status.success(),
+            "{name}: dcc 编译失败 {}",
+            String::from_utf8_lossy(&c.stderr)
+        );
         let exe = dir.join(format!("{name}.dcc"));
         let l = Command::new("g++")
             .arg("-no-pie")
@@ -2772,8 +2852,16 @@ fn cpp_ctor_argument_reference_cv_feasibility_picks_like_gcc() {
             .arg(&exe)
             .output()
             .expect("link dcc");
-        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
-        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert!(
+            l.status.success(),
+            "{name}: 链接 dcc 产物 {}",
+            String::from_utf8_lossy(&l.stderr)
+        );
+        let rc = Command::new(&exe)
+            .status()
+            .expect("跑")
+            .code()
+            .unwrap_or(-1);
         assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
         if harness::tool_exists("g++") {
             let gexe = dir.join(format!("{name}.gxx"));
@@ -2785,7 +2873,11 @@ fn cpp_ctor_argument_reference_cv_feasibility_picks_like_gcc() {
                 .output()
                 .expect("g++");
             assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
-            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            let grc = Command::new(&gexe)
+                .status()
+                .expect("跑 g++")
+                .code()
+                .unwrap_or(-1);
             assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
         }
     }
@@ -2821,67 +2913,32 @@ fn cpp_cv_feasibility_sieve_picks_like_gcc_on_every_road() {
     let forms: [(&str, &str, i32); 15] = [
         // 成员那一臂 (`s.m (a)`)
         ("a01_member_pair_const_lvalue", "S s; const TA a (1); s.m (a);", 122),
-        (
-            "a02_member_pair_nonconst_lvalue",
-            "S s; TA a (1); s.m (a);",
-            211,
-        ),
+        ("a02_member_pair_nonconst_lvalue", "S s; TA a (1); s.m (a);", 211),
         ("a15_member_scalar_pair_const", "U u; const int ci = 3; u.m (ci);", 122),
         // 静态成员那一臂 (`SB::sm (a)` 普通限定名 + 命名空间里的类 + 模板实例)
-        (
-            "a04_static_pair_const_lvalue",
-            "const TA a (1); SB::sm (a);",
-            122,
-        ),
-        (
-            "a05_static_pair_nonconst_lvalue",
-            "TA a (1); SB::sm (a);",
-            211,
-        ),
+        ("a04_static_pair_const_lvalue", "const TA a (1); SB::sm (a);", 122),
+        ("a05_static_pair_nonconst_lvalue", "TA a (1); SB::sm (a);", 211),
         (
             "a03_static_pair_rvalue_const_src",
             "SB::sm (const_cast<const TA&>(*(new TA (1))));",
             122,
         ),
-        (
-            "a07_ns_class_static_const_src",
-            "const TA a (1); ns::SC::sm (a);",
-            122,
-        ),
-        (
-            "a10_tpl_static_pair_const_src",
-            "const TA a (1); Box<int>::sm (a);",
-            122,
-        ),
-        (
-            "a14_static_scalar_pair_const",
-            "const int ci = 3; UV::sm (ci);",
-            122,
-        ),
+        ("a07_ns_class_static_const_src", "const TA a (1); ns::SC::sm (a);", 122),
+        ("a10_tpl_static_pair_const_src", "const TA a (1); Box<int>::sm (a);", 122),
+        ("a14_static_scalar_pair_const", "const int ci = 3; UV::sm (ci);", 122),
         // ADL 两臂 (纯 ADL + 限定名那一路)
-        (
-            "a08_adl_pair_const_lvalue",
-            "Wrapper w; const TA a (1); fm (w, a);",
-            122,
-        ),
+        ("a08_adl_pair_const_lvalue", "Wrapper w; const TA a (1); fm (w, a);", 122),
         ("a09_adl_pair_nonconst_lvalue", "Wrapper w; TA a (1); fm (w, a);", 211),
-        (
-            "a16_adl_scalar_pair_const",
-            "Wrapper w; const int ci = 3; fs (w, ci);",
-            122,
-        ),
+        ("a16_adl_scalar_pair_const", "Wrapper w; const int ci = 3; fs (w, ci);", 122),
         // 非 cv 那一轴的读数不许被筛动 (对照形)
         ("a17_member_other_axis_int_src", "U u; int i = 5; u.m (i);", 211),
         ("a18_member_other_axis_long_src", "U u; long l = 5; u.m (l);", 133),
-        (
-            "a19_ns_free_qualified_const_src",
-            "const TA a (1); ff::g (a);",
-            122,
-        ),
+        ("a19_ns_free_qualified_const_src", "const TA a (1); ff::g (a);", 122),
     ];
     for (name, body, want) in forms {
         let sp = dir.join(format!("{name}.cpp"));
-        fs::write(&sp, format!("{head}int main () {{ {body} return seen % 1000; }}\n")).expect("写夹具");
+        fs::write(&sp, format!("{head}int main () {{ {body} return seen % 1000; }}\n"))
+            .expect("写夹具");
         let o = dir.join(format!("{name}.o"));
         let c = Command::new(dcc)
             .args(["-std=c++14", "-c", "-o"])
@@ -2889,7 +2946,11 @@ fn cpp_cv_feasibility_sieve_picks_like_gcc_on_every_road() {
             .arg(&sp)
             .output()
             .expect("dcc");
-        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        assert!(
+            c.status.success(),
+            "{name}: dcc 编译失败 {}",
+            String::from_utf8_lossy(&c.stderr)
+        );
         let exe = dir.join(format!("{name}.dcc"));
         let l = Command::new("g++")
             .arg("-no-pie")
@@ -2898,8 +2959,16 @@ fn cpp_cv_feasibility_sieve_picks_like_gcc_on_every_road() {
             .arg(&exe)
             .output()
             .expect("link dcc");
-        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
-        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert!(
+            l.status.success(),
+            "{name}: 链接 dcc 产物 {}",
+            String::from_utf8_lossy(&l.stderr)
+        );
+        let rc = Command::new(&exe)
+            .status()
+            .expect("跑")
+            .code()
+            .unwrap_or(-1);
         assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
         if harness::tool_exists("g++") {
             let gexe = dir.join(format!("{name}.gxx"));
@@ -2911,7 +2980,11 @@ fn cpp_cv_feasibility_sieve_picks_like_gcc_on_every_road() {
                 .output()
                 .expect("g++");
             assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
-            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            let grc = Command::new(&gexe)
+                .status()
+                .expect("跑 g++")
+                .code()
+                .unwrap_or(-1);
             assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
         }
     }
@@ -2951,30 +3024,19 @@ fn cpp_static_member_via_object_has_no_this_but_keeps_the_side_effect() {
             122,
         ),
         ("v04_single_candidate_object", "OnlyS o; TA a (1); o.sm (a);", 211),
-        (
-            "v05_const_object_spelling",
-            "const SB co; TA a (1); co.sm (a);",
-            211,
-        ),
-        (
-            "v06_tpl_object_spelling",
-            "Box<int> b; const TA a (1); b.sm (a);",
-            122,
-        ),
+        ("v05_const_object_spelling", "const SB co; TA a (1); co.sm (a);", 211),
+        ("v06_tpl_object_spelling", "Box<int> b; const TA a (1); b.sm (a);", 122),
         ("v07_static_data_via_object", "SD o; return (seen = o.v + 5);", 12),
         ("v08_qualified_control", "const TA a (1); SB::sm (a);", 122),
-        (
-            "v09_instance_control",
-            "SB o; TA a (1); o.sm (a); SB::sm (a);",
-            211,
-        ),
+        ("v09_instance_control", "SB o; TA a (1); o.sm (a); SB::sm (a);", 211),
         ("v10_side_effect_object_expr", "TA a (1); mk ().sm (a);", 216),
         ("v11_side_effect_const_src", "const TA a (1); mk ().sm (a);", 127),
         ("v12_paren_object_expr", "SB o; TA a (1); (o).sm (a);", 211),
     ];
     for (name, body, want) in forms {
         let sp = dir.join(format!("{name}.cpp"));
-        fs::write(&sp, format!("{head}int main () {{ {body} return (seen + side) % 1000; }}\n")).expect("写夹具");
+        fs::write(&sp, format!("{head}int main () {{ {body} return (seen + side) % 1000; }}\n"))
+            .expect("写夹具");
         let o = dir.join(format!("{name}.o"));
         let c = Command::new(dcc)
             .args(["-std=c++14", "-c", "-o"])
@@ -2982,7 +3044,11 @@ fn cpp_static_member_via_object_has_no_this_but_keeps_the_side_effect() {
             .arg(&sp)
             .output()
             .expect("dcc");
-        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        assert!(
+            c.status.success(),
+            "{name}: dcc 编译失败 {}",
+            String::from_utf8_lossy(&c.stderr)
+        );
         let exe = dir.join(format!("{name}.dcc"));
         let l = Command::new("g++")
             .arg("-no-pie")
@@ -2991,8 +3057,16 @@ fn cpp_static_member_via_object_has_no_this_but_keeps_the_side_effect() {
             .arg(&exe)
             .output()
             .expect("link dcc");
-        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
-        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert!(
+            l.status.success(),
+            "{name}: 链接 dcc 产物 {}",
+            String::from_utf8_lossy(&l.stderr)
+        );
+        let rc = Command::new(&exe)
+            .status()
+            .expect("跑")
+            .code()
+            .unwrap_or(-1);
         assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
         if harness::tool_exists("g++") {
             let gexe = dir.join(format!("{name}.gxx"));
@@ -3004,7 +3078,11 @@ fn cpp_static_member_via_object_has_no_this_but_keeps_the_side_effect() {
                 .output()
                 .expect("g++");
             assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
-            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            let grc = Command::new(&gexe)
+                .status()
+                .expect("跑 g++")
+                .code()
+                .unwrap_or(-1);
             assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
         }
     }
@@ -3117,7 +3195,11 @@ fn cpp_rvalue_ref_binding_feasibility_picks_like_gcc() {
             .arg(&sp)
             .output()
             .expect("dcc");
-        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        assert!(
+            c.status.success(),
+            "{name}: dcc 编译失败 {}",
+            String::from_utf8_lossy(&c.stderr)
+        );
         let exe = dir.join(format!("{name}.dcc"));
         let l = Command::new("g++")
             .arg("-no-pie")
@@ -3126,8 +3208,16 @@ fn cpp_rvalue_ref_binding_feasibility_picks_like_gcc() {
             .arg(&exe)
             .output()
             .expect("link dcc");
-        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
-        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert!(
+            l.status.success(),
+            "{name}: 链接 dcc 产物 {}",
+            String::from_utf8_lossy(&l.stderr)
+        );
+        let rc = Command::new(&exe)
+            .status()
+            .expect("跑")
+            .code()
+            .unwrap_or(-1);
         assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
         if harness::tool_exists("g++") {
             let gexe = dir.join(format!("{name}.gxx"));
@@ -3139,7 +3229,11 @@ fn cpp_rvalue_ref_binding_feasibility_picks_like_gcc() {
                 .output()
                 .expect("g++");
             assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
-            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            let grc = Command::new(&gexe)
+                .status()
+                .expect("跑 g++")
+                .code()
+                .unwrap_or(-1);
             assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
         }
     }
@@ -3178,7 +3272,11 @@ fn cpp_prvalue_initializes_the_object_itself() {
         ("f03_nested_prvalue", "P p (P (P (1))); (void) p; return code ();", 1),
         ("f04_meminit_prvalue", "H h (4); (void) h; return code ();", 2),
         ("f06_new_prvalue", "P* q = new P (P (1)); delete q; return code ();", 65),
-        ("f07_aggr_list_prvalue", "P arr [2] = { P (1), P (2) }; (void) arr; return code ();", 2),
+        (
+            "f07_aggr_list_prvalue",
+            "P arr [2] = { P (1), P (2) }; (void) arr; return code ();",
+            2,
+        ),
         ("f09_brace_init_prvalue", "P p {P (1)}; (void) p; return code ();", 1),
         ("f10_static_local_prvalue", "static P s (P (1)); (void) s; return code ();", 1),
         ("f11_move_from_prvalue", "M m (M (1)); (void) m; return code ();", 1),
@@ -3196,7 +3294,11 @@ fn cpp_prvalue_initializes_the_object_itself() {
             .arg(&sp)
             .output()
             .expect("dcc");
-        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        assert!(
+            c.status.success(),
+            "{name}: dcc 编译失败 {}",
+            String::from_utf8_lossy(&c.stderr)
+        );
         let exe = dir.join(format!("{name}.dcc"));
         let l = Command::new("g++")
             .arg("-no-pie")
@@ -3205,8 +3307,16 @@ fn cpp_prvalue_initializes_the_object_itself() {
             .arg(&exe)
             .output()
             .expect("link dcc");
-        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
-        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert!(
+            l.status.success(),
+            "{name}: 链接 dcc 产物 {}",
+            String::from_utf8_lossy(&l.stderr)
+        );
+        let rc = Command::new(&exe)
+            .status()
+            .expect("跑")
+            .code()
+            .unwrap_or(-1);
         assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
         if harness::tool_exists("g++") {
             let gexe = dir.join(format!("{name}.gxx"));
@@ -3218,7 +3328,11 @@ fn cpp_prvalue_initializes_the_object_itself() {
                 .output()
                 .expect("g++");
             assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
-            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            let grc = Command::new(&gexe)
+                .status()
+                .expect("跑 g++")
+                .code()
+                .unwrap_or(-1);
             assert_eq!(grc, want, "{name}: g++ 自己的读数就是期望值（否则夹具写歪了）");
         }
     }
@@ -3280,7 +3394,8 @@ fn cpp_by_value_class_parameters_are_destroyed_like_locals() {
     ];
     for (name, body, want) in forms {
         let sp = dir.join(format!("{name}.cpp"));
-        fs::write(&sp, format!("{head}\nint main () {{ {body} return code (); }}\n")).expect("写夹具");
+        fs::write(&sp, format!("{head}\nint main () {{ {body} return code (); }}\n"))
+            .expect("写夹具");
         let o = dir.join(format!("{name}.o"));
         let c = Command::new(dcc)
             .args(["-std=c++14", "-c", "-o"])
@@ -3288,7 +3403,11 @@ fn cpp_by_value_class_parameters_are_destroyed_like_locals() {
             .arg(&sp)
             .output()
             .expect("dcc");
-        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        assert!(
+            c.status.success(),
+            "{name}: dcc 编译失败 {}",
+            String::from_utf8_lossy(&c.stderr)
+        );
         let exe = dir.join(format!("{name}.dcc"));
         let l = Command::new("g++")
             .arg("-no-pie")
@@ -3297,8 +3416,16 @@ fn cpp_by_value_class_parameters_are_destroyed_like_locals() {
             .arg(&exe)
             .output()
             .expect("link dcc");
-        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
-        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert!(
+            l.status.success(),
+            "{name}: 链接 dcc 产物 {}",
+            String::from_utf8_lossy(&l.stderr)
+        );
+        let rc = Command::new(&exe)
+            .status()
+            .expect("跑")
+            .code()
+            .unwrap_or(-1);
         assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
         if harness::tool_exists("g++") {
             let gexe = dir.join(format!("{name}.gxx"));
@@ -3310,7 +3437,11 @@ fn cpp_by_value_class_parameters_are_destroyed_like_locals() {
                 .output()
                 .expect("g++");
             assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
-            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            let grc = Command::new(&gexe)
+                .status()
+                .expect("跑 g++")
+                .code()
+                .unwrap_or(-1);
             assert_eq!(grc, want, "{name}: g++ 自己的读数就是期望值（否则夹具写歪了）");
         }
     }
@@ -3392,8 +3523,16 @@ fn cpp_this_cv_qualification_accepts_like_gcc() {
             .arg(&exe)
             .output()
             .expect("链接 dcc 产物");
-        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
-        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert!(
+            l.status.success(),
+            "{name}: 链接 dcc 产物 {}",
+            String::from_utf8_lossy(&l.stderr)
+        );
+        let rc = Command::new(&exe)
+            .status()
+            .expect("跑")
+            .code()
+            .unwrap_or(-1);
         assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
         if harness::tool_exists("g++") {
             let gexe = dir.join(format!("{name}.gxx"));
@@ -3405,7 +3544,11 @@ fn cpp_this_cv_qualification_accepts_like_gcc() {
                 .output()
                 .expect("g++");
             assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
-            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            let grc = Command::new(&gexe)
+                .status()
+                .expect("跑 g++")
+                .code()
+                .unwrap_or(-1);
             assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
         }
     }
@@ -3444,7 +3587,11 @@ fn cpp_block_scope_alias_still_accepts_like_gcc() {
         ("a04_ptr_alias_file", "cip q = &ci; gcp (q);", 32),
         ("a05_block_ptr_alias", "typedef const int *bl; bl q = &ci; gcp (q);", 32),
         ("a06_block_ptr_mutable", "typedef int *bil; bil p = &gi; gp (p); *p = 3;", 31),
-        ("a07_multi_declarator", "typedef const int cax, cbx; cax p = 1; gc1 (p); g1 (gi);", 21),
+        (
+            "a07_multi_declarator",
+            "typedef const int cax, cbx; cax p = 1; gc1 (p); g1 (gi);",
+            21,
+        ),
         ("a08_pair_const_obj", "const P pp; pp.g ();", 42),
         ("a09_pair_nonconst_obj", "P pp; pp.g ();", 41),
         ("a10_alias_const_class", "cP pp; pp.g ();", 42),
@@ -3474,8 +3621,16 @@ fn cpp_block_scope_alias_still_accepts_like_gcc() {
             .arg(&exe)
             .output()
             .expect("链接 dcc 产物");
-        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
-        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert!(
+            l.status.success(),
+            "{name}: 链接 dcc 产物 {}",
+            String::from_utf8_lossy(&l.stderr)
+        );
+        let rc = Command::new(&exe)
+            .status()
+            .expect("跑")
+            .code()
+            .unwrap_or(-1);
         assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
         if harness::tool_exists("g++") {
             let gexe = dir.join(format!("{name}.gxx"));
@@ -3487,7 +3642,11 @@ fn cpp_block_scope_alias_still_accepts_like_gcc() {
                 .output()
                 .expect("g++");
             assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
-            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            let grc = Command::new(&gexe)
+                .status()
+                .expect("跑 g++")
+                .code()
+                .unwrap_or(-1);
             assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
         }
     }
@@ -3543,7 +3702,11 @@ fn discarded_expression_statement_still_evaluates_like_gcc() {
             .arg(&sp)
             .output()
             .expect("dcc");
-        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        assert!(
+            c.status.success(),
+            "{name}: dcc 编译失败 {}",
+            String::from_utf8_lossy(&c.stderr)
+        );
         let exe = dir.join(format!("{name}.dcc"));
         let l = Command::new("g++")
             .arg("-no-pie")
@@ -3552,8 +3715,16 @@ fn discarded_expression_statement_still_evaluates_like_gcc() {
             .arg(&exe)
             .output()
             .expect("link dcc");
-        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
-        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert!(
+            l.status.success(),
+            "{name}: 链接 dcc 产物 {}",
+            String::from_utf8_lossy(&l.stderr)
+        );
+        let rc = Command::new(&exe)
+            .status()
+            .expect("跑")
+            .code()
+            .unwrap_or(-1);
         assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
         if harness::tool_exists("g++") {
             let gexe = dir.join(format!("{name}.gxx"));
@@ -3565,7 +3736,11 @@ fn discarded_expression_statement_still_evaluates_like_gcc() {
                 .output()
                 .expect("g++");
             assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
-            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            let grc = Command::new(&gexe)
+                .status()
+                .expect("跑 g++")
+                .code()
+                .unwrap_or(-1);
             assert_eq!(grc, want, "{name}: g++ 自己的读数就是期望值（否则夹具写歪了）");
         }
     }
@@ -3626,7 +3801,11 @@ fn compound_assignment_evaluates_rhs_before_lhs_value_like_gcc() {
             .arg(&sp)
             .output()
             .expect("dcc");
-        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        assert!(
+            c.status.success(),
+            "{name}: dcc 编译失败 {}",
+            String::from_utf8_lossy(&c.stderr)
+        );
         let exe = dir.join(format!("{name}.dcc"));
         let l = Command::new("g++")
             .arg("-no-pie")
@@ -3635,8 +3814,16 @@ fn compound_assignment_evaluates_rhs_before_lhs_value_like_gcc() {
             .arg(&exe)
             .output()
             .expect("link dcc");
-        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
-        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert!(
+            l.status.success(),
+            "{name}: 链接 dcc 产物 {}",
+            String::from_utf8_lossy(&l.stderr)
+        );
+        let rc = Command::new(&exe)
+            .status()
+            .expect("跑")
+            .code()
+            .unwrap_or(-1);
         assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
         if harness::tool_exists("g++") {
             let gexe = dir.join(format!("{name}.gxx"));
@@ -3648,7 +3835,11 @@ fn compound_assignment_evaluates_rhs_before_lhs_value_like_gcc() {
                 .output()
                 .expect("g++");
             assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
-            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            let grc = Command::new(&gexe)
+                .status()
+                .expect("跑 g++")
+                .code()
+                .unwrap_or(-1);
             assert_eq!(grc, want, "{name}: g++ 自己是期望值（否则夹具写歪了）");
         }
     }
@@ -3702,10 +3893,7 @@ int main () { S s; return s.n; }
             assert!(!r.status.success(), "{name}: 语义错误必须被 -fsyntax-only 抓到");
             assert!(stderr.contains("missing"), "{name}: 诊断要点名失败位点: {stderr}");
         }
-        assert!(
-            fs::metadata(&out).is_err(),
-            "{name}: -fsyntax-only 不许产出目标文件"
-        );
+        assert!(fs::metadata(&out).is_err(), "{name}: -fsyntax-only 不许产出目标文件");
 
         if harness::tool_exists("g++") {
             let g = Command::new("g++")
@@ -3713,11 +3901,7 @@ int main () { S s; return s.n; }
                 .arg(&sp)
                 .output()
                 .expect("g++");
-            assert_eq!(
-                g.status.success(),
-                should_pass,
-                "{name}: g++ 真值侧与夹具预期不一致"
-            );
+            assert_eq!(g.status.success(), should_pass, "{name}: g++ 真值侧与夹具预期不一致");
         }
     }
     let _ = fs::remove_dir_all(&dir);
@@ -3761,18 +3945,46 @@ fn cpp_binary_operator_overload_selects_on_value_category_like_gcc() {
         // 移动那一格: 显式 xvalue
         ("v02_xvalue_picks_move", "Mem a (1), b (2); b = (Mem&&) a; return seen;", 71),
         // 声明序反过来也不许影响取舍
-        ("v03_declaration_order_ignored", "Rev a (1), b (2); b = (Rev&&) a; return seen;", 201),
-        ("v04_declaration_order_ignored_lvalue", "Rev a (1), b (2); b = a; return seen;", 101),
+        (
+            "v03_declaration_order_ignored",
+            "Rev a (1), b (2); b = (Rev&&) a; return seen;",
+            201,
+        ),
+        (
+            "v04_declaration_order_ignored_lvalue",
+            "Rev a (1), b (2); b = a; return seen;",
+            101,
+        ),
         // `= default` 的赋值体内部那一格也走同一条排序
-        ("v05_defaulted_copy_member", "WM a (1, 2), b (7, 8); b = a; return seen + b.s;", 13),
-        ("v06_defaulted_move_member", "MV a (1, 2), b (7, 8); b = (MV&&) a; return seen + b.s;", 73),
-        ("v07_handwritten_xvalue_member", "Hand a (1), b (2); b = (Hand&&) a; return seen;", 71),
-        ("v08_defaulted_move_member_rev_order", "RM a (1), b (7); b = (RM&&) a; return seen;", 201),
+        (
+            "v05_defaulted_copy_member",
+            "WM a (1, 2), b (7, 8); b = a; return seen + b.s;",
+            13,
+        ),
+        (
+            "v06_defaulted_move_member",
+            "MV a (1, 2), b (7, 8); b = (MV&&) a; return seen + b.s;",
+            73,
+        ),
+        (
+            "v07_handwritten_xvalue_member",
+            "Hand a (1), b (2); b = (Hand&&) a; return seen;",
+            71,
+        ),
+        (
+            "v08_defaulted_move_member_rev_order",
+            "RM a (1), b (7); b = (RM&&) a; return seen;",
+            201,
+        ),
         // 只声明了拷贝那一枚时, 右值实参照旧绑 `const Wrap&` (罚分不许变成新拒)
         ("v09_only_copy_rvalue_still_works", "Wrap w (1); w = Wrap (4); return seen;", 13),
         ("v10_only_copy_lvalue", "Wrap a (1), c (3); a = c; return seen;", 12),
         // `= default` 写在非 const 左值引用形参上：同样是「编译器提供实体」那一形
-        ("v11_defaulted_on_nonconst_lref_param", "Lr a (1), b (2); b = a; return seen;", 11),
+        (
+            "v11_defaulted_on_nonconst_lref_param",
+            "Lr a (1), b (2); b = a; return seen;",
+            11,
+        ),
     ];
     for (name, body, want) in forms {
         let sp = dir.join(format!("{name}.cpp"));
@@ -3784,7 +3996,11 @@ fn cpp_binary_operator_overload_selects_on_value_category_like_gcc() {
             .arg(&sp)
             .output()
             .expect("dcc");
-        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        assert!(
+            c.status.success(),
+            "{name}: dcc 编译失败 {}",
+            String::from_utf8_lossy(&c.stderr)
+        );
         let exe = dir.join(format!("{name}.dcc"));
         let l = Command::new("g++")
             .arg("-no-pie")
@@ -3793,8 +4009,16 @@ fn cpp_binary_operator_overload_selects_on_value_category_like_gcc() {
             .arg(&exe)
             .output()
             .expect("link dcc");
-        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
-        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert!(
+            l.status.success(),
+            "{name}: 链接 dcc 产物 {}",
+            String::from_utf8_lossy(&l.stderr)
+        );
+        let rc = Command::new(&exe)
+            .status()
+            .expect("跑")
+            .code()
+            .unwrap_or(-1);
         assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
         if harness::tool_exists("g++") {
             let gexe = dir.join(format!("{name}.gxx"));
@@ -3806,7 +4030,11 @@ fn cpp_binary_operator_overload_selects_on_value_category_like_gcc() {
                 .output()
                 .expect("g++");
             assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
-            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            let grc = Command::new(&gexe)
+                .status()
+                .expect("跑 g++")
+                .code()
+                .unwrap_or(-1);
             assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
         }
     }

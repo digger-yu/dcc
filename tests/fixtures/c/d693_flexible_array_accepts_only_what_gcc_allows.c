@@ -31,9 +31,13 @@ struct FlexEnd {
   int n;
   int x[];
 };
+/* Sole-member flexible arrays are a newer extension. Keep the declaration out
+ * of the portable host fixture; dcc still compiles it with the feature macro. */
+#ifdef DCC_TEST_GCC15_FLEXIBLE_ARRAY_MEMBERS
 struct OnlyFlex {
   int x[];
 };
+#endif
 
 /* 2) GNU 的零长数组：之后还有字段也收（实测 B5/B6） */
 struct ZeroLen {
@@ -46,7 +50,9 @@ struct TypedefZ {
   int y;
 };
 
-/* 3) union 里的柔性：末位与非末位都收（实测 B3/B4） */
+/* 3) union 里的柔性：末位与非末位都收（GCC 15 实测 B3/B4）。
+ * GCC 13 rejects flexible array members in unions, so gate only this extension. */
+#ifdef DCC_TEST_GCC15_FLEXIBLE_ARRAY_MEMBERS
 union UFlex {
   int y;
   int x[];
@@ -55,12 +61,16 @@ union UFlex2 {
   int x[];
   int y;
 };
+#endif
 
-/* 4) 纯前向声明那一枚成员不声明东西 ⇒ 柔性照样算末位（实测 B7） */
+/* 4) 纯前向声明那一枚成员不声明东西 ⇒ 柔性照样算末位（GCC 15 实测 B7）。
+ * A sole flexible-array member is likewise newer than GCC 13. */
+#ifdef DCC_TEST_GCC15_FLEXIBLE_ARRAY_MEMBERS
 struct TagOnly {
   int x[];
   struct Fwd;
 };
+#endif
 
 /* 5) `_Static_assert` 收尾（那一枚也不算字段，实测 E2） */
 struct WithAssert {
@@ -82,25 +92,31 @@ struct Outer {
 
 int main (void) {
   struct FlexEnd fe = { 40 };
+#ifdef DCC_TEST_GCC15_FLEXIBLE_ARRAY_MEMBERS
   struct OnlyFlex of;
   (void) of;
+#endif
   struct ZeroLen zl;
   zl.y = 7;
   struct TypedefZ tz;
   tz.y = 3;
+  int uf_value = 5;
+#ifdef DCC_TEST_GCC15_FLEXIBLE_ARRAY_MEMBERS
   union UFlex uf;
   uf.y = 5;
   union UFlex2 uf2;
   uf2.y = uf.y;
+  uf_value = uf2.y;
   struct TagOnly to;
   (void) to;
+#endif
   struct WithAssert wa = { 11 };
   struct Outer out;
   out.k = 1;
   out.in.n = 2;
   out.after = 3;
   printf ("(fe %d) (zl %d) (uf %d) (to %d) (zx %d) (inner %d) (se %d) (last %d)\n",
-          fe.n, zl.y, uf2.y, 9, tz.y,
+          fe.n, zl.y, uf_value, 9, tz.y,
           out.k + out.in.n + out.after, wa.n, 13);
   return 0;
 }

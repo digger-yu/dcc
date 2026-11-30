@@ -39,13 +39,11 @@ fn d638_static_local_guard_is_inlined_not_external() {
         "D638: guard must be loaded as an i64 word from its address"
     );
     assert!(
-        s.contains("op: BinOp::EqEq,")
-            && s.contains("Operand::Int(0),"),
+        s.contains("op: BinOp::EqEq,") && s.contains("Operand::Int(0),"),
         "D638: guard must be compared against 0 to decide whether to initialize"
     );
     assert!(
-        s.contains("kind: InstKind::Store {")
-            && s.contains("src: Operand::Int(1),"),
+        s.contains("kind: InstKind::Store {") && s.contains("src: Operand::Int(1),"),
         "D638: guard must be marked done by storing 1 after initialization"
     );
 }

@@ -309,7 +309,8 @@ impl FnSym {
             owner: None,
             is_const: false,
             is_static: false,
-            existing: Some(sym), linkage: CxxLinkage::External,
+            existing: Some(sym),
+            linkage: CxxLinkage::External,
         }
     }
 
@@ -321,7 +322,8 @@ impl FnSym {
             owner: Some(owner),
             is_const: false,
             is_static: false,
-            existing: None, linkage: CxxLinkage::External,
+            existing: None,
+            linkage: CxxLinkage::External,
         }
     }
 
@@ -333,7 +335,8 @@ impl FnSym {
             owner: Some(owner),
             is_const: false,
             is_static: false,
-            existing: Some(sym), linkage: CxxLinkage::External,
+            existing: Some(sym),
+            linkage: CxxLinkage::External,
         }
     }
 
@@ -345,7 +348,8 @@ impl FnSym {
             owner: Some(owner),
             is_const: false,
             is_static: false,
-            existing: None, linkage: CxxLinkage::External,
+            existing: None,
+            linkage: CxxLinkage::External,
         }
     }
 
@@ -357,7 +361,8 @@ impl FnSym {
             owner: Some(owner),
             is_const: false,
             is_static: false,
-            existing: Some(sym), linkage: CxxLinkage::External,
+            existing: Some(sym),
+            linkage: CxxLinkage::External,
         }
     }
 }
@@ -824,11 +829,7 @@ impl CxxType {
                     // 两者中较高的秩 (64 位下 `long` 与 `unsigned long long`
                     // 的结果是 `unsigned long long`)。
                     let hi = x.max(y);
-                    CxxType::integer(if hi.is_signed() {
-                        hi.unsigned_pair()
-                    } else {
-                        hi
-                    })
+                    CxxType::integer(if hi.is_signed() { hi.unsigned_pair() } else { hi })
                 }
             },
         })
@@ -2089,10 +2090,7 @@ fn class_ptr_conv_tier(p: &CxxType, a: &CxxType) -> Option<ParamArgRank> {
         },
         _ => return None,
     };
-    if pt == at
-        || !matches!(pt, CxxType::Class(_))
-        || !matches!(at, CxxType::Class(_))
-    {
+    if pt == at || !matches!(pt, CxxType::Class(_)) || !matches!(at, CxxType::Class(_)) {
         return None;
     }
     // 剥掉来源的 cv 不是「一次上转型」, 而是根本接不住 —— 那一格交给可行性问。
@@ -2241,7 +2239,8 @@ fn rank_param_arg(
         // 退化为指针。这是左值转换，属 ExactMatch 那一段；退化后再按指针规则判
         // 「仅加 cv」（`char[1]` → `const char*` 是 Qualify，不是 Inexact）。
         // 引用形参那一支在上面已经按 identity 接过（`T(&)[N]` 绑数组不退化）。
-        let refined = if p == &decayed {
+
+        if p == &decayed {
             ParamArgRank::Exact
         } else if cv_only_added(p, &decayed) {
             ParamArgRank::Qualify
@@ -2249,8 +2248,7 @@ fn rank_param_arg(
             ParamArgRank::User
         } else {
             ParamArgRank::Inexact
-        };
-        refined
+        }
     } else if cv_only_added(p, a) {
         ParamArgRank::Qualify
     } else if let Some(tier) = class_ptr_conv_tier(p, a) {
@@ -2365,13 +2363,10 @@ fn const_lref_binds_rvalue(p: &CxxType, a: &CxxType) -> bool {
     match p {
         CxxType::LValueRef { to_cv, to } => {
             to_cv.is_const
-                && !matches!(
-                    &**to,
-                    CxxType::Class(_) | CxxType::Enum(_)
-                )
+                && !matches!(&**to, CxxType::Class(_) | CxxType::Enum(_))
                 && !matches!(a, CxxType::LValueRef { .. } | CxxType::RValueRef { .. })
                 && **to == *a
-        }
+        },
         _ => false,
     }
 }
@@ -2872,11 +2867,8 @@ impl Sema {
     fn static_data_member_def_linkage_name(&self, name: &str) -> Option<String> {
         let member = name.rsplit_once("::")?.1;
         let (class, _field) = self.static_data_member_field(name)?;
-        let class_link =
-            crate::cpp::lower_ir::class_symbol_link_name(&self.symbols, class)?;
-        Some(crate::cpp::lower_ir::static_data_member_symbol(
-            &class_link, member,
-        ))
+        let class_link = crate::cpp::lower_ir::class_symbol_link_name(&self.symbols, class)?;
+        Some(crate::cpp::lower_ir::static_data_member_symbol(&class_link, member))
     }
 
     /// 名字 `Cls::member` 若是某个类的**静态数据成员**, 交回 `(类符号, 成员符号)`。
@@ -2959,18 +2951,17 @@ impl Sema {
         };
         // qual 是类但没过 static 判据 ⇒ 非静态成员不能这样定义。
         if self.class_symbol_named(qual).is_some() {
-            return Err(self.with_site(format!(
-                "'{}' is not a static data member of '{}'",
-                member, qual
-            )));
+            return Err(
+                self.with_site(format!("'{}' is not a static data member of '{}'", member, qual))
+            );
         }
         // 命名空间成员: 用既有限定名解析验证实体存在。
         match self.resolve_qualified_syms(&[qual.to_string()], member) {
             Ok(syms) if !syms.is_empty() => Ok(()),
-            _ => Err(self.with_site(format!(
-                "'{}' should have been declared inside '{}'",
-                member, qual
-            ))),
+            _ => {
+                Err(self
+                    .with_site(format!("'{}' should have been declared inside '{}'", member, qual)))
+            },
         }
     }
 
@@ -3033,10 +3024,9 @@ impl Sema {
             .map(|s| s.ty.clone())
             .collect();
         if candidates.is_empty() {
-            return Err(self.with_site(format!(
-                "no declaration matches '{}' in '{}'",
-                member, qual
-            )));
+            return Err(
+                self.with_site(format!("no declaration matches '{}' in '{}'", member, qual))
+            );
         }
         // 只在能比较的候选里比签名; 本站尚未落 `CxxType::Function` 的声明
         // (模板/依赖名等内部形态) 不参与, 避免把合法代码假拒掉。
@@ -3124,8 +3114,7 @@ impl Sema {
         };
         let owner_name = owner_sym.name.clone();
         let class_scope = owner_sym.scope;
-        let Some(class_link) =
-            crate::cpp::lower_ir::class_symbol_link_name(&self.symbols, owner)
+        let Some(class_link) = crate::cpp::lower_ir::class_symbol_link_name(&self.symbols, owner)
         else {
             return Ok(());
         };
@@ -3199,7 +3188,9 @@ impl Sema {
     fn static_array_member_needs_storage(ty: &CxxType) -> bool {
         fn scalar_leaf(ty: &CxxType) -> bool {
             match ty {
-                CxxType::Array { to, len: Some(_), .. } => scalar_leaf(to),
+                CxxType::Array {
+                    to, len: Some(_), ..
+                } => scalar_leaf(to),
                 CxxType::Array { .. } => false,
                 CxxType::Bool
                 | CxxType::Integer { .. }
@@ -3474,8 +3465,16 @@ impl Sema {
             let same = existing.ty == *ty;
             let completes = match (&existing.ty, ty) {
                 (
-                    CxxType::Array { cv: old_cv, to: old_inner, len: None },
-                    CxxType::Array { cv: new_cv, to: new_inner, len: Some(n) },
+                    CxxType::Array {
+                        cv: old_cv,
+                        to: old_inner,
+                        len: None,
+                    },
+                    CxxType::Array {
+                        cv: new_cv,
+                        to: new_inner,
+                        len: Some(n),
+                    },
                 ) => *n > 0 && old_cv == new_cv && **old_inner == **new_inner,
                 _ => false,
             };
@@ -3563,7 +3562,8 @@ impl Sema {
     /// 本就只返回空集 ⇒ **既有语义一字未变**。
     fn lookup_unqualified_impl(&self, name: &str, allow_nested_static: bool) -> Vec<SymbolId> {
         let mut scope = Some(self.current_scope);
-        while let Some(sid) = scope {            let s = &self.scopes[sid.0];
+        while let Some(sid) = scope {
+            let s = &self.scopes[sid.0];
             if let Some(syms) = s.lookup_local(name) {
                 // D1066 [basic.lookup.unqual] + [class.member.lookup]/1: 成员函数体里
                 // 类成员**遮蔽**外层 (含全局) 同名名字。词法链先撞到命名空间/全局的
@@ -3659,7 +3659,10 @@ impl Sema {
             if !crate::cpp::template::is_instance_class_name(&inst_name) {
                 return Vec::new();
             }
-            let Some(owner) = self.templates.nested_owner_of(&inst_name).map(str::to_string)
+            let Some(owner) = self
+                .templates
+                .nested_owner_of(&inst_name)
+                .map(str::to_string)
             else {
                 return Vec::new();
             };
@@ -3682,8 +3685,7 @@ impl Sema {
                     .copied()
                     .filter(|s| {
                         self.get_symbol(*s).is_some_and(|si| {
-                            si.is_static
-                                && matches!(si.kind, CxxSymbolKind::Method)
+                            si.is_static && matches!(si.kind, CxxSymbolKind::Method)
                         })
                     })
                     .collect();
@@ -3873,10 +3875,7 @@ impl Sema {
             let mut next = None;
             for &s in &syms {
                 if let Some(sym) = self.get_symbol(s) {
-                    if matches!(
-                        sym.kind,
-                        CxxSymbolKind::Class | CxxSymbolKind::Namespace
-                    ) {
+                    if matches!(sym.kind, CxxSymbolKind::Class | CxxSymbolKind::Namespace) {
                         next = Some(sym.scope);
                         break;
                     }
@@ -4027,7 +4026,9 @@ impl Sema {
             // 候选是类型名), 修法各不相同 —— 不分清就只能整文件二分。
             eprintln!(
                 "[sema-trace] CLSSCOPE cls={} name={} amb={} cands=[{}]",
-                self.get_symbol(cls).map(|s| s.name.clone()).unwrap_or_default(),
+                self.get_symbol(cls)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default(),
                 name,
                 ambiguous,
                 syms.iter()
@@ -4398,10 +4399,8 @@ impl Sema {
     /// 拿到的是 `Ident("A::E14::z")`)。漏掉这一臂的后果不是「晚一点折好」而是
     /// **永不重折**: `missing` 为假 ⇒ 不进池 ⇒ 使用点读一枚没写过的槽 (静默错值)。
     fn is_qual_const_shape(e: &CppExpr) -> bool {
-        matches!(
-            e,
-            CppExpr::TplStaticAccess { .. } | CppExpr::QualifiedAccess(..)
-        ) || matches!(e, CppExpr::Member(o, _) | CppExpr::PtrMember(o, _) if Self::qual_name_chain(o).is_some())
+        matches!(e, CppExpr::TplStaticAccess { .. } | CppExpr::QualifiedAccess(..))
+            || matches!(e, CppExpr::Member(o, _) | CppExpr::PtrMember(o, _) if Self::qual_name_chain(o).is_some())
             || matches!(e, CppExpr::Ident(n) if n.contains("::"))
     }
 
@@ -4451,10 +4450,7 @@ impl Sema {
     ///   `argument to 'decltype' must be an expression`（实测 `decltype (Nested::Inner)`
     ///   一枚类型名，g++ 拒；写成第二份清单就会随时间漂移成一收一拒）。
     fn kind_is_type_name(kind: CxxSymbolKind) -> bool {
-        matches!(
-            kind,
-            CxxSymbolKind::Class | CxxSymbolKind::Enum | CxxSymbolKind::TypeAlias
-        )
+        matches!(kind, CxxSymbolKind::Class | CxxSymbolKind::Enum | CxxSymbolKind::TypeAlias)
     }
 
     /// `D652` [expr.unary.op]/1 + [basic.lookup.qual]/1: 「这条限定路径查到哪些符号」的**唯一一座**。
@@ -4471,185 +4467,180 @@ impl Sema {
         path: &[String],
         name: &str,
     ) -> Result<Vec<SymbolId>, String> {
-            // 限定名访问: ns1::ns2::name / Enum::member
-            // 首段向外查找, 后续段在已解析作用域内查找
-            let mut scope = self.global_scope();
-            // D220: 路径最后解析到的**类** (不是它的 scope, 是 ClassId 本身),
-            // 因为基类链查询的入口是 ClassId。见下面的 [class.member.lookup] 臂。
-            let mut final_class: Option<ClassId> = None;
-            // D601: 路径最后解析到的**枚** (若有)。枚作限定符时末段只能是这枚枚自己的
-            // 枚举量, 所以这一身份存在期间, 按作用域的查找与按基类链的回退都不许参与
-            // (见 [`Self::enumerators_of_enum`])。
-            let mut final_enum: Option<SymbolId> = None;
-            for (idx, part) in path.iter().enumerate() {
-                // [basic.lookup.qual] 首段向外查找, 后续段限定在已解析作用域内
-                let mut syms = self.lookup_qualifier_segment(scope, part, idx == 0);
-                if syms.is_empty() {
-                    // D1179 [class.member.lookup]/1: 嵌套类型名是**基类**的成员,
-                    // 通过**派生类**限定也必须可见 —— 例 `sarif_result::worklist_item`,
-                    // 而 `worklist_item` 定义在基类 `sarif_location_manager` 里。
-                    // 路径**中间段**走的是 `lookup_qualified` (只查 `scope.lookup_local`),
-                    // 不含基类链; 基类回退原先只对**末段** `name` 生效 (见下面 D220 臂)。
-                    // GCC `diagnostic-format-sarif.cc:2248` 的 `add_any_include_chain`
-                    // 因此停在 `'worklist_item' not found in qualified name`。
-                    // 只接作用域持有者 (Class/Enum): 数据成员 / 函数名作不了路径段,
-                    // 接进来会让下一段在没有作用域的情况下继续走, 反而吞掉真错误。
-                    if let Some(owner) = self.scopes[scope.0].owner_symbol {
-                        if matches!(
-                            self.get_symbol(owner).map(|s| s.kind),
-                            Some(CxxSymbolKind::Class)
-                        ) {
-                            let (hits, _) = self.lookup_in_class(ClassId::from(owner), part);
-                            let kept: Vec<SymbolId> = hits
-                                .into_iter()
-                                .filter(|&s| {
-                                    matches!(
-                                        self.get_symbol(s).map(|x| x.kind),
-                                        Some(CxxSymbolKind::Class) | Some(CxxSymbolKind::Enum)
-                                    )
-                                })
-                                .collect();
-                            if !kept.is_empty() {
-                                syms = kept;
-                            }
+        // 限定名访问: ns1::ns2::name / Enum::member
+        // 首段向外查找, 后续段在已解析作用域内查找
+        let mut scope = self.global_scope();
+        // D220: 路径最后解析到的**类** (不是它的 scope, 是 ClassId 本身),
+        // 因为基类链查询的入口是 ClassId。见下面的 [class.member.lookup] 臂。
+        let mut final_class: Option<ClassId> = None;
+        // D601: 路径最后解析到的**枚** (若有)。枚作限定符时末段只能是这枚枚自己的
+        // 枚举量, 所以这一身份存在期间, 按作用域的查找与按基类链的回退都不许参与
+        // (见 [`Self::enumerators_of_enum`])。
+        let mut final_enum: Option<SymbolId> = None;
+        for (idx, part) in path.iter().enumerate() {
+            // [basic.lookup.qual] 首段向外查找, 后续段限定在已解析作用域内
+            let mut syms = self.lookup_qualifier_segment(scope, part, idx == 0);
+            if syms.is_empty() {
+                // D1179 [class.member.lookup]/1: 嵌套类型名是**基类**的成员,
+                // 通过**派生类**限定也必须可见 —— 例 `sarif_result::worklist_item`,
+                // 而 `worklist_item` 定义在基类 `sarif_location_manager` 里。
+                // 路径**中间段**走的是 `lookup_qualified` (只查 `scope.lookup_local`),
+                // 不含基类链; 基类回退原先只对**末段** `name` 生效 (见下面 D220 臂)。
+                // GCC `diagnostic-format-sarif.cc:2248` 的 `add_any_include_chain`
+                // 因此停在 `'worklist_item' not found in qualified name`。
+                // 只接作用域持有者 (Class/Enum): 数据成员 / 函数名作不了路径段,
+                // 接进来会让下一段在没有作用域的情况下继续走, 反而吞掉真错误。
+                if let Some(owner) = self.scopes[scope.0].owner_symbol {
+                    if matches!(self.get_symbol(owner).map(|s| s.kind), Some(CxxSymbolKind::Class))
+                    {
+                        let (hits, _) = self.lookup_in_class(ClassId::from(owner), part);
+                        let kept: Vec<SymbolId> = hits
+                            .into_iter()
+                            .filter(|&s| {
+                                matches!(
+                                    self.get_symbol(s).map(|x| x.kind),
+                                    Some(CxxSymbolKind::Class) | Some(CxxSymbolKind::Enum)
+                                )
+                            })
+                            .collect();
+                        if !kept.is_empty() {
+                            syms = kept;
                         }
                     }
                 }
-                if syms.is_empty() {
-                    if std::env::var("DCC_SEMA_TRACE").is_ok() {
-                        // 诊断: 这条硬错只给出末段名, 看不出整条限定链与它是在
-                        // **哪一个**被构建的声明里失败的 (依赖名未代入 vs 作用域
-                        // 真的没有这个名字, 两种修法完全不同)。
-                        eprintln!(
-                            "[sema-trace] QUALFAIL path=[{}] name={} idx={} in={}",
-                            path.join("::"),
-                            name,
-                            idx,
-                            self.use_site()
-                        );
-                    }
-                    // D423: 这条墙同样按拼写出现在成百个点上, 光给末段名分不出
-                    // 「依赖名未代入」与「作用域真的没有」。
-                    return Err(
-                        self.with_site(format!("'{}' not found in qualified name", part))
+            }
+            if syms.is_empty() {
+                if std::env::var("DCC_SEMA_TRACE").is_ok() {
+                    // 诊断: 这条硬错只给出末段名, 看不出整条限定链与它是在
+                    // **哪一个**被构建的声明里失败的 (依赖名未代入 vs 作用域
+                    // 真的没有这个名字, 两种修法完全不同)。
+                    eprintln!(
+                        "[sema-trace] QUALFAIL path=[{}] name={} idx={} in={}",
+                        path.join("::"),
+                        name,
+                        idx,
+                        self.use_site()
                     );
                 }
-                // 找 namespace/class/enum 作为路径段
-                let mut found_scope = None;
-                for &s in &syms {
-                    if let Some(sym) = self.get_symbol(s) {
-                        match sym.kind {
-                            CxxSymbolKind::Class | CxxSymbolKind::Namespace => {
-                                found_scope = Some(sym.scope);
-                                // D220: 只有**类**才有基类链; 命名空间没有成员继承可言。
-                                if matches!(sym.kind, CxxSymbolKind::Class) {
-                                    final_class = Some(ClassId(s.0));
+                // D423: 这条墙同样按拼写出现在成百个点上, 光给末段名分不出
+                // 「依赖名未代入」与「作用域真的没有」。
+                return Err(self.with_site(format!("'{}' not found in qualified name", part)));
+            }
+            // 找 namespace/class/enum 作为路径段
+            let mut found_scope = None;
+            for &s in &syms {
+                if let Some(sym) = self.get_symbol(s) {
+                    match sym.kind {
+                        CxxSymbolKind::Class | CxxSymbolKind::Namespace => {
+                            found_scope = Some(sym.scope);
+                            // D220: 只有**类**才有基类链; 命名空间没有成员继承可言。
+                            if matches!(sym.kind, CxxSymbolKind::Class) {
+                                final_class = Some(ClassId(s.0));
+                            }
+                            // D601: 限定符里只有**末尾那一段是枚**时才按枚筛末段。
+                            final_enum = None;
+                            break;
+                        },
+                        // D202 [dcl.typedef]/1 + [basic.lookup.qual]/1: typedef
+                        // 名指向类时是**那个类的另一个名字**, 可以作限定符前缀
+                        // (`typedef S wide; wide::create(p);`)。作用域取被指向
+                        // 的**类符号**的 scope —— 别名符号自己的 scope 是声明处的
+                        // 命名空间, 用它会把 `create` 查到隔壁去。
+                        CxxSymbolKind::TypeAlias => {
+                            if let CxxType::Class(id) = sym.ty.clone() {
+                                if let Some(c) = self.get_symbol(id.as_symbol()) {
+                                    found_scope = Some(c.scope);
+                                    // D220: 别名作限定符时基类链属于**被指向的类**。
+                                    final_class = Some(id);
+                                    final_enum = None;
+                                    break;
                                 }
-                                // D601: 限定符里只有**末尾那一段是枚**时才按枚筛末段。
-                                final_enum = None;
-                                break;
-                            },
-                            // D202 [dcl.typedef]/1 + [basic.lookup.qual]/1: typedef
-                            // 名指向类时是**那个类的另一个名字**, 可以作限定符前缀
-                            // (`typedef S wide; wide::create(p);`)。作用域取被指向
-                            // 的**类符号**的 scope —— 别名符号自己的 scope 是声明处的
-                            // 命名空间, 用它会把 `create` 查到隔壁去。
-                            CxxSymbolKind::TypeAlias => {
-                                if let CxxType::Class(id) = sym.ty.clone() {
-                                    if let Some(c) = self.get_symbol(id.as_symbol()) {
-                                        found_scope = Some(c.scope);
-                                        // D220: 别名作限定符时基类链属于**被指向的类**。
-                                        final_class = Some(id);
-                                        final_enum = None;
-                                        break;
-                                    }
-                                }
-                            },
-                            CxxSymbolKind::Enum => {
-                                // D601 [enum.context]/7 + [basic.lookup.qual]/1: 枚名作
-                                // nested-name-specifier 时, 它**就是**末段的查找范围 ——
-                                // 只有这枚枚的枚举量算命中。旧臂只置 `is_enum` 而**不动
-                                // scope**, 而本圈的 `scope` 从 `global_scope()` 起算 ⇒
-                                // 类内成员体里写 `E14::z` 时末段查的是全局作用域, 交回
-                                // `'z' not found in qualified name … 限定符解析为类别名
-                                // '<not a class>'`; 从属主类起写的完整路径 (`A::E14::z`)
-                                // 恰好先把 scope 切到了类作用域, 才显得是通的。
-                                // 注意这里**不**把 scope 切到枚的声明处再按名查: dcc 把
-                                // 枚举量注入包围作用域 (`D493` 界内), 那样 `E14::m` 会连
-                                // 邻枚 `E13` 的枚量一起收下 (g++ 实测拒)。身份判据见
-                                // [`Self::enumerators_of_enum`]。
-                                found_scope = Some(sym.scope);
-                                final_enum = Some(sym.id);
-                                // 基类链的入口随限定符一起被枚接管: 更早那一段的类不再是
-                                // 末段的查找入口 (`E::e` 不沿继承找, 枚量也不是基类成员)。
-                                final_class = None;
-                                break;
-                            },
-                            _ => {},
-                        }
+                            }
+                        },
+                        CxxSymbolKind::Enum => {
+                            // D601 [enum.context]/7 + [basic.lookup.qual]/1: 枚名作
+                            // nested-name-specifier 时, 它**就是**末段的查找范围 ——
+                            // 只有这枚枚的枚举量算命中。旧臂只置 `is_enum` 而**不动
+                            // scope**, 而本圈的 `scope` 从 `global_scope()` 起算 ⇒
+                            // 类内成员体里写 `E14::z` 时末段查的是全局作用域, 交回
+                            // `'z' not found in qualified name … 限定符解析为类别名
+                            // '<not a class>'`; 从属主类起写的完整路径 (`A::E14::z`)
+                            // 恰好先把 scope 切到了类作用域, 才显得是通的。
+                            // 注意这里**不**把 scope 切到枚的声明处再按名查: dcc 把
+                            // 枚举量注入包围作用域 (`D493` 界内), 那样 `E14::m` 会连
+                            // 邻枚 `E13` 的枚量一起收下 (g++ 实测拒)。身份判据见
+                            // [`Self::enumerators_of_enum`]。
+                            found_scope = Some(sym.scope);
+                            final_enum = Some(sym.id);
+                            // 基类链的入口随限定符一起被枚接管: 更早那一段的类不再是
+                            // 末段的查找入口 (`E::e` 不沿继承找, 枚量也不是基类成员)。
+                            final_class = None;
+                            break;
+                        },
+                        _ => {},
                     }
                 }
-                if let Some(s) = found_scope {
-                    scope = s;
-                } else {
-                    return Err(format!("'{}' is not a class or namespace", part));
-                }
             }
-            // 在最终作用域中查找目标名称
-            let mut syms = match final_enum {
-                // D601: 末段的查找范围 = 这枚枚的枚举量集合 (判据是枚的身份,
-                // 不是作用域, 更不是按名回退)。
-                Some(eid) => self.enumerators_of_enum(eid, name),
-                None => self.lookup_qualified(scope, name),
-            };
-            if syms.is_empty() && path.is_empty() {
-                // `::memcpy` 等全局内置函数: 与裸名同样的 -fbuiltin 补登记
-                if let Some(sym) = self.declare_builtin_if_known(name) {
-                    syms.push(sym);
-                }
+            if let Some(s) = found_scope {
+                scope = s;
+            } else {
+                return Err(format!("'{}' is not a class or namespace", part));
             }
-            // D220 [class.member.lookup]/1-2: 限定静态成员访问必须沿**基类链**继续找。
-            // `lookup_qualified(scope, name)` 只查该类**自己**的成员表, 于是
-            // ```cpp
-            // struct base { static bool includes_p (int); };
-            // struct pod : base { };
-            // template<typename T> bool is_a (int m) { return T::includes_p (m); }
-            // ```
-            // 以 `T = pod` 实例化后报 `'includes_p' not found in qualified name`
-            // (实测 /tmp/t55.cpp, g++ 正常; GCC `machmode.h` 的
-            // `scalar_int_mode : pod_mode<…>` 一系全靠继承拿 `includes_p`,
-            // 这是 D219 之后 25/34 generator TU 的首错)。
-            // 查找算法**复用**既有唯一真源 [`Self::lookup_in_class`] —— 它已经实现
-            // 「先本类, 再全部基类 (含虚基、逐层)」, 与非限定成员名同一套规则;
-            // 不在这里再写一份 BFS/歧义判定, 否则两条链会随时间漂移。
-            if syms.is_empty() {
-                if let Some(cid) = final_class {
-                    let (inherited, _ambiguous) = self.lookup_in_class(cid, name);
-                    syms = inherited;
-                }
+        }
+        // 在最终作用域中查找目标名称
+        let mut syms = match final_enum {
+            // D601: 末段的查找范围 = 这枚枚的枚举量集合 (判据是枚的身份,
+            // 不是作用域, 更不是按名回退)。
+            Some(eid) => self.enumerators_of_enum(eid, name),
+            None => self.lookup_qualified(scope, name),
+        };
+        if syms.is_empty() && path.is_empty() {
+            // `::memcpy` 等全局内置函数: 与裸名同样的 -fbuiltin 补登记
+            if let Some(sym) = self.declare_builtin_if_known(name) {
+                syms.push(sym);
             }
-            if syms.is_empty() {
-                // 诊断必须带上**整条限定路径**与解析到的类: 只给成员名时, 排查
-                // 只能靠整文件二分 (实测 generator 的 `includes_p` 就是这样)。
-                // D601: 限定符是枚时也要说得出它的名字 —— 否则 `E14::m` 这类
-                // 「名字在邻枚里」的拒收只留下 `<not a class>`, 看不出查找范围。
-                let resolved_class = final_class
-                    .and_then(|cid| self.get_symbol(cid.as_symbol()))
-                    .map(|s| s.name.clone())
-                    .or_else(|| {
-                        final_enum.and_then(|eid| {
-                            self.get_symbol(eid).map(|s| format!("{} (枚)", s.name))
-                        })
-                    })
-                    .unwrap_or_else(|| "<not a class>".to_string());
-                return Err(self.with_site(format!(
-                    "'{}' not found in qualified name (完整路径 {}{}, 限定符解析为类别名 '{}')",
-                    name,
-                    path.join("::"),
-                    if path.is_empty() { "" } else { "::" },
-                    resolved_class
-                )));
+        }
+        // D220 [class.member.lookup]/1-2: 限定静态成员访问必须沿**基类链**继续找。
+        // `lookup_qualified(scope, name)` 只查该类**自己**的成员表, 于是
+        // ```cpp
+        // struct base { static bool includes_p (int); };
+        // struct pod : base { };
+        // template<typename T> bool is_a (int m) { return T::includes_p (m); }
+        // ```
+        // 以 `T = pod` 实例化后报 `'includes_p' not found in qualified name`
+        // (实测 /tmp/t55.cpp, g++ 正常; GCC `machmode.h` 的
+        // `scalar_int_mode : pod_mode<…>` 一系全靠继承拿 `includes_p`,
+        // 这是 D219 之后 25/34 generator TU 的首错)。
+        // 查找算法**复用**既有唯一真源 [`Self::lookup_in_class`] —— 它已经实现
+        // 「先本类, 再全部基类 (含虚基、逐层)」, 与非限定成员名同一套规则;
+        // 不在这里再写一份 BFS/歧义判定, 否则两条链会随时间漂移。
+        if syms.is_empty() {
+            if let Some(cid) = final_class {
+                let (inherited, _ambiguous) = self.lookup_in_class(cid, name);
+                syms = inherited;
             }
+        }
+        if syms.is_empty() {
+            // 诊断必须带上**整条限定路径**与解析到的类: 只给成员名时, 排查
+            // 只能靠整文件二分 (实测 generator 的 `includes_p` 就是这样)。
+            // D601: 限定符是枚时也要说得出它的名字 —— 否则 `E14::m` 这类
+            // 「名字在邻枚里」的拒收只留下 `<not a class>`, 看不出查找范围。
+            let resolved_class = final_class
+                .and_then(|cid| self.get_symbol(cid.as_symbol()))
+                .map(|s| s.name.clone())
+                .or_else(|| {
+                    final_enum
+                        .and_then(|eid| self.get_symbol(eid).map(|s| format!("{} (枚)", s.name)))
+                })
+                .unwrap_or_else(|| "<not a class>".to_string());
+            return Err(self.with_site(format!(
+                "'{}' not found in qualified name (完整路径 {}{}, 限定符解析为类别名 '{}')",
+                name,
+                path.join("::"),
+                if path.is_empty() { "" } else { "::" },
+                resolved_class
+            )));
+        }
         Ok(syms)
     }
 
@@ -4658,11 +4649,7 @@ impl Sema {
     /// [`crate::cpp::mangle::DeferredDecltype::is_unparenthesized_entity`] 在解析期
     /// 钉死——括号在 parse 阶段被剥掉, 只用 AST 分不出 `decltype(x)` 与 `decltype((x))`。
     /// 逗号表达式的子表达式不走这一颗子弹 (值类别一支), 递归时永远传 `false`。
-    fn decl_type_of_expr(
-        &mut self,
-        e: &CppExpr,
-        is_plain_entity: bool,
-    ) -> Result<CxxType, String> {
+    fn decl_type_of_expr(&mut self, e: &CppExpr, is_plain_entity: bool) -> Result<CxxType, String> {
         // D674 [expr.decltype]/4: 操作数是逗号表达式时, decltype 取**末操作数**的类型,
         // 而那一问要的是**表达式的值类别**而非「它声明成什么」: 末操作数是左值 ⇒
         // `T&`（实测 `decltype (ca, cb)` 是 `int&` —— `v = 7` 之后 `cb` 变 7;
@@ -4729,9 +4716,7 @@ impl Sema {
         // `decltype((T{}))` 若按 HIR 会误判成左值而错补 `T&` (g++ 给 `T`)。
         if !is_plain_entity && Self::cpp_expr_is_glvalue(e) {
             ty = match ty {
-                CxxType::LValueRef { to, .. } | CxxType::RValueRef { to, .. } => {
-                    CxxType::lref(to)
-                }
+                CxxType::LValueRef { to, .. } | CxxType::RValueRef { to, .. } => CxxType::lref(to),
                 other => CxxType::lref(Box::new(other)),
             };
         }
@@ -4866,8 +4851,7 @@ impl Sema {
         if found.is_empty() {
             return cond;
         }
-        let mut solved: Vec<(std::rc::Rc<crate::cpp::mangle::DeferredDecltype>, i128)> =
-            Vec::new();
+        let mut solved: Vec<(std::rc::Rc<crate::cpp::mangle::DeferredDecltype>, i128)> = Vec::new();
         for (decl, tail) in found {
             let (sym, _ty) = match self.resolve_decltype_qualified(&decl, &tail) {
                 Ok(v) => v,
@@ -5039,11 +5023,9 @@ impl Sema {
         // 实例名经 `instance_identity` 回到主模板书写名) 都是既有的。
         if !qualifier.contains("::") {
             if let Some(cs) = self.current_class {
-                let own_enum = self
-                    .lookup_in_class(cs, qualifier)
-                    .0
-                    .iter()
-                    .any(|&s| matches!(self.get_symbol(s).map(|x| x.kind), Some(CxxSymbolKind::Enum)));
+                let own_enum = self.lookup_in_class(cs, qualifier).0.iter().any(|&s| {
+                    matches!(self.get_symbol(s).map(|x| x.kind), Some(CxxSymbolKind::Enum))
+                });
                 let inst_name = if own_enum {
                     None
                 } else {
@@ -5052,7 +5034,10 @@ impl Sema {
                         .filter(|n| crate::cpp::template::is_instance_class_name(n))
                 };
                 if let Some(name) = inst_name {
-                    if let Some(v) = self.templates.const_in_owner_chain(&name, qualifier, member) {
+                    if let Some(v) = self
+                        .templates
+                        .const_in_owner_chain(&name, qualifier, member)
+                    {
                         return Some(v as i128);
                     }
                 }
@@ -5300,10 +5285,7 @@ impl Sema {
         // 拿的是指针的 8 而 g++ 是 6 (`sizeof L"ab"` 同理差 4 与 12)。
         if let Some(lex) = crate::cpp::parser::string_lit_parts(e) {
             let n = lex.units().len();
-            return Some(CxxType::array(
-                Box::new(self.str_encoding_cxx_ty(lex.enc)),
-                Some(n),
-            ));
+            return Some(CxxType::array(Box::new(self.str_encoding_cxx_ty(lex.enc)), Some(n)));
         }
         let (name, elem_of) = match e {
             CppExpr::Ident(n) => (n.as_str(), false),
@@ -5318,7 +5300,9 @@ impl Sema {
             _ => return None,
         };
         for id in self.lookup_unqualified(name) {
-            let Some(sym) = self.get_symbol(id) else { continue };
+            let Some(sym) = self.get_symbol(id) else {
+                continue;
+            };
             if !matches!(sym.kind, CxxSymbolKind::Variable | CxxSymbolKind::Field) {
                 continue;
             }
@@ -5409,8 +5393,8 @@ impl Sema {
             }
         }
         let (bases, vbases) = crate::cpp::native::collect_class_bases(self, &self.symbols);
-        let abi_map = crate::cpp::native::build_class_abis(self, &self.symbols, &bases, &vbases)
-            .ok()?;
+        let abi_map =
+            crate::cpp::native::build_class_abis(self, &self.symbols, &bases, &vbases).ok()?;
         let rc = std::rc::Rc::new(abi_map);
         *self.layout_probe.borrow_mut() = Some((n, std::rc::Rc::clone(&rc)));
         Some(rc)
@@ -5532,7 +5516,8 @@ impl Sema {
                 // 环境**按当下**重建: 同类里更晚登记的常量此刻也应看得见
                 // ([class.mem] 的 complete-class context)。
                 let env = self.class_scope_const_env(scope);
-                let (v, missing_dep) = self.fold_int_const_qual_at(&p.init, &env, Some(p.class_sym));
+                let (v, missing_dep) =
+                    self.fold_int_const_qual_at(&p.init, &env, Some(p.class_sym));
                 if let Some(v) = v {
                     self.static_const_values.insert(p.field_sym, v);
                     progress = true;
@@ -5695,11 +5680,7 @@ impl Sema {
             return CxxType::integer(IntKind::Int);
         }
         for bits in [32u16, 64] {
-            let hi = if bits == 32 {
-                u32::MAX as i128
-            } else {
-                u64::MAX as i128
-            };
+            let hi = if bits == 32 { u32::MAX as i128 } else { u64::MAX as i128 };
             if max <= hi {
                 return mk(bits, false);
             }
@@ -5795,9 +5776,9 @@ impl Sema {
             // [dcl.enum]/6: scoped 枚举即使不写 enum-base, 底层也是固定的 `int` ——
             // 那条规则与「按枚举量挑」的非固定一族是两件事, 不许在这里混用。
             None if scoped => CxxType::integer(IntKind::Int),
-            None if values_trustworthy => {
-                Self::nonfixed_enum_underlying(&evaluated.iter().map(|(_, v)| *v).collect::<Vec<_>>())
-            },
+            None if values_trustworthy => Self::nonfixed_enum_underlying(
+                &evaluated.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
+            ),
             None => CxxType::integer(IntKind::Int),
         };
         // D492: 枚举类型符号先登记 —— 枚举量的类型身份 ([dcl.enum]/5: 枚举量的类型
@@ -5860,7 +5841,7 @@ impl Sema {
             // 新建分支 (None) 的 add_symbol 已登记过, 这里的判重保证不重复挂。
             let needs_bind = self.scopes[self.current_scope.0]
                 .lookup_local(name)
-                .map_or(true, |ids| !ids.contains(&sym));
+                .is_none_or(|ids| !ids.contains(&sym));
             if needs_bind {
                 self.scopes[self.current_scope.0].add_symbol(name.to_string(), sym);
             }
@@ -5956,8 +5937,10 @@ impl Sema {
                 .map(|s| s.name.clone())
             {
                 if crate::cpp::template::is_instance_class_name(&owner_name)
-                    && self.templates.nested_type_name_through_registry(
-                        &format!("{owner_name}::{member}")).is_some()
+                    && self
+                        .templates
+                        .nested_type_name_through_registry(&format!("{owner_name}::{member}"))
+                        .is_some()
                 {
                     return true;
                 }
@@ -5980,10 +5963,7 @@ impl Sema {
     /// 判据只认**类**目标: 嵌套枚举维持 D31 的「同名不许静默挑中」, 别名由上面那枚
     /// 问答先行命中 (调用点用 `||` 串联, 本函数只补它没覆盖的那一格)。
     fn nested_name_is_member_class(&self, qual: &str, member: &str) -> bool {
-        matches!(
-            self.resolve_nested_type_name(qual, member),
-            Some(CxxType::Class(_))
-        )
+        matches!(self.resolve_nested_type_name(qual, member), Some(CxxType::Class(_)))
     }
 
     /// 第 18 轮（续 15）[basic.lookup.qual]/1: 限定符是**命名空间**、且该级作用域里
@@ -6061,9 +6041,7 @@ impl Sema {
                     // 唯一真源 [`TemplateRegistry::nested_type_name_through_registry`]:
                     // 它认得实例嵌套类的 D301 改名与 D442 基类链。符号表里查得到才认,
                     // 查不到就落回既有的 `unknown class type` (不猜)。
-                    let Some(owner_name) = self
-                        .get_symbol(ClassId::from(id).as_symbol())
-                        .map(|s| s.name.clone())
+                    let Some(owner_name) = self.get_symbol(id.as_symbol()).map(|s| s.name.clone())
                     else {
                         continue;
                     };
@@ -6094,7 +6072,7 @@ impl Sema {
     /// 第二条命名规则), 且只对实例名生效。
     fn nested_type_in_class(&self, owner: ClassId, member: &str) -> Option<CxxType> {
         let owner_name = self
-            .get_symbol(ClassId::from(owner).as_symbol())
+            .get_symbol(owner.as_symbol())
             .map(|s| s.name.clone())
             .unwrap_or_default();
         let scope = match self.class_scope(owner) {
@@ -6158,10 +6136,7 @@ impl Sema {
             if !seen.insert(cid.0) {
                 continue;
             }
-            let Some(owner_name) = self
-                .get_symbol(ClassId::from(cid).as_symbol())
-                .map(|s| s.name.clone())
-            else {
+            let Some(owner_name) = self.get_symbol(cid.as_symbol()).map(|s| s.name.clone()) else {
                 continue;
             };
             if crate::cpp::template::is_instance_class_name(&owner_name) {
@@ -6514,7 +6489,7 @@ impl Sema {
         };
         let grantors = self.friend_grantors_of(f);
         // 直接友元: 属主类自己就把访问权授予了这个函数
-        if grantors.iter().any(|&g| g == owner) {
+        if grantors.contains(&owner) {
             return true;
         }
         // 派生类的友元经派生对象访问**继承来的 protected** 同样合法
@@ -6591,7 +6566,10 @@ impl Sema {
             self.templates
                 .candidates_named(&canon)
                 .iter()
-                .any(|(idx, _)| sym.name.starts_with(&format!("__dcc_tplfn_{}_{}_", flat, idx)))
+                .any(|(idx, _)| {
+                    sym.name
+                        .starts_with(&format!("__dcc_tplfn_{}_{}_", flat, idx))
+                })
         })
     }
 
@@ -6701,29 +6679,31 @@ impl Sema {
         member: SymbolId,
         from_class: ClassId,
     ) -> Result<HirExprId, String> {
-        let member_base = self.find_member_base_class(member, from_class).ok_or_else(|| {
-            // 这条诊断此前只有一句话, 不带任何名字: 一个 3 万行的 TU 里「哪个成员、
-            // 从哪个类、成员登记在哪个类名下」三者全看不见, 只能整文件二分。
-            // 尤其 owner 那一栏是本站的判据 —— 「查不到」有两种完全不同的成因
-            // (成员根本没有登记 owner / 登记在了另一棵继承树上), 修法不同。
-            let (mname, mowner) = match self.get_symbol(member) {
-                Some(s) => (
-                    s.name.clone(),
-                    s.owner
-                        .map(|o| self.qualified_class_name(ClassId::from(o)))
-                        .unwrap_or_else(|| "<无 owner>".to_string()),
-                ),
-                None => ("<已消失的符号>".to_string(), "<无 owner>".to_string()),
-            };
-            format!(
-                "member does not belong to this class hierarchy: '{}' \
+        let member_base = self
+            .find_member_base_class(member, from_class)
+            .ok_or_else(|| {
+                // 这条诊断此前只有一句话, 不带任何名字: 一个 3 万行的 TU 里「哪个成员、
+                // 从哪个类、成员登记在哪个类名下」三者全看不见, 只能整文件二分。
+                // 尤其 owner 那一栏是本站的判据 —— 「查不到」有两种完全不同的成因
+                // (成员根本没有登记 owner / 登记在了另一棵继承树上), 修法不同。
+                let (mname, mowner) = match self.get_symbol(member) {
+                    Some(s) => (
+                        s.name.clone(),
+                        s.owner
+                            .map(|o| self.qualified_class_name(ClassId::from(o)))
+                            .unwrap_or_else(|| "<无 owner>".to_string()),
+                    ),
+                    None => ("<已消失的符号>".to_string(), "<无 owner>".to_string()),
+                };
+                format!(
+                    "member does not belong to this class hierarchy: '{}' \
                  (访问类型 '{}', 成员登记于 '{}', 使用点 {})",
-                mname,
-                self.qualified_class_name(from_class),
-                mowner,
-                self.completion_context()
-            )
-        })?;
+                    mname,
+                    self.qualified_class_name(from_class),
+                    mowner,
+                    self.completion_context()
+                )
+            })?;
 
         if member_base == from_class {
             return Ok(ptr_expr);
@@ -6849,10 +6829,7 @@ impl Sema {
     fn is_arithmetic_ty(t: &CxxType) -> bool {
         matches!(
             t,
-            CxxType::Bool
-                | CxxType::Integer { .. }
-                | CxxType::Float { .. }
-                | CxxType::Enum(_)
+            CxxType::Bool | CxxType::Integer { .. } | CxxType::Float { .. } | CxxType::Enum(_)
         )
     }
 
@@ -6881,11 +6858,9 @@ impl Sema {
             return None;
         }
         match Self::enum_underlying_ty(sym) {
-            CxxType::Integer { kind, .. } => Some(if kind.bits() < 32 {
-                IntKind::Int
-            } else {
-                kind
-            }),
+            CxxType::Integer { kind, .. } => {
+                Some(if kind.bits() < 32 { IntKind::Int } else { kind })
+            },
             CxxType::Bool => Some(IntKind::Int),
             _ => None,
         }
@@ -7288,12 +7263,9 @@ impl Sema {
                     .collect::<Vec<_>>()
             );
         }
-        let Some((_, sym)) = self.select_conversion_function(
-            class_id,
-            obj_is_const,
-            target,
-            allow_explicit,
-        ) else {
+        let Some((_, sym)) =
+            self.select_conversion_function(class_id, obj_is_const, target, allow_explicit)
+        else {
             return Ok(None);
         };
         // 成员形式的契约与运算符分发相同: args[0] 是 lhs, 它会被收作 `this`
@@ -7466,7 +7438,10 @@ impl Sema {
             match t {
                 CxxType::Pointer { .. } => Some(t.clone()),
                 CxxType::LValueRef { to, .. } | CxxType::RValueRef { to, .. }
-                    if matches!(**to, CxxType::Pointer { .. }) => Some((**to).clone()),
+                    if matches!(**to, CxxType::Pointer { .. }) =>
+                {
+                    Some((**to).clone())
+                },
                 _ => None,
             }
         };
@@ -7523,10 +7498,7 @@ impl Sema {
             let then_is_void = matches!(then_to.as_ref(), CxxType::Void);
             let else_is_void = matches!(else_to.as_ref(), CxxType::Void);
             if then_is_void != else_is_void {
-                return CxxType::ptr_cv(
-                    then_cv.union_with(*else_cv),
-                    Box::new(CxxType::Void),
-                );
+                return CxxType::ptr_cv(then_cv.union_with(*else_cv), Box::new(CxxType::Void));
             }
         }
         // 两支是**不同的 unscoped 枚举**时同样不能「取 then」: [expr.cond]/2 走的是
@@ -7616,11 +7588,11 @@ impl Sema {
         matches!(
             t,
             CxxType::Bool
-            | CxxType::Integer { .. }
-            | CxxType::Wchar
-            | CxxType::Char16
-            | CxxType::Char32
-            | CxxType::Enum(_)
+                | CxxType::Integer { .. }
+                | CxxType::Wchar
+                | CxxType::Char16
+                | CxxType::Char32
+                | CxxType::Enum(_)
         )
     }
 
@@ -7631,11 +7603,11 @@ impl Sema {
         matches!(
             t,
             CxxType::Integer { .. }
-            | CxxType::Float { .. }
-            | CxxType::Wchar
-            | CxxType::Char16
-            | CxxType::Char32
-            | CxxType::Enum(_)
+                | CxxType::Float { .. }
+                | CxxType::Wchar
+                | CxxType::Char16
+                | CxxType::Char32
+                | CxxType::Enum(_)
         )
     }
 
@@ -7740,7 +7712,7 @@ impl Sema {
                     )))
                 };
             }
-            if Self::is_integral_dest_ty(&dest) {
+            if Self::is_integral_dest_ty(dest) {
                 return Some(self.with_site(format!(
                     "cannot convert '{}' to '{}' in {}",
                     self.type_display(&src_ty),
@@ -7822,7 +7794,10 @@ impl Sema {
         }
         if let (
             CxxType::Array { .. },
-            CxxType::Pointer { to_cv: d_cv, to: d_to },
+            CxxType::Pointer {
+                to_cv: d_cv,
+                to: d_to,
+            },
         ) = (&src_ty, &dest)
         {
             // `D538` [conv.array]/1 + [conv.qual]: 数组交进指针之前那一次**退化**不是「没人问」
@@ -7870,45 +7845,67 @@ impl Sema {
                     .and_then(|s| self.get_symbol(s))
                     .map(|x| format!("{} :: {:?}", x.name, x.ty))
                     .unwrap_or_default();
-                eprintln!("[conv-trace] ctx={} site={} src={} dst={} curfn={}",
-                    ctx, self.use_site(), self.type_display(&src_ty),
-                    self.type_display(target), fty);
-                if let CxxType::Pointer { to: bx, .. } = &src_ty { if let CxxType::Class(x) = &**bx {
-                    eprintln!("[conv-trace]   src-class={:?} / {:?}",
-                        self.qualified_class_name(*x),
-                        self.get_symbol(x.as_symbol()).map(|s| s.name.clone()));
-                } }
-                eprintln!("[conv-trace]   cur-class={:?}",
-                    self.current_class.map(|c| (c.0, self.qualified_class_name(c))));
+                eprintln!(
+                    "[conv-trace] ctx={} site={} src={} dst={} curfn={}",
+                    ctx,
+                    self.use_site(),
+                    self.type_display(&src_ty),
+                    self.type_display(target),
+                    fty
+                );
+                if let CxxType::Pointer { to: bx, .. } = &src_ty {
+                    if let CxxType::Class(x) = &**bx {
+                        eprintln!(
+                            "[conv-trace]   src-class={:?} / {:?}",
+                            self.qualified_class_name(*x),
+                            self.get_symbol(x.as_symbol()).map(|s| s.name.clone())
+                        );
+                    }
+                }
+                eprintln!(
+                    "[conv-trace]   cur-class={:?}",
+                    self.current_class
+                        .map(|c| (c.0, self.qualified_class_name(c)))
+                );
                 eprintln!("[conv-trace]   src-kind={:?}", self.hir.exprs[src.0].kind);
                 if let crate::cpp::hir::HirExprKind::Call {
                     callee: crate::cpp::hir::HirCallee::Direct(s),
                     ..
                 } = &self.hir.exprs[src.0].kind
                 {
-                    eprintln!("[conv-trace]   callee-sym={:?}", self.get_symbol(*s).map(|x| (x.name.clone(), x.ty.clone())));
+                    eprintln!(
+                        "[conv-trace]   callee-sym={:?}",
+                        self.get_symbol(*s).map(|x| (x.name.clone(), x.ty.clone()))
+                    );
                 }
                 if let Some(f) = self.current_fn_sym.and_then(|s| self.get_symbol(s)) {
                     if let CxxType::Function { params, .. } = &f.ty {
                         for (i, p) in params.iter().enumerate() {
-                            let mut q = String::new();
                             let mut t: &CxxType = p;
-                            loop {
+                            let q = loop {
                                 match t {
                                     CxxType::Pointer { to, .. } => t = to,
-                                    CxxType::Class(c) => { q = self.qualified_class_name(*c); break },
-                                    other => { q = format!("{:?}", other); break },
+                                    CxxType::Class(c) => {
+                                        break self.qualified_class_name(*c);
+                                    },
+                                    other => {
+                                        break format!("{:?}", other);
+                                    },
                                 }
-                            }
+                            };
                             eprintln!("[conv-trace]   param[{i}] = {q}");
                         }
                     }
                 }
-                if let CxxType::Pointer { to: by, .. } = &dest { if let CxxType::Class(y) = &**by {
-                    eprintln!("[conv-trace]   dst-class={:?} / {:?}",
-                        self.qualified_class_name(*y),
-                        self.get_symbol(y.as_symbol()).map(|s| s.name.clone()));
-                } }
+                if let CxxType::Pointer { to: by, .. } = &dest {
+                    if let CxxType::Class(y) = &**by {
+                        eprintln!(
+                            "[conv-trace]   dst-class={:?} / {:?}",
+                            self.qualified_class_name(*y),
+                            self.get_symbol(y.as_symbol()).map(|s| s.name.clone())
+                        );
+                    }
+                }
             }
             return Some(self.with_site(format!(
                 "invalid conversion from '{}' to '{}' in {}",
@@ -8300,9 +8297,11 @@ impl Sema {
             if src_lvalue
                 && matches!(src_ty.remove_reference(), CxxType::Class(c) if *c == *class_id)
             {
-                if let Some(ctor) =
-                    self.copy_ctor_candidate(*class_id, std::slice::from_ref(&src), CtorValueCategory::AsWritten)?
-                {
+                if let Some(ctor) = self.copy_ctor_candidate(
+                    *class_id,
+                    std::slice::from_ref(&src),
+                    CtorValueCategory::AsWritten,
+                )? {
                     return Ok(self.construct_class_temporary_from_hir(src, *class_id, ctor));
                 }
             }
@@ -8360,9 +8359,7 @@ impl Sema {
             _ => return Ok(None),
         };
         // 源必须是类 (去引用)
-        let CxxType::Class(src_class) =
-            self.hir.exprs[src.0].ty.remove_reference().clone()
-        else {
+        let CxxType::Class(src_class) = self.hir.exprs[src.0].ty.remove_reference().clone() else {
             return Ok(None);
         };
         let obj_is_const = self.expr_is_const_object(src);
@@ -8370,11 +8367,14 @@ impl Sema {
         for sym in self.conversion_functions_of(src_class) {
             let (ret, fn_is_const, is_static, is_explicit) = match self.get_symbol(sym) {
                 Some(s) => match &s.ty {
-                    CxxType::Function { ret, params, is_const, .. }
-                        if params.is_empty() =>
-                    {
+                    CxxType::Function {
+                        ret,
+                        params,
+                        is_const,
+                        ..
+                    } if params.is_empty() => {
                         ((**ret).clone(), *is_const, s.is_static, s.is_explicit)
-                    }
+                    },
                     _ => continue,
                 },
                 None => continue,
@@ -8420,12 +8420,12 @@ impl Sema {
                         if !matches!(ret, CxxType::RValueRef { .. }) {
                             continue;
                         }
-                    }
+                    },
                     CxxType::LValueRef { to_cv, .. } => {
                         if !to_cv.is_const && !matches!(ret, CxxType::LValueRef { .. }) {
                             continue;
                         }
-                    }
+                    },
                     _ => continue,
                 }
             } else if let Some(ret_class) = by_value_class {
@@ -8624,10 +8624,7 @@ impl Sema {
             }
             // 引用目标的 gcc 原文与按值目标不是同一句 ([dcl.init.ref]/5 红在「绑定」上,
             // 而 [dcl.init]/16 红在「转换」上), 文案分开钉, 语义同一张表。
-            if matches!(
-                target,
-                CxxType::LValueRef { .. } | CxxType::RValueRef { .. }
-            ) {
+            if matches!(target, CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) {
                 if std::env::var_os("DCC_REFERR_DEBUG").is_some() {
                     let params = self
                         .current_fn_sym
@@ -8673,9 +8670,7 @@ impl Sema {
                 ctx
             )));
         };
-        Ok(Some(self.construct_class_temporary_from_hir(
-            src, class_id, ctor,
-        )))
+        Ok(Some(self.construct_class_temporary_from_hir(src, class_id, ctor)))
     }
 
     /// D375: 诊断里的**引用目标**要带上所指 cv —— `type_display` 的引用臂按既有口径
@@ -8687,12 +8682,7 @@ impl Sema {
             CxxType::RValueRef { to, to_cv, .. } => (to, to_cv.is_const, " &&"),
             other => return self.type_display(other),
         };
-        format!(
-            "{}{}{}",
-            if is_const { "const " } else { "" },
-            self.type_display(to),
-            amp
-        )
+        format!("{}{}{}", if is_const { "const " } else { "" }, self.type_display(to), amp)
     }
 
     /// D387 [dcl.fct.default]/1 + /6: 记录一枚函数的默认实参表。
@@ -8711,7 +8701,7 @@ impl Sema {
             return;
         }
         for (i, d) in defaults.iter().enumerate() {
-            if d.has_default() && entry.get(i).map_or(true, |x| !x.has_default()) {
+            if d.has_default() && entry.get(i).is_none_or(|x| !x.has_default()) {
                 if entry.len() <= i {
                     entry.resize(i + 1, ParamDefault::none());
                 }
@@ -8783,9 +8773,7 @@ impl Sema {
             Some(window) => window.accepts(given),
             None => self
                 .get_symbol(sym)
-                .map(|s| {
-                    matches!(&s.ty, CxxType::Function { params, .. } if params.len() == given)
-                })
+                .map(|s| matches!(&s.ty, CxxType::Function { params, .. } if params.len() == given))
                 .unwrap_or(false),
         }
     }
@@ -8809,13 +8797,7 @@ impl Sema {
         } else {
             &params[..arg_tys.len()]
         };
-        Some(rank_candidate_params(
-            ranked,
-            arg_tys,
-            arg_is_lvalue,
-            arg_top_cv,
-            None,
-        ))
+        Some(rank_candidate_params(ranked, arg_tys, arg_is_lvalue, arg_top_cv, None))
     }
 
     fn rank_call_candidate_conversions(
@@ -8833,15 +8815,9 @@ impl Sema {
             .iter()
             .zip(arg_tys)
             .enumerate()
-            .take_while(|entry| !matches!(entry.1.0, CxxType::Ellipsis))
+            .take_while(|entry| !matches!(entry.1 .0, CxxType::Ellipsis))
             .map(|(i, (param, arg))| {
-                rank_param_arg(
-                    param,
-                    arg,
-                    arg_is_lvalue[i],
-                    arg_top_cv.get(i).copied(),
-                    None,
-                )
+                rank_param_arg(param, arg, arg_is_lvalue[i], arg_top_cv.get(i).copied(), None)
             })
             .collect();
         Some((worst, per_arg))
@@ -8871,7 +8847,9 @@ impl Sema {
             _ => "few",
         };
         let tail = match kind {
-            ArityRefusal::DefaultMissing => ", and the remaining parameters have no default argument",
+            ArityRefusal::DefaultMissing => {
+                ", and the remaining parameters have no default argument"
+            },
             _ => "",
         };
         self.with_site(format!(
@@ -8939,7 +8917,11 @@ impl Sema {
         if given >= params_len {
             return Ok(());
         }
-        let defaults = self.fn_param_defaults.get(&callee).cloned().unwrap_or_default();
+        let defaults = self
+            .fn_param_defaults
+            .get(&callee)
+            .cloned()
+            .unwrap_or_default();
         // D387 [dcl.fct.default]/6: 默认实参里的名字在**声明处**查找, 不是调用点。
         // 整条表达式因此在被调方的声明作用域里求值 —— 这既是对的口径, 也顺手关掉了
         // 「调用点恰有同名局部」那条静默错值通道 (D111 只能靠把枚举量折成字面量来躲)。
@@ -9028,7 +9010,13 @@ impl Sema {
                 if let Some(err) = self.ref_bind_value_category_error(arg, &pt) {
                     return Err(err);
                 }
-                let arg = self.coerce_scalar_dest_refusing(arg, &pt, "constructor argument", false, false)?;
+                let arg = self.coerce_scalar_dest_refusing(
+                    arg,
+                    &pt,
+                    "constructor argument",
+                    false,
+                    false,
+                )?;
                 out.push(arg);
                 continue;
             }
@@ -9081,8 +9069,12 @@ impl Sema {
                         None => arg,
                     };
                     if std::env::var_os("DCC_CONV_TRACE").is_some() {
-                        eprintln!("[conv-trace] callee params[{}] = {} (fn_ty={:?})",
-                            i - offset, self.type_display(&target), fn_ty);
+                        eprintln!(
+                            "[conv-trace] callee params[{}] = {} (fn_ty={:?})",
+                            i - offset,
+                            self.type_display(&target),
+                            fn_ty
+                        );
                     }
                     let arg = self.coerce_to(arg, &target, "call argument")?;
                     out.push(arg);
@@ -9317,9 +9309,7 @@ impl Sema {
             // `= delete` / `= default` 也不经这一问 (parser 的 `take_deleted_or_pure_specifier`
             // 只把 `= 0` 记进 `is_pure_virtual`)。
             if declared_pure {
-                return Err(format!(
-                    "initializer specified for non-virtual method '{name}'"
-                ));
+                return Err(format!("initializer specified for non-virtual method '{name}'"));
             }
             return Ok(());
         }
@@ -9369,8 +9359,7 @@ impl Sema {
                                     .symbols
                                     .get(vm.symbol.0)
                                     .map(|s| {
-                                        &s.name == name
-                                            && Self::signatures_match(&s.ty, method_ty)
+                                        &s.name == name && Self::signatures_match(&s.ty, method_ty)
                                     })
                                     .unwrap_or(false)
                         },
@@ -9764,7 +9753,14 @@ impl Sema {
     ) -> Result<CxxType, String> {
         match (&ty, init) {
             // 只补**最外层**: 内层省略边界在 C++ 里不合法, 不存在第二处待补。
-            (CxxType::Array { to: elem, len: None, .. }, Some(e)) => {
+            (
+                CxxType::Array {
+                    to: elem,
+                    len: None,
+                    ..
+                },
+                Some(e),
+            ) => {
                 // D565: 先答「这一枚初始化式**有没有可能**推出边界」，再数边界 ——
                 // 顺序要紧：`P p[] = P{1,2};` 在 `deduce_array_bound_from_init` 里会被
                 // 数成两枚子句（`TypedInitList` 那一臂），而 [dcl.array]/1 只认**顶层裸
@@ -9827,10 +9823,9 @@ impl Sema {
     /// 共用这一份判据, 各写一份就会在新增访问形态时漏掉一格。
     fn member_missing_msg(&self, class_id: ClassId, name: &str) -> String {
         match self.first_incomplete_base(class_id) {
-            Some(base) => format!(
-                "invalid use of incomplete type '{}'",
-                self.incomplete_type_name(base)
-            ),
+            Some(base) => {
+                format!("invalid use of incomplete type '{}'", self.incomplete_type_name(base))
+            },
             None => format!("member '{}' not found", name),
         }
     }
@@ -9851,10 +9846,9 @@ impl Sema {
     /// 复用同一句, 判据只留一份。
     fn incomplete_type_msg(&self, class: ClassId) -> String {
         match self.require_complete_type(&CxxType::Class(class)) {
-            Ok(()) => format!(
-                "invalid use of incomplete type '{}'",
-                self.incomplete_type_name(class)
-            ),
+            Ok(()) => {
+                format!("invalid use of incomplete type '{}'", self.incomplete_type_name(class))
+            },
             Err(e) => e,
         }
     }
@@ -10002,12 +9996,7 @@ impl Sema {
                 })
                 .map(|sym| ClassId(sym.0));
         }
-        let sym = self.add_symbol(
-            name.to_string(),
-            CxxSymbolKind::Class,
-            CxxType::Void,
-            access,
-        );
+        let sym = self.add_symbol(name.to_string(), CxxSymbolKind::Class, CxxType::Void, access);
         if let Some(s) = self.symbols.get_mut(sym.0) {
             s.ty = CxxType::Class(ClassId(sym.0));
         }
@@ -10082,19 +10071,14 @@ impl Sema {
     /// 驱动)。因此实例的 ctor/dtor 体一律构建, 见 [`Sema::instance_member_body_required`]。
     fn odr_used_sym_of(&self, kind: &HirExprKind) -> Option<SymbolId> {
         match kind {
-            HirExprKind::Call { callee, .. } => match callee {
-                HirCallee::Direct(sym) | HirCallee::Virtual { method: sym, .. } => Some(*sym),
-                _ => None,
-            },
+            HirExprKind::Call {
+                callee: HirCallee::Direct(sym) | HirCallee::Virtual { method: sym, .. },
+                ..
+            } => Some(*sym),
             HirExprKind::Global(sym) => match self.get_symbol(*sym) {
-                Some(s)
-                    if matches!(
-                        s.kind,
-                        CxxSymbolKind::Function | CxxSymbolKind::Method
-                    ) =>
-                {
+                Some(s) if matches!(s.kind, CxxSymbolKind::Function | CxxSymbolKind::Method) => {
                     Some(*sym)
-                }
+                },
                 _ => None,
             },
             _ => None,
@@ -10309,10 +10293,7 @@ impl Sema {
     /// 名字解析; 各写一份的话,「代码里读的类」与「初值里算尺寸的类」可能是同名
     /// 的两个不同类型 (静默错值)。语义与 `resolve_qualified_type_by_tail` 逐字
     /// 一致, 只是也接受简单名。
-    pub fn resolve_type_symbol_by_name(
-        symbols: &[CxxSymbol],
-        name: &str,
-    ) -> Option<CxxType> {
+    pub fn resolve_type_symbol_by_name(symbols: &[CxxSymbol], name: &str) -> Option<CxxType> {
         // `Enum::enumerator` (如 `sizeof(Scoped::A)`): 枚举量不是类型, 但它在
         // sizeof 的类型位置合法且结果等于底层类型 (GCC 同义), 因此按限定符
         // 对应的枚举类型返回.
@@ -10404,10 +10385,7 @@ impl Sema {
                     args.len(),
                     args.iter().map(|a| format!("{:?}", a)).collect::<Vec<_>>()
                 );
-                Err(format!(
-                    "functional cast '{}' expects 0 or 1 argument",
-                    display
-                ))
+                Err(format!("functional cast '{}' expects 0 or 1 argument", display))
             },
         }
     }
@@ -10491,10 +10469,8 @@ impl Sema {
             )?;
             self.stmts_to_comma_expr(&stmts)?
         } else {
-            let place = self.add_expr(
-                HirExprKind::AddressOf(object),
-                CxxType::ptr(Box::new(class_ty.clone())),
-            );
+            let place = self
+                .add_expr(HirExprKind::AddressOf(object), CxxType::ptr(Box::new(class_ty.clone())));
             let (ctor, hir_args) = self.plan_ctor_args(class_id, hir_args, args)?;
             self.ctor_init_expr(class_id, place, ctor, hir_args, true)
         };
@@ -10515,11 +10491,7 @@ impl Sema {
     /// 返回 `None` 一律保持改前的 D405 / `ctor_init_expr` 路径 —— 三道守卫
     /// (纯聚合 / 槽表可用 / 单枚裸列表) 缺一不可, 这是上一轮「无条件放宽
     /// `class_is_aggregate`」引 11 处回归后收紧的边界。
-    fn d141_aggregate_clauses(
-        &self,
-        class_id: ClassId,
-        args: &[CppExpr],
-    ) -> Option<Vec<CppExpr>> {
+    fn d141_aggregate_clauses(&self, class_id: ClassId, args: &[CppExpr]) -> Option<Vec<CppExpr>> {
         if !self.class_is_aggregate(class_id) || self.class_needs_construction(class_id) {
             return None;
         }
@@ -10542,9 +10514,7 @@ impl Sema {
             let e = match &self.hir.stmts[st.0].kind {
                 HirStmtKind::Expr(e) => *e,
                 _ => {
-                    return Err(
-                        "in-place initialization emitted a non-expression stmt".to_string(),
-                    )
+                    return Err("in-place initialization emitted a non-expression stmt".to_string())
                 },
             };
             chain = Some(match chain {
@@ -10572,9 +10542,7 @@ impl Sema {
         by_ref: bool,
     ) -> Result<LambdaCapture, String> {
         if matches!(base, CxxType::Array { .. }) {
-            return Err(format!(
-                "capture of array '{name}' is not supported (D561 wall)"
-            ));
+            return Err(format!("capture of array '{name}' is not supported (D561 wall)"));
         }
         let (ty, param_ty) = if by_ref {
             let r = CxxType::lref(Box::new(base.clone()));
@@ -10620,7 +10588,7 @@ impl Sema {
     fn build_lambda_closure(&mut self, lam: &LambdaExpr) -> Result<HirExprId, String> {
         if self.current_fn_sym.is_none() {
             return Err(
-                "lambda expression at namespace scope is not supported (D561 wall)".to_string(),
+                "lambda expression at namespace scope is not supported (D561 wall)".to_string()
             );
         }
         // 1) 体里**自己声明**的名字 (形参 + 局部量 + typedef 名 + catch 名) 是绑定的,
@@ -10680,10 +10648,7 @@ impl Sema {
             let scope_kind = self.scopes.get(sym_scope.0).map(|s| s.kind);
             let is_local = !is_static
                 && owner.is_none()
-                && matches!(
-                    scope_kind,
-                    Some(ScopeKind::Function) | Some(ScopeKind::Block)
-                );
+                && matches!(scope_kind, Some(ScopeKind::Function) | Some(ScopeKind::Block));
             let is_member = !is_static
                 && owner.is_some()
                 && matches!(
@@ -10702,9 +10667,7 @@ impl Sema {
                         Some(b) => b,
                         None => match explicit.iter().find(|(n, _)| n == name) {
                             Some((_, b)) => *b,
-                            None => {
-                                return Err(format!("variable '{}' is not captured", name))
-                            },
+                            None => return Err(format!("variable '{}' is not captured", name)),
                         },
                     };
                     discovered.push((name.clone(), by_ref, sym_ty.remove_reference().clone()));
@@ -10718,11 +10681,7 @@ impl Sema {
             }
             match has_default {
                 Some(by_ref) => {
-                    discovered.push((
-                        name.clone(),
-                        by_ref,
-                        sym_ty.remove_reference().clone(),
-                    ))
+                    discovered.push((name.clone(), by_ref, sym_ty.remove_reference().clone()))
                 },
                 None => {
                     if !explicit_names.contains(name.as_str()) {
@@ -10774,10 +10733,7 @@ impl Sema {
                     .ok_or_else(|| "internal: lost enclosing closure this field".to_string())?;
                 (ty, CppExpr::Ident(LAMBDA_THIS_FIELD.to_string()))
             } else {
-                (
-                    CxxType::ptr(Box::new(CxxType::Class(enclosing))),
-                    CppExpr::This,
-                )
+                (CxxType::ptr(Box::new(CxxType::Class(enclosing))), CppExpr::This)
             };
             fields.push(LambdaCapture {
                 name: LAMBDA_THIS_FIELD.to_string(),
@@ -10821,10 +10777,7 @@ impl Sema {
             if !owner_is_closure
                 && (is_static
                     || owner.is_some()
-                    || !matches!(
-                        scope_kind,
-                        Some(ScopeKind::Function) | Some(ScopeKind::Block)
-                    ))
+                    || !matches!(scope_kind, Some(ScopeKind::Function) | Some(ScopeKind::Block)))
             {
                 return Err(format!(
                     "'{}' cannot be captured: it does not have automatic storage duration",
@@ -10888,8 +10841,7 @@ impl Sema {
             },
             None => {
                 let name = format!("__dcc_lambda_{}", self.lambda_counter - 1);
-                let (cid, scope) =
-                    self.register_class(name.clone(), Access::Private, &[]);
+                let (cid, scope) = self.register_class(name.clone(), Access::Private, &[]);
                 (cid, scope, name)
             },
         };
@@ -10898,12 +10850,8 @@ impl Sema {
             info.is_complete = true;
         }
         for f in &fields {
-            let fid = self.add_symbol(
-                f.name.clone(),
-                CxxSymbolKind::Field,
-                f.ty.clone(),
-                Access::Public,
-            );
+            let fid =
+                self.add_symbol(f.name.clone(), CxxSymbolKind::Field, f.ty.clone(), Access::Public);
             self.set_owner(fid, class_sym);
         }
 
@@ -10918,10 +10866,7 @@ impl Sema {
         for (i, f) in fields.iter().enumerate() {
             let pname = format!("__dcc_cap{i}");
             ctor_params.push((pname.clone(), f.param_ty.clone()));
-            ctor_inits.push(CppCtorInit::direct(
-                f.name.clone(),
-                vec![CppExpr::Ident(pname)],
-            ));
+            ctor_inits.push(CppCtorInit::direct(f.name.clone(), vec![CppExpr::Ident(pname)]));
         }
         let empty_body = CppBody {
             stmts: Vec::new(),
@@ -10975,9 +10920,9 @@ impl Sema {
         } else {
             let mut params: Vec<(String, CxxType)> = Vec::with_capacity(lam.params.len());
             for (pname, pty) in &lam.params {
-                let ty = self.convert_type(pty).map_err(|e| {
-                    format!("lambda parameter '{}': {}", pname, e)
-                })?;
+                let ty = self
+                    .convert_type(pty)
+                    .map_err(|e| format!("lambda parameter '{}': {}", pname, e))?;
                 params.push((pname.clone(), ty));
             }
             // D176-C [expr.prim.lambda]/4: 写了尾置返回类型就以它为 `operator()` 的
@@ -11016,13 +10961,8 @@ impl Sema {
             let op_props = FnSym::method(Access::Public, class_sym, !lam.is_mutable, false)
                 .on_existing(op_sym)
                 .with_linkage(CxxLinkage::Internal);
-            let built = self.build_function(
-                LAMBDA_OPERATOR_NAME,
-                op_ret.clone(),
-                &params,
-                &body,
-                op_props,
-            );
+            let built =
+                self.build_function(LAMBDA_OPERATOR_NAME, op_ret.clone(), &params, &body, op_props);
             self.current_scope = saved_scope;
             self.current_class = saved_class;
             let op_sym = built?;
@@ -11045,16 +10985,12 @@ impl Sema {
                     _ => op_ret,
                 };
                 let thunk_name = format!("__dcc_lambda_thunk_{}", self.lambda_counter - 1);
-                let thunk_props =
-                    FnSym::free_fn(Access::Public).with_linkage(CxxLinkage::Internal);
-                let thunk_sym = self.build_function(
-                    &thunk_name,
-                    thunk_ret,
-                    &params,
-                    &body,
-                    thunk_props,
-                )?;
-                self.hir.top_level.push(HirTopLevelDecl::Function(thunk_sym));
+                let thunk_props = FnSym::free_fn(Access::Public).with_linkage(CxxLinkage::Internal);
+                let thunk_sym =
+                    self.build_function(&thunk_name, thunk_ret, &params, &body, thunk_props)?;
+                self.hir
+                    .top_level
+                    .push(HirTopLevelDecl::Function(thunk_sym));
                 self.captureless_lambda_thunks.insert(class_id.0, thunk_sym);
             }
         }
@@ -11064,12 +11000,8 @@ impl Sema {
         let class_ty = CxxType::Class(class_id);
         let tmp_name = format!("__dcc_tmp{}", self.temp_counter);
         self.temp_counter += 1;
-        let tmp = self.add_symbol(
-            tmp_name,
-            CxxSymbolKind::Variable,
-            class_ty.clone(),
-            Access::Private,
-        );
+        let tmp =
+            self.add_symbol(tmp_name, CxxSymbolKind::Variable, class_ty.clone(), Access::Private);
         self.func_temps.push(tmp);
         let object = self.add_expr(HirExprKind::Local(tmp), class_ty.clone());
         if fields.is_empty() {
@@ -11087,15 +11019,12 @@ impl Sema {
         let (selected, hir_args) = self.plan_ctor_args(class_id, hir_args, &cpp_args)?;
         if selected != Some(closure_ctor) {
             return Err(
-                "internal: lambda closure constructor resolution drifted (D561)".to_string(),
+                "internal: lambda closure constructor resolution drifted (D561)".to_string()
             );
         }
-        let place = self.add_expr(
-            HirExprKind::AddressOf(object),
-            CxxType::ptr(Box::new(class_ty.clone())),
-        );
-        let construct =
-            self.ctor_init_expr(class_id, place, Some(closure_ctor), hir_args, true);
+        let place =
+            self.add_expr(HirExprKind::AddressOf(object), CxxType::ptr(Box::new(class_ty.clone())));
+        let construct = self.ctor_init_expr(class_id, place, Some(closure_ctor), hir_args, true);
         let value = self.add_expr(HirExprKind::Local(tmp), class_ty.clone());
         Ok(self.add_expr(
             HirExprKind::Comma {
@@ -11233,8 +11162,7 @@ impl Sema {
     /// 剥掉**所有**引用层, 返回 (所指对象类型, 这些引用层携带的 cv)。
     fn lambda_strip_refs(t: &MangleType) -> (MangleType, CvBits) {
         match t {
-            MangleType::Reference { to_cv, to }
-            | MangleType::RvalueReference { to_cv, to } => {
+            MangleType::Reference { to_cv, to } | MangleType::RvalueReference { to_cv, to } => {
                 let (inner, cv) = Self::lambda_strip_refs(to);
                 (inner, to_cv.union_with(cv))
             },
@@ -11264,10 +11192,10 @@ impl Sema {
         let base_cv = ref_cv.union_with(arg_cv);
         match pat {
             M::Auto => Ok(Self::lambda_decay(&base)),
-            M::DecltypeAuto => Err(
-                "`decltype(auto)` is not allowed in a lambda parameter ([dcl.spec.auto]/5)"
-                    .to_string(),
-            ),
+            M::DecltypeAuto => {
+                Err("`decltype(auto)` is not allowed in a lambda parameter ([dcl.spec.auto]/5)"
+                    .to_string())
+            },
             M::Qualified { cv, to } => {
                 // 形参对象自身的顶层 cv; 过 `CxxType` 桥时丢掉, 与普通声明一致。
                 let inner = Self::deduce_auto_pattern(to, at, is_lvalue, arg_cv)?;
@@ -11291,8 +11219,9 @@ impl Sema {
                     // `auto*` 的 `auto` 吃掉实参所指的 cv (`const int*` → `const int`)。
                     M::Auto => (**arg_pointee).clone(),
                     M::DecltypeAuto => {
-                        return Err("`decltype(auto)` is not allowed in a lambda parameter"
-                            .to_string())
+                        return Err(
+                            "`decltype(auto)` is not allowed in a lambda parameter".to_string()
+                        )
                     },
                     other => Self::deduce_auto_pattern(other, arg_pointee, false, *arg_to_cv)?,
                 };
@@ -11300,10 +11229,8 @@ impl Sema {
             },
             M::Reference { to_cv, to } => {
                 if !is_lvalue {
-                    return Err(
-                        "cannot bind an rvalue argument to a non-const lvalue reference"
-                            .to_string(),
-                    );
+                    return Err("cannot bind an rvalue argument to a non-const lvalue reference"
+                        .to_string());
                 }
                 let inner = match &**to {
                     M::Auto => base.clone(),
@@ -11322,10 +11249,8 @@ impl Sema {
                     });
                 }
                 if is_lvalue && !to_cv.is_const {
-                    return Err(
-                        "cannot bind an lvalue argument to a non-const rvalue reference"
-                            .to_string(),
-                    );
+                    return Err("cannot bind an lvalue argument to a non-const rvalue reference"
+                        .to_string());
                 }
                 let inner = Self::deduce_auto_pattern(to, &base, false, base_cv)?;
                 Ok(M::rref_cv(to_cv.union_with(base_cv), Box::new(inner)))
@@ -11362,7 +11287,9 @@ impl Sema {
         let arg_tys = self.arg_type_list(args);
         let arg_lvals = self.arg_is_lvalue_list(args);
         let arg_cvs = self.arg_top_cv_list(args);
-        if arg_tys.len() != args.len() || arg_lvals.len() != args.len() || arg_cvs.len() != args.len()
+        if arg_tys.len() != args.len()
+            || arg_lvals.len() != args.len()
+            || arg_cvs.len() != args.len()
         {
             return Err("internal: argument table mismatch in generic lambda call".to_string());
         }
@@ -11427,10 +11354,7 @@ impl Sema {
             }
         }
         if arg_i != arg_tys.len() {
-            return Err(format!(
-                "too many arguments to lambda ({} given)",
-                arg_tys.len()
-            ));
+            return Err(format!("too many arguments to lambda ({} given)", arg_tys.len()));
         }
 
         // 2) 过桥成 `CxxType` (闭包 operator() 的签名形态) 并查缓存。
@@ -11789,8 +11713,12 @@ impl Sema {
     fn extern_entity_ty_matches(entity: &CxxType, written: &CxxType) -> bool {
         match (entity, written) {
             (
-                CxxType::Array { cv: a_cv, to: a, .. },
-                CxxType::Array { cv: b_cv, to: b, .. },
+                CxxType::Array {
+                    cv: a_cv, to: a, ..
+                },
+                CxxType::Array {
+                    cv: b_cv, to: b, ..
+                },
             ) => a_cv == b_cv && Self::extern_entity_ty_matches(a, b),
             _ => entity == written,
         }
@@ -11957,10 +11885,7 @@ impl Sema {
         // 于是 `const int& cr = ci; cr = 0;` 被过收（g++ `assignment of read-only
         // reference 'cr'`）。这里读的是 `denoted_object_is_const` —— 与成员调用选
         // const 候选、`D526`/`D534` 的绑定问同一份承载。
-        let is_reference = matches!(
-            s.ty,
-            CxxType::LValueRef { .. } | CxxType::RValueRef { .. }
-        );
+        let is_reference = matches!(s.ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. });
         let denotes_const = is_reference && denoted_object_is_const(&s.ty);
         if !s.is_const && !denotes_const {
             return None;
@@ -11981,7 +11906,7 @@ impl Sema {
             CxxType::LValueRef { .. } | CxxType::RValueRef { .. } => {},
             _ => return None,
         }
-        return Some((if is_reference { "reference" } else { "variable" }, s.name.clone()));
+        Some((if is_reference { "reference" } else { "variable" }, s.name.clone()))
     }
 
     /// `D536` [dcl.type.cv]/4: 派生出来的那一格（`*cp` / `ca[i]` / `cp[i]`）带的 const 长在
@@ -12036,14 +11961,17 @@ impl Sema {
     /// `base->v`），字段符号即最内层 `FieldAccess::field`。
     fn final_member_write(&self, mut id: HirExprId) -> Option<SymbolId> {
         loop {
-            let e = match self.hir.exprs.get(id.0) {
-                Some(e) => e,
-                None => return None,
-            };
+            let e = self.hir.exprs.get(id.0)?;
             match &e.kind {
                 HirExprKind::AddressOf(i)
-                | HirExprKind::UnaryOp { op: UnaryOp::PreInc, operand: i }
-                | HirExprKind::UnaryOp { op: UnaryOp::PreDec, operand: i } => id = *i,
+                | HirExprKind::UnaryOp {
+                    op: UnaryOp::PreInc,
+                    operand: i,
+                }
+                | HirExprKind::UnaryOp {
+                    op: UnaryOp::PreDec,
+                    operand: i,
+                } => id = *i,
                 _ => break,
             }
         }
@@ -12080,16 +12008,19 @@ impl Sema {
             };
             match &e.kind {
                 HirExprKind::AddressOf(i)
-                | HirExprKind::UnaryOp { op: UnaryOp::PreInc, operand: i }
-                | HirExprKind::UnaryOp { op: UnaryOp::PreDec, operand: i } => id = *i,
+                | HirExprKind::UnaryOp {
+                    op: UnaryOp::PreInc,
+                    operand: i,
+                }
+                | HirExprKind::UnaryOp {
+                    op: UnaryOp::PreDec,
+                    operand: i,
+                } => id = *i,
                 _ => break,
             }
         }
-        let Some(HirExprKind::FieldAccess { object, field }) = self
-            .hir
-            .exprs
-            .get(id.0)
-            .map(|e| &e.kind)
+        let Some(HirExprKind::FieldAccess { object, field }) =
+            self.hir.exprs.get(id.0).map(|e| &e.kind)
         else {
             return false;
         };
@@ -12142,7 +12073,10 @@ impl Sema {
         };
         match &e.kind {
             HirExprKind::Dereference(i) => format!("*{}", self.write_location_name(*i)),
-            HirExprKind::UnaryOp { op: UnaryOp::Deref, operand } => {
+            HirExprKind::UnaryOp {
+                op: UnaryOp::Deref,
+                operand,
+            } => {
                 format!("*{}", self.write_location_name(*operand))
             },
             HirExprKind::Index { array, index } => {
@@ -12157,12 +12091,16 @@ impl Sema {
             HirExprKind::AddressOf(i) => format!("&{}", self.write_location_name(*i)),
             HirExprKind::FieldAccess { object, field } => {
                 let base = self.write_location_name(*object);
-                let name = self.get_symbol(*field).map(|s| s.name.clone()).unwrap_or_default();
+                let name = self
+                    .get_symbol(*field)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default();
                 format!("{}.{}", base, name)
             },
-            HirExprKind::Local(sym) | HirExprKind::Global(sym) => {
-                self.get_symbol(*sym).map(|s| s.name.clone()).unwrap_or_default()
-            },
+            HirExprKind::Local(sym) | HirExprKind::Global(sym) => self
+                .get_symbol(*sym)
+                .map(|s| s.name.clone())
+                .unwrap_or_default(),
             HirExprKind::IntLiteral(v) => v.to_string(),
             _ => String::new(),
         }
@@ -12171,10 +12109,10 @@ impl Sema {
     /// 字段的声明类型是不是**引用** —— [dcl.type.cv]/1 那一格要用:
     /// 引用型成员的 cv 属于**引用自身**, 不进所指那一格。
     fn field_is_reference(&self, field: SymbolId) -> bool {
-        match self.get_symbol(field).map(|s| s.ty.clone()) {
-            Some(CxxType::LValueRef { .. }) | Some(CxxType::RValueRef { .. }) => true,
-            _ => false,
-        }
+        matches!(
+            self.get_symbol(field).map(|s| s.ty.clone()),
+            Some(CxxType::LValueRef { .. }) | Some(CxxType::RValueRef { .. })
+        )
     }
 
     /// 诊断用类型名。**只**进错误文本, 不参与任何语义判定; 表达不了的形状退回
@@ -12271,16 +12209,14 @@ impl Sema {
             }
         }
         ns.extend(self.adl_namespaces_for_type(range_ty));
-        let (canon, idx, folded) = self
-            .templates
-            .free_call_instance(name, std::slice::from_ref(&arg), &ns)?;
+        let (canon, idx, folded) =
+            self.templates
+                .free_call_instance(name, std::slice::from_ref(&arg), &ns)?;
         let c_name = crate::cpp::template::fn_instance_c_name(&canon, idx, &folded);
-        let found = self.lookup_unqualified(&c_name).into_iter().any(|s| {
-            matches!(
-                self.get_symbol(s).map(|x| x.kind),
-                Some(CxxSymbolKind::Function)
-            )
-        });
+        let found = self
+            .lookup_unqualified(&c_name)
+            .into_iter()
+            .any(|s| matches!(self.get_symbol(s).map(|x| x.kind), Some(CxxSymbolKind::Function)));
         found.then_some(c_name)
     }
 
@@ -12416,15 +12352,13 @@ impl Sema {
 
                     qual_path: None,
                 })?;
-                let mut head = vec![range_decl];
+                let head = vec![range_decl];
                 let range_ty = self
                     .lookup_unqualified(&range_name)
                     .into_iter()
                     .filter_map(|s| self.get_symbol(s).map(|x| x.ty.clone()))
                     .next()
-                    .ok_or_else(|| {
-                        format!("range-based for: `__range` ({}) 未登记", range_name)
-                    })?;
+                    .ok_or_else(|| format!("range-based for: `__range` ({}) 未登记", range_name))?;
 
                 // 2) begin/end 表达式。[stmt.for]/1 的三条来源:
                 //    * 数组 (含 `auto (&__range)[N]`) -> 首元素 / 一过尾, 不查 `begin`;
@@ -12472,9 +12406,7 @@ impl Sema {
                                     )),
                                     Vec::new(),
                                 )
-                            } else if let Some(c) =
-                                self.range_free_callee_name(name, &range_ty)
-                            {
+                            } else if let Some(c) = self.range_free_callee_name(name, &range_ty) {
                                 // 函数模板 find 到了实例 (native 已物化): 直接按
                                 // 扁平 C 名调用, 与源码里被改写的调用同一形状。
                                 CppExpr::Call(
@@ -12502,8 +12434,9 @@ impl Sema {
                     init: Some(init),
                     is_volatile: false,
                     is_const: false,
-                
-                    qual_path: None,})?);
+
+                    qual_path: None,
+                })?);
             }
 
             // 4) `range-declaration = *__begin;` 作为体内第一条语句 —— 循环变量的
@@ -12519,8 +12452,9 @@ impl Sema {
                 )),
                 is_volatile: loop_vol,
                 is_const: loop_const,
-            
-                qual_path: None,});
+
+                qual_path: None,
+            });
             stmts.extend(body.stmts.iter().cloned());
             let inner = CppBody {
                 stmts,
@@ -12741,7 +12675,7 @@ impl Sema {
             // 点各写一遍, 是为了让指针/引用/数组/形参/字段等所有声明形态一次到位。
             MangleType::DecltypeOf(d) => {
                 self.decl_type_of_expr(&d.expr, d.is_unparenthesized_entity())
-            }
+            },
             // D317: 顶层 cv 是**类型身份**的一部分 (decltype 折叠与偏特化匹配都要它),
             // 但 `CxxType` 至今没有对象顶层 cv 位 (§0.3 的 cv-on-leaves 缺口)。
             // 过桥时如实丢掉这一位, 与 parser 此前对变量声明头的处理逐字一致
@@ -12902,9 +12836,7 @@ impl Sema {
                                 // 边界兜底; 非依赖的 `alignof (void)` / 函数类型是
                                 // 硬错误 (g++ 拒), 折不出就如实报, 不许静默成
                                 // 「未知边界」把整条声明收下。
-                                CppExpr::Alignof(SizeofArg::Type(t)) => {
-                                    Sema::is_dependent_type(t)
-                                },
+                                CppExpr::Alignof(SizeofArg::Type(t)) => Sema::is_dependent_type(t),
                                 // D1112: `sizeof (T) * N` (gcc/vec.h:1699 的
                                 // `m_data[sizeof (T) * N]`) —— 同一族依赖型常量,
                                 // 折不出值时同样按未知边界放行, 不硬错。
@@ -12918,11 +12850,10 @@ impl Sema {
                     } =>
                     {
                         Ok(CxxType::array_cv(cv, Box::new(inner.clone()), None))
-                    }
-                    None => Err(format!(
-                        "array bound '{}' is not an integer constant expression",
-                        text
-                    )),
+                    },
+                    None => {
+                        Err(format!("array bound '{}' is not an integer constant expression", text))
+                    },
                 }
             },
             // 函数类型 (来自 `T (*f)(U)` 这类声明符的完整解析)。
@@ -13349,7 +13280,7 @@ impl Sema {
                 //      —— 非依赖且头段已登记的情形仍走 (1) 的精确口径，链上真缺成员照旧硬错。
                 if self.templates.definition_chain_resolves(name, tail)
                     || (!args.is_empty() && self.templates.find(name).is_none())
-                    || args.iter().any(|a| Self::is_dependent_type(a))
+                    || args.iter().any(Self::is_dependent_type)
                 {
                     // D599: 限定链 (依赖特化 / 定义体可折 / 未登记模板实例化) 在本 TU 定义期不会
                     // 被实例化, 折不开就是折不开。按「实例名登记成不完整类」口径放行为占位类
@@ -13418,20 +13349,14 @@ impl Sema {
             "char" => return Ok(CxxType::integer(IntKind::Char)),
             "signed char" => return Ok(CxxType::integer(IntKind::SChar)),
             "unsigned char" => return Ok(CxxType::integer(IntKind::UChar)),
-            "short" | "short int" | "signed short" => {
-                return Ok(CxxType::integer(IntKind::Short))
-            },
+            "short" | "short int" | "signed short" => return Ok(CxxType::integer(IntKind::Short)),
             "unsigned short" | "unsigned short int" => {
                 return Ok(CxxType::integer(IntKind::UShort))
             },
             "int" | "signed" | "signed int" => return Ok(CxxType::integer(IntKind::Int)),
             "unsigned" | "unsigned int" => return Ok(CxxType::integer(IntKind::UInt)),
-            "long" | "long int" | "signed long" => {
-                return Ok(CxxType::integer(IntKind::Long))
-            },
-            "unsigned long" | "unsigned long int" => {
-                return Ok(CxxType::integer(IntKind::ULong))
-            },
+            "long" | "long int" | "signed long" => return Ok(CxxType::integer(IntKind::Long)),
+            "unsigned long" | "unsigned long int" => return Ok(CxxType::integer(IntKind::ULong)),
             "long long" | "long long int" | "signed long long" => {
                 return Ok(CxxType::integer(IntKind::LongLong))
             },
@@ -13592,9 +13517,8 @@ impl Sema {
 
     /// D179: 压入/弹出一层模板声明的形参名 (定义上下文)。
     pub fn push_template_def_params(&mut self, params: &[crate::cpp::parser::TemplateParam]) {
-        self.template_def_params.push(
-            params.iter().map(|p| p.name.clone()).collect(),
-        );
+        self.template_def_params
+            .push(params.iter().map(|p| p.name.clone()).collect());
     }
 
     pub fn pop_template_def_params(&mut self) {
@@ -13680,14 +13604,13 @@ impl Sema {
     /// D449: 把一枚「此刻不完整、按发射序稍后到位」的基类记成待办 (通道与字段那一问
     /// 共用 [`Sema::deferred_field_completeness`], 收尾一起重查)。
     fn note_deferred_base(&mut self, derived: ClassId, derived_name: &str, base: ClassId) {
-        self.deferred_field_completeness
-            .push(DeferredCompleteness {
-                owner: derived,
-                needed: base,
-                site: DeferredCompletenessSite::Base {
-                    derived: derived_name.to_string(),
-                },
-            });
+        self.deferred_field_completeness.push(DeferredCompleteness {
+            owner: derived,
+            needed: base,
+            site: DeferredCompletenessSite::Base {
+                derived: derived_name.to_string(),
+            },
+        });
     }
 
     /// 基类名 → 类。
@@ -13927,7 +13850,7 @@ impl Sema {
                 } else {
                     None
                 }
-            }
+            },
             // D(opts-diagnostic): 标量实参 → 有**转换构造函数**的类形参是
             // user-defined conversion 序列, 运算符重载候选须判为可行。
             // `option == 0` (diagnostic_option_id 有 `diagnostic_option_id(int)`)
@@ -13936,11 +13859,15 @@ impl Sema {
             // operator operand` (实测 update_effective_level_from_pragmas)。
             // 复用普通调用那条唯一真源 select_converting_ctor 把关; UDC 序列
             // 排在所有标准转换之后 (rank 3), 不抢同型的精确匹配。
-            (scalar @ (CxxType::Integer { .. } | CxxType::Bool | CxxType::Float { .. } | CxxType::Enum(_)),
-             CxxType::Class(to_id)) => {
-                self.select_converting_ctor(*to_id, scalar, false, false, false)
-                    .map(|_| 3)
-            }
+            (
+                scalar @ (CxxType::Integer { .. }
+                | CxxType::Bool
+                | CxxType::Float { .. }
+                | CxxType::Enum(_)),
+                CxxType::Class(to_id),
+            ) => self
+                .select_converting_ctor(*to_id, scalar, false, false, false)
+                .map(|_| 3),
             _ => None,
         }
     }
@@ -13969,7 +13896,8 @@ impl Sema {
     }
 
     /// 实参类型 → 形参类型的匹配等级; `None` = 该候选不可行.
-    fn op_arg_rank(&self, arg: &CxxType, param: &CxxType) -> Option<u32> {        // 引用实参按被引用类型参与匹配; 引用形参绑同类型左值即精确匹配.
+    fn op_arg_rank(&self, arg: &CxxType, param: &CxxType) -> Option<u32> {
+        // 引用实参按被引用类型参与匹配; 引用形参绑同类型左值即精确匹配.
         let a = arg.remove_reference();
         if a == param {
             return Some(0);
@@ -13986,10 +13914,7 @@ impl Sema {
             return Some(r);
         }
         // 数组实参退化成指针 (`os << "abc"` 的 `char[N]` → `const char*`)
-        if let (
-            CxxType::Array { cv, to: elem, .. },
-            CxxType::Pointer { to_cv, to: p },
-        ) = (a, param)
+        if let (CxxType::Array { cv, to: elem, .. }, CxxType::Pointer { to_cv, to: p }) = (a, param)
         {
             // 元素 cv 只许加不许剥 ([conv.qual]/4); cv NONE 时与旧读数一致。
             if to_cv.covers(*cv) && elem.as_ref() == p.as_ref() {
@@ -14126,11 +14051,8 @@ impl Sema {
                     // D583: 等级仍是主判据, `this` 的 cv 与实参的值类别只在同级内决定
                     // 取舍 ([over.ics.rank]/3.2.6 + [over.match.best]/2), 权重按
                     // rank > cv > 引用种类 排 (rank 一档 = 4, 低位最多占到 3)。
-                    let ref_penalty =
-                        Self::op_arg_refkind_penalty(&params[0], rhs_is_lvalue);
-                    let eff = rank * 4
-                        + u32::from(fn_is_const != obj_is_const) * 2
-                        + ref_penalty;
+                    let ref_penalty = Self::op_arg_refkind_penalty(&params[0], rhs_is_lvalue);
+                    let eff = rank * 4 + u32::from(fn_is_const != obj_is_const) * 2 + ref_penalty;
                     if best.is_none() || best.as_ref().unwrap().0 > eff {
                         best = Some((eff, idx, sym));
                     }
@@ -14532,10 +14454,7 @@ impl Sema {
             CppExpr::MemberPtr { .. } => {
                 // &Class::method / &Class::field - 成员指针
                 // 简化：返回 size_t 偏移占位
-                Ok(self.add_expr(
-                    HirExprKind::IntLiteral(0),
-                    CxxType::integer(IntKind::ULong),
-                ))
+                Ok(self.add_expr(HirExprKind::IntLiteral(0), CxxType::integer(IntKind::ULong)))
             },
             CppExpr::TemplateIdent { name, args } => {
                 // foo<int> - 带显式模板实参的模板名
@@ -14564,7 +14483,12 @@ impl Sema {
                     _ => Err(format!("undeclared template identifier: {}", name)),
                 }
             },
-            CppExpr::TplStaticAccess { name, args, tail, member } => {
+            CppExpr::TplStaticAccess {
+                name,
+                args,
+                tail,
+                member,
+            } => {
                 // D(opts-diagnostic): 与 native 侧那条实例化请求逐字同源 —— 这里的
                 // 书写点 (`site_name()`) 就是宿主实例类, 裸成员 typedef 名只能按它
                 // 解释 (绝不按裸名去全表猜属主)。修前
@@ -14597,10 +14521,9 @@ impl Sema {
                 // (`enable_if<is_pointer<T>::value, int>::type`) 也就永远折不出值,
                 // 偏特化选不中。现在按实例化后的类符号沿继承链取常量。
                 if let Some(v) = self.tpl_instance_constant_value(name, args, member) {
-                    return Ok(self.add_expr(
-                        HirExprKind::IntLiteral(v),
-                        CxxType::integer(IntKind::Int),
-                    ));
+                    return Ok(
+                        self.add_expr(HirExprKind::IntLiteral(v), CxxType::integer(IntKind::Int))
+                    );
                 }
                 // 递归模板静态成员常量（如 `s2<N-1>::value`）在 namespace 作用域经
                 // static_assert 即时求值时，依赖的实例常量可能仍是 pending（尚未被
@@ -14611,10 +14534,9 @@ impl Sema {
                 // 的唯一一块，见 docs/gcc_build_guide.md 的 D176）。
                 self.finish_pending_static_const_folds();
                 if let Some(v) = self.tpl_instance_constant_value(name, args, member) {
-                    return Ok(self.add_expr(
-                        HirExprKind::IntLiteral(v),
-                        CxxType::integer(IntKind::Int),
-                    ));
+                    return Ok(
+                        self.add_expr(HirExprKind::IntLiteral(v), CxxType::integer(IntKind::Int))
+                    );
                 }
                 // D270 [expr.prim.id.qual]/1 + [class.member.lookup]/1: `Tpl<Args>` 是
                 // **nested-name-specifier**, 末段名字只在它指的那个实例类作用域 (含基类链)
@@ -14683,7 +14605,9 @@ impl Sema {
                         // 只看最终那条 `is not a value` 一律分不出来。
                         eprintln!(
                             "[sema-trace] TPLSTATIC cls={} member={} -> {:?}",
-                            self.get_symbol(cls).map(|s| s.name.clone()).unwrap_or_default(),
+                            self.get_symbol(cls)
+                                .map(|s| s.name.clone())
+                                .unwrap_or_default(),
                             member,
                             picked
                         );
@@ -14737,9 +14661,7 @@ impl Sema {
                                 self.check_member_access(sym, member, Some(owner))?;
                                 return Ok(self.add_expr(HirExprKind::Global(sym), mty));
                             }
-                            return Err(
-                                self.non_static_member_via_tpl_qualifier(name, member, sym)
-                            );
+                            return Err(self.non_static_member_via_tpl_qualifier(name, member, sym));
                         },
                         // `Unknown` = 重载集 / 候选是类型名 / 这个候选类里压根没有它。
                         // 前两种**不能**在这里猜一个候选 (被调表达式位置拿不到实参类型,
@@ -14799,10 +14721,7 @@ impl Sema {
                     // sizeof 要求完整类型 ([expr.sizeof]/1): 指向不完整类
                     // 指针 sizeof 合法 (是 `Pointer`), 不完整类本身则硬错。
                     self.require_complete_type(&cxx_ty)?;
-                    Ok(self.add_expr(
-                        HirExprKind::SizeOf(cxx_ty),
-                        CxxType::integer(IntKind::ULong),
-                    ))
+                    Ok(self.add_expr(HirExprKind::SizeOf(cxx_ty), CxxType::integer(IntKind::ULong)))
                 },
                 crate::cpp::parser::SizeofArg::Expr(e) => {
                     // D65/D66 [expr.sizeof]/1: 实参是**不求值**操作数, 字符串字面量
@@ -14814,18 +14733,13 @@ impl Sema {
                         let n = lex.units().len();
                         let ty =
                             CxxType::array(Box::new(self.str_encoding_cxx_ty(lex.enc)), Some(n));
-                        return Ok(self.add_expr(
-                            HirExprKind::SizeOf(ty),
-                            CxxType::integer(IntKind::ULong),
-                        ));
+                        return Ok(self
+                            .add_expr(HirExprKind::SizeOf(ty), CxxType::integer(IntKind::ULong)));
                     }
                     let expr_id = self.build_expr(e)?;
                     let ty = self.hir.exprs[expr_id.0].ty.clone();
                     self.require_complete_type(&ty)?;
-                    Ok(self.add_expr(
-                        HirExprKind::SizeOf(ty),
-                        CxxType::integer(IntKind::ULong),
-                    ))
+                    Ok(self.add_expr(HirExprKind::SizeOf(ty), CxxType::integer(IntKind::ULong)))
                 },
             },
             // D358: `alignof` 的结果**永远是编译期常量**（[expr.alignof]/2 结果类型是
@@ -14834,9 +14748,11 @@ impl Sema {
             // 如实报错，绝不猜一个数 —— 与 `sizeof` 那三道闸门同一个姿态。
             CppExpr::Alignof(arg) => {
                 let v = match arg {
-                    crate::cpp::parser::SizeofArg::Type(t) => self.fold_alignof_type(t).ok_or_else(
-                        || format!("alignof of type {:?} is not a compile-time constant", t),
-                    )?,
+                    crate::cpp::parser::SizeofArg::Type(t) => {
+                        self.fold_alignof_type(t).ok_or_else(|| {
+                            format!("alignof of type {:?} is not a compile-time constant", t)
+                        })?
+                    },
                     crate::cpp::parser::SizeofArg::Expr(e) => {
                         self.fold_alignof_expr(e).ok_or_else(|| {
                             "alignof of this operand is not a compile-time constant".to_string()
@@ -14847,10 +14763,7 @@ impl Sema {
                         return Err("alignof has no pack form".into())
                     },
                 };
-                Ok(self.add_expr(
-                    HirExprKind::IntLiteral(v),
-                    CxxType::integer(IntKind::ULong),
-                ))
+                Ok(self.add_expr(HirExprKind::IntLiteral(v), CxxType::integer(IntKind::ULong)))
             },
             // D34: `__builtin_offsetof(type, member)` —— 结果类型是 size_t（与 sizeof
             // 同形）; 偏移在 lower_ir 用布局层 `field_offset_in_class` 算。要求完整
@@ -14859,10 +14772,7 @@ impl Sema {
                 // D302: 谓词的实参是**类型**, 求值是编译期常量 ([meta.unary.trait]/1)。
                 let cxx_ty = self.convert_type(ty)?;
                 let v = self.trait_value(*k, &cxx_ty)?;
-                Ok(self.add_expr(
-                    HirExprKind::IntLiteral(if v { 1 } else { 0 }),
-                    CxxType::Bool,
-                ))
+                Ok(self.add_expr(HirExprKind::IntLiteral(if v { 1 } else { 0 }), CxxType::Bool))
             },
             CppExpr::Offsetof { ty, member } => {
                 let cxx_ty = self.convert_type(ty)?;
@@ -15081,7 +14991,8 @@ impl Sema {
                 let ty = sym_info.ty.clone();
                 // D369: 「是 static」不够, 还必须是**能路由的那一半** (具体类) —— 判据见
                 // [`Sema::static_field_entity_is_routable`]。
-                let field_is_static = sym_info.is_static && self.static_field_entity_is_routable(sym);
+                let field_is_static =
+                    sym_info.is_static && self.static_field_entity_is_routable(sym);
                 // [class.static.data]: 类内带初值的整型/布尔 `static const` /
                 // `constexpr` 成员是编译期常量, 从未分配存储 —— 成员函数体里的
                 // **非限定裸名** `K` 与限定名 `C::K` 同源, 都必须折成字面量, 不能
@@ -15204,7 +15115,7 @@ impl Sema {
                             self.type_display(&deref_obj_ty),
                             name
                         )));
-                    }
+                    },
                 };
                 // 成员访问要求对象类型完整 ([class.member.access]/2):
                 // `Incomplete *p; p->x;` 不能默默退化成「无成员」的
@@ -15300,12 +15211,13 @@ impl Sema {
                 self.build_expr(&deref_expr)
             },
             CppExpr::Call(callee, args) => {
-                if std::env::var("DCC_CAST_DEBUG").is_ok() {
-                    if args.iter().any(|a| matches!(a, CppExpr::StrLit(s) if s.contains("WIDE_INT")))
-                        || matches!(callee.as_ref(), CppExpr::Ident(n) if n == "signop")
-                    {
-                        eprintln!("DCC-CALLDBG callee={:?} args={:?}", callee, args);
-                    }
+                if std::env::var("DCC_CAST_DEBUG").is_ok()
+                    && (args
+                        .iter()
+                        .any(|a| matches!(a, CppExpr::StrLit(s) if s.contains("WIDE_INT")))
+                        || matches!(callee.as_ref(), CppExpr::Ident(n) if n == "signop"))
+                {
+                    eprintln!("DCC-CALLDBG callee={:?} args={:?}", callee, args);
                 }
                 // 函数式构造 `T(args...)`: callee 解析为类名时走临时量构造路径
                 if let CppExpr::Ident(name) = callee.as_ref() {
@@ -15322,7 +15234,10 @@ impl Sema {
                             name,
                             lookup_hits
                                 .iter()
-                                .map(|&s| (s.0, self.get_symbol(s).map(|x| (x.kind, x.name.clone()))))
+                                .map(|&s| (
+                                    s.0,
+                                    self.get_symbol(s).map(|x| (x.kind, x.name.clone()))
+                                ))
                                 .collect::<Vec<_>>()
                         );
                     }
@@ -15470,8 +15385,7 @@ impl Sema {
                         // 缺的那块信息。类作用域的静态成员**重载集**在这里做真正的
                         // 可行性决议 (判据与不猜的理由见该函数)。选中就用它当被调节点,
                         // 选不出仍走下面的 ADL 回落并原样报出 `e`。
-                        if let Some(id) = self.static_member_overload_from_args(callee, &hir_args)
-                        {
+                        if let Some(id) = self.static_member_overload_from_args(callee, &hir_args) {
                             id
                         } else {
                             return match self.adl_call_from_built_args(callee, hir_args) {
@@ -15509,22 +15423,25 @@ impl Sema {
                             );
                             (member_ref, method_ty, true)
                         } else {
-                        let (ops, ambiguous) = self.lookup_in_class(*class_id, "operatorcl");
-                        if ambiguous || ops.is_empty() {
-                            return Err(format!(
-                                "no matching function for call to object of type '{}'",
-                                self.type_display(&callee_ty)
-                            ));
-                        }
-                        let method_ty = self
-                            .get_symbol(ops[0])
-                            .map(|s| s.ty.clone())
-                            .unwrap_or(CxxType::Void);
-                        let member_ref = self.add_expr(
-                            HirExprKind::MethodRef { object: callee_id, method: ops[0] },
-                            method_ty.clone(),
-                        );
-                        (member_ref, method_ty, true)
+                            let (ops, ambiguous) = self.lookup_in_class(*class_id, "operatorcl");
+                            if ambiguous || ops.is_empty() {
+                                return Err(format!(
+                                    "no matching function for call to object of type '{}'",
+                                    self.type_display(&callee_ty)
+                                ));
+                            }
+                            let method_ty = self
+                                .get_symbol(ops[0])
+                                .map(|s| s.ty.clone())
+                                .unwrap_or(CxxType::Void);
+                            let member_ref = self.add_expr(
+                                HirExprKind::MethodRef {
+                                    object: callee_id,
+                                    method: ops[0],
+                                },
+                                method_ty.clone(),
+                            );
+                            (member_ref, method_ty, true)
                         }
                     } else {
                         (callee_id, callee_ty, false)
@@ -15615,12 +15532,13 @@ impl Sema {
                         .filter(|&s| self.candidate_cv_viable(s, &hir_args))
                         .collect();
                     let adl_syms = if adl_viable.is_empty() { adl_syms } else { adl_viable };
-                    let best_match = self.pick_best_candidate_checked(
-                        &adl_syms,
-                        &adl_arg_tys,
-                        &adl_arg_is_lvalue,
-                        &adl_arg_top_cv,
-                    )?
+                    let best_match = self
+                        .pick_best_candidate_checked(
+                            &adl_syms,
+                            &adl_arg_tys,
+                            &adl_arg_is_lvalue,
+                            &adl_arg_top_cv,
+                        )?
                         .unwrap_or(adl_syms[0]);
                     if let Some(sym_info) = self.get_symbol(best_match) {
                         let ret = match &sym_info.ty {
@@ -15673,7 +15591,8 @@ impl Sema {
                                     name
                                 ));
                             }
-                            let is_member_call = is_non_static_method && self.current_class.is_some();
+                            let is_member_call =
+                                is_non_static_method && self.current_class.is_some();
                             if is_member_call {
                                 // 隐式 this 支的「裸名 → 他类成员」是本站的病灶:
                                 // 名字被展平成 `operatoreq` 之后, 普通作用域查找可能
@@ -15754,18 +15673,19 @@ impl Sema {
                                 }
                                 let virtual_slot = self.get_virtual_slot(method_sym);
                                 // 显式限定成员调用抑制虚派发 ([expr.call]/1)。
-                                let callee = if matches!(callee.as_ref(), CppExpr::QualifiedAccess(..)) {
-                                    HirCallee::Direct(method_sym)
-                                } else {
-                                    match virtual_slot {
-                                        Some(slot) => HirCallee::Virtual {
-                                            method: method_sym,
-                                            slot,
-                                            this_adjust: Default::default(),
-                                        },
-                                        None => HirCallee::Direct(method_sym),
-                                    }
-                                };
+                                let callee =
+                                    if matches!(callee.as_ref(), CppExpr::QualifiedAccess(..)) {
+                                        HirCallee::Direct(method_sym)
+                                    } else {
+                                        match virtual_slot {
+                                            Some(slot) => HirCallee::Virtual {
+                                                method: method_sym,
+                                                slot,
+                                                this_adjust: Default::default(),
+                                            },
+                                            None => HirCallee::Direct(method_sym),
+                                        }
+                                    };
                                 let mut full_args = Vec::with_capacity(hir_args.len() + 1);
                                 full_args.push(this_expr);
                                 full_args.extend(hir_args);
@@ -15859,12 +15779,14 @@ impl Sema {
                                         CxxType::ptr(Box::new(object_ty)),
                                     ),
                                     CxxType::LValueRef { to: inner, .. }
-                                    | CxxType::RValueRef { to: inner, .. } => match inner.as_ref() {
-                                        CxxType::Class(_) => self.add_expr(
-                                            HirExprKind::AddressOf(object_expr),
-                                            CxxType::ptr(inner.clone()),
-                                        ),
-                                        _ => object_expr,
+                                    | CxxType::RValueRef { to: inner, .. } => {
+                                        match inner.as_ref() {
+                                            CxxType::Class(_) => self.add_expr(
+                                                HirExprKind::AddressOf(object_expr),
+                                                CxxType::ptr(inner.clone()),
+                                            ),
+                                            _ => object_expr,
+                                        }
                                     },
                                     _ => object_expr,
                                 };
@@ -15934,7 +15856,13 @@ impl Sema {
                 let call_id = match object_eval_only {
                     Some(obj) => {
                         let ty = self.hir.exprs[call_id.0].ty.clone();
-                        self.add_expr(HirExprKind::Comma { lhs: obj, rhs: call_id }, ty)
+                        self.add_expr(
+                            HirExprKind::Comma {
+                                lhs: obj,
+                                rhs: call_id,
+                            },
+                            ty,
+                        )
                     },
                     None => call_id,
                 };
@@ -16013,8 +15941,17 @@ impl Sema {
                     }
                 } else if matches!(
                     op,
-                    Assign | AddAssign | SubAssign | MulAssign | DivAssign
-                        | ModAssign | ShlAssign | ShrAssign | AndAssign | OrAssign | XorAssign
+                    Assign
+                        | AddAssign
+                        | SubAssign
+                        | MulAssign
+                        | DivAssign
+                        | ModAssign
+                        | ShlAssign
+                        | ShrAssign
+                        | AndAssign
+                        | OrAssign
+                        | XorAssign
                 ) {
                     if rhs_is_obj && !lhs_is_obj && Self::udc_target_shape_ok(&lhs_ty) {
                         let tgt = lhs_ty.clone();
@@ -16030,7 +15967,7 @@ impl Sema {
                         // 自己就把错误报出去（聚合类那一形 gcc 同样拒）。
                         if let Some(tmp) = self.convert_source_to_class_target(
                             rhs_id,
-                            &lhs_ty.remove_reference(),
+                            lhs_ty.remove_reference(),
                             false,
                             "assignment",
                         )? {
@@ -16103,7 +16040,8 @@ impl Sema {
                     let wide_int_operand = matches!(&obj_ty.remove_reference(),
                         CxxType::Class(id) if self.is_wide_int_instance(*id));
                     if !wide_int_operand && Self::udc_target_shape_ok(&tgt) {
-                        let conv = self.udc_convert(obj_id, &tgt, false, "built-in operator operand")?;
+                        let conv =
+                            self.udc_convert(obj_id, &tgt, false, "built-in operator operand")?;
                         if lhs_is_obj {
                             lhs_id = conv;
                             lhs_ty = self.hir.exprs[conv.0].ty.clone();
@@ -16119,16 +16057,27 @@ impl Sema {
                 // 指针左值的 `+=` / `-=` **不问**：那是 [expr.add] 的指针算术，右边本来就该是
                 // 整型，问了就是把合法形挡死。类左值那一格在上面已按 [over.match.oper]/3.2
                 // 走完实参调整，这里不重复问。
-                let assign_asks_scalar_dest = matches!(
-                    op,
-                    Assign | AddAssign | SubAssign | MulAssign | DivAssign | ModAssign
-                        | ShlAssign | ShrAssign | AndAssign | OrAssign | XorAssign
-                ) && !matches!(lhs_ty.remove_reference(), CxxType::Class(_))
-                    && !(matches!(lhs_ty.remove_reference(), CxxType::Pointer { .. })
-                        && matches!(op, AddAssign | SubAssign));
+                let assign_asks_scalar_dest =
+                    matches!(
+                        op,
+                        Assign
+                            | AddAssign
+                            | SubAssign
+                            | MulAssign
+                            | DivAssign
+                            | ModAssign
+                            | ShlAssign
+                            | ShrAssign
+                            | AndAssign
+                            | OrAssign
+                            | XorAssign
+                    ) && !matches!(lhs_ty.remove_reference(), CxxType::Class(_))
+                        && !(matches!(lhs_ty.remove_reference(), CxxType::Pointer { .. })
+                            && matches!(op, AddAssign | SubAssign));
                 if assign_asks_scalar_dest {
                     let tgt = lhs_ty.clone();
-                    rhs_id = self.coerce_scalar_dest_refusing(rhs_id, &tgt, "assignment", false, false)?;
+                    rhs_id =
+                        self.coerce_scalar_dest_refusing(rhs_id, &tgt, "assignment", false, false)?;
                     rhs_ty = self.hir.exprs[rhs_id.0].ty.clone();
                 }
                 // D487: `nullptr_t` 参与内建**算术 / 位运算 / 移位 / 有序比较 / 复合赋值**
@@ -16141,8 +16090,17 @@ impl Sema {
                 // 挂在整段 BinOp 前面会把 `c + 1` 这种**读**也拒掉 (实测踩过)。
                 if matches!(
                     op,
-                    Assign | AddAssign | SubAssign | MulAssign | DivAssign | ModAssign
-                        | ShlAssign | ShrAssign | AndAssign | OrAssign | XorAssign
+                    Assign
+                        | AddAssign
+                        | SubAssign
+                        | MulAssign
+                        | DivAssign
+                        | ModAssign
+                        | ShlAssign
+                        | ShrAssign
+                        | AndAssign
+                        | OrAssign
+                        | XorAssign
                 ) {
                     if let Some((noun, name)) = self.const_write_target(lhs_id) {
                         return Err(format!("assignment of read-only {} '{}'", noun, name));
@@ -16314,8 +16272,10 @@ impl Sema {
                                 Some(ty) => ty,
                                 None => {
                                     let base = lhs_ty.remove_reference();
-                                    if matches!(base, CxxType::Pointer { .. } | CxxType::Array { .. })
-                                    {
+                                    if matches!(
+                                        base,
+                                        CxxType::Pointer { .. } | CxxType::Array { .. }
+                                    ) {
                                         base.clone()
                                     } else {
                                         lhs_ty.clone()
@@ -16371,7 +16331,10 @@ impl Sema {
                 // D380: `++c` / `--c` 在 gcc 那里的动词是 increment / decrement。
                 if matches!(
                     op,
-                    UnaryOpKind::PreInc | UnaryOpKind::PostInc | UnaryOpKind::PreDec | UnaryOpKind::PostDec
+                    UnaryOpKind::PreInc
+                        | UnaryOpKind::PostInc
+                        | UnaryOpKind::PreDec
+                        | UnaryOpKind::PostDec
                 ) {
                     if let Some((noun, name)) = self.const_write_target(operand_id) {
                         return Err(format!(
@@ -16430,7 +16393,7 @@ impl Sema {
                             // 诊断文本逐字不变 (docs 里的首错链、probe 对照器都靠它)。
                             let diag = format!(
                                 "dereference of non-pointer type [DIAG ty={:?} operand={:?} fn={:?}]",
-                                operand_ty, &**operand, self.current_fn_sym
+                                operand_ty, **operand, self.current_fn_sym
                             );
                             return Err(diag);
                         },
@@ -16466,10 +16429,8 @@ impl Sema {
                 // `&gt().a` 里 `gt().a` 是 xvalue, g++ 同样拒。判据沿成员/基类调整链
                 // 追溯到「按值返回类的调用」为止 (引用返回是左值, 标量返回无此问题)。
                 if self.operand_is_class_prvalue(operand_id)
-                    || (matches!(
-                        self.hir.exprs[operand_id.0].kind,
-                        HirExprKind::Call { .. }
-                    ) && matches!(operand_ty, CxxType::Class(_)))
+                    || (matches!(self.hir.exprs[operand_id.0].kind, HirExprKind::Call { .. })
+                        && matches!(operand_ty, CxxType::Class(_)))
                 {
                     return Err("taking address of rvalue".to_string());
                 }
@@ -16514,7 +16475,8 @@ impl Sema {
                     // 对象。修前本站不在这一格早拒, 而是走到构造器求实体、在链接期才报
                     // unresolved symbol (`S_ctor_complete`)。只在「内是 InitList (即复合字面量
                     // / 带花括号的函数式转换)」时收口, 普通 `(T)x` 功能性转型不受影响。
-                    if matches!(expr.as_ref(), CppExpr::InitList(_) | CppExpr::TypedInitList { .. }) {
+                    if matches!(expr.as_ref(), CppExpr::InitList(_) | CppExpr::TypedInitList { .. })
+                    {
                         if let Some(bad) = self.first_incomplete_class(&target) {
                             return Err(self.incomplete_type_msg(bad));
                         }
@@ -16662,8 +16624,20 @@ impl Sema {
                 // D471 + D478 [expr.cond]/2: 两支都要按**公共类型**走一遍「问 + 建」，所以
                 // 同一份判据在这里各问一次。`const char *p = 1 ? 0 : 5;` 修前整条放过（实测），
                 // 因为这一圈从前只取 `then` 的类型、两支都不问任何判据。
-                let then_id = self.coerce_scalar_dest_refusing(then_id, &ty, "conditional expression", false, false)?;
-                let else_id = self.coerce_scalar_dest_refusing(else_id, &ty, "conditional expression", false, false)?;
+                let then_id = self.coerce_scalar_dest_refusing(
+                    then_id,
+                    &ty,
+                    "conditional expression",
+                    false,
+                    false,
+                )?;
+                let else_id = self.coerce_scalar_dest_refusing(
+                    else_id,
+                    &ty,
+                    "conditional expression",
+                    false,
+                    false,
+                )?;
                 // D(genrecog-cond-addr) [expr.cond]/3: 公共类型是**类**时, 类型不同的那一支
                 // 要先按隐式转换构造物化成该类 —— 真实源码里存在「类值一支 + 枚举值一支」
                 // 的条件式, 公共类型由转换构造函数给出 (`Class`), 而分支本身原样留着。
@@ -16744,7 +16718,10 @@ impl Sema {
                 // 按可用性回答，不需要圈上再加条件。
                 if let CxxType::Class(c) = ty {
                     // D590 [class.abstract]/1: `new A()` 造对象 ⇒ 这一格要问抽象性。
-                    self.require_class_not_abstract(&CxxType::Class(c), "object of a new-expression")?;
+                    self.require_class_not_abstract(
+                        &CxxType::Class(c),
+                        "object of a new-expression",
+                    )?;
                     // **D400** [dcl.init.aggr]: 纯聚合的 `new P{7,9}` 是**逐成员**
                     // 初始化, 不是拿两枚子句去决议一枚不存在的 `P::P(int,int)`。
                     // 旧门 (`require_ctor_entity`) 在 `ctor: None` + 非空实参时
@@ -16824,7 +16801,8 @@ impl Sema {
                 // 构型属边角, 不在此批次刻画)。无 braced-init 则走默认/隐式构造。
                 let elem_ctor = if let CxxType::Class(_) = &elem_ty {
                     let first_cpp: Vec<CppExpr> = init.first().cloned().into_iter().collect();
-                    let first_hir: Vec<HirExprId> = hir_elems.first().cloned().into_iter().collect();
+                    let first_hir: Vec<HirExprId> =
+                        hir_elems.first().cloned().into_iter().collect();
                     self.plan_ctor_for_type(&elem_ty, first_hir, &first_cpp)?.0
                 } else {
                     None
@@ -16946,7 +16924,7 @@ impl Sema {
                     // 标量/枚举对象: 什么都不销毁, 只留操作数的求职。
                     _ => return Ok(obj_id),
                 };
-                self.require_complete_type(&target)?;
+                self.require_complete_type(target)?;
                 if !self.class_needs_destruction(class) {
                     // 平凡可析构的类对象: 没有要调的析构函数, 同上只求值。
                     return Ok(obj_id);
@@ -17026,7 +17004,8 @@ impl Sema {
                 let kind = sym_info.kind;
                 let ty = sym_info.ty.clone();
                 // D369: 同 `Ident` 臂 —— 实例类的静态成员实体不发射, 这一半不路由。
-                let field_is_static = sym_info.is_static && self.static_field_entity_is_routable(sym);
+                let field_is_static =
+                    sym_info.is_static && self.static_field_entity_is_routable(sym);
                 // [class.static.data] / [dcl.constexpr]: 类内带初值的整型/布尔
                 // `static const` / `constexpr` 成员是编译期常量, 从未分配存储 ——
                 // 限定访问 `C::K` (以及非限定成员体里的裸名) 必须折成字面量, 不能
@@ -17054,14 +17033,9 @@ impl Sema {
                     // `D652`: 这一问的答案与不求值语境那一臂共用同一座判据
                     // [`Self::kind_is_type_name`] —— 集合只有一份，两处不可能一收一拒。
                     k if Self::kind_is_type_name(k) => {
-                        return Err(self.with_site(format!(
-                            "'{}' is a type, not a value",
-                            name
-                        )))
+                        return Err(self.with_site(format!("'{}' is a type, not a value", name)))
                     },
-                    _ => {
-                        return Err(self.with_site(format!("'{}' is not a value", name)))
-                    },
+                    _ => return Err(self.with_site(format!("'{}' is not a value", name))),
                 };
                 Ok(self.add_expr(expr_kind, ty))
             },
@@ -17197,9 +17171,7 @@ impl Sema {
                 for o in outputs {
                     let expr = self.build_expr(&o.expr)?;
                     if !self.hir_id_is_lvalue(expr) {
-                        return Err(
-                            "asm output operand must be a modifiable lvalue".to_string()
-                        );
+                        return Err("asm output operand must be a modifiable lvalue".to_string());
                     }
                     hout.push(crate::cpp::hir::HirAsmOperand {
                         name: o.name.clone(),
@@ -17341,22 +17313,22 @@ impl Sema {
                 // 对象**构造**出来（移动/拷贝构造，选人按 xvalue 算），再把那一格交出去。
                 // 接手不了（标量、非同名类、找不到构造）就原样退回下面那条既有形状。
                 let (expr_id, mut ret_prefix) = match (nrvo, ret_is_ref, expr_id) {
-                    (None, false, Some(eid)) => match self
-                        .materialize_returned_result_object(eid)?
-                    {
-                        Some((local, stmts)) => (Some(local), stmts),
-                        None => (Some(eid), Vec::new()),
+                    (None, false, Some(eid)) => {
+                        match self.materialize_returned_result_object(eid)? {
+                            Some((local, stmts)) => (Some(local), stmts),
+                            None => (Some(eid), Vec::new()),
+                        }
                     },
                     _ => (expr_id, Vec::new()),
                 };
                 match (&expr_id, exits.is_empty(), ret_is_ref) {
                     (_, true, _) if ret_prefix.is_empty() => {
                         Ok(self.add_stmt(HirStmtKind::Return(expr_id)))
-                    }
+                    },
                     (_, true, _) => {
                         ret_prefix.push(self.add_stmt(HirStmtKind::Return(expr_id)));
                         Ok(self.add_stmt(HirStmtKind::Compound(ret_prefix)))
-                    }
+                    },
                     (Some(eid), false, false) if nrvo.is_some() => {
                         // 结果对象已经在那一枚槽里: 先毁别的自动对象, 终止符交出它自己。
                         let ret = self.add_stmt(HirStmtKind::Return(Some(*eid)));
@@ -17382,8 +17354,10 @@ impl Sema {
                             tmp_ty.clone(),
                             Access::Private,
                         );
-                        let decl =
-                            self.add_stmt(HirStmtKind::Decl { symbol: tmp, init: Some(*eid) });
+                        let decl = self.add_stmt(HirStmtKind::Decl {
+                            symbol: tmp,
+                            init: Some(*eid),
+                        });
                         let local = self.add_expr(HirExprKind::Local(tmp), tmp_ty);
                         let ret = self.add_stmt(HirStmtKind::Return(Some(local)));
                         let mut stmts = vec![decl];
@@ -17451,7 +17425,7 @@ impl Sema {
                         // 无法确定，回退到运行时 if
                         let before = self.class_typed_local_symbols();
                         let cond_raw = self.build_expr(cond)?;
-                let cond_id = self.coerce_condition_operand(cond_raw)?;
+                        let cond_id = self.coerce_condition_operand(cond_raw)?;
                         let cond_exit = self.condition_exit_stmts(&before);
                         let then_stmts = self.build_body(then)?;
                         let then_stmt = self.add_stmt(HirStmtKind::Compound(then_stmts));
@@ -17473,7 +17447,7 @@ impl Sema {
                         // 无法确定，回退到运行时 if
                         let before = self.class_typed_local_symbols();
                         let cond_raw = self.build_expr(cond)?;
-                let cond_id = self.coerce_condition_operand(cond_raw)?;
+                        let cond_id = self.coerce_condition_operand(cond_raw)?;
                         let cond_exit = self.condition_exit_stmts(&before);
                         let then_stmts = self.build_body(then)?;
                         let then_stmt = self.add_stmt(HirStmtKind::Compound(then_stmts));
@@ -17627,7 +17601,7 @@ impl Sema {
                         } else {
                             ty.clone()
                         }
-                    }
+                    },
                     _ => ty.clone(),
                 };
                 let ty = &ty_qualified;
@@ -17663,9 +17637,9 @@ impl Sema {
                     // 此前本臂与 `auto` 合并, `decltype(auto) x = v;` (v 是左值) 会
                     // 悄悄复制 v —— 左值一侧的引用性丢了。
                     MangleType::DecltypeAuto => {
-                        let init_expr = init
-                            .as_ref()
-                            .ok_or_else(|| "decltype(auto) variable must have an initializer".to_string())?;
+                        let init_expr = init.as_ref().ok_or_else(|| {
+                            "decltype(auto) variable must have an initializer".to_string()
+                        })?;
                         if let Some((cid, _)) = self.ctor_call_of_init(init_expr) {
                             (CxxType::Class(cid), None)
                         } else {
@@ -17674,7 +17648,9 @@ impl Sema {
                             let var_ty = if self.hir_id_is_lvalue(init_id) {
                                 match init_ty {
                                     // 返回引用的函数: decltype 已经是 `U&`, 原样保留
-                                    r @ (CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) => r,
+                                    r @ (CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) => {
+                                        r
+                                    },
                                     other => CxxType::lref(Box::new(other)),
                                 }
                             } else {
@@ -17752,18 +17728,16 @@ impl Sema {
                                 &mut materialized_decl,
                             )
                         };
-                        let var_ty =
-                            Self::auto_deduce_ref_ty(ty, referred).ok_or_else(|| {
-                                "internal: auto reference declarator disappeared".to_string()
-                            })?;
+                        let var_ty = Self::auto_deduce_ref_ty(ty, referred).ok_or_else(|| {
+                            "internal: auto reference declarator disappeared".to_string()
+                        })?;
                         (var_ty, Some(bind_id))
                     },
                     _ => (self.convert_type(ty)?, None),
                 };
                 // 省略边界的数组在这里补齐 ([dcl.array]/4): parser 数的是**展开前**
                 // 的子句数, 参数包摊平后真实元素个数才定下来 (`{f(args)...}`)。
-                let var_ty =
-                    Self::complete_array_bound_from_init(var_ty, init.as_ref(), name)?;
+                let var_ty = Self::complete_array_bound_from_init(var_ty, init.as_ref(), name)?;
                 // D(GCC): 同名类跨命名空间的**严格一格消歧**。parser 把限定类型名
                 // `A::B::C` 剥成短名 `C`，符号表按短名索引；两个命名空间各有一枚
                 // `C` 时 `resolve_class_symbol` 只能取先登记的那枚，构造候选表整条
@@ -17811,9 +17785,10 @@ impl Sema {
                             let single = &items[0];
                             let single_ty: Option<CxxType> = match single {
                                 CppExpr::TypedInitList { ty, .. } => self.convert_type(ty).ok(),
-                                CppExpr::Ident(_) => {
-                                    self.build_expr(single).ok().map(|h| self.hir.exprs[h.0].ty.clone())
-                                },
+                                CppExpr::Ident(_) => self
+                                    .build_expr(single)
+                                    .ok()
+                                    .map(|h| self.hir.exprs[h.0].ty.clone()),
                                 _ => None,
                             };
                             if let Some(CxxType::Class(single_class)) = single_ty {
@@ -17844,9 +17819,9 @@ impl Sema {
                 }
                 if init.is_none() && self.type_needs_construction(&var_ty) {
                     let local_expr = self.add_expr(HirExprKind::Local(sym), var_ty.clone());
-                    let stmts =
-                        self.list_init_place(local_expr, &var_ty, &[], false, "initialization")?
-                            .unwrap_or_default();
+                    let stmts = self
+                        .list_init_place(local_expr, &var_ty, &[], false, "initialization")?
+                        .unwrap_or_default();
                     let decl_stmt = self.add_stmt(HirStmtKind::Decl {
                         symbol: sym,
                         init: None,
@@ -17967,10 +17942,7 @@ impl Sema {
                                 .iter()
                                 .map(|id| self.hir.exprs[id.0].ty.clone())
                                 .collect();
-                            if self
-                                .folded_brace_clauses(*class_id, init_expr)
-                                .is_none()
-                            {
+                            if self.folded_brace_clauses(*class_id, init_expr).is_none() {
                                 self.require_viable_ctor(
                                     *class_id,
                                     chosen_ctor,
@@ -18013,8 +17985,13 @@ impl Sema {
                                 block.extend(stmts);
                                 return Ok(self.add_stmt(HirStmtKind::Compound(block)));
                             }
-                            let construct_expr =
-                                self.ctor_init_expr(*class_id, place_expr, chosen_ctor, hir_args, true);
+                            let construct_expr = self.ctor_init_expr(
+                                *class_id,
+                                place_expr,
+                                chosen_ctor,
+                                hir_args,
+                                true,
+                            );
                             let decl_stmt = self.add_stmt(HirStmtKind::Decl {
                                 symbol: sym,
                                 init: None,
@@ -18073,15 +18050,10 @@ impl Sema {
                             .map(|i| i.constructors.clone())
                             .unwrap_or_default();
                         let copy_ctor = self
-                            .copy_ctor_candidate(
-                                *class_id,
-                                &[id],
-                                CtorValueCategory::AsWritten,
-                            )?
+                            .copy_ctor_candidate(*class_id, &[id], CtorValueCategory::AsWritten)?
                             .filter(|c| declared.contains(c));
                         if let Some(copy_ctor) = copy_ctor {
-                            let local_expr =
-                                self.add_expr(HirExprKind::Local(sym), var_ty.clone());
+                            let local_expr = self.add_expr(HirExprKind::Local(sym), var_ty.clone());
                             let place_expr = self.add_expr(
                                 HirExprKind::AddressOf(local_expr),
                                 CxxType::ptr(Box::new(var_ty.clone())),
@@ -18097,12 +18069,9 @@ impl Sema {
                                 symbol: sym,
                                 init: None,
                             });
-                            let construct_stmt =
-                                self.add_stmt(HirStmtKind::Expr(construct_expr));
-                            return Ok(self.add_stmt(HirStmtKind::Compound(vec![
-                                decl_stmt,
-                                construct_stmt,
-                            ])));
+                            let construct_stmt = self.add_stmt(HirStmtKind::Expr(construct_expr));
+                            return Ok(self
+                                .add_stmt(HirStmtKind::Compound(vec![decl_stmt, construct_stmt])));
                         }
                     }
                 }
@@ -18116,7 +18085,9 @@ impl Sema {
                 // lower_ir 里 Compound 就地降级、**不开新作用域**, 因此既能当 for-init
                 // ([stmt.init]), 也让这两个名字继续属于本块作用域。
                 Ok(match materialized_decl {
-                    Some(tmp_decl) => self.add_stmt(HirStmtKind::Compound(vec![tmp_decl, decl_stmt])),
+                    Some(tmp_decl) => {
+                        self.add_stmt(HirStmtKind::Compound(vec![tmp_decl, decl_stmt]))
+                    },
                     None => decl_stmt,
                 })
             },
@@ -18143,21 +18114,17 @@ impl Sema {
                         .unwrap_or_default()
                         .into_iter()
                         .filter_map(|s| match s {
-                            CppStmt::LocalVar {
-                                ty, name, init, ..
-                            }
-                            | CppStmt::StaticLocal {
-                                ty, name, init, ..
-                            } => Some((name, ty, init.is_some())),
+                            CppStmt::LocalVar { ty, name, init, .. }
+                            | CppStmt::StaticLocal { ty, name, init, .. } => {
+                                Some((name, ty, init.is_some()))
+                            },
                             _ => None,
                         })
                         .collect(),
-                    CppStmt::LocalVar {
-                        ty, name, init, ..
-                    }
-                    | CppStmt::StaticLocal {
-                        ty, name, init, ..
-                    } => vec![(name.clone(), ty.clone(), init.is_some())],
+                    CppStmt::LocalVar { ty, name, init, .. }
+                    | CppStmt::StaticLocal { ty, name, init, .. } => {
+                        vec![(name.clone(), ty.clone(), init.is_some())]
+                    },
                     other => {
                         // D(gt_pch_nx): 块作用域**函数声明**
                         // (`extern void gt_pch_nx (T *, gt_pointer_operator, void *);`)
@@ -18323,8 +18290,7 @@ impl Sema {
                 let var_ty = self.convert_type(ty)?;
                 // 省略边界的数组在初始化点补齐 ([dcl.array]/4), 判据与块作用域
                 // 普通局部 (`LocalVar`) 同一条。
-                let var_ty =
-                    Self::complete_array_bound_from_init(var_ty, init.as_ref(), name)?;
+                let var_ty = Self::complete_array_bound_from_init(var_ty, init.as_ref(), name)?;
                 // 静态局部也是对象定义, 要求完整类型。
                 self.require_complete_type(&var_ty)?;
                 // D398: 花括号省略在**前端**一次性补回去（判据见 `expand_aggregate_init`）。
@@ -18346,10 +18312,8 @@ impl Sema {
                 // 所以它只走 guard 那条路: 具名左值在那里按 [dcl.init.ref]/5 取址
                 // (`= gi` / `= ga[1]` 实测同 g++), 引用源走既有的别名臂; 其余
                 // (prvalue) 源的静态存储期物化见下面那条拒绝。
-                let ref_static = matches!(
-                    &var_ty,
-                    CxxType::LValueRef { .. } | CxxType::RValueRef { .. }
-                );
+                let ref_static =
+                    matches!(&var_ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. });
                 // D384: 类类型静态局部的初始化式要**选构造** —— `= 标量` 走转换构造
                 // ([dcl.init]/16 + [over.match.ctor]), 无初始化式走默认构造
                 // ([dcl.init]/7), 括号形本来就是直接初始化。构造实参必须逐个求值,
@@ -18376,8 +18340,8 @@ impl Sema {
                 // **响亮拒绝**（再往前是静默把初值当数据落进 .data，实测 `static W a[2] = {1,2}`
                 // 读回 `1 2` 而 g++ `3 6`）；判据仍用 `D399` 那份 `type_needs_construction`，
                 // 不看穿引用层。
-                let ctor_array =
-                    matches!(&var_ty, CxxType::Array { .. }) && self.type_needs_construction(&var_ty);
+                let ctor_array = matches!(&var_ty, CxxType::Array { .. })
+                    && self.type_needs_construction(&var_ty);
                 // D405: 「自身是聚合而成员需要构造」的类对象与「元素需要构造的数组」是同一
                 // 一形 —— guard 之下要的都是「逐子句就地初始化」那条轴（`list_init_place`），
                 // 不是一条构造调用。修前这一形在这里被当成构造实参表，报
@@ -18561,9 +18525,10 @@ impl Sema {
                 // `StaticDecl::body` 的逐元素构造，所以这一格对它不再适用（把它算进来
                 // 会把已经能正确发射的形状白白拒掉）。
                 if let Some(e) = init {
-                    if matches!(self.get_symbol(var_sym).map(|s| s.ty.clone()),
-                                 Some(CxxType::Array { .. }))
-                        && !needs_construction
+                    if matches!(
+                        self.get_symbol(var_sym).map(|s| s.ty.clone()),
+                        Some(CxxType::Array { .. })
+                    ) && !needs_construction
                         && !self.static_data_init_shape_foldable(e)
                     {
                         return Err(format!(
@@ -18579,7 +18544,8 @@ impl Sema {
                 // `static S s = 6;` 选转换构造 (g++ 42), `static D d;` 选默认构造
                 // (g++ 9)。lower_ir 的 `StaticDecl` 见到 `Construct` 就按构造语句
                 // 降级 (guard 之下), 仍走旧 Store 的只有非类对象与类源拷贝那一轴。
-                let init_id = if let Some(cid) = class_id.filter(|_| class_constructs && !list_place)
+                let init_id = if let Some(cid) =
+                    class_id.filter(|_| class_constructs && !list_place)
                 {
                     let planned: Option<(Option<SymbolId>, Vec<HirExprId>)> =
                         if let Some(args) = direct_ctor_args {
@@ -18691,9 +18657,13 @@ impl Sema {
                         _ => folded_clauses.unwrap_or(&[]),
                     };
                     let place_obj = self.add_expr(HirExprKind::Global(var_sym), var_ty.clone());
-                    let built = match self
-                        .list_init_place(place_obj, &var_ty, clauses, true, "initialization")?
-                    {
+                    let built = match self.list_init_place(
+                        place_obj,
+                        &var_ty,
+                        clauses,
+                        true,
+                        "initialization",
+                    )? {
                         Some(s) => s,
                         // 纯数据聚合那一形：`list_init_place` 只认领「需要构造」的形状，而
                         // guard 之下要的仍是逐叶子写 + 未覆盖补零 —— 同一条 `place_data_init`，
@@ -18850,7 +18820,12 @@ impl Sema {
                 // [[fallthrough]]; 只是给诊断用的标记, 语义上是空操作
                 Ok(self.add_stmt(HirStmtKind::Fallthrough))
             },
-            CppStmt::Switch { expr, prologue, arms, .. } => {
+            CppStmt::Switch {
+                expr,
+                prologue,
+                arms,
+                ..
+            } => {
                 let before = self.class_typed_local_symbols();
                 let cond_id = self.build_expr(expr)?;
                 let cond_exit = self.condition_exit_stmts(&before);
@@ -18882,11 +18857,9 @@ impl Sema {
                             // D196: `case Cls<args>::value:` / `case ns::Cls::m:` 也是
                             // 整型常量表达式 ([expr.const]/6 的限定常量访问); 走同一个
                             // 折叠入口, 折不出仍硬错 (不猜 0, 不静默合并分支)。
-                            let value = self
-                                .fold_int_const(ce, &HashMap::new())
-                                .ok_or_else(|| {
-                                    "case label must be an integer constant expression"
-                                        .to_string()
+                            let value =
+                                self.fold_int_const(ce, &HashMap::new()).ok_or_else(|| {
+                                    "case label must be an integer constant expression".to_string()
                                 })?;
                             body_stmts.push(self.add_stmt(HirStmtKind::Case {
                                 value,
@@ -19040,19 +19013,19 @@ impl Sema {
         };
         match truth {
             Some(true) => Ok(()),
-            Some(false) => {
-                Err(format!(
-                    "static assertion failed: {}",
-                    message
-                        .clone()
-                        .unwrap_or_else(|| "<no message>".to_string())
-                ))
-            },
+            Some(false) => Err(format!(
+                "static assertion failed: {}",
+                message
+                    .clone()
+                    .unwrap_or_else(|| "<no message>".to_string())
+            )),
             None => {
                 eprintln!(
                     "dcc: warning: static_assert condition is not evaluatable at compile time, \
                      the assertion was not checked: {}",
-                    message.clone().unwrap_or_else(|| "<no message>".to_string())
+                    message
+                        .clone()
+                        .unwrap_or_else(|| "<no message>".to_string())
                 );
                 Ok(())
             },
@@ -19117,21 +19090,21 @@ impl Sema {
     fn static_data_init_shape_foldable(&self, e: &CppExpr) -> bool {
         match e {
             // 顶层 `BinOp` 用「整型常量形状」闸门 (与 `const_init_int` 同口径)。
-            CppExpr::BinOp(_, l, r) => Self::int_const_init_shape(l) && Self::int_const_init_shape(r),
+            CppExpr::BinOp(_, l, r) => {
+                Self::int_const_init_shape(l) && Self::int_const_init_shape(r)
+            },
             // 聚合初值要**逐元素**递归用本函数, 否则嵌进 `InitList` 的位掩码常量
             // (`{ "optimizers", 1U << 18 }`) 会被共享 `static_data_init_shape` 判否。
-            CppExpr::InitList(items) | CppExpr::TypedInitList { elems: items, .. } => {
-                items.iter().all(|it| self.static_data_init_shape_foldable(it))
-            },
+            CppExpr::InitList(items) | CppExpr::TypedInitList { elems: items, .. } => items
+                .iter()
+                .all(|it| self.static_data_init_shape_foldable(it)),
             // 函数名: 静态初值里它衰减成**链接期可重定位地址**
             // (`native::cpp_static_initializer` 的 `Ident` 臂 → `function_addr_initializer`),
             // 纯形状闸门看不见符号表, 必须在这里按符号唯一性问一次。GCC
             // `genattrtab.cc:1494` 的块作用域
             // `static rtx (*const no_address_fn[]) (rtx) = {identity_fn, …}`
             // 就是这一形; 变量名仍交回 guard 运行期初始化 (那条路径本来是好的)。
-            CppExpr::Ident(n) => {
-                crate::cpp::native::resolve_global_fn(&self.symbols, n).is_some()
-            },
+            CppExpr::Ident(n) => crate::cpp::native::resolve_global_fn(&self.symbols, n).is_some(),
             _ => Self::static_data_init_shape(e),
         }
     }
@@ -19157,7 +19130,7 @@ impl Sema {
             // 的 `Call` 臂认它)。多实参或有名字段的是构造函数, 不在整型常量形状内。
             CppExpr::Call(callee, args) if args.len() == 1 => {
                 matches!(callee.as_ref(), CppExpr::Ident(_))
-            }
+            },
             _ => false,
         }
     }
@@ -19182,8 +19155,12 @@ impl Sema {
         var_ty: CxxType,
         init: Option<&CppExpr>,
     ) -> CxxType {
-        let CxxType::Class(class_id) = &var_ty else { return var_ty; };
-        let Some(CppExpr::Call(callee, args)) = init else { return var_ty; };
+        let CxxType::Class(class_id) = &var_ty else {
+            return var_ty;
+        };
+        let Some(CppExpr::Call(callee, args)) = init else {
+            return var_ty;
+        };
         if args.is_empty() {
             return var_ty;
         }
@@ -19226,7 +19203,9 @@ impl Sema {
         let mut hits = candidates
             .into_iter()
             .filter(|&c| c != *class_id && arity_matches(c));
-        let Some(unique) = hits.next() else { return var_ty; };
+        let Some(unique) = hits.next() else {
+            return var_ty;
+        };
         if hits.next().is_some() {
             return var_ty;
         }
@@ -19262,7 +19241,11 @@ impl Sema {
     /// brace/paren 信息没有带到语义），另登 `D406`；本站选「宁可多收一枚非法形，也不
     /// 白白拒掉一枚合法形」，因为白拒的方向会打到真实代码（`ns::X x{7}` 是 g++ 自己
     /// 测试树里的书写，实测照红三枚 D204 单位测）。
-    fn folded_brace_clauses<'a>(&self, class_id: ClassId, init: &'a CppExpr) -> Option<&'a [CppExpr]> {
+    fn folded_brace_clauses<'a>(
+        &self,
+        class_id: ClassId,
+        init: &'a CppExpr,
+    ) -> Option<&'a [CppExpr]> {
         let (callee, args) = match init {
             CppExpr::Call(c, a) => (c.as_ref(), a.as_slice()),
             _ => return None,
@@ -19347,11 +19330,7 @@ impl Sema {
                         self.resolve_class_symbol(&cand)
                             .is_some_and(|sym| ClassId::from(sym) == class_id)
                     });
-            return if denotes_this_class {
-                Some(args)
-            } else {
-                None
-            };
+            return if denotes_this_class { Some(args) } else { None };
         }
         let name = match callee {
             CppExpr::Ident(n) => n.clone(),
@@ -19510,12 +19489,15 @@ impl Sema {
             // `static` 那一支排除在外: 块作用域 static 对象（[basic.stc.static]/1）的初始化
             // 只跑一次，它引出的临时量不归这条语句的末，而归那条 guard 退出链。
             CppStmt::LocalVarList { spec, .. } => {
-                !spec.is_static && !matches!(spec.ty, MangleType::Reference { .. } | MangleType::RvalueReference { .. })
+                !spec.is_static
+                    && !matches!(
+                        spec.ty,
+                        MangleType::Reference { .. } | MangleType::RvalueReference { .. }
+                    )
             },
-            CppStmt::LocalVar { ty, .. } => !matches!(
-                ty,
-                MangleType::Reference { .. } | MangleType::RvalueReference { .. }
-            ),
+            CppStmt::LocalVar { ty, .. } => {
+                !matches!(ty, MangleType::Reference { .. } | MangleType::RvalueReference { .. })
+            },
             _ => false,
         }
     }
@@ -19548,10 +19530,7 @@ impl Sema {
             !before.contains(&sid.0)
                 && self.symbols.get(sid.0).is_some_and(|sym| {
                     matches!(sym.kind, CxxSymbolKind::Variable)
-                        && matches!(
-                            sym.ty,
-                            CxxType::LValueRef { .. } | CxxType::RValueRef { .. }
-                        )
+                        && matches!(sym.ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. })
                 })
         })
     }
@@ -19724,17 +19703,28 @@ impl Sema {
         slot_ty: &CxxType,
         class: ClassId,
     ) {
-        if let CxxType::Array { to: elem, len: Some(n), .. } = slot_ty {
+        if let CxxType::Array {
+            to: elem,
+            len: Some(n),
+            ..
+        } = slot_ty
+        {
             for i in (0..*n).rev() {
                 let idx = self
                     .add_expr(HirExprKind::IntLiteral(i as i128), CxxType::integer(IntKind::Int));
-                let inner =
-                    self.add_expr(HirExprKind::Index { array: slot, index: idx }, (**elem).clone());
+                let inner = self.add_expr(
+                    HirExprKind::Index {
+                        array: slot,
+                        index: idx,
+                    },
+                    (**elem).clone(),
+                );
                 self.build_slot_dtor_stmts(out, inner, elem, class);
             }
             return;
         }
-        let place = self.add_expr(HirExprKind::AddressOf(slot), CxxType::ptr(Box::new(slot_ty.clone())));
+        let place =
+            self.add_expr(HirExprKind::AddressOf(slot), CxxType::ptr(Box::new(slot_ty.clone())));
         let destroy = self.add_expr(
             HirExprKind::Destroy {
                 class,
@@ -19854,7 +19844,14 @@ impl Sema {
         for &ctor in &ctors {
             let sym = self.get_symbol(ctor)?;
             if let CxxType::Function { params, .. } = &sym.ty {
-                if rank_candidate_params(params, &arg_tys, &arg_is_lvalue, &arg_top_cv, Some(class_id)) == ParamArgRank::Exact {
+                if rank_candidate_params(
+                    params,
+                    &arg_tys,
+                    &arg_is_lvalue,
+                    &arg_top_cv,
+                    Some(class_id),
+                ) == ParamArgRank::Exact
+                {
                     return Some(ctor);
                 }
             }
@@ -19864,7 +19861,13 @@ impl Sema {
         for &ctor in &ctors {
             let sym = self.get_symbol(ctor)?;
             if let CxxType::Function { params, .. } = &sym.ty {
-                if rank_candidate_params(params, &arg_tys, &arg_is_lvalue, &arg_top_cv, Some(class_id)) == ParamArgRank::Qualify
+                if rank_candidate_params(
+                    params,
+                    &arg_tys,
+                    &arg_is_lvalue,
+                    &arg_top_cv,
+                    Some(class_id),
+                ) == ParamArgRank::Qualify
                 {
                     return Some(ctor);
                 }
@@ -19876,7 +19879,14 @@ impl Sema {
             for &ctor in &ctors {
                 let sym = self.get_symbol(ctor)?;
                 if let CxxType::Function { params, .. } = &sym.ty {
-                    if rank_candidate_params(params, &arg_tys, &arg_is_lvalue, &arg_top_cv, Some(class_id)) == tier {
+                    if rank_candidate_params(
+                        params,
+                        &arg_tys,
+                        &arg_is_lvalue,
+                        &arg_top_cv,
+                        Some(class_id),
+                    ) == tier
+                    {
                         return Some(ctor);
                     }
                 }
@@ -19891,8 +19901,13 @@ impl Sema {
             if let CxxType::Function { params, .. } = &sym.ty {
                 if params.len() > arg_tys.len()
                     && self.arity_acceptable(ctor, arg_tys.len())
-                    && rank_candidate_params(&params[..arg_tys.len()], &arg_tys, &arg_is_lvalue, &arg_top_cv, Some(class_id))
-                        == ParamArgRank::Exact
+                    && rank_candidate_params(
+                        &params[..arg_tys.len()],
+                        &arg_tys,
+                        &arg_is_lvalue,
+                        &arg_top_cv,
+                        Some(class_id),
+                    ) == ParamArgRank::Exact
                 {
                     return Some(ctor);
                 }
@@ -19904,8 +19919,13 @@ impl Sema {
             if let CxxType::Function { params, .. } = &sym.ty {
                 if params.len() > arg_tys.len()
                     && self.arity_acceptable(ctor, arg_tys.len())
-                    && rank_candidate_params(&params[..arg_tys.len()], &arg_tys, &arg_is_lvalue, &arg_top_cv, Some(class_id))
-                        == ParamArgRank::Qualify
+                    && rank_candidate_params(
+                        &params[..arg_tys.len()],
+                        &arg_tys,
+                        &arg_is_lvalue,
+                        &arg_top_cv,
+                        Some(class_id),
+                    ) == ParamArgRank::Qualify
                 {
                     return Some(ctor);
                 }
@@ -20099,7 +20119,9 @@ impl Sema {
     ) -> Result<Vec<HirExprId>, String> {
         let mut out = Vec::with_capacity(elems.len());
         match ty {
-            CxxType::Array { to: elem, len: n, .. } => {
+            CxxType::Array {
+                to: elem, len: n, ..
+            } => {
                 let take = n.map_or(elems.len(), |n| n.min(elems.len()));
                 for (i, &e) in elems.iter().enumerate() {
                     if i < take {
@@ -20146,9 +20168,7 @@ impl Sema {
         ctx: &str,
     ) -> Result<HirExprId, String> {
         let nested = match &self.hir.exprs[e.0].kind {
-            HirExprKind::InitList { elems, target_ty } => {
-                Some((elems.clone(), target_ty.clone()))
-            },
+            HirExprKind::InitList { elems, target_ty } => Some((elems.clone(), target_ty.clone())),
             _ => None,
         };
         if let Some((elems, target_ty)) = nested {
@@ -20204,9 +20224,7 @@ impl Sema {
             | CxxType::Wchar
             | CxxType::Char16
             | CxxType::Char32
-            | CxxType::Enum(_) => {
-                HirExprKind::IntLiteral(0)
-            },
+            | CxxType::Enum(_) => HirExprKind::IntLiteral(0),
             CxxType::Float { .. } => HirExprKind::FloatLiteral("0".to_string()),
             CxxType::Pointer { .. } => HirExprKind::NullPtr,
             _ => return None,
@@ -20265,13 +20283,7 @@ impl Sema {
                 self.field_nsdm.get(field).cloned()
             };
             let clause = clauses.get(i).or(nsdm.as_ref());
-            stmts.extend(self.place_member_init(
-                slot_place,
-                fty,
-                clause,
-                copy_list_init,
-                ctx,
-            )?);
+            stmts.extend(self.place_member_init(slot_place, fty, clause, copy_list_init, ctx)?);
         }
         Ok(stmts)
     }
@@ -20387,7 +20399,11 @@ impl Sema {
         ctx: &str,
     ) -> Result<Vec<HirStmtId>, String> {
         match ty {
-            CxxType::Array { to: elem, len: Some(n), .. } => {
+            CxxType::Array {
+                to: elem,
+                len: Some(n),
+                ..
+            } => {
                 // D65/D66 [dcl.init.string]/1: 字符串子句先折成码元表，**再**数子句 ——
                 // 顺序反了会把 `"hi"` 当成一枚子句而放过「装不下」的形状。
                 let expanded = self.string_init_as_clauses(elem, *n, clauses, ctx)?;
@@ -20415,20 +20431,14 @@ impl Sema {
                         },
                         (**elem).clone(),
                     );
-                    out.extend(self.place_member_init(
-                        ep,
-                        elem,
-                        clauses.get(i),
-                        false,
-                        ctx,
-                    )?);
+                    out.extend(self.place_member_init(ep, elem, clauses.get(i), false, ctx)?);
                 }
                 Ok(out)
             },
             CxxType::Class(cid) => {
                 // 到这里该类必然不需要构造（需要的话 `place_member_init` 已经把这一格
                 // 交给 `list_init_place` 了），所以要么逐成员写，要么就没有形状可言。
-                return self.place_aggregate_members(place_obj, *cid, clauses, false, ctx);
+                self.place_aggregate_members(place_obj, *cid, clauses, false, ctx)
             },
             CxxType::LValueRef { .. } | CxxType::RValueRef { .. } => Err(format!(
                 "reference member '{}' is bound, not initialized (D386) in {}",
@@ -20488,14 +20498,17 @@ impl Sema {
     /// 在这里被当成不参与省略，于是它的省略形子句直接交进构造决议那条轴。
     fn elision_slots(&self, ty: &CxxType) -> Option<Vec<CxxType>> {
         match ty {
-            CxxType::Array { to: elem, len: Some(n), .. } => {
+            CxxType::Array {
+                to: elem,
+                len: Some(n),
+                ..
+            } => {
                 let e = (**elem).clone();
                 Some(vec![e; *n])
             },
-            CxxType::Class(class_id) => {
-                self.aggregate_field_slots(*class_id)
-                    .map(|slots| slots.into_iter().map(|(_, t)| t).collect())
-            },
+            CxxType::Class(class_id) => self
+                .aggregate_field_slots(*class_id)
+                .map(|slots| slots.into_iter().map(|(_, t)| t).collect()),
             _ => None,
         }
     }
@@ -20615,8 +20628,8 @@ impl Sema {
             // 同样是「一枚子句填一整格数组」, 早前的 `matches!(.., StrLit(_))` 只认
             // 窄字面量, 于是 `struct S{char16_t s[4];} x = {u"ab"}` 被当成省略形、
             // 码元没人写进那一格 (实测 `x.s[1]` 静默读出 0 而 g++ 是 98)。
-            let string_to_array =
-                matches!(st, CxxType::Array { .. }) && crate::cpp::parser::string_lit_parts(c).is_some();
+            let string_to_array = matches!(st, CxxType::Array { .. })
+                && crate::cpp::parser::string_lit_parts(c).is_some();
             if self.elision_slots(st).is_some() && !string_to_array {
                 // 这一格是**子聚合**而子句没写括号 ⇒ 省略：它吃掉自己那几枚（联合体只有
                 // 首成员那一格，容量 1 也一样要括号化 —— 不括号化的话交下去就是一枚标量
@@ -20634,10 +20647,18 @@ impl Sema {
             // (构造轴 / 就地物化 / 数据段折叠) 因此只见普通的括号列表, 不必各自再认
             // 一次字符串字面量。合式性 (元素是不是同一种字符、码元装不装得下) 也由
             // [`Self::string_init_as_clauses`] 这一座判据当场问掉。
-            if let CxxType::Array { to: elem, len: Some(n), .. } = st {
-                if let Some(units) =
-                    self.string_init_as_clauses(elem, *n, std::slice::from_ref(c), "initialization")?
-                {
+            if let CxxType::Array {
+                to: elem,
+                len: Some(n),
+                ..
+            } = st
+            {
+                if let Some(units) = self.string_init_as_clauses(
+                    elem,
+                    *n,
+                    std::slice::from_ref(c),
+                    "initialization",
+                )? {
                     out.push(CppExpr::InitList(units));
                     cur += 1;
                     continue;
@@ -20840,7 +20861,11 @@ impl Sema {
                 )?;
                 Ok(Some(vec![stmt]))
             },
-            CxxType::Array { to: elem, len: bound, .. } => {
+            CxxType::Array {
+                to: elem,
+                len: bound,
+                ..
+            } => {
                 let Some(n) = *bound else {
                     // `extern int a[];` 之后再给边界是合法的，但列表初始化必须在**已知**
                     // 边界上做 ([dcl.init.aggr]/11)。未知边界在这里折不出元素个数。
@@ -21070,7 +21095,11 @@ impl Sema {
         ctx: &str,
     ) -> Result<Vec<HirStmtId>, String> {
         match ty {
-            CxxType::Array { to: elem, len: Some(n), .. } => {
+            CxxType::Array {
+                to: elem,
+                len: Some(n),
+                ..
+            } => {
                 let mut out = Vec::with_capacity(*n);
                 for i in 0..*n {
                     let elem_place = self.index_place(place_obj, i, elem)?;
@@ -21089,12 +21118,7 @@ impl Sema {
                     if skip_constructed && self.type_needs_construction(&sub_ty) {
                         continue;
                     }
-                    out.extend(self.zero_init_place(
-                        sub_place,
-                        &sub_ty,
-                        skip_constructed,
-                        ctx,
-                    )?);
+                    out.extend(self.zero_init_place(sub_place, &sub_ty, skip_constructed, ctx)?);
                 }
                 Ok(out)
             },
@@ -21130,7 +21154,11 @@ impl Sema {
         ctx: &str,
     ) -> Result<Vec<HirStmtId>, String> {
         match ty {
-            CxxType::Array { to: elem, len: Some(n), .. } => {
+            CxxType::Array {
+                to: elem,
+                len: Some(n),
+                ..
+            } => {
                 let mut out = Vec::new();
                 for i in 0..*n {
                     if !self.type_needs_construction(elem) {
@@ -21151,8 +21179,7 @@ impl Sema {
                 // 缺省补零」，判据就是 `place_aggregate_members` 那一份。非聚合的类由它
                 // 自己的默认构造负责 (那份初始化列表已经接好 NSDMI)，这里不越权。
                 if self.class_is_aggregate(*class_id) {
-                    return self
-                        .place_aggregate_members(place_obj, *class_id, &[], false, ctx);
+                    return self.place_aggregate_members(place_obj, *class_id, &[], false, ctx);
                 }
                 let mut out = Vec::new();
                 for (sub_place, sub_ty) in self.init_subobjects(*class_id, place_obj)? {
@@ -21260,10 +21287,7 @@ impl Sema {
         i: usize,
         elem: &CxxType,
     ) -> Result<HirExprId, String> {
-        let idx = self.add_expr(
-            HirExprKind::IntLiteral(i as i128),
-            CxxType::integer(IntKind::Int),
-        );
+        let idx = self.add_expr(HirExprKind::IntLiteral(i as i128), CxxType::integer(IntKind::Int));
         Ok(self.add_expr(
             HirExprKind::Index {
                 array: place_obj,
@@ -21317,7 +21341,7 @@ impl Sema {
             let is_lvalue = self.bind_source_is_lvalue(args[0]);
             match self.select_converting_ctor(
                 class_id,
-                &arg_tys[0].remove_reference(),
+                arg_tys[0].remove_reference(),
                 is_lvalue,
                 self.is_null_pointer_const(args[0]),
                 !copy_list_init,
@@ -21384,7 +21408,9 @@ impl Sema {
         if copy_ctor.is_none()
             && !ctors.is_empty()
             && arg_tys.len() == args.len()
-            && self.default_arity_ambiguity(&ctors, &arg_tys, &arg_lv, &arg_lv_cv).is_some()
+            && self
+                .default_arity_ambiguity(&ctors, &arg_tys, &arg_lv, &arg_lv_cv)
+                .is_some()
         {
             let name = self
                 .get_symbol(class_id.as_symbol())
@@ -21407,8 +21433,11 @@ impl Sema {
             if matches!(self.classify_ctor_for(c, class_id), CtorKind::Copy | CtorKind::Move)
                 && args.len() == 1
             {
-                if let Some(CopyElision::TempCtor { ctor: inner, args: inner_args, abandoned }) =
-                    self.elision_source_from_prvalue(args[0], class_id)
+                if let Some(CopyElision::TempCtor {
+                    ctor: inner,
+                    args: inner_args,
+                    abandoned,
+                }) = self.elision_source_from_prvalue(args[0], class_id)
                 {
                     // 那一格临时量从此**不存在**：槽位与析构是两份名单，一处退干净。
                     self.retire_abandoned_temps(&abandoned);
@@ -21474,8 +21503,12 @@ impl Sema {
                 HirCallee::Direct(sym) => *sym,
                 _ => return None,
             };
-            return (self.value_returned_class(sym)? == class_id)
-                .then(|| CopyElision::ResultObject { src: arg, abandoned: Vec::new() });
+            return (self.value_returned_class(sym)? == class_id).then(|| {
+                CopyElision::ResultObject {
+                    src: arg,
+                    abandoned: Vec::new(),
+                }
+            });
         }
         let (lhs, tmp) = match &expr.kind {
             HirExprKind::Comma { lhs, rhs } => {
@@ -21504,32 +21537,58 @@ impl Sema {
                 if *class != class_id || !same_slot(*place) {
                     return None;
                 }
-                Some(CopyElision::ResultObject { src: *src, abandoned })
+                Some(CopyElision::ResultObject {
+                    src: *src,
+                    abandoned,
+                })
             },
             // 第一形: 槽里是本类的一条真构造。
-            HirExprKind::Construct { class, place, ctor, args, .. } => {
+            HirExprKind::Construct {
+                class,
+                place,
+                ctor,
+                args,
+                ..
+            } => {
                 if *class != class_id || !same_slot(*place) {
                     return None;
                 }
                 let inner = (*ctor)?;
                 let mut abandoned = abandoned;
                 // 里层还是同类的拷贝/移动，且唯一实参又是一枚可省略源 ⇒ 继续往里折。
-                if matches!(self.classify_ctor_for(inner, class_id), CtorKind::Copy | CtorKind::Move)
-                    && args.len() == 1
+                if matches!(
+                    self.classify_ctor_for(inner, class_id),
+                    CtorKind::Copy | CtorKind::Move
+                ) && args.len() == 1
                 {
                     match self.elision_source_from_prvalue(args[0], class_id) {
-                        Some(CopyElision::TempCtor { ctor, args, abandoned: more }) => {
+                        Some(CopyElision::TempCtor {
+                            ctor,
+                            args,
+                            abandoned: more,
+                        }) => {
                             abandoned.extend(more);
-                            return Some(CopyElision::TempCtor { ctor, args, abandoned });
+                            return Some(CopyElision::TempCtor {
+                                ctor,
+                                args,
+                                abandoned,
+                            });
                         },
-                        Some(CopyElision::ResultObject { src, abandoned: more }) => {
+                        Some(CopyElision::ResultObject {
+                            src,
+                            abandoned: more,
+                        }) => {
                             abandoned.extend(more);
                             return Some(CopyElision::ResultObject { src, abandoned });
                         },
                         None => {},
                     }
                 }
-                Some(CopyElision::TempCtor { ctor: inner, args: args.clone(), abandoned })
+                Some(CopyElision::TempCtor {
+                    ctor: inner,
+                    args: args.clone(),
+                    abandoned,
+                })
             },
             _ => None,
         }
@@ -21613,9 +21672,14 @@ impl Sema {
         // 那一支只消费「那条真构造」，调用返回那一支照发一次移动（与 `plan_ctor_args`
         // 同一口径 —— 实测 `void byval (P a);  byval (mk ());` 两侧同值 `1 0 0`，
         // 而 `const P& r = mk ();` 必须保留那枚临时量，否则引用绑不上地址）。
-        let elided = elided.filter(|e| target_is_object_storage || matches!(e, CopyElision::TempCtor { .. }));
+        let elided = elided
+            .filter(|e| target_is_object_storage || matches!(e, CopyElision::TempCtor { .. }));
         match elided {
-            Some(CopyElision::TempCtor { ctor: inner, args: inner_args, abandoned }) => {
+            Some(CopyElision::TempCtor {
+                ctor: inner,
+                args: inner_args,
+                abandoned,
+            }) => {
                 // 那一枚临时量从此不存在，槽位与析构两份名单一起退（同一格纪律）。
                 self.retire_abandoned_temps(&abandoned);
                 self.ctor_init_expr(
@@ -21655,10 +21719,7 @@ impl Sema {
     ) -> Option<HirExprId> {
         let c = ctor?;
         if args.len() != 1
-            || !matches!(
-                self.classify_ctor_for(c, class_id),
-                CtorKind::Copy | CtorKind::Move
-            )
+            || !matches!(self.classify_ctor_for(c, class_id), CtorKind::Copy | CtorKind::Move)
         {
             return None;
         }
@@ -21715,7 +21776,11 @@ impl Sema {
         src: HirExprId,
     ) -> HirExprId {
         self.add_expr(
-            HirExprKind::CopyElidedInit { class: class_id, place, src },
+            HirExprKind::CopyElidedInit {
+                class: class_id,
+                place,
+                src,
+            },
             CxxType::Void,
         )
     }
@@ -21745,7 +21810,7 @@ impl Sema {
         if self.get_symbol(sym).map(|s| s.ty.clone()) != Some(CxxType::Class(class_id)) {
             return None;
         }
-        if self.current_fn_params.iter().any(|p| *p == sym) {
+        if self.current_fn_params.contains(&sym) {
             return None;
         }
         exits.iter().any(|(s, _)| *s == sym).then_some(sym)
@@ -21831,31 +21896,26 @@ impl Sema {
         if !self.class_needs_construction(class_id) {
             return Ok(None);
         }
-        let Some(ctor) =
-            self.copy_ctor_candidate(class_id, &[eid], reading)?
-        else {
+        let Some(ctor) = self.copy_ctor_candidate(class_id, &[eid], reading)? else {
             return Ok(None);
         };
         let var_ty = CxxType::Class(class_id);
         let tmp_name = format!("__dcc_ret_tmp{}", self.temp_counter);
         self.temp_counter += 1;
-        let tmp = self.add_symbol(
-            tmp_name,
-            CxxSymbolKind::Variable,
-            var_ty.clone(),
-            Access::Private,
-        );
-        let decl = self.add_stmt(HirStmtKind::Decl { symbol: tmp, init: None });
+        let tmp =
+            self.add_symbol(tmp_name, CxxSymbolKind::Variable, var_ty.clone(), Access::Private);
+        let decl = self.add_stmt(HirStmtKind::Decl {
+            symbol: tmp,
+            init: None,
+        });
         let object = self.add_expr(HirExprKind::Local(tmp), var_ty.clone());
-        let place = self.add_expr(HirExprKind::AddressOf(object), CxxType::ptr(Box::new(var_ty.clone())));
+        let place =
+            self.add_expr(HirExprKind::AddressOf(object), CxxType::ptr(Box::new(var_ty.clone())));
         // 目标存储是真的结果对象 ⇒ 省略那一折可以落下去（`P f () { return P (1); }` 在这里
         // 折成「直接构造进结果槽」，与 `D434`/`D559` 同一座判据，不是第二份）。
         let construct = self.ctor_init_expr(class_id, place, Some(ctor), vec![eid], true);
         let local = self.add_expr(HirExprKind::Local(tmp), var_ty);
-        Ok(Some((
-            local,
-            vec![decl, self.add_stmt(HirStmtKind::Expr(construct))],
-        )))
+        Ok(Some((local, vec![decl, self.add_stmt(HirStmtKind::Expr(construct))])))
     }
 
     /// D516: 「没有可收下的构造」那一支的交付 —— 沿 [`Self::aggregate_field_slots`] 那张
@@ -21933,7 +21993,7 @@ impl Sema {
         if Self::is_arithmetic_ty(pr) && Self::is_arithmetic_ty(ar) {
             return Some(1);
         }
-        if let (CxxType::Pointer { to, .. }, CxxType::Array { to: elem, .. }) = (pr, &*ar) {
+        if let (CxxType::Pointer { to, .. }, CxxType::Array { to: elem, .. }) = (pr, ar) {
             if **to == **elem {
                 return Some(1);
             }
@@ -22090,18 +22150,12 @@ impl Sema {
         let class_ty = CxxType::Class(class_id);
         let tmp_name = format!("__dcc_tmp{}", self.temp_counter);
         self.temp_counter += 1;
-        let tmp = self.add_symbol(
-            tmp_name,
-            CxxSymbolKind::Variable,
-            class_ty.clone(),
-            Access::Private,
-        );
+        let tmp =
+            self.add_symbol(tmp_name, CxxSymbolKind::Variable, class_ty.clone(), Access::Private);
         self.func_temps.push(tmp);
         let object = self.add_expr(HirExprKind::Local(tmp), class_ty.clone());
-        let place = self.add_expr(
-            HirExprKind::AddressOf(object),
-            CxxType::ptr(Box::new(class_ty.clone())),
-        );
+        let place =
+            self.add_expr(HirExprKind::AddressOf(object), CxxType::ptr(Box::new(class_ty.clone())));
         // `D559` 第一片的边界: 省略那一折要**目标存储**才落得下去，而这里的目标是一枚
         // 物化出来的临时量（引用绑定 / 实参转换的载体），不是程序里任何一枚对象。
         // 折过去等于把临时量拆掉：实测 `const P& r = mk ();` 因此交
@@ -22110,7 +22164,13 @@ impl Sema {
         // 不是程序里的任何一枚对象 ⇒ 只消费「那条真构造」那一支，调用返回那一支照发一次移动。
         let construct = self.ctor_init_expr(class_id, place, Some(ctor), vec![arg], false);
         let value = self.add_expr(HirExprKind::Local(tmp), class_ty.clone());
-        self.add_expr(HirExprKind::Comma { lhs: construct, rhs: value }, class_ty)
+        self.add_expr(
+            HirExprKind::Comma {
+                lhs: construct,
+                rhs: value,
+            },
+            class_ty,
+        )
     }
 
     /// 成员调用选定具体重载。
@@ -22175,9 +22235,7 @@ impl Sema {
         // 声明序。
         for &tier in &PARAM_ARG_RANK_LADDER {
             for &s in &syms {
-                if let Some(CxxType::Function {
-                    is_const, ..
-                }) = self.get_symbol(s).map(|x| &x.ty)
+                if let Some(CxxType::Function { is_const, .. }) = self.get_symbol(s).map(|x| &x.ty)
                 {
                     if *is_const == object_is_const
                         && self.rank_call_candidate_params(s, arg_tys, arg_is_lvalue, arg_top_cv)
@@ -22198,9 +22256,8 @@ impl Sema {
         if !object_is_const {
             for &tier in &PARAM_ARG_RANK_LADDER {
                 for &s in &syms {
-                    if let Some(CxxType::Function {
-                        is_const, ..
-                    }) = self.get_symbol(s).map(|x| &x.ty)
+                    if let Some(CxxType::Function { is_const, .. }) =
+                        self.get_symbol(s).map(|x| &x.ty)
                     {
                         if *is_const
                             && self.rank_call_candidate_params(
@@ -22232,21 +22289,32 @@ impl Sema {
         // 的 constness 分两档：非 const 对象先非 const 后 const，const 对象只认 const。
         let arity_matches = |s: SymbolId| -> Option<bool> {
             match self.get_symbol(s).map(|x| &x.ty) {
-                Some(CxxType::Function { is_const, .. }) => {
-                    self.rank_call_candidate_params(s, arg_tys, arg_is_lvalue, arg_top_cv)
-                        .map(|_| *is_const)
-                },
+                Some(CxxType::Function { is_const, .. }) => self
+                    .rank_call_candidate_params(s, arg_tys, arg_is_lvalue, arg_top_cv)
+                    .map(|_| *is_const),
                 _ => None,
             }
         };
         if !object_is_const {
-            if let Some(s) = syms.iter().copied().find(|&s| arity_matches(s) == Some(false)) {
+            if let Some(s) = syms
+                .iter()
+                .copied()
+                .find(|&s| arity_matches(s) == Some(false))
+            {
                 return Ok(s);
             }
-            if let Some(s) = syms.iter().copied().find(|&s| arity_matches(s) == Some(true)) {
+            if let Some(s) = syms
+                .iter()
+                .copied()
+                .find(|&s| arity_matches(s) == Some(true))
+            {
                 return Ok(s);
             }
-        } else if let Some(s) = syms.iter().copied().find(|&s| arity_matches(s) == Some(true)) {
+        } else if let Some(s) = syms
+            .iter()
+            .copied()
+            .find(|&s| arity_matches(s) == Some(true))
+        {
             return Ok(s);
         }
         // 兜底：候选的 constness 与对象都对不上（例如 const 对象上只有非 const 成员），
@@ -22306,12 +22374,8 @@ impl Sema {
             .iter()
             .copied()
             .filter_map(|s| {
-                let (worst, per_arg) = self.rank_call_candidate_conversions(
-                    s,
-                    arg_tys,
-                    arg_is_lvalue,
-                    arg_top_cv,
-                )?;
+                let (worst, per_arg) =
+                    self.rank_call_candidate_conversions(s, arg_tys, arg_is_lvalue, arg_top_cv)?;
                 Some((s, worst, per_arg))
             })
             .collect();
@@ -22322,13 +22386,15 @@ impl Sema {
                     continue;
                 }
                 first.get_or_insert(*sym);
-                let not_worse_than_all = ranked.iter().enumerate().all(
-                    |(j, (_, other_tier, other))| {
-                        *other_tier != tier
-                            || i == j
-                            || conversion_ranks_not_worse(per_arg, other)
-                    },
-                );
+                let not_worse_than_all =
+                    ranked
+                        .iter()
+                        .enumerate()
+                        .all(|(j, (_, other_tier, other))| {
+                            *other_tier != tier
+                                || i == j
+                                || conversion_ranks_not_worse(per_arg, other)
+                        });
                 if not_worse_than_all {
                     return Some(*sym);
                 }
@@ -22427,7 +22493,8 @@ impl Sema {
             if params.len() < given {
                 continue;
             }
-            let rank = rank_candidate_params(&params[..given], arg_tys, arg_is_lvalue, arg_top_cv, None);
+            let rank =
+                rank_candidate_params(&params[..given], arg_tys, arg_is_lvalue, arg_top_cv, None);
             match best {
                 Some(b) if rank > b => continue,
                 Some(b) if rank == b => at_best.push(s),
@@ -22465,10 +22532,7 @@ impl Sema {
                 ref_qual: qb,
                 ..
             }),
-        ) = (
-            self.get_symbol(a).map(|s| &s.ty),
-            self.get_symbol(b).map(|s| &s.ty),
-        )
+        ) = (self.get_symbol(a).map(|s| &s.ty), self.get_symbol(b).map(|s| &s.ty))
         else {
             return false;
         };
@@ -22645,7 +22709,10 @@ impl Sema {
             }
             if let (
                 CxxType::Array { .. },
-                CxxType::Pointer { to_cv: d_cv, to: d_to },
+                CxxType::Pointer {
+                    to_cv: d_cv,
+                    to: d_to,
+                },
             ) = (&src_ty, param)
             {
                 let decayed = self.decayed_array_ptr_ty(arg, &src_ty);
@@ -22742,7 +22809,8 @@ impl Sema {
             // `tests/fixtures/cpp_abi_c_style_decls/access_legitimate_privates.cpp` 换成假拒。
             // **后缀**不在这一格（`i++` 是 prvalue，归台账 `D522`）。
             K::UnaryOp {
-                op: crate::cpp::hir::UnaryOp::Deref
+                op:
+                    crate::cpp::hir::UnaryOp::Deref
                     | crate::cpp::hir::UnaryOp::PreInc
                     | crate::cpp::hir::UnaryOp::PreDec,
                 ..
@@ -22822,10 +22890,7 @@ impl Sema {
             init: Some(init),
         });
         *materialized_decl = Some(tmp_decl);
-        let tmp_ty = self
-            .get_symbol(tmp)
-            .map(|s| s.ty.clone())
-            .unwrap_or(ty);
+        let tmp_ty = self.get_symbol(tmp).map(|s| s.ty.clone()).unwrap_or(ty);
         self.add_expr(HirExprKind::Local(tmp), tmp_ty)
     }
 
@@ -22958,9 +23023,24 @@ impl Sema {
         let saved_scope = self.current_scope;
         self.current_scope = self.global_scope();
         let syms = [
-            self.add_symbol(links[0].clone(), CxxSymbolKind::Variable, pointee.clone(), Access::Private),
-            self.add_symbol(links[1].clone(), CxxSymbolKind::Variable, long_ty.clone(), Access::Private),
-            self.add_symbol(links[2].clone(), CxxSymbolKind::Variable, ref_ty.clone(), Access::Private),
+            self.add_symbol(
+                links[0].clone(),
+                CxxSymbolKind::Variable,
+                pointee.clone(),
+                Access::Private,
+            ),
+            self.add_symbol(
+                links[1].clone(),
+                CxxSymbolKind::Variable,
+                long_ty.clone(),
+                Access::Private,
+            ),
+            self.add_symbol(
+                links[2].clone(),
+                CxxSymbolKind::Variable,
+                ref_ty.clone(),
+                Access::Private,
+            ),
             self.add_symbol(links[3].clone(), CxxSymbolKind::Variable, long_ty, Access::Private),
         ];
         for (sym, link) in syms.iter().zip(links.iter()) {
@@ -23112,10 +23192,8 @@ impl Sema {
         let expr = self.hir.exprs.get(src.0)?;
         let src_ty = expr.ty.remove_reference().clone();
         let ref_base = (**to).remove_reference().clone();
-        if matches!(
-            ref_base,
-            CxxType::Class(_) | CxxType::Array { .. } | CxxType::Function { .. }
-        ) {
+        if matches!(ref_base, CxxType::Class(_) | CxxType::Array { .. } | CxxType::Function { .. })
+        {
             return None;
         }
         if src_ty != ref_base {
@@ -23167,7 +23245,9 @@ impl Sema {
             }
         };
         match &o.kind {
-            HirExprKind::Local(sym) | HirExprKind::Global(sym) => from_ty.union_with(from_sym(*sym)),
+            HirExprKind::Local(sym) | HirExprKind::Global(sym) => {
+                from_ty.union_with(from_sym(*sym))
+            },
             // 引用名不是对象 ([dcl.ref]/1)：写与绑看的是所指那一格，其 cv 在引用类型的
             // `to_cv` 上（已由 `from_ty` 取到），符号自己的 `is_const` 则是引用自身的。
             HirExprKind::FieldAccess { object, field } => {
@@ -23216,9 +23296,11 @@ impl Sema {
             // `invalid conversion from 'const int*' to 'int*'`）。头部那条「prvalue 回 NONE」
             // 讲的是标量加法 `vl + 1`（坏在值类别那一轴，属 `D522`/`D532`）；这一支的结果
             // 类型本身就是数组，谈的是元素那一片的限定，不是「有没有那一格」。
-            HirExprKind::BinaryOp { op: BinaryOp::Add, lhs, rhs }
-                if matches!(o.ty.remove_reference(), CxxType::Array { .. }) =>
-            {
+            HirExprKind::BinaryOp {
+                op: BinaryOp::Add,
+                lhs,
+                rhs,
+            } if matches!(o.ty.remove_reference(), CxxType::Array { .. }) => {
                 let side = if matches!(
                     self.hir.exprs.get(lhs.0).map(|e| e.ty.remove_reference()),
                     Some(CxxType::Array { .. })
@@ -23232,7 +23314,9 @@ impl Sema {
             HirExprKind::Dereference(inner) => from_ty.union_with(self.dereferent_cv(*inner)),
             HirExprKind::UnaryOp { op, operand } => match op {
                 UnaryOp::Deref => from_ty.union_with(self.dereferent_cv(*operand)),
-                UnaryOp::PreInc | UnaryOp::PreDec => from_ty.union_with(self.object_top_cv(*operand)),
+                UnaryOp::PreInc | UnaryOp::PreDec => {
+                    from_ty.union_with(self.object_top_cv(*operand))
+                },
                 _ => CvBits::NONE,
             },
             HirExprKind::Assign { lhs, .. } | HirExprKind::CompoundAssign { lhs, .. } => {
@@ -23390,7 +23474,7 @@ impl Sema {
         };
         Some(self.with_site(format!(
             "passing '{}' as 'this' argument discards qualifiers",
-            self.cv_type_display(&ty, obj_cv)
+            self.cv_type_display(ty, obj_cv)
         )))
     }
 
@@ -23636,7 +23720,10 @@ impl Sema {
     fn alias_body_cv(&self, name: &str) -> CvBits {
         self.existing_type_alias_in_scope(name)
             .and_then(|sym| self.get_symbol(sym))
-            .map(|s| CvBits { is_const: s.is_const, is_volatile: s.is_volatile })
+            .map(|s| CvBits {
+                is_const: s.is_const,
+                is_volatile: s.is_volatile,
+            })
             .unwrap_or(CvBits::NONE)
     }
 
@@ -23693,8 +23780,11 @@ impl Sema {
     /// 三个对象登记点 (块内 static / 全局 / 字段) 都经这一座取值, 于是 `volatile int v;`
     /// 与 `vi v;` 走同一条判据 ([dcl.type.cv]/1)。
     fn declared_object_cv(&self, ty: &MangleType, spec_const: bool, spec_volatile: bool) -> CvBits {
-        CvBits { is_const: spec_const, is_volatile: spec_volatile }
-            .union_with(self.alias_object_cv(ty))
+        CvBits {
+            is_const: spec_const,
+            is_volatile: spec_volatile,
+        }
+        .union_with(self.alias_object_cv(ty))
     }
 
     /// 解引用表达式 `*p` 所得对象的 cv。
@@ -23778,10 +23868,9 @@ impl Sema {
                 // int *q = &r[1];` 交出 `a + 12`)。保留 `AddressOf(Index)` 交给降级层
                 // 的既有下标臂 (步长取**元素**类型, 与 `lower_index` 同一真源), 结果
                 // 指针类型也由本函数下方那只按被取址那一格统一合成。
-                let base_is_array_ref = matches!(
-                    array_ty,
-                    CxxType::LValueRef { .. } | CxxType::RValueRef { .. }
-                ) && matches!(array_ty.remove_reference(), CxxType::Array { .. });
+                let base_is_array_ref =
+                    matches!(array_ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. })
+                        && matches!(array_ty.remove_reference(), CxxType::Array { .. });
                 if !base_is_array_ref {
                     let ptr_ty = match &array_ty {
                         // `D538`: `&ca [0]` 与 `ca + 0` 是同一格的两枚拼法，退化那一层的 cv 由
@@ -23852,10 +23941,8 @@ impl Sema {
                 // 一个类型的对象塞进另一个类型的引用形参)。
                 // 只补**引用**: `p->f()` 那条已经有 `Dereference` 支按所指 cv 定夺,
                 // 指针变量本身不是所指对象, 这里把它算成 const 会越过那一层。
-                matches!(
-                    sym.ty,
-                    CxxType::LValueRef { .. } | CxxType::RValueRef { .. }
-                ) && denoted_object_is_const(&sym.ty)
+                matches!(sym.ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. })
+                    && denoted_object_is_const(&sym.ty)
             },
             HirExprKind::FieldAccess { object, .. } | HirExprKind::MethodRef { object, .. } => {
                 self.expr_is_const_object(*object)
@@ -23993,7 +24080,6 @@ impl Sema {
         r
     }
 
-
     /// D273: 类外定义的限定前缀 `Tpl<实参>::m` 若指向**已实例化**的特化, 且 `m` 在该实例
     /// 类体里是**成员模板**, 给出那枚实例类; 任一环不成立一律 `None` (由调用方如实硬错),
     /// 不退到主模板, 也不凭空登记第二个实体。
@@ -24010,11 +24096,7 @@ impl Sema {
     /// `__dcc_template_is_a_helper_p_der_s members=Discriminant(12)` 就是这一条。
     /// 上一版按 `MemberFn` 匹配, 因此整道闸一次都没命中 (f1/e1/genattr 首错不变, 套件与
     /// 基线逐字相同) —— 这条判据的形状必须以实测为准, 不能按名字猜。
-    fn out_of_line_member_template_class(
-        &self,
-        class: &str,
-        member: &str,
-    ) -> Option<ClassId> {
+    fn out_of_line_member_template_class(&self, class: &str, member: &str) -> Option<ClassId> {
         let parts = crate::cpp::template::split_qualified_depth0(class);
         let last = *parts.last()?;
         let (base, args_text) = crate::cpp::template::split_template_id_segment(last);
@@ -24037,8 +24119,10 @@ impl Sema {
         })?;
         body.members
             .iter()
-            .any(|m| matches!(m, CppDecl::Template { decl, .. }
-                if matches!(&**decl, CppDecl::FreeFn { name, .. } if *name == member)))
+            .any(|m| {
+                matches!(m, CppDecl::Template { decl, .. }
+                if matches!(&**decl, CppDecl::FreeFn { name, .. } if *name == member))
+            })
             .then_some(ClassId::from(cls))
     }
 
@@ -24262,7 +24346,8 @@ impl Sema {
         // ([class.mem]/1) 套到了命名空间自由函数上, 于是 `inline int ns::p(...)`
         // 被登记成 External, 发射端发强 `T ns_p` —— g++ 不发未使用的副本,
         // dcc 的副本还把它体内的外部引用拖进链接。
-        let linkage = CxxLinkage::from_decl(false, is_inline).join(self.unnamed_namespace_linkage());
+        let linkage =
+            CxxLinkage::from_decl(false, is_inline).join(self.unnamed_namespace_linkage());
         let props = FnSym::free_fn(Access::Public);
         let props = match existing {
             Some(sym) => props.on_existing(sym),
@@ -24283,12 +24368,7 @@ impl Sema {
     fn new_global_ref_temp(&mut self, ty: CxxType) -> (String, SymbolId) {
         let tmp_name = format!("__dcc_ref_tmp{}", self.temp_counter);
         self.temp_counter += 1;
-        let tmp = self.add_symbol(
-            tmp_name.clone(),
-            CxxSymbolKind::Variable,
-            ty,
-            Access::Private,
-        );
+        let tmp = self.add_symbol(tmp_name.clone(), CxxSymbolKind::Variable, ty, Access::Private);
         if let Some(s) = self.symbols.get_mut(tmp.0) {
             s.linkage_name = Some(tmp_name.clone());
         }
@@ -24372,10 +24452,7 @@ impl Sema {
             self.register_global_dynamic_init(tmp, cid, None, Some((Some(chosen), hir_args)))?;
             return Ok(CppExpr::AddrOf(Box::new(CppExpr::Ident(tmp_name))));
         }
-        if matches!(
-            init,
-            CppExpr::InitList(_) | CppExpr::TypedInitList { .. }
-        ) {
+        if matches!(init, CppExpr::InitList(_) | CppExpr::TypedInitList { .. }) {
             return Err(format!(
                 "reference '{ref_name}' initialized from a class-typed expression is not \
                  representable at link time (only direct binding to an lvalue, or a \
@@ -24387,10 +24464,7 @@ impl Sema {
             return Err(err);
         }
         let raw_ty = self.hir.exprs[raw.0].ty.clone();
-        if matches!(
-            raw_ty,
-            CxxType::LValueRef { .. } | CxxType::RValueRef { .. }
-        ) {
+        if matches!(raw_ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) {
             // `int &r2 = r;` —— 引用绑引用就是绑**同一个对象** ([dcl.ref]/5), 要的是
             // 源引用持有的那个地址。源引用若在**本 TU** 已有一条链接期可表示的初值
             // (即 `build_global_reference_init` 存进 `global_var_inits` 的 `AddrOf`),
@@ -24399,10 +24473,8 @@ impl Sema {
             if let CppExpr::Ident(src_name) = init {
                 let src_syms = self.lookup_unqualified(src_name);
                 if let Some(src) = self.select_value_symbol(&src_syms) {
-                    if matches!(
-                        self.get_symbol(src).map(|s| s.kind),
-                        Some(CxxSymbolKind::Variable)
-                    ) {
+                    if matches!(self.get_symbol(src).map(|s| s.kind), Some(CxxSymbolKind::Variable))
+                    {
                         if let Some(stored @ CppExpr::AddrOf(_)) =
                             self.global_var_inits.get(&src).cloned()
                         {
@@ -24528,8 +24600,13 @@ impl Sema {
         };
         let idx = self.add_expr(HirExprKind::IntLiteral(i as i128), CxxType::integer(IntKind::Int));
         let arr_ref = self.add_expr(HirExprKind::Global(object), var_ty.clone());
-        let place_obj =
-            self.add_expr(HirExprKind::Index { array: arr_ref, index: idx }, elem_ty);
+        let place_obj = self.add_expr(
+            HirExprKind::Index {
+                array: arr_ref,
+                index: idx,
+            },
+            elem_ty,
+        );
         self.build_atexit_registration(elem_class, place_obj)
     }
 
@@ -24559,10 +24636,8 @@ impl Sema {
             let n = match bound {
                 Some(k) => *k,
                 None => {
-                    return Err(
-                        "block-scope static array needing destruction has no known bound"
-                            .to_string(),
-                    )
+                    return Err("block-scope static array needing destruction has no known bound"
+                        .to_string())
                 },
             };
             let mut out = Vec::with_capacity(n);
@@ -24636,11 +24711,7 @@ impl Sema {
         } else {
             self.class_needs_construction(class_id)
         };
-        let needs_dtor = if is_array {
-            self.class_needs_destruction(class_id)
-        } else {
-            self.class_needs_destruction(class_id)
-        };
+        let needs_dtor = self.class_needs_destruction(class_id);
         // D424: 全局 / 命名作用域的**默认初始化**（`ND g;`、`ND ga[2];`）修前在这条早退里
         // 整条无声 —— `needs_ctor` 管的是「要不要发一条构造调用」，而默认初始化要先问
         // 「有没有这条构造」（`struct ND { ND(int); };  ND g;` 实测 g++ 硬拒 / dcc rc=0）。
@@ -24657,7 +24728,10 @@ impl Sema {
         if !declared_only {
             let what = format!(
                 "variable '{}'",
-                self.symbols.get(object.0).map(|s| s.name.clone()).unwrap_or_default()
+                self.symbols
+                    .get(object.0)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default()
             );
             self.require_class_not_abstract(var_ty, &what)?;
         }
@@ -24700,10 +24774,8 @@ impl Sema {
             // 「逐成员」([dcl.init.aggr]/7)，非聚合类对象那一形是「实参表」([dcl.init.list]/3.2)。
             // 对象位是 `Global(object)` 而不是 `Local(sym)` —— 静态存储不在栈帧上,
             // lower_ir 的 `Construct` 那一支按 place 表达式求地址, 两种存储期同一条路。
-            let bound_ok = match var_ty {
-                CxxType::Array { len: Some(_), .. } | CxxType::Class(_) => true,
-                _ => false,
-            };
+            let bound_ok =
+                matches!(var_ty, CxxType::Array { len: Some(_), .. } | CxxType::Class(_));
             if !bound_ok {
                 return Err(format!(
                     "array '{}' needs construction but has no known bound ([dcl.init.aggr]/11)",
@@ -24764,7 +24836,7 @@ impl Sema {
                         }
                     }
                     (chosen, args)
-                }
+                },
             };
             let ctor = chosen;
             if ctor.is_none() {
@@ -24844,25 +24916,15 @@ impl Sema {
             is_volatile: false,
             ref_qual: None,
         };
-        let fn_sym = self.add_symbol(
-            fn_link.clone(),
-            CxxSymbolKind::Function,
-            fn_ty,
-            Access::Private,
-        );
+        let fn_sym =
+            self.add_symbol(fn_link.clone(), CxxSymbolKind::Function, fn_ty, Access::Private);
         if let Some(s) = self.symbols.get_mut(fn_sym.0) {
             s.linkage_name = Some(fn_link);
             // 与合成的类对象初始化函数同一约定: 本 TU 私有, 不跨 TU 撞名。
             s.linkage = CxxLinkage::Internal;
         }
         let lhs = self.add_expr(HirExprKind::Global(object), obj_ty.clone());
-        let assign = self.add_expr(
-            HirExprKind::Assign {
-                lhs,
-                rhs: init_id,
-            },
-            obj_ty,
-        );
+        let assign = self.add_expr(HirExprKind::Assign { lhs, rhs: init_id }, obj_ty);
         let stmt = self.add_stmt(HirStmtKind::Expr(assign));
         let body = self.add_body(vec![stmt]);
         self.hir.functions.push(HirFunction {
@@ -24962,8 +25024,12 @@ impl Sema {
         );
         // D579: 类外的 `V::V (const V&) = default;` 与类内那一形兑现成同一个实体
         // (判据见 [`Self::defaulted_ctor_definition`]; 类内声明那条已把符号登记好)。
-        let synth = self.defaulted_ctor_definition(class_id, is_defaulted, existing, &param_tys, body);
-        let implicit_body = crate::cpp::parser::CppBody { stmts: Vec::new(), is_decl: false };
+        let synth =
+            self.defaulted_ctor_definition(class_id, is_defaulted, existing, &param_tys, body);
+        let implicit_body = crate::cpp::parser::CppBody {
+            stmts: Vec::new(),
+            is_decl: false,
+        };
         let (ctor_params, ctor_inits, ctor_body): (
             &[(String, CxxType)],
             &[crate::cpp::parser::CppCtorInit],
@@ -24982,8 +25048,14 @@ impl Sema {
         .with_linkage(CxxLinkage::from_decl(false, is_inline));
         let saved_class = self.current_class;
         self.current_class = Some(class_id);
-        let ctor_sym = self
-            .build_constructor(&ctor_name, ctor_params, ctor_inits, ctor_body, props, class_id)?;
+        let ctor_sym = self.build_constructor(
+            &ctor_name,
+            ctor_params,
+            ctor_inits,
+            ctor_body,
+            props,
+            class_id,
+        )?;
         self.current_class = saved_class;
         // D392: 类外定义侧写出的默认实参同样要在调用点可补 (与类内路径同一张表)。
         if !param_defaults.is_empty() {
@@ -25087,17 +25159,25 @@ impl Sema {
     /// 只认 namespace 作用域的 `Function`: `Method`/`Ctor`/`Dtor` 的类外定义走
     /// `FnSym::existing` 那条路 (由类符号表给出), 而 `owner` 非空的符号属于某个类,
     /// 按名跨类合并会把两个不同类的同名方法并成一个 —— 那是比重复符号更糟的错。
-    fn find_fn_redeclaration(&self, name: &str, fn_ty: &CxxType, kind: CxxSymbolKind) -> Option<SymbolId> {
+    fn find_fn_redeclaration(
+        &self,
+        name: &str,
+        fn_ty: &CxxType,
+        kind: CxxSymbolKind,
+    ) -> Option<SymbolId> {
         if kind != CxxSymbolKind::Function {
             return None;
         }
-        self.symbols.iter().find(|s| {
-            s.kind == CxxSymbolKind::Function
-                && s.owner.is_none()
-                && s.scope == self.current_scope
-                && s.name == name
-                && s.ty == *fn_ty
-        }).map(|s| s.id)
+        self.symbols
+            .iter()
+            .find(|s| {
+                s.kind == CxxSymbolKind::Function
+                    && s.owner.is_none()
+                    && s.scope == self.current_scope
+                    && s.name == name
+                    && s.ty == *fn_ty
+            })
+            .map(|s| s.id)
     }
 
     /// D176-C: 声明的返回类型词形是否是「推导返回类型」([dcl.spec.auto]/1)。
@@ -25114,11 +25194,7 @@ impl Sema {
     ///
     /// 只走本体的语句树; 嵌套函数 (lambda / 局部类成员) 的返回在 HIR 里是**另一条
     /// `HirFunction`**, 不混进本体的语句序列, 因此这里不会被内层 return 污染。
-    fn collect_return_operand_types(
-        &self,
-        stmts: &[HirStmtId],
-        out: &mut Vec<(CxxType, bool)>,
-    ) {
+    fn collect_return_operand_types(&self, stmts: &[HirStmtId], out: &mut Vec<(CxxType, bool)>) {
         for sid in stmts {
             let Some(st) = self.hir.stmts.get(sid.0) else {
                 continue;
@@ -25149,7 +25225,11 @@ impl Sema {
                 | HirStmtKind::Default(body)
                 | HirStmtKind::Label(_, body) => self.collect_stmt_returns(body, out),
                 HirStmtKind::For {
-                    init, body, cond, inc, ..
+                    init,
+                    body,
+                    cond,
+                    inc,
+                    ..
                 } => {
                     if let Some(i) = init {
                         self.collect_stmt_returns(i, out);
@@ -25243,9 +25323,8 @@ impl Sema {
                 },
             }
         }
-        deduced.ok_or_else(|| {
-            format!("cannot deduce return type of '{}': no return statement", name)
-        })
+        deduced
+            .ok_or_else(|| format!("cannot deduce return type of '{}': no return statement", name))
     }
 
     /// D176-C: [conv.lval] + [array.decay]/[func.decay] —— `auto` 返回类型推导
@@ -25444,14 +25523,13 @@ impl Sema {
             if let Some(bad) = self.first_incomplete_class(&ret_ty) {
                 let bad_name = self.incomplete_type_name(bad);
                 if bad_name.starts_with("__dcc_template_") {
-                    self.deferred_field_completeness
-                        .push(DeferredCompleteness {
-                            owner: bad,
-                            needed: bad,
-                            site: DeferredCompletenessSite::ReturnType {
-                                fn_name: name.to_string(),
-                            },
-                        });
+                    self.deferred_field_completeness.push(DeferredCompleteness {
+                        owner: bad,
+                        needed: bad,
+                        site: DeferredCompletenessSite::ReturnType {
+                            fn_name: name.to_string(),
+                        },
+                    });
                 } else {
                     self.require_complete_type(&ret_ty)?;
                 }
@@ -25970,7 +26048,8 @@ impl Sema {
     /// 拿它当判据的判据 (见 [`Self::class_needs_destruction_rec`]) 必须对这一族
     /// 改用与时机无关的那一问。
     fn is_synthetic_instance_class(&self, class_id: ClassId) -> bool {
-        self.class_simple_name(class_id).starts_with("__dcc_template_")
+        self.class_simple_name(class_id)
+            .starts_with("__dcc_template_")
     }
 
     /// D74: 「该 ctor/dtor/method 符号是否已有可调实体」——与体构建时机解耦。
@@ -25998,7 +26077,12 @@ impl Sema {
     ///     全部记在 [`Sema::odr_used`] 里。
     /// 其余成员的体从未被使用: 标准既不要求实例化其定义, 也**允许它对这组实参不成
     /// 立** —— 这正是 `gcc/poly-int.h` 的 `force_uhwi` 对 `C = HOST_WIDE_INT` 的情形。
-    fn instance_member_body_required(&self, class_id: ClassId, sym: SymbolId, decl: &CppDecl) -> bool {
+    fn instance_member_body_required(
+        &self,
+        class_id: ClassId,
+        sym: SymbolId,
+        decl: &CppDecl,
+    ) -> bool {
         // 析构一律构建: `Destroy` 只带 `ClassId` 不带符号 (见 `D303`), 「要不要析构」那一问
         // (`class_needs_destruction`) 读的正是体在不在表里 —— 不建就等于宣称本类不必析构。
         //
@@ -26199,9 +26283,10 @@ impl Sema {
         depth: u32,
     ) -> Result<bool, String> {
         match ty {
-            CxxType::Void | CxxType::Function { .. } | CxxType::LValueRef { .. } | CxxType::RValueRef { .. } => {
-                Ok(false)
-            },
+            CxxType::Void
+            | CxxType::Function { .. }
+            | CxxType::LValueRef { .. }
+            | CxxType::RValueRef { .. } => Ok(false),
             CxxType::Bool
             | CxxType::Integer { .. }
             | CxxType::Float { .. }
@@ -26268,8 +26353,7 @@ impl Sema {
                     .cloned()
                     .ok_or_else(|| format!("type trait: unknown field in '{name}'"))?;
                 facts.has_fields = true;
-                facts.is_standard_layout &=
-                    self.trait_is_standard_layout(&field.ty, stack, 0)?;
+                facts.is_standard_layout &= self.trait_is_standard_layout(&field.ty, stack, 0)?;
                 if !info.is_union {
                     match first_access {
                         Some(first) if first != field.access => {
@@ -26319,18 +26403,14 @@ impl Sema {
     /// 这个 match 是**穷尽**的: 往 [`crate::cpp::parser::TraitKind`] 加一个名字而没有
     /// 在这里给语义, 编译就过不去 —— 比在运行时落一个默认常量安全得多 (猜错的方向是
     /// 「该注册终结器的类型没注册」, 那是会静默改变程序行为的错值)。
-    fn trait_value(
-        &self,
-        k: crate::cpp::parser::TraitKind,
-        ty: &CxxType,
-    ) -> Result<bool, String> {
+    fn trait_value(&self, k: crate::cpp::parser::TraitKind, ty: &CxxType) -> Result<bool, String> {
         match k {
             crate::cpp::parser::TraitKind::HasTrivialDestructor => {
                 self.trait_dtor_is_trivial(ty, &mut Vec::new())
-            }
+            },
             crate::cpp::parser::TraitKind::IsStandardLayout => {
                 self.trait_is_standard_layout(ty, &mut Vec::new(), 0)
-            }
+            },
         }
     }
 
@@ -26528,12 +26608,19 @@ impl Sema {
             .unwrap_or_default();
         let rendered: Vec<String> = arg_tys.iter().map(|t| self.type_display(t)).collect();
         if std::env::var_os("DCC_CTOR_TRACE").is_some() {
-            eprintln!("[ctor-trace] MISS class={} id={:?} nargs={} args={:?}",
-                name, class_id, arg_tys.len(), rendered);
+            eprintln!(
+                "[ctor-trace] MISS class={} id={:?} nargs={} args={:?}",
+                name,
+                class_id,
+                arg_tys.len(),
+                rendered
+            );
             for s in &self.symbols {
                 if s.name == name && matches!(s.kind, CxxSymbolKind::Class) {
                     let cid = ClassId::from(s.id);
-                    let ctors = self.get_class_info(cid).map(|i| i.constructors.clone())
+                    let ctors = self
+                        .get_class_info(cid)
+                        .map(|i| i.constructors.clone())
                         .unwrap_or_default();
                     eprintln!("[ctor-trace]   candidate id={:?} ctors={}", cid, ctors.len());
                     for c in &ctors {
@@ -26637,11 +26724,7 @@ impl Sema {
     /// ⇒ 在丢之前先记下，交给 `build_function` 的形参注册点落到符号级 `is_const`/`is_volatile`
     /// 上（既有那一份承载，不新造第二位）。引用形参在这里读不到 cv —— `MangleType::qualified`
     /// 按 [dcl.ref]/1 自己把它丢了，所指 cv 由 `to_cv` 携带，与本站无关。
-    fn convert_param_ty(
-        &mut self,
-        pname: &str,
-        pty: &MangleType,
-    ) -> Result<CxxType, String> {
+    fn convert_param_ty(&mut self, pname: &str, pty: &MangleType) -> Result<CxxType, String> {
         let (_, top_cv) = pty.peel_top_cv();
         if !top_cv.is_none() {
             self.pending_param_cv.push((pname.to_string(), top_cv));
@@ -26794,10 +26877,7 @@ impl Sema {
         loop {
             match cur {
                 CxxType::Array { to: elem, .. } => {
-                    if matches!(
-                        &**elem,
-                        CxxType::LValueRef { .. } | CxxType::RValueRef { .. }
-                    ) {
+                    if matches!(&**elem, CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) {
                         return Ok(());
                     }
                     cur = elem;
@@ -26818,7 +26898,6 @@ impl Sema {
             }
         }
     }
-
 
     /// D429 [class.copy.ctor]/1 + [over.match.ctor]/1: 「这一形是不是拷贝初始化、候选是谁」
     /// 那一问的**唯一**答案。
@@ -26960,13 +27039,10 @@ impl Sema {
         src_cv: CvBits,
     ) -> Option<SymbolId> {
         let cands = self.ctors_of_kind(class_id, kind);
-        let exact = cands
-            .iter()
-            .copied()
-            .find(|&c| {
-                self.ctor_first_param_binds(c, is_lvalue, src_cv)
-                    && self.ctor_first_param_cv(c) == Some(src_cv)
-            });
+        let exact = cands.iter().copied().find(|&c| {
+            self.ctor_first_param_binds(c, is_lvalue, src_cv)
+                && self.ctor_first_param_cv(c) == Some(src_cv)
+        });
         if exact.is_some() {
             return exact;
         }
@@ -27053,8 +27129,7 @@ impl Sema {
         // 这一格落在**分类**而不是某个调用点：`ctors_of_kind` 与所有「按种类问构造」的
         // 圈因此共用同一份判据（同 `D412`「判据只有一份」那条）。
         if matches!(kind, CtorKind::Copy | CtorKind::Move)
-            && (!self.ctor_tail_defaulted(ctor, params.len())
-                || self.ctor_is_member_template(ctor))
+            && (!self.ctor_tail_defaulted(ctor, params.len()) || self.ctor_is_member_template(ctor))
         {
             return CtorKind::Normal;
         }
@@ -27110,10 +27185,7 @@ impl Sema {
             if !move_from_src || is_const || !matches!(ty, CxxType::Class(_) | CxxType::Enum(_)) {
                 return e;
             }
-            CppExpr::Cast(
-                MangleType::rref(Box::new(self.mangle_of_cxx_type(ty))),
-                Box::new(e),
-            )
+            CppExpr::Cast(MangleType::rref(Box::new(self.mangle_of_cxx_type(ty))), Box::new(e))
         };
         let mut inits: Vec<crate::cpp::parser::CppCtorInit> = Vec::new();
         for b in self
@@ -27252,10 +27324,7 @@ impl Sema {
             if !move_from_src || is_const || !matches!(ty, CxxType::Class(_) | CxxType::Enum(_)) {
                 return e;
             }
-            CppExpr::Cast(
-                MangleType::rref(Box::new(self.mangle_of_cxx_type(ty))),
-                Box::new(e),
-            )
+            CppExpr::Cast(MangleType::rref(Box::new(self.mangle_of_cxx_type(ty))), Box::new(e))
         };
         let deref_this = || CppExpr::UnaryOp(UnaryOpKind::Deref, Box::new(CppExpr::This));
         let mut stmts: Vec<crate::cpp::parser::CppStmt> = Vec::new();
@@ -27373,7 +27442,9 @@ impl Sema {
         if params.len() != 1 {
             return Err(format!(
                 "explicitly defaulted assignment operator '{}' must have exactly one argument",
-                self.get_symbol(sym).map(|s| s.name.clone()).unwrap_or_default()
+                self.get_symbol(sym)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default()
             ));
         }
         let (param_is_self, is_move) = match &params[0].1 {
@@ -27382,11 +27453,10 @@ impl Sema {
             // 按值收形参 (`A& operator= (A)`) 与隐式拷贝赋值不同型 ⇒ 不可 default。
             _ => (false, false),
         };
-        let ret_is_self = matches!(ret_ty, CxxType::LValueRef { to, .. } if **to == CxxType::Class(class_id));
+        let ret_is_self =
+            matches!(ret_ty, CxxType::LValueRef { to, .. } if **to == CxxType::Class(class_id));
         if !param_is_self || !ret_is_self {
-            return Err(format!(
-                "explicitly defaulted assignment operator is implicitly deleted because its declared type does not match the type of an implicit copy assignment operator"
-            ));
+            return Err("explicitly defaulted assignment operator is implicitly deleted because its declared type does not match the type of an implicit copy assignment operator".to_string());
         }
         // [class.copy.assign]/4: const 成员或引用成员接不住赋值 ⇒ 这一形是**隐式删除**,
         // 本站不兑现 (见函数头「界内不判」)。
@@ -27404,10 +27474,7 @@ impl Sema {
         let src = "__dcc_src".to_string();
         let mut p = params.to_vec();
         p[0].0 = src.clone();
-        Ok(Some((
-            p,
-            self.memberwise_assign_stmts(class_id, &src, is_move),
-        )))
+        Ok(Some((p, self.memberwise_assign_stmts(class_id, &src, is_move))))
     }
 
     /// 合成隐式拷贝构造函数（[class.copy.ctor]/1：类里没有用户声明的拷贝/移动构造时编译器
@@ -27434,10 +27501,7 @@ impl Sema {
         }
     }
 
-    fn ensure_implicit_copy_ctor(
-        &mut self,
-        class_id: ClassId,
-    ) -> Result<Option<SymbolId>, String> {
+    fn ensure_implicit_copy_ctor(&mut self, class_id: ClassId) -> Result<Option<SymbolId>, String> {
         let link = self.class_link_name(class_id);
         if link.is_empty() {
             return Ok(None);
@@ -27458,7 +27522,7 @@ impl Sema {
         // （成员圈 `this.成员`、基类圈 `this` + 偏移），所以合成这一路必须自己摆好，
         // 否则实测交 `this used outside member function`。
         let created = self.symbols.len();
-        let saved_class = std::mem::replace(&mut self.current_class, Some(class_id));
+        let saved_class = self.current_class.replace(class_id);
         let built = self.build_constructor(
             &link,
             &params,
@@ -27475,11 +27539,11 @@ impl Sema {
                     i.constructors.push(sym);
                 }
                 Ok(Some(sym))
-            }
+            },
             Err(e) => {
                 eprintln!("[sema] 合成隐式拷贝构造失败 {link}: {e}");
                 Ok(None)
-            }
+            },
         }
     }
 
@@ -27496,19 +27560,14 @@ impl Sema {
     /// 移动 (`table.h:39` 的 `table_cell_content (styled_string &&)` 调用点)
     /// 反而没有实体 —— 实测 table.o 的
     /// `text_art_styled_string_ctor_complete_RKCtext_art_styled_string` 未解析。
-    fn ensure_implicit_move_ctor(
-        &mut self,
-        class_id: ClassId,
-    ) -> Result<Option<SymbolId>, String> {
+    fn ensure_implicit_move_ctor(&mut self, class_id: ClassId) -> Result<Option<SymbolId>, String> {
         let link = self.class_link_name(class_id);
         if link.is_empty() {
             return Ok(None);
         }
         let src = "__dcc_src".to_string();
-        let params = vec![(
-            src.clone(),
-            CxxType::rref_cv(CvBits::NONE, Box::new(CxxType::Class(class_id))),
-        )];
+        let params =
+            vec![(src.clone(), CxxType::rref_cv(CvBits::NONE, Box::new(CxxType::Class(class_id))))];
         let inits = self.memberwise_copy_inits(class_id, &src, true);
         let owner = class_id.as_symbol();
         let empty_body = crate::cpp::parser::CppBody {
@@ -27516,7 +27575,7 @@ impl Sema {
             is_decl: false,
         };
         let created = self.symbols.len();
-        let saved_class = std::mem::replace(&mut self.current_class, Some(class_id));
+        let saved_class = self.current_class.replace(class_id);
         let built = self.build_constructor(
             &link,
             &params,
@@ -27712,7 +27771,7 @@ impl Sema {
         let mut plan = CtorInitPlan::default();
         for entry in inits {
             match self.resolve_mem_init_id(entry, class_id, &direct_bases, class_scope)? {
-                MemInitTarget::Dependent => {}
+                MemInitTarget::Dependent => {},
                 MemInitTarget::Delegating => plan.delegating = Some(entry),
                 MemInitTarget::Base(cid) => {
                     if plan.bases.insert(cid, entry).is_some() {
@@ -27721,7 +27780,7 @@ impl Sema {
                             self.class_simple_name(cid)
                         )));
                     }
-                }
+                },
                 MemInitTarget::Field(sym) => {
                     if plan.fields.insert(sym, entry).is_some() {
                         let field_name = self
@@ -27734,7 +27793,7 @@ impl Sema {
                             field_name
                         )));
                     }
-                }
+                },
             }
         }
         Ok(plan)
@@ -27885,7 +27944,11 @@ impl Sema {
                     let this_obj = self.build_expr(&CppExpr::This)?;
                     let base_place = self.base_subobject_place(this_obj, class_id, base.class);
                     let base_ty = CxxType::Class(base.class);
-                    result.extend(self.value_init_place(base_place, &base_ty, "base initialization")?);
+                    result.extend(self.value_init_place(
+                        base_place,
+                        &base_ty,
+                        "base initialization",
+                    )?);
                 } else {
                     let base_clauses: &[CppExpr] = match base_init_entry {
                         Some(init_entry) => &init_entry.args,
@@ -27895,7 +27958,12 @@ impl Sema {
                     let args = self.build_init_args(base_clauses)?;
                     let (ctor, args) = self.plan_ctor_args(base.class, args, base_clauses)?;
                     // D408 同族：基类那一圈也必须有实体可指（判据与成员那一圈共用同一份）。
-                    self.require_ctor_entity(base.class, ctor, &args, &format!("base '{base_name}'"))?;
+                    self.require_ctor_entity(
+                        base.class,
+                        ctor,
+                        &args,
+                        &format!("base '{base_name}'"),
+                    )?;
                     // `D625` 把「唯一非虚直基类」之外的两形留在原样发拷贝上，理由是
                     // 构造实参这一圈没有子对象地址真源（`D435` 立的账）。那一格现在有真源，
                     // 且与虚基那一格共读同一座 `ctor_base_init`（`D627`）—— 门槛是
@@ -27954,9 +28022,7 @@ impl Sema {
             .collect();
         let mut seen_names: HashSet<String> = HashSet::new();
         fields_in_order.retain(|(name, sym)| {
-            if chosen.get(name.as_str()) == Some(sym) {
-                seen_names.insert(name.clone())
-            } else if !chosen.contains_key(name.as_str()) {
+            if chosen.get(name.as_str()) == Some(sym) || !chosen.contains_key(name.as_str()) {
                 seen_names.insert(name.clone())
             } else {
                 false
@@ -27978,43 +28044,47 @@ impl Sema {
             // 去 coerce 误收。这里只硬拒这种「类对象构造」形; 合法的成员逐一拷贝 (合成隐式
             // 拷贝构造 `buf(o.buf)` / 整对象拷贝) 与空实参表值初始化 (`arr()`) 都放行 —— 它们
             // 的实参是成员访问/整对象, 不是构造调用, 不会误伤。
-            if let Some(ft) = field_ty.as_ref() {
-                if let CxxType::Array { to: elem, .. } = ft {
-                    if let Some(entry) = eff_init.as_ref() {
-                        if !entry.braces {
-                            let args = &entry.args;
-                            // 单枚「类对象构造」实参 (T() / new T) ⇒ 非法; 多枚实参对数组也非法
-                            // (除字符串字面量那一特例)。
-                            let is_ctor_call = match args.first() {
-                                Some(CppExpr::Call(callee, _))
-                                    if matches!(**callee, CppExpr::Ident(_)) =>
-                                {
-                                    true
-                                }
-                                Some(CppExpr::New(..)) => true,
-                                _ => false,
-                            };
-                            let only_str = args.len() == 1
-                                && matches!(
-                                    args.first(),
-                                    Some(CppExpr::StrLit(_)) | Some(CppExpr::TypedStrLit { .. })
-                                );
-                            let elem_is_char_family = matches!(
-                                **elem,
-                                CxxType::Integer { kind: IntKind::Char, .. }
-                                    | CxxType::Integer { kind: IntKind::SChar, .. }
-                                    | CxxType::Integer { kind: IntKind::UChar, .. }
-                                    | CxxType::Wchar
-                                    | CxxType::Char16
-                                    | CxxType::Char32
+            if let Some(CxxType::Array { to: elem, .. }) = field_ty.as_ref() {
+                if let Some(entry) = eff_init.as_ref() {
+                    if !entry.braces {
+                        let args = &entry.args;
+                        // 单枚「类对象构造」实参 (T() / new T) ⇒ 非法; 多枚实参对数组也非法
+                        // (除字符串字面量那一特例)。
+                        let is_ctor_call = match args.first() {
+                            Some(CppExpr::Call(callee, _))
+                                if matches!(**callee, CppExpr::Ident(_)) =>
+                            {
+                                true
+                            },
+                            Some(CppExpr::New(..)) => true,
+                            _ => false,
+                        };
+                        let only_str = args.len() == 1
+                            && matches!(
+                                args.first(),
+                                Some(CppExpr::StrLit(_)) | Some(CppExpr::TypedStrLit { .. })
                             );
-                            if is_ctor_call && !(only_str && elem_is_char_family) {
-                                return Err(format!(
-                                    "array member '{}' can only be initialized with a \
-                                     braced-init-list ([class.base.init]/2)",
-                                    field_name
-                                ));
-                            }
+                        let elem_is_char_family = matches!(
+                            **elem,
+                            CxxType::Integer {
+                                kind: IntKind::Char,
+                                ..
+                            } | CxxType::Integer {
+                                kind: IntKind::SChar,
+                                ..
+                            } | CxxType::Integer {
+                                kind: IntKind::UChar,
+                                ..
+                            } | CxxType::Wchar
+                                | CxxType::Char16
+                                | CxxType::Char32
+                        );
+                        if is_ctor_call && !(only_str && elem_is_char_family) {
+                            return Err(format!(
+                                "array member '{}' can only be initialized with a \
+                                 braced-init-list ([class.base.init]/2)",
+                                field_name
+                            ));
                         }
                     }
                 }
@@ -28031,17 +28101,19 @@ impl Sema {
             // 是 deleted，没有实体可调)。圆括号那一形 `h(1,2)` 不在这条轴上：聚合没有收下
             // 实参的构造，那一形交给下面的 `require_viable_ctor` 硬拒 (g++ 亦然)。
             if let (Some(c), Some(entry)) = (member_class, eff_init.as_ref()) {
-                if entry.braces
-                    && self.class_is_aggregate(c)
-                    && self.class_needs_construction(c)
-                {
-                    let ty = field_ty.clone().ok_or_else(|| {
-                        format!("member '{field_name}' has no resolvable type")
-                    })?;
+                if entry.braces && self.class_is_aggregate(c) && self.class_needs_construction(c) {
+                    let ty = field_ty
+                        .clone()
+                        .ok_or_else(|| format!("member '{field_name}' has no resolvable type"))?;
                     let elided = self.elide_clauses_into(&ty, &entry.args)?;
                     let this_obj = self.build_expr(&CppExpr::This)?;
-                    let member_place =
-                        self.add_expr(HirExprKind::FieldAccess { object: this_obj, field: *field_sym }, ty);
+                    let member_place = self.add_expr(
+                        HirExprKind::FieldAccess {
+                            object: this_obj,
+                            field: *field_sym,
+                        },
+                        ty,
+                    );
                     result.extend(self.place_aggregate_members(
                         member_place,
                         c,
@@ -28057,13 +28129,22 @@ impl Sema {
             // 真源里，这一格只负责把它从「构造决议」那条轴上摘下来。
             if let (Some(_), Some(entry)) = (member_class, eff_init.as_ref()) {
                 if entry.args.is_empty() {
-                    let ty = field_ty.clone().ok_or_else(|| {
-                        format!("member '{field_name}' has no resolvable type")
-                    })?;
+                    let ty = field_ty
+                        .clone()
+                        .ok_or_else(|| format!("member '{field_name}' has no resolvable type"))?;
                     let this_obj = self.build_expr(&CppExpr::This)?;
-                    let member_place =
-                        self.add_expr(HirExprKind::FieldAccess { object: this_obj, field: *field_sym }, ty.clone());
-                    result.extend(self.value_init_place(member_place, &ty, "member initialization")?);
+                    let member_place = self.add_expr(
+                        HirExprKind::FieldAccess {
+                            object: this_obj,
+                            field: *field_sym,
+                        },
+                        ty.clone(),
+                    );
+                    result.extend(self.value_init_place(
+                        member_place,
+                        &ty,
+                        "member initialization",
+                    )?);
                     continue;
                 }
             }
@@ -28207,7 +28288,10 @@ impl Sema {
                     .unwrap_or_else(|| CxxType::Class(c));
                 let this_expr = self.build_expr(&CppExpr::This)?;
                 let object = self.add_expr(
-                    HirExprKind::FieldAccess { object: this_expr, field: *field_sym },
+                    HirExprKind::FieldAccess {
+                        object: this_expr,
+                        field: *field_sym,
+                    },
                     field_ty,
                 );
                 let place = self.add_expr(
@@ -28329,10 +28413,7 @@ impl Sema {
     /// （两个命名空间里的同名类会被认成同一枚，静默错类型）。
     fn resolve_qualified_type_symbol(&self, path: &str) -> Option<SymbolId> {
         self.walk_type_path(path, &|k| {
-            matches!(
-                k,
-                CxxSymbolKind::Class | CxxSymbolKind::TypeAlias | CxxSymbolKind::Enum
-            )
+            matches!(k, CxxSymbolKind::Class | CxxSymbolKind::TypeAlias | CxxSymbolKind::Enum)
         })
     }
 
@@ -28933,9 +29014,9 @@ impl Sema {
                 let mut init_built = false;
                 let var_ty = match ty {
                     MangleType::Auto | MangleType::DecltypeAuto => {
-                        let init_expr = init.as_ref().ok_or_else(|| {
-                            "auto variable must have an initializer".to_string()
-                        })?;
+                        let init_expr = init
+                            .as_ref()
+                            .ok_or_else(|| "auto variable must have an initializer".to_string())?;
                         if let Some((cid, _)) = self.ctor_call_of_init(init_expr) {
                             CxxType::Class(cid)
                         } else {
@@ -28946,9 +29027,9 @@ impl Sema {
                     },
                     _ if Self::auto_leaf_ptr_depth(ty).is_some() => {
                         let depth = Self::auto_leaf_ptr_depth(ty).unwrap();
-                        let init_expr = init.as_ref().ok_or_else(|| {
-                            "auto variable must have an initializer".to_string()
-                        })?;
+                        let init_expr = init
+                            .as_ref()
+                            .ok_or_else(|| "auto variable must have an initializer".to_string())?;
                         let init_id = self.build_expr(init_expr)?;
                         init_built = true;
                         let u = self.hir.exprs[init_id.0].ty.clone();
@@ -28967,8 +29048,7 @@ impl Sema {
                 let var_ty = self.adopt_static_member_decl_ty(name, var_ty);
                 // 省略边界的数组在初始化点补齐 ([dcl.array]/4): 与块作用域
                 // (`LocalVar`) / 静态局部 (`StaticLocal`) 同一份判据。
-                let var_ty =
-                    Self::complete_array_bound_from_init(var_ty, init.as_ref(), name)?;
+                let var_ty = Self::complete_array_bound_from_init(var_ty, init.as_ref(), name)?;
                 // 全局对象**定义**要求完整类型 (含数组元素)。[basic.def]/2: `extern T x;`
                 // (无初值) 只是声明, 不是定义 —— 不要求 T 完整。GCC 头里
                 // `extern const struct scoped_attribute_specs c_common_gnu_attribute_table;`
@@ -29073,8 +29153,11 @@ impl Sema {
                 // 定义 (`const int C::m = 5;` 也走这条臂), 它的值本来就记在 `Field` 那一枚
                 // 符号上; 这里再记一份会让同一枚常量有两个键 —— `D597`/`D601` 立过的
                 // 「同一事实两份身份」那条坑, 不在这里重开。
-                if dcv.is_const && !dcv.is_volatile && init.is_some() && !name.contains("::") {
-                    if matches!(
+                if dcv.is_const
+                    && !dcv.is_volatile
+                    && init.is_some()
+                    && !name.contains("::")
+                    && matches!(
                         &var_ty,
                         CxxType::Integer { .. }
                             | CxxType::Bool
@@ -29082,41 +29165,37 @@ impl Sema {
                             | CxxType::Char16
                             | CxxType::Char32
                             | CxxType::Enum(_)
-                    ) {
-                        if let Some(e) = init.as_ref() {
-                            // D196: 通常路径 fold_int_const 先用预折器把限定常量替成
-                            // IntLit, 再交给 eval_cpp_const 做算术。但 enum 值初始化
-                            // `EnumType()` (C++11 [dcl.init]/6: 零初始化) 不在求值器的
-                            // 指令集里 —— 它是语法糖, 不是函数调用。
-                            // 这里 var_ty 已知是 Enum, 初值又是空构造形态,
-                            // 直接折成 0, 让 case label / 枚举初值都能读到这项常量。
-                            let fold = self.fold_int_const(e, &HashMap::new());
-                            let v = fold.or_else(|| {
-                                if let CxxType::Enum(_) = &var_ty {
-                                    if let CppExpr::Call(_, args) = e {
-                                        if args.is_empty() {
-                                            return Some(0i128);
-                                        }
+                    )
+                {
+                    if let Some(e) = init.as_ref() {
+                        // D196: 通常路径 fold_int_const 先用预折器把限定常量替成
+                        // IntLit, 再交给 eval_cpp_const 做算术。但 enum 值初始化
+                        // `EnumType()` (C++11 [dcl.init]/6: 零初始化) 不在求值器的
+                        // 指令集里 —— 它是语法糖, 不是函数调用。
+                        // 这里 var_ty 已知是 Enum, 初值又是空构造形态,
+                        // 直接折成 0, 让 case label / 枚举初值都能读到这项常量。
+                        let fold = self.fold_int_const(e, &HashMap::new());
+                        let v = fold.or_else(|| {
+                            if let CxxType::Enum(_) = &var_ty {
+                                if let CppExpr::Call(_, args) = e {
+                                    if args.is_empty() {
+                                        return Some(0i128);
                                     }
                                 }
-                                None
-                            });
-                            if let Some(v) = v {
-                                self.static_const_values.insert(sym, v);
                             }
+                            None
+                        });
+                        if let Some(v) = v {
+                            self.static_const_values.insert(sym, v);
                         }
                     }
                 }
                 // D386: 引用对象 ([dcl.ref]/1: 引用不是对象) 的初值要先编成
                 // 「被绑地址」，而不是像标量那样把初始化式的值写进槽里。
                 let mut ref_static_init: Option<CppExpr> = None;
-                if matches!(
-                    &var_ty,
-                    CxxType::LValueRef { .. } | CxxType::RValueRef { .. }
-                ) {
+                if matches!(&var_ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) {
                     if let Some(e) = init.as_ref() {
-                        ref_static_init =
-                            Some(self.build_global_reference_init(&name, &var_ty, e)?);
+                        ref_static_init = Some(self.build_global_reference_init(name, &var_ty, e)?);
                     }
                 }
                 // 命名空间作用域的类对象要**运行期初始化** (构造 + 析构登记),
@@ -29149,14 +29228,12 @@ impl Sema {
                     // 修前这里把实参整个丢掉、按「无实参的默认构造」发射 —— 合法程序
                     // (`W gw(7);`，g++ 交 70) 编得过而对象一个字节都不写。选定与调用用的
                     // 都是块作用域那两份真源 (`plan_ctor_args` + `explicit_ctor` 那一格)。
-                    let ctor_call_args: Option<&[CppExpr]> = init
-                        .as_ref()
-                        .and_then(|e| {
-                            self.ctor_call_of_init(e)
-                                .filter(|(c, _)| *c == cid)
-                                .map(|(_, a)| a)
-                                .or_else(|| self.direct_init_ctor_args(cid, e))
-                        });
+                    let ctor_call_args: Option<&[CppExpr]> = init.as_ref().and_then(|e| {
+                        self.ctor_call_of_init(e)
+                            .filter(|(c, _)| *c == cid)
+                            .map(|(_, a)| a)
+                            .or_else(|| self.direct_init_ctor_args(cid, e))
+                    });
                     if let Some(a) = ctor_call_args {
                         if self.class_needs_construction(cid) {
                             let mut hir_args = Vec::with_capacity(a.len());
@@ -29194,9 +29271,7 @@ impl Sema {
                     };
                     if let Some(cl) = brace_clauses {
                         if self.type_needs_construction(&var_ty) {
-                            self.register_global_dynamic_init_for_ty(
-                                sym, &var_ty, None, None, cl,
-                            )?;
+                            self.register_global_dynamic_init_for_ty(sym, &var_ty, None, None, cl)?;
                             self.hir.top_level.push(HirTopLevelDecl::Variable(sym));
                             return Ok(());
                         }
@@ -29209,7 +29284,8 @@ impl Sema {
                             let mut built = self.build_expr(e)?;
                             // D491 + D516: 聚合的数据段初值同样由写端折叠，元素位上的
                             // 判据与转换在声明圈交付一次（与块作用域共用同一份）。
-                            built = self.deliver_data_list_init(built, &var_ty, "initialization")?;
+                            built =
+                                self.deliver_data_list_init(built, &var_ty, "initialization")?;
                             global_init_expr_id = Some(built);
                         }
                     }
@@ -29225,21 +29301,14 @@ impl Sema {
                     // 这里不能建第二次 —— 第二次会把同一份实参接进 HIR 两遍。
                     // D386: 引用那一支的初值同样已经在 `build_global_reference_init`
                     // 里编成了「被绑地址」，这里不能再 build 原式。
-                    if !init_built
-                        && global_init_expr_id.is_none()
-                        && ref_static_init.is_none()
-                    {
+                    if !init_built && global_init_expr_id.is_none() && ref_static_init.is_none() {
                         let mut built = self.build_expr(e)?;
                         // D491 + D516: 命名作用域的数据段初值（标量与纯数据数组/聚合）在
                         // native 侧才折成字节，元素位与标量叶的隐式转换必须在声明圈
                         // 问并交付过一次 —— `char *gp = 5;` 从前整条绕过 `D478`。
                         built = self.deliver_data_list_init(built, &var_ty, "initialization")?;
                         if !matches!(var_ty, CxxType::Array { .. } | CxxType::Class(_)) {
-                            self.reject_scalar_dest_ask_only(
-                                built,
-                                &var_ty,
-                                "initialization",
-                            )?;
+                            self.reject_scalar_dest_ask_only(built, &var_ty, "initialization")?;
                         }
                     }
                     let stored = ref_static_init.unwrap_or_else(|| e.clone());
@@ -29381,7 +29450,15 @@ impl Sema {
                         body,
                     )?;
                     let redeemed: Option<(Vec<(String, CxxType)>, CppBody)> =
-                        synth.map(|(p, stmts)| (p, CppBody { stmts, is_decl: false }));
+                        synth.map(|(p, stmts)| {
+                            (
+                                p,
+                                CppBody {
+                                    stmts,
+                                    is_decl: false,
+                                },
+                            )
+                        });
                     let (fn_params, fn_body): (&[(String, CxxType)], &CppBody) = match &redeemed {
                         Some((p, b)) => (p.as_slice(), b),
                         None => (param_tys.as_slice(), body),
@@ -29560,7 +29637,11 @@ impl Sema {
                 // 无法解析的声明不能静默进入 HIR, 必须报错让上层降级
                 Err(format!("unsupported opaque declaration: {}", text))
             },
-            CppDecl::Typedef { target, name, body_cv } => {
+            CppDecl::Typedef {
+                target,
+                name,
+                body_cv,
+            } => {
                 // parser 把 `struct X;` / `class X;` 前置声明编码为
                 // Typedef { target: Class(X), name: X } (legacy 路径不输出),
                 // 但 native 路径需要 X 作为类符号存在: 这里注册为前向声明类.
@@ -29978,12 +30059,12 @@ impl Sema {
                         continue;
                     }
                     // 只在本类同名成员类型尚未进入类作用域时延后 (见函数头注释)。
-                    if early && !tn.contains("::") {
-                        if member_type_names.iter().any(|m| *m == tn.as_str())
-                            && self.lookup_qualified(self.current_scope, tn).is_empty()
-                        {
-                            continue;
-                        }
+                    if early
+                        && !tn.contains("::")
+                        && member_type_names.contains(&tn.as_str())
+                        && self.lookup_qualified(self.current_scope, tn).is_empty()
+                    {
+                        continue;
                     }
                 }
                 let acc = self.member_access_of(class_decl, member);
@@ -30149,14 +30230,15 @@ impl Sema {
             let CppDecl::Class(inner) = member else {
                 continue;
             };
-            if !(byval_refd.iter().any(|r| *r == inner.name) || static_operand_refd.contains(&idx))
-            {
+            if !(byval_refd.contains(&inner.name) || static_operand_refd.contains(&idx)) {
                 continue;
             }
             for im in &inner.members {
                 match im {
                     CppDecl::MemberVar {
-                        ty, is_static: false, ..
+                        ty,
+                        is_static: false,
+                        ..
                     } => Self::collect_type_names_shallow_first(ty, &mut nested_alias_needed),
                     CppDecl::MemberFn { ret, params, .. } => {
                         Self::collect_type_names_shallow_first(ret, &mut nested_alias_needed);
@@ -30197,9 +30279,7 @@ impl Sema {
         let hoist_result = (|| -> Result<(), String> {
             for (idx, member) in members.iter().enumerate() {
                 if let CppDecl::Class(inner) = member {
-                    if byval_refd.iter().any(|r| *r == inner.name)
-                        || static_operand_refd.contains(&idx)
-                    {
+                    if byval_refd.contains(&inner.name) || static_operand_refd.contains(&idx) {
                         let acc = self.member_access_of(class_decl, member);
                         self.build_class_member(member, class_id, acc)?;
                         hoisted.push(idx);
@@ -30222,13 +30302,16 @@ impl Sema {
                 // 实测真源 GCC `gcc/timevar.h:176` 的 `class named_items;`: 不提前
                 // 登记时 `:199` 的 `named_items *m_jit_client_items;` 报
                 // `unknown class type: named_items (使用点: timer)`。
-                if let CppDecl::Typedef { target, name, .. } = member {
-                    if let MangleType::Class(tn) = target {
-                        if elaborated_tag_name(tn) == Some(name.as_str()) {
-                            let acc = self.member_access_of(class_decl, member);
-                            self.build_class_member(member, class_id, acc)?;
-                            hoisted.push(idx);
-                        }
+                if let CppDecl::Typedef {
+                    target: MangleType::Class(tn),
+                    name,
+                    ..
+                } = member
+                {
+                    if elaborated_tag_name(tn) == Some(name.as_str()) {
+                        let acc = self.member_access_of(class_decl, member);
+                        self.build_class_member(member, class_id, acc)?;
+                        hoisted.push(idx);
                     }
                 }
             }
@@ -30419,14 +30502,15 @@ impl Sema {
                 }
                 // D74: 合成实例的运算符体延后构建 (符号已在预声明遍登记, 复用不重复
                 // 登记; 运算符线外路径不复用 existing, 故不剥其体以免重复登记)。
-                if self.defer_pending_bodies
-                    && !self.draining_deferred_bodies
-                    && !body.is_decl
-                {
+                if self.defer_pending_bodies && !self.draining_deferred_bodies && !body.is_decl {
                     if let Some(sym) = existing {
                         self.deferred_member_syms.insert(sym);
-                        self.deferred_instance_members
-                            .push((class_id, sym, member.clone(), access));
+                        self.deferred_instance_members.push((
+                            class_id,
+                            sym,
+                            member.clone(),
+                            access,
+                        ));
                         return Ok(());
                     }
                 }
@@ -30446,28 +30530,34 @@ impl Sema {
                     &ret_ty,
                     body,
                 )?;
-                if synth.is_some()
-                    && self.defer_pending_bodies
-                    && !self.draining_deferred_bodies
-                {
+                if synth.is_some() && self.defer_pending_bodies && !self.draining_deferred_bodies {
                     if let Some(sym) = existing {
                         self.deferred_member_syms.insert(sym);
-                        self.deferred_instance_members
-                            .push((class_id, sym, member.clone(), access));
+                        self.deferred_instance_members.push((
+                            class_id,
+                            sym,
+                            member.clone(),
+                            access,
+                        ));
                         return Ok(());
                     }
                 }
                 let redeemed: Option<(Vec<(String, CxxType)>, CppBody)> =
-                    synth.map(|(p, stmts)| (p, CppBody { stmts, is_decl: false }));
+                    synth.map(|(p, stmts)| {
+                        (
+                            p,
+                            CppBody {
+                                stmts,
+                                is_decl: false,
+                            },
+                        )
+                    });
                 let (fn_params, fn_body): (&[(String, CxxType)], &CppBody) = match &redeemed {
                     Some((p, b)) => (p.as_slice(), b),
                     None => (param_tys.as_slice(), body),
                 };
                 let props = FnSym::method(access, owner, *is_const, false)
-                    .with_linkage(CxxLinkage::from_decl(
-                        false,
-                        *is_inline || redeemed.is_some(),
-                    ));
+                    .with_linkage(CxxLinkage::from_decl(false, *is_inline || redeemed.is_some()));
                 let method_sym = self.build_function(
                     &sym_name,
                     ret_ty,
@@ -30486,8 +30576,19 @@ impl Sema {
                 // 与 `CppDecl::MemberFn` 共用同一条虚槽登记真源; 运算符没有
                 // 声明处的 `override` 关键字位 (它不是声明符), 只能靠名字+签名
                 // 识别覆盖。
-                let method_ty = self.get_symbol(method_sym).map(|s| s.ty.clone()).unwrap_or(CxxType::Void);
-                self.register_virtual_method_slot(class_id, method_sym, &sym_name, &method_ty, *is_virtual, false, *is_pure_virtual)?;
+                let method_ty = self
+                    .get_symbol(method_sym)
+                    .map(|s| s.ty.clone())
+                    .unwrap_or(CxxType::Void);
+                self.register_virtual_method_slot(
+                    class_id,
+                    method_sym,
+                    &sym_name,
+                    &method_ty,
+                    *is_virtual,
+                    false,
+                    *is_pure_virtual,
+                )?;
                 if existing.is_none() {
                     if let Some(info) = self.get_class_info_mut(class_id) {
                         info.methods.push(method_sym);
@@ -30513,14 +30614,12 @@ impl Sema {
                 let field_ty = match ty {
                     MangleType::Auto | MangleType::DecltypeAuto => {
                         if !*is_static {
-                            return Err(
-                                "only static data members may have a deduced (auto) type"
-                                    .to_string(),
-                            );
+                            return Err("only static data members may have a deduced (auto) type"
+                                .to_string());
                         }
-                        let e = init.as_ref().ok_or_else(|| {
-                            "auto member must have an initializer".to_string()
-                        })?;
+                        let e = init
+                            .as_ref()
+                            .ok_or_else(|| "auto member must have an initializer".to_string())?;
                         let id = self.build_expr(e)?;
                         let u = self.hir.exprs[id.0].ty.clone();
                         match ty {
@@ -30620,17 +30719,18 @@ impl Sema {
                         // 完整性 + 按值环路 (28912), 两问任一不成立照常逐字同形硬错,
                         // 不静默放行; 用户书写的 owner 仍按原路 (声明顺序就是意义)。
                         let owner_is_instance = owner.starts_with("__dcc_template_");
-                        if !in_template_def && (bad_name.starts_with("__dcc_template_") || owner_is_instance) {
-                            self.deferred_field_completeness
-                                .push(DeferredCompleteness {
-                                    owner: class_id,
-                                    needed: bad,
-                                    site: DeferredCompletenessSite::Field {
-                                        field: name.clone(),
-                                        owner_name: owner,
-                                        ty_text: format!("{ty:?}"),
-                                    },
-                                });
+                        if !in_template_def
+                            && (bad_name.starts_with("__dcc_template_") || owner_is_instance)
+                        {
+                            self.deferred_field_completeness.push(DeferredCompleteness {
+                                owner: class_id,
+                                needed: bad,
+                                site: DeferredCompletenessSite::Field {
+                                    field: name.clone(),
+                                    owner_name: owner,
+                                    ty_text: format!("{ty:?}"),
+                                },
+                            });
                         } else {
                             return Err(format!("{}{tail}", self.incomplete_type_msg(bad)));
                         }
@@ -30653,10 +30753,8 @@ impl Sema {
                     .find(|&s| {
                         self.get_symbol(s)
                             .map(|x| {
-                                matches!(
-                                    x.kind,
-                                    CxxSymbolKind::Field | CxxSymbolKind::Variable
-                                ) && x.owner == Some(owner)
+                                matches!(x.kind, CxxSymbolKind::Field | CxxSymbolKind::Variable)
+                                    && x.owner == Some(owner)
                             })
                             .unwrap_or(false)
                     });
@@ -30736,7 +30834,8 @@ impl Sema {
                                         let class_name = self
                                             .current_class
                                             .and_then(|c| {
-                                                self.get_symbol(c.as_symbol()).map(|s| s.name.clone())
+                                                self.get_symbol(c.as_symbol())
+                                                    .map(|s| s.name.clone())
                                             })
                                             .unwrap_or_default();
                                         let dependent = matches!(
@@ -30778,9 +30877,13 @@ impl Sema {
                                                     MangleType::Reference { .. } => {
                                                         CxxType::lref(Box::new(CxxType::Class(cid)))
                                                     },
-                                                    _ => CxxType::rref(Box::new(CxxType::Class(cid))),
+                                                    _ => {
+                                                        CxxType::rref(Box::new(CxxType::Class(cid)))
+                                                    },
                                                 };
-                                                reqs.push(crate::cpp::abi_layout::AlignReq::Type(ty));
+                                                reqs.push(crate::cpp::abi_layout::AlignReq::Type(
+                                                    ty,
+                                                ));
                                             } else {
                                                 if std::env::var("DCC_ALIGNAS_DEBUG").is_ok() {
                                                     eprintln!(
@@ -30826,11 +30929,14 @@ impl Sema {
                         let class_scope = self.get_symbol(owner).map(|s| s.scope);
                         if let Some(class_scope) = class_scope {
                             let env = self.class_scope_const_env(class_scope);
-                            let (v, missing_dep) = self.fold_int_const_qual_at(expr, &env, Some(owner));
+                            let (v, missing_dep) =
+                                self.fold_int_const_qual_at(expr, &env, Some(owner));
                             if std::env::var("DCC_D196_DEBUG").is_ok() {
                                 eprintln!(
                                     "[d196] class={} field={} init={:?} => {:?} missing={}",
-                                    self.get_symbol(owner).map(|s| s.name.clone()).unwrap_or_default(),
+                                    self.get_symbol(owner)
+                                        .map(|s| s.name.clone())
+                                        .unwrap_or_default(),
                                     name,
                                     expr,
                                     v,
@@ -30856,11 +30962,7 @@ impl Sema {
                             .map(|s| s.ty.clone())
                             .unwrap_or(CxxType::Void);
                         self.register_static_array_member_definition(
-                            owner,
-                            name,
-                            &field_ty,
-                            expr,
-                            *is_const,
+                            owner, name, &field_ty, expr, *is_const,
                         )?;
                     }
                 }
@@ -30908,14 +31010,15 @@ impl Sema {
                     *is_const,
                 );
                 // D74: 合成实例的成员函数体延后构建 (见 `deferred_instance_members`)。
-                if self.defer_pending_bodies
-                    && !self.draining_deferred_bodies
-                    && !body.is_decl
-                {
+                if self.defer_pending_bodies && !self.draining_deferred_bodies && !body.is_decl {
                     if let Some(sym) = existing {
                         self.deferred_member_syms.insert(sym);
-                        self.deferred_instance_members
-                            .push((class_id, sym, member.clone(), access));
+                        self.deferred_instance_members.push((
+                            class_id,
+                            sym,
+                            member.clone(),
+                            access,
+                        ));
                         return Ok(());
                     }
                 }
@@ -31016,8 +31119,12 @@ impl Sema {
                 {
                     if let Some(sym) = existing {
                         self.deferred_member_syms.insert(sym);
-                        self.deferred_instance_members
-                            .push((class_id, sym, member.clone(), access));
+                        self.deferred_instance_members.push((
+                            class_id,
+                            sym,
+                            member.clone(),
+                            access,
+                        ));
                         return Ok(());
                     }
                 }
@@ -31033,20 +31140,29 @@ impl Sema {
                 // (判据与兑现内容见 [`Self::defaulted_ctor_definition`])。合成实例的体一律
                 // 延到 drain, 与用户写出的体同一条路 —— 兑现需要子对象表齐全, 而那正是
                 // D74 延后的理由。
-                let synth =
-                    self.defaulted_ctor_definition(class_id, *is_defaulted, existing, &param_tys, body);
-                if synth.is_some()
-                    && self.defer_pending_bodies
-                    && !self.draining_deferred_bodies
-                {
+                let synth = self.defaulted_ctor_definition(
+                    class_id,
+                    *is_defaulted,
+                    existing,
+                    &param_tys,
+                    body,
+                );
+                if synth.is_some() && self.defer_pending_bodies && !self.draining_deferred_bodies {
                     if let Some(sym) = existing {
                         self.deferred_member_syms.insert(sym);
-                        self.deferred_instance_members
-                            .push((class_id, sym, member.clone(), access));
+                        self.deferred_instance_members.push((
+                            class_id,
+                            sym,
+                            member.clone(),
+                            access,
+                        ));
                         return Ok(());
                     }
                 }
-                let implicit_body = crate::cpp::parser::CppBody { stmts: Vec::new(), is_decl: false };
+                let implicit_body = crate::cpp::parser::CppBody {
+                    stmts: Vec::new(),
+                    is_decl: false,
+                };
                 let (ctor_params, ctor_inits, ctor_body) = match &synth {
                     Some((p, i)) => (p, i, &implicit_body),
                     None => (&param_tys, inits, body),
@@ -31141,14 +31257,15 @@ impl Sema {
                 // D74: 合成实例的析构函数体延后构建。`info.destructor` 已在预声明
                 // 遍无条件置号, 标记进 `deferred_member_syms` 使包围类的
                 // `class_needs_destruction` 不因体未进表而静默漏发析构调用。
-                if self.defer_pending_bodies
-                    && !self.draining_deferred_bodies
-                    && !body.is_decl
-                {
+                if self.defer_pending_bodies && !self.draining_deferred_bodies && !body.is_decl {
                     if let Some(sym) = existing {
                         self.deferred_member_syms.insert(sym);
-                        self.deferred_instance_members
-                            .push((class_id, sym, member.clone(), access));
+                        self.deferred_instance_members.push((
+                            class_id,
+                            sym,
+                            member.clone(),
+                            access,
+                        ));
                         return Ok(());
                     }
                 }
@@ -31174,8 +31291,10 @@ impl Sema {
                 let defaulted_without_body = *is_defaulted
                     && body_src_is_decl
                     && !existing.is_some_and(|s| self.member_body_exists(s));
-                let implicit_body =
-                    crate::cpp::parser::CppBody { stmts: Vec::new(), is_decl: false };
+                let implicit_body = crate::cpp::parser::CppBody {
+                    stmts: Vec::new(),
+                    is_decl: false,
+                };
                 let body = if defaulted_without_body { &implicit_body } else { body };
                 // D175: 类体内定义的析构 = 隐式 inline => 模糊链接 (与上面 Ctor 臂
                 // 同一条 [class.member.functions]/1)。
@@ -31540,7 +31659,11 @@ impl Sema {
                 }
                 Ok(())
             },
-            CppDecl::Typedef { target, name, body_cv } => {
+            CppDecl::Typedef {
+                target,
+                name,
+                body_cv,
+            } => {
                 // `D1178` 局部类哨兵：只置位，不登记别名（见 parser::LOCAL_CLASS_MARK）。
                 if name == crate::cpp::parser::LOCAL_CLASS_MARK {
                     if let Some(info) = self.get_class_info_mut(class_id) {
@@ -31788,12 +31911,8 @@ impl Sema {
                     };
                     Self::collect_class_def_names(body, &p, out);
                 },
-                CppDecl::ExportBlock(inner) => {
-                    Self::collect_class_def_names(inner, prefix, out)
-                },
-                CppDecl::RawExternC(_t, inner) => {
-                    Self::collect_class_def_names(inner, prefix, out)
-                },
+                CppDecl::ExportBlock(inner) => Self::collect_class_def_names(inner, prefix, out),
+                CppDecl::RawExternC(_t, inner) => Self::collect_class_def_names(inner, prefix, out),
                 _ => {},
             }
         }
@@ -32017,7 +32136,7 @@ impl Sema {
     fn existing_type_alias_in_scope(&self, name: &str) -> Option<SymbolId> {
         self.lookup_unqualified(name).into_iter().find(|&sym| {
             self.get_symbol(sym)
-                .map_or(false, |s| matches!(s.kind, CxxSymbolKind::TypeAlias))
+                .is_some_and(|s| matches!(s.kind, CxxSymbolKind::TypeAlias))
         })
     }
 
@@ -33039,7 +33158,8 @@ impl Sema {
         }
         self.current_class = old_class;
         self.pop_scope();
-        self.predeclared_instance_scopes.insert(class_id, class_scope);
+        self.predeclared_instance_scopes
+            .insert(class_id, class_scope);
     }
 
     /// D(cc1-lambda-arg) 第 18 轮（续 33）: 在第二遍之前预登记**作模板实参用过**的
@@ -33196,7 +33316,11 @@ impl Sema {
             .find(|c: char| c == '(' || c.is_whitespace())
             .unwrap_or(rest.len());
         let name = &rest[..end];
-        if name.is_empty() { None } else { Some(name.to_string()) }
+        if name.is_empty() {
+            None
+        } else {
+            Some(name.to_string())
+        }
     }
 
     /// 从 `unknown class type: X (使用点: …)` 里取出 X。
@@ -33274,7 +33398,12 @@ impl Sema {
         let saved_func_temps = self.func_temps.clone();
         if std::env::var("DCC_LAZY_DEBUG").is_ok() {
             if let CppDecl::Class(c) = &decls[decl_idx] {
-                eprintln!("[lazy-build] idx={} class='{}' processed={}", decl_idx, c.name, processed.contains(&decl_idx));
+                eprintln!(
+                    "[lazy-build] idx={} class='{}' processed={}",
+                    decl_idx,
+                    c.name,
+                    processed.contains(&decl_idx)
+                );
             }
         }
         let built = self.build_decl(&decls[decl_idx]);
@@ -33301,7 +33430,7 @@ impl Sema {
                     eprintln!("[lazy] d{depth} #{decl_idx} OK");
                 }
                 return Ok(());
-            }
+            },
             Err(e) => e,
         };
         if dbg {
@@ -33438,10 +33567,7 @@ impl Sema {
             })
             .unwrap_or_default();
         if dbg {
-            eprintln!(
-                "[lazy] d{depth} pull #{idx} {}",
-                top_decl_trace_label(&decls[idx])
-            );
+            eprintln!("[lazy] d{depth} pull #{idx} {}", top_decl_trace_label(&decls[idx]));
         }
         // 自底向上: 先把定义类的依赖链补齐。拉前失败时保留**原始**诊断, 不让拉前途中
         // 的另一个错误顶替 (否则按值环路类的诊断点会被挪走)。
@@ -33471,9 +33597,17 @@ impl Sema {
                 continue;
             }
             let _ = self.build_decl_lazy(
-                sib, true, decls, nested_to_class, class_decl_index,
-                enum_variant_index, typedef_decl_index, fn_decl_index,
-                processed, depth + 1, false,
+                sib,
+                true,
+                decls,
+                nested_to_class,
+                class_decl_index,
+                enum_variant_index,
+                typedef_decl_index,
+                fn_decl_index,
+                processed,
+                depth + 1,
+                false,
             );
         }
         // 再重试本条 (同样走递归, 允许一条 decl 依次依赖多个未展开类型)。
@@ -33574,14 +33708,19 @@ impl Sema {
         //   - `typedef_decl_index`: 顶层/命名空间 typedef 名 -> 定义它的那条 decl 的位置。
         //     函数指针 typedef 被 D99 护栏排除在 register_aliases_deep 之外, 只能靠
         //     第二遍 build_decl 登记; 惰性递归链里遇到 `unknown class type: X` 时据此拉前。
-        let mut nested_to_class: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-        let mut class_decl_index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-        let mut enum_variant_index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-        let mut typedef_decl_index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut nested_to_class: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        let mut class_decl_index: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        let mut enum_variant_index: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        let mut typedef_decl_index: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
         // D1108-C: 函数名 -> 定义它的顶层 decl。`undeclared identifier: f` 在递归补全链里
         // 既可能是尚未登记的枚举常量, 也可能是排在实例之后、主循环尚未走到的自由函数
         // (实测 `cpp_wcwidth` 声明在 cpplib.h, 下标 2968 > 实例使用点 2777)。
-        let mut fn_decl_index: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+        let mut fn_decl_index: std::collections::HashMap<&str, Vec<usize>> =
+            std::collections::HashMap::new();
         // D1108: 一套递归索引器覆盖所有嵌套形态 (命名空间 / 类 / 导出块 / extern "C")。
         // 旧代码把「顶层类 / 类成员 / 命名空间体」各写一遍, 每加一种声明形态就要补三处,
         // 且类内 enum 的类型名一直没登记 —— 实测 `color::kind` 让拉前链在第 6 层断开。
@@ -33604,26 +33743,28 @@ impl Sema {
                     for m in &c.members {
                         index_lazy_decl(m, top, true, nested, classes, variants, typedefs, fns);
                     }
-                }
+                },
                 CppDecl::FreeFn { name, .. } | CppDecl::GlobalVar { name, .. } => {
                     // 自由函数与具名全局量 (常作常量用) 都是 `undeclared identifier`
                     // 的合法拉前目标: 它们可能排在合成实例之后、主循环尚未走到。
-                    fns.entry(name.as_str()).or_insert_with(Vec::new).push(top);
-                }
+                    fns.entry(name.as_str()).or_default().push(top);
+                },
                 // D1150: 裸 MemberFn (类模板特化的类外成员定义, class 含 `<`) 也进
                 // fn_decl_index —— `undeclared tpl static access: MEMBER` lazy 链据此
                 // 拉前尚未处理的 MemberFn decl, 让成员先登记到目标类作用域。
                 // 只索引顶层的 (in_class=false), 类内成员由拉前类定义一并处理。
                 CppDecl::MemberFn { name, class, .. } if !in_class && class.contains('<') => {
-                    fns.entry(name.as_str()).or_insert_with(Vec::new).push(top);
-                }
+                    fns.entry(name.as_str()).or_default().push(top);
+                },
                 CppDecl::Typedef { name, .. } => {
                     typedefs.entry(name.as_str()).or_insert(top);
                     if in_class {
                         nested.entry(name.as_str()).or_insert(top);
                     }
-                }
-                CppDecl::Enum { name, variants: vs, .. } => {
+                },
+                CppDecl::Enum {
+                    name, variants: vs, ..
+                } => {
                     // enum 类型名是拉前链的合法目标: 缺失 `'kind' not found in qualified
                     // name` 时据此找到定义它的顶层 decl。
                     typedefs.entry(name.as_str()).or_insert(top);
@@ -33633,7 +33774,7 @@ impl Sema {
                     for (v, _) in vs {
                         variants.entry(v.as_str()).or_insert(top);
                     }
-                }
+                },
                 CppDecl::Namespace { body, .. }
                 | CppDecl::InlineNamespace { body, .. }
                 | CppDecl::ExportBlock(body)
@@ -33641,13 +33782,15 @@ impl Sema {
                     for m in body {
                         index_lazy_decl(m, top, false, nested, classes, variants, typedefs, fns);
                     }
-                }
-                _ => {}
+                },
+                _ => {},
             }
         }
         for (i, d) in decls.iter().enumerate() {
             index_lazy_decl(
-                d, i, false,
+                d,
+                i,
+                false,
                 &mut nested_to_class,
                 &mut class_decl_index,
                 &mut enum_variant_index,
@@ -33664,7 +33807,7 @@ impl Sema {
                 CppDecl::Class(c) => c.name.starts_with("__dcc_template"),
                 CppDecl::FreeFn { name, .. } => {
                     name.starts_with("__dcc_tplfn") || name.starts_with("__dcc_template")
-                }
+                },
                 _ => false,
             }
         };
@@ -33726,72 +33869,73 @@ impl Sema {
         let saved_defer_drain = self.defer_pending_bodies;
         self.defer_pending_bodies = false;
         let drain_result = (|| -> Result<(), String> {
-        let mut pool = std::mem::take(&mut self.deferred_instance_members);
-        // 防御上限: 正常路径每轮池子严格变短; 若仍有条目在 drain 中被重新入池,
-        // 并入下一轮继续构建而不是静默丢弃。超过上限说明延迟判据仍有漏洞,
-        // 按内部错误报出。
-        let mut requeue_rounds = 0usize;
-        loop {
-            let mut built = 0usize;
-            let mut rest = Vec::with_capacity(pool.len());
-            for (class_id, sym, member, acc) in std::mem::take(&mut pool) {
-                if !self.instance_member_body_required(class_id, sym, &member) {
-                    rest.push((class_id, sym, member, acc));
-                    continue;
-                }
-                // 体即将进 `hir.functions`: 从「稍后补上」的记号里移出, 使
-                // `member_body_exists` 改由真实体回答。
-                self.deferred_member_syms.remove(&sym);
-                // D199 同一仪器: drain 的错误发生在**全部顶层声明打点之后**, 只带成员名
-                // 不带「哪一枚实例的哪个体」就没法定位 (本站的块作用域类墙正是这样)。
-                if trace {
-                    let cls = self
-                        .get_symbol(class_id.as_symbol())
-                        .map(|s| s.name.clone())
-                        .unwrap_or_default();
-                    let m = self.get_symbol(sym).map(|s| s.name.clone()).unwrap_or_default();
-                    eprintln!("[sema-trace] lazy-build {}::{}", cls, m);
-                }
+            let mut pool = std::mem::take(&mut self.deferred_instance_members);
+            // 防御上限: 正常路径每轮池子严格变短; 若仍有条目在 drain 中被重新入池,
+            // 并入下一轮继续构建而不是静默丢弃。超过上限说明延迟判据仍有漏洞,
+            // 按内部错误报出。
+            let mut requeue_rounds = 0usize;
+            loop {
+                let mut built = 0usize;
+                let mut rest = Vec::with_capacity(pool.len());
+                for (class_id, sym, member, acc) in std::mem::take(&mut pool) {
+                    if !self.instance_member_body_required(class_id, sym, &member) {
+                        rest.push((class_id, sym, member, acc));
+                        continue;
+                    }
+                    // 体即将进 `hir.functions`: 从「稍后补上」的记号里移出, 使
+                    // `member_body_exists` 改由真实体回答。
+                    self.deferred_member_syms.remove(&sym);
+                    // D199 同一仪器: drain 的错误发生在**全部顶层声明打点之后**, 只带成员名
+                    // 不带「哪一枚实例的哪个体」就没法定位 (本站的块作用域类墙正是这样)。
+                    if trace {
+                        let cls = self
+                            .get_symbol(class_id.as_symbol())
+                            .map(|s| s.name.clone())
+                            .unwrap_or_default();
+                        let m = self
+                            .get_symbol(sym)
+                            .map(|s| s.name.clone())
+                            .unwrap_or_default();
+                        eprintln!("[sema-trace] lazy-build {}::{}", cls, m);
+                    }
 
-                let saved_class = self.current_class;
-                self.current_class = Some(class_id);
-                // D468: 这一圈是**来构建体的**, 延后判据必须在此关掉, 否则体被重新
-                // 收进池子而池子随后按 `rest` 覆盖 ⇒ 那一格永远没有体。
-                self.draining_deferred_bodies = true;
-                let build_result = self.build_class_member(&member, class_id, acc);
-                self.draining_deferred_bodies = false;
-                self.current_class = saved_class;
-                build_result?;
-                built += 1;
-            }
-            pool = rest;
-            // 本轮若仍有条目被重新塞回池子, 并入下一轮; 绝不按 `= pool` 丢弃。
-            let reentered = std::mem::take(&mut self.deferred_instance_members);
-            if !reentered.is_empty() {
-                requeue_rounds += 1;
-                if requeue_rounds > 8 {
-                    return Err(
-                        "internal error: deferred member bodies requeued during drain"
-                            .to_string(),
-                    );
+                    let saved_class = self.current_class;
+                    self.current_class = Some(class_id);
+                    // D468: 这一圈是**来构建体的**, 延后判据必须在此关掉, 否则体被重新
+                    // 收进池子而池子随后按 `rest` 覆盖 ⇒ 那一格永远没有体。
+                    self.draining_deferred_bodies = true;
+                    let build_result = self.build_class_member(&member, class_id, acc);
+                    self.draining_deferred_bodies = false;
+                    self.current_class = saved_class;
+                    build_result?;
+                    built += 1;
                 }
-                pool.extend(reentered);
-                built += 1;
+                pool = rest;
+                // 本轮若仍有条目被重新塞回池子, 并入下一轮; 绝不按 `= pool` 丢弃。
+                let reentered = std::mem::take(&mut self.deferred_instance_members);
+                if !reentered.is_empty() {
+                    requeue_rounds += 1;
+                    if requeue_rounds > 8 {
+                        return Err("internal error: deferred member bodies requeued during drain"
+                            .to_string());
+                    }
+                    pool.extend(reentered);
+                    built += 1;
+                }
+                if built == 0 {
+                    break;
+                }
             }
-            if built == 0 {
-                break;
+            // 剩下的成员体这个 TU 从未用到 ⇒ 标准不要求实例化其定义 ([temp.inst]/8)。
+            // 把它们留在池子里 (而不是丢掉): 「声明已登记、定义未实例化」是这个类此刻
+            // 的真实状态, 布局与重载查找照旧看得见这些成员, 只有体不在 `hir.functions`。
+            // 同时把它们的符号从「稍后补上」的记号里撤掉, 让 `member_body_exists` 如实
+            // 回答 false —— 留在表里就是宣称有一个永远不会到来的定义。
+            for (_, sym, _, _) in &pool {
+                self.deferred_member_syms.remove(sym);
             }
-        }
-        // 剩下的成员体这个 TU 从未用到 ⇒ 标准不要求实例化其定义 ([temp.inst]/8)。
-        // 把它们留在池子里 (而不是丢掉): 「声明已登记、定义未实例化」是这个类此刻
-        // 的真实状态, 布局与重载查找照旧看得见这些成员, 只有体不在 `hir.functions`。
-        // 同时把它们的符号从「稍后补上」的记号里撤掉, 让 `member_body_exists` 如实
-        // 回答 false —— 留在表里就是宣称有一个永远不会到来的定义。
-        for (_, sym, _, _) in &pool {
-            self.deferred_member_syms.remove(sym);
-        }
-        self.deferred_instance_members = pool;
-        Ok(())
+            self.deferred_instance_members = pool;
+            Ok(())
         })();
         self.defer_pending_bodies = saved_defer_drain;
         drain_result?;
@@ -33827,10 +33971,7 @@ impl Sema {
             // 完整了却构成环路时, `require_complete_type` 给不出这句话 (它只问完整性),
             // 按同形文本自己拼 —— 症状仍然是一句可定位的硬错, 不是栈溢出。
             let head = if self.is_class_complete(d.needed) {
-                format!(
-                    "invalid use of incomplete type '{}'",
-                    self.incomplete_type_name(d.needed)
-                )
+                format!("invalid use of incomplete type '{}'", self.incomplete_type_name(d.needed))
             } else {
                 self.incomplete_type_msg(d.needed)
             };
@@ -33878,12 +34019,14 @@ mod tests {
     fn d526_ref_binding_has_one_type_and_bitfield_judge() {
         let src = include_str!("sema.rs");
         assert_eq!(
-            src.matches(concat!("fn ref_bind_type_or_bitfield", "_error(")).count(),
+            src.matches(concat!("fn ref_bind_type_or_bitfield", "_error("))
+                .count(),
             1,
             "D526: 这一问只许有一份定义"
         );
         assert_eq!(
-            src.matches(concat!("self.ref_bind_type_or_bitfield_error(", "src, target)")).count(),
+            src.matches(concat!("self.ref_bind_type_or_bitfield_error(", "src, target)"))
+                .count(),
             1,
             "D526: 使用点只许在 `coerce_to` 一处 (声明初始化与调用实参共用那条通道)"
         );
@@ -33924,10 +34067,7 @@ mod tests {
     #[test]
     fn d538_array_decay_has_one_synthesiser_and_four_use_points() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         let def_at = |name: &str| -> usize { code.matches(&format!("fn {name}(")).count() };
         assert_eq!(def_at(concat!("decayed_array_ptr", "_ty")), 1, "D538: 退化类型只许有一座合成");
         assert_eq!(
@@ -33966,9 +34106,14 @@ mod tests {
             .find(concat!("fn candidate_cv_", "viable("))
             .expect("D538: 找不到候选筛");
         let filter = &code[at2..at2 + code[at2..].find("\n    }").expect("D538: 找不到候选筛结尾")];
+        // rustfmt 会展开 Pointer 模式；分别钉类型轴、绑定名与既有判据调用,
+        // 不把某个布局当成架构形状。
         assert!(
             filter.contains("CxxType::Array { .. }")
-                && filter.contains("CxxType::Pointer { to_cv: d_cv, to: d_to }"),
+                && filter.contains("to_cv: d_cv")
+                && filter.contains("to: d_to")
+                && filter.contains("self.decayed_array_ptr_ty(")
+                && filter.contains("self.pointer_conversion_ok("),
             "D538: 候选筛必须把「数组交进指针形参」也当一条可行性轴 (可行性先于排序, `D534` 同一句)"
         );
         // `D554` 把这座筛从两处用到六处（成员 / 纯 ADL / 限定名 ADL / 静态成员各补一条臂），
@@ -33977,9 +34122,15 @@ mod tests {
         let at_free = code
             .find(concat!("fn refine_free_function_", "overload("))
             .expect("D538: 找不到自由函数那一路的决议");
-        let free_road = &code[at_free..at_free + code[at_free..].find("\n    fn ").expect("D538: 找不到那一圈的结尾")];
+        let free_road = &code[at_free
+            ..at_free
+                + code[at_free..]
+                    .find("\n    fn ")
+                    .expect("D538: 找不到那一圈的结尾")];
         assert_eq!(
-            free_road.matches(concat!("self.candidate_cv_", "viable(s, arg_exprs)")).count(),
+            free_road
+                .matches(concat!("self.candidate_cv_", "viable(s, arg_exprs)"))
+                .count(),
             1,
             "D538: 自由函数那一路的筛位点仍是一处 (在排序之前)"
         );
@@ -33989,14 +34140,15 @@ mod tests {
             .expect("D538: 找不到 cv 真源");
         let judge = &code[at3..at3 + code[at3..].find("\n    }").expect("D538: 找不到整座")];
         assert!(
-            judge.contains(concat!(
-                "op: BinaryOp::Add, lhs, rhs }\n                if matches!(o.ty.",
-                "remove_reference(), CxxType::Array { .. })"
-            )),
+            judge.contains("op: BinaryOp::Add")
+                && judge.contains("lhs")
+                && judge.contains("rhs")
+                && judge.contains("o.ty.remove_reference()")
+                && judge.contains("CxxType::Array { .. }"),
             "D538: `ca + 1` 那一格的 cv 要从被加的数组取 (数组类型的 Add 才算)"
         );
         assert!(
-            !judge.contains("BinaryOp::Sub\n"),
+            !judge.contains("BinaryOp::Sub"),
             "D538: 两枚指针/数组相减的结果是整数 (prvalue)，不许把它的 cv 当成那一格"
         );
         // `?:` 的公共类型必须在退化**之后**的两支类型上算 (门六实测: `wide-int.h` 的
@@ -34006,7 +34158,9 @@ mod tests {
             .expect("D538: 找不到公共类型那一圈");
         let ternary = &code[at4..at4 + code[at4..].find("\n    }").expect("D538: 找不到那一圈")];
         assert_eq!(
-            ternary.matches(concat!("self.decayed_operand_", "ty(")).count(),
+            ternary
+                .matches(concat!("self.decayed_operand_", "ty("))
+                .count(),
             2,
             "D538: `?:` 的两支都要先退化再算公共类型 (少一支就有一侧的数组读不到退化)"
         );
@@ -34039,40 +34193,38 @@ mod tests {
     #[test]
     fn d539_class_pointer_axis_has_one_judge_one_tier_and_three_ladders() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         let def_at = |name: &str| -> usize { code.matches(&format!("fn {name}(")).count() };
+        assert_eq!(def_at(concat!("class_ptr_conv", "_tier")), 1, "D539: 档位那一问只许有一座定义");
         assert_eq!(
-            def_at(concat!("class_ptr_conv", "_tier")),
-            1,
-            "D539: 档位那一问只许有一座定义"
-        );
-        assert_eq!(
-            code.matches(concat!("class_ptr_conv_", "tier(p, a)")).count(),
+            code.matches(concat!("class_ptr_conv_", "tier(p, a)"))
+                .count(),
             1,
             "D539: 档位的使用点只许在 `rank_param_arg` 一处 (两臂各写一份就会分岔)"
         );
         assert_eq!(
-            code.matches(concat!("const PARAM_ARG_", "RANK_LADDER")).count(),
+            code.matches(concat!("const PARAM_ARG_", "RANK_LADDER"))
+                .count(),
             1,
             "D539: 档位阶梯只许有一座定义 (三条决议臂共用)"
         );
         // 两处: 档位表本体, 以及档位那一问自己给出的答案 (它必须按名字返回该档)。
         // 三条决议臂若各自再抄一份, 那里才会出现第三处 —— 那正是本件守的坏形。
         assert_eq!(
-            code.matches(concat!("ParamArgRank::", "PtrUpcast,")).count(),
+            code.matches(concat!("ParamArgRank::", "PtrUpcast,"))
+                .count(),
             2,
             "D539: 新档只许在档位表与档位那一问里各写一次; 三条臂再抄一份就是分岔的真源"
         );
         assert_eq!(
-            code.matches(concat!("for &tier in &PARAM_ARG_", "RANK_LADDER[2..] {")).count(),
+            code.matches(concat!("for &tier in &PARAM_ARG_", "RANK_LADDER[2..] {"))
+                .count(),
             2,
             "D539: 构造 / 自由函数两条臂从前两档之后切片取用同一张表"
         );
         assert_eq!(
-            code.matches(concat!("for &tier in &PARAM_ARG_", "RANK_LADDER {")).count(),
+            code.matches(concat!("for &tier in &PARAM_ARG_", "RANK_LADDER {"))
+                .count(),
             2,
             "D539: 成员臂两圈 (同 cv 一圈 + `D573` 非 const 对象调 const 成员的补圈) 整表取用"
         );
@@ -34081,7 +34233,10 @@ mod tests {
         let at = code
             .find(concat!("fn class_ptr_conv", "_tier("))
             .expect("D539: 找不到档位那一问");
-        let tier = &code[at..at + code[at..].find("\n}").expect("D539: 找不到档位那一问的结尾")];
+        let tier = &code[at..at
+            + code[at..]
+                .find("\n}")
+                .expect("D539: 找不到档位那一问的结尾")];
         assert!(
             tier.contains(concat!("pc.", "covers(ac)")),
             "D539: 档位里的 cv 子集关系只许读既有的 `covers`"
@@ -34093,14 +34248,18 @@ mod tests {
         // 上转型的闸只在隐式那一圈: 显式圈三处调用点 (`build_class_pointer_cast` /
         // `static_cast` / C 风格) 必须照旧直接用上转型, 否则 `(B*) cp` 那一族会一起变红
         assert_eq!(
-            code.matches(concat!("self.class_pointer_", "upcast(")).count(),
+            code.matches(concat!("self.class_pointer_", "upcast("))
+                .count(),
             4,
             "D539: 上转型的发射点仍是四处 (隐式一圈 + 显式三圈), 把闸搬进本体就是收窄显式圈"
         );
         let at2 = code
             .find(concat!("fn coerce", "_to("))
             .expect("D539: 找不到隐式那一圈");
-        let coerce = &code[at2..at2 + code[at2..].find("\n    }").expect("D539: 找不到隐式那一圈的结尾")];
+        let coerce = &code[at2..at2
+            + code[at2..]
+                .find("\n    }")
+                .expect("D539: 找不到隐式那一圈的结尾")];
         assert!(
             coerce.contains(concat!("src_ty_before_", "upcast"))
                 && coerce.contains("pointer_conversion_ok"),
@@ -34147,10 +34306,7 @@ mod tests {
         assert_eq!(rank_param_arg(&clref, &i, true, cv(CvBits::CONST), None), ParamArgRank::Exact);
         // 可行性不在这一问 (`D534`/`D526` 那一座的事): `int&` 对一枚 const 左值仍是 identity
         // 的形状, 由候选筛把它整个剔掉 —— 实测 `/tmp/d544e/e10` 两侧同句硬拒。
-        assert_eq!(
-            rank_param_arg(&lref, &i, true, cv(CvBits::CONST), None),
-            ParamArgRank::Exact
-        );
+        assert_eq!(rank_param_arg(&lref, &i, true, cv(CvBits::CONST), None), ParamArgRank::Exact);
         // `volatile` 那一支: 子集关系反过来的两枚形参对同一枚 volatile 实参, 只有**同份**那枚
         // 拿 identity (`/tmp/d544d/d09`、`d10`: g++ 都选 `volatile int&`)。
         assert_eq!(rank_param_arg(&vlref, &i, true, cv(none), None), ParamArgRank::Qualify);
@@ -34181,15 +34337,33 @@ mod tests {
 
         // 整形: 逐位取最差, 而切片**短一位**就等于那一位缺料 (不许拿 `NONE` 顶上去)。
         assert_eq!(
-            rank_candidate_params(&[lref.clone(), clref.clone()], &[i.clone(), i.clone()], &[true, true], &[none, none], None),
+            rank_candidate_params(
+                &[lref.clone(), clref.clone()],
+                &[i.clone(), i.clone()],
+                &[true, true],
+                &[none, none],
+                None
+            ),
             ParamArgRank::Qualify
         );
         assert_eq!(
-            rank_candidate_params(&[lref.clone(), clref.clone()], &[i.clone(), i.clone()], &[true, true], &[none, CvBits::CONST], None),
+            rank_candidate_params(
+                &[lref.clone(), clref.clone()],
+                &[i.clone(), i.clone()],
+                &[true, true],
+                &[none, CvBits::CONST],
+                None
+            ),
             ParamArgRank::Exact
         );
         assert_eq!(
-            rank_candidate_params(&[clref.clone()], &[i.clone()], &[true], &[], None),
+            rank_candidate_params(
+                std::slice::from_ref(&clref),
+                std::slice::from_ref(&i),
+                &[true],
+                &[],
+                None
+            ),
             ParamArgRank::Exact
         );
     }
@@ -34210,17 +34384,15 @@ mod tests {
     #[test]
     fn d544_ref_binding_cv_tier_has_one_judge_four_use_points_and_one_supplier() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         assert_eq!(
             code.matches(concat!("fn ref_binds_adds", "_cv(")).count(),
             1,
             "D544: 降级那一问只许有一座定义"
         );
         assert_eq!(
-            code.matches(concat!("ref_binds_adds_cv(p, a_", "cv)")).count(),
+            code.matches(concat!("ref_binds_adds_cv(p, a_", "cv)"))
+                .count(),
             3,
             "D544: 三条引用臂各一处使用点 (左值绑 lref / 绑 rref / const lref 接右值)"
         );
@@ -34302,7 +34474,10 @@ mod tests {
         let at4 = code
             .find(concat!("fn ctors_of_", "kind("))
             .expect("D544: 找不到分类那一座");
-        let decl = &code[at4..at4 + code[at4..].find("\n    }").expect("D544: 找不到分类那一座结尾")];
+        let decl = &code[at4..at4
+            + code[at4..]
+                .find("\n    }")
+                .expect("D544: 找不到分类那一座结尾")];
         assert!(
             !decl.contains("to_cv") && !decl.contains("ctor_first_param"),
             "D544: 分类那一座不许读 cv —— 它服务的是所有不按实参挑构造的位点, 在这里加判据会把过收换成回落隐式拷贝构造"
@@ -34322,16 +34497,17 @@ mod tests {
     #[test]
     fn d549_ctor_path_asks_cv_feasibility_before_every_ladder() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         let at = code
             .find(concat!("fn resolve_ctor_", "symbol("))
             .expect("D549: 找不到构造那条决议路");
-        let body = &code[at..at + code[at..].find("\n    fn ").expect("D549: 找不到那一圈的结尾")];
+        let body = &code[at..at
+            + code[at..]
+                .find("\n    fn ")
+                .expect("D549: 找不到那一圈的结尾")];
         assert_eq!(
-            body.matches(concat!("self.candidate_cv_", "viable(")).count(),
+            body.matches(concat!("self.candidate_cv_", "viable("))
+                .count(),
             1,
             "D549: 构造这一圈只许问一次可行性 (问两遍就是两份判据在分岔)"
         );
@@ -34380,10 +34556,7 @@ mod tests {
     #[test]
     fn d554_cv_feasibility_sieve_runs_on_every_candidate_table() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         // 1. 一座判据 + 六个使用点 + 六处回退圈
         assert_eq!(
             code.matches(concat!("fn candidate_cv_", "viable(")).count(),
@@ -34391,7 +34564,8 @@ mod tests {
             "D554: cv 可行性那一问只许有一座 (各臂自写判据就会分岔)"
         );
         assert_eq!(
-            code.matches(concat!("self.candidate_cv_", "viable(")).count(),
+            code.matches(concat!("self.candidate_cv_", "viable("))
+                .count(),
             6,
             "D554: 一座筛六个使用点 (自由函数 / 构造 / 成员 / 纯 ADL / 限定名 ADL / 静态成员), \
              少一处就是那条臂又把合法调用换成假拒"
@@ -34405,7 +34579,10 @@ mod tests {
         let at = code
             .find(concat!("fn refine_method_", "overload("))
             .expect("D554: 找不到成员那一路的决议");
-        let body = &code[at..at + code[at..].find("\n    fn ").expect("D554: 找不到成员那一路的结尾")];
+        let body = &code[at..at
+            + code[at..]
+                .find("\n    fn ")
+                .expect("D554: 找不到成员那一路的结尾")];
         assert!(
             body.contains(concat!("arg_exprs: &", "[HirExprId]")),
             "D554: 成员那一路必须拿到实参**表达式** (三份料里 cv 那一头只有现取才读得到)"
@@ -34436,8 +34613,10 @@ mod tests {
         let at2 = code
             .find(concat!("fn static_member_overload_", "from_args("))
             .expect("D554: 找不到静态成员那一路");
-        let body2 =
-            &code[at2..at2 + code[at2..].find("\n    fn ").expect("D554: 找不到静态成员那一路的结尾")];
+        let body2 = &code[at2..at2
+            + code[at2..]
+                .find("\n    fn ")
+                .expect("D554: 找不到静态成员那一路的结尾")];
         for spelling in [
             concat!("CppExpr::Member(obj, ", "m)"),
             concat!("CppExpr::", "TplStaticAccess"),
@@ -34449,7 +34628,9 @@ mod tests {
             );
         }
         assert_eq!(
-            body2.matches(concat!("self.qual_chain_class_", "symbol(")).count(),
+            body2
+                .matches(concat!("self.qual_chain_class_", "symbol("))
+                .count(),
             1,
             "D554: 类符号只许问那**一座**桥, 在这里另拼一条路径就会与 `fold_qual_const_node` 分岔"
         );
@@ -34461,13 +34642,11 @@ mod tests {
         let picked = body2
             .find(concat!("self.", "pick_best_candidate("))
             .expect("D554: 找不到静态成员的选定那一句");
-        assert!(
-            sieved2 < picked,
-            "D554: 静态成员那一圈必须先把不合式的候选剔掉再去选"
-        );
+        assert!(sieved2 < picked, "D554: 静态成员那一圈必须先把不合式的候选剔掉再去选");
         // 2c. 名字查找成功那一支也要选候选 (修前 `Ok(id) => id` 直接拿重载集第一枚)
         assert_eq!(
-            code.matches(concat!(".static_member_overload_", "from_args(")).count(),
+            code.matches(concat!(".static_member_overload_", "from_args("))
+                .count(),
             2,
             "D554: 决议那一站的 Ok / Err 两支都要过静态成员筛 (只补 Err 支时 `SB::sm (…)` 仍假拒)"
         );
@@ -34488,27 +34667,30 @@ mod tests {
     #[test]
     fn d555_static_member_via_object_has_no_this_but_still_evaluates_the_object() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         assert_eq!(
             code.matches(concat!("let chosen_is_", "static")).count(),
             1,
             "D555: 「选中的那一枚是不是静态」只许问一处 (两处各判早晚分岔)"
         );
         assert_eq!(
-            code.matches(concat!("object_eval_only = Some(", "object_expr)")).count(),
+            code.matches(concat!("object_eval_only = Some(", "object_expr)"))
+                .count(),
             1,
             "D555: 静态那一格的对象只许在 `MethodRef` 臂寄存一次"
         );
+        // 结构模式被 rustfmt 展开；按非空白 token 数同一枚逗号节点。
+        let compact: String = code.split_whitespace().collect();
         assert_eq!(
-            code.matches(concat!("HirExprKind::Comma { lhs: obj, rhs: ", "call_id }")).count(),
+            compact
+                .matches("HirExprKind::Comma{lhs:obj,rhs:call_id")
+                .count(),
             1,
             "D555: 对象那一格必须用逗号节点留在树上 (丢了就是 `mk ().sm (a)` 的副作用整条消失)"
         );
         assert_eq!(
-            code.matches(concat!("full_args.push(", "object_for_this)")).count(),
+            code.matches(concat!("full_args.push(", "object_for_this)"))
+                .count(),
             2,
             "D554/D555: 隐式 `this` 的接入点仍只许两处 (裸调那一圈 + 成员访问的非静态支)"
         );
@@ -34516,16 +34698,21 @@ mod tests {
         let at = code
             .find(concat!("let call_id = match object_", "eval_only"))
             .expect("D555: 找不到逗号节点那一格");
-        let wrap = &code[at..at + code[at..].find("\n                    };").expect("D555: 找不到那一格结尾")];
+        let wrap = &code[at..at
+            + code[at..]
+                .find("\n                    };")
+                .expect("D555: 找不到那一格结尾")];
         assert!(
             wrap.contains(concat!("self.hir.exprs[call_id.0].", "ty.clone()")),
             "D555: 结果类型只许问那枚刚建好的调用节点, 再存一份 `ret_ty` 就是同一件事两份承载"
         );
         // 本站不许新增第二座静态成员选定 (限定名那一圈仍只有 `static_member_overload_from_args`)
         assert_eq!(
-            code.matches(concat!("fn static_member_overload_", "from_args(")).count(),
+            code.matches(concat!("fn static_member_overload_", "from_args("))
+                .count(),
             1,
-            "D555: 静态成员的选定只许有一座 (对象那一圈复用 `refine_method_overload`)") ;
+            "D555: 静态成员的选定只许有一座 (对象那一圈复用 `refine_method_overload`)"
+        );
     }
 
     /// `D558` 的形状件，按 `D646` 的读数**重立**：那一格「形参要析构」的读表与被调方那一层
@@ -34541,10 +34728,7 @@ mod tests {
     #[test]
     fn d558_d646_parameter_object_is_destroyed_in_the_callers_frame_only() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         for (what, needle) in [
             ("被调方那份读表", concat!("fn param_", "dtor_seed(")),
             ("被调方那层带 seed 的帧", concat!("build_body_", "seeded")),
@@ -34565,8 +34749,13 @@ mod tests {
             (concat!("fn build_", "function("), "自由函数与成员函数"),
             (concat!("fn build_", "constructor("), "构造函数的形参"),
         ] {
-            let at = code.find(name).unwrap_or_else(|| panic!("D646: 找不到{why}那座圈"));
-            let body = &code[at..at + code[at..].find("\n    fn ").expect("D646: 找不到那一座的结尾")];
+            let at = code
+                .find(name)
+                .unwrap_or_else(|| panic!("D646: 找不到{why}那座圈"));
+            let body = &code[at..at
+                + code[at..]
+                    .find("\n    fn ")
+                    .expect("D646: 找不到那一座的结尾")];
             assert_eq!(
                 body.matches("self.build_body(").count(),
                 1,
@@ -34574,19 +34763,24 @@ mod tests {
             );
         }
         assert_eq!(
-            code.matches(concat!("fn place_statement_", "destructables(")).count(),
+            code.matches(concat!("fn place_statement_", "destructables("))
+                .count(),
             1,
             "D646: 「这条语句新登记的自动量往哪儿放」只许有一座"
         );
         assert_eq!(
-            code.matches(concat!("self.place_statement_", "destructables(")).count(),
+            code.matches(concat!("self.place_statement_", "destructables("))
+                .count(),
             2,
             "D646: 读者只许两处 —— 语句循环 + `return` 那一臂"
         );
         let at = code
             .find(concat!("fn place_statement_", "destructables("))
             .expect("D646: 找不到归位那一座");
-        let body = &code[at..at + code[at..].find("\n    fn ").expect("D646: 归位座的结尾不见了")];
+        let body = &code[at..at
+            + code[at..]
+                .find("\n    fn ")
+                .expect("D646: 归位座的结尾不见了")];
         assert_eq!(
             body.matches("frame.push((sym, class))").count(),
             1,
@@ -34608,12 +34802,10 @@ mod tests {
     #[test]
     fn d434_copy_elision_has_one_seat_and_runs_after_the_binding_question() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         assert_eq!(
-            code.matches(concat!("fn elision_source_from_", "prvalue(")).count(),
+            code.matches(concat!("fn elision_source_from_", "prvalue("))
+                .count(),
             1,
             "D434/D559: 认「可省略的同类 prvalue」那一问只许有一座"
         );
@@ -34631,8 +34823,10 @@ mod tests {
         let at = code
             .find(concat!("fn plan_ctor_", "args("))
             .expect("D434: 找不到构造决议那一条圈");
-        let body =
-            &code[at..at + code[at..].find("\n    fn ").expect("D434: 找不到那一条圈的结尾")];
+        let body = &code[at..at
+            + code[at..]
+                .find("\n    fn ")
+                .expect("D434: 找不到那一条圈的结尾")];
         let coerce = body
             .find(concat!("self.coerce_ctor_", "args("))
             .expect("D434: 绑定之问的落点不见了");
@@ -34677,35 +34871,38 @@ mod tests {
     #[test]
     fn d632_automatic_array_destruction_has_one_question_one_expansion() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         assert_eq!(
-            code.matches(concat!("fn automatic_object_dtor_", "class(")).count(),
+            code.matches(concat!("fn automatic_object_dtor_", "class("))
+                .count(),
             1,
             "D632: 「这一枚自动对象要不要毁、按哪一类毁」只许一座"
         );
         assert_eq!(
-            code.matches(concat!("Self::automatic_object_dtor_", "class(")).count(),
+            code.matches(concat!("Self::automatic_object_dtor_", "class("))
+                .count(),
             2,
             "D632: 读者只许两处 —— 那座自己的递归 + 析构名单那一份读源"
         );
         assert_eq!(
-            code.matches(concat!("fn build_slot_dtor_", "stmts(")).count(),
+            code.matches(concat!("fn build_slot_dtor_", "stmts("))
+                .count(),
             1,
             "D632: 数组怎么展开只许一座"
         );
         assert_eq!(
-            code.matches(concat!("self.build_slot_dtor_", "stmts(")).count(),
+            code.matches(concat!("self.build_slot_dtor_", "stmts("))
+                .count(),
             2,
             "D632: 使用点只许两处 —— 那座自己 (多维递归) + `build_dtor_stmts`"
         );
         let at = code
             .find(concat!("fn build_dtor_", "stmts("))
             .expect("D632: 找不到析构语句那一圈");
-        let body =
-            &code[at..at + code[at..].find("\n    fn ").expect("D632: 那一圈的结尾不见了")];
+        let body = &code[at..at
+            + code[at..]
+                .find("\n    fn ")
+                .expect("D632: 那一圈的结尾不见了")];
         assert_eq!(
             body.matches("HirExprKind::Destroy").count(),
             0,
@@ -34730,24 +34927,17 @@ mod tests {
     #[test]
     fn d647_d649_condition_temps_are_owned_by_the_control_flow() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         for (what, needle) in [
             ("条件那一圈新建的临时量那一问", concat!("fn condition_exit_", "stmts(")),
-            ("前后各拍一份快照", concat!("fn class_typed_local_symbols(", )),
+            ("前后各拍一份快照", "fn class_typed_local_symbols("),
             ("只从析构名单退那一座", concat!("fn retire_condition_", "temps(")),
         ] {
-            assert_eq!(
-                code.matches(needle).count(),
-                1,
-                "D647/D649: {what} 只许有一座"
-            );
+            assert_eq!(code.matches(needle).count(), 1, "D647/D649: {what} 只许有一座");
         }
         for (what, needle) in [
-            ("交付那一问的读者", concat!("self.condition_exit_stmts(", )),
-            ("快照的读者", concat!("self.class_typed_local_symbols(", )),
+            ("交付那一问的读者", "self.condition_exit_stmts("),
+            ("快照的读者", "self.class_typed_local_symbols("),
         ] {
             assert_eq!(
                 code.matches(needle).count(),
@@ -34756,7 +34946,8 @@ mod tests {
             );
         }
         assert_eq!(
-            code.matches(concat!("self.retire_condition_", "temps(")).count(),
+            code.matches(concat!("self.retire_condition_", "temps("))
+                .count(),
             1,
             "D647/D649: 退析构名单只许在交付那一圈里发生一次"
         );
@@ -34768,7 +34959,10 @@ mod tests {
         let at = code
             .find(concat!("fn condition_exit_", "stmts("))
             .expect("D647/D649: 找不到交付那一圈");
-        let body = &code[at..at + code[at..].find("\n    fn ").expect("D647/D649: 那一圈的结尾不见了")];
+        let body = &code[at..at
+            + code[at..]
+                .find("\n    fn ")
+                .expect("D647/D649: 那一圈的结尾不见了")];
         assert_eq!(
             body.matches("frame.push((sym, class))").count(),
             0,
@@ -34798,10 +34992,7 @@ mod tests {
     #[test]
     fn d650_for_init_frame_sits_under_the_loop_boundary() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         let start = code
             .find("进入 for 作用域")
             .expect("D650: 找不到 `for` 那一条臂的入口");
@@ -34847,17 +35038,15 @@ mod tests {
     #[test]
     fn d652_qualified_lookup_has_one_seat_while_the_two_questions_stay_separate() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         assert_eq!(
             code.matches("fn resolve_qualified_syms(").count(),
             1,
             "D652: 限定路径的查找只许有一座"
         );
         assert_eq!(
-            code.matches("self.resolve_qualified_syms(path, name)?").count(),
+            code.matches("self.resolve_qualified_syms(path, name)?")
+                .count(),
             2,
             "D652: 这座只许两读者 —— 值语境那一臂与不求值语境那一臂各一"
         );
@@ -34903,22 +35092,19 @@ mod tests {
         // ② 仍拒：同一枚名字写在**值语境**里，那一问照旧要问
         let value = "struct C { int v; };\nint d652_val () { return C::v; }\n";
         let err = hir_of_src(value).expect_err("D652: `C::v` 当值用必须仍被拒 (g++ 同形拒)");
-        assert!(
-            err.contains("'v' is not a value"),
-            "D652: 值语境那一问被搬走了，实得: {err}"
-        );
+        assert!(err.contains("'v' is not a value"), "D652: 值语境那一问被搬走了，实得: {err}");
         // ③ 新增拒：类型名不是表达式（本站那一臂若不问就成了过收）
         let type_name = "struct N { struct Inner { int x; }; };\ntypedef decltype (N::Inner) t;\nint d652_ty () { t z; return z.x; }\n";
-        let err = hir_of_src(type_name)
-            .expect_err("D652: `decltype (类型名)` 必须拒 (g++: argument to 'decltype' must be an expression)");
+        let err = hir_of_src(type_name).expect_err(
+            "D652: `decltype (类型名)` 必须拒 (g++: argument to 'decltype' must be an expression)",
+        );
         assert!(
             err.contains("argument to 'decltype' must be an expression"),
             "D652: 缺了「类型名不是表达式」这一问，实得: {err}"
         );
         // ④ 新增拒：重载集合在不求值语境里按歧义拒，不许「取第一枚」
         let overload = "struct O { int f (int); double f (double); };\ntypedef decltype (O::f) t;\nint d652_ov () { t z = 0; return (int) z; }\n";
-        let err =
-            hir_of_src(overload).expect_err("D652: 重载集合必须拒 (g++ 同形拒，同侧不同句)");
+        let err = hir_of_src(overload).expect_err("D652: 重载集合必须拒 (g++ 同形拒，同侧不同句)");
         assert!(
             err.contains("resolves to 2 candidates"),
             "D652: 重载集合被按「取第一枚」宽容收下 = 静默错值, 实得: {err}"
@@ -35098,10 +35284,7 @@ mod tests {
         ] {
             let got = d674_decltype_type(op)
                 .unwrap_or_else(|e| panic!("D674: `decltype ({op})` 必须折得出来, 实得: {e}"));
-            assert_eq!(
-                got, want,
-                "D674: `decltype ({op})` 折成的类型不对 (期望 {want})"
-            );
+            assert_eq!(got, want, "D674: `decltype ({op})` 折成的类型不对 (期望 {want})");
         }
         // ⑤ 反向件：末操作数是**类型名**时那一问照旧要问 —— 本站的 `Comma` 臂递归进
         //   末操作数，于是 D652 那一条拒绝在新支上同样成立（绕过去就是过收）。
@@ -35163,8 +35346,7 @@ mod tests {
             let err = hir_of_src(src)
                 .expect_err(&format!("D674: {what} 必须拒 (g++ 同侧拒，本站剥了就成过收)"));
             assert!(
-                err.contains("which is not a class or enumeration type")
-                    && err.contains(&folded),
+                err.contains("which is not a class or enumeration type") && err.contains(folded),
                 "D674: {what} 的拒绝没说出前缀折成了什么 (期望提到 {folded}), 实得: {err}"
             );
         }
@@ -35176,10 +35358,7 @@ mod tests {
     #[test]
     fn d674_decltype_prefix_question_does_not_reuse_the_peeling_seat() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         let seat_start = code
             .find("fn decltype_prefix_class_symbol(")
             .expect("D674: 前缀那座还在");
@@ -35203,10 +35382,7 @@ mod tests {
     #[test]
     fn d674_decltype_value_category_asks_the_single_lvalue_seat() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         let seat_start = code
             .find("fn decl_type_of_expr(")
             .expect("D674: decl_type_of_expr 这座还在");
@@ -35244,18 +35420,12 @@ mod tests {
     #[test]
     fn d517_qualified_not_a_value_rejections_spell_their_use_site() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         for (what, needle) in [
             ("限定访问的「不是值」", "format!(\"'{}' is not a value\""),
             ("限定访问的「是类型」", "'{}' is a type, not a value"),
             ("模板 id 的「不是值」", "template ident '{}' is not a value"),
-            (
-                "tpl 静态访问的「不是值」",
-                "tpl static access '{}::{}' is not a value",
-            ),
+            ("tpl 静态访问的「不是值」", "tpl static access '{}::{}' is not a value"),
         ] {
             assert_eq!(
                 code.matches(needle).count(),
@@ -35289,12 +35459,10 @@ mod tests {
     #[test]
     fn d631_d646_caller_keeps_the_argument_temporary() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         assert_eq!(
-            code.matches(concat!("release_callee_owned_", "class_arg")).count(),
+            code.matches(concat!("release_callee_owned_", "class_arg"))
+                .count(),
             0,
             "D646: 「载体归被调方销毁」那座与它的三处使用点必须整条消失，漏一处就少一条析构"
         );
@@ -35305,22 +35473,18 @@ mod tests {
              不是折掉的那些，混进那一座就把 `D434` 的读数翻回去"
         );
         for (what, needle) in [
-            ("边界那一问", concat!("fn statement_ends_full_expression(", )),
-            ("延展那一问", concat!("fn declares_reference_local_since(", )),
-            ("结果载体那一问", concat!("fn returned_result_carrier(", )),
-            ("新增符号那一份 diff", concat!("fn scope_variable_symbol_ids(", )),
+            ("边界那一问", "fn statement_ends_full_expression("),
+            ("延展那一问", "fn declares_reference_local_since("),
+            ("结果载体那一问", "fn returned_result_carrier("),
+            ("新增符号那一份 diff", "fn scope_variable_symbol_ids("),
         ] {
-            assert_eq!(
-                code.matches(needle).count(),
-                1,
-                "D646: {what} 只许有一座"
-            );
+            assert_eq!(code.matches(needle).count(), 1, "D646: {what} 只许有一座");
         }
         for (what, needle) in [
-            ("边界那一问", concat!("self.statement_ends_full_expression(", )),
-            ("延展那一问", concat!("self.declares_reference_local_since(", )),
-            ("结果载体那一问", concat!("self.returned_result_carrier(", )),
-            ("新增符号那一份 diff", concat!("self.scope_variable_symbol_ids(", )),
+            ("边界那一问", "self.statement_ends_full_expression("),
+            ("延展那一问", "self.declares_reference_local_since("),
+            ("结果载体那一问", "self.returned_result_carrier("),
+            ("新增符号那一份 diff", "self.scope_variable_symbol_ids("),
         ] {
             assert_eq!(
                 code.matches(needle).count(),
@@ -35351,42 +35515,45 @@ mod tests {
     #[test]
     fn d634_returned_parameter_has_one_value_category_reading() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         assert_eq!(
             code.matches(concat!("enum CtorValue", "Category")).count(),
             1,
             "D634: 值类别读数只许有一个种类"
         );
         assert_eq!(
-            code.matches(concat!("CtorValueCategory::As", "Written)?")).count(),
+            code.matches(concat!("CtorValueCategory::As", "Written)?"))
+                .count(),
             2,
             "D634: 既有两处调用方的读数逐字不变（`coerce_ctor_args` 与 `plan_ctor_args`）"
         );
         assert_eq!(
-            code.matches(concat!("CtorValueCategory::As", "Rvalue)")).count(),
+            code.matches(concat!("CtorValueCategory::As", "Rvalue)"))
+                .count(),
             1,
             "D634: `AsRvalue` 只许由返回那一座交付产生；散出去就成了第二份选人判据"
         );
         assert_eq!(
-            code.matches(concat!("fn materialize_returned_", "result_object(")).count(),
+            code.matches(concat!("fn materialize_returned_", "result_object("))
+                .count(),
             1,
             "D634: 结果对象那座交付只许有一座"
         );
         assert_eq!(
-            code.matches(concat!(".materialize_returned_result_", "object(eid)?")).count(),
+            code.matches(concat!(".materialize_returned_result_", "object(eid)?"))
+                .count(),
             1,
             "D634: 使用点只许一处（`build_return` 的非 NRVO 那一支）"
         );
         assert_eq!(
-            code.matches(concat!("fn is_automatic_object_", "symbol(")).count(),
+            code.matches(concat!("fn is_automatic_object_", "symbol("))
+                .count(),
             1,
             "D634: 「这个名字在不在 [class.copy.elision]/3 名单上」只许有一座判据"
         );
         assert_eq!(
-            code.matches(concat!("self.is_automatic_object_", "symbol(sym)")).count(),
+            code.matches(concat!("self.is_automatic_object_", "symbol(sym)"))
+                .count(),
             2,
             "D634: 名单判据只许两处读数（按值名字、左值引用名字）"
         );
@@ -35398,44 +35565,49 @@ mod tests {
     #[test]
     fn d635_parameter_cv_has_one_registration_seat_and_one_binding_reading() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         assert_eq!(
             code.matches(concat!("pty.peel_top_", "cv()")).count(),
             1,
             "D635: 形参顶层 cv 只许在 `convert_param_ty` 那一座剥取一次"
         );
         assert_eq!(
-            code.matches(concat!("self.pending_param_", "cv.push(")).count(),
+            code.matches(concat!("self.pending_param_", "cv.push("))
+                .count(),
             1,
             "D635: 登记点只许一处"
         );
         assert_eq!(
-            code.matches(concat!("std::mem::take(&mut self.pending_param_", "cv)")).count(),
+            code.matches(concat!("std::mem::take(&mut self.pending_param_", "cv)"))
+                .count(),
             1,
             "D635: 消费点只许一处（`build_function` 入口，`deduce_ret` 同一条纪律）"
         );
         assert_eq!(
-            code.matches(concat!("self.mark_object_const(", "pid,")).count(),
+            code.matches(concat!("self.mark_object_const(", "pid,"))
+                .count(),
             1,
             "D635: 落点复用既有那两座 `mark_object_*`，不新造第二位承载"
         );
         assert_eq!(
-            code.matches(concat!("fn ctor_first_param_", "binds(")).count(),
+            code.matches(concat!("fn ctor_first_param_", "binds("))
+                .count(),
             1,
             "D635: 「首形参接不接得住」只许有一座问法"
         );
         assert_eq!(
-            code.matches(concat!("self.ctor_first_param_", "binds(")).count(),
+            code.matches(concat!("self.ctor_first_param_", "binds("))
+                .count(),
             3,
             "D635: 使用点只许三处 —— `pick_ctor_of_kind` 的 identity 偏好 + D553 的两处换人"
         );
         let at = code
             .find(concat!("fn ctor_first_param_", "binds("))
             .expect("D635: 找不到那座问法");
-        let body = &code[at..at + code[at..].find("\n    fn ").expect("D635: 问法的结尾不见了")];
+        let body = &code[at..at
+            + code[at..]
+                .find("\n    fn ")
+                .expect("D635: 问法的结尾不见了")];
         assert_eq!(
             body.matches(concat!("to_cv.covers(", "src_cv)")).count(),
             2,
@@ -35453,16 +35625,13 @@ mod tests {
     #[test]
     fn d559_call_return_elision_reads_one_table_and_excludes_params() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         for (what, needle, want) in [
             ("按值返回那一问的定义", concat!("fn value_returned_", "class("), 1),
             ("NRVO 那一问的定义", concat!("fn named_return_is_result_", "object("), 1),
             // `D634` 补第三问: 交回按值形参那一座也要问「这条函数是不是按值返回这个类」
             // —— 它问的是**构造**那一轴, 与上面两问（省略判据）同读一份表、不是第二份判据。
-            ("按值返回那张表只被问三次", concat!("self.value_returned_", "class("), 3),            ("落存储只有一座出口", concat!("HirExprKind::CopyElidedInit { class: class", ), 1),
+            ("按值返回那张表只被问三次", concat!("self.value_returned_", "class("), 3),
         ] {
             assert_eq!(
                 code.matches(needle).count(),
@@ -35471,11 +35640,23 @@ mod tests {
                 code.matches(needle).count()
             );
         }
+        // 写入点显式携带 `class:`，读取臂用字段简写；按非空白 token 只数写入形状,
+        // 不让 rustfmt 展开结构模式后把唯一的落存储出口漏掉。
+        let compact: String = code.split_whitespace().collect();
+        assert_eq!(
+            compact
+                .matches("HirExprKind::CopyElidedInit{class:")
+                .count(),
+            1,
+            "D559: 落存储只有一座出口"
+        );
         let at = code
             .find(concat!("fn named_return_is_result_", "object("))
             .expect("D559: 找不到 NRVO 那一问");
-        let body =
-            &code[at..at + code[at..].find("\n    }\n").expect("D559: 找不到 NRVO 那一问的结尾")];
+        let body = &code[at..at
+            + code[at..]
+                .find("\n    }\n")
+                .expect("D559: 找不到 NRVO 那一问的结尾")];
         assert!(
             body.contains(concat!("self.current_fn_", "params")),
             "D559: NRVO 必须显式排除形参 —— g++ 对 `P id (P x) {{ return x; }}` 实测仍发一次移动"
@@ -35493,10 +35674,7 @@ mod tests {
     #[test]
     fn d625_elided_init_has_two_consumers_one_node_writer_one_delivery() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         for (what, needle, want) in [
             ("认形那一问的定义", concat!("fn elision_source_from_", "prvalue("), 1),
             ("mem-init/`new` 那一圈的消费口", concat!("fn value_returned_init_", "src("), 1),
@@ -35524,7 +35702,8 @@ mod tests {
             "D627: 「数基类个数」那道门槛整座作废, 不许再立第二次"
         );
         assert_eq!(
-            code.matches(concat!("self.base_subobject_", "addr(")).count(),
+            code.matches(concat!("self.base_subobject_", "addr("))
+                .count(),
             2,
             "D627: 子对象**地址**那一座只许两处读者 —— `base_subobject_place` 那层壳 + 折叠那一座"
         );
@@ -35544,7 +35723,8 @@ mod tests {
             "D627: 「虚基那一格答不出地址」那层壳随门槛一起退场, 不许再立 —— 它在就有人能在构造期问出没有 vptr 的对象"
         );
         assert_eq!(
-            code.matches(concat!("self.base_subobject_", "place(")).count(),
+            code.matches(concat!("self.base_subobject_", "place("))
+                .count(),
             2,
             "D627: 左值位那一壳仍只两处读者（初始化子对象表 / 基类值初始化）"
         );
@@ -35553,8 +35733,10 @@ mod tests {
         let at = code
             .find(concat!("fn build_ctor_initiali", "zers("))
             .expect("D627: 找不到构造初始化器那一段");
-        let body =
-            &code[at..at + code[at..].find("\n    fn ").expect("D627: 那一段的结尾不见了")];
+        let body = &code[at..at
+            + code[at..]
+                .find("\n    fn ")
+                .expect("D627: 那一段的结尾不见了")];
         let entry = body
             .find(concat!("place: this_at_", "entry"))
             .expect("D627: 构造器入口那次 vptr 写不见了 —— 虚基折叠会在没有 vptr 的对象上读 vbtable（实测 rc=139）");
@@ -35575,12 +35757,16 @@ mod tests {
             .next()
             .unwrap_or("");
         assert_eq!(
-            lower.matches(concat!("fn store_elided_result_", "into(")).count(),
+            lower
+                .matches(concat!("fn store_elided_result_", "into("))
+                .count(),
             1,
             "D625: 交付那一座只许有一份实现"
         );
         assert_eq!(
-            lower.matches(concat!("self.store_elided_result_", "into(")).count(),
+            lower
+                .matches(concat!("self.store_elided_result_", "into("))
+                .count(),
             3,
             "D625: 三个落点（place 表达式 / 分配的指针 / placement 的地址）共读同一座交付"
         );
@@ -35603,12 +35789,10 @@ mod tests {
     #[test]
     fn d553_rvalue_ref_binding_has_one_rule_one_reading_and_six_readers() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         assert_eq!(
-            code.matches(concat!("fn ref_bind_value_category_", "error(")).count(),
+            code.matches(concat!("fn ref_bind_value_category_", "error("))
+                .count(),
             1,
             "D553: 值类别那一问只许有一座"
         );
@@ -35640,8 +35824,7 @@ mod tests {
         );
         // 赋值结果的左值性住在唯一那张表里, 不在引用那一圈复写。
         assert_eq!(
-            code
-                .matches(concat!("K::Assign { .. } | ", "K::CompoundAssign { .. } => true"))
+            code.matches(concat!("K::Assign { .. } | ", "K::CompoundAssign { .. } => true"))
                 .count(),
             1,
             "D553: [expr.ass]/1 那一格只许在 `hir_expr_is_lvalue` 那张表里写一次"
@@ -35659,7 +35842,8 @@ mod tests {
             "D553: 解引用/前缀自增的左值性只许登记一次 (漏掉 `UnaryOp` 的 `Deref` 会把 `on (*pi)` 换成假拒)"
         );
         assert_eq!(
-            code.matches(concat!("crate::cpp::hir::UnaryOp::", "PostInc")).count(),
+            code.matches(concat!("crate::cpp::hir::UnaryOp::", "PostInc"))
+                .count(),
             0,
             "D553: 后缀自增的结果是 prvalue, 不许混进这一格 (归 `D522`)"
         );
@@ -35668,8 +35852,10 @@ mod tests {
         let at = code
             .find(concat!("fn ref_bind_value_category_", "error("))
             .expect("D553: 找不到值类别那一座");
-        let body =
-            &code[at..at + code[at..].find("\n    fn ").expect("D553: 找不到那一座的结尾")];
+        let body = &code[at..at
+            + code[at..]
+                .find("\n    fn ")
+                .expect("D553: 找不到那一座的结尾")];
         assert!(
             body.contains(concat!(
                 "nonconst_lref_rejects_",
@@ -35682,12 +35868,14 @@ mod tests {
             "D553: 规则不许在诊断端复写 (`const` 那一支的判据只许住在 `nonconst_lref_rejects_rvalue`)"
         );
         assert_eq!(
-            code.matches(concat!("fn nonconst_lref_rejects_", "rvalue(")).count(),
+            code.matches(concat!("fn nonconst_lref_rejects_", "rvalue("))
+                .count(),
             1,
             "D553: 「非 const 左值引用不接右值」这条规则只许有一座"
         );
         assert_eq!(
-            code.matches(concat!("nonconst_lref_rejects_", "rvalue(")).count(),
+            code.matches(concat!("nonconst_lref_rejects_", "rvalue("))
+                .count(),
             3,
             "D553: 一座 + 两个读者 (诊断端 / 转换构造可行性端)"
         );
@@ -35697,12 +35885,14 @@ mod tests {
         // 当左值 ⇒ `TA b (TA (1))` (g++ `0`) 选出 `TA (TA&)` 再被本站硬拒 = 假拒;
         // 而根本不问这一格的转换构造可行性筛把 `WS w = 5;` (`WS (int&)`, g++ 硬拒) 判成可行 = 过收。
         assert_eq!(
-            code.matches(concat!("fn bind_source_is_", "lvalue(")).count(),
+            code.matches(concat!("fn bind_source_is_", "lvalue("))
+                .count(),
             1,
             "D553: 绑定端的值类别读数只许有一座"
         );
         assert_eq!(
-            code.matches(concat!("let is_lvalue = self.bind_source_is_", "lvalue(")).count()
+            code.matches(concat!("let is_lvalue = self.bind_source_is_", "lvalue("))
+                .count()
                 + code
                     .matches(concat!(
                         "CtorValueCategory::AsWritten => self.bind_source_is_",
@@ -35715,7 +35905,8 @@ mod tests {
              问句仍是同一座, 少算这一处就是少了一个读者"
         );
         assert_eq!(
-            code.matches(concat!("self.ref_bind_source_is_", "lvalue(")).count(),
+            code.matches(concat!("self.ref_bind_source_is_", "lvalue("))
+                .count(),
             2,
             "D553: 求值端那座只许被绑定端那一座读 (逗号式递归 + 一处落点), 使用点不许各自去问"
         );
@@ -35730,18 +35921,17 @@ mod tests {
     #[test]
     fn d551_alias_cv_has_one_inserter_used_by_both_registration_paths() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         let parser = include_str!("parser.rs");
         assert_eq!(
-            code.matches(concat!("fn record_alias_symbol_", "cv(")).count(),
+            code.matches(concat!("fn record_alias_symbol_", "cv("))
+                .count(),
             1,
             "D551: 别名 cv 那一对位的接入点只许有一座"
         );
         assert_eq!(
-            code.matches(concat!("self.record_alias_symbol_", "cv(")).count(),
+            code.matches(concat!("self.record_alias_symbol_", "cv("))
+                .count(),
             2,
             "D551: 两条登记路 (命名作用域 / 块作用域) 都要经这座, 少一条就是那一形过收"
         );
@@ -35756,7 +35946,8 @@ mod tests {
             "D551: 写入必须走 `mark_object_*` 那两座"
         );
         assert!(
-            !body.contains(concat!("s.is_const ", "=")) && !body.contains(concat!("s.is_volatile ", "=")),
+            !body.contains(concat!("s.is_const ", "="))
+                && !body.contains(concat!("s.is_volatile ", "=")),
             "D551: 不许在座里直接改符号字段 (那是第二份接入器)"
         );
         // parser 那一头: 块作用域 typedef 的负载带 cv, 判据只许一座。
@@ -35773,7 +35964,9 @@ mod tests {
             "D551: 「有层级时体顶层 cv 不成立」那一判据只许有一座"
         );
         assert_eq!(
-            parser.matches(concat!("Self::typedef_", "body_cv(")).count(),
+            parser
+                .matches(concat!("Self::typedef_", "body_cv("))
+                .count(),
             1,
             "D551: 单 declarator 那一格用这座 (多 declarator 那格走 `layers.is_empty()`)"
         );
@@ -35793,12 +35986,10 @@ mod tests {
     #[test]
     fn d552_this_cv_question_has_one_seat_and_two_use_points() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         assert_eq!(
-            code.matches(concat!("fn this_cv_binding_", "error(")).count(),
+            code.matches(concat!("fn this_cv_binding_", "error("))
+                .count(),
             1,
             "D552: `this` 那一问只许有一座"
         );
@@ -35819,11 +36010,7 @@ mod tests {
             );
         }
         assert_eq!(
-            code
-                .matches(concat!(
-                    "passing '{}' as 'this' argument discards ",
-                    "qualifiers"
-                ))
+            code.matches(concat!("passing '{}' as 'this' argument discards ", "qualifiers"))
                 .count(),
             1,
             "D552: 这一句 gcc 原文只许有一处拼写"
@@ -35835,7 +36022,8 @@ mod tests {
             "D552: 「`&obj` 往里走一层」只许有一座"
         );
         assert_eq!(
-            code.matches(concat!("fn this_slot_through_", "member(")).count(),
+            code.matches(concat!("fn this_slot_through_", "member("))
+                .count(),
             1,
             "D552: 「穿过成员那一格交回」只许有一座"
         );
@@ -35845,7 +36033,10 @@ mod tests {
         // 截到**函数自身的收尾** (四格缩进的 `}`) 为止: 座里每一条 `return` 都是八格收尾,
         // 所以第一条就是本座的结尾 —— 用 `\n    fn ` 会把下一座的文档注释一起算进来,
         // 而那篇注释里正写着「不许改用」的那位名字。
-        let body = &code[at..at + code[at..].find("\n    }\n").expect("D552: 找不到那一座的结尾")];
+        let body = &code[at..at
+            + code[at..]
+                .find("\n    }\n")
+                .expect("D552: 找不到那一座的结尾")];
         assert!(
             body.contains(concat!("let slot = self.this_object_", "slot(object)")),
             "D552: 对象那一格必须先往里走一层 (`MethodRef` 的 object 写的是 `&obj`)"
@@ -35877,25 +36068,25 @@ mod tests {
     #[test]
     fn d536_write_side_reuses_the_same_cv_judge() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         let def_at = |name: &str| -> usize { code.matches(&format!("fn {name}(")).count() };
         assert_eq!(def_at(concat!("const_", "derived_write_target")), 1, "D536: 那一问只许有一座");
         assert_eq!(
-            code.matches(concat!("self.const_derived_", "write_target(lhs)")).count(),
+            code.matches(concat!("self.const_derived_", "write_target(lhs)"))
+                .count(),
             1,
             "D536: 使用点只许在 `const_write_target` 的回退位一处 (两处各问一遍就会分岔)"
         );
         assert_eq!(
-            code.matches(concat!("self.", "const_write_target(")).count(),
+            code.matches(concat!("self.", "const_write_target("))
+                .count(),
             2,
             "D536: 写入口仍是赋值与自增/自减两处 (`D380` 立的位置不许散开)"
         );
         // 真源: 派生那一格问的是同一座 `object_top_cv`, 且只问 const
         assert_eq!(
-            code.matches(concat!("if !self.object_top_", "cv(lhs).is_const")).count(),
+            code.matches(concat!("if !self.object_top_", "cv(lhs).is_const"))
+                .count(),
             1,
             "D536: 写侧只许从 `object_top_cv` 取值 —— 与绑定问同一份事实"
         );
@@ -35932,7 +36123,7 @@ mod tests {
         assert_eq!(def_at(concat!("write_location_", "name")), 1, "D536: 那一格的名字只许有一座");
         for needle in [
             concat!("HirExprKind::", "Dereference(i) => format!(\"*"),
-            concat!("HirExprKind::AddressOf(i) => format!(\"&"),
+            "HirExprKind::AddressOf(i) => format!(\"&",
             concat!("HirExprKind::", "FieldAccess { object, field }"),
         ] {
             assert!(code.contains(needle), "D536: 文案要认得这一格的形状 (`{needle}`)");
@@ -36014,10 +36205,9 @@ mod tests {
         ] {
             match hir_of_src(src) {
                 Ok(()) => panic!("D382②: {what} 必须拒 (g++ 同形拒)"),
-                Err(e) => assert!(
-                    e.contains("read-only"),
-                    "D382②: {what} 的拒绝要点出只读, 实得: {e}"
-                ),
+                Err(e) => {
+                    assert!(e.contains("read-only"), "D382②: {what} 的拒绝要点出只读, 实得: {e}")
+                },
             }
         }
     }
@@ -36091,10 +36281,7 @@ mod tests {
     #[test]
     fn d574_array_element_receiver_keeps_the_index_slot() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         let body_of = |name: &str| -> &str {
             let at = code
                 .find(&format!("fn {name}("))
@@ -36107,7 +36294,8 @@ mod tests {
             "D574: 取址只许有一座实现, 两条入口 (源码级 / 隐式 this) 共用"
         );
         assert_eq!(
-            code.matches(concat!("self.build_receiver_addr", "(")).count(),
+            code.matches(concat!("self.build_receiver_addr", "("))
+                .count(),
             1,
             "D574: 隐式 this 的取址只许在对象成员调用那一处"
         );
@@ -36128,9 +36316,7 @@ mod tests {
         );
         // 第二问: 下标臂只借 `object_top_cv` 的 const 一位, 不另拼基数规则
         assert!(
-            code.contains(concat!(
-                "HirExprKind::Index { .. } => self.object_top_cv(object).is_const"
-            )),
+            code.contains("HirExprKind::Index { .. } => self.object_top_cv(object).is_const"),
             "D574: `expr_is_const_object` 的下标臂必须交回 `object_top_cv`"
         );
         // 第三问: `*数组` 的两座读法各有一条数组臂
@@ -36149,15 +36335,15 @@ mod tests {
     #[test]
     fn d535_alias_cv_has_one_carrier_one_synthesiser_and_four_declaration_sites() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         let parser = include_str!("parser.rs");
         let def_at = |name: &str| -> usize { code.matches(&format!("fn {name}(")).count() };
-        for f in
-            [concat!("alias_", "body_cv"), concat!("alias_", "object_cv"), concat!("alias_", "referent_cv"), concat!("declared_", "object_cv")]
-        {
+        for f in [
+            concat!("alias_", "body_cv"),
+            concat!("alias_", "object_cv"),
+            concat!("alias_", "referent_cv"),
+            concat!("declared_", "object_cv"),
+        ] {
             assert_eq!(def_at(f), 1, "D535: `{f}` 只许有一份定义");
         }
         // 承载: 事实只从别名符号那一对位读一次, 两个方向各自包一层
@@ -36168,13 +36354,15 @@ mod tests {
         );
         // 合成判据: 四个对象登记位共用同一座
         assert_eq!(
-            code.matches(concat!("self.declared_", "object_cv(")).count(),
+            code.matches(concat!("self.declared_", "object_cv("))
+                .count(),
             4,
             "D535: 块内普通局部 / 块内 static / 命名作用域 / 类内成员四个登记位都要经这一座"
         );
         // 所指那一格的桥: 三处 (指针 / 左值引用 / 右值引用), 且只并进既有的 `to_cv`
         assert_eq!(
-            code.matches(concat!("to_cv.union_with(self.alias_", "referent_cv(t))")).count(),
+            code.matches(concat!("to_cv.union_with(self.alias_", "referent_cv(t))"))
+                .count(),
             3,
             "D535: `*` / `&` / `&&` 三条桥都要把别名的 cv 并进 `to_cv` (少一条就是那一形过收)"
         );
@@ -36189,13 +36377,18 @@ mod tests {
         );
         // 承载的**源头**在 parser: 别名声明要把体顶层 cv 交下来 (两条拼法: typedef / using)
         assert_eq!(
-            parser.matches(concat!("let body_", "cv = self.take_type_top_cv();")).count(),
+            parser
+                .matches(concat!("let body_", "cv = self.take_type_top_cv();"))
+                .count(),
             2,
             "D535: `typedef … ;` 与 `using … = …;` 两条别名路都要取走体的顶层 cv"
         );
         assert_eq!(
             parser
-                .matches(concat!("body_cv: if d.layers.", "is_empty() { body_cv } else { CvBits::NONE }"))
+                .matches(concat!(
+                    "body_cv: if d.layers.",
+                    "is_empty() { body_cv } else { CvBits::NONE }"
+                ))
                 .count(),
             1,
             "D535: 有 `*`/`&` 层时这一位归所指、无层时才归别名自身 —— 只许这一处判"
@@ -36227,30 +36420,23 @@ mod tests {
     #[test]
     fn d534_object_cv_has_one_carrier_one_judge_and_two_use_points() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
-        let def_at = |name: &str| -> usize {
-            code.matches(&format!("fn {name}(")).count()
-        };
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
+        let def_at = |name: &str| -> usize { code.matches(&format!("fn {name}(")).count() };
         assert_eq!(
             def_at(concat!("object_top", "_cv")),
             1,
             "D534: 「这一格带什么顶层 cv」只许有一份定义"
         );
+        assert_eq!(def_at(concat!("ref_bind_cv", "_error")), 1, "D534: 绑定那一问只许有一份定义");
         assert_eq!(
-            def_at(concat!("ref_bind_cv", "_error")),
-            1,
-            "D534: 绑定那一问只许有一份定义"
-        );
-        assert_eq!(
-            code.matches(concat!("self.ref_bind_cv_error(", "src, target)")).count(),
+            code.matches(concat!("self.ref_bind_cv_error(", "src, target)"))
+                .count(),
             1,
             "D534: 绑定使用点只许在 `coerce_to` 一处"
         );
         assert_eq!(
-            code.matches(concat!("self.ref_bind_cv_error(", "arg, param)")).count(),
+            code.matches(concat!("self.ref_bind_cv_error(", "arg, param)"))
+                .count(),
             1,
             "D534: 可行性使用点只许在 `candidate_cv_viable` 一处 (选定之前先筛)"
         );
@@ -36279,7 +36465,10 @@ mod tests {
             "D534: 不许把指针的所指 cv 提到自己这一格 —— 实测在 `gengtype-parse` 上换红一枚本来就过的 TU"
         );
         assert!(
-            !code.contains(concat!("denoted_object_cv(&pointee).union_with", "(self.object_top_cv(operand_id))")),
+            !code.contains(concat!(
+                "denoted_object_cv(&pointee).union_with",
+                "(self.object_top_cv(operand_id))"
+            )),
             "D534: 取址那一位只取被取址那一格自己的限定, 不再并指点类型内部的 cv"
         );
         assert!(
@@ -36320,7 +36509,8 @@ mod tests {
         // 于是那一格的限定在 AST 里根本不存在 (实测登记处读到 cv=(false,false))。
         let ps = include_str!("parser.rs");
         assert_eq!(
-            ps.matches(concat!("CppDecl::MemberVar { ", "is_volatile, .. }")).count(),
+            ps.matches(concat!("CppDecl::MemberVar { ", "is_volatile, .. }"))
+                .count(),
             1,
             "D534: 类体前缀 volatile 必须把限定回到**数据成员**产物上 (只此一处)"
         );
@@ -36401,10 +36591,7 @@ static_assert(!__is_standard_layout(Repeated), \"repeated base\");\n";
                 false,
             ),
             (MangleType::Array(Box::new(MangleType::Int), 4), true),
-            (
-                MangleType::Array(Box::new(class("Derived")), 4),
-                false,
-            ),
+            (MangleType::Array(Box::new(class("Derived")), 4), false),
             (MangleType::Void, false),
         ];
         for (ty, want) in cases {
@@ -36425,10 +36612,7 @@ static_assert(!__is_standard_layout(Repeated), \"repeated base\");\n";
             .expect_err("incomplete types must not be guessed");
         assert!(err.contains("complete type"), "{err}");
         let err = sema
-            .trait_value(
-                TraitKind::IsStandardLayout,
-                &CxxType::Dependent("T".to_string()),
-            )
+            .trait_value(TraitKind::IsStandardLayout, &CxxType::Dependent("T".to_string()))
             .expect_err("dependent types must stay unresolved");
         assert!(err.contains("dependent type"), "{err}");
 
@@ -36470,9 +36654,8 @@ static_assert(!__is_standard_layout(Repeated), \"repeated base\");\n";
     #[test]
     fn d412_ctor_feasibility_gate_has_one_source_and_all_rings_listed() {
         let src = include_str!("sema.rs");
-        // 计数只在**生产代码**那一段里做。本测试自己的圈表字面量也含
-        // `self.require_ctor_entity(`，整文件计数会把表里那六枚连同本断言一起算进来
-        // （实测 13 = 6 真调用点 + 6 表内字面量 + 1 本断言），门禁就变成一句空话。
+        // 计数只在**生产代码**那一段里做；本测试自身的 include_str! 与断言文本
+        // 不能充当架构读数。
         let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         // 拆词: 本测试自己的源码也在 `include_str!` 里, 整词会数到本行那一枚。
         let def_needle = concat!("fn require_ctor_", "entity(");
@@ -36484,47 +36667,38 @@ static_assert(!__is_standard_layout(Repeated), \"repeated base\");\n";
         );
         // 全部消费圈。**表长必须等于实际调用点数** —— `D457(b)` 补委托那一圈、`D459` 让
         // 声明那一圈接进决议端时, 两处都只写了注释, 于是「加了一圈而不登记」没有门禁;
-        // 现在少一条或多一条都当场红。
-        let entity_rings: [(&str, &str); 6] = [
-            ("成员", "self.require_ctor_entity(c, ctor, &args, &format!(\"member '"),
-            (
-                "直基类",
-                "self.require_ctor_entity(base.class, ctor, &args, &format!(\"base '",
-            ),
-            (
-                "虚基类",
-                "self.require_ctor_entity(vb, ctor, &args, &format!(\"virtual base '",
-            ),
-            (
-                "new 单对象",
-                "self.require_ctor_entity(c, ctor, &hir_args, \"new-expression\")",
-            ),
-            (
-                "new 数组元素",
-                "self.require_ctor_entity(c, None, &[], \"array element initialization\")",
-            ),
-            (
-                "委托构造",
-                "self.require_ctor_entity(class_id, ctor, &args, \"delegating constructor\")",
-            ),
+        // 现在少一条或多一条都当场红。调用参数被 rustfmt 拆行后, 不改数完整字面句,
+        // 而是把每个调用与其固定的实参/报文 token 对上。
+        let calls: Vec<&str> = code
+            .split("self.require_ctor_entity(")
+            .skip(1)
+            .map(|rest| rest.split('?').next().unwrap_or(rest))
+            .collect();
+        let entity_rings: [(&str, &[&str]); 6] = [
+            ("成员", &["c,", "ctor,", "&args,", "\"member '"]),
+            ("直基类", &["base.class,", "ctor,", "&args,", "\"base '"]),
+            ("虚基类", &["vb,", "ctor,", "&args,", "\"virtual base '"]),
+            ("new 单对象", &["c,", "ctor,", "&hir_args,", "\"new-expression\""]),
+            ("new 数组元素", &["c,", "None,", "&[],", "\"array element initialization\""]),
+            ("委托构造", &["class_id,", "ctor,", "&args,", "\"delegating constructor\""]),
         ];
-        for (ring, needle) in entity_rings {
-            let hits = code.matches(needle).count();
+        for (ring, needles) in entity_rings {
+            let hits = calls
+                .iter()
+                .filter(|call| needles.iter().all(|needle| call.contains(needle)))
+                .count();
             assert_eq!(
                 hits, 1,
                 "D412: {ring}那一圈必须恰好问一次这份门 (判据不另立一份, 也不许有两问), \
-                 实际 `{needle}` 出现 {hits} 次"
+                 实际匹配 {needles:?} 的调用有 {hits} 次"
             );
         }
-        // 表上那六枚 needle 字面量本身也含 `self.require_ctor_entity(`，
-        // 所以计数只在 `code` 那一段里做 (本断言自己不算: 它是拆词写的)。
-        let call_needle = concat!("self.require_ctor_", "entity(");
         assert_eq!(
-            code.matches(call_needle).count(),
+            calls.len(),
             entity_rings.len(),
             "D412: 圈表与调用点必须逐名对上; 实际调用点 {} 枚 / 表上 {} 枚 —— \
              新增一圈要同时写进表, 不许留一份不登记的判据",
-            code.matches(call_needle).count(),
+            calls.len(),
             entity_rings.len()
         );
         // D427: 这一问的新半边（「候选必须收下写出来的实参」）也归同一份门，措辞也只有一份。
@@ -36552,7 +36726,9 @@ static_assert(!__is_standard_layout(Repeated), \"repeated base\");\n";
             "D427: 表达式那一圈也要用同一份措辞真源, 不许自己拼句子"
         );
         assert_eq!(
-            viable_body.matches("no matching function for call to").count(),
+            viable_body
+                .matches("no matching function for call to")
+                .count(),
             0,
             "D427: `require_viable_ctor` 的函数体里不许再出现第二份文案"
         );
@@ -36577,7 +36753,8 @@ static_assert(!__is_standard_layout(Repeated), \"repeated base\");\n";
     /// 「不具名」一起存: 它不抬升记录对齐 (GCC `update_alignment_for_field`)。
     #[test]
     fn d193_sema_records_bitfield_widths() {
-        let src = b"struct T { unsigned int a : 1; unsigned int b : 3; int : 4; unsigned char s; };\n";
+        let src =
+            b"struct T { unsigned int a : 1; unsigned int b : 3; int : 4; unsigned char s; };\n";
         let mut p = crate::cpp::parser::CppParser::new(src, "t.cpp");
         let decls = p.parse_top_level().unwrap();
         let mut sema = Sema::new();
@@ -36587,12 +36764,7 @@ static_assert(!__is_standard_layout(Repeated), \"repeated base\");\n";
             .iter()
             .enumerate()
             .filter(|(_, s)| matches!(s.kind, CxxSymbolKind::Field))
-            .map(|(i, s)| {
-                (
-                    s.name.clone(),
-                    sema.bitfield_of(crate::cpp::sema::SymbolId(i)),
-                )
-            })
+            .map(|(i, s)| (s.name.clone(), sema.bitfield_of(crate::cpp::sema::SymbolId(i))))
             .collect();
         r.unwrap_or_else(|e| panic!("build_hir 失败: {e}"));
         let want: Vec<(&str, Option<(u32, bool)>)> = vec![
@@ -36606,14 +36778,9 @@ static_assert(!__is_standard_layout(Repeated), \"repeated base\");\n";
                 .iter()
                 .find(|(n, _)| *n == name)
                 .unwrap_or_else(|| panic!("没有字段符号 {name}: {rows:?}"));
-            assert_eq!(
-                found.1.map(|m| (m.width, m.named)),
-                w,
-                "字段 {name} 的位域元信息"
-            );
+            assert_eq!(found.1.map(|m| (m.width, m.named)), w, "字段 {name} 的位域元信息");
         }
     }
-
 
     // --- D175: 链接性三档模型 ([basic.link] => ELF `st_bind`) ---
 
@@ -36649,11 +36816,7 @@ static_assert(!__is_standard_layout(Repeated), \"repeated base\");\n";
     /// 这里会先翻红, 而不是等到链接期出现「同一函数在某些 TU 是 `T`、某些是 `W`」。
     fn d175_linkage_of(src: &str, name: &str) -> CxxLinkage {
         let all = d175_fn_linkages(src);
-        let hits: Vec<_> = all
-            .iter()
-            .filter(|(n, _)| n == name)
-            .cloned()
-            .collect();
+        let hits: Vec<_> = all.iter().filter(|(n, _)| n == name).cloned().collect();
         assert!(
             !hits.is_empty(),
             "`{name}` 没有登记任何函数符号 (全表 {all:?}); 说明这条声明没有走到 \
@@ -36661,10 +36824,7 @@ static_assert(!__is_standard_layout(Repeated), \"repeated base\");\n";
         );
         let first = hits[0].1;
         for (n, l) in &hits {
-            assert_eq!(
-                *l, first,
-                "同名函数符号 `{n}` 的链接性没收敛成一个值: {hits:?}"
-            );
+            assert_eq!(*l, first, "同名函数符号 `{n}` 的链接性没收敛成一个值: {hits:?}");
         }
         first
     }
@@ -36707,10 +36867,7 @@ static_assert(!__is_standard_layout(Repeated), \"repeated base\");\n";
             "显式 `inline` = 模糊链接 ([dcl.fct.spec]/4)"
         );
         assert_eq!(
-            d175_linkage_of(
-                "static inline int both(int x) { return x + 1; }",
-                "both"
-            ),
+            d175_linkage_of("static inline int both(int x) { return x + 1; }", "both"),
             CxxLinkage::Internal,
             "`static inline` 里内部链接优先 ([basic.link]/6: 任一声明写 `static`, \
              整个名字就是内部链接, 哪怕别处写成 `inline`)"
@@ -36892,7 +37049,10 @@ struct W { int v; W() { v = 1; } };
         let nonconst_p = CxxType::ptr(Box::new(s.clone()));
         let const_p = CxxType::ptr_cv(CvBits::CONST, Box::new(s.clone()));
         // 同一个类型 = Exact。
-        assert_eq!(rank_param_arg(&nonconst_p, &nonconst_p, false, None, None), ParamArgRank::Exact);
+        assert_eq!(
+            rank_param_arg(&nonconst_p, &nonconst_p, false, None, None),
+            ParamArgRank::Exact
+        );
         assert_eq!(rank_param_arg(&const_p, &const_p, false, None, None), ParamArgRank::Exact);
         // 形参多一层 const = 标准隐式转换 ([conv.qual]), 单独成档。
         assert_eq!(rank_param_arg(&const_p, &nonconst_p, false, None, None), ParamArgRank::Qualify);
@@ -36902,7 +37062,7 @@ struct W { int v; W() { v = 1; } };
         let i = CxxType::Integer {
             bits: 32,
             signed: false,
-                    kind: IntKind::canonical(32, false),
+            kind: IntKind::canonical(32, false),
         };
         let ci = CxxType::ptr_cv(CvBits::CONST, Box::new(i));
         assert_eq!(rank_param_arg(&ci, &const_p, false, None, None), ParamArgRank::Inexact);
@@ -36913,18 +37073,9 @@ struct W { int v; W() { v = 1; } };
         use ParamArgRank::{Exact, Inexact, Qualify};
         let exact_then_inexact = [Exact, Inexact];
         let qualify_then_inexact = [Qualify, Inexact];
-        assert!(conversion_ranks_not_worse(
-            &exact_then_inexact,
-            &qualify_then_inexact
-        ));
-        assert!(!conversion_ranks_not_worse(
-            &qualify_then_inexact,
-            &exact_then_inexact
-        ));
-        assert!(!conversion_ranks_not_worse(
-            &exact_then_inexact,
-            &[Inexact, Exact]
-        ));
+        assert!(conversion_ranks_not_worse(&exact_then_inexact, &qualify_then_inexact));
+        assert!(!conversion_ranks_not_worse(&qualify_then_inexact, &exact_then_inexact));
+        assert!(!conversion_ranks_not_worse(&exact_then_inexact, &[Inexact, Exact]));
         assert!(!conversion_ranks_not_worse(&exact_then_inexact, &[Exact]));
     }
 
@@ -36938,12 +37089,12 @@ struct W { int v; W() { v = 1; } };
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         let j = CxxType::Integer {
             bits: 64,
             signed: true,
-                    kind: IntKind::canonical(64, true),
+            kind: IntKind::canonical(64, true),
         };
         let ref_to_class = CxxType::lref(Box::new(s.clone()));
         // 形参是类 (引用或按值) 而实参不是类 ⇒ 必须经转换构造 ([over.match.ctor]/2)。
@@ -37024,14 +37175,16 @@ struct W { int v; W() { v = 1; } };
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         assert_eq!(
             rank_candidate_params(
                 &[plain_p.clone(), const_p.clone()],
                 &[plain_p.clone(), plain_p.clone()],
-                &[false, false], &[]
-            , None),
+                &[false, false],
+                &[],
+                None
+            ),
             ParamArgRank::Qualify
         );
         // 任一元不是 Exact/Qualify 就把整条拖到 Inexact。
@@ -37039,24 +37192,34 @@ struct W { int v; W() { v = 1; } };
             rank_candidate_params(
                 &[const_p.clone(), plain_p.clone()],
                 &[plain_p.clone(), i.clone()],
-                &[false, false], &[]
-            , None),
+                &[false, false],
+                &[],
+                None
+            ),
             ParamArgRank::Inexact
         );
         assert_eq!(
-            rank_candidate_params(&[plain_p.clone()], &[i.clone()], &[false], &[], None),
+            rank_candidate_params(
+                std::slice::from_ref(&plain_p),
+                std::slice::from_ref(&i),
+                &[false],
+                &[],
+                None
+            ),
             ParamArgRank::Inexact
         );
         assert_eq!(
-            rank_candidate_params(&[plain_p.clone()], &[], &[], &[], None),
+            rank_candidate_params(std::slice::from_ref(&plain_p), &[], &[], &[], None),
             ParamArgRank::Inexact
         );
         assert_eq!(
             rank_candidate_params(
                 &[plain_p.clone(), const_p.clone()],
                 &[plain_p.clone(), const_p.clone()],
-                &[false, false], &[]
-            , None),
+                &[false, false],
+                &[],
+                None
+            ),
             ParamArgRank::Exact
         );
     }
@@ -37099,31 +37262,61 @@ struct W { int v; W() { v = 1; } };
         let scalar = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         let copy_p = CxxType::lref_cv(CvBits::CONST, Box::new(obj.clone()));
         let move_p = CxxType::rref(Box::new(obj.clone()));
         let i_p = scalar.clone();
         // 单实参: 左值 -> 拷贝 Exact、移动 Inexact、标量 Inexact。
         assert_eq!(
-            rank_candidate_params(&[copy_p.clone()], &[obj.clone()], &[true], &[], None),
+            rank_candidate_params(
+                std::slice::from_ref(&copy_p),
+                std::slice::from_ref(&obj),
+                &[true],
+                &[],
+                None
+            ),
             ParamArgRank::Exact
         );
         assert_eq!(
-            rank_candidate_params(&[move_p.clone()], &[obj.clone()], &[true], &[], None),
+            rank_candidate_params(
+                std::slice::from_ref(&move_p),
+                std::slice::from_ref(&obj),
+                &[true],
+                &[],
+                None
+            ),
             ParamArgRank::Inexact
         );
         assert_eq!(
-            rank_candidate_params(&[i_p.clone()], &[obj.clone()], &[true], &[], None),
+            rank_candidate_params(
+                std::slice::from_ref(&i_p),
+                std::slice::from_ref(&obj),
+                &[true],
+                &[],
+                None
+            ),
             ParamArgRank::Inexact
         );
         // 单实参: 右值 -> 移动 Exact、拷贝 Inexact (互斥保证移动仍胜拷贝)。
         assert_eq!(
-            rank_candidate_params(&[move_p.clone()], &[obj.clone()], &[false], &[], None),
+            rank_candidate_params(
+                std::slice::from_ref(&move_p),
+                std::slice::from_ref(&obj),
+                &[false],
+                &[],
+                None
+            ),
             ParamArgRank::Exact
         );
         assert_eq!(
-            rank_candidate_params(&[copy_p.clone()], &[obj.clone()], &[false], &[], None),
+            rank_candidate_params(
+                std::slice::from_ref(&copy_p),
+                std::slice::from_ref(&obj),
+                &[false],
+                &[],
+                None
+            ),
             ParamArgRank::Inexact
         );
     }
@@ -37196,18 +37389,38 @@ struct W { int v; W() { v = 1; } };
     /// 整表就回落到 Inexact, 「同元数取第一枚」就会按声明序抢而不是按 identity 抢。
     #[test]
     fn d413_the_rvalue_identity_is_what_beats_the_arity_fallback() {
-        let i = CxxType::Integer { bits: 32, signed: true, kind: IntKind::canonical(32, true) };
-        let l = CxxType::Integer { bits: 64, signed: true, kind: IntKind::canonical(64, true) };
+        let i = CxxType::Integer {
+            bits: 32,
+            signed: true,
+            kind: IntKind::canonical(32, true),
+        };
+        let l = CxxType::Integer {
+            bits: 64,
+            signed: true,
+            kind: IntKind::canonical(64, true),
+        };
         // 一枚 `<long>` 先入表, 一枚 `<int>` 后入表 —— 若无 identity, 「同元数取第一枚」会挑 `<long>`。
         let first_p = CxxType::lref_cv(CvBits::CONST, Box::new(l.clone()));
         let second_p = CxxType::lref_cv(CvBits::CONST, Box::new(i.clone()));
         assert_eq!(
-            rank_candidate_params(&[first_p.clone()], &[i.clone()], &[false], &[], None),
+            rank_candidate_params(
+                std::slice::from_ref(&first_p),
+                std::slice::from_ref(&i),
+                &[false],
+                &[],
+                None
+            ),
             ParamArgRank::Inexact,
             "D413③: `<long>` 形参对 `int` 右值不能拿到 Exact (要落宽容回退才算红)"
         );
         assert_eq!(
-            rank_candidate_params(&[second_p.clone()], &[i.clone()], &[false], &[], None),
+            rank_candidate_params(
+                std::slice::from_ref(&second_p),
+                std::slice::from_ref(&i),
+                &[false],
+                &[],
+                None
+            ),
             ParamArgRank::Exact,
             "D413③: 本站这一臂要让 `<int>` 形参对 `int` 右值拿 Exact, 严格匹配才有得挑"
         );
@@ -37273,7 +37486,7 @@ struct W { int v; W() { v = 1; } };
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         let ip = CxxType::ptr(Box::new(i.clone()));
         // 指针初值配 `auto *`: decay 后即变量类型
@@ -37291,7 +37504,7 @@ struct W { int v; W() { v = 1; } };
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         // 反护栏: 非指针初值配 `auto *` → None (调用点干净拒绝, 绝不静默给错类型)
         assert_eq!(Sema::auto_deduce_ptr_ty(&i, 1), None);
@@ -37393,7 +37606,8 @@ struct W { int v; W() { v = 1; } };
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-            .. }
+                ..
+            }
         ));
 
         // (2) 反护栏: 前向遍**不得**登记枚举常量 —— 常量值仍由第二遍 `register_enum`
@@ -37545,10 +37759,7 @@ struct W { int v; W() { v = 1; } };
     #[test]
     fn d598_one_source_for_the_nonfixed_underlying() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         assert_eq!(
             code.matches("fn nonfixed_enum_underlying(").count(),
             1,
@@ -37561,7 +37772,8 @@ struct W { int v; W() { v = 1; } };
         );
         // 旧的无条件路径不许回来: `enum_underlying_type` 仍只服务「写了 enum-base」那一族。
         assert_eq!(
-            code.matches("let underlying_ty = match underlying {").count(),
+            code.matches("let underlying_ty = match underlying {")
+                .count(),
             1,
             "D598: 底层类型的三分岔 (书写 / scoped 固定 / 按值推) 只许在 register_enum 一处收口"
         );
@@ -37586,10 +37798,7 @@ struct W { int v; W() { v = 1; } };
             Some(CxxType::Enum(id)) => id,
             other => panic!("D597: `A::W2` 应是 `CxxType::Enum`, 实为 {other:?}"),
         };
-        assert_ne!(
-            w1, w2,
-            "D597: 两枚成员枚举若都折成整数就再没有区别 (重载对塌成一枚)"
-        );
+        assert_ne!(w1, w2, "D597: 两枚成员枚举若都折成整数就再没有区别 (重载对塌成一枚)");
         // 反向件①：别名拼写走同一函数, 修枚那一臂不许把绿的别名那一臂带坏。
         assert_eq!(
             sema.resolve_nested_type_name("A", "T"),
@@ -37598,10 +37807,7 @@ struct W { int v; W() { v = 1; } };
         );
         // 反向件②：嵌套类那一臂照旧给 `Class`。
         assert!(
-            matches!(
-                sema.resolve_nested_type_name("A", "In"),
-                Some(CxxType::Class(_))
-            ),
+            matches!(sema.resolve_nested_type_name("A", "In"), Some(CxxType::Class(_))),
             "D597: 成员类名仍应给 `CxxType::Class`"
         );
         // 守卫件：底层整数仍在枚符号的 `ty` 上 —— `D492` 立的唯一真源没被挪走,
@@ -37632,9 +37838,7 @@ struct W { int v; W() { v = 1; } };
         let mut names: Vec<String> = pair
             .symbols()
             .iter()
-            .filter(|s| {
-                s.name == "mm" && matches!(s.kind, CxxSymbolKind::Function)
-            })
+            .filter(|s| s.name == "mm" && matches!(s.kind, CxxSymbolKind::Function))
             .map(|s| crate::cpp::lower_ir::symbol_link_name(pair.symbols(), s))
             .collect();
         names.sort();
@@ -37685,9 +37889,7 @@ struct W { int v; W() { v = 1; } };
     #[test]
     fn d600_member_alias_hoists_its_own_target() {
         // 本义件①：别名指向本类嵌套类 —— 字段类型必须是那枚类, 不是别名名猜出来的东西。
-        let cls = build_sema_from_src(
-            "struct A { struct N { int a; }; typedef N t; t f; };\n",
-        );
+        let cls = build_sema_from_src("struct A { struct N { int a; }; typedef N t; t f; };\n");
         let field_ty = |sema: &Sema, fname: &str| -> CxxType {
             sema.symbols()
                 .iter()
@@ -37760,24 +37962,14 @@ struct W { int v; W() { v = 1; } };
             &MangleType::ptr(Box::new(MangleType::Class("N".into()))),
             &mut any,
         );
-        assert_eq!(
-            any.join(">"),
-            "N".to_string(),
-            "D600: 任意深度那条要穿过指针（名字身份）"
-        );
+        assert_eq!(any.join(">"), "N".to_string(), "D600: 任意深度那条要穿过指针（名字身份）");
 
         // 守卫件①：声明顺序在命名空间作用域**仍是意义** —— 别名闭合不许把这条也放开。
         let late = hir_of_src("struct A { B b; };\nstruct B { int a; };\n");
-        assert!(
-            late.is_err(),
-            "D600: 后置的命名空间类名按值使用必须仍被拒, 实得 {late:?}"
-        );
+        assert!(late.is_err(), "D600: 后置的命名空间类名按值使用必须仍被拒, 实得 {late:?}");
         // 守卫件②：按值自环仍拒（抬起判据放宽后这条最容易漏）。
         let cycle = hir_of_src("struct A { A a; };\n");
-        assert!(
-            cycle.is_err(),
-            "D600: 按值自环必须仍是硬错, 实得 {cycle:?}"
-        );
+        assert!(cycle.is_err(), "D600: 按值自环必须仍是硬错, 实得 {cycle:?}");
         // 守卫件③：只经指针用嵌套类时, 嵌套体的编译时机不变。
         hir_of_src(
             "struct Outer { struct Inner { int f (Outer o) { return o.priv_; } }; typedef Inner* t; t p; int priv_; };\n",
@@ -37810,11 +38002,7 @@ struct W { int v; W() { v = 1; } };
                 "成员别名前置登记（预跑 + 0c 共用一座）",
             ),
         ] {
-            assert_eq!(
-                code.matches(call).count(),
-                1,
-                "D600: {where_} 的候选集必须恰好闭合一次"
-            );
+            assert_eq!(code.matches(call).count(), 1, "D600: {where_} 的候选集必须恰好闭合一次");
         }
         // D608: 第 0b 遍曾有三份之一 —— `enum_refd` 候选集 + 它的别名闭合。那条「有非静态
         // 字段用这枚枚名」的判据被整条删掉后, 本遍不再有候选集可闭合, 所以这里从三形减到
@@ -37847,11 +38035,7 @@ struct W { int v; W() { v = 1; } };
         let (e14, e13) = (enum_id("E14"), enum_id("E13"));
         // 本义件：这枚枚的枚量在这枚枚的范围里，值也对。
         let z = sema.enumerators_of_enum(e14, "z");
-        assert_eq!(
-            z.len(),
-            1,
-            "D601: `E14::z` 的查找范围必须有且只有那一枚枚量"
-        );
+        assert_eq!(z.len(), 1, "D601: `E14::z` 的查找范围必须有且只有那一枚枚量");
         assert_eq!(
             sema.enum_constant_values.get(&z[0]).copied(),
             Some(4),
@@ -37921,11 +38105,7 @@ struct W { int v; W() { v = 1; } };
             .expect("D601: 类内枚未登记")
             .id;
         let syms = dup.enumerators_of_enum(e14, "dup");
-        assert_eq!(
-            syms.len(),
-            1,
-            "D601: 同名枚量分处两枚枚，范围里只许剩本枚那一枚"
-        );
+        assert_eq!(syms.len(), 1, "D601: 同名枚量分处两枚枚，范围里只许剩本枚那一枚");
         assert_eq!(
             dup.enum_constant_values.get(&syms[0]).copied(),
             Some(4),
@@ -37947,10 +38127,7 @@ struct W { int v; W() { v = 1; } };
         );
         // 收口半边：范围只许有一座定义、一处使用（第二份判据就是本站的成因）。
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         assert_eq!(
             code.matches("fn enumerators_of_enum(").count(),
             1,
@@ -37975,10 +38152,7 @@ struct W { int v; W() { v = 1; } };
         // `build_expr` 里），所以本件钉的**事实没变、住处变了一级**：枚的身份必须由这座
         // 记下，而值语境那一臂只能经由这座到达它。两件事各钉一次 —— 搬回去或另抄一份都会红。
         let arm: String = code[at..].chars().take(9000).collect();
-        assert!(
-            arm.contains("final_enum = Some(sym.id)"),
-            "D601: 枚那一臂要记下枚的身份"
-        );
+        assert!(arm.contains("final_enum = Some(sym.id)"), "D601: 枚那一臂要记下枚的身份");
         assert!(
             arm.contains("final_class = None"),
             "D601: 枚接管末段时基类链入口必须一起清掉（枚量不沿继承找）"
@@ -38059,7 +38233,11 @@ struct W { int v; W() { v = 1; } };
             None,
             "D605: 取值范围由枚的身份圈定 ⇒ `E14::m` 不许顶替"
         );
-        assert_eq!(wrong.scoped_enumerator_value("E13", "m"), Some(3), "D605: 同一写法换成它自己的枚量要通");
+        assert_eq!(
+            wrong.scoped_enumerator_value("E13", "m"),
+            Some(3),
+            "D605: 同一写法换成它自己的枚量要通"
+        );
         assert_eq!(wrong.scoped_enumerator_value("E14", "m"), None, "D605: 守卫不许退化成按名回退");
     }
 
@@ -38110,13 +38288,10 @@ struct W { int v; W() { v = 1; } };
             .split("\n    fn ")
             .next()
             .unwrap_or_default();
+        // 方法链可被 rustfmt 拆行；数桥名即可, 生产段仍保证它在 sema 侧。
+        assert_eq!(count("const_in_owner_chain("), 1, "D611: 代答入口在 sema 侧只有一处");
         assert_eq!(
-            count("self.templates.const_in_owner_chain("),
-            1,
-            "D611: 代答入口在 sema 侧只有一处"
-        );
-        assert_eq!(
-            seam.split("self.templates.const_in_owner_chain(").count() - 1,
+            seam.split("const_in_owner_chain(").count() - 1,
             1,
             "D611: 代答就住在 `scoped_enumerator_value` 里, 不许在别处再挂一份"
         );
@@ -38154,7 +38329,11 @@ struct W { int v; W() { v = 1; } };
             ("相对限定名拼成的裸名", CppExpr::Ident("E14::oz".into()), true),
             ("模板形参名", CppExpr::Ident("V".into()), false),
             ("普通裸名", CppExpr::Ident("n".into()), false),
-            ("既有那一形 (QualifiedAccess)", CppExpr::QualifiedAccess(vec!["A".into()], "m".into()), true),
+            (
+                "既有那一形 (QualifiedAccess)",
+                CppExpr::QualifiedAccess(vec!["A".into()], "m".into()),
+                true,
+            ),
         ] {
             assert_eq!(
                 Sema::is_qual_const_shape(&node),
@@ -38170,7 +38349,8 @@ struct W { int v; W() { v = 1; } };
         let after = at + "fn build_class_members(".len();
         let next = code[after..]
             .find("fn build_class_member(")
-            .expect("D603: 单条成员的构建入口紧随其后") + after;
+            .expect("D603: 单条成员的构建入口紧随其后")
+            + after;
         let body = &code[at..next];
         let drain = body
             .find("self.finish_pending_static_const_folds();")
@@ -38183,7 +38363,8 @@ struct W { int v; W() { v = 1; } };
             "D603: 重折必须排在第 3 遍 (建函数体) 之前, 实测 drain={drain} bodies={bodies}"
         );
         assert_eq!(
-            body.matches("self.finish_pending_static_const_folds();").count(),
+            body.matches("self.finish_pending_static_const_folds();")
+                .count(),
             1,
             "D603: 这一圈里那一遍只许跑一次 (多一处就是第二套收敛口径)"
         );
@@ -38320,10 +38501,7 @@ struct W { int v; W() { v = 1; } };
         );
 
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         assert_eq!(
             code.matches("fn resolve_written_scope(").count(),
             1,
@@ -38337,15 +38515,15 @@ struct W { int v; W() { v = 1; } };
         let at = code
             .find("fn fold_int_const_qual_at(")
             .expect("D609: 带包围类的折叠入口要在原地");
-        let body = &code[at..code[at..].find("    fn fold_int_const(").expect("D609: 折叠之后仍是那条只要值口径") + at];
+        let body = &code[at..code[at..]
+            .find("    fn fold_int_const(")
+            .expect("D609: 折叠之后仍是那条只要值口径")
+            + at];
         assert!(
             body.contains("self.class_constant_member(cs, n, 0)"),
             "D609: 基类链那一层必须问既有那座 (与 `Base::k` 同一座), 不许再抄一份上溯"
         );
-        assert!(
-            !body.contains(".bases"),
-            "D609: 折叠里不许出现第二份基类链走法"
-        );
+        assert!(!body.contains(".bases"), "D609: 折叠里不许出现第二份基类链走法");
         // 读取口那句「这里能不能就地折成字面量」只许有一座判据, 三个使用点共用
         // (裸名 `Ident` / 限定访问 / `decltype` 限定名)。`D609` 落地时正是这座被判据
         // 混着答了一次: 命名作用域的 `const int` 进了表, 三个读取口就把它当无存储的
@@ -38384,9 +38562,8 @@ struct W { int v; W() { v = 1; } };
     /// 被上游取代的补救式重折也不许回来。
     #[test]
     fn d608_member_enums_are_registered_before_their_owner_class_folds_consts() {
-        let bare = build_sema_from_src(
-            "struct A { enum E { e = 3 }; static const int sv = (int) e; };\n",
-        );
+        let bare =
+            build_sema_from_src("struct A { enum E { e = 3 }; static const int sv = (int) e; };\n");
         let sv = bare
             .symbols()
             .iter()
@@ -38427,10 +38604,7 @@ struct W { int v; W() { v = 1; } };
                 let sv = dup
                     .symbols()
                     .iter()
-                    .find(|s| {
-                        s.name == "sv"
-                            && s.owner == Some(owner)
-                    })
+                    .find(|s| s.name == "sv" && s.owner == Some(owner))
                     .unwrap_or_else(|| panic!("D608: `{owner_name}` 自己的成员未登记"))
                     .id;
                 dup.class_const_value(sv)
@@ -38464,12 +38638,16 @@ struct W { int v; W() { v = 1; } };
                 .symbols()
                 .iter()
                 .filter(|s| {
-                    matches!(s.kind, CxxSymbolKind::EnumConstant) && (s.name == "a" || s.name == "b")
+                    matches!(s.kind, CxxSymbolKind::EnumConstant)
+                        && (s.name == "a" || s.name == "b")
                 })
                 .map(|s| {
                     (
                         s.name.clone(),
-                        sema.enum_constant_values.get(&s.id).copied().unwrap_or(-999),
+                        sema.enum_constant_values
+                            .get(&s.id)
+                            .copied()
+                            .unwrap_or(-999),
                     )
                 })
                 .collect();
@@ -38506,10 +38684,7 @@ struct W { int v; W() { v = 1; } };
         }
 
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         let at = code
             .find("fn build_class_members(")
             .expect("D608: 类成员构建仍要有这一座");
@@ -38534,7 +38709,8 @@ struct W { int v; W() { v = 1; } };
             "D608: 第 3 遍跳过「已前置登记」要按**成员位置** —— 匿名枚的占位名 `_anon` 同类全同，名字不是身份"
         );
         assert!(
-            !body.contains("hoisted_enums.contains(name)") && !body.contains("hoisted.contains(&inner.name)"),
+            !body.contains("hoisted_enums.contains(name)")
+                && !body.contains("hoisted.contains(&inner.name)"),
             "D608: 按名跳过的两份判据不许回来"
         );
         assert!(
@@ -38548,10 +38724,7 @@ struct W { int v; W() { v = 1; } };
     #[test]
     fn d605_fold_asks_enum_identity_not_a_second_name_search() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         let at = code
             .find("fn scoped_enumerator_value(")
             .expect("D605: 枚名限定的取值仍要有这一座");
@@ -38621,7 +38794,8 @@ struct U { E m; };
                 CxxType::Integer {
                     bits: 8,
                     signed: false,
-                .. }
+                    ..
+                }
             )),
             "顶层 `enum E : unsigned char` 的底层宽度不得被类内同名枚举改写"
         );
@@ -38636,7 +38810,8 @@ struct U { E m; };
                 CxxType::Integer {
                     bits: 32,
                     signed: false,
-                .. }
+                    ..
+                }
             )),
             "类内 `enum E` 的底层应按非固定族规则登记在自己的类作用域"
         );
@@ -38664,7 +38839,8 @@ struct U { E m; };
                 CxxType::Integer {
                     bits: 8,
                     signed: false,
-                .. }
+                    ..
+                }
             ),
             "U::m 应按外层 E 的 unsigned char 布局, 不得被类内同名枚举污染成 int: {:?}",
             m_underlying
@@ -38728,7 +38904,8 @@ struct U { E m; };
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                .. }
+                    ..
+                }
             ),
             "D594: 前向登记的底层整数应是默认 int, 实得 {:?}",
             fwd.ty
@@ -38754,7 +38931,10 @@ struct U { E m; };
              判歧义 = 把本站修好的解析退回 `unknown class type`"
         );
         assert_eq!(
-            full.symbols().iter().filter(|s| s.name == "k_small").count(),
+            full.symbols()
+                .iter()
+                .filter(|s| s.name == "k_small")
+                .count(),
             1,
             "D594: 枚举常量应恰好一枚 (由正式遍登记)"
         );
@@ -38934,10 +39114,7 @@ enum EC : u64 { C0, C1 };
             ("struct A { A a; };", &["incomplete type 'A'", "按值递归"]),
             // 2) 经由本类正在定义的嵌套类 (g++ 报在 `B` 里的 `A a;`; dcc 看得见的那一格
             //    是 `A` 的字段 `b` —— 建 `B` 时 `A` 的字段表还是空的, 图上没有边)
-            (
-                "struct A { struct B { A a; } b; };",
-                &["incomplete type 'A'", "按值递归"],
-            ),
+            ("struct A { struct B { A a; } b; };", &["incomplete type 'A'", "按值递归"]),
             // 3) 两个类的互按值: 既有判据 (B 在 A 之后才定义 ⇒ 当场不完整) 本来就拦得住,
             //    这里防的是它被 D449 的推迟分支放行。
             (
@@ -38985,7 +39162,7 @@ struct E { A a; C c; Node n; };
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         let ip = CxxType::ptr(Box::new(i.clone()));
         // libcpp `line-map.cc:2246` 的真实形状: `operator[]` 返回 `T * const &`,
@@ -39015,7 +39192,7 @@ struct E { A a; C c; Node n; };
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         let ip = CxxType::ptr(Box::new(i.clone()));
         assert_eq!(classify_deref_base(&ip), DerefBase::Pointer(i.clone()));
@@ -39042,7 +39219,7 @@ struct E { A a; C c; Node n; };
             classify_deref_base(&CxxType::lref(Box::new(CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             }))),
             DerefBase::NotDereferenceable
         );
@@ -39058,7 +39235,7 @@ struct E { A a; C c; Node n; };
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         let ip = CxxType::ptr(Box::new(i.clone()));
         assert_eq!(
@@ -39084,7 +39261,7 @@ struct E { A a; C c; Node n; };
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 };
                 n
             ],
@@ -39173,7 +39350,7 @@ struct E { A a; C c; Node n; };
         let i32ty = || CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
 
         // 末尾 `...`
@@ -39266,7 +39443,7 @@ struct E { A a; C c; Node n; };
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
             Access::Public,
         );
@@ -39277,7 +39454,7 @@ struct E { A a; C c; Node n; };
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
             Access::Public,
         );
@@ -39305,7 +39482,7 @@ struct E { A a; C c; Node n; };
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
             Access::Private,
         );
@@ -39318,19 +39495,20 @@ struct E { A a; C c; Node n; };
         let t = CxxType::lref(Box::new(CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         }));
         assert!(matches!(
             t.remove_reference(),
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-            .. }
+                ..
+            }
         ));
         let t2 = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         assert_eq!(t2.remove_reference(), &t2);
     }
@@ -39390,7 +39568,7 @@ struct E { A a; C c; Node n; };
                     is_static: false,
                     init: None,
                     bit_width: None,
-                    },
+                },
                 CppDecl::MemberFn {
                     is_pure_virtual: false,
                     is_inline: false,
@@ -39430,7 +39608,7 @@ struct E { A a; C c; Node n; };
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             }
         );
     }
@@ -39765,8 +39943,9 @@ struct E { A a; C c; Node n; };
                         init: Some(CppExpr::IntLit(0)),
                         is_volatile: false,
                         is_const: false,
-                    
-         qual_path: None,},
+
+                        qual_path: None,
+                    },
                     CppStmt::For {
                         init: Some(Box::new(CppStmt::Expr(CppExpr::BinOp(
                             BinOpKind::Assign,
@@ -39857,7 +40036,7 @@ struct E { A a; C c; Node n; };
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
             Access::Public,
         );
@@ -39893,7 +40072,7 @@ struct E { A a; C c; Node n; };
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
             Access::Public,
         );
@@ -39913,7 +40092,7 @@ struct E { A a; C c; Node n; };
             CxxType::Integer {
                 bits: 64,
                 signed: true,
-                            kind: IntKind::canonical(64, true),
+                kind: IntKind::canonical(64, true),
             },
             Access::Public,
         );
@@ -39938,7 +40117,7 @@ struct E { A a; C c; Node n; };
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
             Access::Public,
         );
@@ -39953,7 +40132,7 @@ struct E { A a; C c; Node n; };
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
             Access::Public,
         );
@@ -39999,7 +40178,7 @@ struct E { A a; C c; Node n; };
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
             Access::Public,
         );
@@ -40014,7 +40193,7 @@ struct E { A a; C c; Node n; };
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
             Access::Public,
         );
@@ -40072,7 +40251,7 @@ struct E { A a; C c; Node n; };
                         is_static: false,
                         init: None,
                         bit_width: None,
-                        },
+                    },
                     CppDecl::Ctor {
                         is_ctor_template: false,
                         is_defaulted: false,
@@ -40114,7 +40293,7 @@ struct E { A a; C c; Node n; };
                         init: None,
                         bit_width: None,
                         align: Vec::new(),
-                        },
+                    },
                     CppDecl::Ctor {
                         is_ctor_template: false,
                         is_defaulted: false,
@@ -40193,7 +40372,7 @@ struct E { A a; C c; Node n; };
                     is_static: false,
                     init: None,
                     bit_width: None,
-                    },
+                },
                 CppDecl::Ctor {
                     is_ctor_template: false,
                     is_defaulted: false,
@@ -40258,7 +40437,7 @@ struct E { A a; C c; Node n; };
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
         )];
         let inits: Vec<CppCtorInit> = vec![];
@@ -40303,7 +40482,7 @@ struct E { A a; C c; Node n; };
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
         )];
         // 初始化列表含类名自己 -> delegating
@@ -40585,7 +40764,7 @@ struct E { A a; C c; Node n; };
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
             Access::Public,
         );
@@ -40641,17 +40820,16 @@ struct E { A a; C c; Node n; };
         for (what, needle, want) in [
             ("后缀的唯一拼写处", concat!("(使用点: ", "{})\""), 1),
             ("后缀函数的定义", concat!("fn with_", "site("), 1),
-            (
-                "使用点链的定义",
-                concat!("fn use_", "site(&self) -> String {"),
-                1,
-            ),
+            ("使用点链的定义", concat!("fn use_", "site(&self) -> String {"), 1),
             // `<global>` 兜底只许存在于 use_site 里一份: 手写副本正是本站要修的旧形状
             // (实测修前有 `is not a value` 与 QUALFAIL 打点两处各抄一遍)。
             ("<global> 兜底", concat!("unwrap_or_else(|| \"<global>\"", ".to_string())"), 1),
         ] {
             let hits = src.matches(needle).count();
-            assert_eq!(hits, want, "D423: {what} 必须恰好 {want} 份, 实际 `{needle}` 出现 {hits} 次");
+            assert_eq!(
+                hits, want,
+                "D423: {what} 必须恰好 {want} 份, 实际 `{needle}` 出现 {hits} 次"
+            );
         }
         // 一圈不许绕过真源自己算使用点。四处: `with_site` 的拼写、QUALFAIL 打点,
         // 以及两条 `*_TRACE` 诊断打点 (conv-trace / referr) —— 后两者同样读这座
@@ -40741,10 +40919,7 @@ struct E { A a; C c; Node n; };
         ];
         for (src, phrase, site) in CELLS {
             let err = hir_of_src(src).expect_err("D425: 每一格都是 g++ 也拒的非法形, 必须报错");
-            assert!(
-                err.contains(phrase),
-                "D425: `{src}` 一格的判据文本丢了, 实得: {err}"
-            );
+            assert!(err.contains(phrase), "D425: `{src}` 一格的判据文本丢了, 实得: {err}");
             assert!(
                 err.contains(&format!("(使用点: {site})")),
                 "D425: `{src}` 一格必须点出使用点 `{site}`, 实得: {err}"
@@ -40839,10 +41014,7 @@ struct E { A a; C c; Node n; };
         for (rest, phrase, site) in CELLS {
             let src = format!("{ND}{rest}");
             let err = hir_of_src(&src).expect_err("D424: 每一格都是 g++ 也拒的非法形, 必须报错");
-            assert!(
-                err.contains(phrase),
-                "D424: `{src}` 一格的判据文本丢了, 实得: {err}"
-            );
+            assert!(err.contains(phrase), "D424: `{src}` 一格的判据文本丢了, 实得: {err}");
             assert!(
                 err.contains(&format!("(使用点: {site})")),
                 "D424: `{src}` 一格必须点出使用点 `{site}`, 实得: {err}"
@@ -40875,14 +41047,8 @@ struct E { A a; C c; Node n; };
                 "struct E {};\nvoid f() { E e; (void)e; new E(); static E s; (void)s; }",
                 "空类的平凡默认构造",
             ),
-            (
-                "extern ND g;",
-                "全局 `extern` 是声明, 不在这里构造对象",
-            ),
-            (
-                "void f() { extern ND x; (void)&x; }",
-                "块作用域 `extern` 同上",
-            ),
+            ("extern ND g;", "全局 `extern` 是声明, 不在这里构造对象"),
+            ("void f() { extern ND x; (void)&x; }", "块作用域 `extern` 同上"),
             (
                 "struct D : ND { D(int x): ND(x) {} };\nvoid f() { D d(1); (void)d; }",
                 "带实参的 mem-init 不需要默认构造",
@@ -41049,10 +41215,7 @@ struct E { A a; C c; Node n; };
         for (src, msg) in BAD {
             let err = hir_of_src(src)
                 .expect_err("D623: 用户声明过构造的嵌套类, 默认初始化仍要硬错 (合成早退没被放宽)");
-            assert!(
-                err.contains(msg),
-                "D623: 反向件的报文要点名 `{msg}`, 实测 {err}"
-            );
+            assert!(err.contains(msg), "D623: 反向件的报文要点名 `{msg}`, 实测 {err}");
         }
     }
 
@@ -41114,7 +41277,8 @@ struct E { A a; C c; Node n; };
             ),
         ];
         for (src, why) in OK {
-            hir_of_src(src).unwrap_or_else(|e| panic!("D624: {why} —— 修前静默丢基类: {src}\n⇒ {e}"));
+            hir_of_src(src)
+                .unwrap_or_else(|e| panic!("D624: {why} —— 修前静默丢基类: {src}\n⇒ {e}"));
         }
         const BAD: &[(&str, &str)] = &[
             (
@@ -41128,8 +41292,9 @@ struct E { A a; C c; Node n; };
             ),
         ];
         for (src, msg) in BAD {
-            let err = hir_of_src(src)
-                .expect_err("D624: 查无此名时必须硬错 —— 丢掉基类是静默错布局 (实测 sizeof 少一个子对象)");
+            let err = hir_of_src(src).expect_err(
+                "D624: 查无此名时必须硬错 —— 丢掉基类是静默错布局 (实测 sizeof 少一个子对象)",
+            );
             assert!(err.contains(msg), "D624: 报文要点名 `{msg}`, 实测 {err}");
         }
     }
@@ -41155,7 +41320,8 @@ struct E { A a; C c; Node n; };
             "D624: 四处读者各调一次 (顶层两臂 / 嵌套臂 / 实例类补登记), 多一处就是第二份口径"
         );
         assert_eq!(
-            code.matches(&format!("lookup_unqualified(&base_spec{}", ".name)")).count(),
+            code.matches(&format!("lookup_unqualified(&base_spec{}", ".name)"))
+                .count(),
             0,
             "D624: 嵌套臂那份「按裸名查一票」的循环不许复活"
         );
@@ -41207,7 +41373,9 @@ struct E { A a; C c; Node n; };
             let err = hir_of_src(&format!("{A0}{body}"))
                 .expect_err("D590: 抽象类在这一圈造对象, g++ 拒而修前 dcc 发 `.o`");
             assert!(
-                err.contains("abstract type 'A'") && err.contains(frag) && err.contains("纯虚槽: f"),
+                err.contains("abstract type 'A'")
+                    && err.contains(frag)
+                    && err.contains("纯虚槽: f"),
                 "D590: 报文要点名 `{frag}` 与纯槽, 实测 {err}"
             );
         }
@@ -41294,7 +41462,8 @@ struct E { A a; C c; Node n; };
         }
         // 修前那一半错答案 ——「不需要真实构造动作 ⇒ 有可用的默认构造」—— 现在只许存在于
         // `class_default_ctor_candidate` 的那一档（三档里的第二档），别处一份都不许有。
-        let trivial_arm = "if !self.class_needs_construction(class_id) {\n            return true;\n        }";
+        let trivial_arm =
+            "if !self.class_needs_construction(class_id) {\n            return true;\n        }";
         assert_eq!(
             src.matches(trivial_arm).count(),
             1,
@@ -41306,18 +41475,11 @@ struct E { A a; C c; Node n; };
         // 命名作用域选不出候选 / 直基 / 虚基 / 隐式成员初始化器）。
         let ask_needle = concat!("self.require_default_", "ctor(");
         let asks = src.matches(ask_needle).count();
-        assert_eq!(
-            asks, 7,
-            "D424: 默认初始化的问句必须每圈一次、共七圈, 实际 {asks} 次"
-        );
+        assert_eq!(asks, 7, "D424: 默认初始化的问句必须每圈一次、共七圈, 实际 {asks} 次");
         // `new` 两圈修前自带的经验规则门（`arg_count != 0 ||` / `class_needs_construction`）
         // 必须整条消失 —— 它们是这一问的第二份答案。
         let old_gate = concat!("arg_count != 0 || self.class_needs_", "construction");
-        assert_eq!(
-            src.matches(old_gate).count(),
-            0,
-            "D424: `new` 那一圈不许再用实参个数当门"
-        );
+        assert_eq!(src.matches(old_gate).count(), 0, "D424: `new` 那一圈不许再用实参个数当门");
         // 「有没有用户声明构造」只有一份真源（`class_has_user_ctor`），可用性那一侧必须用它,
         // 不许再按 `constructors.is_empty()` 复写一遍（那张表被合成端追加过）。
         assert_eq!(
@@ -41366,21 +41528,13 @@ struct E { A a; C c; Node n; };
             // `D544` 把「按种类取一枚」撑成「按种类取一列 + 一列里挑一枚」，但**问种类**
             // 的那一座仍然只有一座 (`ctors_of_kind` 是唯一调用 `classify_ctor_for` 的地方)。
             ("种类那一问的定义", concat!("fn ctors_of_", "kind("), 1),
-            (
-                "D427 留下的那条形外必须整条不在",
-                concat!("implicit_copy_ctor_", "matches"),
-                0,
-            ),
+            ("D427 留下的那条形外必须整条不在", concat!("implicit_copy_ctor_", "matches"), 0),
             (
                 "那一位的写入处 (只有合成那一颗)",
                 concat!("s.is_implicit_copy_ctor = ", "true;"),
                 1,
             ),
-            (
-                "那一位在决议端的读点",
-                concat!("|s| s.is_implicit_copy_", "ctor)"),
-                1,
-            ),
+            ("那一位在决议端的读点", concat!("|s| s.is_implicit_copy_", "ctor)"), 1),
         ] {
             let got = src.matches(needle).count();
             assert_eq!(got, want, "D429: {what} 应恰好 {want} 处, 实得 {got}");
@@ -41392,8 +41546,7 @@ struct E { A a; C c; Node n; };
     /// 特别是「拿不出默认构造的类」那一族 (`N` 只有 `N(int)`)。
     #[test]
     fn d429_copy_initialization_compiles_at_every_ring() {
-        const P: &str =
-            "struct P { int v; P(int x): v(x) {} P(const P& o): v(o.v + 100) {} };\n";
+        const P: &str = "struct P { int v; P(int x): v(x) {} P(const P& o): v(o.v + 100) {} };\n";
         const CELLS: &[(&str, &str)] = &[
             ("声明的拷贝初始化", "void f(){ P p(7); P q = p; (void)q; }"),
             ("按值形参", "int take(P x){ return x.v; }\nvoid f(){ P p(7); (void)take(p); }"),
@@ -41431,7 +41584,8 @@ struct E { A a; C c; Node n; };
             let mut parser = crate::cpp::parser::CppParser::new(src.as_bytes(), "t.cpp");
             let decls = parser.parse_top_level().expect("parse");
             let mut sema = Sema::new();
-            sema.build_hir_from_decls(&decls).expect("D429: 接受件必须编得过");
+            sema.build_hir_from_decls(&decls)
+                .expect("D429: 接受件必须编得过");
             let class_id = (0..sema.symbols.len())
                 .find(|&i| {
                     sema.symbols[i].kind == CxxSymbolKind::Class && sema.symbols[i].name == cls
@@ -41593,8 +41747,7 @@ struct E { A a; C c; Node n; };
         )
         .expect("D578: 纯虚成员函数是 g++ 接受的合法形 (实测 /tmp/d578b/a.cpp), 不许硬拒");
         assert!(
-            pure
-                .symbols()
+            pure.symbols()
                 .iter()
                 .any(|s| s.name == "f" && s.is_pure_virtual),
             "D578: `virtual int f () = 0;` 的符号必须带纯度位, 否则建表那一圈拿不到它"
@@ -41610,10 +41763,9 @@ struct E { A a; C c; Node n; };
                 .contains("initializer specified for non-virtual method 'f'"),
             "D587: 非虚函数写 `= 0` 必须硬拒并点名那枚成员 (g++ 同一形拒), 实测 {rejected:?}"
         );
-        let nonvirtual = build(
-            "struct A { int g () { return 1; } };\nint main () { A a; return a.g (); }\n",
-        )
-        .expect("D578: 普通非虚成员函数照常收下");
+        let nonvirtual =
+            build("struct A { int g () { return 1; } };\nint main () { A a; return a.g (); }\n")
+                .expect("D578: 普通非虚成员函数照常收下");
         assert!(
             !nonvirtual
                 .symbols()
@@ -41668,20 +41820,25 @@ struct E { A a; C c; Node n; };
     #[test]
     fn d580_defaulted_assign_redeems_from_one_judge_with_one_value_category_tier() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         for (what, needle, want) in [
             ("兑现那一问的定义", concat!("fn defaulted_assign_", "definition("), 1),
             // 两条出口 = 类体内那一臂 + 类外定义那一臂 ([basic.def.outside]/1 的同一实体)。
             // 再多一处就等于把「什么算 defaultable」写第二遍。
-            ("兑现只由两条 OperatorFn 臂问", concat!("self.defaulted_assign_", "definition("), 2),
+            (
+                "兑现只由两条 OperatorFn 臂问",
+                concat!("self.defaulted_assign_", "definition("),
+                2,
+            ),
             ("逐子对象赋值表的定义", concat!("fn memberwise_assign_", "stmts("), 1),
             ("那份表只被兑现那一处用", concat!("self.memberwise_assign_", "stmts("), 1),
             ("值类别档的定义", concat!("fn op_arg_refkind_", "penalty("), 1),
             // 成员臂问右操作数一次, 自由函数臂问左右各一次 = 三个调用点、一座判据。
-            ("值类别档只被运算符决议那一处问", concat!("Self::op_arg_refkind_", "penalty("), 3),
+            (
+                "值类别档只被运算符决议那一处问",
+                concat!("Self::op_arg_refkind_", "penalty("),
+                3,
+            ),
         ] {
             let got = code.matches(needle).count();
             assert_eq!(got, want, "D580: {what} 应恰好 {want} 处, 实得 {got}");
@@ -41696,7 +41853,14 @@ struct E { A a; C c; Node n; };
         assert_eq!(Sema::op_arg_refkind_penalty(&lref, false), 1, "D580: 右值不优先 `const T&`");
         assert_eq!(Sema::op_arg_refkind_penalty(&lref, true), 0, "D580: 左值优先 `const T&`");
         assert_eq!(
-            Sema::op_arg_refkind_penalty(&CxxType::Integer { bits: 32, signed: true, kind: IntKind::Int }, true),
+            Sema::op_arg_refkind_penalty(
+                &CxxType::Integer {
+                    bits: 32,
+                    signed: true,
+                    kind: IntKind::Int
+                },
+                true
+            ),
             0,
             "D580: 非引用形参没有值类别这一问"
         );
@@ -41738,10 +41902,7 @@ struct E { A a; C c; Node n; };
     #[test]
     fn d463_copy_ctor_identity_has_one_judge_with_the_arity_half() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         for (what, needle, want) in [
             ("symbol 级判据的定义", concat!("fn classify_ctor_", "for("), 1),
             // `D434` 把这一座读者从一处撑到三处: `ctors_of_kind` (按种类取一列) +
@@ -41826,10 +41987,7 @@ struct E { A a; C c; Node n; };
     #[test]
     fn d464_ctor_template_flag_reaches_the_symbol_and_is_read() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         for (what, needle, want) in [
             ("落到符号那一问的定义", concat!("fn mark_ctor_", "template("), 1),
             ("登记点只问它一处", concat!("self.mark_ctor_", "template("), 1),
@@ -41842,12 +42000,11 @@ struct E { A a; C c; Node n; };
         }
 
         // 判据本身：同一枚 `X(const X&)`，落下旗之后必须是 Normal。
-        let mut parser =
-            crate::cpp::parser::CppParser::new(
-                b"struct X { int v; X(): v(0) {} X(const X& o): v(o.v) {} };\n\
+        let mut parser = crate::cpp::parser::CppParser::new(
+            b"struct X { int v; X(): v(0) {} X(const X& o): v(o.v) {} };\n\
                   void f(){ X a; X b(a); (void)b; }",
-                "t.cpp",
-            );
+            "t.cpp",
+        );
         let decls = parser.parse_top_level().expect("parse");
         let mut sema = Sema::new();
         sema.build_hir_from_decls(&decls).expect("build");
@@ -41895,7 +42052,10 @@ struct E { A a; C c; Node n; };
         let ranking = src
             .split("fn const_lref_binds_rvalue")
             .nth(1)
-            .and_then(|s| s.split(concat!("fn const_lref_binds_", "class_rvalue")).next())
+            .and_then(|s| {
+                s.split(concat!("fn const_lref_binds_", "class_rvalue"))
+                    .next()
+            })
             .expect("D466: 找不到排序那格的身体");
         let viability = src
             .split(concat!("fn const_lref_binds_", "class_rvalue"))
@@ -41915,20 +42075,42 @@ struct E { A a; C c; Node n; };
         for (what, text, needle, want) in [
             // 排序那一格：类/枚举右值仍被挡在 identity 之外
             ("排序格仍排除类与枚举", ranking, "CxxType::Class(_) | CxxType::Enum(_)", 1),
-            ("排序格不许调用新增那一格", ranking, concat!("const_lref_binds_", "class_rvalue("), 0),
-            ("重载排序那一格不许调用新增那一格", rank_axis, concat!("const_lref_binds_", "class_rvalue("), 0),
+            (
+                "排序格不许调用新增那一格",
+                ranking,
+                concat!("const_lref_binds_", "class_rvalue("),
+                0,
+            ),
+            (
+                "重载排序那一格不许调用新增那一格",
+                rank_axis,
+                concat!("const_lref_binds_", "class_rvalue("),
+                0,
+            ),
             // 可行性那一格：三条件缺一即不是这一档
             ("新增格必须问 const", viability, "to_cv.is_const", 1),
             ("新增格只认被绑的是类", viability, "matches!(&**to, CxxType::Class(_))", 1),
             ("新增格不许把引用实参也算进来", viability, "!matches!(a, CxxType::LValueRef", 1),
             // 判据里那一格的接入点唯一，且非 const 那条左值闸不许被顺手放宽
-            ("可行性判据只问一次", judge, concat!("const_lref_binds_", "class_rvalue(p, a)"), 1),
-            ("左值 + 非 const 引用那一格原样保留", judge, "a_is_lvalue && ref_binds_identity(p, a, true)", 1),
+            (
+                "可行性判据只问一次",
+                judge,
+                concat!("const_lref_binds_", "class_rvalue(p, a)"),
+                1,
+            ),
+            (
+                "左值 + 非 const 引用那一格原样保留",
+                judge,
+                "a_is_lvalue && ref_binds_identity(p, a, true)",
+                1,
+            ),
         ] {
             let got = text.matches(needle).count();
             assert_eq!(got, want, "D466: {what} 应恰好 {want} 处, 实得 {got}");
         }
-        let defs = src.matches(concat!("fn const_lref_binds_", "class_rvalue(")).count();
+        let defs = src
+            .matches(concat!("fn const_lref_binds_", "class_rvalue("))
+            .count();
         assert_eq!(defs, 1, "D466: 那一格只许有一处定义, 实得 {defs}");
     }
 
@@ -41954,12 +42136,7 @@ struct E { A a; C c; Node n; };
             .and_then(|s| s.split("self.deferred_instance_members = pool;").next())
             .expect("D468: 找不到 drain 那一圈的身体");
         for (what, text, needle, want) in [
-            (
-                "新判据只接进构造那一臂",
-                member,
-                concat!("*is_ctor_template && !self.draining"),
-                1,
-            ),
+            ("新判据只接进构造那一臂", member, "*is_ctor_template && !self.draining", 1),
             (
                 "每一臂的延后判据都带 drain 重入闸",
                 member,
@@ -41975,7 +42152,6 @@ struct E { A a; C c; Node n; };
             assert_eq!(got, want, "D468: {what} 应恰好 {want} 处, 实得 {got}");
         }
     }
-
 
     /// D427 拒绝件：写了实参而候选表里没有一枚收下它们 ⇒ 硬错，四圈各一枚。
     ///
@@ -42017,10 +42193,7 @@ struct E { A a; C c; Node n; };
         ];
         for (src, phrase, site) in CELLS {
             let err = hir_of_src(src).expect_err("D427: 每一格都是 g++ 也拒的非法形, 必须报错");
-            assert!(
-                err.contains(phrase),
-                "D427: `{src}` 一格的判据文本丢了, 实得: {err}"
-            );
+            assert!(err.contains(phrase), "D427: `{src}` 一格的判据文本丢了, 实得: {err}");
             assert!(
                 err.contains(&format!("(使用点: {site})")),
                 "D427: `{src}` 一格必须点出使用点 `{site}`, 实得: {err}"
@@ -42070,7 +42243,6 @@ struct E { A a; C c; Node n; };
         }
     }
 
-
     /// D425 接受件: 决议必须**认得**这些合法拼写 (修前它们要么静默丢弃、要么初始化两次)。
     ///
     /// 最后一格是定义期的**依赖 id**: 模板体里的 `: storage(x)` 此刻没有可解析的目标,
@@ -42115,7 +42287,6 @@ struct E { A a; C c; Node n; };
             }
         }
     }
-
 
     /// D423 行为件: 每一条**拒绝**都要点出「在哪一处」。
     ///
@@ -42213,17 +42384,13 @@ struct E { A a; C c; Node n; };
         ];
         for (src, phrase, site) in CELLS {
             let err = hir_of_src(src).expect_err("D423: 每一格都是 g++ 也拒的非法形, 必须报错");
-            assert!(
-                err.contains(phrase),
-                "D423: `{src}` 一格的判据文本丢了, 实得: {err}"
-            );
+            assert!(err.contains(phrase), "D423: `{src}` 一格的判据文本丢了, 实得: {err}");
             assert!(
                 err.contains(&format!("(使用点: {site})")),
                 "D423: `{src}` 一格必须点出使用点 `{site}`, 实得: {err}"
             );
         }
     }
-
 
     ///
     /// 形状取「无模板」的最小式 (`pod::includes_p(3)`), 因为本条缺陷就在**限定名解析**
@@ -42276,8 +42443,7 @@ struct E { A a; C c; Node n; };
             .parse_top_level()
             .expect("类型名与同名对象并存必须 parse 成功 ([basic.name]/1)");
         let mut sema = Sema::new();
-        let _hir = sema
-            .build_hir_from_decls(&decls)
+        sema.build_hir_from_decls(&decls)
             .expect("类型名与同名对象并存必须编过");
         // 两个实体都必须在表里: 类型名 (Enum) 与对象 (Variable) 同名并存。
         let kinds: Vec<CxxSymbolKind> = sema
@@ -42330,7 +42496,10 @@ struct E { A a; C c; Node n; };
         // 栈槽), 而那是「编得过、运行期错」的形状。
         for name in ["g", "arr"] {
             let n = sema.symbols.iter().filter(|s| s.name == name).count();
-            assert_eq!(n, 1, "'{name}' 必须只有一个实体, 实得 {n} 个 (块作用域 extern 不得引入新实体)");
+            assert_eq!(
+                n, 1,
+                "'{name}' 必须只有一个实体, 实得 {n} 个 (块作用域 extern 不得引入新实体)"
+            );
         }
         let n_decl = sema
             .hir
@@ -42348,10 +42517,7 @@ struct E { A a; C c; Node n; };
     fn block_scope_extern_with_different_type_is_rejected() {
         let src = "long g;\nint f () { extern int g; return (int) g; }";
         let err = hir_of_src(src).expect_err("块作用域 extern 换类型必须报错");
-        assert!(
-            err.contains("redeclares an entity of a different type"),
-            "实得: {err}"
-        );
+        assert!(err.contains("redeclares an entity of a different type"), "实得: {err}");
     }
 
     /// D216 反向护栏 (红线二): `extern int x = 5;` 在块作用域是**定义**。
@@ -42608,10 +42774,12 @@ struct E { A a; C c; Node n; };
                    unsigned probe (box<double> *b) { return b->use (); }";
         native_hir_of_src(src).expect("alignas 声明的成员必须进入成员表");
         // 常量形态同样不许掉字段。
-        native_hir_of_src("struct pfx { unsigned a; };\n\
+        native_hir_of_src(
+            "struct pfx { unsigned a; };\n\
                     struct s { char c; alignas (16) pfx f; unsigned use () { return f.a; } };\n\
-                    unsigned probe (s *x) { return x->use (); }")
-            .expect("alignas (常量) 声明的成员必须进入成员表");
+                    unsigned probe (s *x) { return x->use (); }",
+        )
+        .expect("alignas (常量) 声明的成员必须进入成员表");
         // 反向护栏: 名字既不是模板形参也不是类型 ⇒ 必须**报错**, 不许按自然对齐静默排版。
         let err = native_hir_of_src(
             "struct pfx { unsigned a; };\nstruct s { alignas (Nosuch) pfx f; unsigned use () { return f.a; } };\nunsigned probe (s *x) { return x->use (); }",
@@ -42643,11 +42811,14 @@ struct E { A a; C c; Node n; };
              { p->~C (); p[0].~C (); return n; }",
         )
         .expect("`->` 与 `.` 两形都要支持");
-        native_hir_of_src("int scalars (int *p, unsigned n)\n\
-                           { for ( ; n; ++p, --n) p->~int (); return *p; }")
-            .expect("标量伪析构调用必须通过 (不销毁)");
-        let err = native_hir_of_src("struct C { ~C (); };\nint bad (int *p) { p->~C (); return 0; }")
-            .expect_err("伪析构类型与对象类型不符必须硬错");
+        native_hir_of_src(
+            "int scalars (int *p, unsigned n)\n\
+                           { for ( ; n; ++p, --n) p->~int (); return *p; }",
+        )
+        .expect("标量伪析构调用必须通过 (不销毁)");
+        let err =
+            native_hir_of_src("struct C { ~C (); };\nint bad (int *p) { p->~C (); return 0; }")
+                .expect_err("伪析构类型与对象类型不符必须硬错");
         assert!(err.contains("pseudo-destructor"), "实得: {err}");
     }
 
@@ -43073,10 +43244,7 @@ public:
                     && s.owner == Some(vd_sym)
                     && sema.hir.functions.iter().any(|f| f.symbol == s.id)
             });
-        assert!(
-            vd_dtor,
-            "携带虚基且用户未声明析构的类必须合成隐式析构 (D639)"
-        );
+        assert!(vd_dtor, "携带虚基且用户未声明析构的类必须合成隐式析构 (D639)");
         let vb_polymorphic_dtor = (0..sema.symbols.len())
             .filter_map(|i| sema.symbols.get(i).cloned())
             .any(|s| s.kind == CxxSymbolKind::Destructor && s.name.starts_with("~VB"));
@@ -43237,7 +43405,7 @@ public:
                 &CxxType::ptr(Box::new(CxxType::Integer {
                     bits: 8,
                     signed: true,
-                                    kind: IntKind::canonical(8, true),
+                    kind: IntKind::canonical(8, true),
                 }))
             ),
             None,
@@ -43256,7 +43424,7 @@ public:
         let i32ty = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         let ns =
             sema.add_symbol("std".into(), CxxSymbolKind::Namespace, CxxType::Void, Access::Public);
@@ -43349,7 +43517,7 @@ public:
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
             "auto 必须 decay 掉引用 ([dcl.type.auto.deduct]/2)"
         );
@@ -43360,11 +43528,13 @@ public:
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
                 "decltype(auto) 必须是 int&, 不是别的: {got:?}"
             ),
-            other => panic!("decltype(auto) 必须保留引用性 ([dcl.type.auto.deduct]/3), 实得 {other:?}"),
+            other => {
+                panic!("decltype(auto) 必须保留引用性 ([dcl.type.auto.deduct]/3), 实得 {other:?}")
+            },
         }
     }
 
@@ -43380,7 +43550,7 @@ public:
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
             "prvalue 的 decltype(auto) 必须与 auto 同为 int: {r:?}"
         );
@@ -43392,13 +43562,9 @@ public:
     /// 走的是同一条 deduce 机器, 不是一条新支」。
     #[test]
     fn d201b_decltype_auto_deduces_pointer_return() {
-        let sema =
-            build_sema_from_src("int global;\ndecltype(auto) p() { return &global; }\n");
+        let sema = build_sema_from_src("int global;\ndecltype(auto) p() { return &global; }\n");
         let got = deduced_ret_of(&sema, "p");
-        assert!(
-            matches!(got, CxxType::Pointer { .. }),
-            "应推出指针类型, 实得 {got:?}"
-        );
+        assert!(matches!(got, CxxType::Pointer { .. }), "应推出指针类型, 实得 {got:?}");
     }
 
     /// D201-B: 类内 `decltype(auto) mf(int& x)` —— 顶层那条 `is_type_kw_or_qual`
@@ -43411,12 +43577,7 @@ public:
             build_sema_from_src("int gl;\nstruct S { decltype(auto) mf(int& x) { return x; } };\n");
         let class = class_id_named(&sema, "S");
         let syms = sema.lookup_in_class(class, "mf");
-        assert_eq!(
-            syms.0.len(),
-            1,
-            "成员函数必须登记 (静默丢成员是修前的表现): {:?}",
-            syms.0
-        );
+        assert_eq!(syms.0.len(), 1, "成员函数必须登记 (静默丢成员是修前的表现): {:?}", syms.0);
         let m = sema.get_symbol(syms.0[0]).expect("符号必在表内");
         let CxxType::Function { ret, .. } = &m.ty else {
             panic!("mf 登记的不是函数类型: {:?}", m.ty)
@@ -43468,11 +43629,7 @@ public:
                              template<> struct alloc<void>;\n\
                              alloc<void> a;\n";
         let s = build_sema_from_src(def_then_decl);
-        assert_eq!(
-            s.lookup_unqualified("a").len(),
-            1,
-            "后补的声明不得让 `a` 变成两枚候选"
-        );
+        assert_eq!(s.lookup_unqualified("a").len(), 1, "后补的声明不得让 `a` 变成两枚候选");
     }
 
     /// D201: 一条**从未被使用**的显式特化声明必须原样通过 ([temp.spec]/6:
@@ -44196,20 +44353,37 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
                 p.parse_top_level().unwrap()
             });
             match r {
-                Ok(o) => eprintln!("{}: Ok {:?}", tag, o.prog.decls.iter().filter_map(|d| match d { crate::ast::Decl::Func(f) => Some(f.name.name.clone()), _ => None }).collect::<Vec<_>>()),
+                Ok(o) => eprintln!(
+                    "{}: Ok {:?}",
+                    tag,
+                    o.prog
+                        .decls
+                        .iter()
+                        .filter_map(|d| match d {
+                            crate::ast::Decl::Func(f) => Some(f.name.name.clone()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                ),
                 Err(e) => eprintln!("{}: Err {}", tag, e),
             }
         };
         run("D spec-declares-only + use", decl_only_use);
-        run("E plain class decl + out-of-line def + use", "namespace wi {\n\
+        run(
+            "E plain class decl + out-of-line def + use",
+            "namespace wi {\n\
             class C { public: static int f(const int &x); int p; };\n\
         }\n\
         inline int wi::C::f(const int &x) { return x; }\n\
-        int main() { int v = 42; return wi::C::f(v) - 42; }\n");
-        run("F plain class inline-static-member use", "namespace wi {\n\
+        int main() { int v = 42; return wi::C::f(v) - 42; }\n",
+        );
+        run(
+            "F plain class inline-static-member use",
+            "namespace wi {\n\
             class C { public: static int f(const int &x) { return x; } int p; };\n\
         }\n\
-        int main() { int v = 42; return wi::C::f(v) - 42; }\n");
+        int main() { int v = 42; return wi::C::f(v) - 42; }\n",
+        );
     }
 
     #[test]
@@ -44224,13 +44398,39 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
         inline unsigned int\n\
         wi::int_traits <wi::hwi_with_prec>::get_precision (const wi::hwi_with_prec &x)\n\
         { return x.precision; }\n";
-        eprintln!("A def-only: {:?}", crate::cpp::native::lower_decls_native(
-            &{let mut p = crate::cpp::parser::CppParser::new(def_only.as_bytes(), "a.cpp"); p.parse_top_level().unwrap()})
-            .map(|o| o.prog.decls.iter().filter_map(|d| match d { crate::ast::Decl::Func(f) => Some(f.name.name.clone()), _ => None }).collect::<Vec<_>>()));
+        eprintln!(
+            "A def-only: {:?}",
+            crate::cpp::native::lower_decls_native(&{
+                let mut p = crate::cpp::parser::CppParser::new(def_only.as_bytes(), "a.cpp");
+                p.parse_top_level().unwrap()
+            })
+            .map(|o| o
+                .prog
+                .decls
+                .iter()
+                .filter_map(|d| match d {
+                    crate::ast::Decl::Func(f) => Some(f.name.name.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>())
+        );
         let with_use = format!("{}\nint main() {{ wi::hwi_with_prec h; h.precision = 42;\n return wi::int_traits<wi::hwi_with_prec>::get_precision(h) - 42; }}\n", def_only);
-        eprintln!("B def+use: {:?}", crate::cpp::native::lower_decls_native(
-            &{let mut p = crate::cpp::parser::CppParser::new(with_use.as_bytes(), "b.cpp"); p.parse_top_level().unwrap()})
-            .map(|o| o.prog.decls.iter().filter_map(|d| match d { crate::ast::Decl::Func(f) => Some(f.name.name.clone()), _ => None }).collect::<Vec<_>>()));
+        eprintln!(
+            "B def+use: {:?}",
+            crate::cpp::native::lower_decls_native(&{
+                let mut p = crate::cpp::parser::CppParser::new(with_use.as_bytes(), "b.cpp");
+                p.parse_top_level().unwrap()
+            })
+            .map(|o| o
+                .prog
+                .decls
+                .iter()
+                .filter_map(|d| match d {
+                    crate::ast::Decl::Func(f) => Some(f.name.name.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>())
+        );
         let use_only = "namespace wi {\n\
             template <typename T> struct int_traits;\n\
             class hwi_with_prec { public: unsigned int precision; };\n\
@@ -44240,9 +44440,22 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
         }\n\
         int main() { wi::hwi_with_prec h; h.precision = 42;\n\
             return wi::int_traits<wi::hwi_with_prec>::get_precision(h) - 42; }\n";
-        eprintln!("C inline+use: {:?}", crate::cpp::native::lower_decls_native(
-            &{let mut p = crate::cpp::parser::CppParser::new(use_only.as_bytes(), "c.cpp"); p.parse_top_level().unwrap()})
-            .map(|o| o.prog.decls.iter().filter_map(|d| match d { crate::ast::Decl::Func(f) => Some(f.name.name.clone()), _ => None }).collect::<Vec<_>>()));
+        eprintln!(
+            "C inline+use: {:?}",
+            crate::cpp::native::lower_decls_native(&{
+                let mut p = crate::cpp::parser::CppParser::new(use_only.as_bytes(), "c.cpp");
+                p.parse_top_level().unwrap()
+            })
+            .map(|o| o
+                .prog
+                .decls
+                .iter()
+                .filter_map(|d| match d {
+                    crate::ast::Decl::Func(f) => Some(f.name.name.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>())
+        );
     }
 
     /// D204 夹具入口: 走**真实编译入口** (parser → `native::lower_decls_native` → sema)。
@@ -44283,7 +44496,7 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
     /// `wi :: hwi_with_prec` 正是被朴素 `split("::")` 砍开的实参表。
     /// 实测影响面: generator 26/26 条失败与 gcc/cp 前 12/12 条失败的同一条首错
     /// (几乎每份 GCC C++ TU 都经 `tree.h`/`coretypes.h` 拉进 `wide-int.h`)。
-    const XS2_OUT_OF_LINE_SPEC_MEMBER: &'static str = "\
+    const XS2_OUT_OF_LINE_SPEC_MEMBER: &str = "\
         namespace wi {\n\
           template <typename T> struct int_traits;\n\
           class hwi_with_prec { public: unsigned int precision; };\n\
@@ -44342,10 +44555,7 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
         };
         let a = inst_of(&inline_names);
         let b = inst_of(&outline_names);
-        assert_eq!(
-            a, b,
-            "就地定义与类外定义必须落在同一个实例类上 (前缀 {a:?} vs {b:?})"
-        );
+        assert_eq!(a, b, "就地定义与类外定义必须落在同一个实例类上 (前缀 {a:?} vs {b:?})");
     }
 
     /// 反向护栏 (红线, g++ 同样拒绝): 限定名指向**主模板**的隐式实例化、而该特化
@@ -44453,11 +44663,10 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
     fn d204_depth0_split_does_not_cut_through_argument_list() {
         // 朴素 split("::") 在这一形上会砍出 `int_traits<wi` / `hwi_with_prec>`;
         // 深度 0 分段必须给出 `wi` + `int_traits<wi::hwi_with_prec>` 两段。
-        let parts = crate::cpp::template::split_qualified_depth0(
-            "wi::int_traits<wi::hwi_with_prec>",
-        );
+        let parts =
+            crate::cpp::template::split_qualified_depth0("wi::int_traits<wi::hwi_with_prec>");
         assert_eq!(parts, vec!["wi", "int_traits<wi::hwi_with_prec>"]);
-        let (base, args) = crate::cpp::template::split_template_id_segment(&parts[1]);
+        let (base, args) = crate::cpp::template::split_template_id_segment(parts[1]);
         assert_eq!(base, "int_traits");
         assert_eq!(args, Some("wi::hwi_with_prec"));
     }
@@ -44521,8 +44730,7 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
         };
         let reg = crate::cpp::native::collect_templates(&decls);
         let bare = reg.fold_args(&[crate::cpp::mangle::MangleType::Class("X".to_string())]);
-        let qual =
-            reg.fold_args(&[crate::cpp::mangle::MangleType::Class("ns::X".to_string())]);
+        let qual = reg.fold_args(&[crate::cpp::mangle::MangleType::Class("ns::X".to_string())]);
         assert_eq!(
             crate::cpp::template::type_key(&bare[0]),
             crate::cpp::template::type_key(&qual[0]),
@@ -44774,10 +44982,7 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
     #[test]
     fn d656_arity_window_splits_acceptance_from_slot_count() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         assert_eq!(
             code.matches("struct ArityWindow").count(),
             1,
@@ -44837,10 +45042,7 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
     #[test]
     fn d656_variadic_candidates_rank_by_the_fixed_run_only() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         let at = code
             .find("fn rank_candidate_params(")
             .expect("D656: 分级这一座仍要在");
@@ -44854,10 +45056,7 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             "D656: 变参只要求实参**不少于**固定段 —— 多出来的走 `...`，没有转换序列可评。\
              写成等长会把 `g(1UL, \"x\", 5)` 这一形整个判废（实测 p4 首版即栽在这）"
         );
-        assert!(
-            seat.contains("arg_tys.len() == n"),
-            "D656: 定长那一臂仍逐格配对，本站不放宽它"
-        );
+        assert!(seat.contains("arg_tys.len() == n"), "D656: 定长那一臂仍逐格配对，本站不放宽它");
         assert_eq!(
             code.matches("fixed_param_count(").count(),
             3,
@@ -44865,7 +45064,8 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
              —— 元数窗口与分级各写一份 `len() - 1` 就会在第三处消费点分岔"
         );
         assert_eq!(
-            code.matches("matches!(params.last(), Some(CxxType::Ellipsis))").count(),
+            code.matches("matches!(params.last(), Some(CxxType::Ellipsis))")
+                .count(),
             1,
             "D656: 这一问的单一拼写处仍只许是 `params_end_with_ellipsis` 本体"
         );
@@ -44902,8 +45102,7 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             "{}void h (location_t l) {{ g (l, \"x\"); }}\nint main () {{ h (1UL); return 0; }}\n",
             hdr
         );
-        let back = native_call_callees_of_src(&scalar)
-            .expect("D656: 定长实参那一形也要能决议");
+        let back = native_call_callees_of_src(&scalar).expect("D656: 定长实参那一形也要能决议");
         assert!(
             !back.iter().any(|n| n.contains("RB")),
             "D656: `location_t` 实参被绑进了 `RB *` 那一支 (被调目标表 = {back:?}) —— \
@@ -44998,11 +45197,7 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             .iter()
             .filter(|n| n.contains("help_t") && n.contains("probe"))
             .collect();
-        assert_eq!(
-            defs.len(),
-            1,
-            "类外定义必须发出**恰好一枚**宿主类成员实体, 实得: {names:?}"
-        );
+        assert_eq!(defs.len(), 1, "类外定义必须发出**恰好一枚**宿主类成员实体, 实得: {names:?}");
         let callees = native_call_callees_of_src(src)
             .expect("D281: `help_t<der_t *>::probe` 必须解析到类作用域里那个实体");
         assert!(
@@ -45092,8 +45287,8 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             "一个类里的 `operator[]` 两版必须各发一枚实体 (修前塌成一枚), 实得: {names:?}"
         );
         assert_ne!(ix[0], ix[1], "两枚实体的符号名必须可区分: {ix:?}");
-        let callees = native_call_callees_of_src(src)
-            .expect("D293: 两处下标都必须解析到成员运算符实体");
+        let callees =
+            native_call_callees_of_src(src).expect("D293: 两处下标都必须解析到成员运算符实体");
         for def in ix.iter() {
             assert!(
                 callees.iter().any(|c| c == *def),
@@ -45115,14 +45310,9 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             long ints::operator[] (unsigned int i) const { return vals[i] + 100; }\n\
             int main () { ints s; s.vals[0] = 5; const ints c = s;\n\
               return (c[0u] == 105 && s[0u] == 5) ? 7 : 3; }\n";
-        let names = native_fn_names_of_src(src)
-            .expect("D293: 两版类外成员运算符定义必须降低成功");
+        let names = native_fn_names_of_src(src).expect("D293: 两版类外成员运算符定义必须降低成功");
         let ix: Vec<&String> = names.iter().filter(|n| n.contains("operatorix")).collect();
-        assert_eq!(
-            ix.len(),
-            2,
-            "类外定义不得把两版再分裂成四枚、也不得并成一枚, 实得: {names:?}"
-        );
+        assert_eq!(ix.len(), 2, "类外定义不得把两版再分裂成四枚、也不得并成一枚, 实得: {names:?}");
     }
 
     /// D270 的另一半 (反向, **必须继续失败**): 同一个位置写的是**非静态**成员。
@@ -45164,10 +45354,7 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             int main () { return box_t<int *>::counter == 5 ? 7 : 3; }\n";
         let err = native_fn_names_of_src(src)
             .expect_err("静态数据成员在类外定义还没有存储实体, 这里必须失败而不是读垃圾");
-        assert!(
-            err.contains("counter"),
-            "失败点应当仍落在这个成员上, 实得: {err}"
-        );
+        assert!(err.contains("counter"), "失败点应当仍落在这个成员上, 实得: {err}");
     }
 
     /// D270 的红线守卫 #1 的**兑现** (D286): 类作用域里同名候选不止一个 (重载集) 时
@@ -45230,10 +45417,7 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
         assert_eq!(spec, "tr", "特化体登记的类名必须是末段裸名, 不得是 `ns::tr`");
         let names = native_fn_names_of_src(src)
             .expect("限定类头重声明的特化, 其类外定义与使用点都必须接受");
-        assert!(
-            names.iter().any(|n| n.contains("f")),
-            "没有发出 f 的实体: {names:?}"
-        );
+        assert!(names.iter().any(|n| n.contains("f")), "没有发出 f 的实体: {names:?}");
     }
 
     /// 反向护栏 #4 (与 `d204_out_of_line_member_of_undeclared_specialization_stays_error`
@@ -45273,13 +45457,14 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
     #[test]
     fn d481_braced_expression_has_one_judge_and_reuses_the_one_materializer() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         for (what, needle, want) in [
             ("花括号目的类型那一问只有一份定义", concat!("fn brace_", "temporary("), 1),
-            ("这一问被问的圈数（返回圈 + 调用实参圈 + 构造实参圈）", "self.brace_temporary(", 3),
+            (
+                "这一问被问的圈数（返回圈 + 调用实参圈 + 构造实参圈）",
+                "self.brace_temporary(",
+                3,
+            ),
             ("临时对象的构造仍只有一份实现", concat!("fn build_class_", "temporary("), 1),
         ] {
             let got = code.matches(needle).count();
@@ -45474,10 +45659,14 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             .expect("D499: 找不到限定类型 id 那一臂的身体");
         for (what, needle, want) in [
             ("失败支只问一次实例化桥", "self.templates.instantiate_class(", 1),
-            ("链解析问两遍：先按既有的实例、再按刚要到的", "self.templates.resolve_type_chain(", 2),
-            // D599b: 依赖型占位放行新增一处 `is_dependent_type(a)`（头段实参含依赖型
-            // 即放行），故这一字符串在臂内出现次数从 1 升到 2；功能正确，只更新计数。
-            ("依赖名那一问只有一处", "Self::is_dependent_type(a)", 2),
+            (
+                "链解析问两遍：先按既有的实例、再按刚要到的",
+                "self.templates.resolve_type_chain(",
+                2,
+            ),
+            // D599b: 依赖型占位放行新增一处读者。Clippy 可把闭包调用改成函数引用,
+            // 所以数谓词名而不是某一种调用拼法。
+            ("依赖型判据只有两处读者", "Self::is_dependent_type", 2),
             ("不在这里自己折链", "self.templates.nested_type_name_through_registry(", 0),
             ("不在这里拼实例名", "instantiated_class_name", 0),
             ("不在这里登记符号", ".symbols.push(", 0),
@@ -45485,7 +45674,9 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             let got = arm.matches(needle).count();
             assert_eq!(got, want, "D499: {what} 应恰好 {want} 处, 实得 {got}");
         }
-        let i_ask = arm.find("self.templates.instantiate_class(").expect("D499: 那座桥的调用不见了");
+        let i_ask = arm
+            .find("self.templates.instantiate_class(")
+            .expect("D499: 那座桥的调用不见了");
         let chains: Vec<usize> = arm
             .match_indices("self.templates.resolve_type_chain(")
             .map(|(i, _)| i)
@@ -45524,7 +45715,12 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             .expect("D499: 找不到函数式转换那座出口的身体");
         for (what, text, needle, want) in [
             // 类目标那一支只问一次那座出口
-            ("Cast 臂只在一处把类目标交给那座出口", arm, "self.functional_cast_or_temporary(", 1),
+            (
+                "Cast 臂只在一处把类目标交给那座出口",
+                arm,
+                "self.functional_cast_or_temporary(",
+                1,
+            ),
             // 类目标不许再落到位转那一格 (标量支仍在同一臂里, 所以钉「先问类」)
             ("判据读的是 convert_type 的结果", arm, "matches!(target, CxxType::Class(_))", 1),
             // 出口自己不新建第二份构造 machinery
@@ -45534,9 +45730,16 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             let got = text.matches(needle).count();
             assert_eq!(got, want, "D499: {what} 应恰好 {want} 处, 实得 {got}");
         }
-        let i_class = arm.find("matches!(target, CxxType::Class(_))").expect("D499: 类目标那一问不见了");
-        let i_static = arm.find("HirExprKind::Cast").expect("D499: 标量那一支不见了");
-        assert!(i_class < i_static, "D499: 类目标必须问在位转那一支之前 (实得 {i_class} vs {i_static})");
+        let i_class = arm
+            .find("matches!(target, CxxType::Class(_))")
+            .expect("D499: 类目标那一问不见了");
+        let i_static = arm
+            .find("HirExprKind::Cast")
+            .expect("D499: 标量那一支不见了");
+        assert!(
+            i_class < i_static,
+            "D499: 类目标必须问在位转那一支之前 (实得 {i_class} vs {i_static})"
+        );
     }
 
     /// D499 的双向件：`(T)x` 与 `T(x)` 两形**同收同拒**。
@@ -45582,25 +45785,29 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
         let start = src
             .find("CppExpr::StaticCast { ty, expr } => {")
             .expect("D509: 找不到 `StaticCast` 那一臂");
-        let arm = &src[start..start + src[start..].find("CppExpr::ConstCast")
-            .expect("D509: 找不到 `StaticCast` 臂的结尾")];
+        let arm = &src[start
+            ..start
+                + src[start..]
+                    .find("CppExpr::ConstCast")
+                    .expect("D509: 找不到 `StaticCast` 臂的结尾")];
         let exit_start = src
             .find("fn functional_cast_or_temporary")
             .expect("D509: 找不到函数式转换那座出口");
-        let exit = &src[exit_start..exit_start
-            + src[exit_start..]
-                .find("fn build_class_temporary")
-                .expect("D509: 找不到出口结尾")];
+        let exit = &src[exit_start
+            ..exit_start
+                + src[exit_start..]
+                    .find("fn build_class_temporary")
+                    .expect("D509: 找不到出口结尾")];
         for (what, text, needle, want) in [
-            (
-                "类别名那一问",
-                arm,
-                concat!("matches!(target, CxxType::", "Class(_))"),
-                1,
-            ),
+            ("类别名那一问", arm, concat!("matches!(target, CxxType::", "Class(_))"), 1),
             ("那座出口", arm, concat!("self.", "functional_cast_or_temporary("), 1),
             ("位转那一支", arm, concat!("HirExprKind::", "Cast"), 1),
-            ("出口对类别名只发一次临时量构造", exit, concat!("self.", "build_class_temporary("), 1),
+            (
+                "出口对类别名只发一次临时量构造",
+                exit,
+                concat!("self.", "build_class_temporary("),
+                1,
+            ),
             ("出口不在这里选构造", exit, concat!("select_converting_ctor(", "_call"), 0),
         ] {
             let got = text.matches(needle).count();
@@ -45635,7 +45842,8 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
 
         let refuse = "\
             int main () { int a = 7; int q = static_cast<nosuch> (a); return q; }\n";
-        let e = hir_of_src(refuse).expect_err("D509: 目的名不是类型时 `static_cast` 那一形必须硬拒");
+        let e =
+            hir_of_src(refuse).expect_err("D509: 目的名不是类型时 `static_cast` 那一形必须硬拒");
         assert!(e.contains("nosuch"), "D509: 拒绝要指名那个名字, 实得: {e}");
         let c_style = "\
             int main () { int a = 7; int q = (nosuch) a; return q; }\n";
@@ -45670,7 +45878,11 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             ("构造决议那一路的交付另有一份", "fn deliver_aggregate_slot_args(", 1),
             // range-for 的隐藏数组（`for (auto x : {a, b})`）也走同一座交付尾：
             // 子句表就是那枚隐藏 `const T[N]` 的初值，元素位同样要「问并交付」。
-            ("列表那一路的交付被声明圈四处叫到（含 range-for 隐藏数组）", "self.deliver_data_list_init(", 5),
+            (
+                "列表那一路的交付被声明圈四处叫到（含 range-for 隐藏数组）",
+                "self.deliver_data_list_init(",
+                5,
+            ),
             ("构造决议那一支也问交付", "self.deliver_aggregate_slot_args(", 1),
             ("标量叶子的交付只有一座尾", "self.coerce_scalar_dest(e, ty, ctx)", 1),
             ("类别名叶子交回既有那条轴", "self.coerce_to(e, ty, ctx)", 1),
@@ -45739,8 +45951,7 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             ("嵌套那一层那一路", refuse_multi),
             ("数组元素位", refuse_arr),
         ] {
-            let err = hir_of_src(body)
-                .expect_err(&format!("D516: {what} 的不可行元素源必须硬拒"));
+            let err = hir_of_src(body).expect_err(&format!("D516: {what} 的不可行元素源必须硬拒"));
             assert!(
                 err.contains("cannot convert 'No' to 'int' in initialization"),
                 "D516: {what} 的拒绝要说出「不能把 No 交进 int」, 实得: {err}"
@@ -45799,8 +46010,16 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             // 严拒档那一尾的圈：声明 / 返回那一圈 + `D516` 的元素位叶（列表那一路与
             // 「没有可收下的构造」那一支共用同一个叶函数，所以只加一处）。
             ("严拒档那一尾被三圈问到", "self.coerce_scalar_dest(", 3),
-            ("宽松档那一尾被八圈问到（三元两条路径各两支）", "self.coerce_scalar_dest_refusing(", 9),
-            ("硬拒只由空候选表证得，那一问只许一处", "conversion_functions_of(class_id).is_empty()", 1),
+            (
+                "宽松档那一尾被八圈问到（三元两条路径各两支）",
+                "self.coerce_scalar_dest_refusing(",
+                9,
+            ),
+            (
+                "硬拒只由空候选表证得，那一问只许一处",
+                "conversion_functions_of(class_id).is_empty()",
+                1,
+            ),
         ] {
             let got = code.matches(needle).count();
             assert_eq!(got, want, "D478: {what} 应恰好 {want} 处, 实得 {got} (needle `{needle}`)");
@@ -45811,6 +46030,9 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             .nth(1)
             .and_then(|s| s.split("fn coerce_scalar_dest").next())
             .expect("D478: 找不到判据的身体");
+        // 空白不参与判据身份；归一后可以按完整条件 token 钉「镜像」那一挡,
+        // 而不把 nullptr → 整型的另一处合法读取误算成第二份镜像判据。
+        let compact_body: String = body.split_whitespace().collect();
         for (what, needle, want) in [
             // D487: 判据从两半长成四挡（整型→指针 / 指针→整型族 / nullptr 源 /
             // nullptr_t 目的）。「空指针常量」这一问现在有两个方向的落点 —— 指针目的
@@ -45818,7 +46040,11 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             // [`Self::is_null_pointer_const`]，圈上不许另写形状识别。
             ("空指针常量那一问只经真源、不许另拼", "self.is_null_pointer_const(src)", 2),
             ("目的先剥引用层那一格", "let dest = target.remove_reference()", 1),
-            ("镜像那一挡的判据", "Self::is_integral_dest_ty(dest)", 1),
+            (
+                "镜像那一挡的判据",
+                "Self::is_integral_dest_ty(dest) && Self::is_pointer_like_ty(&src_ty)",
+                1,
+            ),
             ("镜像那一挡的源", "Self::is_pointer_like_ty(&src_ty)", 1),
             // 「整型族源」这一问有两处落点: 指针目的 (D471) 与 nullptr_t 目的
             // (D487, 只收空指针常量)。两侧共用同一个源族谓词。
@@ -45830,8 +46056,12 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             // needle 从 1 变 2；整座文件里的使用点数由 `D538` 自己的形状件钉成 3。
             ("D488 的指针互转那一挡", "self.pointer_conversion_ok(", 2),
         ] {
-            let got = body.matches(needle).count();
-            assert_eq!(got, want, "D478: 判据本体{what} 应恰好 {want} 处, 实得 {got} (needle `{needle}`)");
+            let needle: String = needle.split_whitespace().collect();
+            let got = compact_body.matches(&needle).count();
+            assert_eq!(
+                got, want,
+                "D478: 判据本体{what} 应恰好 {want} 处, 实得 {got} (needle `{needle}`)"
+            );
         }
         assert!(
             body.contains("invalid conversion from") && body.contains("cannot convert"),
@@ -45972,33 +46202,31 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             .next()
             .expect("D638: 找得到测试模块的分界");
         for (what, needle, want) in [
-            ("引用型判据只有一份定义", "let ref_static = matches!(", 1),
+            ("引用型判据只有一份定义", "let ref_static =", 1),
             ("数据段那一问排除引用型只有一处", "&& !ref_static", 1),
             ("prvalue 源的物化分叉只有一座", "if ref_static {", 1),
-            (
-                "「物化临时量」判据只有一份定义",
-                "fn binds_materialized_temporary(",
-                1,
-            ),
+            ("「物化临时量」判据只有一份定义", "fn binds_materialized_temporary(", 1),
             (
                 "「物化临时量」判据 = 定义 + 递归走逗号右子式 + 使用点",
                 "binds_materialized_temporary(",
                 3,
             ),
-            (
-                "D129 静态存储期物化座位唯一",
-                "fn build_static_ref_prvalue(",
-                1,
-            ),
-            (
-                "D129 物化只从那一座分叉接进去",
-                "self.build_static_ref_prvalue(",
-                1,
-            ),
+            ("D129 静态存储期物化座位唯一", "fn build_static_ref_prvalue(", 1),
+            ("D129 物化只从那一座分叉接进去", "self.build_static_ref_prvalue(", 1),
         ] {
             let got = code.matches(needle).count();
             assert_eq!(got, want, "D638: {what} 应恰好 {want} 处, 实得 {got} (needle `{needle}`)");
         }
+        // rustfmt 会把 `matches!` 换到下一行；定义唯一之后, 再独立钉两种引用型。
+        let ref_judge = code
+            .split("let ref_static =")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .expect("D638: 找不到引用型判据");
+        assert!(
+            ref_judge.contains("CxxType::LValueRef") && ref_judge.contains("CxxType::RValueRef"),
+            "D638: 引用型判据必须同时覆盖左值引用与右值引用"
+        );
     }
 
     /// `D639` 的形状件：三道「携带虚基就不发析构」的豁免必须**一起**作废 ——
@@ -46009,10 +46237,7 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
     #[test]
     fn d639_the_virtual_base_destructor_exemptions_are_gone() {
         let src = include_str!("sema.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         assert_eq!(
             code.matches("class_has_virtual_base").count(),
             0,
@@ -46026,7 +46251,10 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             let at = code
                 .find(seat)
                 .unwrap_or_else(|| panic!("D639: 找不到豁免使用点 {seat}"));
-            let body = &code[at..at + code[at..].find("\n    }\n").expect("D639: 使用点结尾不见了")];
+            let body = &code[at..at
+                + code[at..]
+                    .find("\n    }\n")
+                    .expect("D639: 使用点结尾不见了")];
             assert!(
                 !body.contains("has_virtual_base"),
                 "D639: {seat} 不许再按「携带虚基」豁免析构"
@@ -46051,14 +46279,14 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             ("int r = 7; int main(){ int a[] = (r); return 0; }", "圆括号那一形"),
             (
                 "struct P { int x, y; }; int main(){ P p[] = P{1,2}; return 0; }",
-                "函数式转换：交的是**一枚表达式**，按列表数子句会推成两元素"
+                "函数式转换：交的是**一枚表达式**，按列表数子句会推成两元素",
             ),
             ("int r = 7; int a[] = r; int main(){ return 0; }", "命名作用域（sema 那一臂）"),
             ("int r = 7; int main(){ static int a[] = r; return 0; }", "静态局部（第三条臂）"),
         ];
         for (src, seat) in no_deduction {
-            let err = hir_of_src(src)
-                .expect_err(&format!("D565: {seat} 推不出边界必须响亮拒: {src}"));
+            let err =
+                hir_of_src(src).expect_err(&format!("D565: {seat} 推不出边界必须响亮拒: {src}"));
             assert!(
                 err.contains("initializer fails to determine size of"),
                 "D565: {seat} 的首错必须点名这一问，实得: {err}"
@@ -46087,10 +46315,7 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
         // 而不是整条 `Ok`。
         let unflattened_pack =
             "template<class... T> int f(int k, T... a){ int arr[] = {0, (k + (int)a)...}; return arr[1]; }\n";
-        let mut p = crate::cpp::parser::CppParser::new(
-            unflattened_pack.as_bytes(),
-            "t.cpp",
-        );
+        let mut p = crate::cpp::parser::CppParser::new(unflattened_pack.as_bytes(), "t.cpp");
         let decls = p
             .parse_top_level()
             .unwrap_or_else(|e| panic!("D565: 模板体在语法层就被拒: {e:?}"));
@@ -46101,10 +46326,7 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
                 _ => None,
             })
             .collect();
-        assert!(
-            opaque.is_empty(),
-            "D565: 参数包那一形被本站误拒 = 整条落到 Opaque: {opaque:?}"
-        );
+        assert!(opaque.is_empty(), "D565: 参数包那一形被本站误拒 = 整条落到 Opaque: {opaque:?}");
         let wrong_question = p
             .diags
             .iter()
@@ -46202,10 +46424,7 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
                     if matches!(sema.hir.exprs[e.0].kind, HirExprKind::Destroy { .. })
             )
         });
-        assert!(
-            has_destroy,
-            "ok 体末必须有一条 Q 的 Destroy —— 帧登记没发生, 本件就是空转"
-        );
+        assert!(has_destroy, "ok 体末必须有一条 Q 的 Destroy —— 帧登记没发生, 本件就是空转");
         let before_frames = sema.dtor_frames.len();
         let before_temps = sema.func_temps.len();
         let err = sema
@@ -46251,11 +46470,15 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             )
         });
         assert!(!called, "枚举相等比较被编译成类 operator== 调用 (经 UDC)");
-        let builtin = sema
-            .hir
-            .exprs
-            .iter()
-            .any(|e| matches!(&e.kind, HirExprKind::BinaryOp { op: BinaryOp::Eq, .. }));
+        let builtin = sema.hir.exprs.iter().any(|e| {
+            matches!(
+                &e.kind,
+                HirExprKind::BinaryOp {
+                    op: BinaryOp::Eq,
+                    ..
+                }
+            )
+        });
         assert!(builtin, "e == ONE 必须落成内建比较");
     }
 
@@ -46462,7 +46685,9 @@ fn top_decl_trace_label(d: &crate::cpp::parser::CppDecl) -> String {
         D::MemberFn { class, name, .. } => format!("MemberFn({}::{})", class, name),
         D::Ctor { class, .. } => format!("Ctor({})", class),
         D::Dtor { class, .. } => format!("Dtor({})", class),
-        D::OperatorFn { class, op, .. } => format!("OpFn({:?})", class.as_deref().map(|c| (c, format!("{:?}", op)))),
+        D::OperatorFn { class, op, .. } => {
+            format!("OpFn({:?})", class.as_deref().map(|c| (c, format!("{:?}", op))))
+        },
         D::GlobalVar { name, .. } => format!("GlobalVar({})", name),
         D::Typedef { name, .. } => format!("Typedef({})", name),
         D::Template { decl, .. } => format!("Template<{}>", top_decl_trace_label(decl)),
@@ -46472,11 +46697,7 @@ fn top_decl_trace_label(d: &crate::cpp::parser::CppDecl) -> String {
         D::InlineNamespace { name, body } => {
             format!("InlineNamespace({:?})[{} decls]", name, body.len())
         },
-        D::RawExternC(l, inner) => format!(
-            "ExternC({})[{} decls]",
-            l.langs.join("+"),
-            inner.len()
-        ),
+        D::RawExternC(l, inner) => format!("ExternC({})[{} decls]", l.langs.join("+"), inner.len()),
         D::ExportBlock(inner) => format!("Export[{} decls]", inner.len()),
         D::FullSpec { .. } => "FullSpec".to_string(),
         D::PartialSpec { .. } => "PartialSpec".to_string(),

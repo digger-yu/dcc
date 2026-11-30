@@ -2146,8 +2146,7 @@ impl Codegen {
                                 // 「是不是数组」的判据内聚在 `gen_char_array_string_init`
                                 // 里（返回 bool），不在每个站点重写 `Type::Array` 匹配 ——
                                 // 生成入口与块内声明共用同一座，口径不会分叉。
-                                if !self.gen_char_array_string_init(&v.name.name, &v.ty, str_data)
-                                {
+                                if !self.gen_char_array_string_init(&v.name.name, &v.ty, str_data) {
                                     self.gen_expr(init, Self::EVAL_BASE);
                                     self.mov_to_stack(0, &v.name.name);
                                 }

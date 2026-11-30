@@ -106,7 +106,7 @@ fn round_up(v: u128, a: u128) -> u128 {
     if a == 0 {
         return v;
     }
-    (v + a - 1) / a * a
+    v.div_ceil(a) * a
 }
 
 /// 字节尺的向上取整 (规则 6: 记录尺寸取整到记录对齐) —— 与游标内部位位置的
@@ -123,7 +123,7 @@ fn round_up_bytes(v: u64, a: u64) -> u64 {
 fn excess_unit_span(pos: u128, size: u64, align: u64, type_bits: u64) -> bool {
     let align = u128::from(align);
     let o = pos % align;
-    (o + u128::from(size) + align - 1) / align > u128::from(type_bits) / align
+    (o + u128::from(size)).div_ceil(align) > u128::from(type_bits) / align
 }
 
 impl BitFieldCursor {
@@ -158,7 +158,12 @@ impl BitFieldCursor {
             return (fit_bits(self.pos / 8), (self.pos % 8) as u32);
         }
         if !spec.packed
-            && excess_unit_span(self.pos, spec.bit_width as u64, align_bits_u64, spec.container_bits())
+            && excess_unit_span(
+                self.pos,
+                spec.bit_width as u64,
+                align_bits_u64,
+                spec.container_bits(),
+            )
         {
             // 规则 2: 放不下就向上跨到下一个容器对齐边界。
             self.pos = round_up(self.pos, align);

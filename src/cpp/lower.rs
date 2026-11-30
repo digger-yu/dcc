@@ -1354,10 +1354,10 @@ impl Lower {
                 let mut link_names = tail.iter().map(|l| l.name.clone()).peekable();
                 while let Some(member) = link_names.next() {
                     let Some(tds) = self.inst_typedefs.get(&key) else {
-                        return format!("int /*M30 unresolved tpl-member: {}*/", member).into();
+                        return format!("int /*M30 unresolved tpl-member: {}*/", member);
                     };
                     let Some((_, target)) = tds.iter().find(|(n, _)| *n == member) else {
-                        return format!("int /*M30 unresolved tpl-member: {}*/", member).into();
+                        return format!("int /*M30 unresolved tpl-member: {}*/", member);
                     };
                     if link_names.peek().is_none() {
                         return self.mangle_to_c_ns(target);
@@ -1366,11 +1366,7 @@ impl Lower {
                     match target {
                         MangleType::Class(n) => key = TemplateRegistry::key_for(n, &[]),
                         other => {
-                            return format!(
-                                "int /*D212 chain through non-class: {:?}*/",
-                                other
-                            )
-                            .into();
+                            return format!("int /*D212 chain through non-class: {:?}*/", other);
                         },
                     }
                 }
@@ -1511,9 +1507,7 @@ impl Lower {
             },
             // 静态初值里的 `T()` 就是 `(T)0` 那一形 (标量/聚合零初始化), 折成
             // Cast 后交回同一条常量折叠路。
-            CppExpr::ValueInit(t) => {
-                CppExpr::Cast(t.clone(), Box::new(CppExpr::IntLit(0)))
-            },
+            CppExpr::ValueInit(t) => CppExpr::Cast(t.clone(), Box::new(CppExpr::IntLit(0))),
             CppExpr::StaticCast { ty, expr } => CppExpr::StaticCast {
                 ty: ty.clone(),
                 expr: Box::new(self.fold_static_init_expr(expr)),
@@ -2555,7 +2549,9 @@ impl Lower {
             MangleType::LongDouble => 16,
             // D311: 一个 `T&&` 对象与 `T&` / `T*` 同样是一枚机器字 (x86-64: 8/8),
             // 布局表不再另开一格。
-            MangleType::Pointer { .. } | MangleType::Reference { .. } | MangleType::RvalueReference { .. } => 8,
+            MangleType::Pointer { .. }
+            | MangleType::Reference { .. }
+            | MangleType::RvalueReference { .. } => 8,
             MangleType::Class(n) => *self.class_aligns.get(&self.cls_key(n)).unwrap_or(&8),
             MangleType::Template { name, args } => *self
                 .class_aligns
@@ -2579,7 +2575,9 @@ impl Lower {
             MangleType::LongDouble => 16,
             // D311: 一个 `T&&` 对象与 `T&` / `T*` 同样是一枚机器字 (x86-64: 8/8),
             // 布局表不再另开一格。
-            MangleType::Pointer { .. } | MangleType::Reference { .. } | MangleType::RvalueReference { .. } => 8,
+            MangleType::Pointer { .. }
+            | MangleType::Reference { .. }
+            | MangleType::RvalueReference { .. } => 8,
             MangleType::Class(n) => *self.class_sizes.get(&self.cls_key(n)).unwrap_or(&8),
             MangleType::Template { name, args } => *self
                 .class_sizes
@@ -4855,8 +4853,9 @@ impl Lower {
             is_static: spec.is_static,
             is_volatile: spec.is_volatile,
             is_const: spec.is_const,
-        
-            qual_path: None,};
+
+            qual_path: None,
+        };
         // 逐个 declarator: 记录类型 + 生成声明符文本 + 收集 ctor 调用
         let mut decl_text: Vec<String> = Vec::with_capacity(declarators.len());
         // (变量名, ctor 实参)
@@ -5086,14 +5085,7 @@ impl Lower {
                     self.typedef_aliases.insert(name.clone(), ty.clone());
                 }
             },
-            CppStmt::LocalVar {
-                ty,
-                name,
-                init,
-                is_volatile: _,
-                is_const: _,
-                ..
-            } => {
+            CppStmt::LocalVar { ty, name, init, .. } => {
                 // M17.0: auto / decltype(auto) 真类型推导
                 let resolved_ty = if ty.is_unresolved() {
                     if let Some(e) = init {
@@ -5252,14 +5244,7 @@ impl Lower {
                 self.out
                     .push_str("/*D216 block-scope extern: not emitted by C lowering*/\n");
             },
-            CppStmt::StaticLocal {
-                ty,
-                name,
-                init,
-                is_volatile: _,
-                is_const: _,
-                ..
-            } => {
+            CppStmt::StaticLocal { ty, name, init, .. } => {
                 // M10+: 静态局部变量 - 触发 __cxa_guard_* 线程安全单次初始化
                 // Itanium C++ ABI: 静态局部变量存放在 .rodata/.data, 初始化由 guard 保护
                 self.local_var_types.insert(name.clone(), ty.clone());
@@ -5640,15 +5625,13 @@ impl Lower {
             // 判据。发一个**不存在**的函数名 (与 `__dcc_unsupported_pseudo_dtor` 同一
             // 姿态): 漏网时链接期点名失败, 而不是折成常量 0 悄悄编过。
             CppExpr::TypeTrait { k, .. } => {
-                self.out.push_str(&format!(
-                    "__dcc_unsupported_type_trait_{}(",
-                    k.keyword()
-                ));
-            }
+                self.out
+                    .push_str(&format!("__dcc_unsupported_type_trait_{}(", k.keyword()));
+            },
             CppExpr::IntLit(v) => self.out.push_str(&v.to_string()),
             // D487: C 文本里 `nullptr` 的等价物是空指针常量 `0` (C 侧没有
             // nullptr_t 身份; 语义判据已在 sema 完成, 这里只保留值)。
-            CppExpr::NullPtr => self.out.push_str("0"),
+            CppExpr::NullPtr => self.out.push('0'),
             // M26.1: 浮点字面量原样透传 (含 0x / 指数 / 后缀)
             CppExpr::FloatLit(s) => self.out.push_str(s),
             CppExpr::StrLit(s) => self.out.push_str(&format!("\"{}\"", s)),
@@ -5657,11 +5640,9 @@ impl Lower {
             // 同一姿态): 漏网时链接期点名失败, 而不是悄悄按窄字面量发出去 —— 那是把
             // `char16_t` 的内容写成 1 字节一元的串, 与 g++ 逐字节不同。
             CppExpr::TypedStrLit { enc, .. } => {
-                self.out.push_str(&format!(
-                    "__dcc_unsupported_typed_str_lit_{}(",
-                    enc.char_spelling()
-                ));
-            }
+                self.out
+                    .push_str(&format!("__dcc_unsupported_typed_str_lit_{}(", enc.char_spelling()));
+            },
             CppExpr::StrConcat(parts) => {
                 self.out.push('"');
                 for p in parts {
@@ -5700,7 +5681,9 @@ impl Lower {
                 self.out.push_str(&format!("this->{}", s));
             },
             CppExpr::QualifiedAccess(_, s) => self.out.push_str(s),
-            CppExpr::TplStaticAccess { name, args, member, .. } => {
+            CppExpr::TplStaticAccess {
+                name, args, member, ..
+            } => {
                 // M29: `Tpl<Args>::member` - 先触发模板类实例化 (保证类内
                 // enum 常量已发射), 实例类内常量以实例名为前缀, 引用处同步.
                 let inst_name = instantiated_class_name(name, args);
@@ -6022,7 +6005,7 @@ impl Lower {
                 self.out.push_str(&format!("{}(", mangle_op_delete_array()));
                 self.emit_expr(p);
                 self.out.push(')');
-            }
+            },
             // D257: 伪析构调用在 C 文本降级路径**没有对应实体** (那条路径没有析构
             // 合成)。发一个永不定义的调用, 让它在链接期响亮失败, 而不是静默丢掉析构。
             CppExpr::PseudoDtor { obj, .. } => {
@@ -6108,7 +6091,8 @@ impl Lower {
             // `T()` 值初始化: 旧文本路径用 C99 复合字面量 `((T){0})` ——
             // 标量与聚合都合法, 零初始化语义一致。
             CppExpr::ValueInit(ty) => {
-                self.out.push_str(&format!("(({}){{0}})", self.mangle_to_c_ns(ty)));
+                self.out
+                    .push_str(&format!("(({}){{0}})", self.mangle_to_c_ns(ty)));
             },
             CppExpr::Cast(ty, e) => {
                 // 虚基 this-adjust 上转型: (Base*)&obj / (Base*)p / (Base)obj

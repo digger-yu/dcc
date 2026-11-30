@@ -193,7 +193,7 @@ pub fn render_struct_text(struct_name: &str) -> String {
     let shape = canonical();
     debug_assert_eq!(shape.struct_name, struct_name);
     let mut s = format!("struct {struct_name} {{\n");
-    for f in &shape.fields[..] {
+    for f in shape.fields {
         s.push_str(&format!("    {0} {1};\n", f.ty.c_text(), f.name));
     }
     s.push_str("};\n");
@@ -294,7 +294,7 @@ mod tests {
         let aarch = include_str!("../codegen/aarch64/special/builtins.rs");
         let riscv = include_str!("../codegen/riscv64/special/builtins.rs");
         let mut missing: Vec<String> = Vec::new();
-        for f in &canonical().fields[..] {
+        for f in canonical().fields {
             if f.offset == 0 {
                 continue;
             }
@@ -348,7 +348,7 @@ mod tests {
         let text = render_struct_text(VA_LIST_STRUCT_NAME);
         assert!(text.starts_with(&format!("struct {VA_LIST_STRUCT_NAME} {{\n")));
         let mut pos = 0usize;
-        for f in &canonical().fields[..] {
+        for f in canonical().fields {
             let needle = format!("{0} {1};", f.ty.c_text(), f.name);
             let at = text[pos..]
                 .find(&needle)

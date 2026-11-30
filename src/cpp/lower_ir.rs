@@ -275,7 +275,10 @@ fn eh_collect_cleanup_sites(
                     let unit = if path.is_empty() {
                         EhCleanupUnit::Whole(*symbol)
                     } else {
-                        EhCleanupUnit::Element { symbol: *symbol, path }
+                        EhCleanupUnit::Element {
+                            symbol: *symbol,
+                            path,
+                        }
                     };
                     if sites.stmt_of.contains_key(&unit) {
                         activate_at.insert(*n, unit);
@@ -383,9 +386,7 @@ fn eh_collect_dtor_stmts(
         return;
     };
     let kind = stmt.kind.clone();
-    let rec = |out: &mut EhDtorSites, s: HirStmtId| {
-        eh_collect_dtor_stmts(hir, s, out, depth + 1)
-    };
+    let rec = |out: &mut EhDtorSites, s: HirStmtId| eh_collect_dtor_stmts(hir, s, out, depth + 1);
     match &kind {
         HirStmtKind::Expr(e) => {
             if let Some(unit) = eh_destroy_unit_of(hir, *e) {
@@ -439,11 +440,9 @@ fn eh_collect_dtor_stmts(
                 rec(out, *s);
             }
             rec(out, *body);
-        }
+        },
         HirStmtKind::DoWhile {
-            body,
-            cond_exit,
-            ..
+            body, cond_exit, ..
         } => {
             for s in cond_exit {
                 rec(out, *s);
@@ -496,7 +495,10 @@ fn eh_collect_dtor_stmts(
 /// sema 的 `build_slot_dtor_stmts` 对数组就是按这套嵌套 `Index` 逐元素发的。
 /// 下标不是字面量的那一形交 `None`：那时「这条析构管哪一枚元素」没法在静态侧
 /// 归位，宁可不激活也不猜（自动数组的初始化下标都是常量，猜的代价是乱毁元素）。
-fn eh_place_site_of(hir: &HirTranslationUnit, place_id: HirExprId) -> Option<(SymbolId, Vec<i128>)> {
+fn eh_place_site_of(
+    hir: &HirTranslationUnit,
+    place_id: HirExprId,
+) -> Option<(SymbolId, Vec<i128>)> {
     let expr = hir.exprs.get(place_id.0)?;
     match &expr.kind {
         HirExprKind::AddressOf(inner) => eh_index_path_of(hir, *inner),
@@ -827,12 +829,7 @@ fn type_sig(symbols: &[CxxSymbol], ty: &CxxType) -> String {
         CxxType::Array { cv, to: inner, len } => {
             // [dcl.array]/1: 元素 cv 是数组类型身份的一部分; Itanium 的 cv 码紧接在
             // `A<n>_` 之后 (`const int[4]` = `A4_Ki`), 与 `Pointer` 臂同一份编码真源。
-            format!(
-                "A{}{}{}",
-                len.unwrap_or(0),
-                cv.sig_suffix(),
-                type_sig(symbols, inner)
-            )
+            format!("A{}{}{}", len.unwrap_or(0), cv.sig_suffix(), type_sig(symbols, inner))
         },
         CxxType::Class(id) => format!(
             "C{}",
@@ -976,8 +973,7 @@ impl<'a> IrLowerer<'a> {
                             is_extern_decl: sym.is_extern_decl,
                             is_internal_linkage: sym.linkage
                                 == crate::cpp::sema::CxxLinkage::Internal,
-                            is_vague_linkage: sym.linkage
-                                == crate::cpp::sema::CxxLinkage::Vague,
+                            is_vague_linkage: sym.linkage == crate::cpp::sema::CxxLinkage::Vague,
                         });
                     }
                 }
@@ -1342,9 +1338,7 @@ impl<'a> IrLowerer<'a> {
             CxxType::Wchar => Ok(Type::Int),
             CxxType::Char16 => Ok(Type::Char16),
             CxxType::Char32 => Ok(Type::Char32),
-            CxxType::Integer { kind, .. } => {
-                self.lower_int_type(kind.bits(), kind.is_signed())
-            },
+            CxxType::Integer { kind, .. } => self.lower_int_type(kind.bits(), kind.is_signed()),
             CxxType::Float { bits } => match bits {
                 32 => Ok(Type::Float),
                 64 => Ok(Type::Double),
@@ -1374,11 +1368,19 @@ impl<'a> IrLowerer<'a> {
                 let inner_ty = self.lower_type(inner)?;
                 Ok(Type::Ptr(Box::new(QualType::new(inner_ty))))
             },
-            CxxType::Array { to: inner, len: Some(n), .. } => {
+            CxxType::Array {
+                to: inner,
+                len: Some(n),
+                ..
+            } => {
                 let inner_ty = self.lower_type(inner)?;
                 Ok(Type::Array(Box::new(QualType::new(inner_ty)), crate::ast::ArraySize::Const(*n)))
             },
-            CxxType::Array { to: inner, len: None, .. } => {
+            CxxType::Array {
+                to: inner,
+                len: None,
+                ..
+            } => {
                 // 未指定大小的数组 → 指针（C 语义退化）
                 let inner_ty = self.lower_type(inner)?;
                 Ok(Type::Ptr(Box::new(QualType::new(inner_ty))))
@@ -1452,9 +1454,11 @@ impl<'a> IrLowerer<'a> {
                 })?;
                 Ok(abi.size)
             },
-            CxxType::Array { to: elem, len: Some(n), .. } => {
-                Ok(self.size_of_cxx_type(elem)? * *n as u64)
-            },
+            CxxType::Array {
+                to: elem,
+                len: Some(n),
+                ..
+            } => Ok(self.size_of_cxx_type(elem)? * *n as u64),
             other => Ok(type_size(&self.lower_type(other)?)),
         }
     }
@@ -1472,10 +1476,9 @@ impl<'a> IrLowerer<'a> {
     pub fn align_of_cxx_type(&self, ty: &CxxType) -> Result<u64, LowerIrError> {
         match ty {
             CxxType::Class(id) => {
-                let abi = self
-                    .abis
-                    .get(id)
-                    .ok_or_else(|| LowerIrError::Internal(format!("ABI for class {} not found", id.0)))?;
+                let abi = self.abis.get(id).ok_or_else(|| {
+                    LowerIrError::Internal(format!("ABI for class {} not found", id.0))
+                })?;
                 Ok(abi.align)
             },
             CxxType::Array { to: elem, .. } => self.align_of_cxx_type(elem),
@@ -2074,10 +2077,7 @@ fn needs_base_offset_adjustment(src: &CxxType, target: &CxxType) -> bool {
 /// 只发一条 —— 那是漏毁不是时机差。条件那一圈有自己的读同一座冲刷的位置：
 /// [`Self::run_condition_exit`]（五条控制支各读一次，点在「条件求值完了、分支还没走」）。
 fn is_full_expr_boundary(kind: &HirStmtKind) -> bool {
-    matches!(
-        kind,
-        HirStmtKind::Expr(_) | HirStmtKind::Decl { .. } | HirStmtKind::Asm { .. }
-    )
+    matches!(kind, HirStmtKind::Expr(_) | HirStmtKind::Decl { .. } | HirStmtKind::Asm { .. })
 }
 
 /// 构造调用点的实参是否必须按**引用绑定** (地址) 语境降级 —— D116 R7 收口的第七处消费点。
@@ -2305,7 +2305,7 @@ fn mem_lvalue_compound_form(
                 object: *object,
                 field: *field,
             })
-        }
+        },
         _ => None,
     }
 }
@@ -2411,10 +2411,7 @@ fn stores_bool(ty: &CxxType) -> bool {
 /// 「这一格的值是一枚聚合对象（装不进一枚 `Operand`）」吗 —— `Operand` 只装标量与地址,
 /// 所以「能不能把某个表达式的值原样交回上层」这一问要先答它。
 fn ir_ty_is_aggregate(ty: &Type) -> bool {
-    matches!(
-        ty,
-        Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
-    )
+    matches!(ty, Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _))
 }
 
 /// 「这枚整体赋值的**结果**只能以地址表示」吗 —— 左侧是一枚类别名对象, 又不是具名实体
@@ -2455,10 +2452,7 @@ fn whole_assign_result_is_object_addr(lhs_kind: &HirExprKind, lhs_ty: &CxxType) 
 /// `lower_aggregate_ref_whole_store` —— D125/D386/D580 已坐实的「引用整体赋值按所指
 /// 宽度整体 Store」, 地址由 `lower_expr` 对返回引用的调用给出(所指对象地址, :1907)。
 /// 标量引用、按值返回的调用、非引用左端一律不认, 保持各自既有路径逐字不变。
-fn aggregate_ref_call_assign_referent(
-    lhs_kind: &HirExprKind,
-    lhs_ty: &CxxType,
-) -> Option<ClassId> {
+fn aggregate_ref_call_assign_referent(lhs_kind: &HirExprKind, lhs_ty: &CxxType) -> Option<ClassId> {
     if !matches!(lhs_kind, HirExprKind::Call { .. }) {
         return None;
     }
@@ -3195,7 +3189,10 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // D525: 地址只求一次 —— 标量臂 (写后交回) 与聚合臂 (整宽拷贝) 共用这一枚。
         let ptr_ty = Type::Ptr(Box::new(QualType::new(ty.clone())));
         let addr = self.lower_sym_addr(lname, ptr_ty);
-        if matches!(ty, Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)) {
+        if matches!(
+            ty,
+            Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
+        ) {
             // [expr.ass]/1 整体赋值: 聚合赋值在后端已是一条按宽度整体拷贝
             // (`ssa::expr_rebuild::store_pointee_ty` 保留 `Struct`/`Union` 指型,
             // D126/D580 放开), 唯一要求是**地址带着聚合指型** —— 与
@@ -3484,10 +3481,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     // 间接读给值, 聚合所指交槽里的那个地址由 `NeedsObjectLoad` 接。
                     // 这里若沿用「表达式类型是引用 ⇒ `&lname`」的旧规则会把**存放地址
                     // 的槽**当作对象本体 (实测 `const W &r = 4; r.v` 读 4244200)。
-                    if matches!(
-                        sym_ty,
-                        CxxType::LValueRef { .. } | CxxType::RValueRef { .. }
-                    ) {
+                    if matches!(sym_ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) {
                         let addr = self.global_ref_slot_value(*sym_id, &sym_ty)?;
                         if let Some(referent) = scalar_ref_referent(&sym_ty) {
                             return self.load_referent(
@@ -3516,10 +3510,9 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     // `HirExprKind::Global` 臂的同名判据同一口径。
                     if let CxxType::Array { to: inner, .. } = &sym_ty {
                         let elem_ty = self.lowerer.lower_type(inner)?;
-                        return Ok(self.lower_sym_addr(
-                            lname,
-                            Type::Ptr(Box::new(QualType::new(elem_ty))),
-                        ));
+                        return Ok(
+                            self.lower_sym_addr(lname, Type::Ptr(Box::new(QualType::new(elem_ty))))
+                        );
                     }
                     match lowered_ty {
                         Type::Array(_, _)
@@ -3649,10 +3642,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 // 在这里提前补读会让写臂 (`lower_ref_lvalue_store` 等以
                 // `lower_expr` 为地址来源) 把**值**当 Store 目标 —— 静默野写。
                 let sym_ty = self.lowerer.get_symbol(*sym_id)?.ty.clone();
-                if matches!(
-                    sym_ty,
-                    CxxType::LValueRef { .. } | CxxType::RValueRef { .. }
-                ) {
+                if matches!(sym_ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) {
                     return self.global_ref_slot_value(*sym_id, &sym_ty);
                 }
                 // 全局变量: 值语义 = 按符号取值
@@ -3668,10 +3658,9 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 // 走 `lower_sym_addr` (AddrOf → `lea`), 与 vtable/typeinfo 数组全局同口径。
                 if let CxxType::Array { to: inner, .. } = &sym_ty {
                     let elem_ty = self.lowerer.lower_type(inner)?;
-                    return Ok(self.lower_sym_addr(
-                        name,
-                        Type::Ptr(Box::new(QualType::new(elem_ty))),
-                    ));
+                    return Ok(
+                        self.lower_sym_addr(name, Type::Ptr(Box::new(QualType::new(elem_ty))))
+                    );
                 }
                 Ok(Operand::SymAddr(name, ty))
             },
@@ -3739,7 +3728,12 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 // 已退化成 `Ptr(elem)`, 会把初值列折成首元素标量 (实测
                 // `int* p = (int[]){1,2,3}` 里 p 拿到 1 → 段错误)。这里从 target
                 // 显式重建 `Type::Array`, 边界由初值列元素个数推断。
-                if let CxxType::Array { to: elem, len: bound, .. } = target {
+                if let CxxType::Array {
+                    to: elem,
+                    len: bound,
+                    ..
+                } = target
+                {
                     let init_elems = match &self.get_expr(*expr)?.kind {
                         HirExprKind::InitList { elems, .. } => Some(elems.clone()),
                         _ => None,
@@ -3836,15 +3830,9 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 ctor,
                 elided_src,
                 init,
-            } => self.lower_new(
-                ty,
-                args,
-                placement.as_deref(),
-                *is_array,
-                *ctor,
-                *elided_src,
-                *init,
-            ),
+            } => {
+                self.lower_new(ty, args, placement.as_deref(), *is_array, *ctor, *elided_src, *init)
+            },
 
             HirExprKind::Delete {
                 ptr,
@@ -3979,11 +3967,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         let dest = self.fresh_syn("_tmp", Self::bin_result_ir_ty(op, result_ty));
         self.push_inst(Inst {
             dest: Some(dest.clone()),
-            kind: InstKind::Bin {
-                op: ast_op,
-                l,
-                r,
-            },
+            kind: InstKind::Bin { op: ast_op, l, r },
             span: dummy_span(),
         });
         Ok(Operand::Var(dest))
@@ -4178,7 +4162,9 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     kind => {
                         let val_is_aggregate = matches!(
                             result_ty,
-                            Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _)
+                            Type::Array(_, _)
+                                | Type::Struct(_, _, _, _, _)
+                                | Type::Union(_, _, _, _, _)
                         );
                         match mem_lvalue_incdec_form(kind, val_is_aggregate) {
                             Some(mem) => self.lower_incdec_mem(mem, op, result_ty, deliver_addr),
@@ -4450,7 +4436,12 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             if is_bitfield {
                 if let Some((obj, obj_ty, is_arrow, is_volatile)) = base {
                     return self.member_load_with_obj(
-                        obj, obj_ty, is_arrow, field_id, result_ty, is_volatile,
+                        obj,
+                        obj_ty,
+                        is_arrow,
+                        field_id,
+                        result_ty,
+                        is_volatile,
                     );
                 }
             } else if deliver_addr {
@@ -4840,7 +4831,10 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     /// 是不是位域问布局表 (`D512`: 位域没有可直接寻址的存储), 成员访问的**基数**能不能交出
     /// 地址问 [`Self::object_base_addr_seekable`]。类型侧再挡三道:
     /// 类别名 (`D523`)、聚合 (`D513`)、引用型操作数 (归 `lower_ref_lvalue_*` 那一圈)。
-    fn scalar_object_is_addr_deliverable(&mut self, obj_id: HirExprId) -> Result<bool, LowerIrError> {
+    fn scalar_object_is_addr_deliverable(
+        &mut self,
+        obj_id: HirExprId,
+    ) -> Result<bool, LowerIrError> {
         let o = self.get_expr(obj_id)?;
         if matches!(
             o.ty,
@@ -4874,9 +4868,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             // 退化地址, 再多一条 `Cast` 会让 SSA 重建把整个数组 `rep movsq` 到栈上再写进去
             // (静默丢写 = 红线)。`D529` 站把那条根修掉了 (基数一律走地址真源), 这一臂因此
             // 换成问**同一座**「基数自己交不交得出地址」(`FieldAccess` 臂已在用),  bespoke 的界删除。
-            HirExprKind::Index { array, .. } => {
-                (self.object_base_addr_seekable(*array)?, false)
-            },
+            HirExprKind::Index { array, .. } => (self.object_base_addr_seekable(*array)?, false),
             _ => (true, false),
         };
         Ok(in_memory && !is_bitfield)
@@ -4935,8 +4927,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             | HirExprKind::This
             | HirExprKind::Dereference(_)
             | HirExprKind::UnaryOp {
-                op: UnaryOp::Deref,
-                ..
+                op: UnaryOp::Deref, ..
             } => Ok(None),
             // 嵌套成员 / 下标 / 基类转换: 值类别跟着**最里层**那一环 (`fq ().m.w = 7` 坏在
             // `fq ()`, 而 `qa [0].w = 5` 的基数 `qa` 是具名对象)。
@@ -4955,12 +4946,10 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 then_expr,
                 else_expr,
                 ..
-            } => Ok(
-                match self.member_base_offending_rvalue(*then_expr)? {
-                    Some(bad) => Some(bad),
-                    None => self.member_base_offending_rvalue(*else_expr)?,
-                },
-            ),
+            } => Ok(match self.member_base_offending_rvalue(*then_expr)? {
+                Some(bad) => Some(bad),
+                None => self.member_base_offending_rvalue(*else_expr)?,
+            }),
             // 其余形态 (调用 / 转换 / 构造 / 字面量 / 取址…) 只有**类型是左值引用**时才是
             // lvalue —— 右值引用形态 (`std::move (x)` / 返回 `Q&&` 的调用 / 折到 `Q&&` 的
             // 转换) 是 xvalue, 其成员访问是 prvalue ⇒ 一并拒。
@@ -5031,7 +5020,10 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     /// 类别名左侧沿用 `D511` 那一问 (装不下值 ⇒ 交地址); 标量左侧走
     /// [`Self::scalar_object_is_addr_deliverable`] —— 装得下值也还得交地址, 因为使用点要的
     /// 是**身份**。两条都False时保持既有交付 (具名自动局部的 SSA 重绑定 = `D515` 的账)。
-    fn assign_result_delivers_object_addr(&mut self, lhs_id: HirExprId) -> Result<bool, LowerIrError> {
+    fn assign_result_delivers_object_addr(
+        &mut self,
+        lhs_id: HirExprId,
+    ) -> Result<bool, LowerIrError> {
         let lhs = self.get_expr(lhs_id)?;
         if matches!(lhs.ty, CxxType::Class(_)) {
             return Ok(whole_assign_result_is_object_addr(&lhs.kind, &lhs.ty));
@@ -5131,8 +5123,11 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // (赋值表达式的结果)。复用 `lower_assign` 各分支左值既有写臂, 与 `lower_conditional`
         // 同一枚基本块分支范式。提前取出字段 (HirExprId 是 Copy), 避免与下方 `lhs_expr` 的
         // 借用冲突。
-        if let HirExprKind::Conditional { cond, then_expr, else_expr } =
-            self.get_expr(lhs_id)?.kind.clone()
+        if let HirExprKind::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } = self.get_expr(lhs_id)?.kind.clone()
         {
             let then_bb = self.unique_bb("condstore_then");
             let else_bb = self.unique_bb("condstore_else");
@@ -5199,9 +5194,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         if let Some((cid, object, field)) =
             aggregate_ref_field_assign_referent(&lhs_expr.kind, &lhs_expr.ty)
         {
-            let ptr_ty = Type::Ptr(Box::new(QualType::new(
-                self.lowerer.lower_type(&CxxType::Class(cid))?,
-            )));
+            let ptr_ty =
+                Type::Ptr(Box::new(QualType::new(self.lowerer.lower_type(&CxxType::Class(cid))?)));
             let addr = self.field_lvalue_addr(object, field, &ptr_ty)?;
             let is_volatile = lhs_expr.ty.is_volatile();
             return self.lower_aggregate_ref_whole_store(cid, addr, rhs, is_volatile);
@@ -5303,7 +5297,9 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 let mut volatile_slot: Option<Operand> = None;
                 if sym_is_volatile {
                     match &ty {
-                        Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _) => {},
+                        Type::Array(_, _)
+                        | Type::Struct(_, _, _, _, _)
+                        | Type::Union(_, _, _, _, _) => {},
                         _ => {
                             let addr = self
                                 .fresh_var("vaddr", Type::Ptr(Box::new(QualType::new(ty.clone()))));
@@ -5385,10 +5381,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         "assignment to a function name (not an lvalue)".to_string(),
                     ));
                 }
-                if matches!(
-                    sym_ty,
-                    CxxType::LValueRef { .. } | CxxType::RValueRef { .. }
-                ) {
+                if matches!(sym_ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) {
                     // D386: 标量所指已被上面的 `ref_lvalue_designated_addr` 接管
                     // (走 D75 的同一条 Store); 到这里的是聚合所指, 按 D125 的共同
                     // 写臂处理 —— 绝不能落到 `lower_static_storage_store`: 那会把
@@ -5441,7 +5434,12 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     )?;
                     let read_ty = self.lowerer.lower_type(&lhs_ty)?;
                     return self.member_load_with_obj(
-                        obj, obj_ty, is_arrow, *field, &read_ty, is_volatile,
+                        obj,
+                        obj_ty,
+                        is_arrow,
+                        *field,
+                        &read_ty,
+                        is_volatile,
                     );
                 }
                 if deliver_addr {
@@ -6028,8 +6026,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         if let Some(mem) =
             mem_lvalue_compound_form(op, &lhs_expr.kind, val_is_aggregate, field_is_bitfield)
         {
-            return self
-                .lower_mem_lvalue_compound_assign(mem, op, result_ty, rhs_id, deliver_addr);
+            return self.lower_mem_lvalue_compound_assign(mem, op, result_ty, rhs_id, deliver_addr);
         }
         // D563 [expr.ass]/1: E2 先于 E1 定序，于是左侧那枚旧值的读取必须排在
         // 右侧全部求值之后。命名的标量存储（自动局部量 / 静态局部量 / 全局对象）
@@ -6181,14 +6178,10 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             // 正确判据是查**类层级真源**: 只有 `find_base_layout(from, to)` 命中时
             // 才有子对象偏移可加; 其余一律按 `inner` 物化 (UDC 结果已在 sema 侧
             // 转成目标类 prvalue, 或本就是同型绑定), 不做偏移。
-            let as_derived = match (
-                class_of_object_type(&arg_expr.ty),
-                class_of_object_type(pt),
-            ) {
-                (Some(from), Some(to)) if from != to => self
-                    .lowerer
-                    .find_base_layout(from, to)?
-                    .is_some(),
+            let as_derived = match (class_of_object_type(&arg_expr.ty), class_of_object_type(pt)) {
+                (Some(from), Some(to)) if from != to => {
+                    self.lowerer.find_base_layout(from, to)?.is_some()
+                },
                 _ => false,
             };
             let temp_ty = if as_derived { &arg_expr.ty } else { inner };
@@ -6981,14 +6974,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         }
         let (object, obj_ty, object_is_arrow) = self.lower_member_object(object_id)?;
         let obj_is_volatile = self.obj_base_is_volatile(object_id);
-        self.member_store_with_obj(
-            object,
-            obj_ty,
-            object_is_arrow,
-            field_id,
-            src,
-            obj_is_volatile,
-        )
+        self.member_store_with_obj(object, obj_ty, object_is_arrow, field_id, src, obj_is_volatile)
     }
 
     /// [`Self::lower_field_store`] 的内圈: 对象基数由调用方给 (已求过的那一枚)。
@@ -7290,13 +7276,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         }
         // 静态存储的引用 (`static int &r = x;` / 命名空间作用域 `r`): 名字不是栈槽,
         // 槽里那枚被绑地址要**读一次全局符号**才拿到 (D386)。
-        if self
-            .lowerer
-            .get_symbol(sym_id)
-            .ok()?
-            .linkage_name
-            .is_some()
-        {
+        if self.lowerer.get_symbol(sym_id).ok()?.linkage_name.is_some() {
             return self.global_ref_slot_value(sym_id, &sym_ty).ok();
         }
         let name = IrLowerer::local_slot_name(self.lowerer.get_symbol(sym_id).ok()?);
@@ -7394,12 +7374,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // `D524`: 标量的前缀自增/自减结果同样以地址交付 ⇒ 值语境在这里补一次 `Load`。
         if self.node_is_object_addr_result(id)? {
             let addr = self.lower_expr(id)?;
-            return self.load_referent(
-                addr,
-                &expr.ty,
-                expr.ty.is_volatile(),
-                "agg_assign_value",
-            );
+            return self.load_referent(addr, &expr.ty, expr.ty.is_volatile(), "agg_assign_value");
         }
         match deref_base_form(&expr.ty, &expr.kind) {
             DerefBaseForm::NeedsReferentLoad(referent) => {
@@ -7859,8 +7834,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     },
                     _ => {
                         return Err(LowerIrError::Unsupported(
-                            "inline asm output array index must be an integer literal"
-                                .to_string(),
+                            "inline asm output array index must be an integer literal".to_string(),
                         ))
                     },
                 };
@@ -7991,9 +7965,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     // (`named_ref_slot_addr`) 拿到槽值, 其余引用形表示本身就是地址。
                     let ref_ty = obj_expr.ty.clone();
                     return match &obj_expr.kind {
-                        HirExprKind::Global(sym_id) => {
-                            self.global_ref_slot_value(*sym_id, &ref_ty)
-                        },
+                        HirExprKind::Global(sym_id) => self.global_ref_slot_value(*sym_id, &ref_ty),
                         _ => self.lower_expr(object_id),
                     };
                 }
@@ -8066,7 +8038,12 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 // 门控用既有 `object_base_addr_seekable` (「问」比「做」保守, D87):
                 // 任一臂答不出就继续落到下面的硬错, **绝不物化一份副本** ——
                 // D529 实测物化会把写落进栈上副本, 16 形静默丢写。
-                if let HirExprKind::Conditional { cond, then_expr, else_expr } = &obj_expr.kind {
+                if let HirExprKind::Conditional {
+                    cond,
+                    then_expr,
+                    else_expr,
+                } = &obj_expr.kind
+                {
                     let (cond, then_expr, else_expr) = (*cond, *then_expr, *else_expr);
                     let then_ok = self.object_base_addr_seekable(then_expr)?;
                     let else_ok = self.object_base_addr_seekable(else_expr)?;
@@ -8122,7 +8099,9 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 // 只在被转换对象确实是「可取址的左景物」时递归, 其它形状仍如实报错。
                 if let HirExprKind::BaseCast { object, from, to } = &obj_expr.kind {
                     let base_addr = self.lower_object_lvalue_addr(*object)?;
-                    let offset = self.lowerer.find_base_layout(*from, *to)
+                    let offset = self
+                        .lowerer
+                        .find_base_layout(*from, *to)
                         .map(|l| l.map(|x| x.offset).unwrap_or(0))
                         .unwrap_or(0);
                     // 仅主基类 (offset 0) 恒等放行; 非主基类需要指针偏移运算,
@@ -8253,10 +8232,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 // D386: `&r` 里 `r` 是全局引用时, 取的是**被引对象**的地址 ——
                 // 槽里的那枚指针, 不是槽自身的地址 ([dcl.ref]/1: 引用不是对象)。
                 let sym_ty = self.lowerer.get_symbol(*sym_id)?.ty.clone();
-                if matches!(
-                    sym_ty,
-                    CxxType::LValueRef { .. } | CxxType::RValueRef { .. }
-                ) {
+                if matches!(sym_ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) {
                     return self.global_ref_slot_value(*sym_id, &sym_ty);
                 }
                 // 数据对象的 `&g` 必须是**符号地址**: `InstKind::AddrOf` 重建为
@@ -8350,11 +8326,9 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 ..
             } => {
                 let (then_expr, else_expr) = (*then_expr, *else_expr);
-                if matches!(
-                    inner_expr.ty,
-                    CxxType::LValueRef { .. } | CxxType::RValueRef { .. }
-                ) || (self.object_base_addr_seekable(then_expr)?
-                    && self.object_base_addr_seekable(else_expr)?)
+                if matches!(inner_expr.ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. })
+                    || (self.object_base_addr_seekable(then_expr)?
+                        && self.object_base_addr_seekable(else_expr)?)
                 {
                     let base = self.lower_object_lvalue_addr(inner_id)?;
                     return self.compute_member_ptr(base, 0, result_ty);
@@ -8422,7 +8396,10 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                                     } else {
                                         "global"
                                     },
-                                    self.lowerer.get_symbol(*s).map(|s| s.name.clone()).unwrap_or_default(),
+                                    self.lowerer
+                                        .get_symbol(*s)
+                                        .map(|s| s.name.clone())
+                                        .unwrap_or_default(),
                                     e.ty
                                 ),
                                 k => format!("{:?} {:?}", k, e.ty),
@@ -9222,9 +9199,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // 形状判据 (`agg_place_leaf_count` / `agg_place_plan_ok`) 一个都不少: 基类 /
         // 虚基类 / vptr / union / brace elision / 越界 / 依赖叶子一律不接 (`Ok(false)`),
         // 由调用方保持原路径 —— 宁可退回既有行为, 也不在这条路上写错一个字节。
-        if ctor.is_none()
-            && self.try_trivial_place_init(class, place.clone(), args)?
-        {
+        if ctor.is_none() && self.try_trivial_place_init(class, place.clone(), args)? {
             return Ok(Operand::Void);
         }
 
@@ -9436,7 +9411,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         let Operand::Var(name) = value else {
             return;
         };
-        self.fe_temps.retain(|t| t.slot.as_deref() != Some(name.base.as_str()));
+        self.fe_temps
+            .retain(|t| t.slot.as_deref() != Some(name.base.as_str()));
     }
 
     // ==================================================================
@@ -10223,12 +10199,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     // `D625`: placement 那一格的目标存储就是给定的那枚地址 ⇒ 与局部/成员/
                     // 分配那一形共用同一座交付，一条拷贝/移动都不发。
                     self.store_elided_result_into(*class_id, ptr_val.clone(), src)?;
-                } else if self.ctor_call_required(
-                    *class_id,
-                    ctor,
-                    CtorVariant::Complete,
-                    args,
-                )? {
+                } else if self.ctor_call_required(*class_id, ctor, CtorVariant::Complete, args)? {
                     // 构造函数需要 this 指针, 就是上面**只求值一次**的 placement ptr。
                     self.lower_construct(
                         *class_id,
@@ -10558,7 +10529,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
         for i in 0..n {
             let elem_addr =
-                self.compute_member_ptr(Operand::Var(arr_ptr.clone()), (i as u64) * step, &arr_ptr_ty)?;
+                self.compute_member_ptr(Operand::Var(arr_ptr.clone()), i * step, &arr_ptr_ty)?;
             let per: Vec<HirExprId> = if (i as usize) < k {
                 vec![init_elems[i as usize]]
             } else {
@@ -10603,7 +10574,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 } else {
                     self.try_trivial_place_init(class_id, elem_ptr.clone(), per_args)?;
                 }
-            }
+            },
             None => {
                 if !per_args.is_empty() {
                     let v = self.lower_expr(per_args[0])?;
@@ -10617,7 +10588,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         span: dummy_span(),
                     });
                 }
-            }
+            },
         }
         Ok(())
     }
@@ -10910,10 +10881,9 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // `IndexStore` 重建出的 `tmp[i] = v` 左端就会报 «invalid use of void
         // expression» (E1003) 并伴随 «dereference of non-pointer type» (W1004)。
         let eff_ty = match arr_ty {
-            Type::Array(inner, crate::ast::ArraySize::Const(0)) => Type::Array(
-                inner.clone(),
-                crate::ast::ArraySize::Const(elems.len()),
-            ),
+            Type::Array(inner, crate::ast::ArraySize::Const(0)) => {
+                Type::Array(inner.clone(), crate::ast::ArraySize::Const(elems.len()))
+            },
             other => other.clone(),
         };
 
@@ -10928,7 +10898,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     Some(e) => self.lower_value(*e)?,
                     None => Operand::Int(0),
                 });
-            }
+            },
         };
 
         // 生成唯一的临时变量名
@@ -11160,7 +11130,11 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             return None;
         }
         match cty {
-            CxxType::Array { to: elem, len: Some(n), .. } => {
+            CxxType::Array {
+                to: elem,
+                len: Some(n),
+                ..
+            } => {
                 if *n == 0 {
                     return None;
                 }
@@ -11287,7 +11261,11 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             return false;
         }
         match cty {
-            CxxType::Array { to: elem, len: Some(n), .. } => {
+            CxxType::Array {
+                to: elem,
+                len: Some(n),
+                ..
+            } => {
                 if elems.len() > *n {
                     return false;
                 }
@@ -11396,7 +11374,11 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             )));
         }
         match cty {
-            CxxType::Array { to: elem, len: Some(n), .. } => {
+            CxxType::Array {
+                to: elem,
+                len: Some(n),
+                ..
+            } => {
                 let elt_ll = self.lowerer.lower_type(elem)?;
                 let step = type_size(&elt_ll);
                 let elt_ptr = Type::Ptr(Box::new(QualType::new(elt_ll)));
@@ -11484,10 +11466,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         let Some(abi) = self.lowerer.abis.get(&class).cloned() else {
             return Ok(false);
         };
-        if !abi.virtual_bases.is_empty()
-            || abi.needs_vptr
-            || abi.is_union
-        {
+        if !abi.virtual_bases.is_empty() || abi.needs_vptr || abi.is_union {
             return Ok(false);
         }
         // 基类子句: `emit_agg_place` 只写**本类字段**, 不覆盖基类子对象 ⇒ 非空基类
@@ -11542,10 +11521,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         let Some(abi) = self.lowerer.abis.get(&class) else {
             return false;
         };
-        if !abi.fields.is_empty()
-            || !abi.virtual_bases.is_empty()
-            || abi.needs_vptr
-            || abi.is_union
+        if !abi.fields.is_empty() || !abi.virtual_bases.is_empty() || abi.needs_vptr || abi.is_union
         {
             return false;
         }
@@ -11884,10 +11860,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         // 走到这一格的形状全是「聚合初始化还没覆盖到的那一小片」
                         // （brace elision / 超预算 / union / 未知边界 …），
                         // 各自登记在 D85/D89/D141 那一片地上。
-                        if matches!(
-                            &self.get_expr(*init_id)?.kind,
-                            HirExprKind::InitList { .. }
-                        ) && matches!(sym_cxx_ty, CxxType::Array { .. } | CxxType::Class(_))
+                        if matches!(&self.get_expr(*init_id)?.kind, HirExprKind::InitList { .. })
+                            && matches!(sym_cxx_ty, CxxType::Array { .. } | CxxType::Class(_))
                         {
                             return Err(LowerIrError::Unsupported(format!(
                                 "local aggregate '{name}' of type {sym_cxx_ty:?} cannot be \
@@ -12351,9 +12325,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 for sid in stmts {
                     self.lower_switch_stmt(*sid, labels)?;
                     let cur = self.ssa.blocks[&self.current_bb].term.clone();
-                    if !matches!(cur, Terminator::Unreachable)
-                        && !self.revive_after_terminator()
-                    {
+                    if !matches!(cur, Terminator::Unreachable) && !self.revive_after_terminator() {
                         break;
                     }
                 }
@@ -12690,10 +12662,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // 从当前块跳到 label 块（label 是一个入口点）。
         // 只在当前块还在「落通」状态时连边: 位于 `return`/`goto` 之后的标签只能由
         // goto 进入, 无条件 set_term 会把那条终态覆盖成跳板。
-        if matches!(
-            self.ssa.blocks[&self.current_bb].term,
-            Terminator::Unreachable
-        ) {
+        if matches!(self.ssa.blocks[&self.current_bb].term, Terminator::Unreachable) {
             self.set_term(Terminator::Jump(label_bb.clone()));
         }
         self.current_bb = label_bb;
@@ -13597,8 +13566,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             for init_id in &body.ctor_initializers {
                 self.lower_stmt(*init_id)?;
                 let term = self.ssa.blocks[&self.current_bb].term.clone();
-                if !matches!(term, Terminator::Unreachable) && !self.revive_after_terminator()
-                {
+                if !matches!(term, Terminator::Unreachable) && !self.revive_after_terminator() {
                     break;
                 }
             }
@@ -13933,18 +13901,18 @@ mod tests {
             ret: Box::new(CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             }),
             params: vec![
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             ],
             is_const: false,
@@ -13961,7 +13929,7 @@ mod tests {
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
             Access::Public,
         );
@@ -13971,7 +13939,7 @@ mod tests {
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
             Access::Public,
         );
@@ -13989,7 +13957,7 @@ mod tests {
             ty: CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
         };
         // expr 1: Local(b)
@@ -13999,7 +13967,7 @@ mod tests {
             ty: CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
         };
         // expr 2: BinaryOp(Add, a, b)
@@ -14013,7 +13981,7 @@ mod tests {
             ty: CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
         };
         hir.exprs.push(expr_a);
@@ -14043,7 +14011,7 @@ mod tests {
             ret_ty: CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
         };
         hir.functions.push(func);
@@ -14106,7 +14074,7 @@ mod tests {
                 .lower_type(&CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 })
                 .unwrap(),
             Type::Int
@@ -14116,7 +14084,7 @@ mod tests {
                 .lower_type(&CxxType::Integer {
                     bits: 32,
                     signed: false,
-                                    kind: IntKind::canonical(32, false),
+                    kind: IntKind::canonical(32, false),
                 })
                 .unwrap(),
             Type::UInt
@@ -14126,7 +14094,7 @@ mod tests {
                 .lower_type(&CxxType::Integer {
                     bits: 64,
                     signed: true,
-                                    kind: IntKind::canonical(64, true),
+                    kind: IntKind::canonical(64, true),
                 })
                 .unwrap(),
             Type::LongLong
@@ -14136,7 +14104,7 @@ mod tests {
                 .lower_type(&CxxType::Integer {
                     bits: 8,
                     signed: true,
-                                    kind: IntKind::canonical(8, true),
+                    kind: IntKind::canonical(8, true),
                 })
                 .unwrap(),
             Type::SChar
@@ -14172,7 +14140,7 @@ mod tests {
         let ptr_ty = CxxType::ptr(Box::new(CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         }));
         let result = lowerer.lower_type(&ptr_ty).unwrap();
         match result {
@@ -14193,7 +14161,7 @@ mod tests {
         let lref_ty = CxxType::lref(Box::new(CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         }));
         let result = lowerer.lower_type(&lref_ty).unwrap();
         match result {
@@ -14207,7 +14175,7 @@ mod tests {
         let rref_ty = CxxType::rref(Box::new(CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         }));
         let result = lowerer.lower_type(&rref_ty).unwrap();
         match result {
@@ -14228,7 +14196,7 @@ mod tests {
             Box::new(CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             }),
             Some(10),
         );
@@ -14281,7 +14249,7 @@ mod tests {
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
             Access::Public,
         );
@@ -14291,12 +14259,12 @@ mod tests {
             ret: Box::new(CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             }),
             params: vec![CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             }],
             is_const: false,
             is_volatile: false,
@@ -14321,7 +14289,7 @@ mod tests {
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
             Access::Public,
         );
@@ -14336,7 +14304,7 @@ mod tests {
             ty: CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
         });
         hir.stmts.push(HirStmt {
@@ -14360,7 +14328,7 @@ mod tests {
             ret_ty: CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
         });
         hir.functions.push(HirFunction {
@@ -14370,7 +14338,7 @@ mod tests {
             ret_ty: CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
         });
 
@@ -14450,7 +14418,7 @@ mod tests {
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         let ip = CxxType::ptr(Box::new(i.clone()));
         let call = HirExprKind::Call {
@@ -14479,7 +14447,7 @@ mod tests {
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         let ip = CxxType::ptr(Box::new(i.clone()));
         let ref_ip = CxxType::lref(Box::new(ip.clone()));
@@ -14509,7 +14477,7 @@ mod tests {
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         let h = CxxType::Class(ClassId(7));
         // class 所指 (左值/右值引用都算; union 在类型层同样是 `Class` + `is_union`):
@@ -14621,7 +14589,7 @@ mod tests {
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         let referents = vec![
             i.clone(),
@@ -14689,7 +14657,7 @@ mod tests {
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         assert_eq!(
             ref_lvalue_designated_addr(&d75_call_node(CxxType::lref(Box::new(i.clone())))),
@@ -14730,7 +14698,7 @@ mod tests {
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         let h = CxxType::Class(ClassId(7));
         let ref_h = CxxType::lref(Box::new(h.clone()));
@@ -14764,7 +14732,7 @@ mod tests {
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         let h = CxxType::Class(ClassId(7));
         let ref_h = CxxType::lref(Box::new(h.clone()));
@@ -14799,7 +14767,7 @@ mod tests {
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         let ref_ip = CxxType::lref(Box::new(CxxType::ptr(Box::new(i.clone()))));
         assert_eq!(
@@ -14840,7 +14808,7 @@ mod tests {
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         let h = CxxType::Class(ClassId(7));
         let ref_i = CxxType::lref(Box::new(i.clone()));
@@ -14925,7 +14893,7 @@ mod tests {
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         let cls = CxxType::Class(ClassId(7));
         let arr = CxxType::array(Box::new(i.clone()), Some(3));
@@ -14962,7 +14930,7 @@ mod tests {
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         let cls = CxxType::Class(ClassId(7));
         let ref_cls = CxxType::lref(Box::new(cls.clone()));
@@ -14973,20 +14941,8 @@ mod tests {
         // 1) 非引用**右值** (字面量、按值返回的调用结果) 绑引用形参 → 必须物化,
         //    否则指针槽里装的是对象本体 (实测旧二进制 rc=139, /tmp/d287/t1)。
         assert!(ref_arg_needs_temp(&ref_cls, &cls, &call, false, false));
-        assert!(ref_arg_needs_temp(
-            &ref_cls,
-            &cls,
-            &HirExprKind::IntLiteral(3),
-            false,
-            false
-        ));
-        assert!(ref_arg_needs_temp(
-            &CxxType::lref(Box::new(i.clone())),
-            &i,
-            &call,
-            false,
-            false
-        ));
+        assert!(ref_arg_needs_temp(&ref_cls, &cls, &HirExprKind::IntLiteral(3), false, false));
+        assert!(ref_arg_needs_temp(&CxxType::lref(Box::new(i.clone())), &i, &call, false, false));
         // 2) 实参**本身是引用型表达式** → 它是别名, 绑它持有的地址, 物化就是复制
         //    (夹具 8/25 号观察: `read_a (const_cast<S&> (cref))`)。
         assert!(!ref_arg_needs_temp(&ref_cls, &ref_cls, &call, false, false));
@@ -15044,13 +15000,7 @@ mod tests {
             lhs: HirExprId(1),
             rhs: HirExprId(2),
         };
-        assert!(!ref_arg_needs_temp(
-            &ref_cls,
-            &cls,
-            &comma_temp,
-            false,
-            true
-        ));
+        assert!(!ref_arg_needs_temp(&ref_cls, &cls, &comma_temp, false, true));
         // 否决一格只挡一形：同一枚 `Comma` 在认形答「不是临时量」时照旧物化
         // (`f (a, P (3))` 那一族的逗号结果是值)。
         assert!(ref_arg_needs_temp(&ref_cls, &cls, &comma_temp, false, false));
@@ -15068,10 +15018,7 @@ mod tests {
     #[test]
     fn d556_full_expression_flush_has_one_seat_per_question() {
         let src = include_str!("lower_ir.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         for (what, needle, want) in [
             ("登记那一座", concat!("fn register_full_expression_", "temp("), 1),
             // 读者 = 引用形参的载体 / 类右值调 `this` 的载体 / D645 的第三处,
@@ -15105,8 +15052,10 @@ mod tests {
         );
         // 那张表只许四处读者：登记那一座 push、冲刷那一座 pop、换主人那一座 retain、
         // 边界那一问 is_empty。第五处就是有人绕过这些座自己走账本。
+        // 方法链被 rustfmt 拆行后 `self.fe_temps.` 不再连续；按非空白 token 计数。
+        let compact: String = code.split_whitespace().collect();
         assert_eq!(
-            code.matches("self.fe_temps.").count(),
+            compact.matches("self.fe_temps.").count(),
             4,
             "D556/D646: 记账本只许四处读者（登记 push / 冲刷 pop / 换主人 retain / 边界 is_empty）"
         );
@@ -15124,37 +15073,14 @@ mod tests {
     #[test]
     fn d646_returned_result_ownership_has_one_seat_per_question() {
         let src = include_str!("lower_ir.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         for (what, needle, want) in [
-            (
-                "结果槽的登记座",
-                concat!("fn register_returned_class_", "temporary("),
-                1,
-            ),
-            (
-                "它的读者",
-                concat!("self.register_returned_class_", "temporary("),
-                1,
-            ),
+            ("结果槽的登记座", concat!("fn register_returned_class_", "temporary("), 1),
+            ("它的读者", concat!("self.register_returned_class_", "temporary("), 1),
             ("换主人那一座", concat!("fn transfer_full_expression_", "temp("), 1),
-            (
-                "它的读者",
-                concat!("self.transfer_full_expression_", "temp("),
-                1,
-            ),
-            (
-                "落盘本体",
-                concat!("fn store_value_into_fresh_", "local("),
-                1,
-            ),
-            (
-                "本体的读者",
-                concat!("self.store_value_into_fresh_", "local("),
-                2,
-            ),
+            ("它的读者", concat!("self.transfer_full_expression_", "temp("), 1),
+            ("落盘本体", concat!("fn store_value_into_fresh_", "local("), 1),
+            ("本体的读者", concat!("self.store_value_into_fresh_", "local("), 2),
             ("账本的形状", concat!("struct FullExpr", "Temp"), 1),
             ("交接资格那一个旗", "self.adopting_elided_result", 3),
         ] {
@@ -15169,7 +15095,10 @@ mod tests {
         let at = code
             .find(concat!("fn lower_operand_for_", "target("))
             .expect("D646: 找不到交接那一圈");
-        let body = &code[at..at + code[at..].find("\n    fn ").expect("D646: 那一圈的结尾不见了")];
+        let body = &code[at..at
+            + code[at..]
+                .find("\n    fn ")
+                .expect("D646: 那一圈的结尾不见了")];
         assert_eq!(
             body.matches("self.adopting_elided_result").count(),
             2,
@@ -15220,7 +15149,7 @@ mod tests {
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         let h = CxxType::Class(ClassId(7));
         let other = CxxType::Class(ClassId(8));
@@ -15268,7 +15197,7 @@ mod tests {
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         let h = CxxType::Class(ClassId(7));
         let forms = vec![
@@ -15335,7 +15264,7 @@ mod tests {
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         let ip = CxxType::ptr(Box::new(i.clone()));
         let add = HirExprKind::BinaryOp {
@@ -15369,7 +15298,7 @@ mod tests {
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         // `int& pick()` / `T& vec<T>::operator[](size_t)`: 左侧要的是所指对象的
         // 地址, 而 dcc 的引用表示就是那个地址 -> 所指类型是 `int` (不是 `int&`)。
@@ -15393,7 +15322,7 @@ mod tests {
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         assert_eq!(ref_lvalue_designated_addr(&d75_call_node(i.clone())), None);
         // 聚合所指 (`P& pick()`): `scalar_ref_referent` 不给标量所指, 本站不放行
@@ -15441,7 +15370,7 @@ mod tests {
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         let ref_i = CxxType::lref(Box::new(i.clone()));
         let forms = [
@@ -15507,7 +15436,7 @@ mod tests {
         let i = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         let ip = CxxType::ptr(Box::new(i.clone()));
         for referent in [i.clone(), ip] {
@@ -15582,7 +15511,7 @@ mod tests {
             ty: CxxType::Integer {
                 bits: 64,
                 signed: false,
-                            kind: IntKind::canonical(64, false),
+                kind: IntKind::canonical(64, false),
             },
         };
         hir.exprs.push(expr);
@@ -15644,7 +15573,7 @@ mod tests {
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
             Access::Public,
         );
@@ -15666,7 +15595,7 @@ mod tests {
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
             Access::Public,
         );
@@ -15939,7 +15868,7 @@ mod tests {
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
             Access::Public,
         );
@@ -15979,7 +15908,7 @@ mod tests {
             CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
             Access::Public,
         );
@@ -16636,7 +16565,7 @@ mod tests {
             ty: CxxType::Integer {
                 bits: 32,
                 signed: true,
-                            kind: IntKind::canonical(32, true),
+                kind: IntKind::canonical(32, true),
             },
         };
         hir2.exprs.push(expr_zero);
@@ -16711,7 +16640,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             vec![],
@@ -17020,7 +16949,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -17047,7 +16976,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -17320,7 +17249,11 @@ mod tests {
     /// 原行为」的护栏, 放宽任一项本测试必须红。
     #[test]
     fn d90_is_char_array_for_string_init_is_exactly_bounded_char_arrays() {
-        let c8 = |signed| CxxType::Integer { bits: 8, signed , kind: IntKind::canonical(8, signed)};
+        let c8 = |signed| CxxType::Integer {
+            bits: 8,
+            signed,
+            kind: IntKind::canonical(8, signed),
+        };
         let arr = |elem: CxxType, n: Option<usize>| CxxType::array(Box::new(elem), n);
         // 接: 元素属于某一种字符类型 (`char` 族 / `wchar_t` / `char16_t` /
         // `char32_t`) 且边界已知非零 —— 边界推导已按**元素宽度**算过码元数,
@@ -17337,7 +17270,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
                 Some(6),
             ),
@@ -17347,7 +17280,7 @@ mod tests {
             CxxType::Integer {
                 bits: 8,
                 signed: true,
-                            kind: IntKind::canonical(8, true),
+                kind: IntKind::canonical(8, true),
             },
             CxxType::Bool,
             CxxType::ptr(Box::new(arr(c8(true), Some(6)))),
@@ -17405,7 +17338,10 @@ mod tests {
         // (`mm.b += 1` g++ `1 3 3` / 修前 `2 2 3`)。
         assert_eq!(
             mem_lvalue_compound_form(BinaryOp::Shl, &field, false, true),
-            Some(MemLvalue::BitField { object: o, field: f }),
+            Some(MemLvalue::BitField {
+                object: o,
+                field: f
+            }),
             "D512: 位域的复合赋值不许留在「字段地址 + 标量读写」那一圈"
         );
         // 聚合那一挡仍然优先 (两条护栏的次序必须可测)。
@@ -17617,14 +17553,16 @@ mod tests {
         let start = src
             .find("fn lower_assign(&mut self")
             .expect("D508: 找不到 `lower_assign`");
-        let body = &src[start..start
-            + src[start..]
-                .find("// --- compound assignment ---")
-                .expect("D508: 找不到 `lower_assign` 的结尾")];
+        let body = &src[start
+            ..start
+                + src[start..]
+                    .find("// --- compound assignment ---")
+                    .expect("D508: 找不到 `lower_assign` 的结尾")];
         let cases = [
             (
                 "四条存储型臂都叫同一座赋值结果转换",
-                body.matches(concat!("self.", "assign_store_value(")).count(),
+                body.matches(concat!("self.", "assign_store_value("))
+                    .count(),
                 4,
             ),
             // D511 之后的读数: 「左侧是聚合」那一支不再留在臂里当占位退路 —— 它在
@@ -17709,20 +17647,8 @@ mod tests {
             );
         }
         for ty in [
-            Type::Struct(
-                "S".to_string(),
-                std::sync::Arc::new(Vec::new()),
-                4,
-                false,
-                false,
-            ),
-            Type::Union(
-                "U".to_string(),
-                std::sync::Arc::new(Vec::new()),
-                4,
-                false,
-                false,
-            ),
+            Type::Struct("S".to_string(), std::sync::Arc::new(Vec::new()), 4, false, false),
+            Type::Union("U".to_string(), std::sync::Arc::new(Vec::new()), 4, false, false),
             Type::Array(Box::new(QualType::new(Type::Int)), ArraySize::Const(2)),
         ] {
             assert!(
@@ -17780,11 +17706,7 @@ mod tests {
             );
         }
         // 标量与指针左侧: 结果就是写进去的那一枚, 不许被当聚合。
-        for ty in [
-            i.clone(),
-            CxxType::Bool,
-            CxxType::ptr(Box::new(i.clone())),
-        ] {
+        for ty in [i.clone(), CxxType::Bool, CxxType::ptr(Box::new(i.clone()))] {
             assert!(
                 !whole_assign_result_is_object_addr(&field, &ty),
                 "D511: 左侧类型 {ty:?} 的结果不是对象, 不许交地址: 实得按地址交付"
@@ -17808,12 +17730,14 @@ mod tests {
     fn d511_the_address_is_sought_once_and_every_use_point_shares_one_answer() {
         let src = include_str!("lower_ir.rs");
         assert_eq!(
-            src.matches(concat!("fn whole_assign_result_is_object_addr", "(")).count(),
+            src.matches(concat!("fn whole_assign_result_is_object_addr", "("))
+                .count(),
             1,
             "D511: 判据只许有一份"
         );
         assert_eq!(
-            src.matches(concat!("self.", "node_is_object_addr_result(")).count(),
+            src.matches(concat!("self.", "node_is_object_addr_result("))
+                .count(),
             6,
             "D511: 使用点只许有四处 (成员访问 / 值语境 / 引用实参 / 取址), 各消费点必须同答。
              `D524` 把「结果就是左侧那枚对象」这一问合进 `node_is_object_addr_result`,
@@ -17823,21 +17747,28 @@ mod tests {
              问只许这一座, 多一座就是各问各的"
         );
         assert_eq!(
-            src.matches(concat!("self.", "node_is_addr_whole_assign(")).count(),
+            src.matches(concat!("self.", "node_is_addr_whole_assign("))
+                .count(),
             1,
             "D511/D524: 赋值那一问只许被合用的判据内部调用一次 —— 两条轴各问各的就会分岔"
         );
         assert_eq!(
-            src.matches(concat!("self.", "lower_object_whole_assign(")).count(),
+            src.matches(concat!("self.", "lower_object_whole_assign("))
+                .count(),
             1,
             "D511: 写侧换轨只许在 `lower_assign` 入口一处"
         );
         let start = src
             .find("fn lower_object_whole_assign(")
             .expect("D511: 找不到 `lower_object_whole_assign`");
-        let body = &src[start..start + src[start..].find("\n    }\n").expect("D511: 找不到函数结尾")];
+        let body = &src[start
+            ..start
+                + src[start..]
+                    .find("\n    }\n")
+                    .expect("D511: 找不到函数结尾")];
         assert_eq!(
-            body.matches(concat!("self.", "lower_object_lvalue_addr(")).count(),
+            body.matches(concat!("self.", "lower_object_lvalue_addr("))
+                .count(),
             1,
             "D511: 左侧只求址一次 —— 存与交回结果共用同一枚地址"
         );
@@ -17858,7 +17789,8 @@ mod tests {
     fn d512_bitfield_rmw_has_one_base_and_one_masking_source() {
         let src = include_str!("lower_ir.rs");
         assert_eq!(
-            src.matches(concat!("fn field_is_bitfield_in_class", "(")).count(),
+            src.matches(concat!("fn field_is_bitfield_in_class", "("))
+                .count(),
             1,
             "D512: 「这一枚字段是位域吗」只许有一份定义"
         );
@@ -17870,21 +17802,28 @@ mod tests {
         // 四个读-改-写/交付位点各问一次、各求一次基数: 赋值 / 自增减 / 复合赋值分类 /
         // `D524` 的交付决定 (位域那一格交不出地址)。
         assert_eq!(
-            src.matches(concat!("self.", "member_field_is_bitfield(")).count(),
+            src.matches(concat!("self.", "member_field_is_bitfield("))
+                .count(),
             4,
             "D512/D524: 位域判据的四个使用点 (赋值 / 自增减 / 复合赋值 / 交付决定) 一处不许漏"
         );
         assert_eq!(
-            src.matches(concat!("self.", "bitfield_member_base(")).count(),
+            src.matches(concat!("self.", "bitfield_member_base("))
+                .count(),
             3,
             "D512: 三格位域读-改-写各自只许求一位基数"
         );
         let start = src
             .find("fn member_base_by_addr(")
             .expect("D512: 找不到 `member_base_by_addr` (`bitfield_member_base` 的基数真源)");
-        let body = &src[start..start + src[start..].find("\n    }\n").expect("D512: 找不到函数结尾")];
+        let body = &src[start
+            ..start
+                + src[start..]
+                    .find("\n    }\n")
+                    .expect("D512: 找不到函数结尾")];
         assert_eq!(
-            body.matches(concat!("self.", "lower_object_lvalue_addr(")).count(),
+            body.matches(concat!("self.", "lower_object_lvalue_addr("))
+                .count(),
             1,
             "D512: 基数只求一次"
         );
@@ -17897,8 +17836,11 @@ mod tests {
         let bf_at = src
             .find("fn bitfield_member_base(")
             .expect("D512: 找不到 `bitfield_member_base`");
-        let bf_body =
-            &src[bf_at..bf_at + src[bf_at..].find("\n    }\n").expect("D512: 找不到函数结尾")];
+        let bf_body = &src[bf_at
+            ..bf_at
+                + src[bf_at..]
+                    .find("\n    }\n")
+                    .expect("D512: 找不到函数结尾")];
         assert_eq!(
             bf_body
                 .matches(concat!("self.", "member_base_by_addr("))
@@ -17907,7 +17849,9 @@ mod tests {
             "D512: 位域的基数必须问 `member_base_by_addr` 那一位真源"
         );
         assert_eq!(
-            bf_body.matches(concat!("self.", "lower_object_lvalue_addr(")).count(),
+            bf_body
+                .matches(concat!("self.", "lower_object_lvalue_addr("))
+                .count(),
             0,
             "D512: 求址只许有一座, 位域那一支不许另抄一份"
         );
@@ -17916,20 +17860,26 @@ mod tests {
         let arm_at = src
             .find("MemLvalue::BitField { object, field } => {")
             .expect("D512: 找不到 `MemLvalue::BitField` 臂");
-        let arm_end = src[arm_at..].find("\n            },\n").expect("D512: 找不到臂结尾") + 14;
+        let arm_end = src[arm_at..]
+            .find("\n            },\n")
+            .expect("D512: 找不到臂结尾")
+            + 14;
         let arm = &src[arm_at..arm_at + arm_end];
         assert_eq!(
-            arm.matches(concat!("self.", "bitfield_member_base(")).count(),
+            arm.matches(concat!("self.", "bitfield_member_base("))
+                .count(),
             1,
             "D512: 复合赋值的位域臂自己不许再求基数"
         );
         assert_eq!(
-            arm.matches(concat!("self.", "member_store_with_obj(")).count(),
+            arm.matches(concat!("self.", "member_store_with_obj("))
+                .count(),
             1,
             "D512: 位域的存走 `MemberStore` 一次"
         );
         assert_eq!(
-            arm.matches(concat!("self.", "member_load_with_obj(")).count(),
+            arm.matches(concat!("self.", "member_load_with_obj("))
+                .count(),
             2,
             "D512: 位域的读两次 = 读旧值 + 写后回读结果, 少一次就是「结果没跟着位宽」"
         );
@@ -17954,36 +17904,40 @@ mod tests {
         let start = src
             .find("fn lower_incdec_field(")
             .expect("D521: 找不到 `lower_incdec_field`");
-        let body = &src[start..start + src[start..].find("\n    }\n").expect("D521: 找不到函数结尾")];
+        let body = &src[start
+            ..start
+                + src[start..]
+                    .find("\n    }\n")
+                    .expect("D521: 找不到函数结尾")];
         assert!(
             body.matches("is_bitfield").count() >= 2,
             "D512: 自增自减必须按「位域 / 非位域」分轨"
         );
         // 两轨各自问一次同一位真源 (位域那一轨要求拿到, 非位域那一轨接受 `None`)。
         assert_eq!(
-            body.matches(concat!("self.", "bitfield_member_base(")).count(),
+            body.matches(concat!("self.", "bitfield_member_base("))
+                .count(),
             1,
             "D521: 位域轨的基数问的是位域那一座"
         );
         assert_eq!(
-            body.matches(concat!("self.", "member_base_by_addr(")).count(),
+            body.matches(concat!("self.", "member_base_by_addr("))
+                .count(),
             1,
             "D521: 非位域轨必须与位域轨共用同一位求基数者 —— 修前两座各降一遍基数, \
              `++h ()->m.v` 因此把 `h ()` 发两遍 (g++ 数 1 次)"
         );
         assert_eq!(
-            body.matches(concat!("self.", "lower_object_lvalue_addr(")).count(),
+            body.matches(concat!("self.", "lower_object_lvalue_addr("))
+                .count(),
             0,
             "D521: 自增自减不许自建第二座求址的路"
         );
         // 退回旧降级只许发生在「类型问不出类」那一支 (`This` 之类), 不许是主路。
+        assert_eq!(body.matches("None => ").count(), 2, "D521: 两枚旧入口只许挂在 `None` 退路上");
         assert_eq!(
-            body.matches("None => ").count(),
-            2,
-            "D521: 两枚旧入口只许挂在 `None` 退路上"
-        );
-        assert_eq!(
-            body.matches(concat!("self.", "lower_field_access(")).count(),
+            body.matches(concat!("self.", "lower_field_access("))
+                .count(),
             1,
             "D521: 旧读入口只许剩退路那一处 —— 主路走 `member_load_with_obj`"
         );
@@ -17993,29 +17947,27 @@ mod tests {
             "D521: 旧写入口只许剩退路那一处 —— 主路走 `member_store_with_obj`"
         );
         assert_eq!(
-            body.matches(concat!("self.", "member_load_with_obj(")).count(),
+            body.matches(concat!("self.", "member_load_with_obj("))
+                .count(),
             2,
             "D521/D512: 主路读两次 = 读旧值 + 位域的前缀回读"
         );
         assert_eq!(
-            body.matches(concat!("self.", "member_store_with_obj(")).count(),
+            body.matches(concat!("self.", "member_store_with_obj("))
+                .count(),
             1,
             "D521: 主路写一次"
         );
         // D116 f9 的引用数据成员拒绝: 两条入口 (细入口 + 地址那一圈) 共用一份。
         assert_eq!(
-            src.matches(concat!("whole-object assignment through a reference ",
-                                "data member"))
+            src.matches(concat!("whole-object assignment through a reference ", "data member"))
                 .count(),
             1,
             "D512: 换轨之后引用成员的响亮拒绝只许有一份, 否则两条入口会给出两种错"
         );
         // 前缀回读只服务业域: 非位域格回读会多发一条可见的 `MemberLoad` (volatile 字段上
         // 那是多一次访问), 而写进去的本来就是要交回的那一枚。
-        assert!(
-            body.contains("if is_bitfield {"),
-            "D512: 前缀回读必须钉在位域那一轨上"
-        );
+        assert!(body.contains("if is_bitfield {"), "D512: 前缀回读必须钉在位域那一轨上");
     }
 
     /// `D524` [expr.pre.incdec]/1: 「前缀结果 = 操作数那枚对象」这一问**只许有一座**,
@@ -18024,17 +17976,20 @@ mod tests {
     fn d524_prefix_result_addr_delivery_shares_one_question_with_its_use_points() {
         let src = include_str!("lower_ir.rs");
         assert_eq!(
-            src.matches(concat!("fn object_addr_deliverable_shape", "(")).count(),
+            src.matches(concat!("fn object_addr_deliverable_shape", "("))
+                .count(),
             1,
             "D524: 形状表只许有一份定义"
         );
         assert_eq!(
-            src.matches(concat!("object_addr_deliverable_shape", "(&")).count(),
+            src.matches(concat!("object_addr_deliverable_shape", "(&"))
+                .count(),
             1,
             "D524: 形状表只许被共用的事实收集问一次 (抄第二份 = 第二真源)"
         );
         assert_eq!(
-            src.matches(concat!("self.", "prefix_result_delivers_object_addr(")).count(),
+            src.matches(concat!("self.", "prefix_result_delivers_object_addr("))
+                .count(),
             2,
             "D524: 两处主人 = 生产侧 (`lower_unary` 的 incdec 臂) + 使用点共用的那一问"
         );
@@ -18045,7 +18000,8 @@ mod tests {
              `D528` 再加第六处 (`member_base_offending_rvalue` 认「赋值结果就是左侧对象」这一事实)"
         );
         assert_eq!(
-            src.matches(concat!("self.", "node_is_addr_whole_assign(")).count(),
+            src.matches(concat!("self.", "node_is_addr_whole_assign("))
+                .count(),
             1,
             "D511/D524: 整体赋值那一问只许被合用的判据内部调用 —— 使用点不许各问各的"
         );
@@ -18058,14 +18014,20 @@ mod tests {
         let start = src
             .find("fn lower_incdec_field(")
             .expect("D524: 找不到 `lower_incdec_field`");
-        let body = &src[start..start + src[start..].find("\n    }\n").expect("D524: 找不到函数结尾")];
+        let body = &src[start
+            ..start
+                + src[start..]
+                    .find("\n    }\n")
+                    .expect("D524: 找不到函数结尾")];
         assert_eq!(
-            body.matches(concat!("self.", "field_addr_from_obj(")).count(),
+            body.matches(concat!("self.", "field_addr_from_obj("))
+                .count(),
             1,
             "D524: 字段结果的地址由那枚已求过的基数加偏移算出"
         );
         assert_eq!(
-            body.matches(concat!("self.", "lower_object_lvalue_addr(")).count(),
+            body.matches(concat!("self.", "lower_object_lvalue_addr("))
+                .count(),
             0,
             "D524: 前缀结果不许重降一次基数来换地址"
         );
@@ -18090,7 +18052,8 @@ mod tests {
         let body = &src[at..at + src[at..].find("\n    }\n").expect("D524: 找不到函数结尾")];
         // 位域按布局表挡 (与 D512 同一位真源)。
         assert_eq!(
-            body.matches(concat!("self.", "member_field_is_bitfield(")).count(),
+            body.matches(concat!("self.", "member_field_is_bitfield("))
+                .count(),
             1,
             "D524: 位域那一格必须问布局表挡下来 —— 它交不出地址"
         );
@@ -18133,7 +18096,8 @@ mod tests {
         let src = include_str!("lower_ir.rs");
         // 判据只有一座: 赋值问一次, 前缀问一次, 两者都落到同一处事实收集。
         assert_eq!(
-            src.matches(concat!("self.", "scalar_object_is_addr_deliverable(")).count(),
+            src.matches(concat!("self.", "scalar_object_is_addr_deliverable("))
+                .count(),
             2,
             "D525: 赋值与 `D524` 前缀各问一次, 共用同一座事实收集 (抄第二份 = 第二真源)"
         );
@@ -18165,9 +18129,13 @@ mod tests {
         let at = src
             .find("fn lower_mem_lvalue_compound_assign(")
             .expect("D525: 找不到 `lower_mem_lvalue_compound_assign`");
-        let body = &src[at..at + src[at..].find("\n        }\n    }\n").expect("D525: 找不到函数结尾")];
+        let body = &src[at..at
+            + src[at..]
+                .find("\n        }\n    }\n")
+                .expect("D525: 找不到函数结尾")];
         assert_eq!(
-            body.matches(concat!("self.", "lower_object_lvalue_addr(")).count(),
+            body.matches(concat!("self.", "lower_object_lvalue_addr("))
+                .count(),
             0,
             "D525: 复合赋值的结果地址由本臂的读写材料算出, 不许重降一次基数"
         );
@@ -18175,10 +18143,7 @@ mod tests {
             concat!("self.", "byte_addr_of_element("),
             "if deliver_addr {\n                    return Ok(addr);",
         ] {
-            assert!(
-                body.contains(needle),
-                "D525: 三臂各自交回本臂已求过的那枚地址 (`{needle}`)"
-            );
+            assert!(body.contains(needle), "D525: 三臂各自交回本臂已求过的那枚地址 (`{needle}`)");
         }
         // 命名存储那一臂: 存与交回共用同一枚 `addr` (`lower_sym_addr` 只发一次)。
         let at2 = src
@@ -18231,7 +18196,8 @@ mod tests {
             "D529: 按聚合值物化来收回交付面那道 bespoke 界必须随根一起消失"
         );
         assert!(
-            src[src.find(concat!("fn subscript_base_value", "("))
+            src[src
+                .find(concat!("fn subscript_base_value", "("))
                 .expect("D529: 找不到下标基数真源")..]
                 .contains(concat!("self.", "lower_object_lvalue_addr(array_id)")),
             "D529: 数组类型的下标基数必须走地址真源, 而不是按值物化一份副本"
@@ -18287,7 +18253,8 @@ mod tests {
         let end = at + src[at..].find("\n    }\n").expect("D528: 找不到函数结尾");
         let q = &src[at..end];
         assert_eq!(
-            src.matches(concat!("fn member_base_offending_rvalue", "(")).count(),
+            src.matches(concat!("fn member_base_offending_rvalue", "("))
+                .count(),
             1,
             "D528: 「基数能不能被写」这一问只许有一座"
         );
@@ -18300,10 +18267,10 @@ mod tests {
             assert!(q.contains(needle), "D528: 具名对象与解引用必须是 lvalue —— 缺 {needle}");
         }
         for needle in [
-            concat!("FieldAccess { object, .. }"),
-            concat!("Index { array: object, .. }"),
-            concat!("BaseCast { object, .. }"),
-            concat!("Comma { rhs, .. }"),
+            "FieldAccess { object, .. }",
+            "Index { array: object, .. }",
+            "BaseCast { object, .. }",
+            "Comma { rhs, .. }",
             "HirExprKind::Conditional",
         ] {
             assert!(q.contains(needle), "D528: 基数链必须递归到最里层 —— 缺 {needle}");
@@ -18324,7 +18291,7 @@ mod tests {
         );
         // 两个写入口都问它, 且消息只在一处拼。
         let assign_at = src
-            .find(concat!("HirExprKind::FieldAccess { object, field } => {\n                // `D528`"))
+            .find("HirExprKind::FieldAccess { object, field } => {\n                // `D528`")
             .expect("D528: 赋值派发那一入口没在问这一问");
         let assign_arm = &src[assign_at..assign_at + 1200];
         assert_eq!(
@@ -18337,7 +18304,11 @@ mod tests {
         let store_at = src
             .find(concat!("fn lower_field_store", "("))
             .expect("D528: 找不到字段写入口");
-        let store = &src[store_at..store_at + src[store_at..].find("\n    }\n").expect("D528: 找不到写入口结尾")];
+        let store = &src[store_at
+            ..store_at
+                + src[store_at..]
+                    .find("\n    }\n")
+                    .expect("D528: 找不到写入口结尾")];
         assert_eq!(
             store
                 .matches(concat!("self.", "member_base_offending_rvalue("))
@@ -18365,10 +18336,7 @@ mod tests {
     #[test]
     fn d633_array_cleanup_units_have_one_place_judge() {
         let src = include_str!("lower_ir.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         assert_eq!(
             code.matches(concat!("fn eh_place_site_", "of(")).count(),
             1,
@@ -18390,22 +18358,25 @@ mod tests {
             "D633: `Destroy` 侧认形只许一座"
         );
         assert_eq!(
-            code.matches(concat!("eh_destroy_unit_", "of(hir, ")).count(),
+            code.matches(concat!("eh_destroy_unit_", "of(hir, "))
+                .count(),
             3,
             "D633: 析构名单、激活/退休两张表、asm 操作数预扫必须读同一座认形"
         );
         assert_eq!(
-            code.matches(concat!("fn eh_constructed_place_", "of(")).count(),
+            code.matches(concat!("fn eh_constructed_place_", "of("))
+                .count(),
             1,
             "D633: `Construct`/`CopyElidedInit` 侧认形只许一座"
         );
         assert_eq!(
-            code.matches(concat!("eh_constructed_place_", "of(hir, ")).count(),
+            code.matches(concat!("eh_constructed_place_", "of(hir, "))
+                .count(),
             1,
             "D633: 构造完成点只许激活点预扫一处读者"
         );
         assert_eq!(
-            code.matches(concat!("EhCleanupUnit::Element {")).count(),
+            code.matches("EhCleanupUnit::Element {").count(),
             3,
             "D633: 元素单元只许「一处认形 (`symbol`) + 两处构造」—— 激活点预扫 + `eh_destroy_unit_of`"
         );
@@ -18440,42 +18411,39 @@ mod tests {
     #[test]
     fn d639_virtual_base_destruction_has_one_address_seat_and_one_variant_judge() {
         let src = include_str!("lower_ir.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         assert_eq!(
             code.matches(concat!("fn lower_vbase_adjust", "(")).count(),
             1,
             "D639: HIR 表达式侧的入口只许一座"
         );
         assert_eq!(
-            code.matches(concat!("fn lower_vbase_adjust_", "operand(")).count(),
+            code.matches(concat!("fn lower_vbase_adjust_", "operand("))
+                .count(),
             1,
             "D639: 虚基子对象地址的算法只许一座 (vbtable 读法不能有两份)"
         );
         assert_eq!(
-            code.matches(concat!("lower_vbase_adjust_", "operand(")).count(),
+            code.matches(concat!("lower_vbase_adjust_", "operand("))
+                .count(),
             4,
             "D639: 一座定义 + 三处读者 (上转型委托 + 析构收尾 + 引用绑定 D546)"
         );
         assert_eq!(
-            code
-                .matches(concat!(
-                    "Unsupported(",
-                    "\"virtual base destructor"
-                ))
+            code.matches(concat!("Unsupported(", "\"virtual base destructor"))
                 .count(),
             0,
             "D639: 虚基析构那一格不许退回整格硬拒"
         );
         assert_eq!(
-            code.matches(concat!("DtorStep::", "VirtualBase(vbase_class)")).count(),
+            code.matches(concat!("DtorStep::", "VirtualBase(vbase_class)"))
+                .count(),
             1,
             "D639: 收尾里虚基那一支只许一处"
         );
         assert_eq!(
-            code.matches(concat!("ends_with(\"_", "dtor_base\")")).count(),
+            code.matches(concat!("ends_with(\"_", "dtor_base\")"))
+                .count(),
             1,
             "D639: D1/D2 的区分只许读一次入口名 (两者共享同一份 body)"
         );
@@ -18501,7 +18469,8 @@ mod tests {
             .expect("D639: 找不到析构收尾");
         let body = &code[at..at + code[at..].find("\n    }\n").expect("D639: 收尾结尾不见了")];
         assert_eq!(
-            body.matches(concat!("format!(\"{}_", "dtor_base\"")).count(),
+            body.matches(concat!("format!(\"{}_", "dtor_base\""))
+                .count(),
             3,
             "D639: 成员/非虚基/虚基三支必须按同一约定调用 base variant"
         );
@@ -18523,10 +18492,7 @@ mod tests {
     #[test]
     fn d647_d649_condition_flush_has_one_reader_per_control_arm() {
         let src = include_str!("lower_ir.rs");
-        let code = src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or(src);
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         for (what, needle, want) in [
             ("冲刷条件那一圈那一座", concat!("fn run_condition_", "exit("), 1),
             ("它的读者", concat!("self.run_condition_", "exit("), 6),

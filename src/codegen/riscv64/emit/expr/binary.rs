@@ -18,7 +18,13 @@ impl Riscv64Codegen {
     pub(crate) fn is_signed_ast_type(ty: &Type) -> bool {
         matches!(
             ty,
-            Type::Char | Type::SChar | Type::Short | Type::Int | Type::Long | Type::LongLong | Type::Int128
+            Type::Char
+                | Type::SChar
+                | Type::Short
+                | Type::Int
+                | Type::Long
+                | Type::LongLong
+                | Type::Int128
         )
     }
 

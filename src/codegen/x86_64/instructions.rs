@@ -17,8 +17,8 @@ use crate::codegen::x86_64::opcode::{
     AluOp, MemOperand, Operand as OpcodeOperand, SimdArithOp, SimdWidth, X86_64Opcode,
 };
 use crate::codegen::x86_64::Codegen;
-use crate::semantics::ObjectResolver;
 use crate::codegen::x86_64::SlotSec;
+use crate::semantics::ObjectResolver;
 
 /// 生成期新增家超出帧额度的诊断码（与 `report_internal_bug` 同一条上报通道）。
 /// 它是后端不变量破坏，不是用户代码错误；详见 `check_frame_budget`。
@@ -2745,7 +2745,8 @@ impl Codegen {
         b.push(0x25); // SIB: base=101(无) index=100(无) → 纯 disp32
         b.extend_from_slice(&[0, 0, 0, 0]);
         self.emit_insn(&Insn::raw_bytes(&b));
-        self.pending_tls_rels.push((self.pos() - 4, resolved.to_string(), 0));
+        self.pending_tls_rels
+            .push((self.pos() - 4, resolved.to_string(), 0));
     }
 
     /// TLS 标量读：结果与普通全局同一套宽度/符号扩展约定。
@@ -2832,7 +2833,8 @@ impl Codegen {
         b.push(0x80 | ((reg & 7) << 3) | (reg & 7));
         b.extend_from_slice(&[0, 0, 0, 0]);
         self.emit_insn(&Insn::raw_bytes(&b));
-        self.pending_tls_rels.push((self.pos() - 4, resolved.to_string(), 0));
+        self.pending_tls_rels
+            .push((self.pos() - 4, resolved.to_string(), 0));
     }
 
     /// TLS 浮点读（st0 通道）：`fld %fs:disp32`，宽度 4/8/10。

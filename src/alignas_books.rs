@@ -97,10 +97,7 @@ fn d787_outer_alignas_is_isolated_from_the_record_type() {
 #[test]
 fn alignas_residual_scope_is_documented() {
     let s = include_str!("parser.rs");
-    assert!(
-        !s.contains("DBG_D790"),
-        "no debug instrumentation may survive"
-    );
+    assert!(!s.contains("DBG_D790"), "no debug instrumentation may survive");
     assert!(
         s.contains("D786") || s.contains("D790"),
         "the residual households stay documented at their seats"

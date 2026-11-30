@@ -106,8 +106,11 @@ extract_dg_options() {
     if [[ -n "$dg_opts" ]]; then
         raw_opts="$dg_opts"
     fi
+    # 一个测试可以有多行 `dg-additional-options`（`930513-1.c` 第一行是
+    # `-Wl,-u,_printf_float { target newlib_nano_io }`、第二行才是 `-std=gnu89`），
+    # 只取第一行会把真正的旗子漏掉 ⇒ 全部取出，由下面的白名单逐枚筛。
     local add_opts
-    add_opts=$(grep -oP '\{ dg-additional-options "\K[^"]+' "$src" 2>/dev/null | head -1)
+    add_opts=$(grep -oP '\{ dg-additional-options "\K[^"]+' "$src" 2>/dev/null | tr '\n' ' ')
     if [[ -n "$add_opts" ]]; then
         raw_opts="$raw_opts $add_opts"
     fi
@@ -115,7 +118,7 @@ extract_dg_options() {
     local opt
     for opt in $raw_opts; do
         case "$opt" in
-            -finstrument-functions|-fno-instrument-functions|-std=gnu89)
+            -finstrument-functions|-fno-instrument-functions|-std=*|-fpermissive|-fgnu89-inline)
                 filtered="$filtered $opt"
                 ;;
         esac

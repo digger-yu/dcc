@@ -466,7 +466,7 @@ pub struct Codegen {
     pub tbss_size: u64,                            // .tbss (TLS 未初始化)
     pub tdata_align: u64,
     pub tbss_align: u64,
-    pub exec_text_size: u64,                  // ET_EXEC 模式下 .text 大小
+    pub exec_text_size: u64, // ET_EXEC 模式下 .text 大小
     pub pending_tls_rels: Vec<(u64, String, i32)>, // (disp32/imm32 位置, 符号, addend) - TLS fs 相对引用
     pub text_align: u64,
     pub data_align: u64,
@@ -1921,8 +1921,7 @@ impl Codegen {
                         self.tdata_section.push(0);
                     }
                     let offset = self.tdata_section.len() as u64;
-                    let init_data =
-                        Self::eval_global_init(self, v, sz, InitSlot::ExecTdata);
+                    let init_data = Self::eval_global_init(self, v, sz, InitSlot::ExecTdata);
                     if let Some(ref data) = init_data {
                         self.tdata_section.extend_from_slice(data);
                         for _ in data.len()..sz {
@@ -2411,9 +2410,9 @@ impl Codegen {
                     // 字节编码器还是那几座（`global_init_bytes` / `gen_global_init_list` /
                     // `eval_const_expr`），换了「槽在哪一节」这一格 —— 地址落成 `.rela.tdata` 的条目。
                     let init_data = if initialized {
-                        v.init.as_ref().and_then(|init| {
-                            Self::d822_tdata_slot_bytes(self, &v.ty, init, sz)
-                        })
+                        v.init
+                            .as_ref()
+                            .and_then(|init| Self::d822_tdata_slot_bytes(self, &v.ty, init, sz))
                     } else {
                         None
                     };
@@ -2529,7 +2528,8 @@ impl Codegen {
                                     }
                                     has_init = true;
                                 } else {
-                                    let inits = Self::static_brace_list(init).expect("guard 已证明");
+                                    let inits =
+                                        Self::static_brace_list(init).expect("guard 已证明");
                                     let base = self.extra_sections[sec_idx].data.len() as u64;
                                     if let Some(init_data) = self.gen_global_init_list(
                                         &v.ty,
@@ -2734,7 +2734,8 @@ impl Codegen {
                                     }
                                     has_init = true;
                                 } else {
-                                    let inits = Self::static_brace_list(init).expect("guard 已证明");
+                                    let inits =
+                                        Self::static_brace_list(init).expect("guard 已证明");
                                     let base = self.extra_sections[sec_idx].data.len() as u64;
                                     if let Some(init_data) = self.gen_global_init_list(
                                         &v.ty,
@@ -2912,8 +2913,13 @@ impl Codegen {
                         } else {
                             crate::codegen::shared::elf::R_X86_64_64
                         };
-                        self.pending_data64_rels
-                            .push((ref_off, base_name, SlotSec::Data, rel_type, byte_off));
+                        self.pending_data64_rels.push((
+                            ref_off,
+                            base_name,
+                            SlotSec::Data,
+                            rel_type,
+                            byte_off,
+                        ));
                         true
                     } else {
                         false
@@ -2939,7 +2945,11 @@ impl Codegen {
                                 let str_off = *self.string_pool.get(&data).unwrap();
                                 let ref_off = self.data_section.len() as u64;
                                 self.data_section.resize(ref_off as usize + 8, 0);
-                                self.pending_data_rodata_rels.push((ref_off, str_off, SlotSec::Data));
+                                self.pending_data_rodata_rels.push((
+                                    ref_off,
+                                    str_off,
+                                    SlotSec::Data,
+                                ));
                             } else {
                                 self.data_section.extend_from_slice(data);
                                 for _ in data.len()..sz {
@@ -2956,9 +2966,12 @@ impl Codegen {
                             // 跑起来 `rc=139`；gcc 同形 16 字节、跑值 `t 8`）。
                             let base = offset;
                             self.data_section.resize(base as usize + sz, 0);
-                            match self
-                                .gen_global_init_list(&v.ty, inits, Some((base, SlotSec::Data)), false)
-                            {
+                            match self.gen_global_init_list(
+                                &v.ty,
+                                inits,
+                                Some((base, SlotSec::Data)),
+                                false,
+                            ) {
                                 Some(init_data) => {
                                     let n = init_data.len().min(sz);
                                     self.data_section[base as usize..base as usize + n]
@@ -2967,12 +2980,12 @@ impl Codegen {
                                         self.data_section.extend_from_slice(&init_data[sz..]);
                                     }
                                     true
-                                }
+                                },
                                 None => {
                                     // 没算出初值 ⇒ 退占的槽还回去，交给下面 `!has_init` 那一格
                                     self.data_section.truncate(base as usize);
                                     false
-                                }
+                                },
                             }
                         },
                         Expr::AddrOf { e, .. } => {
@@ -2990,8 +3003,13 @@ impl Codegen {
                                 } else {
                                     crate::codegen::shared::elf::R_X86_64_64
                                 };
-                                self.pending_data64_rels
-                                    .push((ref_off, base_name, SlotSec::Data, rel_type, byte_off));
+                                self.pending_data64_rels.push((
+                                    ref_off,
+                                    base_name,
+                                    SlotSec::Data,
+                                    rel_type,
+                                    byte_off,
+                                ));
                                 true
                             } else if let Expr::Ident { name: ref_name, .. } = e.as_ref() {
                                 // Fallback for function pointers and other symbols not in globals
@@ -3028,8 +3046,13 @@ impl Codegen {
                                 } else {
                                     crate::codegen::shared::elf::R_X86_64_64
                                 };
-                                self.pending_data64_rels
-                                    .push((ref_off, anon_name, SlotSec::Data, rel_type, 0));
+                                self.pending_data64_rels.push((
+                                    ref_off,
+                                    anon_name,
+                                    SlotSec::Data,
+                                    rel_type,
+                                    0,
+                                ));
                                 true
                             } else {
                                 false
@@ -4128,10 +4151,7 @@ mod tests {
         // 链接期真正读的是 symtab + rela：两枚符号各自的节与偏移都要对，
         // 且槽上的重定位必须指向匿名对象那一枚。
         assert_eq!(
-            (
-                d738_sym(&cg, ".L.compound.0").section,
-                d738_sym(&cg, ".L.compound.0").value
-            ),
+            (d738_sym(&cg, ".L.compound.0").section, d738_sym(&cg, ".L.compound.0").value),
             (3, anon.offset),
             "A1: 匿名符号的节与偏移必须与它自己的字节同处一地"
         );
@@ -4165,11 +4185,7 @@ mod tests {
             &[7, 0, 0, 0],
             "A2: 标量初值"
         );
-        assert_ne!(
-            cg.globals_raw.get("s").unwrap().offset,
-            anon.offset,
-            "A2: 槽偏移同样不重叠"
-        );
+        assert_ne!(cg.globals_raw.get("s").unwrap().offset, anon.offset, "A2: 槽偏移同样不重叠");
 
         // A3 结构体复合字面量取地址
         let cg = d738_rel(
@@ -4211,10 +4227,7 @@ mod tests {
             d738_anon_names(&cg).is_empty(),
             "A4: 字符串字面量不是复合字面量，不该有匿名对象"
         );
-        assert!(
-            cg.rodata.windows(3).any(|w| w == b"abc"),
-            "A4: 字符串本体仍发在 .rodata"
-        );
+        assert!(cg.rodata.windows(3).any(|w| w == b"abc"), "A4: 字符串本体仍发在 .rodata");
 
         // 控制 A5：具名全局数组的字节本来就在 .data
         let cg = d738_rel("int arr[2] = {1, 2};\nint main(void){return 0;}\n");
@@ -4282,7 +4295,8 @@ mod tests {
                 "{tag}: `{owner}` 的槽与匿名对象重叠（旧形：`st_value` 同为 0）"
             );
             assert_eq!(
-                d738_sym(cg, owner).value, own.offset,
+                d738_sym(cg, owner).value,
+                own.offset,
                 "{tag}: `{owner}` 的符号要指回自己的槽"
             );
         }
@@ -4310,7 +4324,11 @@ mod tests {
         let cg = d738_rel("char *cp = (char[4]){\"xy\"};\nint main(void){return 0;}\n");
         let g = &cg.globals_raw[".L.compound.0"];
         assert_eq!(g.size, 4, "D739: 明写的边界不许被推断那一臂改写");
-        assert_eq!(&cg.data_section[g.offset as usize..g.offset as usize + 4], b"xy\0\0", "D739: 余下的位补零");
+        assert_eq!(
+            &cg.data_section[g.offset as usize..g.offset as usize + 4],
+            b"xy\0\0",
+            "D739: 余下的位补零"
+        );
 
         // 控制：逐枚元素的形不许被摊开那一臂扰动
         let cg = d738_rel("char *cp = (char[]){'a', 'b', 0};\nint main(void){return 0;}\n");
@@ -4324,7 +4342,10 @@ mod tests {
 
         // `sizeof` 那一臂也读同一座：`sizeof (char[]){"xyz"} == 4`
         let cg = d738_rel("int n = sizeof (char[]){\"xyz\"};\nint main(void){return 0;}\n");
-        let g = cg.globals_raw.get("n").expect("D739: sizeof 臂的读者要有符号");
+        let g = cg
+            .globals_raw
+            .get("n")
+            .expect("D739: sizeof 臂的读者要有符号");
         assert_eq!(
             &cg.data_section[g.offset as usize..g.offset as usize + 4],
             &[4, 0, 0, 0],
@@ -4376,23 +4397,11 @@ mod tests {
             0,
             "D738: 自由函数不许再往 TLS 映像里写 —— 那是只读运行期"
         );
-        assert_eq!(
-            free.matches("let section = (base, 3u16);").count(),
-            1,
-            "D738: 座一钉 .data"
-        );
+        assert_eq!(free.matches("let section = (base, 3u16);").count(), 1, "D738: 座一钉 .data");
 
         // 座二/座三：utils 的两枚方法
-        assert_eq!(
-            util.matches("self.rodata").count(),
-            0,
-            "D738: 座二/座三同样不许有只读臂"
-        );
-        assert_eq!(
-            util.matches("tdata_section").count(),
-            0,
-            "D738: 两枚方法都不许有 TLS 臂"
-        );
+        assert_eq!(util.matches("self.rodata").count(), 0, "D738: 座二/座三同样不许有只读臂");
+        assert_eq!(util.matches("tdata_section").count(), 0, "D738: 两枚方法都不许有 TLS 臂");
         assert_eq!(
             util.matches("let section = (base, 3u16);").count(),
             1,
@@ -4410,11 +4419,7 @@ mod tests {
             1,
             "D738: 取地址臂只读一座，且不再自记一份事实"
         );
-        assert_eq!(
-            init.matches("section: 3,").count(),
-            0,
-            "D738: 那一枚重复登记删了就别留壳"
-        );
+        assert_eq!(init.matches("section: 3,").count(), 0, "D738: 那一枚重复登记删了就别留壳");
 
         // 声明符自己的槽：物化撑长节之后，偏移只许在此复位一次
         assert_eq!(

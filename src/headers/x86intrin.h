@@ -181,4 +181,25 @@ static inline __m128i _mm_sha1rnds4_epu32(__m128i a, __m128i e_msg, int func) {
   return r.v;
 }
 
+/* SSSE3: 每个 32 位 lane 取绝对值 (`pr110386-2.c` 以 -mavx 只做编译) */
+static inline __m128i _mm_abs_epi32(__m128i a) {
+  __dcc_m128 x, r;
+  int i;
+  x.v = a;
+  for (i = 0; i < 4; i++)
+    r.u32[i] = (x.u32[i] & 0x80000000u) ? (0u - x.u32[i]) : x.u32[i];
+  return r.v;
+}
+
+/* SSE4.1: 每个 32 位 lane 乘积的低 32 位 */
+static inline __m128i _mm_mullo_epi32(__m128i a, __m128i b) {
+  __dcc_m128 x, y, r;
+  int i;
+  x.v = a;
+  y.v = b;
+  for (i = 0; i < 4; i++)
+    r.u32[i] = x.u32[i] * y.u32[i];
+  return r.v;
+}
+
 #endif /* _DCC_X86INTRIN_H */

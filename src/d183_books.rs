@@ -40,9 +40,7 @@ fn d183_conflicting_redeclaration_has_one_seat() {
 fn d183_shim_header_stays_self_contained() {
     let h = include_str!("cpp/stdlib/headers/cstring");
     assert!(
-        h.contains("#include \"cstddef\"")
-            && h.contains("inline char*")
-            && h.contains("strcat"),
+        h.contains("#include \"cstddef\"") && h.contains("inline char*") && h.contains("strcat"),
         "D183-1: 替身头仍须自带 size_t 来源并给 strcat 正确的返回类型"
     );
     assert!(

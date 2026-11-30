@@ -804,10 +804,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
                 // /`__bad_copy_to` 在头里只有 `extern void __compiletime_error(...)` 的**声明**
                 // （定义根本不存在，gcc 靠「永远不发出引用」来保证），所以每发出一次就是一条
                 // 链接期 undefined reference —— 实测 `fs/eventfd.o` 等 116 个 TU 共 232 条。
-                if matches!(
-                    builtin_tail,
-                    Some("expect") | Some("expect_with_probability")
-                ) {
+                if matches!(builtin_tail, Some("expect") | Some("expect_with_probability")) {
                     if let Some(a) = args.first() {
                         return eval(a).map(ConstValue::Int);
                     }
@@ -894,9 +891,7 @@ fn eval_float_builtin(name: &str, _args: &[Expr]) -> Result<Option<ConstValue>, 
         },
         "inf" | "huge_val" => Some(FloatConst::F64(f64::INFINITY)),
         "inff" | "huge_valf" => Some(FloatConst::F32(f32::INFINITY)),
-        "infl" | "huge_vall" => {
-            Some(FloatConst::LongDouble(float80::from_f64(f64::INFINITY)))
-        },
+        "infl" | "huge_vall" => Some(FloatConst::LongDouble(float80::from_f64(f64::INFINITY))),
         _ => None,
     };
     if let Some(v) = v {
@@ -1418,7 +1413,7 @@ fn apply_fold(fold: crate::cpp::builtin_symbols::BuiltinFold, bits: u32, v: i128
                 (bits - 1) as i128
             } else {
                 let lz = 128 - xored.leading_zeros();
-                (bits as u32 - lz) as i128 - 1
+                (bits - lz) as i128 - 1
             }
         },
         BuiltinFold::Parity => (truncated.count_ones() as i128) & 1,
@@ -4069,13 +4064,13 @@ mod tests {
             ("ZT2", BinOp::EqEq, 4294967295, Type::UInt, -1, Type::Int, 1), // `unsigned` 对 `-1` ⇒ `-1` 折成 4294967295
             ("ZT3", BinOp::Gt, -1, Type::Int, 1, Type::UInt, 1), // `int -1` 对 `unsigned 1` ⇒ 无符号侧赢
             ("ZT4", BinOp::Lt, 0, Type::ULong, -1, Type::Long, 1), // `unsigned long` 对 `long -1` ⇒ 零扩展
-            ("ZT5", BinOp::Ge, 5, Type::ULong, 5, Type::Long, 1), // 同值反面锚
+            ("ZT5", BinOp::Ge, 5, Type::ULong, 5, Type::Long, 1),  // 同值反面锚
             ("ZT6", BinOp::Ne, 0, Type::ULongLong, -1, Type::ULongLong, 1), // 两侧同无符号（旧臂的 `as u128 as i128` 在此空转）
             ("ZT7", BinOp::Gt, 3, Type::UInt, -4, Type::SChar, 0), // 窄带符号侧：提升后仍落公共类型 `unsigned int`
             ("ZT8", BinOp::Gt, 200, Type::UChar, -1, Type::SChar, 1), // 反面锚：两侧都提升成 `int` ⇒ 该按带符号比
             ("ZT9", BinOp::Gt, 200, Type::Short, -1, Type::SChar, 1), // 反面锚：同上（`short`/`signed char` 都进 `int`）
-            ("ZT10", BinOp::Gt, 2, Type::UInt, 3, Type::UInt, 0), // 反面锚：两侧同号
-            ("ZT11", BinOp::Gt, -2, Type::Int, 3, Type::Int, 0), // 反面锚：两侧同号
+            ("ZT10", BinOp::Gt, 2, Type::UInt, 3, Type::UInt, 0),     // 反面锚：两侧同号
+            ("ZT11", BinOp::Gt, -2, Type::Int, 3, Type::Int, 0),      // 反面锚：两侧同号
             ("ZT12", BinOp::Lt, -1, Type::Long, 0, Type::ULong, 0), // `long -1` 对 `unsigned long 0` ⇒ 公共类型无符号
             ("ZT13", BinOp::Le, 7, Type::ULong, 8, Type::Long, 1), // 公共类型 `unsigned long`（同秩取无符号）
             ("ZT15", BinOp::Lt, 1, Type::UInt, -1, Type::LongLong, 0), // **旧判据那一面**：`long long` 秩高且装得下 ⇒ 按带符号
@@ -4083,7 +4078,7 @@ mod tests {
             ("ZT17", BinOp::Gt, 4294967295, Type::UInt, 1000, Type::UInt, 1), // `0u - 1u` 折出的无符号回绕值
             ("ZT18", BinOp::Gt, 18446744073709551615, Type::ULong, 1000, Type::ULong, 1), // `0UL - 1UL` 折出的 64 位回绕值
             ("ZT19", BinOp::Gt, -1, Type::ULong, 1000, Type::ULong, 1), // `char -1` 经 `(unsigned long)` 后零扩展
-            ("ZT20", BinOp::EqEq, 3, Type::Int, 3, Type::UInt, 1), // 同值混符号反面锚
+            ("ZT20", BinOp::EqEq, 3, Type::Int, 3, Type::UInt, 1),      // 同值混符号反面锚
             ("ZT23", BinOp::Gt, (1i128 << 127), Type::UInt128, 1, Type::UInt128, 1), // `__uint128_t` 跨 i128 分界 ⇒ 须单调键
             ("ZT24", BinOp::Gt, -1, Type::UInt128, 5, Type::Int, 1), // 无符号 128 位对带符号小值
             ("ZT25", BinOp::Gt, 3, Type::Int, -1, Type::UInt128, 0), // 同一枚的左右互换

@@ -23,13 +23,14 @@
 #[test]
 fn d789_alignment_table_is_a_layer_stack() {
     let s = include_str!("parser.rs");
-    let code = s.split("\n#[cfg(test)]\nmod tests").next().unwrap_or("");
+    let code = s.split("\n#[cfg(test)]").next().unwrap_or("");
     assert!(
         code.contains("var_alignments: HashMap<String, Vec<(usize, usize)>>"),
         "D789: a flat name table permanently overwrites the enclosing declaration"
     );
     assert_eq!(
-        code.matches("var_alignments: HashMap<String, Vec<(usize, usize)>>").count(),
+        code.matches("var_alignments: HashMap<String, Vec<(usize, usize)>>")
+            .count(),
         1,
         "D789: exactly one table declaration"
     );
@@ -50,7 +51,8 @@ fn d789_read_skips_exited_blocks() {
         "D789: visibility must be asked of the one scope chain, not a parallel table"
     );
     assert!(
-        s.contains("self.locals.has_scope(*scope_id)") && s.contains("layers.iter().rev().find_map"),
+        s.contains("self.locals.has_scope(*scope_id)")
+            && s.contains("layers.iter().rev().find_map"),
         "D789: pick the innermost layer whose block is still on the stack"
     );
     assert!(
@@ -68,7 +70,7 @@ fn d789_read_skips_exited_blocks() {
 #[test]
 fn d789_d785_green_seats_untouched() {
     let code = include_str!("parser.rs")
-        .split("\n#[cfg(test)]\nmod tests")
+        .split("\n#[cfg(test)]")
         .next()
         .unwrap_or("");
     let code_only: String = code
@@ -77,7 +79,9 @@ fn d789_d785_green_seats_untouched() {
         .collect::<Vec<_>>()
         .join("\n");
     assert_eq!(
-        code_only.matches("self.d785_note_var_alignments(&ds);").count(),
+        code_only
+            .matches("self.d785_note_var_alignments(&ds);")
+            .count(),
         2,
         "D789: must not add a third reader"
     );
@@ -108,10 +112,7 @@ fn d789_d785_green_seats_untouched() {
 #[test]
 fn d789_residual_alignas_households_are_documented() {
     let s = include_str!("parser.rs");
-    assert!(
-        s.contains("D789"),
-        "D789 residual: the fix must record its scope in the parser"
-    );
+    assert!(s.contains("D789"), "D789 residual: the fix must record its scope in the parser");
     assert!(
         !s.contains("self.var_alignments.insert(v.name.name.clone(), eff);"),
         "D789 residual: the flat overwrite-by-name write must not come back"

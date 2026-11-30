@@ -617,6 +617,19 @@ pub fn split_int_lit_suffix(text: &str) -> (&str, &str) {
 /// 全字都是后缀时不当成字面量 (返回原文与空后缀)。
 fn split_float_lit_suffix(text: &str) -> (&str, &str) {
     let bytes = text.as_bytes();
+    // 十进制浮点那三枚**两字符**后缀 (`df`/`dd`/`dl` ← `_Decimal32/64/128`) 先认：
+    // 它们也以 `d`/`f`/`l` 收尾, 先按单字符剥会把 `0.DD` 剥成 `0.D` 再解不出
+    // (实测 `pr80692.c` 的 `-0.DD` 被判 malformed)。十六进制一侧不适用（无此写法）。
+    if bytes.len() >= 3 && !text.starts_with("0x") && !text.starts_with("0X") {
+        let a = bytes[bytes.len() - 2];
+        let b = bytes[bytes.len() - 1];
+        let dec_suffix =
+            matches!(a, b'D' | b'd') && matches!(b, b'F' | b'f' | b'D' | b'd' | b'L' | b'l');
+        if dec_suffix {
+            let cut = text.len() - 2;
+            return (&text[..cut], &text[cut..]);
+        }
+    }
     let mut i = bytes.len();
     while i > 0 && matches!(bytes[i - 1], b'f' | b'F' | b'l' | b'L') {
         i -= 1;
@@ -828,9 +841,10 @@ impl StrEncoding {
         match self {
             // 窄字面量逐字节 ([lex.string]/1: 执行字符集的字节串), 与既有
             // `decode_string_escapes` 的账完全一致 —— 不重排, 不补 UCN 宽度。
-            StrEncoding::Narrow => {
-                decode_string_escapes(text).into_iter().map(u32::from).collect()
-            }
+            StrEncoding::Narrow => decode_string_escapes(text)
+                .into_iter()
+                .map(u32::from)
+                .collect(),
             StrEncoding::Wide | StrEncoding::Char32 => decode_char_units(text),
             StrEncoding::Char16 => {
                 let mut v = Vec::new();
@@ -838,7 +852,7 @@ impl StrEncoding {
                     v.extend(utf16_code_units(cp).into_iter().map(u32::from));
                 }
                 v
-            }
+            },
         }
     }
 }

@@ -53,10 +53,9 @@ fn parse_isa(name: &str) -> Option<(u32, Vec<char>)> {
         (64u32, r)
     } else if let Some(r) = name.strip_prefix("rv32") {
         (32u32, r)
-    } else if let Some(r) = name.strip_prefix("rv128") {
-        (128u32, r)
     } else {
-        return None;
+        let r = name.strip_prefix("rv128")?;
+        (128u32, r)
     };
     let mut exts: Vec<char> = Vec::new();
     let mut base_i = true;
@@ -197,7 +196,7 @@ pub(crate) fn attributes_section(target: &Target) -> ElfSection {
 /// x86_64/aarch64/riscv64/mips64, 改它的签名或内部结构会波及这些后端; 而
 /// e_flags 只有 RISC-V/MIPS/ARM 这类 arch 才需要非零值。这里只动 RISC-V 自己
 /// 的产物路径。
-pub(crate) fn patch_elf_flags(out: &mut Vec<u8>, flags: u32) {
+pub(crate) fn patch_elf_flags(out: &mut [u8], flags: u32) {
     if out.len() < ELF64_E_FLAGS_OFF + 4 {
         return;
     }

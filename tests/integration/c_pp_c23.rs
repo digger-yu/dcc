@@ -1422,14 +1422,28 @@ fn c11_stdnoreturn_stdalign_macros() {
         let path = dir.join(format!("dcc-d801-noreturn-{tag}-{pid}.c"));
         fs::write(&path, src).expect("write C fixture");
         let g = Command::new("gcc")
-            .args(["-std=c11", "-fsyntax-only"]).arg(&path).output().expect("run gcc");
+            .args(["-std=c11", "-fsyntax-only"])
+            .arg(&path)
+            .output()
+            .expect("run gcc");
         let d = Command::new(env!("CARGO_BIN_EXE_dcc"))
-            .args(["-std=c11", "-fsyntax-only"]).arg(&path).output().expect("run dcc");
+            .args(["-std=c11", "-fsyntax-only"])
+            .arg(&path)
+            .output()
+            .expect("run dcc");
         let _ = fs::remove_file(&path);
-        assert_eq!(g.status.success(), want_ok,
-            "D801 {tag}: 宿主前提读数不对: {}", String::from_utf8_lossy(&g.stderr));
-        assert_eq!(d.status.success(), g.status.success(),
-            "D801 {tag}: 与宿主 rc 不一致（头宏不许是模式默认）: {}", String::from_utf8_lossy(&d.stderr));
+        assert_eq!(
+            g.status.success(),
+            want_ok,
+            "D801 {tag}: 宿主前提读数不对: {}",
+            String::from_utf8_lossy(&g.stderr)
+        );
+        assert_eq!(
+            d.status.success(),
+            g.status.success(),
+            "D801 {tag}: 与宿主 rc 不一致（头宏不许是模式默认）: {}",
+            String::from_utf8_lossy(&d.stderr)
+        );
     }
 }
 
@@ -1447,14 +1461,28 @@ fn c11_stdalign_macros_c11_mode() {
         let path = dir.join(format!("dcc-d801-stdalign-{tag}-{pid}.c"));
         fs::write(&path, src).expect("write C fixture");
         let g = Command::new("gcc")
-            .args(["-std=c11", "-fsyntax-only"]).arg(&path).output().expect("run gcc");
+            .args(["-std=c11", "-fsyntax-only"])
+            .arg(&path)
+            .output()
+            .expect("run gcc");
         let d = Command::new(env!("CARGO_BIN_EXE_dcc"))
-            .args(["-std=c11", "-fsyntax-only"]).arg(&path).output().expect("run dcc");
+            .args(["-std=c11", "-fsyntax-only"])
+            .arg(&path)
+            .output()
+            .expect("run dcc");
         let _ = fs::remove_file(&path);
-        assert_eq!(g.status.success(), want_ok,
-            "D801 {tag}: 宿主前提读数不对: {}", String::from_utf8_lossy(&g.stderr));
-        assert_eq!(d.status.success(), g.status.success(),
-            "D801 {tag}: 与宿主 rc 不一致（头宏不许是模式默认）: {}", String::from_utf8_lossy(&d.stderr));
+        assert_eq!(
+            g.status.success(),
+            want_ok,
+            "D801 {tag}: 宿主前提读数不对: {}",
+            String::from_utf8_lossy(&g.stderr)
+        );
+        assert_eq!(
+            d.status.success(),
+            g.status.success(),
+            "D801 {tag}: 与宿主 rc 不一致（头宏不许是模式默认）: {}",
+            String::from_utf8_lossy(&d.stderr)
+        );
     }
 }
 

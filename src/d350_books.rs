@@ -60,8 +60,9 @@ fn d350_upstream_conversion_machinery_untouched() {
     );
     // The converting-ctor fallback branch in coerce_to is preserved verbatim.
     assert!(
-        s.contains("if let Some(tmp) = self.convert_source_to_class_target(src, target, false, ctx)? {")
-            && s.contains("return Ok(tmp);"),
+        s.contains(
+            "if let Some(tmp) = self.convert_source_to_class_target(src, target, false, ctx)? {"
+        ) && s.contains("return Ok(tmp);"),
         "D350 must keep the converting-ctor fallback for reference targets"
     );
 }

@@ -207,8 +207,7 @@ impl Codegen {
                 // 判据直接读上面的 `is_und`，不再重复写一遍 `section == SHN_UNDEF`。
                 if is_und {
                     let resolved = self.resolve_asm_label(&v.name.name);
-                    if !referenced.contains(v.name.name.as_str())
-                        && !referenced.contains(resolved)
+                    if !referenced.contains(v.name.name.as_str()) && !referenced.contains(resolved)
                     {
                         continue;
                     }

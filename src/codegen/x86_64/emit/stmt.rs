@@ -616,12 +616,13 @@ impl Codegen {
                                             // 约定把它们挡在门外；返回端没有那些分支，必须
                                             // 在此显式算 true 再从 [rax] 读回值（pr82388：
                                             // `return h[29];` 曾把地址字节当返回值交出去）。
-                                            let rax_is_agg_addr = matches!(
-                                                e,
-                                                Expr::Index { .. }
-                                                    | Expr::Member { .. }
-                                                    | Expr::Deref { .. }
-                                            ) || Self::rvalue_is_buffer_addr(e);
+                                            let rax_is_agg_addr =
+                                                matches!(
+                                                    e,
+                                                    Expr::Index { .. }
+                                                        | Expr::Member { .. }
+                                                        | Expr::Deref { .. }
+                                                ) || Self::rvalue_is_buffer_addr(e);
                                             self.gen_expr(e, Self::EVAL_BASE);
                                             if rax_is_agg_addr {
                                                 // 先取高 8 再取低 8: 后一条会覆写 rax
@@ -852,12 +853,11 @@ impl Codegen {
                             // 精度转换、宽度截断）都按它判分。`bool` 目标被那一轴
                             // 自己排除在外（它按两个分量判真值，见下面
                             // `convert_implicit_value_in_reg` 用的 `e.ty()`）。
-                            let expr_ty = self
-                                .complex_to_scalar_take_real(
-                                    Self::EVAL_BASE,
-                                    &e.ty(),
-                                    &func_ret_ty,
-                                );
+                            let expr_ty = self.complex_to_scalar_take_real(
+                                Self::EVAL_BASE,
+                                &e.ty(),
+                                &func_ret_ty,
+                            );
                             if matches!(&func_ret_ty, Type::Float | Type::Double | Type::LongDouble)
                                 && Self::is_integer_type(&expr_ty)
                             {
@@ -1903,7 +1903,12 @@ impl Codegen {
     /// `8 32 64`, g++ 是 `97 98 0`)。
     ///
     /// 返回 `false` = 目标不是数组: 指针初始化 (`char *p = "str"`) 走普通求值。
-    pub(crate) fn gen_char_array_string_init(&mut self, name: &str, ty: &Type, data: &[u8]) -> bool {
+    pub(crate) fn gen_char_array_string_init(
+        &mut self,
+        name: &str,
+        ty: &Type,
+        data: &[u8],
+    ) -> bool {
         if !matches!(ty, Type::Array(_, _)) {
             return false;
         }

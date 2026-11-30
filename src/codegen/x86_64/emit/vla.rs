@@ -80,9 +80,7 @@ impl Codegen {
     fn stmt_contains_alloca(s: &Stmt) -> bool {
         match s {
             Stmt::Expr { e, .. } => Self::expr_contains_alloca(e),
-            Stmt::Return { val, .. } => val
-                .as_ref()
-                .is_some_and(Self::expr_contains_alloca),
+            Stmt::Return { val, .. } => val.as_ref().is_some_and(Self::expr_contains_alloca),
             Stmt::If {
                 cond, then_, else_, ..
             } => {
@@ -102,8 +100,7 @@ impl Codegen {
                 body,
                 ..
             } => {
-                init.as_ref()
-                    .is_some_and(|s| Self::stmt_contains_alloca(s))
+                init.as_ref().is_some_and(|s| Self::stmt_contains_alloca(s))
                     || cond.as_ref().is_some_and(Self::expr_contains_alloca)
                     || step.as_ref().is_some_and(Self::expr_contains_alloca)
                     || Self::stmt_contains_alloca(body)
@@ -126,9 +123,7 @@ impl Codegen {
             Stmt::Invoke { call, .. } => Self::stmt_contains_alloca(call),
             Stmt::EhLandingPad {
                 object, selector, ..
-            } => {
-                Self::expr_contains_alloca(object) || Self::expr_contains_alloca(selector)
-            },
+            } => Self::expr_contains_alloca(object) || Self::expr_contains_alloca(selector),
             _ => false,
         }
     }

@@ -106,10 +106,7 @@ fn stdlib_headers_have_namespace_std() {
                     includes
                 )
             });
-        assert!(
-            !donor.is_empty(),
-            "{h}: 包含关系不能是空名字: {donor:?}"
-        );
+        assert!(!donor.is_empty(), "{h}: 包含关系不能是空名字: {donor:?}");
     }
 }
 

@@ -619,8 +619,11 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
     // 🔴 `D805`：这道闸从前把 `Gnu99`/`Gnu11`（以及后面的 GNU 档）也算进来 ⇒ 「GNU 档一律放过」，
     // 实测 gcc 15.3.0 只在 **C89/GNU89** 那一档放过隐式函数声明且一句不交，`gnu99`/`gnu11`/`gnu17`/`gnu23`/裸档
     // 全部 `error: implicit declaration of function …`、`rc=1` 不落产物（`.work_tmp/st_d805/{ruler.py,g89.log}` 八组读数）。
-    let allow_implicit_function_decl = cfg.permissive
-        || matches!(cfg.std, crate::cli::StdMode::C89 | crate::cli::StdMode::Gnu89);
+    // 判据照上面那份实测读数：只有 C89/GNU89 这一档放过（`gnu99` 及以上宿主照旧硬问；
+    // `-Werror=implicit-function-declaration` 那一面由驱动把它降成 warning 再中止，
+    // 见 `D805` 的侧试）。
+    let allow_implicit_function_decl =
+        cfg.permissive || matches!(cfg.std, crate::cli::StdMode::C89 | crate::cli::StdMode::Gnu89);
     // GNU 模式允许隐式 int 返回类型 (C89 遗留特性, GCC 始终保留)
     let allow_implicit_int = cfg.permissive
         || matches!(
@@ -637,6 +640,8 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
         &file_name,
         parser::ParseOptions {
             permissive: cfg.permissive,
+            // `-std=gnu89` 隐含 `-fgnu89-inline`（gcc 手册同款口径）。
+            gnu89_inline: cfg.gnu89_inline || matches!(cfg.std, crate::cli::StdMode::Gnu89),
             pack_history: pack_history.clone(),
             weak_symbols: weak_symbols.clone(),
             warn_int_truncation: cfg.warn_int_truncation,
@@ -3101,29 +3106,28 @@ fn run_builtin_linker(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
     // 运行时无人供给 —— 链「成功」等于交付一个进不了 main 的产物 (实测
     // `-fbuiltin-linker` + printf 的 ELF 跑出来 rc=139)。`-r` 是另一回事:
     // 可重定位产物本来就该带着未定义符号出门。
-    let mut allowed_undef: Vec<String> = if dynamic_linker.is_some()
-        || matches!(output_kind, link::OutputKind::Relocatable)
-    {
-        vec![
-            "memcpy".into(),
-            "memmove".into(),
-            "memset".into(),
-            "memcmp".into(),
-            "printf".into(),
-            "puts".into(),
-            "exit".into(),
-            "abort".into(),
-            "malloc".into(),
-            "free".into(),
-            "__stack_chk_fail".into(),
-            "__cxa_atexit".into(),
-            "__cxa_finalize".into(),
-            "_start".into(),
-            "main".into(),
-        ]
-    } else {
-        Vec::new()
-    };
+    let mut allowed_undef: Vec<String> =
+        if dynamic_linker.is_some() || matches!(output_kind, link::OutputKind::Relocatable) {
+            vec![
+                "memcpy".into(),
+                "memmove".into(),
+                "memset".into(),
+                "memcmp".into(),
+                "printf".into(),
+                "puts".into(),
+                "exit".into(),
+                "abort".into(),
+                "malloc".into(),
+                "free".into(),
+                "__stack_chk_fail".into(),
+                "__cxa_atexit".into(),
+                "__cxa_finalize".into(),
+                "_start".into(),
+                "main".into(),
+            ]
+        } else {
+            Vec::new()
+        };
     push_sanitizer_link_deps(cfg, &mut needed_libs, &mut allowed_undef);
     // 静态 ET_EXEC 不接受任何「运行时由 libc 提供」的未定义名单。
     //

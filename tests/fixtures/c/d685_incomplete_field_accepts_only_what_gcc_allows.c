@@ -79,10 +79,16 @@ struct Flex {
 struct Zero {
   int x[0];
 };
+/* GCC 15 accepts a sole flexible-array member reached through a typedef;
+ * older GCCs reject it before reaching the incomplete-field rule under test.
+ * The integration test compiles this snippet for dcc unconditionally and
+ * feature-detects it separately for the host comparison. */
+#ifdef DCC_TEST_GCC15_FLEXIBLE_ARRAY_MEMBERS
 typedef int ARR[];
 struct FlexTypedef {
   ARR x;
 };
+#endif
 
 /* 6) 纯前向声明那一枚成员不算字段（实测 B2/P4/P5） */
 struct Fwd3;

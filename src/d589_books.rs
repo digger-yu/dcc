@@ -66,8 +66,7 @@ fn d589_residual_virtual_base_still_out_of_scope() {
     // remains unhandled and is owned by D546.
     let s = include_str!("cpp/sema.rs");
     assert!(
-        s.contains("is_base_of(*to_id, *from_id)")
-            && !s.contains("class_virtual_bases")
+        s.contains("is_base_of(*to_id, *from_id)") && !s.contains("class_virtual_bases")
             || s.contains("// D589"),
         "D589 residual: virtual-base upcast is out of scope (owned by D546)"
     );

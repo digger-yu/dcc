@@ -904,13 +904,10 @@ fn rebuild_bb(
         // 指数路径展开, 产出 GB 级 AST 并 OOM (E1137)。正确语义是跳出本循环
         // (`Break`) 把控制交还外层循环; 正常 break 续体是 `lh` 的后代 (被 `lh`
         // 支配), 不在 `doms[lh]` 里, 不受影响。
-        if !body_set.contains(bb_name)
-            && doms.get(lh).map(|d| d.contains(bb_name)).unwrap_or(false)
+        if !body_set.contains(bb_name) && doms.get(lh).map(|d| d.contains(bb_name)).unwrap_or(false)
         {
             if std::env::var("DCC_LOOPDBG").is_ok() {
-                eprintln!(
-                    "[loopdbg] ancestor block -> break: {bb_name} inner_lh={lh}"
-                );
+                eprintln!("[loopdbg] ancestor block -> break: {bb_name} inner_lh={lh}");
             }
             out.push(BlockItem::Stmt(Stmt::Break {
                 span: func.span.clone(),
@@ -1725,10 +1722,7 @@ fn rebuild_cycle(
         // 支配关系区分: 支配当前 header 的是上游块 (回边形状, 跳过); 正常的循环后
         // 直线续体 (如 `for(){while(){} s+=i;}` 的 `s+=i`) 被 header 支配, 不在
         // `doms[header]` 里, 照常发射。
-        let is_ancestor_cont = doms
-            .get(header)
-            .map(|d| d.contains(&exit))
-            .unwrap_or(false);
+        let is_ancestor_cont = doms.get(header).map(|d| d.contains(&exit)).unwrap_or(false);
         if is_ancestor_cont && outer_ctx.is_some() {
             if std::env::var("DCC_LOOPDBG").is_ok() {
                 eprintln!(

@@ -8,9 +8,11 @@
 fn d812_one_seat_six_readers_and_d800_arms_intact() {
     let src = include_str!("parser.rs");
     let prod = src.split("\n#[cfg(test)]").next().unwrap_or("");
-    let code: String = prod.lines()
+    let code: String = prod
+        .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
-        .collect::<Vec<_>>().join("\n");
+        .collect::<Vec<_>>()
+        .join("\n");
     let count = |s: &str| code.matches(s).count();
     let pins: &[(&str, usize)] = &[
         ("fn d812_prefix_conflicts(", 1),
@@ -25,25 +27,40 @@ fn d812_one_seat_six_readers_and_d800_arms_intact() {
     for (seat, want) in pins {
         assert_eq!(count(seat), *want, "D812 座位/读者计数不齐: {seat}");
     }
-    assert!(!code.contains("both ‘{}’ and ‘{}’ in declaration specifiers"),
-            "D812 不许另抄 gcc 的 `both …` 措辞（本户复用 declarator 位既有拒句）");
+    assert!(
+        !code.contains("both ‘{}’ and ‘{}’ in declaration specifiers"),
+        "D812 不许另抄 gcc 的 `both …` 措辞（本户复用 declarator 位既有拒句）"
+    );
 }
 
 /// 合法组合本：判据只拦非法组合，`long double` / `unsigned char` 等合法形一枚不误伤；
 /// 非法组合四枚必须真的问句（不是只把类型换掉继续收）。
 #[test]
 fn d812_legal_combinations_are_not_blocked() {
-    let opts = || crate::parser::ParseOptions { ..Default::default() };
+    let opts = || crate::parser::ParseOptions {
+        ..Default::default()
+    };
     for src in [
-        "long int x;", "short int x;", "unsigned long x;", "long double x;",
-        "unsigned char x;", "signed char x;", "long long x;", "char x;", "double x;",
+        "long int x;",
+        "short int x;",
+        "unsigned long x;",
+        "long double x;",
+        "unsigned char x;",
+        "signed char x;",
+        "long long x;",
+        "char x;",
+        "double x;",
     ] {
         let (_p, ds) = crate::parser::parse_with_opts(src.as_bytes(), "t.c", opts());
         assert!(ds.is_empty(), "D812 合法说明符组合 {src} 被误拦: {ds:?}");
     }
     for src in [
-        "long char8_t x;", "short char16_t x;", "long char32_t x;",
-        "long char x;", "short double x;", "long long double x;",
+        "long char8_t x;",
+        "short char16_t x;",
+        "long char32_t x;",
+        "long char x;",
+        "short double x;",
+        "long long double x;",
     ] {
         let (_p, ds) = crate::parser::parse_with_opts(src.as_bytes(), "t.c", opts());
         assert!(!ds.is_empty(), "D812 非法说明符组合 {src} 又被静默收下: {ds:?}");
@@ -54,8 +71,10 @@ fn d812_legal_combinations_are_not_blocked() {
 #[test]
 fn d812_d800_size_books_and_fixture_are_untouched() {
     let src = include_str!("parser.rs");
-    assert!(src.contains("d800_char8_t_reads_the_one_size_table"),
-            "D812 不许摘掉 🟢 `D800` 的尺寸册");
+    assert!(
+        src.contains("d800_char8_t_reads_the_one_size_table"),
+        "D812 不许摘掉 🟢 `D800` 的尺寸册"
+    );
     let fixture = include_str!("../tests/fixtures/c/c23_char8_t.c");
     assert!(fixture.contains("char8_t"), "D812 不许改写 🟢 `D800` 的绿件");
 }
@@ -97,13 +116,9 @@ fn d812_residual_and_external_owners_are_pinned() {
         assert!(owner.contains("`D955`"), "D812 差文 {tag} 户主未登记: {owner}");
     }
     let external: &[(&str, &str)] = &[
-
         ("E12", "🔴 `D811`（裸 `char8_t` 拼法，gcc 四档全拒、本站仍收）"),
-
         ("E13", "🔴 `D811` 同族（裸 `char16_t`）"),
-
         ("E14", "🔴 `D811` 同族（裸 `char32_t`）"),
-
     ];
     assert_eq!(external.len(), 3, "移出尺的形数不符");
     for (tag, owner) in external {

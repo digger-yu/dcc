@@ -11,18 +11,26 @@
 #[test]
 fn d636_conditional_lvalue_assignment_is_lowered() {
     let s = include_str!("cpp/lower_ir.rs");
+    let lower_assign = s
+        .split_once("fn lower_assign(&mut self")
+        .expect("D636: lower_assign must exist")
+        .1;
+    let arm = lower_assign
+        .split_once("let lhs_expr =")
+        .expect("D636: generic assignment path must follow the conditional arm")
+        .0;
     // The new Conditional arm must exist at the top of lower_assign and route to recursive assigns.
     assert!(
-        s.contains("HirExprKind::Conditional { cond, then_expr, else_expr } =")
-            && s.contains("self.lower_assign(then_expr, rhs.clone())?;")
-            && s.contains("self.lower_assign(else_expr, rhs.clone())?;"),
+        arm.matches("HirExprKind::Conditional {").count() == 1
+            && arm.contains("self.lower_assign(then_expr, rhs.clone())?;")
+            && arm.contains("self.lower_assign(else_expr, rhs.clone())?;"),
         "D636: lower_assign must emit conditional branch then assign to the selected branch lvalue"
     );
     // The arm must use the basic-block branch paradigm (not the old hard-reject default).
     assert!(
-        s.contains("let cond_val = self.lower_truth(cond)?;")
-            && s.contains("Terminator::Branch {")
-            && s.contains("return Ok(rhs);"),
+        arm.contains("let cond_val = self.lower_truth(cond)?;")
+            && arm.contains("Terminator::Branch {")
+            && arm.contains("return Ok(rhs);"),
         "D636: conditional assignment must lower via Branch + return written value"
     );
 }

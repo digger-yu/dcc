@@ -9,15 +9,23 @@ fn d801_header_macros_are_not_mode_defaults() {
     let prod = src.split("\n#[cfg(test)]").next().unwrap_or("");
     for name in ["alignas", "alignof", "noreturn"] {
         let seat = format!("pp.macros.insert(\"{}\"", name);
-        assert_eq!(prod.matches(&seat).count(), 0,
-                   "D801: `{name}` 不许再按模式无条件注入内建宏表（gcc 要显式 include）");
+        assert_eq!(
+            prod.matches(&seat).count(),
+            0,
+            "D801: `{name}` 不许再按模式无条件注入内建宏表（gcc 要显式 include）"
+        );
     }
     assert_eq!(src.matches("🔴 `D801`").count(), 1, "D801: 撤表留痕只一处");
-    assert_eq!(prod.matches("C11 <stdalign.h>: alignas/alignof 宏").count(), 0,
-               "D801: 旧的按模式注入注释也一并撤掉");
+    assert_eq!(
+        prod.matches("C11 <stdalign.h>: alignas/alignof 宏").count(),
+        0,
+        "D801: 旧的按模式注入注释也一并撤掉"
+    );
     // 对照：其它内建宏照旧由同一座写入，不因撤表连坐。
-    assert!(prod.matches("pp.define_builtin(\"__STDC__\"").count() == 1,
-            "D801: 别的内建宏不许被一起撤掉");
+    assert!(
+        prod.matches("pp.define_builtin(\"__STDC__\"").count() == 1,
+        "D801: 别的内建宏不许被一起撤掉"
+    );
 }
 
 /// 绿件本：依赖这三枚宏的夹具改为**源码自己定义**（gcc 与本站一致）。
@@ -40,20 +48,29 @@ fn d801_fixture_defines_the_three_header_macros_itself() {
 fn d801_control_forms_are_unchanged() {
     for src in ["_Alignas(8) int a;", "int b = _Alignof(int);"] {
         for c23 in [true, false] {
-            let opts = crate::parser::ParseOptions { is_c23: c23, ..Default::default() };
+            let opts = crate::parser::ParseOptions {
+                is_c23: c23,
+                ..Default::default()
+            };
             let (_p, ds) = crate::parser::parse_with_opts(src.as_bytes(), "t.c", opts);
             assert!(ds.is_empty(), "D801 对照形 {src} c23={c23} 不该问句: {ds:?}");
         }
     }
     // C23 的 `alignas` 拼法仍由 🟢 `D783` 的词法门认（不经宏表）。
     {
-        let opts = crate::parser::ParseOptions { is_c23: true, ..Default::default() };
+        let opts = crate::parser::ParseOptions {
+            is_c23: true,
+            ..Default::default()
+        };
         let (_p, ds) = crate::parser::parse_with_opts(b"alignas(8) int y;", "t.c", opts);
         assert!(ds.is_empty(), "D801 C23 关键字形不该问句: {ds:?}");
     }
     // 非 C23 档 `alignas` 是普通标识符（不经宏展开也不该被 lexer 吃成关键字）。
     for c23 in [true, false] {
-        let opts = crate::parser::ParseOptions { is_c23: c23, ..Default::default() };
+        let opts = crate::parser::ParseOptions {
+            is_c23: c23,
+            ..Default::default()
+        };
         let (_p, ds) = crate::parser::parse_with_opts(b"int alignas;", "t.c", opts);
         if c23 {
             assert!(!ds.is_empty(), "D801 C23 档 `alignas` 是关键字，该拒");
@@ -69,21 +86,13 @@ fn d801_control_forms_are_unchanged() {
 #[test]
 fn d801_residual_and_external_owners_are_pinned() {
     let residual: &[(&str, &str)] = &[
-
         ("B1", "⚪ `D955`（`unknown type …` 措辞 + 本站自家多的级联句）"),
-
         ("B2", "⚪ `D955`（`unknown type …` 措辞 + 本站自家多的级联句）"),
-
         ("B6", "⚪ `D955`（`unknown type …` 措辞 + 本站自家多的级联句）"),
-
         ("B8", "⚪ `D955`（`unknown type …` 措辞 + 本站自家多的级联句）"),
-
         ("B9", "⚪ `D955`（`unknown type …` 措辞 + 本站自家多的级联句）"),
-
         ("B10", "⚪ `D955`（`unknown type …` 措辞 + 本站自家多的级联句）"),
-
         ("B12", "⚪ `D955`（`unknown type …` 措辞 + 本站自家多的级联句）"),
-
     ];
     for (tag, owner) in residual {
         assert!(owner.contains("`D955`"), "D801 差文 {tag} 户主未登记: {owner}");

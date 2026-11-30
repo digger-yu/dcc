@@ -14,13 +14,21 @@ fn d670_duplicate_cv_detected_in_both_seats() {
     assert!(s.contains("duplicate 'volatile'"), "D670: 重复 volatile 信息缺失");
     // 层循环里 const/volatile 同层重复靠 pending 的位检测（与 M30.2 同一 pending）。
     assert!(
-        s.contains("if (cv.is_const && pending.is_const) || (cv.is_volatile && pending.is_volatile)"),
+        s.contains(
+            "if (cv.is_const && pending.is_const) || (cv.is_volatile && pending.is_volatile)"
+        ),
         "D670: finish_type_layers 里同层 const/volatile 重复检测缺失"
     );
     // __restrict 不占 CvBits，单独 seen_restrict 跟踪，且每层 `*` 清零（与 pending 同边界）。
-    assert!(s.contains("seen_restrict = false; // 新的一层"), "D670: 每层清零 seen_restrict 缺失");
+    assert!(
+        s.contains("seen_restrict = false; // 新的一层"),
+        "D670: 每层清零 seen_restrict 缺失"
+    );
     // 说明符前置圈也用 seen_cv 跟踪，保证 `const const int` 这类被拒。
-    assert!(s.contains("seen_cv = seen_cv.union_with(CvBits::CONST)"), "D670: 前置圈 seen_cv 跟踪缺失");
+    assert!(
+        s.contains("seen_cv = seen_cv.union_with(CvBits::CONST)"),
+        "D670: 前置圈 seen_cv 跟踪缺失"
+    );
 }
 
 /// 上游绿座连坐本：D661 钉的「`const`/`volatile` 合进同一圈、`finish_type_layers` 一义两读者」

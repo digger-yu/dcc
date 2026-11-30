@@ -183,8 +183,8 @@ pub fn resolve_with_config(
     // PT_INTERP（动态加载器按 DT_NEEDED 填 GOT/PLT）或 `-r`（未定义本来就该留给
     // 下一次链接）。静态 ET_EXEC 里把 `printf` 解成地址 0 就是发一颗必炸的雷 ——
     // 链「成功」、进不了 main（实测 -fbuiltin-linker + printf ⇒ rc=139）。
-    let loader_can_supply = cfg.dynamic_linker.is_some()
-        || matches!(cfg.output_kind, super::OutputKind::Relocatable);
+    let loader_can_supply =
+        cfg.dynamic_linker.is_some() || matches!(cfg.output_kind, super::OutputKind::Relocatable);
 
     // Pass 0: 检查 --no-undefined-version (使用 cfg.version_table)
     if cfg.no_undefined_version {
@@ -431,9 +431,16 @@ pub fn resolve_with_config(
 fn is_implicit_undef(name: &str) -> bool {
     matches!(
         name,
-        "_start" | "__bss_start" | "_edata" | "_end" | "etext" |
-        "__data_start" | "__dso_handle" |
-        "_DYNAMIC" | "_GLOBAL_OFFSET_TABLE_" | "_PROCEDURE_LINKAGE_TABLE_"
+        "_start"
+            | "__bss_start"
+            | "_edata"
+            | "_end"
+            | "etext"
+            | "__data_start"
+            | "__dso_handle"
+            | "_DYNAMIC"
+            | "_GLOBAL_OFFSET_TABLE_"
+            | "_PROCEDURE_LINKAGE_TABLE_"
     )
 }
 

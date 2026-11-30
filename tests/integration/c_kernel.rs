@@ -3379,7 +3379,10 @@ const struct outer o = { .in = &(struct inner){ .p = &real } };\n";
     let _ = fs::remove_file(&obj);
     // 复合字面量（`struct inner { const int *p; }`）在 `.data`，`&real` 的重定位
     // 必须出现在 `.rela.data`（objdump 按目标节名打印为 `[.data]`）。
-    let data_part = text.split("RELOCATION RECORDS FOR [.data]").nth(1).unwrap_or("");
+    let data_part = text
+        .split("RELOCATION RECORDS FOR [.data]")
+        .nth(1)
+        .unwrap_or("");
     let data_part = data_part
         .split("RELOCATION RECORDS FOR [")
         .next()

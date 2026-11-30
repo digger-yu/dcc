@@ -4,10 +4,12 @@
 
 /// 档位读者：`c89_mode` / `permissive` 两张旗按参数给。
 fn d1007_read_tier(src: &str, c89: bool, permissive: bool) -> Vec<(char, u32, u32, String)> {
-    let mut opts = crate::parser::ParseOptions::default();
-    opts.is_c23 = !c89;
-    opts.c89_mode = c89;
-    opts.permissive = permissive;
+    let opts = crate::parser::ParseOptions {
+        is_c23: !c89,
+        c89_mode: c89,
+        permissive,
+        ..Default::default()
+    };
     let (_p, ds) = crate::parser::parse_with_opts(src.as_bytes(), "t.c", opts);
     ds.iter()
         .map(|d| {
@@ -32,29 +34,22 @@ fn d1007_has(got: &[(char, u32, u32, String)], needle: &str) -> bool {
 fn d1007_grouped_parameter_declarators_match_gcc() {
     let zero: &[(&str, &str)] = &[
         ("C2", "int (*(f(void)))(void){ return 0; }"),
-
         ("C3", "int (*(f))(void);"),
-
         ("C4", "int (*(f(void)))(void);"),
-
         ("C5", "int (*(f(void))){ }"),
-
         ("C6", "int (*f(void)){ return 0; }"),
-
         ("C7", "int (f(void)){ return 0; }"),
-
         ("C9", "typedef int (*(T(void)))(void); T t;"),
-
         ("C10", "int (*(*(f(void))))(void){ return 0; }"),
-
         ("C13", "void (*(h(void)))(void){ }"),
-
     ];
     assert_eq!(zero.len(), 9, "零句正面枚数与尺不符");
     for (tag, s) in zero {
         for (c89, perm) in [(false, false), (true, false), (false, true)] {
-            assert!(d1007_read_tier(s, c89, perm).is_empty(),
-                    "D1007 合法的组参数表 declarator 被问出句子: {tag}");
+            assert!(
+                d1007_read_tier(s, c89, perm).is_empty(),
+                "D1007 合法的组参数表 declarator 被问出句子: {tag}"
+            );
         }
     }
     let c8 = "int (*(g(void))(int)){ return 0; }";
@@ -63,8 +58,12 @@ fn d1007_grouped_parameter_declarators_match_gcc() {
         assert_eq!(got.len(), 1, "D1007 `C8` 句数: {got:?}");
         assert_eq!(got[0].0, 'E', "D1007 `C8` 是硬错");
         assert_eq!((got[0].1, got[0].2), (1, 8), "D1007 `C8` 落点指组里的 g");
-        assert!(got[0].3.contains("declared as function returning a function"),
-                "D1007 `C8` 句子: {got:?}");
+        assert!(
+            got[0]
+                .3
+                .contains("declared as function returning a function"),
+            "D1007 `C8` 句子: {got:?}"
+        );
     }
 }
 
@@ -80,14 +79,17 @@ fn d1007_the_int_conversion_arm_softens_by_tier() {
     for (tag, s) in cases {
         let hard = d1007_read_tier(s, false, false);
         assert!(hard.iter().all(|x| x.0 == 'E'), "D1007 {tag} 硬档没硬错: {hard:?}");
-        assert!(d1007_has(&hard, "makes pointer from integer"),
-                "D1007 {tag} 硬档缺 `ic_return` 那一句: {hard:?}");
+        assert!(
+            d1007_has(&hard, "makes pointer from integer"),
+            "D1007 {tag} 硬档缺 `ic_return` 那一句: {hard:?}"
+        );
         for (c89, perm) in [(true, false), (false, true)] {
             let soft = d1007_read_tier(s, c89, perm);
-            assert!(soft.iter().all(|x| x.0 == 'W'),
-                    "D1007 {tag} 软档没降回 warning: {soft:?}");
-            assert!(d1007_has(&soft, "makes pointer from integer"),
-                    "D1007 {tag} 软档把句子弄丢了: {soft:?}");
+            assert!(soft.iter().all(|x| x.0 == 'W'), "D1007 {tag} 软档没降回 warning: {soft:?}");
+            assert!(
+                d1007_has(&soft, "makes pointer from integer"),
+                "D1007 {tag} 软档把句子弄丢了: {soft:?}"
+            );
         }
     }
 }
@@ -97,20 +99,42 @@ fn d1007_the_int_conversion_arm_softens_by_tier() {
 #[test]
 fn d1007_residual_readings_are_pinned_as_measured_with_owners() {
     let cases: &[(&str, &str, &str, &str, usize)] = &[
-        ("C1", "int (*(f))(void){ return 0; }", "expected ';', got LBrace",
-         "⚪ `D1048` 坏 C 级联", 4),
-        ("C11", "int (f){ return 0; }", "expected expression, got KwReturn",
-         "⚪ `D1048` 坏 C 级联", 3),
-        ("C12", "int (*(f(void)))(void){ int (*p)(void) = f; return p(); }",
-         "makes pointer from integer", "⚪ `D1048` `ic_init` 那一问", 1),
-        ("C14", "int (*(f(int a, int b)))(void){ return a + b; }",
-         "makes pointer from integer", "⚪ `D955` 落点/档位", 1),
+        (
+            "C1",
+            "int (*(f))(void){ return 0; }",
+            "expected ';', got LBrace",
+            "⚪ `D1048` 坏 C 级联",
+            4,
+        ),
+        (
+            "C11",
+            "int (f){ return 0; }",
+            "expected expression, got KwReturn",
+            "⚪ `D1048` 坏 C 级联",
+            3,
+        ),
+        (
+            "C12",
+            "int (*(f(void)))(void){ int (*p)(void) = f; return p(); }",
+            "makes pointer from integer",
+            "⚪ `D1048` `ic_init` 那一问",
+            1,
+        ),
+        (
+            "C14",
+            "int (*(f(int a, int b)))(void){ return a + b; }",
+            "makes pointer from integer",
+            "⚪ `D955` 落点/档位",
+            1,
+        ),
     ];
     for (tag, s, needle, owner, want_n) in cases {
         let got = d1007_read_tier(s, false, false);
         assert_eq!(got.len(), *want_n, "D1007 残面 {tag} 句数动了（户主 {owner}）: {got:?}");
-        assert!(d1007_has(&got, needle),
-                "D1007 残面 {tag} 首句/主句变了（户主 {owner}）: {got:?}");
+        assert!(
+            d1007_has(&got, needle),
+            "D1007 残面 {tag} 首句/主句变了（户主 {owner}）: {got:?}"
+        );
         assert!(got.iter().all(|x| x.0 == 'E'), "D1007 残面 {tag} 硬档被降软了（户主 {owner}）");
     }
 }
@@ -121,7 +145,10 @@ fn d1007_residual_readings_are_pinned_as_measured_with_owners() {
 fn d1007_one_helper_three_arms_and_one_base_snapshot() {
     let src = include_str!("parser.rs");
     let prod = src.split("\n#[cfg(test)]").next().unwrap_or("");
-    let lines: Vec<&str> = prod.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+    let lines: Vec<&str> = prod
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect();
     let code = lines.join("\n");
     let count = |s: &str| code.matches(s).count();
     let pins: &[(&str, usize)] = &[
@@ -135,7 +162,10 @@ fn d1007_one_helper_three_arms_and_one_base_snapshot() {
         ("d1007_base_ty = Some(ty.clone());", 1),
         ("outer_params = Some(params.clone());", 1),
         ("if let Some(ps) = d1007_group_params.clone()", 1),
-        ("if let (Some(ps), Some(base)) = (d1007_group_params.as_ref(), d1007_base_ty.as_ref())", 1),
+        (
+            "if let (Some(ps), Some(base)) = (d1007_group_params.as_ref(), d1007_base_ty.as_ref())",
+            1,
+        ),
         ("return self.d1007_finish_group_def(", 2),
     ];
     for (seat, want) in pins {

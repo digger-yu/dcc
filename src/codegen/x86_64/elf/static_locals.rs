@@ -3,8 +3,8 @@
 
 use crate::ast::{Expr, Type};
 use crate::codegen::x86_64::mem::global::global_init_bytes;
-use crate::codegen::x86_64::{Codegen, GlobalVar};
 use crate::codegen::x86_64::SlotSec;
+use crate::codegen::x86_64::{Codegen, GlobalVar};
 
 impl Codegen {
     pub fn pre_register_static_locals(&mut self) {
@@ -71,7 +71,7 @@ impl Codegen {
         let label_only = info
             .init
             .as_ref()
-            .map_or(false, |e| Self::init_contains_label_addr(e));
+            .is_some_and(Self::init_contains_label_addr);
         if initialized {
             self.tdata_align = self.tdata_align.max(align as u64);
         } else {
@@ -223,7 +223,8 @@ impl Codegen {
                             let str_off = *self.string_pool.get(&data).unwrap();
                             let ref_off = self.data_section.len() as u64;
                             self.data_section.resize(ref_off as usize + sz, 0);
-                            self.pending_data_rodata_rels.push((ref_off, str_off, SlotSec::Data));
+                            self.pending_data_rodata_rels
+                                .push((ref_off, str_off, SlotSec::Data));
                         } else if matches!(&info.ty, Type::Array(_, _)) {
                             let copy_len = data.len().min(sz);
                             self.data_section.extend_from_slice(&data[..copy_len]);
@@ -288,8 +289,13 @@ impl Codegen {
                             // 标量 `static void *p = &&lab;`：走 eval_const_expr 的
                             // LabelAddr 分支（登记 pending_data_textlabel_rels）。
                             let base = self.data_section.len() as u64;
-                            let bytes =
-                                self.eval_const_expr(init, Some((base, SlotSec::Data)), sz, &info.ty, false);
+                            let bytes = self.eval_const_expr(
+                                init,
+                                Some((base, SlotSec::Data)),
+                                sz,
+                                &info.ty,
+                                false,
+                            );
                             self.data_section.extend_from_slice(&bytes);
                             for _ in bytes.len()..sz {
                                 self.data_section.push(0);
@@ -391,7 +397,9 @@ mod tests {
             "D824: 分岔只许一处（`.data` 那一圈不许再问一次）"
         );
         let seat = &code_only[code_only.find("fn register_static_tls(").unwrap()..];
-        let seat = &seat[..seat.find("\n    fn register_static_global(").unwrap_or(seat.len())];
+        let seat = &seat[..seat
+            .find("\n    fn register_static_global(")
+            .unwrap_or(seat.len())];
         assert_eq!(
             seat.matches("d822_tdata_slot_bytes").count(),
             1,
@@ -409,13 +417,16 @@ mod tests {
             );
         }
         assert_eq!(
-            seat.matches("section: if initialized { 5 } else { 6 }").count(),
+            seat.matches("section: if initialized { 5 } else { 6 }")
+                .count(),
             1,
             "D824: 节归属（`.tdata`=5 / `.tbss`=6）只在这一格写死一次"
         );
         assert_eq!(seat.matches("is_tls: true").count(), 1, "D824: `is_tls` 只这一格为真");
         assert_eq!(
-            code_only.matches("self.tdata_section.extend_from_slice").count(),
+            code_only
+                .matches("self.tdata_section.extend_from_slice")
+                .count(),
             1,
             "D824: 往 `.tdata` 铺字节只一处（`.data` 那一圈不许再铺一次 TLS 字节）"
         );

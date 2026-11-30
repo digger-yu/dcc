@@ -615,17 +615,9 @@ impl Codegen {
                 let single = matches!(ty, Type::Float)
                     || matches!(ty, Type::Imaginary(inner) if matches!(inner.base, Type::Float));
                 let (width, xor_mnem, ucomi_mnem) = if single {
-                    (
-                        crate::codegen::x86_64::opcode::SimdWidth::SS,
-                        "xorps",
-                        "ucomiss",
-                    )
+                    (crate::codegen::x86_64::opcode::SimdWidth::SS, "xorps", "ucomiss")
                 } else {
-                    (
-                        crate::codegen::x86_64::opcode::SimdWidth::SD,
-                        "xorpd",
-                        "ucomisd",
-                    )
+                    (crate::codegen::x86_64::opcode::SimdWidth::SD, "xorpd", "ucomisd")
                 };
                 let xor_op = if single {
                     crate::codegen::x86_64::opcode::SimdArithOp::Xorps

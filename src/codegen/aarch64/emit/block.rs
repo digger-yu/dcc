@@ -24,7 +24,7 @@ impl Aarch64Codegen {
                 let agg_cap = match &v.ty {
                     crate::ast::Type::Struct(..) | crate::ast::Type::Union(..) => {
                         let s = v.ty.size();
-                        if s >= 1 && s <= 16 {
+                        if (1..=16).contains(&s) {
                             Some(s)
                         } else {
                             None

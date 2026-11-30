@@ -964,11 +964,19 @@ fn type_size_align(ty: &CxxType, calc: &ItaniumAbiCalculator) -> (u64, u64) {
         // SysV 下大小/对齐与指针相同 (g++ 实测 `sizeof(nullptr_t)==8`)。
         CxxType::NullPtr => (POINTER_SIZE, POINTER_ALIGN),
         CxxType::LValueRef { .. } | CxxType::RValueRef { .. } => (POINTER_SIZE, POINTER_ALIGN),
-        CxxType::Array { to: elem, len: Some(count), .. } => {
+        CxxType::Array {
+            to: elem,
+            len: Some(count),
+            ..
+        } => {
             let (elem_size, elem_align) = type_size_align(elem, calc);
             (elem_size * *count as u64, elem_align)
         },
-        CxxType::Array { to: elem, len: None, .. } => {
+        CxxType::Array {
+            to: elem,
+            len: None,
+            ..
+        } => {
             // 不完整数组类型，大小为 0
             let (_, elem_align) = type_size_align(elem, calc);
             (0, elem_align)
@@ -1628,9 +1636,8 @@ impl ItaniumAbiCalculator {
                                 .methods
                                 .iter()
                                 .find(|bm| bm.is_virtual && bm.name == *name);
-                            let sym = impl_method
-                                .map(|bm| bm.symbol.clone())
-                                .unwrap_or_else(|| {
+                            let sym =
+                                impl_method.map(|bm| bm.symbol.clone()).unwrap_or_else(|| {
                                     format!("{}::{}", self.class_name(slot.owner), name)
                                 });
                             let pure = impl_method.map(|bm| bm.is_pure).unwrap_or(slot.is_pure);
@@ -2363,11 +2370,7 @@ impl AbiCalculator for ItaniumAbiCalculator {
                         // D578: 纯虚槽放共享陷阱且不插 thunk (与上面 secondary
                         // vftable 那两处同一条判据)。
                         symbol: slot_entry_symbol(resolved.is_pure, &impl_sym),
-                        adjustment: if resolved.is_pure {
-                            ThisAdjust::default()
-                        } else {
-                            adj
-                        },
+                        adjustment: if resolved.is_pure { ThisAdjust::default() } else { adj },
                     });
                 }
                 let address_point = 2 * POINTER_SIZE as i64;
@@ -2483,7 +2486,7 @@ mod tests {
         let uint = || CxxType::Integer {
             bits: 32,
             signed: false,
-                    kind: IntKind::canonical(32, false),
+            kind: IntKind::canonical(32, false),
         };
         let mut calc = ItaniumAbiCalculator::new();
         let class_id = ClassId(0);
@@ -2492,7 +2495,14 @@ mod tests {
             vec![
                 ("a".into(), uint()),
                 ("b".into(), uint()),
-                ("s".into(), CxxType::Integer { bits: 8, signed: false , kind: IntKind::canonical(8, false)}),
+                (
+                    "s".into(),
+                    CxxType::Integer {
+                        bits: 8,
+                        signed: false,
+                        kind: IntKind::canonical(8, false),
+                    },
+                ),
             ],
         );
         calc.set_class_field_bits(
@@ -2517,7 +2527,6 @@ mod tests {
         let b = abi.fields.iter().find(|f| f.name == "b").unwrap();
         assert_eq!((b.bit_width, b.bit_offset), (Some(1), 1), "位内偏移要能表达");
     }
-
 
     #[test]
     fn this_adjust_default_is_zero() {
@@ -2557,7 +2566,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
         );
@@ -2589,7 +2598,7 @@ mod tests {
                     CxxType::Integer {
                         bits: 32,
                         signed: true,
-                                            kind: IntKind::canonical(32, true),
+                        kind: IntKind::canonical(32, true),
                     },
                 ),
                 (
@@ -2597,7 +2606,7 @@ mod tests {
                     CxxType::Integer {
                         bits: 8,
                         signed: false,
-                                            kind: IntKind::canonical(8, false),
+                        kind: IntKind::canonical(8, false),
                     },
                 ),
                 ("d".into(), CxxType::Float { bits: 64 }),
@@ -2630,7 +2639,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
         );
@@ -2643,7 +2652,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -2679,7 +2688,7 @@ mod tests {
                     CxxType::Integer {
                         bits: 32,
                         signed: true,
-                                            kind: IntKind::canonical(32, true),
+                        kind: IntKind::canonical(32, true),
                     },
                 ),
                 (
@@ -2687,7 +2696,7 @@ mod tests {
                     CxxType::Integer {
                         bits: 8,
                         signed: false,
-                                            kind: IntKind::canonical(8, false),
+                        kind: IntKind::canonical(8, false),
                     },
                 ),
             ],
@@ -2702,7 +2711,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -2757,7 +2766,7 @@ mod tests {
                     Box::new(CxxType::Integer {
                         bits: 32,
                         signed: true,
-                                            kind: IntKind::canonical(32, true),
+                        kind: IntKind::canonical(32, true),
                     }),
                     Some(5),
                 ),
@@ -2784,7 +2793,7 @@ mod tests {
                     CxxType::ptr(Box::new(CxxType::Integer {
                         bits: 32,
                         signed: true,
-                                            kind: IntKind::canonical(32, true),
+                        kind: IntKind::canonical(32, true),
                     })),
                 ),
                 (
@@ -2792,7 +2801,7 @@ mod tests {
                     CxxType::Integer {
                         bits: 32,
                         signed: true,
-                                            kind: IntKind::canonical(32, true),
+                        kind: IntKind::canonical(32, true),
                     },
                 ),
             ],
@@ -2817,7 +2826,7 @@ mod tests {
                 CxxType::lref(Box::new(CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 })),
             )],
         );
@@ -2853,7 +2862,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
         );
@@ -2866,7 +2875,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -2895,7 +2904,7 @@ mod tests {
                     CxxType::Integer {
                         bits: 32,
                         signed: true,
-                                            kind: IntKind::canonical(32, true),
+                        kind: IntKind::canonical(32, true),
                     },
                 ),
                 (
@@ -2903,7 +2912,7 @@ mod tests {
                     CxxType::Integer {
                         bits: 8,
                         signed: false,
-                                            kind: IntKind::canonical(8, false),
+                        kind: IntKind::canonical(8, false),
                     },
                 ),
             ],
@@ -2918,7 +2927,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -2943,7 +2952,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
         );
@@ -2956,7 +2965,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -2985,7 +2994,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
         );
@@ -2999,7 +3008,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -3025,7 +3034,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
         );
@@ -3038,7 +3047,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -3052,7 +3061,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -3086,7 +3095,7 @@ mod tests {
                     CxxType::Integer {
                         bits: 32,
                         signed: true,
-                                            kind: IntKind::canonical(32, true),
+                        kind: IntKind::canonical(32, true),
                     },
                 ),
                 ("b".into(), CxxType::Bool),
@@ -3124,7 +3133,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
         );
@@ -3139,7 +3148,7 @@ mod tests {
                     CxxType::Integer {
                         bits: 32,
                         signed: true,
-                                            kind: IntKind::canonical(32, true),
+                        kind: IntKind::canonical(32, true),
                     },
                 ),
                 ("d".into(), CxxType::Bool),
@@ -3198,7 +3207,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -3282,7 +3291,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -3406,7 +3415,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -3433,7 +3442,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -3535,7 +3544,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
         );
@@ -3675,7 +3684,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -3692,7 +3701,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             false, // 自身没有新的虚函数，但继承了
@@ -3803,7 +3812,7 @@ mod tests {
         let i32_ty = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         for id in [v1, v2, v3] {
             calc.register_class(id, vec![], vec![], vec![("x".into(), i32_ty.clone())], true);
@@ -3889,7 +3898,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -3906,7 +3915,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -3922,7 +3931,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -3938,7 +3947,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -4006,7 +4015,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -4023,7 +4032,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -4040,7 +4049,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -4101,7 +4110,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -4117,7 +4126,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -4144,7 +4153,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -4160,7 +4169,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -4194,7 +4203,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -4210,7 +4219,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -4226,7 +4235,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -4257,7 +4266,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
         );
@@ -4285,7 +4294,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
         );
@@ -4298,7 +4307,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -4337,7 +4346,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
         );
@@ -4351,7 +4360,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -4391,7 +4400,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -4407,7 +4416,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             false,
@@ -4467,7 +4476,7 @@ mod tests {
                 CxxType::Integer {
                     bits: 32,
                     signed: true,
-                                    kind: IntKind::canonical(32, true),
+                    kind: IntKind::canonical(32, true),
                 },
             )],
             true,
@@ -4581,7 +4590,7 @@ mod tests {
         let i32 = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         // V: 自己声明 fv (声明地 = V, 未被任何类覆写)
         calc.register_class_with_name(
@@ -4677,7 +4686,7 @@ mod tests {
         let i32 = CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         };
         calc.register_class_with_name(
             v_id,
@@ -4809,9 +4818,6 @@ mod tests {
             "D578: `B` 覆写了 `f` ⇒ 那一槽换成 `B_f`, 陷阱不许泄漏到覆写者的表里, \
              实得 {b_slots:?}"
         );
-        assert_eq!(
-            b_slots[1].1, "A_k",
-            "D578: 继承来又没被覆写的槽仍是 `A_k`, 实得 {b_slots:?}"
-        );
+        assert_eq!(b_slots[1].1, "A_k", "D578: 继承来又没被覆写的槽仍是 `A_k`, 实得 {b_slots:?}");
     }
 }

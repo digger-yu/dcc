@@ -53,10 +53,7 @@ fn d654_upstream_green_seats_are_untouched() {
         s.contains("let ty = self.decl_type_of_expr(last, false)?;"),
         "D654 不许摘掉 D674 的逗号子表达式值类别处理"
     );
-    assert!(
-        s.contains("CxxType::lref(Box::new(to))"),
-        "D654 不许摘掉 D674 的左值补引用包"
-    );
+    assert!(s.contains("CxxType::lref(Box::new(to))"), "D654 不许摘掉 D674 的左值补引用包");
     // D652: 限定名访问仍按声明类型（不补引用）。
     assert!(
         s.contains("if let CppExpr::QualifiedAccess(path, name) = e {"),

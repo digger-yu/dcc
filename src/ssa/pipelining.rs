@@ -3016,7 +3016,10 @@ where
     F: Fn(&Operand) -> Result<Operand, &'static str>,
 {
     Ok(match k {
-        InstKind::VaArg { ap, ty } => InstKind::VaArg { ap: f(ap)?, ty: ty.clone() },
+        InstKind::VaArg { ap, ty } => InstKind::VaArg {
+            ap: f(ap)?,
+            ty: ty.clone(),
+        },
         InstKind::Bin { op, l, r } => InstKind::Bin {
             op: *op,
             l: f(l)?,

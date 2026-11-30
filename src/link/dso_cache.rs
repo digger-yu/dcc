@@ -379,12 +379,16 @@ pub fn parse_dso_file(path: &Path) -> std::io::Result<DsoInfo> {
                     continue;
                 }
                 // 同样只接受 GLOBAL / WEAK；STB_LOCAL 不会出现在 dynsym 的对外视野里。
-                if bind != 1 /* STB_GLOBAL */ && bind != 2 /* STB_WEAK */ {
+                if bind != 1 /* STB_GLOBAL */ && bind != 2
+                /* STB_WEAK */
+                {
                     continue;
                 }
                 // 可见性为 STV_HIDDEN 的动态符号不会被 ld.so 绑定 (读 .dynsym 只能
                 // 看到它, 绑定不到), 收进导入表就是假成功。
-                if (st_other & 0x7) == 2 /* STV_HIDDEN */ {
+                if (st_other & 0x7) == 2
+                /* STV_HIDDEN */
+                {
                     continue;
                 }
                 let Some(name) = read_cstr_from(strtab_data, st_name) else {

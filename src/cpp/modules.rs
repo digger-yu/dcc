@@ -1526,7 +1526,6 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                                 // D302: 这里是按声明重建的接口实体, 不是 `= default`。
                                 is_defaulted: false,
                                 // D578 [class.virtual]/10: `= 0` 这一位。
-
                                 is_pure_virtual: false,
                             },
                         ),
@@ -1549,7 +1548,6 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                                 is_static: false,
                                 is_inline: false,
                                 // D578 [class.virtual]/10: `= 0` 这一位。
-
                                 is_pure_virtual: false,
                             },
                         ),

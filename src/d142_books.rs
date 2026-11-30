@@ -41,8 +41,9 @@ fn d142_xvalue_base_is_materialized_only_for_aggregates() {
         "the new path is the failure arm of the existing recursion"
     );
     assert!(
-        s.contains("if !Self::is_aggregate_shape(&base_ty) {\n                        return false;")
-            && s.contains("let slot = self.materialize_value_slot(&base_ty, expr);")
+        s.contains(
+            "if !Self::is_aggregate_shape(&base_ty) {\n                        return false;"
+        ) && s.contains("let slot = self.materialize_value_slot(&base_ty, expr);")
             && s.contains("self.emit_lea_r13(dst, slot);"),
         "D142: aggregate bases only, materialize by value, then take the slot address"
     );
@@ -62,7 +63,9 @@ fn d142_existing_lvalue_seats_are_untouched() {
     let agg = include_str!("codegen/x86_64/emit/expr/aggregate.rs");
     assert!(
         addr.contains("if *is_arrow {\n                    self.gen_expr(expr, dst);")
-            && addr.contains("Expr::Deref { e: inner, .. } => {\n                self.gen_expr(inner, dst);")
+            && addr.contains(
+                "Expr::Deref { e: inner, .. } => {\n                self.gen_expr(inner, dst);"
+            )
             && addr.contains("Expr::Cast { e: inner, .. } => self.gen_lvalue_addr(inner, dst),"),
         "arrow / Deref / Cast arms stay as they were"
     );
@@ -78,10 +81,7 @@ fn d142_existing_lvalue_seats_are_untouched() {
 #[test]
 fn d142_ledger_residual_is_documented() {
     let ledger = include_str!("../docs/cpp_native_gcc_ledger_local.md");
-    assert!(
-        ledger.contains("- [x] 🟢 **D142**"),
-        "D142 is closed against real GCC 15.3.0"
-    );
+    assert!(ledger.contains("- [x] 🟢 **D142**"), "D142 is closed against real GCC 15.3.0");
     assert!(
         ledger.contains("Outer_ctor_complete") && ledger.contains("-103 114 86"),
         "both residual shapes stay in the round's closing entry"
@@ -94,8 +94,5 @@ fn d142_ledger_residual_is_documented() {
         );
     }
     let addr = include_str!("codegen/x86_64/mem/addr.rs");
-    assert!(
-        !addr.contains("DBG_D142"),
-        "no debug instrumentation may survive"
-    );
+    assert!(!addr.contains("DBG_D142"), "no debug instrumentation may survive");
 }

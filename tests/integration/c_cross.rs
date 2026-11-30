@@ -3045,14 +3045,13 @@ fn arm32_member_offset_reads_use_exact_fp_immediates() {
     }
     seen.sort_unstable();
     for off in [-32i32, -28, -24, -16, -8] {
-        assert!(
-            seen.contains(&off),
-            "`[fp, #{off}]` 应出现在成员读集中, 实际采集到: {seen:?}"
-        );
+        assert!(seen.contains(&off), "`[fp, #{off}]` 应出现在成员读集中, 实际采集到: {seen:?}");
     }
     // 五个成员偏移必须严格互异 (没有退化到同一个槽)
     assert_eq!(
-        seen.iter().filter(|o| [-32i32, -28, -24, -16, -8].contains(o)).count(),
+        seen.iter()
+            .filter(|o| [-32i32, -28, -24, -16, -8].contains(o))
+            .count(),
         5,
         "五个成员偏移应互异且都命中, 实际: {seen:?}"
     );

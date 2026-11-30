@@ -8,10 +8,12 @@
 #[test]
 fn d867_one_seat_one_wording_one_reader() {
     let parser = include_str!("parser.rs");
-    let prod = parser.split("\n#[cfg(test)]\nmod tests").next().unwrap_or("");
-    let code: String = prod.lines()
+    let prod = parser.split("\n#[cfg(test)]").next().unwrap_or("");
+    let code: String = prod
+        .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
-        .collect::<Vec<_>>().join("\n");
+        .collect::<Vec<_>>()
+        .join("\n");
     let count = |s: &str| code.matches(s).count();
     let pins: &[(&str, usize)] = &[
         ("fn d879_check_decl(", 1),
@@ -25,15 +27,20 @@ fn d867_one_seat_one_wording_one_reader() {
     for (seat, want) in pins {
         assert_eq!(count(seat), *want, "D867 座位 {seat} 计数不齐");
     }
-    assert!(parser.contains("non-static initialization of a flexible array member"),
-            "D867 复用 U8 那一整句");
+    assert!(
+        parser.contains("non-static initialization of a flexible array member"),
+        "D867 复用 U8 那一整句"
+    );
 }
 
 /// 档门本：块作用域（非静态）初始化柔性数组成员必须真问句；块作用域不初始化
 /// 柔性数组成员仍收；其余档位同形一枚不误伤（柔性数组 C99 起全档一致）。
 #[test]
 fn d867_nonstatic_fam_init_is_rejected_static_is_ok() {
-    let opts = |c23: bool| crate::parser::ParseOptions { is_c23: c23, ..Default::default() };
+    let opts = |c23: bool| crate::parser::ParseOptions {
+        is_c23: c23,
+        ..Default::default()
+    };
     for src in [
         "struct S{int n;int a[];}; int main(void){ struct S s={1,2,3}; (void)s; return 0; }",
         "struct S{int n;int a[];}; int main(void){ struct S s={.n=1,.a={2,3}}; (void)s; return 0; }",
@@ -83,7 +90,9 @@ fn d867_residual_and_external_owners_are_pinned() {
     ];
     assert_eq!(external.len(), 2, "移出尺的形数不符");
     for (tag, owner) in external {
-        assert!(owner.contains("ICE") || owner.contains("init_list"),
-                "D867 别户形 {tag} 户主未登记: {owner}");
+        assert!(
+            owner.contains("ICE") || owner.contains("init_list"),
+            "D867 别户形 {tag} 户主未登记: {owner}"
+        );
     }
 }

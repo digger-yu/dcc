@@ -159,8 +159,12 @@ impl Codegen {
             4 => {
                 if is_signed {
                     let head = vec![if reg >= 8 { 0x4c } else { 0x48 }, 0x63];
-                    let disp_pos =
-                        self.emit_tls_abs_insn(&head, reg, off, format!("movslq {}, {}", opnd, dst64));
+                    let disp_pos = self.emit_tls_abs_insn(
+                        &head,
+                        reg,
+                        off,
+                        format!("movslq {}, {}", opnd, dst64),
+                    );
                     self.pending_tls_rels
                         .push((disp_pos, name.to_string(), off));
                 } else {
@@ -169,8 +173,12 @@ impl Codegen {
                         head.push(0x44);
                     }
                     head.push(0x8b);
-                    let disp_pos =
-                        self.emit_tls_abs_insn(&head, reg, off, format!("movl {}, {}", opnd, ext_reg));
+                    let disp_pos = self.emit_tls_abs_insn(
+                        &head,
+                        reg,
+                        off,
+                        format!("movl {}, {}", opnd, ext_reg),
+                    );
                     self.pending_tls_rels
                         .push((disp_pos, name.to_string(), off));
                 }

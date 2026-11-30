@@ -115,7 +115,7 @@ mod tests {
         assert!(collect_adl_namespaces_for_type(&CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         })
         .is_empty());
         assert!(collect_adl_namespaces_for_type(&CxxType::Float { bits: 64 }).is_empty());
@@ -126,7 +126,7 @@ mod tests {
         let int_ptr = CxxType::ptr(Box::new(CxxType::Integer {
             bits: 32,
             signed: true,
-                    kind: IntKind::canonical(32, true),
+            kind: IntKind::canonical(32, true),
         }));
         assert!(collect_adl_namespaces_for_type(&int_ptr).is_empty());
     }

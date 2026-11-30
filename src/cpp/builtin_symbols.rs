@@ -536,7 +536,13 @@ pub static BUILTIN_SYMBOLS: &[BuiltinSymbol] = &[
     ef("__builtin_strchr", CharPtr, &[ConstCharPtr, Int], false, Some(CharPtr)),
     ef("__builtin_strrchr", CharPtr, &[ConstCharPtr, Int], false, Some(CharPtr)),
     ef("__builtin_strstr", CharPtr, &[ConstCharPtr, ConstCharPtr], false, Some(CharPtr)),
-    ef("__builtin_strpbrk", CharPtr, &[ConstCharPtr, ConstCharPtr], false, Some(CharPtr)),
+    ef(
+        "__builtin_strpbrk",
+        CharPtr,
+        &[ConstCharPtr, ConstCharPtr],
+        false,
+        Some(CharPtr),
+    ),
     // `<strings.h>` 的 C++ inline 重载 (`index` / `rindex`) 走同样的内建。
     ef("__builtin_index", CharPtr, &[ConstCharPtr, Int], false, Some(CharPtr)),
     ef("__builtin_rindex", CharPtr, &[ConstCharPtr, Int], false, Some(CharPtr)),
@@ -807,7 +813,10 @@ impl BuiltinTy {
 pub fn const_fold(name: &str) -> Option<(BuiltinFold, u32)> {
     let entry = lookup(name)?;
     let fold = entry.fold?;
-    let BuiltinSignature::Func { params, variadic, .. } = entry.signature else {
+    let BuiltinSignature::Func {
+        params, variadic, ..
+    } = entry.signature
+    else {
         return None;
     };
     if variadic || params.len() != 1 {
@@ -937,7 +946,7 @@ pub fn render_eager_decls() -> String {
                 variadic,
             } => {
                 s.push_str(ret.c_text());
-                s.push_str(" ");
+                s.push(' ');
                 s.push_str(sym.name);
                 s.push_str(" (");
                 for (i, p) in params.iter().enumerate() {
@@ -994,13 +1003,13 @@ pub fn table_violations() -> Vec<String> {
         if t.len() != s.targets.len() {
             v.push(format!("{}: targets 有重复项", s.name));
         }
-        let sig_matches_kind = match (&s.kind, &s.signature) {
-            (BuiltinKind::Type, BuiltinSignature::TypeAlias { .. }) => true,
-            (BuiltinKind::Type, BuiltinSignature::AbiStruct) => true,
-            (BuiltinKind::Func, BuiltinSignature::Func { .. }) => true,
-            (BuiltinKind::Func, BuiltinSignature::RetOnly { .. }) => true,
-            _ => false,
-        };
+        let sig_matches_kind = matches!(
+            (&s.kind, &s.signature),
+            (BuiltinKind::Type, BuiltinSignature::TypeAlias { .. })
+                | (BuiltinKind::Type, BuiltinSignature::AbiStruct)
+                | (BuiltinKind::Func, BuiltinSignature::Func { .. })
+                | (BuiltinKind::Func, BuiltinSignature::RetOnly { .. })
+        );
         if !sig_matches_kind {
             v.push(format!("{0}: kind={1:?} 与签名形态 {2:?} 不吻合", s.name, s.kind, s.signature));
         }
@@ -1080,7 +1089,6 @@ fn is_plain_identifier(name: &str) -> bool {
 mod tests {
     use super::*;
 
-
     /// `D3` 的形状件 + 判据件: 编译期折叠的**名字 / 元数 / 宽度**只在本表一处。
     ///  * 每一条登记了 `fold` 的条目都必须经 `const_fold` 问得到，且宽度就是第一个参数的宽度
     ///    （「条目写了 fold 但签名不是单参数整数」会当场红 —— 那正是静默按 32 位折 64 位的形状）。
@@ -1098,7 +1106,10 @@ mod tests {
             let (asked, bits) = const_fold(entry.name)
                 .unwrap_or_else(|| panic!("D3: 条目 {} 登记了 fold 却问不到", entry.name));
             assert_eq!(asked, fold, "D3: {} 的折叠种类必须与条目一致", entry.name);
-            let BuiltinSignature::Func { params, variadic, .. } = entry.signature else {
+            let BuiltinSignature::Func {
+                params, variadic, ..
+            } = entry.signature
+            else {
                 panic!("D3: {} 登记了 fold 却不是函数签名", entry.name);
             };
             assert!(!variadic && params.len() == 1, "D3: {} 的元数必须是 1 且非变参", entry.name);
@@ -1137,10 +1148,7 @@ mod tests {
         // 其中 `__builtin_bswap16` 把 16 位的量交给 `u64::swap_bytes` ⇒ 实测交出
         // `0x3412_0000_0000_0000` 而 g++ 是 `13330`（静默错值）。
         let parser = include_str!("../parser.rs");
-        let pcode = parser
-            .split("\n#[cfg(test)]")
-            .next()
-            .unwrap_or(parser);
+        let pcode = parser.split("\n#[cfg(test)]").next().unwrap_or(parser);
         // 前端不许留任何折叠**算术** —— 宽度算错就是静默错值，实测 `__builtin_bswap16 (0x1234)`
         // 交出 `0x3412_0000_0000_0000` 而 g++ 是 `13330`。
         for arith in [
@@ -1171,7 +1179,6 @@ mod tests {
             2,
             "D629: 折叠结果的类型只许问那张表，且使用点是两处"
         );
-
     }
 
     #[test]

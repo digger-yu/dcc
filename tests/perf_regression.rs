@@ -68,9 +68,7 @@ fn compile_timed(name: &str, source: &str, limit: Duration) -> Duration {
         .unwrap_or(false);
     let _ = fs::remove_file(&obj_path);
     let Some(status) = status else {
-        panic!(
-            "{name}: dcc compile did not finish within {limit:?} (killed after {elapsed:?})"
-        );
+        panic!("{name}: dcc compile did not finish within {limit:?} (killed after {elapsed:?})");
     };
     assert!(status.success(), "{name}: dcc failed: {stderr}");
     assert!(obj_ok, "{name}: object file missing or empty");

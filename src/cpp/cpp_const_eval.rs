@@ -132,7 +132,10 @@ impl LocalsStack {
     /// 以外部已知常量为顶层帧建栈 (克隆, 因此 callee 的改写不回流).
     fn with_base(base: &HashMap<String, i128>) -> Self {
         Self {
-            frames: vec![base.iter().map(|(k, v)| (k.clone(), ConstVal::Int(*v))).collect()],
+            frames: vec![base
+                .iter()
+                .map(|(k, v)| (k.clone(), ConstVal::Int(*v)))
+                .collect()],
         }
     }
 
@@ -911,22 +914,22 @@ impl ConstexprContext<'_> {
                         let k = self.eval_expr_required(rhs, sc)?.as_int().ok_or_else(|| {
                             "pointer arithmetic needs an integer operand".to_string()
                         })?;
-                        return shift_val(current, k, matches!(base, BinOpKind::Add))
-                            .map(|v| {
-                                sc.assign_or_declare(name, v);
-                            });
+                        return shift_val(current, k, matches!(base, BinOpKind::Add)).map(|v| {
+                            sc.assign_or_declare(name, v);
+                        });
                     }
-                    return Err(
-                        "a pointer value cannot be used as the operand of this operator".to_string(),
-                    );
+                    return Err("a pointer value cannot be used as the operand of this operator"
+                        .to_string());
                 }
                 // 合成 `current op <rhs>` 后交给既有求值器: 除零 / 移位越界
                 // 等边界语义与纯表达式折叠保持同一份真源.
                 let combined = CppExpr::BinOp(
                     *base,
-                    Box::new(int_lit_expr(current.as_int().ok_or_else(|| {
-                        format!("'{name}' is a pointer, not an integer")
-                    })?)),
+                    Box::new(int_lit_expr(
+                        current
+                            .as_int()
+                            .ok_or_else(|| format!("'{name}' is a pointer, not an integer"))?,
+                    )),
                     Box::new(rhs.clone()),
                 );
                 self.eval_expr_required(&combined, sc)?
@@ -1297,8 +1300,8 @@ impl ConstexprContext<'_> {
         if !is_land && !is_lor {
             return None;
         }
-        let lhs_value = eval_const_val(folded_lhs, &sc.merged(), &mut ConstMem::default())?
-            .truthy();
+        let lhs_value =
+            eval_const_val(folded_lhs, &sc.merged(), &mut ConstMem::default())?.truthy();
         // `0 && <anything>` 必为 0; `1 || <anything>` 必为 1
         if (is_land && lhs_value == 0) || (is_lor && lhs_value != 0) {
             Some((!is_land) as i128)
@@ -1349,7 +1352,11 @@ pub fn alignof_mangle_type_with(
     match ty {
         MangleType::Bool | MangleType::Char | MangleType::Schar | MangleType::Uchar => Some(1),
         MangleType::Short | MangleType::Ushort | MangleType::Char16 => Some(2),
-        MangleType::Int | MangleType::Uint | MangleType::Float | MangleType::Wchar | MangleType::Char32 => Some(4),
+        MangleType::Int
+        | MangleType::Uint
+        | MangleType::Float
+        | MangleType::Wchar
+        | MangleType::Char32 => Some(4),
         MangleType::Long
         | MangleType::Ulong
         | MangleType::LongLong
@@ -1408,9 +1415,7 @@ pub fn sizeof_mangle_type_with(
         // 是 4, 不是引用对象自身的 8 字节存储 —— 那是字段布局的问题, 两码事)。
         MangleType::Reference { to, .. } => sizeof_mangle_type_with(to, complete),
         // `_Complex T` = 两个 T 分量 (与布局层 `type_size_align` 同式)。
-        MangleType::Complex(inner) => {
-            sizeof_mangle_type_with(inner, complete).map(|s| s * 2)
-        },
+        MangleType::Complex(inner) => sizeof_mangle_type_with(inner, complete).map(|s| s * 2),
         MangleType::Array(elem, n) => {
             sizeof_mangle_type_with(elem, complete).map(|s| s * *n as i128)
         },
@@ -1442,7 +1447,10 @@ pub struct ConstObject {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConstVal {
     Int(i128),
-    Ptr { obj: u32, off: i64 },
+    Ptr {
+        obj: u32,
+        off: i64,
+    },
     /// `nullptr` / 值为 0 的指针常量。解引用它不是常量表达式, 因此**不**是 `Ptr`。
     Null,
 }
@@ -1500,7 +1508,11 @@ impl ConstMem {
         if off < 0 {
             return None;
         }
-        self.objects.get(obj as usize)?.elems.get(off as usize).copied()
+        self.objects
+            .get(obj as usize)?
+            .elems
+            .get(off as usize)
+            .copied()
     }
 
     /// 把 `const` 对象表里的一张内容表登记进来, 返回指针值。
@@ -1614,7 +1626,10 @@ pub fn eval_const_val(
                 },
                 // `&x`: 具名标量对象 intern 成单元素对象 (`*&x` 于是折回 `x`)。
                 // 数组名/字面量本来就是地址, 取址是同一指针值。
-                UnaryOpKind::PreInc | UnaryOpKind::PostInc | UnaryOpKind::PreDec | UnaryOpKind::PostDec => None,
+                UnaryOpKind::PreInc
+                | UnaryOpKind::PostInc
+                | UnaryOpKind::PreDec
+                | UnaryOpKind::PostDec => None,
                 _ => None,
             }
         },
@@ -1711,7 +1726,9 @@ pub fn eval_const_val(
             }
             None
         },
-        CppExpr::Noexcept(e) => noexcept_operand_status(e).map(|can| ConstVal::Int(if can { 0 } else { 1 })),
+        CppExpr::Noexcept(e) => {
+            noexcept_operand_status(e).map(|can| ConstVal::Int(if can { 0 } else { 1 }))
+        },
         _ => None,
     }
 }
@@ -1726,37 +1743,46 @@ fn eval_bin_val(op: BinOpKind, l: ConstVal, r: ConstVal) -> Option<ConstVal> {
     match (op, l, r) {
         // 指针 + 整数 / 整数 + 指针 (下标的交换律形 `1[a]` 由 Index 一臂收)。
         (BinOpKind::Add, Ptr { obj, off }, Int(n)) | (BinOpKind::Add, Int(n), Ptr { obj, off }) => {
-            Some(Ptr { obj, off: off.checked_add(i64::try_from(n).ok()?)? })
+            Some(Ptr {
+                obj,
+                off: off.checked_add(i64::try_from(n).ok()?)?,
+            })
         },
-        (BinOpKind::Sub, Ptr { obj, off }, Int(n)) => {
-            Some(Ptr { obj, off: off.checked_sub(i64::try_from(n).ok()?)? })
-        },
+        (BinOpKind::Sub, Ptr { obj, off }, Int(n)) => Some(Ptr {
+            obj,
+            off: off.checked_sub(i64::try_from(n).ok()?)?,
+        }),
         // `p - q`: 只有同一对象内的两个位置才答得出。
         (BinOpKind::Sub, Ptr { obj: a, off: x }, Ptr { obj: b, off: y }) if a == b => {
             Some(Int(i128::from(x - y)))
         },
-        (BinOpKind::EqEq, Ptr { obj: a, off: x }, Ptr { obj: b, off: y }) => bool_of(a == b && x == y),
+        (BinOpKind::EqEq, Ptr { obj: a, off: x }, Ptr { obj: b, off: y }) => {
+            bool_of(a == b && x == y)
+        },
         // [expr.eq]/2: 指针可以和**空指针常量**比, 那个常量在 AST 里就是字面量 `0`
         // (`nullptr` 在词法层已经是 `IntLit(0)`)。与非零整数比就不是常量表达式。
-        (op @ (BinOpKind::EqEq | BinOpKind::Ne), p, Int(n)) | (op @ (BinOpKind::EqEq | BinOpKind::Ne), Int(n), p)
+        (op @ (BinOpKind::EqEq | BinOpKind::Ne), p, Int(n))
+        | (op @ (BinOpKind::EqEq | BinOpKind::Ne), Int(n), p)
             if n == 0 && matches!(p, Ptr { .. } | Null) =>
         {
             let eq = matches!(p, Null);
             bool_of(if matches!(op, BinOpKind::EqEq) { eq } else { !eq })
         },
-        (BinOpKind::Ne, Ptr { obj: a, off: x }, Ptr { obj: b, off: y }) => bool_of(!(a == b && x == y)),
-        (BinOpKind::EqEq, Null, Null) | (BinOpKind::EqEq, Ptr { .. }, Null) | (BinOpKind::EqEq, Null, Ptr { .. }) => {
-            bool_of(matches!((l, r), (Null, Null)))
+        (BinOpKind::Ne, Ptr { obj: a, off: x }, Ptr { obj: b, off: y }) => {
+            bool_of(!(a == b && x == y))
         },
-        (BinOpKind::Ne, Null, Null) | (BinOpKind::Ne, Ptr { .. }, Null) | (BinOpKind::Ne, Null, Ptr { .. }) => {
-            bool_of(!matches!((l, r), (Null, Null)))
-        },
+        (BinOpKind::EqEq, Null, Null)
+        | (BinOpKind::EqEq, Ptr { .. }, Null)
+        | (BinOpKind::EqEq, Null, Ptr { .. }) => bool_of(matches!((l, r), (Null, Null))),
+        (BinOpKind::Ne, Null, Null)
+        | (BinOpKind::Ne, Ptr { .. }, Null)
+        | (BinOpKind::Ne, Null, Ptr { .. }) => bool_of(!matches!((l, r), (Null, Null))),
         // 指针的关系比较只在同对象内有定义 ([expr.rel]/3)。
-        (op @ (BinOpKind::Lt | BinOpKind::Le | BinOpKind::Gt | BinOpKind::Ge), Ptr { obj: a, off: x }, Ptr { obj: b, off: y })
-            if a == b =>
-        {
-            Some(Int(cmp_i64(op, x, y)))
-        },
+        (
+            op @ (BinOpKind::Lt | BinOpKind::Le | BinOpKind::Gt | BinOpKind::Ge),
+            Ptr { obj: a, off: x },
+            Ptr { obj: b, off: y },
+        ) if a == b => Some(Int(cmp_i64(op, x, y))),
         (BinOpKind::LAnd, _, _) => bool_of(l.truthy() != 0 && r.truthy() != 0),
         (BinOpKind::LOr, _, _) => bool_of(l.truthy() != 0 || r.truthy() != 0),
         // 其余: 两侧都必须是整数。
@@ -1788,8 +1814,20 @@ fn eval_int_bin(op: BinOpKind, l: i128, r: i128) -> Option<i128> {
         BinOpKind::And => l & r,
         BinOpKind::Or => l | r,
         BinOpKind::Xor => l ^ r,
-        BinOpKind::Shl => if (0..128).contains(&r) { l << r } else { return None },
-        BinOpKind::Shr => if (0..128).contains(&r) { l >> r } else { return None },
+        BinOpKind::Shl => {
+            if (0..128).contains(&r) {
+                l << r
+            } else {
+                return None;
+            }
+        },
+        BinOpKind::Shr => {
+            if (0..128).contains(&r) {
+                l >> r
+            } else {
+                return None;
+            }
+        },
         BinOpKind::EqEq => (l == r) as i128,
         BinOpKind::Ne => (l != r) as i128,
         BinOpKind::Lt => (l < r) as i128,
@@ -1806,8 +1844,10 @@ fn eval_int_bin(op: BinOpKind, l: i128, r: i128) -> Option<i128> {
 /// 折出一个指针 (字符串字面量、数组名衰减来的地址) 时这里如实返回 `None`,
 /// 因为整数语境拿到地址就是静默错值。需要指针语义的调用方直接用后者。
 pub fn eval_cpp_const(e: &CppExpr, locals: &HashMap<String, i128>) -> Option<i128> {
-    let vals: HashMap<String, ConstVal> =
-        locals.iter().map(|(k, v)| (k.clone(), ConstVal::Int(*v))).collect();
+    let vals: HashMap<String, ConstVal> = locals
+        .iter()
+        .map(|(k, v)| (k.clone(), ConstVal::Int(*v)))
+        .collect();
     let mut mem = ConstMem::default();
     eval_const_val(e, &vals, &mut mem)?.as_int()
 }
@@ -1820,8 +1860,10 @@ pub fn eval_cpp_const_with_objects(
     ints: &HashMap<String, i128>,
     objects: &HashMap<String, Vec<i128>>,
 ) -> Option<i128> {
-    let mut vals: HashMap<String, ConstVal> =
-        ints.iter().map(|(k, v)| (k.clone(), ConstVal::Int(*v))).collect();
+    let mut vals: HashMap<String, ConstVal> = ints
+        .iter()
+        .map(|(k, v)| (k.clone(), ConstVal::Int(*v)))
+        .collect();
     let mut mem = ConstMem::default();
     for (name, elems) in objects {
         let obj = mem.intern(elems.clone());
@@ -1858,10 +1900,7 @@ pub fn eval_cpp_const_with_objects(
 /// 变体时编译期就会强制这里同步覆盖 —— 与「依赖名字遍历不得静默漏过」同一理由。
 ///
 /// 返回是否发生了至少一次改写。
-pub fn prefold_qualified_consts(
-    e: &mut CppExpr,
-    fold: &dyn Fn(&CppExpr) -> Option<i128>,
-) -> bool {
+pub fn prefold_qualified_consts(e: &mut CppExpr, fold: &dyn Fn(&CppExpr) -> Option<i128>) -> bool {
     if let Some(v) = fold(e) {
         if let Ok(i) = i64::try_from(v) {
             *e = CppExpr::IntLit(i);

@@ -6,7 +6,6 @@ use crate::cli::{Arch, Os, StdMode, TargetTriple};
 // 进程内热表（宏表、include 记录、守卫表）改走 FNV-1a：理由与边界见 `fast_hash` 模块头。
 use crate::diagnostics::{Diagnostic, Span};
 use crate::fast_hash::{FastStrMap, FastStrSet};
-use crate::tokens::strip_int_suffix;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -54,9 +53,7 @@ impl RawTrack {
             return None;
         }
         let b = text.as_bytes();
-        let is_ident = |p: usize| {
-            p < b.len() && (b[p].is_ascii_alphanumeric() || b[p] == b'_')
-        };
+        let is_ident = |p: usize| p < b.len() && (b[p].is_ascii_alphanumeric() || b[p] == b'_');
         let rpos = if b.get(i) == Some(&b'R') && b.get(i + 1) == Some(&b'"') {
             if i > 0 && is_ident(i - 1) {
                 return None;
@@ -214,7 +211,6 @@ fn utf8_char_len(b: u8) -> usize {
         _ => 1,
     }
 }
-
 
 /// __LINE__ 行号映射: 把展开文本内的换行计数映射回物理行号。
 /// Block: 顶层块模式 — 行 i (0-based) 对应 phys_lines[i] (flush 时
@@ -1462,6 +1458,9 @@ pub fn preprocess(
     pp.define_builtin("__SIZEOF_LONG_DOUBLE__", if x86_32 { "12" } else { "16" });
     pp.define_builtin("__WCHAR_TYPE__", if short_wchar { "short unsigned int" } else { "int" });
     pp.define_builtin("__WINT_TYPE__", "unsigned int");
+    // `sizeof-macros-1.c` 直问这两枚（gcc 也预定义）；缺了会退化成「未声明」+ 文件作用域 VLA 两句。
+    pp.define_builtin("__SIZEOF_WCHAR_T__", if short_wchar { "2" } else { "4" });
+    pp.define_builtin("__SIZEOF_WINT_T__", "4");
     if short_wchar {
         pp.define_builtin("__WCHAR_MAX__", "65535");
         pp.define_builtin("__WCHAR_MIN__", "0");
@@ -3368,7 +3367,7 @@ impl Preprocessor {
         let mut out = Vec::new();
         let mut phys = 1u32;
         let mut continued: Option<(String, u32)> = None; // (累积文本, 起始物理行)
-        // C++ raw 字符串正文不受阶段 2 拼接影响：正文里的行尾反斜杠是内容而非续行符。
+                                                         // C++ raw 字符串正文不受阶段 2 拼接影响：正文里的行尾反斜杠是内容而非续行符。
         let mut raw = RawTrack::new(cpp);
         let mut in_comment = false;
         for line in text.split('\n') {
@@ -8250,10 +8249,19 @@ impl Preprocessor {
 
     fn parse_primary(bytes: &[u8], pos: &mut usize) -> PPInt {
         Self::skip_ws(bytes, pos);
-        // 宽字符常量 L'...'
-        if *pos + 1 < bytes.len() && bytes[*pos] == b'L' && bytes[*pos + 1] == b'\'' {
-            *pos += 1; // skip L
-            return PPInt::signed(Self::parse_char_const(bytes, pos));
+        // 宽字符/Unicode 字符常量：`L'...'`、`u'...'`、`U'...'`、`u8'...'`。
+        // 🔴 它们的值是**码位**不是字节：`L'\400'` 是 256，按字节折叠就截成 0，
+        // `#if C`（C 是 `L'\400'`）于是走错分支（`widechar-1.c` 实测）。
+        if *pos + 2 < bytes.len() {
+            let (skip, wide) = match bytes[*pos] {
+                b'L' | b'u' | b'U' if bytes[*pos + 1] == b'\'' => (1, true),
+                b'u' if bytes[*pos + 1] == b'8' && bytes[*pos + 2] == b'\'' => (2, true),
+                _ => (0, false),
+            };
+            if wide {
+                *pos += skip;
+                return PPInt::signed(Self::parse_char_const_wide(bytes, pos));
+            }
         }
         if *pos < bytes.len() && bytes[*pos] == b'\'' {
             return PPInt::signed(Self::parse_char_const(bytes, pos));
@@ -8285,6 +8293,41 @@ impl Preprocessor {
             val = (val << 8) | i64::from(b);
         }
         // skip closing '
+        if *pos < bytes.len() && bytes[*pos] == b'\'' {
+            *pos += 1;
+        }
+        val
+    }
+
+    /// 宽/Unicode 字符常量：按**码位**读数（八进制 `\400` 是 256、`\x100` 是 256，
+    /// `\uXXXX` 也是码位），而不是按字节折叠后截断。
+    fn parse_char_const_wide(bytes: &[u8], pos: &mut usize) -> i64 {
+        debug_assert!(bytes[*pos] == b'\'');
+        *pos += 1; // skip '
+        let start = *pos;
+        while *pos < bytes.len() && bytes[*pos] != b'\'' {
+            if bytes[*pos] == b'\\' && *pos + 1 < bytes.len() {
+                *pos += 2;
+            } else {
+                *pos += 1;
+            }
+        }
+        let body = &bytes[start..*pos];
+        let val: i64 = if body.first() == Some(&b'\\') {
+            match crate::cpp::const_text::decode_escape(body, 0) {
+                Some(d) => i64::from(d.value),
+                // 不认识的转义：按 GCC 口径丢掉反斜杠、保留后一个字符
+                None => String::from_utf8_lossy(body)
+                    .chars()
+                    .nth(1)
+                    .map_or(0, |c| i64::from(c as u32)),
+            }
+        } else {
+            String::from_utf8_lossy(body)
+                .chars()
+                .next()
+                .map_or(0, |c| i64::from(c as u32))
+        };
         if *pos < bytes.len() && bytes[*pos] == b'\'' {
             *pos += 1;
         }
@@ -9538,15 +9581,9 @@ mod tests {
     fn undef_sentinel_removes_builtin_and_user_macros() {
         let defines = vec![
             ("KEEP".to_string(), Some("9".to_string())),
-            (
-                "likely".to_string(),
-                Some(super::DCC_UNDEF_SENTINEL.to_string()),
-            ),
+            ("likely".to_string(), Some(super::DCC_UNDEF_SENTINEL.to_string())),
             ("DROP".to_string(), Some("1".to_string())),
-            (
-                "DROP".to_string(),
-                Some(super::DCC_UNDEF_SENTINEL.to_string()),
-            ),
+            ("DROP".to_string(), Some(super::DCC_UNDEF_SENTINEL.to_string())),
         ];
         let src = b"#if defined(likely)\nBAD_LIKELY\n#endif\n\
                     #if defined(DROP)\nBAD_DROP\n#endif\nint x = KEEP;\n";
@@ -9573,21 +9610,9 @@ mod tests {
             0,
         );
         assert!(out.diags.is_empty(), "{:?}", out.diags);
-        assert!(
-            !out.text.contains("BAD_LIKELY"),
-            "内置宏 likely 没有被 -U 删掉: {}",
-            out.text
-        );
-        assert!(
-            !out.text.contains("BAD_DROP"),
-            "-U 晚于 -D 时必须把定义删掉: {}",
-            out.text
-        );
-        assert!(
-            out.text.contains("int x = 9"),
-            "未被 -U 的宏仍要展开: {}",
-            out.text
-        );
+        assert!(!out.text.contains("BAD_LIKELY"), "内置宏 likely 没有被 -U 删掉: {}", out.text);
+        assert!(!out.text.contains("BAD_DROP"), "-U 晚于 -D 时必须把定义删掉: {}", out.text);
+        assert!(out.text.contains("int x = 9"), "未被 -U 的宏仍要展开: {}", out.text);
     }
 
     #[test]
@@ -13928,7 +13953,8 @@ int ok = 1;\n";
 
     /// #pragma GCC poison: pragma 前使用不报错
     #[test]
-    fn gcc_poison_before_use_ok() {        let out = preprocess(
+    fn gcc_poison_before_use_ok() {
+        let out = preprocess(
             b"int x = printf(\"ok\");\n\
              #pragma GCC poison printf\n",
             "poison-order.c",

@@ -51,7 +51,7 @@ fn d740_parser_accepts_array_type_id_in_compound_literal() {
     assert!(
         s.contains("kind: TokKind::LBracket,")
             && s.contains("self.parse_type_id_array_bounds_from_bracket(ty)")
-            && s.contains("Ok(arr_ty) =>"),
+            && s.contains("if let Ok(arr_ty) ="),
         "D740: cast detection must parse `[N]`/`[]` after the base type"
     );
     assert!(
@@ -70,20 +70,26 @@ fn d740_parser_accepts_array_type_id_in_compound_literal() {
 #[test]
 fn d740_cast_arm_rebuilds_array_type_and_infers_bound() {
     let s = include_str!("cpp/lower_ir.rs");
+    let compact = |text: &str| {
+        text.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+    };
+    let code = compact(s);
     assert!(
-        s.contains("if let CxxType::Array { to: elem, len: bound, .. } = target"),
+        code.contains(&compact("if let CxxType::Array { to: elem, len: bound, .. } = target")),
         "D740: array compound literal must be recognized from the Cast target"
     );
     assert!(
-        s.contains("let n = (*bound).unwrap_or(elems.len());"),
+        code.contains(&compact("let n = (*bound).unwrap_or(elems.len());")),
         "D740: incomplete bound must be inferred from the initializer element count"
     );
     assert!(
-        s.contains("crate::ast::ArraySize::Const(n)"),
+        code.contains(&compact("crate::ast::ArraySize::Const(n)")),
         "D740: an explicit `Type::Array` must be built (not `expr_ty` = Ptr)"
     );
     assert!(
-        s.contains("return self.lower_init_list(&elems, &arr_ty);"),
+        code.contains(&compact("return self.lower_init_list(&elems, &arr_ty);")),
         "D740: must materialize the temporary array and decay it to a pointer"
     );
 }
@@ -153,7 +159,7 @@ fn d740_c_initializer_elements_reuse_the_d730_verdict() {
 #[test]
 fn d740_d730_one_seat_three_readers_untouched() {
     let code = include_str!("parser.rs")
-        .split("\n#[cfg(test)]\nmod tests")
+        .split("\n#[cfg(test)]")
         .next()
         .unwrap_or("");
     let code_only: String = code
@@ -162,12 +168,16 @@ fn d740_d730_one_seat_three_readers_untouched() {
         .collect::<Vec<_>>()
         .join("\n");
     assert_eq!(
-        code_only.matches("fn d730_unwrap_direct_compound_lit(").count(),
+        code_only
+            .matches("fn d730_unwrap_direct_compound_lit(")
+            .count(),
         1,
         "D740: must not add a second verdict seat"
     );
     assert_eq!(
-        code_only.matches("Self::d730_unwrap_direct_compound_lit(").count(),
+        code_only
+            .matches("Self::d730_unwrap_direct_compound_lit(")
+            .count(),
         3,
         "D740: element descent must not add a fourth reader"
     );
