@@ -170,6 +170,9 @@ pub struct ParseOptions {
     pub warn_implicit_decl: bool,
     /// `-Wimplicit-fallthrough`: switch case 隐式贯穿警告
     pub warn_implicit_fallthrough: bool,
+    /// `-Wno-return-mismatch`: 关闭 return 值与返回类型不匹配的诊断。
+    /// 用「抑制」而非「开启」命名，使 `Default` 下诊断保持开启。
+    pub suppress_return_mismatch: bool,
     /// `-fcuda`: 启用 CUDA 函数限定符 (__global__/__device__/__host__)
     pub cuda: bool,
     /// `-fhip`: 启用 HIP 函数限定符 (同 CUDA 拼写)
@@ -20704,6 +20707,9 @@ impl<'a> Parser<'a> {
     /// 🔴 `D863` 唯一的发射座：`parse_jump` 的 `KwReturn` 臂问一句，主句 + 伴句成对发。
     /// 码：硬错 `E1196`、软档（`gnu89`/`-fpermissive`）`W1196`、伴句 `N0003`（一枚码一座）。
     fn d863_check_return(&mut self, val: &Option<Expr>, sp: &Span) {
+        if self.opts.suppress_return_mismatch {
+            return;
+        }
         let Some((kind, loc)) = self.d863_return_mismatch(val, sp) else {
             return;
         };

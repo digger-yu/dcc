@@ -233,6 +233,9 @@ pub struct Config {
     pub warn_implicit_decl: bool,
     /// -Wimplicit-fallthrough: switch case 隐式贯穿警告
     pub warn_implicit_fallthrough: bool,
+    /// `-Wreturn-mismatch` / `-Wno-return-mismatch`: return 与函数返回类型
+    /// 不匹配的诊断是否发射 (GCC 默认开启)。
+    pub warn_return_mismatch: bool,
     /// -Wundef: #if 中未定义标识符警告
     pub warn_undef: bool,
     /// -undef: 不预定义系统/编译器特有关宏（`__GNUC__`/`__x86_64__` 等），
@@ -1643,6 +1646,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut warn_int_truncation = false;
     let mut warn_implicit_decl = true;
     let mut warn_implicit_fallthrough = true;
+    let mut warn_return_mismatch = true; // -Wreturn-mismatch 默认开启
     let mut warn_undef = false; // -Wundef 默认关闭
     let mut undef_builtins = false; // -undef 默认关闭
     let mut warn_ignored_option = true; // -Wno-ignored-option 可关闭
@@ -2299,6 +2303,10 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             }
             "-Wimplicit-fallthrough" => warn_implicit_fallthrough = true,
             "-Wno-implicit-fallthrough" => warn_implicit_fallthrough = false,
+            // -Wreturn-mismatch: return 值与返回类型不匹配（gcc.dg/pr55976-2.c
+            // 用 -Wno-return-mismatch 验证可关闭）。
+            "-Wreturn-mismatch" => warn_return_mismatch = true,
+            "-Wno-return-mismatch" => warn_return_mismatch = false,
             // -Wundef: #if 中未定义标识符警告
             "-Wundef" => warn_undef = true,
             "-Wno-undef" => warn_undef = false,
@@ -3662,6 +3670,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             warn_int_truncation,
             warn_implicit_decl,
             warn_implicit_fallthrough,
+            warn_return_mismatch,
             warn_undef,
             undef_builtins,
             diag_color,
@@ -3809,6 +3818,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             warn_int_truncation,
             warn_implicit_decl,
             warn_implicit_fallthrough,
+            warn_return_mismatch,
             warn_undef,
             undef_builtins,
             diag_color,

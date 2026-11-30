@@ -649,6 +649,7 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
             allow_implicit_int,
             warn_implicit_decl: cfg.warn_implicit_decl,
             warn_implicit_fallthrough: cfg.warn_implicit_fallthrough,
+            suppress_return_mismatch: !cfg.warn_return_mismatch,
             cuda: cfg.profile.offload.cuda,
             hip: cfg.profile.offload.hip,
             fenv_access,

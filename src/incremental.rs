@@ -477,6 +477,7 @@ mod tests {
             warn_undef: false,
             undef_builtins: false,
             warn_implicit_fallthrough: true,
+            warn_return_mismatch: true,
             diag_color: crate::diagnostics::ColorPolicy::Auto,
             diag_format: crate::diagnostics::FormatStyle::Github,
             diag_show_template_tree: false,
