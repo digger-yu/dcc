@@ -21242,6 +21242,29 @@ impl<'a> Parser<'a> {
                 if Self::types_compatible(&pq.base, &aq.base) {
                     continue;
                 }
+                // gcc 把 `char *` / `signed char *` / `unsigned char *`
+                // 三者之间只报 -Wpointer-sign（默认不开、不阻断编译），
+                // 而非 -Wincompatible-pointer-types 硬错。crc-1.c 把字符串
+                // 字面量交给 `const uint8_t *` 形参即此格。
+                if matches!(
+                    (&pq.base, &aq.base),
+                    (Type::Char, Type::SChar)
+                        | (Type::Char, Type::UChar)
+                        | (Type::SChar, Type::Char)
+                        | (Type::SChar, Type::UChar)
+                        | (Type::UChar, Type::Char)
+                        | (Type::UChar, Type::SChar)
+                ) {
+                    continue;
+                }
+                // C23 6.7.9.2p4：枚举与实现选定的字符/有符号/无符号整数
+                // 类型相容。GCC 在 x86-64 上选 `unsigned int`（含
+                // -fno-short-enums 档），`enum E *` 与 `unsigned *` 因此
+                // 不报 -Wincompatible-pointer-types（pr71598-1/2）。
+                let enum_int_pair = |a: &Type, b: &Type| matches!(a, Type::Enum(..)) && b.is_int();
+                if enum_int_pair(&pq.base, &aq.base) || enum_int_pair(&aq.base, &pq.base) {
+                    continue;
+                }
             }
             // 透明联合（`__attribute__((transparent_union))`）那一格：宿主允许用任一成员的实参喂
             // 联合形参。判据一枚 = 属性在不在**这一枚类型**上（🔴 `D1034` 的名册 `d1034_transparent_unions`，
@@ -21680,10 +21703,15 @@ impl<'a> Parser<'a> {
                 self.d1003_ask_use(&e, sp.clone());
                 let ty = e.ty();
                 // 🔴 `D1003`：②族答过之后值位让位 ⇒ 外层读者不再问第二句（宿主每形只一句）。
+                // C11 6.5.3.3p4：一元 `-` 同样先做整型提升。原来直接沿用
+                // e.ty()，`-var_1`（signed char）结果被记成 SChar，
+                // `(signed char)(-var_1)` 的等宽转换被判 no-op，
+                // 于是 128 没被重新截成 -128，随后 /3 得到 +42 而非 -42
+                // （pr80362）。
                 let ty = if Self::d1003_void_val(&e).is_some() {
                     int_t()
                 } else {
-                    ty
+                    ty.int_promotion()
                 };
                 Some(Expr::Unary {
                     op: UnOp::Neg,

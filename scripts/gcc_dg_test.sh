@@ -598,12 +598,12 @@ parse_dg_directives() {
             -Wall|-Wextra|-w|-pedantic|-pedantic-errors|-Wreturn-mismatch|-Wno-return-mismatch|-include\ *|\
             -mavx|-mavx2|-msse|-msse2|-msse3|-msse4.1|-msse4.2|\
             -no-pie|-fno-pie|-pie|\
-            -fno-strict-aliasing|-fno-builtin|\
+            -fno-strict-aliasing|-fno-builtin|-fno-short-enums|-fshort-enums|\
             -fno-fp-int-builtin-inexact|-ffp-int-builtin-inexact|-ffast-math|\
             -ffreestanding|--coverage|-fprofile-arcs|\
             -pg|-p|\
             -g|-g0|-g1|-g2|-g3|\
-            -lm|-ldl|-lpthread|-pthread|-lrt)
+            -lm|-ldl|-lpthread|-pthread|-lrt|-D*)
                 filtered="$filtered $opt"
                 ;;
             -ffunction-sections|-fdata-sections|-Wl,*)
@@ -689,17 +689,17 @@ dg_worker() {
             # `shr %rax, 16` 这类 GAS 语法错）的是把文本交给 as。
             local asm_out="$TMPDIR_DG/$(echo "$rel" | tr '/' '_').s"
             local obj_out="$TMPDIR_DG/$(echo "$rel" | tr '/' '_').as.o"
-            { timeout 60 "$DCC" -S -std=gnu11 $extra_opts -o "$asm_out" "$src" 2>"$errf"; } 2>/dev/null || rc=$?
+            { timeout 60 "$DCC" -S -std=gnu23 $extra_opts -o "$asm_out" "$src" 2>"$errf"; } 2>/dev/null || rc=$?
             if [[ $rc -eq 0 ]]; then
                 { timeout 60 as -o "$obj_out" "$asm_out" 2>>"$errf"; } 2>/dev/null || rc=$?
             fi
             rm -f "$asm_out" "$obj_out"
         elif [[ "$do_type" == "link" ]]; then
             local exe_out="$TMPDIR_DG/$(echo "$rel" | tr '/' '_').exe"
-            { timeout 60 "$DCC" -std=gnu11 -lm $extra_opts -o "$exe_out" "$src" 2>"$errf"; } 2>/dev/null || rc=$?
+            { timeout 60 "$DCC" -std=gnu23 -lm $extra_opts -o "$exe_out" "$src" 2>"$errf"; } 2>/dev/null || rc=$?
             rm -f "$exe_out"
         else
-            { timeout 30 "$DCC" -c -std=gnu11 $extra_opts -o "$out" "$src" 2>"$errf"; } 2>/dev/null || rc=$?
+            { timeout 30 "$DCC" -c -std=gnu23 $extra_opts -o "$out" "$src" 2>"$errf"; } 2>/dev/null || rc=$?
             rm -f "$out"
             # GCC 的 `{ dg-do compile }` 判据是「-S 产出汇编文本」，不是「汇编器
             # 接受每条指令」。虚构助记符（charset/asm4-6 的 `foo`/`xx`、
@@ -708,7 +708,7 @@ dg_worker() {
             # 这里与 scripts/torture_compile_test.sh 用同一判据: -c 因 E0311
             # 失败时用 -S 复核，文本产出成功即 PASS；其余失败照旧判 FAIL。
             if [[ $rc -ne 0 && $rc -ne 124 ]] && grep -q 'error\[E0311\]' "$errf"; then
-                if timeout 30 "$DCC" -S -std=gnu11 $extra_opts \
+                if timeout 30 "$DCC" -S -std=gnu23 $extra_opts \
                        -o "${out%.o}.s" "$src" 2>/dev/null; then
                     rc=0
                 fi
@@ -721,7 +721,7 @@ dg_worker() {
             for es in $extra_srcs; do
                 eo="$TMPDIR_DG/$(echo "$es" | tr '/' '_').o"
                 erc=0
-                { timeout 30 "$DCC" -c -std=gnu11 $extra_opts -o "$eo" "$es" 2>/dev/null; } 2>/dev/null || erc=$?
+                { timeout 30 "$DCC" -c -std=gnu23 $extra_opts -o "$eo" "$es" 2>/dev/null; } 2>/dev/null || erc=$?
                 rm -f "$eo"
                 if [[ $erc -ne 0 ]]; then
                     rc=$erc
@@ -745,7 +745,7 @@ dg_worker() {
         fi
         local exe="$TMPDIR_DG/$(echo "$rel" | tr '/' '_').exe"
         if [[ -z "$extra_srcs" ]]; then
-            if ! "$DCC" -std=gnu11 -lm $extra_opts -o "$exe" "$src" 2>/dev/null; then
+            if ! "$DCC" -std=gnu23 -lm $extra_opts -o "$exe" "$src" 2>/dev/null; then
                 echo "$rel FAIL compile"
                 return
             fi
@@ -755,7 +755,7 @@ dg_worker() {
             local oo objs=() ok=1 ss
             for ss in "$src" $extra_srcs; do
                 oo="$TMPDIR_DG/$(echo "$ss" | tr '/' '_').o"
-                if ! "$DCC" -c -std=gnu11 $extra_opts -o "$oo" "$ss" 2>/dev/null; then
+                if ! "$DCC" -c -std=gnu23 $extra_opts -o "$oo" "$ss" 2>/dev/null; then
                     ok=0
                     break
                 fi
