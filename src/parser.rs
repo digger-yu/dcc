@@ -3674,7 +3674,8 @@ impl<'a> Parser<'a> {
                 // 返回 void* 的 builtin
                 "__builtin_memcpy" | "__builtin_memset" | "__builtin_memmove" |
                 "__builtin_mempcpy" |
-                "__builtin_return_address" | "__builtin_frame_address" => {
+                "__builtin_return_address" | "__builtin_frame_address" |
+                "__builtin_dwarf_cfa" => {
                     return Type::Ptr(Box::new(Type::Void.into()))
                 }
                 // 返回 char* 的 builtin
@@ -23674,6 +23675,7 @@ impl<'a> Parser<'a> {
                                     | "__builtin_isdigit"
                                     | "__builtin_strcmp"
                                     | "__builtin_extract_return_addr"
+                                    | "__builtin_dwarf_cfa"
                                     | "__builtin_alloca_uninitialized"
                             )
                                 // 把「带后缀的 float 内建」判据从 or-pattern 里拆出来：

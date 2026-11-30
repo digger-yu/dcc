@@ -563,6 +563,7 @@ pub static BUILTIN_SYMBOLS: &[BuiltinSymbol] = &[
     ef("__builtin_types_compatible_p", Int, &[], true, None),
     ef("__builtin_is_constant_evaluated", Bool, &[], false, None),
     ef("__builtin_frame_address", VoidPtr, &[UInt], false, Some(VoidPtr)),
+    ef("__builtin_dwarf_cfa", VoidPtr, &[], false, Some(VoidPtr)),
     ef("__builtin_return_address", VoidPtr, &[UInt], false, Some(VoidPtr)),
     ef("__builtin_extract_return_addr", VoidPtr, &[VoidPtr], false, None),
     ef("__builtin_fabs", Double, &[Double], false, None),
@@ -1393,7 +1394,7 @@ mod tests {
         );
         assert_eq!(
             answered.len(),
-            293,
+            294,
             "合一前 C 侧名单是 266 个名字, 合一后是 {} (266 + 25 个「C 前端早已按内建处理却漏登记」\
              的名字, 见 has_builtin_widenings_are_exactly_the_c_accounted_names, 再加 1 个 \
              `__builtin_c23_va_start` —— 它是 C23 `<stdarg.h>` 里 `va_start` 的真实展开名 \
@@ -1493,7 +1494,7 @@ mod tests {
         // `CAccounting`（只记账）升为 `Eager`（注入名字）—— 不注入时 sema 在
         // inline 体内报 undeclared；`c_result` 仍保留，C 侧记账逐字不变
         // （`__builtin_memchr` 原就是 cr，只是换了注入类别，不计入增量）。
-        assert_eq!(accounted, 122, "C 记账条目数变了, 每一处都是 C 前端的结果宽度变更");
+        assert_eq!(accounted, 123, "C 记账条目数变了, 每一处都是 C 前端的结果宽度变更");
     }
 
     /// 前端**保留**的 11 个特判名字不允许被表抢先回答: 复数族的结果是 `_Complex T`

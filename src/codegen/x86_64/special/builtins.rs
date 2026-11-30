@@ -4193,6 +4193,16 @@ impl Codegen {
                 }
                 true
             },
+            // __builtin_dwarf_cfa(): DWARF 规范帧地址。本后端序言固定为
+            // `push r13; mov rsp,r13`, CFI 规则是 CFA = r13+16 (跨过保存的
+            // 旧 r13 与返回地址)。测试要求同一调用点的两个函数拿到相同 CFA。
+            "__builtin_dwarf_cfa" => {
+                self.emit_lea_r13(0, 16); // rax = r13 + 16
+                if dst != 0 {
+                    self.mov(dst, 0);
+                }
+                true
+            },
             // __builtin_return_address(level): 返回地址
             "__builtin_return_address" => {
                 // push r13 后 r13 指向保存的旧 r13，返回地址位于 [r13+8]。
