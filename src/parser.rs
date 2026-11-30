@@ -21700,8 +21700,12 @@ impl<'a> Parser<'a> {
                 // `return !g();` ⇒ 1:35 = `!`）：真源是 `c_incomplete_type_error` 那一座，
                 // 与 ①族「落操作数」分岔 ⇒ 同一判据、两族句子、两种落点。
                 self.d1003_ask_use(&e, sp.clone());
-                // C 标准: ~ 的结果类型与提升后的操作数类型相同
-                let result_ty = e.ty();
+                // C11 6.5.3.3p4: ~ 的操作数先做整型提升，结果类型是**提升后**
+                // 的类型。旧实现直接取 e.ty()，于是 `~(unsigned char)0` 的值类型
+                // 记成 UChar：外层的 `(unsigned char)` 被视为等宽转换而不再掩码，
+                // codegen 却按 int 发射 `notq`，把 0xFFFF...FF00 当成 uchar 的
+                // 值零扩展 → 4294967040。fp-int-convert-*.c 的 HVAL 序列即此。
+                let result_ty = e.ty().int_promotion();
                 // 🔴 `D1003`：同一格让位。
                 let result_ty = if Self::d1003_void_val(&e).is_some() {
                     int_t()

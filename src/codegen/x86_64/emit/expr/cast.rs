@@ -647,7 +647,12 @@ impl Codegen {
             // 转换指令必须读取 dst (而非固定 rax), 否则嵌套在
             // Binop 右操作数 (dst=rcx 等) 时会读到错误寄存器.
             (
-                src @ (Type::Int | Type::Long | Type::LongLong | Type::Char | Type::Short),
+                src @ (Type::Int
+                | Type::Long
+                | Type::LongLong
+                | Type::Char
+                | Type::SChar
+                | Type::Short),
                 Type::Float,
             ) => {
                 // cvtsi2ss xmm0, dst via typed Cvt2Sd. 字节与 disasm 输出均与
@@ -670,7 +675,12 @@ impl Codegen {
                 }
             },
             (
-                src @ (Type::Int | Type::Long | Type::LongLong | Type::Char | Type::Short),
+                src @ (Type::Int
+                | Type::Long
+                | Type::LongLong
+                | Type::Char
+                | Type::SChar
+                | Type::Short),
                 Type::Double | Type::LongDouble,
             ) => {
                 // cvtsi2sd xmm0, dst via typed Cvt2Sd. 同上字节等价.
@@ -703,7 +713,10 @@ impl Codegen {
             // float/double → int
             // 浮点值按约定在 xmm0, 转换结果必须写入 dst 寄存器,
             // 否则嵌套在 Binop 右操作数 (dst=rcx) 时结果被覆盖.
-            (Type::Float, Type::Int | Type::Long | Type::LongLong | Type::Char | Type::Short) => {
+            (
+                Type::Float,
+                Type::Int | Type::Long | Type::LongLong | Type::Char | Type::SChar | Type::Short,
+            ) => {
                 // cvttss2si dst, xmm0 (F3 0F 2C /r)
                 let wide = matches!(ty, Type::Long | Type::LongLong);
                 // cvt 的 REX 只在真的扩了字段时才发：`0x40 | 0 | 0` 是什么也不扩的裸前缀，
@@ -728,7 +741,10 @@ impl Codegen {
                 }
                 self.emit_float_to_int_saturate(dst, &Type::Float, wide);
             },
-            (Type::Double, Type::Int | Type::Long | Type::LongLong | Type::Char | Type::Short) => {
+            (
+                Type::Double,
+                Type::Int | Type::Long | Type::LongLong | Type::Char | Type::SChar | Type::Short,
+            ) => {
                 // cvttsd2si dst, xmm0 (F2 0F 2C /r)
                 let wide = matches!(ty, Type::Long | Type::LongLong);
                 // cvt 的 REX 只在真的扩了字段时才发：`0x40 | 0 | 0` 是什么也不扩的裸前缀，
@@ -755,7 +771,7 @@ impl Codegen {
             },
             (
                 Type::LongDouble,
-                Type::Int | Type::Long | Type::LongLong | Type::Char | Type::Short,
+                Type::Int | Type::Long | Type::LongLong | Type::Char | Type::SChar | Type::Short,
             ) => {
                 let wide = matches!(ty, Type::Long | Type::LongLong);
                 // 64 位有符号走精确 x87 整数转换：值仍在 st(0)（上面已跳过
