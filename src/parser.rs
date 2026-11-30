@@ -3537,10 +3537,23 @@ impl<'a> Parser<'a> {
             // 覆写成整数垃圾 —— isinf 全宽度夹具的 7..14 / 27..34 全因此读 0
             // （`_Float16 h = __builtin_inff16();` 实测 h 是个栈地址数量级的值）。
             if let Some((stem, base)) = Self::float_builtin_suffix(name.name.as_str()) {
-                // 只认常量家族（nan/nans/inf/huge_val）：后缀表是给「返回宽度 =
-                // 名字后缀」的浮点函数用的，`__builtin_isinf_signf16` 之类**谓词**
-                // 也以 `f16` 结尾但返回 int，盲目套用会把它们判成浮点。
+                // 常量家族（nan/nans/inf/huge_val）与所有 fN 版数学内建的
+                // 返回宽度都由后缀决定。`__builtin_fabsf64` 等此前不在手写表里，
+                // 退化成 int → `__typeof` 声明互相冲突且调用点多插 int→X 转换，
+                // 把 libm 已装进 xmm0/st(0) 的浮点结果覆写成整数垃圾。
                 if matches!(stem.as_str(), "nan" | "nans" | "inf" | "huge_val") {
+                    return base;
+                }
+                let stem_name = format!("__builtin_{}", stem);
+                if let Some(t) = crate::libm_builtins::result_type(&stem_name) {
+                    // 整数返回族 (ilogb/lrint/llround/谓词) 的宽度与后缀无关；
+                    // 其余实/复数返回取后缀表映射的类型。
+                    if matches!(&t, Type::Int | Type::Long | Type::LongLong) {
+                        return t;
+                    }
+                    if matches!(&t, Type::Complex(_)) {
+                        return Type::Complex(Box::new(base.into()));
+                    }
                     return base;
                 }
             }

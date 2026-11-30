@@ -7363,6 +7363,27 @@ impl Codegen {
                     }
                     return true;
                 }
+                if matches!(arg_ty, Type::Float128) {
+                    // binary128 的符号位是 xmm 的第 127 位（内存字节 15 的
+                    // 最高位）。原实现在这里用 64 位 mask 清符号，只动了低
+                    // 8 字节：`fabsf128(-1.0Q)` 高半保留符号，比较时得到
+                    // NaN 般的垃圾。用 16 字节 mask 与 andps 清整位。
+                    self.emit_insn(&Insn::movaps_xmm(2, 0));
+                    let mut mask = [0xFFu8; 16];
+                    mask[15] = 0x7F;
+                    self.emit_f128_const_rip(&mask);
+                    self.emit_insn(&Insn::simd_arith_reg(
+                        SimdArithOp::Andps,
+                        SimdWidth::O,
+                        2,
+                        0,
+                    ));
+                    self.emit_insn(&Insn::movaps_xmm(0, 2));
+                    if dst != 0 {
+                        self.mov(dst, 0);
+                    }
+                    return true;
+                }
                 let is_f = matches!(arg_ty, Type::Float);
                 let mask: u64 = if is_f { 0x7FFF_FFFF } else { 0x7FFF_FFFF_FFFF_FFFF };
                 self.emit_insn(&Insn::new(
