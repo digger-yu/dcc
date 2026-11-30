@@ -261,11 +261,13 @@ eff_target_true() {
         # dcc 侧 feclearexcept/fetestexcept 已实现 (fenv_exceptions 一档)。
         fenv) return 0 ;;
         float16_runtime|float32_runtime|float64_runtime|float128_runtime) return 0 ;;
-        # _FloatNx 家族：dcc 的类型映射 (_Float32x→double、_Float64x→x87
-        # long double、_Float128x→binary128) 与运行期库 (libgcc soft-fp) 均已
-        # 就位；42 个 float{32,64,128}x-*/fp-int-convert-*x-* 用例实测全过
-        # (期间修掉 fetestexcept 的 x87 DE 位误报，float128-div-underflow.c)。
-        float32x_runtime|float64x_runtime|float128x_runtime|floatn_nx_runtime) return 0 ;;
+        # _FloatNx 家族中只有 32x/64x 在本目标上成立：dcc 的类型映射
+        # (_Float32x→double、_Float64x→x87 long double) 与运行期库
+        # (libgcc soft-fp) 均已就位。_Float128x 与宿主 gcc 一样三目标都
+        # 拒绝（`is not supported on this target`），故 float128x_runtime
+        # **不**成立 —— 它下面的 float128x-*/fp-int-convert-float128x* 用例
+        # 在 gcc 自己的 dejagnu 里同样因该 require 被 skip。
+        float32x_runtime|float64x_runtime|floatn_nx_runtime) return 0 ;;
         # x86_64 的 __float128 就是 IEEE binary128，有 libgcc soft-fp。
         base_quadfloat_support) return 0 ;;
         # x86_64 的 double 恰为 64 位、long double 为 80 位 (x87)。

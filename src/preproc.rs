@@ -2133,17 +2133,12 @@ pub fn preprocess(
     pp.define_builtin("__FLT128_EPSILON__", "0x1p-112F128");
     pp.define_builtin("__FLT128_DECIMAL_DIG__", "36");
     pp.define_builtin("__FLT128_DENORM_MIN__", "0x1p-16494F128");
-    pp.define_builtin("__FLT128X_MANT_DIG__", "113");
-    pp.define_builtin("__FLT128X_DIG__", "33");
-    pp.define_builtin("__FLT128X_MIN_EXP__", "(-16381)");
-    pp.define_builtin("__FLT128X_MIN_10_EXP__", "(-4931)");
-    pp.define_builtin("__FLT128X_MAX_EXP__", "16384");
-    pp.define_builtin("__FLT128X_MAX_10_EXP__", "4932");
-    pp.define_builtin("__FLT128X_MAX__", "0x1.ffffffffffffffffffffffffffffp+16383F128");
-    pp.define_builtin("__FLT128X_MIN__", "0x1p-16382F128");
-    pp.define_builtin("__FLT128X_EPSILON__", "0x1p-112F128");
-    pp.define_builtin("__FLT128X_DECIMAL_DIG__", "36");
-    pp.define_builtin("__FLT128X_DENORM_MIN__", "0x1p-16494F128");
+    // 注意：这里**不**定义 __FLT128X_*。宿主 gcc 在 x86_64 上明确拒绝
+    // `_Float128x`（binary128 之外没有可用的第二种 128 位格式），因此
+    // `gcc -dM -E` 里也没有这组宏。dcc 先前定义了它们，等于向 <float.h>
+    // 谎称支持 _Float128x：floatn-convert.c 等处 `#ifdef FLT128X_MAX`
+    // 判定为「支持」，随后使用 _Float128x 类型又撞上 E1192。删掉后与
+    // 宿主一致，测试按自己的 `#ifndef` 回退到 _Float32。
     pp.define_builtin("__DECIMAL_DIG__", "21");
     // C99 <limits.h> completeness
     // CHAR_BIT already defined as __CHAR_BIT__
