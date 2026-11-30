@@ -3907,7 +3907,7 @@ impl Codegen {
             // __builtin_clzg/ctzg(x, fb): x==0 时返回 fb, 否则返回 clz/ctz(x).
             // bsr/bsf 对 0 源结果未定义但会置 ZF; 据此 cmov 选 fb (pr112639).
             "__builtin_clzg" | "__builtin_ctzg" => {
-                if args.len() < 2 {
+                if args.is_empty() {
                     self.mov_imm(dst, 0);
                     return true;
                 }
@@ -3919,11 +3919,16 @@ impl Codegen {
                     args[0].ty().size() as i32 * 8
                 };
                 // 左到右求值: 先 x (rax) 并存栈 (连推两次保持 16 对齐, fb 若含调用也安全),
-                // 再 fb → rdx.
+                // 再 fb → rdx. 单参数形式没有显式 fb, GCC 用类型宽度作回退值
+                // (stdc_leading_zeros/trailing_zeros 对 0 的语义), 不能用 0 顶替.
                 self.gen_expr(&args[0], Self::EVAL_BASE); // rax = x
                 self.push(0);
                 self.push(0);
-                self.gen_expr(&args[1], Self::EVAL_BASE); // rax = fb
+                if args.len() >= 2 {
+                    self.gen_expr(&args[1], Self::EVAL_BASE); // rax = fb
+                } else {
+                    self.mov_imm(0, bits as i128); // rax = 类型宽度
+                }
                 self.mov(2, 0); // rdx = fb
                 self.pop(0); // rax = x
                 self.pop(1); // 丢弃重复副本 (rcx 为临时)
