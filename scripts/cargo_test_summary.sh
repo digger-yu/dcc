@@ -24,7 +24,7 @@
 #   bash scripts/cargo_test_summary.sh -- --exact foo::bar   # 测试二进制侧参数
 #   LOG=... bash scripts/cargo_test_summary.sh            # 指定并**保留**原始日志
 #   bash scripts/cargo_test_summary.sh --from-log PATH     # 只汇总已有日志（不重跑）
-#   JOBS=4 TEST_THREADS=4 ...                              # 显式提高并发（默认各 2）
+#   JOBS=4 TEST_THREADS=4 ...                              # 显式改并发（JOBS 默认 6 / TEST_THREADS 默认 2）
 #
 # 元信息头的行首一律是 `# [dcc-test-meta] `：这个前缀与 cargo / libtest 的任何输出
 # 形状都不重合，所以汇总器能照它归集，既不会把这几行算进任何计数，也不会因为日志
@@ -43,7 +43,7 @@ ts_cn() {
 }
 
 REPO=${DCC_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
-JOBS=${JOBS:-2}
+JOBS=${JOBS:-6}
 TEST_THREADS=${TEST_THREADS:-2}
 PROFILE_ARGS=(${CARGO_TEST_ARGS:---release})
 

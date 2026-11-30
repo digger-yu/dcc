@@ -18,14 +18,14 @@ build:
 #   2) cargo test --release  —— 全部 target 通过；由 cargo_test_summary.sh 跑，
 #      它额外给出**跨 target 总计**（测试项总数 / 失败 / 忽略）与失败、忽略列表 ——
 #      cargo 自己只按 target 各打一行，原先要自己数。退出码仍透传 cargo 的，
-#      汇总器不判绿（否则就是新的假绿源）。它自带 -j2 / --test-threads=2 限流，
+#      汇总器不判绿（否则就是新的假绿源）。它自带 -j6 / --test-threads=2 限流，
 #      所以这里**不传 JOBS**（本文件默认的 JOBS=$(nproc) 会把机器顶满）；
 #      要改并发用 `JOBS=... TEST_THREADS=... make test` 显式覆盖。
 #   3) check_fixtures.sh     —— fixture 门禁本体
 #   4) check_fixtures_selftest.sh —— 元门禁（证明 3 真的会红）
 # 失败即红 —— 不设 `|| true`，不做任何降级。
 test:
-	cargo build --tests -j2
+	cargo build --tests -j6
 	DCC_REPO="$(DCC_REPO)" bash scripts/cargo_test_summary.sh
 	DCC_REPO="$(DCC_REPO)" bash scripts/check_fixtures.sh
 	DCC_REPO="$(DCC_REPO)" bash scripts/check_fixtures_selftest.sh
