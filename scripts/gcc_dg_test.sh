@@ -593,7 +593,7 @@ parse_dg_directives() {
             -std=c99|-std=gnu99|-std=c11|-std=gnu11|-std=c17|-std=gnu17|\
             -std=c23|-std=gnu23|-std=c2x|-std=gnu2x|-std=c2y|-std=gnu2y|\
             -O|-O0|-O1|-O2|-O3|-Os|\
-            -Wall|-Wextra|-w|-pedantic|-pedantic-errors|-include\ *|\
+            -Wall|-Wextra|-w|-pedantic|-pedantic-errors|-Wreturn-mismatch|-Wno-return-mismatch|-include\ *|\
             -mavx|-mavx2|-msse|-msse2|-msse3|-msse4.1|-msse4.2|\
             -no-pie|-fno-pie|-pie|\
             -fno-strict-aliasing|-fno-builtin|\
@@ -668,16 +668,10 @@ dg_worker() {
             echo "$rel SKIP dg-do:$do_type"
             return
         fi
-        # compat.exp 习惯: scalar-by-value-N.c (无 _x/_y/_main 后缀) 由 harness
-        # 自动 -include scalar-by-value-x.h 编译; 这里复刻该行为.
-        local compat_inc=""
-        if [[ "$rel" == compat/* ]]; then
-            local bn
-            bn="$(basename "$src")"
-            if [[ "$bn" =~ ^scalar-by-value-[0-9]+\.c$ ]]; then
-                compat_inc="-I$(dirname "$src") -include scalar-by-value-x.h"
-            fi
-        fi
+        # compat/scalar-by-value-N.c 是 _x.c/_y.c 通过 #include 引入的片段，
+        # 不是独立翻译单元（缺 TEST_FUNCS，且依赖 _x.c 里声明的 extern 变量）。
+        # GCC 的 compat.exp 只枚举 *_main.c，片段随 _x/_y 一起编译；本脚本在
+        # 收集阶段就把这类裸片段排除，不再单独编译。
         # 负向测试 (dg-error / dg-warning): 代码本应被编译器拒绝或给出诊断,
         # 编译失败 (或非零退出 + 产生诊断信息) 即视为通过.
         local neg=""
@@ -693,17 +687,17 @@ dg_worker() {
             # `shr %rax, 16` 这类 GAS 语法错）的是把文本交给 as。
             local asm_out="$TMPDIR_DG/$(echo "$rel" | tr '/' '_').s"
             local obj_out="$TMPDIR_DG/$(echo "$rel" | tr '/' '_').as.o"
-            { timeout 60 "$DCC" -S -std=gnu11 $extra_opts $compat_inc -o "$asm_out" "$src" 2>"$errf"; } 2>/dev/null || rc=$?
+            { timeout 60 "$DCC" -S -std=gnu11 $extra_opts -o "$asm_out" "$src" 2>"$errf"; } 2>/dev/null || rc=$?
             if [[ $rc -eq 0 ]]; then
                 { timeout 60 as -o "$obj_out" "$asm_out" 2>>"$errf"; } 2>/dev/null || rc=$?
             fi
             rm -f "$asm_out" "$obj_out"
         elif [[ "$do_type" == "link" ]]; then
             local exe_out="$TMPDIR_DG/$(echo "$rel" | tr '/' '_').exe"
-            { timeout 60 "$DCC" -std=gnu11 -lm $extra_opts $compat_inc -o "$exe_out" "$src" 2>"$errf"; } 2>/dev/null || rc=$?
+            { timeout 60 "$DCC" -std=gnu11 -lm $extra_opts -o "$exe_out" "$src" 2>"$errf"; } 2>/dev/null || rc=$?
             rm -f "$exe_out"
         else
-            { timeout 30 "$DCC" -c -std=gnu11 $extra_opts $compat_inc -o "$out" "$src" 2>"$errf"; } 2>/dev/null || rc=$?
+            { timeout 30 "$DCC" -c -std=gnu11 $extra_opts -o "$out" "$src" 2>"$errf"; } 2>/dev/null || rc=$?
             rm -f "$out"
             # GCC 的 `{ dg-do compile }` 判据是「-S 产出汇编文本」，不是「汇编器
             # 接受每条指令」。虚构助记符（charset/asm4-6 的 `foo`/`xx`、
@@ -712,7 +706,7 @@ dg_worker() {
             # 这里与 scripts/torture_compile_test.sh 用同一判据: -c 因 E0311
             # 失败时用 -S 复核，文本产出成功即 PASS；其余失败照旧判 FAIL。
             if [[ $rc -ne 0 && $rc -ne 124 ]] && grep -q 'error\[E0311\]' "$errf"; then
-                if timeout 30 "$DCC" -S -std=gnu11 $extra_opts $compat_inc \
+                if timeout 30 "$DCC" -S -std=gnu11 $extra_opts \
                        -o "${out%.o}.s" "$src" 2>/dev/null; then
                     rc=0
                 fi
@@ -725,7 +719,7 @@ dg_worker() {
             for es in $extra_srcs; do
                 eo="$TMPDIR_DG/$(echo "$es" | tr '/' '_').o"
                 erc=0
-                { timeout 30 "$DCC" -c -std=gnu11 $extra_opts $compat_inc -o "$eo" "$es" 2>/dev/null; } 2>/dev/null || erc=$?
+                { timeout 30 "$DCC" -c -std=gnu11 $extra_opts -o "$eo" "$es" 2>/dev/null; } 2>/dev/null || erc=$?
                 rm -f "$eo"
                 if [[ $erc -ne 0 ]]; then
                     rc=$erc
@@ -859,6 +853,13 @@ run_suite() {
         idx=$((idx + 1))
         rel="${src#$DG_DIR/}"
         base="$(basename "$src")"
+        # compat/scalar-by-value-N.c 是 _x.c/_y.c 用 #include 引入的**片段**，
+        # 不是独立翻译单元：它既没有 TEST_FUNCS 宏，也依赖 _x.c 里声明的
+        # extern 变量（如 `long double d`）。GCC 的 compat.exp 只枚举
+        # *_main.c，片段随 _x/_y 一起编译。单独编它必然失败，不算用例。
+        if [[ "$rel" == compat/* && "$base" =~ ^scalar-by-value-[0-9]+\.c$ ]]; then
+            continue
+        fi
         if should_skip "$rel" || should_skip "$base"; then
             skip=$((skip + 1))
             skipped+=("$rel")

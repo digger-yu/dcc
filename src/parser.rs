@@ -24933,6 +24933,13 @@ pub fn strip_float_suffix(s: &str) -> Option<(&str, Type)> {
         ("f32x", 1),
         ("f64x", 2),
         ("f128x", 3),
+        // 十进制浮点 (ISO/IEC TS 18661-2) 字面量后缀。dcc 的
+        // `_Decimal32/64/128` 已按宽度分别映射到 float/double/long double
+        // (见类型说明符那一臂)，字面量沿用同一映射，否则 `1.2df` 会被
+        // 剥成 `1.2d` 再判为 malformed。
+        ("df", 0),
+        ("dd", 1),
+        ("dl", 2),
     ];
     for (suf, code) in SUFS {
         if n >= suf.len() && s[n - suf.len()..].eq_ignore_ascii_case(suf) {
