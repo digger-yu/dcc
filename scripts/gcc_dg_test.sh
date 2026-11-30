@@ -248,7 +248,7 @@ eff_target_true() {
         x86_64|x86|i\?86|any|always|indirect_jumps|int32|tls|pthread) return 0 ;;
         int32plus|size32plus|lp64|ptr32plus|sse2_runtime) return 0 ;;
         # C 运行时 / 语言与 ABI 能力（glibc + dcc 已实现）
-        c99_runtime|size20plus|wchar|mmap|signal|hard_float|int128) return 0 ;;
+        c99_runtime|size20plus|wchar|mmap|signal|hard_float|int128|alloca) return 0 ;;
         label_values|trampolines|nonlocal_goto|untyped_assembly) return 0 ;;
         sync_char_short|sync_int_long|stdint_types|tls_runtime) return 0 ;;
         # 浮点: _FloatN / __float128 与 fenv
