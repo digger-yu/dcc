@@ -613,6 +613,22 @@ impl Codegen {
             rex |= 0x04;
         }
         let modrm = 0x05 | ((xmm & 7) << 3);
+        // binary128: 整 16 字节写回，必须无前缀的 movups（F2/F3 前缀会把
+        // 指令窄成 movsd/movss，只写低 8/4 字节 → 上半垃圾）。
+        if matches!(ty, Type::Float128) {
+            let mut ins = Vec::new();
+            if rex != 0 {
+                ins.push(0x40 | rex);
+            }
+            ins.extend_from_slice(&[0x0F, 0x11, modrm, 0, 0, 0, 0]);
+            self.emit_global_seg(&resolved);
+            let before = self.pos();
+            self.emit_insn(&Insn::raw_bytes(&ins));
+            // 段前缀可能在本条之前发射，disp32 必须在发射之后定位。
+            let disp_pos = before + ins.len() as u64 - 4;
+            self.pending_data_rels.push((disp_pos, resolved));
+            return;
+        }
         let mut ins = Vec::new();
         // mandatory prefix 必须在 REX 之前
         if is_float {

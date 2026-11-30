@@ -1651,6 +1651,10 @@ impl Codegen {
             Expr::Ident { name, .. } => !is_reg_homed(&name.name),
             Expr::Int { .. } | Expr::Char { .. } | Expr::String { .. } => true,
             Expr::Cast { ty, e, .. } => {
+                // 源类型也必须是定点：`(int)f128` 之类要走 `__fixtf*`，
+                // 是**真正的函数调用**。直通路径按「只写目的寄存器」倒序装载
+                // 实参，中间多一条 call 就会把已经装好的 r8/r9 冲掉
+                // （printf("%d%d", (int)f1, (int)f2) 打印出垃圾）。
                 !matches!(
                     ty,
                     Type::Float
@@ -1661,6 +1665,13 @@ impl Codegen {
                         | Type::Union(..)
                         | Type::Array(..)
                         | Type::Vector(..)
+                        | Type::Complex(..)
+                ) && !matches!(
+                    e.ty(),
+                    Type::Float
+                        | Type::Double
+                        | Type::LongDouble
+                        | Type::Float128
                         | Type::Complex(..)
                 ) && Self::direct_gp_arg(e, homes, auto_homes)
             },

@@ -3805,7 +3805,10 @@ impl Codegen {
     /// `emit_scalar_to_xmm0_if_needed` 的类型版（单一真源）：只依赖源类型，
     /// 供 `emit_store_scalar_float_at` 一类已经知道 `src_ty` 而不是 `&Expr` 的出口复用。
     pub fn emit_scalar_to_xmm0_if_needed_ty(&mut self, src_ty: &Type, elem_ty: &Type) {
-        if !matches!(elem_ty, Type::Float | Type::Double | Type::LongDouble) {
+        // binary128 也走这座：它的归一化在下面的专用臂里（`emit_to_float128`）。
+        // 漏在门外时整条 int/float → `_Float128` 赋值连转换都不发，直接把
+        // `xmm0` 的残值当 16 字节存进对象。
+        if !matches!(elem_ty, Type::Float | Type::Double | Type::LongDouble | Type::Float128) {
             return;
         }
         // D336：源是复数而目标是标量浮点 ⇒ 复数交进标量按 GCC 扩展取**实部**，此后
@@ -3851,6 +3854,16 @@ impl Codegen {
         // 直接跳过 —— 表现为 `static __float128 f = (long long)5;` 静默写垃圾。
         if matches!(elem_ty, Type::Float128) {
             self.emit_to_float128(src_ty);
+            return;
+        }
+        // binary128 源 → 其它浮点: 同样没有硬件指令, 交 libgcc 的
+        // `__trunctf{s,d,x}f2` 落回目标通道。漏了这一臂时 Float128 会一路
+        // 掉进下面的「整数→浮点」分支, 把 xmm0 的低 32 位当整数
+        // `cvtsi2sd` —— 实测 `double d = r;`（r 为 `_Float128`）得垃圾。
+        if matches!(src_ty, Type::Float128)
+            && matches!(elem_ty, Type::Float | Type::Double | Type::LongDouble)
+        {
+            self.emit_from_float128(elem_ty);
             return;
         }
         // D338：目标在 x87 通道（`long double`）而值此刻不在那里 —— 换轨到 `st(0)`，

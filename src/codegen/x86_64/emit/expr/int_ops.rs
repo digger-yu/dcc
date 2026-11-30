@@ -791,7 +791,7 @@ impl Codegen {
         }
         // D336: 复数初值交进标量对象 = 先取实部, 此后源就是它的内型。
         let src = self.complex_to_scalar_take_real(reg, src, tgt);
-        if matches!(src, Type::Float | Type::Double | Type::LongDouble)
+        if matches!(src, Type::Float | Type::Double | Type::LongDouble | Type::Float128)
             && Self::is_integer_type(tgt)
         {
             self.emit_implicit_float_to_int(reg, &src, tgt);
@@ -852,7 +852,7 @@ impl Codegen {
     /// `bool b = 0.4;` 走 `convert_implicit_value_in_reg` 直接拿源类型问真值 ——
     /// 这里跳过该臂即把两形并成一形。
     fn convert_assign_rhs_float_to_int(&mut self, reg: u8, lty: &Type, rty: &Type) {
-        if matches!(rty, Type::Float | Type::Double | Type::LongDouble)
+        if matches!(rty, Type::Float | Type::Double | Type::LongDouble | Type::Float128)
             && (Self::is_integer_type(lty) || matches!(lty, Type::Enum(..)))
             && !matches!(lty, Type::Bool)
         {
