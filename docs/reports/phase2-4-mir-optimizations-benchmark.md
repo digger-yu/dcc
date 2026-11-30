@@ -1,6 +1,6 @@
 # Phase 2-4 MIR Optimization & Benchmark Report (2026-12-24)
 
-This report records the Phase 2-4 work in `MIR_OPTIMIZATION_PLAN.md`:
+This report records the Phase 2-4 work in `docs/design/MIR_OPTIMIZATION_PLAN.md`:
 frame/selection/conversion improvements, PGO hotness threshold propagation,
 pipeline composition verification, and the benchmark / risk-mitigation pass.
 
