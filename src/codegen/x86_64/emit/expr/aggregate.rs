@@ -94,9 +94,6 @@ impl Codegen {
         // `gen_sizeof_runtime(_, 11)` **之后** (它把结果写在 r11)。
         self.mov(11, 7);
         self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::Cld)); // cld
-                                                                                    // rep movsb 走类型化发射：`f3 a4` 才是正确编码。旧的裸字节 `f3 48 a4` 给
-                                                                                    // 字符串指令多挂一枚 REX.W —— 字节粒度由 opcode A4 决定，REX.W 在此纯属
-                                                                                    // 冗余位（objdump 打成 `rep rex.W movsb`），被 rex-hygiene 判据 A 点名。
         self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::RepMovsb)); // rep movsb
         self.emit_agg_assign_value(dst, 11, elem_ty, r);
     }
@@ -2012,16 +2009,7 @@ impl Codegen {
                     if let Some(bw) = bit_w {
                         // ── 位域字段初始化: 读-改-写 ──
                         // `Field::{offset, bit_offset}` 的语义（`BitFieldCursor` 唯一真源）是
-                        // 「首个位所在**字节** + 该字节内的位号」。容器就从该字节起，宽度取
-                        // 「覆盖到 bit_offset+bit_width 所需、且不小于声明类型、向上对齐到
-                        // 1/2/4/8」的字节数（与读路径 `bitfield_unit_size` 同一口径）。
-                        //
-                        // **不能**把绝对位按声明类型的对齐向下取整成单元起点：packed 位域的
                         // 单元起点只是个字节，`pr57344-3.c` 的 `long long a:43; b:22;` 里 b
-                        // 落在字节 5 位 3，按 8 字节网格取整会退回字节 0，把 b 的第 22 位
-                        // （绝对位 64）挤出 64 位容器 —— 值 0x3F3A7 被截成 0x1FF3A7。
-                        // 整个结构在函数开头已 `zero_mem`，无需再逐容器清零（那会抹掉
-                        // 指定初始化器里先写入的相邻字段）。
                         let need_bytes = (bit_o as usize + bw as usize).div_ceil(8);
                         let container_size = need_bytes.max(sz).next_power_of_two().min(8);
                         let store_off = base + off as i64;

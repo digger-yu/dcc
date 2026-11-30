@@ -138,8 +138,7 @@ struct ParsedAttrs {
 pub struct ParseOptions {
     /// `-fpermissive`：未知 typedef 降级为 int 并告警（默认严格 E0009）
     pub permissive: bool,
-    /// `-fgnu89-inline`：非 `static` 的 `inline`/`extern inline` 定义按 GNU89 语义
-    /// 只是内联副本、不落外部定义 ⇒ 之后那枚普通定义不算 `redefinition`（`20000120-2.c`）。
+    // 20000120-2.c: GNU89 inline 只是内联副本，随后的普通定义不算 redefinition
     pub gnu89_inline: bool,
     /// #pragma pack 变更历史: (行号, 新对齐). 供 struct 布局按位置查询
     pub pack_history: Vec<(u32, Option<usize>)>,
@@ -726,13 +725,6 @@ pub struct Parser<'a> {
     /// `1` 只在非 `gnu23` 档不规定参数，`2` **任何档**都不规定（实测 `P5` 与 `P16` 两形分岔）。
     /// 函数设计符与「指针指函数」两种都记；后写覆盖先写（实测 `P19`/`P22` 的伴句都点最近那一枚）。
     d1012_decls: HashMap<String, (Span, u8, bool)>,
-    /// 🔴 `D1012` 的别名那一枚：`typedef void F();` 写下的**无原型**函数类型别名。
-    ///
-    /// 类型本体（`Type::Func`）不带「这枚括号写过参数没有」这一位（`(void)` 与 `()` 都折成
-    /// 空形参表），而 `typedef void F(); F v; v(1);` 宿主不查枚数、`F(void)` 那形要查。
-    /// 旧写法在 `Decl::Var` 那一臂读 `d896_params_unspecified`（上一次 parse_params 的残值）：
-    /// `pr100241-1.c` 里前面那枚带形参的函数定义把它按成 false ⇒ `visitor v;` 被当成
-    /// 「0 个参数的原型」，`v(arg)` 误报 E1202。别名本按名子记下这一位，对象声明读它。
     unspec_func_typedefs: HashSet<String>,
     /// 🔴 `D1024` 的伴句落点账：名子 → 逐枚**形参类型自己**的起点（实测 `void h(int);` 的
     /// «expected ‘int’ …» 落 `int` 那一枚 token；`void h(int a){}` 的定义臂同样落类型不落名子）。
@@ -1565,8 +1557,6 @@ impl<'a> Parser<'a> {
         // 🔴 `D861` 读者（typedef 臂）：`typedef int IA[];` 写下的那枚空括号进名册 ⇒
         // `sizeof (IA)` 才认得出这是不完整类型（实测 T6/U11/Y4 三形 gcc 都 `rc=1` 不落产物）。
         self.d861_record_written_unsized(&name.name, &ty, false);
-        // 🔴 `D1012` 别名那一枚：记下「这枚别名指向**无原型**函数类型」。只有刚读过的那枚
-        // 括号写的是空 `()` 才在册；`(void)` 与写了类型清单的都按原型查枚数。
         if matches!(Self::d1012_proto_of(&ty), Type::Func(..)) {
             if self.d896_params_unspecified && !self.opts.is_c23 {
                 self.unspec_func_typedefs.insert(name.name.clone());
@@ -6553,12 +6543,7 @@ impl<'a> Parser<'a> {
                     // int b; {}` 是两条声明，不是 `multiple`）⇒ 先清账再问。
                     self.begin_specifier_run();
                     self.eat_rejected_param_storage_class();
-                    // 🔴 说明符是 **typedef 名**的那一形要先认出来：`typedef struct{…}*t;`
-                    // 之后的 `t a, b;` 里两枚名字**都**是 `t`（指针层长在说明符上，不属于
-                    // 任何一枚声明符）。旧写法把 typedef 自带的那层指针当声明符剥掉 ⇒
                     // `b` 退化成 `struct{…}`，`b->b0` 判成 E1142（`920428-5.c`）；
-                    // `register tree new, old;` 同理（`920428-6.c`）。只有两个记号的前瞻，
-                    // 故存储类/限定符那一格只探一层（K&R 类型表就这几种写法）。
                     let kr_spec_typedef = {
                         let as_td = |t: &Tok| -> Option<String> {
                             if t.kind == TokKind::Ident && self.typedefs.contains_key(&t.text) {
@@ -6603,8 +6588,6 @@ impl<'a> Parser<'a> {
                         .as_ref()
                         .and_then(|n| self.typedefs.get(n).cloned())
                     {
-                        // 说明符本身是 typedef ⇒ 它自带的那一层（指针/数组）不是声明符写的，
-                        // 后续声明符共用它整枚（`t a, b;` 的两个名字都是 `t`）。
                         Some(tt) => {
                             let q = QualType::new(tt);
                             (q.base, q.quals)
@@ -6622,12 +6605,6 @@ impl<'a> Parser<'a> {
                     if self.cur.kind == TokKind::LParen && self.peek.kind == TokKind::Star {
                         // 函数指针声明符: type (*name)(params) / type (**name)()
                         self.advance(); // (
-                                        // 🔴 星号要**数准、并且包在外层后缀之外**：`int (**foo)()` 是
-                                        // 「ptr→ptr→func→int」，旧写法先白吃第一枚 `*`（只落一层 `Ptr`）、
-                                        // 再把 `()` 后缀装在指针**里面**，形参成了 `int *(*(*)())` 一族，
-                                        // `callind.c` 的 `(foo)[1]` 因此被判成「函数指针下标」。
-                                        // 装配次序照 C 的声明符规则：括号里那串 `*` 是**最后**套上去的，
-                                        // 而 `()` / `[]` 后缀从里往外先贴到基础类型上。
                         let mut star_count = 0usize;
                         while self.cur.kind == TokKind::Star {
                             self.advance();
@@ -6643,7 +6620,6 @@ impl<'a> Parser<'a> {
                             None
                         };
                         self.expect(TokKind::RParen, "')'");
-                        // `int (*p)[3]`：数组后缀贴在基础类型上，星号仍在外。
                         let mut decl_ty = if self.cur.kind == TokKind::LBracket {
                             self.parse_array_suffix(base_ty.clone())
                         } else {
@@ -7281,8 +7257,6 @@ impl<'a> Parser<'a> {
                 &arr_ty,
                 matches!(self.cur.kind, TokKind::Assign | TokKind::LBrace),
             );
-            // `extern char i[];` 在块作用域里若是同一对象的重复声明，且外层已有
-            // `char i[10]`，则这里继承完整维度（复合类型），否则 `sizeof(i)` 会被误判 E1158。
             if storage.is_extern && matches!(arr_ty, Type::Array(_, ArraySize::Const(0))) {
                 if let Some(prior) = self.prior_complete_array_type(&name_for_decl.name) {
                     arr_ty = prior;
@@ -7418,8 +7392,6 @@ impl<'a> Parser<'a> {
                         Self::declared_void_msg(&name_for_decl.name),
                         sp.clone(),
                     ));
-                    // D719 读者（declared void 那一臂）：gcc 在这一臂**两句都交**
-                    //（实测 register void v; 同位两句）⇒ 交完本句还要问那一问。
                     let d719_void_asm2 =
                         self.skip_asm_label().is_some() || pre_attrs.register_name.is_some();
                     self.ask_file_scope_register(
@@ -7954,7 +7926,6 @@ impl<'a> Parser<'a> {
             self.d869_flush_ask(&name.name, &name.span);
         }
 
-        // 逐层**只读 token**（括号 + 可选后缀），型留到最后统一搭：见下面那一段。
         let layer_count = star_stack.len();
         let mut layer_params: Vec<Option<Vec<Type>>> = Vec::with_capacity(layer_count);
         for i in 0..layer_count {
@@ -7993,12 +7964,6 @@ impl<'a> Parser<'a> {
             outer_params = Some(params.iter().map(|p| p.ty.clone()).collect());
         }
 
-        // 按 chibicc `declarator`/`type_suffix` 的次序**从基类型往外**搭：
-        // 最外层那一枚后缀（`(float)`）先落到基类型上，再逐层「包 Ptr（该层的 `*`）→
-        // 该层括号的后缀」。旧写法把每枚后缀挂到「当时已搭好的整条型」上（从最内层
-        // 往外走），嵌套两层以上就把后缀的层序倒过来了：`void (*(*x)(void))(float)`
-        // 的 `(void)` 与 `(float)` 互换，型成了 `void (*)(float)` 套 `void (*)(void)` 以外
-        // 还多一层 `Ptr`（gcc-torture `compile/pr43635.c` 的返回型不符就是这一条）。
         fn qparams(ps: Vec<Type>) -> Vec<crate::ast::QualType> {
             ps.into_iter().map(|t| t.into()).collect()
         }
@@ -8006,10 +7971,6 @@ impl<'a> Parser<'a> {
         if let Some(ps) = outer_params {
             final_ty = Type::Func(Box::new(final_ty.into()), qparams(ps));
         }
-        // `star_stack` 里只记了「继续 `(*(`」那几层；最外那一枚 `*` 是 caller 先吃掉的
-        // （`parse_func_ptr_inner` 入口的 `( *`），所以星号总数 = `layer_count + 1`。
-        // 自外向内走：先落该圈括号的后缀 `S_i`（比本圈的 `*` 更靠外，落在它所包的型上），
-        // 再包本圈的 `*`。
         for i in (0..=layer_count).rev() {
             if i < layer_count {
                 if let Some(ps) = layer_params.get(i).cloned().flatten() {
@@ -8190,7 +8151,6 @@ impl<'a> Parser<'a> {
             // 需要构造 Ptr(Array(ty, N))
             let mut decl_ty = if !array_sizes.is_empty() {
                 let mut base = ty.clone();
-                // 🔴 `D869` 判据（括号 declarator 内层那一圈）：只读**逐圈**旗，折叠不动。
                 let d869_flags = self.d869_take_dim_flags(array_sizes.len());
                 self.d869_note_unsized_element(&base, &array_sizes, &d869_flags, true);
                 for sz in array_sizes.into_iter().rev() {
@@ -8708,7 +8668,6 @@ impl<'a> Parser<'a> {
                 params.iter().map(|p| p.ty.clone().into()).collect(),
             );
             let mut ptr_ty = Type::Ptr(Box::new(func_ty.into()));
-            // 🔴 `D869` 判据（函数指针数组那一圈）：只读**逐圈**旗，折叠不动。
             let d869_flags = self.d869_take_dim_flags(array_sizes.len());
             self.d869_note_unsized_element(&ptr_ty, &array_sizes, &d869_flags, true);
             for sz in array_sizes.into_iter().rev() {
@@ -8779,7 +8738,6 @@ impl<'a> Parser<'a> {
         let mut ptr_ty = if !outer_array_sizes.is_empty() {
             // 先构造内层数组类型: Array(ty, N1, N2, ...)
             let mut inner_ty = ty;
-            // 🔴 `D869` 判据（括号里内层数组那一圈）：只读**逐圈**旗，折叠不动。
             let d869_flags = self.d869_take_dim_flags(outer_array_sizes.len());
             self.d869_note_unsized_element(&inner_ty, &outer_array_sizes, &d869_flags, true);
             for sz in outer_array_sizes.into_iter().rev() {
@@ -9510,12 +9468,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    // 🔴 `D869` 的发射位：主句复用 🟢 `D685` 那一句的**同一座**（同码 `E0037`、同一份抄本），
-    // 元素那一枚名字按 🟢 `D861` 的 `d861_size_spelling` 拼 ⇒ `int[]`；伴句是新的一枚码 `N0004`，
-    // 落点与主句同位。**名字位由读者给**（`d869_pending` 那一格把「哪一枚声明符」留给读者答）。
-    // 名字为空 ⇒ 交宿主那句**没有** «of ‘%qE’» 的臂（实测 `typeof(int[2][]) x;` ⇒ «declaration of
-    // multidimensional array must have bounds for all dimensions except the first»）。
-
     // ============ 🔴 `D1009`：`[*]` 数组形参（C99 6.7.5.2p4）============
 
     /// 🔴 `D1009` 语法座（全站唯一认 `[*]` 的一格；真源 `gcc/c/c-parser.cc:5046` 的两枚 lookahead
@@ -9929,9 +9881,7 @@ impl<'a> Parser<'a> {
     /// `D789`：`var_alignments` 是层栈，只认「当前仍在作用域栈上的最近一层」；一层都看不见就
     /// 交回 `AlignofExpr` 按类型天然对齐算（`char` ⇒ 1），不许拿已出块的同名声明顶替。
     fn d870_fold_alignof_operand(&mut self, e: Expr, sp: Span) -> Expr {
-        // 🔴 前向声明在前、`struct _foo { ... }` 在后：对象名绑定的是声明那一刻冻结的
-        // **空壳**记录（`align()` 只读得到 1）⇒ 先按 tag 回查最新定义，补全了就折成
-        // 字面量；仍空壳则原样交给 `AlignofExpr`（`20001109-1.c`/`-2.c` 实测 gcc 答 4）。
+        // 20001109-1.c/-2.c: 实测 gcc 对 __alignof__ 答 4
         let raw = e.ty();
         if Self::d870_open_tag(&raw) {
             let late = self.resolve_type_latest_deep(&raw);
@@ -9972,7 +9922,6 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// 类型里是否还挂着**前向声明**那枚空壳记录 tag（`Type` 是冻结值，补全不回头改它）。
     fn d870_open_tag(ty: &Type) -> bool {
         match ty {
             Type::Struct(name, f, ..) | Type::Union(name, f, ..) => {
@@ -10510,11 +10459,7 @@ impl<'a> Parser<'a> {
             seen.push(name.clone());
             unresolved.push((name.clone(), use_sp.clone()));
         }
-        // GNU C：嵌套函数可以 `goto` 外层函数的 label（`__label__` 只是把名字声明成本地的），
-        // 而外层那句 `l:` 完全可以写在内层函数体之后 ⇒ 内层结算时把未决的「用到」交给外层帧，
-        // 统一报到最外层函数末尾（实测 nestfunc-5/6、pr24135、pr51447、920415-1 一族）。
         if let Some(parent) = self.d911_labels.last_mut() {
-            // unresolved 本身是「使用顺序的倒序」；倒着压回父帧，父帧再 `.rev()` 才不翻序。
             for (name, sp) in unresolved.into_iter().rev() {
                 parent.1.push((name, sp));
             }
@@ -10529,9 +10474,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// 同一对象**此前**那一枚完整数组类型（C11 6.2.7p3 的复合类型）：块作用域里重复声明
-    /// 外层已有的 `char i[10]` 写成 `extern char i[];` 时，类型仍是 `char[10]`，于是紧随的
-    /// `sizeof(i)` 不该报 `E1158`（`20001018-1.c` 实测）。
+    // `sizeof(i)` 不该报 `E1158`（`20001018-1.c` 实测）
     fn prior_complete_array_type(&self, name: &str) -> Option<Type> {
         for t in [self.locals.get(name), self.globals.get(name)] {
             if let Some(Type::Array(_, ArraySize::Const(n))) = t {
@@ -10630,8 +10573,7 @@ impl<'a> Parser<'a> {
         }
         if let (Type::Array(ea, sa), Type::Array(eb, sb)) = (prev, new) {
             let open = |s: &ArraySize| matches!(s, ArraySize::Const(0));
-            // 变长维的**界表达式**不是类型身份（`ArraySize::Var` 连自己都不 `==`）：
-            // gcc 只要求元素类型一致（C11 6.7.6.2p6；`20010202-1.c`/`pr77754-5.c`）。
+            // gcc 只要求元素类型一致（C11 6.7.6.2p6；`20010202-1.c`/`pr77754-5.c`）
             let vm = |s: &ArraySize| matches!(s, ArraySize::Var(_));
             if (open(sa) || open(sb) || vm(sa) || vm(sb))
                 && !self.d896_conflicting(&ea.base, &eb.base)
@@ -10639,8 +10581,7 @@ impl<'a> Parser<'a> {
                 return false;
             }
         }
-        // 形参里那一层指针：`char (*m)[n]` 在原型与定义各写一遍 `n`，是两枚不同的 `Ident`，
-        // 判据得把指针钻下去才摸得到上面那条变长维规则（`20010202-1.c` 实测）。
+        // 判据得把指针钻下去才摸得到上面那条变长维规则（`20010202-1.c` 实测）
         if let (Type::Ptr(a), Type::Ptr(b)) = (prev, new) {
             if a.quals == b.quals
                 && a.addr_space == b.addr_space
@@ -10649,10 +10590,7 @@ impl<'a> Parser<'a> {
                 return false;
             }
         }
-        // 🔴 `D1034`（透明联合体那一半）：形参写的是 `__attribute__((transparent_union))`
-        // 的联合体时，gcc 认它与**首成员类型**同一 ⇒ 原型一边写联合体、定义一边写
-        // `const struct sockaddr *` 照收（`pr34885.c` 的 `sendto`、`pr46866.c` 同形）。
-        // 指针层的 `restrict` 不参与这一比：实测 gcc 对首成员带 `__restrict` 也照收。
+        // `const struct sockaddr *` 照收（`pr34885.c` 的 `sendto`、`pr46866.c` 同形）
         for (u, o) in [(prev, new), (new, prev)] {
             if let Type::Union(_, fields, ..) = u {
                 if self
@@ -10673,7 +10611,6 @@ impl<'a> Parser<'a> {
         true
     }
 
-    /// 把 `restrict` 从各层指针/数组上擦掉（透明联合体的首成员比对不看它）。
     fn d1034_no_restrict(ty: &Type) -> Type {
         let strip = |q: &QualType| QualType {
             base: Self::d1034_no_restrict(&q.base),
@@ -12010,9 +11947,7 @@ impl<'a> Parser<'a> {
         };
         // `D827`：边界折得出定长、但折的过程里吃了一枚**址常量** ⇒ gcc 挑完边界仍只 pedwarn。
         // 折出来的那一枚长度写回类型 ⇒ 布局按它算（实测 `arr[(long)&g ? 2 : 3]` gcc 的 `arr` 是 8 字节）。
-        // 借 `self.d827_defined` 的只读视图即可：`ty` 借的是 `d`（不在 `self` 里），
         // 两者不冲突。旧写法每枚声明克隆一整张名册 —— `limits-externalid.c`
-        // （10^5 枚文件作用域声明）因此是 O(n²) 次字符串克隆，编译 >5 分钟。
         let mut d827_folded = 0usize;
         Self::d827_fold_dims(ty, &self.d827_defined, &mut d827_folded);
         for _ in 0..d827_folded {
@@ -12217,9 +12152,6 @@ impl<'a> Parser<'a> {
             Self::d763_align_landing(sp),
         ));
     }
-
-    // `D767`：`_Alignas` 的**索取值**那一枚载体只在这里被写（`__attribute__((aligned(N)))` 与
-    // `__declspec(align(N))` 都不喂它 —— 实测 gcc 的降位那一问只看 `_Alignas` 与天然对齐）。
 
     /// `D783`：这一枚 token 是不是 `_Alignas(...)` / `alignas(...)`。判据只此一处 —— 说明符循环的
     /// 两圈与 typedef 名之后那一圈都读它，两种拼法不会在一处认、另一处不认（`alignas` 只在 C23 模式：
@@ -12481,9 +12413,6 @@ impl<'a> Parser<'a> {
         let scope_id = self.locals.cur_id();
         for d in decls {
             if let Decl::Var(v) = d {
-                // 🔴 前向声明那一枚记录：这份 `Type` 是**空壳**（字段与对齐都还没有），补全
-                // 也不会回头改它 ⇒ 记下来的是一枚错值。不记账，读侧就退回按 tag 回查最新
-                // 定义那条路（`20001109-1.c` 的 `__alignof__ (bar)`；实测 gcc 补全后答 4）。
                 if v.alignment.is_none() && Self::d870_open_tag(&v.ty) {
                     continue;
                 }
@@ -12638,9 +12567,6 @@ impl<'a> Parser<'a> {
         }
         // 界（实测 `b/c1.sh` 的 B13/B14）：**块作用域**里的记录成员带变长边界 gcc 照收（`rc=0` 落产物），
         // 那句只在**文件作用域**问 ⇒ 与 🟢 `D746` 的「块作用域的 VLA 是合法扩展，不许一起拒」同一条界。
-        // 函数**形参表**里写的记录也一样：`void g(int n, struct S { int a[n]; } *p)` 是
-        // 文件作用域的函数原型，但 gcc 照收（VLA 成员这条扩展只对「真正落在文件作用域的
-        // 变量」问）⇒ 形参表深度 > 0 时与块作用域同一条界。
         if self.in_function || self.d1009_parm_scope > 0 {
             return;
         }
@@ -12770,8 +12696,6 @@ impl<'a> Parser<'a> {
     /// 都从这一位过，实测 `G7` `int v[2];` 与 `G9`/`G10` 的函数原型/定义都不在声明符那一条臂上落笔）。
     /// 种类按 `Decl` 的形状分；`definition` 与 `declaration` 按「带不带初值 / 有没有函数体」分
     /// （实测 `G1` 带初值、`G2`/`G10` 有函数体 ⇒ `previous definition`；`E2`/`G7`/`G9` 没有 ⇒ `declaration`）。
-    /// GNU89 语义下 `inline` / `extern inline` 的定义只是内联副本，不落外部定义
-    /// （`-fgnu89-inline`；`static inline` 仍是普通定义）。
     fn gnu89_inline_only_decl(&self, f: &FuncDecl) -> bool {
         self.opts.gnu89_inline && f.is_inline && !f.is_static
     }
@@ -15326,10 +15250,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 let ty = self.resolve_type_latest(&ty);
-                // 🔴 `D1012` 读者（说明符那一臂）：别名指向函数类型时，把「这枚别名写没写
-                // 原型」这一位带进本枚声明。对象声明自己没有形参表，`Decl::Var` 那一臂读的
                 // `d896_params_unspecified` 会是上一枚 parse_params 的残值（`pr100241-1.c`
-                // 的 `visitor v; v(arg);` 因此被当成 0 参数原型而误报 E1202）。
                 if matches!(Self::d1012_proto_of(&ty), Type::Func(..)) {
                     self.d896_params_unspecified =
                         self.unspec_func_typedefs.contains(&d1012_td_name);
@@ -16436,7 +16357,6 @@ impl<'a> Parser<'a> {
                 for _ in 0..ptr_depth {
                     ty = Type::Ptr(Box::new(ty.into()));
                 }
-                // 🔴 `D869` 判据（成员位的指针层那一圈）：只读**逐圈**旗，折叠不动。
                 let d869_flags = self.d869_take_dim_flags(array_sizes.len());
                 self.d869_note_unsized_element(&ty, &array_sizes, &d869_flags, true);
                 for sz in array_sizes.into_iter().rev() {
@@ -16449,7 +16369,6 @@ impl<'a> Parser<'a> {
                 if !outer_array_sizes.is_empty() {
                     // 先构造内层数组类型: Array(spec, N1, N2, ...)
                     let mut inner_ty = spec;
-                    // 🔴 `D869` 判据（成员位括号内层那一圈）：只读**逐圈**旗，折叠不动。
                     let d869_flags = self.d869_take_dim_flags(outer_array_sizes.len());
                     self.d869_note_unsized_element(
                         &inner_ty,
@@ -16463,7 +16382,6 @@ impl<'a> Parser<'a> {
                     // 然后构造指针类型: Ptr(inner_array)
                     let mut ty = Type::Ptr(Box::new(inner_ty.into()));
                     // 最后处理 (*name[N]) 形式的内层数组
-                    // 🔴 `D869` 判据（成员位 (*name[N]) 那一圈）：只读**逐圈**旗，折叠不动。
                     let d869_flags = self.d869_take_dim_flags(array_sizes.len());
                     self.d869_note_unsized_element(&ty, &array_sizes, &d869_flags, true);
                     for sz in array_sizes.into_iter().rev() {
@@ -16472,7 +16390,6 @@ impl<'a> Parser<'a> {
                     ty
                 } else {
                     let mut ty = Type::Ptr(Box::new(spec.into()));
-                    // 🔴 `D869` 判据（成员位括号指针那一圈）：只读**逐圈**旗，折叠不动。
                     let d869_flags = self.d869_take_dim_flags(array_sizes.len());
                     self.d869_note_unsized_element(&ty, &array_sizes, &d869_flags, true);
                     for sz in array_sizes.into_iter().rev() {
@@ -17115,9 +17032,6 @@ impl<'a> Parser<'a> {
                         Some(w.clamp(0, u32::MAX as i128) as u32)
                     }
                 };
-                // 位宽后面也允许再来一串属性：`unsigned long whole:32 __attribute__ ((packed));`
-                // （`bf-pack-1.c`）—— 与声明符后那一圈同一走法（同一枚 skip 读手），
-                // 吃过之后 D976 才不会把这串属性当成「裸名字」判 E1191。
                 let (bw_aligned, bw_packed) = self.skip_attributes_extract_aligned();
                 let field_aligned = match bw_aligned {
                     Some(a) => Some(a),
@@ -19181,9 +19095,6 @@ impl<'a> Parser<'a> {
                     let _hi = self.parse_expr();
                 }
                 let _ = self.expect(TokKind::Colon, "':'");
-                // C 语义：`case 2: case 3: stmt;` 里前一枚标签的体就是紧随其后那条语句。
-                // 它也可能出现在 `if (d) case 2: case 3: f ();` 这种嵌套位置（pr87468）——
-                // 链上后续标签仍属同一层 switch，必须就地读掉，否则外层块会把它判成出格。
                 if matches!(self.cur.kind, TokKind::KwCase | TokKind::KwDefault) {
                     return self.parse_stmt();
                 }
@@ -20981,9 +20892,6 @@ impl<'a> Parser<'a> {
             .insert(name.to_string(), (sp.clone(), proto, variadic));
     }
 
-    /// 「这一枚类型折到函数本体那一层」：函数设计符直接用，指针指到的取所指。
-    /// 🔴 `D1012`：折到函数本体后，**返回类型**是不是一条 `Ptr*→Func` 链（嵌套函数指针声明符
-    /// 才有的形）。`d1012_arity_clash` 拿它认出「型层序不可靠」的那一形，免按假枚数发主句。
     fn d1012_ret_is_funcptr(ty: &Type) -> bool {
         let Type::Func(ret, _) = Self::d1012_proto_of(ty) else {
             return false;
@@ -21076,11 +20984,7 @@ impl<'a> Parser<'a> {
         let Type::Func(_, ps) = Self::d1012_proto_of(&callee.ty()) else {
             return None;
         };
-        // 被调那一层**返回的又是函数（指针）**、且不是名字设计符 ⇒ 这是嵌套括号声明符
         // （`compile/pr43635.c` 的 `void (*(*x)(void))(float); (*x)();`）。这一形的声明符
-        // 层序本站还没按 chibicc「后缀先于内层声明符」重建（`x` 的型多出一层 `Ptr`，
-        // `(void)` 与 `(float)` 两枚后缀挂错了层），`ps.len()` 会多算一层 ⇒ 宿主零句、
-        // 本站会误报 E1202。既然型本身不对，就不拿它当枚数尺。
         if !designator && Self::d1012_ret_is_funcptr(&callee.ty()) {
             return None;
         }
@@ -21386,8 +21290,6 @@ impl<'a> Parser<'a> {
                 };
                 (format!("passing argument {n} of ‘{name}’ {kind} [{tag}]"), fix)
             };
-            // `-fpermissive` 与 gcc 14 起「升级为硬错」的那一族同义：int-conversion /
-            // incompatible-pointer-types 两枚 permerror 降到 warning 后继续出产物。
             if perm && (self.opts.c89_mode || self.opts.permissive) {
                 self.diags
                     .push(Diagnostic::warn("W1002", msg.clone(), at.clone()));
@@ -24848,8 +24750,6 @@ impl<'a> Parser<'a> {
             },
         }
     }
-
-    // _Generic 类型兼容性检查 (C11 6.2.7): 指针按 pointee 匹配，void* 与任意对象指针兼容
 
     /// GCC 扩展「cast to union type」：`(union {…})x` 把 `x` 装进与它同类型的那个
     /// 成员（C 6.5.4 Casting to a union type / GCC 文档：取第一个同类型成员）。
@@ -39207,16 +39107,6 @@ mod tests {
 
     #[test]
     fn d896_a_samename_redeclaration_with_a_conflicting_type_asks_gccs_two_sentences() {
-        // 尺 = gcc 15.3.0 `-std=gnu23` 与 `-std=gnu89` **同读数**（`.work_tmp/st_d896/{forms,forms2,
-        // forms3,forms4,forms5}.tsv` 一百零六形两档逐枚比过）。判据：一枚名子在**同一作用域**里以
-        // **同一种类**重声明而类型不相容。两句：硬错点在这一枚新声明符的标识符上、伴句点在先前那一枚
-        // 名子上。修前 假收非法程序 + 落产物 的有 H1/H2/H5/H7/H8/H16/H17/H18/J1/J2/J11/J13/J14/J15/
-        // J16/J21/J23/J24/K3/K4/K5/K6/K13/K15/K16/K18/K20/L7/L11/N7/N8/N9/N11/N12/N13 那一族
-        // （`int v; int v[2];` 交 `rc=0` 落产物、`typedef int T; typedef long T;` 静默换账），
-        // 交旧句 `conflicting types for redeclaration of 'X'` 而没有 `; have ‘…’` 也没有伴句的有
-        // 其余各形 ⇒ 码、抄本、落点、伴句四面都换。
-        // 账按实测读**两枚**：对象/函数比**主账**（同一作用域第一枚，P1/Q5 两轮都点 1:5），
-        // typedef 比**最新一枚**（P4 第二轮点 1:29 的 ‘T’ {aka ‘long int’}）。
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let (_program, diags) = super::parse_with_opts(
                 src.as_bytes(),
@@ -39519,13 +39409,6 @@ mod tests {
 
     #[test]
     fn d896_compatible_redeclarations_and_shadowing_ask_nothing() {
-        // 三面都不问（每一面都有实测的形）：①**相容**——同类型（`H15`/`N4`/`N5`/`N6`）、初值与暂定
-        // 定义来回（`J17`/`J18`）、数组只有一边写下边界（`H9`/`H10`/`K9`/`K10`/`L6`）、同 tag 而
-        // 任一方不完整（`K11`/`L10`）、空括号与 `(void)` 折成一枚（`J10`/`J12`/`J22`/`N3`）；
-        // ②**遮蔽**——更里一层作用域的同名（`J3`/`J4`/`N2`）；③**别的名词空间**（`L1`/`L4` 的
-        // typedef 名、`N14` 的 struct/union 同 tag —— 那一族问的是 tag，归 ⚪ `D907`）。
-        // 交别句的形（`H6`/`J19`/`J20` 的 `redefinition`、`J5`/`J6`/`L8`/`L9` 的
-        // `conflicting type qualifiers`、`J8`/`J9` 的 static 那一族）不在本表里 ⇒ 各有各的户头。
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let (_program, diags) = super::parse_with_opts(
                 src.as_bytes(),
@@ -39676,9 +39559,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D897` 的正面本：语句位的 `名子 :` 是 label，就算这枚名子是 typedef 名（数组/函数指针
-    /// typedef 也一样）⇒ 一句都不许多。每一形都是同尺实测 `gcc rc=0` **落产物**
-    /// （`.work_tmp/st_d897/forms.tsv`，两档逐枚同读；修前两档**各 15 形** `rc=1` 不落产物）。
     fn d897_a_label_at_statement_position_is_not_a_declaration() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let (_program, diags) = super::parse_with_opts(
@@ -39726,9 +39606,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D897` 的邻居本：把 label 让给语句位**不许**动到另外三面 —— ①值位的 typedef 名仍由
-    /// 🟢 `D862` 那句答（`D1`，实测两档逐字同、同列）；②种类换了仍由 🟢 `D895` 那两句答（`C1`：
-    /// `typedef int T; int T(void){…}`）；③写成声明仍是指声明（`D2` 零句）。
     fn d897_the_value_slot_and_the_cross_kind_pair_stay_put() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let (_program, diags) = super::parse_with_opts(
@@ -39775,8 +39652,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D897` 的形状本：让路只在一处（`is_decl_start` 的那一枚闸），label 臂仍是 `parse_stmt`
-    /// 唯一读 `Ident :` 的地方，且本座一个新码都不引入（残差各有户头：⚪/🔴 见账本行）。
     fn d897_one_guard_one_label_arm_and_no_new_code() {
         let code = include_str!("parser.rs")
             .split("\n#[cfg(test)]")
@@ -39806,9 +39681,6 @@ mod tests {
             1,
             "D897: `Ident :` 的读者只有 `parse_stmt` 那一枚 label 臂"
         );
-        // 这三句在 🟢 `D897` 那一站**不许由本座造**（那时 label 名册还没有，实测三句一处也没有）；
-        // 🔴 `D860`/🔴 `D911`/🔴 `D912` 那一站把它们各自落在一位上 ⇒ 这里的钉法从「零句」换成
-        // 「每句一份抄本、一座」，`D897` 的闸不参与造句。
         for (one, want, seat) in [
             ("duplicate label", 1, "self.d911_note_label_def("),
             ("used but not defined", 1, "self.d911_finish_label_frame();"),
@@ -39827,10 +39699,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D860`/🔴 `D911`/🔴 `D918` 的正面本：label 名册该问的**逐枚各一句**，整串与落点按实测钉。
-    /// 期望串由同一把尺量出（`.work_tmp/st_d911/forms.tsv`，两档逐枚同读）。句子文本两侧逐字同；
-    /// 列是本站的落点 —— gcc 在「用到与函数定义写在同一行」时把落点折回函数起点（⚪ `D915`）。
-    /// `U2` 那一形钉的是**顺序**：使用顺序的倒序（`goto lab3; goto lab2;` ⇒ 先 `lab2` 再 `lab3`）。
     fn d860_the_label_roster_asks_the_measured_sentences() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let (_program, diags) = super::parse_with_opts(
@@ -39934,10 +39802,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D860`/🔴 `D911`/🔴 `D918` 的反面本：名册**不许**多问的那几面 —— 定义在后的 `&&lab2`（`U5`）、
-    /// 块里用到块外定义（`U7`）、`return` 之后（`U8`）、只定义没用到（`U9`）、两枚函数同名互不见
-    /// （`D3`/`D6`）、switch 体内的嵌套块不算出格（`S3`/`S4`）、语句表达式 `({...})` 里的 label 算
-    /// 外层函数那一本（`L1`/`L2`）。交别句的形不在本表（各有各的户头）。
     fn d860_the_label_roster_asks_nothing_for_legal_labels() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let (_program, diags) = super::parse_with_opts(
@@ -39971,10 +39835,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D860`/🔴 `D911`/🔴 `D918` 的形状本：三枚座位各一处、四枚码各一处分配、
-    /// 伴句仍复用 🟢 `D895`/🟢 `D896` 那一份 `E1167` 抄本（本站不另立第二份 ⇒ 四位读者：
-    /// 🟢 `D895` 的跨种类、🟢 `D896` 的同种类冲突、🟢 `D911` 的 duplicate label、
-    /// 🔴 `D899` 的顶层限定符）。
     fn d860_one_roster_three_seats_and_four_codes() {
         let code = include_str!("parser.rs")
             .split("\n#[cfg(test)]")
@@ -39999,8 +39859,6 @@ mod tests {
             ("duplicate label", 1),
             ("used but not defined", 1),
             ("not within a switch", 2),
-            // 伴句抄本 `d895_previous_note(&prev, name)` 五位读者（🟢 D895/D896/D911/D899/D900）；
-            // 🟢 `D901` 的第六位读者传的是**挪过落点的那一枚**（`&p2`），另钉一行。
             ("d895_previous_note(&prev, name)", 5),
         ] {
             assert_eq!(
@@ -40012,9 +39870,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D901` 的正面本：只有一边写 `static` ⇒ 那两句（`non-static …`／`static …`），
-    /// 伴句仍复用 🟢 `D895` 那份 `E1167`。期望串逐枚由宿主 gcc 15.3.0 量得
-    /// （`.work_tmp/st_d901/forms.tsv`，两档同读）。
     fn d901_storage_class_conflict_asks_gccs_two_sentences() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let (_program, diags) = super::parse_with_opts(
@@ -40083,7 +39938,6 @@ mod tests {
                 "D901: 那两句整串钉: {src}"
             );
         }
-        // 连问两句、伴句跟着挪（实测 `S15`：第二句的伴句点中间那一枚 1:19）。
         assert_eq!(
             read("static int v; int v; static int v;"),
             vec![
@@ -40097,8 +39951,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D901` 的反面本：同一边写 `static`（或都不写）不问；`extern` 接在 `static` 后面不问
-    /// （实测 `S3`）；块作用域的遮蔽不算同一格（`S11`/`S12`）；两枚定义时让位给 🟢 `D900`（`S7`）。
     fn d901_same_storage_extern_and_shadowing_ask_nothing() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let (_program, diags) = super::parse_with_opts(
@@ -40135,8 +39987,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D901` 的形状本：两枚码各一处分配、两句各一份抄本、那一臂在本座里一位、
-    /// 存储类那张账一个变更点。
     fn d901_two_codes_one_change_point_and_the_roster_always_moves() {
         let code = include_str!("parser.rs")
             .split("\n#[cfg(test)]")
@@ -40153,7 +40003,6 @@ mod tests {
             ("declaration of ‘{}’ follows non-static declaration", 1),
             ("declaration of ‘{}’ follows static declaration", 1),
             ("&mut self.d901_main_static,", 1),
-            // 名册读**两次**：写之前读先前那一位（🔴 `D924`/`D923` 的沿用那一格），问之前再读一次。
             ("d936_pick(&self.d901_main_static,", 2),
             ("d895_previous_note(&p2, name)", 1),
         ] {
@@ -40166,10 +40015,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D929` 的正面本：同一作用域里一枚 tag 名换了种类 ⇒ 一句
-    /// `‘X’ defined as wrong kind of tag`，落点在**这一枚出现的名子**。句面与列号逐枚由宿主
-    /// gcc 15.3.0 量得（`.work_tmp/st_d929/after_forms_gnu23.txt` 等，两档同读）。
-    /// 只筛这一枚码的句子 ⇒ 同形里别的问句（🟢 `D902`/🔴 `D921` 那几对）不参与本断言。
     fn d929_a_tag_defined_with_another_kind_asks_the_measured_sentence() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let (_program, diags) =
@@ -40221,8 +40066,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D929` 的反面本：同种类不算换种类、分作用域不算同一格、匿名 tag 不问
-    /// —— 八形（同种类三、分作用域四、匿名一）两档 gcc 全收 ⇒ 本站一枚都不许多问。
     fn d929_the_same_kind_and_a_different_scope_ask_nothing() {
         let read = |src: &str| -> Vec<String> {
             let (_program, diags) =
@@ -40249,11 +40092,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D921` 正面本·gnu23 那一档：本站电池的117 形逐枚抄本（(种类, 行, 列, 文本)）。
-    /// 抄本全部按宿主 gcc 15.3.0 现量（`.work_tmp/st_d921/after_forms*_gnu23.txt` 的 SAME 行，
-    /// 生成器 `.work_tmp/st_d921/gen_books.py`）——tag 那一问、枚常量那一问（同 ⚪ `D910` 的体内重名）、
-    /// 与「不问」的那一面都按同一枚尺钉；差文残两形（底层类型一致 ⇒ 新户头 ⚪ `D930`；
-    /// 枚常量被对象占名之后再重定义 ⇒ 新户头 ⚪ `D931`）不在本册，按台账各归自家。
     fn d921_the_enum_faces_in_the_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -41693,11 +41531,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D921` 正面本·gnu89 那一档：本站电池的116 形逐枚抄本（(种类, 行, 列, 文本)）。
-    /// 抄本全部按宿主 gcc 15.3.0 现量（`.work_tmp/st_d921/after_forms*_gnu89.txt` 的 SAME 行，
-    /// 生成器 `.work_tmp/st_d921/gen_books.py`）——tag 那一问、枚常量那一问（同 ⚪ `D910` 的体内重名）、
-    /// 与「不问」的那一面都按同一枚尺钉；差文残两形（底层类型一致 ⇒ 新户头 ⚪ `D930`；
-    /// 枚常量被对象占名之后再重定义 ⇒ 新户头 ⚪ `D931`）不在本册，按台账各归自家。
     fn d921_the_enum_faces_in_the_pre_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -43794,10 +43627,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D921` 形状本：座位两处（tag 的开/收）+ 一枚读者、四句各一份抄本、四枚新码各一处分配；
-    /// 伴句复用 🟢 `D895`/`D900` 那一份 `previous … with type …` 与 🟢 `D902` 那一份
-    /// `originally defined here` ⇒ 一枚码一处分配、一句一抄本。旧那一句 `duplicate enum member`
-    /// （`E0005`，⚪ `D910` 记的「那句不是本站那句」）整枚作废 ⇒ 钉 0 处。
     fn d921_two_seats_four_codes_and_shared_note_copies() {
         let code = include_str!("parser.rs")
             .split("\n#[cfg(test)]")
@@ -43828,8 +43657,6 @@ mod tests {
             ("d921_enum_defs.insert(", 1),
             ("self.d921_enum_consts", 2),
             ("duplicate enum member", 0),
-            // 旧「duplicate enum member」那一句（`E0005`）整枚作废；该码现在被
-            // 「overflow in enumeration values」占用（另一句、另一处座位）。
             ("\"E0005\"", 1),
         ] {
             assert_eq!(
@@ -43841,15 +43668,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D925` 正面本·the_c23_mode 那一档：82 形逐枚抄本（(种类, 行, 列, 文本)），抄本全部
-    /// 按宿主 gcc 15.3.0 现量（`.work_tmp/st_d925/now_forms*_gnu23.txt` 的 SAME 行，生成器
-    /// `.work_tmp/st_d925/gen_books.py`）。四格各归三面判据：让路的只有「块作用域里给**函数**
-    /// 写的那一枚声明」（`Z3`/`Z5`/`Z9`～`Z11`/`Z16`～`Z18`/`W9`/`AA1`/`AA5` 一族），对面那一位
-    /// 必须是普通名册里的对象或函数（typedef `W1`/`W2`/`AA9` 与枚常量 `W3`/`W4` 都不接）；
-    /// 嵌套函数（块作用域的函数**定义**）是新实体（`W5`/`W6`/`W8`/`W11`/`X9`/`AA7`）；
-    /// 同一枚块里的两枚照比（`W12`/`W13`/`AA3`/`AA4`/`AA6` —— 修的正是 `ScopeChain::restore`
-    /// 重发块号那一格：先前一枚块作用域的函数声明过后，同块后续声明就换了一格 ⇒ 四形假收）。
-    /// 本档与另一档**同读**（实测两档逐枚 SAME ⇒ 档位线不在本问）。
     fn d925_the_declaration_scope_faces_in_the_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -43959,15 +43777,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D925` 正面本·the_pre_c23_mode 那一档：82 形逐枚抄本（(种类, 行, 列, 文本)），抄本全部
-    /// 按宿主 gcc 15.3.0 现量（`.work_tmp/st_d925/now_forms*_gnu89.txt` 的 SAME 行，生成器
-    /// `.work_tmp/st_d925/gen_books.py`）。四格各归三面判据：让路的只有「块作用域里给**函数**
-    /// 写的那一枚声明」（`Z3`/`Z5`/`Z9`～`Z11`/`Z16`～`Z18`/`W9`/`AA1`/`AA5` 一族），对面那一位
-    /// 必须是普通名册里的对象或函数（typedef `W1`/`W2`/`AA9` 与枚常量 `W3`/`W4` 都不接）；
-    /// 嵌套函数（块作用域的函数**定义**）是新实体（`W5`/`W6`/`W8`/`W11`/`X9`/`AA7`）；
-    /// 同一枚块里的两枚照比（`W12`/`W13`/`AA3`/`AA4`/`AA6` —— 修的正是 `ScopeChain::restore`
-    /// 重发块号那一格：先前一枚块作用域的函数声明过后，同块后续声明就换了一格 ⇒ 四形假收）。
-    /// 本档与另一档**同读**（实测两档逐枚 SAME ⇒ 档位线不在本问）。
     fn d925_the_declaration_scope_faces_in_the_pre_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -44077,11 +43886,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D925` 形状本：作用域那一格的判据只有**一份**、两名读者（🟢 `D895` 的换种类座与
-    /// 🟢 `D896` 的冲突类型座各读一次入口），本站不另立第三本作用域账；块作用域函数声明的
-    /// 「是不是定义」那一枚旗也从 🟢 `D900` 已有的旗上来（不新造事实）。
-    /// 快照那一格：`snapshot` 交回（层, 号）两本、`restore` 照号还回（不再重发 ⇒ 同一枚块
-    /// 仍是同一枚块），嵌套那一支退回外层函数名 —— 三位各钉一处。
     fn d925_one_shared_judgment_two_entry_guards() {
         let code = include_str!("parser.rs")
             .split("\n#[cfg(test)]")
@@ -44110,18 +43914,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D936` 正面本·the_c23_mode 那一档：29 形逐枚抄本（(种类, 行, 列, 文本)），抄本按宿主
-    /// gcc 15.3.0 现量（`.work_tmp/st_d936/now_forms*_gnu23.txt` 的 SAME 行，生成器
-    /// `.work_tmp/st_d936/gen_books.py`）。三面判据：①块作用域的一枚声明**不许抹掉**文件作用域那一位
-    /// （`R1`/`R2`/`R7`/`S7`/`S11`/`S14`/`S16` 的伴句一律点文件作用域那枚名子）；
-    /// ②**同一枚作用域**里最新的那一枚优先（`S3` 外块两枚相争、伴句点同块那枚而非内块那枚；
-    /// `S9`/`S13` 两枚函数体各写一次 ⇒ 文件作用域再定义时两句都不问）；
-    /// ③**块作用域的函数声明**说的是外面那一枚实体（🟢 `D925` 那一格）⇒ 就地换、不换文件作用域
-    /// 那一位就算少一挪（`Z21` 一族：伴句点块里那一枚 1:33 而不是 1:6）。
-    /// 四本账（种类 `d895_kind`、主账 `d896_main`、顶层 qual `d899_main_quals`、存储类
-    /// `d901_main_static`）一起改成按名逐枚留档 ⇒ 单改一本会漏另一本那句（`S5` 交的是 🟢 `D899`
-    /// 那句、`S8`/`R5` 交的是 🟢 `D896` 那句、`S11`/`R4` 那一问排在 🟢 `D900` 那句之前）。
-    /// 本档与另一档**同读**（两档逐枚 SAME ⇒ 本族没有档位线）。
     fn d936_the_roster_faces_in_the_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -44355,18 +44147,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D936` 正面本·the_pre_c23_mode 那一档：29 形逐枚抄本（(种类, 行, 列, 文本)），抄本按宿主
-    /// gcc 15.3.0 现量（`.work_tmp/st_d936/now_forms*_gnu89.txt` 的 SAME 行，生成器
-    /// `.work_tmp/st_d936/gen_books.py`）。三面判据：①块作用域的一枚声明**不许抹掉**文件作用域那一位
-    /// （`R1`/`R2`/`R7`/`S7`/`S11`/`S14`/`S16` 的伴句一律点文件作用域那枚名子）；
-    /// ②**同一枚作用域**里最新的那一枚优先（`S3` 外块两枚相争、伴句点同块那枚而非内块那枚；
-    /// `S9`/`S13` 两枚函数体各写一次 ⇒ 文件作用域再定义时两句都不问）；
-    /// ③**块作用域的函数声明**说的是外面那一枚实体（🟢 `D925` 那一格）⇒ 就地换、不换文件作用域
-    /// 那一位就算少一挪（`Z21` 一族：伴句点块里那一枚 1:33 而不是 1:6）。
-    /// 四本账（种类 `d895_kind`、主账 `d896_main`、顶层 qual `d899_main_quals`、存储类
-    /// `d901_main_static`）一起改成按名逐枚留档 ⇒ 单改一本会漏另一本那句（`S5` 交的是 🟢 `D899`
-    /// 那句、`S8`/`R5` 交的是 🟢 `D896` 那句、`S11`/`R4` 那一问排在 🟢 `D900` 那句之前）。
-    /// 本档与另一档**同读**（两档逐枚 SAME ⇒ 本族没有档位线）。
     fn d936_the_roster_faces_in_the_pre_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -44618,9 +44398,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D936` 形状本：取名与入账各**一枚抄本**（四本账都走这两名助手，不各立读法）；
-    /// 「在不在文件作用域」那一格全站只留一份（🟢 `D925` 的让路判据同读它）；
-    /// 「是不是一枚新实体」也只一份（四名入账读者同读它）。四本账的字段类型各钉实数。
     fn d936_two_helpers_one_copy_of_the_scope_test() {
         let code = include_str!("parser.rs")
             .split("\n#[cfg(test)]")
@@ -44638,13 +44415,8 @@ mod tests {
             ("fn d936_scope_is_file(", 1),
             ("s.starts_with(\"false|\")", 1),
             ("HashMap<String, Vec<(D895Kind, Span, String, bool, String, Type)>>", 2),
-            // 改钉留痕（🔴 `D919` 站）：这一形状现有**两枚**实例 —— 🟢 `D899` 的对象顶层 qual 名册
-            // 与 🔴 `D919` 的函数返回 qual 名册。同一形状、两枚不同的事实，取名/入账仍走同一对助手
-            // （本枚判据「两枚助手各一枚抄本」一字未动）。
             ("HashMap<String, Vec<(crate::ast::QualifierFlags, String)>>", 2),
             ("HashMap<String, Vec<(bool, bool, String, Span)>>", 1),
-            // 改钉留痕（🔴 `D919` 站）：入账读者现有**五名** —— 本册四本账之外，🔴 `D919` 的
-            // 函数返回 qual 名册也走同一枚「是不是新实体」判据（助手仍只一枚抄本，判据一字未动）。
             ("Self::d936_is_new_entity(kind, &scope, is_definition)", 5),
             ("roster.entry(name.to_string()).or_default().push(entry)", 0),
         ] {
@@ -44657,24 +44429,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D937` 正面本·the_c23_mode：54 形逐枚抄本（(种类, 行, 列, 文本)），抄本按宿主
-    /// gcc 15.3.0 现量（`.work_tmp/st_d937/now_forms*_gnu23.txt` 的 SAME 行，生成器
-    /// `.work_tmp/st_d937/gen_books.py`）。判据四面：
-    /// ①**说明符序列与顺序无关** ⇒ 存储类写在类型说明符**之后**同样吃到
-    ///（`int typedef g;`/`void typedef g;`/`char typedef *q;`/`long typedef long u;`/
-    ///  `int _Thread_local x;`/`int auto x;`/`int static x;`…）；早退的那几个出口
-    ///（`void`/`_Bool`/`char8_t`… 在第二圈里 `break`、tag 与 enum 直接 `return`）也走同一枚读者，
-    /// 出口位在 `parse_decl_specifiers`（只有**声明**那一条路，类型名位 `parse_type` 不走）；
-    /// ②吃到 `typedef` 之后**登记换本账**：名字进 `typedefs` 那本、`Decl::Typedef` 出，
-    /// 对象那两本（`locals`/`globals`）与 `var_quals` 退回去（`U1`..`U16` 那一组按「之后能不能
-    /// 当类型名用」问 —— 只改排水不改登记就是把 typedef 悄悄当对象登记 = 静默错值）；
-    /// ③对象专属那几问在 typedef 位**不问**：🟢 `D712` 的 `storage size of`（`T1`/`T11`/`T17`）、
-    /// 🟢 `D692` 那本同句账（`T9`/`T13`/`B11`）、`void` 那一臂（同一臂还 `return Some(vec![])` ⇒
-    /// 漏斗连一枚 Decl 都收不到）；
-    /// ④推导位那一枚 `auto` 不归这一座（`auto _Thread_local int x;` 走 🟢 `D718` 的早退 ⇒
-    /// 排水在 `decl_auto_type` 那一形**关掉**，否则把后面的类型说明符留在流上多两三句自家话，
-    /// 残差仍记 ⚪ `D722`）。
-    /// 两档**同读**（逐枚 SAME ⇒ 本族没有档位线）。
     fn d937_the_storage_class_after_the_type_faces_in_the_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -44860,24 +44614,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D937` 正面本·the_pre_c23_mode：54 形逐枚抄本（(种类, 行, 列, 文本)），抄本按宿主
-    /// gcc 15.3.0 现量（`.work_tmp/st_d937/now_forms*_gnu89.txt` 的 SAME 行，生成器
-    /// `.work_tmp/st_d937/gen_books.py`）。判据四面：
-    /// ①**说明符序列与顺序无关** ⇒ 存储类写在类型说明符**之后**同样吃到
-    ///（`int typedef g;`/`void typedef g;`/`char typedef *q;`/`long typedef long u;`/
-    ///  `int _Thread_local x;`/`int auto x;`/`int static x;`…）；早退的那几个出口
-    ///（`void`/`_Bool`/`char8_t`… 在第二圈里 `break`、tag 与 enum 直接 `return`）也走同一枚读者，
-    /// 出口位在 `parse_decl_specifiers`（只有**声明**那一条路，类型名位 `parse_type` 不走）；
-    /// ②吃到 `typedef` 之后**登记换本账**：名字进 `typedefs` 那本、`Decl::Typedef` 出，
-    /// 对象那两本（`locals`/`globals`）与 `var_quals` 退回去（`U1`..`U16` 那一组按「之后能不能
-    /// 当类型名用」问 —— 只改排水不改登记就是把 typedef 悄悄当对象登记 = 静默错值）；
-    /// ③对象专属那几问在 typedef 位**不问**：🟢 `D712` 的 `storage size of`（`T1`/`T11`/`T17`）、
-    /// 🟢 `D692` 那本同句账（`T9`/`T13`/`B11`）、`void` 那一臂（同一臂还 `return Some(vec![])` ⇒
-    /// 漏斗连一枚 Decl 都收不到）；
-    /// ④推导位那一枚 `auto` 不归这一座（`auto _Thread_local int x;` 走 🟢 `D718` 的早退 ⇒
-    /// 排水在 `decl_auto_type` 那一形**关掉**，否则把后面的类型说明符留在流上多两三句自家话，
-    /// 残差仍记 ⚪ `D722`）。
-    /// 两档**同读**（逐枚 SAME ⇒ 本族没有档位线）。
     fn d937_the_storage_class_after_the_type_faces_in_the_pre_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -45063,11 +44799,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D937` 形状本：「类型之后的存储类」全站只留**一枚读者**（第一圈的三枚 thread 臂与
-    /// 第二圈、声明出口都交它）⇒ `tls_named_thread` 那一枚拼写位仍一处写（🟢 `D778` 的书同钉）；
-    /// 「换登记」也只留**一枚漏斗**，tag 路径与一般路径两条漏斗共用它；对象那两本的退回、
-    /// 🟢 `D712`/🟢 `D692` 两本 deferred 账的退掉、旗的读写各按实数钉住。
-    /// tag 路径从前那一圈自己吃存储类的臂（🟢 `D820` 的落点）整座删掉 ⇒ 不许留第二圈。
     fn d937_one_reader_one_funnel() {
         let code = include_str!("parser.rs")
             .split("\n#[cfg(test)]")
@@ -45083,8 +44814,6 @@ mod tests {
             ("self.d937_take_scspec_after_type()", 4),
             ("fn d937_take_typedefs(", 1),
             ("self.d937_take_typedefs(ds, storage.is_typedef, storage.scspec_in_error)", 2),
-            // 🔴 `D939` 站按实数重钉：这一枚字面现在**两处** —— `StorageClass` 的那一枚字段
-            // 与漏斗读者的那一枚形参（本站把 `d937_take_typedefs` 的签名换行写了）。
             ("is_typedef: bool,", 2),
             ("is_typedef = true", 2),
             ("storage.is_typedef", 5),
@@ -45104,18 +44833,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D941` 正面本·the_c23_mode：13 形逐枚抄本（(种类, 行, 列, 文本)），抄本按宿主
-    /// gcc 15.3.0 现量（`.work_tmp/st_d937/now_forms_q_gnu23.txt` 的 SAME 行，生成器
-    /// `.work_tmp/st_d937/gen_d941.py`）。判据一格：限定符夹在**已经在第二圈里 `break` 的那几枚
-    /// 类型**（`void`/`_Bool`/`char8_t`/`char16_t`/`char32_t`）与存储类之间时，🟢 `D937` 的排水从前
-    /// 停在限定符上 ⇒ `void const typedef g;`、`void volatile typedef g;`、`_Bool const typedef b;`、
-    /// `void const extern x;` 四形本站过拒（gcc 全 `rc=0` 落产物）。`int`/`long`/`char`/`unsigned`
-    /// 那些**不 `break`** 的类型之后夹限定符（`Q6`/`Q7`/`Q8`）本来同读 ⇒ 本族只补 `break` 那一面。
-    /// 界外三面按现量钉住「不许被这一臂碰到」：`void const v;`（`Q11`，🟢 `D712` 那句）、
-    /// `void const *p;`（`Q10`）、`_Bool const v2;`（`Q12`）、`typedef const void g;`（`Q14`）。
-    /// `restrict` 那一枚**不在这一臂的集合里**（`Q9` ⇒ ⚪/🔴 `D944`：gcc 交 `invalid use of ‘restrict’`、
-    /// 全站没有那座），把它吃进说明符串会把差文变成假收落产物 ⇒ 形状本把那一臂的 token 表钉死。
-    /// 两档**同读** ⇒ 本族没有档位线。
     fn d941_the_qualifier_between_the_type_and_the_storage_class_in_the_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -45172,18 +44889,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D941` 正面本·the_pre_c23_mode：13 形逐枚抄本（(种类, 行, 列, 文本)），抄本按宿主
-    /// gcc 15.3.0 现量（`.work_tmp/st_d937/now_forms_q_gnu89.txt` 的 SAME 行，生成器
-    /// `.work_tmp/st_d937/gen_d941.py`）。判据一格：限定符夹在**已经在第二圈里 `break` 的那几枚
-    /// 类型**（`void`/`_Bool`/`char8_t`/`char16_t`/`char32_t`）与存储类之间时，🟢 `D937` 的排水从前
-    /// 停在限定符上 ⇒ `void const typedef g;`、`void volatile typedef g;`、`_Bool const typedef b;`、
-    /// `void const extern x;` 四形本站过拒（gcc 全 `rc=0` 落产物）。`int`/`long`/`char`/`unsigned`
-    /// 那些**不 `break`** 的类型之后夹限定符（`Q6`/`Q7`/`Q8`）本来同读 ⇒ 本族只补 `break` 那一面。
-    /// 界外三面按现量钉住「不许被这一臂碰到」：`void const v;`（`Q11`，🟢 `D712` 那句）、
-    /// `void const *p;`（`Q10`）、`_Bool const v2;`（`Q12`）、`typedef const void g;`（`Q14`）。
-    /// `restrict` 那一枚**不在这一臂的集合里**（`Q9` ⇒ ⚪/🔴 `D944`：gcc 交 `invalid use of ‘restrict’`、
-    /// 全站没有那座），把它吃进说明符串会把差文变成假收落产物 ⇒ 形状本把那一臂的 token 表钉死。
-    /// 两档**同读** ⇒ 本族没有档位线。
     fn d941_the_qualifier_between_the_type_and_the_storage_class_in_the_pre_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -45240,16 +44945,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D939` 正面本·the_c23_mode：18 形逐枚抄本（(种类, 行, 列, 文本)），抄本按宿主
-    /// gcc 15.3.0 现量（`.work_tmp/st_d937/now_forms_{s,r,p}_gnu23.txt` 的 SAME 行，生成器
-    /// `.work_tmp/st_d937/gen_d939.py`）。判据一枚：说明符串里**写过** `typedef`（串首或串中）而
-    /// 这一枚声明符**带了初值** ⇒ 一句硬错 `typedef ‘X’ is initialized (use ‘__typeof__’ instead)`、
-    /// `rc=1` 不落产物。本站修前这一族被 🟢 `D937` 的排水**读得下来**却照旧走对象路 ⇒ 假收非法程序 +
-    /// 落产物。三面按现量钉：①**逐枚声明符各一句**（`int typedef x = 1, y = 2;` 两句都在 `1:1`）；
-    /// ②落点是**说明符串起点**（实测 `1:1`，与 🟢 `D712` 的「有初值」那一句同一味药）；
-    /// ③交完句这一枚**仍登记成类型**（界外本 `T7` 量过：`int typedef x = 1; x y;` 后半句 gcc 收下）。
-    /// `void typedef v = 1;` 一面：本句优先、🟢 `D712` 那句 `variable ‘v’ has initializer but
-    /// incomplete type` 让位 ⇒ 同一枚声明只交一句。两档**同读** ⇒ 本族没有档位线。
     fn d939_a_declarator_with_an_initializer_under_a_written_typedef_in_the_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -45463,14 +45158,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D939` 界外本·the_c23_mode：这一问的**反面**与**先后**（十形 × 两档，抄本按宿主现量）。
-    /// 反面：`typedef` 写过而声明符**没带**初值 ⇒ 零句（`T3` 串中、`T6` 串首、`T1` `void` 那一臂）；
-    /// `typedef` 写过而带初值的那一枚**不是**这一条声明（`T9`：`typedef int T; T a = 1, b = 2;` 同位两句
-    /// 都不交 —— 同一枚 `T` 在 gcc 那里还是好类型）⇒ 这一问只看**本条声明的说明符串**，不许扫历史。
-    /// 换登记那一面：`T2` 同名两枚 typedef ⇒ 🟢 `D923` 之前那条 `duplicate ‘typedef’` 照交、本句不问；
-    /// `T4` `void typedef g; g *p;` ⇒ 🟢 `D937` 的 void 短路还在；`T8` `typedef int T; typedef int T;`
-    /// 重定义句数不因本枚变。先后：`T5` `void v = 0;`（不带 typedef）照交 🟢 `D712` 那两句 ⇒ 本句抢不得；
-    /// `T7` `int typedef x = 1; x y;` ⇒ 交完本句 `x` **仍登记成类型**（`x y;` 无句）。
     fn d939_the_written_typedef_that_took_no_initializer_and_the_order_faces_in_the_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -45551,16 +45238,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D939` 正面本·the_pre_c23_mode：18 形逐枚抄本（(种类, 行, 列, 文本)），抄本按宿主
-    /// gcc 15.3.0 现量（`.work_tmp/st_d937/now_forms_{s,r,p}_gnu89.txt` 的 SAME 行，生成器
-    /// `.work_tmp/st_d937/gen_d939.py`）。判据一枚：说明符串里**写过** `typedef`（串首或串中）而
-    /// 这一枚声明符**带了初值** ⇒ 一句硬错 `typedef ‘X’ is initialized (use ‘__typeof__’ instead)`、
-    /// `rc=1` 不落产物。本站修前这一族被 🟢 `D937` 的排水**读得下来**却照旧走对象路 ⇒ 假收非法程序 +
-    /// 落产物。三面按现量钉：①**逐枚声明符各一句**（`int typedef x = 1, y = 2;` 两句都在 `1:1`）；
-    /// ②落点是**说明符串起点**（实测 `1:1`，与 🟢 `D712` 的「有初值」那一句同一味药）；
-    /// ③交完句这一枚**仍登记成类型**（界外本 `T7` 量过：`int typedef x = 1; x y;` 后半句 gcc 收下）。
-    /// `void typedef v = 1;` 一面：本句优先、🟢 `D712` 那句 `variable ‘v’ has initializer but
-    /// incomplete type` 让位 ⇒ 同一枚声明只交一句。两档**同读** ⇒ 本族没有档位线。
     fn d939_a_declarator_with_an_initializer_under_a_written_typedef_in_the_pre_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -45774,14 +45451,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D939` 界外本·the_pre_c23_mode：这一问的**反面**与**先后**（十形 × 两档，抄本按宿主现量）。
-    /// 反面：`typedef` 写过而声明符**没带**初值 ⇒ 零句（`T3` 串中、`T6` 串首、`T1` `void` 那一臂）；
-    /// `typedef` 写过而带初值的那一枚**不是**这一条声明（`T9`：`typedef int T; T a = 1, b = 2;` 同位两句
-    /// 都不交 —— 同一枚 `T` 在 gcc 那里还是好类型）⇒ 这一问只看**本条声明的说明符串**，不许扫历史。
-    /// 换登记那一面：`T2` 同名两枚 typedef ⇒ 🟢 `D923` 之前那条 `duplicate ‘typedef’` 照交、本句不问；
-    /// `T4` `void typedef g; g *p;` ⇒ 🟢 `D937` 的 void 短路还在；`T8` `typedef int T; typedef int T;`
-    /// 重定义句数不因本枚变。先后：`T5` `void v = 0;`（不带 typedef）照交 🟢 `D712` 那两句 ⇒ 本句抢不得；
-    /// `T7` `int typedef x = 1; x y;` ⇒ 交完本句 `x` **仍登记成类型**（`x y;` 无句）。
     fn d939_the_written_typedef_that_took_no_initializer_and_the_order_faces_in_the_pre_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -45862,9 +45531,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D939` 形状本：一句一抄本、一枚码一处分配、两位读者共用同一座；
-    /// 读点只有两处（漏斗那一臂 + `void` 那一臂），且都读**本条声明**的两枚账
-    /// （`is_typedef` 与 `scspec_in_error`）⇒ 不许扫历史、不许再立第三枚读点。
     fn d939_one_seat_two_readers_and_the_storage_class_run() {
         let code = include_str!("parser.rs")
             .split("\n#[cfg(test)]")
@@ -45896,13 +45562,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D939` 残面本·the_c23_mode：四形**差文**的落点按本站现量钉住（`.work_tmp/st_d937/now_forms_*` 的
-    /// dcc 侧读数，生成器 `gen_d939_res.py`）—— 这三户本站从前没有座位，先各立一格不许漂：
-    /// `S4` tag 定义先行 ⇒ gcc 坐在 tag 名那一枚 token 上（🔴 `D945`）；`S10` 块作用域同一行前面还有
-    /// 语句 ⇒ gcc 坐在**这一行的第一枚 token** 上（⚪ `D946`）；`R6` 同一行两条形同的声明 ⇒ 第二枚也坐
-    /// 行首（⚪ `D946`）；`S15` `static typedef int s2 = 1;` ⇒ 说明符串自己已经交过
-    /// `multiple storage classes`，本句**不再问**（只一句，落点是 ⚪ `D926` 那一格）。
-    /// 句面与句数按本站读数钉死 ⇒ 摘掉「说明符串有错就不问」那一格会让 `S15` 多交一句、当场红。
     fn d939_the_residual_landing_sites_pinned_by_this_station_in_the_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -45966,13 +45625,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D939` 残面本·the_pre_c23_mode：四形**差文**的落点按本站现量钉住（`.work_tmp/st_d937/now_forms_*` 的
-    /// dcc 侧读数，生成器 `gen_d939_res.py`）—— 这三户本站从前没有座位，先各立一格不许漂：
-    /// `S4` tag 定义先行 ⇒ gcc 坐在 tag 名那一枚 token 上（🔴 `D945`）；`S10` 块作用域同一行前面还有
-    /// 语句 ⇒ gcc 坐在**这一行的第一枚 token** 上（⚪ `D946`）；`R6` 同一行两条形同的声明 ⇒ 第二枚也坐
-    /// 行首（⚪ `D946`）；`S15` `static typedef int s2 = 1;` ⇒ 说明符串自己已经交过
-    /// `multiple storage classes`，本句**不再问**（只一句，落点是 ⚪ `D926` 那一格）。
-    /// 句面与句数按本站读数钉死 ⇒ 摘掉「说明符串有错就不问」那一格会让 `S15` 多交一句、当场红。
     fn d939_the_residual_landing_sites_pinned_by_this_station_in_the_pre_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -46036,24 +45688,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D942` 正面本·the_deduced_type_specifier_written_after_an_eaten_type_in_the_c23_mode：83 形逐枚抄本（(种类, 行, 列, 文本)），抄本按宿主
-    /// gcc 15.3.0 现量（`.work_tmp/st_d937/now_forms_{h,i,j,k,m2,m3,m4}_gnu23.txt` + 机读尺
-    /// `.work_tmp/st_d937/json_d942_{gnu23,gnu89}.jsonl`，生成器
-    /// `.work_tmp/st_d937/gen_d942.py`；gcc 侧读数）。判据一格：`__auto_type` 站在**这一串说明符已经
-    /// 吃过一枚类型**之后的那一格 ⇒ 一句硬错、`rc=1` 不落产物，两句按实测分面：
-    /// ①真类型（`int`/`char`/`void`/`float`/`long double`/`_Bool`）之后 ⇒
-    ///   `two or more data types in declaration specifiers`（`E1184`）；
-    /// ②只剩尺寸/符号词时 ⇒ `both ‘X’ and ‘__auto_type’ in declaration specifiers`（`E1185`），
-    ///   点名的那一枚按实测是 `long`（`is_long > 0`）优先、其次 `short`、再其次 `unsigned`、最后 `signed`
-    ///   （`unsigned short __auto_type` 点 `short`、`long unsigned __auto_type` 点 `long`、
-    ///   `long long __auto_type` 点 `long`）。落点是 `__auto_type` **那一枚 token**（实测 `1:5`/`1:6`/
-    ///   `1:10`/`1:15`/块作用域 `1:19`）⇒ 与 🟢 `D718` 的「整串起点」正好反向。
-    /// 交完句**不进**推导位（`decl_auto_type`/`d718_deduced` 都不写）⇒ 🟢 `D718` 那三臂不跟着问
-    /// （实测 `unsigned __auto_type x;` 与 `… u = 1, v = 2;` gcc 只本句一句）。
-    /// 两枚 `__auto_type` 连写 ⇒ 逐枚各一句（`int __auto_type __auto_type x = 1;` 在 `1:5` 与 `1:17`）。
-    /// 档位线一枚：`bool __auto_type x = 1;` 只在 `gnu23` 同读 ⇒ `gnu89` 那一档 `bool` 不是关键字
-    /// （= 🔴 `D943` 家另一面），故那一形不进正面本。
-    /// 读者尺：只换 `is_c23` 一枚旗，余按 `ParseOptions::default()`（与另两本同一座读者）。
     fn d942_the_deduced_type_specifier_written_after_an_eaten_type_in_the_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -46789,24 +46423,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D942` 界外本·the_plain_deduced_faces_that_stay_outside_this_judgment_in_the_c23_mode：11 形逐枚抄本（(种类, 行, 列, 文本)），抄本按宿主
-    /// gcc 15.3.0 现量（`.work_tmp/st_d937/now_forms_{h,i,j,k,m2,m3,m4}_gnu23.txt` + 机读尺
-    /// `.work_tmp/st_d937/json_d942_{gnu23,gnu89}.jsonl`，生成器
-    /// `.work_tmp/st_d937/gen_d942.py`；gcc 侧读数）。判据一格：`__auto_type` 站在**这一串说明符已经
-    /// 吃过一枚类型**之后的那一格 ⇒ 一句硬错、`rc=1` 不落产物，两句按实测分面：
-    /// ①真类型（`int`/`char`/`void`/`float`/`long double`/`_Bool`）之后 ⇒
-    ///   `two or more data types in declaration specifiers`（`E1184`）；
-    /// ②只剩尺寸/符号词时 ⇒ `both ‘X’ and ‘__auto_type’ in declaration specifiers`（`E1185`），
-    ///   点名的那一枚按实测是 `long`（`is_long > 0`）优先、其次 `short`、再其次 `unsigned`、最后 `signed`
-    ///   （`unsigned short __auto_type` 点 `short`、`long unsigned __auto_type` 点 `long`、
-    ///   `long long __auto_type` 点 `long`）。落点是 `__auto_type` **那一枚 token**（实测 `1:5`/`1:6`/
-    ///   `1:10`/`1:15`/块作用域 `1:19`）⇒ 与 🟢 `D718` 的「整串起点」正好反向。
-    /// 交完句**不进**推导位（`decl_auto_type`/`d718_deduced` 都不写）⇒ 🟢 `D718` 那三臂不跟着问
-    /// （实测 `unsigned __auto_type x;` 与 `… u = 1, v = 2;` gcc 只本句一句）。
-    /// 两枚 `__auto_type` 连写 ⇒ 逐枚各一句（`int __auto_type __auto_type x = 1;` 在 `1:5` 与 `1:17`）。
-    /// 档位线一枚：`bool __auto_type x = 1;` 只在 `gnu23` 同读 ⇒ `gnu89` 那一档 `bool` 不是关键字
-    /// （= 🔴 `D943` 家另一面），故那一形不进正面本。
-    /// 读者尺：只换 `is_c23` 一枚旗，余按 `ParseOptions::default()`（与另两本同一座读者）。
     fn d942_the_plain_deduced_faces_that_stay_outside_this_judgment_in_the_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -46870,24 +46486,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D942` 残面本·the_residual_landing_faces_pinned_by_this_station_in_the_c23_mode：18 形逐枚抄本（(种类, 行, 列, 文本)），抄本按宿主
-    /// gcc 15.3.0 现量（`.work_tmp/st_d937/now_forms_{h,i,j,k,m2,m3,m4}_gnu23.txt` + 机读尺
-    /// `.work_tmp/st_d937/json_d942_{gnu23,gnu89}.jsonl`，生成器
-    /// `.work_tmp/st_d937/gen_d942.py`；**本站侧**读数（差文四面按现量钉死））。判据一格：`__auto_type` 站在**这一串说明符已经
-    /// 吃过一枚类型**之后的那一格 ⇒ 一句硬错、`rc=1` 不落产物，两句按实测分面：
-    /// ①真类型（`int`/`char`/`void`/`float`/`long double`/`_Bool`）之后 ⇒
-    ///   `two or more data types in declaration specifiers`（`E1184`）；
-    /// ②只剩尺寸/符号词时 ⇒ `both ‘X’ and ‘__auto_type’ in declaration specifiers`（`E1185`），
-    ///   点名的那一枚按实测是 `long`（`is_long > 0`）优先、其次 `short`、再其次 `unsigned`、最后 `signed`
-    ///   （`unsigned short __auto_type` 点 `short`、`long unsigned __auto_type` 点 `long`、
-    ///   `long long __auto_type` 点 `long`）。落点是 `__auto_type` **那一枚 token**（实测 `1:5`/`1:6`/
-    ///   `1:10`/`1:15`/块作用域 `1:19`）⇒ 与 🟢 `D718` 的「整串起点」正好反向。
-    /// 交完句**不进**推导位（`decl_auto_type`/`d718_deduced` 都不写）⇒ 🟢 `D718` 那三臂不跟着问
-    /// （实测 `unsigned __auto_type x;` 与 `… u = 1, v = 2;` gcc 只本句一句）。
-    /// 两枚 `__auto_type` 连写 ⇒ 逐枚各一句（`int __auto_type __auto_type x = 1;` 在 `1:5` 与 `1:17`）。
-    /// 档位线一枚：`bool __auto_type x = 1;` 只在 `gnu23` 同读 ⇒ `gnu89` 那一档 `bool` 不是关键字
-    /// （= 🔴 `D943` 家另一面），故那一形不进正面本。
-    /// 读者尺：与尺面 `-std=gnu23` 同旗（`is_c23: true`、`allow_implicit_int: true`、`allow_implicit_function_decl: false`）—— 抄本来自 CLI 现量。
     fn d942_the_residual_landing_faces_pinned_by_this_station_in_the_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -47116,24 +46714,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D942` 正面本·the_deduced_type_specifier_written_after_an_eaten_type_in_the_pre_c23_mode：83 形逐枚抄本（(种类, 行, 列, 文本)），抄本按宿主
-    /// gcc 15.3.0 现量（`.work_tmp/st_d937/now_forms_{h,i,j,k,m2,m3,m4}_gnu89.txt` + 机读尺
-    /// `.work_tmp/st_d937/json_d942_{gnu23,gnu89}.jsonl`，生成器
-    /// `.work_tmp/st_d937/gen_d942.py`；gcc 侧读数）。判据一格：`__auto_type` 站在**这一串说明符已经
-    /// 吃过一枚类型**之后的那一格 ⇒ 一句硬错、`rc=1` 不落产物，两句按实测分面：
-    /// ①真类型（`int`/`char`/`void`/`float`/`long double`/`_Bool`）之后 ⇒
-    ///   `two or more data types in declaration specifiers`（`E1184`）；
-    /// ②只剩尺寸/符号词时 ⇒ `both ‘X’ and ‘__auto_type’ in declaration specifiers`（`E1185`），
-    ///   点名的那一枚按实测是 `long`（`is_long > 0`）优先、其次 `short`、再其次 `unsigned`、最后 `signed`
-    ///   （`unsigned short __auto_type` 点 `short`、`long unsigned __auto_type` 点 `long`、
-    ///   `long long __auto_type` 点 `long`）。落点是 `__auto_type` **那一枚 token**（实测 `1:5`/`1:6`/
-    ///   `1:10`/`1:15`/块作用域 `1:19`）⇒ 与 🟢 `D718` 的「整串起点」正好反向。
-    /// 交完句**不进**推导位（`decl_auto_type`/`d718_deduced` 都不写）⇒ 🟢 `D718` 那三臂不跟着问
-    /// （实测 `unsigned __auto_type x;` 与 `… u = 1, v = 2;` gcc 只本句一句）。
-    /// 两枚 `__auto_type` 连写 ⇒ 逐枚各一句（`int __auto_type __auto_type x = 1;` 在 `1:5` 与 `1:17`）。
-    /// 档位线一枚：`bool __auto_type x = 1;` 只在 `gnu23` 同读 ⇒ `gnu89` 那一档 `bool` 不是关键字
-    /// （= 🔴 `D943` 家另一面），故那一形不进正面本。
-    /// 读者尺：只换 `is_c23` 一枚旗，余按 `ParseOptions::default()`（与另两本同一座读者）。
     fn d942_the_deduced_type_specifier_written_after_an_eaten_type_in_the_pre_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -47869,24 +47449,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D942` 界外本·the_plain_deduced_faces_that_stay_outside_this_judgment_in_the_pre_c23_mode：11 形逐枚抄本（(种类, 行, 列, 文本)），抄本按宿主
-    /// gcc 15.3.0 现量（`.work_tmp/st_d937/now_forms_{h,i,j,k,m2,m3,m4}_gnu89.txt` + 机读尺
-    /// `.work_tmp/st_d937/json_d942_{gnu23,gnu89}.jsonl`，生成器
-    /// `.work_tmp/st_d937/gen_d942.py`；gcc 侧读数）。判据一格：`__auto_type` 站在**这一串说明符已经
-    /// 吃过一枚类型**之后的那一格 ⇒ 一句硬错、`rc=1` 不落产物，两句按实测分面：
-    /// ①真类型（`int`/`char`/`void`/`float`/`long double`/`_Bool`）之后 ⇒
-    ///   `two or more data types in declaration specifiers`（`E1184`）；
-    /// ②只剩尺寸/符号词时 ⇒ `both ‘X’ and ‘__auto_type’ in declaration specifiers`（`E1185`），
-    ///   点名的那一枚按实测是 `long`（`is_long > 0`）优先、其次 `short`、再其次 `unsigned`、最后 `signed`
-    ///   （`unsigned short __auto_type` 点 `short`、`long unsigned __auto_type` 点 `long`、
-    ///   `long long __auto_type` 点 `long`）。落点是 `__auto_type` **那一枚 token**（实测 `1:5`/`1:6`/
-    ///   `1:10`/`1:15`/块作用域 `1:19`）⇒ 与 🟢 `D718` 的「整串起点」正好反向。
-    /// 交完句**不进**推导位（`decl_auto_type`/`d718_deduced` 都不写）⇒ 🟢 `D718` 那三臂不跟着问
-    /// （实测 `unsigned __auto_type x;` 与 `… u = 1, v = 2;` gcc 只本句一句）。
-    /// 两枚 `__auto_type` 连写 ⇒ 逐枚各一句（`int __auto_type __auto_type x = 1;` 在 `1:5` 与 `1:17`）。
-    /// 档位线一枚：`bool __auto_type x = 1;` 只在 `gnu23` 同读 ⇒ `gnu89` 那一档 `bool` 不是关键字
-    /// （= 🔴 `D943` 家另一面），故那一形不进正面本。
-    /// 读者尺：只换 `is_c23` 一枚旗，余按 `ParseOptions::default()`（与另两本同一座读者）。
     fn d942_the_plain_deduced_faces_that_stay_outside_this_judgment_in_the_pre_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -47950,24 +47512,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D942` 残面本·the_residual_landing_faces_pinned_by_this_station_in_the_pre_c23_mode：18 形逐枚抄本（(种类, 行, 列, 文本)），抄本按宿主
-    /// gcc 15.3.0 现量（`.work_tmp/st_d937/now_forms_{h,i,j,k,m2,m3,m4}_gnu89.txt` + 机读尺
-    /// `.work_tmp/st_d937/json_d942_{gnu23,gnu89}.jsonl`，生成器
-    /// `.work_tmp/st_d937/gen_d942.py`；**本站侧**读数（差文四面按现量钉死））。判据一格：`__auto_type` 站在**这一串说明符已经
-    /// 吃过一枚类型**之后的那一格 ⇒ 一句硬错、`rc=1` 不落产物，两句按实测分面：
-    /// ①真类型（`int`/`char`/`void`/`float`/`long double`/`_Bool`）之后 ⇒
-    ///   `two or more data types in declaration specifiers`（`E1184`）；
-    /// ②只剩尺寸/符号词时 ⇒ `both ‘X’ and ‘__auto_type’ in declaration specifiers`（`E1185`），
-    ///   点名的那一枚按实测是 `long`（`is_long > 0`）优先、其次 `short`、再其次 `unsigned`、最后 `signed`
-    ///   （`unsigned short __auto_type` 点 `short`、`long unsigned __auto_type` 点 `long`、
-    ///   `long long __auto_type` 点 `long`）。落点是 `__auto_type` **那一枚 token**（实测 `1:5`/`1:6`/
-    ///   `1:10`/`1:15`/块作用域 `1:19`）⇒ 与 🟢 `D718` 的「整串起点」正好反向。
-    /// 交完句**不进**推导位（`decl_auto_type`/`d718_deduced` 都不写）⇒ 🟢 `D718` 那三臂不跟着问
-    /// （实测 `unsigned __auto_type x;` 与 `… u = 1, v = 2;` gcc 只本句一句）。
-    /// 两枚 `__auto_type` 连写 ⇒ 逐枚各一句（`int __auto_type __auto_type x = 1;` 在 `1:5` 与 `1:17`）。
-    /// 档位线一枚：`bool __auto_type x = 1;` 只在 `gnu23` 同读 ⇒ `gnu89` 那一档 `bool` 不是关键字
-    /// （= 🔴 `D943` 家另一面），故那一形不进正面本。
-    /// 读者尺：与尺面 `-std=gnu89` 同旗（`c89_mode: true`、`allow_implicit_int: true`、`allow_implicit_function_decl: true`）—— 抄本来自 CLI 现量。
     fn d942_the_residual_landing_faces_pinned_by_this_station_in_the_pre_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -48180,16 +47724,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D943` 正面本·the_bool_spelling_is_a_type_keyword_only_from_c23_in_the_c23_mode：1 形逐枚抄本（(种类, 行, 列, 文本)），抄本按宿主
-    /// gcc 15.3.0 现量（`.work_tmp/st_d937/now_forms_{l,ac}_gnu23.txt` + 机读尺
-    /// `.work_tmp/st_d937/json_forms_{l,ac}_{gnu23,gnu89}.jsonl`，生成器 `.work_tmp/st_d943/../st_d937/gen_d943.py`；gcc 侧读数）。
-    /// 判据一格：`bool` 那一枚拼写**按档识别** —— 只有 C23（`is_c23`）才是类型说明符；
-    /// `c89`/`gnu89`/`c99`/`gnu99`/`c11`/`gnu11`/`c17`/`gnu17` 那一档里它是**普通标识符**
-    /// （宿主 gcc 15.3.0 十档实量：前八档一律 `unknown type name ‘bool’`、`rc=1`，`c23`/`gnu23` 静默）。
-    /// 修前三枚座位都「始终识别」（注释写的理由是「C++ lowered 输出与 glibc 头文件广泛用 `bool`」，
-    /// 实测那条前提不成立：legacy 文本后端已删、语料里裸写 `bool` 的夹具全按 gnu23/gnu2x 编、
-    /// libiberty 129 枚零枚当类型用）⇒ 那一档里 `bool b;` `rc=0` **落产物** = 假收非法程序。
-    /// 读者尺：只换 `is_c23` 一枚旗，余按 `ParseOptions::default()`（与另一本同一座读者）。
     fn d943_the_bool_spelling_is_a_type_keyword_only_from_c23_in_the_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -48217,16 +47751,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D943` 残面本·the_landing_faces_after_bool_becomes_an_ordinary_identifier_in_the_c23_mode：21 形逐枚抄本（(种类, 行, 列, 文本)），抄本按宿主
-    /// gcc 15.3.0 现量（`.work_tmp/st_d937/now_forms_{l,ac}_gnu23.txt` + 机读尺
-    /// `.work_tmp/st_d937/json_forms_{l,ac}_{gnu23,gnu89}.jsonl`，生成器 `.work_tmp/st_d943/../st_d937/gen_d943.py`；**本站侧**读数（差文各枚按现量钉死））。
-    /// 判据一格：`bool` 那一枚拼写**按档识别** —— 只有 C23（`is_c23`）才是类型说明符；
-    /// `c89`/`gnu89`/`c99`/`gnu99`/`c11`/`gnu11`/`c17`/`gnu17` 那一档里它是**普通标识符**
-    /// （宿主 gcc 15.3.0 十档实量：前八档一律 `unknown type name ‘bool’`、`rc=1`，`c23`/`gnu23` 静默）。
-    /// 修前三枚座位都「始终识别」（注释写的理由是「C++ lowered 输出与 glibc 头文件广泛用 `bool`」，
-    /// 实测那条前提不成立：legacy 文本后端已删、语料里裸写 `bool` 的夹具全按 gnu23/gnu2x 编、
-    /// libiberty 129 枚零枚当类型用）⇒ 那一档里 `bool b;` `rc=0` **落产物** = 假收非法程序。
-    /// 读者尺：与尺面 `-std=gnu23` 同旗（`is_c23: true`、`allow_implicit_int: true`、`allow_implicit_function_decl: false`）—— 抄本来自 CLI 现量。
     fn d943_the_landing_faces_after_bool_becomes_an_ordinary_identifier_in_the_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -48279,16 +47803,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D943` 正面本·the_bool_spelling_is_a_type_keyword_only_from_c23_in_the_pre_c23_mode：1 形逐枚抄本（(种类, 行, 列, 文本)），抄本按宿主
-    /// gcc 15.3.0 现量（`.work_tmp/st_d937/now_forms_{l,ac}_gnu89.txt` + 机读尺
-    /// `.work_tmp/st_d937/json_forms_{l,ac}_{gnu23,gnu89}.jsonl`，生成器 `.work_tmp/st_d943/../st_d937/gen_d943.py`；gcc 侧读数）。
-    /// 判据一格：`bool` 那一枚拼写**按档识别** —— 只有 C23（`is_c23`）才是类型说明符；
-    /// `c89`/`gnu89`/`c99`/`gnu99`/`c11`/`gnu11`/`c17`/`gnu17` 那一档里它是**普通标识符**
-    /// （宿主 gcc 15.3.0 十档实量：前八档一律 `unknown type name ‘bool’`、`rc=1`，`c23`/`gnu23` 静默）。
-    /// 修前三枚座位都「始终识别」（注释写的理由是「C++ lowered 输出与 glibc 头文件广泛用 `bool`」，
-    /// 实测那条前提不成立：legacy 文本后端已删、语料里裸写 `bool` 的夹具全按 gnu23/gnu2x 编、
-    /// libiberty 129 枚零枚当类型用）⇒ 那一档里 `bool b;` `rc=0` **落产物** = 假收非法程序。
-    /// 读者尺：只换 `is_c23` 一枚旗，余按 `ParseOptions::default()`（与另一本同一座读者）。
     fn d943_the_bool_spelling_is_a_type_keyword_only_from_c23_in_the_pre_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -48316,16 +47830,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D943` 残面本·the_landing_faces_after_bool_becomes_an_ordinary_identifier_in_the_pre_c23_mode：21 形逐枚抄本（(种类, 行, 列, 文本)），抄本按宿主
-    /// gcc 15.3.0 现量（`.work_tmp/st_d937/now_forms_{l,ac}_gnu89.txt` + 机读尺
-    /// `.work_tmp/st_d937/json_forms_{l,ac}_{gnu23,gnu89}.jsonl`，生成器 `.work_tmp/st_d943/../st_d937/gen_d943.py`；**本站侧**读数（差文各枚按现量钉死））。
-    /// 判据一格：`bool` 那一枚拼写**按档识别** —— 只有 C23（`is_c23`）才是类型说明符；
-    /// `c89`/`gnu89`/`c99`/`gnu99`/`c11`/`gnu11`/`c17`/`gnu17` 那一档里它是**普通标识符**
-    /// （宿主 gcc 15.3.0 十档实量：前八档一律 `unknown type name ‘bool’`、`rc=1`，`c23`/`gnu23` 静默）。
-    /// 修前三枚座位都「始终识别」（注释写的理由是「C++ lowered 输出与 glibc 头文件广泛用 `bool`」，
-    /// 实测那条前提不成立：legacy 文本后端已删、语料里裸写 `bool` 的夹具全按 gnu23/gnu2x 编、
-    /// libiberty 129 枚零枚当类型用）⇒ 那一档里 `bool b;` `rc=0` **落产物** = 假收非法程序。
-    /// 读者尺：与尺面 `-std=gnu89` 同旗（`c89_mode: true`、`allow_implicit_int: true`、`allow_implicit_function_decl: true`）—— 抄本来自 CLI 现量。
     fn d943_the_landing_faces_after_bool_becomes_an_ordinary_identifier_in_the_pre_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -48378,21 +47882,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D904` 正面本·char_and_signed_char_are_two_types_c23_mode：16 形逐枚抄本（(种类, 行, 列, 文本)），抄本取宿主 gcc 15.3.0 现量
-    /// （`.work_tmp/st_d937/now_forms_z_gnu23.txt` + 机读尺 `.work_tmp/st_d937/json_forms_z_{gnu23,gnu89}.jsonl`，
-    /// 生成器 `.work_tmp/st_d937/gen_d904.py`；gcc 侧读数）。判据一格：C 里 `char` / `signed char` / `unsigned char` 是**三枚**类型（同一表示、同一尺寸，
-    /// 但类型身份不同）⇒ 重声明要问 🟢 `D896` 那两句、伴句与 `have` 必须点名**写下的那一枚拼写**。
-    /// 修前 `resolve_base` 把 `(Some(Type::Char), false, ..)` 折成 `Type::SChar` ⇒ 那枚事实整个丢掉
-    /// ⇒ 七形假收 + 落产物、九形只差名字。折臂摘掉之后「写下过 `signed`」必须在**调用处**折回来
-    /// （`d904_keep_signed_spelling`，三处读者：两圈说明符 + C23 固定底层类型那一圈），否则
-    /// `signed char` 也跟着变成 `char`（实测那样会把 🟢 `D899` 腿里的 `Q13` 之外再多错两形）。
-    /// 一体两面第二格：`Type::Char` 会走进从前只认 `Type::SChar` 的三处「有符号吗」谓词
-    /// （x86_64 `is_signed_int`／aarch64 与 riscv64 的 `is_signed_ast_type`）与向量那三枚表 ⇒
-    /// 纯 `char` 会被**零扩展**、除法走 `shr` = 静默错值（宿主现量：`char c = 200; c < 0` 为真、
-    /// `(unsigned)(char)(-1) == 0xffffffffu` ⇒ x86-64 的 `char` 带符号）。
-    /// 第三格：`_Generic`/`__builtin_types_compatible_p` 那张相容表从前把三枚 char lump 在一起 ⇒
-    /// 控制表达式是 `signed char` 时错选 `char` 那一臂（实测 `forms_zg` 修前三形 V-DIFF、修后零形）
-    /// 读者尺：只换 `is_c23` 一枚旗，余按 `ParseOptions::default()`。
     fn d904_char_and_signed_char_are_two_types_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -48656,21 +48145,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D904` 残面本·the_landing_faces_after_the_char_fold_is_gone_c23_mode：4 形逐枚抄本（(种类, 行, 列, 文本)），抄本取宿主 gcc 15.3.0 现量
-    /// （`.work_tmp/st_d937/now_forms_z_gnu23.txt` + 机读尺 `.work_tmp/st_d937/json_forms_z_{gnu23,gnu89}.jsonl`，
-    /// 生成器 `.work_tmp/st_d937/gen_d904.py`；**本站侧**读数）。判据一格：C 里 `char` / `signed char` / `unsigned char` 是**三枚**类型（同一表示、同一尺寸，
-    /// 但类型身份不同）⇒ 重声明要问 🟢 `D896` 那两句、伴句与 `have` 必须点名**写下的那一枚拼写**。
-    /// 修前 `resolve_base` 把 `(Some(Type::Char), false, ..)` 折成 `Type::SChar` ⇒ 那枚事实整个丢掉
-    /// ⇒ 七形假收 + 落产物、九形只差名字。折臂摘掉之后「写下过 `signed`」必须在**调用处**折回来
-    /// （`d904_keep_signed_spelling`，三处读者：两圈说明符 + C23 固定底层类型那一圈），否则
-    /// `signed char` 也跟着变成 `char`（实测那样会把 🟢 `D899` 腿里的 `Q13` 之外再多错两形）。
-    /// 一体两面第二格：`Type::Char` 会走进从前只认 `Type::SChar` 的三处「有符号吗」谓词
-    /// （x86_64 `is_signed_int`／aarch64 与 riscv64 的 `is_signed_ast_type`）与向量那三枚表 ⇒
-    /// 纯 `char` 会被**零扩展**、除法走 `shr` = 静默错值（宿主现量：`char c = 200; c < 0` 为真、
-    /// `(unsigned)(char)(-1) == 0xffffffffu` ⇒ x86-64 的 `char` 带符号）。
-    /// 第三格：`_Generic`/`__builtin_types_compatible_p` 那张相容表从前把三枚 char lump 在一起 ⇒
-    /// 控制表达式是 `signed char` 时错选 `char` 那一臂（实测 `forms_zg` 修前三形 V-DIFF、修后零形）
-    /// 读者尺：与尺面 `-std=gnu23` 同旗（`is_c23: true`、`allow_implicit_int: true`、`allow_implicit_function_decl: false`）—— 抄本来自 CLI 现量。
     fn d904_the_landing_faces_after_the_char_fold_is_gone_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -48765,21 +48239,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D904` 正面本·char_and_signed_char_are_two_types_pre_c23_mode：16 形逐枚抄本（(种类, 行, 列, 文本)），抄本取宿主 gcc 15.3.0 现量
-    /// （`.work_tmp/st_d937/now_forms_z_gnu89.txt` + 机读尺 `.work_tmp/st_d937/json_forms_z_{gnu23,gnu89}.jsonl`，
-    /// 生成器 `.work_tmp/st_d937/gen_d904.py`；gcc 侧读数）。判据一格：C 里 `char` / `signed char` / `unsigned char` 是**三枚**类型（同一表示、同一尺寸，
-    /// 但类型身份不同）⇒ 重声明要问 🟢 `D896` 那两句、伴句与 `have` 必须点名**写下的那一枚拼写**。
-    /// 修前 `resolve_base` 把 `(Some(Type::Char), false, ..)` 折成 `Type::SChar` ⇒ 那枚事实整个丢掉
-    /// ⇒ 七形假收 + 落产物、九形只差名字。折臂摘掉之后「写下过 `signed`」必须在**调用处**折回来
-    /// （`d904_keep_signed_spelling`，三处读者：两圈说明符 + C23 固定底层类型那一圈），否则
-    /// `signed char` 也跟着变成 `char`（实测那样会把 🟢 `D899` 腿里的 `Q13` 之外再多错两形）。
-    /// 一体两面第二格：`Type::Char` 会走进从前只认 `Type::SChar` 的三处「有符号吗」谓词
-    /// （x86_64 `is_signed_int`／aarch64 与 riscv64 的 `is_signed_ast_type`）与向量那三枚表 ⇒
-    /// 纯 `char` 会被**零扩展**、除法走 `shr` = 静默错值（宿主现量：`char c = 200; c < 0` 为真、
-    /// `(unsigned)(char)(-1) == 0xffffffffu` ⇒ x86-64 的 `char` 带符号）。
-    /// 第三格：`_Generic`/`__builtin_types_compatible_p` 那张相容表从前把三枚 char lump 在一起 ⇒
-    /// 控制表达式是 `signed char` 时错选 `char` 那一臂（实测 `forms_zg` 修前三形 V-DIFF、修后零形）
-    /// 读者尺：只换 `is_c23` 一枚旗，余按 `ParseOptions::default()`。
     fn d904_char_and_signed_char_are_two_types_pre_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -49043,21 +48502,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D904` 残面本·the_landing_faces_after_the_char_fold_is_gone_pre_c23_mode：4 形逐枚抄本（(种类, 行, 列, 文本)），抄本取宿主 gcc 15.3.0 现量
-    /// （`.work_tmp/st_d937/now_forms_z_gnu89.txt` + 机读尺 `.work_tmp/st_d937/json_forms_z_{gnu23,gnu89}.jsonl`，
-    /// 生成器 `.work_tmp/st_d937/gen_d904.py`；**本站侧**读数）。判据一格：C 里 `char` / `signed char` / `unsigned char` 是**三枚**类型（同一表示、同一尺寸，
-    /// 但类型身份不同）⇒ 重声明要问 🟢 `D896` 那两句、伴句与 `have` 必须点名**写下的那一枚拼写**。
-    /// 修前 `resolve_base` 把 `(Some(Type::Char), false, ..)` 折成 `Type::SChar` ⇒ 那枚事实整个丢掉
-    /// ⇒ 七形假收 + 落产物、九形只差名字。折臂摘掉之后「写下过 `signed`」必须在**调用处**折回来
-    /// （`d904_keep_signed_spelling`，三处读者：两圈说明符 + C23 固定底层类型那一圈），否则
-    /// `signed char` 也跟着变成 `char`（实测那样会把 🟢 `D899` 腿里的 `Q13` 之外再多错两形）。
-    /// 一体两面第二格：`Type::Char` 会走进从前只认 `Type::SChar` 的三处「有符号吗」谓词
-    /// （x86_64 `is_signed_int`／aarch64 与 riscv64 的 `is_signed_ast_type`）与向量那三枚表 ⇒
-    /// 纯 `char` 会被**零扩展**、除法走 `shr` = 静默错值（宿主现量：`char c = 200; c < 0` 为真、
-    /// `(unsigned)(char)(-1) == 0xffffffffu` ⇒ x86-64 的 `char` 带符号）。
-    /// 第三格：`_Generic`/`__builtin_types_compatible_p` 那张相容表从前把三枚 char lump 在一起 ⇒
-    /// 控制表达式是 `signed char` 时错选 `char` 那一臂（实测 `forms_zg` 修前三形 V-DIFF、修后零形）
-    /// 读者尺：与尺面 `-std=gnu89` 同旗（`c89_mode: true`、`allow_implicit_int: true`、`allow_implicit_function_decl: true`）—— 抄本来自 CLI 现量。
     fn d904_the_landing_faces_after_the_char_fold_is_gone_pre_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -49152,9 +48596,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D904` 形状本：三枚 char 的类型身份只许由**那一枚折臂的缺席**保住 —— 折臂不许回来（`=> Type::SChar`
-    /// 那一臂零处）、「写下过 `signed`」那一枚事实只许折在**一座助手**里、读者恰三处（两圈说明符 + C23 固定
-    /// 底层类型那一圈）；`resolve_base` 的其余臂（`char8_t`／隐式 `int` 默认）一枚都不许多写或少写。
     fn d904_the_fold_is_gone_and_the_signed_spelling_has_one_helper_and_three_readers() {
         let code = include_str!("parser.rs")
             .split("\n#[cfg(test)]")
@@ -49183,10 +48624,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D904` 形状本（**后端那一侧**）：`Type::Char` 在 x86-64 是**带符号**的（宿主现量 `char c = 200; c < 0` 为真），
-    /// 而摘掉折臂之后 `Type::Char` 会走进从前只认 `Type::SChar` 的三处「有符号吗」谓词与向量那三枚元素表 ⇒
-    /// 每一处都必须答 `Type::Char`。这一格**取值尺目前照不到**（C 的算术几乎处处先把 `char` 提升成 `int` ⇒
-    /// 实测摘掉 `Type::Char` 一枚退出码都不变）⇒ 它由本册钉住，不许当空臂删掉。
     fn d904_the_signedness_predicates_also_answer_for_plain_char() {
         let strip = |s: &str| -> String {
             s.lines()
@@ -49199,8 +48636,6 @@ mod tests {
             ("aarch64", strip(include_str!("codegen/aarch64/emit/expr/ops.rs"))),
             ("riscv64", strip(include_str!("codegen/riscv64/emit/expr/binary.rs"))),
         ] {
-            // 三个后端的 match 排版不同（合并后 x86_64 被折成多行），判据只看
-            // 「这三个类型名依次相邻出现」这一事实 ⇒ 先抹掉空白再数。
             let squashed =
                 |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
             assert_eq!(
@@ -49212,9 +48647,6 @@ mod tests {
             );
         }
         let v = strip(include_str!("codegen/x86_64/emit/expr/vector.rs"));
-        // 合并后向量文件把这几枚元素表统一折成多行排版 ⇒ 判据只认
-        // 「这六个类型名依次相邻」这一事实，先抹掉空白再数（四座：移位、整除
-        // 除法、以及带 Int128 的两枚 xchg 臂）。
         let squashed_v: String = v.chars().filter(|c| !c.is_whitespace()).collect();
         assert_eq!(
             squashed_v
@@ -49226,13 +48658,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D957` 正面本·the_constexpr_and_nullptr_spellings_are_read_by_the_mode_flag_c23_mode：6 形逐枚抄本（(种类, 行, 列, 文本)），抄本取宿主 gcc 15.3.0 现量
-    /// （`.work_tmp/st_d937/now_forms_ac_gnu23.txt` + 机读尺 `.work_tmp/st_d937/json_forms_ac_{gnu23,gnu89}.jsonl`，
-    /// 生成器 `.work_tmp/st_d937/gen_d957.py`；gcc 侧读数）。判据一格：`constexpr`/`nullptr` 两枚拼写**按档识别** —— 只有 C23（`opts.is_c23`）才是关键字。
-    /// 十档实量（宿主 gcc 15.3.0）：`c89`…`gnu17` ⇒ `constexpr int x = 1;` 一律 `1:10 expected ‘;’ before ‘int’`、`rc=1` 不落产物；
-    /// `c23`/`gnu23` ⇒ 静默。修前五枚座位全部**不带旗**（三枚类型臂 + 语句位那一圈 + 名册）⇒ `gnu89` 六形 `rc=0` **落产物** = 假收。
-    /// `_BitInt(8) b;` **十档全收**（GCC 扩展）⇒ 那一枚**不许**跟着上旗；`nullptr_t p;` **十档全拒**（连 gnu23 也）⇒ 另一问 = 🔴 `D958`。
-    /// 读者尺：只换 `is_c23` 一枚旗，余按 `ParseOptions::default()`。
     fn d957_the_constexpr_and_nullptr_spellings_are_read_by_the_mode_flag_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -49267,13 +48692,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D957` 正面本·the_constexpr_and_nullptr_spellings_are_read_by_the_mode_flag_pre_c23_mode：1 形逐枚抄本（(种类, 行, 列, 文本)），抄本取宿主 gcc 15.3.0 现量
-    /// （`.work_tmp/st_d937/now_forms_ac_gnu89.txt` + 机读尺 `.work_tmp/st_d937/json_forms_ac_{gnu23,gnu89}.jsonl`，
-    /// 生成器 `.work_tmp/st_d937/gen_d957.py`；gcc 侧读数）。判据一格：`constexpr`/`nullptr` 两枚拼写**按档识别** —— 只有 C23（`opts.is_c23`）才是关键字。
-    /// 十档实量（宿主 gcc 15.3.0）：`c89`…`gnu17` ⇒ `constexpr int x = 1;` 一律 `1:10 expected ‘;’ before ‘int’`、`rc=1` 不落产物；
-    /// `c23`/`gnu23` ⇒ 静默。修前五枚座位全部**不带旗**（三枚类型臂 + 语句位那一圈 + 名册）⇒ `gnu89` 六形 `rc=0` **落产物** = 假收。
-    /// `_BitInt(8) b;` **十档全收**（GCC 扩展）⇒ 那一枚**不许**跟着上旗；`nullptr_t p;` **十档全拒**（连 gnu23 也）⇒ 另一问 = 🔴 `D958`。
-    /// 读者尺：只换 `is_c23` 一枚旗，余按 `ParseOptions::default()`。
     fn d957_the_constexpr_and_nullptr_spellings_are_read_by_the_mode_flag_pre_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -49308,13 +48726,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D957` 残面本·the_landing_faces_after_constexpr_and_nullptr_become_identifiers_pre_c23_mode：5 形逐枚抄本（(种类, 行, 列, 文本)），抄本取宿主 gcc 15.3.0 现量
-    /// （`.work_tmp/st_d937/now_forms_ac_gnu89.txt` + 机读尺 `.work_tmp/st_d937/json_forms_ac_{gnu23,gnu89}.jsonl`，
-    /// 生成器 `.work_tmp/st_d937/gen_d957.py`；**本站侧**读数）。判据一格：`constexpr`/`nullptr` 两枚拼写**按档识别** —— 只有 C23（`opts.is_c23`）才是关键字。
-    /// 十档实量（宿主 gcc 15.3.0）：`c89`…`gnu17` ⇒ `constexpr int x = 1;` 一律 `1:10 expected ‘;’ before ‘int’`、`rc=1` 不落产物；
-    /// `c23`/`gnu23` ⇒ 静默。修前五枚座位全部**不带旗**（三枚类型臂 + 语句位那一圈 + 名册）⇒ `gnu89` 六形 `rc=0` **落产物** = 假收。
-    /// `_BitInt(8) b;` **十档全收**（GCC 扩展）⇒ 那一枚**不许**跟着上旗；`nullptr_t p;` **十档全拒**（连 gnu23 也）⇒ 另一问 = 🔴 `D958`。
-    /// 读者尺：与尺面 `-std=gnu89` 同旗（`c89_mode: true`、`allow_implicit_int: true`、`allow_implicit_function_decl: true`）—— 抄本来自 CLI 现量。
     fn d957_the_landing_faces_after_constexpr_and_nullptr_become_identifiers_pre_c23_mode() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let opts = super::ParseOptions {
@@ -49351,9 +48762,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D957` 形状本：两枚拼写的按档判据只许写在**那一枚旗**上 —— 三枚类型臂（同一枚字面 ×3）、
-    /// 语句位那一圈、名册那一组、`nullptr` 表达式臂各按其数；`constexpr` 必须从 ungated 那一串里
-    /// **摘走**（名册里只剩 `_BitInt` 等仍全档识别），别处不许留第二份「始终识别」。
     fn d957_three_type_arms_and_the_statement_loop_and_the_roster_all_read_the_same_flag() {
         let code = include_str!("parser.rs")
             .split("\n#[cfg(test)]")
@@ -49382,12 +48790,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D943` 形状本：`bool` 的按档判据只许写在**那一枚旗**上 —— 三枚座位（说明符合表那一圈、
-    /// 第二圈同一枚臂、类型说明符标识符名册）各自只留一处字面，且名册里那一枚必须与
-    /// `typeof_unqual`/`alignas`/`thread_local` 合进**同一组** `is_c23` 条件（别处不许再抄第二份「始终识别」）。
-    /// `is_attribute_stmt` 名单里那一枚 `"bool"` **不在本枚**（那一枚问的是属性贴声明还是贴语句，不是关键字表）。
-    /// **本册字面由 🟢 `D957` 追加 `"constexpr"`**（同一组按档词长了一枚 ⇒ 钉的是「名册只有这一组按档」，
-    /// 不是「这一组恰好四枚词」⇒ 那一枚牙 C 把 `constexpr` 退回全档表时，本册与 🟢 `D957` 的形状本一起红）。
     fn d943_bool_is_recognized_by_the_mode_flag_and_no_second_always_recognized_table() {
         let code = include_str!("parser.rs")
             .split("\n#[cfg(test)]")
@@ -49413,13 +48815,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D942` 形状本：两句两枚码各只一处字面、一座两位读者（串首那一圈 + 类型吃过之后那一圈），
-    /// 且「类型吃过之后」那一臂必须排在**内核属性宏**那一圈之前并在其中把 `__auto_type` 明确排除
-    /// —— 那一圈从前按 `__` 前缀把它静静吃掉（这就是修前的假收）。点名的那一枚词优先序
-    /// （`long` → `short` → `signed`（且非 `unsigned`）→ `unsigned` → `complex`）只许在那一座里折，
-    /// 别处不许再抄第二份。两圈都得记下 `signed` 这一枚事实（`pre_signed = true` 恰两处），
-    /// 且 `typeof`/`_Atomic(type)` 那三处提前 `return` 之前各要排一次 `__auto_type`
-    /// （`self.d942_drain_auto_type_after_eaten(` 恰四处：三处 `return` + 圈后一处）。
     fn d942_two_codes_one_seat_two_readers_and_the_kernel_attr_run_excludes_it() {
         let code = include_str!("parser.rs")
             .split("\n#[cfg(test)]")
@@ -49441,8 +48836,6 @@ mod tests {
             ("\"E1185\"", 1),
             ("\"complex\"", 1),
             ("pre_signed = true;", 2),
-            // 🟢 `D951` 站把「内核属性宏」那一圈整座摘掉 ⇒ 圈内的 `__auto_type` 排除字面
-            // 随之消失（本枚哨兵按现量挪组：从「圈里排除了它」挪成「圈本身不存在」）。
             ("self.cur.text != \"__auto_type\"", 0),
             ("while self.cur.kind == TokKind::Ident && self.cur.text == \"__auto_type\" {", 1),
             ("TokKind::Ident if self.cur.text == \"__auto_type\" => {", 1),
@@ -49471,10 +48864,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D941` 形状本：这一臂**不吃限定符的账**——吃限定符走声明符那条路上同一座
-    /// `skip_ptr_qualifiers`（⇒ `decl_quals` 只一处写、🟢 `D899` 的顶层限定符读法不改）；
-    /// 「串尾站着存储类」那一格只许在**排水**那一条路上生效（`d937_take_scspec_after_type` 里不许
-    /// 有第二份限定符表）；`restrict` 与它的四种拼写一枚都不许进那一臂的 token 表。
     fn d941_one_qualifier_table_and_the_same_reader() {
         let code = include_str!("parser.rs")
             .split("\n#[cfg(test)]")
@@ -49523,7 +48912,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D929` 的形状本：一座、两名读者（`struct`/`union` 臂与 `enum` 臂）、一份句面、一枚码一处分配。
     fn d929_one_seat_two_readers_and_one_copy_of_the_sentence() {
         let code = include_str!("parser.rs")
             .split("\n#[cfg(test)]")
@@ -49551,9 +48939,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D927` 的正面本：块作用域里给**函数**写 `static`/`register` ⇒ 同一句
-    /// `invalid storage class for function ‘X’`，落点在**那名子**、逐枚各一句。
-    /// 期望串逐枚由宿主 gcc 15.3.0 量得（`.work_tmp/st_d927/probe_gnu23.txt`，两档同读）。
     fn d927_a_block_scope_static_or_register_function_asks_the_same_sentence() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let (_program, diags) =
@@ -49599,8 +48984,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D927` 的反面本：块作用域里**合法**的存储类一枚都不许多问（`extern` 原型、不带存储类、
-    /// `static` 对象、`static` 函数指针对象、文件作用域的 `static` 原型）—— 两档 gcc 全收。
     fn d927_a_block_scope_function_with_a_legal_storage_class_asks_nothing() {
         let read = |src: &str| -> Vec<String> {
             let (_program, diags) =
@@ -49625,8 +49008,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D927` 的形状本：那一问**不开第二座**也**不开第二份抄本** —— 块作用域那一臂就住在
-    /// 🟢 `D719` 那座里（一名两判据：文件面问 `register`、块面问 `static`/`register`）。
     fn d927_the_block_scope_arm_lives_in_the_same_seat_and_reuses_the_same_copy() {
         let code = include_str!("parser.rs")
             .split("\n#[cfg(test)]")
@@ -49651,9 +49032,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D923` 的正面本：函数那一面的存储类那一问按实测是**单向**的（只有新写的一边写
-    /// `static` 才问），整串两句逐枚由宿主 gcc 15.3.0 量得
-    /// （`.work_tmp/st_d923/after_xy_gnu23.txt` 与 `after_gnu23.txt`，两档同读）。
     fn d923_the_function_side_storage_question_is_one_directional() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let (_program, diags) =
@@ -49694,8 +49072,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D923` 的反面本：函数那一面**反方向**的几面 + `static` 之后又 `static` 都不问
-    /// （实测 gcc 两档全收且落产物，`.work_tmp/st_d923/forms.tsv`/`forms_z.tsv`）。
     fn d923_the_function_side_asks_nothing_the_other_way() {
         let ask = |src: &str| -> Vec<String> {
             let (_program, diags) =
@@ -49723,8 +49099,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D924` 的正面本：一枚光写 `extern` 的对象声明**不许抹掉**名册里的 `static` 那一格。
-    /// 伴句点**最近那一枚**（就是那枚 `extern`），`extern` 带初值时伴句那一格是 `definition`。
     fn d924_a_bare_extern_declaration_keeps_the_static_bit() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let (_program, diags) =
@@ -49773,8 +49147,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D924` 的反面本（**本枚修前本站过拒的那一面**）：`static` 之后一枚光 `extern` 的声明
-    /// 沿用那一格 ⇒ 第三枚再写 `static` 时两句都不该有（实测 `X9` gcc 收、`rc=0` 落产物）。
     fn d924_the_sticky_bit_must_not_ask_the_third_time() {
         let read = |src: &str| -> Vec<String> {
             let (_program, diags) =
@@ -49796,9 +49168,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D902` 的正面本：同一作用域同一枚 tag 定义两遍 ⇒ 那两句。
-    /// C17 及以前（`is_c23: false`）成员一字不差也照问；C23 只问成员不同那一面、且换一句。
-    /// 期望串逐枚由宿主 gcc 15.3.0 量得（`.work_tmp/st_d902/gcc_modes.txt`）。
     fn d902_tag_defined_twice_in_one_scope_asks_the_measured_sentences() {
         let read = |src: &str, c23: bool| -> Vec<(String, u32, u32, String)> {
             let (_program, diags) = super::parse_with_opts(
@@ -49823,7 +49192,6 @@ mod tests {
                     two("E1175", nl, no, "originally defined here".to_string()),
                 ]
             };
-        // 早四档（`gnu89`/`c99`/`c11`/`c17` 逐枚同读）：一字不差也照问。
         for (src, nm, l, o, nl, no) in [
             ("struct S { int a; }; struct S { int a; };", "struct S", 1, 29, 1, 8),
             ("union U { int a; }; union U { int a; };", "union U", 1, 27, 1, 7),
@@ -49840,9 +49208,6 @@ mod tests {
                 "D902: C17 及以前那一句: {src}"
             );
         }
-        // 改钉留痕（🔴 `D922` 站）：`G4`/`G5` 在 C17 及以前另交 🟢 `D896` 那两句
-        // （`.work_tmp/st_d902/gcc_modes.txt` 六档 + 本轮 `g_post_*.jsonl` 四档实测），
-        // 落点/措辞逐字取宿主；C23 档仍零句，故这两枚不进上面的两句循环。
         let mut g4 = old_wording("struct S", 1, 31, 1, 8);
         g4.push(two("E0007", 1, 44, "conflicting types for ‘v’; have ‘struct S’".to_string()));
         g4.push(two(
@@ -49869,7 +49234,6 @@ mod tests {
             g5,
             "D922: G5 C17 及以前四句"
         );
-        // 第三枚仍连问两句、伴句跟着挪（实测 `G18`：1:29+1:8、1:50+1:29）。
         assert_eq!(
             read("struct S { int a; }; struct S { int a; }; struct S { int a; };", false),
             vec![
@@ -49880,7 +49244,6 @@ mod tests {
             ],
             "D902: 本册每次问也每次挪"
         );
-        // 成员不同：两档都问，但 C23 换一句（实测 `G6`）。
         let diff = "struct S { int a; }; struct S { int b; };";
         assert_eq!(read(diff, false), old_wording("struct S", 1, 29, 1, 8), "D902: 早档成员也不同");
         assert_eq!(
@@ -49891,7 +49254,6 @@ mod tests {
             ],
             "D902: C23 的 `redefinition of struct or union`"
         );
-        // 嵌在记录体里的 tag 归外层作用域（实测 `G14` 两档都问，C23 换那一句）。
         let nested = "struct O { struct I { int x; } i; }; struct I { int y; };";
         assert_eq!(
             read(nested, false),
@@ -49909,8 +49271,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D902` 的反面本：C23 的**冗余重定义**（成员一字不差）两句都不交；两枚不同作用域各定义
-    /// 同名 tag、以及 tag 之外的重复（typedef 两次折到同一枚 tag）都不问。
     fn d902_redundant_tag_and_other_scopes_ask_nothing() {
         let read = |src: &str, c23: bool| -> Vec<(String, u32, u32, String)> {
             let (_program, diags) = super::parse_with_opts(
@@ -49951,7 +49311,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D902` 的形状本：两枚码各一处分配、两句各一份抄本、那一问与挪账都在同一座里一位。
     fn d902_two_codes_one_seat_and_the_note_moves() {
         let code = include_str!("parser.rs")
             .split("\n#[cfg(test)]")
@@ -49982,9 +49341,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D900` 的正面本：同名**两枚都是定义** ⇒ gcc 先问 `redefinition of ‘X’`（落点在新声明符
-    /// 的标识符）+ 伴句 `previous definition of ‘X’ with type ‘…’`（落在旧名子）。每一行的期望串
-    /// 都由同一把尺量得（`.work_tmp/st_d900/gcc_cols.txt`，`-std=gnu23` 档逐枚）。
     fn d900_two_definitions_ask_gccs_redefinition_and_the_note() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let (_program, diags) = super::parse_with_opts(
@@ -50072,7 +49428,6 @@ mod tests {
                 .collect();
             assert_eq!(read(src), want, "D900: 两枚定义那两句整串钉: {src}");
         }
-        // 第三枚定义仍点**第一枚**（实测「合上才挪、冲突不挪」：四句两两成对）。
         assert_eq!(
             read("int v = 1; int v = 2; int v = 3;"),
             vec![
@@ -50096,8 +49451,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D900` 的反面本：**定义 ↔ 试探声明/原型**那一格不许问（实测 `R5`/`R6`/`R10`/`R11`
-    /// 两侧都收），遮蔽与无初值也不算第二枚定义。
     fn d900_a_definition_beside_a_declaration_asks_nothing() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let (_program, diags) = super::parse_with_opts(
@@ -50130,12 +49483,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D900` 的形状本：一枚新码、一句抄本（伴句仍复用 `E1167`，该抄本自本码起**五位**读者）、
-    /// 那一臂只在这一座里一位、`new_is_def` 签名一位 + 判据一位，「这一枚是不是定义」那两枚读法
-    /// （`v.init.is_some()` 两处、`f.body.is_some()` 三处 ⇒ 按实数钉；本座与既有读者共读同一枚事实，
-    /// 本站不给「有没有体」再造第二枚账）。
-    /// **一枚不钉的形**：`char s[] = "ab"; char s[] = "abcd";` 的两句本站都交、落点同，只差伴句把
-    /// `char` 拼成 `signed char` ⇒ 那是 🔴 `D904` 的账，不在本枚钉死。
     fn d900_one_code_one_copy_and_the_arm_sits_in_the_same_seat() {
         let code = include_str!("parser.rs")
             .split("\n#[cfg(test)]")
@@ -50148,18 +49495,11 @@ mod tests {
             .join("\n");
         for (seat, want) in [
             ("\"E1173\"", 1),
-            // `redefinition of ‘…’` 这一**句式**现有两座：本座说对象/函数、🟢 `D902` 那一座说 tag，
-            // 各配自己的落点与伴句（按实数钉 2 处，不并格也不合码）。
             ("redefinition of ‘", 2),
-            // 这一枚旗现在有四名读者（本座一句、🔴 `D925` 那枚共用判据的签名与两处入口）⇒
-            // 不数旗、数**句式**：D900 那一问的入口按实数钉 1 处（`D925` 站把「块作用域里的函数
-            // 定义是 GNU 嵌套函数（新实体）」那一面收进共用判据 ⇒ 本座不另挂臂）。
             ("if !d919_clash && prev.3 && new_is_def && matches!(", 1),
             ("fn d900_", 0),
             ("v.init.is_some(),", 2),
             ("f.body.is_some(),", 1),
-            // `-fgnu89-inline`：两处声明合并位把「有没有函数体」这一问换成了合取式
-            // （GNU89 的非 static inline 定义不落外部定义 ⇒ 不算 redefinition）。
             ("f.body.is_some() && !self.gnu89_inline_only_decl(f),", 2),
         ] {
             assert_eq!(
@@ -50171,12 +49511,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D899` 的正面本：顶层限定符那一问的两句**整串钉**（`conflicting type qualifiers for ‘X’`
-    /// 没有 `; have ‘…’` 那一截 + 伴句 `E1167`）。每一行的期望串都由同一把尺量得 SAME
-    /// （`.work_tmp/st_d899/forms.tsv` 两档逐枚同读 ⇒ gcc 侧与本站侧的种类/行列/文本逐字同）。
-    /// 伴句两面按实测分：先前是**标量** ⇒ 顶层 qual 折掉（`Q1`/`Q2`/`Q3`/`Q8`/`Q20`）；先前是
-    /// **带 tag 的记录** ⇒ qual 留着（`Q22` 印 `‘const struct S’`）；先前那枚带初值 ⇒ 伴句是
-    /// **definition**（`Q19`）。别名那一面（`Q15`）本站少 `{aka}` 一截 ⇒ ⚪ `D917`。
     fn d899_top_level_qualifier_conflict_asks_the_two_sentences() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let (_program, diags) = super::parse_with_opts(
@@ -50274,10 +49608,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D899` 的反面本（三面实测同读零句）：①**同 qual** 的重声明（`Q5` 两枚 `const int`、
-    /// `Q18` 两枚 `_Atomic int`）；②本来就该收的 `Q6` `int v; int v;`；③顶层 qual 落在
-    /// **函数返回**（`Q9`）与**形参**（`Q10`）上 gcc 都不问 ⇒ 本座只许管**对象**那一族
-    /// （判据里 `kind` 一闸，不写第三闸）。
     fn d899_same_qualifiers_and_the_function_slots_ask_nothing() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let (_program, diags) = super::parse_with_opts(
@@ -50299,7 +49629,6 @@ mod tests {
             "const int f(void); int f(void) { return 1; }",
             "int f(const int x); int f(int x) { return x; }",
             "_Atomic int v; _Atomic int v;",
-            // 🔴 `D899` 站再量：`typeof(N)` 把 N 名下那枚顶层 qual **一起带来** ⇒ 不许按「写下的」比。
             "const unsigned long a[2][2]; extern typeof(a) a;",
             "const int v; extern typeof(v) v;",
             "const int a[3]; typeof(a) a;",
@@ -50308,7 +49637,6 @@ mod tests {
         ] {
             assert_eq!(read(src), Vec::new(), "D899: 本座一句都不许多: {src}");
         }
-        // 对照面：`typeof` 之外**又写下**一枚顶层 qual ⇒ 那两句照交（实测 `T4` 两档同读）。
         assert_eq!(
             read("int v; extern typeof(v) const v;"),
             vec![
@@ -50325,7 +49653,6 @@ mod tests {
     }
 
     #[test]
-    /// 🔴 `D899` 的形状本：一枚码一处分配、抄本一份、账与主账同一个变更点。
     fn d899_one_code_one_copy_and_one_change_point() {
         let code = include_str!("parser.rs")
             .split("\n#[cfg(test)]")
@@ -50343,16 +49670,12 @@ mod tests {
             ("&mut self.d896_main,", 1),
             ("fn d899_qual_pre(", 1),
             ("fn d899_note_keeps_qual(", 1),
-            // 改钉留痕（🔴 `D987` 站）：这一名册现有**六位**读者 —— 本座那一问、🟢 `D899` 的
-            // `typeof` 合账，以及 🔴 `D987` 的只读判据 `d987_is_read_only`（写位仍只一处）。
             ("d899_main_quals", 6),
             ("d899_typeof_quals", 6),
             ("fn d899_effective_quals(", 1),
             ("self.d899_effective_quals(", 1),
             ("fn d899_with_typeof(", 1),
             ("self.d899_with_typeof(", 4),
-            // 改钉留痕（🔴 `D899` 站）：`_Atomic` 那一枚旗与外层 struct 定义体的 qual 快照
-            // 收进来之后，「写下的顶层 qual」自成一判据座，四位读者各只留一枚调用。
             ("fn d899_written_quals(", 1),
             ("self.d899_written_quals(", 4),
         ] {
@@ -51812,19 +51135,6 @@ mod tests {
                 )],
             ),
         ];
-        // AC4 修前：gcc rc=1 不落产物，本站 rc=0 落产物（一句不问）
-        // AC7 修前：gcc rc=1 不落产物，本站 rc=0 落产物（一句不问）
-        // AC8 修前：gcc rc=1 不落产物，本站 rc=0 落产物（一句不问）
-        // AC9 修前：gcc rc=1 不落产物，本站 rc=0 落产物（一句不问）
-        // AC27 修前：gcc rc=1 不落产物，本站 rc=0 落产物（一句不问）
-        // AC28 修前：gcc rc=1 不落产物，本站 rc=0 落产物（一句不问）
-        // AC30 修前：gcc rc=1 不落产物，本站 rc=0 落产物（一句不问）
-        // AC31 修前：gcc rc=1 不落产物，本站 rc=0 落产物（一句不问）
-        // AC32 修前：gcc rc=1 不落产物，本站 rc=0 落产物（一句不问）
-        // AC33 修前：gcc rc=1 不落产物，本站 rc=0 落产物（一句不问）
-        // AC34 修前：gcc rc=1 不落产物，本站 rc=0 落产物（一句不问）
-        // ZM2 修前：gcc rc=1 不落产物，本站 rc=0 落产物（一句不问）
-        // ZM3 修前：gcc rc=1 不落产物，本站 rc=0 落产物（一句不问）
         for (tag, src, want) in cases {
             let mut opts = crate::parser::ParseOptions::default();
             opts.is_c23 = true; // 尺面跑的是 `-std=gnu23` ⇒ 书里必须用同一档（`constexpr` 在这一档才是关键字）
@@ -51904,15 +51214,6 @@ mod tests {
                 vec![(1u32, 16u32, "expected identifier or ‘(’ before ‘constexpr’".to_string())],
             ),
         ];
-        // ZM1 修前：gcc rc=1 不落产物（1:16 expected identifier or ‘(’ before ‘constexpr’），本站 rc=0 落产物、一句不问
-        // ZM4 修前：gcc rc=1 不落产物（1:21 expected identifier or ‘(’ before ‘constexpr’），本站 rc=0 落产物、一句不问
-        // ZM5 修前：gcc rc=1 不落产物（1:18 expected identifier or ‘(’ before ‘constexpr’），本站 rc=0 落产物、一句不问
-        // ZM7 修前：gcc rc=1 不落产物（1:15 expected identifier or ‘(’ before ‘constexpr’），本站 rc=0 落产物、一句不问
-        // ZM9 修前：gcc rc=1 不落产物（1:16 expected identifier or ‘(’ before ‘constexpr’），本站 rc=0 落产物、一句不问
-        // ZM1 宿主另交 `1:29 warning: no semicolon at end of struct or union`（本站的恢复走法不同 ⇒ 差文另登）
-        // ZM4 宿主另交 `1:38 warning: no semicolon at end of struct or union`（本站的恢复走法不同 ⇒ 差文另登）
-        // ZM5 宿主另交 `1:35 warning: no semicolon at end of struct or union`（本站的恢复走法不同 ⇒ 差文另登）
-        // ZM7 宿主另交 `1:28 warning: no semicolon at end of struct or union`（本站的恢复走法不同 ⇒ 差文另登）
         for (tag, src, want) in cases {
             let mut opts = crate::parser::ParseOptions::default();
             opts.is_c23 = true; // 尺面跑的是 `-std=gnu23` ⇒ `constexpr` 在这一档才是关键字
@@ -52049,14 +51350,6 @@ mod tests {
                 )],
             ),
         ];
-        // ZN1 修前：`-std=gnu23` 本站 rc=1 交「type defaults to ‘int’ in declaration of ‘b’ [-Wimplicit-int]」；`-std=gnu89` 本站 rc=0 落产物=OBJ 一句不问
-        // ZN2 修前：`-std=gnu23` 本站 rc=1 交「type defaults to ‘int’ in declaration of ‘b’ [-Wimplicit-int]」；`-std=gnu89` 本站 rc=0 落产物=OBJ 一句不问
-        // ZN3 修前：`-std=gnu23` 本站 rc=1 交「type defaults to ‘int’ in declaration of ‘b’ [-Wimplicit-int]」；`-std=gnu89` 本站 rc=0 落产物=OBJ 一句不问
-        // ZN4 修前：`-std=gnu23` 本站 rc=0 交「一句不问」；`-std=gnu89` 本站 rc=0 落产物=OBJ 一句不问
-        // ZN9 修前：`-std=gnu23` 本站 rc=1 交「type defaults to ‘int’ in declaration of ‘b’ [-Wimplicit-int]」；`-std=gnu89` 本站 rc=0 落产物=OBJ 一句不问
-        // ZN10 修前：`-std=gnu23` 本站 rc=1 交「type defaults to ‘int’ in declaration of ‘c’ [-Wimplicit-int]」；`-std=gnu89` 本站 rc=0 落产物=OBJ 一句不问
-        // ZN11 修前：`-std=gnu23` 本站 rc=1 交「type defaults to ‘int’ in declaration of ‘asm’ [-Wimplicit-int]」；`-std=gnu89` 本站 rc=1 落产物=- 一句不问
-        // ZN12 修前：`-std=gnu23` 本站 rc=1 交「expected type, got Semi」；`-std=gnu89` 本站 rc=1 落产物=- 一句不问
         for (tag, src, want) in cases {
             for c23 in [true, false] {
                 let mut opts = crate::parser::ParseOptions::default();
@@ -52246,12 +51539,6 @@ mod tests {
                 vec![(1u32, 15u32, "expected ';', '=', '(', got Ident".to_string())],
             ),
         ];
-        // O1 修前：gnu23 本站 rc=0 落产物=OBJ 交「一句不问」；gnu89 本站 rc=0 落产物=OBJ 交「一句不问」 （宿主两档都 rc=1 不落产物：1:32 expected ‘;’ before ‘__auto_type’）
-        // O4 修前：gnu23 本站 rc=1 落产物=- 交「type defaults to ‘int’ in declaration of ‘x’ [-Wimplicit-int]」；gnu89 本站 rc=0 落产物=OBJ 交「一句不问」 （宿主两档都 rc=1 不落产物：1:1 unknown type name ‘__nonexistent_kernel_macro’）
-        // O6 修前：gnu23 本站 rc=0 落产物=OBJ 交「一句不问」；gnu89 本站 rc=0 落产物=OBJ 交「一句不问」 （宿主两档都 rc=1 不落产物：1:10 expected ‘;’ before ‘__auto_type’）
-        // O11 修前：gnu23 本站 rc=0 落产物=OBJ 交「一句不问」；gnu89 本站 rc=0 落产物=OBJ 交「一句不问」 （宿主两档都 rc=1 不落产物：1:20 expected ‘=’, ‘,’, ‘;’, ‘asm’ or ‘__attribute__’ before ‘w’）
-        // Q7 修前：gnu23 本站 rc=0 落产物=OBJ 交「一句不问」；gnu89 本站 rc=0 落产物=OBJ 交「一句不问」 （宿主两档都 rc=1 不落产物：1:19 expected ‘=’, ‘,’, ‘;’, ‘asm’ or ‘__attribute__’ before ‘fi’）
-        // O7 修前：gnu23 本站 rc=1 落产物=- 交「expected ';', '=', '(', got Ident」；gnu89 本站 rc=1 落产物=- 交「expected ';', '=', '(', got Ident」 （宿主两档都 rc=1 不落产物：1:14 expected ‘;’ before ‘__auto_type’）
         for (set, cases) in [("-std=gnu23", &c23), ("-std=gnu89", &c89)] {
             let c23 = set == "-std=gnu23";
             for (tag, src, want) in cases {
@@ -52350,7 +51637,6 @@ mod tests {
     /// 🔴 `D978` 档位本：gcc 内置浮点类型的 GNU 拼写 `__float128` / `__bf16` 是**类型名**（不是可丢掉的宏）。
     /// 三形 `F8`/`F13`/`F14` 修前两面都有：`gnu23` 本站 `rc=1` 不落产物 = **过拒真程序**（glibc `bits/floatn.h:97` 的
     /// `typedef __float128 _Float128;` 就这么写 ⇒ 摘掉 🟢 `D951` 那圈 eater 之后每一枚含系统头的腿都红）；
-    /// `gnu89` 修前是 eater 把那一枚吃掉 ⇒ implicit-int 收下并落产物、一句不交 = **假收蒙成「碰巧同档」**。
     /// 修后三形两档都与宿主同 `rc=0` 落产物（这一回是真认得那枚类型名）。九枚反面锚（`_Float16`…`_Decimal128`）修前修后都整串同读 ⇒ 一枚不许动。
     /// 界外一枚 `F9 __ibm128` 宿主自己 `unknown type name ‘__ibm128’` ⇒ 本枚不许顺手收进来（两档都仍 `rc=1`，
     /// 只差措辞与 `did you mean ‘__int128’` 那一枚提示）。期望取自机读尺 `f_post_gnu{23,89}.jsonl`
@@ -52403,10 +51689,6 @@ mod tests {
                 )],
             ),
         ];
-        // F8 修前 gnu23：本站 rc=1 落产物=- 交「type defaults to ‘int’ in declaration of ‘af128’ [-Wimplicit-int]」；修前 gnu89：本站 rc=0 落产物=OBJ 一句不问（宿主两档都 rc=0 落产物）
-        // F13 修前 gnu23：本站 rc=1 落产物=- 交「type defaults to ‘int’ in declaration of ‘abf’ [-Wimplicit-int]」；修前 gnu89：本站 rc=0 落产物=OBJ 一句不问（宿主两档都 rc=0 落产物）
-        // F14 修前 gnu23：本站 rc=1 落产物=- 交「type defaults to ‘int’ in declaration of ‘QQ’ [-Wimplicit-int]」；修前 gnu89：本站 rc=0 落产物=OBJ 一句不问（宿主两档都 rc=0 落产物）
-        // F9 修前 gnu23：本站 rc=1 落产物=- 交「type defaults to ‘int’ in declaration of ‘aibm’ [-Wimplicit-int]」；修前 gnu89：本站 rc=0 落产物=OBJ 一句不问（宿主两档都 rc=0 落产物）
         for (set, cases) in [("-std=gnu23", &c23), ("-std=gnu89", &c89)] {
             let c23 = set == "-std=gnu23";
             for (tag, src, want) in cases {
@@ -52461,7 +51743,6 @@ mod tests {
         }
     }
 
-    /// 🟢 `D980` 目标本：**内置/扩展浮点拼写的支持表按目标问**（实测三枚宿主（本机 15.3.0 ＋ 交叉 15.2.0），
     /// `.work_tmp/st_d980/forms_tgt.tsv` 十六形 × 三目标 × 两档；机读 `pre_*.jsonl` 修前 ⇒ `post_*.jsonl` 修后）。
     /// 敏感四形 = 修前那 10 枚假收面（`__float128` 只在 x86-64 在位；`_Decimal32/64/128` 在 riscv64 不支持）。
     /// 判据是 🟢 `D978`（算不算类型名）与 🟢 `D979`（`_Float128x` 三目标都不支持）之外的第三问 ⇒ 别并格。
@@ -52525,16 +51806,6 @@ mod tests {
                 )]),
             ),
         ];
-        // T8 aarch64 gnu23 修前：宿主 (1,-) ／本站 (0,OBJ) = 目标侧假收（本站收下宿主拒的形）
-        // T8 riscv64 gnu23 修前：宿主 (1,-) ／本站 (0,OBJ) = 目标侧假收（本站收下宿主拒的形）
-        // T11 riscv64 gnu23 修前：宿主 (1,-) ／本站 (0,OBJ) = 目标侧假收（本站收下宿主拒的形）
-        // T12 riscv64 gnu23 修前：宿主 (1,-) ／本站 (0,OBJ) = 目标侧假收（本站收下宿主拒的形）
-        // T13 riscv64 gnu23 修前：宿主 (1,-) ／本站 (0,OBJ) = 目标侧假收（本站收下宿主拒的形）
-        // T8 aarch64 gnu89 修前：宿主 (1,-) ／本站 (0,OBJ) = 目标侧假收（本站收下宿主拒的形）
-        // T8 riscv64 gnu89 修前：宿主 (1,-) ／本站 (0,OBJ) = 目标侧假收（本站收下宿主拒的形）
-        // T11 riscv64 gnu89 修前：宿主 (1,-) ／本站 (0,OBJ) = 目标侧假收（本站收下宿主拒的形）
-        // T12 riscv64 gnu89 修前：宿主 (1,-) ／本站 (0,OBJ) = 目标侧假收（本站收下宿主拒的形）
-        // T13 riscv64 gnu89 修前：宿主 (1,-) ／本站 (0,OBJ) = 目标侧假收（本站收下宿主拒的形）
         for (set, c23) in [("-std=gnu23", true), ("-std=gnu89", false)] {
             for (tag, src, arch, want) in &cases {
                 let mut opts = crate::parser::ParseOptions::default();
@@ -54418,36 +53689,6 @@ mod tests {
                 Cell::Gate(0u32, vec![]),
             ),
         ];
-        // P1 修前（gnu23）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘char *’;previous declaration of ‘p’ with type ‘const char *» ／ 本站 (0,OBJ) 交 «」
-        // P1 修前（c11）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘char *’;previous declaration of ‘p’ with type ‘const char *» ／ 本站 (0,OBJ) 交 «」
-        // P1 修前（gnu89）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘char *’;previous declaration of ‘p’ with type ‘const char *» ／ 本站 (0,OBJ) 交 «」
-        // P2 修前（gnu23）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘const char *’;previous declaration of ‘p’ with type ‘char *» ／ 本站 (0,OBJ) 交 «」
-        // P2 修前（c11）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘const char *’;previous declaration of ‘p’ with type ‘char *» ／ 本站 (0,OBJ) 交 «」
-        // P2 修前（gnu89）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘const char *’;previous declaration of ‘p’ with type ‘char *» ／ 本站 (0,OBJ) 交 «」
-        // P3 修前（gnu23）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘int *’;previous declaration of ‘p’ with type ‘volatile int » ／ 本站 (0,OBJ) 交 «」
-        // P3 修前（c11）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘int *’;previous declaration of ‘p’ with type ‘volatile int » ／ 本站 (0,OBJ) 交 «」
-        // P3 修前（gnu89）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘int *’;previous declaration of ‘p’ with type ‘volatile int » ／ 本站 (0,OBJ) 交 «」
-        // P4 修前（gnu23）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘volatile int *’;previous declaration of ‘p’ with type ‘int » ／ 本站 (0,OBJ) 交 «」
-        // P4 修前（c11）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘volatile int *’;previous declaration of ‘p’ with type ‘int » ／ 本站 (0,OBJ) 交 «」
-        // P4 修前（gnu89）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘volatile int *’;previous declaration of ‘p’ with type ‘int » ／ 本站 (0,OBJ) 交 «」
-        // P5 修前（gnu23）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘char **’;previous declaration of ‘p’ with type ‘const char » ／ 本站 (0,OBJ) 交 «」
-        // P5 修前（c11）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘char **’;previous declaration of ‘p’ with type ‘const char » ／ 本站 (0,OBJ) 交 «」
-        // P5 修前（gnu89）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘char **’;previous declaration of ‘p’ with type ‘const char » ／ 本站 (0,OBJ) 交 «」
-        // P9 修前（gnu23）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘char *’;previous declaration of ‘p’ with type ‘const char *» ／ 本站 (0,OBJ) 交 «」
-        // P9 修前（c11）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘char *’;previous declaration of ‘p’ with type ‘const char *» ／ 本站 (0,OBJ) 交 «」
-        // P9 修前（gnu89）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘char *’;previous declaration of ‘p’ with type ‘const char *» ／ 本站 (0,OBJ) 交 «」
-        // P10 修前（gnu23）：宿主 (1,-) 交 «conflicting types for ‘f’; have ‘char *(void)’;previous declaration of ‘f’ with type ‘const » ／ 本站 (0,OBJ) 交 «」
-        // P10 修前（c11）：宿主 (1,-) 交 «conflicting types for ‘f’; have ‘char *(void)’;previous declaration of ‘f’ with type ‘const » ／ 本站 (0,OBJ) 交 «」
-        // P13 修前（gnu23）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘volatile char *’;previous declaration of ‘p’ with type ‘con» ／ 本站 (0,OBJ) 交 «」
-        // P13 修前（c11）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘volatile char *’;previous declaration of ‘p’ with type ‘con» ／ 本站 (0,OBJ) 交 «」
-        // P13 修前（gnu89）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘volatile char *’;previous declaration of ‘p’ with type ‘con» ／ 本站 (0,OBJ) 交 «」
-        // P15 修前（gnu23）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘char *’;previous declaration of ‘p’ with type ‘const char *» ／ 本站 (0,OBJ) 交 «」
-        // P15 修前（c11）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘char *’;previous declaration of ‘p’ with type ‘const char *» ／ 本站 (0,OBJ) 交 «」
-        // P15 修前（gnu89）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘char *’;previous declaration of ‘p’ with type ‘const char *» ／ 本站 (0,OBJ) 交 «」
-        // P19 修前（gnu23）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘int *’;previous declaration of ‘p’ with type ‘T’ {aka ‘cons» ／ 本站 (0,OBJ) 交 «」
-        // P19 修前（c11）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘int *’;previous declaration of ‘p’ with type ‘T’ {aka ‘cons» ／ 本站 (0,OBJ) 交 «」
-        // P19 修前（gnu89）：宿主 (1,-) 交 «conflicting types for ‘p’; have ‘int *’;previous declaration of ‘p’ with type ‘T’ {aka ‘cons» ／ 本站 (0,OBJ) 交 «」
-        // P21 修前（gnu89）：宿主 (0,OBJ) 交 «» ／ 本站 (1,-) 交 «conflicting types for ‘f’; have ‘const int *(void)’;previous」
         assert_eq!(cases.len(), 11, "正面本枚数不对 ⇒ 有格空过");
         for (tag, src, want) in &cases {
             check(src, want);
@@ -54708,28 +53949,6 @@ mod tests {
                 Cell::Gate(2u32, vec![(1u32, 48u32), (1u32, 55u32)]),
             ), // Fold ← c23
         ];
-        // Z1 修前（Keep）：宿主 (1,-) 交 «conflicting type qualifiers for ‘v’;previous declaration of ‘v’ with type ‘T’ {aka ‘const in» ／ 本站 (0,OBJ) 交 «」
-        // Z1 修前（KeepAtomic）：宿主 (1,-) 交 «conflicting type qualifiers for ‘v’;previous declaration of ‘v’ with type ‘T’ {aka ‘const in» ／ 本站 (0,OBJ) 交 «」
-        // Z1 修前（Fold）：宿主 (1,-) 交 «conflicting type qualifiers for ‘v’;previous declaration of ‘v’ with type ‘T’ {aka ‘const in» ／ 本站 (0,OBJ) 交 «」
-        // Z2 修前（Keep）：宿主 (1,-) 交 «conflicting types for ‘f’; have ‘int(void)’;previous declaration of ‘f’ with type ‘const T(v» ／ 本站 (0,OBJ) 交 «」
-        // Z4 修前（Keep）：宿主 (0,OBJ) 交 «» ／ 本站 (1,-) 交 «conflicting type qualifiers for ‘v’;previous declaration of ‘v’ 」
-        // Z4 修前（KeepAtomic）：宿主 (0,OBJ) 交 «» ／ 本站 (1,-) 交 «conflicting type qualifiers for ‘v’;previous declaration of ‘v’ 」
-        // Z4 修前（Fold）：宿主 (0,OBJ) 交 «» ／ 本站 (1,-) 交 «conflicting type qualifiers for ‘v’;previous declaration of ‘v’ 」
-        // Z9 修前（Keep）：宿主 (1,-) 交 «assignment of read-only variable ‘v’» ／ 本站 (0,OBJ) 交 «」
-        // Z9 修前（KeepAtomic）：宿主 (1,-) 交 «assignment of read-only variable ‘v’» ／ 本站 (0,OBJ) 交 «」
-        // Z9 修前（Fold）：宿主 (1,-) 交 «assignment of read-only variable ‘v’» ／ 本站 (0,OBJ) 交 «」
-        // Z11 修前（Keep）：宿主 (1,-) 交 «conflicting type qualifiers for ‘v’;previous declaration of ‘v’ with type ‘CJ’ {aka ‘const i» ／ 本站 (0,OBJ) 交 «」
-        // Z11 修前（KeepAtomic）：宿主 (1,-) 交 «conflicting type qualifiers for ‘v’;previous declaration of ‘v’ with type ‘CJ’ {aka ‘const i» ／ 本站 (0,OBJ) 交 «」
-        // Z11 修前（Fold）：宿主 (1,-) 交 «conflicting type qualifiers for ‘v’;previous declaration of ‘v’ with type ‘CJ’ {aka ‘const i» ／ 本站 (0,OBJ) 交 «」
-        // Z12 修前（Keep）：宿主 (1,-) 交 «assignment of read-only variable ‘v’» ／ 本站 (0,OBJ) 交 «」
-        // Z12 修前（KeepAtomic）：宿主 (1,-) 交 «assignment of read-only variable ‘v’» ／ 本站 (0,OBJ) 交 «」
-        // Z12 修前（Fold）：宿主 (1,-) 交 «assignment of read-only variable ‘v’» ／ 本站 (0,OBJ) 交 «」
-        // Z15 修前（Keep）：宿主 (0,OBJ) 交 «» ／ 本站 (1,-) 交 «conflicting type qualifiers for ‘v’;previous declaration of ‘v’ 」
-        // Z15 修前（KeepAtomic）：宿主 (0,OBJ) 交 «» ／ 本站 (1,-) 交 «conflicting type qualifiers for ‘v’;previous declaration of ‘v’ 」
-        // Z15 修前（Fold）：宿主 (0,OBJ) 交 «» ／ 本站 (1,-) 交 «conflicting type qualifiers for ‘v’;previous declaration of ‘v’ 」
-        // Z18 修前（Keep）：宿主 (1,-) 交 «assignment of read-only variable ‘v’;assignment of read-only variable ‘w’» ／ 本站 (0,OBJ) 交 «」
-        // Z18 修前（KeepAtomic）：宿主 (1,-) 交 «assignment of read-only variable ‘v’;assignment of read-only variable ‘w’» ／ 本站 (0,OBJ) 交 «」
-        // Z18 修前（Fold）：宿主 (1,-) 交 «assignment of read-only variable ‘v’;assignment of read-only variable ‘w’» ／ 本站 (0,OBJ) 交 «」
         assert_eq!(cases.len(), 22, "正面本枚数不对 ⇒ 有格空过");
         for (tag, src, fold, want) in &cases {
             check(src, *fold, want);
@@ -54994,12 +54213,6 @@ mod tests {
                 Cell::Gate(1u32, vec![(1u32, 38u32)]),
             ),
         ];
-        // R1 修前：宿主 (1,-) 交 «assignment of read-only variable ‘g’» ／ 本站 (0,OBJ) 一句不交 = 假收
-        // R2 修前：宿主 (1,-) 交 «assignment of read-only variable ‘g’» ／ 本站 (0,OBJ) 一句不交 = 假收
-        // R3 修前：宿主 (1,-) 交 «assignment of read-only variable ‘s’» ／ 本站 (0,OBJ) 一句不交 = 假收
-        // R5 修前：宿主 (1,-) 交 «assignment of read-only variable ‘n’» ／ 本站 (0,OBJ) 一句不交 = 假收
-        // R9 修前：宿主 (1,-) 交 «assignment of read-only variable ‘g’» ／ 本站 (0,OBJ) 一句不交 = 假收
-        // R11 修前：宿主 (1,-) 交 «assignment of read-only variable ‘ex’» ／ 本站 (0,OBJ) 一句不交 = 假收
         for c23 in [true, false] {
             for (_tag, src, want) in &cases {
                 check(src, c23, want);
@@ -55077,8 +54290,6 @@ mod tests {
             // `D988` 那一座里的一枚读者 ⇒ 「一座判据」没变，「两处读者」变「一处读者」；
             // `E0030`/`W0030` 的码与抄本一字未动（`assignment of read-only variable` 那一族照旧）。
             ("self.d987_is_read_only(&name.name)", 1),
-            // 合并后 `var_qual_of` 成为名册的公共读口：D899 声明、D899 合账、D900 冲突、
-            // D987 只读、D999 形参回退与 D1001 数组维各一位；写位仍只 `d899_main_quals` 那一处。
             ("self.var_qual_of(name)", 6),
             (".any(|(q, sc)| q.is_const()", 1),
             ("Self::d936_scope_is_file(sc)", 1),
@@ -55369,14 +54580,6 @@ mod tests {
                 ],
             ),
         ];
-        // Y1 修前（gnu89）：宿主 (1,-) conflicting types for ‘f’; have ‘int(void)’ ／ 本站 (0,OBJ) 一句不交 = 假收
-        // Y2 修前（gnu89）：宿主 (1,-) conflicting types for ‘f’; have ‘int(void)’ ／ 本站 (0,OBJ) 一句不交 = 假收
-        // Y3 修前（gnu89）：宿主 (1,-) conflicting types for ‘f’; have ‘char(void)’ ／ 本站 (0,OBJ) 一句不交 = 假收
-        // Y8 修前（gnu89）：宿主 (1,-) conflicting types for ‘m’; have ‘const int(void)’ ／ 本站 (0,OBJ) 一句不交 = 假收
-        // Y13 修前（gnu89）：宿主 (1,-) conflicting types for ‘aq’; have ‘int(void)’ ／ 本站 (0,OBJ) 一句不交 = 假收
-        // Y16 修前（gnu89）：宿主 (1,-) conflicting types for ‘sf’; have ‘int(void)’ ／ 本站 (0,OBJ) 一句不交 = 假收
-        // Y18 修前（gnu89）：宿主 (1,-) conflicting types for ‘bf’; have ‘int(void)’ ／ 本站 (0,OBJ) 一句不交 = 假收
-        // Y13 修前（c11）：宿主 (1,-) conflicting types for ‘aq’; have ‘int(void)’ ／ 本站 (0,OBJ) 一句不交 = 假收
         for (tag, src, want) in &cases {
             let fold = match tag.split(':').next().unwrap() {
                 "keep" => RetQualFold::Keep,
@@ -55641,13 +54844,6 @@ mod tests {
                 )]),
             ),
         ];
-        // T1 arm 修前：宿主 (1,-) 一句 `‘_Float16’ is not supported on this target` ／ 本站 (0,OBJ) 一句不交 = 目标侧假收
-        // T5 arm 修前：宿主 (1,-) 一句 `‘_Float64x’ is not supported on this target` ／ 本站 (0,OBJ) 一句不交 = 目标侧假收
-        // T6 arm 修前：宿主 (1,-) 一句 `‘_Float128’ is not supported on this target` ／ 本站 (0,OBJ) 一句不交 = 目标侧假收
-        // T11 arm 修前：宿主 (1,-) 一句 `decimal floating-point not supported for this target` ／ 本站 (0,OBJ) 一句不交 = 目标侧假收
-        // T12 arm 修前：宿主 (1,-) 一句 `decimal floating-point not supported for this target` ／ 本站 (0,OBJ) 一句不交 = 目标侧假收
-        // T13 arm 修前：宿主 (1,-) 一句 `decimal floating-point not supported for this target` ／ 本站 (0,OBJ) 一句不交 = 目标侧假收
-        // T16 arm 修前：宿主 (1,-) 一句 `‘_Float64x’ is not supported on this target` ／ 本站 (0,OBJ) 一句不交 = 目标侧假收
         for (_set, c23) in [("-std=gnu23", true), ("-std=gnu89", false)] {
             for (_tag, src, arch, want) in &cases {
                 check(src, *arch, c23, want);
@@ -55913,15 +55109,6 @@ mod tests {
                 ],
             ),
         ];
-        // AA1 修前：本站 rc=0 落产物=OBJ 交「一句不问」（宿主 rc=1 不落产物，两句见上面）
-        // AA2 修前：本站 rc=0 落产物=OBJ 交「一句不问」（宿主 rc=1 不落产物，两句见上面）
-        // AA3 修前：本站 rc=1 落产物=- 交「conflicting types for ‘v’; have ‘int[]’」（宿主 rc=1 不落产物，两句见上面）
-        // AA4 修前：本站 rc=1 落产物=- 交「conflicting types for ‘v’; have ‘int’」（宿主 rc=1 不落产物，两句见上面）
-        // AA10 修前：本站 rc=0 落产物=OBJ 交「一句不问」（宿主 rc=1 不落产物，两句见上面）
-        // AA14 修前：本站 rc=0 落产物=OBJ 交「一句不问」（宿主 rc=1 不落产物，两句见上面）
-        // B4 修前：本站 rc=0 落产物=OBJ 交「一句不问」（宿主 rc=1 不落产物，两句见上面）
-        // B7 修前：本站 rc=0 落产物=OBJ 交「一句不问」（宿主 rc=1 不落产物，两句见上面）
-        // B11 修前：本站 rc=0 落产物=OBJ 交「一句不问」（宿主 rc=1 不落产物，两句见上面）
         for (tag, src, want) in cases {
             for c23 in [true, false] {
                 let mut opts = crate::parser::ParseOptions::default();
@@ -56196,20 +55383,6 @@ mod tests {
             ("G13", r#"long double ld;"#, vec![]),
             ("G14", r#"_Float64 d;"#, vec![]),
         ];
-        // G1 修前：本站 rc=0 落产物=OBJ 交「一句不问」（宿主 rc=1 不落产物，句子见上面）
-        // G2 修前：本站 rc=0 落产物=OBJ 交「一句不问」（宿主 rc=1 不落产物，句子见上面）
-        // G3 修前：本站 rc=0 落产物=OBJ 交「一句不问」（宿主 rc=1 不落产物，句子见上面）
-        // G4 修前：本站 rc=0 落产物=OBJ 交「一句不问」（宿主 rc=1 不落产物，句子见上面）
-        // G5 修前：本站 rc=0 落产物=OBJ 交「一句不问」（宿主 rc=1 不落产物，句子见上面）
-        // G7 修前：本站 rc=0 落产物=OBJ 交「一句不问」（宿主 rc=1 不落产物，句子见上面）
-        // H1 修前：本站 rc=0 落产物=OBJ 交「一句不问」（宿主 rc=1 不落产物，句子见上面）
-        // H2 修前：本站 rc=0 落产物=OBJ 交「一句不问」（宿主 rc=1 不落产物，句子见上面）
-        // H3 修前：本站 rc=0 落产物=OBJ 交「一句不问」（宿主 rc=1 不落产物，句子见上面）
-        // H4 修前：本站 rc=0 落产物=OBJ 交「一句不问」（宿主 rc=1 不落产物，句子见上面）
-        // H5 修前：本站 rc=0 落产物=OBJ 交「一句不问」（宿主 rc=1 不落产物，句子见上面）
-        // H6 修前：本站 rc=0 落产物=OBJ 交「一句不问」（宿主 rc=1 不落产物，句子见上面）
-        // H7 修前：本站 rc=0 落产物=OBJ 交「一句不问」（宿主 rc=1 不落产物，句子见上面）
-        // H8 修前：本站 rc=0 落产物=OBJ 交「一句不问」（宿主 rc=1 不落产物，句子见上面）
         for (set, cases) in [("-std=gnu23", &c23), ("-std=gnu89", &c89)] {
             let c23 = set == "-std=gnu23";
             for (tag, src, want) in cases {
@@ -56267,8 +55440,6 @@ mod tests {
         }
     }
 
-    // ==== 🔴 `D869` 三本（由 .work_tmp/st_d869/gen_d869.py 从机读尺生成，勿手抄）====
-    /// 读一句：种类 + 行:列 + 文字（三枚种类折成 `E`/`W`/`N`）。
     fn d869_read_opts(src: &str, c23: bool) -> Vec<(char, u32, u32, String)> {
         let mut opts = crate::parser::ParseOptions::default();
         opts.is_c23 = c23;
@@ -56285,9 +55456,6 @@ mod tests {
             .collect()
     }
 
-    /// 🔴 `D869` 正面本：多维数组**只有首维**允许空着 ⇒ 元素那一圈写下 `[]` 时宿主交**两句同位**
-    /// （主句复用 🟢 `D685` 那座 `E0037`、伴句新码 `N0004`），两句都落 **declarator 的名字位**；
-    /// 类型名那一支（`typeof`）伴句里**没有**名子 ⇒ 那一臂归 ⚪ `D955` 的落点户，不在本枚改钉。
     #[test]
     fn d869_multidimensional_bounds_ask_gccs_pair_at_the_declarator_name() {
         let cases: &[(&str, &str, &[(char, u32, u32, &str)])] = &[
@@ -56319,8 +55487,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D869` 反面锚本：宿主**零句**的那几形 —— 首维空着合法、`[0]` 是完整元素、
-    /// 指针吃不完整数组合法、`[*]` 合法、VLA 合法 ⇒ 修时一枚都不许多问（两档同钉）。
     #[test]
     fn d869_the_multidimensional_shapes_gcc_accepts_stay_silent() {
         let cases: &[&str] = &[
@@ -56351,8 +55517,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D869` 形状本：判据一座 + 发射一座 + 读者逐枚认领 + 旗的住处 + 抄本各一份（座位实数由本轮现读，
-    /// 注释先折掉 ⇒ 数的就是代码。
     #[test]
     fn d869_one_judgement_seat_its_readers_and_single_copies() {
         let raw = include_str!("parser.rs");
@@ -56375,10 +55539,6 @@ mod tests {
             3,
             "写「这一圈是 []」的住处变了（一枚座 + 两支不经座的直写位）"
         );
-        // 🟢 `D1009` 站改钉（改钉留痕）：`[*]` 那一圈**也**经这一枚旗（宿主那一圈走 `size_varies = true` ⇒ 元素完整，
-        // 与「写下的 `[]`」不同判据 ⇒ 交 `false`），住处 1 → 2 枚。数字由机器尺现算（同一把口径：剥注释 +
-        // 只取 `#[cfg(test)]` 之前，`.work_tmp/st_d1009/diag/counts.py`）；反面锚 `void f(int p[3][*]);` 宿主零句、
-        // 本站也零句（`.work_tmp/st_d1009/u_mid_*.jsonl` 的 `U5` 四档 SAME）⇒ 多这一枚旗没把合法形状读成过拒。
         assert_eq!(
             code.matches("self.d869_dim_written.push(false);").count(),
             2,
@@ -56404,9 +55564,6 @@ mod tests {
         assert_eq!(code.matches(r#"N0004"#).count(), 1, "一枚码一座");
     }
 
-    /// 🔴 `D1009` 正面本：`[*]` 数组形参在**函数原型作用域**里合法，宿主四档一句不问 ⇒
-    /// 本站一枚都不许多问（宿主 `gcc/c/c-parser.cc:5046` 认语法、`gcc/c/c-decl.cc:7526` 只把
-    /// 那一圈折成 `size_varies`）。正面 12 形 × 两枚 setting 同零句。
     #[test]
     fn d1009_star_array_parameters_in_prototype_scope_stay_silent() {
         let cases: &[&str] = &[
@@ -56434,10 +55591,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1009` 判据本：三族句子逐枚钉 —— ①原型作用域之外 ⇒ «‘[*]’ not allowed in other than
-    /// function prototype scope» 落**本圈 `[`**；②**带体的函数定义** ⇒ 同一句落**声明起点**（宿主那一句
-    /// 不带 loc，实测 1:1）；③`static` 与 `[*]`／无尺寸打架 ⇒ 两句同位不同句、落 `static` 自己。
-    /// 真源 `gcc/c/c-decl.cc:5346`/`gcc/c/c-decl.cc:8445`/`gcc/c/c-parser.cc:5055`/`:5065`。
     #[test]
     fn d1009_star_sentences_land_where_gcc_puts_them() {
         let cases: &[(&str, &str, &[(char, u32, u32, &str)])] = &[
@@ -56516,7 +55669,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1009` 形状本：语法座一枚 + 十三位读者 + 射程账一进一出 + 码只一处分配（实数现读）。
     #[test]
     fn d1009_one_syntax_seat_thirteen_readers_and_one_code() {
         let raw = include_str!("parser.rs");
@@ -56556,17 +55708,10 @@ mod tests {
         );
     }
 
-    // ==== 🔴 `D1003` 三本（gen_d1003.py + fixpins_d1003.py 从机读尺生成，勿手抄）====
-    /// 🔴 `D1003` 的读数那一枚：默认档 `gnu23`（尺的宿主读数同档）。
     fn d1003_read(src: &str) -> Vec<(char, u32, u32, String)> {
         d869_read_opts(src, true)
     }
 
-    /// 🔴 `D1003` 正面本：把 `void` 值**当值要**的那一族句子逐枚钉 —— 种类、行、列、文字
-    /// 全按宿主（尺两侧同跑：`.work_tmp/st_d1003/mid5_forms_{{v,wb}}_*.jsonl` 的 `gcc` 一侧，
-    /// 修前基线 `v_pre2_*`/`wb_pre2_*` = 同一把尺跑 🟢 `D1009` 门链后的 release）。55 形。
-    /// 两族句子两种落点：①«void value not ignored as it ought to be» 落**那枚 void 值自己**（宿主 `STRIP_TYPE_NOPS` +
-    /// `EXPR_LOC_OR_LOC`），②«invalid use of void expression» 落**要值的那一枚运算**（赋值符、一元符、cast、实参）。
     #[test]
     fn d1003_void_value_sentences_land_where_gcc_puts_them() {
         let cases: &[(&str, &str, &[(char, u32, u32, &str)])] = &[
@@ -56858,10 +56003,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1003` 反面锚：宿主**零句**的那些形 —— 值没被要、或那一问属于别的判据。
-    /// 13 形逐枚零句（`V3`/`V8` 是 🟢 `D863` 已收的界、`V9` 逗号左端只求值、
-    /// `V11`/`W63` 是 `sizeof` 那一格、`W87` 是 `(void)` 丢弃值、`W91` 末位不是 void、
-    /// `W101` 是三元值被丢掉 ⇒ **建造位不许发句**（本站一度在此过拒真程序，按实测改口））。
     #[test]
     fn d1003_void_value_anchors_never_ask() {
         let cases: &[&str] = &[
@@ -56887,8 +56028,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1003` 形状本：判据座一枚、发射座一枚、抄本按宿主的句子族分两枚，读者按臂逐枚点名。
-    /// 数字**现读源码**（与尺同一把口径），改座位必须先看这里红。
     #[test]
     fn d1003_one_seat_two_sentences_and_their_readers() {
         let raw = include_str!("parser.rs");
@@ -56933,19 +56072,9 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1003` 残面本：本户已答、但按实测还差一格的那几枚。钉**本站现读**（不是宿主），
-    /// 户主按实数登记在册（差文那一格是别的判据，本行不吞 ⇒ 一格一判据）。
     #[test]
     fn d1003_void_value_residuals_are_pinned() {
-        // 改钉留痕（🔴 `D1018` 收口那一轮，机读 `.work_tmp/st_d1010/nb_d1003v_*.jsonl` + `nb_d1003wb_*.jsonl` 四档）：凡基数是 `void *` 的形，本站现在多交宿主那一枚
-        // «dereferencing ‘void *’ pointer»（🔴 `D1018` 的警告座，四档逐枚同判、落运算符自己）⇒ 下面这些行按实数改钉；
-        // 句子本身的**落点**仍差两格（本站指下标节点起点、宿主指 `[`）⇒ 那一格按实数新立 ⚪ `D1039`。
-
         let cases: &[(&str, &str, &[(char, u32, u32, &str)])] = &[
-            // 改钉留痕（🔴 `D1018` 收口那一轮，机读 `.work_tmp/st_d1018/post_gnu23.jsonl`）：`W115` 多出的
-            // 那枚 `('W',1,34,"dereferencing ‘void *’ pointer")` 是 🔴 `D1018` 的警告座交的（宿主同一位、
-            // 四档逐枚同判）⇒ 本行按实数改钉；句子文字的落点仍差两格（本站指节点起点 32、宿主指 `[` 34）
-            // ⇒ 那一格按实数新立 ⚪ `D1039`，户主不是本户。
             (
                 "W115",
                 "int f(void *vp, int i){ return vp[i]; }",
@@ -56999,8 +56128,6 @@ mod tests {
         }
     }
 
-    // ==== 🔴 `D1006` 三本（gen_d1006.py 从机读尺生成，勿手抄）====
-    /// 🔴 `D1006` 正面本：原型参数表之后又跟 K&R 类型表 ⇒ 宿主一句硬错落**函数名**，五档同。
     #[test]
     fn d1006_old_style_table_after_prototype_is_rejected() {
         let cases: &[(&str, &str, &[(char, u32, u32, &str)])] = &[
@@ -57039,8 +56166,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1006` 反面锚：**纯** K&R（形参类型全没写）宿主零句 ⇒ 本行一枚不许问（问过就是
-    /// 过拒真程序）；其余形子的句子归别户（🟢 `D844`／🔴 `D968`），本册只钉「本行不多问」。
     #[test]
     fn d1006_pure_knr_lists_are_never_rejected() {
         let cases: &[&str] = &[
@@ -57057,7 +56182,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1006` 形状本：发射座一枚 + 一枚码 + 读者与判据各一枚（数字现读源码）。
     #[test]
     fn d1006_one_seat_one_reader_and_one_code() {
         let raw = include_str!("parser.rs");
@@ -57084,8 +56208,6 @@ mod tests {
         }
     }
 
-    // ==== 🔴 D1020 三本 ====
-    /// 🔴 `D1020` 正面本：宿主的句子按种类/行/列/文字逐枚钉（尺的 `gcc` 一侧）。4 形。
     #[test]
     fn d1020_function_returning_function_is_rejected_by_name() {
         let cases: &[(&str, &str, &[(char, u32, u32, &str)])] = &[
@@ -57122,7 +56244,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1020` 反面锚：宿主零句的合法形（函数指针、typedef 函数名做返回、普通定义）⇒ 本站一枚不多问。4 形。
     #[test]
     fn d1020_valid_function_types_are_never_asked() {
         let cases: &[&str] = &[
@@ -57139,12 +56260,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1020` 残面本：句子已同、本站曾多交语法 cascade 的形（cascade 归 🔴 `D1007` 那一臂）
-    /// ⇒ 按实测钉现读。1 形。
-    /// **改钉留痕（🔴 `D1007` 第二臂收口那一轮）**：`int (*(g(void))(int)){ return 0; }` 的四句
-    /// cascade 是「组参数表被误判成对象声明 ⇒ `{` 处报错」造成的；第二臂把它交回函数定义收尾
-    /// 之后本站只剩 `D1020` 那一句，与宿主（`gnu23`/`gnu89` 实测各 1 句、`rc=1`）**逐字同**。
-    /// 该残面按实数闭合：册仍逐格钉住，期望从五句改一句（零回归、纯变好）。
     #[test]
     fn d1020_residual_cascade_readings_are_pinned_as_measured() {
         let cases: &[(&str, &str, &[(char, u32, u32, &str)])] = &[(
@@ -57164,7 +56279,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1020` 形状本：判据一枚、码一枚、抄本一枚、恢复一格一枚、读者三枚（声明位 + 两臂）。
     #[test]
     fn d1020_one_seat_one_copy_and_three_readers() {
         let raw = include_str!("parser.rs");
@@ -57193,18 +56307,6 @@ mod tests {
         }
     }
 
-    // ==== 🔴 D1011 三本 ====
-
-    // ==== 🔴 D1011 三本 ====
-
-    // ==== 🔴 D1011 三本 ====
-
-    // ==== 🔴 D1011 三本 ====
-
-    // ==== 🔴 D1011 三本 ====
-
-    /// 🔴 `D1011` 正面本：宿主的种类/行/列/文字逐枚钉（机读 `w_post_*.jsonl` 的 `gcc` 一侧），
-    /// 落点是**量自己**的起始 token。12 形。
     #[test]
     fn d1011_switch_quantity_lands_on_the_operand_where_gcc_puts_it() {
         let cases: &[(&str, &str, &[(char, u32, u32, &str)])] = &[
@@ -57281,8 +56383,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1011` 反面锚：宿主零句的合法量（`char`/`short`/`enum`/typedef/`_Bool`/指针算术…）
-    /// ⇒ 本站一枚都不许问。15 形（机读：宿主 `diags` 为空、`rc=0` 落产物）。
     #[test]
     fn d1011_valid_switch_quantities_are_never_asked() {
         let cases: &[(&str, &str)] = &[
@@ -57308,8 +56408,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1011` 残面本：同一把尺照出来的**别户**格子，按本站现读钉死并点名户主。
-    /// 规矩：本户那一问不许跑到这些形上（判据一枚、一格一户）；现读动了就要改钉留痕。
     #[test]
     fn d1011_residual_readings_from_other_houses_are_pinned_as_measured() {
         let cases: &[(&str, &str, &[(char, u32, u32, &str)], &str)] = &[
@@ -57331,8 +56429,6 @@ mod tests {
                 .map(|(k, l, c, m)| (*k, *l, *c, (*m).to_string()))
                 .collect();
             assert_eq!(got, exp, "D1011 残面现读动了（户主 {owner}）: {tag}");
-            // 闸按本轮实测改口径（改钉留痕）：类型收口后本户那一问允许在残面形上**照宿主的句子**响，
-            // 但不许自创句子或多加句子 ⇒ 句子文字逐枚核（落点之差由钉死的现读与 ⚪ `D1027` 记账）。
             assert!(
                 got.iter()
                     .filter(|x| x.3.contains("switch quantity not an integer"))
@@ -57342,7 +56438,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1011` 形状本：一座判据、一枚抄本、一处读者；文字只许出现在抄本里。
     #[test]
     fn d1011_one_seat_one_copy_and_one_reader() {
         let raw = include_str!("parser.rs");
@@ -57370,10 +56465,6 @@ mod tests {
         );
     }
 
-    /// 🔴 `D1012` 正面本：实参枚数配不上原型 ⇒ 与宿主同句、同落点、同伴句。
-    /// 尺 = `.work_tmp/st_d1012/forms_p2.tsv` 四档同跑（机读 `q_host_*.jsonl`／`q_post5_*.jsonl`）；
-    /// 落点是**被调那枚表达式写下的起点**（`P1` 1:29 = `h`、`P17` 1:34 = `*`、`P18` 1:29 = `(`）⇒ 三臂逐枚钉死。
-    /// 档位线那三枚（P19, P21, P5）另入档位本；此处 15 枚四档逐枚同读（机读核过）。
     #[test]
     fn d1012_arity_mismatch_lands_where_gcc_puts_it() {
         let cases: &[(&str, &str, &[(char, u32, u32, &str)])] = &[
@@ -57511,8 +56602,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1012` 反面锚：宿主**零句**的枚数形状 ⇒ 本站一枚都不许问（四档逐枚同读、机读核过）。
-    /// 含变长参前段配得上（"P8"/"P9"）、空括号/K&R 在四档都零句的合法调用（"P20"/"P23"）。
     #[test]
     fn d1012_argument_counts_gcc_accepts_are_never_asked() {
         let cases: &[(&str, &str)] = &[
@@ -57532,9 +56621,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1012` 档位本：`()` 写的参数表**只在 `gnu23` 档**等于「零枚参数」（`P5`/`P21`），
-    /// 非 `gnu23` 三档不规定参数 ⇒ 四档同拒就是错。`P19` 另带 🟢 `D896` 的 `conflicting types`（`gnu23` 档）
-    /// ⇒ 同一枚形两档读数不同，逐档各钉一枚（宿主 `c11`/`c99`/`gnu89` 三档逐枚同读，机读核过）。
     #[test]
     fn d1012_empty_paren_prototype_line_follows_the_tier() {
         let cases: &[(&str, &str, bool, &[(char, u32, u32, &str)])] = &[
@@ -57590,17 +56676,9 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1012` 残面本：同一把尺照出来的**别户**格子，按本站现读钉死并点名户主（机读 `q_post5_*.jsonl`）。
-    /// - P11：新立 🔴 `D1024`（实参**类型**那一问，与枚数不同格）
-    /// - P12：新立 ⚪ `D1025`（隐式声明的伴句 + 内建那一枚 warning）
-    /// - P25：新立 ⚪ `D1026`（«called object is not a function or function pointer» 的后续）
     #[test]
     fn d1012_residual_readings_from_other_houses_are_pinned_as_measured() {
         let cases: &[(&str, &str, bool, &[(char, u32, u32, &str)], &str)] = &[
-            // 改钉留痕（🔴 `D1024` 收口那一轮，机读 `.work_tmp/st_d1024/q_mid3_*.jsonl` × 四档）：
-            // 本户尺上的 `P11` 由「本站零句、`rc=0` 落产物」（修前的红线）转成与宿主同读 ——
-            // 主句 1:50 «incompatible type for argument 1 of ‘h’» + 伴句 1:28 «expected ‘int’ …»，
-            // `rc=1` 不落产物 ⇒ 户主从「新立 🔴 `D1024`」改成本户**已收**的邻居句子。
             (
                 "P11",
                 "struct S{int a;} s; void h(int); void f(void){ h(s); }",
@@ -57677,8 +56755,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1012` 形状本：账本一座（三态）、写手三处（声明/定义/对象各一）、判据一座、发射一座、读者一处；
-    /// «declared here» 的抄本与 🟢 `D863` **共用同一枚** ⇒ 全树那一句文字仍只一枚、`N0003` 仍只分配一次。
     #[test]
     fn d1012_one_account_three_writers_one_reader_and_a_shared_note_copy() {
         let raw = include_str!("parser.rs");
@@ -57695,12 +56771,8 @@ mod tests {
             ("d1012_decls: HashMap::new(),", 1usize),
             ("fn d1012_note_proto_site(", 1usize),
             ("self.d1012_note_proto_site(", 2usize),
-            // 改钉留痕（🔴 `D1024` 收口那一轮）：本户那本「原型三态」账多了一枚**真读者**
-            // （`d1024_ask_arg_types` 按同一枚 `proto` 划 K&R/空括号两态）⇒ 三枚改四枚，没另立一份账。
             ("self.d1012_decls", 4usize),
             (".insert(name.to_string(), (sp.clone(), proto, variadic));", 1usize),
-            // 改钉留痕（🔴 `D1024` 收口那一轮）：同一枚账本的**读**多了一枚 —— 本户的类型那一问要按
-            // 同一枚 `proto` 三态划 K&R/空括号两档（与 🟢 `D1012` 同一实测），不是另立一本账。
             ("self.d1012_decls.get(&name)", 2usize),
             ("fn d1012_proto_of(ty: &Type) -> Type {", 1usize),
             ("fn d1012_callee_name(e: &Expr) -> Option<String> {", 1usize),
@@ -57724,11 +56796,6 @@ mod tests {
         );
     }
 
-    /// 🔴 `D1022` 正面本：`?:` 的结果类型按**通常算术转换**折之后，19 形 × 四档与宿主逐枚同读
-    /// （尺 = `.work_tmp/st_d1022/forms_q.tsv`，机读 `q_host_*.jsonl`／`q_post_*.jsonl`；四档同读 ⇒ **无档位线**）。
-    /// 两族探针：①`_Static_assert(__builtin_types_compatible_p(__typeof__(v ? A : B), T))` 直接问**类型**；
-    /// ②`switch (v ? 1 : 2.5)`／`a[v ? 1 : 2.5]` 问「量的类型是不是整数」（🟢 `D1011`／⚪ `D1013` 的句子，
-    /// 类型折对之后**合法地响**）。修前 76 枚 `rc`/产物差格（宿主拒不落产物而本站收、以及反过来的过拒）。
     #[test]
     fn d1022_ternary_result_type_follows_the_usual_arithmetic_conversions() {
         let cases: &[(&str, &str, &[(char, u32, u32, &str)])] = &[
@@ -57766,8 +56833,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1022` 反面锚：宿主**零句**的那些三元 ⇒ 折叠不许把整数族折成浮点、也不许多问一句
-    /// （`v ? 1u : -1l` 是 `long`、`v ? s : 2` 是 `int`、`v ? p : q` 是指针 —— 全按实测，不照标准推）。
     #[test]
     fn d1022_ternaries_gcc_accepts_are_never_asked() {
         let cases: &[(&str, &str)] = &[
@@ -57801,9 +56866,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1022` 残面本：句子已同、只差**落点**的形 ⇒ 本站现读钉死并点名户主（落点那一格是新立的 ⚪ `D1027`：
-    /// `Expr::Cond` 节点自己的 span 不在量的起点）。`C10`（下标那一问）的句子出自 parse **之后**那一段 ⇒
-    /// 本册的读者（只跑 parse）照不到，那 4 格由腿逐格比 rc/产物/句数钉住；句子文字之差另有 ⚪ `D1013` 记账。
     #[test]
     fn d1022_residual_landings_are_pinned_as_measured() {
         let cases: &[(&str, &str, &[(char, u32, u32, &str)], &str)] = &[
@@ -57866,8 +56928,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1022` 形状本：一座小座（复数/虚数那一岔）+ 一处读者；算术那一岔**复用**在册的
-    /// `Type::common_real_type`（与 🟢 那族二元同一判据 ⇒ 不立第二户），本站**不发明新码**。
     #[test]
     fn d1022_one_small_seat_one_reader_and_no_new_code() {
         let raw = include_str!("parser.rs");
@@ -57892,12 +56952,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1024` 正面本：逐枚实参的类型配不上原型 ⇒ 58 形与宿主逐枚同读
-    /// （尺 = `.work_tmp/st_d1024/forms.tsv` 71 形，机读 `q_post_*.jsonl`；修前同一把尺 = `q_pre_*.jsonl`）。
-    /// 四族措辞（«incompatible type for argument»／«makes integer from pointer»／«makes pointer from
-    /// integer»／«from incompatible pointer type»）+ 伴句 «expected ‘X’ but argument is of type ‘Y’»
-    /// + «possible fix» 那一枚 ⇒ 种类/行列/文字三样一起钉。档位线只有 1 枚（`A15` ＝ 空括号 `()`
-    /// 只在 `gnu23` 档等于零枚参数 ⇒ 归 🟢 `D1012` 的实测）⇒ 期望按 `c23` 两档分别钉。
     #[test]
     fn d1024_argument_types_match_gcc_reading() {
         let cases: &[(&str, &str, &[(char, u32, u32, &str)], &[(char, u32, u32, &str)])] = &[
@@ -57974,9 +57028,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1024` 反面锚：宿主**零句**的形一枚不许多问 —— 算术与算术互喂（`int`↔`double`、`float`→`int`、
-    /// `_Bool`→`int`、枚举→`int`、复数→`double`）、`void *` 与任意对象指针、加限定符、数组退化、
-    /// 变长尾后的实参、老式定义与空括号（非 `gnu23` 档）全在这一本里（实测逐枚 `rc=0` 落产物）。
     #[test]
     fn d1024_arguments_gcc_accepts_are_never_asked() {
         let cases: &[(&str, &str)] = &[
@@ -58019,8 +57070,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1024` 残面本：`rc`/产物已与宿主同、只差**句子文字或落点**的形 ⇒ 本站现读钉死并点名户主
-    /// （修前这些形是红线：`rc`/产物都不齐）。
     #[test]
     fn d1024_residual_landings_are_pinned_as_measured() {
         let cases: &[(&str, &str, &[(char, u32, u32, &str)], &str)] = &[
@@ -58049,10 +57098,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1024` 形状本：判据座五枚（退化／算术名册／标量名册／`possible fix` 那一问／拼写）、
-    /// 发射座一枚、读者一枚（排在枚数那一问**之前**：实测 `C1` 宿主先交逐枚类型句、再交枚数句）、
-    /// 写手两枚（声明臂与定义臂各记一次形参落点）。码：硬错 `E1205`、软档 `W1002`、
-    /// 伴句 `N0005`（expected）与 `N0006`（possible fix）⇒ 一句一码，别户的字不许从本座出。
     #[test]
     fn d1024_seats_reader_and_codes() {
         let raw = include_str!("parser.rs");
@@ -58083,14 +57128,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1010` 正面本：成员位（`.`／`->`）吃一枚 **void 值** ⇒ 26 形 × 四档与宿主逐枚同读
-    /// （尺 = `.work_tmp/st_d1010/forms_m.tsv` 33 形，机读 `pre_*.jsonl`／`post_*.jsonl`）。
-    /// 档位差只出自**别户**（隐式函数声明那一户在 `gnu89` 交警告、其余档交硬错 ⇒ `M16`、`M17`、`M33` 三形），
-    /// 本户自己的那一问四档同判 ⇒ 册的期望按 `c23` 两档同钉、`gnu89` 那一列交腿逐格钉。
-    /// 两臂：点那一臂答 🟢 `D745` 同一句、落同一枚运算符 token；
-    /// `->` 那一臂答 🟢 `D1003` 的 «void value not ignored»、落 void 值自己的起点。
-    /// 修前 56 枚红线格（14 形 × 四档，**全在假收那一向**：宿主 `rc=1` 不落产物、
-    /// 本站只由 `src/ir.rs` 的 `W1010` 警告答 ⇒ `rc=0` 落产物），过拒 0 枚。
     #[test]
     fn d1010_member_on_void_value_matches_gcc_reading() {
         let cases: &[(&str, &str, &[(char, u32, u32, &str)])] = &[
@@ -58135,8 +57172,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1010` 反面锚：宿主**零句**的形一枚不许多问 —— `void` 值喂逗号左端（只求值不要值）那一格
-    /// 归 🟢 `D1003` 的「借来的/不要值」那一臂，本座不许抢着答。
     #[test]
     fn d1010_member_forms_gcc_accepts_are_never_asked() {
         let cases: &[(&str, &str)] =
@@ -58152,8 +57187,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1010` 残面本：`rc`/产物已与宿主同、只差**句子文字或句数**的形 ⇒ 本站现读钉死并点名户主
-    /// （修前 `M18`/`M19` 之外全是红线格）。`->` 臂的两形（`M4`/`M32`）已进正面本 ⇒ 这里没有本户的哨兵。
     #[test]
     fn d1010_residual_landings_are_pinned_as_measured() {
         let cases: &[(&str, &str, &[(char, u32, u32, &str)], &str)] = &[
@@ -58177,8 +57210,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1010` 形状本：本站**不发明新座** —— 分岔挂在 🟢 `D745` 的既有判据座里（一枚读者、一枚抄本、
-    /// 一枚码），`->` 臂复用 🟢 `D1003` 的既有读者 `d1003_ask_ignored` ⇒ 新码零枚。
     #[test]
     fn d1010_reuses_d745_seat_and_d1003_reader() {
         let raw = include_str!("parser.rs");
@@ -58208,15 +57239,6 @@ mod tests {
             assert_eq!(prod.matches(needle).count(), *want, "座位枚数动了: {needle}");
         }
     }
-    /// 🔴 `D1018` 正面本：`void *` 被解指／下标／`->` ⇒ 26 形 × 四档与宿主逐枚同读
-    /// （尺 = `.work_tmp/st_d1018/forms_n.tsv` 36 形，机读 `pre_*.jsonl`／`post_*.jsonl`；
-    /// 四档逐枚同判 ⇒ **无档位线**，那句是 `warning` 而不是 `permerror_opt`）。
-    /// 本户那一句 «dereferencing ‘void *’ pointer» 落**运算符自己**（`N6` 1:19 = `*`、`N1` 1:28 = `[`、
-    /// `N35` 1:37 = `->`）；`sizeof`／`_Alignof` 的操作数**不吃值** ⇒ 那一问在两臂里闭嘴
-    /// （`N5`/`N32`/`N33` 宿主零句）。修前 36 枚红线格（8 形 × 四档：
-    /// **本站把只求值不要值的合法形硬拒** = 过拒真程序；1 形反向 = 假收），修后红线 0。
-    /// 另有 2 形（`N4`/`N7`/`N31`/`N38`）宿主有一句出自 **lower 期**（`src/ir.rs` 的赋值左端那一问）⇒
-    /// 本册的读者（只跑 parse）照不到，那几形交**腿**逐格钉（与 🔴 `D1022` 的 `C10` 同一处理）。
     #[test]
     fn d1018_void_pointer_deref_warning_matches_gcc_reading() {
         let cases: &[(&str, &str, &[(char, u32, u32, &str)])] = &[
@@ -58261,9 +57283,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1018` 反面锚：宿主**零句**的形一枚不许多问 —— 指向完整类型的下标/解引用（`ip[i]`、`pp[i]`、
-    /// `sizeof *ip`）、`void` 函数调用落在只求值的位（`g();`、`(g(), 1);`）、以及**`sizeof`/`_Alignof`
-    /// 操作数里的 `void *`**（`N5`/`N32`/`N33` ⇒ 让位旗那一格）。
     #[test]
     fn d1018_legal_void_pointer_forms_are_never_asked() {
         let cases: &[(&str, &str)] = &[
@@ -58287,9 +57306,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1018` 残面本：`rc`/产物已与宿主同、只差**落点或句数**的形 ⇒ 本站现读钉死并点名户主
-    /// （七形只差落点 ⇒ ⚪ `D1039`；`N38`「两端都 void 的赋值」少一句 ⇒ ⚪ `D1040`，而那一句的另一半
-    /// 出自 lower 期 ⇒ 本册读者照不到 ⇒ `N38` 交腿钉）。
     #[test]
     fn d1018_residual_landings_are_pinned_as_measured() {
         let cases: &[(&str, &str, &[(char, u32, u32, &str)], &str)] = &[
@@ -58360,9 +57376,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1018` 形状本：警告座一枚（一句一抄本、一码）+ 三处调用（一元 `*`／下标 `[`／成员 `->`）+
-    /// 两臂让位（`sizeof` 表达式臂、`_Alignof` 两臂）+ 旗一枚；`src/ir.rs` 那一臂**摘掉**（下标的
-    /// void 硬错）且赋值左端那一问**新立** ⇒ 本站旧臂不许复活。
     #[test]
     fn d1018_one_warning_seat_three_calls_and_two_arms_muted() {
         let raw = include_str!("parser.rs");
@@ -58402,17 +57415,6 @@ mod tests {
         );
     }
 
-    /// 🔴 `D1017` 正面本：**表达式位**的 `asm`／`__asm__`／`__asm` ⇒ 18 形与宿主逐枚同读
-    /// （尺 = `.work_tmp/st_d1017/forms_g.tsv` 20 形 + 补充尺 `forms_g2.tsv` 8 形，
-    /// 机读 `pre_*.jsonl`／`post_*.jsonl`／`post2_*.jsonl`）。
-    /// 宿主那一问是**语法错**（不是语义问）：一句 «expected expression before ‘X’»（码 `E1159`，
-    /// `X` 照 `__asm__`/`asm` 原字拼 ⇒ `G4`/`G20`），落 `asm` **自己那枚 token**，`rc=1` 不落产物；
-    /// 且 `gnu23`/`c11`/`c99`/`gnu89` **四档同判**（`c11`/`c99` 的差别只在裸 `asm` 那一拼 ⇒ 残面本）。
-    /// 修前 20 枚红线格 = 5 形 × 四档**全在假收那一向**（`G1、G2、G5、G8、G17`：
-    /// 本站把 asm 当普通表达式收下 ⇒ `rc=0` 落产物），另 48 格 `rc` 对、种类对，
-    /// 只有文字与落点是事后那一问（«invalid use of void expression»／«void value not ignored»／
-    /// «switch quantity not an integer»）。过拒 0 枚。抄本与 🟢 `D862`（类型名写在表达式位）
-    /// **同一枚座** ⇒ 一句一抄本、不立第二户。
     #[test]
     fn d1017_asm_in_expression_position_matches_gcc_reading() {
         let cases: &[(&str, &str, &[(char, u32, u32, &str)])] = &[
@@ -58526,10 +57528,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1017` 反面锚：**语句位**的 asm 是 GNU 的合法语句（`__asm__("nop");`、带输出操作数的
-    /// asm 语句、`__asm__ __volatile__("nop");` ⇒ 6 形）⇒ 宿主四档零句、`rc=0` 落产物，
-    /// 本站一枚不许问。修前三形**也是零句** ⇒ 这枚锚的牙咬的是「把语句位也当表达式位问」那一改法
-    /// （本站第一版就踩过：语句臂走 `parse_expr` ⇒ `parse_unary` 的 asm 臂把合法的 asm 语句问死）。
     #[test]
     fn d1017_asm_statement_at_head_of_statement_is_never_asked() {
         let cases: &[(&str, &str)] = &[
@@ -58554,12 +57552,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1017` 残面本：分两类钉死并点名户主（⚪ `D1041`：严格档里裸 `asm` **不是关键字**，宿主按
-    /// 标识符读 + ⚪ `D1042`：🟢 `D1003` 的「不作答」那一格过了头）。①`rc`／产物／**落点列**已与宿主同、
-    /// 只差文字的 2 形；②仍是**假收红线**的 2 形（`G24` 语句位裸 `asm` 在严格档、
-    /// `G25` 语句表达式 `({ …; asm("nop" : "=r"(x)); })` 的末位是一枚 asm 语句 ⇒ 宿主照问 ①族）⇒
-    /// 本册只钉本站现读，红线由腿逐格挂着、修它得改钉留痕。`G4`/`G20` 的 `gnu23`/`gnu89` 一面与宿主
-    /// 逐枚同读（在正面本里），只有 `c11`/`c99` 一面差文字 ⇒ **档位线一枚、如实挂着**。
     #[test]
     fn d1017_residual_landings_are_pinned_as_measured() {
         let cases: &[(&str, &str, &[(char, u32, u32, &str)], &str)] = &[
@@ -58580,9 +57572,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1017` 形状本：语法错的抄本**一座**（与 🟢 `D862` 共用，码 `E1159`、两位读者各调一次）+
-    /// 表达式臂那一枚（先让位语句旗 ⇒ 旗只吃一枚 token）+ 语句臂立旗/清旗各一枚 + 语义那一问的
-    /// 让位旗一枚座、一处读、两处置。
     #[test]
     fn d1017_one_seat_two_callers_and_statement_flag_pair() {
         let raw = include_str!("parser.rs");
@@ -58617,8 +57606,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1034` 正面本：宿主**要问**的那些形（透明联合放行之后仍该硬问的）逐枚钉宿主的句子；
-    /// 四档逐枚同读 ⇒ 本户无档位线（机读 `post_*.jsonl` × 四档）。
     #[test]
     fn d1034_transparent_union_rejects_ask_exactly_like_gcc() {
         let cases: Vec<(&str, &str, Vec<(char, u32, u32, String)>)> = vec![
@@ -58635,9 +57622,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1034` 反面锚：属性**真接到类型**之后该一字不问的形（宿主四档零句、`rc=0` 落产物）。
-    /// 旧册靠「匿名 + 全员同尺寸」的代理放过的是另一批东西 ⇒ 这一本钉的是代理退场后**仍不许问**的格：
-    /// 属性在位、成员类型对得上 ⇒ 放行；`typedef uu uu2;` 那一层随类型实例一起走。
     #[test]
     fn d1034_transparent_union_instances_are_never_asked() {
         let cases: Vec<(&str, &str)> = vec![
@@ -58659,7 +57643,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1034` 残面本：本户收口后仍不齐的形，按**本站现读**钉死并逐形点户主（`rc`/产物在腿里逐档钉）。
     #[test]
     fn d1034_residual_readings_are_pinned_as_measured() {
         let cases: Vec<(&str, &str, Vec<(char, u32, u32, String)>, &str)> = vec![
@@ -58677,8 +57660,6 @@ mod tests {
         }
     }
 
-    /// 🔴 `D1034` 形状本：名册一枚（键 = 字段表那枚 `Arc` 的地址 ⇒ 随类型克隆不换、`typedef uu uu2;` 那一层
-    /// 自然跟着走）、写手四臂 + 读者一座；被实测否掉的两个写法不许复活；本户零枚新码。
     #[test]
     fn d1034_roster_seats_and_retired_proxies() {
         let raw = include_str!("parser.rs");
@@ -58720,11 +57701,8 @@ mod tests {
             2,
             "读者两座（实参相容一座 + 声明相容判据一座）"
         );
-        // 实测否掉的两处不许复活：旧「匿名 + 全员同尺寸」代理（`T2`/`T9` 放过坏程序）、
-        // 以及把属性记到 **tag 的 `Arc`** 上那一臂（`T11`/`T12`/`T18`/`T20` 宿主照旧硬问）。
         assert_eq!(count("d1024_union_members_uniform"), 0, "旧代理不许复活");
         assert_eq!(count("d1034_tag_key"), 0, "记 tag 的 `Arc` 那一臂不许复活");
-        // 本户不发句子 ⇒ 名册那几段里零枚 `Diagnostic`，也就零枚新码。
         let seat_lines: Vec<&str> = prod
             .lines()
             .filter(|l| l.contains("transparent_union") || l.contains("d1034"))

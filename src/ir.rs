@@ -1294,9 +1294,7 @@ fn validate_expr(expr: &TypedExpr, diagnostics: &mut Vec<Diagnostic>, opts: Vali
                     expr.span.clone(),
                 ));
             }
-            // C11 6.5.15p5：一侧是复数、另一侧是**实数**时，实数那一支隐式转成复数
-            // （GCC 同）⇒ 只有一支**既不沾复数也不是算术标量**（指针／记录）才拒。
-            // `pr30132.c` 的 `*t == 0.0 ? 0.0 : -*t` 正是「实数 vs 复数」。
+            // pr30132.c: *t == 0.0 ? 0.0 : -*t 是实数 vs 复数
             let complex_ok = |ty: &ValueType| {
                 is_complex_ty(ty)
                     || matches!(

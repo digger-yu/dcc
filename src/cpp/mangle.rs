@@ -1718,23 +1718,6 @@ pub fn mangle_template_args(prefix: &str, args: &[MangleType]) -> String {
     out
 }
 
-/// D1102: 把类型树里的**基类名**换成**书写限定链**给出的形态。
-///
-/// 背景: D1091 的「末段口径」 (D612) 让 `canvas::size_t` 这类**限定写的类成员
-/// typedef** 在 AST 里只剩裸名 `size_t` ⇒ 属主不可逆地丢了 ⇒ sema / native 只能
-/// 拿裸名做**非限定**查找 ⇒ 命中全局 `size_t` (`unsigned long`)。
-///
-/// 本函数是**平行通道**的消费端: `qual_path` 是 parser 记下的**书写限定链**
-/// (`DeclSpec::qual_path`), 它**不改** AST 里 `MangleType` 的拼写 (D612 一字不动),
-/// 只在**解析类型**的那一刻把**基类名**换成限定形态, 让下游走**限定链**那条
-/// 唯一真源 (`sema::resolve_nested_type_name` / `native` 的成员别名表)。
-///
-/// 判据:
-/// * 只换**基类名** (类型树里最内层那个 `Class`), 指针 / 引用 / 数组 / cv 层
-///   逐层透传 —— 那些是**声明符**的层级, 不携带名字 ([dcl.name]/[dcl.aoffset])。
-/// * `qual_path` 必须是**真限定名** (含 `::`) 才换; 裸名 (`None`) ⇒ 原样返回。
-/// * `Template` / `TplMember` 原样返回 —— template-id 的名字**本来就**带整段
-///   限定链 (D292 的类型真源), 不缺属主。
 pub fn qualify_base_class_name(ty: &MangleType, qual_path: Option<&str>) -> MangleType {
     let Some(q) = qual_path else {
         return ty.clone();

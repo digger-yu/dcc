@@ -1458,7 +1458,7 @@ pub fn preprocess(
     pp.define_builtin("__SIZEOF_LONG_DOUBLE__", if x86_32 { "12" } else { "16" });
     pp.define_builtin("__WCHAR_TYPE__", if short_wchar { "short unsigned int" } else { "int" });
     pp.define_builtin("__WINT_TYPE__", "unsigned int");
-    // `sizeof-macros-1.c` 直问这两枚（gcc 也预定义）；缺了会退化成「未声明」+ 文件作用域 VLA 两句。
+    // `sizeof-macros-1.c` 直问这两枚（gcc 也预定义）；缺了会退化成未声明+ 文件作用域 VLA 两句
     pp.define_builtin("__SIZEOF_WCHAR_T__", if short_wchar { "2" } else { "4" });
     pp.define_builtin("__SIZEOF_WINT_T__", "4");
     if short_wchar {
@@ -3367,7 +3367,6 @@ impl Preprocessor {
         let mut out = Vec::new();
         let mut phys = 1u32;
         let mut continued: Option<(String, u32)> = None; // (累积文本, 起始物理行)
-                                                         // C++ raw 字符串正文不受阶段 2 拼接影响：正文里的行尾反斜杠是内容而非续行符。
         let mut raw = RawTrack::new(cpp);
         let mut in_comment = false;
         for line in text.split('\n') {
@@ -8249,9 +8248,7 @@ impl Preprocessor {
 
     fn parse_primary(bytes: &[u8], pos: &mut usize) -> PPInt {
         Self::skip_ws(bytes, pos);
-        // 宽字符/Unicode 字符常量：`L'...'`、`u'...'`、`U'...'`、`u8'...'`。
-        // 🔴 它们的值是**码位**不是字节：`L'\400'` 是 256，按字节折叠就截成 0，
-        // `#if C`（C 是 `L'\400'`）于是走错分支（`widechar-1.c` 实测）。
+        // `#if C`（C 是 `L'\400'`）于是走错分支（`widechar-1.c` 实测）
         if *pos + 2 < bytes.len() {
             let (skip, wide) = match bytes[*pos] {
                 b'L' | b'u' | b'U' if bytes[*pos + 1] == b'\'' => (1, true),
@@ -8299,8 +8296,6 @@ impl Preprocessor {
         val
     }
 
-    /// 宽/Unicode 字符常量：按**码位**读数（八进制 `\400` 是 256、`\x100` 是 256，
-    /// `\uXXXX` 也是码位），而不是按字节折叠后截断。
     fn parse_char_const_wide(bytes: &[u8], pos: &mut usize) -> i64 {
         debug_assert!(bytes[*pos] == b'\'');
         *pos += 1; // skip '
@@ -8316,7 +8311,6 @@ impl Preprocessor {
         let val: i64 = if body.first() == Some(&b'\\') {
             match crate::cpp::const_text::decode_escape(body, 0) {
                 Some(d) => i64::from(d.value),
-                // 不认识的转义：按 GCC 口径丢掉反斜杠、保留后一个字符
                 None => String::from_utf8_lossy(body)
                     .chars()
                     .nth(1)

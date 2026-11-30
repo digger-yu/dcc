@@ -40,8 +40,6 @@ struct GccCapabilities {
     accepts_gnu23: bool,
 }
 
-/// Host GCC capabilities are process-wide test state, not properties of a source
-/// file. Cache them per executable so native and cross GCCs can coexist.
 fn gcc_capabilities(compiler: &str) -> GccCapabilities {
     static CACHE: OnceLock<Mutex<HashMap<String, GccCapabilities>>> = OnceLock::new();
     let mut cache = CACHE
@@ -79,9 +77,6 @@ pub(crate) fn gcc_is_available(compiler: &str) -> bool {
     gcc_capabilities(compiler).major.is_some()
 }
 
-/// The side-by-side diagnostic baselines in `c_lang.rs` were recorded with
-/// GCC 15. Older GCCs need row-level gates where warning severity or wording
-/// changed; this predicate keeps those gates independent of machine paths.
 pub(crate) fn gcc_is_15_or_newer(compiler: &str) -> bool {
     gcc_capabilities(compiler)
         .major
@@ -92,9 +87,6 @@ pub(crate) fn host_gcc_is_15_or_newer() -> bool {
     gcc_is_15_or_newer("gcc")
 }
 
-/// Normalize one host-GCC argument. Only the exact C23 spelling is aliased,
-/// and only when that executable rejected the capability probe above. Dcc
-/// callers must never use this helper for their own arguments.
 pub(crate) fn gcc_arg(compiler: &str, arg: &str) -> String {
     if arg == "-std=gnu23" && !gcc_capabilities(compiler).accepts_gnu23 {
         "-std=gnu2x".to_owned()
@@ -107,9 +99,6 @@ pub(crate) fn gcc_args(compiler: &str, args: &[&str]) -> Vec<String> {
     args.iter().map(|arg| gcc_arg(compiler, arg)).collect()
 }
 
-/// A `Command` whose GCC arguments pass through [`gcc_arg`]. All other
-/// `Command` APIs remain available through `Deref`; add language-mode flags
-/// before chaining APIs that return the underlying `Command`.
 pub(crate) struct GccCommand {
     inner: Command,
     compiler: String,
@@ -163,9 +152,6 @@ pub(crate) fn host_gcc_command() -> GccCommand {
     GccCommand::new("gcc")
 }
 
-/// Probe a small C extension without leaving a temporary source file behind.
-/// This is used only to gate the host half of a comparison; dcc still compiles
-/// the complete fixture unconditionally.
 pub(crate) fn gcc_source_compiles(compiler: &str, source: &str, flags: &[&str]) -> bool {
     let mut child = match GccCommand::new(compiler)
         .args(gcc_args(compiler, flags))
@@ -507,9 +493,6 @@ pub(crate) fn run_exe(path: &std::path::Path) -> i32 {
 /// ABI 互操作性最坏的失效形态。外部权威实现 (gcc) 的逐字节输出对照能把这类
 /// "内部一致但与世不符"的错误照出来。
 ///
-/// 注: 宿主 GCC 的 `-std=gnu23` 由 [`host_gcc_command`] 探测并按需别名成
-/// `-std=gnu2x`; dcc 始终收到原来的 `-std=gnu23`。两边链接都用主机 cc,
-/// 因而 libc 的 `printf` 格式化行为一致。
 pub(crate) fn run_gcc_cross_check(name: &str, source: &str) -> i32 {
     let dir = std::env::temp_dir();
     let gsrc = dir.join(format!("dcc-xcheck-{name}-{}.c", temp_tag()));

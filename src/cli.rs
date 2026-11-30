@@ -171,8 +171,6 @@ pub struct Config {
     pub parallel_codegen: bool, // -O2+ 默认多线程并行 emit（DCC_NO_PARALLEL=1 关闭）
     pub jobs: Option<usize>,    // -j<N>: 多文件并行编译线程数 (None=auto)
     pub permissive: bool,       // -fpermissive：未知 typedef 降级为 int
-    /// `-fgnu89-inline`：`inline`/`extern inline` 按 GNU89 语义（非 static 的 inline
-    /// 定义不产生外部定义，因此后面再写一枚普通定义不算 redefinition）。
     pub gnu89_inline: bool,
     pub cxx_native_mode: crate::cpp::feature_matrix::CxxNativeMode,
     pub raw_args: Vec<String>, // 原始参数（sanitizer/LTO 探测）

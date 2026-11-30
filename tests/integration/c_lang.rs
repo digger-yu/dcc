@@ -180,12 +180,7 @@ fn builtin_memmove_handles_overlap() {
     assert_eq!(rc, 0, "overlapping __builtin_memmove produced wrong bytes (rc={rc})");
 }
 
-/// 复数赋值到**非 Ident lvalue**（数组元素 / 成员 / 解引用）时，实部的换轨只许做
-/// 一次：`store_complex_at_rcx` 里的 `emit_scalar_to_xmm0_if_needed` 已经按目标内型
-/// 换过轨，再补一次 `emit_float_convert(源内型, 目标内型)` 就是对 double 值再跑一遍
-/// `cvtss2sd` —— 低 32 位全 0 被当成 float 转回来，实部归零
-/// (gcc-torture `execute/20020411-1.c` 的 `d[0] = foo();` 得 `0.0 -1.0`)。
-/// 四个 lvalue 形态 × 两个方向都钉住，只测实部不丢还不够：虚部那一路本来是好的。
+// execute/20020411-1.c: d[0] = foo(); 得 0.0 -1.0
 #[test]
 #[cfg(unix)]
 fn complex_assign_to_non_ident_lvalue_converts_each_component_once() {
@@ -6111,11 +6106,8 @@ fn d685_incomplete_field_accepts_only_what_gcc_allows() {
     let src = include_str!("../fixtures/c/d685_incomplete_field_accepts_only_what_gcc_allows.c");
     let feature = "-DDCC_TEST_GCC15_FLEXIBLE_ARRAY_MEMBERS";
 
-    // Portable incomplete-field/flexible-array cases stay active on old GCCs.
     assert_eq!(run_gcc_cross_check("d685-incomplete-field", src), 0);
 
-    // The typedef-folded sole flexible member is still a dcc semantic check,
-    // even when the host compiler is too old to supply a reference result.
     let (full, exe) = run_compile_and_run_flags("d685-incomplete-field-full", src, &[feature]);
     assert!(
         full.status.success(),
@@ -6157,11 +6149,8 @@ fn d693_flexible_array_accepts_only_what_gcc_allows() {
     let src = include_str!("../fixtures/c/d693_flexible_array_accepts_only_what_gcc_allows.c");
     let feature = "-DDCC_TEST_GCC15_FLEXIBLE_ARRAY_MEMBERS";
 
-    // Keep ordinary end-of-struct, zero-length and nested flexible arrays in
-    // the GCC 13 comparison instead of dropping the whole fixture.
     assert_eq!(run_gcc_cross_check("d693-flexible-array", src), 0);
 
-    // Sole-member/union flexible arrays remain mandatory dcc coverage.
     let (full, exe) = run_compile_and_run_flags("d693-flexible-array-full", src, &[feature]);
     assert!(
         full.status.success(),
@@ -10665,12 +10654,6 @@ fn d897_a_label_at_statement_position_beats_a_typedef_name_matches_the_host_gcc_
             "typedef int T; int f(int n){ switch(n) T: case 1: return 1; default: return 0; }",
         ),
     ];
-    // 本枚让路之后露出的三形（`A11` 出格的 `default`、`B1`/`B4` 的 duplicate label）**已由**
-    // 🟢 `D860`/`D911`/`D912` 那一站收走：`B1`/`B4` 进 `exact`（两句整串同，含伴句的 `void`），
-    // `A11` 进 `parity`（`switch(n) T: case 1: … default:` 这一形本站答的是 `case label not
-    // within a switch statement` @1:43，gcc 答 `‘default’ label not within a switch statement`
-    // @1:61 ⇒ `rc`/产物齐而句子与落点不齐，记在 🔴 `D912` 的残差那一格）。这一组留空当哨位：
-    // 将来再让路露出新的假收，下面的断言会红着提醒。
     let drop: &[(&str, &str)] = &[];
     assert_eq!(exact.len() + parity_only.len() + drop.len(), 36, "D897: 三十六形一枚不许掉");
     for (label, cases, strict) in [("exact", exact, true), ("parity", parity_only, false)] {
@@ -14398,8 +14381,6 @@ fn d981_the_float_spelling_table_answers_on_the_arm_row_too() {
         ("riscv64", "riscv64-unknown-linux-gnu", "riscv64-linux-gnu-gcc"),
         ("arm", "arm-linux-gnueabihf", "arm-linux-gnueabihf-gcc"),
     ];
-    // arm 那一行的宿主读数钉死（尺漂了先响在这里，不许跟着改判据）。
-    // T7/T8/T10 与其它目标敏感拼写一样是拒收，只是原表只挑了七枚做宿主锚。
     let host_expect: [(&str, &str, (i32, bool)); 10] = [
         ("T1", "arm", (1i32, false)),
         ("T5", "arm", (1i32, false)),
@@ -14443,9 +14424,6 @@ fn d981_the_float_spelling_table_answers_on_the_arm_row_too() {
                     &format!("d981-{tag}-{arch}-{std}"),
                 );
                 if *arch == "arm" && !arm_host_available {
-                    // Missing cross GCCs suppress only the host reference. The
-                    // ten pinned refusals plus default acceptance still check
-                    // every dcc arm cell in both dialects.
                     let want = host_expect
                         .iter()
                         .find(|(t, a, _)| *t == *tag && *a == *arch)
@@ -14738,10 +14716,6 @@ fn d987_writing_a_read_only_global_is_refused_both_modes() {
     let tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp-d987");
     fs::create_dir_all(&tmp).ok();
     let dcc = env!("CARGO_BIN_EXE_dcc");
-    // 改钉留痕（🔴 `D988` 站）：`R4`（指针对象自己那一层）／`R8`（下标那一层）／`R10`（自增那一臂）
-    // 原是这条腿的残面哨兵；`.work_tmp/st_d987/nb_gnu23.jsonl`/`nb_gnu89.jsonl` 现量两档三枚都与宿主
-    // 同 `rc` 同产物同句数（只剩引号拼法之差 ⇒ 归 ⚪ `D955`）⇒ 十二形整张按同一把尺的**宿主**读数重落，
-    // 哨兵表与哨兵循环随之删除。
     let forms: [(&str, &str); 12] = [
         ("R1", "const int g; int main(void){ g = 2; return 0; }"),
         ("R2", "const int g = 1; int main(void){ g = 2; return 0; }"),
@@ -17671,9 +17645,6 @@ fn d1005_return_class_conversion_matches_gcc_side_by_side() {
             let ds = String::from_utf8_lossy(&d.stderr).to_string();
             let gn = count(&gs);
             let dn = count(&ds);
-            // GCC 13 has no `-Wreturn-mismatch`; Y15 is already pinned by the
-            // dcc-only residual cells below. All other conversion severities
-            // are aligned by the narrow host flag above.
             if !(legacy_conversion && *tag == "Y15") {
                 assert_eq!(
                     g.status.success(),
@@ -17960,8 +17931,6 @@ fn d899_top_level_qualifier_conflicts_match_gcc_side_by_side() {
             let dn = count(&String::from_utf8_lossy(&d.stderr));
             assert_eq!(g.status.success(), d.status.success(), "D899 {tag} {std}: rc 档不同");
             assert_eq!(gobj.exists(), dobj.exists(), "D899 {tag} {std}: 产物在不在不同");
-            // GCC 13 reports the tag redefinition separately from the
-            // top-level qualifier conflict for Q7; GCC 15 folds the pair.
             let legacy_extra_diagnostic =
                 !host_gcc_is_15_or_newer() && std == "-std=gnu23" && *tag == "Q7";
             if same_tags.contains(tag) && !legacy_extra_diagnostic {
@@ -18127,8 +18096,6 @@ fn d922_tag_redefinition_matches_gcc_side_by_side() {
             } else {
                 assert_eq!(g.status.success(), d.status.success(), "D922 {tag} {std}: rc 档不同");
                 assert_eq!(gobj.exists(), dobj.exists(), "D922 {tag} {std}: 产物在不在不同");
-                // GCC 13 emits both the redefinition and qualifier-conflict
-                // errors for H4; the GCC 15 baseline folds them into one.
                 let legacy_extra_diagnostic =
                     legacy_tag_redefinition && std == "-std=gnu23" && *tag == "H4";
                 if same_tags.contains(tag) && !legacy_extra_diagnostic {

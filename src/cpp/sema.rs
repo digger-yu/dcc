@@ -4467,29 +4467,12 @@ impl Sema {
         path: &[String],
         name: &str,
     ) -> Result<Vec<SymbolId>, String> {
-        // 限定名访问: ns1::ns2::name / Enum::member
-        // 首段向外查找, 后续段在已解析作用域内查找
         let mut scope = self.global_scope();
-        // D220: 路径最后解析到的**类** (不是它的 scope, 是 ClassId 本身),
-        // 因为基类链查询的入口是 ClassId。见下面的 [class.member.lookup] 臂。
         let mut final_class: Option<ClassId> = None;
-        // D601: 路径最后解析到的**枚** (若有)。枚作限定符时末段只能是这枚枚自己的
-        // 枚举量, 所以这一身份存在期间, 按作用域的查找与按基类链的回退都不许参与
-        // (见 [`Self::enumerators_of_enum`])。
         let mut final_enum: Option<SymbolId> = None;
         for (idx, part) in path.iter().enumerate() {
-            // [basic.lookup.qual] 首段向外查找, 后续段限定在已解析作用域内
             let mut syms = self.lookup_qualifier_segment(scope, part, idx == 0);
             if syms.is_empty() {
-                // D1179 [class.member.lookup]/1: 嵌套类型名是**基类**的成员,
-                // 通过**派生类**限定也必须可见 —— 例 `sarif_result::worklist_item`,
-                // 而 `worklist_item` 定义在基类 `sarif_location_manager` 里。
-                // 路径**中间段**走的是 `lookup_qualified` (只查 `scope.lookup_local`),
-                // 不含基类链; 基类回退原先只对**末段** `name` 生效 (见下面 D220 臂)。
-                // GCC `diagnostic-format-sarif.cc:2248` 的 `add_any_include_chain`
-                // 因此停在 `'worklist_item' not found in qualified name`。
-                // 只接作用域持有者 (Class/Enum): 数据成员 / 函数名作不了路径段,
-                // 接进来会让下一段在没有作用域的情况下继续走, 反而吞掉真错误。
                 if let Some(owner) = self.scopes[scope.0].owner_symbol {
                     if matches!(self.get_symbol(owner).map(|s| s.kind), Some(CxxSymbolKind::Class))
                     {
@@ -4511,9 +4494,6 @@ impl Sema {
             }
             if syms.is_empty() {
                 if std::env::var("DCC_SEMA_TRACE").is_ok() {
-                    // 诊断: 这条硬错只给出末段名, 看不出整条限定链与它是在
-                    // **哪一个**被构建的声明里失败的 (依赖名未代入 vs 作用域
-                    // 真的没有这个名字, 两种修法完全不同)。
                     eprintln!(
                         "[sema-trace] QUALFAIL path=[{}] name={} idx={} in={}",
                         path.join("::"),
@@ -4522,35 +4502,24 @@ impl Sema {
                         self.use_site()
                     );
                 }
-                // D423: 这条墙同样按拼写出现在成百个点上, 光给末段名分不出
-                // 「依赖名未代入」与「作用域真的没有」。
                 return Err(self.with_site(format!("'{}' not found in qualified name", part)));
             }
-            // 找 namespace/class/enum 作为路径段
             let mut found_scope = None;
             for &s in &syms {
                 if let Some(sym) = self.get_symbol(s) {
                     match sym.kind {
                         CxxSymbolKind::Class | CxxSymbolKind::Namespace => {
                             found_scope = Some(sym.scope);
-                            // D220: 只有**类**才有基类链; 命名空间没有成员继承可言。
                             if matches!(sym.kind, CxxSymbolKind::Class) {
                                 final_class = Some(ClassId(s.0));
                             }
-                            // D601: 限定符里只有**末尾那一段是枚**时才按枚筛末段。
                             final_enum = None;
                             break;
                         },
-                        // D202 [dcl.typedef]/1 + [basic.lookup.qual]/1: typedef
-                        // 名指向类时是**那个类的另一个名字**, 可以作限定符前缀
-                        // (`typedef S wide; wide::create(p);`)。作用域取被指向
-                        // 的**类符号**的 scope —— 别名符号自己的 scope 是声明处的
-                        // 命名空间, 用它会把 `create` 查到隔壁去。
                         CxxSymbolKind::TypeAlias => {
                             if let CxxType::Class(id) = sym.ty.clone() {
                                 if let Some(c) = self.get_symbol(id.as_symbol()) {
                                     found_scope = Some(c.scope);
-                                    // D220: 别名作限定符时基类链属于**被指向的类**。
                                     final_class = Some(id);
                                     final_enum = None;
                                     break;
@@ -4558,22 +4527,8 @@ impl Sema {
                             }
                         },
                         CxxSymbolKind::Enum => {
-                            // D601 [enum.context]/7 + [basic.lookup.qual]/1: 枚名作
-                            // nested-name-specifier 时, 它**就是**末段的查找范围 ——
-                            // 只有这枚枚的枚举量算命中。旧臂只置 `is_enum` 而**不动
-                            // scope**, 而本圈的 `scope` 从 `global_scope()` 起算 ⇒
-                            // 类内成员体里写 `E14::z` 时末段查的是全局作用域, 交回
-                            // `'z' not found in qualified name … 限定符解析为类别名
-                            // '<not a class>'`; 从属主类起写的完整路径 (`A::E14::z`)
-                            // 恰好先把 scope 切到了类作用域, 才显得是通的。
-                            // 注意这里**不**把 scope 切到枚的声明处再按名查: dcc 把
-                            // 枚举量注入包围作用域 (`D493` 界内), 那样 `E14::m` 会连
-                            // 邻枚 `E13` 的枚量一起收下 (g++ 实测拒)。身份判据见
-                            // [`Self::enumerators_of_enum`]。
                             found_scope = Some(sym.scope);
                             final_enum = Some(sym.id);
-                            // 基类链的入口随限定符一起被枚接管: 更早那一段的类不再是
-                            // 末段的查找入口 (`E::e` 不沿继承找, 枚量也不是基类成员)。
                             final_class = None;
                             break;
                         },
@@ -4587,33 +4542,15 @@ impl Sema {
                 return Err(format!("'{}' is not a class or namespace", part));
             }
         }
-        // 在最终作用域中查找目标名称
         let mut syms = match final_enum {
-            // D601: 末段的查找范围 = 这枚枚的枚举量集合 (判据是枚的身份,
-            // 不是作用域, 更不是按名回退)。
             Some(eid) => self.enumerators_of_enum(eid, name),
             None => self.lookup_qualified(scope, name),
         };
         if syms.is_empty() && path.is_empty() {
-            // `::memcpy` 等全局内置函数: 与裸名同样的 -fbuiltin 补登记
             if let Some(sym) = self.declare_builtin_if_known(name) {
                 syms.push(sym);
             }
         }
-        // D220 [class.member.lookup]/1-2: 限定静态成员访问必须沿**基类链**继续找。
-        // `lookup_qualified(scope, name)` 只查该类**自己**的成员表, 于是
-        // ```cpp
-        // struct base { static bool includes_p (int); };
-        // struct pod : base { };
-        // template<typename T> bool is_a (int m) { return T::includes_p (m); }
-        // ```
-        // 以 `T = pod` 实例化后报 `'includes_p' not found in qualified name`
-        // (实测 /tmp/t55.cpp, g++ 正常; GCC `machmode.h` 的
-        // `scalar_int_mode : pod_mode<…>` 一系全靠继承拿 `includes_p`,
-        // 这是 D219 之后 25/34 generator TU 的首错)。
-        // 查找算法**复用**既有唯一真源 [`Self::lookup_in_class`] —— 它已经实现
-        // 「先本类, 再全部基类 (含虚基、逐层)」, 与非限定成员名同一套规则;
-        // 不在这里再写一份 BFS/歧义判定, 否则两条链会随时间漂移。
         if syms.is_empty() {
             if let Some(cid) = final_class {
                 let (inherited, _ambiguous) = self.lookup_in_class(cid, name);
@@ -4621,10 +4558,6 @@ impl Sema {
             }
         }
         if syms.is_empty() {
-            // 诊断必须带上**整条限定路径**与解析到的类: 只给成员名时, 排查
-            // 只能靠整文件二分 (实测 generator 的 `includes_p` 就是这样)。
-            // D601: 限定符是枚时也要说得出它的名字 —— 否则 `E14::m` 这类
-            // 「名字在邻枚里」的拒收只留下 `<not a class>`, 看不出查找范围。
             let resolved_class = final_class
                 .and_then(|cid| self.get_symbol(cid.as_symbol()))
                 .map(|s| s.name.clone())
@@ -6682,10 +6615,6 @@ impl Sema {
         let member_base = self
             .find_member_base_class(member, from_class)
             .ok_or_else(|| {
-                // 这条诊断此前只有一句话, 不带任何名字: 一个 3 万行的 TU 里「哪个成员、
-                // 从哪个类、成员登记在哪个类名下」三者全看不见, 只能整文件二分。
-                // 尤其 owner 那一栏是本站的判据 —— 「查不到」有两种完全不同的成因
-                // (成员根本没有登记 owner / 登记在了另一棵继承树上), 修法不同。
                 let (mname, mowner) = match self.get_symbol(member) {
                     Some(s) => (
                         s.name.clone(),
@@ -13897,7 +13826,6 @@ impl Sema {
 
     /// 实参类型 → 形参类型的匹配等级; `None` = 该候选不可行.
     fn op_arg_rank(&self, arg: &CxxType, param: &CxxType) -> Option<u32> {
-        // 引用实参按被引用类型参与匹配; 引用形参绑同类型左值即精确匹配.
         let a = arg.remove_reference();
         if a == param {
             return Some(0);
@@ -28048,8 +27976,6 @@ impl Sema {
                 if let Some(entry) = eff_init.as_ref() {
                     if !entry.braces {
                         let args = &entry.args;
-                        // 单枚「类对象构造」实参 (T() / new T) ⇒ 非法; 多枚实参对数组也非法
-                        // (除字符串字面量那一特例)。
                         let is_ctor_call = match args.first() {
                             Some(CppExpr::Call(callee, _))
                                 if matches!(**callee, CppExpr::Ident(_)) =>
@@ -29168,12 +29094,6 @@ impl Sema {
                     )
                 {
                     if let Some(e) = init.as_ref() {
-                        // D196: 通常路径 fold_int_const 先用预折器把限定常量替成
-                        // IntLit, 再交给 eval_cpp_const 做算术。但 enum 值初始化
-                        // `EnumType()` (C++11 [dcl.init]/6: 零初始化) 不在求值器的
-                        // 指令集里 —— 它是语法糖, 不是函数调用。
-                        // 这里 var_ty 已知是 Enum, 初值又是空构造形态,
-                        // 直接折成 0, 让 case label / 枚举初值都能读到这项常量。
                         let fold = self.fold_int_const(e, &HashMap::new());
                         let v = fold.or_else(|| {
                             if let CxxType::Enum(_) = &var_ty {
@@ -33870,9 +33790,6 @@ impl Sema {
         self.defer_pending_bodies = false;
         let drain_result = (|| -> Result<(), String> {
             let mut pool = std::mem::take(&mut self.deferred_instance_members);
-            // 防御上限: 正常路径每轮池子严格变短; 若仍有条目在 drain 中被重新入池,
-            // 并入下一轮继续构建而不是静默丢弃。超过上限说明延迟判据仍有漏洞,
-            // 按内部错误报出。
             let mut requeue_rounds = 0usize;
             loop {
                 let mut built = 0usize;
@@ -33882,11 +33799,7 @@ impl Sema {
                         rest.push((class_id, sym, member, acc));
                         continue;
                     }
-                    // 体即将进 `hir.functions`: 从「稍后补上」的记号里移出, 使
-                    // `member_body_exists` 改由真实体回答。
                     self.deferred_member_syms.remove(&sym);
-                    // D199 同一仪器: drain 的错误发生在**全部顶层声明打点之后**, 只带成员名
-                    // 不带「哪一枚实例的哪个体」就没法定位 (本站的块作用域类墙正是这样)。
                     if trace {
                         let cls = self
                             .get_symbol(class_id.as_symbol())
@@ -33901,8 +33814,6 @@ impl Sema {
 
                     let saved_class = self.current_class;
                     self.current_class = Some(class_id);
-                    // D468: 这一圈是**来构建体的**, 延后判据必须在此关掉, 否则体被重新
-                    // 收进池子而池子随后按 `rest` 覆盖 ⇒ 那一格永远没有体。
                     self.draining_deferred_bodies = true;
                     let build_result = self.build_class_member(&member, class_id, acc);
                     self.draining_deferred_bodies = false;
@@ -33911,7 +33822,6 @@ impl Sema {
                     built += 1;
                 }
                 pool = rest;
-                // 本轮若仍有条目被重新塞回池子, 并入下一轮; 绝不按 `= pool` 丢弃。
                 let reentered = std::mem::take(&mut self.deferred_instance_members);
                 if !reentered.is_empty() {
                     requeue_rounds += 1;
@@ -33926,11 +33836,6 @@ impl Sema {
                     break;
                 }
             }
-            // 剩下的成员体这个 TU 从未用到 ⇒ 标准不要求实例化其定义 ([temp.inst]/8)。
-            // 把它们留在池子里 (而不是丢掉): 「声明已登记、定义未实例化」是这个类此刻
-            // 的真实状态, 布局与重载查找照旧看得见这些成员, 只有体不在 `hir.functions`。
-            // 同时把它们的符号从「稍后补上」的记号里撤掉, 让 `member_body_exists` 如实
-            // 回答 false —— 留在表里就是宣称有一个永远不会到来的定义。
             for (_, sym, _, _) in &pool {
                 self.deferred_member_syms.remove(sym);
             }
@@ -34106,8 +34011,6 @@ mod tests {
             .find(concat!("fn candidate_cv_", "viable("))
             .expect("D538: 找不到候选筛");
         let filter = &code[at2..at2 + code[at2..].find("\n    }").expect("D538: 找不到候选筛结尾")];
-        // rustfmt 会展开 Pointer 模式；分别钉类型轴、绑定名与既有判据调用,
-        // 不把某个布局当成架构形状。
         assert!(
             filter.contains("CxxType::Array { .. }")
                 && filter.contains("to_cv: d_cv")
@@ -34679,7 +34582,6 @@ mod tests {
             1,
             "D555: 静态那一格的对象只许在 `MethodRef` 臂寄存一次"
         );
-        // 结构模式被 rustfmt 展开；按非空白 token 数同一枚逗号节点。
         let compact: String = code.split_whitespace().collect();
         assert_eq!(
             compact
@@ -35640,8 +35542,6 @@ mod tests {
                 code.matches(needle).count()
             );
         }
-        // 写入点显式携带 `class:`，读取臂用字段简写；按非空白 token 只数写入形状,
-        // 不让 rustfmt 展开结构模式后把唯一的落存储出口漏掉。
         let compact: String = code.split_whitespace().collect();
         assert_eq!(
             compact
@@ -36654,8 +36554,6 @@ static_assert(!__is_standard_layout(Repeated), \"repeated base\");\n";
     #[test]
     fn d412_ctor_feasibility_gate_has_one_source_and_all_rings_listed() {
         let src = include_str!("sema.rs");
-        // 计数只在**生产代码**那一段里做；本测试自身的 include_str! 与断言文本
-        // 不能充当架构读数。
         let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         // 拆词: 本测试自己的源码也在 `include_str!` 里, 整词会数到本行那一枚。
         let def_needle = concat!("fn require_ctor_", "entity(");
@@ -36667,8 +36565,6 @@ static_assert(!__is_standard_layout(Repeated), \"repeated base\");\n";
         );
         // 全部消费圈。**表长必须等于实际调用点数** —— `D457(b)` 补委托那一圈、`D459` 让
         // 声明那一圈接进决议端时, 两处都只写了注释, 于是「加了一圈而不登记」没有门禁;
-        // 现在少一条或多一条都当场红。调用参数被 rustfmt 拆行后, 不改数完整字面句,
-        // 而是把每个调用与其固定的实参/报文 token 对上。
         let calls: Vec<&str> = code
             .split("self.require_ctor_entity(")
             .skip(1)
@@ -38288,7 +38184,6 @@ struct W { int v; W() { v = 1; } };
             .split("\n    fn ")
             .next()
             .unwrap_or_default();
-        // 方法链可被 rustfmt 拆行；数桥名即可, 生产段仍保证它在 sema 侧。
         assert_eq!(count("const_in_owner_chain("), 1, "D611: 代答入口在 sema 侧只有一处");
         assert_eq!(
             seam.split("const_in_owner_chain(").count() - 1,
@@ -45664,8 +45559,6 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
                 "self.templates.resolve_type_chain(",
                 2,
             ),
-            // D599b: 依赖型占位放行新增一处读者。Clippy 可把闭包调用改成函数引用,
-            // 所以数谓词名而不是某一种调用拼法。
             ("依赖型判据只有两处读者", "Self::is_dependent_type", 2),
             ("不在这里自己折链", "self.templates.nested_type_name_through_registry(", 0),
             ("不在这里拼实例名", "instantiated_class_name", 0),
@@ -46030,8 +45923,6 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             .nth(1)
             .and_then(|s| s.split("fn coerce_scalar_dest").next())
             .expect("D478: 找不到判据的身体");
-        // 空白不参与判据身份；归一后可以按完整条件 token 钉「镜像」那一挡,
-        // 而不把 nullptr → 整型的另一处合法读取误算成第二份镜像判据。
         let compact_body: String = body.split_whitespace().collect();
         for (what, needle, want) in [
             // D487: 判据从两半长成四挡（整型→指针 / 指针→整型族 / nullptr 源 /
@@ -46217,7 +46108,6 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             let got = code.matches(needle).count();
             assert_eq!(got, want, "D638: {what} 应恰好 {want} 处, 实得 {got} (needle `{needle}`)");
         }
-        // rustfmt 会把 `matches!` 换到下一行；定义唯一之后, 再独立钉两种引用型。
         let ref_judge = code
             .split("let ref_static =")
             .nth(1)

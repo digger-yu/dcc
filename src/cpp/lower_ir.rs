@@ -15052,7 +15052,6 @@ mod tests {
         );
         // 那张表只许四处读者：登记那一座 push、冲刷那一座 pop、换主人那一座 retain、
         // 边界那一问 is_empty。第五处就是有人绕过这些座自己走账本。
-        // 方法链被 rustfmt 拆行后 `self.fe_temps.` 不再连续；按非空白 token 计数。
         let compact: String = code.split_whitespace().collect();
         assert_eq!(
             compact.matches("self.fe_temps.").count(),

@@ -29,13 +29,6 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-// D181: `__asm("name")` 声明级链接名注册表。
-//
-// glibc 用 `__asm("strchr")` / `__asm("memcpy")` 把 C++ 重载绑回同一个 C 符号;
-// 过去解析期把尾缀整个吞掉, 调用落到 `strchr_Pci` 这类重载名, 链接留空 (0)。
-// 注册表按**源名**索引 (同一函数的原型/定义/多个重载都登记同一个标签), 由
-// `lower_ir::symbol_link_name_with_plan` 在重载后缀之前读取。
-// 线程局部: 每次编译在同一线程完成, 且避免测试进程里并行用例互相污染。
 thread_local! {
     static ASM_LINK_NAMES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
     // glibc 的声明里 `__asm` 先被通用声明符后缀真源 (parse_declarator_suffix) 消费,
@@ -6938,7 +6931,6 @@ impl<'a> CppParser<'a> {
         if self.at(CppKw::Class) && self.aggr_looks_like_def() {
             return Ok(vec![self.parse_class_decl()?]);
         }
-        // elaborated type: fall through 到 free fn / global var
         if let Some(CppTok::C(Tok {
             kind: TokKind::Ident,
             text,
@@ -7547,10 +7539,6 @@ impl<'a> CppParser<'a> {
             }))
         ) {
             self.bump(); // '('
-                         // 括号内**必须**是 `<类> :: * <名>` —— 成员指针的 `*` 就写在 `::` 之后
-                         // ([dcl.mptr]/1: `int (X::*pmi)(int)`)。普通函数指针 `(*fp)()` 的括号内
-                         // 是 `*` 开头, `parse_member_ptr_class` 对此返回 None, 于是那条写法
-                         // 原样留给既有路径 (本函数不吃它)。
             let class_ty = self.parse_member_ptr_class()?;
             // `::*` —— 此刻 `::` 之后必须是 `*`, 否则这不是成员指针声明符
             if !matches!(&self.peek, Some(CppTok::ColonColon(_))) {
@@ -7578,8 +7566,6 @@ impl<'a> CppParser<'a> {
                 return None;
             }
             self.bump(); // ')'
-                         // `()` 之后有参数表 => 成员**函数**; 没有 => 只是给成员数据指针加了层
-                         // 多余括号 ([dcl.mptr]/1 的 `R (C::*p)`)。
             if matches!(
                 &self.peek,
                 Some(CppTok::C(Tok {
@@ -12293,11 +12279,6 @@ impl<'a> CppParser<'a> {
         self.bump(); // consume 'extern'
                      // [link.spec]/2: 一个 linkage-specification 可以带多个链接字符串
                      // (`extern "C" "ISO"`), 逐个吃掉。
-                     //
-                     // D1073: 顺手把**语言名**记下来 —— 它是「块内实体带不带 C 语言链接」
-                     // ([dcl.link]/6) 的唯一真源。丢了它, sema 就无法把 `extern "C"` 里的
-                     // 声明与「同名但 C++ 链接的重载」区分开, 两者会被一起加签名后缀
-                     // (实测 `__gmpz_init` → `__gmpz_init_PC__mpz_struct`, 链不上 libgmp)。
         let mut langs: Vec<String> = Vec::new();
         while let Some(CppTok::C(Tok {
             kind: TokKind::StringLit,
@@ -12305,7 +12286,6 @@ impl<'a> CppParser<'a> {
             ..
         })) = &self.peek
         {
-            // 字面量文本带引号 (`"C"`), 去掉首尾引号才是语言名本身。
             let lit = text.trim();
             let lit = lit.strip_prefix('"').unwrap_or(lit);
             let lit = lit.strip_suffix('"').unwrap_or(lit);
@@ -15884,19 +15864,6 @@ impl<'a> CppParser<'a> {
                     }))
                 ) {
                     self.bump(); // ']'
-                                 // D(dcl.array)/4: 无边界数组**必须保留数组层** (边界记 0 = 未知),
-                                 // 不能整层丢掉 —— 丢掉的话成员类型退化成标量 `T`, 取下标时
-                                 // sema 报「不可下标」(`subscripted value is not an array or
-                                 // pointer`, 实测 `gcc/tree-core.h` 的
-                                 // `static constexpr enum tree_code_class tree_code_type[] = { … };`)。
-                                 //
-                                 // 边界由**初值**补齐 ([dcl.array]/4: 数组是聚合且初值是花括号列表
-                                 // 时, 边界由初始化子句的个数决定) —— 补法在 sema 的
-                                 // `complete_array_bound_from_init` (与顶层/局部同一份真源),
-                                 // 这里只负责把「这一维存在、边界未知」这件事如实记下。
-                                 //
-                                 // 与顶层那条路 (本文件 `deduce_outer` 那一臂) 同一纪律: 顶层早已
-                                 // 把「去掉整个数组层」改成「边界记 0」, 成员这一路此前还是旧口径。
                     array_dims.push(ArrayDim::Const(0));
                     continue;
                 }
@@ -16104,7 +16071,6 @@ impl<'a> CppParser<'a> {
         }
         let save = self.clone_state_for_init();
         self.bump(); // '{'
-                     // `{}`: 值初始化 = 该标量类型的零值 (`= 0` 的同一个表达式形状; 指针即空指针)。
         if matches!(
             &self.peek,
             Some(CppTok::C(Tok {
@@ -21919,7 +21885,6 @@ impl<'a> CppParser<'a> {
                 ));
             }
             self.bump(); // '('
-                         // 同 if/while: do-while 的条件是 expression, 允许逗号运算符。
             let cond = self.parse_comma_expr()?;
             if !matches!(
                 &self.peek,
@@ -22068,9 +22033,6 @@ impl<'a> CppParser<'a> {
             && self.at_block_extern_function()
         {
             self.bump(); // 吞 `extern`
-                         // 先按函数声明试解析 (无副作用失败即回退到下面的整条吞食, 与修前逐字
-                         // 同形): 函数指针变量 (`extern void (*p)(void);`) 等形态在这里解析失败,
-                         // 维持旧行为。
             let save = self.clone_state_for_init();
             if let Ok(decl) = self.parse_block_extern_fn_decl() {
                 return Ok(CppStmt::ExternDecl(Box::new(CppStmt::Decl(decl))));
@@ -24897,8 +24859,6 @@ impl<'a> CppParser<'a> {
         ty: MangleType,
     ) -> Result<CppExpr, CppParseError> {
         self.bump(); // '('
-                     // 实参列表: 与 Call 的顶层逗号分割同构 (parse_expr 不含逗号运算符)。
-                     // 标量函数式转换至多 1 个实参; `>=2` 是非法形态, 保持干净拒绝。
         let mut args: Vec<CppExpr> = Vec::new();
         while !matches!(
             &self.peek,
@@ -25375,11 +25335,6 @@ impl<'a> CppParser<'a> {
                                         }))
                                     ) {
                                         let elems = self.parse_init_list()?;
-                                        // D740: 保持 `Cast(Array, InitList)` 形状 (与标量
-                                        // `(int){5}` 的 cast 检测同形)。sema 的初始化检查对
-                                        // 这一形状放行; 若改产 `TypedInitList` 会被判成
-                                        // «invalid conversion from 'int' to 'int *'»。
-                                        // 数组类型的物化/衰减由 lower_ir 的 Cast 分支特判接手。
                                         return Ok(CppExpr::Cast(arr_ty, Box::new(elems)));
                                     }
                                 }
@@ -28824,11 +28779,6 @@ impl<'a> CppParser<'a> {
     /// [`Self::parse_local_var_decl_impl`] 一个字: 复用同一条声明符机器 (指针层、
     /// 数组维、函数参数表都由 `InitDeclarator::full_ty` 折进别名目标类型), 只在出口
     /// 把「引入对象」换成「引入类型名」。语义的分叉只发生在 sema。
-    /// `D551`: 块作用域 typedef 的**体顶层 cv** 只在声明符没有 `*`/`&`/数组层级时成立 ——
-    /// 有层级时那一身 cv 已由 [`InitDeclarator::full_ty`] 落到最内层那个节点的 `to_cv` 上，
-    /// 别名自身不再带顶层 cv（`typedef const int *A;` 的 `A` 是「指向 `const int` 的指针」，
-    /// 不是「`const` 指针」）。命名作用域那一条用的是 `d.layers.is_empty()`，单 declarator
-    /// 的 `LocalVar` 不带层级名单，故判据从**已建好的类型**上读 —— 同一条规则，不是第二份。
     fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
         match ty {
             MangleType::Pointer { .. }
@@ -29547,9 +29497,6 @@ impl<'a> CppParser<'a> {
             MangleType::qualified(base_cv, Box::new(ret.clone()))
         };
         let ret = &ret;
-        // 括号内的指针/引用层: `(*f)` 一层, `(**pf)` 两层, `(&arr)[N]` 是
-        // 引用到数组; `*` 与名字之间的 cv-qualifier
-        // (`int (*const f)(void)`) 与其余几条路径同样消化 (双 token 形态都要跳)。
         // 0 = pointer, 1 = lvalue reference, 2 = rvalue reference —— 与
         // [`Self::parse_declarator_ptr_layers`] 的三层同义。
         let mut layers: Vec<u8> = Vec::new();
@@ -29950,10 +29897,6 @@ impl<'a> CppParser<'a> {
             // 边界的源码原文必须在**消费 `]` 之前**取 (取的是 `[`..`]` 之间)。
             let bound_text = self.bound_src_text(bound_start);
             self.bump(); // ']'
-                         // [dcl.array]/5 + [temp.dep.constexpr]: 维度建模的唯一真源。
-                         // 折不出正整数时, 严格 (局部) 路径过去对**依赖边界**直接报错, 这条
-                         // 既有口径保持不变; 其余折不动的形态一律 `Deferred` (留住表达式),
-                         // 不再像旧代码那样丢掉整个维度。
             let dep_bound = matches!(&size_expr, CppExpr::Ident(n) if self.is_active_nttp(n));
             if dep_bound && strict && self.fold_int_const_expr(&size_expr).is_none() {
                 return Err(CppParseError::Unsupported(
@@ -30045,9 +29988,6 @@ impl<'a> CppParser<'a> {
             return Err(CppParseError::Unexpected(")", format!("{:?}", self.peek), self.span()));
         }
         self.bump(); // ')'
-                     // 与 [`crate::cpp::mangle::DeferredArrayBound`] 同一判据: 取不到源码
-                     // (越界 / 生成的 token 流) 时退回 AST 的结构化转写, 保证
-                     // 「两个不同的操作数 -> 两个不同的类型键」不会因一个空串而失效。
         let text = if text.is_empty() { format!("{expr:?}") } else { text };
         Ok(Rc::new(crate::cpp::mangle::DeferredDecltype::new(text, expr)))
     }
@@ -38988,8 +38928,6 @@ mod toplevel_paren_disambiguation_tests {
             2,
             "D665: 这座只许两读者 —— 前置说明符圈 (`k = 1`) 与类型叶子 (`k = 0`) 各一"
         );
-        // 两处拒绝共用这条非指针判据报文；不要数 `Illegal(format!(...)` 的外壳,
-        // rustfmt 会把两者拆行, 而别的 `Illegal` 也可能采用 format!。
         assert_eq!(
             code.matches("invalid use of '__restrict': 它限定的类型说明符")
                 .count(),

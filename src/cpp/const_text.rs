@@ -617,9 +617,7 @@ pub fn split_int_lit_suffix(text: &str) -> (&str, &str) {
 /// 全字都是后缀时不当成字面量 (返回原文与空后缀)。
 fn split_float_lit_suffix(text: &str) -> (&str, &str) {
     let bytes = text.as_bytes();
-    // 十进制浮点那三枚**两字符**后缀 (`df`/`dd`/`dl` ← `_Decimal32/64/128`) 先认：
-    // 它们也以 `d`/`f`/`l` 收尾, 先按单字符剥会把 `0.DD` 剥成 `0.D` 再解不出
-    // (实测 `pr80692.c` 的 `-0.DD` 被判 malformed)。十六进制一侧不适用（无此写法）。
+    // pr80692.c: -0.DD 判 malformed；十六进制无此写法
     if bytes.len() >= 3 && !text.starts_with("0x") && !text.starts_with("0X") {
         let a = bytes[bytes.len() - 2];
         let b = bytes[bytes.len() - 1];

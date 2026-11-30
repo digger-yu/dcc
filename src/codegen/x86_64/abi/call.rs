@@ -475,9 +475,6 @@ impl Codegen {
         // force_mem 区起点 (sub 后 rsp) 必须对齐到 force_mem 参数的最大对齐值.
         // 否则 align=32 的 agg 会在 16 对齐的地址上错位.
         let frame_align = max_force_align.max(16); // 至少 16 (SysV ABI call 对齐)
-                                                   // 当 frame_align > 16 (例如 vector_size(32) 的 32 字节对齐参数),
-                                                   // 静态 sub frame_bytes 只能保证 rsp 16 对齐. 必须动态对齐 rsp 到
-                                                   // frame_align, 否则 force_mem 槽位的 32 对齐保证被破坏.
         let dynamic_align = frame_align > 16;
         // 对齐前的 rsp 必须有地方存, 而 `and rsp, mask` 把它算不回来: r10 是
         // caller-saved (被调方和实参暂存都可以踩), 所以它只能在这一格落栈, 不能跨 `call` 留在寄存器里。

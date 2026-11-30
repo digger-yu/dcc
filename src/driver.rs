@@ -619,9 +619,6 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
     // 🔴 `D805`：这道闸从前把 `Gnu99`/`Gnu11`（以及后面的 GNU 档）也算进来 ⇒ 「GNU 档一律放过」，
     // 实测 gcc 15.3.0 只在 **C89/GNU89** 那一档放过隐式函数声明且一句不交，`gnu99`/`gnu11`/`gnu17`/`gnu23`/裸档
     // 全部 `error: implicit declaration of function …`、`rc=1` 不落产物（`.work_tmp/st_d805/{ruler.py,g89.log}` 八组读数）。
-    // 判据照上面那份实测读数：只有 C89/GNU89 这一档放过（`gnu99` 及以上宿主照旧硬问；
-    // `-Werror=implicit-function-declaration` 那一面由驱动把它降成 warning 再中止，
-    // 见 `D805` 的侧试）。
     let allow_implicit_function_decl =
         cfg.permissive || matches!(cfg.std, crate::cli::StdMode::C89 | crate::cli::StdMode::Gnu89);
     // GNU 模式允许隐式 int 返回类型 (C89 遗留特性, GCC 始终保留)
@@ -640,7 +637,6 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
         &file_name,
         parser::ParseOptions {
             permissive: cfg.permissive,
-            // `-std=gnu89` 隐含 `-fgnu89-inline`（gcc 手册同款口径）。
             gnu89_inline: cfg.gnu89_inline || matches!(cfg.std, crate::cli::StdMode::Gnu89),
             pack_history: pack_history.clone(),
             weak_symbols: weak_symbols.clone(),

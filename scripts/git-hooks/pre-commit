@@ -1,107 +1,55 @@
 #!/usr/bin/env bash
-# scripts/git-hooks/pre-commit — 提交前 Rust 门禁 + gcc.c-torture 零失败闸门
-#
-# 安装：bash scripts/install_git_hooks.sh        （复制到 .git/hooks/pre-commit）
-#
-# 两段判据，都 fail-closed：
-#
-# 1) Rust 门禁（先跑，代价小的先）：全部 .rs 必须被 rustfmt 格式化过；
-#    `cargo check --all-targets` 与 `cargo clippy --all-targets -- -D warnings`
-#    必须是零 warning、零 error；`cargo test --release` 必须零失败。命令与
-#    `.github/workflows/ci.yml` 同一组，避免「本机能过、CI 变红」。
-# 2) gcc.c-torture 零失败：`scripts/torture_test.sh all` 的 fail 必须为 0。
-# 这条比 `scripts/torture_gate.sh` 严：gate 只要求「失败集合不扩大」（对照
-# `tests/skip/torture_known_fail_*.txt` 基线），本钩子要求「一个都不许失败」。
-#
-# 判据全部 fail-closed：套件缺失、编译不过、测量到的用例数为 0、脚本退出码非 0、
-# 或汇总行里 fail != 0，任意一条成立即拒绝。特别是「测了 0 个用例」必须置红 ——
-# 否则套件目录一改名字，闸门就会以“零失败”的名义静默空转（假绿）。
-#
-# 性能：Rust 门禁在增量编译下约几十秒（主要花在 cargo test 的用例执行上），
-# torture 全量跑一遍约 1 分钟。若「dcc 二进制 + 套件工作树 + 跳过清单 +
-# harness + 外部工具链」的指纹与上次全绿时完全一致，说明输入没变，直接沿用
-# 上次结果（见 stamp_key）；临时强制重跑用 TORTURE_GATE_NO_CACHE=1。
-#
-# 仓库根从 `git rev-parse` 取，不依赖本文件自身位置：安装是**复制**而非符号链接，
-# 复制后脚本位于 .git/hooks/ 下，dirname 推出来的路径是无效的。
 set -uo pipefail
 
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
-if [[ -z "$REPO_ROOT" || ! -d "$REPO_ROOT/scripts" ]]; then
-    echo "pre-commit: 无法定位仓库根，拒绝提交" >&2
-    exit 1
-fi
+[[ -n "$REPO_ROOT" && -d "$REPO_ROOT/scripts" ]] || { echo "pre-commit: 无法定位仓库根" >&2; exit 1; }
 cd "$REPO_ROOT"
 
 DCC="${DCC:-$REPO_ROOT/target/release/dcc}"
 SUITE="$REPO_ROOT/tests/gcc-torture/gcc/testsuite/gcc.c-torture"
-LOG_DIR="$REPO_ROOT/.git"          # 钩子日志放这里：git status 看不见，不会误提交
+LOG_DIR="$REPO_ROOT/.git"
 LOG="$LOG_DIR/torture-pre-commit.log"
-STAMP="$LOG_DIR/torture-pre-commit.stamp"   # 上次全绿时的输入指纹 + 结果
-JOBS="${JOBS:-4}"                  # 按限流约定，绝不用 nproc 顶满机器
+STAMP="$LOG_DIR/torture-pre-commit.stamp"
+JOBS="${JOBS:-6}"
 BUILD_JOBS="${BUILD_JOBS:-2}"
 
-fail() {
-    echo "" >&2
-    echo "pre-commit: 拒绝提交 —— $*" >&2
-    exit 1
-}
-
-# ── Rust 门禁：格式 / 编译 / lint / 测试 ────────────────────────────────
-# 顺序按代价从小到大，任何一项红都立即退出（torture 那 1 分钟不再白跑）。
-#
-# 格式检查覆盖 `git ls-files` 里的**全部** .rs，而不是只跑 `cargo fmt`：
-# `tests/integration/*.rs` 是用 `include!` 文本聚合进唯一 integration target 的
-# （不是 `mod`），`cargo fmt` 的 target 视图看不到它们 —— 只看 cargo fmt 会让
-# 这 20 多个文件永远不被格式化。
 RUSTFMT_LOG="$LOG_DIR/precommit-rustfmt.log"
 CHECK_LOG="$LOG_DIR/precommit-check.log"
 CLIPPY_LOG="$LOG_DIR/precommit-clippy.log"
 TEST_LOG="$LOG_DIR/precommit-test.log"
 
-echo "pre-commit: rustfmt 格式检查（全部 .rs）"
+fail() { echo "pre-commit: $*" >&2; exit 1; }
+
 mapfile -d '' RS_FILES < <(git ls-files -z '*.rs')
-(( ${#RS_FILES[@]} > 0 )) || fail "git ls-files 里没有任何 .rs 文件 —— 钩子像是在错误的仓库里跑"
+(( ${#RS_FILES[@]} > 0 )) || fail "git ls-files 里没有任何 .rs 文件"
 if ! rustfmt --check --edition 2021 "${RS_FILES[@]}" >"$RUSTFMT_LOG" 2>&1; then
-    # 要求是「rustfmt 格式化所有 rust 代码」：这里直接改工作区，然后拒绝本次提交。
-    # 不自动 `git add`：同一文件里可能有作者**没打算**提交的半成品改动。
     rustfmt --edition 2021 "${RS_FILES[@]}" >>"$RUSTFMT_LOG" 2>&1 \
         || fail "rustfmt 运行失败，见 $RUSTFMT_LOG"
-    echo "  已重新格式化下列文件：" >&2
-    grep '^Diff in' "$RUSTFMT_LOG" | sed -E 's/:[0-9]+:$//' | sort -u | sed 's/^/    /' >&2
-    fail "rustfmt 改了工作区；请 git add 后重新提交"
+    grep '^Diff in' "$RUSTFMT_LOG" | sed -E 's/:[0-9]+:$//' | sort -u >&2
+    fail "rustfmt 改了工作区；git add 后重新提交"
 fi
 
-echo "pre-commit: cargo check（零 warning）"
 if ! cargo check --all-targets >"$CHECK_LOG" 2>&1; then
     tail -40 "$CHECK_LOG" >&2
     fail "cargo check 失败，见 $CHECK_LOG"
 fi
 if grep -qE '^(warning|error)(\[[A-Za-z0-9]+\])?:' "$CHECK_LOG"; then
     grep -E '^(warning|error)(\[[A-Za-z0-9]+\])?:' "$CHECK_LOG" | head -20 >&2
-    fail "cargo check 有 warning（要求零 warning），见 $CHECK_LOG"
+    fail "cargo check 有 warning，见 $CHECK_LOG"
 fi
 
-echo "pre-commit: cargo clippy（-D warnings）"
 if ! cargo clippy --all-targets -- -D warnings >"$CLIPPY_LOG" 2>&1; then
     grep -E '^(warning|error)(\[[A-Za-z0-9]+\])?:' "$CLIPPY_LOG" | head -30 >&2
     tail -20 "$CLIPPY_LOG" >&2
-    fail "cargo clippy 未通过（要求零 warning），见 $CLIPPY_LOG"
+    fail "cargo clippy 未通过，见 $CLIPPY_LOG"
 fi
 
-echo "pre-commit: cargo test --release（全量）"
 if ! cargo test --release >"$TEST_LOG" 2>&1; then
     grep -E '^(failures:|test result: FAILED)' -A 8 "$TEST_LOG" | head -40 >&2
     tail -10 "$TEST_LOG" >&2
     fail "cargo test --release 有失败项，见 $TEST_LOG"
 fi
-echo "pre-commit: Rust 门禁全绿"
 
-# ── 全绿结果缓存 ──
-# 指纹覆盖所有会影响结果的输入：dcc 二进制内容、套件 HEAD 与工作树状态
-# （含未跟踪文件）、跳过清单、harness 脚本、外部 as/gcc 版本。任一项变化
-# 都会失配并重新全量跑，不存在「改了东西却复用旧绿灯」的路径。套件不是
-# git 仓库时返回空指纹，调用方会退回为每次都全量跑。
 CACHE_VERSION=1
 
 stamp_key() {
@@ -119,77 +67,58 @@ stamp_key() {
         "$harness_hash" "$skip_hash" "$tool_hash" | sha256sum | awk '{print $1}'
 }
 
-echo "pre-commit: gcc.c-torture 零失败闸门（JOBS=$JOBS）"
+[[ -d "$SUITE" ]] || fail "缺少 gcc.c-torture 套件：$SUITE"
 
-# 1) 套件必须在位
-[[ -d "$SUITE" ]] || fail "缺少 gcc.c-torture 套件：$SUITE
-   先跑：bash scripts/setup_torture.sh   （或 make torture-setup）"
-
-# 2) 待测二进制必须在位且不能是过期的
 if [[ ! -x "$DCC" ]]; then
-    echo "  构建 release 二进制（缺失）…"
     cargo build --release -j"$BUILD_JOBS" >"$LOG".build 2>&1 \
         || fail "cargo build --release 失败，见 $LOG.build"
 elif [[ -n "$(find src Cargo.toml Cargo.lock -newer "$DCC" -print -quit 2>/dev/null)" ]]; then
-    echo "  构建 release 二进制（源码比 $DCC 新）…"
     cargo build --release -j"$BUILD_JOBS" >"$LOG".build 2>&1 \
         || fail "cargo build --release 失败，见 $LOG.build"
 fi
 [[ -x "$DCC" ]] || fail "构建后仍没有可执行的 $DCC"
 
-# 3) 输入指纹与上次全绿一致 → 直接放行
 STAMP_KEY=""
 if [[ -z "${TORTURE_GATE_NO_CACHE:-}" ]]; then
     STAMP_KEY=$(stamp_key)
 fi
 if [[ -n "$STAMP_KEY" && -f "$STAMP" ]] \
     && [[ "$(sed -n '1p' "$STAMP" 2>/dev/null)" == "$STAMP_KEY" ]]; then
-    cached_line=$(sed -n '2p' "$STAMP" 2>/dev/null)
-    echo "pre-commit: 输入未变，沿用上次全绿结果（$cached_line）"
     exit 0
 fi
 
-# 4) 跑套件。脚本自身的退出码是第一判据，汇总行是第二判据：
-#    两者任一不对都拒绝（将来谁改了 torture_test.sh 的退出逻辑也拦得住）。
 DCC="$DCC" JOBS="$JOBS" bash scripts/torture_test.sh all >"$LOG" 2>&1
 rc=$?
 
 total_line=$(grep -E '^=== Total:' "$LOG" | tail -1)
 if [[ -z "$total_line" ]]; then
-    echo "--- torture_test.sh 输出末尾 ---" >&2
     tail -15 "$LOG" >&2
-    fail "没有读到 '=== Total:' 汇总行（脚本异常？退出码 $rc），见 $LOG"
+    fail "没有读到 '=== Total:' 汇总行（脚本退出码 $rc），见 $LOG"
 fi
 
-# 汇总行形如：=== Total: pass=3704  fail=0  skip=0  na=9 ===
-# （na = 用例的 dg-do target 条件指向非宿主架构，GCC testsuite 在 x86_64
-#   上同样不跑；它不进 total，也不进下面的「实测参与计数」。）
 read -r total_pass total_fail total_skip <<<"$(
     sed -E 's/.*pass=([0-9]+)[[:space:]]+fail=([0-9]+)[[:space:]]+skip=([0-9]+).*/\1 \2 \3/' <<<"$total_line")"
 [[ "$total_pass" =~ ^[0-9]+$ && "$total_fail" =~ ^[0-9]+$ && "$total_skip" =~ ^[0-9]+$ ]] \
     || fail "解析不了汇总行：$total_line"
 
 measured=$(( total_pass + total_fail + total_skip ))
-echo "  $total_line   （实测参与计数 $measured 例）"
 
 (( rc != 0 )) && { grep -E '^    FAIL|^  FAIL' "$LOG" | sed -n '1,20p' >&2
                    fail "torture_test.sh 退出码 $rc，见 $LOG"; }
 
-(( measured == 0 )) && fail "一个用例都没测到（$total_line）—— 空跑的闸门等于没有闸门，见 $LOG"
+(( measured == 0 )) && fail "一个用例都没测到（$total_line），见 $LOG"
 
 if (( total_fail != 0 )); then
     grep -E '^    FAIL|^  FAIL' "$LOG" | sed -n '1,20p' >&2
-    (( measured < 1000 )) && echo "  注意：本次只测到 $measured 例，套件目录可能被改动过" >&2
+    (( measured < 1000 )) && echo "pre-commit: 只测到 $measured 例，套件目录可能被改动" >&2
     fail "gcc.c-torture 有 $total_fail 个失败，见 $LOG"
 fi
 
-echo "pre-commit: gcc.c-torture fail=0（$total_pass 通过 / $total_skip 跳过），放行提交"
 if [[ -n "$STAMP_KEY" ]]; then
     {
         printf '%s\n' "$STAMP_KEY"
         printf 'pass=%s fail=%s skip=%s\n' "$total_pass" "$total_fail" "$total_skip"
         printf '%s\n' "$(date -Is)"
     } > "$STAMP.tmp" && mv "$STAMP.tmp" "$STAMP"
-    echo "pre-commit: 结果已缓存（$STAMP）"
 fi
 exit 0

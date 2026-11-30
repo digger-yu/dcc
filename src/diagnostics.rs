@@ -1053,7 +1053,6 @@ fn report_allocation_failure(size: usize) -> ! {
     let n = current_work_bytes(&mut work_buf);
     let work = std::str::from_utf8(&work_buf[..n]).unwrap_or("<no compiler work recorded>");
     let mut out = [0u8; 1024];
-    // 先取出长度再放开对 `out` 的可变借用：`w` 只在写消息的块内借用 `out`。
     let len = {
         let mut w = StackWriter {
             buf: &mut out,

@@ -4873,8 +4873,6 @@ impl TemplateRegistry {
             .into_iter()
             .find_map(|(i, td)| {
                 let r = self.deduce_args(td, call_arg_tys)?;
-                // [temp.deduct]/8: 推导成功但签名里的依赖名代入后不存在 —— 替换
-                // 失败, 该候选从候选集剔除 (下一个候选仍可能被选中)
                 if !self.signature_is_viable(td, &r) {
                     return None;
                 }
@@ -11846,7 +11844,6 @@ pub fn substitute_body(b: &CppBody, params: &[String], args: &[MangleType]) -> C
         |active: &[(String, MangleType)], shadowed: &[String]| -> (Vec<String>, Vec<MangleType>) {
             let mut p: Vec<String> = Vec::with_capacity(params.len() + active.len());
             let mut a: Vec<MangleType> = Vec::with_capacity(args.len() + active.len());
-            // 逆序 = 后声明的在前, 与 [`substitute_type`] 的「首个匹配获胜」配套。
             for (n, t) in active.iter().rev() {
                 p.push(n.clone());
                 a.push(t.clone());
@@ -14811,7 +14808,6 @@ template <int V> struct Box { static const int got = V; };
             1,
             "D610: 填表点只有 `index_scope_consts` 的枚举那一处, 别处再填就是第二套口径"
         );
-        // rustfmt 会把字段与方法拆成多行；按非空白 token 数生产代码里的唯一读写口。
         let compact: String = production.split_whitespace().collect();
         assert_eq!(
             compact.matches("self.const_scope_prefixes.entry(").count(),

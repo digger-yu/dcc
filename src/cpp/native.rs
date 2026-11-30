@@ -1244,11 +1244,6 @@ fn instantiate_templates_from_decls(
             if r.resource_limit.is_some() {
                 break;
             }
-            // D321: 登记「编译器此刻在做什么」。这条工作表正是 D321 失控的地方, 而失控的
-            // 表现是进程被杀 / 分配失败, 事后一句 `memory allocation of N bytes failed`
-            // 既说不出阶段也说不出构造。每一项刷一次 (每项本来就要克隆整棵 AST, 一次锁 +
-            // 一次 512 字节 memcpy 在这里不是成本), 让
-            // [`crate::diagnostics::ReportingAllocator`] 的失败现场有名字可报。
             {
                 let (kind, nm) = decl_kind_name(&item.decl);
                 crate::diagnostics::note_current_work(&format!(
@@ -1257,29 +1252,10 @@ fn instantiate_templates_from_decls(
                 ));
             }
             r.in_template_body = item.in_template_body;
-            // D440: 依赖判定只看**本走查语境**在作用域内的模板形参名 (见 `ctx_dep_params`)。
             r.ctx_dep_params = r.ctx_dep_params_for(&item.decl);
-            // M53: 处理某实例期间新发现的实例都**被它依赖** (调用方 → 被调方),
-            // 记一条边, 供 emit_order 做后序拓扑 (见该函数注释).
             r.current_out = item.out_index;
-            // D307: 本项的语境决定新实例的边方向 (类的成员体在最后才构建 ⇒ 反向边)。
             r.current_is_class = matches!(item.decl, CppDecl::Class(_));
-            // D307: `item.point.from_body` 描述的是「谁**第一次**要求了这枚实例」, 不是
-            // 这一项自己的使用点性质, 所以每一项都必须按**顶层声明**重新起算 —— 否则一枚
-            // 在别人体里被请求到的实例类, 它自己**字段类型**的布局请求也会被当成来自体,
-            // 把字段拉到它自己之后 (`invalid use of incomplete type '__dcc_template_mid_int'
-            // (字段 'm' of __dcc_template_top_int …)`, 实测 `top<int> t;` 在 `main` 体里)。
-            // 与 D288 在下面清 `in_class_ctx` 同一手法, 同一个理由。
             item.point.from_body = false;
-            // D308: 类实例的成员体里那个依赖型块作用域类, 必须在**两条收集器看见这个体
-            // 之前**就按本实例的实参重造并改名 (见该函数注释: 改名之后 `vec<U′, …>` 那次
-            // 请求才不再被 D264 的「块作用域类型不属于本 TU」判据挡掉, 而它又必须先在
-            // 包围类这一遍里完成布局)。
-            //
-            // D321: 改名把「这是块作用域类型」这一事实从语法上抹掉了 (定义已前置成类成员),
-            // 所以局部性必须在这里落账 —— 铸名点与归档点是同一处, 判据只有一份。它后面那条
-            // 「实参含体重铸名 ⇒ 只按布局要求这枚实例」的规则见
-            // [`TplResolver::minted_body_local_types`]。
             if let CppDecl::Class(cc) = &mut item.decl {
                 if is_instance_class_name(&cc.name) {
                     r.minted_body_local_types
@@ -1288,18 +1264,7 @@ fn instantiate_templates_from_decls(
             }
             r.pending.clear();
             r.after.clear();
-            // 本项自身的实例化点: 项内**任何**使用点 (调用点推导 / 嵌套实例) 都
-            // 属于这一层, 命名空间链由下面两个走查器在各自递归里逐段补上。
             r.point = item.point.clone();
-            // D(opts-diagnostic): 本项声明的宿主类就是这些实例化请求的**书写点属主**。
-            // 裸成员 typedef 名 (`Allocator<value_type>` 里的 `value_type`) 只在这一枚
-            // 类体里有解释, 绝不能按裸名去全表找同名别名 (D612/D268/D613)。原始模板体 /
-            // 自由函数的 owner 不是实例类名, 归一在那儿一律不动。
-            //
-            // 整棵 AST 一次归一是必须的: 请求 (`RefItem.args`) 与表达式节点
-            // (`CppExpr::TplStaticAccess.args`) 是同一份书写的两个副本, 只归一前者会让
-            // `replace_template_types_in_expr` 仍按裸名查实例, 原节点漏到 sema 报
-            // `undeclared tpl static access: data_free`。
             let member_alias_owner: Option<String> = match &item.decl {
                 CppDecl::Class(c) => Some(c.name.clone()),
                 CppDecl::MemberFn { class, .. }
@@ -1320,15 +1285,9 @@ fn instantiate_templates_from_decls(
                     None,
                 );
             }
-            // 1) 类模板引用 (内层先于外层, 见 collect_template_refs_from_type 后序);
-            // 已入过表的 key 整棵子树跳过, 避免深嵌套类型被反复全量展开
             let mut sink = r.ref_sink(item.point.clone());
             collect_template_refs_from_decl(&item.decl, &r.seen_class, &mut sink);
             let mut refs = std::mem::take(&mut sink.items);
-            // D269: 类外成员定义的限定前缀 `Tpl<实参>::m` 也是一个完整性使用点
-            // (见 [`outside_class_prefix_ref`])。它走 sink 之外的这条路, 因为实参文本
-            // 只有注册表能换成与使用点同一份编码; 去重与 D264 的块作用域类型守卫都在
-            // `instantiate_class_ref` 里, 与收集器推的引用完全同法。
             let outside_ref = outside_class_prefix_ref(r.reg, &item.decl);
             if dbg_tpl_refs {
                 if let CppDecl::MemberFn { class, .. } = &item.decl {
@@ -1348,21 +1307,13 @@ fn instantiate_templates_from_decls(
                     refs.push(RefItem::new(&name, &args, item.point.clone()));
                 }
             }
-            // D264: 上面那条 walk 见过的块作用域类型名, 现在交给「调用点推导」那一路
-            // (`r.decl` 在下面, 它不经 `push_ref`, 看不见这批名字)。非模板项必须清空,
-            // 否则上一个项的名字会把这一项**真实**的实例化请求错误跳过。
             r.body_local_types = if item.in_template_body {
                 sink.flatten_local_types()
             } else {
                 Vec::new()
             };
-            // #43 的判据: 「落位边缺失」的唯一上游就是「这一项**收集到几条**类引用」。
-            // 函数模板实例的体是 `v->space (n)` 时, 引用要从形参表 (`enter_fn_scope`) 里
-            // 拿到 `v` 的类型才生得了 —— 先确认这一项到底进没进 FreeFn 臂、进了几条。
             if dbg_tpl_refs {
                 let (k, nm) = decl_kind_name(&item.decl);
-                // #43: n=0 的两种成因必须分开 —— 「体根本没带进来」与「带了体但一条引用
-                // 都没收集到」是完全不同的修法 (前者在实例化产物里, 后者在收集端的臂里)。
                 let body_info = match &item.decl {
                     CppDecl::FreeFn { body, .. } => {
                         format!("is_decl={} stmts={}", body.is_decl, body.stmts.len())
@@ -1380,19 +1331,11 @@ fn instantiate_templates_from_decls(
                     body_info
                 );
             }
-            // D(genmatch-trait): 链尾解析会**追加**新请求 (终态类型里的实例), 所以这里
-            // 按工作表逐条消费而不是 `for` 一次性取走; `tail_seen` 挡住自指别名链
-            // (`typedef X::type type;` 折回自己) 的无限追加。
             let mut tail_seen: HashSet<String> = HashSet::new();
             let mut ri = 0usize;
             while ri < refs.len() {
                 let item = refs[ri].clone();
                 ri += 1;
-                // D195: 延迟位置补发的「嵌套 template-id 实参」请求只在**安全**时兑现。
-                // 带基类子句的模板 (`wide_int_ref_storage : wi::storage_ref`) 在这一格
-                // 实例化会落位到基类定义之前, 撞 `base class 'storage_ref' is incomplete`;
-                // 它本就该等真正的完整性使用点, 与 D195 同口径。无基类的存储模板
-                // (`widest_int_storage<131072>`) 可以在这里补上, 否则外层实例永远等不到。
                 if item.deferred_nested
                     && matches!(
                         r.reg.find(&item.name).map(|t| &t.decl),
@@ -1402,31 +1345,11 @@ fn instantiate_templates_from_decls(
                     continue;
                 }
                 r.point = item.point.clone();
-                // D(opts-diagnostic): 请求发出前把裸成员 typedef 实参按书写点属主折成
-                // 终态。折不动就原样交回, 既有路径逐字不变。
                 let args = r
                     .reg
                     .fold_member_typedef_args(member_alias_owner.as_deref(), &item.args)
                     .unwrap_or_else(|| item.args.clone());
                 if item.links.is_empty() {
-                    // D(genmatch-trait): **摊平实例名** (`__dcc_template_*`) 做类型使用点时
-                    // 要补一条落位边。收集器 (`collect_template_refs_from_type` 的 `Class`
-                    // 臂) 早就按 `is_instance_class_name` 推了这条引用, 但这里原先把它当
-                    // 模板名送进 `instantiate_class_ref` —— 实例名不是模板名, 注册表查不到,
-                    // 于是**一条边也没落下**。真实源码: `gcc/ggc.h:182` 的
-                    // `need_finalization_p<T>` 对 `T = hash_entry` 求值
-                    // `__has_trivial_destructor (T)`, 而 `hash_entry` 的值类型
-                    // `std::pair<…>` 的实例落位晚于该函数实例 ⇒ sema 报
-                    // `type trait requires a complete type: … is incomplete` (genmatch)。
-                    //
-                    // 只对**已存在**的实例槽补边 (查不到 = 还没产出, 维持旧行为; 本函数不
-                    // 负责凭空为摊平名铸实例 —— 摊平名只可能由 `instantiate_class` 铸出)。
-                    //
-                    // 但**注册表里确有同名模板**时不走这条: `is_instance_class_name` 只按
-                    // 前缀判形 (`__dcc_template_…`), 而实例类的**成员类模板**也登记成
-                    // `{实例}::Box` 这一形 —— 它是可实例化的模板, 必须照旧交给
-                    // `instantiate_class_ref` (D616 的 `tr<int>::Box<4>::got` 正是这一格;
-                    // 误吞即丢请求, sema 报 `undeclared tpl static access: got`)。
                     if crate::cpp::template::is_instance_class_name(&item.name)
                         && r.reg.find(&item.name).is_none()
                     {
@@ -1444,15 +1367,6 @@ fn instantiate_templates_from_decls(
                 } else {
                     r.instantiate_static_access_chain(&item.name, &args, &item.links);
                 }
-                // D(genmatch-trait) [temp.inst]/2 + [class.mem]/13: 限定**成员类型**的
-                // 完整性要落到链尾解析出的终态类型上。
-                //
-                // 头段实例刚刚建好 (或早已在表里), 此刻注册表才答得出
-                // `{实例}::key_type` 指的是谁 —— 收集期那条 `TplMember` 只能携带链尾,
-                // 把解析放在这里是因为它是**唯一**同时具备「头段实例已存在」与「注册表
-                // 可见」的时点。终态类型按 `Need::Complete` 再收集一遍, 于是
-                // `hash_map::hash_entry` 的字段 `Key m_key` 真正请求到 `std::pair<…>`,
-                // 依赖边 (本项 → pair) 也就落在 `deps` 上, 发射序把 pair 排到包围类之前。
                 if !item.member_tail.is_empty() {
                     let tkey = format!(
                         "{}::{}",
@@ -1480,25 +1394,8 @@ fn instantiate_templates_from_decls(
                     }
                 }
             }
-            // D239: 基类子句所指的实例必须是**本项的依赖**, 即使它早已实例化过。
-            // `collect_template_refs_from_*` 对已入表的 key 整棵子树跳过 (M51 为深嵌套
-            // `Wrap<…>` 加的复杂度短路) —— 那条短路本该只省掉「再实例化一遍」, 却把
-            // **依赖边**一起省掉了: `emit_order` 完全按 `deps` 排「被依赖者在前」, 少了
-            // 这条边就会排出
-            //   out#56  __dcc_template_auto_vec_p_char_n0   bases=[vec]
-            //   out#120 __dcc_template_vec_p_char_va_heap_vl_ptr
-            // (实测 `genattr.cc` + `DCC_D239_TRACE`), 于是 sema 按序构建派生类时基类还
-            // 只有前置符号 ⇒ `base class '…' is incomplete` (generator 21/26 TU 首错)。
-            // 名字换算仍走 `instance_class_name` 这一条真源 (与使用点/实例命名同源)。
             {
                 let mut base_inst_idx: Vec<usize> = Vec::new();
-                // D451: 基类子句里所有**书写形态**的名字都交给注册表问一次「这是不是某枚实例
-                // 的嵌套类」。为什么不能只问 `template_args == None` 那一支: 实测
-                // `gcc/genattr.cc` 的 `default_hash_traits<…>::base` —— 源码写的是
-                // `: public default_hash_traits<typename X::hash_entry>` 这种 template-id,
-                // 摊平后 `b.name` 已是嵌套实例名而 `b.template_args` **仍是 Some**, 于是
-                // 只补 None 支等于没补 (`instance_class_name` 对一枚不是 template 的裸名
-                // 返回 None ⇒ 整条基类边原地消失, 顺序照旧 `emit#138 派生 / emit#142 包围`)。
                 let mut nested_base_names: Vec<String> = Vec::new();
                 if let CppDecl::Class(c) = &item.decl {
                     for b in &c.bases {
@@ -1523,28 +1420,19 @@ fn instantiate_templates_from_decls(
                     }
                 }
                 if item.out_index.is_some() {
-                    // D239: 依赖边 (实例派生自实例)。
                     for idx in base_inst_idx {
                         if !r.pending.contains(&idx) {
                             r.pending.push(idx);
                         }
                     }
                 } else {
-                    // D244: 原生类派生自某个模板实例时, 那个实例**必须落在这个原生类之前**
-                    // —— 它不是实例, 没有 `deps` 可挂, 只能记一条「落位上界」, 由
-                    // `finalize_out` 连同它的被依赖者一起上提 (见 `TplResolver::caps`)。
                     for idx in base_inst_idx {
                         r.caps.push((idx, item.point.top));
                     }
                 }
-                // D451: 上面 `None` 支收下的那些基类名在这里落账 —— 同一条边、同一个两分支
-                // (实例项挂依赖边, 原生项记落位上界), 只是来路是基类子句而不是实参表。
                 r.note_nested_owner_deps(item.out_index, &nested_base_names, item.point.top);
             }
-            // 2) 函数模板调用 (显式实参 + 隐式推导), 就地改写被调名
             r.point = item.point.clone();
-            // D288: 每一项的走查都从**顶层**开始, 上一项留下的完整类上下文位必须清零,
-            // 否则顶层声明里的调用会被误判成类体内的调用而延后落位。
             r.in_class_ctx = false;
             r.decl(&mut item.decl);
             if let Some(i) = item.out_index {
@@ -1559,8 +1447,6 @@ fn instantiate_templates_from_decls(
                     }
                 }
                 r.deps[i].append(&mut r.pending);
-                // D307: 反向边 —— 体里请求到的那枚实例**依赖包围类** (它的模板实参可能
-                // 正是这个类的嵌套实体 / 成员别名), 所以包围类必须先发射。
                 for j in std::mem::take(&mut r.after) {
                     if j != i && !r.deps[j].contains(&i) {
                         if dbg_deps() {
@@ -1580,30 +1466,18 @@ fn instantiate_templates_from_decls(
             }
         }
         r.current_out = None;
-        // D321: 实例化深度撞闸 = 硬错误, 消息里带**那枚失控的实例名**。这条排在 `no_match`
-        // 之前: 两者都成立时, 「编译器自己不收口」比「某个调用点没候选」更接近真正的原因,
-        // 而且前者已经让工作表停摆, 后者的结论不再可靠。
         if let Some(msg) = r.resource_limit.take() {
             return Err(NativeError::Internal(msg));
         }
-        // M51: 全部候选被剔除的调用点 = 硬错误 (不能像以前那样静默漏过).
         if let Some(msg) = r.no_match.take() {
             return Err(NativeError::Unsupported(msg));
         }
-        // 参数包摊平失败 = 硬错误. 它不能伪装成"候选集为空 (SFINAE)",
-        // 也不能默默丢掉实例 (那会在下游变成莫名的未定义符号).
         if let Some(msg) = r.reg.pack_expand_error.take() {
             return Err(NativeError::Unsupported(format!(
                 "parameter pack expansion failed: {msg}"
             )));
         }
-        // D413: 构造模板的特化要**排在所有实例类产出之后**再落位。使用点走在实例类生成
-        // 之前（实测 `__dcc_template_generic_storage` 在 `main` 的体之后才 emit），当场查
-        // 候选表必然是空的；这一趟把走查期间攒下的需求结算掉。
         r.apply_ctor_demands();
-        // D426: 成员函数模板调用与构造需求**互相派生** (成员体里 `S s (x)` ⇒ 构造需求;
-        // 构造体里 `s.f (x)` ⇒ 成员需求), 两条结算交替跑到都空为止。同一道纪律: 必须
-        // 晚于全部实例类产出, 否则 `T<int> t; t.f (4)` 那一形无处注入。
         while !r.ctor_demands.is_empty()
             || !r.ctor_param_demands.is_empty()
             || !r.member_demands.is_empty()
@@ -1614,17 +1488,10 @@ fn instantiate_templates_from_decls(
                 break;
             }
         }
-        // 同一道闸在结算构造需求时落下也要**如实报**。理由与工作表那一条相同 (见上面
-        // `resource_limit` 那段注释): 撞闸之后 `no_match` 的结论不再可靠, 而漏掉的特化在
-        // 下游是一枚未定义符号 (🔴), 所以报错必须停在闸上。
         if let Some(msg) = r.resource_limit.take() {
             return Err(NativeError::Internal(msg));
         }
-        // D204: 最后才补判那些「走查时基类实例还没成体」的限定成员模板调用 ——
-        // 必须排在全部需求结算之后 (候选表此刻才完整), 又必须早于 `finalize_out`。
         r.apply_deferred_static_member_tpl();
-        // D(genrecog-reverse): 结算遍可能又往工作表里塞了实例 (见外层 `loop` 的注释)。
-        // 工作表空了才收工; 撞闸则立刻停下, 由下面那道闸如实报错。
         if r.queue.is_empty() || r.resource_limit.is_some() {
             break;
         }
@@ -8574,17 +8441,12 @@ impl<'a> TplResolver<'a> {
         {
             CppExpr::Member(obj, member) | CppExpr::PtrMember(obj, member) if is_call => {
                 match &**obj {
-                    // 实例类名 (`__dcc_template_…`) 是 (c) 的折形, 不在这里重判。
                     CppExpr::Ident(class_name) if is_instance_class_name(class_name) => None,
                     _ => infer_expr_ty(obj, &self.env)
                         .and_then(|t| self.object_class_name(&t))
                         .map(|c| (c, member.clone(), None)),
                 }
             },
-            // D618 [temp.arg.explicit]/1: 成员名后带**显式**实参表时, 请求点交出的
-            // 是已给定的实参而不是一次推导 —— 物化后把被调名改回普通的
-            // `Member` / `PtrMember` (D426 的落法: 特化长在宿主类体里, 名字不变),
-            // 下游 sema 只看见一枚普通成员函数, 不另开第二条调用决议。
             CppExpr::MemberTemplate {
                 obj,
                 name,
@@ -25054,7 +24916,6 @@ int b () { return (int) sizeof (Sized<3>); }
             1,
             "D616: 链尾下钻只许一份 (类型树与表达式同一条, 实参按书写点折)"
         );
-        // rustfmt 可把接收者与方法名拆行；只比较非空白 token，仍只数生产代码。
         let compact: String = code.split_whitespace().collect();
         assert_eq!(
             compact.matches("self.reg.declared_scope_path(").count(),
@@ -25361,7 +25222,6 @@ int b () { return (int) sizeof (Sized<3>); }
         // 「当前类作用域里的非限定成员模板调用」(`m<Subclass> (...)`) ——
         // 后者在类体内部没有对象表达式可交, 只能按 `(*this)` 记需求; 两处
         // 共用同一座登记口 (候选选择与需求清单写入都不另开口径)。
-        // 请求点之一被 rustfmt 拆成多行方法链；按非空白 token 保留「两处」护栏。
         let compact: String = code.split_whitespace().collect();
         assert_eq!(
             compact
@@ -27187,7 +27047,6 @@ int drive(poly<2, cell> &p) { p.set(0, 1); p.set(1, 2); return p.scaled(); }
         // 断言只看产品代码: 测试模块里那句 needle 自己会命中, 不剥掉就多数一处。
         let src = include_str!("native.rs");
         let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
-        // 登记端的字段访问被 rustfmt 拆成方法链；空白不是架构形状的一部分。
         let compact: String = code.split_whitespace().collect();
         assert_eq!(
             compact.matches("self.env.inst_owner.insert(").count(),
