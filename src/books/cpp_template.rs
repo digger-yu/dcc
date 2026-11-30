@@ -1,4 +1,8 @@
-// 🔴 `D334` 册（`src/d334_books.rs`）—— 由 `.work_tmp/st_d334/gen_d334.py` 生成，勿手抄。
+// 册 `cpp_template`：偏特化包吸收与模板实参摊平。
+// 每段以 `D<编号>` 分节（测试函数名保留 `d<编号>_` 前缀）；D → 册索引见 `src/books/mod.rs`。
+// 合并自原先的一 D 一文件，内容未改，只校正了 `include_str!` 的相对路径。
+
+// 🔴 `D334` 册（`src/books/cpp_template.rs`）—— 由 `.work_tmp/st_d334/gen_d334.py` 生成，勿手抄。
 // 本户两座判据：① 偏特模式里 `Nrest...` 的 `PatternArg::Pack` + `pick_partial`
 // 末段吸收；② 类内静态成员初值里 template-id 实参表的 `expand_tpl_args` 摊平。
 
@@ -11,8 +15,8 @@ use crate::cpp::template::TemplateRegistry;
 /// `expand_decl` 的 `MemberVar` 臂引入。上游 G12/M52 的 `in_pattern` 语境不得摘。
 #[test]
 fn d334_one_seat_two_arms() {
-    let tpl = include_str!("cpp/template.rs");
-    let pe = include_str!("cpp/pack_expand.rs");
+    let tpl = include_str!("../cpp/template.rs");
+    let pe = include_str!("../cpp/pack_expand.rs");
     let compact = |text: &str| {
         text.chars()
             .filter(|c| !c.is_whitespace())
@@ -146,7 +150,7 @@ fn d334_expand_tpl_static_access_pack_args() {
 /// 仍由既有 G12/M52 三处判据负责, 不在本户改动范围。
 #[test]
 fn d334_residual_scope_is_pinned() {
-    let pe = include_str!("cpp/pack_expand.rs");
+    let pe = include_str!("../cpp/pack_expand.rs");
     assert!(pe.contains("fn expand_fn("), "G12 形参包摊平仍在");
     assert!(pe.contains("CppExpr::Sizeof(SizeofArg::Pack(n))"), "G12 sizeof... 仍在");
     assert!(pe.contains("CppExpr::PackExpansion(pat) => {"), "G12 列表语境展开仍在");

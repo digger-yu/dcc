@@ -1,11 +1,15 @@
-// 🔴 `D801` 册（`src/d801_books.rs`）—— 由 `.work_tmp/st_d801/gen_d801.py`
+// 册 `c_preproc`：内建宏表与头文件宏的归属。
+// 每段以 `D<编号>` 分节（测试函数名保留 `d<编号>_` 前缀）；D → 册索引见 `src/books/mod.rs`。
+// 合并自原先的一 D 一文件，内容未改，只校正了 `include_str!` 的相对路径。
+
+// 🔴 `D801` 册（`src/books/c_preproc.rs`）—— 由 `.work_tmp/st_d801/gen_d801.py`
 // 从本轮 `b_post_*.jsonl`（9 形 × 四档）生成，勿手抄。判据在预处理器宏表，
 // `parse_with_opts` 不跑预处理 ⇒ 含宏的逐字读数只在命令行腿里钉。
 
 /// 宏表本：`<stdalign.h>` / `<stdnoreturn.h>` 的内容**不住**在内建宏表里。
 #[test]
 fn d801_header_macros_are_not_mode_defaults() {
-    let src = include_str!("preproc.rs");
+    let src = include_str!("../preproc.rs");
     let prod = src.split("\n#[cfg(test)]").next().unwrap_or("");
     for name in ["alignas", "alignof", "noreturn"] {
         let seat = format!("pp.macros.insert(\"{}\"", name);
@@ -31,7 +35,7 @@ fn d801_header_macros_are_not_mode_defaults() {
 /// 绿件本：依赖这三枚宏的夹具改为**源码自己定义**（gcc 与本站一致）。
 #[test]
 fn d801_fixture_defines_the_three_header_macros_itself() {
-    let src = include_str!("../tests/fixtures/c/c11_std_headers.c");
+    let src = include_str!("../../tests/fixtures/c/c11_std_headers.c");
     for (m, body) in [
         ("noreturn", "_Noreturn"),
         ("alignas", "_Alignas"),
