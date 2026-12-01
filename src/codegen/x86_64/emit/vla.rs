@@ -101,8 +101,8 @@ impl Codegen {
                 ..
             } => {
                 init.as_ref().is_some_and(|s| Self::stmt_contains_alloca(s))
-                    || cond.as_ref().is_some_and(Self::expr_contains_alloca)
-                    || step.as_ref().is_some_and(Self::expr_contains_alloca)
+                    || cond.as_deref().is_some_and(Self::expr_contains_alloca)
+                    || step.as_deref().is_some_and(Self::expr_contains_alloca)
                     || Self::stmt_contains_alloca(body)
             },
             Stmt::Block { b, .. } => Self::block_contains_alloca(&b.items),
@@ -217,7 +217,7 @@ impl Codegen {
             && Self::type_has_vla(&v.ty)
         {
             let off = self.var_offset(&v.name.name);
-            self.vla_offsets.insert(v.name.name.clone(), off);
+            self.vla_offsets.insert(v.name.name.to_string(), off);
             // rax = 声明时总大小: 声明点绑定槽优先 (gen_vm_struct_bind
             // 已在类型声明点求值), 缺失则运行时重算
             if let Some(slot) = self.vm_size_slot(&v.ty) {
@@ -302,7 +302,7 @@ impl Codegen {
         // 行 (元素) 大小: elem 自身是 VLA (2D+) 时为运行时值
         self.emit_vla_elem_size(&elem_ty.base); // rax = stride
         let off = self.var_offset(&v.name.name);
-        self.vla_offsets.insert(v.name.name.clone(), off);
+        self.vla_offsets.insert(v.name.name.to_string(), off);
         // mov [r13 + off + 8], rax: 存 stride 到 stride 槽
         self.emit_store_rax_r13(off + 8);
         // rax = 元素个数
@@ -538,22 +538,11 @@ impl Codegen {
             .map(|f| f.field_align.unwrap_or(f.ty.align()).max(1))
             .max()
             .unwrap_or(1);
+        let nm_sym = crate::symbol::Sym::intern(&sd.name.name);
         let vm_ty = if is_union {
-            Type::Union(
-                sd.name.name.clone(),
-                Arc::new(sd.fields.clone()),
-                salign,
-                false,
-                sd.may_alias,
-            )
+            Type::Union(nm_sym, Arc::new(sd.fields.clone()), salign, false, sd.may_alias)
         } else {
-            Type::Struct(
-                sd.name.name.clone(),
-                Arc::new(sd.fields.clone()),
-                salign,
-                false,
-                sd.may_alias,
-            )
+            Type::Struct(nm_sym, Arc::new(sd.fields.clone()), salign, false, sd.may_alias)
         };
         self.gen_vm_type_bind(&vm_ty);
     }
@@ -606,7 +595,9 @@ impl Codegen {
     }
     pub(crate) fn vla_bound_size_slot(&self, e: &Expr) -> Option<i64> {
         match e {
-            Expr::Ident { name, .. } => self.vla_offsets.get(&name.name).map(|off| off + 16),
+            Expr::Ident { name, .. } => {
+                self.vla_offsets.get(name.name.as_str()).map(|off| off + 16)
+            },
             Expr::Index { arr, ty, .. } => {
                 if !matches!(ty, Type::Array(_, ArraySize::Var(_))) {
                     return None; // 元素非 VLA: 编译期 size 即可
@@ -615,7 +606,7 @@ impl Codegen {
                 loop {
                     match cur {
                         Expr::Ident { name, .. } => {
-                            if let Some(&off) = self.vla_offsets.get(&name.name) {
+                            if let Some(&off) = self.vla_offsets.get(name.name.as_str()) {
                                 return Some(off + 8);
                             }
                             // VLA 形参: stride 槽在指针槽前
@@ -637,7 +628,7 @@ impl Codegen {
         loop {
             match cur {
                 Expr::Ident { name, .. } => {
-                    if let Some(&off) = self.vla_offsets.get(&name.name) {
+                    if let Some(&off) = self.vla_offsets.get(name.name.as_str()) {
                         return Some(off + 8);
                     }
                     // VLA 形参: stride 槽在指针槽前

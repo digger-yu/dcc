@@ -14,6 +14,7 @@
 // 而 `ast` 不得依赖 `ssa`。本文件只留**版本粒度的表**（`LocMap`）与它的显式改写入口。
 
 use crate::ast::Type;
+use crate::symbol::Sym;
 use std::collections::{BTreeMap, HashMap};
 
 // 类型只住在 `crate::location`，这里再导出：`pub use` 既把名字带进本模块作用域，
@@ -43,18 +44,20 @@ pub use crate::location::{Location, RegBank, RegId, STACK_BACKEND_ASSIGNED};
 /// 都要能把这张表打出来（「每个值的家」视图也走这条路）。
 #[derive(Debug)]
 pub struct LocMap {
-    map: HashMap<String, LocEntry>,
+    /// P4：键从 `String` 换成 4 B 的 `Sym`。`Sym: Borrow<str>` 且 Hash/Ord
+    /// 与 `str` 一致，所以所有 `get(&str)` 读点无需改写。
+    map: HashMap<crate::symbol::Sym, LocEntry>,
 }
 
 #[derive(Debug, Clone)]
 struct LocEntry {
-    base: String,
+    base: crate::symbol::Sym,
     loc: Location,
     ty: Type,
 }
 
 /// 一条基名的全部 SSA 版本条目（按 SSA 名升序），用于分裂判定。
-type Versions = Vec<(String, Location, Type)>;
+type Versions = Vec<(crate::symbol::Sym, Location, Type)>;
 
 impl LocMap {
     pub fn empty() -> Self {
@@ -75,9 +78,9 @@ impl LocMap {
     /// 都不需要反解名字、也不需要另扫一遍 IR 拿类型。
     pub fn bind(&mut self, v: &crate::ssa::ir::SsaVar, loc: Location) {
         self.map.insert(
-            v.name(),
+            crate::symbol::Sym::intern(&v.name()),
             LocEntry {
-                base: v.base.clone(),
+                base: crate::symbol::Sym::intern(&v.base),
                 loc,
                 ty: v.ty.clone(),
             },
@@ -113,23 +116,23 @@ impl LocMap {
         let mut v: Vec<(String, String, Location)> = self
             .map
             .iter()
-            .map(|(k, e)| (k.clone(), e.base.clone(), e.loc))
+            .map(|(k, e)| (k.as_str().to_string(), e.base.as_str().to_string(), e.loc))
             .collect();
         v.sort_by(|a, b| a.0.cmp(&b.0));
         v
     }
 
     /// 按基名分组（组内按 SSA 名升序 ⇒ 确定序）。
-    fn grouped_by_base(&self) -> BTreeMap<String, Versions> {
-        let mut by_base: BTreeMap<String, Versions> = BTreeMap::new();
+    fn grouped_by_base(&self) -> BTreeMap<crate::symbol::Sym, Versions> {
+        let mut by_base: BTreeMap<crate::symbol::Sym, Versions> = BTreeMap::new();
         for (ssa, e) in self.map.iter() {
             by_base
-                .entry(e.base.clone())
+                .entry(e.base)
                 .or_default()
-                .push((ssa.clone(), e.loc, e.ty.clone()));
+                .push((*ssa, e.loc, e.ty.clone()));
         }
         for vs in by_base.values_mut() {
-            vs.sort_by(|a, b| a.0.cmp(&b.0));
+            vs.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
         }
         by_base
     }
@@ -149,7 +152,7 @@ impl LocMap {
             .into_iter()
             .map(|(base, vs)| {
                 let agree = vs.iter().all(|(_, l, _)| *l == vs[0].1);
-                (base, if agree { Some(vs[0].1) } else { None })
+                (base.as_str().to_string(), if agree { Some(vs[0].1) } else { None })
             })
             .collect()
     }
@@ -159,13 +162,13 @@ impl LocMap {
     /// 这是 `apply_bindings` 唯一的输入形式。不一致的家先交给 `compute_splits` 分裂；
     /// 真的不可表示（同基名、未分裂、家不同）才报 `None`，由交付侧点名而不是默默绑。
     pub fn fold_for_codegen(&self, splits: &Splits) -> Vec<(String, Option<Location>)> {
-        let mut acc: BTreeMap<String, Option<Location>> = BTreeMap::new();
+        let mut acc: BTreeMap<crate::symbol::Sym, Option<Location>> = BTreeMap::new();
         for (ssa, e) in self.map.iter() {
             let local = splits
                 .by_ssa
-                .get(ssa)
-                .cloned()
-                .unwrap_or_else(|| e.base.clone());
+                .get(ssa.as_str())
+                .map(|s| crate::symbol::Sym::intern(s))
+                .unwrap_or(e.base);
             match acc.get(&local) {
                 Some(Some(prev)) if *prev == e.loc => {},
                 Some(_) => {
@@ -176,7 +179,9 @@ impl LocMap {
                 },
             }
         }
-        acc.into_iter().collect()
+        acc.into_iter()
+            .map(|(k, l)| (k.as_str().to_string(), l))
+            .collect()
     }
 
     /// 已经**被占用的名字**的唯一口径：用户原始局部 + 形参 + IR 里出现过的全部定义基名
@@ -242,25 +247,30 @@ impl LocMap {
         // 出现过的全部定义基名 + 本表基名），分配走 `Self::reserve_split_name`（与本文件
         // 唯一实现）：软件流水的轮转格也走这两个入口，两边共用一份答案才不会互相撞上。
         let mut used: std::collections::HashSet<String> = Self::reserved_names(func);
-        used.extend(self.map.values().map(|e| e.base.clone()));
+        used.extend(self.map.values().map(|e| e.base.as_str().to_string()));
         for (base, vs) in self.grouped_by_base() {
             if vs.len() < 2 || vs.iter().all(|(_, l, _)| *l == vs[0].1) {
                 continue; // 只有一个版本，或版本们同一个家 ⇒ 不需要分裂
             }
-            if !func.original_locals.contains(&base) {
+            if !func.original_locals.iter().any(|n| n == base.as_str()) {
                 continue; // 不可分裂：见本函数的注释
             }
             // 升序后首个版本沿用原名（它在 `original_locals` 里已有声明），
             // 其余版本拿到带后缀的新局部名 + 自己的类型。
             for (i, (ssa, _, ty)) in vs.iter().enumerate() {
                 let ast = if i == 0 {
-                    base.clone()
+                    base
                 } else {
-                    Self::reserve_split_name(&mut used, base.as_str(), i)
+                    Sym::intern(&Self::reserve_split_name(&mut used, base.as_str(), i))
                 };
-                out.by_ssa.insert(ssa.clone(), ast.clone());
+                out.by_ssa
+                    .insert(ssa.as_str().to_string(), ast.as_str().to_string());
                 if i > 0 {
-                    out.locals.push((ast, base.clone(), ty.clone()));
+                    out.locals.push((
+                        ast.as_str().to_string(),
+                        base.as_str().to_string(),
+                        ty.clone(),
+                    ));
                 }
             }
         }
@@ -275,7 +285,7 @@ impl LocMap {
         }
         match self.map.remove(old) {
             Some(e) => {
-                self.map.insert(new.to_string(), e);
+                self.map.insert(Sym::intern(new), e);
                 true
             },
             None => false,
@@ -294,7 +304,12 @@ impl LocMap {
     /// 自检：返回表里那些**在本函数已找不到定义**的键（确定序）。
     /// 与 `cfg.rs::dangling_refs` / `duplicate_ssa_defs` 同族，判据也同族。
     pub fn dangling_keys(&self, defined: impl Fn(&str) -> bool) -> Vec<String> {
-        let mut v: Vec<String> = self.map.keys().filter(|k| !defined(k)).cloned().collect();
+        let mut v: Vec<String> = self
+            .map
+            .keys()
+            .filter(|k| !defined(k))
+            .map(|k| k.as_str().to_string())
+            .collect();
         v.sort();
         v
     }

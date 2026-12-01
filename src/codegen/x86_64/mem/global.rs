@@ -18,7 +18,7 @@ pub fn eval_global_lvalue_offset(
     match e {
         Expr::Ident { name, .. } => {
             // Direct reference to global variable
-            Some((name.name.clone(), 0))
+            Some((name.name.to_string(), 0))
         },
         Expr::AddrOf { e: inner, .. } => {
             // &x - peel off one level

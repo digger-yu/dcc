@@ -107,7 +107,7 @@ impl Codegen {
             .var_map
             .iter()
             .filter(|(name, (_, ty))| name.starts_with("__kasan_rz_") && *ty == Type::Void)
-            .map(|(name, (off, _))| (*off, name.clone()))
+            .map(|(name, (off, _))| (*off, name.as_str().to_string()))
             .collect();
         rzs.sort();
         self.shield_arg_regs_begin();
@@ -215,7 +215,7 @@ impl Codegen {
         self.rodata
             .extend_from_slice(&mk_desc(elem_ty, arr_type_name));
         // 文件名字符串 → string_pool (跨调用去重)
-        let file_bytes = span.file.as_bytes().to_vec();
+        let file_bytes = span.file().as_bytes().to_vec();
         if !self.string_pool.contains_key(&file_bytes) {
             let o = self.rodata.len() as u64;
             self.rodata.extend_from_slice(&file_bytes);

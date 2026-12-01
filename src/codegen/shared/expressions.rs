@@ -345,7 +345,7 @@ impl<'a, EE: ExpressionExecutor> ExpressionEmitter<'a, EE> {
                     self.executor.load_immediate_constant(const_val, reg, ty)?;
                 } else {
                     // Runtime symbol lookup
-                    let symbol = name.name.clone();
+                    let symbol = name.name;
                     self.executor.load_from_symbol_address(&symbol, reg, ty)?;
                 }
             },
@@ -430,7 +430,7 @@ impl<'a, EE: ExpressionExecutor> ExpressionEmitter<'a, EE> {
                 match e.as_ref() {
                     Expr::Ident { name, .. } => {
                         // Global/local variable addresses
-                        let symbol = name.name.clone();
+                        let symbol = name.name;
                         self.executor.store_address(reg, &symbol)?;
                     },
                     Expr::Member {

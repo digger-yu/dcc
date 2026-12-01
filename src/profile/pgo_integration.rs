@@ -254,7 +254,7 @@ pub fn collect_func_names(prog: &Program) -> Vec<String> {
     prog.decls
         .iter()
         .filter_map(|d| match d {
-            Decl::Func(f) => Some(f.name.name.clone()),
+            Decl::Func(f) => Some(f.name.name.to_string()),
             _ => None,
         })
         .collect()
@@ -373,7 +373,7 @@ mod tests {
             fp_contract: false,
             cx_limited_range: false,
         };
-        prog.decls.push(Decl::Func(FuncDecl {
+        prog.decls.push(Decl::Func(Box::new(FuncDecl {
             name: Ident {
                 name: "foo".into(),
                 span: span.clone(),
@@ -440,7 +440,7 @@ mod tests {
             format_arg_idx: None,
             is_nodiscard: false,
             asm_label: None,
-        }));
+        })));
         let names = collect_func_names(&prog);
         assert_eq!(names, vec!["foo"]);
     }

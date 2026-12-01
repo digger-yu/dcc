@@ -293,7 +293,7 @@ int many(void) {
             .items
             .iter()
             .filter_map(|item| match item {
-                BlockItem::Decl(Decl::Var(v)) => Some(v.name.name.clone()),
+                BlockItem::Decl(Decl::Var(v)) => Some(v.name.name.to_string()),
                 _ => None,
             })
             .collect();

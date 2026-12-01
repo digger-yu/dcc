@@ -112,6 +112,214 @@ impl Interner {
     }
 }
 
+// ---------------------------------------------------------------------------
+// P2：进程级驻留句柄 `Sym`
+// ---------------------------------------------------------------------------
+//
+// `Interner` 需要调用方持有句柄，而 `Ident` 里没有地方放它，所以 P2 另加一张
+// **进程级**表：`Sym` 只有 4 B，读写都走全局表。
+//
+// 编码沿用方案 §P2：`(shard:4, idx:28)`。分片是为了让读路径只锁 1/16 的表；
+// 每个分片的槽 0 预置空串，因此 `Sym::EMPTY` 恒等于 `""`。
+
+use std::sync::{OnceLock, RwLock};
+
+const SHARD_BITS: u32 = 4;
+const SHARD_COUNT: usize = 1 << SHARD_BITS;
+const IDX_MASK: u32 = (1 << (32 - SHARD_BITS)) - 1;
+
+/// 进程级驻留字符串句柄（4 B）。
+///
+/// 与 `String`（24 B + 堆分配）相比，`Sym` 是 `Copy` 的、克隆零成本、比较是整数比较。
+/// 解引用即可当 `&str` 用（`Deref<Target = str>`）。
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct Sym(u32);
+
+// 这三个实现**不能**从 u32 句柄派生：`Borrow<str>` 要求借用前后的
+// `Eq`/`Hash`/`Ord` 完全一致，否则 `HashMap<Sym,_>::get(&str)` 会静默查不到。
+// 句柄值取决于驻留顺序（同一文本在不同进程里 id 不同），按它排序/哈希
+// 还会把不确定性带进输出。统一走原文。
+impl std::hash::Hash for Sym {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl PartialOrd for Sym {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Sym {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl std::borrow::Borrow<str> for Sym {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Debug for Sym {
+    /// 与 `String`/`str` 的 `Debug` 同形（带引号的原文）。
+    ///
+    /// 这一点是**语义要求**而非美观：`Type` 的聚合摘要（`<N fields>` 那套）
+    /// 以及 SSA 调试输出都靠 `{:?}` 打类型名，若渲染成 `Sym(1342177281)`
+    /// 会把内部句柄泄漏到用户可见的诊断里。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+struct Shard {
+    /// 槽 0 恒为空串。
+    names: Vec<&'static str>,
+    map: HashMap<&'static str, u32>,
+}
+
+impl Shard {
+    fn new() -> Self {
+        Self {
+            names: vec![""],
+            map: HashMap::new(),
+        }
+    }
+}
+
+fn shards() -> &'static [RwLock<Shard>] {
+    static SHARDS: OnceLock<Box<[RwLock<Shard>]>> = OnceLock::new();
+    let table = SHARDS.get_or_init(|| {
+        (0..SHARD_COUNT)
+            .map(|_| RwLock::new(Shard::new()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    });
+    &table[..]
+}
+
+/// 分片选择用的廉价哈希（与字符串内容的其它用途无关，只求分散）。
+#[inline]
+fn shard_hash(s: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in s.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+impl Sym {
+    /// 空串。
+    pub const EMPTY: Sym = Sym(0);
+
+    /// 驻留一个字符串并返回句柄；相同内容恒返回同一句柄。
+    pub fn intern(s: &str) -> Sym {
+        if s.is_empty() {
+            return Sym::EMPTY;
+        }
+        let h = shard_hash(s);
+        let si = (h as usize) & (SHARD_COUNT - 1);
+        {
+            let g = shards()[si].read().unwrap();
+            if let Some(&idx) = g.map.get(s) {
+                return Sym(((si as u32) << (32 - SHARD_BITS)) | idx);
+            }
+        }
+        let mut g = shards()[si].write().unwrap();
+        if let Some(&idx) = g.map.get(s) {
+            return Sym(((si as u32) << (32 - SHARD_BITS)) | idx);
+        }
+        let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
+        let idx = g.names.len() as u32;
+        debug_assert!(idx <= IDX_MASK, "Sym 分片溢出");
+        g.names.push(leaked);
+        g.map.insert(leaked, idx);
+        Sym(((si as u32) << (32 - SHARD_BITS)) | idx)
+    }
+
+    /// 取回字符串原文（`'static`，表只追加）。
+    pub fn as_str(self) -> &'static str {
+        let si = (self.0 >> (32 - SHARD_BITS)) as usize;
+        if si >= SHARD_COUNT {
+            return "";
+        }
+        let idx = self.0 & IDX_MASK;
+        let g = shards()[si].read().unwrap();
+        g.names.get(idx as usize).copied().unwrap_or("")
+    }
+
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub fn raw(self) -> u32 {
+        self.0
+    }
+
+    pub fn from_raw(v: u32) -> Sym {
+        Sym(v)
+    }
+}
+
+impl std::ops::Deref for Sym {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for Sym {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<&str> for Sym {
+    fn from(s: &str) -> Self {
+        Sym::intern(s)
+    }
+}
+
+impl From<String> for Sym {
+    fn from(s: String) -> Self {
+        Sym::intern(&s)
+    }
+}
+
+impl PartialEq<str> for Sym {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for Sym {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for Sym {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl AsRef<str> for Sym {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,5 +394,46 @@ mod tests {
         assert_eq!(s1, "durable");
         assert_eq!(s2, "durable");
         assert_eq!(s1, s2);
+    }
+
+    #[test]
+    fn sym_is_canonical_and_derefs_to_str() {
+        let a = Sym::intern("counter");
+        let b = Sym::intern("counter");
+        assert_eq!(a, b, "同一内容必须得到同一句柄");
+        assert_eq!(a.as_str(), "counter");
+        // Deref<Target = str> 让 `&*sym` / `sym.len()` 直接可用
+        assert_eq!(&*a, "counter");
+        assert_eq!(a.len(), 7);
+        assert_eq!(a, "counter");
+        assert_eq!(format!("{}", a), "counter");
+    }
+
+    #[test]
+    fn sym_empty_is_zero() {
+        assert_eq!(Sym::EMPTY, Sym::intern(""));
+        assert_eq!(Sym::EMPTY.as_str(), "");
+        assert!(Sym::EMPTY.is_empty());
+        assert!(!Sym::intern("x").is_empty());
+    }
+
+    #[test]
+    fn sym_is_four_bytes() {
+        assert_eq!(std::mem::size_of::<Sym>(), 4, "Sym 必须是 4 B，否则 P2 的尺寸收益不成立");
+    }
+
+    #[test]
+    fn sym_borrows_as_str_for_name_keyed_maps() {
+        // `Borrow<str>` 要求 Hash/Eq 与 &str 一致；这条测试是容器键 Sym 化的前置钉子。
+        use std::collections::HashMap;
+        let mut m = HashMap::new();
+        m.insert(Sym::intern("home"), 7u32);
+        assert_eq!(m.get("home").copied(), Some(7));
+        assert_eq!(m.get("other").copied(), None);
+        m.insert(Sym::intern("zeta"), 1);
+        m.insert(Sym::intern("alpha"), 2);
+        let mut keys: Vec<&str> = m.keys().map(|s| s.as_str()).collect();
+        keys.sort();
+        assert_eq!(keys, vec!["alpha", "home", "zeta"], "Ord 必须按原文");
     }
 }

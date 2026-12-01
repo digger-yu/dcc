@@ -217,9 +217,10 @@ fn check_stmt(arch: Arch, s: &Stmt, out: &mut Vec<Diagnostic>) {
             }
         },
         Stmt::Label { stmt, .. } => check_stmt(arch, stmt, out),
-        Stmt::AsmGoto {
-            outputs, inputs, ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs, inputs, ..
+            } = &**data;
             for x in outputs.iter().chain(inputs.iter()) {
                 check_expr(arch, x, out);
             }
@@ -253,7 +254,8 @@ fn check_expr(arch: Arch, e: &crate::ast::Expr, out: &mut Vec<Diagnostic>) {
         | E::AlignofTy { .. }
         | E::LabelAddr { .. }
         | E::VaArgPack { .. } => {},
-        E::Offsetof { indices, .. } => {
+        E::Offsetof { data, .. } => {
+            let crate::ast::OffsetofPayload { indices, .. } = &**data;
             for idx in indices {
                 check_expr(arch, idx, out);
             }
@@ -303,9 +305,10 @@ fn check_expr(arch: Arch, e: &crate::ast::Expr, out: &mut Vec<Diagnostic>) {
                 }
             }
         },
-        E::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        E::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
             for x in outputs.iter().chain(inputs.iter()) {
                 check_expr(arch, x, out);
             }

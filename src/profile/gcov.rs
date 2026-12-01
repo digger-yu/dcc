@@ -330,8 +330,8 @@ pub fn instrument_program(prog: &mut Program, source_name: &str, cfg: &GcovConfi
             });
         }
         let func = GcovFunction {
-            name: f.name.name.clone(),
-            file: span.file.to_string(),
+            name: f.name.name.to_string(),
+            file: span.file().to_string(),
             ident: 0,
             lineno: span.line,
             blocks,
@@ -367,10 +367,10 @@ pub fn instrument_program(prog: &mut Program, source_name: &str, cfg: &GcovConfi
 const STANDALONE_COUNTERS: &str = "__dcc_gcov_counters";
 
 fn counter_array_decl(total: usize, span: Span) -> Decl {
-    Decl::Var(VarDecl {
+    Decl::Var(Box::new(VarDecl {
         ty: Type::Array(Box::new(Type::ULong.into()), ArraySize::Const(total)),
         name: Ident {
-            name: STANDALONE_COUNTERS.to_string(),
+            name: STANDALONE_COUNTERS.to_string().into(),
             span: span.clone(),
         },
         init: None,
@@ -395,7 +395,7 @@ fn counter_array_decl(total: usize, span: Span) -> Decl {
         addr_space: AddrSpace::None,
         tls_model: None,
         asm_label: None,
-    })
+    }))
 }
 
 /// standalone: 把 `__dcc_gcov_counter_inc(idx)` 换成 `__dcc_gcov_counters[idx]++`。
@@ -409,7 +409,7 @@ fn insert_counter_bump(
     let Some(b) = body else { return };
     let arr = Expr::Ident {
         name: Ident {
-            name: STANDALONE_COUNTERS.to_string(),
+            name: STANDALONE_COUNTERS.to_string().into(),
             span: span.clone(),
         },
         span: span.clone(),
@@ -519,9 +519,10 @@ fn collect_stmt_lines(s: &Stmt, out: &mut Vec<u32>) {
                 }
             }
         },
-        Stmt::AsmGoto {
-            inputs, outputs, ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                inputs, outputs, ..
+            } = &**data;
             for e in inputs {
                 out.push(expr_span(e).line);
             }
@@ -1510,7 +1511,7 @@ mod tests {
             span: span.clone(),
         };
         let mut prog = Program {
-            decls: vec![Decl::Func(FuncDecl {
+            decls: vec![Decl::Func(Box::new(FuncDecl {
                 name: Ident {
                     name: "f".into(),
                     span: span.clone(),
@@ -1574,7 +1575,7 @@ mod tests {
                 alias_name: None,
                 visibility: None,
                 asm_label: None,
-            })],
+            }))],
             fenv_access: false,
             fp_contract: false,
             cx_limited_range: false,
@@ -1621,7 +1622,7 @@ mod tests {
         use crate::ast::{Block, BlockItem, Decl, FuncDecl, Ident, Program, Stmt, Type};
         let span = crate::diagnostics::Span::point("t.c", 1, 0);
         let mk = |name: &str, span: &crate::diagnostics::Span| {
-            Decl::Func(FuncDecl {
+            Decl::Func(Box::new(FuncDecl {
                 name: Ident {
                     name: name.into(),
                     span: span.clone(),
@@ -1695,7 +1696,7 @@ mod tests {
                 alias_name: None,
                 visibility: None,
                 asm_label: None,
-            })
+            }))
         };
         let mut prog = Program {
             decls: vec![mk("f", &span), mk("g", &span)],

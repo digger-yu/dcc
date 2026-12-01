@@ -496,7 +496,7 @@ impl Codegen {
                     // VLA/VM struct 变量: [off] 存数据基址, 须加载
                     // 而非 lea 槽地址 (否则寻址到元数据槽,
                     // pr82210: s.a[i].c 写坏基址槽)
-                    if self.vla_offsets.contains_key(&name.name) {
+                    if self.vla_offsets.contains_key(name.name.as_str()) {
                         self.load_stack(dst, off);
                     } else {
                         // `lea off(%r13), dst`：目的寄存器在 ModRM.reg ⇒ dst>=8 需要的是
@@ -595,7 +595,7 @@ impl Codegen {
         {
             let sname = |t: &Type| -> String {
                 match t {
-                    Type::Struct(n, _, _, _, _) | Type::Union(n, _, _, _, _) => n.clone(),
+                    Type::Struct(n, _, _, _, _) | Type::Union(n, _, _, _, _) => n.to_string(),
                     _ => crate::ast::type_kind_summary(t),
                 }
             };
@@ -892,7 +892,7 @@ impl Codegen {
             // 此前直接 gen_expr 会误读 a[0] 的值 (mov 而非 lea)。
             return self.gen_expr_decay(e, dst);
         }
-        if matches!(ty, Type::Func(_, _)) && !self.var_map.contains_key(&name.name) {
+        if matches!(ty, Type::Func(_, _)) && !self.var_map.contains_key(name.name.as_str()) {
             // 函数名作为值: 退化为函数地址
             // 沿作用域链解析嵌套函数引用 (支持兄弟/祖先定义的嵌套函数)
             if let Some((unique, hops, offs)) = self.resolve_nested_func_ref(&name.name) {
@@ -902,9 +902,9 @@ impl Codegen {
                 let effective_name = self
                     .nested_func_renames
                     .get(&self.current_func_name)
-                    .and_then(|m| m.get(&name.name))
+                    .and_then(|m| m.get(name.name.as_str()))
                     .cloned()
-                    .unwrap_or_else(|| name.name.clone());
+                    .unwrap_or_else(|| name.name.to_string());
                 self.emit_func_addr(dst, &effective_name);
             }
         } else if matches!(ty, Type::Vector(_, _)) {
@@ -1003,7 +1003,7 @@ impl Codegen {
                 self.emit_global_load(dst, &name.name);
             }
         } else if matches!(ty, Type::Complex(_))
-            && !(self.current_func_is_nested && self.upvar_offsets.contains_key(&name.name))
+            && !(self.current_func_is_nested && self.upvar_offsets.contains_key(name.name.as_str()))
         {
             // _Complex 局部变量: 物化整体到 result_off (统一 rvalue
             // 约定: result_off 内存对 + xmm0 实部 + rax=地址)。
@@ -1033,17 +1033,26 @@ impl Codegen {
         {
             self.gen_float_load(&name.name, ty);
         } else if self.current_func_is_nested
-            && self.upvar_offsets.contains_key(&name.name)
+            && self.upvar_offsets.contains_key(name.name.as_str())
             && matches!(ty, Type::Int128 | Type::UInt128)
         {
-            let parent_off = self.upvar_offsets.get(&name.name).copied().unwrap_or(0);
+            let parent_off = self
+                .upvar_offsets
+                .get(name.name.as_str())
+                .copied()
+                .unwrap_or(0);
             self.load_upvar(0, parent_off, 8, &name.name);
             self.load_upvar(2, parent_off + 8, 8, &name.name);
             if dst != 0 {
                 self.mov(dst, 0);
             }
-        } else if self.current_func_is_nested && self.upvar_offsets.contains_key(&name.name) {
-            let parent_off = self.upvar_offsets.get(&name.name).copied().unwrap_or(0);
+        } else if self.current_func_is_nested && self.upvar_offsets.contains_key(name.name.as_str())
+        {
+            let parent_off = self
+                .upvar_offsets
+                .get(name.name.as_str())
+                .copied()
+                .unwrap_or(0);
             self.load_upvar(dst, parent_off, ty.size(), &name.name);
         } else {
             // __int128 变量加载 (两个 64 位槽)

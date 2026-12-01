@@ -309,7 +309,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
             ty: Type::Array(_, _),
             ..
         } => Ok(ConstValue::Addr {
-            name: name.name.clone(),
+            name: name.name.to_string(),
             offset: 0,
         }),
         // 函数设计符退化为其符号地址（C11 6.3.2.1p4），与上面「数组名退化为首元素
@@ -321,7 +321,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
             ty: Type::Func(..),
             ..
         } => Ok(ConstValue::Addr {
-            name: name.name.clone(),
+            name: name.name.to_string(),
             offset: 0,
         }),
         // 数组成员表达式的值就是该成员的地址（C11 6.3.2.1p3 数组退化），与上面的
@@ -424,7 +424,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
         },
         Expr::AddrOf { e, .. } => match e.as_ref() {
             Expr::Ident { name, .. } => Ok(ConstValue::Addr {
-                name: name.name.clone(),
+                name: name.name.to_string(),
                 offset: 0,
             }),
             Expr::Index { arr, idx, .. } => {
@@ -560,7 +560,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
             _ => Err(ConstEvalError::NotConstant),
         },
         Expr::LabelAddr { label, .. } => Ok(ConstValue::Addr {
-            name: label.name.clone(),
+            name: label.name.to_string(),
             offset: 0,
         }),
         // 含 VLA 维度的 sizeof 不可常量折叠 (C11 6.5.3.4p2 运行时求值):
@@ -758,7 +758,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
                 _ => Err(ConstEvalError::NotConstant),
             }
         },
-        Expr::Offsetof { ty, member, .. } => match eval_offsetof_opt(ty, member) {
+        Expr::Offsetof { ty, data, .. } => match eval_offsetof_opt(ty, &data.member) {
             Some(v) => Ok(ConstValue::Int(v as i128)),
             None => Err(ConstEvalError::NotConstant),
         },
@@ -1526,7 +1526,7 @@ fn eval_stmt_expr_block(block: &Block) -> Result<ConstValue, ConstEvalError> {
     let mut top_labels: HashMap<String, usize> = HashMap::new();
     for (i, it) in items.iter().enumerate() {
         if let BlockItem::Stmt(Stmt::Label { name, .. }) = it {
-            top_labels.entry(name.name.clone()).or_insert(i);
+            top_labels.entry(name.name.to_string()).or_insert(i);
         }
     }
     // 语句表达式的值是**末项表达式语句**，但末项不能从执行序列里剥出来单独算：
@@ -1645,15 +1645,15 @@ fn interp_block_item(
             // 这里不绑值是安全的：真正**读**它的那一步在 env 里查不到名字，会退回
             // [`eval_full`] 把 Ident 判成非常量 ⇒ 整体照样拒绝，不存在「拿脏值当常量」。
             // 但名字必须登记为局部：赋值到它身上才算「写在本块内」。
-            let name = v.name.name.clone();
+            let name = v.name.name.to_string();
             let Some(init) = &v.init else {
-                locals.insert(name);
+                locals.insert(name.to_string());
                 return Ok(Step::Next);
             };
             match eval_with_env(init, env, fenv_access) {
                 Ok(val) => {
-                    env.insert(name.clone(), val);
-                    locals.insert(name);
+                    env.insert(name.to_string(), val);
+                    locals.insert(name.to_string());
                     Ok(Step::Next)
                 },
                 // 初值算不出来，但它是一次**纯读**（无调用/赋值/自增/内联汇编/语句表达式/
@@ -1711,8 +1711,8 @@ fn interp_stmt(
                     // 赋值目标必须是**本语句表达式自己声明的局部**。这条不是洁癖而是
                     // 前置条件：`opt::fold_expr` 会把求值成功的语句表达式**整个换成常量**，
                     // 若这里放过写到外层变量上的赋值，那次写就随替换消失了（副作用丢了）。
-                    Expr::Ident { name, .. } if locals.contains(&name.name) => {
-                        env.insert(name.name.clone(), val);
+                    Expr::Ident { name, .. } if locals.contains(name.name.as_str()) => {
+                        env.insert(name.name.to_string(), val);
                         Ok(Step::Next)
                     },
                     other => Err(se_reject("赋值目标不是本块局部", other)),
@@ -1746,7 +1746,7 @@ fn interp_stmt(
         },
         // 标号本身：继续执行它所包的语句（包装器那里通常是空语句）。
         Stmt::Label { stmt, .. } => interp_stmt(stmt, at, env, locals, labels, fenv_access, steps),
-        Stmt::Goto { target, .. } => match labels.get(&target.name) {
+        Stmt::Goto { target, .. } => match labels.get(target.name.as_str()) {
             Some(&j) => Ok(Step::Jump(j)),
             None => Err(se_reject("goto 目标不在本块顶层", s)),
         },
@@ -1775,7 +1775,7 @@ fn eval_with_env(
 ) -> Result<ConstValue, ConstEvalError> {
     // Check if this is a simple identifier lookup in the ctx
     if let Expr::Ident { name, .. } = expr {
-        if let Some(val) = ctx.get(&name.name) {
+        if let Some(val) = ctx.get(name.name.as_str()) {
             return Ok(val.clone());
         }
     }
@@ -3168,7 +3168,7 @@ impl<'a> std::fmt::Display for ExprDebug<'a> {
                 }
                 write!(f, "}}")
             },
-            Expr::Offsetof { ty, member, .. } => write!(f, "offsetof({}, {})", ty, member),
+            Expr::Offsetof { ty, data, .. } => write!(f, "offsetof({}, {})", ty, data.member),
             _ => write!(f, "<expr>"),
         }
     }

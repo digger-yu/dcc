@@ -856,10 +856,12 @@ impl Codegen {
             if let Decl::Func(f) = decl {
                 if f.body.is_some() {
                     if f.is_constructor {
-                        constructors.push((f.ctor_priority.unwrap_or(65535), f.name.name.clone()));
+                        constructors
+                            .push((f.ctor_priority.unwrap_or(65535), f.name.name.to_string()));
                     }
                     if f.is_destructor {
-                        destructors.push((f.dtor_priority.unwrap_or(65535), f.name.name.clone()));
+                        destructors
+                            .push((f.dtor_priority.unwrap_or(65535), f.name.name.to_string()));
                     }
                 }
             }

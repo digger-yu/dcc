@@ -280,13 +280,14 @@ fn fp_stmt(s: &Stmt, h: &mut u64) {
                 fp_item(it, h);
             }
         },
-        Stmt::AsmGoto {
-            asm_str,
-            outputs,
-            inputs,
-            goto_labels,
-            ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                asm_str,
+                outputs,
+                inputs,
+                goto_labels,
+                ..
+            } = &**data;
             mix_str(h, asm_str);
             for e in outputs.iter().chain(inputs.iter()) {
                 fp_exprs(e, h);

@@ -27,19 +27,19 @@ impl Codegen {
                     BlockItem::Stmt(Stmt::Expr { e, .. }) => {
                         self.gen_naked_asm_expr(e);
                     },
-                    BlockItem::Stmt(Stmt::AsmGoto {
-                        asm_str,
-                        outputs,
-                        output_names: _,
-                        output_constraints: _,
-                        inputs,
-                        input_names: _,
-                        input_constraints: _,
-                        clobbers: _,
-                        goto_labels,
-                        volatile: _,
-                        span,
-                    }) => {
+                    BlockItem::Stmt(Stmt::AsmGoto { data, span }) => {
+                        let crate::ast::AsmGotoPayload {
+                            asm_str,
+                            outputs,
+                            output_names: _,
+                            output_constraints: _,
+                            inputs,
+                            input_names: _,
+                            input_constraints: _,
+                            clobbers: _,
+                            goto_labels,
+                            volatile: _,
+                        } = &**data;
                         self.current_asm_src_line = span.line;
                         let mut resolved_asm = asm_str.clone();
                         let label_base = outputs.len() + inputs.len();
@@ -66,23 +66,23 @@ impl Codegen {
         // 记录函数大小
         let func_end = self.pos();
         self.func_sizes
-            .insert(f.name.name.clone(), func_end - func_start);
+            .insert(f.name.name.to_string(), func_end - func_start);
     }
     fn gen_naked_asm_expr(&mut self, e: &Expr) {
         match e {
-            Expr::AsmExpr {
-                asm_str,
-                outputs,
-                output_names,
-                output_constraints,
-                inputs,
-                input_names,
-                input_constraints,
-                clobbers,
-                volatile,
-                span,
-                ..
-            } => {
+            Expr::AsmExpr { data, span, .. } => {
+                let crate::ast::AsmPayload {
+                    asm_str,
+                    outputs,
+                    output_names,
+                    output_constraints,
+                    inputs,
+                    input_names,
+                    input_constraints,
+                    clobbers,
+                    volatile,
+                    ..
+                } = &**data;
                 self.current_asm_src_line = span.line;
                 self.emit_inline_asm(
                     asm_str,

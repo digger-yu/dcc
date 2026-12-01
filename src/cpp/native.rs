@@ -16576,7 +16576,7 @@ fn build_program(
         let fields = collect_flat_struct_fields(cid, abi, abi_map, symbols)?;
         let struct_def = ast::Decl::StructDef(ast::StructDef {
             name: ast::Ident {
-                name,
+                name: name.into(),
                 span: dummy_span(),
             },
             fields,
@@ -16671,9 +16671,9 @@ fn build_program(
         // 声明 ⇒ `is_extern` + 引用落 `U` —— `codegen.rs` 里
         // `is_extern && init.is_none()` 那一支已经把 `globals_raw` 登成
         // `SHN_UNDEF`，引用因此不会再懒分配成本地存储。
-        prog.decls.push(ast::Decl::Var(ast::VarDecl {
+        prog.decls.push(ast::Decl::Var(Box::new(ast::VarDecl {
             name: ast::Ident {
-                name: so.name.clone(),
+                name: so.name.clone().into(),
                 span: dummy_span(),
             },
             ty: so.ty.clone(),
@@ -16710,7 +16710,7 @@ fn build_program(
             addr_space: ast::AddrSpace::None,
             tls_model: None,
             asm_label: None,
-        }));
+        })));
     }
 
     // 再发射函数 (FuncDecl): SSA -> ast::Block -> FuncDecl
@@ -16800,11 +16800,11 @@ fn build_program(
         // 回卷保证（`build_body` 的 Err 出口会退掉析构帧与临时量槽，见
         // `Sema::build_body`），不再依赖这里的取舍去掩盖半截体。
         let name = match &decl {
-            ast::Decl::Func(f) => Some(f.name.name.clone()),
+            ast::Decl::Func(f) => Some(f.name.name.to_string()),
             _ => None,
         };
         if let Some(name) = name {
-            if let Some(&idx) = fn_slots.get(&name) {
+            if let Some(&idx) = fn_slots.get(name.as_str()) {
                 let new_has_body = matches!(&decl, ast::Decl::Func(f) if f.body.is_some());
                 let old_has_body =
                     matches!(&prog.decls[idx], ast::Decl::Func(f) if f.body.is_some());
@@ -16813,7 +16813,7 @@ fn build_program(
                 }
                 continue;
             }
-            fn_slots.insert(name, prog.decls.len());
+            fn_slots.insert(name.to_string(), prog.decls.len());
         }
         prog.decls.push(decl);
     }
@@ -16836,7 +16836,7 @@ fn build_program(
         let entry = ast::Expr::AddrOf {
             e: Box::new(ast::Expr::Ident {
                 name: ast::Ident {
-                    name: fn_name,
+                    name: fn_name.into(),
                     span: dummy_span(),
                 },
                 span: dummy_span(),
@@ -16845,9 +16845,9 @@ fn build_program(
             span: dummy_span(),
             ty: init_fn_ty.clone(),
         };
-        prog.decls.push(ast::Decl::Var(ast::VarDecl {
+        prog.decls.push(ast::Decl::Var(Box::new(ast::VarDecl {
             name: ast::Ident {
-                name: format!("__dcc_init_array_{idx}"),
+                name: format!("__dcc_init_array_{idx}").into(),
                 span: dummy_span(),
             },
             ty: arr_ty.clone(),
@@ -16877,7 +16877,7 @@ fn build_program(
             addr_space: ast::AddrSpace::None,
             tls_model: None,
             asm_label: None,
-        }));
+        })));
     }
 
     // vtable / vbtable 真实数据: lower_ir 已按布局层的组件顺序
@@ -16902,7 +16902,7 @@ fn build_program(
                     crate::cpp::lower_ir::VTableEntry::SymAddr(sym) => ast::Expr::AddrOf {
                         e: Box::new(ast::Expr::Ident {
                             name: ast::Ident {
-                                name: sym.clone(),
+                                name: sym.clone().into(),
                                 span: dummy_span(),
                             },
                             span: dummy_span(),
@@ -16969,7 +16969,7 @@ fn build_program(
         ast::InitItem::Expr(ast::Expr::AddrOf {
             e: Box::new(ast::Expr::Ident {
                 name: ast::Ident {
-                    name: sym,
+                    name: sym.into(),
                     span: dummy_span(),
                 },
                 span: dummy_span(),
@@ -17153,9 +17153,9 @@ fn build_program(
             continue;
         }
         emitted_rtti.insert(sym.clone());
-        prog.decls.push(ast::Decl::Var(ast::VarDecl {
+        prog.decls.push(ast::Decl::Var(Box::new(ast::VarDecl {
             name: ast::Ident {
-                name: sym.clone(),
+                name: sym.clone().into(),
                 span: dummy_span(),
             },
             ty: ast::Type::Ptr(Box::new(ast::QualType::new(ast::Type::UChar))),
@@ -17181,7 +17181,7 @@ fn build_program(
             addr_space: ast::AddrSpace::None,
             tls_model: None,
             asm_label: None,
-        }));
+        })));
     }
 
     // 兜底: `rodata` 里出现但尚未发射定义的 typeinfo 符号 (布局未登记的类)
@@ -17195,9 +17195,9 @@ fn build_program(
             continue;
         }
         emitted_rtti.insert(sym.clone());
-        prog.decls.push(ast::Decl::Var(ast::VarDecl {
+        prog.decls.push(ast::Decl::Var(Box::new(ast::VarDecl {
             name: ast::Ident {
-                name: sym.clone(),
+                name: sym.clone().into(),
                 span: dummy_span(),
             },
             ty: ast::Type::Ptr(Box::new(ast::QualType::new(ast::Type::UChar))),
@@ -17223,7 +17223,7 @@ fn build_program(
             addr_space: ast::AddrSpace::None,
             tls_model: None,
             asm_label: None,
-        }));
+        })));
     }
 
     // 发射外部函数符号声明（operator new/delete `_Znwm`/`_ZdlPv`、`__cxa_*`、
@@ -17307,10 +17307,10 @@ fn build_program(
                 }
             } else {
                 let ty = cxx_ty_to_ast_ty(&sym.ty, abi_map, symbols).unwrap_or(ast::Type::Int);
-                prog.decls.push(ast::Decl::Var(ast::VarDecl {
+                prog.decls.push(ast::Decl::Var(Box::new(ast::VarDecl {
                     ty,
                     name: ast::Ident {
-                        name: link,
+                        name: link.into(),
                         span: dummy_span(),
                     },
                     init: None,
@@ -17335,7 +17335,7 @@ fn build_program(
                     addr_space: ast::AddrSpace::None,
                     tls_model: None,
                     asm_label: None,
-                }));
+                })));
             }
         }
     }
@@ -17505,7 +17505,7 @@ fn build_func_decl(
         params.push(ast::Param {
             ty: p.ty.clone(),
             name: Some(ast::Ident {
-                name: p.base.clone(),
+                name: p.base.clone().into(),
                 span: dummy_span(),
             }),
             span: dummy_span(),
@@ -17531,7 +17531,7 @@ fn build_func_decl(
     let func_decl = ast::FuncDecl {
         ret_ty,
         name: ast::Ident {
-            name,
+            name: name.into(),
             span: dummy_span(),
         },
         params,
@@ -17594,7 +17594,7 @@ fn build_func_decl(
         is_nodiscard: false,
         asm_label: None,
     };
-    Ok(ast::Decl::Func(func_decl))
+    Ok(ast::Decl::Func(Box::new(func_decl)))
 }
 
 fn dummy_span() -> Span {
@@ -17606,9 +17606,9 @@ fn dummy_span() -> Span {
 /// Itanium ABI 把 vtable / typeinfo 作为 COMDAT(weak) 对象发射: 多个 TU
 /// 包含同一类定义时链接器只保留一份, 不会 multiple definition。
 fn weak_static_var(name: &str, ty: ast::Type, init: ast::Expr) -> ast::Decl {
-    ast::Decl::Var(ast::VarDecl {
+    ast::Decl::Var(Box::new(ast::VarDecl {
         name: ast::Ident {
-            name: name.to_string(),
+            name: name.to_string().into(),
             span: dummy_span(),
         },
         ty,
@@ -17634,7 +17634,7 @@ fn weak_static_var(name: &str, ty: ast::Type, init: ast::Expr) -> ast::Decl {
         addr_space: ast::AddrSpace::None,
         tls_model: None,
         asm_label: None,
-    })
+    }))
 }
 
 /// D192: 把链接期初值里的 `sizeof` / `offsetof` 折成常量所需的**布局上下文**。
@@ -18772,7 +18772,7 @@ fn static_addr_from_member(
     let root_ast = layout.ast_ty(&cur_ty)?;
     let mut expr = ast::Expr::Ident {
         name: ast::Ident {
-            name: link,
+            name: link.into(),
             span: span.clone(),
         },
         span: span.clone(),
@@ -18801,7 +18801,7 @@ fn static_addr_from_member(
                 expr = ast::Expr::Member {
                     expr: Box::new(expr),
                     field: ast::Ident {
-                        name: f,
+                        name: f.into(),
                         span: span.clone(),
                     },
                     span: span.clone(),
@@ -18837,7 +18837,7 @@ fn static_addr_from_base(
     };
     let ident = ast::Expr::Ident {
         name: ast::Ident {
-            name: link,
+            name: link.into(),
             span: span.clone(),
         },
         span: span.clone(),
@@ -18890,7 +18890,7 @@ fn function_addr_initializer(
     Some(ast::Expr::AddrOf {
         e: Box::new(ast::Expr::Ident {
             name: ast::Ident {
-                name: link,
+                name: link.into(),
                 span: span.clone(),
             },
             span: span.clone(),
@@ -19054,7 +19054,7 @@ fn blank_func_decl() -> ast::FuncDecl {
     ast::FuncDecl {
         ret_ty: ast::Type::Void,
         name: ast::Ident {
-            name: String::new(),
+            name: String::new().into(),
             span: dummy_span(),
         },
         params: Vec::new(),
@@ -19190,7 +19190,7 @@ fn build_extern_func_decl(name: &str, symbols: &[CxxSymbol]) -> ast::Decl {
     let func_decl = ast::FuncDecl {
         ret_ty,
         name: ast::Ident {
-            name: name.to_string(),
+            name: name.to_string().into(),
             span: dummy_span(),
         },
         params: ast_params,
@@ -19202,7 +19202,7 @@ fn build_extern_func_decl(name: &str, symbols: &[CxxSymbol]) -> ast::Decl {
         is_old_style: false,
         ..blank_func_decl()
     };
-    ast::Decl::Func(func_decl)
+    ast::Decl::Func(Box::new(func_decl))
 }
 
 // Feature detection
@@ -20110,7 +20110,7 @@ static_assert (strlen_c ("example") == 8UL, "x");"#,
                 .iter()
                 .filter_map(|d| match d {
                     ast::Decl::Var(v) if v.name.name.starts_with("__dcc_static_") => {
-                        Some((v.name.name.clone(), v.init.is_some()))
+                        Some((v.name.name.to_string(), v.init.is_some()))
                     },
                     _ => None,
                 })
@@ -20173,7 +20173,7 @@ static_assert (strlen_c ("example") == 8UL, "x");"#,
             .decls
             .iter()
             .filter_map(|d| match d {
-                ast::Decl::Func(f) => Some(f.name.name.clone()),
+                ast::Decl::Func(f) => Some(f.name.name.to_string()),
                 _ => None,
             })
             .collect())
@@ -20195,7 +20195,7 @@ static_assert (strlen_c ("example") == 8UL, "x");"#,
             .iter()
             .filter_map(|d| match d {
                 ast::Decl::Func(f) if f.body.is_some() => Some((
-                    f.name.name.clone(),
+                    f.name.name.to_string(),
                     if f.is_static {
                         "LOCAL"
                     } else if f.is_weak || f.is_inline {
@@ -21221,7 +21221,7 @@ S gs;
             .decls
             .iter()
             .filter_map(|d| match d {
-                ast::Decl::Func(f) if f.name.name.starts_with('g') => Some(f.name.name.clone()),
+                ast::Decl::Func(f) if f.name.name.starts_with('g') => Some(f.name.name.to_string()),
                 _ => None,
             })
             .collect();
@@ -22148,7 +22148,7 @@ int test() {
                         .decls
                         .iter()
                         .filter_map(|d| match d {
-                            ast::Decl::Func(f) => Some(f.name.name.clone()),
+                            ast::Decl::Func(f) => Some(f.name.name.to_string()),
                             _ => None,
                         })
                         .collect::<Vec<_>>()
@@ -22185,7 +22185,7 @@ long both() {
             .decls
             .iter()
             .filter_map(|d| match d {
-                ast::Decl::Func(f) => Some(f.name.name.clone()),
+                ast::Decl::Func(f) => Some(f.name.name.to_string()),
                 _ => None,
             })
             .collect();
@@ -22235,7 +22235,7 @@ int use_ptr() {
             .decls
             .iter()
             .filter_map(|d| match d {
-                ast::Decl::Func(f) => Some(f.name.name.clone()),
+                ast::Decl::Func(f) => Some(f.name.name.to_string()),
                 _ => None,
             })
             .collect();
@@ -22269,7 +22269,7 @@ int caller() { return 1; }
             .decls
             .iter()
             .filter_map(|d| match d {
-                ast::Decl::Func(f) => Some(f.name.name.clone()),
+                ast::Decl::Func(f) => Some(f.name.name.to_string()),
                 _ => None,
             })
             .collect();
@@ -22808,7 +22808,7 @@ concept Foo = true;
                         if sd.name.name
                             != crate::cpp::builtin_decls_prelude::VA_LIST_STRUCT_NAME =>
                     {
-                        Some((sd.name.name.clone(), sd.fields.len()))
+                        Some((sd.name.name.to_string(), sd.fields.len()))
                     },
                     _ => None,
                 })
@@ -24186,7 +24186,7 @@ template<> struct ci<0> { using type = long; };
             .decls
             .iter()
             .filter_map(|d| match d {
-                ast::Decl::Func(f) => Some(f.name.name.clone()),
+                ast::Decl::Func(f) => Some(f.name.name.to_string()),
                 _ => None,
             })
             .collect())
@@ -24508,7 +24508,7 @@ int b () { return (int) sizeof (Sized<3>); }
             .iter()
             .filter_map(|d| match d {
                 ast::Decl::StructDef(sd) if sd.name.name.starts_with("__dcc_template_") => {
-                    Some(sd.name.name.clone())
+                    Some(sd.name.name.to_string())
                 },
                 _ => None,
             })
@@ -25691,7 +25691,7 @@ void use (vec<char> *&v) { release (v); }
             .decls
             .iter()
             .filter_map(|d| match d {
-                ast::Decl::Func(f) if f.body.is_some() => Some(f.name.name.clone()),
+                ast::Decl::Func(f) if f.body.is_some() => Some(f.name.name.to_string()),
                 _ => None,
             })
             .collect();

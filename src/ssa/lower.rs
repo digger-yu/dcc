@@ -51,7 +51,7 @@ pub(super) fn lower_lvalue(
             return None;
         }
         let v = SsaVar {
-            base: name.name.clone(),
+            base: name.name.to_string(),
             version: b.next_version(&name.name),
             ty: var_ty.clone(),
             span: span.clone(),
@@ -269,7 +269,7 @@ pub(super) fn lower_lvalue(
             kind: InstKind::MemberStore {
                 obj: obj.clone(),
                 obj_ty: store_obj_ty.clone(),
-                field: field.name.clone(),
+                field: field.name.to_string(),
                 src,
                 ty: ty.clone(),
                 is_volatile: member_volatile,
@@ -285,7 +285,7 @@ pub(super) fn lower_lvalue(
             kind: InstKind::MemberLoad {
                 obj,
                 obj_ty: store_obj_ty,
-                field: field.name.clone(),
+                field: field.name.to_string(),
                 ty: ty.clone(),
                 is_volatile: false,
                 is_arrow: store_is_arrow,
@@ -316,13 +316,13 @@ pub(super) fn collect_local_decls(
             BlockItem::Decl(Decl::Var(v)) => {
                 // extern 声明引用全局符号, 不作为局部变量收集
                 if !v.is_extern {
-                    out.insert(v.name.name.clone());
-                    types.insert(v.name.name.clone(), v.ty.clone());
-                    quals.insert(v.name.name.clone(), v.quals);
+                    out.insert(v.name.name.to_string());
+                    types.insert(v.name.name.to_string(), v.ty.clone());
+                    quals.insert(v.name.name.to_string(), v.quals);
                     // 显式寄存器家是用户写死的 ABI 约定，不是分配结果：记下来，
                     // `build_ssa` 据此把整个函数留在 AST 通路上（那条通路正确发射）。
                     if let Some(rn) = &v.register_name {
-                        regnames.insert(v.name.name.clone(), rn.clone());
+                        regnames.insert(v.name.name.to_string(), rn.clone());
                     }
                 }
             },
@@ -407,9 +407,10 @@ fn collect_local_decls_stmt(
         Stmt::GotoIndirect { expr, .. } => {
             collect_local_decls_expr(expr, out, types, quals, regnames);
         },
-        Stmt::AsmGoto {
-            outputs, inputs, ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs, inputs, ..
+            } = &**data;
             for x in outputs.iter().chain(inputs.iter()) {
                 collect_local_decls_expr(x, out, types, quals, regnames);
             }
@@ -489,9 +490,10 @@ fn collect_local_decls_expr(
                 }
             }
         },
-        Expr::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
             for x in outputs.iter().chain(inputs.iter()) {
                 collect_local_decls_expr(x, out, types, quals, regnames);
             }

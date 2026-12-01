@@ -257,7 +257,7 @@ fn collect_summaries(prog: &Program) -> HashMap<String, ClampSummary> {
     for d in &prog.decls {
         if let Decl::Func(f) = d {
             if let Some(s) = clamp_summary(f) {
-                out.insert(f.name.name.clone(), s);
+                out.insert(f.name.name.to_string(), s);
             }
         }
     }
@@ -277,9 +277,9 @@ fn eval_int_range(
     match e {
         Expr::Int { v, .. } | Expr::Char { v, .. } => Some(Range::exact(*v)),
         Expr::Ident { name, .. } => env
-            .get(&name.name)
+            .get(name.name.as_str())
             .copied()
-            .or_else(|| params.get(&name.name).and_then(type_range)),
+            .or_else(|| params.get(name.name.as_str()).and_then(type_range)),
         Expr::Unary {
             op: UnOp::Neg, e, ..
         } => {
@@ -901,7 +901,7 @@ fn eval_cond(
 
 fn uses_env(e: &Expr, env: &HashMap<String, Range>) -> bool {
     match e {
-        Expr::Ident { name, .. } => env.contains_key(&name.name),
+        Expr::Ident { name, .. } => env.contains_key(name.name.as_str()),
         Expr::Unary { e, .. }
         | Expr::Cast { e, .. }
         | Expr::Deref { e, .. }
@@ -970,7 +970,7 @@ fn fold_block(
                 match range {
                     Some((lo, hi)) => {
                         env.insert(
-                            v.name.name.clone(),
+                            v.name.name.to_string(),
                             Range {
                                 lo: lo as i128,
                                 hi: hi as i128,
@@ -978,7 +978,7 @@ fn fold_block(
                         );
                     },
                     None => {
-                        env.remove(&v.name.name);
+                        env.remove(v.name.name.as_str());
                     },
                 }
             },
@@ -1065,7 +1065,7 @@ pub fn run(module: &mut crate::ir::Module) -> bool {
         let mut params = HashMap::new();
         for p in &f.params {
             if let Some(name) = &p.name {
-                params.insert(name.name.clone(), p.ty.clone());
+                params.insert(name.name.to_string(), p.ty.clone());
             }
         }
         let mut env = HashMap::new();

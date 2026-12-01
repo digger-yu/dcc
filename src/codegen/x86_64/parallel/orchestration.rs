@@ -193,12 +193,12 @@ impl Codegen {
         pool_add.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         let size = cg
             .func_sizes
-            .get(&f.name.name)
+            .get(f.name.name.as_str())
             .copied()
             .unwrap_or(cg.code.len() as u64);
-        let entry_offset = cg.labels.get(&f.name.name).copied().unwrap_or(0);
+        let entry_offset = cg.labels.get(f.name.name.as_str()).copied().unwrap_or(0);
         FuncEmitChunk {
-            name: f.name.name.clone(),
+            name: f.name.name.to_string(),
             code: cg.code,
             entry_offset,
             size,
@@ -226,7 +226,7 @@ impl Codegen {
             // C++ 零成本异常: CFI 事实与受保护调用点必须随 chunk 带回主 Codegen,
             // 否则并行产物与串行产物不一致 (不可复现), 且 FDE 的 CFA 规则会退回
             // 旧的常量段 —— unwinder 走不出本帧。
-            func_cfi: cg.func_cfi.get(&f.name.name).copied(),
+            func_cfi: cg.func_cfi.get(f.name.name.as_str()).copied(),
             eh_funcs: cg.eh_funcs,
             disasm_calls: cg.disasm_calls,
             // 本 worker 采集的「局部 → 位置」表必须带回主 Codegen，否则

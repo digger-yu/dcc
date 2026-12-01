@@ -105,7 +105,7 @@ impl Codegen {
             Expr::AlignofExpr { e, .. } => {
                 // Special handling for function identifiers: use FuncDecl alignment
                 if let Expr::Ident { name, .. } = e.as_ref() {
-                    if let Some(&align) = self.func_alignments.get(&name.name) {
+                    if let Some(&align) = self.func_alignments.get(name.name.as_str()) {
                         self.mov_imm(dst, align as i128);
                     } else {
                         // Not found or not a function - use type's default alignment
@@ -115,18 +115,13 @@ impl Codegen {
                     self.mov_imm(dst, e.ty().align() as i128);
                 }
             },
-            Expr::Offsetof {
-                ty,
-                ref member,
-                ref indices,
-                ..
-            } => {
+            Expr::Offsetof { ty, data, .. } => {
                 // 编译期下标并入 base_off，运行期下标带各自的元素类型逐个乘 stride
                 // （`kv[0].tnode[i]` 这类多段下标每段 stride 不同）。
-                let (base_off, plan) = Self::offsetof_plan(ty, member, indices);
+                let (base_off, plan) = Self::offsetof_plan(ty, &data.member, &data.indices);
                 self.mov_imm(dst, base_off as i128);
                 for (idx_no, elem_ty) in plan {
-                    let idx_expr = &indices[idx_no];
+                    let idx_expr = &data.indices[idx_no];
                     // 计算下标值到 rcx
                     self.gen_expr(idx_expr, 1); // rcx = idx
                                                 // 有符号 32 位或更小整数需先符号扩展, 否则负索引乘 stride 错误

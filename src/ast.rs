@@ -3,13 +3,22 @@
 // 节点种类尽量少;一个节点表示"一个语义概念"。
 
 use crate::diagnostics::Span;
+use crate::symbol::Sym;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct Ident {
-    pub name: String,
+    pub name: crate::symbol::Sym,
     pub span: Span,
+}
+
+impl Ident {
+    /// 名字的 `&'static str` 视图（`Sym` 表只追加，所以拿得到 `'static`）。
+    #[inline]
+    pub fn as_str(&self) -> &'static str {
+        self.name.as_str()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -28,8 +37,10 @@ pub struct Program {
 
 #[derive(Debug, Clone)]
 pub enum Decl {
-    Var(VarDecl),
-    Func(FuncDecl),
+    /// P1a-1：`VarDecl` 是 `Decl` 的最大变体（704 B），Box 化后 `Decl` 704→224。
+    Var(Box<VarDecl>),
+    /// P1a-1：`VarDecl` 让位后 `FuncDecl`（696 B）接管，必须与刀 4 同批。
+    Func(Box<FuncDecl>),
     StructDef(StructDef),
     UnionDef(StructDef),
     EnumDef(EnumDef),
@@ -314,8 +325,10 @@ pub enum Stmt {
     },
     For {
         init: Option<Box<Stmt>>,
-        cond: Option<Expr>,
-        step: Option<Expr>,
+        /// P1a-1：`Option<Expr>` 无 niche 优化，等于一个完整 `Expr`；本变体 624 B
+        /// 的两个 288 B 来源。Box 后 `Stmt` 依赖 `Expr` 的尺寸（P1a-2 后才到 256）。
+        cond: Option<Box<Expr>>,
+        step: Option<Box<Expr>>,
         body: Box<Stmt>,
         span: Span,
     },
@@ -353,17 +366,8 @@ pub enum Stmt {
         span: Span,
     },
     AsmGoto {
-        asm_str: String,
-        outputs: Vec<Expr>,
-        output_names: Vec<Option<String>>,
-        output_constraints: Vec<String>,
-        inputs: Vec<Expr>,
-        input_names: Vec<Option<String>>,
-        input_constraints: Vec<String>,
-        clobbers: Vec<String>,
-        goto_labels: Vec<Ident>,
-        /// asm goto is always volatile (GCC semantics)
-        volatile: bool,
+        /// 载荷收进 `Box`（P1b 刀 7）：9 个字段合计 217 B，是 `Stmt` 尺寸的唯一来源。
+        data: Box<AsmGotoPayload>,
         span: Span,
     },
     /// C23 `[[fallthrough]]` / GCC `__attribute__((fallthrough))` 语句,
@@ -568,6 +572,52 @@ impl FloatConst {
     }
 }
 
+/// `Expr::AsmExpr` 的载荷（P1a-2 刀 1）。
+///
+/// 提出来是为了让 `Expr` 枚举里只剩一个 `Box` 指针；字段语义与原来完全一致，
+/// 访问点从 `asm_str` 改为 `data.asm_str`。
+#[derive(Debug, Clone)]
+pub struct AsmPayload {
+    pub asm_str: String,
+    pub outputs: Vec<Expr>,
+    pub output_names: Vec<Option<String>>,
+    pub output_constraints: Vec<String>,
+    pub inputs: Vec<Expr>,
+    pub input_names: Vec<Option<String>>,
+    pub input_constraints: Vec<String>,
+    pub clobbers: Vec<String>,
+    /// asm volatile: 阻止优化器删除/移动该 asm 语句
+    pub volatile: bool,
+}
+
+/// `Stmt::AsmGoto` 的载荷（P1b 刀 7）。
+///
+/// 与 [`AsmPayload`] 相比多一个 `goto_labels`：操作数语义与 `asm` 表达式完全一致
+/// （同一套模板 / 约束 / 操作数编号），区别只在末尾多出跳转标签表。
+#[derive(Debug, Clone)]
+pub struct AsmGotoPayload {
+    pub asm_str: String,
+    pub outputs: Vec<Expr>,
+    pub output_names: Vec<Option<String>>,
+    pub output_constraints: Vec<String>,
+    pub inputs: Vec<Expr>,
+    pub input_names: Vec<Option<String>>,
+    pub input_constraints: Vec<String>,
+    pub clobbers: Vec<String>,
+    pub goto_labels: Vec<Ident>,
+    /// asm goto is always volatile (GCC semantics)
+    pub volatile: bool,
+}
+
+/// `Expr::Offsetof` 的载荷（P1a-2 刀 2）。
+#[derive(Debug, Clone)]
+pub struct OffsetofPayload {
+    pub member: String,
+    /// 数组下标表达式 (按出现顺序), 用于运行时偏移计算
+    pub indices: Vec<Box<Expr>>,
+    pub result_ty: Type,
+}
+
 #[derive(Debug, Clone)]
 #[allow(clippy::enum_variant_names)]
 pub enum Expr {
@@ -751,16 +801,8 @@ pub enum Expr {
     },
     /// 内联汇编 __asm__: 字符串列表, 结果类型
     AsmExpr {
-        asm_str: String,
-        outputs: Vec<Expr>,
-        output_names: Vec<Option<String>>,
-        output_constraints: Vec<String>,
-        inputs: Vec<Expr>,
-        input_names: Vec<Option<String>>,
-        input_constraints: Vec<String>,
-        clobbers: Vec<String>,
-        /// asm volatile: 阻止优化器删除/移动该 asm 语句
-        volatile: bool,
+        /// 大载荷收进 `Box`（P1a-2 刀 1）：其余 11 个字段合计 240 B，是 `Expr` 尺寸的唯一来源。
+        data: Box<AsmPayload>,
         span: Span,
         ty: Type,
     },
@@ -784,11 +826,9 @@ pub enum Expr {
     /// __builtin_offsetof(type, member)
     Offsetof {
         ty: Type,
-        member: String,
-        /// 数组下标表达式 (按出现顺序), 用于运行时偏移计算
-        indices: Vec<Box<Expr>>,
+        /// 载荷收进 `Box`（P1a-2 刀 2）：`member`(24)+`indices`(24)+`result_ty` 合计 80 B。
+        data: Box<OffsetofPayload>,
         span: Span,
-        result_ty: Type,
     },
 }
 
@@ -799,7 +839,11 @@ pub enum InitItem {
     /// 普通初始化值
     Expr(Expr),
     /// 指定初始化器: .field = expr 或 [idx] = expr
-    Designated { designator: Designator, value: Expr },
+    /// P1a-1：`Designator::Range(Expr, Expr)` 576 B 是 `InitItem` 864 B 的来源。
+    Designated {
+        designator: Box<Designator>,
+        value: Expr,
+    },
 }
 
 /// 填满一个该类型的对象需要多少个**标量**初始值 (C11 6.7.9 brace elision 的
@@ -1495,11 +1539,11 @@ pub enum Type {
     Ptr(Box<QualType>),
     Array(Box<QualType>, ArraySize),
     Vector(Box<QualType>, usize), // SIMD 向量: (元素类型, 元素个数)
-    Struct(String, Arc<Vec<Field>>, usize, bool, bool), // (name, fields, align, reverse_sso, may_alias)
-    Union(String, Arc<Vec<Field>>, usize, bool, bool), // (name, fields, align, reverse_sso, may_alias)
-    Enum(String, Arc<Vec<(String, i64)>>, Option<Box<QualType>>), // (name, values, C23 底层类型: None=默认 int, Some(t)=底层类型, packed 编码为 Some(SChar))
+    Struct(Sym, Arc<Vec<Field>>, usize, bool, bool), // (name, fields, align, reverse_sso, may_alias)
+    Union(Sym, Arc<Vec<Field>>, usize, bool, bool), // (name, fields, align, reverse_sso, may_alias)
+    Enum(Sym, Arc<Vec<(String, i64)>>, Option<Box<QualType>>), // (name, values, C23 底层类型: None=默认 int, Some(t)=底层类型, packed 编码为 Some(SChar))
     Func(Box<QualType>, Vec<QualType>),
-    Named(String),
+    Named(Sym),
     Atomic(Box<QualType>), // _Atomic(T): 原子类型, 大小/对齐同 T
 }
 
@@ -1514,7 +1558,7 @@ const ANON_RECORD_CMP_DEPTH: u32 = 16;
 /// 于是类型图是一张带环的图。按结构无限递归会爆栈，按名字提前返回又会把
 /// 「同名的不同作域声明 / 同一个类模板的不同实例」误判为同一类型。所以：
 /// 名字相同且该对已在栈上 ⇒ 当场假定相等（共归纳），否则压栈后继续比字段。
-type AssumingRecords = Vec<(u8, String, String)>;
+type AssumingRecords = Vec<(u8, Sym, Sym)>;
 
 /// 类型相等：C 的类型同一律 + 带环类型图的共归纳比较。
 ///
@@ -1535,10 +1579,10 @@ pub fn type_equal(a: &Type, b: &Type) -> bool {
     type_eq(a, b, &mut assuming, 0)
 }
 
-fn record_kind(t: &Type) -> Option<(u8, &str, &Arc<Vec<Field>>)> {
+fn record_kind(t: &Type) -> Option<(u8, Sym, &Arc<Vec<Field>>)> {
     match t {
-        Type::Struct(n, f, _, _, _) => Some((0, n, f)),
-        Type::Union(n, f, _, _, _) => Some((1, n, f)),
+        Type::Struct(n, f, _, _, _) => Some((0, *n, f)),
+        Type::Union(n, f, _, _, _) => Some((1, *n, f)),
         _ => None,
     }
 }
@@ -1557,11 +1601,12 @@ fn type_eq(a: &Type, b: &Type, assuming: &mut AssumingRecords, depth: u32) -> bo
         if na.is_empty() && depth >= ANON_RECORD_CMP_DEPTH {
             return false;
         }
-        let key = (ka, na.to_string(), nb.to_string());
+        // P3：`Sym` 是 4 B 句柄，键直接整数比较，不再为每次比较分配两个 `String`。
+        let key = (ka, na, nb);
         if assuming.contains(&key) {
             return true;
         }
-        assuming.push(key.clone());
+        assuming.push(key);
         let eq = fields_eq(fa, fb, assuming, depth + 1);
         assuming.pop();
         return eq;
@@ -2708,7 +2753,7 @@ impl Expr {
             | Expr::AlignofTy { .. }
             | Expr::AlignofExpr { .. } => Type::ULong,
             // `offsetof` 自带 `result_ty`（parser 写的），跟着它走而不是另定一套。
-            Expr::Offsetof { result_ty, .. } => result_ty.clone(),
+            Expr::Offsetof { data, .. } => data.result_ty.clone(),
             Expr::StmtExpr { ty, .. } => ty.clone(),
         }
     }
@@ -2759,6 +2804,7 @@ pub fn type_has_volatile(ty: &Type) -> bool {
 #[cfg(test)]
 mod tests {
     use super::Type;
+    use crate::symbol::Sym;
 
     /// C11 6.3.1.8「通常算术转换」的整数部分矩阵。
     ///
@@ -2872,7 +2918,7 @@ mod tests {
                 field_packed: false,
             };
             ty = Type::Struct(
-                format!("L{level}"),
+                Sym::intern(&format!("L{level}")),
                 Arc::new(vec![field("a"), field("b")]),
                 8,
                 false,

@@ -357,7 +357,7 @@ fn simple_function_builds_ssa() {
         params: vec![],
         body: Some(Block {
             items: vec![
-                BlockItem::Decl(Decl::Var(crate::ast::VarDecl {
+                BlockItem::Decl(Decl::Var(Box::new(crate::ast::VarDecl {
                     ty: Type::Int,
                     name: crate::ast::Ident {
                         name: "x".into(),
@@ -389,7 +389,7 @@ fn simple_function_builds_ssa() {
                     addr_space: crate::ast::AddrSpace::None,
                     tls_model: None,
                     asm_label: None,
-                })),
+                }))),
                 BlockItem::Stmt(Stmt::Return {
                     val: Some(Expr::Ident {
                         name: crate::ast::Ident {
@@ -481,7 +481,7 @@ fn if_else_structured() {
                 // 条件用局部变量：常量条件会被 SSA build 前置裁剪
                 // （与 opt.rs 的 fold_branches_block 同口径），本测试
                 // 验证的是结构化 if 的 CFG 形状。
-                BlockItem::Decl(Decl::Var(crate::ast::VarDecl {
+                BlockItem::Decl(Decl::Var(Box::new(crate::ast::VarDecl {
                     ty: Type::Int,
                     name: crate::ast::Ident {
                         name: "g".into(),
@@ -513,7 +513,7 @@ fn if_else_structured() {
                     addr_space: crate::ast::AddrSpace::None,
                     tls_model: None,
                     asm_label: None,
-                })),
+                }))),
                 BlockItem::Stmt(Stmt::If {
                     cond: Expr::Ident {
                         name: crate::ast::Ident {
@@ -1774,7 +1774,7 @@ fn flat_fallback_emits_each_block_exactly_once() {
         .items
         .iter()
         .filter_map(|i| match i {
-            BlockItem::Stmt(Stmt::Label { name, .. }) => Some(name.name.clone()),
+            BlockItem::Stmt(Stmt::Label { name, .. }) => Some(name.name.to_string()),
             _ => None,
         })
         .collect();

@@ -97,8 +97,8 @@ fn collect_accessed_fields_rec(expr: &Expr, param_name: &str, fields: &mut Vec<S
             // 检查是否形如 param.field
             if let Expr::Ident { name, .. } = e.as_ref() {
                 if name.name == param_name {
-                    if !fields.contains(&field.name) {
-                        fields.push(field.name.clone());
+                    if !fields.contains(&field.name.to_string()) {
+                        fields.push(field.name.to_string());
                     }
                     return;
                 }
@@ -380,7 +380,7 @@ fn analyze_function(func: &FuncDecl) -> Vec<StructParamAnalysis> {
 
     for (idx, param) in func.params.iter().enumerate() {
         let param_name = match &param.name {
-            Some(n) => n.name.clone(),
+            Some(n) => n.name,
             None => continue,
         };
 
@@ -413,7 +413,7 @@ fn analyze_function(func: &FuncDecl) -> Vec<StructParamAnalysis> {
 
         results.push(StructParamAnalysis {
             param_idx: idx,
-            param_name,
+            param_name: param_name.to_string(),
             struct_type: param.ty.clone(),
             accessed_fields: valid_fields,
             has_address_taken,
@@ -460,10 +460,10 @@ fn replace_param_refs_in_expr(
         } => {
             if let Expr::Ident { name, .. } = e.as_ref() {
                 if name.name == param_name {
-                    if let Some(var_name) = field_var_map.get(&field.name) {
+                    if let Some(var_name) = field_var_map.get(field.name.as_str()) {
                         *expr = Expr::Ident {
                             name: Ident {
-                                name: var_name.clone(),
+                                name: var_name.clone().into(),
                                 span: field.span.clone(),
                             },
                             span: span.clone(),
@@ -635,7 +635,7 @@ fn rewrite_function_params(
                         quals: crate::ast::QualifierFlags::NONE,
                         ty: (*field_ty).clone(),
                         name: Some(Ident {
-                            name: scalar_name,
+                            name: scalar_name.into(),
                             span: param.span.clone(),
                         }),
                         span: param.span.clone(),
@@ -684,10 +684,10 @@ fn inject_scalar_locals(
     let field_map: HashMap<&str, &Type> = all_fields.iter().map(|(n, t)| (n.as_str(), t)).collect();
 
     // 声明局部变量: 使用原结构体类型
-    let local_decl = Decl::Var(crate::ast::VarDecl {
+    let local_decl = Decl::Var(Box::new(crate::ast::VarDecl {
         ty: analysis.struct_type.clone(),
         name: Ident {
-            name: analysis.param_name.clone(),
+            name: analysis.param_name.clone().into(),
             span: span.clone(),
         },
         init: None, // 运行时由标量组装
@@ -712,7 +712,7 @@ fn inject_scalar_locals(
         addr_space: crate::ast::AddrSpace::None,
         tls_model: None,
         asm_label: None,
-    });
+    }));
 
     // 从标量参数组装字段赋值: `param.field = field_scalar;`
     let mut assign_stmts: Vec<BlockItem> = Vec::new();
@@ -725,14 +725,14 @@ fn inject_scalar_locals(
                     l: Box::new(Expr::Member {
                         expr: Box::new(Expr::Ident {
                             name: Ident {
-                                name: analysis.param_name.clone(),
+                                name: analysis.param_name.clone().into(),
                                 span: span.clone(),
                             },
                             span: span.clone(),
                             ty: analysis.struct_type.clone(),
                         }),
                         field: Ident {
-                            name: field_name.clone(),
+                            name: field_name.clone().into(),
                             span: span.clone(),
                         },
                         span: span.clone(),
@@ -741,7 +741,7 @@ fn inject_scalar_locals(
                     }),
                     r: Box::new(Expr::Ident {
                         name: Ident {
-                            name: scalar_name,
+                            name: scalar_name.into(),
                             span: span.clone(),
                         },
                         span: span.clone(),
@@ -802,7 +802,7 @@ fn rewrite_call_args(
                     let field_expr = Expr::Member {
                         expr: Box::new(struct_arg.clone()),
                         field: Ident {
-                            name: field_name.clone(),
+                            name: field_name.clone().into(),
                             span: span.clone(),
                         },
                         span: span.clone(),
@@ -999,7 +999,7 @@ pub fn run_ipa_sra(prog: &mut Program, config: &IpaSraConfig) {
     for (i, decl) in prog.decls.iter().enumerate() {
         if let Decl::Func(f) = decl {
             if f.is_static && !f.is_variadic {
-                func_indices.insert(f.name.name.clone(), i);
+                func_indices.insert(f.name.name.to_string(), i);
             }
         }
     }
@@ -1024,7 +1024,7 @@ pub fn run_ipa_sra(prog: &mut Program, config: &IpaSraConfig) {
     candidates.sort_by_key(|b| std::cmp::Reverse(b.0));
     for (func_idx, analysis) in candidates {
         let func_name = match &prog.decls[func_idx] {
-            Decl::Func(f) => f.name.name.clone(),
+            Decl::Func(f) => f.name.name.to_string(),
             _ => continue,
         };
 
@@ -1110,7 +1110,13 @@ mod tests {
             })
             .collect();
         let align = field_vec.iter().map(|f| f.ty.align()).max().unwrap_or(1);
-        Type::Struct(name.to_string(), std::sync::Arc::new(field_vec), align, false, false)
+        Type::Struct(
+            crate::symbol::Sym::intern(name),
+            std::sync::Arc::new(field_vec),
+            align,
+            false,
+            false,
+        )
     }
 
     /// 测试分析函数: 检测 struct 参数中哪些字段被访问
@@ -1476,7 +1482,7 @@ mod tests {
         let struct_ty = make_struct_type("Point", vec![("x", int_ty()), ("y", int_ty())]);
 
         // f(p): 只使用 p.x
-        let f_func = Decl::Func(FuncDecl {
+        let f_func = Decl::Func(Box::new(FuncDecl {
             ret_ty: int_ty(),
             name: Ident {
                 name: "f".into(),
@@ -1572,10 +1578,10 @@ mod tests {
             format_arg_idx: None,
             is_nodiscard: false,
             asm_label: None,
-        });
+        }));
 
         // main(): 调用 f(Point{1, 2})
-        let main_func = Decl::Func(FuncDecl {
+        let main_func = Decl::Func(Box::new(FuncDecl {
             ret_ty: int_ty(),
             name: Ident {
                 name: "main".into(),
@@ -1675,7 +1681,7 @@ mod tests {
             format_arg_idx: None,
             is_nodiscard: false,
             asm_label: None,
-        });
+        }));
 
         let mut prog = Program {
             decls: vec![f_func, main_func],

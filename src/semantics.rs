@@ -1119,7 +1119,7 @@ pub fn discarded_value_needs_code(e: &Expr) -> bool {
         // 才真的去算维度（C11 6.7.6.3p9，副作用计入）。旧规则里这两形直接归「可删」，
         // 这里保持同样的覆盖面，但多一道 `has_vla()` 的拦网（拿不准就留）。
         Expr::SizeofExpr { e, .. } | Expr::AlignofExpr { e, .. } => e.ty().has_vla(),
-        Expr::Offsetof { indices, .. } => indices.iter().any(|i| discarded_value_needs_code(i)),
+        Expr::Offsetof { data, .. } => data.indices.iter().any(|i| discarded_value_needs_code(i)),
         Expr::Cast { e, .. }
         | Expr::Real { e, .. }
         | Expr::Imag { e, .. }
@@ -1187,7 +1187,7 @@ pub fn dropping_value_is_safe(e: &Expr) -> bool {
         | Expr::AlignofTy { .. } => true,
         // `sizeof(expr)` 的操作数不被求值，只有 VLA 维度会真的去算。
         Expr::SizeofExpr { e, .. } | Expr::AlignofExpr { e, .. } => !e.ty().has_vla(),
-        Expr::Offsetof { indices, .. } => indices.iter().all(|i| dropping_value_is_safe(i)),
+        Expr::Offsetof { data, .. } => data.indices.iter().all(|i| dropping_value_is_safe(i)),
         Expr::Cast { e, .. }
         | Expr::Real { e, .. }
         | Expr::Imag { e, .. }

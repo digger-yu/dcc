@@ -355,7 +355,7 @@ impl TypeCoercionEngine {
 /// let call_stmt = |name: &str| Stmt::Expr {
 ///     e: Expr::Call {
 ///         callee: Box::new(Expr::Ident {
-///             name: Ident { name: name.to_string(), span: sp() },
+///             name: Ident { name: name.into(), span: sp() },
 ///             span: sp(),
 ///             ty: Type::Int,
 ///         }),
@@ -400,7 +400,7 @@ impl CaseInfo {
         Self {
             value: crate::ast::Expr::Ident {
                 name: crate::ast::Ident {
-                    name: "default".to_string(),
+                    name: "default".to_string().into(),
                     span: crate::diagnostics::Span::unknown(),
                 },
                 span: crate::diagnostics::Span::unknown(),

@@ -337,11 +337,11 @@ impl<'a> Ctx<'a> {
                     }
                     return Some(Mem::Frame(slot.off));
                 }
-                if let Some(sym_name) = self.statics.get(&name.name).cloned() {
+                if let Some(sym_name) = self.statics.get(name.name.as_str()).cloned() {
                     let sym = self.cg.symbol(&sym_name, elf::STT_OBJECT);
                     return Some(Mem::Abs(sym, 0));
                 }
-                if self.cg.reg_vars.contains_key(&name.name) {
+                if self.cg.reg_vars.contains_key(name.name.as_str()) {
                     return None;
                 }
                 let sym = self.cg.symbol(&name.name, elf::STT_NOTYPE);
@@ -487,7 +487,7 @@ impl<'a> Ctx<'a> {
                 if matches!(ty, Type::Func(..)) || is_va_list_ty(ty) {
                     return false;
                 }
-                !self.cg.reg_vars.contains_key(&name.name)
+                !self.cg.reg_vars.contains_key(name.name.as_str())
             },
             E::Member {
                 expr,
@@ -560,12 +560,12 @@ impl<'a> Ctx<'a> {
                     self.cg.lea_r_mem(reg, EBP, slot.off);
                     return Some(0);
                 }
-                if let Some(sym_name) = self.statics.get(&name.name).cloned() {
+                if let Some(sym_name) = self.statics.get(name.name.as_str()).cloned() {
                     let sym = self.cg.symbol(&sym_name, elf::STT_OBJECT);
                     self.cg.mov_r32_sym(reg, sym, 0);
                     return Some(0);
                 }
-                if self.cg.reg_vars.contains_key(&name.name) {
+                if self.cg.reg_vars.contains_key(name.name.as_str()) {
                     return None;
                 }
                 let sym = self.cg.symbol(&name.name, elf::STT_NOTYPE);
@@ -1529,16 +1529,11 @@ impl<'a> Ctx<'a> {
                     self.cg.mov_r32_imm(EAX, 0);
                 }
             },
-            E::Offsetof {
-                ty,
-                member,
-                indices,
-                ..
-            } => {
-                let mut off = field_offset(ty, member).unwrap_or(0) as i32;
+            E::Offsetof { ty, data, .. } => {
+                let mut off = field_offset(ty, &data.member).unwrap_or(0) as i32;
                 let mut cur = ty.clone();
                 // 简单下标：按元素大小线性推进。
-                for idx in indices {
+                for idx in &data.indices {
                     let elem = pointee(&cur).cloned().unwrap_or(Type::Int);
                     let sz = elem.size() as i32;
                     // 常量下标
@@ -1549,15 +1544,15 @@ impl<'a> Ctx<'a> {
                 }
                 self.cg.mov_r32_imm(EAX, off);
             },
-            E::AsmExpr {
-                asm_str,
-                outputs,
-                output_constraints,
-                inputs,
-                input_constraints,
-                span,
-                ..
-            } => {
+            E::AsmExpr { data, span, .. } => {
+                let crate::ast::AsmPayload {
+                    asm_str,
+                    outputs,
+                    output_constraints,
+                    inputs,
+                    input_constraints,
+                    ..
+                } = &**data;
                 let r = self.emit_inline_asm(
                     asm_str,
                     outputs,
@@ -1833,10 +1828,10 @@ impl<'a> Ctx<'a> {
             E::Ident { name, span, .. } => {
                 if let Some(slot) = self.lookup(&name.name) {
                     self.cg.lea_r_mem(EAX, EBP, slot.off);
-                } else if let Some(sym_name) = self.statics.get(&name.name).cloned() {
+                } else if let Some(sym_name) = self.statics.get(name.name.as_str()).cloned() {
                     let sym = self.cg.symbol(&sym_name, elf::STT_OBJECT);
                     self.cg.mov_r32_sym(EAX, sym, 0);
-                } else if let Some(&reg) = self.cg.reg_vars.get(&name.name) {
+                } else if let Some(&reg) = self.cg.reg_vars.get(name.name.as_str()) {
                     // `register asm("esp")` 不能取地址；按当前寄存器值处理。
                     self.cg.mov_rr32(EAX, reg);
                 } else {
@@ -2820,9 +2815,7 @@ impl<'a> Ctx<'a> {
 
     fn eval_call(&mut self, callee: &Expr, args: &[Expr], ty: &Type, span: &Span) {
         let direct = match callee {
-            Expr::Ident { name, .. } if self.lookup(&name.name).is_none() => {
-                Some(name.name.clone())
-            },
+            Expr::Ident { name, .. } if self.lookup(&name.name).is_none() => Some(name.name),
             _ => None,
         };
         if let Some(name) = direct.as_deref() {
@@ -3051,8 +3044,8 @@ impl<'a> Ctx<'a> {
         if v.is_extern {
             return;
         }
-        let key = v.name.name.clone();
-        let Some(slot) = self.slots.get(&key).copied() else {
+        let key = v.name.name.to_string();
+        let Some(slot) = self.slots.get(key.as_str()).copied() else {
             return;
         };
         // 缓存变量的初始化必须落到寄存器，不能写死帧槽（否则后续读寄存器的
@@ -3081,7 +3074,7 @@ impl<'a> Ctx<'a> {
                                 self.scopes
                                     .last_mut()
                                     .unwrap()
-                                    .insert(v.name.name.clone(), slot);
+                                    .insert(v.name.name.to_string(), slot);
                                 return;
                             }
                         }
@@ -3094,7 +3087,7 @@ impl<'a> Ctx<'a> {
         self.scopes
             .last_mut()
             .unwrap()
-            .insert(v.name.name.clone(), slot);
+            .insert(v.name.name.to_string(), slot);
     }
 
     /// 局部聚合初始化：把初始化列表逐元素写进栈槽。
@@ -3113,7 +3106,7 @@ impl<'a> Ctx<'a> {
                             self.init_local_scalar(off + (idx * esz) as i32, &elem.base, e);
                             idx += 1;
                         },
-                        InitItem::Designated { designator, value } => match designator {
+                        InitItem::Designated { designator, value } => match &**designator {
                             crate::ast::Designator::Index(e) => {
                                 let k = crate::const_eval::eval(e).unwrap_or(idx as i128).max(0);
                                 idx = k as usize;
@@ -3150,8 +3143,8 @@ impl<'a> Ctx<'a> {
                             }
                         },
                         InitItem::Designated { designator, value } => {
-                            if let crate::ast::Designator::Field(name) = designator {
-                                if let Some(i) = fields.iter().position(|f| f.name == name.name) {
+                            if let crate::ast::Designator::Field(name) = &**designator {
+                                if let Some(i) = fields.iter().position(|f| *f.name == *name.name) {
                                     let f = &fields[i];
                                     self.init_local_scalar(off + f.offset as i32, &f.ty, value);
                                     fidx = i + 1;
@@ -3452,7 +3445,7 @@ impl Codegen {
             .decls
             .iter()
             .filter_map(|d| match d {
-                Decl::Func(f) if f.body.is_some() => Some(f),
+                Decl::Func(f) if f.body.is_some() => Some(f.as_ref()),
                 _ => None,
             })
             .collect();
@@ -3474,7 +3467,7 @@ impl Codegen {
                 if retained.iter().any(|r| std::ptr::eq(*r, f)) {
                     continue;
                 }
-                if referenced.contains(&f.name.name) {
+                if referenced.contains(f.name.name.as_str()) {
                     retained.push(f);
                     collect_fn_refs(f, &mut referenced);
                     added = true;
@@ -3515,7 +3508,7 @@ impl Codegen {
             if let Decl::Var(v) = d {
                 if let Some(rn) = &v.register_name {
                     if let Some(reg) = reg_name_to_num(rn) {
-                        self.reg_vars.insert(v.name.name.clone(), reg);
+                        self.reg_vars.insert(v.name.name.to_string(), reg);
                     }
                 }
             }
@@ -3534,15 +3527,15 @@ impl Codegen {
                 if v.is_extern || v.register_name.is_some() || v.is_thread_local {
                     continue;
                 }
-                let name = v.name.name.clone();
-                match chosen.get(&name) {
+                let name = v.name.name.to_string();
+                match chosen.get(name.as_str()) {
                     None => {
-                        chosen.insert(name.clone(), v);
-                        order.push(name);
+                        chosen.insert(name.to_string(), v);
+                        order.push(name.to_string());
                     },
                     Some(prev) => {
                         if prev.init.is_none() && v.init.is_some() {
-                            chosen.insert(name, v);
+                            chosen.insert(name.to_string(), v);
                         }
                     },
                 }
@@ -3559,7 +3552,7 @@ impl Codegen {
             .decls
             .iter()
             .filter_map(|d| match d {
-                Decl::Func(f) if f.is_variadic => Some(f.name.name.clone()),
+                Decl::Func(f) if f.is_variadic => Some(f.name.name.to_string()),
                 _ => None,
             })
             .collect();
@@ -3781,7 +3774,7 @@ impl Codegen {
                 k += 1;
             }
             self.emit_static_var(v, &name, &map);
-            map.insert(v.name.name.clone(), name);
+            map.insert(v.name.name.to_string(), name);
         }
         map
     }
@@ -3906,7 +3899,7 @@ impl Codegen {
                             }
                             idx += 1;
                         },
-                        InitItem::Designated { designator, value } => match designator {
+                        InitItem::Designated { designator, value } => match &**designator {
                             crate::ast::Designator::Index(e) => {
                                 let k = crate::const_eval::eval(e).unwrap_or(idx as i128).max(0);
                                 idx = k as usize;
@@ -3948,8 +3941,8 @@ impl Codegen {
                             fidx += 1;
                         },
                         InitItem::Designated { designator, value } => {
-                            if let crate::ast::Designator::Field(name) = designator {
-                                if let Some(i) = fields.iter().position(|f| f.name == name.name) {
+                            if let crate::ast::Designator::Field(name) = &**designator {
+                                if let Some(i) = fields.iter().position(|f| *f.name == *name.name) {
                                     let f = &fields[i];
                                     if !self.serialize_at(&f.ty, value, out, f.offset, statics) {
                                         return false;
@@ -3978,8 +3971,8 @@ impl Codegen {
                             }
                         },
                         InitItem::Designated { designator, value } => {
-                            if let crate::ast::Designator::Field(name) = designator {
-                                if let Some(f) = fields.iter().find(|f| f.name == name.name) {
+                            if let crate::ast::Designator::Field(name) = &**designator {
+                                if let Some(f) = fields.iter().find(|f| *f.name == *name.name) {
                                     if !self.serialize_at(&f.ty, value, out, f.offset, statics) {
                                         return false;
                                     }
@@ -4099,7 +4092,7 @@ impl Codegen {
             let slot = p
                 .name
                 .as_ref()
-                .and_then(|n| ctx.slots.get(&n.name).copied());
+                .and_then(|n| ctx.slots.get(n.name.as_str()).copied());
             for w in 0..words {
                 if let Some(slot) = slot {
                     let dst = slot.off + (w * 4);
@@ -4165,24 +4158,24 @@ impl Codegen {
                 r.offset += base;
                 sec.relocs.push(r);
             }
-            if let Some(&si) = self.sym_index.get(name) {
+            if let Some(&si) = self.sym_index.get(name.as_str()) {
                 let slot = (si as usize) - 1;
                 self.symbols[slot].section = id;
                 self.symbols[slot].value = base;
                 self.symbols[slot].size = buf.len() as u64;
             }
-            self.func_sizes.insert(name.clone(), buf.len() as u64);
+            self.func_sizes.insert(name.to_string(), buf.len() as u64);
             return;
         }
 
         let end = self.code.len();
         let size = (end - start) as u64;
-        if let Some(&idx) = self.sym_index.get(name) {
+        if let Some(&idx) = self.sym_index.get(name.as_str()) {
             let slot = (idx as usize) - 1;
             self.symbols[slot].value = start as u64;
             self.symbols[slot].size = size;
         }
-        self.func_sizes.insert(name.clone(), size);
+        self.func_sizes.insert(name.to_string(), size);
     }
 }
 
@@ -4316,9 +4309,10 @@ fn collect_statics_expr<'a>(e: &'a Expr, out: &mut Vec<&'a VarDecl>) {
                 }
             }
         },
-        E::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        E::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
             for x in outputs.iter().chain(inputs.iter()) {
                 collect_statics_expr(x, out);
             }
@@ -4347,7 +4341,7 @@ fn alloc_local(v: &VarDecl, slots: &mut HashMap<String, Slot>, cursor: &mut i32)
     let rounded = ((sz + 3) & !3) as i32;
     *cursor += rounded;
     slots.insert(
-        v.name.name.clone(),
+        v.name.name.to_string(),
         Slot {
             off: -*cursor,
             size: sz,
@@ -4435,8 +4429,8 @@ fn layout_frame(
                 || is_va_list_ty(&p.ty),
         };
         if let Some(n) = &p.name {
-            slots.insert(n.name.clone(), slot);
-            base_scope.insert(n.name.clone(), slot);
+            slots.insert(n.name.to_string(), slot);
+            base_scope.insert(n.name.to_string(), slot);
         }
     }
     collect_locals_block(body, &mut slots, &mut cursor);
@@ -4548,9 +4542,10 @@ fn collect_locals_expr(e: &Expr, slots: &mut HashMap<String, Slot>, cursor: &mut
                 }
             }
         },
-        E::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        E::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
             for x in outputs.iter().chain(inputs.iter()) {
                 collect_locals_expr(x, slots, cursor);
             }
@@ -4639,9 +4634,10 @@ fn collect_stmt_names(s: &Stmt, out: &mut HashSet<String>) {
                 collect_block_names(&c.body, out);
             }
         },
-        S::AsmGoto {
-            outputs, inputs, ..
-        } => {
+        S::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs, inputs, ..
+            } = &**data;
             for e in outputs.iter().chain(inputs.iter()) {
                 collect_expr_names(e, out);
             }
@@ -4654,11 +4650,11 @@ fn collect_expr_names(e: &Expr, out: &mut HashSet<String>) {
     use Expr as E;
     match e {
         E::Ident { name, .. } => {
-            out.insert(name.name.clone());
+            out.insert(name.name.to_string());
         },
         E::Call { callee, args, .. } => {
             if let E::Ident { name, .. } = &**callee {
-                out.insert(name.name.clone());
+                out.insert(name.name.to_string());
             } else {
                 collect_expr_names(callee, out);
             }
@@ -4691,9 +4687,10 @@ fn collect_expr_names(e: &Expr, out: &mut HashSet<String>) {
             collect_expr_names(else_, out);
         },
         E::StmtExpr { block, .. } => collect_block_names(block, out),
-        E::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        E::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
             for x in outputs.iter().chain(inputs.iter()) {
                 collect_expr_names(x, out);
             }

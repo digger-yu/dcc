@@ -11,7 +11,7 @@ pub fn check_program(prog: &Program) -> Vec<Diagnostic> {
     for decl in &prog.decls {
         if let Decl::Func(f) = decl {
             if f.format_kind.is_some() {
-                funcs.insert(f.name.name.clone(), f);
+                funcs.insert(f.name.name.to_string(), f);
             }
         }
     }
@@ -131,7 +131,7 @@ fn check_expr(
     } = e
     {
         if let Expr::Ident { name, .. } = callee.as_ref() {
-            if let Some(f) = funcs.get(&name.name) {
+            if let Some(f) = funcs.get(name.name.as_str()) {
                 check_format_call(f, args, span, out);
             }
         }
@@ -695,17 +695,17 @@ mod tests {
     #[test]
     fn check_program_no_warning_for_correct_types() {
         let prog = Program {
-            decls: vec![Decl::Func(FuncDecl {
+            decls: vec![Decl::Func(Box::new(FuncDecl {
                 ret_ty: Type::Void,
                 name: Ident {
-                    name: "log".to_string(),
+                    name: "log".to_string().into(),
                     span: Span::point("t.c", 1, 1),
                 },
                 params: vec![Param {
                     quals: crate::ast::QualifierFlags::NONE,
                     ty: Type::Ptr(Box::new(Type::Char.into())),
                     name: Some(Ident {
-                        name: "fmt".to_string(),
+                        name: "fmt".to_string().into(),
                         span: Span::point("t.c", 1, 1),
                     }),
                     span: Span::point("t.c", 1, 1),
@@ -717,7 +717,7 @@ mod tests {
                         e: Expr::Call {
                             callee: Box::new(Expr::Ident {
                                 name: Ident {
-                                    name: "log".to_string(),
+                                    name: "log".to_string().into(),
                                     span: Span::point("t.c", 1, 1),
                                 },
                                 span: Span::point("t.c", 1, 1),
@@ -798,7 +798,7 @@ mod tests {
                 format_arg_idx: None,
                 is_nodiscard: false,
                 asm_label: None,
-            })],
+            }))],
             fenv_access: false,
             fp_contract: false,
             cx_limited_range: false,
@@ -811,17 +811,17 @@ mod tests {
     #[test]
     fn check_program_warns_on_too_few_args() {
         let prog = Program {
-            decls: vec![Decl::Func(FuncDecl {
+            decls: vec![Decl::Func(Box::new(FuncDecl {
                 ret_ty: Type::Void,
                 name: Ident {
-                    name: "log".to_string(),
+                    name: "log".to_string().into(),
                     span: Span::point("t.c", 1, 1),
                 },
                 params: vec![Param {
                     quals: crate::ast::QualifierFlags::NONE,
                     ty: Type::Ptr(Box::new(Type::Char.into())),
                     name: Some(Ident {
-                        name: "fmt".to_string(),
+                        name: "fmt".to_string().into(),
                         span: Span::point("t.c", 1, 1),
                     }),
                     span: Span::point("t.c", 1, 1),
@@ -833,7 +833,7 @@ mod tests {
                         e: Expr::Call {
                             callee: Box::new(Expr::Ident {
                                 name: Ident {
-                                    name: "log".to_string(),
+                                    name: "log".to_string().into(),
                                     span: Span::point("t.c", 1, 1),
                                 },
                                 span: Span::point("t.c", 1, 1),
@@ -907,7 +907,7 @@ mod tests {
                 format_arg_idx: None,
                 is_nodiscard: false,
                 asm_label: None,
-            })],
+            }))],
             fenv_access: false,
             fp_contract: false,
             cx_limited_range: false,
@@ -1023,7 +1023,7 @@ mod tests {
             Type::Int,
             Type::UChar,
             Type::ULong,
-            Type::Enum("e".to_string(), Default::default(), None),
+            Type::Enum(crate::symbol::Sym::intern("e"), Default::default(), None),
         ] {
             let mut out = Vec::new();
             check_format_type(&mk('d', ""), Some(&ty), false, &span, "log", &mut out);

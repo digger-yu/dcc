@@ -15,39 +15,83 @@
 //   * Auto:   仅当 stderr 是 TTY 时输出 (use std::io::IsTerminal)
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{OnceLock, RwLock};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 进程级文件名句柄（P1b 刀 8）。
+///
+/// `Span` 用 4 B 的 id 取代 16 B 的 `Arc<str>`：尺寸 32→16，所有带 `span`
+/// 的 AST 变体跟着 −16。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileId(pub u32);
+
+/// 文件名表（只追加）。
+///
+/// 名字用 `Box::leak` 变成 `&'static str`，因此 [`file_name`] 可以在不持有锁的
+/// 情况下返回；表本身只在解析期被写。
+#[derive(Default)]
+struct FileTable {
+    names: Vec<&'static str>,
+    ids: std::collections::HashMap<&'static str, u32>,
+}
+
+fn file_table() -> &'static RwLock<FileTable> {
+    static TABLE: OnceLock<RwLock<FileTable>> = OnceLock::new();
+    TABLE.get_or_init(|| RwLock::new(FileTable::default()))
+}
+
+/// 把文件名驻留成 [`FileId`]；同一名字只会分配一次 id。
+pub fn intern_file(file: &str) -> FileId {
+    {
+        let t = file_table().read().unwrap();
+        if let Some(id) = t.ids.get(file) {
+            return FileId(*id);
+        }
+    }
+    let mut t = file_table().write().unwrap();
+    if let Some(id) = t.ids.get(file) {
+        return FileId(*id);
+    }
+    let leaked: &'static str = Box::leak(file.to_string().into_boxed_str());
+    let id = t.names.len() as u32;
+    t.names.push(leaked);
+    t.ids.insert(leaked, id);
+    FileId(id)
+}
+
+/// 由 [`FileId`] 取回文件名。未知 id 返回空串（不 panic：诊断路径不应在
+/// 打印阶段炸掉）。
+pub fn file_name(id: FileId) -> &'static str {
+    let t = file_table().read().unwrap();
+    t.names.get(id.0 as usize).copied().unwrap_or("")
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct Span {
-    pub file: Arc<str>,
+    pub file_id: FileId,
     pub line: u32, // 1-based
     pub col: u32,  // 1-based
     pub len: u32,  // 字节长度,1-based
 }
 
-/// 空文件名的共享 `Arc<str>`。
-///
-/// `Arc<str>` 从 `&str` 构造要**分配**一次（`ArcInner` 头 + 数据），即使字符串是空的。
-/// `Span::point("", …)` 是「无位置」占位形态，被折叠占位节点、IR lowering、驱动层
-/// 合成节点大量使用：`fs/open.i` 单次 `-O2` 实测约 70 万次，16 B 尺寸类的分配里
-/// 有一大块就是它。名字是常量，缓存一份、之后只做引用计数增减即可。
-fn empty_file() -> Arc<str> {
-    static EMPTY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    EMPTY.get_or_init(|| Arc::from("")).clone()
-}
-
-fn file_arc(file: &str) -> Arc<str> {
-    if file.is_empty() {
-        empty_file()
-    } else {
-        file.into()
+impl fmt::Debug for Span {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Span")
+            .field("file", &file_name(self.file_id))
+            .field("line", &self.line)
+            .field("col", &self.col)
+            .field("len", &self.len)
+            .finish()
     }
 }
 
 impl Span {
+    /// 文件名（驻留表保证同一 id 恒等于同一字符串）。
+    pub fn file(&self) -> &'static str {
+        file_name(self.file_id)
+    }
     pub fn point(file: &str, line: u32, col: u32) -> Self {
         Self {
-            file: file_arc(file),
+            file_id: intern_file(file),
             line,
             col,
             len: 1,
@@ -55,7 +99,7 @@ impl Span {
     }
     pub fn range(file: &str, line: u32, col: u32, len: u32) -> Self {
         Self {
-            file: file_arc(file),
+            file_id: intern_file(file),
             line,
             col,
             len,
@@ -71,9 +115,9 @@ impl Span {
         Self::unknown()
     }
     pub fn merge(self, other: Span) -> Span {
-        debug_assert_eq!(self.file, other.file);
+        debug_assert_eq!(self.file_id, other.file_id);
         Span {
-            file: self.file,
+            file_id: self.file_id,
             line: self.line,
             col: self.col,
             len: self.len + other.len,
@@ -270,7 +314,7 @@ impl fmt::Display for Diagnostic {
 
         if self.span.line > 0 {
             // 第二行:   --> file:line:col
-            writeln!(f, "  --> {}:{}:{}", self.span.file, self.span.line, self.span.col)?;
+            writeln!(f, "  --> {}:{}:{}", self.span.file(), self.span.line, self.span.col)?;
 
             if let Some(src) = &self.source_line {
                 let line_no = self.span.line;
@@ -326,7 +370,7 @@ fn msvc_first_line(d: &Diagnostic) -> String {
         Severity::Note => "note",
     };
     if d.span.line > 0 {
-        format!("{}({},{}): {} {}: {}", d.span.file, d.span.line, d.span.col, s, d.code, d.msg)
+        format!("{}({},{}): {} {}: {}", d.span.file(), d.span.line, d.span.col, s, d.code, d.msg)
     } else {
         format!("{} {}: {}", s, d.code, d.msg)
     }
@@ -335,9 +379,9 @@ fn msvc_first_line(d: &Diagnostic) -> String {
 /// vi 风格首行:  `file:line:col: error[E0001]: msg`
 fn vi_first_line(d: &Diagnostic) -> String {
     if d.span.line > 0 {
-        format!("{}:{}:{}: {}", d.span.file, d.span.line, d.span.col, gh_first_line(d))
+        format!("{}:{}:{}: {}", d.span.file(), d.span.line, d.span.col, gh_first_line(d))
     } else {
-        format!("{}: {}", d.span.file, gh_first_line(d))
+        format!("{}: {}", d.span.file(), gh_first_line(d))
     }
 }
 
@@ -393,7 +437,7 @@ pub fn render(d: &Diagnostic, fmt: FormatStyle) -> String {
             // 与原 fmt::Display 一致
             let mut s = format!("{}: {}\n", d.sev_tag(), d.msg);
             if d.span.line > 0 {
-                s.push_str(&format!("  --> {}:{}:{}\n", d.span.file, d.span.line, d.span.col));
+                s.push_str(&format!("  --> {}:{}:{}\n", d.span.file(), d.span.line, d.span.col));
                 s.push_str(&source_caret_block(d));
             }
             s.push_str(&hint_tail(d));
@@ -488,7 +532,7 @@ fn sarif_result(d: &Diagnostic) -> String {
     let level = sarif_level(d);
     let code = sarif_escape_json(d.code);
     let msg = sarif_escape_json(&d.msg);
-    let file = sarif_escape_json(&d.span.file);
+    let file = sarif_escape_json(d.span.file());
     let hint_part = match &d.hint {
         Some(h) => format!(",\n      \"properties\": {{\"hint\": \"{}\"}}", sarif_escape_json(h)),
         None => String::new(),
@@ -748,14 +792,7 @@ fn dedup_diags(diags: &[Diagnostic]) -> Vec<Diagnostic> {
     let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(diags.len());
     for d in diags {
-        let key = (
-            d.code,
-            d.span.file.as_ref(),
-            d.span.line,
-            d.span.col,
-            d.span.len,
-            d.msg.as_str(),
-        );
+        let key = (d.code, d.span.file(), d.span.line, d.span.col, d.span.len, d.msg.as_str());
         if seen.insert(key) {
             out.push(d.clone());
         }
@@ -768,7 +805,12 @@ fn dedup_diags(diags: &[Diagnostic]) -> Vec<Diagnostic> {
 fn d758_key(d: &Diagnostic) -> String {
     format!(
         "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{:?}\u{1}{}",
-        d.code, d.span.file, d.span.line, d.span.col, d.span.len, d.msg
+        d.code,
+        d.span.file(),
+        d.span.line,
+        d.span.col,
+        d.span.len,
+        d.msg
     )
 }
 
@@ -856,7 +898,7 @@ pub fn enrich_diags(
         if d.span.line == 0 {
             continue;
         }
-        let file_str: &str = &d.span.file;
+        let file_str: &str = d.span.file();
         if !file_cache.contains_key(file_str) {
             let tried_paths = [
                 base_dir.map(|b| b.join(file_str)),

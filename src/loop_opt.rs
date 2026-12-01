@@ -85,16 +85,16 @@ impl GlobalFacts {
         for d in &prog.decls {
             match d {
                 Decl::Var(v) => {
-                    f.globals.insert(v.name.name.clone());
+                    f.globals.insert(v.name.name.to_string());
                     if v.quals.is_volatile()
                         || v.quals.is_atomic()
                         || matches!(v.ty, Type::Atomic(_))
                     {
-                        f.volatile_globals.insert(v.name.name.clone());
+                        f.volatile_globals.insert(v.name.name.to_string());
                     }
                 },
                 Decl::Func(func) => {
-                    f.func_names.insert(func.name.name.clone());
+                    f.func_names.insert(func.name.name.to_string());
                 },
                 _ => {},
             }
@@ -194,7 +194,7 @@ impl<'a> LicmCtx<'a> {
         let params = f
             .params
             .iter()
-            .filter_map(|p| p.name.as_ref().map(|n| n.name.clone()))
+            .filter_map(|p| p.name.as_ref().map(|n| n.name.to_string()))
             .collect();
         LicmCtx {
             facts,
@@ -248,7 +248,7 @@ fn licm_func(f: &mut FuncDecl, facts: &GlobalFacts) {
     for p in &f.params {
         if let Some(n) = &p.name {
             if p.quals.is_volatile() || p.quals.is_atomic() {
-                scan.volatiles.insert(n.name.clone());
+                scan.volatiles.insert(n.name.to_string());
             }
         }
     }
@@ -282,8 +282,8 @@ fn licm_block(block: &mut Block, ctx: &LicmCtx) {
             }) => {
                 let hoisted = licm_loop(
                     init.as_deref(),
-                    cond.as_ref(),
-                    step.as_ref(),
+                    cond.as_deref(),
+                    step.as_deref(),
                     &mut body,
                     LoopKind::For,
                     ctx,
@@ -497,7 +497,7 @@ fn expr_mentions(e: &Expr, scan: &NameScan, ctx: &LicmCtx) -> bool {
         | Expr::SizeofTy { .. }
         | Expr::AlignofTy { .. } => false,
         // 仍含运行期子表达式的"看似编译期"形态
-        Expr::Offsetof { indices, .. } => indices.iter().any(|i| expr_mentions(i, scan, ctx)),
+        Expr::Offsetof { data, .. } => data.indices.iter().any(|i| expr_mentions(i, scan, ctx)),
         Expr::SizeofExpr { e: inner, .. } | Expr::AlignofExpr { e: inner, .. } => {
             // sizeof/alignof 的操作数不求值（除 VLA），但 dcc 的语义里仍按读处理：
             // 只要它读到的东西可能被改写，外提就不安全，故与子表达式同判。
@@ -752,7 +752,7 @@ fn scan_expr(s: &mut NameScan, e: &Expr, site: Site) {
         Expr::Ident { name, ty, .. } => {
             // 数组名/函数名出现在表达式里即等价于衰减成指针：其元素/对象对调用可见。
             if matches!(ty, Type::Array(..) | Type::Func(..)) {
-                s.escaped.insert(name.name.clone());
+                s.escaped.insert(name.name.to_string());
             }
             mark_read(s, name.name.as_str(), site);
         },
@@ -819,7 +819,8 @@ fn scan_expr(s: &mut NameScan, e: &Expr, site: Site) {
                 }
             }
         },
-        Expr::Offsetof { indices, .. } => {
+        Expr::Offsetof { data, .. } => {
+            let crate::ast::OffsetofPayload { indices, .. } = &**data;
             for i in indices {
                 scan_expr(s, i, site);
             }
@@ -893,7 +894,7 @@ struct Lvalue {
 fn lvalue_of(e: &Expr) -> Lvalue {
     match e {
         Expr::Ident { name, ty, .. } => Lvalue {
-            root: Some(name.name.clone()),
+            root: Some(name.name.to_string()),
             indirect: false,
             is_arr: matches!(ty, Type::Array(..)),
         },
@@ -953,7 +954,7 @@ fn mark_read(s: &mut NameScan, name: &str, site: Site) {
 /// `&a[i].b` / `&p[3]` 这类取址表达式的根对象名。
 fn root_object_name(e: &Expr) -> Option<String> {
     match e {
-        Expr::Ident { name, .. } => Some(name.name.clone()),
+        Expr::Ident { name, .. } => Some(name.name.to_string()),
         Expr::Index { arr, .. } => root_object_name(arr),
         Expr::Member { expr: base, .. } => root_object_name(base),
         Expr::Deref { e: inner, .. } | Expr::Cast { e: inner, .. } => root_object_name(inner),
@@ -976,8 +977,8 @@ fn unroll_block(block: &mut Block, max_trip: usize) {
             }) => {
                 if let Some(unrolled) = try_unroll_for_stmt(
                     init.as_deref(),
-                    cond.as_ref(),
-                    step.as_ref(),
+                    cond.as_deref(),
+                    step.as_deref(),
                     body.as_ref(),
                     max_trip,
                 ) {
@@ -1029,8 +1030,8 @@ fn unroll_aggregate_block(block: &mut Block, aggregates: &HashSet<String>) -> bo
             }) => {
                 if let Some(unrolled) = try_unroll_aggregate_for_stmt(
                     init.as_deref(),
-                    cond.as_ref(),
-                    step.as_ref(),
+                    cond.as_deref(),
+                    step.as_deref(),
                     body.as_ref(),
                     aggregates,
                 ) {
@@ -1070,8 +1071,7 @@ fn try_unroll_aggregate_for_stmt(
     let mut reads_aggregate = false;
     crate::opt::walk_stmt_ref(body, &mut |e| {
         if let Expr::Index { arr, .. } = e {
-            reads_aggregate |=
-                matches!(arr.as_ref(), Expr::Ident { name, .. } if aggregates.contains(&name.name));
+            reads_aggregate |= matches!(arr.as_ref(), Expr::Ident { name, .. } if aggregates.contains(name.name.as_str()));
         }
     });
     if !reads_aggregate {
@@ -1407,7 +1407,7 @@ fn init_stmt_var(init: &Stmt) -> Option<String> {
         } => {
             if let Expr::Ident { name, .. } = l.as_ref() {
                 if matches!(r.as_ref(), Expr::Int { v: 0, .. }) {
-                    return Some(name.name.clone());
+                    return Some(name.name.to_string());
                 }
             }
             None
@@ -1416,7 +1416,7 @@ fn init_stmt_var(init: &Stmt) -> Option<String> {
             if b.items.len() == 1 {
                 if let BlockItem::Decl(Decl::Var(v)) = &b.items[0] {
                     if matches!(v.init.as_ref(), Some(Expr::Int { v: 0, .. })) {
-                        return Some(v.name.name.clone());
+                        return Some(v.name.name.to_string());
                     }
                 }
             }
@@ -1492,8 +1492,8 @@ fn vectorize_block(block: &mut Block, has_vnni: bool, vec_bits: u32) {
                 if has_vnni && vec_bits >= 256 {
                     if let Some(vnni_stmt) = try_vectorize_vnni(
                         init.as_deref(),
-                        cond.as_ref(),
-                        step.as_ref(),
+                        cond.as_deref(),
+                        step.as_deref(),
                         body.as_ref(),
                         vec_bits,
                     ) {
@@ -1503,8 +1503,8 @@ fn vectorize_block(block: &mut Block, has_vnni: bool, vec_bits: u32) {
                 }
                 if let Some(vec_stmt) = try_vectorize_for_stmt(
                     init.as_deref(),
-                    cond.as_ref(),
-                    step.as_ref(),
+                    cond.as_deref(),
+                    step.as_deref(),
                     body.as_ref(),
                 ) {
                     out.push(vec_stmt);
@@ -1779,12 +1779,12 @@ fn stmt_span(s: &Stmt) -> Span {
 /// 检测简单 for 循环: `for (int ivar = 0; ivar < hi; ivar++)` (常量下界 0 + 步长 1)。
 fn detect_simple_for(
     init: &Option<Box<Stmt>>,
-    cond: &Option<Expr>,
-    step: &Option<Expr>,
+    cond: &Option<Box<Expr>>,
+    step: &Option<Box<Expr>>,
 ) -> Option<(String, i128, i128)> {
     let ivar = init.as_deref().and_then(init_stmt_var)?;
     // Check step is ivar++
-    match step.as_ref()? {
+    match step.as_deref()? {
         Expr::PostInc { e, .. } => {
             if let Expr::Ident { name, .. } = e.as_ref() {
                 if name.name != ivar {
@@ -1797,7 +1797,7 @@ fn detect_simple_for(
         _ => return None,
     }
     // Check cond is ivar < hi
-    let cond = cond.as_ref()?;
+    let cond = cond.as_deref()?;
     match cond {
         Expr::Binop {
             op: BinOp::Lt,
@@ -1951,8 +1951,8 @@ fn tile_block(block: &mut Block, tile_size: usize, ctr: &mut u32) {
 /// 形式里 `i` 声明在外层作用域、循环之后还可能被读, 重新声明会改变它的可见性。
 fn tile_detect_counted(
     init: &Option<Box<Stmt>>,
-    cond: &Option<Expr>,
-    step: &Option<Expr>,
+    cond: &Option<Box<Expr>>,
+    step: &Option<Box<Expr>>,
 ) -> Option<(crate::ast::VarDecl, Expr, Expr)> {
     let decl = match init.as_deref()? {
         Stmt::Block { b, .. } if b.items.len() == 1 => match &b.items[0] {
@@ -1969,7 +1969,7 @@ fn tile_detect_counted(
     if decl.is_static || decl.is_thread_local || decl.is_extern || decl.asm_label.is_some() {
         return None;
     }
-    let bound = match cond.as_ref()? {
+    let bound = match cond.as_deref()? {
         Expr::Binop {
             op: BinOp::Lt,
             l,
@@ -1987,14 +1987,14 @@ fn tile_detect_counted(
         },
         _ => return None,
     };
-    match step.as_ref()? {
+    match step.as_deref()? {
         Expr::PostInc { e, .. } => match e.as_ref() {
             Expr::Ident { name, .. } if name.name == decl.name.name => {},
             _ => return None,
         },
         _ => return None,
     }
-    Some((decl, bound, (*step.as_ref().unwrap()).clone()))
+    Some((*decl, bound, (*step.as_deref().unwrap()).clone()))
 }
 
 /// 该语句是否「就是且只是一个 for 循环」(完美嵌套判据)。
@@ -2051,8 +2051,8 @@ fn tile_body_is_safe(body: &Stmt, ivars: &[&str]) -> bool {
 /// 两层计数循环的分块入口: 命中则返回改写后的语句, 否则 `None` (不动原循环)。
 fn try_tile_nest(
     init: &Option<Box<Stmt>>,
-    cond: &Option<Expr>,
-    step: &Option<Expr>,
+    cond: &Option<Box<Expr>>,
+    step: &Option<Box<Expr>>,
     body: &Stmt,
     tile_size: usize,
     ctr: &mut u32,
@@ -2064,7 +2064,7 @@ fn try_tile_nest(
     // 外层条件节点原样透传给 `build_blocked_nest`: 「外层逐字保留」是本 pass 的正确性
     // 地基, 重新拼装条件等于再引入一处类型/形态漂移的站点 (实测把 `obound` 单独当条件
     // 用会得到 `while (7)` —— 外层永不退出)。
-    let outer_cond = cond.as_ref().cloned()?;
+    let outer_cond = cond.as_deref().cloned()?;
     let outer = tile_detect_counted(init, cond, step)?;
     let inner_stmt = single_for_stmt(body)?;
     let inner = match inner_stmt {
@@ -2128,7 +2128,7 @@ fn build_blocked_nest(
 
     let ident = |name: &str, ty: &Type| Expr::Ident {
         name: Ident {
-            name: name.to_string(),
+            name: name.to_string().into(),
             span: span.clone(),
         },
         span: span.clone(),
@@ -2160,13 +2160,13 @@ fn build_blocked_nest(
         Stmt::For {
             init: Some(Box::new(Stmt::Block {
                 b: Block {
-                    items: vec![BlockItem::Decl(Decl::Var(decl))],
+                    items: vec![BlockItem::Decl(Decl::Var(Box::new(decl)))],
                     span: span.clone(),
                 },
                 span: span.clone(),
             })),
-            cond: Some(cond),
-            step: Some(step),
+            cond: Some(Box::new(cond)),
+            step: Some(Box::new(step)),
             body: Box::new(body),
             span: span.clone(),
         }
@@ -2174,7 +2174,7 @@ fn build_blocked_nest(
     let re_decl = |base: &crate::ast::VarDecl, name: &str, init: Expr| -> crate::ast::VarDecl {
         let mut dv = base.clone();
         dv.name = Ident {
-            name: name.to_string(),
+            name: name.to_string().into(),
             span: span.clone(),
         };
         dv.init = Some(init);
@@ -2259,15 +2259,17 @@ fn parallelize_block(block: &mut Block) {
                     // 插入并行化标注: asm volatile("#pragma omp simd")
                     out.push(BlockItem::Stmt(Stmt::Expr {
                         e: Expr::AsmExpr {
-                            asm_str: "#pragma omp simd".to_string(),
-                            outputs: vec![],
-                            output_names: vec![],
-                            output_constraints: vec![],
-                            inputs: vec![],
-                            input_names: vec![],
-                            input_constraints: vec![],
-                            clobbers: vec![],
-                            volatile: true,
+                            data: Box::new(crate::ast::AsmPayload {
+                                asm_str: "#pragma omp simd".to_string(),
+                                outputs: vec![],
+                                output_names: vec![],
+                                output_constraints: vec![],
+                                inputs: vec![],
+                                input_names: vec![],
+                                input_constraints: vec![],
+                                clobbers: vec![],
+                                volatile: true,
+                            }),
                             span: span.clone(),
                             ty: Type::Void,
                         },
@@ -2295,8 +2297,8 @@ fn parallelize_block(block: &mut Block) {
 /// 检测 for 循环是否可并行化: 无函数调用、无间接访问、线性归纳变量
 fn is_parallelizable_for(
     init: &Option<Box<Stmt>>,
-    cond: &Option<Expr>,
-    step: &Option<Expr>,
+    cond: &Option<Box<Expr>>,
+    step: &Option<Box<Expr>>,
     body: &Stmt,
 ) -> bool {
     // 必须有简单归纳变量
@@ -2434,8 +2436,8 @@ fn subst_stmt(s: &Stmt, old: &str, new_e: &Expr) -> Stmt {
             span,
         } => Stmt::For {
             init: init.as_ref().map(|i| Box::new(subst_stmt(i, old, new_e))),
-            cond: cond.as_ref().map(|c| subst_expr(c, old, new_e)),
-            step: step.as_ref().map(|s| subst_expr(s, old, new_e)),
+            cond: cond.as_deref().map(|c| Box::new(subst_expr(c, old, new_e))),
+            step: step.as_deref().map(|s| Box::new(subst_expr(s, old, new_e))),
             body: Box::new(subst_stmt(body, old, new_e)),
             span: span.clone(),
         },
@@ -2693,7 +2695,7 @@ mod tile_equiv_tests {
             Expr::Int { v, .. } => *v,
             Expr::Char { v, .. } => *v,
             Expr::Ident { name, .. } => *env
-                .get(&name.name)
+                .get(name.name.as_str())
                 .unwrap_or_else(|| panic!("解释器: 读了未赋值的名字 {}", name.name)),
             Expr::Binop { op, l, r, .. } => {
                 let a = eval_expr(l, env);
@@ -2770,8 +2772,8 @@ mod tile_equiv_tests {
                         .init
                         .as_ref()
                         .map(|i| eval_expr(i, env))
-                        .unwrap_or_else(|| env.get(&v.name.name).copied().unwrap_or(0));
-                    env.insert(v.name.name.clone(), val);
+                        .unwrap_or_else(|| env.get(v.name.name.as_str()).copied().unwrap_or(0));
+                    env.insert(v.name.name.to_string(), val);
                 },
                 BlockItem::Stmt(s) => run_stmt(s, env, trace),
                 other => panic!("解释器: 未覆盖的块条目 {:?}", other),
@@ -2783,7 +2785,7 @@ mod tile_equiv_tests {
         match e {
             Expr::Assign { l, r, .. } => {
                 let name = match l.as_ref() {
-                    Expr::Ident { name, .. } => name.name.clone(),
+                    Expr::Ident { name, .. } => name.name,
                     other => panic!("解释器: 不支持的左值 {:?}", other),
                 };
                 let val = eval_expr(r, env);
@@ -2791,15 +2793,15 @@ mod tile_equiv_tests {
                     // 记录一次「体内写入」时两个归纳变量的取值 ⇒ 迭代序列。
                     trace.push((env["i"], env["j"]));
                 }
-                env.insert(name, val);
+                env.insert(name.to_string(), val);
             },
             Expr::PostInc { e: inner, .. } | Expr::PreInc { e: inner, .. } => {
                 let name = match inner.as_ref() {
-                    Expr::Ident { name, .. } => name.name.clone(),
+                    Expr::Ident { name, .. } => name.name,
                     other => panic!("解释器: 不支持的自增操作数 {:?}", other),
                 };
                 let cur = env[name.as_str()];
-                env.insert(name, cur + 1);
+                env.insert(name.to_string(), cur + 1);
             },
             other => panic!("解释器: 未覆盖的表达式语句 {:?}", other),
         }

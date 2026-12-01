@@ -223,7 +223,7 @@ fn eval_bits(e: &Expr, env: &HashMap<String, Bits>, width: u32) -> Option<Bits> 
             let (w, _) = int_width(ty).unwrap_or((width, true));
             Some(Bits::exact(*v, w.min(width)))
         },
-        Expr::Ident { name, .. } => env.get(&name.name).copied(),
+        Expr::Ident { name, .. } => env.get(name.name.as_str()).copied(),
         Expr::Cast { e, ty, .. } => {
             let inner = eval_bits(e, env, width)?;
             let (w, _) = int_width(ty).unwrap_or((width, true));
@@ -523,10 +523,10 @@ fn kill_addressed(e: &Expr, env: &mut HashMap<String, Bits>) {
     match e {
         Expr::Ident { name, ty, .. } => match int_width(ty) {
             Some((width, _)) => {
-                env.insert(name.name.clone(), Bits::unknown(width));
+                env.insert(name.name.to_string(), Bits::unknown(width));
             },
             None => {
-                env.remove(&name.name);
+                env.remove(name.name.as_str());
             },
         },
         _ => env.clear(),
@@ -541,9 +541,12 @@ fn kill_addressed(e: &Expr, env: &mut HashMap<String, Bits>) {
 fn has_opaque_write(e: &Expr) -> bool {
     match e {
         Expr::StmtExpr { .. } => true,
-        Expr::AsmExpr {
-            inputs, outputs, ..
-        } => inputs.iter().chain(outputs.iter()).any(has_opaque_write),
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                inputs, outputs, ..
+            } = &**data;
+            inputs.iter().chain(outputs.iter()).any(has_opaque_write)
+        },
         Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
             has_opaque_write(l) || has_opaque_write(r)
         },
@@ -583,10 +586,10 @@ fn invalidate_assigned(e: &Expr, env: &mut HashMap<String, Bits>) {
     match e {
         Expr::Assign { l, .. } => {
             if let Expr::Ident { name, .. } = l.as_ref() {
-                if let Some(b) = env.get(&name.name).copied() {
-                    env.insert(name.name.clone(), Bits::unknown(b.width));
+                if let Some(b) = env.get(name.name.as_str()).copied() {
+                    env.insert(name.name.to_string(), Bits::unknown(b.width));
                 } else {
-                    env.remove(&name.name);
+                    env.remove(name.name.as_str());
                 }
             }
             // 取地址或写穿指针：保守地清空，不做别名推断。
@@ -597,7 +600,8 @@ fn invalidate_assigned(e: &Expr, env: &mut HashMap<String, Bits>) {
         Expr::Unary {
             op: UnOp::Plus, e, ..
         } => invalidate_assigned(e, env),
-        Expr::AsmExpr { outputs, .. } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload { outputs, .. } = &**data;
             // 内联 asm 的输出是「不可见」的写：`"=r"(x)` 直接改 x 的寄存器/槽，
             // `"+m"(*p)` 写穿内存。旧实现落到 `_ => {}`，于是 `int r = 0;
             // __asm__("movl $11, %0" : "=r"(r)); int a = r;` 里 `a` 被折成 0，
@@ -605,8 +609,8 @@ fn invalidate_assigned(e: &Expr, env: &mut HashMap<String, Bits>) {
             for out in outputs {
                 match out {
                     Expr::Ident { name, .. } => {
-                        if let Some(b) = env.get(&name.name).copied() {
-                            env.insert(name.name.clone(), Bits::unknown(b.width));
+                        if let Some(b) = env.get(name.name.as_str()).copied() {
+                            env.insert(name.name.to_string(), Bits::unknown(b.width));
                         }
                     },
                     // 内存输出可能写到任意局部：不做别名推断，整张表作废。
@@ -623,8 +627,8 @@ fn invalidate_assigned(e: &Expr, env: &mut HashMap<String, Bits>) {
         | Expr::PreInc { e, .. }
         | Expr::PreDec { e, .. } => {
             if let Expr::Ident { name, .. } = e.as_ref() {
-                if let Some(b) = env.get(&name.name).copied() {
-                    env.insert(name.name.clone(), Bits::unknown(b.width));
+                if let Some(b) = env.get(name.name.as_str()).copied() {
+                    env.insert(name.name.to_string(), Bits::unknown(b.width));
                 }
             } else {
                 env.clear();
@@ -641,7 +645,7 @@ fn update_assignment(op: BinOp, l: &Expr, r: &Expr, env: &mut HashMap<String, Bi
     let Some((width, _)) = int_width(ty) else {
         return false;
     };
-    if !env.contains_key(&name.name) {
+    if !env.contains_key(name.name.as_str()) {
         return false;
     }
     // 普通 `a = e` 在 AST 里也用 Assign{op: Add} 表示；只有右端是
@@ -677,7 +681,7 @@ fn update_assignment(op: BinOp, l: &Expr, r: &Expr, env: &mut HashMap<String, Bi
             .map(|b| b.extend(width, src_signed))
             .unwrap_or_else(|| Bits::unknown(width))
     };
-    env.insert(name.name.clone(), fact);
+    env.insert(name.name.to_string(), fact);
     true
 }
 
@@ -759,7 +763,7 @@ fn expr_assigns(e: &Expr, name: &str) -> bool {
 fn declared_names(b: &Block, out: &mut Vec<String>) {
     for item in &b.items {
         if let BlockItem::Decl(Decl::Var(v)) = item {
-            out.push(v.name.name.clone());
+            out.push(v.name.name.to_string());
         }
     }
 }
@@ -785,7 +789,7 @@ fn fold_block(b: &mut Block, env: &mut HashMap<String, Bits>) -> bool {
                             _ => Bits::unknown(width),
                         }
                     };
-                    env.insert(v.name.name.clone(), fact);
+                    env.insert(v.name.name.to_string(), fact);
                 }
                 if let Some(init) = &v.init {
                     invalidate_assigned(init, env);
@@ -867,7 +871,7 @@ fn fold_stmt(s: &mut Stmt, env: &mut HashMap<String, Bits>) -> bool {
             let changed = fold_nested_ifs(e, env);
             if let Expr::Assign { op, l, r, .. } = e {
                 if let Expr::Ident { name, .. } = l.as_ref() {
-                    let exists = env.contains_key(&name.name);
+                    let exists = env.contains_key(name.name.as_str());
                     if exists {
                         update_assignment(*op, l, r, env);
                     }
@@ -1024,7 +1028,7 @@ pub fn run(module: &mut crate::ir::Module) -> bool {
         for p in &f.params {
             if let Some(name) = &p.name {
                 if let Some((width, _)) = int_width(&p.ty) {
-                    env.insert(name.name.clone(), Bits::unknown(width));
+                    env.insert(name.name.to_string(), Bits::unknown(width));
                 }
             }
         }

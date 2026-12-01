@@ -1558,7 +1558,7 @@ impl Codegen {
                     // `=r`(全局) 的写回地址：asm 之后要用，必须在模板前就位。
                     deferred_out.push(DeferredGpLoad::GlobalAddr {
                         target,
-                        name: name.name.clone(),
+                        name: name.name.to_string(),
                     });
                 } else {
                     // 本地变量：写回按栈槽偏移落值，这条 lea 实际不被使用；保留原行为。
@@ -1967,11 +1967,11 @@ impl Codegen {
         // 还没家的名字现场登记栈槽（`fxsave_area` 这种全局数组名就是这幺被登进晚分配带的）——
         // 静态扫描 `LateNeed` 不知道这次登记，于是凭空多出一槽、触发 E1133。
         // 探测未命中时返回 None，调用方继续走原来的 `alloc_gp`，行为与不打这张表一致。
-        let loc = if let Some((loc, _)) = self.global_homes.get(&name) {
+        let loc = if let Some((loc, _)) = self.global_homes.get(name.as_str()) {
             *loc
-        } else if let Some(loc) = self.home_overrides.get(&name) {
+        } else if let Some(loc) = self.home_overrides.get(name.as_str()) {
             *loc
-        } else if let Some((loc, _)) = self.homes.get(&name) {
+        } else if let Some((loc, _)) = self.homes.get(name.as_str()) {
             *loc
         } else {
             return None;
@@ -2296,7 +2296,7 @@ impl Codegen {
         // 人读的槽里：实测 `register long v asm("rbx")` +
         // `__asm__ volatile("movq $5, %0" : "=r"(v))` 之后 `v` 仍是 0，gcc 是 5。
         // 走 `mov_to_stack` 顺带把宽度口径也统一掉（见 `var_access_shape`）。
-        if self.homes.contains_key(&name.name) {
+        if self.homes.contains_key(name.name.as_str()) {
             if xmm_width == 0 {
                 self.mov_to_stack(reg, &name.name);
                 return;

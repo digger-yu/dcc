@@ -780,7 +780,7 @@ fn inst_defs(inst: &Inst) -> Vec<String> {
     // `v2si v = {..}; unsigned long long b = (unsigned long long)v;` 在 -O3 把声明排到
     // Cast 之后，拿到全 0 的位模式）。
     if let InstKind::PreservedDecl { var, .. } = &inst.kind {
-        defs.push(var.name.name.clone());
+        defs.push(var.name.name.to_string());
     }
     defs
 }
@@ -795,7 +795,7 @@ fn inst_def_bases(inst: &Inst) -> Vec<String> {
     }
     // 同 `inst_defs`：基名序就是本 IR 的语义序，声明必须是这个链上的一环。
     if let InstKind::PreservedDecl { var, .. } = &inst.kind {
-        defs.push(var.name.name.clone());
+        defs.push(var.name.name.to_string());
     }
     defs
 }
@@ -1645,7 +1645,9 @@ pub(crate) fn direct_return_ranges(prog: &crate::ast::Program) -> HashMap<String
     prog.decls
         .iter()
         .filter_map(|d| match d {
-            Decl::Func(f) => single_param_return_range(f).map(|range| (f.name.name.clone(), range)),
+            Decl::Func(f) => {
+                single_param_return_range(f).map(|range| (f.name.name.to_string(), range))
+            },
             _ => None,
         })
         .collect()
@@ -4519,7 +4521,7 @@ pub fn cross_function_dce_with_roots(
     keep_extern: bool,
     extra_roots: &[String],
 ) -> bool {
-    let func_names: HashSet<String> = funcs.iter().map(|f| f.name.name.clone()).collect();
+    let func_names: HashSet<String> = funcs.iter().map(|f| f.name.name.to_string()).collect();
     // 每个函数的引用分开存（谁调了谁 / 谁的地址被取），而不是汇成一张全局表。
     //
     // **同名条目必须合并边表，不能 `insert` 覆盖**：一个 TU 里同一个名字可以合法地有两条
@@ -4536,11 +4538,11 @@ pub fn cross_function_dce_with_roots(
     for f in funcs.iter() {
         let (calls, addrs) = collect_func_refs(f, &func_names);
         callee_edges
-            .entry(f.name.name.clone())
+            .entry(f.name.name.to_string())
             .or_default()
             .extend(calls);
         addr_edges
-            .entry(f.name.name.clone())
+            .entry(f.name.name.to_string())
             .or_default()
             .extend(addrs);
     }
@@ -4594,7 +4596,7 @@ pub fn cross_function_dce_with_roots(
         if f.body.is_none() && !is_dce_root_hard(f) && static_defs.contains(f.name.name.as_str()) {
             continue;
         }
-        roots.insert(f.name.name.clone());
+        roots.insert(f.name.name.to_string());
     }
     for root in extra_roots {
         if func_names.contains(root) {
@@ -4631,7 +4633,7 @@ pub fn cross_function_dce_with_roots(
         if !f.is_static {
             return true;
         }
-        if is_dce_root(f, keep_extern) || reachable.contains(&f.name.name) {
+        if is_dce_root(f, keep_extern) || reachable.contains(f.name.name.as_str()) {
             return true;
         }
         false
@@ -4879,9 +4881,10 @@ fn walk_stmt_refs(
                 walk_block_refs(&c.body, func_names, calls, address_taken);
             }
         },
-        Stmt::AsmGoto {
-            outputs, inputs, ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs, inputs, ..
+            } = &**data;
             for e in outputs.iter().chain(inputs.iter()) {
                 walk_expr_refs(e, func_names, calls, address_taken);
             }
@@ -4965,8 +4968,8 @@ fn walk_expr_refs(
             // field_mask(u64)`），按名字匹配会把「参数读」误记成「取了函数
             // 地址」，于是没有调用点的 inline 副本被 DCE 判为可达、照样发射，
             // 副本里的 `__bad_mask()` 成了链接期未定义引用。
-            if func_names.contains(&name.name) && is_func_like(ty) {
-                address_taken.insert(name.name.clone());
+            if func_names.contains(name.name.as_str()) && is_func_like(ty) {
+                address_taken.insert(name.name.to_string());
             }
         },
         Expr::Call { callee, args, .. } => {
@@ -4974,7 +4977,7 @@ fn walk_expr_refs(
                 // 函数指示符的类型是 Func；同名函数指针变量是 Ptr(Func)，
                 // 它指向谁编译期不可知，不能记成对全局函数的调用。
                 if !is_func_pointer(ty) {
-                    calls.push(name.name.clone());
+                    calls.push(name.name.to_string());
                 }
             } else {
                 walk_expr_refs(callee, func_names, calls, address_taken);
@@ -5018,9 +5021,10 @@ fn walk_expr_refs(
                 walk_init_refs(init, func_names, calls, address_taken);
             }
         },
-        Expr::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
             for e in outputs.iter().chain(inputs.iter()) {
                 walk_expr_refs(e, func_names, calls, address_taken);
             }
@@ -5130,7 +5134,7 @@ fn collect_uses(k: &InstKind, out: &mut Vec<String>) {
 /// 初始化式读了哪些基名」—— 那些读取在 IR 里没有 use 边。
 pub(super) fn collect_expr_uses(e: &Expr, out: &mut Vec<String>) {
     match e {
-        Expr::Ident { name, .. } => out.push(name.name.clone()),
+        Expr::Ident { name, .. } => out.push(name.name.to_string()),
         Expr::Unary { e, .. }
         | Expr::Cast { e, .. }
         | Expr::SizeofExpr { e, .. }
@@ -5176,9 +5180,10 @@ pub(super) fn collect_expr_uses(e: &Expr, out: &mut Vec<String>) {
                 collect_init_uses(init, out);
             }
         },
-        Expr::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
             for expr in outputs.iter().chain(inputs.iter()) {
                 collect_expr_uses(expr, out);
             }
@@ -5299,9 +5304,10 @@ fn collect_stmt_uses(stmt: &Stmt, out: &mut Vec<String>) {
             collect_expr_uses(object, out);
             collect_expr_uses(selector, out);
         },
-        Stmt::AsmGoto {
-            outputs, inputs, ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs, inputs, ..
+            } = &**data;
             for expr in outputs.iter().chain(inputs.iter()) {
                 collect_expr_uses(expr, out);
             }
@@ -6611,7 +6617,7 @@ mod tests {
                     e: Expr::Call {
                         callee: Box::new(Expr::Ident {
                             name: Ident {
-                                name: c.to_string(),
+                                name: c.to_string().into(),
                                 span: span(),
                             },
                             span: span(),
@@ -6766,7 +6772,7 @@ void opaque_call(struct X *x)
             prog.decls
                 .iter()
                 .find_map(|d| match d {
-                    Decl::Func(f) if f.name.name == name => Some(f),
+                    Decl::Func(f) if f.name.name == name => Some(f.as_ref()),
                     _ => None,
                 })
                 .map(|f| crate::ssa::build_from_func(f).unwrap())
@@ -6914,7 +6920,7 @@ void reachable(int i)
                 .decls
                 .iter()
                 .find_map(|d| match d {
-                    Decl::Func(f) if f.name.name == name => Some(f),
+                    Decl::Func(f) if f.name.name == name => Some(f.as_ref()),
                     _ => None,
                 })
                 .unwrap();
@@ -6999,7 +7005,7 @@ void disjoint_reachable(unsigned int i)
                 .decls
                 .iter()
                 .find_map(|d| match d {
-                    Decl::Func(f) if f.name.name == name => Some(f),
+                    Decl::Func(f) if f.name.name == name => Some(f.as_ref()),
                     _ => None,
                 })
                 .unwrap();
@@ -7071,7 +7077,7 @@ void loop_reachable(void)
                 .decls
                 .iter()
                 .find_map(|d| match d {
-                    Decl::Func(f) if f.name.name == name => Some(f),
+                    Decl::Func(f) if f.name.name == name => Some(f.as_ref()),
                     _ => None,
                 })
                 .unwrap();
@@ -7172,7 +7178,7 @@ void signed_sign_reachable(int s)
                 .decls
                 .iter()
                 .find_map(|d| match d {
-                    Decl::Func(f) if f.name.name == name => Some(f),
+                    Decl::Func(f) if f.name.name == name => Some(f.as_ref()),
                     _ => None,
                 })
                 .unwrap();
@@ -7266,7 +7272,7 @@ void signed_zero_reachable(int s)
                 .decls
                 .iter()
                 .find_map(|d| match d {
-                    Decl::Func(f) if f.name.name == name => Some(f),
+                    Decl::Func(f) if f.name.name == name => Some(f.as_ref()),
                     _ => None,
                 })
                 .unwrap();
@@ -7472,7 +7478,7 @@ void signed_sparse_gt_reachable(int s)
                 .decls
                 .iter()
                 .find_map(|d| match d {
-                    Decl::Func(f) if f.name.name == name => Some(f),
+                    Decl::Func(f) if f.name.name == name => Some(f.as_ref()),
                     _ => None,
                 })
                 .unwrap();
@@ -7590,7 +7596,7 @@ void straight_identity_reachable(int i)
                 .decls
                 .iter()
                 .find_map(|d| match d {
-                    Decl::Func(f) if f.name.name == name => Some(f),
+                    Decl::Func(f) if f.name.name == name => Some(f.as_ref()),
                     _ => None,
                 })
                 .unwrap();
@@ -7723,7 +7729,7 @@ void wrap_add_ordered_reachable(unsigned int i)
                 .decls
                 .iter()
                 .find_map(|d| match d {
-                    Decl::Func(f) if f.name.name == name => Some(f),
+                    Decl::Func(f) if f.name.name == name => Some(f.as_ref()),
                     _ => None,
                 })
                 .unwrap();
@@ -7880,7 +7886,7 @@ void switch_anti_other_reachable(int s)
                 .decls
                 .iter()
                 .find_map(|d| match d {
-                    Decl::Func(f) if f.name.name == name => Some(f),
+                    Decl::Func(f) if f.name.name == name => Some(f.as_ref()),
                     _ => None,
                 })
                 .unwrap();
@@ -7995,7 +8001,7 @@ void unsigned_or_inner_bit_reachable(unsigned int s)
                 .decls
                 .iter()
                 .find_map(|d| match d {
-                    Decl::Func(f) if f.name.name == name => Some(f),
+                    Decl::Func(f) if f.name.name == name => Some(f.as_ref()),
                     _ => None,
                 })
                 .unwrap();
@@ -8095,7 +8101,7 @@ void countdown_large_step_wrap_reachable(void)
                 .decls
                 .iter()
                 .find_map(|d| match d {
-                    Decl::Func(f) if f.name.name == name => Some(f),
+                    Decl::Func(f) if f.name.name == name => Some(f.as_ref()),
                     _ => None,
                 })
                 .unwrap();
@@ -8238,7 +8244,7 @@ void cast_ge_reachable(unsigned int s)
                 .decls
                 .iter()
                 .find_map(|d| match d {
-                    Decl::Func(f) if f.name.name == name => Some(f),
+                    Decl::Func(f) if f.name.name == name => Some(f.as_ref()),
                     _ => None,
                 })
                 .unwrap();
@@ -10199,7 +10205,7 @@ void cast_ge_reachable(unsigned int s)
         let leaf_call = Expr::Call {
             callee: Box::new(Expr::Ident {
                 name: Ident {
-                    name: "leaf".to_string(),
+                    name: "leaf".to_string().into(),
                     span: span(),
                 },
                 span: span(),
@@ -10212,7 +10218,7 @@ void cast_ge_reachable(unsigned int s)
         let leaf_arr =
             Type::Array(Box::new(QualType::new(Type::Int)), ArraySize::Var(Box::new(leaf_call)));
         let mut cur = Type::Struct(
-            "leaf".to_string(),
+            crate::symbol::Sym::intern("leaf"),
             std::sync::Arc::new(vec![type_field("arr", leaf_arr)]),
             8,
             false,
@@ -10220,7 +10226,7 @@ void cast_ge_reachable(unsigned int s)
         );
         for i in 0..20 {
             cur = Type::Struct(
-                format!("a{i}"),
+                crate::symbol::Sym::intern(&format!("a{i}")),
                 std::sync::Arc::new(vec![
                     type_field("p", ptr_to(cur.clone())),
                     type_field("q", ptr_to(cur.clone())),

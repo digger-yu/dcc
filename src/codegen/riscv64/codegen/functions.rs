@@ -56,19 +56,19 @@ impl Riscv64Codegen {
                         BlockItem::Stmt(Stmt::Expr { e, .. }) => {
                             self.gen_naked_asm_expr(e);
                         },
-                        BlockItem::Stmt(Stmt::AsmGoto {
-                            asm_str,
-                            outputs,
-                            output_names: _,
-                            output_constraints: _,
-                            inputs: _,
-                            input_names: _,
-                            input_constraints: _,
-                            clobbers: _,
-                            goto_labels,
-                            volatile: _,
-                            span,
-                        }) => {
+                        BlockItem::Stmt(Stmt::AsmGoto { data, span }) => {
+                            let crate::ast::AsmGotoPayload {
+                                asm_str,
+                                outputs,
+                                output_names: _,
+                                output_constraints: _,
+                                inputs: _,
+                                input_names: _,
+                                input_constraints: _,
+                                clobbers: _,
+                                goto_labels,
+                                volatile: _,
+                            } = &**data;
                             let mut resolved = asm_str.clone();
                             let label_base = outputs.len();
                             for (i, label) in goto_labels.iter().enumerate().rev() {
@@ -310,19 +310,19 @@ impl Riscv64Codegen {
     /// naked 函数中处理表达式: 仅处理 AsmExpr，其他忽略
     pub(crate) fn gen_naked_asm_expr(&mut self, e: &Expr) {
         match e {
-            Expr::AsmExpr {
-                asm_str,
-                outputs,
-                output_names,
-                output_constraints,
-                inputs,
-                input_names,
-                input_constraints,
-                clobbers,
-                volatile,
-                span,
-                ..
-            } => {
+            Expr::AsmExpr { data, span, .. } => {
+                let crate::ast::AsmPayload {
+                    asm_str,
+                    outputs,
+                    output_names,
+                    output_constraints,
+                    inputs,
+                    input_names,
+                    input_constraints,
+                    clobbers,
+                    volatile,
+                    ..
+                } = &**data;
                 self.emit_inline_asm(
                     asm_str,
                     outputs,
@@ -332,7 +332,7 @@ impl Riscv64Codegen {
                     input_names,
                     input_constraints,
                     clobbers,
-                    &span.file,
+                    span.file(),
                     span.line,
                     *volatile,
                 );
@@ -352,7 +352,7 @@ impl Riscv64Codegen {
     /// naked 函数中发射单条 asm 文本行 (asm goto 用)
     pub(crate) fn emit_asm_line_naked(&mut self, line: &str, span: &crate::diagnostics::Span) {
         // 与内联 asm 走同一个单一真源入口: 文本与字节同次产出。
-        self.encode_and_emit_asm(line, &span.file, span.line);
+        self.encode_and_emit_asm(line, span.file(), span.line);
     }
 
     /// 把进入的寄存器实参落盘到各自参数槽 (与 call.rs 的实参寄存器分配镜像)。
@@ -362,7 +362,7 @@ impl Riscv64Codegen {
         let base = if ret_is_agg { 1usize } else { 0usize };
         for (i, param) in f.params.iter().enumerate() {
             let Some(name) = &param.name else { continue };
-            let Some(&off) = self.locals.get(&name.name) else {
+            let Some(&off) = self.locals.get(name.name.as_str()) else {
                 continue;
             };
             let aidx = (base + i) as u8;

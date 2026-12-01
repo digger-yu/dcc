@@ -60,7 +60,7 @@ impl Codegen {
             .iter()
             .filter_map(|d| {
                 if let Decl::Func(f) = d {
-                    f.alias_name.as_ref().map(|_| f.name.name.clone())
+                    f.alias_name.as_ref().map(|_| f.name.name.to_string())
                 } else {
                     None
                 }
@@ -77,7 +77,7 @@ impl Codegen {
                     }
                     // Same name as an earlier copy-attribute decl: treat
                     // this decl as an alias and skip its body.
-                    if copy_fn_names.contains(&f.name.name) {
+                    if copy_fn_names.contains(f.name.name.as_str()) {
                         return None;
                     }
                     // __attribute__((error("..."))): compile-time assertion
@@ -93,7 +93,7 @@ impl Codegen {
                         return None;
                     }
                     if f.body.is_some() {
-                        Some(f.clone())
+                        Some((**f).clone())
                     } else {
                         None
                     }
@@ -120,7 +120,7 @@ impl Codegen {
         // 用来定位“某个调用点没能内联、于是要发射一份带 asm goto 的外带副本”的现场。
         if std::env::var_os("DCC_DUMP_LEFTOVER").is_some() {
             let names: std::collections::HashSet<String> =
-                top_funcs.iter().map(|f| f.name.name.clone()).collect();
+                top_funcs.iter().map(|f| f.name.name.to_string()).collect();
             for f in &top_funcs {
                 let (calls, _) = crate::ssa::passes::collect_func_refs(f, &names);
                 let mut left: Vec<&String> = calls
@@ -398,7 +398,8 @@ impl Codegen {
             if seen.get(name.as_str()).copied() != Some(1) {
                 continue;
             }
-            if self.auto_homes.contains_key(name) || self.homes.contains_key(name) {
+            if self.auto_homes.contains_key(name.as_str()) || self.homes.contains_key(name.as_str())
+            {
                 continue;
             }
             if v.is_static || v.is_extern || v.is_thread_local {
@@ -434,8 +435,9 @@ impl Codegen {
             let Some(loc) = Self::reg_home_location(reg) else {
                 continue;
             };
-            self.auto_homes.insert(name.clone(), loc);
-            self.homes.insert(name.clone(), (loc, v.ty.clone()));
+            let name_sym = crate::symbol::Sym::intern(name);
+            self.auto_homes.insert(name_sym, loc);
+            self.homes.insert(name_sym, (loc, v.ty.clone()));
         }
     }
 
@@ -726,7 +728,7 @@ impl Codegen {
         let func_facts: Option<crate::facts::FuncFacts> = if self.nonlocal_parent_frame.is_some() {
             None
         } else {
-            emit_facts().and_then(|fs| fs.funcs.get(&f.name.name).cloned())
+            emit_facts().and_then(|fs| fs.funcs.get(f.name.name.as_str()).cloned())
         };
         // 逐函数定 canary（见 `func_canary_needed`）：必须在任何发射之前算完，
         // 序言（两处）、尾声、跳表基址判据都只读这一个读数。
@@ -782,7 +784,7 @@ impl Codegen {
             if !self.register_binding_allowed(&nm.name) {
                 continue;
             }
-            self.homes.insert(nm.name.clone(), (loc, p.ty.clone()));
+            self.homes.insert(nm.name, (loc, p.ty.clone()));
         }
         // 后端自选的家必须在 `resync_pins` / `reset_reg_tracker` **之前**注入：
         // 那两个函数从 `homes` 里取号去 claim 与 patch 序言保存，晚一步就会把
@@ -912,7 +914,7 @@ impl Codegen {
         self.cur_func_is_naked = f.is_naked;
         self.current_sret_offset = None;
         // 记录当前函数名 (用于嵌套函数重命名作用域)
-        self.current_func_name = f.name.name.clone();
+        self.current_func_name = f.name.name.to_string();
         // static local 的可见绑定同样是逐函数状态。嵌套函数在本函数体内**就地**
         // 编译, 所以只清本函数自己那一格 —— 清整张表会把父函数已绑的名字抹掉,
         // 回到无绑定的父体内后引用就只能按名字猜了。(`static_scope_undo` 不能
@@ -1250,7 +1252,7 @@ impl Codegen {
                     if let Type::Ptr(q) = &p.ty {
                         if let Type::Array(elem, ArraySize::Var(se)) = &q.base {
                             vla_param_dims.push((
-                                nm.name.clone(),
+                                nm.name.to_string(),
                                 (**se).clone(),
                                 elem.base.size(),
                             ));
@@ -1300,8 +1302,9 @@ impl Codegen {
                     let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots, top_cell);
                     let off = -(used_before + hdr) - 16;
                     if let Some(nm) = nm_opt {
-                        self.var_map.insert(nm.name.clone(), (off, p.ty.clone()));
-                        self.vla_offsets.insert(nm.name.clone(), off);
+                        self.var_map
+                            .insert(nm.name.to_string().into(), (off, p.ty.clone()));
+                        self.vla_offsets.insert(nm.name.to_string(), off);
                         vm_param_zero_slots.push(off + 8);
                     }
                     for k in 0..2 {
@@ -1336,7 +1339,8 @@ impl Codegen {
                         // 字节与相邻 GP 参数槽重叠 (tag qword 覆盖 imag
                         // 指数字节, complex LD 后随的指针/整数参数被踩坏)。
                         let off = -(used_before + hdr) - 24;
-                        self.var_map.insert(nm.name.clone(), (off, p.ty.clone()));
+                        self.var_map
+                            .insert(nm.name.to_string().into(), (off, p.ty.clone()));
                         cld_param_stores.push((aligned, off));
                     }
                 } else if is_agg_param {
@@ -1356,7 +1360,7 @@ impl Codegen {
                     let base_off = -(used_before + hdr) - (chunks as i64 - 1) * 8;
                     if let Some(nm) = nm_opt {
                         self.var_map
-                            .insert(nm.name.clone(), (base_off, p.ty.clone()));
+                            .insert(nm.name.to_string().into(), (base_off, p.ty.clone()));
                     }
                     let mut local_gp = gp_idx;
                     let mut local_fp = fp_idx;
@@ -1479,7 +1483,8 @@ impl Codegen {
                     if let Some(nm) = nm_opt {
                         let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots, top_cell);
                         let off = -(used_before + hdr) - 8;
-                        self.var_map.insert(nm.name.clone(), (off, p.ty.clone()));
+                        self.var_map
+                            .insert(nm.name.to_string().into(), (off, p.ty.clone()));
                         // 不走逐字 8+8 搬运：改由 ld_param_stores 在入口降级。
                         ld_param_stores.push((aligned, off));
                     }
@@ -1504,7 +1509,8 @@ impl Codegen {
                         if let Some(nm) = nm_opt {
                             let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots, top_cell);
                             let off = -(used_before + hdr) - 8;
-                            self.var_map.insert(nm.name.clone(), (off, p.ty.clone()));
+                            self.var_map
+                                .insert(nm.name.to_string().into(), (off, p.ty.clone()));
                             // wide128=true ⇒ 入口用 movups 保存完整 16 字节。
                             xmm_param_stores.push((saved_fp as u8, off, p.ty.clone(), true));
                             self.variadic_named_fp += 1;
@@ -1516,7 +1522,8 @@ impl Codegen {
                         if let Some(nm) = nm_opt {
                             let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots, top_cell);
                             let off = -(used_before + hdr) - 8;
-                            self.var_map.insert(nm.name.clone(), (off, p.ty.clone()));
+                            self.var_map
+                                .insert(nm.name.to_string().into(), (off, p.ty.clone()));
                             stack_param_stores.push((aligned, off));
                             stack_param_stores.push((aligned + 8, off + 8));
                             self.variadic_named_fp += 1;
@@ -1531,7 +1538,8 @@ impl Codegen {
                         if let Some(nm) = nm_opt {
                             let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots, top_cell);
                             let off = -(used_before + hdr);
-                            self.var_map.insert(nm.name.clone(), (off, p.ty.clone()));
+                            self.var_map
+                                .insert(nm.name.to_string().into(), (off, p.ty.clone()));
                             xmm_param_stores.push((saved_fp as u8, off, p.ty.clone(), false));
                             self.variadic_named_fp += 1;
                         }
@@ -1541,7 +1549,8 @@ impl Codegen {
                         if let Some(nm) = nm_opt {
                             let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots, top_cell);
                             let off = -(used_before + hdr);
-                            self.var_map.insert(nm.name.clone(), (off, p.ty.clone()));
+                            self.var_map
+                                .insert(nm.name.to_string().into(), (off, p.ty.clone()));
                             stack_param_stores.push((my_stack_off, off));
                             self.variadic_named_fp += 1;
                         }
@@ -1554,11 +1563,12 @@ impl Codegen {
                     if let Some(nm) = nm_opt {
                         let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots, top_cell);
                         let off = -(used_before + hdr);
-                        self.var_map.insert(nm.name.clone(), (off, p.ty.clone()));
+                        self.var_map
+                            .insert(nm.name.to_string().into(), (off, p.ty.clone()));
                         // 家有号 ⇒ 入站值直接搬到家号，不写帧槽。两边都是 GP 号且
                         // 家限定在 callee-saved（与入站号不相交），所以这里不可能出现
                         // 「后面的形参从已被覆写的入站号里读」那种顺移错误。
-                        match self.homes.get(&nm.name).map(|(l, _)| *l) {
+                        match self.homes.get(nm.name.as_str()).map(|(l, _)| *l) {
                             Some(crate::location::Location::Reg(rid))
                                 if rid.bank == crate::location::RegBank::Gp && rid.n != reg =>
                             {
@@ -1579,7 +1589,8 @@ impl Codegen {
                     if let Some(nm) = nm_opt {
                         let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots, top_cell);
                         let off = -(used_before + hdr);
-                        self.var_map.insert(nm.name.clone(), (off, p.ty.clone()));
+                        self.var_map
+                            .insert(nm.name.to_string().into(), (off, p.ty.clone()));
                         stack_param_stores.push((my_stack_off, off));
                         self.variadic_named_gp += 1;
                     }
@@ -1967,7 +1978,7 @@ impl Codegen {
                 .var_map
                 .iter()
                 .filter(|(n, _)| self.volatile_locals.contains_key(n.as_str()))
-                .map(|(n, &(off, _))| (n.clone(), off))
+                .map(|(n, &(off, _))| (n.as_str().to_string(), off))
                 .collect();
             for (n, off) in planned {
                 self.note_volatile_var_slots(&n, off);
@@ -2028,15 +2039,15 @@ impl Codegen {
         // 为全部直接嵌套函数预分配 trampoline 槽 (不仅是被取地址者):
         // 兄弟/后代嵌套函数的引用经静态链访问定义父帧中的 trampoline,
         // 编译后代时父帧序言已发射完毕, 无法回补槽位, 必须在此统一定位。
-        let parent_name = f.name.name.clone();
+        let parent_name = f.name.name.to_string();
         for nf_decl in &nested_decls {
-            let orig_name = nf_decl.name.name.clone();
+            let orig_name = nf_decl.name.name.to_string();
             let unique_name = self
                 .nested_func_renames
-                .get(&parent_name)
-                .and_then(|m| m.get(&orig_name))
+                .get(parent_name.as_str())
+                .and_then(|m| m.get(orig_name.as_str()))
                 .cloned()
-                .unwrap_or_else(|| orig_name.clone());
+                .unwrap_or_else(|| orig_name.to_string());
             let tramp_off = self.gen_trampoline(&unique_name);
             self.nested_tramp_offsets.insert(unique_name, tramp_off);
         }
@@ -2125,7 +2136,7 @@ impl Codegen {
                         self.bind_decl_home(v);
                         if let Some(ref fn_name) = v.cleanup_fn {
                             self.cleanup_vars
-                                .push((v.name.name.clone(), fn_name.clone()));
+                                .push((v.name.name.to_string(), fn_name.clone()));
                         }
                         // 定义+声明一体的 struct/union 类型绑定 (同 gen_block_items)
                         if matches!(v.ty, Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _))
@@ -2171,7 +2182,7 @@ impl Codegen {
                                 if is_vec_init || Self::agg_assign_is_whole_copy(&v.ty, init) {
                                     // struct/array/vector 初始化: 整体拷贝
                                     let dst_ty = v.ty.clone();
-                                    let dst_name = v.name.name.clone();
+                                    let dst_name = v.name.name.to_string();
                                     self.gen_aggregate_assign(&dst_name, &dst_ty, init);
                                 } else if matches!(&v.ty, Type::Complex(_)) {
                                     self.gen_complex_decl_init(&v.name.name, &v.ty, init);
@@ -2273,7 +2284,7 @@ impl Codegen {
         // 记录函数大小
         let func_end = self.pos();
         self.func_sizes
-            .insert(f.name.name.clone(), func_end - func_start);
+            .insert(f.name.name.to_string(), func_end - func_start);
         // 影子表读数：`total` 是影子表本可转发而真实表
         // 没转发的总次数（= 总上限），四个 `hit_*` 按「存槽之后发生得最晚的那一种
         // 屏障」归桶。判据读的是 `hit_call+hit_label+hit_pressure+hit_capacity`，不是 total。
@@ -2318,13 +2329,13 @@ impl Codegen {
         if !self.eh_sites.is_empty() {
             self.eh_funcs
                 .push(crate::codegen::x86_64::eh_tables::EhFuncInfo {
-                    name: f.name.name.clone(),
+                    name: f.name.name.to_string(),
                     text_start: func_start,
                     sites: std::mem::take(&mut self.eh_sites),
                 });
         }
         self.func_cfi.insert(
-            f.name.name.clone(),
+            f.name.name.to_string(),
             crate::codegen::x86_64::eh_tables::FuncCfi {
                 prologue_end: self.cur_prologue_end,
                 callee_saved_used: self.reg_bank.used_mask(),
@@ -2346,7 +2357,7 @@ impl Codegen {
         // 使用预收集的 nested_decls 和预注册的重命名
         if !nested_decls.is_empty() {
             let parent_var_map = self.var_map.clone();
-            let parent_name = f.name.name.clone();
+            let parent_name = f.name.name.to_string();
             let parent_static_chain_off = self.static_chain_offset;
             // 父帧长必须在循环**外**取一次快照：`compile_func` 会把
             // `self.frame_layout` 换成子函数自己的且返回时不恢复（父的体/尾声
@@ -2384,7 +2395,7 @@ impl Codegen {
                 // depth=2 (祖父): intermediates = [parent.chain_off]  (再上溯一次到祖父)
                 let mut new_upvars: Vec<(String, i64, u32, Vec<i64>)> = Vec::new();
                 for (name, off) in &mut nf_decl.upvars {
-                    if let Some((parent_off, _)) = parent_var_map.get(name) {
+                    if let Some((parent_off, _)) = parent_var_map.get(name.as_str()) {
                         // 直接父级 upvar: depth=1, intermediates=[]
                         *off = *parent_off;
                         new_upvars.push((name.clone(), *off, 1, vec![]));
@@ -2425,15 +2436,15 @@ impl Codegen {
                         .insert(name.clone(), intermediates.clone());
                 }
                 // 从预注册的重命名映射中查找唯一名称
-                let orig_name = nf_decl.name.name.clone();
+                let orig_name = nf_decl.name.name.to_string();
                 let unique_name = self
                     .nested_func_renames
-                    .get(&parent_name)
-                    .and_then(|m| m.get(&orig_name))
+                    .get(parent_name.as_str())
+                    .and_then(|m| m.get(orig_name.as_str()))
                     .cloned()
-                    .unwrap_or(orig_name.clone());
+                    .unwrap_or(orig_name.to_string());
                 // 重命名函数声明并编译
-                nf_decl.name.name = unique_name.clone();
+                nf_decl.name.name = unique_name.clone().into();
                 // 将嵌套函数加入 defined_funcs，这样 ELF 发射器知道它的符号
                 self.defined_funcs.insert(unique_name.clone());
                 // 非局部 goto 要用父帧长把 %rsp 拉回父帧底（见

@@ -150,15 +150,16 @@ fn expr_has_unstructured(e: &Expr) -> bool {
         E::CompoundLit { inits, .. } | E::InitList { inits, .. } => {
             inits.iter().any(init_item_has_unstructured)
         },
-        E::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        E::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
             // asm 的输入/输出操作数里同样能藏 `&&label`。asm **goto** 的目标不在这里
             // （那是 `Stmt::AsmGoto.goto_labels`，由语句臂判）。
             outputs.iter().any(expr_has_unstructured) || inputs.iter().any(expr_has_unstructured)
         },
         E::VaArg { ap, .. } => expr_has_unstructured(ap),
-        E::Offsetof { indices, .. } => indices.iter().any(|i| expr_has_unstructured(i)),
+        E::Offsetof { data, .. } => data.indices.iter().any(|i| expr_has_unstructured(i)),
     }
 }
 
@@ -199,8 +200,8 @@ fn stmt_has_unstructured_flow(s: &Stmt) -> bool {
             ..
         } => {
             init.as_ref().is_some_and(|i| stmt_has_unstructured_flow(i))
-                || cond.as_ref().is_some_and(expr_has_unstructured)
-                || step.as_ref().is_some_and(expr_has_unstructured)
+                || cond.as_deref().is_some_and(expr_has_unstructured)
+                || step.as_deref().is_some_and(expr_has_unstructured)
                 || stmt_has_unstructured_flow(body)
         },
         Stmt::Block { b, .. } => has_unstructured_flow(b),
@@ -376,7 +377,7 @@ fn selector_clone_unsafe(e: &Expr) -> bool {
             inits.iter().any(|it| match it {
                 InitItem::Expr(x) => selector_clone_unsafe(x),
                 InitItem::Designated { value, designator } => {
-                    let idx_unsafe = match designator {
+                    let idx_unsafe = match &**designator {
                         crate::ast::Designator::Index(x) => selector_clone_unsafe(x),
                         _ => false,
                     };
@@ -384,7 +385,7 @@ fn selector_clone_unsafe(e: &Expr) -> bool {
                 },
             })
         },
-        Expr::Offsetof { indices, .. } => indices.iter().any(|x| selector_clone_unsafe(x)),
+        Expr::Offsetof { data, .. } => data.indices.iter().any(|x| selector_clone_unsafe(x)),
         // 认不准就保守：宁可多一个临时量，不要重复求值。
         _ => true,
     }
@@ -519,16 +520,16 @@ fn lower_switch_stmt(s: &Stmt) -> Option<Stmt> {
     let (sel, sel_decl): (Expr, Option<BlockItem>) =
         if crate::semantics::expr_has_side_effects(expr) || selector_clone_unsafe(expr) {
             let name = format!("__sw_sel_{}_{}_{}", span.line, span.col, span.len);
-            let decl = BlockItem::Decl(Decl::Var(crate::opt::plain_var_decl(
+            let decl = BlockItem::Decl(Decl::Var(Box::new(crate::opt::plain_var_decl(
                 expr_ty(expr),
                 name.clone(),
                 Some(expr.clone()),
                 span,
-            )));
+            ))));
             (
                 Expr::Ident {
                     name: Ident {
-                        name,
+                        name: name.into(),
                         span: span.clone(),
                     },
                     span: span.clone(),
@@ -758,7 +759,7 @@ fn expr_ty(e: &Expr) -> Type {
         Expr::Real { ty, .. } => ty.clone(),
         Expr::Imag { ty, .. } => ty.clone(),
         Expr::VaArg { ty, .. } => ty.clone(),
-        Expr::Offsetof { result_ty, .. } => result_ty.clone(),
+        Expr::Offsetof { data, .. } => data.result_ty.clone(),
         Expr::AlignofTy { .. } => Type::ULong,
         Expr::AlignofExpr { .. } => Type::ULong,
         Expr::PostInc { ty, .. }
@@ -929,14 +930,14 @@ fn lower_switch_to_jumptable(
     let clab = |i: usize| format!("__swc_{}_{}", uid, i);
     let id = |name: &str, ty: Type| Expr::Ident {
         name: Ident {
-            name: name.to_string(),
+            name: name.to_string().into(),
             span: sp.clone(),
         },
         span: sp.clone(),
         ty,
     };
     let labid = |name: &str| Ident {
-        name: name.to_string(),
+        name: name.to_string().into(),
         span: sp.clone(),
     };
 
@@ -1080,8 +1081,8 @@ fn lower_switch_to_jumptable(
     // 表与两个临时量必须在臂体之前；`break` 绑本 switch 的靠 `do { … } while (0)`
     // 兜住（与 if-chain 那条路同一个处置，否则 `break` 会跳到外层循环去）。
     let mut head = vec![
-        BlockItem::Decl(Decl::Var(sel_decl)),
-        BlockItem::Decl(Decl::Var(idx_decl)),
+        BlockItem::Decl(Decl::Var(Box::new(sel_decl))),
+        BlockItem::Decl(Decl::Var(Box::new(idx_decl))),
         BlockItem::Stmt(check),
         BlockItem::Stmt(dispatch),
     ];
@@ -1090,7 +1091,7 @@ fn lower_switch_to_jumptable(
     // 才造出这个声明的——嵌在循环体里时它拿不到登记，发射出来就是一句
     // `lea r11,[rip+0x0]` 且位移永不回填（实测 VdbeExec 上直接 SIGSEGV）。
     // 函数体顶层是 Lua `disptab` 每天在用的位置，那条通路是通的。
-    *hoisted_table = Some(BlockItem::Decl(Decl::Var(tbl_decl)));
+    *hoisted_table = Some(BlockItem::Decl(Decl::Var(Box::new(tbl_decl))));
     head.append(&mut items);
     let mut body = Stmt::Block {
         b: Block {

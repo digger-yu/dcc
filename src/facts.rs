@@ -397,7 +397,11 @@ pub fn escaped_names_for(f: &FuncDecl) -> Option<HashSet<String>> {
     if facts_off() {
         return None;
     }
-    current().and_then(|m| m.funcs.get(&f.name.name).map(|ff| ff.escaped_names.clone()))
+    current().and_then(|m| {
+        m.funcs
+            .get(f.name.name.as_str())
+            .map(|ff| ff.escaped_names.clone())
+    })
 }
 
 // 模块级 `any(...)`：只允许用模块级判据做门
@@ -546,11 +550,14 @@ fn expr_has_loop(e: &Expr) -> bool {
             crate::ast::InitItem::Expr(x) => expr_has_loop(x),
             crate::ast::InitItem::Designated { value, .. } => expr_has_loop(value),
         }),
-        E::AsmExpr {
-            outputs, inputs, ..
-        } => outputs.iter().chain(inputs.iter()).any(expr_has_loop),
+        E::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
+            outputs.iter().chain(inputs.iter()).any(expr_has_loop)
+        },
         E::StmtExpr { block, .. } => block_has_loop(block),
-        E::Offsetof { indices, .. } => indices.iter().any(|i| expr_has_loop(i)),
+        E::Offsetof { data, .. } => data.indices.iter().any(|i| expr_has_loop(i)),
         E::Int { .. }
         | E::Float { .. }
         | E::ComplexLit { .. }

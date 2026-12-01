@@ -10,7 +10,7 @@ impl Codegen {
         for item in items {
             if let BlockItem::Decl(Decl::Func(f)) = item {
                 if f.body.is_some() {
-                    out.push(f.clone());
+                    out.push(f.as_ref().clone());
                     if let Some(body) = &f.body {
                         Self::collect_nested_funcs(&body.items, out);
                     }
@@ -45,7 +45,7 @@ impl Codegen {
     }
     pub fn register_func_sig(f: &FuncDecl, map: &mut HashMap<String, Vec<Type>>) {
         let params: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
-        map.insert(f.name.name.clone(), params);
+        map.insert(f.name.name.to_string(), params);
     }
 
     /// 预分配**全部**嵌套函数的唯一符号名（发射期只查不分配）。
@@ -72,14 +72,14 @@ impl Codegen {
         // 借用冲突，也避开「下探过程中新分配的姓名抢了本层序号」的阶差。
         let mut descended: Vec<(String, Block)> = Vec::new();
         for nf in &directs {
-            let orig_name = nf.name.name.clone();
+            let orig_name = nf.name.name.to_string();
             let unique_name =
                 format!("{}_{}.{}", orig_name, parent_name, self.nested_func_rename_counter);
             self.nested_func_rename_counter += 1;
             self.nested_func_renames
                 .entry(parent_name.to_string())
                 .or_default()
-                .insert(orig_name, unique_name.clone());
+                .insert(orig_name.to_string(), unique_name.clone());
             // 唯一名 → 定义父函数名 (静态链上溯与符号发射都靠这两张表反查)
             self.nested_func_parent
                 .insert(unique_name.clone(), parent_name.to_string());

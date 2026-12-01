@@ -733,7 +733,7 @@ impl<'a, CF: ControlFlowBackend> ControlFlowLoweringEngine<'a, CF> {
                 step,
                 body,
                 ..
-            } => self.lower_for_loop(init.as_deref(), cond.as_ref(), step.as_ref(), body),
+            } => self.lower_for_loop(init.as_deref(), cond.as_deref(), step.as_deref(), body),
             Stmt::Switch { expr, cases, .. } => {
                 // The default case is represented as the case whose
                 // `val` is None; its body doubles as the default block.

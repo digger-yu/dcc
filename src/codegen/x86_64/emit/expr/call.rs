@@ -90,7 +90,7 @@ impl Codegen {
             if self.ident_callee_is_variable(&name.name) {
                 None // 函数指针变量: 走间接调用
             } else {
-                Some(name.name.clone())
+                Some(name.name)
             }
         } else {
             None
@@ -169,7 +169,7 @@ impl Codegen {
                         self.current_func_name, name_name
                     );
                 }
-            } else if self.error_attr_fns.contains(&name_name) {
+            } else if self.error_attr_fns.contains(name_name.as_str()) {
                 // __attribute__((error("..."))) 函数: 编译期断言失败时
                 // 理论上不应到达此处 (常量折叠应消除调用).
                 // 作为安全网, 发射 ud2 (unreachable) 避免生成对外部

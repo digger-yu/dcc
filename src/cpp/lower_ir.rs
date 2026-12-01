@@ -1600,10 +1600,11 @@ impl<'a> IrLowerer<'a> {
         let already = LOWERING_CLASSES.with(|s| !s.borrow_mut().insert(id.0));
         if already {
             let empty = std::sync::Arc::new(Vec::new());
+            let name_sym = crate::symbol::Sym::intern(&name);
             return Ok(if is_union {
-                Type::Union(name, empty, align, false, false)
+                Type::Union(name_sym, empty, align, false, false)
             } else {
-                Type::Struct(name, empty, align, false, false)
+                Type::Struct(name_sym, empty, align, false, false)
             });
         }
 
@@ -1660,10 +1661,11 @@ impl<'a> IrLowerer<'a> {
         use std::sync::Arc;
         let fields_arc = Arc::new(fields);
 
+        let name_sym = crate::symbol::Sym::intern(&name);
         if is_union {
-            Ok(Type::Union(name, fields_arc, align, false, false))
+            Ok(Type::Union(name_sym, fields_arc, align, false, false))
         } else {
-            Ok(Type::Struct(name, fields_arc, align, false, false))
+            Ok(Type::Struct(name_sym, fields_arc, align, false, false))
         }
     }
 
@@ -7747,7 +7749,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     return Ok((
                         crate::ast::Expr::Ident {
                             name: crate::ast::Ident {
-                                name: lname,
+                                name: lname.into(),
                                 span: dummy_span(),
                             },
                             span: dummy_span(),
@@ -7762,7 +7764,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 Ok((
                     crate::ast::Expr::Ident {
                         name: crate::ast::Ident {
-                            name: slot,
+                            name: slot.into(),
                             span: dummy_span(),
                         },
                         span: dummy_span(),
@@ -7778,7 +7780,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 Ok((
                     crate::ast::Expr::Ident {
                         name: crate::ast::Ident {
-                            name,
+                            name: name.into(),
                             span: dummy_span(),
                         },
                         span: dummy_span(),
@@ -7802,7 +7804,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         };
                         crate::ast::Expr::Ident {
                             name: crate::ast::Ident {
-                                name,
+                                name: name.into(),
                                 span: dummy_span(),
                             },
                             span: dummy_span(),
@@ -7814,7 +7816,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         let name = self.lowerer.symbol_name(sym);
                         crate::ast::Expr::Ident {
                             name: crate::ast::Ident {
-                                name,
+                                name: name.into(),
                                 span: dummy_span(),
                             },
                             span: dummy_span(),
@@ -7872,7 +7874,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         };
                         crate::ast::Expr::Ident {
                             name: crate::ast::Ident {
-                                name,
+                                name: name.into(),
                                 span: dummy_span(),
                             },
                             span: dummy_span(),
@@ -7884,7 +7886,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         let name = self.lowerer.symbol_name(sym);
                         crate::ast::Expr::Ident {
                             name: crate::ast::Ident {
-                                name,
+                                name: name.into(),
                                 span: dummy_span(),
                             },
                             span: dummy_span(),
@@ -11011,7 +11013,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             home: None,
             ty: arr_ty.clone(),
             name: crate::ast::Ident {
-                name: name.to_string(),
+                name: name.to_string().into(),
                 span: span.clone(),
             },
             init: Some(crate::ast::Expr::String {
@@ -17238,7 +17240,13 @@ mod tests {
             Type::Complex(Box::new(QualType::new(Type::Double))),
             Type::Vector(Box::new(QualType::new(Type::Int)), 4),
             Type::Array(Box::new(QualType::new(Type::Int)), crate::ast::ArraySize::Const(3)),
-            Type::Struct("P".to_string(), std::sync::Arc::new(Vec::new()), 4, false, false),
+            Type::Struct(
+                crate::symbol::Sym::intern("P"),
+                std::sync::Arc::new(Vec::new()),
+                4,
+                false,
+                false,
+            ),
         ];
         for t in no_zero {
             assert!(zero_scalar_operand(&t).is_none(), "{t:?} 给不出类型正确的零值");
@@ -17632,7 +17640,8 @@ mod tests {
     #[test]
     fn d508_aggregate_operand_test_admits_scalars_pointers_and_enums() {
         use crate::ast::{ArraySize, QualType, Type};
-        let enum_ty = Type::Enum("E".to_string(), std::sync::Arc::new(Vec::new()), None);
+        let enum_ty =
+            Type::Enum(crate::symbol::Sym::intern("E"), std::sync::Arc::new(Vec::new()), None);
         for ty in [
             Type::Int,
             Type::Bool,
@@ -17647,8 +17656,20 @@ mod tests {
             );
         }
         for ty in [
-            Type::Struct("S".to_string(), std::sync::Arc::new(Vec::new()), 4, false, false),
-            Type::Union("U".to_string(), std::sync::Arc::new(Vec::new()), 4, false, false),
+            Type::Struct(
+                crate::symbol::Sym::intern("S"),
+                std::sync::Arc::new(Vec::new()),
+                4,
+                false,
+                false,
+            ),
+            Type::Union(
+                crate::symbol::Sym::intern("U"),
+                std::sync::Arc::new(Vec::new()),
+                4,
+                false,
+                false,
+            ),
             Type::Array(Box::new(QualType::new(Type::Int)), ArraySize::Const(2)),
         ] {
             assert!(

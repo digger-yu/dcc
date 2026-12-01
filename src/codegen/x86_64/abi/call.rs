@@ -58,7 +58,7 @@ impl Codegen {
             // 写入同属一个 self。
             let (reg, off) = (self.ext_home_saves[i].reg, self.ext_home_saves[i].slot_off);
             let name = self.ext_home_saves[i].name.clone();
-            if self.home_overrides.contains_key(&name) {
+            if self.home_overrides.contains_key(name.as_str()) {
                 continue; // 已被外层 call 序列存下，值在槽里、不需要再存
             }
             self.store_stack(reg, off);
@@ -72,7 +72,7 @@ impl Codegen {
                 crate::location::Location::Stack(off),
             ));
             self.home_overrides
-                .insert(name, crate::location::Location::Stack(off));
+                .insert(crate::symbol::Sym::intern(&name), crate::location::Location::Stack(off));
             opened += 1;
         }
         opened
@@ -93,7 +93,7 @@ impl Codegen {
             // 只认「现在覆盖着的」那些：本层没开启的条目不在覆盖表里（或属于外层）。
             let mine = self
                 .home_overrides
-                .get(&name)
+                .get(name.as_str())
                 .is_some_and(|l| matches!(l, crate::location::Location::Stack(o) if *o == off));
             if !mine {
                 continue;
@@ -110,7 +110,7 @@ impl Codegen {
             {
                 w.2 = window_end;
             }
-            self.home_overrides.remove(&name);
+            self.home_overrides.remove(name.as_str());
             done += 1;
         }
         debug_assert_eq!(done, opened, "回滚数量与开启数量不等：覆盖表泄漏了");
@@ -1092,7 +1092,7 @@ impl Codegen {
                 } else if let Expr::Ident { name, .. } = arg {
                     // Ident aggregate: load data from variable slots
                     let is_vla_local = !self.is_global_not_local(&name.name)
-                        && self.vla_offsets.contains_key(&name.name);
+                        && self.vla_offsets.contains_key(name.name.as_str());
                     if is_vla_local {
                         // VLA 变量: var_offset 指向元数据区, 首槽存基址.
                         // 先加载基址到 rcx, 再从 [rcx + chunk*8] 取数据.
@@ -1640,8 +1640,8 @@ impl Codegen {
     /// 不再自己猜一套。
     fn direct_gp_arg(
         e: &Expr,
-        homes: &HashMap<String, (crate::location::Location, Type)>,
-        auto_homes: &HashMap<String, crate::location::Location>,
+        homes: &HashMap<crate::symbol::Sym, (crate::location::Location, Type)>,
+        auto_homes: &HashMap<crate::symbol::Sym, crate::location::Location>,
     ) -> bool {
         let is_reg_homed = |name: &str| {
             matches!(homes.get(name).map(|(l, _)| l), Some(crate::location::Location::Reg(_)))
@@ -1689,8 +1689,8 @@ impl Codegen {
     /// 链上任何 `Ident` 住物理寄存器同样退回（与 [`Self::direct_gp_arg`] 同一条理由）。
     fn simple_lvalue_expr(
         e: &Expr,
-        homes: &HashMap<String, (crate::location::Location, Type)>,
-        auto_homes: &HashMap<String, crate::location::Location>,
+        homes: &HashMap<crate::symbol::Sym, (crate::location::Location, Type)>,
+        auto_homes: &HashMap<crate::symbol::Sym, crate::location::Location>,
     ) -> bool {
         let is_reg_homed = |name: &str| {
             matches!(homes.get(name).map(|(l, _)| l), Some(crate::location::Location::Reg(_)))
@@ -1797,7 +1797,7 @@ mod tests {
     fn persist_and_restore_round_trip_the_home_and_the_override() {
         let mut c = cg();
         c.homes.insert(
-            "v".to_string(),
+            crate::symbol::Sym::intern("v"),
             (Location::Reg(RegId { bank: RB::Gp, n: 1 }), crate::ast::Type::Int),
         );
         c.ext_home_saves.push(entry());

@@ -1,0 +1,433 @@
+# 跨块寄存器分配器（方案 v2）
+
+> 状态：v2（2026-12-01）。**v1 的核心前提被源码否定**，v2 重写了动机、收益来源与阶段划分：
+> ① `DCC_EXT_POOL=r8,r9` 的 "OPT-DIFF 177" 注释已被作者标注作废（177 是 REX.B 编码缺陷，
+> 修复后延伸池默认开启、364 语料四档全绿）；② 跨 call 的延伸池家**已有** persist/restore
+> 窗口。详见 §1.4。
+> 需求来源：`docs/dcc-kernel-build-verify-report.md` §8.23.7 把 "a cross-block register
+> allocator" 列为遗留工作。姊妹文档：`docs/alloc-arena-interning-plan.md`（v2）。
+
+---
+
+## 0. 摘要
+
+今天的分配器是**"每基名一个家，全函数一个区间"**：池是 4 个 callee-saved
+（`rbx/r12/r14/r15`）+ 延伸池 `r8/r9`。干涉分析已经是 CFG 级的，但**分配粒度不是**。
+
+v2 的三条结论：
+
+1. **真正的瓶颈不是 caller-saved 用不了，而是"池满之后没有别的出路"**
+   （`poolfull_no_call`：连不跨 call 的变量都拿不到号）。v1 用 OPT-DIFF 177 论证
+   "r8/r9 不能跨 call"，这个论证不成立——延伸池家在 call 前后有
+   persist/restore（`abi/call.rs:16-36,54-117`），跨 call 是支持的。
+2. **最窄的有效起点是 M1**：把 `spans_call` 从"基名区间内是否含 call"改成
+   **"最后一次使用点是否在 call 之后"的点位判定**（1.5 人日、零命名改动、不碰 `Splits`），
+   先跑 `poolfull_no_call` 量化。收益不够就**不启动 R3/R4**（合计 14 人日）。
+3. **段分裂（R3）不是"接上现成管道"那么简单**：`Splits.by_ssa` 是 SSA名→名 的 1:1 映射，
+   重建点只传 `SsaVar` 不传 `(block,pos)`；段名进入 AST 后会被 liveness 按**基名**查表
+   （返回空集 → `ranges_disjoint` 空真 → 静默错码）；结构化/非结构化两条重建路径行为不同，
+   非结构化通道**根本不重建**。这些都必须先解决。
+
+---
+
+## 1. 现状
+
+### 1.1 分配流程
+
+```
+ssa/regalloc.rs::analyze
+  ├─ 候选：按**基名**聚合 spans {first,last,defs,uses}（不是按 SSA 值）
+  ├─ 排序：cands.sort_by(accesses desc, first asc, name)      ← 无循环权重
+  ├─ 干涉：liveness::Interference（CFG 级，含 phi 边，liveness.rs:34-35）
+  │        ranges_disjoint(a,b) 逐对判（HashMap<String, BTreeSet<String>>，liveness.rs:65）
+  ├─ 选号：POOL(4, callee-saved, regalloc.rs:73) + AUTO_EXT_POOL(r8,r9, :120)
+  ├─ 溢出：Location::Spill(off) 静态 8 B 槽（to_loc_map :937-947；稠密编号 :968-996；
+  │        validate_spill_slots :1073）
+  └─ 输出：RegPlan { homes, spill_off, splits, rejected, stats }
+```
+
+### 1.2 池、配额与 call 窗口
+
+| 事实 | 位置 | 说明 |
+|---|---|---|
+| `POOL` 只有 callee-saved | `regalloc.rs:73` | 注释：调试时能 `print v` 看到活临时量 |
+| `AUTO_EXT_POOL = [r8, r9]` | `:120` | `DCC_EXT_POOL` 可逐号裁剪；**默认开启** |
+| **177 注释已作废** | `:107-119` | 作者原话：177 是 REX.B 编码缺陷（`movb`/`setcc` 未映射 `%r8b/%r9b`），修复后 364 语料四档全绿，"不要把它当成 r8/r9 不安全" |
+| 延伸池跨 call 有 save/restore | `abi/call.rs:16-36`（声明）、`:54-117`（实现） | 所以"caller-saved 不能跨 call"是错的 |
+| `r10/r11` 已被逐号否决 | `regalloc.rs:784-797` | r10 = 静态链/对齐 scratch；r11 = trampoline/间接 call 目的/聚合传参暂存（`call.rs:273,536-575,854`） |
+| 池满统计与判定 | `:264-269`（`poolfull_no_call` / `poolexh_*`）、`:1031-1036` | **这是真实的收益来源** |
+| scratch 让位在分配期 | `:850-859,869-871`（闭包）、`regbank.rs:59-68` | v1 提的"新增静态配额"是重复建设 |
+
+### 1.3 与后端衔接的五个事实（v1 说错了三个）
+
+1. **`homes` 里的家是"全函数 pinned"**：`emit/functions.rs:787-807`、`func_setup.rs:1190-1210`、
+   `regbank.rs:79-84,331-337` 在函数级固定寄存器绑定。**每多一个"段号"，就少一个 scratch
+   候选**——这是段方案最硬的成本，v1 完全没提。
+2. **`plan_auto_homes` 默认关闭**（`DCC_AUTO_HOME` 默认 0，`emit/functions.rs:358,367-374`），
+   且只认硬编码 `[3,12,14,15]`，作者自述"零和，默认不改变发射结果"。
+   **v1 的"让它认延伸池"是错方向**——它本来就不该开。
+3. **`home_overrides` 是名字键，不是程序点键**（`codegen/x86_64/codegen.rs:319`），
+   只为 call 窗口存在（`persist_sysv_call`/`restore` 前后切换）。
+4. **非结构化通道根本不重建**：`structure.rs:4-6`、`ssa/mod.rs:23-24`、`opt.rs:1093-1117`、
+   `regalloc.rs:932-934`——该通道只算家、函数体原封不动，`Location` 是"提示"。
+   v1 的"要么支持 Spill 段"是伪选项：那个通道没有重建面。
+5. **spill 槽是 base → 单槽、8 B、稠密编号**，且 `bindable_ty`（`:1168-1200`）把
+   struct/union/数组/浮点/char16/`_Bool`/`Atomic` 全部拒掉。所以"段分裂"的适用面
+   只有**标量整型/指针**。
+
+6. **家是写进 AST 字段的，不是只回填一张表**：`VarDecl.home` / `Param.home`
+   （`ast.rs:77,273`，类型 `Option<Location>`）是唯一交付通道；`apply_bindings`
+   （`regalloc.rs:1627,1654`）是唯一写入点，由 `deliver`（`:383-392`，注释原文
+   "交付阶段（重建之后）"）在**重建之后**调用。后端到处直接读它
+   （`codegen.rs:2353`、`func_setup.rs:104,153,173,1412,1607`）。
+   **两个直接后果**：① 一个 `VarDecl` 只能有一个家，段必须靠"新增局部声明"承载；
+   ② 段名必须出现在 `plan.homes` 里，否则 `apply_bindings` 不认它，段声明
+   `home=None` 会被当普通帧变量处理。
+
+### 1.4 v1 的四处错误（本次修订记录）
+
+| # | v1 的说法 | 源码事实 | v2 的改法 |
+|---|---|---|---|
+| 1 | `DCC_EXT_POOL=r8,r9` ⇒ OPT-DIFF 177，证明 caller-saved 不能跨 call | 177 是 REX.B 编码缺陷，注释已作废（`:107-119`）；延伸池默认开、364 语料全绿；跨 call 有 save/restore（`abi/call.rs:54-117`） | 删除 G3；收益来源改为 `poolfull_no_call` |
+| 2 | `Splits`/`ast_name` 已全链路接线，只差触发条件 | `Splits.by_ssa` 是 SSA名→名 1:1（`location.rs:315-330`）；`split_loc` **不存在**，发射期查 `home_for`；重建点只传 `SsaVar`（`rebuild.rs:449,486,1930,2322`），无 `(block,pos)` | R3 前置：扩键 + `ast_name(v, point)` |
+| 3 | 分配期新增"静态配额（\|POOL\|+\|EXT\|−1）" | 让位已在分配期（`:850-871`、`regbank.rs:59-68`），口径不是该公式 | 删该规则，引用现有机制；改提"段号数 ≤ 池号数" |
+| 4 | `-O0` 语义等价可作为不变量 | `-O0` 不跑 regalloc（`opt.rs:254-257`） | 删除；改为"五档等价" |
+| 5 | 与后端的衔接只提了 `homes` 表与 `home_overrides` | 真正通道是 `VarDecl.home`/`Param.home`（`ast.rs:77,273`）：`apply_bindings`（`regalloc.rs:1627,1654`）写、`deliver`（`:383-392`）在重建后调，后端直接读 `v.home` | §1.3 新增第 6 条；R3 加前置 i |
+
+---
+
+## 2. 到底缺什么（修订后）
+
+| 缺口 | 是否成立 | 说明 |
+|---|---|---|
+| **G1 粒度**：基名一个家、全函数一个区间 | ✅ | `spans{first,last}` 按基名聚合 |
+| **G2 无 reload**：spill 变量每次访问都是内存 | ✅ 但范围受限 | `bindable_ty` 只允许标量（§1.3 第 5 条） |
+| **G3 caller-saved 不可表达** | ❌ **撤销** | 见 §1.4 第 1 条 |
+| **G4 干涉表按名字** | ✅ | `HashMap<String, BTreeSet<String>>`，O(N²) 字符串比较 |
+| **G5 无循环权重** | ✅ | 排序只看 `accesses` |
+| **G6 池满后的 fallback 只有二选一** | ✅ **新增，且是主因** | 要么静态 spill（无 reload），要么不入家（交后端 scratch）；`poolfull_no_call` 记录的就是"连不跨 call 的变量都拿不到号" |
+
+**收益必须先量化再动手**：R0 的读数（`poolfull_no_call` 次数、每函数候选/入家/被拒、
+spill 槽数）决定后面做什么。
+
+---
+
+## 3. 目标与非目标
+
+**目标**
+
+- M1：让"不跨 call 的变量"能拿到号（点位化判定），零命名改动。
+- R3（条件）：一个基名可有多个段、多个家；段内跨 call ⇒ callee-saved 或 Spill。
+- R4（条件）：池满时，热点块内的 Spill 段可升级为寄存器段（reload/write-back）。
+- 不新增后端指令、不改"名字 → 一个家"的查询模型。
+
+**非目标**
+
+- 不做图着色；不做寄存器压力的全局最优。
+- **不为非结构化通道做段分裂**（该通道无重建面，§1.3 第 4 条）。
+- 不改 calling convention、不动 `abi/`。
+- 不扩池到 `r10/r11`（已被逐号否决，§1.2）。
+
+**不变量**
+
+1. `homes` 里每个名字一个 `Location`；段通过**不同名字**表达。
+2. 复制语句只出现在**必经点**（phi 的 dst 边、单前驱块首），且必须插在 `Stmt::Label` 之后。
+3. 任何一段的读写必须落在同一家上，除非边界处有显式复制。
+4. 段号数 ≤ 池可用号数（每多一个段号就少一个 scratch 候选，§1.3 第 1 条）。
+5. **不变量 1–4 在结构化通道成立即可**；非结构化通道保持今天的行为（不分裂）。
+
+---
+
+## 4. 设计
+
+### 4.1 线性化：RPO + 循环深度
+
+```rust
+pub struct LinearOrder {
+    pub block_rank: FastHashMap<BlockId, u32>,    // cfg::reverse_postorder
+    pub depth: FastHashMap<BlockId, u16>,         // 回边 + 循环体
+    pub point: FastHashMap<(BlockId, u32), u32>,  // (块, 指令序号) → 全局点号
+}
+```
+
+线性化用 RPO（前进边顺序），不按内存顺序：循环体在 RPO 上是连续片，分裂点才有意义。
+深度只用于**权重** `weight(seg) = Σ (defs+uses 的点) 2^depth`，不用于正确性。
+
+### 4.2 段：分配单位与键
+
+```rust
+pub struct Segment {
+    pub base: Sym,           // 原基名
+    pub version: u32,        // SSA 版本
+    pub seg: u16,            // 同版本的段序号（0 起）
+    pub start: u32, pub end: u32,
+    pub cross_call: bool,    // 点位化判定（见 M1）
+    pub depth: u16,
+    pub uses: u32, pub defs: u32,
+    pub home: Location,
+}
+```
+
+**硬约束：段在分配器内部一律用 `(base, version, seg)` 三元键，绝不把段名写回 AST 后再用
+liveness 查询。** 原因：`versions_of_base` / `spans_call` / `base_spans` 全部按**基名**查表
+（`liveness.rs:65-67,364-372`；`regalloc.rs:1084-1087,1859-1879`），一个不在表里的名字会拿到
+**空集**，而 `ranges_disjoint(∅, x) == true`（空真）——这会让"两个段同时活"被判成不冲突，
+是**静默错码**的第一来源。段名只在 AST 落地时生成，且带断言：查询未知名即
+`debug_assert!(false)`。
+
+### 4.3 干涉：位集 + 段级
+
+- 复用 `liveness` 的不动点结果（`liveness.rs:34-35` 的 `Interference`），把"名字集合"
+  换成"段索引集合"，按块存 live 窗口。
+- 冲突额外加一条：**call 之后仍活跃的段，与所有 caller-saved 号冲突**——这条替代今天
+  `spans_call` 的基名级布尔。
+- 规模保护：超过 4096 段回退稀疏集合，不改正确性。
+
+### 4.4 分裂点：只有 phi 的 dst 边与单前驱块首
+
+**关键修正**：v1 写"`emit_phi_copies` 已发 `dst = src`，所以 phi 边天然是分裂点"——
+只对 **dst** 成立。phi 的 **src** 侧没有任何保证：`emit_phi_copies` 逐条按 incoming 顺序发
+`dst = src`（`rebuild.rs:1918-1936`），**没有暂存**，src 还可能被 `subst` 成表达式。
+所以：
+
+| 分裂点 | 是否必经 | 复制如何插入 | 前置条件 |
+|---|---|---|---|
+| **phi 的 dst 边** | ✅ dst 在块首唯一定义 | 复用现有 `dst = src`；把 `dst` 换成段名 | 目标∩来源非空时必须加暂存（v1 说"已有暂存"是错的） |
+| **单前驱块首** | ✅ | 插 `seg_new = seg_old` | 必须插在 `Stmt::Label` **之后**（flat 模式 Label 是块首第一条，`rebuild.rs:1903-1907`） |
+| 多前驱块首 | ❌ | 需 critical edge splitting | 不做（§10） |
+| 块中间 | ❌ | 破坏求值顺序 | 不做 |
+| **函数入口 `entry`** | ❌ **例外** | — | 自递归尾调用会被改写成"参数赋值 + `Jump entry`"（`passes.rs:936-938`）⇒ entry 多出回边且无 phi，**不再是单前驱**；含 TCO 的函数禁分裂 entry |
+
+**`R3` 的本质不是"在段边界插复制"，而是"按 SSA 值发家"**：一个基名的不同版本本来就各有
+局部名（`ast_name(v)`），只要让"同名不同版本可以进不同家"成立，phi 处的 `dst = src`
+就是天然的搬运点。这一点必须在实现时讲清，否则会去造一套并不需要的"边界复制"机制。
+
+### 4.5 分配：线性扫描 + 段号配额
+
+```
+1. 按 start 排序段，active 列表按 end 升序
+2. 每点 t：过期段归还号；对 def 段：
+   - cross_call ⇒ 只取 callee-saved ∪ {Spill}
+   - 否则       ⇒ 优先 r8/r9，其次 callee-saved，再 Spill
+   - free 为空 ⇒ 逐出代价最小的 active 段；本段落 Spill 并登记"可块内升级"
+3. 段号数约束：Σ(段号) ≤ |POOL|+|EXT| —— 每多一个 pinned 家，scratch 候选少一个
+   （§1.3 第 1 条）。超限时优先把"低权重短段"降为 Spill，而不是继续增号。
+```
+
+**`stage_free_after` 不需要重写**：让位已在分配期（`regalloc.rs:850-859,869-871` 的闭包与
+`regbank.rs:59-68`），且 `available_for_stage` 按操作数类型与重数计算候选数。v1 的
+"静态配额 `|POOL|+|EXT|−1`"是重复建设且公式错，已删。
+
+### 4.6 Spill 段与块级 reload（R4，条件）
+
+前提（v1 未写）：**今天的 spill 槽是 `base → 单槽`**（`to_loc_map:937-947` 对同 base 的
+所有版本写同一个 `Spill(slot)`），稠密编号 `max(slot)+1`（`:968-996`）、8 B 定长、
+`validate_spill_slots`（`:1073`）校验越界与使用；`bindable_ty`（`:1168-1200`）只放行
+标量整型/指针。所以 R4 必须：
+
+1. **槽按段分配**（`(base,version,seg)` → slot），否则两个 spill 段互相覆盖；
+2. 只对 `bindable_ty` 放行的类型做；
+3. 块内访问 ≥2、块内无 call、且该块有可用号（或可逐出低权重段）时，
+   块首 reload、块尾 write-back；
+4. 每函数设上限，避免代码膨胀。
+
+代价模型：`启用 iff (1 load + 1 store) < 块内访问次数`。
+
+### 4.7 与后端衔接
+
+| 衔接点 | 改动 |
+|---|---|
+| `RegPlan.homes` | 段名是普通标识符，后端一视同仁；但每个段名都是一条 **pinned** 绑定（§1.3 第 1 条） |
+| `callee_plan` | 不变（按 homes 位图，段复用同号不增加保存） |
+| `plan_auto_homes` | **不动**（默认关闭且零和，§1.3 第 2 条）；v1 的"让它认延伸池"删除 |
+| DWARF | 段名是新增局部声明 ⇒ 额外 `DW_TAG_variable`；loclist 目前只有 call 窗口一个生产者（`abi/call.rs:68-73`、`func_setup.rs:4044-4048`）⇒ **段名标 synthetic，不入 DWARF**，否则调试体验回归 |
+| 重建两态 | 结构化 `rebuild_bb` 按路径**重复展开**（`rebuild.rs:938-943,1743-1750`）⇒ 块首复制会被复制 N 份，尺寸代价 ×N；flat 模式每块一次、Label 在块首 |
+
+### 4.8 接口
+
+```rust
+pub struct RegPlan {
+    pub homes: FastHashMap<Sym, Location>,
+    pub spill_off: FastHashMap<Sym, u32>,
+    pub segs: Vec<Segment>,                       // 新增
+    pub entry_copies: Vec<EntryCopy>,             // 新增
+    pub rejected: Vec<(Sym, &'static str)>,
+    pub stats: SegStats,
+}
+pub struct EntryCopy { pub block: BlockId, pub dst: Sym, pub src: Sym }
+
+fn allocate_segments(f: &Function, live: &LiveSets, ord: &LinearOrder) -> Vec<Segment>;
+fn split_at_safe_points(f: &Function, segs: &mut Vec<Segment>) -> Vec<EntryCopy>;
+fn spill_reload_plan(f: &Function, segs: &mut Vec<Segment>) -> Vec<EntryCopy>;
+```
+
+`Splits`（`location.rs:316`）**必须扩键**：今天 `by_ssa` 是 `SsaVar → Sym` 的 1:1
+（`:315-330`），`ast_name(v)` 只吃版本；重建期 4 个传参点（`rebuild.rs:449,486,1930,2322`）
+都只有 `SsaVar`。所以：
+
+- `by_ssa: HashMap<SsaVar, Vec<Sym>>` + `ast_name(v, point) -> Sym`，
+  `point` 由重建器在展开时提供（结构化展开时每份 copy 用同一映射）；
+- `new_locals()`（`:333`）产出"段声明 + 入口复制"，入口复制插位见 §4.4。
+
+---
+
+## 5. 阶段
+
+**开关**：已存在 `DCC_REGALLOC_DUMP`、`DCC_REGALLOC_ONLY`、`DCC_EXT_POOL`、`DCC_AUTO_HOME`、
+`DCC_SPILL_COLOR`、`DCC_FACTS_STRICT`。本方案新增只有 `DCC_REGALLOC_STATS`；
+**不新增 `DCC_REGALLOC_CHECK`**（复用 `validate_spill_slots`@`regalloc.rs:1073` 与
+`DCC_FACTS_STRICT`）。
+
+### R0 度量（0.5 人日）
+
+`DCC_REGALLOC_STATS=1` 输出：每函数候选数 / 入家数 / `poolfull_no_call` / `poolexh_*` /
+spill 带槽数 / frame 字节 / 被拒原因直方图。**这是决定后面做不做的唯一依据。**
+
+### R1 干涉位集化（2 人日，产物不变）
+
+`Interference` 的 `HashMap<String,BTreeSet<String>>` → 按 SSA 值编号的 `Vec<BitSet>`，
+名字侧 `Vec<Sym>`。`ranges_disjoint` 的逐对字符串比较变位测试。
+判据：四档产物字节一致；`DCC_REGALLOC_DUMP` 内容一致；编译时间 ≥2%。
+
+### M1 = R2 `spans_call` 点位化（1.5 人日，**首选交付**）
+
+**做法**：今天 `spans_call` 判的是"基名区间 `[first,last]` 内是否含 Call"
+（`liveness.rs:408`）。改成点位判定：
+
+```
+cross_call(base) = ∃ use 点 u，使 last_call_before(u) > last_def_before(u)
+```
+
+即"存在一次使用，它依赖的是某次 call 之前定义的值"。这是充分必要的跨 call 条件，
+比区间判定严格更精确（只会把"跨 call"改判为"不跨"）。判定用 `Interference` 已收集的
+call 点序列，O(uses·log calls)。
+
+**为什么这是首选**：
+
+- 零命名改动，不碰 `Splits`/重建/后端，产物变化**只可能**是"更多基名进 r8/r9"；
+- 直接对应 `poolfull_no_call` 这个真实统计项（`regalloc.rs:264-269,1031-1036`）；
+- 1.5 人日，且能立刻回答"段方案值不值得做"。
+
+**诚实说明收益上限**：跨 call 的 caller-saved 家本来就有 persist/restore（`abi/call.rs`），
+所以 M1 的收益不是"避免错误"，而是**少一次 save/restore、少一个 spill**。
+每次 call 省 1–2 条 `push/pop`，量级有限——**必须由 R0 读数决定是否继续**。
+
+### R3 段分裂（8 人日，**条件启动**）
+
+前置条件（v1 全部漏了，缺一即错码或膨胀）：
+
+| # | 前置 | 依据 |
+|---|---|---|
+| a | `Splits` 扩键为 `(SsaVar, point)`，重建期 4 处传参点补 `point` | `location.rs:315-330`；`rebuild.rs:449,486,1930,2322` |
+| b | 段名不进 liveness 查询；未知名 `debug_assert` | §4.2（空集空真） |
+| c | φ 复制加暂存：目标∩来源非空时先存临时 | `rebuild.rs:1918-1936` 无暂存 |
+| d | 入口复制插在 `Stmt::Label` 之后 | `rebuild.rs:1903-1907` |
+| e | 含 TCO 的函数排除 entry 分裂 | `passes.rs:936-938` |
+| f | 只在结构化通道启用（非结构化通道无重建面） | `structure.rs:4-6`、`opt.rs:1093-1117` |
+| g | 段号总数 ≤ 池号总数 | §1.3 第 1 条（pinned） |
+| h | 段名标 synthetic，不入 DWARF | `abi/call.rs:68-73` |
+| i | **段名必须进 `plan.homes`**（`apply_bindings` 只按 homes 与 `local_splits` 写 `home`），否则段声明 `home=None` 会被当普通帧变量 | `ast.rs:77,273`、`regalloc.rs:1627,1654`、`deliver:383-392` |
+
+判据：四档逐字节一致（分裂不改语义，字节变了说明插位错）；`spill` **带槽数**下降、
+frame 字节不增；结构化展开的尺寸膨胀 ≤1%（因 `rebuild_bb` 重复展开，§4.4）。
+
+### R4 块级 reload（6 人日，条件启动，依赖 R3）
+
+前置：**spill 槽按段分配**（今天是 `base → 单槽`）、只对 `bindable_ty` 放行的标量、
+块内访问 ≥2 且块内无 call、每函数上限。
+判据：`fs/open.i -O2` 时间 ≥2%；代码尺寸 ≤1%；四档等价。
+
+### R5 代价模型（3 人日）
+
+逐出代价 = `uses+defs` 加权 + 深度 + 段长，替换"按 accesses 排序"。
+
+### R6 其他后端（各 8 人日，按需）
+
+分配器架构中立（只产 `Location`），但 aarch64/arm/riscv64/mips/x86_16 的 physreg 家
+要各自接入 `homes`/`callee_plan`，且各有自己的隐式寄存器约束。
+
+---
+
+## 6. 判据
+
+| 维度 | 命令 | 阈值 |
+|---|---|---|
+| 等价性（硬） | `scripts/check_opt_equivalence.sh`（O0/O1/O2/Os 逐字节） | 0 差异（R3/R4 也要求） |
+| torture | `tests/torture60` | 全绿，比率不低于基线 |
+| REX 卫生 | `scripts/check_rex_hygiene.sh` | 0 违规（177 类缺陷的回归门） |
+| 分配自检 | `validate_spill_slots` + `DCC_FACTS_STRICT` | 0 越界；新增段断言只在 `debug_assert` |
+| 自举 | `dcc1` vs `dcc2` | 字节差 0 |
+| 时间 | `scripts/kernel_perf_baseline.sh --check` | 目标 ≤×0.98，硬线 ×1.00 |
+| 规模 | `scripts/kernel_frame_baseline.sh`、`kernel_frame_hist.sh` | p95 与总和只降不升 |
+| 统计 | `DCC_REGALLOC_STATS=1`（新增） | `poolfull_no_call`、spill 带槽数、段数可对比 |
+| 段不交叠 | 段级 `debug_assert`（仅在 `DCC_FACTS_STRICT` 下开启） | 同号任意点不双活 |
+| 段家落地 | `DCC_REGALLOC_STATS=1` 统计"`home=None` 的段声明数" | 必须 0（否则 R3 前置 i 失效） |
+
+**两条必须新增的读数**：`spill_slots_in_band`（不是"带槽数下降"这种模糊口径）与
+`reload_eliminated`（R4 消掉的 load/store 条数）。
+
+---
+
+## 7. 失败形态清单
+
+| 失败形态 | 机制 | 防线 |
+|---|---|---|
+| **段名进 liveness 查表 → 空集空真** | 未知名返回 ∅，`ranges_disjoint(∅,x)==true` | §4.2 硬约束 + 未知名 `debug_assert` |
+| **φ 目标∩来源非空无暂存** | `x,y = y,x` 逐条覆盖 | R3 前置 c |
+| **entry 有 TCO 回边** | entry 不再单前驱，入口复制丢失 | R3 前置 e |
+| **结构化路径展开 ×N** | `rebuild_bb` 按路径重复展开，块首复制复制 N 份 | 尺寸判据 + 只对"展开倍数 ≤2 的块"分裂 |
+| **复制插在 Label 前** | 跳转绕过初始化 | R3 前置 d |
+| **spill 槽 base→单槽** | 两个 spill 段互相覆盖 | R4 前置：槽按段分配 |
+| **段号占满 scratch** | 每多 pinned 家少一个 scratch 候选 | R3 前置 g；超限优先降段而非增号 |
+| 位操作 REX.B 漏映射 | `movb`/`setcc` 未映射 `%r8b/%r9b` | 池仍不含 r10/r11；`check_rex_hygiene.sh` |
+| 隐式寄存器指令 | `rep movsq`(rsi/rdi/rcx)、`rotate`(cl)、`r10` 静态链、`r11` trampoline | 池集合与这些寄存器不相交（§1.2） |
+| 参数区家固定 | 参数在 ABI 指定的寄存器/栈位 | 参数区禁分裂（`abi/` 不动） |
+| DWARF 多出变量 | 段名是新增局部声明 | 标 synthetic，不入 DWARF |
+| 非结构化通道 | 无重建面，`Location` 只是提示 | 不在该通道启用段分裂 |
+| **段声明 `home=None`** | 段名不在 `plan.homes` ⇒ `apply_bindings` 跳过 ⇒ 段声明落普通帧槽，段语义失效且帧变大 | R3 前置 i + 判据统计 `home=None` 段数 = 0 |
+| 内联函数体分裂 | `__inlN$rv` 等合成名（`opt.rs:223-252,860-869`）在 `-O0` 也存在 | 合成名不分裂；补 `-O0` 内联用例 |
+
+---
+
+## 8. 工作量与决策门
+
+| 阶段 | 人日 | 依赖 | 交付 |
+|---|---|---|---|
+| R0 | 0.5 | — | 统计可读（决策依据） |
+| R1 | 2 | R0 | 产物不变 + 时间 ≥2% |
+| **M1(R2)** | 1.5 | R1 | 点位化判定；`poolfull_no_call` 前后对比 |
+| **决策门** | — | M1 | 若 `poolfull_no_call` 占比 <2% 或时间收益 <1% ⇒ **停止，不做 R3/R4** |
+| R3 | 8 | 门通过 | 段分裂（9 项前置） |
+| R4 | 6 | R3 | 块级 reload |
+| R5 | 3 | R3 | 代价模型 |
+| R6 | 8/后端 | R5 | 各后端 |
+
+**总投入对比**：v1 承诺 19 人日到 R4；v2 是 **4 人日到 M1 + 决策门**，
+门后 17 人日到 R4/R5。v1 低估了 R3（6→8，因扩键/两态/TCO/φ 暂存）与 R4（5→6，因槽按段）。
+
+---
+
+## 9. 与其他文档的关系
+
+- `docs/alloc-arena-interning-plan.md` §4 P4：`Interference` 位集化与 `Sym` 化键两文档共用；
+  本方案 §4.8 要求段名不用 `format!`，与该文 P2 第 6 条是同一规则。
+- `docs/p12-physreg-spill-design.md`：spill 槽布局、`LocMap` 所有权、call 窗口边界由该文定义；
+  本方案只改"槽按段分配"这一条，且需该文作者确认 `LocMap` 的持有者同步改。
+- `docs/performance.md`：R1–R4 的时间/规模读数回填。
+- `docs/dcc-kernel-build-verify-report.md`：`POOL` 只有 callee-saved、延伸池逐号定案、
+  177 是 REX.B 缺陷 —— 均来自该报告与 `regalloc.rs:107-119` 的作者注释。
+
+---
+
+## 10. 已否决与不做（避免重复提案）
+
+| 提案 | 结论 | 理由 |
+|---|---|---|
+| 扩池到 `r10/r11` | **已否决**（作者逐号论证） | r10 = 静态链/对齐 scratch；r11 = trampoline/间接 call 目的/聚合传参暂存（`regalloc.rs:784-797`、`call.rs:273,536-575,854`） |
+| 让 `plan_auto_homes` 认延伸池 | **否决** | 该机制默认关闭且自述零和（`emit/functions.rs:358,367-374`）；方向错 |
+| 非结构化通道也做段分裂 | **否决** | 该通道不重建函数体（`structure.rs:4-6`），没有落地位置 |
+| critical edge splitting | **不做** | 需引入"边对象"，改 CFG 表示与重建器；phi 已覆盖合并点 |
+| 图着色 | **不做** | 线性扫描 + 分裂对 C 的控制流足够；着色会放大 §7 的每一类风险 |
+| caller-saved 跨 call 需要特殊处理 | **不成立** | 已有 persist/restore 窗口（`abi/call.rs:54-117`）；v1 据此立论是错的 |
+
+

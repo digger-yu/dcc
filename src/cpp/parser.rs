@@ -91,7 +91,7 @@ impl CppParseError {
 
     pub fn to_diag(&self, file: &str) -> Diagnostic {
         let mut span = self.span();
-        span.file = Arc::from(file);
+        span.file_id = crate::diagnostics::intern_file(file);
         match self {
             Self::Unexpected(want, got, _) => {
                 Diagnostic::err("C0001", format!("expected {}, got '{}'", want, got), span)
@@ -2270,7 +2270,7 @@ type AliasTemplate = (Vec<String>, Vec<Option<MangleType>>, MangleType);
 pub struct CppParser<'a> {
     pub lex: CppLexer<'a>,
     pub peek: Option<CppTok>,
-    pub file: Arc<str>,
+    pub file: crate::diagnostics::FileId,
     pub diags: Vec<Diagnostic>,
     /// -Wimplicit-fallthrough: switch case 隐式贯穿警告
     pub warn_implicit_fallthrough: bool,
@@ -2707,7 +2707,7 @@ impl<'a> CppParser<'a> {
         let mut p = Self {
             lex,
             peek,
-            file: Arc::from(file),
+            file: crate::diagnostics::intern_file(file),
             diags: vec![],
             warn_implicit_fallthrough: true,
             lambdas: vec![],
@@ -4326,7 +4326,7 @@ impl<'a> CppParser<'a> {
         match &self.peek {
             Some(t) => t.span(),
             None => Span {
-                file: self.file.clone(),
+                file_id: self.file,
                 line: 0,
                 col: 0,
                 len: 1,
@@ -5261,7 +5261,8 @@ impl<'a> CppParser<'a> {
                 },
                 Err(e) => {
                     // Record error diagnostic for fallback detection
-                    self.diags.push(e.to_diag(&self.file));
+                    self.diags
+                        .push(e.to_diag(crate::diagnostics::file_name(self.file)));
                     // 模板深度超限是"必须中止"的硬错误: 容错恢复会把整棵
                     // 超深类型吞成 Opaque 原文 (长度随嵌套线性膨胀), 既丢掉
                     // C0004 诊断, 又让后续阶段面对超长文本 (见 template_depth.rs).
@@ -5281,7 +5282,7 @@ impl<'a> CppParser<'a> {
                     // `DCC_PARSE_TRACE=1` 时按顺序输出 `文件:行 | 原因 | 原文`, 一条消息
                     // 就能把墙定位到具体构造, 不必再靠整文件二分。
                     if std::env::var("DCC_PARSE_TRACE").is_ok() {
-                        let d = e.to_diag(&self.file);
+                        let d = e.to_diag(crate::diagnostics::file_name(self.file));
                         let short: String = text
                             .chars()
                             .take(120)
@@ -5289,7 +5290,11 @@ impl<'a> CppParser<'a> {
                             .replace('\n', "\\n");
                         eprintln!(
                             "[parse-recover {}:{}:{}] {} | {}",
-                            d.span.file, d.span.line, d.span.col, d.msg, short
+                            d.span.file(),
+                            d.span.line,
+                            d.span.col,
+                            d.msg,
+                            short
                         );
                     }
                     if !text.trim().is_empty() {
@@ -8438,7 +8443,8 @@ impl<'a> CppParser<'a> {
                                 self.cur_nttp_names = saved_nttps.clone();
                                 return Err(e);
                             }
-                            self.diags.push(e.to_diag(&self.file));
+                            self.diags
+                                .push(e.to_diag(crate::diagnostics::file_name(self.file)));
                             self.skip_to_member_end();
                             let text = self.capture_src_text(member_start, self.lex.pos);
                             if !text.trim().is_empty() {
@@ -9185,7 +9191,8 @@ impl<'a> CppParser<'a> {
                     if e.is_fatal() {
                         return Err(e);
                     }
-                    self.diags.push(e.to_diag(&self.file));
+                    self.diags
+                        .push(e.to_diag(crate::diagnostics::file_name(self.file)));
                     self.skip_to_member_end();
                     let text = self.capture_src_text(member_start, self.lex.pos);
                     if !text.trim().is_empty() {
@@ -9540,7 +9547,8 @@ impl<'a> CppParser<'a> {
                     if e.is_fatal() {
                         return Err(e);
                     }
-                    self.diags.push(e.to_diag(&self.file));
+                    self.diags
+                        .push(e.to_diag(crate::diagnostics::file_name(self.file)));
                     self.skip_to_member_end();
                     let text = self.capture_src_text(member_start, self.lex.pos);
                     if !text.trim().is_empty() {
@@ -9926,7 +9934,8 @@ impl<'a> CppParser<'a> {
                     if e.is_fatal() {
                         return Err(e);
                     }
-                    self.diags.push(e.to_diag(&self.file));
+                    self.diags
+                        .push(e.to_diag(crate::diagnostics::file_name(self.file)));
                     self.skip_to_member_end();
                     let text = self.capture_src_text(member_start, self.lex.pos);
                     if !text.trim().is_empty() {
@@ -10275,7 +10284,8 @@ impl<'a> CppParser<'a> {
                     }
                     // 记录错误但继续解析, 跳过无法解析的成员到下一个
                     // `;` 或 `}` (与 parse_top_level 容错一致).
-                    self.diags.push(e.to_diag(&self.file));
+                    self.diags
+                        .push(e.to_diag(crate::diagnostics::file_name(self.file)));
                     self.skip_to_member_end();
                     // 捕获跳过区域的原文, 保存为 Opaque 成员
                     let text = self.capture_src_text(member_start, self.lex.pos);
@@ -10637,7 +10647,8 @@ impl<'a> CppParser<'a> {
                     if e.is_fatal() {
                         return Err(e);
                     }
-                    self.diags.push(e.to_diag(&self.file));
+                    self.diags
+                        .push(e.to_diag(crate::diagnostics::file_name(self.file)));
                     self.skip_to_member_end();
                     // 捕获跳过区域的原文, 保存为 Opaque 成员
                     let text = self.capture_src_text(member_start, self.lex.pos);
@@ -21261,7 +21272,8 @@ impl<'a> CppParser<'a> {
                     if std::env::var_os("DCC_PARSE_DEBUG").is_some() {
                         eprintln!("[stmt-recover] {e:?}");
                     }
-                    self.diags.push(e.to_diag(&self.file));
+                    self.diags
+                        .push(e.to_diag(crate::diagnostics::file_name(self.file)));
                     // 跳过到语句边界 (`;` 或平衡括号后), 保持花括号配对
                     self.skip_to_stmt_boundary();
                     // 确保前进: 若 skip_to_stmt_boundary 未消耗任何 token
@@ -23172,7 +23184,7 @@ impl<'a> CppParser<'a> {
                     let label_span = label_spans
                         .get(i)
                         .cloned()
-                        .unwrap_or_else(|| Span::point(&self.file, 0, 0));
+                        .unwrap_or_else(|| Span::point(crate::diagnostics::file_name(self.file), 0, 0));
                     // 最后一个 case 之后即退出 switch, 不存在贯穿.
                     if i + 1 == n {
                         continue;

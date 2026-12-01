@@ -44255,7 +44255,7 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
                         .decls
                         .iter()
                         .filter_map(|d| match d {
-                            crate::ast::Decl::Func(f) => Some(f.name.name.clone()),
+                            crate::ast::Decl::Func(f) => Some(f.name.name.to_string()),
                             _ => None,
                         })
                         .collect::<Vec<_>>()
@@ -44304,7 +44304,7 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
                 .decls
                 .iter()
                 .filter_map(|d| match d {
-                    crate::ast::Decl::Func(f) => Some(f.name.name.clone()),
+                    crate::ast::Decl::Func(f) => Some(f.name.name.to_string()),
                     _ => None,
                 })
                 .collect::<Vec<_>>())
@@ -44321,7 +44321,7 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
                 .decls
                 .iter()
                 .filter_map(|d| match d {
-                    crate::ast::Decl::Func(f) => Some(f.name.name.clone()),
+                    crate::ast::Decl::Func(f) => Some(f.name.name.to_string()),
                     _ => None,
                 })
                 .collect::<Vec<_>>())
@@ -44346,7 +44346,7 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
                 .decls
                 .iter()
                 .filter_map(|d| match d {
-                    crate::ast::Decl::Func(f) => Some(f.name.name.clone()),
+                    crate::ast::Decl::Func(f) => Some(f.name.name.to_string()),
                     _ => None,
                 })
                 .collect::<Vec<_>>())
@@ -44376,7 +44376,7 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             .decls
             .iter()
             .filter_map(|d| match d {
-                crate::ast::Decl::Func(f) => Some(f.name.name.clone()),
+                crate::ast::Decl::Func(f) => Some(f.name.name.to_string()),
                 _ => None,
             })
             .collect())

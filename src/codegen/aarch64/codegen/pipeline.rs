@@ -106,13 +106,13 @@ impl Aarch64Codegen {
                 Decl::Func(f) => {
                     if let Some(ref label) = f.asm_label {
                         self.asm_label_map
-                            .insert(f.name.name.clone(), label.clone());
+                            .insert(f.name.name.to_string(), label.clone());
                     }
                 },
                 Decl::Var(v) => {
                     if let Some(ref label) = v.asm_label {
                         self.asm_label_map
-                            .insert(v.name.name.clone(), label.clone());
+                            .insert(v.name.name.to_string(), label.clone());
                     }
                 },
                 _ => {},
@@ -228,11 +228,11 @@ impl Aarch64Codegen {
             match decl {
                 Decl::StructDef(s) => {
                     self.aggregate_fields
-                        .insert(s.name.name.clone(), (Arc::new(s.fields.clone()), false));
+                        .insert(s.name.name.to_string(), (Arc::new(s.fields.clone()), false));
                 },
                 Decl::UnionDef(u) => {
                     self.aggregate_fields
-                        .insert(u.name.name.clone(), (Arc::new(u.fields.clone()), true));
+                        .insert(u.name.name.to_string(), (Arc::new(u.fields.clone()), true));
                 },
                 _ => {},
             }
@@ -520,7 +520,7 @@ impl Aarch64Codegen {
                     if let Some(&target_idx) = self.sym_index.get(alias_target) {
                         let target_sym = &self.symbols[target_idx as usize];
                         let alias_sym = ElfSym {
-                            name: f.name.name.clone(),
+                            name: f.name.name.to_string(),
                             section: target_sym.section,
                             value: target_sym.value,
                             size: target_sym.size,
@@ -529,7 +529,7 @@ impl Aarch64Codegen {
                             visibility: elf::STV_DEFAULT,
                         };
                         self.sym_index
-                            .insert(f.name.name.clone(), self.symbols.len() as u32);
+                            .insert(f.name.name.to_string(), self.symbols.len() as u32);
                         self.symbols.push(alias_sym);
                     }
                 }

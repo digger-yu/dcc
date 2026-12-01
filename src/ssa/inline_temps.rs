@@ -63,13 +63,17 @@ fn expr_nodes(expr: &Expr) -> usize {
                 n.saturating_add(expr_nodes(value))
             })
         },
-        Expr::AsmExpr {
-            outputs, inputs, ..
-        } => outputs
-            .iter()
-            .chain(inputs.iter())
-            .fold(1usize, |n, value| n.saturating_add(expr_nodes(value))),
-        Expr::Offsetof { indices, .. } => indices
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
+            outputs
+                .iter()
+                .chain(inputs.iter())
+                .fold(1usize, |n, value| n.saturating_add(expr_nodes(value)))
+        },
+        Expr::Offsetof { data, .. } => data
+            .indices
             .iter()
             .fold(1usize, |n, value| n.saturating_add(expr_nodes(value))),
         Expr::StmtExpr { block, .. } => usize::saturating_add(1, block.items.len()),

@@ -182,10 +182,10 @@ fn apply_profile_weights(prog: &mut crate::ast::Program, prof: &profile::Profile
             if f.body.is_none() {
                 continue;
             }
-            if hot.contains(&f.name.name) {
+            if hot.contains(f.name.name.as_str()) {
                 f.is_hot = true;
             }
-            if cold.contains(&f.name.name) {
+            if cold.contains(f.name.name.as_str()) {
                 f.is_cold = true;
             }
         }
@@ -4398,7 +4398,7 @@ pub(crate) fn remap_span(span: &mut crate::diagnostics::Span, line_map: &[LineSp
     if let Some(ls) = idx.checked_sub(1).and_then(|i| line_map.get(i)) {
         // 严格命中: line 落在 [out_start, out_start + count) 内
         if line < ls.out_start + ls.count {
-            span.file = std::sync::Arc::from(ls.file.as_str());
+            span.file_id = crate::diagnostics::intern_file(ls.file.as_str());
             span.line = ls.src_start + (line - ls.out_start);
             return;
         }
@@ -4409,7 +4409,7 @@ pub(crate) fn remap_span(span: &mut crate::diagnostics::Span, line_map: &[LineSp
         // EOF 诊断回退到更早的行 (避免 e0002 回归). 下游 enrich_diags 的 clamp 仍
         // 作为第二道防线 (磁盘行数口径); 此处钳制还能兜底「磁盘文件不可得
         // (total==0, 不 clamp)」的情形, 否则 d.span.line 会残留输出行号.
-        span.file = std::sync::Arc::from(ls.file.as_str());
+        span.file_id = crate::diagnostics::intern_file(ls.file.as_str());
         let over = line.saturating_sub(ls.out_start);
         span.line = ls.src_start + over.min(ls.count.saturating_sub(1));
         return;
@@ -4417,7 +4417,7 @@ pub(crate) fn remap_span(span: &mut crate::diagnostics::Span, line_map: &[LineSp
     // line 小于 line_map[0].out_start: 预处理输出起始的预写入行,
     // 尝试用第一个区间的文件 (通常是首个 -include 头).
     if let Some(first) = line_map.first() {
-        span.file = std::sync::Arc::from(first.file.as_str());
+        span.file_id = crate::diagnostics::intern_file(first.file.as_str());
         span.line = first.src_start.max(1);
     }
 }
@@ -4517,8 +4517,8 @@ fn collect_offload_section(
             for (triple, arch) in &archs {
                 section.add_entry(OffloadEntry {
                     kind,
-                    func: f.name.name.clone(),
-                    file: sp.file.to_string(),
+                    func: f.name.name.to_string(),
+                    file: sp.file().to_string(),
                     line: sp.line,
                     col: sp.col,
                     device_triple: triple.clone(),
@@ -4544,7 +4544,7 @@ fn collect_offload_section(
                 remap_span(&mut sp, line_map);
                 let mut end_sp = body.span.clone();
                 remap_span(&mut end_sp, line_map);
-                Some((f.name.name.clone(), sp.file.to_string(), sp.line, end_sp.line))
+                Some((f.name.name.to_string(), sp.file().to_string(), sp.line, end_sp.line))
             })
             .collect();
         let triples: Vec<String> = if offload.target_triples.is_empty() {

@@ -2292,7 +2292,7 @@ impl Codegen {
                         &Expr::AddrOf {
                             e: Box::new(arg.clone()),
                             span: Span {
-                                file: std::sync::Arc::from(""),
+                                file_id: crate::diagnostics::intern_file(""),
                                 line: 0,
                                 col: 0,
                                 len: 0,
@@ -2330,7 +2330,7 @@ impl Codegen {
                         &Expr::AddrOf {
                             e: Box::new(var_arg.clone()),
                             span: Span {
-                                file: std::sync::Arc::from(""),
+                                file_id: crate::diagnostics::intern_file(""),
                                 line: 0,
                                 col: 0,
                                 len: 0,
@@ -2418,7 +2418,7 @@ impl Codegen {
                         &Expr::AddrOf {
                             e: Box::new(var_arg.clone()),
                             span: Span {
-                                file: std::sync::Arc::from(""),
+                                file_id: crate::diagnostics::intern_file(""),
                                 line: 0,
                                 col: 0,
                                 len: 0,
@@ -9045,7 +9045,8 @@ impl Codegen {
         };
         if let Expr::Ident { name, .. } = inner {
             // 局部优先: 同名局部函数指针变量不得被当成全局函数符号取址。
-            if self.labels.contains_key(&name.name) || self.is_global_not_local(&name.name) {
+            if self.labels.contains_key(name.name.as_str()) || self.is_global_not_local(&name.name)
+            {
                 self.emit_func_addr(dst, &name.name);
                 return;
             }

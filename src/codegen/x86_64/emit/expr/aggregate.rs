@@ -675,8 +675,10 @@ impl Codegen {
             // 求值路径、由 `gen_expr_call` 走间接调用 —— 否则发出 `call f3` 而
             // `f3` 是个局部变量, 链接期 `undefined reference to 'f3'` (实测
             // `struct S3 (*f3)(void) = mk3; x3 = f3();`)。
-            let callee_fn_sym: Option<&String> = match callee.as_ref() {
-                Expr::Ident { name, .. } if !self.is_fn_pointer_var(&name.name) => Some(&name.name),
+            let callee_fn_sym: Option<&str> = match callee.as_ref() {
+                Expr::Ident { name, .. } if !self.is_fn_pointer_var(&name.name) => {
+                    Some(name.name.as_str())
+                },
                 _ => None,
             };
             if complex_needs_component_convert {
@@ -885,7 +887,7 @@ impl Codegen {
                     // 统一走 `is_global_not_local`。
                     if self.is_global_not_local(&src_name.name) {
                         self.emit_global_addr(6, &src_name.name); // rsi = 全局变量地址
-                    } else if let Some(&off) = self.vla_offsets.get(&src_name.name) {
+                    } else if let Some(&off) = self.vla_offsets.get(src_name.name.as_str()) {
                         // VM struct/VLA 变量: 源地址 = 数据区基址槽
                         self.load_stack(6, off);
                     } else {
@@ -1528,7 +1530,7 @@ impl Codegen {
                 },
                 other => other,
             };
-            self.gen_aggregate_assign_to(&AggDst::Global(v.name.name.clone()), &v.ty, src);
+            self.gen_aggregate_assign_to(&AggDst::Global(v.name.name.to_string()), &v.ty, src);
             return;
         }
         // 标量: `gen_expr` 后 rax 就是数据。
@@ -1647,42 +1649,40 @@ impl Codegen {
                 let mut covered = 0usize;
                 for (i, item) in inits.iter().enumerate() {
                     // GNU 范围设计符 [first ... last]: 范围内每个元素写同一值
-                    if let InitItem::Designated {
-                        designator: Designator::Range(first, last),
-                        value,
-                    } = item
-                    {
-                        let (Ok(f), Ok(l)) = (const_eval::eval(first), const_eval::eval(last))
-                        else {
-                            continue;
-                        };
-                        let (f, l) = (f as usize, l as usize);
-                        if l < f {
+                    if let InitItem::Designated { designator, value } = item {
+                        if let Designator::Range(first, last) = &**designator {
+                            let (Ok(f), Ok(l)) = (const_eval::eval(first), const_eval::eval(last))
+                            else {
+                                continue;
+                            };
+                            let (f, l) = (f as usize, l as usize);
+                            if l < f {
+                                continue;
+                            }
+                            let mut k = f;
+                            while k <= l {
+                                self.gen_expr(value, Self::EVAL_BASE);
+                                if matches!(
+                                    &elem_ty.base,
+                                    Type::Float | Type::Double | Type::LongDouble | Type::Float128
+                                ) {
+                                    self.emit_scalar_to_xmm0_if_needed(value, &elem_ty.base);
+                                }
+                                let off = base + (k * elem_size) as i64;
+                                if matches!(&elem_ty.base, Type::Float) {
+                                    self.store_xmm32_stack(0, off);
+                                } else if matches!(&elem_ty.base, Type::Double | Type::LongDouble) {
+                                    self.store_xmm64_stack(0, off);
+                                } else if matches!(&elem_ty.base, Type::Float128) {
+                                    self.store_xmm128_stack(0, off);
+                                } else {
+                                    self.emit_store(0, off, elem_size);
+                                }
+                                covered = covered.max(k + 1);
+                                k += 1;
+                            }
                             continue;
                         }
-                        let mut k = f;
-                        while k <= l {
-                            self.gen_expr(value, Self::EVAL_BASE);
-                            if matches!(
-                                &elem_ty.base,
-                                Type::Float | Type::Double | Type::LongDouble | Type::Float128
-                            ) {
-                                self.emit_scalar_to_xmm0_if_needed(value, &elem_ty.base);
-                            }
-                            let off = base + (k * elem_size) as i64;
-                            if matches!(&elem_ty.base, Type::Float) {
-                                self.store_xmm32_stack(0, off);
-                            } else if matches!(&elem_ty.base, Type::Double | Type::LongDouble) {
-                                self.store_xmm64_stack(0, off);
-                            } else if matches!(&elem_ty.base, Type::Float128) {
-                                self.store_xmm128_stack(0, off);
-                            } else {
-                                self.emit_store(0, off, elem_size);
-                            }
-                            covered = covered.max(k + 1);
-                            k += 1;
-                        }
-                        continue;
                     }
                     let (_idx, value) = match item {
                         InitItem::Expr(e) => (i, e),
@@ -2491,7 +2491,7 @@ impl Codegen {
                             let mut src_addr_ok = false;
                             if let Expr::Ident { name: src_name, .. } = value {
                                 if let Some(src_off) =
-                                    self.var_map.get(&src_name.name).map(|(o, _)| *o)
+                                    self.var_map.get(src_name.name.as_str()).map(|(o, _)| *o)
                                 {
                                     // rdi = 目标地址
                                     self.emit_lea_r13(7, store_off); // rdi = dest

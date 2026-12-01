@@ -133,13 +133,15 @@ impl ArmCodegen {
             match decl {
                 Decl::StructDef(s) => {
                     self.aggregate_fields.insert(
-                        s.name.name.clone(),
+                        s.name.name.to_string(),
                         (std::sync::Arc::new(s.fields.clone()), false),
                     );
                 },
                 Decl::UnionDef(u) => {
-                    self.aggregate_fields
-                        .insert(u.name.name.clone(), (std::sync::Arc::new(u.fields.clone()), true));
+                    self.aggregate_fields.insert(
+                        u.name.name.to_string(),
+                        (std::sync::Arc::new(u.fields.clone()), true),
+                    );
                 },
                 _ => {},
             }
@@ -194,7 +196,7 @@ impl ArmCodegen {
                     if let Some(&target_idx) = self.sym_index.get(alias_target) {
                         let target_sym = &self.symbols[target_idx as usize];
                         let alias_sym = ElfSym {
-                            name: f.name.name.clone(),
+                            name: f.name.name.to_string(),
                             section: target_sym.section,
                             value: target_sym.value,
                             size: target_sym.size,
@@ -203,7 +205,7 @@ impl ArmCodegen {
                             visibility: 0,
                         };
                         self.sym_index
-                            .insert(f.name.name.clone(), self.symbols.len() as u32);
+                            .insert(f.name.name.to_string(), self.symbols.len() as u32);
                         self.symbols.push(alias_sym);
                     }
                 }
@@ -274,7 +276,7 @@ impl ArmCodegen {
             self.gen_function(
                 func,
                 prog.decls.iter().find_map(|d| match d {
-                    Decl::Func(f) if f.name.name == func.name => Some(f),
+                    Decl::Func(f) if f.name.name == func.name => Some(f.as_ref()),
                     _ => None,
                 }),
             );
@@ -380,7 +382,7 @@ impl ArmCodegen {
                 continue;
             }
             let ast = module.source().decls.iter().find_map(|d| match d {
-                Decl::Func(f) if f.name.name == func.name => Some(f),
+                Decl::Func(f) if f.name.name == func.name => Some(f.as_ref()),
                 _ => None,
             });
             self.gen_function(func, ast);

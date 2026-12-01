@@ -252,7 +252,7 @@ fn d789_residual_alignas_households_are_documented() {
     let s = include_str!("../parser.rs");
     assert!(s.contains("D789"), "D789 residual: the fix must record its scope in the parser");
     assert!(
-        !s.contains("self.var_alignments.insert(v.name.name.clone(), eff);"),
+        !s.contains("self.var_alignments.insert(v.name.name.to_string(), eff);"),
         "D789 residual: the flat overwrite-by-name write must not come back"
     );
 }
@@ -1800,7 +1800,7 @@ fn d790_typedef_alignment_has_one_writer_and_one_reader() {
         "D790: typedef names need their own alignment side table"
     );
     assert!(
-        s.contains("self.typedef_alignments.insert(name.name.clone(), a);"),
+        s.contains("self.typedef_alignments.insert(name.name.to_string(), a);"),
         "D790: the attribute after the typedef name must be recorded"
     );
     assert!(

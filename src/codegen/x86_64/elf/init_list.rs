@@ -165,18 +165,18 @@ impl Codegen {
                 let inits = if inits.iter().any(|it| {
                     matches!(
                         it,
-                        InitItem::Designated {
-                            designator: Designator::Chain(ch),
-                            ..
-                        } if matches!(ch.first(), Some(Designator::Range(_, _)))
+                        InitItem::Designated { designator, .. }
+                            if matches!(designator.as_ref(), Designator::Chain(ch) if matches!(ch.first(), Some(Designator::Range(_, _))))
                     )
                 }) {
                     let mut out: Vec<InitItem> = Vec::with_capacity(inits.len());
                     for it in inits {
-                        let InitItem::Designated {
-                            designator: Designator::Chain(ch),
-                            value,
-                        } = it
+                        let InitItem::Designated { designator, value } = it
+                        else {
+                            out.push(it.clone());
+                            continue;
+                        };
+                        let Designator::Chain(ch) = &**designator
                         else {
                             out.push(it.clone());
                             continue;
@@ -202,7 +202,7 @@ impl Codegen {
                                 ty: Type::Int,
                             });
                             out.push(InitItem::Designated {
-                                designator: Designator::Chain(sub),
+                                designator: Box::new(Designator::Chain(sub)),
                                 value: value.clone(),
                             });
                         }
@@ -214,45 +214,44 @@ impl Codegen {
                 };
                 for (i, item) in inits.iter().enumerate() {
                     // GNU 范围设计符 [first ... last]: 范围内每个元素写同一值
-                    if let InitItem::Designated {
-                        designator: Designator::Range(first, last),
-                        value,
-                    } = item
-                    {
-                        let (Ok(f), Ok(l)) = (const_eval::eval(first), const_eval::eval(last))
-                        else {
-                            continue;
-                        };
-                        let (f, l) = (f as usize, l as usize);
-                        if l < f {
-                            continue;
-                        }
-                        let mut k = f;
-                        while k <= l {
-                            while data.len() < k * elem_size {
-                                data.push(0);
-                            }
-                            let elem_rel = rel.map(|(base, sec)| (base + data.len() as u64, sec));
-                            // 元素值编码走与普通元素同一个入口：范围设计符只是
-                            // 「同一个值写到多个下标」，不该有自己的一套编码
-                            // （内联标量编码把聚合值写成全 0）。
-                            let Some(elem_data) = self.encode_array_elem(
-                                &elem_ty.base,
-                                value,
-                                elem_rel,
-                                elem_size,
-                                rodata_slots,
-                            ) else {
-                                break;
+                    if let InitItem::Designated { designator, value } = item {
+                        if let Designator::Range(first, last) = &**designator {
+                            let (Ok(f), Ok(l)) = (const_eval::eval(first), const_eval::eval(last))
+                            else {
+                                continue;
                             };
-                            data.extend_from_slice(&elem_data);
-                            // 编码短于元素宽度时补齐，否则下一个 k 的起点错位
-                            if data.len() < (k + 1) * elem_size {
-                                data.resize((k + 1) * elem_size, 0);
+                            let (f, l) = (f as usize, l as usize);
+                            if l < f {
+                                continue;
                             }
-                            k += 1;
+                            let mut k = f;
+                            while k <= l {
+                                while data.len() < k * elem_size {
+                                    data.push(0);
+                                }
+                                let elem_rel =
+                                    rel.map(|(base, sec)| (base + data.len() as u64, sec));
+                                // 元素值编码走与普通元素同一个入口：范围设计符只是
+                                // 「同一个值写到多个下标」，不该有自己的一套编码
+                                // （内联标量编码把聚合值写成全 0）。
+                                let Some(elem_data) = self.encode_array_elem(
+                                    &elem_ty.base,
+                                    value,
+                                    elem_rel,
+                                    elem_size,
+                                    rodata_slots,
+                                ) else {
+                                    break;
+                                };
+                                data.extend_from_slice(&elem_data);
+                                // 编码短于元素宽度时补齐，否则下一个 k 的起点错位
+                                if data.len() < (k + 1) * elem_size {
+                                    data.resize((k + 1) * elem_size, 0);
+                                }
+                                k += 1;
+                            }
+                            continue;
                         }
-                        continue;
                     }
                     // 目标字节偏移: 仅 designated 项有; 元素字节按它写 (而非无脑
                     // append), 以支持乱序/前跳后又回退的设计符 (pr69714:
@@ -382,12 +381,12 @@ impl Codegen {
                             // 这个形状，最终链接报 R_X86_64_32 截断。
                             // 链式设计符（`.a.b = …`）的 next subobject 在同一父对象内，
                             // 顶层 field_idx 不能简单 +1，这里保持旧行为不动。
-                            if let Designator::Field(name) = designator {
+                            if let Designator::Field(name) = &**designator {
                                 if let Type::Struct(_, fs, _, _, _)
                                 | Type::Union(_, fs, _, false, _) = ty
                                 {
                                     if let Some(idx) =
-                                        fs.iter().position(|f| f.name.as_str() == name.name)
+                                        fs.iter().position(|f| *f.name.as_str() == *name.name)
                                     {
                                         field_idx = idx + 1;
                                     }
@@ -923,7 +922,7 @@ mod tests {
         for d in prog.decls {
             if let Decl::Var(v) = d {
                 if v.name.name == want {
-                    return v;
+                    return *v;
                 }
             }
         }

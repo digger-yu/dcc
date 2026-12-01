@@ -30,22 +30,66 @@ struct Point {
 }
 
 /// 干涉表：`ssa 名 → 与它同时活着的 SSA 名`（对称按构造保证）。
+///
+/// P4：内部改成**密集 id + 位集**。旧形态是 `HashMap<String, BTreeSet<String>>`，
+/// `ranges_disjoint` 对每对版本要做两次哈希查找加一次 O(log n) 的字符串比较；
+/// 现在每个名字查一次 id，之后是 O(1) 位测试。对外 API 仍是 `&str`/`&[String]`，
+/// 调用点不用改，避免把压测与诊断代码一并拖进重构。
 #[derive(Debug, Clone, Default)]
 pub struct Interference {
-    conflicts: HashMap<String, BTreeSet<String>>,
+    /// 名字 → 密集 id。
+    ids: HashMap<String, usize>,
+    /// id → 名字（诊断与测试用）。
+    names: Vec<String>,
+    /// 每 id 一行的邻接位集，行宽 = `ceil(names.len()/64)`。
+    conflicts: Vec<Vec<u64>>,
 }
 
+/// 未在表里出现过的名字用的哨兵 id。语义上它与任何名字都不干涉，
+/// 但与**自己**干涉 —— 这与旧实现里 `interferes(a, a) == true` 一致。
+const UNKNOWN_ID: usize = usize::MAX;
+
 impl Interference {
-    pub fn conflicts_of(&self, ssa_name: &str) -> &BTreeSet<String> {
-        static EMPTY: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
-        self.conflicts
-            .get(ssa_name)
-            .unwrap_or(EMPTY.get_or_init(BTreeSet::new))
+    #[inline]
+    fn id_of(&self, s: &str) -> usize {
+        self.ids.get(s).copied().unwrap_or(UNKNOWN_ID)
+    }
+
+    #[inline]
+    fn conflict(&self, i: usize, j: usize) -> bool {
+        if i == j {
+            return true; // 同名必冲突（旧实现的 `a == b` 快路径）
+        }
+        if i == UNKNOWN_ID || j == UNKNOWN_ID {
+            return false;
+        }
+        self.conflicts[i][j / 64] & (1u64 << (j % 64)) != 0
+    }
+
+    /// 某个名字冲突集里的全部名字（按名字序，诊断/测试用）。
+    pub fn conflicts_with(&self, ssa_name: &str) -> Vec<&str> {
+        let i = self.id_of(ssa_name);
+        if i == UNKNOWN_ID {
+            return Vec::new();
+        }
+        self.conflicts[i]
+            .iter()
+            .enumerate()
+            .flat_map(|(w, bits)| {
+                (0..64).filter_map(move |b| {
+                    if bits & (1u64 << b) == 0 {
+                        return None;
+                    }
+                    let j = w * 64 + b;
+                    self.names.get(j).map(|s| s.as_str())
+                })
+            })
+            .collect()
     }
 
     /// 两个 SSA 名是否同时活着。`a == b` 返回 true（自己与自己当然共用不了两个号）。
     pub fn interferes(&self, a: &str, b: &str) -> bool {
-        a == b || self.conflicts_of(a).contains(b)
+        self.conflict(self.id_of(a), self.id_of(b))
     }
 
     /// 两个基名之间是否存在**一对不冲突的版本**。这是个**弱**判据：它只回答「两者能否
@@ -54,7 +98,9 @@ impl Interference {
     /// （见的订正）。它仍然有用：回答「同基名的不同版本能不能拿到不同的家」，
     /// 那件事确实只需一对不重叠的版本 + 分裂成两个真局部。
     pub fn bases_have_disjoint_pair(&self, a: &[String], b: &[String]) -> bool {
-        a.iter().any(|x| b.iter().any(|y| !self.interferes(x, y)))
+        let ai: Vec<usize> = a.iter().map(|s| self.id_of(s)).collect();
+        let bi: Vec<usize> = b.iter().map(|s| self.id_of(s)).collect();
+        ai.iter().any(|&x| bi.iter().any(|&y| !self.conflict(x, y)))
     }
 
     /// **共用一个号的真正条件**：两边的全部版本两两都不干涉（∀，不是 ∃）。
@@ -63,7 +109,10 @@ impl Interference {
     /// 它任一版本与对方任一版本同时活着，共用就会覆盖其中一个 —— 那正是 实测过的
     /// `c16`/`c32` 共用 %rbx 导致 -O2 rc=3 的形状。
     pub fn ranges_disjoint(&self, a: &[String], b: &[String]) -> bool {
-        a.iter().all(|x| b.iter().all(|y| !self.interferes(x, y)))
+        // 名字 → id 每边只查一次；内层是纯位测试，不再做字符串比较。
+        let ai: Vec<usize> = a.iter().map(|s| self.id_of(s)).collect();
+        let bi: Vec<usize> = b.iter().map(|s| self.id_of(s)).collect();
+        ai.iter().all(|&x| bi.iter().all(|&y| !self.conflict(x, y)))
     }
 }
 
@@ -327,26 +376,49 @@ pub fn compute(func: &Function) -> Interference {
         }
     }
 
-    let mut out = Interference::default();
+    // P4：先给全部 SSA 名编密集 id，再按 id 登记位集。旧实现是一边遍历一边
+    // `entry(name).or_default()`，每次比对都要走字符串哈希 + BTreeSet 查找。
+    let mut all_names: BTreeSet<&str> = BTreeSet::new();
+    for pts in &points {
+        for p in pts {
+            if let Some(d) = &p.def {
+                all_names.insert(d.as_str());
+            }
+            for u in &p.uses {
+                all_names.insert(u.as_str());
+            }
+        }
+    }
+    let names: Vec<String> = all_names.iter().map(|s| (*s).to_string()).collect();
+    let ids: HashMap<String, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.clone(), i))
+        .collect();
+    let words = names.len().div_ceil(64);
+    let mut out = Interference {
+        ids,
+        names,
+        conflicts: vec![vec![0u64; words]; all_names.len()],
+    };
     for bi in 0..n {
         let mut live = live_after[bi].clone();
         for pt in points[bi].iter().rev() {
             if let Some(def) = &pt.def {
                 // 定义点的冲突集 = 这之后还活着的 + 本点自己读的（读完才死）
+                let di = out.id_of(def);
                 let mut cf = live.clone();
                 for u in &pt.uses {
                     cf.insert(u.clone());
                 }
                 cf.remove(def);
                 for o in cf.iter() {
-                    out.conflicts
-                        .entry(def.clone())
-                        .or_default()
-                        .insert(o.clone());
-                    out.conflicts
-                        .entry(o.clone())
-                        .or_default()
-                        .insert(def.clone());
+                    let oi = out.id_of(o);
+                    if di == UNKNOWN_ID || oi == UNKNOWN_ID {
+                        continue;
+                    }
+                    out.conflicts[di][oi / 64] |= 1u64 << (oi % 64);
+                    out.conflicts[oi][di / 64] |= 1u64 << (di % 64);
                 }
             }
             // 走到这点之前：读让它活起来，写让它在此之前不存在
@@ -511,7 +583,11 @@ mod tests {
         // 不要求「任意两版本都冲突」：活区长度本来就不同，那样断言是错的（本轮踩过）。
         let carried = acc
             .iter()
-            .filter(|a| iv.conflicts_of(a).iter().any(|o| i.iter().any(|x| x == o)))
+            .filter(|a| {
+                iv.conflicts_with(a)
+                    .iter()
+                    .any(|o| i.iter().any(|x| x == o))
+            })
             .count();
         assert!(
             carried >= 2,
@@ -652,9 +728,9 @@ mod tests {
             ssa_of("long s(long n){long acc=0;for(long i=0;i<n;i++)acc+=i*2;return acc;}", "s");
         let iv = compute(&func);
         let mut broken = Vec::new();
-        for (name, set) in &iv.conflicts {
-            for other in set {
-                if !iv.conflicts_of(other).contains(name) {
+        for name in &iv.names {
+            for other in iv.conflicts_with(name) {
+                if !iv.interferes(other, name) {
                     broken.push(format!("{name} -> {other}"));
                 }
             }

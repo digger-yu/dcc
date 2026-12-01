@@ -14,14 +14,14 @@ impl Aarch64Codegen {
                 self.load_float_s0(c.as_f64() as f32)
             },
             Expr::Ident { name, .. } => {
-                if let Some(&off) = self.locals.get(&name.name) {
+                if let Some(&off) = self.locals.get(name.name.as_str()) {
                     self.load_w0(off);
                     // 整数提升: char/short → int
                     let ty = expr.ty();
                     if ty.is_int() {
                         self.gen_int_promote(&ty);
                     }
-                } else if self.global_rodata.contains_key(&name.name) {
+                } else if self.global_rodata.contains_key(name.name.as_str()) {
                     self.load_global_addr_w0(&name.name);
                 } else {
                     self.mov_w0_imm(0);
@@ -91,19 +91,19 @@ impl Aarch64Codegen {
                     self.emit_bl_to(&name.name);
                 }
             },
-            Expr::AsmExpr {
-                asm_str,
-                outputs,
-                output_names,
-                output_constraints,
-                inputs,
-                input_names,
-                input_constraints,
-                clobbers,
-                volatile,
-                span,
-                ..
-            } => {
+            Expr::AsmExpr { data, span, .. } => {
+                let crate::ast::AsmPayload {
+                    asm_str,
+                    outputs,
+                    output_names,
+                    output_constraints,
+                    inputs,
+                    input_names,
+                    input_constraints,
+                    clobbers,
+                    volatile,
+                    ..
+                } = &**data;
                 self.emit_inline_asm(
                     asm_str,
                     outputs,
@@ -113,7 +113,7 @@ impl Aarch64Codegen {
                     input_names,
                     input_constraints,
                     clobbers,
-                    &span.file,
+                    span.file(),
                     span.line,
                     *volatile,
                 );

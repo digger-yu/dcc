@@ -280,7 +280,7 @@ impl CppTok {
 #[derive(Clone)]
 pub struct CppLexer<'a> {
     pub src: &'a [u8],
-    pub file: Arc<str>,
+    pub file: crate::diagnostics::FileId,
     pub pos: usize,
     pub line: u32,
     pub col: u32,
@@ -290,7 +290,7 @@ impl<'a> CppLexer<'a> {
     pub fn new(src: &'a [u8], file: &str) -> Self {
         Self {
             src,
-            file: Arc::from(file),
+            file: crate::diagnostics::intern_file(file),
             pos: 0,
             line: 1,
             col: 1,
@@ -305,7 +305,7 @@ impl<'a> CppLexer<'a> {
     /// span 指向它后面的空白), 与 C 端诊断位置不一致。
     fn mk_span(&self, len: u32) -> Span {
         Span {
-            file: self.file.clone(),
+            file_id: self.file,
             line: self.line,
             col: self.col.saturating_sub(len),
             len,
@@ -455,7 +455,7 @@ impl<'a> CppLexer<'a> {
             {
                 let full_len = (after + 1 - content_start) as u32;
                 let span = Span {
-                    file: self.file.clone(),
+                    file_id: self.file,
                     line: self.line,
                     col: self.col.saturating_sub(full_len),
                     len: full_len,

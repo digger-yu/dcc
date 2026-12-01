@@ -309,10 +309,10 @@ mod tests {
     #[test]
     fn decl_alloc_and_get() {
         let mut pool = NodePool::default();
-        let d = Decl::Var(VarDecl {
+        let d = Decl::Var(Box::new(VarDecl {
             ty: Type::Int,
             name: Ident {
-                name: "x".to_string(),
+                name: "x".to_string().into(),
                 span: dummy_span(),
             },
             init: None,
@@ -337,7 +337,7 @@ mod tests {
             addr_space: crate::ast::AddrSpace::None,
             tls_model: None,
             asm_label: None,
-        });
+        }));
         let h = pool.alloc_decl(d.clone());
         let got = pool.get_decl(h);
         // Decl 不实现 PartialEq, 用字段访问验证.

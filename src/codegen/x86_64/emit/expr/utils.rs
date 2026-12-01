@@ -1520,8 +1520,8 @@ impl Codegen {
             },
             Err(_) => {},
         }
-        if let Expr::Offsetof { ty, member, .. } = expr {
-            return Some(Self::compute_offset(ty, member).to_string());
+        if let Expr::Offsetof { ty, data, .. } = expr {
+            return Some(Self::compute_offset(ty, &data.member).to_string());
         }
         None
     }
@@ -1996,8 +1996,8 @@ impl Codegen {
     ) -> Option<(String, i64)> {
         match e {
             Expr::Ident { name, .. } => {
-                if globals.contains_key(&name.name) {
-                    Some((name.name.clone(), 0))
+                if globals.contains_key(name.name.as_str()) {
+                    Some((name.name.to_string(), 0))
                 } else {
                     None
                 }
@@ -2033,14 +2033,14 @@ impl Codegen {
                         let is_union = matches!(struct_ty, Type::Union(_, _, _, _, _));
                         for f in fields.iter() {
                             if is_union {
-                                if f.name == field.name {
+                                if *f.name == *field.name {
                                     cur = 0;
                                     break;
                                 }
                             } else {
                                 let f_align = f.ty.align() as i64;
                                 cur = (cur + f_align - 1) & !(f_align - 1);
-                                if f.name == field.name {
+                                if *f.name == *field.name {
                                     break;
                                 }
                                 cur += f.ty.size() as i64;
@@ -2141,10 +2141,10 @@ impl Codegen {
         }
     }
     fn expr_src_pos(&self, span: &crate::diagnostics::Span) -> (String, u32, u32) {
-        let fallback_file = if span.file.is_empty() {
+        let fallback_file = if span.file().is_empty() {
             self.source_name.clone()
         } else {
-            span.file.to_string()
+            span.file().to_string()
         };
         let line = span.line;
         if line == 0 || self.line_map.is_empty() {
@@ -2185,7 +2185,7 @@ impl Codegen {
         let mut cur = e;
         loop {
             match cur {
-                Expr::LabelAddr { label, .. } => return Some(label.name.clone()),
+                Expr::LabelAddr { label, .. } => return Some(label.name.to_string()),
                 Expr::Cast { e: inner, .. } => cur = inner.as_ref(),
                 _ => return None,
             }
@@ -2412,7 +2412,7 @@ impl Codegen {
                 let field_off = match expr.ty() {
                     Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => fields
                         .iter()
-                        .find(|f| f.name == field.name)
+                        .find(|f| *f.name == *field.name)
                         .map(|f| f.offset as i64)?,
                     _ => return None,
                 };
@@ -2640,12 +2640,12 @@ impl Codegen {
     pub(crate) fn resolve_complete_struct_ty(&self, ty: Type) -> Type {
         match &ty {
             Type::Struct(name, fields, _, _, _) if fields.is_empty() => {
-                if let Some(complete_ty) = self.complete_struct_types.get(name) {
+                if let Some(complete_ty) = self.complete_struct_types.get(name.as_str()) {
                     return complete_ty.clone();
                 }
             },
             Type::Union(name, fields, _, _, _) if fields.is_empty() => {
-                if let Some(complete_ty) = self.complete_struct_types.get(name) {
+                if let Some(complete_ty) = self.complete_struct_types.get(name.as_str()) {
                     return complete_ty.clone();
                 }
             },
@@ -2816,8 +2816,8 @@ impl Codegen {
                 ..
             } => {
                 init.as_ref().is_some_and(|s| Self::cold_outline_blocked(s))
-                    || cond.as_ref().is_some_and(Self::expr_may_hold_asm)
-                    || step.as_ref().is_some_and(Self::expr_may_hold_asm)
+                    || cond.as_deref().is_some_and(Self::expr_may_hold_asm)
+                    || step.as_deref().is_some_and(Self::expr_may_hold_asm)
                     || Self::cold_outline_blocked(body)
             },
             Stmt::Block { b, .. } => b.items.iter().any(|it| match it {

@@ -75,7 +75,7 @@ fn key(e: &Expr) -> Option<String> {
     match e {
         Expr::Int { v, .. } => Some(format!("#{v}")),
         Expr::Char { v, .. } => Some(format!("#c{v}")),
-        Expr::Ident { name, .. } => Some(name.name.clone()),
+        Expr::Ident { name, .. } => Some(name.name.to_string()),
         Expr::Member {
             expr,
             field,
@@ -133,7 +133,7 @@ fn walk_items(items: &mut Vec<BlockItem>, env: &mut Env) -> bool {
                 if let Some(init) = v.init.as_mut() {
                     changed |= walk_expr(init, env);
                     if let Some(rk) = key(init) {
-                        env.insert(v.name.name.clone(), rk);
+                        env.insert(v.name.name.to_string(), rk);
                     }
                 }
             },
@@ -392,9 +392,10 @@ fn walk_expr(e: &mut Expr, env: &mut Env) -> bool {
         // 内联 asm 的输出是「不可见」的写：`"=r"(x)` 直接改 x、`"+m"(*p)` 写穿
         // 内存。旧实现落到 `_ => false`，事实会穿过 asm（`int r = 0; asm(.."=r"(r));
         // int a = r;` 里仍认为 a == 0）。
-        Expr::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &mut **data;
             let mut changed = false;
             for i in inputs.iter_mut() {
                 changed |= walk_expr(i, env);

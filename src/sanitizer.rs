@@ -642,7 +642,7 @@ fn build_inline_map(prog: &Program, ctx: &mut InstrumentCtx) {
     for decl in &prog.decls {
         if let Decl::Func(f) = decl {
             if (f.is_always_inline || f.is_flatten) && f.body.is_some() {
-                inline_set.insert(f.name.name.clone());
+                inline_set.insert(f.name.name.to_string());
             }
         }
     }
@@ -662,7 +662,7 @@ fn build_inline_map(prog: &Program, ctx: &mut InstrumentCtx) {
                     caller_count
                         .entry(callee.clone())
                         .or_default()
-                        .push(f.name.name.clone());
+                        .push(f.name.name.to_string());
                 }
             }
         }
@@ -766,7 +766,7 @@ fn collect_calls_in_expr(expr: &Expr, callees: &mut HashSet<String>) {
     match expr {
         Expr::Call { callee, args, .. } => {
             if let Expr::Ident { name, .. } = callee.as_ref() {
-                callees.insert(name.name.clone());
+                callees.insert(name.name.to_string());
             }
             for a in args {
                 collect_calls_in_expr(a, callees);
@@ -877,16 +877,16 @@ fn instrument_func(func: &mut FuncDecl, flags: SanitizerFlags, ctx: &mut Instrum
 
     // KCOV/Fuzzer 边覆盖:声明每函数 guard 计数器 + TU 全局索引数组
     // KCOV 合并: 内联函数复用调用者的 guard 数组, 不单独分配。
-    let func_name = func.name.name.clone();
+    let func_name = func.name.name.to_string();
     let is_inlined = ctx.inlined_funcs.contains(func_name.as_str());
     let (guard_var, func_guard_base) = if func_flags.needs_edge_coverage() {
         if is_inlined {
             // 内联函数: 复用调用者的 guard 数组
-            if let Some(caller) = ctx.inline_callers.get(&func_name).cloned() {
+            if let Some(caller) = ctx.inline_callers.get(func_name.as_str()).cloned() {
                 if let Some((arr, _base)) = ctx.func_guard_map.get(&caller).cloned() {
                     let inline_base = ctx.next_guard();
                     ctx.func_guard_map
-                        .insert(func_name, (arr.clone(), inline_base));
+                        .insert(func_name.to_string(), (arr.clone(), inline_base));
                     (Some(arr), inline_base)
                 } else {
                     // 调用者未找到 guard, 降级为独立分配
@@ -894,7 +894,8 @@ fn instrument_func(func: &mut FuncDecl, flags: SanitizerFlags, ctx: &mut Instrum
                     prologue.push(guard_array_decl(&name, &span));
                     let g = ctx.next_guard();
                     prologue.push(guard_init(&g, &span));
-                    ctx.func_guard_map.insert(func_name, (name.clone(), g));
+                    ctx.func_guard_map
+                        .insert(func_name.to_string(), (name.clone(), g));
                     (Some(name), g)
                 }
             } else {
@@ -902,7 +903,8 @@ fn instrument_func(func: &mut FuncDecl, flags: SanitizerFlags, ctx: &mut Instrum
                 prologue.push(guard_array_decl(&name, &span));
                 let g = ctx.next_guard();
                 prologue.push(guard_init(&g, &span));
-                ctx.func_guard_map.insert(func_name, (name.clone(), g));
+                ctx.func_guard_map
+                    .insert(func_name.to_string(), (name.clone(), g));
                 (Some(name), g)
             }
         } else {
@@ -910,7 +912,8 @@ fn instrument_func(func: &mut FuncDecl, flags: SanitizerFlags, ctx: &mut Instrum
             prologue.push(guard_array_decl(&name, &span));
             let g = ctx.next_guard();
             prologue.push(guard_init(&g, &span));
-            ctx.func_guard_map.insert(func_name, (name.clone(), g));
+            ctx.func_guard_map
+                .insert(func_name.to_string(), (name.clone(), g));
             (Some(name), g)
         }
     } else {
@@ -1314,7 +1317,7 @@ fn instrument_expr(
                 let inner_span = e.span();
                 let original_inner = e.as_ref().clone();
                 let check_expr =
-                    float_cast_check(Box::new(original_inner.clone()), cast_ty, &inner_span, ctx);
+                    float_cast_check(original_inner.clone(), cast_ty, &inner_span, ctx);
                 **e = Expr::Comma {
                     l: Box::new(check_expr),
                     r: Box::new(original_inner),
@@ -1763,7 +1766,7 @@ fn ubsan_field(name: &str, ty: Type, offset: usize) -> Field {
 }
 
 fn ubsan_anon_struct(fields: Vec<Field>, align: usize) -> Type {
-    Type::Struct(String::new(), Arc::new(fields), align, false, false)
+    Type::Struct(crate::symbol::Sym::EMPTY, Arc::new(fields), align, false, false)
 }
 
 fn ubsan_source_location_ty() -> Type {
@@ -1871,7 +1874,7 @@ fn ubsan_type_display_name(ty: &Type) -> String {
             if name.is_empty() {
                 "struct".into()
             } else {
-                name.clone()
+                name.to_string()
             }
         },
         other => ubsan_int_desc(other)
@@ -1882,7 +1885,7 @@ fn ubsan_type_display_name(ty: &Type) -> String {
 
 fn ubsan_ident(name: &str, span: &Span) -> Ident {
     Ident {
-        name: name.to_string(),
+        name: name.to_string().into(),
         span: span.clone(),
     }
 }
@@ -1906,7 +1909,7 @@ fn ubsan_zstr(s: &str, span: &Span) -> Expr {
 }
 
 fn ubsan_static_var(name: String, ty: Type, init: Expr, span: &Span) -> Decl {
-    Decl::Var(VarDecl {
+    Decl::Var(Box::new(VarDecl {
         ty,
         name: ubsan_ident(&name, span),
         init: Some(init),
@@ -1931,7 +1934,7 @@ fn ubsan_static_var(name: String, ty: Type, init: Expr, span: &Span) -> Decl {
         addr_space: crate::ast::AddrSpace::None,
         tls_model: None,
         asm_label: None,
-    })
+    }))
 }
 
 fn ubsan_location_init(span: &Span, line_map: &[crate::preproc::LineSpan]) -> InitItem {
@@ -1941,20 +1944,20 @@ fn ubsan_location_init(span: &Span, line_map: &[crate::preproc::LineSpan]) -> In
     crate::driver::remap_span(&mut located, line_map);
     let span = &located;
     InitItem::Designated {
-        designator: Designator::Field(ubsan_ident("location", span)),
+        designator: Box::new(Designator::Field(ubsan_ident("location", span))),
         value: Expr::InitList {
             ty: ubsan_source_location_ty(),
             inits: vec![
                 InitItem::Designated {
-                    designator: Designator::Field(ubsan_ident("file_name", span)),
-                    value: ubsan_zstr(&span.file, span),
+                    designator: Box::new(Designator::Field(ubsan_ident("file_name", span))),
+                    value: ubsan_zstr(span.file(), span),
                 },
                 InitItem::Designated {
-                    designator: Designator::Field(ubsan_ident("line", span)),
+                    designator: Box::new(Designator::Field(ubsan_ident("line", span))),
                     value: ubsan_int_expr(span.line as i128, Type::UInt, span),
                 },
                 InitItem::Designated {
-                    designator: Designator::Field(ubsan_ident("column", span)),
+                    designator: Box::new(Designator::Field(ubsan_ident("column", span))),
                     value: ubsan_int_expr(span.col as i128, Type::UInt, span),
                 },
             ],
@@ -1994,15 +1997,15 @@ fn ubsan_type_desc_var(ctx: &mut InstrumentCtx, ty: &Type, span: &Span) -> Strin
         ty: desc_ty.clone(),
         inits: vec![
             InitItem::Designated {
-                designator: Designator::Field(ubsan_ident("type_kind", span)),
+                designator: Box::new(Designator::Field(ubsan_ident("type_kind", span))),
                 value: ubsan_int_expr(kind as i128, Type::UShort, span),
             },
             InitItem::Designated {
-                designator: Designator::Field(ubsan_ident("type_info", span)),
+                designator: Box::new(Designator::Field(ubsan_ident("type_info", span))),
                 value: ubsan_int_expr(info as i128, Type::UShort, span),
             },
             InitItem::Designated {
-                designator: Designator::Field(ubsan_ident("type_name", span)),
+                designator: Box::new(Designator::Field(ubsan_ident("type_name", span))),
                 value: Expr::String {
                     data: zname,
                     span: span.clone(),
@@ -2037,7 +2040,12 @@ fn ubsan_pair_data_var(
     };
     let key = format!(
         "{}\0{}\0{}\0{}\0{}\0{}",
-        tag, span.file, span.line, span.col, lhs_name, rhs_name
+        tag,
+        span.file(),
+        span.line,
+        span.col,
+        lhs_name,
+        rhs_name
     );
     if let Some(v) = ctx.ubsan_data_objs.get(&key) {
         return v.clone();
@@ -2052,11 +2060,11 @@ fn ubsan_pair_data_var(
         inits: vec![
             ubsan_location_init(span, &ctx.line_map),
             InitItem::Designated {
-                designator: Designator::Field(ubsan_ident("lhs_type", span)),
+                designator: Box::new(Designator::Field(ubsan_ident("lhs_type", span))),
                 value: ubsan_addr_of_var(&lhs_desc, span),
             },
             InitItem::Designated {
-                designator: Designator::Field(ubsan_ident("rhs_type", span)),
+                designator: Box::new(Designator::Field(ubsan_ident("rhs_type", span))),
                 value: ubsan_addr_of_var(&rhs_desc, span),
             },
         ],
@@ -2075,7 +2083,7 @@ fn ubsan_overflow_data_var(ctx: &mut InstrumentCtx, tag: &str, ty: &Type, span: 
         Some((n, _, _)) => n.to_string(),
         None => ubsan_type_display_name(ty),
     };
-    let key = format!("{}\0{}\0{}\0{}\0{}", tag, span.file, span.line, span.col, type_name);
+    let key = format!("{}\0{}\0{}\0{}\0{}", tag, span.file(), span.line, span.col, type_name);
     if let Some(v) = ctx.ubsan_data_objs.get(&key) {
         return v.clone();
     }
@@ -2088,7 +2096,7 @@ fn ubsan_overflow_data_var(ctx: &mut InstrumentCtx, tag: &str, ty: &Type, span: 
         inits: vec![
             ubsan_location_init(span, &ctx.line_map),
             InitItem::Designated {
-                designator: Designator::Field(ubsan_ident("type", span)),
+                designator: Box::new(Designator::Field(ubsan_ident("type", span))),
                 value: ubsan_addr_of_var(&desc, span),
             },
         ],
@@ -2114,7 +2122,12 @@ fn ubsan_type_mismatch_data_var(
     };
     let key = format!(
         "tm\0{}\0{}\0{}\0{}\0{}\0{}",
-        span.file, span.line, span.col, type_name, log_align, check_kind
+        span.file(),
+        span.line,
+        span.col,
+        type_name,
+        log_align,
+        check_kind
     );
     if let Some(v) = ctx.ubsan_data_objs.get(&key) {
         return v.clone();
@@ -2128,15 +2141,15 @@ fn ubsan_type_mismatch_data_var(
         inits: vec![
             ubsan_location_init(span, &ctx.line_map),
             InitItem::Designated {
-                designator: Designator::Field(ubsan_ident("type", span)),
+                designator: Box::new(Designator::Field(ubsan_ident("type", span))),
                 value: ubsan_addr_of_var(&desc, span),
             },
             InitItem::Designated {
-                designator: Designator::Field(ubsan_ident("log_alignment", span)),
+                designator: Box::new(Designator::Field(ubsan_ident("log_alignment", span))),
                 value: ubsan_int_expr(log_align as i128, Type::UChar, span),
             },
             InitItem::Designated {
-                designator: Designator::Field(ubsan_ident("type_check_kind", span)),
+                designator: Box::new(Designator::Field(ubsan_ident("type_check_kind", span))),
                 value: ubsan_int_expr(check_kind as i128, Type::UChar, span),
             },
         ],
@@ -2494,12 +2507,7 @@ fn null_deref_check(
 ///
 /// 数据对象是 `{ source_location; from_type*; to_type*; }`（与 shift 同一布局）。
 /// 注意：内核根本没有实现这个 handler，调用点已在 `kernel_abi` 下关闭。
-fn float_cast_check(
-    value: Box<Expr>,
-    target_ty: &Type,
-    span: &Span,
-    ctx: &mut InstrumentCtx,
-) -> Expr {
+fn float_cast_check(value: Expr, target_ty: &Type, span: &Span, ctx: &mut InstrumentCtx) -> Expr {
     let val_ty = value.ty();
     let data_var = ubsan_pair_data_var(ctx, "float_cast", &val_ty, target_ty, span);
     let data_ty = ubsan_shift_data_ty();
@@ -2512,7 +2520,7 @@ fn float_cast_check(
         ],
         vec![
             ubsan_data_arg(&data_var, &data_ty, span),
-            *value,
+            value,
             ubsan_int_expr(0, target_ty.clone(), span),
         ],
         span,
@@ -2768,7 +2776,7 @@ fn make_tsan_check_call(addr: Expr, size: usize, is_write: bool, span: &Span) ->
     Expr::Call {
         callee: Box::new(Expr::Ident {
             name: Ident {
-                name: fn_name.to_string(),
+                name: fn_name.to_string().into(),
                 span: span.clone(),
             },
             span: span.clone(),
@@ -2792,7 +2800,7 @@ fn make_kcsan_check_call(addr: Expr, size: usize, is_write: bool, span: &Span) -
     Expr::Call {
         callee: Box::new(Expr::Ident {
             name: Ident {
-                name: "__kcsan_check_access".to_string(),
+                name: "__kcsan_check_access".to_string().into(),
                 span: span.clone(),
             },
             span: span.clone(),
@@ -2874,7 +2882,7 @@ fn make_asan_call(
     Expr::Call {
         callee: Box::new(Expr::Ident {
             name: Ident {
-                name: fn_name,
+                name: fn_name.into(),
                 span: span.clone(),
             },
             span: span.clone(),
@@ -2951,7 +2959,7 @@ fn make_kernel_kasan_check(
     let cmp = |op: BinOp, l: Expr, r: Expr| bop(op, l, r, Type::Int);
     let var = |name: &str, ty: Type| Expr::Ident {
         name: Ident {
-            name: name.to_string(),
+            name: name.to_string().into(),
             span: span.clone(),
         },
         span: span.clone(),
@@ -3062,7 +3070,7 @@ fn make_kernel_kasan_check(
     let report_call = Expr::Call {
         callee: Box::new(Expr::Ident {
             name: Ident {
-                name: report_name,
+                name: report_name.into(),
                 span: span.clone(),
             },
             span: span.clone(),
@@ -3177,7 +3185,7 @@ fn make_kernel_hwasan_check(addr: Expr, size: usize, is_write: bool, span: &Span
     let report_call = Expr::Call {
         callee: Box::new(Expr::Ident {
             name: Ident {
-                name: report_name,
+                name: report_name.into(),
                 span: span.clone(),
             },
             span: span.clone(),
@@ -3382,7 +3390,7 @@ fn wrap_with_msan_load_check(expr: &Expr, size: usize, span: &Span) -> Expr {
     let call = Expr::Call {
         callee: Box::new(Expr::Ident {
             name: Ident {
-                name: fn_name,
+                name: fn_name.into(),
                 span: span.clone(),
             },
             span: span.clone(),
@@ -3416,7 +3424,7 @@ fn wrap_with_msan_store_check(lhs: &Expr, assign: &Expr, size: usize, span: &Spa
     let call = Expr::Call {
         callee: Box::new(Expr::Ident {
             name: Ident {
-                name: fn_name,
+                name: fn_name.into(),
                 span: span.clone(),
             },
             span: span.clone(),
@@ -3463,7 +3471,7 @@ fn wrap_with_dfsan_load_label(expr: &Expr, size: usize, span: &Span) -> Expr {
     let call = Expr::Call {
         callee: Box::new(Expr::Ident {
             name: Ident {
-                name: fn_name,
+                name: fn_name.into(),
                 span: span.clone(),
             },
             span: span.clone(),
@@ -3508,7 +3516,7 @@ fn wrap_with_dfsan_store_label(lhs: &Expr, assign: &Expr, size: usize, span: &Sp
     let call = Expr::Call {
         callee: Box::new(Expr::Ident {
             name: Ident {
-                name: fn_name,
+                name: fn_name.into(),
                 span: span.clone(),
             },
             span: span.clone(),
@@ -3555,7 +3563,7 @@ fn wrap_with_cfi_check(callee: &Expr, type_hash: u64, span: &Span) -> Expr {
     let call = Expr::Call {
         callee: Box::new(Expr::Ident {
             name: Ident {
-                name: "__cfi_check".to_string(),
+                name: "__cfi_check".to_string().into(),
                 span: span.clone(),
             },
             span: span.clone(),
@@ -3612,10 +3620,10 @@ fn cfi_type_hash(ty: &Type) -> u64 {
 /// 随嵌套层数指数膨胀（内核 allmodconfig 的 KASAN+UBSAN+KCOV 组合实测单 TU 4.5GB）。
 /// 把操作数落进一次求值的临时量后，回调与结果共用同一份值，代码尺寸与原表达式同阶。
 fn local_decl_with_init(name: &str, ty: Type, init: Expr, span: &Span) -> BlockItem {
-    BlockItem::Decl(Decl::Var(crate::ast::VarDecl {
+    BlockItem::Decl(Decl::Var(Box::new(crate::ast::VarDecl {
         ty,
         name: Ident {
-            name: name.to_string(),
+            name: name.to_string().into(),
             span: span.clone(),
         },
         init: Some(init),
@@ -3640,7 +3648,7 @@ fn local_decl_with_init(name: &str, ty: Type, init: Expr, span: &Span) -> BlockI
         addr_space: crate::ast::AddrSpace::None,
         tls_model: None,
         asm_label: None,
-    }))
+    })))
 }
 
 /// `({ T1 a = l; T2 b = r; <stmts>; <tail>; })`
@@ -3686,7 +3694,7 @@ fn stmt_expr_with_temps(
                 op: crate::ast::BinOp::Add,
                 l: Box::new(Expr::Ident {
                     name: Ident {
-                        name: name.to_string(),
+                        name: name.to_string().into(),
                         span: span.clone(),
                     },
                     span: span.clone(),
@@ -3803,7 +3811,7 @@ fn wrap_with_compare_trace(expr: &Expr, span: &Span, seq: usize) -> Expr {
         let mk_call = |args: Vec<Expr>, l_ty: &Type| Expr::Call {
             callee: Box::new(Expr::Ident {
                 name: Ident {
-                    name: fn_name.clone(),
+                    name: fn_name.clone().into(),
                     span: span.clone(),
                 },
                 span: span.clone(),
@@ -3844,7 +3852,7 @@ fn wrap_with_compare_trace(expr: &Expr, span: &Span, seq: usize) -> Expr {
         if can_bind_temp(&a) && can_bind_temp(&b) {
             let ta = Expr::Ident {
                 name: Ident {
-                    name: format!("__dcc_cmp_a_{seq}"),
+                    name: format!("__dcc_cmp_a_{seq}").into(),
                     span: span.clone(),
                 },
                 span: span.clone(),
@@ -3852,7 +3860,7 @@ fn wrap_with_compare_trace(expr: &Expr, span: &Span, seq: usize) -> Expr {
             };
             let tb = Expr::Ident {
                 name: Ident {
-                    name: format!("__dcc_cmp_b_{seq}"),
+                    name: format!("__dcc_cmp_b_{seq}").into(),
                     span: span.clone(),
                 },
                 span: span.clone(),
@@ -3896,7 +3904,7 @@ fn switch_trace_wrapper(arg_expr: &Expr, cases: &[i128], arg_ty: &Type, span: &S
     let mk_call = |arg: Expr| Expr::Call {
         callee: Box::new(Expr::Ident {
             name: Ident {
-                name: "__sanitizer_cov_trace_switch".to_string(),
+                name: "__sanitizer_cov_trace_switch".to_string().into(),
                 span: span.clone(),
             },
             span: span.clone(),
@@ -3911,7 +3919,7 @@ fn switch_trace_wrapper(arg_expr: &Expr, cases: &[i128], arg_ty: &Type, span: &S
     if can_bind_temp(arg_expr) {
         let t = Expr::Ident {
             name: Ident {
-                name: "__dcc_switch_v".to_string(),
+                name: "__dcc_switch_v".to_string().into(),
                 span: span.clone(),
             },
             span: span.clone(),
@@ -3937,7 +3945,7 @@ fn switch_trace_wrapper(arg_expr: &Expr, cases: &[i128], arg_ty: &Type, span: &S
 
 /// `__dcc_cov_guards_N` 每函数 guard 计数器数组声明。
 fn guard_array_decl(name: &str, span: &Span) -> BlockItem {
-    BlockItem::Decl(Decl::Var(crate::ast::VarDecl {
+    BlockItem::Decl(Decl::Var(Box::new(crate::ast::VarDecl {
         ty: Type::Array(
             Box::new(Type::UInt.into()),
             ArraySize::Var(Box::new(Expr::Int {
@@ -3947,7 +3955,7 @@ fn guard_array_decl(name: &str, span: &Span) -> BlockItem {
             })),
         ),
         name: Ident {
-            name: name.to_string(),
+            name: name.to_string().into(),
             span: span.clone(),
         },
         init: None,
@@ -3972,7 +3980,7 @@ fn guard_array_decl(name: &str, span: &Span) -> BlockItem {
         addr_space: crate::ast::AddrSpace::None,
         tls_model: None,
         asm_label: None,
-    }))
+    })))
 }
 
 /// `__sanitizer_cov_trace_pc_guard_init(N, &guards[0])` 初始化调用。
@@ -3981,7 +3989,7 @@ fn guard_init(base: &u32, span: &Span) -> BlockItem {
         e: Expr::Call {
             callee: Box::new(Expr::Ident {
                 name: Ident {
-                    name: "__sanitizer_cov_trace_pc_guard_init".to_string(),
+                    name: "__sanitizer_cov_trace_pc_guard_init".to_string().into(),
                     span: span.clone(),
                 },
                 span: span.clone(),
@@ -4017,7 +4025,7 @@ fn guard_call_stmt(guard_var: &str, idx: u32, span: &Span) -> BlockItem {
     let call = Expr::Call {
         callee: Box::new(Expr::Ident {
             name: Ident {
-                name: "__sanitizer_cov_trace_pc_guard".to_string(),
+                name: "__sanitizer_cov_trace_pc_guard".to_string().into(),
                 span: span.clone(),
             },
             span: span.clone(),
@@ -4029,7 +4037,7 @@ fn guard_call_stmt(guard_var: &str, idx: u32, span: &Span) -> BlockItem {
         args: vec![Expr::Index {
             arr: Box::new(Expr::Ident {
                 name: Ident {
-                    name: guard_var.to_string(),
+                    name: guard_var.to_string().into(),
                     span: span.clone(),
                 },
                 span: span.clone(),
@@ -4113,7 +4121,7 @@ fn func_entry_calls(flags: SanitizerFlags, span: &Span) -> Vec<BlockItem> {
 
 fn sanitizer_call(name: &str, span: &Span) -> BlockItem {
     let id = Ident {
-        name: name.to_string(),
+        name: name.to_string().into(),
         span: span.clone(),
     };
     BlockItem::Stmt(Stmt::Expr {
@@ -4210,8 +4218,8 @@ mod tests {
     use super::*;
     use crate::ast::Param;
 
-    fn empty_func(name: &str) -> FuncDecl {
-        FuncDecl {
+    fn empty_func(name: &str) -> Box<FuncDecl> {
+        Box::new(FuncDecl {
             ret_ty: Type::Int,
             name: Ident {
                 name: name.into(),
@@ -4281,7 +4289,7 @@ mod tests {
             format_arg_idx: None,
             is_nodiscard: false,
             asm_label: None,
-        }
+        })
     }
 
     fn call_names_in_block(body: &Block) -> Vec<String> {
@@ -4399,7 +4407,7 @@ mod tests {
         match e {
             Expr::Call { callee, args, .. } => {
                 if let Expr::Ident { name, .. } = callee.as_ref() {
-                    out.push(name.name.clone());
+                    out.push(name.name.to_string());
                 }
                 // Recurse into callee for CFI-wrapped Comma(cfi_check, original)
                 collect_call_names_expr(callee, out);
@@ -4557,7 +4565,7 @@ mod tests {
     #[test]
     fn extern_func_skips_prologue() {
         let mut prog = Program {
-            decls: vec![Decl::Func(FuncDecl {
+            decls: vec![Decl::Func(Box::new(FuncDecl {
                 ret_ty: Type::Int,
                 name: Ident {
                     name: "ext".into(),
@@ -4628,7 +4636,7 @@ mod tests {
                 format_arg_idx: None,
                 is_nodiscard: false,
                 asm_label: None,
-            })],
+            }))],
             fenv_access: false,
             fp_contract: false,
             cx_limited_range: false,
@@ -4663,7 +4671,7 @@ mod tests {
     #[test]
     fn no_sanitize_excludes_all_kinds() {
         let mut prog = Program {
-            decls: vec![Decl::Func(FuncDecl {
+            decls: vec![Decl::Func(Box::new(FuncDecl {
                 ret_ty: Type::Int,
                 name: Ident {
                     name: "skipped".into(),
@@ -4737,7 +4745,7 @@ mod tests {
                 format_arg_idx: None,
                 is_nodiscard: false,
                 asm_label: None,
-            })],
+            }))],
             fenv_access: false,
             fp_contract: false,
             cx_limited_range: false,
@@ -5037,7 +5045,7 @@ mod tests {
         };
         f.body = Some(Block {
             items: vec![
-                BlockItem::Decl(Decl::Var(vla_decl)),
+                BlockItem::Decl(Decl::Var(Box::new(vla_decl))),
                 BlockItem::Stmt(Stmt::Return {
                     val: None,
                     span: Span::point("t.c", 1, 1),
@@ -7126,7 +7134,7 @@ mod tests {
                 if let BlockItem::Decl(Decl::Var(v)) = item {
                     if v.name.name.starts_with("__dcc_cov_guards_") {
                         if f.name.name == "main" {
-                            main_guard_var = Some(v.name.name.clone());
+                            main_guard_var = Some(v.name.name.to_string());
                         } else if f.name.name == "helper" {
                             helper_has_guard_decl = true;
                         }

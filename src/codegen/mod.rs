@@ -141,14 +141,14 @@ fn validate_inline_asm_stmt(stmt: &Stmt, diags: &mut Vec<Diagnostic>) {
                 validate_inline_asm_block(&case.body, diags);
             }
         },
-        Stmt::AsmGoto {
-            outputs,
-            output_constraints,
-            inputs,
-            input_constraints,
-            span,
-            ..
-        } => {
+        Stmt::AsmGoto { data, span } => {
+            let crate::ast::AsmGotoPayload {
+                outputs,
+                output_constraints,
+                inputs,
+                input_constraints,
+                ..
+            } = &**data;
             validate_inline_asm_operands(
                 outputs,
                 output_constraints,
@@ -207,14 +207,14 @@ fn validate_inline_asm_expr(expr: &Expr, diags: &mut Vec<Diagnostic>) {
                 validate_inline_asm_init(init, diags);
             }
         },
-        Expr::AsmExpr {
-            outputs,
-            output_constraints,
-            inputs,
-            input_constraints,
-            span,
-            ..
-        } => {
+        Expr::AsmExpr { data, span, .. } => {
+            let crate::ast::AsmPayload {
+                outputs,
+                output_constraints,
+                inputs,
+                input_constraints,
+                ..
+            } = &**data;
             validate_inline_asm_operands(
                 outputs,
                 output_constraints,
@@ -999,7 +999,7 @@ fn ast_type_to_dwarf_ex(ty: &crate::ast::Type, expand_members: bool) -> debug::D
             }
         },
         Type::Named(name) => debug::DwarfType {
-            name: name.clone(),
+            name: name.to_string(),
             byte_size: 0,                     // 未知大小，稍后解析
             kind: debug::DwarfTypeKind::Void, // 占位
         },
@@ -1131,7 +1131,7 @@ fn build_dwarf_cu(
                 let names: Vec<Option<String>> = fd
                     .params
                     .iter()
-                    .map(|p| p.name.as_ref().map(|id| id.name.clone()))
+                    .map(|p| p.name.as_ref().map(|id| id.name.to_string()))
                     .collect();
                 Some((fd.name.name.as_str(), names))
             },
@@ -1243,7 +1243,7 @@ fn build_dwarf_cu(
                 let mut next_val: i128 = 0;
                 for (ident, val) in &ed.variants {
                     let v = val.map(|v| v as i128).unwrap_or(next_val);
-                    variants.push((ident.name.clone(), v));
+                    variants.push((ident.name.to_string(), v));
                     next_val = v + 1;
                 }
                 types.push(debug::DwarfType {
@@ -1262,10 +1262,10 @@ fn build_dwarf_cu(
             crate::ast::Decl::Typedef { name, ty, .. } => {
                 let target = ast_type_to_dwarf(ty);
                 types.push(debug::DwarfType {
-                    name: name.name.clone(),
+                    name: name.name.to_string(),
                     byte_size: target.byte_size,
                     kind: debug::DwarfTypeKind::Typedef {
-                        alias: name.name.clone(),
+                        alias: name.name.to_string(),
                         target: Box::new(target),
                     },
                 });

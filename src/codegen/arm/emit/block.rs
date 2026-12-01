@@ -19,7 +19,7 @@ impl ArmCodegen {
         match item {
             BlockItem::Stmt(s) => self.gen_stmt(s),
             BlockItem::Decl(Decl::Var(v)) => {
-                let off = *self.locals.get(&v.name.name).unwrap_or(&0);
+                let off = *self.locals.get(v.name.name.as_str()).unwrap_or(&0);
                 if let Some(init) = &v.init {
                     self.gen_expr_from_ast(init);
                     self.emit_store_r0(off);
@@ -176,21 +176,21 @@ impl ArmCodegen {
                 self.set_label(&lbl_end);
                 self.break_labels.pop();
             },
-            Stmt::AsmGoto {
-                asm_str,
-                outputs: _,
-                output_names,
-                output_constraints,
-                inputs: _,
-                input_names,
-                input_constraints,
-                goto_labels,
-                span,
-                ..
-            } => {
+            Stmt::AsmGoto { data, span } => {
+                let crate::ast::AsmGotoPayload {
+                    asm_str,
+                    outputs: _,
+                    output_names,
+                    output_constraints,
+                    inputs: _,
+                    input_names,
+                    input_constraints,
+                    goto_labels,
+                    ..
+                } = &**data;
                 let label_pairs: Vec<(String, String)> = goto_labels
                     .iter()
-                    .map(|l| (l.name.clone(), l.name.clone()))
+                    .map(|l| (l.name.to_string(), l.name.to_string()))
                     .collect();
                 let resolved = Self::resolve_asm_template_enhanced(
                     asm_str,
@@ -201,7 +201,7 @@ impl ArmCodegen {
                     &label_pairs,
                 );
                 // 文本与机器码出自同一次解析 (详见 asm_source::record_asm_stmt)。
-                self.encode_and_emit_asm(&resolved, &span.file, span.line);
+                self.encode_and_emit_asm(&resolved, span.file(), span.line);
             },
             _ => {},
         }

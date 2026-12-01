@@ -13,7 +13,7 @@ impl Riscv64Codegen {
                 self.load_float_fa0(c.as_f64() as f32)
             },
             Expr::Ident { name, .. } => {
-                if let Some(&off) = self.locals.get(&name.name) {
+                if let Some(&off) = self.locals.get(name.name.as_str()) {
                     self.load_a0(off);
                     // 整数提升: char/short → int
                     let ty = expr.ty();
@@ -76,19 +76,19 @@ impl Riscv64Codegen {
                     self.emit_jal_to(&name.name);
                 }
             },
-            Expr::AsmExpr {
-                asm_str,
-                outputs,
-                output_names,
-                output_constraints,
-                inputs,
-                input_names,
-                input_constraints,
-                clobbers,
-                volatile,
-                span,
-                ..
-            } => {
+            Expr::AsmExpr { data, span, .. } => {
+                let crate::ast::AsmPayload {
+                    asm_str,
+                    outputs,
+                    output_names,
+                    output_constraints,
+                    inputs,
+                    input_names,
+                    input_constraints,
+                    clobbers,
+                    volatile,
+                    ..
+                } = &**data;
                 self.emit_inline_asm(
                     asm_str,
                     outputs,
@@ -98,7 +98,7 @@ impl Riscv64Codegen {
                     input_names,
                     input_constraints,
                     clobbers,
-                    &span.file,
+                    span.file(),
                     span.line,
                     *volatile,
                 );

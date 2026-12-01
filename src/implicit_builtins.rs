@@ -35,11 +35,11 @@ pub fn rewrite(prog: &mut Program, fast_math: bool) {
         match d {
             Decl::Func(f) => {
                 if f.body.is_some() {
-                    globals.insert(f.name.name.clone());
+                    globals.insert(f.name.name.to_string());
                 }
             },
             Decl::Var(v) => {
-                globals.insert(v.name.name.clone());
+                globals.insert(v.name.name.to_string());
             },
             _ => {},
         }
@@ -52,7 +52,7 @@ pub fn rewrite(prog: &mut Program, fast_math: bool) {
                 let mut local = HashSet::new();
                 for p in &f.params {
                     if let Some(n) = &p.name {
-                        local.insert(n.name.clone());
+                        local.insert(n.name.to_string());
                     }
                 }
                 if let Some(body) = &mut f.body {
@@ -99,7 +99,7 @@ fn collect_block(b: &Block, out: &mut HashSet<String>) {
 fn collect_decl(d: &Decl, out: &mut HashSet<String>) {
     match d {
         Decl::Var(v) => {
-            out.insert(v.name.name.clone());
+            out.insert(v.name.name.to_string());
             if let Some(init) = &v.init {
                 collect_expr(init, out);
             }
@@ -182,9 +182,10 @@ fn collect_stmt(s: &Stmt, out: &mut HashSet<String>) {
                 collect_block(&c.body, out);
             }
         },
-        Stmt::AsmGoto {
-            outputs, inputs, ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs, inputs, ..
+            } = &**data;
             for e in outputs.iter().chain(inputs.iter()) {
                 collect_expr(e, out);
             }
@@ -241,9 +242,10 @@ fn collect_expr(e: &Expr, out: &mut HashSet<String>) {
                 collect_expr(a, out);
             }
         },
-        Expr::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
             for e in outputs.iter().chain(inputs.iter()) {
                 collect_expr(e, out);
             }
@@ -257,7 +259,8 @@ fn collect_expr(e: &Expr, out: &mut HashSet<String>) {
             }
         },
         Expr::StmtExpr { block, .. } => collect_block(block, out),
-        Expr::Offsetof { indices, .. } => {
+        Expr::Offsetof { data, .. } => {
+            let crate::ast::OffsetofPayload { indices, .. } = &**data;
             for x in indices {
                 collect_expr(x, out);
             }
@@ -381,9 +384,10 @@ fn rewrite_stmt(s: &mut Stmt, prot: &HashSet<String>, fast_math: bool) {
                 rewrite_block(&mut c.body, prot, fast_math);
             }
         },
-        Stmt::AsmGoto {
-            outputs, inputs, ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs, inputs, ..
+            } = &mut **data;
             for e in outputs.iter_mut().chain(inputs.iter_mut()) {
                 rewrite_expr(e, prot, fast_math);
             }
@@ -467,9 +471,10 @@ fn rewrite_expr(e: &mut Expr, prot: &HashSet<String>, fast_math: bool) {
                 rewrite_expr(a, prot, fast_math);
             }
         },
-        Expr::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &mut **data;
             for e in outputs.iter_mut().chain(inputs.iter_mut()) {
                 rewrite_expr(e, prot, fast_math);
             }
@@ -486,7 +491,8 @@ fn rewrite_expr(e: &mut Expr, prot: &HashSet<String>, fast_math: bool) {
             }
         },
         Expr::StmtExpr { block, .. } => rewrite_block(block, prot, fast_math),
-        Expr::Offsetof { indices, .. } => {
+        Expr::Offsetof { data, .. } => {
+            let crate::ast::OffsetofPayload { indices, .. } = &mut **data;
             for x in indices.iter_mut() {
                 rewrite_expr(x, prot, fast_math);
             }
@@ -553,7 +559,7 @@ fn rewrite_call(e: &mut Expr, prot: &HashSet<String>, fast_math: bool) {
             .strip_prefix("__builtin_")
             .unwrap_or(name.name.as_str());
         if let Some(b) = crate::libm_builtins::classify(bare) {
-            let protected = prot.contains(&name.name);
+            let protected = prot.contains(name.name.as_str());
             if b.base == "pow" {
                 replacement = pow_identity(args, ty).map(|c| Expr::Float {
                     c,
@@ -583,7 +589,7 @@ fn rewrite_call(e: &mut Expr, prot: &HashSet<String>, fast_math: bool) {
                 replacement = parity_fold(e, b.base);
             }
         } else if fast_math
-            && !prot.contains(&name.name)
+            && !prot.contains(name.name.as_str())
             && matches!(bare, "abs" | "labs" | "llabs" | "imaxabs")
         {
             // 整型 abs 族不在 libm 名字表里，但同属偶函数：abs(-x) -> abs(x)。
@@ -611,7 +617,7 @@ fn rewrite_call(e: &mut Expr, prot: &HashSet<String>, fast_math: bool) {
     let Expr::Ident { name, .. } = &mut **callee else {
         return;
     };
-    if name.name.starts_with("__builtin_") || prot.contains(&name.name) {
+    if name.name.starts_with("__builtin_") || prot.contains(name.name.as_str()) {
         return;
     }
     let Some(b) = crate::libm_builtins::classify(&name.name) else {
@@ -666,7 +672,7 @@ fn rewrite_call(e: &mut Expr, prot: &HashSet<String>, fast_math: bool) {
             | crate::libm_builtins::MathClass::ComplexToComplex
     ) && args_ok;
     if forwardable {
-        name.name = format!("__builtin_{}", name.name);
+        name.name = format!("__builtin_{}", name.name).into();
     }
 }
 
@@ -1658,7 +1664,7 @@ fn expand_isinf_sign(args: &[Expr], ty: &Type, span: &crate::diagnostics::Span) 
     let call = |name: &str| Expr::Call {
         callee: Box::new(Expr::Ident {
             name: crate::ast::Ident {
-                name: name.to_string(),
+                name: name.to_string().into(),
                 span: sp.clone(),
             },
             span: sp.clone(),
@@ -1769,11 +1775,11 @@ fn fold_sqrt_comparison_identities(
             let name = p.name.as_ref()?;
             (!p.quals.has_non_const()
                 && !crate::ast::type_has_volatile(&p.ty)
-                && !addr_taken.contains(&name.name)
-                && !asm_mentioned.contains(&name.name)
-                && !incdec.contains(&name.name)
-                && writes.get(&name.name).is_none_or(|w| w.is_empty()))
-            .then(|| name.name.clone())
+                && !addr_taken.contains(name.name.as_str())
+                && !asm_mentioned.contains(name.name.as_str())
+                && !incdec.contains(name.name.as_str())
+                && writes.get(name.name.as_str()).is_none_or(|w| w.is_empty()))
+            .then(|| name.name.to_string())
         })
         .collect();
     let mut locals: HashMap<String, LogExpLocal> = HashMap::new();
@@ -1781,17 +1787,19 @@ fn fold_sqrt_comparison_identities(
         let BlockItem::Decl(Decl::Var(v)) = item else {
             continue;
         };
-        if stable_names.contains(&v.name.name)
-            || addr_taken.contains(&v.name.name)
-            || asm_mentioned.contains(&v.name.name)
-            || incdec.contains(&v.name.name)
-            || !writes.get(&v.name.name).is_none_or(|w| w.is_empty())
+        if stable_names.contains(v.name.name.as_str())
+            || addr_taken.contains(v.name.name.as_str())
+            || asm_mentioned.contains(v.name.name.as_str())
+            || incdec.contains(v.name.name.as_str())
+            || !writes
+                .get(v.name.name.as_str())
+                .is_none_or(|w| w.is_empty())
         {
             continue;
         }
         if let Some(local) = log_exp_local(v) {
             if local.stable && sqrt_call_parts(&local.init, protected).is_some() {
-                locals.insert(v.name.name.clone(), local);
+                locals.insert(v.name.name.to_string(), local);
             }
         }
     }
@@ -1855,7 +1863,7 @@ fn sqrt_call_parts<'a>(e: &'a Expr, protected: &HashSet<String>) -> Option<(&'a 
     let Expr::Ident { name, .. } = &**callee else {
         return None;
     };
-    if protected.contains(&name.name) {
+    if protected.contains(name.name.as_str()) {
         return None;
     }
     let bare = name
@@ -1877,14 +1885,14 @@ fn sqrt_lvalue_key(e: &Expr, stable_names: &HashSet<String>) -> Option<String> {
         return None;
     }
     match e {
-        Expr::Ident { name, .. } if stable_names.contains(&name.name) => {
+        Expr::Ident { name, .. } if stable_names.contains(name.name.as_str()) => {
             Some(format!("v:{}", name.name))
         },
         Expr::Index { arr, idx, .. } => {
             let Expr::Ident { name, .. } = &**arr else {
                 return None;
             };
-            if !stable_names.contains(&name.name) || !can_drop(idx) {
+            if !stable_names.contains(name.name.as_str()) || !can_drop(idx) {
                 return None;
             }
             Some(format!("v:{}[{}]", name.name, crate::const_eval::eval(idx).ok()?))
@@ -2080,7 +2088,7 @@ fn fold_log_exp_identities(
             (!p.quals.has_non_const()
                 && !crate::ast::type_has_volatile(&p.ty)
                 && matches!(&p.ty, Type::Float | Type::Double | Type::LongDouble))
-            .then(|| name.name.clone())
+            .then(|| name.name.to_string())
         })
         .collect();
     let facts = LogExpFacts {
@@ -2099,7 +2107,7 @@ fn fold_log_exp_items(items: &mut [BlockItem], facts: &LogExpFacts<'_>) {
         match it {
             BlockItem::Decl(Decl::Var(v)) => {
                 if let Some(local) = log_exp_local(v) {
-                    locals.insert(v.name.name.clone(), local);
+                    locals.insert(v.name.name.to_string(), local);
                 }
             },
             BlockItem::Stmt(Stmt::If { cond, .. }) => {
@@ -2187,8 +2195,8 @@ fn resolve_log_exp_value(
     }
     match e {
         Expr::Ident { name, .. } => {
-            used.insert(name.name.clone());
-            match locals.get(&name.name) {
+            used.insert(name.name.to_string());
+            match locals.get(name.name.as_str()) {
                 Some(local) => resolve_log_exp_value(&local.init, locals, used, depth + 1),
                 None => Some(e.clone()),
             }
@@ -2261,7 +2269,7 @@ fn builtin_log_exp_call(e: &Expr, protected: &HashSet<String>) -> bool {
         return false;
     };
     if !matches!(&**callee, Expr::Ident { name, .. }
-        if name.name.starts_with("__builtin_") && !protected.contains(&name.name))
+        if name.name.starts_with("__builtin_") && !protected.contains(name.name.as_str()))
     {
         return false;
     }
@@ -2436,7 +2444,7 @@ fn build_pow_call(
     Expr::Call {
         callee: Box::new(Expr::Ident {
             name: crate::ast::Ident {
-                name: name.to_string(),
+                name: name.to_string().into(),
                 span: sp.clone(),
             },
             span: sp.clone(),
@@ -2677,7 +2685,7 @@ mod tests {
         let sp = Span::point("t", 1, 1);
         Expr::Ident {
             name: Ident {
-                name: name.to_string(),
+                name: name.to_string().into(),
                 span: sp.clone(),
             },
             span: sp,
@@ -2690,7 +2698,7 @@ mod tests {
         Expr::Call {
             callee: Box::new(Expr::Ident {
                 name: Ident {
-                    name: name.to_string(),
+                    name: name.to_string().into(),
                     span: sp.clone(),
                 },
                 span: sp.clone(),
@@ -2906,7 +2914,7 @@ mod tests {
         Expr::Call {
             callee: Box::new(Expr::Ident {
                 name: Ident {
-                    name: name.to_string(),
+                    name: name.to_string().into(),
                     span: sp.clone(),
                 },
                 span: sp.clone(),

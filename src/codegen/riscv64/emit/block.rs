@@ -176,22 +176,22 @@ impl Riscv64Codegen {
                     self.gen_block_item(item, nested_ir);
                 }
             },
-            Stmt::AsmGoto {
-                asm_str,
-                outputs,
-                output_names,
-                output_constraints,
-                inputs,
-                input_names,
-                input_constraints,
-                clobbers,
-                goto_labels,
-                span,
-                ..
-            } => {
+            Stmt::AsmGoto { data, span } => {
+                let crate::ast::AsmGotoPayload {
+                    asm_str,
+                    outputs,
+                    output_names,
+                    output_constraints,
+                    inputs,
+                    input_names,
+                    input_constraints,
+                    clobbers,
+                    goto_labels,
+                    ..
+                } = &**data;
                 let label_pairs: Vec<(String, String)> = goto_labels
                     .iter()
-                    .map(|l| (l.name.clone(), l.name.clone()))
+                    .map(|l| (l.name.to_string(), l.name.to_string()))
                     .collect();
                 // Load input values to allocated registers
                 let pool = asm_constraints::riscv64_reg_pool();
@@ -234,7 +234,7 @@ impl Riscv64Codegen {
                     &label_pairs,
                 );
                 // 文本与机器码出自同一次解析 (详见 asm_source::record_asm_stmt)。
-                self.encode_and_emit_asm(&resolved, &span.file, span.line);
+                self.encode_and_emit_asm(&resolved, span.file(), span.line);
                 // Writeback output registers
                 for (i, op) in resolved_operands.iter().enumerate() {
                     if op.is_output && i < outputs.len() {

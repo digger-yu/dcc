@@ -145,7 +145,10 @@ T_dcc = T_gcc / (S_macro * S_header * S_type * S_opt * S_dbg * S_codegen * S_io)
 
 W11–W16 实际拿到的是「`_int_malloc` 单次成本」的改善（同为 `fs/open.i`，move 腿
 7 578 样本 → clone 腿 2 696）与总体 ×1.018–×1.048 CPU，不是份额。要降份额需 arena +
-`Type` interning，已作为后续工作项写入方案 第 9.1.1 节/第 9.1.2 节。
+`Type` interning，已作为后续工作项写入方案 第 9.1.1 节/第 9.1.2 节；该两项的落地设计见
+`docs/alloc-arena-interning-plan.md`（分配策略：arena + interning，
+带实测尺寸表与 P0–P5 阶段判据）与 `docs/cross-block-regalloc-plan.md`
+（跨块寄存器分配器，带 R1–R6 阶段与失败形态清单）。
 
 **启动门禁**：gate 档（未压缩 cpio）在 #127 上 87 s 到达 `/init`，无 stack guard page/panic
 （`1 passed, 0 skipped, 0 failed`）；target 档（`debug_pagealloc=on` + gzip initramfs）在 #127

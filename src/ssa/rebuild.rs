@@ -202,7 +202,7 @@ pub fn rebuild_block(func: &Function) -> Block {
         .values()
         .flat_map(|bb| bb.insts.iter())
         .filter_map(|inst| match &inst.kind {
-            InstKind::PreservedDecl { var } => Some(var.name.name.clone()),
+            InstKind::PreservedDecl { var } => Some(var.name.name.to_string()),
             _ => None,
         })
         .collect();
@@ -318,10 +318,10 @@ pub fn rebuild_block(func: &Function) -> Block {
             .get(name)
             .copied()
             .unwrap_or(crate::ast::QualifierFlags::NONE);
-        items.push(BlockItem::Decl(Decl::Var(crate::ast::VarDecl {
+        items.push(BlockItem::Decl(Decl::Var(Box::new(crate::ast::VarDecl {
             ty,
             name: crate::ast::Ident {
-                name: name.clone(),
+                name: name.clone().into(),
                 span: func.span.clone(),
             },
             init: None,
@@ -348,7 +348,7 @@ pub fn rebuild_block(func: &Function) -> Block {
             addr_space: crate::ast::AddrSpace::None,
             tls_model: None,
             asm_label: None,
-        })));
+        }))));
     }
 
     let doms = if flat { HashMap::new() } else { compute_dominators(func) };
@@ -446,7 +446,7 @@ fn push_inst_stmt(inst: &Inst, bb_name: &str, cx: &mut RebuildCtx<'_>, out: &mut
         cx.env.insert(sel.name(), sel.clone());
         let mk_ident = |v: &SsaVar| Expr::Ident {
             name: crate::ast::Ident {
-                name: func.local_splits.ast_name(v),
+                name: func.local_splits.ast_name(v).into(),
                 span: v.span.clone(),
             },
             span: v.span.clone(),
@@ -454,7 +454,7 @@ fn push_inst_stmt(inst: &Inst, bb_name: &str, cx: &mut RebuildCtx<'_>, out: &mut
         };
         out.push(BlockItem::Stmt(Stmt::EhLandingPad {
             label: crate::ast::Ident {
-                name: bb_name.to_string(),
+                name: bb_name.to_string().into(),
                 span: func.span.clone(),
             },
             object: Box::new(mk_ident(obj)),
@@ -483,7 +483,7 @@ fn push_inst_stmt(inst: &Inst, bb_name: &str, cx: &mut RebuildCtx<'_>, out: &mut
             l: Box::new(Expr::Ident {
                 name: crate::ast::Ident {
                     // 赋值左端用版本自己的局部名（否则读写会落到不同变量上）
-                    name: func.local_splits.ast_name(d),
+                    name: func.local_splits.ast_name(d).into(),
                     span: d.span.clone(),
                 },
                 span: d.span.clone(),
@@ -513,7 +513,7 @@ fn push_inst_stmt(inst: &Inst, bb_name: &str, cx: &mut RebuildCtx<'_>, out: &mut
         out.push(BlockItem::Stmt(Stmt::Invoke {
             call: Box::new(call),
             landing_pad: lp.map(|name| crate::ast::Ident {
-                name,
+                name: name.into(),
                 span: func.span.clone(),
             }),
             actions,
@@ -581,7 +581,7 @@ fn rebuild_eh_blocks(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut Vec<Blo
                 continue;
             }
             if let InstKind::PreservedDecl { var } = &inst.kind {
-                items.push(BlockItem::Decl(Decl::Var(var.clone())));
+                items.push(BlockItem::Decl(Decl::Var(Box::new(var.clone()))));
                 continue;
             }
             push_inst_stmt(inst, name, cx, &mut items);
@@ -598,7 +598,7 @@ fn rebuild_eh_blocks(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut Vec<Blo
             },
             Terminator::Jump(t) => items.push(BlockItem::Stmt(Stmt::Goto {
                 target: crate::ast::Ident {
-                    name: t.clone(),
+                    name: t.clone().into(),
                     span: func.span.clone(),
                 },
                 span: func.span.clone(),
@@ -607,7 +607,7 @@ fn rebuild_eh_blocks(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut Vec<Blo
                 let cond_e = resolve_operand(cond, cx.env, cx.subst, func);
                 let mk_goto = |n: &str| Stmt::Goto {
                     target: crate::ast::Ident {
-                        name: n.to_string(),
+                        name: n.to_string().into(),
                         span: func.span.clone(),
                     },
                     span: func.span.clone(),
@@ -630,7 +630,7 @@ fn rebuild_eh_blocks(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut Vec<Blo
         }
         out.push(BlockItem::Stmt(Stmt::Label {
             name: crate::ast::Ident {
-                name: name.clone(),
+                name: name.clone().into(),
                 span: func.span.clone(),
             },
             stmt: Box::new(Stmt::Block {
@@ -833,7 +833,7 @@ fn rebuild_bb(
     if func.eh_unwind_blocks.iter().any(|p| p == bb_name) {
         out.push(BlockItem::Stmt(Stmt::Goto {
             target: crate::ast::Ident {
-                name: bb_name.to_string(),
+                name: bb_name.to_string().into(),
                 span: func.span.clone(),
             },
             span: func.span.clone(),
@@ -949,7 +949,7 @@ fn rebuild_bb(
         if cx.visited.insert(label_key) {
             out.push(BlockItem::Stmt(Stmt::Label {
                 name: crate::ast::Ident {
-                    name: bb_name.to_string(),
+                    name: bb_name.to_string().into(),
                     span: func.span.clone(),
                 },
                 stmt: Box::new(Stmt::Block {
@@ -964,7 +964,7 @@ fn rebuild_bb(
         } else if loop_ctx.is_some() {
             out.push(BlockItem::Stmt(Stmt::Goto {
                 target: crate::ast::Ident {
-                    name: bb_name.to_string(),
+                    name: bb_name.to_string().into(),
                     span: func.span.clone(),
                 },
                 span: func.span.clone(),
@@ -1002,7 +1002,7 @@ fn rebuild_bb(
         }
         // PreservedDecl: 直接输出原始变量声明
         if let InstKind::PreservedDecl { var } = &inst.kind {
-            out.push(BlockItem::Decl(Decl::Var(var.clone())));
+            out.push(BlockItem::Decl(Decl::Var(Box::new(var.clone()))));
             continue;
         }
         push_inst_stmt(inst, bb_name, cx, out);
@@ -1784,7 +1784,7 @@ fn rebuild_flat(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut Vec<BlockIte
     });
     let mk_goto = |n: &str| Stmt::Goto {
         target: crate::ast::Ident {
-            name: n.to_string(),
+            name: n.to_string().into(),
             span: span.clone(),
         },
         span: span.clone(),
@@ -1902,7 +1902,7 @@ fn rebuild_flat(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut Vec<BlockIte
         }
         out.push(BlockItem::Stmt(Stmt::Label {
             name: crate::ast::Ident {
-                name: name.clone(),
+                name: name.clone().into(),
                 span: span.clone(),
             },
             stmt: Box::new(mk_block(items)),
@@ -1938,7 +1938,7 @@ fn emit_phi_copies(
                     op: crate::ast::BinOp::Add,
                     l: Box::new(Expr::Ident {
                         name: crate::ast::Ident {
-                            name: dst_name.clone(),
+                            name: dst_name.clone().into(),
                             span: phi.dest.span.clone(),
                         },
                         span: phi.dest.span.clone(),
@@ -2304,7 +2304,7 @@ fn emit_rebuild_inst(
 ) {
     // PreservedDecl: 直接输出原始变量声明 (跳过 SSA 化)
     if let InstKind::PreservedDecl { var } = &inst.kind {
-        out.push(BlockItem::Decl(Decl::Var(var.clone())));
+        out.push(BlockItem::Decl(Decl::Var(Box::new(var.clone()))));
         return;
     }
     if let Some(d) = &inst.dest {
@@ -2319,7 +2319,7 @@ fn emit_rebuild_inst(
             l: Box::new(Expr::Ident {
                 name: crate::ast::Ident {
                     // 赋值左端用版本自己的局部名（否则读写会落到不同变量上）
-                    name: func.local_splits.ast_name(d),
+                    name: func.local_splits.ast_name(d).into(),
                     span: d.span.clone(),
                 },
                 span: d.span.clone(),

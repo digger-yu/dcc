@@ -190,7 +190,7 @@ pub fn collect_clone_bases(prog: &Program) -> Vec<CloneBase> {
                 .collect()
         };
         out.push(CloneBase {
-            base: f.name.name.clone(),
+            base: f.name.name.to_string(),
             arches,
             default_arch,
             dispatch,
@@ -282,7 +282,7 @@ pub fn expand_target_clones(prog: &mut Program, diags: &mut Vec<Diagnostic>) {
         .iter()
         .enumerate()
         .filter_map(|(i, d)| match d {
-            Decl::Func(f) if !f.target_clones.is_empty() => Some((i, f.clone())),
+            Decl::Func(f) if !f.target_clones.is_empty() => Some((i, (**f).clone())),
             _ => None,
         })
         .collect();
@@ -294,14 +294,14 @@ pub fn expand_target_clones(prog: &mut Program, diags: &mut Vec<Diagnostic>) {
     let mut replacements: Vec<(usize, Vec<Decl>)> = Vec::new();
     let mut hard_error = false;
     for (idx, f) in candidates {
-        if done.contains(&f.name.name) {
+        if done.contains(&f.name.name.to_string()) {
             // 同名第二份：清掉属性，避免它被认成第二个 IFUNC 基名。
             if let Decl::Func(target) = &mut prog.decls[idx] {
                 target.target_clones.clear();
             }
             continue;
         }
-        done.push(f.name.name.clone());
+        done.push(f.name.name.to_string());
         let span = f.span.clone();
         let arches: Vec<String> = f.target_clones.clone();
         for a in &arches {
@@ -407,13 +407,13 @@ pub fn expand_target_clones(prog: &mut Program, diags: &mut Vec<Diagnostic>) {
         }
 
         // 展开
-        let base_name = f.name.name.clone();
+        let base_name = f.name.name.to_string();
         let mut clones: Vec<Decl> = Vec::new();
         for arch in &arches {
             let sym = mangle_variant_sym(&base_name, arch);
             let mut cf = f.clone();
             cf.name = Ident {
-                name: sym.clone(),
+                name: sym.clone().into(),
                 span: span.clone(),
             };
             cf.target_clones.clear();
@@ -430,7 +430,7 @@ pub fn expand_target_clones(prog: &mut Program, diags: &mut Vec<Diagnostic>) {
             cf.asm_label = None;
             cf.alias_name = None;
             cf.ifunc_resolver = None;
-            clones.push(Decl::Func(cf));
+            clones.push(Decl::Func(Box::new(cf)));
         }
         // 基名声明：无体 + 保留 `target_clones` 作为「我是 IFUNC 基名」的唯一标记。
         let mut base = f.clone();
@@ -440,7 +440,7 @@ pub fn expand_target_clones(prog: &mut Program, diags: &mut Vec<Diagnostic>) {
         // `asm_label` **保留**：IFUNC 符号名走 GNU asm label 语义（`__asm__("g")` →
         // 符号 `g` 是 IFUNC），调用点仍由 `asm_label_map` 解析到它。
         let mut v = Vec::with_capacity(clones.len() + 1);
-        v.push(Decl::Func(base));
+        v.push(Decl::Func(Box::new(base)));
         v.extend(clones);
         replacements.push((idx, v));
     }
@@ -472,7 +472,7 @@ pub fn retain_ifunc_resolvers(prog: &mut Program) {
     }
     for decl in &mut prog.decls {
         if let Decl::Func(f) = decl {
-            if wanted.contains(&f.name.name) {
+            if wanted.contains(&f.name.name.to_string()) {
                 f.is_used_attr = true;
             }
         }
@@ -1742,7 +1742,7 @@ mod tests {
         prog.decls
             .iter()
             .filter_map(|d| match d {
-                Decl::Func(f) => Some(f.name.name.clone()),
+                Decl::Func(f) => Some(f.name.name.to_string()),
                 _ => None,
             })
             .collect()

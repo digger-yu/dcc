@@ -1247,19 +1247,19 @@ fn scan_block(b: &Block, sc: &mut Scan) {
                     plain_local,
                     user_bound: v.register_name.is_some(),
                 };
-                let name = v.name.name.clone();
-                match sc.infos.get_mut(&name) {
+                let name = v.name.name.to_string();
+                match sc.infos.get_mut(name.as_str()) {
                     // 同名重复声明：类型不同就是遮蔽，后端只会给它一个家。
                     Some(prev) => {
                         if prev.ty != fresh.ty {
-                            sc.shadowed.insert(name);
+                            sc.shadowed.insert(name.to_string());
                         }
                         prev.plain_local &= fresh.plain_local;
                         prev.user_bound |= fresh.user_bound;
                         prev.bindable_ty &= fresh.bindable_ty;
                     },
                     None => {
-                        sc.infos.insert(name, fresh);
+                        sc.infos.insert(name.to_string(), fresh);
                     },
                 }
                 if let Some(rn) = &v.register_name {
@@ -1330,13 +1330,14 @@ fn scan_stmt(s: &Stmt, sc: &mut Scan) {
         },
         Stmt::Label { stmt: inner, .. } => scan_stmt(inner, sc),
         Stmt::GotoIndirect { expr, .. } => scan_expr(expr, sc),
-        Stmt::AsmGoto {
-            outputs,
-            output_constraints,
-            inputs,
-            input_constraints,
-            ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs,
+                output_constraints,
+                inputs,
+                input_constraints,
+                ..
+            } = &**data;
             for o in outputs.iter().chain(inputs.iter()) {
                 collect_asm_operand(o, &mut sc.asm_names);
             }
@@ -1424,13 +1425,14 @@ fn scan_expr(e: &Expr, sc: &mut Scan) {
         },
         Expr::VaArg { ap, .. } => scan_expr(ap, sc),
         Expr::VaArgPack { .. } => {},
-        Expr::AsmExpr {
-            outputs,
-            output_constraints,
-            inputs,
-            input_constraints,
-            ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs,
+                output_constraints,
+                inputs,
+                input_constraints,
+                ..
+            } = &**data;
             for o in outputs.iter().chain(inputs.iter()) {
                 collect_asm_operand(o, &mut sc.asm_names);
             }
@@ -1513,7 +1515,7 @@ fn collect_asm_operand(e: &Expr, out: &mut HashSet<String>) {
 
 fn ident_root_name(e: &Expr) -> Option<String> {
     match e {
-        Expr::Ident { name, .. } => Some(name.name.clone()),
+        Expr::Ident { name, .. } => Some(name.name.to_string()),
         Expr::Member { expr, .. } | Expr::Cast { e: expr, .. } => ident_root_name(expr),
         Expr::Index { arr, .. } => ident_root_name(arr),
         Expr::Deref { e, .. } => ident_root_name(e),
@@ -1546,7 +1548,7 @@ fn apply_bindings(
     // `Spill` 现在真有生产者（池满时 `plan.spilled` → `to_loc_map`），放行它才让家一路
     // 交付到 AST；后端的 `home_skips_frame_slot`据此不再给同一个对象留变量槽，
     // 否则溢出对象会同时付「spill band 一格 + 变量区一格」两份帧。
-    let mut homes: HashMap<String, Location> = HashMap::new();
+    let mut homes: HashMap<crate::symbol::Sym, Location> = HashMap::new();
     let mut unrepresentable: Vec<String> = Vec::new();
     let folded = plan.loc.fold_for_codegen(splits);
     if dump_on() {
@@ -1559,13 +1561,14 @@ fn apply_bindings(
         );
     }
     for (local, loc) in folded {
+        let key = crate::symbol::Sym::intern(&local);
         match loc {
             Some(Location::Reg(r)) if r.bank == RegBank::Gp && pool_reg_name(r.n).is_some() => {
-                homes.insert(local, Location::Reg(r));
+                homes.insert(key, Location::Reg(r));
             },
             Some(Location::Spill(slot)) => {
                 // 溢出槽就是内存：它不需要名字表里的文本名，也不占用任何寄存器
-                homes.insert(local, Location::Spill(slot));
+                homes.insert(key, Location::Spill(slot));
             },
             Some(_) => unrepresentable.push(local),
             None => unrepresentable.push(local),
@@ -1893,7 +1896,7 @@ mod tests {
             .decls
             .iter()
             .find_map(|d| match d {
-                crate::ast::Decl::Func(f) if f.name.name == fname => Some(f.clone()),
+                crate::ast::Decl::Func(f) if f.name.name == fname => Some((**f).clone()),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("源里没有函数 {fname}"))
@@ -2180,7 +2183,7 @@ mod tests {
                         if let Some(rn) = &v.register_name {
                             let got = pooled_reg_of(rn).expect("落地名必须是池里的号");
                             assert_eq!(
-                                table.get(&v.name.name).copied(),
+                                table.get(v.name.name.as_str()).copied(),
                                 Some(got),
                                 "AST 把 {} 绑到了 %{}，但表里没有这个家",
                                 v.name.name,
@@ -2679,7 +2682,7 @@ mod tests {
         let param = |nm: &str| crate::ast::Param {
             ty: Type::Long,
             name: Some(crate::ast::Ident {
-                name: nm.to_string(),
+                name: nm.to_string().into(),
                 span: sp.clone(),
             }),
             span: sp.clone(),

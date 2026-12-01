@@ -29,7 +29,8 @@
 use std::collections::{BTreeMap, HashSet};
 
 use crate::ast::{
-    BinOp, Block, BlockItem, Decl, Designator, Expr, InitItem, Program, Stmt, Type, UnOp,
+    AsmPayload, BinOp, Block, BlockItem, Decl, Designator, Expr, InitItem, OffsetofPayload,
+    Program, Stmt, Type, UnOp,
 };
 use crate::ir::Module;
 
@@ -133,7 +134,7 @@ impl Lin {
 fn atom_key(e: &Expr, volatiles: &HashSet<String>) -> Option<String> {
     match e {
         Expr::Ident { name, ty, .. } => {
-            if volatiles.contains(&name.name) {
+            if volatiles.contains(name.name.as_str()) {
                 return None;
             }
             let k = sint_key(ty)?;
@@ -316,7 +317,7 @@ fn ptr_addr_key(e: &Expr, volatiles: &HashSet<String>) -> Option<(String, i128)>
 fn lvalue_addr_key(e: &Expr, volatiles: &HashSet<String>) -> Option<(String, i128)> {
     match e {
         Expr::Ident { name, .. } => {
-            if volatiles.contains(&name.name) {
+            if volatiles.contains(name.name.as_str()) {
                 return None;
             }
             Some((format!("v:{}", name.name), 0))
@@ -383,7 +384,7 @@ fn collect_volatiles_decl(decl: &Decl, out: &mut HashSet<String>) {
     match decl {
         Decl::Var(v) => {
             if v.quals.is_volatile() {
-                out.insert(v.name.name.clone());
+                out.insert(v.name.name.to_string());
             }
             if let Some(init) = &v.init {
                 collect_volatiles_expr(init, out);
@@ -479,9 +480,10 @@ fn collect_volatiles_stmt(s: &Stmt, out: &mut HashSet<String>) {
                 collect_volatiles_block(&case.body, out);
             }
         },
-        Stmt::AsmGoto {
-            outputs, inputs, ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs, inputs, ..
+            } = &**data;
             for e in outputs.iter().chain(inputs) {
                 collect_volatiles_expr(e, out);
             }
@@ -542,14 +544,16 @@ fn collect_volatiles_expr(e: &Expr, out: &mut HashSet<String>) {
             }
         },
         Expr::StmtExpr { block, .. } => collect_volatiles_block(block, out),
-        Expr::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
             for e in outputs.iter().chain(inputs) {
                 collect_volatiles_expr(e, out);
             }
         },
-        Expr::Offsetof { indices, .. } => {
+        Expr::Offsetof { data, .. } => {
+            let OffsetofPayload { indices, .. } = &**data;
             for e in indices {
                 collect_volatiles_expr(e, out);
             }
@@ -692,9 +696,10 @@ fn fold_stmt(s: &mut Stmt, volatiles: &HashSet<String>, so: bool) {
             }
         },
         Stmt::GotoIndirect { expr, .. } => fold_expr(expr, volatiles, so),
-        Stmt::AsmGoto {
-            outputs, inputs, ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs, inputs, ..
+            } = &mut **data;
             for e in outputs.iter_mut().chain(inputs.iter_mut()) {
                 fold_expr(e, volatiles, so);
             }
@@ -754,14 +759,16 @@ fn fold_expr(e: &mut Expr, volatiles: &HashSet<String>, so: bool) {
             }
         },
         Expr::StmtExpr { block, .. } => fold_block(&mut block.items, volatiles, so),
-        Expr::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let AsmPayload {
+                outputs, inputs, ..
+            } = &mut **data;
             for e in outputs.iter_mut().chain(inputs.iter_mut()) {
                 fold_expr(e, volatiles, so);
             }
         },
-        Expr::Offsetof { indices, .. } => {
+        Expr::Offsetof { data, .. } => {
+            let OffsetofPayload { indices, .. } = &mut **data;
             for e in indices {
                 fold_expr(e, volatiles, so);
             }

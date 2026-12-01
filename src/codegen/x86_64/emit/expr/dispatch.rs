@@ -1283,7 +1283,7 @@ impl Codegen {
                         // 把**目标地址**放进 dst。
                         if self.is_global_not_local(&name.name) {
                             self.emit_global_addr(dst, &name.name);
-                        } else if let Some(&off) = self.vla_offsets.get(&name.name) {
+                        } else if let Some(&off) = self.vla_offsets.get(name.name.as_str()) {
                             // VM struct/VLA 变量: 地址 = 数据区基址
                             self.load_stack(dst, off);
                         } else {
@@ -1438,10 +1438,13 @@ impl Codegen {
                             if self.is_global_not_local(&name.name) {
                                 self.gen_int128_store(&name.name);
                             } else if self.current_func_is_nested
-                                && self.upvar_offsets.contains_key(&name.name)
+                                && self.upvar_offsets.contains_key(name.name.as_str())
                             {
-                                let parent_off =
-                                    self.upvar_offsets.get(&name.name).copied().unwrap_or(0);
+                                let parent_off = self
+                                    .upvar_offsets
+                                    .get(name.name.as_str())
+                                    .copied()
+                                    .unwrap_or(0);
                                 self.store_upvar(0, parent_off, 8, &name.name);
                                 self.store_upvar(2, parent_off + 8, 8, &name.name);
                             } else {
@@ -1479,10 +1482,13 @@ impl Codegen {
                                 self.emit_global_store(dst, &name.name);
                             }
                         } else if self.current_func_is_nested
-                            && self.upvar_offsets.contains_key(&name.name)
+                            && self.upvar_offsets.contains_key(name.name.as_str())
                         {
-                            let parent_off =
-                                self.upvar_offsets.get(&name.name).copied().unwrap_or(0);
+                            let parent_off = self
+                                .upvar_offsets
+                                .get(name.name.as_str())
+                                .copied()
+                                .unwrap_or(0);
                             self.store_upvar(dst, parent_off, l_ty.size(), &name.name);
                         } else if matches!(l_ty, Type::Vector(_, _)) {
                             self.gen_vector_store(&name.name);
@@ -1932,7 +1938,7 @@ impl Codegen {
                             // VLA/VM struct 变量: [off] 存数据基址, 须加载
                             // 而非 lea 槽地址 (否则寻址到元数据槽,
                             // pr82210: s.a[i].c 写坏基址槽)
-                            if self.vla_offsets.contains_key(&name.name) {
+                            if self.vla_offsets.contains_key(name.name.as_str()) {
                                 self.load_stack(0, off);
                             } else {
                                 // LEA rax, [r13 + off]
@@ -3478,7 +3484,7 @@ impl Codegen {
             Expr::AlignofExpr { e, .. } => {
                 // Special handling for function identifiers: use FuncDecl alignment
                 if let Expr::Ident { name, .. } = e.as_ref() {
-                    if let Some(&align) = self.func_alignments.get(&name.name) {
+                    if let Some(&align) = self.func_alignments.get(name.name.as_str()) {
                         self.mov_imm(dst, align as i128);
                     } else {
                         // Not found or not a function - use type's default alignment
@@ -3488,19 +3494,14 @@ impl Codegen {
                     self.mov_imm(dst, e.ty().align() as i128);
                 }
             },
-            Expr::Offsetof {
-                ty,
-                ref member,
-                ref indices,
-                ..
-            } => {
+            Expr::Offsetof { ty, ref data, .. } => {
                 // 编译期下标并入 base_off，运行期下标带各自的元素类型逐个乘 stride：
                 // 一条 member-designator 里可能有多段带下标（`kv[0].tnode[i]`），
                 // 每段 stride 不同，不能只按「字段类型」整体循环。
-                let (base_off, plan) = Self::offsetof_plan(ty, member, indices);
+                let (base_off, plan) = Self::offsetof_plan(ty, &data.member, &data.indices);
                 self.mov_imm(dst, base_off as i128);
                 for (idx_no, elem_ty) in plan {
-                    let idx_expr = &indices[idx_no];
+                    let idx_expr = &data.indices[idx_no];
                     // 下标表达式里可能有**调用**（`offsetof(struct skb_shared_info,
                     // frags[skb_shinfo(skb)->nr_frags])` 就是），返回值落在 `%rax`，
                     // 而 `dst` 常常正是 `%rax` —— `mov_imm(dst, base_off)` 刚写进去的
@@ -3576,19 +3577,19 @@ impl Codegen {
                 self.gen_expr(l, Self::EVAL_BASE);
                 self.gen_expr(r, dst);
             },
-            Expr::AsmExpr {
-                asm_str,
-                outputs,
-                output_names,
-                output_constraints,
-                inputs,
-                input_names,
-                input_constraints,
-                clobbers,
-                volatile,
-                span,
-                ..
-            } => {
+            Expr::AsmExpr { data, span, .. } => {
+                let crate::ast::AsmPayload {
+                    asm_str,
+                    outputs,
+                    output_names,
+                    output_constraints,
+                    inputs,
+                    input_names,
+                    input_constraints,
+                    clobbers,
+                    volatile,
+                    ..
+                } = &**data;
                 self.current_asm_src_line = span.line;
                 self.emit_inline_asm(
                     asm_str,
@@ -3733,7 +3734,7 @@ impl Codegen {
                             self.bind_decl_home(v);
                             if let Some(ref fn_name) = v.cleanup_fn {
                                 self.cleanup_vars
-                                    .push((v.name.name.clone(), fn_name.clone()));
+                                    .push((v.name.name.to_string(), fn_name.clone()));
                             }
                             if !self.decl_skips_frame_slot(v) {
                                 self.register_var(&v.name.name, &v.ty);
@@ -3761,7 +3762,7 @@ impl Codegen {
                                 } else if let Expr::String { data, .. } = init {
                                     // 字符数组 + 字符串字面量：复制内容而不是指针 (同 `gen_block_item`)。
                                     if matches!(&v.ty, Type::Array(_, _)) {
-                                        let (name, ty) = (v.name.name.clone(), v.ty.clone());
+                                        let (name, ty) = (v.name.name.to_string(), v.ty.clone());
                                         self.gen_char_array_str_init(&name, &ty, data);
                                     } else {
                                         self.gen_expr(init, Self::EVAL_BASE);
@@ -3774,7 +3775,7 @@ impl Codegen {
                                     // sret 调用在 rax 里交付的是**缓冲地址**，与大小
                                     // 无关（`guard(mutex)` 8 字节 `class_mutex_t`）。
                                     let dst_ty = v.ty.clone();
-                                    let dst_name = v.name.name.clone();
+                                    let dst_name = v.name.name.to_string();
                                     self.gen_aggregate_assign(&dst_name, &dst_ty, init);
                                 } else if matches!(
                                     // 浮点: 结果在 xmm0, 必须用 movsd/movss 存回栈 (同 Stmt::Decl 路径)
@@ -3936,7 +3937,9 @@ impl Codegen {
                     name, ty: id_ty, ..
                 } = e.as_ref()
                 {
-                    if matches!(id_ty, Type::Func(_, _)) && !self.var_map.contains_key(&name.name) {
+                    if matches!(id_ty, Type::Func(_, _))
+                        && !self.var_map.contains_key(name.name.as_str())
+                    {
                         // &func: 函数地址
                         // 沿作用域链解析嵌套函数引用 (支持兄弟/祖先定义)
                         if let Some((unique, hops, offs)) = self.resolve_nested_func_ref(&name.name)
@@ -3946,15 +3949,15 @@ impl Codegen {
                             let effective_name = self
                                 .nested_func_renames
                                 .get(&self.current_func_name)
-                                .and_then(|m| m.get(&name.name))
+                                .and_then(|m| m.get(name.name.as_str()))
                                 .cloned()
-                                .unwrap_or_else(|| name.name.clone());
+                                .unwrap_or_else(|| name.name.to_string());
                             self.emit_func_addr(dst, &effective_name);
                         }
                     } else if self.is_global_not_local(&name.name) {
                         self.emit_global_addr(dst, &name.name);
                     } else if self.current_func_is_nested
-                        && self.upvar_offsets.contains_key(&name.name)
+                        && self.upvar_offsets.contains_key(name.name.as_str())
                     {
                         // 嵌套函数里 `&外层变量`: 必须走静态链（gen_lvalue_addr 的
                         // upvar 分支，含 VLA/VM struct 的元数据槽二次加载）。
@@ -3962,7 +3965,7 @@ impl Codegen {
                         // 这个名字，它会**在本帧懒分配一个同名槽**，于是 `&b` 指向
                         // 自己的帧：pr8081 的 `return *(block *)&b;` 拷回本帧垃圾。
                         self.gen_lvalue_addr(e, dst);
-                    } else if let Some(&off) = self.vla_offsets.get(&name.name) {
+                    } else if let Some(&off) = self.vla_offsets.get(name.name.as_str()) {
                         // VLA/VM struct 变量: 取地址 = 数据区基址 (元数
                         // 据槽), 与数组名衰减语义一致 (C11 6.5.3.2: &
                         // 返回对象首地址, 非元数据槽)
@@ -4064,7 +4067,7 @@ impl Codegen {
                             } else {
                                 self.emit_global_load(0, &arr_name.name);
                             }
-                        } else if self.vla_offsets.contains_key(&arr_name.name) {
+                        } else if self.vla_offsets.contains_key(arr_name.name.as_str()) {
                             let off = self.var_offset(&arr_name.name);
                             self.load_stack(0, off);
                         } else if matches!(arr_ty, Type::Array(_, _) | Type::Vector(_, _)) {

@@ -1340,8 +1340,8 @@ impl Codegen {
                 // Non-local goto: 嵌套函数 goto 到父函数中的标签.
                 // 标签不在当前函数体内定义 → 需要恢复父帧指针.
                 // r10 (静态链) 指向父帧, 将其加载到 r13 (帧指针).
-                let is_nonlocal =
-                    self.current_func_is_nested && !self.local_labels.contains(&target.name);
+                let is_nonlocal = self.current_func_is_nested
+                    && !self.local_labels.contains(target.name.as_str());
                 if is_nonlocal {
                     // mov r13, r10  (恢复父帧指针)
                     self.emit_insn(&Insn::mov_rm_reg(
@@ -1446,7 +1446,7 @@ impl Codegen {
                 self.emit_eh_landing_pad_rsp_restore();
                 let slots = match (&**object, &**selector) {
                     (Expr::Ident { name: o, .. }, Expr::Ident { name: s, .. }) => {
-                        Some((o.name.clone(), s.name.clone()))
+                        Some((o.name, s.name))
                     },
                     _ => None,
                 };
@@ -1721,19 +1721,19 @@ impl Codegen {
                 }
             },
             Stmt::Fallthrough { .. } => {},
-            Stmt::AsmGoto {
-                asm_str,
-                outputs,
-                output_names,
-                output_constraints,
-                inputs,
-                input_names,
-                input_constraints,
-                clobbers,
-                goto_labels,
-                volatile: _,
-                span,
-            } => {
+            Stmt::AsmGoto { data, span } => {
+                let crate::ast::AsmGotoPayload {
+                    asm_str,
+                    outputs,
+                    output_names,
+                    output_constraints,
+                    inputs,
+                    input_names,
+                    input_constraints,
+                    clobbers,
+                    goto_labels,
+                    volatile: _,
+                } = &**data;
                 // 记录 asm 语句的源行号, 使 mini-asm 警告能附带源位置
                 self.current_asm_src_line = span.line;
                 // 将 GCC 的 %lN / %l[name] / %c[label] 占位符解析为 C 标签名。
@@ -2015,7 +2015,7 @@ impl Codegen {
                 // cleanup 属性变量注册
                 if let Some(ref fn_name) = v.cleanup_fn {
                     self.cleanup_vars
-                        .push((v.name.name.clone(), fn_name.clone()));
+                        .push((v.name.name.to_string(), fn_name.clone()));
                 }
                 // 定义+声明一体的 struct/union 类型: 变量声明点即类型
                 // 声明点, 触发 VM 槽绑定/静态清除 (parser 不产生独立
@@ -2061,7 +2061,7 @@ impl Codegen {
                             || Self::agg_assign_is_whole_copy(&v.ty, init)
                         {
                             let dst_ty = v.ty.clone();
-                            let dst_name = v.name.name.clone();
+                            let dst_name = v.name.name.to_string();
                             self.gen_aggregate_assign(&dst_name, &dst_ty, init);
                         } else if matches!(&v.ty, Type::Complex(_)) {
                             self.gen_complex_decl_init(&v.name.name, &v.ty, init);

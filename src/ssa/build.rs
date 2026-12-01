@@ -455,7 +455,7 @@ impl Builder {
             kind: InstKind::MemberAddr {
                 obj,
                 obj_ty: addr_obj_ty,
-                field: field.name.clone(),
+                field: field.name.to_string(),
                 ty: f_ty.clone(),
                 is_arrow: addr_is_arrow,
             },
@@ -862,7 +862,7 @@ impl Builder {
                         self.emit(Inst {
                             dest: Some(addr.clone()),
                             kind: InstKind::AddrOf {
-                                base: name.name.clone(),
+                                base: name.name.to_string(),
                             },
                             span: span.clone(),
                         });
@@ -883,8 +883,8 @@ impl Builder {
                     return Operand::Var(v);
                 }
                 // 全局变量 -> SymAddr 占位
-                if let Some(g) = self.func.globals.get(&name.name) {
-                    return Operand::SymAddr(name.name.clone(), g.ty.clone());
+                if let Some(g) = self.func.globals.get(name.name.as_str()) {
+                    return Operand::SymAddr(name.name.to_string(), g.ty.clone());
                 }
                 // 未在本函数登记的名字 = 文件作用域对象 (全局变量 / 函数 / 数组)。
                 // 携带类型必须用**前端已算出的 `ty`**, 不能无条件写 `Ptr(void)`:
@@ -892,7 +892,7 @@ impl Builder {
                 // 「函数名作右值 ⇒ 取符号地址 (`lea add(%rip)`)」与「普通对象 ⇒ 读内存」;
                 // 写成 `Ptr(void)` 会让函数名走进「未声明变量」回退路径, 变成读一个
                 // **从未被写的栈槽** (实测 `int (*g)(int,int) = add;` 在 -O2 下 SEGV)。
-                Operand::SymAddr(name.name.clone(), ty.clone())
+                Operand::SymAddr(name.name.to_string(), ty.clone())
             },
             Expr::Binop { op, l, r, span, ty } => {
                 let lo = self.lower_expr(l);
@@ -1022,7 +1022,7 @@ impl Builder {
                             self.emit(Inst {
                                 dest: Some(addr.clone()),
                                 kind: InstKind::AddrOf {
-                                    base: name.name.clone(),
+                                    base: name.name.to_string(),
                                 },
                                 span: span.clone(),
                             });
@@ -1038,7 +1038,7 @@ impl Builder {
                             });
                             // 仍然创建一个新版本供后续引用
                             let nv = SsaVar {
-                                base: name.name.clone(),
+                                base: name.name.to_string(),
                                 version: self.next_version(&name.name),
                                 ty: var_ty.clone(),
                                 span: span.clone(),
@@ -1048,7 +1048,7 @@ impl Builder {
                         }
                     }
                     let new_v = SsaVar {
-                        base: name.name.clone(),
+                        base: name.name.to_string(),
                         version: self.next_version(&name.name),
                         ty: var_ty.clone(),
                         span: span.clone(),
@@ -1321,7 +1321,7 @@ impl Builder {
                         kind: InstKind::MemberAddr {
                             obj,
                             obj_ty: member_obj_ty,
-                            field: field.name.clone(),
+                            field: field.name.to_string(),
                             ty: ty.clone(),
                             is_arrow: member_is_arrow,
                         },
@@ -1354,7 +1354,7 @@ impl Builder {
                     kind: InstKind::MemberLoad {
                         obj,
                         obj_ty: member_obj_ty,
-                        field: field.name.clone(),
+                        field: field.name.to_string(),
                         ty: ty.clone(),
                         is_volatile: obj_is_volatile,
                         is_arrow: member_is_arrow,
@@ -1426,7 +1426,7 @@ impl Builder {
                     self.emit(Inst {
                         dest: Some(dest.clone()),
                         kind: InstKind::AddrOf {
-                            base: name.name.clone(),
+                            base: name.name.to_string(),
                         },
                         span: span.clone(),
                     });
@@ -1558,7 +1558,7 @@ impl Builder {
                         (Operand::Var(load_dest), Some(addr))
                     } else {
                         let cur_v = self.lookup(&name.name).unwrap_or_else(|| SsaVar {
-                            base: name.name.clone(),
+                            base: name.name.to_string(),
                             version: 0,
                             ty: ty.clone(),
                             span: span.clone(),
@@ -1609,7 +1609,7 @@ impl Builder {
                         });
                     }
                     let nv = SsaVar {
-                        base: name.name.clone(),
+                        base: name.name.to_string(),
                         // 全局与被取址的局部不占版本: 下面既不发射 `dest = nv` 的指令,
                         // 也不 `define(nv)`。
                         version: if is_global || is_mem_local {
@@ -1742,30 +1742,30 @@ impl Builder {
             },
             Expr::AlignofTy { ty, .. } => Operand::Int(ty.align() as i128),
             Expr::AlignofExpr { e, .. } => Operand::Int(e.ty().align() as i128),
-            Expr::Offsetof { ty, member, .. } => {
+            Expr::Offsetof { ty, data, .. } => {
                 // 运行期下标不是常量：`eval_offsetof` 只能算出常量前缀（读不出的
                 // 下标 `unwrap_or(0)`），旧路径会把它静默当成 0 —— 内核
                 // `TNODE_SIZE(n)` 在 -O2 的 SSA 函数里就会变 0。整个函数退回 AST
                 // 通道，由 codegen 的 `offsetof_plan` 按「基偏移 + 下标 × stride」
                 // 发射。
-                if member.contains('?') {
+                if data.member.contains('?') {
                     self.unsupported("offsetof with runtime subscript");
                 }
-                Operand::Int(crate::const_eval::eval_offsetof(ty, member) as i128)
+                Operand::Int(crate::const_eval::eval_offsetof(ty, &data.member) as i128)
             },
-            Expr::AsmExpr {
-                asm_str,
-                outputs,
-                output_names,
-                output_constraints,
-                inputs,
-                input_names,
-                input_constraints,
-                clobbers,
-                volatile,
-                span,
-                ty,
-            } => {
+            Expr::AsmExpr { data, span, ty } => {
+                let crate::ast::AsmPayload {
+                    asm_str,
+                    outputs,
+                    output_names,
+                    output_constraints,
+                    inputs,
+                    input_names,
+                    input_constraints,
+                    clobbers,
+                    volatile,
+                    ..
+                } = &**data;
                 // SSA 通道把最热的几个值钉进 callee-saved 池（`regalloc::POOL` 的
                 // rbx/r12/r14/r15，外加延伸池 r8/r9），这些「寄存器家」对本条 asm
                 // 是**不可用**的（发射端 `AsmRegisterPlanner` 构造时按
@@ -1917,7 +1917,7 @@ impl Builder {
                     match out {
                         Expr::Ident { name, ty, .. } => {
                             let v = SsaVar {
-                                base: name.name.clone(),
+                                base: name.name.to_string(),
                                 version: self.next_version(&name.name),
                                 ty: ty.clone(),
                                 span: span.clone(),
@@ -2363,16 +2363,16 @@ impl Builder {
             },
             // goto/label 支持
             Stmt::Label { name, stmt, .. } => {
-                let label_name = name.name.clone();
+                let label_name = name.name;
                 // 创建 label BB (如果尚未创建)
                 let label_bb = self
                     .label_bbs
-                    .entry(label_name.clone())
+                    .entry(label_name.to_string())
                     .or_insert_with(|| self.func.unique_bb(&label_bb_name(&label_name)))
                     .clone();
                 // 保存当前变量版本快照 (用于 phi 插入)
                 self.label_var_snapshots
-                    .insert(label_name, self.current.clone());
+                    .insert(label_name.to_string(), self.current.clone());
                 // 从当前 BB 跳转到 label BB
                 if let Some(b) = self.func.blocks.get_mut(&self.cur) {
                     if matches!(b.term, Terminator::Unreachable) {
@@ -2389,15 +2389,16 @@ impl Builder {
                 self.lower_stmt(stmt);
             },
             Stmt::Goto { target, .. } => {
-                let label_name = target.name.clone();
+                let label_name = target.name;
                 // 确保目标 label BB 存在
                 let target_bb = self
                     .label_bbs
-                    .entry(label_name.clone())
+                    .entry(label_name.to_string())
                     .or_insert_with(|| self.func.unique_bb(&label_bb_name(&label_name)))
                     .clone();
                 // 记录待解析的 goto
-                self.pending_gotos.push((self.cur.clone(), label_name));
+                self.pending_gotos
+                    .push((self.cur.clone(), label_name.to_string()));
                 // 设置跳转
                 self.set_term(Terminator::Jump(target_bb.clone()));
                 if let Some(b) = self.func.blocks.get_mut(&self.cur) {
@@ -2553,12 +2554,12 @@ impl Builder {
                         // 保留原始声明,不做 SSA 化
                         self.emit(Inst {
                             dest: None,
-                            kind: InstKind::PreservedDecl { var: v.clone() },
+                            kind: InstKind::PreservedDecl { var: (**v).clone() },
                             span: v.span.clone(),
                         });
                         // 仍然定义变量以便后续使用
                         let v_0 = SsaVar {
-                            base: v.name.name.clone(),
+                            base: v.name.name.to_string(),
                             version: self.next_version(&v.name.name),
                             ty: v.ty.clone(),
                             span: v.span.clone(),
@@ -2580,7 +2581,7 @@ impl Builder {
                         }
                     } else if let Some(init) = &v.init {
                         let v_0 = SsaVar {
-                            base: v.name.name.clone(),
+                            base: v.name.name.to_string(),
                             version: self.next_version(&v.name.name),
                             ty: v.ty.clone(),
                             span: v.span.clone(),
@@ -2591,7 +2592,7 @@ impl Builder {
                         self.define(v_0);
                     } else {
                         let v_0 = SsaVar {
-                            base: v.name.name.clone(),
+                            base: v.name.name.to_string(),
                             version: self.next_version(&v.name.name),
                             ty: v.ty.clone(),
                             span: v.span.clone(),
@@ -2688,7 +2689,7 @@ fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> 
         }
         return None;
     }
-    let mut func = Function::new(f.name.name.clone(), f.ret_ty.clone(), f.span.clone());
+    let mut func = Function::new(f.name.name.to_string(), f.ret_ty.clone(), f.span.clone());
     func.is_cold = f.is_cold;
     func.is_hot = f.is_hot;
     func.is_noreturn = f.is_noreturn;
@@ -2726,14 +2727,14 @@ fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> 
     for p in &f.params {
         if let Some(n) = &p.name {
             let v = SsaVar {
-                base: n.name.clone(),
+                base: n.name.to_string(),
                 version: 0,
                 ty: p.ty.clone(),
                 span: p.span.clone(),
             };
             builder.func.params.push(v.clone());
             // Store parameter qualifiers for alias analysis (restrict)
-            builder.func.param_quals.insert(n.name.clone(), p.quals);
+            builder.func.param_quals.insert(n.name.to_string(), p.quals);
             builder.define(v);
         }
     }

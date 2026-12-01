@@ -60,14 +60,14 @@ pub struct StaticLocalInfo {
 #[derive(Debug, Clone, Default)]
 pub struct StaticLocalMap {
     /// 按函数名索引: func_name -> [StaticLocalInfo]
-    pub by_function: HashMap<String, Vec<StaticLocalInfo>>,
+    pub by_function: HashMap<crate::symbol::Sym, Vec<StaticLocalInfo>>,
     /// 快速查找: mangled_name -> StaticLocalInfo
-    pub by_mangled: HashMap<String, StaticLocalInfo>,
+    pub by_mangled: HashMap<crate::symbol::Sym, StaticLocalInfo>,
     /// 源码名 -> mangled 名 (每函数一个条目, 有序, 后注册的优先)
-    rename_map: HashMap<String, Vec<(String, String)>>,
+    rename_map: HashMap<crate::symbol::Sym, Vec<(String, String)>>,
     /// 需要运行时初始化的 static local: func_name -> [source_name]
     /// 由后端注册阶段回填.
-    runtime_init: HashMap<String, Vec<String>>,
+    runtime_init: HashMap<crate::symbol::Sym, Vec<String>>,
 }
 
 impl StaticLocalMap {
@@ -77,7 +77,7 @@ impl StaticLocalMap {
     /// 可以在持有返回借用的同时可变借用 `by_mangled` 等其它字段 (不相交
     /// 字段), 无需先把键复制一份 String.
     fn lookup_mangled<'m>(
-        rename_map: &'m HashMap<String, Vec<(String, String)>>,
+        rename_map: &'m HashMap<crate::symbol::Sym, Vec<(String, String)>>,
         func_name: &str,
         source_name: &str,
     ) -> Option<&'m str> {
@@ -165,7 +165,7 @@ impl StaticLocalMap {
         }
         // 更新 runtime_init 索引
         self.runtime_init
-            .entry(func_name.to_string())
+            .entry(crate::symbol::Sym::intern(func_name))
             .or_default()
             .push(source_name.to_string());
     }
@@ -238,7 +238,7 @@ fn collect_from_block(
                     // needs_runtime_init 由后端注册阶段根据实际初始化结果回填,
                     // 分析 pass 保守设为 false (假设可以静态初始化).
                     let info = StaticLocalInfo {
-                        source_name: v.name.name.clone(),
+                        source_name: v.name.name.to_string(),
                         mangled_name: mangled.clone(),
                         ty: v.ty.clone(),
                         init: v.init.clone(),
@@ -253,14 +253,15 @@ fn collect_from_block(
                         quals: v.quals,
                     };
                     map.by_function
-                        .entry(func_name.to_string())
+                        .entry(crate::symbol::Sym::intern(func_name))
                         .or_default()
                         .push(info.clone());
-                    map.by_mangled.insert(mangled.clone(), info);
+                    map.by_mangled
+                        .insert(crate::symbol::Sym::intern(&mangled), info);
                     map.rename_map
-                        .entry(func_name.to_string())
+                        .entry(crate::symbol::Sym::intern(func_name))
                         .or_default()
-                        .push((v.name.name.clone(), mangled));
+                        .push((v.name.name.to_string(), mangled));
                 }
                 // 初始化式里也可能藏语句表达式 (`static int x = ({ … });`),
                 // 静态与非静态都要下探 —— 后者里声明的 static 同样是本函数的
@@ -348,9 +349,10 @@ fn collect_from_stmt(map: &mut StaticLocalMap, func_name: &str, s: &Stmt, counte
         },
         Stmt::Label { stmt, .. } => collect_from_stmt(map, func_name, stmt, counter),
         Stmt::GotoIndirect { expr, .. } => collect_from_expr(map, func_name, expr, counter),
-        Stmt::AsmGoto {
-            outputs, inputs, ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs, inputs, ..
+            } = &**data;
             for e in outputs.iter().chain(inputs.iter()) {
                 collect_from_expr(map, func_name, e, counter);
             }

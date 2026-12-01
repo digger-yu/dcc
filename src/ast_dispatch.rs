@@ -309,12 +309,13 @@ fn walk_stmt(st: &Stmt, out: &mut DispatchFacts) {
             }
             walk_expr(expr, out);
         },
-        Stmt::AsmGoto {
-            outputs,
-            inputs,
-            goto_labels,
-            ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs,
+                inputs,
+                goto_labels,
+                ..
+            } = &**data;
             // 语句级 asm 一律算「本函数有 asm」，不管它有没有跳出目标：
             // 模板文本里写什么号是不可追溯的，而 %rbp 现在归本后端。
             out.any_asm = true;
@@ -415,9 +416,10 @@ fn walk_expr(e: &Expr, out: &mut DispatchFacts) {
         },
         Expr::VaArg { ap, .. } => walk_expr(ap, out),
         Expr::VaArgPack { .. } => {},
-        Expr::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
             out.any_asm = true;
             for x in outputs.iter().chain(inputs.iter()) {
                 walk_expr(x, out);

@@ -3245,7 +3245,8 @@ impl Codegen {
             // 存取栈槽 (如 signed int 用 4 字节 store, movsxd load).
             let (off, ref existing_ty) = *entry;
             if existing_ty != ty {
-                self.var_map.insert(name.to_string(), (off, ty.clone()));
+                self.var_map
+                    .insert(name.to_string().into(), (off, ty.clone()));
             }
             return off;
         }
@@ -3272,7 +3273,8 @@ impl Codegen {
             let layout = self.frame_layout;
             let off = layout.late_band_top - self.late_var_cursor - slots.saturating_mul(8);
             self.late_var_cursor = self.late_var_cursor.saturating_add(slots.saturating_mul(8));
-            self.var_map.insert(name.to_string(), (off, ty.clone()));
+            self.var_map
+                .insert(name.to_string().into(), (off, ty.clone()));
             self.note_volatile_var_slots(name, off);
             self.late_slot_used = self.late_slot_used.saturating_add(slots);
             if std::env::var_os("DCC_LATE_ALLOC").is_some() {
@@ -3332,7 +3334,8 @@ impl Codegen {
             }
         }
         let off = -(used + hdr) - (slots.saturating_sub(1) * 8);
-        self.var_map.insert(name.to_string(), (off, ty.clone()));
+        self.var_map
+            .insert(name.to_string().into(), (off, ty.clone()));
         self.note_volatile_var_slots(name, off);
         self.note_escaped_var_slots(name, off);
         self.var_map_total_slots = (used + slots * 8) / 8;
@@ -4168,14 +4171,14 @@ impl Codegen {
             return;
         };
         let mangled = info.mangled_name.clone();
-        let name = v.name.name.clone();
+        let name = v.name.name.to_string();
         let old = self
             .static_visible
             .entry(func.clone())
             .or_default()
-            .insert(name.clone(), mangled);
+            .insert(name.to_string(), mangled);
         if let Some(frame) = self.static_scope_undo.last_mut() {
-            frame.push((func, name, old));
+            frame.push((func, name.to_string(), old));
         }
     }
 

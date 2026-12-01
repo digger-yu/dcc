@@ -142,7 +142,7 @@ impl Codegen {
             .decls
             .iter()
             .filter_map(|d| match d {
-                Decl::Var(v) if !v.is_extern || v.init.is_some() => Some(v.name.name.clone()),
+                Decl::Var(v) if !v.is_extern || v.init.is_some() => Some(v.name.name.to_string()),
                 _ => None,
             })
             .collect();
@@ -158,7 +158,7 @@ impl Codegen {
                 // __attribute__((alias)): 变量别名由归属的 alias 路径发符号；
                 // 记到 emitted 里，免得下面遍历 globals_raw 时再发一份同名 LOCAL。
                 if v.alias_name.is_some() {
-                    emitted_var_syms.insert(v.name.name.clone());
+                    emitted_var_syms.insert(v.name.name.to_string());
                     continue;
                 }
                 // Skip variables with empty names
@@ -172,10 +172,10 @@ impl Codegen {
                 if v.is_extern && v.init.is_none() && var_has_definition(&v.name.name) {
                     continue;
                 }
-                if !emitted_var_syms.insert(v.name.name.clone()) {
+                if !emitted_var_syms.insert(v.name.name.to_string()) {
                     continue;
                 }
-                let g = self.globals_raw[&v.name.name].clone();
+                let g = self.globals_raw[&v.name.name.to_string()].clone();
                 let (section, bind) = if v.is_extern && v.init.is_none() && g.section == SHN_UNDEF {
                     (SHN_UNDEF, if v.is_weak { STB_WEAK } else { STB_GLOBAL })
                 } else {
@@ -275,7 +275,7 @@ impl Codegen {
             .decls
             .iter()
             .filter_map(|d| match d {
-                Decl::Func(f) if f.body.is_some() => Some(f.name.name.clone()),
+                Decl::Func(f) if f.body.is_some() => Some(f.name.name.to_string()),
                 _ => None,
             })
             .collect();
@@ -325,7 +325,7 @@ impl Codegen {
                     {
                         continue;
                     }
-                    if !emitted_func_syms.insert(f.name.name.clone()) {
+                    if !emitted_func_syms.insert(f.name.name.to_string()) {
                         continue;
                     }
                     global_syms.push(ElfSym {
@@ -672,7 +672,7 @@ impl Codegen {
                     };
                     if let Some(target_sym) = pick(&global_syms).or_else(|| pick(&local_syms)) {
                         let alias_sym = ElfSym {
-                            name: f.name.name.clone(),
+                            name: f.name.name.to_string(),
                             section: target_sym.section,
                             value: target_sym.value,
                             size: target_sym.size,
@@ -849,7 +849,7 @@ impl Codegen {
                     };
                     if let Some(target_sym) = pick(&global_syms).or_else(|| pick(&local_syms)) {
                         let alias_sym = ElfSym {
-                            name: v.name.name.clone(),
+                            name: v.name.name.to_string(),
                             section: target_sym.section,
                             value: target_sym.value,
                             size: target_sym.size,

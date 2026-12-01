@@ -54,7 +54,7 @@ pub struct Codegen {
     pub line_map: Vec<LineSpan>,
     pub pending: Vec<PendingJump>,
     pub next_label: u32,
-    pub var_map: HashMap<String, (i64, Type)>,
+    pub var_map: HashMap<crate::symbol::Sym, (i64, Type)>,
     pub loop_continue: Option<String>,
     pub loop_break: Option<String>,
     /// break 跳转目标栈：(标签，是否在 switch 内需先弹出 switch 值).
@@ -255,7 +255,7 @@ pub struct Codegen {
     /// 前驱**看全**」：只数到已经发出的跳转，所以要与 AST 给的应发条数比。两者相等才
     /// 说明剩下的都是落空边；不等（少 = 有回边或死代码里的边、多 = 发射器拆了条）一律
     /// 退回整体清。
-    pub(crate) a2_incoming: HashMap<String, u32>,
+    pub(crate) a2_incoming: HashMap<crate::symbol::Sym, u32>,
     /// 每个标签已经收了多少条前驱边（`jmp_rel32` 发射时累加）。
     pub(crate) a2_seen: HashMap<String, u32>,
     /// 某个标签的已知前驱出口事实**交集**。逐边在 `a2_contribute` 里取交，
@@ -316,7 +316,7 @@ pub struct Codegen {
     ///
     /// 只有一个读入口能看到它：`home_for`。地址类消费点也走同一个入口，所以「先查覆盖
     /// 再查家表」的优先级在全后端只有一份。
-    pub home_overrides: HashMap<String, crate::location::Location>,
+    pub home_overrides: HashMap<crate::symbol::Sym, crate::location::Location>,
     /// 延伸池家的保存槽（存/取两头都要的那个内存位置）。
     ///
     /// 在**规划期**建好（家在发射前定完），内容不随发射变化；每个条目就是一个
@@ -606,9 +606,9 @@ pub struct Codegen {
     ///
     /// 类型必须与家**同表携带**：绑定路径的读写要按声明宽度截断/扩展，与栈槽路径同一
     /// 口径，否则同一个变量在两条通路下会给出不同的值（实测）。
-    pub homes: HashMap<String, (crate::location::Location, Type)>,
+    pub homes: HashMap<crate::symbol::Sym, (crate::location::Location, Type)>,
     // file-scope 绑定的家：每个函数入口恢复
-    pub global_homes: HashMap<String, (crate::location::Location, Type)>,
+    pub global_homes: HashMap<crate::symbol::Sym, (crate::location::Location, Type)>,
     /// 本函数「后端自己挑的」家：名字 → 号。
     ///
     /// 只给**没走 SSA**的函数用（`VarDecl::home` 全空）。这类函数拿不到分配器的
@@ -616,7 +616,7 @@ pub struct Codegen {
     /// 是 gcc 的 10 倍，而 fib(32) 的耗时比恰好等于静态指令数比。这张表与
     /// `homes` 分开存，是因为 `bind_decl_home` 只在「本表命中」时才把声明绑上；
     /// 直接查 `homes` 会把同名全局绑定的号误当成局部变量的家。
-    pub auto_homes: HashMap<String, crate::location::Location>,
+    pub auto_homes: HashMap<crate::symbol::Sym, crate::location::Location>,
     /// 全程序里「地址被取走」的对象根名；只有 `addr_escaped_done` 为真时才参与判定
     /// （区分「扫过且为空」与「还没扫」）。判据本身在 `ast_gvn::addr_escaped_names`。
     pub addr_escaped: std::collections::HashSet<String>,
@@ -1038,7 +1038,7 @@ pub struct ParallelEmitCtx {
     /// 程序级符号事实的下行快照（与 `FuncEmitChunk::facts` 同一张字段表）。
     pub facts: SymbolFacts,
     pub error_attr_fns: HashSet<String>,
-    pub global_homes: HashMap<String, (crate::location::Location, Type)>,
+    pub global_homes: HashMap<crate::symbol::Sym, (crate::location::Location, Type)>,
     pub rodata: Vec<u8>,
     pub string_pool: HashMap<Vec<u8>, u64>,
     pub text_align: u64,
@@ -1548,16 +1548,28 @@ impl Codegen {
                     let fields: Arc<Vec<Field>> = Arc::new(sd.fields.clone());
                     let align = Type::aggregate_align_from_offsets(&sd.fields);
                     self.complete_struct_types.insert(
-                        sd.name.name.clone(),
-                        Type::Struct(sd.name.name.clone(), fields, align, false, sd.may_alias),
+                        sd.name.name.to_string(),
+                        Type::Struct(
+                            crate::symbol::Sym::intern(&sd.name.name),
+                            fields,
+                            align,
+                            false,
+                            sd.may_alias,
+                        ),
                     );
                 },
                 Decl::UnionDef(sd) if !sd.fields.is_empty() => {
                     let fields: Arc<Vec<Field>> = Arc::new(sd.fields.clone());
                     let align = Type::aggregate_align_from_offsets(&sd.fields);
                     self.complete_struct_types.insert(
-                        sd.name.name.clone(),
-                        Type::Union(sd.name.name.clone(), fields, align, false, sd.may_alias),
+                        sd.name.name.to_string(),
+                        Type::Union(
+                            crate::symbol::Sym::intern(&sd.name.name),
+                            fields,
+                            align,
+                            false,
+                            sd.may_alias,
+                        ),
                     );
                 },
                 Decl::Typedef { ty, .. } => {
@@ -1565,9 +1577,9 @@ impl Codegen {
                     if let Type::Struct(name, fields, align, reverse_sso, may_alias) = ty {
                         if !fields.is_empty() {
                             self.complete_struct_types.insert(
-                                name.clone(),
+                                name.to_string(),
                                 Type::Struct(
-                                    name.clone(),
+                                    *name,
                                     fields.clone(),
                                     *align,
                                     *reverse_sso,
@@ -1578,9 +1590,9 @@ impl Codegen {
                     } else if let Type::Union(name, fields, align, reverse_sso, may_alias) = ty {
                         if !fields.is_empty() {
                             self.complete_struct_types.insert(
-                                name.clone(),
+                                name.to_string(),
                                 Type::Union(
-                                    name.clone(),
+                                    *name,
                                     fields.clone(),
                                     *align,
                                     *reverse_sso,
@@ -1624,7 +1636,7 @@ impl Codegen {
                 }
                 // 记录 __attribute__((error)) 函数名，调用时发射 ud2
                 if f.error_msg.is_some() {
-                    self.error_attr_fns.insert(f.name.name.clone());
+                    self.error_attr_fns.insert(f.name.name.to_string());
                 }
             }
         }
@@ -1633,7 +1645,7 @@ impl Codegen {
         for decl in &prog.decls {
             if let Decl::Func(f) = decl {
                 self.func_alignments
-                    .insert(f.name.name.clone(), f.alignment.unwrap_or(8).max(1));
+                    .insert(f.name.name.to_string(), f.alignment.unwrap_or(8).max(1));
             }
         }
         // 预扫描: 记录每个函数的变参性。
@@ -1652,12 +1664,12 @@ impl Codegen {
             if let Decl::Func(f) = decl {
                 Self::register_func_sig(f, &mut self.func_param_types);
                 if f.is_variadic {
-                    self.variadic_funcs.insert(f.name.name.clone(), true);
+                    self.variadic_funcs.insert(f.name.name.to_string(), true);
                 } else if !f.is_old_style && (f.body.is_some() || !f.params.is_empty()) {
-                    self.variadic_funcs.insert(f.name.name.clone(), false);
+                    self.variadic_funcs.insert(f.name.name.to_string(), false);
                 }
                 if f.is_old_style {
-                    self.old_style_funcs.insert(f.name.name.clone());
+                    self.old_style_funcs.insert(f.name.name.to_string());
                 }
                 if let Some(body) = &f.body {
                     let mut nested = Vec::new();
@@ -1665,7 +1677,7 @@ impl Codegen {
                     for nf in nested {
                         Self::register_func_sig(&nf, &mut self.func_param_types);
                         if nf.is_old_style {
-                            self.old_style_funcs.insert(nf.name.name.clone());
+                            self.old_style_funcs.insert(nf.name.name.to_string());
                         }
                     }
                     // 嵌套函数的唯一符号名在此一次性预分配（以**唯一名**进
@@ -1682,25 +1694,26 @@ impl Codegen {
                 Decl::Func(f) => {
                     if let Some(ref label) = f.asm_label {
                         self.asm_label_map
-                            .insert(f.name.name.clone(), label.clone());
+                            .insert(f.name.name.to_string(), label.clone());
                     }
                 },
                 Decl::Var(v) => {
                     if let Some(ref label) = v.asm_label {
                         self.asm_label_map
-                            .insert(v.name.name.clone(), label.clone());
+                            .insert(v.name.name.to_string(), label.clone());
                     }
                     if v.is_thread_local {
                         if let Some(ref model) = v.tls_model {
                             self.tls_var_models
-                                .insert(v.name.name.clone(), model.clone());
+                                .insert(v.name.name.to_string(), model.clone());
                         }
                     }
                     // 段寄存器限定符加在**对象本体**上（`__seg_gs int gv;`）：那是符号的
                     // 属性，不挂在任何表达式的类型上，所以只能在此处进表。与 TLS 是两条
                     // 独立的轴（上面 `is_thread_local` 那支不干涉本支）。
                     if v.addr_space.is_segment() {
-                        self.global_seg.insert(v.name.name.clone(), v.addr_space);
+                        self.global_seg
+                            .insert(v.name.name.to_string(), v.addr_space);
                     }
                 },
                 _ => {},
@@ -1755,7 +1768,7 @@ impl Codegen {
             match item {
                 crate::ast::BlockItem::Decl(Decl::Var(v)) => {
                     if v.is_static && v.addr_space.is_segment() {
-                        out.push((v.name.name.clone(), v.addr_space));
+                        out.push((v.name.name.to_string(), v.addr_space));
                     }
                 },
                 crate::ast::BlockItem::Decl(Decl::Func(nf)) => {
@@ -1882,7 +1895,7 @@ impl Codegen {
         for decl in &prog.decls {
             if let Decl::Func(f) = decl {
                 if f.body.is_some() {
-                    self.defined_funcs.insert(f.name.name.clone());
+                    self.defined_funcs.insert(f.name.name.to_string());
                 }
             }
         }
@@ -1899,7 +1912,7 @@ impl Codegen {
                 // 别名只是同一存储的另一个名字。照分配路径走会给它一块自己的
                 // 零区，代码里对别名的访问读到的是零而不是目标（tree-ssa/ssa-fre-42）。
                 if let Some(target) = &v.alias_name {
-                    alias_vars.push((v.name.name.clone(), target.clone(), v.ty.clone()));
+                    alias_vars.push((v.name.name.to_string(), target.clone(), v.ty.clone()));
                     continue;
                 }
                 // 同一对象的另一次声明：存储已由选中的那次（带初值的那次）分配。
@@ -1937,7 +1950,7 @@ impl Codegen {
                         self.tbss_size = self.tbss_size.max(offset + sz as u64);
                     }
                     self.globals_raw.insert(
-                        v.name.name.clone(),
+                        v.name.name.to_string(),
                         GlobalVar {
                             offset,
                             size: sz,
@@ -1984,9 +1997,10 @@ impl Codegen {
                         let slot = offset as usize;
                         self.rodata[slot..slot + 8].copy_from_slice(&str_off.to_le_bytes());
                         // 4. 记录待修补变量
-                        self.rodata_string_init_globals.push(v.name.name.clone());
+                        self.rodata_string_init_globals
+                            .push(v.name.name.to_string());
                         self.globals_raw.insert(
-                            v.name.name.clone(),
+                            v.name.name.to_string(),
                             GlobalVar {
                                 offset,
                                 size: sz,
@@ -2012,7 +2026,7 @@ impl Codegen {
                     }
                 }
                 self.globals_raw.insert(
-                    v.name.name.clone(),
+                    v.name.name.to_string(),
                     GlobalVar {
                         offset,
                         size: sz,
@@ -2094,7 +2108,7 @@ impl Codegen {
             .filter_map(|d| {
                 if let Decl::Func(f) = d {
                     if f.is_constructor && f.body.is_some() {
-                        Some((f.ctor_priority.unwrap_or(65535), f.name.name.clone()))
+                        Some((f.ctor_priority.unwrap_or(65535), f.name.name.to_string()))
                     } else {
                         None
                     }
@@ -2109,7 +2123,7 @@ impl Codegen {
             .filter_map(|d| {
                 if let Decl::Func(f) = d {
                     if f.is_destructor && f.body.is_some() {
-                        Some((f.dtor_priority.unwrap_or(65535), f.name.name.clone()))
+                        Some((f.dtor_priority.unwrap_or(65535), f.name.name.to_string()))
                     } else {
                         None
                     }
@@ -2316,7 +2330,7 @@ impl Codegen {
         for decl in &prog.decls {
             if let Decl::Func(f) = decl {
                 if f.body.is_some() {
-                    self.defined_funcs.insert(f.name.name.clone());
+                    self.defined_funcs.insert(f.name.name.to_string());
                 }
             }
         }
@@ -2342,7 +2356,7 @@ impl Codegen {
                     if v.is_extern && v.init.is_none() {
                         self.register_extern_object(&v.name.name, &v.ty);
                     } else {
-                        alias_vars.push((v.name.name.clone(), target.clone(), v.ty.clone()));
+                        alias_vars.push((v.name.name.to_string(), target.clone(), v.ty.clone()));
                     }
                     continue;
                 }
@@ -2354,8 +2368,7 @@ impl Codegen {
                     // 文件作用域是唯一需要这句话的地方：与局部绑定不同，全局对象看起来
                     // 「应该住在某处」，而绑到一个会被调用毁掉的号上时这个期望正是错的。
                     self.diag_call_clobbered_global_binding(v, &loc);
-                    self.global_homes
-                        .insert(v.name.name.clone(), (loc, v.ty.clone()));
+                    self.global_homes.insert(v.name.name, (loc, v.ty.clone()));
                     continue;
                 }
                 let sz_raw = v.ty.size().max(1);
@@ -2431,7 +2444,7 @@ impl Codegen {
                         None => {},
                     }
                     self.globals_raw.insert(
-                        v.name.name.clone(),
+                        v.name.name.to_string(),
                         GlobalVar {
                             offset,
                             size: sz,
@@ -2562,7 +2575,7 @@ impl Codegen {
                                     };
                                     self.pending_data64_rels.push((
                                         ref_off,
-                                        ref_name.name.clone(),
+                                        ref_name.name.to_string(),
                                         SlotSec::Extra(sec_idx),
                                         rel_type,
                                         0,
@@ -2592,7 +2605,7 @@ impl Codegen {
                                         let addend = (i as i64) * elem_ty.size().max(1) as i64;
                                         self.pending_data64_rels.push((
                                             ref_off,
-                                            ref_name.name.clone(),
+                                            ref_name.name.to_string(),
                                             SlotSec::Extra(sec_idx),
                                             rel_type,
                                             addend,
@@ -2648,7 +2661,7 @@ impl Codegen {
                         }
                     }
                     self.globals_raw.insert(
-                        v.name.name.clone(),
+                        v.name.name.to_string(),
                         GlobalVar {
                             offset,
                             size: sz,
@@ -2791,7 +2804,7 @@ impl Codegen {
                                     };
                                     self.pending_data64_rels.push((
                                         ref_off,
-                                        ref_name.name.clone(),
+                                        ref_name.name.to_string(),
                                         SlotSec::Extra(sec_idx),
                                         rel_type,
                                         0,
@@ -2870,7 +2883,7 @@ impl Codegen {
                         }
                     }
                     self.globals_raw.insert(
-                        v.name.name.clone(),
+                        v.name.name.to_string(),
                         GlobalVar {
                             offset,
                             size: sz,
@@ -3024,7 +3037,7 @@ impl Codegen {
                                 };
                                 self.pending_data64_rels.push((
                                     ref_off,
-                                    ref_name.name.clone(),
+                                    ref_name.name.to_string(),
                                     SlotSec::Data,
                                     rel_type,
                                     0,
@@ -3075,7 +3088,7 @@ impl Codegen {
                                 };
                                 self.pending_data64_rels.push((
                                     ref_off,
-                                    ref_name.name.clone(),
+                                    ref_name.name.to_string(),
                                     SlotSec::Data,
                                     rel_type,
                                     0,
@@ -3109,7 +3122,7 @@ impl Codegen {
                     }
                 }
                 self.globals_raw.insert(
-                    v.name.name.clone(),
+                    v.name.name.to_string(),
                     GlobalVar {
                         offset,
                         size: sz,
@@ -3195,14 +3208,14 @@ impl Codegen {
                     if sec_name.is_empty() {
                         continue;
                     }
-                    if let Some(&func_start) = self.labels.get(&f.name.name) {
-                        let func_size =
-                            self.func_sizes
-                                .get(&f.name.name)
-                                .copied()
-                                .unwrap_or_else(|| {
-                                    self.compute_func_size_fallback(&f.name.name, func_start)
-                                });
+                    if let Some(&func_start) = self.labels.get(f.name.name.as_str()) {
+                        let func_size = self
+                            .func_sizes
+                            .get(f.name.name.as_str())
+                            .copied()
+                            .unwrap_or_else(|| {
+                                self.compute_func_size_fallback(&f.name.name, func_start)
+                            });
                         if func_size == 0 {
                             continue;
                         }
@@ -3240,7 +3253,7 @@ impl Codegen {
                             sec_off,
                         ));
                         custom_func_offsets.insert(
-                            f.name.name.clone(),
+                            f.name.name.to_string(),
                             ((sec_idx + 7) as u16, sec_off + (func_start - emitted_start)),
                         );
                     }
@@ -3254,7 +3267,7 @@ impl Codegen {
             for decl in &prog.decls {
                 if let Decl::Func(f) = decl {
                     if f.body.is_some() && f.section.is_none() && !f.is_cold {
-                        per_func.push(f.clone());
+                        per_func.push(f.as_ref().clone());
                     }
                     if let Some(body) = &f.body {
                         Self::collect_nested_funcs(&body.items, &mut per_func);
@@ -3262,20 +3275,20 @@ impl Codegen {
                 }
             }
             for f in &per_func {
-                if custom_func_offsets.contains_key(&f.name.name) {
+                if custom_func_offsets.contains_key(f.name.name.as_str()) {
                     continue;
                 }
                 if f.section.is_some() || f.is_cold {
                     continue;
                 }
-                if let Some(&func_start) = self.labels.get(&f.name.name) {
-                    let func_size =
-                        self.func_sizes
-                            .get(&f.name.name)
-                            .copied()
-                            .unwrap_or_else(|| {
-                                self.compute_func_size_fallback(&f.name.name, func_start)
-                            });
+                if let Some(&func_start) = self.labels.get(f.name.name.as_str()) {
+                    let func_size = self
+                        .func_sizes
+                        .get(f.name.name.as_str())
+                        .copied()
+                        .unwrap_or_else(|| {
+                            self.compute_func_size_fallback(&f.name.name, func_start)
+                        });
                     if func_size == 0 {
                         continue;
                     }
@@ -3313,7 +3326,7 @@ impl Codegen {
                         sec_off,
                     ));
                     custom_func_offsets.insert(
-                        f.name.name.clone(),
+                        f.name.name.to_string(),
                         ((sec_idx + 7) as u16, sec_off + (func_start - emitted_start)),
                     );
                 }
@@ -3922,7 +3935,7 @@ mod tests {
         assert_eq!(cg.frame_layout.spill_band_bytes, 24, "本用例需要一个非零 band");
         let want = cg.frame_layout.spill_off(1);
         cg.homes
-            .insert("v".to_string(), (Location::Spill(1), Type::Long));
+            .insert(crate::symbol::Sym::intern("v"), (Location::Spill(1), Type::Long));
         // Spill 家的声明不占变量槽 —— 三个消费臂拿到的坐标都来自 spill band，
         // `var_map` 里不应再有同名条目（否则就是同一对象双份计费）。
         assert!(!cg.var_map.contains_key("v"), "Spill 家不得同时登记变量槽");
@@ -3944,7 +3957,7 @@ mod tests {
 
         // 换成显式 `Stack(want)`（同一个坐标）：两条发射序列必须逐字节相同
         cg.homes
-            .insert("v".to_string(), (Location::Stack(want), Type::Long));
+            .insert(crate::symbol::Sym::intern("v"), (Location::Stack(want), Type::Long));
         cg.code.clear();
         cg.peep_last = None;
         cg.block_state.reset();
@@ -3970,7 +3983,7 @@ mod tests {
         assert_ne!(cg.stack_home_off("v"), want, "本用例必须真的在比较两个不同的坐标");
         // 而带外的家（Imm）仍得走点名报错，不得静默当成帧内坐标
         cg.homes
-            .insert("w".to_string(), (Location::Imm(7), Type::Long));
+            .insert(crate::symbol::Sym::intern("w"), (Location::Imm(7), Type::Long));
         cg.stack_home_off("w");
         assert!(
             err_codes(&cg).contains(&"E1129"),

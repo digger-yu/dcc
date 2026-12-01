@@ -44,9 +44,9 @@ impl ArmCodegen {
                 self.emit_load_imm(0, offset as i32);
             },
             Expr::Ident { name, .. } => {
-                if let Some(&off) = self.locals.get(&name.name) {
+                if let Some(&off) = self.locals.get(name.name.as_str()) {
                     self.emit_load_r0(off);
-                } else if self.global_rodata.contains_key(&name.name) {
+                } else if self.global_rodata.contains_key(name.name.as_str()) {
                     // 全局变量地址 (简化)
                     self.emit_load_imm(0, 0);
                 } else {
@@ -118,7 +118,7 @@ impl ArmCodegen {
                     match name.name.as_str() {
                         "__builtin_va_start" => {
                             if let Some(Expr::Ident { name: ap, .. }) = args.first() {
-                                let ap_off = *self.locals.get(&ap.name).unwrap_or(&0);
+                                let ap_off = *self.locals.get(ap.name.as_str()).unwrap_or(&0);
                                 self.gen_va_start(ap_off);
                             }
                             return;
@@ -160,24 +160,24 @@ impl ArmCodegen {
             Expr::Assign { l, r, .. } => {
                 self.gen_expr_from_ast(r);
                 if let Expr::Ident { name, .. } = l.as_ref() {
-                    if let Some(&off) = self.locals.get(&name.name) {
+                    if let Some(&off) = self.locals.get(name.name.as_str()) {
                         self.emit_store_r0(off);
                     }
                 }
             },
-            Expr::AsmExpr {
-                asm_str,
-                outputs,
-                output_names,
-                output_constraints,
-                inputs,
-                input_names,
-                input_constraints,
-                clobbers,
-                volatile,
-                span,
-                ..
-            } => {
+            Expr::AsmExpr { data, span, .. } => {
+                let crate::ast::AsmPayload {
+                    asm_str,
+                    outputs,
+                    output_names,
+                    output_constraints,
+                    inputs,
+                    input_names,
+                    input_constraints,
+                    clobbers,
+                    volatile,
+                    ..
+                } = &**data;
                 self.emit_inline_asm(
                     asm_str,
                     outputs,
@@ -187,7 +187,7 @@ impl ArmCodegen {
                     input_names,
                     input_constraints,
                     clobbers,
-                    &span.file,
+                    span.file(),
                     span.line,
                     *volatile,
                 );
@@ -204,7 +204,7 @@ impl ArmCodegen {
                 let is_double =
                     matches!(ty, crate::ast::Type::Double | crate::ast::Type::LongDouble);
                 let ap_off = match ap.as_ref() {
-                    Expr::Ident { name, .. } => *self.locals.get(&name.name).unwrap_or(&0),
+                    Expr::Ident { name, .. } => *self.locals.get(name.name.as_str()).unwrap_or(&0),
                     _ => 0,
                 };
                 if is_float {
@@ -217,7 +217,7 @@ impl ArmCodegen {
             // 指针操作: 取地址
             Expr::AddrOf { e, .. } => {
                 if let Expr::Ident { name, .. } = e.as_ref() {
-                    if let Some(&off) = self.locals.get(&name.name) {
+                    if let Some(&off) = self.locals.get(name.name.as_str()) {
                         // 变量地址 = fp + off。局部现位于 [fp-#k] (off 为负),
                         // ARM `add rd, fp, #imm` 只接受正立即数, 故负偏移走 sub。
                         if off >= 0 {
@@ -275,7 +275,7 @@ impl ArmCodegen {
                     match expr.ty() {
                         Type::Ptr(inner) | Type::Array(inner, _) => match &inner.base {
                             Type::Struct(name, _, _, _, _) | Type::Union(name, _, _, false, _) => {
-                                Some(name.clone())
+                                Some(*name)
                             },
                             _ => None,
                         },
@@ -285,7 +285,7 @@ impl ArmCodegen {
                     // s.member: expr.ty() 是结构体/联合体本身
                     match expr.ty() {
                         Type::Struct(name, _, _, _, _) | Type::Union(name, _, _, false, _) => {
-                            Some(name.clone())
+                            Some(name)
                         },
                         _ => None,
                     }
@@ -293,9 +293,11 @@ impl ArmCodegen {
                 let field_off = struct_name
                     .as_ref()
                     .and_then(|n| {
-                        self.aggregate_fields.get(n).and_then(|(fields, _)| {
-                            find_field(fields, &field.name).map(|(f, extra)| f.offset + extra)
-                        })
+                        self.aggregate_fields
+                            .get(n.as_str())
+                            .and_then(|(fields, _)| {
+                                find_field(fields, &field.name).map(|(f, extra)| f.offset + extra)
+                            })
                     })
                     .unwrap_or(0);
 
@@ -324,7 +326,7 @@ impl ArmCodegen {
                         // 值类型非零偏移: 通过帧偏移加载
                         // 如果 expr 是 Ident, 直接从帧加载字段偏移
                         if let Expr::Ident { name, .. } = expr.as_ref() {
-                            if let Some(&base_off) = self.locals.get(&name.name) {
+                            if let Some(&base_off) = self.locals.get(name.name.as_str()) {
                                 let total_off = base_off + field_off as i32;
                                 self.emit_ldr_fp_off(0, total_off);
                             }
@@ -336,7 +338,7 @@ impl ArmCodegen {
             // 前置自增: ++x
             Expr::PreInc { e, .. } => {
                 if let Expr::Ident { name, .. } = e.as_ref() {
-                    if let Some(&off) = self.locals.get(&name.name) {
+                    if let Some(&off) = self.locals.get(name.name.as_str()) {
                         self.emit_load_r0(off); // 加载当前值
                         self.emit_add_imm(0, 0, 1); // r0 += 1
                         self.emit_store_r0(off); // 存回
@@ -346,7 +348,7 @@ impl ArmCodegen {
             // 前置自减: --x
             Expr::PreDec { e, .. } => {
                 if let Expr::Ident { name, .. } = e.as_ref() {
-                    if let Some(&off) = self.locals.get(&name.name) {
+                    if let Some(&off) = self.locals.get(name.name.as_str()) {
                         self.emit_load_r0(off);
                         self.emit_sub_imm(0, 0, 1); // r0 -= 1
                         self.emit_store_r0(off); // 存回
@@ -356,7 +358,7 @@ impl ArmCodegen {
             // 后置自增: x++
             Expr::PostInc { e, .. } => {
                 if let Expr::Ident { name, .. } = e.as_ref() {
-                    if let Some(&off) = self.locals.get(&name.name) {
+                    if let Some(&off) = self.locals.get(name.name.as_str()) {
                         self.emit_load_r0(off); // 加载原值 (返回值)
                         self.emit_push(vec![0]); // 保存原值
                         self.emit_add_imm(0, 0, 1); // r0 += 1
@@ -368,7 +370,7 @@ impl ArmCodegen {
             // 后置自减: x--
             Expr::PostDec { e, .. } => {
                 if let Expr::Ident { name, .. } = e.as_ref() {
-                    if let Some(&off) = self.locals.get(&name.name) {
+                    if let Some(&off) = self.locals.get(name.name.as_str()) {
                         self.emit_load_r0(off);
                         self.emit_push(vec![0]);
                         self.emit_sub_imm(0, 0, 1);
@@ -422,7 +424,7 @@ impl ArmCodegen {
                 if *op == BinOp::Add {
                     // l += r
                     if let Expr::Ident { name, .. } = l.as_ref() {
-                        if let Some(&off) = self.locals.get(&name.name) {
+                        if let Some(&off) = self.locals.get(name.name.as_str()) {
                             self.gen_expr_from_ast(r);
                             self.emit_push(vec![0]); // 保存 r
                             self.emit_load_r0(off); // 加载 l
@@ -435,7 +437,7 @@ impl ArmCodegen {
                     // 其他复合赋值: 简化处理
                     self.gen_expr_from_ast(r);
                     if let Expr::Ident { name, .. } = l.as_ref() {
-                        if let Some(&off) = self.locals.get(&name.name) {
+                        if let Some(&off) = self.locals.get(name.name.as_str()) {
                             self.emit_store_r0(off);
                         }
                     }

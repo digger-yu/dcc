@@ -24,7 +24,7 @@ impl Codegen {
         for decl in &prog.decls {
             if let Decl::Func(f) = decl {
                 if f.body.is_some() {
-                    out.push(f.name.name.clone());
+                    out.push(f.name.name.to_string());
                     if let Some(body) = &f.body {
                         Self::collect_nested_func_names(&body.items, out);
                     }
@@ -36,7 +36,7 @@ impl Codegen {
         for item in items {
             if let BlockItem::Decl(Decl::Func(f)) = item {
                 if f.body.is_some() {
-                    out.push(f.name.name.clone());
+                    out.push(f.name.name.to_string());
                     if let Some(body) = &f.body {
                         Self::collect_nested_func_names(&body.items, out);
                     }

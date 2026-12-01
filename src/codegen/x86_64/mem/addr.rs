@@ -18,11 +18,17 @@ impl Codegen {
             Expr::Ident { name, ty, .. } => {
                 // 嵌套函数 upvar: 对象在定义父帧中 (VLA 二次加载基址,
                 // 其余取父帧+off 地址), 详见 emit_ident_base_addr 注释
-                if self.current_func_is_nested && self.upvar_offsets.contains_key(&name.name) {
-                    let parent_off = self.upvar_offsets.get(&name.name).copied().unwrap_or(0);
+                if self.current_func_is_nested
+                    && self.upvar_offsets.contains_key(name.name.as_str())
+                {
+                    let parent_off = self
+                        .upvar_offsets
+                        .get(name.name.as_str())
+                        .copied()
+                        .unwrap_or(0);
                     let intermediates: Vec<i64> = self
                         .upvar_intermediate_offsets
-                        .get(&name.name)
+                        .get(name.name.as_str())
                         .cloned()
                         .unwrap_or_default();
                     self.load_stack(dst, self.static_chain_offset);
@@ -79,7 +85,7 @@ impl Codegen {
                 }
                 if self.is_global_not_local(&name.name) {
                     self.emit_global_addr(dst, &name.name);
-                } else if self.vla_offsets.contains_key(&name.name) {
+                } else if self.vla_offsets.contains_key(name.name.as_str()) {
                     // VLA: 基址存储在变量栈槽中
                     let off = self.stack_home_off(&name.name);
                     self.load_stack(dst, off);
@@ -330,7 +336,9 @@ impl Codegen {
                 name, ty: id_ty, ..
             } = e.as_ref()
             {
-                if matches!(id_ty, Type::Func(_, _)) && !self.var_map.contains_key(&name.name) {
+                if matches!(id_ty, Type::Func(_, _))
+                    && !self.var_map.contains_key(name.name.as_str())
+                {
                     // &func: 函数地址
                     // 沿作用域链解析嵌套函数引用 (支持兄弟/祖先定义)
                     if let Some((unique, hops, offs)) = self.resolve_nested_func_ref(&name.name) {
@@ -339,14 +347,14 @@ impl Codegen {
                         let effective_name = self
                             .nested_func_renames
                             .get(&self.current_func_name)
-                            .and_then(|m| m.get(&name.name))
+                            .and_then(|m| m.get(name.name.as_str()))
                             .cloned()
-                            .unwrap_or_else(|| name.name.clone());
+                            .unwrap_or_else(|| name.name.to_string());
                         self.emit_func_addr(dst, &effective_name);
                     }
                 } else if self.is_global_not_local(&name.name) {
                     self.emit_global_addr(dst, &name.name);
-                } else if let Some(&off) = self.vla_offsets.get(&name.name) {
+                } else if let Some(&off) = self.vla_offsets.get(name.name.as_str()) {
                     // VLA/VM struct 变量: 取地址 = 数据区基址 (元数
                     // 据槽), 与数组名衰减语义一致 (C11 6.5.3.2: &
                     // 返回对象首地址, 非元数据槽)
@@ -441,7 +449,7 @@ impl Codegen {
                         } else {
                             self.emit_global_load(0, &arr_name.name);
                         }
-                    } else if self.vla_offsets.contains_key(&arr_name.name) {
+                    } else if self.vla_offsets.contains_key(arr_name.name.as_str()) {
                         let off = self.stack_home_off(&arr_name.name);
                         self.load_stack(0, off);
                     } else if matches!(arr_ty, Type::Array(_, _) | Type::Vector(_, _)) {

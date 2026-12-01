@@ -1723,7 +1723,7 @@ impl Codegen {
                 self.mov(1, 0); // rcx = rax
                 VaListAddress::InReg
             } else {
-                VaListAddress::Named(name.name.clone())
+                VaListAddress::Named(name.name.to_string())
             }
         } else if let Expr::Deref { ref e, .. } = ap {
             // *ptr: 加载指针值到 rcx

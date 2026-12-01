@@ -23,7 +23,7 @@ use crate::ssa::ir::{Function, InstKind, Operand, SsaVar};
 fn ssa_ident_expr(name: &str, v: &SsaVar) -> Expr {
     Expr::Ident {
         name: crate::ast::Ident {
-            name: name.to_string(),
+            name: name.to_string().into(),
             span: v.span.clone(),
         },
         span: v.span.clone(),
@@ -485,7 +485,7 @@ pub(super) fn inst_to_expr_resolved(
         InstKind::AddrOf { base } => Expr::AddrOf {
             e: Box::new(Expr::Ident {
                 name: crate::ast::Ident {
-                    name: base.clone(),
+                    name: base.clone().into(),
                     span: sp.clone(),
                 },
                 span: sp.clone(),
@@ -628,7 +628,7 @@ pub(super) fn inst_to_expr_resolved(
                 e: Box::new(Expr::Member {
                     expr: Box::new(base),
                     field: crate::ast::Ident {
-                        name: field.clone(),
+                        name: field.clone().into(),
                         span: sp.clone(),
                     },
                     span: sp.clone(),
@@ -658,7 +658,7 @@ pub(super) fn inst_to_expr_resolved(
             Expr::Member {
                 expr: Box::new(base),
                 field: crate::ast::Ident {
-                    name: field.clone(),
+                    name: field.clone().into(),
                     span: sp.clone(),
                 },
                 span: sp.clone(),
@@ -682,7 +682,7 @@ pub(super) fn inst_to_expr_resolved(
                 l: Box::new(Expr::Member {
                     expr: Box::new(base),
                     field: crate::ast::Ident {
-                        name: field.clone(),
+                        name: field.clone().into(),
                         span: sp.clone(),
                     },
                     span: sp.clone(),
@@ -740,6 +740,7 @@ pub(super) fn inst_to_expr_resolved(
                 })
                 .collect();
             Expr::AsmExpr {
+                data: Box::new(crate::ast::AsmPayload {
                 asm_str: asm_str.clone(),
                 outputs: resolved_outputs,
                 output_names: output_names.clone(),
@@ -795,6 +796,7 @@ pub(super) fn inst_to_expr_resolved(
                 input_constraints: input_constraints.clone(),
                 clobbers: clobbers.clone(),
                 volatile: *volatile,
+                }),
                 span: sp.clone(),
                 ty: ty.clone(),
             }
@@ -997,7 +999,7 @@ fn operand_to_expr(o: &Operand, env: &HashMap<String, SsaVar>, func: &Function) 
         },
         Operand::SymAddr(n, ty) => Expr::Ident {
             name: crate::ast::Ident {
-                name: n.clone(),
+                name: n.clone().into(),
                 span: Span::point("ssa", 0, 0),
             },
             span: Span::point("ssa", 0, 0),
@@ -1005,7 +1007,7 @@ fn operand_to_expr(o: &Operand, env: &HashMap<String, SsaVar>, func: &Function) 
         },
         Operand::FnAddr(n, ty) => Expr::Ident {
             name: crate::ast::Ident {
-                name: n.clone(),
+                name: n.clone().into(),
                 span: Span::point("ssa", 0, 0),
             },
             span: Span::point("ssa", 0, 0),
@@ -1078,7 +1080,7 @@ fn inst_to_expr(kind: &InstKind, env: &HashMap<String, SsaVar>, func: &Function)
         InstKind::AddrOf { base } => Expr::AddrOf {
             e: Box::new(Expr::Ident {
                 name: crate::ast::Ident {
-                    name: base.clone(),
+                    name: base.clone().into(),
                     span: sp.clone(),
                 },
                 span: sp.clone(),
@@ -1182,7 +1184,7 @@ fn inst_to_expr(kind: &InstKind, env: &HashMap<String, SsaVar>, func: &Function)
                 e: Box::new(Expr::Member {
                     expr: Box::new(base),
                     field: crate::ast::Ident {
-                        name: field.clone(),
+                        name: field.clone().into(),
                         span: sp.clone(),
                     },
                     span: sp.clone(),
@@ -1206,7 +1208,7 @@ fn inst_to_expr(kind: &InstKind, env: &HashMap<String, SsaVar>, func: &Function)
             Expr::Member {
                 expr: Box::new(base),
                 field: crate::ast::Ident {
-                    name: field.clone(),
+                    name: field.clone().into(),
                     span: sp.clone(),
                 },
                 span: sp.clone(),
@@ -1230,7 +1232,7 @@ fn inst_to_expr(kind: &InstKind, env: &HashMap<String, SsaVar>, func: &Function)
                 l: Box::new(Expr::Member {
                     expr: Box::new(base),
                     field: crate::ast::Ident {
-                        name: field.clone(),
+                        name: field.clone().into(),
                         span: sp.clone(),
                     },
                     span: sp.clone(),
@@ -1270,30 +1272,32 @@ fn inst_to_expr(kind: &InstKind, env: &HashMap<String, SsaVar>, func: &Function)
             output_vars,
             ..
         } => Expr::AsmExpr {
-            asm_str: asm_str.clone(),
-            // 与 `inst_to_expr_resolved` 同一代回规则（逐位对齐 + 只在 Ident 位上代），
-            // 两处不一致会让「走哪条重建路径」决定 asm 输出绑到哪个对象上。
-            outputs: outputs
-                .iter()
-                .enumerate()
-                .map(|(idx, output)| match output_vars.get(idx).and_then(|v| v.as_ref()) {
-                    Some(v) if matches!(output, Expr::Ident { .. }) => {
-                        ssa_ident_expr(&func.local_splits.ast_name(v), v)
-                    },
-                    _ => output.clone(),
-                })
-                .collect(),
-            output_names: output_names.clone(),
-            output_constraints: output_constraints.clone(),
-            inputs: inputs
-                .iter()
-                .take(input_names.len())
-                .map(|a| operand_to_expr(a, env, func))
-                .collect(),
-            input_names: input_names.clone(),
-            input_constraints: input_constraints.clone(),
-            clobbers: clobbers.clone(),
-            volatile: *volatile,
+            data: Box::new(crate::ast::AsmPayload {
+                asm_str: asm_str.clone(),
+                // 与 `inst_to_expr_resolved` 同一代回规则（逐位对齐 + 只在 Ident 位上代），
+                // 两处不一致会让「走哪条重建路径」决定 asm 输出绑到哪个对象上。
+                outputs: outputs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, output)| match output_vars.get(idx).and_then(|v| v.as_ref()) {
+                        Some(v) if matches!(output, Expr::Ident { .. }) => {
+                            ssa_ident_expr(&func.local_splits.ast_name(v), v)
+                        },
+                        _ => output.clone(),
+                    })
+                    .collect(),
+                output_names: output_names.clone(),
+                output_constraints: output_constraints.clone(),
+                inputs: inputs
+                    .iter()
+                    .take(input_names.len())
+                    .map(|a| operand_to_expr(a, env, func))
+                    .collect(),
+                input_names: input_names.clone(),
+                input_constraints: input_constraints.clone(),
+                clobbers: clobbers.clone(),
+                volatile: *volatile,
+            }),
             span: sp.clone(),
             ty: ty.clone(),
         },

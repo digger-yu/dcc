@@ -217,11 +217,17 @@ impl super::super::super::Codegen {
                         self.mov(dst, 0);
                     }
                 }
-            } else if self.current_func_is_nested && self.upvar_offsets.contains_key(&name.name) {
+            } else if self.current_func_is_nested
+                && self.upvar_offsets.contains_key(name.name.as_str())
+            {
                 // 嵌套函数 upvar: 通过静态链对父帧变量读 - 改 - 写。
                 // 不能走 var_offset 懒分配 — 那会在本帧新建同名局部，
                 // 副作用丢失 (pr22061-3 形参维度 ++N 就发生在序言)。
-                let parent_off = self.upvar_offsets.get(&name.name).copied().unwrap_or(0);
+                let parent_off = self
+                    .upvar_offsets
+                    .get(name.name.as_str())
+                    .copied()
+                    .unwrap_or(0);
                 let ty_sz = inner_ty.size().max(1);
                 self.load_upvar(dst, parent_off, ty_sz, &name.name);
                 if !is_pre {

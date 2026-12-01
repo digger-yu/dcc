@@ -247,7 +247,7 @@ impl MipsCodegen {
                     if let Some(&target_idx) = self.sym_index.get(alias_target) {
                         let target_sym = &self.symbols[target_idx as usize];
                         let alias_sym = ElfSym {
-                            name: f.name.name.clone(),
+                            name: f.name.name.to_string(),
                             section: target_sym.section,
                             value: target_sym.value,
                             size: target_sym.size,
@@ -256,7 +256,7 @@ impl MipsCodegen {
                             visibility: 0,
                         };
                         self.sym_index
-                            .insert(f.name.name.clone(), self.symbols.len() as u32);
+                            .insert(f.name.name.to_string(), self.symbols.len() as u32);
                         self.symbols.push(alias_sym);
                     }
                 }
@@ -320,7 +320,7 @@ impl MipsCodegen {
                 .decls
                 .iter()
                 .find_map(|d| match d {
-                    Decl::Func(f) if f.name.name == func.name => Some(f),
+                    Decl::Func(f) if f.name.name == func.name => Some(f.as_ref()),
                     _ => None,
                 })
                 .and_then(|f| f.body.as_ref())
@@ -331,7 +331,7 @@ impl MipsCodegen {
             self.gen_function(
                 func,
                 prog.decls.iter().find_map(|d| match d {
-                    Decl::Func(f) if f.name.name == func.name => Some(f),
+                    Decl::Func(f) if f.name.name == func.name => Some(f.as_ref()),
                     _ => None,
                 }),
             );
@@ -424,7 +424,7 @@ impl MipsCodegen {
                 continue;
             }
             let ast = module.source().decls.iter().find_map(|d| match d {
-                Decl::Func(f) if f.name.name == func.name => Some(f),
+                Decl::Func(f) if f.name.name == func.name => Some(f.as_ref()),
                 _ => None,
             });
             self.gen_function(func, ast);
@@ -485,19 +485,19 @@ impl MipsCodegen {
                         BlockItem::Stmt(Stmt::Expr { e, .. }) => {
                             self.gen_naked_asm_expr(e);
                         },
-                        BlockItem::Stmt(Stmt::AsmGoto {
-                            asm_str,
-                            outputs,
-                            output_names: _,
-                            output_constraints: _,
-                            inputs: _,
-                            input_names: _,
-                            input_constraints: _,
-                            clobbers: _,
-                            goto_labels,
-                            volatile: _,
-                            span,
-                        }) => {
+                        BlockItem::Stmt(Stmt::AsmGoto { data, span }) => {
+                            let crate::ast::AsmGotoPayload {
+                                asm_str,
+                                outputs,
+                                output_names: _,
+                                output_constraints: _,
+                                inputs: _,
+                                input_names: _,
+                                input_constraints: _,
+                                clobbers: _,
+                                goto_labels,
+                                volatile: _,
+                            } = &**data;
                             let mut resolved = asm_str.clone();
                             let label_base = outputs.len();
                             for (i, label) in goto_labels.iter().enumerate().rev() {
@@ -592,7 +592,7 @@ impl MipsCodegen {
         if let Some(ast_f) = ast {
             for (i, p) in ast_f.params.iter().enumerate() {
                 if let Some(name) = &p.name {
-                    if let Some(&off) = self.locals.get(&name.name) {
+                    if let Some(&off) = self.locals.get(name.name.as_str()) {
                         // 从 $a0..$a3 保存到栈
                         let arg_reg = (4 + i) as u8; // $a0=4, $a1=5, ...
                         let fp_off = (self.frame_bytes - 8 - off) as i16;
@@ -695,19 +695,19 @@ impl MipsCodegen {
     /// naked 函数中处理表达式: 仅处理 AsmExpr，其他忽略
     fn gen_naked_asm_expr(&mut self, e: &Expr) {
         match e {
-            Expr::AsmExpr {
-                asm_str,
-                outputs,
-                output_names,
-                output_constraints,
-                inputs,
-                input_names,
-                input_constraints,
-                clobbers,
-                volatile,
-                span,
-                ..
-            } => {
+            Expr::AsmExpr { data, span, .. } => {
+                let crate::ast::AsmPayload {
+                    asm_str,
+                    outputs,
+                    output_names,
+                    output_constraints,
+                    inputs,
+                    input_names,
+                    input_constraints,
+                    clobbers,
+                    volatile,
+                    ..
+                } = &**data;
                 self.emit_inline_asm(
                     asm_str,
                     outputs,
@@ -717,7 +717,7 @@ impl MipsCodegen {
                     input_names,
                     input_constraints,
                     clobbers,
-                    &span.file,
+                    span.file(),
                     span.line,
                     *volatile,
                 );
@@ -737,7 +737,7 @@ impl MipsCodegen {
     /// naked 函数中发射单条 asm 文本行 (asm goto 用)
     fn emit_asm_line_naked(&mut self, line: &str, span: &crate::diagnostics::Span) {
         // 与内联 asm 走同一个单一真源入口: 文本与字节同次产出。
-        self.encode_and_emit_asm(line, &span.file, span.line);
+        self.encode_and_emit_asm(line, span.file(), span.line);
     }
 
     fn emit_epilogue(&mut self) {
@@ -802,7 +802,7 @@ impl MipsCodegen {
         match item {
             BlockItem::Stmt(s) => self.gen_stmt(s),
             BlockItem::Decl(Decl::Var(v)) => {
-                let off = *self.locals.get(&v.name.name).unwrap_or(&0);
+                let off = *self.locals.get(v.name.name.as_str()).unwrap_or(&0);
                 if let Some(init) = &v.init {
                     self.gen_expr_from_ast(init);
                     self.emit_store_v0(off);
@@ -973,21 +973,21 @@ impl MipsCodegen {
                 self.set_label(&lbl_end);
                 self.break_labels.pop();
             },
-            Stmt::AsmGoto {
-                asm_str,
-                outputs: _,
-                output_names,
-                output_constraints,
-                inputs: _,
-                input_names,
-                input_constraints,
-                goto_labels,
-                span,
-                ..
-            } => {
+            Stmt::AsmGoto { data, span } => {
+                let crate::ast::AsmGotoPayload {
+                    asm_str,
+                    outputs: _,
+                    output_names,
+                    output_constraints,
+                    inputs: _,
+                    input_names,
+                    input_constraints,
+                    goto_labels,
+                    ..
+                } = &**data;
                 let label_pairs: Vec<(String, String)> = goto_labels
                     .iter()
-                    .map(|l| (l.name.clone(), l.name.clone()))
+                    .map(|l| (l.name.to_string(), l.name.to_string()))
                     .collect();
                 let resolved = Self::resolve_asm_template_enhanced(
                     asm_str,
@@ -998,7 +998,7 @@ impl MipsCodegen {
                     &label_pairs,
                 );
                 // 文本与机器码出自同一次解析 (详见 asm_source::record_asm_stmt)。
-                self.encode_and_emit_asm(&resolved, &span.file, span.line);
+                self.encode_and_emit_asm(&resolved, span.file(), span.line);
             },
             _ => {},
         }
@@ -1037,7 +1037,7 @@ impl MipsCodegen {
                 self.emit_load_imm(2, offset as i32);
             },
             Expr::Ident { name, .. } => {
-                if let Some(&off) = self.locals.get(&name.name) {
+                if let Some(&off) = self.locals.get(name.name.as_str()) {
                     self.emit_load_v0(off);
                 } else {
                     self.emit_load_imm(2, 0);
@@ -1116,7 +1116,7 @@ impl MipsCodegen {
             Expr::Assign { op, l, r, .. } => {
                 self.gen_expr_from_ast(r);
                 if let Expr::Ident { name, .. } = l.as_ref() {
-                    if let Some(&off) = self.locals.get(&name.name) {
+                    if let Some(&off) = self.locals.get(name.name.as_str()) {
                         if *op != BinOp::Add {
                             // 复合赋值: 先加载左值
                             self.emit_addiu(29, 29, -4);
@@ -1165,7 +1165,7 @@ impl MipsCodegen {
             },
             Expr::AddrOf { e, .. } => {
                 if let Expr::Ident { name, .. } = e.as_ref() {
-                    if let Some(&off) = self.locals.get(&name.name) {
+                    if let Some(&off) = self.locals.get(name.name.as_str()) {
                         // 加载变量地址到 $v0: addiu $v0, $fp, -off
                         let fp_off = -(off as i16);
                         self.emit_addiu(2, 30, fp_off);
@@ -1204,7 +1204,7 @@ impl MipsCodegen {
             },
             Expr::PreInc { e, .. } => {
                 if let Expr::Ident { name, .. } = e.as_ref() {
-                    if let Some(&off) = self.locals.get(&name.name) {
+                    if let Some(&off) = self.locals.get(name.name.as_str()) {
                         self.emit_load_v0(off);
                         self.emit_addiu(2, 2, 1);
                         self.emit_store_v0(off);
@@ -1213,7 +1213,7 @@ impl MipsCodegen {
             },
             Expr::PreDec { e, .. } => {
                 if let Expr::Ident { name, .. } = e.as_ref() {
-                    if let Some(&off) = self.locals.get(&name.name) {
+                    if let Some(&off) = self.locals.get(name.name.as_str()) {
                         self.emit_load_v0(off);
                         self.emit_addiu(2, 2, -1);
                         self.emit_store_v0(off);
@@ -1222,7 +1222,7 @@ impl MipsCodegen {
             },
             Expr::PostInc { e, .. } => {
                 if let Expr::Ident { name, .. } = e.as_ref() {
-                    if let Some(&off) = self.locals.get(&name.name) {
+                    if let Some(&off) = self.locals.get(name.name.as_str()) {
                         self.emit_load_v0(off);
                         self.emit_addiu(29, 29, -4);
                         self.emit_sw(2, 29, 0); // 保存旧值
@@ -1235,7 +1235,7 @@ impl MipsCodegen {
             },
             Expr::PostDec { e, .. } => {
                 if let Expr::Ident { name, .. } = e.as_ref() {
-                    if let Some(&off) = self.locals.get(&name.name) {
+                    if let Some(&off) = self.locals.get(name.name.as_str()) {
                         self.emit_load_v0(off);
                         self.emit_addiu(29, 29, -4);
                         self.emit_sw(2, 29, 0);
@@ -1257,19 +1257,19 @@ impl MipsCodegen {
                 // 简化: 返回 0
                 self.emit_load_imm(2, 0);
             },
-            Expr::AsmExpr {
-                asm_str,
-                outputs,
-                output_names,
-                output_constraints,
-                inputs,
-                input_names,
-                input_constraints,
-                clobbers,
-                volatile,
-                span,
-                ..
-            } => {
+            Expr::AsmExpr { data, span, .. } => {
+                let crate::ast::AsmPayload {
+                    asm_str,
+                    outputs,
+                    output_names,
+                    output_constraints,
+                    inputs,
+                    input_names,
+                    input_constraints,
+                    clobbers,
+                    volatile,
+                    ..
+                } = &**data;
                 self.emit_inline_asm(
                     asm_str,
                     outputs,
@@ -1279,7 +1279,7 @@ impl MipsCodegen {
                     input_names,
                     input_constraints,
                     clobbers,
-                    &span.file,
+                    span.file(),
                     span.line,
                     *volatile,
                 );

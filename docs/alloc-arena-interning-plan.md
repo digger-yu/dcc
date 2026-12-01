@@ -1,0 +1,731 @@
+# 分配策略重构：arena + interning（方案 v2）
+
+> 状态：v2（2026-12-01）。v1 经三位审查（事实核验 / 类型系统 / 分配器）后修订：
+> **尺寸归因错、P1 目标虚高、P3 工作量低估**三处已改，详见 §1.6。
+> 需求来源：`docs/dcc-kernel-build-verify-report.md` §8.23.7——两项分配器 KPI 未达标，
+> "none can be closed by re-running: they need an allocation-strategy change
+> (arena + interning), a cross-block register allocator"。KPI 见该报告 §8.23.4
+> （`malloc` family ≤18%，clone+drop ≤5%）。
+> 姊妹文档：`docs/cross-block-regalloc-plan.md`（v2，同批修订）。
+
+---
+
+## 0. 摘要
+
+四条结论：
+
+1. **开销的大头是"节点尺寸"**：`Expr` 288 B、`Stmt` 624 B、`Decl`/`BlockItem` 704 B、
+   `InitItem` 864 B（§1.1 实测）。一个 `return;` 在 `Vec<BlockItem>` 里占 704 B，
+   字面量 `1` 占 288 B。
+2. **但撑大它们的不是我原先以为的那几个变体**。`Expr` 288 确实由 `AsmExpr` 决定；
+   `Stmt` 624 却与 asm/switch 无关，是 **`Stmt::For` 的两个内联 `Option<Expr>`**
+   （288+288+8+8+32）；`Decl` 704 由 `VarDecl`（704）与 `FuncDecl`（696）**并列**决定。
+   归因错会导致修法错（v1 的 "Box asm/switch 让 Stmt 到 96" 是无效手术）。
+3. **第一步仍是载荷抽稀，但目标要按真实"第二大变体"算**：六刀之后
+   `Expr 288→160`、`Stmt 624→256`、`Decl 704→224`、`BlockItem 704→256`、
+   `InitItem 864→176`（影子结构实测，§2）。要再往下必须依赖 P2（`Ident`→`Sym`）
+   和 P3（字段表 id 化），单靠 Box 到不了 96。
+4. **P3 从"`Type` 全量 id 化"缩为"只 id 化 `Struct/Union/Enum` 的堆字段 + 名字"**。
+   `Ptr/Array/Func/Atomic` 保留 `Box<QualType>`：`q.base`、`Type::size/align`、
+   `fields.iter()/len()` 的使用点遍布全仓（§4 P3），全量换 `TypeId` 是 v2 之后的独立工程。
+   P5（节点 arena）因优化期 `&mut Expr` 原地改写与 `Arc<FuncDecl>` 共享而降级为**条件项**。
+
+---
+
+## 1. 现状
+
+### 1.1 实测尺寸（`tests/ast_layout.rs` 入库，见 P0）
+
+| 类型 | 尺寸 | 对齐 | **由哪个变体决定**（实测字段求和） |
+|---|---:|---:|---|
+| `Expr` | **288** | 16 | `AsmExpr`：`String`24+7×`Vec`168+`bool`1+`Span`32+`Type`48 = 273→288 |
+| `Stmt` | **624** | 16 | **`For`**：`Option<Box>`8+`Option<Expr>`288+`Option<Expr>`288+`Box`8+`Span`32 |
+| `Decl` | **704** | 16 | `Var(VarDecl)` 704，次大 `Func(FuncDecl)` **696** |
+| `VarDecl` | **704** | 16 | 多组 `Option<String>`/`Vec`/`Type`/`Ident` 叠加 |
+| `FuncDecl` | **696** | 16 | |
+| `BlockItem` | **704** | 16 | = `Decl`（`Stmt` 624 次之） |
+| `InitItem` | **864** | 16 | `Designated{Designator 576, Expr 288}` |
+| `Designator` | **576** | 16 | `Range(Expr, Expr)` = 288×2 |
+| `Case` | **672** | 16 | `Option<Expr>`288 + `Option<Expr>`288 + `Block`56 + `Span`32 |
+| `Type` | 48 | 8 | `Struct`/`Enum` 带 `String` + `Arc<Vec<Field>>`（**P3 后 32**） |
+| `QualType` | 56 | 8 | `{base: Type(48), quals: u8, addr_space: u8}`（**P3 后 40**） |
+| `Ident` | 56 | 8 | `String`24 + `Span`32 |
+| `Span` | 32 | 8 | `Arc<str>`16 + 3×`u32` |
+| `Field` / `Param` | 136 / 192 | 8 | |
+| `StructDef` / `EnumDef` / `Block` / `EhAction` | 120 / 112 / 56 / 32 | 8 | |
+
+三条必须记住的推论：
+
+- **`Option<Expr>` 没有 niche 优化，等于 288 B**（实测）。任何 `Option<Expr>` 字段都是
+  一个完整 `Expr` 的代价，`Stmt::For` 因此多付 576 B，`Case` 多付 576 B。
+- **每个含 `ty: Type` 的 `Expr` 变体至少 80 B**（`Type` 48 内联 + `Span` 32）。所以
+  `Expr` 的地板由 "`Type` 48 + `Span` 32 + 载荷" 决定，不先把 `Type`/`Span` 变小，
+  光靠 Box 载荷只能把最大值压到 `Member`（145→160）。
+- **`Block` 只有 56 B**（`Vec`24+`Span`32），`Vec<BlockItem>` 的成本全在元素上，
+  与容器无关。
+
+### 1.2 一次名字的生命周期（6 段，每段都可能分配）
+
+```
+preproc: Tok { text: String }                   ← 1 次/词素（tokens.rs:177）
+  ↓ parser: Ident { name: String }              ← 1 次/标识符（ast.rs:10）
+  ↓ 语义: VarDecl/FuncDecl 的 Option<String>     ← 0~3 次/声明
+  ↓ SSA:  SsaVar { base: String }               ← 1 次/基名（ir.rs:19）
+  ↓ regalloc: LocMap/homes/Interference keys    ← 每表再 1 次
+  ↓ codegen: 片段名 format!("base.%v")           ← 每处拼接
+```
+
+### 1.3 份额基线（报告 §8.23.4，`perf -e cpu-clock`）
+
+| 口径 | malloc 家族 | clone+drop |
+|---|---|---|
+| torture60 一进程一单元，HEAD | 1.20%（4.20% user） | 0.05%（0.18%） |
+| torture60 一进程一单元，finished | 2.83%（8.48%） | 0.51%（1.54%） |
+| torture60 单进程，HEAD | 0.64%（2.23%） | 0.03%（0.10%） |
+| torture60 单进程，finished | 2.39%（5.70%） | 0.49%（1.18%） |
+| **`fs/open.i -O2`，HEAD** | 50.52 pts（**51.30%**） | 10.69 pts（10.86%） |
+| **`fs/open.i -O2`，finished** | 51.47 pts（**52.28%**） | 11.22 pts（11.40%） |
+
+KPI：malloc 家族 ≤18%，clone+drop ≤5%。注意方向：**W11–W16 之后两项都比 HEAD 高**，
+而 torture60 的份额被进程启动/页错误主导（同节明确不采用）。
+
+### 1.4 已有的半成品（落点已按 HEAD 核对）
+
+| 组件 | 位置 | 状态 | 缺口 |
+|---|---|---|---|
+| `SymbolId` / `Interner` / `resolve` | `src/symbol.rs:21` / `:60` / `:95` | 仅单测使用 | 未接入 lexer/parser；`resolve` 走 `Mutex` |
+| `FastStrMap` | `src/fast_hash.rs:58` | preproc 局部 | 键仍 `&str` |
+| `Tok` / `CompactTok` / `TokenArena` | `src/tokens.rs:177` / `:1371` / `:1412` | 后两者已定义未接线 | 词法仍产 `Tok{text: String}` |
+| `NodePool`（按 variant 分桶） | `src/node_pool.rs:40` | additive，无调用者 | **桶内存 `Expr` 本体（288 B）**，只省 malloc 次数 |
+| `ReportingAllocator` | `src/diagnostics.rs:999`（`DCC_ALLOCATOR`@1037） | 诊断钩子（默认关） | 无基线读数 |
+| `BigAllocTrace` | `src/bigalloc.rs:16`（`impl GlobalAlloc`@58） | 诊断钩子 | 同上 |
+| 尺寸统计 | `src/memory_report.rs` | 可用 | 只有 ELF section 尺寸，**无 RSS 分档** |
+
+**关键判断**：`NodePool` 当前形态不产生内存收益——它把 288 B 节点连续摆放，
+省的是 `Box::new` 调用，仍按 288 B 打包。故 arena 排在载荷抽稀之后。
+
+### 1.5 一个反直觉的实测：调用次数降 64%，份额反而升高
+
+W11–W16 把 `fs/open.i` 的 `_int_malloc` 采样从 **7578 降到 2696**（−64%），产物逐字节不变，
+但 **CPU 是 HEAD 的 ×1.018–×1.048（更慢）**，两项份额都上升（§1.3 末两行）。两条硬结论：
+
+1. **"少调用 malloc"不等于"少花时间"**：剩下的分配更大更分散，每次 `_int_malloc`
+   遍历成本上升，cache 局部性没改善（节点仍是 288/624/704 B）。
+2. **必须改单次分配的形状**，而不是只改次数——这就是 P1 排在 arena 之前的原因。
+
+clone 的 self 时间与**单次拷贝字节数**成正比：`BlockItem` 704 B 时，"少调用一次 clone"
+省不下多少。**形状不改，份额有下限。**
+
+### 1.6 修订记录：v1 的三处错误 + v2 复审的五处修正
+
+| # | v1 的说法 | 实测/源码事实 | v2 的改法 |
+|---|---|---|---|
+| 1 | `Stmt` 624 被 "asm/switch 大载荷" 撑满；Box 后可到 96 | 624 来自 **`Stmt::For` 的两个内联 `Option<Expr>`**；`AsmGoto` 仅 256、`Switch` 368。Box asm 对 `Stmt` 无收益 | §1.1 归因列；P1 改为"先 `For` 的 `Option<Box<Expr>>`" |
+| 2 | P1 后 `Expr` 96、`Decl` 48、`BlockItem` 64、`InitItem` 96 | `AsmExpr` 是 288 的唯一来源，Box 后新最大变体是 `Offsetof` **176**→`Expr` 192；`Decl` Box 掉 `Var` 后 `FuncDecl` **696** 接管；`InitItem` Box 掉 `Designator` 后 `Expr` 288 接管 | §2 目标改为分阶段可达值；P1 表按"第二大变体"逐刀给数 |
+| 3 | `Type` 内部全量换 `TypeId`/`FieldsId`，匹配写法不变，6.5 人日 | 载荷是 `Box<QualType>` 且使用点几乎都吃 `q.base`（`ast.rs:2551,2612,2739`、`format_check.rs:367`、`opt.rs:8419,8717,8921,10643`、`ir.rs:1710,1969`）；`Type::size/align/integer_bits` 是 `&self`（`ast.rs:1987,2073,2176`）；`fields.iter()/len()` 遍布；codegen 大量 `ty: &Type` 签名 | P3 缩为"只 id 化 `Struct/Union/Enum` 的堆字段与名字"；全量 id 化单列为 v3（§10） |
+
+| 4 | v2 初稿 §2：P1a 后 `Stmt` 240、`Decl` 240、`BlockItem` 240；P1b 后 `Decl` 224 | 影子结构实测：P1a `Stmt`/`BlockItem` = **256**、`Decl` = **224**；P1b `Decl` = **208**。原因是 **`enum` tag 的开销不可推算**——`Switch` 变体 240 B 时整体 256（无尾填充），`Span` 变小后 208 B 时整体仍 208 | §2 与 §4 P1a/P1b 表全部改为实测值，并注明"中间态必须实测" |
+| 5 | v2 初稿 §4：P1 "只加 `Box`、零语义风险、1.5 人日" | 六刀的匹配/构造点合计 **~1795 处**（`Decl::Func` 523、`Decl::Var` 391、`Stmt::For` 236、`Stmt::Switch` 218、`InitItem::Designated` 149、`Expr::AsmExpr` 105、`Stmt::AsmGoto` 93、`Expr::Offsetof` 80）；`Expr`/`Stmt`/`Decl` 无手写 `Clone`/`PartialEq`/`Debug`（全 `#[derive]`） | §4 增"波及面"段：**零语义风险成立，但非零工作量**；P1a 人日 1.5 → 2.5 |
+| 6 | v2 复审：P1a 是"1795 处机械改动、2.5 人日" | **实测编译错误分两层**：刀 1/2 = 182 处模式解构语义改写（E0026 131 / E0559 51），刀 3/4/6 = 163 处类型适配（E0308 133 / E0631 24）。两类混做会让仓库长期不可编译 | §4 拆为 `P1a-1`（刀 3/4/6）与 `P1a-2`（刀 1/2）；P1a 人日 2.5 → 4（各 2 人日） |
+| 7 | P1a-1 的 163 处"机械适配"里没有语义陷阱 | **有一个**：把 `if let InitItem::Designated { designator: Designator::Range(..), value } = item { .. }` 改写成 `let ... else { continue };` 会**连带跳过非 `Designated` 的普通项**（原语义是"不匹配就落到后面的通用处理"），导致全局数组初始化列表整体丢失——`paren_array_declarator.c` 的 `G 9 8` 变成 `G 0 0`，且仅 -O2/-O3 暴露（-O0 幸免），四档比对才抓到 | 改写必须保持"不匹配则继续向下"语义：用嵌套 `if let`，禁止 `else continue`。见 §7 失败形态表 |
+
+审查同时纠正了 v1 的 14 处行号/符号引用（`symbol.rs`、`tokens.rs`、`node_pool.rs`、
+`reporting.rs`→`diagnostics.rs`、`location.rs`、`home_overrides` 落点等），已并入 §1.4 与本篇各处。
+**v2 复审另核对了 7 个脚本、6 个环境变量、`docs/p12-physreg-spill-design.md` 的存在性，
+全部命中**（`dcc_alloc_count.sh`/`check_opt_equivalence.sh`/`check_reproducible_output.sh`/
+`check_rex_hygiene.sh`/`kernel_frame_baseline.sh`/`kernel_frame_hist.sh`/`kernel_perf_baseline.sh`
+均存在；`DCC_EXT_POOL`@`regalloc.rs:135`、`DCC_AUTO_HOME`@`functions.rs:367`（默认 0 关闭）、
+`DCC_REGALLOC_DUMP`@`regalloc.rs:187`、`DCC_REGALLOC_ONLY`@`:738`、`DCC_SPILL_COLOR`@`:196`
+（默认开）、`DCC_FACTS_STRICT`@`facts.rs:74` 均真实存在）。
+
+---
+
+## 2. 目标（分阶段、可达）
+
+| 阶段 | `Expr` | `Stmt` | `Decl` | `BlockItem` | `InitItem` | 当前最大变体 |
+|---|---:|---:|---:|---:|---:|---|
+| HEAD | 288 | 624 | 704 | 704 | 864 | `AsmExpr` / `For` / `VarDecl` / `Decl` / `Designated` |
+| **P1a（两批）**（§4 P1 表） | **160** ✓ | **256** | **224** | **256** | **176** ✓ | `Member` / `Switch`(240)+tag / `GlobalAsm` 224 |
+| **P1b** + `Span`→`FileId`(16) + Box `AsmGoto` | **128** ✓ | **192** ✓ | **208** ✓ | **208** ✓ | **144** ✓ | `Member` / `Switch` |
+| **P3**（`Struct/Union/Enum` 名字位 → `Sym`） | **112** ✓ | **176** ✓ | **208** ✓ | **208** ✓ | **128** ✓ | `Member` / `Func`；`Type` 48→**32** |
+| **P2**（`Ident.name` → `Sym`） | **96** ✓ | **160** ✓ | **208** ✓ | **208** ✓ | **112** ✓ | `Member`；`Ident` 40→**20** |
+| v3（`Type`→`QualType{TypeId,..}`） | ~64 | ~128 | ~208 | ~208 | ~80 | 见 §10，**不在本方案承诺内** |
+
+**✓ = 影子结构实测命中**（`tests/zz_probe_v2.rs`，本次复审跑完即删；其余值为同法外推）。
+**`enum` tag 的开销不可预测**：`Switch` 变体 240 B 时整体是 256（无尾填充可复用 tag），
+而 `Span` 变小后同一变体 208 B 时整体仍是 208。所以**每个中间态都必须实测，
+不能按"变体大小 + 16"推算**——v2 初稿在这里错了 4 个数（P1a 的 `Stmt`/`Decl`/`BlockItem`、
+P1b 的 `Decl`），见 §1.6 第 5 条。
+
+**结论：P1+P2 能把 `Expr` 从 288 降到 112（2.6×），`Stmt` 624→176（3.5×），
+但"≤96"必须等 v3 的 `Type` id 化——v1 承诺的 P1 到 96 是错的。**
+
+**真正的 KPI 判据**（不是枚举尺寸，而是份额）：
+
+- `fs/open.i -O2`：malloc 家族 ≤18%、clone+drop ≤5%。
+- `scripts/dcc_alloc_count.sh open-i`：calls −35%、bytes −45%（以 P0 入库的 `open-i.raw` 为基线）。
+- 时间中位数 ≤×1.00、RSS ≤×1.02。
+
+**非目标**：不改代码生成质量、不改优化顺序、不改诊断文本与位置、不引第三方 crate
+（手写页式 slab）、不做跨 TU 持久化驻留。
+
+**不变量**
+
+1. 产物逐字节一致（`-O0/-O1/-O2/-Os` 四档）。
+2. 自举一致：`dcc1` 编译 dcc 得 `dcc2`，产物字节差 0。
+3. 所有 `E0xxx` 诊断用例的文本与位置不变。
+4. 并行发射在任意线程数下结果一致。
+5. 增量指纹（`src/incremental.rs:144-172` = 源码 + flags + 编译器二进制 hash）**不含 AST**，
+   Sym/TypeId 化不动它；将来若把 AST 纳入指纹必须 bump 版本号。
+
+---
+
+## 3. 总设计
+
+### 3.1 三条独立的驻留轴
+
+```
+轴 A（名字）  String ──► Sym(u32)                   词法/解析/SSA/后端全链路
+轴 B（类型）  Type 的堆字段 ──► Sym + FieldsId/EnumsId（P3，仅具名聚合）
+轴 C（节点）  Box<Expr>(288B) ──► 可写 slab + ExprId(u32)（P5，条件项）
+             前置：载荷抽稀（大载荷 Box 掉，不改所有权）
+```
+
+三轴独立提交：A 改"字符串怎么存"，B 改"类型的堆部分怎么存"，C 改"AST 怎么存"，
+任一轴回滚不影响其他两轴。
+
+### 3.2 句柄的生命周期：可写 slab + `u32`，不是 `&'a`
+
+AST 以**所有权**流转，且至少三处跨线程/跨阶段共享：
+
+- 所有优化 pass 都是 `&mut Expr` **原地改写**（`opt.rs:8184,15708,16138,20239`）；
+- 内联器 `substitute_call` 在每个调用点深拷被调体（`opt.rs:22853-22858`），
+  表是 `HashMap<String, Arc<FuncDecl>>`（`opt.rs:16360-16368`）；
+- 并行发射每线程深拷发射上下文（`parallel/orchestration.rs:25-74`，含 `v.ty.clone()`）。
+
+因此：
+
+- **arena 归 `Program` 所有（owned），句柄是裸 `u32`，无 lifetime。**
+- **必须是"只追加、不搬移"的 slab**（页式 `Vec<Box<[T; 256]>>`），因为优化期仍要写节点、
+  且 `Arc<FuncDecl>` 与 `&mut arena` 天然冲突；把节点搬到新地址会让 `Arc` 里的引用失效。
+- **v1 的"写入只发生在解析阶段"是错的**，已删除。P5 因此降级：先只覆盖"解析期产生、
+  优化期不改结构"的节点（`Expr` 的叶子：`Int/Ident/String/Member` 等），
+  依赖 §4 P5 的准入条件。
+- **禁止全局可变 arena**：并行发射要求 `&AstArena: Sync` 只读共享。
+
+### 3.3 名字 ≠ 对象：三个 id 必须分开
+
+| id | 语义 | 同名必相等？ | 用途 |
+|---|---|---|---|
+| `Sym` | **文本名**驻留 | 是 | 诊断、符号输出、宏名、标签名 |
+| `LocalId` | **对象**身份 | 否（遮蔽） | 家映射、SSA 基名、DWARF |
+| `TypeId` | 类型身份 | 见 §5 | 类型相等、布局 |
+
+今天 `LocMap`/`homes`/`Interference` 都按**文本名** `String` 索引，遮蔽只能靠
+"重名直接放弃分配"规避。`LocalId` 化属后续阶段（见姊妹文档 §9），不是本方案前提。
+
+### 3.4 提交纪律
+
+每阶段一个 PR：改动、开关、判据读数、`docs/performance.md` 份额表更新、
+失败形态登记（§7）。**尺寸探针必须入库**（P0），否则下一轮无法审计"数字从哪来"。
+
+---
+
+## 4. 阶段
+
+### P0 度量与基线（0.5 人日）
+
+- **`tests/ast_layout.rs` 入库**（替代 v1 的"临时探针跑完即删"）：打印并 assert
+  §1.1 的全部尺寸上限。任何一刀让数字偏离预期即测试失败——这是唯一能防"归因靠猜"的设施。
+- `bash scripts/dcc_alloc_count.sh open-i -- ./target/release/dcc -std=gnu11 -O2 -c -o /tmp/open.o /root/build-7.1-all/fs/open.i`
+  **`-std=gnu11` 不可省**（本次复现实测）：dcc 默认按 C23 把 `false`/`true` 当关键字，
+  缺它就在 `open.i:577` 的 `false = 0,` 处报 `E0004 expected identifier, got Ident`；
+  内核 TU 另会触发 `E1207 -Wincompatible-pointer-types`（`open.i:2333`），
+  需与内核构建脚本的 `-Wno-*` 保持一致。
+- 基线已在库：`open-i.raw` = **4 920 143 calls / 584.46 MB**
+  （16 B 桶 2 625 181 calls）；`smoke.raw` = 24 597 calls / 30.06 MB。两者都只读诊断、不入判据门禁。
+- `perf record` 固化"malloc 家族 / clone+drop"两条 self 读数写进 §1.3。
+- `diagnostics.rs` 的 `ReportingAllocator`（`:999`）加 `DCC_ALLOC_TRACE=1`（新增）：
+  按 size 桶 + 调用点计数器聚合 top-20，不做 backtrace。
+- 判据：产物字节不变；读数可复现（±2%）。
+
+### P1 载荷抽稀（1.5–2 人日，零语义风险）
+
+**只加 `Box`，不动所有权、不动 pass。** 刀法必须按 §1.1 的归因走，否则是无效手术。
+
+**P1a：六刀（分两批落地，见下）**
+
+| # | 改动 | 类型 | 前 | 后（实测） | 新最大变体 |
+|---|---|---|---:|---:|---|
+| 1 | `Expr::AsmExpr` → `Expr::Asm(Box<AsmPayload>)` | `Expr` | 288 | **192** | `Offsetof` 176 |
+| 2 | `Expr::Offsetof` 的 `member/indices/result_ty` → `Box<OffsetofPayload>` | `Expr` | 192 | **160** | `Member` 145 |
+| 3 | `Stmt::For { cond, step: Option<Expr> }` → `Option<Box<Expr>>` | `Stmt` | 624 | **256** | `Switch` 变体 240 ⇒ 整体 256 |
+| 4 | `Decl::Var(VarDecl)` → `Decl::Var(Box<VarDecl>)` | `Decl` | 704 | 704 | `FuncDecl` 696 接管 |
+| 5 | `Decl::Func(FuncDecl)` → `Decl::Func(Box<FuncDecl>)` | `Decl` | 696 | **224** | `GlobalAsm` 224 |
+| 6 | `InitItem::Designated { designator: Box<Designator> }` | `InitItem` | 864 | **176** | `InitItem::Expr(Expr)` 160 |
+
+**P1a-1 落地后的中间态（2026-12-01 实测）**：`Decl` 704→**224**、`Stmt` 624→**368**、
+`BlockItem` 704→**368**、`InitItem` 864→**304**，`Expr` 仍 **288**。
+`InitItem` 到不了 176，是因为 `Designated { value: Expr }` 的 `value` 还是未 Box 的 288 B——
+176 是 P1a-2 完成后的数字。四档等价与 HEAD 基线逐条一致（OPT-DIFF 5 条、COMPILE-FAIL 103 条，
+均与改前完全相同），确认为纯布局改动。
+
+**P1a-2 落地后（2026-12-01 实测）**：`Expr` 288→**160**，连带 `Stmt` 368→**256**、
+`BlockItem` 368→**256**、`InitItem` 304→**176**、`Case` 672→**416**、`VarDecl` 704→**576**。
+`Expr` 的新尺寸由 `Expr::Member`（145，圆整到 160）决定：`AsmExpr` 降到 `Box` 8 + `span` 32 + `ty` 32，
+`Offsetof` 降到 `ty` + `Box` + `span`。四档等价与 HEAD 基线逐条一致（OPT-DIFF 5 条、
+COMPILE-FAIL 103 条，条目与 P1a-1 完全相同）。
+
+**波及面必须提前说清（2026-12-01 实测，不是估算）**：六刀的文本匹配点约 **1795 处**
+（`Decl::Func` 523、`Decl::Var` 391、`Stmt::For` 236、`Stmt::Switch` 218、
+`InitItem::Designated` 149、`Expr::AsmExpr` 105、`Stmt::AsmGoto` 93、`Expr::Offsetof` 80），
+但**真正的改动分成性质完全不同的两层**，一次做完会长期不可编译：
+
+| 层 | 刀 | 编译错误数 | 形态 | 性质 |
+|---|---|---:|---|---|
+| **类型适配** | 3、4、5、6 | **163**（E0308 133 / E0631 24 / E0277 4） | `if let Designator::Field(n) = designator`（Box 后不能直接解构）、`cond.as_ref()`→`as_deref()`、`&Box<T>`→`&**`、构造点补 `Box::new` | 机械但**逐点 163 处**，每处要看上下文 |
+| **语义改写** | 1、2 | **182**（E0026 131 / E0559 51） | `Expr::AsmExpr { asm_str, outputs, .. }` 模式臂要改成 `{ data, .. }` 并把 11 个绑定重写成 `data.xxx` | **不是加 `Box::new`**，是重写匹配臂 |
+
+**结论：P1a 必须拆成两个可独立验证的批次**——`P1a-1`（刀 3/4/6，163 处类型适配，
+编译通过即可测尺寸）与 `P1a-2`（刀 1/2，182 处模式改写）。合并成一次提交的后果是
+仓库在数小时内无法编译，且两类错误混在一起难以判断进度。
+
+**唯一的安慰**：`Expr`/`Stmt`/`Decl`/`InitItem` 均无手写 `Clone`/`PartialEq`/`Debug`
+（全部 `#[derive]`），所以**编译器会把每个漏改点报出来**——不会静默错码，只会编译不过。
+
+**顺序有依赖**：刀 3 的收益依赖刀 1/2（`Switch` 内联的是一个 `Expr`）；刀 4 单独做没有收益
+（`FuncDecl` 696 立刻接管），4 与 5 必须同批。
+
+**P1b 落地后（2026-12-01 实测）**：`Span` 32→**16**，`Ident` 56→**40**，
+`Expr` 160→**128**、`Stmt` 240→**192**、`BlockItem` 256→**208**、`InitItem` 176→**144**、
+`Decl` 224→**208**、`Case` 416→**320**、`VarDecl` 576→**512**、`FuncDecl` 696→**648**、
+`Param` 192→**160**、`Block` 56→**40**、`StructDef` 120→**88**、`EnumDef` 112→**80**。
+
+两处与本文预期不同，以实测为准：
+
+- 刀 7 单独落地时 `Stmt` 停在 **240**（不是 208）——外提 `AsmGoto` 后新上限是
+  `Switch`(240)，208 要等刀 8 把 `Span` 砍半后才到。
+- 刀 8 把上限压到 **128**（本文原估 144）：`Span` 变 16 B 后 `Expr` 的对齐要求从 16
+  降到 8，`Member` 那一档的尾部填充随之消失。
+- `Span.file` 换成 `FileId(u32)` + 进程级 `FileTable`（`Box::leak`，只追加），
+  `Span::point(&str,..)` 签名不变，读点统一改为 `span.file()`。
+
+四档等价与 HEAD 基线逐条一致（OPT-DIFF 5 条、COMPILE-FAIL 103 条，条目完全相同）。
+
+**P1b：两刀**
+
+| # | 改动 | 效果（实测） |
+|---|---|---|
+| 7 | `Stmt::AsmGoto` → `Box<AsmGotoPayload>`。该变体实际有 **10 个字段**：`asm_str` + 7×`Vec<..>` + `goto_labels: Vec<Ident>` + `volatile` + `span` = 249 B | `Stmt` 256 → **208**。**注意：这一刀在 P1a 期做无效**——那时 `Stmt` 由 `Switch`（240）+tag 决定，`AsmGoto` 249→256 与它同值 |
+| 8 | `Span.file: Arc<str>` → `FileId(u32)`（进程级 `FileTable`，`Arc<str>` 只存一次） | `Span` 32 → **16**；每个变体 −16，`Decl` 224→**208** |
+
+刀 8 需要一张 `FileTable`（解析期写入，后续只读），与 `Span` 的单测必须先落地；
+`Span` 变小后 `Ident` 56 → 40（P2 再降到 20）。
+
+**不改的东西**（避免把 P1 做成 P3）：`Type` 仍是 48 B；`Ident` 仍是 `String`+`Span`；
+所有 `Expr` 变体的 `ty: Type` 字段不动。`Expr` 的地板因此停在 144。
+
+**判据**：四档产物逐字节一致（此步理论上必然一致）；编译时间 ≥5%；alloc_count **bytes** ≥30%；
+`tests/ast_layout.rs` 全部命中 §2 表。
+
+### P2 名字驻留：`String` → `Sym`（4–6 人日，**不是机械替换**）
+
+落点顺序（每步独立可编译）：
+
+1. **`symbol.rs` 改造**：`Interner` 支持跨线程只读 `resolve`（今天走 `Mutex`，`:95`）；
+   `Sym: Copy+Ord+Hash`。读路径 16 片 `RwLock<Vec<&'static str>>`，`Sym` 编码
+   `(shard:4, idx:28)`，`Box::leak` 保证 `&'static str` 永不失效。
+2. **`tokens.rs`**：`Tok{text: String}`（`:177`）→ `Tok{text: Sym}`，`CompactTok`/`TokenArena`
+   接线。**但**：`#`/`##` 与字符串化仍要临时 `String`（`preproc.rs:319` 的 `handle_paste`
+   保护标记、宏体拼接），这些路径保留 `String`，只在"最终定名"处 `intern`。
+3. **`ast.rs`**：`Ident{name: String}` → `Ident{sym: Sym}` +
+   `name()`/`set_name(&mut Interner, s)`。`Ident` 56 → 40（`Span` 16 后 20）。
+   仓库内 `.name.name` 读点 **788 处**（`rg -c` 按行口径，v1 写的 798 是旧口径）。
+4. **写入点单列**（v1 漏掉，这是"非机械"的核心）：`cpp/modules.rs:2108,2129,2291,2311`、
+   `opt.rs:20922,22219`、`parser.rs:18433`、`emit/functions.rs:2436` 都在**给 `name` 赋值**，
+   必须改成 `set_name(..)`，不能靠 `.name.name()` 读点替换覆盖。
+5. **声明层**：`VarDecl`/`FuncDecl`/`MacroDef` 的名字 → `Sym`；`MacroDef.body` 保留 `String`。
+6. **SSA/后端**：`SsaVar{base: String}` → `base: Sym`；`LocMap`/`homes`/`Interference`
+   键 → `Sym`（字符串哈希变 4 字节整数哈希）；合成名（`"x.%v3"`）改 `(Sym, u32)` 二元键，
+   **禁止 `format!`**。
+
+**PCH/DSO 边界（v1 漏项）**：`preproc.rs:630-660` 的 PCH 序列化按 `HashMap` 迭代把宏表
+写成文本；若把 `Sym` 写进 PCH，跨进程/换版本后 id 失效，与"不做跨 TU 持久化"冲突。
+规则：**PCH/DSO 序列化一律 `resolve` 成文本，并 bump 存量 PCH 版本号。**
+
+**判据**：产物逐字节一致；alloc_count calls ≥15%；`SipHasher::write` 与 `malloc` 份额各降。
+
+### P3 类型去堆：只 id 化具名聚合的堆部分（3–4 人日）
+
+**v1 的"全量换 `TypeId`、匹配写法不变"不成立**，原因是使用面：
+`Box<QualType>` 一旦变 `TypeId`，`q.base`（`ast.rs:2551,2612,2739`、`format_check.rs:367`、
+`opt.rs:8419,8717,8921,10643`、`ir.rs:1710,1969`）全部要改成"查表"；
+`Type::size/align/integer_bits(&self)`（`ast.rs:1987,2073,2176`）要改成
+`TypeTable::size(id)`；`fields.iter()/len()` 遍布（`ast.rs:818,1908`、`codegen/mod.rs:1006`）；
+codegen 有大量 `ty: &Type` 签名。这是 v3 的工程，不是 P3。
+
+**P3 只做三件事**：
+
+```rust
+pub enum Type {
+    ... 标量/BitInt 不变 ...,
+    Complex(Box<QualType>), Ptr(Box<QualType>), Atomic(Box<QualType>),   // 保留
+    Array(Box<QualType>, ArraySize), Vector(Box<QualType>, usize),       // 保留
+    Func(Box<QualType>, Vec<QualType>),                                  // 保留
+    // 只动具名聚合的堆：
+    Struct(Sym, FieldsId, u32, bool, bool),    // 原 (String, Arc<Vec<Field>>, size, packed, anon)
+    Union(Sym, FieldsId, u32, bool, bool),
+    Enum(Sym, EnumsId, Option<Box<QualType>>),
+    Named(Sym),
+}
+```
+
+1. `Struct/Union` 的 `String` → `Sym`、`Arc<Vec<Field>>` → `FieldsId`（字段表进 `TypeTable`）；
+2. `Enum` 的 `String` → `Sym`、`Vec<(String,i64)>` → `EnumsId`；
+3. `Type::Named(String)` → `Named(Sym)`。
+
+**必须带宽**：`QualType` 当前是 `{base: Type(48), quals: u8, addr_space: u8}`（`ast.rs:1230-1237`），
+`addr_space` 是 `__seg_gs/fs` 的唯一载体（`has_addr_space`@`ast.rs:1306`，
+`opt.rs:10643` 读它）。任何重构都不得丢掉 `addr_space`——v1 草案的
+`QualType{ty, quals}` 就是丢字段的写法，已改。
+
+**`TypeTable` 的键必须含 `RecordKind`**：C 的 `struct S` 与 `union S` 是两个 tag namespace，
+今天 `record_kind()` 把 kind 编进共归纳键（`ast.rs:1538-1544`）。所以
+`named: FastHashMap<(RecordKind, Sym, ScopeId), TypeId>`，否则两者会被并成一个 id。
+
+**判据**：四档 + `tests/cpp/*` 逐字节一致；`type_equal` 调用计数不变而时间下降；
+alloc_count bytes 再降 ≥10%。
+
+**实测修正（2026-12-01）**：方案原判「P3 不改枚举尺寸」是**错的**。名字位
+`String`(24 B) → `Sym`(4 B) 直接把 `Type` 从 48 B 压到 32 B（`Struct/Enum` 那一档
+24+8+8 让位给 `Func` 那一档 8+24），`QualType` 56→40，于是所有内嵌 `Type`/`QualType`
+的类型统一再降 16 B（`Expr` 128→112、`Stmt` 192→176、`VarDecl` 512→480…）。
+落地的只是**名字位**这一半；`FieldsId`/`EnumsId` 与 `named` 定义表仍未做，原因见 §8.3。
+
+### P4 SSA 与后端哈希表 ID 化（2–3 人日，与跨块分配器共用）
+
+- `Interference`（`liveness.rs:34-35`）：`HashMap<String, BTreeSet<String>>` → `Vec<BitSet>`
+  （按 SSA 值编号索引）+ 名字侧 `Vec<Sym>`。
+- `LocMap`/`homes`/`home_overrides` 键 → `Sym`（P2 已做一半）；`home_overrides` 的实际落点是
+  `codegen/x86_64/codegen.rs:319`（**名字键**，不是程序点键，v1 写错）。
+- 收益是编译时间：`ranges_disjoint`（`liveness.rs:65`）从字符串比较变位测试。
+
+### P5 节点 arena（**条件项**，不预设人日）
+
+v1 说"写入只发生在解析阶段"，这是**硬错**：所有 pass 都是 `&mut Expr` 原地改写
+（`opt.rs:8184,15708,16138,20239`），内联器每个调用点深拷被调体
+（`opt.rs:22853-22858`，表为 `HashMap<String, Arc<FuncDecl>>`@`opt.rs:16360-16368`）。
+`Arc<FuncDecl>` 共享与 `&mut arena` 直接冲突，这正是"两套 arena"风险的来源。
+
+因此 P5 的准入条件（三条全满足才启动）：
+
+1. 已定"只追加、不搬移、句柄稳定"的 slab 协议（页式 `Vec<Box<[T; 256]>>`），
+   且 `Arc<FuncDecl>` 场景下 arena 与 `Program` 同寿命、无跨 arena 句柄；
+2. P1b + P2 已落地，`Expr` ≤144（否则 arena 省下的 malloc 次数换来的是同一个 144 B 拷贝，
+   性价比不成立）；
+3. P0 读数显示 malloc **calls** 仍是主要剩余项（若 bytes 才是主项，P3 更划算）。
+
+满足后再分 5-a（`Box<Expr>` → `ExprId`，仅解析期叶子节点）、5-b（按变体分桶，
+`NodePool` 改造）、5-c（`Vec<BlockItem>` → `Vec<StmtId>`）。
+
+---
+
+## 5. 类型同一性：可 id 化的范围与语义矩阵
+
+P3 只对**具名聚合**建 id，其余类型保持结构比较。逐类钉死：
+
+| 类型类 | 今天的 `type_equal` | P3 后的判定 | 等价性 |
+|---|---|---|---|
+| 标量 / `BitInt{bits,unsigned}` | 变体 + 字段相等 | 不变（不建 id） | ✅ |
+| `Ptr/Array/Vector/Atomic/Complex/Func` | 递归子类型相等 | 不变（**保留 `Box<QualType>`**） | ✅ |
+| 具名 `struct/union` | 同名 ⇒ 压栈假定相等再比字段（共归纳，`AssumingRecords`@`ast.rs:1517`） | `(RecordKind, Sym, ScopeId)` → 定义 id；补全**不改 id** | ✅ 且同名字段比较成本从 O(字段数) 降为 O(1) |
+| 匿名 `struct/union` | 按字段展开比，深度上限 `ANON_RECORD_CMP_DEPTH=16`（`ast.rs:1508`） | **不建 id**，保持结构比较 | ✅ 保守 |
+| `Enum` + C23 底层类型 | `Enum(n,_,None)` 与 `Some(t)` **判不等**（`ast.rs:1576-1581` 的 `_ => false`） | id 只由 `(RecordKind, Sym, ScopeId)` 决定；底层类型存**旁路** `enum_underlying: HashMap<TypeId, Option<TypeId>>`，比较时额外查旁路 | ✅ 与今天一致 |
+| `Named(Sym)` 占位 | 与后续定义按名字合并 | 同一 `(RecordKind,Sym,ScopeId)` → 同一 id | ✅ |
+
+三条**不能做**的事（v1 的草案在这里会改产物或改语义）：
+
+1. **不能让匿名聚合的 id 变成计数器**。`identity_tag` 对匿名聚合是**结构串**
+   （`ast.rs:1891-1917`，`ast_tests.rs:341-358` 有固定断言），它是标识符值编号/GVN 的键；
+   换成递增 id 会改变优化结果，违反不变量 1。
+2. **不能用"补全不改 id"来合并 Enum 的底层类型**：id 稳定与"底层类型参与比较"是两件事，
+   后者必须走旁路，否则 `enum E;` 与 `enum E: int;` 会被判等。
+3. **不能省 `addr_space`**：`QualType{base, quals, addr_space}`（`ast.rs:1230-1237`）里
+   `addr_space` 是 `__seg_gs/fs` 的唯一载体（`has_addr_space`@`ast.rs:1306`）。
+
+**验收**：`type_equal` 加 `DCC_TYPE_EQ_CHECK=1`（新增）——并行跑新判定与旧结构比较，
+不一致即 `abort!` 并打印两侧 `identity_tag`。需覆盖的专项用例：
+`struct S` vs `union S` 同名、嵌套作用域同名、`typedef` 同名链、`enum E;` vs `enum E: int;`、
+匿名结构重复定义、C++ 模板实参（P3 之后单独提交）。
+
+---
+
+## 6. 判据与度量
+
+| 维度 | 命令 | 阈值 |
+|---|---|---|
+| 产物等价 | `scripts/check_opt_equivalence.sh`（四档逐字节） | 必须 0 差异 |
+| 可复现 | `scripts/check_reproducible_output.sh` | 0 差异 |
+| 自举 | `dcc1` vs `dcc2` 产物 | 字节差 0 |
+| 分配 | `scripts/dcc_alloc_count.sh <tag> -- ...` | P1 bytes ≥30%；P2 calls ≥15%；P3 bytes ≥10% |
+| 份额 | `perf record -e cpu-clock` + `perf report` | malloc ≤18%，clone ≤5% |
+| 时间 | `scripts/kernel_perf_baseline.sh --check` | 中位数 ≤×1.00，RSS ≤×1.02 |
+| 规模 | `scripts/kernel_frame_baseline.sh`、`scripts/kernel_frame_hist.sh` | frame 直方图不退化 |
+| 布局 | `tests/ast_layout.rs` | 命中 §2 表，超限即失败 |
+| 正确性 | `cargo test`（含 `tests/cpp/`、`tests/torture60`） | 全绿 |
+
+---
+
+## 7. 风险清单与对策
+
+| 风险 | 形态 | 对策 |
+|---|---|---|
+| 归因错导致无效手术 | Box 了不决定尺寸的变体，白改 | `tests/ast_layout.rs` 每刀后断言（P0 入库） |
+| `else continue` 吞掉非目标项 | 把"模式不匹配就继续向下"改写成"不匹配就跳过"，初始化列表整体丢失 | 改写一律用嵌套 `if let`；P1a-1 实测踩中（§1.6 第 7 条） |
+| 类型同一性走样 | 模板/前向声明/Enum 被判不等或判等 | §5 矩阵 + `DCC_TYPE_EQ_CHECK=1` 对拍 |
+| 匿名聚合 id 化 | GVN 键变 → 优化结果变 | §5 第 1 条：匿名保持结构串 |
+| 遮蔽被误合并 | `Sym` 当对象身份用 | §3.3 硬约束；家映射先保持 `String`/后续 `LocalId` |
+| 并行发射别名 | 线程内写 arena | arena 只读共享；`&mut` 独占；`debug_assert` 线程 id |
+| `Arc<FuncDecl>` 与 arena 冲突 | 内联表持有 `Arc`，arena 要 `&mut` | P5 准入条件 1；不满足就不做 P5 |
+| PCH/DSO 跨进程 id 失效 | 宏表序列化写 `Sym` | P2 规则：序列化前 `resolve` 成文本 + bump 版本 |
+| 写入点漏改 | `.name.name` 读点替换后编译过但赋值语义错 | P2 第 4 条单列 8 处赋值点 |
+| 自举差异 | `HashMap` 迭代序影响 interning 编号 | 编号只影响内存布局，不进产物；若进产物（`identity_tag` 顺序）则改为有序遍历 |
+| 增量缓存 | 指纹掺入 Sym | 现指纹只含源码+flags+二进制 hash（`incremental.rs:144-172`），安全 |
+| `Span` 变 16 B 后位置错 | `FileId` 与 `FileTable` 不一致 | 先做 `Span` 单测，再动 `Ident` |
+
+---
+
+## 8. 工作量与顺序
+
+```
+P0(0.5) ──► P1a-1(2)+P1a-2(2) ──► P1b(0.5) ──┬─► P2(5) ──► P4(2.5)
+                                    └─► P3(3.5) ──┘        (P5: 条件项)
+```
+
+| 阶段 | 人日 | 依赖 | 预期收益 |
+|---|---|---|---|
+| P0 | 0.5 | — | 建立判据（尺寸测试入库） |
+| P1a-1 刀 3/4/6 | 2 | P0 | 163 处类型适配；实测 `Decl` 704→224、`Stmt` 624→368、`BlockItem` 704→368、`InitItem` 864→304 |
+| P1a-2 刀 1/2 | 2 | P1a-1 | 182 处模式改写；实测 `Expr` 288→160 ⇒ `Stmt`/`BlockItem` 256、`InitItem` 176、`Case` 416、`VarDecl` 576 |
+| P1b 两刀 | 0.5 | P1a-2 | 实测 `Span` 32→16、`Ident` 56→40、`Expr` 160→128、`Stmt` 240→192、`Decl` 224→208 |
+| P2 名字驻留 | 5 | P1b | 实测 `Ident` 40→20、`Expr` 112→96、`Stmt` 176→160 |
+| P3 具名聚合 id 化 | 3.5 | P1b | 实测 `Type` 48→32（连带全 AST −16 B）；`type_equal` 热路径去分配 |
+| P4 SSA 表 ID 化 | 2.5 | P2 | 干涉表位集化；`ranges_disjoint` 从字符串比较变位测试 |
+| P5 节点 arena | 条件项 | P3 + 准入 | 不预设 |
+
+### 8.1 当前进度（2026-12-01）
+
+| 阶段 | 状态 | 备注 |
+|---|---|---|
+| P0 | **已完成** | 判据入库：`tests/ast_layout.rs` + `scripts/baselines/alloc_count/` |
+| P1a-1 / P1a-2 | **已完成** | 四档等价逐条一致 |
+| P1b | **已完成** | 两刀；`Span` 32→16、`Expr` 160→128；四档等价逐条一致 |
+| P2 | **已完成**；容器键批次 1–3 已完成（见 §8.4 / §8.6） | `Ident.name: Sym`；实测 `Ident` 40→**20**、`Expr` 112→**96**、`Stmt` 176→**160** |
+| P3 | **名字位已完成；字段/枚举表 id 化未做** | 见 §8.3 |
+| P4 | **干涉表位集化 + 家表键 Sym 化已完成** | `Interference` → 密集 id + 邻接位集；`LocMap`/`homes`/`auto_homes`/`global_homes`/`home_overrides` 键 → `Sym`，见 §8.5 / §8.6 |
+| P5 | 未启动 | 见 §7 的三条准入条件，均未满足 |
+
+### 8.3 P3 落地明细（2026-12-01）
+
+**已完成**：
+
+1. `Type::Struct/Union/Enum` 的名字位与 `Type::Named` 从 `String` 改成 `Sym`
+   （`ast.rs` 定义 + 构造点 + `Deref<str>` 读点；实测编译期只有 **52 处**需要改，
+   远低于事先按 732 处引用估的量——因为其中 365 处是 `_` 占位，不受影响）。
+2. `type_equal` 的共归纳栈 `AssumingRecords` 从 `Vec<(u8, String, String)>` 改成
+   `Vec<(u8, Sym, Sym)>`，`record_kind` 返回 `Sym`：每次具名聚合比较不再分配两个 `String`。
+3. `Sym` 手写 `Debug`，渲染原文（与 `String` 一致）。这是**语义要求**：
+   `Type` 的聚合摘要与 SSA dump 靠 `{:?}` 打类型名，派生 `Debug` 会把
+   `Sym(1342177281)` 泄漏到诊断里（已由 `p16_dump_bounds_shared_aggregate_types` 抓出）。
+
+**尺寸收益比预期大**（方案原来判「P3 不改枚举尺寸」，实测相反）：
+
+| 类型 | P1b 后 | **P3 后** |
+|---|---:|---:|
+| `Type` | 48 | **32** |
+| `QualType` | 56 | **40** |
+| `Field` | 136 | **120** |
+| `Param` | 160 | **144** |
+| `Case` | 320 | **288** |
+| `VarDecl` | 512 | **480** |
+| `FuncDecl` | 648 | **632** |
+| `Stmt` | 192 | **176** |
+| `Expr` | 128 | **112** |
+| `InitItem` | 144 | **128** |
+
+原因：名字位从 24 B 缩到 4 B，直接把 `Type` 的 payload 上限从 `Struct/Enum` 那一档
+（24+8+8）压到 `Func` 那一档（8+24），于是所有内嵌 `Type`/`QualType` 的类型统一再降 16 B。
+
+**未做（P3 还剩的部分）**：
+
+- `Arc<Vec<Field>>` → `FieldsId`、`Arc<Vec<(String,i64)>>` → `EnumsId`，以及
+  `named: FastHashMap<(RecordKind, Sym, ScopeId), TypeId>` 定义表。
+  这一半不是机械改动：`fields` 的读取点有 ~700 处，改成 id 后必须有**看得到表**的上下文
+  （或像 `Sym` 那样再做一张进程级只追加表），`Type::size()/align()` 这类 `&self` 方法也要跟着改签名。
+  建议单独立项，按 §5 的语义矩阵逐类钉死（匿名聚合不建 id、`Enum` 底层类型走旁路表）。
+
+**验证**：`cargo build` 0 error/0 warning；`cargo test --tests` 全绿
+（lib 4055、integration 1882 及其余 9 个套件）；四档等价 OPT-DIFF **5**、COMPILE-FAIL **103**，
+条目与 P1b 基线**完全相同**。
+
+### 8.4 P2 落地明细（2026-12-01）
+
+**做法**（这次没有走"逐处手改 1097 处"）：
+
+1. 先让 `Ident.name: Sym` 编译，拿到 **1101 个错误**，按 rustc 的**主跨度 + 标签**分三类：
+   - `expected String, found Sym`（453）：Sym→String，跨度精确落在表达式上 ⇒ 追加 `.to_string()`；
+   - `expected Sym, found String`（152）：String→Sym ⇒ 追加 `.into()`；
+   - `String: Borrow<Sym>`（373）：`map.get(&x)` ⇒ 去掉 `&` 追加 `.as_str()`。
+2. 用**错误跨度**（不是正则）施加这 929 处替换：跨度由编译器给出，类型上保证正确，
+   比字符串匹配安全得多。三类合计收敛到 169。
+3. 剩余 169 处是**容器元素类型**问题（`HashSet<String>` 收集 `Sym` 等），逐处判断：
+   这一次**保留容器为 `String`**，在元素产生处 `.to_string()`。理由见下。
+4. 再跑两轮收敛，最后剩余 33 → 12 → 1 → 0。
+
+**踩到的两个坑（都是"跨度要对齐"的问题）**：
+
+- 源文件是 **CRLF**，Python 以文本模式读会把 `\r\n` 折成 `\n`，`byte_start/byte_end`
+  全部错位、替换到错误位置。必须**二进制读**。
+- 字段简写 `Ident { name, .. }` 的跨度是 `name`，追加 `.into()` 会变成
+  `Ident { name.into(), .. }`（语法错误）。要还原成 `name: name.into()`。
+
+**尺寸收益**（`tests/ast_layout.rs` 已同步）：
+
+| 类型 | P3 后 | **P2 后** |
+|---|---:|---:|
+| `Ident` | 40 | **20** |
+| `Expr` | 112 | **96** |
+| `Stmt` | 176 | **160** |
+| `InitItem` | 128 | **112** |
+| `Case` | 288 | **256** |
+| `VarDecl` | 480 | **448** |
+| `FuncDecl` | 632 | **608** |
+| `Param` | 144 | **128** |
+| `StructDef` | 88 | **64** |
+| `EnumDef` | 80 | **64** |
+
+`Decl`（208）与 `BlockItem`（208）不变——它们的天花板是别的变体。
+
+**范围决定**：容器键**没有**跟着换成 `Sym`。方案原写"把容器键类型一并换成 `Sym`
+（这才是收益来源）"，但那会让已经改好的 373 处 `.as_str()` 读点全部反过来重写成
+`&sym`，代价与风险都大于当轮能验证的范围。保留 `String` 键在语义上与 P2 之前**完全
+相同**（无回归），代价是这些查表仍有一次 `Sym→String` 转换。这一格列为后续项。
+
+**验证**：`cargo build` 0 error / 0 warning；`cargo test --tests` 全绿
+（lib 4055、integration 1882、其余 9 个套件）；四档等价 OPT-DIFF **5**、COMPILE-FAIL **103**，
+条目与 P3 基线**完全相同**。
+
+另修：5 个"按源码形态计数"的守卫测试（`D740`/`D785`/`D790`/`D937`/`D990`）与
+`tests/reproducibility.rs` 的 1 处 `Vec<String>` 收集点，都是随迁移必须同步的文本基准。
+
+### 8.5 P4 落地明细（2026-12-01）
+
+**已完成**：`Interference`（`ssa/liveness.rs`）从
+`HashMap<String, BTreeSet<String>>` 改成**密集 id + 邻接位集**：
+
+- `compute` 先预扫所有点，给 SSA 名编密集 id，再按 id 登记对称邻接位集；
+- `interferes` 从「两次字符串哈希 + O(log n) `BTreeSet` 字符串比较」变成
+  「两次名字→id 查表 + 一次位测试」；
+- `ranges_disjoint` / `bases_have_disjoint_pair` 把每边的名字**各查一次 id**，
+  内层循环全是位测试（不是每对名字都查表）；
+- 对外 API 保持 `&str` / `&[String]`，17 个调用点无需改动。
+
+**语义钉子**：同名恒冲突（旧实现的 `if a == b { return true }` 快路径）在新实现里
+是 `i == j`；未出现过的名字用 `UNKNOWN_ID` 哨兵，与任何名字都不干涉但与自身干涉。
+这两条保证 `ranges_disjoint(&[未知名], &[未知名])` 仍返回 `false`，不会把空集冒充
+「可共用」。原对称性单测改为遍历 `names` + `conflicts_with` + `interferes`。
+
+**后续**：`LocMap` / `homes` / `home_overrides` 的键换 `Sym` 已在 §8.6 完成——
+前置条件是给 `Sym` 实现 `Borrow<str>` 并让 `Hash`/`Ord` 与 `str` 一致，
+这样公开 API 的 `get(&str)` 读点零改动，只有写入点需要 `Sym::intern`。
+
+**验证**：`cargo build` 0 error / 0 warning；`cargo test --tests` 全绿
+（lib 4055、integration 1882、其余 9 套件）；四档等价 OPT-DIFF **5**、COMPILE-FAIL **103**，
+条目与 P2 基线**完全相同**。本轮不改变任何 AST 尺寸（`tests/ast_layout.rs` 未动）。
+
+### 8.2 P2 迁移的执行顺序（建议）
+
+1. `symbol::Sym` 已就绪，先让 `Ident.name: Sym`，再按**文件**收敛错误：
+   `opt.rs`(309) → `parser.rs`(138) → `x86_64`(113) → 其余。
+2. 每处按三条规则改：需要 `String` ⇒ `.to_string()`；需要 `&str` ⇒ `.as_str()`；
+   需要 `String` 键的容器 ⇒ 把容器键类型一并换成 `Sym`（这才是收益来源）。
+3. 键类型换 `Sym` 后，同一容器的 `get`/`insert`/`entry` 会连带替换，**必须同文件同批完成**，
+   否则键类型不一致会持续报错。
+4. 全部编译通过后再跑四档等价 + `cargo test --lib` + `--tests`。
+
+**与 v1 的差异**：P1 从"1–2 人日换来 96 B"改为"4 人日换来 160/144 B（163 处类型适配 + 182 处模式改写）"；
+P2 从 4 上调到 5（写入点 + PCH）；P3 从 6.5 降到 3.5（缩围）；
+P5 从 12 降为条件项。**总投入从 26.5 降到 16，且不再承诺"P1 即达 96 B"。**
+
+### 8.6 容器键 Sym 化：批次 1–3（2026-12-01）
+
+**前置改动（关键）**：`Sym` 原先从内部 `u32` 句柄派生 `Hash`/`Ord`，因此不能实现
+`Borrow<str>`——借用前后哈希与序不一致会让 `HashMap<Sym,_>::get(&str)` 静默查不到。
+现在改成手写实现：`Hash` 走 `as_str().hash()`，`Ord`/`PartialOrd` 走字符串比较，
+并加上 `impl Borrow<str> for Sym`。新增单测 `sym_borrows_as_str_for_name_keyed_maps`
+钉住 `get(&str)` 命中与字典序（同时消除了「同一文本在不同进程 id 不同」带来的
+不确定排序）。**这一步是后续所有批次的前提**：公开 API 的读点可以保持 `&str`。
+
+**已换的容器（两轮合计）**：
+
+| 位置 | 原键 | 新键 |
+|---|---|---|
+| `ssa/location.rs::LocMap.map` + `LocEntry.base` + `Versions` | `String` | `Sym` |
+| `ssa/regalloc.rs` 的局部 `homes` | `String` | `Sym` |
+| `codegen.rs::homes` / `global_homes`（两个结构体）/ `auto_homes` / `home_overrides` | `String` | `Sym` |
+| `codegen.rs::var_map`（帧布局核心，100+ 处访问，仅 15 个写入点） | `String` | `Sym` |
+| `codegen.rs::a2_incoming`（跳转目标） | `String` | `Sym` |
+| `static_locals.rs::StaticLocalMap` 的 4 张表 | `String` | `Sym` |
+| `frame_guard.rs::JumpEdges.counts` | `String` | `Sym` |
+| `ipa_modref.rs::BodyFacts` 的 3 张计数表 + `asm_named` | `String` | `Sym` |
+
+读点（`get(&str)` / `contains_key(&str)` / `remove(&str)`）借 `Borrow<str>` **零改动**；
+只改写入点，以及少数签名（`direct_gp_arg`、`pre_register_vars`、`ScopedVarAlloc.var_map`、
+`plan_var_map` 的返回元组）。`LocMap` 的公开返回类型仍保持 `Vec<(String, ...)>`，调用方不受影响。
+
+**未做（剩余批次）**：
+
+- `ast_gvn.rs::ValTrack` 与 `implicit_builtins.rs`：各有 6 个递归签名带名字容器参数，
+  且 `ValTrack.avail` 的键是**表达式文本**（不是标识符，不能换）；
+- `opt.rs::FwdCtx`（11 个名字容器字段）与 4 个类型别名；
+- `ssa/build.rs::Builder`（与 `SsaVar.base: String` 联动）；
+- `frame_guard::escaped_names` / `facts.rs` 的同名集合（跨 `facts` 快照克隆，需整族一起换）。
+
+这些需要逐 pass 独立验证，收益是边际的（分析期短命小表），不宜与已收口的批次混做。
+
+**验证**：`cargo build` 0 error / 0 warning；`cargo test --tests` 全绿
+（lib **4056**、integration 1882、其余 9 套件）；四档等价 OPT-DIFF **5**、COMPILE-FAIL **103**，
+条目与 P4 基线**完全相同**。AST 尺寸未变。
+
+**P5 准入复核（2026-12-01）**：
+
+1. slab 协议：方案 §3.2 只**描述**了页式 `Vec<Box<[T; 256]>>` 的形状，代码里还没有
+   对应的稳定句柄协议；`NodePool` 用的是另一套桶结构 ⇒ **未满足**。
+2. `Expr` ≤144：实测 **96 B** ⇒ 满足。
+3. malloc calls 仍为主项：P1–P4 之后**未重新测量** bytes/calls 的占比 ⇒ 未确认。
+
+三条未全满足，P5 不启动。
+
+---
+
+## 9. 与其他文档的关系
+
+- `docs/performance.md`：§1.3 与 §1.5 的数字出自此文与报告 §8.23.4；P1/P2 完成后回填份额表。
+- `docs/dcc-kernel-build-verify-report.md` §8.23.7：需求原话（arena + interning）。
+- `docs/cross-block-regalloc-plan.md`（v2）：共用 P4；该文 §4.4 的"段名不用 `format!`"
+  与本方案 §4 P2 第 6 条是同一条规则。
+- `docs/p12-physreg-spill-design.md`：spill 槽与 `LocMap` 所有权边界，本方案不改。
+
+---
+
+## 10. 已否决与延后（避免重复提案）
+
+| 提案 | 结论 | 理由 |
+|---|---|---|
+| `Type` 全量 `TypeId` 化（`Ptr/Array/Func` 也换） | **延后，单列 v3** | 使用面 2000+ 处（§4 P3），`Type::size/align`、`fields.iter()`、codegen 签名全要改 |
+| 直接接线 `NodePool`（按 variant 分桶） | **否决** | 桶内存 288 B 本体，只省 malloc 调用；§1.5 已证明"只降调用次数"不降份额 |
+| 引 `bumpalo`/`typed_arena` | **否决** | 与 `&mut Expr` 原地改写、`Arc<FuncDecl>` 共享冲突；且项目不引第三方 crate |
+| 匿名聚合也 id 化 | **否决** | 改 `identity_tag` 结构串 → 改 GVN 结果 → 违反产物一致 |
+| `Interner` 做成全局 `static mut` | **否决** | 并行发射要求只读共享，全局可变表破坏 `Sync` |
+
+

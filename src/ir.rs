@@ -287,7 +287,7 @@ fn build_type_info(decls: &[ast::Decl]) -> Vec<TypeDefInfo> {
                 let variants: Vec<(String, i64)> = ed
                     .variants
                     .iter()
-                    .map(|(id, val)| (id.name.clone(), val.unwrap_or(0)))
+                    .map(|(id, val)| (id.name.to_string(), val.unwrap_or(0)))
                     .collect();
                 out.push(TypeDefInfo::Enum {
                     name: format!("enum {}", ed.name.name),
@@ -300,7 +300,7 @@ fn build_type_info(decls: &[ast::Decl]) -> Vec<TypeDefInfo> {
                 // that passes can at least see the alias.
                 let underlying = best_effort_lower_type(ty);
                 out.push(TypeDefInfo::Typedef {
-                    name: name.name.clone(),
+                    name: name.name.to_string(),
                     underlying,
                 });
             },
@@ -474,12 +474,12 @@ fn best_effort_lower_type(ty: &ast::Type) -> ValueType {
             ValueType::Vector(Box::new(elem), *count)
         },
         ast::Type::Struct(name, _, _, _, _) => ValueType::Aggregate {
-            name: name.clone(),
+            name: name.to_string(),
             size: ty.size().max(1),
             is_union: false,
         },
         ast::Type::Union(name, _, _, _, _) => ValueType::Aggregate {
-            name: name.clone(),
+            name: name.to_string(),
             size: ty.size().max(1),
             is_union: true,
         },
@@ -504,7 +504,7 @@ fn best_effort_lower_type(ty: &ast::Type) -> ValueType {
         ast::Type::Named(name) => {
             // Cannot resolve without type_map; use opaque aggregate
             ValueType::Aggregate {
-                name: name.clone(),
+                name: name.to_string(),
                 size: ty.size().max(1),
                 is_union: false,
             }
@@ -547,7 +547,7 @@ fn lower_ir(source: &ast::Program) -> Result<LoweredIr, Vec<Diagnostic>> {
                 let key = format!("struct {}", sd.name.name);
                 type_map.entry(key).or_insert_with(|| {
                     Type::Struct(
-                        format!("struct {}", sd.name.name),
+                        crate::symbol::Sym::intern(&format!("struct {}", sd.name.name)),
                         std::sync::Arc::new(sd.fields.clone()),
                         1,
                         false,
@@ -559,7 +559,7 @@ fn lower_ir(source: &ast::Program) -> Result<LoweredIr, Vec<Diagnostic>> {
                 let key = format!("union {}", sd.name.name);
                 type_map.entry(key).or_insert_with(|| {
                     Type::Union(
-                        format!("union {}", sd.name.name),
+                        crate::symbol::Sym::intern(&format!("union {}", sd.name.name)),
                         std::sync::Arc::new(sd.fields.clone()),
                         1,
                         false,
@@ -572,11 +572,11 @@ fn lower_ir(source: &ast::Program) -> Result<LoweredIr, Vec<Diagnostic>> {
                 let variants: Vec<(String, i64)> = ed
                     .variants
                     .iter()
-                    .map(|(id, val)| (id.name.clone(), val.unwrap_or(0)))
+                    .map(|(id, val)| (id.name.to_string(), val.unwrap_or(0)))
                     .collect();
                 type_map.entry(key).or_insert_with(|| {
                     Type::Enum(
-                        format!("enum {}", ed.name.name),
+                        crate::symbol::Sym::intern(&format!("enum {}", ed.name.name)),
                         std::sync::Arc::new(variants),
                         None,
                     )
@@ -584,7 +584,7 @@ fn lower_ir(source: &ast::Program) -> Result<LoweredIr, Vec<Diagnostic>> {
             },
             Decl::Typedef { name, ty, .. } => {
                 type_map
-                    .entry(name.name.clone())
+                    .entry(name.name.to_string())
                     .or_insert_with(|| ty.clone());
             },
             _ => {},
@@ -612,7 +612,7 @@ fn lower_ir(source: &ast::Program) -> Result<LoweredIr, Vec<Diagnostic>> {
         .decls
         .iter()
         .filter_map(|d| match d {
-            Decl::Func(f) => Some((f.name.name.clone(), d742_plain_local_names(f))),
+            Decl::Func(f) => Some((f.name.name.to_string(), d742_plain_local_names(f))),
             _ => None,
         })
         .collect();
@@ -622,7 +622,7 @@ fn lower_ir(source: &ast::Program) -> Result<LoweredIr, Vec<Diagnostic>> {
     for decl in &source.decls {
         match decl {
             Decl::Func(f) => {
-                cx.current_func = Some(f.name.name.clone());
+                cx.current_func = Some(f.name.name.to_string());
                 let body = f.body.as_ref().map_or_else(Vec::new, |b| {
                     b.items
                         .iter()
@@ -630,7 +630,7 @@ fn lower_ir(source: &ast::Program) -> Result<LoweredIr, Vec<Diagnostic>> {
                         .collect()
                 });
                 functions.push(Function {
-                    name: f.name.name.clone(),
+                    name: f.name.name.to_string(),
                     return_type: cx.lower_type(&f.ret_ty, &f.span),
                     params: f
                         .params
@@ -680,7 +680,7 @@ fn lower_ir(source: &ast::Program) -> Result<LoweredIr, Vec<Diagnostic>> {
                     e1006_emit(&mut cx, d752_at);
                 }
                 globals.push(Global {
-                    name: v.name.name.clone(),
+                    name: v.name.name.to_string(),
                     ty: cx.lower_type(&v.ty, &v.span),
                     initializer: v.init.as_ref().map(|e| cx.lower_expr(e)),
                     span: v.span.clone(),
@@ -716,11 +716,12 @@ fn lower_ir(source: &ast::Program) -> Result<LoweredIr, Vec<Diagnostic>> {
             // `rc=1` 不落产物，而本站修前八形一律 `rc=0` **落产物** ⇒ 同一枚判据的第二个座位；
             // 豁免面（同尺 E1-E9 九形，含 `static const int k = 1; static int h = k;` 与块作用域数组/函数名退化）
             // 两侧同收 ⇒ 名册要读到本函数自己的 static locals（遮蔽不是并集，见 `d742_shadowed_by_static_locals`）。
-            let mut d742_here = if let Some(mine) = cx.sl_map.by_function.get(&info.owner_func) {
-                d742_names.d742_shadowed_by_static_locals(mine)
-            } else {
-                d742_names.clone()
-            };
+            let mut d742_here =
+                if let Some(mine) = cx.sl_map.by_function.get(info.owner_func.as_str()) {
+                    d742_names.d742_shadowed_by_static_locals(mine)
+                } else {
+                    d742_names.clone()
+                };
             if let Some(locals) = d742_plain_by_function.get(&info.owner_func) {
                 d742_here = d742_here.d742_with_plain_locals(locals);
             }
@@ -1144,7 +1145,7 @@ fn d742_plain_local_names(f: &ast::FuncDecl) -> Vec<String> {
     let mut out: Vec<String> = f
         .params
         .iter()
-        .filter_map(|p| p.name.as_ref().map(|n| n.name.clone()))
+        .filter_map(|p| p.name.as_ref().map(|n| n.name.to_string()))
         .collect();
     if let Some(b) = &f.body {
         d742_walk_block(&b.items, &mut out);
@@ -1157,7 +1158,7 @@ fn d742_walk_block(items: &[ast::BlockItem], out: &mut Vec<String>) {
         match item {
             ast::BlockItem::Decl(Decl::Var(v)) => {
                 if !v.is_static {
-                    out.push(v.name.name.clone());
+                    out.push(v.name.name.to_string());
                 }
             },
             ast::BlockItem::Decl(_) => {},
@@ -1730,12 +1731,12 @@ impl Lowering {
                 },
             ),
             Type::Struct(name, _, _, _, _) => ValueType::Aggregate {
-                name: name.clone(),
+                name: name.to_string(),
                 size: ty.size(),
                 is_union: false,
             },
             Type::Union(name, _, _, _, _) => ValueType::Aggregate {
-                name: name.clone(),
+                name: name.to_string(),
                 size: ty.size(),
                 is_union: true,
             },
@@ -1758,7 +1759,7 @@ impl Lowering {
             Type::Atomic(inner) => self.lower_type(&inner.base, span),
             Type::Named(name) => {
                 // Try to resolve through pre-scanned type definitions
-                if let Some(resolved) = self.type_defs.get(name).cloned() {
+                if let Some(resolved) = self.type_defs.get(name.as_str()).cloned() {
                     return self.lower_type(&resolved, span);
                 }
                 // Downgrade to warning: kernel code may have opaque types
@@ -1875,20 +1876,20 @@ impl Lowering {
                 ..
             } => (vec![self.lower_expr(object), self.lower_expr(selector)], Vec::new(), span),
             Stmt::Label { stmt, span, .. } => (Vec::new(), vec![self.lower_stmt(stmt)], span),
-            Stmt::AsmGoto {
-                outputs,
-                inputs,
-                span,
-                ..
-            } => (
-                outputs
-                    .iter()
-                    .chain(inputs)
-                    .map(|e| self.lower_expr(e))
-                    .collect(),
-                Vec::new(),
-                span,
-            ),
+            Stmt::AsmGoto { data, span } => {
+                let crate::ast::AsmGotoPayload {
+                    outputs, inputs, ..
+                } = &**data;
+                (
+                    outputs
+                        .iter()
+                        .chain(inputs)
+                        .map(|e| self.lower_expr(e))
+                        .collect(),
+                    Vec::new(),
+                    span,
+                )
+            },
             Stmt::Break { span } | Stmt::Continue { span } | Stmt::Goto { span, .. } => {
                 (Vec::new(), Vec::new(), span)
             },
@@ -1939,9 +1940,9 @@ impl Lowering {
                     self.sl_map
                         .resolve(func, &name.name)
                         .map(|s| s.to_string())
-                        .unwrap_or_else(|| name.name.clone())
+                        .unwrap_or_else(|| name.name.to_string())
                 } else {
-                    name.name.clone()
+                    name.name.to_string()
                 };
                 (ExprKind::Local(resolved_name), Vec::new())
             },
@@ -2021,7 +2022,7 @@ impl Lowering {
                         span.clone(),
                     ));
                 }
-                (ExprKind::Member(field.name.clone()), vec![self.lower_expr(base)])
+                (ExprKind::Member(field.name.to_string()), vec![self.lower_expr(base)])
             },
             Expr::AddrOf { e, .. } => (ExprKind::Address, vec![self.lower_expr(e)]),
             Expr::Deref { e, .. } => {
@@ -2116,14 +2117,14 @@ impl Lowering {
             Expr::VaArg { ap, ref ty, .. } => {
                 // 支持简单标识符和结构体成员访问 (如 state->ap)
                 let ap_name = match ap.as_ref() {
-                    Expr::Ident { name, .. } => name.name.clone(),
+                    Expr::Ident { name, .. } => name.name,
                     // 结构体成员访问: 使用成员名作为近似标识
-                    Expr::Member { field, .. } => field.name.clone(),
-                    _ => String::new(),
+                    Expr::Member { field, .. } => field.name,
+                    _ => String::new().into(),
                 };
                 (
                     ExprKind::VaArg {
-                        ap: ap_name,
+                        ap: ap_name.to_string(),
                         arg_ty: self.lower_type(ty, &span),
                     },
                     vec![self.lower_expr(ap)],
@@ -2140,10 +2141,10 @@ impl Lowering {
             },
             Expr::Offsetof {
                 ty: ref oty,
-                ref member,
+                ref data,
                 ..
             } => {
-                let off = crate::const_eval::eval_offsetof(oty, member);
+                let off = crate::const_eval::eval_offsetof(oty, &data.member);
                 literal = Some(ExprLiteral::Int(off as i128));
                 (ExprKind::SizeAlignOffset, Vec::new())
             },
@@ -2170,7 +2171,7 @@ fn lower_inits(cx: &mut Lowering, inits: &[InitItem]) -> Vec<TypedExpr> {
             InitItem::Expr(e) => vec![cx.lower_expr(e)],
             InitItem::Designated { designator, value } => {
                 let mut out = Vec::new();
-                if let ast::Designator::Index(index) = designator {
+                if let ast::Designator::Index(index) = &**designator {
                     out.push(cx.lower_expr(index));
                 }
                 out.push(cx.lower_expr(value));
@@ -2282,13 +2283,16 @@ fn d744_has_braced_group(e: &Expr) -> bool {
                 InitItem::Designated { value, .. } => d744_has_braced_group(value),
             })
         },
-        Expr::AsmExpr {
-            outputs, inputs, ..
-        } => outputs
-            .iter()
-            .chain(inputs.iter())
-            .any(d744_has_braced_group),
-        Expr::Offsetof { indices, .. } => indices.iter().any(|x| d744_has_braced_group(x)),
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
+            outputs
+                .iter()
+                .chain(inputs.iter())
+                .any(d744_has_braced_group)
+        },
+        Expr::Offsetof { data, .. } => data.indices.iter().any(|x| d744_has_braced_group(x)),
     }
 }
 
@@ -2381,7 +2385,7 @@ fn d752_offense_spans(ty: &Type, init: &Expr, out: &mut Vec<Span>) {
     for (idx, item) in inits.iter().enumerate() {
         let (value, field_name, designated) = match item {
             InitItem::Expr(e) => (e, None, false),
-            InitItem::Designated { designator, value } => match designator {
+            InitItem::Designated { designator, value } => match &**designator {
                 ast::Designator::Field(id) => (value, Some(id.name.as_str()), true),
                 _ => (value, None, true),
             },
@@ -2425,7 +2429,7 @@ fn d823_tls_object_names(decls: &[Decl]) -> HashSet<String> {
     decls
         .iter()
         .filter_map(|d| match d {
-            Decl::Var(v) if v.is_thread_local => Some(v.name.name.clone()),
+            Decl::Var(v) if v.is_thread_local => Some(v.name.name.to_string()),
             _ => None,
         })
         .collect()
@@ -2556,13 +2560,13 @@ fn d742_names(decls: &[Decl]) -> D742Names {
     for d in decls {
         match d {
             Decl::Func(f) => {
-                out.declared.insert(f.name.name.clone());
-                out.addr.insert(f.name.name.clone());
+                out.declared.insert(f.name.name.to_string());
+                out.addr.insert(f.name.name.to_string());
             },
             Decl::EnumDef(e) => {
                 for (name, _) in &e.variants {
-                    out.declared.insert(name.name.clone());
-                    out.value.insert(name.name.clone());
+                    out.declared.insert(name.name.to_string());
+                    out.value.insert(name.name.to_string());
                 }
             },
             Decl::Var(v) => {
@@ -2672,9 +2676,9 @@ fn is_static_initializer(expr: &Expr, names: &D742Names) -> bool {
         // `const` 常量对象）、退化即地址的（函数名、数组名）放行；声明过而两档都不沾的拒；名册里没有的
         // 名字本枚闭嘴（那一格归 🔴 `D828` 未声明名）。上游的 `Ident => true` 不能并回来。
         Expr::Ident { name, .. } => {
-            names.value.contains(&name.name)
-                || names.addr.contains(&name.name)
-                || !names.declared.contains(&name.name)
+            names.value.contains(name.name.as_str())
+                || names.addr.contains(name.name.as_str())
+                || !names.declared.contains(name.name.as_str())
         },
         Expr::SizeofTy { .. }
         | Expr::SizeofExpr { .. }
@@ -2722,7 +2726,7 @@ fn is_static_initializer(expr: &Expr, names: &D742Names) -> bool {
                 match item {
                     InitItem::Expr(e) => is_static_initializer(e, names),
                     InitItem::Designated { designator, value } => {
-                        let index_ok = match designator {
+                        let index_ok = match &**designator {
                             ast::Designator::Field(_) => true,
                             ast::Designator::Index(e) => const_eval::eval(e).is_ok(),
                             ast::Designator::Range(f, l) => {

@@ -4,7 +4,6 @@
 // 关键字采用排序表 + 二分查找识别 (O(log N) 比较, 替代长 match 链)。
 
 use crate::diagnostics::Span;
-use std::sync::Arc;
 
 /// 关键字查找表 (按字符串排序, 供二分查找使用)
 const KEYWORD_TABLE: &[(&str, TokKind)] = &[
@@ -308,7 +307,8 @@ pub enum TokKind {
 
 pub struct Lexer<'a> {
     pub src: &'a [u8],
-    pub file: Arc<str>,
+    /// 驻留后的文件名（P1b 刀 8：与 `Span.file_id` 同一张表）。
+    pub file: crate::diagnostics::FileId,
     pub pos: usize,
     pub line: u32,
     pub col: u32,
@@ -318,7 +318,7 @@ impl<'a> Lexer<'a> {
     pub fn new(src: &'a [u8], file: &str) -> Self {
         Self {
             src,
-            file: file.into(),
+            file: crate::diagnostics::intern_file(file),
             pos: 0,
             line: 1,
             col: 1,
@@ -359,7 +359,7 @@ impl<'a> Lexer<'a> {
 
     fn span_here(&self, len: u32) -> Span {
         Span {
-            file: self.file.clone(),
+            file_id: self.file,
             line: self.line,
             col: self.col,
             len,
@@ -591,7 +591,7 @@ impl<'a> Lexer<'a> {
                 return Tok {
                     kind,
                     span: Span {
-                        file: self.file.clone(),
+                        file_id: self.file,
                         line,
                         col,
                         len: (self.pos - start) as u32,
@@ -630,7 +630,7 @@ impl<'a> Lexer<'a> {
                 return Tok {
                     kind,
                     span: Span {
-                        file: self.file.clone(),
+                        file_id: self.file,
                         line,
                         col,
                         len: (self.pos - start) as u32,
@@ -669,7 +669,7 @@ impl<'a> Lexer<'a> {
                 return Tok {
                     kind,
                     span: Span {
-                        file: self.file.clone(),
+                        file_id: self.file,
                         line,
                         col,
                         len: (self.pos - start) as u32,
@@ -708,7 +708,7 @@ impl<'a> Lexer<'a> {
                 return Tok {
                     kind,
                     span: Span {
-                        file: self.file.clone(),
+                        file_id: self.file,
                         line,
                         col,
                         len: (self.pos - start) as u32,
@@ -747,7 +747,7 @@ impl<'a> Lexer<'a> {
                 return Tok {
                     kind,
                     span: Span {
-                        file: self.file.clone(),
+                        file_id: self.file,
                         line,
                         col,
                         len: (self.pos - start) as u32,
@@ -786,7 +786,7 @@ impl<'a> Lexer<'a> {
                 return Tok {
                     kind,
                     span: Span {
-                        file: self.file.clone(),
+                        file_id: self.file,
                         line,
                         col,
                         len: (self.pos - start) as u32,
@@ -797,7 +797,7 @@ impl<'a> Lexer<'a> {
             return Tok {
                 kind,
                 span: Span {
-                    file: self.file.clone(),
+                    file_id: self.file,
                     line,
                     col,
                     len: (self.pos - start) as u32,
@@ -987,7 +987,7 @@ impl<'a> Lexer<'a> {
             return Tok {
                 kind,
                 span: Span {
-                    file: self.file.clone(),
+                    file_id: self.file,
                     line,
                     col,
                     len: (self.pos - start) as u32,
@@ -1026,7 +1026,7 @@ impl<'a> Lexer<'a> {
             return Tok {
                 kind,
                 span: Span {
-                    file: self.file.clone(),
+                    file_id: self.file,
                     line,
                     col,
                     len: (self.pos - start) as u32,
@@ -1060,7 +1060,7 @@ impl<'a> Lexer<'a> {
             return Tok {
                 kind,
                 span: Span {
-                    file: self.file.clone(),
+                    file_id: self.file,
                     line,
                     col,
                     len: (self.pos - start) as u32,
@@ -1266,7 +1266,7 @@ impl<'a> Lexer<'a> {
                 return Tok {
                     kind: TokKind::Invalid,
                     span: Span {
-                        file: self.file.clone(),
+                        file_id: self.file,
                         line,
                         col,
                         len: (self.pos - start) as u32,
@@ -1281,7 +1281,7 @@ impl<'a> Lexer<'a> {
         Tok {
             kind,
             span: Span {
-                file: self.file.clone(),
+                file_id: self.file,
                 line,
                 col,
                 len,

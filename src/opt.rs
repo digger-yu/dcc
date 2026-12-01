@@ -754,8 +754,8 @@ fn gate_trace_flush(module: &Module) {
         .decls
         .iter()
         .find_map(|d| match d {
-            Decl::Func(f) => Some(f.span.file.to_string()),
-            Decl::Var(v) => Some(v.span.file.to_string()),
+            Decl::Func(f) => Some(f.span.file().to_string()),
+            Decl::Var(v) => Some(v.span.file().to_string()),
             _ => None,
         })
         .unwrap_or_else(|| "<tu>".to_string());
@@ -865,7 +865,7 @@ fn home_param_names(f: &crate::ast::FuncDecl, enabled: bool) -> std::collections
         if !crate::ssa::regalloc::bindable_ty(&p.ty) {
             continue;
         }
-        out.insert(nm.name.clone());
+        out.insert(nm.name.to_string());
     }
     out
 }
@@ -951,7 +951,7 @@ fn run_ssa_passes(
         for d in &prog.decls {
             if let Decl::Func(f) = d {
                 if f.returns_twice {
-                    s.insert(f.name.name.clone());
+                    s.insert(f.name.name.to_string());
                 }
             }
         }
@@ -969,7 +969,7 @@ fn run_ssa_passes(
     let mut modified = false;
     for decl in &mut prog.decls {
         if let Decl::Func(f) = decl {
-            let fkey = f.name.name.clone();
+            let fkey = f.name.name.to_string();
             // 含循环的函数**从本轮起进入** SSA 管线。旧实现在此 `continue`, 理由是
             // 「rebuild_cycle 对循环 CFG 的重建尚不完全正确」; 逐层查下去, 真正缺的是
             // 四个上游不变式, 本轮已逐项修完并有测试兜底:
@@ -1000,7 +1000,7 @@ fn run_ssa_passes(
             // returns_twice 影响域 (含 setjmp 的函数及其调用链): 二次返回会让 SSA 在
             // 调用点两侧做的移动/寄存器提升 / 实参槽位重叠破坏栈态 —— 整函数退出 SSA
             // 往返, 退回与 -O1 同口径的 AST 路径 (经验证 -O0/-O1 完全正确)。
-            if rt_cone.contains(&f.name.name) {
+            if rt_cone.contains(f.name.name.as_str()) {
                 if std::env::var("DCC_SSA_BAIL").is_ok() {
                     eprintln!("dcc: SSA bail: returns_twice cone ({})", f.name.name);
                 }
@@ -1013,7 +1013,7 @@ fn run_ssa_passes(
                 }
             }
             if let Some(set) = &ssa_only_list {
-                if !set.contains(&f.name.name) {
+                if !set.contains(f.name.name.as_str()) {
                     continue;
                 }
             }
@@ -1352,9 +1352,10 @@ fn dbg_dup_call_args(func_name: &str, b: &crate::ast::Block) {
                 }
             },
             Stmt::Invoke { call, .. } => walk_stmt(call, out),
-            Stmt::AsmGoto {
-                outputs, inputs, ..
-            } => {
+            Stmt::AsmGoto { data, .. } => {
+                let crate::ast::AsmGotoPayload {
+                    outputs, inputs, ..
+                } = &**data;
                 for o in outputs {
                     walk_expr(o, out);
                 }
@@ -1433,8 +1434,8 @@ fn dbg_dup_call_args(func_name: &str, b: &crate::ast::Block) {
                 }
                 if dup {
                     let callee_name = match callee.as_ref() {
-                        Expr::Ident { name, .. } => name.name.clone(),
-                        _ => "<?>".to_string(),
+                        Expr::Ident { name, .. } => name.name,
+                        _ => "<?>".to_string().into(),
                     };
                     let sigs: Vec<String> = args.iter().map(dbg_short_arg).collect();
                     eprintln!(
@@ -1600,7 +1601,7 @@ fn stmt_refs_volatile(s: &Stmt, vol: &std::collections::HashSet<String>) -> bool
 
 fn expr_refs_volatile(e: &Expr, vol: &std::collections::HashSet<String>) -> bool {
     match e {
-        Expr::Ident { name, .. } => vol.contains(&name.name),
+        Expr::Ident { name, .. } => vol.contains(name.name.as_str()),
         Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
             expr_refs_volatile(l, vol) || expr_refs_volatile(r, vol)
         },
@@ -1796,7 +1797,7 @@ fn expr_contains_rt_call(e: &Expr, rt_names: &std::collections::HashSet<String>)
 /// 保守地不触发退避 —— 这类调用在 Lua/SQLite 等真实项目里不出现于 setjmp 路径。
 fn callee_rt_name(callee: &Expr) -> Option<String> {
     match callee {
-        Expr::Ident { name, .. } => Some(name.name.clone()),
+        Expr::Ident { name, .. } => Some(name.name.to_string()),
         Expr::Cast { e, .. } => callee_rt_name(e),
         _ => None,
     }
@@ -1804,13 +1805,13 @@ fn callee_rt_name(callee: &Expr) -> Option<String> {
 
 fn direct_function_designator_name(callee: &Expr) -> Option<String> {
     match callee {
-        Expr::Ident { name, .. } => Some(name.name.clone()),
+        Expr::Ident { name, .. } => Some(name.name.to_string()),
         Expr::Cast { e, .. } => match e.as_ref() {
             Expr::Ident {
                 name,
                 ty: Type::Func(..),
                 ..
-            } => Some(name.name.clone()),
+            } => Some(name.name.to_string()),
             _ => None,
         },
         _ => None,
@@ -1981,7 +1982,7 @@ fn compute_rt_cone(
         .filter_map(|d| {
             if let Decl::Func(f) = d {
                 if func_contains_rt_call(f, rt_names) {
-                    Some(f.name.name.clone())
+                    Some(f.name.name.to_string())
                 } else {
                     None
                 }
@@ -1996,7 +1997,7 @@ fn compute_rt_cone(
         std::collections::HashMap::new();
     for d in &prog.decls {
         if let Decl::Func(f) = d {
-            graph.insert(f.name.name.clone(), func_direct_callees(f));
+            graph.insert(f.name.name.to_string(), func_direct_callees(f));
         }
     }
 
@@ -2006,12 +2007,12 @@ fn compute_rt_cone(
         changed = false;
         for d in &prog.decls {
             if let Decl::Func(f) = d {
-                if cone.contains(&f.name.name) {
+                if cone.contains(f.name.name.as_str()) {
                     continue;
                 }
-                if let Some(callees) = graph.get(&f.name.name) {
+                if let Some(callees) = graph.get(f.name.name.as_str()) {
                     if callees.iter().any(|c| cone.contains(c)) {
-                        cone.insert(f.name.name.clone());
+                        cone.insert(f.name.name.to_string());
                         changed = true;
                     }
                 }
@@ -2076,7 +2077,7 @@ fn qualifier_aware_optimization(module: &mut Module) {
         .decls
         .iter()
         .filter_map(|d| match d {
-            Decl::Var(v) if v.quals.is_const() => Some(v.name.name.clone()),
+            Decl::Var(v) if v.quals.is_const() => Some(v.name.name.to_string()),
             _ => None,
         })
         .collect();
@@ -2175,7 +2176,7 @@ fn check_expr_for_const_stores(expr: &Expr, const_globals: &std::collections::Ha
             // Note: Warning emission would require diagnostic infrastructure
             // integration. For now, we just detect the pattern.
             if let Expr::Ident { name, .. } = l.as_ref() {
-                if const_globals.contains(&name.name) {
+                if const_globals.contains(name.name.as_str()) {
                     // Store to const global detected - would emit warning
                     // if diagnostic infrastructure was integrated here
                 }
@@ -2217,7 +2218,7 @@ fn check_expr_for_const_stores(expr: &Expr, const_globals: &std::collections::Ha
         | Expr::PreDec { e, .. } => {
             // Increment/decrement on const global is also an error
             if let Expr::Ident { name, .. } = e.as_ref() {
-                if const_globals.contains(&name.name) {
+                if const_globals.contains(name.name.as_str()) {
                     // Increment/decrement of const global detected
                 }
             }
@@ -2462,9 +2463,10 @@ fn expr_has_unsafe_ssa_pattern(e: &Expr, allow_static_locals: bool) -> bool {
             })
         },
         E::VaArg { ap, .. } => expr_has_unsafe_ssa_pattern(ap, allow_static_locals),
-        E::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        E::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
             outputs
                 .iter()
                 .any(|o| expr_has_unsafe_ssa_pattern(o, allow_static_locals))
@@ -2502,7 +2504,7 @@ fn cross_variable_dce(module: &mut Module) {
     let mut referenced: HashSet<String> = collect_asm_names(prog);
     let collect = |e: &Expr, out: &mut HashSet<String>| {
         if let Expr::Ident { name, .. } = e {
-            out.insert(name.name.clone());
+            out.insert(name.name.to_string());
         }
     };
     for d in &prog.decls {
@@ -2549,7 +2551,7 @@ fn cross_variable_dce(module: &mut Module) {
             {
                 return true;
             }
-            referenced.contains(&v.name.name)
+            referenced.contains(v.name.name.as_str())
         },
         _ => true,
     });
@@ -2577,7 +2579,7 @@ pub(crate) fn cross_function_dce(module: &mut Module) {
                 if let Some(target) = f.alias_name.clone() {
                     extra_roots.push(target);
                 }
-                funcs.push(f);
+                funcs.push(*f);
             },
             Decl::Var(v) => {
                 if let Some(init) = &v.init {
@@ -2604,7 +2606,7 @@ pub(crate) fn cross_function_dce(module: &mut Module) {
     crate::ssa::passes::cross_function_dce_with_roots(&mut funcs, true, &extra_roots);
     let mut all: Vec<Decl> = others;
     for f in funcs {
-        all.push(Decl::Func(f));
+        all.push(Decl::Func(Box::new(f)));
     }
     prog.decls = all;
 }
@@ -2659,7 +2661,7 @@ fn is_droppable_inline_def(f: &crate::ast::FuncDecl, extern_decl_names: &HashSet
     // `arch/x86/kernel/traps.c` 的 `is_valid_bugaddr`（`include/linux/bug.h`）。
     // 以前这里对**所有**非 static `__always_inline` 无条件 `return true`，它们的副本
     // 全被删 ⇒ 别的 TU 的外部调用在 vmlinux 链接期变成 undefined reference。
-    !(f.is_extern || extern_decl_names.contains(&f.name.name))
+    !(f.is_extern || extern_decl_names.contains(f.name.name.as_str()))
 }
 
 /// 收集函数体里「按名引用」的一切实体：表达式标识符（含 `AddrOf`/`InitList`/
@@ -2671,7 +2673,7 @@ fn is_droppable_inline_def(f: &crate::ast::FuncDecl, extern_decl_names: &HashSet
 fn collect_body_refs(b: &Block, out: &mut HashSet<String>) {
     walk_block_ref(b, &mut |e| {
         if let Expr::Ident { name, .. } = e {
-            out.insert(name.name.clone());
+            out.insert(name.name.to_string());
         }
     });
     collect_cleanup_fn_names(b, out);
@@ -2708,7 +2710,7 @@ fn drop_unused_static_inline_defs(module: &mut Module) {
         .iter()
         .filter_map(|d| match d {
             Decl::Func(f) if !f.is_static && !f.is_inline && !f.is_always_inline => {
-                Some(f.name.name.clone())
+                Some(f.name.name.to_string())
             },
             _ => None,
         })
@@ -2717,7 +2719,7 @@ fn drop_unused_static_inline_defs(module: &mut Module) {
         let mut referenced: HashSet<String> = collect_asm_names(prog);
         let collect = |e: &Expr, out: &mut HashSet<String>| {
             if let Expr::Ident { name, .. } = e {
-                out.insert(name.name.clone());
+                out.insert(name.name.to_string());
             }
         };
         for d in &prog.decls {
@@ -2764,7 +2766,7 @@ fn drop_unused_static_inline_defs(module: &mut Module) {
                 if f.is_weak || crate::ssa::passes::is_dce_root_hard(f) {
                     return true;
                 }
-                referenced.contains(&f.name.name)
+                referenced.contains(f.name.name.as_str())
             },
             _ => true,
         });
@@ -2816,7 +2818,7 @@ pub fn drop_unused_cxx_vague_defs(module: &mut Module) {
         .iter()
         .enumerate()
         .filter_map(|(i, d)| match d {
-            Decl::Func(f) if is_candidate(f) => Some((f.name.name.clone(), i)),
+            Decl::Func(f) if is_candidate(f) => Some((f.name.name.to_string(), i)),
             _ => None,
         })
         .collect();
@@ -2825,7 +2827,7 @@ pub fn drop_unused_cxx_vague_defs(module: &mut Module) {
         if let Decl::Func(f) = d {
             if is_candidate(f) {
                 candidate_all
-                    .entry(f.name.name.clone())
+                    .entry(f.name.name.to_string())
                     .or_default()
                     .push(i);
             }
@@ -2839,7 +2841,7 @@ pub fn drop_unused_cxx_vague_defs(module: &mut Module) {
     let add_expr_refs = |e: &Expr, out: &mut HashSet<String>| {
         walk_expr_ref(e, &mut |x| {
             if let Expr::Ident { name, .. } = x {
-                out.insert(name.name.clone());
+                out.insert(name.name.to_string());
             }
         });
     };
@@ -2854,7 +2856,7 @@ pub fn drop_unused_cxx_vague_defs(module: &mut Module) {
                     roots.insert(t.clone());
                 }
                 if crate::ssa::passes::is_dce_root_hard(f) {
-                    roots.insert(f.name.name.clone());
+                    roots.insert(f.name.name.to_string());
                 }
                 // 非候选一定保留 => 它体里引用的候选也就是根。
                 if !is_candidate(f) {
@@ -3023,13 +3025,13 @@ pub fn drop_unused_cxx_vague_defs(module: &mut Module) {
             let mut changed = false;
             for d in prog.decls.iter() {
                 let Decl::Var(v) = d else { continue };
-                if !is_cxx_abi_data_name(&v.name.name) || abi_keep.contains(&v.name.name) {
+                if !is_cxx_abi_data_name(&v.name.name) || abi_keep.contains(v.name.name.as_str()) {
                     continue;
                 }
-                if !live.contains(&v.name.name) {
+                if !live.contains(v.name.name.as_str()) {
                     continue;
                 }
-                abi_keep.insert(v.name.name.clone());
+                abi_keep.insert(v.name.name.to_string());
                 if let Some(init) = &v.init {
                     add_expr_refs(init, &mut live);
                 }
@@ -3043,7 +3045,7 @@ pub fn drop_unused_cxx_vague_defs(module: &mut Module) {
         let mut seed = roots.clone();
         for d in prog.decls.iter() {
             let Decl::Var(v) = d else { continue };
-            if abi_keep.contains(&v.name.name) {
+            if abi_keep.contains(v.name.name.as_str()) {
                 if let Some(init) = &v.init {
                     add_expr_refs(init, &mut seed);
                 }
@@ -3059,7 +3061,7 @@ pub fn drop_unused_cxx_vague_defs(module: &mut Module) {
     prog.decls.retain(|d| match d {
         Decl::Func(f) => {
             !is_candidate(f)
-                || keep.contains(&f.name.name)
+                || keep.contains(f.name.name.as_str())
                 || matches!(
                     variant_key(&f.name.name),
                     Some(k) if used_variant_keys.contains(&k)
@@ -3067,7 +3069,9 @@ pub fn drop_unused_cxx_vague_defs(module: &mut Module) {
         },
         // 未命中的 weak vtable/typeinfo 整份丢弃; 其它数据 (普通全局/静态对象)
         // 一律保留。
-        Decl::Var(v) => !is_cxx_abi_data_name(&v.name.name) || abi_keep.contains(&v.name.name),
+        Decl::Var(v) => {
+            !is_cxx_abi_data_name(&v.name.name) || abi_keep.contains(v.name.name.as_str())
+        },
         _ => true,
     });
 }
@@ -3089,7 +3093,7 @@ fn collect_global_func_roots_at(expr: &Expr, out: &mut Vec<String>, addr_of: boo
     match expr {
         Expr::Ident { name, ty, .. } => {
             if addr_of || matches!(ty, Func(_, _)) {
-                out.push(name.name.clone());
+                out.push(name.name.to_string());
             }
         },
         Expr::AddrOf { e, .. } => collect_global_func_roots_at(e, out, true),
@@ -3131,9 +3135,10 @@ fn collect_global_func_roots_at(expr: &Expr, out: &mut Vec<String>, addr_of: boo
                 }
             }
         },
-        Expr::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
             for e in outputs.iter().chain(inputs.iter()) {
                 collect_global_func_roots_at(e, out, addr_of);
             }
@@ -3203,9 +3208,10 @@ fn fold_stmt(s: &mut Stmt, fenv_access: bool) {
             }
         },
         // asm goto 的输入操作数里就坐着 `"i"(常量表达式)`。
-        Stmt::AsmGoto {
-            inputs, outputs, ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                inputs, outputs, ..
+            } = &mut **data;
             for e in inputs.iter_mut().chain(outputs.iter_mut()) {
                 fold_expr_mut(e, fenv_access);
             }
@@ -3436,9 +3442,10 @@ fn expr_has_unresolved_constp(e: &Expr) -> bool {
                 InitItem::Designated { value, .. } => expr_has_unresolved_constp(value),
             })
         },
-        Expr::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
             outputs.iter().any(expr_has_unresolved_constp)
                 || inputs.iter().any(expr_has_unresolved_constp)
         },
@@ -3496,11 +3503,11 @@ fn stmt_has_unresolved_constp(s: &Stmt) -> bool {
                 .map(|i| stmt_has_unresolved_constp(i))
                 .unwrap_or(false)
                 || cond
-                    .as_ref()
+                    .as_deref()
                     .map(expr_has_unresolved_constp)
                     .unwrap_or(false)
                 || step
-                    .as_ref()
+                    .as_deref()
                     .map(expr_has_unresolved_constp)
                     .unwrap_or(false)
                 || stmt_has_unresolved_constp(body)
@@ -3935,23 +3942,25 @@ fn fold_expr(e: Expr, fenv_access: bool) -> Expr {
         // 不折的结果是两条臂都发出去，产物里同时出现 `__ilog2_u32` 与 `__ilog2_u64`
         // 两个引用——它们在头里是 `static __always_inline`，gcc 全部内联掉，
         // 一个外部引用都不留。
-        Expr::Offsetof {
-            ty,
-            member,
-            indices,
-            span,
-            result_ty,
-        } => {
+        Expr::Offsetof { ty, data, span } => {
+            let crate::ast::OffsetofPayload {
+                member,
+                indices,
+                result_ty,
+                ..
+            } = &*data;
             let folded: Vec<Box<Expr>> = indices
-                .into_iter()
-                .map(|ix| Box::new(fold_expr(*ix, fenv_access)))
+                .iter()
+                .map(|ix| Box::new(fold_expr((**ix).clone(), fenv_access)))
                 .collect();
             Expr::Offsetof {
                 ty,
-                member,
-                indices: folded,
+                data: Box::new(crate::ast::OffsetofPayload {
+                    member: member.clone(),
+                    indices: folded,
+                    result_ty: result_ty.clone(),
+                }),
                 span,
-                result_ty,
             }
         },
         // **语句表达式整块就地折**。`fold_expr` 以前没有这一臂，落进 `other => other`，
@@ -4159,7 +4168,7 @@ fn prune_dead_stores(module: &mut Module) -> bool {
         .iter()
         .filter_map(|d| match d {
             Decl::Var(v) if crate::ast::var_decl_access_is_observable(v) => {
-                Some(v.name.name.clone())
+                Some(v.name.name.to_string())
             },
             _ => None,
         })
@@ -4205,7 +4214,7 @@ fn prune_dead_locals(module: &mut Module) {
             let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
             walk_block_ref(body, &mut |e| {
                 if let Expr::Ident { name, .. } = e {
-                    used.insert(name.name.clone());
+                    used.insert(name.name.to_string());
                 }
             });
             // 类型里的变量引用也要收：见 [`collect_vla_dim_names_items`] 的注释。
@@ -4274,7 +4283,7 @@ fn collect_vla_dim_names_ty(ty: &Type, out: &mut std::collections::HashSet<Strin
             if let crate::ast::ArraySize::Var(e) = sz {
                 walk_expr_ref(e, &mut |x| {
                     if let Expr::Ident { name, .. } = x {
-                        out.insert(name.name.clone());
+                        out.insert(name.name.to_string());
                     }
                 });
             }
@@ -4350,7 +4359,7 @@ fn dead_local_decl(v: &VarDecl, used: &std::collections::HashSet<String>) -> boo
     if v.register_name.is_some() || v.home.is_some() {
         return false;
     }
-    if used.contains(&v.name.name) {
+    if used.contains(v.name.name.as_str()) {
         return false;
     }
     match &v.init {
@@ -4416,7 +4425,7 @@ fn collect_observable_names_decl(d: &Decl, out: &mut std::collections::HashSet<S
     match d {
         Decl::Var(v) => {
             if crate::ast::var_decl_access_is_observable(v) {
-                out.insert(v.name.name.clone());
+                out.insert(v.name.name.to_string());
             }
         },
         // 嵌套函数的体不在调用方的语句树里，得递进去收；它的局部名与外层同名时
@@ -4490,7 +4499,7 @@ fn discarded_statement_is_dead(e: &Expr, observable: &std::collections::HashSet<
 /// 默认臂只负责「字面量类没有名字」。
 fn discarded_read_root_names(e: &Expr, out: &mut Vec<String>) {
     match e {
-        Expr::Ident { name, .. } => out.push(name.name.clone()),
+        Expr::Ident { name, .. } => out.push(name.name.to_string()),
         Expr::Cast { e, .. }
         | Expr::Real { e, .. }
         | Expr::Imag { e, .. }
@@ -4604,7 +4613,7 @@ fn fold_nonnull_aggregate_conditions(module: &mut Module) -> bool {
         let params: HashSet<String> = f
             .params
             .iter()
-            .filter_map(|p| p.name.as_ref().map(|id| id.name.clone()))
+            .filter_map(|p| p.name.as_ref().map(|id| id.name.to_string()))
             .collect();
         let mut decl_counts = HashMap::new();
         count_var_decls(&body_ref.items, &mut decl_counts);
@@ -4653,7 +4662,7 @@ fn nonnull_defined_symbols(prog: &Program) -> HashSet<String> {
                     && v.copy_fn.is_none()
                     && v.register_name.is_none() =>
             {
-                defined.insert(v.name.name.clone());
+                defined.insert(v.name.name.to_string());
             },
             Decl::Func(f)
                 if f.body.is_some()
@@ -4662,7 +4671,7 @@ fn nonnull_defined_symbols(prog: &Program) -> HashSet<String> {
                     && f.alias_name.is_none()
                     && f.ifunc_resolver.is_none() =>
             {
-                defined.insert(f.name.name.clone());
+                defined.insert(f.name.name.to_string());
             },
             _ => {},
         }
@@ -4711,7 +4720,7 @@ fn nonnull_pointer_array_name(v: &VarDecl, defined: &HashSet<String>) -> Option<
     {
         return None;
     }
-    Some(v.name.name.clone())
+    Some(v.name.name.to_string())
 }
 
 fn nonnull_aggregate_escapees(prog: &Program, candidates: &HashSet<String>) -> HashSet<String> {
@@ -4849,7 +4858,7 @@ fn collect_nonnull_aggregate_index_base(
 ) {
     if let Expr::Index { arr, .. } = expr {
         if let Expr::Ident { name, .. } = arr.as_ref() {
-            if candidates.contains(&name.name) {
+            if candidates.contains(name.name.as_str()) {
                 index_bases.insert(arr.as_ref() as *const Expr as usize);
             }
         }
@@ -4889,9 +4898,10 @@ fn mark_nonnull_aggregate_escapes(
         _ => {},
     }
     if let Expr::Ident { name, .. } = expr {
-        if candidates.contains(&name.name) && !index_bases.contains(&(expr as *const Expr as usize))
+        if candidates.contains(name.name.as_str())
+            && !index_bases.contains(&(expr as *const Expr as usize))
         {
-            escaped.insert(name.name.clone());
+            escaped.insert(name.name.to_string());
         }
     }
 }
@@ -4913,7 +4923,7 @@ impl NonnullAggregateCtx<'_> {
             match item {
                 BlockItem::Decl(Decl::Var(v)) => {
                     let name = &v.name.name;
-                    self.locals.remove(name);
+                    self.locals.remove(name.as_str());
                     if matches!(&v.ty, Type::Ptr(elem)
                         if !matches!(elem.base,
                             Type::Ptr(_) | Type::Array(..) | Type::Vector(..)
@@ -4922,15 +4932,15 @@ impl NonnullAggregateCtx<'_> {
                         && !v.quals.is_volatile()
                         && !crate::ast::type_has_volatile(&v.ty)
                         && v.cleanup_fn.is_none()
-                        && !self.params.contains(name)
-                        && self.decl_counts.get(name).copied() == Some(1)
-                        && self.writes.get(name).is_none_or(|w| w.is_empty())
-                        && !self.addr_taken.contains(name)
-                        && !self.asm_mentioned.contains(name)
-                        && !self.incdec.contains(name)
+                        && !self.params.contains(name.as_str())
+                        && self.decl_counts.get(name.as_str()).copied() == Some(1)
+                        && self.writes.get(name.as_str()).is_none_or(|w| w.is_empty())
+                        && !self.addr_taken.contains(name.as_str())
+                        && !self.asm_mentioned.contains(name.as_str())
+                        && !self.incdec.contains(name.as_str())
                         && v.init.as_ref().is_some_and(|e| self.aggregate_load(e))
                     {
-                        self.locals.insert(name.clone());
+                        self.locals.insert(name.to_string());
                     }
                 },
                 BlockItem::Stmt(stmt) => self.fold_stmt(stmt, changed),
@@ -5032,7 +5042,7 @@ impl NonnullAggregateCtx<'_> {
         match expr {
             Expr::Index { arr, ty, .. } => {
                 matches!(ty, Type::Ptr(_))
-                    && matches!(arr.as_ref(), Expr::Ident { name, .. } if self.arrays.contains(&name.name))
+                    && matches!(arr.as_ref(), Expr::Ident { name, .. } if self.arrays.contains(name.name.as_str()))
             },
             Expr::Cast { ty, e, .. }
                 if matches!(ty, Type::Ptr(_)) && matches!(e.ty(), Type::Ptr(_)) =>
@@ -5046,7 +5056,7 @@ impl NonnullAggregateCtx<'_> {
     fn nonnull_pointer(&self, expr: &Expr) -> bool {
         match expr {
             Expr::Ident { name, ty, .. } => {
-                matches!(ty, Type::Ptr(_)) && self.locals.contains(&name.name)
+                matches!(ty, Type::Ptr(_)) && self.locals.contains(name.name.as_str())
             },
             Expr::Cast { ty, e, .. }
                 if matches!(ty, Type::Ptr(_)) && matches!(e.ty(), Type::Ptr(_)) =>
@@ -5059,7 +5069,7 @@ impl NonnullAggregateCtx<'_> {
 
     fn truth(&self, expr: &Expr) -> Option<bool> {
         match expr {
-            Expr::Ident { name, .. } if self.locals.contains(&name.name) => Some(true),
+            Expr::Ident { name, .. } if self.locals.contains(name.name.as_str()) => Some(true),
             Expr::Unary {
                 op: UnOp::Not, e, ..
             } => self.truth(e).map(|value| !value),
@@ -5086,7 +5096,7 @@ fn fold_aggregate_values_after_loops(module: &mut Module) -> bool {
     for decl in &module.source().decls {
         if let Decl::Var(v) = decl {
             if aggregate_value_array(v).is_some() {
-                aggregates.insert(v.name.name.clone());
+                aggregates.insert(v.name.name.to_string());
             }
         }
     }
@@ -5094,7 +5104,7 @@ fn fold_aggregate_values_after_loops(module: &mut Module) -> bool {
         return false;
     }
     let escaped = nonnull_aggregate_escapees(module.source(), &aggregates);
-    aggregates.retain(|name| !escaped.contains(name));
+    aggregates.retain(|name| !escaped.contains(name.as_str()));
     if aggregates.is_empty() {
         return false;
     }
@@ -5147,7 +5157,7 @@ fn fold_aggregate_value_conditions(module: &mut Module) -> bool {
         let params: HashSet<String> = f
             .params
             .iter()
-            .filter_map(|p| p.name.as_ref().map(|id| id.name.clone()))
+            .filter_map(|p| p.name.as_ref().map(|id| id.name.to_string()))
             .collect();
         let mut decl_counts = HashMap::new();
         count_var_decls(&body_ref.items, &mut decl_counts);
@@ -5176,15 +5186,17 @@ fn fold_aggregate_value_conditions(module: &mut Module) -> bool {
                 continue;
             };
             if !matches!(&param.ty, Type::Ptr(_))
-                || decl_counts.contains_key(&name.name)
-                || writes.get(&name.name).is_some_and(|w| !w.is_empty())
-                || addr_taken.contains(&name.name)
-                || asm_mentioned.contains(&name.name)
-                || incdec.contains(&name.name)
+                || decl_counts.contains_key(name.name.as_str())
+                || writes
+                    .get(name.name.as_str())
+                    .is_some_and(|w| !w.is_empty())
+                || addr_taken.contains(name.name.as_str())
+                || asm_mentioned.contains(name.name.as_str())
+                || incdec.contains(name.name.as_str())
             {
                 continue;
             }
-            nonnull_params.insert(name.name.clone());
+            nonnull_params.insert(name.name.to_string());
         }
         let body = &mut f.body.as_mut().unwrap();
         let mut ctx = AggregateValueCtx {
@@ -5237,7 +5249,7 @@ fn aggregate_value_array(v: &VarDecl) -> Option<(String, AggregateValueTree)> {
     }
     let mut budget = 256;
     let tree = aggregate_value_tree(&v.ty, v.init.as_ref(), &mut budget)?;
-    Some((v.name.name.clone(), tree))
+    Some((v.name.name.to_string(), tree))
 }
 
 fn aggregate_value_tree(
@@ -5414,7 +5426,7 @@ fn apply_designated_chain(
             let Type::Struct(_, fields, ..) = ty else {
                 return None;
             };
-            let index = fields.iter().position(|field| field.name == name.name)?;
+            let index = fields.iter().position(|field| *field.name == *name.name)?;
             let AggregateValueTree::Struct(values) = tree else {
                 return None;
             };
@@ -5474,7 +5486,7 @@ fn aggregate_designator_next_slot(ty: &Type, designator: &crate::ast::Designator
         },
         (Type::Struct(_, fields, ..), crate::ast::Designator::Field(name)) => fields
             .iter()
-            .position(|field| field.name == name.name)
+            .position(|field| *field.name == *name.name)
             .map(|index| index + 1),
         _ => None,
     }
@@ -5482,7 +5494,7 @@ fn aggregate_designator_next_slot(ty: &Type, designator: &crate::ast::Designator
 
 fn aggregate_value_path(expr: &Expr, path: &mut Vec<AggregatePathPart>) -> Option<String> {
     match expr {
-        Expr::Ident { name, .. } => Some(name.name.clone()),
+        Expr::Ident { name, .. } => Some(name.name.to_string()),
         Expr::Index { arr, idx, .. } => {
             let root = aggregate_value_path(arr, path)?;
             let index = match const_eval::eval_full(idx, false) {
@@ -5502,7 +5514,7 @@ fn aggregate_value_path(expr: &Expr, path: &mut Vec<AggregatePathPart>) -> Optio
             ..
         } => {
             let root = aggregate_value_path(expr, path)?;
-            path.push(AggregatePathPart::Field(field.name.clone()));
+            path.push(AggregatePathPart::Field(field.name.to_string()));
             Some(root)
         },
         Expr::Cast { ty, e, .. }
@@ -5630,7 +5642,7 @@ impl AggregateValueCtx<'_> {
             match item {
                 BlockItem::Decl(Decl::Var(v)) => {
                     let name = &v.name.name;
-                    self.locals.remove(name);
+                    self.locals.remove(name.as_str());
                     let values = v.init.as_ref().and_then(|e| self.aggregate_values(e));
                     if let Some(values) = values.filter(|_| {
                         (matches!(&v.ty, Type::Int) || v.ty.is_real_float())
@@ -5643,14 +5655,14 @@ impl AggregateValueCtx<'_> {
                             && v.cleanup_fn.is_none()
                             && v.register_name.is_none()
                             && v.asm_label.is_none()
-                            && !self.params.contains(name)
-                            && self.decl_counts.get(name).copied() == Some(1)
-                            && self.writes.get(name).is_none_or(|w| w.is_empty())
-                            && !self.addr_taken.contains(name)
-                            && !self.asm_mentioned.contains(name)
-                            && !self.incdec.contains(name)
+                            && !self.params.contains(name.as_str())
+                            && self.decl_counts.get(name.as_str()).copied() == Some(1)
+                            && self.writes.get(name.as_str()).is_none_or(|w| w.is_empty())
+                            && !self.addr_taken.contains(name.as_str())
+                            && !self.asm_mentioned.contains(name.as_str())
+                            && !self.incdec.contains(name.as_str())
                     }) {
-                        self.locals.insert(name.clone(), values);
+                        self.locals.insert(name.to_string(), values);
                     }
                 },
                 BlockItem::Stmt(stmt) => self.fold_stmt(stmt, changed),
@@ -5916,7 +5928,7 @@ impl AggregateValueCtx<'_> {
 
 fn nonnull_condition_truth(expr: &Expr, nonnull_params: &HashSet<String>) -> Option<bool> {
     match expr {
-        Expr::Ident { name, .. } => nonnull_params.contains(&name.name).then_some(true),
+        Expr::Ident { name, .. } => nonnull_params.contains(name.name.as_str()).then_some(true),
         Expr::Int { v, .. } => Some(*v != 0),
         Expr::Unary {
             op: crate::ast::UnOp::Not,
@@ -5933,7 +5945,7 @@ fn nonnull_condition_truth(expr: &Expr, nonnull_params: &HashSet<String>) -> Opt
                 false => nonnull_condition_truth(r, nonnull_params),
             },
             BinOp::EqEq | BinOp::Ne => {
-                let nonnull = |e: &Expr| matches!(e, Expr::Ident { name, .. } if nonnull_params.contains(&name.name));
+                let nonnull = |e: &Expr| matches!(e, Expr::Ident { name, .. } if nonnull_params.contains(name.name.as_str()));
                 let null_side = if nonnull(l) && !nonnull(r) {
                     r.as_ref()
                 } else if nonnull(r) && !nonnull(l) {
@@ -6068,8 +6080,8 @@ fn stmt_has_any_label(s: &Stmt) -> bool {
             init.as_ref()
                 .map(|i| stmt_has_any_label(i))
                 .unwrap_or(false)
-                || cond.as_ref().map(expr_has_any_label).unwrap_or(false)
-                || step.as_ref().map(expr_has_any_label).unwrap_or(false)
+                || cond.as_deref().map(expr_has_any_label).unwrap_or(false)
+                || step.as_deref().map(expr_has_any_label).unwrap_or(false)
                 || stmt_has_any_label(body)
         },
         Stmt::Switch {
@@ -6151,7 +6163,7 @@ fn expr_has_any_label(e: &Expr) -> bool {
         | Expr::PostDec { e, .. } => expr_has_any_label(e),
         Expr::Member { expr, .. } => expr_has_any_label(expr),
         Expr::VaArg { ap, .. } => expr_has_any_label(ap),
-        Expr::Offsetof { indices, .. } => indices.iter().any(|i| expr_has_any_label(i)),
+        Expr::Offsetof { data, .. } => data.indices.iter().any(|i| expr_has_any_label(i)),
         Expr::Index { arr, idx, .. } => expr_has_any_label(arr) || expr_has_any_label(idx),
         Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
             expr_has_any_label(l) || expr_has_any_label(r)
@@ -6163,9 +6175,12 @@ fn expr_has_any_label(e: &Expr) -> bool {
             expr_has_any_label(callee) || args.iter().any(expr_has_any_label)
         },
         Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => inits_has(inits),
-        Expr::AsmExpr {
-            outputs, inputs, ..
-        } => outputs.iter().any(expr_has_any_label) || inputs.iter().any(expr_has_any_label),
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
+            outputs.iter().any(expr_has_any_label) || inputs.iter().any(expr_has_any_label)
+        },
     }
 }
 
@@ -6252,7 +6267,7 @@ fn stmt_expr_branch_truth(e: &Expr) -> Option<bool> {
 /// 返回 `(名字, 是否按真值取反)` —— 这几形都保持 C 的真值语义（`!` 逐层翻转）。
 fn stmt_expr_tail_bool(e: &Expr) -> Option<(String, bool)> {
     match e {
-        Expr::Ident { name, .. } => Some((name.name.clone(), false)),
+        Expr::Ident { name, .. } => Some((name.name.to_string(), false)),
         Expr::Unary {
             op: crate::ast::UnOp::Not,
             e: x,
@@ -6284,9 +6299,10 @@ fn stmt_writes_local(s: &Stmt, name: &str) -> bool {
         | Expr::PostDec { e, .. } => hit |= lvalue_root_is_name(e, name),
         Expr::AddrOf { e, .. } => hit |= lvalue_root_is_name(e, name),
         // `asm("…" : "+m"(x))` 的操作数就是 `x` 本身（没有 `&`），上面那条拦不住。
-        Expr::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
             hit |= outputs
                 .iter()
                 .chain(inputs.iter())
@@ -6632,10 +6648,10 @@ fn fold_branches_block(
         //     are never defined`，整个 TU 编译失败；
         //   * 遇到声明也停（不碰作用域）。
         let jump_target = match items.get(i) {
-            Some(BlockItem::Stmt(Stmt::Goto { target, .. })) => Some(target.name.clone()),
+            Some(BlockItem::Stmt(Stmt::Goto { target, .. })) => Some(target.name),
             Some(BlockItem::Stmt(
                 Stmt::Return { .. } | Stmt::Break { .. } | Stmt::Continue { .. },
-            )) => Some(String::new()),
+            )) => Some(crate::symbol::Sym::EMPTY),
             _ => None,
         };
         if let Some(target) = jump_target {
@@ -6708,7 +6724,8 @@ fn fold_branches_in_expr(
             fold_branches_in_expr(r, fenv_access, live_refs, changed);
         },
         Expr::VaArg { ap, .. } => fold_branches_in_expr(ap, fenv_access, live_refs, changed),
-        Expr::Offsetof { indices, .. } => {
+        Expr::Offsetof { data, .. } => {
+            let crate::ast::OffsetofPayload { indices, .. } = &mut **data;
             for i in indices {
                 fold_branches_in_expr(i, fenv_access, live_refs, changed);
             }
@@ -6724,9 +6741,10 @@ fn fold_branches_in_expr(
                 }
             }
         },
-        Expr::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &mut **data;
             for o in outputs {
                 fold_branches_in_expr(o, fenv_access, live_refs, changed);
             }
@@ -6967,7 +6985,7 @@ fn fold_branches_stmt(
                             && !crate::semantics::dropping_value_is_safe(c)
                         {
                             items.push(BlockItem::Stmt(Stmt::Expr {
-                                e: c.clone(),
+                                e: (**c).clone(),
                                 span: span.clone(),
                             }));
                         }
@@ -7208,7 +7226,8 @@ fn fold_branches_stmt(
                     name: format!(
                         "__inl{}__swend",
                         STMT_INLINE_UID.fetch_add(1, Ordering::Relaxed)
-                    ),
+                    )
+                    .into(),
                     span: span.clone(),
                 };
                 let mut nested_break = false;
@@ -7268,7 +7287,8 @@ fn fold_branches_stmt(
                 return;
             }
             let exit = Ident {
-                name: format!("__inl{}__doend", STMT_INLINE_UID.fetch_add(1, Ordering::Relaxed)),
+                name: format!("__inl{}__doend", STMT_INLINE_UID.fetch_add(1, Ordering::Relaxed))
+                    .into(),
                 span: span.clone(),
             };
             let empty = Stmt::Block {
@@ -7620,9 +7640,10 @@ fn dce_in_expr(e: &mut Expr) -> bool {
             }
             c
         },
-        Expr::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &mut **data;
             let mut c = false;
             for o in outputs {
                 c |= dce_in_expr(o);
@@ -7780,7 +7801,7 @@ fn fold_empty_void_calls(module: &mut Module) {
         }
         let Some(b) = &f.body else { continue };
         if b.items.is_empty() {
-            empty.insert(f.name.name.clone());
+            empty.insert(f.name.name.to_string());
         }
     }
     if empty.is_empty() {
@@ -7901,7 +7922,7 @@ fn empty_void_call_placeholder(
     let Expr::Ident { name, .. } = callee.as_ref() else {
         return None;
     };
-    if !empty.contains(&name.name) {
+    if !empty.contains(name.name.as_str()) {
         return None;
     }
     for a in args {
@@ -7980,7 +8001,7 @@ fn fold_const_return_calls(module: &mut Module) {
         let mut local_names: std::collections::HashSet<String> = f
             .params
             .iter()
-            .filter_map(|p| p.name.as_ref().map(|i| i.name.clone()))
+            .filter_map(|p| p.name.as_ref().map(|i| i.name.to_string()))
             .collect();
         let mut decls: HashMap<String, usize> = HashMap::new();
         count_var_decls(&body.items, &mut decls);
@@ -7994,7 +8015,7 @@ fn fold_const_return_calls(module: &mut Module) {
             if matches!(&f.ret_ty, crate::ast::Type::Bool) {
                 if let Ok(crate::const_eval::ConstValue::Int(v)) = const_eval::eval_full(e, false) {
                     consts.insert(
-                        f.name.name.clone(),
+                        f.name.name.to_string(),
                         Expr::Int {
                             v: if v != 0 { 1 } else { 0 },
                             span: crate::diagnostics::Span::point("", 0, 0),
@@ -8004,7 +8025,7 @@ fn fold_const_return_calls(module: &mut Module) {
                     continue;
                 }
             }
-            consts.insert(f.name.name.clone(), e.clone());
+            consts.insert(f.name.name.to_string(), e.clone());
             continue;
         }
         // 值语境里「常量」的口径比 `eval_full` 严：它不仅要求整式可求值，还要求整式
@@ -8022,7 +8043,7 @@ fn fold_const_return_calls(module: &mut Module) {
                 } else {
                     v
                 };
-                const_vals.insert(f.name.name.clone(), (v, f.ret_ty.clone()));
+                const_vals.insert(f.name.name.to_string(), (v, f.ret_ty.clone()));
             }
         }
     }
@@ -8195,7 +8216,7 @@ fn subst_const_calls_expr(e: &mut Expr, consts: &ConstStubExprs, const_vals: &Co
     } = e
     {
         if let Expr::Ident { name, .. } = callee.as_ref() {
-            if let Some((v, rty)) = const_vals.get(&name.name) {
+            if let Some((v, rty)) = const_vals.get(name.name.as_str()) {
                 let mut out = Expr::Int {
                     v: *v,
                     span: span.clone(),
@@ -8238,7 +8259,7 @@ fn subst_const_calls_expr(e: &mut Expr, consts: &ConstStubExprs, const_vals: &Co
                 subst_const_calls_expr(a, consts, const_vals);
             }
             if let Expr::Ident { name, .. } = callee.as_ref() {
-                if let Some(value) = consts.get(&name.name) {
+                if let Some(value) = consts.get(name.name.as_str()) {
                     let kept: Vec<Expr> = args
                         .iter()
                         .filter(|a| !arg_is_trivial_pure(a))
@@ -8359,12 +8380,12 @@ pub(crate) fn propagate_const_locals_in_program(prog: &mut crate::ast::Program) 
         let param_names: std::collections::HashSet<String> = f
             .params
             .iter()
-            .filter_map(|p| p.name.as_ref().map(|id| id.name.clone()))
+            .filter_map(|p| p.name.as_ref().map(|id| id.name.to_string()))
             .collect();
         let Some(body) = &mut f.body else { continue };
         // 本 pass 不改控制流，只在条件/选择子里做等值替换；要定位哪个函数被改过，
         // 开 `DCC_OPT_SKIP=propagate_const_locals_in_conditions` 对比产物就够了。
-        let fname = f.name.name.clone();
+        let fname = f.name.name.to_string();
         let t_fn = std::time::Instant::now();
         fn_count += 1;
         let ch = propagate_one_func(body, &param_names);
@@ -8417,11 +8438,13 @@ fn propagate_function_pointer_locals(module: &mut Module) -> bool {
                 || v.asm_label.is_some()
                 || crate::ast::type_has_volatile(&v.ty)
                 || !matches!(&v.ty, Type::Ptr(q) if matches!(&q.base, Type::Func(..)))
-                || decl_counts.get(&v.name.name).copied().unwrap_or(0) != 1
-                || addr_taken.contains(&v.name.name)
-                || asm_mentioned.contains(&v.name.name)
-                || incdec.contains(&v.name.name)
-                || writes.get(&v.name.name).is_some_and(|w| !w.is_empty())
+                || decl_counts.get(v.name.name.as_str()).copied().unwrap_or(0) != 1
+                || addr_taken.contains(v.name.name.as_str())
+                || asm_mentioned.contains(v.name.name.as_str())
+                || incdec.contains(v.name.name.as_str())
+                || writes
+                    .get(v.name.name.as_str())
+                    .is_some_and(|w| !w.is_empty())
             {
                 continue;
             }
@@ -8436,7 +8459,7 @@ fn propagate_function_pointer_locals(module: &mut Module) -> bool {
                 continue;
             }
             cands.insert(
-                v.name.name.clone(),
+                v.name.name.to_string(),
                 Expr::Cast {
                     ty: v.ty.clone(),
                     e: Box::new(init.clone()),
@@ -8471,7 +8494,7 @@ fn propagate_copy_locals(module: &mut Module) -> bool {
             .filter_map(|p| {
                 p.name
                     .as_ref()
-                    .map(|id| (id.name.clone(), p.ty.clone(), p.span.clone()))
+                    .map(|id| (id.name.to_string(), p.ty.clone(), p.span.clone()))
             })
             .collect();
         let Some(body) = &mut f.body else { continue };
@@ -8539,16 +8562,19 @@ fn propagate_copy_locals_in_block(
             || v.asm_label.is_some()
             || crate::ast::type_has_volatile(&v.ty)
             || !is_int_scalar_for_cprop(&v.ty)
-            || decl_counts.get(&v.name.name).copied().unwrap_or(0) != 1
-            || param_names.contains(&v.name.name)
-            || addr_taken.contains(&v.name.name)
-            || asm_mentioned.contains(&v.name.name)
-            || incdec.contains(&v.name.name)
+            || decl_counts.get(v.name.name.as_str()).copied().unwrap_or(0) != 1
+            || param_names.contains(v.name.name.as_str())
+            || addr_taken.contains(v.name.name.as_str())
+            || asm_mentioned.contains(v.name.name.as_str())
+            || incdec.contains(v.name.name.as_str())
         {
             continue;
         }
-        let name = v.name.name.clone();
-        let w = writes.get(&name).map(|w| w.as_slice()).unwrap_or(&[]);
+        let name = v.name.name.to_string();
+        let w = writes
+            .get(name.as_str())
+            .map(|w| w.as_slice())
+            .unwrap_or(&[]);
         let rhs = match (&v.init, w) {
             // 声明初始化的写在声明处顺序执行，作用域从声明开始 ⇒ 所有读都在写后。
             (Some(init), []) => init.clone(),
@@ -8570,7 +8596,7 @@ fn propagate_copy_locals_in_block(
                 span: v.span.clone(),
             };
         }
-        cands.insert(name, val);
+        cands.insert(name.to_string(), val);
     }
     // 形参被唯一赋值（pr20913 的 `b = a;`）也是一次复制：写点必须是函数体首条语句，
     // 它之前的声明初值不读这个名字 —— 这样每个读点都落在写之后。同名局部声明
@@ -8655,7 +8681,7 @@ fn copy_rhs_ok(e: &Expr, stable: &std::collections::HashSet<String>, self_name: 
         Expr::Int { .. } | Expr::Char { .. } => true,
         Expr::Ident { name, .. } => {
             name.name != self_name
-                && stable.contains(&name.name)
+                && stable.contains(name.name.as_str())
                 && !crate::ast::type_has_volatile(&e.ty())
                 && is_int_scalar_for_cprop(&e.ty())
         },
@@ -8738,7 +8764,7 @@ fn member_info(base: &Expr, is_arrow: bool, name: &str) -> Option<(bool, bool, b
 /// `e` 作为左值访问时会不会触到 volatile：沿基对象与指针链看限定符。
 fn lval_volatile(e: &Expr, ctx: &FwdCtx) -> bool {
     match e {
-        Expr::Ident { name, .. } => ctx.volatile_names.contains(&name.name),
+        Expr::Ident { name, .. } => ctx.volatile_names.contains(name.name.as_str()),
         Expr::Deref { e: p, .. } => crate::ast::type_has_volatile(&p.ty()) || lval_volatile(p, ctx),
         Expr::Index { arr, .. } => {
             crate::ast::type_has_volatile(&arr.ty()) || lval_volatile(arr, ctx)
@@ -8942,10 +8968,10 @@ fn mem_value_of(e: &Expr, lty: &crate::ast::Type, ctx: &FwdCtx) -> Option<MemVal
         Expr::Int { v, .. } | Expr::Char { v, .. } => {
             Some(MemVal::Lit(mv_convert(*v, lty), lty.clone()))
         },
-        Expr::Ident { name, ty, .. } => (ctx.stable.contains(&name.name)
-            && !ctx.volatile_names.contains(&name.name)
+        Expr::Ident { name, ty, .. } => (ctx.stable.contains(name.name.as_str())
+            && !ctx.volatile_names.contains(name.name.as_str())
             && crate::ast::type_equal(ty, lty))
-        .then(|| MemVal::Stable(name.name.clone(), lty.clone())),
+        .then(|| MemVal::Stable(name.name.to_string(), lty.clone())),
         // 调用方已经把已知读代换成常量后，右值可能变成 `21 + 21` 这类纯算术。
         // 不在这一层折掉就会把刚证出的成员事实清成 unknown（ssa-ccp-12）。
         _ if !float_ty => const_eval::eval(e)
@@ -8969,7 +8995,7 @@ fn mem_val_expr(v: &MemVal, span: &Span) -> Expr {
         },
         MemVal::Stable(name, ty) => Expr::Ident {
             name: crate::ast::Ident {
-                name: name.clone(),
+                name: name.clone().into(),
                 span: span.clone(),
             },
             span: span.clone(),
@@ -9238,7 +9264,7 @@ fn is_fresh_allocation_value(e: &Expr, allocation_functions: &HashSet<String>) -
     // 则是 Func。两者都收，但不能把同名局部函数指针变量误当分配函数。
     let ty_ok = matches!(callee.ty(), Type::Func(..))
         || (matches!(callee.ty(), Type::Int) && name.name.starts_with("__builtin_"));
-    allocation_functions.contains(&name.name) && ty_ok
+    allocation_functions.contains(name.name.as_str()) && ty_ok
 }
 
 fn pointer_value_targets(
@@ -9249,7 +9275,7 @@ fn pointer_value_targets(
     match e {
         Expr::AddrOf { e: inner, .. } => match inner.as_ref() {
             Expr::Ident { name, .. } if !type_has_pointer(&inner.ty(), 0) => {
-                Some(HashSet::from([name.name.clone()]))
+                Some(HashSet::from([name.name.to_string()]))
             },
             _ => None,
         },
@@ -9265,8 +9291,8 @@ fn pointer_value_targets(
             out.extend(pointer_value_targets(else_, targets, seen)?);
             Some(out)
         },
-        Expr::Ident { name, ty, .. } if ty.is_ptr() && seen.insert(name.name.clone()) => {
-            targets.get(&name.name).cloned()
+        Expr::Ident { name, ty, .. } if ty.is_ptr() && seen.insert(name.name.to_string()) => {
+            targets.get(name.name.as_str()).cloned()
         },
         Expr::Int { v: 0, .. } if e.ty().is_ptr() => Some(HashSet::new()),
         Expr::String { .. } => Some(HashSet::new()),
@@ -9320,18 +9346,18 @@ fn call_arg_targets(
     match e {
         Expr::AddrOf { e: inner, .. } => match inner.as_ref() {
             Expr::Ident { name, .. } if !type_has_pointer(&inner.ty(), 0) => {
-                Some(HashSet::from([name.name.clone()]))
+                Some(HashSet::from([name.name.to_string()]))
             },
             _ => None,
         },
         Expr::Ident { name, ty, .. } => {
             if ty.is_ptr() {
-                targets.get(&name.name).cloned()
+                targets.get(name.name.as_str()).cloned()
             } else if let Type::Array(elem, _) = ty {
                 if type_has_pointer(&elem.base, 0) {
                     None
                 } else {
-                    Some(HashSet::from([name.name.clone()]))
+                    Some(HashSet::from([name.name.to_string()]))
                 }
             } else if type_has_pointer(ty, 0) || matches!(ty, Type::Func(..)) {
                 None
@@ -9397,7 +9423,9 @@ fn analyze_call_exposure(
         Expr::AsmExpr { .. } => opaque = true,
         Expr::Assign { l, r, .. } => {
             let scalar_pointer_target = match l.as_ref() {
-                Expr::Ident { name, .. } if l.ty().is_ptr() => automatic_names.contains(&name.name),
+                Expr::Ident { name, .. } if l.ty().is_ptr() => {
+                    automatic_names.contains(name.name.as_str())
+                },
                 _ => false,
             };
             if !scalar_pointer_target && (r.ty().is_ptr() || type_has_pointer(&r.ty(), 0)) {
@@ -9411,7 +9439,7 @@ fn analyze_call_exposure(
 
 fn mem_indirect_pointer(e: &Expr) -> Option<(String, String)> {
     match e {
-        Expr::Ident { name, .. } => Some((name.name.clone(), String::new())),
+        Expr::Ident { name, .. } => Some((name.name.to_string(), String::new())),
         Expr::Deref { e, .. } => mem_indirect_pointer(e),
         Expr::Member {
             expr,
@@ -9565,7 +9593,8 @@ fn invalidate_expr_effects(e: &Expr, facts: &mut HashMap<String, MemVal>, ctx: &
                 }
             }
         },
-        Expr::Offsetof { indices, .. } => {
+        Expr::Offsetof { data, .. } => {
+            let crate::ast::OffsetofPayload { indices, .. } = &**data;
             for index in indices {
                 invalidate_expr_effects(index, facts, ctx);
             }
@@ -9606,14 +9635,19 @@ fn fwd_item(it: &mut BlockItem, facts: &mut HashMap<String, MemVal>, ctx: &FwdCt
                 && is_int_scalar_for_cprop(&v.ty)
                 && !crate::ast::type_has_volatile(&v.ty)
                 && !v.quals.is_volatile()
-                && ctx.decl_counts.get(&v.name.name).copied().unwrap_or(0) == 1
-                && !ctx.param_names.contains(&v.name.name)
-                && ctx.stable.contains(&v.name.name);
+                && ctx
+                    .decl_counts
+                    .get(v.name.name.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    == 1
+                && !ctx.param_names.contains(v.name.name.as_str())
+                && ctx.stable.contains(v.name.name.as_str());
             if local_ok {
                 // `T x = *p;` ⇒ 记下 `*p == x`：x 全函数不被写，以后读 *p 就是读 x。
                 if let Some(lk) = mem_lval_key(init) {
                     if crate::ast::type_equal(&init.ty(), &v.ty) {
-                        facts.insert(lk, MemVal::Stable(v.name.name.clone(), v.ty.clone()));
+                        facts.insert(lk, MemVal::Stable(v.name.name.to_string(), v.ty.clone()));
                     }
                 }
                 // 新对象刚落地，`#x` 的值就是初值。
@@ -9650,13 +9684,13 @@ fn definite_counted_loop_store(
             ty,
             Type::Int | Type::UInt | Type::Long | Type::ULong | Type::LongLong | Type::ULongLong
         )
-        || ctx.volatile_names.contains(&name.name)
-        || ctx.addr_taken.contains(&name.name)
-        || ctx.asm_mentioned.contains(&name.name)
+        || ctx.volatile_names.contains(name.name.as_str())
+        || ctx.addr_taken.contains(name.name.as_str())
+        || ctx.asm_mentioned.contains(name.name.as_str())
     {
         return None;
     }
-    let ivar = name.name.clone();
+    let ivar = name.name;
     let Expr::Binop {
         op: BinOp::Lt,
         l: cond_l,
@@ -9731,7 +9765,7 @@ fn definite_counted_loop_store(
     else {
         return None;
     };
-    if is_union || bitfield || !ctx.stable.contains(&base_name.name) {
+    if is_union || bitfield || !ctx.stable.contains(base_name.name.as_str()) {
         return None;
     }
     let key = mem_lval_key(l)?;
@@ -9760,10 +9794,10 @@ fn simple_loop_index(
     if !matches!(r.as_ref(), Expr::Int { .. }) {
         return None;
     }
-    let ivar = name.name.clone();
+    let ivar = name.name;
     let cond_name = match cond? {
         Expr::Binop { l, .. } => match l.as_ref() {
-            Expr::Ident { name, .. } => name.name.clone(),
+            Expr::Ident { name, .. } => name.name,
             _ => return None,
         },
         _ => return None,
@@ -9783,7 +9817,7 @@ fn simple_loop_index(
         },
         _ => false,
     }
-    .then_some(ivar)
+    .then_some(ivar.to_string())
 }
 
 fn stmt_writes_name(s: &Stmt, name: &str) -> bool {
@@ -9849,12 +9883,12 @@ fn fwd_stmt(s: &mut Stmt, facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx) -> 
             body,
             ..
         } => {
-            let ipacp = simple_loop_index(init.as_deref(), cond.as_ref(), step.as_ref())
+            let ipacp = simple_loop_index(init.as_deref(), cond.as_deref(), step.as_deref())
                 .filter(|name| !stmt_writes_name(body.as_ref(), name));
             let post = definite_counted_loop_store(
                 init.as_deref(),
-                cond.as_ref(),
-                step.as_ref(),
+                cond.as_deref(),
+                step.as_deref(),
                 body.as_ref(),
                 ctx,
             );
@@ -9930,7 +9964,7 @@ fn static_zero_scalar_values(prog: &Program) -> HashMap<String, Type> {
     for decl in &prog.decls {
         if let Decl::Var(v) = decl {
             if let Some(ty) = static_zero_scalar_type(v) {
-                values.entry(v.name.name.clone()).or_insert(ty);
+                values.entry(v.name.name.to_string()).or_insert(ty);
             }
         }
     }
@@ -9955,12 +9989,12 @@ fn static_zero_scalar_values(prog: &Program) -> HashMap<String, Type> {
                         rejected.insert(target.to_string());
                     }
                 }
-                if candidates.contains(&v.name.name) {
+                if candidates.contains(v.name.name.as_str()) {
                     let same_zero_decl = static_zero_scalar_type(v)
                         .as_ref()
-                        .is_some_and(|ty| values.get(&v.name.name) == Some(ty));
+                        .is_some_and(|ty| values.get(v.name.name.as_str()) == Some(ty));
                     if !same_zero_decl {
-                        rejected.insert(v.name.name.clone());
+                        rejected.insert(v.name.name.to_string());
                     }
                 }
                 if v.init
@@ -9996,8 +10030,8 @@ fn static_zero_scalar_values(prog: &Program) -> HashMap<String, Type> {
                 }
                 for param in &f.params {
                     if let Some(name) = &param.name {
-                        if candidates.contains(&name.name) {
-                            rejected.insert(name.name.clone());
+                        if candidates.contains(name.name.as_str()) {
+                            rejected.insert(name.name.to_string());
                         }
                     }
                 }
@@ -10030,7 +10064,7 @@ fn static_zero_scalar_values(prog: &Program) -> HashMap<String, Type> {
     if reject_all {
         return HashMap::new();
     }
-    values.retain(|name, _| !rejected.contains(name));
+    values.retain(|name, _| !rejected.contains(name.as_str()));
     values
 }
 
@@ -10117,8 +10151,8 @@ impl StaticZeroScan<'_> {
                             self.rejected.insert(target.to_string());
                         }
                     }
-                    if self.candidates.contains(&v.name.name) {
-                        self.rejected.insert(v.name.name.clone());
+                    if self.candidates.contains(v.name.name.as_str()) {
+                        self.rejected.insert(v.name.name.to_string());
                     }
                     self.reject_runtime_type(&v.ty);
                     if self.addr_sensitive
@@ -10256,11 +10290,11 @@ impl StaticZeroScan<'_> {
                 self.expr(l);
                 self.expr(r);
                 if let Expr::Ident { name, .. } = l.as_ref() {
-                    if self.candidates.contains(&name.name) {
-                        self.rejected.insert(name.name.clone());
+                    if self.candidates.contains(name.name.as_str()) {
+                        self.rejected.insert(name.name.to_string());
                     }
                     if self.addr_sensitive
-                        && !self.local_names.contains(&name.name)
+                        && !self.local_names.contains(name.name.as_str())
                         && (static_zero_expr_has_addr(r, self.candidates)
                             || static_zero_expr_mentions_local(r, self.local_names))
                     {
@@ -10276,8 +10310,8 @@ impl StaticZeroScan<'_> {
             | Expr::PostDec { e, .. } => {
                 self.expr(e);
                 if let Expr::Ident { name, .. } = e.as_ref() {
-                    if self.candidates.contains(&name.name) {
-                        self.rejected.insert(name.name.clone());
+                    if self.candidates.contains(name.name.as_str()) {
+                        self.rejected.insert(name.name.to_string());
                     }
                 } else {
                     self.reject_all = true;
@@ -10338,7 +10372,8 @@ impl StaticZeroScan<'_> {
                     }
                 }
             },
-            Expr::Offsetof { indices, .. } => {
+            Expr::Offsetof { data, .. } => {
+                let crate::ast::OffsetofPayload { indices, .. } = &**data;
                 for index in indices {
                     self.expr(index);
                 }
@@ -10400,7 +10435,7 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
     for decl in &module.source().decls {
         let Decl::Func(f) = decl else { continue };
         let names: Vec<String> = [
-            Some(f.name.name.clone()),
+            Some(f.name.name.to_string()),
             f.alias_name.clone(),
             f.asm_label.clone(),
         ]
@@ -10420,7 +10455,7 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
         .iter()
         .map(|name| (*name).to_string())
         .chain(module.source().decls.iter().filter_map(|decl| match decl {
-            Decl::Func(f) if f.returns_twice => Some(f.name.name.clone()),
+            Decl::Func(f) if f.returns_twice => Some(f.name.name.to_string()),
             _ => None,
         }))
         .collect();
@@ -10452,17 +10487,17 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
     for decl in &prog.decls {
         match decl {
             Decl::Var(v) => {
-                global_names.insert(v.name.name.clone());
-                global_types.insert(v.name.name.clone(), v.ty.clone());
+                global_names.insert(v.name.name.to_string());
+                global_types.insert(v.name.name.to_string(), v.ty.clone());
                 if v.quals.is_volatile() || crate::ast::type_has_volatile(&v.ty) {
-                    global_vol.insert(v.name.name.clone());
+                    global_vol.insert(v.name.name.to_string());
                 }
                 if v.alias_name.is_some()
                     || v.copy_fn.is_some()
                     || v.asm_label.is_some()
                     || v.register_name.is_some()
                 {
-                    nondistinct_symbols.insert(v.name.name.clone());
+                    nondistinct_symbols.insert(v.name.name.to_string());
                     for target in [
                         v.alias_name.as_deref(),
                         v.copy_fn.as_deref(),
@@ -10496,15 +10531,15 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
         let param_names: std::collections::HashSet<String> = f
             .params
             .iter()
-            .filter_map(|p| p.name.as_ref().map(|id| id.name.clone()))
+            .filter_map(|p| p.name.as_ref().map(|id| id.name.to_string()))
             .collect();
         let mut var_types = global_types.clone();
         let mut volatile_names = global_vol.clone();
         for p in &f.params {
             if let Some(id) = &p.name {
-                var_types.insert(id.name.clone(), p.ty.clone());
+                var_types.insert(id.name.to_string(), p.ty.clone());
                 if p.quals.is_volatile() || crate::ast::type_has_volatile(&p.ty) {
-                    volatile_names.insert(id.name.clone());
+                    volatile_names.insert(id.name.to_string());
                 }
             }
         }
@@ -10588,20 +10623,20 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
                     return None;
                 };
                 let name = &v.name.name;
-                (automatic_names.contains(name)
+                (automatic_names.contains(name.as_str())
                     && v.init
                         .as_ref()
                         .is_some_and(|init| is_fresh_allocation_value(init, &allocation_functions))
-                    && writes.get(name).is_none_or(Vec::is_empty)
-                    && var_types.get(name).is_some_and(|ty| {
+                    && writes.get(name.as_str()).is_none_or(Vec::is_empty)
+                    && var_types.get(name.as_str()).is_some_and(|ty| {
                         matches!(ty, Type::Ptr(_))
                             && pointer_origin_addr_space(ty) == Some(AddrSpace::None)
                     })
-                    && !addr_taken.contains(name)
-                    && !asm_mentioned.contains(name)
-                    && !incdec.contains(name)
-                    && !volatile_names.contains(name))
-                .then(|| name.clone())
+                    && !addr_taken.contains(name.as_str())
+                    && !asm_mentioned.contains(name.as_str())
+                    && !incdec.contains(name.as_str())
+                    && !volatile_names.contains(name.as_str()))
+                .then(|| name.to_string())
             })
             .collect();
         let ctx = FwdCtx {
@@ -10653,16 +10688,16 @@ fn fold_pointer_origin_comparisons(module: &mut Module) -> bool {
     for decl in &module.source().decls {
         match decl {
             Decl::Var(v) => {
-                global_names.insert(v.name.name.clone());
+                global_names.insert(v.name.name.to_string());
             },
             Decl::Func(f) => {
                 let summary = f
                     .body
                     .as_ref()
                     .and_then(|body| returned_pointer_load(f, body));
-                let name = f.name.name.clone();
-                if returned.insert(name.clone(), summary).is_some() {
-                    returned.insert(name, None);
+                let name = f.name.name.to_string();
+                if returned.insert(name.to_string(), summary).is_some() {
+                    returned.insert(name.to_string(), None);
                 }
             },
             _ => {},
@@ -10770,14 +10805,14 @@ fn pointer_origin_automatic_objects(
     let mut automatic = HashSet::new();
     for p in &f.params {
         let Some(name) = &p.name else { continue };
-        param_names.insert(name.name.clone());
+        param_names.insert(name.name.to_string());
         if p.vla_dim.is_none()
             && p.ty.size() != 0
             && !p.quals.is_volatile()
             && !crate::ast::type_has_volatile(&p.ty)
             && !p.ty.has_vla()
         {
-            automatic.insert(name.name.clone());
+            automatic.insert(name.name.to_string());
         }
     }
     let mut counts = HashMap::new();
@@ -10786,7 +10821,9 @@ fn pointer_origin_automatic_objects(
         || counts.keys().any(|name| {
             param_names.contains(name) || global_names.contains(name) || returned.contains_key(name)
         })
-        || param_names.iter().any(|name| returned.contains_key(name))
+        || param_names
+            .iter()
+            .any(|name| returned.contains_key(name.as_str()))
     {
         return None;
     }
@@ -10813,7 +10850,7 @@ fn collect_pointer_origin_automatic_objects(items: &[BlockItem], automatic: &mut
                     && v.section.is_none()
                     && !v.addr_space.is_segment()
                 {
-                    automatic.insert(v.name.name.clone());
+                    automatic.insert(v.name.name.to_string());
                 }
             },
             BlockItem::Decl(Decl::Func(f)) => {
@@ -10904,7 +10941,7 @@ fn pointer_origin_items(
                 }
                 let track = matches!(v.ty, Type::Ptr(_))
                     && pointer_origin_addr_space(&v.ty) == Some(AddrSpace::None)
-                    && automatic.contains(&v.name.name)
+                    && automatic.contains(v.name.name.as_str())
                     && !crate::ast::type_has_volatile(&v.ty);
                 let origin = track
                     .then(|| {
@@ -10917,9 +10954,9 @@ fn pointer_origin_items(
                     origins.clear();
                 }
                 if let Some(origin) = origin {
-                    origins.insert(v.name.name.clone(), origin);
+                    origins.insert(v.name.name.to_string(), origin);
                 } else {
-                    origins.remove(&v.name.name);
+                    origins.remove(v.name.name.as_str());
                 }
             },
             BlockItem::Stmt(stmt) => {
@@ -10954,21 +10991,21 @@ fn pointer_origin_stmt(
                 let changed = fold_pointer_origin_expr(r, origins, automatic);
                 let track = matches!(ty, Type::Ptr(_))
                     && pointer_origin_addr_space(ty) == Some(AddrSpace::None)
-                    && automatic.contains(&name.name)
+                    && automatic.contains(name.name.as_str())
                     && !crate::ast::type_has_volatile(ty);
                 let origin = track
                     .then(|| pointer_origin_value(r, origins, returned, automatic))
                     .flatten();
                 if let Some(origin) = origin {
-                    origins.insert(name.name.clone(), origin);
+                    origins.insert(name.name.to_string(), origin);
                 } else {
-                    origins.remove(&name.name);
+                    origins.remove(name.name.as_str());
                 }
                 return changed;
             }
             let track = matches!(ty, Type::Ptr(_))
                 && pointer_origin_addr_space(ty) == Some(AddrSpace::None)
-                && automatic.contains(&name.name)
+                && automatic.contains(name.name.as_str())
                 && !crate::ast::type_has_volatile(ty);
             let origin = track
                 .then(|| pointer_origin_value(r, origins, returned, automatic))
@@ -10977,9 +11014,9 @@ fn pointer_origin_stmt(
                 origins.clear();
             }
             if let Some(origin) = origin {
-                origins.insert(name.name.clone(), origin);
+                origins.insert(name.name.to_string(), origin);
             } else {
-                origins.remove(&name.name);
+                origins.remove(name.name.as_str());
             }
             false
         },
@@ -11084,9 +11121,11 @@ fn pointer_origin_value(
     automatic: &HashSet<String>,
 ) -> Option<String> {
     match e {
-        Expr::Ident { name, .. } => origins.get(&name.name).cloned(),
+        Expr::Ident { name, .. } => origins.get(name.name.as_str()).cloned(),
         Expr::AddrOf { e: inner, .. } => match inner.as_ref() {
-            Expr::Ident { name, .. } if automatic.contains(&name.name) => Some(name.name.clone()),
+            Expr::Ident { name, .. } if automatic.contains(name.name.as_str()) => {
+                Some(name.name.to_string())
+            },
             Expr::Deref { e: pointer, .. } => {
                 pointer_origin_value(pointer, origins, returned, automatic)
             },
@@ -11110,7 +11149,7 @@ fn pointer_origin_value(
             let Expr::Ident { name, .. } = callee.as_ref() else {
                 return None;
             };
-            let summary = returned.get(&name.name)?.as_ref()?;
+            let summary = returned.get(name.name.as_str())?.as_ref()?;
             if args.len() != summary.n_params
                 || !args.iter().all(crate::semantics::dropping_value_is_safe)
             {
@@ -11200,21 +11239,21 @@ fn collect_fwd_local_storage(
         for item in list {
             match item {
                 BlockItem::Decl(Decl::Var(v)) => {
-                    var_types.insert(v.name.name.clone(), v.ty.clone());
+                    var_types.insert(v.name.name.to_string(), v.ty.clone());
                     let has_static_storage = v.is_static || v.is_extern || v.is_thread_local;
                     if has_static_storage {
-                        static_symbols.insert(v.name.name.clone());
+                        static_symbols.insert(v.name.name.to_string());
                     } else {
-                        automatic_names.insert(v.name.name.clone());
+                        automatic_names.insert(v.name.name.to_string());
                     }
                     if v.alias_name.is_some()
                         || v.copy_fn.is_some()
                         || v.asm_label.is_some()
                         || v.register_name.is_some()
                     {
-                        asm_mentioned.insert(v.name.name.clone());
+                        asm_mentioned.insert(v.name.name.to_string());
                         if has_static_storage {
-                            nondistinct_symbols.insert(v.name.name.clone());
+                            nondistinct_symbols.insert(v.name.name.to_string());
                             for target in [
                                 v.alias_name.as_deref(),
                                 v.copy_fn.as_deref(),
@@ -11423,9 +11462,10 @@ fn collect_fwd_local_storage(
                 nondistinct_symbols,
                 var_types,
             ),
-            Stmt::AsmGoto {
-                inputs, outputs, ..
-            } => {
+            Stmt::AsmGoto { data, .. } => {
+                let crate::ast::AsmGotoPayload {
+                    inputs, outputs, ..
+                } = &**data;
                 for e in inputs.iter().chain(outputs) {
                     expr(
                         e,
@@ -11493,7 +11533,7 @@ fn collect_fwd_volatile_locals(items: &[BlockItem], out: &mut std::collections::
         match it {
             BlockItem::Decl(Decl::Var(v)) => {
                 if v.quals.is_volatile() || crate::ast::type_has_volatile(&v.ty) {
-                    out.insert(v.name.name.clone());
+                    out.insert(v.name.name.to_string());
                 }
                 if let Some(e) = &v.init {
                     collect_fwd_volatile_locals_expr(e, out);
@@ -11606,9 +11646,10 @@ fn collect_fwd_volatile_locals_expr(e: &Expr, out: &mut std::collections::HashSe
             collect_fwd_volatile_locals_expr(arr, out);
             collect_fwd_volatile_locals_expr(idx, out);
         },
-        Expr::AsmExpr {
-            inputs, outputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                inputs, outputs, ..
+            } = &**data;
             for op in inputs.iter().chain(outputs.iter()) {
                 collect_fwd_volatile_locals_expr(op, out);
             }
@@ -11744,9 +11785,10 @@ fn scan_copy_facts_stmt(
         Stmt::GotoIndirect { expr, .. } => {
             scan_copy_facts_expr(expr, writes, addr_taken, asm_mentioned, incdec)
         },
-        Stmt::AsmGoto {
-            inputs, outputs, ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                inputs, outputs, ..
+            } = &**data;
             for e in inputs.iter().chain(outputs.iter()) {
                 scan_copy_facts_expr(e, writes, addr_taken, asm_mentioned, incdec);
             }
@@ -11780,7 +11822,7 @@ fn scan_copy_facts_expr(
         Expr::Assign { l, r, .. } => {
             if let Expr::Ident { name, .. } = l.as_ref() {
                 writes
-                    .entry(name.name.clone())
+                    .entry(name.name.to_string())
                     .or_default()
                     .push(r.as_ref().clone());
             }
@@ -11792,7 +11834,7 @@ fn scan_copy_facts_expr(
         | Expr::PreInc { e: x, .. }
         | Expr::PreDec { e: x, .. } => {
             if let Expr::Ident { name, .. } = x.as_ref() {
-                incdec.insert(name.name.clone());
+                incdec.insert(name.name.to_string());
             }
             scan_copy_facts_expr(x, writes, addr_taken, asm_mentioned, incdec);
         },
@@ -11802,9 +11844,10 @@ fn scan_copy_facts_expr(
             }
             scan_copy_facts_expr(x, writes, addr_taken, asm_mentioned, incdec);
         },
-        Expr::AsmExpr {
-            inputs, outputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                inputs, outputs, ..
+            } = &**data;
             for op in inputs.iter().chain(outputs.iter()) {
                 collect_expr_idents(op, asm_mentioned);
                 scan_copy_facts_expr(op, writes, addr_taken, asm_mentioned, incdec);
@@ -11845,7 +11888,8 @@ fn scan_copy_facts_expr(
         Expr::StmtExpr { block, .. } => {
             scan_copy_facts_items(&block.items, writes, addr_taken, asm_mentioned, incdec)
         },
-        Expr::Offsetof { indices, .. } => {
+        Expr::Offsetof { data, .. } => {
+            let crate::ast::OffsetofPayload { indices, .. } = &**data;
             for idx in indices {
                 scan_copy_facts_expr(idx, writes, addr_taken, asm_mentioned, incdec);
             }
@@ -11883,7 +11927,7 @@ fn addr_base_name(e: &Expr) -> Option<&str> {
 fn collect_expr_idents(e: &Expr, out: &mut std::collections::HashSet<String>) {
     match e {
         Expr::Ident { name, .. } => {
-            out.insert(name.name.clone());
+            out.insert(name.name.to_string());
         },
         Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
             collect_expr_idents(l, out);
@@ -12102,7 +12146,7 @@ fn propagate_const_stores_forward(module: &mut Module) -> bool {
         let mut params: HashMap<String, crate::ast::Type> = HashMap::new();
         for p in &f.params {
             if let Some(n) = &p.name {
-                params.insert(n.name.clone(), p.ty.clone());
+                params.insert(n.name.to_string(), p.ty.clone());
             }
         }
         let Some(body) = &mut f.body else { continue };
@@ -12206,7 +12250,7 @@ fn fold_multi_value_conditions(module: &mut Module) -> bool {
         let param_names: std::collections::HashSet<String> = f
             .params
             .iter()
-            .filter_map(|p| p.name.as_ref().map(|id| id.name.clone()))
+            .filter_map(|p| p.name.as_ref().map(|id| id.name.to_string()))
             .collect();
         let Some(body) = &mut f.body else { continue };
         let mut decl_counts: HashMap<String, usize> = HashMap::new();
@@ -12247,8 +12291,8 @@ fn collect_mv_candidates(
         match it {
             BlockItem::Decl(Decl::Var(v)) => {
                 let n = &v.name.name;
-                if decl_counts.get(n).copied().unwrap_or(0) == 1
-                    && !param_names.contains(n)
+                if decl_counts.get(n.as_str()).copied().unwrap_or(0) == 1
+                    && !param_names.contains(n.as_str())
                     && !v.is_static
                     && !v.is_extern
                     && !v.is_thread_local
@@ -12258,7 +12302,7 @@ fn collect_mv_candidates(
                     && !crate::ast::type_has_volatile(&v.ty)
                     && is_int_scalar_for_cprop(&v.ty)
                 {
-                    out.insert(n.clone(), v.ty.clone());
+                    out.insert(n.to_string(), v.ty.clone());
                     // 初值是第一条存储；它里面可能嵌语句表达式块（内联临时量常在里面）。
                     if let Some(e) = &v.init {
                         collect_mv_candidates_expr(e, decl_counts, param_names, out);
@@ -12480,9 +12524,10 @@ fn mv_scan_stmt(s: &Stmt, f: &mut MvFacts) {
         },
         Stmt::Label { stmt, .. } => mv_scan_stmt(stmt, f),
         Stmt::Expr { e, .. } | Stmt::Return { val: Some(e), .. } => mv_scan_expr(e, f),
-        Stmt::AsmGoto {
-            outputs, inputs, ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs, inputs, ..
+            } = &**data;
             for o in outputs.iter().chain(inputs.iter()) {
                 mv_mark_all_idents(o, f);
             }
@@ -12501,8 +12546,8 @@ fn mv_scan_expr(e: &Expr, f: &mut MvFacts) {
             if let Expr::Ident { name, .. } = l.as_ref() {
                 if matches!(op, BinOp::Add) {
                     mv_record_store(&name.name, &Some((**r).clone()), f);
-                } else if f.types.contains_key(&name.name) {
-                    f.bad.insert(name.name.clone());
+                } else if f.types.contains_key(name.name.as_str()) {
+                    f.bad.insert(name.name.to_string());
                 }
             } else if let Some(root) = ident_root_name(l) {
                 if f.types.contains_key(&root) {
@@ -12531,9 +12576,10 @@ fn mv_scan_expr(e: &Expr, f: &mut MvFacts) {
             }
             mv_scan_expr(x, f);
         },
-        Expr::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
             for o in outputs.iter().chain(inputs.iter()) {
                 mv_mark_all_idents(o, f);
             }
@@ -12602,8 +12648,8 @@ fn mv_record_store(name: &str, init: &Option<Expr>, f: &mut MvFacts) {
 fn mv_mark_all_idents(e: &Expr, f: &mut MvFacts) {
     match e {
         Expr::Ident { name, .. } => {
-            if f.types.contains_key(&name.name) {
-                f.bad.insert(name.name.clone());
+            if f.types.contains_key(name.name.as_str()) {
+                f.bad.insert(name.name.to_string());
             }
         },
         Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
@@ -12715,7 +12761,7 @@ fn mv_eval_set(e: &Expr, cur: &HashMap<String, Vec<i128>>) -> Option<Vec<i128>> 
         Expr::Cast { ty, e: inner, .. } => {
             mv_eval_set(inner, cur).map(|vs| vs.into_iter().map(|v| mv_convert(v, ty)).collect())
         },
-        Expr::Ident { name, .. } => cur.get(&name.name).cloned(),
+        Expr::Ident { name, .. } => cur.get(name.name.as_str()).cloned(),
         // `c ? A : B`：条件能折就选边，折不动就取两支的并 —— 两支都可能在运行期取值，
         // 并集是保守的。（`(u16)(b ? 0xffu : 0xff00u)` 这种内联出来的形参初值正是它。）
         Expr::Cond {
@@ -12819,7 +12865,8 @@ fn mv_fold_stmt(s: &mut Stmt, sets: &HashMap<String, Vec<i128>>) -> bool {
         Stmt::Expr { e, .. } | Stmt::Return { val: Some(e), .. } => {
             changed |= mv_fold_expr(e, sets)
         },
-        Stmt::AsmGoto { inputs, .. } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload { inputs, .. } = &mut **data;
             for i in inputs {
                 changed |= mv_fold_expr(i, sets);
             }
@@ -12928,8 +12975,8 @@ fn mv_try_fold_cond(cond: &mut Expr, sets: &HashMap<String, Vec<i128>>) -> bool 
 fn mv_collect_mentioned(e: &Expr, sets: &HashMap<String, Vec<i128>>, out: &mut Vec<String>) {
     match e {
         Expr::Ident { name, .. } => {
-            if sets.contains_key(&name.name) {
-                out.push(name.name.clone());
+            if sets.contains_key(name.name.as_str()) {
+                out.push(name.name.to_string());
             }
         },
         Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
@@ -13165,7 +13212,7 @@ fn forward_items_with(
                         "FWD| adjacent label={} known={} edges={}",
                         name.name,
                         known.len(),
-                        targets.edges.get(&name.name).copied().unwrap_or(0)
+                        targets.edges.get(name.name.as_str()).copied().unwrap_or(0)
                     );
                 }
                 if let Stmt::Block { b, .. } = stmt.as_mut() {
@@ -13203,13 +13250,17 @@ fn forward_items_with(
                 // 自己那条排在 `isz = 4` **之后**的 `goto U`，于是判「没绕过存储」把
                 // `isz` 代成 4 —— case 1 走进去就落进 case 4 的臂（-O1/-O2 错值，-O0 正常）。
                 // 定位不到就整表清掉（与 `indirect` 同一口径：宁可少折，不可错值）。
-                let seen = lctx.local_edges.get(&name.name).copied().unwrap_or(0);
-                let total = targets.edges.get(&name.name).copied().unwrap_or(0);
+                let seen = lctx
+                    .local_edges
+                    .get(name.name.as_str())
+                    .copied()
+                    .unwrap_or(0);
+                let total = targets.edges.get(name.name.as_str()).copied().unwrap_or(0);
                 if lctx.indirect || total > seen {
                     known.clear();
                     vals.clear();
                 } else {
-                    let src = lctx.min_src.get(&name.name).copied();
+                    let src = lctx.min_src.get(name.name.as_str()).copied();
                     let skip: Vec<String> = known
                         .keys()
                         .filter(|n| match (src, lctx.store_at.get(*n)) {
@@ -13233,7 +13284,7 @@ fn forward_items_with(
                     // -O1 起坏、-O0 正常；靠逐对象归属 + 逐 pass 二分 + 指令流对比定位）。
                     // 判据：跨度 (本标号, 最远回跳源] 内被写过的名字必须摘掉；没被写过的
                     // 名字照旧保留（`copy_fpstate_to_sigframe` 的 `ia32_fxstate` 就是那一形）。
-                    if let Some(&mx) = lctx.max_src.get(&name.name) {
+                    if let Some(&mx) = lctx.max_src.get(name.name.as_str()) {
                         if mx > i {
                             let mut back: Vec<String> = Vec::new();
                             for j in (i + 1)..=mx {
@@ -13359,7 +13410,7 @@ fn forward_items_with(
         // 内联把 `return false;` 桩写成临时量的初值，只认赋值语句会整族漏掉
         // （`mm/vmstat.o` 的 `vmstat_item_print_in_thp` 就走这条）。
         if let BlockItem::Decl(Decl::Var(v)) = it {
-            if qual.contains_key(&v.name.name) && !moved.contains(&v.name.name) {
+            if qual.contains_key(v.name.name.as_str()) && !moved.contains(v.name.name.as_str()) {
                 if let Some(e) = &v.init {
                     // 与候选表同一个值口径（[`store_value_as`]）：存进对象的是
                     // `(T)init` 转换后的值。旧写法直接拿 `eval_full`，于是
@@ -13367,7 +13418,7 @@ fn forward_items_with(
                     // 300 而真值是 44（`ssa_assign_value` 的 narrow 实测）。
                     if let Some(c) = store_value_as(e, &v.ty, &v.span) {
                         known.insert(
-                            v.name.name.clone(),
+                            v.name.name.to_string(),
                             Expr::Int {
                                 v: c,
                                 span: v.span.clone(),
@@ -13375,10 +13426,10 @@ fn forward_items_with(
                             },
                         );
                         vals.insert(
-                            v.name.name.clone(),
-                            (c, targets.const_objs.contains(&v.name.name)),
+                            v.name.name.to_string(),
+                            (c, targets.const_objs.contains(v.name.name.as_str())),
                         );
-                        lctx.store_at.insert(v.name.name.clone(), i);
+                        lctx.store_at.insert(v.name.name.to_string(), i);
                     }
                 }
             }
@@ -13389,7 +13440,7 @@ fn forward_items_with(
         changed |= nested_changed;
         // 只认紧邻的那一种：本项是 goto（或裸块走到块尾正好是 goto），下一项刚好就是这个标号。
         *goto_into = match it {
-            BlockItem::Stmt(Stmt::Goto { target, .. }) => Some(target.name.clone()),
+            BlockItem::Stmt(Stmt::Goto { target, .. }) => Some(target.name.to_string()),
             _ => nested_goto,
         };
     }
@@ -13431,10 +13482,10 @@ fn collect_forward_candidates(
                 {
                     continue;
                 }
-                if decl_counts.get(&v.name.name).copied().unwrap_or(0) != 1 {
+                if decl_counts.get(v.name.name.as_str()).copied().unwrap_or(0) != 1 {
                     continue;
                 }
-                out.insert(v.name.name.clone(), v.ty.clone());
+                out.insert(v.name.name.to_string(), v.ty.clone());
             },
             BlockItem::Stmt(s) => collect_forward_candidates_stmt(s, decl_counts, out),
             _ => {},
@@ -13698,7 +13749,7 @@ type Pins = HashMap<String, String>;
 fn lval_key(e: &Expr, pins: &Pins) -> Option<String> {
     match e {
         Expr::Ident { name, .. } => Some(
-            pins.get(&name.name)
+            pins.get(name.name.as_str())
                 .cloned()
                 .unwrap_or_else(|| format!("#{}", name.name)),
         ),
@@ -13708,7 +13759,7 @@ fn lval_key(e: &Expr, pins: &Pins) -> Option<String> {
         // `*p`（`p` 是钉住的指针）就是它指向的那个对象本身，不再加一层 `*`。
         Expr::Deref { e, .. } => {
             if let Expr::Ident { name, .. } = e.as_ref() {
-                if let Some(k) = pins.get(&name.name) {
+                if let Some(k) = pins.get(name.name.as_str()) {
                     return Some(k.clone());
                 }
             }
@@ -13744,7 +13795,7 @@ impl PinScan {
                         (&v.init, &v.ty)
                     {
                         if let Some(k) = lval_key(target, &Pins::new()) {
-                            self.cands.push((v.name.name.clone(), k));
+                            self.cands.push((v.name.name.to_string(), k));
                         }
                     }
                     if let Some(e) = &v.init {
@@ -13831,7 +13882,7 @@ impl PinScan {
             },
             Expr::Assign { l, r, .. } => {
                 if let Expr::Ident { name, .. } = l.as_ref() {
-                    *self.writes.entry(name.name.clone()).or_insert(0) += 1;
+                    *self.writes.entry(name.name.to_string()).or_insert(0) += 1;
                 }
                 self.expr(l);
                 self.expr(r);
@@ -13842,14 +13893,15 @@ impl PinScan {
             | Expr::PostInc { e: x, .. }
             | Expr::PostDec { e: x, .. } => {
                 if let Expr::Ident { name, .. } = x.as_ref() {
-                    *self.writes.entry(name.name.clone()).or_insert(0) += 1;
+                    *self.writes.entry(name.name.to_string()).or_insert(0) += 1;
                 }
                 self.expr(x);
                 return;
             },
-            Expr::AsmExpr {
-                outputs, inputs, ..
-            } => {
+            Expr::AsmExpr { data, .. } => {
+                let crate::ast::AsmPayload {
+                    outputs, inputs, ..
+                } = &**data;
                 self.asm_seen = true;
                 for x in outputs.iter().chain(inputs.iter()) {
                     self.expr(x);
@@ -14353,7 +14405,7 @@ fn expr_addr_of_key(e: &Expr, key: &str, pins: &Pins) -> bool {
             }
         },
         Expr::Ident { name, .. } => {
-            if let Some(k) = pins.get(&name.name) {
+            if let Some(k) = pins.get(name.name.as_str()) {
                 if key_root(k) == root {
                     hit = true;
                 }
@@ -14406,9 +14458,10 @@ pub(crate) fn walk_expr_ref<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
                 walk_expr_ref(a, f);
             }
         },
-        Expr::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
             for x in outputs.iter().chain(inputs.iter()) {
                 walk_expr_ref(x, f);
             }
@@ -14431,7 +14484,8 @@ pub(crate) fn walk_expr_ref<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
         Expr::Real { e: x, .. } | Expr::Imag { e: x, .. } | Expr::VaArg { ap: x, .. } => {
             walk_expr_ref(x, f)
         },
-        Expr::Offsetof { indices, .. } => {
+        Expr::Offsetof { data, .. } => {
+            let crate::ast::OffsetofPayload { indices, .. } = &**data;
             for x in indices {
                 walk_expr_ref(x, f);
             }
@@ -14609,9 +14663,10 @@ pub(crate) fn walk_stmt_ref<'a>(s: &'a Stmt, f: &mut dyn FnMut(&'a Expr)) {
         // 里的死参数裁剪）要是收不到它们，就会把被 asm 读的形参当成死参数、
         // 删掉绑定，产物里就多一条指向未定义名字的重定位。
         Stmt::GotoIndirect { expr, .. } => walk_expr_ref(expr, f),
-        Stmt::AsmGoto {
-            outputs, inputs, ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs, inputs, ..
+            } = &**data;
             for x in outputs.iter().chain(inputs.iter()) {
                 walk_expr_ref(x, f);
             }
@@ -14687,7 +14742,7 @@ fn store_const_stmt(it: &BlockItem) -> Option<(String, i128, crate::ast::Type, S
         return None;
     };
     let v = store_value_ctx(r)?;
-    Some((name.name.clone(), v, ty.clone(), span.clone()))
+    Some((name.name.to_string(), v, ty.clone(), span.clone()))
 }
 
 /// 「这条 store 到底存进去什么」：与 `const_eval::eval_full` 的差别只有赋值表达式一臂。
@@ -14803,17 +14858,19 @@ fn collect_cprop_candidates(
             {
                 continue;
             }
-            let name = v.name.name.clone();
+            let name = v.name.name.to_string();
             if std::env::var_os("DCC_CPROP_TRACE").is_some() {
                 eprintln!(
                     "[cprop] 局部 {name} 声明次数={} 是形参={} 整型标量={} 初值可折={}",
-                    decl_counts.get(&name).copied().unwrap_or(0),
-                    param_names.contains(&name),
+                    decl_counts.get(name.as_str()).copied().unwrap_or(0),
+                    param_names.contains(name.as_str()),
                     is_int_scalar_for_cprop(&v.ty),
                     const_foldable_init(v).is_some(),
                 );
             }
-            if decl_counts.get(&name).copied().unwrap_or(0) != 1 || param_names.contains(&name) {
+            if decl_counts.get(name.as_str()).copied().unwrap_or(0) != 1
+                || param_names.contains(name.as_str())
+            {
                 continue;
             }
             let Some(init) = const_foldable_init(v) else {
@@ -14831,7 +14888,7 @@ fn collect_cprop_candidates(
             let Some(c) = store_value_as(&init, &v.ty, &v.span) else {
                 continue;
             };
-            out.entry(name).or_insert(Expr::Int {
+            out.entry(name.to_string()).or_insert(Expr::Int {
                 v: c,
                 span: v.span.clone(),
                 ty: v.ty.clone(),
@@ -14942,10 +14999,10 @@ fn block_const_local_cands(items: &[BlockItem]) -> HashMap<String, Expr> {
         };
         if !trusted {
             if let Expr::Int { v: val, .. } = &c {
-                untrusted.insert(v.name.name.clone(), (*val, false));
+                untrusted.insert(v.name.name.to_string(), (*val, false));
             }
         }
-        out.entry(v.name.name.clone()).or_insert(c);
+        out.entry(v.name.name.to_string()).or_insert(c);
     }
     prune_by_write_set(items, &mut out, &untrusted);
     out
@@ -14961,12 +15018,12 @@ fn apply_block_scope(
 ) {
     for it in items {
         if let BlockItem::Decl(Decl::Var(v)) = it {
-            match here.get(&v.name.name) {
+            match here.get(v.name.name.as_str()) {
                 Some(c) => {
-                    scope.insert(v.name.name.clone(), c.clone());
+                    scope.insert(v.name.name.to_string(), c.clone());
                 },
                 None => {
-                    scope.remove(&v.name.name);
+                    scope.remove(v.name.name.as_str());
                 },
             }
         }
@@ -15095,9 +15152,10 @@ fn collect_cprop_candidates_expr(
             collect_cprop_candidates_expr(arr, decl_counts, param_names, out);
             collect_cprop_candidates_expr(idx, decl_counts, param_names, out);
         },
-        Expr::AsmExpr {
-            inputs, outputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                inputs, outputs, ..
+            } = &**data;
             for op in inputs.iter().chain(outputs.iter()) {
                 collect_cprop_candidates_expr(op, decl_counts, param_names, out);
             }
@@ -15146,7 +15204,7 @@ fn count_var_decls(items: &[BlockItem], out: &mut HashMap<String, usize>) {
     for it in items {
         match it {
             BlockItem::Decl(Decl::Var(v)) => {
-                *out.entry(v.name.name.clone()).or_insert(0) += 1;
+                *out.entry(v.name.name.to_string()).or_insert(0) += 1;
                 // 初始化式里可能藏着语句表达式块（内联展开后的形参临时量常在里面），
                 // 不进去数就会把它们算成「声明 0 次」而拒掉。
                 if let Some(e) = &v.init {
@@ -15255,9 +15313,10 @@ fn count_var_decls_expr(e: &Expr, out: &mut HashMap<String, usize>) {
             count_var_decls_expr(arr, out);
             count_var_decls_expr(idx, out);
         },
-        Expr::AsmExpr {
-            inputs, outputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                inputs, outputs, ..
+            } = &**data;
             for op in inputs.iter().chain(outputs.iter()) {
                 count_var_decls_expr(op, out);
             }
@@ -15273,7 +15332,8 @@ fn count_var_decls_expr(e: &Expr, out: &mut HashMap<String, usize>) {
                 }
             }
         },
-        Expr::Offsetof { indices, .. } => {
+        Expr::Offsetof { data, .. } => {
+            let crate::ast::OffsetofPayload { indices, .. } = &**data;
             for index in indices {
                 count_var_decls_expr(index, out);
             }
@@ -15310,7 +15370,7 @@ fn collect_const_decl_names(items: &[BlockItem], out: &mut std::collections::Has
         match it {
             BlockItem::Decl(Decl::Var(v)) => {
                 if v.quals.is_const() {
-                    out.insert(v.name.name.clone());
+                    out.insert(v.name.name.to_string());
                 }
                 if let Some(e) = &v.init {
                     collect_const_decl_names_expr(e, out);
@@ -15520,12 +15580,13 @@ fn collect_cprop_disq_stmt(
         },
         Stmt::Block { b, .. } => collect_cprop_disqualifiers(&b.items, consts, out, hazards_only),
         Stmt::Label { stmt, .. } => collect_cprop_disq_stmt(stmt, consts, out, hazards_only),
-        Stmt::AsmGoto {
-            outputs,
-            inputs,
-            input_constraints,
-            ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs,
+                inputs,
+                input_constraints,
+                ..
+            } = &**data;
             for o in outputs {
                 mark_all_idents(o, consts, out);
             }
@@ -15557,15 +15618,15 @@ fn collect_cprop_disq_expr(
 ) {
     let mark_root = |x: &Expr, out: &mut std::collections::HashSet<String>| {
         if let Expr::Ident { name, .. } = x {
-            if consts.contains_key(&name.name) {
-                out.insert(name.name.clone());
+            if consts.contains_key(name.name.as_str()) {
+                out.insert(name.name.to_string());
             }
         }
     };
     match e {
         Expr::Assign { op, l, r, .. } => {
             if let Expr::Ident { name, .. } = l.as_ref() {
-                if let Some(c) = consts.get(&name.name) {
+                if let Some(c) = consts.get(name.name.as_str()) {
                     // `x = <同一个常量>` 不会弄坏不变式；其他一律判死（包括复合赋值）
                     let ok = matches!(op, crate::ast::BinOp::Add)
                         && match const_eval::eval_full(r, false) {
@@ -15573,7 +15634,7 @@ fn collect_cprop_disq_expr(
                             _ => false,
                         };
                     if !ok && !hazards_only {
-                        out.insert(name.name.clone());
+                        out.insert(name.name.to_string());
                     }
                 }
             }
@@ -15642,9 +15703,10 @@ fn collect_cprop_disq_expr(
         | Expr::Real { e: x, .. }
         | Expr::Imag { e: x, .. }
         | Expr::VaArg { ap: x, .. } => collect_cprop_disq_expr(x, consts, out, hazards_only),
-        Expr::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
             for o in outputs {
                 mark_all_idents(o, consts, out);
             }
@@ -15667,8 +15729,8 @@ fn mark_all_idents(
 ) {
     match e {
         Expr::Ident { name, .. } => {
-            if consts.contains_key(&name.name) {
-                out.insert(name.name.clone());
+            if consts.contains_key(name.name.as_str()) {
+                out.insert(name.name.to_string());
             }
         },
         Expr::Member { expr, .. }
@@ -15723,15 +15785,18 @@ fn subst_cprop_items(
                     changed |= subst_cprop_in_expr(e, cands, &scope, clean);
                 }
                 // 候选到这里才进作用域：初始化式自己读同名 (int x = x;) 不能代成新值。
-                match here.get(&v.name.name).or_else(|| cands.get(&v.name.name)) {
+                match here
+                    .get(v.name.name.as_str())
+                    .or_else(|| cands.get(v.name.name.as_str()))
+                {
                     Some(c) => {
-                        scope.insert(v.name.name.clone(), c.clone());
+                        scope.insert(v.name.name.to_string(), c.clone());
                     },
                     // 非候选的声明同样要遮蔽外层同名候选：`int x = 1; { long x = 2; use(x); }`
                     // 内层读的绝不是 1。函数级候选表全函数唯一，这条在旧口径下用不上；
                     // 块内表按每块各建一张，遮蔽必须在这里挡。
                     None => {
-                        scope.remove(&v.name.name);
+                        scope.remove(v.name.name.as_str());
                     },
                 }
             },
@@ -15798,12 +15863,15 @@ fn settle_block_cands(
                 // 与 [`subst_cprop_items`] 一致：先用当前可见表折一遍初值。
                 subst_cprop_expr_scoped(e, cands, &scope, clean);
             }
-            match here.get(&v.name.name).or_else(|| cands.get(&v.name.name)) {
+            match here
+                .get(v.name.name.as_str())
+                .or_else(|| cands.get(v.name.name.as_str()))
+            {
                 Some(c) => {
-                    scope.insert(v.name.name.clone(), c.clone());
+                    scope.insert(v.name.name.to_string(), c.clone());
                 },
                 None => {
-                    scope.remove(&v.name.name);
+                    scope.remove(v.name.name.as_str());
                 },
             }
         }
@@ -15885,9 +15953,10 @@ fn subst_cprop_expr_scoped(
             subst_cprop_expr_scoped(arr, cands, visible, clean);
             subst_cprop_expr_scoped(idx, cands, visible, clean);
         },
-        Expr::AsmExpr {
-            inputs, outputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                inputs, outputs, ..
+            } = &mut **data;
             for op in inputs.iter_mut().chain(outputs.iter_mut()) {
                 subst_cprop_expr_scoped(op, cands, visible, clean);
             }
@@ -16018,9 +16087,10 @@ fn expr_mentions_name(e: &Expr, hit: &dyn Fn(&str) -> bool) -> bool {
         Expr::Call { callee, args, .. } => {
             expr_mentions_name(callee, hit) || args.iter().any(|a| expr_mentions_name(a, hit))
         },
-        Expr::AsmExpr {
-            inputs, outputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                inputs, outputs, ..
+            } = &**data;
             inputs.iter().any(|o| expr_mentions_name(o, hit))
                 || outputs.iter().any(|o| expr_mentions_name(o, hit))
         },
@@ -16033,7 +16103,7 @@ fn expr_mentions_name(e: &Expr, hit: &dyn Fn(&str) -> bool) -> bool {
             })
         },
         Expr::StmtExpr { block, .. } => block.items.iter().any(|it| item_mentions_name(it, hit)),
-        Expr::Offsetof { indices, .. } => indices.iter().any(|e| expr_mentions_name(e, hit)),
+        Expr::Offsetof { data, .. } => data.indices.iter().any(|e| expr_mentions_name(e, hit)),
         _ => false,
     }
 }
@@ -16124,9 +16194,10 @@ fn stmt_mentions_name(s: &Stmt, hit: &dyn Fn(&str) -> bool) -> bool {
         // `E0311: impossible constraint ... (expression: __inlN$_key)`。
         // 实测 `kernel/sched/fair.c`：`static_branch_likely(&sched_feat_keys[…]` 一族
         // （26 条）全部死在这一步，`reweight_task_fair` 的 AST 里只剩操作数、没有声明。
-        Stmt::AsmGoto {
-            outputs, inputs, ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs, inputs, ..
+            } = &**data;
             inputs.iter().any(|o| expr_mentions_name(o, hit))
                 || outputs.iter().any(|o| expr_mentions_name(o, hit))
         },
@@ -16205,17 +16276,18 @@ fn subst_cprop_stmt(
         // 判据沿用 `asm_constraints::constraint_is_immediate_only`（与上面
         // `Expr::AsmExpr` 那一臂、以及内联器的操作数裁剪共用同一份口径），寄存器/内存约束
         // 保持原样，不改变它们的编码路径。
-        Stmt::AsmGoto {
-            inputs,
-            input_constraints,
-            ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                inputs,
+                input_constraints,
+                ..
+            } = &mut **data;
             for (op, c) in inputs.iter_mut().zip(input_constraints.iter()) {
                 if crate::codegen::shared::asm_constraints::constraint_is_immediate_only(c) {
                     // 只在真的会换东西时报 changed（`subst_cprop_expr_scoped` 不回报结果，
                     // 拿它当“已改”会把上层迭代当成无限收敛信号）。
                     let will = matches!(&*op, Expr::Ident { name, .. }
-                        if cands.contains_key(&name.name) && !clean.contains(&name.name));
+                        if cands.contains_key(name.name.as_str()) && !clean.contains(name.name.as_str()));
                     subst_cprop_expr_scoped(op, cands, visible, clean);
                     changed |= will;
                 }
@@ -16279,7 +16351,10 @@ fn subst_cprop_values(
         // 恒假支塌不掉 ⇒ 内核那族「只有声明没有定义」的编译期陷阱函数活到链接期。
         Expr::Assign { r, .. } => subst_cprop_values(r, cands, visible, clean, true),
         Expr::Ident { name, .. } => {
-            if reads && visible.contains_key(&name.name) && !clean.contains(&name.name) {
+            if reads
+                && visible.contains_key(name.name.as_str())
+                && !clean.contains(name.name.as_str())
+            {
                 subst_cand_reads_expr(e, visible, clean);
                 return true;
             }
@@ -16326,9 +16401,10 @@ fn subst_cprop_values(
             subst_cprop_values(arr, cands, visible, clean, reads)
                 | subst_cprop_values(idx, cands, visible, clean, reads)
         },
-        Expr::AsmExpr {
-            inputs, outputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                inputs, outputs, ..
+            } = &mut **data;
             let mut ch = false;
             for op in inputs.iter_mut().chain(outputs.iter_mut()) {
                 ch |= subst_cprop_values(op, cands, visible, clean, reads);
@@ -16362,7 +16438,7 @@ fn function_inline(module: &mut Module, level: u8) {
         .iter()
         .filter_map(|d| match d {
             Decl::Func(f) if f.body.is_some() => {
-                Some((f.name.name.clone(), std::sync::Arc::new(f.clone())))
+                Some((f.name.name.to_string(), std::sync::Arc::new((**f).clone())))
             },
             _ => None,
         })
@@ -16909,8 +16985,8 @@ fn simple_stmt_body_ok(body: &Block, in_return: bool, ret_is_void: bool) -> bool
             | BlockItem::Decl(Decl::UnionDef(_))
             | BlockItem::Decl(Decl::EnumDef(_)) => {},
             BlockItem::Stmt(Stmt::Expr { .. }) => {},
-            BlockItem::Stmt(Stmt::AsmGoto { goto_labels, .. }) => {
-                if !goto_labels.is_empty() {
+            BlockItem::Stmt(Stmt::AsmGoto { data, .. }) => {
+                if !data.goto_labels.is_empty() {
                     return false;
                 }
             },
@@ -17264,9 +17340,10 @@ fn expr_node_count(e: &Expr) -> usize {
         Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
             1 + inits.iter().map(init_node_count).sum::<usize>()
         },
-        Expr::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
             1 + outputs
                 .iter()
                 .chain(inputs.iter())
@@ -17321,8 +17398,8 @@ fn stmt_node_count(s: &Stmt) -> usize {
             ..
         } => {
             1 + init.as_ref().map_or(0, |s| stmt_node_count(s))
-                + cond.as_ref().map_or(0, expr_node_count)
-                + step.as_ref().map_or(0, expr_node_count)
+                + cond.as_deref().map_or(0, expr_node_count)
+                + step.as_deref().map_or(0, expr_node_count)
                 + stmt_node_count(body)
         },
         Stmt::Block { b, .. } => 1 + b.items.iter().map(item_node_count).sum::<usize>(),
@@ -17356,9 +17433,10 @@ fn stmt_node_count(s: &Stmt) -> usize {
         Stmt::EhLandingPad {
             object, selector, ..
         } => 1 + expr_node_count(object) + expr_node_count(selector),
-        Stmt::AsmGoto {
-            outputs, inputs, ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs, inputs, ..
+            } = &**data;
             1 + outputs
                 .iter()
                 .chain(inputs.iter())
@@ -17780,7 +17858,7 @@ fn expr_has_forced_inline_call(e: &Expr, funcs: &InlineTable, caller_flatten: bo
             inits.iter().any(|it| match it {
                 InitItem::Expr(x) => sub(x),
                 InitItem::Designated { value, designator } => {
-                    let idx_hit = match designator {
+                    let idx_hit = match &**designator {
                         crate::ast::Designator::Index(x) => sub(x),
                         _ => false,
                     };
@@ -17807,7 +17885,7 @@ fn expr_has_forced_inline_call(e: &Expr, funcs: &InlineTable, caller_flatten: bo
             _ => false,
         }),
         Expr::VaArg { ap, .. } => sub(ap),
-        Expr::Offsetof { indices, .. } => indices.iter().any(|x| sub(x)),
+        Expr::Offsetof { data, .. } => data.indices.iter().any(|x| sub(x)),
         _ => false,
     }
 }
@@ -17836,8 +17914,8 @@ fn stmt_has_forced_inline_call(s: &Stmt, funcs: &InlineTable, caller_flatten: bo
             ..
         } => {
             init.as_ref().is_some_and(|x| sub_s(x))
-                || cond.as_ref().is_some_and(sub_e)
-                || step.as_ref().is_some_and(sub_e)
+                || cond.as_deref().is_some_and(sub_e)
+                || step.as_deref().is_some_and(sub_e)
                 || sub_s(body)
         },
         _ => false,
@@ -18111,7 +18189,7 @@ fn inline_forced_call_as_stmt_expr(
     let ret_ty = f.ret_ty.clone();
     let callee_expr = Expr::Ident {
         name: Ident {
-            name: callee.to_string(),
+            name: callee.to_string().into(),
             span: span.clone(),
         },
         span: span.clone(),
@@ -18122,7 +18200,7 @@ fn inline_forced_call_as_stmt_expr(
             op: BinOp::Add,
             l: Box::new(Expr::Ident {
                 name: Ident {
-                    name: rv_name.clone(),
+                    name: rv_name.clone().into(),
                     span: span.clone(),
                 },
                 span: span.clone(),
@@ -18140,12 +18218,12 @@ fn inline_forced_call_as_stmt_expr(
         span: span.clone(),
     };
     // 先声明结果临时量（与展开块同地），展开机器只往它写入。
-    let mut items: Vec<BlockItem> = vec![BlockItem::Decl(Decl::Var(plain_var_decl(
+    let mut items: Vec<BlockItem> = vec![BlockItem::Decl(Decl::Var(Box::new(plain_var_decl(
         ret_ty.clone(),
         rv_name.clone(),
         None,
         &span,
-    )))];
+    ))))];
     if !try_static_inline_general(&mut s, funcs, level, depth, allow_effectful_args) {
         trace_inline_decision(callee, "REJECT", "expr-inline: 借道语句被通用臂拒了");
         return None;
@@ -18174,7 +18252,7 @@ fn inline_forced_call_as_stmt_expr(
     items.push(BlockItem::Stmt(Stmt::Expr {
         e: Expr::Ident {
             name: Ident {
-                name: rv_name,
+                name: rv_name.into(),
                 span: span.clone(),
             },
             span: span.clone(),
@@ -18472,8 +18550,8 @@ fn inline_calls_in_stmt(
             ..
         } => {
             if let Some(c) = cond {
-                *c = inline_expr(
-                    c.clone(),
+                **c = inline_expr(
+                    (**c).clone(),
                     funcs,
                     level,
                     caller_flatten,
@@ -18485,8 +18563,8 @@ fn inline_calls_in_stmt(
             if let Some(st) = step {
                 // step 的值被丢弃（gcc 的语义与表达式语句同），所以 void 的强制内联
                 // callee 在这一格上必须照样展开 —— 见 [`inline_discarded_call_expr`]。
-                *st = match inline_discarded_call_expr(
-                    st,
+                **st = match inline_discarded_call_expr(
+                    &*st,
                     funcs,
                     level,
                     caller_flatten,
@@ -18498,7 +18576,7 @@ fn inline_calls_in_stmt(
                 ) {
                     Some(expanded) => expanded,
                     None => inline_expr(
-                        st.clone(),
+                        (**st).clone(),
                         funcs,
                         level,
                         caller_flatten,
@@ -18610,9 +18688,10 @@ fn inline_calls_in_stmt(
         // `asm goto("…" : : "r"(ai(x)) : : lab)` 里的 `__always_inline` 调用留在
         // 产物里。矩阵把「asm goto 操作数」列为位置维度，这里与 `Stmt::Expr`
         // 同口径下探。闸门与 同一把，关着时逐字回到旧行为。
-        Stmt::AsmGoto {
-            outputs, inputs, ..
-        } if inline_expr_static_enabled() => {
+        Stmt::AsmGoto { data, .. } if inline_expr_static_enabled() => {
+            let crate::ast::AsmGotoPayload {
+                outputs, inputs, ..
+            } = &mut **data;
             for e in outputs.iter_mut().chain(inputs.iter_mut()) {
                 *e = inline_expr(
                     e.clone(),
@@ -18769,8 +18848,8 @@ fn dim_is_const_foldable(e: &crate::ast::Expr) -> bool {
 fn rename_idents_in_expr(e: &mut Expr, map: &HashMap<String, String>) {
     match e {
         Expr::Ident { name, .. } => {
-            if let Some(new) = map.get(&name.name) {
-                name.name = new.clone();
+            if let Some(new) = map.get(name.name.as_str()) {
+                name.name = new.clone().into();
             }
         },
         Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } => {
@@ -18810,7 +18889,8 @@ fn rename_idents_in_expr(e: &mut Expr, map: &HashMap<String, String>) {
             rename_idents_in_expr(r, map);
         },
         Expr::VaArg { ap, .. } => rename_idents_in_expr(ap, map),
-        Expr::Offsetof { indices, .. } => {
+        Expr::Offsetof { data, .. } => {
+            let crate::ast::OffsetofPayload { indices, .. } = &mut **data;
             for i in indices {
                 rename_idents_in_expr(i, map);
             }
@@ -18820,7 +18900,7 @@ fn rename_idents_in_expr(e: &mut Expr, map: &HashMap<String, String>) {
                 match it {
                     InitItem::Expr(x) => rename_idents_in_expr(x, map),
                     InitItem::Designated { value, designator } => {
-                        if let crate::ast::Designator::Index(idx) = designator {
+                        if let crate::ast::Designator::Index(idx) = designator.as_mut() {
                             rename_idents_in_expr(idx, map);
                         }
                         rename_idents_in_expr(value, map);
@@ -18828,9 +18908,10 @@ fn rename_idents_in_expr(e: &mut Expr, map: &HashMap<String, String>) {
                 }
             }
         },
-        Expr::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &mut **data;
             for o in outputs {
                 rename_idents_in_expr(o, map);
             }
@@ -18885,9 +18966,10 @@ fn rename_idents_in_stmt(s: &mut Stmt, map: &HashMap<String, String>) {
         // 内联汇编语句的操作数表达式必须跟着改名：`asm` 的输入/输出都是普通 C 表达式，
         // callee 形参被重命名成 `__inlN_...` 后，操作数还读旧名字就会读到 caller 的
         // 同名变量（或一个不存在的名字）。
-        Stmt::AsmGoto {
-            outputs, inputs, ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs, inputs, ..
+            } = &mut **data;
             for e in outputs.iter_mut().chain(inputs.iter_mut()) {
                 rename_idents_in_expr(e, map);
             }
@@ -18958,7 +19040,7 @@ pub(crate) fn plain_var_decl(
     VarDecl {
         ty,
         name: Ident {
-            name,
+            name: name.into(),
             span: span.clone(),
         },
         init,
@@ -19180,7 +19262,7 @@ fn asm_names_in_item(item: &BlockItem, out: &mut std::collections::HashSet<Strin
 
 fn asm_names_in_stmt(s: &Stmt, out: &mut std::collections::HashSet<String>) {
     match s {
-        Stmt::AsmGoto { asm_str, .. } => push_asm_idents(asm_str, out),
+        Stmt::AsmGoto { data, .. } => push_asm_idents(&data.asm_str, out),
         Stmt::Expr { e, .. } | Stmt::Return { val: Some(e), .. } => asm_names_in_expr(e, out),
         Stmt::If {
             cond, then_, else_, ..
@@ -19234,13 +19316,13 @@ fn asm_names_in_stmt(s: &Stmt, out: &mut std::collections::HashSet<String>) {
 }
 
 fn asm_names_in_expr(e: &Expr, out: &mut std::collections::HashSet<String>) {
-    if let Expr::AsmExpr {
-        asm_str,
-        outputs,
-        inputs,
-        ..
-    } = e
-    {
+    if let Expr::AsmExpr { data, .. } = e {
+        let crate::ast::AsmPayload {
+            asm_str,
+            outputs,
+            inputs,
+            ..
+        } = &**data;
         push_asm_idents(asm_str, out);
         for x in outputs.iter().chain(inputs.iter()) {
             asm_names_in_expr(x, out);
@@ -19382,12 +19464,13 @@ fn scan_stmt(s: &Stmt, acc: &mut InlineScan) {
         // 内联后才退化成 `&全局变量` 这种链接期常量，不内联就落成寄存器，模板里的
         // `.long %c0 + %c1 - .` 变成指向寄存器名的野重定位（`__jump_table`/`.altinstructions`
         // 条目整片坏掉，要到 objtool 才暴露）。操作数仍是普通 C 表达式，照常扫调用。
-        Stmt::AsmGoto {
-            outputs,
-            inputs,
-            input_constraints,
-            ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs,
+                inputs,
+                input_constraints,
+                ..
+            } = &**data;
             note_asm_operand_roots(outputs, inputs, input_constraints, acc);
             for e in outputs.iter().chain(inputs.iter()) {
                 scan_expr(e, acc);
@@ -19491,12 +19574,13 @@ fn scan_expr(e: &Expr, acc: &mut InlineScan) {
         // 永远不内联：它的 `"i" (p)` 只有展开后才是 `&全局变量` 这种链接期常量，不展开就
         // 只能拿到寄存器，`%c1` 被换成空串 ⇒ 编出语义错且不报错的 `leaq (%rip), %rax`。
         // 仍不接 `asm goto` 标签引用：那条由 `Stmt::AsmGoto` 自己那一臂管，标签改名在那里做。
-        Expr::AsmExpr {
-            outputs,
-            inputs,
-            input_constraints,
-            ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs,
+                inputs,
+                input_constraints,
+                ..
+            } = &**data;
             note_asm_operand_roots(outputs, inputs, input_constraints, acc);
             for e in outputs.iter().chain(inputs.iter()) {
                 scan_expr(e, acc);
@@ -19514,7 +19598,7 @@ fn scan_expr(e: &Expr, acc: &mut InlineScan) {
                 let retaddr0 = name.name == "__builtin_return_address"
                     && matches!(args.first(), Some(Expr::Int { v: 0, .. }));
                 if !retaddr0 {
-                    acc.calls.push(name.name.clone());
+                    acc.calls.push(name.name.to_string());
                 }
             } else {
                 // 函数指针与被计算的 callee：本身也要扫（里面可能有调用）。
@@ -19570,7 +19654,7 @@ fn scan_expr(e: &Expr, acc: &mut InlineScan) {
                 match it {
                     InitItem::Expr(x) => scan_expr(x, acc),
                     InitItem::Designated { value, designator } => {
-                        if let crate::ast::Designator::Index(idx) = designator {
+                        if let crate::ast::Designator::Index(idx) = &**designator {
                             scan_expr(idx, acc);
                         }
                         scan_expr(value, acc);
@@ -19580,7 +19664,8 @@ fn scan_expr(e: &Expr, acc: &mut InlineScan) {
         },
         // `offsetof(T, a[i])` 的下标表达式在编译期不参与求值，但可能有副作用，
         // 而 designator 里的表达式也不影响「调了谁」的结论，扫一下不算漏。
-        Expr::Offsetof { indices, .. } => {
+        Expr::Offsetof { data, .. } => {
+            let crate::ast::OffsetofPayload { indices, .. } = &**data;
             for i in indices {
                 scan_expr(i, acc);
             }
@@ -19644,8 +19729,8 @@ fn stmt_jumps_out(s: &Stmt) -> bool {
             ..
         } => {
             init.as_ref().map(|i| stmt_jumps_out(i)).unwrap_or(false)
-                || cond.as_ref().map(expr_jumps_out).unwrap_or(false)
-                || step.as_ref().map(expr_jumps_out).unwrap_or(false)
+                || cond.as_deref().map(expr_jumps_out).unwrap_or(false)
+                || step.as_deref().map(expr_jumps_out).unwrap_or(false)
                 || stmt_jumps_out(body)
         },
         Stmt::Block { b, .. } => stmt_expr_jumps_out(&b.items),
@@ -19717,9 +19802,10 @@ pub(crate) fn visit_expr_stmtexprs<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a [Block
             visit_expr_stmtexprs(then_, f);
             visit_expr_stmtexprs(else_, f);
         },
-        Expr::AsmExpr {
-            inputs, outputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                inputs, outputs, ..
+            } = &**data;
             for o in inputs.iter().chain(outputs.iter()) {
                 visit_expr_stmtexprs(o, f);
             }
@@ -19841,11 +19927,11 @@ const INLINE_SPLICE_BLOCKING_BUILTINS: &[&str] = &[
 fn prefix_labels_in_stmt(s: &mut Stmt, prefix: &str) {
     match s {
         Stmt::Label { name, stmt, .. } => {
-            name.name = format!("{}{}", prefix, name.name);
+            name.name = format!("{}{}", prefix, name.name).into();
             prefix_labels_in_stmt(stmt, prefix);
         },
         Stmt::Goto { target, .. } => {
-            target.name = format!("{}{}", prefix, target.name);
+            target.name = format!("{}{}", prefix, target.name).into();
         },
         Stmt::If { then_, else_, .. } => {
             prefix_labels_in_stmt(then_, prefix);
@@ -19887,14 +19973,15 @@ fn prefix_labels_in_stmt(s: &mut Stmt, prefix: &str) {
         // 替换按新名去找旧名文本，模板里剩下没人认领的 `%l[l_yes]` —— 展开出来的
         // 汇编直接引用一个不存在的标签。文本匹配带完整 `]` 收尾，不会误伤同名前缀
         // （`l_yes` 与 `l_yes_all` 各自只匹配自己那一种写法）。
-        Stmt::AsmGoto {
-            asm_str,
-            goto_labels,
-            ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                asm_str,
+                goto_labels,
+                ..
+            } = &mut **data;
             for label in goto_labels.iter_mut() {
-                let old = label.name.clone();
-                label.name = format!("{}{}", prefix, old);
+                let old = label.name.to_string();
+                label.name = format!("{}{}", prefix, old).into();
                 *asm_str = asm_str
                     .replace(&format!("%l[{}]", old), &format!("%l[{}]", label.name))
                     .replace(&format!("%c[{}]", old), &format!("%c[{}]", label.name));
@@ -19969,7 +20056,7 @@ fn const_foldable_init(v: &VarDecl) -> Option<Expr> {
 /// 指针值本身没变，读 `p` 仍然可以代回实参。
 fn ident_root_name(e: &Expr) -> Option<String> {
     match e {
-        Expr::Ident { name, .. } => Some(name.name.clone()),
+        Expr::Ident { name, .. } => Some(name.name.to_string()),
         _ => None,
     }
 }
@@ -20047,7 +20134,8 @@ fn collect_cand_writes_expr(
         | Expr::AlignofExpr { e: x, .. } => collect_cand_writes_expr(x, cands, out),
         Expr::Member { expr, .. } => collect_cand_writes_expr(expr, cands, out),
         Expr::VaArg { ap, .. } => collect_cand_writes_expr(ap, cands, out),
-        Expr::Offsetof { indices, .. } => {
+        Expr::Offsetof { data, .. } => {
+            let crate::ast::OffsetofPayload { indices, .. } = &**data;
             for i in indices {
                 collect_cand_writes_expr(i, cands, out);
             }
@@ -20057,7 +20145,7 @@ fn collect_cand_writes_expr(
                 match it {
                     InitItem::Expr(x) => collect_cand_writes_expr(x, cands, out),
                     InitItem::Designated { value, designator } => {
-                        if let crate::ast::Designator::Index(idx) = designator {
+                        if let crate::ast::Designator::Index(idx) = &**designator {
                             collect_cand_writes_expr(idx, cands, out);
                         }
                         collect_cand_writes_expr(value, cands, out);
@@ -20065,12 +20153,13 @@ fn collect_cand_writes_expr(
                 }
             }
         },
-        Expr::AsmExpr {
-            outputs,
-            output_constraints,
-            inputs,
-            ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs,
+                output_constraints,
+                inputs,
+                ..
+            } = &**data;
             // 表达式位置的 asm 同样要回写输出操作数（与语句版同口径）。
             for (o, c) in outputs.iter().zip(output_constraints.iter()) {
                 if !c.is_empty() {
@@ -20112,12 +20201,13 @@ fn collect_cand_writes_stmt(
     out: &mut std::collections::HashSet<String>,
 ) {
     match s {
-        Stmt::AsmGoto {
-            outputs,
-            inputs,
-            output_constraints,
-            ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs,
+                inputs,
+                output_constraints,
+                ..
+            } = &**data;
             // asm 的输出操作数一律是写（`=`/`+`/匹配约束都要回写）。
             for (o, c) in outputs.iter().zip(output_constraints.iter()) {
                 if !c.is_empty() {
@@ -20246,7 +20336,7 @@ fn subst_cand_reads_expr_impl<C: CandInit>(
         Expr::Ident { name, .. } => {
             if lvalue_ok {
                 if let (Some(init), false) =
-                    (cands.cand_init(&name.name), dirty.contains(&name.name))
+                    (cands.cand_init(&name.name), dirty.contains(name.name.as_str()))
                 {
                     *e = init.clone();
                 }
@@ -20318,12 +20408,13 @@ fn subst_asm_immediate_ops_in_expr(
     dirty: &mut std::collections::HashSet<String>,
 ) {
     match e {
-        Expr::AsmExpr {
-            inputs,
-            input_constraints,
-            outputs,
-            ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                inputs,
+                input_constraints,
+                outputs,
+                ..
+            } = &mut **data;
             for (op, c) in inputs.iter_mut().zip(input_constraints.iter()) {
                 if crate::codegen::shared::asm_constraints::constraint_is_immediate_only(c) {
                     subst_cand_reads_expr(op, cands, dirty);
@@ -20383,7 +20474,8 @@ fn subst_asm_immediate_ops_in_expr(
             }
         },
         Expr::VaArg { ap, .. } => subst_asm_immediate_ops_in_expr(ap, cands, dirty),
-        Expr::Offsetof { indices, .. } => {
+        Expr::Offsetof { data, .. } => {
+            let crate::ast::OffsetofPayload { indices, .. } = &mut **data;
             for idx in indices {
                 subst_asm_immediate_ops_in_expr(idx, cands, dirty);
             }
@@ -20405,13 +20497,14 @@ fn subst_cand_reads_stmt(
     dirty: &mut std::collections::HashSet<String>,
 ) {
     match s {
-        Stmt::AsmGoto {
-            outputs,
-            output_constraints,
-            inputs,
-            input_constraints,
-            ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs,
+                output_constraints,
+                inputs,
+                input_constraints,
+                ..
+            } = &mut **data;
             for (op, c) in inputs.iter_mut().zip(input_constraints.iter()) {
                 if crate::codegen::shared::asm_constraints::constraint_is_immediate_only(c) {
                     subst_cand_reads_expr(op, cands, dirty);
@@ -20618,24 +20711,24 @@ fn subst_cand_reads_items(
                         return None;
                     }
                     match &v.init {
-                        Some(Expr::Ident { name: n, .. }) if !dirty.contains(&n.name) => {
-                            cands.get(&n.name).map(|c| c.init.clone())
+                        Some(Expr::Ident { name: n, .. }) if !dirty.contains(n.name.as_str()) => {
+                            cands.get(n.name.as_str()).map(|c| c.init.clone())
                         },
                         _ => None,
                     }
                 });
                 if let Some(init) = init {
-                    let name = v.name.name.clone();
-                    if cands.contains_key(&name) {
+                    let name = v.name.name.to_string();
+                    if cands.contains_key(name.as_str()) {
                         // 遮蔽：两个不同对象共用一个名字，按名字替换分不开 ⇒ 失败关闭。
-                        cands.remove(&name);
-                        dirty.insert(name);
-                    } else if !dirty.contains(&name) {
+                        cands.remove(name.as_str());
+                        dirty.insert(name.to_string());
+                    } else if !dirty.contains(name.as_str()) {
                         // 声明带 `const` 的对象不会因为「取过地址」变成可变量，
                         // 判据见 [`Cand::is_const`]。
                         let is_const = v.quals.is_const();
-                        cands.insert(name.clone(), Cand { init, is_const });
-                        pushed.push(name);
+                        cands.insert(name.to_string(), Cand { init, is_const });
+                        pushed.push(name.to_string());
                     }
                 }
                 if let Some(e) = &mut v.init {
@@ -20742,11 +20835,11 @@ fn drop_dead_inline_temps(items: &mut Vec<BlockItem>) {
             if crate::semantics::expr_has_side_effects(init) {
                 continue;
             }
-            let name = v.name.name.clone();
+            let name = v.name.name.to_string();
             let used = items
                 .iter()
                 .enumerate()
-                .any(|(j, other)| j != i && item_mentions_name(other, &|n| n == name));
+                .any(|(j, other)| j != i && item_mentions_name(other, &|n| *n == *name));
             if !used {
                 victim = Some(i);
                 break;
@@ -20801,7 +20894,7 @@ fn rewrite_returns_discarded(s: &mut Stmt, end_label: &str, span: &Span) {
             let val = val.take();
             let goto = Stmt::Goto {
                 target: Ident {
-                    name: end_label.to_string(),
+                    name: end_label.to_string().into(),
                     span: span.clone(),
                 },
                 span: span.clone(),
@@ -20918,8 +21011,8 @@ fn inline_rename_items(items: &mut [BlockItem], uid: u32, seq: &mut u32, scope: 
             BlockItem::Decl(Decl::Var(v)) => {
                 *seq += 1;
                 let new = format!("__inl{}_l{}_{}", uid, v.name.name, *seq);
-                scope.entries.push((v.name.name.clone(), new.clone()));
-                v.name.name = new;
+                scope.entries.push((v.name.name.to_string(), new.clone()));
+                v.name.name = new.into();
                 // 初始化式在**新名字入栈之后**改：C 里 `int x = x;` 的初始化式看到的
                 // 就是新声明的 `x`（未初始化），与旧实现同口径。
                 if let Some(e) = &mut v.init {
@@ -21025,9 +21118,10 @@ fn inline_rename_stmt(s: &mut Stmt, uid: u32, seq: &mut u32, scope: &mut InlineS
             inline_rename_stmt(stmt, uid, seq, scope)
         },
         // asm 语句的操作数是普通 C 表达式，形参改名后必须跟着改，否则读到 caller 的同名变量。
-        Stmt::AsmGoto {
-            outputs, inputs, ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs, inputs, ..
+            } = &mut **data;
             for e in outputs.iter_mut().chain(inputs.iter_mut()) {
                 inline_rename_expr(e, uid, seq, scope);
             }
@@ -21047,7 +21141,7 @@ fn inline_rename_expr(e: &mut Expr, uid: u32, seq: &mut u32, scope: &mut InlineS
     match e {
         Expr::Ident { name, .. } => {
             if let Some(new) = scope.lookup(&name.name) {
-                name.name = new;
+                name.name = new.into();
             }
         },
         Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
@@ -21085,14 +21179,16 @@ fn inline_rename_expr(e: &mut Expr, uid: u32, seq: &mut u32, scope: &mut InlineS
             inline_rename_expr(then_, uid, seq, scope);
             inline_rename_expr(else_, uid, seq, scope);
         },
-        Expr::AsmExpr {
-            inputs, outputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                inputs, outputs, ..
+            } = &mut **data;
             for o in inputs.iter_mut().chain(outputs.iter_mut()) {
                 inline_rename_expr(o, uid, seq, scope);
             }
         },
-        Expr::Offsetof { indices, .. } => {
+        Expr::Offsetof { data, .. } => {
+            let crate::ast::OffsetofPayload { indices, .. } = &mut **data;
             for i in indices.iter_mut() {
                 inline_rename_expr(i, uid, seq, scope);
             }
@@ -21172,7 +21268,7 @@ fn call_site_shape(s: &Stmt) -> Option<(String, Vec<Expr>, Dest)> {
             } => match callee.as_ref() {
                 // 只接直接调用（`Expr::Ident`  callee）：函数指针调用的 callee 本身可能是
                 // 一个要求值的表达式，搬进临时量会改变求值次数。
-                Expr::Ident { name, .. } => Some((name.name.clone(), args.clone())),
+                Expr::Ident { name, .. } => Some((name.name.to_string(), args.clone())),
                 _ => None,
             },
             _ => None,
@@ -21340,7 +21436,7 @@ fn rewrite_returns_to_dest(
             let val = val.take();
             let goto = Stmt::Goto {
                 target: Ident {
-                    name: end_label.to_string(),
+                    name: end_label.to_string().into(),
                     span: span.clone(),
                 },
                 span: span.clone(),
@@ -21360,7 +21456,7 @@ fn rewrite_returns_to_dest(
                             op: BinOp::Add,
                             l: Box::new(Expr::Ident {
                                 name: Ident {
-                                    name: name.to_string(),
+                                    name: name.to_string().into(),
                                     span: span.clone(),
                                 },
                                 span: span.clone(),
@@ -21670,7 +21766,7 @@ fn try_static_inline_general(
     let mut used_names: HashSet<String> = HashSet::new();
     walk_block_ref(body, &mut |e| {
         if let Expr::Ident { name, .. } = e {
-            used_names.insert(name.name.clone());
+            used_names.insert(name.name.to_string());
         }
     });
     // 形参 → 临时量。不用「把实参表达式直接代入引用处」是因为参数可写（形参是
@@ -21685,10 +21781,10 @@ fn try_static_inline_general(
     let asm_written = asm_written_roots_of(body);
     for (p, a) in f.params.iter().zip(args.iter()) {
         let pname = match p.name.as_ref() {
-            Some(id) => id.name.clone(),
+            Some(id) => id.name,
             None => return false,
         };
-        if !used_names.contains(&pname) && !crate::semantics::expr_has_side_effects(a) {
+        if !used_names.contains(pname.as_str()) && !crate::semantics::expr_has_side_effects(a) {
             continue;
         }
         // 实参就是**同类型的一个左值**、且形参在体内只读不取址时，把形参
@@ -21736,35 +21832,35 @@ fn try_static_inline_general(
             if (a.ty() == p.ty || fn_designator_to_ptr)
                 && !cycle
                 && !param_written_or_addressed(body, &pname)
-                && !asm_written.iter().any(|n| n == &pname)
+                && !asm_written.iter().any(|n| **n == *pname)
             {
-                map.insert(pname, an.name.clone());
+                map.insert(pname.to_string(), an.name.to_string());
                 continue;
             }
         }
         let tmp = format!("__inl{}$_{}", uid, pname);
-        map.insert(pname, tmp.clone());
-        bind.push(BlockItem::Decl(Decl::Var(plain_var_decl(
+        map.insert(pname.to_string(), tmp.clone());
+        bind.push(BlockItem::Decl(Decl::Var(Box::new(plain_var_decl(
             p.ty.clone(),
             tmp,
             Some(a.clone()),
             &p.span,
-        ))));
+        )))));
     }
     let mut pack_values: Vec<Expr> = Vec::new();
     if variadic_pack {
         for (i, a) in args.iter().skip(f.params.len()).enumerate() {
             let tmp = format!("__inl{uid}$_va{i}");
             let ty = a.ty();
-            bind.push(BlockItem::Decl(Decl::Var(plain_var_decl(
+            bind.push(BlockItem::Decl(Decl::Var(Box::new(plain_var_decl(
                 ty.clone(),
                 tmp.clone(),
                 Some(a.clone()),
                 &rspan,
-            ))));
+            )))));
             pack_values.push(Expr::Ident {
                 name: Ident {
-                    name: tmp,
+                    name: tmp.into(),
                     span: rspan.clone(),
                 },
                 span: rspan.clone(),
@@ -21782,12 +21878,12 @@ fn try_static_inline_general(
         String::new()
     };
     if needs_rv {
-        bind.push(BlockItem::Decl(Decl::Var(plain_var_decl(
+        bind.push(BlockItem::Decl(Decl::Var(Box::new(plain_var_decl(
             f.ret_ty.clone(),
             rv_name.clone(),
             None,
             &rspan,
-        ))));
+        )))));
     }
     if !matches!(dest, Dest::ReturnValue) {
         // 值要么丢弃、要么存进结果临时量；两种都要把 `return` 改成「先做完这一步
@@ -21813,7 +21909,7 @@ fn try_static_inline_general(
         if has_exit_goto {
             moved.push(BlockItem::Stmt(Stmt::Label {
                 name: Ident {
-                    name: end_label.clone(),
+                    name: end_label.clone().into(),
                     span: rspan.clone(),
                 },
                 stmt: Box::new(Stmt::Block {
@@ -21881,7 +21977,7 @@ fn try_static_inline_general(
     let rv_ty = f.ret_ty.clone();
     let ident_of = |name: String, ty: Type| Expr::Ident {
         name: Ident {
-            name,
+            name: name.into(),
             span: rspan.clone(),
         },
         span: rspan.clone(),
@@ -21939,12 +22035,12 @@ fn try_static_inline_general(
                 }));
             } else {
                 let mid_name = format!("__inl{}$rv2", uid);
-                items.push(BlockItem::Decl(Decl::Var(plain_var_decl(
+                items.push(BlockItem::Decl(Decl::Var(Box::new(plain_var_decl(
                     ity.clone(),
                     mid_name.clone(),
                     None,
                     &rspan,
-                ))));
+                )))));
                 items.push(BlockItem::Stmt(Stmt::Expr {
                     e: assign_from(ident_of(mid_name.clone(), ity.clone()), rv_expr()),
                     span: rspan.clone(),
@@ -22057,14 +22153,14 @@ fn try_stmt_inline_call(
             e: Expr::Call { callee, args, .. },
             ..
         } => match callee.as_ref() {
-            Expr::Ident { name, .. } => (name.name.clone(), args.clone(), false),
+            Expr::Ident { name, .. } => (name.name, args.clone(), false),
             _ => return false,
         },
         Stmt::Return {
             val: Some(Expr::Call { callee, args, .. }),
             ..
         } => match callee.as_ref() {
-            Expr::Ident { name, .. } => (name.name.clone(), args.clone(), true),
+            Expr::Ident { name, .. } => (name.name, args.clone(), true),
             _ => return false,
         },
         _ => return false,
@@ -22132,7 +22228,7 @@ fn try_stmt_inline_call(
                 {
                     return false;
                 }
-                decls.push(v.clone());
+                decls.push((**v).clone());
             },
             // 类型定义无运行时副作用, 保留在展开块中
             BlockItem::Decl(Decl::Typedef { .. })
@@ -22149,8 +22245,8 @@ fn try_stmt_inline_call(
             // 一条指向寄存器名的重定位。
             // `asm goto` 不接：它的控制流目标在 callee 的作用域里，搬进 caller 需要
             // 一起搬标签，超出「只接直线性体」的不变式。
-            BlockItem::Stmt(st @ Stmt::AsmGoto { goto_labels, .. }) => {
-                if !goto_labels.is_empty() {
+            BlockItem::Stmt(st @ Stmt::AsmGoto { data, .. }) => {
+                if !data.goto_labels.is_empty() {
                     return false;
                 }
                 mid.push(st.clone());
@@ -22202,8 +22298,8 @@ fn try_stmt_inline_call(
             None => return false,
         };
         let tmp = format!("__inl{}_${}", uid, pname);
-        map.insert(pname.clone(), tmp.clone());
-        bind.push(BlockItem::Decl(Decl::Var(plain_var_decl(
+        map.insert(pname.to_string(), tmp.clone());
+        bind.push(BlockItem::Decl(Decl::Var(Box::new(plain_var_decl(
             p.ty.clone(),
             tmp,
             Some(a.clone()),
@@ -22211,13 +22307,13 @@ fn try_stmt_inline_call(
                 .as_ref()
                 .map(|i| i.span.clone())
                 .unwrap_or_else(|| rspan.clone()),
-        ))));
+        )))));
     }
     for mut v in decls {
         let new = format!("__inl{}_l{}", uid, v.name.name);
-        map.insert(v.name.name.clone(), new.clone());
-        v.name.name = new;
-        items.push(BlockItem::Decl(Decl::Var(v)));
+        map.insert(v.name.name.to_string(), new.clone());
+        v.name.name = new.into();
+        items.push(BlockItem::Decl(Decl::Var(Box::new(v))));
     }
     for st in mid {
         items.push(BlockItem::Stmt(st));
@@ -22392,9 +22488,9 @@ fn subst_params_mut(
         return;
     }
     if let Expr::Ident { name, .. } = e {
-        let nm = name.name.clone();
+        let nm = name.name.to_string();
         if !ctx.shadows.iter().any(|s| s.contains(&nm)) {
-            if let Some((_, arg)) = params.iter().find(|(n, _)| *n == nm) {
+            if let Some((_, arg)) = params.iter().find(|(n, _)| **n == *nm) {
                 if ctx.in_addr || ctx.in_asm_write {
                     // `&形参` 与 `asm` 会写/取址的操作数 —— 换成实参表达式会把「被调方的
                     // 局部」变成「调用者对象的地址」，被调方写回就是越界改人。
@@ -22522,12 +22618,13 @@ fn subst_params_mut(
                 }
             }
         },
-        Expr::AsmExpr {
-            inputs,
-            outputs,
-            input_constraints,
-            ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                inputs,
+                outputs,
+                input_constraints,
+                ..
+            } = &mut **data;
             // 操作数位置：输出操作数恒写；输入操作数只有允许内存形式时才算取址。
             // 两种都要让形参保留一份独立副本（[`SubstCtx::in_asm_write`]）。
             let outer = ctx.in_asm_write;
@@ -22544,7 +22641,8 @@ fn subst_params_mut(
             }
             ctx.in_asm_write = outer;
         },
-        Expr::Offsetof { indices, .. } => {
+        Expr::Offsetof { data, .. } => {
+            let crate::ast::OffsetofPayload { indices, .. } = &mut **data;
             for x in indices.iter_mut() {
                 subst_params_mut(x, params, pack_args, ctx);
             }
@@ -22577,7 +22675,7 @@ fn subst_params_mut(
 fn collect_block_decl_names(items: &[BlockItem], out: &mut Vec<String>) {
     for it in items {
         if let BlockItem::Decl(Decl::Var(v)) = it {
-            out.push(v.name.name.clone());
+            out.push(v.name.name.to_string());
         }
     }
 }
@@ -22782,7 +22880,7 @@ fn bind_inline_params(f: &FuncDecl, args: &[Expr]) -> Vec<(String, Expr)> {
         .zip(args.iter())
         .filter_map(|(p, a)| {
             let id = p.name.as_ref()?;
-            Some((id.name.clone(), cast_to_declared_ty(a.clone(), &p.ty, p.span.clone())))
+            Some((id.name.to_string(), cast_to_declared_ty(a.clone(), &p.ty, p.span.clone())))
         })
         .collect()
 }
@@ -23367,31 +23465,35 @@ fn inline_expr(
         // `intel_guc_engine_usage_record_map`）：`ilog2(engine->logical_mask)` 选出的
         // `__ilog2_u32`（`include/linux/log2.h:20` 的 `static __always_inline`）留在产物里
         // 成了外部引用，而 gcc 全内联、一个引用都不发。
-        Expr::Offsetof {
-            ty,
-            member,
-            indices,
-            span,
-            result_ty,
-        } => Expr::Offsetof {
-            ty,
-            member,
-            indices: indices
-                .into_iter()
-                .map(|ix| {
-                    Box::new(inline_expr(
-                        *ix,
-                        funcs,
-                        level,
-                        caller_flatten,
-                        caller_is_hot,
-                        fenv_access,
-                        depth,
-                    ))
-                })
-                .collect(),
-            span,
-            result_ty,
+        Expr::Offsetof { ty, data, span } => {
+            let crate::ast::OffsetofPayload {
+                member,
+                indices,
+                result_ty,
+                ..
+            } = &*data;
+            Expr::Offsetof {
+                ty,
+                data: Box::new(crate::ast::OffsetofPayload {
+                    member: member.clone(),
+                    indices: indices
+                        .iter()
+                        .map(|ix| {
+                            Box::new(inline_expr(
+                                (**ix).clone(),
+                                funcs,
+                                level,
+                                caller_flatten,
+                                caller_is_hot,
+                                fenv_access,
+                                depth,
+                            ))
+                        })
+                        .collect(),
+                    result_ty: result_ty.clone(),
+                }),
+                span,
+            }
         },
         Expr::Member {
             expr: base,
@@ -23551,19 +23653,18 @@ fn inline_expr(
         // 闸门与 同一把：表达式位置普通 `static inline` 的开关。关着时本臂原样
         // 返回 ——的逐字节对照必须与旧二进制完全一致，不能靠「这里本来
         // 就没有该展开的调用」这种偶然事实。
-        Expr::AsmExpr {
-            asm_str,
-            outputs,
-            output_names,
-            output_constraints,
-            inputs,
-            input_names,
-            input_constraints,
-            clobbers,
-            volatile,
-            span,
-            ty,
-        } if inline_expr_static_enabled() => {
+        Expr::AsmExpr { data, span, ty } if inline_expr_static_enabled() => {
+            let crate::ast::AsmPayload {
+                asm_str,
+                outputs,
+                output_names,
+                output_constraints,
+                inputs,
+                input_names,
+                input_constraints,
+                clobbers,
+                volatile,
+            } = *data;
             let walk = |v: Vec<Expr>| -> Vec<Expr> {
                 v.into_iter()
                     .map(|x| {
@@ -23580,15 +23681,17 @@ fn inline_expr(
                     .collect()
             };
             Expr::AsmExpr {
-                asm_str,
-                outputs: walk(outputs),
-                output_names,
-                output_constraints,
-                inputs: walk(inputs),
-                input_names,
-                input_constraints,
-                clobbers,
-                volatile,
+                data: Box::new(crate::ast::AsmPayload {
+                    asm_str,
+                    outputs: walk(outputs),
+                    output_names,
+                    output_constraints,
+                    inputs: walk(inputs),
+                    input_names,
+                    input_constraints,
+                    clobbers,
+                    volatile,
+                }),
                 span,
                 ty,
             }
@@ -24556,7 +24659,13 @@ mod tests {
             for i in 0..64 {
                 let next = ty.clone();
                 let fields = std::sync::Arc::new(vec![field("a", next.clone()), field("b", next)]);
-                ty = Type::Struct(format!("l{i}"), fields, 8, false, false);
+                ty = Type::Struct(
+                    crate::symbol::Sym::intern(&format!("l{i}")),
+                    fields,
+                    8,
+                    false,
+                    false,
+                );
             }
             ty
         }
@@ -24582,7 +24691,7 @@ mod tests {
     #[test]
     fn o2_folds_constant_if() {
         let prog = Program {
-            decls: vec![Decl::Func(FuncDecl {
+            decls: vec![Decl::Func(Box::new(FuncDecl {
                 ret_ty: int_ty(),
                 name: Ident {
                     name: "main".into(),
@@ -24665,7 +24774,7 @@ mod tests {
                 format_arg_idx: None,
                 is_nodiscard: false,
                 asm_label: None,
-            })],
+            }))],
             fenv_access: false,
             fp_contract: false,
             cx_limited_range: false,
@@ -24716,7 +24825,7 @@ mod tests {
     #[test]
     fn o2_preserves_goto_label_after_return() {
         let prog = Program {
-            decls: vec![Decl::Func(FuncDecl {
+            decls: vec![Decl::Func(Box::new(FuncDecl {
                 ret_ty: int_ty(),
                 name: Ident {
                     name: "f".into(),
@@ -24826,7 +24935,7 @@ mod tests {
                 format_arg_idx: None,
                 is_nodiscard: false,
                 asm_label: None,
-            })],
+            }))],
             fenv_access: false,
             fp_contract: false,
             cx_limited_range: false,
@@ -24991,7 +25100,7 @@ mod tests {
             span: span.clone(),
             ty: int.clone(),
         };
-        let sq = Decl::Func(FuncDecl {
+        let sq = Decl::Func(Box::new(FuncDecl {
             ret_ty: int.clone(),
             name: Ident {
                 name: "sq".into(),
@@ -25077,8 +25186,8 @@ mod tests {
             format_arg_idx: None,
             is_nodiscard: false,
             asm_label: None,
-        });
-        let main_fn = Decl::Func(FuncDecl {
+        }));
+        let main_fn = Decl::Func(Box::new(FuncDecl {
             ret_ty: int.clone(),
             name: Ident {
                 name: "main".into(),
@@ -25164,7 +25273,7 @@ mod tests {
             format_arg_idx: None,
             is_nodiscard: false,
             asm_label: None,
-        });
+        }));
         let prog = Program {
             decls: vec![sq, main_fn],
             fenv_access: false,
@@ -25199,7 +25308,7 @@ mod tests {
         // 常量分支折叠不能丢弃它 (否则 codegen unresolved label 崩溃)。
         let span = Span::point("t.c", 1, 1);
         let int = int_ty();
-        let func = Decl::Func(FuncDecl {
+        let func = Decl::Func(Box::new(FuncDecl {
             ret_ty: int.clone(),
             name: Ident {
                 name: "f".into(),
@@ -25295,7 +25404,7 @@ mod tests {
             format_arg_idx: None,
             is_nodiscard: false,
             asm_label: None,
-        });
+        }));
         let prog = Program {
             decls: vec![func],
             fenv_access: false,

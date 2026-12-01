@@ -1,0 +1,17 @@
+TOTAL calls=4920143 bytes=584459057 frees=4673809 reallocs=246353
+  <=      16  calls=     2625181 bytes=      15846825
+  <=      32  calls=      744210 bytes=      18179700
+  <=      64  calls=      945039 bytes=      51004027
+  <=     128  calls=      186965 bytes=      19395483
+  <=     256  calls=      105557 bytes=      20006279
+  <=     512  calls=      161824 bytes=      48208264
+  <=    1024  calls=       92237 bytes=      59076740
+  <=    2048  calls=       19054 bytes=      23595271
+  <=    4096  calls=       36557 bytes=     101966775
+  <=    8192  calls=        2437 bytes=      13436582
+  <=   16384  calls=         628 bytes=       6606834
+  <=   32768  calls=         233 bytes=       4930465
+  <=   65536  calls=          73 bytes=       3223908
+  <=  131072  calls=          41 bytes=       3799040
+  <= 1048576  calls=          72 bytes=      32543004
+  <=999999999  calls=          36 bytes=     162643956

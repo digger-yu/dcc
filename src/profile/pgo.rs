@@ -801,8 +801,8 @@ fn collect_runtime_sites(prog: &Program) -> Vec<PgoSite> {
         if let Decl::Func(f) = d {
             if f.body.is_some() {
                 sites.push(PgoSite {
-                    func: f.name.name.clone(),
-                    file: f.span.file.to_string(),
+                    func: f.name.name.to_string(),
+                    file: f.span.file().to_string(),
                     line: f.span.line,
                 });
             }
@@ -1120,7 +1120,7 @@ mod tests {
         use crate::ast::{Block, BlockItem, Decl, Expr, FuncDecl, Ident, Program, Stmt, Type};
         let span = crate::diagnostics::Span::point("v.c", 1, 0);
         let mut prog = Program {
-            decls: vec![Decl::Func(FuncDecl {
+            decls: vec![Decl::Func(Box::new(FuncDecl {
                 name: Ident {
                     name: "main".into(),
                     span: span.clone(),
@@ -1187,7 +1187,7 @@ mod tests {
                 alias_name: None,
                 visibility: None,
                 asm_label: None,
-            })],
+            }))],
             fenv_access: false,
             fp_contract: false,
             cx_limited_range: false,
@@ -1241,7 +1241,7 @@ mod tests {
             })],
             span: span_zero.clone(),
         };
-        prog.decls.push(Decl::Func(FuncDecl {
+        prog.decls.push(Decl::Func(Box::new(FuncDecl {
             name: Ident {
                 name: "foo".into(),
                 span: span_zero.clone(),
@@ -1305,7 +1305,7 @@ mod tests {
             alias_name: None,
             visibility: None,
             asm_label: None,
-        }));
+        })));
         // 旧 body 顶部是 return 0, 跑 instrument 后应变为
         // call __dcc_pgo_count_fn(0)  +  return 0
         let cfg = PgoConfig {
@@ -1366,7 +1366,7 @@ mod tests {
             })],
             span: span_zero.clone(),
         };
-        prog.decls.push(Decl::Func(FuncDecl {
+        prog.decls.push(Decl::Func(Box::new(FuncDecl {
             name: Ident {
                 name: "foo".into(),
                 span: span_zero.clone(),
@@ -1430,7 +1430,7 @@ mod tests {
             alias_name: None,
             visibility: None,
             asm_label: None,
-        }));
+        })));
         let cfg = PgoConfig {
             generate: false,
             value_sampling: false,
@@ -1572,7 +1572,7 @@ mod tests {
         use crate::ast::{Block, Decl, FuncDecl, Ident, Program, Type};
         let span = crate::diagnostics::Span::point("rt.c", 3, 0);
         let prog = Program {
-            decls: vec![Decl::Func(FuncDecl {
+            decls: vec![Decl::Func(Box::new(FuncDecl {
                 name: Ident {
                     name: "sampled".into(),
                     span: span.clone(),
@@ -1639,7 +1639,7 @@ mod tests {
                 alias_name: None,
                 visibility: None,
                 asm_label: None,
-            })],
+            }))],
             fenv_access: false,
             fp_contract: false,
             cx_limited_range: false,

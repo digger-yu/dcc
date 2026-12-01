@@ -90,15 +90,15 @@ struct BodyFacts {
     escape_params: BTreeSet<usize>,
     opaque_store: bool,
     calls: Vec<CallSite>,
-    addr_of_counts: HashMap<String, usize>,
-    object_writes: HashMap<String, usize>,
-    local_decl_counts: HashMap<String, usize>,
+    addr_of_counts: HashMap<crate::symbol::Sym, usize>,
+    object_writes: HashMap<crate::symbol::Sym, usize>,
+    local_decl_counts: HashMap<crate::symbol::Sym, usize>,
     /// 出现在任一 `asm` 操作数子树里的**全部**具名对象。
     ///
     /// 为什么需要单独一张表：`"m"`/`"=m"`/`"+m"` 这类内存约束把对象的**地址**直接交给
     /// 未知代码，而 AST 上根本没有 `&` —— `addr_of_counts` 看不见它。没有这张表，
     /// 「从不被取址 ⇒ 值必定」那条捷径就会对 asm 输错 `__builtin_constant_p`。
-    asm_named: BTreeSet<String>,
+    asm_named: BTreeSet<crate::symbol::Sym>,
 }
 
 /// 这个名字是内联器造出来的临时量（`__inl<N>$<形参>`、`__inl<N>$rv`、
@@ -146,7 +146,7 @@ fn is_int_scalar(ty: &Type) -> bool {
 fn ptr_prov(e: &Expr, params: &HashMap<String, usize>) -> Prov {
     match e {
         Expr::Ident { name, .. } => params
-            .get(&name.name)
+            .get(name.name.as_str())
             .copied()
             .map(Prov::Param)
             .unwrap_or(Prov::Unknown),
@@ -234,7 +234,7 @@ fn note(ctx: Ctx, prov: Prov, facts: &mut BodyFacts) {
 fn collect_asm_ident_names(e: &Expr, facts: &mut BodyFacts) {
     match e {
         Expr::Ident { name, .. } => {
-            facts.asm_named.insert(name.name.clone());
+            facts.asm_named.insert(name.name);
         },
         Expr::Member { expr, .. }
         | Expr::Index { arr: expr, .. }
@@ -275,7 +275,7 @@ fn collect_asm_ident_names(e: &Expr, facts: &mut BodyFacts) {
 fn note_object_write(l: &Expr, facts: &mut BodyFacts) {
     match l {
         Expr::Ident { name, .. } => {
-            *facts.object_writes.entry(name.name.clone()).or_insert(0) += 1;
+            *facts.object_writes.entry(name.name).or_insert(0) += 1;
         },
         Expr::Member {
             expr,
@@ -308,12 +308,12 @@ fn scan_expr(e: &Expr, ctx: Ctx, params: &HashMap<String, usize>, facts: &mut Bo
     match e {
         Expr::AddrOf { e: inner, .. } => {
             if let Expr::Ident { name, .. } = inner.as_ref() {
-                *facts.addr_of_counts.entry(name.name.clone()).or_insert(0) += 1;
+                *facts.addr_of_counts.entry(name.name).or_insert(0) += 1;
                 // 取形参的地址 ⇒ 形参指针可被改指向 ⇒ 保守记 opaque。
-                if params.contains_key(&name.name) {
+                if params.contains_key(name.name.as_str()) {
                     facts.opaque_store = true;
                     // 形参地址流出, 之后任何未知指针都可能拿到它 ⇒ 逃逸。
-                    if let Some(j) = params.get(&name.name) {
+                    if let Some(j) = params.get(name.name.as_str()) {
                         facts.escape_params.insert(*j);
                     }
                 }
@@ -398,9 +398,10 @@ fn scan_expr(e: &Expr, ctx: Ctx, params: &HashMap<String, usize>, facts: &mut Bo
             scan_expr(inner, Ctx::Value, params, facts);
         },
         Expr::VaArg { ap, .. } => scan_expr(ap, Ctx::Value, params, facts),
-        Expr::AsmExpr {
-            inputs, outputs, ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                inputs, outputs, ..
+            } = &**data;
             // asm 输入/输出都是"指针/值逃逸点": 输出视为 Store (note 会同时记
             // mod+escape), 输入保守记 opaque; 输入里的形参派生指针同样可能
             // 被 asm 存到任何地方 ⇒ 记 escape。
@@ -450,7 +451,7 @@ fn scan_init_item(
 
 fn scan_call(callee: &Expr, args: &[Expr], params: &HashMap<String, usize>, facts: &mut BodyFacts) {
     let callee_name = match callee {
-        Expr::Ident { name, .. } => Some(name.name.clone()),
+        Expr::Ident { name, .. } => Some(name.name.to_string()),
         _ => None,
     };
     let mut site = CallSite {
@@ -464,7 +465,7 @@ fn scan_call(callee: &Expr, args: &[Expr], params: &HashMap<String, usize>, fact
         };
         let addr_name = match a {
             Expr::AddrOf { e, .. } => match e.as_ref() {
-                Expr::Ident { name, .. } => Some(name.name.clone()),
+                Expr::Ident { name, .. } => Some(name.name.to_string()),
                 _ => None,
             },
             _ => None,
@@ -552,7 +553,8 @@ fn scan_stmt(s: &Stmt, params: &HashMap<String, usize>, facts: &mut BodyFacts) {
             scan_expr(object, Ctx::Value, params, facts);
             scan_expr(selector, Ctx::Value, params, facts);
         },
-        Stmt::AsmGoto { inputs, .. } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload { inputs, .. } = &**data;
             // asm 可任意写内存 ⇒ 不可归因; 递归输入以捕获嵌套调用/取址。
             facts.opaque_store = true;
             for i in inputs {
@@ -583,10 +585,7 @@ fn scan_item(it: &BlockItem, params: &HashMap<String, usize>, facts: &mut BodyFa
 fn scan_decl(d: &Decl, params: &HashMap<String, usize>, facts: &mut BodyFacts) {
     match d {
         Decl::Var(v) => {
-            *facts
-                .local_decl_counts
-                .entry(v.name.name.clone())
-                .or_insert(0) += 1;
+            *facts.local_decl_counts.entry(v.name.name).or_insert(0) += 1;
             if let Some(init) = &v.init {
                 scan_expr(init, Ctx::Store, params, facts);
             }
@@ -615,7 +614,7 @@ fn param_map(f: &FuncDecl) -> HashMap<String, usize> {
     let mut m = HashMap::new();
     for (i, p) in f.params.iter().enumerate() {
         if let Some(id) = &p.name {
-            m.insert(id.name.clone(), i);
+            m.insert(id.name.to_string(), i);
         }
     }
     m
@@ -654,11 +653,13 @@ fn compute_summaries(
     for decl in &prog.decls {
         if let Decl::Func(f) = decl {
             if is_analyzable(f) {
-                known.insert(f.name.name.clone());
-                order.push(f.name.name.clone());
-                n_params.insert(f.name.name.clone(), f.params.len());
-                param_is_ptr
-                    .insert(f.name.name.clone(), f.params.iter().map(|p| is_ptr(&p.ty)).collect());
+                known.insert(f.name.name.to_string());
+                order.push(f.name.name.to_string());
+                n_params.insert(f.name.name.to_string(), f.params.len());
+                param_is_ptr.insert(
+                    f.name.name.to_string(),
+                    f.params.iter().map(|p| is_ptr(&p.ty)).collect(),
+                );
             }
         }
     }
@@ -667,8 +668,8 @@ fn compute_summaries(
     let mut facts: HashMap<String, BodyFacts> = HashMap::new();
     for decl in &prog.decls {
         if let Decl::Func(f) = decl {
-            if known.contains(&f.name.name) {
-                facts.insert(f.name.name.clone(), scan_body(f));
+            if known.contains(f.name.name.as_str()) {
+                facts.insert(f.name.name.to_string(), scan_body(f));
             }
         }
     }
@@ -853,7 +854,7 @@ fn proven_const_locals(
     let param_names: BTreeSet<String> = f
         .params
         .iter()
-        .filter_map(|p| p.name.as_ref().map(|id| id.name.clone()))
+        .filter_map(|p| p.name.as_ref().map(|id| id.name.to_string()))
         .collect();
 
     // 先把函数里**所有**局部声明收齐（不收指针进去不行：收集器与判据必须同寿命），
@@ -894,7 +895,7 @@ fn proven_const_locals(
         // 一起被内联），两份 `({ auto ux = …; })` 带着**同一个**声明名落地，于是这条
         // 「只声明一次」一律失败、候选全丢。改为在下面的不动点里按名字分组：**同名多份
         // 声明只要全部证成同一个常量，替换依旧安全**（同值，读哪一份都一样）。
-        if param_names.contains(name) {
+        if param_names.contains(name.as_str()) {
             deny!("形参同名");
         }
         // 4. 必须有初值（能不能折到不动点那一轮里再试）.
@@ -910,17 +911,17 @@ fn proven_const_locals(
         // `__builtin_constant_p(<内联出来的局部>)` 上（实测 `mm/shmem.o` 的 9 条
         // `__compiletime_assert_NNN`），(b) 就是为它们加的：形参被内联成一个有字面量
         // 初值的局部，对 gcc 而言那次替换已经发生，所以答 1。
-        let addr = bf.addr_of_counts.get(name).copied().unwrap_or(0);
-        if bf.asm_named.contains(name) {
+        let addr = bf.addr_of_counts.get(name.as_str()).copied().unwrap_or(0);
+        if bf.asm_named.contains(name.as_str()) {
             deny!("出现在 asm 操作数里");
         }
         let isolated = addr == 0 && is_inline_generated(name);
-        let via_safe_args = addr != 0 && addr == safe.get(name).copied().unwrap_or(0);
+        let via_safe_args = addr != 0 && addr == safe.get(name.as_str()).copied().unwrap_or(0);
         if !(isolated || via_safe_args) {
             deny!("地址流出去向不明");
         }
         // 7. 从未被直接写.
-        if bf.object_writes.get(name).copied().unwrap_or(0) != 0 {
+        if bf.object_writes.get(name.as_str()).copied().unwrap_or(0) != 0 {
             deny!("被写过");
         }
         true
@@ -931,21 +932,21 @@ fn proven_const_locals(
     let mut member_proven: HashMap<String, i128> = HashMap::new();
     for v in &all_decls {
         let name = &v.name.name;
-        if param_names.contains(name)
+        if param_names.contains(name.as_str())
             || v.is_extern
             || v.quals.is_volatile()
             || v.init.is_none()
-            || bf.object_writes.get(name).copied().unwrap_or(0) != 0
-            || bf.asm_named.contains(name)
+            || bf.object_writes.get(name.as_str()).copied().unwrap_or(0) != 0
+            || bf.asm_named.contains(name.as_str())
         {
             continue;
         }
         if !matches!(v.ty, Type::Struct(..) | Type::Union(..)) {
             continue;
         }
-        let addr = bf.addr_of_counts.get(name).copied().unwrap_or(0);
+        let addr = bf.addr_of_counts.get(name.as_str()).copied().unwrap_or(0);
         let isolated = addr == 0 && is_inline_generated(name);
-        let via_safe_args = addr != 0 && addr == safe.get(name).copied().unwrap_or(0);
+        let via_safe_args = addr != 0 && addr == safe.get(name.as_str()).copied().unwrap_or(0);
         if !(isolated || via_safe_args) {
             continue;
         }
@@ -960,10 +961,12 @@ fn proven_const_locals(
         let mut positional = 0usize;
         for it in inits {
             let (field_name, value) = match it {
-                InitItem::Designated {
-                    designator: Designator::Field(id),
-                    value,
-                } => (Some(id.name.clone()), value),
+                InitItem::Designated { designator, value } => {
+                    let Designator::Field(id) = &**designator else {
+                        continue;
+                    };
+                    (Some(id.name.to_string()), value)
+                },
                 InitItem::Expr(value) => {
                     let n = fields.get(positional).map(|f| f.name.clone());
                     positional += 1;
@@ -1157,7 +1160,7 @@ fn collect_vars_in_expr<'a>(e: &'a Expr, out: &mut Vec<&'a VarDecl>) {
 fn subst_proven_locals(e: &Expr, proven: &HashMap<String, i128>) -> Expr {
     match e {
         Expr::Ident { name, ty, span } => {
-            if let Some(v) = proven.get(&name.name) {
+            if let Some(v) = proven.get(name.name.as_str()) {
                 return Expr::Int {
                     v: *v,
                     span: span.clone(),
@@ -1233,7 +1236,7 @@ fn fold_constant_p_expr(e: &mut Expr, proven: &HashMap<String, i128>) {
                     //    `__builtin_constant_p (b == 2)`, b 已证不变)。
                     // 二者皆非 ⇒ 0 (与 GCC 对"变量实参返回 0"一致, 也是 constp.c 的断言)。
                     let is_c = const_eval::is_constant_p_arg(&args[0]);
-                    let proven_local = matches!(&args[0], Expr::Ident { name: vn, .. } if proven.contains_key(&vn.name));
+                    let proven_local = matches!(&args[0], Expr::Ident { name: vn, .. } if proven.contains_key(vn.name.as_str()));
                     let proven_member = match &args[0] {
                         Expr::Member {
                             expr,
@@ -1436,7 +1439,7 @@ pub fn run(module: &mut Module, level: u8) -> HashMap<String, ModRefSummary> {
         .iter()
         .filter_map(|d| {
             if let Decl::Func(f) = d {
-                Some(f.name.name.clone())
+                Some(f.name.name.to_string())
             } else {
                 None
             }
@@ -1446,10 +1449,10 @@ pub fn run(module: &mut Module, level: u8) -> HashMap<String, ModRefSummary> {
     let mut proven_by_fn: HashMap<String, HashMap<String, i128>> = HashMap::new();
     for decl in &prog.decls {
         if let Decl::Func(f) = decl {
-            if let Some(bf) = facts.get(&f.name.name) {
+            if let Some(bf) = facts.get(f.name.name.as_str()) {
                 let p = proven_const_locals(f, bf, &summaries);
                 if !p.is_empty() {
-                    proven_by_fn.insert(f.name.name.clone(), p);
+                    proven_by_fn.insert(f.name.name.to_string(), p);
                 }
             }
         }
@@ -1461,7 +1464,7 @@ pub fn run(module: &mut Module, level: u8) -> HashMap<String, ModRefSummary> {
     let empty: HashMap<String, i128> = HashMap::new();
     for decl in &mut prog.decls {
         if let Decl::Func(f) = decl {
-            let p = proven_by_fn.get(&f.name.name).unwrap_or(&empty);
+            let p = proven_by_fn.get(f.name.name.as_str()).unwrap_or(&empty);
             if let Some(body) = &mut f.body {
                 fold_constant_p_block(body, p);
             }

@@ -31,7 +31,7 @@ fn gvn_program(prog: &mut Program, fenv_access: bool) {
         .decls
         .iter()
         .filter_map(|d| match d {
-            Decl::Var(v) if v.quals.is_volatile() => Some(v.name.name.clone()),
+            Decl::Var(v) if v.quals.is_volatile() => Some(v.name.name.to_string()),
             _ => None,
         })
         .collect();
@@ -40,7 +40,7 @@ fn gvn_program(prog: &mut Program, fenv_access: bool) {
         .decls
         .iter()
         .filter_map(|d| match d {
-            Decl::Var(v) => Some((v.name.name.clone(), v.ty.clone())),
+            Decl::Var(v) => Some((v.name.name.to_string(), v.ty.clone())),
             _ => None,
         })
         .collect();
@@ -137,7 +137,7 @@ impl ValTrack {
 fn names_in(e: &Expr, out: &mut HashSet<String>) {
     match e {
         Expr::Ident { name, .. } => {
-            out.insert(name.name.clone());
+            out.insert(name.name.to_string());
         },
         Expr::Binop { l, r, .. }
         | Expr::Assign { l, r, .. }
@@ -217,7 +217,7 @@ fn written_root(e: &Expr, out: &mut HashSet<String>) {
 fn written_root_chain(e: &Expr, out: &mut HashSet<String>) {
     match e {
         Expr::Ident { name, .. } => {
-            out.insert(name.name.clone());
+            out.insert(name.name.to_string());
         },
         Expr::Index { arr, idx, .. } => {
             written_root_chain(arr, out);
@@ -305,10 +305,10 @@ impl FnScope {
         };
         for p in &f.params {
             if let Some(n) = &p.name {
-                s.locals.insert(n.name.clone());
-                s.types.insert(n.name.clone(), p.ty.clone());
+                s.locals.insert(n.name.to_string());
+                s.types.insert(n.name.to_string(), p.ty.clone());
                 if p.quals.is_volatile() {
-                    s.volatile.insert(n.name.clone());
+                    s.volatile.insert(n.name.to_string());
                 }
             }
         }
@@ -327,7 +327,7 @@ impl FnScope {
             for p in &f.params {
                 if let Some(n) = &p.name {
                     if is_addr_taken(&n.name, body) {
-                        s.escaped.insert(n.name.clone());
+                        s.escaped.insert(n.name.to_string());
                     }
                 }
             }
@@ -343,14 +343,14 @@ fn collect_scope(b: &Block, s: &mut FnScope) {
         collect_assignments(item, &mut s.assigned, &mut HashMap::new());
         match item {
             BlockItem::Decl(Decl::Var(v)) => {
-                s.locals.insert(v.name.name.clone());
-                s.types.insert(v.name.name.clone(), v.ty.clone());
+                s.locals.insert(v.name.name.to_string());
+                s.types.insert(v.name.name.to_string(), v.ty.clone());
                 if v.quals.is_volatile() {
-                    s.volatile.insert(v.name.name.clone());
+                    s.volatile.insert(v.name.name.to_string());
                 }
                 // 数组名在表达式里等价于 `&a[0]`, 元素可经该指针被写。
                 if matches!(v.ty, Type::Array(_, _)) || is_addr_taken(&v.name.name, b) {
-                    s.escaped.insert(v.name.name.clone());
+                    s.escaped.insert(v.name.name.to_string());
                 }
             },
             BlockItem::Stmt(st) => collect_scope_stmt(st, s),
@@ -391,12 +391,12 @@ fn collect_scope_stmt(st: &Stmt, s: &mut FnScope) {
                 collect_assignments(item, &mut s.assigned, &mut HashMap::new());
                 match item {
                     BlockItem::Decl(Decl::Var(v)) => {
-                        s.locals.insert(v.name.name.clone());
-                        s.types.insert(v.name.name.clone(), v.ty.clone());
+                        s.locals.insert(v.name.name.to_string());
+                        s.types.insert(v.name.name.to_string(), v.ty.clone());
                         if v.quals.is_volatile() {
-                            s.volatile.insert(v.name.name.clone());
+                            s.volatile.insert(v.name.name.to_string());
                         }
-                        s.escaped.insert(v.name.name.clone());
+                        s.escaped.insert(v.name.name.to_string());
                     },
                     BlockItem::Stmt(st) => collect_scope_stmt(st, s),
                     BlockItem::Decl(_) => {},
@@ -550,13 +550,14 @@ fn walk_stmt_addr_of(st: &Stmt, on_root: &mut dyn FnMut(&str)) {
         | Stmt::Fallthrough { .. } => {},
         Stmt::GotoIndirect { expr, .. } => walk_expr_addr_of(expr, on_root),
         // asm goto 的操作数与普通 asm 同一处理（内存约束 = 把对象地址交出去）。
-        Stmt::AsmGoto {
-            outputs,
-            output_constraints,
-            inputs,
-            input_constraints,
-            ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs,
+                output_constraints,
+                inputs,
+                input_constraints,
+                ..
+            } = &**data;
             walk_asm_operands_addr_of(outputs, output_constraints, on_root);
             walk_asm_operands_addr_of(inputs, input_constraints, on_root);
         },
@@ -648,13 +649,14 @@ fn walk_expr_addr_of(e: &Expr, on_root: &mut dyn FnMut(&str)) {
                 }
             }
         },
-        Expr::AsmExpr {
-            outputs,
-            output_constraints,
-            inputs,
-            input_constraints,
-            ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs,
+                output_constraints,
+                inputs,
+                input_constraints,
+                ..
+            } = &**data;
             walk_asm_operands_addr_of(outputs, output_constraints, on_root);
             walk_asm_operands_addr_of(inputs, input_constraints, on_root);
         },
@@ -684,7 +686,7 @@ fn walk_expr_addr_of(e: &Expr, on_root: &mut dyn FnMut(&str)) {
 /// 表达式链上的根 Ident 名 (`a[i].x` → `a`); 链上出现 `Deref`/`->` 则无具名根。
 fn ident_root_name(e: &Expr) -> Option<String> {
     match e {
-        Expr::Ident { name, .. } => Some(name.name.clone()),
+        Expr::Ident { name, .. } => Some(name.name.to_string()),
         Expr::Index { arr, .. } => ident_root_name(arr),
         Expr::Member {
             expr: base,
@@ -749,9 +751,9 @@ fn gvn_block_impl(block: &mut Block, fenv_access: bool, scope: &FnScope, coalesc
             BlockItem::Decl(Decl::Var(v)) => {
                 // 声明本身就是一次写入: 先把旧同名条目作废 (嵌套块里的同名重声明),
                 // 再考虑把初值入表。
-                tr.kill_names(&[v.name.name.clone()].into_iter().collect());
+                tr.kill_names(&[v.name.name.to_string()].into_iter().collect());
                 if let Some(init) = &mut v.init {
-                    let name = v.name.name.clone();
+                    let name = v.name.name.to_string();
                     propagate_copies_expr(init, &tr.copies);
                     // 声明初值是一次「拷贝 + 可能的 [conv]」：只有两边表示相同时，
                     // `name` 才真的装着被编号的那个值（见 `copy_holds_numbered_value`）。
@@ -777,17 +779,17 @@ fn gvn_block_impl(block: &mut Block, fenv_access: bool, scope: &FnScope, coalesc
                                 // 隐式转换后 `name` 里装的是另一个值，不能把它登记成
                                 // 被编号表达式的住址（`short s = g0;` 那一族）。
                                 if holds {
-                                    tr.copies.insert(name, prev);
+                                    tr.copies.insert(name.to_string(), prev);
                                 }
                             } else if holds
                                 && no_conversion
                                 && !opaque
-                                && !deps.contains(&name)
+                                && !deps.contains(name.as_str())
                                 && !key_is_bare_constant(&key)
                             {
                                 // `x = x + 1` 形态不得入表: 平名字下「旧 x + 1」与「新 x」
                                 // 无法区分, 入表就等于给后面一条错误的替换。
-                                tr.avail.insert(key, (name, deps));
+                                tr.avail.insert(key, (name.to_string(), deps));
                             }
                         }
                     }
@@ -820,7 +822,7 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
                 names_in(r, &mut deps);
                 propagate_copies_expr(r, &tr.copies);
                 if let Expr::Ident { name, .. } = &**l {
-                    let target = name.name.clone();
+                    let target = name.name;
                     // 与声明那一臂同一条判据：`s = g0;`（`s` 是 `short`）写进 `s` 的是
                     // 截断后的值，不能把 `s` 登记成「`g0` 那个值现在住在 `s`」。
                     let holds = copy_holds_numbered_value(&l.ty(), &r.ty());
@@ -834,8 +836,8 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
                     // 声明类型查不到（例如匿名/未登记的名字）时保守地不登记。
                     let no_conversion = scope
                         .types
-                        .get(&target)
-                        .or_else(|| scope.global_types.get(&target))
+                        .get(target.as_str())
+                        .or_else(|| scope.global_types.get(target.as_str()))
                         .is_some_and(|t| *t == r.ty());
                     if !touches_volatile {
                         if let Some(key) = gvn_key_string(r, fenv_access) {
@@ -844,21 +846,21 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
                                 **r = ident_expr(&prev, r.ty());
                                 // 隐式转换后目标变量装的不是被编号的那个值。
                                 if holds {
-                                    tr.copies.insert(target.clone(), prev);
+                                    tr.copies.insert(target.to_string(), prev);
                                 }
                             } else if holds
                                 && no_conversion
                                 && !opaque
-                                && !deps.contains(&target)
+                                && !deps.contains(target.as_str())
                                 && !key_is_bare_constant(&key)
                             {
-                                tr.avail.insert(key, (target.clone(), deps.clone()));
+                                tr.avail.insert(key, (target.to_string(), deps.clone()));
                             }
                         }
                     }
                     // 写入目标后, 任何读过它的条目立刻作废 (顺序: 先入表再杀目标旧值,
                     // 本条自己的新条目依赖集不含 target, 上面已经拦过)。
-                    tr.kill_names(&[target].into_iter().collect());
+                    tr.kill_names(&[target.to_string()].into_iter().collect());
                     if opaque {
                         tr.kill_all();
                     }
@@ -1134,7 +1136,7 @@ fn coalesce_block(block: &mut Block, scope: &FnScope) {
         debug_assert!(committed, "commit pass must agree with the dry-run pass");
     }
     block.items.retain(
-        |item| !matches!(item, BlockItem::Decl(Decl::Var(v)) if alias.contains_key(&v.name.name)),
+        |item| !matches!(item, BlockItem::Decl(Decl::Var(v)) if alias.contains_key(v.name.name.as_str())),
     );
 }
 
@@ -1169,7 +1171,7 @@ fn collect_assignments(
 ) {
     match item {
         BlockItem::Decl(Decl::Var(v)) => {
-            *decl_counts.entry(v.name.name.clone()).or_insert(0) += 1;
+            *decl_counts.entry(v.name.name.to_string()).or_insert(0) += 1;
             if let Some(init) = &v.init {
                 collect_expr_writes(init, assigned);
             }
@@ -1360,9 +1362,9 @@ fn rewrite_stmt_aliases(s: &mut Stmt, alias: &HashMap<String, String>, commit: b
 fn rewrite_expr_aliases(e: &mut Expr, alias: &HashMap<String, String>, commit: bool) -> bool {
     match e {
         Expr::Ident { name, .. } => {
-            if let Some(target) = alias.get(&name.name) {
+            if let Some(target) = alias.get(name.name.as_str()) {
                 if commit {
-                    name.name = target.clone();
+                    name.name = target.clone().into();
                 }
             }
             true
@@ -1400,9 +1402,12 @@ fn rewrite_expr_aliases(e: &mut Expr, alias: &HashMap<String, String>, commit: b
                     .iter_mut()
                     .all(|a| rewrite_expr_aliases(a, alias, commit))
         },
-        Expr::Offsetof { indices, .. } => indices
-            .iter_mut()
-            .all(|i| rewrite_expr_aliases(i, alias, commit)),
+        Expr::Offsetof { data, .. } => {
+            let crate::ast::OffsetofPayload { indices, .. } = &mut **data;
+            indices
+                .iter_mut()
+                .all(|i| rewrite_expr_aliases(i, alias, commit))
+        },
         // 字面量形态不引用变量。
         Expr::Int { .. }
         | Expr::Float { .. }
@@ -1421,8 +1426,8 @@ fn rewrite_expr_aliases(e: &mut Expr, alias: &HashMap<String, String>, commit: b
 fn propagate_copies_expr(e: &mut Expr, copies: &HashMap<String, String>) {
     match e {
         Expr::Ident { name, .. } => {
-            if let Some(src) = copies.get(&name.name) {
-                name.name = src.clone();
+            if let Some(src) = copies.get(name.name.as_str()) {
+                name.name = src.clone().into();
             }
         },
         Expr::Binop { l, r, .. } => {
@@ -1536,7 +1541,7 @@ fn ident_expr(name: &str, ty: Type) -> Expr {
     use crate::diagnostics::Span;
     Expr::Ident {
         name: crate::ast::Ident {
-            name: name.to_string(),
+            name: name.to_string().into(),
             span: Span::point("gvn", 1, 1),
         },
         span: Span::point("gvn", 1, 1),
@@ -1582,7 +1587,7 @@ mod tests {
             ty: int_ty(),
         };
         let prog = Program {
-            decls: vec![Decl::Func(FuncDecl {
+            decls: vec![Decl::Func(Box::new(FuncDecl {
                 ret_ty: int_ty(),
                 name: Ident {
                     name: "f".into(),
@@ -1591,7 +1596,7 @@ mod tests {
                 params: vec![],
                 body: Some(Block {
                     items: vec![
-                        BlockItem::Decl(Decl::Var(crate::ast::VarDecl {
+                        BlockItem::Decl(Decl::Var(Box::new(crate::ast::VarDecl {
                             ty: int_ty(),
                             name: Ident {
                                 name: "a".into(),
@@ -1619,8 +1624,8 @@ mod tests {
                             addr_space: crate::ast::AddrSpace::None,
                             tls_model: None,
                             asm_label: None,
-                        })),
-                        BlockItem::Decl(Decl::Var(crate::ast::VarDecl {
+                        }))),
+                        BlockItem::Decl(Decl::Var(Box::new(crate::ast::VarDecl {
                             ty: int_ty(),
                             name: Ident {
                                 name: "b".into(),
@@ -1648,7 +1653,7 @@ mod tests {
                             addr_space: crate::ast::AddrSpace::None,
                             tls_model: None,
                             asm_label: None,
-                        })),
+                        }))),
                     ],
                     span: sp.clone(),
                 }),
@@ -1708,7 +1713,7 @@ mod tests {
                 format_arg_idx: None,
                 is_nodiscard: false,
                 asm_label: None,
-            })],
+            }))],
             fenv_access: false,
             fp_contract: false,
             cx_limited_range: false,

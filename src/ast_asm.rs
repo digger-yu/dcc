@@ -181,16 +181,17 @@ fn walk_stmt(st: &Stmt, out: &mut AsmFacts) {
         Stmt::Block { b, .. } => walk_block(b, out),
         Stmt::Label { stmt: inner, .. } => walk_stmt(inner, out),
         Stmt::GotoIndirect { expr, .. } => walk_expr(expr, out),
-        Stmt::AsmGoto {
-            asm_str,
-            clobbers,
-            goto_labels,
-            outputs,
-            inputs,
-            output_constraints,
-            input_constraints,
-            ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                asm_str,
+                clobbers,
+                goto_labels,
+                outputs,
+                inputs,
+                output_constraints,
+                input_constraints,
+                ..
+            } = &**data;
             out.sets_direction |= template_sets_direction(asm_str);
             out.has_asm = true;
             out.constraints.extend(output_constraints.iter().cloned());
@@ -243,7 +244,7 @@ fn walk_expr(e: &Expr, out: &mut AsmFacts) {
         | Expr::LabelAddr { .. } => {},
         Expr::Ident { name, .. } => {
             if out.operand_depth > 0 {
-                out.operand_names.insert(name.name.clone());
+                out.operand_names.insert(name.name.to_string());
             }
         },
         Expr::Unary { e: x, .. }
@@ -292,14 +293,15 @@ fn walk_expr(e: &Expr, out: &mut AsmFacts) {
         Expr::VaArgPack { .. } => {},
         // 普通的 `asm`（含 `Expr::AsmExpr` 形态的语句）永远能被 fall-through 守护覆盖：
         // 它没有跳出目标，所以只进发射点的名单，不进本函数级判据。操作数里仍可能有 asm。
-        Expr::AsmExpr {
-            asm_str,
-            outputs,
-            inputs,
-            output_constraints,
-            input_constraints,
-            ..
-        } => {
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                asm_str,
+                outputs,
+                inputs,
+                output_constraints,
+                input_constraints,
+                ..
+            } = &**data;
             out.sets_direction |= template_sets_direction(asm_str);
             out.has_asm = true;
             out.constraints.extend(output_constraints.iter().cloned());

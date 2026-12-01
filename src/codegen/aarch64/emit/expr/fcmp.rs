@@ -350,7 +350,7 @@ impl Aarch64Codegen {
 
     pub(crate) fn gen_hfa_expr_from_ast(&mut self, expr: &Expr, hfa: HfaInfo) {
         if let Expr::Ident { name, .. } = expr {
-            if let Some(&off) = self.locals.get(&name.name) {
+            if let Some(&off) = self.locals.get(name.name.as_str()) {
                 self.load_hfa_to_vregs(off, hfa, 0);
                 return;
             }

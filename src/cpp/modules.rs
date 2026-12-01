@@ -2083,7 +2083,7 @@ impl ModuleLinkagePlan {
         if !self.externalize.is_empty() {
             let ext = &self.externalize;
             prog.decls.retain(|d| match d {
-                crate::ast::Decl::Func(f) => !ext.contains(&f.name.name),
+                crate::ast::Decl::Func(f) => !ext.contains(f.name.name.as_str()),
                 _ => true,
             });
         }
@@ -2093,26 +2093,26 @@ impl ModuleLinkagePlan {
         for d in &prog.decls {
             if let crate::ast::Decl::EnumDef(e) = d {
                 for (v, _) in &e.variants {
-                    blocked.insert(v.name.clone());
+                    blocked.insert(v.name.to_string());
                 }
             }
         }
         for d in &mut prog.decls {
             match d {
                 crate::ast::Decl::Var(v) => {
-                    if self.internal.contains(&v.name.name) {
+                    if self.internal.contains(v.name.name.as_str()) {
                         v.is_static = true;
                         v.is_weak = false;
                     }
-                    if let Some(m) = self.rename.get(&v.name.name) {
-                        v.name.name = m.clone();
+                    if let Some(m) = self.rename.get(v.name.name.as_str()) {
+                        v.name.name = m.clone().into();
                     }
                     if let Some(e) = &mut v.init {
                         self.ren_expr(e, &blocked);
                     }
                 },
                 crate::ast::Decl::Func(f) => {
-                    if self.internal.contains(&f.name.name) {
+                    if self.internal.contains(f.name.name.as_str()) {
                         // STB_LOCAL 优先级在 codegen 里低于 weak, 需清除 weak 标记
                         f.is_static = true;
                         f.is_weak = false;
@@ -2125,8 +2125,8 @@ impl ModuleLinkagePlan {
                     if let Some(b) = &mut f.body {
                         self.ren_block(b, &blocked);
                     }
-                    if let Some(m) = self.rename.get(&f.name.name) {
-                        f.name.name = m.clone();
+                    if let Some(m) = self.rename.get(f.name.name.as_str()) {
+                        f.name.name = m.clone().into();
                     }
                 },
                 // StructDef / UnionDef / EnumDef / Typedef / GlobalAsm:
@@ -2138,18 +2138,18 @@ impl ModuleLinkagePlan {
         if !self.drop_data.is_empty() {
             let drop = &self.drop_data;
             prog.decls.retain(|d| match d {
-                crate::ast::Decl::Var(v) => !drop.contains(&v.name.name),
+                crate::ast::Decl::Var(v) => !drop.contains(v.name.name.as_str()),
                 _ => true,
             });
         }
     }
 
     fn ren_ident(&self, id: &mut crate::ast::Ident, blocked: &std::collections::HashSet<String>) {
-        if blocked.contains(&id.name) {
+        if blocked.contains(id.name.as_str()) {
             return;
         }
-        if let Some(m) = self.rename.get(&id.name) {
-            id.name = m.clone();
+        if let Some(m) = self.rename.get(id.name.as_str()) {
+            id.name = m.clone().into();
         }
     }
 
@@ -2245,15 +2245,17 @@ impl ModuleLinkagePlan {
                 self.ren_inits(inits, blocked)
             },
             E::StmtExpr { block, .. } => self.ren_block(block, blocked),
-            E::AsmExpr {
-                outputs, inputs, ..
-            } => {
+            E::AsmExpr { data, .. } => {
+                let crate::ast::AsmPayload {
+                    outputs, inputs, ..
+                } = &mut **data;
                 for x in outputs.iter_mut().chain(inputs.iter_mut()) {
                     self.ren_expr(x, blocked);
                 }
             },
             E::VaArg { ap, .. } => self.ren_expr(ap, blocked),
-            E::Offsetof { indices, .. } => {
+            E::Offsetof { data, .. } => {
+                let crate::ast::OffsetofPayload { indices, .. } = &mut **data;
                 for x in indices {
                     self.ren_expr(x, blocked);
                 }
@@ -2282,20 +2284,20 @@ impl ModuleLinkagePlan {
         match it {
             BlockItem::Stmt(s) => self.ren_stmt(s, blocked),
             BlockItem::Decl(Decl::Var(v)) => {
-                if self.internal.contains(&v.name.name) {
+                if self.internal.contains(v.name.name.as_str()) {
                     v.is_static = true;
                     v.is_weak = false;
                 }
                 // 局部/参数声明与它们的引用一起改名, 保证作图一致
-                if let Some(m) = self.rename.get(&v.name.name) {
-                    v.name.name = m.clone();
+                if let Some(m) = self.rename.get(v.name.name.as_str()) {
+                    v.name.name = m.clone().into();
                 }
                 if let Some(e) = &mut v.init {
                     self.ren_expr(e, blocked);
                 }
             },
             BlockItem::Decl(Decl::Func(f)) => {
-                if self.internal.contains(&f.name.name) {
+                if self.internal.contains(f.name.name.as_str()) {
                     f.is_static = true;
                     f.is_weak = false;
                 }
@@ -2307,8 +2309,8 @@ impl ModuleLinkagePlan {
                 if let Some(body) = &mut f.body {
                     self.ren_block(body, blocked);
                 }
-                if let Some(m) = self.rename.get(&f.name.name) {
-                    f.name.name = m.clone();
+                if let Some(m) = self.rename.get(f.name.name.as_str()) {
+                    f.name.name = m.clone().into();
                 }
             },
             BlockItem::Decl(_) => {},
@@ -2347,8 +2349,12 @@ impl ModuleLinkagePlan {
                 if let Some(i) = init {
                     self.ren_stmt(i, blocked);
                 }
-                self.ren_opt(cond, blocked);
-                self.ren_opt(step, blocked);
+                if let Some(c) = cond {
+                    self.ren_expr(&mut *c, blocked);
+                }
+                if let Some(s) = step {
+                    self.ren_expr(&mut *s, blocked);
+                }
                 self.ren_stmt(body, blocked);
             },
             Stmt::Block { b, .. } => self.ren_block(b, blocked),
@@ -2370,9 +2376,10 @@ impl ModuleLinkagePlan {
             },
             Stmt::Label { stmt, .. } => self.ren_stmt(stmt, blocked),
             Stmt::GotoIndirect { expr, .. } => self.ren_expr(expr, blocked),
-            Stmt::AsmGoto {
-                outputs, inputs, ..
-            } => {
+            Stmt::AsmGoto { data, .. } => {
+                let crate::ast::AsmGotoPayload {
+                    outputs, inputs, ..
+                } = &mut **data;
                 for x in outputs.iter_mut().chain(inputs.iter_mut()) {
                     self.ren_expr(x, blocked);
                 }

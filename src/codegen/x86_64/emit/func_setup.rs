@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 ///   所以出现次数 >1 的名字在走作用域前**钉在**顶层，不参与回收；
 /// * `switch` 的 prelude 与所有 case 共用一个作用域（C 语义：声明对后续 case 可见）。
 struct ScopedVarAlloc<'a> {
-    var_map: &'a mut HashMap<String, (i64, Type)>,
+    var_map: &'a mut HashMap<crate::symbol::Sym, (i64, Type)>,
     maxima: &'a HashMap<String, (i64, Type)>,
     pinned: &'a HashSet<String>,
     static_local_map: &'a crate::static_locals::StaticLocalMap,
@@ -154,11 +154,11 @@ impl<'a> ScopedVarAlloc<'a> {
                 skip_homed_frame_slots()
             );
         }
-        let (slots, alloc_ty) = match self.maxima.get(name) {
+        let (slots, alloc_ty) = match self.maxima.get(name.as_str()) {
             Some((s, t)) => (*s, t.clone()),
             None => (Codegen::var_alloc_slots(&v.ty), v.ty.clone()),
         };
-        if self.var_map.contains_key(name) {
+        if self.var_map.contains_key(name.as_str()) {
             return;
         }
         // 实验：**已经拿到物理寄存器家**（`Location::Reg`）或**分配器保留的溢出槽**
@@ -171,7 +171,7 @@ impl<'a> ScopedVarAlloc<'a> {
         // `Spill` 家此前既被 `count_spill_slot` 记进 spill 带、又被这里分一个变量槽，
         // 同一对象双份计费；判据与 Reg 家统一到 `home_skips_frame_slot` 之后才真正省下来。
         if Codegen::home_skips_frame_slot(v.home, &alloc_ty, self.kasan_rz_slots > 0)
-            && !self.escaping.contains(name)
+            && !self.escaping.contains(name.as_str())
         {
             return;
         }
@@ -205,7 +205,8 @@ impl<'a> ScopedVarAlloc<'a> {
             }
         }
         let off = -(used + hdr) - (slots.saturating_sub(1) * 8);
-        self.var_map.insert(name.clone(), (off, alloc_ty));
+        self.var_map
+            .insert(crate::symbol::Sym::intern(name), (off, alloc_ty));
         // 诊断窗口（`DCC_SLOT_TRACE`）：帧水位的每一笔都要能对账。实测 `__schedule` 的
         // `var=608`（76 槽）里只有 38 个不同偏移、且最深那一格在 -688 而前一笔只到 -384
         // ——没有逐笔水位就去猜「哪一笔把 _total 推上去」，那是编故事。
@@ -236,10 +237,10 @@ impl<'a> ScopedVarAlloc<'a> {
         if self.releasable
             && slots == 1
             && va <= 8
-            && !self.escaping.contains(name)
-            && !self.pinned.contains(name)
+            && !self.escaping.contains(name.as_str())
+            && !self.pinned.contains(name.as_str())
         {
-            self.alloc_log.push((name.clone(), used / 8));
+            self.alloc_log.push((name.to_string(), used / 8));
         }
         for j in 0..self.kasan_rz_slots {
             let rz_name = format!("__kasan_rz_{}_{}", name, j);
@@ -249,13 +250,15 @@ impl<'a> ScopedVarAlloc<'a> {
             // use-after-poison）。`self.total` 的推进是 `slots + kasan_rz_slots` 个连续
             // 槽，所以红区第 j 条必须是 `off - 8 - 8j`。
             let rz_off = off - 8 - j as i64 * 8;
-            self.var_map.entry(rz_name).or_insert((rz_off, Type::Void));
+            self.var_map
+                .entry(crate::symbol::Sym::intern(&rz_name))
+                .or_insert((rz_off, Type::Void));
         }
     }
 
     fn decl(&mut self, v: &VarDecl) {
         Codegen::count_spill_slot(v, &mut self.spill);
-        if !self.pinned.contains(&v.name.name) {
+        if !self.pinned.contains(v.name.name.as_str()) {
             self.alloc_one(v);
         }
         // 初始化式里也能嵌着语句表达式块（`int r = ({…})`）：那里的声明属于同一帧。
@@ -349,9 +352,9 @@ impl<'a> ScopedVarAlloc<'a> {
         let mut cleanup_live: HashSet<String> = HashSet::new();
         for (k, item) in items.iter().enumerate() {
             if let BlockItem::Decl(Decl::Var(v)) = item {
-                decl_at.insert(v.name.name.clone(), k);
+                decl_at.insert(v.name.name.to_string(), k);
                 if v.cleanup_fn.is_some() {
-                    cleanup_live.insert(v.name.name.clone());
+                    cleanup_live.insert(v.name.name.to_string());
                 }
             }
             let mut refs: HashMap<String, u32> = HashMap::new();
@@ -498,18 +501,19 @@ impl<'a> ScopedVarAlloc<'a> {
         let e = |x: &Expr, flow: &mut LabelFlow| Self::label_flow_expr(x, k, flow);
         match s {
             S::Label { name, stmt, .. } => {
-                flow.labels.insert(name.name.clone(), k);
+                flow.labels.insert(name.name.to_string(), k);
                 Self::label_flow_stmt(stmt, k, flow);
             },
-            S::Goto { target, .. } => flow.gotos.push((k, target.name.clone())),
-            S::AsmGoto {
-                goto_labels,
-                outputs,
-                inputs,
-                ..
-            } => {
+            S::Goto { target, .. } => flow.gotos.push((k, target.name.to_string())),
+            S::AsmGoto { data, .. } => {
+                let crate::ast::AsmGotoPayload {
+                    goto_labels,
+                    outputs,
+                    inputs,
+                    ..
+                } = &**data;
                 for l in goto_labels {
-                    flow.gotos.push((k, l.name.clone()));
+                    flow.gotos.push((k, l.name.to_string()));
                 }
                 for x in outputs.iter().chain(inputs.iter()) {
                     Self::label_flow_expr(x, k, flow);
@@ -676,9 +680,10 @@ impl<'a> ScopedVarAlloc<'a> {
                     }
                 }
             },
-            E::AsmExpr {
-                outputs, inputs, ..
-            } => {
+            E::AsmExpr { data, .. } => {
+                let crate::ast::AsmPayload {
+                    outputs, inputs, ..
+                } = &**data;
                 for x in outputs.iter().chain(inputs.iter()) {
                     Self::label_flow_expr(x, k, flow);
                 }
@@ -747,9 +752,10 @@ impl<'a> ScopedVarAlloc<'a> {
             Stmt::Invoke { call, .. } => self.stmt(call),
             Stmt::Expr { e, .. } | Stmt::Return { val: Some(e), .. } => self.expr(e),
             Stmt::GotoIndirect { expr, .. } => self.expr(expr),
-            Stmt::AsmGoto {
-                outputs, inputs, ..
-            } => {
+            Stmt::AsmGoto { data, .. } => {
+                let crate::ast::AsmGotoPayload {
+                    outputs, inputs, ..
+                } = &**data;
                 for x in outputs.iter().chain(inputs.iter()) {
                     self.expr(x);
                 }
@@ -793,7 +799,8 @@ impl<'a> ScopedVarAlloc<'a> {
             | E::PostDec { e: x, .. }
             | E::PreInc { e: x, .. }
             | E::PreDec { e: x, .. } => self.expr(x),
-            E::Offsetof { indices, .. } => {
+            E::Offsetof { data, .. } => {
+                let crate::ast::OffsetofPayload { indices, .. } = &**data;
                 for x in indices {
                     self.expr(x);
                 }
@@ -829,9 +836,10 @@ impl<'a> ScopedVarAlloc<'a> {
                     }
                 }
             },
-            E::AsmExpr {
-                outputs, inputs, ..
-            } => {
+            E::AsmExpr { data, .. } => {
+                let crate::ast::AsmPayload {
+                    outputs, inputs, ..
+                } = &**data;
                 for x in outputs.iter().chain(inputs.iter()) {
                     self.expr(x);
                 }
@@ -948,9 +956,10 @@ impl<'a> ScopedVarAlloc<'a> {
             S::Label { stmt, .. } => Self::count_refs_stmt(stmt, out),
             S::Invoke { call, .. } => Self::count_refs_stmt(call, out),
             S::GotoIndirect { expr, .. } => Self::count_refs_expr(expr, out),
-            S::AsmGoto {
-                outputs, inputs, ..
-            } => {
+            S::AsmGoto { data, .. } => {
+                let crate::ast::AsmGotoPayload {
+                    outputs, inputs, ..
+                } = &**data;
                 for x in outputs.iter().chain(inputs.iter()) {
                     Self::count_refs_expr(x, out);
                 }
@@ -969,7 +978,7 @@ impl<'a> ScopedVarAlloc<'a> {
         use crate::ast::Expr as E;
         match e {
             E::Ident { name, .. } => {
-                *out.entry(name.name.clone()).or_insert(0) += 1;
+                *out.entry(name.name.to_string()).or_insert(0) += 1;
             },
             E::Int { .. }
             | E::Float { .. }
@@ -995,7 +1004,8 @@ impl<'a> ScopedVarAlloc<'a> {
             | E::PostDec { e: x, .. }
             | E::PreInc { e: x, .. }
             | E::PreDec { e: x, .. } => Self::count_refs_expr(x, out),
-            E::Offsetof { indices, .. } => {
+            E::Offsetof { data, .. } => {
+                let crate::ast::OffsetofPayload { indices, .. } = &**data;
                 for x in indices {
                     Self::count_refs_expr(x, out);
                 }
@@ -1032,9 +1042,10 @@ impl<'a> ScopedVarAlloc<'a> {
                 }
             },
             E::StmtExpr { block, .. } => Self::count_refs_items(&block.items, out),
-            E::AsmExpr {
-                outputs, inputs, ..
-            } => {
+            E::AsmExpr { data, .. } => {
+                let crate::ast::AsmPayload {
+                    outputs, inputs, ..
+                } = &**data;
                 for x in outputs.iter().chain(inputs.iter()) {
                     Self::count_refs_expr(x, out);
                 }
@@ -1444,7 +1455,7 @@ impl Codegen {
     /// 判据只需要「名字在不在 asm 操作数集合里」，集合由 `collect_asm_operand_names`
     /// 在发射开始前收齐（并行 worker 也能自己收）。
     fn asm_binding_is_observable(&self, v: &VarDecl) -> bool {
-        v.init.is_none() || self.asm_operand_names.contains(&v.name.name)
+        v.init.is_none() || self.asm_operand_names.contains(v.name.name.as_str())
     }
 
     /// 保留号（栈指针 / 帧基址 / 帧指针）不得当变量之家：诊断码也只定在这里一处
@@ -1600,12 +1611,12 @@ impl Codegen {
         // 地址被取过的变量必须留真实帧槽（`&v` 要一个地址，寄存器家给不了）。
         // 与规划期 `ScopedVarAlloc` 的同一道判据：两处必须一起看这张集合，否则
         // 规划期跳过、发射期又登记 ⇒ E1133；反过来就是 `var_offset` 撞 E1134。
-        if self.addr_escaped.contains(&v.name.name) {
+        if self.addr_escaped.contains(v.name.name.as_str()) {
             return false;
         }
         let home = v
             .home
-            .or_else(|| self.auto_homes.get(&v.name.name).copied());
+            .or_else(|| self.auto_homes.get(v.name.name.as_str()).copied());
         // `Spill` 家在发射期同样不登记变量槽（三个消费臂都经 `spill_off`）。
         // 两个开关（`DCC_FRAME_SKIP_HOMED` / `DCC_FRAME_SPILL_SKIP`）与 KASAN 例外
         // 全部收在共享判据里，三个发射点（`functions.rs` / `stmt.rs` / `dispatch.rs`）
@@ -1692,7 +1703,7 @@ impl Codegen {
             // 局部声明同名时那不是它的家。
             None => v
                 .home
-                .or_else(|| self.auto_homes.get(&v.name.name).copied()),
+                .or_else(|| self.auto_homes.get(v.name.name.as_str()).copied()),
         };
         // 「家从哪来」才是保存通道的判据，而不是「有没有寄存器名」：`apply_bindings` 为了
         // 与旧代码同源，会给自动绑定也补写一个 `register_name` 文本（只在原本为 None 时写），
@@ -1730,7 +1741,8 @@ impl Codegen {
         ty: Type,
         explicit: bool,
     ) {
-        self.homes.insert(name.to_string(), (loc, ty.clone()));
+        self.homes
+            .insert(crate::symbol::Sym::intern(name), (loc, ty.clone()));
         // 存/取窗口是按 8 字节搬的（`store_stack`/`load_stack`），所以宽于 8 字节的对象
         // 不能拿 caller-saved 家：只能存下半就会丢高半。这类家退回到内存，而不是
         // 默默存一半（错值比少一个寄存器难得多，也检不出来）。
@@ -1744,7 +1756,8 @@ impl Codegen {
         } else {
             loc
         };
-        self.homes.insert(name.to_string(), (loc, ty.clone()));
+        self.homes
+            .insert(crate::symbol::Sym::intern(name), (loc, ty.clone()));
         if let Some(r) = loc.reg() {
             // 绑定即占用该寄存器：必须保存 + 不得再当临时值发出（见 `RegBank::claim`）
             self.reg_bank.claim(r.n);
@@ -1794,20 +1807,20 @@ impl Codegen {
     pub fn collect_local_labels_stmt(stmt: &Stmt, out: &mut std::collections::HashSet<String>) {
         match stmt {
             Stmt::Label { name, stmt, .. } => {
-                out.insert(name.name.clone());
+                out.insert(name.name.to_string());
                 Self::collect_local_labels_stmt(stmt, out);
             },
             // C++ 零成本异常: 落地垫标签同样是本函数内定义的标签
             // (`goto` 可以指向它), 必须计入 non-local goto 判定。
             Stmt::EhLandingPad { label, .. } => {
-                out.insert(label.name.clone());
+                out.insert(label.name.to_string());
             },
             Stmt::Invoke {
                 call, landing_pad, ..
             } => {
                 // `landing_pad == None` 是 lp=0 的「本帧不接管」区间, 没有标签可登记。
                 if let Some(pad) = landing_pad {
-                    out.insert(pad.name.clone());
+                    out.insert(pad.name.to_string());
                 }
                 Self::collect_local_labels_stmt(call, out);
             },
@@ -1892,8 +1905,8 @@ impl Codegen {
             } => init
                 .iter()
                 .map(|s| Self::max_expr_depth_stmt_inner(s))
-                .chain(cond.iter().map(Self::max_expr_depth_expr))
-                .chain(step.iter().map(Self::max_expr_depth_expr))
+                .chain(cond.iter().map(|e| Self::max_expr_depth_expr(e)))
+                .chain(step.iter().map(|e| Self::max_expr_depth_expr(e)))
                 .max()
                 .unwrap_or(0)
                 .max(Self::max_expr_depth_stmt_inner(body)),
@@ -1924,14 +1937,17 @@ impl Codegen {
             Stmt::GotoIndirect { expr, .. } => Self::max_expr_depth_expr(expr),
             // `goto` 指到的语句也在本帧里。
             Stmt::Label { stmt, .. } => Self::max_expr_depth_stmt_inner(stmt),
-            Stmt::AsmGoto {
-                outputs, inputs, ..
-            } => outputs
-                .iter()
-                .chain(inputs.iter())
-                .map(Self::max_expr_depth_expr)
-                .max()
-                .unwrap_or(0),
+            Stmt::AsmGoto { data, .. } => {
+                let crate::ast::AsmGotoPayload {
+                    outputs, inputs, ..
+                } = &**data;
+                outputs
+                    .iter()
+                    .chain(inputs.iter())
+                    .map(Self::max_expr_depth_expr)
+                    .max()
+                    .unwrap_or(0)
+            },
             Stmt::Invoke { call, .. } => Self::max_expr_depth_stmt_inner(call),
             Stmt::EhLandingPad {
                 object, selector, ..
@@ -1988,16 +2004,20 @@ impl Codegen {
             Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
                 Self::max_expr_depth_inits(inits)
             },
-            Expr::AsmExpr {
-                outputs, inputs, ..
-            } => outputs
-                .iter()
-                .chain(inputs.iter())
-                .map(Self::max_expr_depth_expr)
-                .max()
-                .unwrap_or(0),
+            Expr::AsmExpr { data, .. } => {
+                let crate::ast::AsmPayload {
+                    outputs, inputs, ..
+                } = &**data;
+                outputs
+                    .iter()
+                    .chain(inputs.iter())
+                    .map(Self::max_expr_depth_expr)
+                    .max()
+                    .unwrap_or(0)
+            },
             Expr::VaArg { ap, .. } => Self::max_expr_depth_expr(ap),
-            Expr::Offsetof { indices, .. } => indices
+            Expr::Offsetof { data, .. } => data
+                .indices
                 .iter()
                 .map(|e| Self::max_expr_depth_expr(e))
                 .max()
@@ -2204,9 +2224,10 @@ impl Codegen {
                 }
                 acc
             },
-            Expr::AsmExpr {
-                outputs, inputs, ..
-            } => {
+            Expr::AsmExpr { data, .. } => {
+                let crate::ast::AsmPayload {
+                    outputs, inputs, ..
+                } = &**data;
                 let mut acc = SpillDepth::NoSite;
                 for a in outputs.iter().chain(inputs.iter()) {
                     acc = Self::spill_join(acc, Self::spill_slot_depth_expr(a, d));
@@ -2214,7 +2235,8 @@ impl Codegen {
                 acc
             },
             Expr::VaArg { ap, .. } => Self::spill_slot_depth_expr(ap, d),
-            Expr::Offsetof { indices, .. } => {
+            Expr::Offsetof { data, .. } => {
+                let crate::ast::OffsetofPayload { indices, .. } = &**data;
                 let mut acc = SpillDepth::NoSite;
                 for a in indices {
                     acc = Self::spill_join(acc, Self::spill_slot_depth_expr(a, d));
@@ -2296,9 +2318,10 @@ impl Codegen {
             },
             Stmt::GotoIndirect { expr, .. } => Self::spill_slot_depth_expr(expr, d),
             Stmt::Label { stmt, .. } => Self::spill_slot_depth_stmt_inner(stmt, d),
-            Stmt::AsmGoto {
-                outputs, inputs, ..
-            } => {
+            Stmt::AsmGoto { data, .. } => {
+                let crate::ast::AsmGotoPayload {
+                    outputs, inputs, ..
+                } = &**data;
                 let mut acc = SpillDepth::NoSite;
                 for a in outputs.iter().chain(inputs.iter()) {
                     acc = Self::spill_join(acc, Self::spill_slot_depth_expr(a, d));
@@ -2382,8 +2405,8 @@ impl Codegen {
             } => init
                 .iter()
                 .map(|s| Self::sret_bytes_stmt(s))
-                .chain(cond.iter().map(Self::sret_bytes_expr))
-                .chain(step.iter().map(Self::sret_bytes_expr))
+                .chain(cond.iter().map(|e| Self::sret_bytes_expr(e)))
+                .chain(step.iter().map(|e| Self::sret_bytes_expr(e)))
                 .max()
                 .unwrap_or(0)
                 .max(Self::sret_bytes_stmt(body)),
@@ -2439,14 +2462,17 @@ impl Codegen {
                 object, selector, ..
             } => Self::sret_bytes_expr(object).max(Self::sret_bytes_expr(selector)),
             // asm 语句的操作数也可以含聚合赋值（`(struct S){...}` 等）。
-            Stmt::AsmGoto {
-                outputs, inputs, ..
-            } => outputs
-                .iter()
-                .chain(inputs.iter())
-                .map(Self::sret_bytes_expr)
-                .max()
-                .unwrap_or(0),
+            Stmt::AsmGoto { data, .. } => {
+                let crate::ast::AsmGotoPayload {
+                    outputs, inputs, ..
+                } = &**data;
+                outputs
+                    .iter()
+                    .chain(inputs.iter())
+                    .map(Self::sret_bytes_expr)
+                    .max()
+                    .unwrap_or(0)
+            },
         }
     }
 
@@ -2684,9 +2710,10 @@ impl Codegen {
                     .max(Self::sret_bytes_expr(then_))
                     .max(Self::sret_bytes_expr(else_))
             },
-            Expr::AsmExpr {
-                outputs, inputs, ..
-            } => {
+            Expr::AsmExpr { data, .. } => {
+                let crate::ast::AsmPayload {
+                    outputs, inputs, ..
+                } = &**data;
                 // 非 Ident 输出（`"=a"(*eax)` / `"=r"(a[i])`）的写回地址必须在模板
                 // 之前算好。驻足池（rbx/r12/r14/r15）被变量的家与本句 asm 的固定操作数
                 // 占满时，发射侧退到 `alloc_sret_slot(8)`（步长用 `sret_slot_bytes`，
@@ -2800,10 +2827,13 @@ impl Codegen {
             // GNU 范围设计符 `[f ... l] = v`：发射侧对范围内**每个**元素各求值
             // 一次（`gen_init_list_at` 的数组臂），槽不回收 ⇒ 按次数乘。
             let reps = match item {
-                InitItem::Designated {
-                    designator: Designator::Range(first, last),
-                    ..
-                } if matches!(ty, Type::Array(..)) => {
+                InitItem::Designated { designator, .. }
+                    if matches!(ty, Type::Array(..))
+                        && matches!(designator.as_ref(), Designator::Range(..)) =>
+                {
+                    let Designator::Range(first, last) = &**designator else {
+                        unreachable!()
+                    };
                     match (crate::const_eval::eval(first), crate::const_eval::eval(last)) {
                         (Ok(f), Ok(l)) if l >= f && f >= 0 => {
                             i64::try_from(l - f + 1).unwrap_or(i64::MAX).min(1 << 20)
@@ -2874,7 +2904,7 @@ impl Codegen {
                 Expr::Ident { name, .. } => &name.name,
                 _ => return,
             };
-            let Some(params) = protos.get(name) else {
+            let Some(params) = protos.get(name.as_str()) else {
                 return;
             };
             let sum: i64 = params
@@ -3177,9 +3207,10 @@ impl Codegen {
             },
             Stmt::Label { stmt, .. } => Self::late_need_stmt(stmt, need),
             Stmt::GotoIndirect { expr, .. } => Self::late_need_expr(expr, need),
-            Stmt::AsmGoto {
-                outputs, inputs, ..
-            } => {
+            Stmt::AsmGoto { data, .. } => {
+                let crate::ast::AsmGotoPayload {
+                    outputs, inputs, ..
+                } = &**data;
                 for e in outputs.iter().chain(inputs.iter()) {
                     Self::late_need_expr(e, need);
                 }
@@ -3352,9 +3383,10 @@ impl Codegen {
                     .collect()
             },
             E::StmtExpr { block, .. } => return Self::bf_rmw_depth_block(block),
-            E::AsmExpr {
-                outputs, inputs, ..
-            } => {
+            E::AsmExpr { data, .. } => {
+                let crate::ast::AsmPayload {
+                    outputs, inputs, ..
+                } = &**data;
                 return outputs
                     .iter()
                     .chain(inputs.iter())
@@ -3487,8 +3519,8 @@ impl Codegen {
             } => init
                 .iter()
                 .map(|i| Self::bf_rmw_depth_stmt(i))
-                .chain(std::iter::once(m(cond.as_ref())))
-                .chain(std::iter::once(m(step.as_ref())))
+                .chain(std::iter::once(m(cond.as_deref())))
+                .chain(std::iter::once(m(step.as_deref())))
                 .chain(std::iter::once(Self::bf_rmw_depth_stmt(body)))
                 .max()
                 .unwrap_or(0),
@@ -3515,14 +3547,17 @@ impl Codegen {
                 object, selector, ..
             } => Self::bf_rmw_chain_depth(object).max(Self::bf_rmw_chain_depth(selector)),
             // asm 的操作数是普通表达式，里面可以有位域写（`(int){s.bf = 1}` 一类）。
-            S::AsmGoto {
-                outputs, inputs, ..
-            } => outputs
-                .iter()
-                .chain(inputs.iter())
-                .map(Self::bf_rmw_chain_depth)
-                .max()
-                .unwrap_or(0),
+            S::AsmGoto { data, .. } => {
+                let crate::ast::AsmGotoPayload {
+                    outputs, inputs, ..
+                } = &**data;
+                outputs
+                    .iter()
+                    .chain(inputs.iter())
+                    .map(Self::bf_rmw_chain_depth)
+                    .max()
+                    .unwrap_or(0)
+            },
         }
     }
 
@@ -3620,15 +3655,17 @@ impl Codegen {
                 Self::late_need_expr(then_, need);
                 Self::late_need_expr(else_, need);
             },
-            E::Offsetof { indices, .. } => {
+            E::Offsetof { data, .. } => {
+                let crate::ast::OffsetofPayload { indices, .. } = &**data;
                 for x in indices {
                     Self::late_need_expr(x, need);
                 }
             },
             E::StmtExpr { block, .. } => Self::late_need_block(&block.items, need),
-            E::AsmExpr {
-                outputs, inputs, ..
-            } => {
+            E::AsmExpr { data, .. } => {
+                let crate::ast::AsmPayload {
+                    outputs, inputs, ..
+                } = &**data;
                 for x in outputs.iter().chain(inputs.iter()) {
                     Self::late_need_expr(x, need);
                 }
@@ -3643,7 +3680,7 @@ impl Codegen {
                     (&**callee, args.first())
                 {
                     if cn.name == "__builtin_va_start" && matches!(ty, Type::Array(_, _)) {
-                        need.push_ap(an.name.clone());
+                        need.push_ap(an.name.to_string());
                     }
                 }
                 // `__builtin_setjmp` 站点：`special/builtins.rs` 在发射期为它登记一个
@@ -3802,7 +3839,7 @@ impl Codegen {
         if std::env::var_os("DCC_VAR_DUMP").is_none() {
             return;
         }
-        let mut entries: Vec<(&String, &(i64, Type))> = self.var_map.iter().collect();
+        let mut entries: Vec<(&crate::symbol::Sym, &(i64, Type))> = self.var_map.iter().collect();
         entries.sort_by_key(|(_, (off, _))| -*off);
         for (n, (off, ty)) in entries {
             eprintln!("VAR {name} <- {n} off={off} slots={}", Self::var_alloc_slots(ty));
@@ -3849,7 +3886,7 @@ impl Codegen {
             // 已经登过的 ap（`va_list ap;` 是一条普通局部声明，规划期已按 24B 给了槽）
             // 在发射点只会命中 var_map、不会新占一槽 ⇒ 不得重复计费。
             // 真正需要本项的是「直接把形参当 ap 用」那一类（它不在 var_map 里）。
-            if self.var_map.contains_key(ap) {
+            if self.var_map.contains_key(ap.as_str()) {
                 continue;
             }
             slots += Self::var_alloc_slots(&Self::va_list_slot_ty());
@@ -3895,7 +3932,7 @@ impl Codegen {
             );
             for v in &ext_decls {
                 // 体里声明过的名字 —— 不论有没有帧槽 —— 都是局部（C11 6.2.1p4）。
-                self.local_scope_names.insert(v.name.name.clone());
+                self.local_scope_names.insert(v.name.name.to_string());
                 let auto_ext_home = v.home.is_some_and(|l| {
                     l.reg()
                         .is_some_and(|r| crate::ssa::regalloc::is_auto_ext_reg(r.n))
@@ -3915,10 +3952,10 @@ impl Codegen {
             // 聚合/向量/复数/函数指针，并在 KASAN 下放过 Spill。三个开关的默认臂在这里
             // 与规划期天然一致，不再有「只认 Reg」的那一份独立名单。
             for v in &ext_decls {
-                if !self.addr_escaped.contains(&v.name.name)
+                if !self.addr_escaped.contains(v.name.name.as_str())
                     && Self::home_skips_frame_slot(v.home, &v.ty, self.kasan)
                 {
-                    self.reg_homed_names.insert(v.name.name.clone());
+                    self.reg_homed_names.insert(v.name.name.to_string());
                 }
             }
         }
@@ -3943,7 +3980,7 @@ impl Codegen {
             }
         }
         for (name, ty) in idents {
-            if self.var_map.contains_key(&name) {
+            if self.var_map.contains_key(name.as_str()) {
                 continue;
             }
             // 有寄存器家的名字不占帧槽（见上面 `reg_homed_names` 的注释）；真被问到
@@ -4005,13 +4042,17 @@ impl Codegen {
         // 区间基准必须与 DWARF 侧 `DW_AT_low_pc` 拿的是同一个读数（`elf/output.rs` 也从
         // `cg.labels` 取）。拿发射侧的 `func_start` 就会差上一段函数前缀（实测差 48 字节，
         // 表现为 loclist 第一条「begin < end」不成立，而调试器对整个区间列表的判断就错了。
-        let fn_base = self.labels.get(&f.name.name).copied().unwrap_or(fn_base);
+        let fn_base = self
+            .labels
+            .get(f.name.name.as_str())
+            .copied()
+            .unwrap_or(fn_base);
         let Some(b) = &f.body else { return };
         let mut decls: Vec<&VarDecl> = Vec::new();
         Self::collect_frame_var_decls(&b.items, &self.static_local_map, &f.name.name, &mut decls);
         let declared: Vec<(String, Type, u32)> = decls
             .iter()
-            .map(|v| (v.name.name.clone(), v.ty.clone(), v.span.line))
+            .map(|v| (v.name.name.to_string(), v.ty.clone(), v.span.line))
             .collect();
         drop(decls);
         let mut out: Vec<crate::codegen::x86_64::DebugVarLoc> = Vec::with_capacity(declared.len());
@@ -4027,7 +4068,7 @@ impl Codegen {
                 });
             }
         }
-        self.debug_var_facts.push((f.name.name.clone(), out));
+        self.debug_var_facts.push((f.name.name.to_string(), out));
     }
 
     /// 把某个变量的「区间窗口」与它的默认位置合成全覆盖的区间列。
@@ -4285,9 +4326,10 @@ impl Codegen {
             Stmt::Label { stmt, .. } | Stmt::Invoke { call: stmt, .. } => {
                 Self::collect_free_idents_stmt(stmt, out);
             },
-            Stmt::AsmGoto {
-                outputs, inputs, ..
-            } => {
+            Stmt::AsmGoto { data, .. } => {
+                let crate::ast::AsmGotoPayload {
+                    outputs, inputs, ..
+                } = &**data;
                 for x in outputs.iter().chain(inputs.iter()) {
                     Self::collect_free_idents_expr(x, out);
                 }
@@ -4312,7 +4354,7 @@ impl Codegen {
     fn collect_free_idents_expr(e: &crate::ast::Expr, out: &mut Vec<(String, Type)>) {
         use crate::ast::Expr as E;
         match e {
-            E::Ident { name, ty, .. } => out.push((name.name.clone(), ty.clone())),
+            E::Ident { name, ty, .. } => out.push((name.name.to_string(), ty.clone())),
             E::Int { .. }
             | E::Float { .. }
             | E::ComplexLit { .. }
@@ -4323,7 +4365,8 @@ impl Codegen {
             | E::AlignofTy { .. }
             | E::LabelAddr { .. }
             | E::VaArgPack { .. } => {},
-            E::Offsetof { indices, .. } => {
+            E::Offsetof { data, .. } => {
+                let crate::ast::OffsetofPayload { indices, .. } = &**data;
                 for x in indices {
                     Self::collect_free_idents_expr(x, out);
                 }
@@ -4373,9 +4416,10 @@ impl Codegen {
                 }
             },
             E::StmtExpr { block, .. } => Self::collect_free_idents(block, out),
-            E::AsmExpr {
-                outputs, inputs, ..
-            } => {
+            E::AsmExpr { data, .. } => {
+                let crate::ast::AsmPayload {
+                    outputs, inputs, ..
+                } = &**data;
                 for x in outputs.iter().chain(inputs.iter()) {
                     Self::collect_free_idents_expr(x, out);
                 }
@@ -4550,9 +4594,10 @@ impl Codegen {
             Stmt::GotoIndirect { expr, .. } => {
                 Self::collect_frame_var_decls_expr(expr, static_local_map, func_name, out);
             },
-            Stmt::AsmGoto {
-                outputs, inputs, ..
-            } => {
+            Stmt::AsmGoto { data, .. } => {
+                let crate::ast::AsmGotoPayload {
+                    outputs, inputs, ..
+                } = &**data;
                 for x in outputs.iter().chain(inputs.iter()) {
                     Self::collect_frame_var_decls_expr(x, static_local_map, func_name, out);
                 }
@@ -4605,7 +4650,8 @@ impl Codegen {
             | E::PreDec { e: x, .. } => {
                 Self::collect_frame_var_decls_expr(x, static_local_map, func_name, out);
             },
-            E::Offsetof { indices, .. } => {
+            E::Offsetof { data, .. } => {
+                let crate::ast::OffsetofPayload { indices, .. } = &**data;
                 for x in indices {
                     Self::collect_frame_var_decls_expr(x, static_local_map, func_name, out);
                 }
@@ -4653,9 +4699,10 @@ impl Codegen {
                     }
                 }
             },
-            E::AsmExpr {
-                outputs, inputs, ..
-            } => {
+            E::AsmExpr { data, .. } => {
+                let crate::ast::AsmPayload {
+                    outputs, inputs, ..
+                } = &**data;
                 for x in outputs.iter().chain(inputs.iter()) {
                     Self::collect_frame_var_decls_expr(x, static_local_map, func_name, out);
                 }
@@ -4694,7 +4741,7 @@ impl Codegen {
     ///   2) 按首次出现顺序分配偏移，并顺带在同一趟里数 spill band 的尺寸
     ///      （不另开一份遍历，见 `count_spill_slot`）。
     pub fn pre_register_vars(
-        var_map: &mut HashMap<String, (i64, Type)>,
+        var_map: &mut HashMap<crate::symbol::Sym, (i64, Type)>,
         items: &[BlockItem],
         temp_slots: i32,
         cs_slots: i32,
@@ -4714,12 +4761,12 @@ impl Codegen {
         // 同名的两块各有自己的作用域，但它们共用的那个偏移不能被第三个变量拿去。
         let mut counts: HashMap<String, u32> = HashMap::new();
         for v in &decls {
-            *counts.entry(v.name.name.clone()).or_insert(0) += 1;
+            *counts.entry(v.name.name.to_string()).or_insert(0) += 1;
             let slots = Self::var_alloc_slots(&v.ty);
-            match maxima.get(&v.name.name) {
+            match maxima.get(v.name.name.as_str()) {
                 Some(&(cur, _)) if cur >= slots => {},
                 _ => {
-                    maxima.insert(v.name.name.clone(), (slots, v.ty.clone()));
+                    maxima.insert(v.name.name.to_string(), (slots, v.ty.clone()));
                 },
             }
         }
@@ -4781,7 +4828,7 @@ impl Codegen {
         };
         // 钉住的同名变量先占位（顺序 = 首次出现顺序），此后任何作用域都共享它。
         for v in &decls {
-            if pinned.contains(&v.name.name) {
+            if pinned.contains(v.name.name.as_str()) {
                 alloc.alloc_one(v);
             }
         }
@@ -4818,7 +4865,7 @@ impl Codegen {
                 continue;
             }
             let slots = Self::var_alloc_slots(&v.ty);
-            let slot = out.entry(v.name.name.clone()).or_insert(0);
+            let slot = out.entry(v.name.name.to_string()).or_insert(0);
             if slots > *slot {
                 *slot = slots;
             }
@@ -4841,7 +4888,7 @@ impl Codegen {
     pub fn collect_direct_nested_funcs(items: &[BlockItem], out: &mut Vec<FuncDecl>) {
         for item in items {
             match item {
-                BlockItem::Decl(Decl::Func(f)) if f.body.is_some() => out.push(f.clone()),
+                BlockItem::Decl(Decl::Func(f)) if f.body.is_some() => out.push(f.as_ref().clone()),
                 BlockItem::Stmt(s) => Self::collect_direct_nested_funcs_stmt(s, out),
                 _ => {},
             }
@@ -5467,7 +5514,7 @@ mod tests {
     }
 
     fn plan_spill_slots(items: &[BlockItem], fname: &str) -> (i64, usize, i64) {
-        let mut var_map: HashMap<String, (i64, crate::ast::Type)> = HashMap::new();
+        let mut var_map: HashMap<crate::symbol::Sym, (i64, crate::ast::Type)> = HashMap::new();
         let mut total = 0i64;
         let mut spill = 0i64;
         Codegen::pre_register_vars(
@@ -5518,8 +5565,8 @@ mod tests {
         items: &[BlockItem],
         fname: &str,
         kasan_rz_slots: i32,
-    ) -> (HashMap<String, (i64, crate::ast::Type)>, i64, i64) {
-        let mut var_map: HashMap<String, (i64, crate::ast::Type)> = HashMap::new();
+    ) -> (HashMap<crate::symbol::Sym, (i64, crate::ast::Type)>, i64, i64) {
+        let mut var_map: HashMap<crate::symbol::Sym, (i64, crate::ast::Type)> = HashMap::new();
         let mut total = 0i64;
         let mut spill = 0i64;
         Codegen::pre_register_vars(
@@ -5574,7 +5621,7 @@ mod tests {
         );
         for j in 0..4 {
             assert!(
-                var_map.contains_key(&format!("__kasan_rz_a_{j}")),
+                var_map.contains_key(format!("__kasan_rz_a_{j}").as_str()),
                 "缺红区槽 __kasan_rz_a_{j}"
             );
         }
@@ -5619,11 +5666,11 @@ mod tests {
         });
         let want = cg.frame_layout.spill_off(1);
         cg.homes
-            .insert("v".to_string(), (Location::Spill(1), crate::ast::Type::Long));
+            .insert(crate::symbol::Sym::intern("v"), (Location::Spill(1), crate::ast::Type::Long));
         assert_eq!(cg.var_location("v"), Some(Location::Stack(want)));
         // 反面：没有家的名字回到变量区槽（不得凭空造一个 spill 坐标）。
         cg.var_map
-            .insert("w".to_string(), (-24, crate::ast::Type::Long));
+            .insert(crate::symbol::Sym::intern("w"), (-24, crate::ast::Type::Long));
         assert_eq!(cg.var_location("w"), Some(Location::Stack(-24)));
     }
 
@@ -5869,7 +5916,7 @@ mod tests {
         // 叶子：字段是 `char arr[n]`（VLA），维度里的 `n` 就是被收集的 Ident，便于计数。
         let n_expr = Expr::Ident {
             name: Ident {
-                name: "n".to_string(),
+                name: "n".to_string().into(),
                 span: test_span(),
             },
             span: test_span(),
@@ -5884,7 +5931,7 @@ mod tests {
             ArraySize::Var(Box::new(n_expr)),
         );
         let mut cur = Type::Struct(
-            "leaf".to_string(),
+            crate::symbol::Sym::intern("leaf"),
             std::sync::Arc::new(vec![test_field("arr", leaf_arr)]),
             8,
             false,
@@ -5893,7 +5940,7 @@ mod tests {
         // 20 层二叉共享：到叶子的路径数是 2^20。
         for i in 0..20 {
             cur = Type::Struct(
-                format!("a{i}"),
+                crate::symbol::Sym::intern(&format!("a{i}")),
                 std::sync::Arc::new(vec![
                     test_field("p", test_ptr_to(cur.clone())),
                     test_field("q", test_ptr_to(cur.clone())),
@@ -5914,7 +5961,8 @@ mod tests {
     #[test]
     fn collect_free_idents_type_stops_at_self_referential_record() {
         let fields = std::sync::Arc::new(vec![test_field("next", Type::Int)]);
-        let ty = Type::Struct("list_head".to_string(), fields.clone(), 8, false, false);
+        let ty =
+            Type::Struct(crate::symbol::Sym::intern("list_head"), fields.clone(), 8, false, false);
         let mut vs = crate::visit_set::VisitSet::new();
         let key = std::sync::Arc::as_ptr(&fields) as usize;
         assert_eq!(

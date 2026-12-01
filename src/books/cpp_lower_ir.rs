@@ -532,7 +532,8 @@ fn d740_c_initializer_elements_reuse_the_d730_verdict() {
         "D740: struct/union element positions must resolve a field type"
     );
     assert!(
-        s.contains("designator: Designator::Field(f)") && s.contains("fld.name == f.name"),
+        s.contains("let Designator::Field(f) = &**designator else {")
+            && s.contains("fld.name.as_str() == f.name.as_str()"),
         "D740: a `.field = ...` designator must use the named field's type, not position"
     );
     assert!(

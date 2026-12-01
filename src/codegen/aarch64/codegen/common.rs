@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 pub(crate) fn find_func<'a>(prog: &'a Program, name: &str) -> Option<&'a FuncDecl> {
     prog.decls.iter().find_map(|d| match d {
-        Decl::Func(f) if f.name.name == name => Some(f),
+        Decl::Func(f) if f.name.name == name => Some(f.as_ref()),
         _ => None,
     })
 }

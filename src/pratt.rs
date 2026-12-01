@@ -282,7 +282,7 @@ impl PrattParser {
     fn nud_ident(&mut self, tok: Tok) -> ast::Expr {
         let name = tok.text.clone();
         let id = Ident {
-            name,
+            name: name.into(),
             span: tok.span.clone(),
         };
         Expr::Ident {
@@ -616,7 +616,7 @@ impl PrattParser {
             return Err(());
         }
         let id = Ident {
-            name: field_tok.text.clone(),
+            name: field_tok.text.clone().into(),
             span: field_tok.span.clone(),
         };
         let is_arrow = op_tok.kind == TokKind::Arrow;

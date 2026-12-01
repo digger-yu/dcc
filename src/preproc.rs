@@ -11511,7 +11511,7 @@ n\
             .iter()
             .find(|d| d.code == "E0203")
             .unwrap_or_else(|| panic!("expected E0203, got: {:?}", out.diags));
-        assert!(err.span.file.ends_with("bad.h"), "file: {}", err.span.file);
+        assert!(err.span.file().ends_with("bad.h"), "file: {}", err.span.file());
         assert_eq!(err.span.line, 3);
         let src_line = err.source_line.clone().unwrap_or_default();
         assert!(src_line.contains("stop here in header"), "source_line: {src_line}");

@@ -164,7 +164,7 @@ pub fn volatile_global_names(prog: &crate::ast::Program) -> HashSet<String> {
     prog.decls
         .iter()
         .filter_map(|d| match d {
-            Decl::Var(v) if v.quals.is_volatile() => Some(v.name.name.clone()),
+            Decl::Var(v) if v.quals.is_volatile() => Some(v.name.name.to_string()),
             _ => None,
         })
         .collect()
@@ -178,12 +178,15 @@ pub fn volatile_global_names(prog: &crate::ast::Program) -> HashSet<String> {
 ///   * 其余（前驱边还没发完，例如循环回跳）⇒ 整体清。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JumpEdges {
-    pub counts: HashMap<String, u32>,
+    pub counts: HashMap<crate::symbol::Sym, u32>,
 }
 
 impl JumpEdges {
     fn add(&mut self, name: &str) {
-        *self.counts.entry(name.to_string()).or_insert(0) += 1;
+        *self
+            .counts
+            .entry(crate::symbol::Sym::intern(name))
+            .or_insert(0) += 1;
     }
     /// 指向 `name` 的边数（没出现过 = 0）。
     pub fn count(&self, name: &str) -> u32 {
@@ -274,15 +277,17 @@ fn expr_jump_targets(e: &Expr, out: &mut JumpEdges) {
                 }
             }
         },
-        E::AsmExpr {
-            outputs, inputs, ..
-        } => {
+        E::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &**data;
             for x in outputs.iter().chain(inputs.iter()) {
                 expr_jump_targets(x, out);
             }
         },
         E::StmtExpr { block, .. } => block_jump_targets(block, out),
-        E::Offsetof { indices, .. } => {
+        E::Offsetof { data, .. } => {
+            let crate::ast::OffsetofPayload { indices, .. } = &**data;
             for i in indices {
                 expr_jump_targets(i, out);
             }
@@ -299,12 +304,13 @@ fn stmt_jump_targets(s: &Stmt, out: &mut JumpEdges) {
         // 这个信号，因为调用方需要的只是名字集；间接跳转的存在与否由
         // [`has_unnamed_jump`] 单独回答。
         Stmt::GotoIndirect { expr, .. } => expr_jump_targets(expr, out),
-        Stmt::AsmGoto {
-            goto_labels,
-            outputs,
-            inputs,
-            ..
-        } => {
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                goto_labels,
+                outputs,
+                inputs,
+                ..
+            } = &**data;
             for l in goto_labels {
                 out.add(&l.name);
             }
@@ -437,7 +443,7 @@ fn local_names(f: &FuncDecl) -> HashSet<String> {
         .params
         .iter()
         .filter_map(|p| p.name.as_ref())
-        .map(|i| i.name.clone())
+        .map(|i| i.name.to_string())
         .collect();
     if let Some(body) = &f.body {
         collect_local_names_block(body, &mut out);
@@ -449,7 +455,7 @@ fn collect_local_names_block(b: &Block, out: &mut HashSet<String>) {
     for it in &b.items {
         match it {
             BlockItem::Decl(Decl::Var(v)) => {
-                out.insert(v.name.name.clone());
+                out.insert(v.name.name.to_string());
             },
             BlockItem::Decl(Decl::Func(f)) => {
                 // 嵌套函数的体不属于外层帧：它自己一帧，名字也不与外层相交。
@@ -498,7 +504,7 @@ fn collect_local_names_item(it: &BlockItem, out: &mut HashSet<String>) {
     match it {
         BlockItem::Stmt(s) => collect_local_names_stmt(s, out),
         BlockItem::Decl(Decl::Var(v)) => {
-            out.insert(v.name.name.clone());
+            out.insert(v.name.name.to_string());
         },
         _ => {},
     }
@@ -591,8 +597,8 @@ fn stmt_has_asm(s: &Stmt) -> bool {
             ..
         } => {
             init.as_ref().is_some_and(|s| stmt_has_asm(s))
-                || cond.as_ref().is_some_and(expr_has_asm)
-                || step.as_ref().is_some_and(expr_has_asm)
+                || cond.as_deref().is_some_and(expr_has_asm)
+                || step.as_deref().is_some_and(expr_has_asm)
                 || stmt_has_asm(body)
         },
         Stmt::Block { b, .. } => block_has_asm(b),
@@ -653,7 +659,7 @@ fn expr_has_asm(e: &Expr) -> bool {
         E::Call { callee, args, .. } => expr_has_asm(callee) || args.iter().any(expr_has_asm),
         E::CompoundLit { inits, .. } | E::InitList { inits, .. } => inits.iter().any(init_has_asm),
         E::StmtExpr { block, .. } => block_has_asm(block),
-        E::Offsetof { indices, .. } => indices.iter().any(|i| expr_has_asm(i)),
+        E::Offsetof { data, .. } => data.indices.iter().any(|i| expr_has_asm(i)),
     }
 }
 

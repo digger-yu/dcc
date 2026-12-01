@@ -37,7 +37,7 @@ impl Codegen {
                 if v.is_extern && v.init.is_none() {
                     continue;
                 }
-                let Some(g) = self.globals_raw.get(&v.name.name) else {
+                let Some(g) = self.globals_raw.get(v.name.name.as_str()) else {
                     continue;
                 };
                 let ty = if g.is_tls { STT_TLS } else { STT_OBJECT };
@@ -81,7 +81,7 @@ impl Codegen {
                     // 符号类型必须是 `STT_NOTYPE`，与 ET_REL 那份（`rel_symbols.rs` 的同一条规则）
                     // 口径一致：GAS 对未定义引用从不标函数类型。
                     if !self.sym_index.contains_key(&resolved_name)
-                        && (exec_referenced.contains(&f.name.name)
+                        && (exec_referenced.contains(f.name.name.as_str())
                             || exec_referenced.contains(&resolved_name))
                     {
                         self.symbols.push(ElfSym {
@@ -97,7 +97,11 @@ impl Codegen {
                     continue;
                 }
                 if let Some(&off) = self.labels.get(&resolved_name) {
-                    let sz = self.func_sizes.get(&f.name.name).copied().unwrap_or(0);
+                    let sz = self
+                        .func_sizes
+                        .get(f.name.name.as_str())
+                        .copied()
+                        .unwrap_or(0);
                     // ifunc 属性: 函数符号类型为 STT_GNU_IFUNC
                     let sym_type = if f.ifunc_resolver.is_some() {
                         STT_GNU_IFUNC
