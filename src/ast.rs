@@ -1469,6 +1469,17 @@ pub enum Type {
     ULongLong,
     Int128,
     UInt128, // __int128 / __uint128_t
+    /// C23 位精确整型 `_BitInt(N)` / `unsigned _BitInt(N)`。
+    ///
+    /// `bits` 是**语义精度** N（决定 `_Generic` 类型同一性、通常算术转换与
+    /// `__builtin_clzg`/`ctzg` 的位宽），`unsigned` 是符号性。
+    /// 当前后端按最小可容纳的标准整型承载（≤8→1 字节 … ≤64→8 字节；>64 仍按
+    /// 64 位承载），因此 `size()` 是**存储尺寸**而非语义精度；需要语义精度的
+    /// 地方请走 [`Type::integer_bits`]。
+    BitInt {
+        bits: u32,
+        unsigned: bool,
+    },
     Float,
     Double,
     LongDouble,
@@ -1585,6 +1596,18 @@ fn type_eq(a: &Type, b: &Type, assuming: &mut AssumingRecords, depth: u32) -> bo
                     .all(|(x, y)| qual_eq(x, y, assuming, depth))
         },
         (Type::Named(n1), Type::Named(n2)) => n1 == n2,
+        // `_BitInt(N)` 的类型同一性由精度 N + 符号性决定：
+        // `signed _BitInt(N)`、`_BitInt(N)` 是同一类型，`unsigned _BitInt(N)` 不是。
+        (
+            Type::BitInt {
+                bits: b1,
+                unsigned: u1,
+            },
+            Type::BitInt {
+                bits: b2,
+                unsigned: u2,
+            },
+        ) => b1 == b2 && u1 == u2,
         // 其余都是无载荷的叶子标量：变体不同即不同类型。
         _ => core::mem::discriminant(a) == core::mem::discriminant(b),
     }
@@ -1683,6 +1706,7 @@ impl std::fmt::Debug for Type {
             Func(ret, params) => f.debug_tuple("Func").field(ret).field(params).finish(),
             Named(name) => f.debug_tuple("Named").field(name).finish(),
             Atomic(inner) => f.debug_tuple("Atomic").field(inner).finish(),
+            BitInt { bits, unsigned } => write!(f, "BitInt({bits}, {unsigned})"),
         }
     }
 }
@@ -1981,6 +2005,7 @@ impl Type {
             Type::LongLong | Type::ULongLong => dm.long_long as usize,
             Type::Double => 8,
             Type::Int128 | Type::UInt128 => 16,
+            Type::BitInt { bits, .. } => Self::bitint_storage_size(*bits),
             Type::Array(elem, ArraySize::Const(n)) => {
                 let elem_sz = elem.size();
                 // 防止超大数组大小导致内存分配失败 (如 [100000000000000001][3])
@@ -2063,6 +2088,7 @@ impl Type {
             Type::LongLong | Type::ULongLong => dm.long_long_align as usize,
             Type::Double => dm.double_align as usize,
             Type::Int128 | Type::UInt128 => 16,
+            Type::BitInt { bits, .. } => Self::bitint_storage_size(*bits),
             Type::Array(elem, ArraySize::Const(_)) => elem.align(),
             Type::Array(elem, ArraySize::Var(_)) => elem.align(),
             // SIMD 向量的自然对齐 = 其总字节数 (GCC: V16QI=128b, V8DF=256b,
@@ -2123,8 +2149,85 @@ impl Type {
                 | Type::ULongLong
                 | Type::Int128
                 | Type::UInt128
+                | Type::BitInt { .. }
         )
     }
+
+    /// `_BitInt(N)` 的**存储**字节数（当前后端能承载的宽度）。
+    ///
+    /// 语义精度走 [`Type::integer_bits`]；这里只决定 ABI/布局，二者在 N > 64
+    /// 时会分叉（后端暂用 8 字节承载，见 [`Type::BitInt`] 的说明）。
+    pub fn bitint_storage_size(bits: u32) -> usize {
+        if bits <= 8 {
+            1
+        } else if bits <= 16 {
+            2
+        } else if bits <= 32 {
+            4
+        } else {
+            8
+        }
+    }
+
+    /// 整型的**语义**位宽：`_BitInt(N)` 返回 N，其余按存储尺寸换算。
+    ///
+    /// `__builtin_clzg`/`__builtin_ctzg` 的单参数回退值与 `clz = bits-1-bsr`
+    /// 都必须用这个值，不能用 `size()*8`（`_BitInt(256)` 的存储是 8 字节）。
+    pub fn integer_bits(&self) -> u32 {
+        match self {
+            Type::BitInt { bits, .. } => *bits,
+            other => (other.size() * 8) as u32,
+        }
+    }
+
+    pub fn is_bitint(&self) -> bool {
+        matches!(self, Type::BitInt { .. })
+    }
+
+    /// 把 `_BitInt(N)` 降级成当前后端真正承载它的标准整型（同尺寸、同符号性）。
+    ///
+    /// 只用于 **codegen 的机械路径**（装载/截断/浮点转换/寄存器宽度）；类型
+    /// 同一性与通常算术转换仍用 `BitInt` 本身，否则 `_Generic` 与 `wb` 字面量
+    /// 的精度信息会丢。
+    pub fn bitint_base(&self) -> Option<Type> {
+        match self {
+            Type::BitInt { bits, unsigned } => {
+                let base = match Self::bitint_storage_size(*bits) {
+                    1 => {
+                        if *unsigned {
+                            Type::UChar
+                        } else {
+                            Type::SChar
+                        }
+                    },
+                    2 => {
+                        if *unsigned {
+                            Type::UShort
+                        } else {
+                            Type::Short
+                        }
+                    },
+                    4 => {
+                        if *unsigned {
+                            Type::UInt
+                        } else {
+                            Type::Int
+                        }
+                    },
+                    _ => {
+                        if *unsigned {
+                            Type::ULongLong
+                        } else {
+                            Type::LongLong
+                        }
+                    },
+                };
+                Some(base)
+            },
+            _ => None,
+        }
+    }
+
     pub fn is_arith(&self) -> bool {
         self.is_int()
             || matches!(
@@ -2179,6 +2282,43 @@ impl Type {
     /// 先判别, 非整数类型只会在同秩时命中「返回自身」这条保守路径)。
     pub fn usual_arith_type(&self, other: &Type) -> Type {
         use Type::*;
+        // C23 位精确整型：**不做**整型提升（`0wb + 0wb` 仍是 `_BitInt(1)`，
+        // `~0wb` 仍是 `_BitInt(1)`），结果精度按 N3747 的通常算术转换取两个
+        // 操作数精度的最大值；符号性不同时，无符号侧精度不低于有符号侧取
+        // 无符号，否则有符号侧更宽、能表示无符号侧全部值而取有符号。
+        if let (
+            BitInt {
+                bits: b1,
+                unsigned: u1,
+            },
+            BitInt {
+                bits: b2,
+                unsigned: u2,
+            },
+        ) = (self, other)
+        {
+            let (bits, unsigned) = if u1 == u2 {
+                ((*b1).max(*b2), *u1)
+            } else if *u1 {
+                if b1 >= b2 {
+                    (*b1, true)
+                } else {
+                    (*b2, false)
+                }
+            } else if b2 >= b1 {
+                (*b2, true)
+            } else {
+                (*b1, false)
+            };
+            return BitInt { bits, unsigned };
+        }
+        // 与标准整型混合：按后端承载 `_BitInt` 的同尺寸标准整型走既有规则
+        // (`long long`/`int` 等)，避免把精度表扩成两套。
+        if self.is_bitint() || other.is_bitint() {
+            let a = self.bitint_base().unwrap_or_else(|| self.clone());
+            let b = other.bitint_base().unwrap_or_else(|| other.clone());
+            return a.usual_arith_type(&b);
+        }
         let a = self.int_promotion();
         let b = other.int_promotion();
         let rank = |t: &Type| -> i32 {
@@ -2399,6 +2539,7 @@ pub fn type_kind_summary(ty: &Type) -> String {
         Type::ULongLong => "ulonglong".into(),
         Type::Int128 => "int128".into(),
         Type::UInt128 => "uint128".into(),
+        Type::BitInt { bits, .. } => format!("bitint{}", bits),
         Type::Float => "float".into(),
         Type::Double => "double".into(),
         Type::LongDouble => "longdouble".into(),
@@ -2453,6 +2594,13 @@ impl std::fmt::Display for Type {
             Type::ULongLong => write!(f, "unsigned long long"),
             Type::Int128 => write!(f, "__int128"),
             Type::UInt128 => write!(f, "__uint128_t"),
+            Type::BitInt { bits, unsigned } => {
+                if *unsigned {
+                    write!(f, "unsigned _BitInt({})", bits)
+                } else {
+                    write!(f, "_BitInt({})", bits)
+                }
+            },
             Type::Float => write!(f, "float"),
             Type::Double => write!(f, "double"),
             Type::LongDouble => write!(f, "long double"),

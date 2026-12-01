@@ -185,6 +185,13 @@ pub fn optimize_with_full_target(
         );
         dump_after_pass("fold_const_return_calls", module);
     }
+    // `__builtin_sprintf` 返回值的编译期区间：把 `result != N` /
+    // `result < MIN || MAX < result` 折成常量。必须在内联前做，格式实参里的
+    // `int_range(min,max)` 还是直接调用，能拿到确定的区间摘要。
+    if level > 0 && !opt_skipped("printf_return_value") {
+        crate::facts::run_pass("printf_return_value", module, &mut facts, crate::printf_fold::run);
+        dump_after_pass("printf_return_value", module);
+    }
     if level > 0 && !opt_skipped("propagate_function_pointer_locals") {
         crate::facts::run_pass(
             "propagate_function_pointer_locals",
@@ -278,6 +285,19 @@ pub fn optimize_with_full_target(
             propagate_const_locals_in_conditions,
         );
         dump_after_pass("propagate_const_locals_in_conditions", module);
+    }
+    // 位级常量传播：`a &= 1`、`a <<= 31`、`a *= 4` 这类直线运算后，
+    // 用已知 0/1 位证明 `a & 1 == 0`、`a >= 0` 等条件恒假。它只改条件，
+    // 判定不了就保持原样。
+    if !opt_skipped("bit_ccp") {
+        crate::facts::run_pass("bit_ccp", module, &mut facts, crate::bit_ccp::run);
+        dump_after_pass("bit_ccp", module);
+    }
+    // 等值事实传播：`a.x = i;` 之后 `a.x != i` 恒假（含 `if` 两支给同一个值的合流）。
+    // 与 `bit_ccp` 同层：都只改条件、判定不了就原样保留。
+    if !opt_skipped("equal_prop") {
+        crate::facts::run_pass("equal_prop", module, &mut facts, crate::equal_prop::run);
+        dump_after_pass("equal_prop", module);
     }
     // IPA modref: 跨过程 "哪些指针形参被写穿" 摘要 + 只对「地址逃逸点全部是已证明
     // 不写的调用实参」的局部折叠 __builtin_constant_p。必须排在 fold_constants 之前:
@@ -8760,7 +8780,16 @@ fn mem_lval_key(e: &Expr) -> Option<String> {
         },
         Expr::Deref { e, .. } => Some(format!("*{}", mem_lval_key(e)?)),
         Expr::Index { arr, idx, .. } => {
-            let i = const_eval::eval(idx).ok()?;
+            // 常量下标照旧；符号下标只允许简单标识符，并以 `$name` 与数字下标区分。
+            // 这使直线循环体里 `f[i] = 1; if (f[i] != 1)` 的同迭代转发成立
+            // （ssa-dce-7）；下标变量被写时 `mem_invalidate_lval` 会清掉含 `$name` 的键。
+            let i = match const_eval::eval(idx) {
+                Ok(v) => v.to_string(),
+                Err(_) => match idx.as_ref() {
+                    Expr::Ident { name, .. } => format!("${}", name.name),
+                    _ => return None,
+                },
+            };
             let base = mem_lval_key(arr)?;
             if arr.ty().is_ptr() {
                 Some(format!("*{base}[{i}]"))
@@ -8917,6 +8946,11 @@ fn mem_value_of(e: &Expr, lty: &crate::ast::Type, ctx: &FwdCtx) -> Option<MemVal
             && !ctx.volatile_names.contains(&name.name)
             && crate::ast::type_equal(ty, lty))
         .then(|| MemVal::Stable(name.name.clone(), lty.clone())),
+        // 调用方已经把已知读代换成常量后，右值可能变成 `21 + 21` 这类纯算术。
+        // 不在这一层折掉就会把刚证出的成员事实清成 unknown（ssa-ccp-12）。
+        _ if !float_ty => const_eval::eval(e)
+            .ok()
+            .map(|v| MemVal::Lit(mv_convert(v, lty), lty.clone())),
         _ => None,
     }
 }
@@ -8985,6 +9019,17 @@ fn mem_fresh_allocation_disjoint(old_key: &str, new_key: &str, ctx: &FwdCtx) -> 
         && ctx.fresh_pointers.contains(new_pointer)
 }
 
+fn mem_fresh_fresh_disjoint(a: &str, b: &str, ctx: &FwdCtx) -> bool {
+    let (Some(old_pointer), Some(new_pointer)) =
+        (mem_indirect_key_root(a), mem_indirect_key_root(b))
+    else {
+        return false;
+    };
+    old_pointer != new_pointer
+        && ctx.fresh_pointers.contains(old_pointer)
+        && ctx.fresh_pointers.contains(new_pointer)
+}
+
 fn mem_automatic_param_disjoint(a: &str, b: &str, ctx: &FwdCtx) -> bool {
     let (direct_key, indirect_key) =
         if mem_direct_key_root(a).is_some() && mem_indirect_key_root(b).is_some() {
@@ -9018,6 +9063,7 @@ fn mem_keep_on_store(
         || mem_strict_alias_disjoint(old_key, new_key, ctx)
         || mem_automatic_param_disjoint(old_key, new_key, ctx)
         || mem_fresh_allocation_disjoint(old_key, new_key, ctx)
+        || mem_fresh_fresh_disjoint(old_key, new_key, ctx)
     {
         return true;
     }
@@ -9188,7 +9234,11 @@ fn is_fresh_allocation_value(e: &Expr, allocation_functions: &HashSet<String>) -
     let Expr::Ident { name, .. } = callee.as_ref() else {
         return false;
     };
-    matches!(callee.ty(), Type::Func(..)) && allocation_functions.contains(&name.name)
+    // 内建 malloc 在 AST 里的 callee 仍是隐式 Int 标识符；显式声明的 malloc
+    // 则是 Func。两者都收，但不能把同名局部函数指针变量误当分配函数。
+    let ty_ok = matches!(callee.ty(), Type::Func(..))
+        || (matches!(callee.ty(), Type::Int) && name.name.starts_with("__builtin_"));
+    allocation_functions.contains(&name.name) && ty_ok
 }
 
 fn pointer_value_targets(
@@ -9412,6 +9462,12 @@ fn mem_invalidate_call(facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx) {
 }
 
 fn mem_invalidate_lval(e: &Expr, facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx) {
+    // 符号下标键（`*#p[$i]`）的根是 `#i`，普通 mem_update_facts 只按直接根匹配，
+    // 因此下标变量被写时必须显式清掉所有引用它的下标事实。
+    if let Expr::Ident { name, .. } = e {
+        let marker = format!("${}", name.name);
+        facts.retain(|k, _| !k.contains(&marker));
+    }
     if mem_direct_lval_root(e).is_some() {
         match mem_lval_key(e) {
             Some(key) => mem_update_facts(facts, &key, None, ctx),
@@ -9686,6 +9742,59 @@ fn definite_counted_loop_store(
     Some((key, value))
 }
 
+fn simple_loop_index(
+    init: Option<&Stmt>,
+    cond: Option<&Expr>,
+    step: Option<&Expr>,
+) -> Option<String> {
+    let Stmt::Expr {
+        e: Expr::Assign { l, r, .. },
+        ..
+    } = init?
+    else {
+        return None;
+    };
+    let Expr::Ident { name, .. } = l.as_ref() else {
+        return None;
+    };
+    if !matches!(r.as_ref(), Expr::Int { .. }) {
+        return None;
+    }
+    let ivar = name.name.clone();
+    let cond_name = match cond? {
+        Expr::Binop { l, .. } => match l.as_ref() {
+            Expr::Ident { name, .. } => name.name.clone(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if cond_name != ivar {
+        return None;
+    }
+    match step? {
+        Expr::PostInc { e, .. } | Expr::PreInc { e, .. } => {
+            matches!(e.as_ref(), Expr::Ident { name, .. } if name.name == ivar)
+        },
+        Expr::Assign { l, r, .. } => {
+            matches!(l.as_ref(), Expr::Ident { name, .. } if name.name == ivar)
+                && matches!(r.as_ref(), Expr::Binop { op: BinOp::Add, l, r, .. }
+                    if matches!(l.as_ref(), Expr::Ident { name, .. } if name.name == ivar)
+                        && matches!(r.as_ref(), Expr::Int { v: 1, .. }))
+        },
+        _ => false,
+    }
+    .then_some(ivar)
+}
+
+fn stmt_writes_name(s: &Stmt, name: &str) -> bool {
+    let mut writes = HashMap::new();
+    let mut addr = HashSet::new();
+    let mut asm_names = HashSet::new();
+    let mut incdec = HashSet::new();
+    scan_copy_facts_stmt(s, &mut writes, &mut addr, &mut asm_names, &mut incdec);
+    writes.get(name).is_some_and(|v| !v.is_empty()) || incdec.contains(name)
+}
+
 fn fwd_stmt(s: &mut Stmt, facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx) -> bool {
     match s {
         Stmt::Expr { e, .. } => fwd_expr_stmt(e, facts, ctx),
@@ -9730,7 +9839,9 @@ fn fwd_stmt(s: &mut Stmt, facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx) -> 
             facts.clear();
             ch
         },
-        // 规范正次数循环里的唯一纯存储在退出后必然成立；其余循环仍清空事实。
+        // 只对「简单计数变量 + 体内不写该变量」的 for 做体內直线转发：
+        // 同一迭代里 store→load 必然成立，回边前恢复入口事实即可。其它循环
+        // 仍保守清空，避免跨迭代把旧值代进新的一次迭代。
         Stmt::For {
             init,
             cond,
@@ -9738,13 +9849,29 @@ fn fwd_stmt(s: &mut Stmt, facts: &mut HashMap<String, MemVal>, ctx: &FwdCtx) -> 
             body,
             ..
         } => {
-            if let Some((key, value)) = definite_counted_loop_store(
+            let ipacp = simple_loop_index(init.as_deref(), cond.as_ref(), step.as_ref())
+                .filter(|name| !stmt_writes_name(body.as_ref(), name));
+            let post = definite_counted_loop_store(
                 init.as_deref(),
                 cond.as_ref(),
                 step.as_ref(),
                 body.as_ref(),
                 ctx,
-            ) {
+            );
+            if let Some(ivar) = ipacp {
+                let _ = ivar;
+                // 体內转发只用「本次迭代体內先写入」的事实，不能带入口事实：
+                // 入口值在第二次迭代已经变了，代进去会误编译（pr21332/pr23115）。
+                // 循环出口同样不能恢复入口事实：体里写过的变量已不是入口值。
+                facts.clear();
+                let ch = fwd_stmt(body, facts, ctx);
+                facts.clear();
+                if let Some((key, value)) = post {
+                    mem_update_facts(facts, &key, Some(value), ctx);
+                }
+                return ch;
+            }
+            if let Some((key, value)) = post {
                 facts.clear();
                 mem_update_facts(facts, &key, Some(value), ctx);
             } else {
@@ -10297,6 +10424,22 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
             _ => None,
         }))
         .collect();
+    // 文件级 `const int B = 42` 一类的初值在整个 TU 内不可改写，作为每个函数的
+    // 起始事实；ssa-ccp-12 两次分支证出 a.a == 42 后仍需把它和 B 比较。
+    let static_const_facts: Vec<(String, MemVal)> = module
+        .source()
+        .decls
+        .iter()
+        .filter_map(|decl| {
+            let Decl::Var(v) = decl else { return None };
+            if !v.quals.is_const() || v.is_extern || v.init.is_none() {
+                return None;
+            }
+            let init = v.init.as_ref()?;
+            let c = const_eval::eval(init).ok()?;
+            Some((format!("#{}", v.name.name), MemVal::Lit(mv_convert(c, &v.ty), v.ty.clone())))
+        })
+        .collect();
     let prog = module.source_mut();
     // 键是按名字建的：本地声明遮蔽全局时，同一个键会指到两个对象（块前读全局、
     // 块内读局部），所以先把模块级名字与 volatile 名字收出来。标量类型丢限定符，
@@ -10481,6 +10624,7 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
             .iter()
             .map(|(name, ty)| (format!("#{name}"), MemVal::Lit(0, ty.clone())))
             .collect();
+        facts.extend(static_const_facts.iter().cloned());
         any |= fwd_items(&mut body.items, &mut facts, &ctx);
     }
     any
@@ -16787,6 +16931,14 @@ fn simple_stmt_body_ok(body: &Block, in_return: bool, ret_is_void: bool) -> bool
 /// 哪些判据生效由 [`GateMask`] 的命名组合常量声明。成本上限只由 [`cost_limit`]
 /// 决定；成本本身只在 `COST` 判据真的走到时才量（历史顺序是「先形状后成本」，
 /// 提前量一遍会让被形状拒掉的 callee 白付一次全树量尺）。
+fn body_has_undefined_direct_call(body: &Block, funcs: &InlineTable) -> bool {
+    let mut names = std::collections::HashSet::new();
+    collect_callees_block(body, &mut names);
+    names
+        .iter()
+        .any(|name| !name.starts_with("__builtin_") && funcs.get(name).is_none())
+}
+
 pub(crate) fn inline_decision(req: &InlineRequest<'_>) -> InlineVerdict {
     use gates::*;
     let f = req.callee;
@@ -16926,7 +17078,20 @@ pub(crate) fn inline_decision(req: &InlineRequest<'_>) -> InlineVerdict {
         return InlineVerdict::Reject("DCC_INLINE_WALK 闸门关着");
     }
     if g.has(LINKAGE) {
-        let linkable = f.is_static || is_inline_only_def(f);
+        // 非 static 定义若只有一个调用点且带编译期常量实参，可以做 IPA-CP 式的
+        // 体复制：原定义照常发射，外部调用者语义不变（ssa-ccp-12 的 `foo(3)`）。
+        // 不带常量实参的单调用点（snapshot 里的 `ret1()` 等）维持原样。
+        let has_const_arg = req
+            .args
+            .iter()
+            .any(|a| matches!(a, Expr::Int { .. } | Expr::Char { .. }));
+        // 仅当复制进去后有机会把未定义符号的调用折掉时才放行：GCC 的 IPA-CP
+        // 正是用这种单调用点常量实参消去 `link_error()`。不产生这类机会的
+        // 单调用点非 static 函数保持出线代码，避免改动无关反汇编快照。
+        let ipacp_opportunity = body.is_some_and(|b| body_has_undefined_direct_call(b, req.funcs));
+        let linkable = f.is_static
+            || is_inline_only_def(f)
+            || (req.call_sites == 1 && has_const_arg && ipacp_opportunity);
         if !linkable
             || f.is_nested
             || f.is_old_style

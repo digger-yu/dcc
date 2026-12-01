@@ -117,6 +117,7 @@ impl TypePromotionEngine {
             | Type::ULongLong
             | Type::Int128
             | Type::UInt128
+            | Type::BitInt { .. }
             | Type::Bool => TypeClass::Integer,
             Type::Float | Type::Double | Type::LongDouble | Type::Float128 => {
                 TypeClass::FloatingPoint

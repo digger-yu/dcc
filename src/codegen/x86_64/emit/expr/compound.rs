@@ -55,11 +55,18 @@ impl Codegen {
             }
             let le = self.fresh_label();
             let lend = self.fresh_label();
+            let then_ty = then_.ty();
+            let else_ty = else_.ty();
             self.gen_cond_jump_to(cond, &le, false);
             self.gen_expr(then_, dst);
+            // 两支类型不同时必须各自归一到 `?:` 的结果类型。旧版直接落 dst，
+            // `e ? e : 4.0 < -c` 的 int 分支把 0/1 留在 rax 而 xmm0 仍是 4.0，
+            // 于是 -0.0 分支被误判为真（pr126637 运行期死循环）。
+            self.convert_implicit_value_in_reg(dst, &ty, &then_ty);
             self.jmp_rel32(&lend, JumpKind::Jmp);
             self.label(&le);
             self.gen_expr(else_, dst);
+            self.convert_implicit_value_in_reg(dst, &ty, &else_ty);
             self.label(&lend);
         }
     }

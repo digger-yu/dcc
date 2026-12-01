@@ -553,6 +553,7 @@ impl Codegen {
                 | Type::ULongLong
                 | Type::Int128
                 | Type::UInt128
+                | Type::BitInt { .. }
         )
     }
     pub(crate) fn is_int_narrow(src: &Type, dst: &Type) -> bool {
@@ -571,6 +572,10 @@ impl Codegen {
                 | Type::Long
                 | Type::LongLong
                 | Type::Int128
+                | Type::BitInt {
+                    unsigned: false,
+                    ..
+                }
         )
     }
     pub(crate) fn is_sseup_128_aggregate(ty: &Type) -> bool {
@@ -603,6 +608,14 @@ impl Codegen {
             | Type::ULongLong
             | Type::Int128
             | Type::UInt128 => return v,
+            // `_BitInt(N)`：N < 64 时按语义精度截断 + 符号扩展；N ≥ 64 时
+            // 后端只有 64 位承载，直接按寄存器位型处理。
+            Type::BitInt { bits, unsigned } => {
+                if *bits >= 64 {
+                    return v;
+                }
+                (*bits, !*unsigned)
+            },
             _ => return v,
         };
         let mask = (1i128 << bits) - 1;

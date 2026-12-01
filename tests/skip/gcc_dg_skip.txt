@@ -32,12 +32,6 @@ torture/pr123175-1.c
 torture/pr98219-1.c
 torture/pr98219-2.c
 
-# 优化器能力缺口（常量传播 / 别名 / VRP / 折叠）
-tree-ssa/ssa-fre-116.c
-tree-ssa/ssa-ccp-12.c
-tree-ssa/ssa-ccp-32.c
-tree-ssa/builtin-sprintf.c
-
 # 测试树环境缺失
 torture/bitint-28.c
 torture/bitint-30.c
@@ -73,5 +67,4 @@ torture/builtin-modf-1.c
 # (c) CCP / DCE / DSE / 复制传播 / FRE / LIM
 tree-ssa/ssa-ccp-33.c
 tree-ssa/ssa-copyprop-3.c
-tree-ssa/ssa-dce-7.c
 tree-ssa/pr100359.c

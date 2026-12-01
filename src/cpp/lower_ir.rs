@@ -2569,6 +2569,7 @@ fn type_size(ty: &Type) -> u64 {
         Type::Long | Type::ULong => 8,
         Type::LongLong | Type::ULongLong => 8,
         Type::Int128 | Type::UInt128 => 16,
+        Type::BitInt { .. } => ty.size() as u64,
         Type::Float => 4,
         Type::Double => 8,
         Type::LongDouble | Type::Float128 => 16,

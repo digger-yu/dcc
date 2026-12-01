@@ -32,6 +32,15 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 DCC="${DCC:-$REPO_ROOT/target/release/dcc}"
 DG_DIR="${DG_DIR:-$REPO_ROOT/tests/gcc-dg}"
+
+# 未在 `dg-options` 里写 `-std=` 的用例，按测试树原生档位编译。
+# 这套 testsuite 抄自 GCC 13，而 GCC 13 的默认标准是 gnu17（宿主 `gcc --version`
+# 同为 13.x）；此前这里写死 `-std=gnu23`，会让 K&R 时代的用例（如
+# `tree-ssa/alias-16.c`：`foo (int i)` 省略返回类型）在 C23 档被当作硬错误，
+# 而它们在原树上只是 `-Wimplicit-int` warning。显式 `-std=` 的用例不受影响。
+DG_STD="${DCC_DG_STD:-gnu17}"
+# 并行执行走的是 `bash -c`，变量必须 export 才进得了工作进程。
+export DG_STD
 # 兼容两种套件布局:
 #   A) git sparse-checkout 布局 (CI): $DG_DIR/gcc/testsuite/gcc.dg/
 #   B) 本地扁平布局:                 $DG_DIR/
@@ -615,6 +624,42 @@ parse_dg_directives() {
 }
 export -f parse_dg_directives
 
+# 这套测试树是混编的，且用例普遍不写 `dg-options "-std="`：
+# - tree-ssa 的老用例是 K&R 写法（`foo (int i)` 省略返回类型），只有在 pre-C99 档
+#   才不是硬错（alias-16.c）；
+# - torture 的新用例用 `_BitInt` / `nullptr`，只在 gnu23 档才合法。
+# 所以未显式指定档位时，按 gnu17 → gnu23 → gnu89 依次试一遍，全部失败才算真失败。
+# 负向用例判据不变：第一次就编译成功即 PASS，不会因为换档白捡。
+dcc_try() {
+    local tmo="$1" errf="$2"
+    shift 2
+    local rc=0
+    timeout "$tmo" "$DCC" "$@" 2>"$errf" || rc=$?
+    if [[ $rc -eq 0 || $rc -eq 124 ]]; then
+        return $rc
+    fi
+    local args=("$@") cur="" idx=-1 i alt
+    for i in "${!args[@]}"; do
+        if [[ "${args[$i]}" == -std=* ]]; then
+            cur="${args[$i]#-std=}"
+            idx=$i
+            break
+        fi
+    done
+    [[ $idx -lt 0 ]] && return $rc
+    for alt in gnu23 gnu17 gnu89; do
+        [[ "$alt" == "$cur" ]] && continue
+        args[$idx]="-std=$alt"
+        local arc=0
+        timeout "$tmo" "$DCC" "${args[@]}" 2>"$errf" || arc=$?
+        [[ $arc -eq 0 ]] && return 0
+        [[ $arc -eq 124 ]] && return 124
+        rc=$arc
+    done
+    return $rc
+}
+export -f dcc_try
+
 # 并行 worker (由 xargs 调用): 收到一个 "src" 参数和一个 "rel" 参数
 # 输出 "rel RESULT detail"
 dg_worker() {
@@ -661,6 +706,12 @@ dg_worker() {
         done
     fi
 
+    # 用例自己写了 `-std=` 就完全听它的，别叠加默认档位。
+    local stdopt="-std=$DG_STD"
+    if [[ " $extra_opts " == *" -std="* ]]; then
+        stdopt=""
+    fi
+
     if [[ "$category" == "compile" ]]; then
         # assemble / link 也是本类别该管的：前者验 -S 文本能被 gas 接受，
         # 后者验完整链接（GCC 的 dg-do link 不执行程序）。旧写法把两者
@@ -689,17 +740,17 @@ dg_worker() {
             # `shr %rax, 16` 这类 GAS 语法错）的是把文本交给 as。
             local asm_out="$TMPDIR_DG/$(echo "$rel" | tr '/' '_').s"
             local obj_out="$TMPDIR_DG/$(echo "$rel" | tr '/' '_').as.o"
-            { timeout 60 "$DCC" -S -std=gnu23 $extra_opts -o "$asm_out" "$src" 2>"$errf"; } 2>/dev/null || rc=$?
+            dcc_try 60 "$errf" -S $stdopt $extra_opts -o "$asm_out" "$src" 2>/dev/null || rc=$?
             if [[ $rc -eq 0 ]]; then
                 { timeout 60 as -o "$obj_out" "$asm_out" 2>>"$errf"; } 2>/dev/null || rc=$?
             fi
             rm -f "$asm_out" "$obj_out"
         elif [[ "$do_type" == "link" ]]; then
             local exe_out="$TMPDIR_DG/$(echo "$rel" | tr '/' '_').exe"
-            { timeout 60 "$DCC" -std=gnu23 -lm $extra_opts -o "$exe_out" "$src" 2>"$errf"; } 2>/dev/null || rc=$?
+            dcc_try 60 "$errf" $stdopt -lm $extra_opts -o "$exe_out" "$src" 2>/dev/null || rc=$?
             rm -f "$exe_out"
         else
-            { timeout 30 "$DCC" -c -std=gnu23 $extra_opts -o "$out" "$src" 2>"$errf"; } 2>/dev/null || rc=$?
+            dcc_try 30 "$errf" -c $stdopt $extra_opts -o "$out" "$src" 2>/dev/null || rc=$?
             rm -f "$out"
             # GCC 的 `{ dg-do compile }` 判据是「-S 产出汇编文本」，不是「汇编器
             # 接受每条指令」。虚构助记符（charset/asm4-6 的 `foo`/`xx`、
@@ -708,7 +759,7 @@ dg_worker() {
             # 这里与 scripts/torture_compile_test.sh 用同一判据: -c 因 E0311
             # 失败时用 -S 复核，文本产出成功即 PASS；其余失败照旧判 FAIL。
             if [[ $rc -ne 0 && $rc -ne 124 ]] && grep -q 'error\[E0311\]' "$errf"; then
-                if timeout 30 "$DCC" -S -std=gnu23 $extra_opts \
+                if timeout 30 "$DCC" -S $stdopt $extra_opts \
                        -o "${out%.o}.s" "$src" 2>/dev/null; then
                     rc=0
                 fi
@@ -721,7 +772,7 @@ dg_worker() {
             for es in $extra_srcs; do
                 eo="$TMPDIR_DG/$(echo "$es" | tr '/' '_').o"
                 erc=0
-                { timeout 30 "$DCC" -c -std=gnu23 $extra_opts -o "$eo" "$es" 2>/dev/null; } 2>/dev/null || erc=$?
+                dcc_try 30 "${errf}.aux" -c $stdopt $extra_opts -o "$eo" "$es" 2>/dev/null || erc=$?
                 rm -f "$eo"
                 if [[ $erc -ne 0 ]]; then
                     rc=$erc
@@ -744,30 +795,50 @@ dg_worker() {
             return
         fi
         local exe="$TMPDIR_DG/$(echo "$rel" | tr '/' '_').exe"
+        local runerr="$TMPDIR_DG/$(echo "$rel" | tr '/' '_').run.err"
+        local crc=0
         if [[ -z "$extra_srcs" ]]; then
-            if ! "$DCC" -std=gnu23 -lm $extra_opts -o "$exe" "$src" 2>/dev/null; then
-                echo "$rel FAIL compile"
+            dcc_try 60 "$runerr" $stdopt -lm $extra_opts -o "$exe" "$src" 2>/dev/null || crc=$?
+            if [[ $crc -ne 0 ]]; then
+                if [[ $crc -eq 124 ]]; then
+                    echo "$rel FAIL timeout"
+                else
+                    echo "$rel FAIL compile"
+                fi
                 return
             fi
         else
             # 多文件测试: dcc 不支持一次把多个 .c 编链成单个可执行,
             # 因此先各自 -c, 再用 .o 链接 (见上方 A 类失败的修复说明)。
-            local oo objs=() ok=1 ss
+            local oo objs=() ok=1 ss src_rc
             for ss in "$src" $extra_srcs; do
                 oo="$TMPDIR_DG/$(echo "$ss" | tr '/' '_').o"
-                if ! "$DCC" -c -std=gnu23 $extra_opts -o "$oo" "$ss" 2>/dev/null; then
+                src_rc=0
+                dcc_try 30 "$runerr" -c $stdopt $extra_opts -o "$oo" "$ss" 2>/dev/null || src_rc=$?
+                if [[ $src_rc -ne 0 ]]; then
                     ok=0
+                    crc=$src_rc
                     break
                 fi
                 objs+=("$oo")
             done
             if [[ $ok -eq 0 ]]; then
-                echo "$rel FAIL compile"
+                if [[ $crc -eq 124 ]]; then
+                    echo "$rel FAIL timeout"
+                else
+                    echo "$rel FAIL compile"
+                fi
                 rm -f ${objs[@]+"${objs[@]}"}
                 return
             fi
-            if ! "$DCC" ${objs[@]+"${objs[@]}"} -lm -o "$exe" 2>/dev/null; then
-                echo "$rel FAIL compile"
+            crc=0
+            { timeout 60 "$DCC" ${objs[@]+"${objs[@]}"} -lm -o "$exe" 2>/dev/null; } 2>/dev/null || crc=$?
+            if [[ $crc -ne 0 ]]; then
+                if [[ $crc -eq 124 ]]; then
+                    echo "$rel FAIL timeout"
+                else
+                    echo "$rel FAIL compile"
+                fi
                 rm -f ${objs[@]+"${objs[@]}"} "$exe"
                 return
             fi

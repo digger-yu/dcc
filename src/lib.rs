@@ -13,6 +13,7 @@ pub mod ast_gvn;
 #[cfg(test)]
 mod ast_tests;
 pub mod bigalloc;
+pub mod bit_ccp;
 pub mod bitfield_layout;
 #[cfg(test)]
 mod books;
@@ -25,6 +26,7 @@ pub mod cpp;
 pub mod cpuid;
 pub mod debug;
 pub mod diagnostics;
+pub mod equal_prop;
 // 进程环境不变式的闸门 (只看得到测试, 不进产物)
 pub mod driver;
 #[cfg(test)]
@@ -62,6 +64,7 @@ pub mod pass_probe;
 pub mod pass_metrics;
 pub mod pratt;
 pub mod preproc;
+pub mod printf_fold;
 pub mod profile;
 pub mod riscv32;
 pub mod sanitizer;

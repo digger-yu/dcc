@@ -829,6 +829,7 @@ impl Codegen {
         // 源类型就是那个内型 —— 复数→标量这条轴只有一份出处
         // (`complex_to_scalar_take_real`)，本站不在这里再写第二条。
         let src = self.complex_to_scalar_take_real(reg, rty, lty);
+        self.emit_implicit_int_to_float(reg, &src, lty);
         self.convert_assign_rhs_float_to_int(reg, lty, &src);
         self.reduce_assign_value_to_lvalue(reg, lty, &src);
     }
@@ -861,6 +862,15 @@ impl Codegen {
     }
 
     pub(crate) fn gen_int_promote(&mut self, dst: u8, ty: &Type) {
+        // `_BitInt(N)` 的值通道就是承载整型（`bitint_base`: SChar/UChar/…），
+        // 扩展规则也跟着承载整型走。缺这一臂时 1 字节的 `_BitInt(2)` 值
+        // `0xFE` 不扩展，赋值/打印按 254 而不是 -2 传出去（bitint-101）。
+        if let Type::BitInt { .. } = ty {
+            if let Some(base) = ty.bitint_base() {
+                self.gen_int_promote(dst, &base);
+            }
+            return;
+        }
         match ty {
             Type::Char | Type::SChar | Type::Bool => {
                 // movsbq dst, dst_low8

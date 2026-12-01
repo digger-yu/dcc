@@ -1,6 +1,6 @@
 # x86-16（`-m16` / `.code16gcc`）C 后端实施方案
 
-> 状态：方案稿，未开始实现。
+> 状态：已实现（M0–M7），M8 待定。落地提交 `d1ab23cc`；验收见 [dcc-kernel-build-verify-report.md](dcc-kernel-build-verify-report.md) 第 8.16 节（24/24 setup 对象、`setup.bin` 26 016 B、bzImage 启动到 `/init`）。
 > 目标读者：实现者、内核构建验证者。
 > 相关文档：[kernel_build_guide.md](kernel_build_guide.md) 第 9 节、[dcc-kernel-build-verify-report.md](dcc-kernel-build-verify-report.md)、[adding_new_isa.md](adding_new_isa.md)。
 
@@ -78,36 +78,27 @@
 | D3 | 第一版只放行 `-m16` C；`-m32` 仍 `E0319` | 控制范围；`-m16` 与 `-m32` 共用数据模型，后续可自然扩展 |
 | D4 | 新后端走 **AST 直译**（与 x86_64 同层），复用现有优化器 | 新写 SSA 后端成本更高；boot C 体量小，直译 + 简单 peephole 足够 |
 | D5 | ILP32 数据模型用 **线程局部、作用域守卫**，只对 x86-16 生效 | `Type::size/align` 有 ~477 个调用点；全量传参侵入过大。其他 target 保持现状，避免回归 |
-| D6 | 生成代码的普通内存访问统一用 **A32 + `0x67`**；A16 仅用于 far-call 绝对操作数等必须场景 | 省掉 16 位 ModRM 寻址表，且与 gcc 的局部变量寻址形态一致 |
+| D6 | 地址宽度按**可证明的 16 位可达性**逐条选择：`EBP` 栈帧基址 + 16 位位移 → **A16**（`[bp+disp8]`，无 `0x67`）；其他寄存器基址、SIB、下标 → **A32 + `0x67`**；全局符号 → **A16 绝对 disp16 + `R_386_16`** | setup 映像被 `setup.ld` 断言在 32KB 内（`_end <= 0x8000`），栈也在同一段内，故 `bp`/`disp16` 截断安全；指针值可能是 `0xb8000` 等高位地址，不可证明，所以通用寄存器基址仍走 A32（与 gcc `-m16` 一致）。局部访存省 1 字节、全局访存省 3 字节，直接服务尺寸预算（**实现期修订**：原稿为“统一 A32 + `0x67`”，实测不必） |
 | D7 | 内联汇编复用 `shared::asm_source` 管线，注入 code16 编码器；**不支持的助记符硬错** | 不允许静默透传（内核链上没有 GAS 兜底）；boot 的 asm 清单是有限集 |
 | D8 | DWARF/`-S` 第一版降级为“明确报错/警告”，不静默产出半成品 | 避免“看起来成功、其实不可用”的历史问题 |
 
 ## 4. 架构与目录
 
+实际落地是 8 个文件、约 8.9k 行（**实现期修订**：原稿的 `codegen/`、`asm/` 两个子目录按实际耦合度收敛成单文件，`opcode.rs`/`target.rs` 未单独建）：
+
 ```
 src/codegen/x86_16/
-  mod.rs            # Codegen 结构、常量、SectionId/SymId
-  backend.rs        # impl Backend
-  target.rs         # 本后端的 ISA/ABI 常量与小工具
-  object.rs         # 节表、符号表、重定位、ELF32 序列化
-  insn.rs           # 指令形式（Width/Mem/Operand）与字节编码入口
-  opcode.rs         # 前缀策略、ModRM/SIB、立即数/位移
-  codegen/
-    functions.rs    # 函数帧、序言/尾声、参数落槽
-    stmt.rs         # 语句、控制流、switch、标签
-    expr.rs         # 表达式总入口
-    arith.rs        # 32/64 位整数运算
-    mem.rs          # 左值、load/store、成员/下标
-    call.rs         # 直接/间接调用、参数布局
-    cast.rs         # 截断/扩展/64 位转换
-    aggregate.rs    # 结构体/联合体/数组拷贝与初始化
-    vaarg.rs        # va_start/va_arg/va_end
-  asm/
-    mod.rs          # code16 内联汇编入口（注入 asm_source）
-    parse.rs        # AT&T 操作数解析（寄存器/立即数/内存/段前缀/标签）
-    encode.rs       # boot asm 助记符表与编码
-  tests.rs          # 单元/黄金字节/布局断言
+  mod.rs            # Codegen 状态、SectionId/SymId、符号/重定位登记、标签与跳转放松
+  backend.rs        # impl Backend（-S / --asm-fallback=gas → E0363）
+  insn.rs           # 指令形式与前缀策略、ModRM/SIB、A16 disp16、字节编码入口
+  codegen.rs        # AST 直译：函数帧、语句、表达式、调用、64 位、聚合、va_arg
+  asm.rs            # code16 内联汇编：AT&T 操作数解析 + 约束/修饰符 + 编码
+  object.rs         # ELF32/EM_386/ET_REL/SHT_REL 序列化
+  inventory.rs      # boot asm 清单分类（cfg(test)）
+  tests.rs          # 单元/黄金字节/布局断言（cfg(test)）
 ```
+
+原稿的职责划分（`functions/stmt/expr/arith/mem/call/cast/aggregate/vaarg` 与 `asm/{parse,encode}`）在实现中仍然成立，只是不再各占一个文件：前缀/寻址从 `opcode.rs` 并入 `insn.rs`，ISA/ABI 常量随 `Target`/`DataModel` 留在共享层。
 
 共享层只做**加法**：
 
@@ -260,10 +251,7 @@ Module(AST) ──► 函数划分/节分配 ──► AST 直译(指令选择) 
 | `repe cmpsb` | `F3 A6`（无前缀，与 GAS 一致） |
 | REX | **禁止** |
 
-普通内存访问统一 A32 + `0x67`，避免实现 16 位 ModRM 表；例外：
-
-- `lcallw *mem` 的绝对操作数：gcc 生成 `FF 1E disp16` + `R_386_16`；
-- 内联汇编模板里显式要求 16 位寄存器/寻址的形态。
+地址宽度按 D6 逐条选择：`EBP` 栈帧基址 + 16 位位移走 A16（`[bp+disp8]`，省掉 `0x67`），其他寄存器基址/SIB/下标走 A32 + `0x67`，全局符号走 A16 绝对 `disp16` + `R_386_16`。因此不需要实现完整的 16 位 ModRM 表，只用到 `mod=00 rm=110` 的 disp16 特例。
 
 关键编码（用于黄金测试）：
 
@@ -272,7 +260,7 @@ Module(AST) ──► 函数划分/节分配 ──► AST 直译(指令选择) 
 | `pushl %ebp` | `66 55` |
 | `movl %esp, %ebp` | `66 89 E5` |
 | `subl $N, %esp` | `66 81 EC imm32` |
-| `movl %eax, -28(%ebp)` | `67 66 89 45 E4` |
+| `movl %eax, -28(%ebp)` | `66 89 46 E4`（A16；A32 形态才是 `67 66 89 45 E4`） |
 | `movl $42, %eax` | `66 B8 2A 00 00 00` |
 | `addl %edx, %eax` | `66 01 D0` |
 | `call rel32` | `66 E8 rel32`（`R_386_PC32`，字段写 `-4`） |

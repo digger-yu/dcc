@@ -1397,6 +1397,43 @@ impl Codegen {
         }
     }
 
+    /// 取「入口帧顶」：`push %r13` 之后的 rsp，(也就是保存的旧 r13 所在格)。
+    ///
+    /// 过对齐帧的序言会把 %r13 下调到对齐基线 (`emit_over_align_base`)，此后
+    /// `%r13+16` 不再是 CFA、`%r13+8` 不再是返回地址 —— 原值只剩锚点槽里一份
+    /// (`emit_over_align_anchor` 写的就是它)。`__builtin_dwarf_cfa` 与
+    /// `__builtin_return_address` 都必须从这里起算，否则在带 64 字节对齐局部的
+    /// 函数里会拿到一个偏低的假帧顶 (torture/stackalign/dwarf-cfa-1)。
+    pub fn emit_entry_frame_top(&mut self, dst: u8) {
+        let name = GAS_REG64[(dst & 15) as usize];
+        if self.cur_func_do_align && self.cur_func_over_align > 16 {
+            let off = self.cur_func_anchor_off;
+            self.emit_insn(
+                &Insn::mov_rm_mem(true, Width::B64, dst, 13, off as i32)
+                    .with_gas(format!("mov {}(%r13), {name}", off)),
+            );
+        } else {
+            self.emit_insn(
+                &Insn::mov_rm_reg(Width::B64, dst, 13).with_gas(format!("mov %r13, {name}")),
+            );
+        }
+    }
+
+    /// `lea dst, [base + off]`（基址任意，用于入口帧顶之上继续取偏移）。
+    pub fn emit_lea_reg_disp(&mut self, dst: u8, base: u8, off: i64) {
+        let mut insn = Insn::new(
+            X86_64Opcode::Lea {
+                dst: OpcodeOperand::Reg(dst, Width::B64),
+                mem: MemOperand::bp_disp(base, off as i32),
+                rip_relative: false,
+            },
+            &[],
+        );
+        insn.gas_text =
+            Some(format!("lea {}, {}", gas_mem_disp(base, off), GAS_REG64[(dst & 15) as usize]));
+        self.emit_insn(&insn);
+    }
+
     pub fn emit_mov_mem_r13(&mut self, reg: u8, off: i64) {
         self.load_stack(reg, off);
     }

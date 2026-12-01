@@ -937,6 +937,19 @@ fn ast_type_to_dwarf_ex(ty: &crate::ast::Type, expand_members: bool) -> debug::D
             byte_size: 16,
             kind: debug::DwarfTypeKind::Base(debug::TypeEncoding::Unsigned),
         },
+        Type::BitInt { bits, unsigned } => debug::DwarfType {
+            name: if *unsigned {
+                format!("unsigned _BitInt({bits})")
+            } else {
+                format!("_BitInt({bits})")
+            },
+            byte_size: ty.size() as u64,
+            kind: debug::DwarfTypeKind::Base(if *unsigned {
+                debug::TypeEncoding::Unsigned
+            } else {
+                debug::TypeEncoding::Signed
+            }),
+        },
         Type::Float => debug::DwarfType {
             name: "float".to_string(),
             byte_size: 4,

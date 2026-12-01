@@ -1432,6 +1432,11 @@ fn is_known_f_option(opt: &str) -> bool {
         "-ftree-bit-ccp",
         "-fno-tree-ccp",
         "-ftree-ccp",
+        // `-fprintf-return-value`：允许把 `__builtin_sprintf` 等的返回值折叠成
+        // 常量区间。dcc 的 `printf_return_value` pass 始终开启，这里接受该旗标
+        // 以免 gcc.dg 用例刷 "unknown -f option ignored"。
+        "-fprintf-return-value",
+        "-fno-printf-return-value",
         "-fno-ipa-cp-alien",
         "-fipa-cp-alien",
         "-fipa-cp-clone",

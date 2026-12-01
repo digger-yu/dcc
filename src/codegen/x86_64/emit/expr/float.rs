@@ -686,6 +686,54 @@ impl Codegen {
             ); // test reg32, reg32
         }
     }
+    /// 隐式整数 → 浮点交付：值已在 GP 寄存器 `reg`，结果按 C 约定落到
+    /// `xmm0`（float/double）或 `st(0)`（long double）。
+    ///
+    /// 与显式 `(double)i` 共用同一组指令，但这里是**值层面**转换：三元运算符
+    /// 两支类型不同时（如 `e ? e : 4.0 < -c`，then 为 double、else 为 int）
+    /// 必须在选中支求值后把值归一到结果类型。旧版标量三元直接 `gen_expr`
+    /// 两支，else 支的 0/1 留在 rax 而 xmm0 仍是参与比较的 4.0，于是
+    /// `-0.0` 分支被误判为真（pr126637 运行期死循环）。
+    pub(crate) fn emit_implicit_int_to_float(&mut self, reg: u8, src: &Type, tgt: &Type) {
+        if !matches!(tgt, Type::Float | Type::Double | Type::LongDouble) {
+            return;
+        }
+        let width = if matches!(tgt, Type::Float) {
+            SimdWidth::SS
+        } else {
+            SimdWidth::SD
+        };
+        if matches!(src, Type::ULong | Type::ULongLong) {
+            self.emit_ulong_to_float(reg, !matches!(tgt, Type::Float));
+        } else if matches!(
+            src,
+            Type::UInt | Type::UChar | Type::UShort | Type::Bool | Type::Enum(..)
+        ) {
+            // 32 位写自动零扩展高 32 位；无符号 64 位转换走上面的专用路径。
+            self.emit_insn(&Insn::mov_rm_reg(
+                crate::codegen::shared::asm_operand::Width::B32,
+                reg,
+                reg,
+            ));
+            self.emit_insn(&Insn::cvt2sd_reg(true, width, 0, reg));
+        } else if matches!(
+            src,
+            Type::Long | Type::LongLong | Type::Int | Type::Char | Type::SChar | Type::Short
+        ) {
+            let wide = matches!(src, Type::Long | Type::LongLong);
+            if wide {
+                self.emit_insn(&Insn::cvt2sd_reg(true, width, 0, reg));
+            } else {
+                self.emit_insn(&Insn::cvt2sd_reg_b32(true, width, 0, reg));
+            }
+        } else {
+            return;
+        }
+        if matches!(tgt, Type::LongDouble) {
+            self.emit_xmm0_to_st0(&Type::Double);
+        }
+    }
+
     pub(crate) fn emit_ulong_to_float(&mut self, dst: u8, is_double: bool) {
         let l_pos = self.fresh_label();
         let l_done = self.fresh_label();

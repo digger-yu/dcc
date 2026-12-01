@@ -444,6 +444,10 @@ fn best_effort_lower_type(ty: &ast::Type) -> ValueType {
             bits: 128,
             signed: false,
         },
+        ast::Type::BitInt { unsigned, .. } => ValueType::Integer {
+            bits: (ty.size() * 8) as u16,
+            signed: !*unsigned,
+        },
         ast::Type::Float => ValueType::Float { bits: 32 },
         ast::Type::Double => ValueType::Float { bits: 64 },
         ast::Type::LongDouble => ValueType::Float { bits: 128 },
@@ -1694,6 +1698,10 @@ impl Lowering {
             Type::UInt128 => ValueType::Integer {
                 bits: 128,
                 signed: false,
+            },
+            Type::BitInt { unsigned, .. } => ValueType::Integer {
+                bits: (ty.size() * 8) as u16,
+                signed: !*unsigned,
             },
             Type::Float => ValueType::Float { bits: 32 },
             Type::Double => ValueType::Float { bits: 64 },

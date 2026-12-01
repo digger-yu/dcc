@@ -3912,11 +3912,14 @@ impl Codegen {
                     return true;
                 }
                 let is_clz = name == "__builtin_clzg";
-                // GCC 语义: int → 32 位, 其余按操作数类型宽度.
+                // GCC 语义: int → 32 位, 其余按操作数类型**语义**宽度.
+                // `_BitInt(256)` 的存储只有 8 字节，但 clz 起点必须是 256：
+                // 用 `integer_bits()` 而不是 `size()*8`，否则 clz(1) 会得到 63
+                // 而不是 255（pr128904-3）。
                 let bits = if args[0].ty() == Type::Int {
                     32
                 } else {
-                    args[0].ty().size() as i32 * 8
+                    args[0].ty().integer_bits() as i32
                 };
                 // 左到右求值: 先 x (rax) 并存栈 (连推两次保持 16 对齐, fb 若含调用也安全),
                 // 再 fb → rdx. 单参数形式没有显式 fb, GCC 用类型宽度作回退值
@@ -3946,7 +3949,10 @@ impl Codegen {
                         crate::codegen::shared::asm_operand::Width::B64,
                         1,
                     ));
-                    self.emit_insn(&Insn::alu_rm_reg_imm8_b64(0, 1, (bits - 1) as i64));
+                    // 必须用 imm32：`_BitInt(256)` 的 bits-1 = 255 超出 imm8
+                    // 的取值范围（imm8 会按有符号 8 位编码成 -1，clz 结果因此变成
+                    // -1 而不是 255，pr128904-3 就是在这里挂的）。
+                    self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, 1, (bits - 1) as i64));
                 }
                 // x==0 ? fb : rcx  —— test 置 ZF 后 cmovz 选 fb.
                 self.emit_insn(&Insn::test_rm_reg(
@@ -4063,6 +4069,69 @@ impl Codegen {
                     }
                 }
                 self.emit_insn(&Insn::alu_rm_reg_imm8(4, 0, 1)); // and eax, 1
+                if dst != 0 {
+                    self.mov(dst, 0);
+                }
+                true
+            },
+            // __builtin_parityg(x): C23 泛型奇偶校验（位宽跟随实参类型）。
+            // 与 clzg/ctzg 同理按**语义**宽度走 `integer_bits()`：`_BitInt(129)`
+            // 的存储只有 8 字节，但 `~(unsigned _BitInt(129))0` 在语义上是
+            // 129 个 1（奇），按 64 位存储数就会答成偶（bitint-139）。
+            "__builtin_parityg" => {
+                if args.is_empty() {
+                    self.mov_imm(dst, 0);
+                    return true;
+                }
+                let ty = args[0].ty();
+                // GCC 语义: int → 32 位, 其余按操作数类型语义宽度.
+                let bits = if ty == Type::Int {
+                    32
+                } else {
+                    ty.integer_bits() as i64
+                };
+                let full128 = matches!(ty, Type::Int128 | Type::UInt128);
+                self.gen_expr(&args[0], Self::EVAL_BASE); // rax = 值(, rdx = 高半)
+                if full128 {
+                    // 奇偶性对异或是线性的（popcount(a^b) 的奇偶 = 两者奇偶之和），
+                    // 高半异或进低半再数一次即可。
+                    self.emit_insn(&Insn::alu_rm_reg_reg(
+                        crate::codegen::x86_64::opcode::AluOp::Xor,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                        0,
+                        2,
+                    )); // xor rax, rdx
+                } else if bits < 64 {
+                    // 语义宽度 < 存储宽度：超出 N 的位不属于这个值（ragged 高位
+                    // 可能带残值），先用移位把高位清掉。
+                    let sh = (64 - bits) as u8;
+                    self.emit_insn(&Insn::shift_reg_imm8_c1_b64(0b100, 0, sh)); // shl rax, 64-N
+                    self.emit_insn(&Insn::shift_reg_imm8_c1_b64(0b101, 0, sh)); // shr rax, 64-N
+                } else if bits > 64 && ((bits - 64) & 1) != 0 {
+                    // `_BitInt(N>64)` 只有 64 位存储，语义高位按 bit63 复制；
+                    // 高位个数 (N-64) 为奇数时才影响奇偶性，先把 bit63 寄到 rdx。
+                    self.mov(2, 0);
+                    self.emit_insn(&Insn::shift_reg_imm8_c1_b64(0b101, 2, 63)); // shr rdx, 63
+                }
+                self.emit_insn(&Insn::popcnt_reg_reg_b64(0)); // popcnt rax, rax
+                self.emit_insn(&Insn::alu_rm_reg_imm8(4, 0, 1)); // and eax, 1
+                if !full128 && bits > 64 && ((bits - 64) & 1) != 0 {
+                    self.emit_insn(&Insn::new(
+                        crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                            op: crate::codegen::x86_64::opcode::AluOp::Xor,
+                            width: crate::codegen::shared::asm_operand::Width::B64,
+                            dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                0,
+                                crate::codegen::shared::asm_operand::Width::B64,
+                            ),
+                            src: crate::codegen::x86_64::opcode::Operand::Reg(
+                                2,
+                                crate::codegen::shared::asm_operand::Width::B64,
+                            ),
+                        },
+                        &[],
+                    )); // xor rax, rdx（高位那 (N-64) 个 1 的奇偶）
+                }
                 if dst != 0 {
                     self.mov(dst, 0);
                 }
@@ -4194,10 +4263,13 @@ impl Codegen {
                 true
             },
             // __builtin_dwarf_cfa(): DWARF 规范帧地址。本后端序言固定为
-            // `push r13; mov rsp,r13`, CFI 规则是 CFA = r13+16 (跨过保存的
-            // 旧 r13 与返回地址)。测试要求同一调用点的两个函数拿到相同 CFA。
+            // `push r13; mov rsp,r13`, CFI 规则是 CFA = 入口帧顶 + 16 (跨过保存的
+            // 旧 r13 与返回地址)。测试要求同一调用点的两个函数拿到相同 CFA ——
+            // 包括序言把 %r13 下调过的过对齐帧，所以基址必须走
+            // `emit_entry_frame_top`，不能直接 `lea 16(%r13)`。
             "__builtin_dwarf_cfa" => {
-                self.emit_lea_r13(0, 16); // rax = r13 + 16
+                self.emit_entry_frame_top(0); // rax = 入口帧顶
+                self.emit_lea_reg_disp(0, 0, 16); // rax = 入口帧顶 + 16
                 if dst != 0 {
                     self.mov(dst, 0);
                 }
@@ -4205,12 +4277,9 @@ impl Codegen {
             },
             // __builtin_return_address(level): 返回地址
             "__builtin_return_address" => {
-                // push r13 后 r13 指向保存的旧 r13，返回地址位于 [r13+8]。
-                self.emit_insn(&Insn::mov_rm_reg(
-                    crate::codegen::shared::asm_operand::Width::B64,
-                    0,
-                    13,
-                )); // mov rax, r13
+                // 入口帧顶那一格里存的是保存的旧 r13，返回地址位于 [入口帧顶+8]。
+                // 过对齐帧里 %r13 已被下调，故同样走 `emit_entry_frame_top`。
+                self.emit_entry_frame_top(0); // rax = 入口帧顶
                 let level = if let Some(Expr::Int { v, .. }) = args.first() {
                     *v as i32
                 } else {

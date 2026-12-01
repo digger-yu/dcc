@@ -3638,6 +3638,8 @@ impl<'a> Parser<'a> {
                 "__builtin_strncmp" | "__builtin_strncasecmp" |
                 "__builtin_ffs" | "__builtin_ffsl" | "__builtin_ffsll" |
                 "__builtin_parity" | "__builtin_parityl" | "__builtin_parityll" |
+                // C23 泛型奇偶校验：位宽随实参类型，返回 int。
+                "__builtin_parityg" |
                 "__builtin_clrsb" | "__builtin_clrsbl" | "__builtin_clrsbll" |
                 "__builtin_printf" | "__builtin_fprintf" |
                 "__builtin_snprintf" | "__builtin_vsnprintf" |
@@ -13117,6 +13119,13 @@ impl<'a> Parser<'a> {
             Type::ULongLong => "long long unsigned int".to_string(),
             Type::Int128 => "__int128".to_string(),
             Type::UInt128 => "__int128 unsigned".to_string(),
+            Type::BitInt { bits, unsigned } => {
+                if *unsigned {
+                    format!("unsigned _BitInt({bits})")
+                } else {
+                    format!("_BitInt({bits})")
+                }
+            },
             Type::Float => "float".to_string(),
             Type::Double => "double".to_string(),
             Type::LongDouble => "long double".to_string(),
@@ -13455,6 +13464,9 @@ impl<'a> Parser<'a> {
             Type::Int128 | Type::UInt128 => BitfieldTypeFace::Prec(128),
             Type::Enum(_, _, Some(under)) => self.bitfield_type_face(&under.base),
             Type::Enum(..) => BitfieldTypeFace::Prec(32),
+            // gcc 的 `BITINT_TYPE` 也在四族里，精度就是 `TYPE_PRECISION` = N：
+            // `_BitInt(22) a : 7` 合法（bitint-34），`_BitInt(8) a : 9` 超宽。
+            Type::BitInt { bits, .. } => BitfieldTypeFace::Prec(*bits),
             Type::Atomic(inner) => self.bitfield_type_face(&inner.base),
             Type::Named(_) => BitfieldTypeFace::Undecided,
             _ => BitfieldTypeFace::Invalid,
@@ -14028,6 +14040,10 @@ impl<'a> Parser<'a> {
         let mut is_long = 0u8;
         let mut is_short = false;
         let mut base: Option<Type> = None;
+        // `_BitInt(N)` 的语义精度：不能直接折成基础类型，否则 `_Generic`/`wb`
+        // 字面量的精度信息会丢（`0wb + 1wb` 的 `_BitInt(2)` 会被折成 `int`）。
+        // 符号性仍由 is_unsigned/pre_unsigned 决定。
+        let mut bitint_width: Option<u32> = None;
         // unsigned/signed 在第一个 loop 中被跳过时标记,
         // 传递给第二个 loop 处理. 这样 `unsigned const char`
         // 和单独的 `unsigned` 都能正确解析.
@@ -14659,21 +14675,11 @@ impl<'a> Parser<'a> {
                 TokKind::Ident if self.cur.text == "_BitInt" => {
                     self.advance();
                     let width = self.parse_bitint_width();
-                    // 映射到基础类型, signed/unsigned 由 is_unsigned 标志决定
-                    match width {
-                        0..=8 => {
-                            base = Some(Type::Char);
-                        },
-                        9..=16 => {
-                            is_short = true;
-                        },
-                        17..=32 => {
-                            base = Some(Type::Int);
-                        },
-                        _ => {
-                            is_long = 2;
-                        },
-                    }
+                    // 保留语义精度；符号性与后面第一个 loop 的 signed/unsigned 合并。
+                    bitint_width = Some(width.max(1));
+                    base = None;
+                    is_short = false;
+                    is_long = 0;
                 },
                 // 🟢 `D951`：这一位从前有一圈「`__` 前缀 + 后面像声明符 ⇒ 直接丢掉」的内核属性宏
                 // eater —— gcc 没有那张表，未定义的 `__X` 是一枚普通标识符，必须落到名字查找
@@ -14701,8 +14707,19 @@ impl<'a> Parser<'a> {
         // 4 字节 int（步长 4、`movsxd` 4 字节装载），而 `_BitInt(1)` / `const
         // _BitInt(1)` 是 1 字节 `Char`，同一个数组的三种拼写走出两种布局，bar()
         // 结果全错。C23 里 `signed _BitInt(N)` 与 `_BitInt(N)` 是同一个类型。
-        if pre_signed && base.is_none() && !self.is_peek_type_start_after_unsigned() {
+        if pre_signed
+            && bitint_width.is_none()
+            && base.is_none()
+            && !self.is_peek_type_start_after_unsigned()
+        {
             base = Some(Type::Int); // signed alone = signed int
+        }
+        if let Some(bits) = bitint_width {
+            let ty = Type::BitInt {
+                bits,
+                unsigned: is_unsigned || pre_unsigned,
+            };
+            return Some(self.finish_type(ty, specifiers_only));
         }
         if base.is_some() || is_unsigned || is_long > 0 || is_short {
             let ty = self.resolve_base(base, is_unsigned, is_long, is_short);
@@ -15051,6 +15068,7 @@ impl<'a> Parser<'a> {
                 let mut lng = 0u8;
                 let mut shrt = false;
                 let mut b: Option<Type> = None;
+                let mut bitint_w: Option<u32> = None;
                 loop {
                     match self.cur.kind {
                         TokKind::KwSigned => {
@@ -15088,26 +15106,23 @@ impl<'a> Parser<'a> {
                         },
                         TokKind::Ident if self.cur.text == "_BitInt" => {
                             self.advance();
-                            let width = self.parse_bitint_width();
-                            match width {
-                                0..=8 => {
-                                    b = Some(Type::Char);
-                                },
-                                9..=16 => {
-                                    shrt = true;
-                                },
-                                17..=32 => {
-                                    b = Some(Type::Int);
-                                },
-                                _ => {
-                                    lng = 2;
-                                },
-                            }
+                            bitint_w = Some(self.parse_bitint_width().max(1));
+                            b = None;
+                            shrt = false;
+                            lng = 0;
                         },
                         _ => break,
                     }
                 }
-                if b.is_some() || uns || lng > 0 || shrt {
+                if let Some(bits) = bitint_w {
+                    under_ty = Some(Box::new(
+                        Type::BitInt {
+                            bits,
+                            unsigned: uns,
+                        }
+                        .into(),
+                    ));
+                } else if b.is_some() || uns || lng > 0 || shrt {
                     under_ty = Some(Box::new(
                         Self::d904_keep_signed_spelling(
                             self.resolve_base(b, uns, lng, shrt),
@@ -15640,21 +15655,10 @@ impl<'a> Parser<'a> {
                 // _BitInt(N): C23 定宽整数类型 (也在第一个 loop 中处理,但 unsigned 在第二个 loop)
                 TokKind::Ident if self.cur.text == "_BitInt" => {
                     self.advance();
-                    let width = self.parse_bitint_width();
-                    match width {
-                        0..=8 => {
-                            base = Some(Type::Char);
-                        },
-                        9..=16 => {
-                            is_short = true;
-                        },
-                        17..=32 => {
-                            base = Some(Type::Int);
-                        },
-                        _ => {
-                            is_long = 2;
-                        },
-                    }
+                    bitint_width = Some(self.parse_bitint_width().max(1));
+                    base = None;
+                    is_short = false;
+                    is_long = 0;
                 },
                 // constexpr: C23 编译期常量声明.
                 // 变量: 隐含 const, 必须以常量表达式初始化
@@ -15733,8 +15737,15 @@ impl<'a> Parser<'a> {
             } else {
                 base
             };
-            let ty = self.resolve_base(base, is_unsigned, is_long, is_short);
-            let ty = Self::d904_keep_signed_spelling(ty, pre_signed);
+            let ty = if let Some(bits) = bitint_width {
+                Type::BitInt {
+                    bits,
+                    unsigned: is_unsigned || pre_unsigned,
+                }
+            } else {
+                let ty = self.resolve_base(base, is_unsigned, is_long, is_short);
+                Self::d904_keep_signed_spelling(ty, pre_signed)
+            };
             // __attribute__((mode(...))): 在 vector_size 之前应用到基类型
             // 例如: int __attribute__((mode(DI))) __attribute__((vector_size(16)))
             // 先将 int 覆盖为 DI (8 bytes), 然后 vector_size(16) 计算 count=2
@@ -21097,6 +21108,7 @@ impl<'a> Parser<'a> {
                 | Type::Imaginary(_)
                 | Type::Int128
                 | Type::UInt128
+                | Type::BitInt { .. }
                 | Type::Enum(..)
         )
     }
@@ -21126,6 +21138,7 @@ impl<'a> Parser<'a> {
                 | Type::LongDouble
                 | Type::Complex(_)
                 | Type::Imaginary(_)
+                | Type::BitInt { .. }
                 | Type::Enum(..)
                 | Type::Ptr(_)
         )
@@ -23096,6 +23109,7 @@ impl<'a> Parser<'a> {
                                 | Type::ULongLong
                                 | Type::Int128
                                 | Type::UInt128
+                                | Type::BitInt { .. }
                                 | Type::Fract
                                 | Type::Accum
                                 | Type::Enum(_, _, _) => 1,
@@ -23427,7 +23441,7 @@ impl<'a> Parser<'a> {
                                     call_ty = a.ty();
                                 }
                             },
-                            "__builtin_popcountg" => call_ty = int_t(),
+                            "__builtin_popcountg" | "__builtin_parityg" => call_ty = int_t(),
                             _ => {},
                         }
                     }
@@ -23537,6 +23551,7 @@ impl<'a> Parser<'a> {
                                     | "__builtin_parity"
                                     | "__builtin_parityl"
                                     | "__builtin_parityll"
+                                    | "__builtin_parityg"
                                     | "__builtin_clrsb"
                                     | "__builtin_clrsbl"
                                     | "__builtin_clrsbll"
@@ -23882,7 +23897,29 @@ impl<'a> Parser<'a> {
                 // 十进制只有 signed 档, 其它进位制穿插 unsigned。旧实现在这里另写了
                 // 一份, 且不含 `0o` —— 加前缀时两侧会对同一字面量推出不同类型。
                 let is_hex_or_oct = !crate::cpp::const_text::is_decimal_literal_text(&s);
-                let ty = if has_unsigned {
+                // C2Y (N3747) 位精确整数字面量：`123wb` / `123uwb`。
+                // 类型不是「按值挑标准整型」，而是**最小精度**的 `_BitInt(N)`：
+                //   有符号：N = 值位数 + 1（0 取 1）；无符号：N = 值位数（0 取 1）。
+                // 这是 `_Generic (1wb, _BitInt(2))` 与 `0wb + 1wb` 精度规则的依据。
+                let suffix_lower = suffix.to_ascii_lowercase();
+                let bitint_unsigned = suffix_lower.ends_with("uwb");
+                let bitint_signed = !bitint_unsigned && suffix_lower.ends_with("wb");
+                let ty = if bitint_unsigned || bitint_signed {
+                    let mag = v.unsigned_abs();
+                    // 值至少要几位：0 记 1 位，其余是最高有效位下标 + 1。
+                    // 这里不数前导零 —— C 前端不许自己算位宽算术（D3 那一格
+                    // 就是宽度错值的老家），按最小精度定义直说。
+                    let bitlen = if mag == 0 { 1 } else { mag.ilog2() + 1 };
+                    let bits = if bitint_unsigned || mag == 0 {
+                        bitlen
+                    } else {
+                        bitlen + 1
+                    };
+                    Type::BitInt {
+                        bits,
+                        unsigned: bitint_unsigned,
+                    }
+                } else if has_unsigned {
                     match long_count {
                         2.. => Type::ULongLong,
                         1 => Type::ULong,
@@ -24468,6 +24505,7 @@ impl<'a> Parser<'a> {
             Type::Array(elem, _) => {
                 Self::collect_upvars_type(&elem.base, local_vars, parent_locals, out);
             },
+            Type::BitInt { .. } => {},
             Type::Func(ret, params) => {
                 Self::collect_upvars_type(&ret.base, local_vars, parent_locals, out);
                 for p in params {
@@ -28995,10 +29033,13 @@ mod tests {
         // 已知残差两格，按实测钉住（不许悄悄改掉，也不许拿猜出来的值填）
         //（原第四格 `int f(void) : 3;` 由 `D694` 站收掉 —— 声明符读成之后类型族那一问就答得出；
         //  原第三格 `int _Atomic a : 3;` 由 `D702` 站收掉 ⇒ 两格都改钉「已收，不许退回静默」）
+        //（原第一格 `struct S { _BitInt(7) b : 8; };` 由位域类型族补上 `Type::BitInt`
+        //  之后收掉：精度 N 就是那一族的 `Prec`，8 > 7 与 gcc 同答 ⇒ 也改钉「已收」。）
         let src = "struct S { _BitInt(7) b : 8; };";
-        assert!(
-            errs(src).is_empty(),
-            "D691: 已知残差 —— 那一形 gcc 拒而本站不收（界外各另有其主）: {src}"
+        assert_eq!(
+            errs(src),
+            vec!["width of ‘b’ exceeds its type".to_string()],
+            "D691: `_BitInt` 位域越界已收（原「gcc 拒而本站不收」那一格关掉，不许退回静默）: {src}"
         );
         assert_eq!(
             errs("struct S { int _Atomic a : 3; };"),

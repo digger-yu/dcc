@@ -715,6 +715,9 @@ impl Codegen {
                             Some(u) => !Self::is_signed_int(&u.base),
                             None => values.iter().all(|(_, v)| *v >= 0),
                         },
+                        // `_BitInt` 位域的符号性只看它自己的 `unsigned`：
+                        // `-funsigned-bitfields` 对它无效（bitint-34）。
+                        Type::BitInt { unsigned, .. } => *unsigned,
                         _ => false,
                     };
                     if !is_unsigned && bw < 64 {
@@ -819,6 +822,7 @@ impl Codegen {
                                 | Type::ULong
                                 | Type::ULongLong
                                 | Type::UInt128
+                                | Type::BitInt { unsigned: true, .. }
                         );
                         self.emit_seg(seg);
                         // 按类型装载（自反 ModRM 的 REX/SIB 规则单源，见

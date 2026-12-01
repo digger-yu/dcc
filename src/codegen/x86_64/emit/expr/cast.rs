@@ -37,6 +37,7 @@ impl Codegen {
             | Type::ULongLong
             | Type::Int128
             | Type::UInt128
+            | Type::BitInt { .. }
             | Type::Enum(..) => Expr::Int {
                 v: 0,
                 span: span.clone(),
@@ -110,7 +111,14 @@ impl Codegen {
             self.emit_lea_r13(0, temp_off);
             return;
         }
-        let src_ty = e.ty();
+        // `_BitInt(N)` 在**类型系统**里保留语义精度（`_Generic`/`wb` 字面量需要），
+        // 但值表示就是后端承载它的标准整型（见 `Type::bitint_base`）。这里把两侧
+        // 都降级到承载类型后再走既有标量转换机械路径：窄化/符号扩展、浮点转换、
+        // 同尺寸 no-op 全部复用，不另开一套。
+        let src_ty_base = e.ty().bitint_base().unwrap_or_else(|| e.ty().clone());
+        let dst_ty_base = ty.bitint_base().unwrap_or_else(|| ty.clone());
+        let src_ty = &src_ty_base;
+        let ty = &dst_ty_base;
         // 同内型的 `_Complex` → `_Complex` 不改变值表示: 源已按 complex rvalue
         // 约定交付 (`rax = 分量对地址`), 直接转发。**不能**落
         // `gen_same_size_bitcast` —— 那条把 rax 当**标量值**抄进临时槽, 于是把
@@ -288,7 +296,7 @@ impl Codegen {
             // 宽读回 —— 虚部是槽里的残值（`(_Complex short)1` 实部 1、虚部垃圾），
             // 且该路径要向量临时带，在没有向量类型的函数里直接 panic
             // （compat/struct-by-value-12_x 的 `init(&g, (_Complex short)1)` 即此）。
-            let src_is_scalar = (Self::is_integer_type(&src_ty)
+            let src_is_scalar = (Self::is_integer_type(src_ty)
                 && !matches!(src_ty, Type::Int128 | Type::UInt128))
                 || matches!(src_ty, Type::Float | Type::Double | Type::LongDouble);
             if src_is_scalar {
@@ -419,13 +427,13 @@ impl Codegen {
             // `gen_bool_convert` 对复数源返回 false（它只会造「与零做 Ne」的整型/
             // 浮点零值），所以这一形必须在这里接进那份唯一判据。
             if matches!(ty, Type::Bool) {
-                self.convert_implicit_value_in_reg(0, ty, &src_ty);
+                self.convert_implicit_value_in_reg(0, ty, src_ty);
                 if dst != 0 {
                     self.mov(dst, 0);
                 }
                 return;
             }
-            let eff = self.complex_to_scalar_take_real(Self::EVAL_BASE, &src_ty, ty);
+            let eff = self.complex_to_scalar_take_real(Self::EVAL_BASE, src_ty, ty);
             if matches!(ty, Type::Float | Type::Double | Type::LongDouble) {
                 // 内型 → 目标浮点精度（含 x87↔SSE 换轨），单一真源。
                 self.emit_scalar_to_xmm0_if_needed_ty(&eff, ty);
@@ -452,7 +460,7 @@ impl Codegen {
         // 位型当成 binary128 读出（静默垃圾）。
         if matches!(src_ty, Type::Float128) || matches!(ty, Type::Float128) {
             self.gen_expr(e, dst);
-            self.emit_to_float128(&src_ty);
+            self.emit_to_float128(src_ty);
             self.emit_from_float128(ty);
             // 整数结果落在 rax；若调用方要的是别的 GP 寄存器，搬过去。
             // 浮点结果恒在 xmm0 / st(0)，与 `dst` 无关。
@@ -477,7 +485,7 @@ impl Codegen {
         // `(LongDouble, 整型)` 分支按 xmm0 取值，所以那一类先收窄再落回原分支。
         let src_is_ld = matches!(src_ty, Type::LongDouble);
         let dst_is_ld = matches!(ty, Type::LongDouble);
-        let src_is_num = (Self::is_integer_type(&src_ty)
+        let src_is_num = (Self::is_integer_type(src_ty)
             && !matches!(src_ty, Type::Int128 | Type::UInt128))
             || matches!(src_ty, Type::Float | Type::Double);
         let dst_is_num = (Self::is_integer_type(ty) && !matches!(ty, Type::Int128 | Type::UInt128))
@@ -487,7 +495,7 @@ impl Codegen {
             // → long double：整数 / float / double 精确拓宽到 st(0)（80-bit 是
             // 它们的真超集，不存在舍入）。结果交付在 st(0)，`dst` 寄存器不承载。
             self.gen_expr(e, dst);
-            self.emit_operand_to_st0(&src_ty, dst);
+            self.emit_operand_to_st0(src_ty, dst);
             return;
         }
         if src_is_ld && !dst_is_ld && dst_is_num {

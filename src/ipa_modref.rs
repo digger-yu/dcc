@@ -16,7 +16,10 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
-use crate::ast::{BinOp, Block, BlockItem, Decl, Expr, FuncDecl, Program, Stmt, Type, VarDecl};
+use crate::ast::{
+    BinOp, Block, BlockItem, Decl, Designator, Expr, FuncDecl, InitItem, Program, Stmt, Type,
+    VarDecl,
+};
 use crate::const_eval::{self, ConstValue};
 use crate::ir::Module;
 
@@ -922,6 +925,61 @@ fn proven_const_locals(
         }
         true
     };
+    // 聚合（按值传入后已被内联成局部）的成员常量：只服务 `__builtin_constant_p`。
+    // 与标量候选共用同一套「未被写 / 地址未逃逸」安全判据；成员路径以 `name.field`
+    // 存在同一张 proven 表里，Ident 名不会含点号，故不会与标量键冲突。
+    let mut member_proven: HashMap<String, i128> = HashMap::new();
+    for v in &all_decls {
+        let name = &v.name.name;
+        if param_names.contains(name)
+            || v.is_extern
+            || v.quals.is_volatile()
+            || v.init.is_none()
+            || bf.object_writes.get(name).copied().unwrap_or(0) != 0
+            || bf.asm_named.contains(name)
+        {
+            continue;
+        }
+        if !matches!(v.ty, Type::Struct(..) | Type::Union(..)) {
+            continue;
+        }
+        let addr = bf.addr_of_counts.get(name).copied().unwrap_or(0);
+        let isolated = addr == 0 && is_inline_generated(name);
+        let via_safe_args = addr != 0 && addr == safe.get(name).copied().unwrap_or(0);
+        if !(isolated || via_safe_args) {
+            continue;
+        }
+        let inits = match v.init.as_ref() {
+            Some(Expr::InitList { inits, .. }) | Some(Expr::CompoundLit { inits, .. }) => inits,
+            _ => continue,
+        };
+        let fields = match &v.ty {
+            Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, _, _) => fields,
+            _ => unreachable!(),
+        };
+        let mut positional = 0usize;
+        for it in inits {
+            let (field_name, value) = match it {
+                InitItem::Designated {
+                    designator: Designator::Field(id),
+                    value,
+                } => (Some(id.name.clone()), value),
+                InitItem::Expr(value) => {
+                    let n = fields.get(positional).map(|f| f.name.clone());
+                    positional += 1;
+                    (n, value)
+                },
+                _ => continue,
+            };
+            let Some(field_name) = field_name else {
+                continue;
+            };
+            if let Ok(cv) = const_eval::eval(value) {
+                member_proven.insert(format!("{name}.{field_name}"), cv);
+            }
+        }
+    }
+
     let cands: Vec<&VarDecl> = all_decls.into_iter().filter(|v| passes(v)).collect();
 
     // 不动点：先把「初值不含任何候选读」的直接算出来，再把含有已证候选的那几条接上。
@@ -933,7 +991,7 @@ fn proven_const_locals(
     for v in &cands {
         by_name.entry(v.name.name.as_str()).or_default().push(v);
     }
-    let mut out: HashMap<String, i128> = HashMap::new();
+    let mut out: HashMap<String, i128> = member_proven;
     loop {
         let mut grew = false;
         for (name, decls) in &by_name {
@@ -1108,6 +1166,25 @@ fn subst_proven_locals(e: &Expr, proven: &HashMap<String, i128>) -> Expr {
             }
             e.clone()
         },
+        Expr::Member {
+            expr,
+            field,
+            span,
+            ty,
+            is_arrow: false,
+        } => {
+            if let Expr::Ident { name, .. } = expr.as_ref() {
+                let key = format!("{}.{}", name.name, field.name);
+                if let Some(v) = proven.get(&key) {
+                    return Expr::Int {
+                        v: *v,
+                        span: span.clone(),
+                        ty: ty.clone(),
+                    };
+                }
+            }
+            e.clone()
+        },
         Expr::Binop { op, l, r, span, ty } => Expr::Binop {
             op: *op,
             l: Box::new(subst_proven_locals(l, proven)),
@@ -1157,10 +1234,25 @@ fn fold_constant_p_expr(e: &mut Expr, proven: &HashMap<String, i128>) {
                     // 二者皆非 ⇒ 0 (与 GCC 对"变量实参返回 0"一致, 也是 constp.c 的断言)。
                     let is_c = const_eval::is_constant_p_arg(&args[0]);
                     let proven_local = matches!(&args[0], Expr::Ident { name: vn, .. } if proven.contains_key(&vn.name));
+                    let proven_member = match &args[0] {
+                        Expr::Member {
+                            expr,
+                            field,
+                            is_arrow: false,
+                            ..
+                        } => match expr.as_ref() {
+                            Expr::Ident { name: vn, .. } => {
+                                proven.contains_key(&format!("{}.{}", vn.name, field.name))
+                            },
+                            _ => false,
+                        },
+                        _ => false,
+                    };
                     let folded_expr_const = !is_c
                         && !proven_local
+                        && !proven_member
                         && const_eval::is_constant(&subst_proven_locals(&args[0], proven));
-                    let v = if is_c || proven_local || folded_expr_const {
+                    let v = if is_c || proven_local || proven_member || folded_expr_const {
                         1
                     } else {
                         0
