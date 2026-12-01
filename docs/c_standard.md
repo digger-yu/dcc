@@ -1,6 +1,7 @@
 # DCC C 标准支持
 
-DCC 默认 `-std=gnu11`（与 Linux 7.1 内核一致，见 Documentation/process/programming-language.rst）。下列条目描述
+DCC 默认 `-std=gnu23`（`D813`：跟随宿主 gcc 15 的裸档；内核那一路自己带 `-std=gnu11`，见
+Documentation/process/programming-language.rst）。下列条目描述
 当前已实现的语法和代码生成子集；未特别说明时，不代表与 GCC 完全兼容。
 
 ## C89 / C90 (ANSI C)
@@ -27,7 +28,7 @@ DCC 默认 `-std=gnu11`（与 Linux 7.1 内核一致，见 Documentation/process
 
 ## C11 (按需实装)
 
-- `_Static_assert` (解析器静默跳过)
+- `_Static_assert`（C11 拼法与 C23 `static_assert` 两形；**真求值**：条件折出 0 即硬拒且不落产物，见 `src/parser.rs` 的 `parse_static_assert`。无消息形产出 `static assertion failed`，带消息形产出 `static assertion failed: "msg"` — `D788`。注意 `static_assert` 只在 C23 是关键字，非 C23 里它只是普通标识符 — `D796`）
 - `_Atomic` (基础类型表支持 + 非基本类型如 `_Atomic struct S`)
 - 匿名 struct/union
 - `<stdatomic.h>` 内建宏（hosted 模式预置 `atomic_int`/`atomic_bool`/`memory_order_*`/`atomic_thread_fence`/`atomic_signal_fence`/`kill_dependency`；freestanding 模式 `__STDC_HOSTED__=0` + `__STDC_NO_ATOMICS__=1` 且不预置）
@@ -50,7 +51,9 @@ DCC 默认 `-std=gnu11`（与 Linux 7.1 内核一致，见 Documentation/process
 - `static_assert` 无消息参数 — ✅ 已实装 (文件级与函数内)
 - 枚举底层类型 `enum E : type` — ✅ 已实装 (枚举常量类型=底层类型)
 - 省略 `=` 的大括号初始化 `int x{5}` — ✅ 已实装 (标量/数组/结构体/嵌套)
-- `[[attributes]]` — ✅ 已实装 (解析器静默跳过 `[[deprecated]]`, `[[maybe_unused]]`, `[[nodiscard]]`; 语义处理 `[[unsequenced]]`, `[[reproducible]]` 映射到 always_inline)
+- `[[attributes]]` — ◐ 部分实装 (解析器静默跳过 `[[deprecated]]`, `[[maybe_unused]]`, `[[nodiscard]]`; 语义处理 `[[unsequenced]]`, `[[reproducible]]` 映射到 always_inline)。
+  **未实现**：`[[gnu::…]]` 属性命名空间、C 侧 `[[noreturn]]` / `[[fallthrough]]` 的语义、
+  `[[deprecated("msg")]]` 的消息输出、未知属性的诊断（gcc 的 `-Wattributes` 侧）
 - `_BitInt(N)` — ⚠️ 部分实装 (按宽度映射到标准整数类型 8/16/32/64)。
   已知限制: 没有 N 位的截断/回绕 (赋值与 `++`/`--` 按宿主宽度回绕),
   `__builtin_*_overflow` 也按宿主宽度判溢出; C2Y N3747 的精度传播
@@ -68,15 +71,20 @@ DCC 默认 `-std=gnu11`（与 Linux 7.1 内核一致，见 Documentation/process
 - `__STDC_ENDIAN_*` — ✅ 已实装 (预定义宏: `__STDC_ENDIAN_BIG__`/`__STDC_ENDIAN_LITTLE__`/`__STDC_ENDIAN_NATIVE__`)
 - `#elifdef` / `#elifndef` — ✅ 已实装 (预处理器条件编译)
 - 扩展浮点类型 `_FloatN` / `_FloatNx` (`_Float16`/`_Float32`/`_Float32x`/
-  `_Float64`/`_Float64x`/`_Float128`/`_Float128x`) — ✅ 已实装 (x86-64 上按
+  `_Float64`/`_Float64x`/`_Float128`/`_Float128x`) — ◐ 部分实装 (x86-64 上按
   TS 18661 格式等价退化映射到 float/double/long double: `_Float32x`=8B、
-  `_Float64x`/`_Float128`/`_Float128x`=16B; 字面量后缀 f16/f32/f64/f128/
+  `_Float64x`/`_Float128`=16B; 字面量后缀 f16/f32/f64/f128/
   f32x/f64x/f128x 正确识别并求值; `_Float16` 暂按 float 退化表示, sizeof 为
-  4, 为已知限制)
+  4, 为已知限制)。**按目标拒收**（`D980`/`D981`，依据宿主 gcc 15.3 的实际行为）：
+  `_Float128x` 一律 `E1192`（gcc 15.3 的 `default_floatn_mode` 对 n=128 没有候选）；
+  arm 上 `_Float16`/`_Float64x`/`_Float128` 一律拒（无 HFmode/TFmode）
 - `<stdfloat.h>` — ✅ 已实装 (dcc 内置头, 提供 `float16_t`..`float128x_t` 与
   `bfloat16_t` typedefs; 宿主 glibc < 2.38 缺该头时由 dcc 直接注入)
 - `%b` / `%B` printf 二进制格式 — ✅ 已实装 (格式检查与运行时行为)
-- `-std=gnu23` / `-std=c23` — ✅ 已实装 (Driver 选项, 默认 `gnu11`)
+- `-std=gnu23` / `-std=c23` — ✅ 已实装 (Driver 选项；裸档默认 `gnu23`)
+- 与 GCC 15.3 的符合性缺口（`_BitInt` 位精确、`constexpr` 的求值强制、DFP、`_Float16`
+  表示、属性表子集、C2Y 无独立模式，以及「`-std` 不做逐条语法门禁」这条全局差异）
+  逐条列在 [`missing_features.md`](./missing_features.md) 的「C / C++ 标准符合性缺口」一节
 
 ## GNU 扩展
 
@@ -115,7 +123,11 @@ DCC 默认 `-std=gnu11`（与 Linux 7.1 内核一致，见 Documentation/process
 - `__extension__` 解析器直接跳过
 - `_Alignof` 对齐查询
 - `__complex__` / `_Complex` 复数类型
-- `_Decimal32/64/128` 十进制浮点
+- `_Decimal32/64/128` — ⚠️ **仅语法接受，无 DFP 语义**：拼写合法，但按二进制浮点表示
+  (`_Decimal32`→`float`、`_Decimal64`→`double`、`_Decimal128`→`long double`，见
+  `src/parser.rs` 的 specifier 分支)；没有 libdecnumber、没有 BID/DPD 算术、没有 `%Df`。
+  riscv64 / arm 目标在解析期直接报 `E1193 decimal floating-point not supported for this
+  target` (`D980`；依据是宿主 gcc 15.3 在这两个目标上也不提供)
 - `_Fract` / `_Accum` 定点数类型
 - `__builtin_va_list` / `__builtin_va_start` / `__builtin_va_arg` / `__builtin_va_end` 可变参数支持
 - `__builtin_choose_expr` / `__builtin_types_compatible_p` 编译期类型选择与判断

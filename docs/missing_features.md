@@ -1,6 +1,7 @@
 # DCC 缺失特性与已知限制
 
-> 最后更新：2026-10-02 — 基于当前源码、测试与脚本审计
+> 最后更新：2026-12-01 — 基于当前源码、测试与脚本审计
+> （2026-12-01 新增「C / C++ 标准符合性缺口」一节，对照宿主 gcc 15.3）
 >
 > 已支持特性详见 `docs/support_features.md`。本文件只记录仍不支持、
 > 明确降级、仍为 stub/no-op，或缺少测试契约的项目。
@@ -28,6 +29,86 @@
 |------|------|
 | `const typeof(<含内建类型查询的表达式>)` 的 `const` 丢失 | `parse_type()` 的 `typeof(...)` 分支在操作数前后快照/回写 `decl_storage`/`decl_attrs`/`spec_quals`/`decl_quals`/`spec_addr_space`/`decl_auto_type`，但操作数本身走到 `__builtin_types_compatible_p(...)` 这条分支时（`parser.rs` 里直接 `parse_type()` 两次后 `continue`）**不保存/恢复** `spec_quals`，于是外层 `typeof(...)` 恢复出来的 spec 限定符与进入时不同。实测 `include/kunit/test.h` 的 `_KUNIT_BASE_BINARY_ASSERTION`：`const typeof(left) __left = (left)` 与 `const typeof(right) __right = (right)` 是同一行宏展开的两个兄弟，dump 出来 `__left` 的 `quals=const`、`__right` 的 `quals=0`。影响：依赖 `quals.is_const()` 的常量传播收不到后者（`if (__left == __right)` 折不掉，KCOV `trace-cmp` 跟着插桩）。当前由 `opt.rs::block_cand_of` 的「块内无写点」判据绕过（非 const 候选 + `collect_cprop_disqualifiers(hazards_only=false)` 写集剪枝），不阻塞内核构建。修 parser 需先把 `parse_type()` 的限定符状态改成显式入参/返回值，牵连面大，暂不动。 |
 
+
+## C / C++ 标准符合性缺口（对照 GCC 15.3）
+
+> 本节只回答一件事：**标准文本里的哪些东西 dcc 还没有**。平台、链接、自举类缺口见本文件
+> 其余小节；已支持项见 `docs/c_standard.md` 与 `docs/support_features.md`。
+> 状态取自源码与 `tests/skip/` 基线，不取自计划文档；每条都给复核入口。
+
+### 全局差异：`-std` 不做逐条语法门禁
+
+`StdMode` 只驱动少数语义与关键字开关（`__STDC_VERSION__`、隐式 `int` 声明、
+`static_assert` 是否为关键字、函数返回类型上的顶层限定符折不折）。因此 `-std=c89` 仍接受
+C99/C11 语法，`-std=c99` 仍接受 C23 语法 —— gcc 会逐条拒。**这是比任何单个特性都大的
+差异**，也意味着不能拿 dcc 当可移植性门禁。
+
+`-std=c++98` / `-std=c++03` 没有独立模式，直接折成 `StdMode::Cpp11`（`src/cli.rs` 的映射
+分支，注释自述「C++98 语料在 C++11 下仍然成立」）。C++98 专有差异（`>>` 模板闭合、
+`long long` 的可用性等）既不检查也不拒收。
+
+### C 侧
+
+| 缺口 | 现状 | 证据 |
+|------|------|------|
+| `_BitInt(N)` 位精确 | 按宽度映射到 8/16/32/64 位宿主类型；无 N 位截断/回绕，>64 位不支持，C2Y N3747 的精度传播未实现 | `docs/c_standard.md` 的 `_BitInt` 行；`tests/skip/gcc_dg_skip.txt` 的 `bitint-*.c` |
+| `constexpr` 的求值强制 | 只等价 `inline` + `always_inline`，不强制编译期求值，也不对非法常量表达式报错 | `docs/c_standard.md` |
+| `_Decimal32/64/128` | 无 DFP：拼写映射到 `float`/`double`/`long double`；riscv64/arm 解析期即 `E1193` | `src/parser.rs` 的 `KwDecimal*` 分支与 `d980_spelling_in_scope` |
+| `_Float16` 真实表示 | 退化成 `float`（`sizeof` 为 4） | `docs/c_standard.md` |
+| `_Float128x` | 一律拒（与 gcc 15.3 默认钩子的行为对齐，因为默认钩子也交不出该类型） | `src/parser.rs` 的 `d980_spelling_in_scope` |
+| `[[attributes]]` | 只 5 个；无 `[[gnu::…]]` 命名空间、无 C 侧 `[[noreturn]]`/`[[fallthrough]]` 语义、无未知属性诊断 | `docs/c_standard.md` 的 `[[attributes]]` 行 |
+| GCC 15 专有 `hardbool` 属性 | 未支持，14 个 torture 用例整族跳过 | `tests/skip/gcc_dg_skip.txt` |
+| C2Y 草案 | 无独立模式，`-std=c2y`/`gnu2y` 折成 C23 | `src/cli.rs` 的两条 `c2y` 映射 |
+| 真 SIMD intrinsics | `src/headers/x86intrin.h` 仅 205 行标量模拟，无 AVX/AVX-512 intrinsic（`_mm256_*`、`<immintrin.h>` 全无） | 该文件头注释自述 |
+| OpenMP | `#pragma omp` 只被收集（记行号 + 指令文本），无并行区域降级 | `src/preproc.rs` 的 `omp` 分支 |
+| `#pragma GCC target/optimize/ivdep/push_options` | 无 | 全仓无实现 |
+| 优化器：VRP、通用 TBAA、向量化、libm 内建常量折叠 | 缺；截至 2026-12-01，`tree-ssa/ssa-ccp-33.c`、`ssa-copyprop-3.c`、`pr100359.c`、`builtin-math-3/4/6/7.c`、`builtin-cproj-1.c`、`builtin-explog-1.c`、`builtin-nonneg-1.c`、`builtin-minmax-1.c`、`builtin-modf-1.c` 仍在 skip 列表（该列表随修复收缩，以文件现状为准） | `tests/skip/gcc_dg_skip.txt` |
+| `-O1/-O2` 档位基线 | 默认档零失败；`-O1/-O2` 仍有 link_error 类、`__builtin_constant_p` 常量判定、`_FORTIFY_SOURCE` 的 `__printf_chk` 族、`-finstrument-functions`、pr58385 | `tests/skip/torture_known_fail_execute.txt` 头注释 |
+
+### C++ 侧
+
+**标准模式**：有 `c++11/14/17/20/23`，**没有 `c++26`**（`src/cli.rs` 无该分支；gcc 15 已有部分
+C++26）。C++98/03 见上文「全局差异」。
+
+**按版本列缺失特性**：
+
+| 版本 | 缺口 |
+|------|------|
+| C++17 | 类模板实参推导（CTAD，含 deduction guide）、折叠表达式 —— 二者在 `src/cpp/` 全仓 0 处实现；聚合允许 public 非虚基类，而聚合槽表只数直接字段（账本 D409） |
+| C++20 | `<=>`（lexer 无 spaceship token）、`import std` 与 header units（只有一条解析测试）、`constinit` 的强制语义（只有关键字）、`if consteval`、`[[likely]]`/`[[unlikely]]`/`[[no_unique_address]]`、`explicit(bool)` |
+| C++20 模块 | 自研 BMF 文本格式，不是标准 PCM/IFC；无 header unit、无 `std` 模块 |
+| C++20 concepts | 约束求值只覆盖 `sizeof(T)<=N` / `same_as` / `derived_from` 一类，非完整约束求解 |
+| C++23 | 多下标、`<expected>`、`<flat_map>`、`<print>` 已有；缺 `<stacktrace>`、`<mdspan>`、`<generator>`、`import std` |
+
+**核心语义缺口**（比缺头文件更致命；来源是 `docs/cpp_native_gcc_ledger_local.md` 的 288 条 ⚪，
+这里只摘影响面最大的）：
+
+1. 重载解析不完整：构造决议的宽容档只比元数、不问形参类型；braced 临时一条可行性都不问；
+   整型→枚举、scoped enum 的语境转换不问。
+2. 名字查找不是两阶段：类体按整段扁平表查，不看声明点之前那一截；不同命名空间的同名类型
+   被认成一枚。
+3. 体外模板成员定义不解析（`template <class T, int N> vec<T,N>::vec() {}`）。
+4. dependent base（模板类型形参作基类）硬报「基类找不到」。
+5. 类模板实例的静态数据成员从不发射实体。
+6. 引用 declarator 覆盖不全：`int (&r)[3]`、引用包裹函数指针的形参。
+7. 赋值/复合赋值的求值顺序不按 C++17 `[expr.ass]` 从右往左。
+8. 全局引用变量定义被拒（`int &gref = ip;`）。
+
+**标准库**：`src/cpp/stdlib/headers/` 共 54 个头，libstdc++ 有数百个。缺
+`<stack>` `<queue>` `<unordered_map>` `<random>` `<sstream>` `<fstream>` `<iomanip>`
+`<variant>` `<atomic>` `<format>` `<complex>` `<valarray>` `<barrier>` `<latch>`
+`<semaphore>` `<stop_token>` `<memory_resource>` `<execution>` `<stacktrace>`
+`<mdspan>` `<generator>` `<locale>`；已有的 `<regex>`/`<ranges>`/`<filesystem>`/
+`<thread>`/`<chrono>` 是子集实现。
+
+### 复核命令
+
+```bash
+cat tests/skip/gcc_dg_skip.txt                              # C：gcc dg 已知缺口
+grep -c '^- \[ \] ⚪' docs/cpp_native_gcc_ledger_local.md    # C++：账本未支持项条数
+sed -n '/fn level(/,/^    }/p' src/cpp/feature_matrix.rs      # C++：能力矩阵真源
+sed -n '2589,2640p' src/cli.rs                               # -std 映射（含 c++98/c2y 折档）
+```
 
 ## 链接器 / 对象文件限制
 

@@ -167,7 +167,8 @@ from build artifacts — `scripts/probe_backend_features.sh` fails CI when the d
 
 ## Supported C subset
 
-Default `-std=gnu11` (matches the kernel). Full matrix: [`docs/c_standard.md`](./docs/c_standard.md).
+Default `-std=gnu23` (`D813`: parity with host gcc 15; the kernel build path passes
+`-std=gnu11` explicitly). Full matrix: [`docs/c_standard.md`](./docs/c_standard.md).
 
 | Standard | Covered |
 |---|---|
