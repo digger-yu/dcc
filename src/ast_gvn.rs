@@ -27,20 +27,20 @@ pub fn run(module: &mut Module, level: u8) {
 fn gvn_program(prog: &mut Program, fenv_access: bool) {
     // 文件作用域 volatile 对象：读它们的表达式不得被 CSE/拷贝传播掉。
     // 先按不可变借用收一遍，再进下面的可变借用循环（否则撞 borrowck）。
-    let volatile_globals: HashSet<String> = prog
+    let volatile_globals: HashSet<crate::symbol::Sym> = prog
         .decls
         .iter()
         .filter_map(|d| match d {
-            Decl::Var(v) if v.quals.is_volatile() => Some(v.name.name.to_string()),
+            Decl::Var(v) if v.quals.is_volatile() => Some(v.name.name),
             _ => None,
         })
         .collect();
     // 文件作用域对象的声明类型（判断赋值是否带隐式转换要用）。
-    let global_types: HashMap<String, Type> = prog
+    let global_types: HashMap<crate::symbol::Sym, Type> = prog
         .decls
         .iter()
         .filter_map(|d| match d {
-            Decl::Var(v) => Some((v.name.name.to_string(), v.ty.clone())),
+            Decl::Var(v) => Some((v.name.name, v.ty.clone())),
             _ => None,
         })
         .collect();
@@ -108,15 +108,15 @@ fn stmt_has_static_local(s: &crate::ast::Stmt) -> bool {
 #[derive(Clone, Default)]
 struct ValTrack {
     /// 表达式键 → (已算出它的变量名, 该表达式读到的名字集)。
-    avail: HashMap<String, (String, HashSet<String>)>,
+    avail: HashMap<String, (crate::symbol::Sym, HashSet<crate::symbol::Sym>)>,
     /// 变量名 → 它被初始化/赋值时的来源名 (拷贝传播)。
-    copies: HashMap<String, String>,
+    copies: HashMap<crate::symbol::Sym, crate::symbol::Sym>,
 }
 
 impl ValTrack {
     /// `written` 里的名字被改写 ⇒ 凡「读到过它」的条目与指向它的拷贝立刻作废;
     /// 以它为目标的那条也作废 (它现在的值已经不是当时那个表达式了)。
-    fn kill_names(&mut self, written: &HashSet<String>) {
+    fn kill_names(&mut self, written: &HashSet<crate::symbol::Sym>) {
         if written.is_empty() {
             return;
         }
@@ -134,10 +134,10 @@ impl ValTrack {
 }
 
 /// 一个表达式里出现的**全部**变量名 (作为值编号的依赖集)。
-fn names_in(e: &Expr, out: &mut HashSet<String>) {
+fn names_in(e: &Expr, out: &mut HashSet<crate::symbol::Sym>) {
     match e {
         Expr::Ident { name, .. } => {
-            out.insert(name.name.to_string());
+            out.insert(name.name.to_string().into());
         },
         Expr::Binop { l, r, .. }
         | Expr::Assign { l, r, .. }
@@ -207,22 +207,22 @@ fn is_opaque_expr(e: &Expr) -> bool {
 ///
 /// 旧实现只认 `Assign { l: Expr::Ident }`, 于是 `a[i] = 0;` 不把 `a` 记为已写,
 /// `int b = a[0];` 之后合并就会把 `b` 与 `a` 当成同一个不变的名字。
-fn written_root(e: &Expr, out: &mut HashSet<String>) {
+fn written_root(e: &Expr, out: &mut HashSet<crate::symbol::Sym>) {
     // 与 `collect_expr_writes` 回答的是同一个问题（「这棵表达式改了哪些根对象」),
     // 写两份必然漂移, 故此处只转发。
     collect_expr_writes(e, out);
 }
 
 /// 沿 `Index` / `Member` / `Deref` 链找到根对象名; 链上出现 `Deref`/`->` 记为间接写。
-fn written_root_chain(e: &Expr, out: &mut HashSet<String>) {
+fn written_root_chain(e: &Expr, out: &mut HashSet<crate::symbol::Sym>) {
     match e {
         Expr::Ident { name, .. } => {
-            out.insert(name.name.to_string());
+            out.insert(name.name.to_string().into());
         },
         Expr::Index { arr, idx, .. } => {
             written_root_chain(arr, out);
             if is_opaque_expr(idx) {
-                out.insert(String::new());
+                out.insert(String::new().into());
             }
         },
         Expr::Member {
@@ -231,23 +231,23 @@ fn written_root_chain(e: &Expr, out: &mut HashSet<String>) {
             ..
         } => {
             if *is_arrow {
-                out.insert(String::new());
+                out.insert(String::new().into());
             } else {
                 written_root_chain(base, out);
             }
         },
         // `*p = x`: 被写对象没有可记的名字。
         Expr::Deref { .. } => {
-            out.insert(String::new());
+            out.insert(String::new().into());
         },
         _ => {
-            out.insert(String::new());
+            out.insert(String::new().into());
         },
     }
 }
 
 /// `out` 中是否出现了「间接写」哨兵 (空串, 见 `written_root_chain`)。
-fn has_indirect(out: &HashSet<String>) -> bool {
+fn has_indirect(out: &HashSet<crate::symbol::Sym>) -> bool {
     out.contains("")
 }
 
@@ -257,10 +257,10 @@ struct FnScope {
     /// 本函数自己拥有的对象名 (参数 + 任何嵌套块的局部声明)。
     /// **只有它们才能当合并来源**: 文件作用域对象可能被被调者/别的 TU 改写,
     /// 把 `int old = g;` 合并成 `old`→`g` 会让 `old` 变成一个活的别名。
-    locals: HashSet<String>,
+    locals: HashSet<crate::symbol::Sym>,
     /// 被取址的对象名 与 数组类型局部名: 它们可经指针/衰减指针被改写,
     /// 「没有直接赋值」并不等于「不会被改」。
-    escaped: HashSet<String>,
+    escaped: HashSet<crate::symbol::Sym>,
     /// **全函数范围**被写过的名字 (含循环 step / cond 里的 `i++`、复合赋值、
     /// 成员/元素写与间接写哨兵)。coalesce 会删掉目标名的声明，所以目标名在
     /// 本块之外还有任何一次写就不能合并 —— 只看当前块的 `assigned` 不够：
@@ -268,7 +268,7 @@ struct FnScope {
     /// (for-init) 里，而写 `i` 的 `i++` 属于**外层** `Stmt::For` 节点，
     /// 块内视角完全看不到。当时实测：声明被删后循环读一个从未赋值的 `i`，
     /// `for(int ti=0;ti<5;ti=ti+4){for(int i=ti;i<5;i++)s=s+i;}` 在 -O2 得 9 而应 14。
-    assigned: HashSet<String>,
+    assigned: HashSet<crate::symbol::Sym>,
     /// 本函数拥有的每个名字（**参数 + 所有嵌套块的局部声明**）的声明类型。
     ///
     /// 为什么需要它：coalesce 只能在「两边类型完全相同」时把一个名字换成另一个。
@@ -276,24 +276,24 @@ struct FnScope {
     /// 于是 `int __seg_gs *lp = p;`（p 是 `int *`）被合并成 `lp`→`p`，pointee 的
     /// `__seg_gs` 连同 `%gs:` 前缀一起消失（实测 -O2 发成普通地址读写）。
     /// 差别的不是“少一次优化”：那是发往错误内存的一次读写。
-    types: HashMap<String, Type>,
+    types: HashMap<crate::symbol::Sym, Type>,
     /// 本函数可见的 **volatile 对象名**（文件作用域 + 参数 + 局部）。
     ///
     /// 读这些名字的表达式不得参与 GVN/CSE 与拷贝传播：volatile 语义要求每次读
     /// 都真的访存。注意不能用 `type_has_volatile(&e.ty())` 判断 —— C 的左值转换
     /// 会剥掉顶层限定符，`volatile long long s64;` 的读取表达式 `s64` 其 `ty()`
     /// 就是无修饰的 `LongLong`（volatile 存在 `VarDecl.quals` 里），那个判据恒假。
-    volatile: HashSet<String>,
+    volatile: HashSet<crate::symbol::Sym>,
     /// 文件作用域对象的声明类型。赋值目标的声明类型可能不在这函数的
     /// `types` 里（那是参数 + 局部），但判断「赋值是否带隐式转换」需要它。
-    global_types: HashMap<String, Type>,
+    global_types: HashMap<crate::symbol::Sym, Type>,
 }
 
 impl FnScope {
     fn of(
         f: &crate::ast::FuncDecl,
-        volatile_globals: &HashSet<String>,
-        global_types: HashMap<String, Type>,
+        volatile_globals: &HashSet<crate::symbol::Sym>,
+        global_types: HashMap<crate::symbol::Sym, Type>,
     ) -> Self {
         let mut s = FnScope {
             locals: HashSet::new(),
@@ -305,10 +305,10 @@ impl FnScope {
         };
         for p in &f.params {
             if let Some(n) = &p.name {
-                s.locals.insert(n.name.to_string());
-                s.types.insert(n.name.to_string(), p.ty.clone());
+                s.locals.insert(n.name.to_string().into());
+                s.types.insert(n.name.to_string().into(), p.ty.clone());
                 if p.quals.is_volatile() {
-                    s.volatile.insert(n.name.to_string());
+                    s.volatile.insert(n.name.to_string().into());
                 }
             }
         }
@@ -327,7 +327,7 @@ impl FnScope {
             for p in &f.params {
                 if let Some(n) = &p.name {
                     if is_addr_taken(&n.name, body) {
-                        s.escaped.insert(n.name.to_string());
+                        s.escaped.insert(n.name.to_string().into());
                     }
                 }
             }
@@ -343,14 +343,14 @@ fn collect_scope(b: &Block, s: &mut FnScope) {
         collect_assignments(item, &mut s.assigned, &mut HashMap::new());
         match item {
             BlockItem::Decl(Decl::Var(v)) => {
-                s.locals.insert(v.name.name.to_string());
-                s.types.insert(v.name.name.to_string(), v.ty.clone());
+                s.locals.insert(v.name.name.to_string().into());
+                s.types.insert(v.name.name.to_string().into(), v.ty.clone());
                 if v.quals.is_volatile() {
-                    s.volatile.insert(v.name.name.to_string());
+                    s.volatile.insert(v.name.name.to_string().into());
                 }
                 // 数组名在表达式里等价于 `&a[0]`, 元素可经该指针被写。
                 if matches!(v.ty, Type::Array(_, _)) || is_addr_taken(&v.name.name, b) {
-                    s.escaped.insert(v.name.name.to_string());
+                    s.escaped.insert(v.name.name.to_string().into());
                 }
             },
             BlockItem::Stmt(st) => collect_scope_stmt(st, s),
@@ -391,12 +391,12 @@ fn collect_scope_stmt(st: &Stmt, s: &mut FnScope) {
                 collect_assignments(item, &mut s.assigned, &mut HashMap::new());
                 match item {
                     BlockItem::Decl(Decl::Var(v)) => {
-                        s.locals.insert(v.name.name.to_string());
-                        s.types.insert(v.name.name.to_string(), v.ty.clone());
+                        s.locals.insert(v.name.name.to_string().into());
+                        s.types.insert(v.name.name.to_string().into(), v.ty.clone());
                         if v.quals.is_volatile() {
-                            s.volatile.insert(v.name.name.to_string());
+                            s.volatile.insert(v.name.name.to_string().into());
                         }
-                        s.escaped.insert(v.name.name.to_string());
+                        s.escaped.insert(v.name.name.to_string().into());
                     },
                     BlockItem::Stmt(st) => collect_scope_stmt(st, s),
                     BlockItem::Decl(_) => {},
@@ -704,7 +704,7 @@ fn ident_root_name(e: &Expr) -> Option<String> {
 /// `t = E`，`E` 的依赖集），而 `t` 或 `s`（各自的依赖）在本轮循环体/step 里被写。
 /// 那正是 `lib/raid6/mktables` 死循环的形态：`copies[b] = a` 被搬进 `while (b)`。
 /// 只写 stderr，不参与任何判据、不进产物字节。
-fn trace_loop_guard(cond: &Expr, body_writes: &HashSet<String>, tr: &ValTrack) {
+fn trace_loop_guard(cond: &Expr, body_writes: &HashSet<crate::symbol::Sym>, tr: &ValTrack) {
     if body_writes.is_empty() || std::env::var_os("DCC_GVN_LOOPTRACE").is_none() {
         return;
     }
@@ -751,7 +751,7 @@ fn gvn_block_impl(block: &mut Block, fenv_access: bool, scope: &FnScope, coalesc
             BlockItem::Decl(Decl::Var(v)) => {
                 // 声明本身就是一次写入: 先把旧同名条目作废 (嵌套块里的同名重声明),
                 // 再考虑把初值入表。
-                tr.kill_names(&[v.name.name.to_string()].into_iter().collect());
+                tr.kill_names(&[v.name.name].into_iter().collect());
                 if let Some(init) = &mut v.init {
                     let name = v.name.name.to_string();
                     propagate_copies_expr(init, &tr.copies);
@@ -774,12 +774,11 @@ fn gvn_block_impl(block: &mut Block, fenv_access: bool, scope: &FnScope, coalesc
                     if !touches_volatile {
                         if let Some(key) = gvn_key_string(init, fenv_access) {
                             if let Some((prev, _)) = tr.avail.get(&key) {
-                                let prev = prev.clone();
-                                *init = ident_expr(&prev, init.ty());
+                                *init = ident_expr(prev, init.ty());
                                 // 隐式转换后 `name` 里装的是另一个值，不能把它登记成
                                 // 被编号表达式的住址（`short s = g0;` 那一族）。
                                 if holds {
-                                    tr.copies.insert(name.to_string(), prev);
+                                    tr.copies.insert(name.to_string().into(), *prev);
                                 }
                             } else if holds
                                 && no_conversion
@@ -789,7 +788,7 @@ fn gvn_block_impl(block: &mut Block, fenv_access: bool, scope: &FnScope, coalesc
                             {
                                 // `x = x + 1` 形态不得入表: 平名字下「旧 x + 1」与「新 x」
                                 // 无法区分, 入表就等于给后面一条错误的替换。
-                                tr.avail.insert(key, (name.to_string(), deps));
+                                tr.avail.insert(key, (name.to_string().into(), deps));
                             }
                         }
                     }
@@ -842,11 +841,10 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
                     if !touches_volatile {
                         if let Some(key) = gvn_key_string(r, fenv_access) {
                             if let Some((prev, _)) = tr.avail.get(&key) {
-                                let prev = prev.clone();
-                                **r = ident_expr(&prev, r.ty());
+                                **r = ident_expr(prev, r.ty());
                                 // 隐式转换后目标变量装的不是被编号的那个值。
                                 if holds {
-                                    tr.copies.insert(target.to_string(), prev);
+                                    tr.copies.insert(target.to_string().into(), *prev);
                                 }
                             } else if holds
                                 && no_conversion
@@ -854,13 +852,14 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
                                 && !deps.contains(target.as_str())
                                 && !key_is_bare_constant(&key)
                             {
-                                tr.avail.insert(key, (target.to_string(), deps.clone()));
+                                tr.avail
+                                    .insert(key, (target.to_string().into(), deps.clone()));
                             }
                         }
                     }
                     // 写入目标后, 任何读过它的条目立刻作废 (顺序: 先入表再杀目标旧值,
                     // 本条自己的新条目依赖集不含 target, 上面已经拦过)。
-                    tr.kill_names(&[target.to_string()].into_iter().collect());
+                    tr.kill_names(&[crate::symbol::Sym::intern(&target)].into_iter().collect());
                     if opaque {
                         tr.kill_all();
                     }
@@ -999,7 +998,7 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
 ///
 /// 给循环头的作废判据用：`While`/`For` 的条件是每轮重求值的，体里写过的名字
 /// 在第二轮上已经不等于循环开始时的那个值。
-fn stmt_written_names(s: &Stmt) -> HashSet<String> {
+fn stmt_written_names(s: &Stmt) -> HashSet<crate::symbol::Sym> {
     let mut w = HashSet::new();
     let mut decl_counts = HashMap::new();
     collect_assignments_stmt(s, &mut w, &mut decl_counts);
@@ -1017,8 +1016,8 @@ fn stmt_written_names(s: &Stmt) -> HashSet<String> {
 /// 跟着变), 即与源语义不符的静默错值。本版的判据: 双方都必须是本函数拥有的局部/参数、
 /// 都没有被直接赋值 (按根对象名计、含间接写哨兵)、都没有被取址且不是数组。
 fn coalesce_block(block: &mut Block, scope: &FnScope) {
-    let mut alias: HashMap<String, String> = HashMap::new();
-    let mut assigned: HashSet<String> = HashSet::new();
+    let mut alias: HashMap<crate::symbol::Sym, crate::symbol::Sym> = HashMap::new();
+    let mut assigned: HashSet<crate::symbol::Sym> = HashSet::new();
     let mut decl_counts: HashMap<String, u32> = HashMap::new();
     for item in &block.items {
         collect_assignments(item, &mut assigned, &mut decl_counts);
@@ -1077,7 +1076,7 @@ fn coalesce_block(block: &mut Block, scope: &FnScope) {
                     if s != d {
                         continue;
                     }
-                    alias.insert(dst.to_string(), src.to_string());
+                    alias.insert(crate::symbol::Sym::intern(dst), crate::symbol::Sym::intern(src));
                 }
             }
         }
@@ -1097,20 +1096,21 @@ fn coalesce_block(block: &mut Block, scope: &FnScope) {
     // 所以链末端与链首的类型必然相同，不必再比一次。
     // 用 `seen` 记走过的节点：自引用和更长的环都无法压平，整条放弃，
     // 交给下面的 retain 保留它的声明。
-    let mut closed: HashMap<String, String> = HashMap::with_capacity(alias.len());
+    let mut closed: HashMap<crate::symbol::Sym, crate::symbol::Sym> =
+        HashMap::with_capacity(alias.len());
     for dst in alias.keys() {
-        let mut cur = dst.clone();
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut cur = dst;
+        let mut seen: HashSet<crate::symbol::Sym> = HashSet::new();
         let mut reached_end = true;
-        while let Some(src) = alias.get(&cur) {
-            if !seen.insert(cur.clone()) {
+        while let Some(src) = alias.get(cur) {
+            if !seen.insert(*cur) {
                 reached_end = false; // 成环 ⇒ 整条放弃
                 break;
             }
-            cur = src.clone();
+            cur = src;
         }
-        if reached_end && &cur != dst {
-            closed.insert(dst.clone(), cur);
+        if reached_end && cur != dst {
+            closed.insert(*dst, *cur);
         }
     }
     let alias = closed;
@@ -1142,7 +1142,11 @@ fn coalesce_block(block: &mut Block, scope: &FnScope) {
 
 /// 在块上应用别名改写; 返回 `false` = 遇到覆盖不到的形态。
 /// `commit=false` 时只判定、不改写，供 [`coalesce_block`] 先做整批原子性检查。
-fn rewrite_block_aliases(b: &mut Block, alias: &HashMap<String, String>, commit: bool) -> bool {
+fn rewrite_block_aliases(
+    b: &mut Block,
+    alias: &HashMap<crate::symbol::Sym, crate::symbol::Sym>,
+    commit: bool,
+) -> bool {
     b.items
         .iter_mut()
         .all(|item| rewrite_item_aliases(item, alias, commit))
@@ -1150,7 +1154,7 @@ fn rewrite_block_aliases(b: &mut Block, alias: &HashMap<String, String>, commit:
 
 fn rewrite_item_aliases(
     item: &mut BlockItem,
-    alias: &HashMap<String, String>,
+    alias: &HashMap<crate::symbol::Sym, crate::symbol::Sym>,
     commit: bool,
 ) -> bool {
     match item {
@@ -1166,7 +1170,7 @@ fn rewrite_item_aliases(
 
 fn collect_assignments(
     item: &BlockItem,
-    assigned: &mut HashSet<String>,
+    assigned: &mut HashSet<crate::symbol::Sym>,
     decl_counts: &mut HashMap<String, u32>,
 ) {
     match item {
@@ -1182,7 +1186,7 @@ fn collect_assignments(
 }
 
 /// 表达式树里所有「写」的根对象名; 间接写记为空串哨兵。
-fn collect_expr_writes(e: &Expr, assigned: &mut HashSet<String>) {
+fn collect_expr_writes(e: &Expr, assigned: &mut HashSet<crate::symbol::Sym>) {
     match e {
         Expr::Assign { l, r, .. } => {
             written_root_chain(l, assigned);
@@ -1229,7 +1233,7 @@ fn collect_expr_writes(e: &Expr, assigned: &mut HashSet<String>) {
 
 fn collect_assignments_stmt(
     s: &Stmt,
-    assigned: &mut HashSet<String>,
+    assigned: &mut HashSet<crate::symbol::Sym>,
     decl_counts: &mut HashMap<String, u32>,
 ) {
     match s {
@@ -1295,7 +1299,11 @@ fn collect_assignments_stmt(
 /// 后端只能按外部符号处理。旧实现完全没有 `Expr::Call` 分支, 于是
 /// `int (*h)(int,int) = add;` 被合并后 `h(3,4)` 里的 `h` 没改名 → `undefined reference
 /// to 'h'` (带同名全局符号时则静默错跳)。
-fn rewrite_stmt_aliases(s: &mut Stmt, alias: &HashMap<String, String>, commit: bool) -> bool {
+fn rewrite_stmt_aliases(
+    s: &mut Stmt,
+    alias: &HashMap<crate::symbol::Sym, crate::symbol::Sym>,
+    commit: bool,
+) -> bool {
     match s {
         Stmt::Expr { e, .. } => rewrite_expr_aliases(e, alias, commit),
         Stmt::Return { val, .. } => val
@@ -1359,12 +1367,16 @@ fn rewrite_stmt_aliases(s: &mut Stmt, alias: &HashMap<String, String>, commit: b
     }
 }
 
-fn rewrite_expr_aliases(e: &mut Expr, alias: &HashMap<String, String>, commit: bool) -> bool {
+fn rewrite_expr_aliases(
+    e: &mut Expr,
+    alias: &HashMap<crate::symbol::Sym, crate::symbol::Sym>,
+    commit: bool,
+) -> bool {
     match e {
         Expr::Ident { name, .. } => {
             if let Some(target) = alias.get(name.name.as_str()) {
                 if commit {
-                    name.name = target.clone().into();
+                    name.name = *target;
                 }
             }
             true
@@ -1423,11 +1435,11 @@ fn rewrite_expr_aliases(e: &mut Expr, alias: &HashMap<String, String>, commit: b
     }
 }
 
-fn propagate_copies_expr(e: &mut Expr, copies: &HashMap<String, String>) {
+fn propagate_copies_expr(e: &mut Expr, copies: &HashMap<crate::symbol::Sym, crate::symbol::Sym>) {
     match e {
         Expr::Ident { name, .. } => {
             if let Some(src) = copies.get(name.name.as_str()) {
-                name.name = src.clone().into();
+                name.name = *src;
             }
         },
         Expr::Binop { l, r, .. } => {
@@ -1587,6 +1599,7 @@ mod tests {
             ty: int_ty(),
         };
         let prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(Box::new(FuncDecl {
                 ret_ty: int_ty(),
                 name: Ident {

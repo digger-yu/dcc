@@ -368,6 +368,7 @@ mod tests {
         use crate::ast::{Block, FuncDecl, Ident, Program, Type};
         let span = crate::diagnostics::Span::point("t.c", 1, 1);
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![],
             fenv_access: false,
             fp_contract: false,

@@ -16551,6 +16551,7 @@ fn build_program(
         .saturating_add(hir.global_inits.len());
     let mut prog = ast::Program {
         decls: Vec::with_capacity(decl_capacity),
+        arena: crate::node_pool::NodePool::default(),
         fenv_access: false,
         fp_contract: false,
         cx_limited_range: false,

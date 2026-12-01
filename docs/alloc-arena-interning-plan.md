@@ -683,15 +683,29 @@ P5 从 12 降为条件项。**总投入从 26.5 降到 16，且不再承诺"P1 �
 只改写入点，以及少数签名（`direct_gp_arg`、`pre_register_vars`、`ScopedVarAlloc.var_map`、
 `plan_var_map` 的返回元组）。`LocMap` 的公开返回类型仍保持 `Vec<(String, ...)>`，调用方不受影响。
 
+**后续追加**：`ast_gvn.rs` 的名字容器也已换成 `Sym`：`ValTrack.avail` 的键仍是
+**表达式文本**（不是标识符，不能换），但它的 target 与依赖集、`copies`、`FnScope`
+的 `locals`/`escaped`/`assigned`/`types`/`volatile`/`global_types`，以及递归函数里的
+名字集全部换成 `Sym`。公共 API `addr_escaped_names` / `expr_addr_escaped_names`
+**保持返回 `HashSet<String>`**——它们有 5 个跨模块消费者，整族换掉的收益不足以
+抵偿改动面；只在 GVN 内部边界做一次转换。
+
 **未做（剩余批次）**：
 
-- `ast_gvn.rs::ValTrack` 与 `implicit_builtins.rs`：各有 6 个递归签名带名字容器参数，
-  且 `ValTrack.avail` 的键是**表达式文本**（不是标识符，不能换）；
-- `opt.rs::FwdCtx`（11 个名字容器字段）与 4 个类型别名；
+- `opt.rs::FwdCtx`（11 个名字容器字段）与它的辅助函数族
+  （`count_var_decls`、`collect_fwd_local_storage`、`collect_fwd_volatile_locals`、
+  `known_pointer_targets`、`analyze_call_exposure`、`scan_copy_facts_items`）；
+- `implicit_builtins.rs` 的 6 个递归签名（与 `scan_copy_facts_items` 联动）；
 - `ssa/build.rs::Builder`（与 `SsaVar.base: String` 联动）；
 - `frame_guard::escaped_names` / `facts.rs` 的同名集合（跨 `facts` 快照克隆，需整族一起换）。
 
-这些需要逐 pass 独立验证，收益是边际的（分析期短命小表），不宜与已收口的批次混做。
+试过一次性把 `opt.rs` 的 228 个 `HashSet<String>` 全换掉：错误从 31 级联到 196，
+收敛过程中反弹到 66。这一族必须逐函数手工改并逐 pass 验证，不能批量替换；
+本轮已回退到可验证状态。
+
+**验证**：`cargo build` 0 error / 0 warning；clippy `-D warnings` 0 error；
+`cargo test --tests` 全绿（lib **4056**、integration 1882、其余 9 套件）；
+四档等价 OPT-DIFF **5**、COMPILE-FAIL **103**，条目与基线**完全相同**。AST 尺寸未变。
 
 **验证**：`cargo build` 0 error / 0 warning；`cargo test --tests` 全绿
 （lib **4056**、integration 1882、其余 9 套件）；四档等价 OPT-DIFF **5**、COMPILE-FAIL **103**，
@@ -699,12 +713,82 @@ P5 从 12 降为条件项。**总投入从 26.5 降到 16，且不再承诺"P1 �
 
 **P5 准入复核（2026-12-01）**：
 
-1. slab 协议：方案 §3.2 只**描述**了页式 `Vec<Box<[T; 256]>>` 的形状，代码里还没有
-   对应的稳定句柄协议；`NodePool` 用的是另一套桶结构 ⇒ **未满足**。
+1. slab 协议：**已落地**（见 §8.7）；`StableSlab<T, 256>` 提供页式、只追加、
+   地址稳定的存储，`NodePool` 已切换到它 ⇒ **满足**。
 2. `Expr` ≤144：实测 **96 B** ⇒ 满足。
-3. malloc calls 仍为主项：P1–P4 之后**未重新测量** bytes/calls 的占比 ⇒ 未确认。
+3. malloc calls 仍为主项：**已补测**（`scripts/dcc_alloc_count.sh`，同一条
+   `-std=gnu11 -O2` open.i 口径）。P0 基线 `calls=4,920,143,
+   bytes=584,459,057`；P1–P4 后 `calls=4,601,424, bytes=413,590,371`。
+   calls 只降 **6.5%**，bytes 降 **29.2%**，平均每次 118.8→89.9 B。
+   更能说明问题的是分布：≤64 B 的分配占 **86.4% 的 calls** 却只占
+   **16.9% 的 bytes**；而 ≥1 MB 的 **104 次**分配就吃掉了 **38.8% 的 bytes**。
+   即：次数集中在小对象、字节集中在少数大块 ⇒ calls 确实是主项 ⇒ **满足**。
+   注意该输入在两份测量里都以语义错误退出（exit 134），计数覆盖到报错点为止；
+   两份口径相同，比较结论成立。
 
-三条未全满足，P5 不启动。
+三条中 **1、2、3 现已全部满足**，P5 的准入闸门打开（5-a/5-b/5-c 尚未实施）。
+
+### 8.7 P5 准入条件 1：slab 协议落地（2026-12-01）
+
+新增 `src/slab.rs`：`StableSlab<T, const PAGE: usize = 256>`。
+
+- **页式**：`Vec<Box<[Option<T>; PAGE]>>`。加入新页时旧页的 `Box` 不动，
+  节点地址在 slab 存活期恒定；`Option<T>` 是方案里 `[T; 256]` 的安全等价物
+  （AST 节点没有 `Default`，不能拿空值填满整页，也就不需要 `MaybeUninit`
+  配一套手写 Drop）。
+- **只追加**：句柄是线性 `u32`，不复用、不删除；`alloc` 在跨页时只 push 新页。
+- **句柄稳定**：`get/get_mut` 按 `(id / PAGE, id % PAGE)` 定位；`get_mut` 是原地写，
+  这是 5-a 能把 `Box<Expr>` 换成 id 而仍让优化 pass 原地改节点的前提。
+- **无 lifetime**：句柄是 `Copy` 的裸 `u32` 组合，可跨 pass 传；slab 必须被
+  `Program` owned。模块文档明确禁止把句柄存进跨 arena 存活的容器
+  （全局表、`Arc<FuncDecl>` 字段、序列化输出）。
+
+`NodePool` 从 `Vec<Vec<T>>` 切到 `Vec<StableSlab<T>>`，因此旧实现「扩容搬移
+元素、句柄失效」的问题消失；删掉了手写的 `unsafe impl Send/Sync`，改为
+`StableSlab<T>: Send/Sync` 自动派生。新增 `get_expr_mut/get_stmt_mut/get_decl_mut`
+和 `page_count()`。
+
+**生命周期确认**：`NodePool` 目前没有任何模块外引用，因此不存在跨 arena 句柄；
+测试 `handles_hold_no_lifetime_and_pool_is_owned` 钉住「arena 可按值返回并被
+owned、句柄可跨函数传」，`arc_func_decl_coexists_with_arena_growth` 钉住方案点名的
+冲突场景：`Arc<FuncDecl>` 被长期持有时，arena 继续追加跨过一整页，pool 侧地址不变。
+
+**5-a 第 1 轮（基础设施，已完成）**：
+
+方案把 5-a 定义为「`Box<Expr>` → `ExprId`，仅解析期叶子节点」。实测规模：
+`Expr::` 模式匹配 **8270** 处、`Box::new(` **2593** 处、`Box<Expr>` 类型标注 59 处；
+即使只试点 `Expr::AddrOf` 也有 261 个读取点。真正阻塞不是类型替换，而是
+**arena 上下文传递**——方案禁止全局可变 arena，每次 `ExprId` 解引用都要拿到
+`Program.arena`，所有 pass 签名都要改。因此把 5-a 拆成多轮。
+
+第 1 轮只做零风险的地基：
+
+- 定义 `ExprId(pub u32)`（`Copy`、4 B、无 lifetime），约定只对产生它的 arena 有效；
+- `Program` 新增 owned `arena: NodePool` 字段，初始化 **57 处**构造点（2 处生产 + 55 处测试）；
+- `NodePool`/`StableSlab` 加 `Clone`，使 `Program: Clone` 依然成立；clone 出的 arena 独立。
+
+新增单测 `expr_id_is_a_bare_u32_handle` 与 `program_owns_its_arena` 钉住「句柄是裸
+u32」「arena 随 Program owned 且深拷独立」。本轮**没有**把任何 `Box<Expr>` 换成
+`ExprId`，不改 AST 表现，产物字节不变。
+
+**5-a 第 2 轮（句柄通道，已完成）**：`ExprId` 与 `NodePool` 按变体分桶对齐。
+
+- `ExprId(u32)` 的位布局定为高 6 位桶号（当前 0..34，留到 63）+ 低 26 位桶内
+  下标（每桶上限 67,108,863）。这样**单个 u32** 就能定位 `NodePool` 的节点，
+  不必在 `Program` 里再放第二套 arena——两个 arena 会让「句柄只对产生它的
+  arena 有效」这条约定无法静态维护。
+- `NodePool` 新增 `alloc_expr_id` / `get_expr_by_id` / `get_expr_by_id_mut`；
+  `Program` 新增 `intern_expr` / `expr` / `expr_mut`，所有权边界集中在 Program 上。
+- 测试 `expr_id_roundtrips_across_variant_buckets` 跨三个变体验证打包解包、
+  不可变读与原地写；`program_owns_its_arena` 验证 Program clone 后 arena 独立。
+
+仍未做：把某个 AST 字段（拟从 `Expr::AddrOf.e` 开始）真正改成 `ExprId`，
+以及随之的 arena 上下文传递——这一步要改 261+ 读取点及其调用链，
+单独一轮完成并验证。5-b/5-c 同理未启动。
+
+**验证**：clippy `-D warnings` 0 error；`cargo test --tests` 全绿
+（lib **4068**、integration 1882、其余 9 套件）；四档等价 OPT-DIFF **5**、
+COMPILE-FAIL **103**，条目与基线完全相同。
 
 ---
 

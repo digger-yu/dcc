@@ -21,9 +21,35 @@ impl Ident {
     }
 }
 
+/// 表达式节点句柄（P5 5-a）。裸 `u32`，无 lifetime，只对产生它的
+/// `Program.arena` 有效；不得跨 Program 或跨 arena 持久化。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct ExprId(pub u32);
+
+impl Program {
+    /// 把表达式放进本 Program 的 arena，返回只对**本 Program** 有效的句柄。
+    pub fn intern_expr(&mut self, e: Expr) -> ExprId {
+        self.arena.alloc_expr_id(e)
+    }
+
+    /// 解析本 Program 的句柄；不得传入别的 Program 产生的 `ExprId`。
+    pub fn expr(&self, id: ExprId) -> &Expr {
+        self.arena.get_expr_by_id(id)
+    }
+
+    /// 原地解析本 Program 的句柄（优化 pass 用）。
+    pub fn expr_mut(&mut self, id: ExprId) -> &mut Expr {
+        self.arena.get_expr_by_id_mut(id)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Program {
     pub decls: Vec<Decl>,
+    /// P5：节点 arena 归 Program owned，句柄是裸 `ExprId`/`PooledExpr`，
+    /// 因此 arena 与 Program 同寿命，不存在跨 arena 句柄。
+    /// 5-a 之前此字段为空，仅用于固化所有权约定。
+    pub arena: crate::node_pool::NodePool,
     /// #pragma STDC FENV_ACCESS 状态: ON/DEFAULT 为 true.
     /// 供 codegen 对浮点操作插入 volatile 语义.
     pub fenv_access: bool,
@@ -2936,5 +2962,48 @@ mod tests {
             text.contains("<2 fields>"),
             "聚合应以 `<N fields>` 摘要输出（字段表不展开）：{text}"
         );
+    }
+
+    #[test]
+    fn expr_id_is_a_bare_u32_handle() {
+        use super::ExprId;
+        assert_eq!(std::mem::size_of::<ExprId>(), 4);
+        let a = ExprId(7);
+        let b = a; // Copy，无 lifetime
+        assert_eq!(a, b);
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<ExprId>();
+    }
+
+    #[test]
+    fn program_owns_its_arena() {
+        // 方案 §3.2：arena 归 Program owned，句柄只对产生它的 arena 有效。
+        let mut p = super::Program {
+            decls: Vec::new(),
+            arena: crate::node_pool::NodePool::default(),
+            fenv_access: false,
+            fp_contract: false,
+            cx_limited_range: false,
+        };
+        let int_expr = |v: i128| super::Expr::Int {
+            v,
+            span: crate::diagnostics::Span::point("t.c", 1, 1),
+            ty: super::Type::Int,
+        };
+        let h = p.intern_expr(int_expr(1));
+        assert_eq!(p.arena.expr_count(), 1);
+        match p.expr(h) {
+            super::Expr::Int { v, .. } => assert_eq!(*v, 1),
+            _ => panic!("expected Int variant"),
+        }
+        // Program 仍是 Clone：arena 随 Program 一起深拷，两个副本互不共享节点。
+        let mut q = p.clone();
+        if let super::Expr::Int { v, .. } = q.expr_mut(h) {
+            *v = 99;
+        }
+        match p.expr(h) {
+            super::Expr::Int { v, .. } => assert_eq!(*v, 1),
+            _ => panic!("expected Int variant"),
+        }
     }
 }

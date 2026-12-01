@@ -24691,6 +24691,7 @@ mod tests {
     #[test]
     fn o2_folds_constant_if() {
         let prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(Box::new(FuncDecl {
                 ret_ty: int_ty(),
                 name: Ident {
@@ -24825,6 +24826,7 @@ mod tests {
     #[test]
     fn o2_preserves_goto_label_after_return() {
         let prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(Box::new(FuncDecl {
                 ret_ty: int_ty(),
                 name: Ident {
@@ -25275,6 +25277,7 @@ mod tests {
             asm_label: None,
         }));
         let prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![sq, main_fn],
             fenv_access: false,
             fp_contract: false,
@@ -25406,6 +25409,7 @@ mod tests {
             asm_label: None,
         }));
         let prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![func],
             fenv_access: false,
             fp_contract: false,

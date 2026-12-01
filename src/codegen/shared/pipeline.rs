@@ -310,6 +310,7 @@ mod tests {
 
         // Create minimal empty module via the public IR lowering entry point
         let empty_program = crate::ast::Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: Vec::new(),
             fenv_access: false,
             fp_contract: false,

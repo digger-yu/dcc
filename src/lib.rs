@@ -58,6 +58,7 @@ pub mod opt;
 pub mod output_format;
 pub mod parse_profile;
 pub mod parser;
+pub mod slab;
 // `DCC_PASS_STATS=1` 下的优化 pass 体检（只读诊断，不进产物）。
 pub mod pass_probe;
 // `DCC_PASS_COUNT=1` 下的迭代记账（只读诊断，不进产物）。

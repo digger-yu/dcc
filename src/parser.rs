@@ -4746,6 +4746,7 @@ impl<'a> Parser<'a> {
         (
             Program {
                 decls,
+                arena: crate::node_pool::NodePool::default(),
                 fenv_access: self.opts.fenv_access,
                 fp_contract: self.opts.fp_contract,
                 cx_limited_range: self.opts.cx_limited_range,

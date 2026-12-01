@@ -4499,6 +4499,7 @@ mod tests {
     #[test]
     fn tu_init_only_in_first_function() {
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![
                 Decl::Func(empty_func("first")),
                 Decl::Func(empty_func("second")),
@@ -4531,6 +4532,7 @@ mod tests {
     #[test]
     fn every_function_gets_kcsan_entry() {
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("a")), Decl::Func(empty_func("b"))],
             fenv_access: false,
             fp_contract: false,
@@ -4565,6 +4567,7 @@ mod tests {
     #[test]
     fn extern_func_skips_prologue() {
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(Box::new(FuncDecl {
                 ret_ty: Type::Int,
                 name: Ident {
@@ -4671,6 +4674,7 @@ mod tests {
     #[test]
     fn no_sanitize_excludes_all_kinds() {
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(Box::new(FuncDecl {
                 ret_ty: Type::Int,
                 name: Ident {
@@ -4772,6 +4776,7 @@ mod tests {
     #[test]
     fn ubsan_wraps_division_by_zero() {
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -4827,6 +4832,7 @@ mod tests {
     #[test]
     fn ubsan_wraps_shift() {
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -4883,6 +4889,7 @@ mod tests {
     #[test]
     fn kasan_wraps_deref() {
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -4928,6 +4935,7 @@ mod tests {
     #[test]
     fn fuzzer_injects_compare_trace() {
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -4996,6 +5004,7 @@ mod tests {
         // VLA 声明 int arr[n]; 应在声明前插入
         // __ubsan_handle_vla_bound_not_positive(n) 调用。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -5079,6 +5088,7 @@ mod tests {
     fn ubsan_null_deref_check_inserted() {
         // *p 应同时插入 KASAN (若启用) 与 null 检查。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -5131,6 +5141,7 @@ mod tests {
         // 预期生成两次 __ubsan_handle_type_mismatch_v1 调用:
         // 一次用于 null check, 一次用于 alignment check。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -5187,6 +5198,7 @@ mod tests {
         // *char_ptr 不应插入对齐检查 (char align=1)。
         // 仅应有一次 __ubsan_handle_type_mismatch_v1 调用 (null check)。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -5241,6 +5253,7 @@ mod tests {
     fn ubsan_float_cast_check_inserted() {
         // (int)f 应插入 __ubsan_handle_float_cast_overflow 调用。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -5294,6 +5307,7 @@ mod tests {
         // 当 KCSAN 是唯一的内存 sanitizer 时,Deref 应使用
         // __kcsan_check_access 而非 __asan_loadN。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -5482,6 +5496,7 @@ mod tests {
         // shadow = (addr >> 3) + 0xdffffc0000000000
         // 而非调用 __asan_loadN/__asan_storeN 运行时函数。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -5541,6 +5556,7 @@ mod tests {
         // 完整 shadow 检查应感知访问大小: 8 字节 double 解引用报告
         // __asan_report_load8, 且检查表达式按 size 覆盖对应 granule。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -5592,6 +5608,7 @@ mod tests {
     fn kernel_kasan_store_reports_store_size() {
         // *p = v (kernel mode) 应报告 __asan_report_store4。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -5653,6 +5670,7 @@ mod tests {
     fn kernel_kasan_skips_user_mode_tu_init() {
         // 内核模式由内核自初始化 KASAN: 不发射 __asan_init / __hwasan_init。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -5699,6 +5717,7 @@ mod tests {
         // -fsanitize=hwaddress 应使用 __hwasan_loadN / __hwasan_storeN
         // 而非 __asan_loadN / __asan_storeN。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -5895,6 +5914,7 @@ mod tests {
         // KCSAN 与 KASAN 同时启用时, 同一访存应同时发射
         // __kcsan_check_access 与 __asan_loadN (竞争检测 + 越界检测互补)。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -5952,6 +5972,7 @@ mod tests {
     fn kasan_store_check_on_incdec_deref() {
         // (*p)++ 是读-改-写: KASAN 下应在自增前发射 __asan_store4。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -6011,6 +6032,7 @@ mod tests {
     fn kcsan_store_check_on_incdec_index() {
         // a[i]-- (KCSAN-only) 应在自减前发射 __kcsan_check_access(addr,4,1)。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -6078,6 +6100,7 @@ mod tests {
         //   * 选择子是数组/函数类型时退化成 `Comma { l: Call(…, x), r: x }`。
         // 这里两种形状都认，只要求「插桩后确实带一次 trace_switch 调用」。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -6171,6 +6194,7 @@ mod tests {
     fn kcov_injects_guard_at_if_branches() {
         // KCOV 模式应在 if/else 分支前注入 guard 调用。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -6233,6 +6257,7 @@ mod tests {
         // `__always_inline` 助手的体内联判成「不可整体搬移」（allmodconfig 的 jump-label
         // 阻塞根因）。本用例把「trace-pc 不带 guard」钉住。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -6323,6 +6348,7 @@ mod tests {
     fn kasan_store_check_on_deref_assign() {
         // *p = v 应在赋值前插入 __asan_storeN 检查。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -6386,6 +6412,7 @@ mod tests {
     fn kasan_store_check_on_index_assign() {
         // arr[i] = v 应在赋值前插入 __asan_storeN 检查。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -6485,6 +6512,7 @@ mod tests {
     fn msan_wraps_deref_with_load_check() {
         // *p 应插入 __msan_check_load_4 调用。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -6534,6 +6562,7 @@ mod tests {
     #[test]
     fn msan_inserts_func_entry_at_every_function() {
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("a")), Decl::Func(empty_func("b"))],
             fenv_access: false,
             fp_contract: false,
@@ -6563,6 +6592,7 @@ mod tests {
     fn msan_inserts_tu_init() {
         // MSAN 应在首个函数前插入 __msan_init。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("first"))],
             fenv_access: false,
             fp_contract: false,
@@ -6610,6 +6640,7 @@ mod tests {
     fn dfsan_wraps_deref_with_load_label() {
         // *p 应插入 __dfsan_load_label_4 调用。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -6659,6 +6690,7 @@ mod tests {
     #[test]
     fn dfsan_inserts_func_entry() {
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -6713,6 +6745,7 @@ mod tests {
     fn cfi_wraps_indirect_call() {
         // fn_ptr(args) 应插入 __cfi_check 调用。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -6770,6 +6803,7 @@ mod tests {
     fn cfi_wraps_indirect_call_through_deref() {
         // (*fn_ptr)(args) 应插入 __cfi_check 调用。
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -6960,6 +6994,7 @@ mod tests {
         // kernel-hwaddress load should NOT call __hwasan_load4 (user-mode)
         // but should call __hwasan_tag_mismatch4 (inline tag check report)
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -7014,6 +7049,7 @@ mod tests {
     #[test]
     fn kernel_hwasan_store_uses_tag_mismatch() {
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(empty_func("f"))],
             fenv_access: false,
             fp_contract: false,
@@ -7107,6 +7143,7 @@ mod tests {
             span: Span::point("t.c", 5, 1),
         });
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(helper), Decl::Func(main_fn)],
             fenv_access: false,
             fp_contract: false,

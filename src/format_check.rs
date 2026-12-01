@@ -695,6 +695,7 @@ mod tests {
     #[test]
     fn check_program_no_warning_for_correct_types() {
         let prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(Box::new(FuncDecl {
                 ret_ty: Type::Void,
                 name: Ident {
@@ -811,6 +812,7 @@ mod tests {
     #[test]
     fn check_program_warns_on_too_few_args() {
         let prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(Box::new(FuncDecl {
                 ret_ty: Type::Void,
                 name: Ident {

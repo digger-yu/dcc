@@ -1120,6 +1120,7 @@ mod tests {
         use crate::ast::{Block, BlockItem, Decl, Expr, FuncDecl, Ident, Program, Stmt, Type};
         let span = crate::diagnostics::Span::point("v.c", 1, 0);
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(Box::new(FuncDecl {
                 name: Ident {
                     name: "main".into(),
@@ -1225,6 +1226,7 @@ mod tests {
         use crate::ast::{Block, BlockItem, Decl, Expr, FuncDecl, Ident, Program, Stmt, Type};
         let span_zero = crate::diagnostics::Span::point("m.c", 1, 0);
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![],
             fenv_access: false,
             fp_contract: false,
@@ -1350,6 +1352,7 @@ mod tests {
         use crate::ast::{Block, BlockItem, Decl, Expr, FuncDecl, Ident, Program, Stmt, Type};
         let span_zero = crate::diagnostics::Span::point("m.c", 1, 0);
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![],
             fenv_access: false,
             fp_contract: false,
@@ -1572,6 +1575,7 @@ mod tests {
         use crate::ast::{Block, Decl, FuncDecl, Ident, Program, Type};
         let span = crate::diagnostics::Span::point("rt.c", 3, 0);
         let prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(Box::new(FuncDecl {
                 name: Ident {
                     name: "sampled".into(),

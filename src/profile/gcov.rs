@@ -1511,6 +1511,7 @@ mod tests {
             span: span.clone(),
         };
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![Decl::Func(Box::new(FuncDecl {
                 name: Ident {
                     name: "f".into(),
@@ -1699,6 +1700,7 @@ mod tests {
             }))
         };
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![mk("f", &span), mk("g", &span)],
             fenv_access: false,
             fp_contract: false,

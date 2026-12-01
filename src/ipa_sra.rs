@@ -1684,6 +1684,7 @@ mod tests {
         }));
 
         let mut prog = Program {
+            arena: crate::node_pool::NodePool::default(),
             decls: vec![f_func, main_func],
             fenv_access: false,
             fp_contract: false,

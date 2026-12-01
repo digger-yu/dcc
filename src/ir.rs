@@ -3486,6 +3486,7 @@ int main(void) { return fa() + fb(); }
             type_defs: vec![],
             type_info_cache: Vec::new(),
             source: crate::ast::Program {
+                arena: crate::node_pool::NodePool::default(),
                 decls: vec![],
                 fenv_access: false,
                 fp_contract: false,
@@ -3518,6 +3519,7 @@ int main(void) { return fa() + fb(); }
             type_defs: vec![],
             type_info_cache: Vec::new(),
             source: crate::ast::Program {
+                arena: crate::node_pool::NodePool::default(),
                 decls: vec![],
                 fenv_access: false,
                 fp_contract: false,
