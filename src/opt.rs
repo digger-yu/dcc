@@ -23768,7 +23768,7 @@ impl StmtSpan for Stmt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::{Ident, Type};
+    use crate::ast::{Ident, TyBox, Type};
     use crate::diagnostics::Span;
     use crate::ir;
 
@@ -24682,7 +24682,7 @@ mod tests {
             ty: Type::Int,
         };
         let vla = Type::Array(
-            Box::new(crate::ast::QualType::new(Type::Int)),
+            TyBox::new(crate::ast::QualType::new(Type::Int)),
             ArraySize::Var(Box::new(n)),
         );
         assert!(type_has_vla_dim(&diamond(vla)), "叶子里的 VLA 必须被找到");
@@ -26118,7 +26118,7 @@ mod tests {
         // `Ident { ty: Func(..) }`, 于是这条真实引用不进根集合, -O2 的跨函数 DCE 把
         // 被引用的合成函数删掉, `.init_array` 留下悬空重定位 ⇒ 链接期
         // `undefined reference to '__dcc_global_init_g_p'` (-O0 没有这条 pass 所以绿)。
-        let ptr_void = || Type::Ptr(Box::new(crate::ast::QualType::new(Type::Void)));
+        let ptr_void = || Type::Ptr(TyBox::new(crate::ast::QualType::new(Type::Void)));
         let ident = |name: &str, ty: Type| Expr::Ident {
             name: Ident {
                 name: name.into(),
@@ -26154,7 +26154,7 @@ mod tests {
                 inits: vec![crate::ast::InitItem::Expr(erased)],
                 span: Span::point("t.cpp", 1, 1),
                 ty: Type::Array(
-                    Box::new(crate::ast::QualType::new(ptr_void())),
+                    TyBox::new(crate::ast::QualType::new(ptr_void())),
                     crate::ast::ArraySize::Const(1),
                 ),
             },

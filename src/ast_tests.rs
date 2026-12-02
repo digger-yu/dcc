@@ -1,3 +1,4 @@
+use crate::ast::TyBox;
 use std::sync::Arc;
 
 use crate::ast::{Field, QualType, QualifierFlags, Type};
@@ -18,7 +19,7 @@ fn struct_size_rounds_up_to_alignment() {
         },
         Field {
             name: "p".into(),
-            ty: Type::Ptr(Box::new(Type::Void.into())),
+            ty: Type::Ptr(TyBox::new(Type::Void.into())),
             offset: 8,
             bit_width: None,
             bit_offset: 0,
@@ -47,7 +48,7 @@ fn union_size_rounds_up_to_alignment() {
     let fields = vec![
         Field {
             name: "wide".into(),
-            ty: Type::Ptr(Box::new(Type::Void.into())),
+            ty: Type::Ptr(TyBox::new(Type::Void.into())),
             offset: 0,
             bit_width: None,
             bit_offset: 0,
@@ -58,7 +59,7 @@ fn union_size_rounds_up_to_alignment() {
         },
         Field {
             name: "bytes".into(),
-            ty: Type::Array(Box::new(Type::Char.into()), crate::ast::ArraySize::Const(9)),
+            ty: Type::Array(TyBox::new(Type::Char.into()), crate::ast::ArraySize::Const(9)),
             offset: 0,
             bit_width: None,
             bit_offset: 0,
@@ -214,7 +215,7 @@ fn qualtype_size_align_forward_to_base() {
     assert_eq!(qt.size(), 8);
     assert_eq!(qt.align(), 8);
     let pqt = QualType::with_quals(
-        Type::Ptr(Box::new(Type::Void.into())),
+        Type::Ptr(TyBox::new(Type::Void.into())),
         QualifierFlags::CONST | QualifierFlags::VOLATILE,
     );
     assert_eq!(pqt.size(), 8);
@@ -228,7 +229,7 @@ fn qualtype_predicates_forward_to_base() {
     assert!(int_qt.is_arith());
     assert!(!int_qt.is_ptr());
 
-    let ptr_qt = QualType::new(Type::Ptr(Box::new(Type::Int.into())));
+    let ptr_qt = QualType::new(Type::Ptr(TyBox::new(Type::Int.into())));
     assert!(ptr_qt.is_ptr());
     assert!(!ptr_qt.is_int());
     assert!(!ptr_qt.is_arith());
@@ -271,7 +272,7 @@ fn qualtype_display_prefixes_quals() {
     assert_eq!(format!("{}", qt), "const int");
     let qt2 = QualType::with_quals(Type::Int, QualifierFlags::CONST | QualifierFlags::VOLATILE);
     assert_eq!(format!("{}", qt2), "const volatile int");
-    let qt3 = QualType::with_quals(Type::Ptr(Box::new(Type::Int.into())), QualifierFlags::CONST);
+    let qt3 = QualType::with_quals(Type::Ptr(TyBox::new(Type::Int.into())), QualifierFlags::CONST);
     assert_eq!(format!("{}", qt3), "const int*");
 }
 
@@ -341,7 +342,7 @@ fn anonymous_struct_equality_is_structural() {
 fn identity_tag_is_bounded_for_aggregate_types() {
     // 一个「大」聚合：512 个字段（字段本身又是同名的深类型），串仍应短小。
     let fields: Vec<Field> = (0..512)
-        .map(|i| tfield(&format!("f{i}"), Type::Ptr(Box::new(Type::Int.into())), i * 8))
+        .map(|i| tfield(&format!("f{i}"), Type::Ptr(TyBox::new(Type::Int.into())), i * 8))
         .collect();
     let big = tstruct("page_like", fields);
     let tag = big.identity_tag().expect("具名聚合的身份串必须存在");
@@ -350,8 +351,8 @@ fn identity_tag_is_bounded_for_aggregate_types() {
 
     // 指针/数组/函数包装只按其自身结构展开，具名聚合命中即返回。
     let wrapped = Type::Func(
-        Box::new(Type::Ptr(Box::new(big.clone().into())).into()),
-        vec![Type::Array(Box::new(big.into()), crate::ast::ArraySize::Const(4)).into()],
+        TyBox::new(Type::Ptr(TyBox::new(big.clone().into())).into()),
+        vec![Type::Array(TyBox::new(big.into()), crate::ast::ArraySize::Const(4)).into()],
     );
     let tag2 = wrapped.identity_tag().expect("包装类型的身份串必须存在");
     assert!(tag2.len() < 160, "包装类型身份串应有界, 实际 {tag2:?}");

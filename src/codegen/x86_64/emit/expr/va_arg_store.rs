@@ -1759,6 +1759,6 @@ impl Codegen {
     /// `va_list` 对象在本帧里的真实尺寸（24B = 3 槽）。规划期的晚分配预算读的就是它，
     /// 所以不得在别处再写一份「3 槽」。
     pub(crate) fn va_list_slot_ty() -> Type {
-        Type::Array(Box::new(Type::ULong.into()), ArraySize::Const(3))
+        Type::Array(TyBox::new(Type::ULong.into()), ArraySize::Const(3))
     }
 }

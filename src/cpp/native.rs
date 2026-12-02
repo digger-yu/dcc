@@ -15,6 +15,7 @@
 //!   - namespace / using
 //!   - Dependent / MemberPointer 类型
 
+use crate::ast::TyBox;
 use std::collections::{HashMap, HashSet};
 
 use crate::ast;
@@ -16824,14 +16825,14 @@ fn build_program(
     // 放进 `.init_array` (一个条目一个变量, 与 g++ 的
     // `.init_array.<symbol>` 形态一致), 由 libc 在 `main` 之前依次调用。
     // 没有这一步时全局对象虽然定义了存储, 构造函数却从不执行。
-    let init_fn_ty = ast::Type::Ptr(Box::new(ast::QualType::new(ast::Type::Void)));
+    let init_fn_ty = ast::Type::Ptr(TyBox::new(ast::QualType::new(ast::Type::Void)));
     for (idx, gi) in hir.global_inits.iter().enumerate() {
         let Some(fn_sym) = symbols.get(gi.function.0) else {
             continue;
         };
         let fn_name = symbol_link_name(symbols, fn_sym);
         let arr_ty = ast::Type::Array(
-            Box::new(ast::QualType::new(init_fn_ty.clone())),
+            TyBox::new(ast::QualType::new(init_fn_ty.clone())),
             ast::ArraySize::Const(1),
         );
         let entry = ast::Expr::AddrOf {
@@ -16889,7 +16890,7 @@ fn build_program(
     // 必须 weak: 同一 class 的定义会出现在多个 TU (头文件里的内联定义),
     // strong 定义会 multiple definition; Itanium 就是把 vtable/typeinfo
     // 作为 weak(Comdat) 符号发射的。
-    let slot_ty = ast::Type::Ptr(Box::new(ast::QualType::new(ast::Type::UChar)));
+    let slot_ty = ast::Type::Ptr(TyBox::new(ast::QualType::new(ast::Type::UChar)));
     for (name, entries) in &output.vtables {
         let inits: Vec<ast::InitItem> = entries
             .iter()
@@ -16917,7 +16918,7 @@ fn build_program(
             })
             .collect();
         let arr_ty = ast::Type::Array(
-            Box::new(ast::QualType::new(slot_ty.clone())),
+            TyBox::new(ast::QualType::new(slot_ty.clone())),
             ast::ArraySize::Const(inits.len().max(1)),
         );
         prog.decls.push(weak_static_var(
@@ -17003,7 +17004,7 @@ fn build_program(
         let mut bytes = encoding.as_bytes().to_vec();
         bytes.push(0);
         let str_ty = ast::Type::Array(
-            Box::new(ast::QualType::new(ast::Type::Char)),
+            TyBox::new(ast::QualType::new(ast::Type::Char)),
             ast::ArraySize::Const(bytes.len()),
         );
         prog.decls.push(weak_static_var(
@@ -17042,7 +17043,7 @@ fn build_program(
             }
         }
         let ti_arr = ast::Type::Array(
-            Box::new(ast::QualType::new(slot_ty.clone())),
+            TyBox::new(ast::QualType::new(slot_ty.clone())),
             ast::ArraySize::Const(inits.len().max(1)),
         );
         prog.decls.push(weak_static_var(
@@ -17075,7 +17076,7 @@ fn build_program(
         let mut bytes = bi.encoding.as_bytes().to_vec();
         bytes.push(0);
         let str_ty = ast::Type::Array(
-            Box::new(ast::QualType::new(ast::Type::Char)),
+            TyBox::new(ast::QualType::new(ast::Type::Char)),
             ast::ArraySize::Const(bytes.len()),
         );
         prog.decls.push(weak_static_var(
@@ -17097,7 +17098,7 @@ fn build_program(
             addr_init(bi.name_symbol.clone()),
         ];
         let ti_arr = ast::Type::Array(
-            Box::new(ast::QualType::new(slot_ty.clone())),
+            TyBox::new(ast::QualType::new(slot_ty.clone())),
             ast::ArraySize::Const(inits.len()),
         );
         prog.decls.push(weak_static_var(
@@ -17132,7 +17133,7 @@ fn build_program(
             slot_inits.push(addr_init(slot.to_string()));
         }
         let vt_arr_ty = ast::Type::Array(
-            Box::new(ast::QualType::new(slot_ty.clone())),
+            TyBox::new(ast::QualType::new(slot_ty.clone())),
             ast::ArraySize::Const(slot_inits.len()),
         );
         prog.decls.push(weak_static_var(
@@ -17159,7 +17160,7 @@ fn build_program(
                 name: sym.clone().into(),
                 span: dummy_span(),
             },
-            ty: ast::Type::Ptr(Box::new(ast::QualType::new(ast::Type::UChar))),
+            ty: ast::Type::Ptr(TyBox::new(ast::QualType::new(ast::Type::UChar))),
             init: None,
             span: dummy_span(),
             is_extern: true,
@@ -17201,7 +17202,7 @@ fn build_program(
                 name: sym.clone().into(),
                 span: dummy_span(),
             },
-            ty: ast::Type::Ptr(Box::new(ast::QualType::new(ast::Type::UChar))),
+            ty: ast::Type::Ptr(TyBox::new(ast::QualType::new(ast::Type::UChar))),
             init: None,
             span: dummy_span(),
             is_extern: true,
@@ -17359,10 +17360,10 @@ fn build_program(
             continue;
         }
         emitted_rtti.insert(slot.clone());
-        let slot_ptr_ty = ast::Type::Ptr(Box::new(ast::QualType::new(ast::Type::UChar)));
+        let slot_ptr_ty = ast::Type::Ptr(TyBox::new(ast::QualType::new(ast::Type::UChar)));
         let inits = vec![addr_init(target.to_string())];
         let arr_ty = ast::Type::Array(
-            Box::new(ast::QualType::new(slot_ptr_ty.clone())),
+            TyBox::new(ast::QualType::new(slot_ptr_ty.clone())),
             ast::ArraySize::Const(1),
         );
         prog.decls.push(weak_static_var(
@@ -18659,7 +18660,7 @@ fn string_literal_init_expr(lex: &crate::cpp::const_text::StrLexeme) -> ast::Exp
     ast::Expr::String {
         data: lex.image(),
         span,
-        ty: ast::Type::Ptr(Box::new(ast::QualType::new(lex.enc.ast_elem_ty()))),
+        ty: ast::Type::Ptr(TyBox::new(ast::QualType::new(lex.enc.ast_elem_ty()))),
     }
 }
 
@@ -19045,7 +19046,7 @@ fn extern_param_ast_type(ty: &CxxType, symbols: &[CxxSymbol]) -> ast::Type {
         },
         CxxType::Float { bits: 32 } => ast::Type::Float,
         CxxType::Float { .. } => ast::Type::Double,
-        _ => ast::Type::Ptr(Box::new(ast::QualType::new(ast::Type::Void))),
+        _ => ast::Type::Ptr(TyBox::new(ast::QualType::new(ast::Type::Void))),
     }
 }
 
@@ -19175,7 +19176,11 @@ fn build_extern_func_decl(name: &str, symbols: &[CxxSymbol]) -> ast::Decl {
             )
         },
         // 3) 兜底: `void* f(...)` —— 这个兜底原型按构造就是变参的
-        None => (ast::Type::Ptr(Box::new(ast::QualType::new(ast::Type::Void))), Vec::new(), true),
+        None => (
+            ast::Type::Ptr(TyBox::new(ast::QualType::new(ast::Type::Void))),
+            Vec::new(),
+            true,
+        ),
     };
     let ast_params: Vec<ast::Param> = params
         .iter()

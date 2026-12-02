@@ -415,7 +415,7 @@ impl CaseInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::QualType;
+    use crate::ast::{QualType, TyBox};
 
     #[test]
     fn test_integral_promotion() {
@@ -437,7 +437,7 @@ mod tests {
         assert_eq!(TypePromotionEngine::classify_type(&Type::Int), TypeClass::Integer);
         assert_eq!(TypePromotionEngine::classify_type(&Type::Float), TypeClass::FloatingPoint);
         assert_eq!(
-            TypePromotionEngine::classify_type(&Type::Ptr(Box::new(QualType::new(Type::Int)))),
+            TypePromotionEngine::classify_type(&Type::Ptr(TyBox::new(QualType::new(Type::Int)))),
             TypeClass::Pointer
         );
         assert_eq!(TypePromotionEngine::classify_type(&Type::Void), TypeClass::Void);

@@ -37,6 +37,7 @@
 // - no_sanitize: 函数级 `__attribute__((no_sanitize("address")))` 等会
 //   关闭对应 sanitizer 通道。
 
+use crate::ast::TyBox;
 use crate::ast::{
     ArraySize, BinOp, Block, BlockItem, Decl, Designator, Expr, Field, FuncDecl, Ident, InitItem,
     Program, QualType, Stmt, Type, UnOp, VarDecl,
@@ -1550,7 +1551,7 @@ fn instrument_expr(
                     let ptr_expr = Expr::AddrOf {
                         e: Box::new(lhs),
                         span: span.clone(),
-                        ty: Type::Ptr(Box::new(ubsan_q(lhs_ty.clone()))),
+                        ty: Type::Ptr(TyBox::new(ubsan_q(lhs_ty.clone()))),
                     };
                     let null_call = null_deref_check(&ptr_expr, lhs_ty.align(), 0, &span, ctx);
                     // (null_check, original) — original 已经是 (mem_check, assign)
@@ -1772,7 +1773,7 @@ fn ubsan_anon_struct(fields: Vec<Field>, align: usize) -> Type {
 fn ubsan_source_location_ty() -> Type {
     ubsan_anon_struct(
         vec![
-            ubsan_field("file_name", Type::Ptr(Box::new(ubsan_q(Type::Char))), 0),
+            ubsan_field("file_name", Type::Ptr(TyBox::new(ubsan_q(Type::Char))), 0),
             ubsan_field("line", Type::UInt, 8),
             ubsan_field("column", Type::UInt, 12),
         ],
@@ -1787,7 +1788,7 @@ fn ubsan_type_descriptor_ty(name_len: usize) -> Type {
             ubsan_field("type_info", Type::UShort, 2),
             ubsan_field(
                 "type_name",
-                Type::Array(Box::new(ubsan_q(Type::Char)), ArraySize::Const(name_len)),
+                Type::Array(TyBox::new(ubsan_q(Type::Char)), ArraySize::Const(name_len)),
                 4,
             ),
         ],
@@ -1796,7 +1797,7 @@ fn ubsan_type_descriptor_ty(name_len: usize) -> Type {
 }
 
 fn ubsan_type_desc_ptr_ty() -> Type {
-    Type::Ptr(Box::new(ubsan_q(ubsan_type_descriptor_ty(1))))
+    Type::Ptr(TyBox::new(ubsan_q(ubsan_type_descriptor_ty(1))))
 }
 
 fn ubsan_overflow_data_ty() -> Type {
@@ -1904,7 +1905,7 @@ fn ubsan_zstr(s: &str, span: &Span) -> Expr {
     Expr::String {
         data,
         span: span.clone(),
-        ty: Type::Ptr(Box::new(ubsan_q(Type::Char))),
+        ty: Type::Ptr(TyBox::new(ubsan_q(Type::Char))),
     }
 }
 
@@ -2009,7 +2010,7 @@ fn ubsan_type_desc_var(ctx: &mut InstrumentCtx, ty: &Type, span: &Span) -> Strin
                 value: Expr::String {
                     data: zname,
                     span: span.clone(),
-                    ty: Type::Ptr(Box::new(ubsan_q(Type::Char))),
+                    ty: Type::Ptr(TyBox::new(ubsan_q(Type::Char))),
                 },
             },
         ],
@@ -2166,7 +2167,7 @@ fn ubsan_handler_call(name: &str, params: Vec<QualType>, args: Vec<Expr>, span: 
         callee: Box::new(Expr::Ident {
             name: ubsan_ident(name, span),
             span: span.clone(),
-            ty: Type::Func(Box::new(Type::Void.into()), params),
+            ty: Type::Func(TyBox::new(Type::Void.into()), params),
         }),
         args,
         span: span.clone(),
@@ -2182,7 +2183,7 @@ fn ubsan_data_arg(var: &str, data_ty: &Type, span: &Span) -> Expr {
             ty: data_ty.clone(),
         }),
         span: span.clone(),
-        ty: Type::Ptr(Box::new(ubsan_q(data_ty.clone()))),
+        ty: Type::Ptr(TyBox::new(ubsan_q(data_ty.clone()))),
     }
 }
 
@@ -2295,7 +2296,7 @@ fn wrap_ubsan_shift(expr: &Expr, l: &Expr, r: &Expr, span: &Span, ctx: &mut Inst
         ubsan_handler_call(
             "__ubsan_handle_shift_out_of_bounds",
             vec![
-                Type::Ptr(Box::new(ubsan_q(Type::Void))).into(),
+                Type::Ptr(TyBox::new(ubsan_q(Type::Void))).into(),
                 lhs_ty.clone().into(),
                 rhs_ty.clone().into(),
             ],
@@ -2420,7 +2421,7 @@ fn wrap_ubsan_overflow(
     let call = ubsan_handler_call(
         sym,
         vec![
-            Type::Ptr(Box::new(ubsan_q(Type::Void))).into(),
+            Type::Ptr(TyBox::new(ubsan_q(Type::Void))).into(),
             ty.clone().into(),
             ty.clone().into(),
         ],
@@ -2460,7 +2461,7 @@ fn vla_bound_check(bound: Box<Expr>, span: &Span, ctx: &mut InstrumentCtx) -> Ex
     ubsan_handler_call(
         "__ubsan_handle_vla_bound_not_positive",
         vec![
-            Type::Ptr(Box::new(ubsan_q(Type::Void))).into(),
+            Type::Ptr(TyBox::new(ubsan_q(Type::Void))).into(),
             bound_ty.clone().into(),
         ],
         vec![
@@ -2492,12 +2493,12 @@ fn null_deref_check(
     ubsan_handler_call(
         "__ubsan_handle_type_mismatch_v1",
         vec![
-            Type::Ptr(Box::new(ubsan_q(Type::Void))).into(),
-            Type::Ptr(Box::new(ubsan_q(Type::Void))).into(),
+            Type::Ptr(TyBox::new(ubsan_q(Type::Void))).into(),
+            Type::Ptr(TyBox::new(ubsan_q(Type::Void))).into(),
         ],
         vec![
             ubsan_data_arg(&data_var, &data_ty, span),
-            ubsan_cast_to(ptr, &Type::Ptr(Box::new(ubsan_q(Type::Void))), span),
+            ubsan_cast_to(ptr, &Type::Ptr(TyBox::new(ubsan_q(Type::Void))), span),
         ],
         span,
     )
@@ -2514,7 +2515,7 @@ fn float_cast_check(value: Expr, target_ty: &Type, span: &Span, ctx: &mut Instru
     ubsan_handler_call(
         "__ubsan_handle_float_cast_overflow",
         vec![
-            Type::Ptr(Box::new(ubsan_q(Type::Void))).into(),
+            Type::Ptr(TyBox::new(ubsan_q(Type::Void))).into(),
             val_ty.clone().into(),
             target_ty.clone().into(),
         ],
@@ -2565,7 +2566,7 @@ fn wrap_ubsan_negate(expr: &Expr, span: &Span, ctx: &mut InstrumentCtx) -> Expr 
     let call = ubsan_handler_call(
         "__ubsan_handle_negate_overflow",
         vec![
-            Type::Ptr(Box::new(ubsan_q(Type::Void))).into(),
+            Type::Ptr(TyBox::new(ubsan_q(Type::Void))).into(),
             ty.clone().into(),
         ],
         vec![
@@ -2601,7 +2602,7 @@ fn wrap_with_mem_check(
     let addr_expr = Expr::AddrOf {
         e: Box::new(expr.clone()),
         span: span.clone(),
-        ty: Type::Ptr(Box::new(inner_ty.clone().into())),
+        ty: Type::Ptr(TyBox::new(inner_ty.clone().into())),
     };
     let size = match kind {
         MemCheckKind::Load(sz) | MemCheckKind::Store(sz) => sz,
@@ -2626,7 +2627,7 @@ fn wrap_with_mem_check_assign(
     let addr_expr = Expr::AddrOf {
         e: Box::new(lhs.clone()),
         span: span.clone(),
-        ty: Type::Ptr(Box::new(inner_ty.clone().into())),
+        ty: Type::Ptr(TyBox::new(inner_ty.clone().into())),
     };
     let size = match kind {
         MemCheckKind::Load(sz) | MemCheckKind::Store(sz) => sz,
@@ -2769,9 +2770,9 @@ fn make_tsan_check_call(addr: Expr, size: usize, is_write: bool, span: &Span) ->
         ]
     };
     let param_tys = if matches!(size, 1 | 2 | 4 | 8 | 16) {
-        vec![Type::Ptr(Box::new(Type::Void.into()))]
+        vec![Type::Ptr(TyBox::new(Type::Void.into()))]
     } else {
-        vec![Type::Ptr(Box::new(Type::Void.into())), Type::ULong]
+        vec![Type::Ptr(TyBox::new(Type::Void.into())), Type::ULong]
     };
     Expr::Call {
         callee: Box::new(Expr::Ident {
@@ -2781,7 +2782,7 @@ fn make_tsan_check_call(addr: Expr, size: usize, is_write: bool, span: &Span) ->
             },
             span: span.clone(),
             ty: Type::Func(
-                Box::new(Type::Void.into()),
+                TyBox::new(Type::Void.into()),
                 param_tys
                     .into_iter()
                     .map(|p: Type| p.into())
@@ -2805,9 +2806,9 @@ fn make_kcsan_check_call(addr: Expr, size: usize, is_write: bool, span: &Span) -
             },
             span: span.clone(),
             ty: Type::Func(
-                Box::new(Type::Void.into()),
+                TyBox::new(Type::Void.into()),
                 vec![
-                    Type::Ptr(Box::new(Type::Void.into())).into(),
+                    Type::Ptr(TyBox::new(Type::Void.into())).into(),
                     Type::ULong.into(),
                     Type::Int.into(),
                 ],
@@ -2875,9 +2876,9 @@ fn make_asan_call(
         ]
     };
     let param_tys = if has_fixed_size_runtime {
-        vec![Type::Ptr(Box::new(Type::Void.into()))]
+        vec![Type::Ptr(TyBox::new(Type::Void.into()))]
     } else {
-        vec![Type::Ptr(Box::new(Type::Void.into())), Type::ULong]
+        vec![Type::Ptr(TyBox::new(Type::Void.into())), Type::ULong]
     };
     Expr::Call {
         callee: Box::new(Expr::Ident {
@@ -2887,7 +2888,7 @@ fn make_asan_call(
             },
             span: span.clone(),
             ty: Type::Func(
-                Box::new(Type::Void.into()),
+                TyBox::new(Type::Void.into()),
                 param_tys
                     .into_iter()
                     .map(|p: Type| p.into())
@@ -3027,7 +3028,7 @@ fn make_kernel_kasan_check(
             Expr::Deref {
                 e: Box::new(Expr::Cast {
                     e: Box::new(bop(BinOp::Add, b_var.clone(), ul(g as i128), Type::ULong)),
-                    ty: Type::Ptr(Box::new(Type::UChar.into())),
+                    ty: Type::Ptr(TyBox::new(Type::UChar.into())),
                     span: span.clone(),
                 }),
                 span: span.clone(),
@@ -3075,13 +3076,13 @@ fn make_kernel_kasan_check(
             },
             span: span.clone(),
             ty: Type::Func(
-                Box::new(Type::Void.into()),
-                vec![Type::Ptr(Box::new(Type::Void.into())).into()],
+                TyBox::new(Type::Void.into()),
+                vec![Type::Ptr(TyBox::new(Type::Void.into())).into()],
             ),
         }),
         args: vec![Expr::Cast {
             e: Box::new(a_var.clone()),
-            ty: Type::Ptr(Box::new(Type::Void.into())),
+            ty: Type::Ptr(TyBox::new(Type::Void.into())),
             span: span.clone(),
         }],
         span: span.clone(),
@@ -3164,7 +3165,7 @@ fn make_kernel_hwasan_check(addr: Expr, size: usize, is_write: bool, span: &Span
     let mem_tag = Expr::Deref {
         e: Box::new(Expr::Cast {
             e: Box::new(tag_addr),
-            ty: Type::Ptr(Box::new(Type::UChar.into())),
+            ty: Type::Ptr(TyBox::new(Type::UChar.into())),
             span: span.clone(),
         }),
         span: span.clone(),
@@ -3190,9 +3191,9 @@ fn make_kernel_hwasan_check(addr: Expr, size: usize, is_write: bool, span: &Span
             },
             span: span.clone(),
             ty: Type::Func(
-                Box::new(Type::Void.into()),
+                TyBox::new(Type::Void.into()),
                 vec![
-                    Type::Ptr(Box::new(Type::Void.into())).into(),
+                    Type::Ptr(TyBox::new(Type::Void.into())).into(),
                     Type::ULong.into(),
                     Type::Int.into(),
                 ],
@@ -3384,7 +3385,7 @@ fn wrap_with_msan_load_check(expr: &Expr, size: usize, span: &Span) -> Expr {
     let addr_expr = Expr::AddrOf {
         e: Box::new(expr.clone()),
         span: span.clone(),
-        ty: Type::Ptr(Box::new(inner_ty.clone().into())),
+        ty: Type::Ptr(TyBox::new(inner_ty.clone().into())),
     };
     let fn_name = msan_check_fn_name(size, false);
     let call = Expr::Call {
@@ -3395,8 +3396,8 @@ fn wrap_with_msan_load_check(expr: &Expr, size: usize, span: &Span) -> Expr {
             },
             span: span.clone(),
             ty: Type::Func(
-                Box::new(Type::Void.into()),
-                vec![Type::Ptr(Box::new(Type::Void.into())).into()],
+                TyBox::new(Type::Void.into()),
+                vec![Type::Ptr(TyBox::new(Type::Void.into())).into()],
             ),
         }),
         args: vec![addr_expr],
@@ -3418,7 +3419,7 @@ fn wrap_with_msan_store_check(lhs: &Expr, assign: &Expr, size: usize, span: &Spa
     let addr_expr = Expr::AddrOf {
         e: Box::new(lhs.clone()),
         span: span.clone(),
-        ty: Type::Ptr(Box::new(lhs.ty().into())),
+        ty: Type::Ptr(TyBox::new(lhs.ty().into())),
     };
     let fn_name = msan_check_fn_name(size, true);
     let call = Expr::Call {
@@ -3429,8 +3430,8 @@ fn wrap_with_msan_store_check(lhs: &Expr, assign: &Expr, size: usize, span: &Spa
             },
             span: span.clone(),
             ty: Type::Func(
-                Box::new(Type::Void.into()),
-                vec![Type::Ptr(Box::new(Type::Void.into())).into()],
+                TyBox::new(Type::Void.into()),
+                vec![Type::Ptr(TyBox::new(Type::Void.into())).into()],
             ),
         }),
         args: vec![addr_expr],
@@ -3465,7 +3466,7 @@ fn wrap_with_dfsan_load_label(expr: &Expr, size: usize, span: &Span) -> Expr {
     let addr_expr = Expr::AddrOf {
         e: Box::new(expr.clone()),
         span: span.clone(),
-        ty: Type::Ptr(Box::new(inner_ty.clone().into())),
+        ty: Type::Ptr(TyBox::new(inner_ty.clone().into())),
     };
     let fn_name = format!("__dfsan_load_label_{}", size);
     let call = Expr::Call {
@@ -3476,8 +3477,8 @@ fn wrap_with_dfsan_load_label(expr: &Expr, size: usize, span: &Span) -> Expr {
             },
             span: span.clone(),
             ty: Type::Func(
-                Box::new(Type::Short.into()),
-                vec![Type::Ptr(Box::new(Type::Void.into())).into()],
+                TyBox::new(Type::Short.into()),
+                vec![Type::Ptr(TyBox::new(Type::Void.into())).into()],
             ),
         }),
         args: vec![addr_expr],
@@ -3509,7 +3510,7 @@ fn wrap_with_dfsan_store_label(lhs: &Expr, assign: &Expr, size: usize, span: &Sp
     let addr_expr = Expr::AddrOf {
         e: Box::new(lhs.clone()),
         span: span.clone(),
-        ty: Type::Ptr(Box::new(lhs.ty().into())),
+        ty: Type::Ptr(TyBox::new(lhs.ty().into())),
     };
     let fn_name = format!("__dfsan_store_label_{}", size);
     // label arg: 简化为 0 (clean label)；实际标签由运行时 union 传播
@@ -3521,9 +3522,9 @@ fn wrap_with_dfsan_store_label(lhs: &Expr, assign: &Expr, size: usize, span: &Sp
             },
             span: span.clone(),
             ty: Type::Func(
-                Box::new(Type::Void.into()),
+                TyBox::new(Type::Void.into()),
                 vec![
-                    Type::Ptr(Box::new(Type::Void.into())).into(),
+                    Type::Ptr(TyBox::new(Type::Void.into())).into(),
                     Type::Short.into(),
                 ],
             ),
@@ -3558,7 +3559,7 @@ fn wrap_with_cfi_check(callee: &Expr, type_hash: u64, span: &Span) -> Expr {
     let callee_ptr = Expr::AddrOf {
         e: Box::new(callee.clone()),
         span: span.clone(),
-        ty: Type::Ptr(Box::new(callee_ty.clone().into())),
+        ty: Type::Ptr(TyBox::new(callee_ty.clone().into())),
     };
     let call = Expr::Call {
         callee: Box::new(Expr::Ident {
@@ -3568,9 +3569,9 @@ fn wrap_with_cfi_check(callee: &Expr, type_hash: u64, span: &Span) -> Expr {
             },
             span: span.clone(),
             ty: Type::Func(
-                Box::new(Type::Void.into()),
+                TyBox::new(Type::Void.into()),
                 vec![
-                    Type::Ptr(Box::new(Type::Void.into())).into(),
+                    Type::Ptr(TyBox::new(Type::Void.into())).into(),
                     Type::ULong.into(),
                 ],
             ),
@@ -3816,7 +3817,7 @@ fn wrap_with_compare_trace(expr: &Expr, span: &Span, seq: usize) -> Expr {
                 },
                 span: span.clone(),
                 ty: Type::Func(
-                    Box::new(Type::Void.into()),
+                    TyBox::new(Type::Void.into()),
                     vec![l_ty.clone().into(), l_ty.clone().into()],
                 ),
             }),
@@ -3908,7 +3909,7 @@ fn switch_trace_wrapper(arg_expr: &Expr, cases: &[i128], arg_ty: &Type, span: &S
                 span: span.clone(),
             },
             span: span.clone(),
-            ty: Type::Func(Box::new(Type::Void.into()), vec![Type::Long.into()]),
+            ty: Type::Func(TyBox::new(Type::Void.into()), vec![Type::Long.into()]),
         }),
         args: vec![arg],
         span: span.clone(),
@@ -3947,7 +3948,7 @@ fn switch_trace_wrapper(arg_expr: &Expr, cases: &[i128], arg_ty: &Type, span: &S
 fn guard_array_decl(name: &str, span: &Span) -> BlockItem {
     BlockItem::Decl(Decl::Var(Box::new(crate::ast::VarDecl {
         ty: Type::Array(
-            Box::new(Type::UInt.into()),
+            TyBox::new(Type::UInt.into()),
             ArraySize::Var(Box::new(Expr::Int {
                 v: 16,
                 span: span.clone(),
@@ -3994,10 +3995,10 @@ fn guard_init(base: &u32, span: &Span) -> BlockItem {
                 },
                 span: span.clone(),
                 ty: Type::Func(
-                    Box::new(Type::Void.into()),
+                    TyBox::new(Type::Void.into()),
                     vec![
                         Type::UInt.into(),
-                        Type::Ptr(Box::new(Type::UInt.into())).into(),
+                        Type::Ptr(TyBox::new(Type::UInt.into())).into(),
                     ],
                 ),
             }),
@@ -4010,7 +4011,7 @@ fn guard_init(base: &u32, span: &Span) -> BlockItem {
                 Expr::Int {
                     v: 0,
                     span: span.clone(),
-                    ty: Type::Ptr(Box::new(Type::UInt.into())),
+                    ty: Type::Ptr(TyBox::new(Type::UInt.into())),
                 },
             ],
             span: span.clone(),
@@ -4030,8 +4031,8 @@ fn guard_call_stmt(guard_var: &str, idx: u32, span: &Span) -> BlockItem {
             },
             span: span.clone(),
             ty: Type::Func(
-                Box::new(Type::Void.into()),
-                vec![Type::Ptr(Box::new(Type::UInt.into())).into()],
+                TyBox::new(Type::Void.into()),
+                vec![Type::Ptr(TyBox::new(Type::UInt.into())).into()],
             ),
         }),
         args: vec![Expr::Index {
@@ -4041,7 +4042,7 @@ fn guard_call_stmt(guard_var: &str, idx: u32, span: &Span) -> BlockItem {
                     span: span.clone(),
                 },
                 span: span.clone(),
-                ty: Type::Array(Box::new(Type::UInt.into()), ArraySize::Const(16)),
+                ty: Type::Array(TyBox::new(Type::UInt.into()), ArraySize::Const(16)),
             }),
             idx: Box::new(Expr::Int {
                 v: idx as i128,
@@ -4129,7 +4130,7 @@ fn sanitizer_call(name: &str, span: &Span) -> BlockItem {
             callee: Box::new(Expr::Ident {
                 name: id,
                 span: span.clone(),
-                ty: Type::Func(Box::new(Type::Void.into()), vec![]),
+                ty: Type::Func(TyBox::new(Type::Void.into()), vec![]),
             }),
             args: vec![],
             span: span.clone(),
@@ -4907,7 +4908,7 @@ mod tests {
                             span: Span::point("t.c", 1, 1),
                         },
                         span: Span::point("t.c", 1, 1),
-                        ty: Type::Ptr(Box::new(Type::Int.into())),
+                        ty: Type::Ptr(TyBox::new(Type::Int.into())),
                     }),
                     span: Span::point("t.c", 1, 1),
                     ty: Type::Int,
@@ -5015,7 +5016,7 @@ mod tests {
         };
         let vla_decl = VarDecl {
             ty: Type::Array(
-                Box::new(Type::Int.into()),
+                TyBox::new(Type::Int.into()),
                 ArraySize::Var(Box::new(Expr::Ident {
                     name: Ident {
                         name: "n".into(),
@@ -5106,7 +5107,7 @@ mod tests {
                             span: Span::point("t.c", 1, 1),
                         },
                         span: Span::point("t.c", 1, 1),
-                        ty: Type::Ptr(Box::new(Type::Int.into())),
+                        ty: Type::Ptr(TyBox::new(Type::Int.into())),
                     }),
                     span: Span::point("t.c", 1, 1),
                     ty: Type::Int,
@@ -5159,7 +5160,7 @@ mod tests {
                             span: Span::point("t.c", 1, 1),
                         },
                         span: Span::point("t.c", 1, 1),
-                        ty: Type::Ptr(Box::new(Type::Int.into())),
+                        ty: Type::Ptr(TyBox::new(Type::Int.into())),
                     }),
                     span: Span::point("t.c", 1, 1),
                     ty: Type::Int,
@@ -5216,7 +5217,7 @@ mod tests {
                             span: Span::point("t.c", 1, 1),
                         },
                         span: Span::point("t.c", 1, 1),
-                        ty: Type::Ptr(Box::new(Type::Char.into())),
+                        ty: Type::Ptr(TyBox::new(Type::Char.into())),
                     }),
                     span: Span::point("t.c", 1, 1),
                     ty: Type::Char,
@@ -5325,7 +5326,7 @@ mod tests {
                             span: Span::point("t.c", 1, 1),
                         },
                         span: Span::point("t.c", 1, 1),
-                        ty: Type::Ptr(Box::new(Type::Int.into())),
+                        ty: Type::Ptr(TyBox::new(Type::Int.into())),
                     }),
                     span: Span::point("t.c", 1, 1),
                     ty: Type::Int,
@@ -5426,7 +5427,7 @@ mod tests {
                 span: Span::point("t.c", 1, 1),
             },
             span: Span::point("t.c", 1, 1),
-            ty: Type::Ptr(Box::new(Type::Void.into())),
+            ty: Type::Ptr(TyBox::new(Type::Void.into())),
         };
         let call = make_mem_check_calls(
             addr,
@@ -5463,7 +5464,7 @@ mod tests {
                 span: Span::point("t.c", 1, 1),
             },
             span: Span::point("t.c", 1, 1),
-            ty: Type::Ptr(Box::new(Type::Void.into())),
+            ty: Type::Ptr(TyBox::new(Type::Void.into())),
         };
         for &sz in &[1usize, 2, 4, 8, 16] {
             let call = make_mem_check_calls(
@@ -5514,7 +5515,7 @@ mod tests {
                             span: Span::point("t.c", 1, 1),
                         },
                         span: Span::point("t.c", 1, 1),
-                        ty: Type::Ptr(Box::new(Type::Int.into())),
+                        ty: Type::Ptr(TyBox::new(Type::Int.into())),
                     }),
                     span: Span::point("t.c", 1, 1),
                     ty: Type::Int,
@@ -5574,7 +5575,7 @@ mod tests {
                             span: Span::point("t.c", 1, 1),
                         },
                         span: Span::point("t.c", 1, 1),
-                        ty: Type::Ptr(Box::new(Type::Double.into())),
+                        ty: Type::Ptr(TyBox::new(Type::Double.into())),
                     }),
                     span: Span::point("t.c", 1, 1),
                     ty: Type::Double,
@@ -5628,7 +5629,7 @@ mod tests {
                                 span: Span::point("t.c", 1, 1),
                             },
                             span: Span::point("t.c", 1, 1),
-                            ty: Type::Ptr(Box::new(Type::Int.into())),
+                            ty: Type::Ptr(TyBox::new(Type::Int.into())),
                         }),
                         span: Span::point("t.c", 1, 1),
                         ty: Type::Int,
@@ -5738,7 +5739,7 @@ mod tests {
                                     span: Span::point("t.c", 1, 1),
                                 },
                                 span: Span::point("t.c", 1, 1),
-                                ty: Type::Ptr(Box::new(Type::Int.into())),
+                                ty: Type::Ptr(TyBox::new(Type::Int.into())),
                             }),
                             span: Span::point("t.c", 1, 1),
                             ty: Type::Int,
@@ -5761,7 +5762,7 @@ mod tests {
                                 span: Span::point("t.c", 1, 1),
                             },
                             span: Span::point("t.c", 1, 1),
-                            ty: Type::Ptr(Box::new(Type::Int.into())),
+                            ty: Type::Ptr(TyBox::new(Type::Int.into())),
                         }),
                         span: Span::point("t.c", 1, 1),
                         ty: Type::Int,
@@ -5838,7 +5839,7 @@ mod tests {
                 span: Span::point("t.c", 1, 1),
             },
             span: Span::point("t.c", 1, 1),
-            ty: Type::Ptr(Box::new(Type::Void.into())),
+            ty: Type::Ptr(TyBox::new(Type::Void.into())),
         };
         let call = make_mem_check_calls(
             addr,
@@ -5881,7 +5882,7 @@ mod tests {
                 span: Span::point("t.c", 1, 1),
             },
             span: Span::point("t.c", 1, 1),
-            ty: Type::Ptr(Box::new(Type::Void.into())),
+            ty: Type::Ptr(TyBox::new(Type::Void.into())),
         };
         let call = make_mem_check_calls(
             addr,
@@ -5932,7 +5933,7 @@ mod tests {
                             span: Span::point("t.c", 1, 1),
                         },
                         span: Span::point("t.c", 1, 1),
-                        ty: Type::Ptr(Box::new(Type::Int.into())),
+                        ty: Type::Ptr(TyBox::new(Type::Int.into())),
                     }),
                     span: Span::point("t.c", 1, 1),
                     ty: Type::Int,
@@ -5991,7 +5992,7 @@ mod tests {
                                 span: Span::point("t.c", 1, 1),
                             },
                             span: Span::point("t.c", 1, 1),
-                            ty: Type::Ptr(Box::new(Type::Int.into())),
+                            ty: Type::Ptr(TyBox::new(Type::Int.into())),
                         }),
                         span: Span::point("t.c", 1, 1),
                         ty: Type::Int,
@@ -6051,7 +6052,7 @@ mod tests {
                                 span: Span::point("t.c", 1, 1),
                             },
                             span: Span::point("t.c", 1, 1),
-                            ty: Type::Ptr(Box::new(Type::Int.into())),
+                            ty: Type::Ptr(TyBox::new(Type::Int.into())),
                         }),
                         idx: Box::new(Expr::Int {
                             v: 0,
@@ -6368,7 +6369,7 @@ mod tests {
                                 span: Span::point("t.c", 1, 1),
                             },
                             span: Span::point("t.c", 1, 1),
-                            ty: Type::Ptr(Box::new(Type::Int.into())),
+                            ty: Type::Ptr(TyBox::new(Type::Int.into())),
                         }),
                         span: Span::point("t.c", 1, 1),
                         ty: Type::Int,
@@ -6432,7 +6433,7 @@ mod tests {
                                 span: Span::point("t.c", 1, 1),
                             },
                             span: Span::point("t.c", 1, 1),
-                            ty: Type::Ptr(Box::new(Type::Int.into())),
+                            ty: Type::Ptr(TyBox::new(Type::Int.into())),
                         }),
                         idx: Box::new(Expr::Int {
                             v: 0,
@@ -6530,7 +6531,7 @@ mod tests {
                             span: Span::point("t.c", 1, 1),
                         },
                         span: Span::point("t.c", 1, 1),
-                        ty: Type::Ptr(Box::new(Type::Int.into())),
+                        ty: Type::Ptr(TyBox::new(Type::Int.into())),
                     }),
                     span: Span::point("t.c", 1, 1),
                     ty: Type::Int,
@@ -6658,7 +6659,7 @@ mod tests {
                             span: Span::point("t.c", 1, 1),
                         },
                         span: Span::point("t.c", 1, 1),
-                        ty: Type::Ptr(Box::new(Type::Int.into())),
+                        ty: Type::Ptr(TyBox::new(Type::Int.into())),
                     }),
                     span: Span::point("t.c", 1, 1),
                     ty: Type::Int,
@@ -6764,7 +6765,7 @@ mod tests {
                             span: Span::point("t.c", 1, 1),
                         },
                         span: Span::point("t.c", 1, 1),
-                        ty: Type::Func(Box::new(Type::Int.into()), vec![Type::Int.into()]),
+                        ty: Type::Func(TyBox::new(Type::Int.into()), vec![Type::Int.into()]),
                     }),
                     args: vec![Expr::Int {
                         v: 42,
@@ -6823,13 +6824,13 @@ mod tests {
                                 span: Span::point("t.c", 1, 1),
                             },
                             span: Span::point("t.c", 1, 1),
-                            ty: Type::Ptr(Box::new(
-                                Type::Func(Box::new(Type::Int.into()), vec![Type::Int.into()])
+                            ty: Type::Ptr(TyBox::new(
+                                Type::Func(TyBox::new(Type::Int.into()), vec![Type::Int.into()])
                                     .into(),
                             )),
                         }),
                         span: Span::point("t.c", 1, 1),
-                        ty: Type::Func(Box::new(Type::Int.into()), vec![Type::Int.into()]),
+                        ty: Type::Func(TyBox::new(Type::Int.into()), vec![Type::Int.into()]),
                     }),
                     args: vec![Expr::Int {
                         v: 42,
@@ -6865,12 +6866,12 @@ mod tests {
 
     #[test]
     fn cfi_type_hash_is_deterministic() {
-        let ty = Type::Func(Box::new(Type::Int.into()), vec![Type::Int.into()]);
+        let ty = Type::Func(TyBox::new(Type::Int.into()), vec![Type::Int.into()]);
         let h1 = cfi_type_hash(&ty);
         let h2 = cfi_type_hash(&ty);
         assert_eq!(h1, h2, "same type must produce same hash");
         // Different type should produce different hash (with high probability)
-        let ty2 = Type::Func(Box::new(Type::Void.into()), vec![Type::Long.into()]);
+        let ty2 = Type::Func(TyBox::new(Type::Void.into()), vec![Type::Long.into()]);
         assert_ne!(cfi_type_hash(&ty), cfi_type_hash(&ty2));
     }
 
@@ -7012,7 +7013,7 @@ mod tests {
                             span: Span::point("t.c", 1, 1),
                         },
                         span: Span::point("t.c", 1, 1),
-                        ty: Type::Ptr(Box::new(Type::Int.into())),
+                        ty: Type::Ptr(TyBox::new(Type::Int.into())),
                     }),
                     span: Span::point("t.c", 1, 1),
                     ty: Type::Int,
@@ -7069,7 +7070,7 @@ mod tests {
                                 span: Span::point("t.c", 1, 1),
                             },
                             span: Span::point("t.c", 1, 1),
-                            ty: Type::Ptr(Box::new(Type::Int.into())),
+                            ty: Type::Ptr(TyBox::new(Type::Int.into())),
                         }),
                         span: Span::point("t.c", 1, 1),
                         ty: Type::Int,
@@ -7127,7 +7128,7 @@ mod tests {
                                 span: Span::point("t.c", 6, 1),
                             },
                             span: Span::point("t.c", 6, 1),
-                            ty: Type::Func(Box::new(Type::Int.into()), vec![]),
+                            ty: Type::Func(TyBox::new(Type::Int.into()), vec![]),
                         }),
                         args: vec![],
                         span: Span::point("t.c", 6, 1),

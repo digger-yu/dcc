@@ -16,6 +16,7 @@
 //     is_dense_switch/expr_ty。
 //   - 不放: SSA -> AST 的重建 (那是 rebuild.rs / expr_rebuild.rs)。
 
+use crate::ast::TyBox;
 use crate::ast::{
     ArraySize, BinOp, Block, BlockItem, Case, Decl, Expr, FuncDecl, Ident, InitItem, QualType,
     Stmt, Type,
@@ -944,9 +945,9 @@ fn lower_switch_to_jumptable(
     // 1) 表：`static const void *const tbl[count] = { &&L, &&L, ... }`。
     //    走的是 Lua `disptab` 那条已跑通的静态局部通道（编译期进 data，
     //    槽里是 `.text` 标号地址；不是运行时逐元素初始化）。
-    let void_ptr = Type::Ptr(Box::new(QualType::new(Type::Void)));
+    let void_ptr = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
     let elem = QualType::new(void_ptr.clone());
-    let tbl_ty = Type::Array(Box::new(elem), ArraySize::Const(plan.count));
+    let tbl_ty = Type::Array(TyBox::new(elem), ArraySize::Const(plan.count));
     let inits: Vec<InitItem> = plan
         .slots
         .iter()

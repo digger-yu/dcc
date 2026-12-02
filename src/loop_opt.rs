@@ -1,5 +1,6 @@
 //! 循环优化：不变式外提（LICM）、展开、SIMD 向量逐元素循环向量化。
 
+use crate::ast::TyBox;
 use crate::ast::{
     ArraySize, BinOp, Block, BlockItem, Decl, Expr, FuncDecl, Ident, Program, Stmt, Type,
 };
@@ -1577,7 +1578,7 @@ fn try_vectorize_for(
     if count != n {
         return None;
     }
-    let vec_ty = Type::Vector(Box::new(elem_ty), count);
+    let vec_ty = Type::Vector(TyBox::new(elem_ty), count);
     let sp = stmt_span(stmt);
     Some(BlockItem::Stmt(Stmt::Expr {
         e: Expr::Assign {
@@ -1675,7 +1676,7 @@ fn try_vectorize_vnni(
     // vectorized statement with appropriate type annotations.
     let sp = stmt_span(stmt);
     let i16_qt = crate::ast::QualType::new(Type::Short);
-    let vec_ty = Type::Vector(Box::new(i16_qt), lanes as usize);
+    let vec_ty = Type::Vector(TyBox::new(i16_qt), lanes as usize);
 
     // Produce a vectorized accumulation statement:
     // acc_vec += (vec)a[i] * (vec)b[i]

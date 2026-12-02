@@ -24,7 +24,7 @@ mod tests {
     use super::*;
 
     fn v2df() -> Type {
-        Type::Vector(Box::new(QualType::new(Type::Double)), 2)
+        Type::Vector(TyBox::new(QualType::new(Type::Double)), 2)
     }
 
     /// 16 字节裸向量的两个 eightbyte 必须是 `[Sse, SseUp]`（与 GCC
@@ -45,7 +45,7 @@ mod tests {
     /// 高半永久丢失。与 `Type::Vector` 的自然对齐修正同属一个根因。
     #[test]
     fn v4df_over_16byte_alignment_classifies_as_memory() {
-        let v4df = Type::Vector(Box::new(QualType::new(Type::Double)), 4);
+        let v4df = Type::Vector(TyBox::new(QualType::new(Type::Double)), 4);
         assert_eq!(v4df.align(), 32);
         assert_eq!(Codegen::abi_classes(&v4df), vec![AbiClass::Memory]);
     }
@@ -56,7 +56,7 @@ mod tests {
     /// `va_arg_sse_disp` / `va_arg_reg_counts` 的判据来源。
     #[test]
     fn two_independent_doubles_occupy_two_xmm_regs() {
-        let d2 = Type::Array(Box::new(QualType::new(Type::Double)), ArraySize::Const(2));
+        let d2 = Type::Array(TyBox::new(QualType::new(Type::Double)), ArraySize::Const(2));
         assert_eq!(Codegen::abi_classes(&d2), vec![AbiClass::Sse, AbiClass::Sse]);
         assert!(!Codegen::is_sseup_128_aggregate(&d2));
     }

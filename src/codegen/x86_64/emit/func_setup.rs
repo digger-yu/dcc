@@ -3253,7 +3253,7 @@ impl Codegen {
         };
         let base_ty = if *is_arrow {
             match base.ty() {
-                Type::Ptr(q) => q.base,
+                Type::Ptr(q) => q.into_qt().base,
                 // 形参类型还没解成指针、或走了 typedef 别名：无法证明不是位域。
                 _ => return true,
             }
@@ -5879,7 +5879,7 @@ mod tests {
         );
     }
     fn test_ptr_to(base: Type) -> Type {
-        Type::Ptr(Box::new(QualType {
+        Type::Ptr(TyBox::new(QualType {
             base,
             quals: QualifierFlags::empty(),
             addr_space: AddrSpace::None,
@@ -5923,7 +5923,7 @@ mod tests {
             ty: Type::Int,
         };
         let leaf_arr = Type::Array(
-            Box::new(QualType {
+            TyBox::new(QualType {
                 base: Type::Int,
                 quals: QualifierFlags::empty(),
                 addr_space: AddrSpace::None,

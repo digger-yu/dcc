@@ -5,6 +5,7 @@
 // 不放什么: 降级政策本体只在 `build.rs`, 本文件只放被它调用的辅助;
 //   AST 侧政策与入 SSA 前的整形在 `structure.rs`, SSA→AST 的重建在 `rebuild.rs`。
 
+use crate::ast::TyBox;
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{BinOp, BlockItem, Decl, Expr, QualType, Stmt, Type};
@@ -209,7 +210,7 @@ pub(super) fn lower_lvalue(
             let addr = b.lower_expr(&Expr::AddrOf {
                 e: Box::new(l.clone()),
                 span: span.clone(),
-                ty: Type::Ptr(Box::new(QualType::new(ty.clone()))),
+                ty: Type::Ptr(TyBox::new(QualType::new(ty.clone()))),
             });
             b.emit(Inst {
                 dest: None,
@@ -260,7 +261,7 @@ pub(super) fn lower_lvalue(
             other => other.clone(),
         };
         let (store_obj_ty, store_is_arrow) = if base_is_ptr {
-            (Type::Ptr(Box::new(QualType::new(pointee))), true)
+            (Type::Ptr(TyBox::new(QualType::new(pointee))), true)
         } else {
             (obj_ty.clone(), *is_arrow)
         };

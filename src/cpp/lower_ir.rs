@@ -9,6 +9,7 @@
 //! 支持: 基本类型、变量、二元运算、赋值、调用、成员访问、
 //! 取址/解引用、类型转换、控制流 (if/while)。
 
+use crate::ast::TyBox;
 use std::collections::HashMap;
 
 use crate::ast::{BinOp, FloatConst, QualType, QualifierFlags, Type, UnOp};
@@ -931,12 +932,12 @@ impl<'a> IrLowerer<'a> {
     pub fn vptr_ptr_type(&self) -> Type {
         // vptr 存储的是指向 vtable entry 的指针
         // 简化为 *const u8（字节指针），使用时再 cast
-        Type::Ptr(Box::new(QualType::new(Type::UChar)))
+        Type::Ptr(TyBox::new(QualType::new(Type::UChar)))
     }
 
     /// vtable 条目的类型：*const u8（函数指针或其他 vtable 槽）
     pub fn vtable_entry_type(&self) -> Type {
-        Type::Ptr(Box::new(QualType::new(Type::UChar)))
+        Type::Ptr(TyBox::new(QualType::new(Type::UChar)))
     }
 
     /// 执行 lowering
@@ -1110,11 +1111,11 @@ impl<'a> IrLowerer<'a> {
             let ret_ty = self.output.functions[target_idx].ret_ty.clone();
             // `FnAddr` 的类型只需给出返回值宽度供调用点取返回类型; 形参类型
             // 取自目标函数自己的签名 (下面拼 `call_args` 时逐一对应)。
-            let call_ty = Type::Func(Box::new(QualType::new(ret_ty.clone())), Vec::new());
+            let call_ty = Type::Func(TyBox::new(QualType::new(ret_ty.clone())), Vec::new());
 
             let mut f = Function::new(thunk.symbol.clone(), ret_ty.clone(), dummy_span());
             f.params = params.clone();
-            let byte_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::SChar)));
+            let byte_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::SChar)));
             let adjusted_var = SsaVar {
                 base: "__thunk_adj_byte".to_string(),
                 version: 0,
@@ -1293,10 +1294,10 @@ impl<'a> IrLowerer<'a> {
     pub fn lower_func_value_type(&self, ty: &CxxType) -> Type {
         let (ret, params) = match ty {
             CxxType::Function { ret, params, .. } => (ret, params),
-            _ => return Type::Func(Box::new(QualType::new(Type::Void)), Vec::new()),
+            _ => return Type::Func(TyBox::new(QualType::new(Type::Void)), Vec::new()),
         };
         Type::Func(
-            Box::new(QualType::new(self.lower_type(ret).unwrap_or(Type::Void))),
+            TyBox::new(QualType::new(self.lower_type(ret).unwrap_or(Type::Void))),
             params
                 .iter()
                 .map(|p| QualType::new(self.lower_type(p).unwrap_or(Type::Void)))
@@ -1327,11 +1328,11 @@ impl<'a> IrLowerer<'a> {
             // D487: 后端没有独立 `nullptr_t` 类型; ABI 表示与 `void*` 同为
             // 8 字节标量, 值恒为 0 ([basic.fundamental]/10)。类型身份只在 C++
             // 侧 (重载/判据), 到这里降级。
-            CxxType::NullPtr => Ok(Type::Ptr(Box::new(QualType::new(Type::Void)))),
+            CxxType::NullPtr => Ok(Type::Ptr(TyBox::new(QualType::new(Type::Void)))),
             // `_Complex T` 直接接 C 侧已有的复数类型 (其 size/对齐/寄存器类
             // 分派与 va_arg 复数物化带都已在那边实现)。
             CxxType::Complex(inner) => {
-                Ok(Type::Complex(Box::new(QualType::new(self.lower_type(inner)?))))
+                Ok(Type::Complex(TyBox::new(QualType::new(self.lower_type(inner)?))))
             },
             // 后端没有独立的 wchar_t 类型: x86-64 SysV 下它的 size/align/寄存器类
             // 全部等同 int, 类型身份只存在于 C++ 侧 (重载决议), 到 IR 这层降级。
@@ -1361,12 +1362,12 @@ impl<'a> IrLowerer<'a> {
             },
             CxxType::Pointer { to: inner, .. } => {
                 let inner_ty = self.lower_type(inner)?;
-                Ok(Type::Ptr(Box::new(QualType::new(inner_ty))))
+                Ok(Type::Ptr(TyBox::new(QualType::new(inner_ty))))
             },
             CxxType::LValueRef { to: inner, .. } | CxxType::RValueRef { to: inner, .. } => {
                 // ABI 降级：引用 → 指针
                 let inner_ty = self.lower_type(inner)?;
-                Ok(Type::Ptr(Box::new(QualType::new(inner_ty))))
+                Ok(Type::Ptr(TyBox::new(QualType::new(inner_ty))))
             },
             CxxType::Array {
                 to: inner,
@@ -1374,7 +1375,10 @@ impl<'a> IrLowerer<'a> {
                 ..
             } => {
                 let inner_ty = self.lower_type(inner)?;
-                Ok(Type::Array(Box::new(QualType::new(inner_ty)), crate::ast::ArraySize::Const(*n)))
+                Ok(Type::Array(
+                    TyBox::new(QualType::new(inner_ty)),
+                    crate::ast::ArraySize::Const(*n),
+                ))
             },
             CxxType::Array {
                 to: inner,
@@ -1383,7 +1387,7 @@ impl<'a> IrLowerer<'a> {
             } => {
                 // 未指定大小的数组 → 指针（C 语义退化）
                 let inner_ty = self.lower_type(inner)?;
-                Ok(Type::Ptr(Box::new(QualType::new(inner_ty))))
+                Ok(Type::Ptr(TyBox::new(QualType::new(inner_ty))))
             },
             CxxType::Function { ret: _, params, .. } => {
                 // 函数类型 → 函数指针
@@ -1393,7 +1397,7 @@ impl<'a> IrLowerer<'a> {
                 // dcc ast::Type 没有单独的函数类型，用指针表示
                 // 这里降级为 void* 指针（函数指针的 ABI 表示）
                 // TODO: 引入 Proper function type
-                Ok(Type::Ptr(Box::new(QualType::new(Type::Void))))
+                Ok(Type::Ptr(TyBox::new(QualType::new(Type::Void))))
             },
             CxxType::Class(id) => {
                 let abi = self.abis.get(id).ok_or_else(|| {
@@ -3190,7 +3194,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         deliver_addr: bool,
     ) -> Result<Operand, LowerIrError> {
         // D525: 地址只求一次 —— 标量臂 (写后交回) 与聚合臂 (整宽拷贝) 共用这一枚。
-        let ptr_ty = Type::Ptr(Box::new(QualType::new(ty.clone())));
+        let ptr_ty = Type::Ptr(TyBox::new(QualType::new(ty.clone())));
         let addr = self.lower_sym_addr(lname, ptr_ty);
         if matches!(
             ty,
@@ -3271,7 +3275,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 "increment/decrement of static aggregate object".to_string(),
             ));
         }
-        let ptr_ty = Type::Ptr(Box::new(QualType::new(ty.clone())));
+        let ptr_ty = Type::Ptr(TyBox::new(QualType::new(ty.clone())));
         let addr = self.lower_sym_addr(lname, ptr_ty);
         let old = self.fresh_syn("static_load", ty.clone());
         self.push_inst(Inst {
@@ -3477,7 +3481,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 // 收到垃圾指针, <iostream> 夹具一调用 std::cout() 即 SIGSEGV。
                 if let Some(lname) = linkage_name {
                     let lowered_ty = self.lowerer.lower_type(&sym_ty)?;
-                    let ptr_ty = Type::Ptr(Box::new(QualType::new(lowered_ty.clone())));
+                    let ptr_ty = Type::Ptr(TyBox::new(QualType::new(lowered_ty.clone())));
                     // D386: 命名空间作用域 / 块作用域 `static` 的**引用对象**在 sema 里
                     // 同样是 `Local` + `linkage_name`, 槽里存的是被绑地址。读侧与
                     // 函数局部引用同一张表 (`ref_expr_product(Local)`): 标量所指补一次
@@ -3513,9 +3517,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     // `HirExprKind::Global` 臂的同名判据同一口径。
                     if let CxxType::Array { to: inner, .. } = &sym_ty {
                         let elem_ty = self.lowerer.lower_type(inner)?;
-                        return Ok(
-                            self.lower_sym_addr(lname, Type::Ptr(Box::new(QualType::new(elem_ty))))
-                        );
+                        return Ok(self
+                            .lower_sym_addr(lname, Type::Ptr(TyBox::new(QualType::new(elem_ty)))));
                     }
                     match lowered_ty {
                         Type::Array(_, _)
@@ -3562,8 +3565,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                             },
                             _ => {},
                         }
-                        let addr =
-                            self.fresh_syn("vaddr", Type::Ptr(Box::new(QualType::new(ty.clone()))));
+                        let addr = self
+                            .fresh_syn("vaddr", Type::Ptr(TyBox::new(QualType::new(ty.clone()))));
                         let addr_inst = Inst {
                             dest: Some(addr.clone()),
                             kind: InstKind::AddrOf { base: name.clone() },
@@ -3662,7 +3665,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 if let CxxType::Array { to: inner, .. } = &sym_ty {
                     let elem_ty = self.lowerer.lower_type(inner)?;
                     return Ok(
-                        self.lower_sym_addr(name, Type::Ptr(Box::new(QualType::new(elem_ty))))
+                        self.lower_sym_addr(name, Type::Ptr(TyBox::new(QualType::new(elem_ty))))
                     );
                 }
                 Ok(Operand::SymAddr(name, ty))
@@ -3760,7 +3763,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         let n = (*bound).unwrap_or(elems.len());
                         let elem_ty = self.lowerer.lower_type(elem.as_ref())?;
                         let arr_ty = Type::Array(
-                            Box::new(QualType::new(elem_ty)),
+                            TyBox::new(QualType::new(elem_ty)),
                             crate::ast::ArraySize::Const(n),
                         );
                         return self.lower_init_list(&elems, &arr_ty);
@@ -3787,7 +3790,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     ))
                 })?;
                 let sym_name = abi.rtti.typeinfo_symbol.clone();
-                let ty = Type::Ptr(Box::new(QualType::new(Type::UChar)));
+                let ty = Type::Ptr(TyBox::new(QualType::new(Type::UChar)));
                 // 将 typeinfo 符号加入 rodata 列表
                 if !self.lowerer.output.rodata.contains(&sym_name) {
                     self.lowerer.output.rodata.push(sym_name.clone());
@@ -4210,7 +4213,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 Type::Array(_, _) | Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _) => {},
                 _ => {
                     let addr =
-                        self.fresh_syn("vaddr", Type::Ptr(Box::new(QualType::new(ty.clone()))));
+                        self.fresh_syn("vaddr", Type::Ptr(TyBox::new(QualType::new(ty.clone()))));
                     let addr_inst = Inst {
                         dest: Some(addr.clone()),
                         kind: InstKind::AddrOf { base: name.clone() },
@@ -4503,7 +4506,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 let is_volatile = self.index_is_volatile(array);
                 let elem_addr = if deliver_addr {
                     let adj = self.byte_addr_of_element(arr.clone(), idx.clone(), result_ty)?;
-                    let ptr_ty = Type::Ptr(Box::new(QualType::new(result_ty.clone())));
+                    let ptr_ty = Type::Ptr(TyBox::new(QualType::new(result_ty.clone())));
                     Some(self.compute_member_ptr(adj, 0, &ptr_ty)?)
                 } else {
                     None
@@ -5097,7 +5100,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 obj_ty
             )));
         }
-        let ptr_ty = Type::Ptr(Box::new(QualType::new(obj_ty)));
+        let ptr_ty = Type::Ptr(TyBox::new(QualType::new(obj_ty)));
         let addr = self.lower_object_lvalue_addr(lhs_id)?;
         let dst = self.fresh_syn("whole_assign_dst", ptr_ty.clone());
         self.push_inst(Inst {
@@ -5197,8 +5200,9 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         if let Some((cid, object, field)) =
             aggregate_ref_field_assign_referent(&lhs_expr.kind, &lhs_expr.ty)
         {
-            let ptr_ty =
-                Type::Ptr(Box::new(QualType::new(self.lowerer.lower_type(&CxxType::Class(cid))?)));
+            let ptr_ty = Type::Ptr(TyBox::new(QualType::new(
+                self.lowerer.lower_type(&CxxType::Class(cid))?,
+            )));
             let addr = self.field_lvalue_addr(object, field, &ptr_ty)?;
             let is_volatile = lhs_expr.ty.is_volatile();
             return self.lower_aggregate_ref_whole_store(cid, addr, rhs, is_volatile);
@@ -5304,8 +5308,10 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         | Type::Struct(_, _, _, _, _)
                         | Type::Union(_, _, _, _, _) => {},
                         _ => {
-                            let addr = self
-                                .fresh_var("vaddr", Type::Ptr(Box::new(QualType::new(ty.clone()))));
+                            let addr = self.fresh_var(
+                                "vaddr",
+                                Type::Ptr(TyBox::new(QualType::new(ty.clone()))),
+                            );
                             let addr_inst = Inst {
                                 dest: Some(addr.clone()),
                                 kind: InstKind::AddrOf { base: name.clone() },
@@ -5481,7 +5487,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     // D525: 元素结果的地址由**已经求过一次的** `arr` / `idx` 算出
                     // (`byte_addr_of_element` 与 `&a[i]` 共用同一座发射体)。
                     let adj = self.byte_addr_of_element(arr.clone(), idx.clone(), &elem_ty)?;
-                    let ptr_ty = Type::Ptr(Box::new(QualType::new(elem_ty.clone())));
+                    let ptr_ty = Type::Ptr(TyBox::new(QualType::new(elem_ty.clone())));
                     let addr = self.compute_member_ptr(adj, 0, &ptr_ty)?;
                     self.push_inst(Inst {
                         dest: None,
@@ -5835,7 +5841,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 // (`byte_addr_of_element` 与 `&a[i]` 共用同一座发射体)。
                 let elem_addr = if deliver_addr {
                     let adj = self.byte_addr_of_element(arr.clone(), idx.clone(), &val_ty)?;
-                    let ptr_ty = Type::Ptr(Box::new(QualType::new(val_ty.clone())));
+                    let ptr_ty = Type::Ptr(TyBox::new(QualType::new(val_ty.clone())));
                     Some(self.compute_member_ptr(adj, 0, &ptr_ty)?)
                 } else {
                     None
@@ -5908,7 +5914,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 // 读写都走标量 Load/Store, 基数天然只求一次。
                 // C++17 [expr.ass]/1: E2 先于 E1 定序 (见函数注释)。
                 let rhs = self.lower_value(rhs_id)?;
-                let ptr_ty = Type::Ptr(Box::new(QualType::new(val_ty.clone())));
+                let ptr_ty = Type::Ptr(TyBox::new(QualType::new(val_ty.clone())));
                 let addr = self.field_lvalue_addr(object, field, &ptr_ty)?;
                 let is_volatile = self.obj_base_is_volatile(object);
                 let cur = self.fresh_syn("mem_cmpd_read", val_ty.clone());
@@ -6293,7 +6299,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         self.ref_temp_counter += 1;
         self.ssa.local_types.insert(name.clone(), ir_ty.clone());
         self.ssa.original_locals.insert(name.clone());
-        let ptr_ty = Type::Ptr(Box::new(QualType::new(ir_ty.clone())));
+        let ptr_ty = Type::Ptr(TyBox::new(QualType::new(ir_ty.clone())));
         let addr = self.fresh_syn("ref_temp_addr", ptr_ty);
         self.push_inst(Inst {
             dest: Some(addr.clone()),
@@ -6620,7 +6626,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
         // 2. vtable_ptr + slot * sizeof(pointer) -> 槽地址
         let slot_offset = (slot as i128) * (POINTER_SIZE as i128);
-        let byte_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::SChar)));
+        let byte_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::SChar)));
         let vt_byte_ptr = self.fresh_syn("vt_byte_ptr", byte_ptr_ty.clone());
         self.push_inst(Inst {
             dest: Some(vt_byte_ptr.clone()),
@@ -6642,7 +6648,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         });
 
         // 3. 加载函数指针（类型为 void*，后续通过调用使用）
-        let fn_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+        let fn_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
         let fn_ptr_var = self.fresh_syn("fn_ptr", fn_ptr_ty.clone());
         self.push_inst(Inst {
             dest: Some(fn_ptr_var.clone()),
@@ -6707,7 +6713,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
         // 2. 应用 this_adjust（非虚偏移）：调整到对应 vptr 所在的子对象
         let adjusted_this = if this_adjust.non_virtual != 0 {
-            let byte_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::SChar)));
+            let byte_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::SChar)));
             let byte_ptr = self.fresh_syn("vcall_byte_ptr", byte_ptr_ty.clone());
             let cast_to_byte = Inst {
                 dest: Some(byte_ptr.clone()),
@@ -7091,7 +7097,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         })?;
         let field_name = self.lowerer.get_symbol(field_id)?.name.clone();
         let offset = self.lowerer.field_offset_in_class(class_id, &field_name)?;
-        let ptr_ty = Type::Ptr(Box::new(QualType::new(field_ty.clone())));
+        let ptr_ty = Type::Ptr(TyBox::new(QualType::new(field_ty.clone())));
         self.compute_member_ptr(obj, offset, &ptr_ty)
     }
 
@@ -7107,7 +7113,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         elem_ll: &Type,
     ) -> Result<Operand, LowerIrError> {
         let elem_size = type_size(elem_ll) as i128;
-        let byte_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::SChar)));
+        let byte_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::SChar)));
         let byte_ptr = self.fresh_syn("idx_addr_base", byte_ptr_ty.clone());
         self.push_inst(Inst {
             dest: Some(byte_ptr.clone()),
@@ -7166,7 +7172,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     /// **load 出指针值**；标成类类型就退化成「取存放指针的那个槽的地址」，
     /// `p->v[i]` 的读写全部落在指针变量自己的帧位上（实测读到栈地址的字节）。
     fn arrow_member_obj_ty(pointee: Type) -> Type {
-        Type::Ptr(Box::new(QualType::new(pointee)))
+        Type::Ptr(TyBox::new(QualType::new(pointee)))
     }
 
     /// 降级成员访问的基对象: 返回 `(obj operand, 基址操作数的类型, obj 是否为箭头基址)`.
@@ -7300,7 +7306,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         let sym = self.lowerer.get_symbol(sym_id)?;
         let name = self.lowerer.symbol_name(sym);
         let ty = self.lowerer.lower_type(ref_ty)?;
-        let slot_addr_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+        let slot_addr_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
         let slot = self.lower_sym_addr(name, slot_addr_ty);
         let dest = self.fresh_syn("global_ref_slot", ty.clone());
         self.push_inst(Inst {
@@ -7925,7 +7931,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     /// 而这里要的是可参与指针算术的**地址值**，必须自己发射 `&sym`。
     fn lower_object_lvalue_addr(&mut self, object_id: HirExprId) -> Result<Operand, LowerIrError> {
         let obj_expr = self.get_expr(object_id)?;
-        let void_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+        let void_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
         // D511 [expr.ass]/1: 一枚以地址交付的整体赋值**就是**它左侧那枚对象, 所以「它的
         // 地址」= 写侧刚算完并用来存的那一枚: 先把赋值发出去, 再把那枚地址交出去, 全程
         // 只求一次址。`Local`/`Global` 左侧那种「按对象本体交付结果」的形状不在这里 ——
@@ -8621,7 +8627,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
         // 非 primary base：需要加偏移
         // 1. 转成 i8* 指针
-        let byte_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::SChar)));
+        let byte_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::SChar)));
         let byte_ptr = self.fresh_syn("base_byte_ptr", byte_ptr_ty.clone());
         let cast_to_byte = Inst {
             dest: Some(byte_ptr.clone()),
@@ -8726,7 +8732,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             })?;
         let vtable_offset_bytes = vbase.vtable_offset;
 
-        let byte_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::SChar)));
+        let byte_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::SChar)));
 
         // 1. 将对象指针转换为 byte 指针（保存一份用于后面加偏移）
         let obj_byte_ptr = self.fresh_syn("obj_byte_ptr", byte_ptr_ty.clone());
@@ -8742,7 +8748,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
         // 2. 将对象指针转换为 *const *const u8 (vptr 的类型)
         let vptr_ptr_ty =
-            Type::Ptr(Box::new(QualType::new(Type::Ptr(Box::new(QualType::new(Type::UChar))))));
+            Type::Ptr(TyBox::new(QualType::new(Type::Ptr(TyBox::new(QualType::new(Type::UChar))))));
         let vptr_ptr = self.fresh_syn("vptr_ptr", vptr_ptr_ty.clone());
         let cast_to_vptr_ptr = Inst {
             dest: Some(vptr_ptr.clone()),
@@ -8755,7 +8761,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         self.push_inst(cast_to_vptr_ptr);
 
         // 3. 从 vptr 加载 vtable 指针
-        let vtable_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::UChar)));
+        let vtable_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::UChar)));
         let vtable_ptr = self.fresh_syn("vtable_ptr", vtable_ptr_ty.clone());
         let load_vtable = Inst {
             dest: Some(vtable_ptr.clone()),
@@ -8794,7 +8800,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
         // 5. 从 vtable 加载 vbase offset (i64)
         let vbase_offset_ty = Type::Long; // i64
-        let vbase_offset_ptr_ty = Type::Ptr(Box::new(QualType::new(vbase_offset_ty.clone())));
+        let vbase_offset_ptr_ty = Type::Ptr(TyBox::new(QualType::new(vbase_offset_ty.clone())));
         let vbase_offset_ptr = self.fresh_syn("vbase_offset_ptr", vbase_offset_ptr_ty.clone());
         let cast_to_vbase_offset_ptr = Inst {
             dest: Some(vbase_offset_ptr.clone()),
@@ -8856,13 +8862,13 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     /// `type_info` 对象地址，与 `typeid(T)` 静态路径的 `_ZTI{T}` 同一符号
     /// ——这是 typeid 比较能成立的根。
     fn lower_typeinfo_dyn(&mut self, object_id: HirExprId) -> Result<Operand, LowerIrError> {
-        let void_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
-        let byte_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::SChar)));
-        let vptr_ty = Type::Ptr(Box::new(QualType::new(Type::UChar)));
+        let void_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
+        let byte_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::SChar)));
+        let vptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::UChar)));
 
         // 1. 对象左值地址 → `(uchar**)&obj`
         let obj_addr = self.lower_object_lvalue_addr(object_id)?;
-        let vptr_pp_ty = Type::Ptr(Box::new(QualType::new(vptr_ty.clone())));
+        let vptr_pp_ty = Type::Ptr(TyBox::new(QualType::new(vptr_ty.clone())));
         let vptr_pp = self.fresh_syn("ti_vptr_pp", vptr_pp_ty.clone());
         self.push_inst(Inst {
             dest: Some(vptr_pp.clone()),
@@ -8907,7 +8913,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         });
 
         // 4. ti = *(void**)ti_slot
-        let ti_slot_ptr_ty = Type::Ptr(Box::new(QualType::new(void_ptr_ty.clone())));
+        let ti_slot_ptr_ty = Type::Ptr(TyBox::new(QualType::new(void_ptr_ty.clone())));
         let ti_slot_ptr = self.fresh_syn("ti_slot_ptr", ti_slot_ptr_ty.clone());
         self.push_inst(Inst {
             dest: Some(ti_slot_ptr.clone()),
@@ -9025,13 +9031,13 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         }
 
         // type_info* 类型：*const u8
-        let typeinfo_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::UChar)));
+        let typeinfo_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::UChar)));
 
         // __dynamic_cast 函数类型：void* (*)(const void*, const type_info*, const type_info*, ptrdiff_t)
-        let dyn_cast_fn_ty = Type::Ptr(Box::new(QualType::new(Type::Func(
-            Box::new(QualType::new(Type::Ptr(Box::new(QualType::new(Type::Void))))),
+        let dyn_cast_fn_ty = Type::Ptr(TyBox::new(QualType::new(Type::Func(
+            TyBox::new(QualType::new(Type::Ptr(TyBox::new(QualType::new(Type::Void))))),
             vec![
-                QualType::new(Type::Ptr(Box::new(QualType::new(Type::Void)))),
+                QualType::new(Type::Ptr(TyBox::new(QualType::new(Type::Void)))),
                 QualType::new(typeinfo_ptr_ty.clone()),
                 QualType::new(typeinfo_ptr_ty.clone()),
                 QualType::new(Type::Long), // ptrdiff_t
@@ -9059,7 +9065,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
         // 构造参数
         // 1. object 指针（转为 void*）
-        let void_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+        let void_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
         let obj_void_ptr = self.fresh_syn("dyn_cast_obj", void_ptr_ty.clone());
         let cast_obj = Inst {
             dest: Some(obj_void_ptr.clone()),
@@ -9209,7 +9215,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // 构造函数名: sema 选定的重载 + 变体 (`ctor_link_name` 与定义侧同源)
         let ctor_name = self.lowerer.ctor_link_name(class, variant, ctor)?;
 
-        let fn_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+        let fn_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
 
         let mut lowered_args = Vec::with_capacity(1 + args.len());
         // this 指针作为第一个参数
@@ -9277,7 +9283,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // «invalid use of void expression»（d559 夹具的 `::new (buf) P (mk ())`）。
         // 归一放在这座唯一交付里，三个调用点（局部/成员、分配 new、placement new）
         // 不再各自记得先 cast。
-        let ptr_ty = Type::Ptr(Box::new(QualType::new(obj_ty)));
+        let ptr_ty = Type::Ptr(TyBox::new(QualType::new(obj_ty)));
         let dst_typed = self.fresh_syn("elided_init_dst", ptr_ty.clone());
         self.push_inst(Inst {
             dest: Some(dst_typed.clone()),
@@ -9326,7 +9332,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             DtorVariant::Deleting => format!("{}_dtor_deleting", class_name),
         };
 
-        let fn_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+        let fn_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
 
         let callee_op = Operand::FnAddr(dtor_name, fn_ty);
 
@@ -9634,7 +9640,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         if let (Some(o), Some(s)) = (self.eh_exc_obj.clone(), self.eh_exc_sel.clone()) {
             return (o, s);
         }
-        let void_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+        let void_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
         let obj = SsaVar {
             base: "dcc_eh_object".to_string(),
             version: 0,
@@ -9789,7 +9795,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     /// 发射一个 `void f(...)` 形态的 runtime 调用 (并补上外部声明)。
     fn eh_call_runtime(&mut self, sym: CxxRuntimeSymbol, args: Vec<Operand>) {
         let name = self.register_runtime(sym.name());
-        let fn_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+        let fn_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
         self.push_inst(Inst {
             dest: None,
             kind: InstKind::Call {
@@ -9809,7 +9815,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     /// 重新接管同一个异常 (二次展开), 而这两个调用按 ABI 只是把异常交回运行时。
     fn eh_emit_propagate_call(&mut self, sym: CxxRuntimeSymbol, args: Vec<Operand>) {
         let name = self.register_runtime(sym.name());
-        let fn_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+        let fn_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
         self.ssa
             .blocks
             .get_mut(&self.current_bb.clone())
@@ -9995,8 +10001,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         object: Option<HirExprId>,
         ty: &CxxType,
     ) -> Result<Operand, LowerIrError> {
-        let void_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
-        let fn_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+        let void_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
+        let fn_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
 
         // rethrow: `throw;`
         let Some(obj_id) = object else {
@@ -10049,7 +10055,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             } else {
                 // 隐式拷贝: 按聚合值整体写入缓冲区, 与按值传参同一语义。
                 let ir_ty = self.lowerer.lower_type(&value_ty)?;
-                let typed_ptr_ty = Type::Ptr(Box::new(QualType::new(ir_ty.clone())));
+                let typed_ptr_ty = Type::Ptr(TyBox::new(QualType::new(ir_ty.clone())));
                 let typed = self.fresh_syn("exn_typed", typed_ptr_ty.clone());
                 self.push_inst(Inst {
                     dest: Some(typed.clone()),
@@ -10076,7 +10082,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             }
         } else {
             let ir_ty = self.lowerer.lower_type(&value_ty)?;
-            let typed_ptr_ty = Type::Ptr(Box::new(QualType::new(ir_ty.clone())));
+            let typed_ptr_ty = Type::Ptr(TyBox::new(QualType::new(ir_ty.clone())));
             let typed = self.fresh_syn("exn_typed", typed_ptr_ty.clone());
             self.push_inst(Inst {
                 dest: Some(typed.clone()),
@@ -10185,7 +10191,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     ) -> Result<Operand, LowerIrError> {
         use crate::cpp::runtime::CxxRuntimeSymbol;
 
-        let void_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+        let void_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
         let ret_ty = self
             .lowerer
             .lower_type(&CxxType::ptr(Box::new(ty.clone())))?;
@@ -10220,7 +10226,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 // xgcc `diagnostic_context::color_init` 遍历 m_output_sinks 解引用空 sink
                 // 段错误。零值只问 `zero_scalar_operand`, 不另写宽度判据。
                 let ir_ty = self.lowerer.lower_type(ty)?;
-                let target_ptr_ty = Type::Ptr(Box::new(QualType::new(ir_ty.clone())));
+                let target_ptr_ty = Type::Ptr(TyBox::new(QualType::new(ir_ty.clone())));
                 let typed_place = self.fresh_syn("typed_place", target_ptr_ty.clone());
                 self.push_inst(Inst {
                     dest: Some(typed_place.clone()),
@@ -10297,7 +10303,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         } else {
             CxxRuntimeSymbol::New
         };
-        let new_fn_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+        let new_fn_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
         let fn_name = op_sym.name().to_string();
 
         // 如果是 runtime symbol，需要注册为 external
@@ -10345,7 +10351,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     // 构造函数需要 this 指针
                     // 先把 raw_ptr 转成目标类型指针
                     let target_ptr_ty =
-                        Type::Ptr(Box::new(QualType::new(self.lowerer.lower_type(ty)?)));
+                        Type::Ptr(TyBox::new(QualType::new(self.lowerer.lower_type(ty)?)));
                     let typed_ptr_var = self.fresh_syn("typed_new", target_ptr_ty.clone());
                     let cast_inst = Inst {
                         dest: Some(typed_ptr_var.clone()),
@@ -10383,7 +10389,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         let ctor_name =
                             self.lowerer
                                 .ctor_link_name(*class_id, CtorVariant::Complete, ctor)?;
-                        let fn_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+                        let fn_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
                         // D84 / D116 / D414: 与 `lower_construct` 同一真源 [`lower_ctor_args`]。
                         let mut ctor_args = vec![Operand::Var(typed_ptr_var)];
                         ctor_args.extend(self.lower_ctor_args(ctor, args)?);
@@ -10415,7 +10421,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 // `CppExpr::New` 只有实参表), 前者读值是 UB, 一并写零不影响任何
                 // 合法程序的观察结果, 却让后者真正成为值初始化。
                 let ir_ty = self.lowerer.lower_type(ty)?;
-                let target_ptr_ty = Type::Ptr(Box::new(QualType::new(ir_ty.clone())));
+                let target_ptr_ty = Type::Ptr(TyBox::new(QualType::new(ir_ty.clone())));
                 let typed_ptr_var = self.fresh_syn("typed_new", target_ptr_ty.clone());
                 self.push_inst(Inst {
                     dest: Some(typed_ptr_var.clone()),
@@ -10484,7 +10490,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             return Ok(());
         }
         let elem_ir_ty = self.lowerer.lower_type(ty)?;
-        let arr_ptr_ty = Type::Ptr(Box::new(QualType::new(elem_ir_ty.clone())));
+        let arr_ptr_ty = Type::Ptr(TyBox::new(QualType::new(elem_ir_ty.clone())));
         let arr_ptr = self.fresh_syn("arrnew_base", arr_ptr_ty.clone());
         self.push_inst(Inst {
             dest: Some(arr_ptr.clone()),
@@ -10562,7 +10568,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     let ctor_name =
                         self.lowerer
                             .ctor_link_name(class_id, CtorVariant::Complete, ctor)?;
-                    let fn_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+                    let fn_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
                     let mut cargs = vec![elem_ptr.clone()];
                     cargs.extend(self.lower_ctor_args(ctor, per_args)?);
                     self.push_inst(Inst {
@@ -10621,7 +10627,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             kind: InstKind::Bin {
                 op: BinOp::Ne,
                 l: ptr_val.clone(),
-                r: zero_scalar_operand(&Type::Ptr(Box::new(QualType::new(Type::Void))))
+                r: zero_scalar_operand(&Type::Ptr(TyBox::new(QualType::new(Type::Void))))
                     .unwrap_or(Operand::Int(0)),
             },
             span: dummy_span(),
@@ -10675,7 +10681,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     ) -> Result<Operand, LowerIrError> {
         use crate::cpp::hir::HirDeleteDtor;
 
-        let fn_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+        let fn_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
         let mut free_target = ptr_val.clone();
         let callee = match dtor {
             HirDeleteDtor::Direct { class } => {
@@ -10734,7 +10740,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         vptr_ptr: &Operand,
         object_ptr: &Operand,
     ) -> Result<Operand, LowerIrError> {
-        let byte_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::SChar)));
+        let byte_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::SChar)));
         let entry_ty = self.lowerer.vtable_entry_type();
         let ott_ty = Type::Long;
 
@@ -10770,7 +10776,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             },
             span: dummy_span(),
         });
-        let ott_long_ptr_ty = Type::Ptr(Box::new(QualType::new(ott_ty.clone())));
+        let ott_long_ptr_ty = Type::Ptr(TyBox::new(QualType::new(ott_ty.clone())));
         let ott_slot_ptr = self.fresh_syn("ott_slot_ptr", ott_long_ptr_ty.clone());
         self.push_inst(Inst {
             dest: Some(ott_slot_ptr.clone()),
@@ -10826,8 +10832,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             CxxRuntimeSymbol::Delete
         };
 
-        let void_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
-        let delete_fn_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+        let void_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
+        let delete_fn_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
         let fn_name = op_sym.name().to_string();
 
         // 如果是 runtime symbol，需要注册为 external
@@ -10943,7 +10949,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // `IndexAddr` 保留数组操作数类型, 重建为 `Expr::AddrOf(Index{...})`, 由
         // codegen 的 AddrOf(Index) 分支正确算出首地址。
         let elem_qt = inner.as_ref().clone();
-        let ptr_ty = Type::Ptr(Box::new(elem_qt));
+        let ptr_ty = Type::Ptr(TyBox::new(elem_qt));
         let addr_var = self.fresh_syn("init_list_ptr", ptr_ty.clone());
         let addr_inst = Inst {
             dest: Some(addr_var.clone()),
@@ -11022,7 +11028,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 // D65/D66: 所指类型跟着执行编码走 (`u""` → `char16_t`), 不能一律写
                 // `Char` —— 字节镜像已按单元宽度落盘, 这里错一个元素类型就让下游
                 // 把 6 字节读成 6 个 `char`。
-                ty: Type::Ptr(Box::new(QualType::new(elem_ty))),
+                ty: Type::Ptr(TyBox::new(QualType::new(elem_ty))),
             }),
             span,
             is_extern: false,
@@ -11111,7 +11117,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         }
         // `&var` —— 聚合对象本体在栈帧里, 后续全部经地址写。
         let ll_ty = self.lowerer.lower_type(sym_cxx_ty)?;
-        let ptr_ty = Type::Ptr(Box::new(QualType::new(ll_ty)));
+        let ptr_ty = Type::Ptr(TyBox::new(QualType::new(ll_ty)));
         let addr = self.fresh_syn("agg_place_addr", ptr_ty);
         self.push_inst(Inst {
             dest: Some(addr.clone()),
@@ -11384,7 +11390,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             } => {
                 let elt_ll = self.lowerer.lower_type(elem)?;
                 let step = type_size(&elt_ll);
-                let elt_ptr = Type::Ptr(Box::new(QualType::new(elt_ll)));
+                let elt_ptr = Type::Ptr(TyBox::new(QualType::new(elt_ll)));
                 for i in 0..*n {
                     let ea = self.compute_member_ptr(addr.clone(), (i as u64) * step, &elt_ptr)?;
                     match elems.get(i) {
@@ -11406,7 +11412,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 })?;
                 for (i, (_name, ft, offset)) in slots.into_iter().enumerate() {
                     let f_ll = self.lowerer.lower_type(&ft)?;
-                    let f_ptr = Type::Ptr(Box::new(QualType::new(f_ll)));
+                    let f_ptr = Type::Ptr(TyBox::new(QualType::new(f_ll)));
                     let fa = self.compute_member_ptr(addr.clone(), offset, &f_ptr)?;
                     match elems.get(i) {
                         Some(id) => {
@@ -11597,7 +11603,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
     /// 获取类型对应的 typeinfo 指针（用于异常类型匹配）
     fn get_typeinfo_for(&mut self, ty: &CxxType) -> Result<Operand, LowerIrError> {
-        let void_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+        let void_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
         match ty {
             CxxType::Class(id) => {
                 let abi = self.lowerer.abis.get(id).ok_or_else(|| {
@@ -11944,7 +11950,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 //
                 // guard 变量是 i64、静态零初始化, 0=未初始化 / 1=完成。单线程语义
                 // 正确; 多线程锁由 libstdc++ 负责, 不在 dcc 内置链接器能力内。
-                let guard_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::Long)));
+                let guard_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::Long)));
 
                 // 获取 guard 变量地址 (&guard, 类型 i64*)。
                 //
@@ -12022,7 +12028,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         init_val
                     };
                     // 获取静态变量地址 (同样走 AddrOf, 理由同上)
-                    let var_ptr_ty = Type::Ptr(Box::new(QualType::new(var_ty.clone())));
+                    let var_ptr_ty = Type::Ptr(TyBox::new(QualType::new(var_ty.clone())));
                     let var_addr = self.lower_sym_addr(var_name.clone(), var_ptr_ty);
                     // 存储初始化值到静态变量
                     let store_inst = Inst {
@@ -12814,8 +12820,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
             // 4a. `__cxa_begin_catch(exc_object)`: 交出异常对象 (对类类型还要
             //     做「已捕获」登记), 返回值即对象地址。
-            let void_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
-            let fn_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+            let void_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
+            let fn_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
             let obj = self.eh_exc_slots().0;
             let caught = self.fresh_syn("eh_caught", void_ptr_ty.clone());
             let begin_name = self.register_runtime(CxxRuntimeSymbol::BeginCatch.name());
@@ -12893,7 +12899,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             other => other.clone(),
         };
         let value_ir_ty = self.lowerer.lower_type(&value_ty)?;
-        let typed_ptr_ty = Type::Ptr(Box::new(QualType::new(value_ir_ty.clone())));
+        let typed_ptr_ty = Type::Ptr(TyBox::new(QualType::new(value_ir_ty.clone())));
         let typed = self.fresh_syn("eh_typed", typed_ptr_ty.clone());
         self.push_inst(Inst {
             dest: Some(typed.clone()),
@@ -12922,7 +12928,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     self.lowerer
                         .ctor_link_name(class_id, CtorVariant::Complete, Some(ctor))?;
                 let place_addr = self.lower_sym_addr(var.base.clone(), typed_ptr_ty);
-                let fn_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+                let fn_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
                 self.push_inst(Inst {
                     dest: None,
                     kind: InstKind::Call {
@@ -13058,7 +13064,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             }
         } else {
             // 非 primary base: 加偏移
-            let byte_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::SChar)));
+            let byte_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::SChar)));
             let byte_ptr = self.fresh_syn("ctor_byte_ptr", byte_ptr_ty.clone());
             let cast_to_byte = Inst {
                 dest: Some(byte_ptr.clone()),
@@ -13096,7 +13102,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         };
 
         // 调用基类构造函数（base variant）/ 委托构造 (complete variant)
-        let fn_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+        let fn_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
 
         let mut lowered_args = Vec::with_capacity(1 + args.len());
         lowered_args.push(base_ptr);
@@ -13173,7 +13179,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     },
                 }
             } else {
-                let byte_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::SChar)));
+                let byte_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::SChar)));
                 let byte_ptr = self.fresh_syn("vptr_byte_ptr", byte_ptr_ty.clone());
                 let cast_byte = Inst {
                     dest: Some(byte_ptr.clone()),
@@ -13236,7 +13242,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             let vptr_val = if address_point == 0 {
                 Operand::Var(vt_base)
             } else {
-                let byte_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::SChar)));
+                let byte_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::SChar)));
                 let byte_ptr = self.fresh_syn("vt_byte_ptr", byte_ptr_ty.clone());
                 let cast_byte = Inst {
                     dest: Some(byte_ptr.clone()),
@@ -13281,7 +13287,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             // 直接拿它当 store 地址会被 SSA→AST 重建解成 1 字节 pointee,
             // vptr 只写最低一字节 (`mov %al,(%rcx)`), 对象 vptr 变垃圾指针,
             // 任何虚调用/`delete` 立刻段错误。故存前显式抬成「指向指针的指针」。
-            let slot_addr_ty = Type::Ptr(Box::new(QualType::new(self.lowerer.vtable_entry_type())));
+            let slot_addr_ty =
+                Type::Ptr(TyBox::new(QualType::new(self.lowerer.vtable_entry_type())));
             let vptr_slot_addr = if slot_addr_ty == vptr_ptr_ty {
                 vptr_addr
             } else {
@@ -13352,7 +13359,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 let ctor_name =
                     self.lowerer
                         .ctor_link_name(*member_class, CtorVariant::Complete, ctor)?;
-                let fn_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+                let fn_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
 
                 let mut lowered_args = Vec::with_capacity(1 + args.len());
                 lowered_args.push(member_ptr);
@@ -13513,7 +13520,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             return Ok(Operand::Var(dest));
         }
 
-        let byte_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::SChar)));
+        let byte_ptr_ty = Type::Ptr(TyBox::new(QualType::new(Type::SChar)));
         let byte_ptr = self.fresh_syn("member_byte_ptr", byte_ptr_ty.clone());
         let cast_to_byte = Inst {
             dest: Some(byte_ptr.clone()),
@@ -13671,7 +13678,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         // (实测 dcc 版 xgcc 的隐式析构里 `string_dtor_base` 无定义)。
                         let dtor_name =
                             format!("{}_dtor_base", self.lowerer.symbol_name(class_sym));
-                        let fn_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+                        let fn_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
                         let callee_op = Operand::FnAddr(dtor_name, fn_ty);
 
                         let inst = Inst {
@@ -13712,7 +13719,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     let base_sym = self.lowerer.get_symbol(base_class.as_symbol())?;
                     // 与成员那一支同一条口径: 类名取**链接名** (D(xgcc) 注释见上)。
                     let dtor_name = format!("{}_dtor_base", self.lowerer.symbol_name(base_sym));
-                    let fn_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+                    let fn_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
                     let callee_op = Operand::FnAddr(dtor_name, fn_ty);
 
                     let inst = Inst {
@@ -13752,7 +13759,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     let vbase_sym = self.lowerer.get_symbol(vbase_class.as_symbol())?;
                     // 同上: 链接名口径 (D(xgcc))。
                     let dtor_name = format!("{}_dtor_base", self.lowerer.symbol_name(vbase_sym));
-                    let fn_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
+                    let fn_ty = Type::Ptr(TyBox::new(QualType::new(Type::Void)));
                     let callee_op = Operand::FnAddr(dtor_name, fn_ty);
 
                     let inst = Inst {
@@ -15178,7 +15185,7 @@ mod tests {
     #[test]
     fn d116_lowered_operand_ty_reports_the_operand_type() {
         // 类型记账那一半的判据: 已经带目标类型的操作数不得再包 `Cast`。
-        let ty = Type::Ptr(Box::new(QualType::new(Type::Int)));
+        let ty = Type::Ptr(TyBox::new(QualType::new(Type::Int)));
         let var = SsaVar {
             base: "v".to_string(),
             version: 0,
@@ -17212,7 +17219,7 @@ mod tests {
             Type::ULongLong,
             Type::Int128,
             Type::UInt128,
-            Type::Ptr(Box::new(QualType::new(Type::Char))),
+            Type::Ptr(TyBox::new(QualType::new(Type::Char))),
         ];
         for t in int_leaves {
             assert_eq!(
@@ -17237,9 +17244,9 @@ mod tests {
         // 给不出正确零形状的叶子一律 None (上层据此拒接)。
         let no_zero = [
             Type::Void,
-            Type::Complex(Box::new(QualType::new(Type::Double))),
-            Type::Vector(Box::new(QualType::new(Type::Int)), 4),
-            Type::Array(Box::new(QualType::new(Type::Int)), crate::ast::ArraySize::Const(3)),
+            Type::Complex(TyBox::new(QualType::new(Type::Double))),
+            Type::Vector(TyBox::new(QualType::new(Type::Int)), 4),
+            Type::Array(TyBox::new(QualType::new(Type::Int)), crate::ast::ArraySize::Const(3)),
             Type::Struct(
                 crate::symbol::Sym::intern("P"),
                 std::sync::Arc::new(Vec::new()),
@@ -17647,7 +17654,7 @@ mod tests {
             Type::Bool,
             Type::Short,
             Type::UChar,
-            Type::Ptr(Box::new(QualType::new(Type::Int))),
+            Type::Ptr(TyBox::new(QualType::new(Type::Int))),
             enum_ty,
         ] {
             assert!(
@@ -17670,7 +17677,7 @@ mod tests {
                 false,
                 false,
             ),
-            Type::Array(Box::new(QualType::new(Type::Int)), ArraySize::Const(2)),
+            Type::Array(TyBox::new(QualType::new(Type::Int)), ArraySize::Const(2)),
         ] {
             assert!(
                 ir_ty_is_aggregate(&ty),

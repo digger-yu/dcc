@@ -22,6 +22,7 @@
 //   * 读取器: read_notes() / read_data() 解析 .gcno/.gcda
 //   * 行级覆盖率报告: GcovReport 生成文本格式覆盖率
 
+use crate::ast::TyBox;
 use crate::ast::{
     AddrSpace, ArraySize, BlockItem, Decl, Expr, Ident, Program, QualifierFlags, Stmt, Type,
     VarDecl,
@@ -368,7 +369,7 @@ const STANDALONE_COUNTERS: &str = "__dcc_gcov_counters";
 
 fn counter_array_decl(total: usize, span: Span) -> Decl {
     Decl::Var(Box::new(VarDecl {
-        ty: Type::Array(Box::new(Type::ULong.into()), ArraySize::Const(total)),
+        ty: Type::Array(TyBox::new(Type::ULong.into()), ArraySize::Const(total)),
         name: Ident {
             name: STANDALONE_COUNTERS.to_string().into(),
             span: span.clone(),
@@ -413,7 +414,7 @@ fn insert_counter_bump(
             span: span.clone(),
         },
         span: span.clone(),
-        ty: Type::Array(Box::new(Type::ULong.into()), ArraySize::Const(total)),
+        ty: Type::Array(TyBox::new(Type::ULong.into()), ArraySize::Const(total)),
     };
     let index = Expr::Index {
         arr: Box::new(arr),
@@ -611,7 +612,7 @@ fn counter_call(idx: u32, span: &Span) -> Expr {
             // `void __dcc_gcov_counter_inc(uint32_t idx)`）。记成 `Type::Void` 时它是「非可调用对象」，
             // 被 `ir::validate_expr` 那句 `called object …` 当场问死：实测插桩编译 `profile_gcov.c`
             // 修前交 `E1155` 且不落产物，修后与宿主 gcc 编同一份源同档（`rc=0` 落产物）。
-            ty: Type::Func(Box::new(Type::Void.into()), vec![Type::UInt.into()]),
+            ty: Type::Func(TyBox::new(Type::Void.into()), vec![Type::UInt.into()]),
         }),
         args: vec![Expr::Int {
             v: idx as i128,

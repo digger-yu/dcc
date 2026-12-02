@@ -26,6 +26,7 @@
 //   * Merge: 多个 profraw 合并为一个 (计数器累加)
 //   * Profdata: 合并后的优化格式 (去重 + 排序 + 压缩站点表)
 
+use crate::ast::TyBox;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 use std::io::{self, Read};
@@ -579,7 +580,7 @@ pub fn instrument_program_with_sites(prog: &mut Program, cfg: &PgoConfig, sites:
                     span: f.span.clone(),
                     // 🔴 `D851`：合成的 callee 要记成函数类型（`void __dcc_pgo_count_fn(uint32_t)`），
                     // 记成 `Type::Void` 会被 `called object …` 那句问死。理由与 `profile::gcov::counter_call` 同。
-                    ty: Type::Func(Box::new(Type::Void.into()), vec![Type::UInt.into()]),
+                    ty: Type::Func(TyBox::new(Type::Void.into()), vec![Type::UInt.into()]),
                 }),
                 args: vec![Expr::Int {
                     v: idx as i128,
@@ -599,7 +600,7 @@ pub fn instrument_program_with_sites(prog: &mut Program, cfg: &PgoConfig, sites:
                             },
                             span: f.span.clone(),
                             // 🔴 `D851`：同 `__dcc_pgo_count_fn` 那一处 —— 合成的 callee 记函数类型。
-                            ty: Type::Func(Box::new(Type::Void.into()), vec![Type::UInt.into()]),
+                            ty: Type::Func(TyBox::new(Type::Void.into()), vec![Type::UInt.into()]),
                         }),
                         args: vec![Expr::Int {
                             v: idx as i128,

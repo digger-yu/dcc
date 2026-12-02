@@ -16,6 +16,7 @@
 //! 「契约 ↔ 后端」而不是「某段手写文本 ↔ 后端」。
 #![allow(dead_code)]
 
+use crate::ast::TyBox;
 use crate::cpp::builtin_symbols::Arch;
 
 /// va_list 底层结构体的名字 —— C 前端、typed IR (`src/ir.rs`) 与各后端共用的判据。
@@ -50,7 +51,7 @@ impl VaFieldTy {
         use crate::ast::Type as T;
         match self {
             VaFieldTy::U32 => T::UInt,
-            VaFieldTy::Ptr => T::Ptr(Box::new(T::Void.into())),
+            VaFieldTy::Ptr => T::Ptr(TyBox::new(T::Void.into())),
         }
     }
 

@@ -49,7 +49,7 @@ fn d418_scalar_new_writes_the_initializer_or_a_typed_zero() {
     );
     assert!(
         code.contains("let ir_ty = self.lowerer.lower_type(ty)?;")
-            && code.contains("Type::Ptr(Box::new(QualType::new(ir_ty.clone())))"),
+            && code.contains("Type::Ptr(TyBox::new(QualType::new(ir_ty.clone())))"),
         "D418: Store width comes from the target pointer type"
     );
 }
@@ -180,7 +180,7 @@ fn d531_both_bin_emitters_use_the_seat() {
 fn d531_decay_site_and_aggregate_predicate_untouched() {
     let rebuild = include_str!("../ssa/expr_rebuild.rs");
     assert!(
-        rebuild.contains("Type::Func(..) => Type::Ptr(Box::new(QualType::new(t.clone())))")
+        rebuild.contains("Type::Func(..) => Type::Ptr(TyBox::new(QualType::new(t.clone())))")
             && rebuild.contains("other => other.clone()"),
         "D531: infer_binop_type's decay must still leave Array operands alone"
     );

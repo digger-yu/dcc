@@ -311,6 +311,7 @@ impl ABIUtils {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ast::TyBox;
 
     #[test]
     fn test_system_v_amd64_param_passing() {
@@ -319,7 +320,7 @@ mod tests {
         let params = vec![
             Type::Int,
             Type::Double,
-            Type::Ptr(Box::new(crate::ast::QualType::new(Type::Int))),
+            Type::Ptr(TyBox::new(crate::ast::QualType::new(Type::Int))),
         ];
         let regs = engine.alloc_params_registers(&params);
 

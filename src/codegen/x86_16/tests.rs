@@ -2,6 +2,7 @@
 
 use super::insn::*;
 use super::Codegen;
+use crate::ast::TyBox;
 use crate::cli::{Abi, Arch, Os, TargetTriple};
 use crate::diagnostics::Severity;
 use crate::target::{with_data_model, DataModel, Target};
@@ -150,7 +151,7 @@ fn no_rex_prefix_is_ever_emitted() {
 fn i386_data_model_layout() {
     use crate::ast::Type;
     crate::target::with_data_model(DataModel::I386, || {
-        assert_eq!(Type::Ptr(Box::new(Type::Int.into())).size(), 4);
+        assert_eq!(Type::Ptr(TyBox::new(Type::Int.into())).size(), 4);
         assert_eq!(Type::Long.size(), 4);
         assert_eq!(Type::ULong.size(), 4);
         assert_eq!(Type::LongLong.size(), 8);

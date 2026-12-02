@@ -25,6 +25,7 @@
 //   P18 dead_store_elim             - 死存储消除 (局部 + 单入链全局)
 //   P19 jump_threading              - 跳转穿线 (常量分支折叠 + 空跳板合并 + CFG/phi 修补)
 
+use crate::ast::TyBox;
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
@@ -1118,7 +1119,7 @@ fn gen_ubsan_guard(kind: &InstKind, dest: &SsaVar, span: &Span) -> Option<Inst> 
                     kind: InstKind::Store {
                         e: Operand::SymAddr(
                             format!("__dcc_ubsan_{}", kind_str),
-                            Type::Ptr(Box::new(QualType::new(Type::Void))),
+                            Type::Ptr(TyBox::new(QualType::new(Type::Void))),
                         ),
                         src: Operand::Int(kind_hash),
                         is_volatile: false,
@@ -1136,7 +1137,7 @@ fn gen_ubsan_guard(kind: &InstKind, dest: &SsaVar, span: &Span) -> Option<Inst> 
                     kind: InstKind::Store {
                         e: Operand::SymAddr(
                             "__dcc_ubsan_negate_overflow".to_string(),
-                            Type::Ptr(Box::new(QualType::new(Type::Void))),
+                            Type::Ptr(TyBox::new(QualType::new(Type::Void))),
                         ),
                         src: Operand::Int(ubsan_kind_hash("negate_overflow")),
                         is_volatile: false,
@@ -6860,7 +6861,7 @@ void test(int d) { if (a(d) > 200) link_error(); }
         let call = InstKind::Call {
             callee: Operand::SymAddr(
                 "a".into(),
-                Type::Func(Box::new(Type::Int.into()), vec![Type::Char.into()]),
+                Type::Func(TyBox::new(Type::Int.into()), vec![Type::Char.into()]),
             ),
             args: vec![],
             ret_ty: Type::Int,
@@ -8688,7 +8689,10 @@ void cast_ge_reachable(unsigned int s)
             bb.insts.push(Inst {
                 dest: Some(z.clone()),
                 kind: InstKind::Load {
-                    e: Operand::SymAddr("p".into(), Type::Ptr(Box::new(QualType::new(Type::Void)))),
+                    e: Operand::SymAddr(
+                        "p".into(),
+                        Type::Ptr(TyBox::new(QualType::new(Type::Void))),
+                    ),
                     ty: Type::Int,
                     is_volatile: false,
                 },
@@ -8714,7 +8718,10 @@ void cast_ge_reachable(unsigned int s)
             bb.insts.push(Inst {
                 dest: Some(a.clone()),
                 kind: InstKind::Load {
-                    e: Operand::SymAddr("q".into(), Type::Ptr(Box::new(QualType::new(Type::Void)))),
+                    e: Operand::SymAddr(
+                        "q".into(),
+                        Type::Ptr(TyBox::new(QualType::new(Type::Void))),
+                    ),
                     ty: Type::Int,
                     is_volatile: false,
                 },
@@ -8749,7 +8756,10 @@ void cast_ge_reachable(unsigned int s)
             bb.insts.push(Inst {
                 dest: Some(z.clone()),
                 kind: InstKind::Load {
-                    e: Operand::SymAddr("p".into(), Type::Ptr(Box::new(QualType::new(Type::Void)))),
+                    e: Operand::SymAddr(
+                        "p".into(),
+                        Type::Ptr(TyBox::new(QualType::new(Type::Void))),
+                    ),
                     ty: Type::Int,
                     is_volatile: false,
                 },
@@ -9050,9 +9060,9 @@ void cast_ge_reachable(unsigned int s)
     fn gvn_does_not_reuse_load_across_an_intervening_store() {
         let span = span();
         let mut f = Function::new("g".into(), Type::Int, span.clone());
-        let p = sv("p", 0, Type::Ptr(Box::new(QualType::new(Type::Int))));
+        let p = sv("p", 0, Type::Ptr(TyBox::new(QualType::new(Type::Int))));
         f.params.push(p.clone());
-        let addr = sv("_addr", 0, Type::Ptr(Box::new(QualType::new(Type::Int))));
+        let addr = sv("_addr", 0, Type::Ptr(TyBox::new(QualType::new(Type::Int))));
         let l1 = sv("_l1", 0, Type::Int);
         let l2 = sv("_l2", 0, Type::Int);
         let bb = f.blocks.get_mut("entry").unwrap();
@@ -9114,7 +9124,7 @@ void cast_ge_reachable(unsigned int s)
             l: Operand::SymAddr("g".into(), Type::Int),
             r: Operand::Int(0),
         };
-        let addr = sv("_addr", 0, Type::Ptr(Box::new(QualType::new(Type::Int))));
+        let addr = sv("_addr", 0, Type::Ptr(TyBox::new(QualType::new(Type::Int))));
         let bb = f.blocks.get_mut("entry").unwrap();
         bb.insts = vec![
             Inst {
@@ -9141,7 +9151,7 @@ void cast_ge_reachable(unsigned int s)
                 kind: InstKind::Call {
                     callee: Operand::SymAddr(
                         "f".into(),
-                        Type::Func(Box::new(QualType::new(Type::Void)), Vec::new()),
+                        Type::Func(TyBox::new(QualType::new(Type::Void)), Vec::new()),
                     ),
                     args: Vec::new(),
                     ret_ty: Type::Int,
@@ -9180,7 +9190,7 @@ void cast_ge_reachable(unsigned int s)
         let mut f = Function::new("g".into(), Type::Int, span.clone());
         let g0 = sv("g0", 1, Type::Int);
         let again = sv("again", 1, Type::Int);
-        let naddr = sv("_tnaddr", 0, Type::Ptr(Box::new(QualType::new(Type::Int))));
+        let naddr = sv("_tnaddr", 0, Type::Ptr(TyBox::new(QualType::new(Type::Int))));
         let read = |dest: SsaVar| Inst {
             dest: Some(dest),
             kind: InstKind::Bin {
@@ -9313,7 +9323,7 @@ void cast_ge_reachable(unsigned int s)
         let span = span();
         let mut f = Function::new("g".into(), Type::Int, span.clone());
         f.original_locals.insert("x".into());
-        let addr = sv("_addr", 0, Type::Ptr(Box::new(QualType::new(Type::Int))));
+        let addr = sv("_addr", 0, Type::Ptr(TyBox::new(QualType::new(Type::Int))));
         let keep = sv("_keep", 0, Type::Int);
         let bb = f.blocks.get_mut("entry").unwrap();
         bb.insts = vec![
@@ -9374,8 +9384,8 @@ void cast_ge_reachable(unsigned int s)
         let span = span();
         let mut f = Function::new("g".into(), Type::Int, span.clone());
         f.original_locals.insert("x".into());
-        let addr = sv("_addr", 0, Type::Ptr(Box::new(QualType::new(Type::Int))));
-        let gaddr = sv("_gaddr", 0, Type::Ptr(Box::new(QualType::new(Type::Int))));
+        let addr = sv("_addr", 0, Type::Ptr(TyBox::new(QualType::new(Type::Int))));
+        let gaddr = sv("_gaddr", 0, Type::Ptr(TyBox::new(QualType::new(Type::Int))));
         let bb = f.blocks.get_mut("entry").unwrap();
         bb.insts = vec![
             Inst {
@@ -9593,13 +9603,13 @@ void cast_ge_reachable(unsigned int s)
         let span = span();
         let mut f = Function::new("g".into(), Type::Int, span.clone());
         f.original_locals.insert("g".into());
-        let g1 = sv("g", 1, Type::Ptr(Box::new(QualType::new(Type::Int))));
+        let g1 = sv("g", 1, Type::Ptr(TyBox::new(QualType::new(Type::Int))));
         let bb = f.blocks.get_mut("entry").unwrap();
         bb.insts = vec![Inst {
             dest: Some(g1),
             kind: InstKind::Bin {
                 op: BinOp::Add,
-                l: Operand::SymAddr("add".into(), Type::Ptr(Box::new(QualType::new(Type::Int)))),
+                l: Operand::SymAddr("add".into(), Type::Ptr(TyBox::new(QualType::new(Type::Int)))),
                 r: Operand::Int(0),
             },
             span: span.clone(),
@@ -10191,7 +10201,7 @@ void cast_ge_reachable(unsigned int s)
     }
 
     fn ptr_to(t: Type) -> Type {
-        Type::Ptr(Box::new(QualType {
+        Type::Ptr(TyBox::new(QualType {
             base: t,
             quals: QualifierFlags::empty(),
             addr_space: AddrSpace::None,
@@ -10216,7 +10226,7 @@ void cast_ge_reachable(unsigned int s)
             ty: Type::Int,
         };
         let leaf_arr =
-            Type::Array(Box::new(QualType::new(Type::Int)), ArraySize::Var(Box::new(leaf_call)));
+            Type::Array(TyBox::new(QualType::new(Type::Int)), ArraySize::Var(Box::new(leaf_call)));
         let mut cur = Type::Struct(
             crate::symbol::Sym::intern("leaf"),
             std::sync::Arc::new(vec![type_field("arr", leaf_arr)]),

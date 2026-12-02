@@ -498,7 +498,7 @@ fn format_string_literal(e: &Expr) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::{Block, BlockItem, Ident, Param, Type};
+    use crate::ast::{Block, BlockItem, Ident, Param, TyBox, Type};
     use crate::diagnostics::Span;
 
     // parse_format_specs —— 基础 conversion
@@ -641,7 +641,7 @@ mod tests {
         let span = Span::point("t.c", 1, 1);
         check_format_type(
             &spec,
-            Some(&Type::Ptr(Box::new(Type::Int.into()))),
+            Some(&Type::Ptr(TyBox::new(Type::Int.into()))),
             true,
             &span,
             "scan",
@@ -665,7 +665,7 @@ mod tests {
         let span = Span::point("t.c", 1, 1);
         check_format_type(
             &spec,
-            Some(&Type::Ptr(Box::new(Type::Char.into()))),
+            Some(&Type::Ptr(TyBox::new(Type::Char.into()))),
             false,
             &span,
             "log",
@@ -704,7 +704,7 @@ mod tests {
                 },
                 params: vec![Param {
                     quals: crate::ast::QualifierFlags::NONE,
-                    ty: Type::Ptr(Box::new(Type::Char.into())),
+                    ty: Type::Ptr(TyBox::new(Type::Char.into())),
                     name: Some(Ident {
                         name: "fmt".to_string().into(),
                         span: Span::point("t.c", 1, 1),
@@ -728,7 +728,7 @@ mod tests {
                                 Expr::String {
                                     data: b"value=%d".to_vec(),
                                     span: Span::point("t.c", 2, 5),
-                                    ty: Type::Ptr(Box::new(Type::Char.into())),
+                                    ty: Type::Ptr(TyBox::new(Type::Char.into())),
                                 },
                                 Expr::Int {
                                     v: 42,
@@ -821,7 +821,7 @@ mod tests {
                 },
                 params: vec![Param {
                     quals: crate::ast::QualifierFlags::NONE,
-                    ty: Type::Ptr(Box::new(Type::Char.into())),
+                    ty: Type::Ptr(TyBox::new(Type::Char.into())),
                     name: Some(Ident {
                         name: "fmt".to_string().into(),
                         span: Span::point("t.c", 1, 1),
@@ -844,7 +844,7 @@ mod tests {
                             args: vec![Expr::String {
                                 data: b"%d %s".to_vec(),
                                 span: Span::point("t.c", 2, 5),
-                                ty: Type::Ptr(Box::new(Type::Char.into())),
+                                ty: Type::Ptr(TyBox::new(Type::Char.into())),
                             }],
                             span: Span::point("t.c", 2, 5),
                             ty: Type::Void,
@@ -1087,10 +1087,10 @@ mod tests {
             needs_arg: true,
         };
         let span = Span::point("t.c", 1, 1);
-        let char_ptr = Type::Ptr(Box::new(crate::ast::QualType::new(Type::Char)));
-        let int_ptr = Type::Ptr(Box::new(crate::ast::QualType::new(Type::Int)));
+        let char_ptr = Type::Ptr(TyBox::new(crate::ast::QualType::new(Type::Char)));
+        let int_ptr = Type::Ptr(TyBox::new(crate::ast::QualType::new(Type::Int)));
         let char_arr = Type::Array(
-            Box::new(crate::ast::QualType::new(Type::Char)),
+            TyBox::new(crate::ast::QualType::new(Type::Char)),
             crate::ast::ArraySize::Const(21),
         );
 

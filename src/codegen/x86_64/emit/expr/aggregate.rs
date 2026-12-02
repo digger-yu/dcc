@@ -3149,7 +3149,7 @@ mod tests {
     fn d135_agg_retval_src_is_lvalue_routes_lvalue_forms_only() {
         let p = agg();
         let deref = Expr::Deref {
-            e: Box::new(id("q", Type::Ptr(Box::new(QualType::new(agg()))))),
+            e: Box::new(id("q", Type::Ptr(TyBox::new(QualType::new(agg()))))),
             span: sp(),
             ty: p.clone(),
         };
@@ -3170,7 +3170,7 @@ mod tests {
         let index = Expr::Index {
             arr: Box::new(id(
                 "a",
-                Type::Array(Box::new(QualType::new(agg())), ArraySize::Const(2)),
+                Type::Array(TyBox::new(QualType::new(agg())), ArraySize::Const(2)),
             )),
             idx: Box::new(id("i", Type::Int)),
             span: sp(),
@@ -3242,7 +3242,7 @@ mod tests {
             "InitList 不得落 lvalue 物化臂 (两臂必须互斥)"
         );
         let deref = Expr::Deref {
-            e: Box::new(id("q", Type::Ptr(Box::new(QualType::new(agg()))))),
+            e: Box::new(id("q", Type::Ptr(TyBox::new(QualType::new(agg()))))),
             span: sp(),
             ty: p.clone(),
         };
@@ -3286,7 +3286,7 @@ mod tests {
     }
 
     fn char_array(n: usize) -> Type {
-        Type::Array(Box::new(QualType::new(Type::Char)), ArraySize::Const(n))
+        Type::Array(TyBox::new(QualType::new(Type::Char)), ArraySize::Const(n))
     }
 
     fn lit(ty: Type) -> Expr {
@@ -3384,21 +3384,21 @@ mod tests {
 
         // VLA: `size()` 退化为 8 (看起来宽度可表达), 靠 `has_vla()` 分支拦下。
         let vla = Type::Array(
-            Box::new(QualType::new(Type::Char)),
+            TyBox::new(QualType::new(Type::Char)),
             ArraySize::Var(Box::new(id("n", Type::Int))),
         );
         assert_eq!(vla.size(), 8, "前置事实: VLA 的静态 size() 退化 8");
         assert!(Codegen::agg_store_is_whole_copy(&vla), "VLA 尺寸是运行时值, 定宽阶梯无法表达");
 
         // Vector 刻意不在宽度队集里 (会被改向 `rep movsb` 按地址读源)。
-        let v16 = Type::Vector(Box::new(QualType::new(Type::Int)), 4);
+        let v16 = Type::Vector(TyBox::new(QualType::new(Type::Int)), 4);
         assert_eq!(v16.size(), 16);
         assert!(!Codegen::agg_store_is_whole_copy(&v16), "Vector 不在此轴上 (走自己的物化路径)");
         assert!(Codegen::is_aggregate_shape(&v16), "前置事实: Vector 仍是聚合形态");
 
         for t in [
             Type::Int,
-            Type::Ptr(Box::new(QualType::new(Type::Char))),
+            Type::Ptr(TyBox::new(QualType::new(Type::Char))),
             Type::LongDouble,
         ] {
             assert!(!Codegen::agg_store_is_whole_copy(&t), "非聚合形态不进本轴");
@@ -3430,14 +3430,14 @@ mod tests {
         );
         assert!(
             Codegen::agg_assign_is_whole_copy(
-                &Type::Vector(Box::new(QualType::new(Type::Int)), 4),
+                &Type::Vector(TyBox::new(QualType::new(Type::Int)), 4),
                 &non_cl
             ),
             "Vector 只能经 ABI 轴进本分发"
         );
         assert!(
             !Codegen::agg_assign_is_whole_copy(
-                &Type::Vector(Box::new(QualType::new(Type::Int)), 2),
+                &Type::Vector(TyBox::new(QualType::new(Type::Int)), 2),
                 &non_cl
             ),
             "8 字节向量宽度与 ABI 都可表达, 不进拷贝臂"
@@ -3455,7 +3455,7 @@ mod tests {
         );
         assert!(
             !Codegen::agg_assign_is_whole_copy(
-                &Type::Ptr(Box::new(QualType::new(Type::Char))),
+                &Type::Ptr(TyBox::new(QualType::new(Type::Char))),
                 &non_cl
             ),
             "指针赋值不是聚合分发"
@@ -3464,7 +3464,7 @@ mod tests {
         assert!(
             Codegen::agg_assign_is_whole_copy(
                 &Type::Array(
-                    Box::new(QualType::new(Type::Char)),
+                    TyBox::new(QualType::new(Type::Char)),
                     ArraySize::Var(Box::new(id("n", Type::Int)))
                 ),
                 &non_cl

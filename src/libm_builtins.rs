@@ -25,6 +25,7 @@
 // `cabs`/`carg`/`cimag`/`creal` 是「复数实参 → 实浮点返回」，与
 // `csqrt`/`cpow` 这类「复数实参 → 复数返回」分开列，否则返回值宽度会错。
 
+use crate::ast::TyBox;
 use crate::ast::Type;
 
 /// 精度后缀：决定返回类型与 libm 符号尾缀。
@@ -294,7 +295,7 @@ pub fn result_type(prefixed: &str) -> Option<Type> {
         // 返回实浮点：精度后缀决定宽度。
         MathClass::Real | MathClass::ComplexToReal => b.suffix.real_type(),
         // 返回复数：内型由精度后缀决定。
-        MathClass::ComplexToComplex => Type::Complex(Box::new(b.suffix.real_type().into())),
+        MathClass::ComplexToComplex => Type::Complex(TyBox::new(b.suffix.real_type().into())),
     })
 }
 

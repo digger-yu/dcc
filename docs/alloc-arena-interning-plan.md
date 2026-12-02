@@ -853,6 +853,61 @@ COMPILE-FAIL **103**，条目与基线一致。
 若还要压 calls，下一档只能是 5-a 第 3 轮（`Box<Expr>` → `ExprId`，消掉 2593 个
 静态构造点的一次性装箱），那是跨 32 文件、需要统一 arena 上下文的改动。
 
+### 8.9 33–64 B 档归因与 `TyBox`（2026-12-02，已采用）
+
+`Tok.text` 驻留后剩余 calls 的分布为：≤16 B 45.6%、≤32 B 16.6%、≤64 B 22.7%、
+≤128 B 7.8%。给 `dcc_alloc_sites` 加了 `DCC_SITE_MIN`，单独采样 33–64 B 档
+（940,211 次）后，归因高度集中：
+
+| 站点 | 占比 |
+|---|---:|
+| `Expr::ty` | 17.6% |
+| `QualType::clone` | 17.0% |
+| `Type::clone` | 5.7% |
+| `QualType::new` | 4.9% |
+
+合计约 **45%**。根因明确：`Type::Ptr(Box<QualType>)` 等变体克隆时必须重新分配
+一个 40 B 装箱，而 `Expr::ty()` 返回**自有** `Type`，读到指针类型就深拷一次。
+
+**第一次尝试失败**：为同时接受 `Box::new(Type)` 与 `Box::new(QualType)` 实现了
+两条 `From<Box<_>>`，结果让 `Box::new(x.into())` 的 `T` 无法推断，歧义点又反过来
+要求逐处显式标注，错误从 391 级联而不收敛，已整体回退。
+
+**第二次（采用）**：按「先全量清单、再一次替换、不靠编译错误收敛」重做。
+
+1. **清单先行**：脚本按「`Box::new(` 前紧邻 `(`、再前是变体名」扫描，且限定限定
+   必须解析到 `ast::Type`（`Type::` / `ast::Type::` / 文件内 `use Type::*` /
+   `use crate::ast::Type as T`）。首次没做这层限定，把 `MangleType::Array`、
+   `Decl::Func`、`ValueType::Ptr` 等同名变体也算进来，虚报成 642 处；限定后为
+   **537 处 / 32 文件**（`Ptr` 347、`Array` 75、`Func` 68、`Complex` 19、
+   `Vector` 14、`Imaginary` 7、`Atomic` 2），另有 `Enum` 底层 3 处、需要
+   `into_qt()` 的移动出 3 处。
+2. **只提供构造函数，不提供任何 `From<Box<_>>`**：`TyBox::new(QualType)` 是唯一
+   入口，于是 `TyBox::new(x.into())` 里的 `.into()` 目标类型唯一（`QualType`），
+   歧义彻底消失。原先 537 处 `Box::new(` 前缀原地替换为 `TyBox::new(`，括号不动。
+3. `Deref`/`DerefMut`（`Arc::make_mut`）让约 40 处 `.base.clone()`、`**p = qt`
+   形态零改动；仅 3 处「从自有 `Box<QualType>` 里移出字段」（`q.base`）需改成
+   `q.into_qt().base`。
+
+**实测（open.i，同口径）**：
+
+| 指标 | P0 基线 | 上一轮 | 本轮 |
+|---|---:|---:|---:|
+| malloc calls | 4,920,143 | 4,141,313 | **3,589,787** |
+| 33–64 B 档 calls | — | 940,211 | **392,916（−58.2%）** |
+| bytes | 584,459,057 | 413,152,546 | **392,642,842** |
+
+calls 相对上一轮 **−13.3%**，相对 P0 基线 **−27.0%**；bytes 也首次明显下降
+（−5.0%），说明省掉的是「装箱 + 其 40 B 载荷」而非纯次数。
+
+**验证**：clippy `-D warnings` 0 error、fmt 干净；`cargo test --tests` 全绿
+（lib 4068、integration 1882、其余 10 套件）；四档等价 OPT-DIFF **5**、
+COMPILE-FAIL **103**，条目与基线一致。
+
+**代价**：`TyBox` 克隆是原子引用计数自增，比裸指针拷贝贵；`Arc::make_mut` 在
+「被共享过又原地写」时会复制一次（与原先 `Box` 的写入开销相同）。目前
+`Type` 未跨线程共享，实践中未观察到写入侧回退。
+
 ---
 
 ## 9. 与其他文档的关系

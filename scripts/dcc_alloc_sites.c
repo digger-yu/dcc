@@ -39,11 +39,11 @@ static _Atomic unsigned int used;
 static _Atomic unsigned long long seen, sampled;
 static _Atomic int in_probe;
 static int on, rate;
-static size_t maxsz;
+static size_t maxsz, minsz;
 
 static int wanted(size_t n)
 {
-    return on && n <= maxsz;
+    return on && n <= maxsz && n >= minsz;
 }
 
 static unsigned long long hashf(void *f[NF])
@@ -146,9 +146,9 @@ __attribute__((destructor)) static void dump(void)
     FILE *f = fopen(out, "a");
     if (!f)
         return;
-    fprintf(f, "# seen=%llu sampled=%llu entries=%u maxsz=%zu rate=%d\n",
+    fprintf(f, "# seen=%llu sampled=%llu entries=%u min=%zu max=%zu rate=%d\n",
             (unsigned long long)seen, (unsigned long long)sampled,
-            (unsigned int)used, maxsz, rate);
+            (unsigned int)used, minsz, maxsz, rate);
     for (unsigned int i = 0; i < NE; i++) {
         if (tab[i].n == 0)
             continue;
@@ -166,8 +166,10 @@ __attribute__((destructor)) static void dump(void)
 __attribute__((constructor)) static void init(void)
 {
     const char *m = getenv("DCC_SITE_MAX");
+    const char *lo = getenv("DCC_SITE_MIN");
     const char *r = getenv("DCC_SITE_RATE");
     maxsz = m ? (size_t)strtoull(m, NULL, 10) : 16;
+    minsz = lo ? (size_t)strtoull(lo, NULL, 10) : 0;
     rate = r ? atoi(r) : 50;
     if (rate <= 0)
         rate = 1;

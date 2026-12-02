@@ -3,6 +3,7 @@
 //! parser、typed IR 验证和后端必须共享同一套规则，避免某个阶段把
 //! “无法求值”误当成数值 0。
 
+use crate::ast::TyBox;
 use crate::ast::{
     find_field, ArraySize, BinOp, Block, BlockItem, Decl, Expr, FloatConst, Stmt, Type, UnOp,
 };
@@ -336,7 +337,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
         } => eval_full(
             &Expr::AddrOf {
                 e: Box::new(expr.clone()),
-                ty: Type::Ptr(Box::new(crate::ast::QualType::new(expr.ty()))),
+                ty: Type::Ptr(TyBox::new(crate::ast::QualType::new(expr.ty()))),
                 span: crate::diagnostics::Span::point("", 0, 0),
             },
             fenv_access,
@@ -352,7 +353,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
         } => eval_full(
             &Expr::AddrOf {
                 e: Box::new(expr.clone()),
-                ty: Type::Ptr(Box::new(crate::ast::QualType::new(expr.ty()))),
+                ty: Type::Ptr(TyBox::new(crate::ast::QualType::new(expr.ty()))),
                 span: crate::diagnostics::Span::point("", 0, 0),
             },
             fenv_access,
@@ -371,7 +372,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
         e @ Expr::Index { .. } if matches!(e.ty(), Type::Array(..)) => eval_full(
             &Expr::AddrOf {
                 e: Box::new(e.clone()),
-                ty: Type::Ptr(Box::new(crate::ast::QualType::new(e.ty()))),
+                ty: Type::Ptr(TyBox::new(crate::ast::QualType::new(e.ty()))),
                 span: crate::diagnostics::Span::point("", 0, 0),
             },
             fenv_access,
@@ -438,7 +439,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
                 let base = eval_full(
                     &Expr::AddrOf {
                         e: arr.clone(),
-                        ty: Type::Ptr(Box::new(crate::ast::QualType::new(arr.ty()))),
+                        ty: Type::Ptr(TyBox::new(crate::ast::QualType::new(arr.ty()))),
                         span: crate::diagnostics::Span::point("", 0, 0),
                     },
                     fenv_access,
@@ -468,7 +469,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
                     e: inner.clone(),
                     // 只需子层的类型参一下地址链（结果只取符号名+偏移），
                     // 与下面 `Member` 臂递归时同一个构造口径。
-                    ty: Type::Ptr(Box::new(crate::ast::QualType::new(inner.ty()))),
+                    ty: Type::Ptr(TyBox::new(crate::ast::QualType::new(inner.ty()))),
                     span: crate::diagnostics::Span::point("", 0, 0),
                 },
                 fenv_access,
@@ -539,7 +540,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
                 let base_addr = match eval_full(
                     &Expr::AddrOf {
                         e: expr.clone(),
-                        ty: Type::Ptr(Box::new(crate::ast::QualType::new(expr.ty()))),
+                        ty: Type::Ptr(TyBox::new(crate::ast::QualType::new(expr.ty()))),
                         span: crate::diagnostics::Span::point("", 0, 0),
                     },
                     fenv_access,
@@ -3495,7 +3496,7 @@ mod tests {
         let addr = Expr::AddrOf {
             e: Box::new(x),
             span: Span::point("t.c", 1, 1),
-            ty: Type::Ptr(Box::new(Type::Int.into())),
+            ty: Type::Ptr(TyBox::new(Type::Int.into())),
         };
         assert_eq!(object_size(&addr, 0), Some(4));
     }
@@ -3508,7 +3509,7 @@ mod tests {
                 span: Span::point("t.c", 1, 1),
             },
             span: Span::point("t.c", 1, 1),
-            ty: Type::Array(Box::new(Type::Char.into()), ArraySize::Const(16)),
+            ty: Type::Array(TyBox::new(Type::Char.into()), ArraySize::Const(16)),
         };
         assert_eq!(object_size(&buf, 0), Some(16));
         // 数组退化到 `&buf[0]` 后，最近包围子对象仍是数组本身（gcc 实测 mode 1 = 16），
@@ -3526,7 +3527,7 @@ mod tests {
                 span: Span::point("t.c", 1, 1),
             },
             span: Span::point("t.c", 1, 1),
-            ty: Type::Array(Box::new(Type::Char.into()), ArraySize::Const(0)),
+            ty: Type::Array(TyBox::new(Type::Char.into()), ArraySize::Const(0)),
         };
         assert_eq!(object_size(&ext, 0), None);
         assert_eq!(object_size_value(&ext, 0), u64::MAX as i128);
@@ -3547,7 +3548,7 @@ mod tests {
             },
             span: Span::point("t.c", 1, 1),
             ty: Type::Array(
-                Box::new(Type::Ptr(Box::new(Type::Char.into())).into()),
+                TyBox::new(Type::Ptr(TyBox::new(Type::Char.into())).into()),
                 ArraySize::Const(8),
             ),
         };
@@ -3555,7 +3556,7 @@ mod tests {
             arr: Box::new(xbuf.clone()),
             idx: Box::new(int(0)),
             span: Span::point("t.c", 1, 1),
-            ty: Type::Ptr(Box::new(Type::Char.into())),
+            ty: Type::Ptr(TyBox::new(Type::Char.into())),
         };
         for mode in 0..4 {
             assert_eq!(object_size(&elem, mode), None, "mode {mode}");
@@ -3567,7 +3568,7 @@ mod tests {
         let addr = Expr::AddrOf {
             e: Box::new(elem),
             span: Span::point("t.c", 1, 1),
-            ty: Type::Ptr(Box::new(Type::Ptr(Box::new(Type::Char.into())).into())),
+            ty: Type::Ptr(TyBox::new(Type::Ptr(TyBox::new(Type::Char.into())).into())),
         };
         assert_eq!(object_size(&addr, 0), Some(64));
     }
@@ -3589,7 +3590,7 @@ mod tests {
             },
             crate::ast::Field {
                 name: "buf".into(),
-                ty: Type::Array(Box::new(Type::Char.into()), ArraySize::Const(0)),
+                ty: Type::Array(TyBox::new(Type::Char.into()), ArraySize::Const(0)),
                 offset: 4,
                 bit_width: None,
                 bit_offset: 0,
@@ -3600,7 +3601,7 @@ mod tests {
             },
         ]);
         let flex_ty = Type::Struct("flex".into(), fields, 4, false, false);
-        let field_ty = Type::Array(Box::new(Type::Char.into()), ArraySize::Const(0));
+        let field_ty = Type::Array(TyBox::new(Type::Char.into()), ArraySize::Const(0));
         // `p->buf`（p 是形参指针）：父对象未知 ⇒ mode 0/1 未知，mode 2/3 为 0。
         let p = Expr::Ident {
             name: crate::ast::Ident {
@@ -3608,7 +3609,7 @@ mod tests {
                 span: Span::point("t.c", 1, 1),
             },
             span: Span::point("t.c", 1, 1),
-            ty: Type::Ptr(Box::new(flex_ty.clone().into())),
+            ty: Type::Ptr(TyBox::new(flex_ty.clone().into())),
         };
         let via_ptr = Expr::Member {
             expr: Box::new(p),
@@ -3654,7 +3655,7 @@ mod tests {
         let fields = Arc::new(vec![
             crate::ast::Field {
                 name: "a".into(),
-                ty: Type::Array(Box::new(Type::Char.into()), ArraySize::Const(8)),
+                ty: Type::Array(TyBox::new(Type::Char.into()), ArraySize::Const(8)),
                 offset: 0,
                 bit_width: None,
                 bit_offset: 0,
@@ -3694,7 +3695,7 @@ mod tests {
             ty,
             is_arrow: false,
         };
-        let a = member("a", Type::Array(Box::new(Type::Char.into()), ArraySize::Const(8)));
+        let a = member("a", Type::Array(TyBox::new(Type::Char.into()), ArraySize::Const(8)));
         let b = member("b", Type::Int);
         // `s.a`：整体 = 12（结构体），子对象 = 8（整个数组成员）。
         assert_eq!(object_size(&a, 0), Some(12));
@@ -3705,7 +3706,7 @@ mod tests {
         let addr_b = Expr::AddrOf {
             e: Box::new(b),
             span: Span::point("t.c", 1, 1),
-            ty: Type::Ptr(Box::new(Type::Int.into())),
+            ty: Type::Ptr(TyBox::new(Type::Int.into())),
         };
         assert_eq!(object_size(&addr_b, 0), Some(4));
         assert_eq!(object_size(&addr_b, 1), Some(4));
@@ -3716,7 +3717,7 @@ mod tests {
         // `struct S *p`（形参）上的 `p->a`：整体未知，但数组成员子对象仍可求（8）。
         let fields = Arc::new(vec![crate::ast::Field {
             name: "a".into(),
-            ty: Type::Array(Box::new(Type::Char.into()), ArraySize::Const(8)),
+            ty: Type::Array(TyBox::new(Type::Char.into()), ArraySize::Const(8)),
             offset: 0,
             bit_width: None,
             bit_offset: 0,
@@ -3731,7 +3732,7 @@ mod tests {
                 span: Span::point("t.c", 1, 1),
             },
             span: Span::point("t.c", 1, 1),
-            ty: Type::Ptr(Box::new(Type::Struct("S".into(), fields, 4, false, false).into())),
+            ty: Type::Ptr(TyBox::new(Type::Struct("S".into(), fields, 4, false, false).into())),
         };
         let a = Expr::Member {
             expr: Box::new(p),
@@ -3740,7 +3741,7 @@ mod tests {
                 span: Span::point("t.c", 1, 1),
             },
             span: Span::point("t.c", 1, 1),
-            ty: Type::Array(Box::new(Type::Char.into()), ArraySize::Const(8)),
+            ty: Type::Array(TyBox::new(Type::Char.into()), ArraySize::Const(8)),
             is_arrow: true,
         };
         assert_eq!(object_size(&a, 0), None);
@@ -3755,7 +3756,7 @@ mod tests {
         let s = Expr::String {
             data: b"abcd\0".to_vec(),
             span: Span::point("t.c", 1, 1),
-            ty: Type::Ptr(Box::new(Type::Char.into())),
+            ty: Type::Ptr(TyBox::new(Type::Char.into())),
         };
         for mode in 0..4 {
             assert_eq!(object_size(&s, mode), Some(5));
@@ -3770,14 +3771,14 @@ mod tests {
                 span: Span::point("t.c", 1, 1),
             },
             span: Span::point("t.c", 1, 1),
-            ty: Type::Array(Box::new(Type::Char.into()), ArraySize::Const(16)),
+            ty: Type::Array(TyBox::new(Type::Char.into()), ArraySize::Const(16)),
         };
         let add = Expr::Binop {
             op: BinOp::Add,
             l: Box::new(buf),
             r: Box::new(int(2)),
             span: Span::point("t.c", 1, 1),
-            ty: Type::Ptr(Box::new(Type::Char.into())),
+            ty: Type::Ptr(TyBox::new(Type::Char.into())),
         };
         for mode in 0..4 {
             assert_eq!(object_size(&add, mode), Some(14));
@@ -3846,7 +3847,7 @@ mod tests {
         let s = Expr::String {
             data: b"hello\0".to_vec(),
             span: Span::point("t.c", 1, 1),
-            ty: Type::Ptr(Box::new(Type::Char.into())),
+            ty: Type::Ptr(TyBox::new(Type::Char.into())),
         };
         match eval_full(&s, false) {
             Ok(ConstValue::Str { data, label }) => {
@@ -3865,12 +3866,12 @@ mod tests {
                 span: Span::point("t.c", 1, 1),
             },
             span: Span::point("t.c", 1, 1),
-            ty: Type::Array(Box::new(Type::Int.into()), ArraySize::Const(8)),
+            ty: Type::Array(TyBox::new(Type::Int.into()), ArraySize::Const(8)),
         };
         let addr = Expr::AddrOf {
             e: Box::new(id),
             span: Span::point("t.c", 1, 1),
-            ty: Type::Ptr(Box::new(Type::Int.into())),
+            ty: Type::Ptr(TyBox::new(Type::Int.into())),
         };
         match eval_full(&addr, false) {
             Ok(ConstValue::Addr { name, offset }) => {
@@ -3889,7 +3890,7 @@ mod tests {
                 span: Span::point("t.c", 1, 1),
             },
             span: Span::point("t.c", 1, 1),
-            ty: Type::Array(Box::new(Type::Char.into()), ArraySize::Const(16)),
+            ty: Type::Array(TyBox::new(Type::Char.into()), ArraySize::Const(16)),
         };
         let idx = int(4);
         let indexed = Expr::Index {
@@ -3901,7 +3902,7 @@ mod tests {
         let addr = Expr::AddrOf {
             e: Box::new(indexed),
             span: Span::point("t.c", 1, 1),
-            ty: Type::Ptr(Box::new(Type::Char.into())),
+            ty: Type::Ptr(TyBox::new(Type::Char.into())),
         };
         match eval_full(&addr, false) {
             Ok(ConstValue::Addr { name, offset }) => {
@@ -3945,7 +3946,7 @@ mod tests {
             real: FloatConst::F64(3.0),
             imag: FloatConst::F64(4.0),
             span: Span::point("t.c", 1, 1),
-            ty: Type::Complex(Box::new(Type::Double.into())),
+            ty: Type::Complex(TyBox::new(Type::Double.into())),
         };
         let r = Expr::Real {
             e: Box::new(c),
@@ -3962,7 +3963,7 @@ mod tests {
             real: FloatConst::F64(3.0),
             imag: FloatConst::F64(4.0),
             span: Span::point("t.c", 1, 1),
-            ty: Type::Complex(Box::new(Type::Double.into())),
+            ty: Type::Complex(TyBox::new(Type::Double.into())),
         };
         let im = Expr::Imag {
             e: Box::new(c),
@@ -4118,7 +4119,7 @@ mod tests {
         let p = |v: i128| Expr::Int {
             v,
             span: Span::point("t.c", 1, 1),
-            ty: Type::Ptr(Box::new(crate::ast::QualType::new(Type::Int))),
+            ty: Type::Ptr(TyBox::new(crate::ast::QualType::new(Type::Int))),
         };
         let e = Expr::Binop {
             op: BinOp::Gt,

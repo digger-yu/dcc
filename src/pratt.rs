@@ -30,6 +30,7 @@
 //   * 不解析 sizeof / cast / compound literal. 这些属于声明或
 //     类型上下文, 留给调用方扩展.
 
+use crate::ast::TyBox;
 use crate::ast::{self, BinOp, Expr, FloatConst, Ident, Type, UnOp};
 use crate::diagnostics::{Diagnostic, Span};
 use crate::tokens::{Tok, TokKind};
@@ -254,14 +255,14 @@ impl PrattParser {
             Expr::String {
                 data,
                 span: tok.span.clone(),
-                ty: Type::Ptr(Box::new(Type::Int.into())),
+                ty: Type::Ptr(TyBox::new(Type::Int.into())),
             }
         } else {
             data.push(0);
             Expr::String {
                 data,
                 span: tok.span.clone(),
-                ty: Type::Ptr(Box::new(Type::Char.into())),
+                ty: Type::Ptr(TyBox::new(Type::Char.into())),
             }
         }
     }
@@ -333,7 +334,7 @@ impl PrattParser {
                 let e = Expr::AddrOf {
                     e: Box::new(operand),
                     span: tok.span.clone(),
-                    ty: Type::Ptr(Box::new(Type::Int.into())),
+                    ty: Type::Ptr(TyBox::new(Type::Int.into())),
                 };
                 return Ok(e);
             },

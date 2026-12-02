@@ -1082,7 +1082,7 @@ pub fn run_ipa_sra(prog: &mut Program, config: &IpaSraConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::{Block, Field, FuncDecl, Ident, Param, Program, Stmt, Type};
+    use crate::ast::{Block, Field, FuncDecl, Ident, Param, Program, Stmt, TyBox, Type};
     use crate::diagnostics::Span;
 
     fn span_zero() -> Span {
@@ -1262,7 +1262,7 @@ mod tests {
                             ty: int_ty(),
                         }),
                         span: span_zero(),
-                        ty: Type::Ptr(Box::new(int_ty().into())),
+                        ty: Type::Ptr(TyBox::new(int_ty().into())),
                     },
                     span: span_zero(),
                 })],
@@ -1598,7 +1598,7 @@ mod tests {
                             },
                             span: span_zero(),
                             ty: Type::Func(
-                                Box::new(int_ty().into()),
+                                TyBox::new(int_ty().into()),
                                 vec![struct_ty.clone().into()],
                             ),
                         }),

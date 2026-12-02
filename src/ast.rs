@@ -1519,6 +1519,78 @@ impl std::fmt::Display for QualType {
     }
 }
 
+/// `QualType` 的共享装箱句柄。
+///
+/// 为什么不是 `Box<QualType>`：`Expr::ty()` 返回自有 `Type`，读一次就要深拷；
+/// 指针/数组/函数类型在内核 TU 里被读得极频繁，而 `Box` 的克隆必然再分配
+/// 一个 40 B 块。实测 33–64 B 档里约 45% 来自 `Type`/`QualType` 克隆。
+///
+/// 换成 `Arc` 后克隆只是引用计数自增；`DerefMut` 走 `Arc::make_mut`，
+/// 因此 `**ptr_ty = new_qt` 这类原地写站点**无需改动**，且独占时不复制
+/// （只有被共享过的类型在写入前复制一次，与原先 `Box` 的写入开销相同）。
+///
+/// 构造统一走 [`TyBox::new`]。**刻意不提供 `From<Box<_>>`**：一旦同时存在
+/// `From<Box<QualType>>` 与 `From<Box<Type>>`，`Box::new(x.into())` 里的
+/// `x.into()` 目标类型就无从推断，会把机械替换变成逐点类型判断。
+#[derive(Clone)]
+pub struct TyBox(Arc<QualType>);
+
+impl TyBox {
+    /// 用裸 `QualType` 装箱。
+    #[inline]
+    pub fn new(q: QualType) -> Self {
+        TyBox(Arc::new(q))
+    }
+
+    /// 取出内层 `QualType`。独占时零拷贝，共享时才复制一次。
+    #[inline]
+    pub fn into_qt(self) -> QualType {
+        Arc::try_unwrap(self.0).unwrap_or_else(|arc| (*arc).clone())
+    }
+}
+
+impl std::ops::Deref for TyBox {
+    type Target = QualType;
+    #[inline]
+    fn deref(&self) -> &QualType {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for TyBox {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut QualType {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl AsRef<QualType> for TyBox {
+    #[inline]
+    fn as_ref(&self) -> &QualType {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for TyBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl std::fmt::Display for TyBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&*self.0, f)
+    }
+}
+
+impl PartialEq for TyBox {
+    fn eq(&self, other: &Self) -> bool {
+        *self.0 == *other.0
+    }
+}
+
+impl Eq for TyBox {}
+
 #[derive(Clone)]
 pub enum Type {
     Void,
@@ -1559,18 +1631,18 @@ pub enum Type {
     /// 值通道是 **xmm0 的 16 字节**（不是 x87 st(0)），见 `float_in_st0`。
     Float128,
     Fract,
-    Accum,                    // 定点数: _Fract (1.31格式), _Accum (16.16格式)
-    Complex(Box<QualType>),   // _Complex float/double: (real, imag) 两部分
-    Imaginary(Box<QualType>), // _Imaginary float/double: 仅虚部, 大小同内型
-    Ptr(Box<QualType>),
-    Array(Box<QualType>, ArraySize),
-    Vector(Box<QualType>, usize), // SIMD 向量: (元素类型, 元素个数)
+    Accum,            // 定点数: _Fract (1.31格式), _Accum (16.16格式)
+    Complex(TyBox),   // _Complex float/double: (real, imag) 两部分
+    Imaginary(TyBox), // _Imaginary float/double: 仅虚部, 大小同内型
+    Ptr(TyBox),
+    Array(TyBox, ArraySize),
+    Vector(TyBox, usize), // SIMD 向量: (元素类型, 元素个数)
     Struct(Sym, Arc<Vec<Field>>, usize, bool, bool), // (name, fields, align, reverse_sso, may_alias)
     Union(Sym, Arc<Vec<Field>>, usize, bool, bool), // (name, fields, align, reverse_sso, may_alias)
-    Enum(Sym, Arc<Vec<(String, i64)>>, Option<Box<QualType>>), // (name, values, C23 底层类型: None=默认 int, Some(t)=底层类型, packed 编码为 Some(SChar))
-    Func(Box<QualType>, Vec<QualType>),
+    Enum(Sym, Arc<Vec<(String, i64)>>, Option<TyBox>), // (name, values, C23 底层类型: None=默认 int, Some(t)=底层类型, packed 编码为 Some(SChar))
+    Func(TyBox, Vec<QualType>),
     Named(Sym),
-    Atomic(Box<QualType>), // _Atomic(T): 原子类型, 大小/对齐同 T
+    Atomic(TyBox), // _Atomic(T): 原子类型, 大小/对齐同 T
 }
 
 /// 匿名聚合（无 tag 名）只能按结构比；展开层数上限。

@@ -1662,7 +1662,7 @@ impl Codegen {
                 // 预算由 `late_need_expr` 的 `setjmp_sites * 6` 计入晚分配带（少记即 E1133）。
                 let snap = self.register_var(
                     &format!("__setjmp_snap_{}", self.pos()),
-                    &Type::Array(Box::new(QualType::new(Type::Char)), ArraySize::Const(48)),
+                    &Type::Array(TyBox::new(QualType::new(Type::Char)), ArraySize::Const(48)),
                 );
                 // rdi = buf
                 self.gen_expr(&args[0], 7);
@@ -2297,7 +2297,7 @@ impl Codegen {
                                 col: 0,
                                 len: 0,
                             },
-                            ty: Type::Ptr(Box::new(arg.ty().into())),
+                            ty: Type::Ptr(TyBox::new(arg.ty().into())),
                         },
                         0,
                     );
@@ -2335,7 +2335,7 @@ impl Codegen {
                                 col: 0,
                                 len: 0,
                             },
-                            ty: Type::Ptr(Box::new(var_arg.ty().into())),
+                            ty: Type::Ptr(TyBox::new(var_arg.ty().into())),
                         },
                         0,
                     );
@@ -2423,7 +2423,7 @@ impl Codegen {
                                 col: 0,
                                 len: 0,
                             },
-                            ty: Type::Ptr(Box::new(var_arg.ty().into())),
+                            ty: Type::Ptr(TyBox::new(var_arg.ty().into())),
                         },
                         0,
                     );

@@ -7,6 +7,7 @@
 // 类型推导判据 (`infer_binop_type`/`store_pointee_ty`/`addr_of_ty`/`unary_result_ty`/
 //   `int_const_ty`) 在本文件唯一, 不要在 `rebuild.rs` 复制一份。
 
+use crate::ast::TyBox;
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{BinOp, Expr, QualType, Type, UnOp};
@@ -135,7 +136,7 @@ pub(super) fn infer_binop_type(op: &BinOp, l: &Expr, r: &Expr) -> Type {
         let is_ptr = |t: &Type| matches!(t, Type::Ptr(_) | Type::Array(_, _) | Type::Func(..));
         let decay = |t: &Type| -> Type {
             match t {
-                Type::Func(..) => Type::Ptr(Box::new(QualType::new(t.clone()))),
+                Type::Func(..) => Type::Ptr(TyBox::new(QualType::new(t.clone()))),
                 other => other.clone(),
             }
         };
@@ -221,13 +222,13 @@ pub(super) fn infer_binop_type(op: &BinOp, l: &Expr, r: &Expr) -> Type {
         let base = if rank(&li) >= rank(&ri) { li } else { ri };
         if is_ca || is_cb {
             // 任一侧复数: 结果恒复数 (C11 6.3.1.8p4)。
-            return Type::Complex(Box::new(QualType::new(base)));
+            return Type::Complex(TyBox::new(QualType::new(base)));
         }
         // 两侧皆为虚数 / 一边虚一边实。
         return match op {
             BinOp::Add | BinOp::Sub if is_ia && is_ib => {
                 // imag ± imag → imag
-                Type::Imaginary(Box::new(QualType::new(base)))
+                Type::Imaginary(TyBox::new(QualType::new(base)))
             },
             BinOp::Mul | BinOp::Div if is_ia && is_ib => {
                 // imag * imag → real (负); imag / imag → real
@@ -235,11 +236,11 @@ pub(super) fn infer_binop_type(op: &BinOp, l: &Expr, r: &Expr) -> Type {
             },
             BinOp::Add | BinOp::Sub => {
                 // real ± imag → complex
-                Type::Complex(Box::new(QualType::new(base)))
+                Type::Complex(TyBox::new(QualType::new(base)))
             },
             BinOp::Mul | BinOp::Div => {
                 // real * imag → imag; real / imag → imag
-                Type::Imaginary(Box::new(QualType::new(base)))
+                Type::Imaginary(TyBox::new(QualType::new(base)))
             },
             _ => base,
         };
@@ -355,7 +356,7 @@ fn fold_direct_named_access(addr: &Expr, want_ty: &Type, volatile: bool) -> Opti
 fn addr_of_ty(dest_ty: Option<&Type>) -> Type {
     match dest_ty {
         Some(t @ Type::Ptr(_)) => t.clone(),
-        _ => Type::Ptr(Box::new(QualType::new(Type::Void))),
+        _ => Type::Ptr(TyBox::new(QualType::new(Type::Void))),
     }
 }
 
@@ -546,7 +547,7 @@ pub(super) fn inst_to_expr_resolved(
                 ty: ty.clone(),
             }),
             span: sp.clone(),
-            ty: Type::Ptr(Box::new(crate::ast::QualType::new(ty.clone()))),
+            ty: Type::Ptr(TyBox::new(crate::ast::QualType::new(ty.clone()))),
         },
         InstKind::IndexStore {
             arr, idx, src, ty, ..
@@ -636,7 +637,7 @@ pub(super) fn inst_to_expr_resolved(
                     is_arrow: *is_arrow,
                 }),
                 span: sp.clone(),
-                ty: Type::Ptr(Box::new(crate::ast::QualType::new(ty.clone()))),
+                ty: Type::Ptr(TyBox::new(crate::ast::QualType::new(ty.clone()))),
             }
         },
         InstKind::MemberLoad {
@@ -764,7 +765,7 @@ pub(super) fn inst_to_expr_resolved(
                         ) {
                             if let Operand::SymAddr(..) | Operand::FnAddr(..) = o {
                                 let inner = resolve_operand(o, &fake_env, subst, func);
-                                let ty = Type::Ptr(Box::new(QualType::new(inner.ty())));
+                                let ty = Type::Ptr(TyBox::new(QualType::new(inner.ty())));
                                 return Expr::AddrOf {
                                     e: Box::new(inner),
                                     span: sp.clone(),
@@ -993,7 +994,7 @@ fn operand_to_expr(o: &Operand, env: &HashMap<String, SsaVar>, func: &Function) 
             // —— `u"ab"` 是 3 个 `char16_t` (6 字节), 按 `Array(Char, 6)` 建形会让
             // `u"ab"[1]` 取到第 2 个字节 (0) 而 g++ 给第 2 个码元 (98)。
             ty: Type::Array(
-                Box::new(QualType::new(elem.clone())),
+                TyBox::new(QualType::new(elem.clone())),
                 crate::ast::ArraySize::Const(d.len() / elem.size().max(1)),
             ),
         },
@@ -1011,7 +1012,7 @@ fn operand_to_expr(o: &Operand, env: &HashMap<String, SsaVar>, func: &Function) 
                 span: Span::point("ssa", 0, 0),
             },
             span: Span::point("ssa", 0, 0),
-            ty: Type::Ptr(Box::new(QualType::new(ty.clone()))),
+            ty: Type::Ptr(TyBox::new(QualType::new(ty.clone()))),
         },
         Operand::Void => Expr::Int {
             v: 0,
@@ -1124,7 +1125,7 @@ fn inst_to_expr(kind: &InstKind, env: &HashMap<String, SsaVar>, func: &Function)
                 ty: ty.clone(),
             }),
             span: sp.clone(),
-            ty: Type::Ptr(Box::new(crate::ast::QualType::new(ty.clone()))),
+            ty: Type::Ptr(TyBox::new(crate::ast::QualType::new(ty.clone()))),
         },
         InstKind::IndexStore {
             arr, idx, src, ty, ..
@@ -1192,7 +1193,7 @@ fn inst_to_expr(kind: &InstKind, env: &HashMap<String, SsaVar>, func: &Function)
                     is_arrow: *is_arrow,
                 }),
                 span: sp.clone(),
-                ty: Type::Ptr(Box::new(crate::ast::QualType::new(ty.clone()))),
+                ty: Type::Ptr(TyBox::new(crate::ast::QualType::new(ty.clone()))),
             }
         },
         InstKind::MemberLoad {

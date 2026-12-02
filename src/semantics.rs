@@ -4214,7 +4214,7 @@ pub mod cpu_isa {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::{Ident, QualType};
+    use crate::ast::{Ident, QualType, TyBox};
     use crate::diagnostics::Span;
 
     fn span() -> Span {
@@ -4257,7 +4257,7 @@ mod tests {
     fn d80_ident_pointer_is_already_value() {
         // `gp[i]` / `lp[i]`: id-expression 的 `*Load` 臂给出的就是指针值,
         // 再加载一次就是二次解引用。
-        let gp = ident("gp", Type::Ptr(Box::new(QualType::new(Type::Int))));
+        let gp = ident("gp", Type::Ptr(TyBox::new(QualType::new(Type::Int))));
         assert!(!needs_load_for_value(&gp, &loaded_global("gp")));
         let lp = desc(AddressBase::StackSlotLoad { offset: -16 }, ByteOffset::Constant(0));
         assert!(!needs_load_for_value(&gp, &lp));
@@ -4267,11 +4267,11 @@ mod tests {
     fn d80_deref_base_needs_load() {
         // D80 正主 `(*pp)[i]`: 基数是 `pp` 所指向的那个指针对象, 描述符是
         // 「它所在的地址」, 必须加载一次才拿到指针值。
-        let inner = ident("pp", Type::Ptr(Box::new(QualType::new(Type::Int))));
+        let inner = ident("pp", Type::Ptr(TyBox::new(QualType::new(Type::Int))));
         let expr = Expr::Deref {
             e: Box::new(inner),
             span: span(),
-            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+            ty: Type::Ptr(TyBox::new(QualType::new(Type::Int))),
         };
         let addr = desc(
             AddressBase::ExprAddr {
@@ -4294,7 +4294,7 @@ mod tests {
         // 数组字段不受影响：`expr.ty()` 不是 `Ptr`，第一道守卫就放它过去了。
         let hgp = ident(
             "ghp",
-            Type::Ptr(Box::new(QualType::new(Type::Struct(
+            Type::Ptr(TyBox::new(QualType::new(Type::Struct(
                 "H".into(),
                 Default::default(),
                 8,
@@ -4309,7 +4309,7 @@ mod tests {
                 span: span(),
             },
             span: span(),
-            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+            ty: Type::Ptr(TyBox::new(QualType::new(Type::Int))),
             is_arrow: true,
         };
         assert!(!needs_load_for_value(&expr, &loaded_global("ghp")));
@@ -4321,13 +4321,13 @@ mod tests {
         // `PointerValue`), 但那条臂说的是「元素所在的地址」, 外层仍要再加载。
         let gpp = ident(
             "gpp",
-            Type::Ptr(Box::new(QualType::new(Type::Ptr(Box::new(QualType::new(Type::Int)))))),
+            Type::Ptr(TyBox::new(QualType::new(Type::Ptr(TyBox::new(QualType::new(Type::Int)))))),
         );
         let inner = Expr::Index {
             arr: Box::new(gpp),
             idx: Box::new(ident("zero", Type::Int)),
             span: span(),
-            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+            ty: Type::Ptr(TyBox::new(QualType::new(Type::Int))),
         };
         let addr = desc(
             AddressBase::PointerValue {
@@ -4342,13 +4342,13 @@ mod tests {
     fn d80_pointer_rvalue_is_already_value() {
         // `(p + 1)[i]` / `f()[i]`: 非 lvalue 的指针 rvalue, 物化表达式即得值。
         let expr = Expr::PostInc {
-            e: Box::new(ident("p", Type::Ptr(Box::new(QualType::new(Type::Int))))),
+            e: Box::new(ident("p", Type::Ptr(TyBox::new(QualType::new(Type::Int))))),
             span: span(),
-            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+            ty: Type::Ptr(TyBox::new(QualType::new(Type::Int))),
         };
         let addr = desc(
             AddressBase::ComputedAddr {
-                expr: Box::new(ident("p", Type::Ptr(Box::new(QualType::new(Type::Int))))),
+                expr: Box::new(ident("p", Type::Ptr(TyBox::new(QualType::new(Type::Int))))),
             },
             ByteOffset::Constant(0),
         );
@@ -4359,11 +4359,11 @@ mod tests {
     fn d80_unknown_base_never_adds_load() {
         // 语义层给不出基址时必须原样交给后端退回旧路径 —— 本判据不得把
         // 「能编」的形状变成「编不过」, 也不得用占位地址补一次加载。
-        let inner = ident("q", Type::Ptr(Box::new(QualType::new(Type::Int))));
+        let inner = ident("q", Type::Ptr(TyBox::new(QualType::new(Type::Int))));
         let expr = Expr::Deref {
             e: Box::new(inner),
             span: span(),
-            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+            ty: Type::Ptr(TyBox::new(QualType::new(Type::Int))),
         };
         let addr = desc(AddressBase::Unknown, ByteOffset::Constant(0));
         assert!(!needs_load_for_value(&expr, &addr));
@@ -4372,7 +4372,8 @@ mod tests {
     #[test]
     fn d80_non_pointer_base_never_loads() {
         // 数组 / 聚合基数: 首元素地址即衰减后的指针值, 加载会把地址当数据读。
-        let arr = ident("ga", Type::Array(Box::new(QualType::new(Type::Int)), ArraySize::Const(4)));
+        let arr =
+            ident("ga", Type::Array(TyBox::new(QualType::new(Type::Int)), ArraySize::Const(4)));
         let addr = desc(
             AddressBase::GlobalSymbolAddr {
                 symbol_key: "ga".into(),
@@ -4382,14 +4383,14 @@ mod tests {
         assert!(!needs_load_for_value(&arr, &addr));
 
         // `(*row)[j]` (row: `int (*)[3]`): 基数是 `int[3]`, 同样不加载。
-        let row_ty = Type::Ptr(Box::new(QualType::new(Type::Array(
-            Box::new(QualType::new(Type::Int)),
+        let row_ty = Type::Ptr(TyBox::new(QualType::new(Type::Array(
+            TyBox::new(QualType::new(Type::Int)),
             ArraySize::Const(3),
         ))));
         let deref = Expr::Deref {
             e: Box::new(ident("row", row_ty)),
             span: span(),
-            ty: Type::Array(Box::new(QualType::new(Type::Int)), ArraySize::Const(3)),
+            ty: Type::Array(TyBox::new(QualType::new(Type::Int)), ArraySize::Const(3)),
         };
         let addr = desc(
             AddressBase::ExprAddr {
@@ -4407,11 +4408,11 @@ mod tests {
     fn d80_cast_passes_through_identity() {
         // `(int *)gp[i]` 这类括号强转不改变「基数就是那个对象」: Cast 在地址
         // 计算里是透传的, 恒等性判断也要跟着穿透。
-        let gp = ident("gp", Type::Ptr(Box::new(QualType::new(Type::Int))));
+        let gp = ident("gp", Type::Ptr(TyBox::new(QualType::new(Type::Int))));
         let cast_of_ident = Expr::Cast {
-            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+            ty: Type::Ptr(TyBox::new(QualType::new(Type::Int))),
             e: Box::new(Expr::Cast {
-                ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+                ty: Type::Ptr(TyBox::new(QualType::new(Type::Int))),
                 e: Box::new(gp),
                 span: span(),
             }),
@@ -4421,12 +4422,12 @@ mod tests {
         assert!(is_identity_lvalue(&cast_of_ident));
 
         let deref = Expr::Deref {
-            e: Box::new(ident("pp", Type::Ptr(Box::new(QualType::new(Type::Int))))),
+            e: Box::new(ident("pp", Type::Ptr(TyBox::new(QualType::new(Type::Int))))),
             span: span(),
-            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+            ty: Type::Ptr(TyBox::new(QualType::new(Type::Int))),
         };
         let cast_of_deref = Expr::Cast {
-            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+            ty: Type::Ptr(TyBox::new(QualType::new(Type::Int))),
             e: Box::new(deref),
             span: span(),
         };
@@ -4459,7 +4460,7 @@ mod tests {
 
     #[test]
     fn d80_value_address_wraps_only_non_identity() {
-        let ptr_ty = || Type::Ptr(Box::new(QualType::new(Type::Int)));
+        let ptr_ty = || Type::Ptr(TyBox::new(QualType::new(Type::Int)));
 
         // 恒等式: 原样返回 `GlobalSymbolLoad`, 一次加载都不补。
         let gp = ident("gp", ptr_ty());

@@ -7,6 +7,7 @@
 // 注: 这里的「入口」只负责把 AST 发射成 IR, 不代表它能把任意函数
 //   忠实表达 —— 无法表达时由 `bail` 让整个函数留在 AST 通道。
 
+use crate::ast::TyBox;
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{BinOp, Block, BlockItem, Case, Decl, Expr, FuncDecl, QualType, Stmt, Type};
@@ -238,7 +239,7 @@ impl Builder {
     /// `*(&sym) = v`, 后端按符号表解析 `sym` 并拿到真实对象宽度 —— 静态存储的
     /// 既有通路, 不新增形态。
     fn named_addr_operand(&mut self, name: &str, obj_ty: &Type, span: &Span) -> Operand {
-        let addr = self.fresh("naddr", Type::Ptr(Box::new(QualType::new(obj_ty.clone()))), span);
+        let addr = self.fresh("naddr", Type::Ptr(TyBox::new(QualType::new(obj_ty.clone()))), span);
         self.emit(Inst {
             dest: Some(addr.clone()),
             kind: InstKind::AddrOf {
@@ -444,11 +445,11 @@ impl Builder {
             other => other.clone(),
         };
         let (addr_obj_ty, addr_is_arrow) = if base_is_ptr {
-            (Type::Ptr(Box::new(QualType::new(pointee))), true)
+            (Type::Ptr(TyBox::new(QualType::new(pointee))), true)
         } else {
             (obj_ty.clone(), is_arrow)
         };
-        let ptr_ty = Type::Ptr(Box::new(QualType::new(f_ty.clone())));
+        let ptr_ty = Type::Ptr(TyBox::new(QualType::new(f_ty.clone())));
         let dest = target.unwrap_or_else(|| self.fresh("subaddr", ptr_ty, m_sp));
         self.emit(Inst {
             dest: Some(dest.clone()),
@@ -500,7 +501,7 @@ impl Builder {
             if matches!(row_ty, Type::Array(..) | Type::Struct(..) | Type::Union(..)) {
                 let base = self.lower_lvalue_base_addr(arr);
                 let i = self.lower_expr(idx);
-                let ptr_ty = Type::Ptr(Box::new(QualType::new(row_ty.clone())));
+                let ptr_ty = Type::Ptr(TyBox::new(QualType::new(row_ty.clone())));
                 let dest = self.fresh("idxaddr", ptr_ty, span);
                 self.emit(Inst {
                     dest: Some(dest.clone()),
@@ -635,7 +636,7 @@ impl Builder {
                 let addr_node = Expr::AddrOf {
                     e: Box::new(other.clone()),
                     span: span.clone(),
-                    ty: Type::Ptr(Box::new(QualType::new(other.ty()))),
+                    ty: Type::Ptr(TyBox::new(QualType::new(other.ty()))),
                 };
                 self.lower_expr(&addr_node)
             },
@@ -856,7 +857,7 @@ impl Builder {
                         }
                         let addr = self.fresh(
                             "vaddr",
-                            Type::Ptr(Box::new(QualType::new(ty.clone()))),
+                            Type::Ptr(TyBox::new(QualType::new(ty.clone()))),
                             span,
                         );
                         self.emit(Inst {
@@ -1016,7 +1017,7 @@ impl Builder {
                             let ro = self.lower_expr(r);
                             let addr = self.fresh(
                                 "vaddr",
-                                Type::Ptr(Box::new(QualType::new(var_ty.clone()))),
+                                Type::Ptr(TyBox::new(QualType::new(var_ty.clone()))),
                                 span,
                             );
                             self.emit(Inst {
@@ -1301,7 +1302,7 @@ impl Builder {
                     other => other.clone(),
                 };
                 let (member_obj_ty, member_is_arrow) = if base_is_ptr {
-                    (Type::Ptr(Box::new(QualType::new(pointee))), true)
+                    (Type::Ptr(TyBox::new(QualType::new(pointee))), true)
                 } else {
                     (obj_ty.clone(), *is_arrow)
                 };
@@ -1420,7 +1421,7 @@ impl Builder {
                     // 原样带出 `AddrOf` 节点自己的 `Ptr(pointee)` 就是对的。
                     let addr_ty = match ty {
                         Type::Ptr(_) => ty.clone(),
-                        _ => Type::Ptr(Box::new(QualType::new(Type::Void))),
+                        _ => Type::Ptr(TyBox::new(QualType::new(Type::Void))),
                     };
                     let dest = target.unwrap_or_else(|| self.fresh("addr", addr_ty, span));
                     self.emit(Inst {
@@ -1477,7 +1478,7 @@ impl Builder {
                 {
                     let a = self.lower_lvalue_base_addr(arr);
                     let i = self.lower_expr(idx);
-                    let ptr_ty = Type::Ptr(Box::new(QualType::new(elem_ty.clone())));
+                    let ptr_ty = Type::Ptr(TyBox::new(QualType::new(elem_ty.clone())));
                     let dest = target.unwrap_or_else(|| self.fresh("idxaddr", ptr_ty, isp));
                     self.emit(Inst {
                         dest: Some(dest.clone()),

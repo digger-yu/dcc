@@ -17,6 +17,7 @@ cd "$(dirname "$0")/.." || exit 2
 OUT=${OUT:-/tmp/dcc_alloc_sites}
 BIN=${BIN:-./target/release/dcc}
 MAXSZ=${DCC_SITE_MAX:-16}
+MINSZ=${DCC_SITE_MIN:-0}
 RATE=${DCC_SITE_RATE:-50}
 mkdir -p "$OUT"
 SO="$OUT/dcc_alloc_sites.so"
@@ -26,11 +27,12 @@ gcc -O2 -fPIC -shared -o "$SO" scripts/dcc_alloc_sites.c -ldl || {
     echo "缺 gcc，无法构建拦截器" >&2; exit 2; }
 
 : >"$RAW"
-DCC_SITE_OUT="$RAW" DCC_SITE_MAX="$MAXSZ" DCC_SITE_RATE="$RATE" \
+DCC_SITE_OUT="$RAW" DCC_SITE_MAX="$MAXSZ" DCC_SITE_MIN="$MINSZ" \
+    DCC_SITE_RATE="$RATE" \
     LD_PRELOAD="$SO" "$@" >/dev/null 2>&1
 rc=$?
 
-echo "=== 采样上限 ${MAXSZ}B  间隔 1/${RATE}  退出码 ${rc} ==="
+echo "=== 采样 ${MINSZ}..${MAXSZ}B  间隔 1/${RATE}  退出码 ${rc} ==="
 head -1 "$RAW"
 
 python3 - "$RAW" "$BIN" <<'PY'

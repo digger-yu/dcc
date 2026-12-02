@@ -482,7 +482,7 @@ enum D895Kind {
 }
 
 /// 枚举定义表项: (常量名, 值) 列表 + C23 可选底层类型
-type EnumDef = (Arc<Vec<(String, i64)>>, Option<Box<QualType>>);
+type EnumDef = (Arc<Vec<(String, i64)>>, Option<TyBox>);
 
 /// 分层作用域链: 替代每次块边界 clone 整个 HashMap 的高开销方案.
 /// 进入块时 push 空层, 退出时 pop; 查找从内向外搜索.
@@ -1503,14 +1503,14 @@ impl<'a> Parser<'a> {
             addr_space: q.addr_space,
         };
         match ty {
-            Type::Ptr(q) => Type::Ptr(Box::new(deep_q(q))),
-            Type::Array(q, n) => Type::Array(Box::new(deep_q(q)), n.clone()),
-            Type::Vector(q, n) => Type::Vector(Box::new(deep_q(q)), *n),
-            Type::Atomic(q) => Type::Atomic(Box::new(deep_q(q))),
-            Type::Complex(q) => Type::Complex(Box::new(deep_q(q))),
-            Type::Imaginary(q) => Type::Imaginary(Box::new(deep_q(q))),
+            Type::Ptr(q) => Type::Ptr(TyBox::new(deep_q(q))),
+            Type::Array(q, n) => Type::Array(TyBox::new(deep_q(q)), n.clone()),
+            Type::Vector(q, n) => Type::Vector(TyBox::new(deep_q(q)), *n),
+            Type::Atomic(q) => Type::Atomic(TyBox::new(deep_q(q))),
+            Type::Complex(q) => Type::Complex(TyBox::new(deep_q(q))),
+            Type::Imaginary(q) => Type::Imaginary(TyBox::new(deep_q(q))),
             Type::Func(ret, params) => {
-                Type::Func(Box::new(deep_q(ret)), params.iter().map(deep_q).collect())
+                Type::Func(TyBox::new(deep_q(ret)), params.iter().map(deep_q).collect())
             },
             other => self.resolve_type_latest(other),
         }
@@ -2313,7 +2313,7 @@ impl<'a> Parser<'a> {
         let mut ty = base?;
         while self.cur.kind == TokKind::Star {
             self.advance();
-            ty = Type::Ptr(Box::new(ty.into()));
+            ty = Type::Ptr(TyBox::new(ty.into()));
         }
         Some(ty)
     }
@@ -3484,7 +3484,7 @@ impl<'a> Parser<'a> {
 
     fn d851_stamp_implicit_callee(callee: &mut Expr) {
         if let Expr::Ident { ty, .. } = callee {
-            *ty = Type::Func(Box::new(Type::Int.into()), Vec::new());
+            *ty = Type::Func(TyBox::new(Type::Int.into()), Vec::new());
         }
     }
 
@@ -3527,7 +3527,7 @@ impl<'a> Parser<'a> {
                     | "__builtin_conjf"
                     | "__builtin_conjl"
             ) {
-                return Type::Complex(Box::new(if name.name.ends_with('l') {
+                return Type::Complex(TyBox::new(if name.name.ends_with('l') {
                     Type::LongDouble.into()
                 } else if name.name.ends_with('f') {
                     Type::Float.into()
@@ -3572,7 +3572,7 @@ impl<'a> Parser<'a> {
                         return t;
                     }
                     if matches!(&t, Type::Complex(_)) {
-                        return Type::Complex(Box::new(base.into()));
+                        return Type::Complex(TyBox::new(base.into()));
                     }
                     return base;
                 }
@@ -3619,7 +3619,7 @@ impl<'a> Parser<'a> {
                 "__builtin_cexpi" | "__builtin_cexpif" | "__builtin_cexpil" |
                 // __builtin_conj/conjf/conjl: 复数共轭, 返回同精度复数
                 "__builtin_conj" | "__builtin_conjf" | "__builtin_conjl" => {
-                    return Type::Complex(Box::new(
+                    return Type::Complex(TyBox::new(
                         if name.name.ends_with('l') { Type::LongDouble.into() }
                         else if name.name.ends_with('f') { Type::Float.into() }
                         else { Type::Double.into() }
@@ -3633,7 +3633,7 @@ impl<'a> Parser<'a> {
                 "__builtin_malloc" | "__builtin_calloc" | "__builtin_realloc" |
                 "__builtin_aligned_alloc" | "__builtin_assume_aligned" |
                 "__builtin_apply_args" | "__builtin_apply" | "__builtin_return" => {
-                    return Type::Ptr(Box::new(Type::Void.into()))
+                    return Type::Ptr(TyBox::new(Type::Void.into()))
                 }
                 // __builtin_imaxabs 返回 intmax_t（x86_64 即 long）
                 "__builtin_imaxabs" => return long_t(),
@@ -3698,14 +3698,14 @@ impl<'a> Parser<'a> {
                 "__builtin_mempcpy" |
                 "__builtin_return_address" | "__builtin_frame_address" |
                 "__builtin_dwarf_cfa" => {
-                    return Type::Ptr(Box::new(Type::Void.into()))
+                    return Type::Ptr(TyBox::new(Type::Void.into()))
                 }
                 // 返回 char* 的 builtin
                 "__builtin_strdup" | "__builtin_strndup" |
                 "__builtin_stpncpy" | "__builtin_strncat" | "__builtin_strncpy" |
                 "__builtin_strcat" |
                 "__builtin_strcpy" | "__builtin_stpcpy" => {
-                    return Type::Ptr(Box::new(Type::Char.into()))
+                    return Type::Ptr(TyBox::new(Type::Char.into()))
                 }
                 // 返回 void 的 builtin (无返回值, 不需要警告)
                 "__builtin_va_end" | "__builtin_clear_padding" |
@@ -3727,7 +3727,7 @@ impl<'a> Parser<'a> {
 
         match callee.ty() {
             Type::Func(ret, _) => ret.base.clone(),
-            Type::Ptr(inner) => match inner.base {
+            Type::Ptr(inner) => match inner.into_qt().base {
                 Type::Func(ret, _) => ret.base.clone(),
                 ref other => other.clone(),
             },
@@ -5244,10 +5244,10 @@ impl<'a> Parser<'a> {
                             return None;
                         }
                         let func_ty = Type::Func(
-                            Box::new(ty.into()),
+                            TyBox::new(ty.into()),
                             params.iter().map(|p| p.ty.clone().into()).collect(),
                         );
-                        let ptr_ty = Type::Ptr(Box::new(func_ty.into()));
+                        let ptr_ty = Type::Ptr(TyBox::new(func_ty.into()));
                         let sp = name.span.clone();
                         self.skip_post_decl_modifiers();
                         if !self.expect(TokKind::Semi, "';'") {
@@ -5286,7 +5286,7 @@ impl<'a> Parser<'a> {
                         return None;
                     }
                     let func_ty = Type::Func(
-                        Box::new(ty.into()),
+                        TyBox::new(ty.into()),
                         params.iter().map(|p| p.ty.clone().into()).collect(),
                     );
                     let sp = name.span.clone();
@@ -5377,7 +5377,7 @@ impl<'a> Parser<'a> {
                     };
                     // 内层函数返回类型是 ty (ret_type). 内层函数类型: Func(ty, inner_params).
                     let inner_func_ty = Type::Func(
-                        Box::new(ty.clone().into()),
+                        TyBox::new(ty.clone().into()),
                         inner_params.iter().map(|p| p.ty.clone().into()).collect(),
                     );
                     // 关闭外层 (* 的 )
@@ -5396,12 +5396,12 @@ impl<'a> Parser<'a> {
                         vec![]
                     };
                     // 外层函数返回类型是内层函数指针 (Ptr(inner_func_ty)).
-                    let inner_ptr_ty = Type::Ptr(Box::new(inner_func_ty.into()));
+                    let inner_ptr_ty = Type::Ptr(TyBox::new(inner_func_ty.into()));
                     let outer_func_ty = Type::Func(
-                        Box::new(inner_ptr_ty.into()),
+                        TyBox::new(inner_ptr_ty.into()),
                         outer_params.iter().map(|p| p.ty.clone().into()).collect(),
                     );
-                    let final_ty = Type::Ptr(Box::new(outer_func_ty.into()));
+                    let final_ty = Type::Ptr(TyBox::new(outer_func_ty.into()));
                     let sp = inner_name.span.clone();
                     self.skip_post_decl_modifiers();
                     if !self.expect(TokKind::Semi, "';'") {
@@ -5452,10 +5452,10 @@ impl<'a> Parser<'a> {
                         return None;
                     }
                     let func_ty = Type::Func(
-                        Box::new(ty.into()),
+                        TyBox::new(ty.into()),
                         params.iter().map(|p| p.ty.clone().into()).collect(),
                     );
-                    let ptr_ty = Type::Ptr(Box::new(func_ty.into()));
+                    let ptr_ty = Type::Ptr(TyBox::new(func_ty.into()));
                     let sp = name.span.clone();
                     // 函数指针 typedef 后的属性: typedef void (*entry_func)(void) __attribute__((noreturn));
                     self.skip_post_decl_modifiers();
@@ -5478,7 +5478,7 @@ impl<'a> Parser<'a> {
                     // 刚因为「先包指针再加数组后缀」的结合顺序错过一次，这里直接把
                     // 顺序写对：数组后缀**先**作用于基类型，再包一层指针。
                     let arr_ty = self.parse_array_suffix(ty);
-                    let ptr_ty = Type::Ptr(Box::new(arr_ty.into()));
+                    let ptr_ty = Type::Ptr(TyBox::new(arr_ty.into()));
                     let sp = name.span.clone();
                     self.skip_post_decl_modifiers();
                     if !self.expect(TokKind::Semi, "';'") {
@@ -5537,7 +5537,7 @@ impl<'a> Parser<'a> {
                     return None;
                 }
                 let func_ty = Type::Func(
-                    Box::new(ty.clone().into()),
+                    TyBox::new(ty.clone().into()),
                     params.iter().map(|p| p.ty.clone().into()).collect(),
                 );
                 // 函数 typedef 后的属性
@@ -5594,7 +5594,7 @@ impl<'a> Parser<'a> {
             let d869_flags = self.d869_take_dim_flags(arr_sizes.len());
             self.d869_note_unsized_element(&ty, &arr_sizes, &d869_flags, true);
             for sz in arr_sizes.into_iter().rev() {
-                ty = Type::Array(Box::new(ty.into()), sz);
+                ty = Type::Array(TyBox::new(ty.into()), sz);
             }
             self.d869_flush_ask(&name.name, &sp);
             // typedef 名称后的属性: 解析 __attribute__((vector_size(N), aligned(N), ...))
@@ -5619,7 +5619,7 @@ impl<'a> Parser<'a> {
                 if let Some(vsize) = attrs.vector_size {
                     let elem_size = ty.size().max(1);
                     let count = vsize / elem_size;
-                    ty = Type::Vector(Box::new(ty.into()), count);
+                    ty = Type::Vector(TyBox::new(ty.into()), count);
                 }
                 // 应用 mode 属性: 改变基类型的大小
                 if let Some(ref mode) = attrs.mode_name {
@@ -5676,7 +5676,7 @@ impl<'a> Parser<'a> {
                     if !self.expect(TokKind::RBracket, "']'") {
                         return None;
                     }
-                    decl_ty = Type::Array(Box::new(decl_ty.into()), arr_size);
+                    decl_ty = Type::Array(TyBox::new(decl_ty.into()), arr_size);
                 }
                 let next_name = self.parse_typedef_name()?;
                 let next_sp = next_name.span.clone();
@@ -6028,7 +6028,7 @@ impl<'a> Parser<'a> {
                 Decl::Func(f) if f.body.is_none() && !f.name.name.is_empty() => {
                     let (name, ret) = (f.name.clone(), f.ret_ty.clone());
                     let ty = Type::Func(
-                        Box::new(ret.into()),
+                        TyBox::new(ret.into()),
                         f.params.iter().map(|p| p.ty.clone().into()).collect(),
                     );
                     self.locals.remove(&name.name);
@@ -6446,7 +6446,7 @@ impl<'a> Parser<'a> {
                         arr_sizes.push(arr_size);
                     }
                     for sz in arr_sizes.into_iter().rev() {
-                        arr_ty = Type::Array(Box::new(arr_ty.into()), sz);
+                        arr_ty = Type::Array(TyBox::new(arr_ty.into()), sz);
                     }
                     if !self.expect(TokKind::RParen, "')'") {
                         return None;
@@ -6676,12 +6676,12 @@ impl<'a> Parser<'a> {
                             let fparams = self.parse_params().unwrap_or_default();
                             self.expect(TokKind::RParen, "')'");
                             decl_ty = Type::Func(
-                                Box::new(decl_ty.into()),
+                                TyBox::new(decl_ty.into()),
                                 fparams.iter().map(|p| p.ty.clone().into()).collect(),
                             );
                         }
                         for _ in 0..star_count {
-                            decl_ty = Type::Ptr(Box::new(decl_ty.into()));
+                            decl_ty = Type::Ptr(TyBox::new(decl_ty.into()));
                         }
                         if let Some(ref kr_name_str) = kr_name {
                             for p in &mut kr_params {
@@ -6798,7 +6798,7 @@ impl<'a> Parser<'a> {
             self.d919_written_ret_quals
                 .insert(name_for_decl.name.to_string(), d919_ret_q);
             let func_ty = Type::Func(
-                Box::new(ty.clone().into()),
+                TyBox::new(ty.clone().into()),
                 params.iter().map(|p| p.ty.clone().into()).collect(),
             );
             // 🔴 `D1020` 读者①（名字直接带参数表那一臂）：后面**又跟一枚参数表** ⇒ 建出来的
@@ -7252,7 +7252,7 @@ impl<'a> Parser<'a> {
             let d869_flags = self.d869_take_dim_flags(arr_sizes.len());
             self.d869_note_unsized_element(&arr_ty, &arr_sizes, &d869_flags, true);
             for sz in arr_sizes.into_iter().rev() {
-                arr_ty = Type::Array(Box::new(arr_ty.into()), sz);
+                arr_ty = Type::Array(TyBox::new(arr_ty.into()), sz);
             }
             self.d869_flush_ask(&name_for_decl.name, &sp);
             let mut arr_attrs = pre_attrs.clone();
@@ -7746,7 +7746,7 @@ impl<'a> Parser<'a> {
         variadic: bool,
     ) -> Option<Vec<Decl>> {
         let func_ty = Type::Func(
-            Box::new(ret_ty.clone().into()),
+            TyBox::new(ret_ty.clone().into()),
             params.iter().map(|p| p.ty.clone().into()).collect(),
         );
         attrs.merge(self.parse_attributes());
@@ -7934,7 +7934,7 @@ impl<'a> Parser<'a> {
 
         let mut current_ty = ty.clone();
         for _ in 0..extra_stars {
-            current_ty = Type::Ptr(Box::new(current_ty.into()));
+            current_ty = Type::Ptr(TyBox::new(current_ty.into()));
         }
         if self.cur.kind != TokKind::RParen {
             self.err_here(
@@ -7972,9 +7972,9 @@ impl<'a> Parser<'a> {
             let d869_flags = self.d869_take_dim_flags(array_sizes.len());
             self.d869_note_unsized_element(&base, &array_sizes, &d869_flags, true);
             for sz in array_sizes.into_iter().rev() {
-                base = Type::Array(Box::new(base.into()), sz);
+                base = Type::Array(TyBox::new(base.into()), sz);
             }
-            current_ty = Type::Ptr(Box::new(base.into()));
+            current_ty = Type::Ptr(TyBox::new(base.into()));
             self.d869_flush_ask(&name.name, &name.span);
         }
 
@@ -8021,15 +8021,15 @@ impl<'a> Parser<'a> {
         }
         let mut final_ty = current_ty.clone();
         if let Some(ps) = outer_params {
-            final_ty = Type::Func(Box::new(final_ty.into()), qparams(ps));
+            final_ty = Type::Func(TyBox::new(final_ty.into()), qparams(ps));
         }
         for i in (0..=layer_count).rev() {
             if i < layer_count {
                 if let Some(ps) = layer_params.get(i).cloned().flatten() {
-                    final_ty = Type::Func(Box::new(final_ty.into()), qparams(ps));
+                    final_ty = Type::Func(TyBox::new(final_ty.into()), qparams(ps));
                 }
             }
-            final_ty = Type::Ptr(Box::new(final_ty.into()));
+            final_ty = Type::Ptr(TyBox::new(final_ty.into()));
         }
 
         if let Some(ps) = d1007_group_params.as_ref() {
@@ -8167,7 +8167,8 @@ impl<'a> Parser<'a> {
         let mut d1007_outer_params: Option<Vec<Param>> = None;
         if let Some(ps) = d1007_group_params.clone() {
             d1007_base_ty = Some(ty.clone());
-            ty = Type::Func(Box::new(ty.into()), ps.iter().map(|p| p.ty.clone().into()).collect());
+            ty =
+                Type::Func(TyBox::new(ty.into()), ps.iter().map(|p| p.ty.clone().into()).collect());
             // 🔴 `D1020` 读者②（组里那枚名字那一臂）：组的参数表之后**紧跟第二枚 `(`**（不是 `)`）
             // ⇒ 这一枚名字建出来的返回值位是函数。实测 `int (*(g(void))(int));` 宿主 1:8 点组里的
             // `g`；而 `int (*(f(void)))(void)` 那一形组后紧跟 `)` ⇒ 合法（🟢 `D1007` 正面），不许问。
@@ -8206,14 +8207,14 @@ impl<'a> Parser<'a> {
                 let d869_flags = self.d869_take_dim_flags(array_sizes.len());
                 self.d869_note_unsized_element(&base, &array_sizes, &d869_flags, true);
                 for sz in array_sizes.into_iter().rev() {
-                    base = Type::Array(Box::new(base.into()), sz);
+                    base = Type::Array(TyBox::new(base.into()), sz);
                 }
                 // extra_stars 属于被指向类型层面
                 for _ in 0..extra_stars {
-                    base = Type::Ptr(Box::new(base.into()));
+                    base = Type::Ptr(TyBox::new(base.into()));
                 }
                 // 包裹指针: (*name) 中的 * 表示结果是 Ptr(...)
-                Type::Ptr(Box::new(base.into()))
+                Type::Ptr(TyBox::new(base.into()))
             } else {
                 ty.clone()
             };
@@ -8228,14 +8229,14 @@ impl<'a> Parser<'a> {
                 d1007_outer_params = Some(params.clone());
                 self.expect(TokKind::RParen, "')'");
                 let func_ty = Type::Func(
-                    Box::new(decl_ty.clone().into()),
+                    TyBox::new(decl_ty.clone().into()),
                     params.iter().map(|p| p.ty.clone().into()).collect(),
                 );
-                decl_ty = Type::Ptr(Box::new(func_ty.into()));
+                decl_ty = Type::Ptr(TyBox::new(func_ty.into()));
             }
             // 额外的 * 层: (**fn5) 中的第二个 * 添加额外的指针层
             for _ in 0..extra_stars {
-                decl_ty = Type::Ptr(Box::new(decl_ty.into()));
+                decl_ty = Type::Ptr(TyBox::new(decl_ty.into()));
             }
             // 🔴 `D1007` 第二臂：组里有参数表 ⇒ 这枚名字是**函数**；后面是 `{` 就是函数
             // 定义（不是函数指针对象声明）。旧路径在这里把 f 注册成 `Decl::Var` ⇒ 遇到
@@ -8247,15 +8248,15 @@ impl<'a> Parser<'a> {
                     // (`C2`/`C5`/`C10`/`C13` 四档实测)。此刻 decl_ty / 外层参数表
                     // 描述的是「指向被指函数的指针」= f 的返回类型。
                     let ret_ty = if let Some(op) = d1007_outer_params.as_ref() {
-                        Type::Ptr(Box::new(
+                        Type::Ptr(TyBox::new(
                             Type::Func(
-                                Box::new(base.clone().into()),
+                                TyBox::new(base.clone().into()),
                                 op.iter().map(|p| p.ty.clone().into()).collect(),
                             )
                             .into(),
                         ))
                     } else {
-                        Type::Ptr(Box::new(base.clone().into()))
+                        Type::Ptr(TyBox::new(base.clone().into()))
                     };
                     return self.d1007_finish_group_def(
                         name,
@@ -8269,7 +8270,7 @@ impl<'a> Parser<'a> {
             }
             // 名字自带的数组后缀: (*(name[N]))[M] 的 `name[N]` 是最外层
             for sz in std::mem::take(&mut name_array_dims).into_iter().rev() {
-                decl_ty = Type::Array(Box::new(decl_ty.into()), sz);
+                decl_ty = Type::Array(TyBox::new(decl_ty.into()), sz);
             }
             // 注册变量
             self.locals.insert(name.name.to_string(), decl_ty.clone());
@@ -8383,16 +8384,16 @@ impl<'a> Parser<'a> {
                 // 实测（与 gcc 对拍）：`int *(*f(int init))(void) { val = init; … }`
                 // gcc rc=0、dcc rc=1（修前旧二进制也是 rc=1）。
                 let pointed_func = Type::Func(
-                    Box::new(ty.clone().into()),
+                    TyBox::new(ty.clone().into()),
                     outer_params.iter().map(|p| p.ty.clone().into()).collect(),
                 );
-                let ret_ty = Type::Ptr(Box::new(pointed_func.into()));
+                let ret_ty = Type::Ptr(TyBox::new(pointed_func.into()));
                 // `f` 自己的类型也要登进 globals：只有一层参数表那条分支会做这件事
                 // （见下面 `(*name(params))` 那一支），两支不对称的话，函数名被当值用
                 // 时（`(void)make_fnptr;`）解析器认不出它是个函数，只能退到
                 // `var_offset` 的兜底路径——给一个函数分配**对象**栈槽。
                 let self_func_ty = Type::Func(
-                    Box::new(ret_ty.clone().into()),
+                    TyBox::new(ret_ty.clone().into()),
                     inner_params.iter().map(|p| p.ty.clone().into()).collect(),
                 );
                 if !self.in_function {
@@ -8532,9 +8533,9 @@ impl<'a> Parser<'a> {
             } else {
                 ty.clone()
             };
-            let ptr_ty = Type::Ptr(Box::new(ret_base.into()));
+            let ptr_ty = Type::Ptr(TyBox::new(ret_base.into()));
             let func_ty = Type::Func(
-                Box::new(ptr_ty.clone().into()),
+                TyBox::new(ptr_ty.clone().into()),
                 inner_params.iter().map(|p| p.ty.clone().into()).collect(),
             );
             attrs.merge(self.parse_attributes());
@@ -8716,14 +8717,14 @@ impl<'a> Parser<'a> {
                 return None;
             }
             let func_ty = Type::Func(
-                Box::new(ty.clone().into()),
+                TyBox::new(ty.clone().into()),
                 params.iter().map(|p| p.ty.clone().into()).collect(),
             );
-            let mut ptr_ty = Type::Ptr(Box::new(func_ty.into()));
+            let mut ptr_ty = Type::Ptr(TyBox::new(func_ty.into()));
             let d869_flags = self.d869_take_dim_flags(array_sizes.len());
             self.d869_note_unsized_element(&ptr_ty, &array_sizes, &d869_flags, true);
             for sz in array_sizes.into_iter().rev() {
-                ptr_ty = Type::Array(Box::new(ptr_ty.into()), sz);
+                ptr_ty = Type::Array(TyBox::new(ptr_ty.into()), sz);
             }
             // 🔴 `D869` 读者（函数指针数组那一臂）：同上，两句落名子位。
             if self.d869_pending.is_some() {
@@ -8793,18 +8794,18 @@ impl<'a> Parser<'a> {
             let d869_flags = self.d869_take_dim_flags(outer_array_sizes.len());
             self.d869_note_unsized_element(&inner_ty, &outer_array_sizes, &d869_flags, true);
             for sz in outer_array_sizes.into_iter().rev() {
-                inner_ty = Type::Array(Box::new(inner_ty.into()), sz);
+                inner_ty = Type::Array(TyBox::new(inner_ty.into()), sz);
             }
             // 然后构造指针类型: Ptr(inner_array)
-            Type::Ptr(Box::new(inner_ty.into()))
+            Type::Ptr(TyBox::new(inner_ty.into()))
         } else {
-            Type::Ptr(Box::new(ty.into()))
+            Type::Ptr(TyBox::new(ty.into()))
         };
         // 括号**内**的维度（`int (*ap[])[2]` 里那个 `[]`）说的是“ap 本身是数组”，必须套
         // 在 Ptr 外面。旧实现把它丢了，ap 被当成一个指针：`sizeof(ap)/sizeof(ap[0])` 得 1
         // 而不是 2，从第 2 个元素起读到的是相邻内存。
         for sz in array_sizes.into_iter().rev() {
-            ptr_ty = Type::Array(Box::new(ptr_ty.into()), sz);
+            ptr_ty = Type::Array(TyBox::new(ptr_ty.into()), sz);
         }
         let init = if self.cur.kind == TokKind::Assign {
             self.advance();
@@ -9505,7 +9506,7 @@ impl<'a> Parser<'a> {
                 self.d869_pending = Some((spelling, named));
                 return;
             }
-            cur = Type::Array(Box::new(cur.into()), sz.clone());
+            cur = Type::Array(TyBox::new(cur.into()), sz.clone());
             elem_unsized = *w;
         }
     }
@@ -10674,8 +10675,8 @@ impl<'a> Parser<'a> {
             addr_space: q.addr_space,
         };
         match ty {
-            Type::Ptr(q) => Type::Ptr(Box::new(strip(q))),
-            Type::Array(q, n) => Type::Array(Box::new(strip(q)), n.clone()),
+            Type::Ptr(q) => Type::Ptr(TyBox::new(strip(q))),
+            Type::Array(q, n) => Type::Array(TyBox::new(strip(q)), n.clone()),
             other => other.clone(),
         }
     }
@@ -11289,7 +11290,7 @@ impl<'a> Parser<'a> {
             },
             Decl::Func(f) => {
                 let ty = Type::Func(
-                    Box::new(f.ret_ty.clone().into()),
+                    TyBox::new(f.ret_ty.clone().into()),
                     f.params.iter().map(|p| p.ty.clone().into()).collect(),
                 );
                 let asked = self.d896_ask_conflicting(
@@ -12664,8 +12665,8 @@ impl<'a> Parser<'a> {
         }
         let agg = if arrow {
             match base.ty() {
-                Type::Ptr(inner) => inner.base,
-                Type::Array(elem, _) => elem.base,
+                Type::Ptr(inner) => inner.into_qt().base,
+                Type::Array(elem, _) => elem.into_qt().base,
                 // 函数名先衰减成一枚指针 ⇒ 取成员问的是函数本身，gcc 交的就是上面那一句
                 // （实测 `.work_tmp/st_d753/b/d1.sh` T33：`int f(void); int v = f->a;`）
                 f @ Type::Func(..) => f,
@@ -12781,7 +12782,7 @@ impl<'a> Parser<'a> {
             },
             Decl::Func(f) => {
                 let ty = Type::Func(
-                    Box::new(f.ret_ty.clone().into()),
+                    TyBox::new(f.ret_ty.clone().into()),
                     f.params.iter().map(|p| p.ty.clone().into()).collect(),
                 );
                 let spelling = self.d895_type_spelling(&ty);
@@ -13897,7 +13898,7 @@ impl<'a> Parser<'a> {
         let ty = if let Some(vsize) = self.decl_attrs.vector_size.take() {
             let elem_size = ty.size().max(1);
             let count = vsize / elem_size;
-            Type::Vector(Box::new(ty.into()), count)
+            Type::Vector(TyBox::new(ty.into()), count)
         } else {
             ty
         };
@@ -13993,10 +13994,10 @@ impl<'a> Parser<'a> {
             // `parse_array_suffix` 就看不到 `[` 了，不会重复包裹。
             if self.cur.kind == TokKind::LBracket {
                 let arr_ty = self.parse_array_suffix(ty);
-                return Type::Ptr(Box::new(arr_ty.into()));
+                return Type::Ptr(TyBox::new(arr_ty.into()));
             }
             // 可能只是指针抽象 `(*)`
-            ty = Type::Ptr(Box::new(ty.into()));
+            ty = Type::Ptr(TyBox::new(ty.into()));
             return ty;
         }
         self.advance(); // (
@@ -14005,8 +14006,8 @@ impl<'a> Parser<'a> {
             self.advance();
         }
         let func_ty =
-            Type::Func(Box::new(ty.into()), params.iter().map(|p| p.ty.clone().into()).collect());
-        ty = Type::Ptr(Box::new(func_ty.into()));
+            Type::Func(TyBox::new(ty.into()), params.iter().map(|p| p.ty.clone().into()).collect());
+        ty = Type::Ptr(TyBox::new(func_ty.into()));
         // 可能后面还有函数指针后缀
         self.try_parse_abstract_func_ptr(ty)
     }
@@ -14062,7 +14063,7 @@ impl<'a> Parser<'a> {
         // （**无名**那一旗：类型名这一支的 declarator 手上没有名字 ⇒ 伴句走没有名子那一臂）
         self.d869_note_unsized_element(&ty, &arr_sizes, &d869_flags, false);
         for sz in arr_sizes.into_iter().rev() {
-            ty = Type::Array(Box::new(ty.into()), sz);
+            ty = Type::Array(TyBox::new(ty.into()), sz);
         }
         ty
     }
@@ -14295,7 +14296,7 @@ impl<'a> Parser<'a> {
                         if self.cur.kind == TokKind::RParen {
                             self.advance();
                         }
-                        let ty = Type::Atomic(Box::new(inner?.into()));
+                        let ty = Type::Atomic(TyBox::new(inner?.into()));
                         self.d942_drain_auto_type_after_eaten(
                             true,
                             is_unsigned || pre_unsigned,
@@ -14619,7 +14620,7 @@ impl<'a> Parser<'a> {
                         false,
                     );
                     base = Some(Type::Array(
-                        Box::new(va_struct.into()),
+                        TyBox::new(va_struct.into()),
                         ArraySize::Const(shape.array_len),
                     ));
                 },
@@ -15105,7 +15106,7 @@ impl<'a> Parser<'a> {
             }
             // C23 底层类型: enum E : unsigned char { ... }
             // 仅允许整数类型说明符; packed 属性后续编码为 Some(SChar)
-            let mut under_ty: Option<Box<QualType>> = None;
+            let mut under_ty: Option<TyBox> = None;
             if self.cur.kind == TokKind::Colon {
                 self.advance();
                 let mut uns = false;
@@ -15160,7 +15161,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 if let Some(bits) = bitint_w {
-                    under_ty = Some(Box::new(
+                    under_ty = Some(TyBox::new(
                         Type::BitInt {
                             bits,
                             unsigned: uns,
@@ -15168,7 +15169,7 @@ impl<'a> Parser<'a> {
                         .into(),
                     ));
                 } else if b.is_some() || uns || lng > 0 || shrt {
-                    under_ty = Some(Box::new(
+                    under_ty = Some(TyBox::new(
                         Self::d904_keep_signed_spelling(
                             self.resolve_base(b, uns, lng, shrt),
                             d904_signed,
@@ -15219,7 +15220,7 @@ impl<'a> Parser<'a> {
                 self.decl_attrs.merge(post_enum_attrs);
                 // packed 属性优先: 编码为 1 字节有符号 (与旧行为一致)
                 let under = if enum_packed {
-                    Some(Box::new(Type::SChar.into()))
+                    Some(TyBox::new(Type::SChar.into()))
                 } else {
                     under_ty.clone()
                 };
@@ -15813,7 +15814,7 @@ impl<'a> Parser<'a> {
                 ty
             };
             let ty = if is_complex {
-                Type::Complex(Box::new(ty.into()))
+                Type::Complex(TyBox::new(ty.into()))
             } else if is_imaginary {
                 // C99 6.2.5p11: _Imaginary 仅可与浮点类型组合
                 if !matches!(ty, Type::Float | Type::Double | Type::LongDouble) {
@@ -15823,7 +15824,7 @@ impl<'a> Parser<'a> {
                         Some("use _Imaginary float, _Imaginary double, or _Imaginary long double"),
                     );
                 }
-                Type::Imaginary(Box::new(ty.into()))
+                Type::Imaginary(TyBox::new(ty.into()))
             } else {
                 ty
             };
@@ -16095,9 +16096,9 @@ impl<'a> Parser<'a> {
                 self.spec_addr_space = AddrSpace::None;
                 let mut qt = QualType::with_addr_space(ty, addr_space);
                 qt.quals = d903_inner;
-                ty = Type::Ptr(Box::new(qt));
+                ty = Type::Ptr(TyBox::new(qt));
             } else {
-                ty = Type::Ptr(Box::new(QualType::with_quals(ty, d903_inner)));
+                ty = Type::Ptr(TyBox::new(QualType::with_quals(ty, d903_inner)));
             }
             // 若后面还有下一层 *, 刚收集的限定符属于当前这个中间指针,
             // 不应传染到外层变量. 清空 decl_quals, 让下一层 * 的限定符从干净状态累加.
@@ -16156,7 +16157,7 @@ impl<'a> Parser<'a> {
                 quals: if first_star { inner_quals } else { trailing_quals },
                 addr_space,
             };
-            ty = Type::Ptr(Box::new(inner));
+            ty = Type::Ptr(TyBox::new(inner));
             // 本条 * 之后的限定符：先清空，skip_ptr_qualifiers 才只装本条
             // 量（它是累加语义）。
             self.decl_quals = QualifierFlags::NONE;
@@ -16232,7 +16233,7 @@ impl<'a> Parser<'a> {
                 if self.cur.kind == TokKind::RParen {
                     self.advance();
                 }
-                return Type::Vector(Box::new(ty.into()), count);
+                return Type::Vector(TyBox::new(ty.into()), count);
             }
         }
         // 非 vector_size 属性: 恢复状态, 保留给后续解析
@@ -16320,19 +16321,19 @@ impl<'a> Parser<'a> {
                     }
                     // 内层返回类型就是 inner_ty (Ptr(Func(...)) 即函数指针)
                     let func_ty = Type::Func(
-                        Box::new(inner_ty.clone().into()),
+                        TyBox::new(inner_ty.clone().into()),
                         params.iter().map(|p| p.ty.clone().into()).collect(),
                     );
                     // 按 ptr_depth 包裹指针
                     let mut wrapped: Type = func_ty;
                     for _ in 0..ptr_depth {
-                        wrapped = Type::Ptr(Box::new(wrapped.into()));
+                        wrapped = Type::Ptr(TyBox::new(wrapped.into()));
                     }
                     wrapped
                 } else {
                     let mut wrapped: Type = inner_ty;
                     for _ in 1..ptr_depth {
-                        wrapped = Type::Ptr(Box::new(wrapped.into()));
+                        wrapped = Type::Ptr(TyBox::new(wrapped.into()));
                     }
                     wrapped
                 };
@@ -16436,18 +16437,18 @@ impl<'a> Parser<'a> {
                     self.advance();
                 }
                 let func_ty = Type::Func(
-                    Box::new(spec.into()),
+                    TyBox::new(spec.into()),
                     params.iter().map(|p| p.ty.clone().into()).collect(),
                 );
                 // 按 ptr_depth 包裹指针: (**name)(params) -> Ptr(Ptr(Func(...)))
                 let mut ty: Type = func_ty;
                 for _ in 0..ptr_depth {
-                    ty = Type::Ptr(Box::new(ty.into()));
+                    ty = Type::Ptr(TyBox::new(ty.into()));
                 }
                 let d869_flags = self.d869_take_dim_flags(array_sizes.len());
                 self.d869_note_unsized_element(&ty, &array_sizes, &d869_flags, true);
                 for sz in array_sizes.into_iter().rev() {
-                    ty = Type::Array(Box::new(ty.into()), sz);
+                    ty = Type::Array(TyBox::new(ty.into()), sz);
                 }
                 ty
             } else {
@@ -16464,30 +16465,30 @@ impl<'a> Parser<'a> {
                         true,
                     );
                     for sz in outer_array_sizes.into_iter().rev() {
-                        inner_ty = Type::Array(Box::new(inner_ty.into()), sz);
+                        inner_ty = Type::Array(TyBox::new(inner_ty.into()), sz);
                     }
                     // 然后构造指针类型: Ptr(inner_array)
-                    let mut ty = Type::Ptr(Box::new(inner_ty.into()));
+                    let mut ty = Type::Ptr(TyBox::new(inner_ty.into()));
                     // 最后处理 (*name[N]) 形式的内层数组
                     let d869_flags = self.d869_take_dim_flags(array_sizes.len());
                     self.d869_note_unsized_element(&ty, &array_sizes, &d869_flags, true);
                     for sz in array_sizes.into_iter().rev() {
-                        ty = Type::Array(Box::new(ty.into()), sz);
+                        ty = Type::Array(TyBox::new(ty.into()), sz);
                     }
                     ty
                 } else {
-                    let mut ty = Type::Ptr(Box::new(spec.into()));
+                    let mut ty = Type::Ptr(TyBox::new(spec.into()));
                     let d869_flags = self.d869_take_dim_flags(array_sizes.len());
                     self.d869_note_unsized_element(&ty, &array_sizes, &d869_flags, true);
                     for sz in array_sizes.into_iter().rev() {
-                        ty = Type::Array(Box::new(ty.into()), sz);
+                        ty = Type::Array(TyBox::new(ty.into()), sz);
                     }
                     ty
                 }
             };
             // 名字数组是声明符最外层: (*(name[N]))[M] 的 `name[N]`
             for sz in name_array_dims.into_iter().rev() {
-                ty = Type::Array(Box::new(ty.into()), sz);
+                ty = Type::Array(TyBox::new(ty.into()), sz);
             }
             (ty, nm.to_string())
         } else {
@@ -16536,12 +16537,12 @@ impl<'a> Parser<'a> {
                         }
                         // 外层函数返回值就是内层函数指针 (inner_ty)
                         let func_ty = Type::Func(
-                            Box::new(inner_ty.into()),
+                            TyBox::new(inner_ty.into()),
                             params.iter().map(|p| p.ty.clone().into()).collect(),
                         );
-                        ty = Type::Ptr(Box::new(func_ty.into()));
+                        ty = Type::Ptr(TyBox::new(func_ty.into()));
                     } else {
-                        ty = Type::Ptr(Box::new(inner_ty.into()));
+                        ty = Type::Ptr(TyBox::new(inner_ty.into()));
                     }
                     return (ty, nm.to_string());
                 }
@@ -16563,12 +16564,12 @@ impl<'a> Parser<'a> {
                         self.advance();
                     }
                     let func_ty = Type::Func(
-                        Box::new(ty.into()),
+                        TyBox::new(ty.into()),
                         params.iter().map(|p| p.ty.clone().into()).collect(),
                     );
-                    ty = Type::Ptr(Box::new(func_ty.into()));
+                    ty = Type::Ptr(TyBox::new(func_ty.into()));
                 } else {
-                    ty = Type::Ptr(Box::new(ty.into()));
+                    ty = Type::Ptr(TyBox::new(ty.into()));
                 }
                 return (ty, nm.to_string());
             }
@@ -16613,7 +16614,7 @@ impl<'a> Parser<'a> {
                     self.advance();
                 }
                 for sz in inner_dims.into_iter().rev() {
-                    ty = Type::Array(Box::new(ty.into()), sz);
+                    ty = Type::Array(TyBox::new(ty.into()), sz);
                 }
                 // 括号后的尾随维 (`T (a[4])[5]` 这类极少见形态): 叠在外层。
                 let mut outer_dims = Vec::new();
@@ -16640,7 +16641,7 @@ impl<'a> Parser<'a> {
                     outer_dims.push(arr_size);
                 }
                 for sz in outer_dims.into_iter().rev() {
-                    ty = Type::Array(Box::new(ty.into()), sz);
+                    ty = Type::Array(TyBox::new(ty.into()), sz);
                 }
                 return (ty, nm.to_string());
             }
@@ -16699,10 +16700,10 @@ impl<'a> Parser<'a> {
                     self.field_fn_declarator = Some((nm.to_string(), sp));
                 }
                 let func_ty = Type::Func(
-                    Box::new(ty.into()),
+                    TyBox::new(ty.into()),
                     params.iter().map(|p| p.ty.clone().into()).collect(),
                 );
-                ty = Type::Ptr(Box::new(func_ty.into()));
+                ty = Type::Ptr(TyBox::new(func_ty.into()));
             }
             (ty, nm.to_string())
         }
@@ -16976,7 +16977,7 @@ impl<'a> Parser<'a> {
                     let d869_flags = self.d869_take_dim_flags(arr_sizes.len());
                     self.d869_note_unsized_element(&arr_ty, &arr_sizes, &d869_flags, true);
                     for sz in arr_sizes.into_iter().rev() {
-                        arr_ty = Type::Array(Box::new(arr_ty.into()), sz);
+                        arr_ty = Type::Array(TyBox::new(arr_ty.into()), sz);
                     }
                     arr_ty
                 };
@@ -17575,7 +17576,7 @@ impl<'a> Parser<'a> {
             return None;
         };
         for _ in 0..stars {
-            cur_ty = Type::Ptr(Box::new(cur_ty.into()));
+            cur_ty = Type::Ptr(TyBox::new(cur_ty.into()));
         }
         // 关闭本层括号
         if !self.expect(TokKind::RParen, "')'") {
@@ -17602,10 +17603,10 @@ impl<'a> Parser<'a> {
                     return None;
                 }
                 let func_ty = Type::Func(
-                    Box::new(cur_ty.into()),
+                    TyBox::new(cur_ty.into()),
                     params.iter().map(|p| p.ty.clone().into()).collect(),
                 );
-                cur_ty = Type::Ptr(Box::new(func_ty.into()));
+                cur_ty = Type::Ptr(TyBox::new(func_ty.into()));
                 self.skip_attributes();
                 continue;
             }
@@ -17894,12 +17895,12 @@ impl<'a> Parser<'a> {
                         return None;
                     }
                     let func_ty = Type::Func(
-                        Box::new(ty.into()),
+                        TyBox::new(ty.into()),
                         inner_params.iter().map(|p| p.ty.clone().into()).collect(),
                     );
                     let mut wrapped: Type = func_ty;
                     for _ in 0..ptr_depth {
-                        wrapped = Type::Ptr(Box::new(wrapped.into()));
+                        wrapped = Type::Ptr(TyBox::new(wrapped.into()));
                     }
                     ty = wrapped;
                 }
@@ -17913,13 +17914,13 @@ impl<'a> Parser<'a> {
                         return None;
                     }
                     let func_ty = Type::Func(
-                        Box::new(ty.into()),
+                        TyBox::new(ty.into()),
                         inner_params.iter().map(|p| p.ty.clone().into()).collect(),
                     );
                     // 按指针深度包裹: (**name)(params) -> Ptr(Ptr(Func(...)))
                     let mut wrapped: Type = func_ty;
                     for _ in 0..ptr_depth {
-                        wrapped = Type::Ptr(Box::new(wrapped.into()));
+                        wrapped = Type::Ptr(TyBox::new(wrapped.into()));
                     }
                     ty = wrapped;
                 } else if self.cur.kind == TokKind::LBracket {
@@ -17938,14 +17939,14 @@ impl<'a> Parser<'a> {
                     let arr_ty = self.parse_array_suffix(ty);
                     let mut wrapped: Type = arr_ty;
                     for _ in 0..ptr_depth {
-                        wrapped = Type::Ptr(Box::new(wrapped.into()));
+                        wrapped = Type::Ptr(TyBox::new(wrapped.into()));
                     }
                     ty = wrapped;
                 } else {
                     // 无后续 (params): 只是多级指针, 不是函数指针
                     let mut wrapped: Type = ty;
                     for _ in 0..ptr_depth {
-                        wrapped = Type::Ptr(Box::new(wrapped.into()));
+                        wrapped = Type::Ptr(TyBox::new(wrapped.into()));
                     }
                     ty = wrapped;
                 }
@@ -17955,7 +17956,7 @@ impl<'a> Parser<'a> {
                 // Ptr(Ptr(Func(...))) —— 与 `void (**p1)(int, int)` 等价。
                 if !name_arr_dims.is_empty() {
                     for sz in name_arr_dims.into_iter().rev() {
-                        ty = Type::Array(Box::new(ty.into()), sz);
+                        ty = Type::Array(TyBox::new(ty.into()), sz);
                     }
                     ty = match ty {
                         Type::Array(e, _) => Type::Ptr(e),
@@ -18109,9 +18110,9 @@ impl<'a> Parser<'a> {
                 if !self.expect(TokKind::RParen, "')'") {
                     return None;
                 }
-                ty = Type::Ptr(Box::new(
+                ty = Type::Ptr(TyBox::new(
                     Type::Func(
-                        Box::new(ty.into()),
+                        TyBox::new(ty.into()),
                         inner_params.iter().map(|p| p.ty.clone().into()).collect(),
                     )
                     .into(),
@@ -18200,11 +18201,11 @@ impl<'a> Parser<'a> {
                         && !matches!(&ty, Type::Array(..))
                     {
                         Type::Array(
-                            Box::new(crate::ast::QualType::with_quals(ty, d1001_elem_quals)),
+                            TyBox::new(crate::ast::QualType::with_quals(ty, d1001_elem_quals)),
                             sz,
                         )
                     } else {
-                        Type::Array(Box::new(ty.into()), sz)
+                        Type::Array(TyBox::new(ty.into()), sz)
                     };
                     d1001_innermost = false;
                 }
@@ -20578,7 +20579,7 @@ impl<'a> Parser<'a> {
                             }
                         };
                         let wider = real_of(&lt).common_real_type(&real_of(&rt));
-                        Type::Complex(Box::new(wider.into()))
+                        Type::Complex(TyBox::new(wider.into()))
                     } else if is_ia || is_ib {
                         // _Imaginary 算术类型推导: 实型同样走
                         // [`Type::common_real_type`] 单一真源 (旧写法只剥
@@ -20595,7 +20596,7 @@ impl<'a> Parser<'a> {
                         match op {
                             BinOp::Add | BinOp::Sub if is_ia && is_ib => {
                                 // imag ± imag → imag
-                                Type::Imaginary(Box::new(wider.into()))
+                                Type::Imaginary(TyBox::new(wider.into()))
                             },
                             BinOp::Mul | BinOp::Div if is_ia && is_ib => {
                                 // imag * imag → real (负), imag / imag → real
@@ -20603,11 +20604,11 @@ impl<'a> Parser<'a> {
                             },
                             BinOp::Add | BinOp::Sub => {
                                 // real ± imag → complex
-                                Type::Complex(Box::new(wider.into()))
+                                Type::Complex(TyBox::new(wider.into()))
                             },
                             BinOp::Mul | BinOp::Div => {
                                 // real * imag → imag, real / imag → imag
-                                Type::Imaginary(Box::new(wider.into()))
+                                Type::Imaginary(TyBox::new(wider.into()))
                             },
                             _ => wider,
                         }
@@ -21129,8 +21130,8 @@ impl<'a> Parser<'a> {
     /// 🔴 `D1024`：类型先按 C 的实参那一问**退化**（数组→指针、函数设计符→指针）。
     fn d1024_decay(ty: &Type) -> Type {
         match ty {
-            Type::Array(inner, _) => Type::Ptr(Box::new((**inner).clone())),
-            Type::Func(..) => Type::Ptr(Box::new(ty.clone().into())),
+            Type::Array(inner, _) => Type::Ptr(TyBox::new((**inner).clone())),
+            Type::Func(..) => Type::Ptr(TyBox::new(ty.clone().into())),
             t => t.clone(),
         }
     }
@@ -21460,9 +21461,9 @@ impl<'a> Parser<'a> {
         };
         let wide = real(a).common_real_type(&real(b));
         Some(if matches!(a, Complex(_)) || matches!(b, Complex(_)) {
-            Complex(Box::new(wide.into()))
+            Complex(TyBox::new(wide.into()))
         } else {
-            Imaginary(Box::new(wide.into()))
+            Imaginary(TyBox::new(wide.into()))
         })
     }
 
@@ -21885,7 +21886,7 @@ impl<'a> Parser<'a> {
             TokKind::Amp => {
                 self.advance();
                 let e = self.parse_unary()?;
-                let ty = Type::Ptr(Box::new(e.ty().into()));
+                let ty = Type::Ptr(TyBox::new(e.ty().into()));
                 Some(Expr::AddrOf {
                     e: Box::new(e),
                     span: sp,
@@ -21898,7 +21899,7 @@ impl<'a> Parser<'a> {
                 if self.cur.kind == TokKind::Ident {
                     let label = self.parse_ident()?;
                     self.d911_note_label_use(&label.name, &label.span);
-                    let ptr_ty = Type::Ptr(Box::new(Type::Void.into()));
+                    let ptr_ty = Type::Ptr(TyBox::new(Type::Void.into()));
                     Some(Expr::LabelAddr {
                         label,
                         span: sp,
@@ -22268,7 +22269,9 @@ impl<'a> Parser<'a> {
                         }
                         Type::Ptr(elem)
                     },
-                    Type::Func(ret, params) => Type::Ptr(Box::new(Type::Func(ret, params).into())),
+                    Type::Func(ret, params) => {
+                        Type::Ptr(TyBox::new(Type::Func(ret, params).into()))
+                    },
                     t => t,
                 };
                 let debug_generic = std::env::var("DCC_DEBUG_GENERIC").is_ok();
@@ -22338,7 +22341,7 @@ impl<'a> Parser<'a> {
             // nullptr: C23 空指针常量, 等价于 (void*)0
             TokKind::Ident if self.opts.is_c23 && self.cur.text == "nullptr" => {
                 self.advance();
-                let ptr_ty = Type::Ptr(Box::new(Type::Void.into()));
+                let ptr_ty = Type::Ptr(TyBox::new(Type::Void.into()));
                 Some(Expr::Int {
                     v: 0,
                     span: sp,
@@ -22481,7 +22484,7 @@ impl<'a> Parser<'a> {
                         if let Some(vsize) = attrs.vector_size {
                             let elem_size = ty.size().max(1);
                             let count = vsize / elem_size;
-                            ty = Type::Vector(Box::new(ty.into()), count);
+                            ty = Type::Vector(TyBox::new(ty.into()), count);
                         }
                     }
                     // 跳过地址空间限定符 (如 __seg_gs), 它们出现在类型和 * 之间
@@ -22489,7 +22492,7 @@ impl<'a> Parser<'a> {
                     if self.cur.kind == TokKind::Star {
                         self.advance();
                         self.skip_ptr_qualifiers();
-                        ty = Type::Ptr(Box::new(ty.into()));
+                        ty = Type::Ptr(TyBox::new(ty.into()));
                         continue;
                     }
                     break;
@@ -22550,7 +22553,7 @@ impl<'a> Parser<'a> {
                         };
                         // 内层函数类型: Func(ty, inner_params)
                         let inner_func_ty = Type::Func(
-                            Box::new(ty.into()),
+                            TyBox::new(ty.into()),
                             inner_params.iter().map(|p| p.ty.clone().into()).collect(),
                         );
                         // 关闭外层 (* 的 )
@@ -22569,12 +22572,12 @@ impl<'a> Parser<'a> {
                             vec![]
                         };
                         // 最终类型: Ptr(Func(Ptr(inner_func_ty), outer_params))
-                        let inner_ptr_ty = Type::Ptr(Box::new(inner_func_ty.into()));
+                        let inner_ptr_ty = Type::Ptr(TyBox::new(inner_func_ty.into()));
                         let outer_func_ty = Type::Func(
-                            Box::new(inner_ptr_ty.into()),
+                            TyBox::new(inner_ptr_ty.into()),
                             outer_params.iter().map(|p| p.ty.clone().into()).collect(),
                         );
-                        let ty = Type::Ptr(Box::new(outer_func_ty.into()));
+                        let ty = Type::Ptr(TyBox::new(outer_func_ty.into()));
                         if !self.expect(TokKind::RParen, "')'") {
                             return None;
                         }
@@ -22599,7 +22602,7 @@ impl<'a> Parser<'a> {
                     // 按 ptr_depth 包裹指针: (**)(params) -> Ptr(Ptr(Func(...)))
                     let mut wrapped: Type = ty;
                     for _ in 0..ptr_depth {
-                        wrapped = Type::Ptr(Box::new(wrapped.into()));
+                        wrapped = Type::Ptr(TyBox::new(wrapped.into()));
                     }
                     let ty = wrapped;
                     if !self.expect(TokKind::RParen, "')'") {
@@ -22753,7 +22756,7 @@ impl<'a> Parser<'a> {
                                     self.advance();
                                     if self.cur.kind == TokKind::RParen {
                                         self.advance();
-                                        let ty = Type::Ptr(Box::new(ty.into()));
+                                        let ty = Type::Ptr(TyBox::new(ty.into()));
                                         let e = self.parse_unary()?;
                                         return Some(Expr::Cast {
                                             ty,
@@ -23089,7 +23092,7 @@ impl<'a> Parser<'a> {
                             e = Expr::String {
                                 data,
                                 span: sp.clone(),
-                                ty: Type::Ptr(Box::new(Type::Char.into())),
+                                ty: Type::Ptr(TyBox::new(Type::Char.into())),
                             };
                             continue;
                         }
@@ -23118,7 +23121,7 @@ impl<'a> Parser<'a> {
                             e = Expr::String {
                                 data,
                                 span: sp.clone(),
-                                ty: Type::Ptr(Box::new(Type::Char.into())),
+                                ty: Type::Ptr(TyBox::new(Type::Char.into())),
                             };
                             continue;
                         }
@@ -23368,7 +23371,7 @@ impl<'a> Parser<'a> {
                             let attrs = self.parse_attributes();
                             if let Some(vsize) = attrs.vector_size {
                                 let elem_size = dst_ty.size().max(1);
-                                dst_ty = Type::Vector(Box::new(dst_ty.into()), vsize / elem_size);
+                                dst_ty = Type::Vector(TyBox::new(dst_ty.into()), vsize / elem_size);
                             }
                         }
                         if !self.expect(TokKind::RParen, "')'") {
@@ -23439,7 +23442,7 @@ impl<'a> Parser<'a> {
                                 t @ (Type::Float | Type::Double | Type::LongDouble) => t,
                                 _ => Type::Double,
                             };
-                            let cty = Type::Complex(Box::new(inner.into()));
+                            let cty = Type::Complex(TyBox::new(inner.into()));
                             let as_fc = |e: &Expr| match const_eval::eval_full(e, false) {
                                 Ok(crate::const_eval::ConstValue::Float(f)) => Some(f),
                                 _ => None,
@@ -24060,7 +24063,7 @@ impl<'a> Parser<'a> {
                         real: 0,
                         imag: v,
                         span: sp,
-                        ty: Type::Complex(Box::new(ty.into())),
+                        ty: Type::Complex(TyBox::new(ty.into())),
                     })
                 } else {
                     Some(Expr::Int { v, span: sp, ty })
@@ -24141,7 +24144,7 @@ impl<'a> Parser<'a> {
                         real: FloatConst::zero(&ty),
                         imag: c,
                         span: sp,
-                        ty: Type::Complex(Box::new(ty.into())),
+                        ty: Type::Complex(TyBox::new(ty.into())),
                     })
                 } else {
                     Some(Expr::Float { c, span: sp, ty })
@@ -24185,14 +24188,14 @@ impl<'a> Parser<'a> {
                     Some(Expr::String {
                         data,
                         span: sp,
-                        ty: Type::Ptr(Box::new(wchar_ty.into())),
+                        ty: Type::Ptr(TyBox::new(wchar_ty.into())),
                     })
                 } else {
                     data.push(0);
                     Some(Expr::String {
                         data,
                         span: sp,
-                        ty: Type::Ptr(Box::new(Type::Char.into())),
+                        ty: Type::Ptr(TyBox::new(Type::Char.into())),
                     })
                 }
             },
@@ -24221,7 +24224,7 @@ impl<'a> Parser<'a> {
                 Some(Expr::String {
                     data,
                     span: sp,
-                    ty: Type::Ptr(Box::new(wchar_ty.into())),
+                    ty: Type::Ptr(TyBox::new(wchar_ty.into())),
                 })
             },
             // u"..." char16_t string literal
@@ -24236,7 +24239,7 @@ impl<'a> Parser<'a> {
                 Some(Expr::String {
                     data,
                     span: sp,
-                    ty: Type::Ptr(Box::new(Type::Char16.into())),
+                    ty: Type::Ptr(TyBox::new(Type::Char16.into())),
                 })
             },
             // U"..." char32_t string literal
@@ -24251,7 +24254,7 @@ impl<'a> Parser<'a> {
                 Some(Expr::String {
                     data,
                     span: sp,
-                    ty: Type::Ptr(Box::new(Type::Char32.into())),
+                    ty: Type::Ptr(TyBox::new(Type::Char32.into())),
                 })
             },
             TokKind::CharLit => {
@@ -24337,7 +24340,7 @@ impl<'a> Parser<'a> {
                     return Some(Expr::String {
                         data,
                         span: sp,
-                        ty: Type::Ptr(Box::new(Type::Char.into())),
+                        ty: Type::Ptr(TyBox::new(Type::Char.into())),
                     });
                 }
                 if let Some((val, cty)) = self.enum_consts.get(t.as_str()).cloned() {
@@ -53822,7 +53825,7 @@ mod tests {
     /// 真源 `gcc/c/c-decl.cc` 的 `grokdeclarator`：pointer 分支把 `qualifiers` 落到
     /// `build_pointer_qualified_variant (type, qual_main_type)` 那一层 ⇒ `const char *p` 里
     /// `p` 自己不带 `const`、`*p` 带（顶层那一格归 🟢 `D899`/🟡 `D919` 家，不许并到本座）。
-    /// 修前 `Type::Ptr(Box::new(ty.into()))` 把内层 `QualType.quals` 一律写成 `NONE` ⇒
+    /// 修前 `Type::Ptr(TyBox::new(ty.into()))` 把内层 `QualType.quals` 一律写成 `NONE` ⇒
     /// 比较（🟢 `D896`/`D899`）、伴句拼法（⚪ `D917` 的 `{aka}` 那一面）与只读那一问（🟢 `D987`）
     /// 三处都读不到这层事实。
     #[test]

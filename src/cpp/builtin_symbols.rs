@@ -22,6 +22,7 @@
 //!    进 C++ 管线。四个分区因此在数据上可区分, 不再靠「写在哪个文件里」隐含。
 #![allow(dead_code)]
 
+use crate::ast::TyBox;
 use crate::cpp::mangle::CvBits;
 use crate::cpp::sema::{CxxType, IntKind};
 
@@ -175,11 +176,11 @@ impl BuiltinTy {
             Float => T::Float,
             Double => T::Double,
             LongDouble => T::LongDouble,
-            VoidPtr | ConstVoidPtr => T::Ptr(Box::new(T::Void.into())),
-            CharPtr | ConstCharPtr => T::Ptr(Box::new(T::Char.into())),
-            SCharPtr | ConstSCharPtr => T::Ptr(Box::new(T::SChar.into())),
+            VoidPtr | ConstVoidPtr => T::Ptr(TyBox::new(T::Void.into())),
+            CharPtr | ConstCharPtr => T::Ptr(TyBox::new(T::Char.into())),
+            SCharPtr | ConstSCharPtr => T::Ptr(TyBox::new(T::SChar.into())),
             // C 侧 wchar_t 是 int (见 src/parser.rs 的 wchar_t 处理)
-            WCharPtr | ConstWCharPtr => T::Ptr(Box::new(T::Int.into())),
+            WCharPtr | ConstWCharPtr => T::Ptr(TyBox::new(T::Int.into())),
             VaList => return None,
         };
         Some(t)

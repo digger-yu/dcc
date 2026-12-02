@@ -1,4 +1,5 @@
 use super::*;
+use crate::ast::TyBox;
 use crate::diagnostics::Span;
 
 use crate::ast::{BinOp, Block, BlockItem, Decl, Expr, FuncDecl, QualType, Stmt, Type};
@@ -1710,7 +1711,7 @@ fn infer_binop_type_keeps_complex_results() {
             span: sp.clone(),
         },
         span: sp.clone(),
-        ty: Type::Complex(Box::new(QualType::new(Type::Double))),
+        ty: Type::Complex(TyBox::new(QualType::new(Type::Double))),
     };
     let dbl = || Expr::Ident {
         name: crate::ast::Ident {
