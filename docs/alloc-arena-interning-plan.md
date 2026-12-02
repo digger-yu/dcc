@@ -1277,10 +1277,12 @@ raw `perf_raw/20261202T130133`，`status=MEASURED`、`errors={}`，18/18 档都�
 memory.i -O0 ×1.000、dev.i -O0 ×0.999、dev.i -O1 ×0.991；RSS 也是 18/18 PASS）。
 
 ⚠ 重录时 `perf_pass_stats.sh` 报了两件事，都不是本修复的问题：
-- `net/core/dev.o` 的 **-O1** 源码级构建仍撞 `E0311`，表达式是 `nf_hook` 里的
-  `__inl15440$_key`。冻结的 `dev.i` 是 `-O2` 预处理的产物（`-O1` 会走不同的
-  `#ifdef __OPTIMIZE__`/`BUG()` 形状），所以 `.i` 那一格编得过而源码 `-O1` 编不过；
-  这是既有的 -O1 缺口（`perf_pass_stats.sh` 注释里 2026-11-26 那次 `--write` 记的就是它）。
+- `net/core/dev.o` 的 **-O1** 源码级构建当时也撞 `E0311`（`nf_hook` 的
+  `__inl15440$_key`），但根因不是编译器：**kbuild 走的是 11-26 冻结副本
+  `bin/dcc-kernel`，没有本轮的常量初值链修复**。冻结副本原子替换成新产物
+  （`sha256 e252fbd4…`）后，`make KCFLAGS=-O1 net/core/dev.o` rc=0，对象已恢复默认档。
+  替换前还必须修掉新产物在 host tool `modpost.c` 上的 `E1194`：数组形参退化后的指针
+  不该继承元素侧的 `*const`（C11 6.7.6.3p15）。
 - 该脚本的「恢复默认优化档」要做 6 次单文件重编，长跑里被沙箱的批量删除护栏
   （`rm` 累计 500 次后拒删）打断，导致 `net/core/dev.o` 缺失、另 5 个对象停在 `-O1`。
   已逐对象重编回默认档并核对：6 个 `.o` 都在，`.cmd` 里没有 `KCFLAGS`。

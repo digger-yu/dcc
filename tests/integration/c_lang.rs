@@ -20409,3 +20409,35 @@ fn ldexp_identity_scaling() {
     assert_eq!(rc, 0, "ldexp 恒等/缩放未折叠或有 link_error 残留");
     let _ = fs::remove_file(&exe);
 }
+
+/// C11 6.7.6.3p15：数组形参退化成指针后，只有写在方括号里的 qualifier 才落到
+/// 那枚指针上。`const char *const patterns[]` 的 `const` 属于**元素指针**，
+/// 退化后的形参自己不带 `const`，所以 `patterns++` 必须合法（`match()` 在
+/// `scripts/mod/modpost.c` 里就是这个形状）。旧口径误把 `*const` 记成形参自己的
+/// 顶层 qualifier，于是 dcc 报 `E1194: increment of read-only parameter`，构建树里
+/// 凡是重编 host tool 的步骤都会断在 modpost。
+#[test]
+fn array_parameter_decay_keeps_pointer_writable() {
+    let src = r#"
+static int match(const char *s, const char *const patterns[])
+{
+    const char *p;
+    while ((p = *patterns++) != 0) { if (p == s) return 1; }
+    return 0;
+}
+int f(const char *s)
+{
+    static const char *const a[] = {"x", 0};
+    return match(s, a);
+}
+"#;
+    for opt in ["-O0", "-O2"] {
+        let (out, obj) = run_object_test_flags("array-param-decay", src, &[opt]);
+        assert!(
+            out.status.success(),
+            "{opt}: 数组形参的 `*const` 被误记成形参自己的 const: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = std::fs::remove_file(&obj);
+    }
+}

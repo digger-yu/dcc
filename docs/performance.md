@@ -145,9 +145,24 @@ RSS 18/18 PASS。原来一直 SKIP 的四格（`core.i`/`memory.i`/`dev.i` 的 `
 
 ⚠ 与前几轮的数字**不可跨基线比较**：这一版 dcc 本身就比 11-26 的冻结产物快一倍上下
 （`fs/open.i -O0` 2851.5 → 1533.8 ms，与第 8 节的 ×0.53 对得上），差额是编译器提速，不是
-机器状态变化。另外 `perf_pass_stats.sh` 的 pass 级聚合里 `net/core/dev.o -O1` 仍撞另一处
-`E0311`（`nf_hook` 的 `__inl15440$_key`）：冻结 `.i` 是 `-O2` 预处理产物，`-O1` 下
-`#ifdef __OPTIMIZE__`/`BUG()` 展开出的形状不同，那是既有的 -O1 源码级缺口。
+机器状态变化。
+
+**12-02 当天晚些时候，`net/core/dev.o -O1` 的源码级 `E0311` 也关掉了。**先前的判读
+（`nf_hook` 的 `__inl15440$_key` 是「另一处缺口」）不准确：kbuild 的 `dcc-kernel-cc.sh`
+默认走 11-26 的冻结副本 `bin/dcc-kernel`，而那枚旧二进制没有本轮的常量初值链修复。
+用 `net/core/.dev.o.cmd` 的同一组旗标直接喂新 dcc，`dev.c -O1` 当场编过；把冻结副本
+原子替换为新产物（`sha256 e252fbd4…`）后，`make KCFLAGS=-O1 net/core/dev.o` 实测 rc=0，
+随后已把对象恢复成默认档（`.cmd` 里无 `KCFLAGS`）。
+
+替换前还撞到新产物在 `scripts/mod/modpost.c` 报 `E1194: increment of read-only
+parameter 'patterns'`：`const char *const patterns[]` 退化后的指针本身不带 `const`，
+旧口径误把 `*const` 记成形参顶层 qualifier（C11 6.7.6.3p15）。修正后 host tool 也编过。
+⚠ 因此 `perf.json` 里的 `dcc_sha256 eca31826…` 是重录当时的值：新产物只多了这一处解析
+修正，`--check` 的判据不读该字段。当晚 `R=15 PERF_INPUT_FILTER=net/core/dev.i --check`
+读到 ×1.040–1.061（p=0.000），但把 HEAD（只有常量链修复、无解析修正）的二进制与
+新产物交替各编 5 次 `dev.i -O0`，中位数 5985 ms vs 5975 ms —— **两枚二进制同速**，
+那 4–6% 是基线录制后 9 小时的机器状态漂移，不是这处修正的代价（判据 2% 容差在跨时段
+比较时本就偏紧）。要用当天的判据，需在同一个时段重录。
 
 ### 第 9 节 收尾审计的用户态读数（2026-11-26/27）
 

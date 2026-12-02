@@ -17978,9 +17978,12 @@ impl<'a> Parser<'a> {
             } else {
                 self.spec_quals | self.decl_quals
             };
-            // 数组形参那一支另记 declarator 层：`const int p[2]` 的 `const` 属于**元素**（退化后是所指那一层，
-            // 归 🔴 `D1001`），调出来的那枚指针自己不带 qual ⇒ 写 `p = 0` 宿主收下。
-            let d999_param_decl_only = self.decl_quals;
+            // 数组形参退化后那枚指针**自己不带 qual**：C11 6.7.6.3p15 说只有写在 `[` `]` 里面的
+            // qualifiers 才落到退化后的指针上，而 `const int p[2]` / `const char *const p[]` 的
+            // `const` 都属于元素（`*const` 那一枚也属于元素指针本身），不是形参那一层。
+            // 本解析器的方括号 qualifier 目前只跳过、不记入 `Param.quals`，所以数组那一支恒为 NONE。
+            // 旧口径误取 `self.decl_quals`，于是 `const char *const patterns[]` 里的 `patterns++`
+            // 被当成「只读形参自增」（E1194），`scripts/mod/modpost.c` 的 `match()` 编不过。
             // 🔴 `D1001`：说明符那一层的 qual 在数组形参上属于**元素**（真源 `gcc/c/c-decl.cc` 的
             // `build_param_array`）⇒ 这一枚账要交给下面包裹数组的最内层那一圈。
             let d1001_elem_quals = if matches!(&ty, Type::Ptr(_)) {
@@ -18458,8 +18461,8 @@ impl<'a> Parser<'a> {
                 o => o,
             };
             // 与局部变量同一口径（见 4925 行那段）：指针型的 `spec_quals` 属于**所指
-            // 对象**而不是指针本身，只取 `*` 之后的 `decl_quals`。数组参数已在上面
-            // 退化成 `Ptr`，所以 `volatile int a[]` 在这里正确地得到 NONE（volatile
+            // 对象**而不是指针本身，只取 `*` 之后的 `decl_quals`。数组参数走下面
+            // `d999_was_array` 那一支，恒为 NONE（`volatile int a[]` 的 volatile
             // 属于元素，不属于退化后的指针）。
             // `Param.quals` 由本地 `d999_*` 真源给出。上游那份
             // `param_spec_quals | param_decl_quals` 快照算出来后没有读者，且它依赖的两枚
@@ -18471,7 +18474,7 @@ impl<'a> Parser<'a> {
                 // 类型起点上（实测 🔴 `D880` 的 `G5` 1:17、`H11` 1:18 都在那一枚 `struct` 上）。
                 span: param_span.clone(),
                 quals: if d999_was_array {
-                    d999_param_decl_only
+                    crate::ast::QualifierFlags::NONE
                 } else {
                     d999_param_quals
                 },
@@ -53123,16 +53126,15 @@ mod tests {
             }
             out.join("\n")
         };
-        let pins: [(&str, usize); 10] = [
+        let pins: [(&str, usize); 9] = [
             ("fn d999_param_quals_of(", 1usize),
             ("self.d999_param_quals_of(", 2usize),
             ("self.d999_param_quals.insert(", 1usize),
             ("self.d999_param_quals.clear()", 1usize),
             ("let d999_param_quals =", 1usize),
-            ("let d999_param_decl_only = self.decl_quals;", 1usize),
             ("let d999_was_array = matches!(&ty, Type::Array(..));", 1usize),
             (
-                "quals: if d999_was_array { d999_param_decl_only } else { d999_param_quals },",
+                "quals: if d999_was_array { crate::ast::QualifierFlags::NONE } else { d999_param_quals },",
                 1usize,
             ),
             ("self.d987_is_read_only(", 1usize),
