@@ -606,7 +606,7 @@ fn lower_ir(source: &ast::Program) -> Result<LoweredIr, Vec<Diagnostic>> {
     let d823_tls_names = d823_tls_object_names(&source.decls);
     // 🔴 `D742` 的读物：同一位口径 —— 文件作用域初值里「这一枚名字能不能取值」要答在**别枚**声明上，
     // 所以整枚 TU 先收一名册（`is_static_initializer` 是自由函数，自己拿不到符号表）。
-    let d742_names = d742_names(&source.decls);
+    let mut d742_names = d742_names(&source.decls);
     // 🔴 `D742` 的第二位读者：块作用域那一圈的「本函数声明过」名册按函数分圈（与 🟢 `D829` 同一位口径）。
     let d742_plain_by_function: HashMap<String, Vec<String>> = source
         .decls
@@ -706,6 +706,20 @@ fn lower_ir(source: &ast::Program) -> Result<LoweredIr, Vec<Diagnostic>> {
     // static local 变量已在上方预分析并添加到 globals
     // (sl_map 在 Lowering 初始化时创建, 函数体降低时已用于名字解析)
     let sl_infos: Vec<_> = cx.sl_map.iter_all().cloned().collect();
+    // 每**函数**一本 D742 名册，别每个 static local 都整份克隆文件级那三张表
+    // （O(static local 数 × 文件名字数)：`kernel/sched/core.i` 的 `-fsyntax-only`
+    // 里 28% 样本落在这一格，形如 `lower_ir → HashSet<String>::clone → memmove`）。
+    // 只保留**当前函数**那一本：`sl_infos` 按函数成段，函数一换就重算并丢掉上一本。
+    // 早先写成 `HashMap<owner_func, 名册>` 缓存，等于每个函数都留一份文件级全量名册
+    // 到 TU 结束 —— 墙钟变快，峰值 RSS 却翻倍（net/core/dev.i 1.09 GB → 1.95 GB）。
+    // 名册改为**就地改、用完还原**：每换一个函数就整份克隆文件级那三张表，在
+    // `core.i` 上等于 840 个函数 × 上万名字（`RawTable::clone → memmove`，前端第二热点）。
+    // 现在只把「本函数动到的那些名字」改动前的成员位记下来，函数一换就原样写回。
+    let mut d742_saved: Vec<(String, u8)> = Vec::new();
+    let mut d742_owner: Option<String> = None;
+    let mut d829_names = d823_tls_names.clone();
+    let mut d829_saved: Vec<String> = Vec::new();
+    let mut d829_owner: Option<String> = None;
     for info in sl_infos {
         // `D823` 的第二位读者：块作用域 `static` 的初值从前整条不问这一格（实测
         // `void f(void){ static int *tbl[2] = { &ta, 0 }; }` gcc 拒、本站落产物）。
@@ -716,22 +730,33 @@ fn lower_ir(source: &ast::Program) -> Result<LoweredIr, Vec<Diagnostic>> {
             // `rc=1` 不落产物，而本站修前八形一律 `rc=0` **落产物** ⇒ 同一枚判据的第二个座位；
             // 豁免面（同尺 E1-E9 九形，含 `static const int k = 1; static int h = k;` 与块作用域数组/函数名退化）
             // 两侧同收 ⇒ 名册要读到本函数自己的 static locals（遮蔽不是并集，见 `d742_shadowed_by_static_locals`）。
-            let mut d742_here =
-                if let Some(mine) = cx.sl_map.by_function.get(info.owner_func.as_str()) {
-                    d742_names.d742_shadowed_by_static_locals(mine)
-                } else {
-                    d742_names.clone()
-                };
-            if let Some(locals) = d742_plain_by_function.get(&info.owner_func) {
-                d742_here = d742_here.d742_with_plain_locals(locals);
+            if d742_owner.as_ref() != Some(&info.owner_func) {
+                d742_restore(&mut d742_names, &mut d742_saved);
+                d742_apply_function(
+                    &mut d742_names,
+                    &mut d742_saved,
+                    cx.sl_map.by_function.get(info.owner_func.as_str()),
+                    d742_plain_by_function.get(&info.owner_func),
+                );
+                d742_owner = Some(info.owner_func.clone());
             }
-            if !is_static_initializer(init, &d742_here) {
+            let d742_here = &d742_names;
+            if !is_static_initializer(init, d742_here) {
                 let at = vec![expr_span(init)];
                 e1006_emit(&mut cx, at);
             }
-            let mut d829_names = d823_tls_names.clone();
-            if let Some(mine) = d829_tls_by_function.get(&info.owner_func) {
-                d829_names.extend(mine.iter().cloned());
+            if d829_owner.as_ref() != Some(&info.owner_func) {
+                for n in d829_saved.drain(..) {
+                    d829_names.remove(&n);
+                }
+                if let Some(mine) = d829_tls_by_function.get(&info.owner_func) {
+                    for n in mine {
+                        if d829_names.insert(n.clone()) {
+                            d829_saved.push(n.clone());
+                        }
+                    }
+                }
+                d829_owner = Some(info.owner_func.clone());
             }
             let mut d823_at: Vec<Span> = Vec::new();
             d823_tls_addr_spans(init, &d829_names, &mut d823_at);
@@ -750,6 +775,8 @@ fn lower_ir(source: &ast::Program) -> Result<LoweredIr, Vec<Diagnostic>> {
             section: None,
         });
     }
+    // 收尾把名册退回原样：文件级那一本在循环里被就地改过，别把最后一个函数的遮蔽留给后来人。
+    d742_restore(&mut d742_names, &mut d742_saved);
     // Separate errors from warnings: only errors are fatal.
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
@@ -2607,42 +2634,66 @@ impl D742Names {
             }
         }
     }
+}
 
-    /// 🔴 `D742` 的第二位读者：本函数里**声明过的非 static 名字**也要进名册（只进 `declared`）。
-    /// 块作用域的 auto 局部、参数、函数内的 `extern` 声明都不带常量值：实测宿主 gcc 15.3.0 拒
-    /// `void f(void){ int g; static int h = g; }`（`1:37`）、`void f(void){ extern int e; static int h = e; }`
-    /// （`1:44`）、`void f(int p){ static int h = p; }`（`1:39`），本站修前一律 `rc=0` 落产物。
-    /// 遮蔽同上一座：同名要把文件名册里的 `value`/`addr` 抹掉，否则 `const int k = 1; void f(void){ int k;
-    /// static int h = k; }` 会被文件名册放过。
-    fn d742_with_plain_locals(&self, names: &[String]) -> D742Names {
-        let mut out = self.clone();
-        for name in names {
-            out.value.remove(name);
-            out.addr.remove(name);
-            out.declared.insert(name.clone());
-        }
-        out
-    }
-
-    /// 🔴 `D742` 的第二位读者：块作用域 `static` 的名册 = 文件作用域那本**再按本函数的遮蔽改一遍**。
-    /// 必须改而不是并：实测 `int g = 1; void f(void){ static int g; static int h = g; }` gcc 拒
-    /// （函数里那枚 `g` 是不带 const 的块作用域对象），并进文件名册会把这一形放过。
-    fn d742_shadowed_by_static_locals(
-        &self,
-        infos: &[crate::static_locals::StaticLocalInfo],
-    ) -> D742Names {
-        let mut out = D742Names {
-            value: self.value.clone(),
-            addr: self.addr.clone(),
-            declared: self.declared.clone(),
-        };
-        for info in infos {
+/// 🔴 `D742` 第二座位：块作用域 `static` 的名册 = 文件作用域那本**再按本函数的遮蔽改一遍**
+/// （必须改而不是并：`int g = 1; void f(void){ static int g; static int h = g; }` gcc 拒）。
+/// 本函数的非 static 名字（auto 局部/参数/块内 `extern`）只进 `declared`，同时把文件级的
+/// `value`/`addr` 抹掉（`const int k = 1; void f(void){ int k; static int h = k; }` gcc 拒）。
+///
+/// 三件套（apply/mark/restore）取代了从前「`self.clone()` 再改」那两枚方法：
+/// `clone` 是每函数一次整表复制，`core.i` 上 840 个函数 × 上万名字全落在
+/// `RawTable::clone` 的 memmove 里。
+fn d742_apply_function(
+    d742: &mut D742Names,
+    saved: &mut Vec<(String, u8)>,
+    mine: Option<&Vec<crate::static_locals::StaticLocalInfo>>,
+    plain: Option<&Vec<String>>,
+) {
+    if let Some(mine) = mine {
+        for info in mine {
             let name = info.source_name.as_str();
-            out.value.remove(name);
-            out.addr.remove(name);
-            out.d742_add_var(name, &info.ty, info.quals, info.init.as_ref(), false);
+            d742_mark(d742, saved, name);
+            d742.value.remove(name);
+            d742.addr.remove(name);
+            d742.d742_add_var(name, &info.ty, info.quals, info.init.as_ref(), false);
         }
-        out
+    }
+    if let Some(plain) = plain {
+        for name in plain {
+            d742_mark(d742, saved, name.as_str());
+            d742.value.remove(name.as_str());
+            d742.addr.remove(name.as_str());
+            d742.declared.insert(name.clone());
+        }
+    }
+}
+
+/// 记下这一枚名字在名册三张表里的**改动前**成员位（同一函数里重复出现只记第一次）。
+fn d742_mark(d742: &D742Names, saved: &mut Vec<(String, u8)>, name: &str) {
+    if saved.iter().any(|(n, _)| n == name) {
+        return;
+    }
+    let bits = d742.value.contains(name) as u8
+        | ((d742.addr.contains(name) as u8) << 1)
+        | ((d742.declared.contains(name) as u8) << 2);
+    saved.push((name.to_string(), bits));
+}
+
+/// 把名册退回「还没套用任何函数遮蔽」的样子。
+fn d742_restore(d742: &mut D742Names, saved: &mut Vec<(String, u8)>) {
+    for (name, bits) in saved.drain(..) {
+        for (bit, set) in [
+            (0u8, &mut d742.value),
+            (1, &mut d742.addr),
+            (2, &mut d742.declared),
+        ] {
+            if bits & (1 << bit) != 0 {
+                set.insert(name.clone());
+            } else {
+                set.remove(&name);
+            }
+        }
     }
 }
 
@@ -4674,8 +4725,11 @@ int main(void) { return fa() + fb(); }
             .collect::<Vec<_>>()
             .join("\n");
         for name in [
-            "fn d742_shadowed_by_static_locals(",
-            "fn d742_with_plain_locals(",
+            // 改钉（12-02）：两枚「克隆回来再改」的方法换成就地改 / 还原三件套，
+            // 判据仍是「一处规则一处座位」。
+            "fn d742_apply_function(",
+            "fn d742_mark(",
+            "fn d742_restore(",
             "fn d742_plain_local_names(",
             "fn d742_walk_block(",
             "fn d742_walk_stmt(",
@@ -4684,7 +4738,7 @@ int main(void) { return fa() + fb(); }
         }
         assert_eq!(
             code_only
-                .matches("is_static_initializer(init, &d742_here)")
+                .matches("is_static_initializer(init, d742_here)")
                 .count(),
             1,
             "D742: 块作用域那一圈只叫一次值位问"

@@ -227,6 +227,9 @@ pub struct Config {
     pub bounds_check: bool,
     /// -Wint-conversion: 隐式整数↔指针转换警告
     pub warn_int_conversion: bool,
+    /// -Wno-incompatible-pointer-types: 关闭指针↔指针那一族的类别转换诊断
+    /// （GCC 14+ 默认 permerror，内核构建用这个旗标关掉）
+    pub warn_incompatible_ptr_types: bool,
     /// -Wint-truncation: 整数截断警告
     pub warn_int_truncation: bool,
     /// -Wimplicit-declaration: 未声明标识符警告
@@ -1648,6 +1651,8 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut trapv = false;
     let mut bounds_check = false;
     let mut warn_int_conversion = false;
+    // GCC 14+ 把指针↔指针的类别转换升成 permerror；默认仍发射，`-Wno-incompatible-pointer-types` 关掉。
+    let mut warn_incompatible_ptr_types = true;
     let mut warn_int_truncation = false;
     let mut warn_implicit_decl = true;
     let mut warn_implicit_fallthrough = true;
@@ -2298,6 +2303,8 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             "-fno-bounds-check" => bounds_check = false,
             "-Wint-conversion" => warn_int_conversion = true,
             "-Wno-int-conversion" => warn_int_conversion = false,
+            "-Wincompatible-pointer-types" => warn_incompatible_ptr_types = true,
+            "-Wno-incompatible-pointer-types" => warn_incompatible_ptr_types = false,
             "-Wint-truncation" => warn_int_truncation = true,
             "-Wno-int-truncation" => warn_int_truncation = false,
             "-Wimplicit-declaration" | "-Wimplicit-function-declaration" => {
@@ -3672,6 +3679,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             trapv,
             bounds_check,
             warn_int_conversion,
+            warn_incompatible_ptr_types,
             warn_int_truncation,
             warn_implicit_decl,
             warn_implicit_fallthrough,
@@ -3820,6 +3828,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             trapv,
             bounds_check,
             warn_int_conversion,
+            warn_incompatible_ptr_types,
             warn_int_truncation,
             warn_implicit_decl,
             warn_implicit_fallthrough,

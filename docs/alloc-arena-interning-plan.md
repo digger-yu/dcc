@@ -1083,6 +1083,164 @@ clone+drop **7.86%**——离 ≤18% / ≤5% 差得很远。同时，同一个 T
 但份额回到基线的 51% / 10.7%，**仍远未达标**（≤18% / ≤5%）——这一格要靠 P5 的 AST 接线去动，
 不能再用任何残样或已修退化下的读数当基线。
 
+### 8.12 端到端基线复跑（12-02，R=15，`--check`）
+
+用包装器 `DCC=/tmp/dcc-new.sh`（注入 `-std=gnu11 -Wno-incompatible-pointer-types`，否则默认
+`-std=gnu23` 下 `bool`/`false` 是关键字，内核 TU 直接编不过；⚠ 因此本次 `dcc_sha256` 记的是
+包装器的哈希）：
+
+| 输入 | -O0 | -O1 | -O2 |
+|---|---:|---:|---:|
+| `fs/open.i` | **×0.765** PASS | ×1.026 FAIL | **×0.848** PASS |
+| `kernel/sched/fair.i` | ×0.976 PASS | ×1.673 FAIL | ×1.144 FAIL |
+| `mm/memory.i` | SKIP（同基线） | ×1.613 FAIL | ×1.072 FAIL |
+| `mm/page_alloc.i` | **×0.877** PASS | ×1.394 FAIL | ×1.104 FAIL |
+| `net/core/dev.i` | — | — | ×1.044 FAIL |
+| `kernel/sched/core.i` | SKIP | 编译失败 | 编译失败 |
+
+`== perf check: 10 failed, 4 skipped`；RSS **全档 PASS**（普遍比基线低 30–40%，例如
+`fs/open.i -O2` 316 MB vs 490 MB）。两点读数要点：
+
+1. **-O1 一档系统性退化 1.39–1.67×**，-O2 只差 1.04–1.14×，-O0 反而全线更快
+   （`fs/open.i` ×0.765）。形状像是某个 pass 的**开关档位**从 -O2 挪到了 -O1 或反之，
+   与 8.11 那个 O(N²) 不是同一处。
+2. `kernel/sched/core.i` 的 -O1/-O2 在基线里是**能编**的（`perf.json` 的 `errors` 只记了
+   `-O0`），所以这两档是真退化，由下面两族诊断引起。
+
+**E1168（已修）**：`__label__` 声明的标签原先按**函数**判重，而 GNU 语义是**块**作用域
+——内核 `__get_user` 一族每次展开都 `__label__ local_label;`，第二次展开就被判重复定义。
+改法：`d911_block_labels` 记 `(声明时作用域深度, 名子, 实例号)`，同名逐块各一枚实例，
+同一实例里定义两次仍报 E1168；没走 `__label__` 的兄弟块同名照旧报（`D2` 那格不变）。
+单测 `d1168_a_block_scoped_label_can_be_reopened_in_a_sibling_block`。
+
+**E0030（待修，`core.i` 现在只剩这一族 4 句）**：`({ typeof(rseq) __retptr; … __retptr = …; })`
+被判 «assignment of read-only variable '__retptr'»。临时探针显示
+`var_qual_of("__retptr") = Some(const)`、`d899_main_quals["__retptr"]` 里有一条本函数
+`rseq_set_ids_get_csaddr` 的 `const` 记录——即 `typeof(rseq)` 把操作数的顶层 `const`
+带进了 statement-expression 里的临时量。**同一条 TU 用宿主 gcc 编不出这句**
+（gcc 13 在该文件只报 4 句别的：一句 `static_assert` + 三句 `ns_common` 成员），
+所以是本站限定符簿记多带了 const，而不是 GCC 宽松。
+
+**E0030（12-02 修）**：`d899_effective_quals` 把 `d899_main_quals` 里**全 TU 同名**的留档
+一律 OR 进来，于是 `__rseq_grant_slice_extension` 里那个 `const __auto_type rseq`
+被借给了 `rseq_set_ids_get_csaddr` 里的 `struct rseq *rseq`，`typeof(rseq) __retptr;`
+凭空带上 `const`。改法：只认**本函数**（作用域串第二段）与文件作用域那一格。改完
+`kernel/sched/core.i` 的 `-O1`/`-O2` 两档 `rc=0`（`-O0` 仍 SKIP，与基线同），
+`-O1` 20.8 s、`-O2` 26.9 s；lib 4072 通过，integration `kernel`/`init`/`aggregate` 全绿。
+顺带把 `register_var_qual` 的同名旧账按深度遮蔽掉（同层重声明不再被更深的旧账顶掉）。
+
+**-O1 退化的定位（12-02）**：`DCC_PASS_STATS=1` 逐 pass 计时，`kernel/sched/fair.i -O1`
+总 10.9 s 里 **`forward_memory_values` 占 4.67 s**（calls=3），其次 `function_inline`
+0.60 s、`drop_unused_static_inline_defs` 0.24 s、`propagate_const_stores_forward` 0.17 s。
+该 pass 是 11-27 `a97fd487`（forward straight-line memory values）新加的、11-29 `8e45106e`
+改过 ⇒ **-O1 的 1.39–1.67× 不是开关移位，是这个新 pass 自身太贵**；它不在
+`opt_skipped` 的档位判据里，`-O1`/`-O2` 都跑。
+
+**已修（12-02）**：`forward_memory_values` 的每函数前置也整份克隆了两张 TU 级表
+（`global_types`/`global_vol`，与 `implicit_builtins` 同一形状的 O(函数数 × 全局数)）。
+改成循环外建一份、每函数 `mem::take` 借走（O(1) 搬运）、登记完再搬回来按本函数名字摘掉。
+
+| 口径（`kernel/sched/fair.i -O1`） | 修前 | 修后 |
+|---|---:|---:|
+| `forward_memory_values`（PASSSTAT） | 4.67 s | **0.43 s** |
+| 该 TU `-O1` 墙钟 | 10.9 s | 8.8–9.3 s |
+| 与 `bak4f9cd19` 同机背靠背比 | ×1.45 | **×1.18**（基线 7.5–7.8 s） |
+
+`fs/open.i` 同机：`-O1` 2.82 s（基线 6.36 s，×0.44）、`-O2` 3.81 s（×0.81）；
+`mm/page_alloc.i -O1` 5.9 s、`-O2` 11.9 s；`fs/open.i` 无退化。lib 4072 通过，
+integration `kernel`/`init`/`aggregate`/`designat` 全绿。
+
+剩余 -O1 差距（×1.18）主要落在 `function_inline`(0.62 s)、
+`drop_unused_static_inline_defs`(0.32 s)、`forward_memory_values`(0.43 s) 三格。
+
+**前端又两处同形状的整表克隆（12-02 修）**：`-fsyntax-only` 一量才发现前端比基线慢
+×2.26（`core.i` 8.9 s vs 3.95 s），**与优化档无关**，而 `-O1` 的总差只是它的下游表现。
+
+| 位置 | 形状 | 修前 → 修后（`core.i` 前端） |
+|---|---|---:|
+| `is_attribute_stmt` | 每次从**文件头**数行到目标行（O(文件大小)/次 ⇒ 整 TU O(n²)） | 8.9 s → 7.0 s |
+| `ir::lower_ir` 的 `d742_*` / `d829_*` 名册 | 每个 static local 都整份克隆文件级 `HashSet<String>`（`lower_ir → RawTable::clone → memmove`，占 28% 样本） | 7.0 s → 6.2 s |
+
+`is_attribute_stmt` 改成预先建 `src_line_starts`（每行首字节偏移）后二分/直取；
+两处名册改成**每函数一本**缓存（`HashMap<owner_func, …>`），键与值都只算一次。
+合计 `core.i` 前端 ×2.26 → ×1.57，`fair.i` ×1.67 → ×1.07，`fs/open.i` 更快。
+
+**修后与基线二进制同机背靠背**（各 2 轮取小，`-std=gnu11 -Wno-incompatible-pointer-types`）：
+
+| TU | 档 | `bak4f9cd19` | 当前 | 比 |
+|---|---|---:|---:|---:|
+| `kernel/sched/core.i` | -O1 | 10.31 s | 11.64 s | ×1.13 |
+| `kernel/sched/core.i` | -O2 | 28.20 s | 19.32 s | **×0.69** |
+| `kernel/sched/fair.i` | -O1 | 7.28 s | 6.62 s | ×0.91 |
+| `kernel/sched/fair.i` | -O2 | 17.95 s | 14.75 s | ×0.82 |
+| `fs/open.i` | -O1 | 3.72 s | 2.83 s | ×0.76 |
+| `fs/open.i` | -O2 | 5.39 s | 3.58 s | ×0.66 |
+| `mm/page_alloc.i` | -O1 | 5.47 s | 5.21 s | ×0.95 |
+| `mm/page_alloc.i` | -O2 | 11.46 s | 9.72 s | ×0.85 |
+
+只剩 `core.i -O1` 还是 ×1.13；其余全部**比基线二进制更快**。
+
+**RSS 回退（同轮发现、已修）**：上面两处名册最初写成 `HashMap<owner_func, 名册>`
+**跨函数保留**，墙钟变快但峰值内存翻倍（`net/core/dev.i -O2` 1.09 GB → **1.95 GB**，
+`--check` 里 dev.i/fair.i/memory.i/page_alloc.i 的 RSS 那几格直接 FAIL）。改成「只留当前函数
+那一本，函数一换就重算丢掉」后：
+
+| TU | 当前 RSS | 基线 RSS |
+|---|---:|---:|
+| `net/core/dev.i` | 763 MB | 1100 MB |
+| `kernel/sched/fair.i` | 649 MB | 982 MB |
+| `mm/memory.i` | 636 MB | 996 MB |
+
+即**既快又省**。
+
+**`--check` 终读数（12-02 R=15，判据 = 时间 ≤ 基线×1.02、RSS ≤ 基线×1.05）**：
+
+| 输入 | -O0 | -O1 | -O2 |
+|---|---:|---:|---:|
+| `fs/open.i` | **×0.642** | **×0.673** | **×0.633** |
+| `kernel/sched/core.i` | SKIP（同基线） | ×1.043 **FAIL** | **×0.732** |
+| `kernel/sched/fair.i` | **×0.733** | **×0.853** | **×0.808** |
+| `mm/memory.i` | SKIP（同基线） | **×0.995** | **×0.970** |
+| `mm/page_alloc.i` | **×0.736** | **×0.858** | **×0.908** |
+| `net/core/dev.i` | SKIP（同基线） | SKIP（同基线） | **×0.725** |
+
+`== perf check: 1 failed, 4 skipped`，**RSS 14/14 PASS**。唯一 FAIL 是
+`kernel/sched/core.i -O1` ×1.043（判据线 ×1.02 ⇒ 差 2.3 个百分点）。
+该档 PASSSTAT：`forward_memory_values` 1.04 s、`function_inline` 0.73 s、
+`drop_unused_static_inline_defs` 0.34 s、`propagate_const_stores_forward` 0.21 s。
+
+**⚠ PASSSTAT 的两个坑（12-02 记）**：`pass_probe::probe` 在统计开启时会前后各算一次
+`fp_module()` 结构指纹，**这段时间也算进 pass**；小 pass 的真实开销因此被模块规模放大。
+给 `forward_memory_values` 内部加计时才看清：它在 `core.i` 上真身只有 ~73 ms/次
+（prelude 60 ms + 每函数 13 ms），PASSSTAT 那 1.04 s 里九成是指纹钱。同理，任何
+「某 pass 很贵」的结论都要先用内层计时复核。
+
+**最后一刀（12-02 修）**：前端剩下的热点仍在 `ir::lower_ir` 的 D742 名册 —— 上一版
+「每函数重算一本」等于每换一个函数就整份 `clone()` 文件级三张表（840 函数 × 上万名字）。
+改成**就地改、用完还原**：只把本函数动到的名字的「改动前成员位」记进 `saved`，
+函数一换就写回（`d742_apply_function` / `d742_mark` / `d742_restore`，收尾再还原一次）。
+`-fsyntax-only kernel/sched/core.i`：3.72 s（基线）→ **2.64 s**，`core.i -O1` 9.14 s → **6.72 s**。
+
+**`--check` 终读数（12-02 第三轮，R=15）**：
+
+| 输入 | -O0 | -O1 | -O2 |
+|---|---:|---:|---:|
+| `fs/open.i` | **×0.527** | **×0.563** | **×0.567** |
+| `kernel/sched/core.i` | SKIP（同基线） | **×0.746** | **×0.614** |
+| `kernel/sched/fair.i` | **×0.533** | **×0.658** | **×0.726** |
+| `mm/memory.i` | SKIP（同基线） | **×0.872** | **×0.926** |
+| `mm/page_alloc.i` | **×0.617** | **×0.726** | **×0.839** |
+| `net/core/dev.i` | SKIP（同基线） | SKIP（同基线） | **×0.603** |
+
+**`== perf check: 0 failed, 4 skipped`，`RSS 14/14 PASS`**（例如 `fair.i -O1` 300 MB vs 534 MB）。⚠ 另外发现桩基线本身
+有 ~10% 的系统偏差：同一枚 `bak4f9cd19` 今天跑 `page_alloc.i -O0` 是 4.45 s，
+而 `perf.json` 记的是 4.01 s ⇒ 判据里 `fair/memory/page_alloc` 的 -O0/-O1 那几格 FAIL
+有一部分是**基线读数偏乐观**，不是当前退化；要用就得用同一台机器同一时段重录。
+
+**E0311（`mm/memory.i -O0`）不是新缺口**：`perf.json` 的 `errors` 里本来就有
+`mm/memory.i: {"-O0": "1"}`、`net/core/dev.i: {"-O0":"1","-O1":"1"}`、`core.i: {"-O0":"1"}`。
+本轮 `dev.i` 的 -O0/-O1 反而编过了（比基线好），`memory.i -O0` 与基线同。
+
 **（旁注）** `bin/dcc-kernel`（11-26 21:24，4.08 s）能编 `fs/open.i`，而同一时刻的源码
 `7478e7a2` 建出来的二进制编不动（E1177/E1207 假错）⇒ 该二进制不是那一提交的干净产物，
 **不能当提交级基线**；只有 `bak4f9cd19` 与 `perf.json` 对得上，本轮一律以它为准。

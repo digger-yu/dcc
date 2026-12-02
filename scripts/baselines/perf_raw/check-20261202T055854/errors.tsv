@@ -1,0 +1,4 @@
+kernel/sched/core.i	-O0	1
+kernel/sched/core.i	-O1	1
+kernel/sched/core.i	-O2	1
+mm/memory.i	-O0	1

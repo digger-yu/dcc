@@ -360,6 +360,13 @@ temp_path aux
 fixture_root aux
 work_dir aux
 gxx_available aux
+gcc_arg aux
+gcc_args aux
+gcc_is_available aux
+gcc_is_15_or_newer aux
+gcc_source_compiles aux
+host_gcc_command aux
+host_gcc_is_15_or_newer aux
 fixtures_in aux
 all_groups aux
 empty_class aux

@@ -44,6 +44,12 @@ pub fn rewrite(prog: &mut Program, fast_math: bool) {
             _ => {},
         }
     }
+    // 🔴 保护集只建一份，逐函数增删局部名。旧写法在每个函数体上
+    // `globals.clone()` 一次，于是 N 个函数 = O(N²) 次 `String` 克隆：
+    // 6000 个空函数从 96 ms 涨到 2.0 s、分配 37 M 次（见
+    // docs/alloc-arena-interning-plan.md §8.11）。增删量是每函数自己的局部名，
+    // 与 TU 规模无关。
+    let mut prot = globals.clone();
     for d in &mut prog.decls {
         match d {
             Decl::Func(f) => {
@@ -57,12 +63,17 @@ pub fn rewrite(prog: &mut Program, fast_math: bool) {
                 }
                 if let Some(body) = &mut f.body {
                     collect_block(body, &mut local);
-                    let mut prot = globals.clone();
-                    prot.extend(local);
+                    let added: Vec<String> = local.difference(&prot).cloned().collect();
+                    for n in &added {
+                        prot.insert(n.clone());
+                    }
                     rewrite_block(body, &prot, fast_math);
                     if fast_math {
                         fold_sqrt_comparison_identities(body, &f.params, &prot);
                         fold_log_exp_identities(body, &f.params, &prot);
+                    }
+                    for n in &added {
+                        prot.remove(n);
                     }
                 }
             },

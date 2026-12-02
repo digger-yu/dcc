@@ -10525,6 +10525,12 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
     if global_asm {
         nondistinct_symbols.extend(global_names.iter().cloned());
     }
+    // 每函数只**借走**共享的那两本（`mem::take` 是 O(1) 搬运），登记完再搬回来、摘掉本函数
+    // 新加的名字。旧写法在每个函数体上 `global_types.clone()` —— 与
+    // `implicit_builtins::rewrite` 同一形状的 O(函数数 × 全局数)：
+    // `kernel/sched/fair.i -O1` 里这一格独占 4.67 s（docs/…§8.12）。
+    let mut shared_var_types = global_types.clone();
+    let mut shared_volatile = global_vol.clone();
     let mut any = false;
     for decl in &mut prog.decls {
         let Decl::Func(f) = decl else { continue };
@@ -10533,16 +10539,6 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
             .iter()
             .filter_map(|p| p.name.as_ref().map(|id| id.name.to_string()))
             .collect();
-        let mut var_types = global_types.clone();
-        let mut volatile_names = global_vol.clone();
-        for p in &f.params {
-            if let Some(id) = &p.name {
-                var_types.insert(id.name.to_string(), p.ty.clone());
-                if p.quals.is_volatile() || crate::ast::type_has_volatile(&p.ty) {
-                    volatile_names.insert(id.name.to_string());
-                }
-            }
-        }
         if func_contains_rt_call(f, &rt_names) {
             continue;
         }
@@ -10565,6 +10561,22 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
         {
             continue;
         }
+        let mut var_types = std::mem::take(&mut shared_var_types);
+        let mut volatile_names = std::mem::take(&mut shared_volatile);
+        for p in &f.params {
+            if let Some(id) = &p.name {
+                var_types.insert(id.name.to_string(), p.ty.clone());
+                if p.quals.is_volatile() || crate::ast::type_has_volatile(&p.ty) {
+                    volatile_names.insert(id.name.to_string());
+                }
+            }
+        }
+        // 本函数登记过的名字，用完逐个摘回去（数量 = 本函数局部名个数，与 TU 规模无关）。
+        let local_names: Vec<String> = param_names
+            .iter()
+            .chain(decl_counts.keys())
+            .cloned()
+            .collect();
         let mut automatic_names = std::collections::HashSet::new();
         let mut static_symbols = std::collections::HashSet::new();
         let mut asm_mentioned: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -10661,6 +10673,21 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
             .collect();
         facts.extend(static_const_facts.iter().cloned());
         any |= fwd_items(&mut body.items, &mut facts, &ctx);
+        let FwdCtx {
+            var_types,
+            volatile_names,
+            ..
+        } = ctx;
+        shared_var_types = var_types;
+        shared_volatile = volatile_names;
+        for n in &local_names {
+            if !global_types.contains_key(n) {
+                shared_var_types.remove(n);
+            }
+            if !global_vol.contains(n) {
+                shared_volatile.remove(n);
+            }
+        }
     }
     any
 }

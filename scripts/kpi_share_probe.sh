@@ -43,8 +43,13 @@ mkdir -p "$OUT"
 
 O=$(mktemp -d); trap 'rm -rf "$O"' EXIT
 data="$OUT/$TAG-ktu.data"
+# 编译失败时 `perf record` 自己仍返回 0（子 shell 的退出码不穿透），夹具会拿一段
+# 只跑到诊断点的残样算份额 ⇒ 用标记文件把「整轮都编过」钉住，否则样本一律作废。
+marker="$O/ran_ok"
+rm -f "$marker"
 perf record -e cpu-clock -F 999 -q -o "$data" -- bash -c \
-    'for i in $(seq 1 '"$RUNS"'); do "'"$DCC"'" -O2 -c -o '"$O"'/o$i.o "'"$TU"'" || exit 2; done' 2>&1 | tail -1
+    'for i in $(seq 1 '"$RUNS"'); do "'"$DCC"'" -O2 -c -o '"$O"'/o$i.o "'"$TU"'" || exit 2; done; : > '"$marker"'' 2>&1 | tail -1
+[ -f "$marker" ] || { echo "编译失败：$TU 在 $DCC 下没编过，本次样本不可用（份额会偏读）" >&2; exit 3; }
 perf report -i "$data" --stdio -s comm,symbol --percent-limit 0 > "$OUT/$TAG-ktu.txt" 2>/dev/null || exit 2
 
 python3 - "$TAG" "$OUT/$TAG-ktu.txt" <<'PY'

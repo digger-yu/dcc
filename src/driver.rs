@@ -642,6 +642,7 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
             weak_symbols: weak_symbols.clone(),
             warn_int_truncation: cfg.warn_int_truncation,
             warn_int_conversion: cfg.warn_int_conversion,
+            suppress_incompatible_ptr_types: !cfg.warn_incompatible_ptr_types,
             is_c23: matches!(cfg.std, crate::cli::StdMode::C23 | crate::cli::StdMode::Gnu23),
             // 🔴 `D864`：C99 才有的写法（`for` 的 init 声明）只在 `-std` 上分岔，`permissive` 不参与。
             c89_mode: matches!(cfg.std, crate::cli::StdMode::C89 | crate::cli::StdMode::Gnu89),

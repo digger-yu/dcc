@@ -1,0 +1,270 @@
+kernel/sched/core.i	-O0	1	FAILED
+kernel/sched/core.i	-O1	1	FAILED
+kernel/sched/core.i	-O2	1	FAILED
+kernel/sched/core.i	-O0	2	FAILED
+kernel/sched/core.i	-O1	2	FAILED
+kernel/sched/core.i	-O2	2	FAILED
+kernel/sched/core.i	-O0	3	FAILED
+kernel/sched/core.i	-O1	3	FAILED
+kernel/sched/core.i	-O2	3	FAILED
+kernel/sched/core.i	-O0	4	FAILED
+kernel/sched/core.i	-O1	4	FAILED
+kernel/sched/core.i	-O2	4	FAILED
+kernel/sched/core.i	-O0	5	FAILED
+kernel/sched/core.i	-O1	5	FAILED
+kernel/sched/core.i	-O2	5	FAILED
+kernel/sched/core.i	-O0	6	FAILED
+kernel/sched/core.i	-O1	6	FAILED
+kernel/sched/core.i	-O2	6	FAILED
+kernel/sched/core.i	-O0	7	FAILED
+kernel/sched/core.i	-O1	7	FAILED
+kernel/sched/core.i	-O2	7	FAILED
+kernel/sched/core.i	-O0	8	FAILED
+kernel/sched/core.i	-O1	8	FAILED
+kernel/sched/core.i	-O2	8	FAILED
+kernel/sched/core.i	-O0	9	FAILED
+kernel/sched/core.i	-O1	9	FAILED
+kernel/sched/core.i	-O2	9	FAILED
+kernel/sched/core.i	-O0	10	FAILED
+kernel/sched/core.i	-O1	10	FAILED
+kernel/sched/core.i	-O2	10	FAILED
+kernel/sched/core.i	-O0	11	FAILED
+kernel/sched/core.i	-O1	11	FAILED
+kernel/sched/core.i	-O2	11	FAILED
+kernel/sched/core.i	-O0	12	FAILED
+kernel/sched/core.i	-O1	12	FAILED
+kernel/sched/core.i	-O2	12	FAILED
+kernel/sched/core.i	-O0	13	FAILED
+kernel/sched/core.i	-O1	13	FAILED
+kernel/sched/core.i	-O2	13	FAILED
+kernel/sched/core.i	-O0	14	FAILED
+kernel/sched/core.i	-O1	14	FAILED
+kernel/sched/core.i	-O2	14	FAILED
+kernel/sched/core.i	-O0	15	FAILED
+kernel/sched/core.i	-O1	15	FAILED
+kernel/sched/core.i	-O2	15	FAILED
+kernel/sched/fair.i	-O0	1	6436547892	313184	0	347788
+kernel/sched/fair.i	-O1	1	11992011938	312224	0	314005
+kernel/sched/fair.i	-O2	1	23874235092	674476	0	593781
+kernel/sched/fair.i	-O0	2	6504370347	308732	0	347788
+kernel/sched/fair.i	-O1	2	12053435061	311956	0	314005
+kernel/sched/fair.i	-O2	2	18979103055	658452	0	593781
+kernel/sched/fair.i	-O0	3	6279810702	308624	0	347788
+kernel/sched/fair.i	-O1	3	11933840814	311764	0	314005
+kernel/sched/fair.i	-O2	3	24410865978	662152	0	593781
+kernel/sched/fair.i	-O0	4	6283809042	323356	0	347788
+kernel/sched/fair.i	-O1	4	12003919163	312272	0	314005
+kernel/sched/fair.i	-O2	4	18793100044	675872	0	593781
+kernel/sched/fair.i	-O0	5	6221986033	323160	0	347788
+kernel/sched/fair.i	-O1	5	12200763954	312264	0	314005
+kernel/sched/fair.i	-O2	5	22969496287	674972	0	593781
+kernel/sched/fair.i	-O0	6	5690258353	313204	0	347788
+kernel/sched/fair.i	-O1	6	10878713474	307352	0	314005
+kernel/sched/fair.i	-O2	6	16909453880	668716	0	593781
+kernel/sched/fair.i	-O0	7	5628530136	313176	0	347788
+kernel/sched/fair.i	-O1	7	11029791236	312128	0	314005
+kernel/sched/fair.i	-O2	7	16768777453	675164	0	593781
+kernel/sched/fair.i	-O0	8	5560936507	323208	0	347788
+kernel/sched/fair.i	-O1	8	10707813354	307500	0	314005
+kernel/sched/fair.i	-O2	8	16859083202	665008	0	593781
+kernel/sched/fair.i	-O0	9	5628884896	323336	0	347788
+kernel/sched/fair.i	-O1	9	10905928040	311916	0	314005
+kernel/sched/fair.i	-O2	9	16431943752	664464	0	593781
+kernel/sched/fair.i	-O0	10	5571326197	313324	0	347788
+kernel/sched/fair.i	-O1	10	10828702165	307364	0	314005
+kernel/sched/fair.i	-O2	10	16515629791	678168	0	593781
+kernel/sched/fair.i	-O0	11	5565623880	308752	0	347788
+kernel/sched/fair.i	-O1	11	10782441730	315296	0	314005
+kernel/sched/fair.i	-O2	11	16595648256	662932	0	593781
+kernel/sched/fair.i	-O0	12	5583850812	313064	0	347788
+kernel/sched/fair.i	-O1	12	10638633066	315300	0	314005
+kernel/sched/fair.i	-O2	12	16466560595	673704	0	593781
+kernel/sched/fair.i	-O0	13	5545176681	323356	0	347788
+kernel/sched/fair.i	-O1	13	10669795416	315416	0	314005
+kernel/sched/fair.i	-O2	13	16638086615	675368	0	593781
+kernel/sched/fair.i	-O0	14	5485609854	323348	0	347788
+kernel/sched/fair.i	-O1	14	10532967406	315412	0	314005
+kernel/sched/fair.i	-O2	14	16494707599	666036	0	593781
+kernel/sched/fair.i	-O0	15	5520349245	308756	0	347788
+kernel/sched/fair.i	-O1	15	10681622185	315296	0	314005
+kernel/sched/fair.i	-O2	15	16606997509	659460	0	593781
+mm/memory.i	-O0	1	FAILED
+mm/memory.i	-O1	1	8242901556	277756	0	305005
+mm/memory.i	-O2	1	16686494615	649348	0	486851
+mm/memory.i	-O0	2	FAILED
+mm/memory.i	-O1	2	8175256885	277432	0	305005
+mm/memory.i	-O2	2	16572137134	654088	0	486851
+mm/memory.i	-O0	3	FAILED
+mm/memory.i	-O1	3	8055867019	281872	0	305005
+mm/memory.i	-O2	3	16598244535	652164	0	486851
+mm/memory.i	-O0	4	FAILED
+mm/memory.i	-O1	4	8094922014	277632	0	305005
+mm/memory.i	-O2	4	16723118766	651804	0	486851
+mm/memory.i	-O0	5	FAILED
+mm/memory.i	-O1	5	8167511279	273688	0	305005
+mm/memory.i	-O2	5	16571448123	647300	0	486851
+mm/memory.i	-O0	6	FAILED
+mm/memory.i	-O1	6	8262200140	281724	0	305005
+mm/memory.i	-O2	6	16837698058	644228	0	486851
+mm/memory.i	-O0	7	FAILED
+mm/memory.i	-O1	7	8069384336	273544	0	305005
+mm/memory.i	-O2	7	16611011832	648592	0	486851
+mm/memory.i	-O0	8	FAILED
+mm/memory.i	-O1	8	8176371014	277648	0	305005
+mm/memory.i	-O2	8	16436036789	648456	0	486851
+mm/memory.i	-O0	9	FAILED
+mm/memory.i	-O1	9	8170551879	273700	0	305005
+mm/memory.i	-O2	9	16773381757	652160	0	486851
+mm/memory.i	-O0	10	FAILED
+mm/memory.i	-O1	10	8122115147	273424	0	305005
+mm/memory.i	-O2	10	16634075653	658300	0	486851
+mm/memory.i	-O0	11	FAILED
+mm/memory.i	-O1	11	8155465299	277764	0	305005
+mm/memory.i	-O2	11	16483476270	649348	0	486851
+mm/memory.i	-O0	12	FAILED
+mm/memory.i	-O1	12	8113505546	277780	0	305005
+mm/memory.i	-O2	12	16621612631	652300	0	486851
+mm/memory.i	-O0	13	FAILED
+mm/memory.i	-O1	13	8217584993	277780	0	305005
+mm/memory.i	-O2	13	16601194235	652864	0	486851
+mm/memory.i	-O0	14	FAILED
+mm/memory.i	-O1	14	8098400407	281868	0	305005
+mm/memory.i	-O2	14	16463128763	647416	0	486851
+mm/memory.i	-O0	15	FAILED
+mm/memory.i	-O1	15	8232344222	277648	0	305005
+mm/memory.i	-O2	15	16643559772	650492	0	486851
+mm/page_alloc.i	-O0	1	3517045004	268400	0	257401
+mm/page_alloc.i	-O1	1	6259623897	257260	0	221969
+mm/page_alloc.i	-O2	1	10710811707	540916	0	407992
+mm/page_alloc.i	-O0	2	3478684793	264692	0	257401
+mm/page_alloc.i	-O1	2	6309445753	257396	0	221969
+mm/page_alloc.i	-O2	2	10834906827	545280	0	407992
+mm/page_alloc.i	-O0	3	3520559384	268292	0	257401
+mm/page_alloc.i	-O1	3	6255701659	261044	0	221969
+mm/page_alloc.i	-O2	3	10600576877	541292	0	407992
+mm/page_alloc.i	-O0	4	3533092401	268296	0	257401
+mm/page_alloc.i	-O1	4	6487092862	257268	0	221969
+mm/page_alloc.i	-O2	4	10648598747	538228	0	407992
+mm/page_alloc.i	-O0	5	3514659345	268276	0	257401
+mm/page_alloc.i	-O1	5	6295469629	260760	0	221969
+mm/page_alloc.i	-O2	5	10795969559	544756	0	407992
+mm/page_alloc.i	-O0	6	3492338255	264572	0	257401
+mm/page_alloc.i	-O1	6	6373521834	251772	0	221969
+mm/page_alloc.i	-O2	6	10687815373	533416	0	407992
+mm/page_alloc.i	-O0	7	3618207229	268396	0	257401
+mm/page_alloc.i	-O1	7	6272641463	260824	0	221969
+mm/page_alloc.i	-O2	7	10623372329	542452	0	407992
+mm/page_alloc.i	-O0	8	3516973214	268272	0	257401
+mm/page_alloc.i	-O1	8	6218426436	257396	0	221969
+mm/page_alloc.i	-O2	8	10614431037	548764	0	407992
+mm/page_alloc.i	-O0	9	3545528078	264688	0	257401
+mm/page_alloc.i	-O1	9	6392337160	257404	0	221969
+mm/page_alloc.i	-O2	9	10683327050	523636	0	407992
+mm/page_alloc.i	-O0	10	3483757595	261104	0	257401
+mm/page_alloc.i	-O1	10	6347193094	264692	0	221969
+mm/page_alloc.i	-O2	10	10634160413	546184	0	407992
+mm/page_alloc.i	-O0	11	3637359137	264816	0	257401
+mm/page_alloc.i	-O1	11	6353282296	260868	0	221969
+mm/page_alloc.i	-O2	11	10745366802	546024	0	407992
+mm/page_alloc.i	-O0	12	3504540570	264496	0	257401
+mm/page_alloc.i	-O1	12	6234851273	257524	0	221969
+mm/page_alloc.i	-O2	12	10795017799	539896	0	407992
+mm/page_alloc.i	-O0	13	3561487117	268256	0	257401
+mm/page_alloc.i	-O1	13	6274351233	257272	0	221969
+mm/page_alloc.i	-O2	13	10674105285	534764	0	407992
+mm/page_alloc.i	-O0	14	3505504549	260980	0	257401
+mm/page_alloc.i	-O1	14	6249487192	257380	0	221969
+mm/page_alloc.i	-O2	14	10633542260	545012	0	407992
+mm/page_alloc.i	-O0	15	3510506278	260964	0	257401
+mm/page_alloc.i	-O1	15	6432628896	260976	0	221969
+mm/page_alloc.i	-O2	15	10615701307	544636	0	407992
+fs/open.i	-O0	1	2154416666	200160	0	47827
+fs/open.i	-O1	1	3034283336	202272	0	41803
+fs/open.i	-O2	1	3959120010	312724	0	44120
+fs/open.i	-O0	2	2203070212	202624	0	47827
+fs/open.i	-O1	2	3023057049	198644	0	41803
+fs/open.i	-O2	2	3998106162	319244	0	44120
+fs/open.i	-O0	3	2153250969	200036	0	47827
+fs/open.i	-O1	3	3026935732	198656	0	41803
+fs/open.i	-O2	3	3945262223	316676	0	44120
+fs/open.i	-O0	4	2181000310	203900	0	47827
+fs/open.i	-O1	4	3087518779	198520	0	41803
+fs/open.i	-O2	4	3964086430	313100	0	44120
+fs/open.i	-O0	5	2152855483	206348	0	47827
+fs/open.i	-O1	5	3178624777	199568	0	41803
+fs/open.i	-O2	5	3941493472	312716	0	44120
+fs/open.i	-O0	6	2185123801	204024	0	47827
+fs/open.i	-O1	6	2997548016	202496	0	41803
+fs/open.i	-O2	6	3933732055	316804	0	44120
+fs/open.i	-O0	7	2155072201	204056	0	47827
+fs/open.i	-O1	7	3026978960	202504	0	41803
+fs/open.i	-O2	7	3997486901	316924	0	44120
+fs/open.i	-O0	8	2159449720	204032	0	47827
+fs/open.i	-O1	8	3028970559	198664	0	41803
+fs/open.i	-O2	8	3925465062	312836	0	44120
+fs/open.i	-O0	9	2204276998	204044	0	47827
+fs/open.i	-O1	9	3057292875	195724	0	41803
+fs/open.i	-O2	9	4067536138	316912	0	44120
+fs/open.i	-O0	10	2221832494	206336	0	47827
+fs/open.i	-O1	10	3066255348	198608	0	41803
+fs/open.i	-O2	10	3948808994	316684	0	44120
+fs/open.i	-O0	11	2236978423	204036	0	47827
+fs/open.i	-O1	11	3091492625	198652	0	41803
+fs/open.i	-O2	11	4008717825	311948	0	44120
+fs/open.i	-O0	12	2179845309	204172	0	47827
+fs/open.i	-O1	12	3135921771	199428	0	41803
+fs/open.i	-O2	12	4003569655	319372	0	44120
+fs/open.i	-O0	13	2196940764	204036	0	47827
+fs/open.i	-O1	13	3138046013	198652	0	41803
+fs/open.i	-O2	13	4072965272	314132	0	44120
+fs/open.i	-O0	14	2147423735	206340	0	47827
+fs/open.i	-O1	14	3112877700	202488	0	41803
+fs/open.i	-O2	14	4026303654	316668	0	44120
+fs/open.i	-O0	15	2217846964	204036	0	47827
+fs/open.i	-O1	15	3116850325	198668	0	41803
+fs/open.i	-O2	15	3872487118	315768	0	44120
+net/core/dev.i	-O0	1	11471119130	388152	0	466932
+net/core/dev.i	-O1	1	22975015093	386036	0	388952
+net/core/dev.i	-O2	1	28745980570	785840	0	469479
+net/core/dev.i	-O0	2	11407733518	388228	0	466932
+net/core/dev.i	-O1	2	22545841949	385776	0	388952
+net/core/dev.i	-O2	2	28690823995	802832	0	469479
+net/core/dev.i	-O0	3	11344312340	395300	0	466932
+net/core/dev.i	-O1	3	22562067927	381600	0	388952
+net/core/dev.i	-O2	3	28952792494	813588	0	469479
+net/core/dev.i	-O0	4	11385671267	388164	0	466932
+net/core/dev.i	-O1	4	23046876300	381708	0	388952
+net/core/dev.i	-O2	4	29207135373	787720	0	469479
+net/core/dev.i	-O0	5	11901544891	388292	0	466932
+net/core/dev.i	-O1	5	23241731669	385792	0	388952
+net/core/dev.i	-O2	5	28528619228	806168	0	469479
+net/core/dev.i	-O0	6	11421303023	395204	0	466932
+net/core/dev.i	-O1	6	22894318971	385784	0	388952
+net/core/dev.i	-O2	6	28810285693	790188	0	469479
+net/core/dev.i	-O0	7	11390743373	388284	0	466932
+net/core/dev.i	-O1	7	22763076289	385788	0	388952
+net/core/dev.i	-O2	7	28732550164	799256	0	469479
+net/core/dev.i	-O0	8	11406425838	388300	0	466932
+net/core/dev.i	-O1	8	22806388682	381708	0	388952
+net/core/dev.i	-O2	8	28428219453	798864	0	469479
+net/core/dev.i	-O0	9	11450964325	388164	0	466932
+net/core/dev.i	-O1	9	23424209650	381592	0	388952
+net/core/dev.i	-O2	9	28765748455	800252	0	469479
+net/core/dev.i	-O0	10	11704940284	388308	0	466932
+net/core/dev.i	-O1	10	23185398556	381840	0	388952
+net/core/dev.i	-O2	10	30185274945	778144	0	469479
+net/core/dev.i	-O0	11	11623945614	388296	0	466932
+net/core/dev.i	-O1	11	22927505004	381572	0	388952
+net/core/dev.i	-O2	11	29095108562	798356	0	469479
+net/core/dev.i	-O0	12	11613459522	388172	0	466932
+net/core/dev.i	-O1	12	24522942134	381856	0	388952
+net/core/dev.i	-O2	12	33756778529	811536	0	469479
+net/core/dev.i	-O0	13	12581667850	388296	0	466932
+net/core/dev.i	-O1	13	25471496903	386064	0	388952
+net/core/dev.i	-O2	13	30105976937	808472	0	469479
+net/core/dev.i	-O0	14	11706947697	388296	0	466932
+net/core/dev.i	-O1	14	23223224038	381580	0	388952
+net/core/dev.i	-O2	14	29268107165	772480	0	469479
+net/core/dev.i	-O0	15	11905070447	395408	0	466932
+net/core/dev.i	-O1	15	24338490699	386052	0	388952
+net/core/dev.i	-O2	15	31018702621	774124	0	469479

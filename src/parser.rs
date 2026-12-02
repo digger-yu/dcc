@@ -149,6 +149,11 @@ pub struct ParseOptions {
     pub warn_int_truncation: bool,
     /// `-Wint-conversion`: 整数↔指针隐式转换警告
     pub warn_int_conversion: bool,
+    /// `-Wno-incompatible-pointer-types`: 关闭**指针↔指针**那一族的类别转换诊断
+    /// （`E1205` 传参那一句 / `E1207` return 那一句）。GCC 14+ 把这一族从 warning 升成
+    /// permerror，内核构建正是用这个旗标关掉的；整数↔指针那一族（`-Wint-conversion`）
+    /// 不受它影响。用「抑制」命名，`Default` 下诊断保持开启。
+    pub suppress_incompatible_ptr_types: bool,
     /// C23 模式 (-std=c23/gnu23): bool/true/false/alignas/thread_local/
     /// typeof_unqual 等 C23 关键字生效; 非 C23 模式保持普通标识符语义
     /// (兼容 `typedef _Bool bool;` 与 gnu11 内核代码)
@@ -622,6 +627,11 @@ type StructDefRecord = (Arc<Vec<Field>>, bool, usize, bool, bool);
 
 pub struct Parser<'a> {
     lex: Lexer<'a>,
+    /// 每一行的首字节偏移（0-based，`[0]` = 第 1 行）。
+    /// `is_attribute_stmt` 要按 `span.line/col` 回到源码字节位置；旧写法每次都从
+    /// 文件头数到目标行，单次 O(文件大小)、整 TU O(n²)
+    /// （`kernel/sched/fair.i -fsyntax-only` 里 25% 样本落在这一枚函数上）。
+    src_line_starts: Vec<u32>,
     cur: Tok,
     peek: Tok,
     diags: Vec<Diagnostic>,
@@ -739,6 +749,17 @@ pub struct Parser<'a> {
     /// （🔴 `D912`）。名册**按函数**：实测同名 label 在两枚函数里各算一枚互不见（`D3`/`D6`），而
     /// **兄弟块**里同名照样 duplicate（`D2`）⇒ 那一格作用域是函数而不是块。
     d911_labels: Vec<(Vec<(String, Span)>, Vec<(String, Span)>)>,
+    /// 🟢 GNU `__label__`：声明过的标签**局部到那个块**，兄弟块可以各自重开同名
+    /// （内核 `__get_user` 一族在每个宏展开里都 `__label__ local_label;`，函数级判重会把
+    /// 第二个展开当成重复定义 ⇒ 整枚 `kernel/sched/core.i` 编不动）。没声明过的标签仍按上面
+    /// 那本函数作用域名册算（`D2` 那格「兄弟块同名重复」不变）。
+    /// 记 `(声明时的作用域深度, 名子, 实例号)`：深度回退即失效，同名逐块各一枚实例。
+    d911_block_labels: Vec<(usize, String, u32)>,
+    /// 实例号 → 该实例第一枚定义落点（`duplicate label` 的伴句要用）。
+    d911_block_label_first: HashMap<u32, Span>,
+    /// 已经落过定义的实例号（同一实例的第二枚定义才是真重复）。
+    d911_block_label_defs: HashSet<u32>,
+    d911_block_label_next: u32,
     /// 🔴 `D899`：**主账那一枚的顶层限定符**。本站的 `Type` 不装顶层 qual（`const int v;` 折成
     /// `Type::Int`），而 gcc 要把「种类没换、只有顶层 qual 不同」那一问交成另一句
     /// `conflicting type qualifiers for ‘X’`（实测 `Q1`-`Q4`/`Q8`/`Q19`/`Q20`，两档同读，
@@ -1025,7 +1046,17 @@ impl<'a> Parser<'a> {
         let mut lex = Lexer::new(src, file);
         let cur = lex.next_tok();
         let peek = lex.next_tok();
+        let src_line_starts = {
+            let mut v = vec![0u32];
+            for (i, b) in src.iter().enumerate() {
+                if *b == b'\n' {
+                    v.push((i + 1) as u32);
+                }
+            }
+            v
+        };
         let p = Self {
+            src_line_starts,
             lex,
             cur,
             peek,
@@ -1062,6 +1093,10 @@ impl<'a> Parser<'a> {
             d1024_params: HashMap::new(),
             d896_params_unspecified: false,
             d911_labels: Vec::new(),
+            d911_block_labels: Vec::new(),
+            d911_block_label_first: HashMap::new(),
+            d911_block_label_defs: HashSet::new(),
+            d911_block_label_next: 0,
             d899_main_quals: HashMap::new(),
             d919_ret_quals: HashMap::new(),
             d919_written_ret_quals: HashMap::new(),
@@ -1562,6 +1597,8 @@ impl<'a> Parser<'a> {
                 &name.span,
                 ty.clone(),
                 d896_asked,
+                self.decl_storage.is_static,
+                self.decl_storage.is_extern,
             );
         }
         // 🔴 `D861` 读者（typedef 臂）：`typedef int IA[];` 写下的那枚空括号进名册 ⇒
@@ -4805,6 +4842,13 @@ impl<'a> Parser<'a> {
             // 由 `var_quals` 的深度判据处理。
             self.global_var_quals.insert(name.to_string(), q);
         }
+        // 同一层（或更深层残留）的同名旧账被这一枚声明**遮蔽**：`var_qual_of` 只看
+        // 「深度 ≤ 当前」的最后一条，不删就会被上一条更深的旧账顶掉。内核
+        // `struct rseq *rseq = …;` 之后 `typeof(rseq)` 带上前面某个
+        // `for (const __auto_type rseq = …)` 漏下来的 `const`（E0030 假错）就是这一格。
+        if let Some(list) = self.var_quals.get_mut(name) {
+            list.retain(|(rd, _)| *rd < d);
+        }
         self.var_quals
             .entry(name.to_string())
             .or_default()
@@ -6871,6 +6915,9 @@ impl<'a> Parser<'a> {
             // 没弹干净，串到下一枚函数会把同名 label 误报 duplicate（实测 `D3`/`D6` 两函数同名互不见）。
             if !is_nested_func {
                 self.d911_labels.clear();
+                self.d911_block_labels.clear();
+                self.d911_block_label_first.clear();
+                self.d911_block_label_defs.clear();
             }
             self.d911_labels.push((Vec::new(), Vec::new()));
             for p in &params {
@@ -10360,6 +10407,13 @@ impl<'a> Parser<'a> {
         sp: &Span,
         ty: Type,
         d896_asked: bool,
+        // 🔴 `D923` 的存储类必须由**调用点**给（取自已成形的声明），不能在这里读
+        // `self.decl_storage`：`d895_check_decl` 跑在函数体解析**之后**，体内任何一条
+        // 局部声明都会把 `decl_storage` 洗成「非 static」，于是
+        // `static inline int f(void){ int y; } static int f(void);` 会假报 E1177
+        // （内核 TU 上 42 处，见 docs/alloc-arena-interning-plan.md §8.10）。
+        written_static: bool,
+        written_extern: bool,
     ) {
         if name.is_empty() {
             return;
@@ -10422,10 +10476,9 @@ impl<'a> Parser<'a> {
         // 函数侧**任何**一枚没写 `static` 的都沿用（`Z6` `static void f(void); void f(void); static void f(void);`
         // gcc 两句都不交，而 `Y2`/`Y3`/`Z10` 三面「非 static 跟在 static 之后」全收）。
         if matches!(kind, D895Kind::Object | D895Kind::Func) {
-            let written_static = self.decl_storage.is_static;
             let sticky = match kind {
                 D895Kind::Func => !written_static,
-                D895Kind::Object => self.decl_storage.is_extern && !written_static,
+                D895Kind::Object => written_extern && !written_static,
                 _ => false,
             };
             let keep = sticky
@@ -10435,7 +10488,7 @@ impl<'a> Parser<'a> {
             Self::d936_push(
                 &mut self.d901_main_static,
                 name,
-                (written_static || keep, self.decl_storage.is_extern, scope.clone(), sp.clone()),
+                (written_static || keep, written_extern, scope.clone(), sp.clone()),
                 |e| &e.2,
                 Self::d936_is_new_entity(kind, &scope, is_definition),
             );
@@ -10468,27 +10521,78 @@ impl<'a> Parser<'a> {
     /// `duplicate label ‘X’`，伴句在第一枚名子上（与 🟢 `D895`/🟢 `D896` 同一枚 `E1167`、同一份抄本；
     /// 类型那一格 gcc 印 `void` —— label 自己占名词空间的另一格，实测 `V2` 4:3 + 2:3）。
     fn d911_note_label_def(&mut self, name: &str, sp: &Span) {
-        let Some(frame) = self.d911_labels.last_mut() else {
-            return;
-        };
-        if let Some((_, first)) = frame.0.iter().find(|(n, _)| n == name) {
-            let prev = (
-                D895Kind::Object,
-                first.clone(),
-                "void".to_string(),
-                true,
-                String::new(),
-                Type::Void,
-            );
-            self.diags.push(Diagnostic::err(
-                "E1168",
-                format!("duplicate label ‘{}’", name),
-                sp.clone(),
-            ));
-            self.diags.push(Self::d895_previous_note(&prev, name));
+        // 🟢 `__label__` 声明过的名字绑到**最内层那枚声明实例**：兄弟块各自重开一枚，
+        // 内核 `__get_user` 一族的多次展开因此互不相撞。同一实例里定义两次仍是 E1168。
+        self.d911_prune_block_labels();
+        let block_inst = self
+            .d911_block_labels
+            .iter()
+            .rev()
+            .find(|(_, n, _)| n == name)
+            .map(|(_, _, id)| *id);
+        if let Some(id) = block_inst {
+            if self.d911_block_label_defs.insert(id) {
+                self.d911_block_label_first.insert(id, sp.clone());
+                if let Some(frame) = self.d911_labels.last_mut() {
+                    if !frame.0.iter().any(|(n, _)| n == name) {
+                        frame.0.push((name.to_string(), sp.clone()));
+                    }
+                }
+                return;
+            }
+            let first = self
+                .d911_block_label_first
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| sp.clone());
+            self.d911_emit_duplicate_label(name, sp, &first);
             return;
         }
-        frame.0.push((name.to_string(), sp.clone()));
+        let dup_first = self.d911_labels.last_mut().and_then(|frame| {
+            if let Some((_, first)) = frame.0.iter().find(|(n, _)| n == name) {
+                Some(first.clone())
+            } else {
+                frame.0.push((name.to_string(), sp.clone()));
+                None
+            }
+        });
+        if let Some(first) = dup_first {
+            self.d911_emit_duplicate_label(name, sp, &first);
+        }
+    }
+
+    /// `duplicate label ‘X’` + 第一枚落点的伴句（🔴 `D911`）。
+    fn d911_emit_duplicate_label(&mut self, name: &str, sp: &Span, first: &Span) {
+        let prev = (
+            D895Kind::Object,
+            first.clone(),
+            "void".to_string(),
+            true,
+            String::new(),
+            Type::Void,
+        );
+        self.diags.push(Diagnostic::err(
+            "E1168",
+            format!("duplicate label ‘{}’", name),
+            sp.clone(),
+        ));
+        self.diags.push(Self::d895_previous_note(&prev, name));
+    }
+
+    /// 🟢 GNU `__label__ name;`：把 `name` 登记成**当前块**的局部标签（新实例号）。
+    /// 深度取 `locals` 当前层；块出去后深度回退，登记由 `d911_prune_block_labels` 自然失效。
+    fn d911_declare_block_label(&mut self, name: &str) {
+        self.d911_prune_block_labels();
+        let depth = self.locals.depth();
+        let id = self.d911_block_label_next;
+        self.d911_block_label_next += 1;
+        self.d911_block_labels.push((depth, name.to_string(), id));
+    }
+
+    /// 丢掉已经离开作用域的 `__label__` 登记（按 `locals` 深度回退判）。
+    fn d911_prune_block_labels(&mut self) {
+        let depth = self.locals.depth();
+        self.d911_block_labels.retain(|(d, _, _)| *d <= depth);
     }
 
     /// 🔴 `D860`：用到一枚 label —— `goto X` 与 `&&X` 记在同一格里（实测两侧都算「用」）。
@@ -10693,13 +10797,32 @@ impl<'a> Parser<'a> {
 
     /// 顶层 qual 的拼法（顺序按 gcc：`const volatile`）。
     /// 🔴 `D899`：一枚名子名下的**全部**顶层限定符 —— 写下的（`var_quals`）与名册里记着的。 /// 实测 `typeof(N)` 折的是这一枚合起来的账，不是「写过什么」那半张。
+    /// 一处留档的作用域串形如 `<是否嵌套|文件>|<函数名>|<序号>`（`false|…` = 文件作用域）。
+    /// 判它「在本函数里看得见吗」：文件作用域的那一格谁都能读，函数那一格只给同名函数。
+    fn d899_scope_visible_here(sc: &str, cur: Option<&str>) -> bool {
+        if Self::d936_scope_is_file(sc) {
+            return true;
+        }
+        match cur {
+            Some(c) => sc.split('|').nth(1) == Some(c),
+            None => false,
+        }
+    }
+
     fn d899_effective_quals(&self, name: &str) -> crate::ast::QualifierFlags {
         let mut q = self
             .var_qual_of(name)
             .unwrap_or(crate::ast::QualifierFlags::NONE);
         if let Some(list) = self.d899_main_quals.get(name) {
-            for (prev, _) in list {
-                q = crate::ast::QualifierFlags::from_bits(q.bits() | prev.bits());
+            // 只认**本函数**（以及文件作用域）那一份：这张表按名子攒全 TU 的留档，
+            // 跨函数一律 OR 进来会把另一个函数里 `const` 的 `rseq` 借给本函数的
+            // `struct rseq *rseq`，`typeof(rseq)` 于是凭空带上 `const`
+            // （内核 `rseq_set_ids_get_csaddr` 的 E0030 假错就是这个形状）。
+            let cur = self.current_function.as_deref();
+            for (prev, sc) in list {
+                if Self::d899_scope_visible_here(sc, cur) {
+                    q = crate::ast::QualifierFlags::from_bits(q.bits() | prev.bits());
+                }
             }
         }
         q
@@ -12778,6 +12901,8 @@ impl<'a> Parser<'a> {
                     &v.name.span,
                     ty,
                     d896_asked,
+                    v.is_static,
+                    v.is_extern,
                 );
             },
             Decl::Func(f) => {
@@ -12794,6 +12919,8 @@ impl<'a> Parser<'a> {
                     &f.name.span,
                     ty,
                     d896_asked,
+                    f.is_static,
+                    f.is_extern,
                 );
             },
             _ => {},
@@ -12850,29 +12977,40 @@ impl<'a> Parser<'a> {
     /// （那一族是 ⚪ `D889` 的 `braces around scalar initializer`，不是本座的判据）。
     /// 指定位走错的那一格，值那一侧仍要往下走，只是改用 `d879_fall` 算出的那一格（实测 `F29`/`F34`）。
     fn d879_walk(&mut self, ty: &Type, inits: &[InitItem]) {
-        let roster = self.d879_roster(ty);
         let elem = match ty {
             Type::Array(inner, _) => Some(inner.base.clone()),
             _ => None,
         };
-        let fields: &[(String, Type)] = match &roster {
-            Some((_, _, f)) => f,
-            None => &[],
-        };
-        let mut pos = 0usize;
+        // 两本名册：`members` = **顶层**（无设计符的初值列按它走，匿名联合整体算一步）；
+        // `fields` + `top_of` = 摊平表（指定位查名子用它，查到的位置再换算回顶层游标）。
+        let (members, fields, top_of): (Vec<(String, Type)>, Vec<(String, Type)>, Vec<usize>) =
+            match self.d879_fields(ty) {
+                Some(raw) => {
+                    let (f, m) = Self::d879_flatten_mapped(raw);
+                    let top = raw.iter().map(|x| (x.name.clone(), x.ty.clone())).collect();
+                    (top, f, m)
+                },
+                None => (vec![], vec![], vec![]),
+            };
+        let is_record = matches!(ty, Type::Struct(..) | Type::Union(..));
+        let mut tpos = 0usize;
         for item in inits {
             match item {
                 InitItem::Expr(v) => {
-                    let next = if roster.is_some() {
-                        fields.get(pos).map(|(_, t)| t.clone())
+                    let (next, fam_name) = if is_record {
+                        match members.get(tpos) {
+                            Some((n, t)) => {
+                                (Some(t.clone()), if n.is_empty() { None } else { Some(n.clone()) })
+                            },
+                            None => (None, None),
+                        }
                     } else {
-                        elem.clone()
+                        (elem.clone(), None)
                     };
-                    pos += 1;
+                    tpos += 1;
                     if let Some(next) = next {
-                        let fam_name = fields.get(pos - 1).map(|(n, _)| n.as_str());
                         if is_zero_sized_array(&next)
-                            && fam_name.is_some_and(|n| self.d867_true_fam_fields.contains(n))
+                            && fam_name.is_some_and(|n| self.d867_true_fam_fields.contains(&n))
                         {
                             self.d867_fam = Some(Self::d879_expr_span(v));
                         }
@@ -12880,13 +13018,13 @@ impl<'a> Parser<'a> {
                     }
                 },
                 InitItem::Designated { designator, value } => {
-                    if let Some(idx) = Self::d879_field_index(designator, fields) {
+                    if let Some(idx) = Self::d879_field_index(designator, &fields) {
                         if is_zero_sized_array(&fields[idx].1)
                             && self.d867_true_fam_fields.contains(&fields[idx].0)
                         {
                             self.d867_fam = Some(Self::d879_first_token(designator));
                         }
-                        pos = idx + 1;
+                        tpos = top_of.get(idx).map(|i| i + 1).unwrap_or(tpos);
                     }
                     // 整枚指定位的起手 token（名子那一句一次就落在这里，链上的步不许各落各的）
                     let top = Self::d879_chain_start(designator);
@@ -13090,20 +13228,75 @@ impl<'a> Parser<'a> {
     /// 名册摊平：具名字段直接入表；匿名记录成员（C11 6.7.2.1）把自己提升进去 ⇒ `.a` 指定位在
     /// `struct S { struct { int a; }; }` 上合法（实测 `E24` 两侧同 `rc=0` 落产物）。
     fn d879_flatten(fields: &[Field]) -> Vec<(String, Type)> {
-        let mut out = vec![];
-        for f in fields {
-            if !f.name.is_empty() {
-                out.push((f.name.clone(), f.ty.clone()));
-                continue;
-            }
-            match &f.ty {
-                Type::Struct(_, inner, _, _, _) | Type::Union(_, inner, _, _, _) => {
-                    out.extend(Self::d879_flatten(inner));
-                },
-                _ => {},
+        Self::d879_flatten_mapped(fields).0
+    }
+
+    /// 摊平的同时交出**每一项来自哪一枚顶层成员**（`map[i]` = 摊平表第 `i` 项的顶层下标）。
+    /// 无设计符的初值列要按**顶层**成员走（一枚匿名联合整体算一步），只有指定位才按摊平表查名子；
+    /// 两者混用时游标必须能换算，否则 `{ .p = 1, { .name = "x" }, .q = 3 }` 会把内层花括号
+    /// 摊到 `name`（`char *`）上而假报 `E1163`（内核 `trace_event_call` 一族，见
+    /// docs/alloc-arena-interning-plan.md §8.10）。
+    fn d879_flatten_mapped(fields: &[Field]) -> (Vec<(String, Type)>, Vec<usize>) {
+        fn go(
+            fields: &[Field],
+            base: Option<usize>,
+            out: &mut Vec<(String, Type)>,
+            map: &mut Vec<usize>,
+        ) {
+            for (i, f) in fields.iter().enumerate() {
+                let top = base.unwrap_or(i);
+                if !f.name.is_empty() {
+                    out.push((f.name.clone(), f.ty.clone()));
+                    map.push(top);
+                    continue;
+                }
+                if let Type::Struct(_, inner, _, _, _) | Type::Union(_, inner, _, _, _) = &f.ty {
+                    go(inner, Some(top), out, map);
+                }
             }
         }
-        out
+        let mut out = vec![];
+        let mut map = vec![];
+        go(fields, None, &mut out, &mut map);
+        (out, map)
+    }
+
+    /// 不求值的**类型形**操作数（`sizeof (T)` / `_Alignof (T)` / `__alignof__ (T)`）里那一次
+    /// `parse_type()` 会把声明状态置脏（`decl_storage`/`decl_attrs`/`spec_quals`/`decl_quals`/
+    /// `spec_addr_space`/`decl_auto_type`），而外层声明随后读的正是这几个字段 ⇒ 进出都要快照/回写。
+    /// 不隔离的现量：`const int v __attribute__((aligned(_Alignof(struct S)))) = 1;` 假报
+    /// `E1172 conflicting type qualifiers`（内核 `fair_sched_class` 那一形，见
+    /// docs/alloc-arena-interning-plan.md §8.10）。
+    fn parse_type_operand_isolated(&mut self) -> Option<Type> {
+        let saved_storage = self.decl_storage;
+        let saved_attrs = self.decl_attrs.clone();
+        let saved_spec_quals = self.spec_quals;
+        let saved_decl_quals = self.decl_quals;
+        let saved_addr_space = self.spec_addr_space;
+        let saved_auto_type = self.decl_auto_type;
+        let ty = self.parse_type();
+        self.decl_storage = saved_storage;
+        self.decl_attrs = saved_attrs;
+        self.spec_quals = saved_spec_quals;
+        self.decl_quals = saved_decl_quals;
+        self.spec_addr_space = saved_addr_space;
+        self.decl_auto_type = saved_auto_type;
+        ty
+    }
+
+    /// 记录的**顶层**成员（不摊平；匿名成员的名字是空串）。与 [`Self::d879_roster`] 选同一本账：
+    /// 自己有字段就用自己的，否则回 `struct_defs` 那本（只有 tag 的两处都没有 ⇒ `None`）。
+    fn d879_fields<'b>(&'b self, ty: &'b Type) -> Option<&'b [Field]> {
+        match ty {
+            Type::Struct(nm, f, _, _, _) | Type::Union(nm, f, _, _, _) => {
+                if !f.is_empty() {
+                    Some(f.as_slice())
+                } else {
+                    self.struct_defs.get(nm.as_str()).map(|d| d.0.as_slice())
+                }
+            },
+            _ => None,
+        }
     }
 
     /// 链的**第一枚**字段位（位置初值的续位要从它之后开始，实测 `E13` `{ 1, .b = 2 }` 之后没有第三位）。
@@ -14428,7 +14621,15 @@ impl<'a> Parser<'a> {
                                 inherited = self.d899_effective_quals(&self.cur.text.clone());
                             }
                             self.d899_typeof_quals = inherited;
-                            let e = self.parse_expr()?;
+                            // 🔴 `D1018`/`D872`：`typeof` 的操作数也不吃值（与 `sizeof`/
+                            // `_Alignof` 同一道屏障）。少了这一格，`typeof(*(&runqueues))`
+                            // （`runqueues` 是只有前置声明的 `struct rq`）会假报
+                            // `invalid use of undefined type`——内核 `this_cpu_*` 一族全靠它，
+                            // 见 docs/alloc-arena-interning-plan.md §8.10。
+                            let d1018_saved = std::mem::replace(&mut self.d1018_complain, false);
+                            let d1018_operand = self.parse_expr();
+                            self.d1018_complain = d1018_saved;
+                            let e = d1018_operand?;
                             self.decl_storage = saved_storage;
                             self.decl_attrs = saved_attrs;
                             self.spec_quals = saved_spec_quals;
@@ -15270,6 +15471,8 @@ impl<'a> Parser<'a> {
                             &id.span,
                             d895_ty,
                             false,
+                            self.decl_storage.is_static,
+                            self.decl_storage.is_extern,
                         );
                     }
                     // 最后一个成员取 i64::MAX 时 +1 溢出; 该游标此后不再使用,
@@ -18976,14 +19179,11 @@ impl<'a> Parser<'a> {
         // self.cur.span.line/col 是 1-based.
         let src = &self.lex.src;
         let target_line = self.cur.span.line as usize;
-        let mut p = 0;
-        let mut cur_line = 1;
-        while p < src.len() && cur_line < target_line {
-            if src[p] == b'\n' {
-                cur_line += 1;
-            }
-            p += 1;
-        }
+        let mut p = self
+            .src_line_starts
+            .get(target_line.saturating_sub(1))
+            .copied()
+            .unwrap_or(0) as usize;
         // p 现在指向目标行的起始, 加上 col-1 得到 token 起始位置
         p += (self.cur.span.col as usize).saturating_sub(1);
         // 跳过 __attribute__
@@ -19709,7 +19909,8 @@ impl<'a> Parser<'a> {
             TokKind::Ident if self.cur.text == "__label__" => {
                 self.advance();
                 loop {
-                    self.parse_ident()?;
+                    let nm = self.parse_ident()?;
+                    self.d911_declare_block_label(&nm.name);
                     if self.cur.kind == TokKind::Comma {
                         self.advance();
                     } else {
@@ -20931,7 +21132,8 @@ impl<'a> Parser<'a> {
                     | Type::Enum(..)
             )
         };
-        let (msg, soft_ok) = if ptr_ret != ptr_act && (is_int(&ret) || is_int(&actual)) {
+        let (msg, soft_ok, is_ptr_pair) = if ptr_ret != ptr_act && (is_int(&ret) || is_int(&actual))
+        {
             let kind = if ptr_act {
                 "makes integer from pointer without a cast"
             } else {
@@ -20945,6 +21147,7 @@ impl<'a> Parser<'a> {
                     kind
                 ),
                 true,
+                false,
             )
         } else if ptr_ret && ptr_act {
             (
@@ -20953,6 +21156,7 @@ impl<'a> Parser<'a> {
                     Self::d1024_spell(&actual),
                     Self::d1024_spell(&ret)
                 ),
+                true,
                 true,
             )
         } else {
@@ -20963,8 +21167,13 @@ impl<'a> Parser<'a> {
                     Self::d1024_spell(&ret)
                 ),
                 false,
+                false,
             )
         };
+        // `-Wno-incompatible-pointer-types`：指针↔指针那一族整句关掉（内核构建靠它编译）。
+        if is_ptr_pair && self.opts.suppress_incompatible_ptr_types {
+            return;
+        }
         if soft_ok && (self.opts.permissive || self.opts.c89_mode) {
             self.diags.push(Diagnostic::warn("W1207", msg, at));
         } else {
@@ -21390,6 +21599,14 @@ impl<'a> Parser<'a> {
             ) && !matches!(param, Type::Struct(..) | Type::Union(..))
                 && Self::d1024_is_scalar(&param)
                 && Self::d1024_is_scalar(&actual);
+            // `-Wno-incompatible-pointer-types`：指针↔指针那一族整句关掉（内核构建靠它编译）；
+            // 整数↔指针那一族仍归 `-Wint-conversion`，不受此旗标影响。
+            if perm
+                && matches!((&param, &actual), (Type::Ptr(_), Type::Ptr(_)))
+                && self.opts.suppress_incompatible_ptr_types
+            {
+                continue;
+            }
             let (msg, fix) = if !perm {
                 (format!("incompatible type for argument {n} of ‘{name}’"), None)
             } else {
@@ -22000,7 +22217,7 @@ impl<'a> Parser<'a> {
                     // 只读它自己解析出来的那一枚旗（不许继承上一枚声明的旗）。
                     let d861_saved_unsized =
                         std::mem::replace(&mut self.array_suffix_written_unsized, false);
-                    let mut ty = self.parse_type()?;
+                    let mut ty = self.parse_type_operand_isolated()?;
                     let d861_unsized_written = std::mem::replace(
                         &mut self.array_suffix_written_unsized,
                         d861_saved_unsized,
@@ -22123,7 +22340,7 @@ impl<'a> Parser<'a> {
                         };
                         let d861_saved_unsized =
                             std::mem::replace(&mut self.array_suffix_written_unsized, false);
-                        let ty = self.parse_type()?;
+                        let ty = self.parse_type_operand_isolated()?;
                         let d861_unsized_written = std::mem::replace(
                             &mut self.array_suffix_written_unsized,
                             d861_saved_unsized,
@@ -37069,9 +37286,7 @@ mod tests {
         );
         // 匿名提升那一格必须**摊平**（腿 L5 改成只认具名字段 ⇒ `E24` 那形当场变成硬拒 = 过拒真程序）
         assert_eq!(
-            code_only
-                .matches("                Type::Struct(_, inner, _, _, _) | Type::Union(_, inner, _, _, _) => {\n                    out.extend(Self::d879_flatten(inner));")
-                .count(),
+            code_only.matches("go(inner, Some(top), out, map);").count(),
             1,
             "D879: 匿名成员摊平只许一处"
         );
@@ -39796,6 +40011,55 @@ mod tests {
         ] {
             assert_eq!(read(src), Vec::new(), "D897: 语句位的 label 不许被读成声明: {src}");
         }
+    }
+
+    /// 🟢 GNU `__label__`：块内声明的标签**局部到该块**，兄弟块可以各自重开同名
+    /// （内核 `__get_user` 一族每次展开都 `__label__ local_label;`，函数级判重会把第二枚
+    /// 展开当成重复定义 ⇒ `kernel/sched/core.i` 整枚编不动，三个档全 SKIP）。
+    #[test]
+    fn d1168_a_block_scoped_label_can_be_reopened_in_a_sibling_block() {
+        let read = |src: &str| -> Vec<(String, String)> {
+            let (_program, diags) = super::parse_with_opts(
+                src.as_bytes(),
+                "t.c",
+                super::ParseOptions {
+                    is_c23: true,
+                    ..Default::default()
+                },
+            );
+            diags
+                .iter()
+                .filter(|d| d.sev != crate::diagnostics::Severity::Warning)
+                .map(|d| (d.code.to_string(), d.msg.clone()))
+                .collect()
+        };
+        let count = |code: &'static str, src: &str| -> usize {
+            read(src).into_iter().filter(|(c, _)| c == code).count()
+        };
+        let two_uses = concat!(
+            "void f(void){ do { __label__ L; if (0) { L: goto efault; } } while (0);",
+            " do { __label__ L; if (0) { L: goto efault; } efault: ; } while (0); }"
+        );
+        assert_eq!(
+            count("E1168", two_uses),
+            0,
+            "__label__ 声明过的同名标签在兄弟块里各自一枚，不许报 duplicate"
+        );
+        assert_eq!(
+            count("E1169", "void f(void){ do { __label__ L; goto L; L: ; } while (0); }"),
+            0,
+            "块内 goto 要认到本块声明的那一枚"
+        );
+        assert_eq!(
+            count("E1168", "void f(void){ { L: ; } { L: ; } }"),
+            1,
+            "没走 __label__ 的兄弟块同名标签仍是函数作用域判重（D2 那格不变）"
+        );
+        assert_eq!(
+            count("E1168", "void f(void){ __label__ L; L: ; L: ; }"),
+            1,
+            "同一枚 __label__ 实例里两枚定义仍是 duplicate"
+        );
     }
 
     #[test]
@@ -49292,6 +49556,33 @@ mod tests {
     }
 
     #[test]
+    fn d923_a_function_body_local_declaration_does_not_erase_the_static_bit() {
+        // 收口（`d895_check_decl`）跑在函数体**之后**：体内任何一枚局部声明都会把
+        // `decl_storage` 洗成「非 static」。记账必须读声明自己的 `is_static`，
+        // 否则 `static inline int f(void){ int y; } static int f(void);` 假报 E1177
+        // ——内核 TU（`class_raw_spinlock_*` 一族）上 42 处，见
+        // docs/alloc-arena-interning-plan.md §8.10。
+        let ask = |src: &str| -> Vec<String> {
+            let (_program, diags) =
+                super::parse_with_opts(src.as_bytes(), "t.c", super::ParseOptions::default());
+            diags
+                .iter()
+                .filter(|d| d.sev != crate::diagnostics::Severity::Warning)
+                .map(|d| format!("{}: {}", d.code, d.msg))
+                .filter(|m| m.contains("declaration of"))
+                .collect()
+        };
+        for src in [
+            "static inline int f(void){ int y = 1; return y; } static inline int f(void);",
+            "static inline int f(void){ struct S { int a; } s; (void)s; return 0; } static int f(void);",
+            "static int v = ({ int y = 1; y; }); static int v;",
+            "static void f(void){ extern int g; (void)g; } static void f(void);",
+        ] {
+            assert!(ask(src).is_empty(), "D923: 体内局部声明不许抹掉 static: {src} ⇒ {:?}", ask(src));
+        }
+    }
+
+    #[test]
     fn d924_a_bare_extern_declaration_keeps_the_static_bit() {
         let read = |src: &str| -> Vec<(String, u32, u32, String)> {
             let (_program, diags) =
@@ -54485,7 +54776,9 @@ mod tests {
             ("self.d987_is_read_only(&name.name)", 1),
             ("self.var_qual_of(name)", 6),
             (".any(|(q, sc)| q.is_const()", 1),
-            ("Self::d936_scope_is_file(sc)", 1),
+            // 改钉留痕（12-02）：`d899_effective_quals` 判「这一条留档在本函数里看不看得见」
+            // 也读同一枚判据（文件作用域那一格谁都能读）⇒ 第二处读者，规则仍是一处。
+            ("Self::d936_scope_is_file(sc)", 2),
             ("&mut self.d899_main_quals,", 1),
         ] {
             assert_eq!(
@@ -57570,7 +57863,7 @@ mod tests {
     }
 
     #[test]
-    fn d1018_one_warning_seat_three_calls_and_two_arms_muted() {
+    fn d1018_one_warning_seat_three_calls_and_three_arms_muted() {
         let raw = include_str!("parser.rs");
         let prod: Vec<&str> = raw
             .split("\n#[cfg(test)]\n")
@@ -57585,7 +57878,7 @@ mod tests {
             ("self.d1018_warn_void_pointee(&e.ty(), &sp);", 1usize),
             ("self.d1018_warn_void_pointee(&arr_expr.ty(), &d1018_br);", 1usize),
             ("self.d1018_warn_void_pointee(&e.ty(), &d745_op);", 1usize),
-            ("std::mem::replace(&mut self.d1018_complain, false)", 3usize),
+            ("std::mem::replace(&mut self.d1018_complain, false)", 4usize),
             ("d1018_complain: bool", 1usize),
             ("d1018_complain: true", 1usize),
             ("W1003", 1usize),
