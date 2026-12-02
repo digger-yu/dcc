@@ -7,6 +7,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::cli::Config;
 
@@ -341,12 +342,20 @@ pub fn should_use_incremental(cfg: &Config, input: &Path) -> bool {
 ///   * 读一次 12 MB 是毫秒级（`[u8]` 的 `Hash` 走 `write` 批量路径，不是逐字节），相对
 ///     它省下的一次全树重预处理可以忽略。
 /// 拿不到就退回 size + mtime（只少一层精度，与旧行为一致），再拿不到就不混这一项。
+///
+/// 摘要**每个进程算一次、每份二进制算一次**，不是每次调用算一次：调用方不止一处
+/// （`preproc.rs::hash_macro_state` 在每个 `#include` 上都会走到），而 `profile.test`
+/// 档位的 dcc 带着全量调试信息，实测量到 **252 MB**。逐次重读 + 逐次哈希的代价是
+/// 每次 include 一次 ~145 ms 的 `read(2)`：5 个 include 的 TU 从 41 ms 变 1.02 s
+/// （24 倍），整个集成套件里几乎每条用例都在编译，这部分纯开销占总时长的大头。
+/// 复用的判据仍是**内容**（老口径不变），只是把「内容 → 摘要」这一步按
+/// 「这枚文件的元数据签名」缓存下来（见 [`compiler_binary_digest`]）。
 pub fn hash_compiler_binary<H: std::hash::Hasher>(hasher: &mut H) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    if let Ok(bytes) = fs::read(&exe) {
-        bytes.hash(hasher);
+    if let Some(digest) = compiler_binary_digest(&exe) {
+        digest.hash(hasher);
         return;
     }
     if let Ok(md) = fs::metadata(&exe) {
@@ -363,6 +372,117 @@ pub fn hash_compiler_binary<H: std::hash::Hasher>(hasher: &mut H) {
                 },
             }
         }
+    }
+}
+
+/// 当前编译器二进制的内容摘要（`[u8]` 的 `Hash`，与旧实现同一口径）。
+///
+/// 两层记忆：
+///   * **进程内** `OnceLock`：同一进程里 `#include` 多少次都只算一次；
+///   * **跨进程** `~/.dcc/cache/bin-digest-<exe 路径哈希>`：内容 = 元数据签名 + 摘要。
+///     签名一致（dev/ino/len/mtime/ctime 全同 ⇒ 还是同一枚文件、且没被原地改写）
+///     就直接复用摘要。
+///
+/// 跨进程缓存是**安全**的：签名只决定「能不能跳过重算」，混进指纹的仍然是内容摘要
+/// 本身。`install -m 0755` 把同一份字节装成另一个文件时签名必然不同 ⇒ 重算一次 ⇒
+/// 得到与源文件**相同**的摘要，老缓存照旧命中 —— 这正是「取内容而不是 size+mtime」
+/// 的价值，侧车没有削弱它。取不到 HOME / 目录不存在时退化成只有进程内记忆。
+fn compiler_binary_digest(exe: &Path) -> Option<u64> {
+    static MEMO: OnceLock<Option<u64>> = OnceLock::new();
+    *MEMO.get_or_init(|| compute_compiler_binary_digest(exe))
+}
+
+fn compute_compiler_binary_digest(exe: &Path) -> Option<u64> {
+    let md = fs::metadata(exe).ok()?;
+    let signature = binary_meta_signature(&md);
+    let sidecar = binary_digest_sidecar(exe);
+    if let Some(path) = &sidecar {
+        if let Ok(text) = fs::read_to_string(path) {
+            if let Some((sig, digest)) = parse_binary_digest(&text) {
+                if sig == signature {
+                    return Some(digest);
+                }
+            }
+        }
+    }
+    let bytes = fs::read(exe).ok()?;
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let digest = hasher.finish();
+    if let Some(path) = &sidecar {
+        store_binary_digest(path, &signature, digest);
+    }
+    Some(digest)
+}
+
+/// 「这是不是同一份文件内容」的元数据签名。
+///
+/// 带 `ctime` 而不是只带 `mtime`：`mtime` 可以被 `touch -r` 回拨，`ctime` 只能由内核
+/// 在元数据/内容变更时更新，用户态改不回去 —— 于是「原地改写 + 复原 mtime」这条
+/// 让侧车读错摘要的路径被堵住。
+fn binary_meta_signature(md: &fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{}:{}:{}:{}.{}.{}.{}",
+            md.dev(),
+            md.ino(),
+            md.len(),
+            md.mtime(),
+            md.mtime_nsec(),
+            md.ctime(),
+            md.ctime_nsec()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let secs = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{}:{}", md.len(), secs)
+    }
+}
+
+/// 侧车文件名：`<HOME>/.dcc/cache/bin-digest-<exe 路径的 FNV-1a>`。
+///
+/// 按**路径**分开而不是按内容：`target/debug/dcc` 与 `target/release/dcc` 是两枚
+/// 不同的编译器，各自的摘要互不覆盖。目录不存在时返回 `None`（不在只读 HOME 上造文件）。
+fn binary_digest_sidecar(exe: &Path) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let dir = PathBuf::from(home).join(".dcc").join("cache");
+    if !dir.is_dir() {
+        return None;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in exe.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    Some(dir.join(format!("bin-digest-{hash:016x}")))
+}
+
+/// 侧车格式：`dcc-bin-digest-v1 <签名> <摘要十六进制>`。解析不出就当没有。
+fn parse_binary_digest(text: &str) -> Option<(String, u64)> {
+    let mut fields = text.split_whitespace();
+    if fields.next()? != "dcc-bin-digest-v1" {
+        return None;
+    }
+    let signature = fields.next()?.to_owned();
+    let digest = u64::from_str_radix(fields.next()?, 16).ok()?;
+    Some((signature, digest))
+}
+
+/// 先写临时文件再 `rename`：并发编译的多个进程撞在一起时，读到的要么是旧条目、
+/// 要么是新条目，不会读到写了一半的行。
+fn store_binary_digest(path: &Path, signature: &str, digest: u64) {
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let text = format!("dcc-bin-digest-v1 {signature} {digest:016x}\n");
+    if fs::write(&tmp, text).is_ok() && fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
     }
 }
 
@@ -472,6 +592,7 @@ mod tests {
             trapv: false,
             bounds_check: false,
             warn_int_conversion: false,
+            warn_incompatible_ptr_types: true,
             warn_int_truncation: false,
             warn_implicit_decl: true,
             warn_undef: false,
@@ -683,5 +804,53 @@ mod tests {
 
         let _ = fs::remove_file(&src);
         let _ = fs::remove_file(&out);
+    }
+
+    /// 编译器身份摘要的侧车是「按元数据签名复用内容摘要」，所以两件事必须都成立：
+    /// 写进去能读回来、签名变了就不再复用（否则改一版编译器还会命中上一版的条目，
+    /// 也就是 `hash_compiler_binary` 存在的理由被侧车抹掉）。
+    #[test]
+    fn compiler_binary_digest_sidecar_round_trips_and_expires() {
+        let dir = std::env::temp_dir().join(format!("dcc-bindigest-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bin-digest-test");
+
+        // 空文件/垃圾内容一律当没有，不许 panic 也不许给出一个假摘要。
+        assert!(parse_binary_digest("").is_none());
+        assert!(parse_binary_digest("something else entirely").is_none());
+        assert!(parse_binary_digest("dcc-bin-digest-v1 sig nothex").is_none());
+
+        let signature = "1:2:3:4.5:6.7".to_string();
+        store_binary_digest(&path, &signature, 0xdead_beef);
+        let (got_sig, got_digest) =
+            parse_binary_digest(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(got_sig, signature);
+        assert_eq!(got_digest, 0xdead_beef);
+
+        // 覆盖写是原子的：旧内容不留残余。
+        store_binary_digest(&path, "9:9:9:9.9:9.9", 7);
+        assert_eq!(
+            parse_binary_digest(&fs::read_to_string(&path).unwrap()).unwrap(),
+            ("9:9:9:9.9:9.9".to_string(), 7)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 同一枚文件内容变了 ⇒ 元数据签名必须变（否则侧车会让新编译器沿用旧摘要）。
+    ///
+    /// 原地追加会同时动 `mtime` 与 `ctime`（`ctime` 用户态改不回去），签名因此必然不同。
+    #[test]
+    fn compiler_binary_digest_signature_tracks_rewrite() {
+        let dir = std::env::temp_dir().join(format!("dcc-binsig-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("binary");
+        fs::write(&path, b"first").unwrap();
+        let before = binary_meta_signature(&fs::metadata(&path).unwrap());
+        fs::write(&path, b"second-much-longer").unwrap();
+        let after = binary_meta_signature(&fs::metadata(&path).unwrap());
+        assert_ne!(before, after, "改写后的二进制不能沿用旧签名: {before} vs {after}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
