@@ -20053,6 +20053,13 @@ struct Cand {
 /// 两次读之间可能被人改），代过去就不是原来的值。常量初值不依赖任何可变状态，
 /// 搬到哪里都是同一个值。带特殊存储期/属性的声明不接（`static` 局部可被别的调用改）。
 fn const_foldable_init(v: &VarDecl) -> Option<Expr> {
+    let e = v.init.as_ref()?;
+    const_foldable_value(v, e).then(|| e.clone())
+}
+
+/// [`const_foldable_init`] 的判据本体，对**任意**表达式 `e` 求值（用于在初值的
+/// 副本上代回候选读之后再判一次，见 `subst_cand_reads_items` 的「深链」一节）。
+fn const_foldable_value(v: &VarDecl, e: &Expr) -> bool {
     if v.is_static
         || v.is_extern
         || v.is_thread_local
@@ -20065,16 +20072,15 @@ fn const_foldable_init(v: &VarDecl) -> Option<Expr> {
         // 一旦也做普通读代回，`volatile int t=1; if(!t)` 就会被错折成不可达。
         || crate::ast::type_has_volatile(&v.ty)
     {
-        return None;
+        return false;
     }
-    let e = v.init.as_ref()?;
-    match const_eval::eval_full(e, false) {
+    matches!(
+        const_eval::eval_full(e, false),
         Ok(crate::const_eval::ConstValue::Int(_))
-        | Ok(crate::const_eval::ConstValue::Addr { .. })
-        | Ok(crate::const_eval::ConstValue::Str { .. })
-        | Ok(crate::const_eval::ConstValue::Bytes { .. }) => Some(e.clone()),
-        _ => None,
-    }
+            | Ok(crate::const_eval::ConstValue::Addr { .. })
+            | Ok(crate::const_eval::ConstValue::Str { .. })
+            | Ok(crate::const_eval::ConstValue::Bytes { .. })
+    )
 }
 
 /// 表达式 `e` 的**根**是否就是一个名字（`p = ...`、`++p`、`&p` 这类整体写/取址）。
@@ -20340,28 +20346,28 @@ fn subst_cand_reads_expr<C: CandInit>(
     subst_cand_reads_expr_impl(e, cands, dirty, true)
 }
 
-/// 只在**声明初值**上做的那一档：赋值左值与自增自减目标不代回。
+/// `value_read` 只描述**当前这个节点**是不是一个「读」：
 ///
-/// 声明初值里可以嵌赋值表达式（`int z = (x = 3);`），而 `x` 若是候选，代回左值
-/// 会得到 `5 = 3` 这种不成形的 AST。立即数操作数那条路不需要这个保护（
-/// `"i"(x = 3)` 本身就不成立），所以只在初值这一档关上左值替换。
-fn subst_cand_reads_in_init<C: CandInit>(
-    e: &mut Expr,
-    cands: &C,
-    dirty: &std::collections::HashSet<String>,
-) {
-    subst_cand_reads_expr_impl(e, cands, dirty, false)
-}
-
+///   * `Expr::Ident` 是唯一真正使用它的臂 —— 只有读位置的读才换成常量；
+///   * 赋值左值、`++`/`--` 目标、`&x` 的取址对象是**写/取址位置**，各臂显式传 `false`；
+///   * 其余复合节点的子表达式一律回到读位置（`a[i] = …` 里 `i` 照样是读）。
+///
+/// 以前这里把「是否读位置」按值一路下传，于是从写位置（根传 `false`）进入的整棵子树
+/// 里**所有** Ident 都不代回：`&a[i]` 的 `i`、`a[i] = …` 的 `i` 都被一起关掉。内核上它的
+/// 表现是「内联临时量的常量初值链断在第一层」——
+/// `arch_static_branch(key, branch)` 展开成 `__inlN$_key = &perf_swevent_enabled[__inl$_swevt];`
+/// 时索引临时量代不进去，`"i"(key)` 就只能落寄存器，`-O0` 整批 TU 报
+/// `E0311: impossible constraint in 'asm'`（`kernel/sched/core.i` /
+/// `mm/memory.i` / `net/core/dev.i` 三档 SKIP 的直接原因）。
 fn subst_cand_reads_expr_impl<C: CandInit>(
     e: &mut Expr,
     cands: &C,
     dirty: &std::collections::HashSet<String>,
-    lvalue_ok: bool,
+    value_read: bool,
 ) {
     match e {
         Expr::Ident { name, .. } => {
-            if lvalue_ok {
+            if value_read {
                 if let (Some(init), false) =
                     (cands.cand_init(&name.name), dirty.contains(name.name.as_str()))
                 {
@@ -20370,53 +20376,53 @@ fn subst_cand_reads_expr_impl<C: CandInit>(
             }
         },
         Expr::Binop { l, r, .. } | Expr::Comma { l, r, .. } => {
-            subst_cand_reads_expr_impl(l, cands, dirty, lvalue_ok);
-            subst_cand_reads_expr_impl(r, cands, dirty, lvalue_ok);
+            subst_cand_reads_expr_impl(l, cands, dirty, true);
+            subst_cand_reads_expr_impl(r, cands, dirty, true);
         },
-        // 赋值：左值是写，不是读。
+        // 赋值：左值是写，不是读；右值是读。
         Expr::Assign { l, r, .. } => {
-            if lvalue_ok {
-                subst_cand_reads_expr_impl(l, cands, dirty, lvalue_ok);
-            }
-            subst_cand_reads_expr_impl(r, cands, dirty, lvalue_ok);
+            subst_cand_reads_expr_impl(l, cands, dirty, false);
+            subst_cand_reads_expr_impl(r, cands, dirty, true);
         },
+        // `&x` 的 `x` 是取址对象：把 `x` 换成它的常量值会得到 `&3` 这种不成形的 AST，
+        // 所以这一臂传 `false`。子表达式里的下标/指针仍是读（`&a[i]` 的 `i` 要代）。
+        Expr::AddrOf { e: x, .. } => subst_cand_reads_expr_impl(x, cands, dirty, false),
         Expr::Unary { e: x, .. }
         | Expr::Real { e: x, .. }
         | Expr::Imag { e: x, .. }
         | Expr::Cast { e: x, .. }
-        | Expr::AddrOf { e: x, .. }
         | Expr::Deref { e: x, .. }
         | Expr::SizeofExpr { e: x, .. }
-        | Expr::AlignofExpr { e: x, .. } => subst_cand_reads_expr_impl(x, cands, dirty, lvalue_ok),
+        | Expr::AlignofExpr { e: x, .. } => subst_cand_reads_expr_impl(x, cands, dirty, true),
         Expr::PostInc { e: x, .. }
         | Expr::PostDec { e: x, .. }
         | Expr::PreInc { e: x, .. }
-        | Expr::PreDec { e: x, .. } => {
-            if lvalue_ok {
-                subst_cand_reads_expr_impl(x, cands, dirty, lvalue_ok);
-            }
-        },
+        | Expr::PreDec { e: x, .. } => subst_cand_reads_expr_impl(x, cands, dirty, false),
         Expr::Call { callee, args, .. } => {
-            subst_cand_reads_expr_impl(callee, cands, dirty, lvalue_ok);
+            subst_cand_reads_expr_impl(callee, cands, dirty, true);
             // 同 [`subst_cprop_expr_scoped`]：`__builtin_constant_p` 的操作数不求值。
             if !is_syntactic_query_callee(callee) {
                 for a in args {
-                    subst_cand_reads_expr_impl(a, cands, dirty, lvalue_ok);
+                    subst_cand_reads_expr_impl(a, cands, dirty, true);
                 }
             }
         },
         Expr::Cond {
             cond, then_, else_, ..
         } => {
-            subst_cand_reads_expr_impl(cond, cands, dirty, lvalue_ok);
-            subst_cand_reads_expr_impl(then_, cands, dirty, lvalue_ok);
-            subst_cand_reads_expr_impl(else_, cands, dirty, lvalue_ok);
+            subst_cand_reads_expr_impl(cond, cands, dirty, true);
+            subst_cand_reads_expr_impl(then_, cands, dirty, true);
+            subst_cand_reads_expr_impl(else_, cands, dirty, true);
         },
         Expr::Index { arr, idx, .. } => {
-            subst_cand_reads_expr_impl(arr, cands, dirty, lvalue_ok);
-            subst_cand_reads_expr_impl(idx, cands, dirty, lvalue_ok);
+            subst_cand_reads_expr_impl(arr, cands, dirty, true);
+            subst_cand_reads_expr_impl(idx, cands, dirty, true);
         },
-        Expr::Member { expr, .. } => subst_cand_reads_expr_impl(expr, cands, dirty, lvalue_ok),
+        // `p->m` 的 `p` 是指针值读；`s.m` 的 `s` 是聚合对象，永远不是标量候选
+        // （候选初值必须能 `const_eval` 成整数/地址/字符串），所以只对 arrow 下探。
+        Expr::Member { expr, is_arrow, .. } => {
+            subst_cand_reads_expr_impl(expr, cands, dirty, *is_arrow)
+        },
         // 注意：语句表达式的**块**需要「收集 + 代回」两步，而本函数的候选表是只读的
         // （调用方里有一条作用域版本传 `&`）。所以下探放在有 `&mut` 的那一层：
         // [`subst_cand_reads_stmt`] 的表达式语句臂与 [`subst_cand_reads_items`] 的声明初值。
@@ -20720,25 +20726,37 @@ fn subst_cand_reads_items(
                     && v.cleanup_fn.is_none()
                     && v.register_name.is_none()
                     && v.asm_label.is_none();
-                // 深链：先把初值里对**已有候选**的读代回，再判它能不能常量折叠。
+                // 深链：把初值里对**已有候选**的读代回，再判它能不能常量折叠。
                 //
                 // 内联两层以上时，形参临时量的初值往往不是裸常量，而是「拿上一层
-                // 形参临时量去索引全局表」：内核 `nf_hook` 被内联进 `ip_rcv` 后
-                // `static_branch_unlikely(&nf_hooks_needed[__inl2$_pf][__inl2$_hook])`
-                // 又被内联成 `__inl3$_key = &nf_hooks_needed[__inl2$_pf][__inl2$_hook];`，
-                // 而那两个名字本身已经是「只写一次 + 初值常量」的候选。旧口径只接
-                // 「初值恰好是一个 Ident 读」这一种链，这种复合形状折不动，于是
-                // `asm goto(... "i" (key) ...)` 的立即数约束永远等不到常量，整棵
-                // `net/ipv4/*.o` 报 `E0311: impossible constraint in 'asm'`。
-                if let Some(e) = &mut v.init {
-                    subst_cand_reads_in_init(e, cands, dirty);
-                }
+                // 形参临时量去索引全局表」：内核 `arch_static_branch()` 被
+                // `static_branch_unlikely(&perf_swevent_enabled[PERF_COUNT_SW_CPU_MIGRATIONS])`
+                // 展开成两层，第二层的 `__inlN$_key = &perf_swevent_enabled[__inlM$_swevt];`
+                // 里索引还是临时量名。旧口径只接「初值恰好是一个 Ident 读」这一种链，
+                // 于是 `asm goto(... "i"(key) ...)` 的立即数约束永远等不到常量：
+                // `kernel/sched/core.i`、`mm/memory.i`、`net/core/dev.i` 的 `-O0` 档整批
+                // 报 `E0311: impossible constraint in 'asm'`（三档一直 SKIP 的直接原因）。
+                //
+                // **只在副本上代回，绝不写回 AST**：就地改写声明初值的形状会让后面按
+                // 「`int tem = *p;`」记事实的 `forward_memory_values` 失配 —— 实测
+                // `tests/fixtures/c/mem_forward.c` 的 alias test3 漏折，链接期
+                // `undefined reference to 'link_error'`。代回后的值仍写进候选表，asm 操作数
+                // 与分支条件读到的就是它。
                 let init = const_foldable_init(v).or_else(|| {
                     if !chain_ok {
                         return None;
                     }
-                    match &v.init {
-                        Some(Expr::Ident { name: n, .. }) if !dirty.contains(n.name.as_str()) => {
+                    let mut probe = v.init.clone()?;
+                    // 只对地址常量形状（`&…` / `(T *)&…`）做深链：`"i"(key)` 是唯一需求方。
+                    // 其余形状仍走老口径（初值整体就是一个候选的读），不额外放开改写。
+                    if matches!(probe, Expr::AddrOf { .. } | Expr::Cast { .. }) {
+                        subst_cand_reads_expr(&mut probe, cands, dirty);
+                        if const_foldable_value(v, &probe) {
+                            return Some(probe);
+                        }
+                    }
+                    match probe {
+                        Expr::Ident { name: n, .. } if !dirty.contains(n.name.as_str()) => {
                             cands.get(n.name.as_str()).map(|c| c.init.clone())
                         },
                         _ => None,

@@ -123,6 +123,32 @@ T_dcc = T_gcc / (S_macro * S_header * S_type * S_opt * S_dbg * S_codegen * S_io)
 基线），RSS 最大偏差 0.54%，4 个不可编译档与基线完全一致。结论同上：
 `PASS: 性能基线未退化`（`CHECK_RC=0`）。
 
+### 本轮实测 (2026-12-02, R=15, `--write` → `--check`)
+
+`E0311`（`"i"` 操作数的常量链断在内联临时量上）修好后，**冻结 `.i` 的 18 档全部可编译**，
+基线整体重建：`--write`（raw: `perf_raw/20261202T130133`，`dcc_sha256 eca31826f33e`，
+`config_sha256 fdc6ac16…` 与前几轮一致 ⇒ 构建配置没动，`status=MEASURED`、`errors={}`）
+之后紧接着 `--check`（raw: `perf_raw/check-20261202T141655`），判据同前。
+
+| 编译单元 | -O0 (ms) | -O1 (ms) | -O2 (ms) |
+|----------|---------:|---------:|---------:|
+| fs/open.i | 1533.8 | 1694.0 | 2646.2 |
+| kernel/sched/core.i | 4984.4 | 6784.6 | 14081.2 |
+| kernel/sched/fair.i | 3122.8 | 4318.9 | 10690.8 |
+| mm/memory.i | 3319.5 | 4457.3 | 14410.7 |
+| mm/page_alloc.i | 2469.0 | 3327.5 | 8196.6 |
+| net/core/dev.i | 5709.6 | 7354.8 | 16826.8 |
+
+**18/18 档 PASS，`== perf check: 0 failed, 0 skipped`**：median 比率 ×0.986–×1.008，
+RSS 18/18 PASS。原来一直 SKIP 的四格（`core.i`/`memory.i`/`dev.i` 的 `-O0` 与 `dev.i -O1`）
+现在是可比项：×0.993 / ×1.000 / ×0.999 / ×0.991。
+
+⚠ 与前几轮的数字**不可跨基线比较**：这一版 dcc 本身就比 11-26 的冻结产物快一倍上下
+（`fs/open.i -O0` 2851.5 → 1533.8 ms，与第 8 节的 ×0.53 对得上），差额是编译器提速，不是
+机器状态变化。另外 `perf_pass_stats.sh` 的 pass 级聚合里 `net/core/dev.o -O1` 仍撞另一处
+`E0311`（`nf_hook` 的 `__inl15440$_key`）：冻结 `.i` 是 `-O2` 预处理产物，`-O1` 下
+`#ifdef __OPTIMIZE__`/`BUG()` 展开出的形状不同，那是既有的 -O1 源码级缺口。
+
 ### 第 9 节 收尾审计的用户态读数（2026-11-26/27）
 
 **torture 60 的 `-O2/-O0` 比**（R=3，取中位；`scripts/torture_ratio.sh`）：final

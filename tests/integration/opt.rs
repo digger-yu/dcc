@@ -2689,6 +2689,95 @@ int use(void)
     }
 }
 
+/// `"i"` 操作数的常量链**穿过两层内联临时量**时也必须接上（`-O0` 档整批内核 TU 曾因此
+/// SKIP，判据是 `kernel_perf_baseline.sh --check` 的 `core.i -O0` / `memory.i -O0` /
+/// `dev.i -O0,-O1` 四格一直是 SKIP）。
+///
+/// 现场形状（`kernel/sched/core.c` 的 `__perf_sw_enabled`）：
+///
+/// ```c
+/// static __always_inline bool __perf_sw_enabled(int swevt)
+/// { return static_key_false(&perf_swevent_enabled[swevt]); }   /* swevt 是常量实参 */
+/// ```
+///
+/// 展开后 `key` 临时量的初值是 `&perf_swevent_enabled[__inlN$_swevt]`：**索引本身还是
+/// 上一层的临时量**。`subst_cand_reads_items` 的深链以前只接「初值整体是一个 Ident 读」
+/// 这一种链，于是 `const_foldable_init` 对 `&表[临时量]` 求值失败，候选建不起来，
+/// 操作数停在寄存器上 ⇒ `E0311: impossible constraint in 'asm'`。修法是在初值的**副本**上
+/// 先代回候选读再判常量折叠（不写回 AST：就地改形状会让 `forward_memory_values` 失配）。
+///
+/// 判据：三档都编得过，且 `__jump_table` 里有 2 条重定位，key 那条指向
+/// `perf_swevent_enabled`（不是寄存器名、也不是别的符号）。
+#[test]
+#[cfg(unix)]
+fn immediate_asm_operand_folds_through_nested_inline_temp_chain() {
+    let src = r#"
+#include <stdbool.h>
+struct static_key { int enabled; };
+extern struct static_key perf_swevent_enabled[12];
+void printk(const char *fmt);
+int f(void);
+
+#define JTE(key, label) \
+	".pushsection __jump_table, \"aw\"\n\t" \
+	".long 1b - ., " label " - .\n\t" \
+	".long " key " - .\n\t" \
+	".popsection\n\t"
+
+static inline __attribute__((always_inline)) bool
+arch_static_branch(struct static_key *const key, const bool branch)
+{
+	__asm__ goto(
+		"1: .byte 0x90,0x90,0x90,0x90,0x90\n\t"
+		JTE("%c0 + %c1", "%l[l_yes]")
+		: : "i"(key), "i"(branch) : : l_yes);
+	return false;
+l_yes:
+	return true;
+}
+
+static inline __attribute__((always_inline)) bool
+__perf_sw_enabled(int swevt)
+{
+	return arch_static_branch(&perf_swevent_enabled[swevt], false);
+}
+
+int use(void)
+{
+	if (__perf_sw_enabled(4))
+		printk("x");
+	return f();
+}
+"#;
+    for level in ["-O0", "-O1", "-O2"] {
+        let (out, obj) = run_object_test_flags("jumplabel-nested-chain", src, &[level]);
+        assert!(
+            out.status.success(),
+            "{level}: 索引临时量代不回常量时 `\"i\"(key)` 编不出来: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let bytes = std::fs::read(&obj).expect("read .o");
+        let _ = std::fs::remove_file(&obj);
+        let syms = elf64_syms_by_type(&bytes);
+        let rel = elf64_rela(&bytes, ".rela__jump_table");
+        assert_eq!(
+            rel.len(),
+            3,
+            "{level}: `__jump_table` 应有 3 条重定位（1b / label / key），实测 {} 条",
+            rel.len()
+        );
+        let names: Vec<&str> = rel
+            .iter()
+            .filter_map(|(_, idx, _, _)| syms.get(*idx as usize).map(|s| s.name.as_str()))
+            .collect();
+        assert!(
+            names.contains(&"perf_swevent_enabled"),
+            "{level}: key 操作数没折成 `&perf_swevent_enabled[4]`（符号键丢了），实测符号: {:?}",
+            names
+        );
+    }
+}
+
 /// KCOV 的 `-fsanitize-coverage=trace-pc` **不得**否决 `__always_inline` 的展开。
 ///
 /// 真实现场：allmodconfig（CONFIG_KCOV=y）下 13/39 个 TU 编不过，报的全是同一处：

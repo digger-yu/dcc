@@ -1241,6 +1241,55 @@ integration `kernel`/`init`/`aggregate`/`designat` 全绿。
 `mm/memory.i: {"-O0": "1"}`、`net/core/dev.i: {"-O0":"1","-O1":"1"}`、`core.i: {"-O0":"1"}`。
 本轮 `dev.i` 的 -O0/-O1 反而编过了（比基线好），`memory.i -O0` 与基线同。
 
+**12-02 第四轮：那四格 SKIP 的根因与关闭**。四格全是同一条 E0311（`impossible
+constraint in 'asm'`），表达式形如 `__inlN$_key`：`arch_static_branch()` 被
+`static_key_false(&perf_swevent_enabled[PERF_COUNT_SW_CPU_MIGRATIONS])` 展开两层后，
+`key` 临时量的初值是 `&perf_swevent_enabled[__inlM$_swevt]` —— **索引本身还是上一层的
+临时量**。`subst_cand_reads_items` 把「是否读位置」按值一路下传，从根传 `false` 的那一档进入
+初值后，整棵子树里的 `Ident` 都不代回（连 `&a[i]` 的 `i` 也被关掉），于是
+`const_foldable_init` 对 `&表[临时量]` 求值失败、候选建不起来，`"i"(key)` 只能落寄存器。
+
+修法两条：
+- `subst_cand_reads_expr_impl` 改为**按位置**传读/写：`&x` 的取址对象、`*p = …` 的左值、
+  `++x` 的目标传 `false`；`a[i]` 的下标与 `a[i] = …` 的下标、`p->m` 的 `p`、`*p` 的 `p` 传 `true`
+  （旧口径把「写位置的整棵子树」一起关掉）。
+- 初值深链改成在**副本**上代回候选读、再判常量折叠，候选表里存代回后的表达式。
+  不写回 AST：就地改写声明初值的形状会让 `forward_memory_values` 的 `int tem = *p;`
+  事实失配，`tests/fixtures/c/mem_forward.c` 的 alias test3 当场漏折（链接期
+  `undefined reference to 'link_error'`）。
+
+读数：`core.i -O0` **编过**（4.88 s / 369 MB，原来是失败档）、`-O1` 6.80 s（×0.753）、
+`-O2` 13.73 s（×0.605，R=2 冒烟）；`memory.i -O0`、`dev.i -O0`、`dev.i -O1` 也都编过。
+
+**基线已用带本修复的二进制重录**（`dcc eca31826f33e`，12-02 13:01 起 `R=15 --write`，
+raw `perf_raw/20261202T130133`，`status=MEASURED`、`errors={}`，18/18 档都有
+`median_ns`）：
+
+| 原 SKIP 的档 | 重录读数（median / RSS） |
+|---|---|
+| `kernel/sched/core.i -O0` | 4.98 s / 361 MB |
+| `mm/memory.i -O0` | 3.32 s / 277 MB |
+| `net/core/dev.i -O0` | 5.71 s / 379 MB |
+| `net/core/dev.i -O1` | 7.36 s / 373 MB |
+
+随即 `R=15 --check`（raw `perf_raw/check-20261202T141655`）给出
+**`== perf check: 0 failed, 0 skipped`**，18 格全部 PASS（四格：core.i -O0 ×0.993、
+memory.i -O0 ×1.000、dev.i -O0 ×0.999、dev.i -O1 ×0.991；RSS 也是 18/18 PASS）。
+
+⚠ 重录时 `perf_pass_stats.sh` 报了两件事，都不是本修复的问题：
+- `net/core/dev.o` 的 **-O1** 源码级构建仍撞 `E0311`，表达式是 `nf_hook` 里的
+  `__inl15440$_key`。冻结的 `dev.i` 是 `-O2` 预处理的产物（`-O1` 会走不同的
+  `#ifdef __OPTIMIZE__`/`BUG()` 形状），所以 `.i` 那一格编得过而源码 `-O1` 编不过；
+  这是既有的 -O1 缺口（`perf_pass_stats.sh` 注释里 2026-11-26 那次 `--write` 记的就是它）。
+- 该脚本的「恢复默认优化档」要做 6 次单文件重编，长跑里被沙箱的批量删除护栏
+  （`rm` 累计 500 次后拒删）打断，导致 `net/core/dev.o` 缺失、另 5 个对象停在 `-O1`。
+  已逐对象重编回默认档并核对：6 个 `.o` 都在，`.cmd` 里没有 `KCFLAGS`。
+
+同时 `scripts/kernel_perf_baseline.sh` 补了 `PERF_CC_FLAGS`（默认
+`-std=gnu11 -fpermissive -Wno-implicit-declaration -fno-builtin-linker`）：dcc 裸档默认已
+跟 gcc 15 走 `-std=gnu23`，而 `.i` 是 kbuild 用 `-std=gnu11` 生成的，不加这组旗标会把
+`enum { false = 0, true = 1 };` 当 C23 关键字拒掉，18 档会一起变成「编译失败」。
+
 **（旁注）** `bin/dcc-kernel`（11-26 21:24，4.08 s）能编 `fs/open.i`，而同一时刻的源码
 `7478e7a2` 建出来的二进制编不动（E1177/E1207 假错）⇒ 该二进制不是那一提交的干净产物，
 **不能当提交级基线**；只有 `bak4f9cd19` 与 `perf.json` 对得上，本轮一律以它为准。

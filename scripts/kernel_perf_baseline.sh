@@ -24,6 +24,11 @@
 #                      有副作用且较慢；只想要墙钟/RSS 基线时设 PERF_PASS_STATS=0。
 #   PERF_INPUT_FILTER=<子串>  只跑匹配的输入（冒烟用，不写基线）
 #   PERF_METADATA_ONLY=1  --write 只冻结清单/元数据（无测量值，status=UNMEASURED）
+#   PERF_CC_FLAGS  直接编译 .i 时传给 dcc 的语言/诊断旗标，默认见下方 CC_FLAGS。
+#                  这些 .i 是 kbuild 用 `-std=gnu11 -fpermissive ...` 生成的：
+#                  dcc 裸档默认已跟 gcc 15 走 `-std=gnu23`，不加就会把内核头文件里的
+#                  `enum { false = 0, true = 1 };` 当 C23 关键字拒掉，全 18 档一起
+#                  「编译失败」——那是语言档错，不是被测编译器退化。
 #
 # 判据（--check）：编译时间 median(r) > 基线 × 1.02，或 RSS > 基线 × 1.05 即失败。
 # RSS 通道：GNU time 的 `-v`，未安装时用 python3 的 RUSAGE_CHILDREN 取子进程峰值
@@ -46,6 +51,12 @@ TIME_BIN="${TIME_BIN:-/usr/bin/time}"
 RUN_ID="${PERF_RUN_ID:-$(date +%Y%m%dT%H%M%S)}"
 PASS_STATS_DIR=""
 INPUT_FILTER="${PERF_INPUT_FILTER:-}"
+# 与 `scripts/dcc-kernel-cc.sh` 的编译路径同口径：内核 TU 是 `-std=gnu11` 预处理的，
+# 且 kbuild 明确给 `-Wno-incompatible-pointer-types` 一族留了余地（包装器再用
+# `-fpermissive` 把 E1205/E1207 降级成 warning）。本脚本直接喂 `.i`，不经过 kbuild，
+# 所以这里补上同一组旗标；否则语言档/诊断档的差异会被读成「编译失败」而不是待修的缺口。
+CC_FLAGS="${PERF_CC_FLAGS:--std=gnu11 -fpermissive -Wno-implicit-declaration -fno-builtin-linker}"
+read -r -a CC_FLAG_ARR <<<"$CC_FLAGS"
 # `--check` 把的per-TU RSS 预算接成回归门。4096 MB 是**保守**阈值：
 # 正常内核 TU 的峰值 RSS 远低于它（本机实测大 TU 约 1–2 GB），越过就说明某条
 # pass 把整树复制/重跑了，没必要等到 OOM。仅在 `--check` 里打开，日常编译
@@ -153,20 +164,21 @@ measure_once() { # $1=level $2=src $3=out
     rssfile="$(mktemp)"
     if [[ -x "$TIME_BIN" ]]; then
         t0=$(date +%s%N)
-        "$TIME_BIN" -v -o "$rssfile" "$DCC" "$lvl" -c -o "$out" "$src" >/dev/null 2>"$err" || rc=$?
+        "$TIME_BIN" -v -o "$rssfile" "$DCC" "${CC_FLAG_ARR[@]}" "$lvl" -c -o "$out" "$src" >/dev/null 2>"$err" || rc=$?
         t1=$(date +%s%N)
         rss="$(awk -F': ' '/Maximum resident set size/ {print $2; exit}' "$rssfile" 2>/dev/null || true)"
         [[ -n "$rss" ]] || rss="SKIP"
     elif command -v python3 >/dev/null 2>&1; then
         # RUSAGE_CHILDREN 是「本进程已经 wait 过的所有子进程」的最大值；这里每个
         # python3 进程只跑一次编译，所以读数就是这一档的峰值 RSS（KB）。
-        PERF_ERR_FILE="$err" python3 - "$DCC" "$lvl" "$out" "$src" >"$rssfile" <<'PY'
+        PERF_ERR_FILE="$err" python3 - "$DCC" "$lvl" "$out" "$src" "${CC_FLAG_ARR[@]}" >"$rssfile" <<'PY'
 import os, resource, subprocess, sys, time
 
 dcc, lvl, out, src = sys.argv[1:5]
+extra = sys.argv[5:]
 with open(os.environ["PERF_ERR_FILE"], "wb") as ef:
     t0 = time.monotonic_ns()
-    rc = subprocess.call([dcc, lvl, "-c", "-o", out, src],
+    rc = subprocess.call([dcc, *extra, lvl, "-c", "-o", out, src],
                          stdout=subprocess.DEVNULL, stderr=ef)
     t1 = time.monotonic_ns()
 rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
@@ -180,7 +192,7 @@ PY
         [[ -n "${kb:-}" ]] && rss="$kb"
     else
         t0=$(date +%s%N)
-        "$DCC" "$lvl" -c -o "$out" "$src" >/dev/null 2>"$err" || rc=$?
+        "$DCC" "${CC_FLAG_ARR[@]}" "$lvl" -c -o "$out" "$src" >/dev/null 2>"$err" || rc=$?
         t1=$(date +%s%N)
     fi
     if [[ "$rc" != 0 ]]; then
