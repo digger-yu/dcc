@@ -1,96 +1,96 @@
 # Adding a New ISA Backend to dcc
 
-This is the onboarding checklist for introducing a new codegen backend
-on top of the shared layer in `src/codegen/shared/`. It assumes you
-have already read `architecture.md` and `backend_feature_matrix.md`.
+Onboarding checklist for a new codegen backend on top of `src/codegen/shared/`.
+Read `architecture.md` and `backend_feature_matrix.md` first.
 
-## 1. Register the ISA
+## 0. "New ISA" is not the same as "new architecture"
 
-* Extend `crate::cli::Arch` in `src/cli.rs` with the new variant.
-* Extend `crate::cli::Os` / `crate::cli::Abi` if the target tuple
-  needs a new combination (typical Linux cross triples reuse the
-  existing `Os::Linux`).
-* Extend `crate::codegen::shared::asm_source::AsmIsa` so the ISA has
-  a typed identity (this enum replaces the legacy `arch: &str`
-  stringly typed field).
-* Pick a `DegradeGranularity`:
-  * `PerStatement` for fixed-width ISAs (aarch64, arm, mips32/64).
-  * `WholeTu` for variable-width ISAs (riscv64/32 with compressed
-    16/32-bit encodings — per-statement degrade would corrupt stream
-    boundaries).
+Three distinct cases; only the first one runs this checklist end to end.
 
-## 2. Implement the Backend trait
+| Case | Example | What it needs |
+|------|---------|---------------|
+| New instruction set / encoder | `src/codegen/<arch>/` with its own `AsmIsa` | everything below |
+| New width/variant of an existing ISA family | `Arch::RiscV32` alongside `RiscV64` | a new `Arch` variant + backend, no new ISA concept |
+| New *mode* under an existing `Arch` | `src/codegen/x86_16/` reached via `Target.code16` | a new backend + branch in `backend_for`, **no** new `Arch` variant |
 
-Create `src/codegen/<arch>/backend.rs` with:
+`Arch` is the routing key, `AsmIsa` is the assembly-syntax identity, `Os`/`Abi` are the
+other half of the target tuple. Changing ABI or bitness mode alone is not a new ISA.
+
+## 1. Registration points (nothing warns you if you miss one)
+
+| Location | Action | If missed |
+|----------|--------|-----------|
+| `crate::cli::Arch` (`src/cli.rs`) | add the variant | — |
+| `Arch::ALL` (`src/cli.rs`) | append it | `registry_backend_list_is_consistent` fails |
+| `Arch::has_backend()` (`src/cli.rs`) | return `true` for it | backend silently unreachable |
+| `crate::cli::Os` / `Abi` | only if the triple needs a new combination | triple parse rejects the target |
+| `crate::codegen::shared::asm_source::AsmIsa` | add variant + fill every `match` arm (line-comment tokens, immediate prefixes, `mini_asm_key`, `uses_mini_asm`, and the `Arch -> AsmIsa` mapping) | compile error (exhaustive match) |
+| `AsmIsa::degrade_granularity()` | pick a granularity (§3) | wrong PC offsets, not a compile error |
+| `crate::codegen::shared::registry::AnyBackend` | add a variant + arm | — |
+| `registry::backend_for()` | add the dispatch branch | `has_backend` says yes but `emit` panics |
+| `Target.code16` routing | only for a new *mode* (§0) | `-m16`-style targets hit the wrong backend |
+
+`Backend` is defined in `src/codegen/shared/backend.rs`; `backend_for(arch, target,
+relocatable)` is the only entry point. `registry::has_backend()` delegates to
+`Arch::has_backend()` — do not add a third hand-written list.
+
+## 2. Implement the backend
+
+Create `src/codegen/<arch>/backend.rs`:
 
 * `fn arch(&self) -> Arch`
-* `fn features(&self) -> FeatureSet` — see "Declaring features"
-  below. Do not simply call `FeatureSet::full()`; it would let the
-  new backend falsely claim tier-1 capabilities it has not actually
-  probed.
-* The usual `compile` / `emit_*` methods that produce a
-  `CommonImage` (the shared ELF assembler consumes this type).
+* `fn features(&self) -> FeatureSet` — declare honestly (§4), never `FeatureSet::full()`.
+* the usual `compile` / `emit_*` / `build_object` methods producing a `CommonImage`
+  (the shared ELF assembler consumes this type).
 
-Register the backend in `src/codegen/shared/registry.rs` so
-`BackendRegistry::for_target` can hand it out.
+## 3. Pick a `DegradeGranularity`
 
-## 3. Declaring features
+* `PerStatement` — fixed-width ISAs (aarch64, arm, mips32/64): a known line emits bytes,
+  an unknown line is passed through on its own.
+* `WholeTu` — variable-width ISAs (riscv64/32 with 16/32-bit compressed encodings), where
+  per-statement degrade would corrupt stream boundaries and desync PC offsets.
+  **x86_64 also returns `WholeTu`**, because its `-S` path goes through the in-tree
+  assembler and never degrades — the value only makes "render the whole TU" explicit.
 
-The honest source of truth is `FeatureSet` in
-`src/codegen/shared/features.rs`. Each item you list there must be
-backed by a real artifact probe in `scripts/probe_backend_features.sh`
-(see `backend_feature_matrix.md` for the probe-to-feature mapping).
+## 4. Declaring features
 
-Rules of thumb:
+The source of truth is `FeatureSet` in `src/codegen/shared/features.rs`. Every item must be
+backed by a real artifact probe in `scripts/probe_backend_features.sh`; the mapping lives in
+`backend_feature_matrix.md`.
 
-* Reuse `tier1_cross()` / `riscv64_cross()` / `tier2_cross()` only
-  when the new backend's measured capability matches the ctor's
-  current list.
-* Add `Feature::GasTextOutput` only when the host actually has
-  `<triple>-as` available and the `-S` output is accepted by that
-  assembler. Missing this capability means `--asm-fallback=gas` will
-  produce an honest E0312 error at the point of first degrade.
+* Reuse `tier1_cross()` / `riscv64_cross()` / `tier2_cross()` only when the new backend's
+  measured capability matches that ctor's current list.
+* Declare `Feature::GasTextOutput` only when `<triple>-as` exists and accepts the `-S`
+  output. Without it, `--asm-fallback=gas` must fail as `E0312` at first degrade.
 
-## 4. Inline asm pipeline
-
-Inline asm goes through:
+## 5. Inline asm pipeline
 
 ```
 split_source_lines -> classify_line -> analyze / analyze_with
                    -> record_asm_stmt -> CommonImage.asm_passthrough
 ```
 
-The backend must never silently encode an unknown instruction as a
-NOP. If a template line is not encodable by the backend's encoder,
-`record_asm_stmt` marks it passthrough; `codegen::emit()` then
-decides (via `--asm-fallback`) whether to emit a hard E0311 or to
-degrade the whole TU to GAS text.
+Never encode an unknown instruction as a NOP. If a template line is not encodable,
+`record_asm_stmt` marks it passthrough; `codegen::emit()` then decides, via
+`--asm-fallback`, between a hard `E0311` and degrading the whole TU to GAS text.
 
-## 5. Diagnostic codes
+| Code | Meaning |
+|------|---------|
+| `E0311` | inline asm template cannot be encoded (default: hard error) |
+| `E0312` | `--asm-fallback=gas` requested without `GasTextOutput`, or `<triple>-as` missing |
+| `E0101` / `E0102` | IO / assembler failure during the as-wiring step |
 
-* `E0311` — inline asm template cannot be encoded (default policy:
-  hard error).
-* `E0312` — `--asm-fallback=gas` requested but the backend does not
-  declare `Feature::GasTextOutput`, or the `<triple>-as` binary is
-  missing at runtime.
-* `E0101` / `E0102` — IO or assembler failure during the P7-3
-  as-wiring step.
+## 6. Verify
 
-## 6. Tests
+* `registry_backend_list_is_consistent` must stay green (it is the guard for §1).
+* Add encoder unit tests under `src/codegen/<arch>/` freezing expected bytes — copy the
+  shape of `tests/fixtures/asm/mini_asm_encode_freeze.txt`.
+* Add integration coverage in `tests/integration/c_asm.rs`: statement-position inline asm,
+  cross objdump read-back, and the `--asm-fallback=gas` degrade path. Gate anything that
+  needs `<triple>-as` behind a `which` probe and print `ASM-FALLBACK-SKIP: ...` on a miss —
+  never pass silently.
+* Extend `scripts/probe_backend_features.sh` (CI matrix) and add the target to
+  `scripts/check_asm_text_parity.sh` (G5: `-c` `.o` vs `-S --asm-fallback=gas` `.o`).
 
-* Add unit tests under `src/codegen/<arch>/` for the encoder (freeze
-  the expected bytes; see `tests/fixtures/asm/mini_asm_encode_freeze.txt`
-  as the reference for what "frozen baseline" looks like).
-* Add integration coverage under `tests/integration/c_asm.rs` for
-  statement-position inline asm, cross objdump read-back, and the
-  `--asm-fallback=gas` degrade path.
-* Gate any test that requires `<triple>-as` behind a `which` probe
-  and print `ASM-FALLBACK-SKIP: ...` on miss — never silently pass.
-
-## 7. CI wiring
-
-* Update `scripts/probe_backend_features.sh` so the feature matrix
-  in CI matches your `FeatureSet::*()` declaration.
-* Add the new target to `scripts/check_asm_text_parity.sh` so the
-  G5 parity gate compares `-c` direct `.o` vs. `-S --asm-fallback=gas`
-  `.o` on every fixture that exists for the new ISA.
+The smallest complete reference implementation is `src/codegen/x86_16/`; copy its layout
+before inventing a new one.

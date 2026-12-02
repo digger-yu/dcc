@@ -53,16 +53,20 @@ x86_64 帧分配由 `SretRule` 枚举 + `reconcile_frame_demand` 扫描单一真
 
 - **位域 RMW（P0）**：H1/H2 几何下不再手写帧偏移；`bf_rmw_slot(depth)` 带
   边界断言。
-- **trampoline band 动态预留（P2）**：`vec_need = max_vec_chain_depth × slot
-  字节`，替代原固定 512B；浅表达式函数省下大部分，深链函数按真实深度给足。
+- **trampoline band 动态预留（P2）**：按 `vec_band_slots(vec_size)` 计槽数
+  （`max_vec_chain_depth × slot` 的实测形式），替代原固定 512B；浅表达式函数省下
+  大部分，深链函数按真实深度给足。
 - **Decl 初始化 save/restore 与 sret watermark 配对（P1 follow-up）**：
   `bf0bc38d`。
 - **诚实预留（P3）**：`stack_reserve = 0`（动态暂存全部由 `emit_sub_rsp`
   自给）。
 
-所有偏移访问器从带表派生：`vec_temp(slot,size)`、`bf_rmw_slot(depth)`、
-`tramp_slot_off(i)`、`spill_off(slot)`、`late_*`、`sret_region_base /
-sret_band_bottom()`。
+所有偏移访问器从带表派生（`src/codegen/x86_64/abi/layout.rs` 的 `FrameLayout`）：
+`vec_temp(slot, size)` / `vec_band_slots(size)`、`bf_rmw_slot(depth, slot)`、
+`spill_off(slot)` / `spill_band_bottom()`、`late_band_bottom()` /
+`fits_in_late_band(low)` / `allows_late_allocation(low)`、`frame_base()`、
+`canary_fits()`、`fits_above_bottom(low)`。sret 区由 `resolve()` 期定下的
+`sret_region_base` 字段表达（生成期会被单调下移，判据见该文件的布局测试）。
 
 ## 3. 值通道统一（channel unification）
 

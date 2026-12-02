@@ -1,8 +1,24 @@
 # DCC Compiler Architecture Design
 
-**版本**: 3.0 - Advanced Modular Architecture (Design > Implementation)  
-**日期**: 2024-09-23  
-**项目**: DCC Multi-ISA Backend Extension - Phase C  
+**版本**: 4.0 - Advanced Modular Architecture (Design > Implementation)  
+**日期**: 2026-12-02（初稿 2024-09-23）  
+**项目**: DCC Multi-ISA Backend Extension  
+
+> **本文是设计蓝图，不是现状清单。**「当前支持什么」以代码与
+> [`backend_feature_matrix.md`](backend_feature_matrix.md) 为准；
+> 「新增一个后端要动哪里」见 [`adding_new_isa.md`](adding_new_isa.md)。
+
+**现状快照（2026-12-02，取自 `src/cli.rs` / `src/codegen/shared/registry.rs`）**
+
+| 后端 | `Arch` | 状态 |
+|---|---|---|
+| x86-64 | `Arch::X86_64` | 主力后端，Tier-1；`-S` 走自研完整汇编器 |
+| AArch64 | `Arch::AArch64` | Tier-1；NEON + SVE |
+| RISC-V 64 | `Arch::RiscV64` | Tier-1；C/D/V/Zicsr |
+| MIPS32 / MIPS64 | `Arch::Mips` / `Arch::Mips64` | Tier-1（`mips64` ELF64 symtab 有已知缺陷） |
+| ARM / Thumb | `Arch::Arm` | Tier-2，已有后端 |
+| x86-16（`.code16gcc`） | 不新增变体，`Target.code16` 路由到 `src/codegen/x86_16/` | 已落地，见 `x86-16-backend-plan.md` |
+| RISC-V 32 | `Arch::RiscV32` | **仅解析 triple，无 codegen**，emit 报 `E0399` |
 
 ---
 
@@ -52,21 +68,27 @@ The architecture design should be **ahead of implementation**, providing a compl
          ┌──────────────┼──────────────────────┐
          │              │                      │
 ┌────────▼────┐ ┌──────▼──────┐    ┌─────────▼─────────┐
-│RISC-V 64    │ │ MIPS/MIPS64 │    │     ARM           │
+│RISC-V 64    │ │ MIPS/MIPS64 │    │     ARM / Thumb   │
 │[Tier-1]     │ │[Tier-1]     │    │   [Tier-2]        │
-│Production   │ │Production   │    │ Development       │
-│Ready        │ │Ready        │    │ Track             │
+│Production   │ │Production   │    │ Production        │
+│Ready        │ │Ready        │    │ Ready             │
 └─────────────┘ └─────────────┘    └───────────────────┘
 ```
 
+`src/codegen/x86_16/` 是同一模式下的**第七个后端**，但它不占独立的 `Arch` 变体：
+`-m16` 把 `Target.code16` 置位，`registry::backend_for` 据此在 `Arch::X86_64` 下分派。
+`Arch::RiscV32` 只有 triple 解析，`backend_for` 返回 `None`（`E0399`）。
+
 ### Important Note:
-**Even though ARM is currently in development**, its **design is fully specified** and follows the same pattern as other backends. The difference is purely in implementation maturity, not architectural completeness.
+All six `Arch` backends plus the `code16` mode implement the same `shared::backend::Backend`
+trait, so `registry` 只依赖 trait。差异在能力矩阵（见 `backend_feature_matrix.md`），
+不在架构完整性上。
 
 ---
 
-## 🏗️ Complete Backend Template (Advanced Design)
+## 🏗️ Complete Backend Template (Design Target)
 
-### Every Backend MUST Have This Structure
+### Target structure
 
 ```
 src/codegen/{backend}/
@@ -133,16 +155,36 @@ src/codegen/{backend}/
     └── vector_extensions.rs            # SIMD/vector extensions
 ```
 
+### What actually exists (2026-12)
+
+The blueprint above is the *long-term* shape. The tree today is smaller and only the
+directories that carry real logic exist — there is no `helpers/` layer, and no backend ships
+its own `ARCHITECTURE.md` / `ABI.md` / `MODULES.md` / `REGISTER_SET.md` / `INSTRUCTION_TABLES.md`
+(those live in `docs/` and in code comments instead).
+
+| Backend dir | Submodules present |
+|---|---|
+| `src/codegen/x86_64/` | `abi/`, `asm/`, `elf/`, `emit/`, `mem/`, `parallel/`, `special/`, `backend.rs`, `codegen.rs`, `insn.rs` |
+| `src/codegen/aarch64/` | `codegen/`, `emit/`, `special/`, `backend.rs`, `insn.rs` |
+| `src/codegen/riscv64/` | `codegen/`, `emit/`, `special/`, `backend.rs`, `insn.rs` |
+| `src/codegen/arm/` | `codegen/`, `emit/`, `special/`, `backend.rs`, `insn.rs` |
+| `src/codegen/mips/` | `abi/`, `codegen/`, `registers/`, `baseline_mips.rs`, `mips64.rs`, `insn.rs` |
+| `src/codegen/x86_16/` | `backend.rs`, `codegen.rs`, `insn.rs`, `asm.rs`, `object.rs`, `inventory.rs` |
+
+Every backend exposes `mod.rs` + `backend.rs` implementing `shared::backend::Backend`; that
+trait (plus `registry::backend_for`) is the only cross-backend contract.
+
 ### Key Design Principles:
 
-1. **Uniform Structure**  
-   Every backend follows EXACTLY the same directory structure, regardless of completion status.
+1. **Uniform Contract, Not Uniform Tree**  
+   The stable part is the `Backend` trait and `CommonImage`; directory layouts differ where
+   the ISA does (e.g. `mips/registers/`, `x86_64/asm/`).
 
 2. **Interface Completeness**  
-   All interfaces must be defined upfront, even if some are temporary stubs.
+   Interfaces in `shared/` are defined upfront; per-backend helpers are added when needed.
 
 3. **Progressive Implementation**  
-   Start with minimal viable implementation, then progressively enhance each module.
+   Start with a minimal viable backend, then enhance — `x86_16` is the smallest complete example.
 
 4. **Layered Abstraction**  
    Clear separation between:
@@ -161,21 +203,28 @@ src/codegen/{backend}/
 
 ```
 src/codegen/shared/
-├── mod.rs                          # Shared module exports
-├── backend.rs                      # Unified Backend trait definition
-├── registry.rs                     # Backend registration/discovery
-├── features.rs                     # FeatureSet capability system
-├── types.rs                        # Shared type definitions
-├── elf.rs                          # ELF object file generator
-├── coff.rs                         # COFF/PE format support (Windows)
-├── asm_constraints.rs              # Cross-ISA inline asm constraint parsing
-├── mini_asm.rs                     # Non-x86 inline assembly encoder
-├── control_flow.rs                 # Generic control flow handlers
-├── expressions.rs                  # Shared expression evaluation framework
-├── instruction_encoding.rs         # Data-driven instruction encodings
-├── register_allocator.rs           # Generic register allocation algorithms
-└── optimization_passes.rs          # Common optimization passes
+├── mod.rs                    # Shared module exports
+├── backend.rs                # Backend trait + CommonImage
+├── registry.rs               # AnyBackend / backend_for / has_backend
+├── features.rs               # FeatureSet capability system + probe-aligned ctors
+├── types.rs                  # Shared type definitions
+├── elf.rs                    # ELF object assembly/generation
+├── pipeline.rs               # Shared lowering pipeline entry points
+├── abi.rs                    # Calling-convention model shared by backends
+├── homes.rs                  # Where params/returns live (regs vs stack)
+├── asm_source.rs             # AsmIsa / DegradeGranularity / line classification
+├── asm_engine.rs             # Inline-asm analysis + emission engine
+├── asm_constraints.rs        # Cross-ISA inline-asm constraint parsing
+├── asm_operand.rs            # Operand parsing for inline asm
+├── mini_asm.rs               # Non-x86 inline-assembly encoding tables
+├── control_flow.rs           # Generic control-flow helpers
+├── expressions.rs            # Shared expression evaluation framework
+└── expression_executor.rs    # Executes shared expression nodes
 ```
+
+COFF/PE 走 `src/codegen/coff.rs`（与 `shared/` 平级）。没有独立的
+`instruction_encoding.rs` / `register_allocator.rs` / `optimization_passes.rs`：
+编码表在后端自己的 `insn.rs`，寄存器分配在 `src/ssa/regalloc.rs` 与各后端 `codegen/` 内。
 
 ---
 
@@ -217,6 +266,9 @@ src/ssa/
 │                       operand_to_expr / infer_binop_type / store_pointee_ty / addr_of_ty
 ├── dump.rs             dump_function —— `DCC_SSA_IR_DUMP` / `DCC_DUMP_CPP_AST` / `DCC_PIPE_DUMP`
 │                       三条通道共用的 IR 读数（只读不写，不进产物字节）
+├── defassign.rs        「必定已赋值」数据流（非结构化函数的 SSA 准入判据）
+├── liveness.rs         逐点活性与干涉表（regalloc / p12 的输入）
+├── location.rs         SSA 值的「家」：名字 → 物理位置（寄存器/栈）表
 ├── passes.rs           M16 优化 pass 集合（原 src/ssa_passes.rs）
 ├── pipelining.rs       P16 软件流水（原 src/ssa_pipelining.rs）
 ├── regalloc.rs         P12 SSA 层寄存器分配（原 src/ssa_regalloc.rs）
@@ -293,50 +345,44 @@ AST 层的同名伪流水 `loop_opt::software_pipeline_block` 也已删除：它
 
 ---
 
-### Phase 2: Complete Backend Skeletons (Weeks 3-4) - PENDING
+### Phase 2: Backend Skeletons - ✅ Done (actual shape differs from the sketch below)
 
-**Focus: Empty skeletons for ALL backends following design**
-- ✅ Define complete directory structure for ARM
-- ✅ Add empty stub implementations for all modules
-- ✅ Ensure compile-time integration with registry
-- ✅ Verify all interfaces match design specs
+**Focus: a compilable backend per ISA**
+- ✅ Every `Arch` except `RiscV32` has `mod.rs` + `backend.rs` implementing `Backend`
+- ✅ All backends are wired through `registry::backend_for`
+- ✅ `registry_backend_list_is_consistent` pins the list against `Arch::has_backend()`
 
-**Important:** Even incomplete backends have FULL design!
+**Note:** layouts are per-ISA, not the uniform skeleton this section originally sketched.
+`arm/` shows the typical split:
 
-**Example: ARM Backend Skeleton**
 ```rust
 // src/codegen/arm/mod.rs
-mod backend;           // Implemented later
-mod registers;         // Currently stub, implements R0-R15 + FP+LR+SP
-mod abi;               // Currently stub, implements AAPCS
-mod codegen;           // Currently stub, implements core functions
-mod emit;              // Currently stub, implements statement/expression emission
-mod helpers;           // Currently stub, utility functions
-mod special;           // Currently stub, TLS/sanitizer stubs
-
-// All these directories exist and follow the exact same pattern as x86_64, AArch64, etc.
-// Only IMPLEMENTATION differs, NOT DESIGN
+mod backend;            // Backend trait implementation / entry wiring
+mod codegen;            // state struct, compile pipeline, function generation
+mod emit;               // emit/block.rs + emit/expression.rs
+mod elf_attributes;     // .ARM.attributes + EF_ARM_EABI_VER5 e_flags
+mod special;            // special/inline_asm.rs
 ```
 
 ---
 
-### Phase 3: Progressive Enhancement (Weeks 5-8) - PENDING
+### Phase 3: Progressive Enhancement - ✅ Done (ongoing by capability)
 
 **Focus: Fill in implementations gradually**
 
 #### Subphase 3a: Priority Backends
-- x86_64 → already complete ✅
-- AArch64 → already complete ✅
-- RISC-V 64 → enhancement needed
-- MIPS/MIPS64 → enhancement needed
+- x86_64 → complete ✅
+- AArch64 → complete ✅
+- RISC-V 64 → complete ✅
+- MIPS/MIPS64 → complete ✅
+- ARM/Thumb → complete ✅ (`Tier-2`)
+- x86-16 (`code16`) → complete ✅
 
-#### Subphase 3b: ARM Backend
-- Week 5: Implement `registers/` layer
-- Week 6: Implement `abi/` layer  
-- Week 7: Implement basic `codegen/` layer
-- Week 8: Implement `emit/` layer
-
-**Strategy:** Each layer starts as functional stub, gets progressively enhanced
+#### Subphase 3b: Per-backend gaps are now tracked by capability
+Rather than week-by-week milestones, remaining gaps are recorded as measurable rows in
+[`backend_feature_matrix.md`](backend_feature_matrix.md) (probe-backed) and
+[`missing_features.md`](missing_features.md). Cross backends still lack `CoreCall`
+cross-TU symbols, TLS, `-flto` bitcode and sanitizers (see `README.md`).
 
 ---
 
@@ -419,31 +465,29 @@ This contract exists **regardless of implementation quality**.
 
 ## 🎯 Success Metrics
 
-| Metric | Target | Measurement Method |
-|--------|--------|-------------------|
-| **Design Completeness** | 100% | All backends have full spec |
-| **Implementation Coverage** | >95% | By end of Phase 3 |
-| **Code Reduction** | 60%+ | By end of Phase 4 |
-| **New ISA Integration Time** | < 2 weeks | Measured by template reuse |
-| **Consistency Score** | 1.0 (Perfect) | Automated consistency checks |
+| Metric | Target | Where it is measured today |
+|--------|--------|---------------------------|
+| Design completeness | 100% | this file + `adding_new_isa.md` |
+| Backend coverage of `Arch::ALL` | 6/7 (`RiscV32` excluded) | `Arch::has_backend()` + `registry_backend_list_is_consistent` |
+| Capability claims backed by probes | 100% | `scripts/probe_backend_features.sh` → `backend_feature_matrix.md` |
+| New-ISA integration time | < 2 weeks | unmeasured; `x86_16` is the smallest reference |
+| No silent failure | 1.0 | `tests/`, `scripts/check_asm_text_parity.sh` |
 
 ---
 
 ## 📝 Documentation Strategy
 
-### For Each Backend:
+There is **no** per-backend `ARCHITECTURE.md` / `MODULES.md` / `ABI.md` /
+`REGISTER_SET.md` / `INSTRUCTION_TABLES.md` in this repo, and adding them is not planned
+(the earlier blueprint required them; the tree never grew them). Authoritative sources:
 
-**Design Documents (Must Exist):**
-- `ARCHITECTURE.md` - High-level design overview
-- `MODULES.md` - Detailed module specifications
-- `ABI.md` - Calling convention documentation
-- `REGISTER_SET.md` - Register usage rules
-- `INSTRUCTION_TABLES.md` - Data-driven instruction mappings
-
-**Implementation Files:**
-- Can start as stubs
-- Can be incomplete
-- Must follow the design exactly
+| Question | Authoritative document |
+|---|---|
+| What a backend can actually do | `docs/backend_feature_matrix.md` (+ probes) |
+| How to add a backend | `docs/adding_new_isa.md` |
+| What is missing and why | `docs/missing_features.md` |
+| Architecture / shared layer | this file |
+| Per-ISA design detail | backend `mod.rs` header comments, `docs/*-plan.md` |
 
 ---
 
@@ -460,6 +504,7 @@ This contract exists **regardless of implementation quality**.
 | `docs/longdouble_80bit_migration.md` | `tests/fixtures/c/va_arg_mix/ld80_namedparam_callee.c`、`tests/fixtures/c_xfail/README.md` | 结论已被 x87 80-bit 的 gcc 实测推翻，以夹具内实测读数为准 |
 | `docs/wp_ifunc_real_fix.md` | `tests/integration/c_attr_builtin.rs`、`c_link_debug.rs`、`attr_target_clones_selected.c`、`src/semantics.rs`、`src/codegen/x86_64/ifunc.rs` | `docs/missing_features.md` 的 IFUNC 行（该行自陈「历史与实测边界本行为准」） |
 | `docs/cpp_test_naming_unification_plan.md` | `tests/fixtures/README.md` | 本文与 `docs/test_coverage.md` 索引 |
+| `docs/gcc_build_guide.md` | 仅剩代码注释：`src/cpp/mod.rs` 文件头注释、`src/cpp/sema.rs`（`D176`）；docs 侧已无引用 | `docs/dcc_build_gcc_verify_report.md`（GCC 15.3 构建验证）+ `docs/cpp_native_gcc_ledger_local.md` |
 
 新增注释**不得**再指向这些文件；要引结论就引上表「现在的权威」那一列。
 

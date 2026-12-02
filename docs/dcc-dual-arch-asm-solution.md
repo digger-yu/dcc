@@ -1,10 +1,11 @@
 # dcc Dual-Arch ASM Solution
 
-dcc compiles C for five architectures (x86_64, aarch64, riscv64,
-arm, mips/mips64) from one shared codegen pipeline. This document
-describes how inline assembly is represented, how it degrades when
-a backend cannot encode a template, and how degraded builds still
-produce linkable objects.
+dcc compiles C for six back-ends (x86_64, aarch64, riscv64, arm,
+mips, mips64) from one shared codegen pipeline, plus the `-m16`
+(`Target.code16`) mode that reuses `Arch::X86_64` and routes to
+`src/codegen/x86_16/`. This document describes how inline assembly is
+represented, how it degrades when a backend cannot encode a template,
+and how degraded builds still produce linkable objects.
 
 ## 1. Two renderers, one image
 
@@ -58,8 +59,10 @@ instead of writing an `.s` that cannot assemble.
   compressed). Splitting per statement would corrupt the compressed
   stream, so the entire TU degrades.
 
-x86_64 falls into `WholeTu` in the current classification (its
-variable-width instruction stream is treated the same way as RISC-V).
+x86_64 also returns `WholeTu`, but for a different reason: its `-S`
+path is served by the in-tree assembler and never degrades, so the
+value only makes "render the whole TU" explicit (see the comment on
+`AsmIsa::degrade_granularity` in `asm_source.rs`).
 
 ## 5. Output wiring (P7-3)
 

@@ -29,10 +29,14 @@ T_dcc = T_gcc / (S_macro * S_header * S_type * S_opt * S_dbg * S_codegen * S_io)
 
 **理论上限**: 36-180x 加速。但实际受限于:
 - 磁盘 IO (kernel 编译大头是 -j 时的 IO 抖动)
-- 链接阶段 (DCC 暂不自做链接,靠 ld)
+- 链接阶段（默认交宿主 `ld`；`-fbuiltin-linker` 走自研 ELF 链接器，吞吐尚未成为优势）
 - make 的 fork/exec 开销
 
 **现实预期**: 3-10x 加速, 即 DCC 编内核 < 6-10 分钟 warm。
+
+> 该预期是 2024 年的推演，**已被实测取代**：下面「本轮实测」各轮 `--check` 的 median 比率
+> 为 ×0.976–×1.016，即同机同旗标下与 GCC 基本持平。本节保留为理论上限推导，不作承诺；
+> 当前真实读数以下文 `scripts/baselines/perf.json` 与 `perf_raw/` 为准。
 
 ## 实际测量 (Linux 6.1 init/main.c)
 
@@ -137,6 +141,17 @@ T_dcc = T_gcc / (S_macro * S_header * S_type * S_opt * S_dbg * S_codegen * S_io)
 | torture60，单进程批 | final | 2.39%（5.70%） | 0.49%（1.18%） |
 | `fs/open.i -O2`×3 | HEAD | **51.30%**（53.82%） | 10.86%（11.39%） |
 | `fs/open.i -O2`×3 | final | **52.28%**（54.28%） | **11.40%**（11.83%） |
+
+**12-02 复测更正（这一格以前读的是残样）**：上表 `fs/open.i` 的两行是在该 TU
+「跑到诊断点就退出」的残样上量的——这几天内核 TU 根本编译不过，3.59 M 次分配只是
+完整编译（85.4 M 次）的 4%。内核 TU 打通后（`docs/alloc-arena-interning-plan.md` §8.10），
+同口径（perf self-time，R=10）实读：malloc 家族 **71.53%**（user 72.54%）、
+clone+drop **7.86%**；同机同旗标下，当前二进制相对 11-26 基线二进制墙钟 **×2.78**、
+分配次数 **×1.73**。⇒ 结论方向不变（未达标）。那两格「×2.78 / ×1.73」后来查明是
+`implicit_builtins::rewrite` 每个函数体整份克隆保护集（O(N²)，11-27 的大提交引入）造成的
+自身退化，已修：修后同一 TU 3.95 s、43.2 M 次、malloc 家族 51.38%、clone+drop 10.66%
+（见 `docs/alloc-arena-interning-plan.md` §8.11），即**回到 11-26 基线的水平**；基线那两格（51.30%/10.86%）是老二进制 R=3 的记录，老二进制已 strip
+（无符号表）⇒ 无法同机复测份额，只能与墙钟/分配次数（可对比）一起看。
 
 按内核 TU 口径，两个 KPI（≤18% / ≤5%）**未达标**，且重构前后基本未动。另需说明：第 2.1 节/第 5.13 节
 引用的「现状 27%/11%」是 perf 报告第一/第三行（`SipHasher::write` 27.87%、`do_user_addr_fault`

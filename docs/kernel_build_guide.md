@@ -60,8 +60,9 @@ bash scripts/kernel_pvh_verify.sh --boot     # QEMU -kernel vmlinux，验到 Run
 `QEMU_TIMEOUT`（默认 45 秒）。`--all` 依次跑四步。
 
 配置里必须成立的四条：`CONFIG_PVH=y`、`CONFIG_ACPI_SLEEP` / `CONFIG_IA32_EMULATION` /
-`CONFIG_COMPAT` 全关。关掉这三项正是为了让 16/32 位 C 语料（`arch/x86/boot/**`、
-`realmode/rm/**`、vdso32）不进这条链 —— dcc 没有 16 位 C 后端（见 第 8 节）。配置用
+`CONFIG_COMPAT` 全关。这条链只需要 `vmlinux`，所以关掉 32 位 C 语料（`COMPAT`、vdso32，
+通用 `-m32` 仍无后端）；`arch/x86/boot/**` 的 `-m16` C 已由 `src/codegen/x86_16/` 覆盖，
+`bzImage` 路线会自然带上它（见 第 9 节）。配置用
 `$(KERNEL_TREE)/scripts/config` 改，不用 `sed`：`ACPI_SLEEP` 没有 prompt，`sed` 写进去会被
 `olddefconfig` 按 `default y` 拉回来。
 
@@ -492,10 +493,13 @@ bash scripts/cleanup_disk.sh --cache-prune-minutes 90   # 构建中途腾磁盘�
 
 ## 9. 已知限制
 
-* **16 位 C 没有后端**：`-m16` 的 C 输入（`arch/x86/boot/**`、`realmode/rm/wakemain.c`、
-  `video-mode.c`）报 `E0319` 并留 `DCC-GAP reason=m16/m32-no-c-backend` 标记，
-  且**不会**回退 gcc（`--partial` 断言这一点）。因此验收走 PVH，需要 `bzImage` 时得先补这个后端。
-* **`-m32` 同理**，`COMPAT` / `vdso32` 不在验收配置里。
+* **`-m16` C 已有后端**：`src/codegen/x86_16/` 覆盖 `arch/x86/boot/**` 与
+  `realmode/rm/**` 的 C 输入（24/24 setup 对象、`setup.bin` 26 016 B、
+  `bzImage` 35 954 688 B 走真实 16 位 setup 路径启动到 `/init`，见验证报告第 8.16 节）；
+  `-m16` 的 `.S` 输入仍走既有汇编路径。
+* **通用 `-m32` 还没有后端**：`-m32` 的 C 输入报 `E0319` 并留
+  `DCC-GAP reason=m16/m32-no-c-backend` 标记，且**不会**回退 gcc（`--partial` 断言这一点），
+  所以 `COMPAT` / `vdso32` 不在验收配置里。
 * **`make vmlinux` 在 allmodconfig 下会连模块一起编**：`CONFIG_TRIM_UNUSED_KSYMS=y`
   时顶层 `Makefile:1303` 置 `KBUILD_MODULES := y`（不编模块就不知道哪些导出符号
   真被用到），`vmlinux` 的 `modpost` 依赖 `modules_check` → `modules`。因此

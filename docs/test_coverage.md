@@ -23,6 +23,12 @@ git diff --stat docs/test_coverage.md       # 只有生成区出现在 diff 里
 
 脚本幂等：连跑两次后 `git diff --stat docs/test_coverage.md` 为空。
 
+> **生成器当前红灯（2026-12-02）**：`STRUCT-HELPER` —— `tests/integration/opt_inline_matrix.rs`
+> 定义了 `m37_nm` / `m37_disasm` / `m37_defined` / `m37_calls` / `m37_check` / `m37_admission` /
+> `m37_runs_like` 七个非测试 `fn`，违反「主题子文件只放 `#[test] fn`」的契约，脚本因此
+> `exit 1` 且不重写文档。修复方向：把这些助手移进 `tests/common/harness/`，再重跑生成器；
+> 在此之前生成区是**旧快照**，已手工删除一条指向不存在测试的 `m16_c_input_hard_errors_*` 行。
+
 ## 索引的维护契约
 
 覆盖索引不是一张"画完就不再核对"的表。生成器在写文档之前做交叉校验，
@@ -692,7 +698,6 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/c_asm.rs` | `parallel_emit_still_reports_unencodable_asm` | (inline) | compile | T0 |
 | `tests/integration/c_asm.rs` | `test_against_symbol_memory_matches_gas_encoding` | (inline) | compile | T0 |
 | `tests/integration/c_asm.rs` | `m16_assembly_gets_elf32_and_i386_predefines` | (inline) | compile | T0 |
-| `tests/integration/c_asm.rs` | `m16_c_input_hard_errors_instead_of_emitting_64bit` | (inline) | compile | T0 |
 | `tests/integration/c_asm.rs` | `inlined_jump_label_asm_goto_keeps_key_reloc_in_jump_table_only` | (inline) | compile | T0 |
 | `tests/integration/c_asm.rs` | `asm_mnemonic_named_static_inline_is_not_a_dce_root` | (inline) | compile | T0 |
 | `tests/integration/c_asm.rs` | `byte_test_asm_emits_f6_not_f7` | (inline) | compile | T0 · cfg(unix) |

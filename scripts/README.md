@@ -84,8 +84,8 @@
 | 脚本 | 用途 |
 |------|------|
 | `kernel_full_build.sh` | 旧的全树 `-k` 首跑扫描器（裸 `CC=$DCC HOSTCC=gcc`）；现行验收用 `kernel_pvh_verify.sh` 的包装器 |
-| `kernel_full_check.sh` | modpost / prepare0 / bzImage / QEMU / vmlinux 编排；`STRICT_FULL_BUILD=1` 时核心步骤不许 SKIP（`bzImage` 需 16 位 C 后端，all-dcc 路线不设 `BUILD_BZIMAGE=1`） |
-| `kernel_build_smoke.sh` | vmlinux / bzImage 冒烟（`BUILD_BZIMAGE=1` 才建 bzImage；bzImage 同样依赖 16 位 C 后端） |
+| `kernel_full_check.sh` | modpost / prepare0 / bzImage / QEMU / vmlinux 编排；`STRICT_FULL_BUILD=1` 时核心步骤不许 SKIP（16 位 C 已由 `src/codegen/x86_16/` 覆盖，可按需设 `BUILD_BZIMAGE=1`） |
+| `kernel_build_smoke.sh` | vmlinux / bzImage 冒烟（`BUILD_BZIMAGE=1` 才建 bzImage；其 16 位 setup 由 `src/codegen/x86_16/` 直编） |
 | `prepare0_check.sh` / `prepare0_full.sh` | prepare0 窄目标 / 全链路 |
 | `modpost_link.sh` | modpost 三 TU 链接 + Rust fixdep |
 | `build_fixdep_dcc.sh` | 把 Rust `fixdep` 装进内核树替代 C fixdep |

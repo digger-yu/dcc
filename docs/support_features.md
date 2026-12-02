@@ -1,6 +1,12 @@
 # DCC 已支持特性清单
 
-> 最后更新：2026-11-15 — 基于 Linux 7.1 allmodconfig 全树编译（dcc 单独编译，不用 gcc）+ `cargo test --test integration` 1436 通过 / `-O2` AST-GVN 循环头作废修复
+> 最后更新：2026-12-02 — 基于 Linux 7.1 allmodconfig 全树编译（dcc 单独编译，不用 gcc）。
+> 16 位 setup（`arch/x86/boot/**`）自 2026-11-25 由 `src/codegen/x86_16/` 直编，
+> all-dcc `bzImage` 经真实 setup 路径启动到 `/init`。
+>
+> 测试计数是易失数据，不写死在这里：以 `bash scripts/test_all.sh` 当日输出为准
+> （最近一次全量 `cargo test --release`：lib 4071 通过 / 0 ignored，
+> integration 1882 通过 / 6 ignored）。
 >
 > 缺失特性与已知限制详见 `docs/missing_features.md`
 
@@ -19,7 +25,7 @@
 | DWARF + BTF（完整类型信息） | `-g` 生成 `.debug_*` + `.BTF`（含编译单元中所有类型的完整 BTF 信息，支持 pahole -J 直接解析）；BTF 输出保留 const/volatile/restrict 限定符（BTF_KIND_CONST/VOLATILE/RESTRICT），struct/union 字段限定符正确传播，满足 BPF CO-RE 需求 |
 | objtool / ORC 帧信息 | `-g`/`-fno-omit-frame-pointer` 生成 CIE+FDE `.eh_frame`；`-mfunction-return=thunk-extern` 下函数尾声、空 global asm 函数和 mini-asm `ret` 均跳转 `__x86_return_thunk`，避免 MITIGATION_RETHUNK 裸 `ret` |
 | `-S` 汇编输出 | lock/SSE 前缀；自定义节按 `.section` 分组 |
-| QEMU bzImage boot 门禁 | `scripts/qemu_boot_matrix.sh` 在 bzImage 存在时默认硬门禁，缺 QEMU 或缺 boot log 关键字符串均失败；`kernel_full_check.sh` strict 模式导出 `REQUIRE_QEMU_BOOT=1`；`strict_qemu_boot_*` 集成测试固化契约；2026-08-27 实际验证：`qemu-system-x86_64` 加载 dcc 编译的 Linux 7.1 bzImage，串口启动日志正常（需启用 `CONFIG_SERIAL_8250_CONSOLE`）。注意 `bzImage` 的 16 位 C（`arch/x86/boot/**`）dcc 还没有后端：当前 all-dcc 验收走 PVH `vmlinux`（`kernel_build_guide.md` 第 8 节），该行记录的是历史上包装器仍代编 16 位 C 时的验证 |
+| QEMU bzImage boot 门禁 | `scripts/qemu_boot_matrix.sh` 在 bzImage 存在时默认硬门禁，缺 QEMU 或缺 boot log 关键字符串均失败；`kernel_full_check.sh` strict 模式导出 `REQUIRE_QEMU_BOOT=1`；`strict_qemu_boot_*` 集成测试固化契约；2026-08-27 实际验证：`qemu-system-x86_64` 加载 dcc 编译的 Linux 7.1 bzImage，串口启动日志正常（需启用 `CONFIG_SERIAL_8250_CONSOLE`）。`arch/x86/boot/**` 的 16 位 C 自 2026-11-25 起由 `src/codegen/x86_16/` 后端直编（24/24 setup 对象、`setup.bin` 26 016 B、`bzImage` 35 954 688 B 经真实 16 位 setup 路径启动到 `/init`，见验证报告第 8.16 节）；PVH `vmlinux` 是并行的第二条验收路线（`kernel_build_guide.md` 第 9 节） |
 | Linux vmlinux 完整 ELF 内核映像 | dcc 编译 Linux 7.1 全树生成 16MB vmlinux (ET_EXEC x86-64)；零 objtool 错误；`__ex_table` 异常表、`.fixup` 修复代码、嵌套 `.pushsection`/`.popsection` 完整支持；vdso64.so.dbg 正确生成 |
 | Linux kernel object corpus | 固化真实 Linux `.o` 样本：`tests/fixtures/corpus/io_delay.o`、`fair.o`、`clz_ctz.o`；`kernel_object_corpus_*` 测试校验 ELF64/ET_REL/ORC 节和代表性函数符号 |
 | CI/fixtures 路径防回归 | `.github/workflows/kernel-bench.yml` 与 `scripts/bench_phase_e.sh` 使用当前 `tests/fixtures/smoke/*` 路径；`scripts/check_fixtures.sh` 扫描 workflows/scripts 中的 tests/fixtures 引用并要求文件存在 |

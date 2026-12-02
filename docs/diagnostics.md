@@ -1,7 +1,9 @@
 # DCC 错误诊断码参考
 
-> 最后更新：2026-11-06  
+> 最后更新：2026-12-02（补录第 7.5 节：源码中已存在但此前未成节的码）
 > 实现：`src/diagnostics.rs` · 回归：`tests/errors.rs` + `tests/fixtures/errors/`
+> 一致性自检：`grep -rhoE 'Diagnostic::(err|warn)\("E0[0-9]{3}"' src/ | grep -oE 'E0[0-9]{3}' | sort -u`
+> 与本文码表应无差集（注释里出现的码不计）。
 
 本文档是 DCC **Diagnostic 错误/警告码**的权威说明。CLI 参数错误（`dcc: error: …`，无 `[Exxxx]`）不在编号体系内，见 [CLI 非编号错误](#cli-非编号错误)。
 
@@ -288,6 +290,44 @@ AST 降级到 Typed IR 及验证阶段的语义错误（通常需 `-c` 或完整
 | **E1185** | `both ‘unsigned’ and ‘__auto_type’ in declaration specifiers` | 串里**只剩尺寸/符号/复数修饰词**（没吃过真类型词）时站着 `__auto_type` | 与 `E1184` 同一座、同一落点尺（`__auto_type` 那一枚 token）。点名的那一枚按实测折出优先序 `long`（`is_long > 0`）→ `short` → `signed`（`signed && !unsigned`）→ `unsigned` → `complex`（兜底）：`unsigned short __auto_type` 点 `short`、`long unsigned __auto_type` 点 `long`、`long long __auto_type` 点 `long`、`signed __auto_type` 点 `signed`、`_Complex`/`__complex`/`__complex__` 单写点 `complex`、`long _Complex`/`short _Complex`/`signed _Complex`/`_Complex unsigned` 各点尺寸/符号词 —— `_Complex` 只算修饰词，`double _Complex`/`float _Complex` 有真基类型站着故走 `E1184`。**两圈都要记下 `signed` 那一枚事实**（`pre_signed = true` 恰两处；第二圈从前只 `advance()` ⇒ `_Complex signed __auto_type` 会点成 `complex`）。该优先序只许写在 `d942_ask_auto_type_after_type` 一座里，别处不许抄第二份（形状本钉死）。`restrict` 与其四种拼写**不吃**（本站没有 `invalid use of ‘restrict’` 那座 ⇒ 吃进来就把差文变成假收）⇒ ⚪ `D944`；`_Imaginary` **不走这一臂**（gcc 在它之前就拒）⇒ ⚪ `D952` | lib 正面本内逐枚钉（`unsigned`/`signed`/`short`/`long`/`long long`/`long unsigned`/`unsigned short`/`_Complex` 五枚点名族各形两档）+ `e1185.c` |
 | **E1161** | `parameter N (‘x’) has incomplete type` / `parameter N has incomplete type` | 函数**定义**里的形参吃不完整类型 | 座位在解析器的函数 declarator 那一位、与 `E1153`/`E1154`（🟢 `D838` 那几句）同一段先后，共用同一枚既有事实「`{` 就在眼前」（实测**只有定义**问：`void f(struct S s);` 收、`int f(struct S s){…}` 拒）。落点：有名点在**形参自己的标识符**上（实测 `G1` 1:26 / `G6` 1:33 / `H19` 1:45）、无名点在**形参起点**上（`G5` 1:17 / `H11` 1:18）⇒ 抄本同时少掉 ` (‘x’)` 那半截；编号按形参表位序、每枚函数各自从 1 起（`G20`）。数组形参换的是 `E0037` 那一句 `array type has incomplete element type ‘…’`（🟢 `D685` 那一座、**原型也问** ⇒ 那一臂不看 `defines`，且必须在 `Type::Array → Type::Ptr` 退化**之前**问；一枚声明符只一句 ⇒ 多维形参由退化位答、本座让位）。不答的两侧：指针形参、嵌套 declarator 里的形参（那是内层函数的原型） | lib `d880_incomplete_parameter_in_a_definition_asks_gccs_sentence_at_the_declarator`（24 形整串钉）/ `d885_incomplete_array_element_of_a_parameter_is_asked_before_the_decay`（21 形）/ `d880_prototype_nested_and_complete_parameters_do_not_ask_this_question`（14 形零错误）/ `d880_one_seat_one_code_and_one_copy_of_each_sentence` + integration `d880_incomplete_parameters_match_the_host_gcc_two_modes`（56 形 × 两档） |
 ---
+
+## 7.5 其他已实现的编号码（补录）
+
+下表是源码里已在用、但前面各节未单独成段的码。措辞以源码为准（此处只记归属与触发条件），
+新增/改名时请同步本表并跑上面的自检命令。
+
+| 码 | 来源 | 触发条件 |
+|----|------|----------|
+| `E0018` | x86_64 codegen | 未知 `__builtin_*`（x86_64 codegen 侧硬错） |
+| `E0031` / `E0032` | parser | `restrict` 限定符出现在非法位置 / 参数声明用法错误 |
+| `E0033` / `E0036` | parser | 存储类说明符重复或次序错误 / 存储类组合非法 |
+| `E0038` | parser | 空 `enum` 定义 |
+| `E0039` | parser | 柔性数组成员不在结构体末尾 |
+| `E0040` | parser | 位域宽度不是整数常量表达式 |
+| `E0041` | parser | `enum` 定义笔误（逗号/分号滑落） |
+| `E0042` | parser | 结构体/联合体字段被声明成函数 |
+| `E0043` | parser | 声明为 `void` 的对象 |
+| `E0044` | parser | 重复的结构体/联合体成员 |
+| `E0046` | parser | 对不完整类型做初始化 |
+| `E0047` | parser | 文件作用域的 `auto` |
+| `E0048` | parser | `register` 未指定寄存器名 |
+| `E0049` | parser | `auto` / `__auto_type` 声明形式错误（非单声明符、缺初始化等） |
+| `E0050` | parser | `{` 之前缺表达式 |
+| `E0210` | preprocessor | 使用被 poison 的标识符 |
+| `E0211` | preprocessor | 宏实参个数不匹配 |
+| `E0313` | aarch64 codegen | 不支持的 AST 表达式 |
+| `E0314` | riscv64 codegen | 不支持的浮点 IR 表达式 |
+| `E0315` | riscv64 codegen | 不支持的 complex IR 表达式 |
+| `E0316` / `E0317` / `E0318` | x86_64 inline asm | 寄存器名非法 / 缺 asm guard / 使用保留寄存器 |
+| `E0319` | driver | `-m32` 的 C 输入没有后端（`-m16` 已由 `src/codegen/x86_16/` 覆盖） |
+| `E0320` | link | `--whole-archive` 处理失败 |
+| `E0360` | x86-16 codegen | x86-16 后端尚未支持的形状（位域成员访问等） |
+| `E0361` | x86-16 inline asm | 模板无法编码（不透传 GAS） |
+| `E0362` | x86-16 codegen | 不支持的 `va_list` 形式 |
+| `E0363` | x86-16 backend | `-m16` 不支持 `-S` 文本输出 |
+| `E0399` | codegen | 该目标没有 codegen 后端（如 `riscv32`） |
+| `E0500` | diagnostics | `Diagnostic::new` 的默认码：无专属编号的通用诊断 |
+| `E0505` | driver | C++ legacy 后端已移除（改用 `--cxx-native=auto/on`） |
 
 ## 8. 警告码汇总
 

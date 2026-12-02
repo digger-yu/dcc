@@ -160,13 +160,13 @@ Documentation/process/programming-language.rst）。下列条目描述
 - 整数溢出 trap (M15)：`-ftrapv` 在 `Add/Sub/Mul/Div` 后置
   `jo` 跳到 `__dcc_trapv_overflow` 桩函数
 - `address_space(N)` sparse 注解 (静默跳过)
-- `__seg_fs` / `__seg_gs` / `__seg_cs` / `__seg_ds` / `__seg_es` / `__seg_ss`
-  x86 段寄存器地址空间限定符 (仅解析不处理: 解析器跳过这些关键字,
-  不存入类型系统, 也不影响代码生成. 接受 decl-specifier / 类型与
-  `*` 之间 / `*` 与标识符之间 / cast / typedef / typeof / struct
-  字段 / 函数指针声明符 / 函数指针返回类型 / 函数指针字段声明符
-  / sizeof / _Alignof 等所有位置. 详见 `docs/missing_features.md`
-  中段寄存器 codegen 限制. 测试: `tests/fixtures/c/seg_qualifier.c`)
+- `__seg_fs` / `__seg_gs` x86 段寄存器地址空间限定符 — ✅ 已实现：指针 pointee 与
+  对象本体两种位置都会发 `%fs:` / `%gs:` 前缀（逐形清单与判据见
+  `missing_features.md`，含「取址不发前缀」「不与 TLS 合并」两个刻意例外）。
+  `__seg_cs` / `__seg_ds` / `__seg_es` / `__seg_ss` 只接受语法、不参与 codegen。
+  接受 decl-specifier / 类型与 `*` 之间 / `*` 与标识符之间 / cast / typedef / typeof /
+  struct 字段 / 函数指针声明符 / 函数指针返回类型 / `sizeof` / `_Alignof` 等位置。
+  测试：`tests/fixtures/c/seg_qualifier.c`、`tests/fixtures/c/seg_object_body.c`
 - `__attribute__((format))` printf/scanf 完整格式检查（M23: flag/width/precision/length/type 匹配）
 - `&&label` 标签地址 (GNU 扩展, 通过 RIP-relative LEA 实现)
 - `asm goto` 实际发射 (支持标签跳转)
@@ -174,9 +174,9 @@ Documentation/process/programming-language.rst）。下列条目描述
 
 ### GNU ABI 限制
 
-- `__builtin_va_list` 当前采用 x86-64 简化指针模型。函数序言保存六个
-  GP 参数寄存器，可支持常见整数/指针变参；SSE 变参、跨 GP 保存区与
-  栈参数边界、超过 8 字节的 `va_arg` 尚不等价于完整 SysV ABI。
+- `__builtin_va_list` 走 x86-64 SysV 模型：序言保存 6 个 GP 与 8 个 SSE 参数寄存器，
+  整数/指针与 `float`/`double` 变参都有端到端夹具（`tests/fixtures/smoke/va_list.c`）。
+  该夹具未覆盖的边角形状（超大聚合按值传参等）不做保证。
 - `noinline` / `always_inline`：`-O0+` 仍内联 `always_inline` 单返回体；
   `-O1+` 完整内联 pass；`noinline` 永不内联；`-O3` opportunistic 小函数。
 - **优化级别**：`-O2` 启用 GVN/CSE、拷贝传播、LICM；`-O3` 额外循环
@@ -226,8 +226,10 @@ Documentation/process/programming-language.rst）。下列条目描述
 Linux 内核使用 `-std=gnu11` 默认；DCC 编内核时:
 ```bash
 make HOSTCC="dcc -std=gnu11 -ffreestanding" \
-     HOSTCXX="dcc++ -std=gnu++17 -ffreestanding" \
+     HOSTCXX="dcc -x c++ -std=gnu++17 -ffreestanding" \
      -j$(nproc) vmlinux
 ```
 
 `-ffreestanding` 告诉 DCC：不要假设存在 libc/CRT/启动文件。
+内核实际构建请用 `scripts/dcc-kernel-cc.sh` 包装器（它还要处理 `-Werror`、`--version`
+契约与 `-m16` 路由），裸命令只作最小示例。

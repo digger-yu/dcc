@@ -123,9 +123,9 @@ GNU as 产出的机器码证明 AArch64 所有 PC-relative 分支均以**指令�
 为何未暴露: 单测只断言机器码字段非空 / 冻结快照, 没有 runtime 执行
 跳转验证。
 
-**处置: 不写成定论, 不擅自改任意一组** (改错即把可用通路改坏)。需一次
-runtime objdump 复核才能收口: 编译一个带 if/else 与 for 循环的小函数,
-反汇编确认 B/BCOND/CBZ 的目标地址, 再定哪一组基准错误。
+**处置（历史）**: 曾主张「不写成定论, 不擅自改任意一组」，先做 runtime objdump 复核。
+该复核已完成（见上表 objdump 实证）：`patch_b26`/`patch_cbz`/`patch_bcond`/`patch_cbnz`
+四处已统一为 `pc = at`，`patch_bl`/`patch_adr`/`patch_ldr_u32` 未动。
 
 ## 后续统一管线的 P1/P2 硬前置 (来自方案 A.1–A.3, 本次不实现)
 

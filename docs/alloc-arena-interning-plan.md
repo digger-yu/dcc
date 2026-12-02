@@ -523,7 +523,7 @@ P0(0.5) ──► P1a-1(2)+P1a-2(2) ──► P1b(0.5) ──┬─► P2(5) ─
 | P2 | **已完成**；容器键批次 1–3 已完成（见 §8.4 / §8.6） | `Ident.name: Sym`；实测 `Ident` 40→**20**、`Expr` 112→**96**、`Stmt` 176→**160** |
 | P3 | **名字位已完成；字段/枚举表 id 化未做** | 见 §8.3 |
 | P4 | **干涉表位集化 + 家表键 Sym 化已完成** | `Interference` → 密集 id + 邻接位集；`LocMap`/`homes`/`auto_homes`/`global_homes`/`home_overrides` 键 → `Sym`，见 §8.5 / §8.6 |
-| P5 | 未启动 | 见 §7 的三条准入条件，均未满足 |
+| P5 | **准入三条已满足；基础设施完成，AST 接线未开始** | `StableSlab`/`ExprId`/`Program.arena` 已落地（§8.7），但没有任何 AST 字段改用 `ExprId`；5-a 第 3 轮、5-c 未做。见 §8.7 / §8.10 |
 
 ### 8.3 P3 落地明细（2026-12-01）
 
@@ -649,6 +649,8 @@ P0(0.5) ──► P1a-1(2)+P1a-2(2) ──► P1b(0.5) ──┬─► P2(5) ─
    `opt.rs`(309) → `parser.rs`(138) → `x86_64`(113) → 其余。
 2. 每处按三条规则改：需要 `String` ⇒ `.to_string()`；需要 `&str` ⇒ `.as_str()`；
    需要 `String` 键的容器 ⇒ 把容器键类型一并换成 `Sym`（这才是收益来源）。
+   **⚠️ 这一条已被 §8.4 的实测决定取代**：轮内**保留** `String` 键，只在元素产生处
+   `.to_string()`，理由与后续批次见 §8.4 / §8.6。
 3. 键类型换 `Sym` 后，同一容器的 `get`/`insert`/`entry` 会连带替换，**必须同文件同批完成**，
    否则键类型不一致会持续报错。
 4. 全部编译通过后再跑四档等价 + `cargo test --lib` + `--tests`。
@@ -706,10 +708,6 @@ P5 从 12 降为条件项。**总投入从 26.5 降到 16，且不再承诺"P1 �
 **验证**：`cargo build` 0 error / 0 warning；clippy `-D warnings` 0 error；
 `cargo test --tests` 全绿（lib **4056**、integration 1882、其余 9 套件）；
 四档等价 OPT-DIFF **5**、COMPILE-FAIL **103**，条目与基线**完全相同**。AST 尺寸未变。
-
-**验证**：`cargo build` 0 error / 0 warning；`cargo test --tests` 全绿
-（lib **4056**、integration 1882、其余 9 套件）；四档等价 OPT-DIFF **5**、COMPILE-FAIL **103**，
-条目与 P4 基线**完全相同**。AST 尺寸未变。
 
 **P5 准入复核（2026-12-01）**：
 
@@ -907,6 +905,187 @@ COMPILE-FAIL **103**，条目与基线一致。
 **代价**：`TyBox` 克隆是原子引用计数自增，比裸指针拷贝贵；`Arc::make_mut` 在
 「被共享过又原地写」时会复制一次（与原先 `Box` 的写入开销相同）。目前
 `Type` 未跨线程共享，实践中未观察到写入侧回退。
+
+### 8.10 判据复跑：内核 TU 打通，KPI 实读（2026-12-02）
+
+**结论（先说最要紧的）**：内核 TU 现在**能编译**了（4 个 TU 全 `rc=0 / 0 error`），
+于是份额判据第一次拿到**真实读数**：`fs/open.i -O2` 的 malloc 家族 **71.53%**、
+clone+drop **7.86%**——离 ≤18% / ≤5% 差得很远。同时，同一个 TU 上当前二进制比
+11-26 的基线二进制**慢 2.78×**、分配次数多 **1.73×**。§8.9 那个「calls=3 589 787、
+与上次逐位相同」的读数，是**半途退出**的运行量出来的（见第 4 条），不能当判据。
+
+**1. 内核 TU 现状（`-std=gnu11 -O2 -Wno-incompatible-pointer-types -c`）**
+
+| TU | 12-02 修前 | 现在 | release 墙钟 |
+|---|---:|---:|---:|
+| `fs/open.i` | 94 err / 1.18 s | **0 err** | 10.9 s |
+| `mm/page_alloc.i` | 70 err / 1.42 s | **0 err** | 19.3 s |
+| `kernel/sched/fair.i` | 57 err / 2.42 s | **0 err** | 8.7 s（debug） |
+| `net/core/dev.i` | 92 err / 4.54 s | **0 err** | 135.7 s（debug） |
+
+（墙钟是 debug 二进制；release 见第 4 条表格。）
+
+**2. 本轮修掉的三族（都不是本方案引入的）**
+
+- **E1177 的存储类取自错误位置**：`d895_ask_cross_kind` 原先读 `self.decl_storage`，
+  而入口 `d895_check_decl` 跑在**函数体解析之后**——体内任何一条局部声明都会把它洗成
+  「非 static」，于是 `static inline int f(void){ int y; } static int f(void);` 假报
+  E1177（内核 TU 42 处，`DEFINE_CLASS` 的 `class_raw_spinlock_*`）。改法：存储类由
+  调用点传（`v.is_static/is_extern`、`f.is_static/is_extern`）。单测
+  `d923_a_function_body_local_declaration_does_not_erase_the_static_bit`。
+- **E1163/E1160 的花括号省略走错层**：无设计符的初值列原先按**摊平名册**推进游标，
+  `struct trace_event_call` 的 `{ .name = … }`（匿名联合整体）被摊到 `char *name` 上
+  ⇒ E1163 46 处；`(raw_spinlock_t){ .raw_lock = { { .val = … } } }` 同源 ⇒ E1160。
+  改法：`d879_walk` 同时维护**顶层成员**游标与摊平名册，两者用 `d879_flatten_mapped`
+  的 `top_of` 换算（摊平递归本身也改成 `base: Option<usize>`，多级匿名不再串位）。
+  副作用是**收紧**：`struct B { int p; union { struct A a; char *s; }; int q; };
+  struct B b = { .p = 1, { .x = 2 }, .q = 3 };` 现在与 gcc 一样报
+  `‘union <anonymous>’ has no member named ‘x’`（旧版假收）。
+- **E1205/E1207 认 `-Wno-incompatible-pointer-types`**：新增
+  `ParseOptions.suppress_incompatible_ptr_types`（cli `-W/​-Wno-incompatible-pointer-types`
+  → `driver` → `ParseOptions`），只关**指针↔指针**那一族（传参 `E1205` 的
+  «from incompatible pointer type»、return `E1207` 的 `[-Wincompatible-pointer-types]`），
+  整数↔指针仍归 `-Wint-conversion`。默认不关，既有 E1205/E1207 的 11 条单测不变。
+- **E0037 `invalid use of undefined type ‘struct rq’`**：`typeof` 的**表达式形操作数**
+  原先没走 `d1018_complain` 屏障（`sizeof`/`_Alignof` 走了），于是
+  `typeof(*(&runqueues))`（`runqueues` 是只有前置声明的 `struct rq`）把「解指不完整
+  类型」当**求值**报错。补上屏障后 gcc 同款接收，`typedef typeof(*p) T;` 也对。
+- **E1172 `conflicting type qualifiers`（顺着 E0037 摸出来的第三族）**：
+  `const int v __attribute__((aligned(_Alignof(struct S)))) = 1;` 假报 E1172——
+  **类型形**操作数里那次 `parse_type()` 会重写 `spec_quals`/`decl_quals`/`decl_storage`
+  等外层声明状态。新增 `parse_type_operand_isolated()`（快照/回写六格），
+  `sizeof (T)` / `_Alignof (T)` / `__alignof__ (T)` 三处都改走它。内核 `fair_sched_class`
+  那一形（`__attribute__((__aligned__(__alignof__(struct sched_class))))`）即此。
+
+**3. 夹具修了一处会读错数的洞**
+
+`kpi_share_probe.sh` 原先用 `perf record … bash -c '… || exit 2'`，编译失败时
+`perf record` 自己仍返回 0，脚本照样拿一段**只跑到诊断点**的残样算份额（本轮实测：
+同一二进制，残样 15.84 pts、完整编译 70.93 pts，差 4.5×）。现在用标记文件
+（`$O/ran_ok`）钉住「整轮都编过」，没编过直接 `exit 3`。
+
+**4. KPI 实读（`fs/open.i`，10 轮，同一台机、同一组旗标）**
+
+| 口径 | 11-26 基线二进制 `bin/dcc-kernel` | 当前 `target/release/dcc` |
+|---|---:|---:|
+| 墙钟（`-O2`，R=3 中位） | 4.14 s | **11.50 s（×2.78）** |
+| malloc 调用次数（LD_PRELOAD 全量编译） | 49 316 922 | **85 426 452（×1.73）** |
+| 分配字节 | 5.18 GB | **7.54 GB（×1.46）** |
+| malloc 家族份额（perf self-time，R=10） | 51.30%（R=3，11-26 记录） | **71.53%**（user 72.54%） |
+| clone+drop 份额 | 10.86% | **7.86%**（user 7.97%） |
+
+份额构成（当前，`fs/open.i`，10 轮 139 K 样本）：`_int_malloc` 28.61%、
+`malloc_consolidate` 13.85%、`__memmove_avx_unaligned_erms` 9.43%、`_int_free` 7.47%、
+`malloc` 5.29%、`cfree` 4.91%。**注意**：基线的 51.30% 是本轮之前 R=3 的记录，
+且老二进制被 strip（`symtab` 0 节）⇒ 无法同机复测份额，只能与记录比；它的调用次数
+/墙钟口径与本轮**同机同旗标**，可直接比。
+
+⇒ 两个 KPI **未达标**（71.5% vs ≤18%、7.9% vs ≤5%），而且**比 11-26 更差**。
+（12-02 稍后更正：这一格的「更差」是 `implicit_builtins::rewrite` 的 O(N²) 克隆造成的，
+已修；修后 `fs/open.i` 3.95 s / 43.2 M 次 / 51.38% / 10.66%，详见 §8.11。）
+之前 §8.8/§8.9 的「calls −27%」全部取自「TU 在诊断点退出」的残样（3.59 M 对
+完整编译 85.4 M），样本量差一个量级，不能作为 P1–P4 有效的证据。
+
+**5. 下一步（按优先级）**
+
+1. **先分诊这 2.78× 墙钟 / 1.73× 分配**：`git log --oneline 4f9cd194..HEAD` 逐段
+   `perf record`（或 `cargo build` 出中间提交的二进制）定位是哪一批提交把
+   `fs/open.i` 从 4.1 s 抬到 11.5 s；在定位之前，任何「份额降了」的读数都不可信。
+2. P5 的 AST 接线（`ExprId`/`Sym` 进 `Expr`）——现在的读数是它的**起点**，
+   不再用残样数字做基线。
+3. 份额回填 `docs/performance.md` 第 9 节（已按本轮读数更正）。
+4. 最后再跑 `kernel_perf_baseline.sh --check`（R=15，约 37 分钟）；它现在会以
+   「墙钟 ×2.78」判 FAIL，那是真退化、不是夹具问题。
+5. 二进制必须**未 strip**（`CARGO_PROFILE_RELEASE_STRIP=none`；`Cargo.toml` 里
+   `profile.release.strip = "symbols"` 会被覆盖），否则 clone+drop 读成 0.00%。
+
+**6. 验证口径（不要每次都跑全套）**
+
+| 层级 | 命令 | 实测 |
+|---|---|---|
+| 每次改动 | `cargo test --lib` | 4069 通过，17–28 s |
+| 定向 | `cargo test --test integration -- <子串>` | `kernel` 29 / `init` 93 / `designat` 10 / `aggregate` 20，全绿；重链约 1 min，跑 1–3 s |
+| 收工前 | `cargo test --tests` | 全套 21 min，其中 `tests/integration.rs` 独占 20.6 min（单二进制，已吃满 8 核） |
+
+### 8.11 退化分诊（2026-12-02，进行中）
+
+**现象**（同机同旗标 `-std=gnu17 -Wno-incompatible-pointer-types -O2 -c`）：
+
+| 输入 | `bin/dcc-kernel.bak4f9cd19`（= `perf.json` 基线，sha `4f9cd194…`） | 当前 HEAD | 比 |
+|---|---:|---:|---:|
+| `fs/open.i`（93 k 行） | 4.70 s（文档记录 4.68 s，吻合） | 11.50 s | **×2.45** |
+| `mm/memory.i`（105 k 行） | 16.0 s | 27.6 s | ×1.73 |
+| `/tmp/bench.c`（15 k 行，纯语句/循环） | 3.78 s | 3.33 s | **×0.88（更快）** |
+| `/tmp/declbench.c`（30 k 行，纯 struct/typedef） | 0.28 s | 0.42 s | ×1.47 |
+| `/tmp/initbench.c`（6 k 个初值项 + 20 k 字符串） | 0.23 s | 0.24 s | ×1.02 |
+| `/tmp/globbench.c`（8 k 全局 + 8 k 函数） | 41.7 s | 52.6 s | ×1.26 |
+
+⇒ 退化**不是普适的**，只在「预处理的真实内核 TU」上放大；纯语句/初值合成件反而更快。
+`-O0` 也退化（2.84 s → 9.19 s，×3.2）⇒ 与优化器无关，在**前端 + 发射**。
+
+**成本性质**：`-O0` 的 `perf record` 里 80% 的样本在 malloc 家族
+（`_int_malloc` 39.98%、`malloc_consolidate` 16.95%、`cfree` 6.29%、`_int_free` 5.36%、
+`memmove` 5.22%、`malloc` 3.56%）。分配尺寸直方图（`LD_PRELOAD` 拦截器，`fs/open.i` 全量编译）：
+
+| 桶 | 基线二进制 | 当前 | Δ |
+|---|---:|---:|---:|
+| ≤16 B | 15.69 M | 29.17 M | **+13.48 M** |
+| ≤32 B | 20.50 M | 47.45 M | **+26.94 M** |
+| ≤64 B | 8.05 M | 3.73 M | −4.31 M |
+| ≤512 B | 2.94 M | 0.40 M | −2.54 M |
+| 合计 | 49.32 M | 85.43 M | **+36.11 M** |
+
+⇒ 多出来的 36 M 次**全在 ≤32 B**，而 ≥512 B 的少了 2.9 M：典型「大块换成一堆小盒子」。
+
+**分诊被卡住的地方**：按提交重新建二进制来做二分，**所有 12-02 之前的提交都编不动
+`fs/open.i`**（它们带着今天修掉的 E1177/E1163/E1207 假错，1.2 s 就退出）——
+包括 6 个「分配优化」提交之前的 `ac536286`（1.23 s / `rc=1`）。⇒ 二分必须先把今天的
+诊断修复搬到候选提交上（`git diff src/parser.rs` 那 210 行），或另找一个所有提交都能编的
+复现件；目前四个合成件都复现不出 2.45×。
+
+**定位结论（12-02）**：退化**不是** P1–P4 那六个分配提交造成的。把今天的诊断修复
+（`git diff src/parser.rs` 那 210 行）打到候选提交上重编后：
+
+| 提交 | 时间 | `fs/open.i -O2` |
+|---|---|---:|
+| `bin/dcc-kernel.bak4f9cd19`（= `perf.json` 基线） | 11-26 13:30 | 4.70 s |
+| `6c4d49e0` / `82fb14de` | 11-27 13–14 点 | 无假错即可编；合成件 165 ms |
+| `a0c4afc3`（把「在飞工作树」整棵扫进来的大提交） | 11-27 23:02 | 合成件 **1573 ms** |
+| `ac536286`（六个分配提交之前） | 12-01 06:32 | **16.09 s** |
+| HEAD（六提交之后，未修本处） | 12-02 | 11.50 s |
+
+⇒ 墙钟从 4.7 s 抬到 16.1 s 发生在 11-27 那个大提交；六个分配提交反而把 16.09 s
+压到 11.50 s（**快 28%**，方向正确）。
+
+**根因**：`src/implicit_builtins.rs` 的 `rewrite()` 在**每个函数体**上
+`let mut prot = globals.clone();`——整份克隆 TU 的「已定义函数 + 全局变量」名集
+（`HashSet<String>`），于是 N 个函数 = N² 次 `String` 克隆。
+
+- 合成件 `def_N.c`（N 个空函数）：当前 1500/3000/6000 → **114/454/2052 ms**，
+  `6c4d49e0` → 36/57/96 ms（严格二次 vs 近似线性）；
+- `perf -g --call-graph fp` 调用链：`driver::run_inner → implicit_builtins::rewrite →
+  hashbrown RawTable<String,_>::clone`（25% 自身样本），其后 `ReportingAllocator::alloc`；
+- `def_6000` 一个文件分配 **37.0 M** 次（旧版 1.14 M），与 `fs/open.i` 的 85.4 M 同量级。
+
+**已修（未提交）**：`prot` 只建一份，逐函数把它自己的局部名 `insert` 进去、用完 `remove`，
+每函数代价只与本函数局部名个数有关。
+
+| 口径（`fs/open.i -O2`） | 11-26 基线 `bak4f9cd19` | 修前 HEAD | 修后 |
+|---|---:|---:|---:|
+| 墙钟（R=2） | 4.70 s | 11.50 s | **3.95 s（×0.84）** |
+| `mm/memory.i` 墙钟 | 16.0 s | 27.6 s | **16.6 s（×1.04）** |
+| 分配次数 | 49.32 M | 85.43 M | **43.20 M（×0.88）** |
+| 分配字节 | 5.18 GB | 7.54 GB | **4.32 GB（×0.83）** |
+| malloc 家族份额（R=10） | 51.30%（11-26 记录） | 71.53% | **51.38%**（user 52.94%） |
+| clone+drop 份额 | 10.86%（同上） | 7.86% | **10.66%**（user 10.99%） |
+
+⇒ 那 2.45× 是**纯粹的自身退化**，修掉后 `fs/open.i` 比 11-26 基线**快 16%**、分配少 12%；
+但份额回到基线的 51% / 10.7%，**仍远未达标**（≤18% / ≤5%）——这一格要靠 P5 的 AST 接线去动，
+不能再用任何残样或已修退化下的读数当基线。
+
+**（旁注）** `bin/dcc-kernel`（11-26 21:24，4.08 s）能编 `fs/open.i`，而同一时刻的源码
+`7478e7a2` 建出来的二进制编不动（E1177/E1207 假错）⇒ 该二进制不是那一提交的干净产物，
+**不能当提交级基线**；只有 `bak4f9cd19` 与 `perf.json` 对得上，本轮一律以它为准。
 
 ---
 

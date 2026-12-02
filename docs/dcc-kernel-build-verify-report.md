@@ -87,8 +87,9 @@ The `__layout_sections` warning on `configs.ko` insert is shared with the gcc-bu
 ### 4.4 Realmode assembly (`--partial`)
 
 The six `.S` inputs of `rmpiggy.o` assembled with `-m16` are **byte-identical** to `gcc -m16 -c`
-after `objcopy --strip-debug` (6/6). `-m16` **C** input hard-errors `E0319` +
-`DCC-GAP reason=m16/m32-no-c-backend` instead of emitting 64-bit code (14 passed, 0 failed).
+after `objcopy --strip-debug` (6/6). At the time of this run, `-m16` **C** input hard-errored
+`E0319` + `DCC-GAP reason=m16/m32-no-c-backend` instead of emitting 64-bit code (14 passed,
+0 failed); §8.16 later supplied that backend, so only generic `-m32` still reports the gap.
 Runs after `--build`: the six files need generated headers.
 
 ### 4.5 Tests
@@ -308,7 +309,7 @@ Per-defect reproducers are the suite's own cases; `scripts/opt_pass_audit.sh` an
 | modules are verified out of tree only | `--modules` builds `configs.ko` + `hello.ko` with `modpost`; in-tree `modules_install` not exercised |
 | `cleanup` destructors on the return path only for integer/`Memory` delivery | `Sse`/`X87` returns skip function-body cleanups (no cheap preserve across the destructor call) |
 | aggregate delivery has two documented exceptions | `Expr::Cond` over a ≤ 8 B struct; `__int128`/`_Complex` keep an explicit `CompoundLit` arm in `abi/call.rs` |
-| `bzImage` / 16-bit C | `arch/x86/boot/**` and two realmode `.c` files hard-error `E0319` + `DCC-GAP`; the PVH route bypasses them |
+| `bzImage` / 16-bit C | closed by §8.16: `arch/x86/boot/**` and `realmode/rm/*.c` compile through `src/codegen/x86_16/`, and the all-dcc `bzImage` boots to `/init` through the real 16-bit setup path. The `E0319` gap described below now applies to generic `-m32` only |
 | `COMPAT` / `vdso32` | `-m32` C, switched off in this configuration |
 | C++ | `cpp_abi_eh_group` still dies; predates this cycle, not on the kernel path |
 | frame economy not finished | floor = 16 B (canary + first variable slot) + `temp_slots·8`; `temp_slots ≥ 2` still opens every frame at 32 B |
@@ -433,7 +434,7 @@ Four changes to the fixed part of the frame (changes 14–17). Verification: lib
 `fold_branches_stmt`'s `Stmt::Switch` arm folded `prelude` and `cases` but not the selector's own
 expressions (`f_fs.c`), leaving trap references. One-line fix;
 `const_switch_inside_switch_selector_leave_no_trap_references`. Build `build5` (21:31→22:19,
-rc=2, `traps=0`); the 20 `-m16` C files are the known 16-bit gap (section 4.4).
+rc=2, `traps=0`); the 20 `-m16` C files were the known 16-bit gap (section 4.4, closed by §8.16).
 
 ### 8.12 `allmodconfig` reaches user space (2026-11-23)
 

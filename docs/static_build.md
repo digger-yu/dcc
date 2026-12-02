@@ -8,6 +8,8 @@
 
 通过 Rust 的 musl 目标 + `+crt-static` 特性，可以将 dcc 编译为单文件静态二进制，无需任何动态库依赖。
 
+注意：`zstd` 依赖经 `zstd-sys` 编译 C 源码，所以静态构建仍需宿主 C 编译器（musl 目标下是 `musl-gcc`），这不是纯 Rust 构建。
+
 ## 前置条件
 
 ### 1. 安装 musl 工具链
@@ -165,7 +167,7 @@ rustflags = ["-C", "target-feature=+crt-static"]
   run: ./scripts/build_static.sh release
 
 - name: Upload artifact
-  uses: actions/upload-artifact@v3
+  uses: actions/upload-artifact@v4
   with:
     name: dcc-static
     path: target/x86_64-unknown-linux-musl/release/dcc

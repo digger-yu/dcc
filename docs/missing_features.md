@@ -120,6 +120,7 @@ sed -n '2589,2640p' src/cli.rs                               # -std 映射（含
 
 | 缺失平台 | 说明 |
 |----------|------|
+| RISC-V 32 | triple 可解析，但没有 codegen：`Arch::has_backend()` 为 false，emit 报 `E0399` |
 | Darwin / Mach-O | 无 Mach-O 对象与链接支持 |
 | WASM | 无 wasm32/wasm64 codegen |
 | AVR / MSP430 / Xtensa | 无 embedded backend |
@@ -145,5 +146,6 @@ sed -n '2589,2640p' src/cli.rs                               # -std 映射（含
   `STRICT_FULL_BUILD=1` 要求 vmlinux / bzImage / modpost / pahole /
   objtool / QEMU boot 全部硬通过）
 - QEMU：`scripts/qemu_boot_matrix.sh`（需 `qemu-system-x86_64` +
-  bzImage；2026-08-27 验证通过，串口启动日志正常）。该 bzImage 路线依赖 16 位 C，
-  all-dcc 验收走 PVH `scripts/kernel_pvh_verify.sh --boot`（见 `kernel_build_guide.md` 第 8 节）
+  bzImage；2026-08-27 验证通过，串口启动日志正常；16 位 C 自 2026-11-25 起由
+  `src/codegen/x86_16/` 后端直编，all-dcc `bzImage` 走真实 setup 路径启动到 `/init`）。
+  PVH `scripts/kernel_pvh_verify.sh --boot` 是并行的第二条验收路线（见 `kernel_build_guide.md` 第 9 节）

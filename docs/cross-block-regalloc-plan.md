@@ -353,7 +353,7 @@ frame 字节不增；结构化展开的尺寸膨胀 ≤1%（因 `rebuild_bb` 重
 | 维度 | 命令 | 阈值 |
 |---|---|---|
 | 等价性（硬） | `scripts/check_opt_equivalence.sh`（O0/O1/O2/Os 逐字节） | 0 差异（R3/R4 也要求） |
-| torture | `tests/torture60` | 全绿，比率不低于基线 |
+| torture | GCC torture 60 个单元（`scripts/torture_ratio.sh`，基线 `scripts/baselines/torture60.txt`；语料在 `tests/gcc-torture/`） | 全绿，比率不低于基线 |
 | REX 卫生 | `scripts/check_rex_hygiene.sh` | 0 违规（177 类缺陷的回归门） |
 | 分配自检 | `validate_spill_slots` + `DCC_FACTS_STRICT` | 0 越界；新增段断言只在 `debug_assert` |
 | 自举 | `dcc1` vs `dcc2` | 字节差 0 |

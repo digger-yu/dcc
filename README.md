@@ -18,9 +18,9 @@ freestanding code, toolchain test suites — where a fast, reviewable compiler b
 > features are known. Issues and patches are welcome, but I cannot promise timely
 > responses."
 
-Status: **alpha**. Proven so far: whole-tree dcc build on Linux 7.1 x86_64 → `vmlinux`
-and a QEMU boot reaching `/init` (PVH entry; `bzImage` needs the 16-bit C backend dcc does
-not have yet, see `docs/kernel_build_guide.md` 第 8 节); self-hosting `dcc0 → dcc1 → dcc2`; GCC
+Status: **alpha**. Proven so far: whole-tree dcc build on Linux 7.1 x86_64 → `vmlinux` and a
+QEMU boot reaching `/init`, both through the PVH entry and from an all-dcc `bzImage` (16-bit
+setup path included, via `src/codegen/x86_16/`); self-hosting `dcc0 → dcc1 → dcc2`; GCC
 torture suite 100 % pass on x86_64 (see Testing).
 
 | | |
@@ -28,7 +28,7 @@ torture suite 100 % pass on x86_64 (see Testing).
 | Languages | C89/99/11/17/23 + GNU, C++11–23 subset, inline asm |
 | IR | typed IR + lightweight SSA |
 | Objects | ELF64, ELF32, COFF; executables ELF (exec/PIE/shared) and PE32+ |
-| Back ends | x86-64, AArch64, RISC-V 64, ARM (ARM/Thumb), MIPS 32/64 |
+| Back ends | x86-64, AArch64, RISC-V 64, ARM (ARM/Thumb), MIPS 32/64, plus the 16-bit x86 mode (`-m16` → `src/codegen/x86_16/`) |
 | Targets | Linux (glibc/musl), freestanding, bare-metal triples, Windows (COFF + PE32+) |
 | Extras | LTO, DWARF 4/5 + BTF + eh_frame/ORC, sanitizers, PGO/GCOV/AutoFDO/LBR/MemProf/Topdown, OpenMP·CUDA·HIP offload (`.dcc.offload` + PTX/AMDGCN), PCH, header + incremental caches, self-hosting diff |
 
@@ -55,8 +55,9 @@ instead of being inherited. Those gaps are published by artifact probe, not by c
 [`docs/backend_feature_matrix.md`](./docs/backend_feature_matrix.md).
 
 Related decisions: Rust, not C++ (ADR-001); AST-as-IR (ADR-002); global type registry so the
-kernel's ~30 k header includes are parsed once (ADR-003); `-std=gnu11` default to match the
-kernel (ADR-004); `mmap` I/O (ADR-006); cross-target from day one (ADR-007).
+kernel's ~30 k header includes are parsed once (ADR-003); `-std=gnu23` by default to match host
+gcc 15, while the kernel path passes `-std=gnu11` explicitly (ADR-004, superseded by `D813`);
+`mmap` I/O (ADR-006); cross-target from day one (ADR-007).
 
 ## Quick start
 
@@ -81,10 +82,10 @@ sources through `zstd-sys`. Host `cc` / `ld` / `objcopy` are used when dcc deleg
 | Group | Flags |
 |---|---|
 | Actions | `-c` `-S` `-E` `-r` `-o <f>` `-fsyntax-only` `-dump-ast` `-dM` `-j<N>`/`--jobs` |
-| Language | `-std=c89…c23` `-std=gnu89…gnu23` `-std=c++11…c++23` `-x c\|c++\|assembler…` `-ffreestanding` `-fpermissive` |
-| Optimizer | `-O0` `-O1` `-O2` `-O3` `-Os`(= `-O2`) `-Ofast`(= `-O3 -ffast-math`) `-flto` `-fipa-sra` |
+| Language | `-std=c89…c23` `-std=gnu89…gnu23` `-std=c++98…c++23` `-std=gnu++11…gnu++23` `-x c\|c++\|assembler…` `-ffreestanding` `-fpermissive` |
+| Optimizer | `-O0` `-O1`/`-O` `-O2` `-O3` `-Og`(= `-O1`) `-Os`(= `-O2` + size mode) `-Ofast`(= `-O3 -ffast-math`) `-flto` `-fipa-sra` |
 | Debug | `-g0`…`-g3` (`-g` = `-g2`) `-gdwarf-4`/`-gdwarf-5` `-gsplit-dwarf` |
-| Target | `--target <triple>` `--sysroot=<dir>` `-march=` `-mtune=` `-mcpu=` `-m32` `-mthumb` `-mfloat-abi=soft\|softfp\|hard` `-mno-red-zone` `-mno-sse` `-mno-sse2` |
+| Target | `--target <triple>` `--sysroot=<dir>` `-march=` `-mtune=` `-mcpu=` `-m16` `-m32` `-mthumb` `-mfloat-abi=soft\|softfp\|hard` `-mno-red-zone` `-mno-sse` `-mno-sse2` |
 | Preprocessor | `-D` `-U` `-I` `-isystem` `-iquote` `-idirafter` `-include` `-nostdinc` `-MD -MMD -MP -MF -MT -MQ` `-Wp,<opts>` `-trigraphs` `-fpch-create=<f>` `-fpch-include=<f>` |
 | Linker | `-pie` `-shared` `-static` `-l` `-L` `-u` `-e` `-T <script>` `--whole-archive` `-Wl,--exclude-libs=` `-Wl,--dynamic-linker=` `-Wl,--build-id=` `-Wl,--gc-sections` `-Wl,--gdb-index` `-z relro\|now\|execstack\|max-page-size=N` `-rpath` `--vdso=<f>` `-fuse-ld=dcc\|gold\|lld\|bfd` `-fbuiltin-linker` |
 | Instrumentation | `-fsanitize=address\|kernel-address\|hwaddress\|undefined\|thread\|memory\|dataflow\|cfi\|fuzzer` `-fsanitize-coverage=` `-fprofile-generate` `-fprofile-use` `-ftest-coverage` `-fprofile-arcs` `-fauto-profile` `-flbr-profile` `-fmemory-profile` `-ftopdownmetrics` `-fopenmp` `-fcuda` `-fhip` `-finstrument-functions` `-pg` `-mfentry` |
@@ -122,6 +123,7 @@ for anything but freestanding code):
 $ dcc --target aarch64-linux-gnu -O2 -c -o add.o add.c
 $ dcc --target riscv64-linux-gnu -O2 -c -o add.o add.c
 $ dcc --target x86_64-pc-windows-msvc -c -o add.obj add.c   # COFF
+$ dcc --target x86_64-linux-gnu -m16 -c -o setup.o setup.c   # ELF32/EM_386, .code16gcc
 $ make CC="$PWD/scripts/dcc-kernel-cc.sh" \
        HOSTCC="$PWD/scripts/dcc-host-wrapper.sh" -j"$(nproc)" vmlinux   # all-dcc kernel tree
 $ bash scripts/runtime_closure.sh --audit    # no .cmd may start with gcc
@@ -140,7 +142,8 @@ source → preproc → parser/semantics → typed IR (the AST stays the single s
 Caches beside the pipeline: preprocessed-header cache `~/.dcc/cache`, PCH files, and the
 incremental build cache `.dcc-cache/` (source + flag hash → skip unchanged files).
 
-≈350 k lines of Rust in one crate, two binaries (`dcc`, `fixdep` — the Kbuild dependency tool).
+≈478 k lines of Rust code in one crate (cloc on `src/`, inline unit-test modules included),
+two binaries (`dcc`, `fixdep` — the Kbuild dependency tool).
 
 | Path | Responsibility |
 |---|---|
@@ -177,12 +180,13 @@ Default `-std=gnu23` (`D813`: parity with host gcc 15; the kernel build path pas
 | C11 | `_Static_assert`, `_Atomic`, anonymous struct/union, `_Generic`, `_Thread_local`, `_Noreturn` |
 | C17 | same path as C11 |
 | C23 | `typeof`/`typeof_unqual`, `constexpr`, `bool`/`true`/`false` keywords, `nullptr`, `static_assert` without message, enum underlying type, `[[attributes]]`, `_BitInt(N)`, digit separators, `#embed`, `__has_embed`, `%b` |
-| GNU | `__int128`, statement expressions, `__VA_ARGS__`/`__VA_OPT__`, nested functions, computed goto, `asm goto`, `&&label`, full `__attribute__` family, `__declspec` translation, `_Complex`/`_Decimal`/`_Fract`/`_Accum`, `__seg_fs`/`__seg_gs`, `__builtin_*` (~300 recognized; an unknown one is a hard `E0018` in x86-64 codegen) |
+| GNU | `__int128`, statement expressions, `__VA_ARGS__`/`__VA_OPT__`, nested functions, computed goto, `asm goto`, `&&label`, full `__attribute__` family, `__declspec` translation, `_Complex`/`_Decimal`/`_Fract`/`_Accum`, `__seg_fs`/`__seg_gs`, `__builtin_*` (~430 recognized; an unknown one is a hard `E0018` in x86-64 codegen) |
 | Inline asm | AT&T constraints (`r m =r +m & i 0..9`, named operands), file-scope `asm`, `asm goto`; x86-64 up to AVX-512/AMX/APX, AArch64 NEON+SVE, RISC-V C/D/V/Zicsr |
 
 C++ is a subset on purpose: classes, inheritance (incl. virtual), virtual functions + vtable and
 RTTI, operators, exceptions, lambdas, templates with real monomorphization and partial
-specialization, concepts/SFINAE, coroutines, modules with ODR checks, and ~40 standard headers.
+specialization, concepts/SFINAE, coroutines, modules with ODR checks, and 54 standard headers
+(`src/cpp/stdlib/headers/`).
 Both paths land in the same C back end — there is no separate C++ code generator. Details in
 [`docs/support_features.md`](./docs/support_features.md).
 
@@ -194,11 +198,12 @@ behind each entry) and [`docs/backend_feature_matrix.md`](./docs/backend_feature
 - **Cross back ends are not x86-64.** AArch64/RISC-V/ARM/MIPS pass arithmetic, float, bitfields,
   varargs, DWARF and `.eh_frame` probes, but fail on cross-TU call symbols (`CoreCall`), TLS
   sections, `-flto` bitcode and `-fsanitize=*`; `-fstack-protector` errors out on AArch64/RISC-V.
-- **`-S` is real assembly only on x86-64** (partly ARM). AArch64/RISC-V/MIPS write a
-  machine-code size comment plus a stub; on those targets use `-c`, which encodes the
-  instructions directly. `--asm-fallback=gas` covers unencodable *inline* asm, and
-  `scripts/check_asm_text_parity.sh` keeps the two emitters aligned where the back end declares
-  `GasTextOutput`.
+- **`-S` is real GAS text wherever `GasTextOutput` is declared**: x86-64, plus AArch64,
+  RISC-V 64, ARM and MIPS 32 (each verified by assembling the text with the host `*-as`). `mips64` does not declare it: no `mips64-*-as` exists on the host to accept the text,
+  so the capability stays probe-only. Where it is absent, use `-c`, which encodes the
+  instructions directly.
+  `--asm-fallback=gas` covers unencodable *inline* asm, and `scripts/check_asm_text_parity.sh`
+  keeps the two emitters aligned.
 - **TBAA is limited.** Strict aliasing currently enables scalar struct-member store forwarding
   across provably disjoint fields; there is no general type-based alias analysis.
 - **`target_clones` variants are byte-identical** — there is no per-function ISA context yet.
@@ -207,6 +212,11 @@ behind each entry) and [`docs/backend_feature_matrix.md`](./docs/backend_feature
   are rejected during triple parsing (`unknown arch`). Darwin triples parse cleanly and currently
   produce an **ELF** object, because there is no Mach-O writer yet. No back end exists for
   wasm32, AVR/MSP430/Xtensa, PowerPC or LoongArch64.
+- **Generic `-m32` has no code generator**: C input stops with `E0319` (assembly input still
+  works via the host `as --32`); the kbuild wrapper adds a `DCC-GAP reason=m16/m32-no-c-backend`
+  marker. `-m16` is the exception — it is served by `src/codegen/x86_16/`, which is what makes
+  the all-dcc `bzImage` possible. That backend is object-only: `-m16 -S` and
+  `-m16 --asm-fallback=gas` report `E0363`.
 - **Windows**: COFF objects build fine and PE32+ executables link through the built-in linker
   (`-fbuiltin-linker`), but there is no DLL import table and no Windows CRT, so linking against
   real libraries is unverified locally.
@@ -220,9 +230,10 @@ behind each entry) and [`docs/backend_feature_matrix.md`](./docs/backend_feature
 ## Testing
 
 ```bash
-cargo test --lib                      # 2613 unit tests (2 ignored)
-cargo test --release                  # all top-level targets: integration 1376, errors 26,
-                                      # profile 53, reproducibility 8, cpp ABI cross-check 9, …
+cargo test --lib                      # 4071 unit tests (0 ignored)
+cargo test --release                  # all top-level targets: integration 1882 (6 ignored),
+                                      # errors 26, profile 53, reproducibility 8,
+                                      # cpp ABI cross-check 9, …
 make test                             # Tier-0: cargo build --tests, cargo test --release,
                                       # fixture gate + the gate's own self-test
 make test-all                         # Tier-0 plus test_all.sh, -O equivalence, REX hygiene,
@@ -237,7 +248,8 @@ GCC `gcc.c-torture`, measured 2026-11-12:
 | execute | 1697 | 1697 | 0 | 0 | 0 | 100 % |
 | **all** | **3704** | **3704** | **0** | **0** | **9** | **100 %** |
 
-The skip list (`tests/skip/torture_skip.txt`) is empty. Nine compile cases are
+The skip list (`tests/skip/torture_skip.txt`) holds no entries (comments only), and so do
+`tests/skip/torture_known_fail_{compile,execute}.txt`. Nine compile cases are
 `N/A`, not skipped: their `{ dg-do ... { target ... } }` names a non-host family
 (mips, s390x, ia64, powerpc, arm), so GCC's own testsuite does not run them on
 x86_64 either. `920521-1` is judged the way `dg-do compile` is (assembly
@@ -272,7 +284,7 @@ contribution rules for tests live in [`tests/README.md`](./tests/README.md).
 Full milestone history: [`docs/roadmap.md`](./docs/roadmap.md). Done: C89–C23 + GNU, C++ subset
 with modules/coroutines/ODR, six code-generating back ends, built-in ELF+PE linker, LTO,
 sanitizers, DWARF/BTF/objtool support, the whole profiling stack, self-hosting, Linux 7.1
-x86_64 full tree → vmlinux + QEMU + `/init` (PVH; `bzImage` awaits the 16-bit C backend),
+x86_64 full tree → vmlinux + QEMU + `/init` (PVH and all-dcc `bzImage`),
 and GCC-tree subsets (libiberty, libcpp, generator programs).
 
 **Now**

@@ -69,6 +69,7 @@
 | `anyhow` | 在用, 但只有 1 处 | `src/codegen/mips/codegen/expressions/mod.rs` 两个 `anyhow!` — 2026-09-23 `12bc4ffd`; 属遗留, 应换成本仓 `Diagnostic`/`CliError` 后移除 |
 | `elf` | **声明未用** | ELF 读写全在自写的 `src/codegen/shared/elf.rs`, 且该模块名遮蔽了同名 crate (`elf::STV_DEFAULT` 等均指内部模块); `Cargo.toml` 注释自己写着 "internal module" |
 | `serde` / `toml` | **声明未用** | 为 2026-09-22 `bbeff61d` 的 "TOML 指令规格系统" 引入, 该实验已回退: 树内无 `data/*.toml`, 只在一次性备份里留有旧数据, 全仓零引用 |
+| `libm` | 在用 | `src/const_eval.rs` 的 `__builtin_*` 数学常量折叠 (`ilogb`/`floor`/`ceil` 等); 宿主 libm 编译期不可调 |
 
 - **不变的边界**: 不引入 LLVM/Cranelift (ADR-002)、不引入 clap、不引入通用序列化/日志框架。
   ELF/COFF/PE 容器、序列化、参数解析仍全部自写 —— 这部分「零依赖」的精神没有被推翻。
@@ -91,7 +92,10 @@
 - **第一性原理**:
   - 后端是数据驱动 (target.rs 抽离)
   - 跨编译本质是"换一份 target 数据", 不需要新写代码
-- **决策**: 现在就支持 --target=xxx, 实际只实装 x86_64; 其他后端 M7 补
+- **决策**: 现在就支持 --target=xxx → **已兑现**: `Arch::ALL` 7 个变体中 6 个有完整后端
+  (x86_64 / aarch64 / riscv64 / mips / mips64 / arm), 另有 `Target.code16` 路由的
+  x86-16 后端; `riscv32` 仅解析 triple (emit 报 `E0399`)。见 `README.md` 与
+  `backend_feature_matrix.md`
 
 ## ADR-008: LTO 摘要 + `--gc-sections` 剔除 dead symbol
 

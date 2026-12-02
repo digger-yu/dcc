@@ -31,6 +31,9 @@
 | `profile::perf_data` | `src/profile/perf_data.rs` | 🟢 端到端 (perf.data v2 二进制 + 样本解析 + 事件关联 + IP 聚合) | `-ftopdownmetrics` |
 | `profile::offload` | `src/profile/offload.rs` | 🟢 二进制 `.dcc.offload` + entry 收集 | `-fopenmp[=...]` / `-fcuda` / `-fhip` / `-fopenmp-targets=` / `--offload-arch=` |
 | `profile::offload_driver_link` | `src/profile/offload_driver_link.rs` | 🟢 端到端 (CUDA/ROCm driver 链接 + runtime 解析 + fat binary) | `-fcuda` / `-fhip` / `--offload-arch=` |
+| `profile::pgo_integration` | `src/profile/pgo_integration.rs` | 🟢 概要数据 → 优化决策的桥梁（分支概率/热路径） | `-fprofile-use` |
+| `profile::kcov_merge` | `src/profile/kcov_merge.rs` | 🟢 KCOV 跨函数（LTO 调用图）guard 数组合并 | `-fsanitize-coverage` |
+| `profile::fuzzer_protocol` | `src/profile/fuzzer_protocol.rs` | 🟢 libFuzzer 协议（`LLVMFuzzerTestOneInput` 包装 + malloc/free 拦截器） | `-fsanitize=fuzzer` |
 
 统一入口：`cli::Config::profile: ProfileConfig`，所有子状态在该结构
 集中开关 + 序列化到 codegen。

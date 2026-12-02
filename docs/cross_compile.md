@@ -16,6 +16,7 @@ vendor 可省略 (默认为 `unknown`)。
 | x86_64 | unknown / pc / apple | linux / windows / darwin / freestanding | gnu / musl / eabi / eabihf / msvc / darwin |
 | aarch64 | unknown / apple | linux / darwin / freestanding | gnu / musl / darwin |
 | riscv64 | unknown | linux / freestanding | gnu / musl |
+| riscv32 | unknown | linux / freestanding | gnu / musl |
 | mips / mips64 | unknown | linux / freestanding | gnu / eabi |
 | arm | unknown | linux / freestanding | gnueabi / gnueabihf / eabi |
 
@@ -63,7 +64,12 @@ dcc: auto sysroot = /usr/aarch64-linux-gnu
 | riscv64 | LP64 | 小端 | ✅ M7: hello/控制流/调用/浮点/向量/rodata |
 | mips64 | LP64 | 大端 | ✅ 完整 codegen: 64-bit LD/SD + 帧布局适配 |
 | mips | ILP32 | 大端 | ✅ 完整 codegen: 分支回填 + 全局变量 + switch |
-| arm | ILP32 | 小端 | ✅ 完整 codegen: 分支回填 + 全局变量 + switch |
+| arm | ILP32 | 小端 | ✅ 完整 codegen: 分支回填 + 全局变量 + switch (Tier-2) |
+| riscv32 | ILP32 | 小端 | ❌ 仅解析 triple；emit 报 `E0399`（无 codegen） |
+
+`-m16`（`.code16gcc`）不是独立架构：`--target=x86_64-linux-gnu -m16` 走
+`src/codegen/x86_16/`，产出 ELF32 / `EM_386` 对象（见 `x86-16-backend-plan.md`）。
+各架构能力差异以 `backend_feature_matrix.md` 为准。
 
 ## 预定义宏差异
 
@@ -102,9 +108,11 @@ dcc: auto sysroot = /usr/aarch64-linux-gnu
 
 ## 已知限制
 
-1. **DWARF debug info 完整发射路径** (`build_dwarf_full`) 目前仅在
-   x86_64 后端执行。非 x86 后端有各自的简化 debug 路径。
+1. **DWARF debug info**：`build_dwarf_full` 只在 x86_64 执行；交叉后端发射
+   `.debug_info` / `.debug_line` / `.debug_abbrev` 子集，其 `Dwarf(4)` 声明与实测以
+   `backend_feature_matrix.md` 为准。
 2. **内置链接器** (ET_EXEC 直接可执行输出) 仅 x86_64 完整支持。
    交叉编译时建议使用 `-c` 生成 `.o` 文件, 再用目标平台的链接器链接。
-3. **eh_frame / CFI** 完整发射仅 x86_64 支持。
-4. **SSE/AVX 等 x86 特性标志** 在非 x86 目标上被静默忽略。
+3. **eh_frame / CFI**：x86_64 走完整 `eh_tables` 路径；交叉后端按
+   `FeatureSet::CfiUnwind` 声明并已 artifact-probe 命中 `.eh_frame`（见矩阵）。
+4. **SSE/AVX 等 x86 特性标志** 在非 x86 目标上不参与代码生成（目标端无对应指令集）。

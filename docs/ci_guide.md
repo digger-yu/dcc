@@ -4,13 +4,13 @@
 
 **A) 用脚本** (推荐):
 ```bash
-cd D:\git\dcc
+cd ~/dcc
 bash scripts/ci-trigger.sh
 ```
 
 **B) 手动**:
 ```bash
-cd D:\git\dcc
+cd ~/dcc
 git push origin main
 ```
 
@@ -44,7 +44,7 @@ CI 会在日志中显示 dcc 的真实报错位置。看:
 
 ### errors snapshot 不匹配
 
-诊断格式或列号变更后，snapshot 可能失败。详见 [diagnostics.md](./diagnostics.md) 第 9 节。在 Linux 上更新:
+诊断格式或列号变更后，snapshot 可能失败。详见 [diagnostics.md](./diagnostics.md) 第 10 节。在 Linux 上更新:
 
 ```bash
 DCC_UPDATE_SNAPSHOTS=1 cargo test --test errors --release
@@ -60,9 +60,9 @@ bash scripts/update_error_snapshots.sh
 `scripts/kernel_full_check.sh`（默认 modpost / QEMU / vmlinux，缺产物时 SKIP；已有 bzImage 后 QEMU 为硬门禁）。
 需要硬门禁时运行 `STRICT_FULL_BUILD=1 bash scripts/kernel_full_check.sh`，
 它会强制构建并要求 `vmlinux`、`bzImage`、modpost、pahole、objtool 全部通过。
-注意 `bzImage` 需要 16 位 C 后端（`arch/x86/boot/**`），dcc 还没有：all-dcc 验收走 PVH
-`vmlinux`（`kernel_pvh_verify.sh`），`bzImage` 相关步骤在补上该后端之前不适用（见
-`kernel_build_guide.md` 第 8 节）。
+`bzImage` 的 16 位 C（`arch/x86/boot/**`）已由 `src/codegen/x86_16/` 后端覆盖，all-dcc
+可直接产出 `bzImage` 并启动到 `/init`（验证报告第 8.16 节）；PVH `vmlinux` 是并行的
+第二条验收路线（`kernel_pvh_verify.sh`）。相关限制见 `kernel_build_guide.md` 第 9 节。
 详见 `docs/kernel_build_guide.md`。
 
 ## 6. 测试分层（Tier 0–3）
@@ -101,7 +101,7 @@ Tier 3  可选深测
 
 | Tier | 何时必须跑 | 是否挡合并 | 触发入口 |
 |------|------------|------------|----------|
-| Tier 0 | 每个 PR / 提交前 | **挡**（任一条红即不可合并） | `make test`（= 第 9 节 四条逐字对应：`cargo build --tests` → `cargo test --release` → `scripts/check_fixtures.sh` → 元门禁 `scripts/check_fixtures_selftest.sh`）；`make test-all` = Tier 0 全量 + `scripts/test_all.sh`（examples 端到端冒烟） |
+| Tier 0 | 每个 PR / 提交前 | **挡**（任一条红即不可合并） | `make test`（= 第 6 节 四条逐字对应：`cargo build --tests` → `cargo test --release` → `scripts/check_fixtures.sh` → 元门禁 `scripts/check_fixtures_selftest.sh`）；`make test-all` = Tier 0 全量 + `scripts/test_all.sh`（examples 端到端冒烟） |
 | Tier 1 | push / PR 自动跑（外部套件按需手动） | `ci.yml` 挡（build / test / reproducibility / e2e / parity / matrix 六个 job 全为 required）；`gcc-dg.yml`、`torture.yml`、`sqlite-suite.yml` 是 `workflow_dispatch` 手动作业（不挡单个 PR） | `.github/workflows/ci.yml`（push/PR）＋ `gcc-dg.yml`、`torture.yml`、`sqlite-suite.yml`（手动） |
 | Tier 2 | 需要内核级回归时（手动/定时） | 不挡单个 PR | `scripts/kernel_full_check.sh`、`kernel-bench.yml` |
 | Tier 3 | 深测/取证 | 不挡 | `GCC_SRC=~/gcc-src cargo test`、`STRICT_FULL_BUILD=1` |

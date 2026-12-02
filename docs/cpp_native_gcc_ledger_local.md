@@ -1,11 +1,13 @@
 # C++ Native 后端对齐 GCC 源码树 · 支持 / 不支持清单（精简版）
 
 - 目标：让 dcc 编译 GCC 15.3.0（`/root/gcc-15.3.0`）。本文件只回答一件事：**哪条支持、哪条不支持**。
-- 复现、定性、实测、修法与逐站读数在 `docs/gcc_build_progress.md`（同一套 `D###` 编号）；精简前的完整台账备份在 `.work_tmp/cpp_native_gcc_ledger_local.full.md.bak`。
+- 复现、定性、实测与逐站读数散落在本文件后面的「收口轮」小节与 `docs/dcc_build_gcc_verify_report.md`（同一套 `D###` 编号）。
+- 正文里少数条目仍写「详见 `docs/gcc_build_progress.md`」——该文件已不在树内，其内容就是本文件与上述报告的来源，按同一来源理解。
 - 图例：🟢 支持 ／ 🔴 🟡 ⚪ 不支持（颜色即严重程度）。
-- 总数：**967**（按条目行计，含各批收口条）—— 🟢 655 ／ 🔴 21 ／ 🟡 3 ／ ⚪ 288。
+- 总数：**988**（按条目行计，含各批收口条）—— 🟢 676 ／ 🔴 21 ／ 🟡 3 ／ ⚪ 288。
+  数字随收口继续变化，以 `grep -c '^- \[[ x]\] '` 的实测为准，本行只给当前快照。
 
-## 一、支持（🟢 554 条）
+## 一、支持（🟢 676 条）
 
 - [x] 🟢 **D1** legacy 路径 run_cpp_legacy_backend 把降级出的 C 文本交给宿主 cc … —— 本站按实测闭合：借宿主编译的代码整体删除（`E0504` 与…
 - [x] 🟢 **D2** 内置函数签名有两套真源
@@ -589,7 +591,7 @@
 - [x] 🟢 **D1071** (L21) 外部库函数名作函数指针静态初值 `void (*identifier_to_locale_free)(void*) = free;`（`gcc/pretty-print.cc:2869`）折不出、报 "static initializer not representable at link time"。根因：`resolve_global_fn` 旧判据「同名函数链接名不同 ⇒ 歧义 ⇒ None」把 glibc `<stdlib.h>` 在 C++ 下登记的 `free` 与 `std_free`（类型完全相同 `void(void*)`，同一 C 函数的两个链接名）误判成重载歧义。修法：`native.rs::resolve_global_fn` 只在候选**类型不同**时判真歧义；类型完全一致的别名集取链接名 == 源名的那个（`::free` 而非 `std::free`）。D62 既有函数指针初用例逐字不变。夹具 `tmp/extern_fn_ptr_init_fixture.cpp`。
 
 
-## 二、不支持（405 条，按颜色区分）
+## 二、不支持（312 条，按颜色区分）
 
 ### 2.1 🔴 红线（优先修） · 102 条
 
