@@ -792,6 +792,69 @@ COMPILE-FAIL **103**，条目与基线完全相同。
 
 ---
 
+### 8.8 轴 A 延伸到词法：`Tok.text` 驻留（2026-12-02）
+
+**归因先行**。新增只读诊断 `scripts/dcc_alloc_sites.{c,sh}`：按 `backtrace`
+采样小分配（默认 ≤16 B、1/200），`addr2line` 符号化后按调频排序。open.i 上
+≤16 B 共 2,316,198 次，前几名全部落在解析与词法：
+
+| 调用点 | 占比 |
+|---|---:|
+| `Parser::advance` / `next_tok` | 6.6% |
+| `Tok::clone` + `TokKind::clone` | 8.3% |
+| `Parser::save_parse_state`（回溯） | 2.6% |
+| `parse_type_mode` / `parse_primary` / `parse_unary` | 11% |
+
+根因是 `Tok { text: String }`：每枚 token 一次小分配，而解析器的试探解析
+（`save_parse_state`/`restore_parse_state`）还要成对深拷 `cur`/`peek`。
+
+**改动**：`Tok.text: String → Sym`。`Sym` 已是进程级驻留、`Copy`、`Deref<str>`、
+`PartialEq<&str>`、`Borrow<str>`（§8.6 前置），所以 `Tok::clone` 变成纯 memcpy，
+回溯不再分配；token 文本里括号/分号/关键字的重复率极高，驻留后也不再逐枚分配。
+
+配套：
+- `Span` 一度改成 `Copy` 以让 `Tok: Copy`，但触发 **1416** 条 `clone_on_copy`
+  lint；`Tok` 克隆在 `Sym` 化后本就不分配，遂回退 `Copy`，收益不变而改动面小。
+- 解析器里 `HashMap<String,_>` 的查点改为 `.as_str()`（`Borrow<str>` 天然成立），
+  定义侧仍插 `String`，避免把解析期符号表整族改成 `Sym`。
+- 3 个源码形态守卫（D680/D790/D862）随文本同步。
+
+**实测（open.i，同一条 `-std=gnu11 -O2` 口径）**：
+
+| 指标 | P0 基线 | 本轮前 | 本轮后 |
+|---|---:|---:|---:|
+| malloc calls | 4,920,143 | 4,601,424 | **4,141,313** |
+| bytes | 584,459,057 | 413,590,371 | 413,152,546 |
+
+calls 相对上一轮 **−10.0%**，相对 P0 基线 **−15.8%**；bytes 基本不动——正如预期，
+这一轮买的是「次数」而不是「字节」。
+
+**验证**：clippy `-D warnings` 0 error、fmt 干净；`cargo test --tests` 全绿
+（lib **4068**、integration 1882、其余 10 套件）；四档等价 OPT-DIFF **5**、
+COMPILE-FAIL **103**，条目与基线一致。
+
+**边界**：`Tok` 里仍保留 `Span`（16 B）与 `kind`，`Tok` 本身不再进 AST 常驻；
+本轮的收益只在词法/解析期短命对象上。
+
+**归因复核（改动后同口径重测）**：≤16 B 的分配从 **2,316,198 → 1,887,819
+（−18.5%）**，唯一调用点 188 个；`Tok::clone` / `save_parse_state` /
+`parse_primary` 这批原先的头部站点已不在前列。剩余头部变成**分散**项：
+
+| 剩余站点 | 占比 | 性质 |
+|---|---:|---|
+| `RawVecInner::reserve` | 9.8% | 通用 `Vec` 增长，各处摊薄 |
+| `Result<(), fmt::Error>`（格式化内联帧） | 8.3% | 诊断/`format!` 拼串 |
+| `parse_type_mode` | 7.0% | 判定臂内联后的间接归因 |
+| `Option<Expr>::clone` | 4.6% | GNU `x ?: y` 复制条件、`assign_target` 复制目标 |
+| `Parser::advance` / `parse_unary` | 各 4.4% | 构造 `Box<Expr>` 子节点 |
+
+最后一项说明：**再往下就没有单一高收益点了**。`x ?: y` 与复合赋值的克隆是语义
+要求的重复，除非给 `Expr` 引入共享所有权；`Vec` 增长与 `format!` 则横跨全流程。
+若还要压 calls，下一档只能是 5-a 第 3 轮（`Box<Expr>` → `ExprId`，消掉 2593 个
+静态构造点的一次性装箱），那是跨 32 文件、需要统一 arena 上下文的改动。
+
+---
+
 ## 9. 与其他文档的关系
 
 - `docs/performance.md`：§1.3 与 §1.5 的数字出自此文与报告 §8.23.4；P1/P2 完成后回填份额表。

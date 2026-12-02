@@ -1327,7 +1327,7 @@ impl<'a> Parser<'a> {
     fn int_lit_here(&mut self) -> i128 {
         // 先克隆再调用: 调用点常在 `match self.cur.kind` 等分支里持有 &self,
         // 把 &self.cur.text 直接传进来会撞上 E0502。文本长度就是个位数字节。
-        let text = self.cur.text.clone();
+        let text = self.cur.text;
         match parse_int_lit_opt(&text) {
             Some(v) => v,
             None => {
@@ -1638,15 +1638,15 @@ impl<'a> Parser<'a> {
                 | "__builtin_types_compatible_p" => return false,
                 _ => {},
             }
-            let n = self.cur.text.clone();
-            if self.typedefs.contains_key(&n) {
+            let n = self.cur.text;
+            if self.typedefs.contains_key(n.as_str()) {
                 return true;
             }
-            if self.locals.contains_key(&n) || self.globals.contains_key(&n) {
+            if self.locals.contains_key(&n) || self.globals.contains_key(n.as_str()) {
                 return false;
             }
             // Enum constants are values, not types
-            if self.enum_consts.contains_key(&n) {
+            if self.enum_consts.contains_key(n.as_str()) {
                 return false;
             }
         }
@@ -2051,7 +2051,7 @@ impl<'a> Parser<'a> {
         // 其余未知函数（`__roundup_pow_of_two(...)`）无法求值，但必须把括号
         // 吃掉再返回 None —— 否则 token 流错位（iwlwifi/mvm/mvm.h:715）。
         if self.cur.kind == TokKind::Ident && self.peek.kind == TokKind::LParen {
-            let name = self.cur.text.clone();
+            let name = self.cur.text;
             if name == "__builtin_constant_p" {
                 self.skip_balanced_call();
                 return Some(1);
@@ -2112,7 +2112,7 @@ impl<'a> Parser<'a> {
         // 只剩自然对齐 4 ⇒ KMEM_CACHE 传 `.align = 8` ⇒ `init_pwq`
         // BUG_ON 触发。
         if self.cur.kind == TokKind::Ident {
-            if let Some((v, _)) = self.enum_consts.get(&self.cur.text) {
+            if let Some((v, _)) = self.enum_consts.get(self.cur.text.as_str()) {
                 let v = *v;
                 self.advance();
                 return Some(v.max(1) as usize);
@@ -2267,9 +2267,9 @@ impl<'a> Parser<'a> {
                 // Try struct/union/enum name
                 if self.cur.text == "struct" || self.cur.text == "union" || self.cur.text == "enum"
                 {
-                    let is_struct = self.cur.text.clone();
+                    let is_struct = self.cur.text;
                     self.advance();
-                    let name = self.cur.text.clone();
+                    let name = self.cur.text;
                     self.advance();
                     // Look up the type
                     let key = format!("{} {}", is_struct, name);
@@ -2299,8 +2299,8 @@ impl<'a> Parser<'a> {
                     }
                 } else {
                     // Try typedef name
-                    let name = self.cur.text.clone();
-                    if let Some(ty) = self.typedefs.get(&name).cloned() {
+                    let name = self.cur.text;
+                    if let Some(ty) = self.typedefs.get(name.as_str()).cloned() {
                         self.advance();
                         Some(self.resolve_type_latest(&ty))
                     } else {
@@ -2610,7 +2610,7 @@ impl<'a> Parser<'a> {
                         if self.cur.kind == TokKind::LParen {
                             self.advance();
                             if self.cur.kind == TokKind::Ident {
-                                attrs.cleanup_fn = Some(self.cur.text.clone());
+                                attrs.cleanup_fn = Some(self.cur.text.clone().to_string());
                                 self.advance();
                             }
                             if self.cur.kind == TokKind::RParen {
@@ -2680,7 +2680,7 @@ impl<'a> Parser<'a> {
                         if self.cur.kind == TokKind::LParen {
                             self.advance();
                             if self.cur.kind == TokKind::Ident {
-                                attrs.format_kind = Some(self.cur.text.clone());
+                                attrs.format_kind = Some(self.cur.text.clone().to_string());
                                 self.advance();
                             }
                             if self.cur.kind == TokKind::Comma {
@@ -2781,7 +2781,7 @@ impl<'a> Parser<'a> {
                             if let Some(s) = self.parse_concatenated_string_lit() {
                                 attrs.copy_fn = Some(s);
                             } else if self.cur.kind == TokKind::Ident {
-                                attrs.copy_fn = Some(self.cur.text.clone());
+                                attrs.copy_fn = Some(self.cur.text.clone().to_string());
                                 self.advance();
                             }
                             if self.cur.kind == TokKind::RParen {
@@ -3027,7 +3027,7 @@ impl<'a> Parser<'a> {
                             if self.cur.kind == TokKind::Ident || self.cur.kind == TokKind::Star
                             // 容错
                             {
-                                attrs.malloc_dealloc = Some(self.cur.text.clone());
+                                attrs.malloc_dealloc = Some(self.cur.text.clone().to_string());
                                 self.advance();
                             }
                             // 第二个参数: 参数序号 (数字)
@@ -3322,7 +3322,7 @@ impl<'a> Parser<'a> {
             if label.is_empty() {
                 if self.cur.kind == TokKind::Ident {
                     // 宏尚未展开为字符串: asm(__ASM_FORM_RAW) / asm(rsp)
-                    label = self.cur.text.clone();
+                    label = self.cur.text.clone().to_string();
                     self.advance();
                 } else {
                     // 复杂实参 (如 __stringify(rsp)): 跳过平衡括号
@@ -5501,7 +5501,7 @@ impl<'a> Parser<'a> {
             let name = match self.cur.kind {
                 TokKind::Ident | TokKind::KwBool if !self.d777_reserved_declarator_name() => {
                     let id = Ident {
-                        name: self.cur.text.clone().into(),
+                        name: self.cur.text,
                         span: self.cur.span.clone(),
                     };
                     self.advance();
@@ -6153,7 +6153,7 @@ impl<'a> Parser<'a> {
     /// `_DECLARE_STATIC_KEY_IS_ENABLED(cfg)(name)` 补全为 Linux jump_label 外部声明。
     fn parse_static_key_decl(&mut self) -> Option<Vec<Decl>> {
         let span = self.cur.span.clone();
-        let macro_name = self.cur.text.clone();
+        let macro_name = self.cur.text;
         self.advance();
         // __PASTE 未完全展开时残留 _DECLARE_STATIC_KEY_IS_ENABLED(cfg)(name)
         let enabled = if macro_name == "_DECLARE_STATIC_KEY_IS_ENABLED" {
@@ -6192,7 +6192,7 @@ impl<'a> Parser<'a> {
         }
         let name = if self.cur.kind == TokKind::Ident {
             let ident = Ident {
-                name: self.cur.text.clone().into(),
+                name: self.cur.text,
                 span: self.cur.span.clone(),
             };
             self.advance();
@@ -6589,8 +6589,10 @@ impl<'a> Parser<'a> {
                     // `b` 退化成 `struct{…}`，`b->b0` 判成 E1142（`920428-5.c`）；
                     let kr_spec_typedef = {
                         let as_td = |t: &Tok| -> Option<String> {
-                            if t.kind == TokKind::Ident && self.typedefs.contains_key(&t.text) {
-                                Some(t.text.clone())
+                            if t.kind == TokKind::Ident
+                                && self.typedefs.contains_key(t.text.as_str())
+                            {
+                                Some(t.text.clone().to_string())
                             } else {
                                 None
                             }
@@ -6656,7 +6658,7 @@ impl<'a> Parser<'a> {
                         self.skip_ptr_qualifiers();
                         self.parse_attributes();
                         let kr_name = if self.cur.kind == TokKind::Ident {
-                            let n = self.cur.text.clone();
+                            let n = self.cur.text;
                             self.advance();
                             Some(n)
                         } else {
@@ -6686,13 +6688,13 @@ impl<'a> Parser<'a> {
                                 if let Some(n) = &p.name {
                                     if n.name == *kr_name_str {
                                         p.ty = decl_ty.clone();
-                                        d838_typed.insert(kr_name_str.clone());
+                                        d838_typed.insert(kr_name_str.clone().to_string());
                                     }
                                 }
                             }
                         }
                     } else if self.cur.kind == TokKind::Ident {
-                        let name = self.cur.text.clone();
+                        let name = self.cur.text;
                         self.advance();
                         // 第一枚声明符的完整类型就是 parse_type() 交回的那一份:
                         // 各层 `*` 与内层 QualType 的 quals 都在 (`const Bytef *buf`
@@ -6715,7 +6717,7 @@ impl<'a> Parser<'a> {
                                 if n.name == name {
                                     p.ty = decl_ty.clone();
                                     p.quals = top_quals;
-                                    d838_typed.insert(name.clone());
+                                    d838_typed.insert(name.clone().to_string());
                                 }
                             }
                         }
@@ -6735,7 +6737,7 @@ impl<'a> Parser<'a> {
                         let base_is_ptr = has_ptr || matches!(decl_ty, Type::Ptr(_));
                         let decl_ty = self.parse_array_suffix(decl_ty);
                         if self.cur.kind == TokKind::Ident {
-                            let name = self.cur.text.clone();
+                            let name = self.cur.text;
                             self.advance();
                             for p in &mut kr_params {
                                 if let Some(n) = &p.name {
@@ -6747,7 +6749,7 @@ impl<'a> Parser<'a> {
                                         {
                                             p.quals = base_quals;
                                         }
-                                        d838_typed.insert(name.clone());
+                                        d838_typed.insert(name.clone().to_string());
                                     }
                                 }
                             }
@@ -9134,7 +9136,9 @@ impl<'a> Parser<'a> {
                         },
                         EmptyDeclRole::Inline => inline_seen = true,
                         EmptyDeclRole::Qualifier => qualifier_seen = true,
-                        EmptyDeclRole::ThreadLocal => thread_local = self.cur.text.clone(),
+                        EmptyDeclRole::ThreadLocal => {
+                            thread_local = self.cur.text.clone().to_string()
+                        },
                         EmptyDeclRole::NotSpec => unreachable!(),
                     }
                     any = true;
@@ -10009,8 +10013,8 @@ impl<'a> Parser<'a> {
     fn d877_control_is_type_slot(&self) -> bool {
         if self.cur.kind == TokKind::Ident
             && (self.locals.contains_key(&self.cur.text)
-                || self.globals.contains_key(&self.cur.text)
-                || self.d828_proto_params.contains(&self.cur.text))
+                || self.globals.contains_key(self.cur.text.as_str())
+                || self.d828_proto_params.contains(self.cur.text.as_str()))
         {
             return false;
         }
@@ -13557,12 +13561,12 @@ impl<'a> Parser<'a> {
     /// 分界按**拼写**划而不是按变体名猜：dcc 的 `Kw*` 变体带的就是原拼写，字母开头那一档正好是
     /// 「关键字 + identifier」两枚合起来的形状。EOF 不在这一格（`None` ⇒ 句尾换成 `at end of input`）。
     fn gcc_token_descriptor(&self) -> Option<String> {
-        let t = self.cur.text.clone();
+        let t = self.cur.text;
         match self.cur.kind {
             TokKind::Eof => None,
             TokKind::Number | TokKind::FloatLit => Some("numeric constant".to_string()),
             TokKind::StringLit => Some("string constant".to_string()),
-            TokKind::CharLit | TokKind::WideCharLit => Some(t),
+            TokKind::CharLit | TokKind::WideCharLit => Some(t.to_string()),
             _ => {
                 let word = t
                     .chars()
@@ -13761,7 +13765,7 @@ impl<'a> Parser<'a> {
                 | TokKind::KwUnion
                 | TokKind::KwEnum
         ) || matches!(self.cur.kind, TokKind::Ident
-            if self.typedefs.contains_key(&self.cur.text))
+            if self.typedefs.contains_key(self.cur.text.as_str()))
     }
 
     /// D680 那句报文要点名那一枚形参，而名字住在**声明符**那一头 ⇒ 探一遍
@@ -13783,7 +13787,7 @@ impl<'a> Parser<'a> {
             break;
         }
         let found = if let TokKind::Ident = self.cur.kind {
-            Some((self.cur.text.clone(), self.cur.span.clone()))
+            Some((self.cur.text.to_string(), self.cur.span.clone()))
         } else {
             None
         };
@@ -14489,7 +14493,7 @@ impl<'a> Parser<'a> {
                         // 解析 __declspec 的内容, 逐个 ident 应用等价属性
                         while self.cur.kind != TokKind::RParen && self.cur.kind != TokKind::Eof {
                             if self.cur.kind == TokKind::Ident {
-                                let kw = self.cur.text.clone();
+                                let kw = self.cur.text;
                                 self.advance();
                                 if kw == "thread" {
                                     // __declspec(thread) ≡ __thread (TLS 变量)
@@ -14766,7 +14770,7 @@ impl<'a> Parser<'a> {
         {
             // `D721`：这一形 gcc 落的是 `*` 之后那一枚声明符名（实测 `* p;` ⇒ `1:3`、点名、error 档）。
             if self.peek.kind == TokKind::Ident {
-                let (nm, sp) = (self.peek.text.clone(), self.peek.span.clone());
+                let (nm, sp) = (self.peek.text, self.peek.span.clone());
                 self.d721_emit_implicit_int(Some(&nm), &sp);
             } else {
                 // `*` 之后不是 Ident（`** p;`、`* const p;` 那一族）⇒ 名字还没出现 ⇒ 交同一句的不点名那一档。
@@ -14810,12 +14814,12 @@ impl<'a> Parser<'a> {
             }
             let mut nm_sp: Option<Span> = None;
             let nm = if self.cur.kind == TokKind::Ident && !self.d806_c23_reserved_name() {
-                let n = self.cur.text.clone();
+                let n = self.cur.text;
                 nm_sp = Some(self.cur.span.clone());
                 self.advance();
                 n
             } else {
-                String::new()
+                String::new().into()
             };
             // If the "name" is __attribute__, it's a post-body type attribute,
             // not a variable name.  Parse it to extract packed/aligned, then
@@ -14845,12 +14849,12 @@ impl<'a> Parser<'a> {
                 self.decl_attrs.merge(post_attrs);
                 // After attributes, check for actual struct name
                 if self.cur.kind == TokKind::Ident && self.cur.text != "__attribute__" {
-                    let n = self.cur.text.clone();
+                    let n = self.cur.text;
                     nm_sp = Some(self.cur.span.clone());
                     self.advance();
                     n
                 } else {
-                    String::new()
+                    String::new().into()
                 }
             } else {
                 nm
@@ -14967,7 +14971,10 @@ impl<'a> Parser<'a> {
                 // 完成定义时合并前向声明上已经保存的 may_alias。
                 let may_alias = may_alias
                     || (!nm.is_empty()
-                        && self.struct_defs.get(&nm).is_some_and(|defined| defined.4));
+                        && self
+                            .struct_defs
+                            .get(nm.as_str())
+                            .is_some_and(|defined| defined.4));
                 // 记录 may_alias 类型属性供后续使用
                 if may_alias {
                     self.decl_attrs.may_alias = true;
@@ -15023,7 +15030,7 @@ impl<'a> Parser<'a> {
                 // 以空串为键登记只会污染 `typedef struct {} X;` 这类空类型的回查。
                 if !nm.is_empty() {
                     self.struct_defs.insert(
-                        nm.clone(),
+                        nm.to_string(),
                         (Arc::clone(&fields_rc), is_u, struct_align, reverse_sso, may_alias),
                     );
                 }
@@ -15035,15 +15042,19 @@ impl<'a> Parser<'a> {
                 };
                 return Some(self.finish_type(ty, specifiers_only));
             } else if !nm.is_empty() {
-                if let Some((f, _, a, reverse_sso, defined_may_alias)) = self.struct_defs.get(&nm) {
+                if let Some((f, _, a, reverse_sso, defined_may_alias)) =
+                    self.struct_defs.get(nm.as_str())
+                {
                     let f = Arc::clone(f);
                     let a = *a;
                     let reverse_sso = *reverse_sso;
                     let defined_may_alias = *defined_may_alias;
                     let may_alias = may_alias || defined_may_alias;
                     if may_alias != defined_may_alias {
-                        self.struct_defs
-                            .insert(nm.clone(), (Arc::clone(&f), is_u, a, reverse_sso, may_alias));
+                        self.struct_defs.insert(
+                            nm.to_string(),
+                            (Arc::clone(&f), is_u, a, reverse_sso, may_alias),
+                        );
                     }
                     let nm_sym = Sym::intern(&nm);
                     let ty = if is_u {
@@ -15056,7 +15067,7 @@ impl<'a> Parser<'a> {
                 // 不完整类型: 登记占位，待后续定义补全字段
                 let empty = Arc::new(vec![]);
                 self.struct_defs
-                    .insert(nm.clone(), (Arc::clone(&empty), is_u, 0, false, may_alias));
+                    .insert(nm.to_string(), (Arc::clone(&empty), is_u, 0, false, may_alias));
                 let nm_sym = Sym::intern(&nm);
                 let ty = if is_u {
                     Type::Union(nm_sym, empty, 0, false, may_alias)
@@ -15081,12 +15092,12 @@ impl<'a> Parser<'a> {
             self.decl_attrs.merge(pre_enum_attrs);
             let mut nm_sp: Option<Span> = None;
             let nm = if self.cur.kind == TokKind::Ident && !self.d806_c23_reserved_name() {
-                let n = self.cur.text.clone();
+                let n = self.cur.text;
                 nm_sp = Some(self.cur.span.clone());
                 self.advance();
                 n
             } else {
-                String::new()
+                String::new().into()
             };
             // 🔴 `D929`：与 struct/union 同一位读者、同一句抄本。
             if let Some(nsp) = nm_sp.clone() {
@@ -15213,7 +15224,7 @@ impl<'a> Parser<'a> {
                     under_ty.clone()
                 };
                 self.enum_defs
-                    .insert(nm.clone(), (Arc::clone(&vals_rc), under.clone()));
+                    .insert(nm.to_string(), (Arc::clone(&vals_rc), under.clone()));
                 let mut d921_sig: Vec<(String, i64)> = Vec::new();
                 let mut d921_last_sp: Option<Span> = None;
                 let mut d921_asked = HashSet::new();
@@ -15279,7 +15290,7 @@ impl<'a> Parser<'a> {
                     self.finish_type(Type::Enum(Sym::intern(&nm), vals_rc, under), specifiers_only),
                 );
             } else if !nm.is_empty() {
-                if let Some((v, under)) = self.enum_defs.get(&nm) {
+                if let Some((v, under)) = self.enum_defs.get(nm.as_str()) {
                     return Some(self.finish_type(
                         Type::Enum(Sym::intern(&nm), Arc::clone(v), under.clone()),
                         specifiers_only,
@@ -15288,7 +15299,7 @@ impl<'a> Parser<'a> {
                 // 前向声明带底层类型: 登记占位 (C23: enum E : unsigned char;)
                 if let Some(u) = under_ty {
                     self.enum_defs
-                        .insert(nm.clone(), (Arc::new(vec![]), Some(u.clone())));
+                        .insert(nm.to_string(), (Arc::new(vec![]), Some(u.clone())));
                     return Some(self.finish_type(
                         Type::Enum(Sym::intern(&nm), Arc::new(vec![]), Some(u)),
                         specifiers_only,
@@ -15302,15 +15313,15 @@ impl<'a> Parser<'a> {
         }
         // typedef 引用
         if self.cur.kind == TokKind::Ident {
-            if let Some(ty) = self.typedefs.get(&self.cur.text).cloned() {
-                let d1012_td_name = self.cur.text.clone();
+            if let Some(ty) = self.typedefs.get(self.cur.text.as_str()).cloned() {
+                let d1012_td_name = self.cur.text;
                 // 🔴 `D984` 读者（说明符那一臂）：别名自己那一层的顶层 qual 折进 `spec_quals` ⇒
                 // 对象账（🟢 `D899`）、返回账（🟡 `D919` 的按档折）、声明合并的比较（🟢 `D896`）与
                 // 只读那一问（🟢 `D987`）读的都是同一层。实测 `Z1`/`Z9`/`Z11`/`Z12` 反方向是假收、
                 // `Z4`/`Z15` 反方向是过拒 ⇒ 两个方向都靠这一折。
-                let d984_q = self.d984_typedef_quals.get(&self.cur.text).copied();
+                let d984_q = self.d984_typedef_quals.get(self.cur.text.as_str()).copied();
                 // `D790`：别名声明时写下的 aligned(N) 要在 advance 之前按名字取。
-                let d790_align = self.typedef_alignments.get(&self.cur.text).copied();
+                let d790_align = self.typedef_alignments.get(self.cur.text.as_str()).copied();
                 // 🔴 `D869` 写者（说明符那一臂）：这一枚 typedef 自己是不是**写下的 `[]`**
                 //（名册是 🟢 `D861` 那一本：`typedef int T[]` 在册、`typedef int Z[0]` 不在）⇒
                 // `T t[3];` 宿主问、`Z z[3];` 宿主不问（实测），而折叠处只剩同形的 `Const(0)`。
@@ -15333,7 +15344,7 @@ impl<'a> Parser<'a> {
                 // `d896_params_unspecified` 会是上一枚 parse_params 的残值（`pr100241-1.c`
                 if matches!(Self::d1012_proto_of(&ty), Type::Func(..)) {
                     self.d896_params_unspecified =
-                        self.unspec_func_typedefs.contains(&d1012_td_name);
+                        self.unspec_func_typedefs.contains(d1012_td_name.as_str());
                 }
                 // typedef 名后的 __attribute__: 如 asmlinkage = __attribute__((aligned(4)))
                 // 解析并存入 decl_attrs 供后续声明使用
@@ -15389,7 +15400,7 @@ impl<'a> Parser<'a> {
                 return Some(self.finish_type(ty, specifiers_only));
             }
             if self.allow_named_type {
-                let name = self.cur.text.clone();
+                let name = self.cur.text;
                 self.advance();
                 return Some(self.finish_type(Type::Named(Sym::intern(&name)), specifiers_only));
             }
@@ -15405,11 +15416,11 @@ impl<'a> Parser<'a> {
                             // 宿主 `rc=0` 落产物 ⇒ 同一枚档界、同一臂，按 `c89_mode` 补进来。
                             || self.opts.c89_mode)))
             {
-                let (d721_nm, d721_sp) = (self.cur.text.clone(), self.cur.span.clone());
+                let (d721_nm, d721_sp) = (self.cur.text, self.cur.span.clone());
                 self.d721_emit_implicit_int(Some(&d721_nm), &d721_sp);
                 base = Some(Type::Int);
             } else {
-                let name = self.cur.text.clone();
+                let name = self.cur.text;
                 // 🔴 `D846`：`-fpermissive` **不许**降这一枚。实测 gcc 15.3.0 加 `-fpermissive` 之后
                 // `int f(int a, b) {…}`、`undef_t x;`、`typedef int T; int f(T a, b) {…}` 三形仍
                 // `error: unknown type name …`、`rc=1` 不落产物（`.work_tmp/st_d846/ruler.py` K1/K2/K10）；
@@ -15976,7 +15987,7 @@ impl<'a> Parser<'a> {
         {
             // 段地址空间限定符走唯一入口（记录到 spec_addr_space 并消费），不在
             // const/volatile/restrict 那一族里重复处理。
-            let seg_text = self.cur.text.clone();
+            let seg_text = self.cur.text;
             if Self::seg_qualifier_text(&seg_text) {
                 self.try_consume_seg_qualifier();
                 continue;
@@ -16325,7 +16336,7 @@ impl<'a> Parser<'a> {
                     }
                     wrapped
                 };
-                return (ty, nm);
+                return (ty, nm.to_string());
             }
             // 括号包住的名字带数组后缀: (*(name[N]))[M]
             // 内核现场: spca508.c:1339 `static const u16 (*(init_data_tb[]))[2]`。
@@ -16334,7 +16345,7 @@ impl<'a> Parser<'a> {
             let mut name_array_dims: Vec<ArraySize> = Vec::new();
             let nm = if self.cur.kind == TokKind::LParen && self.peek.kind == TokKind::Ident {
                 self.advance(); // (
-                let n = self.cur.text.clone();
+                let n = self.cur.text;
                 self.advance();
                 while self.cur.kind == TokKind::LBracket {
                     self.advance();
@@ -16363,14 +16374,14 @@ impl<'a> Parser<'a> {
                 }
                 n
             } else if self.cur.kind == TokKind::Ident {
-                let n = self.cur.text.clone();
+                let n = self.cur.text;
                 // D709：括号声明符里的那一枚名字（`struct S (*f)[2]` / `void (*fns[32])(void)`）
                 // 也是本枚声明符的名字 —— 这一支以前不登记落点，成员位那两句就只好退回整条例起点。
                 self.field_name_span = Some(self.cur.span.clone());
                 self.advance();
                 n
             } else {
-                String::new()
+                String::new().into()
             };
             // 可选数组维: (*fns[32])
             let mut array_sizes = Vec::new();
@@ -16478,7 +16489,7 @@ impl<'a> Parser<'a> {
             for sz in name_array_dims.into_iter().rev() {
                 ty = Type::Array(Box::new(ty.into()), sz);
             }
-            (ty, nm)
+            (ty, nm.to_string())
         } else {
             let mut ty = self.parse_ptr_suffix(spec);
             // `void *(*name)(params)`：指针后再跟函数指针声明符
@@ -16532,15 +16543,15 @@ impl<'a> Parser<'a> {
                     } else {
                         ty = Type::Ptr(Box::new(inner_ty.into()));
                     }
-                    return (ty, nm);
+                    return (ty, nm.to_string());
                 }
                 let nm = if self.cur.kind == TokKind::Ident {
-                    let n = self.cur.text.clone();
+                    let n = self.cur.text;
                     self.field_name_span = Some(self.cur.span.clone());
                     self.advance();
                     n
                 } else {
-                    String::new()
+                    String::new().into()
                 };
                 if self.cur.kind == TokKind::RParen {
                     self.advance();
@@ -16559,7 +16570,7 @@ impl<'a> Parser<'a> {
                 } else {
                     ty = Type::Ptr(Box::new(ty.into()));
                 }
-                return (ty, nm);
+                return (ty, nm.to_string());
             }
             // 括号化声明符 (非函数指针): `T *(a[4]);` / `void *(v[2]);`。
             // 括号里是名字+数组维, 括号外的指针绑定元素类型 ⇒ Array(Ptr(T), 4)。
@@ -16569,11 +16580,11 @@ impl<'a> Parser<'a> {
             if self.cur.kind == TokKind::LParen && self.peek.kind == TokKind::Ident {
                 self.advance(); // (
                 let nm = if self.cur.kind == TokKind::Ident {
-                    let n = self.cur.text.clone();
+                    let n = self.cur.text;
                     self.advance();
                     n
                 } else {
-                    String::new()
+                    String::new().into()
                 };
                 let mut inner_dims = Vec::new();
                 while self.cur.kind == TokKind::LBracket {
@@ -16631,7 +16642,7 @@ impl<'a> Parser<'a> {
                 for sz in outer_dims.into_iter().rev() {
                     ty = Type::Array(Box::new(ty.into()), sz);
                 }
-                return (ty, nm);
+                return (ty, nm.to_string());
             }
             self.skip_attributes();
             // 匿名 struct/union 字段后直接接另一个字段的场景：
@@ -16660,13 +16671,13 @@ impl<'a> Parser<'a> {
                         &self.typedefs,
                         self.opts.is_c23,
                     )) {
-                let n = self.cur.text.clone();
+                let n = self.cur.text;
                 decl_name_sp = Some(self.cur.span.clone());
                 self.field_name_span = Some(self.cur.span.clone());
                 self.advance();
                 n
             } else {
-                String::new()
+                String::new().into()
             };
             // D694：字段被声明成**函数**（`struct T { void f (void); };`）。C11 6.7.2.1/6 不许，
             // 而 gcc 在 `grokfield`（[`gcc/c/c-decl.cc:8085`](file:///root/gcc-15.3.0/gcc/c/c-decl.cc#L8085)）
@@ -16685,7 +16696,7 @@ impl<'a> Parser<'a> {
                     self.advance();
                 }
                 if let Some(sp) = name_sp {
-                    self.field_fn_declarator = Some((nm.clone(), sp));
+                    self.field_fn_declarator = Some((nm.to_string(), sp));
                 }
                 let func_ty = Type::Func(
                     Box::new(ty.into()),
@@ -16693,7 +16704,7 @@ impl<'a> Parser<'a> {
                 );
                 ty = Type::Ptr(Box::new(func_ty.into()));
             }
-            (ty, nm)
+            (ty, nm.to_string())
         }
     }
 
@@ -17262,7 +17273,7 @@ impl<'a> Parser<'a> {
                 // implicit-int 那一句 = 差文，同一格同一列 ⇒ 本枚一起收成宿主的句子）。
                 // 排水借 🟢 `D680`/🟢 `D975` 那份唯一走法（跳到本条 `;`/`}` 再继续读后面的成员）。
                 if self.cur.kind == TokKind::Ident || self.is_declaration_specifier() {
-                    let nm = self.cur.text.clone();
+                    let nm = self.cur.text;
                     let sp = self.cur.span.clone();
                     self.diags.push(Diagnostic::err(
                         "E1191",
@@ -17419,7 +17430,7 @@ impl<'a> Parser<'a> {
             || (self.cur.kind == TokKind::Ident && !self.d777_reserved_declarator_name())
         {
             let id = Ident {
-                name: self.cur.text.clone().into(),
+                name: self.cur.text,
                 span: self.cur.span.clone(),
             };
             self.advance();
@@ -17444,7 +17455,7 @@ impl<'a> Parser<'a> {
             return None;
         }
         let id = Ident {
-            name: self.cur.text.clone().into(),
+            name: self.cur.text,
             span: self.cur.span.clone(),
         };
         self.advance();
@@ -17554,7 +17565,7 @@ impl<'a> Parser<'a> {
             self.parse_paren_decl_group_inner(ty, consume_suffix)?
         } else if self.cur.kind == TokKind::Ident {
             let id = Ident {
-                name: self.cur.text.clone().into(),
+                name: self.cur.text,
                 span: self.cur.span.clone(),
             };
             self.advance();
@@ -17654,13 +17665,13 @@ impl<'a> Parser<'a> {
         // 且不是已知的 typedef 名 (避免参数名与 typedef 同名时误判)
         if self.cur.kind == TokKind::Ident
             && !self.is_type_start()
-            && !self.typedefs.contains_key(&self.cur.text)
+            && !self.typedefs.contains_key(self.cur.text.as_str())
         {
             let mut kr_names = vec![];
             let d845_at = self.cur.span.clone();
             let mut d849_pair: Option<(String, Span)> = None;
             while self.cur.kind == TokKind::Ident {
-                let d849_nm = self.cur.text.clone();
+                let d849_nm = self.cur.text;
                 let d849_sp = self.cur.span.clone();
                 self.advance();
                 // 🔴 `D849`：名字表里**挨着写**的两枚 Ident 不是两枚形参名，前一枚占的是「类型」那一格。
@@ -17669,7 +17680,7 @@ impl<'a> Parser<'a> {
                 // 修前本站把 `undef_t` 也当成一枚形参名 ⇒ 只交 🟢 `D838` 那两句，`-fpermissive` 下两句都是
                 // warning ⇒ `rc=0` 落产物（假收非法程序）。名字表只能靠 `,` 分隔，见到第二枚 Ident 就收手。
                 if self.cur.kind == TokKind::Ident {
-                    d849_pair = Some((d849_nm, d849_sp));
+                    d849_pair = Some((d849_nm.to_string(), d849_sp));
                     break;
                 }
                 kr_names.push(d849_nm);
@@ -17683,11 +17694,11 @@ impl<'a> Parser<'a> {
             }
             // 返回特殊标记: 参数名列表, 类型默认为 int
             for name in &kr_names {
-                self.d828_proto_params.insert(name.clone());
+                self.d828_proto_params.insert(name.clone().to_string());
                 ps.push(Param {
                     ty: Type::Int,
                     name: Some(Ident {
-                        name: name.clone().into(),
+                        name: (*name),
                         span: Span::point("", 0, 0),
                     }),
                     span: Span::point("", 0, 0),
@@ -17825,7 +17836,7 @@ impl<'a> Parser<'a> {
                 }
                 let nm = if self.cur.kind == TokKind::Ident {
                     let id = Ident {
-                        name: self.cur.text.clone().into(),
+                        name: self.cur.text,
                         span: self.cur.span.clone(),
                     };
                     self.advance();
@@ -17834,7 +17845,7 @@ impl<'a> Parser<'a> {
                     // 括号包名字: (* const (name)(params)) 中的 (name)
                     self.advance(); // (
                     let id = Ident {
-                        name: self.cur.text.clone().into(),
+                        name: self.cur.text,
                         span: self.cur.span.clone(),
                     };
                     self.advance(); // name
@@ -17989,7 +18000,7 @@ impl<'a> Parser<'a> {
                 // 解析参数名
                 let nm = if self.cur.kind == TokKind::Ident {
                     let id = Ident {
-                        name: self.cur.text.clone().into(),
+                        name: self.cur.text,
                         span: self.cur.span.clone(),
                     };
                     self.advance();
@@ -18070,7 +18081,7 @@ impl<'a> Parser<'a> {
                 // 内核宏 DECL_BUCKET_PARAMS 的 `size_t (name)`（防预处理展开）同走这一支。
                 self.advance(); // (
                 let id = Ident {
-                    name: self.cur.text.clone().into(),
+                    name: self.cur.text,
                     span: self.cur.span.clone(),
                 };
                 self.advance(); // ident
@@ -18080,7 +18091,7 @@ impl<'a> Parser<'a> {
                 Some(id)
             } else if self.cur.kind == TokKind::Ident && !self.d806_c23_reserved_name() {
                 let id = Ident {
-                    name: self.cur.text.clone().into(),
+                    name: self.cur.text,
                     span: self.cur.span.clone(),
                 };
                 self.advance();
@@ -21979,8 +21990,8 @@ impl<'a> Parser<'a> {
                     // 写成 typedef 名时 gcc 点**那一名** ⇒ 解析之前先把名字收下。
                     let d861_sp = self.cur.span.clone();
                     let d861_written = match self.cur.kind {
-                        TokKind::Ident if self.typedefs.contains_key(&self.cur.text) => {
-                            Some(self.cur.text.clone())
+                        TokKind::Ident if self.typedefs.contains_key(self.cur.text.as_str()) => {
+                            Some(self.cur.text)
                         },
                         _ => None,
                     };
@@ -22048,7 +22059,7 @@ impl<'a> Parser<'a> {
                         let d861_unsized = d861_unsized_written
                             || d861_written
                                 .as_ref()
-                                .is_some_and(|w| self.d861_written_unsized.contains(w));
+                                .is_some_and(|w| self.d861_written_unsized.contains(w.as_str()));
                         self.d861_ask_type_operand(
                             "sizeof",
                             &ty,
@@ -22085,7 +22096,7 @@ impl<'a> Parser<'a> {
             },
             // _Alignof(type) 或 _Alignof(expr)；GNU 拼写 __alignof__ 可省括号
             TokKind::KwAlignof => {
-                let d870_kw = self.cur.text.clone();
+                let d870_kw = self.cur.text;
                 // GNU 扩展: `__alignof__ expr`（不带括号）在汇编常量和
                 // BUILD_BUG_ON 里很常见，例如 vhost.c:2070
                 //   BUILD_BUG_ON(__alignof__ *vq->avail > VRING_AVAIL_ALIGN_SIZE);
@@ -22102,8 +22113,10 @@ impl<'a> Parser<'a> {
                         // 表达式臂不问：对齐不吃完整性）。
                         let d861_sp = self.cur.span.clone();
                         let d861_written = match self.cur.kind {
-                            TokKind::Ident if self.typedefs.contains_key(&self.cur.text) => {
-                                Some(self.cur.text.clone())
+                            TokKind::Ident
+                                if self.typedefs.contains_key(self.cur.text.as_str()) =>
+                            {
+                                Some(self.cur.text)
                             },
                             _ => None,
                         };
@@ -22120,7 +22133,7 @@ impl<'a> Parser<'a> {
                         let d861_unsized = d861_unsized_written
                             || d861_written
                                 .as_ref()
-                                .is_some_and(|w| self.d861_written_unsized.contains(w));
+                                .is_some_and(|w| self.d861_written_unsized.contains(w.as_str()));
                         self.d861_ask_type_operand(
                             "__alignof__",
                             &ty,
@@ -22366,7 +22379,7 @@ impl<'a> Parser<'a> {
                     let d1017_volatile = self.skip_asm_qualifiers();
                     return self.parse_asm_expr(sp, d1017_volatile);
                 }
-                let d1017_t = self.cur.text.clone();
+                let d1017_t = self.cur.text;
                 self.advance();
                 let d1017_volatile = self.skip_asm_qualifiers();
                 self.d1017_say_expected_expr(&d1017_t, &sp);
@@ -22627,14 +22640,14 @@ impl<'a> Parser<'a> {
                             && self.peek.kind == TokKind::Colon
                         {
                             // GNU 旧式指定初始化器: field: value (等价于 .field = value)
-                            let field_name = self.cur.text.clone();
+                            let field_name = self.cur.text;
                             let field_span = self.cur.span.clone();
                             self.advance(); // ident
                             self.advance(); // :
                             let value = self.parse_expr_bp(2)?;
                             InitItem::Designated {
                                 designator: Box::new(Designator::Field(Ident {
-                                    name: field_name.into(),
+                                    name: field_name,
                                     span: field_span,
                                 })),
                                 value,
@@ -23192,7 +23205,7 @@ impl<'a> Parser<'a> {
                             let mut member = String::new();
                             let mut indices: Vec<Expr> = Vec::new();
                             if self.cur.kind == TokKind::Ident {
-                                member = self.cur.text.clone();
+                                member = self.cur.text.clone().to_string();
                                 self.advance();
                             }
                             // 支持 .field 和 [expr] 后缀
@@ -23270,7 +23283,7 @@ impl<'a> Parser<'a> {
                         if crate::cpp::builtin_symbols::const_fold(name.name.as_str()).is_some()
                             && matches!(self.cur.kind, TokKind::Number)
                         {
-                            let lit = self.cur.text.clone();
+                            let lit = self.cur.text;
                             if let Some(v) = crate::const_eval::eval_int_lit(&lit) {
                                 let saved = (
                                     self.cur.clone(),
@@ -23934,7 +23947,7 @@ impl<'a> Parser<'a> {
         match self.cur.kind {
             TokKind::Number => {
                 // 克隆一份文本: 诊断登记要 &mut self, 不能同时持有 &self.cur.text
-                let s = self.cur.text.clone();
+                let s = self.cur.text;
                 let v = self.int_lit_here();
                 let suffix = s.trim_start_matches(|c: char| {
                     c.is_ascii_hexdigit() || c == 'x' || c == 'X' || c == 'b' || c == 'B'
@@ -24055,7 +24068,7 @@ impl<'a> Parser<'a> {
             },
             TokKind::FloatLit => {
                 // 克隆一份文本: 登记诊断要 &mut self, 不能同时持有 &self.cur.text
-                let s = self.cur.text.clone();
+                let s = self.cur.text;
                 let s: &str = &s;
                 // C99 浮点虚数字面量: 后缀组合为 类型后缀(f/F/l/L) + 虚数后缀(i/I/j/J)
                 // 或 虚数后缀 + 类型后缀, 如 "2.0fi", "2.0if", "2.0i"
@@ -24313,7 +24326,7 @@ impl<'a> Parser<'a> {
                 })
             },
             TokKind::Ident => {
-                let t = self.cur.text.clone();
+                let t = self.cur.text;
                 // C99 __func__ / GCC __FUNCTION__ / __PRETTY_FUNCTION__:
                 // 编译期折叠为当前函数名字符串字面量.
                 if t == "__func__" || t == "__FUNCTION__" || t == "__PRETTY_FUNCTION__" {
@@ -24327,7 +24340,7 @@ impl<'a> Parser<'a> {
                         ty: Type::Ptr(Box::new(Type::Char.into())),
                     });
                 }
-                if let Some((val, cty)) = self.enum_consts.get(&t).cloned() {
+                if let Some((val, cty)) = self.enum_consts.get(t.as_str()).cloned() {
                     self.advance();
                     return Some(Expr::Int {
                         v: val as i128,
@@ -24348,9 +24361,9 @@ impl<'a> Parser<'a> {
                 // 界是「类型或表达式」而不是「这一位豁免」⇒ 改由 `_Generic` 那一臂分流，控制位走**表达式**
                 // 臂时 typedef 名照问（`sizeof T`、`-T` 实测两侧同硬错）。
                 let d862_shadowed = self.locals.contains_key(&t)
-                    || self.globals.contains_key(&t)
-                    || self.d828_proto_params.contains(&t);
-                if !d862_shadowed && self.typedefs.contains_key(&t) {
+                    || self.globals.contains_key(t.as_str())
+                    || self.d828_proto_params.contains(t.as_str());
+                if !d862_shadowed && self.typedefs.contains_key(t.as_str()) {
                     self.d1017_say_expected_expr(&t, &sp);
                     self.advance();
                     return Some(Expr::Int {
@@ -24361,7 +24374,7 @@ impl<'a> Parser<'a> {
                 }
                 let d828_call_pos = matches!(self.peek.kind, TokKind::LParen);
                 let id = Ident {
-                    name: t.into(),
+                    name: t,
                     span: sp.clone(),
                 };
                 // 🔴 `D828`：值位的那一枚名字在**这一位**问名字查找；紧跟 `(` 的那一枚不在这儿答
@@ -24424,14 +24437,14 @@ impl<'a> Parser<'a> {
                                     && self.peek.kind == TokKind::Colon
                                 {
                                     // GNU 旧式指定初始化器: field: value
-                                    let field_name = self.cur.text.clone();
+                                    let field_name = self.cur.text;
                                     let field_span = self.cur.span.clone();
                                     self.advance(); // ident
                                     self.advance(); // :
                                     let value = self.parse_expr_bp(2)?;
                                     InitItem::Designated {
                                         designator: Box::new(Designator::Field(Ident {
-                                            name: field_name.into(),
+                                            name: field_name,
                                             span: field_span,
                                         })),
                                         value,
@@ -24494,14 +24507,14 @@ impl<'a> Parser<'a> {
                         }
                     } else if self.cur.kind == TokKind::Ident && self.peek.kind == TokKind::Colon {
                         // GNU 旧式指定初始化器: field: value
-                        let field_name = self.cur.text.clone();
+                        let field_name = self.cur.text;
                         let field_span = self.cur.span.clone();
                         self.advance(); // ident
                         self.advance(); // :
                         let value = self.parse_expr_bp(2)?;
                         InitItem::Designated {
                             designator: Box::new(Designator::Field(Ident {
-                                name: field_name.into(),
+                                name: field_name,
                                 span: field_span,
                             })),
                             value,
@@ -26432,7 +26445,7 @@ mod tests {
             "D680: 那张唯一的说明符表漏掉 `int` 时，整本报文退成 `unnamed parameter`（本站实测踩过）"
         );
         assert_eq!(
-            pred.matches("self.typedefs.contains_key(&self.cur.text)")
+            pred.matches("self.typedefs.contains_key(self.cur.text.as_str())")
                 .count(),
             1,
             "D680: 名字那一格要靠 typedef 表区分「类型名」与「声明符名」"
@@ -38390,7 +38403,9 @@ mod tests {
         );
         // 发射位就在值位那一名自己（本站唯一读者是 `parse_primary` 的 Ident 那一臂）
         assert_eq!(
-            code_only.matches("self.typedefs.contains_key(&t)").count(),
+            code_only
+                .matches("self.typedefs.contains_key(t.as_str())")
+                .count(),
             1,
             "D862: 值位那一臂是本站唯一读者"
         );

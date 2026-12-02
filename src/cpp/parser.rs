@@ -4064,7 +4064,7 @@ impl<'a> CppParser<'a> {
                     kind: TokKind::Ident,
                     text,
                     ..
-                })) => text.clone(),
+                })) => text,
                 _ => return false,
             };
             i += 1;
@@ -4285,7 +4285,7 @@ impl<'a> CppParser<'a> {
                 text,
                 span,
             })) if crate::cpp::const_text::is_truncated_exponent_text(text) => {
-                (text.clone(), span.clone())
+                (*text, span.clone())
             },
             _ => return,
         };
@@ -4312,13 +4312,13 @@ impl<'a> CppParser<'a> {
         // 3) 真正吞掉这两个 token 并合并文本 (span 沿用字面量首段).
         self.bump();
         self.bump();
-        let mut merged = head.0;
+        let mut merged = head.0.to_string();
         merged.push(sign);
-        merged.push_str(&tail);
+        merged.push_str(tail.as_str());
         self.peek = Some(CppTok::C(Tok {
             kind: TokKind::Number,
             span: head.1,
-            text: merged,
+            text: merged.into(),
         }));
     }
 
@@ -4420,7 +4420,7 @@ impl<'a> CppParser<'a> {
     /// 取 token 的源文本 (C token 用 text; 关键字用关键字名).
     fn token_text(&self, t: &CppTok) -> String {
         match t {
-            CppTok::C(Tok { text, .. }) => text.clone(),
+            CppTok::C(Tok { text, .. }) => text.clone().to_string(),
             CppTok::Kw(kw, _) => kw.as_str().to_string(),
             CppTok::ColonColon(_) => "::".to_string(),
         }
@@ -4716,7 +4716,7 @@ impl<'a> CppParser<'a> {
                 kind: TokKind::Ident,
                 text,
                 ..
-            })) => Ok(text),
+            })) => Ok(text.to_string()),
             // C++20 上下文关键字 (contextual keywords): `module` / `import` /
             // `export` 只在模块语法位置是关键字, 其余位置 ([module.keywords] /
             // basic.key.word) 都是合法标识符 —— GCC 默认 (非 -fmodules-ts) 就把
@@ -8848,7 +8848,7 @@ impl<'a> CppParser<'a> {
                     | TokKind::KwAuto,
                 text,
                 ..
-            }) => Some(text.clone()),
+            }) => Some(text.clone().to_string()),
             CppTok::Kw(CppKw::Class, _) => Some("class".to_string()),
             _ => None,
         }
@@ -10073,7 +10073,7 @@ impl<'a> CppParser<'a> {
                         self.unget_one_char(CppTok::C(Tok {
                             kind: TokKind::Gt,
                             span: tok.span(),
-                            text: ">".to_string(),
+                            text: ">".to_string().into(),
                         }));
                     }
                 },
@@ -11744,9 +11744,9 @@ impl<'a> CppParser<'a> {
                     // (避免 `ostream& cout();` 这种自由函数被误判)
                     // 引用成员 `T& m_;` 保留类型 T (不再丢失为占位)
                     let ty_text = if let Some(CppTok::C(Tok { text, .. })) = &self.peek {
-                        text.clone()
+                        *text
                     } else {
-                        String::new()
+                        String::new().into()
                     };
                     // D311: 这一支原先只认 `&`。`Widget&& rref;` 于是既不走引用成员
                     // 那条路, 也没有 `&&` 臂, 直接落到本函数末尾的
@@ -11787,12 +11787,12 @@ impl<'a> CppParser<'a> {
                                 ..
                             }))
                         ) {
-                            let ret = wrap(Box::new(MangleType::Class(ty_text)));
+                            let ret = wrap(Box::new(MangleType::Class(ty_text.to_string())));
                             // 无显式 `inline` 前缀 (本分支从返回类型起手), 隐式那一半
                             // 由 `parse_member_fn_after_ret` 自己按「有函数体」补。
                             return Ok(vec![self.parse_member_fn_after_ret(ret, false, false)?]);
                         }
-                        let name = text.clone();
+                        let name = *text;
                         self.bump();
                         // 默认初始化 0; lower 时引用降级为指针
                         if matches!(
@@ -11805,8 +11805,8 @@ impl<'a> CppParser<'a> {
                             self.bump();
                         }
                         return Ok(vec![CppDecl::MemberVar {
-                            ty: wrap(Box::new(MangleType::Class(ty_text))),
-                            name,
+                            ty: wrap(Box::new(MangleType::Class(ty_text.to_string()))),
+                            name: name.to_string(),
                             is_mutable: false,
                             is_volatile: false,
                             is_const: false,
@@ -12978,7 +12978,7 @@ impl<'a> CppParser<'a> {
                                     ..
                                 })) = self.peek_token_at(k)
                                 {
-                                    fp_name = Some(text);
+                                    fp_name = Some(text.to_string());
                                 }
                             }
                             // depth 跳过整组 `(...)`, 再 continue 处理尾随组.
@@ -13375,7 +13375,7 @@ impl<'a> CppParser<'a> {
             ..
         })) = &self.peek
         {
-            out = Some(text.clone());
+            out = Some(text.clone().to_string());
         }
         self.lex = saved_lex;
         self.peek = saved_peek;
@@ -13536,9 +13536,9 @@ impl<'a> CppParser<'a> {
             ..
         })) = &self.peek
         {
-            text.clone()
+            *text
         } else {
-            "_anon".to_string()
+            "_anon".to_string().into()
         };
         if let Some(CppTok::C(Tok {
             kind: TokKind::Ident,
@@ -13606,7 +13606,7 @@ impl<'a> CppParser<'a> {
             }
             self.bump();
             return Ok(CppDecl::Enum {
-                name,
+                name: name.to_string(),
                 scoped,
                 underlying,
                 variants: Vec::new(),
@@ -13683,7 +13683,7 @@ impl<'a> CppParser<'a> {
                     text,
                     ..
                 }) if cur_name.is_none() && depth == 1 => {
-                    cur_name = Some(text.clone());
+                    cur_name = Some(text.clone().to_string());
                     self.bump();
                 },
                 CppTok::C(Tok {
@@ -13753,7 +13753,7 @@ impl<'a> CppParser<'a> {
             }
         }
         Ok(CppDecl::Enum {
-            name,
+            name: name.to_string(),
             scoped,
             underlying,
             variants,
@@ -14287,9 +14287,9 @@ impl<'a> CppParser<'a> {
             ..
         })) = &self.peek
         {
-            let seg = text.clone();
+            let seg = *text;
             self.bump();
-            parts.push(self.attach_template_args_if_nested(seg));
+            parts.push(self.attach_template_args_if_nested(seg.to_string()));
             if !matches!(&self.peek, Some(CppTok::ColonColon(_))) {
                 break;
             }
@@ -15598,7 +15598,7 @@ impl<'a> CppParser<'a> {
                     kind: TokKind::Number,
                     text,
                     ..
-                })) => Some(text.clone()),
+                })) => Some(*text),
                 _ => None,
             };
             let spec = if let Some(text) = lit {
@@ -15610,7 +15610,7 @@ impl<'a> CppParser<'a> {
                     Err(_) => {
                         return Err(CppParseError::Unexpected(
                             "integer constant",
-                            text,
+                            text.to_string(),
                             self.span(),
                         ))
                     },
@@ -16774,7 +16774,7 @@ impl<'a> CppParser<'a> {
                     kind: TokKind::Ident,
                     text,
                     ..
-                })) => text.clone(),
+                })) => text.to_string(),
                 _ => return None,
             };
             self.bump();
@@ -16785,7 +16785,7 @@ impl<'a> CppParser<'a> {
                 seg = format!("{}<{}>", seg, args);
                 saw_template_id = true;
             }
-            parts.push(seg);
+            parts.push(seg.to_string());
             if matches!(&self.peek, Some(CppTok::ColonColon(_))) {
                 // `::~Cls::x` 不是合法的嵌套名说明符
                 if tilde {
@@ -17775,11 +17775,15 @@ impl<'a> CppParser<'a> {
             // 数字文本 -> 值走 [`crate::cpp::const_text`] 真源。旧实现先把文本
             // `take_while(hexdigit|x|X)` 截断再按 0x/十进制两支解析, 于是 `1'000`
             // 被截成 `1` (**静默错值**), `0b101` 与 `0o17` 则被拒。
-            let raw = text.clone();
+            let raw = *text;
             let v: i64 = crate::cpp::const_text::parse_integer_literal_text(&raw)
                 .map(|v| v as i64)
                 .ok_or_else(|| {
-                    CppParseError::Unexpected("non-type template argument", raw, self.span())
+                    CppParseError::Unexpected(
+                        "non-type template argument",
+                        raw.to_string(),
+                        self.span(),
+                    )
                 })?;
             self.bump();
             return Ok(MangleType::NonType(if neg { -v } else { v }));
@@ -18106,82 +18110,82 @@ impl<'a> CppParser<'a> {
             Some(CppTok::C(Tok {
                 kind: TokKind::KwAuto,
                 ..
-            })) => "auto".to_string(),
+            })) => "auto".into(),
             Some(CppTok::C(Tok {
                 kind: TokKind::KwVoid,
                 ..
-            })) => "void".to_string(),
+            })) => "void".into(),
             Some(CppTok::C(Tok {
                 kind: TokKind::KwBool,
                 ..
-            })) => "bool".to_string(),
+            })) => "bool".into(),
             Some(CppTok::C(Tok {
                 kind: TokKind::KwChar,
                 ..
-            })) => "char".to_string(),
+            })) => "char".into(),
             Some(CppTok::C(Tok {
                 kind: TokKind::KwShort,
                 ..
-            })) => "short".to_string(),
+            })) => "short".into(),
             Some(CppTok::C(Tok {
                 kind: TokKind::KwInt,
                 ..
-            })) => "int".to_string(),
+            })) => "int".into(),
             Some(CppTok::C(Tok {
                 kind: TokKind::KwLong,
                 ..
-            })) => "long".to_string(),
+            })) => "long".into(),
             Some(CppTok::C(Tok {
                 kind: TokKind::KwFloat,
                 ..
-            })) => "float".to_string(),
+            })) => "float".into(),
             Some(CppTok::C(Tok {
                 kind: TokKind::KwDouble,
                 ..
-            })) => "double".to_string(),
+            })) => "double".into(),
             Some(CppTok::C(Tok {
                 kind: TokKind::KwSigned,
                 ..
-            })) => "signed".to_string(),
+            })) => "signed".into(),
             Some(CppTok::C(Tok {
                 kind: TokKind::KwUnsigned,
                 ..
-            })) => "unsigned".to_string(),
+            })) => "unsigned".into(),
             Some(CppTok::C(Tok {
                 kind: TokKind::KwChar16,
                 ..
-            })) => "char16_t".to_string(),
+            })) => "char16_t".into(),
             Some(CppTok::C(Tok {
                 kind: TokKind::KwChar32,
                 ..
-            })) => "char32_t".to_string(),
+            })) => "char32_t".into(),
             Some(CppTok::C(Tok {
                 kind: TokKind::KwStruct,
                 ..
-            })) => "struct".to_string(),
+            })) => "struct".into(),
             // elaborated type specifier `class X` 参数/成员
             // (Cpp lexer 把 class 标为 Kw(Class), 非 C(Tok))
-            Some(CppTok::Kw(CppKw::Class, _)) => "class".to_string(),
+            Some(CppTok::Kw(CppKw::Class, _)) => "class".into(),
             Some(CppTok::C(Tok {
                 kind: TokKind::KwUnion,
                 ..
-            })) => "union".to_string(),
+            })) => "union".into(),
             Some(CppTok::C(Tok {
                 kind: TokKind::KwEnum,
                 ..
-            })) => "enum".to_string(),
+            })) => "enum".into(),
             Some(CppTok::C(Tok {
                 kind: TokKind::KwAtomic,
                 ..
-            })) => "atomic".to_string(),
+            })) => "atomic".into(),
             Some(CppTok::C(Tok {
                 kind: TokKind::KwInt128,
                 ..
-            })) => "__int128".to_string(),
+            })) => "__int128".into(),
             Some(CppTok::C(Tok {
                 kind: TokKind::KwUInt128,
                 ..
-            })) => "__uint128_t".to_string(),
+            })) => "__uint128_t".into(),
             _ => {
                 return Err(CppParseError::Unexpected(
                     "type",
@@ -18195,7 +18199,7 @@ impl<'a> CppParser<'a> {
         // D352: 加 `name_from_ident` 这道闸 —— nested-name-specifier 的每一段都必须是
         // 类名或命名空间名，所以名字取自内建/tag 关键字时 `::` 只能属于**后面的声明符**
         // (`friend void ::f(int*)`、`gcc/input.h:292` 的 `friend void ::gt_ggc_mx_…`)。
-        let mut full_name = name.clone();
+        let mut full_name = name.to_string();
         while name_from_ident && matches!(&self.peek, Some(CppTok::ColonColon(_))) {
             // M55: `::` 后必须是 ident 才属于类型名的一部分; 否则 (如类外析构
             // 定义 `Plain::~Plain()` 中的 `::~`) 不能先吃掉 `::` 再断开 —— 那会把
@@ -21654,7 +21658,7 @@ impl<'a> CppParser<'a> {
     /// 取一个字符串字面量并解码转义 (相邻字面量的拼接由调用方负责)。
     fn take_string_literal(&mut self) -> Result<String, CppParseError> {
         let text = match &self.peek {
-            Some(CppTok::C(Tok { text, .. })) => text.clone(),
+            Some(CppTok::C(Tok { text, .. })) => *text,
             _ => {
                 return Err(CppParseError::Unexpected(
                     "string literal",
@@ -23915,7 +23919,7 @@ impl<'a> CppParser<'a> {
                         kind: TokKind::Ident,
                         text,
                         ..
-                    })) => Some(text.clone()),
+                    })) => Some(*text),
                     _ => None,
                 };
                 let bare_expr = match bare_expr {
@@ -25001,17 +25005,17 @@ impl<'a> CppParser<'a> {
             // u/l/ll 等后缀 (之前 text.parse::<i64>() 只支持十进制, 其余全变 0).
             // 整/浮分类走 const_text 真源 (见 [`crate::cpp::const_text::is_floating_literal_text`])
             if crate::cpp::const_text::is_floating_literal_text(text) {
-                let t = text.clone();
+                let t = *text;
                 self.bump();
-                return Ok(CppExpr::FloatLit(t));
+                return Ok(CppExpr::FloatLit(t.to_string()));
             }
-            let lit_text = text.clone();
+            let lit_text = *text;
             // 真源解不出整数文本 = 分类/词法不一致, 必须**可见** (D61): 旧形状是
             // `parse_int_text(..)` 里 `unwrap_or(0)`, 把任何数字缺陷都伪装成一次成功编译。
             let Some(v) = parse_int_text(&lit_text) else {
                 return Err(CppParseError::Unexpected(
                     "malformed integer literal",
-                    lit_text,
+                    lit_text.to_string(),
                     self.span(),
                 ));
             };
@@ -25456,7 +25460,7 @@ impl<'a> CppParser<'a> {
             if matches!(&self.peek_token_at(1), Some(CppTok::ColonColon(_))) {
                 // 模板实例 typedef 别名 `alias::member` -> TplStaticAccess
                 if let Some(CppTok::C(Tok { text, .. })) = &self.peek {
-                    if let Some((tname, targs)) = self.typedef_alias.get(text).cloned() {
+                    if let Some((tname, targs)) = self.typedef_alias.get(text.as_str()).cloned() {
                         self.bump(); // alias
                         self.bump(); // ::
                         let member = self.expect_ident()?;
@@ -25474,7 +25478,7 @@ impl<'a> CppParser<'a> {
                 // [`Self::finish_qualified_name_as_expr`] 这**一个**出口。
                 return self.finish_qualified_name_as_expr(parts);
             }
-            let name = text.clone();
+            let name = *text;
             self.bump();
             // 模板实例化: Name<...> (须与比较 a < b 区分)
             if matches!(
@@ -25507,9 +25511,12 @@ impl<'a> CppParser<'a> {
                 if matches!(&self.peek, Some(CppTok::ColonColon(_))) && !split_close {
                     self.bump(); // ::
                     let member = self.expect_ident()?;
-                    return self.finish_tpl_static_access_chain(name, targs, member);
+                    return self.finish_tpl_static_access_chain(name.to_string(), targs, member);
                 }
-                return Ok(CppExpr::TemplateIdent { name, args: targs });
+                return Ok(CppExpr::TemplateIdent {
+                    name: name.to_string(),
+                    args: targs,
+                });
             }
             if std::env::var("DCC_IDENT_DEBUG").is_ok()
                 && (name == "signop" || name == "static_assert")
@@ -25838,7 +25845,7 @@ impl<'a> CppParser<'a> {
                         ..
                     })) = &self.peek.clone()
                     {
-                        let n = text.clone();
+                        let n = *text;
                         self.bump();
                         // D561: `[x = expr]` —— 同 `[&x = expr]`, 交 sema 拒绝。
                         if matches!(
@@ -25850,9 +25857,9 @@ impl<'a> CppParser<'a> {
                         ) {
                             self.bump();
                             let init = self.parse_expr()?;
-                            captures.push(Capture::Init(n, Box::new(init), false));
+                            captures.push(Capture::Init(n.to_string(), Box::new(init), false));
                         } else {
-                            captures.push(Capture::ByVal(n));
+                            captures.push(Capture::ByVal(n.to_string()));
                         }
                     }
                     if matches!(
@@ -26631,7 +26638,7 @@ impl<'a> CppParser<'a> {
             ..
         })) = &before_lt
         {
-            let name = text.clone();
+            let name = *text;
             known_type = self.is_known_type_name(&name);
         }
         let end = self.balanced_template_args_end(i)?;
@@ -26952,7 +26959,7 @@ impl<'a> CppParser<'a> {
                 ..
             })) = first.as_ref()
             {
-                let name = text.clone();
+                let name = *text;
                 first_is_known_type = self.is_known_type_name(&name);
             }
             // `auto` / `decltype(...)` 后的 `{` 也是初始化符 (`auto x{5};`)
@@ -30884,7 +30891,7 @@ fn tok_text(t: &CppTok) -> String {
                 }
                 .to_string()
             } else {
-                text.clone()
+                text.clone().to_string()
             }
         },
         CppTok::Kw(kw, _) => kw.as_str().to_string(),

@@ -24,6 +24,11 @@ panic           = "abort"
 opt-level = 0
 debug     = true
 
+# `cargo test` 同时用这个档位构建被测的 dcc：-O0 时全量测试要半小时，-O2 约 3.5 分钟。
+# 只影响 test 目标，`cargo build` 的 debug 产物仍是 -O0。
+[profile.test]
+opt-level = 2
+
 [dependencies]
 elf          = "0.8"
 anyhow       = "1"

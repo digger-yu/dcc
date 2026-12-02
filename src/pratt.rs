@@ -110,7 +110,7 @@ impl PrattParser {
             EOF_SLOT.get_or_init(|| Tok {
                 kind: TokKind::Eof,
                 span: Span::point("", 0, 0),
-                text: String::new(),
+                text: String::new().into(),
             })
         })
     }
@@ -124,7 +124,7 @@ impl PrattParser {
             Tok {
                 kind: TokKind::Eof,
                 span: Span::point("", 0, 0),
-                text: String::new(),
+                text: String::new().into(),
             }
         }
     }
@@ -280,9 +280,9 @@ impl PrattParser {
 
     /// 标识符 nud.
     fn nud_ident(&mut self, tok: Tok) -> ast::Expr {
-        let name = tok.text.clone();
+        let name = tok.text;
         let id = Ident {
-            name: name.into(),
+            name,
             span: tok.span.clone(),
         };
         Expr::Ident {
@@ -616,7 +616,7 @@ impl PrattParser {
             return Err(());
         }
         let id = Ident {
-            name: field_tok.text.clone().into(),
+            name: field_tok.text,
             span: field_tok.span.clone(),
         };
         let is_arrow = op_tok.kind == TokKind::Arrow;

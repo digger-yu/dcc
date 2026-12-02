@@ -1804,7 +1804,9 @@ fn d790_typedef_alignment_has_one_writer_and_one_reader() {
         "D790: the attribute after the typedef name must be recorded"
     );
     assert!(
-        s.contains("let d790_align = self.typedef_alignments.get(&self.cur.text).copied();"),
+        s.contains(
+            "let d790_align = self.typedef_alignments.get(self.cur.text.as_str()).copied();"
+        ),
         "D790: the typedef-reference arm must read it back"
     );
     assert!(

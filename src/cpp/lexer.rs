@@ -482,7 +482,7 @@ impl<'a> CppLexer<'a> {
                 return Some(CppTok::C(Tok {
                     kind,
                     span,
-                    text: format!("\"{}\"", body),
+                    text: format!("\"{}\"", body).into(),
                 }));
             }
             if self.src[k] == b'\n' {
@@ -524,7 +524,7 @@ impl<'a> CppLexer<'a> {
                 return Some(CppTok::C(Tok {
                     kind: TokKind::Arrow,
                     span: self.mk_span(2),
-                    text: "->".to_string(),
+                    text: "->".to_string().into(),
                 }));
             }
             if n == b'-' {
@@ -533,7 +533,7 @@ impl<'a> CppLexer<'a> {
                 return Some(CppTok::C(Tok {
                     kind: TokKind::MinusMinus,
                     span: self.mk_span(2),
-                    text: "--".to_string(),
+                    text: "--".to_string().into(),
                 }));
             }
             if n == b'=' {
@@ -542,7 +542,7 @@ impl<'a> CppLexer<'a> {
                 return Some(CppTok::C(Tok {
                     kind: TokKind::MinusEq,
                     span: self.mk_span(2),
-                    text: "-=".to_string(),
+                    text: "-=".to_string().into(),
                 }));
             }
         }
@@ -554,7 +554,7 @@ impl<'a> CppLexer<'a> {
                 return Some(CppTok::C(Tok {
                     kind: TokKind::PlusPlus,
                     span: self.mk_span(2),
-                    text: "++".to_string(),
+                    text: "++".to_string().into(),
                 }));
             }
             if n == b'=' {
@@ -563,7 +563,7 @@ impl<'a> CppLexer<'a> {
                 return Some(CppTok::C(Tok {
                     kind: TokKind::PlusEq,
                     span: self.mk_span(2),
-                    text: "+=".to_string(),
+                    text: "+=".to_string().into(),
                 }));
             }
         }
@@ -576,13 +576,13 @@ impl<'a> CppLexer<'a> {
                 return Some(CppTok::C(Tok {
                     kind: TokKind::ShlEq,
                     span: self.mk_span(3),
-                    text: "<<=".to_string(),
+                    text: "<<=".to_string().into(),
                 }));
             }
             return Some(CppTok::C(Tok {
                 kind: TokKind::Shl,
                 span: self.mk_span(2),
-                text: "<<".to_string(),
+                text: "<<".to_string().into(),
             }));
         }
         if b == b'>' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'>' {
@@ -594,13 +594,13 @@ impl<'a> CppLexer<'a> {
                 return Some(CppTok::C(Tok {
                     kind: TokKind::ShrEq,
                     span: self.mk_span(3),
-                    text: ">>=".to_string(),
+                    text: ">>=".to_string().into(),
                 }));
             }
             return Some(CppTok::C(Tok {
                 kind: TokKind::Shr,
                 span: self.mk_span(2),
-                text: ">>".to_string(),
+                text: ">>".to_string().into(),
             }));
         }
         if b == b'=' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'=' {
@@ -609,7 +609,7 @@ impl<'a> CppLexer<'a> {
             return Some(CppTok::C(Tok {
                 kind: TokKind::EqEq,
                 span: self.mk_span(2),
-                text: "==".to_string(),
+                text: "==".to_string().into(),
             }));
         }
         if b == b'!' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'=' {
@@ -618,7 +618,7 @@ impl<'a> CppLexer<'a> {
             return Some(CppTok::C(Tok {
                 kind: TokKind::Ne,
                 span: self.mk_span(2),
-                text: "!=".to_string(),
+                text: "!=".to_string().into(),
             }));
         }
         if b == b'<' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'=' {
@@ -627,7 +627,7 @@ impl<'a> CppLexer<'a> {
             return Some(CppTok::C(Tok {
                 kind: TokKind::Le,
                 span: self.mk_span(2),
-                text: "<=".to_string(),
+                text: "<=".to_string().into(),
             }));
         }
         if b == b'>' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'=' {
@@ -636,7 +636,7 @@ impl<'a> CppLexer<'a> {
             return Some(CppTok::C(Tok {
                 kind: TokKind::Ge,
                 span: self.mk_span(2),
-                text: ">=".to_string(),
+                text: ">=".to_string().into(),
             }));
         }
         if b == b'&' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'&' {
@@ -645,7 +645,7 @@ impl<'a> CppLexer<'a> {
             return Some(CppTok::C(Tok {
                 kind: TokKind::AndAnd,
                 span: self.mk_span(2),
-                text: "&&".to_string(),
+                text: "&&".to_string().into(),
             }));
         }
         if b == b'|' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'|' {
@@ -654,7 +654,7 @@ impl<'a> CppLexer<'a> {
             return Some(CppTok::C(Tok {
                 kind: TokKind::OrOr,
                 span: self.mk_span(2),
-                text: "||".to_string(),
+                text: "||".to_string().into(),
             }));
         }
         if b == b'*' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'=' {
@@ -663,7 +663,7 @@ impl<'a> CppLexer<'a> {
             return Some(CppTok::C(Tok {
                 kind: TokKind::StarEq,
                 span: self.mk_span(2),
-                text: "*=".to_string(),
+                text: "*=".to_string().into(),
             }));
         }
         if b == b'/' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'=' {
@@ -672,7 +672,7 @@ impl<'a> CppLexer<'a> {
             return Some(CppTok::C(Tok {
                 kind: TokKind::SlashEq,
                 span: self.mk_span(2),
-                text: "/=".to_string(),
+                text: "/=".to_string().into(),
             }));
         }
         if b == b'%' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'=' {
@@ -681,7 +681,7 @@ impl<'a> CppLexer<'a> {
             return Some(CppTok::C(Tok {
                 kind: TokKind::PercentEq,
                 span: self.mk_span(2),
-                text: "%=".to_string(),
+                text: "%=".to_string().into(),
             }));
         }
         if b == b'^' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'=' {
@@ -690,7 +690,7 @@ impl<'a> CppLexer<'a> {
             return Some(CppTok::C(Tok {
                 kind: TokKind::CaretEq,
                 span: self.mk_span(2),
-                text: "^=".to_string(),
+                text: "^=".to_string().into(),
             }));
         }
         if b == b'|' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'=' {
@@ -699,7 +699,7 @@ impl<'a> CppLexer<'a> {
             return Some(CppTok::C(Tok {
                 kind: TokKind::PipeEq,
                 span: self.mk_span(2),
-                text: "|=".to_string(),
+                text: "|=".to_string().into(),
             }));
         }
         if b == b'&' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'=' {
@@ -708,7 +708,7 @@ impl<'a> CppLexer<'a> {
             return Some(CppTok::C(Tok {
                 kind: TokKind::AmpEq,
                 span: self.mk_span(2),
-                text: "&=".to_string(),
+                text: "&=".to_string().into(),
             }));
         }
         if b == b'.' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'*' {
@@ -719,7 +719,7 @@ impl<'a> CppLexer<'a> {
             return Some(CppTok::C(Tok {
                 kind: TokKind::DotStar,
                 span: self.mk_span(2),
-                text: ".*".to_string(),
+                text: ".*".to_string().into(),
             }));
         }
         if b == b'.'
@@ -733,7 +733,7 @@ impl<'a> CppLexer<'a> {
             return Some(CppTok::C(Tok {
                 kind: TokKind::Ellipsis,
                 span: self.mk_span(3),
-                text: "...".to_string(),
+                text: "...".to_string().into(),
             }));
         }
         // D65: C++ 的宽 / Unicode 字面量前缀属于字面量本身。必须在标识符分支之前
@@ -821,7 +821,7 @@ impl<'a> CppLexer<'a> {
                     return Some(CppTok::C(Tok {
                         kind,
                         span: self.mk_span(token_len),
-                        text,
+                        text: text.into(),
                     }));
                 }
             }
@@ -845,14 +845,14 @@ impl<'a> CppLexer<'a> {
                 let tok = Tok {
                     kind,
                     span,
-                    text: s.to_string(),
+                    text: s.to_string().into(),
                 };
                 return Some(CppTok::C(tok));
             }
             let tok = Tok {
                 kind: TokKind::Ident,
                 span,
-                text: s.to_string(),
+                text: s.to_string().into(),
             };
             return Some(CppTok::C(tok));
         }
@@ -887,7 +887,8 @@ impl<'a> CppLexer<'a> {
                 span,
                 text: std::str::from_utf8(&self.src[start..self.pos])
                     .unwrap_or("")
-                    .to_string(),
+                    .to_string()
+                    .into(),
             };
             return Some(CppTok::C(tok));
         }
@@ -929,7 +930,8 @@ impl<'a> CppLexer<'a> {
                 span,
                 text: std::str::from_utf8(&self.src[start..self.pos])
                     .unwrap_or("")
-                    .to_string(),
+                    .to_string()
+                    .into(),
             };
             return Some(CppTok::C(tok));
         }
@@ -965,7 +967,7 @@ impl<'a> CppLexer<'a> {
         let tok = Tok {
             kind,
             span: self.mk_span(1),
-            text: (b as char).to_string(),
+            text: (b as char).to_string().into(),
         };
         Some(CppTok::C(tok))
     }
@@ -1262,7 +1264,7 @@ mod tests {
         let mut out = vec![];
         while let Some(t) = lx.next_tok() {
             match t {
-                CppTok::C(tok) => out.push((format!("{:?}", tok.kind), tok.text)),
+                CppTok::C(tok) => out.push((format!("{:?}", tok.kind), tok.text.to_string())),
                 other => out.push((format!("{other:?}"), String::new())),
             }
         }

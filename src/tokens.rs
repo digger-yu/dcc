@@ -4,6 +4,7 @@
 // 关键字采用排序表 + 二分查找识别 (O(log N) 比较, 替代长 match 链)。
 
 use crate::diagnostics::Span;
+use crate::symbol::Sym;
 
 /// 关键字查找表 (按字符串排序, 供二分查找使用)
 const KEYWORD_TABLE: &[(&str, TokKind)] = &[
@@ -176,7 +177,13 @@ mod char_class {
 pub struct Tok {
     pub kind: TokKind,
     pub span: Span,
-    pub text: String, // 原始文本(关键字/标识符/数字/字符串存原始,符号存 1 字节)
+    /// 原始文本（关键字/标识符/数字/字符串存原文，符号存 1 字节）。
+    ///
+    /// 驻留成 `Sym`：token 文本在源码里重复率极高（括号、分号、关键字），
+    /// 每枚 `String` 都是一次 ≤16 B 的小分配；而解析器的回溯
+    /// （`save_parse_state`/`restore_parse_state`）会成对克隆 `cur`/`peek`。
+    /// 换成 `Sym` 后 `Tok` 成为 `Copy`，克隆与回溯都不再分配。
+    pub text: Sym,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -596,7 +603,7 @@ impl<'a> Lexer<'a> {
                         col,
                         len: (self.pos - start) as u32,
                     },
-                    text,
+                    text: text.into(),
                 };
             }
             // L'...' wide char literal
@@ -635,7 +642,7 @@ impl<'a> Lexer<'a> {
                         col,
                         len: (self.pos - start) as u32,
                     },
-                    text,
+                    text: text.into(),
                 };
             }
             // u"..." char16_t string literal
@@ -674,7 +681,7 @@ impl<'a> Lexer<'a> {
                         col,
                         len: (self.pos - start) as u32,
                     },
-                    text,
+                    text: text.into(),
                 };
             }
             // u'...' char16_t char literal
@@ -713,7 +720,7 @@ impl<'a> Lexer<'a> {
                         col,
                         len: (self.pos - start) as u32,
                     },
-                    text,
+                    text: text.into(),
                 };
             }
             // U"..." char32_t string literal
@@ -752,7 +759,7 @@ impl<'a> Lexer<'a> {
                         col,
                         len: (self.pos - start) as u32,
                     },
-                    text,
+                    text: text.into(),
                 };
             }
             // U'...' char32_t char literal
@@ -791,7 +798,7 @@ impl<'a> Lexer<'a> {
                         col,
                         len: (self.pos - start) as u32,
                     },
-                    text,
+                    text: text.into(),
                 };
             }
             return Tok {
@@ -802,7 +809,7 @@ impl<'a> Lexer<'a> {
                     col,
                     len: (self.pos - start) as u32,
                 },
-                text,
+                text: text.into(),
             };
         }
         // 数字
@@ -992,7 +999,7 @@ impl<'a> Lexer<'a> {
                     col,
                     len: (self.pos - start) as u32,
                 },
-                text,
+                text: text.into(),
             };
         }
         // 字符串
@@ -1031,7 +1038,7 @@ impl<'a> Lexer<'a> {
                     col,
                     len: (self.pos - start) as u32,
                 },
-                text,
+                text: text.into(),
             };
         }
         if b == b'\'' {
@@ -1065,7 +1072,7 @@ impl<'a> Lexer<'a> {
                     col,
                     len: (self.pos - start) as u32,
                 },
-                text,
+                text: text.into(),
             };
         }
         // 符号
@@ -1271,7 +1278,9 @@ impl<'a> Lexer<'a> {
                         col,
                         len: (self.pos - start) as u32,
                     },
-                    text: String::from_utf8_lossy(&self.src[start..self.pos]).into_owned(),
+                    text: String::from_utf8_lossy(&self.src[start..self.pos])
+                        .into_owned()
+                        .into(),
                 };
             },
         };
@@ -1286,7 +1295,7 @@ impl<'a> Lexer<'a> {
                 col,
                 len,
             },
-            text,
+            text: text.into(),
         }
     }
 }
