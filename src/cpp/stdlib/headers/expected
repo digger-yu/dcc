@@ -60,7 +60,7 @@ namespace std {
     
     // D182 (ODR): 命名空间作用域的**定义**必须写 `inline`, 否则 [dcl.fct]/5 让它
     // 是外部链接强符号, 每个包含本头的 TU 各发一份 -> 两只 TU 相链即重定义
-    // (与 <cstring> 同一族, 取证见 docs/gcc_build_guide.md).
+    // (与 <cstring> 同一族, 取证见 docs/cpp_native_gcc_ledger_local.md 的 D182).
     inline expected_int_int make_unexpected(int err) {
         return expected_int_int(0, err);
     }

@@ -108,7 +108,7 @@ fn d418_residual_households_are_documented() {
 
 // D531 book (src/books/cpp_lower_ir.rs): `*(A + k) op= v` used to read correctly but drop
 // the write. The root is **not** the array-to-pointer decay site (two earlier
-// experiments there were both reverted, see docs/gcc_build_progress.md:16346).
+// experiments there were both reverted, see docs/cpp_native_gcc_ledger_local.md D531).
 //
 // Chain of custody, measured on `/root/dcc`'s x86_64 native backend:
 //   * HIR has no explicit [conv.array] node: `garr + 1` keeps the **array** type.

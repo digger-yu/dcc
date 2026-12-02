@@ -5077,7 +5077,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     ///    真源), 只求一次 —— 于是 `g()->m = c` 这类带副作用的左侧不会被二次求值
     ///    (本站矩阵 s16: g++ `A 3 B 1` / 修前 SIGSEGV);
     /// 2. 拷贝走后端已验证的「按地址整体拷贝」全宽 `Store` (本站实测 8 字节类、12 字节类、
-    ///    数组元素、自动存储对象四种目的全绿, 见 `docs/gcc_build_progress.md` 的 `D511` 节);
+    ///    数组元素、自动存储对象四种目的全绿, 见 `docs/cpp_native_gcc_ledger_local.md` 的 `D511` 节);
     ///    地址的**指型必须带上** —— `src/ssa/expr_rebuild.rs::store_pointee_ty` 按所指类型
     ///    定拷贝宽度, 交 `Ptr(void)` 会回退成 8 字节 (那里注释着的正是越界写邻位)。
     /// 3. 交回这枚地址: 使用点按 [`whole_assign_result_is_object_addr`] 的**同一**答案

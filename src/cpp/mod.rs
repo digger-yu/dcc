@@ -44,7 +44,7 @@
 //! 限制: C++ 前端在 阶段只支持 dcc 既有的 C 子集能直接
 //! 表达的特性 (struct-as-class, 成员函数, this 隐式形参化,
 //! 引用→指针退化). GCC 真实 bootstrap 会因模板/异常/虚函数
-//! 失败, 已在 docs/missing_features.md 与 docs/gcc_build_guide.md
+//! 失败, 已在 docs/missing_features.md 与 docs/cpp_native_gcc_ledger_local.md
 //! 中列明.
 #![allow(dead_code, unused_imports)]
 

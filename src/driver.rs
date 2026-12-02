@@ -2349,7 +2349,8 @@ fn bmf_search_dirs(cfg: &Config, input: &std::path::Path) -> Vec<PathBuf> {
 /// `.c`, 再 `Command::new($CC 或 "cc")` 交**宿主编译器**编成 `.o` (宿主 cc 非 0
 /// 退出时报 E0504 `C++ legacy backend host-cc failed`)。那等于"用 gcc 编译 dcc 的
 /// C++ 产物", 因此此前所有"legacy 编过"的证据都不构成后端能力
-/// (`docs/cpp_native_gcc_convergence_plan.md` §0.3 D1 / §3 Step 2)。
+/// (原收敛方案 §0.3 D1 / §3 Step 2，该文档已退役；结论见
+/// `docs/cpp_native_gcc_ledger_local.md` 的 D1)。
 ///
 /// 现在的分工:
 /// - 宿主 cc 调用、临时 `.c` 落地、`E0504`/`E0503`/`E0202` 那套代码整体删除,

@@ -1497,8 +1497,8 @@ pub mod cpu_isa {
     /// （`src/cpuid.rs` 不在此范围内，且单元判据 `table_agrees_with_host_detector` 只
     /// 列举两边都有的名字，拓不到上述三项）。
     /// 名字集合的参考编译器是**本机宿主 gcc（15.3.0）**，逐个实测
-    /// `__builtin_cpu_supports("<n>")` 能否编过（取数过程记在
-    /// `docs/wp_ifunc_real_fix.md`）。gcc 14 删掉了 Knights Mill 专属的
+    /// `__builtin_cpu_supports("<n>")` 能否编过（取数过程即本表与 gcc 实测）。
+    /// gcc 14 删掉了 Knights Mill 专属的
     /// `avx512er`/`avx512pf` 两个名字，本表跟着删（见 `FEATURES_TAIL` 里的注释）——
     /// 名字集必须跟着参考编译器走，否则「dcc 能编而 gcc 拒」这类不对称判据就抓不住。
     /// `clone_priority` 只对 cloneable 条目有意义（取值来自 gcc 13 实测的判定链）。
@@ -2398,8 +2398,8 @@ pub mod cpu_isa {
         pub rules: &'static [ClassRule],
     }
 
-    /// 分类表。逐条对应 `cpuinfo.h`（gcc 13.3 那份的行号记在
-    /// `docs/wp_ifunc_real_fix.md` 里）。型号**名**集合按本机宿主参考编译器
+    /// 分类表。逐条对应 gcc 13.3 那份 `cpuinfo.h`（行号以该版本源码为准）。
+    /// 型号**名**集合按本机宿主参考编译器
     /// （gcc 15.3.0）走：它删了什么名字，这里就删什么规则（`knl`/`knm` 已随之删除，
     /// 见 `CPU_IS_NAMES` 上面的说明），因为本表只描述「能被 `__builtin_cpu_is` 问到的
     /// 分类」；逐条的位号/顺序仍按 13.3 那份量出来的实测。
@@ -2997,7 +2997,7 @@ pub mod cpu_isa {
     ///
     /// 比较哪个槽来自 gcc 源码 `i386-common.cc` 的 `M_CPU_TYPE`/`M_CPU_SUBTYPE`/
     /// `M_VENDOR`，并用**本机 gcc 的反汇编交叉验证**（每个名字只发一条
-    /// `cmpl $imm, off(%rax)`；取数过程记在 `docs/wp_ifunc_real_fix.md`）。
+    /// `cmpl $imm, off(%rax)`；取数过程即本表与 gcc 实测）。
     ///
     /// 这里**没有** `knl`/`knm`，不是漏做：gcc 14 把 Knights Landing/Knights Mill 两个
     /// 型号名从对外名字表里删了（`cpuinfo.h` 连 family 6 的 `case 0x57`/`case 0x85` 一起
@@ -3804,8 +3804,8 @@ pub mod cpu_isa {
 
         /// 对外名字集必须与宿主参考编译器（本机 gcc 15.3.0）的**实测接受集**逐名字相等。
         ///
-        /// 这张预期名单是量出来的（`docs/wp_ifunc_real_fix.md` 记了 gcc 13.3 那份的
-        /// 取数过程；本轮换参考编译器时对每个候选名字在 gcc 15.3.0 上重量了一遍），
+        /// 这张预期名单是量出来的（gcc 13.3 那份的取数过程见该版本 `cpuinfo.h`；
+        /// 本轮换参考编译器时对每个候选名字在 gcc 15.3.0 上重量了一遍），
         /// 不是凭印象。gcc 14 起删掉了 Knights Landing/Knights Mill 的两个型号名
         /// `knl`/`knm`（`__builtin_cpu_is("knl")` → `parameter to builtin not valid`），
         /// 所以本表从 13.3 的 51 个变成 49 个；其余 49 个在 15.3 上仍逐个可编。

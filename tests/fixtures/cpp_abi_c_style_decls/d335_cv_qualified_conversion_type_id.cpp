@@ -21,7 +21,7 @@
 //     `OpaqueStmt`（g++ rc=0）；
 //   * `D349` 类类型的 `->` 走 `operator->` 重载：`rr->b` 报
 //     `dereference of non-pointer type [DIAG ty=Class(..)]` —— 非 const 的 `operator->()`
-//     同样报，所以与 cv 无关（`docs/gcc_build_progress.md` 早记过「刻意留下、响错不静默」，
+//     同样报，所以与 cv 无关（`docs/cpp_native_gcc_ledger_local.md` 的 D335 早记过「刻意留下、响错不静默」，
 //     但从未入台账）；
 //   * `D350` 用引用目标的转换重载初始化引用：`vrange &mut = vr;` 报
 //     `reference binding a class N object to M, which is not a base class of it` ——

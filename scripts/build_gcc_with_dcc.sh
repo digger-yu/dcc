@@ -563,5 +563,5 @@ log ""
 log "=== 结论: xgcc 尚未能由 dcc 完整编译 ==="
 log "阶段 A 的 genversion / 版本信息已全部由 dcc 编译并运行通过；"
 log "阶段 B 的阻塞清单见 $OUT/tu_results.tsv 与 $OUT/log/*.log。"
-log "本轮已修的 dcc 缺口与剩余限制见 docs/gcc_build_guide.md 的 2026-11-13 章节。"
+log "本轮已修的 dcc 缺口与剩余限制见 docs/cpp_native_gcc_ledger_local.md 与 docs/dcc_build_gcc_verify_report.md。"
 exit 2

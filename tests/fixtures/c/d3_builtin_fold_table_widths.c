@@ -97,7 +97,7 @@ int main(void) {
     // 变量实参那一档不许被当场折掉，交回普通调用路径（形状退回必须完整）。
     // 这一格按 `unsigned long` 的**普通变量**问（不是 `volatile`）。原先 `1ul << 变量`
     // 在 -O2/-O3 会把 64 位结果折成 0（🔴 `D630`，优化器自己的宽度账）；该格已按
-    // 实测复量闭合（见 `docs/gcc_build_progress.md` 末节），现在这两行是 `D630` 的
+    // 实测复量闭合（见 `docs/cpp_native_gcc_ledger_local.md` 的 `D630` 条），现在这两行是 `D630` 的
     // **正面回归判据**：折叠宽度必须来自 `binop_ty` (`const_eval::normalize_int_value`)，
     // `-O0`..`-O3` 四档与 gcc 逐值相同（`check_opt_equivalence.sh` 0 OPT-DIFF）。
     unsigned long shift = 40;

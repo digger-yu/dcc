@@ -14459,7 +14459,7 @@ impl Sema {
                 // 先驱动一次 pending 常量折叠（只填值、不动已有值，无静默错值风险），
                 // 再重试一次 —— 这样 `ns::s2<3>::value` 这类自指的编译期常量能在本路径
                 // 收敛（这是 GCC configure 的 C++14 探针 `test_variadic_templates` 挡住
-                // 的唯一一块，见 docs/gcc_build_guide.md 的 D176）。
+                // 的唯一一块，见 docs/cpp_native_gcc_ledger_local.md 的 D176）。
                 self.finish_pending_static_const_folds();
                 if let Some(v) = self.tpl_instance_constant_value(name, args, member) {
                     return Ok(
@@ -14473,7 +14473,7 @@ impl Sema {
                 // 里的成员函数**永远查不到** —— 常量 (`::value`) 因为上面那条折叠路径恰好
                 // 按实例类符号取值才活下来, 静态成员函数没有整数可折, 只能撞上
                 // `undeclared tpl static access: <member>`。
-                // 实测首错面 (`docs/gcc_build_progress.md` D269 普查): `gcc/is-a.h:213` 的
+                // 实测首错面: `gcc/is-a.h:213` 的
                 // `is_a_helper<T *>::test (p)` 与 `:208` 的 `is_a_helper<T *>::cast (...)`,
                 // 定义侧在 `gcc/gimple.h:968` 起 20+ 处 `is_a_helper <gassign *>::test`;
                 // 同一族还有 `gcc/wide-int.h:325` 的

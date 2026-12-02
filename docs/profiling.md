@@ -436,7 +436,7 @@ pub fn is_cold(&self, stack: &[String], threshold: u64) -> bool {
 未知 callstack 视为 0 < 任何 threshold，恒返回 `cold` (合理，
 因为没数据 = 不热 = 走 cold path)。
 
-### 5.4 测试
+### 5.6 测试
 
 `parse_minimal_memprofdata`，以及 `tests/profile.rs::cli_fmemprof_accepted`。
 
@@ -506,7 +506,9 @@ pub struct PerfRecord {
 
 Offloading：把一段代码 (通常是 `#pragma omp target` / `__global__`)
 编译成 host + device 两种 object，运行时由 host 调度到 device。
-dcc 当前没有完整 device codegen 后端，但 *接口* 与 *元数据* 完整：
+dcc 当前没有把任意 offload 区域完整降级到设备后端的通路（设备代码
+按固定 kernel 模板生成，见 7.5），但 *接口*、*元数据* 与 driver
+分发链路完整：
 
 * `OffloadConfig`：CLI 解析 `-fopenmp[=...]` / `-fcuda` / `-fhip` /
   `-fopenmp-targets=` / `--offload-arch=` 并校验值（非法 triple /
@@ -579,7 +581,7 @@ entries[]: kind u8 | func u16+bytes | file u16+bytes |
     （no-op）；W0313 不支持的构造被忽略——均带精确位置
 * `codegen` 在全部 6 个 arch 输出 `.dcc.offload` 节（PROGBITS, align 8）
 
-### 7.4b Device codegen (`device_codegen.rs`)
+### 7.5 Device codegen (`device_codegen.rs`)
 
 `generate_device_code(section)` 为每个 device triple 生成真实设备代码
 （不再是裸 `ret` / `s_endpgm` stub）：
@@ -596,7 +598,7 @@ entries[]: kind u8 | func u16+bytes | file u16+bytes |
   未知的 triple 写入 `result.errors`（不静默跳过）；空 triple 表示
   OpenMP host fallback，静默跳过。
 
-### 7.4c Runtime dispatch (`device_codegen.rs::OffloadRuntimeLoader`)
+### 7.6 Runtime dispatch (`device_codegen.rs::OffloadRuntimeLoader`)
 
 `check_runtime(triple)` 做真实 driver 探测：dlopen `libcuda.so.1` /
 `libamdhip64.so` 并调用 `cuInit(0)` / `hipInit(0)`，按结果返回
@@ -612,7 +614,7 @@ entries[]: kind u8 | func u16+bytes | file u16+bytes |
 * 未加载设备代码 / 符号缺失 / 调用失败均返回带原因的
   `KernelLaunchResult::Failed`
 
-### 7.5 Driver 链接实装 (`offload_driver_link.rs`)
+### 7.7 Driver 链接实装 (`offload_driver_link.rs`)
 
 `OffloadDriverLinker` 实装 CUDA/ROCm driver 链接:
 
@@ -630,7 +632,7 @@ entries[]: kind u8 | func u16+bytes | file u16+bytes |
 4. Fat binary 描述: host object + device objects + embedded runtimes
 5. Link script 渲染: shell 脚本输出，可直接执行
 
-### 7.6 测试
+### 7.8 测试
 
 单元：`src/profile/offload.rs` 6 个（json_roundtrip /
 binary_roundtrip / bad_magic / dedup / arch_to_triple_mapping /
@@ -689,19 +691,22 @@ runtime dispatch / topdown sum / offload json roundtrip。
 
 ## 9. 已知限制与后续工作
 
-* **AutoFDO / LBR / MemProf 权重不下发到 codegen**：数据结构 + parser
-  就绪，但 hot/cold 重排 / inliner hint / `__attribute__((malloc))`
-  属性注入等下游通路还在 backlog。
+* **权重只到函数级 hot/cold 投票**：PGO / AutoFDO / LBR / MemProf 经
+  `ProfileWeights::from_sources` 汇总成 `FuncDecl::is_hot` / `is_cold`，
+  codegen（`src/codegen/x86_64/codegen.rs`）据此落 `.text.hot` /
+  `.text.unlikely`；多源投票是简化模型，更细的 inline hint 与
+  `__attribute__((malloc))` 属性注入仍在 backlog。
 * **Offloading 需真实 GPU driver 才能端到端验证**：device codegen
   生成真实 PTX/AMDGCN kernel，runtime loader 已实装 driver 探测与
   kernel launch 分发（dlopen + cuInit/hipInit + cuLaunchKernel），
   但 CI 无 GPU 时只能验证到 "driver 不存在" / 分发路径可达。
 * **AArch64 / RISC-V profile 后端**：当前 PGO / GCOV 计数器仅在
   x86_64 上验证 layout，其它 arch 待补。
-* **.dcc.offload 二进制格式**：当前是 JSON，binary 序列化待定。
+* **`.dcc.offload` 节**：已按 7.3 的二进制布局落盘（`to_binary` /
+  `from_binary`），`to_json()` 只作诊断 / debug 输出，不是落盘格式。
 
 后续 milestone (M21+ 候选)：
-* AutoFDO 权重 → 函数布局 / inliner 提示
+* AutoFDO 权重 → inline hint（函数布局已落地，见 §3.1）
 * MemProf `is_cold` → `__attribute__((malloc))` 注入
 * MemProf malloc/free 插桩接入 driver（改写 malloc/free 调用）
 * AArch64 / RISC-V profile runtime helper

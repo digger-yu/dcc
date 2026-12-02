@@ -11,7 +11,7 @@
 // 命名空间作用域的定义既不是类内定义 (无隐式 inline) 也不是 static, 按
 // [dcl.fct]/5 是外部链接 + 强符号, 于是每个包含本头的 TU 各发一份,
 // 任何链接器都合不起来 (取证: gengenrtl.o + errors.o 相链 56 个重定义,
-// 见 docs/gcc_build_guide.md「D175 在 generator 层的量化实测」).
+// 见 docs/cpp_native_gcc_ledger_local.md 的 D182 站实测).
 // `inline` 同时给出模糊链接形状, 是 D175 (按 inline 发 STB_WEAK) 的判据入口.
 //
 // D183-2 (签名): `strcat` 返回 `char*`, 不是 `size_t`.

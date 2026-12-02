@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Step 0 — 把"现状"变成可重跑的事实 (方案 docs/cpp_native_gcc_convergence_plan.md §3 Step 0)。
+# Step 0 — 把"现状"变成可重跑的事实 (原 C++ native 收敛方案 §3 Step 0；
+# 该方案文档已退役, 结论见 docs/cpp_native_gcc_ledger_local.md)。
 #
 # 这个脚本做三件事, 顺序固定:
 #   1. 先构建再探测: 默认 `nice -n 10 cargo build --release -j2`, 并校验 target/release/dcc

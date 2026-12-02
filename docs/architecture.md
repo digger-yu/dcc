@@ -493,8 +493,9 @@ There is **no** per-backend `ARCHITECTURE.md` / `MODULES.md` / `ABI.md` /
 
 ### 退役计划文档的引用归口
 
-上游 `9542fa59`（"remove some doc"）删掉了本仓早期的「修复过程记录」类文档（`git log
---diff-filter=D` 逐个确认这五份都出自该提交）。代码与夹具注释里仍按 `§x.y` 编号引用它们，这些编号
+本仓早期的「修复过程记录」类文档已分批删除（`git log --diff-filter=D` 可逐个确认：
+`docs/wp_ifunc_real_fix.md` 出自 `9542fa59`，其余出自 `6e051b07` / `f0f184a2` 的合并提交）。
+代码与夹具注释里仍按 `§x.y` 编号引用它们，这些编号
 **继续有效**（它们是历史取证编号，不是待打开的链接），现存引用如下：
 
 | 已退役文档 | 仍引用它的位置 | 现在的权威 |
@@ -502,9 +503,11 @@ There is **no** per-backend `ARCHITECTURE.md` / `MODULES.md` / `ABI.md` /
 | `docs/ssa-pass-upgrade-plan.md` | `tests/fixtures/c/subobject_addr.c`、`c/decl_param_decay.c`、`opt/ssa_pipe_{chain,nested,rotation}.c`、`opt/ssa_regalloc_locals.c`、`tests/fixtures/c_xfail/README.md` 的 `§` 编号 | `docs/p12-physreg-spill-design.md`（其文档头已声明同一件事）+ 代码注释 |
 | `docs/backend_refactor_plan.md` | `src/codegen/shared/mini_asm.rs`（`§3.1`「行为 diff = 失败」） | 该处注释自身的判据，仍由 `make rex-hygiene` 守 |
 | `docs/longdouble_80bit_migration.md` | `tests/fixtures/c/va_arg_mix/ld80_namedparam_callee.c`、`tests/fixtures/c_xfail/README.md` | 结论已被 x87 80-bit 的 gcc 实测推翻，以夹具内实测读数为准 |
-| `docs/wp_ifunc_real_fix.md` | `tests/integration/c_attr_builtin.rs`、`c_link_debug.rs`、`attr_target_clones_selected.c`、`src/semantics.rs`、`src/codegen/x86_64/ifunc.rs` | `docs/missing_features.md` 的 IFUNC 行（该行自陈「历史与实测边界本行为准」） |
+| `docs/wp_ifunc_real_fix.md` | 无（2026-12-02 已把 `src/semantics.rs` 里 4 处「取数过程记在…」改指右列权威；本行原先登记的 `tests/integration/c_attr_builtin.rs`、`c_link_debug.rs`、`attr_target_clones_selected.c`、`src/codegen/x86_64/ifunc.rs` 实测并无该路径引用） | `docs/missing_features.md` 的 IFUNC 行（该行自陈「历史与实测边界本行为准」） |
 | `docs/cpp_test_naming_unification_plan.md` | `tests/fixtures/README.md` | 本文与 `docs/test_coverage.md` 索引 |
-| `docs/gcc_build_guide.md` | 仅剩代码注释：`src/cpp/mod.rs` 文件头注释、`src/cpp/sema.rs`（`D176`）；docs 侧已无引用 | `docs/dcc_build_gcc_verify_report.md`（GCC 15.3 构建验证）+ `docs/cpp_native_gcc_ledger_local.md` |
+| `docs/gcc_build_guide.md` | 无（2026-12-02 已把 `src/cpp/{mod,sema}.rs`、`src/cpp/stdlib/headers/{cstring,expected}`、`scripts/build_gcc_with_dcc.sh` 改指右列权威） | `docs/dcc_build_gcc_verify_report.md`（GCC 15.3 构建验证）+ `docs/cpp_native_gcc_ledger_local.md` |
+| `docs/gcc_build_progress.md` | 无（2026-12-02 已把台账、`src/cpp/{sema,lower_ir}.rs`、`src/books/cpp_lower_ir.rs`、3 个夹具注释改指右列权威） | `docs/cpp_native_gcc_ledger_local.md`（同一套 `D###` 编号）+ `docs/dcc_build_gcc_verify_report.md` |
+| `docs/cpp_native_gcc_convergence_plan.md` | 无（2026-12-02 已把 `src/driver.rs`、`src/cpp/legacy/mod.rs`、`scripts/cpp_native_feature_gap_report.sh` 改指右列权威） | `docs/cpp_native_gcc_ledger_local.md` 的 `D1` + 代码注释 |
 
 新增注释**不得**再指向这些文件；要引结论就引上表「现在的权威」那一列。
 
