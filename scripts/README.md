@@ -28,6 +28,7 @@
 | 脚本 | 用途 |
 |------|------|
 | `git-hooks/pre-commit` | 提交前闸门：`torture_test.sh all` 的 fail 必须为 0，否则拒绝提交。具体判据（五条 fail-closed 条件、限流默认值、日志位置）以脚本头注释为唯一真源，本表不重述 |
+| `test_stamp.sh` | 给钩子里的 `cargo test --release` 做结论复用：按「工作区全部文件内容 + rustc/cargo 版本 + `RUSTFLAGS`/`CARGO_TARGET_DIR`/`RUSTC_WRAPPER` + 门禁命令」算指纹，相同就不重跑。`run` 真跑并记录，`check` 命中静默返回 0，`clear` 删戳记，`PRECOMMIT_NO_TEST_CACHE=1` 强制真跑。换命令（`DCC_TEST_GATE_CMD`）会算进指纹，因此伪造不出真实门禁的戳记 |
 | `install_git_hooks.sh` | 把上面那个钩子复制到 `.git/hooks/`（`make hooks`）；只复制不改任何 git 配置，内容不同时默认不覆盖，`--force` 才先备份再覆盖 |
 
 ## 产物级不变量（`make opt-eq` / `rex-hygiene` / `golden-cross` / `pipe-structure` / `disasm-cov`，及 CI）

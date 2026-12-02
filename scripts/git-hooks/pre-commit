@@ -44,10 +44,16 @@ if ! cargo clippy --all-targets -- -D warnings >"$CLIPPY_LOG" 2>&1; then
     fail "cargo clippy 未通过，见 $CLIPPY_LOG"
 fi
 
-if ! cargo test --release >"$TEST_LOG" 2>&1; then
-    grep -E '^(failures:|test result: FAILED)' -A 8 "$TEST_LOG" | head -40 >&2
-    tail -10 "$TEST_LOG" >&2
-    fail "cargo test --release 有失败项，见 $TEST_LOG"
+# 全量测试这一步按「工作区内容 + 工具链 + 命令」复用：提交前已经跑过同一个
+# 门禁命令、且之后没再改过代码，就不重复跑。
+if bash scripts/test_stamp.sh check >"$LOG_DIR/precommit-teststamp.log" 2>&1; then
+    echo "pre-commit: 复用已有的 cargo test --release 结论（工作区内容未变）"
+else
+    if ! bash scripts/test_stamp.sh run >"$TEST_LOG" 2>&1; then
+        grep -E '^(failures:|test result: FAILED)' -A 8 "$TEST_LOG" | head -40 >&2
+        tail -10 "$TEST_LOG" >&2
+        fail "cargo test --release 有失败项，见 $TEST_LOG"
+    fi
 fi
 
 CACHE_VERSION=1
