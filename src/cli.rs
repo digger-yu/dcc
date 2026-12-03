@@ -405,6 +405,12 @@ pub enum StdMode {
     Gnu11,
     Gnu17,
     Gnu23, // GNU 扩展
+    /// C2Y 草案（N3xxx）。与 C23 同语法基线 + 已落地的草案特性；
+    /// 独立成档而不是折成 C23：`__STDC_VERSION__`、`as_str()` 与将来
+    /// 「C2Y 才有的语法」都要能单独问。
+    C2Y,
+    /// GNU C2Y（GNU 扩展 + C2Y）。
+    GnuC2Y,
     Cpp11,
     Cpp14,
     Cpp17,
@@ -437,7 +443,7 @@ impl StdMode {
     /// 🔴 `D919` 档位旗的唯一分配处（一枚旗一处分配；C++ 一族不走本问 ⇒ 一律 `Fold`）。
     pub fn ret_qual_fold(self) -> RetQualFold {
         match self {
-            StdMode::C23 | StdMode::Gnu23 => RetQualFold::Fold,
+            StdMode::C23 | StdMode::Gnu23 | StdMode::C2Y | StdMode::GnuC2Y => RetQualFold::Fold,
             StdMode::C11 | StdMode::Gnu11 | StdMode::C17 | StdMode::Gnu17 => {
                 RetQualFold::KeepAtomic
             },
@@ -458,6 +464,8 @@ impl StdMode {
             StdMode::Gnu17 => "gnu17",
             StdMode::C23 => "c23",
             StdMode::Gnu23 => "gnu23",
+            StdMode::C2Y => "c2y",
+            StdMode::GnuC2Y => "gnu2y",
             StdMode::Cpp11 => "c++11",
             StdMode::Cpp14 => "c++14",
             StdMode::Cpp17 => "c++17",
@@ -2617,10 +2625,10 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             "-std=iso9899:2017" => std = StdMode::C17,
             "-std=c23" => std = StdMode::C23,
             "-std=c2x" => std = StdMode::C23, // c2x = c23 别名
-            // GCC 14 起用 c2y 称呼下一个标准 (尚在草案, 核心语义是 C23 超集);
-            // dcc 无独立 C2y 模式, 按 C23 处理 —— 否则 gcc-dg 里
-            // `dg-options "-std=c2y"` 的用例会被 driver 直接拒掉 (bitint-132)。
-            "-std=c2y" => std = StdMode::C23,
+            // GCC 14 起用 c2y 称呼下一个标准（草案，C23 超集）。独立成档：
+            // 语法基线同 C23，`__STDC_VERSION__`/`as_str()` 单独取值，将来
+            // 草案专属语法有地方挂。语义面暂时与 C23 相同。
+            "-std=c2y" => std = StdMode::C2Y,
             "-std=iso9899:2024" => std = StdMode::C23,
             "-std=gnu89" => std = StdMode::Gnu89,
             "-std=gnu90" => std = StdMode::Gnu89, // gnu90 = gnu89 别名
@@ -2630,7 +2638,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             "-std=gnu18" => std = StdMode::Gnu17, // gnu18 = gnu17 别名
             "-std=gnu23" => std = StdMode::Gnu23,
             "-std=gnu2x" => std = StdMode::Gnu23, // gnu2x = gnu23 别名
-            "-std=gnu2y" => std = StdMode::Gnu23, // 同上, c2y 家族按 C23 处理
+            "-std=gnu2y" => std = StdMode::GnuC2Y, // GNU 变体，语义同 C2Y
             // C++ 标准模式
             // `-std=c++98`（内核 `usr/include/Makefile` 的 UAPI 头 C++ 兼容性
             // 自检）没有更老的 C++ 模式可用，按 C++11 解析：C++98 语料在
@@ -3635,8 +3643,10 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             sse,
             kernel_code_model,
             auto_var_init_zero,
-            fp_int_builtin_inexact: fp_int_builtin_inexact
-                .unwrap_or(!matches!(std, StdMode::C23 | StdMode::Gnu23)),
+            fp_int_builtin_inexact: fp_int_builtin_inexact.unwrap_or(!matches!(
+                std,
+                StdMode::C23 | StdMode::Gnu23 | StdMode::C2Y | StdMode::GnuC2Y
+            )),
             stack_protector,
             stack_protector_strong,
             unwind_tables,
@@ -3785,8 +3795,10 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             sse,
             kernel_code_model,
             auto_var_init_zero,
-            fp_int_builtin_inexact: fp_int_builtin_inexact
-                .unwrap_or(!matches!(std, StdMode::C23 | StdMode::Gnu23)),
+            fp_int_builtin_inexact: fp_int_builtin_inexact.unwrap_or(!matches!(
+                std,
+                StdMode::C23 | StdMode::Gnu23 | StdMode::C2Y | StdMode::GnuC2Y
+            )),
             stack_protector,
             stack_protector_strong,
             unwind_tables,
@@ -4018,6 +4030,10 @@ mod tests {
             ("-std=gnu2x", "gnu23"),
             ("-std=c23", "c23"),
             ("-std=gnu23", "gnu23"),
+            // C2Y 是独立档：别名不许再折成 C23（否则 `-std=c2y` 与 `-std=c23`
+            // 在 `as_str()` / `__STDC_VERSION__` 上不可区分）
+            ("-std=c2y", "c2y"),
+            ("-std=gnu2y", "gnu2y"),
         ] {
             let cfg = parse(&argv(&[flag, "-c", "t.c"])).expect("显式档要能解析");
             assert_eq!(cfg.std.as_str(), want, "D813: 显式 {flag} 那一支不许被带歪");

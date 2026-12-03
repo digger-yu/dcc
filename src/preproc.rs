@@ -333,6 +333,14 @@ pub struct Preprocessor {
     cur_source_line: Option<String>,
     /// `#pragma omp ...` 指令收集: (源文件, 源行号, 指令文本)
     openmp_pragmas: Vec<(String, u32, String)>,
+    /// `#pragma GCC push_options` 的选项栈。
+    ///
+    /// dcc 没有函数级优化/ISA 选项状态（`#pragma GCC optimize` / `target` 的语义
+    /// 面本就缺，见 `docs/missing_features.md`），所以这里只做语义安全的
+    /// 「成对接受 + 记账」：push 记下该处写下的选项文本，pop 弹出。留一栈是为了
+    /// 将来把 `optimize`/`target` 接到函数级上下文时不必再改结构。
+    /// 不配对的 pop 静默忽略（gcc 只发 warning，不阻断编译）。
+    gcc_option_stack: Vec<String>,
     /// 已读入的 include 依赖: (canonical path, content hash)。
     /// 汇编模式: 若主文件为 .S/.s, 预处理时保留续接行的换行符,
     /// 使 GAS .macro 体内的语句边界不被合并到单行.
@@ -948,6 +956,7 @@ pub fn preprocess(
         charset: "UTF-8".to_string(),
         cur_source_line: None,
         openmp_pragmas: Vec::new(),
+        gcc_option_stack: Vec::new(),
         dep_hashes: Vec::new(),
         dep_fresh_memo: RefCell::new(HashMap::default()),
         deps_seen: RefCell::new(HashSet::default()),
@@ -1106,7 +1115,9 @@ pub fn preprocess(
         StdMode::C99 | StdMode::Gnu99 => Some("199901"),
         StdMode::C11 | StdMode::Gnu11 => Some("201112"),
         StdMode::C17 | StdMode::Gnu17 => Some("201710"),
-        StdMode::C23 | StdMode::Gnu23 => Some("202312L"),
+        // C2Y 仍是草案：与 C23 同值（宿主 gcc 15 对 `-std=c2y` 也只给
+        // 202311L 这一档，没有更新的数可报）。
+        StdMode::C23 | StdMode::Gnu23 | StdMode::C2Y | StdMode::GnuC2Y => Some("202312L"),
         // C++ 模式不定义 __STDC_VERSION__
         _ => None,
     };
@@ -1124,7 +1135,7 @@ pub fn preprocess(
     // C23 档还与关键字打架。按宿主四档实测整段撤掉（`.work_tmp/st_d801/b_pre_*.jsonl`）；
     // 需要这两枚头的程序由源码自己 `#include`，本站不替它定义。
     // C23 字节序宏 (C23 7.1.1): 仅 C23 模式定义; 根据 target 字节序设置
-    if matches!(std_mode, StdMode::C23 | StdMode::Gnu23) {
+    if matches!(std_mode, StdMode::C23 | StdMode::Gnu23 | StdMode::C2Y | StdMode::GnuC2Y) {
         pp.define_builtin("__STDC_ENDIAN_LITTLE__", "1234");
         pp.define_builtin("__STDC_ENDIAN_BIG__", "4321");
         if is_big_endian {
@@ -3687,6 +3698,27 @@ impl Preprocessor {
                         self.weak_symbols.insert(name.to_string());
                     }
                 }
+            } else if pragma_text == "GCC ivdep" {
+                // `#pragma GCC ivdep`: 断言下一循环无跨迭代依赖。它唯一的效果是给
+                // loop->safelen 一个提示，供向量化器放宽依赖检查；dcc 没有向量化器
+                // （见 missing_features.md 的「优化器」行）⇒ 合法 no-op。
+                // 不接受这一条会让 `-Wunknown-pragmas` 语境下丢一行诊断，故显式吃掉。
+            } else if pragma_text.strip_prefix("GCC unroll").is_some() {
+                // `#pragma GCC unroll N` / `#pragma GCC unroll (N)` / 裸 `#pragma GCC
+                // unroll`: 循环展开提示。展开器是 codegen 的事，前端只登记指令，与
+                // `#pragma unroll` / `#pragma simd` 同一条收集通道。
+                self.openmp_pragmas
+                    .push((self.file.clone(), line_no, pragma_text.to_string()));
+            } else if let Some(rest) = pragma_text.strip_prefix("GCC push_options") {
+                // `#pragma GCC push_options [optimize("O2") target("sse4.2") ...]`
+                // 把「当前选项状态」压栈。dcc 的选项状态恒为空（没有函数级
+                // optimize/target 语义），所以压入的就是这一行写下的文本，供将来
+                // 接上函数级上下文时取用；现在只保证配对不错位。
+                self.gcc_option_stack.push(rest.trim().to_string());
+            } else if pragma_text == "GCC pop_options" {
+                // 与 push_options 配对的出栈。空栈时静默忽略（gcc 的
+                // "pragma GCC pop_options without prior push_options" 只是 warning）。
+                self.gcc_option_stack.pop();
             } else if let Some(rest) = pragma_text.strip_prefix("STDC") {
                 // #pragma STDC FENV_ACCESS ON/OFF/DEFAULT
                 // #pragma STDC FP_CONTRACT ON/OFF/DEFAULT
@@ -13849,6 +13881,59 @@ int ok = 1;\n";
             e0210_count, 1,
             "expected 1 E0210 for poisoned printf, got {}: {:?}",
             e0210_count, out.diags
+        );
+    }
+
+    /// `#pragma GCC ivdep` / `push_options` / `pop_options` / `unroll` 四条
+    /// 必须被**接受**：不出诊断、不改变输出文本，且 `unroll` 落进指令收集表。
+    /// 未配对/多配对的 pop 也不许报错（gcc 只 warning）。
+    #[test]
+    fn gcc_ivdep_and_option_stack_pragmas_are_accepted() {
+        let out = preprocess(
+            b"#pragma GCC ivdep\n\
+             #pragma GCC push_options\n\
+             #pragma GCC push_options optimize(\"O2\")\n\
+             #pragma GCC pop_options\n\
+             #pragma GCC pop_options\n\
+             #pragma GCC pop_options\n\
+             #pragma GCC unroll 4\n\
+             int f(void) { return 0; }\n",
+            "gcc-opt-pragmas.c",
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            StdMode::Gnu11,
+            &[],
+            false,
+            &PchOptions::default(),
+            false,
+            false,
+            &x86_target(),
+            &[],
+            128,
+            false,
+            false, // warn_undef
+            false, // undef_builtins
+            0,     // opt_level
+        );
+        assert!(out.diags.is_empty(), "option-stack pragmas must be silent, got {:?}", out.diags);
+        assert!(
+            out.text.contains("int f(void)"),
+            "pragma lines must not eat source: {}",
+            out.text
+        );
+        let unroll: Vec<&str> = out
+            .openmp_pragmas
+            .iter()
+            .map(|(_, _, t)| t.as_str())
+            .collect();
+        assert_eq!(
+            unroll,
+            vec!["GCC unroll 4"],
+            "only `GCC unroll` is a hint directive; got {:?}",
+            unroll
         );
     }
 
