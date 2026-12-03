@@ -468,82 +468,186 @@ pub fn versions_of_base(func: &Function, base: &str) -> Vec<String> {
     out
 }
 
-/// 某个基名的活区间是否**跨过一次 call**。
+/// 某个基名的值是否**真的需要穿过一次 call**（点位化判定，方案 M1）。
 ///
-/// 只用于度量与用例，不进任何分配决策：它回答的是「如果允许把 caller-saved 号发当家，
-/// 需要保存通道的占多少、不需要的占多少」。口径与 `compute` 一致：同一个
-/// `ordered_block_names` 顺序、同一套 `collect_uses_kind`，因此不会出现「度量用的活性
-/// 与发号用的活性不是一套」这种第二真源。
+/// 判据不是「基名区间 `[首次定义, 最后使用]` 内含 call」，而是：存在某一次**使用**，
+/// 它读的那个版本是在某个 call **之前**定义的 —— 也就是
 ///
-/// 保守方向是**多报跨 call**（区间 [首次定义, 最后使用] 内出现任何一个 call 就算跨），
-/// 因为少报的后果是给真的跨 call 的值发一个会被毁掉的号。
+/// ```text
+/// cross_call(base) = ∃ 使用点 u，使 last_call_before(u) > last_def_before(u)
+/// ```
+///
+/// 旧口径（区间判定）在两种常见形状上多报：
+///  - 定义在 call 前、但那版值在 call 前就用完了，call 之后用的是**重新定义**的另一版
+///    （`v = f(n); ... call(...); v = g(n); use(v)` 的基线版本）；
+///  - 值的唯一使用就是 call 的实参本身（`sink(v)`）：实参在 call 指令上被消费掉，
+///    call 之后它已经死了。
+///
+/// 少报的后果是给一个真的会被毁掉的值发 caller-saved 号 —— 而延伸池号在任何情况下
+/// 都由 `abi/call.rs` 的 persist/restore 窗口保护，所以**本判据只影响代价**
+/// （多付/少付一次 push/pop），不影响正确性。这也是它能当 M1 首选交付的原因。
+///
+/// 保守方向仍然是「多报」：phi 的 incoming 读发生在前驱出口，若前驱块不在本函数
+/// 的块表里、或某个读的版本找不到定义点（回边/乱序），一律报跨。
+///
+/// 口径与 `compute` 一致：同一个 `ordered_block_names` 顺序、同一套
+/// `collect_uses_kind`，因此不会出现「度量用的活性与发号用的活性不是一套」这种第二真源。
 pub fn spans_call(func: &Function, base: &str) -> bool {
-    let versions = versions_of_base(func, base);
-    if versions.is_empty() {
+    if versions_of_base(func, base).is_empty() {
+        // 没有版本 ⇒ 没有任何值会住在一个会被 call 毁掉的号里。
         return false;
     }
+    cross_call_bases(func).contains(base)
+}
+
+/// **整函数一次扫描**算出「值需要穿过 call」的基名集合（`spans_call` 的批量形态）。
+///
+/// 为什么要批量：分配器要给每个候选问一次同一个问题，而单次判定是整函数扫面 ——
+/// 逐个问就是 `O(候选数 × 点数)`。实测在 6 个内核 TU 上编译时间 +1.7%（`net/core/dev.i`
+/// 最重），而收益是 0.16% 的指令数：这种量级的代价不能算「顺手」。
+/// 批量形态把所有候选合并成一次扫描，判定与 `spans_call` 逐字同一套规则。
+pub fn cross_call_bases(func: &Function) -> std::collections::HashSet<String> {
+    let mut out: std::collections::HashSet<String> = std::collections::HashSet::new();
     let order = ordered_block_names(func);
+    // 读点有两种：普通指令/终结子的「本点读」，与 phi incoming 的「**前驱出口**读」。
+    // 后者必须等整编完工才能知道出口点号，所以先记名字、后解析。
+    enum UseAt {
+        Point(usize),
+        PredEnd(String),
+    }
     let mut seq: usize = 0usize;
-    let mut first_def: Option<usize> = None;
-    let mut last_use: Option<usize> = None;
-    // call 点先收集、**末尾再判区间**：在扫到 call 那一刻，“最后使用”往往还没出现
-    // （`int a = sink(v); return v + a;` 里 v 在 call 之后才被读），当场判会漏报。
-    // 本用例集里 `spans_call_is_true_for_a_range_that_straddles_a_call` 钉的就是这个形状。
-    let mut call_points: Vec<usize> = Vec::new();
+    let mut def_pt: HashMap<String, usize> = HashMap::new();
+    let mut base_of: HashMap<String, String> = HashMap::new();
+    // 形参的定义就是调用约定本身：按「入口点 0」计，于是「入口之后、首次使用之前
+    // 有 call」能被正确判成跨（与 `compute` 里给活入名插合成定义点是同一口径）。
+    for p in &func.params {
+        def_pt.insert(p.name(), 0);
+        base_of.insert(p.name(), p.base.clone());
+    }
+    let mut call_pts: Vec<usize> = Vec::new();
+    let mut block_end: HashMap<String, usize> = HashMap::new();
+    let mut reads: Vec<(String, UseAt)> = Vec::new();
+    // `PreservedDecl` 的初始化式按**基名**读（发射期读的是那个基名的家，没有 SSA 用边）：
+    // 归属不到版本，保守地把该基名直接记成跨。
+    let mut base_reads: Vec<(String, usize)> = Vec::new();
     for bname in &order {
         let Some(bb) = func.blocks.get(bname) else {
             continue;
         };
-        // phi：incoming 是读、dest 是写，都算在本点
         for phi in &bb.phis {
             seq += 1;
-            let reads = phi.incoming.iter().any(|(v, _)| v.base == base);
-            let writes = phi.dest.base == base;
-            if writes {
-                first_def.get_or_insert(seq);
-            }
-            if reads {
-                last_use = Some(seq);
+            def_pt.insert(phi.dest.name(), seq);
+            base_of.insert(phi.dest.name(), phi.dest.base.clone());
+            for (src, pred) in &phi.incoming {
+                reads.push((src.name(), UseAt::PredEnd(pred.clone())));
             }
         }
         for inst in &bb.insts {
             seq += 1;
-            let is_call = matches!(
+            if let Some(d) = &inst.dest {
+                def_pt.insert(d.name(), seq);
+                base_of.insert(d.name(), d.base.clone());
+            }
+            for u in collect_uses_kind(&inst.kind) {
+                reads.push((u, UseAt::Point(seq)));
+            }
+            if let crate::ssa::InstKind::PreservedDecl { var } = &inst.kind {
+                if let Some(init) = &var.init {
+                    let mut ids: Vec<String> = Vec::new();
+                    crate::ssa::passes::collect_expr_uses(init, &mut ids);
+                    for id in ids {
+                        base_reads.push((id, seq));
+                    }
+                }
+            }
+            if matches!(
                 inst.kind,
                 crate::ssa::InstKind::Call { .. } | crate::ssa::InstKind::Invoke { .. }
-            );
-            let reads = collect_uses_kind(&inst.kind)
-                .iter()
-                .any(|v| versions.contains(v));
-            let writes = inst.dest.as_ref().map(|d| d.base == base).unwrap_or(false);
-            if writes {
-                first_def.get_or_insert(seq);
-            }
-            if reads {
-                last_use = Some(seq);
-            }
-            if is_call {
-                call_points.push(seq);
+            ) {
+                call_pts.push(seq);
             }
         }
-        let tp_uses_base = match &bb.term {
-            Terminator::Ret { val: Some(o) }
-            | Terminator::Branch { cond: o, .. }
-            | Terminator::SwitchTable { idx: o, .. } => {
-                operand_vars(o).iter().any(|v| versions.contains(v))
-            },
-            _ => false,
-        };
+        // 终结子也是一个点（`Ret`/`Branch`/`SwitchTable` 有读）。
         seq += 1;
-        if tp_uses_base {
-            last_use = Some(seq);
+        for u in operand_vars_of_term(&bb.term) {
+            reads.push((u, UseAt::Point(seq)));
+        }
+        block_end.insert(bname.clone(), seq);
+    }
+    if call_pts.is_empty() {
+        return out;
+    }
+    // `∃ call c: d < c < u`（严格两侧：在 call 点上定义的值不必存，作 call 实参被读的值
+    // 在 call 之后就死了）。`lo < hi` 是等价写法，二分避免「读 × call」的乘积。
+    let call_between = |d: usize, u: usize| -> bool {
+        let lo = call_pts.partition_point(|&c| c <= d);
+        let hi = call_pts.partition_point(|&c| c < u);
+        hi > lo
+    };
+    for (v, at) in reads {
+        let Some(base) = base_of.get(&v) else {
+            // 读的名字没有定义点（既不是形参也不是任何 dest）：本函数里它没有可归属的
+            // 基名，判不出来也不该往任何基名上记 —— 这类名字本来也进不了候选
+            // （`no-ir-presence`）。
+            continue;
+        };
+        let u = match at {
+            UseAt::Point(p) => p,
+            // phi incoming 的读在**前驱出口**：值要从它的定义点活到那条边上。
+            UseAt::PredEnd(pred) => match block_end.get(&pred) {
+                Some(&e) => e,
+                // 前驱不在块表里（异常/黑洞块）：报不出来就按跨算。
+                None => {
+                    out.insert(base.clone());
+                    continue;
+                },
+            },
+        };
+        let Some(&d) = def_pt.get(&v) else {
+            // 有基名却没有定义点：只在形状异常（回边/乱序）时出现，保守报跨。
+            out.insert(base.clone());
+            continue;
+        };
+        // `u <= d`：使用不在定义之后（回边），线性顺序上无法判定 ⇒ 保守报跨。
+        if u <= d || call_between(d, u) {
+            out.insert(base.clone());
         }
     }
-    match (first_def, last_use) {
-        (Some(a), Some(b)) => call_points.iter().any(|c| *c >= a && *c <= b),
-        // 只有定义没有使用（或反之）的基名：保守报 true，因为下一轮可能就在区间内
-        // 毁掉它；少报的代价是给了一个会被毁的号。
-        _ => true,
+    for (base, u) in base_reads {
+        if call_pts.iter().any(|&c| c < u) {
+            out.insert(base);
+        }
+    }
+    out
+}
+
+/// 本函数里的 call 点数（`Call` + `Invoke`）。
+///
+/// 只服务于分配侧的**代价门**：延伸池家的 persist/restore 在 `abi/call.rs` 里是
+/// **按名字、在每个 call 上无条件执行**的（它不认识活区间），所以一个延伸池家的
+/// 代价是 `2 × calls` 条存取，而 callee-saved 家的代价只是函数级一次 save/restore。
+/// 「不跨 call」只说明它不需要保存通道，**不等于**换到延伸池更便宜 —— 这一条是
+/// 实测出来的（610 夹具语料上换过去之后字节 +0.07%，因为多出来了每个 call 的那对存取）。
+pub fn call_site_count(func: &Function) -> usize {
+    func.blocks
+        .values()
+        .flat_map(|bb| bb.insts.iter())
+        .filter(|inst| {
+            matches!(
+                inst.kind,
+                crate::ssa::InstKind::Call { .. } | crate::ssa::InstKind::Invoke { .. }
+            )
+        })
+        .count()
+}
+
+/// 终结子的读（`Ret`/`Branch`/`SwitchTable`）。
+fn operand_vars_of_term(t: &Terminator) -> Vec<String> {
+    match t {
+        Terminator::Ret { val: Some(o) }
+        | Terminator::Branch { cond: o, .. }
+        | Terminator::SwitchTable { idx: o, .. } => operand_vars(o),
+        _ => Vec::new(),
     }
 }
 
@@ -761,6 +865,34 @@ mod tests {
         // 常量被折叠：没有版本 ⇒ 不报跨（也不崩）。
         let folded = ssa_of("int sink(int); int q(void){int v = 42; return sink(v);}", "q");
         assert!(!spans_call(&folded, "v"), "无版本时应报 false");
+    }
+
+    /// 点位化判定（M1）的两条**旧区间口径会误判**的形状。它们不是排版差异：
+    /// 多报一个跨 call 的值，就等于把 callee-saved 号让给一个本可以用延伸池号的值，
+    /// 而真跨 call 的值被迫每次 call 存/取一次。
+    #[test]
+    fn spans_call_is_false_when_only_the_call_argument_reads_the_value() {
+        // v 的唯一使用是 call 的实参：值在 call 指令上被消费，call 之后已经死了。
+        // 旧口径把 call 点算进区间 ⇒ 误报跨。
+        let f = ssa_of("int sink(int); int q(int n){int v = n + 1; return sink(v);}", "q");
+        assert!(!versions_of_base(&f, "v").is_empty(), "夹具本身得先有 v 的版本");
+        assert!(
+            !spans_call(&f, "v"),
+            "只作为 call 实参被读的值不穿过 call（实参在 call 上被消费掉）"
+        );
+    }
+
+    #[test]
+    fn spans_call_is_false_when_the_value_is_redefined_after_the_call() {
+        // v.1 在 call 之前就用完了，call 之后读的是 v.2（call 之后才定义）。
+        // 旧口径按基名区间 [首次定义, 最后使用] 判 ⇒ 区间内含 call ⇒ 误报跨。
+        let f = ssa_of(
+            "int sink(int); int q(int n){int v = n + 1; int a = sink(v); v = n + 2; return v + a;}",
+            "q",
+        );
+        let vs = versions_of_base(&f, "v");
+        assert!(vs.len() >= 2, "夹具应让 v 有两个版本（实得 {vs:?}），否则测不到重定义");
+        assert!(!spans_call(&f, "v"), "两段活区间都不穿过 call，不得按基名区间报跨");
     }
 
     /// 不跨 call 的两个形状都必须报 false：「先算完再用」与「根本不参与 call」。

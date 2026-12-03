@@ -3808,14 +3808,36 @@ impl Codegen {
     /// 诊断（`DCC_FRAME_DUMP=<函数名子串>`）：打印一帧的组成，用来回答「这个函数
     /// 帧到底被哪条带吃掉了」。内核侧 `perf_event_task_tick` 12KB 帧打穿 IRQ 栈
     /// 就是这么定位的。只写 stderr、不进产物；未设置环境变量时零副作用。
+    ///
+    /// `DCC_REGALLOC_STATS=1` 复用同一处解算，另发一行 `[regalloc-frame]`：分配器
+    /// 侧不知道帧大小（帧在发射期才解算），而决策门要的正是「spill 带在帧上占多少」
+    /// 这个**验收口径**的读数（不是分配器里 `spill_names` 那个名字数）。两行共用
+    /// 同一次 `LayoutMap::resolve`，所以不会出现「统计口径各算一遍」的第二真源。
     pub fn frame_dump(&self, name: &str, plan: &crate::codegen::x86_64::abi::layout::FramePlan) {
-        let Ok(pat) = std::env::var("DCC_FRAME_DUMP") else {
-            return;
+        let want_plan = match std::env::var("DCC_FRAME_DUMP") {
+            Ok(pat) => pat.is_empty() || name.contains(&pat),
+            Err(_) => false,
         };
-        if !pat.is_empty() && !name.contains(&pat) {
+        let want_stats = crate::ssa::regalloc::stats_enabled();
+        if !want_plan && !want_stats {
             return;
         }
         let layout = LayoutMap::resolve(plan);
+        if want_stats {
+            eprintln!(
+                "[regalloc-frame] func={name} frame={} var={} spill_slots={} temps={} \
+                 late={} hdr={}",
+                layout.frame_size,
+                plan.var_bytes,
+                plan.spill_slots,
+                plan.temp_slots,
+                plan.late_slots,
+                layout.hdr
+            );
+        }
+        if !want_plan {
+            return;
+        }
         eprintln!(
             "FRAMEPLAN {name} frame=0x{:x} var={} hdr={} late={} sret={} spill={} va={} sc={} cx={} vec={} bf={} tramp={} stack={} temps={}",
             layout.frame_size,

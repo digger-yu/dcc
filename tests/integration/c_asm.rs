@@ -620,15 +620,34 @@ fn asm_clobber_guards_the_register_that_holds_a_value() {
         "被守护的号仍然必须是变量的家（判据不得退化成「看见 clobber 就不绑」）:\n{home}"
     );
     let temp = extract_function_body(&asm_text, "temp_across_clobber");
-    assert_wraps("temp_across_clobber", &temp, "movq $7777, %rbx");
-    // 值所在号有两条合法路，判据同时接受、且各钉各的约束：
+    // **被毁号 %rbx 在 asm 处有没有活值，由求值顺序决定**，两种形态都合法：
+    //   * 有值（栈机把 `q+r` 的溅出槽放在 %rbx）⇒ 必须成对守护把 asm 包在中间；
+    //   * 没有值（乘积的落点被排到 asm **之后**）⇒ 该处守护是多余的，不强求。
+    //
+    // 判据不能钉死「必须有 push %rbx」：第二形态下那会变成「断言一条多余的指令」，
+    // 把合法产物报成缺陷（实测：M1 把 `q+r` 的存活段移出 asm 之后就是它）。
+    // 「有值却没守」这条真缺陷仍由上面逐档 gcc 对照、`home_across_clobber` 的包裹
+    // 断言、以及下面的目的号判据三处共同钉住。
+    let asm_at = temp
+        .find("movq $7777, %rbx")
+        .unwrap_or_else(|| panic!("没找到被测的 asm 指令 movq $7777, %rbx:\n{temp}"));
+    let value_held_across = temp[..asm_at]
+        .lines()
+        .map(str::trim)
+        .any(|l| l.ends_with(", %rbx") || l.ends_with(",%rbx"));
+    if value_held_across {
+        assert_wraps("temp_across_clobber", &temp, "movq $7777, %rbx");
+    }
+    // 值所在号有三条合法路，判据同时接受、且各钉各的约束：
     //   * 栈机通道（HEAD 形态）：`q+r` 落在溅出槽 %rbx，跨 asm 由 push/pop 守护
     //     （上面的 assert_wraps 已钉住包裹关系），asm 之后从同一个号乘回；
     //   * SSA 通道（本函数在语句表达式/asm 立即数准入修好后进入）：`q+r` 被安排到
     //     asm **之后**求值，不再跨 asm，而是跨后面的 `call g` —— 值放在调用者保存号
-    //     （实测 %r12）里，序言必须保存过它。
-    // 两条都要求同一件事：乘积的目的号必须是「有保障的号」——要么被守护的 %rbx，
-    // 要么序言保存过的调用者保存号；不许是没人管的一般号。
+    //     （实测 %r12）里，序言必须保存过它；
+    //   * M1 之后的第三种：上面的求值顺序再叠加「跨 call 的值优先 callee-saved」，
+    //     `q+r` 的落点回到 %rbx（此时它是发射侧暂存号，asm 之后才被写）。
+    // 三条都要求同一件事：乘积的目的号必须是「有保障的号」——要么被守护的 %rbx，
+    // 要么序言保存过的 callee-saved 号；不许是没人管的一般号。
     let imul = temp
         .lines()
         .find(|l| l.contains("imul"))
@@ -638,8 +657,14 @@ fn asm_clobber_guards_the_register_that_holds_a_value() {
         .rfind(|t| t.starts_with('%'))
         .unwrap_or_else(|| panic!("乘积指令里没有寄存器操作数:\n{temp}"));
     if dst == "%rbx" {
-        // 栈机形态：守护包裹由 assert_wraps 负责，这里只需要确认值是 asm 之后
-        // 才从同一个号读回的（防止「守护把错值挪了个地方」）。
+        // 栈机形态（`value_held_across` 为真时守护包裹由 assert_wraps 负责）或 M1 的
+        // 暂存形态（asm 之后才写）。两种形态下 %rbx 都是 callee-saved：序言必须保存它，
+        // 否则毁掉的是调用者的值 —— 这条是 %rbx 分支上唯一还能逐字断言的约束。
+        assert!(
+            temp.lines()
+                .any(|l| l.trim_start().starts_with("mov %rbx, -")),
+            "乘积落点在 %rbx 上，序言必须保存它（否则毁掉调用者的值）:\n{temp}"
+        );
     } else {
         assert!(
             ["%r12", "%r14", "%r15"].contains(&dst),

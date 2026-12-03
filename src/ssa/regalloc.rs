@@ -64,7 +64,7 @@
 
 use crate::ast::{Block, BlockItem, Decl, Expr, InitItem, Stmt, Type};
 use crate::ssa::{Function, LocMap, Location, RegBank, RegId, Splits, SsaVar};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// 可分配的物理寄存器：x86_64 后端表达式溅出池里那四个 callee-saved 号。
 ///
@@ -185,6 +185,27 @@ pub fn is_auto_ext_reg(n: u8) -> bool {
 fn dump_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DCC_REGALLOC_DUMP").as_deref() == Ok("1"))
+}
+
+/// `DCC_REGALLOC_STATS=1` 时输出**机器可读**的逐函数读数（方案 R0）。
+///
+/// 与 `DCC_REGALLOC_DUMP` 分开的理由不是排版偏好：dump 是给人读的（逐名字一行，
+/// 外加 O(n²) 的 `max_overlap` / `shareable_rejects`），而决定「后面做不做段分裂」
+/// 的是可聚合的计数。把两件事放在同一个开关下，任何一次量收益的编译都要连同
+/// 那批 O(n²) 读数一起付。
+fn stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DCC_REGALLOC_STATS").as_deref() == Ok("1"))
+}
+
+/// 帧侧读数（`emit/func_setup.rs` 的 `frame_dump`）读同一个开关，单一出处。
+pub fn stats_enabled() -> bool {
+    stats_on()
+}
+
+/// 需要 `PlanStats` 的任一诊断通道开着（dump 或 stats）。
+fn metrics_on() -> bool {
+    dump_on() || stats_on()
 }
 
 /// spill 槽活区间着色的回退开关（`DCC_SPILL_COLOR=0` 回到单调编号）。
@@ -450,6 +471,47 @@ pub fn deliver(
             plan.stats.reuse_rejected_overlap,
             plan.stats.spill_slot_count,
             plan.stats.spill_pairs_shareable,
+        );
+    }
+    if stats_on() {
+        // 一行一函数、键值对、单一空格分隔：grep/awk 都能直接聚合。被拒原因直方图
+        // 用 `{reason=count,...}` 括起来（reason 里有 `-` 与 `/`，不加括号分不清边界），
+        // 按原因字典序排列，因此同一份源码的两次编译逐字节相同。
+        let mut hist: BTreeMap<&'static str, usize> = BTreeMap::new();
+        for (_, why) in &plan.rejected {
+            *hist.entry(*why).or_default() += 1;
+        }
+        let hist: String = hist
+            .iter()
+            .map(|(why, n)| format!("{why}={n}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        // 家落在延伸池还是 callee-saved：M1 的**产物面**读数（判据 `spans_call` 的
+        // 点位化只改变这两者之间的分配，`bound` 总数不变）。
+        let ext_bound = plan
+            .bindings
+            .iter()
+            .filter(|(_, r)| is_auto_ext_reg(auto_reg_of(r).unwrap_or(255)))
+            .count();
+        eprintln!(
+            "[regalloc-stats] func={} cands={} bound={} callee={} ext={} spill_names={} \
+             spill_slots={} poolfull={} poolfull_nocall={} poolfull_needssave={} reuse_att={} \
+             reuse_ok={} reuse_rej={} rejected={{{hist}}}",
+            func.name,
+            plan.stats.pool_candidates,
+            plan.bindings.len(),
+            plan.bindings.len() - ext_bound,
+            ext_bound,
+            plan.spilled.len(),
+            plan.stats.spill_slot_count,
+            plan.stats.pool_full_rejects,
+            plan.stats.poolfull_no_call,
+            plan.stats
+                .pool_full_rejects
+                .saturating_sub(plan.stats.poolfull_no_call),
+            plan.stats.reuse_attempted,
+            plan.stats.reuse_succeeded,
+            plan.stats.reuse_rejected_overlap,
         );
     }
 }
@@ -809,6 +871,11 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     // 隐含决定：先绑寄存器的是高频值，spill 掉的是池满后剩下的低频值。
     let mut spill_slot_next: i64 = 0;
     let mut spill_alloc = SpillSlotAlloc::new();
+    // 跨 call 的基名集合：**整函数一次扫描**（逐个候选扫一遍会让内核 TU 的编译时间
+    // +1.7%，见 `liveness::cross_call_bases` 上记的实测）。
+    let cross_bases = crate::ssa::liveness::cross_call_bases(func);
+    // 延伸池家的代价门（`call_site_count` 的注释里记了实测口径）。
+    let call_sites = crate::ssa::liveness::call_site_count(func);
     for c in &cands {
         if !homes_allowed {
             // 本阶段不拦（`register_homes_allowed` 恒为 true）。保留这条分支形状是为了
@@ -836,12 +903,40 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
         // 那份」）。分配器先绑上、交付时再丢，那个号就白占一个暂存候选（实测
         // `luaV_execute` 的 `ci -> %r8` 被拒后，存/步从 10.36 涨到 11.09）。`POOL`
         // 恰是 `auto_pool()` 的前缀，下面 `slot_holders` 的下标含义不变。
-        let pool: Vec<(&'static str, u8)> = if ctx.home_params.contains(&c.name) {
-            POOL.iter().map(|&(n, r)| (n, r)).collect()
+        // 规范池序：下标就是 `slot_holders` 的号槽编号（`auto_pool()` 以 `POOL` 为前缀，
+        // 所以形参那条「只在前 4 个号里取」的下标语义不变）。**候选的取号顺序**是本循环
+        // 里唯一可变的东西（见下面的 `order`），号槽编号不能跟着顺序走 —— 否则同一个号
+        // 会因候选不同而被记在两张表里。
+        let canonical = auto_pool();
+        // M1（点位化跨 call 判定，`docs/cross-block-regalloc-plan.md` §5）：
+        // 值真的需要穿过 call 的候选优先拿 callee-saved，不需要的优先拿延伸池。
+        //
+        // 两个代价不同源：callee-saved 号的代价是**函数级**一次 save/restore
+        // （`callee_plan` 按 homes 位图），延伸池号的代价是**每次 call** 一对
+        // store/load（`abi/call.rs::persist/restore_ext_homes`）。窗口是**按名字**的：
+        // 它不认识活区间，函数里每个 call 都会存/取一次。所以「不跨 call」只意味着
+        // 该值不需要保存通道，换到延伸池是否更便宜还要看函数里有几个 call ——
+        // 实测（610 夹具语料）无门时字节 +0.07%，因为多出来了每个 call 的那对存取。
+        // 代价门见 `liveness::call_site_count`：`2 × calls ≤ 2` 才让位。
+        //
+        // 判据只影响**顺序**，不影响正确性：延伸池号在任何情况下都由那个窗口保护，
+        // 所以最坏结果只是多付几次存/取，不会读到一个被毁的号。
+        let crosses_call = cross_bases.contains(&c.name);
+        let order: Vec<usize> = if ctx.home_params.contains(&c.name) {
+            // 形参只许在 callee-saved 的 `POOL` 里取号（理由见下面那段注释）。
+            (0..POOL.len()).collect()
+        } else if crosses_call || call_sites > 1 {
+            // 跨 call 的值：callee-saved 优先。
+            // call 多于一个的函数：延伸池家的存取是**每个 call** 一对（窗口按名字、
+            // 无条件执行，不认识活区间），到这里已经不占优 —— 见
+            // `liveness::call_site_count` 上记的实测。
+            (0..canonical.len()).collect()
         } else {
-            auto_pool()
+            // 先延伸池、后 callee-saved。`stage_free_after` 仍然生效，所以最多只有一个
+            // 延伸池号会以这种方式被占掉，另一个留给发射侧的右操作数暂存。
+            (POOL.len()..canonical.len()).chain(0..POOL.len()).collect()
         };
-        let held_by_pool: Vec<u8> = pool
+        let held_by_pool: Vec<u8> = canonical
             .iter()
             .enumerate()
             .filter(|(i, _)| slot_holders.get(*i).is_some_and(|v| !v.is_empty()))
@@ -859,9 +954,9 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
         };
         // 候选 c 的版本列表。用来跟每个已占号槽的持有者列表做「∀ 不干涉」判断。
         let cv = crate::ssa::liveness::versions_of_base(func, &c.name);
-        let pick = pool
+        let pick = order
             .iter()
-            .enumerate()
+            .map(|&i| (i, canonical[i]))
             .find(|(i, (_, rv))| {
                 if taken.contains(rv) {
                     return false;
@@ -910,7 +1005,7 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                     },
                 }
             })
-            .map(|(i, (nm, _))| (i, *nm));
+            .map(|(i, (nm, _))| (i, nm));
         match pick {
             Some((i, nm)) => {
                 // 把候选 c 记为该号槽的持有者。号槽第一次被占时要把槽位补到正确长度。
@@ -997,13 +1092,18 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     // 位置表（版本粒度）：从已定稿的 bindings + IR 建，供 `assign` 落地并由 IR 携带。
     let loc = to_loc_map(&plan, func);
     plan.loc = loc;
-    // 量化读数（`docs/p12-physreg-spill-design.md`）。只服务于
-    // `DCC_REGALLOC_DUMP` 的统计，**不参与任何分配决定**，因此产物零影响；
-    // 并且 `max_overlap` 是 O(n²)，所以只在诊断开着时算 —— 不能把一次性探针
-    // 变成每次 -O2 每个函数都要付的固定成本。
-    if dump_on() {
+    // 量化读数（`docs/p12-physreg-spill-design.md`）。只服务于诊断，**不参与任何
+    // 分配决定**，因此产物零影响。
+    //
+    // 分两档：`DCC_REGALLOC_STATS` 要的四个计数（候选/拒绑/池满/其中不跨 call）都是
+    // 线性代价，随 stats 一起算；`max_overlap`、`shareable_rejects` 是 O(n²)，只在
+    // dump 档算 —— 不能把一次性探针变成每次 -O2 每个函数都要付的固定成本。
+    if metrics_on() {
         plan.stats.pool_candidates = cands.len();
         plan.stats.pool_full_rejects = plan.spilled.len();
+        plan.stats.poolfull_no_call = poolfull_no_call(&plan, &cross_bases);
+    }
+    if dump_on() {
         plan.stats.max_live_bases = max_overlap(
             spans
                 .values()
@@ -1015,9 +1115,6 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
         // 干涉分桶：池满被拒的候选里，有多少本可以复用某个已绑号（只是版本不重叠）。
         // 这张表只在诊断开着时算：它是后续决策的数据，不是今天的分配输入。
         plan.stats.pool_full_shareable = shareable_rejects(func, &plan);
-        // 收益面：池满被拒的候选里，有多少根本不过 call（这些用 caller-saved
-        // 号不需要保存通道）。同样只在诊断开着时算，不是今天的分配输入。
-        plan.stats.poolfull_no_call = poolfull_no_call(func, &plan);
         // 口径：着色后 `spilled`（名字数）不变，验收看 band 槽数；
         // `spill_pairs_shareable` 是「还能再压几格」的理论上限。O(n²) 只在诊断时算。
         if let Some(iv) = iv.as_ref() {
@@ -1028,10 +1125,10 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
 }
 
 /// 池满被 spill 的候选里，活区间**不跨 call** 的个数（收益面，只读诊断）。
-fn poolfull_no_call(func: &Function, plan: &Plan) -> usize {
+fn poolfull_no_call(plan: &Plan, cross_bases: &HashSet<String>) -> usize {
     plan.spilled
         .iter()
-        .filter(|(name, _)| !crate::ssa::liveness::spans_call(func, name))
+        .filter(|(name, _)| !cross_bases.contains(name))
         .count()
 }
 
@@ -2162,9 +2259,10 @@ mod tests {
             })
             .collect();
         assert!(!from_table.is_empty(), "被测源应至少绑出一个变量");
-        // 诊断读数必须与表一致（名字→号走 POOL，两者同一个号表）
+        // 诊断读数必须与表一致（名字→号走**整张自动池**：延伸池默认开启，只查
+        // `POOL` 会把 `%r8`/`%r9` 的家判成“不在池里”——那正是 dump 曾经自相矛盾的由来）
         for (base, rn) in &plan.bindings {
-            let n = pooled_reg_of(rn).expect("绑定名必须是池里的号");
+            let n = auto_reg_of(rn).expect("绑定名必须是自动池里的号");
             assert_eq!(from_table.get(base), Some(&n), "表与 bindings 对不上：{base}");
         }
         assert_eq!(from_table.len(), plan.bindings.len(), "表与 bindings 集合大小不等");
@@ -2181,7 +2279,7 @@ mod tests {
                 match item {
                     BlockItem::Decl(Decl::Var(v)) => {
                         if let Some(rn) = &v.register_name {
-                            let got = pooled_reg_of(rn).expect("落地名必须是池里的号");
+                            let got = auto_reg_of(rn).expect("落地名必须是自动池里的号");
                             assert_eq!(
                                 table.get(v.name.name.as_str()).copied(),
                                 Some(got),
@@ -2260,7 +2358,7 @@ mod tests {
             .bindings
             .iter()
             .map(|(b, rn)| {
-                let n = pooled_reg_of(rn).expect("绑定名必须是池里的号");
+                let n = auto_reg_of(rn).expect("绑定名必须是自动池里的号");
                 (
                     b.clone(),
                     Some(Location::Reg(RegId {
@@ -2435,6 +2533,46 @@ mod tests {
             0,
             "寿命不重叠的两个变量不该被 spill：spilled={:?}",
             plan.spilled
+        );
+    }
+
+    /// M1 的**产物面**：不跨 call 的值优先拿延伸池号，真跨 call 的值拿 callee-saved。
+    ///
+    /// 代价模型（`docs/cross-block-regalloc-plan.md` §5 M1）：callee-saved 号付的是
+    /// 函数级一次 push/pop（`callee_plan` 按 homes 位图），延伸池号付的是**每次 call**
+    /// 一对 store/load（`abi/call.rs::persist/restore_ext_homes`）。所以最优配对是
+    /// 「跨 call 的值占 callee-saved、不跨 call 的值占延伸池」—— 本用例钉住它不会
+    /// 退回旧顺序（旧顺序按 `POOL` 前缀取号，人人先拿 callee-saved）。
+    ///
+    /// 判据的输入必须真是点位化的：`k` 定义在 call 前、call **之后**又被读 ⇒ 跨；
+    /// `a` 是 call 的结果（定义点就是 call）⇒ 不跨，它的值在 call 之后才存在。
+    #[test]
+    fn values_that_do_not_cross_a_call_take_the_caller_saved_pool_first() {
+        let src = "int sink(int);\n\
+                   long f(long n){long k=n*3;long a=sink(n);return a+k;}\n";
+        let (_, _, _, plan) = run_pipeline(src, "f", 2, &ctx_default());
+        let rk = reg_of(&plan, "k").expect("k 应被绑到一个寄存器");
+        let ra = reg_of(&plan, "a").expect("a 应被绑到一个寄存器");
+        let num = |r: &str| auto_reg_of(r).unwrap_or_else(|| panic!("{r} 应在自动池里"));
+        assert!(
+            !is_auto_ext_reg(num(rk)),
+            "k 的值必须穿过那个 call，应拿 callee-saved（实际 %{rk}，bindings={:?}）",
+            plan.bindings
+        );
+        assert!(
+            is_auto_ext_reg(num(ra)),
+            "a 是 call 的结果（定义点就是 call），活区间不穿过 call ⇒ 应用延伸池号\
+             （实际 %{ra}，bindings={:?}）",
+            plan.bindings
+        );
+        // 反向对照：完全没有 call 的函数里，短命局部同样走延伸池优先。
+        let free = "long sink2;\nlong g(long n){long t=n+1;sink2=t;return t+1;}\n";
+        let (_, _, _, p2) = run_pipeline(free, "g", 2, &ctx_default());
+        let rt = reg_of(&p2, "t").expect("t 应被绑到一个寄存器");
+        assert!(
+            is_auto_ext_reg(auto_reg_of(rt).unwrap()),
+            "不跨 call 的 t 应优先拿延伸池号（实际 %{rt}，bindings={:?}）",
+            p2.bindings
         );
     }
 

@@ -278,18 +278,18 @@ fn spill_reload_plan(f: &Function, segs: &mut Vec<Segment>) -> Vec<EntryCopy>;
 **不新增 `DCC_REGALLOC_CHECK`**（复用 `validate_spill_slots`@`regalloc.rs:1073` 与
 `DCC_FACTS_STRICT`）。
 
-### R0 度量（0.5 人日）
+### R0 度量（0.5 人日）—— **已落地**（`DCC_REGALLOC_STATS=1`，见 §11）
 
 `DCC_REGALLOC_STATS=1` 输出：每函数候选数 / 入家数 / `poolfull_no_call` / `poolexh_*` /
 spill 带槽数 / frame 字节 / 被拒原因直方图。**这是决定后面做不做的唯一依据。**
 
-### R1 干涉位集化（2 人日，产物不变）
+### R1 干涉位集化（2 人日，产物不变）—— **已存在**（`liveness::Interference` 已是密集 id + 位集，无待办）
 
 `Interference` 的 `HashMap<String,BTreeSet<String>>` → 按 SSA 值编号的 `Vec<BitSet>`，
 名字侧 `Vec<Sym>`。`ranges_disjoint` 的逐对字符串比较变位测试。
 判据：四档产物字节一致；`DCC_REGALLOC_DUMP` 内容一致；编译时间 ≥2%。
 
-### M1 = R2 `spans_call` 点位化（1.5 人日，**首选交付**）
+### M1 = R2 `spans_call` 点位化（1.5 人日，**首选交付**）—— **已落地**，决策门判「停止」，见 §11
 
 **做法**：今天 `spans_call` 判的是"基名区间 `[first,last]` 内是否含 Call"
 （`liveness.rs:408`）。改成点位判定：
@@ -312,7 +312,7 @@ call 点序列，O(uses·log calls)。
 所以 M1 的收益不是"避免错误"，而是**少一次 save/restore、少一个 spill**。
 每次 call 省 1–2 条 `push/pop`，量级有限——**必须由 R0 读数决定是否继续**。
 
-### R3 段分裂（8 人日，**条件启动**）
+### R3 段分裂（8 人日，**条件启动**）—— 决策门未过 ⇒ **未启动**
 
 前置条件（v1 全部漏了，缺一即错码或膨胀）：
 
@@ -331,7 +331,7 @@ call 点序列，O(uses·log calls)。
 判据：四档逐字节一致（分裂不改语义，字节变了说明插位错）；`spill` **带槽数**下降、
 frame 字节不增；结构化展开的尺寸膨胀 ≤1%（因 `rebuild_bb` 重复展开，§4.4）。
 
-### R4 块级 reload（6 人日，条件启动，依赖 R3）
+### R4 块级 reload（6 人日，条件启动，依赖 R3）—— 决策门未过 ⇒ **未启动**
 
 前置：**spill 槽按段分配**（今天是 `base → 单槽`）、只对 `bindable_ty` 放行的标量、
 块内访问 ≥2 且块内无 call、每函数上限。
@@ -429,5 +429,60 @@ frame 字节不增；结构化展开的尺寸膨胀 ≤1%（因 `rebuild_bb` 重
 | critical edge splitting | **不做** | 需引入"边对象"，改 CFG 表示与重建器；phi 已覆盖合并点 |
 | 图着色 | **不做** | 线性扫描 + 分裂对 C 的控制流足够；着色会放大 §7 的每一类风险 |
 | caller-saved 跨 call 需要特殊处理 | **不成立** | 已有 persist/restore 窗口（`abi/call.rs:54-117`）；v1 据此立论是错的 |
+
+---
+
+## 11. 执行记录（2026-12-03）：R0 + M1 落地，决策门判「停止」
+
+### 11.1 落地内容
+
+| 阶段 | 落地物 | 位置 |
+|---|---|---|
+| R0 | `DCC_REGALLOC_STATS=1` 逐函数一行 `[regalloc-stats]`：`cands` / `bound`（`callee`+`ext`）/ `spill_names` / `spill_slots` / `poolfull` / `poolfull_nocall` / `poolfull_needssave` / `reuse_*` / `rejected={原因=次数,...}` | `ssa/regalloc.rs::plan_for`、`deliver` |
+| R0 | 帧侧一行 `[regalloc-frame]`：`frame` / `var` / `spill_slots` / `temps` / `late` / `hdr`。**`spill_slots` 就是 §6 要的 `spill_slots_in_band`**（帧上真实付出的 spill 带槽数，不是分配器里的名字数）；与 `DCC_FRAME_DUMP` 共用同一次 `LayoutMap::resolve` | `emit/func_setup.rs::frame_dump` |
+| R1 | 无需改动：`Interference` 已是「密集 id + 位集」（`liveness.rs:38-117`） | — |
+| M1 | `spans_call` 改为点位化：存在某个使用点 `u`，使它读的版本的定义点 `d` 与 `u` 之间存在 call（`d < c < u`，严格两侧）；phi incoming 的读按**前驱出口**定位；`PreservedDecl` 的基名读保守报跨；回边/乱序保守报跨 | `ssa/liveness.rs::spans_call`、`cross_call_bases` |
+| M1 | 发号顺序接入判据：不跨 call ⇒ 先延伸池、后 callee-saved；跨 call ⇒ 反之。号槽编号仍按 `auto_pool()` 的**规范下标**（顺序可变、下标不可变） | `ssa/regalloc.rs::plan_for` 的 `order` |
+
+`reload_eliminated`（§6 要求的第二条读数）**本轮不产出**：它是 R4 的读数，R4 未启动。
+
+### 11.2 读数（610 夹具语料，`-O2`，全部成功编译的函数）
+
+| 读数 | 基线（改动前） | M1（改动后） |
+|---|---|---|
+| 函数数 / 帧数 | 1581 / 2066 | 1581 / 2066 |
+| 候选数 | 1634 | 1634 |
+| 入家数（callee / ext） | 961（900 / 61） | 961（588 / 373） |
+| **`poolfull_no_call`** | 13（区间口径） | **15**（点位口径）≈ 候选的 **0.9%** |
+| spill 名字数 / 帧上 spill 带槽 | 15 / 15 | 15 / 15 |
+| 帧字节总和 | 178 928 B | 179 648 B（+720 B，+0.4%；42 个函数变，最大 +80 B） |
+| 代码字节总和 | 5 381 016 B | 5 377 968 B（**−0.06%**） |
+| 指令条数（`objdump -d`） | 283 738 | 283 273（**−465，−0.16%**） |
+| callee-saved save / restore | 758 / 1154 | 459 / 802（**合计 −651**） |
+
+**决策门（§8）：`poolfull_no_call` 占候选 0.9% < 2%，且运行时收益（以指令数 −0.16% 为上界）< 1% ⇒ 停止，不启动 R3/R4/R5。**
+
+### 11.3 实现时对方案的四处修正（都有实测支撑）
+
+1. **「不跨 call 就换延伸池」不自动是收益**。窗口是**按名字、在每个 call 上无条件执行**的（`abi/call.rs::persist_ext_homes` 不认识活区间），所以延伸池家的代价是 `2 × calls`，callee-saved 家只是函数级一次 save/restore。无代价门实测字节 **+0.07%**（每个 call 多一对存取）。落地形态：`calls ≤ 1` 才让位（`liveness::call_site_count` 上记了口径）。
+2. **逐个候选问一次 `spans_call` 会让编译时间退化**：内核 6 TU 上 **+1.7%**（`net/core/dev.i` 最重）。改为整函数一次扫描的 `cross_call_bases`（同一套规则、批量形态）后回到 +0.4%（配对 A/B 的噪声内）。
+3. **延伸池家无条件占一个 8B 保存槽**（`insert_home` 里按 `is_auto_ext_reg` 登记 `<名#save>`），所以换号必然带来少量帧增长（上表的 +720 B）。0-call 函数里那个槽是纯浪费，但 `ext_home_saves` 同时是内联 asm 的 clobber 守护来源（`asm/emit.rs`），删它要连带一条正确性通道 —— 风险高于 0.4% 收益，本轮不动。
+4. **判据本身对度量的影响很小**：漏报只会少付一次存取（延伸池号恒有窗口保护），所以点位化只把 `poolfull_no_call` 从 13 改到 15 —— 结论不依赖这一点精度。
+
+### 11.4 门禁
+
+| 门 | 结果 |
+|---|---|
+| 四档等价（`scripts/check_opt_equivalence.sh`，610 夹具） | 汇总与基线**逐字节一致**（5 条 OPT-DIFF / 103 条 COMPILE-FAIL 均为存量，两个二进制同一份） |
+| 扩展语料四档等价（`asm`/`ssa`/`smoke`/`corpus` 共 130 夹具） | 与基线**逐字节一致** |
+| `cargo test --no-fail-fast` | 全绿（6084 个用例：4075 lib + 2009 集成） |
+| `cargo clippy --all-targets -- -D warnings` | 零告警 |
+| `scripts/check_rex_hygiene.sh` | 2 条违规，与基线**同一条**（`d795_tls_local_exec.c` 的多余 REX，存量） |
+| 反汇编快照 | 8 个用例因「家从 callee-saved 换到 r8/r9」而重录；逐条 review 过：只有寄存器改名、序言 save/restore 消失与随之的槽位平移，无语义变化 |
+| 编译时间（6 内核 TU，配对 A/B） | 1.004（噪声内）；批量扫描**前**是 1.017。注：`scripts/kernel_perf_baseline.sh --check` 本轮**不可用** —— 同机有并发重负载，连不经本次改动的 `-O0` 都报 ×1.23…×2.5，只能以配对 A/B 为准 |
+
+### 11.5 结论
+
+M1 的真实收益是「少 651 条 save/restore、代码小 0.06%」，代价是帧 +0.4% —— 与方案 §5 预告的「量级有限」一致。段分裂（R3，8 人日）要解决的问题（`poolfull_no_call`）在 364/610 语料上只值 0.9% 的候选，**不值得启动**；要再做，触发条件应当是「出现 `poolfull_no_call` 占比 ≥2% 的真实负载」（内核/解释器类 TU 的单函数读数先用 `DCC_REGALLOC_STATS=1` 排序）。
 
 
