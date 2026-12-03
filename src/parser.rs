@@ -832,6 +832,14 @@ pub struct Parser<'a> {
     // 圈里那枚 `storage.is_typedef` 读不到它）。逐串清零由 `begin_specifier_run` 管。
     d958_typedef_written: bool,
     decl_attrs: ParsedAttrs, // 类型说明符之间出现的 GNU 属性
+    /// 本条声明串首 `[[...]]` 已应用的效果（过账本）。
+    ///
+    /// `parse_decl` 在 `parse_attributes()` 之后会 `decl_attrs = default()` 清掉
+    /// 上一条声明的残值，那一步会把刚解析的 `[[...]]` 一起抹掉（历史实现只手工
+    /// 带回 `constexpr`/`nodiscard` 两枚）。这里把 `[[...]]` 的效果单独记一笔，
+    /// 清账后整笔补回，`gnu::` 命名空间那一族的映射才不会被重置吃掉。
+    /// 每次 `parse_decl` 开头重置，用完 `take()` ⇒ 不会漏到下一条声明。
+    std_attr_tail: ParsedAttrs,
     /// 🔴 `D777` 残面（`A12`）：本串说明符里**逐字写过** `_Noreturn` 那一枚拼写。
     /// 空声明那一问要按它把 gcc 的 `error: ‘_Noreturn’ in empty declaration` 交出来 ——
     /// 属性拼法 `__attribute__((noreturn))` 空声明时 gcc 只警告，两枚拼写不许混为一谈。
@@ -1125,6 +1133,7 @@ impl<'a> Parser<'a> {
             decl_storage: StorageClass::default(),
             d958_typedef_written: false,
             decl_attrs: ParsedAttrs::default(),
+            std_attr_tail: ParsedAttrs::default(),
             d777_noreturn_spec_written: false,
             decl_auto_type: false,
             d688_auto_written: false,
@@ -3277,12 +3286,24 @@ impl<'a> Parser<'a> {
         r.merge(b);
         r
     }
-    /// 解析 C23 标准属性 [[attr]]: 提取语义效果而非静默跳过
-    /// 支持: [[deprecated]], [[deprecated("msg")]], [[fallthrough]],
-    ///        [[nodiscard]], [[maybe_unused]], [[noreturn]],
-    ///        [[unsequenced]], [[reproducible]]
+    /// 解析 C23 标准属性 `[[...]]`：提取语义效果而非静默跳过。
+    ///
+    /// 支持两种形式：
+    /// * 无命名空间：`[[deprecated("msg")]]`、`[[fallthrough]]`、`[[nodiscard]]`、
+    ///   `[[maybe_unused]]`、`[[noreturn]]`、`[[unsequenced]]`、`[[reproducible]]`；
+    /// * `gnu::` 命名空间：`[[gnu::always_inline]]`、`[[gnu::packed]]`、
+    ///   `[[gnu::aligned(16)]]`、`[[gnu::section(".x")]]` 等，映射到与
+    ///   `__attribute__((...))` 相同的字段（见 `apply_gnu_std_attribute`）；
+    ///   也接受 `[[using gnu: noreturn, packed]]` 这一形。
+    ///
+    /// 一条 `[[...]]` 里可以有**多条**属性（顶层逗号分隔）—— 旧实现整串当一个名字比
+    /// 字符串，`[[deprecated, nodiscard]]` 只生效第一条，现在逐条应用。
+    /// 无命名空间的未知属性交 `W0505`（gcc 对未知标准属性同样是 warning）；
+    /// `gnu::` 的未知名字静默接受 —— GNU 属性集远超 dcc 的实现范围，逐名告警只会
+    /// 淹掉真问题。
     fn parse_std_attributes(&mut self) {
         while self.cur.kind == TokKind::LBracket && self.peek.kind == TokKind::LBracket {
+            let attr_span = self.cur.span.clone();
             self.advance(); // [
             self.advance(); // [
                             // 收集属性内容
@@ -3314,50 +3335,299 @@ impl<'a> Parser<'a> {
             if self.cur.kind == TokKind::RBracket {
                 self.advance(); // ]
             }
-            // 解析已收集的属性文本并应用效果
-            let attr_trimmed = attr_text.trim();
-            if attr_trimmed.starts_with("deprecated") {
-                // [[deprecated]] or [[deprecated("msg")]]
-                let msg = if attr_trimmed.contains('(') {
-                    let start = attr_trimmed.find('"').unwrap_or(0) + 1;
-                    let end = attr_trimmed.rfind('"').unwrap_or(attr_trimmed.len());
-                    if start <= end {
-                        attr_trimmed[start..end].to_string()
-                    } else {
-                        String::new()
+            // 逐条应用：`[[a, b]]` 是两条属性，不是一条名字叫 "a , b" 的属性。
+            let mut applied = ParsedAttrs::default();
+            let mut using_ns: Option<String> = None;
+            for raw in Self::split_std_attr_list(attr_text.trim()) {
+                let mut entry = raw.trim();
+                if let Some(rest) = entry.strip_prefix("using") {
+                    // `[[using gnu: noreturn, packed]]`：冒号前是命名空间，冒号后是首条属性。
+                    if let Some((ns, first)) = rest.split_once(':') {
+                        using_ns = Some(ns.trim().to_string());
+                        entry = first.trim();
                     }
-                } else {
-                    String::new()
-                };
-                self.decl_attrs.deprecated_msg =
-                    Some(if msg.is_empty() { "deprecated".to_string() } else { msg });
-            } else if attr_trimmed == "fallthrough" {
-                // [[fallthrough]]: 标记 switch case 有意贯穿
-                // 记录属性, 用于 switch case 末尾验证
-                self.decl_attrs.is_fallthrough = true;
-            } else if attr_trimmed == "nodiscard" {
-                // [[nodiscard]]: 返回值不应被忽略
-                // 映射到 FuncDecl.is_nodiscard, 调用结果被丢弃时发射警告
-                self.decl_attrs.is_nodiscard = true;
-            } else if attr_trimmed == "maybe_unused" {
-                // [[maybe_unused]]: 抑制未使用警告
-                self.decl_attrs.is_unused = true;
-            } else if attr_trimmed == "noreturn" {
-                // [[noreturn]]: 函数不返回
-                self.decl_attrs.is_noreturn = true;
-            } else if attr_trimmed == "unsequenced" {
-                // [[unsequenced]]: C23 函数无副作用且结果仅依赖参数
-                // 等价于 always_inline 优化提示
-                self.decl_attrs.is_always_inline = true;
-            } else if attr_trimmed == "reproducible" {
-                // [[reproducible]]: C23 函数结果仅依赖参数, 允许通过指针参数的副作用
-                // 等价于 always_inline 优化提示
-                self.decl_attrs.is_always_inline = true;
+                }
+                if entry.is_empty() {
+                    continue;
+                }
+                let (ns, body) = Self::split_std_attr_ns(entry);
+                let ns = ns.or(using_ns.as_deref());
+                self.apply_std_attribute(&mut applied, ns, body, &attr_span);
             }
+            // 立即作用到本条声明，并**过账**到 `std_attr_tail`：`parse_decl` 在
+            // `parse_attributes()` 之后会 `decl_attrs = default()` 清掉上一条声明的残值，
+            // 那一步会把这里刚写下的效果一起抹掉，所以清完账要按这笔过账补回。
+            self.std_attr_tail.merge(applied.clone());
+            self.decl_attrs.merge(applied);
+        }
+    }
+
+    /// 把 `[[...]]` 内部按**顶层**逗号切开：括号内、字符串内的逗号不切
+    /// （`[[gnu::format(printf, 1, 2)]]` 是一条属性）。
+    fn split_std_attr_list(text: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut escaped = false;
+        for ch in text.chars() {
+            if in_str {
+                cur.push(ch);
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => {
+                    in_str = true;
+                    cur.push(ch);
+                },
+                '(' => {
+                    depth += 1;
+                    cur.push(ch);
+                },
+                ')' => {
+                    depth -= 1;
+                    cur.push(ch);
+                },
+                ',' if depth == 0 => {
+                    let t = cur.trim();
+                    if !t.is_empty() {
+                        out.push(t.to_string());
+                    }
+                    cur.clear();
+                },
+                _ => cur.push(ch),
+            }
+        }
+        let t = cur.trim();
+        if !t.is_empty() {
+            out.push(t.to_string());
+        }
+        out
+    }
+
+    /// 切出命名空间：`gnu :: always_inline` → `(Some("gnu"), "always_inline")`。
+    /// 收集期逐 token 串接，`::` 被写成 `: :`（两个冒号 token 各带一个空格），
+    /// 所以两种写法都要认。
+    fn split_std_attr_ns(entry: &str) -> (Option<&str>, &str) {
+        if let Some(i) = entry.find("::") {
+            return (Some(entry[..i].trim()), entry[i + 2..].trim());
+        }
+        if let Some(i) = entry.find(": :") {
+            return (Some(entry[..i].trim()), entry[i + 3..].trim());
+        }
+        (None, entry.trim())
+    }
+
+    /// 拆出属性名与括号参数文本（参数内部空格由 token 串接带入）。
+    fn std_attr_head(entry: &str) -> (&str, Option<&str>) {
+        match entry.find('(') {
+            Some(i) => {
+                let close = entry.rfind(')').unwrap_or(entry.len());
+                let args = if close > i { &entry[i + 1..close] } else { "" };
+                (entry[..i].trim(), Some(args.trim()))
+            },
+            None => (entry, None),
+        }
+    }
+
+    /// 从参数文本里取第一个字符串字面量的内容（`section("x")` / `deprecated("m")`）。
+    fn std_attr_string_arg(args: Option<&str>) -> Option<String> {
+        let args = args?;
+        let start = args.find('"')?;
+        let end = args.rfind('"')?;
+        if end > start {
+            Some(args[start + 1..end].to_string())
+        } else {
+            None
+        }
+    }
+
+    /// 从参数文本里取十进制整数（`aligned(16)` / `vector_size(32)`）。
+    /// 只认纯数字字面量：表达式形式（`aligned(2*sizeof(int))`）留给
+    /// `__attribute__` 路径，这里保底不动，绝不把表达式误读成一个数。
+    fn std_attr_int_arg(args: Option<&str>) -> Option<usize> {
+        let a = args?.trim();
+        let digits: String = a.chars().filter(|c| !c.is_whitespace()).collect();
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse::<usize>().ok()
+    }
+
+    /// 应用一条 `[[...]]` 属性。`ns` 为 `None` 表示无命名空间（C23 标准属性）。
+    /// 效果写进 `target` 而不是 `self.decl_attrs`：调用方要能把这批效果既作用到
+    /// 本条声明、又过账到 `std_attr_tail`（见 `parse_std_attributes` 的注释）。
+    fn apply_std_attribute(
+        &mut self,
+        target: &mut ParsedAttrs,
+        ns: Option<&str>,
+        entry: &str,
+        span: &Span,
+    ) {
+        let (name, args) = Self::std_attr_head(entry);
+        if name.is_empty() {
+            return;
+        }
+        let gnu_ns = ns.is_some();
+        match name {
+            "deprecated" => {
+                // [[deprecated]] / [[deprecated("msg")]]
+                let msg = Self::std_attr_string_arg(args).unwrap_or_default();
+                let msg = if msg.is_empty() { "deprecated".to_string() } else { msg };
+                target.deprecated_msg = Some(msg);
+            },
+            // [[fallthrough]]: 标记 switch case 有意贯穿（`check_implicit_fallthrough` 读它）
+            "fallthrough" => target.is_fallthrough = true,
+            // [[nodiscard]]: 返回值不应被忽略，调用结果被丢弃时发射警告
+            "nodiscard" => target.is_nodiscard = true,
+            // [[maybe_unused]]: 抑制未使用警告
+            "maybe_unused" => target.is_unused = true,
+            // [[noreturn]]: 函数不返回
+            "noreturn" => target.is_noreturn = true,
+            // C23 函数无副作用 / 结果仅依赖参数 ⇒ 等价 always_inline 提示
+            "unsequenced" | "reproducible" => target.is_always_inline = true,
+            // gnu:: 命名空间下的其余名字映射到 __attribute__ 的同一批字段
+            _ if gnu_ns => self.apply_gnu_std_attribute(target, name, args),
+            // 无命名空间的未知属性：gcc 交 `'<name>' attribute directive ignored`
+            _ => {
+                self.diags.push(
+                    Diagnostic::warn(
+                        "W0505",
+                        format!("'{}' attribute directive ignored", name),
+                        span.clone(),
+                    )
+                    .with_hint(
+                        "C23 only defines a fixed set of attributes; use `__attribute__` for \
+                         implementation extensions"
+                            .to_string(),
+                    ),
+                );
+            },
+        }
+    }
+
+    /// `[[gnu::name]]` → `__attribute__((name))` 的字段映射。
+    /// 未列出的名字静默接受（GCC 的 GNU 属性集远大于本实现，逐名告警无意义）。
+    fn apply_gnu_std_attribute(
+        &mut self,
+        target: &mut ParsedAttrs,
+        name: &str,
+        args: Option<&str>,
+    ) {
+        match name {
+            "always_inline" => target.is_always_inline = true,
+            "noinline" => target.is_noinline = true,
+            "noreturn" => target.is_noreturn = true,
+            "unused" | "maybe_unused" => target.is_unused = true,
+            "used" => target.is_used = true,
+            "packed" => target.is_packed = true,
+            "may_alias" => target.may_alias = true,
+            "transparent_union" => target.transparent_union = true,
+            "weak" => target.is_weak = true,
+            "hot" => target.is_hot = true,
+            "cold" => target.is_cold = true,
+            "naked" => target.is_naked = true,
+            "pure" => target.is_pure = true,
+            "const" => target.is_const_attr = true,
+            "malloc" => target.is_malloc = true,
+            "returns_nonnull" => target.returns_nonnull = true,
+            "warn_unused_result" => target.warn_unused_result = true,
+            "retain" => target.is_retain = true,
+            "flatten" => target.is_flatten = true,
+            "no_instrument_function" => target.no_instrument = true,
+            "constructor" => target.is_constructor = true,
+            "destructor" => target.is_destructor = true,
+            "aligned" => {
+                // `[[gnu::aligned(16)]]`；不带参数是「按目标最大对齐」，与
+                // `__attribute__((aligned))` 一样记 16。
+                target.alignment = Some(Self::std_attr_int_arg(args).unwrap_or(16));
+            },
+            "vector_size" => {
+                if let Some(n) = Self::std_attr_int_arg(args) {
+                    target.vector_size = Some(n);
+                }
+            },
+            "section" => {
+                if let Some(s) = Self::std_attr_string_arg(args) {
+                    target.section = Some(s);
+                }
+            },
+            "visibility" => {
+                if let Some(v) = Self::std_attr_string_arg(args) {
+                    target.visibility = Some(v);
+                }
+            },
+            "cleanup" => {
+                if let Some(a) = args {
+                    let a = a.trim();
+                    if !a.is_empty() && a.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                        target.cleanup_fn = Some(a.to_string());
+                    }
+                }
+            },
+            // 其余 GNU 名字（format/alloc_size/target_clones/ifunc/...）：
+            // 这些属性带复杂参数，本入口没有 token 流可回放，静默接受不改语义。
+            _ => {},
         }
     }
 
     /// 剥离 __asm__("label"): GNU asm 标签, 不影响代码生成
+    /// C23 `constexpr` 初值检查（6.7.1：initializer must be a constant expression）。
+    /// 返回 `Some((消息, hint))` 表示不合法，条目错就报，不静默放行。
+    ///
+    /// 三档判据（与宿主 gcc 逐形对齐）：
+    /// * **聚合初始化列表** `{...}`：逐元素问 —— `constexpr struct S s = {1};` 合法，
+    ///   `{f()}` 交 `initializer element is not constant`。旧实现把整个 `InitList`
+    ///   丢给 `eval_full`，于是一枚全常量的聚合初值也被误拒（假收非法程序的反向错误）；
+    /// * **指针**：C23 只许空指针初值 ⇒ `constexpr int *p = &g;` / `= (int*)16` 交
+    ///   `‘constexpr’ pointer initializer is not null`；
+    /// * **其余**：`eval_full` 折得出就合法（整数/浮点/枚举/字符串地址皆然）。
+    fn constexpr_init_violation(
+        init: &Expr,
+        ty: &Type,
+        fenv: bool,
+    ) -> Option<(&'static str, &'static str)> {
+        if let Expr::InitList { inits, .. } = init {
+            for item in inits {
+                let e = match item {
+                    InitItem::Expr(e) => e,
+                    InitItem::Designated { value, .. } => value,
+                };
+                if let Some(v) = Self::constexpr_init_violation(e, ty, fenv) {
+                    return Some(v);
+                }
+            }
+            return None;
+        }
+        if matches!(ty, Type::Ptr(_)) {
+            return match const_eval::eval_full(init, fenv) {
+                Ok(crate::const_eval::ConstValue::Int(0)) => None,
+                Ok(_) => Some((
+                    "\u{2018}constexpr\u{2019} pointer initializer is not null",
+                    "a constexpr pointer may only be initialized with a null pointer constant",
+                )),
+                Err(_) => Some((
+                    "initializer element is not constant",
+                    "C23 constexpr variables must be initialized with a constant expression",
+                )),
+            };
+        }
+        match const_eval::eval_full(init, fenv) {
+            Ok(_) => None,
+            Err(_) => Some((
+                "constexpr variable requires constant initializer",
+                "C23 constexpr variables must be initialized with a constant expression",
+            )),
+        }
+    }
+
     fn skip_asm_label(&mut self) -> Option<String> {
         if self.cur.kind == TokKind::Ident
             && (self.cur.text == "__asm__" || self.cur.text == "__asm" || self.cur.text == "asm")
@@ -5154,7 +5424,9 @@ impl<'a> Parser<'a> {
         if self.cur.kind == TokKind::Ident && self.cur.text == "__extension__" {
             self.advance();
         }
-        // C23 [[attributes]]: 静默跳过
+        // C23 [[attributes]]: 逐条提取语义效果（未知的按 gcc 的 -Wattributes 交 warning）
+        // 本条的过账本从这里起账，防止上一条声明残留的效果被 `decl_attrs` 重置后的补账带进来。
+        self.std_attr_tail = ParsedAttrs::default();
         self.parse_std_attributes();
         // constexpr: C23 编译期常量声明.
         // 变量: 隐含 const + static, 必须常量初始化; 函数: 等价 inline + always_inline.
@@ -5180,6 +5452,11 @@ impl<'a> Parser<'a> {
         self.decl_attrs = ParsedAttrs::default();
         self.decl_attrs.is_constexpr = was_constexpr;
         self.decl_attrs.is_nodiscard = was_nodiscard;
+        // 串首 `[[...]]` 的整笔效果补回（`constexpr`/`nodiscard` 之外还有
+        // `[[gnu::packed]]`/`[[gnu::always_inline]]`/`[[deprecated]]` 等）；
+        // `take()` 保证不会漏到下一条声明。
+        let std_tail = std::mem::take(&mut self.std_attr_tail);
+        self.decl_attrs.merge(std_tail);
         // 🔴 `D1034` 写手第四臂：串首那一枚属性也属于**本条声明**（实测 `T17`
         // `__attribute__((transparent_union)) typedef union U {…} uu;` 宿主 `rc=0`）⇒ 上面那枚重置
         // 把它抹了，这里把透明那一旗记回本条的账（其余属性照旧只由 `leading_attrs` 自己那一路应用）。
@@ -7657,17 +7934,14 @@ impl<'a> Parser<'a> {
                 if let Some(q) = decl_q {
                     self.register_const_value(&name_for_decl.name, q, &init);
                 }
-                // C23 constexpr 变量: 初始化器必须是编译期常量
+                // C23 constexpr 变量: 初始化器必须是编译期常量（6.7.1）。
+                // 聚合逐元素问、指针只许空指针、标量走常量折叠 —— 判据见
+                // `Self::constexpr_init_violation`。
                 if attrs.is_constexpr {
-                    match const_eval::eval_full(&init, self.opts.fenv_access) {
-                        Ok(_) => {}, // 常量表达式, OK
-                        Err(_) => {
-                            self.err_here(
-                                "E0011",
-                                "constexpr variable requires constant initializer",
-                                Some("C23 constexpr variables must be initialized with a constant expression"),
-                            );
-                        },
+                    if let Some((msg, hint)) =
+                        Self::constexpr_init_violation(&init, &ty, self.opts.fenv_access)
+                    {
+                        self.err_here("E0011", msg, Some(hint));
                     }
                 }
                 let decl_ty = if auto_owned { init.ty() } else { ty.clone() };
@@ -25545,6 +25819,82 @@ mod tests {
         assert_eq!(strip_float_suffix("1.5f128").unwrap().0, "1.5");
         // 无后缀返回 None (调用方据此回落为 double)
         assert!(strip_float_suffix("1.5").is_none());
+    }
+
+    /// `[[gnu::...]]` 命名空间形式映射到与 `__attribute__((...))` 相同的字段；
+    /// 无命名空间的未知属性交 W0505（gcc 对未知标准属性也是 warning）；一条 `[[...]]`
+    /// 里的多条属性逐条生效。
+    #[test]
+    fn gnu_namespace_std_attributes_and_unknown_diagnostic() {
+        use crate::ast::Decl;
+        let src = b"[[gnu::always_inline]] static inline int f(void) { return 1; }\n\
+                    [[deprecated(\"old\"), nodiscard]] int g(void);\n\
+                    [[frobnicate]] int h(void);\n";
+        let (prog, diags) = crate::parser::parse(src, "std-attr.c");
+        let unknown: Vec<&str> = diags
+            .iter()
+            .filter(|d| d.code == "W0505")
+            .map(|d| d.msg.as_str())
+            .collect();
+        assert_eq!(
+            unknown,
+            vec!["'frobnicate' attribute directive ignored"],
+            "only the unknown standard attribute may warn: {:?}",
+            diags
+        );
+        let f = prog
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Func(fd) if fd.name.as_str() == "f" => Some(fd),
+                _ => None,
+            })
+            .expect("f must parse");
+        assert!(f.is_always_inline, "[[gnu::always_inline]] must set is_always_inline");
+        let g = prog
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Func(fd) if fd.name.as_str() == "g" => Some(fd),
+                _ => None,
+            })
+            .expect("g must parse");
+        assert!(g.is_nodiscard, "second attribute in the list must apply");
+        assert_eq!(g.deprecated_msg.as_deref(), Some("old"));
+    }
+
+    /// C23 `constexpr` 初值判据：聚合逐元素、指针只许空指针、标量走常量折叠。
+    /// 三个反向锚都是「旧实现错/误拒」的那几形。
+    #[test]
+    fn constexpr_initializer_rules_match_gcc() {
+        let opts = || crate::parser::ParseOptions {
+            is_c23: true,
+            ..Default::default()
+        };
+        for (src, want) in [
+            // 聚合初值全常量 ⇒ 合法（旧实现把整个 InitList 丢给 eval_full ⇒ 误拒）
+            (&b"struct S { int a; }; constexpr struct S s = { 1 };"[..], 0usize),
+            (&b"constexpr int arr[2] = { 1, 2 };"[..], 0),
+            // 空指针初值合法；非空指针不许（null 之外的指针常量一律拒）
+            (&b"constexpr int *p = 0;"[..], 0),
+            (&b"int g; constexpr int *p = &g;"[..], 1),
+            // 非恒定标量初值
+            (&b"int f(void); constexpr int y = f();"[..], 1),
+        ] {
+            let (_prog, diags) = crate::parser::parse_with_opts(src, "cx.c", opts());
+            let n = diags.iter().filter(|d| d.code == "E0011").count();
+            assert_eq!(
+                n,
+                want,
+                "{}: {}",
+                String::from_utf8_lossy(src),
+                diags
+                    .iter()
+                    .map(|d| d.msg.clone())
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            );
+        }
     }
 
     #[test]
