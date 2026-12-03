@@ -197,3 +197,8 @@ fuzz/
 tmpx/
 # Compiled LD_PRELOAD allocator probe; rebuild with scripts/dcc_alloc_count.sh.
 scripts/baselines/alloc_count/*.so
+
+# Kernel baseline 原始快照（只有 --refresh 时写入，脚本与门禁都不读取；
+# 真正的基线是 frames.json / perf.json / stack_chain.json 与各 *.txt 清单）。
+scripts/baselines/frames_raw/
+scripts/baselines/perf_raw/

@@ -1,9 +1,0 @@
-PAIR	kernel/sched/core.o	/root/dcc/scripts/baselines/frames_raw/20261125T142521/dcc-kernel_sched_core.tsv	0	/root/dcc/scripts/baselines/frames_raw/20261125T142521/gcc-kernel_sched_core.tsv	0
-PAIR	mm/page_alloc.o	/root/dcc/scripts/baselines/frames_raw/20261125T142521/dcc-mm_page_alloc.tsv	0	/root/dcc/scripts/baselines/frames_raw/20261125T142521/gcc-mm_page_alloc.tsv	0
-PAIR	fs/open.o	/root/dcc/scripts/baselines/frames_raw/20261125T142521/dcc-fs_open.tsv	0	/root/dcc/scripts/baselines/frames_raw/20261125T142521/gcc-fs_open.tsv	0
-DCC_ONLY	kernel/sched/fair.o	/root/dcc/scripts/baselines/frames_raw/20261125T142521/dcc-kernel_sched_fair.tsv	0	-	0
-DCC_ONLY	kernel/sched/build_policy.o	/root/dcc/scripts/baselines/frames_raw/20261125T142521/dcc-kernel_sched_build_policy.tsv	0	-	0
-DCC_ONLY	mm/memory.o	/root/dcc/scripts/baselines/frames_raw/20261125T142521/dcc-mm_memory.tsv	0	-	0
-DCC_ONLY	fs/read_write.o	/root/dcc/scripts/baselines/frames_raw/20261125T142521/dcc-fs_read_write.tsv	0	-	0
-DCC_ONLY	kernel/fork.o	/root/dcc/scripts/baselines/frames_raw/20261125T142521/dcc-kernel_fork.tsv	0	-	0
-DCC_ONLY	net/core/dev.o	/root/dcc/scripts/baselines/frames_raw/20261125T142521/dcc-net_core_dev.tsv	0	-	0
