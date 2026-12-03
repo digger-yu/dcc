@@ -213,6 +213,54 @@ const INT_MATH_BASES: &[&str] = &[
     "lfloor", "llfloor", "lceil", "llceil",
 ];
 
+/// `MathClass::IntMath` 的**运行期**转发信息。
+///
+/// 这一族返回整型，`libm_symbol()` 故意不转发（历史上只有 `const_eval` 的常量
+/// 折叠路径）。非恒参的调用点要真代码，分两档：
+/// * `ilogb`/`lrint`/`lround`/`llrint`/`llround`：glibc 有同名符号 ⇒ 直接调用，
+///   结果已在 rax（`int`/`long`/`long long`）；
+/// * `lceil`/`llceil`/`lfloor`/`llfloor`：GCC 扩展，glibc **没有**同名符号 ⇒
+///   调 `ceil`/`floor` 再按目标整型转换 xmm0。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntMathRuntime {
+    /// 直接调用该 libm 符号。
+    Call(String),
+    /// 先调浮点符号（结果在 xmm0），再转成 `int_ty`。
+    CallThenConvert {
+        symbol: String,
+        float_ty: Type,
+        int_ty: Type,
+    },
+}
+
+/// 给 `__builtin_` 名的整数返回数学内建产出运行期转发方案。
+pub fn int_math_runtime(prefixed: &str) -> Option<IntMathRuntime> {
+    let base_name = prefixed.strip_prefix("__builtin_")?;
+    let b = classify(base_name)?;
+    if b.class != MathClass::IntMath {
+        return None;
+    }
+    let suf = b.suffix.symbol_suffix();
+    match b.base {
+        "ilogb" | "lrint" | "lround" | "llrint" | "llround" => {
+            Some(IntMathRuntime::Call(format!("{}{}", b.base, suf)))
+        },
+        "lceil" | "llceil" | "lfloor" | "llfloor" => {
+            let f = if b.base.contains("ceil") { "ceil" } else { "floor" };
+            let int_ty = match b.base {
+                "lceil" | "lfloor" => Type::Long,
+                _ => Type::LongLong,
+            };
+            Some(IntMathRuntime::CallThenConvert {
+                symbol: format!("{}{}", f, suf),
+                float_ty: b.suffix.real_type(),
+                int_ty,
+            })
+        },
+        _ => None,
+    }
+}
+
 /// 按**全名**查表（不剥后缀）。命中返回 (表内静态名, 类别)。
 fn lookup_exact(name: &str) -> Option<(&'static str, MathClass)> {
     for &b in REAL_BASES {
@@ -381,5 +429,43 @@ mod tests {
         assert_eq!(result_type("__builtin_isnanf"), Some(Type::Int));
         assert_eq!(libm_symbol("__builtin_isnan"), None);
         assert_eq!(result_type("__builtin_unknown_thing"), None);
+    }
+}
+
+#[cfg(test)]
+mod int_math_runtime_tests {
+    use super::*;
+
+    /// 整数返回的数学内建在**运行期**的分流：glibc 有同名符号的直接转发，
+    /// `lceil`/`llfloor` 这类 GCC 扩展先调 `ceil`/`floor` 再转整型。
+    #[test]
+    fn int_math_runtime_routes_runtime_calls() {
+        assert_eq!(
+            int_math_runtime("__builtin_lround"),
+            Some(IntMathRuntime::Call("lround".to_string()))
+        );
+        assert_eq!(
+            int_math_runtime("__builtin_llrintf"),
+            Some(IntMathRuntime::Call("llrintf".to_string()))
+        );
+        assert_eq!(
+            int_math_runtime("__builtin_llceil"),
+            Some(IntMathRuntime::CallThenConvert {
+                symbol: "ceil".to_string(),
+                float_ty: Type::Double,
+                int_ty: Type::LongLong,
+            })
+        );
+        assert_eq!(
+            int_math_runtime("__builtin_lfloorf"),
+            Some(IntMathRuntime::CallThenConvert {
+                symbol: "floorf".to_string(),
+                float_ty: Type::Float,
+                int_ty: Type::Long,
+            })
+        );
+        // 非 IntMath 类别不该走这条路（sqrt 走普通 libm 转发）。
+        assert_eq!(int_math_runtime("__builtin_sqrt"), None);
+        assert_eq!(int_math_runtime("__builtin_isnan"), None);
     }
 }

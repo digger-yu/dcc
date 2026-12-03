@@ -20483,3 +20483,57 @@ int f(const char *s)
         let _ = std::fs::remove_file(&obj);
     }
 }
+
+/// `_BitInt(N)`（N < 64）的**位精确回绕**：值域是 N 位，不是承载整型的 8/16/32 位。
+/// 覆盖初始化、赋值、复合赋值、函数实参/返回四条转换边界。
+/// 期望退出码按手算：(-2) + 10*0 + 100*(-56) + 1000*(-16) = -21602 ⇒ 低字节 158。
+#[test]
+fn bitint_narrow_wraparound_is_bit_precise() {
+    let src = "_BitInt(3) add3(_BitInt(3) a, _BitInt(3) b) { return a + b; }\n\
+               unsigned _BitInt(4) inc(unsigned _BitInt(4) u) { u += 1; return u; }\n\
+               int main(void) {\n\
+                   _BitInt(3) a = 3;\n\
+                   _BitInt(3) r = add3(a, a);\n\
+                   unsigned _BitInt(4) w = 15;\n\
+                   unsigned _BitInt(4) w2 = inc(w);\n\
+                   _BitInt(8) m = 100;\n\
+                   _BitInt(8) m2 = m + m;\n\
+                   _BitInt(5) s = 2;\n\
+                   s <<= 3;\n\
+                   int sum = 0;\n\
+                   sum += (int)r;\n\
+                   sum += 10 * (int)w2;\n\
+                   sum += 100 * (int)m2;\n\
+                   sum += 1000 * (int)s;\n\
+                   return sum;\n\
+               }\n";
+    let (out, exe) = run_compile_and_run_flags("bitint-wraparound", src, &["-std=c2y"]);
+    assert!(
+        out.status.success(),
+        "-std=c2y 编译失败: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(run_exe(&exe), 158, "_BitInt(N) 回绕语义不对");
+}
+
+/// 整数返回的数学内建（`lround`/`llrint`/`lceil`/`llfloor`）在**非恒参**调用点
+/// 也必须有真实现（此前只有 `const_eval` 的常量折叠路径，非恒参直接 E0018）。
+/// 期望值与宿主 gcc -O2 -lm 的输出逐字一致：`3 2 -2 -3` / `4 4`。
+#[test]
+fn int_returning_math_builtins_have_runtime_path() {
+    let src = "#include <stdio.h>\n\
+               volatile double v = 2.5;\n\
+               volatile double w = -2.3;\n\
+               int main(void) {\n\
+                   printf(\"%ld %lld %ld %lld\\n\",\n\
+                       __builtin_lround(v), __builtin_llrint(v),\n\
+                       __builtin_lceil(w), __builtin_llfloor(w));\n\
+                   printf(\"%ld %lld\\n\", __builtin_lroundf(3.5f), __builtin_llrintl(4.5L));\n\
+                   return 0;\n\
+               }\n";
+    let (out, exe) = run_compile_and_run_flags("int-math-runtime", src, &["-lm"]);
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
+    let (code, stdout, _) = run_exe_bounded(&exe);
+    assert_eq!(code, 0, "运行退出码不对");
+    assert_eq!(String::from_utf8_lossy(&stdout), "3 2 -2 -3\n4 4\n", "运行期取整语义不对");
+}

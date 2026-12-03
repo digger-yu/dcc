@@ -561,11 +561,46 @@ impl Codegen {
         // movzbq dst8, dst64：0/1 落到整个 64 位寄存器，后续按任意宽度读都对。
         self.emit_insn(&Insn::mov_ext(false, Width::B8, Width::B64, dst, dst));
     }
+    /// `_BitInt(N)`（N < 64）的**值截断**：左移 `64-N` 再按符号性右移回去。
+    /// 一对移位同时完成「截到 N 位」与「按 N 位符号/零扩展」，不用物化掩码常量。
+    ///
+    /// 为什么不能靠承载整型的窄化：`_BitInt(3)` 的承载是 `SChar`，`(signed char)7`
+    /// 仍然是 7，而 `(_BitInt(3))7` 必须是 -1（值域 {-4..3}）。
+    pub(crate) fn gen_bitint_truncate(&mut self, dst: u8, bits: u32, signed: bool) {
+        if bits == 0 || bits >= 64 {
+            return;
+        }
+        use crate::codegen::shared::asm_operand::Width;
+        use crate::codegen::x86_64::opcode::{
+            Operand as OpcodeOperand, ShiftAmount, ShiftOp, X86_64Opcode,
+        };
+        let sh = (64 - bits) as u8;
+        for op in [
+            ShiftOp::Shl,
+            if signed { ShiftOp::Sar } else { ShiftOp::Shr },
+        ] {
+            let insn = Insn::new(
+                X86_64Opcode::Shift {
+                    op,
+                    width: Width::B64,
+                    dst: OpcodeOperand::Reg(dst, Width::B64),
+                    amount: ShiftAmount::Imm8(sh),
+                },
+                &[],
+            );
+            self.emit_insn(&insn);
+        }
+    }
     pub(crate) fn gen_int_narrow_cast(&mut self, dst: u8, target_ty: &Type) {
         // `_Bool` 不是「无符号 1 字节整数」：宽度截断会把 0x200 变成 0，必须先归一化。
         // 旧写法把 Bool 并进下面 `UChar` 分支（`movzbq %al`），这正是 根因。
         if matches!(target_ty, Type::Bool) {
             self.emit_normalize_bool(dst);
+            return;
+        }
+        // `_BitInt(N)`：语义宽度是 N 而不是承载整型的 8/16/32 位。
+        if let Type::BitInt { bits, unsigned } = target_ty {
+            self.gen_bitint_truncate(dst, *bits, !*unsigned);
             return;
         }
         let is_signed = Self::is_signed_int(target_ty) || matches!(target_ty, Type::Char);
@@ -688,6 +723,11 @@ impl Codegen {
             self.convert_implicit_value_in_reg(reg, lty, rty);
             return;
         }
+        // `_BitInt(N)`：赋值结果也要按 N 位回绕（值域随 N 收窄，不是承载整型的宽度）。
+        if let Type::BitInt { bits, unsigned } = lty {
+            self.gen_bitint_truncate(reg, *bits, !*unsigned);
+            return;
+        }
         let signed = match lty {
             Type::Enum(_, _, Some(u)) => Self::is_signed_int(&u.base),
             Type::UChar | Type::UShort | Type::UInt => false,
@@ -796,6 +836,11 @@ impl Codegen {
         {
             self.emit_implicit_float_to_int(reg, &src, tgt);
         }
+        // `_BitInt(N)`：初值也要按**语义宽度** N 截断（`_BitInt(3) c = 6;` 存 -2），
+        // 承载整型的 1/2/4/8 字节宽度不够。浮点源这一步之前已转成整数载体。
+        if let Type::BitInt { bits, unsigned } = tgt {
+            self.gen_bitint_truncate(reg, *bits, !*unsigned);
+        }
     }
 
     /// 标量内存左值（Index / Deref / Member / 通用回退）在 store 之后把赋值表达式
@@ -843,6 +888,11 @@ impl Codegen {
     pub(crate) fn convert_assign_rhs_in_reg_for_store(&mut self, reg: u8, lty: &Type, rty: &Type) {
         let src = self.complex_to_scalar_take_real(reg, rty, lty);
         self.convert_assign_rhs_float_to_int(reg, lty, &src);
+        // `_BitInt(N)` 左值：store 只按对象字节数截断，N 位回绕没人替它做 ⇒
+        // `_BitInt(3) g; g = 6;` 会存 6 而不是 -2，这里补上。
+        if let Type::BitInt { bits, unsigned } = lty {
+            self.gen_bitint_truncate(reg, *bits, !*unsigned);
+        }
     }
 
     /// 浮点右值 → 整数左值的那一段转换（上面两个入口共用）。

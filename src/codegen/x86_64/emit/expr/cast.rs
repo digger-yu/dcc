@@ -111,6 +111,17 @@ impl Codegen {
             self.emit_lea_r13(0, temp_off);
             return;
         }
+        // `_BitInt(N)`（N < 64）目标：值模型是承载整型，但**语义宽度是 N**。
+        // 承载整型的窄化不够（`(signed char)7 == 7`，而 `(_BitInt(3))7 == -1`），
+        // 所以整数源先求值到 dst，再按 N 位截断扩回。浮点源仍走下面的承载类型
+        // 机械路径（那是 libgcc 浮点→整型转换的入口，暂不在这里二次截断）。
+        if let Type::BitInt { bits, unsigned } = ty {
+            if *bits < 64 && Self::is_integer_type(&e.ty()) {
+                self.gen_expr(e, dst);
+                self.gen_bitint_truncate(dst, *bits, !*unsigned);
+                return;
+            }
+        }
         // `_BitInt(N)` 在**类型系统**里保留语义精度（`_Generic`/`wb` 字面量需要），
         // 但值表示就是后端承载它的标准整型（见 `Type::bitint_base`）。这里把两侧
         // 都降级到承载类型后再走既有标量转换机械路径：窄化/符号扩展、浮点转换、

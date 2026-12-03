@@ -9006,6 +9006,29 @@ impl Codegen {
                         self.mov(dst, 0);
                     }
                     true
+                } else if let Some(rt) = crate::libm_builtins::int_math_runtime(name) {
+                    // 整数返回的数学内建（`lround`/`llrint`/`ilogb`/`lceil`/`llfloor`...）。
+                    // 常量实参那条路 `const_eval` 已折叠；这里是**运行期**通道：
+                    //   * glibc 有同名符号的直接转发，结果在 rax；
+                    //   * `lceil`/`llceil`/`lfloor`/`llfloor` 是 GCC 扩展，glibc 没有
+                    //     符号 ⇒ 调 `ceil`/`floor` 再按目标整型转换。
+                    match rt {
+                        crate::libm_builtins::IntMathRuntime::Call(sym) => {
+                            self.emit_sysv_call(Some(&sym), None, args, None);
+                            if dst != 0 {
+                                self.mov(dst, 0);
+                            }
+                        },
+                        crate::libm_builtins::IntMathRuntime::CallThenConvert {
+                            symbol,
+                            float_ty,
+                            int_ty,
+                        } => {
+                            self.emit_sysv_call(Some(&symbol), None, args, None);
+                            self.emit_implicit_float_to_int(dst, &float_ty, &int_ty);
+                        },
+                    }
+                    true
                 } else if let Some(libm) = crate::libm_builtins::libm_symbol(name) {
                     // 传统 f/l 后缀的 libm 数学内建（acos/hypot/fmod/nearbyint/
                     // ldexp/cabs/csqrt/...）：转发到同名 libm 符号。
