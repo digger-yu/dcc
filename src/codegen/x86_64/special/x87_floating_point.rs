@@ -903,7 +903,11 @@ impl Codegen {
                 ); // and al, ah → 排除 unordered
                 if invert {
                     // xor al, 1 = 34 01 (no REX). 80 /6 ib would grow the insn; keep raw.
-                    self.emit_insn(&Insn::raw_bytes(&[0x34, 0x01]));
+                    // 必须带 gas_text: 不带时 -S 路径渲染成 "/* raw */"，被 as 当注释吞掉,
+                    // `!=` 的取反就在文本路径上静默消失（parity: double_args 53 vs 52）。
+                    self.emit_insn(
+                        &Insn::raw_bytes(&[0x34, 0x01]).with_gas("xor $1, %al".to_string()),
+                    );
                 }
                 self.emit_insn(&Insn::new(
                     crate::codegen::x86_64::opcode::X86_64Opcode::MovExt {
