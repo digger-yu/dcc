@@ -55,7 +55,7 @@ ssa/regalloc.rs::analyze
 | **177 注释已作废** | `:107-119` | 作者原话：177 是 REX.B 编码缺陷（`movb`/`setcc` 未映射 `%r8b/%r9b`），修复后 364 语料四档全绿，"不要把它当成 r8/r9 不安全" |
 | 延伸池跨 call 有 save/restore | `abi/call.rs:16-36`（声明）、`:54-117`（实现） | 所以"caller-saved 不能跨 call"是错的 |
 | `r10/r11` 已被逐号否决 | `regalloc.rs:784-797` | r10 = 静态链/对齐 scratch；r11 = trampoline/间接 call 目的/聚合传参暂存（`call.rs:273,536-575,854`） |
-| 池满统计与判定 | `:264-269`（`poolfull_no_call` / `poolexh_*`）、`:1031-1036` | **这是真实的收益来源** |
+| 池满统计与判定 | `:264-269`（`pool_full_rejects` / `poolfull_no_call`；文档早先写作 `poolexh_*`，代码里已无此名）、`:1031-1036` | **这是真实的收益来源** |
 | scratch 让位在分配期 | `:850-859,869-871`（闭包）、`regbank.rs:59-68` | v1 提的"新增静态配额"是重复建设 |
 
 ### 1.3 与后端衔接的五个事实（v1 说错了三个）
@@ -280,8 +280,10 @@ fn spill_reload_plan(f: &Function, segs: &mut Vec<Segment>) -> Vec<EntryCopy>;
 
 ### R0 度量（0.5 人日）—— **已落地**（`DCC_REGALLOC_STATS=1`，见 §11）
 
-`DCC_REGALLOC_STATS=1` 输出：每函数候选数 / 入家数 / `poolfull_no_call` / `poolexh_*` /
-spill 带槽数 / frame 字节 / 被拒原因直方图。**这是决定后面做不做的唯一依据。**
+`DCC_REGALLOC_STATS=1` 输出：每函数候选数 / 入家数（`callee`+`ext`）/ `poolfull` /
+`poolfull_no_call` / `poolfull_needssave` / spill 带槽数 / frame 字节 / 被拒原因直方图。
+（早期草稿里的 `poolexh_*` 在代码里没有对应字段，现名是 `pool_full_rejects`；落地口径见 §11.1。）
+**这是决定后面做不做的唯一依据。**
 
 ### R1 干涉位集化（2 人日，产物不变）—— **已存在**（`liveness::Interference` 已是密集 id + 位集，无待办）
 
@@ -364,7 +366,8 @@ frame 字节不增；结构化展开的尺寸膨胀 ≤1%（因 `rebuild_bb` 重
 | 段家落地 | `DCC_REGALLOC_STATS=1` 统计"`home=None` 的段声明数" | 必须 0（否则 R3 前置 i 失效） |
 
 **两条必须新增的读数**：`spill_slots_in_band`（不是"带槽数下降"这种模糊口径）与
-`reload_eliminated`（R4 消掉的 load/store 条数）。
+`reload_eliminated`（R4 消掉的 load/store 条数）。前者已由 `[regalloc-frame]` 的
+`spill_slots` 提供（帧上真实付出的槽数，见 §11.1）；后者随 R4 才产出。
 
 ---
 
@@ -494,10 +497,30 @@ M1 的真实收益是「少 651 条 save/restore、代码小 0.06%」，代价�
 | 自举 `scripts/bootstrap.sh` | 8 passed / 0 failed（`dcc0` 构建、14 组自检、byte + semantic 确定性、4 文件多编译一致性） |
 | torture（`scripts/torture_test.sh all`） | compile 2012/2012、execute 1701/1701，**fail 0**；na 4（s390x/ia64/powerpc 无后端） |
 | 内核 TU 确定性产物读数（6 个 `-O2` 对象，不依赖墙钟） | 字节 5 392 616 → 5 392 240（**−376，−0.007%**）；指令 649 544 → 649 782（**+238，+0.04%**）；callee-saved 存取 9 108 → 8 757（**−351，−3.9%**） |
-| 时间门 `kernel_perf_baseline.sh --check` | **仍无有效结论**：三次尝试都撞上同机并发负载（连不经本次改动的 `-O0` 都报 ×1.23–×2.5）。可用替代证据是 §11.4 的配对 A/B 编译时间 1.004 |
+| 分配自检 `DCC_FACTS_STRICT=1` | 610 夹具 × `-O2` 全扫一遍：`FACTS_STRICT` 与 panic 均 0 次 |
+| 时间门 `kernel_perf_baseline.sh --check` | **仍无有效结论**：三次尝试（含一次机器近乎空闲的时段）都不通过，且失败集中在**改动管不到的地方** —— `-O0` 就 ×1.04…×1.13（`core.i`/`fair.i` 全档反而在门内），说明绝对时间口径在这台机器上不可复现。可用替代证据是 §11.4 的配对 A/B 编译时间 1.004 |
 
 内核对象上的「指令数 +0.04%」与语料上的「−0.16%」方向相反，原因是：`call_sites ≤ 1` 的函数里延伸池家的存取是**每次 call 一对**（2 条），与 callee-saved 的函数级 1 save + 1 restore（2 条）基本打平；而 r8/r9 被家占住后，发射侧的嵌套右操作数暂存会更多走 `borrow-rcx`（push/pop 一对）退路。净效果在两种语料上都落在 ±0.2% 内，与「收益量级有限」的判断一致。
 
-**仍未闭合**：`reload_eliminated`（R4 的读数）、段数/`home=None` 段数/段级不交叠断言（R3 的读数）、以及需要空闲机器的 `kernel_perf_baseline.sh --check`。
+**仍未闭合**：`reload_eliminated`（R4 的读数）、段数/`home=None` 段数/段级不交叠断言（R3 的读数）、以及需要干净机器复现的 `kernel_perf_baseline.sh --check`。前两项随 R3/R4 启动才会有，第三项已被证明与本次改动无关（`-O0` 也报非门内），见 §11.7。
+
+### 11.7 技术债的量化与阻塞点（§11.3 第 1、2 条的续查）
+
+两处债都是「延伸池家的保存槽／存取窗口可以更省」，但**量化之后仍然不能顺手做**，理由不是工作量而是判据不可得：
+
+**量化**（610 夹具 `-O2`，把 `DCC_REGALLOC_STATS` 的 `ext=` 与对象里该函数的 `call` 数对上）：
+357 个函数至少有 1 个延伸池家（共 371 个家），其中 **284 个函数对象里一条 call 都没有**
+（占 80%），它们的 `<名#save>` 槽纯属浪费 —— **284 × 8 B ≈ 2.3 KB**，足以把 §11.2 的
++720 B 帧增长翻成约 −1.5 KB。只有 53 个函数是「1 call、窗口真开」，其余 20 个函数
+在对象里有 ≥2 条 call（最多 64 条）却有延伸池家 —— 这就是下一条偏差的实物证据。
+
+**阻塞点**：要跳过这些槽，需要「本函数不会开窗口」这个事实，而它在两种口径里都拿不到：
+
+- **IR 口径不可用**。`Call`/`Invoke` 之外，以下发射路径也会发 call，而 IR 里没有对应指令：`PreservedDecl` 的 `__attribute__((cleanup))` 调用、`VaArg`、TLS 初始化、栈保护失败路径。按 IR 判定「没有 call ⇒ 不用槽」会在这些函数上直接漏存，属于 miscompile，不是性能问题。
+- **发射期口径太晚**。帧在序言就要定下来（`frame_plan` → `LayoutMap::resolve`），而「这段体里到底有没有发过 call」要等体发射完才知道；两阶段发射（体先缓冲、序言后定帧）能解决，但那是重排发射器，不属于「清债」。
+
+因此结论维持不做的同时，记下两条已知偏差（第二条有上文 20 个函数为证）：
+1. `call_site_count` 同样只数 `Call`/`Invoke`，所以它对上述四类 call 是**低估**；低估使「不跨 call」更容易成立、更多值进延伸池，而延伸池窗口是无条件兜住的，所以**不会错码**，最坏只是多付存取 —— 这与 §11.3 第 2 条是同一件事。
+2. 若要继续压帧，正确的顺序是先让窗口「按点」精确（需要把上述四类 call 纳入 IR 或另设发射事实），再谈撤 `calls ≤ 1` 代价门；反过来做没有收益。
 
 
