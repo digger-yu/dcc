@@ -112,7 +112,7 @@
 | `kernel_boot_gate.sh` | **启动门禁两档**：gate 档未压缩 cpio，判据到 `Run /init as init process` 且无 stack guard page/panic；target 档 `debug_pagealloc=on`+gzip，**必须等到 init 收尾标记**（`GATE_INIT_GRACE`）——陈旧 initramfs 里旧 init 直接 `return 0` 会让「到了 /init 就死」假 PASS（详见报告） |
 | `kernel_frame_baseline.sh` | **帧基线 ratchet**：帧 = 序言 push 数×8 + 首个 `sub rsp,<imm>`（VLA 单列、naked/thunk 排除），`--check` 判 adjusted 总和与 p95 不退化（实测 351 808 B ×0.999、p95 304 B） |
 | `kernel_stack_chain.sh` | **栈链门禁**：37 个符号链的静态帧峰和 ≤ 冻结基线 ×1.01；「PID 1 深链 ≤10 500 B」判据的来源（实测 10 320 B） |
-| `kernel_perf_baseline.sh` | **跨 PR 编译性能基线**：固定 6 个内核 `.i`，轮内配对测 `-O0/-O1/-O2` 墙钟与峰值 RSS，写/查 `scripts/baselines/perf.json`（`--write`/`--check`，R≥15 + median 比值 + 符号检验）。注意基线冻结时机必须早于被考核的改动，否则看不见重构自身的回归（已踩过的教训） |
+| `kernel_perf_baseline.sh` | **跨 PR 编译性能基线**：固定 6 个内核 `.i`，轮内配对测 `-O0/-O1/-O2` 墙钟与峰值 RSS，写/查 `scripts/baselines/perf.json`（`--write`/`--check`，R≥15 + median 比值 + 符号检验）。**同轮还测 gcc 腿**：从 `$GCC_REF`（默认 `/root/build-gcc-ref`）的 kbuild `.cmd` 取原命令、`cwd=O=`、只改 `-o` 与 `-O*`，每格写 `gcc_ns`/`gcc_rc`/`ratio_dcc_gcc`（目标 0.5）；`--check` 打印 `RATIO:` 但默认只报不判红（`PERF_RATIO_GATE=1` 才按 `PERF_RATIO_MAX` 判）。`-O0` 档 gcc 编不了内核 TU（`impossible constraint in ‘asm’`），该档记 rc 并 SKIP。注意基线冻结时机必须早于被考核的改动，否则看不见重构自身的回归（已踩过的教训） |
 | `kernel_scan_jump_table.sh` | vmlinux 的 `__jump_table` 逐条解码 code 目标首指令（0xeb/0xe9 正常，0x90 NOP 要配 init 位），是链接后的第二道闸；`.o` 级的第一道是 `audit_jump_label_sites.py` |
 | `runtime_closure.sh` | **产物链闭包三审计**：`--audit-artifacts`（18 项）/ `--audit-dtc`（17 个输入逐字节）/ `--audit-cc1`（全树 `.cmd` 首 token + 产物 `.comment`），另有 `--stress`（-smp 4 + virtio-net 两侧 RT\|/MOD\| 逐字节）；判据的来源 |
 

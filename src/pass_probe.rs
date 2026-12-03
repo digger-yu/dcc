@@ -105,6 +105,35 @@ pub(crate) fn probe_fn<R: Hit>(name: &'static str, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// 子阶段计时守卫：`DCC_PASS_STATS` 关闭时 [`span`] 返回 `None`，调用点只剩一次
+/// `OnceLock` 读 + 分支（与 `probe`/`probe_fn` 同一纪律）。
+///
+/// 名字用 `<parent>#<phase>`（如 `function_inline#snapshot`），`flush` 的降序表
+/// 会把它排在父 pass 旁边——父行仍是「含子阶段」的总时间，子行是其中一段，
+/// **不要**把父子相加。
+pub(crate) struct Span {
+    name: &'static str,
+    t0: std::time::Instant,
+}
+
+impl Drop for Span {
+    fn drop(&mut self) {
+        record(self.name, false, self.t0.elapsed().as_nanos());
+    }
+}
+
+/// 打开一段子阶段计时；统计关闭时返回 `None`（`?` 用不上，调用点写 `let _s = …;`
+/// 即可——守卫在作用域结束时自动记账）。
+pub(crate) fn span(name: &'static str) -> Option<Span> {
+    if !enabled() {
+        return None;
+    }
+    Some(Span {
+        name,
+        t0: std::time::Instant::now(),
+    })
+}
+
 /// 打印本模块的体检表并清空。
 pub(crate) fn flush(tag: &str) {
     if !enabled() {

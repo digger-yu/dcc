@@ -899,6 +899,9 @@ fn run_ssa_passes(
         facts.materialize_all(module.source());
     }
     let _facts_scope = if facts_on {
+        // `#facts_clone`：`ModuleFacts` 整表深拷（1647 函数规模下 `funcs` 是主体）。
+        // L2 值不值得做，就看这一格占 TU 的比例。
+        let _s = crate::pass_probe::span("ssa_passes#facts_clone");
         Some(crate::facts::install(std::rc::Rc::new(facts.clone())))
     } else {
         None
@@ -8731,7 +8734,12 @@ struct FwdCtx {
     fresh_pointers: std::collections::HashSet<String>,
     call_exposed: std::collections::HashSet<String>,
     opaque_call: bool,
-    nondistinct_symbols: std::collections::HashSet<String>,
+    /// 本 TU 的「非 distinct 符号」基线集合。整个 pass 内不变，用 `Rc` 共享；
+    /// 调用点判据是 `基线 ∪ 本函数增量`（见 `nondistinct_extra`）。
+    nondistinct_symbols: std::rc::Rc<std::collections::HashSet<String>>,
+    /// 本函数新登记的 asm 提及 / static 别名（通常为空）。旧写法把基线整体
+    /// `clone()` 进每个函数：`fair.i -O1` 实测 1647 次 clone 共 215 ms（占该 pass 57%）。
+    nondistinct_extra: std::collections::HashSet<String>,
     strict_aliasing: bool,
     var_types: HashMap<String, Type>,
 }
@@ -8894,7 +8902,10 @@ fn mem_direct_roots_disjoint(a: &str, b: &str, ctx: &FwdCtx) -> bool {
         (true, false) => !ctx.asm_mentioned.contains(ra),
         (false, true) => !ctx.asm_mentioned.contains(rb),
         (false, false) => {
-            !ctx.nondistinct_symbols.contains(ra) && !ctx.nondistinct_symbols.contains(rb)
+            !ctx.nondistinct_symbols.contains(ra)
+                && !ctx.nondistinct_extra.contains(ra)
+                && !ctx.nondistinct_symbols.contains(rb)
+                && !ctx.nondistinct_extra.contains(rb)
         },
     }
 }
@@ -10427,6 +10438,8 @@ impl StaticZeroScan<'_> {
 /// 只在**直线**上成立：循环让事实在回边上失效，所以循环的条件与体一律不代、
 /// 进出都清表；有 goto/标号的函数整个放弃（跳转可以绕过存储）。
 fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
+    // 子阶段计时：setup = 主循环之前的 TU 级准备（全局表、static 事实、别名集合）。
+    let s_setup = crate::pass_probe::span("forward_memory_values#setup");
     let mut allocation_functions: HashSet<String> =
         ["malloc", "calloc", "__builtin_malloc", "__builtin_calloc"]
             .into_iter()
@@ -10529,30 +10542,53 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
     // 新加的名字。旧写法在每个函数体上 `global_types.clone()` —— 与
     // `implicit_builtins::rewrite` 同一形状的 O(函数数 × 全局数)：
     // `kernel/sched/fair.i -O1` 里这一格独占 4.67 s（docs/…§8.12）。
+    drop(s_setup);
     let mut shared_var_types = global_types.clone();
     let mut shared_volatile = global_vol.clone();
+    // 基线集合整 TU 不变：一次 `Rc::new` 之后各函数只共享指针。
+    let nondistinct_rc: std::rc::Rc<std::collections::HashSet<String>> =
+        std::rc::Rc::new(nondistinct_symbols);
     let mut any = false;
+    // `#func` = 整个每函数循环（含所有前置扫描）；`#fwd` 是其中真正改写的部分。
+    let _s_func = crate::pass_probe::span("forward_memory_values#func");
     for decl in &mut prog.decls {
         let Decl::Func(f) = decl else { continue };
+        let s_prep = crate::pass_probe::span("forward_memory_values#pf_params");
         let param_names: std::collections::HashSet<String> = f
             .params
             .iter()
             .filter_map(|p| p.name.as_ref().map(|id| id.name.to_string()))
             .collect();
-        if func_contains_rt_call(f, &rt_names) {
+        // 逐趟子阶段计时（`DCC_PASS_STATS=1`）：八趟前置扫描各一行，
+        // 用来决定「先融哪两趟」，而不是按代码顺序猜。
+        let rt_hit = {
+            let _s = crate::pass_probe::span("forward_memory_values#scan_rt");
+            func_contains_rt_call(f, &rt_names)
+        };
+        if rt_hit {
             continue;
         }
         let Some(body) = &mut f.body else { continue };
-        if block_mentions_goto_or_label(&body.items) {
+        let goto_hit = {
+            let _s = crate::pass_probe::span("forward_memory_values#scan_goto");
+            block_mentions_goto_or_label(&body.items)
+        };
+        if goto_hit {
             continue;
         }
         let mut cleanup_fns = std::collections::HashSet::new();
-        collect_cleanup_fn_names(body, &mut cleanup_fns);
+        {
+            let _s = crate::pass_probe::span("forward_memory_values#scan_cleanup");
+            collect_cleanup_fn_names(body, &mut cleanup_fns);
+        }
         if !cleanup_fns.is_empty() {
             continue;
         }
         let mut decl_counts: HashMap<String, usize> = HashMap::new();
-        count_var_decls(&body.items, &mut decl_counts);
+        {
+            let _s = crate::pass_probe::span("forward_memory_values#scan_decls");
+            count_var_decls(&body.items, &mut decl_counts);
+        }
         // 同名局部声明不止一处，或局部遮蔽了形参/全局：一个键两对象，整函数放弃。
         if decl_counts.values().any(|c| *c > 1)
             || decl_counts
@@ -10577,36 +10613,53 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
             .chain(decl_counts.keys())
             .cloned()
             .collect();
+        drop(s_prep);
         let mut automatic_names = std::collections::HashSet::new();
         let mut static_symbols = std::collections::HashSet::new();
         let mut asm_mentioned: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut function_nondistinct = nondistinct_symbols.clone();
-        collect_fwd_local_storage(
-            &body.items,
-            &mut automatic_names,
-            &mut asm_mentioned,
-            &mut static_symbols,
-            &mut function_nondistinct,
-            &mut var_types,
-        );
-        if global_asm {
-            function_nondistinct.extend(static_symbols);
+        // 只维护本函数的增量；基线集合共享（`nondistinct_rc`），不再每函数深拷。
+        let mut function_nondistinct_extra: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        {
+            let _s = crate::pass_probe::span("forward_memory_values#scan_storage");
+            collect_fwd_local_storage(
+                &body.items,
+                &mut automatic_names,
+                &mut asm_mentioned,
+                &mut static_symbols,
+                &mut function_nondistinct_extra,
+                &mut var_types,
+            );
         }
-        collect_fwd_volatile_locals(&body.items, &mut volatile_names);
+        if global_asm {
+            function_nondistinct_extra.extend(static_symbols);
+        }
+        {
+            let _s = crate::pass_probe::span("forward_memory_values#scan_volatile");
+            collect_fwd_volatile_locals(&body.items, &mut volatile_names);
+        }
         let mut writes: HashMap<String, Vec<Expr>> = HashMap::new();
         let mut addr_taken: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut incdec: std::collections::HashSet<String> = std::collections::HashSet::new();
-        scan_copy_facts_items(
-            &body.items,
-            &mut writes,
-            &mut addr_taken,
-            &mut asm_mentioned,
-            &mut incdec,
-        );
+        {
+            let _s = crate::pass_probe::span("forward_memory_values#scan_copyfacts");
+            scan_copy_facts_items(
+                &body.items,
+                &mut writes,
+                &mut addr_taken,
+                &mut asm_mentioned,
+                &mut incdec,
+            );
+        }
         let pointer_targets = known_pointer_targets(&writes, &addr_taken, &asm_mentioned, &incdec);
-        let (call_exposed, mut opaque_call) =
-            analyze_call_exposure(body, &automatic_names, &pointer_targets);
-        opaque_call |= crate::ast_dispatch::collect(body).any_nested_func;
+        let (call_exposed, mut opaque_call) = {
+            let _s = crate::pass_probe::span("forward_memory_values#scan_callx");
+            analyze_call_exposure(body, &automatic_names, &pointer_targets)
+        };
+        {
+            let _s = crate::pass_probe::span("forward_memory_values#scan_nested");
+            opaque_call |= crate::ast_dispatch::collect(body).any_nested_func;
+        }
         let stable: std::collections::HashSet<String> = param_names
             .iter()
             .chain(decl_counts.keys())
@@ -10663,16 +10716,24 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
             fresh_pointers,
             call_exposed,
             opaque_call,
-            nondistinct_symbols: function_nondistinct,
+            nondistinct_symbols: std::rc::Rc::clone(&nondistinct_rc),
+            nondistinct_extra: function_nondistinct_extra,
             strict_aliasing,
             var_types,
         };
-        let mut facts: HashMap<String, MemVal> = static_zero
-            .iter()
-            .map(|(name, ty)| (format!("#{name}"), MemVal::Lit(0, ty.clone())))
-            .collect();
-        facts.extend(static_const_facts.iter().cloned());
-        any |= fwd_items(&mut body.items, &mut facts, &ctx);
+        let mut facts: HashMap<String, MemVal> = {
+            let _s = crate::pass_probe::span("forward_memory_values#pf_facts_build");
+            let mut m: HashMap<String, MemVal> = static_zero
+                .iter()
+                .map(|(name, ty)| (format!("#{name}"), MemVal::Lit(0, ty.clone())))
+                .collect();
+            m.extend(static_const_facts.iter().cloned());
+            m
+        };
+        {
+            let _s = crate::pass_probe::span("forward_memory_values#fwd");
+            any |= fwd_items(&mut body.items, &mut facts, &ctx);
+        }
         let FwdCtx {
             var_types,
             volatile_names,
@@ -10680,12 +10741,15 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
         } = ctx;
         shared_var_types = var_types;
         shared_volatile = volatile_names;
-        for n in &local_names {
-            if !global_types.contains_key(n) {
-                shared_var_types.remove(n);
-            }
-            if !global_vol.contains(n) {
-                shared_volatile.remove(n);
+        {
+            let _s = crate::pass_probe::span("forward_memory_values#pf_unreg");
+            for n in &local_names {
+                if !global_types.contains_key(n) {
+                    shared_var_types.remove(n);
+                }
+                if !global_vol.contains(n) {
+                    shared_volatile.remove(n);
+                }
             }
         }
     }
@@ -16460,26 +16524,34 @@ fn function_inline(module: &mut Module, level: u8) {
     // 函数体只按 `Arc` 快照一次（展开时读的是这一份**原始**体，与旧实现同语义，
     // 保证产物逐字节不变）；此后表与 `forced_only()` 视图之间只复制 `Arc` 指针，
     // 不再整棵深拷函数体 AST。
-    let funcs: HashMap<String, std::sync::Arc<FuncDecl>> = prog
-        .decls
-        .iter()
-        .filter_map(|d| match d {
-            Decl::Func(f) if f.body.is_some() => {
-                Some((f.name.name.to_string(), std::sync::Arc::new((**f).clone())))
-            },
-            _ => None,
-        })
-        .collect();
+    let funcs: HashMap<String, std::sync::Arc<FuncDecl>> = {
+        // 子阶段计时（`DCC_PASS_STATS=1` 时打印 `function_inline#snapshot`）。
+        let _s = crate::pass_probe::span("function_inline#snapshot");
+        prog.decls
+            .iter()
+            .filter_map(|d| match d {
+                Decl::Func(f) if f.body.is_some() => {
+                    Some((f.name.name.to_string(), std::sync::Arc::new((**f).clone())))
+                },
+                _ => None,
+            })
+            .collect()
+    };
     if funcs.is_empty() {
         return;
     }
-    let table = InlineTable::build(funcs, prog);
     // `forced_only()` 现在只筛 `always_inline` 的 `Arc`，不再深拷整张表。
-    let forced_table = if inline_walk_enabled() {
-        Some(table.forced_only())
-    } else {
-        None
+    let (table, forced_table) = {
+        let _s = crate::pass_probe::span("function_inline#table");
+        let table = InlineTable::build(funcs, prog);
+        let forced = if inline_walk_enabled() {
+            Some(table.forced_only())
+        } else {
+            None
+        };
+        (table, forced)
     };
+    let _s_walk = crate::pass_probe::span("function_inline#walk");
     for decl in &mut prog.decls {
         if let Decl::Func(f) = decl {
             let caller_flatten = f.is_flatten;
@@ -16491,7 +16563,10 @@ fn function_inline(module: &mut Module, level: u8) {
                     eprintln!("CALLER| {}", f.name.name);
                 }
                 // 闸门关着时这一条通道什么都不管，不必再付一次全树量尺与站点收集。
-                let walk_arms = inline_walk_enabled() && arms_walkable(body);
+                let walk_arms = {
+                    let _s = crate::pass_probe::span("function_inline#prepare");
+                    inline_walk_enabled() && arms_walkable(body)
+                };
                 if inline_trace_enabled() && inline_walk_enabled() {
                     // 预算的归因行：调格阵时要知道「哪个 caller 被哪条线挡住」，而不只是
                     // 产物变了。`walk_arms` 直接打真实判决，**不在这里重算公式**：上一版
@@ -16506,16 +16581,19 @@ fn function_inline(module: &mut Module, level: u8) {
                         walk_arms
                     );
                 }
-                inline_calls_in_block(
-                    body,
-                    &table,
-                    level,
-                    caller_flatten,
-                    caller_is_hot,
-                    fenv_access,
-                    0,
-                    walk_arms,
-                );
+                {
+                    let _s = crate::pass_probe::span("function_inline#visit");
+                    inline_calls_in_block(
+                        body,
+                        &table,
+                        level,
+                        caller_flatten,
+                        caller_is_hot,
+                        fenv_access,
+                        0,
+                        walk_arms,
+                    );
+                }
                 // 臂体预算闸门关掉时（`nodes` 超上限：实测 `intel_pmu_init` 6109 对 800），
                 // 上面那趟整体不进 `switch`/`Label` 臂体，于是臂里的 `__always_inline`
                 // 调用点一字未动 —— 而它是**语义要求**，不是「要不要顺便内联」的成本判断。
@@ -16528,6 +16606,7 @@ fn function_inline(module: &mut Module, level: u8) {
                         (Some(forced), false) => forced,
                         _ => &table,
                     };
+                    let _s = crate::pass_probe::span("function_inline#visit_forced");
                     inline_calls_in_block(
                         body,
                         sub,
@@ -16609,23 +16688,62 @@ const INLINE_COST_LIMIT_SINGLE_SITE: usize = 100_000;
 /// （夹具、驱动）感觉不到它，大 TU 里它把「小体 × 海量站点」压住。
 const INLINE_EXPR_SPLICE_NODE_BUDGET: usize = 1200;
 
+/// 语句位置（**非强制**）整块展开的每 TU 节点预算：`0` = 不限（默认值，判决与历史一致）。
+///
+/// 表达式位置的预算（[`INLINE_EXPR_SPLICE_NODE_BUDGET`]）只压住 `({ … })` 绑定；
+/// `function_inline` 的墙钟大头是**语句位置**的整块搬运（cost ≤ `INLINE_COST_LIMIT_STMT`
+/// 与单点 ≤ `INLINE_COST_LIMIT_SINGLE_SITE` 两条通道）。这个预算给那条通道一个可测旋钮：
+/// 按节点计费、按 TU 复位、只对非强制调用点扣。默认 0（不限）⇒ 产物零变化；
+/// 用 `DCC_INLINE_BODY_TU_NODES=<n>` 打开才有产物差异。
+const INLINE_BODY_SPLICE_NODE_BUDGET: usize = 0;
+
 std::thread_local! {
     /// 当前 TU 还剩多少节点可花（见 [`INLINE_EXPR_SPLICE_NODE_BUDGET`]）。
     /// TU 内的优化是单线程的（driver 的 `thread::scope` 按文件分工），所以
     /// thread-local 就是「按 TU」；入口 [`optimize_with_full_target`] 负责复位。
     static EXPR_SPLICE_NODES_LEFT: std::cell::Cell<usize> =
         const { std::cell::Cell::new(INLINE_EXPR_SPLICE_NODE_BUDGET) };
+    /// 语句位置展开的余额（见 [`INLINE_BODY_SPLICE_NODE_BUDGET`]）；`0` = 不限。
+    static BODY_SPLICE_NODES_LEFT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(INLINE_BODY_SPLICE_NODE_BUDGET) };
 }
 
-/// 复位本 TU 的表达式位置展开预算。
+fn env_usize(name: &str) -> Option<usize> {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+}
+
+/// 复位本 TU 的表达式位置/语句位置展开预算。
+///
+/// 两个 `DCC_*` 覆盖只在**复位时**读一次环境变量（每 TU 一次，不在判决热路径上）。
 fn reset_expr_splice_budget() {
-    EXPR_SPLICE_NODES_LEFT.with(|c| c.set(INLINE_EXPR_SPLICE_NODE_BUDGET));
+    let expr = env_usize("DCC_INLINE_TU_NODES").unwrap_or(INLINE_EXPR_SPLICE_NODE_BUDGET);
+    let body = env_usize("DCC_INLINE_BODY_TU_NODES").unwrap_or(INLINE_BODY_SPLICE_NODE_BUDGET);
+    EXPR_SPLICE_NODES_LEFT.with(|c| c.set(expr));
+    BODY_SPLICE_NODES_LEFT.with(|c| c.set(body));
 }
 
 /// 从预算里扣 `nodes` 个节点；余额不足返回 `false`（不扣）。
 fn charge_expr_splice(nodes: usize) -> bool {
     EXPR_SPLICE_NODES_LEFT.with(|c| {
         let left = c.get();
+        if left < nodes {
+            false
+        } else {
+            c.set(left - nodes);
+            true
+        }
+    })
+}
+
+/// 同 [`charge_expr_splice`]，但针对语句位置通道；余额 `0` 表示不限（默认）。
+fn charge_body_splice(nodes: usize) -> bool {
+    BODY_SPLICE_NODES_LEFT.with(|c| {
+        let left = c.get();
+        if left == 0 {
+            return true;
+        }
         if left < nodes {
             false
         } else {
@@ -17241,7 +17359,7 @@ pub(crate) fn inline_decision(req: &InlineRequest<'_>) -> InlineVerdict {
         // 出口归还的正是本表达式内部 `gen_vla_alloc` 的动态区，而且不会连外侧活着的
         // VLA 一起扔掉。两条路都不再泄漏动态栈，所以不再按位置分叉。
     }
-    if g.has(RECURSION) && calls_graph_reaches(req.funcs, name, name) {
+    if g.has(RECURSION) && req.funcs.reaches_itself(name) {
         return InlineVerdict::Reject("递归调用闭包");
     }
     if g.has(LARGE_FRAME) && !f.is_always_inline {
@@ -17257,7 +17375,14 @@ pub(crate) fn inline_decision(req: &InlineRequest<'_>) -> InlineVerdict {
     let cost = if req.cost_known {
         req.cost as usize
     } else {
-        body.map_or(0, |b| estimate_inline_cost(f, b, req.args))
+        // 体成本按 callee memo（体是只读快照），实参成本仍每次算——与
+        // `estimate_inline_cost(f, b, req.args)` 逐位等价。
+        body.map_or(0, |b| {
+            let arg_cost: usize = req.args.iter().map(expr_node_count).sum();
+            req.funcs
+                .body_cost(&f.name.name, b)
+                .saturating_add(arg_cost)
+        })
     };
     let limit = cost_limit(req);
     if g.has(COST) && cost > limit {
@@ -17315,6 +17440,15 @@ pub(crate) fn inline_decision(req: &InlineRequest<'_>) -> InlineVerdict {
         && !charge_expr_splice(cost.max(1))
     {
         return InlineVerdict::Reject("表达式位置展开预算用完（尺寸护栏）");
+    }
+    // 语句位置（非强制）同样受本 TU 的节点预算约束；默认余额 0 = 不限，
+    // 只有 `DCC_INLINE_BODY_TU_NODES=<n>` 打开时才可能走到拒绝。
+    if !forced
+        && matches!(req.mech, InlineMech::BodySplice)
+        && req.position != InlinePos::Expr
+        && !charge_body_splice(cost.max(1))
+    {
+        return InlineVerdict::Reject("语句位置展开预算用完（DCC_INLINE_BODY_TU_NODES）");
     }
     InlineVerdict::Accept {
         cost,
@@ -19110,6 +19244,13 @@ pub(crate) struct InlineTable {
     /// 直接 `undefined reference`（实测夹具 `tests/fixtures/opt/asm_text_static_func_symbol.c`）。
     /// asm 文本不参与符号引用分析，所以这里只能按「文本里出现过这个名字」保守处理。
     asm_names: std::collections::HashSet<String>,
+    /// 按 callee 名缓存「体成本」（`estimate_inline_cost` 的体部分，不含实参）。
+    /// 体在 pass 内是不可变 `Arc` 快照，所以这份缓存与「每次重算」逐位等价；
+    /// 而「同一个小函数被 200 个站点各扫一遍全套判据」是 `function_inline` 的大头
+    /// （实测 fair.i -O1 的 `#visit` 段 544 ms / 7927 次函数遍历）。
+    cost_memo: std::cell::RefCell<HashMap<String, usize>>,
+    /// 按 callee 名缓存 `calls_graph_reaches(name, name)`（调用图在 pass 内是常量）。
+    rec_memo: std::cell::RefCell<HashMap<String, bool>>,
 }
 
 impl InlineTable {
@@ -19122,6 +19263,8 @@ impl InlineTable {
             sites,
             asm_names,
             funcs,
+            cost_memo: std::cell::RefCell::new(HashMap::new()),
+            rec_memo: std::cell::RefCell::new(HashMap::new()),
         }
     }
 
@@ -19136,6 +19279,28 @@ impl InlineTable {
 
     fn named_by_asm(&self, name: &str) -> bool {
         self.asm_names.contains(name)
+    }
+
+    /// `estimate_inline_cost` 的**体部分**，按 callee 名 memo。
+    /// 实参成本仍由调用点自算（它才是随调用点变化的），所以结果与逐次重算一致。
+    fn body_cost(&self, name: &str, b: &Block) -> usize {
+        if let Some(v) = self.cost_memo.borrow().get(name) {
+            return *v;
+        }
+        let v: usize = b.items.iter().map(item_node_count).sum();
+        self.cost_memo.borrow_mut().insert(name.to_string(), v);
+        v
+    }
+
+    /// `calls_graph_reaches(name, name)`（「递归调用闭包」判据）按名字 memo。
+    /// 每次判决都要跑一遍整图 BFS，而答案只取决于 TU 的调用图。
+    fn reaches_itself(&self, name: &str) -> bool {
+        if let Some(v) = self.rec_memo.borrow().get(name) {
+            return *v;
+        }
+        let v = calls_graph_reaches(self, name, name);
+        self.rec_memo.borrow_mut().insert(name.to_string(), v);
+        v
     }
 
     /// 只留「强制内联」函数的表：`is_always_inline` 的那些。
@@ -19158,6 +19323,9 @@ impl InlineTable {
             funcs,
             sites: self.sites.clone(),
             asm_names: self.asm_names.clone(),
+            // 缓存只是加速结构，视图自己一份空表即可（判据不变）。
+            cost_memo: std::cell::RefCell::new(HashMap::new()),
+            rec_memo: std::cell::RefCell::new(HashMap::new()),
         }
     }
 }
@@ -26128,6 +26296,8 @@ mod tests {
             funcs,
             sites: HashMap::new(),
             asm_names: std::collections::HashSet::new(),
+            cost_memo: std::cell::RefCell::new(HashMap::new()),
+            rec_memo: std::cell::RefCell::new(HashMap::new()),
         };
         let args = vec![
             Expr::Int {

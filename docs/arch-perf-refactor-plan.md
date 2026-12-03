@@ -1,0 +1,630 @@
+# dcc 架构级性能重构方案（v2：收益优先）
+
+> 状态：v2，2026-12-03，代码基线 `b76d90e6`。替换 v1（v1 为"先驳再立、防守优先"，本版把**提升性能**作为第一目标重排）。
+> 事实来源：`docs/performance.md`、`docs/alloc-arena-interning-plan.md`、`docs/dcc-kernel-build-verify-report.md`，以及本文作者的现场实测（标注"本文实测 · 2026-12-03"）。
+> 不改任何源码；本文只交付方案与判据。所有命令可直接复制执行。
+
+---
+
+## 一页速览
+
+- **主 KPI 一句话**：内核 warm 编译时间 **< GCC/2**（`docs/performance.md:73-77`）。**现状：`fs/open.i` -O2 = dcc 2.64 s vs gcc 0.66 s = ×4.0，-O1 = ×3.0**（2026-12-03 实测，gcc 腿已进 `perf.json`，§9.1），距目标还需再快约 6–8×。
+- **"每 pass 克隆 AST"若真去实现，不会提速**——它已经是现状（39 处 `run_pass` 全部原地改写，唯一整模块 `clone()` 是正确性断言副本）。这一条收益 **0**，见 §1。
+- **但"clone 面"值得打**，只是对象不同：**"每函数复制整表"** 已抓到两次，实测 **−26.5%**（D742 名册）与 **−66%**（`implicit_builtins::rewrite` 的 `globals.clone()`）。见 §1.3。
+- **最大单一开销是分配**：内核 TU 口径 malloc 家族 **51.38%**、clone+drop **10.66%**（12-02 读数，待按新基线重测）；单 TU 分配 **27.17 M 次 / 2.97 GB**（2026-12-03 重录，§9.2）——比 12-02 记录的 43.20 M 少 37%。
+- **尺子已修（2026-12-03）**：`perf.json` 现在有 `gcc_ns`/`ratio_dcc_gcc`（L0-a）；`alloc_count/open-i.raw` 已按 rc=0 完整编译重录并带 `.meta`（L0-b，旧 4.92 M 是残样）；PASSSTAT 复测出真实热点（L0-c）。三项见 §9。
+
+---
+
+## §0 性能记分卡
+
+### 0.1 主 KPI：内核 warm 编译时间 < GCC/2
+
+仓库既有定义（`docs/performance.md:73-77`）：内核编译时间（warm）目标 `< GCC/2`；二进制大小与 GCC 同档；诊断每条 <200 字符。
+问题在于**这个 KPI 从来没有被实测过**：`scripts/kernel_perf_baseline.sh --check` 的判据是"相对 dcc 自身冻结基线不退化"（`:637` 时间 ≤基线×1.02、`:650` RSS ≤基线×1.05），`scripts/baselines/perf.json` 的字段里**没有 gcc 侧读数**（顶层键：`dcc/dcc_sha256/inputs/measurements/metric/rounds/...`）。
+
+主 KPI 已进夹具（`kernel_perf_baseline.sh` 的 gcc 腿，§9.1）。2026-12-03 实测（同机，`fs/open.i` vs 同一条 `.cmd` 的 `fs/open.c`）：
+
+| 档 | dcc | gcc | dcc/gcc | 目标 | 状态 |
+|---|---:|---:|---:|---:|---|
+| -O0 | 1.54 s | **不可测** | — | — | gcc `rc=1`：`impossible constraint in ‘asm’`（`compiler_types.h:596`）——内核 TU 在 `-O0` 下 gcc 自己也编不了 |
+| -O1 | 1.68 s | 0.56 s | **×3.01** | ≤0.28 s | 可用 |
+| -O2 | 2.64 s | 0.66 s | **×3.98** | ≤0.33 s | 可用 |
+
+口径必须写清楚，否则这行数字会被误用：
+
+- dcc 编的是 **kbuild 预处理后的 `.i`**（93 k 行）；gcc 编的是**原始 `.c`** + 同一条 `.cmd` 里的全套旗标（`cwd=/root/build-gcc-ref`，即 `O=` 目录，否则相对 `-I` 找不到 `include/generated`）。两边不是同一工作负载，只用于回答"量级差多少"。
+- 直接把 `.i` 喂给宿主 gcc **会失败**：`fs/open.i:55340: static assertion failed: "sizeof(struct filename) % 64 == 0"`（randstruct/配置相关）。所以 gcc 腿只能走 `.c + .cmd`。
+- gcc 腿对 `-Werror*` 一律去掉再计时（否则 `-O0` 在 `fs/open.c:196` 撞 `-Werror=return-type`，一行没编完就退出，量到的是失败时间）；去掉与否记在 `gcc_werror_disabled`。
+
+历史对照（同一 TU，dcc 自己）：`perf.json` 冻结基线 4.70 s（11-26），当前 2.68 s ≈ 基线的 ×0.57，与 `kernel_perf_baseline.sh --check` 的 ×0.527–0.567 自洽。
+
+### 0.2 副 KPI（不得因提速而退步）
+
+| 指标 | 现状 | 判据 | 来源 |
+|---|---|---|---|
+| 分配次数 / 字节（`fs/open.i -O2` 完整编译） | **27.17 M / 2.97 GB**（2026-12-03 重录） | 不高于基线；两列都要报 | `alloc_count/open-i.raw` + `.meta`（§9.2） |
+| malloc 家族份额 | **51.38%** | ≤18% | `performance.md:183-195` |
+| clone+drop 份额 | **10.66%** | ≤5% | 同上 |
+| 编译时间比（`-O2/-O0`） | ×1.02–×1.08 | ≤2.3× | `torture_ratio.sh` |
+| 帧 adjusted 总和 / p95 | 351808 B / 304 B | ratchet 不退化 | `kernel_frame_baseline.sh` |
+| 帧 dcc/gcc 比值 | 4.28× | 目标 1.3×（当前**只报不判红**） | 报告 §8.23.7 |
+| 二进制大小 | `.text` 有读数（`perf.json` 的 `median_text_bytes`），**a.out 总大小未与 gcc 对比** | 与 GCC 同档 | §7.1 代码尺寸护栏仅比自身基线 ⇒ 待 L0 补 |
+
+### 0.3 计分规则（防止"数字好看但结论错"）
+
+1. **双记**：任何"提速"必须同时给（a）墙钟 median（R≥15，同机同时段）与（b）分配次数/字节（LD_PRELOAD 全量计数）。只报一项不算。
+2. **份额与墙钟不可互证**：份额降了墙钟可能不降；墙钟降了份额几乎不动。两个方向都有实测反例（§6.1）。
+3. **口径单一**：份额只用"内核 TU 口径"（51.38%/10.66%），禁止与 torture60 口径（2.39%/0.49%）混读——两者差 20–50 倍。
+4. **基线不可自签**：刷新基线走独立 job；被测构建里禁止 `--write` 后再 `--check`。
+5. **rc=0 才计数**：编译失败/中途退出的样本（"残样"）一律丢弃，用标记文件钉住整轮跑完。
+
+### 0.4 明确不做（性能视角）
+
+| 不做 | 理由 |
+|---|---|
+| "停止每 pass 克隆 AST" | 已实现，收益 0（§1.1） |
+| 重做 SSA / φ / 图着色 / LTO | 已具备；跨块分配方案已结案 M1 |
+| 新建 RSS 预算机制 | `kernel_perf_baseline.sh --check` 已内建 4096 MB + `W1018` 判红 |
+| 再砍 AST 节点尺寸（P1/P2/P3 那类） | 已做完：`Expr` 288→**96**、`Stmt` 624→**160**、`Decl` 704→**208**（`tests/ast_layout.rs:37-56`）。v1 引用的 288/624/704/864 是**旧值** |
+| 以"份额降到 18%"作为 P1 目标 | 站点已分散，单点收益 ≤5.8 pts；18% 需要 P5 级结构改造 |
+
+---
+
+## §1 正面回答："每 pass 克隆 AST"若实现，会不会提速
+
+### 1.1 三段式判定
+
+**命题**：当前每个 pass 拿一份 AST clone；改成"一份不可变 AST + side table"能省下 27% malloc + 11% clone。
+
+**源码事实**：
+
+1. `src/opt.rs` 共 **39 处** `run_pass(...)` 调用（`grep -c 'run_pass(' src/opt.rs` = 39），pass 签名统一为 `fn(&mut Module)`，**原地改写**。
+2. 全仓唯一的整模块 `module.clone()` 在 `src/opt.rs:790-798`：`fn gate_check_noop(name, module, f)`——只在 `DCC_GATE_CHECK=1` 时把 module 复制一份，用它在副本上再跑一遍 pass，断言"门判定为 skip 时产物指纹不变"。这是**正确性断言**，不是优化路径。
+3. `src/opt.rs:1190-1193` 的注释把这件事写死了："借而不是克隆（克隆会把整棵 AST 再抄一份，正是要避免的那种开销）"。
+
+**判定**：**收益 0，不立项。** 该项若写进台账，等于把已完成的优化再做一遍。
+
+### 1.2 反事实：如果当初没做，会损失什么
+
+不必猜——这笔账在本仓已经以另一种形式出现过。若真按"每 pass 克隆"实现，额外分配量是 `39 × N_nodes`（`N_nodes` = 单 TU 的 AST 节点数），而单次分配就是 96–208 B 的 `Expr`/`Stmt`/`Decl`：
+
+- 参考量级：整轮完整编译 43.20 M 次分配（4.32 GB）里，AST 构造只占一部分 ⇒ 39 遍整树复制会把"次数"和"字节"同时抬到 GB 级；这正是 11-27 那次 `prot = globals.clone()` 退化的形态（`fs/open.i` 4.70 s → 11.50 s，§1.3）。
+- 结论：**今天这块钱已经不在账上**，所以无法通过"去掉克隆"再赚一次。要在同一维度继续赚，只能减少"节点创建/销毁次数"与"节点字节"。
+
+### 1.3 但 clone 面确实值钱：两个已实测的正例
+
+这两例都**不是** AST clone，而是"每函数复制整表"，收益比任何单个 pass 微优化都大：
+
+| 正例 | 形态 | 实测 |
+|---|---|---|
+| **D742 名册**（`src/ir.rs:2647/2673/2684`，`d742_apply_function`/`d742_mark`/`d742_restore`） | `ir::lower_ir` 的 D742 名册原先"每换一个函数就整份 `clone()` 文件级三张表"（840 函数 × 上万名字）；改成就地改、只记本函数动过的成员位、函数一换就还原 | `kernel/sched/core.i -fsyntax-only` 3.72 → **2.64 s（−29%）**；`core.i -O1` 9.14 → **6.72 s（−26.5%）** |
+| **`implicit_builtins::rewrite`** | 每个函数体执行 `let mut prot = globals.clone();`（整份"已定义函数 + 全局变量"名集）⇒ N 个函数 N² 次 `String` 克隆 | `fs/open.i -O2` 11.50 → **3.95 s（−66%）**；分配 85.43 M → **43.20 M（−49%）**；字节 7.54 → 4.32 GB |
+
+### 1.4 可复用规则（这条进规范，不进台账）
+
+> **要找的是"每函数/每 pass 复制整表/整册"，不是"复制 AST"。**
+
+判据（可直接跑）：
+
+```bash
+cd /root/dcc
+# 1) 每函数作用域内的整表 clone：函数体循环里出现 clone() 且类型是 HashMap/HashSet/Vec<String>
+grep -rn --include='*.rs' -B3 'let mut .*= .*\.clone();' src/ | grep -A3 'for ' | head -40
+# 2) 已知的两处"整表"入口（D742 已改，implicit_builtins 已改）——回归检查它们不要退回 clone
+grep -n 'd742_apply_function\|d742_restore' src/ir.rs
+grep -n 'prot\b' src/implicit_builtins.rs | head -20
+# 3) 其余仍存在的整表复制：facts 进 Rc、SSA 分支窄化（见 §2.4）
+grep -n 'facts.clone()' src/opt.rs
+```
+
+判定标准：**一次 clone 的字节数 ≈ 表大小 × 元素数**，而不是"一次 O(1) 复制"。只有前者值得动。
+
+---
+
+## §2 归因：51.38% 到底是什么
+
+### 2.1 宏观构成（glibc 侧）
+
+`fs/open.i`（R=10，139 K 样本）的 malloc 家族构成：`_int_malloc` **28.61%**、`malloc_consolidate` **13.85%**、`__memmove_avx_unaligned_erms` **9.43%**、`_int_free` **7.47%**、`malloc` **5.29%**、`cfree` **4.91%**。
+
+按驱动因素拆成两类，这决定了"砍次数"和"砍字节"各自能买到多少：
+
+| 驱动 | 组成 | 合计 | 对应手段 |
+|---|---|---:|---|
+| **次数驱动** | `_int_malloc` + `_int_free` + `cfree` + `malloc` | **≈46 pts** | 减少分配/释放次数（复用、arena、避免临时 String） |
+| **字节驱动** | `memmove` + `malloc_consolidate` | **≈23 pts** | 减少单次尺寸/拷贝量（瘦身、避免整表复制） |
+
+⚠ 该构成取自 **71.53% 时期**；当前份额已回到 51.38%，比例需在 L0 复测（不得直接用 46/23 这两个数做预算）。
+
+### 2.2 站点级（最近一次可靠归因）
+
+`Tok` 文本驻留后、`TyBox` 之前（`alloc-arena-interning-plan.md:837-852`）的剩余头部站点，口径是**占分配次数**：
+
+| 站点 | 占比 | 性质 |
+|---|---:|---|
+| `RawVecInner::reserve` | 9.8% | 通用 `Vec` 增长，全流程摊薄 |
+| `Result<(), fmt::Error>`（格式化内联帧） | 8.3% | 诊断/`format!` 拼串 |
+| `parse_type_mode` | 7.0% | 判定臂内联后的间接归因 |
+| `Option<Expr>::clone` | 4.6% | GNU `x ?: y` 复制条件、`assign_target` 复制目标 |
+| `Parser::advance` / `parse_unary` | 各 4.4% | 构造 `Box<Expr>` 子节点 |
+
+此后 `TyBox`（`Type` 的 `Box<QualType>` → 原子共享）把 33–64 B 档砍掉 **−58.2%**（940,211 → 392,916 次），所以上表**必须复测**后才能当预算用。
+
+### 2.3 单 pass 热点（2026-12-03 复测，已不再是“待测”）
+
+`kernel/sched/fair.i -O1` 当前总 **5.24 s**（release；12-02 记录是 10.9 s，差的那半是 `implicit_builtins` 的 O(N²)）。`DCC_PASS_STATS=1` 的 26 个 pass 合计 **2.16 s（41%）**，其余是前端/IR 下降/发射。前六名：
+
+| pass | ms | calls | 命中% |
+|---|---:|---:|---:|
+| `function_inline` | **625.2** | 1 | 100 |
+| `forward_memory_values` | **409.2** | 3 | 100 |
+| `drop_unused_static_inline_defs` | 269.1 | 1 | 100 |
+| `propagate_const_stores_forward` | 180.2 | 3 | 100 |
+| `fold_constant_branches` | 139.0 | 5 | 20 |
+| `function_inline#2` | 108.7 | 1 | 100 |
+
+三条结论：
+
+1. **历史读数 4.67 s 是指纹钱**：`forward_memory_values` 真身 **409 ms**（3 次调用 ≈136 ms/次）。`pass_probe.rs:72-77` 已把 `fp_module()` 移出计时，所以今天可以信 PASSSTAT 的单 pass 时间（但**总时长**仍被 2×指纹抬高，不作墙钟结论）。
+2. **最贵的是内联**：`function_inline` + `function_inline#2` = **734 ms，占该 TU 时长 14%**。但 L1 第一轮证明**这笔钱不能靠预算砍**（§9.4）：预算旋钮在 `fair.i` 上根本不 bind，被拒的候选会回落到 `ExprSubst` 产出同样代码，而 `__always_inline` 是正确性依赖（`DCC_OPT_SKIP=function_inline` 直接 `rc=1`）。⇒ 下一步是**进 pass 内部计时**（候选扫描 vs 强制展开），不是调预算。
+3. `forward_memory_values` 仍值得动（7.8%），但优先级低于内联。
+
+### 2.4 结构性项（真实存在、量级待测）
+
+| 项 | 位置 | 形态 | 待测 |
+|---|---|---|---|
+| facts 整表 clone | `src/opt.rs:899-902`（`run_ssa_passes`） | `facts.materialize_all(source)` 后 `facts.clone()` 装入 thread_local `Rc<ModuleFacts>`；`ModuleFacts.funcs: HashMap<String, FuncFacts>`，`FuncFacts` 含 6 个集合 ⇒ 一次 O(函数数×集合) 深拷贝 | 字节/次数（未测） |
+| SSA 分支窄化 clone | `src/opt.rs:9851-9852`（`fwd_stmt`）、`:14148` 等（`narrow_stmt`） | `HashMap<String, MemVal>` 整表复制（**不是** `ModuleFacts`，量级较小但按分支数放大） | 次数占比 |
+| GVN 每轮重建表 | `src/ssa/passes.rs:5633` | 每轮重算 `collect_defs`/`var_table`/`rpo_order`/`preds` 并重建 `out_table`；SCCP/VRP/JT 均 ≤16 轮全量重扫 | 每轮耗时 |
+| 节点 arena 未接线 | `tests/ast_layout.rs`；`src/ir.rs` | `StableSlab`/`ExprId` 已落地，但**没有任何 AST 字段改用 `ExprId`**（P5 未开始） | 准入条件已满足 |
+| 内联预算 | `opt.rs:16939`（ALWAYS=4000）、`:16616-16626`（EXPR_SPLICE 1200 节点/TU）、`:18004`（per-caller 800） | 内联在编译时间上是**负收益**，只能被预算约束 | 预算与墙钟的关系 |
+
+### 2.5 已知缺口（本文明确"不知道"的）
+
+1. `N_nodes`（单 TU AST 节点数）没有直接读数。
+2. 27.17 M 次里 `malloc/calloc/realloc` 的拆分（拦截器把 realloc 同时计入 calls；`open-i.raw` 显示 frees/reallocs 为旁挂列：26.6 M frees / 0.48 M reallocs）。
+3. `TyBox` 之后的站点分布。
+4. ~~`forward_memory_values` 的真实单次耗时~~（已测：409 ms / 3 次，§2.3）。
+5. facts 整表 clone 在 `sched/core.i`（840 函数）上的实际字节数——最可能是"看不见的大象"。
+
+---
+
+## §3 工作项台账（按预期收益/成本排序）
+
+排序公式（写死，避免拍脑袋）：
+
+```
+预期 self-time 收益 ≈ Σ(被消除的分配/拷贝所占 self-time) × 可消除比例
+预期墙钟收益      ≈ 预期 self-time 收益 × 传导系数(0.5–0.8)
+```
+
+"可消除比例"与"传导系数"都必须标 **实测** 或 **假设**；标假设的，P0 之后要回填实测。
+
+### L0 修尺子（0 收益，但解锁全部判据）
+
+#### L0-a `perf.json` 增加 gcc 列（S，1 人日）— ✅ 已完成（§9.1）
+
+- **现状**：`kernel_perf_baseline.sh --check` 只有 dcc 自身基线（`:637`/`:650`），`perf.json` 无 gcc 字段；主 KPI 不可判定。
+- **做法**：以 gcc 参考树的 `.cmd` 为真源取旗标，`cwd=O=`、替换 `-o /tmp/...`、按档覆盖 `-O*`，跑 3 次取 median，写 `gcc_ms`/`dcc_ms`/`ratio`；**必须记录 rc 与 flag diff**（本次实测 `-O0` 腿 rc=1，说明强改档位会破坏旗标组合）。
+- **目标**：`perf.json` 每格含 `dcc_ms`、`gcc_ms`、`gcc_rc`、`ratio`、`ratio_target`（0.5）。
+- **判据**：
+  ```bash
+  python3 -c "import json;d=json.load(open('scripts/baselines/perf.json'));\
+  m=d['measurements']['fs/open.i']['-O2'];print(m.get('gcc_ms'),m.get('ratio'))"
+  # 期望：非 None，且 ratio ≈ dcc_ms/gcc_ms
+  ```
+- **风险**：`-O0/-O1` 腿可能与 `.cmd` 旗标冲突（本次已见 rc=1）⇒ 冲突时**记 NULL 并标原因**，不许用失败样本的时间。
+
+#### L0-b 重录分配基线（S，0.5 人日）— ✅ 已完成（§9.2）
+
+- **现状**：`scripts/baselines/alloc_count/open-i.raw` 原先记 `calls=4,920,143`（"跑到诊断点就退出"的残样），重录后为 **27,173,848**（3 轮均值，逐轮一致）。用残样当基线，任何"−27% 分配"都是假的（§8.9 的 −27% 就是这么来的）。
+- **做法**：`LD_PRELOAD=scripts/dcc_alloc_sites.so` + `kpi_share_probe.sh` 已有的 `ran_ok` 标记纪律；基线文件写明 `rc=0`、命令、sha、日期。
+- **目标**：`alloc_count/open-i.raw` 首行是完整编译读数，旁边有 `open-i.meta` 记 `rc=0`/命令/二进制 sha。
+- **判据**：`head -1 scripts/baselines/alloc_count/open-i.raw` 与 `open-i.meta` 的 `binary_sha256` 都指向当前二进制；calls 与 `performance.md` 的读数同量级（今天 27.17 M）。
+
+#### L0-c PASSSTAT 结论纪律 + 热点复测（S，0.5 人日）— ✅ 已完成（§9.3、§2.3）
+
+- **现状**：指纹已移出计时（`pass_probe.rs:72-77`），但 `DCC_PASS_STATS=1` 仍会**额外**跑 2×`fp_module()`，抬高总时长；历史读数（4.67 s / 1.04 s）来源存疑。
+- **做法**：①文档与判据里写死"PASSSTAT 的总时长不作墙钟结论，只看 pass 间相对占比"；②复测 `forward_memory_values`（fair.i -O1/-O2、core.i），与内层计时交叉验证。
+- **判据**：给出 `fair.i -O1` 的 pass 占比表，前三名合计 >50% 或 <30% 都要能解释。
+
+### L1 单 pass 热点治理（预期最大；M，2–3 人日，已由 L0-c 定量）— 🟡 第一轮负结果（§9.4）
+
+- **病灶**：`function_inline` + `#2` = **734 ms / fair.i -O1 的 14%**（实测）；`forward_memory_values` **409 ms / 7.8%**。
+- **内联预算路线已否**（§9.4）：`DCC_INLINE_TU_NODES` / `DCC_INLINE_BODY_TU_NODES` 两个旋钮已落地（默认关闭、产物零变化），但在 `fair.i` 上不 bind；在 `open.i` 上能 bind 却**不改墙钟也不改产物**（被拒候选回落 `ExprSubst`）；`DCC_OPT_SKIP=function_inline` 直接 `rc=1`（`impossible constraint in 'asm'`）⇒ 强制内联不可裁。
+- **内部计时已做（§9.5）**：`#visit` 递归占 544 ms / 76%，`#snapshot` 56 ms、`#table` 33 ms；按 callee memo 两处纯计算后**收益在噪声内**（−2.6% / +1.7%），产物逐字节不变。⇒ 内联这条线到此为止，剩下的 544 ms 需要算法级改写（跳过无候选函数/合并遍历），收益上限 ~0.5 s，优先级低于 `forward_memory_values`。
+- **改后的做法**：①`forward_memory_values` 加廉价门 + worklist 化（409 ms 仍是最大可执行项）；②`drop_unused_static_inline_defs`（269 ms）改单趟引用计数；③内联只在"合并两个通道的一次遍历"上再试一次。
+- **触及**：`src/opt.rs`（`inline_decision` 与调用点的 probe、`cost_limit`）、`src/opt.rs` 的 `forward_memory_values` 入口与 `opt_skipped` 表。
+- **目标**：`fair.i -O1` ≤**3.92 s**（干净墙钟基线 **4.45 s** 的 −12%；旧目标 4.6 s 是按含 PASSSTAT 的 5.24 s 定的，已被实测推翻）。
+- **预期**：`forward_memory_values` 压 1/3 ⇒ 136 ms；`drop_unused_static_inline_defs` 压 1/4 ⇒ 67 ms；合计约 **−4.5%**（该 TU）。内联那 734 ms 在内部计时出来之前**不给预期**。
+- **判据**：
+  ```bash
+  DCC_PASS_STATS=1 ./target/release/dcc -std=gnu11 -fpermissive -O1 \
+    -c /root/build-7.1-all/kernel/sched/fair.i -o /tmp/f.o 2>&1 | grep PASSSTAT | sort -t'|' -k3 -rn | head -5
+  ```
+- **回滚**：该 pass 的档位开关（`opt_skipped` 判据）单独回退，不影响其他 pass。
+
+### L2 清扫剩余"整表 clone"（M，2–3 人日）— ✅ 已测否（§9.7：整表 clone 仅 0.1 ms，不改造；真正的 215 ms 在 fmv 的每函数克隆，已修）
+
+- **病灶**：`opt.rs:899-902` 的 `facts.clone()`；`opt.rs:9851-9852` 的窄化 clone；GVN 每轮重建表。
+- **触及**：`src/opt.rs`（`run_ssa_passes`、`fwd_stmt`、`narrow_stmt`）、`src/facts.rs`（`install`/overlay）、`src/ssa/passes.rs`（GVN 表维护）。
+- **做法**：①`install(Rc::new(facts))` 改为移动（`materialize_all` 之后原值不再需要）；②SSA 窄化改 overlay（只记被改键）；③GVN 的 `out_table` 增量维护、RPO/defs 一次算好。
+- **目标**：facts 整表 clone 次数 1→0/每 SSA 入口；GVN 每轮表重建 0 次。
+- **预期**：参照 D742 的 −26.5% 与 implicit_builtins 的 −66%，但对象更小 ⇒ **−5~−12%**（假设：整表复制在剩余时间中占 10–25%，P0 校准）。
+- **判据**：
+  ```bash
+  grep -n 'facts.clone()' src/opt.rs          # 期望 0 命中
+  grep -n 'install(Rc::new' src/opt.rs        # 期望看到 moved 而非 clone
+  R=15 bash scripts/kernel_perf_baseline.sh --check   # 期望 PASS 且 median ≤0.98
+  ```
+- **回滚**：`DCC_FACTS_RC=0`（新开关）走旧克隆路径。
+
+### L3 三小刀：reserve / format / Option clone（M，2 人日）
+
+- **病灶**：§2.2 的 9.8% + 8.3% + 4.6%（次数口径）。
+- **触及**：`src/parser.rs`/`src/ast.rs`（`Vec` 预留）、`src/diagnostics.rs` 与各 `format!` 站点（延迟格式化）、`src/parser.rs`（`x ?: y` 与 `assign_target`）、`src/opt.rs`（GNU 条件表达式复制）。
+- **做法**：①`reserve` → `reserve_with` 预估；②诊断延迟格式化（先存结构化参数，最后才拼串；错误路径才格式化）；③`x ?: y` / `assign_target` 改共享只读表达式（`Arc<Expr>` 或借用节点）。
+- **目标**：calls −10%；该项 self-time 份额 ≤8 pts。
+- **预期**：`51.38 × (9.8+8.3+4.6)% × 50% ≈ 5.8 pts` self-time ⇒ 墙钟 **3–5%**（传导 0.5–0.8）。**假设**：这三类站点可消除一半；**实测**待 L0-b 基线。
+- **判据**：L0-b 的 calls 计数前后差 ≥10%，且 `-O2` 墙钟不退化。
+- **风险**：`Arc` 化会引入原子操作（`TyBox` 的经验：克隆变贵）；若新增分配 > 消除分配即回退。
+
+### L4 节点 arena 接线（L，5+ 人日，条件项）
+
+- **现状**：`StableSlab`/`ExprId`/`Program.arena` 已落地，AST 字段**一个都没接**（alloc-arena §8.7/§8.10）。
+- **触及**：`src/ast.rs`（`Expr`/`Box<Expr>` 字段）、`src/node_pool.rs`（`StableSlab`）、解析器与所有构造点（2593 处）、`src/opt.rs`/`src/ssa/*`（读路径）。
+- **做法**：按 P5 的"5-a 第 3 轮"（`Box<Expr>` → `ExprId`，2593 个静态构造点、跨 32 文件）。
+- **目标**：calls −20~30%（方案原目标）。
+- **预期**：**墙钟未知**——P1–P4 已经证明"次数降了墙钟未必降"（−49% 次数只换回 −66% 墙钟那一次是 O(N²) 特例）。必须先过 L0-b 的判据再投。
+- **判据**：`calls` 与 `wall` 双降；只降 calls 不降 wall ⇒ 不合并。
+
+### L5 内联预算收紧（M，1–2 人日）
+
+- **病灶**：`ALWAYS=4000`、`SINGLE_SITE=100000`、`EXPR_SPLICE 1200 节点/TU`——内联是"用编译时间换运行时间"，而主 KPI 是编译时间。
+- **触及**：`src/opt.rs`（`cost_limit`、`EXPR_SPLICE_NODES_LEFT`、`INLINE_ARM_BODY_NODES_DEFAULT`）。
+- **做法**：给内联加**每 TU 总预算**（按节点数或墙钟），并记录"被预算挡掉的候选数"。
+- **预期**：`-O2` 墙钟 **−3~−8%**；**代价**：目标码可能退化（帧/密度），必须同时报帧与 `.text` 两列。
+- **判据**：`DCC_INLINE_BUDGET=...` 前后 `-O2` 墙钟与帧 adjusted 总和双列对比。
+- **回滚**：预算默认不开，只在"编译时间优先"模式下启用。
+
+### L6 目标码与帧（副目标，L，不在主收益表）
+
+- **现状**：帧 dcc/gcc 4.28×（目标 1.3×）；`--check` 只做 ratchet；`--check-ratio` 不存在。
+- **触及**：`scripts/kernel_frame_baseline.sh`、`scripts/baselines/frames.json`、`src/codegen/x86_64/emit/func_setup.rs`（槽复用）。
+- **做法**：先加比值门（否则退步无人拦），再谈整函数栈槽复用与 aarch64 回收。
+- **位置**：**不进主 KPI**。它服务于 kselftest 与启动链，不服务"编译时间"。
+
+---
+
+## §4 路线与"第一个数字"
+
+| 阶段 | 内容 | 人日 | 出口条件（可判定） |
+|---|---|---:|---|
+| **P0** 修尺子 | L0-a/b/c | 2 | ✅ **已完成（2026-12-03）**：①`perf.json` 有 `gcc_ns`/`ratio_dcc_gcc`（-O2 ×4.0）；②`alloc_count` 是 rc=0 的 27.17 M 基线 + `.meta`；③pass 占比表落地（内联 734 ms、fwd 409 ms） |
+| **P1** 第一个数字 | L1 + L2 | 4–6 | `fs/open.i -O2` ≤2.39 s（2.66 s 的 −10%）；`fair.i -O1` ≤3.92 s（4.45 s 的 −12%）；`calls` 不升 |
+| **P2** 结构性收益 | L3 + L4 | 7+ | calls ≤35 M（−20%）；份额 ≤40 pts；墙钟同步下降（否则停） |
+| **P3** 权衡项 | L5 + L6 | 3+ | 内联预算有开关与两列读数；帧比值门落地 |
+
+```mermaid
+graph LR
+  A[L0-a gcc 列] --> B[L0-c 热点复测]
+  A --> C[L0-b 分配基线重录]
+  B --> D[L1 单 pass 热点]
+  C --> E[L2 整表 clone 清扫]
+  E --> F[L3 三小刀]
+  F --> G[L4 节点 arena]
+  D --> H[L5 内联预算]
+  G --> I[L6 帧/目标码 副目标]
+```
+
+**第一个数字已经出现**（P0 完成）："dcc/gcc = ×4.0（-O2）/ ×3.0（-O1）"与"最贵 pass 是内联（734 ms）"。P1 结束（4–6 人日）时出现第一个**墙钟下降**——在此之前不要宣布任何"提速"。
+
+---
+
+## §5 判据命令（可直接跑）
+
+```bash
+cd /root/dcc
+# 0) 内核 .i 是 gnu11 预处理的；直接喂 dcc 必须带同一组旗标
+CCF='-std=gnu11 -fpermissive -Wno-implicit-declaration -fno-builtin-linker'
+
+# 1) 主 KPI 的 dcc 腿（R=3，取 rc=0）
+for r in 1 2 3; do
+  /usr/bin/env python3 - "$r" <<'PY'
+import subprocess,sys,time
+t=time.perf_counter()
+r=subprocess.run(["./target/release/dcc","-std=gnu11","-fpermissive",
+  "-Wno-implicit-declaration","-fno-builtin-linker","-O2","-c",
+  "/root/build-7.1-all/fs/open.i","-o","/tmp/o.o"],capture_output=True)
+print(f"dcc -O2 run{sys.argv[1]}: {time.perf_counter()-t:.2f}s rc={r.returncode}")
+PY
+done
+
+# 2) 主 KPI 的 gcc 腿（.cmd 真源；cwd 必须是 O= 目录）
+python3 - <<'PY'
+import re,shlex,subprocess,time
+s=open("/root/build-gcc-ref/fs/.open.o.cmd",errors="replace").read()
+cmd=re.search(r'savedcmd_[^\n]*?=\s*(.*)',s).group(1).replace("\\\n"," ")
+argv=shlex.split(cmd.split(";")[0]); argv[argv.index("-o")+1]="/tmp/g.o"
+t=time.perf_counter(); r=subprocess.run(argv,cwd="/root/build-gcc-ref",capture_output=True)
+print(f"gcc -O2: {time.perf_counter()-t:.2f}s rc={r.returncode}");
+print("rc!=0 时读数作废：",r.stderr[:200].decode(errors="replace"))
+PY
+
+# 3) 分配次数/字节（完整编译；rc≠0 会被脚本自己拒掉）
+DCC_ALLOC_REPS=3 bash scripts/dcc_alloc_count.sh open-i -- \
+  ./target/release/dcc $CCF -O2 -c -o /tmp/open.o /root/build-7.1-all/fs/open.i
+head -1 scripts/baselines/alloc_count/open-i.raw   # 期望 calls≈43.2e6（旧文件是 4.92e6 残样）
+
+# 3b) 站点级归因（采样，只到 ≤16 B 档；不是全量计数）
+DCC_SITE_RATE=5 bash scripts/dcc_alloc_sites.sh -- ./target/release/dcc $CCF -O2 \
+  -c /root/build-7.1-all/fs/open.i -o /tmp/o.o
+head -3 /tmp/dcc_alloc_sites/sites.raw
+
+# 4) pass 占比（只看相对占比，不看总时长）
+DCC_PASS_STATS=1 ./target/release/dcc $CCF -O1 \
+  -c /root/build-7.1-all/kernel/sched/fair.i -o /tmp/f.o 2>&1 | grep PASSSTAT | head -10
+
+# 5) 回归门（相对自身基线；R=15 才有结论）
+R=15 bash scripts/kernel_perf_baseline.sh --check
+```
+
+---
+
+## §6 双向失效与回滚
+
+### 6.1 两个方向的实测反例（这就是为什么必须双记）
+
+| 形态 | 实例 | 数据 | 教训 |
+|---|---|---|---|
+| **墙钟降、份额不降** | D742 名册就地改 | `core.i -O1` 9.14→6.72 s（−26.5%），而 malloc 份额 51.30%→51.38% | 省的是"拷贝字节/系统调用"，不是"分配次数占比"；只看份额会判它无效 |
+| **份额不动、单次成本降** | W11–W16 | `_int_malloc` 单次成本 7 578→2 696 样本，CPU ×1.018–1.048，份额未动 | 只报 CPU 会让它显得没有价值；只报份额又会高估 |
+
+### 6.2 读数被夹具污染（已发生的三次）
+
+| 事件 | 现象 | 处置 |
+|---|---|---|
+| **残样** | `alloc_count/open-i.raw` 4.92 M vs 完整编译 43.20 M（×8.8，12-02 读数；今天重录为 27.17 M）；§8.9 的"−27% calls"来自残样 | L0-b：`ran_ok` 标记 + rc=0 + `.meta` |
+| **perf 夹具假成功** | `perf record` 包住 `bash -c '…'` 时，内层编译失败、`perf record` 仍返回 0（残样照样被统计） | `kpi_share_probe.sh` 已加 `ran_ok` 标记文件 |
+| **PASSSTAT 指纹** | 指纹时间曾被计入 pass（对外报 1.04 s，真身 73 ms） | 当前代码已修（`pass_probe.rs:72-77`）；历史读数需复测 |
+
+### 6.3 基线与噪声
+
+- 桩基线自身有 ~10% 系统偏差（`page_alloc.i -O0` 4.45 s vs `perf.json` 4.01 s）⇒ 跨时段比较一律作废，重录前先同机同档跑一次。
+- `-O1` 曾出现 1.39–1.67× 的系统性退化，根因是新 pass（`forward_memory_values`）而非档位漂移 ⇒ 看到"整档退化"先怀疑**新增 pass**，不是先怀疑 allocator。
+
+### 6.4 回滚开关
+
+| 改动 | 回滚 |
+|---|---|
+| L1 pass 门/算法 | 该 pass 的 `opt_skipped` 档位判据单项回退 |
+| L2 clone 清扫 | `DCC_FACTS_RC=0` 走旧克隆 |
+| L3 共享只读表达式 | 该站点单独回退（按文件分批合） |
+| L4 arena | 不接线的旧路径保留；`ExprId` 与 `Box` 双轨直到准入 |
+| L5 内联预算 | 预算默认关，`DCC_INLINE_BUDGET=0` |
+
+---
+
+## §7 勘误压缩表（为什么旧杠杆是 0）
+
+| # | 旧命题 | 当前事实 | 裁决 |
+|---:|---|---|---|
+| 1 | 每 pass 克隆 AST | 39 处 `run_pass` 原地改写；唯一 `module.clone()` 是 `DCC_GATE_CHECK` 断言副本（`opt.rs:790-798`） | **说法作废**（§1） |
+| 2 | malloc 27% / clone 11% | 报告 §5.13 自己撤回：那是 `SipHasher::write`/`do_user_addr_fault` 两个符号 | **说法作废**；真实值 51.38%/10.66% |
+| 3 | 没有共享事实集 | `ModuleFacts`/`FuncFacts`/`Policy`/`run_pass` 都在（`facts.rs`）；短板是 `pass_policy` 只让 `qualifier_aware` 保留事实 | 部分成立（非性能主线） |
+| 4 | 没有 alias/escape 集 | 有名字级 `escaped_names`（唯一真源 `ast_gvn::addr_escaped_names`）；无全局 points-to | 部分成立 |
+| 5 | temp slot ≥2 地板 | 已取消（`SpillDepth::NoSite` + `DCC_FRAME_TEMP_ZERO` ⇒ 0 槽） | **已修** |
+| 6 | 帧无 gate | 有 ratchet 与硬预算；缺 dcc/gcc 比值判红 | 部分成立（副目标） |
+| 7 | 审计只到 `.cmd` | 已有 4 个审计（含 8 个宿主工具 smoke、dtbo 逐字节） | **说法作废** |
+| 8 | `-m16` 缺失 | 已实现 M0–M7，bzImage 启动到 `/init`；是脚本口径没同步 | **已修** |
+| 9 | 无 per-TU 内存预算 | `DCC_MAX_RSS_MB` + perf 门已内建（4096 MB，`W1018` 判红） | 机制在，覆盖面不足 |
+| 10 | 节点尺寸 288/624/704/864 | 那是 P1/P2/P3 之前的旧值；现为 `Expr 96`、`Stmt 160`、`Decl 208`、`BlockItem 208`、`InitItem 112`（`tests/ast_layout.rs:37-56`） | **口径过期**（v1 引用错误） |
+
+---
+
+## §8 事实索引
+
+| 主题 | 位置 | 数值/结论 |
+|---|---|---|
+| 主 KPI 定义 | `docs/performance.md:73-77` | 内核 warm 编译时间 < GCC/2 |
+| 分配份额（内核 TU 口径） | `docs/performance.md:183-195` | 51.38% / 10.66%；3.95 s / 43.2 M |
+| 份额构成（glibc 侧） | alloc-arena `:977-981` | `_int_malloc` 28.61%、`consolidate` 13.85%、`memmove` 9.43%、`_int_free` 7.47% |
+| 站点级归因 | alloc-arena `:841-852` | reserve 9.8% / format 8.3% / parse_type_mode 7.0% / Option clone 4.6% |
+| TyBox 效果 | alloc-arena `:890-899` | 33–64 B calls −58.2%；calls −13.3% |
+| D742 就地改 | `src/ir.rs:2647/2673/2684`；alloc-arena `:1218-1222` | 3.72→2.64 s；9.14→6.72 s |
+| `implicit_builtins` N² 克隆 | alloc-arena `:1060-1082` | 11.50→3.95 s；85.43→43.20 M |
+| 残样陷阱 | alloc-arena `:915`、`:986-987` | 3.59 M vs 85.4 M |
+| PASSSTAT 指纹 | `src/pass_probe.rs:72-77`、`:97-106` | 指纹已在计时外；`probe_fn` 不算指纹 |
+| perf 判据（dcc 自身） | `scripts/kernel_perf_baseline.sh:637`、`:650` | 1.02 / 1.05，仅对自身基线 |
+| gcc 腿（新增） | `gcc_measure` / `gcc_cmd_path` / `gcc_capability`（同一脚本） | 每格 `gcc_ns`/`gcc_rc`/`ratio_dcc_gcc`/`ratio_target=0.5`；`--check` 打印 `RATIO:` |
+| 分配基线 meta（新增） | `scripts/dcc_alloc_count.sh` 尾部 + `baselines/alloc_count/open-i.meta` | `rc=0` / 命令 / `binary_sha256` / 日期 |
+| 分配计数器 | `scripts/dcc_alloc_sites.{sh,c}`、`dcc_alloc_count.c:50-62` | calls=malloc+calloc+realloc；frees/reallocs 旁挂 |
+| facts 整表 clone | `src/opt.rs:899-902` | `facts.clone()` 进 thread_local `Rc` |
+| SSA 窄化 clone | `src/opt.rs:9851-9852`、`:14148` | `HashMap<String, MemVal>` |
+| GVN 每轮重建 | `src/ssa/passes.rs:5633` | 全量重扫 ≤16 轮 |
+| 节点尺寸（当前） | `tests/ast_layout.rs:37-56` | Expr 96 / Stmt 160 / Decl 208 / Ident 20 / Span 16 |
+| 帧 ratchet | `kernel_frame_baseline.sh`、`pid1_chain.txt:29-30` | 351808 B / p95 304 B；budget 10500 |
+| 本文实测（2026-12-03） | `fs/open.i` -O2 vs `fs/open.c` -O2 | dcc 2.68/2.72 s；gcc 0.67/0.69 s；×4.0 |
+| 本文实测（2026-12-03） | `fs/open.i` -O0 vs `fs/open.c` -O0 | dcc 1.55 s；gcc 0.40 s **rc=1（作废）** |
+
+---
+
+## §9 实施记录（L0 已完成，2026-12-03）
+
+### 9.1 L0-a：gcc 腿进 `kernel_perf_baseline.sh`
+
+改动只在 `scripts/kernel_perf_baseline.sh`：
+
+| 改动 | 位置 |
+|---|---|
+| 新增 `gcc_cmd_path` / `gcc_capability` / `gcc_measure` | `measure_once` 之后 |
+| `measure_one_input` 每档跑一次 gcc 腿，落 `gcc.<name>.tsv` | 预热之后、R 轮之前（与 R 无关） |
+| `measure_all` 合并为 `gcc.tsv` 并清理分片 | TU 循环内 |
+| `write_json` 写 `gcc_ns`/`gcc_rc`/`gcc_err`/`gcc_flag_overrides`/`gcc_werror_disabled`/`ratio_dcc_gcc`/`ratio_target`，顶层 `gcc_capability`/`gcc_ref`/`gcc_reps`，`schema: 2` | JSON 生成器 |
+| `--check` 每档打印 `RATIO: dcc/gcc ×N.NN（目标 ≤0.50）（只报）`；`PERF_RATIO_GATE=1` 时按 `PERF_RATIO_MAX`（默认 1.0）判红 | 判据段 |
+
+口径（同时写进脚本头部）：gcc 腿从 `$GCC_REF/<dir>/.<obj>.o.cmd` 的 `savedcmd_` 取 kbuild 原命令，`cwd=$GCC_REF`，只改 `-o` 与 `-O*`，去掉 `-Werror*`（并记录），每档 `GCC_REPS=3` 取 median；`rc≠0` 的档只记 `gcc_rc`/`gcc_err`，不产生比值。
+
+**实测（`fs/open.i`，2 轮 × 3 档）**：见 §0.1 表——-O2 **×3.98**、-O1 **×3.01**、-O0 不可测（`impossible constraint in ‘asm’`，gcc 自己也编不了内核 TU 的 `-O0`）。这与计划里“-O0 是旗标冲突”的猜测不同，已按实测更正。
+
+### 9.2 L0-b：分配基线重录
+
+- 新基线：`calls=27,173,848` / `bytes=2,970,012,699` / `frees=26,617,944` / `reallocs=479,723`（3 轮均值；三轮差异 <0.001% ⇒ 计数确定性好）。
+- 新增 `scripts/baselines/alloc_count/open-i.meta`：`command`、`binary_sha256`、`generated_at`、`rc=0`、`reps`；`dcc_alloc_count.sh` 每次跑完自动落这份 meta。
+- 旧 `open-i.raw` 的 4.92 M 是残样；`performance.md` 的 43.20 M 是 12-02 的 HEAD，今天同口径 27.17 M（−37%）。
+
+### 9.3 L0-c：PASSSTAT 复测
+
+结果进 §2.3：`fair.i -O1` 总 5.24 s，pass 合计 2.16 s，`function_inline` 734 ms（含 `#2`）> `forward_memory_values` 409 ms。历史 4.67 s 是指纹钱。
+
+### 9.4 L1 第一轮：内联预算旋钮（负结果，2026-12-03）
+
+**改动**（`src/opt.rs`，全部默认关闭）：
+
+| 旋钮 | 语义 | 默认 |
+|---|---|---|
+| `DCC_INLINE_TU_NODES` | 表达式位置整块展开的每 TU 节点预算（覆盖 `INLINE_EXPR_SPLICE_NODE_BUDGET`） | 1200（= 历史值） |
+| `DCC_INLINE_BODY_TU_NODES` | **语句位置**非强制整块展开的每 TU 节点预算（新增 `charge_body_splice`） | 0 = 不限 |
+
+拒绝走 `InlineVerdict::Reject("…预算用完…")`，所以 `DCC_INLINE_TRACE=1` 的输出可以直接计数"被挡候选"。
+
+**A/B（`fair.i -O1`，5 reps，干净环境）**：旧二进制 **4.43 s**（4.39–4.52）/ 新二进制 **4.45 s**（4.42–4.52），产物 642800 B 不变 ⇒ 默认路径 **等价、无回归**。
+
+**扫描（`fair.i -O1`）**：`TU_NODES` ∈ {1200, 600, 300, 0}、`BODY_TU_NODES` ∈ {0, 500, 1000, 2000, 4000}，**expr 拒 = 0、body 拒 = 0**，产物恒为 642800 B。⇒ `fair.i` 的 734 ms 不在这两条通道里（该 TU 的候选在任何预算之前就被"让位给逐表达式替换"等判据拒掉了）。
+
+**能 bind 的 TU（`-O2`）**：`open.i` 在 `TU_NODES=0` 时 expr 拒 291、在 `BODY_TU_NODES=1` 时 body 拒 569；`core.i` 分别 816 / 649。但：
+
+| 配置（`open.i -O2`） | 墙钟 | 产物 |
+|---|---:|---:|
+| 默认 | 2.71 s | 132560 B |
+| `TU_NODES=0`（制造 291 次拒绝） | 2.74 s | 132560 B |
+
+⇒ 被拒的 body-splice **回落到 `ExprSubst`**，最终代码逐字节相同，预算只省掉"试一次"的成本（噪声内）。
+
+**另一个硬约束**：`DCC_OPT_SKIP=function_inline` ⇒ `rc=1`，
+`error[E0311]: impossible constraint in 'asm'`（`arch_static_branch_jump` 的 `key`/`branch` 要常量）⇒ **强制内联是正确性依赖**，不能当成本项裁掉，L5 的"内联预算"必须绕开 `always_inline`/static-key 路径。
+
+**结论**：L1 的内联预算路线收益 ≈ 0，改走"进 `function_inline` 内部计时 + `forward_memory_values`/`drop_unused_static_inline_defs` 的廉价门"（§3 L1 已改）。旋钮保留（默认关闭），作为后续实验工具。
+
+### 9.5 L1 第二轮：`function_inline` 内部计时（2026-12-03）
+
+**新增能力**（`src/pass_probe.rs`，`DCC_PASS_STATS` 关闭时零开销）：`span(name) -> Option<Span>`，
+drop 时按 `<parent>#<phase>` 记账；`flush` 的降序表天然把子阶段排在父 pass 旁边（父子**不可相加**）。
+
+**三段拆分**（`fair.i -O1`，两次 `function_inline` 共 718 ms）：
+
+| 子阶段 | ms | calls | 占父 pass |
+|---|---:|---:|---:|
+| `#visit`（`inline_calls_in_block` 递归） | **544** | 7927 | **76%** |
+| `#snapshot`（每函数体 `Arc::clone` 深拷） | 56 | 2 | 8% |
+| `#table`（`InlineTable::build` + `forced_only`） | 33 | 2 | 5% |
+| `#visit_forced`（强制通道兜底遍历） | 22 | 30 | 3% |
+| `#prepare`（`arms_walkable`） | 14 | 7927 | 2% |
+
+⇒ 要动的是**逐调用点的判决**：47064 次判决（trace 计数）里，每次都要把 callee 体重扫
+2–4 遍（`simple_stmt_body_ok`/`scan_block`/`max_local_object_bytes`/`arm_budget_ok_for`）
+并跑一遍调用图 BFS（`calls_graph_reaches`）。
+
+**已落地**：`InlineTable` 内按 callee 名缓存两处纯函数（`body_cost` memo 替代
+`estimate_inline_cost` 的体部分、`reaches_itself` memo 替代 `calls_graph_reaches`）；
+缓存键是只读 `Arc` 快照的名字，与逐次重算**逐位等价**。
+
+**A/B（交错 4 轮，两份二进制同时存在）**：
+
+| 输入 | 旧 | 新 | Δ |
+|---|---:|---:|---:|
+| `fair.i -O1` | 4.06 s | 3.95 s | −2.6% |
+| `fs/open.i -O2` | 2.44 s | 2.48 s | +1.7% |
+| `kernel/sched/core.i -O2` | 13.00 s | 12.99 s | −0.1% |
+
+⇒ **收益在噪声内**（一正一负）。产物 `sha256` 与改动前**逐字节相同**（`open.i -O2` 两万字节级一致）。
+结论：这 544 ms 不是两处 memo 能拿走的，剩下的是递归遍历本身 + 每站点的改写成本。
+
+**同法拆 `forward_memory_values`**（387 ms / 3 次调用，`fair.i -O1`）：
+
+| 子阶段 | ms | calls | 说明 |
+|---|---:|---:|---|
+| `#func`（每函数主循环） | **369** | 3 | 循环体里的 8 趟前置扫描 |
+| `#fwd`（真正改写 `fwd_items`） | **21** | 1647 | 只占 5% |
+| `#setup`（TU 级准备） | 15 | 3 | 全局表/static 事实/别名集合 |
+
+⇒ 这个 pass **96% 的时间花在"每个函数把体扫 8 遍"**（`func_contains_rt_call`、
+`block_mentions_goto_or_label`、`collect_cleanup_fn_names`、`count_var_decls`、
+`collect_fwd_local_storage`、`scan_copy_facts_items`、`analyze_call_exposure`、
+`ast_dispatch::collect`），改写本身只有 21 ms。
+
+**因此"廉价前置门"不是这里的最优解**：要证明"跳过安全"必须先排除 `#name` 全局常量的
+标量前送、局部拷贝事实等路径（写错就是静默改语义），代价高于收益；真正的收益点是
+**把 8 趟扫描合成一次遍历多出口**（预估可拿回 200+ ms，≈ `fair.i` 的 5%）。这条已列为
+`forward_memory_values` 的下一步，不在本轮做。
+
+**三列验收（本轮改动：内联两处 memo + pass 子阶段计时；默认路径产物零变化）**：
+
+| 列 | 旧 | 新 | 判定 |
+|---|---:|---:|---|
+| 墙钟 `fair.i -O1`（交错 4 轮） | 4.06 s | 3.95 s | −2.6%，噪声内 |
+| 墙钟 `fs/open.i -O2`（交错 4 轮） | 2.44 s | 2.48 s | +1.7%，噪声内 |
+| 分配（`fs/open.i -O2` 完整编译） | 27.17 M / 2.97 GB | **26.99 M / 2.96 GB** | −0.7%，未上升 |
+| 产物 `sha256` | `bc727db1…`（open）/ `4fa43357…`（fair） | 同 | **逐字节相同** |
+
+**一个必须写下来的测量陷阱**：同一份**旧二进制**今天测出 4.06 s，而 §9.4 记的是 4.45 s
+（差 9%）。机器状态（频率/热）在长跑之间会漂，所以：
+
+> **跨轮次不能直接比墙钟。** 任何"提速 X%"必须用**同轮交错 A/B**（两份二进制交替跑）得出；
+> `PASSSTAT` 的绝对 ms 同理，只能在同一进程/同一轮内做相对比较。
+
+### 9.7 L2 + `forward_memory_values`：先测后改（2026-12-03）
+
+新增逐趟 span 后，`fair.i -O1` 的 `forward_memory_values`（376 ms）第一次被拆到「格」：
+
+| 子阶段 | ms | 占 pass |
+|---|---:|---:|
+| `#pf_nondistinct`（每函数 `nondistinct_symbols.clone()`） | **214.9** | **57%** |
+| `#pf_params`（形参名集合 + `Type` 登记） | 44.9 | 12% |
+| `#fwd`（真正改写） | 20.9 | 5.6% |
+| `#pf_facts_build`（每函数从 static 事实重建 `facts`） | 17.6 | 4.7% |
+| 八趟前置扫描合计 | **47** | 12.5% |
+| `#pf_unreg` | 1.6 | 0.4% |
+
+三条判决（都按占比判据得出，不是按代码顺序）：
+
+1. **八趟扫描不融**：`scan_rt` 14.9 + `scan_decls` 13.2 + `scan_storage` 6.8 + `scan_copyfacts` 5.3 + `scan_cleanup` 3.7 + 其余 4.1 = 47 ms（12.5%）。融合的收益上限不到 TU 的 0.3%，却要复刻 8 套遍历匹配臂 ⇒ **风险/收益不成立**（fuse-gates / fuse-collectors 取消）。
+2. **L2 不做**：`ssa_passes#facts_clone` 实测 **0.1 ms**（`fs/open.i -O2`），远低于 1% 阈值。`run_ssa_passes` 每 TU 只调一次，整表深拷本来就不在关键路径上 ⇒ `Rc<HashMap>` 改造取消。
+3. **真凶是「每函数克隆一份 TU 级集合」**：`function_nondistinct = nondistinct_symbols.clone()` 在 1647 个函数上各做一次，215 ms。
+
+**改动**（`src/opt.rs`）：`FwdCtx.nondistinct_symbols` 由 `HashSet<String>` 改为 `Rc<HashSet<String>>`（整 TU 一份，循环前 `Rc::new` 一次），新增 `nondistinct_extra` 存本函数增量（asm 提及 / static 别名，通常为空）；唯一消费点的判据改为「基线 ∪ 增量」。该集合在 pass 内只被 `contains` 读取，写入都是本函数增量 ⇒ 语义等价。
+
+**结果（同轮交错 A/B，各 4 轮）**：
+
+| 项 | 前 | 后 | Δ |
+|---|---:|---:|---:|
+| `forward_memory_values`（`fair.i -O1`，PASSSTAT） | 376 ms | **104 ms** | −72% |
+| `fair.i -O1` 墙钟 | 4.16 s | **3.86 s** | **−7.2%** |
+| `fs/open.i -O2` 墙钟 | 2.55 s | 2.56 s | +0.4%（该 TU 的 fmv 只 28 ms） |
+| 分配（`fs/open.i -O2`） | 27.17 M / 2.97 GB | **26.83 M / 2.96 GB** | −1.2% |
+| 产物 `sha256` | `4fa43357…` / `bc727db1…` | 同 | **逐字节相同** |
+
+单测：`--lib opt::tests` 77 项、`--lib facts` 14 项全过；`DCC_FACTS_OFF=1` 旧路径 `rc=0`、产物 642800 B 不变。
+
+**剩下 104 ms（校正账）**：`#fwd` 21 + 八趟扫描 47 + `#pf_facts_build` 17.6 + `#pf_params` 独占约 13 + `#pf_unreg` 1.6。注意 `#pf_params` 的 44.9 ms 是**嵌套 span**，里面已含 `scan_rt` 14.9 + `scan_decls` 13.2 + `scan_cleanup` 3.7 + `scan_goto` 0.2（共约 32 ms），所以不能把 44.9 ms 当成它的独占开销。
+
+**不再继续压 fmv**：剩下最大的八趟扫描 47 ms，融合收益上限 <0.3% TU 且要复刻 8 套遍历臂；`#fwd` 是必要改写；`#pf_facts_build`/`#pf_params` 独占项各 ~15 ms，改它们要重写 `FwdCtx` 的事实来源，风险高于收益。本轮 −7.2% 已是这条线上安全可拿的部分。
+
+### 9.6 下一步
+
+1. **L1 第二轮**：`function_inline` 内部计时三段（候选枚举 / cost 计算 / 搬运）+ `forward_memory_values` 廉价门；目标 `fair.i -O1` ≤3.92 s（干净基线 4.45 s）。
+2. **L2**：`opt.rs:899-902` 的 facts 整表 clone；两条尺子（`perf.json` + `alloc_count`）都已就位。
+3. 用 `kpi_share_probe.sh` 重测份额，替换 51.38%/10.66% 这组 12-02 读数。
+
+---
+
+## 结语
+
+v1 的排序是"先把门修好，再谈收益"；v2 的顺序是"**先让收益可判定，再按收益排序**"。
+两者都要修尺子，但 v2 多了一句必须写下来的话：
+
+> **唯一能证明提速的是墙钟，唯一能解释提速的是分配/拷贝账；两者缺一，结论不成立。**
+
+而"每 pass 克隆 AST"这条线索的真实价值，不在它自己（收益 0），而在它训练出的那条规则——
+**去找"每函数复制整表"，别去找"复制 AST"**。这条规则已经在本仓兑现了 −26.5% 与 −66% 两次。

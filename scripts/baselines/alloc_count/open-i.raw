@@ -1,17 +1,51 @@
-TOTAL calls=4920143 bytes=584459057 frees=4673809 reallocs=246353
-  <=      16  calls=     2625181 bytes=      15846825
-  <=      32  calls=      744210 bytes=      18179700
-  <=      64  calls=      945039 bytes=      51004027
-  <=     128  calls=      186965 bytes=      19395483
-  <=     256  calls=      105557 bytes=      20006279
-  <=     512  calls=      161824 bytes=      48208264
-  <=    1024  calls=       92237 bytes=      59076740
-  <=    2048  calls=       19054 bytes=      23595271
-  <=    4096  calls=       36557 bytes=     101966775
-  <=    8192  calls=        2437 bytes=      13436582
-  <=   16384  calls=         628 bytes=       6606834
-  <=   32768  calls=         233 bytes=       4930465
-  <=   65536  calls=          73 bytes=       3223908
-  <=  131072  calls=          41 bytes=       3799040
-  <= 1048576  calls=          72 bytes=      32543004
-  <=999999999  calls=          36 bytes=     162643956
+TOTAL calls=27173874 bytes=2970014875 frees=26617969 reallocs=479724
+  <=      16  calls=     6039477 bytes=      52724521
+  <=      32  calls=    14774993 bytes=     411283477
+  <=      64  calls=     1213763 bytes=      56913714
+  <=     128  calls=     3716181 bytes=     362543749
+  <=     256  calls=      752259 bytes=     143569838
+  <=     512  calls=      411683 bytes=     168460348
+  <=    1024  calls=      199731 bytes=     145535816
+  <=    2048  calls=       32339 bytes=      49204652
+  <=    4096  calls=       15170 bytes=      42941363
+  <=    8192  calls=        6896 bytes=      40503414
+  <=   16384  calls=        1721 bytes=      19595268
+  <=   32768  calls=        1173 bytes=      28898215
+  <=   65536  calls=         588 bytes=      29428692
+  <=  131072  calls=        7062 bytes=     601678464
+  <= 1048576  calls=         674 bytes=     206770916
+  <=999999999  calls=         165 bytes=     609966524
+TOTAL calls=27173847 bytes=2970012467 frees=26617943 reallocs=479723
+  <=      16  calls=     6039470 bytes=      52724409
+  <=      32  calls=    14774993 bytes=     411283477
+  <=      64  calls=     1213754 bytes=      56913138
+  <=     128  calls=     3716174 bytes=     362542965
+  <=     256  calls=      752257 bytes=     143569182
+  <=     512  calls=      411681 bytes=     168459236
+  <=    1024  calls=      199729 bytes=     145533832
+  <=    2048  calls=       32339 bytes=      49202860
+  <=    4096  calls=       15172 bytes=      42945971
+  <=    8192  calls=        6896 bytes=      40503414
+  <=   16384  calls=        1721 bytes=      19595268
+  <=   32768  calls=        1173 bytes=      28898215
+  <=   65536  calls=         588 bytes=      29428692
+  <=  131072  calls=        7062 bytes=     601678464
+  <= 1048576  calls=         674 bytes=     206770916
+  <=999999999  calls=         165 bytes=     609966524
+TOTAL calls=27173825 bytes=2970010755 frees=26617920 reallocs=479724
+  <=      16  calls=     6039463 bytes=      52724297
+  <=      32  calls=    14774992 bytes=     411283445
+  <=      64  calls=     1213748 bytes=      56912754
+  <=     128  calls=     3716165 bytes=     362542213
+  <=     256  calls=      752259 bytes=     143569838
+  <=     512  calls=      411682 bytes=     168460068
+  <=    1024  calls=      199729 bytes=     145534728
+  <=    2048  calls=       32339 bytes=      49204652
+  <=    4096  calls=       15170 bytes=      42941363
+  <=    8192  calls=        6896 bytes=      40503414
+  <=   16384  calls=        1721 bytes=      19595268
+  <=   32768  calls=        1173 bytes=      28898215
+  <=   65536  calls=         588 bytes=      29428692
+  <=  131072  calls=        7062 bytes=     601678464
+  <= 1048576  calls=         674 bytes=     206770916
+  <=999999999  calls=         165 bytes=     609966524

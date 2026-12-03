@@ -60,3 +60,21 @@ awk -v tag="$TAG" '
         }
     }
 ' "$RAW"
+
+# 口径落库：raw 里只有数字，没写"哪条命令、哪个二进制、哪一天、是否完整跑完"。
+# 基线确实被误用过（4.92 M 的残样被当成完整编译、跨时段/跨旗标直接相除），
+# 所以每份 raw 旁边落一份 meta；`rc=0` 是常量——任一轮失败脚本已经 exit 2。
+META="$OUT/$TAG.meta"
+{
+    printf 'tag=%s\n' "$TAG"
+    printf 'generated_at=%s\n' "$(date -Is)"
+    printf 'reps=%s\n' "$REPS"
+    printf 'rc=0\n'
+    printf 'cwd=%s\n' "$PWD"
+    printf 'command=%s\n' "$*"
+    if [[ -n "${1:-}" && -x "$1" ]]; then
+        printf 'binary=%s\n' "$1"
+        printf 'binary_sha256=%s\n' "$(sha256sum "$1" | awk '{print $1}')"
+    fi
+} >"$META"
+echo "meta: $META（rc=0，reps=$REPS）"

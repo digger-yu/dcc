@@ -1,0 +1,8 @@
+tag=open-i
+generated_at=2026-12-03T21:26:15+08:00
+reps=3
+rc=0
+cwd=/root/dcc
+command=./target/release/dcc -std=gnu11 -fpermissive -Wno-implicit-declaration -fno-builtin-linker -O2 -c -o /tmp/open.o /root/build-7.1-all/fs/open.i
+binary=./target/release/dcc
+binary_sha256=e5ebbde3e2f4e0d48149cdb029659b666bb0c3a3ab0292cb80779deac921df48

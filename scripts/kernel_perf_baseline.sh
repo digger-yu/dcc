@@ -31,6 +31,17 @@
 #   PERF_SHARD=tu|cell  任务粒度。tu（默认）=每 TU 一任务，上限 6；cell=每个 (TU,档)
 #                一任务，上限 18。8 核机器上 tu 最多 6 路，想试 8/12/16 路只能用 cell。
 #   PERF_METADATA_ONLY=1  --write 只冻结清单/元数据（无测量值，status=UNMEASURED）
+#   PERF_GCC_LEG=1|0 是否同时测 gcc 腿（默认 1；GCC_REF 不存在时整列 SKIP，不影响 dcc 判据）。
+#                  gcc 腿不猜旗标：从 `$GCC_REF/<dir>/.<obj>.cmd` 的 `savedcmd_` 行取 kbuild
+#                  原来的命令，`cwd=$GCC_REF`（O= 目录，否则相对 -I 找不到 include/generated），
+#                  只把 `-o` 指向临时文件、把 `-O*` 覆盖成当前档。rc≠0 照样记录（例如内核
+#                  `.i` 直接喂 gcc 会 `static assertion failed`；强改 -O0 也可能破坏旗标组合），
+#                  这种档只写 `gcc_rc`、不产生比值。
+#   GCC_REF       gcc 参考构建树（O=），默认 /root/build-gcc-ref
+#   GCC_BIN       跑 gcc 腿的编译器，默认 gcc
+#   GCC_REPS      gcc 腿每档重复次数，默认 3（取 median；gcc 腿不进 dcc 配对检验）
+#   PERF_RATIO_GATE=1  把 dcc/gcc 比值接成门（默认**只报不判红**：目标线 0.5，
+#                  当前实测约 ×4.0，先当数字用）；PERF_RATIO_MAX 默认 1.0（超过即 FAIL）。
 #   PERF_CC_FLAGS  直接编译 .i 时传给 dcc 的语言/诊断旗标，默认见下方 CC_FLAGS。
 #                  这些 .i 是 kbuild 用 `-std=gnu11 -fpermissive ...` 生成的：
 #                  dcc 裸档默认已跟 gcc 15 走 `-std=gnu23`，不加就会把内核头文件里的
@@ -69,6 +80,14 @@ read -r -a CC_FLAG_ARR <<<"$CC_FLAGS"
 # pass 把整树复制/重跑了，没必要等到 OOM。仅在 `--check` 里打开，日常编译
 # （DCC_MAX_RSS_MB 默认 0=关）不受影响。
 PERF_MAX_RSS_MB="${PERF_MAX_RSS_MB:-4096}"
+# gcc 腿（见头部 PERF_GCC_LEG）。这些变量只影响新增的 `gcc.tsv` 列，
+# 不参与 dcc 自身的时间/RSS 判据，所以老基线（无 gcc 字段）仍然可比。
+GCC_LEG="${PERF_GCC_LEG:-1}"
+GCC_REF="${GCC_REF:-/root/build-gcc-ref}"
+GCC_BIN="${GCC_BIN:-gcc}"
+GCC_REPS="${GCC_REPS:-3}"
+PERF_RATIO_GATE="${PERF_RATIO_GATE:-0}"
+PERF_RATIO_MAX="${PERF_RATIO_MAX:-1.0}"
 
 pass=0
 fail=0
@@ -218,6 +237,119 @@ PY
     rm -f "$err" "$rssfile"
 }
 
+# gcc 腿
+# `$1` = 相对 BUILD 的输入路径（如 fs/open.i）。`.cmd` 在 O= 树里是 `fs/.open.o.cmd`
+# （basename 前加点），这与 kbuild 的命名规则一致。
+gcc_cmd_path() { # $1=obj(rel) -> path|"" 
+    local rel="$1" dir base
+    dir="$(dirname "$rel")"
+    base="$(basename "${rel%.i}")"
+    if [[ "$dir" == "." ]]; then
+        echo "$GCC_REF/.$base.o.cmd"
+    else
+        echo "$GCC_REF/$dir/.$base.o.cmd"
+    fi
+}
+
+gcc_capability() { # -> capable|disabled|missing-ref|missing-gcc|missing-cmd
+    [[ "$GCC_LEG" == "1" ]] || {
+        echo "disabled"
+        return
+    }
+    [[ -d "$GCC_REF" ]] || {
+        echo "missing-ref"
+        return
+    }
+    command -v "$GCC_BIN" >/dev/null 2>&1 || {
+        echo "missing-gcc"
+        return
+    }
+    command -v python3 >/dev/null 2>&1 || {
+        echo "missing-gcc"
+        return
+    }
+    echo "capable"
+}
+
+# 单档 gcc 计时：输出 `obj\tlvl\tns\trc\t<覆盖掉的 -O 个数>` 到 stdout；
+# 拿不到 `.cmd` 时返回 1（调用方记 NA）。时间与 rc 都记录：rc≠0 的档只作"该档 gcc 不可测"
+# 的证据，不参与比值（`--check` 会打 SKIP 并说明）。
+gcc_measure() { # $1=obj(rel) $2=level
+    local rel="$1" lvl="$2" cmdpath
+    cmdpath="$(gcc_cmd_path "$rel")"
+    [[ -f "$cmdpath" ]] || return 1
+    GCC_BIN="$GCC_BIN" python3 - "$cmdpath" "$GCC_REF" "$lvl" "$GCC_REPS" "$rel" <<'PY'
+import os, re, shlex, subprocess, sys, tempfile
+from statistics import median
+
+cmd_path, cwd, lvl, reps, obj = sys.argv[1:6]
+gcc_bin = os.environ.get("GCC_BIN") or "gcc"
+src = open(cmd_path, encoding="utf-8", errors="replace").read()
+m = re.search(r"savedcmd_[^\n]*?=\s*(.*)", src)
+if not m:
+    sys.exit(1)
+# `.cmd` 里 `savedcmd_... := <命令>; <依赖说明>`，只取分号前那半句命令。
+argv = shlex.split(m.group(1).replace("\\\n", " ").split(";")[0])
+if not argv:
+    sys.exit(1)
+
+out = tempfile.mkstemp(prefix="perf-gcc-", suffix=".o")[1]
+new = []
+replaced, flagdiff = False, 0
+i = 0
+while i < len(argv):
+    a = argv[i]
+    if a == "-o":
+        new += ["-o", out]
+        i += 2
+        continue
+    if a.startswith("-O"):
+        # `.cmd` 自带 `-O2`（kbuild 档）；当前要测哪档就换成哪档。
+        if not replaced:
+            new.append(lvl)
+            replaced = True
+        flagdiff += 1
+        i += 1
+        continue
+    new.append(a)
+    i += 1
+if not replaced:
+    new.append(lvl)
+if gcc_bin and os.path.basename(new[0]) != gcc_bin:
+    new[0] = gcc_bin
+# `-Werror*`：gcc 腿量的是"编译这个 TU 要多久"，而 `-Werror` 会把警告变成中止
+# （实测 `-O0` 在 `fs/open.c:196` 撞 `-Werror=return-type`，直接 rc=1，一行没编完）。
+# 只去掉 -Werror 类旗标，**不**加 `-w`（警告本身仍产生，成本保留），并记录是否动过。
+werr = 0
+kept = []
+for a in new:
+    if a.startswith("-Werror"):
+        werr = 1
+        continue
+    kept.append(a)
+new = kept
+
+samples, rc, err_txt = [], 0, ""
+for _ in range(max(1, int(reps))):
+    t0 = __import__("time").monotonic_ns()
+    pr = subprocess.run(new, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    t1 = __import__("time").monotonic_ns()
+    rc = max(rc, pr.returncode)
+    if pr.returncode != 0 and not err_txt:
+        # 优先取含 `error:` 的那一行（第一行往往只是 "In function ‘x’:" 上下文），
+        # 去掉 tab/换行：rc≠0 的档要让 `--check` 能说清"为什么不可测"。
+        lines = [ln.strip() for ln in pr.stderr.decode("utf-8", "replace").splitlines() if ln.strip()]
+        pick = next((ln for ln in lines if "error:" in ln), lines[0] if lines else "")
+        err_txt = pick[:160].replace("\t", " ")
+    samples.append(t1 - t0)
+try:
+    os.unlink(out)
+except OSError:
+    pass
+print(f"{obj}\t{lvl}\t{int(median(samples))}\t{rc}\t{flagdiff}\t{werr}\t{err_txt}")
+PY
+}
+
 # 单个输入的完整测量（预热 3 档 + R 轮 × 3 档）。写分片文件，由 measure_all 合并：
 #   <run_dir>/meta.<name>.tsv / inputs.<name>.tsv / errors.<name>.tsv
 # 计数以「本 TU 增量」写入 <run_dir>/.cnt.<name>——并行时每个 TU 跑在独立子 shell，
@@ -235,14 +367,16 @@ measure_one_input() { # $1=run_dir $2=obj $3=status $4=sha [$5=只跑该档]
         suffix=".$name"
         levels=(-O0 -O1 -O2)
     fi
-    local meta inputs errors counter
+    local meta inputs errors counter gccfile
     meta="$run_dir/meta$suffix.tsv"
     inputs="$run_dir/inputs$suffix.tsv"
     errors="$run_dir/errors$suffix.tsv"
     counter="$run_dir/.cnt$suffix"
+    gccfile="$run_dir/gcc$suffix.tsv"
     : >"$meta"
     : >"$inputs"
     : >"$errors"
+    : >"$gccfile"
     pass=0
     fail=0
     skip=0
@@ -278,6 +412,21 @@ measure_one_input() { # $1=run_dir $2=obj $3=status $4=sha [$5=只跑该档]
                 measure_once "$lvl" "$rel" "$out" >/dev/null 2>&1 || true
                 rm -f "$out"
             done
+            # gcc 腿：与 dcc 的 R 轮无关，每档只测一次（GCC_REPS 次取 median）。
+            # 放在预热之后，让两边的页缓存状态尽量同起点。
+            if [[ "$GCC_LEG" == "1" ]]; then
+                local gline
+                for lvl in "${levels[@]}"; do
+                    # 传相对路径（`$obj`）：gcc_cmd_path 要拼成 `$GCC_REF/<dir>/.<obj>.o.cmd`，
+                    # 传 `$rel`（包含 BUILD 前缀）会拼出错路径。
+                    if gline="$(gcc_measure "$obj" "$lvl" 2>/dev/null)" && [[ -n "$gline" ]]; then
+                        printf '%s\n' "$gline" >>"$gccfile"
+                    else
+                        # 没有 `.cmd`（或解析失败）：记 NA，`--check` 打 SKIP。
+                        printf '%s\t%s\tNA\t-1\t0\n' "$obj" "$lvl" >>"$gccfile"
+                    fi
+                done
+            fi
             for r in $(seq 1 "$R"); do
                 for lvl in "${levels[@]}"; do
                     key="$obj|$lvl"
@@ -406,6 +555,7 @@ measure_all() {
     : >"$run_dir/meta.tsv"
     : >"$run_dir/inputs.tsv"
     : >"$run_dir/errors.tsv"
+    : >"$run_dir/gcc.tsv"
     local f k v
     for i in "${!OBJS[@]}"; do
         name="$(echo "${OBJS[$i]%.i}" | tr '/' '_')"
@@ -414,6 +564,9 @@ measure_all() {
         done
         for f in "$run_dir"/errors."$name"*.tsv; do
             if [[ -f "$f" ]]; then cat "$f" >>"$run_dir/errors.tsv"; fi
+        done
+        for f in "$run_dir"/gcc."$name"*.tsv; do
+            if [[ -f "$f" ]]; then cat "$f" >>"$run_dir/gcc.tsv"; fi
         done
         {
             for f in "$run_dir"/meta."$name"*.tsv; do
@@ -441,7 +594,7 @@ measure_all() {
         fi
     done
     rm -f "$run_dir"/.log.* "$run_dir"/.cnt.* "$run_dir"/meta.*.tsv \
-          "$run_dir"/inputs.*.tsv "$run_dir"/errors.*.tsv
+          "$run_dir"/inputs.*.tsv "$run_dir"/errors.*.tsv "$run_dir"/gcc.*.tsv
 }
 
 # JSON 写/比较
@@ -454,14 +607,16 @@ write_json() { # $1=run_dir $2=out_json $3=status
     cap="$(rss_capability)"
     python3 - "$run_dir" "$out" "$DCC" "$dcc_sha" "$config_sha" "$manifest_sha" \
         "$R" "$KERNEL_DIR" "$BUILD" "$cap" "$status" \
-        "${PERF_JOBS:-1}" "${DCC_CODEGEN_THREADS:--}" "${PERF_SHARD:-tu}" <<'PY'
+        "${PERF_JOBS:-1}" "${DCC_CODEGEN_THREADS:--}" "${PERF_SHARD:-tu}" \
+        "$(gcc_capability)" "$GCC_REF" "$GCC_REPS" <<'PY'
 import json, os, sys
 from statistics import median
 (run_dir, out, dcc, dcc_sha, config_sha, manifest_sha, r, kernel_dir, build, cap,
- status, pjobs, cgt, shard) = sys.argv[1:]
+ status, pjobs, cgt, shard, gcap, gref, greps) = sys.argv[1:]
 meta = {}
 inputs = {}
 errors = {}
+gcc_cells = {}
 with open(os.path.join(run_dir, "inputs.tsv")) as f:
     for line in f:
         p = line.rstrip("\n").split("\t")
@@ -501,10 +656,51 @@ for obj, levels in meta.items():
         rec["median_rss_kb"] = int(median(rec["samples_rss_kb"])) if rec["samples_rss_kb"] else None
         texts = rec.get("samples_text") or []
         rec["median_text_bytes"] = int(median(texts)) if texts else None
+
+# gcc 腿：`gcc.tsv` 由 measure_one_input 落分片、measure_all 合并；缺文件或 NA 即"该档不可测"。
+gccp = os.path.join(run_dir, "gcc.tsv")
+if os.path.exists(gccp):
+    with open(gccp) as f:
+        for line in f:
+            p = line.rstrip("\n").split("\t")
+            if len(p) < 4:
+                continue
+            obj, lvl, ns, rc = p[0], p[1], p[2], p[3]
+            fd = p[4] if len(p) > 4 else "0"
+            werr = p[5] if len(p) > 5 else "0"
+            err = p[6] if len(p) > 6 else ""
+            rec = gcc_cells.setdefault(obj, {}).setdefault(lvl, {})
+            if ns == "NA" or rc in ("-1", ""):
+                rec["gcc_ns"] = None
+                rec["gcc_rc"] = None
+                rec["gcc_flag_overrides"] = None
+                rec["gcc_err"] = None
+                rec["gcc_note"] = "no-cmd"
+                continue
+            rec["gcc_ns"] = int(ns)
+            rec["gcc_rc"] = int(rc)
+            rec["gcc_samples"] = int(greps) if str(greps).isdigit() else None
+            rec["gcc_flag_overrides"] = int(fd) if fd.isdigit() else None
+            rec["gcc_werror_disabled"] = bool(int(werr)) if werr.isdigit() else None
+            rec["gcc_err"] = (err or None)
+            rec["gcc_note"] = None if int(rc) == 0 else "gcc-rc-nonzero"
+
+for obj, levels in meta.items():
+    for lvl, rec in levels.items():
+        g = gcc_cells.get(obj, {}).get(lvl)
+        if g:
+            rec.update(g)
+        dns = rec.get("median_ns")
+        gns = rec.get("gcc_ns")
+        rec["ratio_target"] = 0.5
+        if dns and gns and not rec.get("gcc_rc"):
+            rec["ratio_dcc_gcc"] = round(dns / gns, 4)
+        else:
+            rec["ratio_dcc_gcc"] = None
 data = {
-    "schema": 1,
+    "schema": 2,
     "status": status,
-    "metric": "per-input paired -O0/-O1/-O2 wall clock + peak RSS (GNU time -v / python3 RUSAGE_CHILDREN) + post-inline .text bytes",
+    "metric": "per-input paired -O0/-O1/-O2 wall clock + peak RSS (GNU time -v / python3 RUSAGE_CHILDREN) + post-inline .text bytes + gcc leg (kbuild .cmd, -O override) with dcc/gcc ratio",
     "generated_at": os.popen("date -Is").read().strip(),
     "dcc": dcc,
     "dcc_sha256": dcc_sha,
@@ -517,6 +713,9 @@ data = {
     "shard": shard,
     "codegen_threads": (int(cgt) if cgt.isdigit() else None),
     "rss_capability": cap,
+    "gcc_capability": gcap,
+    "gcc_ref": (gref or None) if gcap != "disabled" else None,
+    "gcc_reps": int(greps) if str(greps).isdigit() else None,
     "raw_dir": run_dir,
     "status_note": (
         "metadata only: 未写入任何测量值；--check 会逐档 SKIP，"
@@ -591,6 +790,21 @@ with open(os.path.join(run_dir, "meta.tsv")) as f:
             except ValueError:
                 pass
 
+# gcc 腿：本轮自己的读数（基线侧从 `measurements[...]["gcc_ns"]` 读）。
+gcc_cur = {}
+gccp = os.path.join(run_dir, "gcc.tsv")
+if os.path.exists(gccp):
+    with open(gccp) as f:
+        for line in f:
+            p = line.rstrip("\n").split("\t")
+            if len(p) < 4 or p[2] == "NA" or p[3] in ("-1", ""):
+                continue
+            gcc_cur.setdefault(p[0], {})[p[1]] = {
+                "gcc_ns": int(p[2]),
+                "gcc_rc": int(p[3]),
+                "gcc_err": (p[6] if len(p) > 6 and p[6] else None),
+            }
+
 fails = 0
 skips = 0
 for obj, b in sorted(base.get("measurements", {}).items()):
@@ -639,6 +853,30 @@ for obj, b in sorted(base.get("measurements", {}).items()):
             fails += 1
         else:
             print("PASS: " + msg)
+        # gcc 腿：只对"基线与本轮 gcc 都 rc=0"的档给比值。
+        # 默认只报不判红——目标线是 0.5，当前实测约 ×4.0，先把它当数字用；
+        # PERF_RATIO_GATE=1 时才按 PERF_RATIO_MAX（默认 1.0）判红。
+        cg = gcc_cur.get(obj, {}).get(lvl, {})
+        bg, bgrc = br.get("gcc_ns"), br.get("gcc_rc")
+        cgns, cgrc = cg.get("gcc_ns"), cg.get("gcc_rc")
+        tgt = br.get("ratio_target", 0.5)
+        if bgrc or cgrc:
+            why = br.get("gcc_err") or cg.get("gcc_err") or "无 stderr"
+            print(f"  SKIP: dcc/gcc 比值（gcc rc≠0：基线 {bgrc} / 当前 {cgrc}；{why}）")
+        elif bg and cgns:
+            rg = cmed / cgns
+            body = f"dcc/gcc ×{rg:.2f}（基线 ×{bmed / bg:.2f}，目标 ≤{tgt:.2f}）"
+            if os.environ.get("PERF_RATIO_GATE") == "1":
+                gmax = float(os.environ.get("PERF_RATIO_MAX", "1.0"))
+                if rg > gmax:
+                    print(f"  FAIL: {body} 超过 PERF_RATIO_MAX={gmax}")
+                    fails += 1
+                else:
+                    print(f"  PASS: {body}")
+            else:
+                print(f"  RATIO: {body}（只报）")
+        else:
+            print("  SKIP: dcc/gcc 比值（基线或无本轮 gcc 读数；先 --write 带 PERF_GCC_LEG=1）")
         # RSS 判据只有能力就绪时才真实执行。
         brm = br.get("median_rss_kb")
         crm = cr.get("rss", [])
