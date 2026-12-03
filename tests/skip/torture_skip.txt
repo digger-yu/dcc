@@ -10,9 +10,10 @@
 # 已移出本清单的条目与去向：
 #   - 920521-1.c：compile 用例的判据对齐 GCC dg（生成汇编即通过）。
 #     dcc -c 报 E0311，test 脚本用 -S 复核；gas 本身也拒绝虚构助记符。
-#   - mipscop-1..4.c：`{ dg-do compile { target mips*-*-* } }`，x86_64
-#     宿主上 GCC testsuite 同样不运行（gcc 也报 invalid register name）。
-#     torture_test.sh 的 dg_target_applicable 已按目标条件排除，不计 skip。
+#   - mipscop-1..4.c：`{ dg-do compile { target mips*-*-* } }`。dg_target_plan
+#     现在把它派给 dcc 的 mips 后端（`--target mips-linux-gnu`；`$c0r1`/`$c3r1`
+#     由 codegen/shared/homes.rs 认作 mips 协处理器寄存器名），进 PASS 集合。
+#     pr96998.c 的 `arm*/aarch64*` 同理派给 aarch64 后端。
 #   - asmgoto-5.c：GNU C 的 `register T v asm("rN")` 只在 asm 操作数处是可观察
 #     约定（GCC 文档的 supported use）；声明处有初值、又不进任何 asm 操作数的
 #     绑定按普通局部变量处理。该用例的 14 个绑定一个也没进模板，于是不再与

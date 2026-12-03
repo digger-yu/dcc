@@ -51,6 +51,8 @@ pub fn home_support(arch: Arch) -> HomeSupport {
 /// 「dcc 拒了 gcc 接受的」与「dcc 收了 gcc 拒的」两种分歧都会出现。
 /// 因此每张表都按该 target 的 ABI 别名展开（aarch64 的 x0-x30/sp、riscv 的
 /// 双列名 x0-x31 与 abi 名、arm 的 r0-r15 与 a1-a4/v1-v8、mips 的 $0-$31 与 abi 名）。
+/// mips 的协处理器名（`$c0r1` 这一族）是另一套号段，由 `is_mips_coprocessor_reg`
+/// 单独判，不塞进这张主寄存器表。
 pub fn target_reg_names(arch: Arch) -> &'static [&'static str] {
     match arch {
         // x86_64 由 `abi/regnames.rs` 那张 132 条的表管（带位宽形态与 % 规则）。
@@ -107,7 +109,30 @@ pub fn reg_name_is_known(arch: Arch, text: &str) -> bool {
         // 否则同一件事又出现两套口径。
         return crate::codegen::x86_64::is_user_register_name(text);
     }
+    // mips 的协处理器寄存器是 **c<协处理器号>r<寄存器号>** 形态（`$c0r1` 是 CP0 的
+    // Count、`$c3r1` 是 COP3 的 1 号），不是主寄存器表里的元素，所以单列一条判据；
+    // gcc.c-torture 的 mipscop-1..4（`{ target mips*-*-* }`）就靠它通过编译。
+    if matches!(arch, Arch::Mips | Arch::Mips64) && is_mips_coprocessor_reg(bare) {
+        return true;
+    }
     target_reg_names(arch).contains(&bare)
+}
+
+/// mips 协处理器寄存器名：gcc 接受 `c0r0`..`c3r31` 这一族（cop0..cop3 各 32 个）。
+///
+/// 名字合不合法只跟目标有关，能不能真绑定由 `HomeSupport` 决定 —— 本函数只表态
+/// 「这是该 target 的寄存器名」，否则 `$c0r1` 会被当成 gcc 也拒的拼写错误。
+fn is_mips_coprocessor_reg(bare: &str) -> bool {
+    let Some(rest) = bare.strip_prefix('c') else {
+        return false;
+    };
+    let Some((cop, reg)) = rest.split_once('r') else {
+        return false;
+    };
+    matches!(cop, "0" | "1" | "2" | "3")
+        && !reg.is_empty()
+        && reg.bytes().all(|b| b.is_ascii_digit())
+        && matches!(reg.parse::<u32>(), Ok(n) if n < 32)
 }
 
 /// 诊断码：本后端没有寄存器家，却收到了非栈家（后端内部不变量被违反）。
@@ -482,6 +507,24 @@ mod tests {
         assert!(reg_name_is_known(Arch::X86_64, "%rbx"), "x86_64 用它自己那张表");
         assert!(!reg_name_is_known(Arch::X86_64, "RBX"));
         assert!(!reg_name_is_known(Arch::X86_64, "r16"), "全局寄存器变量不认 APX 号");
+    }
+
+    /// mips 的协处理器寄存器（`$c0r1` 是 CP0 Count）是 gcc 认的写法：mipscop-1..4
+    /// 这几条 `{ target mips*-*-* }` 用例就是靠它编过的。判据只对 mips 生效，
+    /// 号段与边界（cop0..cop3 × r0..r31）都要收紧，避免把拼写错误当成合法名。
+    #[test]
+    fn mips_coprocessor_register_names_are_known() {
+        assert!(reg_name_is_known(Arch::Mips, "$c0r1"), "mipscop-1 的 CP0 Count");
+        assert!(reg_name_is_known(Arch::Mips, "$c3r1"), "mipscop-2..4 的 COP3");
+        assert!(reg_name_is_known(Arch::Mips, "c0r1"), "不带 $ 前缀也认");
+        assert!(reg_name_is_known(Arch::Mips64, "$c0r31"), "mips64 同一张表");
+        assert!(!reg_name_is_known(Arch::Mips, "$c0r32"), "协处理器只有 32 个寄存器");
+        assert!(!reg_name_is_known(Arch::Mips, "$c4r1"), "只有 cop0..cop3");
+        assert!(!reg_name_is_known(Arch::Mips, "$c0r"), "缺寄存器号不是名字");
+        assert!(!reg_name_is_known(Arch::Mips, "$c0rx"), "寄存器号必须是数字");
+        assert!(!reg_name_is_known(Arch::Mips, "$C0R1"), "大写不认，与 gcc 同判据");
+        assert!(!reg_name_is_known(Arch::AArch64, "$c0r1"), "别的 target 不认");
+        assert!(!reg_name_is_known(Arch::X86_64, "$c0r1"));
     }
 
     /// 非栈家在只支持栈的后端必须是错误；栈家一条都不许报；x86_64 由它自己的

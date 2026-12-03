@@ -2,14 +2,16 @@
 #
 # 消费者: scripts/torture_gate.sh。不在本文件里的 FAIL 一律判门禁红。
 # 空集是**当前的真实状态**：
-#   bash scripts/torture_gate.sh 实测 total=2007 pass=2007 fail=0 na=9。
+#   bash scripts/torture_gate.sh 实测 total=2012 pass=2012 fail=0 na=4（cross=5）。
 #
 # 原有 27 条已逐条复测后删除：
 #   - 23 条 NOW_PASS（20001018-1、20030503-1、920301-1、asmgoto-5、nested-1、
 #     pr21728 … pr99324 等），编译期拒绝的理由都已消失。
 #   - mipscop-1..4 是 `{ dg-do compile { target mips*-*-* } }` 的 MIPS 协处理器
-#     用例（`$c0r1` 一类寄存器名），x86_64 宿主上 GCC testsuite 自己也不跑；
-#     torture_compile_test.sh 的 dg_target_applicable 已按目标条件排除，它们根本
+#     用例（`$c0r1` 一类寄存器名）：dg_target_plan 现在把它们派给 dcc 的 mips
+#     后端（`--target mips-linux-gnu`，homes.rs 认 `$c0rN`/`$c3rN` 号段），
+#     pr96998 的 `arm*/aarch64*` 派给 aarch64 后端；这 5 例进 PASS 集合。
+#     其余 4 例（s390x/ia64/powerpc）dcc 没有后端，仍记 na 并在日志里逐条点名，
 #     不进 FAIL 集合，不属于基线。
 #
 # 行格式: <name>.c，与 gate 提取的 FAIL 行一一对应。

@@ -114,8 +114,9 @@ echo "| Compile  | $c_total | $c_pass | $c_fail | $c_skip | $c_na | $c_rate |"
 echo "| Execute  | $e_total | $e_pass | $e_fail | $e_skip | $e_na | $e_rate |"
 echo "| **Total**| **$g_total** | **$g_pass** | **$g_fail** | **$g_skip** | **$g_na** | **$g_rate** |"
 echo ""
-echo "N/A = the case's \`{ dg-do ... { target ... } }\` names a non-host family (mips/arm/...);"
-echo "GCC's own testsuite does not run it on x86_64 either, so it is outside Total."
+echo "N/A = the case's \`{ dg-do ... { target ... } }\` names a target dcc has no backend for"
+echo "(s390x / ia64 / powerpc / ...); GCC's own testsuite does not run it on x86_64 either,"
+echo "so it is outside Total. Cases naming mips/aarch64/arm/riscv run on that dcc backend and count in Total."
 
 # 失败列表
 if [[ -n "$compile_failures" || -n "$execute_failures" ]]; then
