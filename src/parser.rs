@@ -1490,7 +1490,14 @@ impl<'a> Parser<'a> {
                 if let Some((f, _, a, reverse_sso, defined_may_alias)) =
                     self.struct_defs.get(name.as_str())
                 {
-                    if !f.is_empty() {
+                    // 🔴 「这一枚 tag 已经被**定义**过」的判据是 **align 被登记过**，不是字段非空：
+                    // 前向占位写的是 (空字段, align 0)，而 GNU 空定义 `struct E { };` 折出来是
+                    // (空字段, align ≥ 1) —— 两者只差这一枚 align（与 `D685` 的
+                    // `incomplete_tag_type` 同一判据）。旧写法只认 `!f.is_empty()` ⇒
+                    // `typedef struct E E; struct E { };` 之后别名永远停在占位上，
+                    // `E x;` 交 E0045「storage size of 'x' isn't known」（`pr29201.c` 这一形；
+                    // 同一 TU 里直接写 `struct E x;` 却能过，因为说明符那一臂会回查 `struct_defs`）。
+                    if !f.is_empty() || *a != 0 {
                         return Type::Struct(
                             *name,
                             Arc::clone(f),
@@ -1506,7 +1513,8 @@ impl<'a> Parser<'a> {
                 if let Some((f, _, a, reverse_sso, defined_may_alias)) =
                     self.struct_defs.get(name.as_str())
                 {
-                    if !f.is_empty() {
+                    // 同 `Struct` 那一臂：`typedef union U U; union U { };` 只在 align 上分得开。
+                    if !f.is_empty() || *a != 0 {
                         return Type::Union(
                             *name,
                             Arc::clone(f),
@@ -27200,6 +27208,61 @@ mod tests {
             replay.matches("self.is_declaration_specifier()").count(),
             1,
             "D679: 走到串尾那一步要借那张共用的说明符谓词"
+        );
+    }
+    /// 「**先 `typedef` 前向声明、再给空定义**」这条链上的一枚真缺陷（`pr29201.c` 那一形）：
+    /// `typedef struct _Y Y; struct _Y { };` 之后 `Y` 仍被判不完整 ⇒ `Y z;` 交 `E0045`
+    /// （storage size isn't known）、`sizeof z` 交 `E1158`；而同一 TU 里直接写
+    /// `struct _Y z;` 却能过。
+    ///
+    /// 根因在 `resolve_type_latest`：typedef 那一侧在**声明那一刻**就把前向占位
+    /// `Type::Struct(nm, 空字段, align 0)` 抄走了，用它的时候要靠这座回查 `struct_defs`
+    /// 换成最新定义 —— 旧写法把「字段非空」当已定义的判据，而 GNU 空定义折出来正是
+    /// **空字段**（只有 align 从 0 变成 1），于是空定义永远补不上。分界与 `D685` 的
+    /// `incomplete_tag_type` 同一条：**align 登记过就是定义过**。
+    #[test]
+    fn typedef_of_forward_declared_empty_struct_is_complete_once_defined() {
+        let first_err = |src: &str| -> Option<(String, String)> {
+            let (_, diags) = super::parse(src.as_bytes(), "t.c");
+            diags
+                .iter()
+                .find(|d| d.sev == crate::diagnostics::Severity::Error)
+                .map(|d| (d.code.to_string(), d.msg.clone()))
+        };
+        // 正面：定义之后别名在**对象/字段/数组元素/块内对象**四种位上都算完整
+        for src in [
+            "typedef struct S S_t; struct S { }; S_t g;",
+            "typedef struct S S_t; struct S { }; struct T { S_t x; };",
+            "typedef struct S S_t; struct S { }; struct T { S_t a[2]; };",
+            "typedef union U U_t; union U { }; U_t g;",
+            "typedef union U U_t; union U { }; struct T { U_t u; };",
+            "typedef struct S S_t; struct S { }; int f (void) { S_t z; return (int) sizeof z; }",
+            // 有字段那一形旧写法就能过，留作回归（本次改动不许把它带坏）
+            "typedef struct S S_t; struct S { int a; }; S_t g;",
+            "typedef struct S S_t; struct S { int a; }; struct T { S_t x; };",
+        ] {
+            assert_eq!(
+                first_err(src),
+                None,
+                "空定义 + 前置 typedef 之后，别名必须与直接写 tag 同等完整: {src}"
+            );
+        }
+        // 反面：只有前向声明时仍是那两句 —— 放宽只认「align 被登记过」，不是「不再查」
+        assert_eq!(
+            first_err("typedef struct S S_t; S_t g;"),
+            Some(("E0045".to_string(), "storage size of ‘g’ isn’t known".to_string())),
+            "光有前向声明时别名依然不完整"
+        );
+        assert_eq!(
+            first_err("typedef struct S S_t; struct T { S_t x; };"),
+            Some(("E0037".to_string(), "field ‘x’ has incomplete type".to_string())),
+            "光有前向声明时字段那一句不变"
+        );
+        // 定义**之前**的那一次使用照旧不完整（C 的先后顺序语义不能被回填抹掉）
+        assert_eq!(
+            first_err("typedef struct S S_t; struct T { S_t x; }; struct S { };"),
+            Some(("E0037".to_string(), "field ‘x’ has incomplete type".to_string())),
+            "定义之前的成员位仍按当时的完整性判"
         );
     }
 
