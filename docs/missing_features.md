@@ -51,18 +51,18 @@ C99/C11 语法，`-std=c99` 仍接受 C23 语法 —— gcc 会逐条拒。**这
 
 | 缺口 | 现状 | 证据 |
 |------|------|------|
-| `_BitInt(N)` 位精确 | 按宽度映射到 8/16/32/64 位宿主类型；无 N 位截断/回绕，>64 位不支持，C2Y N3747 的精度传播未实现 | `docs/c_standard.md` 的 `_BitInt` 行；`tests/skip/gcc_dg_skip.txt` 的 `bitint-*.c` |
-| `constexpr` 的求值强制 | 只等价 `inline` + `always_inline`，不强制编译期求值，也不对非法常量表达式报错 | `docs/c_standard.md` |
+| `_BitInt(N)` 位精确 | 值模型按宽度映射到 8/16/32/64 位宿主类型。**x86_64 已在四条转换边界做 N 位截断/回绕**（初值/赋值/强制转换/实参返回，`gen_bitint_truncate`）；仍缺：中间运算用承载宽度（`_BitInt(7) 100+100` 提前回绕）、`__builtin_*_overflow` 按宿主宽度、C2Y N3747 的结果精度传播、>64 位、非 x86_64 后端 | `src/codegen/x86_64/emit/expr/int_ops.rs` 的 `gen_bitint_truncate`；`tests` 的 `bitint_narrow_wraparound_is_bit_precise`；`tests/skip/gcc_dg_skip.txt` 的 `bitint-*.c` |
+| `constexpr` 的求值强制 | 已强制（`E0011`）。本轮补齐两处：聚合初值逐元素检查（旧实现把整个 `InitList` 丢给 `eval_full`，全常量的结构体/数组初值被**误拒**）、指针初值只许空指针（`'constexpr' pointer initializer is not null`）。仍宽松：`constexpr` 函数按 `inline` + `always_inline` 处理，而 gcc 直接报错 | `src/parser.rs` 的 `constexpr_init_violation` |
 | `_Decimal32/64/128` | 无 DFP：拼写映射到 `float`/`double`/`long double`；riscv64/arm 解析期即 `E1193` | `src/parser.rs` 的 `KwDecimal*` 分支与 `d980_spelling_in_scope` |
 | `_Float16` 真实表示 | 退化成 `float`（`sizeof` 为 4） | `docs/c_standard.md` |
 | `_Float128x` | 一律拒（与 gcc 15.3 默认钩子的行为对齐，因为默认钩子也交不出该类型） | `src/parser.rs` 的 `d980_spelling_in_scope` |
-| `[[attributes]]` | 只 5 个；无 `[[gnu::…]]` 命名空间、无 C 侧 `[[noreturn]]`/`[[fallthrough]]` 语义、无未知属性诊断 | `docs/c_standard.md` 的 `[[attributes]]` 行 |
-| GCC 15 专有 `hardbool` 属性 | 未支持，14 个 torture 用例整族跳过 | `tests/skip/gcc_dg_skip.txt` |
-| C2Y 草案 | 无独立模式，`-std=c2y`/`gnu2y` 折成 C23 | `src/cli.rs` 的两条 `c2y` 映射 |
+| `[[attributes]]` | 标准 7 枚全有语义（deprecated/fallthrough/nodiscard/maybe_unused/noreturn/unsequenced/reproducible），一条 `[[a, b]]` 按顶层逗号逐条生效；`[[gnu::…]]` 命名空间映射到 `__attribute__` 同一批字段，`[[using gnu: …]]` 也认；无命名空间的未知属性交 `W0505`（同 gcc `-Wattributes` 的 warning 定位）。GNU 名字中带复杂参数的一小撮（`format`/`alloc_size`/`target_clones`…）静默接受不改语义 | `src/parser.rs` 的 `parse_std_attributes` / `apply_gnu_std_attribute` |
+| GCC 15 专有 `hardbool` 属性 | 未支持，14 个 torture 用例整族跳过。**不是「加个属性」级别的活**：需要 `Type` 携带 (falseval, trueval) 位模式、转换时归一化到这两个值、比较/位域/SysV 传参按该表示走 ABI，且宿主只有 gcc 13（不认 `hardbool`）做不了逐值对拍 | `tests/skip/gcc_dg_skip.txt` |
+| C2Y 草案 | 已有独立模式 `StdMode::C2Y`/`GnuC2Y`（`-std=c2y`/`-std=gnu2y`），语法基线同 C23，`__STDC_VERSION__` 暂报 `202312L`；缺的是草案专属语法（C2Y 新特性本身没做） | `src/cli.rs` 的 `StdMode::C2Y` 与 `parse_std` 映射 |
 | 真 SIMD intrinsics | `src/headers/x86intrin.h` 仅 205 行标量模拟，无 AVX/AVX-512 intrinsic（`_mm256_*`、`<immintrin.h>` 全无） | 该文件头注释自述 |
 | OpenMP | `#pragma omp` 只被收集（记行号 + 指令文本），无并行区域降级 | `src/preproc.rs` 的 `omp` 分支 |
-| `#pragma GCC target/optimize/ivdep/push_options` | 无 | 全仓无实现 |
-| 优化器：VRP、通用 TBAA、向量化、libm 内建常量折叠 | 缺；截至 2026-12-01，`tree-ssa/ssa-ccp-33.c`、`ssa-copyprop-3.c`、`pr100359.c`、`builtin-math-3/4/6/7.c`、`builtin-cproj-1.c`、`builtin-explog-1.c`、`builtin-nonneg-1.c`、`builtin-minmax-1.c`、`builtin-modf-1.c` 仍在 skip 列表（该列表随修复收缩，以文件现状为准） | `tests/skip/gcc_dg_skip.txt` |
+| `#pragma GCC target/optimize/ivdep/push_options` | `ivdep`/`unroll` 已接受（no-op 与指令登记），`push_options`/`pop_options` 已按栈成对接受；**仍无** `target`/`optimize` 的函数级语义（codegen 不消费 per-function ISA/优化档） | `src/preproc.rs` 的 `gcc_ivdep_and_option_stack_pragmas_are_accepted` |
+| 优化器：VRP、通用 TBAA、向量化、libm 内建常量折叠 | VRP/TBAA/向量化缺；libm 内建的**常量折叠**已在 `src/const_eval.rs`（`eval_math_builtin`），本轮补的是它的**运行期**缺口：`lround`/`llround`/`lrint`/`llrint`/`ilogb` 转发 glibc，`lceil`/`llceil`/`lfloor`/`llfloor` 调 `ceil`/`floor` 后转整型（此前非恒参直接 `E0018`）。仍有 `builtin-minmax-1.c`/`builtin-modf-1.c` 因折叠值与 gcc 不一致而引用 `link_error`、`builtin-nonneg-1.c` 缺 `__builtin_signbit` 运行期实现。截至 2026-12-01，`tree-ssa/ssa-ccp-33.c`、`ssa-copyprop-3.c`、`pr100359.c`、`builtin-math-3/4/6/7.c`、`builtin-cproj-1.c`、`builtin-explog-1.c`、`builtin-nonneg-1.c`、`builtin-minmax-1.c`、`builtin-modf-1.c` 仍在 skip 列表（该列表随修复收缩，以文件现状为准） | `tests/skip/gcc_dg_skip.txt` |
 | `-O1/-O2` 档位基线 | 默认档零失败；`-O1/-O2` 仍有 link_error 类、`__builtin_constant_p` 常量判定、`_FORTIFY_SOURCE` 的 `__printf_chk` 族、`-finstrument-functions`、pr58385 | `tests/skip/torture_known_fail_execute.txt` 头注释 |
 
 ### C++ 侧

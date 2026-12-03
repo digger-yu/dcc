@@ -44,23 +44,34 @@ Documentation/process/programming-language.rst）。下列条目描述
 
 - `typeof` (GCC 扩展标准化) ✅
 - `typeof_unqual` — ✅ 已实装 (去除限定符的 typeof)
-- `constexpr` — ✅ 已实装 (函数声明等价 `inline` + `always_inline`，无强制编译期求值)
+- `constexpr` — ✅ 已实装（关键词 + **初值强制**：`E0011`；判据见
+  `Parser::constexpr_init_violation` —— 聚合初值逐元素检查、指针初值只许空指针、
+  其余走常量折叠。函数声明仍等价 `inline` + `always_inline`，gcc 对 `constexpr`
+  函数直接报错，这一侧保持宽松）
 - `bool` / `true` / `false` — ✅ 已实装 (C23 关键字, `-std=gnu23`/`c23` 启用)
 - `alignas` / `thread_local` — ✅ 已实装 (C23 关键字)
 - `nullptr` / `nullptr_t` — ✅ 已实装 (解析为 `(void*)0`, `nullptr_t` 为内置类型)
 - `static_assert` 无消息参数 — ✅ 已实装 (文件级与函数内)
 - 枚举底层类型 `enum E : type` — ✅ 已实装 (枚举常量类型=底层类型)
 - 省略 `=` 的大括号初始化 `int x{5}` — ✅ 已实装 (标量/数组/结构体/嵌套)
-- `[[attributes]]` — ◐ 部分实装 (解析器静默跳过 `[[deprecated]]`, `[[maybe_unused]]`, `[[nodiscard]]`; 语义处理 `[[unsequenced]]`, `[[reproducible]]` 映射到 always_inline)。
-  **未实现**：`[[gnu::…]]` 属性命名空间、C 侧 `[[noreturn]]` / `[[fallthrough]]` 的语义、
-  `[[deprecated("msg")]]` 的消息输出、未知属性的诊断（gcc 的 `-Wattributes` 侧）
-- `_BitInt(N)` — ⚠️ 部分实装 (按宽度映射到标准整数类型 8/16/32/64)。
-  已知限制: 没有 N 位的截断/回绕 (赋值与 `++`/`--` 按宿主宽度回绕),
-  `__builtin_*_overflow` 也按宿主宽度判溢出; C2Y N3747 的精度传播
-  (如 `0wb + 1wb` 的类型为 `_BitInt(2)`) 未实现。实测
-  `gcc.dg/torture/bitint-97.c`、`pr116135.c` 因此列入
+- `[[attributes]]` — ✅ 已实装（标准 7 枚：`deprecated`(带消息)、`fallthrough`、
+  `nodiscard`、`maybe_unused`、`noreturn`、`unsequenced`、`reproducible`；一条
+  `[[a, b]]` 内的多条属性按顶层逗号切开逐条生效）。
+  另支持 `[[gnu::…]]` 命名空间（`always_inline`/`noinline`/`packed`/`aligned(N)`/
+  `section("x")`/`visibility("v")`/`weak`/`unused`… 映射到 `__attribute__` 同一批字段，
+  未列出的 GNU 名字静默接受）与 `[[using gnu: …]]` 写法；无命名空间的未知属性交
+  `W0505`（与 gcc 的 `-Wattributes` 同形：warning 而非 error）。
+- `_BitInt(N)` — ◐ 部分实装 (值模型按宽度映射到标准整数类型 8/16/32/64,
+  `Type::BitInt { bits, unsigned }` 保留语义宽度)。
+  **x86_64 已有 N 位回绕**：在四条转换边界（初值、赋值/复合赋值、强制转换、
+  函数实参/返回）按 N 位截断并符号/零扩展（`gen_bitint_truncate` 的一对
+  `shl`+`sar/shr`）。已知限制: 中间运算仍用承载整型宽度（`_BitInt(7) 100+100`
+  会在 8 位载体里提前回绕）；`__builtin_*_overflow` 按宿主宽度判溢出；
+  C2Y N3747 的精度传播（`0wb + 1wb` 为 `_BitInt(2)` 这类结果类型取值）未实现；
+  非 x86_64 后端没有这条截断通道。实测
+  `gcc.dg/torture/bitint-97.c`、`pr116135.c` 仍列入
   `tests/skip/gcc_dg_skip.txt`; 布局/初值/运算类用例 (`bitint-96.c`)
-  正常通过。真支持需要位精确整型表示 (`Type` 携带宽度)。
+  正常通过。
 - `_BitInt` 字面量后缀 `wb` / `uwb` — ✅ 已实装 (C23 位精确整型常量后缀,
   词法层整串识别, `parse_int_lit` / 预处理器 `#if` 取值均剥离该后缀; 当前
   不区分标准版本, 与 GCC 14 行为一致, GCC 13 及更早不支持)
@@ -82,8 +93,10 @@ Documentation/process/programming-language.rst）。下列条目描述
   `bfloat16_t` typedefs; 宿主 glibc < 2.38 缺该头时由 dcc 直接注入)
 - `%b` / `%B` printf 二进制格式 — ✅ 已实装 (格式检查与运行时行为)
 - `-std=gnu23` / `-std=c23` — ✅ 已实装 (Driver 选项；裸档默认 `gnu23`)
-- 与 GCC 15.3 的符合性缺口（`_BitInt` 位精确、`constexpr` 的求值强制、DFP、`_Float16`
-  表示、属性表子集、C2Y 无独立模式，以及「`-std` 不做逐条语法门禁」这条全局差异）
+- `-std=c2y` / `-std=gnu2y` — ✅ 独立模式 (`StdMode::C2Y` / `GnuC2Y`；语法基线同
+  C23，`__STDC_VERSION__` 暂报 `202312L`（C2Y 仍是草案），不再折成 C23)
+- 与 GCC 15.3 的符合性缺口（`_BitInt` 中间运算精度、`hardbool`、DFP、`_Float16`
+  表示、`#pragma GCC target/optimize` 的语义，以及「`-std` 不做逐条语法门禁」这条全局差异）
   逐条列在 [`missing_features.md`](./missing_features.md) 的「C / C++ 标准符合性缺口」一节
 
 ## GNU 扩展
