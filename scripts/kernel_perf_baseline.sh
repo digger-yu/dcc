@@ -23,6 +23,13 @@
 #                      它会对同样 6 个 TU 的 .o 做 rm -f + 两个档位重建（KCFLAGS），
 #                      有副作用且较慢；只想要墙钟/RSS 基线时设 PERF_PASS_STATS=0。
 #   PERF_INPUT_FILTER=<子串>  只跑匹配的输入（冒烟用，不写基线）
+#   PERF_JOBS=N  并行任务数，默认 1（串行=原有行为）。N>1 时每个任务跑在独立子
+#                进程里，并把 DCC_CODEGEN_THREADS 默认压到 1（除非显式指定），否则
+#                -O2 档 N×8 个 codegen 线程会打满/超订核心，读数被争用抬高。
+#                并行度/粒度/线程数写进 perf.json；--write 与 --check 必须同值，
+#                跨协议比较时 --check 会打印 WARN。
+#   PERF_SHARD=tu|cell  任务粒度。tu（默认）=每 TU 一任务，上限 6；cell=每个 (TU,档)
+#                一任务，上限 18。8 核机器上 tu 最多 6 路，想试 8/12/16 路只能用 cell。
 #   PERF_METADATA_ONLY=1  --write 只冻结清单/元数据（无测量值，status=UNMEASURED）
 #   PERF_CC_FLAGS  直接编译 .i 时传给 dcc 的语言/诊断旗标，默认见下方 CC_FLAGS。
 #                  这些 .i 是 kbuild 用 `-std=gnu11 -fpermissive ...` 生成的：
@@ -211,78 +218,230 @@ PY
     rm -f "$err" "$rssfile"
 }
 
+# 单个输入的完整测量（预热 3 档 + R 轮 × 3 档）。写分片文件，由 measure_all 合并：
+#   <run_dir>/meta.<name>.tsv / inputs.<name>.tsv / errors.<name>.tsv
+# 计数以「本 TU 增量」写入 <run_dir>/.cnt.<name>——并行时每个 TU 跑在独立子 shell，
+# 直接改全局 pass/fail/skip 会丢账，改为落盘后由父进程汇总。
+measure_one_input() { # $1=run_dir $2=obj $3=status $4=sha [$5=只跑该档]
+    local run_dir="$1" obj="$2" status="$3" sha="$4" only_lvl="${5:-}"
+    local rel="$BUILD/$obj"
+    local name suffix
+    name="$(echo "${obj%.i}" | tr '/' '_')"
+    local -a levels=()
+    if [[ -n "$only_lvl" ]]; then
+        suffix=".$name.$only_lvl"
+        levels=("$only_lvl")
+    else
+        suffix=".$name"
+        levels=(-O0 -O1 -O2)
+    fi
+    local meta inputs errors counter
+    meta="$run_dir/meta$suffix.tsv"
+    inputs="$run_dir/inputs$suffix.tsv"
+    errors="$run_dir/errors$suffix.tsv"
+    counter="$run_dir/.cnt$suffix"
+    : >"$meta"
+    : >"$inputs"
+    : >"$errors"
+    pass=0
+    fail=0
+    skip=0
+    input_missing=0
+    declare -A BROKEN=()
+
+    if [[ ! -f "$rel" ]]; then
+        echo "SKIP: 输入不存在 $rel（先跑 --refresh-inputs）"
+        skip=$((skip + 1))
+        input_missing=1
+        printf '%s\tMISSING\t-\n' "$obj" >>"$inputs"
+    else
+        local got
+        got="$(sha256_of "$rel")"
+        if [[ "$status" == "READY" && "$sha" != "-" && "$sha" != "$got" ]]; then
+            printf '%s\tDRIFT\t%s\n' "$obj" "$got" >>"$inputs"
+            echo "FAIL: $obj sha256 与清单不符（清单 $sha / 实际 $got）"
+            fail=$((fail + 1))
+        else
+            printf '%s\tREADY\t%s\n' "$obj" "$got" >>"$inputs"
+            if [[ -n "$only_lvl" ]]; then
+                echo "-- $obj $only_lvl（$R 轮）"
+            else
+                echo "-- $obj（$R 轮 × -O0/-O1/-O2）"
+            fi
+            local r lvl out key sample reason
+            # 预热轮：不计入样本。--check 实测到同一 TU 三档一起漂移 +1.9~+3.3%
+            # （`mm/page_alloc.i`，dcc sha256 未变，随后手跑 10 次仍在该读数上），
+            # 说明冷/热机状态能把跨轮比较推到 ×1.02 门槛以外。先按档各跑一次、
+            # 不记数，让页缓存与频率状态在 R 轮开始前就稳定（判据不变，只改测量协议）。
+            for lvl in "${levels[@]}"; do
+                out="$(mktemp --suffix=.o)"
+                measure_once "$lvl" "$rel" "$out" >/dev/null 2>&1 || true
+                rm -f "$out"
+            done
+            for r in $(seq 1 "$R"); do
+                for lvl in "${levels[@]}"; do
+                    key="$obj|$lvl"
+                    if [[ -n "${BROKEN[$key]:-}" ]]; then
+                        printf '%s\t%s\t%s\tFAILED\n' "$obj" "$lvl" "$r" >>"$meta"
+                        continue
+                    fi
+                    out="$(mktemp --suffix=.o)"
+                    sample="$(measure_once "$lvl" "$rel" "$out" || true)"
+                    rm -f "$out"
+                    if [[ "$sample" == RSS_OVER ]]; then
+                        printf '%s\t%s\t%s\tRSS_OVER\n' "$obj" "$lvl" "$r" >>"$meta"
+                        printf '%s\t%s\t%s\n' "$obj" "$lvl" "W1018" >>"$errors"
+                        bad "$obj $lvl 越过 DCC_MAX_RSS_MB=${DCC_MAX_RSS_MB:-?}（W1018）"
+                    elif [[ "$sample" == FAILED:* ]]; then
+                        printf '%s\t%s\t%s\tFAILED\n' "$obj" "$lvl" "$r" >>"$meta"
+                        if [[ -z "${BROKEN[$key]:-}" ]]; then
+                            BROKEN[$key]=1
+                            reason="$(printf '%s' "$sample" | sed 's/^FAILED://')"
+                            printf '%s\t%s\t%s\n' "$obj" "$lvl" "$reason" >>"$errors"
+                            note_skip "$obj $lvl 编译失败（rc=$reason），该档不参与时间判据"
+                        fi
+                    else
+                        printf '%s\t%s\t%s\t%s\n' "$obj" "$lvl" "$r" "$sample" >>"$meta"
+                    fi
+                done
+            done
+        fi
+    fi
+    printf 'pass\t%s\nfail\t%s\nskip\t%s\ninput_missing\t%s\n' \
+        "$pass" "$fail" "$skip" "$input_missing" >"$counter"
+}
+
+# 分片并行。两种任务粒度（PERF_SHARD）：
+#   tu   （默认）每个 TU 一个任务，任务内 3 档顺序跑 —— 并行度上限 = TU 数（当前 6）。
+#   cell         每个 (TU,档) 一个任务 —— 上限 = 6×3 = 18，配合 8 核可压到 jobs≥8。
+# 无论哪种粒度，合并时都按「TU 顺序 → 轮次 → 档」重排，得到与串行完全相同的
+# meta.tsv 行序，所以 --check 的逐轮配对（samples_ns[i] vs 基线[i]）不会错位。
 measure_all() {
     local run_dir="$1"
     mkdir -p "$run_dir"
-    : >"$run_dir/meta.tsv"
-    : >"$run_dir/inputs.tsv"
-    : >"$run_dir/errors.tsv"
-    declare -A BROKEN=()
-    local obj status sha cmd rel name
+    local -a OBJS=() STATS=() SHAS=()
+    local obj status sha cmd
     while IFS=$'\t' read -r obj status sha cmd; do
         [[ -n "${obj:-}" ]] || continue
         if [[ -n "$INPUT_FILTER" && "$obj" != *"$INPUT_FILTER"* ]]; then
             continue
         fi
-        rel="$BUILD/$obj"
-        if [[ ! -f "$rel" ]]; then
-            echo "SKIP: 输入不存在 $rel（先跑 --refresh-inputs）"
-            skip=$((skip + 1))
-            input_missing=1
-            printf '%s\tMISSING\t-\n' "$obj" >>"$run_dir/inputs.tsv"
-            continue
-        fi
-        local got
-        got="$(sha256_of "$rel")"
-        if [[ "$status" == "READY" && "$sha" != "-" && "$sha" != "$got" ]]; then
-            printf '%s\tDRIFT\t%s\n' "$obj" "$got" >>"$run_dir/inputs.tsv"
-            echo "FAIL: $obj sha256 与清单不符（清单 $sha / 实际 $got）"
-            fail=$((fail + 1))
-            continue
-        fi
-        printf '%s\tREADY\t%s\n' "$obj" "$got" >>"$run_dir/inputs.tsv"
-        name="$(echo "${obj%.i}" | tr '/' '_')"
-        echo "-- $obj（$R 轮 × -O0/-O1/-O2）"
-        local r lvl out key
-        # 预热轮：不计入样本。--check 实测到同一 TU 三档一起漂移 +1.9~+3.3%
-        # （`mm/page_alloc.i`，dcc sha256 未变，随后手跑 10 次仍在该读数上），
-        # 说明冷/热机状态能把跨轮比较推到 ×1.02 门槛以外。先按档各跑一次、
-        # 不记数，让页缓存与频率状态在 R 轮开始前就稳定（判据不变，只改测量协议）。
-        for lvl in -O0 -O1 -O2; do
-            out="$(mktemp --suffix=.o)"
-            measure_once "$lvl" "$rel" "$out" >/dev/null 2>&1 || true
-            rm -f "$out"
-        done
-        for r in $(seq 1 "$R"); do
-            for lvl in -O0 -O1 -O2; do
-                key="$obj|$lvl"
-                if [[ -n "${BROKEN[$key]:-}" ]]; then
-                    printf '%s\t%s\t%s\tFAILED\n' "$obj" "$lvl" "$r" >>"$run_dir/meta.tsv"
-                    continue
-                fi
-                out="$(mktemp --suffix=.o)"
-                local sample
-                sample="$(measure_once "$lvl" "$rel" "$out" || true)"
-                rm -f "$out"
-                if [[ "$sample" == RSS_OVER ]]; then
-                    printf '%s\t%s\t%s\tRSS_OVER\n' "$obj" "$lvl" "$r" >>"$run_dir/meta.tsv"
-                    printf '%s\t%s\t%s\n' "$obj" "$lvl" "W1018" >>"$run_dir/errors.tsv"
-                    bad "$obj $lvl 越过 DCC_MAX_RSS_MB=${DCC_MAX_RSS_MB:-?}（W1018）"
-                elif [[ "$sample" == FAILED:* ]]; then
-                    printf '%s\t%s\t%s\tFAILED\n' "$obj" "$lvl" "$r" >>"$run_dir/meta.tsv"
-                    if [[ -z "${BROKEN[$key]:-}" ]]; then
-                        BROKEN[$key]=1
-                        local reason
-                        reason="$(printf '%s' "$sample" | sed 's/^FAILED://')"
-                        printf '%s\t%s\t%s\n' "$obj" "$lvl" "$reason" >>"$run_dir/errors.tsv"
-                        note_skip "$obj $lvl 编译失败（rc=$reason），该档不参与时间判据"
-                    fi
-                else
-                    printf '%s\t%s\t%s\t%s\n' "$obj" "$lvl" "$r" "$sample" >>"$run_dir/meta.tsv"
-                fi
-            done
-        done
+        OBJS+=("$obj")
+        STATS+=("$status")
+        SHAS+=("$sha")
     done < <(read_manifest)
+
+    local total=${#OBJS[@]}
+    if [[ "$total" -eq 0 ]]; then
+        : >"$run_dir/meta.tsv"
+        : >"$run_dir/inputs.tsv"
+        : >"$run_dir/errors.tsv"
+        return 0
+    fi
+
+    local shard="${PERF_SHARD:-tu}"
+    [[ "$shard" == "cell" ]] || shard=tu
+
+    local -a T_OBJ=() T_STAT=() T_SHA=() T_LVL=() T_LABEL=()
+    local i lvl
+    for i in "${!OBJS[@]}"; do
+        if [[ "$shard" == "cell" ]]; then
+            for lvl in -O0 -O1 -O2; do
+                T_OBJ+=("${OBJS[$i]}")
+                T_STAT+=("${STATS[$i]}")
+                T_SHA+=("${SHAS[$i]}")
+                T_LVL+=("$lvl")
+                T_LABEL+=("$(echo "${OBJS[$i]%.i}" | tr '/' '_').$lvl")
+            done
+        else
+            T_OBJ+=("${OBJS[$i]}")
+            T_STAT+=("${STATS[$i]}")
+            T_SHA+=("${SHAS[$i]}")
+            T_LVL+=("")
+            T_LABEL+=("$(echo "${OBJS[$i]%.i}" | tr '/' '_')")
+        fi
+    done
+
+    local ntasks=${#T_OBJ[@]}
+    local jobs="${PERF_JOBS:-1}"
+    [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || jobs=1
+    if (( jobs > ntasks )); then
+        jobs=$ntasks
+    fi
+    if (( jobs > 1 )) && (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 3) )); then
+        echo "WARN: bash ${BASH_VERSION} 不支持 wait -n，PERF_JOBS=$jobs 退回串行" >&2
+        jobs=1
+    fi
+
+    local name pid launched=0 finished=0
+    for i in "${!T_OBJ[@]}"; do
+        name="${T_LABEL[$i]}"
+        # 子 shell 里跑一个任务；stdout/stderr 落盘，避免并行时行交错。
+        (
+            set +e
+            measure_one_input "$run_dir" "${T_OBJ[$i]}" "${T_STAT[$i]}" "${T_SHA[$i]}" "${T_LVL[$i]}"
+        ) >"$run_dir/.log.$name" 2>&1 &
+        pid=$!
+        launched=$((launched + 1))
+        if (( jobs == 1 )); then
+            wait "$pid" || true
+            finished=$((finished + 1))
+            cat "$run_dir/.log.$name"
+        elif (( launched - finished >= jobs )); then
+            # wait -n 回收任意一个已完成的 worker（同时清掉僵尸），保证并发 ≤ jobs。
+            wait -n 2>/dev/null || true
+            finished=$((finished + 1))
+        fi
+    done
+    if (( jobs > 1 )); then
+        wait || true
+        for i in "${!T_LABEL[@]}"; do
+            if [[ -f "$run_dir/.log.${T_LABEL[$i]}" ]]; then
+                cat "$run_dir/.log.${T_LABEL[$i]}"
+            fi
+        done
+    fi
+
+    # 合并分片：inputs/errors 按 TU 顺序；meta 按「轮 → 档」重排（见函数头注释）。
+    : >"$run_dir/meta.tsv"
+    : >"$run_dir/inputs.tsv"
+    : >"$run_dir/errors.tsv"
+    local f k v
+    for i in "${!OBJS[@]}"; do
+        name="$(echo "${OBJS[$i]%.i}" | tr '/' '_')"
+        for f in "$run_dir"/inputs."$name"*.tsv; do
+            if [[ -f "$f" ]]; then cat "$f" >>"$run_dir/inputs.tsv"; fi
+        done
+        for f in "$run_dir"/errors."$name"*.tsv; do
+            if [[ -f "$f" ]]; then cat "$f" >>"$run_dir/errors.tsv"; fi
+        done
+        {
+            for f in "$run_dir"/meta."$name"*.tsv; do
+                if [[ -f "$f" ]]; then cat "$f"; fi
+            done
+        } | sort -t$'\t' -k3,3n -k2,2 >>"$run_dir/meta.tsv"
+    done
+    # 汇总计数（每个任务写自己的增量，父进程累加）。
+    for f in "$run_dir"/.cnt.*; do
+        if [[ -f "$f" ]]; then
+            while IFS=$'\t' read -r k v; do
+                case "$k" in
+                    pass) pass=$((pass + v)) ;;
+                    fail) fail=$((fail + v)) ;;
+                    skip) skip=$((skip + v)) ;;
+                    input_missing) input_missing=$((input_missing + v)) ;;
+                esac
+            done <"$f"
+        fi
+    done
+    for i in "${!T_LABEL[@]}"; do
+        if [[ ! -f "$run_dir/.cnt.${T_LABEL[$i]}" ]]; then
+            echo "WARN: worker 未产出计数文件 .cnt.${T_LABEL[$i]}（该任务可能异常退出）" >&2
+            fail=$((fail + 1))
+        fi
+    done
+    rm -f "$run_dir"/.log.* "$run_dir"/.cnt.* "$run_dir"/meta.*.tsv \
+          "$run_dir"/inputs.*.tsv "$run_dir"/errors.*.tsv
 }
 
 # JSON 写/比较
@@ -294,10 +453,12 @@ write_json() { # $1=run_dir $2=out_json $3=status
     manifest_sha="$(sha256_of "$MANIFEST")"
     cap="$(rss_capability)"
     python3 - "$run_dir" "$out" "$DCC" "$dcc_sha" "$config_sha" "$manifest_sha" \
-        "$R" "$KERNEL_DIR" "$BUILD" "$cap" "$status" <<'PY'
+        "$R" "$KERNEL_DIR" "$BUILD" "$cap" "$status" \
+        "${PERF_JOBS:-1}" "${DCC_CODEGEN_THREADS:--}" "${PERF_SHARD:-tu}" <<'PY'
 import json, os, sys
 from statistics import median
-run_dir, out, dcc, dcc_sha, config_sha, manifest_sha, r, kernel_dir, build, cap, status = sys.argv[1:]
+(run_dir, out, dcc, dcc_sha, config_sha, manifest_sha, r, kernel_dir, build, cap,
+ status, pjobs, cgt, shard) = sys.argv[1:]
 meta = {}
 inputs = {}
 errors = {}
@@ -352,6 +513,9 @@ data = {
     "kernel_dir": kernel_dir,
     "build": build,
     "rounds": int(r),
+    "parallel_jobs": int(pjobs),
+    "shard": shard,
+    "codegen_threads": (int(cgt) if cgt.isdigit() else None),
     "rss_capability": cap,
     "raw_dir": run_dir,
     "status_note": (
@@ -374,7 +538,8 @@ PY
 
 check_json() { # $1=run_dir；返回 0/1
     local run_dir="$1"
-    python3 - "$BASELINE" "$run_dir" <<'PY'
+    PERF_JOBS="${PERF_JOBS:-1}" PERF_SHARD="${PERF_SHARD:-tu}" \
+        python3 - "$BASELINE" "$run_dir" <<'PY'
 import json, os, sys
 from statistics import median
 from math import comb
@@ -392,6 +557,15 @@ with open(base_path) as f:
 if base.get("status") not in ("MEASURED", "PARTIAL"):
     print(f"SKIP: 基线 status={base.get('status')!r}，没有可比较的测量值")
     sys.exit(0)
+# 协议一致性提示：并行度/分片粒度不同时绝对读数不可比，但判据仍按数值执行（不吞结果）。
+cur_jobs = int(os.environ.get("PERF_JOBS", "1") or 1)
+base_jobs = int(base.get("parallel_jobs") or 1)
+cur_shard = os.environ.get("PERF_SHARD", "tu")
+base_shard = base.get("shard") or "tu"
+if cur_jobs != base_jobs or cur_shard != base_shard:
+    print(f"WARN: 测量协议与基线不一致（PERF_JOBS 基线={base_jobs} / 当前={cur_jobs}，"
+          f"PERF_SHARD 基线={base_shard} / 当前={cur_shard}）；绝对值比值可能失真，"
+          f"建议用录制基线时的并行度/粒度复跑")
 cur_inputs = {}
 cur = {}
 with open(os.path.join(run_dir, "inputs.tsv")) as f:
@@ -484,6 +658,12 @@ print(f"== perf check: {fails} failed, {skips} skipped")
 sys.exit(1 if fails else 0)
 PY
 }
+
+# 并行分片时压低 dcc 内部 codegen 线程：-O2 默认按 available_parallelism() 起 worker，
+# N 路并行会 N×8 线程抢 8 核。串行（PERF_JOBS=1）不设该变量，行为与旧版逐字一致。
+if [[ "${PERF_JOBS:-1}" =~ ^[1-9][0-9]*$ ]] && (( ${PERF_JOBS:-1} > 1 )); then
+    export DCC_CODEGEN_THREADS="${DCC_CODEGEN_THREADS:-1}"
+fi
 
 # 主流程
 case "$MODE" in
