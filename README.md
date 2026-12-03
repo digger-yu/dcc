@@ -240,19 +240,21 @@ make test-all                         # Tier-0 plus test_all.sh, -O equivalence,
                                       # pipe structure, disasm coverage, cross golden files
 ```
 
-GCC `gcc.c-torture`, measured 2026-11-12:
+GCC `gcc.c-torture`, measured 2026-12-03:
 
 | Suite | Total | Pass | Fail | Skip | N/A | Rate |
 |---|---|---|---|---|---|---|
-| compile | 2007 | 2007 | 0 | 0 | 9 | 100 % |
-| execute | 1697 | 1697 | 0 | 0 | 0 | 100 % |
-| **all** | **3704** | **3704** | **0** | **0** | **9** | **100 %** |
+| compile | 2012 | 2012 | 0 | 0 | 4 | 100 % |
+| execute | 1701 | 1701 | 0 | 0 | 0 | 100 % |
+| **all** | **3713** | **3713** | **0** | **0** | **4** | 100 % |
 
 The skip list (`tests/skip/torture_skip.txt`) holds no entries (comments only), and so do
-`tests/skip/torture_known_fail_{compile,execute}.txt`. Nine compile cases are
-`N/A`, not skipped: their `{ dg-do ... { target ... } }` names a non-host family
-(mips, s390x, ia64, powerpc, arm), so GCC's own testsuite does not run them on
-x86_64 either. `920521-1` is judged the way `dg-do compile` is (assembly
+`tests/skip/torture_known_fail_{compile,execute}.txt`. The four `N/A` compile cases
+name targets dcc has no backend for (s390x, ia64, powerpc), so GCC's own testsuite
+does not run them on x86_64 either. Cases whose `{ target ... }` names a target dcc
+does have a backend for (mips, aarch64, arm, riscv) are compiled on that backend
+instead of being dropped — five this run (`cross=5`: `mipscop-1..4` on mips,
+`pr96998` on aarch64). `920521-1` is judged the way `dg-do compile` is (assembly
 generation, `-S` — gas rejects the fictitious mnemonics on the gcc side too), and
 `asmgoto-5` passes under GCC's local-register-variable semantics (an unobservable
 `register asm("rN")` binding is an ordinary local).
@@ -261,8 +263,8 @@ when that directory is unavailable: `scripts/setup_torture.sh`
 auto-links `tests/gcc-dg` into the suite when present, so they
 run and pass (which is why the execute skip count is 0).
 
-No test in the suite fails or is skipped on x86_64; the nine `N/A` cases carry a
-non-host `{ target ... }` condition and are outside the total. `scripts/torture_gate.sh`
+No test in the suite fails or is skipped on x86_64; the four `N/A` cases name a
+target with no dcc backend and are outside the total. `scripts/torture_gate.sh`
 compares against `tests/skip/torture_known_fail_*.txt` and only
 allows that set to shrink.
 
