@@ -648,7 +648,10 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
             c89_mode: matches!(cfg.std, crate::cli::StdMode::C89 | crate::cli::StdMode::Gnu89),
             allow_implicit_function_decl,
             allow_implicit_int,
-            warn_implicit_decl: cfg.warn_implicit_decl,
+            // `-Wno-implicit-function-declaration` / `-Wno-implicit-int` 是**关掉这一问**：
+            // 交给解析器的两枚抑制旗（`E0017` 与 `E1152` 各自那一臂读它）。
+            suppress_implicit_function_decl: !cfg.warn_implicit_decl,
+            suppress_implicit_int: !cfg.warn_implicit_int,
             warn_implicit_fallthrough: cfg.warn_implicit_fallthrough,
             suppress_return_mismatch: !cfg.warn_return_mismatch,
             cuda: cfg.profile.offload.cuda,

@@ -112,14 +112,14 @@ SARIF 输出经 `render_sarif` 统一序列化，消息体走 JSON 转义（`"` 
 | **E0014** | `output operand N constraint '…' missing '=' or '+' prefix` | 输出约束缺前缀 | asm 输出操作数约束未以 `=` 或 `+` 开头 | `add '=' for write-only or '+' for read-write output` | `e0014.c` |
 | **E0015** | — | 预留：旧 asm 操作数 hard error 已降级 | asm 模板缺失/越界操作数与 matching constraint 数字问题现在按 **W0008** warning 处理；P0-5: 未识别 mnemonic 产生 `E0311` hard error | — | — |
 | **E0016** | — | 预留：旧重复 asm 操作数名 hard error 已降级 | 重复 `[name]` 现在按 **W0008** warning 处理；P0-5: 不合法操作数模式产生 `E0311` hard error | — | — |
-| **E0017** | `implicit declaration of function '…'` | 严格标准下的隐式函数声明 | C99+ / GNU99+ 模式中调用未声明函数，且未启用 `-fpermissive` | `declare the function before use or pass -fpermissive` | — |
+| **E0017** | `implicit declaration of function '…'` | 严格标准下的隐式函数声明 | C99+ / GNU99+ 模式中调用未声明函数，且未关掉这一问（`-fpermissive` 降成 `W1000` 警告；`-Wno-implicit-function-declaration` 整句不问，与宿主 gcc 14/15 同判） | `declare the function before use, or pass -fpermissive / -Wno-implicit-function-declaration` | — |
 | **E0035** | `expected identifier or ‘(’ before ‘X’` | 成员位的说明符串已吃过、文法在等**声明符**那一格撞禁 （🟢 `D680` 的 storage class + 🟢 `D975` 的 C23 `constexpr`） | 两句（串首 `E0034`／串中 `E0035`）共用 `reject_member_specifier_word` 一处收口 ⇒ 一枚码一处分配 | 🟢 `D975` 站 lib 两本 + integration 一枚腿 |
 
 ### Parser 警告：`W0001`、`W0005`、`W0007`、`W0008`
 
 | 码 | 消息 | 含义 | 触发条件 | Snapshot |
 |----|------|------|----------|----------|
-| **W0001** | `type defaults to 'int' in declaration without a type specifier` | 隐式 int（GNU 兼容） | 仅有存储类：`static x;` | `w0001.c` |
+| **W0001** | `type defaults to 'int' in declaration without a type specifier` | 隐式 int（GNU 兼容） | 仅有存储类：`static x;`（C99+ 默认档位按 GCC 14+ 交 `E1152`；`-fpermissive` 降回本码，`-Wno-implicit-int` 整句不问） | `w0001.c` |
 | **W0005** | `impossible constraint: asm constraint '…' does not match expression type '…'` | 约束与类型不匹配 | asm 约束与操作数表达式类型不兼容（如浮点绑 `r`/`rm`、整数绑 `x`）且按 dcc 兼容策略仅告警不中断；GCC 通常报 `impossible constraint` error | `use an XMM/x87 constraint for floating-point operands or change the expression type` | — |
 | **W0007** | `mixing named and unnamed asm operands` | 命名/位置混用 | asm 语句中部分操作数有 `[name]` 部分没有 | `name all operands or use positional references consistently` | — |
 | **W0008** | `asm template references operand %N but only M operand(s) provided` / `asm template references unnamed operand '%[name]' which does not exist` / `duplicate asm operand name '…'` / `matching constraint references …` | mini-asm 非法操作数降级 | 模板占位符缺失/越界、matching constraint 数字无效、重复 `[name]` 等原先 hard error 的 asm 操作数问题 | `add the missing operand or fix the template index` 等 | — |
@@ -335,7 +335,7 @@ AST 降级到 Typed IR 及验证阶段的语义错误（通常需 `-c` 或完整
 
 | 码 | 消息 | 含义 | 触发条件 | Snapshot |
 |----|------|------|----------|----------|
-| **W0001** | `type defaults to 'int' in declaration without a type specifier` | 隐式 int（GNU 兼容） | 仅有存储类：`static x;` | `w0001.c` |
+| **W0001** | `type defaults to 'int' in declaration without a type specifier` | 隐式 int（GNU 兼容） | 仅有存储类：`static x;`（C99+ 默认档位按 GCC 14+ 交 `E1152`；`-fpermissive` 降回本码，`-Wno-implicit-int` 整句不问） | `w0001.c` |
 | **W0002** | `unknown type '…' treated as 'int' (-fpermissive)` | 未知类型降级为 int | `-fpermissive` 且遇到未声明 typedef | — |
 | **W0003** | `format attribute on '…' expects format string at argument …` 等 | printf/scanf 格式检查 | `__attribute__((format(printf,...)))` 参数不匹配 | — |
 | **W0004** | `asm goto references label '…' which is not in the label list` / `asm goto references label index … which is out of range` | asm 模板引用的标签不在 goto label 列表中，或 `%lN` 标签索引越界 | `asm goto("jmp %l[missing]" : : : : real)` / `asm goto("jmp %l2" : : : : only)` | `w0004.c` |

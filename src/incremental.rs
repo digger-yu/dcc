@@ -595,6 +595,7 @@ mod tests {
             warn_incompatible_ptr_types: true,
             warn_int_truncation: false,
             warn_implicit_decl: true,
+            warn_implicit_int: true,
             warn_undef: false,
             undef_builtins: false,
             warn_implicit_fallthrough: true,

@@ -234,6 +234,10 @@ pub struct Config {
     pub warn_int_truncation: bool,
     /// -Wimplicit-declaration: 未声明标识符警告
     pub warn_implicit_decl: bool,
+    /// -Wimplicit-int: 隐式 int（`x;` / `foo(void){…}`）那一句是否发射。
+    /// 与 `warn_implicit_decl` 同族：默认 true（C99+ 按 GCC 14+ 口径交 error），
+    /// `-Wno-implicit-int` 关成零句。
+    pub warn_implicit_int: bool,
     /// -Wimplicit-fallthrough: switch case 隐式贯穿警告
     pub warn_implicit_fallthrough: bool,
     /// `-Wreturn-mismatch` / `-Wno-return-mismatch`: return 与函数返回类型
@@ -1655,6 +1659,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut warn_incompatible_ptr_types = true;
     let mut warn_int_truncation = false;
     let mut warn_implicit_decl = true;
+    let mut warn_implicit_int = true;
     let mut warn_implicit_fallthrough = true;
     let mut warn_return_mismatch = true; // -Wreturn-mismatch 默认开启
     let mut warn_undef = false; // -Wundef 默认关闭
@@ -2313,6 +2318,11 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             "-Wno-implicit-declaration" | "-Wno-implicit-function-declaration" => {
                 warn_implicit_decl = false
             }
+            // 🔴 implicit-int 那一族的开关：GCC 在 C99+ 默认把它交成 error（14+），
+            // 但 `-Wno-implicit-int` 能关成**零句**（实测宿主 gcc 13.3.0：
+            // `-std=gnu11`/`-std=c11` 两档加 `-Wno-implicit-int` 都无输出、`rc=0`）。
+            "-Wimplicit-int" => warn_implicit_int = true,
+            "-Wno-implicit-int" => warn_implicit_int = false,
             "-Wimplicit-fallthrough" => warn_implicit_fallthrough = true,
             "-Wno-implicit-fallthrough" => warn_implicit_fallthrough = false,
             // -Wreturn-mismatch: return 值与返回类型不匹配（gcc.dg/pr55976-2.c
@@ -3682,6 +3692,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             warn_incompatible_ptr_types,
             warn_int_truncation,
             warn_implicit_decl,
+            warn_implicit_int,
             warn_implicit_fallthrough,
             warn_return_mismatch,
             warn_undef,
@@ -3831,6 +3842,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             warn_incompatible_ptr_types,
             warn_int_truncation,
             warn_implicit_decl,
+            warn_implicit_int,
             warn_implicit_fallthrough,
             warn_return_mismatch,
             warn_undef,

@@ -172,8 +172,14 @@ pub struct ParseOptions {
     /// GNU 模式或 `-fpermissive`: 允许隐式 int 返回类型
     /// (如 `foo(x) { ... }` 等价于 `int foo(x) { ... }`).
     pub allow_implicit_int: bool,
-    /// `-Wimplicit-declaration`: 未声明函数调用警告
-    pub warn_implicit_decl: bool,
+    /// 🔴 `-Wno-implicit-function-declaration`：`D805` 那一句（`E0017 implicit declaration of
+    /// function`）**整句不问**。宿主 gcc 实测（13.3.0 与 14/15 同口径）：这一族在 C99+ 默认按
+    /// error 交，但 `-Wno-` 能把它关成**一句话都不交**且 `rc=0` 落产物。
+    /// 用「抑制」而非「开启」命名：`Default` 下仍是发射，与 `suppress_return_mismatch` 同一约定
+    /// —— 否则所有 `..Default::default()` 的单测会静默掉这一句。
+    pub suppress_implicit_function_decl: bool,
+    /// 🔴 `-Wno-implicit-int`：同理，`D721` 那句（`E1152 type defaults to ‘int’`）整句不问。
+    pub suppress_implicit_int: bool,
     /// `-Wimplicit-fallthrough`: switch case 隐式贯穿警告
     pub warn_implicit_fallthrough: bool,
     /// `-Wno-return-mismatch`: 关闭 return 值与返回类型不匹配的诊断。
@@ -3484,6 +3490,12 @@ impl<'a> Parser<'a> {
         // （实测 `-std=gnu89`/`-std=c89`/`-std=iso9899:1990` 三档同判）。修前本站在那一档交一枚 `W1000`
         // ⇒ 同侧多一句（不是红线），本站一并按实测改成静默。
         if self.opts.allow_implicit_function_decl && !self.opts.permissive {
+            return;
+        }
+        // 🔴 `-Wno-implicit-function-declaration` 那一臂：宿主 gcc 实测把它关成**零句**且 `rc=0`
+        // （`gcc -std=gnu11 -Wno-implicit-function-declaration -c` 无输出），不是降成 warning。
+        // 排在 `permissive` 之前 —— 开关是「关掉这一问」，不是「降一档」。
+        if self.opts.suppress_implicit_function_decl {
             return;
         }
         if self.opts.permissive {
@@ -11948,6 +11960,12 @@ impl<'a> Parser<'a> {
         // 🔴 `D968` 的档界（发射位）：pre-C99 一句不问，且必须在 `permissive` **之前** ——
         // 实测 `gcc -std=gnu89 -fpermissive` 仍零句 ⇒ 档界压过降档，不许把那句请回来。
         if self.d968_pre_c99_is_silent() {
+            return;
+        }
+        // 🔴 `-Wno-implicit-int` 那一臂：宿主 gcc 实测把它关成**零句**且 `rc=0`
+        // （`gcc -std=gnu11 -Wno-implicit-int -c` 无输出、`-std=c11` 同判），不是降成 warning。
+        // 与上一条档界的关系：c89/gnu89 本来就不问，开关只作用于「会问的那几档」。
+        if self.opts.suppress_implicit_int {
             return;
         }
         // `-fpermissive` 那一臂：实测 gcc 15.3.0 把同一句降回 warning 且 `rc=0` 落产物
@@ -36272,6 +36290,59 @@ mod tests {
                 .count(),
             1,
             "D805: 那道闸只剩 C89/GNU89 一档（`src/driver.rs` 按实测收窄），不再当「GNU 档」通行证"
+        );
+    }
+
+    /// `-Wno-implicit-int` / `-Wno-implicit-function-declaration` 这两枚开关必须被**发射点**
+    /// 消费，不许只解析不读 —— 修前正是这样：`cli` 把 `-Wno-implicit-function-declaration`
+    /// 记进 `warn_implicit_decl` 却没有任何读者，`E0017` 照旧无条件发射；`-Wno-implicit-int`
+    /// 连解析都没有，被当未知选项吞掉。
+    /// 宿主 gcc 14.2.0 实测（GCC 14 起这一族在 C99+ 默认按 error 交，`-Wno-` 是关闭手段）：
+    /// `-std=gnu11`/`c11`/`gnu23`/`c23` 四档加 `-Wno-` 都**零诊断、`rc=0` 落产物**，
+    /// 而 `-fpermissive` 是另一档（同一句降成 warning）—— 两条路不许互相顶替。
+    #[test]
+    fn wno_implicit_switches_silence_their_own_emitters() {
+        let codes = |src: &str, opts: super::ParseOptions| {
+            let (_, diags) = super::parse_with_opts(src.as_bytes(), "t.c", opts);
+            diags.iter().map(|d| d.code.to_string()).collect::<Vec<_>>()
+        };
+        // 反面：默认（抑制旗都关）照旧发射 —— 放宽只发生在用户显式关的时候
+        assert_eq!(
+            codes("static x;", super::ParseOptions::default()),
+            vec!["E1152".to_string()],
+            "默认档位是 error（GCC 14+ 口径）"
+        );
+        assert_eq!(
+            codes("int f (void) { return g (); }", super::ParseOptions::default()),
+            vec!["E0017".to_string()],
+            "默认档位是 error（GCC 14+ 口径）"
+        );
+        // 正面：两枚 `-Wno-` 各关各那一句，且是**量子**（不是降成 warning）
+        let int_off = super::ParseOptions {
+            suppress_implicit_int: true,
+            ..Default::default()
+        };
+        assert!(
+            codes("static x;", int_off.clone()).is_empty(),
+            "-Wno-implicit-int：E1152 要整句不问"
+        );
+        assert_eq!(
+            codes("int f (void) { return g (); }", int_off),
+            vec!["E0017".to_string()],
+            "-Wno-implicit-int 不许顺带关掉另一族"
+        );
+        let decl_off = super::ParseOptions {
+            suppress_implicit_function_decl: true,
+            ..Default::default()
+        };
+        assert!(
+            codes("int f (void) { return g (); }", decl_off.clone()).is_empty(),
+            "-Wno-implicit-function-declaration：E0017 要整句不问"
+        );
+        assert_eq!(
+            codes("static x;", decl_off),
+            vec!["E1152".to_string()],
+            "-Wno-implicit-function-declaration 不许顺带关掉另一族"
         );
     }
 

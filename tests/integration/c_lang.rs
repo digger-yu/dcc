@@ -1668,24 +1668,66 @@ fn implicit_function_decl_is_error_by_default() {
 }
 
 #[test]
-fn implicit_function_decl_error_ignores_wno_in_modern_std() {
-    // C23 严格模式下即使 -Wno- 也仍然报错
+fn implicit_function_decl_wno_disables_the_diagnostic() {
+    // gcc 14.2.0 实测（GCC 14 起这一族在 C99+ 默认按 error 交，`-Wno-` 是**关闭**手段）：
+    // `-std=gnu11`/`-std=c11`/`-std=gnu23`/`-std=c23` 四档加
+    // `-Wno-implicit-function-declaration` 都零诊断、`rc=0` 落产物。
+    // 旧断言「严格档下 `-Wno-` 仍报错」是旗只解析、发射点没消费的假象。
     let src = "int main(void) { return missing_func(1); }\n";
     let path = std::env::temp_dir().join(format!("dcc-wno-func-{}.c", std::process::id()));
     fs::write(&path, src).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
-        .args([
-            "-std=c23",
-            "-Wno-implicit-function-declaration",
-            "-fsyntax-only",
-        ])
-        .arg(&path)
-        .output()
-        .expect("run dcc");
+    for std in ["-std=c23", "-std=gnu23", "-std=c11"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
+            .args([std, "-Wno-implicit-function-declaration", "-fsyntax-only"])
+            .arg(&path)
+            .output()
+            .expect("run dcc");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{std} + -Wno-implicit-function-declaration 要能过（gcc 14 四档同判）: {stderr}"
+        );
+        assert!(
+            !stderr.contains("E0017") && !stderr.contains("W1000"),
+            "{std}: 关掉之后不许留这一句: {stderr}"
+        );
+    }
     let _ = fs::remove_file(&path);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "strict mode must still error");
-    assert!(stderr.contains("E0017"), "expected E0017: {stderr}");
+}
+
+#[test]
+fn implicit_int_error_by_default_and_wno_disables_it() {
+    // 同一族另一枚（`D721`/`E1152`）：gcc 14.2.0 在 gnu11/c11/gnu23/c23 四档默认都是
+    // `error: return type defaults to ‘int’ [-Wimplicit-int]`、`rc=1`，
+    // 加 `-Wno-implicit-int` 后零诊断、`rc=0`；gnu89 本来就静默。
+    let src = "static x;\n";
+    let path = std::env::temp_dir().join(format!("dcc-implicit-int-{}.c", std::process::id()));
+    fs::write(&path, src).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dcc"))
+            .args(args)
+            .arg(&path)
+            .output()
+            .expect("run dcc")
+    };
+    for std in ["-std=c23", "-std=gnu11"] {
+        let output = run(&[std, "-fsyntax-only"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{std}: 默认档位是 error（GCC 14+ 口径）: {stderr}");
+        assert!(stderr.contains("E1152"), "{std}: expected E1152: {stderr}");
+
+        let output = run(&[std, "-Wno-implicit-int", "-fsyntax-only"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{std} + -Wno-implicit-int 要能过（gcc 14 四档同判）: {stderr}"
+        );
+        assert!(
+            !stderr.contains("E1152") && !stderr.contains("W0001"),
+            "{std}: 关掉之后不许留这一句: {stderr}"
+        );
+    }
+    let _ = fs::remove_file(&path);
 }
 
 #[test]
