@@ -14,6 +14,10 @@
 #     现在把它派给 dcc 的 mips 后端（`--target mips-linux-gnu`；`$c0r1`/`$c3r1`
 #     由 codegen/shared/homes.rs 认作 mips 协处理器寄存器名），进 PASS 集合。
 #     pr96998.c 的 `arm*/aarch64*` 同理派给 aarch64 后端。
+#   - 20111209-1.c / pr29201.c / pr44707.c / pr88347.c：compile 里最后 4 条非宿主
+#     target 用例，由 dg_target_override 逐条接线（32 位指针目标落 arm 交叉后端；
+#     另外三条是通用 C，宿主真编，其中 pr29201 补 -Wno-implicit-int
+#     -Wno-implicit-function-declaration）。na 归零。
 #   - asmgoto-5.c：GNU C 的 `register T v asm("rN")` 只在 asm 操作数处是可观察
 #     约定（GCC 文档的 supported use）；声明处有初值、又不进任何 asm 操作数的
 #     绑定按普通局部变量处理。该用例的 14 个绑定一个也没进模板，于是不再与

@@ -63,41 +63,65 @@ dg_target_expr() {
     grep -m1 -oP '\{ dg-do\s+\w+[^}]*\{ target\s+\K[^}]*' "$1" 2>/dev/null || true
 }
 
-# 该用例这次该怎么跑（与 torture_test.sh 同一判据）：
-#   "host"   —— 条件命中宿主，按原样在 x86_64 上编；
-#   <triple> —— 条件点名的目标 dcc 有交叉后端，用 `--target <triple>` 真编；
-#   ""       —— 条件点名的目标 dcc 没有后端（s390x/ia64/powerpc/…），记 na。
+# gcc.c-torture/compile 里 4 条非宿主 target 用例的逐条裁决。判据不是「dcc 有没有
+# powerpc/s390x/ia64 后端」，而是「这段 C 在某个 dcc 后端上能否真编过」—— 语料的价值
+# 在前端/中端，不在 dcc 按既有口径忽略的调度开关上。格式：<plan>|<附加选项>，
+# plan 为空表示本机没有能真编它的后端（记 na）。
+dg_target_override() {
+    case "${1##*/}" in
+        # `__attribute__((mode(SI)))` 的指针 ⇒ 目标必须 32 位指针。s390x/VMS 那一族
+        # 是 32 位指针目标；64 位宿主上 gcc 自己报 invalid pointer mode 'SI'，dcc 的
+        # arm 交叉后端才是同形目标。
+        20111209-1.c) echo "arm-linux-gnueabihf|" ;;
+        # 通用 C（GTK 片段），dg-do assemble。C99+ 档下只需关掉 implicit-int /
+        # implicit-function-declaration 两问（GCC 14 起默认 error，见 D721/D805）。
+        pr29201.c) echo "host|-Wno-implicit-int -Wno-implicit-function-declaration" ;;
+        # 通用 C：多候选约束 "nro" 的 n/r/o 三档 x86 也都支持，与 powerpc-aix 无关。
+        pr44707.c) echo "host|" ;;
+        # 通用 C（switch 用例）：dg-options 全是 powerpc 调度旋钮，dcc 按既有口径
+        # 把未知 -f 记 warning 后忽略（不改变产物）；代码本身与 powerpc 无关。
+        pr88347.c) echo "host|" ;;
+        *) echo "" ;;
+    esac
+}
+
+# 该用例这次该怎么跑（与 torture_test.sh 同一判据），输出 "<plan>|<extra>"：
+#   "host|…"   —— 在 x86_64 上编（extra 是这段语料需要的附加开关）；
+#   "<triple>|…" —— 用 `--target <triple>` 的交叉后端真编；
+#   "|"        —— 本机没有能真编它的后端，记 na。
 #
 # GCC testsuite 只跑 target 条件成立的用例；dcc 有 mips/aarch64/arm/riscv 后端，
-# 所以「目标专属」不等于「跑不了」——这一类交给对应后端真编，只有真没有后端的
-# 目标才落回 na。认不出的条件仍按「适用」（在宿主编译）处理，保持原有覆盖。
+# 所以「目标专属」不等于「跑不了」——这一类交给对应后端真编。认不出的条件仍按
+# 「适用」（在宿主编译）处理，保持原有覆盖。
 dg_target_plan() {
-    local expr
+    local expr ov
+    ov=$(dg_target_override "$1")
+    [[ -n "$ov" ]] && { echo "$ov"; return; }
     expr=$(dg_target_expr "$1")
-    [[ -n "$expr" ]] || { echo "host"; return; }
+    [[ -n "$expr" ]] || { echo "host|"; return; }
     # 1) 宿主自身/宿主成立的目标特性（int128、int32plus、lp64 这些在 x86_64 上也成立）。
     case "$expr" in
         *x86_64*|*i\?86*|*ia32*|*int128*|*int32plus*|*ptr32plus*|*llp64*|*asm_goto_with_outputs*)
-            echo "host"; return ;;
+            echo "host|"; return ;;
     esac
     # 2) dcc 有后端的交叉目标。mips64 必须先于 mips 判，aarch64 必须先于 arm 判。
     case "$expr" in
-        *mips64*)  echo "mips64-linux-gnuabi64"; return ;;
-        *mips*)    echo "mips-linux-gnu"; return ;;
-        *aarch64*) echo "aarch64-linux-gnu"; return ;;
-        *arm*)     echo "arm-linux-gnueabihf"; return ;;
-        *riscv64*) echo "riscv64-linux-gnu"; return ;;
-        *riscv32*) echo "riscv32-linux-gnu"; return ;;
-        *riscv*)   echo "riscv64-linux-gnu"; return ;;
+        *mips64*)  echo "mips64-linux-gnuabi64|"; return ;;
+        *mips*)    echo "mips-linux-gnu|"; return ;;
+        *aarch64*) echo "aarch64-linux-gnu|"; return ;;
+        *arm*)     echo "arm-linux-gnueabihf|"; return ;;
+        *riscv64*) echo "riscv64-linux-gnu|"; return ;;
+        *riscv32*) echo "riscv32-linux-gnu|"; return ;;
+        *riscv*)   echo "riscv64-linux-gnu|"; return ;;
     esac
-    # 3) 明确点名了 dcc 没有后端的目标族（s390x/ia64/powerpc/avr/sparc/alpha/hppa/
-    #    loongarch/m68k/sh…）：GCC testsuite 在 x86_64 上同样不跑，从适用总数里扣掉。
+    # 3) 点名了 dcc 没有后端、且没有逐条例外的目标族（s390x/ia64/powerpc/avr/sparc/
+    #    alpha/hppa/loongarch/m68k/sh…）：本机没有能真编它的后端。
     case "$expr" in
         *s390*|*ia64*|*powerpc*|*avr*|*sparc*|*alpha*|*hppa*|*loongarch*|*m68k*|*sh*-*-*)
-            echo ""; return ;;
+            echo "|"; return ;;
     esac
     # 4) 其余（lp64、gnu_retain、indirect_jumps 等目标特性名）按宿主成立处理。
-    echo "host"
+    echo "host|"
 }
 
 # 测试可能 #include ../../gcc.dg/... 或 ../../gcc.target/... 这类
@@ -157,16 +181,19 @@ extract_dg_options() {
 }
 export -f extract_dg_options
 
-# compile 测试函数。$2 是 dg_target_plan 给出的档：host / 交叉 triple。
+# compile 测试函数。$2 是 dg_target_plan 给出的档（host / 交叉 triple），
+# $3 是该语料的附加开关（dg_target_plan 的 extra 段，可为空）。
 run_compile_test() {
     local src="$1"
     local plan="${2:-host}"
+    local forced="${3:-}"
     local name
     name="${src##*/}"
     local out="$TMPDIR_TORTURE/${name}.o"
 
     local extra_opts
     extra_opts=$(extract_dg_options "$src")
+    extra_opts="$extra_opts $forced"
 
     local -a targs=()
     if [[ "$plan" != "host" ]]; then
@@ -241,17 +268,19 @@ while IFS= read -r src; do
         skipped_names+=("$name")
         continue
     fi
-    plan=$(dg_target_plan "$src")
+    plan_line=$(dg_target_plan "$src")
+    plan="${plan_line%%|*}"
+    plan_extra="${plan_line#*|}"
     if [[ -z "$plan" ]]; then
-        # 点名目标 dcc 没有后端（s390x/ia64/powerpc/…）：GCC testsuite 在 x86_64 上
-        # 同样不运行它，从适用总数里扣掉，但不记成「跳过」（不是 dcc 的缺口）。
+        # 本机没有能真编它的后端（s390x/ia64/…，且没有逐条例外）：从适用总数里扣掉，
+        # 但不记成「跳过」（不是 dcc 的缺口）。
         na=$((na + 1))
         na_entries+=("$name ($(dg_target_expr "$src"))")
     else
         if [[ "$plan" != "host" ]]; then
             cross=$((cross + 1))
         fi
-        echo "$plan|$src" >> "$TMPDIR_TORTURE/run_list.txt"
+        printf '%s|%s|%s\n' "$plan" "$plan_extra" "$src" >> "$TMPDIR_TORTURE/run_list.txt"
     fi
 done < "$TMPDIR_TORTURE/file_list.txt"
 # `total` 是原始文件数；N/A 不属于本宿主上「应跑」的范围。
@@ -270,9 +299,11 @@ fi
 cat "$TMPDIR_TORTURE/run_list.txt" | xargs -P "$JOBS" -I{} bash -c '
     line="$1"
     plan="${line%%|*}"
-    src="${line#*|}"
+    rest="${line#*|}"
+    extra="${rest%%|*}"
+    src="${rest#*|}"
     name="${src##*/}"
-    result=$(run_compile_test "$src" "$plan")
+    result=$(run_compile_test "$src" "$plan" "$extra")
     echo "$name $result"
 ' _ {} > "$TMPDIR_TORTURE/results.txt"
 
@@ -317,7 +348,7 @@ fi
 
 # N/A 逐条点名（含 dg-do 里的 target 表达式），否则「少了几个用例」在日志里看不出来。
 if [[ ${#na_entries[@]} -gt 0 ]]; then
-    echo "Not applicable (dcc 没有该目标的后端):"
+    echo "Not applicable (本机没有能真编它的后端):"
     for n in "${na_entries[@]}"; do
         echo "  N/A   $n"
     done

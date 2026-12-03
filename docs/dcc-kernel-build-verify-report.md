@@ -102,14 +102,17 @@ kernel path).
 34 disassembly snapshots and five `g10_*.sha256` baselines re-frozen: with numbers/padding
 normalised all 34 instruction streams are unchanged — only frame sizes moved (section 5.12).
 
-`scripts/torture_test.sh all`: **3 713 passed / 0 failed / 0 skipped** with an empty
+`scripts/torture_test.sh all`: **3 717 passed / 0 failed / 0 skipped / 0 na** with an empty
 `tests/skip/torture_skip.txt`. Cases whose `{ dg-do ... { target ... } }` names a cross target
-that dcc has a backend for now run on that backend instead of being dropped: `mipscop-1..4`
-(`{ target mips*-*-* }`) via `--target mips-linux-gnu` and `pr96998`
-(`arm*-*-* aarch64*-*-*`) via `--target aarch64-linux-gnu` — 5 cases, `cross=5` in the compile
-summary. The 4 remaining target-`na` cases name targets dcc has no backend for and stay outside
-the total, now named one by one in the log: `20111209-1` (s390x/VMS), `pr29201` (ia64),
-`pr44707` (powerpc-aix), `pr88347` (powerpc).
+that dcc has a backend for run on that backend instead of being dropped: `mipscop-1..4`
+(`{ target mips*-*-* }`) via `--target mips-linux-gnu`, `pr96998`
+(`arm*-*-* aarch64*-*-*`) via `--target aarch64-linux-gnu` and `20111209-1`
+(`mode(SI)` pointer, so it needs a 32-bit pointer target) via `--target arm-linux-gnueabihf`
+— 6 cases, `cross=6` in the compile summary. The last three former `na` cases are plain C
+and compile on the host through `dg_target_override`: `pr29201` (assemble-only, plus
+`-Wno-implicit-int -Wno-implicit-function-declaration`), `pr44707` (`"nro"` constraints x86
+also accepts) and `pr88347` (its powerpc scheduler flags are among the unknown `-f` options
+dcc already ignores).
 
 User space on the same compiler: Lua identical to gcc at all four `-O` levels; `shell.c + sqlite3.c`
 `-O2` builds and answers `:memory:` (7 763 584 B, 7 min 17 s, 6 973 MiB peak RSS — the host's
@@ -322,7 +325,7 @@ Per-defect reproducers are the suite's own cases; `scripts/opt_pass_audit.sh` an
 | E0321 only guards the statically decidable shape | two outputs whose address sits in a callee-saved register can still alias at run time |
 | functions declaring `register … asm("…")` stay off SSA | correctness over optimisation; AST channel still allocates registers and frames |
 | pipeline audit is corpus-bound | 0-hit rates measured on 60 small torture units |
-| both test targets and torture re-run on the final compiler | 2026-11-12: lib 2 613/0/2, integration 1 376/0/6; torture 3 713/0/0 (5 target-specific cases now compiled on the matching cross backend, 4 target-`na` left for targets dcc has no backend for) |
+| both test targets and torture re-run on the final compiler | 2026-12-03 torture re-run: 3 717/0/0 with no `na` left (6 target-specific cases compiled on the matching cross backend, 3 former `na` cases verified as plain C on the host); test targets unchanged from the 2026-11-12 run (lib 2 613/0/2, integration 1 376/0/6) |
 
 ## 8. `allmodconfig` track — build green, boot to user space, kselftest
 

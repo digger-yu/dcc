@@ -114,9 +114,10 @@ echo "| Compile  | $c_total | $c_pass | $c_fail | $c_skip | $c_na | $c_rate |"
 echo "| Execute  | $e_total | $e_pass | $e_fail | $e_skip | $e_na | $e_rate |"
 echo "| **Total**| **$g_total** | **$g_pass** | **$g_fail** | **$g_skip** | **$g_na** | **$g_rate** |"
 echo ""
-echo "N/A = the case's \`{ dg-do ... { target ... } }\` names a target dcc has no backend for"
-echo "(s390x / ia64 / powerpc / ...); GCC's own testsuite does not run it on x86_64 either,"
-echo "so it is outside Total. Cases naming mips/aarch64/arm/riscv run on that dcc backend and count in Total."
+echo "N/A = no local dcc backend can really compile the case (its \`{ target ... }\` names a"
+echo "family without a backend, and it has no \`dg_target_override\` entry), so it is outside"
+echo "Total. Cases naming mips/aarch64/arm/riscv run on that backend and count in Total; the"
+echo "current suite has no N/A left."
 
 # 失败列表
 if [[ -n "$compile_failures" || -n "$execute_failures" ]]; then

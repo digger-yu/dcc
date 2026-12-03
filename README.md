@@ -244,27 +244,30 @@ GCC `gcc.c-torture`, measured 2026-12-03:
 
 | Suite | Total | Pass | Fail | Skip | N/A | Rate |
 |---|---|---|---|---|---|---|
-| compile | 2012 | 2012 | 0 | 0 | 4 | 100 % |
+| compile | 2016 | 2016 | 0 | 0 | 0 | 100 % |
 | execute | 1701 | 1701 | 0 | 0 | 0 | 100 % |
-| **all** | **3713** | **3713** | **0** | **0** | **4** | 100 % |
+| **all** | **3717** | **3717** | **0** | **0** | **0** | 100 % |
 
 The skip list (`tests/skip/torture_skip.txt`) holds no entries (comments only), and so do
-`tests/skip/torture_known_fail_{compile,execute}.txt`. The four `N/A` compile cases
-name targets dcc has no backend for (s390x, ia64, powerpc), so GCC's own testsuite
-does not run them on x86_64 either. Cases whose `{ target ... }` names a target dcc
-does have a backend for (mips, aarch64, arm, riscv) are compiled on that backend
-instead of being dropped — five this run (`cross=5`: `mipscop-1..4` on mips,
-`pr96998` on aarch64). `920521-1` is judged the way `dg-do compile` is (assembly
-generation, `-S` — gas rejects the fictitious mnemonics on the gcc side too), and
-`asmgoto-5` passes under GCC's local-register-variable semantics (an unobservable
-`register asm("rN")` binding is an ordinary local).
+`tests/skip/torture_known_fail_{compile,execute}.txt`. No case is `N/A` anymore. Cases
+whose `{ target ... }` names mips/aarch64/arm/riscv run on that backend instead of being
+dropped (`cross=6`: `mipscop-1..4` on mips, `pr96998` on aarch64, `20111209-1` on arm).
+The four cases that used to be dropped for naming a target without a backend are judged
+by `dg_target_override` on the C they actually contain: `pr29201` (assemble-only, needs
+`-Wno-implicit-*`), `pr44707` (`"nro"` constraints x86 also accepts) and `pr88347`
+(powerpc scheduler knobs dcc ignores) are plain C and compile on the host, while
+`20111209-1` needs a 32-bit pointer (`mode(SI)`) and runs on the arm backend. `920521-1`
+is judged the way `dg-do compile` is (assembly generation, `-S` — gas rejects the
+fictitious mnemonics on the gcc side too), and `asmgoto-5` passes under GCC's
+local-register-variable semantics (an unobservable `register asm("rN")` binding is an
+ordinary local).
 Tests that `#include` siblings from `gcc.dg/` are skipped only
 when that directory is unavailable: `scripts/setup_torture.sh`
 auto-links `tests/gcc-dg` into the suite when present, so they
 run and pass (which is why the execute skip count is 0).
 
-No test in the suite fails or is skipped on x86_64; the four `N/A` cases name a
-target with no dcc backend and are outside the total. `scripts/torture_gate.sh`
+No test in the suite fails, is skipped, or is `N/A`: every case runs, either on x86_64
+or on the dcc cross backend its `{ target ... }` names. `scripts/torture_gate.sh`
 compares against `tests/skip/torture_known_fail_*.txt` and only
 allows that set to shrink.
 
