@@ -19,7 +19,11 @@ impl Backend for Riscv64Codegen {
     }
 
     fn features(&self) -> FeatureSet {
-        FeatureSet::tier1_cross()
+        // 必须是 riscv64 自己的减法表: 之前这里返回 tier1_cross(), 让
+        // FeatureSet::riscv64_cross() 成了死代码, riscv64 于是谎报
+        // LongDouble / InlineAsm(Partial) / CfiUnwind / Dwarf(4)
+        // （2026-12 探针 artifact 级实测全部 NO）。
+        FeatureSet::riscv64_cross()
     }
 
     fn compile(&mut self, input: &CompileInput<'_>) -> Result<CommonImage, Vec<Diagnostic>> {

@@ -168,13 +168,19 @@ impl FeatureSet {
     ///     cookie 赋值就写不下去（arm 上同一选项能留 `__stack_chk_fail` UND 引用）。
     ///
     /// 保留项的实测依据：
-    ///   * `CfiUnwind` ✅ / `Dwarf(4)` ✅ / `ObjectFormat(Elf)` ✅ —— `.eh_frame`、
-    ///     `.debug_info`+`.debug_line`+`.debug_abbrev`、`ET_REL` 均指纹命中。
+    ///   * `ObjectFormat(Elf)` ✅ —— `ET_REL` 指纹命中。
     ///   * `Lto` ❌ —— `-flto -c` 产物里 `.dcc.lto`/`.llvm.lto` 命中 0。
     ///   * `Tls` ❌ —— `-c` 产物里没有 `.tdata`/`.tbss` 节。
     ///   * `Atomics`/`Vector`/`Int128`/`LongDouble`/`InlineAsm(Partial)` 只有
     ///     **accept 级**证据（接受构造且发出非空 `.text`），抓不到静默 no-op，
     ///     故保留声明但**不得当门禁依据**（见 `◐` 图例）。
+    ///
+    /// 2026-12 下线的 2 项（探针 artifact 级实测：`.eh_frame` 与三个 `.debug_*`
+    /// 节名一个都命中不了）：
+    ///   * `CfiUnwind` ❌ —— aarch64 后端**不发** `.eh_frame`（与 arm 同理：无
+    ///     `.rela.eh_frame` 的 FDE 会让 ld 建不出 `.eh_frame_hdr`；AArch64 的展开
+    ///     约定是 `.eh_frame` 没错，但 dcc 尚未实现，声明属言过其实）。
+    ///   * `Dwarf(4)` ❌ —— `-g` 产物缺 `.debug_info`/`.debug_line`/`.debug_abbrev`。
     pub fn tier1_cross() -> Self {
         Self {
             features: vec![
@@ -187,9 +193,7 @@ impl FeatureSet {
                 Feature::Atomics,
                 Feature::Vector,
                 Feature::InlineAsm(AsmLevel::Partial),
-                Feature::CfiUnwind,
                 Feature::ObjectFormat(ObjectFmt::Elf),
-                Feature::Dwarf(4),
                 // 2026-10 本机已具备 aarch64-linux-gnu-as:
                 // -S 渲染由 shared/asm_engine 完成, 透传行逐字来自同一次 analyze,
                 // 因此产出的 .s 可被真 GAS 接受 (反假绿由门禁脚本钉住)。
@@ -200,14 +204,23 @@ impl FeatureSet {
 
     /// Tier-1 RISC-V 交叉后端能力集 (riscv64)。
     ///
-    /// 这里**故意不再** `Self::tier1_cross()` 继承：riscv64 比 aarch64 还少一项
-    /// 已声明能力，用继承就没法表达减法，会把谎报留在表里。
+    /// 这里**故意不再** `Self::tier1_cross()` 继承：riscv64 比 aarch64 还少几项
+    /// 已声明能力，用继承就没法表达减法，会把谎报留在表里（2026-12 前
+    /// `src/codegen/riscv64/backend.rs` 直接返回 `tier1_cross()`，于是这一份
+    /// 减法一直被绕过，`LongDouble` 等的谎报原封不动留在矩阵里）。
+    ///
+    /// 2026-12 探针实测下的减法：
     ///   * `LongDouble` ❌ —— `dcc --target riscv64-linux-gnu -c` 一个 `long double`
     ///     取负的 fixture 直接 `error[E0314]: unsupported float IR expression on
     ///     riscv64: Unary(Neg)`（aarch64 同一 fixture 能过）。
+    ///   * `InlineAsm(Partial)` ❌ / `Minimal` ✅ —— 2 条内联 asm 指令即
+    ///     `error[E0311]: cannot be encoded by dcc on riscv64 target`，只够 Minimal。
+    ///   * `CfiUnwind` ❌ —— 产物无 `.eh_frame`（与 aarch64/arm 同一现状）。
+    ///   * `Dwarf(4)` ❌ —— `-g` 产物缺三个 `.debug_*` 节。
     ///
-    /// 其余项与 `tier1_cross()` 实测结果一致（`CoreCall`/`Sanitizer(*)`/`StackProtect`
-    /// 同样为 ❌，理由同上）。`RiscVBorrowedRegs` 仅在 RISC-V 上名副其实。
+    /// `StackProtect` / `BoundsCheck` 实测为 YES，但本表按「只列 tier1 共有 +
+    /// RISC-V 专属」保守声明，未加进去（探针只会告警"保守声明"，不作门禁）。
+    /// `RiscVBorrowedRegs` 仅在 RISC-V 上名副其实。
     pub fn riscv64_cross() -> Self {
         Self {
             features: vec![
@@ -218,10 +231,8 @@ impl FeatureSet {
                 Feature::VaList,
                 Feature::Atomics,
                 Feature::Vector,
-                Feature::InlineAsm(AsmLevel::Partial),
-                Feature::CfiUnwind,
+                Feature::InlineAsm(AsmLevel::Minimal),
                 Feature::ObjectFormat(ObjectFmt::Elf),
-                Feature::Dwarf(4),
                 Feature::RiscVBorrowedRegs,
                 // 2026-10 本机具备 riscv64-linux-gnu-as; riscv64 是变长 ISA,
                 // 降级粒度为 WholeTu (见 AsmIsa::degrade_granularity)。
@@ -240,7 +251,11 @@ impl FeatureSet {
     ///   * `CoreCall` ❌ —— arm 把 `callee` 记成 `Type=FILE` 的 UND 符号（链接时
     ///     不会被当成调用目标），mips 干脆没有该 UND 条目（extern 声明被物化成
     ///     本 TU 定义）。→ 从本集合删除。
-    ///   * `StackProtect` / `CfiUnwind` / `Dwarf(4)` / `ObjectFormat(Elf)` ✅ ——
+    ///   * `CfiUnwind` ❌ —— 2026-12 探针实测 arm 产物无 `.eh_frame`（AArch32 按设计
+    ///     不发：无 `.rela.eh_frame` 的 FDE 会让 ld 建不出 `.eh_frame_hdr`，真值
+    ///     `arm-linux-gnueabi-gcc` 的约定也是 `.ARM.exidx`）。mips/mips64 仍命中，
+    ///     但本表是交集，只能取下界 → 从本集合删除。
+    ///   * `StackProtect` / `Dwarf(4)` / `ObjectFormat(Elf)` ✅ ——
     ///     arm、mips、mips64 均可指纹命中。mips64 曾因 ELF64 容器端序自相矛盾
     ///     （`e_ident` 写 MSB、头字段写 LSB，宿主 `objdump -h` 直接拒绝，见
     ///     `non_x86_c_mode_produces_valid_elf`）而整列 `?`（UNK）；该缺陷已修
@@ -260,7 +275,6 @@ impl FeatureSet {
                 Feature::Bitfield,
                 Feature::VaList,
                 Feature::InlineAsm(AsmLevel::Minimal),
-                Feature::CfiUnwind,
                 Feature::StackProtect,
                 Feature::ObjectFormat(ObjectFmt::Elf),
                 Feature::Dwarf(4),
