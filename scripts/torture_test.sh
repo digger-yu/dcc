@@ -220,7 +220,9 @@ run_compile_test() {
 
     local rc=0
     local errf="$TMPDIR_TORTURE/${name}.err"
-    timeout 30 "$DCC" -c -std=gnu11 ${targs[@]+"${targs[@]}"} $extra_opts -o "$out" "$src" 2>"$errf" || rc=$?
+    # stdout 也收进 /dev/null：pre-commit 把本脚本日志重定向到文件，任何漏到
+    # stdout 的子进程输出都会与结果行交错（dcc 的 "wrote …" 实际走 stderr）。
+    timeout 30 "$DCC" -c -std=gnu11 ${targs[@]+"${targs[@]}"} $extra_opts -o "$out" "$src" >/dev/null 2>"$errf" || rc=$?
     if [[ $rc -eq 0 ]]; then
         rm -f "$out"
         echo "PASS" 
@@ -228,7 +230,7 @@ run_compile_test() {
         rm -f "$out"
         echo "TIMEOUT"
     elif grep -q 'error\[E0311\]' "$errf" \
-        && timeout 30 "$DCC" -S -std=gnu11 ${targs[@]+"${targs[@]}"} $extra_opts -o "${out%.o}.s" "$src" 2>/dev/null; then
+        && timeout 30 "$DCC" -S -std=gnu11 ${targs[@]+"${targs[@]}"} $extra_opts -o "${out%.o}.s" "$src" >/dev/null 2>/dev/null; then
         # GCC 的 `dg-do compile` 判据是「生成汇编」, 不要求汇编器接受模板
         # （920521-1 的 `asm("f")` 连 gas 也拒绝）。dcc 的 -c 要自编码, E0311
         # 说明指令表里没有这条; 而 -S 能把原文写进 GAS 文本 —— 与 GCC 的
@@ -254,7 +256,7 @@ run_execute_test() {
     local extra_opts
     extra_opts=$(extract_dg_options "$src")
 
-    if ! "$DCC" -std=gnu11 -lm $extra_opts -o "$exe" "$src" 2>/dev/null; then
+    if ! "$DCC" -std=gnu11 -lm $extra_opts -o "$exe" "$src" >/dev/null 2>/dev/null; then
         echo "COMPILE_FAIL"
         return
     fi

@@ -202,7 +202,9 @@ run_compile_test() {
 
     local rc=0
     local errf="$TMPDIR_TORTURE/${name}.err"
-    timeout 30 "$DCC" -c -std=gnu11 ${targs[@]+"${targs[@]}"} $extra_opts -o "$out" "$src" 2>"$errf" || rc=$?
+    # stdout 也收进 /dev/null：dcc 的 "wrote …" 走 stdout，若漏到调用方的 stdout
+    # （pre-commit 把 torture 日志重定向到文件时尤其明显）会与结果行交错。
+    timeout 30 "$DCC" -c -std=gnu11 ${targs[@]+"${targs[@]}"} $extra_opts -o "$out" "$src" >/dev/null 2>"$errf" || rc=$?
     if [[ $rc -eq 0 ]]; then
         rm -f "$out"
         echo "PASS" 
@@ -210,7 +212,7 @@ run_compile_test() {
         rm -f "$out"
         echo "TIMEOUT"
     elif grep -q 'error\[E0311\]' "$errf" \
-        && timeout 30 "$DCC" -S -std=gnu11 ${targs[@]+"${targs[@]}"} $extra_opts -o "${out%.o}.s" "$src" 2>/dev/null; then
+        && timeout 30 "$DCC" -S -std=gnu11 ${targs[@]+"${targs[@]}"} $extra_opts -o "${out%.o}.s" "$src" >/dev/null 2>/dev/null; then
         # GCC 的 `{ dg-do compile }` 判据是「生成汇编」而不是「gas 接受每条指令」：
         # 虚构助记符（920521-1 的 `asm("f")`）在 gcc -c 那边也被 gas 拒。
         rm -f "$out" "${out%.o}.s"

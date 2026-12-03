@@ -96,7 +96,9 @@ fi
 DCC="$DCC" JOBS="$JOBS" bash scripts/torture_test.sh all >"$LOG" 2>&1
 rc=$?
 
-total_line=$(grep -E '^=== Total:' "$LOG" | tail -1)
+# `-a`：日志若混入 NUL（并行子进程/文件系统偶发），grep 会把整份当二进制、
+# 只输出 "binary file matches"，让一次全绿的运行被误判成「没有汇总行」。
+total_line=$(grep -aE '^=== Total:' "$LOG" | tail -1)
 if [[ -z "$total_line" ]]; then
     tail -15 "$LOG" >&2
     fail "没有读到 '=== Total:' 汇总行（脚本退出码 $rc），见 $LOG"
@@ -109,13 +111,13 @@ read -r total_pass total_fail total_skip <<<"$(
 
 measured=$(( total_pass + total_fail + total_skip ))
 
-(( rc != 0 )) && { grep -E '^    FAIL|^  FAIL' "$LOG" | sed -n '1,20p' >&2
+(( rc != 0 )) && { grep -aE '^    FAIL|^  FAIL' "$LOG" | sed -n '1,20p' >&2
                    fail "torture_test.sh 退出码 $rc，见 $LOG"; }
 
 (( measured == 0 )) && fail "一个用例都没测到（$total_line），见 $LOG"
 
 if (( total_fail != 0 )); then
-    grep -E '^    FAIL|^  FAIL' "$LOG" | sed -n '1,20p' >&2
+    grep -aE '^    FAIL|^  FAIL' "$LOG" | sed -n '1,20p' >&2
     (( measured < 1000 )) && echo "pre-commit: 只测到 $measured 例，套件目录可能被改动" >&2
     fail "gcc.c-torture 有 $total_fail 个失败，见 $LOG"
 fi
