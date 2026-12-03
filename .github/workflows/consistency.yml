@@ -1,0 +1,213 @@
+# 第一性原理: 后端一致性门禁独立成一条 workflow, 与主链路 dcc-ci 解耦.
+#
+# 为什么单独拆出来:
+#   - 这两道门禁的对象是「后端的**产物**」而不是「编译器能不能编」: parity 比对
+#     `-c` 直发 ELF 与 `-S` + 真 GAS 两条路径的 .text; matrix 比对产物指纹 == 文档 ==
+#     FeatureSet 声明. 它们红的时候, 结论是"后端在说谎", 与 test/e2e 的"功能坏了"
+#     是两类信号; 混在 dcc-ci 里时, 一条红链看不出是哪一类.
+#   - 拆分后可以单独 `workflow_dispatch` 复跑, 不必连带重跑 test/e2e/reproducibility.
+#   - job 的 name 与拆分前逐字一致, 分支保护里按 name 配的 required check 不需要改.
+#
+# 代价(诚实记录): dcc-ci 里这两道门禁原本复用同一个 dcc-bin artifact, 只编一遍;
+# 独立 workflow 必须自己编, 于是每次 push 多一次 `cargo build --release`（rust-cache
+# 命中后是增量）。这是"独立红绿 + 可单独复跑"换来的, 不是漏优化.
+#
+# 触发条件与 dcc-ci 保持一致: 原 check_asm_text_parity.yml / check_feature_matrix.yml
+# 只跟 main + develop, 这里同样在 feat/** 与 perf/** 的 push 上跑, 避免"分支上改了
+# 后端却没人对账".
+#
+# 为什么**没有** paths-ignore: 被 path filtering 跳过的 workflow 其 check 会停在
+# Pending, 而 matrix 门禁的输入之一就是 docs/backend_feature_matrix.md —— 过滤 docs
+# 等于让「只改这个 .md」的 PR 跳过唯一能验证它的检查（假绿）.
+#
+# Runner 锁 ubuntu-24.04（不写 ubuntu-latest）: 26.04 起 apt 默认只取 amd64v3 索引,
+# 而 binutils-mips-linux-gnu 只有 amd64 构建, 装不上. 锁发行版也让 objdump 口径不随
+# runner 漂移（matrix 的 artifact 判据与 parity 的文本比对都依赖具体 binutils 版本）。
+
+name: dcc-consistency
+
+on:
+  push:
+    branches: [main, develop, "feat/**", "perf/**"]
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+
+# 同一 ref 上的新 push 取消仍在跑的旧 run; group 带 workflow 名, 不会误杀 dcc-ci.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: "Build dcc (consistency)"
+    runs-on: ubuntu-24.04
+    # 冷缓存（首个 run / lockfile 变更）仍要编满 388 个源文件, 留够余量。
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build dcc (release)
+        run: |
+          cargo build --release
+          mkdir -p bin && cp target/release/dcc bin/dcc
+          ./bin/dcc --version
+
+      - name: Upload dcc binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: dcc-bin
+          path: bin/dcc
+          retention-days: 1
+
+  # asm text parity —— 原 ci.yml 的 parity job, 逐字搬过来.
+  #
+  # 第一性原理: dcc 有两条产出真指令的路径 —— 二进制 renderer 直发 ELF,
+  # 与 GAS 文本 renderer 渲染成 .s 再喂给真 GAS. 两条路径读同一个 CommonImage,
+  # 但 emitter 独立; 单跑 `-c` 或单跑 `-S` 都抓不到各自的 bug. 只有把两条路径
+  # 产出的 `.text` 归一化比对才能暴露.
+  #
+  # 反假绿: 缺少 `<triple>-as` 时, 脚本必须显式打印 ASM-PARITY-SKIP,
+  # 而不是静默通过 —— 交叉后端的 parity 只有在工具链齐全时才能判定.
+  parity:
+    name: "ASM text parity (-c vs --asm-fallback=gas)"
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      # 只需宿主 binutils: check_asm_text_parity.sh 的默认 ARCHES 只有
+      # x86_64-linux-gnu（交叉后端的 -S 文本 emitter 还是 stub, 见脚本头注释）,
+      # 交叉 as/objdump 在本 job 一次都不会被调用 —— 原先装四个交叉包纯属空转,
+      # 也正是那一步让本 job 长期 exit 100。
+      # 若将来 ARCHES 扩到交叉后端, 把下面的 cross 改回 true。
+      - uses: ./.github/actions/setup-binutils
+        with:
+          cross: "false"
+
+      - name: Download dcc binary
+        uses: actions/download-artifact@v4
+        with:
+          name: dcc-bin
+          path: bin
+
+      - name: Run asm text parity gate
+        # 默认 corpus=tests/fixtures/asm/parity (10 个纯 C fixture, 5 后端都能跑).
+        # 脚本在缺 triple-as/objcopy 时显式 ASM-PARITY-SKIP（反假绿）.
+        # 默认 DCC=target/release/dcc, 这里显式指向 artifact, 避免本 job 出现 cargo。
+        env:
+          DCC: ./bin/dcc
+        run: |
+          chmod +x "$DCC"
+          bash scripts/check_asm_text_parity.sh
+
+  # 后端能力矩阵门禁 —— 原 ci.yml 的 matrix job, 逐字搬过来.
+  #
+  # 第一性原理：能力矩阵的 truth 是 dcc 的**产物指纹**，不是文档也不是 features.rs。
+  # 探针把三方钉在一起: dcc 实测产物 == docs/backend_feature_matrix.md == FeatureSet 声明。
+  # 三方一致性的推导全在 scripts/probe_backend_features.sh 里（从 cli.rs::Arch::ALL/
+  # has_backend 与 shared/registry.rs::backend_for() 的 Some() 分支同源推导，不写魔法
+  # 数字），所以这里不再抄第二份会腐烂的算法。
+  #
+  # 探针退出码语义（与脚本头部一致），CI 按它分两个步骤：
+  #   0 -> 全绿
+  #   1 -> 能力矩阵说谎（文档漂移 / artifact 级实测 NO 却仍声明）-> 必须当场修，不许留
+  #   3 -> 三方一致，但存在容器不可解析的后端产物（现状：mips64 .o 被 objdump 拒绝）
+  #        -> 用独立步骤保持为**有原因的红**，与 tests/integration.rs 里
+  #           non_x86_c_mode_produces_valid_elf 是同一个事实；解锁条件 = 修掉该端序矛盾
+  # 不把两者混成一个退出码，是为了让「矩阵一致性」这道门禁现在就能真正成立：
+  # 长期红而无差别按下的门禁，最终会被所有人忽略，那门禁就等于不存在。
+  matrix:
+    name: "Feature matrix vs reality"
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      # 探针在宿主 binutils 上跑 readelf/objdump（通用 BFD target 足以解析交叉
+      # 产物）；但 GasTextOutput 判据走 `--asm-fallback=gas`，对交叉后端要真调
+      # `<triple>-as` 把 GAS 文本汇成 .o —— 缺交叉 as = 门禁空跑 = 假绿，不可接受，
+      # 故把四个声明了 GasTextOutput 的交叉后端 binutils 一并装齐（cross=true）。
+      # mips64 不声明 GasTextOutput、也无 mips64-as，跳过。
+      - uses: ./.github/actions/setup-binutils
+
+      - name: Download dcc binary
+        uses: actions/download-artifact@v4
+        with:
+          name: dcc-bin
+          path: bin
+
+      - name: Assert matrix consistency (artifact == doc == declared)
+        # 一次探针跑三种用途: 退出码当门禁、stdout 的 TSV 落盘成证据、非 TSV 行
+        # 并进诊断。旧版为此跑了两遍（`-o none` 判门禁 + `-o tsv` 存证据），而探针
+        # 主体是 6 个后端 × 全量 fixture 的真编译，第二遍纯属重复。
+        # 只允许 0 / 3：3 代表「矩阵本身诚实，但有一个已知破损后端」，
+        # 由下一步骤单独判红。任何 1（矩阵说谎）在这一步就直接失败。
+        env:
+          DCC_BIN: ./bin/dcc
+        run: |
+          chmod +x "$DCC_BIN"
+          mkdir -p probe-artifacts
+          set +e
+          bash scripts/probe_backend_features.sh --dcc "$DCC_BIN" \
+            --check docs/backend_feature_matrix.md -o tsv \
+            > /tmp/probe_stdout.txt 2> /tmp/probe_stderr.txt
+          rc=$?
+          set -e
+          # `-o tsv` 的每行恰好 5 个 tab 分隔字段; --check 通过时探针还会往 stdout
+          # 打一行 "OK: 文档表格 == 探针实测"，必须和 TSV 分家，否则证据文件被污染。
+          awk -F'\t' 'NF>=5' /tmp/probe_stdout.txt > probe-artifacts/features_probe.tsv
+          awk -F'\t' 'NF<5'  /tmp/probe_stdout.txt >> /tmp/probe_stderr.txt
+          echo "=== diagnostics (stderr + 非 TSV 的 stdout) ==="
+          cat /tmp/probe_stderr.txt
+          echo "=== evidence: $(wc -l < probe-artifacts/features_probe.tsv) TSV 行 ==="
+          {
+            echo "## Feature matrix probe"
+            echo ""
+            echo 'probe exit code = '$rc
+            echo ''
+            grep -E '^(FAIL|警告|错误|OK|Probe)' /tmp/probe_stderr.txt || true
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" = 0 ] || [ "$rc" = 3 ]; then
+            echo "PROBE_RC=$rc" >> "$GITHUB_ENV"
+            echo "能力矩阵三方一致（实测 == 文档 == FeatureSet 声明），probe rc=$rc"
+          else
+            echo "::error::能力矩阵门禁未通过，probe rc=$rc（1=矩阵说谎: 文档漂移/言过其实; 2=环境/用法错误: 探针自检失败）"
+            exit 1
+          fi
+
+      - name: Assert every registered backend emits a parseable object
+        # rc=3 的真相在这里报。故意不用 continue-on-error：
+        # 「可以忽略的已知缺陷」与「假绿灯」只一纸之隔，按下比不修更贵。
+        run: |
+          if [ "${PROBE_RC:-0}" = 3 ]; then
+            echo "::error::存在容器不可解析的后端产物："
+            grep -A 4 '容器不可解析' /tmp/probe_stderr.txt || true
+            echo "解锁条件见 docs/backend_feature_matrix.md「当前唯一的红」一节。"
+            exit 1
+          fi
+          echo "全部已注册后端的 -c 产物均可被宿主 binutils 解析"
+
+      - name: Archive probe results
+        if: always()
+        # 只留一份机器可读快照供人查，不再往仓库里追加/提交任何东西。
+        # ignore 而非报错: 探针可以在 rc=2（环境/用法）时一行 TSV 都不产出，
+        # 那时 job 已经红了，不要让归档步骤再叠一条无关的第二失败。
+        uses: actions/upload-artifact@v4
+        with:
+          name: feature-probe-results
+          path: |
+            probe-artifacts/features_probe.tsv
+          if-no-files-found: ignore
+          retention-days: 30

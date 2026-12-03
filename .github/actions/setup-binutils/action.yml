@@ -1,13 +1,14 @@
 name: Setup binutils (host + cross)
 description: |
   安装本仓库门禁所需的 binutils。原先 test / parity / matrix 三个 job 各自复制了
-  一份 apt 安装块，一处包名失效就同时打红三个 job；这里收敛成唯一实现。
+  一份 apt 安装块，一处包名失效就同时打红三个 job；这里收敛成唯一实现
+  （test 在 ci.yml，parity / matrix 在 consistency.yml）。
 
   为什么必须锁 ubuntu-24.04（由调用方 runs-on 保证）：Ubuntu 26.04 起 apt 默认
   走 amd64v3 索引，而 binutils-mips-linux-gnu 只以 amd64 构建、不进 amd64v3，
   `apt-get install binutils-mips-linux-gnu` 在 26.04 上直接 "Unable to locate
-  package"（历史事实：ci.yml 在 ubuntu-latest 漂移到 26.04 后，test / parity /
-  matrix 三个 job 从 2026-11 起 100% 因这一步退出码 100 而变红）。
+  package"（历史事实：dcc-ci / dcc-consistency 在 ubuntu-latest 漂移到 26.04 后，
+  test / parity / matrix 三个 job 从 2026-11 起 100% 因这一步退出码 100 而变红）。
 inputs:
   cross:
     description: |
