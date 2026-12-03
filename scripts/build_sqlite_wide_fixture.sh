@@ -43,7 +43,7 @@ LEVELS=${LEVELS:-2}
 DCC_USER=${DCC_USER:-sqltest}
 BUILD_TIMEOUT=${BUILD_TIMEOUT:-3600}
 # 默认打开的能力，与 test/ 下 174 个 NO-CAP 文件的 ifcapable 依赖对齐（见
-# docs/dcc-lua-sqlite-build-verify-report.md）：
+# docs/dcc-sqlite-build-verify-report.md）：
 #   fts3/fts4        → 94 个 fts*.test（唯一的整族空白）
 #   stat4            → analyze*.test 一族
 #   snapshot/rtree/scanstatus/unlock_notify → snapshot*/wherelimit/scanstatus 等

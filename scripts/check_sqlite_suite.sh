@@ -16,7 +16,7 @@
 #       4 INCOMPLETE    只有「没跑到汇总行」这一类问题，且**无新增失败名**。
 #                     历史上这一档是为了容住「dcc 在 quick.test 中途 SIGSEGV」那族
 #                     缺陷（最后一个已在 2026-10-27 修完：四档都能跑到汇总行，见
-#                     docs/dcc-lua-sqlite-build-verify-report.md）。今天再出现
+#                     docs/dcc-sqlite-build-verify-report.md）。今天再出现
 #                     rc=4 就是新问题，必须看日志，而不是当已知项吞掉；把它归 exit 1
 #                     话，超时/机器抖动也会判红，所以仍留一档，由调用方决定当黄当红。
 #                     中途停止本身依旧在日志与汇总表里点名（SUITE-INCOMPLETE / INCOMPLETE）。

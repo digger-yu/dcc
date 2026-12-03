@@ -3908,7 +3908,7 @@ fn sanitizer_runtime_b_dir() -> Option<String> {
 ///
 /// `$CC` 在 make 语境里常是「程序 + 参数」的整串 (如 `CC="dcc -std=gnu99"`、
 /// `CC="gcc -m32"`)。Rust 的 `Command::new` 不做 shell 切词, 把整串当单个可执行
-/// 路径会 ENOENT (见 docs/dcc-lua-sqlite-build-verify-report.md :
+/// 路径会 ENOENT (见 docs/dcc-sqlite-build-verify-report.md :
 /// `make CC="dcc -std=gnu99"` → cannot invoke "dcc -std=gnu99": No such file)。
 /// 这里按空白切分成 program + 参数; 若整串本身是一个真实存在的文件路径 (例如
 /// `/opt/my tools/cc`), 按单个程序处理。无 `$CC` / 空串 → ("cc", [])。

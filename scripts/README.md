@@ -67,7 +67,7 @@
 跑的是上游自带的测试套（不是 `tests/fixtures/` 语料），调用方是人或 `.github/workflows`
 里的手动作业（`sqlite-suite.yml`，只有 `workflow_dispatch`）；两者共享同一把
 机器级独占锁 `/tmp/dcc-suite-gate.lock`（套件里的时序类用例对负载敏感，并发互跑会把
-基线污染成假红）。结果数据落 `docs/dcc-lua-sqlite-build-verify-report.md`。
+基线污染成假红）。结果数据落 `docs/dcc-sqlite-build-verify-report.md`。
 
 | 脚本 | 用途 |
 |------|------|
@@ -138,7 +138,7 @@
 | `bench_phase_e.sh` | 阶段 E 性能冒烟：mmap + 分块 codegen + `-O2`（`docs/support_features.md` 登记） |
 | `optimize_baseline.sh` | 各优化档位产物基线采集（手工） |
 | `performance_benchmark.sh` | 快速编译耗时基准（手工，完整基准见 `bench_phase_e.sh`） |
-| `bench_lua_sqlite.sh` | Lua 5.5.1 / SQLite **运行时**性能对比基准（手工）：四档 dcc vs gcc，含功能正确性判据（`docs/dcc-lua-sqlite-build-verify-report.md` 的数据来源）。SQLite 负载已改为**上游 speedtest1**（`--verify --testset main,cte,orm,fp`）——除计时外还比 `Verification Hash`（全部查询结果的内容哈希），跨档也必须同号；以前的自写 20 万行 SQL 只能计时、不能当正确性判据。默认 testset 不含 `rtree`：`--verify` 下第 111 步连 gcc 参照也跑不完（实测两个二进制同过 150 s 未返回）；`json`/`star` 只出空哈希，同样不进默认集 |
+| `bench_lua_sqlite.sh` | Lua 5.5.1 / SQLite **运行时**性能对比基准（手工）：四档 dcc vs gcc，含功能正确性判据（`docs/dcc-lua-build-verify-report.md` / `docs/dcc-sqlite-build-verify-report.md` 的数据来源）。SQLite 负载已改为**上游 speedtest1**（`--verify --testset main,cte,orm,fp`）——除计时外还比 `Verification Hash`（全部查询结果的内容哈希），跨档也必须同号；以前的自写 20 万行 SQL 只能计时、不能当正确性判据。默认 testset 不含 `rtree`：`--verify` 下第 111 步连 gcc 参照也跑不完（实测两个二进制同过 150 s 未返回）；`json`/`star` 只出空哈希，同样不进默认集 |
 | `ab_pair.sh` | 同轮交替配对计时（median(r) + 95%CI + 符号检验 + 同二进制 dup 臂）：所有墙钟判据的唯一口径 |
 | `gate0_probe.sh` | 产物性能根治方案的 **Gate 0 三探针**：0a 影子槽表（`DCC_SLOT_SHADOW=1`）/ 0b raw 归因两列 / 0c 按方案口径的 dcc-vs-gcc 分桶 |
 | `check_facts_vs_objdump.sh` | S1 指令事实层的**外部 oracle**：拿 objdump 对同一串 raw 字节反解目的号，与 `raw_writes` 的答对账（`DCC_FACTS_DUMP=1`）；只对账强主张那一侧。`sext` 形除了查目的号还查**助记符必须属于 `movsxd`/`movsx*`/`mov r64,imm32` 那三族**（只查号抽不出「号对但扩展错」这一类错） |

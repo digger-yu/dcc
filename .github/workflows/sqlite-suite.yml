@@ -126,7 +126,7 @@ jobs:
           if [ "$rc" -eq 4 ]; then
             # rc=4 = 只有「没跑到汇总行」，且**无新增失败名**、无 BUILD-FAIL。历史上这一档
             # 容的是「dcc 在 quick.test 中途 SIGSEGV」那族缺陷，最后一个已在 2026-10-27
-            # 修完（四档都能跑到汇总行，docs/dcc-lua-sqlite-build-verify-report.md），
+            # 修完（四档都能跑到汇总行，docs/dcc-sqlite-build-verify-report.md），
             # 所以今天看到 rc=4 应当先查日志再决定；仍不直接判红是因为超时/机器抖动也走
             # 这一档，把它混进 DCC-BUILD-FAIL / SUITE-DIFF 会让真回归看不出。证据依旧
             # 打进日志与 artifact；strict=true 时按红处理。
