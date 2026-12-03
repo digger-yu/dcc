@@ -22,6 +22,13 @@
 #
 # 缓存: 只有真正调用 cargo 的 job（build / test）需要 Rust 工具链与 cargo 缓存;
 # 其余 job 下载 dcc-bin 产物, 不再重复编译。
+#
+# Runner 锁 ubuntu-24.04（不写 ubuntu-latest）: 26.04 起 apt 默认只取 amd64v3 索引,
+# 而 binutils-mips-linux-gnu 只有 amd64 构建, 装不上 -> test / parity / matrix 三个
+# job 的 apt 步骤从 2026-11 起全部 exit 100, 整个 dcc-ci 常年全红。此外 disasm
+# snapshot 的 expected.s 是按 24.04 的 binutils 2.42 生成的, 锁定发行版也让 objdump
+# 口径不随 runner 漂移（tests/disasm_snapshot.rs 里对 2.46 的差异有专门归一化逻辑）。
+# 需要升级镜像时, 先确认 amd64v3 索引里有这四个交叉 binutils。
 
 name: dcc-ci
 
@@ -44,7 +51,7 @@ env:
 jobs:
   build:
     name: "Build dcc"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # 冷缓存（首个 run / lockfile 变更）仍要编满 388 个源文件, 留够余量。
     timeout-minutes: 25
     steps:
@@ -72,7 +79,7 @@ jobs:
   test:
     name: "Unit + integration tests"
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # 单一 profile 下「编译全部 test target」+「跑测试」; release 的 6 个
     # integration target 编译本身就很重, 与 build job 同量级。
     timeout-minutes: 30
@@ -86,18 +93,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       # 交叉 binutils: integration 的 ASM-LANDS / ASM-OUT 门禁要用真
-      # `<triple>-objdump` 读回 .text 字节做判据 (覆盖四个交叉后端)。与 parity
-      # job 同一立场: 缺包 = 门禁空跑 = 假绿, 不可接受 —— 装齐才让门禁真正
-      # 参与判定。宿主 binutils 也显式装 (runner 镜像虽自带, 与 parity job 对齐)。
-      - name: Install binutils (host + cross)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            binutils \
-            binutils-aarch64-linux-gnu \
-            binutils-arm-linux-gnueabi \
-            binutils-mips-linux-gnu \
-            binutils-riscv64-linux-gnu
+      # `<triple>-objdump` 读回 .text 字节做判据 (覆盖四个交叉后端), 缺包时这些
+      # 断言会静默 skip = 假绿, 所以交叉工具必须装齐 (cross 默认 true)。
+      - uses: ./.github/actions/setup-binutils
 
       # Tier 0 第 1 项: 先显式构建全部 test target（含 6 个 integration target
       # 与 lib test）, 让测试代码的编译错误与断言失败分成两类信号。
@@ -133,7 +131,7 @@ jobs:
   reproducibility:
     name: "Reproducible output (determinism)"
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # 预算: 默认 3 个模式(-c / -S / -O2 -c) × 6 后端 × 全量 fixture × 3 次连跑
     # ≈ 6k 组合 (本地 ~2 分钟)。加入 -O2 后比旧的 -O0-only 贵 3 倍, 留 15 分余量。
     # 二进制由 build job 产出, 本 job 不再编译。
@@ -169,7 +167,7 @@ jobs:
   e2e:
     name: "End-to-end compile and run"
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -273,22 +271,19 @@ jobs:
   parity:
     name: "ASM text parity (-c vs --asm-fallback=gas)"
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
-      # 交叉 as 与 host as 都装齐 —— 门禁在工具链齐全时才真参与判定,
-      # 否则脚本会打印 skip 并视为"不参与". 缺包 = 门禁空跑 = 假绿, 不可接受.
-      - name: Install binutils (host + cross)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            binutils \
-            binutils-aarch64-linux-gnu \
-            binutils-arm-linux-gnueabi \
-            binutils-mips-linux-gnu \
-            binutils-riscv64-linux-gnu
+      # 只需宿主 binutils: check_asm_text_parity.sh 的默认 ARCHES 只有
+      # x86_64-linux-gnu（交叉后端的 -S 文本 emitter 还是 stub, 见脚本头注释）,
+      # 交叉 as/objdump 在本 job 一次都不会被调用 —— 原先装四个交叉包纯属空转,
+      # 也正是那一步让本 job 长期 exit 100。
+      # 若将来 ARCHES 扩到交叉后端, 把下面的 cross 改回 true。
+      - uses: ./.github/actions/setup-binutils
+        with:
+          cross: "false"
 
       - name: Download dcc binary
         uses: actions/download-artifact@v4
@@ -325,25 +320,17 @@ jobs:
   matrix:
     name: "Feature matrix vs reality"
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
       # 探针在宿主 binutils 上跑 readelf/objdump（通用 BFD target 足以解析交叉
       # 产物）；但 GasTextOutput 判据走 `--asm-fallback=gas`，对交叉后端要真调
-      # `<triple>-as` 把 GAS 文本汇成 .o —— 缺交叉 as = 门禁空跑 = 假绿，不可接受
-      # （与 parity job 同一立场），故把四个声明了 GasTextOutput 的交叉后端
-      # binutils 一并装齐。mips64 不声明 GasTextOutput、也无 mips64-as，跳过。
-      - name: Install binutils (host + cross for gas-fallback probe)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            binutils \
-            binutils-aarch64-linux-gnu \
-            binutils-arm-linux-gnueabi \
-            binutils-mips-linux-gnu \
-            binutils-riscv64-linux-gnu
+      # `<triple>-as` 把 GAS 文本汇成 .o —— 缺交叉 as = 门禁空跑 = 假绿，不可接受，
+      # 故把四个声明了 GasTextOutput 的交叉后端 binutils 一并装齐（cross=true）。
+      # mips64 不声明 GasTextOutput、也无 mips64-as，跳过。
+      - uses: ./.github/actions/setup-binutils
 
       - name: Download dcc binary
         uses: actions/download-artifact@v4

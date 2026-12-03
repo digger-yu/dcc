@@ -1,0 +1,44 @@
+name: Setup binutils (host + cross)
+description: |
+  安装本仓库门禁所需的 binutils。原先 test / parity / matrix 三个 job 各自复制了
+  一份 apt 安装块，一处包名失效就同时打红三个 job；这里收敛成唯一实现。
+
+  为什么必须锁 ubuntu-24.04（由调用方 runs-on 保证）：Ubuntu 26.04 起 apt 默认
+  走 amd64v3 索引，而 binutils-mips-linux-gnu 只以 amd64 构建、不进 amd64v3，
+  `apt-get install binutils-mips-linux-gnu` 在 26.04 上直接 "Unable to locate
+  package"（历史事实：ci.yml 在 ubuntu-latest 漂移到 26.04 后，test / parity /
+  matrix 三个 job 从 2026-11 起 100% 因这一步退出码 100 而变红）。
+inputs:
+  cross:
+    description: |
+      "true" 装四个交叉后端 binutils（aarch64 / arm-gnueabi / mips / riscv64），
+      供 integration 的交叉 objdump 断言与 matrix 探针的 --asm-fallback=gas 使用。
+      "false" 只装宿主 binutils（parity job 的默认 ARCHES 只有 x86_64-linux-gnu，
+      交叉 as/objdump 在那里一次都不会被调用）。
+    required: false
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - name: apt install binutils
+      shell: bash
+      run: |
+        pkgs=(binutils)
+        if [ "${{ inputs.cross }}" = "true" ]; then
+          pkgs+=(
+            binutils-aarch64-linux-gnu
+            binutils-arm-linux-gnueabi
+            binutils-mips-linux-gnu
+            binutils-riscv64-linux-gnu
+          )
+        fi
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+        # 显式回显版本: 交叉工具缺失时门禁会静默 skip（假绿），在这里先留证据。
+        for t in as objdump; do printf '%-28s ' "$t"; "$t" --version | head -1; done
+        if [ "${{ inputs.cross }}" = "true" ]; then
+          for t in aarch64-linux-gnu-objdump arm-linux-gnueabi-objdump \
+                   mips-linux-gnu-as riscv64-linux-gnu-objdump; do
+            printf '%-28s ' "$t"; "$t" --version | head -1
+          done
+        fi

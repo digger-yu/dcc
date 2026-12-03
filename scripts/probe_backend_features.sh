@@ -131,14 +131,37 @@ for v in $ALL_VARIANTS; do
     ENABLED_LIST="$ENABLED_LIST $v=$t"
 done
 ENABLED_COUNT=$(echo $ENABLED_LIST | wc -w)
+# 按 match **分支** 计数, 不按 Some( 出现次数: X86_64 分支里先是 `if target.code16 {
+# return Some(...) }` 再 `Some(Box::new(...))`, 一个分支两个 Some( —— 旧写法把
+# 6 个已注册架构数成了 7, 探针自检直接 rc=2, matrix job 无差别变红。
+# 这里记录每个 `Arch::X => ...` 分支体内是否出现过 Some(，None 分支不计。
 REG_SOME_COUNT=$(awk '
-    /pub fn backend_for\(/ { inf = 1 }
+    /pub fn backend_for\(/ { inf = 1; next }
     inf && /^}/ { exit }
-    inf && /Some\(/ { n++ }
-    END { print n + 0 }
+    inf {
+        line = $0
+        if (line ~ /Arch::[A-Za-z0-9_]+/ && line ~ /=>/) {
+            n = split(line, parts, "Arch::")
+            for (i = 2; i <= n; i++) {
+                name = parts[i]
+                sub(/[^A-Za-z0-9_].*/, "", name)
+                if (name != "") { arms[++arm_n] = name; pending[name] = 1 }
+            }
+        }
+        if (line ~ /Some\(/) {
+            for (i = 1; i <= arm_n; i++) has_some[arms[i]] = 1
+        }
+    }
+    END {
+        c = 0
+        for (i = 1; i <= arm_n; i++) {
+            if (has_some[arms[i]] == 1 && !seen[arms[i]]++) c++
+        }
+        print c + 0
+    }
 ' src/codegen/shared/registry.rs)
 if [ "$ENABLED_COUNT" != "$REG_SOME_COUNT" ]; then
-    die2 "cli.rs 推导的已注册架构数 ($ENABLED_COUNT) != registry.rs backend_for 的 Some() 分支数 ($REG_SOME_COUNT)"
+    die2 "cli.rs 推导的已注册架构数 ($ENABLED_COUNT) != registry.rs backend_for 返回 Some 的分支数 ($REG_SOME_COUNT)"
 fi
 
 # 2. 声明侧：FeatureSet 构造函数 -> 特性 token；arch -> 用了哪个构造函数
