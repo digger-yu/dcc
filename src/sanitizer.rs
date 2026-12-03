@@ -514,6 +514,9 @@ struct InstrumentCtx {
     inlined_funcs: HashSet<String>,
     /// KCOV 合并: 函数名 -> 调用者函数名。
     inline_callers: HashMap<String, String>,
+    /// MSAN: 已插入 `__msan_poison` 的局部变量名。读取这些名字时补 load 检查
+    /// （dcc 原生的 load 检查只覆盖 `*p` / `a[i]` / `p->m` 三种形状）。
+    msan_poisoned: HashSet<String>,
     /// KCOV 合并: 已分配 guard 的函数 -> (数组名, base_id)。
     func_guard_map: HashMap<String, (String, u32)>,
     /// 当前是否身处 `&lvalue` 的**地址语境**（嵌套深度）。
@@ -564,6 +567,7 @@ impl InstrumentCtx {
             arch,
             inlined_funcs: HashSet::new(),
             inline_callers: HashMap::new(),
+            msan_poisoned: HashSet::new(),
             func_guard_map: HashMap::new(),
             addr_of_depth: 0,
             ubsan_meta_decls: Vec::new(),
@@ -983,41 +987,68 @@ fn instrument_block(
                 }
             },
             BlockItem::Decl(Decl::Var(v)) => {
-                // VLA 边界检查: 在变长数组声明前插入
-                // `__ubsan_handle_vla_bound_not_positive(bound_expr)`
+                let item_span = v.span.clone();
+                // 声明**前**要插的语句（VLA 边界检查）。
                 //
                 // 内核 `lib/ubsan.h` 没有 vla-bound 入口（只有枚举值），发出来就是
                 // undefined reference；在 `-D__KERNEL__` 下直接不发射。
+                let mut before: Vec<BlockItem> = Vec::new();
                 if flags.needs_ubsan_vla_bound() && !flags.kernel_abi {
                     if let Some(bound) = vla_bound_expr(v) {
-                        let item_span = v.span.clone();
-                        // 准备: 提取 bound + span, 然后 std::mem::take
-                        // (item 整体被替换, 不再借用 v)
-                        let check_stmt = BlockItem::Stmt(Stmt::Expr {
+                        before.push(BlockItem::Stmt(Stmt::Expr {
                             e: vla_bound_check(bound, &item_span, ctx),
                             span: item_span.clone(),
-                        });
-                        // std::mem::replace 把原 item 取走, 替换为临时占位
-                        let outer_span = v.span.clone();
-                        let original = std::mem::replace(
-                            item,
-                            BlockItem::Stmt(Stmt::Expr {
-                                e: Expr::Int {
-                                    v: 0,
-                                    span: item_span.clone(),
-                                    ty: Type::Int,
-                                },
-                                span: item_span.clone(),
-                            }),
-                        );
-                        *item = BlockItem::Stmt(Stmt::Block {
-                            b: Block {
-                                items: vec![check_stmt, original],
-                                span: item_span,
-                            },
-                            span: outer_span,
-                        });
+                        }));
                     }
+                }
+                // 声明**后**要插的语句（MSAN poison）。
+                //
+                // 没有这一步，`__msan_check_load_N` 永远看不到 poison 位
+                // （shadow 默认全 0），`-fsanitize=memory` 就只是空转调用。
+                // 有初始化器的变量不打：随后的 store 会把它解开；
+                // static/TLS 的初值由 .data/.bss 保证；VLA 的大小是运行期
+                // 表达式，且已由上面的 vla-bound 通道处理。
+                let mut after: Vec<BlockItem> = Vec::new();
+                if flags.msan
+                    && !v.is_static
+                    && !v.is_extern
+                    && !v.is_thread_local
+                    && v.init.is_none()
+                    && !matches!(v.ty, Type::Array(_, ArraySize::Var(_)))
+                    && v.ty.size() > 0
+                {
+                    ctx.msan_poisoned.insert(v.name.name.to_string());
+                    after.push(BlockItem::Stmt(Stmt::Expr {
+                        e: msan_poison_call(&v.name, &v.ty, &item_span),
+                        span: item_span.clone(),
+                    }));
+                }
+                // 注意这里**不能**用 `return` 提前跳过：那会结束整个
+                // `instrument_block`，把同一个块里声明之后的语句全部漏掉
+                // （实测：`int *p = …; return *p;` 的对齐/越界检查全没了）。
+                if !before.is_empty() || !after.is_empty() {
+                    // 到此不再借用 v，item 可整体替换成 `{ before…, 原声明, after… }`。
+                    let original = std::mem::replace(
+                        item,
+                        BlockItem::Stmt(Stmt::Expr {
+                            e: Expr::Int {
+                                v: 0,
+                                span: item_span.clone(),
+                                ty: Type::Int,
+                            },
+                            span: item_span.clone(),
+                        }),
+                    );
+                    let mut items = before;
+                    items.push(original);
+                    items.extend(after);
+                    *item = BlockItem::Stmt(Stmt::Block {
+                        b: Block {
+                            items,
+                            span: item_span.clone(),
+                        },
+                        span: item_span,
+                    });
                 }
             },
             BlockItem::Decl(_) => {},
@@ -1382,8 +1413,31 @@ fn instrument_expr(
             ctx.addr_of_depth -= 1;
             ExprKind::Trivial
         },
-        Expr::Ident { .. }
-        | Expr::Int { .. }
+        Expr::Ident { .. } => {
+            // MSAN: 被 poison 过的局部变量，读取处也要检查。
+            //
+            // dcc 的 load 检查原本只挂在 `*p` / `a[i]` / `p->m` 上，像
+            // `return x;` 这种普通变量读取一条都不发 —— 于是 poison 了也
+            // 没人查。这里只对登记过 poison 的名字补检查（不是每个读取都塞
+            // 一次调用），数组/函数名和取址语境跳过。
+            if flags.needs_msan_check() && ctx.addr_of_depth == 0 {
+                let (nm, ty_c) = match expr {
+                    Expr::Ident { name, ty, .. } => (name.name.to_string(), ty.clone()),
+                    _ => unreachable!("Expr::Ident 分支内必然是 Ident"),
+                };
+                let sz = ty_c.size();
+                if ctx.msan_poisoned.contains(&nm)
+                    && matches!(sz, 1 | 2 | 4 | 8 | 16)
+                    && !matches!(ty_c, Type::Array(..))
+                {
+                    let sp = expr.span().clone();
+                    let wrapped = wrap_with_msan_load_check(expr, sz, &sp);
+                    *expr = wrapped;
+                }
+            }
+            ExprKind::Trivial
+        },
+        Expr::Int { .. }
         | Expr::Char { .. }
         | Expr::Float { .. }
         | Expr::ComplexLit { .. }
@@ -1575,7 +1629,28 @@ fn instrument_expr(
                 }
             }
         },
-        ExprKind::Assign(None) => {},
+        ExprKind::Assign(None) => {
+            // MSAN: 直接赋值给局部变量 = 初始化，解开 poison。
+            // `check_store_N` 的运行时语义就是 unpoison，所以这里只是把调用
+            // 补到「左值是 Ident」这条原本没有 store 检查的路径上；否则
+            // `int x; x = 7; return x;` 会一直带着声明处的 poison 误报。
+            if flags.needs_msan_check() {
+                if let Expr::Assign { l, .. } = expr {
+                    if let Expr::Ident { name, ty, .. } = l.as_ref() {
+                        let nm = name.name.to_string();
+                        let sz = ty.size();
+                        if ctx.msan_poisoned.contains(&nm)
+                            && matches!(sz, 1 | 2 | 4 | 8 | 16)
+                            && !matches!(ty, Type::Array(..))
+                        {
+                            let lhs = l.as_ref().clone();
+                            let wrapped = wrap_with_msan_store_check(&lhs, expr, sz, &span);
+                            *expr = wrapped;
+                        }
+                    }
+                }
+            }
+        },
         ExprKind::IncDec(Some(check_kind), lhs) => {
             // 对 ++/-- 内存目标 (Deref/Index/ArrowMember) 补 store 检查:
             // 用插桩前 lvalue 的地址作入参, 检查在自增/自减求值前执行。
@@ -2678,6 +2753,10 @@ fn instrument_store_target(
             instrument_expr(expr, flags, ctx, guard_var, guard_base);
         },
         Expr::Cast { e, .. } => instrument_store_target(e, flags, ctx, guard_var, guard_base),
+        // 直接变量左值（`x = v`）：这是**写**，不是读。若走下面的 `other` 分支，
+        // MSAN 的 Ident 读取检查会把左值包成 `(check_load(&x), x)`，于是
+        // 赋值前先读一遍 poison 变量 —— 未初始化的 `x = 7` 反而误报。
+        Expr::Ident { .. } => {},
         other => instrument_expr(other, flags, ctx, guard_var, guard_base),
     }
 }
@@ -3454,6 +3533,45 @@ fn msan_check_fn_name(sz: usize, is_store: bool) -> String {
         "__msan_check_load_"
     };
     format!("{}{}", prefix, sz)
+}
+
+/// 生成 `__msan_poison(&var, sizeof var)`：把刚声明的自动变量标成未初始化。
+///
+/// 没有这一步，`check_load_*` 永远看不到 poison 位（shadow 默认全 0），
+/// `-fsanitize=memory` 就只是插了一堆空转调用。
+fn msan_poison_call(name: &Ident, ty: &Type, span: &Span) -> Expr {
+    let addr = Expr::AddrOf {
+        e: Box::new(Expr::Ident {
+            name: name.clone(),
+            span: span.clone(),
+            ty: ty.clone(),
+        }),
+        span: span.clone(),
+        ty: Type::Ptr(TyBox::new(ty.clone().into())),
+    };
+    let size = Expr::SizeofTy {
+        ty: ty.clone(),
+        span: span.clone(),
+    };
+    Expr::Call {
+        callee: Box::new(Expr::Ident {
+            name: Ident {
+                name: "__msan_poison".into(),
+                span: span.clone(),
+            },
+            span: span.clone(),
+            ty: Type::Func(
+                TyBox::new(Type::Void.into()),
+                vec![
+                    Type::Ptr(TyBox::new(Type::Void.into())).into(),
+                    Type::ULong.into(),
+                ],
+            ),
+        }),
+        args: vec![addr, size],
+        span: span.clone(),
+        ty: Type::Void,
+    }
 }
 
 // DFSan (DataFlowSanitizer) helpers

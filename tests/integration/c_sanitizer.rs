@@ -2419,3 +2419,62 @@ int main(void){ struct L a; a.n = 6; bump(&a); printf(\"%d\\n\", sink); return s
     );
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "6");
 }
+
+/// `-fsanitize=memory` 的端到端：未初始化读必须被运行时抓住，已初始化的读不能误报。
+///
+/// runtime 由测试自己用宿主 cc 编到临时文件并设 `DCC_MSAN_RUNTIME`，因此不依赖
+/// 仓库里是否已经 `make` 过 `lib/dcc_msan_runtime.o`（CI 是全新检出）。
+#[test]
+fn msan_runtime_reports_uninitialized_read() {
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    let rt = std::path::Path::new(manifest)
+        .join("target")
+        .join(format!("dcc_msan_runtime-{}.o", std::process::id()));
+    let rt_src = std::path::Path::new(manifest).join("src/runtime/dcc_msan_runtime.c");
+    let cc = std::env::var("HOST_CC").unwrap_or_else(|_| "gcc".to_string());
+    let built = Command::new(&cc)
+        .arg("-O2")
+        .arg("-c")
+        .arg("-o")
+        .arg(&rt)
+        .arg(&rt_src)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    assert!(built, "用 {cc} 构建 MSan runtime 失败");
+    // 旋钮随子进程下发，不用 std::env::set_var（会污染并发的同进程用例，
+    // src/env_hygiene_tests.rs 会点名）。
+    let rt_str = rt.to_str().expect("runtime path is UTF-8");
+    let envs: &[(&str, &str)] = &[("DCC_MSAN_RUNTIME", rt_str)];
+
+    let (_, run, log, exe) = run_sanitized_binary_env(
+        "msan-uninit",
+        "int main(void){int x; return x;}\n",
+        &["-fsanitize=memory"],
+        envs,
+    );
+    assert_runtime_fails_with(&run, &log, &["use-of-uninitialized-value"]);
+    let _ = fs::remove_file(&exe);
+
+    // 有初始化器的变量不能被声明处的 poison 误伤。
+    let (_, run_ok, log_ok, exe_ok) = run_sanitized_binary_env(
+        "msan-init",
+        "int main(void){int x=5; return x;}\n",
+        &["-fsanitize=memory"],
+        envs,
+    );
+    assert_exit_code(&run_ok, 5, &log_ok);
+    let _ = fs::remove_file(&exe_ok);
+
+    // 先声明、后赋值同样是已初始化。
+    let (_, run_wr, log_wr, exe_wr) = run_sanitized_binary_env(
+        "msan-write-then-read",
+        "int main(void){int x; x = 7; return x;}\n",
+        &["-fsanitize=memory"],
+        envs,
+    );
+    assert_exit_code(&run_wr, 7, &log_wr);
+    let _ = fs::remove_file(&exe_wr);
+
+    let _ = fs::remove_file(&rt);
+}

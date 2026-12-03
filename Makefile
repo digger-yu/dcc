@@ -1,5 +1,5 @@
 .PHONY: all build test test-all opt-eq golden-cross bootstrap kernel-full-build \
-         kernel-full-check clean-cache torture-setup torture hooks \
+         kernel-full-check clean-cache torture-setup torture hooks msan-runtime \
          gcc-dg gcc-dg-1 gcc-dg-2 gcc-dg-3 gcc-dg-4 gcc-dg-5 gcc-dg-6 gcc-dg-7 gcc-dg-8
 
 DCC_REPO ?= $(CURDIR)
@@ -10,7 +10,18 @@ LOG ?= $(DCC_REPO)/build.log
 
 all: build test-all kernel-full-build
 
-build:
+# dcc 自带的 MemorySanitizer 运行时。`-fsanitize=memory` 发射的是自有 ABI
+# （__msan_check_load_N / __msan_poison …），宿主 cc 没有可链接的库，driver
+# 按 $DCC_MSAN_RUNTIME → <dcc 同级>/lib/ → <dcc 上级>/lib/ → 源码树 lib/ 查找。
+# 与 build 一起产出，避免「编译能过、链接报 undefined reference」。
+MSAN_RT := $(DCC_REPO)/lib/dcc_msan_runtime.o
+
+$(MSAN_RT): src/runtime/dcc_msan_runtime.c scripts/build_msan_runtime.sh
+	bash scripts/build_msan_runtime.sh "$(MSAN_RT)"
+
+msan-runtime: $(MSAN_RT)
+
+build: $(MSAN_RT)
 	cargo build --release
 
 # Tier 0 权威清单见 tests/README.md 第 1.1 节，四条缺一即 Tier 0 不成立：

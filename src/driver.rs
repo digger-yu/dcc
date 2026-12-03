@@ -3768,8 +3768,69 @@ fn sanitizer_link_deps(cfg: &Config) -> (Vec<String>, Vec<String>, Vec<String>) 
     if cfg.sanitizers.fuzzer {
         add_unique_string(&mut cc_flags, "-fsanitize=fuzzer");
     }
+    if cfg.sanitizers.msan {
+        // MSan 没有可链接的系统库：gcc 不实现它，clang 的 `libclang_rt.msan` 用的是
+        // 「IR 层直接访 shadow + `__msan_warning`」，而 dcc 发射的是
+        // `__msan_check_load_N` / `__msan_poison` 这一套自有 ABI。所以符号
+        // 只能由自带 runtime（`src/runtime/dcc_msan_runtime.c`）提供，这里
+        // 只登记允许未定义集，目标文件由 `host_sanitizer_flags` 追加到命令行。
+        add_runtime_dep(
+            &mut libs,
+            &mut cc_flags,
+            &mut undefs,
+            None,
+            &[
+                "__msan_init",
+                "__msan_func_entry",
+                "__msan_poison",
+                "__msan_unpoison",
+                "__msan_check_load_1",
+                "__msan_check_load_2",
+                "__msan_check_load_4",
+                "__msan_check_load_8",
+                "__msan_check_load_16",
+                "__msan_check_store_1",
+                "__msan_check_store_2",
+                "__msan_check_store_4",
+                "__msan_check_store_8",
+                "__msan_check_store_16",
+            ],
+            None,
+        );
+    }
 
     (cc_flags, libs, undefs)
+}
+
+/// 定位 dcc 自带的 MSan runtime 目标文件（`dcc_msan_runtime.o`）。
+///
+/// 查找顺序：`$DCC_MSAN_RUNTIME` → 与 dcc 可执行文件同级的 `lib/` →
+/// 其上级目录的 `lib/` → 源码树 `$CARGO_MANIFEST_DIR/lib/`。
+/// 用目标文件而不是静态库，是因为它必须和 `-l` 的顺序无关地进链接
+/// （宿主 cc 也会把 `.o` 当输入），且不需要 `-L`。
+fn msan_runtime_object() -> Option<std::path::PathBuf> {
+    const NAME: &str = "dcc_msan_runtime.o";
+    if let Some(v) = std::env::var_os("DCC_MSAN_RUNTIME") {
+        let p = std::path::PathBuf::from(v);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let mut cands: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            cands.push(dir.join("lib").join(NAME));
+            if let Some(up) = dir.parent() {
+                cands.push(up.join("lib").join(NAME));
+            }
+        }
+    }
+    cands.push(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("lib")
+            .join(NAME),
+    );
+    cands.into_iter().find(|p| p.is_file())
 }
 
 fn push_sanitizer_link_deps(
@@ -3799,6 +3860,19 @@ fn host_sanitizer_flags(cfg: &Config) -> Vec<String> {
     if flags.iter().any(|f| f.starts_with("-fsanitize=")) {
         if let Some(b) = sanitizer_runtime_b_dir() {
             add_unique_string(&mut flags, b);
+        }
+    }
+    // MSan 的 runtime 不是 `-l<lib>`，而是自带目标文件：直接作为链接输入。
+    // 找不到时仍继续链接（让 E0202 把具体缺失符号报出来），但要先说明原因，
+    // 否则用户会以为是 dcc 的插桩坏了。
+    if cfg.sanitizers.msan {
+        match msan_runtime_object() {
+            Some(p) => add_unique_string(&mut flags, p.display().to_string()),
+            None => eprintln!(
+                "dcc: warning: -fsanitize=memory 需要自带 runtime \
+                 （lib/dcc_msan_runtime.o），未找到会报 undefined reference；\
+                 先跑 scripts/build_msan_runtime.sh 或设 DCC_MSAN_RUNTIME"
+            ),
         }
     }
     flags

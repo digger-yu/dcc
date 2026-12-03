@@ -804,7 +804,21 @@ pub(crate) fn run_sanitized_binary(
     source: &str,
     flags: &[&str],
 ) -> (std::process::Output, std::process::Output, String, std::path::PathBuf) {
-    let (compile, exe_path) = run_compile_and_run_flags(name, source, flags);
+    run_sanitized_binary_env(name, source, flags, &[])
+}
+
+/// 同上，但把环境变量下发给 dcc 子进程（`DCC_MSAN_RUNTIME` 这类旋钮）。
+///
+/// 为什么不在这里用 `std::env::set_var`：本套件跑在同一个 `cargo test` 进程里，
+/// 改进程环境会污染并发用例，`src/env_hygiene_tests.rs` 会直接点名。
+#[cfg(unix)]
+pub(crate) fn run_sanitized_binary_env(
+    name: &str,
+    source: &str,
+    flags: &[&str],
+    envs: &[(&str, &str)],
+) -> (std::process::Output, std::process::Output, String, std::path::PathBuf) {
+    let (compile, exe_path) = run_compile_and_run_env(name, source, flags, envs);
     assert!(
         compile.status.success(),
         "dcc should compile {name}: {}",
