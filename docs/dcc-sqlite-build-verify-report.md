@@ -6,22 +6,22 @@ dcc builds the SQLite 3.53.4 amalgamation (`shell.c` + `sqlite3.c`) and the
 3.54.0 88-unit `testfixture` source tree at `-O0`…`-O3`, and both run. The
 **official TCL suite (`test/quick.test`, 618 691 tests) completes at all four
 levels** with `5 errors out of 618 691 tests` — the same five names that fail
-under the gcc baseline (第 4.1 节) — `RESULT: PASS`, no new failure at any level.
+under the gcc baseline (Section 4.1) — `RESULT: PASS`, no new failure at any level.
 **Nineteen complete upstream test files (2 302 tests)** also pass end to end
 with byte-identical result lines at all four levels: `select1..5` (470), twelve
 `mmap`/`wal`/`where`/`join`/`index` files (1 606) and `session1`/`session3`
 (226, from a fixture rebuilt with `SQLITE_ENABLE_SESSION` — the stock
-`testfixture` skips the whole family, 第 4.2 节); the upstream workload
+`testfixture` skips the whole family, Section 4.2); the upstream workload
 (`speedtest1 --verify`) produces **the same query-result content hash as gcc at
 all four levels**, and `rtree`/`json`/`star` — which `--verify` cannot score —
 get an equivalent non-`--verify` criterion (identical step sequence, identical
-`.dump` content hash, `integrity_check = ok`; 第 4.2 节). The tree-scale sweep
-covers 1 121 of 1 183 `test/*.test` files at `-O2`, reproduced at `-O3` (第 4.3 节).
+`.dump` content hash, `integrity_check = ok`; Section 4.2). The tree-scale sweep
+covers 1 121 of 1 183 `test/*.test` files at `-O2`, reproduced at `-O3` (Section 4.3).
 The defects these suites exposed — ten in total, nine miscompiles (two of them
 only became reachable once the earlier ones were fixed) plus one ASan-only
 codegen defect — are all fixed and each now has a regression case; what remains
-unverified is listed in 第 6 节 and is a boundary of *coverage*, not a known
-break. Runtime performance is measured separately in 第 5 节 and is **not** part
+unverified is listed in Section 6 and is a boundary of *coverage*, not a known
+break. Runtime performance is measured separately in Section 5 and is **not** part
 of this correctness verdict. Lua results are recorded separately in
 `docs/dcc-lua-build-verify-report.md`.
 
@@ -33,7 +33,7 @@ of this correctness verdict. Lua results are recorded separately in
 |---|---|
 | dcc | this repository `90b0370c` plus the working-tree changes (`-shared` / `--whole-archive` in `src/cli.rs`, `src/driver.rs`, `src/link/host_ld.rs`; frame-depth scan in `src/codegen/x86_64/emit/func_setup.rs`), `cargo build --release` → `target/release/dcc`, `sha256 = c8b7bc82…` |
 
-| SQLite | 3.53.4 amalgamation (`~/sqlite`, `sqlite3.c` + `shell.c`) for 第 3.2 节/第 5 节; 3.54.0 **source tree** (`~/sqlite-src-3540000`, from `scripts/setup_sqlite_suite.sh`) for the upstream suite |
+| SQLite | 3.53.4 amalgamation (`~/sqlite`, `sqlite3.c` + `shell.c`) for Sections 3 and 5; 3.54.0 **source tree** (`~/sqlite-src-3540000`, from `scripts/setup_sqlite_suite.sh`) for the upstream suite |
 | SQLite tests | `test/quick.test` in that tree (1196 `.test` files, 618 691 test cases); needs `tcl8.6-dev` |
 
 | Host | Linux x86-64, 4 cores; reference compiler `gcc 13.3.0` |
@@ -47,7 +47,7 @@ The SQLite recipes pass exactly one `-O` flag per invocation (amalgamation and
 level; the integration test `repeated_opt_flag_last_wins`
 (`tests/integration/glue_misc.rs`) also asserts `-O0` and `-O2` are
 byte-different. All four levels compiled and linked successfully in the runs
-below (第 4 节), so they are four distinct compiler settings.
+below (Section 4), so they are four distinct compiler settings.
 
 ## 3. Build commands
 
@@ -80,13 +80,13 @@ Re-run 2026-11-12 (compiler `90b0370c` + the working-tree changes, `sha256 = c8b
 | Check | `-O0` | `-O1` | `-O2` | `-O3` |
 |---|---|---|---|---|
 | SQLite 3.54.0 `testfixture` compile+link | OK | OK | OK | OK |
-| SQLite `test/quick.test` (第 4.1 节) | completes, 0 new vs baseline | completes, 0 new vs baseline | completes, 0 new vs baseline | completes, 0 new vs baseline |
+| SQLite `test/quick.test` (Section 4.1) | completes, 0 new vs baseline | completes, 0 new vs baseline | completes, 0 new vs baseline | completes, 0 new vs baseline |
 | SQLite 3.53.4 amalgamation compile+link + smoke query | OK | OK | OK | OK |
-| SQLite `select1..5.test` — 470 tests (第 4.2 节) | 470/470, result lines identical | 470/470, identical | 470/470, identical | 470/470, identical |
-| SQLite family samples — 1 606 tests (第 4.2 节) | 1 606/1 606, result lines identical | 1 606/1 606, identical | 1 606/1 606, identical | 1 606/1 606, identical |
-| SQLite `session1`+`session3` — 226 tests (第 4.2 节) | 226/226, identical | 226/226, identical | 226/226, identical | 226/226, identical |
-| SQLite `speedtest1` `rtree`/`json`/`star` — steps + `.dump` hash (第 4.2 节) | = gcc | = gcc | = gcc | = gcc |
-| SQLite `speedtest1 --verify` content hash (第 4.2 节) | = gcc | = gcc | = gcc | = gcc |
+| SQLite `select1..5.test` — 470 tests (Section 4.2) | 470/470, result lines identical | 470/470, identical | 470/470, identical | 470/470, identical |
+| SQLite family samples — 1 606 tests (Section 4.2) | 1 606/1 606, result lines identical | 1 606/1 606, identical | 1 606/1 606, identical | 1 606/1 606, identical |
+| SQLite `session1`+`session3` — 226 tests (Section 4.2) | 226/226, identical | 226/226, identical | 226/226, identical | 226/226, identical |
+| SQLite `speedtest1` `rtree`/`json`/`star` — steps + `.dump` hash (Section 4.2) | = gcc | = gcc | = gcc | = gcc |
+| SQLite `speedtest1 --verify` content hash (Section 4.2) | = gcc | = gcc | = gcc | = gcc |
 
 ### 4.1 SQLite official TCL suite (`test/quick.test`)
 
@@ -128,7 +128,7 @@ Readings:
   | ASan store check received the address left in `%rax` instead of `&lhs` | `-fsanitize=address` miscompiles (was the `#[ignore]`d case) | fixed |
   | read of `[NULL+0x50]` inside `sqlite3VdbeExec` | `-O2`/`-O3` abort at `join3-1.34`, i.e. after ~250k report lines | fixed |
   | LICM hoisted a member read whose subscript is recomputed every iteration (`aQ[iMid].iFirst`) | `-O2`/`-O3` abort at `qrf01-1.10` after **396 363** report lines, wild address read inside `sqlite3_qrf_wcwidth()` | fixed |
-  | frame `temp_slots` scanned no `switch` body, so `max_expr_depth` stayed at its floor and a spilled temporary overwrote a parameter slot | the 第 4.2 节 workload: `speedtest1 --testset orm` `rc=139` at step 110 at every level (`sqlite3VdbeSerialGet` read address `0x100`) | fixed |
+  | frame `temp_slots` scanned no `switch` body, so `max_expr_depth` stayed at its floor and a spilled temporary overwrote a parameter slot | the Section 4.2 workload: `speedtest1 --testset orm` `rc=139` at step 110 at every level (`sqlite3VdbeSerialGet` read address `0x100`) | fixed |
 
   H was *not* a read-side defect: `-O2` mis-booked `MASKBIT(i)` = `((Bitmask)1) << i` as a
   32-bit shift, so `WhereLoop.maskSelf` came back `0xffffffff80000000` for cursor 31 and `0`
@@ -142,7 +142,7 @@ Readings:
   `index6-1.11`, so the off-arm is not a valid baseline (and the same verdict on
   `run_ssa_passes` on the big window is what hid H for a day).
 
-* All four levels now reach the suite's own summary line (第 4.1 节). What used to be the
+* All four levels now reach the suite's own summary line (Section 4.1). What used to be the
   finding — “everything past the `-O2`/`-O3` abort point is unverified” — is closed by
   defect H (a 64-bit shift mis-booked as 32-bit, which made the query planner emit
   a byte code that never opened the last cursor) and defect I (LICM hoisting a
@@ -161,7 +161,7 @@ Readings:
 
 ### 4.2 SQLite: whole test files and a workload content hash
 
-第 4.1 节 cannot answer two questions, because its criterion is the *set of failing test
+Section 4.1 cannot answer two questions, because its criterion is the *set of failing test
 names*: does an individual upstream `.test` file pass **end to end**, and does a whole
 workload produce the **same query results** as gcc? `scripts/check_sqlite_verify.sh`
 answers both at all four levels: the per-file result lines are compared byte for byte
@@ -193,7 +193,7 @@ Criteria and readings:
 * Twelve more complete upstream files with the same criterion, **1 606 tests**:
   `mmap1` 85, `mmap2` 153, `mmap3` 9, `wal2` 266, `wal3` 490, `wal9` 9, `where2` 107,
   `where3` 106, `join` 199, `join5` 53, `index` 121, `index2` 8. The first six are the
-  `mmap`/`wal` families (`quick.test` does include them, 第 7 节); the last six are the grouped
+  `mmap`/`wal` families (`quick.test` does include them, Section 7); the last six are the grouped
   `where`/`join`/`index` samples. All 48 file×level combinations are identical, `0 errors`
   each.
 * `ext/session` gets its own fixture, because the official one cannot run it: the
@@ -225,16 +225,16 @@ Criteria and readings:
   directory) and then runs it; there is no "skipped level" path left in the script. The
   four columns above come from one run in which all four object sets were built on
   demand, and the session fixture recompiled its four TUs per level.
-* Wall-clock in that log is not a benchmark; 第 5 节 is.
+* Wall-clock in that log is not a benchmark; Section 5 is.
 
 ### 4.3 All 1 183 executable test files
 
-第 4.2 节 compares nineteen files. The remaining 1 177 were covered only by `quick.test`'s
-failing-name set (第 4.1 节). `scripts/check_sqlite_allfiles.sh` closes that gap: every
+Section 4.2 compares nineteen files. The remaining 1 177 were covered only by `quick.test`'s
+failing-name set (Section 4.1). `scripts/check_sqlite_allfiles.sh` closes that gap: every
 `test/*.test` except the 13 runner files (`all`, `quick`, `veryquick`, `full`,
 `extraquick`, `permutations`, `memleak`, `soak`, `fts3`, `mallocAll`, `rtree`, `session`,
 `rbu` — the same exclusion table `alltests` uses) runs as **its own process** against the
-gcc `-O2` fixture and the matching dcc fixture, with 第 4.2 节's criterion applied per file:
+gcc `-O2` fixture and the matching dcc fixture, with Section 4.2's criterion applied per file:
 `rc=0`, `0 errors out of N tests` on both sides with the same `N`, and identical result
 lines.
 
@@ -252,7 +252,7 @@ Nothing is compared raw. Four rules were each forced by a measured case:
   `finish_test` counts itself ⇒ those files are **NO-CAP**, not passes. The first version
   of the script would have reported 174 files green without executing one assertion.
 
-Readings (`sha256(dcc) = c8b7bc…ee00a`, the 第 4.2 节 binary; the `-O2` sweep takes 2 893 s):
+Readings (`sha256(dcc) = c8b7bc…ee00a`, the binary used in Section 4.2; the `-O2` sweep takes 2 893 s):
 
 | sweep | files | ran real cases | summed `N` | identical | unstable (both sides) | not judgeable | no case |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -277,7 +277,7 @@ Readings (`sha256(dcc) = c8b7bc…ee00a`, the 第 4.2 节 binary; the `-O2` swee
   and `writecrash` — the last is slow, not broken: with `FILE_TIMEOUT=900` gcc needs
   365.16 s and dcc 364.70 s, both close with `0 errors out of 989 tests` and identical
   lines. The ninth, `zipfile`, fails 1 of 146 cases under gcc as well (the zlib case in
-  第 7 节).
+  Section 7).
 * The 174 no-case files are the real hole: 95 `fts*` (the official recipe defines no
   `SQLITE_ENABLE_FTS3`), 11 `shell*` (no `sqlite3` shell is built in that tree; the wide
   sweep skips these), and 68 that need `stat4`, `snapshot`, `unlock_notify`, `scanstatus`,
@@ -321,7 +321,7 @@ Readings (`sha256(dcc) = c8b7bc…ee00a`, the 第 4.2 节 binary; the `-O2` swee
 
 Clean rebuild per level on an otherwise idle 4-core host, `bash`'s `EPOCHREALTIME`.
 The SQLite workload is the upstream **`speedtest1`** (testset `main,cte,orm,fp`, same
-`--verify` run as 第 4.2 节): it is both the load and its own correctness criterion.
+`--verify` run as Section 4.2): it is both the load and its own correctness criterion.
 
 | Workload | gcc -O2 | gcc -O3 | dcc -O0 | dcc -O1 | dcc -O2 | dcc -O3 |
 |---|---|---|---|---|---|---|
@@ -329,7 +329,7 @@ The SQLite workload is the upstream **`speedtest1`** (testset `main,cte,orm,fp`,
 
 `—` = not measured: the SQLite arm of `bench_lua_sqlite.sh` times only `-O2`
 and `-O3`; its `-O0`/`-O1` behaviour is covered by `check_sqlite_verify.sh`
-below and by the four-level suites in 第 4 节. The Lua row is in
+below and by the four-level suites in Section 4. The Lua row is in
 `docs/dcc-lua-build-verify-report.md`.
 
 `-O3` buys dcc nothing on `speedtest1` (15 685 ms vs 15 919 ms, within noise),
@@ -362,17 +362,17 @@ done
 bash ~/dcc/scripts/setup_sqlite_suite.sh
 LEVELS="0 1 2 3" TEST_TIMEOUT_S=5400 bash ~/dcc/scripts/check_sqlite_suite.sh
 
-# 3. SQLite: complete test files + workload content hash (第 4.2 节)
+# 3. SQLite: complete test files + workload content hash (Section 4.2)
 #     Builds any missing -O1/-O3 object set itself (BUILD_ONLY), never skips a level;
 #     expect RESULT: PASS and the same sha256(dcc) at the top and bottom of summary.txt.
 LEVELS="0 1 2 3" bash ~/dcc/scripts/check_sqlite_verify.sh
 
-# 4. SQLite: every executable test file, one process per file (第 4.3 节)
+# 4. SQLite: every executable test file, one process per file (Section 4.3)
 #     1 183 files, ~48 min at -O2; expect RESULT: PASS, and NO-CAP only for files whose
 #     ifcapable gate is off (listed by verdict in results.tsv, not counted as passes).
 LEVELS="2" bash ~/dcc/scripts/check_sqlite_allfiles.sh
 
-# 5. 第 4.3 节's wide-feature fixture: recovers the ifcapable-off files (FTS3/4, STAT4, …)
+# 5. Section 4.3's wide-feature fixture: recovers the ifcapable-off files (FTS3/4, STAT4, …)
 #     Recompiles the 10 of 88 TUs whose text mentions a capability macro, then reruns
 #     the NO-CAP list from step 4 against the new pair of fixtures.
 OUT=/tmp/sqlite_wide bash ~/dcc/scripts/build_sqlite_wide_fixture.sh
@@ -381,37 +381,37 @@ FILES=$(awk -F'\t' '$5=="NO-CAP"{printf "%s ", $2}' /tmp/sqlite_allfiles/results
 SQ_RUN=/tmp/sqlite_wide/run OUT=/tmp/sqlite_allfiles_wide FILES="$FILES" \
     FILE_TIMEOUT=300 bash ~/dcc/scripts/check_sqlite_allfiles.sh
 
-# 5. Performance (第 5 节)
+# 5. Performance (Section 5)
 ITERATIONS=5 bash ~/dcc/scripts/bench_lua_sqlite.sh
 ```
 
 ## 7. What is not verified
 
 The list below is a boundary of **coverage** or of *evidence scope*, not a known break;
-第 4.1 节, 第 4.2 节 and 第 4.3 节 give the evidence for everything that *has* run. The final bullets
+Sections 4.1, 4.2 and 4.3 give the evidence for everything that *has* run. The final bullets
 record defects these runs did find — all fixed and pinned by regression cases.
 
 - **1 121 of the tree's 1 183 executable `test/*.test` files** (all but the 13 runners) are
-  executed as complete files at `-O2` with gcc's result lines (第 4.3 节): 1 000 under the
+  executed as complete files at `-O2` with gcc's result lines (Section 4.3): 1 000 under the
   official recipe — 998 identical, 2 unstable with gcc against itself — and 121 more under
   a wide-feature fixture that turns `fts*`/`analyze*`/`snapshot*` on. That is 1 327 745
   counted tests, plus `ext/session`'s 42 files (17 973). The 62 that remain are 53
   feature-off files (`ifcapable` stops them before the first assertion) and 9 that stop
-  without a summary line under gcc as well; 第 4.3 节 names both sets and the reason for each.
-  第 4.2 节's nineteen-file, 2 302-test block stays as the four-level byte-for-byte subset.
+  without a summary line under gcc as well; Section 4.3 names both sets and the reason for each.
+  Section 4.2's nineteen-file, 2 302-test block stays as the four-level byte-for-byte subset.
 - `quick.test` is **not** a blanket exclusion of the family tests: its
   `permutations.test` list `allquicktests` *includes* `mmap1..3`, `wal2`, `wal3` and
-  `wal9` (they are inside the 618 691 count), and 第 4.2 节 runs all six end to end. What it
+  `wal9` (they are inside the 618 691 count), and Section 4.2 runs all six end to end. What it
   *does* exclude are individual heavy files — `mmap4`, `walcrash*`, `walslow`,
   `walprotocol`, `walthread`, `sessionbig*`, `sessionB` — and none of those is run here.
 - `ext/session` is a separate story: the official `testfixture` is built without
   `SQLITE_ENABLE_SESSION`/`SQLITE_ENABLE_PREUPDATE_HOOK` (`main.mk` gives those only to
   the shell's `SHELL_OPT`), so `session1..9` stop at `ifcapable !session` without
-  executing a case — under gcc as well. 第 4.2 节 rebuilds the four TUs that carry the switch
-  and runs two of the nine as complete files at four levels; 第 4.3 节 later runs all 44
+  executing a case — under gcc as well. Section 4.2 rebuilds the four TUs that carry the switch
+  and runs two of the nine as complete files at four levels; Section 4.3 later runs all 44
   `ext/session/*.test` files with that fixture: 42 execute real cases (17 973 tests,
   identical lines), `changesetfuzz1`/`sessiondiff` stop at `ifcapable`.
-- `speedtest1`'s `rtree`/`json`/`star` testsets carry only the weaker 第 4.2 节 criterion
+- `speedtest1`'s `rtree`/`json`/`star` testsets carry only the weaker Section 4.2 criterion
   (identical step sequence, identical final-database `.dump` hash, `integrity_check =
   ok`, `--size 10`). `--verify` cannot score them: `json`/`star` print the empty hash and
   `rtree` does not finish even under gcc. Final-content equality is not the per-query
@@ -429,10 +429,10 @@ record defects these runs did find — all fixed and pinned by regression cases.
   loop because the member-read branch of the invariance test never looked at the subscript,
   so `sqlite3_qrf_wcwidth()` indexed with an uninitialized slot (case
   `licm_does_not_hoist_over_loop_variant_subscript`).
-- The frame-depth defect the 第 4.2 节 workload found is **fixed**: `max_expr_depth` never
+- The frame-depth defect the Section 4.2 workload found is **fixed**: `max_expr_depth` never
   walked `switch` bodies (nor `StmtExpr` / compound-literal initialisers), so
   `temp_slots` stayed at its floor and a spilled temporary overwrote a parameter slot —
-  `speedtest1 --testset orm` died with `rc=139` at step 110 at every level (第 4.1 节's
+  `speedtest1 --testset orm` died with `rc=139` at step 110 at every level (Section 4.1's
   table, case `switch_case_expression_depth_fits_temp_slots`).
 - The ASan-only codegen defect that used to be open here is **fixed**: the store check for a
   member/array-element assignment received the address left in `%rax` by the previous
@@ -445,8 +445,8 @@ record defects these runs did find — all fixed and pinned by regression cases.
   about dcc; `zipfile-25.0` is a host zlib behaviour difference.
 
 - Deep-corpus evidence: the SQLite side is the complete `quick.test` above
-  (all four levels), the complete-file sweeps of 第 4.2 节 and 第 4.3 节
+  (all four levels), the complete-file sweeps of Section 4.2 and Section 4.3
   (1 121 of 1 183 files at `-O2`, reproduced file for file at `-O3`, plus
   `ext/session` and the 19 four-level files), and the upstream `speedtest1`
   workload in four configurations (`main,cte,orm,fp` under `--verify`, plus
-  `rtree`/`json`/`star` without it), whose timing is the 第 5 节 SQLite row.
+  `rtree`/`json`/`star` without it), whose timing is the Section 5 SQLite row.
