@@ -8,6 +8,16 @@ use crate::codegen::x86_64::insn::Insn;
 use crate::codegen::x86_64::{AbiClass, ArgLoc, Codegen};
 use std::collections::HashMap;
 
+/// 「实参直接进寄存器」放宽档的开关（`DCC_CALL_DIRECT=0` 整体关闭）。
+fn call_direct_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_CALL_DIRECT")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
 impl Codegen {
     /// Lower one SysV AMD64 call.  Outgoing stack arguments occupy the lowest
     /// addresses, temporary register staging follows them, and the complete
@@ -416,44 +426,91 @@ impl Codegen {
         // 下面这些判据都满足、且 `direct` 非空时，实参可以直通入参寄存器。
         // 用 `filter` 把「非空」并进同一个判据：先 `is_some()` 再 `expect()` 的
         // 形态会被 clippy 判成多余解包，而这里两个事实本来就是同一条。
-        let leaf_direct = direct.filter(|_| {
-            !has_sret
-                && stack_pieces == 0
-                && fp == 0
-                && locs.iter().enumerate().all(|(i, ls)| {
-                    ls.len() == 1
-                        && matches!(ls[0], ArgLoc::Gp(_))
-                        // `_Bool` 形参必须先归一化成 0/1；这条快路只搬值，
-                        // 所以只要有一个 Bool 实参就退回通用路径。
-                        && !matches!(arg_eff_tys.get(i), Some(Some(Type::Bool)))
-                        && Self::direct_gp_arg(&args[i], &self.homes, &self.auto_homes)
-                        && (matches!(args[i], Expr::String { .. })
-                            || !matches!(
-                                args[i].ty(),
-                                Type::Func(..)
-                                    | Type::Array(..)
-                                    | Type::Struct(..)
-                                    | Type::Union(..)
-                                    | Type::Vector(..)
-                                    | Type::Float
-                                    | Type::Double
-                                    | Type::LongDouble
-                                    | Type::Float128
-                                    | Type::Complex(..)
-                            ))
-                })
-        });
-        if let Some(name) = leaf_direct {
-            // 倒序装载：后装的实参不会用到先装好的入参寄存器（叶子实参只可能
-            // 借用 %rax 当 scratch）。
-            for (arg, ls) in args.iter().zip(locs.iter()).rev() {
-                if let ArgLoc::Gp(r) = ls[0] {
-                    self.gen_expr(arg, r);
+        // 每个实参的装载判据：①「窄档」任意号都安全（只写目的寄存器）；
+        // ②「放宽档」只在前两个入参号（`%rdi/%rsi`）上。
+        //
+        // **混用要靠装载顺序兜住**：放宽档实参的求值会借 `%rdx`/`%rcx` 当 scratch
+        // （`idiv`/`mulq` 的高半、变长移位的 `%cl`、`pick_rhs_stage` 无号可发时的
+        // `push/pop %rdx` —— `sqlite3VdbeIdxRowid` 实测），所以两段装载：
+        //   * 第一段：放宽档（倒序），它们之间只碰 `%rdi/%rsi`；
+        //   * 第二段：窄档（倒序），只写自己的目的号，不会踩上面那一批。
+        // 反过来（窄档先装、放宽档后装）就是 `pop %rdx` 把第 3 个实参冲成 `%r14`
+        // 的那个 bug。
+        let mut arg_ok = true;
+        let mut narrow_flags: Vec<bool> = Vec::with_capacity(args.len());
+        for (i, ls) in locs.iter().enumerate() {
+            let ArgLoc::Gp(r) = *ls.first().unwrap_or(&ArgLoc::Stack(0)) else {
+                arg_ok = false;
+                break;
+            };
+            if ls.len() != 1 || matches!(arg_eff_tys.get(i), Some(Some(Type::Bool))) {
+                arg_ok = false;
+                break;
+            }
+            // ① 旧窄判据：标识符 / 常量 / `&lvalue`。
+            if Self::direct_gp_arg(&args[i], &self.homes, &self.auto_homes)
+                && (matches!(args[i], Expr::String { .. })
+                    || !matches!(
+                        args[i].ty(),
+                        Type::Func(..)
+                            | Type::Array(..)
+                            | Type::Struct(..)
+                            | Type::Union(..)
+                            | Type::Vector(..)
+                            | Type::Float
+                            | Type::Double
+                            | Type::LongDouble
+                            | Type::Float128
+                            | Type::Complex(..)
+                    ))
+            {
+                narrow_flags.push(true);
+                continue;
+            }
+            // ② 放宽档：一般整型/指针标量表达式，只认 `%rdi/%rsi`。
+            if matches!(r, 7 | 6) && call_direct_enabled() && Self::direct_scalar_arg(&args[i]) {
+                narrow_flags.push(false);
+                continue;
+            }
+            arg_ok = false;
+            break;
+        }
+        let leaf_common = !has_sret && stack_pieces == 0 && fp == 0 && arg_ok;
+        let leaf_direct = direct.filter(|_| leaf_common);
+        // 间接调用（`(*fp)(...)` / `p->fn(...)`）同样可以直通：被调表达式**最后**
+        // 才求值进 `%r11`，此前的实参装载不可能踩它；反过来（先算 `%r11`）就不行
+        // —— 实参里的全局访问会走 `emit_global_addr(11, ..)`，正是 `%r11`。
+        // 判据与实参一致：被调式必须是纯标量/指针形状（无调用、无赋值）。
+        let leaf_indirect = (direct.is_none()
+            && leaf_common
+            && call_direct_enabled()
+            && callee
+                .is_some_and(|c| matches!(c.ty(), Type::Ptr(..)) && Self::direct_scalar_arg(c)))
+        .then(|| callee.expect("间接调用必须有被调表达式"));
+        if leaf_direct.is_some() || leaf_indirect.is_some() {
+            // 两段装载（见上）：先放宽档、再窄档，两段各自倒序。
+            for relaxed_pass in [true, false] {
+                for (i, (arg, ls)) in args.iter().zip(locs.iter()).enumerate().rev() {
+                    if narrow_flags.get(i).copied().unwrap_or(true) == relaxed_pass {
+                        continue;
+                    }
+                    if let ArgLoc::Gp(r) = ls[0] {
+                        self.gen_expr(arg, r);
+                    }
                 }
             }
             // SysV：变参被调方读 %al（向量寄存器个数）。只有确知非变参才省。
-            if self.variadic_funcs.get(name).copied() != Some(false) {
+            // 间接调用查不到原型，一律照发。
+            if leaf_direct.is_none()
+                || leaf_direct
+                    .and_then(|name| self.variadic_funcs.get(name))
+                    .copied()
+                    != Some(false)
+            {
                 self.emit_insn(&Insn::raw_with_gas(&[0xB0, 0], "mov $0, %al"));
+            }
+            if let Some(target) = leaf_indirect {
+                self.gen_expr(target, 11);
             }
             // SysV 要求 call 处 rsp 16 对齐。中途未配平的 push（典型：
             // `p->buf = f(x)` 先把左值地址压在栈上）会让 rsp 偏离 8；快路
@@ -464,7 +521,26 @@ impl Codegen {
             if misalign != 0 {
                 self.emit_sub_rsp(misalign);
             }
-            self.emit_direct_call_target(name);
+            match leaf_direct {
+                Some(name) => self.emit_direct_call_target(name),
+                None => {
+                    // 与暂存路径同形的间接调用：内核走 retpoline 蹦床。
+                    if self.target.indirect_branch_thunk_extern {
+                        self.call_label("__x86_indirect_thunk_r11");
+                    } else {
+                        self.emit_insn(&Insn::new(
+                            crate::codegen::x86_64::opcode::X86_64Opcode::Call {
+                                target: crate::codegen::x86_64::opcode::Operand::Reg(
+                                    11,
+                                    crate::codegen::shared::asm_operand::Width::B64,
+                                ),
+                                pending_rel: false,
+                            },
+                            &[],
+                        ));
+                    }
+                },
+            }
             if misalign != 0 {
                 self.emit_add_rsp(misalign);
             }
@@ -1650,6 +1726,111 @@ impl Codegen {
     /// `b` 的入参寄存器（`rsi/rdi/r8/r9` 都在分配池里），装 `b` 就会覆盖还没搬走的
     /// `a`。`homes`/`auto_homes` 是「谁住物理寄存器」的唯一答案，这里直接查它们，
     /// 不再自己猜一套。
+    /// 「一般标量实参直接求值进入参寄存器」的判据（`DCC_CALL_DIRECT=0` 关）。
+    ///
+    /// 只在**前两个入参号**（`%rdi/%rsi`）上使用：`%rdx/%rcx/%r8/%r9` 都当过
+    /// 发射期的 scratch（`pick_rhs_stage` 的暂存号、`Index` 的缩放、`pop %rdx`）。
+    ///
+    /// 形状判据排除「会写入参号 / 会发调用 / 会搬聚合」的子树：
+    /// `Div`/`Mod`（`%rdx`）、`Shl`/`Shr`（`%cl`）、`Mul`（可能走单操作数 `mulq`，
+    /// 写 `%rdx:%rax`）、`Call`（毁全部 caller-saved）、`Assign`/聚合初始化
+    /// （`rep movs` 写 `%rsi/%rdi/%rcx`）。
+    fn direct_scalar_arg(e: &Expr) -> bool {
+        if !matches!(
+            e.ty(),
+            Type::Ptr(..)
+                | Type::Bool
+                | Type::Char
+                | Type::SChar
+                | Type::UChar
+                | Type::Char8
+                | Type::Char16
+                | Type::Char32
+                | Type::Short
+                | Type::UShort
+                | Type::Int
+                | Type::UInt
+                | Type::Long
+                | Type::ULong
+                | Type::LongLong
+                | Type::ULongLong
+                | Type::Enum(..)
+        ) {
+            return false;
+        }
+        fn scan(e: &Expr) -> bool {
+            match e {
+                Expr::Int { .. }
+                | Expr::Char { .. }
+                | Expr::String { .. }
+                | Expr::Ident { .. }
+                | Expr::SizeofTy { .. }
+                | Expr::SizeofExpr { .. }
+                | Expr::AlignofTy { .. }
+                | Expr::AlignofExpr { .. }
+                | Expr::Offsetof { .. } => true,
+                Expr::Binop { op, l, r, .. } => {
+                    // `Div`/`Mod`/`Shl`/`Shr`/`Mul` 会写 `%rdx`（`idiv`/`mulq` 的高半）
+                    // 与 `%cl`（变长移位）—— 但**不写 `%rdi/%rsi`**，而放宽档的目的地
+                    // 恒在这两个号上（混用时全场收敛到它们，见上）。要挡住的只有
+                    // **可能发 libcall** 的形状：`__int128` 的乘除在 x86-64 上是
+                    // `__multi3`/`__divti3`，一次调用就会毁掉已装好的入参号。
+                    let small_int = |t: &Type| {
+                        matches!(
+                            t,
+                            Type::Ptr(..)
+                                | Type::Bool
+                                | Type::Char
+                                | Type::SChar
+                                | Type::UChar
+                                | Type::Char8
+                                | Type::Char16
+                                | Type::Char32
+                                | Type::Short
+                                | Type::UShort
+                                | Type::Int
+                                | Type::UInt
+                                | Type::Long
+                                | Type::ULong
+                                | Type::LongLong
+                                | Type::ULongLong
+                                | Type::Enum(..)
+                        )
+                    };
+                    // `&&` / `||` 是**真值交付**形状：发射器把结果写成 0/1 的
+                    // 方式依赖目的寄存器（`setcc %dl` 之类），直接落进入参号时
+                    // 与「先落 %rax 再转」不等价 —— 实测 `(int)(vi && vd && vl)`
+                    // 在 `-O0` 直通后交出裸的 `vi`（5），gcc 交 0。
+                    if matches!(op, BinOp::AndAnd | BinOp::OrOr) {
+                        return false;
+                    }
+                    let op_ok = if matches!(
+                        op,
+                        BinOp::Div | BinOp::Mod | BinOp::Shl | BinOp::Shr | BinOp::Mul
+                    ) {
+                        small_int(&l.ty()) && small_int(&r.ty())
+                    } else {
+                        true
+                    };
+                    op_ok && scan(l) && scan(r)
+                },
+                // `!x` 与 `&&`/`||` 同族（真值交付），同样不直接落目的号。
+                Expr::Unary { op, e, .. } => !matches!(op, UnOp::Not) && scan(e),
+                Expr::Cast { e, .. }
+                | Expr::AddrOf { e, .. }
+                | Expr::Deref { e, .. }
+                | Expr::Member { expr: e, .. } => scan(e),
+                Expr::Index { arr, idx, .. } => scan(arr) && scan(idx),
+                Expr::Cond {
+                    cond, then_, else_, ..
+                } => scan(cond) && scan(then_) && scan(else_),
+                Expr::Comma { l, r, .. } => scan(l) && scan(r),
+                _ => false,
+            }
+        }
+        scan(e)
+    }
+
     fn direct_gp_arg(
         e: &Expr,
         homes: &HashMap<crate::symbol::Sym, (crate::location::Location, Type)>,
