@@ -2468,6 +2468,16 @@ impl<'a> Parser<'a> {
         )
     }
 
+    /// 条件运算符两臂的「左值转换」中与指针相关的那两条：数组→指向元素的指针、
+    /// 函数指示符→指向函数的指针（C11 6.3.2.1p4）。标量原样返回。
+    fn cond_arm_decay(t: &Type) -> Type {
+        match t {
+            Type::Array(elem, _) => Type::Ptr(elem.clone()),
+            Type::Func(..) => Type::Ptr(TyBox::new(t.clone().into())),
+            _ => t.clone(),
+        }
+    }
+
     /// 该表达式是不是 **空指针常量**（C11 6.2.5p18）：值为 0 的整型常量表达式，以及
     /// 由它转成的指针类型。判据直接取自常量求值，不在这里再推一套常量折叠；
     /// 地址常量（`ConstValue::Addr`）不算「值为 0」。只给 `?:` 的 6.5.15p6 取型规则用。
@@ -20862,6 +20872,15 @@ impl<'a> Parser<'a> {
                     || Self::d1003_void_val(&else_).is_some();
                 let then_ty = then_.ty();
                 let else_ty = else_.ty();
+                // C11 6.3.2.1p4 + 6.5.15p6：两臂先做左值转换 —— 数组名衰变成
+                // 「指向元素的指针」、函数指示符衰变成「指向函数的指针」。漏掉函数
+                // 这一支时 `c ? f : 0`（f 是函数）两臂是 `Func` 与 `int`：空指针常量
+                // 规则匹配不上（只认 `Type::Ptr`），最后落到 `common_real_type` 折成
+                // `int`。`sqlite3.c` 的 `!memDb?pagerStress:0` 就是这样把函数指针截成
+                // 32 位传给 `sqlite3PcacheOpen` 的，写入/VACUUM 路径间接调用即
+                // SIGSEGV（`sqlite3PcacheFetchStress` 跳到 0x555cae48）。
+                let then_ty = Self::cond_arm_decay(&then_ty);
+                let else_ty = Self::cond_arm_decay(&else_ty);
                 // C11 6.5.15p6：一侧是指针、另一侧是**空指针常量**时，结果类型取那个
                 // 指针的类型。这一步必须做：内核的 `__is_constexpr(x)` 就是
                 //     sizeof(int) == sizeof(*(8 ? ((void *)((long)(x) * 0l)) : (int *)8)))

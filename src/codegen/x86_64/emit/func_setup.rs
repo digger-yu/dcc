@@ -161,6 +161,15 @@ impl<'a> ScopedVarAlloc<'a> {
         if self.var_map.contains_key(name.as_str()) {
             return;
         }
+        // 数组对象的地址是**隐式**逸出的：`short a[2]; p = a;` 没有 `&`，
+        // `ast_gvn::addr_escaped_names` 只认 `Expr::AddrOf`，看不到它。若仍让它的格
+        // 进「块内最后引用后回收」，后面嵌套作用域的单槽临时量就会复用同一格，把
+        // `p` 看到的内容改掉。实测 `sqlite3.c:whereLoopAddBtree`：`LogEst aiRowEstPk[2]`
+        // （2×short=4B ⇒ 恰是 1 槽）的地址存进 `sPk.aiRowLogEst` 后，块内
+        // `LogEst rLogSize` 复用该格，把 200 改成 estLog(200)=43 ⇒ 优化器以为整表只有
+        // 几十行，索引范围约束全被放弃（speedtest1 的 indexed BETWEEN 退化全表扫描，
+        // 慢 300 倍）。数组因此既不跳过帧槽、不复用空闲格、也不进回收日志。
+        let implicit_addr = matches!(alloc_ty, Type::Array(..));
         // 实验：**已经拿到物理寄存器家**（`Location::Reg`）或**分配器保留的溢出槽**
         // （`Location::Spill`）的变量不再占一个帧槽。前者的每一次读写都走寄存器，后者的
         // 三次内存访问全部经 `LayoutMap::spill_off` 翻成帧内偏移；`var_offset` 在发射期
@@ -172,6 +181,7 @@ impl<'a> ScopedVarAlloc<'a> {
         // 同一对象双份计费；判据与 Reg 家统一到 `home_skips_frame_slot` 之后才真正省下来。
         if Codegen::home_skips_frame_slot(v.home, &alloc_ty, self.kasan_rz_slots > 0)
             && !self.escaping.contains(name.as_str())
+            && !implicit_addr
         {
             return;
         }
@@ -187,7 +197,7 @@ impl<'a> ScopedVarAlloc<'a> {
         let va = v.alignment.unwrap_or(0).max(v.ty.align()).max(8) as i64;
         // 单槽、对齐 ≤8 的对象可以落进「语句结束后已回收」的格（取最小格）。多槽/过对齐
         // 仍走水位（它们要连续格，且圆整与 `hdr` 的关系在别处已定死，不在这里重算）。
-        let reuse_free = slots == 1 && va <= 8 && !self.free.is_empty();
+        let reuse_free = slots == 1 && va <= 8 && !implicit_addr && !self.free.is_empty();
         let mut used = if reuse_free {
             *self.free.iter().next().unwrap() * 8
         } else {
@@ -237,6 +247,7 @@ impl<'a> ScopedVarAlloc<'a> {
         if self.releasable
             && slots == 1
             && va <= 8
+            && !implicit_addr
             && !self.escaping.contains(name.as_str())
             && !self.pinned.contains(name.as_str())
         {

@@ -155,7 +155,7 @@ pub fn optimize_with_full_target(
     // 本 TU 的「被哪些门跳过」从空表开始（`DCC_GATE_TRACE=1` 时在出口打印）。
     gate_trace_reset();
     // 本 TU 的表达式位置展开预算复位（见 `INLINE_EXPR_SPLICE_NODE_BUDGET`）。
-    reset_expr_splice_budget();
+    reset_expr_splice_budget(module);
     // 本模块的事实集。AST 层 pass 无法逐函数报告改写名，统一按
     // `Invalidates` 失效（`facts::run_pass`）；真正的逐函数重算发生在
     // `run_ssa_passes` 的逐函数循环里（那里天然知道改的是谁）。
@@ -2518,6 +2518,13 @@ fn cross_variable_dce(module: &mut Module) {
                     // `__cleanup__(fn)` 的回调名挂在声明上，表达式遍历看不见；
                     // codegen 会为它发一条 `call fn`（见 collect_cleanup_fn_names）。
                     collect_cleanup_fn_names(b, &mut referenced);
+                    // VLA 维度表达式不在语句树上（住在 `Type::Array(_, Var(e))`），
+                    // `walk_block_ref` 看不见。只被 VLA 维度引用的 `static` 变量
+                    // 因此会被判成死定义删掉，而发射期仍要读它 ⇒ 退化成读一个
+                    // 从未写入的帧槽（实测 `subscript_valid_shapes.c` 的
+                    // `static int n` + `int vla[n]`：-O2 下 VLA 长度读到垃圾，
+                    // `sub rsp` 偏出 64MB，rc=139）。
+                    collect_vla_dim_names_items(&b.items, &mut referenced);
                 }
             },
             Decl::Var(v) => {
@@ -2680,6 +2687,14 @@ fn collect_body_refs(b: &Block, out: &mut HashSet<String>) {
         }
     });
     collect_cleanup_fn_names(b, out);
+    // VLA 维度表达式住在 `Type::Array(_, ArraySize::Var(e))` 里，`walk_block_ref`
+    // 只走语句/表达式树，看不到它。漏掉这一支时「只被 VLA 维度引用的名字」会被
+    // 下面的 DCE 判成无人引用：函数被删 ⇒ 链接期 undefined reference；`static`
+    // 变量被删 ⇒ 发射期退回「懒注册的帧槽」，读一个从未写入的槽。实测
+    // `tests/fixtures/c/subscript_valid_shapes.c` 的 `static int n` + `int vla[n]`
+    // 在 -O2 下就是这样：`n` 被 DCE 掉，VLA 长度读到垃圾，`sub rsp` 直接把栈
+    // 拉到 64MB 外（rc=139）。
+    collect_vla_dim_names_items(&b.items, out);
 }
 
 /// 丢弃「无人引用」的 `static inline` 函数定义。
@@ -2741,6 +2756,9 @@ fn drop_unused_static_inline_defs(module: &mut Module) {
                         // 漏掉它就会把「只被 cleanup 用到」的 static inline 定义删掉，而
                         // codegen 照样发 `call fn` ⇒ 链接期 undefined reference。
                         collect_cleanup_fn_names(b, &mut referenced);
+                        // 同理：`int a[f()]` 的调用住在 VLA 维度表达式里，语句树
+                        // 遍历看不见；漏了会把只在这一处被调用的 static inline 删掉。
+                        collect_vla_dim_names_items(&b.items, &mut referenced);
                     }
                 },
                 Decl::Var(v) => {
@@ -16581,6 +16599,11 @@ fn function_inline(module: &mut Module, level: u8) {
                         walk_arms
                     );
                 }
+                // 本 caller 的语句位置展开预算：每个 caller 独立复位，所以一个巨型
+                // caller 再也不会把整棵 AST 撑大（TU 级预算见 `DCC_INLINE_BODY_TU_NODES`）。
+                let caller_budget = caller_splice_budget();
+                CALLER_SPLICE_NODES_LEFT.with(|c| c.set(caller_budget));
+                CALLER_SPLICE_NODES_TOTAL.with(|c| c.set(caller_budget));
                 {
                     let _s = crate::pass_probe::span("function_inline#visit");
                     inline_calls_in_block(
@@ -16618,8 +16641,30 @@ fn function_inline(module: &mut Module, level: u8) {
                         true,
                     );
                 }
+                if caller_budget != 0 {
+                    let left = CALLER_SPLICE_NODES_LEFT.with(|c| c.get());
+                    let used = caller_budget.saturating_sub(left);
+                    CALLER_SPLICE_MAX_USED.with(|c| {
+                        if used > c.get() {
+                            c.set(used);
+                        }
+                    });
+                }
             }
         }
+    }
+    if inline_trace_enabled() {
+        let left = BODY_SPLICE_NODES_LEFT.with(|c| c.get());
+        let total = BODY_SPLICE_NODES_TOTAL.with(|c| c.get());
+        let max_caller = CALLER_SPLICE_MAX_USED.with(|c| c.get());
+        let n_funcs = prog
+            .decls
+            .iter()
+            .filter(|d| matches!(d, Decl::Func(f) if f.body.is_some()))
+            .count();
+        eprintln!(
+            "INLINE| funcs={n_funcs} body_budget_left={left} total={total} max_caller_splice_used={max_caller}"
+        );
     }
 }
 
@@ -16697,6 +16742,39 @@ const INLINE_EXPR_SPLICE_NODE_BUDGET: usize = 1200;
 /// 用 `DCC_INLINE_BODY_TU_NODES=<n>` 打开才有产物差异。
 const INLINE_BODY_SPLICE_NODE_BUDGET: usize = 0;
 
+/// 单个 caller 的语句位置（**非强制**）展开预算（AST 节点数）。
+///
+/// 为什么按 caller 而不是只按 TU：内核 6 个 KPI TU 的 TU 级用量是 6.7 万…25.5 万节点
+/// （`sched/fair` 最多），任何低于 25 万的 TU 级默认值都会改变内核产物；而
+/// `sqlite3.c` 的膨胀集中在个别巨型 caller（`balance` 一个函数的 SSA 就有 5088 块），
+/// 一个 20 万的 TU 预算都拦不住它。按 caller 计费可以取一个远低于内核峰值的阈值：
+/// 单个内核函数远到不了这个量级，巨型 caller 则被截断。
+///
+/// 计费口径与 [`INLINE_BODY_SPLICE_NODE_BUDGET`] 相同，只对非强制、语句位置的
+/// 整块展开扣；`DCC_INLINE_CALLER_NODES=<n>` 覆盖（`0` = 不限，回到历史行为）。
+const INLINE_CALLER_SPLICE_NODE_BUDGET: usize = 20_000;
+
+/// 巨型 TU 的语句位置展开默认总预算（判定见 [`INLINE_GIANT_FUNC_NODES`]）。
+///
+/// 为什么按「单个函数的体量」而不是 TU 总量判定：内核 6 个 KPI TU 的语句位置用量是
+/// 6.7 万…25.5 万节点、AST 总量 17 万…34 万，`sqlite3.c` 的 AST 总量（33.4 万）与它们
+/// 重叠，函数个数（2610）甚至比内核（5856…9314）更少 —— 任何按 TU 规模的判据都会误伤
+/// 内核。真正的区别是单函数体量：内核最大 1119…1871 节点，`sqlite3.c` 最大 17050
+/// （`balance`）。inline 的墙钟随**总搬运节点数**线性增长（实测约 0.37 ms/节点），
+/// 只在「含巨型函数」的 TU 上启用 6 万节点的总预算，可以保住内核产物逐字节不变，
+/// 又把 `sqlite3.c -O2` 从 257 s 压到约 48 s。
+const INLINE_GIANT_TU_BODY_NODES: usize = 60_000;
+
+/// 「巨型函数」的 AST 节点门槛：内核最大 1871，SQLite 最大 17050，取 4000 分界。
+const INLINE_GIANT_FUNC_NODES: usize = 4_000;
+
+fn caller_splice_budget() -> usize {
+    static ON: OnceLock<usize> = OnceLock::new();
+    *ON.get_or_init(|| {
+        env_usize("DCC_INLINE_CALLER_NODES").unwrap_or(INLINE_CALLER_SPLICE_NODE_BUDGET)
+    })
+}
+
 std::thread_local! {
     /// 当前 TU 还剩多少节点可花（见 [`INLINE_EXPR_SPLICE_NODE_BUDGET`]）。
     /// TU 内的优化是单线程的（driver 的 `thread::scope` 按文件分工），所以
@@ -16706,6 +16784,16 @@ std::thread_local! {
     /// 语句位置展开的余额（见 [`INLINE_BODY_SPLICE_NODE_BUDGET`]）；`0` = 不限。
     static BODY_SPLICE_NODES_LEFT: std::cell::Cell<usize> =
         const { std::cell::Cell::new(INLINE_BODY_SPLICE_NODE_BUDGET) };
+    /// 本 TU 的语句位置展开总预算（`DCC_INLINE_TRACE` 的 `INLINE|` 行用它算实际用量）。
+    static BODY_SPLICE_NODES_TOTAL: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(INLINE_BODY_SPLICE_NODE_BUDGET) };
+    /// 当前 caller 的语句位置展开余额（见 [`INLINE_CALLER_SPLICE_NODE_BUDGET`]）。
+    /// 每个 caller 进入遍历前复位；`0` = 不限。
+    static CALLER_SPLICE_NODES_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// 当前 caller 的预算总量（`DCC_INLINE_TRACE` 打印实际用量）。
+    static CALLER_SPLICE_NODES_TOTAL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// 本 TU 里单个 caller 的最大语句位置展开用量（`DCC_INLINE_TRACE` 的读数）。
+    static CALLER_SPLICE_MAX_USED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn env_usize(name: &str) -> Option<usize> {
@@ -16717,11 +16805,48 @@ fn env_usize(name: &str) -> Option<usize> {
 /// 复位本 TU 的表达式位置/语句位置展开预算。
 ///
 /// 两个 `DCC_*` 覆盖只在**复位时**读一次环境变量（每 TU 一次，不在判决热路径上）。
-fn reset_expr_splice_budget() {
+fn reset_expr_splice_budget(module: &Module) {
     let expr = env_usize("DCC_INLINE_TU_NODES").unwrap_or(INLINE_EXPR_SPLICE_NODE_BUDGET);
-    let body = env_usize("DCC_INLINE_BODY_TU_NODES").unwrap_or(INLINE_BODY_SPLICE_NODE_BUDGET);
+    // TU 级语句预算：显式 env 优先；否则只有巨型 TU 才启用（见
+    // [`INLINE_GIANT_TU_BODY_NODES`]），普通 TU 保持「不限」⇒ 内核产物逐字节不变。
+    let body = match env_usize("DCC_INLINE_BODY_TU_NODES") {
+        Some(n) => n,
+        None => {
+            let n_funcs = module
+                .source()
+                .decls
+                .iter()
+                .filter(|d| matches!(d, Decl::Func(f) if f.body.is_some()))
+                .count();
+            let mut total_nodes = 0usize;
+            let mut max_nodes = 0usize;
+            for d in &module.source().decls {
+                if let Decl::Func(f) = d {
+                    if let Some(b) = &f.body {
+                        let n = b.items.iter().map(item_node_count).sum::<usize>();
+                        total_nodes += n;
+                        max_nodes = max_nodes.max(n);
+                    }
+                }
+            }
+            if inline_trace_enabled() {
+                eprintln!(
+                    "INLINE| decl_funcs={n_funcs} total_nodes={total_nodes} max_func_nodes={max_nodes}"
+                );
+            }
+            if max_nodes > INLINE_GIANT_FUNC_NODES {
+                INLINE_GIANT_TU_BODY_NODES
+            } else {
+                INLINE_BODY_SPLICE_NODE_BUDGET
+            }
+        },
+    };
     EXPR_SPLICE_NODES_LEFT.with(|c| c.set(expr));
     BODY_SPLICE_NODES_LEFT.with(|c| c.set(body));
+    BODY_SPLICE_NODES_TOTAL.with(|c| c.set(body));
+    CALLER_SPLICE_NODES_LEFT.with(|c| c.set(0));
+    CALLER_SPLICE_NODES_TOTAL.with(|c| c.set(0));
+    CALLER_SPLICE_MAX_USED.with(|c| c.set(0));
 }
 
 /// 从预算里扣 `nodes` 个节点；余额不足返回 `false`（不扣）。
@@ -16739,6 +16864,22 @@ fn charge_expr_splice(nodes: usize) -> bool {
 
 /// 同 [`charge_expr_splice`]，但针对语句位置通道；余额 `0` 表示不限（默认）。
 fn charge_body_splice(nodes: usize) -> bool {
+    // caller 级预算先扣：巨型 caller 的整块搬运在源头截断，避免它把 AST 撑大后
+    // 再进 SSA（`sqlite3.c:balance` 的 5088 块就是这么来的）。
+    let caller_ok = CALLER_SPLICE_NODES_LEFT.with(|c| {
+        let left = c.get();
+        if left == 0 {
+            true
+        } else if left < nodes {
+            false
+        } else {
+            c.set(left - nodes);
+            true
+        }
+    });
+    if !caller_ok {
+        return false;
+    }
     BODY_SPLICE_NODES_LEFT.with(|c| {
         let left = c.get();
         if left == 0 {

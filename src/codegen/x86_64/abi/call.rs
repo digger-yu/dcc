@@ -455,7 +455,19 @@ impl Codegen {
             if self.variadic_funcs.get(name).copied() != Some(false) {
                 self.emit_insn(&Insn::raw_with_gas(&[0xB0, 0], "mov $0, %al"));
             }
+            // SysV 要求 call 处 rsp 16 对齐。中途未配平的 push（典型：
+            // `p->buf = f(x)` 先把左值地址压在栈上）会让 rsp 偏离 8；快路
+            // 不建出参区，所以这里自己补一次 sub/add。漏掉时被调方的
+            // movaps 会读到未对齐的 16 字节槽（sqlite3 的 CREATE INDEX
+            // 工作线程就在 glibc malloc 的 `movaps %xmm0,-0x40(%rbp)` 崩）。
+            let misalign = self.stack_shift.rem_euclid(16);
+            if misalign != 0 {
+                self.emit_sub_rsp(misalign);
+            }
             self.emit_direct_call_target(name);
+            if misalign != 0 {
+                self.emit_add_rsp(misalign);
+            }
             return;
         }
         let hidden_slots = usize::from(has_sret);
