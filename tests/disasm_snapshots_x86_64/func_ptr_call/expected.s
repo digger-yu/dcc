@@ -4,9 +4,11 @@ mov %rsp,%r13
 sub $0x20,%rsp
 mov %rdi,-0x8(%r13)
 mov %rsi,-0x10(%r13)
+mov %rdi,%rax
+push %rax
 movslq %esi,%rdi
 mov $0x0,%al
-mov -0x8(%r13),%r11
+pop %r11
 call *%r11
 movslq %eax,%rax
 add $0x20,%rsp
@@ -20,9 +22,10 @@ sub $0x20,%rsp
 mov %rdi,-0x10(%r13)
 mov 0x0(%rip),%rax
 mov %rax,-0x8(%r13)
+push %rax
 movslq -0x10(%r13),%rdi
 mov $0x0,%al
-mov -0x8(%r13),%r11
+pop %r11
 call *%r11
 movslq %eax,%rax
 add $0x20,%rsp

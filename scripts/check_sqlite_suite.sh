@@ -48,6 +48,9 @@
 #   LEVELS="0 1 2 3" bash scripts/check_sqlite_suite.sh
 #   LEVELS="0,1,2,3" bash scripts/check_sqlite_suite.sh   # 逗号同样接受
 #   SUITE="test/quick.test test/veryquick.test" bash scripts/check_sqlite_suite.sh
+#   SUITE_MODE=whole bash scripts/check_sqlite_suite.sh   # 官方整轮 quick.test（一个进程）
+#   LEVELS=none bash scripts/check_sqlite_suite.sh        # 只跑 gcc 基线，不建 dcc 档
+#   SUITE_FILES="test/zipfile.test,ext/recover/recoverfault.test" bash scripts/check_sqlite_suite.sh
 set -o pipefail
 
 DCC=${DCC:-/root/dcc/target/release/dcc}
@@ -55,13 +58,32 @@ REFCC=${REFCC:-gcc}
 SQLITE_SRC=${SQLITE_SRC:-$HOME/sqlite-src-3540000}
 OUT=${OUT:-/tmp/sqlite_suite}
 SUITE=${SUITE:-test/quick.test}
+# SUITE_MODE=files（默认）：按 quick 规格里的**文件清单**逐文件起进程，每个文件一个
+# 干净 testdir。口径不再是官方「整轮 quick.test」——整轮里 test/symlink.test 留在
+# testdir 的目录 `x` 会让 test/zipfile.test 的 25.0 从 `cannot open file: x` 变成
+# `error in fread()`，faultsim 的迭代号也会被前面的文件带偏，于是 5 条常驻假红。
+# 一文件一进程后这些串扰消失，代价是 1428 次进程启动（约 +25 分钟/档）。
+# SUITE_MODE=whole 回到官方整轮（报告里引用的那个口径）。
+SUITE_MODE=${SUITE_MODE:-files}
+# 逗号分隔的文件清单：只跑这几只，不再枚举 quick（冒烟/分段用）。
+SUITE_FILES=${SUITE_FILES:-}
 LEVELS=${LEVELS:-2}
 SUITE_USER=${SUITE_USER:-sqltest}
 WITH_TCL=${WITH_TCL:-}
 BUILD_TIMEOUT_S=${BUILD_TIMEOUT_S:-3600}
 TEST_TIMEOUT_S=${TEST_TIMEOUT_S:-3600}
+# 逐文件模式的单文件上限。整轮口径下 3600 s 是给整个 quick.test 的，逐文件模式
+# 若照抄，某个用例挂住就要空等一小时（实测 dcc 的 test/altercons2.test 挂在
+# altercons2-1.1.2）。超时按 rc=124 记 HANG，并由 no_summary 判 INCOMPLETE。
+TEST_FILE_TIMEOUT_S=${TEST_FILE_TIMEOUT_S:-300}
 # BUILD_ONLY=1：只建各档的 testfixture（连同逐 TU 对象集）与每档二进制副本，**不跑套件**。
 # 给 `check_sqlite_verify.sh` 现场补前置用（它只需要对象集/fixture，不需要全量套件）。
+# dcc 编 testfixture 的额外旗标。tcl 8.6 的头文件把 `Tcl_ObjCmdProc` 定义成
+# `int (*)(..., Tcl_Obj *const objv[])`，而 src/test3.c 里的回调写成 `Tcl_Obj **`：
+# gcc 对「实参指针类型不兼容」是 warning，dcc 默认按 E1205 报错，88 个 TU 里
+# 就卡在 test3.c。套件是给 gcc 写的第三方代码，这里按 gcc 的口径放宽
+# （`-fpermissive` 把它降成 W1002）。只影响 testfixture 构建，不影响被测评的代码。
+DCC_SUITE_CFLAGS=${DCC_SUITE_CFLAGS:--fpermissive}
 BUILD_ONLY=${BUILD_ONLY:-0}
 
 mkdir -p "$OUT" || exit 1
@@ -127,7 +149,10 @@ LEVELS=$(split_list "$LEVELS")
 [ -n "$SUITE" ] || die "SUITE is empty"
 # BUILD_ONLY 允许 LEVELS 为空：调用方（check_sqlite_verify.sh）在「只缺 gcc 参照档、
 # dcc 各档都在」时正是这样传的，此时只需补 ref。非 BUILD_ONLY 仍然要求至少一档。
-[ -n "$LEVELS" ] || [ "$BUILD_ONLY" = 1 ] || die "LEVELS is empty"
+# LEVELS=none：只跑 gcc 基线（验证套件口径与统计本身），不建也不跑 dcc 档。
+levels_none=0
+if [ "$LEVELS" = none ]; then LEVELS=""; levels_none=1; fi
+[ -n "$LEVELS" ] || [ "$BUILD_ONLY" = 1 ] || [ "$levels_none" = 1 ] || die "LEVELS is empty"
 for L in $LEVELS; do
   case $L in
     '' | *[!0-9]*)
@@ -169,6 +194,15 @@ rm -rf "$WORK"
 mkdir -p "$WORK" || die "cannot create $WORK"
 say "copying source tree to $WORK/src ..."
 cp -a "$SQLITE_SRC" "$WORK/src" || die "copy failed"
+# `tester.tcl` 会把 cwd 切到 `testdir/`，并在里面留下测试造的文件。`cp -a` 把这
+# 个目录一并复制过来，于是**上一轮的残留会改掉本轮的判定**：实测（3.54.0，gcc
+# 基线）残留的 `testdir/x` 让 `zipfile-25.0` 从 `cannot open file: x` 变成
+# `error in fread()`（它真把那个 1 字节文件 fopen 开了），残留的 faultsim 库文件
+# 让 `recoverfault-{1,2}-oom-{persistent,transient}.43x` 在恢复途中撞 OOM 并带回
+# 一条 `out of memory` 消息 —— 恰好就是报告里那 5 条「与 gcc 相同的宿主失败」。
+# 干净 testdir 下这 5 条全过（zipfile 0/124、recoverfault 0/7597、
+# recoverfault2 0/3167），所以这里必须清掉，让判定与残留无关。
+rm -rf "$WORK/src/testdir"
 
 RUN=()
 if [ "$(id -u)" -eq 0 ]; then
@@ -226,7 +260,14 @@ if [ "$(id -u)" -eq 0 ] && [ "${#RUN[@]}" -ne 0 ]; then
 fi
 
 say "configure ..."
-as_user "cd '$SRC' && ./configure --with-tcl='$WITH_TCL'" >"$OUT/configure.log" 2>&1 ||
+# 官方 tarball 的解包副本可能整体丢了执行位（3.54.1 实测 configure 与
+# autosetup/* 都是 644），而 configure 会直接 exec 这些脚本。只改工作副本的
+# 权限，不动 SQLITE_SRC 原件。
+chmod +x "$SRC/configure" 2>/dev/null || true
+if [ -d "$SRC/autosetup" ]; then
+  chmod +x "$SRC"/autosetup/* 2>/dev/null || true
+fi
+as_user "cd '$SRC' && sh ./configure --with-tcl='$WITH_TCL'" >"$OUT/configure.log" 2>&1 ||
   die "configure failed, see $OUT/configure.log"
 
 # capture 桩编译器：只把收到的参数一行一个写进 $CAPTURE_OUT，然后成功退出。
@@ -321,8 +362,114 @@ extract_fails() {
 
 complete() { grep -qE '[0-9]+ errors out of [0-9]+ tests' "$1" 2>/dev/null; }
 
-run_suite() { # $1=tag
+# 整轮失败、但把对应文件单独跑（干净 testdir）就全绿的名字：那是上游测试文件
+# 之间互相残留 state 造成的，不是编译器产物。名字形如 `zipfile-25.0` /
+# `recoverfault-1-oom-persistent.430`，前缀就是源文件名。
+classify_isolated() { # $1=tag
+  local tag=$1 name file rel
+  : >"$OUT/isolated-$tag.txt"
+  while read -r name; do
+    [ -n "$name" ] || continue
+    file=$(find "$SRC/test" "$SRC/ext" -name "${name%%-*}.test" 2>/dev/null | head -1)
+    if [ -z "$file" ]; then
+      echo "$name UNMAPPED" >>"$OUT/isolated-$tag.txt"
+      continue
+    fi
+    rel=${file#"$SRC/"}
+    rm -rf "$SRC/testdir"
+    as_user "cd '$SRC' && timeout 300 ./testfixture '$rel'" >"$OUT/isolated-$tag-$name.log" 2>&1
+    if grep -qE '^0 errors out of' "$OUT/isolated-$tag-$name.log"; then
+      echo "$name OK-ISOLATED $rel" >>"$OUT/isolated-$tag.txt"
+    else
+      echo "$name STILL-FAILS $rel" >>"$OUT/isolated-$tag.txt"
+    fi
+  done <"$OUT/fails-$tag.txt"
+}
+
+# quick 规格的文件清单：直接问 harness 自己，别在 bash 里复刻 TCL 的
+# `test_set $allquicktests -exclude …` 与 QUICKTEST_INCLUDE/OMIT 语义。
+# 输出一行一个文件（相对名或绝对名，与 `-files` 原样一致）。
+suite_file_list() {
+  local cache="$OUT/suite-files.txt" probe="test/z_suite_file_list.tcl"
+  [ -s "$cache" ] && { cat "$cache"; return 0; }
+  cat >"$SRC/$probe" <<'TCL'
+set testdir [file dirname $argv0]
+source $testdir/permutations.test
+array set ::o $::testspec(quick)
+foreach f $::o(-files) { puts $f }
+exit 0
+TCL
+  "$SRC/testfixture" "$SRC/$probe" 2>/dev/null | grep -v '^$' >"$cache"
+  rm -f "$SRC/$probe"
+  [ -s "$cache" ] || return 1
+  cat "$cache"
+}
+
+# 逐文件跑：每个文件一个干净 `testdir/`，各自一个进程。汇总行按文件求和，
+# 失败名与官方整轮同一套 `! name expected: / got:` 格式，`extract_fails` 照旧可用。
+run_suite_files() { # $1=tag
+  local tag=$1 log="$OUT/run-$1.log" list="$OUT/suite-files-$tag.txt"
+  local e=0 t=0 no_summary=0 skipped=0 idx=0 one rc line f
+  : >"$log"
+  rm -rf "$SRC/testdir"
+  if [ -n "$SUITE_FILES" ]; then
+    printf '%s\n' "$SUITE_FILES" | tr ',' '\n' | sed '/^$/d' >"$list"
+  else
+    suite_file_list >"$list" || {
+      say "SUITE-INCOMPLETE $tag: 取不到 quick 文件清单（见 $OUT/suite-files.txt）"
+      incomplete=$((incomplete + 1))
+      return 1
+    }
+  fi
+  say "  $tag: per-file mode, $(wc -l <"$list") files, fresh testdir each"
+  while read -r f; do
+    [ -n "$f" ] || continue
+    case "$f" in */*) one=$f ;; *) one="test/$f" ;; esac
+    idx=$((idx + 1))
+    rm -rf "$SRC/testdir"
+    as_user "cd '$SRC' && timeout $TEST_FILE_TIMEOUT_S ./testfixture '$one'" \
+      >"$OUT/one-$tag-$idx.log" 2>&1
+    rc=$?
+    echo "=== FILE $one (rc=$rc) ===" >>"$log"
+    cat "$OUT/one-$tag-$idx.log" >>"$log"
+    line=$(grep -E '[0-9]+ errors out of [0-9]+ tests' "$OUT/one-$tag-$idx.log" | tail -1)
+    if [ -n "$line" ]; then
+      e=$((e + $(printf '%s\n' "$line" | sed -E 's/^[^0-9]*([0-9]+) errors out of ([0-9]+) tests.*/\1/')))
+      t=$((t + $(printf '%s\n' "$line" | sed -E 's/^[^0-9]*([0-9]+) errors out of ([0-9]+) tests.*/\2/')))
+    elif [ "$rc" -ne 0 ]; then
+      if [ "$rc" -eq 124 ]; then echo "-- HANG $one (rc=$rc)" >>"$log"; fi
+      echo "-- NO-SUMMARY $one (rc=$rc)" >>"$log"
+      no_summary=$((no_summary + 1))
+    else
+      # 非本平台的文件（win32*.test、alias.test 之类）在 `ifcapable`/`is_windows`
+      # 那一句就 return 了，只打一行 "Skipping …"，没有汇总行。rc=0 就是跳过。
+      echo "-- SKIPPED $one (no summary line, rc=0)" >>"$log"
+      skipped=$((skipped + 1))
+    fi
+  done <"$list"
+  # 收尾：写一行与官方同形的汇总，另附失败名清单（与整轮口径一致）
+  {
+    echo ""
+    if [ "$e" -gt 0 ]; then
+      printf '!Failures on these tests: %s\n' "$(extract_fails "$log" | tr '\n' ' ')"
+    fi
+    echo "$e errors out of $t tests on $(uname -s) $(uname -m) [per-file, $idx files, $skipped skipped]"
+  } >>"$log"
+  extract_fails "$log" >"$OUT/fails-$tag.txt"
+  if [ "$no_summary" -gt 0 ] || ! complete "$log"; then
+    say "SUITE-INCOMPLETE $tag (rc=$rc, $no_summary file(s) without a summary line) — see $log"
+    incomplete=$((incomplete + 1))
+    return 1
+  fi
+  say "  $tag: rc=$rc, \"$(grep -E '[0-9]+ errors out of [0-9]+ tests' "$log" | tail -1)\""
+  echo "$rc"
+}
+
+run_suite_whole() { # $1=tag
   rm -f "$SRC/test.db" "$SRC/test.db-journal" 2>/dev/null
+  # `tester.tcl` 把 cwd 切到 `testdir/` 并在里面造文件，档与档之间必须从同一起点
+  # 出发，否则「哪档多跑了一个用例」会被残留文件带偏（详见上面 cp -a 处的注释）。
+  rm -rf "$SRC/testdir"
   as_user "cd '$SRC' && timeout $TEST_TIMEOUT_S ./testfixture $SUITE" >"$OUT/run-$1.log" 2>&1
   rc=$?
   extract_fails "$OUT/run-$1.log" >"$OUT/fails-$1.txt"
@@ -334,6 +481,14 @@ run_suite() { # $1=tag
   # 套件自己的汇总行（"N errors out of M tests"）进汇总，报告里要引用它
   say "  $1: rc=$rc, \"$(grep -E '[0-9]+ errors out of [0-9]+ tests' "$OUT/run-$1.log" | tail -1)\""
   echo "$rc"
+}
+
+run_suite() { # $1=tag
+  if [ "$SUITE_MODE" = whole ]; then
+    run_suite_whole "$1"
+  else
+    run_suite_files "$1"
+  fi
 }
 
 say ""
@@ -358,7 +513,7 @@ if [ "$BUILD_ONLY" = 1 ]; then
   for L in $LEVELS; do
     say ""
     say "=== dcc -O$L (BUILD_ONLY) ==="
-    if ! build "$DCC_BIN" "-O$L -g" "$OUT/build-dcc-O$L.log" "dcc-O$L"; then
+    if ! build "$DCC_BIN" "-O$L -g $DCC_SUITE_CFLAGS" "$OUT/build-dcc-O$L.log" "dcc-O$L"; then
       say "DCC-BUILD-FAIL -O$L (see $OUT/build-dcc-O$L.log)"
       tail -3 "$OUT/build-dcc-O$L.log" | sed 's/^/  /' | tee -a "$SUMMARY"
       fails=$((fails + 1))
@@ -380,12 +535,20 @@ if ! run_suite "ref" >/dev/null; then
 fi
 ref_n=$(wc -l <"$OUT/fails-ref.txt")
 say "baseline failures: $ref_n"
+if [ "$ref_n" -gt 0 ]; then
+  # 把每个名字的源文件单独跑一遍：整轮红、单文件绿的那些是测试间残留 state，
+  # 记进 isolated-ref.txt，别让报告把它们当成「宿主限制」含糊过去。
+  classify_isolated ref
+  iso=$(grep -c ' OK-ISOLATED ' "$OUT/isolated-ref.txt" 2>/dev/null || true)
+  say "  of which $iso pass when their file runs alone (cross-file state, see $OUT/isolated-ref.txt)"
+  grep ' OK-ISOLATED ' "$OUT/isolated-ref.txt" | sed 's/^/    /' | tee -a "$SUMMARY"
+fi
 
 declare -A RESULT=()
 for L in $LEVELS; do
   say ""
   say "=== dcc -O$L ==="
-  if ! build "$DCC_BIN" "-O$L -g" "$OUT/build-dcc-O$L.log" "dcc-O$L"; then
+  if ! build "$DCC_BIN" "-O$L -g $DCC_SUITE_CFLAGS" "$OUT/build-dcc-O$L.log" "dcc-O$L"; then
     say "DCC-BUILD-FAIL -O$L (see $OUT/build-dcc-O$L.log)"
     tail -3 "$OUT/build-dcc-O$L.log" | sed 's/^/  /' | tee -a "$SUMMARY"
     RESULT[$L]="BUILD-FAIL"

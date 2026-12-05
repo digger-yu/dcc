@@ -791,7 +791,15 @@ fn fold_block(b: &mut Block, env: &mut HashMap<String, Bits>) -> bool {
                     };
                     env.insert(v.name.name.to_string(), fact);
                 }
-                if let Some(init) = &v.init {
+                if let Some(init) = v.init.as_mut() {
+                    // 声明初始化器里也可能把局部变量的地址交给别处：`int n = f(&t);`
+                    // 的 `&t` 必须让 `t` 的事实立即失效，否则 `int t = 0; …;
+                    // if (t == 186) break;` 会把 `t` 当成常量 0、把 break 折掉
+                    // （SQLite `alterRtrimConstraint` 在 -O1+ 因此死循环）。
+                    // `invalidate_assigned` 只看 Assign/AddrOf/asm 这几类顶层形状，
+                    // 看不到 Cast(Call(..., &t))；`fold_expr_in_stmt` 才会递归到
+                    // Call/Cast/Binop/Cond 里的 AddrOf 并调 `kill_addressed`。
+                    changed |= fold_expr_in_stmt(init, env);
                     invalidate_assigned(init, env);
                 }
             },
@@ -819,10 +827,16 @@ fn fold_stmt(s: &mut Stmt, env: &mut HashMap<String, Bits>) -> bool {
                 };
                 changed = true;
                 // 常量分支只走确定的一边；另一边不可能执行，不必再分析。
+                // 被选中的分支一定会执行，它内部对变量的写必须带回外层环境：
+                // 旧实现只在 `child` 里分析完就丢掉，于是
+                // `if (rc==0) { if (pGroup==0) rc = NOMEM; }` 后面的
+                // `if (rc==0)` 仍拿入口处的 rc=0 去折，SQLite multiplex
+                // 因此在 malloc 失败后继续用 NULL pGroup 做 memset。
                 let branch = if v { Some(then_) } else { else_.as_mut() };
                 if let Some(branch) = branch {
                     let mut child = env.clone();
                     changed |= fold_stmt(branch, &mut child);
+                    *env = child;
                 }
                 return changed;
             }

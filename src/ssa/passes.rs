@@ -4164,6 +4164,81 @@ fn msf_apply_inst(
     }
 }
 
+/// `rename` 是单步 map，而 `rename_uses` 也只查一次：若 `a -> b`、`b -> c`
+/// 同时成立，把 `use(a)` 改写成 `use(b)` 后，`b` 的定义又因 `rename` 被删掉，
+/// 就会留下悬空 SSA 名。解析到链尾后再登记，保证所有删除目标都不是别人的目标。
+fn msf_rename_target(rename: &HashMap<String, SsaVar>, mut v: SsaVar) -> Option<SsaVar> {
+    let mut seen = HashSet::new();
+    while let Some(next) = rename.get(&v.name()) {
+        if !seen.insert(v.name()) {
+            return None;
+        }
+        v = next.clone();
+    }
+    Some(v)
+}
+
+/// 先记下每个 SSA 名在哪些块（phi 还要记前驱块）被使用。转发阶段会可变借用块，
+/// 不能在那时再遍历整个 `Function` 判断 use 的支配关系。
+fn msf_collect_use_blocks(func: &Function) -> HashMap<String, HashSet<String>> {
+    let mut uses: HashMap<String, HashSet<String>> = HashMap::new();
+    let add_operand =
+        |o: &crate::ssa::ir::Operand, bb: &str, uses: &mut HashMap<String, HashSet<String>>| {
+            if let crate::ssa::ir::Operand::Var(v) = o {
+                uses.entry(v.name()).or_default().insert(bb.to_string());
+            }
+        };
+    for (bb_name, bb) in &func.blocks {
+        for phi in &bb.phis {
+            for (v, pred) in &phi.incoming {
+                uses.entry(v.name()).or_default().insert(bb_name.clone());
+                uses.entry(v.name()).or_default().insert(pred.clone());
+            }
+        }
+        for inst in &bb.insts {
+            for n in crate::ssa::ir::collect_uses_kind(&inst.kind) {
+                uses.entry(n).or_default().insert(bb_name.clone());
+            }
+        }
+        match &bb.term {
+            crate::ssa::ir::Terminator::Ret { val } => {
+                if let Some(o) = val {
+                    add_operand(o, bb_name, &mut uses);
+                }
+            },
+            crate::ssa::ir::Terminator::Branch { cond, .. }
+            | crate::ssa::ir::Terminator::SwitchTable { idx: cond, .. } => {
+                add_operand(cond, bb_name, &mut uses);
+            },
+            crate::ssa::ir::Terminator::Jump(_)
+            | crate::ssa::ir::Terminator::Dispatch { .. }
+            | crate::ssa::ir::Terminator::Unreachable => {},
+        }
+    }
+    uses
+}
+
+/// `rename_uses` 是全局改写，不是只在 load 所在块改写。若某个 use 所在块不受
+/// 源定义支配（SQLite `walIteratorNext` 的 `iRet` 版本跨互斥分支复用时就发生
+/// 过），折叠会把另一条分支的值也换掉。这里保守拒绝这类折叠。
+fn msf_rename_dominates_uses(
+    doms: &HashMap<String, HashSet<String>>,
+    def_blocks: &HashMap<String, String>,
+    use_blocks: &HashMap<String, HashSet<String>>,
+    dest: &str,
+    src: &SsaVar,
+) -> bool {
+    let Some(def_block) = def_blocks.get(&src.name()) else {
+        // 参数定义视为入口定义，支配全部块。
+        return true;
+    };
+    use_blocks.get(dest).is_none_or(|blocks| {
+        blocks
+            .iter()
+            .all(|bb| doms.get(bb).is_some_and(|d| d.contains(def_block)))
+    })
+}
+
 /// 把全路径最后写入同一标量字段的值转发到非 volatile MemberLoad。
 pub fn member_store_forward(func: &mut Function, strict_aliasing: bool) -> bool {
     let defs = collect_defs(func);
@@ -4214,6 +4289,21 @@ pub fn member_store_forward(func: &mut Function, strict_aliasing: bool) -> bool 
     }
 
     // 转发: 逐块从 in 状态重放, 在每个 (非 volatile) MemberLoad 处查当前状态。
+    // `rename_uses` 会跨块改写，先备好支配关系与定义位置，拒绝源定义不支配全部
+    // use 的折叠。
+    let doms = crate::ssa::cfg::compute_dominators(func);
+    let mut def_blocks: HashMap<String, String> = HashMap::new();
+    for (bb_name, bb) in &func.blocks {
+        for phi in &bb.phis {
+            def_blocks.insert(phi.dest.name(), bb_name.clone());
+        }
+        for inst in &bb.insts {
+            if let Some(d) = &inst.dest {
+                def_blocks.insert(d.name(), bb_name.clone());
+            }
+        }
+    }
+    let use_blocks = msf_collect_use_blocks(func);
     let mut rename: HashMap<String, SsaVar> = HashMap::new();
     let mut changed = false;
     for bb_name in &order {
@@ -4237,7 +4327,17 @@ pub fn member_store_forward(func: &mut Function, strict_aliasing: bool) -> bool 
                         if let Some(value) = m.get(&loc) {
                             match &value.src {
                                 Operand::Var(s) if s.ty == *ty => {
-                                    rename.insert(d.name(), s.clone());
+                                    if let Some(target) = msf_rename_target(&rename, s.clone()) {
+                                        if msf_rename_dominates_uses(
+                                            &doms,
+                                            &def_blocks,
+                                            &use_blocks,
+                                            &d.name(),
+                                            &target,
+                                        ) {
+                                            rename.insert(d.name(), target);
+                                        }
+                                    }
                                 },
                                 Operand::Int(i) | Operand::IntTy(i, _) => {
                                     let stored = if matches!(ty, Type::Bool) {
@@ -6811,6 +6911,90 @@ void opaque_call(struct X *x)
         let mut ssa = build("disjoint");
         run_with_opts(&mut ssa, 2, false);
         assert_eq!(calls(&ssa), 1);
+    }
+
+    #[test]
+    fn member_store_forward_resolves_rename_chains() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+struct S { int x; int y; };
+void link_error(void);
+void chain(struct S *s, int t)
+{
+  s->y = t;
+  int b = s->y;
+  s->x = b;
+  int a = s->x;
+  if (a != t) link_error();
+}
+"#,
+            "member-forward-chain.c",
+        );
+        let f = prog
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Func(f) if f.name.name == "chain" => Some(f.as_ref()),
+                _ => None,
+            })
+            .unwrap();
+        let mut ssa = crate::ssa::build_from_func(f).unwrap();
+        assert!(member_store_forward(&mut ssa, true));
+        let dump = format!("{:?}", ssa);
+        // b 的 MemberLoad 被折叠并删除；a 必须直接改写成 t。若只做单步 rewrite，
+        // 条件里会留下对已删除 b 的引用。
+        assert!(!dump.contains("base: \"b\""), "{dump}");
+        assert!(dump.contains("base: \"t\""), "{dump}");
+    }
+
+    #[test]
+    fn member_store_forward_keeps_non_dominating_cross_branch_load() {
+        let (prog, _) = crate::parser::parse(
+            br#"
+struct S { int x; };
+void link_error(void);
+struct S *g;
+
+void f(struct S *s, int c)
+{
+  int v = -1;
+  if (c) {
+    s->x++;
+    v = s->x;
+    g = s;
+  } else {
+    if (v != -1) link_error();
+  }
+}
+"#,
+            "member-forward-branch.c",
+        );
+        let f = prog
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Func(f) if f.name.name == "f" => Some(f.as_ref()),
+                _ => None,
+            })
+            .unwrap();
+        let mut ssa = crate::ssa::build_from_func(f).unwrap();
+        member_store_forward(&mut ssa, true);
+        let dump = format!("{:?}", ssa);
+        // v 的 else 分支使用不受 s->x++ 所在的 then 分支支配；该 MemberLoad 必须保留，
+        // 不能把 else 分支的 v 也改成自增后的值。
+        assert!(dump.contains("field: \"x\""), "{dump}");
+        let else_bb = ssa.blocks.get("if.else").unwrap();
+        let else_uses_v = else_bb.insts.iter().any(|i| {
+            crate::ssa::ir::collect_uses_kind(&i.kind)
+                .iter()
+                .any(|n| n == "v" || n.starts_with("v."))
+        }) || match &else_bb.term {
+            crate::ssa::ir::Terminator::Branch { cond, .. } => {
+                matches!(cond, Operand::Var(v) if v.base == "v")
+            },
+            _ => false,
+        };
+        assert!(else_uses_v, "{dump}");
     }
 
     #[test]

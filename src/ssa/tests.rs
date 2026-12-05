@@ -223,6 +223,69 @@ fn branch_join_finds_join_when_early_arm_jumps_to_shared_return() {
     );
 }
 
+#[test]
+fn branch_join_finds_outer_join_below_nested_arm_merges() {
+    let span = Span::point("t.c", 1, 1);
+    let mut f = Function::new("f".into(), Type::Int, span);
+    for b in [
+        "entry", "then", "t1", "t1a", "t1b", "m1", "t2", "t2a", "t2b", "m2", "els", "e_ret",
+        "e_loop", "e1", "e2", "e_merge", "join",
+    ] {
+        f.add_block(b.to_string());
+    }
+    let c = Operand::Int(1);
+    f.blocks.get_mut("entry").unwrap().term = Terminator::Branch {
+        cond: c.clone(),
+        t: "then".into(),
+        f: "els".into(),
+    };
+    f.blocks.get_mut("then").unwrap().term = Terminator::Branch {
+        cond: c.clone(),
+        t: "t1".into(),
+        f: "t2".into(),
+    };
+    f.blocks.get_mut("t1").unwrap().term = Terminator::Branch {
+        cond: c.clone(),
+        t: "t1a".into(),
+        f: "t1b".into(),
+    };
+    f.blocks.get_mut("t1a").unwrap().term = Terminator::Jump("m1".into());
+    f.blocks.get_mut("t1b").unwrap().term = Terminator::Jump("m1".into());
+    f.blocks.get_mut("m1").unwrap().term = Terminator::Jump("join".into());
+    f.blocks.get_mut("t2").unwrap().term = Terminator::Branch {
+        cond: c.clone(),
+        t: "t2a".into(),
+        f: "t2b".into(),
+    };
+    f.blocks.get_mut("t2a").unwrap().term = Terminator::Jump("m2".into());
+    f.blocks.get_mut("t2b").unwrap().term = Terminator::Jump("m2".into());
+    f.blocks.get_mut("m2").unwrap().term = Terminator::Jump("join".into());
+    // else 臂里先有早退, 再有自己的内层分支汇合。
+    f.blocks.get_mut("els").unwrap().term = Terminator::Branch {
+        cond: c.clone(),
+        t: "e_ret".into(),
+        f: "e_loop".into(),
+    };
+    f.blocks.get_mut("e_ret").unwrap().term = Terminator::Ret { val: None };
+    f.blocks.get_mut("e_loop").unwrap().term = Terminator::Branch {
+        cond: c.clone(),
+        t: "e1".into(),
+        f: "e2".into(),
+    };
+    f.blocks.get_mut("e1").unwrap().term = Terminator::Jump("e_merge".into());
+    f.blocks.get_mut("e2").unwrap().term = Terminator::Jump("e_merge".into());
+    f.blocks.get_mut("e_merge").unwrap().term = Terminator::Jump("join".into());
+    f.blocks.get_mut("join").unwrap().term = Terminator::Ret {
+        val: Some(Operand::Int(0)),
+    };
+
+    assert_eq!(
+        branch_join("entry", "then", "els", &f).as_deref(),
+        Some("join"),
+        "两臂各自先经过不同的内层 merge 时, 外层 join 仍必须被认出来"
+    );
+}
+
 /// 判据的**反向**约束: 两条臂真的分岔 (各自汇聚到不同的多入边块, 且互不可达) 时不得
 /// 给出真实汇聚块 —— 拿它当 `stop_at` 会把一条臂的续体搬到 If 之后, 语义照样错。
 /// 此时 `branch_join` 只允许回落到虚拟 EXIT 占位名 (调用方按「不是真实块」过滤成 `None`)。

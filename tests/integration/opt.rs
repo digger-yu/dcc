@@ -602,6 +602,52 @@ fn ssa_asm_output_operand_binding_survives_roundtrip() {
     }
 }
 
+/// `bit_ccp` 必须认出声明初始化器里经 opaque call 传出的地址。
+///
+/// `int t = 0; int n = f(..., &t); if (t == 186) break;` 在 -O1+ 曾把 `&t`
+/// 漏过 `invalidate_assigned`（它只看 Assign/AddrOf/asm 这些顶层形状），
+/// 于是 `t` 被当成常量 0、break 被删。SQLite 3.54.0 的
+/// `test/altercons2.test` 1.1.2 在 sqlite3GetToken 返回 NUL（n=0）时死循环。
+#[test]
+#[cfg(unix)]
+fn ccp_call_out_param_escape_keeps_break() {
+    let src = include_str!("../fixtures/opt/ccp_call_out_param_escape.c");
+    for level in ["-O0", "-O1", "-O2", "-O3"] {
+        let (out, exe) = run_compile_and_run_flags("ccp-escape", src, &[level]);
+        assert!(
+            out.status.success(),
+            "compile {level}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rc = run_exe(&exe);
+        assert_eq!(rc, 0, "{level}: &t escape was not invalidated in declaration init");
+        let _ = fs::remove_file(&exe);
+    }
+}
+
+/// 常量条件分支里对被跟踪变量的写必须回写到外层环境。
+///
+/// `if (rc==0) { if (p==0) rc = 12; } if (rc==0) { *p = 7; }` 曾被
+/// bit_ccp 折成两次恒真：内层非恒定分支已清掉 `rc` 事实，但这个清理只
+/// 发生在常量分支的私有 child 环境里，外层仍保留入口的 `rc=0`。SQLite
+/// multiplex 因此在 malloc 失败后继续用 NULL 指针 memset。
+#[test]
+#[cfg(unix)]
+fn ccp_const_branch_write_reaches_outer_env() {
+    let src = include_str!("../fixtures/opt/bit_ccp_const_if_branch_write.c");
+    for level in ["-O0", "-O1", "-O2", "-O3"] {
+        let (out, exe) = run_compile_and_run_flags("ccp-branch-write", src, &[level]);
+        assert!(
+            out.status.success(),
+            "compile {level}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rc = run_exe(&exe);
+        assert_eq!(rc, 0, "{level}: constant-if branch write was lost");
+        let _ = fs::remove_file(&exe);
+    }
+}
+
 /// 循环优化 (Tiling / IVOP / Interchange)
 #[test]
 #[cfg(unix)]

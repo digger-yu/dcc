@@ -477,9 +477,14 @@ impl Codegen {
         }
         let leaf_common = !has_sret && stack_pieces == 0 && fp == 0 && arg_ok;
         let leaf_direct = direct.filter(|_| leaf_common);
-        // 间接调用（`(*fp)(...)` / `p->fn(...)`）同样可以直通：被调表达式**最后**
-        // 才求值进 `%r11`，此前的实参装载不可能踩它；反过来（先算 `%r11`）就不行
-        // —— 实参里的全局访问会走 `emit_global_addr(11, ..)`，正是 `%r11`。
+        // 间接调用（`(*fp)(...)` / `p->fn(...)`）同样可以直通，但**被调式必须先
+        // 求值并保存**：
+        //   * 后算不行 —— 被调式本身会用 scratch，例如
+        //     `aCmd[i].xCmd` 的 `imul $16,%rcx,%rcx` 会冲掉**已经装好的第 4 个
+        //     实参**（`test_syscall(..., objv)` 因此收到 16 而不是 objv，sysfault
+        //     一进来就 SIGSEGV）；`Index` 的缩放、`pick_rhs_stage` 的借号同理。
+        //   * 先算也不能留在 `%r11`：实参里的全局访问会走 `emit_global_addr(11,..)`。
+        //     所以先算进 `%rax`，push 保存，装完实参再 pop 回 `%r11`。
         // 判据与实参一致：被调式必须是纯标量/指针形状（无调用、无赋值）。
         let leaf_indirect = (direct.is_none()
             && leaf_common
@@ -488,6 +493,13 @@ impl Codegen {
                 .is_some_and(|c| matches!(c.ty(), Type::Ptr(..)) && Self::direct_scalar_arg(c)))
         .then(|| callee.expect("间接调用必须有被调表达式"));
         if leaf_direct.is_some() || leaf_indirect.is_some() {
+            // 被调式先求值、push 保存：帧槽是 prologue 时定好的，emit 中途
+            // 临时分配会落到帧外。push/pop 由 emit_insn 记进 stack_shift，
+            // 成对后 misalign 仍是原值。
+            if let Some(target) = leaf_indirect {
+                self.gen_expr(target, 0);
+                self.push(0);
+            }
             // 两段装载（见上）：先放宽档、再窄档，两段各自倒序。
             for relaxed_pass in [true, false] {
                 for (i, (arg, ls)) in args.iter().zip(locs.iter()).enumerate().rev() {
@@ -509,8 +521,9 @@ impl Codegen {
             {
                 self.emit_insn(&Insn::raw_with_gas(&[0xB0, 0], "mov $0, %al"));
             }
-            if let Some(target) = leaf_indirect {
-                self.gen_expr(target, 11);
+            // 实参就位后才恢复被调地址；此时任何 scratch 都已用完。
+            if leaf_indirect.is_some() {
+                self.pop(11);
             }
             // SysV 要求 call 处 rsp 16 对齐。中途未配平的 push（典型：
             // `p->buf = f(x)` 先把左值地址压在栈上）会让 rsp 偏离 8；快路

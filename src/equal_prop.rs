@@ -110,7 +110,12 @@ fn related(a: &str, b: &str) -> bool {
 }
 
 fn kill(env: &mut Env, k: &str) {
-    env.retain(|kk, _| !related(kk, k));
+    // 既要删「以 k 为左值」的事实，也要删「右值引用了 k」的事实：
+    // `old = db->flags; db->flags &= mask; if (old != db->flags)` 里，
+    // 后者记录的是 `old -> db->flags`，被改写的是右值端。只按 key 删会把
+    // 这条事实留下，条件随即被折成恒假（SQLite `sqlite3_db_config` 的
+    // `SQLITE_DBCONFIG_ENABLE_VIEW` 因此失效）。
+    env.retain(|kk, vv| !related(kk, k) && !related(vv, k));
 }
 
 fn walk_block(b: &mut Block, env: &mut Env) -> bool {
@@ -447,4 +452,70 @@ fn fold_cond(cond: &mut Expr, env: &Env) -> bool {
         ty: Type::Int,
     };
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn first_if_cond(src: &str) -> Expr {
+        let (prog, diags) = crate::parser::parse(src.as_bytes(), "equal-prop.c");
+        assert!(!diags
+            .iter()
+            .any(|d| d.sev == crate::diagnostics::Severity::Error));
+        let (mut module, _) = crate::ir::lower(prog).expect("lower");
+        run(&mut module);
+        let prog = module.source();
+        let body = prog
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Func(f) if f.name.name == "f" => f.body.as_ref(),
+                _ => None,
+            })
+            .expect("function f")
+            .clone();
+        body.items
+            .into_iter()
+            .find_map(|it| match it {
+                BlockItem::Stmt(Stmt::If { cond, .. }) => Some(cond),
+                _ => None,
+            })
+            .expect("if statement")
+    }
+
+    /// 改写事实的右值端必须让 `old -> obj.field` 失效；否则旧值比较会被折成恒假。
+    #[test]
+    fn changing_rhs_end_invalidates_equality_fact() {
+        let cond = first_if_cond(
+            "struct S { int x; };
+             int f(struct S *s) {
+               int old = s->x;
+               s->x += 1;
+               if (old != s->x) return 1;
+               return 0;
+             }",
+        );
+        assert!(
+            matches!(cond, Expr::Binop { op: BinOp::Ne, .. }),
+            "old 与 s->x 已不再等值, 条件不能被折: {cond:?}"
+        );
+    }
+
+    #[test]
+    fn plain_store_invalidates_equality_fact() {
+        let cond = first_if_cond(
+            "struct S { int x; };
+             int f(struct S *s) {
+               int old = s->x;
+               s->x = 5;
+               if (old != s->x) return 1;
+               return 0;
+             }",
+        );
+        assert!(
+            matches!(cond, Expr::Binop { op: BinOp::Ne, .. }),
+            "s->x 被重写后 old 不再等于它, 条件不能被折: {cond:?}"
+        );
+    }
 }

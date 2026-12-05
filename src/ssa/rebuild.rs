@@ -2186,7 +2186,84 @@ pub(super) fn branch_join(from: &str, t: &str, f: &str, func: &Function) -> Opti
             return Some(cand.clone());
         }
     }
+    // 最后一条兜底: 两臂各自在内部先嵌套分支、再在外层汇合时, `arm_join` 会因为
+    // 各层给出不同的内层 merge 而失败 (SQLite `updateVirtualTable` 的
+    // `if(pSrc->nSrc>1){...嵌套...}else{...早退 return...for...}`)。这时真正的
+    // 汇聚点满足一个更朴素的事实: 两臂都能到达、且入边数 >1。取创建序最靠前的
+    // 这种块即可 —— 内层 merge 只被单侧可达, 不会误选。
+    if let Some(c) = nearest_common_block(t, f, from, func, &preds) {
+        return Some(c);
+    }
     j
+}
+
+/// 两臂都能到达、且有多个前驱的块中，按创建序取第一个。
+///
+/// 这是 [`branch_join`] 在「臂内各自嵌套分支」形态下的最后兜底：`walk_to_join`
+/// 遇到臂首的 `Branch` 就放弃，`arm_join` 又只接受「两侧给出同一个块」，于是
+/// 两层嵌套汇合（内层各自 merge、外层再 merge）会整条链返回 `None`。交汇集里
+/// 的**内层** merge 只被一条臂可达，天然被排除；剩下的第一个多入边块就是外层
+/// 汇聚点。
+fn nearest_common_block(
+    t: &str,
+    f: &str,
+    from: &str,
+    func: &Function,
+    preds: &HashMap<String, usize>,
+) -> Option<String> {
+    let rt = reachable_blocks(t, func);
+    let rf = reachable_blocks(f, func);
+    for name in ordered_block_names(func) {
+        if name == from || name == t || name == f {
+            continue;
+        }
+        if preds.get(&name).copied().unwrap_or(0) <= 1 {
+            continue;
+        }
+        if func.blocks.contains_key(&name) && rt.contains(&name) && rf.contains(&name) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// 从 `start` 出发沿任意后继可达的块集合（`Ret`/`Unreachable` 自然终止）。
+fn reachable_blocks(start: &str, func: &Function) -> HashSet<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut stack = vec![start.to_string()];
+    seen.insert(start.to_string());
+    while let Some(name) = stack.pop() {
+        let Some(bb) = func.blocks.get(&name) else {
+            continue;
+        };
+        let mut push = |s: &str| {
+            if seen.insert(s.to_string()) {
+                stack.push(s.to_string());
+            }
+        };
+        match &bb.term {
+            Terminator::Jump(s) => push(s),
+            Terminator::Branch { t, f, .. } => {
+                push(t);
+                push(f);
+            },
+            Terminator::SwitchTable {
+                targets, default, ..
+            } => {
+                for s in targets {
+                    push(s);
+                }
+                push(default);
+            },
+            Terminator::Dispatch { targets } => {
+                for s in targets {
+                    push(s);
+                }
+            },
+            Terminator::Ret { .. } | Terminator::Unreachable => {},
+        }
+    }
+    seen
 }
 
 /// 一条臂能下沉到的汇聚块 —— [`walk_to_join`] 的推广。
