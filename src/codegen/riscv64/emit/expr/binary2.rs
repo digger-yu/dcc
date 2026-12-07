@@ -269,6 +269,19 @@ impl Riscv64Codegen {
 
     pub(crate) fn emit_addi(&mut self, rd: u8, rs1: u8, imm: i32) {
         // 压缩指令自动选择: C.ADDI / C.LI / C.NOP
+        //
+        // 是否允许压缩由**门控**决定（`-march` 不含 c 时必须退回 32 位编码，
+        // 否则 `-march=rv64imafd` 会产出 RVC 指令 —— 门控随后会报 E0316）。
+        let can_c = self.ext_gate.has(crate::codegen::riscv64::ext_gate::Ext::C);
+        if !can_c {
+            if imm == 0 && rd == rs1 {
+                return;
+            }
+            let imm_bits = imm as u32 & 0xfff;
+            let insn = (imm_bits << 20 | (rs1 as u32) << 15) | (rd as u32) << 7 | 0x13;
+            self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+            return;
+        }
         if imm == 0 && rd == rs1 {
             // ADDI rd, rd, 0 => 不发射任何指令 (NOP 语义, 但 C.NOP 仅 rd=0)
             // 实际上 ADDI x0, x0, 0 是标准 NOP, 其他情况保留 32-bit
@@ -314,7 +327,12 @@ impl Riscv64Codegen {
     }
 
     pub(crate) fn emit_add(&mut self, rd: u8, rs1: u8, rs2: u8) {
-        // 压缩指令自动选择: C.MV / C.ADD
+        // 压缩指令自动选择: C.MV / C.ADD（同样受 `-march` 门控约束）
+        if !self.ext_gate.has(crate::codegen::riscv64::ext_gate::Ext::C) {
+            let insn = ((rs2 as u32) << 20 | (rs1 as u32) << 15) | (rd as u32) << 7 | 0x33;
+            self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+            return;
+        }
         if rs1 == 0 && rd != 0 && rs2 != 0 {
             // ADD rd, x0, rs2 => C.MV rd, rs2
             self.emit_c_mv(rd, rs2);
@@ -493,6 +511,13 @@ impl Riscv64Codegen {
         // Store in rodata (8-byte aligned)
         let off = align_rodata(&mut self.rodata, 8);
         self.rodata.extend_from_slice(&val.to_le_bytes());
+        if self.relocatable {
+            // 可重定位: 字面量要有 .LC 局部符号 + PCREL 重定位，否则链接后地址错
+            let sym = self.ensure_literal_sym(off, 8);
+            let ld = crate::codegen::riscv64::encoding::ld(10, 10, 0);
+            self.emit_literal_ref_reloc(sym, ld);
+            return;
+        }
         let pos = self.pos();
         self.emit_auipc_a0(0); // placeholder
         self.emit_ld_a0_a0(0); // placeholder

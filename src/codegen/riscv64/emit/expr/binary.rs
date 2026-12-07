@@ -290,7 +290,17 @@ impl Riscv64Codegen {
     }
 
     /// 指令记录统一发射入口 (RISC-V 支持 4 字节 / 2 字节两种长度).
+    /// 发射一条已经编码好的 32 位指令（编码由 `encoding` 纯函数层产出）。
+    pub(crate) fn emit_word(&mut self, word: u32) {
+        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(word));
+    }
+
     pub(crate) fn emit_insn(&mut self, insn: &crate::codegen::riscv64::insn::Insn) -> bool {
+        // 扩展门控的唯一记账点：所有指令（含内联汇编经 `emit_word` 的 4 字节
+        // 形式）都要过这里。放在编码前，位置信息用当前代码偏移。
+        if let Some(w) = insn.raw_word() {
+            self.ext_gate.note_word(w, self.code.len());
+        }
         match insn.encode_bytes() {
             Some(bytes) => {
                 self.code.extend_from_slice(&bytes);
@@ -321,14 +331,52 @@ impl Riscv64Codegen {
         }
     }
 
+    /// 浮点字面量 → fa0（单精度）：4 字节 .rodata + `auipc` + `flw`
     pub(crate) fn load_float_fa0(&mut self, v: f32) {
         let off = align_rodata(&mut self.rodata, 4);
         let bits = v.to_bits();
         self.rodata.extend_from_slice(&bits.to_le_bytes());
+        if self.relocatable {
+            // 可重定位输出: 字面量必须在 .rodata 里有符号, 否则链接后取到错地址。
+            let sym = self.ensure_literal_sym(off, 4);
+            let flw = crate::codegen::riscv64::encoding::fl(
+                crate::codegen::riscv64::encoding::FMT_S,
+                10,
+                10,
+                0,
+            );
+            self.emit_literal_ref_reloc(sym, flw);
+            return;
+        }
         let pos = self.pos();
         self.emit_auipc_a0(0);
         self.emit_flw_fa0_a0(0);
-        self.float_refs.push((pos, off));
+        self.float_refs.push((pos, off, false));
+    }
+
+    /// 浮点字面量 → fa0（双精度）：8 字节 .rodata + `auipc` + `fld`
+    ///
+    /// 与单精度路径的关键差别是字面量宽度和载入指令：把 double 常量按 f32
+    /// 装载会让高位/指数错误（`fadd.d` 读到的是 NaN-box 后的单精度位型）。
+    pub(crate) fn load_double_fa0(&mut self, v: f64) {
+        let off = align_rodata(&mut self.rodata, 8);
+        let bits = v.to_bits();
+        self.rodata.extend_from_slice(&bits.to_le_bytes());
+        if self.relocatable {
+            let sym = self.ensure_literal_sym(off, 8);
+            let fld = crate::codegen::riscv64::encoding::fl(
+                crate::codegen::riscv64::encoding::FMT_D,
+                10,
+                10,
+                0,
+            );
+            self.emit_literal_ref_reloc(sym, fld);
+            return;
+        }
+        let pos = self.pos();
+        self.emit_auipc_a0(0);
+        self.emit_fld(10, 10, 0);
+        self.float_refs.push((pos, off, true));
     }
 
     pub(crate) fn store_a0(&mut self, off: i32) {

@@ -45,10 +45,14 @@ pub enum ValueType {
 }
 
 /// 编译期可确定的标量字面量（供多架构 IR lowering 使用）。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ExprLiteral {
     Int(i128),
     Float(crate::ast::FloatConst),
+    /// 字符串字面量（原始字节，不含结尾 NUL）。
+    /// 后端负责放进只读数据并取址；此前 `Expr::String` 降级成无 literal 的
+    /// Constant，后端只能给 0（`printf("hi")` 的实参丢失）。
+    Str(Vec<u8>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1637,7 +1641,7 @@ impl TypedExpr {
 
     /// Get the literal value if this is a literal expression.
     pub fn literal_value(&self) -> Option<ExprLiteral> {
-        self.literal
+        self.literal.clone()
     }
 }
 
@@ -1649,6 +1653,8 @@ impl ExprLiteral {
         match self {
             Self::Int(v) => *v,
             Self::Float(f) => f.as_f64() as i128,
+            // 字符串按首字节值（C 里只用于常量折叠的退化情形）
+            Self::Str(b) => b.first().copied().unwrap_or(0) as i128,
         }
     }
 
@@ -1657,6 +1663,7 @@ impl ExprLiteral {
         match self {
             Self::Int(v) => *v as f64,
             Self::Float(v) => v.as_f64(),
+            Self::Str(_) => 0.0,
         }
     }
 
@@ -1960,7 +1967,10 @@ impl Lowering {
                 // 实/虚部提取: 按一元运算降级 (profile 用途, 值透传)
                 (ExprKind::Unary(UnOp::Plus), vec![self.lower_expr(e)])
             },
-            Expr::String { .. } => (ExprKind::Constant, Vec::new()),
+            Expr::String { data, .. } => {
+                literal = Some(ExprLiteral::Str(data.clone()));
+                (ExprKind::Constant, Vec::new())
+            },
             Expr::Ident { name, .. } => {
                 // Static local 名字解析: 源名 -> mangled 名
                 let resolved_name = if let Some(ref func) = self.current_func {
@@ -2082,6 +2092,16 @@ impl Lowering {
                 // 方向判据取自外层 `expr` (非已重绑为操作数的 `e`); Assign 节点返回
                 // 右值 (= 新值), 故 `++i` 与丢弃值的 `i++` (for 步进) 语义正确。
                 let is_inc = matches!(expr, Expr::PostInc { .. } | Expr::PreInc { .. });
+                // 后缀 `x++` 的值是**旧值**，前缀 `++x` 是新值。原先两者都降成
+                // `Assign(x, x±1)`（值 = 新值），于是 `b = a++` 得 6、
+                // `arr[i++] = 7` 写到 index 1 —— 全是静默错值。
+                // 这里对后缀再包一层反向算术把值拉回旧值：
+                //   `x++` ≡ `(x = x + 1) - 1`
+                //   `x--` ≡ `(x = x - 1) + 1`
+                // 纯算术改写，无临时变量，因此不需要新 ExprKind（也就不会波及
+                // aarch64/x86_64 的 Assign 处理）。指针/unsigned 下精确；
+                // 浮点在 |x| 远大于 1 时可能丢 1（C 里这种写法本就少见）。
+                let is_post = matches!(expr, Expr::PostInc { .. } | Expr::PostDec { .. });
                 let operand = self.lower_expr(e);
                 let one = TypedExpr {
                     ty: operand.ty.clone(),
@@ -2095,12 +2115,27 @@ impl Lowering {
                 let rhs = TypedExpr {
                     ty: ty.clone(),
                     kind: ExprKind::Binary(bop),
-                    children: vec![operand.clone(), one],
+                    children: vec![operand.clone(), one.clone()],
                     span: span.clone(),
                     literal: None,
                     quals: QualifierFlags::NONE,
                 };
-                (ExprKind::Assign, vec![operand, rhs])
+                let assign_children = vec![operand, rhs];
+                let assign = TypedExpr {
+                    ty: ty.clone(),
+                    kind: ExprKind::Assign,
+                    children: assign_children.clone(),
+                    span: span.clone(),
+                    literal: None,
+                    quals: QualifierFlags::NONE,
+                };
+                if is_post {
+                    // 后缀: 把新值再算回旧值
+                    let undo = if is_inc { ast::BinOp::Sub } else { ast::BinOp::Add };
+                    (ExprKind::Binary(undo), vec![assign, one])
+                } else {
+                    (ExprKind::Assign, assign_children)
+                }
             },
             Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
                 (ExprKind::Aggregate, lower_inits(self, inits))

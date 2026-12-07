@@ -15,13 +15,26 @@ impl Riscv64Codegen {
                 } else if self.global_rodata.contains_key(name) {
                     self.load_global_addr_a0(name);
                 } else {
-                    self.li_a0(0);
+                    // 既不是局部也不是已知数据符号: 当作函数/外部符号取址,
+                    // 否则 `int (*p)(int,int) = add;` 会得到空指针。
+                    self.load_symbol_addr_a0(name);
                 }
             },
             ExprKind::Member(ref field_name) => {
                 let child = &expr.children[0];
-                if let ExprKind::Dereference = &child.kind {
+                // `p.x` 要 p 的地址；`q->x`（q 是指向聚合的指针）要 q 的**值**。
+                // 之前只认 Dereference 节点，于是 `q->x` 被算成 `&q + off`
+                // —— 写入落在 q 自己在栈上的槽位里。
+                let ptr_to_agg = match &child.ty {
+                    ValueType::Pointer(inner) => {
+                        matches!(inner.as_ref(), ValueType::Aggregate { .. })
+                    },
+                    _ => false,
+                };
+                if matches!(child.kind, ExprKind::Dereference) {
                     self.gen_expr(&child.children[0]);
+                } else if ptr_to_agg {
+                    self.gen_expr(child);
                 } else {
                     self.gen_lvalue_addr(child);
                 }

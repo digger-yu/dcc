@@ -11,9 +11,20 @@ use crate::ir::Module;
 impl Riscv64Codegen {
     pub(crate) fn build_output(&self) -> Vec<u8> {
         if self.relocatable {
-            crate::codegen::riscv64::elf_attributes::build_rel_object(
+            // `.data`/`.bss` 只在可重定位输出里发: 单块 exec 镜像只有一个 RWX
+            // 段（见 `elf::build_elf_riscv64` 的 PT_LOAD flags = 7），全局照旧进
+            // `.rodata` 也可写，节划分对那边没有意义。
+            let rw = crate::codegen::shared::elf::ElfRwData {
+                data: &self.data,
+                bss_size: self.bss_size,
+                data_align: 8,
+                bss_align: 8,
+                relocations: &self.data_relocations,
+            };
+            crate::codegen::riscv64::elf_attributes::build_rel_object_rw(
                 &self.code,
                 &self.rodata,
+                &rw,
                 &self.symbols,
                 &self.relocations,
                 &self.rodata_relocations,

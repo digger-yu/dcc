@@ -4,9 +4,9 @@
 use crate::codegen::riscv64::codegen::Riscv64Codegen;
 
 impl Riscv64Codegen {
+    /// `fcvt.s.w fa0, a0` —— 整数 → 单精度（int 在 a0，结果在 fa0）
     pub(crate) fn emit_fcvt_s_w_fa0(&mut self) {
-        let insn = 0xD0000053u32 | (10 << 7) | (10 << 15);
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit_fcvt_s_w(10, 10);
     }
 
     pub(crate) fn patch_jal(&mut self, at: u64, target: u64) {
@@ -59,7 +59,10 @@ impl Riscv64Codegen {
         self.patch_beq(at, 10, 0, target);
     }
 
-    pub(crate) fn patch_auipc_load(&mut self, at: u64, addr: u64) {
+    /// 回填浮点字面量装载：`auipc a0` + `flw/fld fa0, lo(a0)`。
+    ///
+    /// `is_double` 决定第二条指令是 `flw`（.s）还是 `fld`（.d）。
+    pub(crate) fn patch_auipc_load(&mut self, at: u64, addr: u64, is_double: bool) {
         let pc = at;
         let delta = (addr as i64 - pc as i64) as i32;
         let upper = (delta + 0x800) >> 12;
@@ -70,8 +73,9 @@ impl Riscv64Codegen {
             self.code[pos..pos + 4].copy_from_slice(&lui.to_le_bytes());
         }
         if pos + 8 <= self.code.len() {
-            let flw = (lower as u32 & 0xfff) << 20 | 10 << 15 | 0b010 << 12 | 10 << 7 | 0x07;
-            self.code[pos + 4..pos + 8].copy_from_slice(&flw.to_le_bytes());
+            let funct3 = if is_double { 0b011 } else { 0b010 };
+            let load = (lower as u32 & 0xfff) << 20 | 10 << 15 | funct3 << 12 | 10 << 7 | 0x07;
+            self.code[pos + 4..pos + 8].copy_from_slice(&load.to_le_bytes());
         }
     }
 

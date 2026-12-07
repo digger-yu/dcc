@@ -408,13 +408,13 @@ impl Aarch64Codegen {
     pub(crate) fn materialize_vector_aggregate(&mut self, expr: &TypedExpr) {
         // Optimization: if all elements are the same constant, use DUP
         let all_same_const = expr.children.len() >= 2 && {
-            let first_val = expr.children[0].literal.and_then(|l| match l {
+            let first_val = expr.children[0].literal.clone().and_then(|l| match l {
                 ExprLiteral::Int(v) => Some(v),
                 _ => None,
             });
             first_val.is_some()
                 && expr.children.iter().all(|c| {
-                    c.literal.and_then(|l| match l {
+                    c.literal.clone().and_then(|l| match l {
                         ExprLiteral::Int(v) => Some(v),
                         _ => None,
                     }) == first_val
@@ -422,7 +422,7 @@ impl Aarch64Codegen {
         };
         if all_same_const {
             // All elements are the same integer constant: use DUP
-            let val = expr.children[0].literal.unwrap();
+            let val = expr.children[0].literal.clone().unwrap();
             if let ExprLiteral::Int(v) = val {
                 self.mov_w0_imm(trunc_i32(v));
                 self.dup_v0_4s_w0();

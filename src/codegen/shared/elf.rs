@@ -231,48 +231,73 @@ pub const R_AARCH64_TPREL64: u32 = 1030;
 pub const R_AARCH64_DTPREL64: u32 = 1031;
 
 // RISC-V 重定位类型
+//
+// ⚠️ 这张表曾经整段照抄 x86_64 的编号（JAL=5、PCREL_HI20=20…），后果是
+// `jal` 被读成 JUMP_SLOT、PCREL_HI20 变 GOT_HI20、LO12 变 TLS_GOT_HI20，
+// 链接器直接断言 "accessed both as normal and thread local symbol"。
+// 真值一律以 binutils `elf.h` 的 `R_RISCV_*` 为准 —— 与 x86_64/aarch64 的
+// 编号**没有任何关系**，不许再"对齐"。
+pub const R_RISCV_NONE: u32 = 0;
 pub const R_RISCV_32: u32 = 1;
 pub const R_RISCV_64: u32 = 2;
-pub const R_RISCV_32_PCREL: u32 = 3;
-pub const R_RISCV_JAL: u32 = 5;
+pub const R_RISCV_RELATIVE: u32 = 3;
+pub const R_RISCV_COPY: u32 = 4;
+pub const R_RISCV_JUMP_SLOT: u32 = 5;
+pub const R_RISCV_TLS_DTPMOD32: u32 = 6;
+pub const R_RISCV_TLS_DTPMOD64: u32 = 7;
+pub const R_RISCV_TLS_DTPREL32: u32 = 8;
+pub const R_RISCV_TLS_DTPREL64: u32 = 9;
+pub const R_RISCV_TLS_TPREL32: u32 = 10;
+pub const R_RISCV_TLS_TPREL64: u32 = 11;
+pub const R_RISCV_TLSDESC: u32 = 12;
 pub const R_RISCV_BRANCH: u32 = 16;
+pub const R_RISCV_JAL: u32 = 17;
 pub const R_RISCV_CALL: u32 = 18;
 pub const R_RISCV_CALL_PLT: u32 = 19;
-pub const R_RISCV_PCREL_HI20: u32 = 20;
-pub const R_RISCV_PCREL_LO12_I: u32 = 21;
-pub const R_RISCV_PCREL_LO12_S: u32 = 22;
-pub const R_RISCV_HI20: u32 = 23;
-pub const R_RISCV_LO12_I: u32 = 24;
-pub const R_RISCV_LO12_S: u32 = 25;
-pub const R_RISCV_TPREL64: u32 = 6;
-pub const R_RISCV_TPOFF64: u32 = 7;
-pub const R_RISCV_TLS_DTPMOD32: u32 = 8;
-pub const R_RISCV_TLS_DTPREL64: u32 = 10;
-pub const R_RISCV_TLS_TPREL32: u32 = 11;
-pub const R_RISCV_TLS_TPREL64: u32 = 12;
+pub const R_RISCV_GOT_HI20: u32 = 20;
+pub const R_RISCV_TLS_GOT_HI20: u32 = 21;
+pub const R_RISCV_TLS_GD_HI20: u32 = 22;
+pub const R_RISCV_PCREL_HI20: u32 = 23;
+pub const R_RISCV_PCREL_LO12_I: u32 = 24;
+pub const R_RISCV_PCREL_LO12_S: u32 = 25;
+pub const R_RISCV_HI20: u32 = 26;
+pub const R_RISCV_LO12_I: u32 = 27;
+pub const R_RISCV_LO12_S: u32 = 28;
+pub const R_RISCV_TPREL_HI20: u32 = 29;
+pub const R_RISCV_TPREL_LO12_I: u32 = 30;
+pub const R_RISCV_TPREL_LO12_S: u32 = 31;
+pub const R_RISCV_TPREL_ADD: u32 = 32;
+pub const R_RISCV_ADD8: u32 = 33;
+pub const R_RISCV_ADD16: u32 = 34;
+pub const R_RISCV_ADD32: u32 = 35;
+pub const R_RISCV_ADD64: u32 = 36;
+pub const R_RISCV_SUB8: u32 = 37;
+pub const R_RISCV_SUB16: u32 = 38;
+pub const R_RISCV_SUB32: u32 = 39;
+pub const R_RISCV_SUB64: u32 = 40;
 pub const R_RISCV_ALIGN: u32 = 43;
+pub const R_RISCV_RVC_BRANCH: u32 = 44;
+pub const R_RISCV_RVC_JUMP: u32 = 45;
+pub const R_RISCV_GPREL_I: u32 = 47;
+pub const R_RISCV_GPREL_S: u32 = 48;
 pub const R_RISCV_RELAX: u32 = 51;
 pub const R_RISCV_SUB6: u32 = 52;
 pub const R_RISCV_SET6: u32 = 53;
-pub const R_RISCV_SUB8: u32 = 54;
-pub const R_RISCV_SET8: u32 = 55;
-pub const R_RISCV_SUB16: u32 = 56;
-pub const R_RISCV_SET16: u32 = 57;
-pub const R_RISCV_SUB32: u32 = 58;
-pub const R_RISCV_SET32: u32 = 59;
-pub const R_RISCV_RVC_BRANCH: u32 = 44;
-pub const R_RISCV_RVC_JUMP: u32 = 45;
-pub const R_RISCV_TPREL_HI20: u32 = 29;
-pub const R_RISCV_TPREL_LO12_I: u32 = 32;
-pub const R_RISCV_TPREL_LO12_S: u32 = 33;
-// TLSGD (Global Dynamic) relocations
-pub const R_RISCV_TLS_GD_HI20: u32 = 34;
-pub const R_RISCV_TLS_GD_LO12_I: u32 = 35;
-// TLSDESC (Descriptor) relocations
-pub const R_RISCV_TLSDESC_HI20: u32 = 36;
-pub const R_RISCV_TLSDESC_LOAD_LO12: u32 = 37;
-pub const R_RISCV_TLSDESC_ADD_LO12: u32 = 38;
-pub const R_RISCV_TLSDESC_CALL: u32 = 56;
+pub const R_RISCV_SET8: u32 = 54;
+pub const R_RISCV_SET16: u32 = 55;
+pub const R_RISCV_SET32: u32 = 56;
+pub const R_RISCV_32_PCREL: u32 = 57;
+pub const R_RISCV_PLT32: u32 = 59;
+pub const R_RISCV_SET_ULEB128: u32 = 60;
+pub const R_RISCV_SUB_ULEB128: u32 = 61;
+pub const R_RISCV_TLSDESC_HI20: u32 = 62;
+pub const R_RISCV_TLSDESC_LOAD_LO12: u32 = 63;
+pub const R_RISCV_TLSDESC_ADD_LO12: u32 = 64;
+pub const R_RISCV_TLSDESC_CALL: u32 = 65;
+// 别名：旧代码/内核里的两种写法，语义都是"TLS 相对偏移（静态链接形态）"。
+pub const R_RISCV_TPREL64: u32 = R_RISCV_TLS_TPREL64;
+pub const R_RISCV_TPOFF64: u32 = R_RISCV_TLS_TPREL64;
+pub const R_RISCV_TLS_GD_LO12_I: u32 = R_RISCV_TLSDESC_ADD_LO12;
 
 // MIPS 重定位类型
 pub const R_MIPS_NONE: u32 = 0;
@@ -349,6 +374,38 @@ pub struct ElfRela {
     pub sym_index: u32, // .symtab 中的符号索引
     pub rel_type: u32,  // R_X86_64_PC32 等
     pub addend: i64,
+}
+
+/// 可写数据载荷（`.data` / `.bss` / `.rela.data`）。
+///
+/// 为什么单独成结构体而不是给 `build_elf_rel_generic` 再加五个参数：
+/// aarch64 / mips64 都还没做数据节，调用点传 [`ElfRwData::EMPTY`] 即可，
+/// 节号布局与改动前**逐字节相同**（`present()` 为假时整条链路不分叉）。
+#[derive(Clone, Copy)]
+pub struct ElfRwData<'a> {
+    /// `.data` 内容（SHF_ALLOC | SHF_WRITE）
+    pub data: &'a [u8],
+    /// `.bss` 字节数（SHT_NOBITS，不占文件空间）
+    pub bss_size: u64,
+    pub data_align: u64,
+    pub bss_align: u64,
+    /// `.rela.data` 条目（`data` 里那些"存的是符号地址"的槽位）
+    pub relocations: &'a [ElfRela],
+}
+
+impl<'a> ElfRwData<'a> {
+    pub const EMPTY: ElfRwData<'static> = ElfRwData {
+        data: &[],
+        bss_size: 0,
+        data_align: 8,
+        bss_align: 8,
+        relocations: &[],
+    };
+
+    /// 是否需要发 `.data` / `.bss`（`.rela.data` 只随两者一起出现）
+    pub fn present(&self) -> bool {
+        !self.data.is_empty() || self.bss_size > 0
+    }
 }
 
 /// 自定义 ELF 节 (用于 section 属性)
@@ -756,6 +813,7 @@ pub fn build_elf_rel_aarch64(
         EM_AARCH64,
         text,
         rodata,
+        &ElfRwData::EMPTY,
         symbols,
         relocations,
         rodata_relocations,
@@ -822,6 +880,36 @@ pub fn build_elf_rel_riscv64(
         EM_RISCV,
         text,
         rodata,
+        &ElfRwData::EMPTY,
+        symbols,
+        relocations,
+        rodata_relocations,
+        extra_sections,
+        comdat_groups,
+        ELFDATA2LSB,
+    )
+}
+
+/// RISC-V ET_REL .o（带 `.data` / `.bss` / `.rela.data`）。
+///
+/// 与 [`build_elf_rel_riscv64`] 的唯一区别是可写数据节；`rw.present()` 为真时
+/// 节号固定为 `.text`=1 / `.rodata`=2 / `.data`=3 / `.bss`=4，后端按这三个常量
+/// 填 `st_shndx`（见 `codegen/riscv64/codegen/struct_def.rs` 的 `SEC_*`）。
+pub fn build_elf_rel_riscv64_rw(
+    text: &[u8],
+    rodata: &[u8],
+    rw: &ElfRwData<'_>,
+    symbols: &[ElfSym],
+    relocations: &[ElfRela],
+    rodata_relocations: &[ElfRela],
+    extra_sections: &[ElfSection],
+    comdat_groups: &[ComdatGroup],
+) -> Vec<u8> {
+    build_elf_rel_generic(
+        EM_RISCV,
+        text,
+        rodata,
+        rw,
         symbols,
         relocations,
         rodata_relocations,
@@ -836,6 +924,7 @@ fn build_elf_rel_generic(
     e_machine: u16,
     text: &[u8],
     rodata: &[u8],
+    rw: &ElfRwData<'_>,
     symbols: &[ElfSym],
     relocations: &[ElfRela],
     rodata_relocations: &[ElfRela],
@@ -887,11 +976,23 @@ fn build_elf_rel_generic(
         buf.push(0);
         off
     };
+    let has_rw = rw.present();
+    // `.data`/`.bss` 在场时 `.rodata` 一律发（哪怕是空节）: 后端把
+    // `.text`=1/.rodata=2/.data=3/.bss=4 当常量填 `st_shndx`，空 rodata 若被省掉，
+    // 后面所有节号整体前移一格，符号就会指向隔壁节。
+    let emit_rodata = !rodata.is_empty() || has_rw;
     let text_name = sec_name_off(&mut shstr, ".text");
-    let rodata_name = if rodata.is_empty() {
+    let rodata_name = if emit_rodata {
+        sec_name_off(&mut shstr, ".rodata")
+    } else {
+        0
+    };
+    let data_name = if has_rw { sec_name_off(&mut shstr, ".data") } else { 0 };
+    let bss_name = if has_rw { sec_name_off(&mut shstr, ".bss") } else { 0 };
+    let rela_data_name = if rw.relocations.is_empty() {
         0
     } else {
-        sec_name_off(&mut shstr, ".rodata")
+        sec_name_off(&mut shstr, ".rela.data")
     };
     let symtab_name = sec_name_off(&mut shstr, ".symtab");
     let strtab_name = sec_name_off(&mut shstr, ".strtab");
@@ -986,7 +1087,10 @@ fn build_elf_rel_generic(
         if is_identity_order {
             idx
         } else {
-            sym_index_map.get(idx as usize).copied().unwrap_or(idx)
+            // 后端的 sym_index 是 **1 基**（0 号是空符号），而 sym_index_map 按
+            // 0 基位置建表 ⇒ 必须减 1 再查。此前直接按 idx 查表，一旦符号排序不是
+            // 恒等（例如出现 .LC/.Lhi 这类局部符号），所有重定位都会指向前一个符号。
+            sym_index_map.get(idx as usize - 1).copied().unwrap_or(idx)
         }
     };
 
@@ -1007,14 +1111,31 @@ fn build_elf_rel_generic(
         rela_rodata.extend_from_slice(&ew_i64(rel.addend));
     }
 
+    let mut rela_data = Vec::new();
+    for rel in rw.relocations {
+        rela_data.extend_from_slice(&ew_u64(rel.offset));
+        let info = ((remap_sym_index(rel.sym_index) as u64) << 32) | (rel.rel_type as u64);
+        rela_data.extend_from_slice(&ew_u64(info));
+        rela_data.extend_from_slice(&ew_i64(rel.addend));
+    }
+
     let header_size = 64usize;
     let text_off = header_size;
     let rodata_off = align_up(text_off + text.len(), 8);
-    let mut cursor = if rodata.is_empty() {
-        rodata_off
-    } else {
+    let mut cursor = if emit_rodata {
         rodata_off + rodata.len()
+    } else {
+        rodata_off
     };
+    let data_off = if has_rw {
+        let off = align_up(cursor, rw.data_align.max(1) as usize);
+        cursor = off + rw.data.len();
+        off
+    } else {
+        cursor
+    };
+    // `.bss` 是 SHT_NOBITS: 不占文件字节, sh_offset 取当前光标即可
+    let bss_off = cursor;
     let symtab_off = align_up(cursor, 8);
     cursor = symtab_off + symtab.len();
     let strtab_off = cursor;
@@ -1028,6 +1149,13 @@ fn build_elf_rel_generic(
     } else {
         let off = align_up(cursor, 8);
         cursor = off + rela_rodata.len();
+        off
+    };
+    let rela_data_off = if rela_data.is_empty() {
+        cursor
+    } else {
+        let off = align_up(cursor, 8);
+        cursor = off + rela_data.len();
         off
     };
     let mut extra_layout: Vec<(u32, u64, &ElfSection)> = Vec::new();
@@ -1054,19 +1182,56 @@ fn build_elf_rel_generic(
     }
     let shoff = align_up(cursor, 8);
 
-    let n_sections = 1
-        + 1
-        + if rodata.is_empty() { 0 } else { 1 }
-        + 3
-        + 1
-        + if rela_rodata.is_empty() { 0 } else { 1 }
-        + extra_sections.len()
-        + comdat_groups.len()
-        + 1; // .note.GNU-stack
-
-    let symtab_idx = if rodata.is_empty() { 2u32 } else { 3 };
-    let strtab_idx = symtab_idx + 1;
-    let shstrtab_idx = strtab_idx + 1;
+    // 节号一律**递增算**（原来是手写公式，加一节就要重推一遍，且极易与节头的
+    // 书写顺序脱节）。顺序 = 下列变量的声明顺序 = 后面节头的书写顺序，三者同源。
+    let mut next_idx: u16 = 1; // 0 号是 SHT_NULL
+    next_idx += 1; // .text
+    let rodata_idx = if emit_rodata {
+        let i = next_idx;
+        next_idx += 1;
+        i
+    } else {
+        0
+    };
+    let data_idx = if has_rw {
+        let i = next_idx;
+        next_idx += 1;
+        i
+    } else {
+        0
+    };
+    let _bss_idx = if has_rw {
+        let i = next_idx;
+        next_idx += 1;
+        i
+    } else {
+        0
+    };
+    let symtab_idx = next_idx as u32;
+    next_idx += 1;
+    let strtab_idx = next_idx as u32;
+    next_idx += 1;
+    let shstrtab_idx = next_idx as u32;
+    next_idx += 1;
+    next_idx += 1; // .rela.text
+    let _rela_rodata_idx = if rela_rodata.is_empty() {
+        0
+    } else {
+        let i = next_idx;
+        next_idx += 1;
+        i
+    };
+    let _rela_data_idx = if rela_data.is_empty() {
+        0
+    } else {
+        let i = next_idx;
+        next_idx += 1;
+        i
+    };
+    next_idx += extra_sections.len() as u16;
+    next_idx += comdat_groups.len() as u16;
+    next_idx += 1; // .note.GNU-stack
+    let n_sections = next_idx as usize;
 
     let mut out = Vec::with_capacity(shoff + n_sections * 64);
     out.extend_from_slice(&ELFMAG);
@@ -1091,9 +1256,13 @@ fn build_elf_rel_generic(
 
     pad_to(&mut out, text_off);
     out.extend_from_slice(text);
-    if !rodata.is_empty() {
+    if emit_rodata {
         pad_to(&mut out, rodata_off);
         out.extend_from_slice(rodata);
+    }
+    if has_rw {
+        pad_to(&mut out, data_off);
+        out.extend_from_slice(rw.data);
     }
     pad_to(&mut out, symtab_off);
     out.extend_from_slice(&symtab);
@@ -1107,6 +1276,10 @@ fn build_elf_rel_generic(
         pad_to(&mut out, rela_rodata_off);
         out.extend_from_slice(&rela_rodata);
     }
+    if !rela_data.is_empty() {
+        pad_to(&mut out, rela_data_off);
+        out.extend_from_slice(&rela_data);
+    }
     for (_, off, sec) in &extra_layout {
         pad_to(&mut out, *off as usize);
         out.extend_from_slice(&sec.data);
@@ -1117,10 +1290,6 @@ fn build_elf_rel_generic(
         out.extend_from_slice(data);
     }
     pad_to(&mut out, shoff);
-
-    let rela_text_idx = shstrtab_idx + 1;
-    let rodata_idx = if rodata.is_empty() { 0 } else { 2 };
-    let _rela_rodata_idx = if rela_rodata.is_empty() { 0 } else { rela_text_idx + 1 };
 
     // SHN_NULL 占位节头: 64 字节全零, 端序无从谈起 (但形参仍需显式给)。
     write_section_header(&mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, is_be);
@@ -1138,7 +1307,7 @@ fn build_elf_rel_generic(
         0,
         is_be,
     );
-    if !rodata.is_empty() {
+    if emit_rodata {
         write_section_header(
             &mut out,
             rodata_name,
@@ -1150,6 +1319,38 @@ fn build_elf_rel_generic(
             0,
             0,
             8,
+            0,
+            is_be,
+        );
+    }
+    if has_rw {
+        // [.data] 可写，占文件字节
+        write_section_header(
+            &mut out,
+            data_name,
+            SHT_PROGBITS,
+            SHF_ALLOC | SHF_WRITE,
+            0,
+            data_off as u64,
+            rw.data.len() as u64,
+            0,
+            0,
+            rw.data_align.max(1),
+            0,
+            is_be,
+        );
+        // [.bss] SHT_NOBITS: 只有大小，没有文件内容
+        write_section_header(
+            &mut out,
+            bss_name,
+            SHT_NOBITS,
+            SHF_ALLOC | SHF_WRITE,
+            0,
+            bss_off as u64,
+            rw.bss_size,
+            0,
+            0,
+            rw.bss_align.max(1),
             0,
             is_be,
         );
@@ -1225,6 +1426,22 @@ fn build_elf_rel_generic(
             rela_rodata.len() as u64,
             symtab_idx,
             rodata_idx as u32,
+            8,
+            24,
+            is_be,
+        );
+    }
+    if !rela_data.is_empty() {
+        write_section_header(
+            &mut out,
+            rela_data_name,
+            SHT_RELA,
+            SHF_INFO_LINK,
+            0,
+            rela_data_off as u64,
+            rela_data.len() as u64,
+            symtab_idx,
+            data_idx as u32,
             8,
             24,
             is_be,
@@ -2426,6 +2643,7 @@ pub fn build_elf_rel_mips64(
         EM_MIPS,
         text,
         rodata,
+        &ElfRwData::EMPTY,
         symbols,
         relocations,
         rodata_relocations,

@@ -54,9 +54,18 @@ impl Backend for Riscv64Codegen {
         if !self.diagnostics.is_empty() {
             return Err(self.diagnostics.clone());
         }
-        Ok(crate::codegen::riscv64::elf_attributes::build_rel_object(
+        // 全局对象的可写数据（`.data` / `.bss` / `.rela.data`）
+        let rw = elf::ElfRwData {
+            data: &self.data,
+            bss_size: self.bss_size,
+            data_align: 8,
+            bss_align: 8,
+            relocations: &self.data_relocations,
+        };
+        Ok(crate::codegen::riscv64::elf_attributes::build_rel_object_rw(
             &self.code,
             &self.rodata,
+            &rw,
             &self.symbols,
             &self.relocations,
             &self.rodata_relocations,
@@ -80,8 +89,8 @@ fn build_image(cg: &Riscv64Codegen) -> CommonImage {
     CommonImage {
         code: cg.code.clone(),
         rodata: cg.rodata.clone(),
-        data: vec![],
-        bss: 0,
+        data: cg.data.clone(),
+        bss: cg.bss_size,
         tls: TlsImage::default(),
         symbols: ObjectSymbols {
             globals: cg

@@ -71,6 +71,16 @@ impl Insn {
         }
     }
 
+    /// 取出 `RawU32`/`RawU16` 的原始编码字（供扩展门控做位型解码）。
+    /// 其它（`Nop`/`Ecall`/...）都是基础 I 指令，不需要门控。
+    pub fn raw_word(&self) -> Option<u32> {
+        match self.op {
+            Riscv64Opcode::RawU32 => Some(Self::imm_val(&self.ops[0]) as u32),
+            Riscv64Opcode::RawU16 => Some(Self::imm_val(&self.ops[0]) as u16 as u32),
+            _ => None,
+        }
+    }
+
     pub fn to_rec(&self, pc: u64) -> InsnRec {
         let opcode_id = self.op as u16;
         let mut rec = InsnRec::new(opcode_id, &self.ops[..]);

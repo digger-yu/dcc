@@ -18,17 +18,56 @@ impl Riscv64Codegen {
                     Type::Struct(..) | Type::Union(..) | Type::Array(..) => Some(v.ty.size()),
                     _ => None,
                 };
+                // 按声明类型宽度落栈: store_a0 恒发 sw, 会把指针/long/double
+                // 的高 32 位截掉（`int (*p)(int,int) = add;` 即如此）。
+                let store_sz = v.ty.size().clamp(1, 8);
+                // 浮点局部: 值是放在 fa0 的, 不能按整数 a0 存（否则整槽是垃圾）。
+                let float_bits = match &v.ty {
+                    Type::Float => Some(32usize),
+                    Type::Double => Some(64usize),
+                    _ => None,
+                };
+                let store = |cg: &mut Self| match float_bits {
+                    Some(32) => cg.emit_fsw(10, 2, off),
+                    Some(_) => cg.emit_fsd(10, 2, off),
+                    None => cg.emit_store_sz(10, 2, off, store_sz),
+                };
                 if let Some(expr) = ir.expressions.first() {
-                    self.gen_expr(expr);
                     match agg_sz {
-                        Some(size) => self.copy_ptrreg_to_sp(off, 10, size),
-                        None => self.store_a0(off),
+                        // 聚合字面量: 直接按声明布局写进目标槽（先清零，再逐成员写），
+                        // 省掉"物化到临时区再整块拷贝"的一轮，也避免成员错位。
+                        Some(size) if matches!(expr.kind, crate::ir::ExprKind::Aggregate) => {
+                            let mut cleared = 0usize;
+                            while cleared < size {
+                                self.emit_sd(0, 2, off + cleared as i32);
+                                cleared += 8;
+                            }
+                            self.store_agg_typed(expr, off, &v.ty);
+                        },
+                        Some(size) => {
+                            self.gen_expr(expr);
+                            self.copy_ptrreg_to_sp(off, 10, size);
+                        },
+                        None => {
+                            // 浮点局部: 整数初值 (`double s = 0;`) 必须先转成
+                            // 浮点进 fa0，否则存下去的是 fa0 里的垃圾。
+                            match float_bits {
+                                Some(bits) => self.gen_float_operand(expr, bits as u32),
+                                None => {
+                                    self.gen_expr(expr);
+                                    // `unsigned long ul = u;`（u 为 unsigned int）
+                                    // 要零扩展到 64 位，前端不给这里插 Cast。
+                                    self.widen_int_a0_to_ast(&expr.ty, &v.ty);
+                                },
+                            }
+                            store(self);
+                        },
                     }
                 } else if let Some(init) = &v.init {
                     self.gen_expr_from_ast(init);
                     match agg_sz {
                         Some(size) => self.copy_ptrreg_to_sp(off, 10, size),
-                        None => self.store_a0(off),
+                        None => store(self),
                     }
                 }
             },
@@ -79,12 +118,19 @@ impl Riscv64Codegen {
                     }
                     // 结果已在 a0, HFA 浮点字段加载到 fa0-fa3
                 } else {
-                    if let Some(expr) = ir.expressions.first() {
+                    let src_ty = if let Some(expr) = ir.expressions.first() {
                         self.gen_expr(expr);
+                        Some(expr.ty.clone())
                     } else if let Some(e) = val.as_ref() {
                         self.gen_expr_from_ast(e);
+                        None
                     } else {
                         self.li_a0(0);
+                        None
+                    };
+                    if let Some(src) = src_ty {
+                        // `return u;`（返回类型是 unsigned long）同样要零扩展
+                        self.widen_int_a0_to(&src, &ret_ty);
                     }
                 }
                 self.ret();

@@ -278,9 +278,10 @@ impl Aarch64Codegen {
                 self.gen_vector_expr(&expr.children[0]);
                 let idx = expr.children[1]
                     .literal
+                    .clone()
                     .and_then(|lit| match lit {
                         ExprLiteral::Int(v) => Some(v as usize),
-                        ExprLiteral::Float(_) => None,
+                        _ => None,
                     })
                     .unwrap_or(0);
                 self.extract_vector_lane_w0(idx);

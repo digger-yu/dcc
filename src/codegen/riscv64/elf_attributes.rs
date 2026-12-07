@@ -218,11 +218,37 @@ pub(crate) fn build_rel_object(
     comdat_groups: &[ComdatGroup],
     target: &Target,
 ) -> Vec<u8> {
-    let mut secs: Vec<ElfSection> = extra_sections.to_vec();
-    secs.push(attributes_section(target));
-    let mut out = elf::build_elf_rel_riscv64(
+    build_rel_object_rw(
         text,
         rodata,
+        &elf::ElfRwData::EMPTY,
+        symbols,
+        relocations,
+        rodata_relocations,
+        extra_sections,
+        comdat_groups,
+        target,
+    )
+}
+
+/// 同上，但带 `.data` / `.bss` / `.rela.data`（全局对象的可写数据）。
+pub(crate) fn build_rel_object_rw(
+    text: &[u8],
+    rodata: &[u8],
+    rw: &elf::ElfRwData<'_>,
+    symbols: &[ElfSym],
+    relocations: &[ElfRela],
+    rodata_relocations: &[ElfRela],
+    extra_sections: &[ElfSection],
+    comdat_groups: &[ComdatGroup],
+    target: &Target,
+) -> Vec<u8> {
+    let mut secs: Vec<ElfSection> = extra_sections.to_vec();
+    secs.push(attributes_section(target));
+    let mut out = elf::build_elf_rel_riscv64_rw(
+        text,
+        rodata,
+        rw,
         symbols,
         relocations,
         rodata_relocations,

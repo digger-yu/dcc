@@ -3,23 +3,120 @@
 // import paths were adjusted for the modular layout.
 use crate::ast::BinOp;
 use crate::codegen::riscv64::codegen::{
-    is_complex_ty, is_float_ty, is_vector_ty, trunc_i32, value_type_size, Riscv64Codegen,
+    float_bits, is_complex_ty, is_float_ty, is_vector_ty, trunc_i32, value_type_size,
+    Riscv64Codegen,
 };
 use crate::ir::{ExprKind, ExprLiteral, TypedExpr, ValueType};
+
+/// 求值期间是否会破坏 `fa1`（浮点二元运算的"左值寄存器"）。
+///
+/// `fa1` 是 caller-saved：右子树里只要有函数调用，我们摆在 `fa1` 的左值就没了；
+/// 而右子树自己若含浮点二元运算，它内部也要用 `fa1` 当左值暂存。两种情况下
+/// 左值都必须先落栈，其余情况直接 `fsgnj` 搬一下即可 —— 省掉一次
+/// `fsd`+`fld` 往返（`dadd` 的 `fld` 条数因此从 3 回到 2）。
+fn rhs_clobbers_fa1(expr: &TypedExpr) -> bool {
+    if matches!(expr.kind, ExprKind::Call | ExprKind::VaArg { .. }) {
+        return true;
+    }
+    if matches!(expr.kind, ExprKind::Binary(_)) && is_float_ty(&expr.ty) {
+        return true;
+    }
+    expr.children.iter().any(rhs_clobbers_fa1)
+}
 
 impl Riscv64Codegen {
     pub(crate) fn gen_float_expr(&mut self, expr: &TypedExpr) -> bool {
         match &expr.kind {
             ExprKind::Constant => {
-                if let Some(ExprLiteral::Float(v)) = expr.literal {
-                    self.load_float_fa0(v.as_f64() as f32);
-                    return true;
+                match &expr.literal {
+                    Some(ExprLiteral::Float(v)) => {
+                        // 按目标格式装载: double 字面量必须是 8 字节 + fld,
+                        // 否则 fadd.d 读到的会是按 f32 截断的位型。
+                        if float_bits(&expr.ty) == 64 {
+                            self.load_double_fa0(v.as_f64());
+                        } else {
+                            self.load_float_fa0(v.as_f64() as f32);
+                        }
+                        return true;
+                    },
+                    // 整型字面量出现在浮点上下文（`(double)3` 常量折叠后的形态）:
+                    // 先按整数装进 a0, 再按数值范围选 fcvt 变体。
+                    Some(ExprLiteral::Int(v)) => {
+                        let v = *v;
+                        let d = float_bits(&expr.ty) == 64;
+                        if v >= i128::from(i32::MIN) && v <= i128::from(i32::MAX) {
+                            self.li_a0(v as i32);
+                            if d {
+                                self.emit_fcvt_d_w(10, 10)
+                            } else {
+                                self.emit_fcvt_s_w(10, 10)
+                            }
+                        } else if v >= 0 && v <= i128::from(u32::MAX) {
+                            self.li_a0(v as u32 as i32);
+                            if d {
+                                self.emit_fcvt_d_wu(10, 10)
+                            } else {
+                                self.emit_fcvt_s_wu(10, 10)
+                            }
+                        } else if v >= 0 && v <= i128::from(u64::MAX) {
+                            self.load_const64_a0(v as u64);
+                            if d {
+                                self.emit_fcvt_d_lu(10, 10)
+                            } else {
+                                self.emit_fcvt_s_lu(10, 10)
+                            }
+                        } else {
+                            self.load_const64_a0(v as i64 as u64);
+                            if d {
+                                self.emit_fcvt_d_l(10, 10)
+                            } else {
+                                self.emit_fcvt_s_l(10, 10)
+                            }
+                        }
+                        return true;
+                    },
+                    // 字符串常量出现在浮点上下文属前端异常：按整数路径给地址
+                    Some(ExprLiteral::Str(_)) => {
+                        return self.gen_expr(expr);
+                    },
+                    None => {},
                 }
             },
-            ExprKind::Binary(op) if expr.children.len() >= 2 => {
+            // 浮点一元负号/绝对值: -x 用 fsgnjn fd, x, x（不需要 fsub）
+            ExprKind::Unary(op) if !expr.children.is_empty() => {
                 self.gen_float_expr(&expr.children[0]);
-                self.mv_fa1_fa0(); // save left to fa1
-                self.gen_float_expr(&expr.children[1]);
+                if matches!(op, crate::ast::UnOp::Neg) {
+                    if float_bits(&expr.ty) == 64 {
+                        self.emit_fneg_d(10, 10);
+                    } else {
+                        self.emit_fneg_s(10, 10);
+                    }
+                }
+                return true;
+            },
+            ExprKind::Binary(op) if expr.children.len() >= 2 => {
+                let bits = float_bits(&expr.ty);
+                // 两侧都归一化到本节点格式: 混合算术里的整数操作数
+                // (`d * 2`) 与单双混用都靠这一步转对。
+                // 侧别归一化后才搬左值：`fsgnj.s` 只搬低 32 位，混用格式时会丢
+                // 高位，所以这里必须按本节点的 `bits` 选 .s / .d 形式。
+                self.gen_float_operand(&expr.children[0], bits);
+                if rhs_clobbers_fa1(&expr.children[1]) {
+                    // 右子树会动 fa1（含调用或含浮点二元）：左值先落栈，
+                    // 右值求完再取回 fa1。
+                    let lhs_slot = self.alloc_local("<fbin_lhs>", 8);
+                    self.emit_fsd(10, 2, lhs_slot);
+                    self.gen_float_operand(&expr.children[1], bits);
+                    self.emit_fld(11, 2, lhs_slot);
+                } else {
+                    // 右子树不碰 fa1：直接搬过去，省掉 fsd/fld 往返。
+                    if bits == 64 {
+                        self.emit_fsgnj_d(11, 10, 10);
+                    } else {
+                        self.emit_fsgnj_s(11, 10, 10);
+                    }
+                    self.gen_float_operand(&expr.children[1], bits);
+                }
                 // Now fa0 = right, fa1 = left
                 self.float_binop_fa0(*op, &expr.ty);
                 return true;
@@ -52,6 +149,17 @@ impl Riscv64Codegen {
                     }
                     return true;
                 }
+                // 全局浮点对象: 取地址后按格式装载（此前落到下面"给 0.0"的兜底，
+                // 读 `double gd` 恒得 0）
+                if self.global_rodata.contains_key(name) {
+                    self.load_global_addr_a0(name);
+                    if float_bits(&expr.ty) == 64 {
+                        self.emit_fld(10, 10, 0);
+                    } else {
+                        self.emit_flw(10, 10, 0);
+                    }
+                    return true;
+                }
                 // Local not found in locals map - might be a function parameter
                 // or global. Fall through to gen_expr for handling.
                 if !is_float_ty(&expr.ty) && !is_vector_ty(&expr.ty) && self.gen_expr(expr) {
@@ -79,29 +187,34 @@ impl Riscv64Codegen {
             ExprKind::Assign if expr.children.len() >= 2 => {
                 self.gen_float_expr(&expr.children[1]);
                 let lhs = &expr.children[0];
-                match &lhs.kind {
-                    ExprKind::Local(ref name) => {
-                        if let Some(&off) = self.locals.get(name) {
-                            let bits = match &lhs.ty {
-                                ValueType::Float { bits } => *bits,
-                                _ => 32,
-                            };
-                            if bits <= 32 {
-                                // FSW fa0, off(sp)
-                                let imm = off as u32 & 0xfff;
-                                let insn = imm << 20 | 2 << 15 | 0b010 << 12 | 10 << 7 | 0x27;
-                                self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
-                            } else {
-                                self.emit_fsd(10, 2, off);
-                            }
-                            return true;
+                let bits = match &lhs.ty {
+                    ValueType::Float { bits } => *bits,
+                    _ => 32,
+                };
+                // 快路径: 局部标量 / 局部结构体成员（地址是编译期常量偏移）
+                if let ExprKind::Local(ref name) = &lhs.kind {
+                    if let Some(&off) = self.locals.get(name) {
+                        if bits <= 32 {
+                            // 别手搓 S 型编码: FSW 的 imm 要拆成 [11:5]/[4:0]，
+                            // 整段 `imm << 20` 会写进 rs2 字段（旧写法把值存到
+                            // 固定的 10(sp)，于是 `s += x` 永远不落到 s 的槽）。
+                            self.emit_fsw(10, 2, off);
+                        } else {
+                            self.emit_fsd(10, 2, off);
                         }
-                    },
-                    ExprKind::Member(ref field_name) if !lhs.children.is_empty() => {
-                        let child = &lhs.children[0];
-                        if let ExprKind::Local(ref name) = child.kind {
+                        return true;
+                    }
+                }
+                // 快路径只适用于"结构体**值**局部"的成员（地址 = sp+off+field）。
+                // `it->price`（局部是**指针**）必须走下面的通用左值路径，
+                // 否则会写进指针变量自己的栈槽，把栈写坏。
+                if let ExprKind::Member(ref field_name) = &lhs.kind {
+                    if !lhs.children.is_empty()
+                        && matches!(lhs.children[0].ty, ValueType::Aggregate { .. })
+                    {
+                        if let ExprKind::Local(ref name) = &lhs.children[0].kind {
                             if let Some(&off) = self.locals.get(name) {
-                                let struct_name = match &child.ty {
+                                let struct_name = match &lhs.children[0].ty {
                                     ValueType::Aggregate { name, .. } => Some(name.clone()),
                                     _ => None,
                                 };
@@ -113,76 +226,120 @@ impl Riscv64Codegen {
                                         })
                                     })
                                     .unwrap_or(0);
-                                let bits = match &lhs.ty {
-                                    ValueType::Float { bits } => *bits,
-                                    _ => 32,
-                                };
                                 if bits <= 32 {
-                                    let imm = (off + field_off as i32) as u32 & 0xfff;
-                                    let insn = imm << 20 | 2 << 15 | 0b010 << 12 | 10 << 7 | 0x27;
-                                    self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+                                    self.emit_fsw(10, 2, off + field_off as i32);
                                 } else {
                                     self.emit_fsd(10, 2, off + field_off as i32);
                                 }
                                 return true;
                             }
                         }
-                    },
-                    _ => {},
+                    }
                 }
+                // 通用左值（全局标量/下标/解引用/指针成员）: 值先落栈
+                // （求地址的过程可能破坏 fa0），再按左值地址写回。
+                let slot = self.alloc_local("<fasgn>", 8);
+                self.emit_fsd(10, 2, slot);
+                self.gen_lvalue_addr(lhs);
+                self.emit_fld(10, 2, slot);
+                if bits <= 32 {
+                    self.emit_fsw(10, 10, 0);
+                } else {
+                    self.emit_fsd(10, 10, 0);
+                }
+                return true;
             },
             // Float member access: load from struct field
             ExprKind::Member(ref field_name) if !expr.children.is_empty() => {
                 let child = &expr.children[0];
+                // 只有"结构体**值**局部 + 编译期字段偏移"才能直接用 sp+off。
+                // `it->price`（局部是指针）必须走下面的左值地址路径。
                 if let ExprKind::Local(ref name) = child.kind {
-                    if let Some(&off) = self.locals.get(name) {
-                        let struct_name = match &child.ty {
-                            ValueType::Aggregate { name, .. } => Some(name.clone()),
-                            _ => None,
-                        };
-                        let field_off = struct_name
-                            .and_then(|name| {
-                                self.aggregate_fields.get(&name).and_then(|(fields, _)| {
-                                    crate::ast::find_field(fields, field_name)
-                                        .map(|(f, extra)| f.offset + extra)
+                    if matches!(child.ty, ValueType::Aggregate { .. }) {
+                        if let Some(&off) = self.locals.get(name) {
+                            let struct_name = match &child.ty {
+                                ValueType::Aggregate { name, .. } => Some(name.clone()),
+                                _ => None,
+                            };
+                            let field_off = struct_name
+                                .and_then(|name| {
+                                    self.aggregate_fields.get(&name).and_then(|(fields, _)| {
+                                        crate::ast::find_field(fields, field_name)
+                                            .map(|(f, extra)| f.offset + extra)
+                                    })
                                 })
-                            })
-                            .unwrap_or(0);
-                        let bits = match &expr.ty {
-                            ValueType::Float { bits } => *bits,
-                            _ => 32,
-                        };
-                        if bits <= 32 {
-                            // FLW fa0, off+field_off(sp)
-                            let imm = (off + field_off as i32) as u32 & 0xfff;
-                            let insn = imm << 20 | 2 << 15 | 0b010 << 12 | 10 << 7 | 0x07;
-                            self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
-                        } else {
-                            self.emit_fld(10, 2, off + field_off as i32);
+                                .unwrap_or(0);
+                            let bits = match &expr.ty {
+                                ValueType::Float { bits } => *bits,
+                                _ => 32,
+                            };
+                            if bits <= 32 {
+                                self.emit_flw(10, 2, off + field_off as i32);
+                            } else {
+                                self.emit_fld(10, 2, off + field_off as i32);
+                            }
+                            return true;
                         }
-                        return true;
                     }
                 }
+                // 非"局部结构体"的成员访问（`p[i].f`、`(*p).f`、全局结构体成员）:
+                // 一律走左值地址再按格式装载。
+                self.gen_lvalue_addr(expr);
+                if float_bits(&expr.ty) == 64 {
+                    self.emit_fld(10, 10, 0);
+                } else {
+                    self.emit_flw(10, 10, 0);
+                }
+                return true;
             },
-            // Cast: float→float or int→float
+            // 浮点下标/解引用 (`double a[]; a[i]`、`*p`): 先算地址再装载
+            ExprKind::Index | ExprKind::Dereference => {
+                self.gen_lvalue_addr(expr);
+                if float_bits(&expr.ty) == 64 {
+                    self.emit_fld(10, 10, 0);
+                } else {
+                    self.emit_flw(10, 10, 0);
+                }
+                return true;
+            },
+            // Cast: float→float / float→int / int→float
             ExprKind::Cast if !expr.children.is_empty() => {
                 let child = &expr.children[0];
                 if is_float_ty(&child.ty) && !is_float_ty(&expr.ty) {
-                    // Float → Int: delegate to gen_expr
+                    // Float → Int: 交给 gen_expr（按目标整数宽度选 fcvt）
                     return self.gen_expr(expr);
                 }
-                // Target is float: evaluate child
+                if is_float_ty(&child.ty) && is_float_ty(&expr.ty) {
+                    // Float → Float: (float)d 要 fcvt.s.d, (double)f 要 fcvt.d.s
+                    self.gen_float_expr(child);
+                    let src_bits = float_bits(&child.ty);
+                    let dst_bits = float_bits(&expr.ty);
+                    if src_bits == 64 && dst_bits <= 32 {
+                        self.emit_fcvt_s_d(10, 10);
+                    } else if src_bits <= 32 && dst_bits == 64 {
+                        self.emit_fcvt_d_s(10, 10);
+                    }
+                    return true;
+                }
+                // Target is float: evaluate child (integer in a0)
                 self.gen_expr(child);
-                if !is_float_ty(&child.ty) && is_float_ty(&expr.ty) {
-                    // Int → Float: gen_expr put integer in a0,
-                    // emit FCVT.S.W to convert to float in fa0
-                    let is_unsigned = matches!(&child.ty, ValueType::Integer { signed: false, .. });
-                    if is_unsigned {
-                        // FCVT.S.WU fa0, a0
-                        self.emit_fcvt_s_wu(10, 10);
-                    } else {
-                        // FCVT.S.W fa0, a0
-                        self.emit_fcvt_s_w_fa0();
+                if is_float_ty(&expr.ty) {
+                    // Int → Float: 宽度(32/64) × 符号 × 目标格式(.s/.d) 共 8 种
+                    let (src_bits, src_signed) = match &child.ty {
+                        ValueType::Integer { bits, signed } => (*bits as u32, *signed),
+                        ValueType::Pointer(_) => (64, false),
+                        _ => (32, true),
+                    };
+                    let dst_double = float_bits(&expr.ty) == 64;
+                    match (src_bits <= 32, src_signed, dst_double) {
+                        (true, true, false) => self.emit_fcvt_s_w(10, 10),
+                        (true, false, false) => self.emit_fcvt_s_wu(10, 10),
+                        (false, true, false) => self.emit_fcvt_s_l(10, 10),
+                        (false, false, false) => self.emit_fcvt_s_lu(10, 10),
+                        (true, true, true) => self.emit_fcvt_d_w(10, 10),
+                        (true, false, true) => self.emit_fcvt_d_wu(10, 10),
+                        (false, true, true) => self.emit_fcvt_d_l(10, 10),
+                        (false, false, true) => self.emit_fcvt_d_lu(10, 10),
                     }
                 }
                 return true;
@@ -222,7 +379,8 @@ impl Riscv64Codegen {
             },
             ExprKind::Local(ref name) => {
                 if let Some(&off) = self.locals.get(name) {
-                    self.load_a0(off);
+                    let sz = value_type_size(&expr.ty).clamp(1, 8);
+                    self.emit_load_sz(10, 2, off, sz);
                 } else {
                     self.li_a0(0);
                 }

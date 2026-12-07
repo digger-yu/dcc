@@ -23,9 +23,11 @@ mod backend;
 mod codegen;
 mod elf_attributes;
 mod emit;
+mod encoding;
 mod expression_impl;
 mod expression_impl2;
 mod expression_impl3;
+mod ext_gate;
 mod insn;
 mod special;
 

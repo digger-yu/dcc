@@ -321,6 +321,7 @@ AST 降级到 Typed IR 及验证阶段的语义错误（通常需 `-c` 或完整
 | `E0316` / `E0317` / `E0318` | x86_64 inline asm | 寄存器名非法 / 缺 asm guard / 使用保留寄存器 |
 | `E0319` | driver | `-m32` 的 C 输入没有后端（`-m16` 已由 `src/codegen/x86_16/` 覆盖） |
 | `E0320` | link | `--whole-archive` 处理失败 |
+| `E0322` | riscv64 codegen | 后端尚不支持的语言特性（目前：`__int128`，缺 128 位寄存器对表示） |
 | `E0360` | x86-16 codegen | x86-16 后端尚未支持的形状（位域成员访问等） |
 | `E0361` | x86-16 inline asm | 模板无法编码（不透传 GAS） |
 | `E0362` | x86-16 codegen | 不支持的 `va_list` 形式 |

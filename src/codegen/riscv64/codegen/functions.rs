@@ -3,9 +3,10 @@
 // import paths were adjusted for the modular layout.
 use crate::ast::{BlockItem, Decl, Expr, FuncDecl, Stmt, Type};
 use crate::codegen::riscv64::codegen::{
-    aggregate_size, is_aggregate, stmt_has_call, Riscv64Codegen,
+    agg_pass_plan, aggregate_size, classify_hfa_type, classify_rv_hfa, hfa_pass_plan, is_aggregate,
+    stmt_has_call, HfaPass, Riscv64Codegen,
 };
-use crate::ir::Function;
+use crate::ir::{ExprKind, Function, ValueType};
 use std::collections::HashMap;
 
 /// 干跑 (measure-pass) 前的可回滚状态快照。
@@ -26,6 +27,10 @@ struct RvMeasureState {
     labels: HashMap<String, u64>,
     locals: HashMap<String, i32>,
     global_rodata: HashMap<String, u64>,
+    global_sec: HashMap<String, u16>,
+    data_len: usize,
+    bss_size: u64,
+    data_relocations_len: usize,
     float_refs_len: usize,
     const64_refs_len: usize,
     sym_index: HashMap<String, u32>,
@@ -39,6 +44,7 @@ struct RvMeasureState {
     va_flt_offs: i32,
     raw_func_asm_lines_len: usize,
     diagnostics_len: usize,
+    reported_i128_unsupported: bool,
     mcount_loc_entries_len: usize,
     break_continue_stack_len: usize,
     line_entries_len: usize,
@@ -91,6 +97,15 @@ impl Riscv64Codegen {
             }
             return;
         }
+        // 出参溢出区必须在任何局部变量之前预留（psABI: 栈上实参位于
+        // 调用时 sp 的 [0, n*8)），所以先扫出本函数单次调用占用的最大
+        // **栈上实参字节数**（按值传的 HFA 可能占不止一个 8 字节槽）。
+        self.pending_out_args = func
+            .body
+            .iter()
+            .map(|s| self.max_stack_arg_bytes(s))
+            .max()
+            .unwrap_or(0);
         self.plan_locals(ast);
         // 记录当前函数返回类型 (sret/HFA 判定)
         self.current_return_ty = Some(func.return_type.clone());
@@ -257,6 +272,10 @@ impl Riscv64Codegen {
             labels: self.labels.clone(),
             locals: self.locals.clone(),
             global_rodata: self.global_rodata.clone(),
+            global_sec: self.global_sec.clone(),
+            data_len: self.data.len(),
+            bss_size: self.bss_size,
+            data_relocations_len: self.data_relocations.len(),
             float_refs_len: self.float_refs.len(),
             const64_refs_len: self.const64_refs.len(),
             sym_index: self.sym_index.clone(),
@@ -270,6 +289,7 @@ impl Riscv64Codegen {
             va_flt_offs: self.va_flt_offs,
             raw_func_asm_lines_len: self.raw_func_asm_lines.len(),
             diagnostics_len: self.diagnostics.len(),
+            reported_i128_unsupported: self.reported_i128_unsupported,
             mcount_loc_entries_len: self.mcount_loc_entries.len(),
             break_continue_stack_len: self.break_continue_stack.len(),
             line_entries_len: self.line_entries.len(),
@@ -287,6 +307,10 @@ impl Riscv64Codegen {
         self.labels = s.labels;
         self.locals = s.locals;
         self.global_rodata = s.global_rodata;
+        self.global_sec = s.global_sec;
+        self.data.truncate(s.data_len);
+        self.bss_size = s.bss_size;
+        self.data_relocations.truncate(s.data_relocations_len);
         self.float_refs.truncate(s.float_refs_len);
         self.const64_refs.truncate(s.const64_refs_len);
         self.sym_index = s.sym_index;
@@ -300,6 +324,7 @@ impl Riscv64Codegen {
         self.va_flt_offs = s.va_flt_offs;
         self.raw_func_asm_lines.truncate(s.raw_func_asm_lines_len);
         self.diagnostics.truncate(s.diagnostics_len);
+        self.reported_i128_unsupported = s.reported_i128_unsupported;
         self.mcount_loc_entries.truncate(s.mcount_loc_entries_len);
         self.break_continue_stack
             .truncate(s.break_continue_stack_len);
@@ -359,30 +384,143 @@ impl Riscv64Codegen {
     /// `ret_is_agg` 为真时 a0 被 sret 指针占用, 整数参数基索引从 1 起。
     fn emit_param_save(&mut self, ast: Option<&FuncDecl>, ret_is_agg: bool) {
         let Some(f) = ast else { return };
-        let base = if ret_is_agg { 1usize } else { 0usize };
-        for (i, param) in f.params.iter().enumerate() {
+        // psABI: 整数与浮点**分别**编号（a0..a7 / fa0..fa7）。
+        let mut int_idx = if ret_is_agg { 1usize } else { 0usize };
+        let mut fp_idx = 0usize;
+        // 溢出到栈的参数按**源序**依次占 8 字节（整数/浮点共用一段栈区）
+        let mut stack_idx = 0usize;
+        let out_base = self.frame_bytes;
+        for param in f.params.iter() {
             let Some(name) = &param.name else { continue };
             let Some(&off) = self.locals.get(name.name.as_str()) else {
                 continue;
             };
-            let aidx = (base + i) as u8;
-            let reg = 10 + aidx; // a0..a7 = x10..x17
-            match &param.ty {
-                Type::Float => self.emit_fsw(10 + aidx, 2, off),
-                Type::Double => self.emit_fsd(10 + aidx, 2, off),
-                Type::LongDouble => {
+            // psABI HFA: 同构浮点聚合**按值**占用 fa 寄存器（最多 4 个）。
+            // 必须与 caller 的 `Place::FpAgg` / `Place::StackAgg` 完全镜像，
+            // 否则同一个结构体在两侧落到不同的寄存器/栈位置。
+            if let Some(h) = classify_hfa_type(&param.ty, &self.aggregate_fields) {
+                let consumed = match hfa_pass_plan(&h, fp_idx, int_idx) {
+                    HfaPass::Fp { count } => {
+                        for k in 0..count as usize {
+                            let reg = (10 + fp_idx + k) as u8;
+                            if h.elem_bits == 32 {
+                                self.emit_fsw(reg, 2, off + h.offsets[k]);
+                            } else {
+                                self.emit_fsd(reg, 2, off + h.offsets[k]);
+                            }
+                        }
+                        fp_idx += count as usize;
+                        true
+                    },
+                    HfaPass::Gp { chunks } => {
+                        for k in 0..chunks as usize {
+                            let reg = (10 + int_idx + k) as u8;
+                            if (k + 1) * 8 <= h.total_size {
+                                self.emit_sd(reg, 2, off + (k * 8) as i32);
+                            } else {
+                                self.emit_sw(reg, 2, off + (k * 8) as i32);
+                            }
+                        }
+                        int_idx += chunks as usize;
+                        true
+                    },
+                    HfaPass::Stack { bytes } => {
+                        // 对象**本体**在调用方实参区（不是指针）
+                        let disp = out_base + (stack_idx as i32) * 8;
+                        stack_idx += bytes / 8;
+                        self.emit_addi(10, 2, disp);
+                        self.copy_ptrreg_to_sp(off, 10, h.total_size);
+                        true
+                    },
+                    // 大 HFA: 落回下面的按引用分支
+                    HfaPass::ByRef => false,
+                };
+                if consumed {
+                    continue;
+                }
+            }
+            // 普通（非 HFA）聚合: 与 caller 的 `agg_pass_plan` 镜像。
+            // ≤2*XLEN 摊在整数寄存器/栈上实参区（对象本体），>2*XLEN 按引用。
+            if matches!(param.ty, Type::Struct(..) | Type::Union(..) | Type::Array(..)) {
+                let size = param.ty.size();
+                let consumed = match agg_pass_plan(size, int_idx) {
+                    HfaPass::Gp { chunks } => {
+                        for k in 0..chunks as usize {
+                            let reg = (10 + int_idx + k) as u8;
+                            if (k + 1) * 8 <= size {
+                                self.emit_sd(reg, 2, off + (k * 8) as i32);
+                            } else {
+                                self.emit_sw(reg, 2, off + (k * 8) as i32);
+                            }
+                        }
+                        int_idx += chunks as usize;
+                        true
+                    },
+                    HfaPass::Stack { bytes } => {
+                        let disp = out_base + (stack_idx as i32) * 8;
+                        stack_idx += bytes / 8;
+                        self.emit_addi(10, 2, disp);
+                        self.copy_ptrreg_to_sp(off, 10, size);
+                        true
+                    },
+                    _ => false,
+                };
+                if consumed {
+                    continue;
+                }
+            }
+            let is_fp = matches!(param.ty, Type::Float | Type::Double | Type::LongDouble);
+            if is_fp {
+                if fp_idx >= 8 {
+                    let disp = out_base + (stack_idx as i32) * 8;
+                    stack_idx += 1;
+                    // 浮点位型在整数寄存器里，按 8 字节落盘（float 也存 8 字节，
+                    // 槽位足够且高 4 字节为调用方补的 0）
+                    self.emit_ld(10, 2, disp);
+                    self.emit_sd(10, 2, off);
+                    continue;
+                }
+                let reg = (10 + fp_idx) as u8;
+                fp_idx += 1;
+                match &param.ty {
+                    Type::Float => self.emit_fsw(reg, 2, off),
                     // RV64 long double 存 8 字节 (对齐 f64 存储路径)
-                    self.emit_fsd(10 + aidx, 2, off);
-                },
-                Type::Struct(..) | Type::Union(..) | Type::Array(..) => {
-                    // 聚合参数: 进入 reg 是指向调用方对象的指针, 拷回本帧槽。
-                    let size = param.ty.size();
-                    self.copy_ptrreg_to_sp(off, reg, size);
-                },
-                _ => {
-                    // 整数/指针: 存 8 字节 (槽至少 8 字节, 小端低 4 字节即 int)
-                    self.emit_sd(reg, 2, off);
-                },
+                    _ => self.emit_fsd(reg, 2, off),
+                }
+            } else {
+                if int_idx >= 8 {
+                    // psABI: 超出 a0..a7 的实参在栈上（调用时 sp 的 [0, n*8)）
+                    let disp = out_base + (stack_idx as i32) * 8;
+                    stack_idx += 1;
+                    int_idx += 1;
+                    match &param.ty {
+                        Type::Struct(..) | Type::Union(..) | Type::Array(..) => {
+                            // 栈槽里存的是**指向调用方对象**的指针（dcc 内部
+                            // 聚合传参约定），先载入指针再逐块拷回本帧。
+                            let size = param.ty.size();
+                            self.emit_ld(10, 2, disp);
+                            self.copy_ptrreg_to_sp(off, 10, size);
+                        },
+                        _ => {
+                            self.emit_ld(10, 2, disp);
+                            self.emit_sd(10, 2, off);
+                        },
+                    }
+                    continue;
+                }
+                let reg = (10 + int_idx) as u8;
+                int_idx += 1;
+                match &param.ty {
+                    Type::Struct(..) | Type::Union(..) | Type::Array(..) => {
+                        // 聚合参数: 进入 reg 是指向调用方对象的指针, 拷回本帧槽。
+                        let size = param.ty.size();
+                        self.copy_ptrreg_to_sp(off, reg, size);
+                    },
+                    _ => {
+                        // 整数/指针: 存 8 字节 (槽至少 8 字节, 小端低 4 字节即 int)
+                        self.emit_sd(reg, 2, off);
+                    },
+                }
             }
         }
     }
@@ -415,15 +553,122 @@ impl Riscv64Codegen {
         }
     }
 
+    /// 语句树里"单次调用最多占用多少**栈上**实参字节"。
+    fn max_stack_arg_bytes(&self, s: &crate::ir::TypedStmt) -> usize {
+        let here = s
+            .expressions
+            .iter()
+            .map(|e| self.expr_stack_arg_bytes(e))
+            .max()
+            .unwrap_or(0);
+        let inner = s
+            .nested
+            .iter()
+            .map(|n| self.max_stack_arg_bytes(n))
+            .max()
+            .unwrap_or(0);
+        here.max(inner)
+    }
+
+    fn expr_stack_arg_bytes(&self, e: &crate::ir::TypedExpr) -> usize {
+        let mut n = if matches!(e.kind, ExprKind::Call) {
+            self.call_stack_arg_bytes(e)
+        } else {
+            0
+        };
+        for c in &e.children {
+            let m = self.expr_stack_arg_bytes(c);
+            if m > n {
+                n = m;
+            }
+        }
+        n
+    }
+
+    /// 与 `gen_call` 的 `Place` 分类保持同一套规则，只累计落到栈上的字节。
+    fn call_stack_arg_bytes(&self, call: &crate::ir::TypedExpr) -> usize {
+        let callee_name = match call.children.first().map(|c| &c.kind) {
+            Some(ExprKind::Local(n)) => n.as_str(),
+            _ => "",
+        };
+        let decl_params: Vec<ValueType> = match call.children.first().map(|c| &c.ty) {
+            Some(ValueType::Function { params, .. }) => params.clone(),
+            _ => Vec::new(),
+        };
+        let variadic_named = self.variadic_fns.get(callee_name).copied();
+        let mut int_idx = if is_aggregate(&call.ty) { 1 } else { 0 };
+        let mut fp_idx = 0usize;
+        let mut stack = 0usize;
+        for (i, arg) in call.children.iter().skip(1).enumerate() {
+            // 变参调用的匿名实参: 浮点提升为 double 并走**整数**寄存器,
+            // 聚合也不按 HFA 展开（libc 里没有按值收 HFA 的变参函数）。
+            let anonymous = variadic_named.map(|n| i >= n).unwrap_or(false);
+            let eff_ty = decl_params.get(i).unwrap_or(&arg.ty);
+            if !anonymous {
+                if let Some(h) = classify_rv_hfa(eff_ty, &self.aggregate_fields) {
+                    let plan = hfa_pass_plan(&h, fp_idx, int_idx);
+                    match plan {
+                        HfaPass::Fp { count } => fp_idx += count as usize,
+                        HfaPass::Gp { chunks } => int_idx += chunks as usize,
+                        HfaPass::Stack { bytes } => stack += bytes,
+                        HfaPass::ByRef => {},
+                    }
+                    if plan != HfaPass::ByRef {
+                        continue;
+                    }
+                }
+                if matches!(eff_ty, ValueType::Float { .. }) {
+                    if fp_idx < 8 {
+                        fp_idx += 1;
+                    } else {
+                        stack += 8;
+                    }
+                    continue;
+                }
+                // 非 HFA 聚合: 与 `agg_pass_plan` 同一规则（≤2*XLEN 摊进
+                // 整数寄存器，不够则对象本体进栈区）。
+                if is_aggregate(eff_ty) {
+                    if let Some(size) = aggregate_size(eff_ty) {
+                        match agg_pass_plan(size, int_idx) {
+                            HfaPass::Gp { chunks } => {
+                                int_idx += chunks as usize;
+                                continue;
+                            },
+                            HfaPass::Stack { bytes } => {
+                                stack += bytes;
+                                continue;
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            }
+            if int_idx < 8 {
+                int_idx += 1;
+            } else {
+                stack += 8;
+            }
+        }
+        stack
+    }
+
     pub(crate) fn plan_locals(&mut self, ast: Option<&FuncDecl>) {
         self.locals.clear();
         self.stack_bytes = 0;
+        // 出参溢出区（帧底，偏移 0 起），供栈上实参使用。
+        // `pending_out_args` 已是**字节数**（不是实参个数），这里直接用。
+        self.out_args_base = if self.pending_out_args > 0 {
+            self.alloc_local("<outargs>", self.pending_out_args as i32)
+        } else {
+            -1
+        };
         let Some(body) = ast.and_then(|f| f.body.as_ref()) else {
             return;
         };
         // Allocate space for function parameters
         if let Some(func_ast) = ast {
             for param in &func_ast.params {
+                self.register_aggregate_type(&param.ty);
                 if let Some(ref name) = param.name {
                     let size = param.ty.size().max(4) as i32;
                     self.alloc_local(&name.name, size);
@@ -432,6 +677,8 @@ impl Riscv64Codegen {
         }
         for item in &body.items {
             if let BlockItem::Decl(Decl::Var(v)) = item {
+                // 函数体内定义的聚合类型也要进表: 成员偏移全靠它
+                self.register_aggregate_type(&v.ty);
                 self.alloc_local(&v.name.name, v.ty.size().max(4) as i32);
             }
         }

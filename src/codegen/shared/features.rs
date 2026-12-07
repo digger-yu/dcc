@@ -226,7 +226,9 @@ impl FeatureSet {
             features: vec![
                 Feature::CoreArith,
                 Feature::Float,
-                Feature::Int128,
+                // `Feature::Int128` 曾经在这里 —— 谎报。后端只有 64 位寄存器，
+                // 没有 128 位值的寄存器对表示（`(__int128)a * b` 只算低 64 位），
+                // 现在对 `__int128` 报 E0322，能力位同步删除。
                 Feature::Bitfield,
                 Feature::VaList,
                 Feature::Atomics,

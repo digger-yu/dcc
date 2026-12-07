@@ -14,9 +14,11 @@ impl Riscv64Codegen {
             },
             Expr::Ident { name, .. } => {
                 if let Some(&off) = self.locals.get(name.name.as_str()) {
-                    self.load_a0(off);
-                    // 整数提升: char/short → int
+                    // 按真实宽度载入（64-bit 类型必须 ld）
                     let ty = expr.ty();
+                    let sz = ty.size().clamp(1, 8);
+                    self.emit_load_sz(10, 2, off, sz);
+                    // 整数提升: char/short → int
                     if ty.is_int() {
                         self.gen_int_promote(&ty);
                     }

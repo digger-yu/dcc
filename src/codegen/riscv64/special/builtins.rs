@@ -1,7 +1,7 @@
 // RISC-V 64 backend - mechanically split from the monolithic
 // implementation. Pure move: semantics preserved; only visibility and
 // import paths were adjusted for the modular layout.
-use crate::codegen::riscv64::codegen::{aggregate_size, Riscv64Codegen};
+use crate::codegen::riscv64::codegen::Riscv64Codegen;
 use crate::ir::{TypedExpr, ValueType};
 
 impl Riscv64Codegen {
@@ -11,12 +11,17 @@ impl Riscv64Codegen {
     /// fcsr CSR (0x003): 完整浮点控制/状态寄存器
     pub(crate) fn gen_fenv_builtin(&mut self, name: &str, args: &[TypedExpr]) {
         match name {
-            // fegetround(): CSRRW a0, frm, x0; SRLI a0, a0, 5
+            // fegetround(): FRRM a0; SRLI a0, a0, 5
+            //
+            // 编码一律按 CSR 地址现算: frm=0x002, fflags=0x001。
+            // 旧常量把 CSR 号写成了 0xC01（那是**只读的 `time` CSR**），
+            // 于是 `fesetround()` 编成 `csrw time, a0` —— 运行时直接 SIGILL。
             "fegetround" => {
-                // CSRRW a0, frm, x0 = 0xC010F573
-                self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(0xC010F573));
-                // SRLI a0, a0, 5
-                self.emit_srli(10, 10, 5);
+                // csrr a0, frm = 0x00202573
+                //
+                // `frm` 是 3 bit 的 CSR，读回来的就是舍入模式本身，
+                // **不需要**再 `srli 5`（那是读整个 `fcsr` 才需要的位移）。
+                self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(0x00202573));
             },
             // fesetround(mode): SLLI a0, a0, 5; CSRRW x0, frm, a0; li a0, 0
             "fesetround" => {
@@ -25,9 +30,14 @@ impl Riscv64Codegen {
                     return;
                 }
                 self.gen_expr(&args[0]); // a0 = mode
-                self.emit_slli(10, 10, 5); // 移到 frm 位 [7:5]
-                                           // CSRRW x0, frm, a0 = 0xC0151073
-                self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(0xC0151073));
+                                         // 只保留 3 位: frm 是 3 bit 字段，写入 >4 会让此后所有浮点
+                                         // 指令触发非法指令异常。
+                self.emit_andi(10, 10, 7);
+                // csrw frm, a0 = 0x00251073
+                //
+                // CSR 写只取 rs1 的**低 3 位**（frm 是 3 bit 字段），
+                // 所以不能再 `slli 5`（那是写整个 `fcsr` 的位布局）。
+                self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(0x00251073));
                 self.li_a0(0); // 返回 0
             },
             // feclearexcept(excepts): CSRC x0, fflags, a0; li a0, 0
@@ -39,8 +49,8 @@ impl Riscv64Codegen {
                 self.gen_expr(&args[0]); // a0 = excepts
                                          // ANDI a0, a0, 0x1F (保留 5 位)
                 self.emit_andi(10, 10, 0x1F);
-                // CSRC x0, fflags, a0 = 0x40153073
-                self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(0x40153073));
+                // csrc fflags, a0 = 0x00153073
+                self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(0x00153073));
                 self.li_a0(0);
             },
             // feraiseexcept(excepts): CSRS x0, fflags, a0; li a0, 0
@@ -51,8 +61,8 @@ impl Riscv64Codegen {
                 }
                 self.gen_expr(&args[0]);
                 self.emit_andi(10, 10, 0x1F);
-                // CSRS x0, fflags, a0 = 0x40152073
-                self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(0x40152073));
+                // csrs fflags, a0 = 0x00152073
+                self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(0x00152073));
                 self.li_a0(0);
             },
             // fetestexcept(excepts): CSRRS a0, fflags, x0; AND a0, a0, a1
@@ -65,8 +75,8 @@ impl Riscv64Codegen {
                 self.emit_andi(10, 10, 0x1F);
                 // MV a1, a0 (保存)
                 self.mv_a1_a0();
-                // CSRRS a0, fflags, x0 = 0xC0102573
-                self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(0xC0102573));
+                // csrr a0, fflags = 0x00102573
+                self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(0x00102573));
                 // AND a0, a0, a1
                 self.emit_and(10, 10, 11);
             },
@@ -146,7 +156,7 @@ impl Riscv64Codegen {
                                        // a0 = gp_offset (从 va_list[0])
         self.emit_lw(10, 15, 0); // lw a0, 0(a5)
                                  // 比较: a6 = 48
-        self.li_reg(11, 48); // a1 = 48
+        self.li_reg(11, 64); // a1 = 64 (8 个 GP 槽)
         let overflow = self.fresh_label("va_int_of");
         let done = self.fresh_label("va_int_done");
         // bge a0, a1, overflow
@@ -177,121 +187,53 @@ impl Riscv64Codegen {
     }
 
     // 读取下一个变参 (浮点路径) 到 fa0.
-    // 从 va_list 结构体读取 fp_offset, 判断寄存器保存区还是溢出区.
+    //
+    // psABI: 变参调用里的**匿名**浮点实参走整数寄存器（gcc 实测
+    // `printf("%f", 2.5)` → `ld a1,.LC0`），因此 va_arg(double) 必须从
+    // **GP 保存区**按 gp_offset 取 8 字节位型，而不是 FP 保存区。
+    // 旧实现读 fa0..fa7 槽，永远读到未写入的垃圾。
     pub(crate) fn gen_va_arg_float(&mut self, ap_name: &str) {
         let ap_off = match self.locals.get(ap_name) {
             Some(&o) => o,
             None => return,
         };
         // a5 = va_list 地址
-        self.emit_addi(15, 2, ap_off); // addi a5, sp, ap_off
-                                       // a0 = fp_offset (从 va_list[4])
-        self.emit_lw(10, 15, 4); // lw a0, 4(a5)
-                                 // 比较: a1 = 128
-        self.li_reg(11, 128); // a1 = 128
+        self.emit_addi(15, 2, ap_off);
+        // a0 = gp_offset
+        self.emit_lw(10, 15, 0);
+        self.li_reg(11, 64); // a1 = 64 (8 个 GP 槽)
         let overflow = self.fresh_label("va_flt_of");
         let done = self.fresh_label("va_flt_done");
-        // bge a0, a1, overflow
         self.emit_bge_label(10, 11, &overflow);
-        // 寄存器保存区路径
-        // a1 = reg_save_area + 64 (float 保存区)
-        self.emit_ld(11, 15, 16); // ld a1, 16(a5) = reg_save_area
-        self.emit_addi(11, 11, 64); // a1 += 64
-                                    // a0 = a1 + a0 (float_save + fp_offset)
+        // 寄存器保存区路径: a0 = reg_save_area + gp_offset
+        self.emit_ld(11, 15, 16);
         self.emit_add(10, 11, 10);
-        // fa0 = [a0] (float load)
-        self.emit_fld(10, 10, 0); // fld fa0, 0(a0)
-                                  // fp_offset += 8
-        self.emit_lw(11, 15, 4); // a1 = 旧 fp_offset
-        self.emit_addi(11, 11, 8); // a1 += 8
-        self.emit_sw(11, 15, 4); // sw a1, 4(a5)
+        self.emit_ld(10, 10, 0); // a0 = 位型
+        self.emit_fmv_d_x(10, 10); // fa0 = a0
+                                   // gp_offset += 8
+        self.emit_lw(11, 15, 0);
+        self.emit_addi(11, 11, 8);
+        self.emit_sw(11, 15, 0);
         self.j(&done);
         // 溢出区路径
         self.label(&overflow);
-        // a1 = overflow_arg_area (从 va_list[8])
-        self.emit_ld(11, 15, 8); // ld a1, 8(a5)
-                                 // fa0 = [a1]
-        self.emit_fld(10, 11, 0); // fld fa0, 0(a1)
-                                  // a1 += 8
+        self.emit_ld(11, 15, 8);
+        self.emit_fld(10, 11, 0);
         self.emit_addi(11, 11, 8);
-        // 写回 overflow_arg_area
-        self.emit_sd(11, 15, 8); // sd a1, 8(a5)
+        self.emit_sd(11, 15, 8);
         self.label(&done);
     }
 
-    /// 聚合类型 va_arg: va_arg(ap, struct S)
-    /// RISC-V 变参规则:
-    /// - size <= 16: 尝试 GP 保存区 (gp_offset 预算 64 字节), 超出走 overflow
-    /// - 超出预算或 > 16 字节：从 overflow_arg_area 读取
+    /// 聚合类型 va_arg: `va_arg(ap, struct S)`。
     ///
-    /// 结果在 a0 = 栈槽地址 (与 sret 调用约定一致)
-    pub(crate) fn gen_va_arg_struct(&mut self, ap_name: &str, arg_ty: &ValueType) {
-        let ap_off = match self.locals.get(ap_name) {
-            Some(&o) => o,
-            None => return,
-        };
-        let size = aggregate_size(arg_ty).unwrap_or(8);
-        let slot_size = size.div_ceil(8).max(1) as i32 * 8;
-        let slot = self.alloc_local("<va_aggr>", slot_size);
-
-        if size <= 16 {
-            let aligned = size.div_ceil(8) as i32 * 8;
-            let budget = 64 - aligned;
-
-            // a5 = va_list 地址
-            self.mov_a_reg_sp_off(15, ap_off);
-            // a2 = gp_offset
-            self.emit_lw(12, 15, 0); // lw a2, 0(a5)
-            let lbl_overflow = self.fresh_label("va_gp_of");
-            let lbl_done = self.fresh_label("va_gp_done");
-            // bge a2, budget, overflow
-            self.li_reg(11, budget);
-            self.emit_bge_label(12, 11, &lbl_overflow);
-
-            // 寄存器路径: a3 = reg_save_area + gp_offset
-            self.emit_ld(13, 15, 16); // ld a3, 16(a5) (reg_save_area)
-            self.emit_add(13, 13, 12); // add a3, a3, a2
-                                       // a4 = slot 地址
-            self.mov_a_reg_sp_off(14, slot);
-            // 逐字复制
-            for i in 0..(aligned / 8) {
-                let off = i * 8;
-                self.emit_ld(10, 13, off); // ld a0, off(a3)
-                self.emit_sd(10, 14, off); // sd a0, off(a4)
-            }
-            // gp_offset += aligned
-            self.emit_addi(12, 12, aligned);
-            self.emit_sw(12, 15, 0); // sw a2, 0(a5)
-            self.j(&lbl_done);
-
-            // 溢出路径
-            self.label(&lbl_overflow);
-            self.emit_ld(13, 15, 8); // ld a3, 8(a5) (overflow_arg_area)
-            self.mov_a_reg_sp_off(14, slot);
-            for i in 0..(slot_size / 8) {
-                let off = i * 8;
-                self.emit_ld(10, 13, off);
-                self.emit_sd(10, 14, off);
-            }
-            // overflow_arg_area += slot_size
-            self.emit_addi(13, 13, slot_size);
-            self.emit_sd(13, 15, 8); // sd a3, 8(a5)
-            self.label(&lbl_done);
-        } else {
-            // 大结构体 (> 16 字节): 直接从 overflow_arg_area 读取
-            self.mov_a_reg_sp_off(15, ap_off);
-            self.emit_ld(13, 15, 8); // ld a3, 8(a5)
-            self.mov_a_reg_sp_off(14, slot);
-            for i in 0..(slot_size / 8) {
-                let off = i * 8;
-                self.emit_ld(10, 13, off);
-                self.emit_sd(10, 14, off);
-            }
-            self.emit_addi(13, 13, slot_size);
-            self.emit_sd(13, 15, 8);
-        }
-
-        // a0 = slot 地址 (与 sret 调用约定一致)
-        self.mov_a_reg_sp_off(10, slot);
+    /// dcc 的聚合实参一律**按引用**传（caller 压的是对象指针，见 `gen_call`
+    /// 的 `is_aggregate` 分支），因此这里和整数路径完全同构：从 GP 保存区 /
+    /// 溢出区取一个 8 字节槽，那 8 字节**就是对象地址**，直接作为 a0 返回，
+    /// 由调用方（局部初始化 / 赋值）负责从该地址拷 size 字节。
+    ///
+    /// 旧实现按"按值摊在 GP 槽里"逐块复制，与 caller 的按引用约定不一致，
+    /// `va_arg(ap, struct S)` 会读到指针本身而不是对象。
+    pub(crate) fn gen_va_arg_struct(&mut self, ap_name: &str, _arg_ty: &ValueType) {
+        self.gen_va_arg_int(ap_name);
     }
 }

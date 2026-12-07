@@ -22,8 +22,9 @@ impl Riscv64Codegen {
     }
 
     pub(crate) fn emit_lw(&mut self, rd: u8, rs1: u8, off: i32) {
-        // 压缩指令自动选择: C.LW
-        if (8..=15).contains(&rd)
+        // 压缩指令自动选择: C.LW（是否允许压缩由 `-march` 门控决定）
+        if self.ext_gate.has(crate::codegen::riscv64::ext_gate::Ext::C)
+            && (8..=15).contains(&rd)
             && (8..=15).contains(&rs1)
             && (0..=124).contains(&off)
             && off % 4 == 0
@@ -37,8 +38,9 @@ impl Riscv64Codegen {
     }
 
     pub(crate) fn emit_sw(&mut self, rs2: u8, rs1: u8, off: i32) {
-        // 压缩指令自动选择: C.SW
-        if (8..=15).contains(&rs2)
+        // 压缩指令自动选择: C.SW（是否允许压缩由 `-march` 门控决定）
+        if self.ext_gate.has(crate::codegen::riscv64::ext_gate::Ext::C)
+            && (8..=15).contains(&rs2)
             && (8..=15).contains(&rs1)
             && (0..=124).contains(&off)
             && off % 4 == 0
@@ -193,129 +195,6 @@ impl Riscv64Codegen {
     pub(crate) fn emit_ld_a0_a0(&mut self, off: i32) {
         let imm = off as u32 & 0xfff;
         let insn = imm << 20 | 10 << 15 | 0b011 << 12 | 10 << 7 | 0x03;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
-    }
-
-    pub(crate) fn emit_flw_fa0_a0(&mut self, off: i32) {
-        let imm = off as u32 & 0xfff;
-        let insn = imm << 20 | 10 << 15 | 0b010 << 12 | 10 << 7 | 0x07;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
-    }
-
-    pub(crate) fn emit_fadd_fa0(&mut self) {
-        let insn: u32 = 0x08000053 | 10 << 20 | 10 << 15 | 10 << 7;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
-    }
-
-    /// Move fa0 to fa1: FSGNJ.S fa1, fa0, fa0
-    pub(crate) fn mv_fa1_fa0(&mut self) {
-        self.emit_fsgnj_s(11, 10, 10);
-    }
-
-    /// Move fa1 to fa2: FSGNJ.S fa2, fa1, fa1
-    pub(crate) fn mv_fa2_fa1(&mut self) {
-        self.emit_fsgnj_s(12, 11, 11);
-    }
-
-    /// FADD.S fd, fs1, fs2: single-precision add
-    pub(crate) fn emit_fadd_s(&mut self, fd: u8, fs1: u8, fs2: u8) {
-        let insn = (((fs2 as u32) << 20 | (fs1 as u32) << 15) | (fd as u32) << 7) | 0x53;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
-    }
-
-    /// FSUB.S fd, fs1, fs2: single-precision subtract
-    pub(crate) fn emit_fsub_s(&mut self, fd: u8, fs1: u8, fs2: u8) {
-        let insn =
-            ((fs2 as u32) << 20 | (fs1 as u32) << 15) | (fd as u32) << 7 | 0b0000100 << 25 | 0x53;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
-    }
-
-    /// FMUL.S fd, fs1, fs2: single-precision multiply
-    pub(crate) fn emit_fmul_s(&mut self, fd: u8, fs1: u8, fs2: u8) {
-        let insn =
-            ((fs2 as u32) << 20 | (fs1 as u32) << 15) | (fd as u32) << 7 | 0b0001000 << 25 | 0x53;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
-    }
-
-    /// FDIV.S fd, fs1, fs2: single-precision divide
-    pub(crate) fn emit_fdiv_s(&mut self, fd: u8, fs1: u8, fs2: u8) {
-        let insn =
-            ((fs2 as u32) << 20 | (fs1 as u32) << 15) | (fd as u32) << 7 | 0b0001100 << 25 | 0x53;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
-    }
-
-    /// FADD.S fa0, fa1, fa0 (convenience for binary op)
-    pub(crate) fn emit_fadd_s_fa0_fa1_fa0(&mut self) {
-        self.emit_fadd_s(10, 11, 10);
-    }
-
-    /// FSUB.S fa0, fa1, fa0 (convenience for binary op)
-    pub(crate) fn emit_fsub_s_fa0_fa1_fa0(&mut self) {
-        self.emit_fsub_s(10, 11, 10);
-    }
-
-    /// FMUL.S fa0, fa1, fa0 (convenience for binary op)
-    pub(crate) fn emit_fmul_s_fa0_fa1_fa0(&mut self) {
-        self.emit_fmul_s(10, 11, 10);
-    }
-
-    /// FDIV.S fa0, fa1, fa0 (convenience for binary op)
-    pub(crate) fn emit_fdiv_s_fa0_fa1_fa0(&mut self) {
-        self.emit_fdiv_s(10, 11, 10);
-    }
-
-    /// FEQ.S rd, fs1, fs2: single-precision equal comparison
-    pub(crate) fn emit_feq_s(&mut self, rd: u8, fs1: u8, fs2: u8) {
-        let insn = (fs2 as u32) << 20
-            | (fs1 as u32) << 15
-            | 0b010 << 12
-            | (rd as u32) << 7
-            | 0b1010000 << 25
-            | 0x53;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
-    }
-
-    /// FLT.S rd, fs1, fs2: single-precision less-than comparison
-    pub(crate) fn emit_flt_s(&mut self, rd: u8, fs1: u8, fs2: u8) {
-        let insn = (fs2 as u32) << 20
-            | (fs1 as u32) << 15
-            | 0b001 << 12
-            | (rd as u32) << 7
-            | 0b1010000 << 25
-            | 0x53;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
-    }
-
-    /// FLE.S rd, fs1, fs2: single-precision less-equal comparison
-    pub(crate) fn emit_fle_s(&mut self, rd: u8, fs1: u8, fs2: u8) {
-        let insn =
-            ((fs2 as u32) << 20 | (fs1 as u32) << 15) | (rd as u32) << 7 | 0b1010000 << 25 | 0x53;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
-    }
-
-    /// FSQRT.S fd, fs1: 单精度平方根, funct7=0101101
-    pub(crate) fn emit_fsqrt_s(&mut self, fd: u8, fs1: u8) {
-        let insn = ((fs1 as u32) << 15) | (fd as u32) << 7 | 0b0101101 << 25 | 0x53;
-        // rm field (bits [14:12]) = 000 (RNE) — encoded as part of funct7 shift
-        let insn = insn & !(0b111 << 12); // clear rm bits
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
-    }
-
-    /// FMIN.S fd, fs1, fs2: 单精度最小值, funct7=0010101, funct3=000
-    pub(crate) fn emit_fmin_s(&mut self, fd: u8, fs1: u8, fs2: u8) {
-        let insn =
-            ((fs2 as u32) << 20 | (fs1 as u32) << 15) | (fd as u32) << 7 | 0b0010100 << 25 | 0x53;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
-    }
-
-    /// FMAX.S fd, fs1, fs2: 单精度最大值, funct7=0010101, funct3=001
-    pub(crate) fn emit_fmax_s(&mut self, fd: u8, fs1: u8, fs2: u8) {
-        let insn = (fs2 as u32) << 20
-            | (fs1 as u32) << 15
-            | 0b001 << 12
-            | (fd as u32) << 7
-            | 0b0010100 << 25
-            | 0x53;
         self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
     }
 }

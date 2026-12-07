@@ -101,6 +101,30 @@ impl Riscv64Codegen {
         self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
     }
 
+    /// AMOMIN - 原子取有符号较小值 (amomin.w/.d)
+    pub(crate) fn emit_amomin(&mut self, sz: usize, rd: u8, rs2: u8, rs1: u8) {
+        let word = crate::codegen::riscv64::encoding::amomin(sz, true, false, rd, rs2, rs1);
+        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(word));
+    }
+
+    /// AMOMAX - 原子取有符号较大值 (amomax.w/.d)
+    pub(crate) fn emit_amomax(&mut self, sz: usize, rd: u8, rs2: u8, rs1: u8) {
+        let word = crate::codegen::riscv64::encoding::amomax(sz, true, false, rd, rs2, rs1);
+        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(word));
+    }
+
+    /// AMOMINU - 原子取无符号较小值 (amominu.w/.d)
+    pub(crate) fn emit_amominu(&mut self, sz: usize, rd: u8, rs2: u8, rs1: u8) {
+        let word = crate::codegen::riscv64::encoding::amominu(sz, true, false, rd, rs2, rs1);
+        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(word));
+    }
+
+    /// AMOMAXU - 原子取无符号较大值 (amomaxu.w/.d)
+    pub(crate) fn emit_amomaxu(&mut self, sz: usize, rd: u8, rs2: u8, rs1: u8) {
+        let word = crate::codegen::riscv64::encoding::amomaxu(sz, true, false, rd, rs2, rs1);
+        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(word));
+    }
+
     /// LR (Load Reserved) - 原子加载
     pub(crate) fn emit_lr(&mut self, sz: usize, rd: u8, rs1: u8) {
         let insn = match sz {

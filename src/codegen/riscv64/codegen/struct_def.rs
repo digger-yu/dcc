@@ -8,7 +8,7 @@ use crate::ast::Field;
 use crate::codegen::shared::elf::{ComdatGroup, ElfRela, ElfSection, ElfSym};
 use crate::ir::ValueType;
 use crate::target::Target;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// RVV 向量配置参数
@@ -41,8 +41,26 @@ pub struct Riscv64Codegen {
     /// 迁移期: 写入侧继续用此 HashMap; 读取侧请走 `Self::snapshot_layout()`。
     pub(crate) labels: HashMap<String, u64>,
     pub(crate) locals: HashMap<String, i32>,
+    /// 本 TU 里"是函数"的名字集合。
+    ///
+    /// `Local(name)` 在值位置既可能是函数指示符（要取址），也可能是别的 TU
+    /// 定义的**外部全局对象**（要读出内容）。既然符号表分不出函数与对象，
+    /// 就靠这份集合判定，别再靠"名字不认识就当函数"。
+    pub(crate) func_names: HashSet<String>,
+    /// 全局对象在其**所属节**内的偏移（节见 `global_sec`）。
+    ///
+    /// 名字沿用 `global_rodata` 是因为它是所有"这是什么全局"判定和取址路径的
+    /// 唯一入口；`.data`/`.bss` 落地后它不再等于".rodata 偏移"。
     pub(crate) global_rodata: HashMap<String, u64>,
-    pub(crate) float_refs: Vec<(u64, u64)>,
+    /// 全局对象所在节: 2=`.rodata` 3=`.data` 4=`.bss`（与 ELF 节号一致）
+    pub(crate) global_sec: HashMap<String, u16>,
+    /// `.data` 内容（可写、有非零初值）
+    pub(crate) data: Vec<u8>,
+    /// `.bss` 字节数（SHT_NOBITS，零初值/无初值）
+    pub(crate) bss_size: u64,
+    /// `.rela.data`：`.data` 里那些"存的是符号地址"的槽位
+    pub(crate) data_relocations: Vec<ElfRela>,
+    pub(crate) float_refs: Vec<(u64, u64, bool)>, // (code_pos, rodata_off, is_double)
     pub(crate) const64_refs: Vec<(u64, u64)>, // (code_pos, rodata_offset) for 64-bit const loads
     pub(crate) sym_index: HashMap<String, u32>,
     pub(crate) stack_bytes: i32,
@@ -61,6 +79,15 @@ pub struct Riscv64Codegen {
     pub(crate) comdat_groups: Vec<ComdatGroup>,
     pub(crate) current_return_ty: Option<ValueType>,
     pub(crate) aggregate_fields: HashMap<String, (Arc<Vec<Field>>, bool)>,
+    /// 声明为变参的函数: 名字 → 命名(固定)参数个数。
+    /// psABI: 变参调用时**匿名**浮点实参走整数寄存器，命名参数仍按普通
+    /// 约定（`g(int, double, ...)` 的 double 在 fa0，之后的 1.5 在 a1）。
+    pub(crate) variadic_fns: HashMap<String, usize>,
+    /// 出参溢出区在帧内的基址（psABI 要求栈上实参位于调用时 sp 的 [0, n*8)，
+    /// 因此预留区必须坐在帧底；-1 表示本函数没有溢出实参）
+    pub(crate) out_args_base: i32,
+    /// 生成前扫描出的"单次调用最大实参个数"
+    pub(crate) pending_out_args: usize,
     pub(crate) rvv: RvvConfig,
     /// 当前函数是否为 variadic
     pub(crate) is_current_func_variadic: bool,
@@ -86,6 +113,13 @@ pub struct Riscv64Codegen {
     pub(crate) asm_passthrough_regions: Vec<(u64, Vec<String>)>,
     /// 编译诊断
     pub(crate) diagnostics: Vec<crate::diagnostics::Diagnostic>,
+    /// 本 TU 是否已报过"riscv64 不支持 __int128"（避免逐表达式重复报）。
+    pub(crate) reported_i128_unsupported: bool,
+    /// `#pragma STDC FENV_ACCESS ON`：浮点运算改用 `rm=DYN`（由 frm CSR /
+    /// `fesetround()` 决定舍入），否则用静态 RNE（gcc 默认，性能更好）。
+    pub(crate) fenv_access: bool,
+    /// 扩展门控（P0-7）：在唯一发射出口记账，收尾时与 `-march` 比对。
+    pub(crate) ext_gate: crate::codegen::riscv64::ext_gate::ExtGate,
     /// Stack protector: 当前函数 canary 槽位偏移, 0 表示未启用
     pub(crate) canary_slot_off: i32,
     /// -mrecord-mcount: ftrace call site positions for __mcount_loc section

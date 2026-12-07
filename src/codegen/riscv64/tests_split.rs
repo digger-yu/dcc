@@ -487,9 +487,10 @@ fn riscv64_d_extension_new_instructions() {
     cg.emit_fclass_d(12, 13);
     let code = &cg.code;
     assert!(code.len() >= 20, "expected 20 bytes for 5 instructions");
-    // FSQRT.S: funct7=0101101
+    // FSQRT.S: funct7=0101100（fmt=00；0b0101101 是 .d，旧断言把两者搞反了。
+    // 真值取自 riscv64-linux-gnu-as -march=rv64g 的 fsqrt.s 编码 0x5805f553。）
     let insn_sqrt = u32::from_le_bytes([code[0], code[1], code[2], code[3]]);
-    assert_eq!((insn_sqrt >> 25) & 0x7f, 0b0101101, "FSQRT.S funct7");
+    assert_eq!((insn_sqrt >> 25) & 0x7f, 0b0101100, "FSQRT.S funct7");
     // FMIN.S: funct7=0010100, funct3=000
     let insn_min = u32::from_le_bytes([code[4], code[5], code[6], code[7]]);
     assert_eq!((insn_min >> 25) & 0x7f, 0b0010100, "FMIN.S funct7");
@@ -498,13 +499,14 @@ fn riscv64_d_extension_new_instructions() {
     let insn_max = u32::from_le_bytes([code[8], code[9], code[10], code[11]]);
     assert_eq!((insn_max >> 25) & 0x7f, 0b0010100, "FMAX.S funct7");
     assert_eq!((insn_max >> 12) & 0x7, 1, "FMAX.S funct3=001");
-    // FCLASS.S: funct7=1010000, funct3=001
+    // FCLASS.S: funct7=1110000, funct3=001（fclass 属 FP→X 的 11100 fmt 族，
+    // 不是比较族 10100。真值见 as 的 fclass.s 编码 0xe0059553。）
     let insn_class_s = u32::from_le_bytes([code[12], code[13], code[14], code[15]]);
-    assert_eq!((insn_class_s >> 25) & 0x7f, 0b1010000, "FCLASS.S funct7");
+    assert_eq!((insn_class_s >> 25) & 0x7f, 0b1110000, "FCLASS.S funct7");
     assert_eq!((insn_class_s >> 12) & 0x7, 1, "FCLASS.S funct3=001");
-    // FCLASS.D: funct7=1010001, funct3=001
+    // FCLASS.D: funct7=1110001, funct3=001（真值 0xe2059553）
     let insn_class_d = u32::from_le_bytes([code[16], code[17], code[18], code[19]]);
-    assert_eq!((insn_class_d >> 25) & 0x7f, 0b1010001, "FCLASS.D funct7");
+    assert_eq!((insn_class_d >> 25) & 0x7f, 0b1110001, "FCLASS.D funct7");
     assert_eq!((insn_class_d >> 12) & 0x7, 1, "FCLASS.D funct3=001");
 }
 

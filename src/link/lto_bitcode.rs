@@ -139,10 +139,16 @@ fn serialize_expr(out: &mut Vec<u8>, e: &TypedExpr) {
     }
     encode_type(out, &e.ty);
     // literal
-    match e.literal {
+    match e.literal.clone() {
         Some(ExprLiteral::Int(i)) => {
             out.push(0u8);
             out.extend_from_slice(&i.to_le_bytes());
+        },
+        Some(ExprLiteral::Str(bytes)) => {
+            // 字符串字面量: 类型标签 2 + 长度 + 原始字节
+            out.push(2u8);
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&bytes);
         },
         Some(ExprLiteral::Float(f)) => {
             out.push(1u8);
@@ -1153,7 +1159,7 @@ fn propagate_const_in_stmt(stmt: &mut TypedStmt, consts: &HashMap<String, Option
 fn propagate_const_in_expr(e: &mut TypedExpr, consts: &HashMap<String, Option<ExprLiteral>>) {
     if let ExprKind::Local(name) = &e.kind {
         if let Some(Some(lit)) = consts.get(name) {
-            let new_lit = *lit;
+            let new_lit = lit.clone();
             e.kind = ExprKind::Constant;
             e.literal = Some(new_lit);
             return;
@@ -1167,7 +1173,7 @@ fn propagate_const_in_expr(e: &mut TypedExpr, consts: &HashMap<String, Option<Ex
 /// 从 init expr 中提取常量字面量
 fn extract_const_literal(expr: &TypedExpr) -> Option<ExprLiteral> {
     if let ExprKind::Constant = expr.kind {
-        return expr.literal;
+        return expr.literal.clone();
     }
     None
 }
@@ -1287,7 +1293,7 @@ impl ConstPropagationCtx {
                 self.stats.skipped_address_taken += 1;
                 return;
             }
-            if let Some(&lit) = self.known_constants.get(name) {
+            if let Some(lit) = self.known_constants.get(name).cloned() {
                 expr.kind = ExprKind::Constant;
                 expr.literal = Some(lit);
                 self.stats.propagated += 1;
@@ -1308,7 +1314,7 @@ impl ConstPropagationCtx {
                 if expr.children.len() == 2 {
                     let lhs = &expr.children[0];
                     let rhs = &expr.children[1];
-                    if let (Some(l), Some(r)) = (lhs.literal, rhs.literal) {
+                    if let (Some(l), Some(r)) = (lhs.literal.clone(), rhs.literal.clone()) {
                         if let Some(result) = fold_binary_op(*op, l, r) {
                             let mut folded = expr.clone();
                             folded.kind = ExprKind::Constant;
@@ -1321,7 +1327,7 @@ impl ConstPropagationCtx {
             },
             ExprKind::Unary(op) if expr.children.len() == 1 => {
                 let operand = &expr.children[0];
-                if let Some(val) = operand.literal {
+                if let Some(val) = operand.literal.clone() {
                     if let Some(result) = fold_unary_op(*op, val) {
                         let mut folded = expr.clone();
                         folded.kind = ExprKind::Constant;
