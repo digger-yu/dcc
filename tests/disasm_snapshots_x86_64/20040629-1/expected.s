@@ -23,8 +23,7 @@ ret3:
 push %r13
 mov %rsp,%r13
 lea 0x0(%rip),%rax
-add $0x2,%rax
-mov (%rax),%eax
+mov 0x2(%rax),%eax
 shr $0x1,%rax
 and $0x7fff,%rax
 mov %eax,%eax
@@ -77,8 +76,7 @@ ret8:
 push %r13
 mov %rsp,%r13
 lea 0x0(%rip),%rax
-add $0x2,%rax
-mov (%rax),%eax
+mov 0x2(%rax),%eax
 and $0xff,%rax
 mov %eax,%eax
 pop %r13
@@ -88,8 +86,7 @@ ret9:
 push %r13
 mov %rsp,%r13
 lea 0x0(%rip),%rax
-add $0x3,%rax
-mov (%rax),%eax
+mov 0x3(%rax),%eax
 and $0xff,%rax
 mov %eax,%eax
 pop %r13
@@ -171,8 +168,7 @@ mov %rax,-0x28(%r13)
 mov %edi,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x2,%r8
-mov (%r8),%r8d
+mov 0x2(%r8),%r8d
 shr $0x1,%r8
 and $0x7fff,%r8
 add %r8d,%eax
@@ -333,8 +329,7 @@ mov %rax,-0x28(%r13)
 mov %edi,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x2,%r8
-mov (%r8),%r8d
+mov 0x2(%r8),%r8d
 and $0xff,%r8
 add %r8d,%eax
 and $0xff,%rax
@@ -365,8 +360,7 @@ mov %rax,-0x28(%r13)
 mov %edi,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x3,%r8
-mov (%r8),%r8d
+mov 0x3(%r8),%r8d
 and $0xff,%r8
 add %r8d,%eax
 and $0xff,%rax
@@ -930,8 +924,7 @@ mov %rax,-0x20(%r13)
 mov (%rax),%eax
 mov %rax,-0x28(%r13)
 lea 0x0(%rip),%rax
-add $0x2,%rax
-mov (%rax),%eax
+mov 0x2(%rax),%eax
 shr $0x1,%rax
 and $0x7fff,%rax
 mov %edi,%r8d
@@ -1086,8 +1079,7 @@ mov %rax,-0x20(%r13)
 mov (%rax),%eax
 mov %rax,-0x28(%r13)
 lea 0x0(%rip),%rax
-add $0x2,%rax
-mov (%rax),%eax
+mov 0x2(%rax),%eax
 and $0xff,%rax
 mov %edi,%r8d
 sub %r8d,%eax
@@ -1117,8 +1109,7 @@ mov %rax,-0x20(%r13)
 mov (%rax),%eax
 mov %rax,-0x28(%r13)
 lea 0x0(%rip),%rax
-add $0x3,%rax
-mov (%rax),%eax
+mov 0x3(%rax),%eax
 and $0xff,%rax
 mov %edi,%r8d
 sub %r8d,%eax
@@ -1687,8 +1678,7 @@ mov %rax,-0x28(%r13)
 mov %edi,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x2,%r8
-mov (%r8),%r8d
+mov 0x2(%r8),%r8d
 shr $0x1,%r8
 and $0x7fff,%r8
 and %r8d,%eax
@@ -1849,8 +1839,7 @@ mov %rax,-0x28(%r13)
 mov %edi,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x2,%r8
-mov (%r8),%r8d
+mov 0x2(%r8),%r8d
 and $0xff,%r8
 and %r8d,%eax
 and $0xff,%rax
@@ -1881,8 +1870,7 @@ mov %rax,-0x28(%r13)
 mov %edi,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x3,%r8
-mov (%r8),%r8d
+mov 0x3(%r8),%r8d
 and $0xff,%r8
 and %r8d,%eax
 and $0xff,%rax
@@ -1976,8 +1964,7 @@ mov %rax,-0x28(%r13)
 mov %edi,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x2,%r8
-mov (%r8),%r8d
+mov 0x2(%r8),%r8d
 shr $0x1,%r8
 and $0x7fff,%r8
 or %r8d,%eax
@@ -2138,8 +2125,7 @@ mov %rax,-0x28(%r13)
 mov %edi,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x2,%r8
-mov (%r8),%r8d
+mov 0x2(%r8),%r8d
 and $0xff,%r8
 or %r8d,%eax
 and $0xff,%rax
@@ -2170,8 +2156,7 @@ mov %rax,-0x28(%r13)
 mov %edi,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x3,%r8
-mov (%r8),%r8d
+mov 0x3(%r8),%r8d
 and $0xff,%r8
 or %r8d,%eax
 and $0xff,%rax
@@ -2265,8 +2250,7 @@ mov %rax,-0x28(%r13)
 mov %edi,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x2,%r8
-mov (%r8),%r8d
+mov 0x2(%r8),%r8d
 shr $0x1,%r8
 and $0x7fff,%r8
 xor %r8d,%eax
@@ -2427,8 +2411,7 @@ mov %rax,-0x28(%r13)
 mov %edi,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x2,%r8
-mov (%r8),%r8d
+mov 0x2(%r8),%r8d
 and $0xff,%r8
 xor %r8d,%eax
 and $0xff,%rax
@@ -2459,8 +2442,7 @@ mov %rax,-0x28(%r13)
 mov %edi,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x3,%r8
-mov (%r8),%r8d
+mov 0x3(%r8),%r8d
 and $0xff,%r8
 xor %r8d,%eax
 and $0xff,%rax
@@ -2554,8 +2536,7 @@ mov %rax,-0x20(%r13)
 mov (%rax),%eax
 mov %rax,-0x28(%r13)
 lea 0x0(%rip),%rax
-add $0x2,%rax
-mov (%rax),%eax
+mov 0x2(%rax),%eax
 shr $0x1,%rax
 and $0x7fff,%rax
 mov %edi,%r8d
@@ -2721,8 +2702,7 @@ mov %rax,-0x20(%r13)
 mov (%rax),%eax
 mov %rax,-0x28(%r13)
 lea 0x0(%rip),%rax
-add $0x2,%rax
-mov (%rax),%eax
+mov 0x2(%rax),%eax
 and $0xff,%rax
 mov %edi,%r8d
 mov %eax,%eax
@@ -2742,6 +2722,7 @@ mov %rdx,%rax
 add $0x40,%rsp
 pop %r13
 ret
+<nop padding>
 fn9_a:
 push %r13
 mov %rsp,%r13
@@ -2753,8 +2734,7 @@ mov %rax,-0x20(%r13)
 mov (%rax),%eax
 mov %rax,-0x28(%r13)
 lea 0x0(%rip),%rax
-add $0x3,%rax
-mov (%rax),%eax
+mov 0x3(%rax),%eax
 and $0xff,%rax
 mov %edi,%r8d
 mov %eax,%eax
@@ -2774,6 +2754,7 @@ mov %rdx,%rax
 add $0x40,%rsp
 pop %r13
 ret
+<nop padding>
 fn1_b:
 push %r13
 mov %rsp,%r13
@@ -2852,8 +2833,7 @@ mov %rax,-0x20(%r13)
 mov (%rax),%eax
 mov %rax,-0x28(%r13)
 lea 0x0(%rip),%rax
-add $0x2,%rax
-mov (%rax),%eax
+mov 0x2(%rax),%eax
 shr $0x1,%rax
 and $0x7fff,%rax
 mov %edi,%r8d
@@ -3023,8 +3003,7 @@ mov %rax,-0x20(%r13)
 mov (%rax),%eax
 mov %rax,-0x28(%r13)
 lea 0x0(%rip),%rax
-add $0x2,%rax
-mov (%rax),%eax
+mov 0x2(%rax),%eax
 and $0xff,%rax
 mov %edi,%r8d
 mov %eax,%eax
@@ -3057,8 +3036,7 @@ mov %rax,-0x20(%r13)
 mov (%rax),%eax
 mov %rax,-0x28(%r13)
 lea 0x0(%rip),%rax
-add $0x3,%rax
-mov (%rax),%eax
+mov 0x3(%rax),%eax
 and $0xff,%rax
 mov %edi,%r8d
 mov %eax,%eax
@@ -3156,8 +3134,7 @@ mov %rax,-0x28(%r13)
 mov $0x3,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x2,%r8
-mov (%r8),%r8d
+mov 0x2(%r8),%r8d
 shr $0x1,%r8
 and $0x7fff,%r8
 add %r8,%rax
@@ -3318,8 +3295,7 @@ mov %rax,-0x28(%r13)
 mov $0x3,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x2,%r8
-mov (%r8),%r8d
+mov 0x2(%r8),%r8d
 and $0xff,%r8
 add %r8,%rax
 and $0xff,%rax
@@ -3350,8 +3326,7 @@ mov %rax,-0x28(%r13)
 mov $0x3,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x3,%r8
-mov (%r8),%r8d
+mov 0x3(%r8),%r8d
 and $0xff,%r8
 add %r8,%rax
 and $0xff,%rax
@@ -3441,8 +3416,7 @@ mov %rax,-0x20(%r13)
 mov (%rax),%eax
 mov %rax,-0x28(%r13)
 lea 0x0(%rip),%rax
-add $0x2,%rax
-mov (%rax),%eax
+mov 0x2(%rax),%eax
 shr $0x1,%rax
 and $0x7fff,%rax
 mov $0x7,%r8d
@@ -3463,6 +3437,7 @@ mov %rdx,%rax
 add $0x40,%rsp
 pop %r13
 ret
+<nop padding>
 fn4_d:
 push %r13
 mov %rsp,%r13
@@ -3597,8 +3572,7 @@ mov %rax,-0x20(%r13)
 mov (%rax),%eax
 mov %rax,-0x28(%r13)
 lea 0x0(%rip),%rax
-add $0x2,%rax
-mov (%rax),%eax
+mov 0x2(%rax),%eax
 and $0xff,%rax
 mov $0x7,%r8d
 sub %r8,%rax
@@ -3616,7 +3590,6 @@ mov %rdx,%rax
 add $0x40,%rsp
 pop %r13
 ret
-<nop padding>
 fn9_d:
 push %r13
 mov %rsp,%r13
@@ -3628,8 +3601,7 @@ mov %rax,-0x20(%r13)
 mov (%rax),%eax
 mov %rax,-0x28(%r13)
 lea 0x0(%rip),%rax
-add $0x3,%rax
-mov (%rax),%eax
+mov 0x3(%rax),%eax
 and $0xff,%rax
 mov $0x7,%r8d
 sub %r8,%rax
@@ -3647,7 +3619,6 @@ mov %rdx,%rax
 add $0x40,%rsp
 pop %r13
 ret
-<nop padding>
 fn1_e:
 push %r13
 mov %rsp,%r13
@@ -3724,8 +3695,7 @@ mov %rax,-0x28(%r13)
 mov $0x15,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x2,%r8
-mov (%r8),%r8d
+mov 0x2(%r8),%r8d
 shr $0x1,%r8
 and $0x7fff,%r8
 and %r8,%rax
@@ -3886,8 +3856,7 @@ mov %rax,-0x28(%r13)
 mov $0x15,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x2,%r8
-mov (%r8),%r8d
+mov 0x2(%r8),%r8d
 and $0xff,%r8
 and %r8,%rax
 and $0xff,%rax
@@ -3918,8 +3887,7 @@ mov %rax,-0x28(%r13)
 mov $0x15,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x3,%r8
-mov (%r8),%r8d
+mov 0x3(%r8),%r8d
 and $0xff,%r8
 and %r8,%rax
 and $0xff,%rax
@@ -4013,8 +3981,7 @@ mov %rax,-0x28(%r13)
 mov $0x13,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x2,%r8
-mov (%r8),%r8d
+mov 0x2(%r8),%r8d
 shr $0x1,%r8
 and $0x7fff,%r8
 or %r8,%rax
@@ -4175,8 +4142,7 @@ mov %rax,-0x28(%r13)
 mov $0x13,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x2,%r8
-mov (%r8),%r8d
+mov 0x2(%r8),%r8d
 and $0xff,%r8
 or %r8,%rax
 and $0xff,%rax
@@ -4207,8 +4173,7 @@ mov %rax,-0x28(%r13)
 mov $0x13,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x3,%r8
-mov (%r8),%r8d
+mov 0x3(%r8),%r8d
 and $0xff,%r8
 or %r8,%rax
 and $0xff,%rax
@@ -4302,8 +4267,7 @@ mov %rax,-0x28(%r13)
 mov $0x25,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x2,%r8
-mov (%r8),%r8d
+mov 0x2(%r8),%r8d
 shr $0x1,%r8
 and $0x7fff,%r8
 xor %r8,%rax
@@ -4464,8 +4428,7 @@ mov %rax,-0x28(%r13)
 mov $0x25,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x2,%r8
-mov (%r8),%r8d
+mov 0x2(%r8),%r8d
 and $0xff,%r8
 xor %r8,%rax
 and $0xff,%rax
@@ -4496,8 +4459,7 @@ mov %rax,-0x28(%r13)
 mov $0x25,%eax
 mov %rax,-0x8(%r13)
 lea 0x0(%rip),%r8
-add $0x3,%r8
-mov (%r8),%r8d
+mov 0x3(%r8),%r8d
 and $0xff,%r8
 xor %r8,%rax
 and $0xff,%rax
@@ -4589,8 +4551,7 @@ mov %rax,-0x20(%r13)
 mov (%rax),%eax
 mov %rax,-0x28(%r13)
 lea 0x0(%rip),%rax
-add $0x2,%rax
-mov (%rax),%eax
+mov 0x2(%rax),%eax
 shr $0x1,%rax
 and $0x7fff,%rax
 mov $0x11,%r8d
@@ -4751,8 +4712,7 @@ mov %rax,-0x20(%r13)
 mov (%rax),%eax
 mov %rax,-0x28(%r13)
 lea 0x0(%rip),%rax
-add $0x2,%rax
-mov (%rax),%eax
+mov 0x2(%rax),%eax
 and $0xff,%rax
 mov $0x11,%r8d
 cqto
@@ -4771,6 +4731,7 @@ mov %rdx,%rax
 add $0x40,%rsp
 pop %r13
 ret
+<nop padding>
 fn9_h:
 push %r13
 mov %rsp,%r13
@@ -4782,8 +4743,7 @@ mov %rax,-0x20(%r13)
 mov (%rax),%eax
 mov %rax,-0x28(%r13)
 lea 0x0(%rip),%rax
-add $0x3,%rax
-mov (%rax),%eax
+mov 0x3(%rax),%eax
 and $0xff,%rax
 mov $0x11,%r8d
 cqto
@@ -4802,6 +4762,7 @@ mov %rdx,%rax
 add $0x40,%rsp
 pop %r13
 ret
+<nop padding>
 fn1_i:
 push %r13
 mov %rsp,%r13
@@ -4878,8 +4839,7 @@ mov %rax,-0x20(%r13)
 mov (%rax),%eax
 mov %rax,-0x28(%r13)
 lea 0x0(%rip),%rax
-add $0x2,%rax
-mov (%rax),%eax
+mov 0x2(%rax),%eax
 shr $0x1,%rax
 and $0x7fff,%rax
 mov $0x13,%r8d
@@ -5044,8 +5004,7 @@ mov %rax,-0x20(%r13)
 mov (%rax),%eax
 mov %rax,-0x28(%r13)
 lea 0x0(%rip),%rax
-add $0x2,%rax
-mov (%rax),%eax
+mov 0x2(%rax),%eax
 and $0xff,%rax
 mov $0x13,%r8d
 cqto
@@ -5077,8 +5036,7 @@ mov %rax,-0x20(%r13)
 mov (%rax),%eax
 mov %rax,-0x28(%r13)
 lea 0x0(%rip),%rax
-add $0x3,%rax
-mov (%rax),%eax
+mov 0x3(%rax),%eax
 and $0xff,%rax
 mov $0x13,%r8d
 cqto

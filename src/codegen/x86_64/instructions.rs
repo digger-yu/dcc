@@ -147,6 +147,9 @@ pub(crate) enum PeepKind {
     /// 其后的零扩展当冗余删掉（实测：`(unsigned)gv` 参与 64 位运算时四个优化档位
     /// 都与 gcc 不一致，而同一表达式落在 `%rax` 时是对的）。
     LoadS32 { dst: u8 },
+    /// `add $imm32, %dst`（`add_reg_byte_offset` 的唯一形态，REX.W 0x81 /0 id）：
+    /// 只用于「把偏移折进下一条访存的位移」（见 `fold_addr_add_into_load`）。
+    AddImm { dst: u8, imm: i64 },
     /// 其它一切（不参与窥孔）
     Other,
 }
@@ -325,6 +328,20 @@ impl Codegen {
                     dst: 8 + (bytes[1] - 0xB8),
                 };
             }
+            // `add $imm32, %r64`（`add_reg_byte_offset` 的唯一形态）：REX.W 0x81 /0 id，
+            // mod=11 目的在 r/m。只认 /0（Add）且 imm≠0（`add $0` 根本不会被发出）。
+            if bytes.len() == 7
+                && (bytes[0] & 0xF8) == 0x48
+                && bytes[1] == 0x81
+                && (bytes[2] & 0xC0) == 0xC0
+                && ((bytes[2] >> 3) & 0x7) == 0
+            {
+                let dst = ((bytes[0] & 1) << 3) | (bytes[2] & 7);
+                let imm = i32::from_le_bytes([bytes[3], bytes[4], bytes[5], bytes[6]]) as i64;
+                if imm != 0 {
+                    return PeepKind::AddImm { dst, imm };
+                }
+            }
             // 32 位 reg←reg：0x89 /r（r/m ← reg）与 0x8B /r（reg ← r/m），
             // 无 REX.W。两者的 REX.R/REX.B 各自对应 ModRM.reg / ModRM.r/m。
             // 只认 ModRM.mod=11；带 0x66/0x0F 前缀的形态（16 位 / 双字节）落空。
@@ -446,6 +463,131 @@ impl Codegen {
             _ => false,
         }
     }
+
+    /// 「地址加法」折进紧随其后的访存位移：`add $N, %rX` + `mov (%rX), %rX`
+    /// ⇒ `mov N(%rX), %rX`（一条都不多，少一条 `add`）。
+    ///
+    /// 为什么值得做：成员访问链（`p->a->b`）的发射形态是「基址算到 dst → `add $off`
+    /// → 自反装载」，SQLite 单 TU 里这个 7 字节 `add` + 自反装载对出现 1.7 万次，
+    /// 而它正是 gcc 的 `mov off(%reg), %reg` 一条。折掉它既省一条指令，也省掉
+    /// 一条与后续访存串行的依赖边。
+    ///
+    /// 语义边界（三条，缺一条就不是「等价」而是「改值」）：
+    ///   1. 被折的是**紧邻的上一条**（`peep_last`），且它仍是最后一条字节 ——
+    ///      `label()` / 裸字节 / 函数边界都会清空 `peep_last`，所以它不可能是跳转落点；
+    ///   2. 装载的**目的号就是被加的号**（自反形态）：装载整字写回它，`add` 的结果
+    ///      在装载之后没有任何读者，删掉它不改变任何后续读；
+    ///   3. 基址的 r/m 字段不能是 4/5（`rsp`/`r12` 要 SIB、`rbp`/`r13` 的 mod=00 是
+    ///      RIP 相对）—— 这些形态直接放弃，不做字节手术。
+    ///
+    /// `add` 会写标志位，但本后端「条件码只用一次、且只紧跟 cmp/test」(`last_cmp`)，
+    /// 而本条是 `mov`/`movzx`/`movsxd`（不读标志），所以删掉那次标志写没有观察者。
+    /// 开关：`DCC_ADDR_FOLD=0` 关闭（默认开）。
+    fn fold_addr_add_into_load(&mut self, insn: &Insn) -> Option<Insn> {
+        if !addr_fold_on() {
+            return None;
+        }
+        let last = self.peep_last.as_ref()?;
+        let PeepKind::AddImm { dst, imm } = last.kind else {
+            return None;
+        };
+        // rsp 的加减属于调用/帧账本（`stack_shift`），绝不在这里折。
+        if last.carries_reloc || dst == 4 {
+            return None;
+        }
+        // 被折的那条必须仍是最后一条字节，否则 `truncate` 会削掉别的东西。
+        if self.code.len() as u64 != last.pc + last.bytes.len() as u64 {
+            return None;
+        }
+        let X86_64Opcode::Raw { bytes, .. } = &insn.op else {
+            return None;
+        };
+        let (reg, base, modrm_pos) = Self::decode_self_load(bytes)?;
+        if reg != dst || base != dst {
+            return None;
+        }
+        // 位移必须落在 i32（`add` 的 imm 本来就是 i32，这里只是把不变量写明）。
+        if imm < i32::MIN as i64 || imm > i32::MAX as i64 {
+            return None;
+        }
+        let gas = insn.gas_text.as_deref()?;
+        let base_name = GAS_REG64[(base & 15) as usize];
+        let old_mem = format!("({base_name})");
+        if gas.matches(&old_mem).count() != 1 {
+            return None;
+        }
+        let new_gas = gas.replacen(&old_mem, &gas_mem_disp(base, imm), 1);
+        let mut out = bytes[..modrm_pos].to_vec();
+        let (modrm, disp_bytes) = gas_modrm_disp_bytes(reg & 7, base, imm);
+        out.push(modrm);
+        out.extend_from_slice(&disp_bytes);
+        // 回撤那条 `add`：字节、记录、（-S 的唯一真源）、窥孔窗口。
+        self.code.truncate(last.pc as usize);
+        self.insn_records.pop();
+        self.peep_last = None;
+        self.eval_holding = None;
+        if std::env::var_os("DCC_ADDR_FOLD_TRACE").is_some() {
+            eprintln!("[addrfold] {base_name} += {imm} @{:x}: {new_gas}", self.code.len());
+        }
+        Some(Insn::raw_with_gas(&out, &new_gas))
+    }
+
+    /// 辨认「基址与目的同号、disp=0、无 SIB/RIP」的装载形态，返回
+    /// `(目的号, 基址号, ModRM 字节位置)`。
+    ///
+    /// 只收本后端确实会发的四族（其余形态少认一种只是少折一条，认错一种就是错值）：
+    ///   * `8B /r`（`mov r32/r64, r/m`）—— 32 位目的也整字写（高 32 位自动清零）；
+    ///   * `63 /r`（`movsxd r64, r/m32`）；
+    ///   * `0F B6/B7/BE/BF /r`（`movzx/movsx` 字节/字）。
+    /// 带 0x66 的 16 位目的只写低 16 位，**不整字写** ⇒ 一律不收。
+    fn decode_self_load(bytes: &[u8]) -> Option<(u8, u8, usize)> {
+        let mut i = 0usize;
+        match bytes.first() {
+            Some(0x66) | Some(0xF2) | Some(0xF3) => return None,
+            _ => {},
+        }
+        let mut rex: u8 = 0;
+        if let Some(b) = bytes.first() {
+            if (0x40..=0x4F).contains(b) {
+                rex = *b;
+                i = 1;
+            }
+        }
+        let op0 = *bytes.get(i)?;
+        let modrm_pos = if op0 == 0x0F {
+            let op1 = *bytes.get(i + 1)?;
+            if !matches!(op1, 0xB6 | 0xB7 | 0xBE | 0xBF) {
+                return None;
+            }
+            i + 2
+        } else if matches!(op0, 0x8B | 0x63) {
+            i + 1
+        } else {
+            return None;
+        };
+        let modrm = *bytes.get(modrm_pos)?;
+        // mod=00 且不带 SIB（rm=4）/ 不带 RIP 相对（rm=5）才是「无位移」形态；
+        // 其余长度也必须是「到此为止」—— 多一个字节就说明还有 disp 或 SIB。
+        if modrm >> 6 != 0 || (modrm & 7) == 4 || (modrm & 7) == 5 {
+            return None;
+        }
+        if bytes.len() != modrm_pos + 1 {
+            return None;
+        }
+        let reg = (((rex >> 2) & 1) << 3) | ((modrm >> 3) & 7);
+        let base = ((rex & 1) << 3) | (modrm & 7);
+        Some((reg, base, modrm_pos))
+    }
+}
+
+/// 「地址加法折进访存位移」的开关（默认开；`DCC_ADDR_FOLD=0` 关）。
+fn addr_fold_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_ADDR_FOLD")
+            .map(|s| s != "0")
+            .unwrap_or(true)
+    })
 }
 
 impl Codegen {
@@ -545,6 +687,14 @@ impl Codegen {
                 return true;
             }
         }
+        // 「地址加法折进访存位移」：紧挨着的上一条 `add $N,%rX` 与本条自反装载
+        // 合成一条 `mov N(%rX),%rX`。放在块内优化之前 —— 它改的是**机器码形态**，
+        // 而块内优化的事实层看到的仍然是「一条写 dst 的带位移装载」。
+        let mut fold_holder: Option<Insn> = None;
+        if let Some(folded) = self.fold_addr_add_into_load(insn) {
+            fold_holder = Some(folded);
+        }
+        let insn: &Insn = fold_holder.as_ref().unwrap_or(insn);
         let bo_rules = if self.volatile_slots_overflow {
             0
         } else {

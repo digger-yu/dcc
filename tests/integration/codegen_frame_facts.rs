@@ -375,11 +375,19 @@ int main(void) { return run(5) > 0 ? 0 : 1; }
         assert!(o.lines().count() > 0, "产物为空");
         e
     };
-    let gated = stat_of(&[("DCC_REGION_HOME", "1"), ("DCC_REGION_STAT", "1")]);
+    // 两臂都显式关掉形参家：本用例钉的是「region 提升点能不能匹配上真实指令」，
+    // 而形参家有默认开启之后，这个夹具里的值本来就已经在号上，没有任何
+    // `mov 号 → 槽` 形状可提升 —— 判据会变成对空集断言（`promoted > 0` 恒假）。
+    let gated = stat_of(&[
+        ("DCC_REGION_HOME", "1"),
+        ("DCC_REGION_STAT", "1"),
+        ("DCC_HOME_PARAMS", "0"),
+    ]);
     let ungated = stat_of(&[
         ("DCC_REGION_HOME", "1"),
         ("DCC_REGION_STAT", "1"),
         ("DCC_REGION_CALLEE", "0"),
+        ("DCC_HOME_PARAMS", "0"),
     ]);
     let num = |s: &str, key: &str| -> u64 {
         s.lines()
@@ -499,7 +507,12 @@ int main(void) { return run(5) > 0 ? 0 : 1; }
         let src_path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/c/");
         let text = std::fs::read_to_string(format!("{src_path}{name}"))
             .unwrap_or_else(|_| panic!("读夹具 {name} 失败"));
-        let candidate = region_obj_with_env("g-loc", &text, &["-O2", "-g"], &[]);
+        // 延伸池号默认**不再**当家的候选（见 `ext_pool_selection` 的实测表：
+        // 它们同时是表达式暂存池，当家净亏）。但本用例要钉的正是延伸池存/取窗口
+        // 与 `.debug_loc` 的关系，所以显式把池打开 —— 否则候选语料全都不出窗口，
+        // 断言会变成"空跑"。
+        let candidate =
+            region_obj_with_env("g-loc", &text, &["-O2", "-g"], &[("DCC_EXT_POOL", "r8,r9")]);
         if elf_section_names(&candidate).contains(".debug_loc") {
             corpus = text;
             obj = candidate;

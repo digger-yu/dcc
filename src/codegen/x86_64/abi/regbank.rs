@@ -77,11 +77,20 @@ impl RegBank {
     /// 现在的调用方走的是不需要新号的退路：左操作数此刻已经停车，所以 `dst` 那份是死副本，
     /// 可直接当右操作数寄存器用；连停车的池号都发不出来时，再用 `push/pop` 借 `%rcx`。
     pub fn pick_rhs_stage(&self, dst: u8) -> Option<u8> {
+        self.pick_rhs_stage_avoiding(dst, 0)
+    }
+
+    /// 同 [`Self::pick_rhs_stage`]，但再多避一组号：`avoid` 是**外层表达式正占着**
+    /// 的暂存号位图（见 `Codegen::stage_reserved`）。
+    ///
+    /// 为什么这层过滤不能写在调用点：占用真相（家/钉住）在这里，而「外层还没用完」
+    /// 是发射期的嵌套状态；两边各持一半，合成一个入口才不会出现「某个调用点忘了排除」。
+    /// 不排除的后果是三层嵌套自己吃自己（`'a' + 3*i` 的 `97` 被 `movsxd i,%r8` 踩掉）。
+    pub fn pick_rhs_stage_avoiding(&self, dst: u8, avoid: u16) -> Option<u8> {
         let cands = rhs_stage_candidates();
-        let got = cands
-            .iter()
-            .copied()
-            .find(|&n| n != dst && !self.is_allocated(n) && !self.is_pinned(n));
+        let got = cands.iter().copied().find(|&n| {
+            n != dst && avoid & (1u16 << n) == 0 && !self.is_allocated(n) && !self.is_pinned(n)
+        });
         if std::env::var_os("DCC_STAGE_PROBE").is_some() {
             eprintln!(
                 "STAGE dst={} alloc={:08b} pinned={:?} -> {:?}",

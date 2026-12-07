@@ -136,13 +136,45 @@ fn param_home_skips_volatile_params() {
     assert_eq!(a, b, "volatile 形参被绑当家 ⇒ 可观察的访存次数被改掉");
 }
 
-/// 默认位必须是关：不带旋钮时与显式 `=0` 逐字节相同。
+/// 默认位是**开**：不带旋钮时与显式 `=1` 逐字节相同，与 `=0` 必须不同。
+///
+/// 默认翻开的依据是一条运行时读数（`sqlite3.c -O2` + speedtest1，5 轮交错
+/// `main,cte,orm,fp`，`--verify` 哈希与 gcc 一致）：`-1.23%`（中位数
+/// 8683 → 8576 ms）。静态指令数反而 +1.2%（420 635 vs 415 605），因为形参拿走
+/// 的号原本属于局部量 —— 但形参的每次使用都在热路径上，帧访问从 108 784
+/// 降到 106 606，运行时是净赚。
 #[test]
-fn param_home_is_off_by_default() {
+fn param_home_is_on_by_default() {
     let src = "int f(int n){int s=0;for(int i=0;i<n;i++)s+=n;return s;}\n";
-    let (o1, b1) = run_compile_object_env("cold-param-default", src, "-O2", &[]);
-    let (o2, b2) =
+    let (o0, b0) =
         run_compile_object_env("cold-param-default", src, "-O2", &[("DCC_HOME_PARAMS", "0")]);
-    assert!(o1.status.success() && o2.status.success());
-    assert_eq!(b1, b2, "默认位与显式关不一致 ⇒ 旋钮在默认路径上漏生效");
+    let (o1, b1) =
+        run_compile_object_env("cold-param-default", src, "-O2", &[("DCC_HOME_PARAMS", "1")]);
+    let (od, bd) = run_compile_object_env("cold-param-default", src, "-O2", &[]);
+    assert!(o0.status.success() && o1.status.success() && od.status.success());
+    assert_eq!(bd, b1, "默认位不是「开」⇒ 默认路径与显式 =1 不一致");
+    assert_ne!(bd, b0, "两档产物相同 ⇒ 这条判据是空跑（旋钮没接上）");
+}
+
+/// 第 7 个及以后的形参走**栈**：它们同样会被发家，序言必须把入站值搬进那个号。
+///
+/// 这条钉的是一个静默错值（`DCC_HOME_PARAMS=1` 默认化之前就存在）：分配器发家
+/// 只看名字与类型（`home_param_names`），不看 ABI 位置；而 `emit/functions.rs` 的
+/// 栈传参分支当时只把入站值存进帧槽，家号从头到尾没人写，函数体却按家去读。
+/// 实测 sqlite3.c 的 `sqlite3SrcListAppendFromTerm`（7 形参，`pOnUsing` 走栈）
+/// 在首个 INSERT 就 SIGSEGV。这里用最小形状 + 执行判据锁住它。
+#[test]
+fn stack_passed_params_reach_their_home() {
+    let src = r#"
+        int g(int a, int b, int c, int d, int e, int f, int *p) {
+            return p ? *p + a + b + c + d + e + f : -1;
+        }
+        int main(void) {
+            int v = 7;
+            return g(1, 2, 3, 4, 5, 6, &v) == 28 ? 0 : 1;
+        }
+    "#;
+    let (r_off, r_on, _, _) = param_home_run("cold-param-stack", src);
+    assert_eq!(r_off, r_on, "栈传参的形参当家后结果变了");
+    assert_eq!(r_on, 0, "夹具本身没跑出预期（{}）", r_on);
 }

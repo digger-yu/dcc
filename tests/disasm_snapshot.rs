@@ -154,8 +154,10 @@ pub(crate) fn normalize_objdump(raw: &str) -> String {
             instr
         };
 
-        // 折叠连续 nop
-        if mn == "nop" || mn == "nopw" {
+        // 折叠连续 nop。`nopl` 是「多字节 nop」的 objdump 叫法（`0F 1F /0`）——
+        // 本后端把补丁掉的 callee-saved 保存位涂成**一条 4 字节 nop**（同样占坑、
+        // 但只解码一次），它和 4 个 0x90 是同一件事：都是不执行的填充。
+        if mn == "nop" || mn == "nopw" || mn == "nopl" {
             nop_run += 1;
             continue;
         }

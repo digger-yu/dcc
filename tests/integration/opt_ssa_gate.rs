@@ -1077,6 +1077,10 @@ int main(void) { long r = f(7); return (int)(r % 251); }
         .arg(&asm_out)
         .arg(&sp)
         .env("DCC_REGALLOC_DUMP", "1")
+        // 延伸池号默认不进家候选（见 `ext_pool_selection` 头注释的实测表：它们与
+        // 表达式暂存池是同一对号，当家净亏 1.5% 指令数）。本用例钉的是"池满之后
+        // 延伸池顶上、真 scratch 号永不当家"这条机制，所以显式要求延伸池。
+        .env("DCC_EXT_POOL", "r8,r9")
         .output()
         .expect("跑 dcc");
     let _ = fs::remove_file(&asm_out);

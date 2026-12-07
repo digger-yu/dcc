@@ -39,13 +39,19 @@ fn dest_assign_enabled() -> bool {
 }
 
 /// `DCC_RHS_PURE`：把 Binop 左值暂存的「右值不会写 dst」判据从叶子形态扩到整棵纯算术树。
-/// 默认 0（保持今天的产物），由 `scripts/meta_gate.sh` 同场配判定它值多少。
+///
+/// 默认**开**（`DCC_RHS_PURE=0` 是关臂）。翻默认前先修掉白名单里的两处洞：
+/// `!e` 与转 `_Bool` 都走 `test`/`cmp` + `setcc %al` + `movzbq %al`，对 rax 是无条件
+/// 写入，放进白名单就等于允许右值踩掉停在 rax 里的左值。未修之前
+/// `DCC_RHS_PURE=1` 编出的 SQLite 首次 INSERT 就报 "database disk image is malformed"
+/// （最小形态 `long f(long base,int v){ return base + !v; }` 的 `-S` 里能直接看到
+/// 缺了 push/pop 之后 `add %r8,%rax` 加在 setcc 的结果上）。
 fn rhs_pure_stage() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
         std::env::var("DCC_RHS_PURE")
             .map(|s| s != "0")
-            .unwrap_or(false)
+            .unwrap_or(true)
     })
 }
 
@@ -829,10 +835,17 @@ impl Codegen {
                 // 两条退路都落在「取号器返 None」这一支，发射期从此不再向池发号 ——
                 // 「谁发的号谁还」这条责任整个消失了，而不是靠记得写 `free` 维持。
                 let mut rhs_in_rcx = false;
+                // 外层表达式正占着的号不许再发（见 `Codegen::stage_reserved`）：本层的
+                // `dst` 是外层刚放下的活值，本层选中的 `stage` 也会被更深一层看见。
+                // 这一对只在**右值求值窗口**里生效，窗口结束就恢复旧值（嵌套靠它）。
+                let stage_reserved_prev = self.stage_reserved;
                 let mut stage = if dst == 1 {
                     1
                 } else {
-                    match self.reg_bank.pick_rhs_stage(dst) {
+                    match self
+                        .reg_bank
+                        .pick_rhs_stage_avoiding(dst, stage_reserved_prev)
+                    {
                         Some(n) => n,
                         None => {
                             rhs_in_rcx = callee_reg.is_none() || dst == 0 || dst == 2;
@@ -879,7 +892,14 @@ impl Codegen {
                         },
                     }
                 };
+                // 右值求值窗口：`dst`（本层左值所在）与 `stage`（本层右值落点）都不许被
+                // 更深层的取号器选走。`dst` 在两个逃逸口里都还是活值：`need_save_lhs`
+                // 为假时左值就躺在 `dst` 里（`rhs_isolated`/`rhs_pure`），为真时停车位
+                // 也可能是 callee-saved 池号 —— 池号走 `is_allocated` 已经被排除。
+                self.stage_reserved =
+                    stage_reserved_prev | (1u16 << (dst & 15)) | (1u16 << (stage & 15));
                 self.gen_expr_decay(r, stage);
+                self.stage_reserved = stage_reserved_prev;
                 if rhs_in_rcx {
                     // 右操作数在 dst、左操作数在帧槽: 借 rcx 分开放, 之后每一条分支都
                     // 按「右操作数在 rcx」发射, 与既有寄存器路同形 (移位计数本来就要求 cl)。

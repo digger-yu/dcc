@@ -857,6 +857,22 @@ fn home_param_names(f: &crate::ast::FuncDecl, enabled: bool) -> std::collections
     if !enabled || f.is_variadic {
         return out;
     }
+    // 有内联汇编约束的函数一律不给形参发家。
+    //
+    // 判据不是「怕」，是一条实测的硬失败：形参占掉 `%rbx/%r12/%r14/%r15` 之后，
+    // 内联汇编的具名号分配器没号可用，`asm_operand_callee_saved.c` 直接报
+    // `E0311 impossible constraint: 'q' has no free legacy register` —— 编译不过。
+    // 这个夹具的 10 个 `"=r"` 输出本来就要吃满 caller-saved，剩下的 legacy 号
+    // 被形参家拿走就没有余量了。`constraints` 非空即「本函数体里有带操作数的 asm」，
+    // 与 `Codegen::compute_callee_plan` 用的是同一份事实。
+    if let Some(body) = &f.body {
+        if !crate::ast_asm::collect_asm_facts(body)
+            .constraints
+            .is_empty()
+        {
+            return out;
+        }
+    }
     for p in f.params.iter() {
         let Some(nm) = p.name.as_ref() else { continue };
         if p.quals.is_volatile() || p.vla_dim.is_some() {
@@ -890,7 +906,7 @@ fn run_ssa_passes(
     let home_params_on = *HP.get_or_init(|| {
         std::env::var("DCC_HOME_PARAMS")
             .map(|s| s != "0")
-            .unwrap_or(false)
+            .unwrap_or(true)
     });
     // 把模块事实算全（含嵌套），并安装到线程局部，供 SSA 构建
     // （`ssa/build.rs:2432`）复用。`DCC_FACTS_OFF=1` 时整条退回旧的「每消费者自算」路径。

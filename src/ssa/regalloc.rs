@@ -127,15 +127,32 @@ const AUTO_EXT_POOL: [(&str, u8); 2] = [("r8", 8), ("r9", 9)];
 /// 50、dcc 给 47。因此 `rcx` 已否决，归发射侧当暂存候选。
 ///
 /// 但「哪一个号真的危」不应该靠读代码的直觉回答。本函数按 `DCC_EXT_POOL` 的逗号列表
-/// 把对应的号加进候选表。**默认（未设该环境变量）即开启 `AUTO_EXT_POOL`**：闭环
-/// 后 `{r8,r9}` 在 364 语料上四档执行对拍全绿，这两个号因此从量具转正为默认候选。
-/// 这不是第二行为开关；`DCC_EXT_POOL` 仍可逐号裁剪，设为 `0` 即完全关池用于对比。
+/// 把对应的号加进候选表。
+///
+/// **默认（未设该环境变量）不放延伸池号进"家"候选**，理由是一条实测读数（不是口味）：
+/// `r8/r9` 是 caller-saved，把它们发给一个变量当家之后，每一次调用都要开
+/// `persist_ext_homes`/`restore_ext_homes` 窗口（`abi/call.rs`）把它存下来再取回，
+/// 而且这两个号同时是**表达式右操作数的暂存池**（`rhs_stage_candidates`），
+/// 家一占就先挤掉暂存，二元式退回 `push/pop`。两笔代价都记在 sqlite3.o 上：
+///
+/// | `DCC_EXT_POOL` | `sqlite3.o` 指令数 | `--verify` 交错 A/B |
+/// |---|---:|---:|
+/// | `r8,r9`（旧默认） | 421 925 | 基线 |
+/// | `0`（新默认） | **415 605**（−1.50%） | **−0.82%** |
+///
+/// 两臂的 `--verify` 哈希与 gcc 逐字节一致（`65386787 199446be…`）。
+/// 想要旧行为的显式写 `DCC_EXT_POOL=r8,r9`（或单号）即可，判据与发号路径都没删。
 /// 审计入口：`.work_tmp/p12_base/audit_ext_pool.sh`。
 pub fn ext_pool_selection() -> Vec<u8> {
+    // 线程局部覆盖：只给用例用（`with_ext_pool_override`）。线程局部而不是环境变量，
+    // 因为环境变量是进程级全局：并行跑的其它用例会读到本用例设的值。
+    if let Some(v) = EXT_POOL_OVERRIDE.with(|o| o.borrow().clone()) {
+        return v;
+    }
     let spec = match std::env::var("DCC_EXT_POOL") {
         Ok(s) => s,
-        // 未设：默认开启全量延伸池。
-        Err(_) => return AUTO_EXT_POOL.iter().map(|&(_, r)| r).collect(),
+        // 未设：延伸池号不进家候选（只留给表达式暂存）。见上表的实测读数。
+        Err(_) => return Vec::new(),
     };
     // 显式 `DCC_EXT_POOL=0` / 空串：关池。
     if spec.trim() == "0" || spec.trim().is_empty() {
@@ -151,6 +168,29 @@ pub fn ext_pool_selection() -> Vec<u8> {
                 .map(|(_, r)| *r)
         })
         .collect()
+}
+
+thread_local! {
+    /// 用例用的线程局部延伸池覆盖（`None` = 走环境变量/默认）。
+    static EXT_POOL_OVERRIDE: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 在**指定延伸池**下跑一段分配（用例专用）。
+///
+/// 为什么需要它：默认池已经从 `{r8,r9}` 改成「不放家候选」，而 M1 那条代价模型
+/// （不跨 call 的值优先拿延伸池号）仍然是要被钉住的行为。用环境变量设它会在
+/// `cargo test` 的并行线程之间串味（进程级全局），线程局部覆盖不会。
+fn with_ext_pool_override<R>(list: Vec<u8>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Vec<u8>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            EXT_POOL_OVERRIDE.with(|o| *o.borrow_mut() = prev);
+        }
+    }
+    let prev = EXT_POOL_OVERRIDE.with(|o| o.borrow_mut().replace(list));
+    let _g = Restore(prev);
+    f()
 }
 
 fn auto_pool() -> Vec<(&'static str, u8)> {
@@ -2550,30 +2590,50 @@ mod tests {
     fn values_that_do_not_cross_a_call_take_the_caller_saved_pool_first() {
         let src = "int sink(int);\n\
                    long f(long n){long k=n*3;long a=sink(n);return a+k;}\n";
-        let (_, _, _, plan) = run_pipeline(src, "f", 2, &ctx_default());
-        let rk = reg_of(&plan, "k").expect("k 应被绑到一个寄存器");
-        let ra = reg_of(&plan, "a").expect("a 应被绑到一个寄存器");
-        let num = |r: &str| auto_reg_of(r).unwrap_or_else(|| panic!("{r} 应在自动池里"));
-        assert!(
-            !is_auto_ext_reg(num(rk)),
-            "k 的值必须穿过那个 call，应拿 callee-saved（实际 %{rk}，bindings={:?}）",
-            plan.bindings
-        );
-        assert!(
-            is_auto_ext_reg(num(ra)),
-            "a 是 call 的结果（定义点就是 call），活区间不穿过 call ⇒ 应用延伸池号\
-             （实际 %{ra}，bindings={:?}）",
-            plan.bindings
-        );
-        // 反向对照：完全没有 call 的函数里，短命局部同样走延伸池优先。
-        let free = "long sink2;\nlong g(long n){long t=n+1;sink2=t;return t+1;}\n";
-        let (_, _, _, p2) = run_pipeline(free, "g", 2, &ctx_default());
-        let rt = reg_of(&p2, "t").expect("t 应被绑到一个寄存器");
-        assert!(
-            is_auto_ext_reg(auto_reg_of(rt).unwrap()),
-            "不跨 call 的 t 应优先拿延伸池号（实际 %{rt}，bindings={:?}）",
-            p2.bindings
-        );
+        // 延伸池显式打开时：M1 的配对必须还在（跨 call → callee-saved；不跨 → 延伸池）。
+        with_ext_pool_override(vec![8, 9], || {
+            let (_, _, _, plan) = run_pipeline(src, "f", 2, &ctx_default());
+            let rk = reg_of(&plan, "k").expect("k 应被绑到一个寄存器");
+            let ra = reg_of(&plan, "a").expect("a 应被绑到一个寄存器");
+            let num = |r: &str| auto_reg_of(r).unwrap_or_else(|| panic!("{r} 应在自动池里"));
+            assert!(
+                !is_auto_ext_reg(num(rk)),
+                "k 的值必须穿过那个 call，应拿 callee-saved（实际 %{rk}，bindings={:?}）",
+                plan.bindings
+            );
+            assert!(
+                is_auto_ext_reg(num(ra)),
+                "a 是 call 的结果（定义点就是 call），活区间不穿过 call ⇒ 应用延伸池号\
+                 （实际 %{ra}，bindings={:?}）",
+                plan.bindings
+            );
+            // 反向对照：完全没有 call 的函数里，短命局部同样走延伸池优先。
+            let free = "long sink2;\nlong g(long n){long t=n+1;sink2=t;return t+1;}\n";
+            let (_, _, _, p2) = run_pipeline(free, "g", 2, &ctx_default());
+            let rt = reg_of(&p2, "t").expect("t 应被绑到一个寄存器");
+            assert!(
+                is_auto_ext_reg(auto_reg_of(rt).unwrap()),
+                "不跨 call 的 t 应优先拿延伸池号（实际 %{rt}，bindings={:?}）",
+                p2.bindings
+            );
+        });
+
+        // 默认池（延伸池号不发家）：同一批形状里任何绑定都不许落在延伸池号上 ——
+        // 这正是 `sqlite3.o` 上 −1.50% 指令数 / −0.82% 运行时那条读数的形状。
+        with_ext_pool_override(Vec::new(), || {
+            let free = "long sink2;\nlong g(long n){long t=n+1;sink2=t;return t+1;}\n";
+            for (s, name) in [(src, "f"), (free, "g")] {
+                let (_, _, _, plan) = run_pipeline(s, name, 2, &ctx_default());
+                for (var, reg) in &plan.bindings {
+                    let n = auto_reg_of(reg).unwrap_or_else(|| panic!("%{reg} 应在自动池里"));
+                    assert!(
+                        !is_auto_ext_reg(n),
+                        "默认池不带延伸池号：{name} 的 {var} 不该拿 %{reg}（bindings={:?}）",
+                        plan.bindings
+                    );
+                }
+            }
+        });
     }
 
     /// 真干涉图驱动：**真同时活着**的两个变量绝对不能复用同一个号。

@@ -142,8 +142,7 @@ movzbq %al,%rax
 test %eax,%eax
 jne <main>
 lea 0x0(%rip),%rax
-add $0x4,%rax
-mov (%rax),%eax
+mov 0x4(%rax),%eax
 and $0x1,%rax
 test $0x1,%rax
 je <main>
@@ -151,8 +150,7 @@ or $0xfffffffffffffffe,%rax
 test %eax,%eax
 jne <main>
 lea 0x0(%rip),%rax
-add $0x4,%rax
-mov (%rax),%eax
+mov 0x4(%rax),%eax
 shr $0x1,%rax
 and $0x7f,%rax
 test $0x40,%rax

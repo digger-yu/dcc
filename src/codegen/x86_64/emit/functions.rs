@@ -1234,6 +1234,22 @@ impl Codegen {
             // long double / __int128 / 16 字节对齐聚合体须落在 16 的
             // 倍数上, 否则 callee 读取位置与 caller 布局错位 (pr44942)。
             let mut stack_param_stores: Vec<(i64, i64)> = Vec::new();
+            // 栈传参**且**有寄存器家的具名形参：(入站栈偏移, 家号)。
+            //
+            // 为什么需要单列一张表而不是塞进 `param_home_moves`：那张表的语义是
+            // 「入站号 → 家号」的两寄存器 `mov`，而这里的入站值在**调用方的栈**上
+            // （`16 + stack_arg_off`）。
+            //
+            // 漏掉这一类就是一个静默错值：分配器给形参发家时只看类型与名字
+            // （`home_param_names`），不看 ABI 位置，所以第 7 个及以后的整型/指针
+            // 形参照样会拿到 callee-saved 号；而本分支只把入站值存进帧槽，
+            // 家号从头到尾**没人写**，函数体却按家去读 —— 读到的是调用者那份
+            // `%rbx/%r12/...`。实测 sqlite3.c 的 `sqlite3SrcListAppendFromTerm`
+            // （7 个形参，`pOnUsing` 走栈）在 `DCC_HOME_PARAMS=1` 下就是这条：
+            // 序言 `mov %r12,-0x10(%r13)` 之后没有任何一条写 %r12，而
+            // `if(!p && pOnUsing!=0 && (pOnUsing->pOn||pOnUsing->pUsing))` 直接从
+            // %r12 读 —— 首个 INSERT 就 SIGSEGV。
+            let mut stack_param_home_moves: Vec<(i64, u8)> = Vec::new();
             // 栈传的具名 `long double` 形参单独登记：它们不能逐字搬运，
             // 必须在入口处把 SysV 的 80-bit 编码降级成 dcc 内部表示（见消费端）。
             let mut ld_param_stores: Vec<(i64, i64)> = Vec::new();
@@ -1591,7 +1607,16 @@ impl Codegen {
                         let off = -(used_before + hdr);
                         self.var_map
                             .insert(nm.name.to_string().into(), (off, p.ty.clone()));
-                        stack_param_stores.push((my_stack_off, off));
+                        // 与上文寄存器传参那一支同一条判据：有 GP 家就搬进家，
+                        // 否则落帧槽。家限定在 callee-saved，与入站号不相交。
+                        match self.homes.get(nm.name.as_str()).map(|(l, _)| *l) {
+                            Some(crate::location::Location::Reg(rid))
+                                if rid.bank == crate::location::RegBank::Gp =>
+                            {
+                                stack_param_home_moves.push((my_stack_off, rid.n));
+                            },
+                            _ => stack_param_stores.push((my_stack_off, off)),
+                        }
                         self.variadic_named_gp += 1;
                     }
                 }
@@ -1789,6 +1814,11 @@ impl Codegen {
             // 它们不会丢任何东西；与存栏同一批次，不依赖顺序（号集不相交）。
             for (incoming, home) in param_home_moves {
                 self.mov(home, incoming);
+            }
+            // 栈传参的家：入站值在 `16+off(%r13)`（调用方栈），直接读进家号。
+            // 必须先于函数体、且在 callee-saved 保存之后（保存在上面已经发完）。
+            for (arg_off, home) in stack_param_home_moves {
+                self.load_stack(home, 16 + arg_off);
             }
             for (xmm, off, ty, wide128) in xmm_param_stores {
                 if matches!(ty, Type::Float) {

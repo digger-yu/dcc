@@ -271,9 +271,19 @@ impl Codegen {
             | Expr::SizeofTy { .. }
             | Expr::AlignofTy { .. } => Self::stage_scalar_ty(&r.ty()),
             Expr::Ident { .. } => Self::stage_scalar_ty(&r.ty()),
-            Expr::Cast { ty, e, .. } => Self::stage_scalar_ty(ty) && Self::rhs_only_writes_stage(e),
+            // 转 `_Bool` 是「物化比较结果」那条路：`test`/`cmp` + `setne %al` +
+            // `movzbq %al`。**它对 `%al`（即 rax）是无条件写入** —— 放进白名单就等于
+            // 允许右值踩掉停在 rax 里的左值（实测 `base + (_Bool)(v&7)` 少了
+            // push/pop 之后 `add %r8,%rax` 加在 setcc 的结果上）。窄化到其它整数只写 dst。
+            Expr::Cast { ty, e, .. } => {
+                !matches!(ty, Type::Bool)
+                    && Self::stage_scalar_ty(ty)
+                    && Self::rhs_only_writes_stage(e)
+            },
             Expr::Unary { op, e, .. } => {
-                matches!(op, UnOp::Neg | UnOp::Not | UnOp::BitNot | UnOp::Plus)
+                // `!e` 与上面的 `_Bool` 转换同路（`sete %al`），同样无条件写 rax；
+                // 只有 `Neg`/`BitNot`/`Plus` 是「只写 dst」的形态。
+                matches!(op, UnOp::Neg | UnOp::BitNot | UnOp::Plus)
                     && Self::stage_scalar_ty(&r.ty())
                     && Self::rhs_only_writes_stage(e)
             },
@@ -319,6 +329,17 @@ impl Codegen {
                 // 指针算术的一侧必须是指针、另一侧是标量。
                 let ptr_ok = !matches!(r.ty(), Type::Ptr(_))
                     || (Self::stage_scalar_ty(&rr.ty()) || Self::stage_scalar_ty(&l.ty()));
+                // **指针相减（`p - q`）不是「只写 dst」**：元素大小 > 1 时它要把字节差
+                // 搬进 `rax:rdx` 走 `idiv`，除完再搬回 dst（见 `binop` 尾部的 `is_ptr_sub`
+                // 那一块，`dst != 0` 时就先 `mov rax, dst`）。放进白名单等于允许右值踩掉
+                // 停在 rax 里的左值：C++ 夹具 `postinc_dec_value_order` 的
+                // `t*10 + (p - buf)` 因此把 3033 算成 6（`DCC_RHS_PURE=0` 时正确）。
+                if *op == BinOp::Sub
+                    && matches!(l.ty(), Type::Ptr(_))
+                    && matches!(rr.ty(), Type::Ptr(_))
+                {
+                    return false;
+                }
                 count_ok
                     && mul_ok
                     && ptr_ok
@@ -685,6 +706,15 @@ impl Codegen {
     }
 
     fn gen_cond_jump_to_inner(&mut self, cond: &Expr, target: &str, jump_if_true: bool) {
+        // 常量条件直接落实成「跳」或「不跳」：`for(;;)` / `while(1)` 以前仍会
+        // 发 `mov $1,%eax; test %eax,%eax; je`，热循环每轮白付三条指令。
+        // 字面量没有副作用，这里只动控制流，不求值任何表达式。
+        if let Expr::Int { v, .. } = cond {
+            if (*v != 0) == jump_if_true {
+                self.jmp_rel32(target, JumpKind::Jmp);
+            }
+            return;
+        }
         if let Expr::Unary {
             op: UnOp::Not, e, ..
         } = cond

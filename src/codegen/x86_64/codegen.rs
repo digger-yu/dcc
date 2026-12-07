@@ -222,6 +222,26 @@ pub struct Codegen {
     /// 本次 `binop` / `emit_cmp_imm` 调用**可以**把条件码交给 `last_cmp`（由 Binop 臂
     /// 紧贴调用点置位/复位，中间不发射任何指令，所以不会溢出到别的表达式）。
     pub(crate) cmp_flags_granted: bool,
+    /// **求值树里正被外层表达式占着的暂存号**（位图，按寄存器号）。
+    ///
+    /// 为什么需要：`pick_rhs_stage` 只排除「已经被家/钉住的号」与本次的 `dst`，它看不见
+    /// 外层表达式**还没用完**的值。于是三层嵌套就会自己吃自己：
+    ///
+    /// ```text
+    /// get_argv(av,i) != (u32)('a' + 3 * i)
+    ///   外层 stage = %r8  ← 常量 97 落在 %r8
+    ///   内层 dst = %r8, stage = %r9 ← 3*i 落在 %r9
+    ///   再内层 dst = %r9, stage = pick(9) = %r8 ← `movsxd i,%r8` 把 97 踩掉
+    /// ```
+    ///
+    /// 以前这条洞被「内层的 `need_save_lhs` 一定把左值溅进帧槽」掩盖着；`rhs_pure`
+    /// （右值只写 stage 时不溅）一开就露出来：`nested_subscript_over_pointer_field`
+    /// 的 `get_argv(av,i) != 'a'+3*i` 从此恒假。根因在**取号**而不在保存策略，
+    /// 所以修在取号这一侧：外层把 `dst`/`stage` 记进来，深层取号必须绕开它们。
+    ///
+    /// 纪律与 `cmp_flags_granted` 相同：由 Binop 臂在 `gen_expr_decay(r, stage)` 前后
+    /// 存取（保存/恢复旧值，天然支持嵌套）。
+    pub(crate) stage_reserved: u16,
     /// 「上一条指令就是 cmp/test，且没人动过 flags」的条件码。
     ///
     /// 生命周期与 `peep_last` 同一条纪律：任何一次 `emit`（含 push/pop、裸字节）与任何
@@ -1331,6 +1351,7 @@ impl Codegen {
             cmp_flags_token: false,
             value_is_dead: false,
             cmp_flags_granted: false,
+            stage_reserved: 0,
             last_cmp: None,
             block_state: Default::default(),
             volatile_frames: HashSet::new(),

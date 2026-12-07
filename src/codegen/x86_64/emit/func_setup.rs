@@ -1395,10 +1395,20 @@ impl Codegen {
                  不得静默扩图",
             );
         }
+        // 4 字节 nop 的开关（`DCC_NOP4=0` 退回 4 个 0x90）：只用于 A/B 对照与回退。
+        let nop4 = std::env::var("DCC_NOP4").map(|v| v != "0").unwrap_or(true);
         for (pos, bit) in self.callee_save_patch_sites.drain(sites_base..) {
             if used & bit == 0 {
                 let p = pos as usize;
-                self.code[p..p + 4].fill(0x90);
+                if !nop4 {
+                    self.code[p..p + 4].fill(0x90);
+                    continue;
+                }
+                // 4 个 0x90 是四条指令，而这是**每次进入函数都要走过**的序言
+                // （`vdbeRecordCompareInt` 一类小函数在 SQLite 里被调千万次）。
+                // 等长的单条 4 字节 nop（`0F 1F 40 00`）占同样的坑，却少三次
+                // 取指/解码：hot 函数序言里的 `nop` 实测占全部动态指令的 1%。
+                self.code[p..p + 4].copy_from_slice(&[0x0F, 0x1F, 0x40, 0x00]);
             }
         }
     }

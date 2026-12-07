@@ -1,12 +1,14 @@
 set_i:
 push %r13
 mov %rsp,%r13
-sub $0x10,%rsp
-mov %rdi,-0x8(%r13)
-movslq %edi,%rax
+sub $0x20,%rsp
+mov %rbx,-0x8(%r13)
+mov %rdi,%rbx
+movslq %ebx,%rax
 mov %eax,0x0(%rip)
 xor %eax,%eax
-add $0x10,%rsp
+mov -0x8(%r13),%rbx
+add $0x20,%rsp
 pop %r13
 ret
 <nop padding>
@@ -20,12 +22,14 @@ ret
 set_l:
 push %r13
 mov %rsp,%r13
-sub $0x10,%rsp
-mov %rdi,-0x8(%r13)
-mov %rdi,%rax
+sub $0x20,%rsp
+mov %rbx,-0x8(%r13)
+mov %rdi,%rbx
+mov %rbx,%rax
 mov %rax,0x0(%rip)
 xor %eax,%eax
-add $0x10,%rsp
+mov -0x8(%r13),%rbx
+add $0x20,%rsp
 pop %r13
 ret
 <nop padding>

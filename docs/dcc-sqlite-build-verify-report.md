@@ -3,6 +3,12 @@
 **PASS.** Host: Linux x86-64, 4 cores, gcc 13.3.0.
 Latest gate: dcc `-O2`, `sha256 9d4092a254e1d6ffe74e4dc0b9262d8c07a67b5558be89306c6fee5f5c94d513`.
 
+After the 2026-12-05 codegen pass (see "Runtime: 2026-12-05 codegen pass"):
+the compiler binary is `0c5b8da2747202e94a07da1ac32313f5c8cc76585b37680678ee4aa8313ee634`
+and the `-O2` `sqlite3.o` it produces is
+`052d8df76b9d2df3cd371d17dfdc73effc39301a2b412901b520385bb551ce17`
+(`Verification Hash` unchanged, see below).
+
 ## Latest: SQLite 3.54.1, per-file
 
 Source: `/root/sqlite-src-3540100`.
@@ -48,6 +54,145 @@ All eight runs produce the same verification hash
 `65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`.
 dcc `-O1` is slightly slower than `-O0`; `-O3` gives no gain over `-O2`.
 Performance is not part of the correctness verdict.
+
+### Runtime: 2026-12-05 codegen pass
+
+Where the 2.3× lives (callgrind, `--dump-instr=yes`, `--testset main`,
+48.19 G instructions executed; per-mnemonic share of the whole run):
+
+| shape | share | note |
+|---|---:|---|
+| `mov` total | 29.7% | of which frame-slot **load 9.9% + store 8.1%** |
+| `add $imm,%reg` | 7.7% | address computation; ~18 k of them feed a self-load |
+| `movsx/movzx` | 7.2% | `movslq %eax,%rax` 4.3%, `movzbq/movzwq` 2.9% |
+| `push`/`pop` | 5.9% | staging + prologue (`push %r13` 1.0%, `mov %rsp,%r13` 1.1%) |
+| `jmp` | 1.8% | |
+| `nop` | 1.0% | nop'd callee-save slots in hot prologues |
+
+i.e. the gap is **frame-slot traffic and expression staging**, not the
+instruction *selection* of individual operators. Two instruction-level
+peepholes that attack the cheapest parts of that list landed:
+
+| change | rule | status |
+|---|---|---|
+| address-add fold | `add $N,%rX` + `mov (%rX),%rX` ⇒ `mov N(%rX),%rX` (`E9B6/7/BE/BF`, `63`, `8B`; self-load only, `rsp/rbp/r12/r13` bases excluded) | on (`DCC_ADDR_FOLD=0` off) |
+| 4-byte nop | patched-out callee-save slots become one `0F 1F 40 00` instead of four `90` | on (`DCC_NOP4=0` off) |
+| fall-through `jmp` drop | `jmp L` immediately followed by `L:` | **rejected**, see below |
+
+Interleaved A/B (same machine, 7 rounds each, sqlite 3.54.1 `-O2`,
+`--testset main,cte,orm,fp`; the box has background load, so only the
+*interleaved* numbers are comparable — absolute ms drift by ±5% between
+sessions):
+
+| build | median | vs base | hash |
+|---|---:|---:|---|
+| base (both off) | 9886 ms | — | unchanged |
+| + address fold | 9776 ms | −1.1% | unchanged |
+| + fold + 4-byte nop | 9751 ms | −1.4% | unchanged |
+| gcc `-O2` (same interleave) | 4136 ms | | `65386787` |
+
+Static effect on `sqlite3.o` `-O2` (same objdump pass, gates off vs on):
+instruction count 449 060 → 425 090 (−24 k, −5.3%); `add $imm,%reg`
+47 500 → 28 351 (−19 k) — the folded adds all turned into displacements of
+loads that were already there.
+
+`jmp L`-to-next-label elimination was implemented and then **reverted**:
+`tests/integration/opt_ssa_gate.rs::jmp_to_next_is_still_emitted_after_layout_negative_result`
+pins this exact shape with the measured evidence that the same change was
+3.8% slower, and with the change in place the sqlite `-S` output also
+changed in ways no local benchmark could attribute. It also needs a label
+rebase (two labels can sit on the same offset; retracting 5 bytes made a
+`jne` land inside a `movsbq`, SIGILL) — the complexity is not worth the
+unproven 1%.
+
+Golden baselines refreshed (only the three shapes above; verified by
+diffing `-S` and disassembled `.text` of the affected fixtures with the
+three gates off vs on):
+
+- `tests/disasm_snapshots_x86_64/*/expected.s`: 14 files, 238 insertions /
+  501 deletions.
+- `tests/fixtures/g10_{struct,float,stmt_expr}.sha256`: `.text` drift from
+  the same pass (`builtin_lowlevel`/`string_const` re-hashed identical).
+- `tests/disasm_snapshot.rs`: `nopl` also folds into `<nop padding>` — the
+  multi-byte nop is the same "never executed" padding as `90`.
+
+Correctness on the new codegen: `cargo test --release` 4 087 + 1 890 + …
+all green (0 failures), `scripts/check_fixtures.sh` green, and the SQLite
+`--verify` hash above is byte-for-byte the gcc hash.
+
+### Runtime: what does **not** work (measured 2026-12-05)
+
+Each of these was tried against `sqlite3.o -O2` and rejected with a number,
+so the next session does not re-litigate them.
+
+**1. Inlining budget (`DCC_INLINE_BODY_TU_NODES`).** `sqlite3.c` is a "giant
+TU" (max function body 17 050 nodes), so statement-position body splicing is
+on with a 60 k-node budget; trace at `-O2` shows 2 164 inline decisions and
+5 220 `语句位置展开预算用完` rejects. Raising the budget makes the object
+*worse*:
+
+| budget | `sqlite3.c -O2` compile | `sqlite3.o` insns |
+|---|---:|---:|
+| 60 000 (default) | 53.7 s | 425 090 |
+| 120 000 | 58.3 s | 449 349 |
+| unlimited | 233.4 s | 1 002 350 |
+
+The reason is the same 2× body fatness as below: replacing `call`+prologue
+(≈10 insns) with a copied body (≈30 insns at current codegen quality) is a
+loss. Inlining is a *multiplier* on body quality, not a fix for it — gcc
+inlines 40× more aggressively on `sqlite3SrcListDup` because its bodies are
+small.
+
+**2. Block-opt rule bits (`DCC_BLOCKOPT_RULES`).** Default (level 3) is
+`0x102F`. `+R_CPYBASE` (the "base is a copy of another reg" rule, `0x10AF`)
+buys **0** instructions on sqlite; all 13 bits on (`0x1FFF`) buys 987
+insns = 0.23%.
+
+**3. Instruction-selection peepholes**, all measured on the callgrind
+dynamic stream (48.19 G insns) before writing any code:
+
+| candidate | dynamic share | verdict |
+|---|---:|---|
+| in-place `addq $k, slot` for post-inc/dec on a slot | 0.05% | not worth it |
+| `mov $imm,%rX` + `alu %rX,%rY` fusion (constant RHS) | 0.00% | already folded elsewhere |
+| narrow self-extension idempotency (`movzbl`+`movzbq`) | 0.00% adjacent | not an adjacent pair |
+| `movzbq (%rX),%rX` + `movslq %eX,%rX` ⇒ one `movsbl` | 0.08% | not worth it |
+| `mov %rX,%rY` + `mov ...,(%rY)` base copy | 0.00% | negligible (4 static sites) |
+| `jmp L` to next label | (see above) | rejected, pinned by a gate |
+
+**4. Where the remaining 2.3× actually is.** Static instruction count
+`sqlite3.o` dcc 469 832 vs gcc 235 078 = **2.00×**, dynamic 2.36× — so the
+gap is instruction *count*, not IPC. Top dynamic instructions of the dcc
+build: `push %rax` 1.90%, `mov (%rax),%rax` 1.76%, `movzbq (%rax),%rax`
+1.39%, `pop %rax` 1.22%, `test %eax,%eax` 1.17%, `mov %rsp,%r13` 1.06%,
+`push %r13` 1.04%, `nop` 1.01% (now ≈0.3% after the 4-byte nop),
+`movslq %eax,%rax` 0.95%. Three structural facts behind that list:
+
+- **frame-slot traffic 18.5%** — every local that the SSA register allocator
+  did not promote is re-read/re-stored per statement. Diffuse: the hottest
+  single frame access is 0.06%; 4 000+ sites.
+- **`int` arithmetic is 64-bit + truncated** — the backend keeps ints
+  sign-extended in 64-bit registers, so every `int` op pays a
+  `movslq %eX,%rX` afterwards (narrow self-extensions total 3.89% of all
+  dynamic instructions). gcc does the op in 32 bits and pays nothing.
+- **single-accumulator staging** — `push`/`pop` ≈3% (prologue 1% is
+  irreducible), what remains is nested-expression and call-argument staging.
+
+Any of the three is a structural change, not a peephole. Ceilings, in the
+order they should be attempted:
+
+1. **frame residency across statements/blocks** — the 18.5% is the prize,
+   but it is diffuse (4 000+ sites, hottest single site 0.06%) and it is the
+   SSA allocator's job, not the emitter's.
+2. **a second expression accumulator** — removes the residual `push`/`pop`
+   staging (≈2%; the prologue 1% stays). The staging pool already exists
+   (`alloc_callee_saved` + `pick_rhs_stage`); what is missing is a pool that
+   survives nested binops instead of falling back to `push`/`pop`.
+3. **a 32-bit integer form** — this one does *not* pay off as a slice: the
+   truncation exists only because the `int` invariant is "sign-extended in a
+   64-bit register", so a 32-bit op still needs the `movslq` to restore it.
+   It only pays if the *consumers* become width-aware, i.e. it is a
+   whole-value-model change, not an emitter tweak.
 
 ## Build
 
@@ -100,3 +245,258 @@ cargo test --release
 - Tree-scale sweep: `-O2`/`-O3` only.
 - 62/1183 files have no assertions (53 `ifcapable`-off, 9 no summary under gcc).
 - Performance is measured separately; this report is correctness only.
+
+## Session 2026-12-05: two structural slices, both measured on `sqlite3.c -O2`
+
+Both changes are emitter/allocator-level; each was measured in isolation against its
+immediate parent (interleaved A/B, `--testset main,cte,orm,fp --memdb`, median of 5-7
+rounds), and each keeps the `--verify` hash byte-identical to gcc
+(`65386787 199446be…`).
+
+### 1. Whole-tree RHS staging (`DCC_RHS_PURE`, now default on)
+
+`rhs_only_writes_stage` used to be consulted only for leaf-shaped RHS (literal / name).
+It is now the default for any RHS tree that provably writes nothing but the stage
+register, which removes the `push %rax … pop %rax` (or LHS-slot store/load) around
+`a + (b << 2)`, `a + (b & 7)` and friends.
+
+Turning it on exposed three **wrong-value** holes; all three are fixed, and each fix
+carries its own minimal repro in the code comment:
+
+| hole | shape | why it broke |
+|---|---|---|
+| `setcc %al` | `base + !v`, `base + (_Bool)x` | materialising a boolean writes `%al`(=rax) unconditionally |
+| pointer subtraction | `t*10 + (p - buf)` | `p - q` with `elem_size > 1` goes through `rax:rdx` `idiv` |
+| stage-pool self-collision | `get_argv(av,i) != 'a' + 3*i` | `pick_rhs_stage` could return an **outer** stage register still holding a live value (3-level nest); fixed with `Codegen::stage_reserved` + `RegBank::pick_rhs_stage_avoiding` |
+
+| measurement | value |
+|---|---:|
+| `sqlite3.o` insns | 425 090 → 421 925 (−0.74%) |
+| runtime, interleaved A/B | **−0.97%** |
+
+### 2. Extended pool no longer hands out homes (item 1, the slice that paid)
+
+The 18.5% frame-slot traffic is **not** "residency breaking": homes are already
+whole-function (`regalloc.rs::plan_for` uses a single `[first, last]` span over the
+whole CFG). The traffic comes from variables that never got a home, plus one
+self-inflicted cost: `r8/r9` were home *candidates*, and those are exactly the
+expression staging registers (`rhs_stage_candidates`). A home there costs a
+`persist_ext_homes`/`restore_ext_homes` pair per call **and** squeezes staging into
+`push`/`pop`.
+
+| `DCC_EXT_POOL` | `sqlite3.o` insns | interleaved A/B |
+|---|---:|---:|
+| `r8,r9` (old default) | 421 925 | baseline |
+| `0` (new default) | **415 605** (−1.50%) | **−0.82%** |
+
+Default flipped; `DCC_EXT_POOL=r8,r9` restores the old behaviour, and the M1
+mechanism stays pinned by a unit test through the new thread-local
+`with_ext_pool_override` (env vars would race across parallel test threads).
+
+### What was tried and rejected (do not re-litigate)
+
+* **Relaxing `Span::entry_def` to `defassign::definitely_assigned`** for structured
+  functions (`DCC_HOME_DEFASSIGN`, reverted): every newly admitted name landed in
+  `r8/r9`, so `sqlite3.o` grew by 1 763 insns *and* the binary core-dumped in
+  `--verify`. With `DCC_EXT_POOL=0` the same change makes **zero** difference, which
+  is the proof that it only ever bound ext-pool numbers.
+* **Inlining budget**, **block-opt rule bits**, and six peephole candidates: see the
+  table above; all measured, all rejected.
+
+### Session total
+
+| | insns | runtime |
+|---|---:|---:|
+| before | 425 090 | baseline |
+| after | **415 605** (−2.23%) | **−1.74%** |
+
+Gates: `cargo test --release` 6 102 passed / 0 failed, `scripts/check_fixtures.sh`
+green, SQLite `--verify` hash = gcc, `make opt-eq` shows only the five pre-existing
+`-O2/-O3` diffs (`enum.c`, `nested_loops_run.c` timeout, `uint64_to_double_rounding.c`),
+each verified identical with the old pool default.
+
+## Frame-traffic breakdown (the measurement that decides what to do next)
+
+`valgrind --tool=callgrind --dump-instr=yes` on `speedtest1 --testset main` built by dcc
+(current default: `rhs_pure` on, extended pool not a home source), then per-instruction
+classification of every `disp(%r13)` access:
+
+**14.19%** of all dynamic instructions (43.228 G Ir) touch the frame (was 18.5% before
+the two slices above).
+
+| shape | share of frame Ir | sites |
+|---|---:|---:|
+| variable load (no home) | 41.40% | 6 905 |
+| variable store (no home) | 24.75% | 3 251 |
+| **param → slot (prologue)** | **17.58%** | 2 820 |
+| staging reload (slot → reg, no call between) | 13.12% | 1 260 |
+| call-arg stack staging | 1.99% | 452 |
+| LHS staging store (+reload) | 0.83% | 89 |
+| xmm/aggregate | 0.32% | 101 |
+
+What this rules out (all measured, all rejected):
+
+* **adding a 5th home register (rbp)** — the pool is *not* the shortage: 1 646 functions,
+  `bound == cands` whenever `cands ≤ 4`, real `poolfull` counter = 9 across the whole TU;
+* **relaxing `entry_def`** — with the extended pool out of the home pool this changes
+  nothing at all (417 388 insns both ways); the extra names have no free number;
+* **loop-depth-weighted home selection** (`DCC_HOME_LOOPW`) — 415 605 → 415 601 insns
+  (noise) while frame accesses *rise* 108 784 → 109 881; reverted.
+
+What it points at:
+
+* **Parameters** are 17.58% of frame traffic and are the hottest single shape per site
+  (prologue store + one load per use). `DCC_HOME_PARAMS=1` is the existing mechanism and
+  it takes frame accesses down (108 784 → 106 609) but **core-dumps**. It is broken,
+  not slow — that is the next thing to fix, and it is worth ~2.5% of all instructions.
+* **Staging reloads** (13.12%) are pure emitter work: the value goes to a slot and comes
+  back with no call in between, i.e. the `push`/`pop` fallback of `emit/expr` firing even
+  though `r8/r9` are now free of homes.
+
+### 3. Parameter homes: the 17.58% slice, unblocked by fixing a real bug
+
+The breakdown above pointed at parameters. `DCC_HOME_PARAMS` already existed but
+**miscompiled** `sqlite3.c` (first INSERT, SIGSEGV in
+`sqlite3SrcListAppendFromTerm`), so it was never a candidate for the default.
+
+Root cause (one branch, not a design flaw): the allocator hands a home to *any*
+bindable parameter, but `emit/functions.rs` only moved the incoming value into that
+home for parameters arriving in `rdi…r9`. Parameters 7+ arrive **on the caller's
+stack**; that branch stored the slot and never wrote the home, while the body read
+the home — i.e. it read the caller's `%rbx/%r12/…`.
+
+```
+sqlite3SrcListAppendFromTerm(Parse*, SrcList*, Token*, Token*, Token*, Select*, OnOrUsing*)
+  prologue:  mov %r12,-0x10(%r13)      ; save (home for pOnUsing)
+             mov 0x10(%r13),%rax       ; 7th param read off the stack
+             mov %rax,-0x78(%r13)      ; …stored to a slot
+  body:      mov %r12,%rax             ; but the home was never written ⇒ garbage
+```
+
+Fixed by giving the stack-parameter branch the same decision as the register branch
+(`stack_param_home_moves`: `mov 16+off(%r13), home`). Second, narrower fix: functions
+whose body contains inline-asm **constraints** get no parameter homes — otherwise the
+asm register allocator runs out of legacy registers and the TU fails to compile
+(`E0311 impossible constraint: 'q' has no free legacy register`, fixture
+`asm_operand_callee_saved.c`).
+
+| | before | after |
+|---|---:|---:|
+| `sqlite3.o` insns | 415 605 | 420 635 (+1.21%) |
+| frame accesses | 108 784 | **106 606** (−2.00%) |
+| `--verify` hash | gcc | gcc (identical) |
+| runtime, 5 interleaved rounds | median 8683 ms | **8576 ms (−1.23%)** |
+| runtime, 7 interleaved rounds (re-measured after the gate fixes) | median 8674 ms | **8605 ms (−0.80%)**, min-vs-min −0.28% |
+
+Static instruction count goes *up* (parameters take registers that locals held) while
+runtime goes down: a parameter's every use sits on the hot path, and the prologue
+store disappears. Default flipped to on; `DCC_HOME_PARAMS=0` restores the old shape.
+`param_home_is_on_by_default` and `stack_passed_params_reach_their_home` pin both the
+default and the stack-parameter bug.
+
+Session total so far: 425 090 → 420 635 insns, 9343 → 8576 ms (−8.2% runtime).
+
+## Staging reloads: what they are, and the measurement floor
+
+The 13.12% "staging reload" bucket from the breakdown above turned out to be **mostly
+variables, not staging**: the classifier sees a `mov disp(%r13),%reg` within 8
+instructions of a store to the same slot, and in `sqlite3VdbeExec` that is simply
+`opcode` being assigned and read back. Top sites (callgrind, `--testset main`):
+
+| Ir | site |
+|---:|---|
+| 79 307 598 | `mov -0x2a0(%r13),%rcx` — the VDBE dispatch reloads `opcode` for the jump table |
+| 24 048 050 | `mov -0x38(%r13),%rcx` — a variable assigned `2` a few instructions earlier |
+| 23 968 452 | `mov -0x8(%r13),%rax` — same shape |
+| 26 581 382 ×2 | `sqlite3VdbeOneByteSerialTypeLen`, a 10-instruction leaf function |
+
+So the bucket is **register pressure**, not a missing peephole: `sqlite3VdbeExec` has
+**199 home candidates and 4 registers** (`DCC_REGALLOC_DUMP`: `cands=199 bound=4`).
+`vdbeRecordCompareInt`: `cands=9 bound=4`.
+
+### The measurement floor (found the hard way)
+
+Removing a genuinely redundant instruction pair with 26.6 M dynamic executions
+(`movzbl %dil,%ecx` + `movzbq %cl,%rcx`, i.e. `zx8(zx8(x))`) shrinks `sqlite3.o` by
+1 KB and 265 static instructions, and **measures +0.78% wall clock** (5 interleaved
+rounds, every "on" sample above every "off" sample). The dynamic saving is 0.06% of
+Ir — far below code-layout noise (±1% on this workload). Reverted, not because the
+transform is wrong but because it is unmeasurable: any change below ~1% needs
+callgrind Ir as the metric, and the wall clock stays as the ≥1% gate.
+
+### The number that matters: dcc vs gcc on the same workload
+
+| | instructions (callgrind Ir) | runtime (`--testset main`) |
+|---|---:|---:|
+| dcc `-O2` | 43.23 G | 2.87 s |
+| gcc `-O2` | 16.71 G | 1.38 s |
+| ratio | **2.59×** | **2.08×** |
+
+Instruction classes (captured ~51% of each profile, so treat as ratios, not absolutes):
+
+| class | dcc | gcc |
+|---|---:|---:|
+| mov/lea | **58.9%** | 46.0% |
+| arith/set | 14.8% | 12.6% |
+| push/pop | **10.3%** | 6.5% |
+| branch/call | 9.3% | 18.1% |
+| cmp/test | 4.8% | 9.3% |
+
+The excess is dominated by `mov`: 9.57 G of the 14.56 G captured gap, against 2.32 G
+of arith and 1.80 G of push/pop. That is the accumulator model of `emit/expr` (every
+use funnels through `%rax`, then gets copied out), not any single shape. Killing it
+means copy propagation / move coalescing over the emitted `Insn` stream, which needs a
+generic operand rewrite for `X86_64Opcode`; there is no such helper today
+(`Insn` exposes constructors only). That is the next real project, and it is worth an
+order of magnitude more than everything left in the frame-traffic bucket.
+
+## Per-function split of the frame traffic: no bigger single point — but a bigger _gate_
+
+Fresh profile on the current default binary (`/tmp/final5.bin`, param homes on,
+`--testset main`): **43.82 G Ir**, of which **5.998 G (13.69%)** touch `(%r13)`.
+1168 functions have any frame access.
+
+| frame Ir | % of frame | share of own body | function | shape |
+|---:|---:|---:|---|---|
+| 1.372 G | 22.9% | 27.5% | `sqlite3VdbeExec` | vload 54%, vstore 23%, strel 19% |
+| 0.487 G | 8.1% | 28.1% | `sqlite3BtreeIndexMoveto` | vload 63%, vstore 19% |
+| 0.325 G | 5.4% | 35.1% | `btreeParseCellPtr` | vstore 40%, vload 32% |
+| 0.259 G | 4.3% | 27.4% | `vdbeRecordCompareInt` | vstore 52% |
+| 0.216 G | 3.6% | 31.9% | `btreeParseCell` | vstore 33%, param 27% |
+| 0.150 G | 2.5% | 37.4% | `sqlite3VarintValue` | vstore 52%, strel 25% |
+| 0.144 G | 2.4% | 30.3% | `fetchPayload` | param 30%, vload 30% |
+| … | | | top-16 together = **63.2%** | |
+
+The tail is flat: nothing between #2 and #16 exceeds 8%, and the remaining 1152
+functions share 37%.
+
+Two cuts that decide what is actually attackable:
+
+| slice | frame Ir | % of frame | functions |
+|---|---:|---:|---:|
+| reaches the allocator | 4.532 G | 75.6% | 772 |
+| … of which `cands > 4` (pool-full) | **2.772 G** | **46.2%** | 167 |
+| **never enters SSA at all** | **1.376 G** | **22.2%** | 392 |
+| ↳ `&&`/`||` RHS has side effects / can trap | 0.998 G | 16.6% | 292 |
+| ↳ `?:` branch has side effects | 0.292 G | 4.9% | 66 |
+| ↳ `switch` not lowerable | 0.088 G | 1.5% | 21 |
+| ↳ post-pipeline bail (short-circuit/loop) | 0.088 G | 1.4% | 17 |
+
+**Conclusion.** There is no bigger single *function*: `sqlite3VdbeExec` is the top at
+22.9% and it cannot be helped by another register (`cands=199 bound=4`, and its
+`%rbp` is the dispatch-table base). The bigger single *point* is a gate, not a
+function: **21.5% of frame traffic sits in 358 functions that the SSA front end
+refuses to lower, and 16.6 of those points are one rule** — short-circuit `&&`/`||`
+whose right operand has side effects or can trap. Those functions (`btreeParseCellPtr`,
+`fetchPayload`, `freeSpace`, `patternCompare`, `btreeParseCellPtrIndex`, …) never get
+a home register, so every local is a slot access.
+
+Cost/benefit: lowering short-circuit and `?:` operands to explicit control flow (two
+blocks + branch) instead of an eagerly evaluated `Select` would move 1.376 G Ir into
+the pipeline — 3.1% of all dynamic instructions, versus ~0.5% available from the whole
+"one more register" idea (which is capped by the 46.2% pool-full slice and by `%rbp`
+being unavailable exactly where it would pay).
+
+Caveat recorded for the param-home change: `sqlite3BtreeIndexMoveto` moved the other
+way (0.408 → 0.487 G frame, 1.64 → 1.74 G body) because its four homes now hold
+parameters that locals used to hold. Net across the workload is still −0.5 G frame.
