@@ -34,7 +34,12 @@ pub fn rewrite(prog: &mut Program, fast_math: bool) {
     for d in &prog.decls {
         match d {
             Decl::Func(f) => {
-                if f.body.is_some() {
+                // 弱定义**不**进保护集：与 GCC 一致 —— 弱符号在链接期可能被
+                // libc 的强符号覆盖，所以 GCC 仍按内建处理 `floor(f)` 这类调用
+                // （`execute/20030125-1.c` 的 `__attribute__((weak)) floor` 就是
+                // 这个形状：定义体里 abort()，但判据要求编译器折掉/内联调用）。
+                // 强定义仍然保护：TU 里真实的实现优先于内建。
+                if f.body.is_some() && !f.is_weak {
                     globals.insert(f.name.name.to_string());
                 }
             },
@@ -591,6 +596,37 @@ fn rewrite_call(e: &mut Expr, prot: &HashSet<String>, fast_math: bool) {
                 });
             } else if b.base == "isinf_sign" {
                 replacement = expand_isinf_sign(args, ty, span);
+            } else if !protected
+                && matches!(b.suffix, crate::libm_builtins::MathSuffix::None)
+                && narrow_exact_round(b.base)
+                && args.len() == 1
+                && float_promoted_arg(&args[0]).is_some()
+            {
+                // `floor((double) f)` 里的 float→double 是**精确**的，而
+                // `floor`/`ceil`/`trunc`/`round`/`rint`/`nearbyint`
+                // 在 float 输入上的结果又一定能用 float 精确表示 ⇒
+                //     floor((double) f) == (double) floorf(f)
+                // 恒成立（GCC 的 convert_to_real 同一结论）。
+                // 这条对 torture/execute/20030125-1.c 是必需的：弱定义里
+                // `floor`/`sinf` 会 abort，GCC 把 `floor((double)f)` 折成
+                // 内联的 floorf 序列后再把调用点常量折叠掉；只按原型传参
+                // 不改写时，dcc 永远发一条对弱 `floor` 的调用。
+                // 只收 `MathSuffix::None`（`floor` 而非 `floorf`）——带 f
+                // 后缀的调用实参类型本来就该是 float，走下面的普通改名。
+                let mut new_callee = (**callee).clone();
+                if let Expr::Ident { name: nm, .. } = &mut new_callee {
+                    nm.name = format!("__builtin_{}f", b.base).into();
+                }
+                replacement = Some(Expr::Cast {
+                    ty: ty.clone(),
+                    span: span.clone(),
+                    e: Box::new(Expr::Call {
+                        callee: Box::new(new_callee),
+                        args: vec![float_promoted_arg(&args[0]).unwrap().clone()],
+                        span: span.clone(),
+                        ty: Type::Float,
+                    }),
+                });
             } else if fast_math && matches!(b.base, "sqrt" | "cbrt") && !protected {
                 replacement = root_fold(b.base, args, ty, span);
                 if replacement.is_none() {
@@ -733,6 +769,37 @@ fn parity_of(base: &str) -> Option<Parity> {
         Some(Parity::Odd)
     } else {
         None
+    }
+}
+
+/// float 输入上**结果可被 float 精确表示**的一元取整函数。
+///
+/// 这些函数的 float 版与 double 版在「先精确拓宽到 double」的输入上给出
+/// 相等等值：`|f| < 2^24` 时结果是可表示的整数，更大的 float 本身已是
+/// 整数。`sqrt`/`sin` 这类**不在**名单里：它们的 float 结果与
+/// (float)double 结果可能因二次舍入不同。
+///
+/// `fabs` **不在**名单里，虽然它也精确：pow/root 的代数规范化只认
+/// `fabs`/`__builtin_fabs` 的形状，窄化成 `(double)__builtin_fabsf` 会让
+/// 本夹具的 5 处恒等式漏折（power_ident_fold 在 -ffast-math 下链接失败）。
+fn narrow_exact_round(base: &str) -> bool {
+    matches!(base, "floor" | "ceil" | "trunc" | "round" | "rint" | "nearbyint")
+}
+
+/// 实参是不是「float 值精确拓宽到 double」的形态；是则给出那个 float 表达式。
+///
+/// parser 会把 `floor(f)` 的实参改写成 `(double) f`（D1005 的隐式类别转换），
+/// 所以只看 `ty()` 会看到 `Double` 而漏掉 float 来源；反过来，真正的 double
+/// 实参必须**不**被认成 float，否则 `floor(d)` 换成 `floorf(d)` 会截断精度。
+fn float_promoted_arg(a: &Expr) -> Option<&Expr> {
+    match a {
+        Expr::Cast {
+            ty: Type::Double,
+            e,
+            ..
+        } if matches!(e.ty(), Type::Float) => Some(e),
+        e if matches!(e.ty(), Type::Float) => Some(e),
+        _ => None,
     }
 }
 

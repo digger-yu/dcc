@@ -1,6 +1,6 @@
 // src/slab.rs - append-only, address-stable slab for AST nodes (P5 gate 1)
 //
-// 方案 §3.2 要求 P5 的 arena 是「只追加、不搬移」的页式 slab：优化期仍要
+// `docs/alloc-arena-interning-plan.md` §3.2 要求 P5 的 arena 是「只追加、不搬移」的页式 slab：优化期仍要
 // 原地写节点，且 `Arc<FuncDecl>` 与 `&mut arena` 天然冲突——一旦节点被
 // 搬到新地址，任何已经发出去的引用/Arc 都会失效。
 //
@@ -15,7 +15,7 @@ pub const DEFAULT_PAGE_SIZE: usize = 256;
 
 /// 只追加、地址稳定的 slab。
 ///
-/// # 生命周期约定（方案 §3.2）
+/// # 生命周期约定（`docs/alloc-arena-interning-plan.md` §3.2）
 ///
 /// - slab 必须由 `Program` **owned**；句柄是裸 `u32`，不携带 lifetime。
 /// - 节点地址在 slab 存活期间**永不改变**；`get_mut` 是原地写。

@@ -1,4 +1,4 @@
-// §5.10 / §4.4 版本化夹具 (原 /tmp/dccbug/vecit.cpp)。
+// 版本化夹具 (原 /tmp/dccbug/vecit.cpp)。
 //
 // 类外给出两枚**同元数**的 `V<T>::iterate` 定义 (`T *` 与 `T **`)。parser 曾按
 // (kind, name, arity) 认同一成员，合并时丢掉第一枚定义；这里只调用 `T *` 那一枚，

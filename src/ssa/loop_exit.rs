@@ -7,9 +7,11 @@
 // 关键纪律: 出口归属的判据与发射器必须同源 —— has_multi_exit_cycle / loop_exit_plan
 //   与 rebuild.rs 里各出口边发射点调同一个 loop_exit_plan, 改一边必须同时看另一边。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use crate::ssa::cfg::{compute_dominators, find_loop_body_multi, is_back_edge, term_succs};
+use crate::ssa::cfg::{
+    compute_dominators, find_loop_body_multi, is_back_edge, term_succs, Dominators,
+};
 use crate::ssa::inline_temps::is_synthetic_temp_base;
 use crate::ssa::ir::{Function, Terminator};
 use crate::ssa::rebuild::{is_loop_exit_pure_return, is_pass_hint_inst};
@@ -85,7 +87,7 @@ pub(super) struct LoopExitPlan {
 pub(super) fn loop_shape(
     func: &Function,
     header: &str,
-    doms: &HashMap<String, HashSet<String>>,
+    doms: &Dominators,
 ) -> Option<(Vec<String>, HashSet<String>)> {
     let mut latches: Vec<String> = Vec::new();
     let mut names: Vec<&String> = func.blocks.keys().collect();
@@ -191,7 +193,7 @@ fn loop_exit_region(
     func: &Function,
     header: &str,
     body: &HashSet<String>,
-    doms: &HashMap<String, HashSet<String>>,
+    doms: &Dominators,
 ) -> HashSet<String> {
     let mut region: HashSet<String> = body.clone();
     region.insert(header.to_string());
@@ -275,21 +277,16 @@ enum ExitClass {
 /// 语义不等价。实测 torture `pr104814.c`（`for (;c;--c) { for (int i…); b--; }`）：
 /// 内层循环的出口区被一路吞到 `for.step`，`for.step` 的 `c` 真分支指向**外层**头块
 /// `for.body`，重建把它发成内层循环的 `break`，于是外层循环第一圈就落出、`b` 只减一次。
-fn tail_escapes_outer(
-    t: &str,
-    func: &Function,
-    header: &str,
-    doms: &HashMap<String, HashSet<String>>,
-) -> bool {
+fn tail_escapes_outer(t: &str, func: &Function, header: &str, doms: &Dominators) -> bool {
     let Some(bb) = func.blocks.get(t) else {
         return true;
     };
-    let Some(hd) = doms.get(header) else {
+    if !doms.contains(header) {
         return true;
-    };
+    }
     term_succs(&bb.term)
         .into_iter()
-        .any(|s| s != header && hd.contains(s))
+        .any(|s| s != header && doms.dominates(s, header))
 }
 
 fn exit_class_of(
@@ -297,7 +294,7 @@ fn exit_class_of(
     func: &Function,
     header: &str,
     inside: &HashSet<String>,
-    doms: &HashMap<String, HashSet<String>>,
+    doms: &Dominators,
 ) -> ExitClass {
     let Some(bb) = func.blocks.get(folded) else {
         return ExitClass::Shared;
@@ -340,7 +337,7 @@ pub(super) fn loop_exit_plan(
     header: &str,
     body: &HashSet<String>,
     latches: &[String],
-    doms: &HashMap<String, HashSet<String>>,
+    doms: &Dominators,
 ) -> LoopExitPlan {
     let in_loop = |x: &str| x == header || body.contains(x);
     // 出口边的口径 = **发射器走到的区域** (见 [`loop_exit_region`])。自然循环体只是它的
@@ -563,7 +560,7 @@ fn owner_of(
     func: &Function,
     header: &str,
     inside: &HashSet<String>,
-    doms: &HashMap<String, HashSet<String>>,
+    doms: &Dominators,
 ) -> LoopExitOwner {
     let folded = resolve_loop_exit_stub(target, func, header, inside);
     if cont == Some(folded.as_str()) {
@@ -596,7 +593,7 @@ pub(super) fn loop_exit_owner(
     func: &Function,
     header: &str,
     body: &HashSet<String>,
-    doms: &HashMap<String, HashSet<String>>,
+    doms: &Dominators,
 ) -> LoopExitOwner {
     let (latches, _) = match loop_shape(func, header, doms) {
         Some(v) => v,

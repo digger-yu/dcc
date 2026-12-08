@@ -284,6 +284,37 @@ allows that set to shrink.
 Feature → fixture → test index is generated into [`docs/test_coverage.md`](./docs/test_coverage.md);
 contribution rules for tests live in [`tests/README.md`](./tests/README.md).
 
+## Benchmark vs GCC
+
+`make bench` compares gcc `-O0/-O2` with dcc `-O0/-O2` on a turing-machine simulator
+(busy beaver 5, ~47 M steps, pointer-chasing heavy): runtime, compile time, `.text` size and
+assembly size. `make bench-report` renders `docs/dcc-gcc-bench-report.md` — bash and awk only, no
+python, no jq.
+
+```bash
+make bench PIN_CPU=2          # turing machine workload (busy beaver 5)
+make bench-sqlite PIN_CPU=2   # SQLite amalgamation: compile time + V2 SQL workload
+make bench-report             # -> docs/dcc-gcc-bench-report.md
+```
+
+Both compilers are invoked with no extra flags. (Historically dcc needed
+`-Wno-incompatible-pointer-types` here: a call through a struct member returning a function
+pointer was mistyped, so `sqlite3.c:27932` was rejected with E1207. The field-declarator parser
+attached the outer `(params)` suffix to the wrong level, swapping the two signatures — fixed in
+`parse_field_declarator`; the shell now builds clean and still prints byte-identical SQL output.)
+
+Two measurement rules are baked in, both learned from getting wrong numbers first:
+
+- **Interleaved, not sequential.** Every round runs all four configurations once, in a rotated
+  order. A sequential timer (hyperfine-style) attributes host drift to whichever binary happened
+  to run first; measured on this machine that was a 2x swing between runs of the *same* binary.
+  Conclusions use medians over rounds.
+- **No invented IPC.** `perf` counters are collected only when the PMU is actually readable;
+  otherwise the report states that and falls back to wall/user CPU time plus static assembly size.
+
+The test program is cloned once into `tests/bench/turing_machine/` (gitignored) by
+`scripts/bench_vs_gcc.sh`; `scripts/bench_report.sh` is the bash report generator.
+
 ## Roadmap
 
 Full milestone history: [`docs/roadmap.md`](./docs/roadmap.md). Done: C89–C23 + GNU, C++ subset

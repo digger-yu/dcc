@@ -4,7 +4,7 @@ mov %rsp,%r13
 sub $0x30,%rsp
 mov %rbx,-0x8(%r13)
 mov %r12,-0x10(%r13)
-mov %rdi,%r12
+mov %edi,%r12d
 movslq %r12d,%rax
 add $0x1,%rax
 movslq %eax,%rax
@@ -26,7 +26,7 @@ mov %gs:0x0(%rip),%rax
 mov %rax,-0x8(%r13)
 mov %rbx,-0x10(%r13)
 mov %r12,-0x18(%r13)
-mov %rdi,%r12
+mov %edi,%r12d
 mov $0x0,%eax
 mov %eax,%ebx
 lea -0x30(%r13),%rax

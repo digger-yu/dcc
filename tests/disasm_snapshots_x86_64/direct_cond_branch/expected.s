@@ -4,8 +4,8 @@ mov %rsp,%r13
 sub $0x30,%rsp
 mov %rbx,-0x8(%r13)
 mov %r12,-0x10(%r13)
-mov %rdi,%rbx
-mov %rsi,%r12
+mov %edi,%ebx
+mov %esi,%r12d
 movslq %ebx,%rax
 movslq %r12d,%r8
 cmp %r8d,%eax
@@ -39,8 +39,8 @@ mov %rsp,%r13
 sub $0x30,%rsp
 mov %rbx,-0x8(%r13)
 mov %r12,-0x10(%r13)
-mov %rdi,%rbx
-mov %rsi,%r12
+mov %edi,%ebx
+mov %esi,%r12d
 mov %rbx,%rax
 mov %r12,%r8
 cmp %r8d,%eax
@@ -76,7 +76,7 @@ push %r13
 mov %rsp,%r13
 sub $0x20,%rsp
 mov %rbx,-0x8(%r13)
-mov %rdi,%rbx
+movzbl %dil,%ebx
 mov %rbx,%rax
 movzbq %al,%rax
 cmp $0xc8,%eax
@@ -126,8 +126,8 @@ mov %rsp,%r13
 sub $0x30,%rsp
 mov %rbx,-0x8(%r13)
 mov %r12,-0x10(%r13)
-mov %rdi,%rbx
-mov %rsi,%r12
+mov %edi,%ebx
+mov %esi,%r12d
 movslq %ebx,%rax
 movslq %r12d,%r8
 cmp %r8d,%eax
@@ -148,7 +148,7 @@ mov %rsp,%r13
 sub $0x30,%rsp
 mov %rbx,-0x8(%r13)
 mov %r12,-0x10(%r13)
-mov %rdi,%r12
+mov %edi,%r12d
 mov $0x0,%eax
 mov %eax,%ebx
 movslq %r12d,%rax
@@ -236,23 +236,22 @@ mov %rsp,%r13
 sub $0x30,%rsp
 mov %rbx,-0x8(%r13)
 mov %r12,-0x10(%r13)
-mov %rdi,%rbx
-mov %rsi,%r12
+mov %edi,%ebx
+mov %esi,%r12d
 mov $0x0,%eax
 mov -0x8(%r13),%rbx
 mov -0x10(%r13),%r12
 add $0x30,%rsp
 pop %r13
 ret
-<nop padding>
 j_bool_result_via_copy:
 push %r13
 mov %rsp,%r13
 sub $0x30,%rsp
 mov %rbx,-0x8(%r13)
 mov %r12,-0x10(%r13)
-mov %rdi,%rbx
-mov %rsi,%r12
+mov %edi,%ebx
+mov %esi,%r12d
 movslq %ebx,%rax
 movslq %r12d,%r8
 cmp %r8d,%eax

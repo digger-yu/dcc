@@ -1,0 +1,2 @@
+flags = "-O2 -std=gnu11"
+env = "DCC_LEA_MUL=1"

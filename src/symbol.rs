@@ -119,7 +119,7 @@ impl Interner {
 // `Interner` 需要调用方持有句柄，而 `Ident` 里没有地方放它，所以 P2 另加一张
 // **进程级**表：`Sym` 只有 4 B，读写都走全局表。
 //
-// 编码沿用方案 §P2：`(shard:4, idx:28)`。分片是为了让读路径只锁 1/16 的表；
+// 编码沿用 `docs/alloc-arena-interning-plan.md` §P2：`(shard:4, idx:28)`。分片是为了让读路径只锁 1/16 的表；
 // 每个分片的槽 0 预置空串，因此 `Sym::EMPTY` 恒等于 `""`。
 
 use std::sync::{OnceLock, RwLock};

@@ -46,7 +46,7 @@ struct box {
     int sizeof_probe () { return (int) sizeof (m_it); }
     // 返回类型与形参类型都写嵌套类名。这里**逐字段拷贝后返回新构造的局部对象**，
     // 而不是 `return other;` —— 后者会命中一条与模板/嵌套类完全无关的既有静默错值
-    // 缺陷 (`return 引用形参;`)，把别人的牙算到本站头上 (已登记 §0.3)。
+    // 缺陷 (`return 引用形参;`)，把别人的牙算到本站头上 (已登记台账)。
     iterator copy_of (const iterator &other) {
         iterator r;
         r.last = other.last;

@@ -33,6 +33,29 @@ Legend:
 | `GasTextOutput` | ✅ (host `as` available) |
 | `Dwarf(4)` | ✅ |
 
+代码质量相关的开关（默认全关，读数见 `docs/architecture.md` 的「寄存器分配与指令选择现状」）：
+
+| 开关 | 生效后端 | 作用 |
+| --- | --- | --- |
+| `DCC_LEA_MUL` | x86_64 | 乘常数三档表（`shl` / `lea` / `imul $imm`），不再先物化常量 |
+| `DCC_ALU_IDENT` | x86_64 | `x ± 0` 不发射恒等 ALU |
+| `DCC_LOOP_HOME` | x86_64 | 寄存器家候选按块循环深度加权排序 |
+| `DCC_LEAF_HOME` | x86_64 | 无调用函数的家候选池扩到 `r8/r9` |
+| `DCC_CONST_DISP_LOAD` | x86_64 | 常量下标偏移折进 typed load 的 disp，省掉 `add $imm` |
+| `DCC_TEMP_BUCKET_DUMP` | x86_64 | 打印表达式临时槽的精确偏移，供帧访存分桶 |
+| `DCC_DEFASSIGN_HOME` | x86_64 | 单块内先定义后用的局部变量可进寄存器家；跨块条件初始化仍拒 |
+| `DCC_LOOP_PEEL` | x86_64 | `=1` 时在 `-O3` 剥出 `for (i=0;i<bound;i++)` 首轮（默认关，`+68.7%` 回归见 architecture.md） |
+
+档位相关的派生（不新增开关，按 `-O` 自动生效）：
+
+| 机制 | 生效范围 | 映射 |
+| --- | --- | --- |
+| peephole 等级（`instructions.rs::peep_level_for`） | 全后端 x86_64 | `O0→0 / O1→1 / O2→3 / O3→3`，`DCC_PEEP` 覆盖优先 |
+| blockopt 等级与规则位图（`blockopt.rs::level_for_opt` / `rules_for_opt`） | 全后端 x86_64 | 同上，`DCC_BLOCKOPT` / `DCC_BLOCKOPT_RULES` 覆盖优先 |
+| 便宜局部 pass（`fold_nonnull_aggregate_conditions` / `prune_dead_stores` / `prune_dead_locals`） | AST 优化层 | `-O1` 起 |
+| LICM（`loop_opt` 只做不变式外提） | AST 优化层 | `-O1` 起；O3 的展开/分块仍只在 `-O3` |
+| caller-saves 延伸池 `r8/r9` | `ssa::regalloc` | `Ctx.opt_level` 已接通但默认仍空池（A/B +0.9% 回归），用 `DCC_EXT_POOL=r8,r9` 显式开 |
+
 ## x86-16 (`-m16` / `.code16gcc`)
 
 Not a separate `Arch`: `Target.code16` routes `Arch::X86_64` to `src/codegen/x86_16/`

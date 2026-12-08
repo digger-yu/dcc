@@ -38,6 +38,20 @@ impl Codegen {
         original_expr: &Expr,
         dst: u8,
     ) -> bool {
+        self.emit_address_descriptor_inner(desc, original_expr, dst, false)
+    }
+
+    /// `DCC_CONST_DISP_LOAD` 用的发射入口：`fold_const_disp` 为真时，
+    /// `ByteOffset::Constant` **不发 `add dst, imm`**，留给调用方折进 load 的 disp。
+    /// 只有 `materialize_address::LoadScalar` 会打开这一臂；其余路径（store、取址、
+    /// 聚合读写）仍走 `emit_address_descriptor` 的老行为。
+    fn emit_address_descriptor_inner(
+        &mut self,
+        desc: &crate::semantics::AddressDescriptor,
+        original_expr: &Expr,
+        dst: u8,
+        fold_const_disp: bool,
+    ) -> bool {
         use crate::semantics::{AddressBase, ByteOffset};
 
         // 先检查是否能完整处理: 运行时偏移无法物化, 必须整体退回
@@ -109,8 +123,12 @@ impl Codegen {
         // Step 2: 发射常量偏移
         if let ByteOffset::Constant(off) = &desc.offset {
             if *off != 0 {
-                // 复用 typed 构造器: add dst, off (B64, imm8/imm32 自动短/长形式).
-                self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, dst, *off));
+                if fold_const_disp && *off >= i32::MIN as i64 && *off <= i32::MAX as i64 {
+                    // 这一笔由调用方折进 `[rax+disp]` 的 load，不再发 add。
+                } else {
+                    // 复用 typed 构造器: add dst, off (B64, imm8/imm32 自动短/长形式).
+                    self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, dst, *off));
+                }
             }
         }
 
@@ -1146,6 +1164,28 @@ impl Codegen {
                 }
             },
             _ => {
+                // __int128 必须先取高 64 位到 rdx、再取低 64 位到 rax（否则 rax 被
+                // 覆盖后 `8(%rax)` 读的是别的地址）。`emit_load_mem` 的 16 分支
+                // 已有这套顺序，但带 disp 的同族先前漏了，导致 `DCC_CONST_DISP_LOAD`
+                // 一开就把 int128 向量广播读成垃圾（实测 rc=3，应为 0）。
+                if size == 16 {
+                    let hi = disp_i32.checked_add(8).expect("disp32+8 must fit");
+                    self.emit_insn(&Insn::mov_rm_mem(
+                        true,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                        2,
+                        0,
+                        hi,
+                    ));
+                    self.emit_insn(&Insn::mov_rm_mem(
+                        true,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                        0,
+                        0,
+                        disp_i32,
+                    ));
+                    return;
+                }
                 let signed4 = Self::is_signed_int(ty);
                 if size < 8 && signed4 {
                     match size {
@@ -1537,6 +1577,18 @@ impl Codegen {
         let key = self.resolve_global_key(source_name);
         self.globals_raw.get(key)
     }
+    /// `DCC_CONST_DISP_LOAD`：常量下标偏移折进 load 的 disp（默认关）。
+    /// 关掉后产物逐字节不变；这是「错误形态」而不是新语义，之所以仍然默认关，
+    /// 是因为要先跑完 A/B 与四档对拍（仓库惯例：`DCC_LEA_MUL` 等同批开关）。
+    fn const_disp_load_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("DCC_CONST_DISP_LOAD")
+                .map(|v| v != "0")
+                .unwrap_or(false)
+        })
+    }
+
     pub(crate) fn materialize_address<'a>(
         &mut self,
         desc: &crate::semantics::AddressDescriptor,
@@ -1546,7 +1598,26 @@ impl Codegen {
         _arr_expr: Option<&'a Expr>,
         dst: u8,
     ) -> bool {
-        use crate::semantics::MaterializeAction as MA;
+        use crate::semantics::{ByteOffset, MaterializeAction as MA};
+
+        // `DCC_CONST_DISP_LOAD`：常量偏移不再先 `add dst, imm`，而是留给下面的
+        // `LoadScalar` 直接折进 `[rax+disp]`。判据只收 i32 可表达的偏移（ModRM 的
+        // disp32 上限），其它形状与 store/取址路径一律走老路。
+        let const_disp: Option<i64> = if Self::const_disp_load_enabled() {
+            match &desc.offset {
+                ByteOffset::Constant(off)
+                    if *off != 0 && *off >= i32::MIN as i64 && *off <= (i32::MAX as i64 - 8) =>
+                {
+                    Some(*off)
+                },
+                _ => None,
+            }
+        } else {
+            None
+        };
+        // 只有 LoadScalar 能折：store 的值在 rax、地址在 rcx，折进去要改 store 的构造器；
+        // 取址类动作的结果**就是地址**，不能把偏移藏进后续 load。
+        let fold = const_disp.is_some() && matches!(action, MA::LoadScalar);
 
         // 偏移项 (`ByteOffset::Runtime.terms` / `ByteOffset::VlaRuntime.index`)
         // 自带各层下标表达式 —— 描述符完全自描述, 调用点传来的本层 `idx`
@@ -1555,7 +1626,12 @@ impl Codegen {
         // 交错时仍会算错地址 (全局多维数组行 stride 塌缩)。
         // 无法表达的形状 (`ByteOffset::Unsupported`) 统一返回 false, 由各调用
         // 点自己的旧路径接管 —— 单一真源在描述符, 不在调用点的浅层试探。
-        let addr_ok = self.emit_address_descriptor_with_index(desc, original_expr, dst);
+        let addr_ok = if fold {
+            // 常量偏移这一支与 `with_index` 等价（后者立刻转发给 `emit_address_descriptor`）。
+            self.emit_address_descriptor_inner(desc, original_expr, dst, true)
+        } else {
+            self.emit_address_descriptor_with_index(desc, original_expr, dst)
+        };
         if !addr_ok {
             return false;
         }
@@ -1578,7 +1654,12 @@ impl Codegen {
                 if let Some(seg) = self.lvalue_seg_prefix(original_expr) {
                     self.emit_insn(&Insn::seg_prefix(seg));
                 }
-                self.emit_load_mem_typed(elem_size, &elem_ty);
+                if let Some(off) = const_disp.filter(|_| fold) {
+                    // `emit_load_mem_typed_disp` 的基址/dst 都约定为 rax，上面已经搬好。
+                    self.emit_load_mem_typed_disp(elem_size, &elem_ty, off);
+                } else {
+                    self.emit_load_mem_typed(elem_size, &elem_ty);
+                }
                 if dst != 0 && !self.is_scalar_float_channel_ty(&elem_ty) {
                     self.mov(dst, 0);
                 }

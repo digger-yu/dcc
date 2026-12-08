@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Step 0 — 把"现状"变成可重跑的事实 (原 C++ native 收敛方案 §3 Step 0；
-# 该方案文档已退役, 结论见 docs/cpp_native_gcc_ledger_local.md)。
+# Step 0 — 把"现状"变成可重跑的事实 (C++ native 缺口报告的第一步；
+# 结论见 docs/cpp_native_gcc_ledger_local.md)。
 #
 # 这个脚本做三件事, 顺序固定:
 #   1. 先构建再探测: 默认 `nice -n 10 cargo build --release -j2`, 并校验 target/release/dcc
 #      的 mtime 不早于 src/**/*.rs 中最新者; 陈旧又没构建 → 直接报错退出。
-#      原因见方案 §0.1 说明二: 曾用 20:41 的旧二进制去验 20:57 已改的源码, 得出过
+#      原因: 曾用 20:41 的旧二进制去验 20:57 已改的源码, 得出过
 #      "bswap 仍阻塞"的错误结论, 而 gcc_tree_cpp_probe.sh 自己不会重编 dcc。
 #   2. 能力矩阵: 遍历 CppFeature::ALL_FEATURES, 打印每项 native/e2e/level。
 #      真源是 src/cpp/feature_matrix.rs::report_lines(), 脚本只搬运不重复统计。
@@ -13,7 +13,7 @@
 #      scripts/gcc_tree_cpp_probe.sh, 汇总"通过数"与"错误频次 top-N"。
 #
 # 输出: 一页纯文本报告 → .work_tmp/cpp_native_gap_report.txt (不进仓库)。
-# 报告里「通过数」列与「错误频次 top-N」两段的口径与方案 §0.1 表格一致, 便于人工核对。
+# 报告里「通过数」列与「错误频次 top-N」两段的口径按同一张表, 便于人工核对。
 #
 # 能力矩阵出口为什么是 `cargo test --lib` 而不是 CLI 子命令 / example:
 #   - 零 CLI 侵入: 不碰 driver.rs / cli.rs / main.rs (其他人正在改), 也不新增
@@ -129,12 +129,12 @@ MATRIX_CMD=(nice -n "$NICE" cargo test -j2 --lib --
 [[ "$MATRIX_PROFILE" == "release" ]] && MATRIX_CMD=(nice -n "$NICE" cargo test --release -j2 --lib --
     cpp::feature_matrix::tests::dump_feature_matrix_report --exact --nocapture)
 
-say "== C++ native 能力缺口报告 (方案 §3 Step 0) =="
+say "== C++ native 能力缺口报告 =="
 say "生成时间: $(date '+%Y-%m-%d %H:%M:%S')   主机: $(uname -sr)"
 say "仓库: $REPO"
 say "GCC_SRC: $GCC_SRC   模式: $([[ $DRY_RUN == 1 ]] && echo dry-run || echo run)   限流: JOBS=$JOBS nice=$NICE -j2"
 say "git: $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo '<无 git>')"
-# 报告落在 .work_tmp/, 方案要求"不进仓库"; 这里只核对不修改 .gitignore。
+# 报告落在 .work_tmp/, 要求"不进仓库"; 这里只核对不修改 .gitignore。
 if git -C "$REPO" check-ignore -q .work_tmp/ 2>/dev/null; then
     say ".gitignore 已忽略 .work_tmp/: 是"
 else
@@ -148,7 +148,7 @@ check_freshness
 if [[ "$SKIP_BUILD" == 1 ]]; then
     if [[ -n "$STALE_HINT" ]]; then
         say "结果: 硬错退出 — SKIP_BUILD=1 但二进制陈旧 → $STALE_HINT"
-        say "原因: 用陈旧二进制得到的错误队列会误导优先级排序 (方案 §0.1 说明二)。"
+        say "原因: 用陈旧二进制得到的错误队列会误导优先级排序。"
         say "处理: 去掉 SKIP_BUILD, 或先执行 nice -n $NICE cargo build --release -j2。"
         finish 3
     fi
@@ -223,7 +223,7 @@ else
         matrix_gap=$(grep -v "$(printf '\t')e2e=1" "$MATRIX_OUT" | cut -f1 | tr '\n' ',' | sed 's/,$//' || true)
         say ""
         say "汇总: 特性总数=${matrix_total:-0}  native_supported=${matrix_native:-0}  end_to_end_supported=${matrix_e2e:-0}"
-        say "端到端缺口清单 (方案 §1 结论 2 要求的权威差集, 不在文档里写死数字): ${matrix_gap:-<无>}"
+        say "端到端缺口清单 (权威差集, 不在文档里写死数字): ${matrix_gap:-<无>}"
     else
         say "来源: 无 — 矩阵数字缺失, 本报告仅含探测部分 (先跑通 cargo test, 或 SKIP_MATRIX=1 前准备好 $MATRIX_OUT)"
     fi
@@ -233,7 +233,7 @@ say ""
 # ------------------------------------------------------------------ 3. probe 探测
 # ------------------------------------------------- 2b. 按 ISA 拆的内置函数支持度
 # 为什么必须单独有这一段: 能力矩阵是**按语言特性**组织的, 它回答不了
-# "同一个 __builtin_* 在三套后端是否真被拦截"。方案 §0.3 的 D7 就是靠这个
+# "同一个 __builtin_* 在三套后端是否真被拦截"。D7 就是靠这个
 # 拆法才暴露出来的 —— 102 条内置函数表 + 4 条 va 内建只有 x86_64 拦截,
 # aarch64/riscv64 一条都没有, 而矩阵对此完全无感。
 say "-- [2b] 按 ISA 拆的内置函数拦截面 (真源: 三后端 special/builtins.rs) --"
@@ -254,7 +254,7 @@ for arch_pair in "x86_64:X86_64" "aarch64:AArch64" "riscv64:RiscV64"; do
         miss=$(grep -oE '"__builtin_[a-z0-9_]+"' "$REPO/src/cpp/builtin_symbols.rs" 2>/dev/null \
             | tr -d '"' | sort -u)
         cnt=$(printf '%s\n' "$miss" | grep -c . | tr -d ' ')
-        say "    ✗ 表里的 $cnt 个 __builtin_ 名字在该后端**零**拦截 (方案 D7)"
+        say "    ✗ 表里的 $cnt 个 __builtin_ 名字在该后端**零**拦截 (D7)"
         say "    样例: $(printf '%s\n' "$miss" | head -8 | tr '\n' ' ')"
     fi
 done
@@ -301,7 +301,7 @@ for comp in "${COMPONENTS[@]}"; do
 done
 if [[ $DRY_RUN != 1 && -s "$SUM_FILE" ]]; then
     say ""
-    say "-- 汇总表 (对应方案 §0.1 表格「通过数」列) --"
+    say "-- 汇总表 (各组件「通过数」汇总) --"
     say "组件<TAB>通过<TAB>总数<TAB>失败"
     while IFS= read -r line; do say "$line"; done < "$SUM_FILE"
     rm -f "$SUM_FILE"

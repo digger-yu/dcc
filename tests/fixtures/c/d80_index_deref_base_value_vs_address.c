@@ -1,4 +1,4 @@
-// D80 (§0.3): 下标 / 解引用 / arrow 成员的**基数**要的是「那个指针表达式的值」,
+// D80: 下标 / 解引用 / arrow 成员的**基数**要的是「那个指针表达式的值」,
 // 而 `src/semantics.rs::lvalue_address` 给的是「那个 lvalue 所在的地址」—— 两者只在
 // 基数是恒等表达式 (id-expression, 可穿透 Cast) 或非 lvalue 的指针 rvalue 时重合。
 // 旧实现用语法类别猜 (`Expr::Index` 臂只在 `arr` 是 `Expr::Member` 且指针类型时补
@@ -12,9 +12,9 @@
 // 本夹具是**自校验**的: 每个观察值都与上面注释里那批 gcc 直编实测常量逐条比对,
 // 返回不一致的条数 (gcc 自己跑也必须是 0)。刻意不覆盖的正交缺口:
 //   * 基数是标量的 `(*(p + 1))[i]` (p 为 `int *`): gcc 报 "subscripted value is
-//     neither array nor pointer nor vector", dcc 仍接受 —— 见 §0.3 D94;
+//     neither array nor pointer nor vector", dcc 仍接受 —— 见 D94;
 //   * `int (*row)[3]` 形参: C 前端把声明符解成「3 个 int* 的数组」, `(*row)[j]`
-//     因此拿 `lea` 当基址 (gcc 1 / dcc 11) —— 见 §0.3 D95。
+//     因此拿 `lea` 当基址 (gcc 1 / dcc 11) —— 见 D95。
 #include <stdio.h>
 
 int ga[4];

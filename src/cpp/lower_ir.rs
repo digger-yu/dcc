@@ -1935,11 +1935,11 @@ enum DerefBaseForm {
     /// **聚合**所指的引用基数: `lower_expr` 给的同样是指所对象的**地址**, 但值语境
     /// 要的是对象本体 → 按聚合类型整体载入一次 (D116)。
     ///
-    /// 为什么不复用 `NeedsReferentLoad`: 那张表还被**写臂** (`ref_lvalue_designated_addr`, §0.3
+    /// 为什么不复用 `NeedsReferentLoad`: 那张表还被**写臂** (`ref_lvalue_designated_addr`,
     /// D75) 消费, 而写臂目前只坐实了标量 Store —— 聚合整体赋值要的是逐字段拷贝
     /// (或 memcpy 形态), 尚未实现, 混成一个变体就等于宣称「写臂也已放行」, 会把
     /// 现在的干净拒绝变成静默错写。分成两个变体后, 「哪种所指被哪条臂消费」在类型
-    /// 上就无法混用; 聚合所指的写臂登记为独立站点 (§0.3 D125)。
+    /// 上就无法混用; 聚合所指的写臂登记为独立站点 (D125)。
     NeedsObjectLoad(CxxType),
     /// 引用基数但 `lower_expr` 到底给「值」还是给「地址」无从判断: 保持硬错 ——
     /// 猜错会把干净拒绝升级成静默错值/段错误。
@@ -1971,7 +1971,7 @@ enum RefExprProduct {
     /// 地址语境则可以直接拿它当 Store 目标 / 绑定地址。
     Addr,
     /// 从未拿 IR dump / objdump 坐实过。调用方**不得**猜: 值语境只能沿用既有降级
-    /// (这些形态都在更上游就被拒, §0.3 D82/D83/D86), 间接运算与下标基数一侧继续硬错。
+    /// (这些形态都在更上游就被拒, D82/D83/D86), 间接运算与下标基数一侧继续硬错。
     Unknown,
 }
 
@@ -2168,13 +2168,13 @@ fn ast_bin_op(op: BinaryOp) -> Option<BinOp> {
 /// `lower_assign` 的 `Global` 臂按 D125 同一张尺寸表接管。
 ///
 /// 返回 `None` = 不是这类左值 (返回 prvalue、`Call`/条件/逗号/cast 等**非 Local** 形态的
-/// 聚合所指 = 写臂尚未坐实 §0.3 D125、或形态未坐实): 调用方**必须**保持既有的干净拒绝
-/// —— 按「大概是个地址」盲写会把拒绝升级成静默错值 / 越界写 (§0.3 D80/D81 的教训)。
+/// 聚合所指 = 写臂尚未坐实 D125、或形态未坐实): 调用方**必须**保持既有的干净拒绝
+/// —— 按「大概是个地址」盲写会把拒绝升级成静默错值 / 越界写 (D80/D81 的教训)。
 fn ref_lvalue_designated_addr(expr: &HirExpr) -> Option<CxxType> {
     match deref_base_form(&expr.ty, &expr.kind) {
         DerefBaseForm::NeedsReferentLoad(referent) => Some(referent),
         // D116: 聚合所指的引用**读**臂已放行 (值语境整体载入), **非 Local 形态的写臂**
-        // 仍未坐实 (Call/条件/逗号/cast 作左侧的整体赋值要逐字段拷贝, 维持干净拒绝 §0.3
+        // 仍未坐实 (Call/条件/逗号/cast 作左侧的整体赋值要逐字段拷贝, 维持干净拒绝
         // D125)。具名 Local 引用变量的聚合写臂已由 `lower_assign` 自有支接管 (仅指针
         // 宽度), 不经本函数。这一支显式写出: 它代表「两臂对同一种所指给不同答案」是
         // 刻意的、有登记的, 而不是表被读臂单方面扩了却没人重新核对写臂。
@@ -4914,7 +4914,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     /// 左值, [expr]/4), 而 `std::move (q).w` 是 xvalue ⇒ 区分靠**节点形态**而不是类型。
     ///
     /// 找到基数链上**最里层**那一枚不是可修改 lvalue 的环节 (`None` = 整条链都是)。
-    /// 拒绝由调用方发, 好让消息里带上字段名与那一环是怎么造出来的 (§0: 拒绝必须说出使用点)。
+    /// 拒绝由调用方发, 好让消息里带上字段名与那一环是怎么造出来的 (拒绝必须说出使用点)。
     fn member_base_offending_rvalue(
         &mut self,
         object_id: HirExprId,
@@ -5266,7 +5266,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 // 「把右侧整体写进所指对象」——与上面 `scalar_ref_referent` 支严格对称。
                 // 此前这一支无人接住, 落到下面 `new_var` 的 SSA 版本重绑定: 把存放**所指
                 // 对象地址**的那个槽踩成结构体值, 所指对象纹丝不动 (实测 `out = src`
-                // g++ `7 8` / dcc `0 0` = 静默丢失, §0.3 D125)。
+                // g++ `7 8` / dcc `0 0` = 静默丢失, D125)。
                 // **D126** 后订正: `src/ssa/expr_rebuild.rs::store_pointee_ty` 原样保留
                 // `Struct`/`Union` pointee (不再一律降 `Void`), 故经地址 `Store` 已能走
                 // 后端「按值整体拷贝」全宽路径。首版据以保守只放行 `size == 8` 的前提
@@ -5640,7 +5640,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     ///
     /// 为什么不能复用既有那条 `lower_binary_op` + `lower_assign` 的分解:
     /// 1. **读侧要值、写侧要地址**。`lower_binary_op` 里 `lower_expr(lhs)` 拿到的是
-    ///    所指对象的地址 (§0.3 D81), 于是 `LINEMAPS_USED (set, mk) += num` 会算出
+    ///    所指对象的地址 (D81), 于是 `LINEMAPS_USED (set, mk) += num` 会算出
     ///    `地址 + num` 再写回 `地址 + num` —— 从干净拒绝变成静默错值 + 越界写。
     ///    这正是 D79 把 `deref_base_form` 抽成单一真源后要一并照顾的另一侧。
     /// 2. **左侧只求值一次** ([expr.ass]/6)。分解式写法会把调用发两遍,
@@ -5775,11 +5775,11 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     /// 这里把地址材料只求一次, Load→Bin→Store 共用它。
     ///
     /// **定序按 [expr.ass]/1: E2 先于 E1。** 三个臂都是「先降右侧, 再取左侧的地址
-    /// 材料与旧值」。这不是可选的优化, 而是标准明文 (§[expr.ass]/1: “The right
+    /// 材料与旧值」。这不是可选的优化, 而是标准明文 ([expr.ass]/1: “The right
     /// operand is sequenced before the left operand”), g++ 三个层次 (-O0/-O2、
     /// C++17/C++20)、标量与元素左侧一致按此执行 (实测 `glob[0] += gsink()` 且
     /// `gsink` 把 `glob[0]` 写成 90、返回 5 → g++ 95, 即旧值在 E2 之后才读)。
-    /// 本站曾按「元素左侧 g++ 也先读 E1」的旧读数把这条定序留在 E1 先 (§0.3 D93),
+    /// 本站曾按「元素左侧 g++ 也先读 E1」的旧读数把这条定序留在 E1 先 (D93),
     /// 那个读数不成立; 留在 E1 先在**链式**复合赋值上是可见错值 ——
     /// `buf[i++] += buf[j++] += 5` 内层把 `buf[0]` 写成 105, 外层若先读到 100
     /// 就得 205, g++ 与本夹具要求 210。
@@ -7355,20 +7355,20 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     /// `Load`; 表说「已是值」或「不是引用」时与 `lower_expr` **逐字同一条路径**。
     /// 这张表的答案来自 [`ref_expr_product`] —— 它记的是「`lower_expr` 对这个节点**今天**
     /// 发的是什么」这一事实, 所以任何改变引用节点降级形状的接线都必须在同一站把它
-    /// 加进名单 (§0.3 D116 f9 复审 B1: 接线改了产出、表没跟着改 = 把地址当值发出去)。
+    /// 加进名单 (D116 f9 复审 B1: 接线改了产出、表没跟着改 = 把地址当值发出去)。
     /// 本函数对绝大多数表达式没有任何可观测差别, 只影响「`lower_expr` 给地址」的那一族:
-    /// 返回引用的调用 (那正是 §0.3 D81 记的根因形状 —— `lower_expr` 只对 `Local` 发
+    /// 返回引用的调用 (那正是 D81 记的根因形状 —— `lower_expr` 只对 `Local` 发
     /// `ref_rvalue`, 对 `Call` 给地址不转)、聚合所指的具名引用变量, 以及条件式 /
     /// 逗号式 / 到引用的 cast / 引用数据成员。
     ///
-    /// 为什么必须与 §0.3 D75 (赋值左侧那一臂) **同站**闭合: 实测 `mkdeps.cc` 里
+    /// 为什么必须与 D75 (赋值左侧那一臂) **同站**闭合: 实测 `mkdeps.cc` 里
     /// `vec<const char *>::operator[]` 的**读**有 5 处 (`:94/97/257/258/510`), 只修左侧
     /// 会让这个 TU 从「干净拒绝」变成「编过但 5 处静默错值」—— 那是本项目禁止的交易。
     ///
     /// 反过来, 需要**地址**的语境一律不走这里, 否则就是多补一次间接:
     /// 引用变量的初值与 **cast 到引用类型**的操作数 (两者共用
     /// [`lower_operand_for_target`] 那一条真源)、`&e` (`lower_address_of` /
-    /// `lower_object_lvalue_addr`)、赋值与复合赋值的左侧 (§0.3 D75 的 `ref_lvalue_designated_addr`
+    /// `lower_object_lvalue_addr`)、赋值与复合赋值的左侧 (D75 的 `ref_lvalue_designated_addr`
     /// 支)、引用形参的实参 (`lower_call_arg` 的引用支)、成员访问与 `this` 的基对象、
     /// BaseCast / VBaseAdjust / dynamic_cast 的对象、placement new 与析构的 place、
     /// ctor / dtor 实参, 以及只求值而丢弃结果的语句语境 (Expr 语句、`for` 的 inc ——
@@ -7379,7 +7379,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // `lower_object_whole_assign`), 而值语境要的是对象本体 ⇒ 补一次间接, 与
         // `DerefBaseForm::NeedsObjectLoad` 那一支同一个发射体。本站矩阵 s20 的教训:
         // 改了节点的降级形状却不改这张名单, 就是「把地址当值发出去」(实测按值实参
-        // 收到 `4244152 0` 而 g++ 是 `5 6`) —— 与 §0.3 D116 f9 复审 B1 记的是同一条纪律。
+        // 收到 `4244152 0` 而 g++ 是 `5 6`) —— 与 D116 f9 复审 B1 记的是同一条纪律。
         // `D524`: 标量的前缀自增/自减结果同样以地址交付 ⇒ 值语境在这里补一次 `Load`。
         if self.node_is_object_addr_result(id)? {
             let addr = self.lower_expr(id)?;
@@ -7405,7 +7405,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             // 非引用 / 标量所指的具名引用变量 (`lower_expr` 已发 `ref_rvalue`) / 数组
             // 引用 (值位置 = array-to-pointer 退化, 要的就是地址) / 形态未坐实:
             // 逐字保持既有降级。未坐实的一支 (`Global` 的标量引用等) 在更上游就被拒
-            // (§0.3 D82/D83/D86), 本站不在这里新增硬错, 以免把更早站点的通过面改坏。
+            // (D82/D83/D86), 本站不在这里新增硬错, 以免把更早站点的通过面改坏。
             DerefBaseForm::LowerAsIs | DerefBaseForm::Unclassified => self.lower_expr(id),
         }
     }
@@ -7453,7 +7453,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     ///   引用 (形参 / 块内局部, 无 `linkage_name`), 它们 `ref_rvalue` 逐值正确;
     ///   而**静态存储**引用变量 (`sym.linkage_name.is_some()`: 命名空间作用域 /
     ///   函数局部 `static`) 的引用物化是既有 latent 缺陷 (`*gr` 在 D92 release 即给
-    ///   垃圾值, §0.3 D96 实测), 其 `ref_rvalue` 读出 0 → 下标把 0 当指针用 = 静默
+    ///   垃圾值, D96 实测), 其 `ref_rvalue` 读出 0 → 下标把 0 当指针用 = 静默
     ///   错值 → 保持**干净拒绝**。sema 侧已将命名空间作用域变量降级成 `Local`,
     ///   故 `deref_base_form` 分不出 (都判 `LowerAsIs`), 这一层用符号级 `linkage_name`
     ///   补判。
@@ -7694,7 +7694,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     /// 按值写到一个指针槽里, 实测段错误); 初始化式**本身已是引用**时, 新引用与源引用
     /// 绑定**同一个对象**, 要的是源引用**持有的那个地址**。
     ///
-    /// §0.3 D82: 引用绑引用这一支曾无差别落到 `lower_value` (值语境入口), 而 `lower_value`
+    /// D82: 引用绑引用这一支曾无差别落到 `lower_value` (值语境入口), 而 `lower_value`
     /// 对**标量所指**的具名引用会补一次 `ref_rvalue` 间接 —— `int *&b = a;` 于是绑到「`*a`
     /// 的值」而非「`a` 持有的地址」, 少一层别名、叠加间接运算即段错误 (rc=-11, 见
     /// `.work_tmp/d82_83/iso/`)。现改走 `named_ref_slot_addr` 直取那个存放地址, 与 `&e` /
@@ -14653,7 +14653,7 @@ mod tests {
         let h = CxxType::Class(ClassId(7));
         // 读臂 (值语境) 已放行, **写臂没有**: 聚合整体赋值要逐字段拷贝, 尚未实现。
         // 这里必须仍是 `None` (= 调用方保持既有的干净拒绝), 否则 `f() = agg` 会按
-        // 指针宽度写 8 字节到一个聚合上 —— 把拒绝升级成静默错写 (§0.3 D125)。
+        // 指针宽度写 8 字节到一个聚合上 —— 把拒绝升级成静默错写 (D125)。
         assert_eq!(
             ref_lvalue_designated_addr(&d75_call_node(CxxType::lref(Box::new(h.clone())))),
             None
@@ -14685,7 +14685,7 @@ mod tests {
         //      否则会与 Local 支双写);
         //   3) 被聚合写臂谓词放行 (`aggregate_ref_referent` 给 Some)。
         // 三者缺一: 1 失→与标量支双写/错型; 2 失→写穿发两遍; 3 失→退回 SSA 重绑定
-        // 的静默丢写 (§0.3 D125)。
+        // 的静默丢写 (D125)。
         let h = CxxType::Class(ClassId(7));
         let ref_h = CxxType::lref(Box::new(h.clone()));
         let local_node = HirExpr {
@@ -14721,7 +14721,7 @@ mod tests {
             ref_init_form(&CxxType::rref(Box::new(h.clone())), &ref_h),
             RefInitForm::BindReferentAddr
         );
-        // 引用绑**非引用**左值: 取那个对象的左值地址 (§0.3 D82 之前已立的行为)。
+        // 引用绑**非引用**左值: 取那个对象的左值地址 (D82 之前已立的行为)。
         assert_eq!(ref_init_form(&ref_h, &h), RefInitForm::BindObjectAddr);
         assert_eq!(ref_init_form(&ref_i, &i), RefInitForm::BindObjectAddr);
         // **非引用**对象被引用初始化: 这才是值语境 —— D116 新补的那一次整体载入就是给它
@@ -15414,7 +15414,7 @@ mod tests {
                 "接线形态的写臂必须走穿所指对象: {kind:?}"
             );
         }
-        // 所指是**聚合**时写臂仍拒 (§0.3 D125): 整体赋值要逐字段拷贝。
+        // 所指是**聚合**时写臂仍拒 (D125): 整体赋值要逐字段拷贝。
         let h = CxxType::Class(ClassId(7));
         for kind in [
             HirExprKind::FieldAccess {
@@ -15437,7 +15437,7 @@ mod tests {
 
     #[test]
     fn d75_ref_call_lvalue_and_deref_base_form_are_one_truth_source() {
-        // 读臂 (§0.3 D79/D81) 与写臂 (§0.3 D75) 对同一个节点要给出一致的
+        // 读臂 (D79/D81) 与写臂 (D75) 对同一个节点要给出一致的
         // 「lower_expr 给值还是给地址」判断: **标量所指**那一支里「写臂放行 ⇔ 读臂要
         // 补一次 `Load`」。出现分叉就意味着有两份真相, 届时「读侧补了 Load、写侧又
         // 补一次」这类静默错值无法靠审阅发现。这张表只有一份 (`deref_base_form`),
@@ -15461,10 +15461,10 @@ mod tests {
         }
         // D116: **聚合所指**是这张表上唯一一处的**刻意不对称** —— 读臂放行
         // (`NeedsObjectLoad`: 值语境要对象本体) 而**非 Local 形态的**写臂仍拒 (Call/条件/
-        // 逗号/cast 作左侧的整体赋值要逐字段拷贝, 尚未实现 §0.3 D125; 具名 Local 引用变量
+        // 逗号/cast 作左侧的整体赋值要逐字段拷贝, 尚未实现 D125; 具名 Local 引用变量
         // 的聚合写臂已由 `lower_assign` 自有支接管, 不经本表)。
         // 它必须被显式钉住: 否则上面的不变式看着被破坏了, 没人说得清是「表被读臂
-        // 单方面扩了而没人重新核对写臂」还是「有意分阶段」(后者才是事实, §0.3 D125)。
+        // 单方面扩了而没人重新核对写臂」还是「有意分阶段」(后者才是事实, D125)。
         let h = CxxType::Class(ClassId(7));
         let agg_node = d75_call_node(CxxType::lref(Box::new(h.clone())));
         assert_eq!(

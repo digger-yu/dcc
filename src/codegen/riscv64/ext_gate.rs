@@ -1,4 +1,4 @@
-//! 扩展门控（§2 P0-7 / §3 C2）：`required-ext ⊆ -march`，否则 `E0316`。
+//! 扩展门控（`docs/riscv-backend-completion-plan.md` 的 P0-7 / C2）：`required-ext ⊆ -march`，否则 `E0316`。
 //!
 //! ## 为什么必须放在**唯一发射出口**上
 //!

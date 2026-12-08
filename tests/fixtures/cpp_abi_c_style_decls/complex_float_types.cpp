@@ -1,4 +1,4 @@
-// complex_float_types.cpp — `_Complex` 类型词与布局夹具 (§0.2 第 17 项)
+// complex_float_types.cpp — `_Complex` 类型词与布局夹具
 //
 // 为什么必须有这条夹具: `_Complex float __cfloat128 __attribute__ ((__mode__ (__TC__)))`
 // 与 `__float128` 都在 glibc `<bits/floatn.h>` 里, 而它被 `<features.h>` 拉进**每一个**
@@ -10,7 +10,7 @@
 // 把对齐钉住, 而不是写 alignof: native 后端目前不支持 `alignof` (整条语句降级 OpaqueStmt),
 // 混进来会让失败归因失真。
 //
-// 已知未覆盖 (登记为 §0.3 的 D10): GCC 的 `__real__` / `__imag__` 分量运算符与复数算术。
+// 已知未覆盖 (登记为台账的 D10): GCC 的 `__real__` / `__imag__` 分量运算符与复数算术。
 // C 前端有 `Expr::Real`/`Expr::Imag`, C++ 侧尚未建模。
 #include <cstdio>
 

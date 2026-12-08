@@ -119,7 +119,7 @@ int main() { Counter c; c.bump(); c.bump(); return c.n; }
     // ---------------- off 路径: legacy 后端已删除 (Step 2 / 债务 D1) ----------------
     // 过去这一腿断言 legacy 产物里的 Itanium mangled 符号 (`_ZN7CounterC1Ev`) 与
     // `call` —— 但那份 `.o` 是**宿主 cc** 编降级出的 C 文本得到的, 不是 dcc 自己的
-    // 产物, 因此它从来不构成后端能力证据 (方案 §0.3 D1)。借宿主 cc 的编译路径已整体
+    // 产物, 因此它从来不构成后端能力证据 (D1)。借宿主 cc 的编译路径已整体
     // 删除, `--cxx-native=off` 现在只能硬报 E0505, 且不得产出目标文件。
     let ldir = temp_dir("ctor-legacy");
     let lsrc = write_src(&ldir, "counter.cpp", src);
@@ -2119,7 +2119,7 @@ fn cpp_extern_object_declaration_is_a_reference_not_a_definition() {
 }
 
 /// `D534` 的**静默错值**那一半：重载决议只读类型，而标量那一格的 cv 不在类型里，于是
-/// `ov (vl)` 会选中 `ov (int&)` —— 程序照编照跑，只是**跑错了分支**（`§0` 红线：不许拿
+/// `ov (vl)` 会选中 `ov (int&)` —— 程序照编照跑，只是**跑错了分支**（本项目红线：不许拿
 /// 一份静默错的 `.o` 换一声响）。这里逐形与 g++ 编出来的同一程序比退出码。
 #[test]
 fn cpp_cv_qualified_argument_selects_the_cv_overload() {

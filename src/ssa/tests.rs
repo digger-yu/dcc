@@ -70,8 +70,8 @@ fn ipdom_and_branch_join_find_nested_joins() {
     let ip = compute_ipdoms(&f);
     assert_eq!(ip.get("entry").map(|s| s.as_str()), Some("M"), "entry 的后支配者应为 M");
     assert_eq!(ip.get("B").map(|s| s.as_str()), Some("M2"), "B 的后支配者应为 M2");
-    assert_eq!(branch_join("entry", "A", "B", &f).as_deref(), Some("M"));
-    assert_eq!(branch_join("B", "B1", "B2", &f).as_deref(), Some("M2"));
+    assert_eq!(branch_join("entry", "A", "B", &f, &ip).as_deref(), Some("M"));
+    assert_eq!(branch_join("B", "B1", "B2", &f, &ip).as_deref(), Some("M2"));
 }
 
 /// **非对称汇聚** (SQLite `mallocWithAlarm` 段错误根因): 一条臂沿 Jump 直链
@@ -119,7 +119,10 @@ fn branch_join_finds_asymmetric_join_when_one_arm_can_return() {
     };
 
     // 外层分支的公共汇聚块必须是 tail, 不能因 then 臂可 return 就判空。
-    assert_eq!(branch_join("entry", "then", "els", &f).as_deref(), Some("tail"));
+    assert_eq!(
+        branch_join("entry", "then", "els", &f, &compute_ipdoms(&f)).as_deref(),
+        Some("tail")
+    );
 }
 
 /// **两臂各自又是一层分支** (SQLite `sqlite3SrcListAppend` 段错误根因): 快路径的
@@ -174,7 +177,7 @@ fn branch_join_finds_join_when_both_arms_are_branches() {
     };
 
     assert_eq!(
-        branch_join("entry", "then", "els", &f).as_deref(),
+        branch_join("entry", "then", "els", &f, &compute_ipdoms(&f)).as_deref(),
         Some("tail"),
         "两臂各自是分支时也必须找到公共尾部, 否则尾部只活在第一条臂里"
     );
@@ -217,7 +220,7 @@ fn branch_join_finds_join_when_early_arm_jumps_to_shared_return() {
     f.blocks.get_mut("tail").unwrap().term = Terminator::Unreachable;
 
     assert_eq!(
-        branch_join("head", "early", "fall", &f).as_deref(),
+        branch_join("head", "early", "fall", &f, &compute_ipdoms(&f)).as_deref(),
         Some("tail"),
         "早退臂经 Jump 到共享 return 时, 公共续体仍是 tail, 不能落回 ipdom 判成 early"
     );
@@ -280,7 +283,7 @@ fn branch_join_finds_outer_join_below_nested_arm_merges() {
     };
 
     assert_eq!(
-        branch_join("entry", "then", "els", &f).as_deref(),
+        branch_join("entry", "then", "els", &f, &compute_ipdoms(&f)).as_deref(),
         Some("join"),
         "两臂各自先经过不同的内层 merge 时, 外层 join 仍必须被认出来"
     );
@@ -325,7 +328,7 @@ fn branch_join_keeps_divergent_arms_apart() {
         val: Some(Operand::Int(0)),
     };
 
-    let j = branch_join("entry", "A", "B", &f);
+    let j = branch_join("entry", "A", "B", &f, &compute_ipdoms(&f));
     assert!(
         !j.as_deref().is_some_and(|n| f.blocks.contains_key(n)),
         "分岔的两臂没有公共汇聚块, 实得 {j:?}"
@@ -2191,6 +2194,145 @@ fn call_arg_ty_records_builtin_argument_width() {
             if matches!(&inst.kind, InstKind::Call { .. }) {
                 let d = inst.dest.as_ref().expect("有返回值的调用必有 dest");
                 assert_eq!(vbase.call_arg_ty(&d.name()), None, "变量实参不得记账");
+            }
+        }
+    }
+}
+
+/// 支配关系的**参照实现**：把 2026-12 之前那版 Θ(B²) 的集合算法原样留在测试里，
+/// 与新支配树逐块对拍。
+///
+/// 为什么不能只靠「产物字节没变」：支配关系几乎只用于**判据**（回边、循环头、
+/// 循环出口归属、MSF 跨块转发……），一个把「a 支配 b」答错的实现完全可以产出
+/// 同样大小的目标文件，错值要等到某个特定的 CFG 才露。集合版是这段历史的真源，
+/// 保留它作为 oracle，比再写一遍「我以为 CHK 是对的」强。
+fn dominators_reference(func: &Function) -> std::collections::HashMap<String, HashSet<String>> {
+    use std::collections::HashMap;
+    let mut doms: HashMap<String, HashSet<String>> = HashMap::new();
+    if !func.blocks.contains_key(&func.entry) {
+        return doms;
+    }
+    let mut preds: HashMap<String, Vec<String>> = HashMap::new();
+    for name in ordered_block_names(func) {
+        let Some(bb) = func.blocks.get(&name) else {
+            continue;
+        };
+        for t in term_succs(&bb.term) {
+            preds.entry(t.to_string()).or_default().push(name.clone());
+        }
+    }
+    // 逆后序（递归 DFS；测试语料都很小）。
+    fn dfs(bb: &str, func: &Function, visited: &mut HashSet<String>, order: &mut Vec<String>) {
+        if !visited.insert(bb.to_string()) {
+            return;
+        }
+        for s in term_succs(&func.blocks[bb].term) {
+            dfs(s, func, visited, order);
+        }
+        order.push(bb.to_string());
+    }
+    let mut post = Vec::new();
+    dfs(&func.entry, func, &mut HashSet::new(), &mut post);
+    post.reverse();
+    let all: HashSet<String> = func.blocks.keys().cloned().collect();
+    for b in func.blocks.keys() {
+        doms.insert(b.clone(), all.clone());
+    }
+    doms.insert(func.entry.clone(), {
+        let mut s = HashSet::new();
+        s.insert(func.entry.clone());
+        s
+    });
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in &post {
+            if *b == func.entry {
+                continue;
+            }
+            let Some(ps) = preds.get(b).filter(|p| !p.is_empty()) else {
+                continue;
+            };
+            let mut new = all.clone();
+            for p in ps {
+                if let Some(s) = doms.get(p) {
+                    new = new.intersection(s).cloned().collect();
+                }
+            }
+            new.insert(b.clone());
+            if doms.get(b) != Some(&new) {
+                doms.insert(b.clone(), new);
+                changed = true;
+            }
+        }
+    }
+    let rpo: HashSet<&str> = post.iter().map(|s| s.as_str()).collect();
+    for b in func.blocks.keys() {
+        if !rpo.contains(b.as_str()) {
+            let mut s = HashSet::new();
+            s.insert(b.clone());
+            doms.insert(b.clone(), s);
+        }
+    }
+    doms
+}
+
+/// 支配树（新）与集合（旧）对拍：**每一个块对**的答案都必须相同。
+///
+/// 语料刻意覆盖两版的全部语义分支：菱形 if/else 的汇聚、for/while/do 的回边、
+/// 嵌套循环、`switch`（含 fallthrough）、goto/label 造成的不可约边、`return` 之后
+/// 的 unreachable BB。最后一条最关键 —— 旧实现专门在定点迭代**之后**把不可达块的
+/// 支配集收敛成「只有自己」，写错就等于把它的每条出边都判成回边，重建凭空造
+/// `while(1){}`。
+#[test]
+fn dominator_tree_agrees_with_set_reference() {
+    let sources: &[(&str, &str)] = &[
+        ("diamond", "int d(int c,int a,int b){int x; if(c) x=a; else x=b; return x;}\n"),
+        ("for_loop", "int f(int n){int s=0;for(int i=0;i<n;i++){if(i==2) continue; s+=i;}return s;}\n"),
+        ("while_break", "int w(int n){int s=0;while(n>0){if(n==3) break; s+=n; n--;}return s;}\n"),
+        ("do_while", "int dw(int n){int s=0;do{s+=n;n--;}while(n>0);return s;}\n"),
+        ("nested_loop", "int nl(int n){int s=0;for(int i=0;i<n;i++)for(int j=0;j<i;j++){if(j==1)continue;s+=j;}return s+1;}\n"),
+        (
+            "switch_dispatch",
+            "int sw(int x){int r=0;switch(x){case 1: r=1; break; case 2: r=2; break; default: r=-1;}return r;}\n",
+        ),
+        (
+            "goto_unreachable",
+            "int g(int c){int r=0;if(c>0)goto gt;if(c<0)goto lt;return 7;gt:return 1;lt:return 2;}\n",
+        ),
+        (
+            "goto_backedge",
+            "int gb(int n){int i=0;top: if(i>=n) return i; i++; goto top;}\n",
+        ),
+        ("early_return", "int er(int c){if(c) return 1; if(c==2) return 2; return 3;}\n"),
+    ];
+    for (tag, src) in sources {
+        // 语料里只有一个函数，取第一个即可（tag 只用于断言文本）。
+        let (prog, _d) = crate::parser::parse(src.as_bytes(), "t.c");
+        let mut decl = prog
+            .decls
+            .into_iter()
+            .find(|d| matches!(d, crate::ast::Decl::Func(_)))
+            .unwrap_or_else(|| panic!("{tag}: 语料里应有函数"));
+        let crate::ast::Decl::Func(f) = &mut decl else {
+            unreachable!()
+        };
+        // 与 `run_ssa_passes` 同一条路：结构化函数先做 switch→if-chain 降级再建 IR
+        // （`is_structured` 不收 `Stmt::Switch`，见 `ssa/structure.rs` 头注释）。
+        crate::ssa::structure::lower_switches_in_func(f);
+        let func = build_from_func(f).unwrap_or_else(|| panic!("{tag}: 语料应能进 SSA"));
+        let tree = compute_dominators(&func);
+        let sets = dominators_reference(&func);
+        let names = ordered_block_names(&func);
+        assert!(!names.is_empty());
+        for a in &names {
+            for b in &names {
+                let want = sets.get(b).is_some_and(|s| s.contains(a));
+                assert_eq!(
+                    tree.dominates(a, b),
+                    want,
+                    "{tag}: dominates({a}, {b}) 与集合参照不一致"
+                );
             }
         }
     }

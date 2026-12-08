@@ -305,7 +305,7 @@ impl Riscv64Codegen {
             },
             crate::cli::FtraceMode::None => {},
         }
-        // 扩展门控收尾（§2 P0-7）：凡是发射过、但 `-march` 没开对应扩展的，
+        // 扩展门控收尾（`docs/riscv-backend-completion-plan.md` 的 P0-7）：凡是发射过、但 `-march` 没开对应扩展的，
         // 一律报 E0316 —— 否则 `-march=rv64i` 也会照发 `fadd.d`，到硬件上才炸。
         let gate_diags = self
             .ext_gate

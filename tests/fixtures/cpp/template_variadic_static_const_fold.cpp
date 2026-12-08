@@ -1,4 +1,4 @@
-// D(cc1-configure) / §7.2: 命名空间内的变参偏特化, 其 static constexpr 初值
+// D(cc1-configure): 命名空间内的变参偏特化, 其 static constexpr 初值
 // 递归依赖「实参表更短」的那枚特化 (`sum<1,2>::value = 1 + sum<2>::value`).
 //
 // GCC `configure` 的 C++14 探针 (`test_variadic_templates`) 就是这一形. 修前

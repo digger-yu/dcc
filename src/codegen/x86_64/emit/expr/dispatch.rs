@@ -55,6 +55,40 @@ fn rhs_pure_stage() -> bool {
     })
 }
 
+/// `DCC_LEA_MUL`：乘常数时先物化常量再 `imul` 的形态，换成三档表
+/// （`shl` / `lea` / `imul $imm`）。
+///
+/// 修前 `x * 3` 在 `-O2` 下是 `mov $3,%stage` + `imul %stage,%rax` 两条，而
+/// `lea dst,[dst+dst*2]` 一条就够 —— 图灵机 bb5 的 `move`/`search_card` 里
+/// 每轮都有一次这种乘法（`s * 3`），SQLite 的 `sqlite3VdbeExec` 同理。
+///
+/// 默认 **0（关）**：本仓惯例是先留 A/B 通道、读数合格再翻默认
+/// （`DCC_EXT_POOL` / `DCC_REGION_HOME` / `DCC_PEEP` 同一套路）。
+/// 关掉时必须与改动前逐字节一致，这是回滚粒度的定义。
+fn lea_mul_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("DCC_LEA_MUL")
+            .map(|s| s != "0")
+            .unwrap_or(false)
+    })
+}
+
+/// `DCC_ALU_IDENT`：`x + 0` / `x - 0` 不再发射那条恒等 ALU。
+///
+/// 来源不是用户手写：`-O2` 的 SSA→AST 落地在循环入口/回边上会生成 `i = i + 0`
+/// 这一形（`for (i = 0; i < n; i++)` 实测两条 `add $0x0` 夹着一条 `add $0x1`）。
+///
+/// 默认 **0（关）**，与 `DCC_LEA_MUL` 同一套 A/B 惯例；关掉时产物逐字节回到改动前。
+fn alu_ident_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("DCC_ALU_IDENT")
+            .map(|s| s != "0")
+            .unwrap_or(false)
+    })
+}
+
 /// 帧临时槽回读（`mov <disp>(%r13), %<reg>`）的 gas 文本，上面两处回读共用一份。
 ///
 /// 两个细节都不能省：
@@ -69,6 +103,44 @@ fn gas_load_from_temp_slot(dst: u8, slot_off: i32) -> String {
 }
 
 impl Codegen {
+    /// 乘一个**编译期常量**：三档表（`shl` / `lea` / `imul $imm`）。
+    ///
+    /// 前提由调用方保证：`dst` 里已经是左值、`k` 落在 i32 内、左操作数不是位域。
+    /// 三档的等价性：
+    ///   * `k == 1` 不发任何指令（乘 1 恒等；`imul` 的 CF/OF 在本后端不是活事实，
+    ///     算术表达式的标志位一律视为死，`cmp_flags_granted` 之外没有消费者）；
+    ///   * `k` 是 2 的幂 ⇒ `shl $log2, dst`（低 64 位与重复加法逐位相同）；
+    ///   * `k ∈ {3,5,9}` ⇒ `lea dst,[dst+dst*(k-1)]`，一条完成 `x + x*(k-1)`；
+    ///   * 其余（含负数、`k == 0`）⇒ `imul $k, dst, dst`，`imm32` 符号扩展后做
+    ///     64×64 乘法，结果低 64 位与 `imul dst, stage` 相同。
+    ///
+    /// `dst == 4`（rsp）时 SIB 形态非法（base/index 字段 4 表示「无」），
+    /// 整档退回 `imul`。调用点不需要关心这件事。
+    fn emit_mul_const(&mut self, dst: u8, k: i64) {
+        use crate::codegen::x86_64::emit::gas::REG64 as GAS_REG64;
+        if k == 1 {
+            return;
+        }
+        // 2 的幂：只认正数且次幂落在移位计数内（i32 内最大的 2 的幂是 2^30）。
+        if k > 1 && (k as u64).is_power_of_two() && k <= (1i64 << 30) {
+            let sh = (k as u64).trailing_zeros() as u8;
+            let gas = format!("shl ${sh}, {}", GAS_REG64[(dst & 15) as usize]);
+            let _ = self.emit_insn(&Insn::shift_reg_imm8_c1_b64(4, dst, sh).with_gas(gas));
+            return;
+        }
+        // x*3 / x*5 / x*9：一条 `lea`。
+        if dst != 4 && matches!(k, 3 | 5 | 9) {
+            let scale = match k {
+                3 => 2u8,
+                5 => 4u8,
+                _ => 8u8,
+            };
+            let _ = self.emit_insn(&Insn::lea_base_index_scale(dst, dst, dst, scale));
+            return;
+        }
+        let _ = self.emit_insn(&Insn::imul_rm_reg_imm32_b64(dst, k as i32));
+    }
+
     /// 剥掉并**发射**一条语句外面的标签外壳，返回最里面那条语句。
     ///
     /// 为什么需要它：`({ skip: g(s); })` 里最后一个 block-item 是
@@ -630,13 +702,83 @@ impl Codegen {
                         let bitwise = matches!(*op, BinOp::And | BinOp::Or | BinOp::Xor);
                         if v >= i32::MIN as i128 && v <= i32::MAX as i128 && (!bitwise || v >= 0) {
                             self.gen_expr_decay(l, dst);
-                            self.emit_insn(&Insn::alu_rm_reg_imm32_b64(op_ext, dst, v as i64));
+                            // 恒等 ALU 不发射（`DCC_ALU_IDENT`）：`x + 0` / `x - 0` 的
+                            // 加法器结果就是 x，少一条 `add $0x0`。
+                            //
+                            // 为什么可以连标志位一起省：本后端的算术结果**不**对外提供
+                            // 标志位 —— 条件码只由 `emit_cmp_*` 产生，且立刻被
+                            // `cmp_flags_granted` / `last_cmp` 的那个窗口消费完
+                            // （`peep_is_redundant` 的注释也按这条不变式写）。所以删掉
+                            // 一条只写标志的 `add $0` 不改变任何活事实。
+                            //
+                            // 32 位截断仍然保留在下面：`x + 0` 之后若 `res_ty` 是 32 位，
+                            // 左值可能带着高位垃圾进来（`int` 表达式的规范形态要求高位
+                            // 已归零/符号扩展），这一步不能跟着一起省。
+                            let ident = alu_ident_enabled()
+                                && v == 0
+                                && matches!(*op, BinOp::Add | BinOp::Sub);
+                            if !ident {
+                                self.emit_insn(&Insn::alu_rm_reg_imm32_b64(op_ext, dst, v as i64));
+                            }
                             // 32 位结果的截断，与通用路径尾部一致。
                             let res_ty = e.ty();
                             if res_ty.size() == 4
                                 && res_ty.is_int()
                                 && matches!(*op, BinOp::Add | BinOp::Sub)
                             {
+                                use crate::codegen::x86_64::emit::gas::REG32 as GAS_REG32;
+                                use crate::codegen::x86_64::emit::gas::REG64 as GAS_REG64;
+                                if Self::is_signed_int(&res_ty) {
+                                    let gas = format!(
+                                        "movsxd {}, {}",
+                                        GAS_REG32[(dst & 15) as usize],
+                                        GAS_REG64[(dst & 15) as usize]
+                                    );
+                                    self.emit_insn(
+                                        &Insn::mov_ext(true, Width::B32, Width::B64, dst, dst)
+                                            .with_gas(gas),
+                                    )
+                                    .expect("typed-opcode: mov_ext");
+                                } else {
+                                    let gas = format!(
+                                        "mov {}, {}",
+                                        GAS_REG32[(dst & 15) as usize],
+                                        GAS_REG32[(dst & 15) as usize]
+                                    );
+                                    let _ = self.emit_insn(
+                                        &Insn::mov_rm_reg(Width::B32, dst, dst).with_gas(gas),
+                                    );
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+                // 右操作数是**整型常量**的乘法：三档表（`shl` / `lea` / `imul $imm`）。
+                //
+                // 修前 `x * 3` 走通用路径：左值先停 callee-saved 或帧槽、右值先
+                // `mov $3,%stage`、再 `imul %stage,%rax`，最少两条且常带一次停车。
+                // 一条 `lea dst,[dst+dst*2]` 就够，且不需要暂存号。
+                //
+                // 与通用路径逐位对齐的四条不变式：
+                //   * 通用路径的 `imul` 恒发 B64 ⇒ 这里也只做 64 位运算，再按 `res_ty`
+                //     走**同一段** 32 位截断（64×64 乘积的低 64 位、再截低 32 位，
+                //     与 `imul r64` 逐位相同）；
+                //   * 左操作数不是位域（位域在通用路径尾部还要按宽度掩码）；
+                //   * 右操作数无副作用（白名单外不放行，避免跳过求值）；
+                //   * 常量落在 i32 内（`imul r64,r64,imm32` 只收 imm32）。
+                if lea_mul_enabled()
+                    && matches!(*op, BinOp::Mul)
+                    && Self::is_integer_type(&l.ty())
+                    && Self::expr_bitfield_width(l).is_none()
+                    && !Self::expr_has_side_effects(r)
+                {
+                    if let Ok(v) = const_eval::eval(r) {
+                        if v >= i32::MIN as i128 && v <= i32::MAX as i128 {
+                            self.gen_expr_decay(l, dst);
+                            self.emit_mul_const(dst, v as i64);
+                            let res_ty = e.ty();
+                            if res_ty.size() == 4 && res_ty.is_int() {
                                 use crate::codegen::x86_64::emit::gas::REG32 as GAS_REG32;
                                 use crate::codegen::x86_64::emit::gas::REG64 as GAS_REG64;
                                 if Self::is_signed_int(&res_ty) {
@@ -1287,7 +1429,7 @@ impl Codegen {
                     self.track_addr_seg_assign(&name.name, r);
                     // 聚合整体赋值分发的唯一问题: 「这次赋值必须整块拷贝吗」——
                     // 判据本体在 `aggregate.rs::agg_assign_is_whole_copy` (D136)，
-                    // 它已把上游 §5.15 的交付轴并进来，站点不重写尺寸/形状队集。
+                    // 它已把交付轴并进来，站点不重写尺寸/形状队集。
                     // VM struct/union (含 VLA 字段) 即使编译期 size() 回退值 <= 8
                     // 也在该判据内: 其语义大小是运行时值，标量路径会把聚合 rvalue
                     // (地址约定) 当内容存入 (20070919-1: b = p[2] 后 b.w 变地址字节)；
@@ -2663,7 +2805,7 @@ impl Codegen {
                         Type::Float | Type::Double | Type::LongDouble | Type::Float128
                     );
                     // 通用 lvalue 回退的聚合分发也只问单一真源 (D136)；
-                    // 它已并入上游 §5.15 的交付轴，不再自写形状/尺寸队集。
+                    // 它已并入交付轴，不再自写形状/尺寸队集。
                     let is_aggregate = Self::agg_assign_is_whole_copy(&assign_l_ty, r);
                     // _Complex 浮点赋值到 Index/Deref/Cast lvalue: 取目标
                     // 地址后逐分量写入 (实部 + 虚部)。RHS 的虚部按 complex

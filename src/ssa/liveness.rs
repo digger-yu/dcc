@@ -345,33 +345,57 @@ pub fn compute(func: &Function) -> Interference {
         }
     }
 
+    // live-out 的不动点。
+    //
+    // 旧实现是**轮询**：每轮把全部块重算一遍，直到一整轮没有变化。收敛轮数由块序与
+    // 边方向的关系决定，最坏等于块数 ⇒ O(B) 轮 × O(B) 块，每块还要建集合并整集比较。
+    // 实测：1202 块的 if 链要 50 s（`DCC_RTIME` 分段读数），单这一项就吃掉整次 -O2。
+    // 改成标准**工作队列**：只有某个块的 live_out 真的变化才把它的**前驱**重新入队。
+    // 不动点与轮询法**逐元素相同**（单调并集系统、初值空集 ⇒ 最小不动点唯一），
+    // 区别只在「块真的受影响时才重算」。
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for bi in 0..n {
+        for &si in &succs[bi] {
+            preds[si].push(bi);
+        }
+    }
     let mut live_after: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for bi in 0..n {
-            let mut next: BTreeSet<String> = BTreeSet::new();
-            for &si in &succs[bi] {
-                // phi 边上的读发生在本块出口，因此绕过 `kills[si]` 的过滤
-                for (pi, names) in phi_edge_uses[si].iter() {
-                    if *pi == bi {
-                        for nm in names {
-                            next.insert(nm.clone());
-                        }
-                    }
-                }
-                for g in gens[si].iter() {
-                    next.insert(g.clone());
-                }
-                for l in live_after[si].iter() {
-                    if !kills[si].contains(l) {
-                        next.insert(l.clone());
+    // 升序入栈 ⇒ 先弹出下标大的块：数据沿边从后继流向前驱，常见形状下单趟收敛。
+    let mut in_work: Vec<bool> = vec![false; n];
+    let mut work: Vec<usize> = Vec::with_capacity(n);
+    for bi in 0..n {
+        work.push(bi);
+        in_work[bi] = true;
+    }
+    let mut scratch: BTreeSet<String> = BTreeSet::new();
+    while let Some(bi) = work.pop() {
+        in_work[bi] = false;
+        scratch.clear();
+        for &si in &succs[bi] {
+            // phi 边上的读发生在本块出口，因此绕过 `kills[si]` 的过滤
+            for (pi, names) in phi_edge_uses[si].iter() {
+                if *pi == bi {
+                    for nm in names {
+                        scratch.insert(nm.clone());
                     }
                 }
             }
-            if next != live_after[bi] {
-                live_after[bi] = next;
-                changed = true;
+            for g in gens[si].iter() {
+                scratch.insert(g.clone());
+            }
+            for l in live_after[si].iter() {
+                if !kills[si].contains(l) {
+                    scratch.insert(l.clone());
+                }
+            }
+        }
+        if scratch != live_after[bi] {
+            live_after[bi] = std::mem::take(&mut scratch);
+            for &pi in &preds[bi] {
+                if !in_work[pi] {
+                    in_work[pi] = true;
+                    work.push(pi);
+                }
             }
         }
     }
@@ -468,7 +492,7 @@ pub fn versions_of_base(func: &Function, base: &str) -> Vec<String> {
     out
 }
 
-/// 某个基名的值是否**真的需要穿过一次 call**（点位化判定，方案 M1）。
+/// 某个基名的值是否**真的需要穿过一次 call**（点位化判定，M1）。
 ///
 /// 判据不是「基名区间 `[首次定义, 最后使用]` 内含 call」，而是：存在某一次**使用**，
 /// 它读的那个版本是在某个 call **之前**定义的 —— 也就是
@@ -714,6 +738,32 @@ mod tests {
         );
     }
 
+    /// 一条指令的 def 必须与它的每个 use 冲突；phi 的 dest 与 incoming 同理。
+    fn assert_def_use_conflicts(fname: &str, func: &Function, iv: &Interference) {
+        for bb in func.blocks.values() {
+            for inst in &bb.insts {
+                let Some(d) = &inst.dest else { continue };
+                let dn = d.name();
+                for u in collect_uses_kind(&inst.kind) {
+                    assert!(
+                        iv.interferes(&dn, &u),
+                        "{fname}：{dn} 的定义点读到 {u}，却不判干涉（活性漏算）"
+                    );
+                }
+            }
+            for phi in &bb.phis {
+                let dn = phi.dest.name();
+                for (sv, _) in &phi.incoming {
+                    assert!(
+                        iv.interferes(&dn, &sv.name()),
+                        "{fname}：phi {dn} 与 incoming {} 不判干涉",
+                        sv.name()
+                    );
+                }
+            }
+        }
+    }
+
     /// 最强的结构不变式：**同一条指令的 def 与它的每一个 use 必须互为冲突**；
     /// phi 的 dest 与它的 incoming 也一样。漏一条就是「两个同时活着的值被认为可共用
     /// 一个号」—— 那条 `c16`/`c32` 共用 %rbx 导致 -O2 rc=3 正是这个形状。
@@ -731,29 +781,29 @@ mod tests {
         ] {
             let func = ssa_of(src, fname);
             let iv = compute(&func);
-            for bb in func.blocks.values() {
-                for inst in &bb.insts {
-                    let Some(d) = &inst.dest else { continue };
-                    let dn = d.name();
-                    for u in collect_uses_kind(&inst.kind) {
-                        assert!(
-                            iv.interferes(&dn, &u),
-                            "{fname}：{dn} 的定义点读到 {u}，却不判干涉（活性漏算）"
-                        );
-                    }
-                }
-                for phi in &bb.phis {
-                    let dn = phi.dest.name();
-                    for (sv, _) in &phi.incoming {
-                        assert!(
-                            iv.interferes(&dn, &sv.name()),
-                            "{fname}：phi {dn} 与 incoming {} 不判干涉",
-                            sv.name()
-                        );
-                    }
-                }
-            }
+            assert_def_use_conflicts(fname, &func, &iv);
         }
+    }
+
+    /// **深直链**（无环）：活性要从链尾一路传到链首。旧轮询法在块序与边方向不一致时
+    /// 每轮只前进一块 ⇒ O(B) 轮（实测 1202 块的链单 `compute` 就要 50 s）；工作队列
+    /// 一趟到底。这里不测时间，只钉判据 —— 任何「只传播固定轮数/固定距离」的回归都会
+    /// 在链尾的 def-use 上漏判。
+    #[test]
+    fn deep_straight_line_chain_propagates_liveness() {
+        let mut src = String::from("long f(long x){long a=0;");
+        for i in 0..80 {
+            src.push_str(&format!("if(x>{i})a+={i};else a-={i};"));
+        }
+        src.push_str("return a;}");
+        let func = ssa_of(&src, "f");
+        assert!(
+            func.blocks.len() >= 200,
+            "夹具应有足够深的链（实得 {} 块），否则测不到传播距离",
+            func.blocks.len()
+        );
+        let iv = compute(&func);
+        assert_def_use_conflicts("f", &func, &iv);
     }
 
     /// 判据的另一半：**不**同时活着的值必须判成不冲突。

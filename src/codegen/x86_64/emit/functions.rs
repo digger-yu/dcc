@@ -1226,9 +1226,14 @@ impl Codegen {
             let mut param_stores: Vec<(u8, i64)> = Vec::new(); // (gp reg, offset)
                                                                // 形参有 callee-saved 家时，入站值直接搬进那个号而不是存槽。
                                                                // 只出现在 `DCC_HOME_PARAMS=1` 且该形参确实拿到家时；默认表为空。
-            let mut param_home_moves: Vec<(u8, u8)> = Vec::new(); // (入站号, 家号)
-                                                                  // (xmm reg, offset, ty, wide128): wide128=true 表示该 Sse chunk
-                                                                  // 与紧随的 SseUp 共用同一 xmm, 一次性保存完整 16 字节。
+                                                               // (入站号, 家号, 声明宽度)。**必须带宽度**：入站寄存器只有低 32 位
+                                                               // 有效（SysV 对窄于 64 位的整型实参不规定高位），而家寄存器的读出侧
+                                                               // 约定是「低位有效、高位为 0」（见 `mov_reg_extend`）。裸 64 位 `mov`
+                                                               // 把调用方留在高位的垃圾一起搬进家，`(long long)unsigned_int` 之类
+                                                               // 的加宽就读到 0xFFFFFFFFFFFFFFFF（execute/20230802-1.c 的 bar/baz）。
+            let mut param_home_moves: Vec<(u8, u8, usize)> = Vec::new(); // (入站号, 家号, 宽度)
+                                                                         // (xmm reg, offset, ty, wide128): wide128=true 表示该 Sse chunk
+                                                                         // 与紧随的 SseUp 共用同一 xmm, 一次性保存完整 16 字节。
             let mut xmm_param_stores: Vec<(u8, i64, Type, bool)> = Vec::new();
             // (栈上字节偏移, var offset)。SysV 栈参数按类型对齐:
             // long double / __int128 / 16 字节对齐聚合体须落在 16 的
@@ -1249,7 +1254,9 @@ impl Codegen {
             // 序言 `mov %r12,-0x10(%r13)` 之后没有任何一条写 %r12，而
             // `if(!p && pOnUsing!=0 && (pOnUsing->pOn||pOnUsing->pUsing))` 直接从
             // %r12 读 —— 首个 INSERT 就 SIGSEGV。
-            let mut stack_param_home_moves: Vec<(i64, u8)> = Vec::new();
+            // (入站栈偏移, 家号, 声明宽度)：栈槽同理，调用方只写声明宽度的
+            // 低若干字节，64 位读会把高位的调用方栈垃圾带进家号。
+            let mut stack_param_home_moves: Vec<(i64, u8, usize)> = Vec::new();
             // 栈传的具名 `long double` 形参单独登记：它们不能逐字搬运，
             // 必须在入口处把 SysV 的 80-bit 编码降级成 dcc 内部表示（见消费端）。
             let mut ld_param_stores: Vec<(i64, i64)> = Vec::new();
@@ -1588,7 +1595,7 @@ impl Codegen {
                             Some(crate::location::Location::Reg(rid))
                                 if rid.bank == crate::location::RegBank::Gp && rid.n != reg =>
                             {
-                                param_home_moves.push((reg, rid.n));
+                                param_home_moves.push((reg, rid.n, p.ty.size()));
                             },
                             // 家恰好就是入站号（参数位置与家重合）：什么都不用发。
                             Some(crate::location::Location::Reg(rid))
@@ -1613,7 +1620,7 @@ impl Codegen {
                             Some(crate::location::Location::Reg(rid))
                                 if rid.bank == crate::location::RegBank::Gp =>
                             {
-                                stack_param_home_moves.push((my_stack_off, rid.n));
+                                stack_param_home_moves.push((my_stack_off, rid.n, p.ty.size()));
                             },
                             _ => stack_param_stores.push((my_stack_off, off)),
                         }
@@ -1812,13 +1819,22 @@ impl Codegen {
             }
             // 入站值 → 家号。上面的 callee-saved 保存已经完成（序言开头），现在写
             // 它们不会丢任何东西；与存栏同一批次，不依赖顺序（号集不相交）。
-            for (incoming, home) in param_home_moves {
-                self.mov(home, incoming);
+            // 按声明宽度搬（窄于 8 字节用 32/16/8 位操作），把高位规范成 0。
+            for (incoming, home, sz) in param_home_moves {
+                if sz < 8 {
+                    self.mov_reg_truncate(home, incoming, sz);
+                } else {
+                    self.mov(home, incoming);
+                }
             }
             // 栈传参的家：入站值在 `16+off(%r13)`（调用方栈），直接读进家号。
             // 必须先于函数体、且在 callee-saved 保存之后（保存在上面已经发完）。
-            for (arg_off, home) in stack_param_home_moves {
-                self.load_stack(home, 16 + arg_off);
+            for (arg_off, home, sz) in stack_param_home_moves {
+                if sz < 8 {
+                    self.load_stack_sized(home, 16 + arg_off, sz);
+                } else {
+                    self.load_stack(home, 16 + arg_off);
+                }
             }
             for (xmm, off, ty, wide128) in xmm_param_stores {
                 if matches!(ty, Type::Float) {
@@ -2205,8 +2221,8 @@ impl Codegen {
                                 // 真源队集之外, 保持原有 SIMD 路径单独拦截。
                                 let is_vec_init = matches!(&v.ty, Type::Vector(_, _));
                                 // 聚合初始化一律问 `agg_assign_is_whole_copy`：它已把
-                                // D136 的存储宽度轴（尺寸 ∈ {3,5,6,7} 的越界写）与上游
-                                // §5.15 的交付轴（StmtExpr / 链式赋值在 rax 里交地址）
+                                // D136 的存储宽度轴（尺寸 ∈ {3,5,6,7} 的越界写）与交付轴
+                                // （StmtExpr / 链式赋值在 rax 里交地址）
                                 // 并成一处，两侧实测缺陷都由这一问覆盖；站点不再重写
                                 // 形状/尺寸判据，与内层块 `stmt.rs` 同一口径。
                                 if is_vec_init || Self::agg_assign_is_whole_copy(&v.ty, init) {

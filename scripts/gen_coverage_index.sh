@@ -244,9 +244,8 @@ WORK="$(mktemp -d)" || fatal "mktemp 失败"
 trap 'rm -rf "$WORK"' EXIT
 
 # 判据表（与文件头注释逐条对应；label 只允许 run/compile/cross-check/sanitize/aux）
-# Step 0 报告与 D5 符号差距度量的本地助手（方案 cpp_native_gcc_convergence_plan
-# §3 Step 0 / §0.3 D5）。D5 度量只打印符号差距、不要求差距为零；report-only 是
-# 用例语义，不是 CRIT_TABLE 允许的助手标签，下面的助手仍按实际行为登记。
+# Step 0 报告与 D5 符号差距度量的本地助手。D5 度量只打印符号差距、不要求差距为零；
+# report-only 是用例语义，不是 CRIT_TABLE 允许的助手标签，下面的助手仍按实际行为登记。
 CRIT_TABLE='
 repo aux
 repo_root aux

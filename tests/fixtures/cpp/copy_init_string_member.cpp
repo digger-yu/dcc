@@ -1,4 +1,4 @@
-// §5.12 / §4.4 版本化夹具 (原 /tmp/dcctest/str1.cpp)。
+// 版本化夹具 (原 /tmp/dcctest/str1.cpp)。
 //
 // 两个 `std::string` 成员各带一条默认成员初始化式，结构体用**隐式**析构。
 // 修前 lower_ir 用类符号的**源名**拼成员析构调用 (`string_dtor_base`)，

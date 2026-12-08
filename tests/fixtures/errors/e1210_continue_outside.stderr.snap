@@ -1,0 +1,4 @@
+error[E1210]: continue statement not within a loop
+  --> <file>:4:5
+   4 |    continue;
+     |     ^^^^^^^^

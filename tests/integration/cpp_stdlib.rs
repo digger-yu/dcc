@@ -148,9 +148,9 @@ fn cpp_ranges() {
     let _ = fs::remove_file(_obj);
 }
 
-// ===== §4.4 版本化夹具: 原先散在 /tmp 的两枚 std::string copy-init 复现件 =====
+// ===== 版本化夹具: 原先散在 /tmp 的两枚 std::string copy-init 复现件 =====
 
-/// §5.12 / §4.4: `std::string x = "";` 的 copy-initialization 必须就地构造.
+/// `std::string x = "";` 的 copy-initialization 必须就地构造.
 /// 修前先生成临时量再按字节拷入, 替身 `std::string` 的堆缓冲被临时量与 `x`
 /// 各释放一次 (`free(): double free detected in tcache 2`).
 ///
@@ -168,7 +168,7 @@ fn cpp_copy_init_string_local() {
     assert_eq!(stdout, "x=''\n");
 }
 
-/// §5.12 / §4.4: 两个 `std::string` 成员的默认成员初始化式 + 隐式析构.
+/// 两个 `std::string` 成员的默认成员初始化式 + 隐式析构.
 /// 修前成员析构调用用了源名 (`string_dtor_base`), 链接期 undefined.
 ///
 /// 判据: 链接成功 + 运行期 stdout `a='' b=''\n` + 退出码 0.

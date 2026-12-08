@@ -1,0 +1,35 @@
+sum:
+push %r13
+mov %rsp,%r13
+sub $0x30,%rsp
+mov %rdi,-0x20(%r13)
+mov %rsi,-0x28(%r13)
+mov $0x0,%eax
+mov %eax,-0x10(%r13)
+mov $0x0,%eax
+mov %eax,-0x18(%r13)
+movslq -0x18(%r13),%rax
+movslq -0x28(%r13),%r8
+cmp %r8d,%eax
+jge <sum>
+mov -0x20(%r13),%rax
+push %rax
+movslq -0x18(%r13),%rcx
+imul $0x4,%rcx,%rcx
+pop %rax
+add %rcx,%rax
+movslq (%rax),%rax
+movslq -0x10(%r13),%r8
+add %r8,%rax
+movslq %eax,%rax
+mov %eax,-0x10(%r13)
+movslq -0x18(%r13),%rax
+push %rax
+add $0x1,%rax
+mov %rax,-0x18(%r13)
+pop %rax
+jmp <sum>
+movslq -0x10(%r13),%rax
+add $0x30,%rsp
+pop %r13
+ret

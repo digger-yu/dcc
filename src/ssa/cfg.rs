@@ -60,83 +60,201 @@ pub(super) fn collect_all_preds(func: &Function) -> HashMap<String, Vec<String>>
     preds
 }
 
-pub(super) fn compute_dominators(func: &Function) -> HashMap<String, HashSet<String>> {
-    let mut doms: HashMap<String, HashSet<String>> = HashMap::new();
+/// 支配关系，按**支配树 + 区间编号**表示。
+///
+/// 旧实现是 `HashMap<块名, HashSet<块名>>`：每个块一份「全部支配者」的字符串集合，
+/// 初始值还是 `all.clone()`（= 全体块名）。那是 Θ(B²) 个 `String`，在 B 只有几万
+/// 时就吃掉几 GB —— 实测 `gcc.c-torture/compile/20001226-1.c`（8192 条
+/// `if (a>b) goto gt;` ⇒ 16k+ 块）在 `-O2` 跑 30 s 后 `E1137: compiler ran out of
+/// memory`，`pr34093.c`（1000 个 case 的 switch）建 IR 就花 7.8 s / 1.27 GB。两者
+/// 都死在同一条 Θ(B²) 上，和函数写得好不好无关 —— 是分析本身的内存阶。
+///
+/// 现在：Cooper–Harvey–Kennedy 不动点求**直接支配者**（每块一个下标，O(B) 内存），
+/// 再在支配树上做一次迭代 DFS 记 `tin/tout`，于是「a 支配 b」是两次区间比较。
+/// 算法与 `compute_ipdoms` 同一套（那份早就不是集合形态了）。
+///
+/// 语义与旧实现逐条对齐，调用点只需把 `doms.get(b).contains(a)` 读成
+/// `doms.dominates(a, b)`：
+///   * entry 只支配自己与后继，不「支配全体」；
+///   * **不可达块**的支配集只有它自己（旧实现在定点迭代后专门收敛成这个形状，
+///     否则它每条出边都会被判成回边，重建凭空造 `while(1){}`）；
+///   * 名字不在图里 ⇒ 一律 false（旧 `get()` 返回 None）。
+pub(crate) struct Dominators {
+    names: Vec<String>,
+    index: HashMap<String, usize>,
+    /// `idom[i]`：i 的直接支配者。`SELF` = 没有（entry 或不可达块）。
+    idom: Vec<usize>,
+    /// 支配树上的 DFS 进入/离开时刻。`a` 支配 `b` ⇔ `tin[a] <= tin[b] && tout[b] <= tout[a]`。
+    tin: Vec<u32>,
+    tout: Vec<u32>,
+    /// 是否从 entry 可达。不可达块的支配集只有自己。
+    reachable: Vec<bool>,
+}
+
+const SELF: usize = usize::MAX;
+
+impl Dominators {
+    pub(crate) fn empty() -> Self {
+        Self {
+            names: Vec::new(),
+            index: HashMap::new(),
+            idom: Vec::new(),
+            tin: Vec::new(),
+            tout: Vec::new(),
+            reachable: Vec::new(),
+        }
+    }
+
+    /// `a` 是否支配 `b`（含 `a == b`）。
+    pub(crate) fn dominates(&self, a: &str, b: &str) -> bool {
+        let (Some(&i), Some(&j)) = (self.index.get(a), self.index.get(b)) else {
+            return false;
+        };
+        if !self.reachable[j] {
+            // 不可达块：旧实现的支配集收敛成 {自己}。
+            return i == j;
+        }
+        if !self.reachable[i] {
+            return false;
+        }
+        self.tin[i] <= self.tin[j] && self.tout[j] <= self.tout[i]
+    }
+
+    /// 名字是否在图里（旧 `HashMap::get` 的 `Some/None` 语义）。
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.index.contains_key(name)
+    }
+}
+
+pub(super) fn compute_dominators(func: &Function) -> Dominators {
+    let mut doms = Dominators::empty();
     if !func.blocks.contains_key(&func.entry) {
         return doms;
     }
-    // Derive preds from terminators to avoid stale bb.preds
-    let derived_preds = collect_all_preds(func);
-    // reverse postorder (now correctly derived from terminators)
-    let rpo = reverse_postorder(func);
-    let all: HashSet<String> = func.blocks.keys().cloned().collect();
-    for b in func.blocks.keys() {
-        doms.insert(b.clone(), all.clone());
+    // 1. 确定序编号（`ordered_block_names`：创建序 + 未登记块按名字排序）。
+    let names = ordered_block_names(func);
+    let n = names.len();
+    let mut index: HashMap<String, usize> = HashMap::with_capacity(n);
+    for (i, name) in names.iter().enumerate() {
+        index.insert(name.clone(), i);
     }
-    doms.insert(func.entry.clone(), {
-        let mut s = HashSet::new();
-        s.insert(func.entry.clone());
-        s
-    });
+    // 2. 后继/前驱（下标形态；未登记的目标直接忽略）。
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, name) in names.iter().enumerate() {
+        let Some(bb) = func.blocks.get(name) else {
+            continue;
+        };
+        for s in term_succs(&bb.term) {
+            if let Some(&j) = index.get(s) {
+                succs[i].push(j);
+                preds[j].push(i);
+            }
+        }
+    }
+    // 3. 从 entry 出发的逆后序（迭代 DFS：旧实现是递归的，块数一多本身就是栈溢出源）。
+    let entry = index[&func.entry];
+    let mut post: Vec<usize> = Vec::with_capacity(n);
+    let mut visited = vec![false; n];
+    let mut stack: Vec<(usize, usize)> = vec![(entry, 0)];
+    visited[entry] = true;
+    while let Some(&(node, next)) = stack.last() {
+        if next < succs[node].len() {
+            let child = succs[node][next];
+            stack.last_mut().unwrap().1 += 1;
+            if !visited[child] {
+                visited[child] = true;
+                stack.push((child, 0));
+            }
+        } else {
+            post.push(node);
+            stack.pop();
+        }
+    }
+    let rpo: Vec<usize> = post.iter().rev().copied().collect();
+    // `num[i]`：在 RPO 里的位置（未达块 `usize::MAX`）。CHK 的 `intersect` 要它。
+    let mut num = vec![usize::MAX; n];
+    for (pos, &i) in rpo.iter().enumerate() {
+        num[i] = pos;
+    }
+    let reachable: Vec<bool> = num.iter().map(|&p| p != usize::MAX).collect();
+    // 4. Cooper–Harvey–Kennedy 不动点：idom[n] = 前驱 idom 在支配树上的最近公共祖先。
+    let mut idom = vec![SELF; n];
+    idom[entry] = entry;
     let mut changed = true;
     while changed {
         changed = false;
-        for b in &rpo {
-            if *b == func.entry {
-                continue;
-            }
-            let preds = match derived_preds.get(b) {
-                Some(p) if !p.is_empty() => p,
-                _ => continue,
-            };
-            // intersect of preds
-            let mut new: HashSet<String> = all.clone();
-            for p in preds {
-                if let Some(s) = doms.get(p) {
-                    new = new.intersection(s).cloned().collect();
+        for &node in rpo.iter().skip(1) {
+            let mut cand = SELF;
+            for &p in &preds[node] {
+                // 前驱还没算出 idom（本遍刚进 RPO 的块）时跳过 —— 与经典 CHK 同。
+                if !reachable[p] || (idom[p] == SELF && p != entry) {
+                    continue;
                 }
+                cand = if cand == SELF {
+                    p
+                } else {
+                    // 沿支配树上行到最近公共祖先。RPO 编号在树上**不**单调，所以
+                    // 两边各自往上走到同号 —— 与 `intersect_post_dom` 同一写法。
+                    let (mut a, mut b) = (cand, p);
+                    while a != b {
+                        while num[a] > num[b] {
+                            a = idom[a];
+                        }
+                        while num[b] > num[a] {
+                            b = idom[b];
+                        }
+                    }
+                    a
+                };
             }
-            new.insert(b.clone());
-            if doms.get(b) != Some(&new) {
-                doms.insert(b.clone(), new);
+            if cand != SELF && idom[node] != cand {
+                idom[node] = cand;
                 changed = true;
             }
         }
     }
-    // 不可达块 (CFG 有断边 / 前端漏连) 不在 rpo 里, 因而永远保留上面的 ⊤ 初值
-    // = 「被所有块支配」。这会让它每条出边都被 `is_back_edge` 判成回边, 后端
-    // SSA→AST 重建于是凭空造出 `while(1) {}` (运行期死循环)。支配关系只对从
-    // entry 可达的块有定义: 定点迭代结束后把不可达块收敛成「只支配自己」。
-    // 必须在定点循环**之后**做: 循环里 ⊤ 是交集的中性元素, 提前收紧会削掉
-    // 可达块真实的支配集。
-    let rpo_set: HashSet<&str> = rpo.iter().map(|s| s.as_str()).collect();
-    for b in func.blocks.keys() {
-        if !rpo_set.contains(b.as_str()) {
-            let mut s = HashSet::new();
-            s.insert(b.clone());
-            doms.insert(b.clone(), s);
+    // 5. 支配树的区间编号（迭代 DFS：儿子 = idom 为自己的块）。
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        if reachable[i] && i != entry && idom[i] != SELF {
+            children[idom[i]].push(i);
         }
     }
+    let mut tin = vec![0u32; n];
+    let mut tout = vec![0u32; n];
+    let mut clock = 0u32;
+    let mut st: Vec<(usize, usize)> = vec![(entry, 0)];
+    tin[entry] = clock;
+    clock += 1;
+    while let Some(&(node, next)) = st.last() {
+        if next < children[node].len() {
+            let child = children[node][next];
+            st.last_mut().unwrap().1 += 1;
+            tin[child] = clock;
+            clock += 1;
+            st.push((child, 0));
+        } else {
+            tout[node] = clock;
+            clock += 1;
+            st.pop();
+        }
+    }
+    // 不可达块：`idom = SELF`、区间给一个独占点，`dominates` 里另按 `reachable` 收敛。
+    for i in 0..n {
+        if !reachable[i] {
+            tin[i] = clock;
+            tout[i] = clock;
+            clock += 1;
+        }
+    }
+    doms.names = names;
+    doms.index = index;
+    doms.idom = idom;
+    doms.tin = tin;
+    doms.tout = tout;
+    doms.reachable = reachable;
     doms
-}
-
-fn reverse_postorder(func: &Function) -> Vec<String> {
-    let mut order = Vec::new();
-    let mut visited = HashSet::new();
-    dfs_rpo(&func.entry, func, &mut visited, &mut order);
-    order.reverse();
-    order
-}
-
-fn dfs_rpo(bb: &str, func: &Function, visited: &mut HashSet<String>, order: &mut Vec<String>) {
-    if !visited.insert(bb.to_string()) {
-        return;
-    }
-    let succs = term_succs(&func.blocks[bb].term);
-    for s in succs {
-        dfs_rpo(s, func, visited, order);
-    }
-    order.push(bb.to_string());
 }
 
 /// 结构不变式检查: SSA IR 里每个被引用的名字都必须有定义。
@@ -327,11 +445,7 @@ pub(super) fn ordered_block_names(func: &Function) -> Vec<String> {
 }
 
 /// Check if a block is the target of a back edge (cycle entry).
-pub(super) fn is_cycle_entry(
-    bb_name: &str,
-    func: &Function,
-    doms: &HashMap<String, HashSet<String>>,
-) -> bool {
+pub(super) fn is_cycle_entry(bb_name: &str, func: &Function, doms: &Dominators) -> bool {
     for (name, bb) in &func.blocks {
         if !is_back_edge(name, bb_name, doms) {
             continue;
@@ -523,6 +637,6 @@ fn intersect_post_dom<'a>(
 }
 
 /// Check if edge from→to is a back edge (to dominates from).
-pub(super) fn is_back_edge(from: &str, to: &str, doms: &HashMap<String, HashSet<String>>) -> bool {
-    doms.get(from).map(|d| d.contains(to)).unwrap_or(false)
+pub(super) fn is_back_edge(from: &str, to: &str, doms: &Dominators) -> bool {
+    doms.dominates(to, from)
 }

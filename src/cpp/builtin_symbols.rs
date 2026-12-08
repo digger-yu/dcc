@@ -1,4 +1,4 @@
-//! 内置符号表 —— 全仓**唯一**一张「编译器内置符号是什么」的表 (方案 §2.2, 消除 D2/D3/D4)。
+//! 内置符号表 —— 全仓**唯一**一张「编译器内置符号是什么」的表 (消除 D2/D3/D4)。
 //!
 //! # 为什么合一
 //!
@@ -12,7 +12,7 @@
 //! 文本只作为可读视图: [`render_prelude`] 从表渲染 C++ 原型,
 //! [`c_call_result_type`] 供 C 前端查返回类型, [`is_gcc_builtin_name`] 供 `__has_builtin`。
 //!
-//! # 拆分判据 (方案 §2.2, 不是「类型 vs 函数」)
+//! # 拆分判据 (不是「类型 vs 函数」)
 //!
 //! 1. **是否携带 ABI 契约** (`abi_contract`): 字段名/偏移必须与 C 前端、typed IR 和
 //!    三个后端的 `gen_va_start` 逐字节同步 —— 这类条目的形状住在
@@ -26,7 +26,7 @@ use crate::ast::TyBox;
 use crate::cpp::mangle::CvBits;
 use crate::cpp::sema::{CxxType, IntKind};
 
-/// 内置符号的**类别**。方案 §2.2: 拆分判据不是「类型 vs 函数」, 但 `kind` 仍是
+/// 内置符号的**类别**。拆分判据不是「类型 vs 函数」, 但 `kind` 仍是
 /// 结构校验的锚点 —— `Type` 条目只允许 `TypeAlias`/`AbiStruct` 签名,
 /// `Func` 条目只允许 `Func`/`RetOnly` 签名。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -447,7 +447,7 @@ const fn abi_ty(name: &'static str, targets: &'static [Arch]) -> BuiltinSymbol {
 /// 它们是编译器内建知识而非库函数, 且携带 ABI 契约 (见 `va_list_abi_contract`)。
 /// 现状: 只有 x86_64 的 `special/builtins.rs` 里有这些名字的拦截分支, 故
 /// `targets = X86_64_ONLY`; aarch64 / riscv64 的 `gen_va_start` 由
-/// `emit/expr/call.rs` 分派, 不在该文件里 —— 缺口归属方案 Step 8。
+/// `emit/expr/call.rs` 分派, 不在该文件里 —— 缺口归属 Step 8。
 pub const VA_BUILTIN_FUNCS: &[&str] = &[
     "__builtin_va_start",
     "__builtin_c23_va_start",
@@ -757,7 +757,7 @@ pub static BUILTIN_SYMBOLS: &[BuiltinSymbol] = &[
 ///
 /// 这些条目在 C++ 侧按 `signature` 渲染原型 (GCC 文档签名), 在 C 侧却按另一套类型
 /// 记账。差异来自后端拦截序列的实际交付宽度, 不是前端可单方面修正的: 若现在把 C 侧
-/// 对齐到真签名, `tests/fixtures/c/*` 的宽度截断路径会跟着变 (方案「零回归」硬约束)。
+/// 对齐到真签名, `tests/fixtures/c/*` 的宽度截断路径会跟着变 (「零回归」是硬约束)。
 /// 因此 Step 6 把差异**显式化成数据** (原先是 `src/parser.rs` 里的散装 match), 并由
 /// [`tests::divergences_are_all_reasoned_and_still_needed`] 钉死「每条有理由、且确实
 /// 与签名不一致」—— 后端对齐后即可删除对应条目, 表不会重新长出第二套真源。
@@ -925,7 +925,7 @@ pub fn takes_type_args(name: &str, k: usize) -> bool {
 }
 
 /// 由 Eager 分区渲染出的前导源文本 —— `builtin_decls_prelude::prelude_source()`
-/// 的唯一内容来源 (方案 Step 6 完成判据: 不再有手写原型文本)。
+/// 的唯一内容来源 (Step 6 完成判据: 不再有手写原型文本)。
 pub fn render_eager_decls() -> String {
     let mut s = String::new();
     for sym in eager_entries() {
@@ -974,7 +974,7 @@ pub fn render_eager_decls() -> String {
     s
 }
 
-/// 表的**结构校验** (方案 Step 6 要求): 返回全部违规条目, 空 = 通过。
+/// 表的**结构校验** (Step 6 要求): 返回全部违规条目, 空 = 通过。
 ///
 /// 不变量:
 ///  1. 每条都有非空合法名字、`kind`、`injection`、非空且去重的 `targets`;
@@ -1352,7 +1352,7 @@ mod tests {
         assert!(is_gcc_builtin_name("__sync_fetch_and_add"), "__sync_* 名单必须保留");
     }
 
-    /// `__has_builtin` 的**另一半**判据 (方案 §0.3 D3: C 侧名单合一后不得顺手放宽):
+    /// `__has_builtin` 的**另一半**判据 (D3: C 侧名单合一后不得顺手放宽):
     /// 表里的 `va_list` 别名与结构体名不是「内建函数名」, 必须继续答 0;
     /// 未登记的名字 (含未知 `__builtin_*`) 也答 0 —— 与合一前的 `matches!` 名单一致。
     #[test]

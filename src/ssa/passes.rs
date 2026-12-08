@@ -32,6 +32,7 @@ use crate::ast::{
     BinOp, BlockItem, Decl, Designator, Expr, FuncDecl, InitItem, QualType, Stmt, Type, UnOp,
 };
 use crate::diagnostics::Span;
+use crate::ssa::cfg::Dominators;
 use crate::ssa::{ordered_block_names, Function, Inst, InstKind, Operand, Phi, SsaVar, Terminator};
 
 /// 调度 pipeline 入口: 在 -O2 / -O3 时由 `opt::optimize` 调用。
@@ -513,7 +514,17 @@ fn find_induction_vars(func: &Function) -> HashSet<String> {
 /// 非 `memory` asm 不阻止无关可移动指令跨越。
 pub fn instruction_scheduling(func: &mut Function) -> bool {
     // 用户可见变量名与 SSA名→基名 映射: 两者共同支撑下面的「基名序」约束。
-    let named = local_object_names(func);
+    let mut named = local_object_names(func);
+    // **phi 基名也算「序敏感」**：SSA→AST 重建把 phi 的多个版本落到同一个栈槽，
+    // 读 phi 的那条指令在重建后是一次真实的内存读，写下一轮的 def 是同一个槽的写。
+    // 只按 SSA 值依赖看，`sum.4 = _tbin_3.17 + sum.20` 与 `_tbin_3.2 = …` 互不依赖，
+    // 调度器可以把前者排到后者之后，重建后 `_tbin_3.17` 的读就取到了下一轮的值。
+    // 实测 execute/pr68532.c 的 `sum += in[j]*x` 在 -O3 被软件流水后少加一项。
+    for b in func.blocks.values() {
+        for phi in &b.phis {
+            named.insert(phi.dest.base.clone());
+        }
+    }
     let mut base_of: HashMap<String, String> = HashMap::new();
     for p in &func.params {
         base_of.insert(p.name(), p.base.clone());
@@ -636,53 +647,63 @@ fn schedule_block(
         }
     }
 
-    // **具名基名定义屏障**：可移动的纯值计算（Bin/Un/Cast/Load/Select/AddrOf 等）
-    // 不得越过它**不读其基名**的「具名基名定义」往前搬。缺这条屏障时的错值形状：
+    // **延迟发射屏障**：可移动的纯值计算（Bin/Un/Cast/Load/Select/AddrOf 等）
+    // 与**具名基名定义**必须保持源码顺序 —— 只在这条可移动计算（沿操作数链）
+    // 读到某个具名基名时才需要，因为它的操作数会被 `inline_temps` 内联进消费者，
+    // **实际发射位置**是消费者的位置，而不是它自己的 IR 位置。
     //
-    //   p = &compute; q = &dispatch3;
-    //   printf("%ld", (long)(p - m), ...);   // _tbin_4 = p - m
-    //   printf("%ld", (long)(q - m), ...);
+    // 缺这条屏障时的错值形状（execute/20051110-1.c，-O3）：
     //
-    // 调度器把 `_tbin_4 = p - m`（纯 Bin，不读 q）提前到 `q = ...` 之前是合法的
-    // SSA 依赖；但 `inline_temps` 之后 `_tbin_4` 被内联到第一条 printf 的参数里，
-    // 它的**实际发射位置**回到 printf1（在 q 的 def 之后）。liveness 若按 SSA
-    // 顺序算（p.1 在 q def 前就死了），regalloc 就会把 p 与 q 绑到同一号
-    // —— 而实际发射时 printf1 读到的已是被 q 覆盖的那个号。这条屏障让
-    // 可移动计算与"它不读的具名 def"保持源码顺序（movable 必须先于该 def 排），
-    // 与 `inline_window_safe` 的窗口判据一致（窗口 [def_idx, use_pos) 里不能写
-    // 表达式读的基名，但同样不能让该窗口里的其他具名 def 改变寄存器归属假设）。
+    //   o = (unsigned long)(((offset - 0x204) >> 2));   // _tbin_1 → … → o.2
+    //   n = 0;                                          // n.2
+    //
+    // 调度器把 `n.2 = 0`（纯 Bin，与 `_tbin_1` 无 SSA 依赖）提前到 `o.2` 之前，
+    // 于是 IR 里 `offset` 的最后一次使用（`_tbin_1`）仍排在 `n` 的定义之前，
+    // liveness 判 `offset` 与 `n` 不干涉、把两者绑到同一个号（%rbx）；但重建把
+    // `_tbin_1` 内联进 `o = …`，那条读实际发射在 `n = 0` **之后**，读到的是刚被
+    // 清零的寄存器 ⇒ `o` 恒为 -129、`while (o)` 循环写坏 `bytes`。
+    //
+    // 源码顺序在这里就是「IR 顺序 == 发射顺序」的唯一保证，所以对
+    // 「transitively 读具名基名的可移动计算」与每个具名定义（基名不同也算）
+    // 直接加双向保序边：谁在源码里靠前，谁就先排。
     {
-        // 每个具名基名在本块内的定义点 (idx, base)。
-        let mut named_defs: Vec<(usize, String)> = Vec::new();
+        // 本块内逐指令的「沿操作数链读到过具名基名」事实。
+        let mut tainted: Vec<bool> = vec![false; n];
+        let mut taint_of_name: HashMap<String, bool> = HashMap::new();
         for (idx, inst) in insts.iter().enumerate() {
-            for base in inst_def_bases(inst) {
-                if named.contains(&base) {
-                    named_defs.push((idx, base));
-                }
-            }
-        }
-        // 对每条可移动计算 inst[idx]，若它位于某个具名 def 之后且不读该基名，
-        // 则加边 idx -> def_idx，要求 movable 不得越过该 def 前移。
-        for (idx, inst) in insts.iter().enumerate() {
-            if !inst_is_movable_value(&inst.kind) {
-                continue;
-            }
-            let mut reads_named: HashSet<String> = HashSet::new();
+            let mut t = false;
             for u in operand_uses(&inst.kind) {
+                if taint_of_name.get(&u).copied().unwrap_or(false) {
+                    t = true;
+                }
                 if let Some(sb) = base_of.get(&u) {
                     if named.contains(sb) {
-                        reads_named.insert(sb.clone());
+                        t = true;
                     }
                 }
             }
-            for (def_idx, def_base) in &named_defs {
-                if *def_idx == idx {
+            tainted[idx] = t;
+            for d in inst_defs(inst) {
+                taint_of_name.insert(d, t);
+            }
+        }
+        // 每个具名基名在本块内的定义点。
+        let mut named_defs: Vec<usize> = Vec::new();
+        for (idx, inst) in insts.iter().enumerate() {
+            if inst_def_bases(inst).iter().any(|b| named.contains(b)) {
+                named_defs.push(idx);
+            }
+        }
+        for (idx, inst) in insts.iter().enumerate() {
+            if !tainted[idx] || !inst_is_movable_value(&inst.kind) {
+                continue;
+            }
+            for &def_idx in &named_defs {
+                if def_idx == idx {
                     continue;
                 }
-                // 只挡前移：movable 在源码中位于 def 之后，禁止把它提前到 def 之前。
-                if *def_idx < idx && !reads_named.contains(def_base) {
-                    add_edge(idx, *def_idx);
-                }
+                let (a, b) = if idx < def_idx { (idx, def_idx) } else { (def_idx, idx) };
+                add_edge(a, b);
             }
         }
     }
@@ -840,6 +861,14 @@ fn inst_is_full_barrier(kind: &InstKind) -> bool {
         | InstKind::IndexStore { .. }
         | InstKind::MemberStore { .. }
         | InstKind::Call { .. } => true,
+        // `PreservedDecl`（聚合初值/初始化列表整条保留）是一次多字内存写，且它的
+        // 初始化式里可以藏着调用。它不是纯值计算，调度器不得让别的指令跨越：
+        // 旧实现只在 `inst_is_side_effecting`/`inst_is_memory_ordered` 里登记，
+        // 那两条只保证「有副作用者彼此有序」，纯 `Bin` 仍可被排到它前面。
+        // 实测 `spinlock_t lock = { .raw_lock = one_raw_spinlock() }; if (ii != 1)`
+        // 在 -O3 把 `ii != 1` 的读排到调用之前，读到 ii 的旧值
+        // （execute/zero-struct-2.c 里的 ii 永远为 0）。
+        InstKind::PreservedDecl { .. } => true,
         // volatile asm 作为完整屏障，阻止任何指令跨越
         InstKind::InlineAsm { volatile, .. } => *volatile,
         _ => false,
@@ -1012,12 +1041,12 @@ pub fn tail_call_optimization(func: &mut Function) -> bool {
 //      `is_pass_hint_inst` 丢掉 ⇒ 对机器码零影响;
 //   2. 只插了一条 hint 却报 `changed = true` ⇒ 任何拿返回值驱动定点迭代的调度器
 //      都会被它骗成无限循环;
-//   3. 方案要求的「重建 AST 时每个 `Ident` 携带物理寄存器编号、codegen 不再分配」
+//   3. 原设计中的「重建 AST 时每个 `Ident` 携带物理寄存器编号、codegen 不再分配」
 //      在当前架构下不是 pass 级改动: `ast::Ident` 没有寄存器字段, 而三个后端的变量
 //      模型全部是「栈槽 + 固定累加器」(x86_64 `var_map` + `%r13+disp` + `%rax`;
 //      aarch64 `x0/w0`; riscv64 `a0/a1`), `ArchRegPool` 只服务 inline asm 操作数绑定。
 //      要真做必须先有「寄存器直用 + 溢出物化」的发射后端 —— 后端级重写, 需单独立项
-//      (含与 golden baseline / 产物可复现门禁的逐字节对撞), 不属本方案范围。
+//      (含与 golden baseline / 产物可复现门禁的逐字节对撞), 不属本次范围。
 //      **2026-10 已完成**: 立项即 `docs/p12-physreg-spill-design.md`, 物理寄存器家、
 //      `Location::Spill`、caller-saved 延伸池与 persist/restore 窗口均已落地合入。
 //
@@ -1427,9 +1456,10 @@ pub fn sparse_conditional_constant_propagation(func: &mut Function) -> bool {
                     InstKind::Cast { e, .. } => operand_int(e, &consts),
                     // 注意: 不在此折 `__builtin_constant_p`. 实参"已证明未被改写"的
                     // 情形由 IPA modref (src/ipa_modref.rs) 在 AST 层折成 Int(1); 其余
-                    // 由后端兜底折 0。这里若按"参数在 SCCP 常量表"折 1, 会把
-                    // `int x=1; __builtin_constant_p(x)` (x 非地址取用、 SCCP 入表) 误折
-                    // 成 1, 破坏 tests/fixtures/c/constp.c 的断言 (必须返回 0).
+                    // 由后端兜底折 0。这里若按"参数在 SCCP 常量表"折 1, 就会把
+                    // `volatile` 读取或初值未知的局部（SCCP 表里可能恰有值）误折成 1;
+                    // 源码局部的答案由 IPA 按 gcc 口径决定 (-O0 答 0、-O1 起答 1),
+                    // 见 tests/fixtures/c/constp.c.
                     _ => None,
                 };
                 if let Some(d) = &inst.dest {
@@ -2026,7 +2056,7 @@ fn vrp_transfer(
 fn vrp_loop_phi_step(
     phi: &Phi,
     bb_name: &str,
-    doms: &HashMap<String, HashSet<String>>,
+    doms: &Dominators,
     defs: &HashMap<String, InstKind>,
     ty_map: &HashMap<String, Type>,
 ) -> Option<i128> {
@@ -2114,6 +2144,9 @@ fn vrp_eval_inst_range(
 ) -> Option<VrpRange> {
     match kind {
         InstKind::Bin { op, l, r } => {
+            if let Some(range) = vrp_fabs_nonneg_cmp(*op, l, r, defs) {
+                return Some(range);
+            }
             if matches!(op, BinOp::EqEq | BinOp::Ne) {
                 if let Some(range) = vrp_conversion_eq_range(*op, l, r, m, defs, known_names) {
                     return Some(range);
@@ -2186,6 +2219,68 @@ fn vrp_eval_inst_range(
         },
         _ => None,
     }
+}
+
+/// `fabs(x)` 与「不为正」的浮点常量比较恒为假。
+///
+/// `fabs` 的结果只能是 `+0.0`、正数或 NaN，所以
+///   * `fabs(x) <  c`（`c <= 0`，含 `-0.0`）恒假；
+///   * `fabs(x) <= c`（`c <  0`，严格负）恒假；
+/// 以及两边交换后的 `c > fabs(x)` / `c >= fabs(x)` 同形。（`<= 0` 不能折：
+/// `x` 为 ±0 时真；`-0.0 < 0.0` 为假，所以 `<= -0.0` 也必须放过。）
+/// NaN 一侧同样成立：NaN 参与的任何有序比较都是假。
+///
+/// 这是 `execute/20020720-1.c` 的判据 —— 该例在 `foo()` 里写
+/// `p = fabs(x); if (p < 0.0) link_error();`，要求 -O 下整条 `if` 消失，
+/// 否则 `link_error` 在 `#ifndef __OPTIMIZE__` 之外没有定义，链接期报
+/// undefined reference。`fabs` 已在 `implicit_builtins` 改成
+/// `__builtin_fabs`，这里只认那个内建名：用户自定义的同名函数可以有负返回值。
+fn vrp_fabs_nonneg_cmp(
+    op: BinOp,
+    l: &Operand,
+    r: &Operand,
+    defs: &HashMap<String, InstKind>,
+) -> Option<VrpRange> {
+    // 归一到 `fabs(x) OP const` 的形状（`Gt`/`Ge` 是把常量换到左边后的镜像，
+    // 判据只与 op 的严格性有关）。
+    let (value, constant) = match op {
+        BinOp::Lt | BinOp::Le => (l, r),
+        BinOp::Gt | BinOp::Ge => (r, l),
+        _ => return None,
+    };
+    let Operand::Float(c, cty) = constant else {
+        return None;
+    };
+    // 只收 f32/f64 常量：它们的值升到 f64 是精确的，`<= 0` 判定不会因
+    // 舍入把「极小的正 long double」误当成 0。
+    if !matches!(c, crate::ast::FloatConst::F32(_) | crate::ast::FloatConst::F64(_))
+        || !matches!(cty, Type::Float | Type::Double)
+    {
+        return None;
+    }
+    let cv = c.as_f64();
+    let is_false = match op {
+        BinOp::Lt | BinOp::Gt => cv <= 0.0,
+        BinOp::Le | BinOp::Ge => cv < 0.0,
+        _ => false,
+    };
+    if !is_false {
+        return None;
+    }
+    let Operand::Var(v) = value else {
+        return None;
+    };
+    let InstKind::Call {
+        callee: Operand::SymAddr(name, _) | Operand::FnAddr(name, _),
+        ..
+    } = defs.get(&v.name())?
+    else {
+        return None;
+    };
+    if !matches!(name.as_str(), "__builtin_fabs" | "__builtin_fabsf") {
+        return None;
+    }
+    Some(VrpRange::point(0))
 }
 
 fn vrp_conversion_source<'a>(
@@ -4222,7 +4317,7 @@ fn msf_collect_use_blocks(func: &Function) -> HashMap<String, HashSet<String>> {
 /// 源定义支配（SQLite `walIteratorNext` 的 `iRet` 版本跨互斥分支复用时就发生
 /// 过），折叠会把另一条分支的值也换掉。这里保守拒绝这类折叠。
 fn msf_rename_dominates_uses(
-    doms: &HashMap<String, HashSet<String>>,
+    doms: &Dominators,
     def_blocks: &HashMap<String, String>,
     use_blocks: &HashMap<String, HashSet<String>>,
     dest: &str,
@@ -4232,11 +4327,9 @@ fn msf_rename_dominates_uses(
         // 参数定义视为入口定义，支配全部块。
         return true;
     };
-    use_blocks.get(dest).is_none_or(|blocks| {
-        blocks
-            .iter()
-            .all(|bb| doms.get(bb).is_some_and(|d| d.contains(def_block)))
-    })
+    use_blocks
+        .get(dest)
+        .is_none_or(|blocks| blocks.iter().all(|bb| doms.dominates(def_block, bb)))
 }
 
 /// 把全路径最后写入同一标量字段的值转发到非 volatile MemberLoad。
@@ -8850,6 +8943,93 @@ void cast_ge_reachable(unsigned int s)
         assert_eq!(bb.insts[0].dest.as_ref().map(|v| v.name()), Some("a.1".into()));
         assert_eq!(bb.insts[1].dest.as_ref().map(|v| v.name()), Some("z.1".into()));
         assert!(matches!(bb.insts[2].kind, InstKind::InlineAsm { .. }));
+    }
+
+    /// `execute/20051110-1.c` 的形状：`o = (offset - 516) >> 2; n = 0;` 里
+    /// `n = 0` 是独立的纯 Bin、`o` 的计算也不读 `n`，SSA 上互不依赖；但 `o` 那条
+    /// 操作数链会被内联进 `o = …`，`offset` 的实际最后一次读在 `n = 0` **之后**。
+    /// 调度把 `n = 0` 提前会让 IR liveness 判 `offset` 与 `n` 不干涉，regalloc 绑同号。
+    #[test]
+    fn scheduling_keeps_deferred_named_read_before_later_named_def() {
+        use crate::ssa::*;
+        let span = crate::diagnostics::Span::point("t.c", 1, 1);
+        let mut f = Function::new("test".into(), Type::Void, span.clone());
+        let mk = |base: &str, ty: Type| SsaVar {
+            base: base.into(),
+            version: 0,
+            ty,
+            span: span.clone(),
+        };
+        let offset = mk("offset", Type::Long);
+        f.params.push(offset.clone());
+        f.original_locals.insert("o".into());
+        f.original_locals.insert("n".into());
+        let t1 = mk("_tbin_1", Type::Long);
+        let t2 = mk("_tbin_2", Type::Long);
+        let t3 = mk("_tcast_3", Type::Long);
+        let ov = SsaVar {
+            version: 2,
+            ..mk("o", Type::ULong)
+        };
+        let nv = SsaVar {
+            version: 2,
+            ..mk("n", Type::Int)
+        };
+        if let Some(bb) = f.blocks.get_mut("entry") {
+            bb.insts.push(Inst {
+                dest: Some(t1.clone()),
+                kind: InstKind::Bin {
+                    op: BinOp::Sub,
+                    l: Operand::Var(offset),
+                    r: Operand::Int(516),
+                },
+                span: span.clone(),
+            });
+            bb.insts.push(Inst {
+                dest: Some(t2.clone()),
+                kind: InstKind::Bin {
+                    op: BinOp::Shr,
+                    l: Operand::Var(t1),
+                    r: Operand::Int(2),
+                },
+                span: span.clone(),
+            });
+            bb.insts.push(Inst {
+                dest: Some(t3.clone()),
+                kind: InstKind::Cast {
+                    ty: Type::Long,
+                    e: Operand::Var(t2),
+                },
+                span: span.clone(),
+            });
+            bb.insts.push(Inst {
+                dest: Some(ov),
+                kind: InstKind::Cast {
+                    ty: Type::ULong,
+                    e: Operand::Var(t3),
+                },
+                span: span.clone(),
+            });
+            bb.insts.push(Inst {
+                dest: Some(nv),
+                kind: InstKind::Bin {
+                    op: BinOp::Add,
+                    l: Operand::Int(0),
+                    r: Operand::Int(0),
+                },
+                span: span.clone(),
+            });
+        }
+        instruction_scheduling(&mut f);
+        let bb = f.blocks.get("entry").unwrap();
+        let names: Vec<String> = bb
+            .insts
+            .iter()
+            .map(|i| i.dest.as_ref().map(|d| d.name()).unwrap_or_default())
+            .collect();
+        let o = names.iter().position(|n| n == "o.2").expect("o.2");
+        let n = names.iter().position(|n| n == "n.2").expect("n.2");
+        assert!(o < n, "`o` 的计算必须排在 `n` 的定义之前：{names:?}");
     }
 
     #[test]

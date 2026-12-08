@@ -50,7 +50,7 @@ struct mem_location {
 // 让**模板实例化体**在类型位置与求值位置都消费 `mem_alloc_origin`：函数模板被实例化时，
 // 其体内 `mem_alloc_origin` 的出现正是「先于枚举完整登记被解析」的那条消费路径的夹具化
 // 形状。刻意用**函数模板**而非「带 ctor 的类模板」—— 后者的实例 ctor 符号发射是**另一族
-// 根因**（与本站枚举前向登记无关），不并入本夹具（见 §0.3 单站单根因）。
+// 根因**（与本站枚举前向登记无关），不并入本夹具（单站单根因）。
 template <typename T>
 int template_uses_enum(T seed) {
     mem_alloc_origin o = GGC_ORIGIN;   // 模板体内解析枚举止步 → 前向登记保证其可见

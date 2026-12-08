@@ -24,7 +24,7 @@ set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 FIXTURE_ROOT="$ROOT/tests/fixtures"
-# 默认优先 release: gcc_tree_cpp_probe.sh 与方案 §0.1 的「先 build 再 probe」都以
+# 默认优先 release: gcc_tree_cpp_probe.sh 与「先 build 再 probe」的既有口径都以
 # target/release/dcc 为准。这里若默认 debug, 同一份源码就会出现两套互相矛盾的结论
 # (实测踩过: 交叉验证跑的是 debug 产物、probe 跑的是 release 产物, 两边首错不同)。
 DCC_BIN_DEFAULT="$ROOT/target/release/dcc"

@@ -64,7 +64,7 @@ public:
 };
 int counter::twice(int x) { return x * 2; }          // 类外定义 (复用同一符号)
 
-// 回归护栏 (access_legitimate_privates §4 同形, 段错误级): 静态函数**类内声明
+// 回归护栏 (与 `access_legitimate_privates` 同形, 段错误级): 静态函数**类内声明
 // + 类外定义**且**取对象引用并解引用**。C++ 规定类外定义不重复 `static`, 若把符号
 // is_static 直接赋值 (非 OR 吸收), 类外定义会把 true 降级为 false → 调用点按无
 // this 发射、定义却塞回 this 形参 → 指针形参错位 → 运行期解引用野指针段错误。

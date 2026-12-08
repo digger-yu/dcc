@@ -1,5 +1,5 @@
 // out_of_class_template_members.cpp — C++ native 后端「类模板的类外定义」正向夹具
-// (方案 D11 / Step 12)
+// (D11 / Step 12)
 //
 // 真实触发点是 libcpp 的 `include/rich-location.h`:
 //     template <typename T, int NUM_EMBEDDED>

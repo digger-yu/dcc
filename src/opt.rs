@@ -113,8 +113,11 @@ pub fn optimize(module: &mut Module, level: u8) {
 pub fn optimize_with_target(module: &mut Module, level: u8, has_vnni: bool, vec_bits: u32) {
     // Default: strict_aliasing=true (C standard semantics), debug_info=false
     // (`optimize_with_target` 的既有调用方都不带 -g 信息; 需要时走
-    // `optimize_with_full_target`)。
-    optimize_with_full_target(module, level, has_vnni, vec_bits, true, false, true, false, false);
+    // `optimize_with_full_target`)。`register_homes=true`：这条入口的既有调用方
+    // 都是 x86_64 单测与宿主路径。
+    optimize_with_full_target(
+        module, level, has_vnni, vec_bits, true, false, true, false, false, true, true,
+    );
 }
 
 /// 带完整目标信息的优化入口。
@@ -127,6 +130,12 @@ pub fn optimize_with_target(module: &mut Module, level: u8, has_vnni: bool, vec_
 ///   因此这一档默认把投机内联（成本模型推断）降到 `level 0`，只保留
 ///   `always_inline`/`flatten` 这条语义必需的通道（`DCC_M16_INLINE` 可显式抬高）；
 ///   不影响 x86_64 产物。
+/// `register_homes`: 目标后端是否认寄存器家（`home_support(arch) ==
+///   StackAndRegister`，今天只有 x86_64）。为 false 时整条寄存器分配不跑：
+///   非 x86_64 后端的变量模型只有栈，给出 `Reg` 家会被 `check_program_homes`
+///   判成 E1130 硬错误。
+/// `x86_backend`: 目标是 x86_64（含 `-m16`）。只用来决定要不要插那条注释式
+///   `asm volatile("#pragma omp simd")`：其它后端的汇编器把它当未知助记符报 E0311。
 pub fn optimize_with_full_target(
     module: &mut Module,
     level: u8,
@@ -137,6 +146,8 @@ pub fn optimize_with_full_target(
     strict_overflow: bool,
     pic: bool,
     code16: bool,
+    register_homes: bool,
+    x86_backend: bool,
 ) {
     // 体检（`DCC_PASS_STATS=1`，见 `pass_probe` 模块）：记下 -O 档并清空上一模块的累计。
     // 必须在第一个 `probe` 调用点之前，否则首个 pass 的统计会算进上一个模块。
@@ -256,6 +267,19 @@ pub fn optimize_with_full_target(
         gate_trace_flush(module);
         return;
     }
+    // 未使用返回值的 `__printf_chk` 一族降成 `puts`/`putchar`/`fwrite`/`fputc`
+    // （GCC 的 `gimple_fold_builtin_printf` 同一判据）。放在这里是因为它只看
+    // 「语句位置上、结果被丢弃」的原样调用：过早的内联/传播会把 `__*_chk`
+    // 包进临时量，反而看不见；-O0 不做，保持真实调用便于调试。
+    if !opt_skipped("lower_unused_io_calls") {
+        crate::facts::run_pass(
+            "lower_unused_io_calls",
+            module,
+            &mut facts,
+            crate::printf_fold::lower_unused_io_calls,
+        );
+        dump_after_pass("lower_unused_io_calls", module);
+    }
     // 常量桩的代回在内联**之前**已经跑过一次（见上面的理由：晚于内联就只能看见
     // `__inl0$rv` 这种嵌块临时量，看不见桩调用）。这里再跑一次是便宜的：内联可能把
     // 新的桩调用带进原本不可达的位置，后面的 `while (0)` / `if (0)` 判据需要它们。
@@ -293,6 +317,19 @@ pub fn optimize_with_full_target(
         crate::facts::run_pass("bit_ccp", module, &mut facts, crate::bit_ccp::run);
         dump_after_pass("bit_ccp", module);
     }
+    // `fabs` 非负 ⇒ `fabs(x) < 0.0` 一族恒假。与 `bit_ccp` 同层（只改条件，
+    // 判不了就原样保留）。-O1 必须做：SSA 管线的入口是 `level < 2` 直接返回，
+    // 而 execute/20020720-1.c 的判据在 -O1 就要求这条 `if` 消失（否则
+    // `link_error` 在 -O1 产物里是链接期 undefined reference）。
+    if !opt_skipped("fold_fabs_nonneg_compares") {
+        crate::facts::run_pass(
+            "fold_fabs_nonneg_compares",
+            module,
+            &mut facts,
+            fold_fabs_nonneg_compares,
+        );
+        dump_after_pass("fold_fabs_nonneg_compares", module);
+    }
     // 等值事实传播：`a.x = i;` 之后 `a.x != i` 恒假（含 `if` 两支给同一个值的合流）。
     // 与 `bit_ccp` 同层：都只改条件、判定不了就原样保留。
     if !opt_skipped("equal_prop") {
@@ -302,7 +339,13 @@ pub fn optimize_with_full_target(
     // IPA modref: 跨过程 "哪些指针形参被写穿" 摘要 + 只对「地址逃逸点全部是已证明
     // 不写的调用实参」的局部折叠 __builtin_constant_p。必须排在 fold_constants 之前:
     // 折出的 Int(1) 之后的 fold_expr / SCCP 才能把 `!1` 折成 0、删掉 `if(!1) abort();`。
-    if level >= 2 && !opt_skipped("ipa_modref") {
+    //
+    // 从 **-O1** 起就要跑：`__builtin_constant_p` 是编译期谓词，GCC 从 -O1 起就会
+    // 把「内联后已实体化成字面量初值的形参」答成 1（execute/builtin-constant.c、
+    // bcp-1.c 的 opt0/opt1 在 -O1 就断言 1）。更关键的是它同时把剩余的
+    // `__builtin_constant_p(非常量实参)` 在 AST 层解析成 0 —— 漏到 SSA 后 SCCP 会
+    // 先代回实参常量、codegen 再误判成常量表达式。
+    if level >= 1 && !opt_skipped("ipa_modref") {
         // 门只能用模块级 any —— 逐函数位在内联之后必然过期。真源是
         // 「全模块有没有任何一处 `__builtin_constant_p` 调用」；没有就是无事可做。
         if gate_skips("ipa_modref", !crate::facts::any_func_has_builtin_constant_p(module.source()))
@@ -326,7 +369,9 @@ pub fn optimize_with_full_target(
         crate::facts::run_pass("fold_constants", module, &mut facts, fold_constants);
         dump_after_pass("fold_constants", module);
     }
-    if level >= 2 && !opt_skipped("fold_nonnull_aggregate_conditions") {
+    // GCC -O1 起就折叠「非空聚合条件」：这是纯局部条件折叠，与上方
+    // `fold_aggregate_value_conditions` 同层，不再等 -O2。
+    if !opt_skipped("fold_nonnull_aggregate_conditions") {
         crate::facts::run_pass(
             "fold_nonnull_aggregate_conditions",
             module,
@@ -434,6 +479,19 @@ pub fn optimize_with_full_target(
         if opt_skipped("propagate_const_stores_forward") {
             break;
         }
+        // 先把内联器留下的 `goto L; L:` 跳板拆掉：`forward_memory_values` 对
+        // 「提到 goto/标号」的函数整函数跳过，而纯直线函数体只要被内联过一次
+        // 就会带上这种装饰（见 [`drop_inliner_trampolines`]）。
+        let tramp = if opt_skipped("drop_inliner_trampolines") {
+            false
+        } else {
+            crate::facts::run_pass(
+                "drop_inliner_trampolines",
+                module,
+                &mut facts,
+                drop_inliner_trampolines,
+            )
+        };
         let snap = crate::facts::pre_pass("propagate_const_stores_forward", module, &facts);
         let again = crate::pass_probe::probe_fn("propagate_const_stores_forward", || {
             propagate_const_stores_forward(module)
@@ -529,7 +587,7 @@ pub fn optimize_with_full_target(
         } else {
             break;
         }
-        if !again && !narrowed && !copied && !forwarded && !pointer_origins {
+        if !again && !narrowed && !copied && !forwarded && !pointer_origins && !tramp {
             break;
         }
     }
@@ -605,40 +663,49 @@ pub fn optimize_with_full_target(
             }
         }
     }
-    if level >= 2 {
-        if !opt_skipped("prune_dead_stores") {
-            crate::facts::run_pass("prune_dead_stores", module, &mut facts, prune_dead_stores);
-        }
-        // 紧跟 `prune_dead_stores`：它削掉死写之后，被削空的声明才能被认出来。
-        // 顺序不能反（反了就是「写还在、声明没了」 ⇒ 未定义名字）。
-        if !opt_skipped("prune_dead_locals") {
-            crate::facts::run_pass("prune_dead_locals", module, &mut facts, prune_dead_locals);
-        }
-        if !opt_skipped("ast_gvn") {
-            crate::facts::run_pass("ast_gvn", module, &mut facts, |m| {
-                crate::ast_gvn::run(m, level)
+    // 便宜的局部 pass：DSE / DCE（以及 `fold_nonnull_aggregate_conditions`）。
+    // 三者只看函数内信息，且只删「死写 / 零引用声明 / 恒真的聚合非空判断」，
+    // 不引入投机、不重排、不跨过程 ⇒ 与档位无关地每档都跑（GCC 把 DSE 放在 -O1+，
+    // 这里更保守的取舍是：删掉死写只可能让产物更小，不会改变可观察行为）。
+    // 跨过程的 GVN 与 TU 级 DCE 仍在 -O2。
+    //
+    // 口径后果：`-O0` 的产物因此不再等于「AST 直译」的旧形状
+    // （`tests/fixtures/g10_*.sha256` 因此重录）。允许 O0 变，但要求同档重复编译
+    // 逐字节一致 —— 由 `scripts/check_reproducible_output.sh` 的四档门禁钉住。
+    if !opt_skipped("prune_dead_stores") {
+        crate::facts::run_pass("prune_dead_stores", module, &mut facts, prune_dead_stores);
+    }
+    // 紧跟 `prune_dead_stores`：它削掉死写之后，被削空的声明才能被认出来。
+    // 顺序不能反（反了就是「写还在、声明没了」 ⇒ 未定义名字）。
+    if !opt_skipped("prune_dead_locals") {
+        crate::facts::run_pass("prune_dead_locals", module, &mut facts, prune_dead_locals);
+    }
+    // `ast_gvn` 是函数级 GVN + 拷贝传播 + 临时合并（见 `ast_gvn.rs` 的 -O2+ 注释），
+    // 且 `opt_ssa_gate.rs` 第 6 条记录过它的全函数写入集合陷阱，保持 -O2 起。
+    if level >= 2 && !opt_skipped("ast_gvn") {
+        crate::facts::run_pass("ast_gvn", module, &mut facts, |m| crate::ast_gvn::run(m, level));
+        dump_after_pass("ast_gvn", module);
+    }
+    if !opt_skipped("loop_opt") {
+        // 门只能用模块级 `any(func.has_loop)`。内核对这条几乎恒真，跳过率
+        // 可能接近 0 —— 先上线测量，若 <5% 就保留门但不计收益。
+        //
+        // **只对 level < 3 生效**：`-O3` 的 `tile_block` 会把「`if` 的非块 `then_`」
+        // 包进一个块（与循环无关的纯结构改写），因此 `has_loop == false` 并不等于
+        // 「loop_opt 无事可做」；`DCC_GATE_CHECK=1` 的副本指纹断言实测会抓到它。
+        // `-O1/-O2` 只跑 LICM（只搬循环体内的不变声明），门才成立。
+        let loop_gate = level < 3 && !crate::facts::any_func_has_loop(module.source());
+        if gate_skips("loop_opt", loop_gate) {
+            gate_check_noop("loop_opt", module, |m| {
+                crate::loop_opt::run_with_target(m, level, has_vnni, vec_bits, x86_backend);
             });
-            dump_after_pass("ast_gvn", module);
+        } else {
+            crate::facts::run_pass("loop_opt", module, &mut facts, |m| {
+                crate::loop_opt::run_with_target(m, level, has_vnni, vec_bits, x86_backend)
+            });
         }
-        if !opt_skipped("loop_opt") {
-            // 门只能用模块级 `any(func.has_loop)`。内核对这条几乎恒真，跳过率
-            // 可能接近 0 —— 先上线测量，若 <5% 就保留门但不计收益。
-            //
-            // **只对 level < 3 生效**：`-O3` 的 `tile_block` 会把「`if` 的非块 `then_`」
-            // 包进一个块（与循环无关的纯结构改写），因此 `has_loop == false` 并不等于
-            // 「loop_opt 无事可做」；`DCC_GATE_CHECK=1` 的副本指纹断言实测会抓到它。
-            // `-O2` 只跑 LICM（只搬循环体内的不变声明），门才成立。
-            let loop_gate = level < 3 && !crate::facts::any_func_has_loop(module.source());
-            if gate_skips("loop_opt", loop_gate) {
-                gate_check_noop("loop_opt", module, |m| {
-                    crate::loop_opt::run_with_target(m, level, has_vnni, vec_bits);
-                });
-            } else {
-                crate::facts::run_pass("loop_opt", module, &mut facts, |m| {
-                    crate::loop_opt::run_with_target(m, level, has_vnni, vec_bits)
-                });
-            }
-        }
+    }
+    if level >= 2 {
         if !opt_skipped("fold_aggregate_values_after_loops") {
             crate::facts::run_pass(
                 "fold_aggregate_values_after_loops",
@@ -673,9 +740,21 @@ pub fn optimize_with_full_target(
         if !opt_skipped("run_ssa_passes") {
             let snap = crate::facts::pre_pass("run_ssa_passes", module, &facts);
             crate::pass_probe::probe("run_ssa_passes", module, |m| {
-                run_ssa_passes(m, level, strict_aliasing, debug_info, pic, &mut facts)
+                run_ssa_passes(
+                    m,
+                    level,
+                    strict_aliasing,
+                    debug_info,
+                    pic,
+                    register_homes,
+                    &mut facts,
+                )
             });
             crate::facts::post_pass("run_ssa_passes", module, &mut facts, snap);
+            // 诊断窗口：`DCC_DUMP_PASS=run_ssa_passes` 看 SSA 往返后重建出来的 AST。
+            // SSA IR 与最终 AST 之间的「内联、基名塌缩、寄存器绑定」都可能改发射顺序，
+            // 只看 IR 或只看汇编都定位不到是谁动的（见 execute/pr58943.c 的读被提到调用前）。
+            dump_after_pass("run_ssa_passes", module);
         }
     }
     crate::pass_probe::flush("");
@@ -898,6 +977,7 @@ fn run_ssa_passes(
     strict_aliasing: bool,
     debug_info: bool,
     pic: bool,
+    register_homes: bool,
     facts: &mut crate::facts::ModuleFacts,
 ) {
     // `DCC_HOME_PARAMS`：形参能不能进家的候选表（默认关 ⇒ 空集 ⇒ 今天的行为）。
@@ -943,6 +1023,10 @@ fn run_ssa_passes(
     // `-O0`/跳掉本 pass 只要 1.6 GB），没有逐函数读数就分不清「某个函数 IR 爆炸」和
     // 「每个函数都留下一块不回收的内存」这两种完全不同的根因。只写 stderr，不进产物。
     let memdbg = std::env::var("DCC_MEMDBG").is_ok();
+    let shape_probe: &'static bool = {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        ON.get_or_init(|| std::env::var_os("DCC_SSA_SHAPE").is_some())
+    };
     let mut memdbg_idx = 0usize;
     // 诊断窗口：`DCC_SSA_ONLY_FN=<name>` 只让同名函数进 SSA 管线，其余保持 AST 原形。
     // 用途：把「单函数的病理」（实测 `updateAccumulator` 一次 SSA 往返吃 938 MB / 22.8 s）
@@ -1036,6 +1120,45 @@ fn run_ssa_passes(
                     continue;
                 }
             }
+            // 诊断窗口 `DCC_SSA_SHAPE=1`：逐函数打 AST 规模读数（语句上界 / 最大
+            // switch 臂数 / 臂数总和）。阈值是拿这份读数在真实语料上定的
+            // （`sqlite3.c`、`lua`、gcc-torture），改阈值前先重跑它，别凭感觉调。
+            if *shape_probe {
+                if let Some(body) = &f.body {
+                    let sh = crate::ssa::structure::ssa_shape(body);
+                    eprintln!(
+                        "dcc: ssa-shape {} stmts={} max_arms={} arms_total={}",
+                        f.name.name, sh.statements, sh.max_switch_arms, sh.switch_arms_total
+                    );
+                }
+            }
+            // SSA 往返的规模准入（`ssa::structure::{MAX_SSA_STATEMENTS,
+            // MAX_IFCHAIN_ARMS, ssa_admission_reject}`）。放在 `lower_switches_in_func`
+            // **之前**：降级本身就把 switch 展开成一层深 if-chain，先降级再拒收等于
+            // 白付代价（十万臂的输入在降级那一步就会把 AST 撑成十万层）。
+            // 判据只看 AST 形态 ⇒ 与档位无关，-O2/-O3 的「进不进」答案必须一致。
+            if let Some(why) = crate::ssa::structure::ssa_admission_reject(f) {
+                if std::env::var("DCC_SSA_BAIL").is_ok() {
+                    let shape = f
+                        .body
+                        .as_ref()
+                        .map(crate::ssa::structure::ssa_shape)
+                        .unwrap_or(crate::ssa::structure::SsaShape {
+                            statements: 0,
+                            max_switch_arms: 0,
+                            switch_arms_total: 0,
+                        });
+                    eprintln!(
+                        "dcc: SSA bail: {why} ({}, stmts={}, max_arms={}, arms_total={})",
+                        f.name.name,
+                        shape.statements,
+                        shape.max_switch_arms,
+                        shape.switch_arms_total
+                    );
+                }
+                opt_skip_trace(f, "ssa-shape-budget");
+                continue;
+            }
             // Skip functions that access volatile objects. 除了 volatile 全局,
             // **volatile 局部/参数**同样要跳过: SSA pass 会在它们上面做常量传播与
             // 值复用, 把第二次读换成前一次的求值结果 (volatile 要求每次读都真的访存),
@@ -1082,13 +1205,48 @@ fn run_ssa_passes(
             let memdbg_t0 = memdbg.then(std::time::Instant::now);
             let mut memdbg_ir = (0usize, 0usize);
             let mut memdbg_marks: Vec<(&'static str, u64)> = Vec::new();
+            // 逐段进入/离开的现场。`memdbg` 只在函数**结束**时打一行；某个阶段自己把
+            // 进程撑死（栈溢出 / OOM）时那一行永远打不出来，现场就只剩 `stack overflow`
+            // 或 E1137 一句。这三条 enter 让「死在 build 还是死在 passes」当场可读。
+            if memdbg {
+                eprintln!("dcc: memdbg #{} {} enter", f.name.name, memdbg_idx + 1);
+            }
             let built = if unstructured {
                 // 非结构化通道：不因「急切求值」退避（那条危害只存在于重建后的产物上）。
                 crate::ssa::build_from_func_analysis(f)
             } else {
                 crate::ssa::build_from_func(f)
             };
+            if memdbg {
+                eprintln!(
+                    "dcc: memdbg #{} {} built rss={}KB dt={}ms",
+                    f.name.name,
+                    memdbg_idx + 1,
+                    memdbg_rss_kb(),
+                    memdbg_t0.map(|t| t.elapsed().as_millis()).unwrap_or(0)
+                );
+            }
             if let Some(mut ssa) = built {
+                // CFG 规模闸门（精确读数，AST 那条预算只是上界估计）。超过它：
+                // 结构化重建本来就已改走线性 CFG 直译，而 passes 的代价随块数
+                // 超线性（实测 4005 块 = 82 s、16k 块 = E1137 OOM）⇒ 整函数退回
+                // AST（correct-by-bail）。必须放在 passes **之前**：那一阶段正是
+                // 会 OOM/挂死的阶段，跑完再拒收等于没拒。
+                //
+                // 注意 `analysis_only`（非结构化）通道不走这里：它只算活性/家，
+                // 不跑 passes、不重建，代价与块数是线性的（16k 块实测可接受）。
+                if !unstructured && ssa.blocks.len() > crate::ssa::structure::MAX_SSA_BLOCKS {
+                    if std::env::var("DCC_SSA_BAIL").is_ok() {
+                        eprintln!(
+                            "dcc: SSA bail: CFG 块数超预算 ({}, blocks={} > {})",
+                            f.name.name,
+                            ssa.blocks.len(),
+                            crate::ssa::structure::MAX_SSA_BLOCKS
+                        );
+                    }
+                    opt_skip_trace(f, "ssa-block-budget");
+                    continue;
+                }
                 if memdbg {
                     memdbg_ir = (
                         ssa.blocks.len(),
@@ -1114,13 +1272,18 @@ fn run_ssa_passes(
                 // 路径上没有 phi 物化、没有表达式内联、没有块序重排 —— 产物只在
                 // 「某个局部从栈槽变成了 callee-saved 号」这一件事上变化。
                 if unstructured {
-                    if !opt_skipped("ssa_regalloc") {
+                    // 只有「后端认寄存器家」的目标才跑分配。非 x86_64 后端的变量模型
+                    // 只有栈（`codegen::shared::homes::home_support`），给出 `Reg` 家会被
+                    // 发射前的 `check_program_homes` 判成 E1130 硬错误 —— 实测
+                    // `dcc --target aarch64-linux-gnu -O2` 对任何一个拿到家的函数都编不过。
+                    if register_homes && !opt_skipped("ssa_regalloc") {
                         let ctx = crate::ssa::regalloc::Ctx {
                             debug_info,
                             taken_regs: taken_regs.clone(),
                             unstructured: true,
                             home_params: home_param_names(f, home_params_on),
                             escaped_names: escaped_names.clone(),
+                            opt_level: level,
                         };
                         let plan = f
                             .body
@@ -1158,6 +1321,15 @@ fn run_ssa_passes(
                     &return_ranges,
                 );
                 if memdbg {
+                    eprintln!(
+                        "dcc: memdbg #{} {} passes rss={}KB dt={}ms",
+                        f.name.name,
+                        memdbg_idx + 1,
+                        memdbg_rss_kb(),
+                        memdbg_t0.map(|t| t.elapsed().as_millis()).unwrap_or(0)
+                    );
+                }
+                if memdbg {
                     memdbg_marks.push(("post-passes", memdbg_rss_kb()));
                 }
                 // 诊断窗口：`DCC_SSA_IR_DUMP=1` 打印过完 SSA 管线的 IR 与重建后的 AST。
@@ -1189,7 +1361,7 @@ fn run_ssa_passes(
                 // **决策在重建之前**。`plan_and_split` 只看 IR 与重建前的体，
                 // 并把版本分裂表写进 `ssa.local_splits` —— 重建必须看得见它，才能给不同
                 // 版本生成各自的局部。只有 x86_64 后端读这张表，其他后端产物不受影响。
-                let regalloc_plan = if opt_skipped("ssa_regalloc") {
+                let regalloc_plan = if !register_homes || opt_skipped("ssa_regalloc") {
                     None
                 } else {
                     let ctx = crate::ssa::regalloc::Ctx {
@@ -1198,6 +1370,7 @@ fn run_ssa_passes(
                         unstructured: false,
                         home_params: home_param_names(f, home_params_on),
                         escaped_names: escaped_names.clone(),
+                        opt_level: level,
                     };
                     f.body
                         .as_ref()
@@ -3700,6 +3873,39 @@ fn fold_expr(e: Expr, fenv_access: bool) -> Expr {
                 {
                     return *r;
                 }
+                // 【移位：常量左操作数】
+                //   `0 << x` / `0 >> x` ⇒ 0；
+                //   `(-1) >> x` ⇒ -1 —— C 的移位**只对左操作数**做整型提升，结果类型
+                //   就是左操作数提升后的类型；左操作数为有符号全 1 时算术右移恒补 1。
+                //   `~0u >> x` 那种无符号左操作数是逻辑右移，不在此列（结果不是全 1）。
+                // 右操作数仍可能被求值（`0 << f()` 必须调 f、`0 << vvol` 必须读），
+                // 只在它不需要发代码时才丢。execute/shiftopt-1.c 的 `0<<x`/`0>>x`/
+                // `-1>>x`/`~0>>x` 四条就靠它折掉，否则 `link_error` 活到链接期。
+                if matches!(op, crate::ast::BinOp::Shl | crate::ast::BinOp::Shr) {
+                    let lhs_zero = matches!(l.as_ref(), Expr::Int { v: 0, .. });
+                    let lhs_all_ones_signed = matches!(
+                        l.as_ref(),
+                        Expr::Int { v: -1, ty: lt, .. }
+                            if matches!(
+                                lt,
+                                crate::ast::Type::Char
+                                    | crate::ast::Type::SChar
+                                    | crate::ast::Type::Short
+                                    | crate::ast::Type::Int
+                                    | crate::ast::Type::Long
+                                    | crate::ast::Type::LongLong
+                            )
+                    );
+                    let foldable =
+                        lhs_zero || (matches!(op, crate::ast::BinOp::Shr) && lhs_all_ones_signed);
+                    if foldable && !crate::semantics::discarded_value_needs_code(&r) {
+                        return Expr::Int {
+                            v: if lhs_zero { 0 } else { -1 },
+                            span,
+                            ty,
+                        };
+                    }
+                }
             }
             // 整数常量折叠: 优先使用 const_eval (类型感知, 正确处理
             // 无符号类型宽度和溢出语义).
@@ -4279,6 +4485,18 @@ fn collect_vla_dim_names_items(items: &[BlockItem], out: &mut std::collections::
     for it in items {
         match it {
             BlockItem::Decl(Decl::Var(v)) => collect_vla_dim_names_ty(&v.ty, out),
+            // `typedef struct { char val[size]; } block;` 里的 VLA 维度住在
+            // **Typedef 的 ty** 上，不在任何语句树上；`walk_block_ref` 也不看 Typedef。
+            // 漏掉它时 `size` 被判成「整函数体无引用」删掉，而嵌套函数
+            // `block retframe_block() { return *(block*)0; }` 仍要按它算帧尺寸 ⇒
+            // `E1134: frame slot for 'size' was never planned`
+            // （gcc-torture compile/20010605-1.c，-O1 起必现）。
+            BlockItem::Decl(Decl::Typedef { ty, .. }) => collect_vla_dim_names_ty(ty, out),
+            BlockItem::Decl(Decl::StructDef(sd)) | BlockItem::Decl(Decl::UnionDef(sd)) => {
+                for f in &sd.fields {
+                    collect_vla_dim_names_ty(&f.ty, out);
+                }
+            },
             BlockItem::Stmt(s) => collect_vla_dim_names_stmt(s, out),
             _ => {},
         }
@@ -9224,7 +9442,8 @@ fn mem_subst_reads(e: &mut Expr, facts: &HashMap<String, MemVal>, ctx: &FwdCtx) 
         },
         Expr::Call { callee, args, .. } => {
             // `__builtin_constant_p` 是**语法查询**：实参被代成常量就换了一个答案
-            // （constp 夹具：源码局部 `x` 必须答 0，代成 1 后答 1）。
+            // （答案由 ipa_modref 按语法与证明决定：源码局部的常量初值 -O0 答 0、
+            // -O1 起答 1，代回后一律答 1）。
             if matches!(
                 callee.as_ref(),
                 Expr::Ident { name, .. } if name.name == "__builtin_constant_p"
@@ -10508,6 +10727,16 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
         .collect();
     // 文件级 `const int B = 42` 一类的初值在整个 TU 内不可改写，作为每个函数的
     // 起始事实；ssa-ccp-12 两次分支证出 a.a == 42 后仍需把它和 B 比较。
+    //
+    // 只收**整型标量**：事实值 `MemVal::Lit` 是整数位模式，`const_eval::eval`
+    // 对浮点初值拿不到整数（返回 0），若照收不误，`static const double C = 0.542…`
+    // 会被当成 0.0 代回读点（execute/cbrt.c 的 C/D/E/F/G 全被截成 0/1，cbrtl(27)
+    // 算出 4.138 而不是 3）。
+    //
+    // 浮点常量单独走 `MemVal::Float`（它本来就带着 `FloatConst` 与声明类型，
+    // 代回时生成 `Expr::Float`，不经过整数求值）。`execute/20030216-1.c` 的
+    // `(int)one != 1`（`const double one = 1.0`）在 -O2 要求折掉，否则
+    // `link_error` 活到链接期。
     let static_const_facts: Vec<(String, MemVal)> = module
         .source()
         .decls
@@ -10518,8 +10747,22 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
                 return None;
             }
             let init = v.init.as_ref()?;
-            let c = const_eval::eval(init).ok()?;
-            Some((format!("#{}", v.name.name), MemVal::Lit(mv_convert(c, &v.ty), v.ty.clone())))
+            let key = format!("#{}", v.name.name);
+            if is_int_scalar_for_cprop(&v.ty) {
+                let c = const_eval::eval(init).ok()?;
+                return Some((key, MemVal::Lit(mv_convert(c, &v.ty), v.ty.clone())));
+            }
+            if matches!(&v.ty, Type::Float | Type::Double | Type::LongDouble | Type::Float128) {
+                let val = match init {
+                    Expr::Float { c, .. } => c.coerce_to(&v.ty),
+                    Expr::Int { v: n, .. } | Expr::Char { v: n, .. } => {
+                        crate::ast::FloatConst::from_int(&v.ty, *n)
+                    },
+                    _ => return None,
+                };
+                return Some((key, MemVal::Float(val, v.ty.clone())));
+            }
+            None
         })
         .collect();
     let prog = module.source_mut();
@@ -10575,7 +10818,7 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
     // 每函数只**借走**共享的那两本（`mem::take` 是 O(1) 搬运），登记完再搬回来、摘掉本函数
     // 新加的名字。旧写法在每个函数体上 `global_types.clone()` —— 与
     // `implicit_builtins::rewrite` 同一形状的 O(函数数 × 全局数)：
-    // `kernel/sched/fair.i -O1` 里这一格独占 4.67 s（docs/…§8.12）。
+    // `kernel/sched/fair.i -O1` 里这一格独占 4.67 s（`docs/alloc-arena-interning-plan.md` §8.12）。
     drop(s_setup);
     let mut shared_var_types = global_types.clone();
     let mut shared_volatile = global_vol.clone();
@@ -16128,14 +16371,14 @@ fn subst_cprop_expr_scoped(
 ///
 /// ```text
 /// int x = 1;
-/// if (__builtin_constant_p(x) != 0) return 2;   /* -O0..-O3 都必须答 0 */
+/// if (__builtin_constant_p(x) != 0) return 2;   /* 答案只由 IPA modref 定 */
 /// ```
 ///
 /// 不闸的后果（实测 `tests/fixtures/c/constp.c`）：`propagate_const_locals_in_conditions`
 /// 把 `x` 的声明初值代进实参，长成 `__builtin_constant_p(1)`，紧接着 `fold_constants`
-/// 折成 1 ⇒ -O1/-O2/-O3 返回 2 而 -O0 返回 0，`scripts/check_opt_equivalence.sh`
-/// 「四档等价」当场变红。GCC 自己对这个问题的答案也会随 `-O` 变，
-/// 但本仓的契约是**档位无关**（那个脚本就是这条契约的判据）。
+/// 折成 1。这条捷径只看「初值是常量」，不看对象是否被写过、地址是否逃逸，也会把
+/// `volatile` 读取或初值未知的局部误答成 1。答案统一交给 IPA modref（它按 gcc
+/// 口径给源码局部定档：-O0 答 0、-O1 起答 1）。
 fn is_syntactic_query_callee(callee: &Expr) -> bool {
     matches!(callee, Expr::Ident { name, .. } if name.name == "__builtin_constant_p")
 }
@@ -16518,7 +16761,13 @@ fn subst_cprop_values(
         Expr::Cond {
             cond, then_, else_, ..
         } => {
-            subst_cprop_values(cond, cands, visible, clean, reads)
+            // 三元选择子的**条件位**按「读」代回，两支仍按调用方的 `reads` 口径：
+            // 条件不属于「值位置」，它正是本 pass 明文负责的条件/选择子替换。
+            // 现场 execute/20010119-1.c：内联后 `__inl0$_a = 10;` 后面紧跟
+            // `(__builtin_constant_p(__inl0$_a) ? ((__inl0$_a) > 20000 ? undef() : bar(...))
+            //   : baz(...));`，谓词已经答 1，但 `__inl0$_a > 20000` 若留在运行时，
+            // `undef` 的引用就活到链接期。代回条件位后由 `fold_expr` 折成 `bar(...)`。
+            subst_cprop_values(cond, cands, visible, clean, true)
                 | subst_cprop_values(then_, cands, visible, clean, reads)
                 | subst_cprop_values(else_, cands, visible, clean, reads)
         },
@@ -17370,7 +17619,15 @@ pub(crate) fn inline_decision(req: &InlineRequest<'_>) -> InlineVerdict {
         let exempt = if g.has(LEVEL_STRICT) {
             false
         } else if g.has(LEVEL_ALWAYS_ONLY) {
-            f.is_always_inline
+            // 显式写了 `inline`（含 `static inline` / `extern inline`）的函数从 -O1
+            // 起就允许整体展开：GCC 的 -O1 也内联这类小体，且几个用例的正确性
+            // 直接押在它上面：
+            //   - bcp-1.c 的 `inline int bad3(int x){return __builtin_constant_p(x);}`
+            //     被 `bad3(1)` 调用，只有先展开把形参实体化成常量，谓词才答 1；
+            //   - 990208-1.c 的 `static __inline__ doit` 取自身标号地址，不展开时
+            //     所有调用点共用同一个标号地址（`&&label` 全等）。
+            // 成本/尺寸护栏（COST / 单点 / 表达式位置预算）照旧生效。
+            f.is_always_inline || (req.level >= 1 && f.is_inline)
         } else {
             forced
         };
@@ -19911,8 +20168,11 @@ fn scan_expr(e: &Expr, acc: &mut InlineScan) {
                 scan_block(block, acc);
             }
         },
-        // 这两个形态隐含「帧/标签就在本函数里」，搬进调用方就错。
-        Expr::LabelAddr { .. } | Expr::VaArg { .. } => acc.note_blocked(),
+        // `&&label` **可以**搬：标签定义随函数体一起复制，`prefix_labels_in_expr`
+        // 会把引用改成新副本的标签名（execute/990208-1.c 靠这条内联）。
+        // `VaArg` 仍拒：变参保存区在调用方的帧里。
+        Expr::LabelAddr { .. } => {},
+        Expr::VaArg { .. } => acc.note_blocked(),
         Expr::VaArgPack { .. } => {
             if !acc.allow_va_arg_pack {
                 acc.note_blocked();
@@ -20211,9 +20471,9 @@ fn calls_graph_reaches(funcs: &InlineTable, from: &str, target: &str) -> bool {
 
 /// 可以被**整体搬进调用方**的函数体判据：控制流可以，但不能出现任何
 /// 「跨帧/跨指令流」形状。每一条都是硬拒绝，不做「看起来安全就试一下」：
-///   * `goto *ptr` / `Expr::LabelAddr`：标签地址进了 callee 就
-///     与 caller 的标签集混在一起，而且 computed goto 本身也不允许搬
-///     （`Stmt::AsmGoto` 不在此列：它的标签是函数局部的，改名后可搬）；
+///   * `goto *ptr`：computed goto 的跳转目标可以来自任意帧，不能搬
+///     （`Expr::LabelAddr` 不在此列：`&&label` 只引用本函数体的标签，
+///     `prefix_labels_in_expr` 会随复制一起改名）；
 ///   * `Expr::StmtExpr`：语句表达式里可以藏 `return`，那个 `return` 属于 callee，
 ///     改写器不递进表达式 → 会变成从 caller 里 return；
 ///   * `Expr::VaArg` / `VaArgPack` / `AsmExpr` / 任何 `__builtin_*` 调用：变参寄存器
@@ -20285,39 +20545,54 @@ fn prefix_labels_in_stmt(s: &mut Stmt, prefix: &str) {
         Stmt::Goto { target, .. } => {
             target.name = format!("{}{}", prefix, target.name).into();
         },
-        Stmt::If { then_, else_, .. } => {
+        Stmt::Expr { e, .. } => prefix_labels_in_expr(e, prefix),
+        Stmt::Return { val: Some(e), .. } => prefix_labels_in_expr(e, prefix),
+        Stmt::If {
+            cond, then_, else_, ..
+        } => {
+            prefix_labels_in_expr(cond, prefix);
             prefix_labels_in_stmt(then_, prefix);
             if let Some(e) = else_ {
                 prefix_labels_in_stmt(e, prefix);
             }
         },
-        Stmt::While { body, .. } => prefix_labels_in_stmt(body, prefix),
-        Stmt::Do { body, .. } => prefix_labels_in_stmt(body, prefix),
-        Stmt::Block { b, .. } => {
-            for it in &mut b.items {
-                if let BlockItem::Stmt(st) = it {
-                    prefix_labels_in_stmt(st, prefix);
-                }
-            }
+        Stmt::While { cond, body, .. } => {
+            prefix_labels_in_expr(cond, prefix);
+            prefix_labels_in_stmt(body, prefix);
         },
-        Stmt::For { init, body, .. } => {
+        Stmt::Do { cond, body, .. } => {
+            prefix_labels_in_expr(cond, prefix);
+            prefix_labels_in_stmt(body, prefix);
+        },
+        Stmt::Block { b, .. } => prefix_labels_in_items(&mut b.items, prefix),
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
             if let Some(i) = init {
                 prefix_labels_in_stmt(i, prefix);
             }
+            if let Some(e) = cond {
+                prefix_labels_in_expr(e, prefix);
+            }
+            if let Some(e) = step {
+                prefix_labels_in_expr(e, prefix);
+            }
             prefix_labels_in_stmt(body, prefix);
         },
-        Stmt::Switch { cases, prelude, .. } => {
-            for it in prelude {
-                if let BlockItem::Stmt(st) = it {
-                    prefix_labels_in_stmt(st, prefix);
-                }
-            }
+        Stmt::Switch {
+            expr,
+            cases,
+            prelude,
+            ..
+        } => {
+            prefix_labels_in_expr(expr, prefix);
+            prefix_labels_in_items(prelude, prefix);
             for c in cases {
-                for bit in &mut c.body.items {
-                    if let BlockItem::Stmt(st) = bit {
-                        prefix_labels_in_stmt(st, prefix);
-                    }
-                }
+                prefix_labels_in_items(&mut c.body.items, prefix);
             }
         },
         // `asm goto` 的标签引用有两个身份：AST 里的 `goto_labels`（codegen 据此解析
@@ -20344,12 +20619,92 @@ fn prefix_labels_in_stmt(s: &mut Stmt, prefix: &str) {
 }
 
 /// 把 callee 体里的 `Stmt::Block` 展开一遍标签（`prefix_labels_in_stmt` 对 Block 的
-/// 专用分支）。
+/// 专用分支）。块内变量声明的初始化器同样可能含 `&&label`（`void *p = &&here;`），
+/// 一并改名。
 fn prefix_labels_in_items(items: &mut Vec<BlockItem>, prefix: &str) {
     for it in items {
-        if let BlockItem::Stmt(st) = it {
-            prefix_labels_in_stmt(st, prefix);
+        match it {
+            BlockItem::Stmt(st) => prefix_labels_in_stmt(st, prefix),
+            BlockItem::Decl(Decl::Var(v)) => {
+                if let Some(e) = &mut v.init {
+                    prefix_labels_in_expr(e, prefix);
+                }
+            },
+            _ => {},
         }
+    }
+}
+
+/// 表达式里的 `&&label` 引用改名。
+///
+/// 以前 `Expr::LabelAddr` 被当成「标签就在本函数里」而整条拒绝内联；代价是
+/// execute/990208-1.c 这类「`static inline` 体里取自身标号地址」的函数永远留外带
+/// 副本，两份副本共用同一个标签地址，`ptr1 == ptr2` 成立后 abort。整体搬移加改名
+/// 是可行的：标签定义随函数体一起复制，改名后的 `&&here` 指向的正是新副本的落点。
+/// 每条内联各得一个新标签，身份与「每个实例有自己的标签」的语义一致。
+fn prefix_labels_in_expr(e: &mut Expr, prefix: &str) {
+    match e {
+        Expr::LabelAddr { label, .. } => {
+            label.name = format!("{}{}", prefix, label.name).into();
+        },
+        Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
+            prefix_labels_in_expr(l, prefix);
+            prefix_labels_in_expr(r, prefix);
+        },
+        Expr::Index { arr, idx, .. } => {
+            prefix_labels_in_expr(arr, prefix);
+            prefix_labels_in_expr(idx, prefix);
+        },
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            prefix_labels_in_expr(cond, prefix);
+            prefix_labels_in_expr(then_, prefix);
+            prefix_labels_in_expr(else_, prefix);
+        },
+        Expr::Unary { e: x, .. }
+        | Expr::Cast { e: x, .. }
+        | Expr::Deref { e: x, .. }
+        | Expr::AddrOf { e: x, .. }
+        | Expr::Member { expr: x, .. }
+        | Expr::PreInc { e: x, .. }
+        | Expr::PreDec { e: x, .. }
+        | Expr::PostInc { e: x, .. }
+        | Expr::PostDec { e: x, .. }
+        | Expr::Real { e: x, .. }
+        | Expr::Imag { e: x, .. }
+        | Expr::SizeofExpr { e: x, .. }
+        | Expr::AlignofExpr { e: x, .. }
+        | Expr::VaArg { ap: x, .. } => prefix_labels_in_expr(x, prefix),
+        Expr::Call { callee, args, .. } => {
+            prefix_labels_in_expr(callee, prefix);
+            for a in args {
+                prefix_labels_in_expr(a, prefix);
+            }
+        },
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                outputs, inputs, ..
+            } = &mut **data;
+            for x in outputs.iter_mut().chain(inputs.iter_mut()) {
+                prefix_labels_in_expr(x, prefix);
+            }
+        },
+        Expr::StmtExpr { block, .. } => prefix_labels_in_items(&mut block.items, prefix),
+        Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
+            for it in inits {
+                match it {
+                    InitItem::Expr(x) => prefix_labels_in_expr(x, prefix),
+                    InitItem::Designated { value, .. } => prefix_labels_in_expr(value, prefix),
+                }
+            }
+        },
+        Expr::Offsetof { data, .. } => {
+            for x in &mut data.indices {
+                prefix_labels_in_expr(x, prefix);
+            }
+        },
+        _ => {},
     }
 }
 
@@ -24135,6 +24490,737 @@ impl StmtSpan for Stmt {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 内联器「装饰性跳板」的拆除
+// ---------------------------------------------------------------------------
+//
+// `function_inline` 把被内联体的 `return E;` 改写成 `… = E; goto L; L:`（`L` 是
+// 内联自造的出口标号）。这一对在语义上就是「继续往下走」，但它让一个纯直线的
+// 函数体看起来「提到 goto/标号」，而 `forward_memory_values` 对这类函数**整函数
+// 跳过**（它的位置轴只走直线，不走控制流）。
+//
+// 实测 `execute/pure-1.c`：`static int rd(int a){ return a + 1; }` 一被内联进
+// `main`，`i[0] = 0; r = rd(1); if (i[0]) …` 的数组元素转发就整函数失效，
+// -O2/-O3 留下 `link_error0..7` 的未定义引用（-O1 不内联所以是绿的）。
+//
+// 判据三重，缺一不可：
+//   ① 标号名是内联自造的（`is_inliner_label`）；
+//   ② 该 `goto` 的**下一条**项就是这个标号；
+//   ③ 全函数对该标号的引用只有这一条（`goto_edges` 的计数为 1）。
+// 满足时这条边就是「落到紧接着的那条语句」，删掉不改变任何可达路径。
+
+fn tramp_items(items: &mut Vec<BlockItem>, edges: &HashMap<String, usize>) -> bool {
+    let mut changed = false;
+    for it in items.iter_mut() {
+        match it {
+            BlockItem::Stmt(s) => changed |= tramp_stmt(s, edges),
+            BlockItem::Decl(Decl::Func(f)) => {
+                if let Some(b) = f.body.as_mut() {
+                    changed |= tramp_items(&mut b.items, edges);
+                }
+            },
+            _ => {},
+        }
+    }
+    if items.len() < 2 {
+        return changed;
+    }
+    let old = std::mem::take(items);
+    let mut out: Vec<BlockItem> = Vec::with_capacity(old.len());
+    let mut it = old.into_iter().peekable();
+    while let Some(mut cur) = it.next() {
+        let mut label_item: Option<BlockItem> = None;
+        // `cur` 的**末尾**（沿块序列一路走到底）是不是跳到下一个标号的 `goto`。
+        // 内联器把 `return E;` 写成 `{ …; goto L }` 再加一个兄弟标号 `L:`，
+        // 所以尾跳板常常坐在**上一层块的末尾**，而不是与标号同层的相邻项。
+        let tail = match &cur {
+            BlockItem::Stmt(s) => tail_goto_target(s).map(str::to_string),
+            _ => None,
+        };
+        if let Some(t) = tail {
+            if is_inliner_label(&t) && edges.get(&t).copied() == Some(1) {
+                let hit = matches!(
+                    it.peek(),
+                    Some(BlockItem::Stmt(Stmt::Label { name, .. })) if name.name.as_str() == t
+                );
+                if hit {
+                    if let BlockItem::Stmt(s) = &mut cur {
+                        strip_tail_goto(s);
+                    }
+                    if let Some(BlockItem::Stmt(Stmt::Label { stmt, .. })) = it.next() {
+                        label_item = Some(BlockItem::Stmt(*stmt));
+                        changed = true;
+                    }
+                }
+            }
+        }
+        out.push(cur);
+        if let Some(l) = label_item {
+            out.push(l);
+        }
+    }
+    *items = out;
+    changed
+}
+
+/// 该语句**无条件执行到末尾**时的 `goto` 目标：只沿块序列往下走，不进分支/循环。
+fn tail_goto_target(s: &Stmt) -> Option<&str> {
+    match s {
+        Stmt::Goto { target, .. } => Some(target.as_str()),
+        Stmt::Block { b, .. } => match b.items.last()? {
+            BlockItem::Stmt(last) => tail_goto_target(last),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// 把 [`tail_goto_target`] 找到的那条尾 `goto` 换成空语句（结构保持原样）。
+fn strip_tail_goto(s: &mut Stmt) {
+    match s {
+        Stmt::Goto { target, .. } => {
+            let span = target.span.clone();
+            *s = Stmt::Block {
+                b: Block {
+                    items: Vec::new(),
+                    span: span.clone(),
+                },
+                span,
+            };
+        },
+        Stmt::Block { b, .. } => {
+            if let Some(BlockItem::Stmt(last)) = b.items.last_mut() {
+                strip_tail_goto(last);
+            }
+        },
+        _ => {},
+    }
+}
+
+fn tramp_stmt(s: &mut Stmt, edges: &HashMap<String, usize>) -> bool {
+    match s {
+        Stmt::Block { b, .. } => tramp_items(&mut b.items, edges),
+        Stmt::If { then_, else_, .. } => {
+            let a = tramp_stmt(then_, edges);
+            let b = else_.as_mut().is_some_and(|e| tramp_stmt(e, edges));
+            a || b
+        },
+        Stmt::While { body, .. } | Stmt::Do { body, .. } | Stmt::For { body, .. } => {
+            tramp_stmt(body, edges)
+        },
+        Stmt::Label { stmt, .. } => tramp_stmt(stmt, edges),
+        // switch 的臂体**不拆**：内联器在臂尾留下 `goto L; L:`，那个标号同时是
+        // `lower_switch_stmt` 判「臂自带退出语义」的依据；拆掉后尾语句变成
+        // `break`，整个 switch 会被摊成 if-chain，丢掉跳表分派
+        // (o2_inlines_call_sites_behind_switch_and_jump_table_labels 钉的路径)。
+        // 臂里的标号也让 `forward_memory_values` 整函数跳过，与拆跳板前一致。
+        Stmt::Switch { .. } => false,
+        Stmt::Invoke { call, .. } => tramp_stmt(call, edges),
+        _ => false,
+    }
+}
+
+fn drop_inliner_trampolines(module: &mut Module) -> bool {
+    let mut changed = false;
+    for decl in &mut module.source_mut().decls {
+        let Decl::Func(f) = decl else {
+            continue;
+        };
+        let Some(body) = &mut f.body else {
+            continue;
+        };
+        let facts = crate::ast_dispatch::collect(body);
+        if facts.goto_edges.is_empty() {
+            continue;
+        }
+        let mut edges: HashMap<String, usize> = HashMap::new();
+        for n in &facts.goto_edges {
+            *edges.entry(n.clone()).or_insert(0) += 1;
+        }
+        changed |= tramp_items(&mut body.items, &edges);
+    }
+    changed
+}
+
+// ---------------------------------------------------------------------------
+// `fabs` 非负事实的条件折叠（-O1 起；-O2/-O3 另有 SSA VRP 一臂）
+// ---------------------------------------------------------------------------
+//
+// `__builtin_fabs(x)` 的结果只可能是 `+0.0`、正数或 NaN，因此
+//     fabs(x) <  c   (c <= 0)          fabs(x) <= c   (c < 0)
+// 以及交换后的 `c > fabs(x)` / `c >= fabs(x)` 恒假（NaN 参与的有序比较也恒假）。
+// 这正是 `gcc.c-torture/execute/20020720-1.c` 的判据：
+//     p = fabs(x); q = 0.0; if (p < q) link_error();
+// 要求 -O 下整条 `if` 消失。`link_error` 在 `#ifndef __OPTIMIZE__` 之外没有定义，
+// 折不掉就是链接期 undefined reference。
+//
+// 为什么 -O1 还要单独一趟：SSA 管线的入口 `level < 2` 直接返回（见
+// `ssa::passes::run_with_opts_inner`），而 -O1 同样必须折掉这条比较。
+// -O2/-O3 的 SSA VRP 按定义指令认 `fabs`
+// （`ssa::passes::vrp_fabs_nonneg_cmp`），AST 这一趟在两档下是冗余但无害的。
+//
+// 判据刻意做得**又窄又直**：直线代码上只跟踪
+//   * `p = __builtin_fabs(…)`（f32/f64 标量、非 volatile、全函数没被取过地址）⇒
+//     `p` 非负；
+//   * `q = <浮点字面量>` ⇒ `q` 是那个确切常量。
+// 任何调用 / asm / 间接跳转 / 对候选名的其它写 / 取地址 / 进入分支或循环，都会
+// 让相应事实作废（循环与分支汇合点按最保守口径整表清空）。只在**确定**恒假时
+// 把比较换成常量 0，判不了就原样留着。
+
+/// 直线代码上关于浮点标量的两类事实。
+#[derive(Clone, Copy, PartialEq)]
+enum FloatFact {
+    /// `fabs(…)` 的结果：`+0.0`、正数，或 NaN。
+    NonNeg,
+    /// 直线赋值得到的确切常量。
+    Const(f64),
+}
+
+struct FloatFacts {
+    map: HashMap<String, FloatFact>,
+    /// 全函数取过地址的名字：永不登记（调用可能经指针改写）。
+    escaped: HashSet<String>,
+}
+
+impl FloatFacts {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            escaped: HashSet::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    fn forget(&mut self, name: &str) {
+        self.map.remove(name);
+    }
+
+    /// 该名字此刻登记的事实（只认 f32/f64 标量表达式）。
+    fn fact_of(&self, e: &Expr) -> Option<FloatFact> {
+        let Expr::Ident { name, ty, .. } = e else {
+            return None;
+        };
+        if !matches!(ty, Type::Float | Type::Double) {
+            return None;
+        }
+        self.map.get(name.name.as_str()).copied()
+    }
+
+    /// `name: ty` 能否承载事实（标量、非 volatile、没被取过地址）。
+    fn can_bind(&self, name: &Ident, ty: &Type) -> bool {
+        matches!(ty, Type::Float | Type::Double)
+            && !crate::ast::type_has_volatile(ty)
+            && !self.escaped.contains(name.name.as_str())
+    }
+
+    /// 按右端形状登记事实；`None` = 没有可登记的事实。
+    fn bind_from(&mut self, name: &Ident, ty: &Type, rhs: &Expr) {
+        self.forget(name.name.as_str());
+        if !self.can_bind(name, ty) {
+            return;
+        }
+        let fact = if fabs_like_call(rhs) {
+            FloatFact::NonNeg
+        } else if let Some(c) = float_literal_value(rhs) {
+            FloatFact::Const(c)
+        } else {
+            return;
+        };
+        self.map.insert(name.name.to_string(), fact);
+    }
+}
+
+/// 直接调用 `__builtin_fabs`/`__builtin_fabsf`（f32/f64；long double 版不在内）。
+fn fabs_like_call(e: &Expr) -> bool {
+    let Expr::Call { callee, .. } = e else {
+        return false;
+    };
+    matches!(
+        &**callee,
+        Expr::Ident { name, .. }
+            if matches!(name.name.as_str(), "__builtin_fabs" | "__builtin_fabsf")
+    )
+}
+
+/// 编译期浮点字面值（含整型字面量到浮点的转换、取负/取正）。
+fn float_literal_value(e: &Expr) -> Option<f64> {
+    match e {
+        Expr::Float {
+            c,
+            ty: Type::Float | Type::Double,
+            ..
+        } => Some(c.as_f64()),
+        Expr::Int { v, .. } | Expr::Char { v, .. } => Some(*v as f64),
+        Expr::Unary {
+            op: UnOp::Neg, e, ..
+        } => Some(-float_literal_value(e)?),
+        Expr::Unary {
+            op: UnOp::Plus, e, ..
+        } => float_literal_value(e),
+        // 只认**转成**浮点的那一类：`(int)1.5` 不是浮点常量。
+        Expr::Cast { ty, e, .. } if matches!(ty, Type::Float | Type::Double) => {
+            let v = float_literal_value(e)?;
+            Some(if matches!(ty, Type::Float) { v as f32 as f64 } else { v })
+        },
+        _ => None,
+    }
+}
+
+/// 比较里常量一侧的取值：先查直线常量事实，再退到字面量。
+fn const_operand_value(e: &Expr, facts: &FloatFacts) -> Option<f64> {
+    if let Some(FloatFact::Const(v)) = facts.fact_of(e) {
+        return Some(v);
+    }
+    float_literal_value(e)
+}
+
+/// 某比较是否因「一侧是已知非负值、另一侧是不为正的常量」而恒假。
+fn nonneg_cmp_false(op: BinOp, l: &Expr, r: &Expr, facts: &FloatFacts) -> bool {
+    let (value, constant) = match op {
+        BinOp::Lt | BinOp::Le => (l, r),
+        BinOp::Gt | BinOp::Ge => (r, l),
+        _ => return false,
+    };
+    if facts.fact_of(value) != Some(FloatFact::NonNeg) {
+        return false;
+    }
+    let Some(cv) = const_operand_value(constant, facts) else {
+        return false;
+    };
+    match op {
+        // `fabs < c` / `c > fabs`：c <= 0（含 -0.0）恒假。
+        BinOp::Lt | BinOp::Gt => cv <= 0.0,
+        // `fabs <= c` / `c >= fabs`：c 严格为负才恒假（`<= ±0.0` 在 x 为 ±0 时真）。
+        BinOp::Le | BinOp::Ge => cv < 0.0,
+        _ => false,
+    }
+}
+
+fn nonneg_fold_expr(e: &mut Expr, facts: &FloatFacts) -> bool {
+    let mut changed = match e {
+        Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
+            nonneg_fold_expr(l, facts) | nonneg_fold_expr(r, facts)
+        },
+        Expr::Unary { e, .. }
+        | Expr::Cast { e, .. }
+        | Expr::Deref { e, .. }
+        | Expr::AddrOf { e, .. }
+        | Expr::Real { e, .. }
+        | Expr::Imag { e, .. }
+        | Expr::SizeofExpr { e, .. }
+        | Expr::AlignofExpr { e, .. }
+        | Expr::PostInc { e, .. }
+        | Expr::PostDec { e, .. }
+        | Expr::PreInc { e, .. }
+        | Expr::PreDec { e, .. } => nonneg_fold_expr(e, facts),
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            nonneg_fold_expr(cond, facts)
+                | nonneg_fold_expr(then_, facts)
+                | nonneg_fold_expr(else_, facts)
+        },
+        Expr::Call { callee, args, .. } => {
+            let mut c = nonneg_fold_expr(callee, facts);
+            for a in args {
+                c |= nonneg_fold_expr(a, facts);
+            }
+            c
+        },
+        Expr::Index { arr, idx, .. } => nonneg_fold_expr(arr, facts) | nonneg_fold_expr(idx, facts),
+        Expr::Member { expr, .. } => nonneg_fold_expr(expr, facts),
+        _ => false,
+    };
+    let folded_span = match &*e {
+        Expr::Binop { op, l, r, span, .. } if nonneg_cmp_false(*op, l, r, facts) => {
+            Some(span.clone())
+        },
+        _ => None,
+    };
+    if let Some(span) = folded_span {
+        *e = Expr::Int {
+            v: 0,
+            span,
+            ty: Type::Int,
+        };
+        changed = true;
+    }
+    changed
+}
+
+/// 表达式里是否有「可能改写内存」的调用（`__builtin_fabs*` 是纯函数，单独放行）。
+fn expr_has_impure_call(e: &Expr) -> bool {
+    match e {
+        Expr::Call { callee, args, .. } => {
+            let pure = matches!(
+                &**callee,
+                Expr::Ident { name, .. } if name.name.as_str().starts_with("__builtin_fabs")
+            );
+            !pure || args.iter().any(expr_has_impure_call)
+        },
+        Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
+            expr_has_impure_call(l) || expr_has_impure_call(r)
+        },
+        Expr::Unary { e, .. }
+        | Expr::Cast { e, .. }
+        | Expr::Deref { e, .. }
+        | Expr::AddrOf { e, .. }
+        | Expr::Real { e, .. }
+        | Expr::Imag { e, .. }
+        | Expr::SizeofExpr { e, .. }
+        | Expr::AlignofExpr { e, .. }
+        | Expr::PostInc { e, .. }
+        | Expr::PostDec { e, .. }
+        | Expr::PreInc { e, .. }
+        | Expr::PreDec { e, .. } => expr_has_impure_call(e),
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            expr_has_impure_call(cond) || expr_has_impure_call(then_) || expr_has_impure_call(else_)
+        },
+        Expr::Index { arr, idx, .. } => expr_has_impure_call(arr) || expr_has_impure_call(idx),
+        Expr::Member { expr, .. } => expr_has_impure_call(expr),
+        // 语句表达式 / asm 一律按「可能改写内存」处理（保守）。
+        Expr::StmtExpr { .. } | Expr::AsmExpr { .. } => true,
+        _ => false,
+    }
+}
+
+/// 收集全函数「取过地址」的名字（`&name`）。出现一次就永不登记事实。
+fn collect_addr_taken_block(b: &Block, out: &mut HashSet<String>) {
+    for it in &b.items {
+        match it {
+            BlockItem::Stmt(s) => collect_addr_taken_stmt(s, out),
+            BlockItem::Decl(Decl::Var(v)) => {
+                if let Some(init) = &v.init {
+                    collect_addr_taken_expr(init, out);
+                }
+            },
+            BlockItem::Decl(_) => {},
+        }
+    }
+}
+
+fn collect_addr_taken_stmt(s: &Stmt, out: &mut HashSet<String>) {
+    match s {
+        Stmt::Expr { e, .. } => collect_addr_taken_expr(e, out),
+        Stmt::GotoIndirect { expr, .. } => collect_addr_taken_expr(expr, out),
+        Stmt::Return { val: Some(e), .. } => collect_addr_taken_expr(e, out),
+        Stmt::Return { val: None, .. } => {},
+        Stmt::If {
+            cond, then_, else_, ..
+        } => {
+            collect_addr_taken_expr(cond, out);
+            collect_addr_taken_stmt(then_, out);
+            if let Some(e) = else_ {
+                collect_addr_taken_stmt(e, out);
+            }
+        },
+        Stmt::While { cond, body, .. } => {
+            collect_addr_taken_expr(cond, out);
+            collect_addr_taken_stmt(body, out);
+        },
+        Stmt::Do { body, cond, .. } => {
+            collect_addr_taken_stmt(body, out);
+            collect_addr_taken_expr(cond, out);
+        },
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            if let Some(i) = init {
+                collect_addr_taken_stmt(i, out);
+            }
+            if let Some(c) = cond {
+                collect_addr_taken_expr(c, out);
+            }
+            if let Some(st) = step {
+                collect_addr_taken_expr(st, out);
+            }
+            collect_addr_taken_stmt(body, out);
+        },
+        Stmt::Block { b, .. } => collect_addr_taken_block(b, out),
+        Stmt::Label { stmt, .. } => collect_addr_taken_stmt(stmt, out),
+        Stmt::Switch {
+            expr,
+            cases,
+            prelude,
+            ..
+        } => {
+            collect_addr_taken_expr(expr, out);
+            for it in prelude {
+                match it {
+                    BlockItem::Stmt(s) => collect_addr_taken_stmt(s, out),
+                    BlockItem::Decl(Decl::Var(v)) => {
+                        if let Some(init) = &v.init {
+                            collect_addr_taken_expr(init, out);
+                        }
+                    },
+                    BlockItem::Decl(_) => {},
+                }
+            }
+            for c in cases {
+                collect_addr_taken_block(&c.body, out);
+            }
+        },
+        Stmt::AsmGoto { data, .. } => {
+            for e in data.outputs.iter().chain(data.inputs.iter()) {
+                collect_addr_taken_expr(e, out);
+            }
+        },
+        Stmt::Invoke { call, .. } => collect_addr_taken_stmt(call, out),
+        _ => {},
+    }
+}
+
+fn collect_addr_taken_expr(e: &Expr, out: &mut HashSet<String>) {
+    match e {
+        Expr::AddrOf { e, .. } => {
+            if let Expr::Ident { name, .. } = &**e {
+                out.insert(name.name.to_string());
+            }
+            collect_addr_taken_expr(e, out);
+        },
+        Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
+            collect_addr_taken_expr(l, out);
+            collect_addr_taken_expr(r, out);
+        },
+        Expr::Unary { e, .. }
+        | Expr::Cast { e, .. }
+        | Expr::Deref { e, .. }
+        | Expr::Real { e, .. }
+        | Expr::Imag { e, .. }
+        | Expr::SizeofExpr { e, .. }
+        | Expr::AlignofExpr { e, .. }
+        | Expr::PostInc { e, .. }
+        | Expr::PostDec { e, .. }
+        | Expr::PreInc { e, .. }
+        | Expr::PreDec { e, .. } => collect_addr_taken_expr(e, out),
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            collect_addr_taken_expr(cond, out);
+            collect_addr_taken_expr(then_, out);
+            collect_addr_taken_expr(else_, out);
+        },
+        Expr::Call { callee, args, .. } => {
+            collect_addr_taken_expr(callee, out);
+            for a in args {
+                collect_addr_taken_expr(a, out);
+            }
+        },
+        Expr::Index { arr, idx, .. } => {
+            collect_addr_taken_expr(arr, out);
+            collect_addr_taken_expr(idx, out);
+        },
+        Expr::Member { expr, .. } => collect_addr_taken_expr(expr, out),
+        Expr::StmtExpr { block, .. } => collect_addr_taken_block(block, out),
+        Expr::AsmExpr { data, .. } => {
+            for e in data.outputs.iter().chain(data.inputs.iter()) {
+                collect_addr_taken_expr(e, out);
+            }
+        },
+        _ => {},
+    }
+}
+
+fn nonneg_walk_block(items: &mut [BlockItem], facts: &mut FloatFacts) -> bool {
+    let mut changed = false;
+    for it in items {
+        match it {
+            BlockItem::Stmt(s) => changed |= nonneg_walk_stmt(s, facts),
+            BlockItem::Decl(Decl::Var(v)) => {
+                if let Some(init) = &mut v.init {
+                    changed |= nonneg_fold_expr(init, facts);
+                    facts.bind_from(&v.name, &v.ty, init);
+                    if expr_has_impure_call(init) {
+                        facts.clear();
+                    }
+                } else {
+                    facts.forget(v.name.name.as_str());
+                }
+            },
+            BlockItem::Decl(_) => facts.clear(),
+        }
+    }
+    changed
+}
+
+fn nonneg_walk_stmt(s: &mut Stmt, facts: &mut FloatFacts) -> bool {
+    match s {
+        Stmt::Expr { e, .. } => {
+            let changed = nonneg_fold_expr(e, facts);
+            // 事实的失效/登记只看这条语句**写完**之后的状态：赋值右端里的调用
+            // 会先把表清空，再由左端决定是否重新登记。
+            match &*e {
+                Expr::Assign { l, r, .. } => {
+                    if expr_has_impure_call(r) {
+                        facts.clear();
+                    }
+                    match &**l {
+                        Expr::Ident { name, ty, .. } => facts.bind_from(name, ty, r),
+                        // 成员/下标写：可能经指针写别的对象，按最保守口径整表清空。
+                        _ => facts.clear(),
+                    }
+                },
+                Expr::PostInc { e, .. }
+                | Expr::PostDec { e, .. }
+                | Expr::PreInc { e, .. }
+                | Expr::PreDec { e, .. } => {
+                    if expr_has_impure_call(e) {
+                        facts.clear();
+                    }
+                    if let Expr::Ident { name, .. } = &**e {
+                        facts.forget(name.name.as_str());
+                    } else {
+                        facts.clear();
+                    }
+                },
+                _ => {
+                    if expr_has_impure_call(e) {
+                        facts.clear();
+                    }
+                },
+            }
+            changed
+        },
+        Stmt::Return { val, .. } => match val {
+            Some(e) => nonneg_fold_expr(e, facts),
+            None => false,
+        },
+        Stmt::If {
+            cond, then_, else_, ..
+        } => {
+            let mut changed = nonneg_fold_expr(cond, facts);
+            // 两支各自从进入 `if` 时的事实出发（may 分析），汇合后一律清空。
+            let entry = facts.map.clone();
+            let escaped = facts.escaped.clone();
+            let mut t = FloatFacts {
+                map: entry.clone(),
+                escaped: escaped.clone(),
+            };
+            changed |= nonneg_walk_stmt(then_, &mut t);
+            if let Some(e) = else_ {
+                let mut f = FloatFacts {
+                    map: entry,
+                    escaped,
+                };
+                changed |= nonneg_walk_stmt(e, &mut f);
+            }
+            facts.clear();
+            changed
+        },
+        Stmt::While { cond, body, .. } => {
+            let mut changed = nonneg_fold_expr(cond, facts);
+            let mut inner = FloatFacts {
+                map: HashMap::new(),
+                escaped: facts.escaped.clone(),
+            };
+            changed |= nonneg_walk_stmt(body, &mut inner);
+            facts.clear();
+            changed
+        },
+        Stmt::Do { body, cond, .. } => {
+            let mut inner = FloatFacts {
+                map: HashMap::new(),
+                escaped: facts.escaped.clone(),
+            };
+            let mut changed = nonneg_walk_stmt(body, &mut inner);
+            changed |= nonneg_fold_expr(cond, &inner);
+            facts.clear();
+            changed
+        },
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            let mut changed = false;
+            if let Some(i) = init {
+                changed |= nonneg_walk_stmt(i, facts);
+            }
+            if let Some(c) = cond {
+                changed |= nonneg_fold_expr(c, facts);
+            }
+            if let Some(st) = step {
+                changed |= nonneg_fold_expr(st, facts);
+            }
+            let mut inner = FloatFacts {
+                map: HashMap::new(),
+                escaped: facts.escaped.clone(),
+            };
+            changed |= nonneg_walk_stmt(body, &mut inner);
+            facts.clear();
+            changed
+        },
+        Stmt::Block { b, .. } => nonneg_walk_block(&mut b.items, facts),
+        Stmt::Label { stmt, .. } => {
+            // 标号是 goto 的落点：从这里进来时的值不可知。
+            facts.clear();
+            nonneg_walk_stmt(stmt, facts)
+        },
+        Stmt::Switch {
+            expr,
+            cases,
+            prelude,
+            ..
+        } => {
+            let mut changed = nonneg_fold_expr(expr, facts);
+            for it in prelude.iter_mut() {
+                match it {
+                    BlockItem::Stmt(s) => changed |= nonneg_walk_stmt(s, facts),
+                    BlockItem::Decl(_) => facts.clear(),
+                }
+            }
+            for c in cases.iter_mut() {
+                if let Some(v) = &mut c.val {
+                    changed |= nonneg_fold_expr(v, facts);
+                }
+                if let Some(v) = &mut c.range_end {
+                    changed |= nonneg_fold_expr(v, facts);
+                }
+                let mut inner = FloatFacts {
+                    map: HashMap::new(),
+                    escaped: facts.escaped.clone(),
+                };
+                changed |= nonneg_walk_block(&mut c.body.items, &mut inner);
+            }
+            facts.clear();
+            changed
+        },
+        Stmt::Invoke { call, .. } => nonneg_walk_stmt(call, facts),
+        _ => {
+            facts.clear();
+            false
+        },
+    }
+}
+
+/// 对整模块做「`fabs` 非负」条件折叠；`true` = 有比较被折成 0。
+fn fold_fabs_nonneg_compares(module: &mut Module) -> bool {
+    let mut changed = false;
+    for decl in &mut module.source_mut().decls {
+        let Decl::Func(f) = decl else {
+            continue;
+        };
+        let Some(body) = f.body.as_mut() else {
+            continue;
+        };
+        let mut facts = FloatFacts::new();
+        collect_addr_taken_block(body, &mut facts.escaped);
+        changed |= nonneg_walk_block(&mut body.items, &mut facts);
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -24598,7 +25684,7 @@ mod tests {
                                 if (b == (int *)&a) link_error(); }"#,
             r#"void link_error(void); __attribute__((noinline))
                int *load(int **p) { return *p; }
-               void foo(void) { int val; int *a = &val; *a = (int *)&a;
+               void foo(void) { int val; int *a = &val; *a = (int)&a;
                                 int *b = load(&a); if (b != (int *)&a) link_error(); }"#,
             r#"void link_error(void); __attribute__((noinline))
                int *load(int **p) { return *p; }

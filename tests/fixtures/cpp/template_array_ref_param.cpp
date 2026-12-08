@@ -1,4 +1,4 @@
-// D(cc1-configure) / §7.2: 字符串字面量是 `const char[N]` **左值数组**
+// D(cc1-configure): 字符串字面量是 `const char[N]` **左值数组**
 // ([expr.prim.lit]/8), 模板形参 `const char (&)[I]` 必须能从它推出 `I`
 // ([temp.deduct.call]/2 + [temp.dep.constexpr]).
 //

@@ -130,7 +130,7 @@ C++ 侧同理：语义属模板等**语言面**的补测进 `cpp_lang.rs`，不�
 - 规则从此生效：**新增 `m\d+_` 前缀 = `FORBIDDEN-NAME` 硬失败**（相对 `git ls-tree HEAD` 的增量判定）。
 - **测试函数名**（`fn m27_attr_alias…`）的改名原载
   `docs/cpp_test_naming_unification_plan.md`（该「修复过程记录」类文档已随上游 docs 清理
-  退役，见 `docs/architecture.md` 的「退役计划文档的引用归口」）；结论以本文与代码注释为准：
+  退役）；结论以本文与代码注释为准：
   若 `fn m27_*` 与新夹具名不一致，允许，但必须能在 `docs/test_coverage.md` 索引里检索到。
 
 ---

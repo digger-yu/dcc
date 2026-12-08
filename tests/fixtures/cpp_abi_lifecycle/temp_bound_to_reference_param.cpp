@@ -70,7 +70,7 @@ struct Q {
 static int read_qa(const Q &q) { return q.a; }
 static Q mqq(int k) { return Q(k); }
 
-// 10) §0.3 **D130** 登记的原实现场 (`.work_tmp/d116/m9_nested_return.cpp`):
+// 10) **D130** 登记的原实现场 (`.work_tmp/d116/m9_nested_return.cpp`):
 //     链式「返回引用的结果再作按引用实参」+ 用该结果初始化一个对象。
 static pair_ copy_ref(const pair_ &o) { return o; }
 

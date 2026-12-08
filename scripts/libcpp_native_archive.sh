@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# 证明 libcpp.a 里的每个 .o 都出自 dcc 自己, 而不是宿主 cc (方案 Step 2 的完成判据 D1、
-# Step 8 的 L0 交付判据)。
+# 证明 libcpp.a 里的每个 .o 都出自 dcc 自己, 而不是宿主 cc (D1 的完成判据)。
 #
 # 为什么需要它: 此前文档记录的「libcpp 14/14 完成」是 legacy 路径把降级出的 C 文本交给
 # 宿主 `cc` 编译的结果 —— 产物确实是「编出来了」, 但不是 dcc 编的, 于是所有基于它的
-# 完成度结论都无效 (§0.3 D1)。Step 2 删掉那条路径后, 必须有一个**可复跑的客观判据**
+# 完成度结论都无效 (D1)。Step 2 删掉那条路径后, 必须有一个**可复跑的客观判据**
 # 来防止同样的事以另一种形式再发生, 所以这里用 ELF 指纹逐只 .o 判定来源。
 #
 # 指纹判据 (两个方向一起用, 避免单一特征误判):
@@ -21,7 +20,7 @@
 # 环境变量:
 #   GCC_SRC   GCC 源码根 (默认 /root/gcc-15.3.0)
 #   DCC_BIN   dcc 二进制 (默认 <repo>/target/release/dcc)
-#   JOBS      并行度 (默认 2, 方案 §0 的资源约束要求限流, 不放 nproc)
+#   JOBS      并行度 (默认 2, 按资源约束限流, 不放 nproc)
 #   WORK_DIR  输出目录 (默认 <repo>/.work_tmp/libcpp-archive)
 set -uo pipefail
 
@@ -33,7 +32,7 @@ JOBS="${JOBS:-2}"
 WORK_DIR="${WORK_DIR:-$REPO/.work_tmp/libcpp-archive}"
 BUILDDIR="$GCC_SRC/build"
 
-# makeucnid / makeuname2c 是构建期表生成器 (方案 §0.1 说明与 §3 Step 8), 归 L1 单独处理,
+# makeucnid / makeuname2c 是构建期表生成器, 归 L1 单独处理,
 # 所以 libcpp.a 的真实目标是这 14 个 TU。
 REAL_TUS="charset directives errors expr files identifiers init lex line-map macro mkdeps pch symtab traditional"
 DO_BUILD=1

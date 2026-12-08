@@ -108,7 +108,7 @@ impl Codegen {
     /// 已知**未覆盖**的交付形态 (与历史一致, 本站不拓): SSE/向量返回的 ≥16 字节聚合
     /// 的值在 xmm0(:xmm1) 而非 rax(:rdx), 下面的 spill 取不到 —— 由 `init.rs` /
     /// `dispatch.rs` 的 Vector 顶拦截与 [`Self::gen_aggregate_assign_to`] 的按
-    /// `abi_classes` 装载路径负责 (向量字段赋值另有 §0.3 D143)。
+    /// `abi_classes` 装载路径负责 (向量字段赋值另有 D143)。
     pub(crate) fn gen_agg_src_addr(&mut self, r: &Expr, src: u8) {
         if self.gen_lvalue_addr(r, src) {
             return;
@@ -226,7 +226,7 @@ impl Codegen {
             return false;
         }
         // ABI 轴只有「装不进寄存器」(size > 8) 与 VLA 两种；{3,5,6,7} 的定宽
-        // store 问题属于 §230 的存储宽度轴（`agg_store_is_whole_copy`），
+        // store 问题属于存储宽度轴（`agg_store_is_whole_copy`）,
         // 合并时曾被并进来，导致 3 字节聚合被当成 ABI 内存类（D136/D531）。
         ty.has_vla() || sz > 8
     }
@@ -294,7 +294,7 @@ impl Codegen {
             || Self::value_is_whole_copy(ty)
             || (matches!(Self::skip_noop_casts(rhs), Expr::CompoundLit { .. })
                 && Self::is_aggregate_shape(ty))
-            // 上游 §5.15 的**交付轴**与上面三条存储/形态轴正交：StmtExpr / 链式
+            // **交付轴**与上面三条存储/形态轴正交：StmtExpr / 链式
             // 赋值 / 物化过的聚合三元在 rax 里交的是缓冲地址，与对象大小无关。
             // 缺这一轴，8 字节聚合（内核 `guard(mutex)` 的 `class_mutex_t`）会被
             // `mov_to_stack` 把地址写进变量。两条轴只在这里并一次：站点仍只问
@@ -348,7 +348,7 @@ impl Codegen {
     /// 牙齿只有纯函数直测 (`d135_agg_retval_src_is_init_form_strips_noop_cast_and_is_exclusive`),
     /// 不在 `d135_agg_return_delivery` 夹具里。C++ 的花括号 / 复合字面量返值**根本不进
     /// 本臂** (实测反汇编: 目标地址经 `mov -0x40(%r13),%rax` 从槽里取, 与 C 侧的直接帧
-    /// 偏移存法不同一条路径) —— 见 §0.3 D141。
+    /// 偏移存法不同一条路径) —— 见 D141。
     pub(crate) fn agg_retval_src_is_init_form(e: &Expr) -> bool {
         matches!(Self::skip_noop_casts(e), Expr::CompoundLit { .. } | Expr::InitList { .. })
     }
@@ -451,8 +451,8 @@ impl Codegen {
         // 地址 (实测 `show_i(f())` 的 `f` 返回 `_Complex int` 交 0x7ffc…, 而 gcc 交
         // 6/7); 同一条约定在 `_Complex double` (16B) 上因为尺寸碰巧 >8 才是对的。
         // lvalue 形态 (Ident/Member/Index/Deref) 仍归各自的取址分支, 不走这里。
-        // 门取两侧的**并**：上游 `is_aggregate_shape` 不能漏（2 字节 struct 的
-        // StmtExpr 也走交付轴，§5.15），本地复数轴同样不能漏；只按本地的
+        // 门取两侧的**并**：`is_aggregate_shape` 不能漏（2 字节 struct 的
+        // StmtExpr 也走交付轴），本地复数轴同样不能漏；只按本地的
         // `value_is_whole_copy` 会把小尺寸聚合整批挡在门外。
         if !complex_by_addr && !Self::is_aggregate_shape(&ty) {
             return false;
@@ -3544,7 +3544,7 @@ mod tests {
             "≤8 赋值表达式的交付是数据 (由 emit_agg_assign_value 定轴)"
         );
         assert!(Codegen::agg_src_is_buffer_addr(&assign(agg_n(12))), ">8 赋值表达式交目标地址");
-        // 合并后 StmtExpr 一律按聚合对象交地址（§5.15：块值物化在临时槽，
+        // 合并后 StmtExpr 一律按聚合对象交地址（块值物化在临时槽，
         // 与尺寸无关）；旧「≤8 交数据」的读法已不成立。
         assert!(Codegen::agg_src_is_buffer_addr(&stmt_expr(agg_n(3))), "语句表达式交块值地址");
         assert!(Codegen::agg_src_is_buffer_addr(&stmt_expr(agg_n(12))), ">8 语句表达式交地址");

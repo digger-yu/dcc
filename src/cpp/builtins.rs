@@ -1,5 +1,5 @@
 //! C/C++ 内置 **libc 函数**的兼容门面 —— 真源已搬到
-//! [`crate::cpp::builtin_symbols`] (方案 §2.2 Step 6, 消除 D2)。
+//! [`crate::cpp::builtin_symbols`] (消除 D2)。
 //!
 //! # 为什么需要这一层
 //!

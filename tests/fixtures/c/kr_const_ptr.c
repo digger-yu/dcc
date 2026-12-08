@@ -1,4 +1,4 @@
-/* D(cc1-configure) / §7.2: K&R 定义的参数类型表必须保留 `const` 所指.
+/* D(cc1-configure): K&R 定义的参数类型表必须保留 `const` 所指.
  *
  * zlib 的 adler32.c / crc32.c 全是这一形:
  *   extern uLong adler32_z (uLong, const Bytef *, uLong);

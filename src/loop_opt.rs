@@ -9,20 +9,32 @@ use crate::diagnostics::Span;
 use crate::ir::Module;
 use std::collections::{HashMap, HashSet};
 
-/// `-O2+` LICM；`-O3` 额外展开与向量循环向量化。
+/// `-O1+` LICM；`-O3` 额外展开与向量循环向量化。
 ///
 /// Profile-guided: hot 函数 (FuncDecl.is_hot, 由 PGO 设置) 在 O3
 /// 享受更激进的展开上限 (max_trip 4 -> 16)。
 pub fn run(module: &mut Module, level: u8) {
-    run_with_target(module, level, false, 0);
+    run_with_target(module, level, false, 0, true);
 }
 
 /// 带目标信息的循环优化入口。
 ///
 /// `has_vnni`: 目标是否支持 VNNI 指令 (AVX-VNNI / AVX-512VNNI)
 /// `vec_bits`: 向量寄存器位宽 (256 for AVX2, 512 for AVX-512)
-pub fn run_with_target(module: &mut Module, level: u8, has_vnni: bool, vec_bits: u32) {
-    if level < 2 {
+/// `emit_parallel_marker`: 该目标的汇编器能把 `#pragma omp simd` 当注释吞掉
+///   （今天只有 x86_64）。为 false 时不插那条 `asm volatile` —— 别的后端会把它
+///   当未知助记符报 `E0311`（见 `parallelize_block`）。
+pub fn run_with_target(
+    module: &mut Module,
+    level: u8,
+    has_vnni: bool,
+    vec_bits: u32,
+    emit_parallel_marker: bool,
+) {
+    // GCC -O1 起就做循环不变量外提（`-ftree-loop-im`）；本函数只跑 LICM 时
+    // 风险与 `fold_constant_branches` 同级。-O3 的展开/向量化/分块仍由下方
+    // `level >= 3` 块控制，不受这条门槛影响。
+    if level < 1 {
         return;
     }
     let prog = module.source_mut();
@@ -39,12 +51,22 @@ pub fn run_with_target(module: &mut Module, level: u8, has_vnni: bool, vec_bits:
                     // Profile-guided: hot 函数享受更激进的展开上限
                     let max_trip: usize = if f.is_hot { 16 } else { 4 };
                     unroll_block(body, max_trip);
+                    // 常量 trip 的循环已被 unroll 消化；peel 只看符号上界的小循环。
+                    // 保守单轮 peel 已实现（见 try_peel_first_for_stmt），但 A/B 实测
+                    // 在含 `if (i==0)` 的循环上 **+68.7% 回归**：guard 插在 for 之前
+                    // 使归纳变量不再定义在 entry block，regalloc 把它从 %r12 赶到栈，
+                    // 残余循环每次迭代多一次 load/store。按"退化即回滚"保持默认关，
+                    // 显式 `DCC_LOOP_PEEL=1` 可打开做后续实验。
+                    if std::env::var("DCC_LOOP_PEEL").is_ok_and(|v| v == "1") {
+                        peel_block(body);
+                    }
                     vectorize_block(body, has_vnni, vec_bits);
                     // 完美两层嵌套的 ts×ts 分块 (逐字保留循环体)。
                     let mut tile_names: u32 = 0;
                     tile_block(body, 4, &mut tile_names);
-                    // 自动并行化标注
-                    parallelize_block(body);
+                    // 自动并行化标注（只有能编码 `#pragma omp simd` 的目标才插，
+                    // 见 `parallelize_block` 的注释）。
+                    parallelize_block(body, emit_parallel_marker);
                     // 软件流水不在此实现：见 `src/ssa/passes.rs` 的 `run_pipelining`
                     // 与 `src/ssa/pipelining.rs`（原 AST 层实现只插一条后端当注释的空
                     // asm，属伪 pass，已删除）。
@@ -1119,13 +1141,44 @@ fn try_unroll_for_stmt(
     if trip == 0 || trip > max_trip || !unroll_body_is_safe(&body_items) {
         return None;
     }
-    let mut items = Vec::new();
-    if let Some(i) = init {
-        match i {
-            Stmt::Block { b, .. } => items.extend(b.items.clone()),
-            other => items.push(BlockItem::Stmt(other.clone())),
+    // 体内写 `ivar` / 自增自减它 / 取 `&ivar` / 在 asm 里提到它时不能展开：
+    // `subst_induction` 会把**左值**也换成常量（`i = 5` 变成 `5 = 5`），而
+    // `&i` 变成 `&0`。初版漏了这条判据，实测
+    // `for (i=0;i<2;i++){ s+=10; i=5; }` 在 -O3 直接错值（应为 10、i 为 6）。
+    {
+        let mut writes = HashMap::new();
+        let mut addr_taken = HashSet::new();
+        let mut asm_mentioned = HashSet::new();
+        let mut incdec = HashSet::new();
+        crate::opt::scan_copy_facts_items(
+            &body_items,
+            &mut writes,
+            &mut addr_taken,
+            &mut asm_mentioned,
+            &mut incdec,
+        );
+        if writes.contains_key(&ivar)
+            || incdec.contains(&ivar)
+            || addr_taken.contains(&ivar)
+            || asm_mentioned.contains(&ivar)
+        {
+            return None;
         }
     }
+    // 只展开归纳变量在 for 头里声明的形态 (`for (int i = 0; ...)`)。它的作用域随
+    // 循环结束，循环之后不可能被读，因此不需要补写终值。
+    //
+    // 外置归纳变量 (`int i; for (i = 0; ...)`) 不展开。展开后必须把 `i` 补成 trip
+    // （`execute/20050502-2.c` 的 `x[i + i]`），但这条补写在 SSA 里是一条无读者的
+    // 存储：寄存器分配会把它分到 `return` 仍在读的活跃变量同一个家，实际发射时
+    // 把那个活跃值冲掉（实测 `for (i=0;i<4;i++){...} return s + n;` 在 -O3 得 11
+    // 而不是 53，`ssa_pipe_rotation.c::rot_short` 即此形状）。保持原循环即可，
+    // 归纳变量由循环自己的 `i++` 递增，语义天然正确。
+    let init = init?;
+    let Stmt::Block { b, .. } = init else {
+        return None;
+    };
+    let mut items: Vec<BlockItem> = b.items.clone();
     for k in 0..trip {
         // 逐份先构造到本地副本: 任一条目替换不了就得整条不展开, 不能只丢一个
         // 条目 (那会丢掉循环体的一部分语义)。
@@ -1139,6 +1192,285 @@ fn try_unroll_for_stmt(
         items.extend(copy);
     }
     Some(items)
+}
+
+// O3 单轮 peel（保守形态）
+//
+// 与 unroll 的区别：unroll 要求 trip count 是编译期常量，peel 处理符号上界
+// (`i < n`)。只剥第一轮：生成守卫 `if (0 < n) { BODY[i:=0] }` + 残余循环
+// `for (i = 1; i < n; i++) BODY`。收益是首轮专属分支（`if (i == 0)`）在
+// prologue 里被常量折叠、在残余体里被消掉。
+//
+// 安全纪律（任一不满足就整条放弃，原循环不动）：
+//   * cond 必须是 `i < bound`，bound 是不含 i 的简单标识符（重复求值无副作用）；
+//   * body 通过 `unroll_body_is_safe`（无悬空 break/continue/goto/label）；
+//   * body 不写 i、不取 &i（否则 `subst_induction` 会产出 `0 = x` / `&0` 这类无效 AST）；
+//   * `subst_induction` 对 body 每条 BlockItem 全有或全无成功。
+
+/// peel 驱动：递归 Block，对 For 先试 peel，失败则下钻 body。
+fn peel_block(block: &mut Block) {
+    let mut out = Vec::new();
+    for item in block.items.drain(..) {
+        match item {
+            BlockItem::Stmt(Stmt::For {
+                init,
+                cond,
+                step,
+                mut body,
+                span,
+            }) => {
+                if let Some(peeled) = try_peel_first_for_stmt(
+                    init.as_deref(),
+                    cond.as_deref(),
+                    step.as_deref(),
+                    body.as_ref(),
+                    &span,
+                ) {
+                    out.extend(peeled);
+                    continue;
+                }
+                peel_in_stmt(body.as_mut());
+                out.push(BlockItem::Stmt(Stmt::For {
+                    init,
+                    cond,
+                    step,
+                    body,
+                    span,
+                }));
+            },
+            BlockItem::Stmt(Stmt::Block { mut b, span }) => {
+                peel_block(&mut b);
+                out.push(BlockItem::Stmt(Stmt::Block { b, span }));
+            },
+            other => out.push(other),
+        }
+    }
+    block.items = out;
+}
+
+fn peel_in_stmt(body: &mut Stmt) {
+    if let Stmt::Block { b, .. } = body {
+        peel_block(b);
+    }
+}
+
+/// `cond` 是否为 `ivar < bound`，bound 是不含 ivar 的简单标识符。
+fn peel_cond_is_simple(cond: &Expr, ivar: &str) -> bool {
+    match cond {
+        Expr::Binop {
+            op: BinOp::Lt,
+            l,
+            r,
+            ..
+        } => {
+            let lhs_ok = matches!(l.as_ref(), Expr::Ident { name, .. } if name.name == ivar);
+            let rhs_ok = matches!(r.as_ref(), Expr::Ident { name, .. } if name.name != ivar);
+            lhs_ok && rhs_ok && !crate::semantics::expr_has_side_effects(r)
+        },
+        _ => false,
+    }
+}
+
+/// body 是否写 ivar 或取 &ivar（这两种形态 `subst_induction` 会产出无效 AST）。
+fn peel_body_is_safe(items: &[BlockItem], ivar: &str) -> bool {
+    if !unroll_body_is_safe(items) {
+        return false;
+    }
+    // `subst_induction` 会把 ivar 的每次出现都换成常量；若它出现在赋值左值、
+    // 自增目标或取址操作数上，替换后就是 `0 = x` / `&0` 这类非法 AST。
+    items.iter().all(|it| peel_item_has_no_ivar_write(it, ivar))
+}
+
+fn peel_item_has_no_ivar_write(item: &BlockItem, ivar: &str) -> bool {
+    match item {
+        BlockItem::Stmt(s) => peel_stmt_has_no_ivar_write(s, ivar),
+        BlockItem::Decl(Decl::Var(v)) => v
+            .init
+            .as_ref()
+            .is_none_or(|e| peel_expr_has_no_ivar_write(e, ivar)),
+        _ => true,
+    }
+}
+
+fn peel_stmt_has_no_ivar_write(s: &Stmt, ivar: &str) -> bool {
+    match s {
+        Stmt::Expr { e, .. } => peel_expr_has_no_ivar_write(e, ivar),
+        Stmt::Return { val, .. } => val
+            .as_ref()
+            .is_none_or(|e| peel_expr_has_no_ivar_write(e, ivar)),
+        Stmt::Block { b, .. } => b
+            .items
+            .iter()
+            .all(|it| peel_item_has_no_ivar_write(it, ivar)),
+        Stmt::If {
+            cond, then_, else_, ..
+        } => {
+            peel_expr_has_no_ivar_write(cond, ivar)
+                && peel_stmt_has_no_ivar_write(then_, ivar)
+                && else_
+                    .as_ref()
+                    .is_none_or(|e| peel_stmt_has_no_ivar_write(e, ivar))
+        },
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            init.as_ref()
+                .is_none_or(|i| peel_stmt_has_no_ivar_write(i, ivar))
+                && cond
+                    .as_ref()
+                    .is_none_or(|e| peel_expr_has_no_ivar_write(e, ivar))
+                && step
+                    .as_ref()
+                    .is_none_or(|e| peel_expr_has_no_ivar_write(e, ivar))
+                && peel_stmt_has_no_ivar_write(body, ivar)
+        },
+        Stmt::While { cond, body, .. } | Stmt::Do { cond, body, .. } => {
+            peel_expr_has_no_ivar_write(cond, ivar) && peel_stmt_has_no_ivar_write(body, ivar)
+        },
+        Stmt::Switch { cases, .. } => cases.iter().all(|c| {
+            c.body
+                .items
+                .iter()
+                .all(|it| peel_item_has_no_ivar_write(it, ivar))
+        }),
+        // 其余形态（break/continue/goto/label/asm/EH）已在 `unroll_body_is_safe`
+        // 里拒收；到这里只剩下没有表达式子项的语句。
+        _ => true,
+    }
+}
+
+fn peel_expr_has_no_ivar_write(e: &Expr, ivar: &str) -> bool {
+    let is_ivar = |x: &Expr| matches!(x, Expr::Ident { name, .. } if name.name == ivar);
+    match e {
+        Expr::Assign { l, r, .. } => !is_ivar(l) && peel_expr_has_no_ivar_write(r, ivar),
+        Expr::PreInc { e: x, .. }
+        | Expr::PostInc { e: x, .. }
+        | Expr::PreDec { e: x, .. }
+        | Expr::PostDec { e: x, .. }
+        | Expr::AddrOf { e: x, .. } => !is_ivar(x),
+        Expr::Binop { l, r, .. }
+        | Expr::Comma { l, r, .. }
+        | Expr::Index { arr: l, idx: r, .. } => {
+            peel_expr_has_no_ivar_write(l, ivar) && peel_expr_has_no_ivar_write(r, ivar)
+        },
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            peel_expr_has_no_ivar_write(cond, ivar)
+                && peel_expr_has_no_ivar_write(then_, ivar)
+                && peel_expr_has_no_ivar_write(else_, ivar)
+        },
+        Expr::Unary { e: x, .. }
+        | Expr::Cast { e: x, .. }
+        | Expr::Deref { e: x, .. }
+        | Expr::Real { e: x, .. }
+        | Expr::Imag { e: x, .. }
+        | Expr::Member { expr: x, .. }
+        | Expr::SizeofExpr { e: x, .. }
+        | Expr::AlignofExpr { e: x, .. } => peel_expr_has_no_ivar_write(x, ivar),
+        Expr::Call { callee, args, .. } => {
+            peel_expr_has_no_ivar_write(callee, ivar)
+                && args.iter().all(|a| peel_expr_has_no_ivar_write(a, ivar))
+        },
+        // 未知形态：`subst_induction` 也会拒收，这里放行无所谓。
+        _ => true,
+    }
+}
+
+/// 把 init 里的 `ivar = 0` 改成 `ivar = 1`（只改那个字面量，其余逐字保留）。
+fn set_peel_init_to_one(init: &mut Stmt, ivar: &str) -> bool {
+    match init {
+        Stmt::Expr {
+            e: Expr::Assign { l, r, .. },
+            ..
+        } => {
+            if !matches!(l.as_ref(), Expr::Ident { name, .. } if name.name == ivar) {
+                return false;
+            }
+            match r.as_mut() {
+                Expr::Int { v, .. } if *v == 0 => {
+                    *v = 1;
+                    true
+                },
+                _ => false,
+            }
+        },
+        Stmt::Block { b, .. } if b.items.len() == 1 => match &mut b.items[0] {
+            BlockItem::Decl(Decl::Var(v)) if v.name.name == ivar => match v.init.as_mut() {
+                Some(Expr::Int { v, .. }) if *v == 0 => {
+                    *v = 1;
+                    true
+                },
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// 尝试把 `for (i = 0; i < bound; i++) BODY` 剥出第一轮。
+fn try_peel_first_for_stmt(
+    init: Option<&Stmt>,
+    cond: Option<&Expr>,
+    step: Option<&Expr>,
+    body: &Stmt,
+    for_span: &Span,
+) -> Option<Vec<BlockItem>> {
+    let ivar = init_stmt_var(init?)?;
+    if !is_inc_step(step?, &ivar) {
+        return None;
+    }
+    let cond = cond?;
+    if !peel_cond_is_simple(cond, &ivar) {
+        return None;
+    }
+    let body_items = loop_body_items(body)?;
+    if !peel_body_is_safe(&body_items, &ivar) {
+        return None;
+    }
+
+    // 守卫：cond 代入 i=0 → `0 < bound`。
+    let mut guard_cond = cond.clone();
+    if !rewrite_expr_ivars(&mut guard_cond, &ivar, 0) {
+        return None;
+    }
+    // 首轮体：subst_induction 全有或全无。
+    let mut prologue_items = Vec::with_capacity(body_items.len());
+    for bi in &body_items {
+        prologue_items.push(subst_induction(bi, &ivar, 0)?);
+    }
+    let guard = Stmt::If {
+        cond: guard_cond,
+        then_: Box::new(Stmt::Block {
+            b: Block {
+                items: prologue_items,
+                span: for_span.clone(),
+            },
+            span: for_span.clone(),
+        }),
+        else_: None,
+        span: for_span.clone(),
+    };
+
+    // 残余循环：原样克隆，只把 init 的 0 改成 1。
+    let mut residual_init = init?.clone();
+    if !set_peel_init_to_one(&mut residual_init, &ivar) {
+        return None;
+    }
+    let residual = Stmt::For {
+        init: Some(Box::new(residual_init)),
+        cond: Some(Box::new(cond.clone())),
+        step: Some(Box::new(step?.clone())),
+        body: Box::new(body.clone()),
+        span: for_span.clone(),
+    };
+
+    Some(vec![BlockItem::Stmt(guard), BlockItem::Stmt(residual)])
 }
 
 fn loop_body_items(body: &Stmt) -> Option<Vec<BlockItem>> {
@@ -2243,9 +2575,17 @@ fn build_blocked_nest(
 
 // 自动并行化标注
 
-/// 检测可并行化的 for 循环并添加 `#pragma omp simd` 标注。
-/// 通过插入注释式标注 (asm volatile) 告知后端。
-fn parallelize_block(block: &mut Block) {
+/// 检测可并行化的 for 循环，并在**该目标能编码它**时插入 `#pragma omp simd` 标注。
+///
+/// 这条 `asm volatile` 是一个「注释式标注」：没有任何 pass 消费它，x86_64 的汇编器
+/// 会静默丢弃（产物里连一行都没有）。但它并非无副作用 —— 它带 `volatile`，会让后续
+/// SSA 通道跳过该函数。曾经试过直接删掉插入，`ssa_pipe_reduction` 夹具在 `-O3`
+/// 立刻暴露出 `red8_scaled=70`（gcc 是 56）的误编译：也就是说这条标注一直在**掩盖**
+/// 某个 SSA 误编译。所以本轮**不动 x86_64 的产物**，只把它按目标能力关掉：
+/// 非 x86_64 后端把 `#pragma omp simd` 当未知助记符，直接报 `E0311`
+/// （实测 `--target aarch64-linux-gnu -O3` 对任何常量上界循环都编不过）。
+/// 掩盖的那个 SSA 缺陷另行立账，不在这里顺手打开。
+fn parallelize_block(block: &mut Block, emit_marker: bool) {
     let mut out = Vec::new();
     for item in block.items.drain(..) {
         match item {
@@ -2256,7 +2596,7 @@ fn parallelize_block(block: &mut Block) {
                 body,
                 span,
             }) => {
-                if is_parallelizable_for(&init, &cond, &step, &body) {
+                if emit_marker && is_parallelizable_for(&init, &cond, &step, &body) {
                     // 插入并行化标注: asm volatile("#pragma omp simd")
                     out.push(BlockItem::Stmt(Stmt::Expr {
                         e: Expr::AsmExpr {
@@ -2286,7 +2626,7 @@ fn parallelize_block(block: &mut Block) {
                 }));
             },
             BlockItem::Stmt(Stmt::Block { mut b, span }) => {
-                parallelize_block(&mut b);
+                parallelize_block(&mut b, emit_marker);
                 out.push(BlockItem::Stmt(Stmt::Block { b, span }));
             },
             other => out.push(other),
@@ -2956,6 +3296,39 @@ mod tile_equiv_tests {
         let mut ctr = 0u32;
         tile_block(&mut body, 4, &mut ctr);
         assert_eq!(ctr, 1, "被更内层循环屏蔽的 `break` 不构成拒绝理由 (否则闸门一刀切)");
+    }
+
+    /// 外置归纳变量不得展开：展开后必须补写 `i = trip`，而那条补写是 SSA 里的
+    /// 无读者存储，寄存器分配会把它分到 `return` 仍在读的活跃变量同一个家
+    /// （实测 `for (i=0;i<4;i++){...} return s+n;` 在 -O3 得 11 而不是 53）。
+    /// 原循环自己会 `i++`，保持不展开即可（execute/20050502-2.c 的 `x[i+i]`）。
+    #[test]
+    fn unroll_skips_extra_scope_induction() {
+        let mut body = body_of_src("int f(char *x){int i;for(i=0;i<2;i++);x[i+i]=0;return 0;}\n");
+        unroll_block(&mut body, 4);
+        let dump = format!("{:?}", body);
+        assert!(dump.contains("For {"), "外置归纳变量的循环不应展开: {dump}");
+    }
+
+    /// 归纳变量在 for 头里声明时照常展开（作用域随循环结束，无终值问题）。
+    #[test]
+    fn unroll_keeps_for_scoped_induction() {
+        let mut body =
+            body_of_src("int f(const int *p){int s=0;for(int i=0;i<4;i++)s+=p[i];return s;}\n");
+        unroll_block(&mut body, 4);
+        let dump = format!("{:?}", body);
+        assert!(!dump.contains("For {"), "for 头内声明归纳变量的循环应展开: {dump}");
+    }
+
+    /// 体内写归纳变量时不得展开：`subst_induction` 会把左值也换成常量
+    /// （`i = 5` → `5 = 5`）。
+    #[test]
+    fn unroll_refuses_body_write_to_induction() {
+        let src = "int f(void){int i,s=0;for(i=0;i<2;i++){s+=10;i=5;}return s;}\n";
+        let mut body = body_of_src(src);
+        let before = format!("{:?}", body);
+        unroll_block(&mut body, 4);
+        assert_eq!(format!("{:?}", body), before, "体内写归纳变量时不得展开");
     }
 
     /// 从源码取函数体 (与 [`nest_body`] 同一路线, 但参数化以便逐形态验证)。

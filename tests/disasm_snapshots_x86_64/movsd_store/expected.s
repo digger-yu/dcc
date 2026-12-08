@@ -3,7 +3,7 @@ push %r13
 mov %rsp,%r13
 sub $0x30,%rsp
 mov %rbx,-0x8(%r13)
-mov %rdi,%rbx
+mov %edi,%ebx
 movsd %xmm0,-0x20(%r13)
 lea 0x0(%rip),%rax
 push %rax
@@ -26,7 +26,7 @@ push %r13
 mov %rsp,%r13
 sub $0x30,%rsp
 mov %rbx,-0x8(%r13)
-mov %rdi,%rbx
+mov %edi,%ebx
 movslq %ebx,%rcx
 lea 0x0(%rip),%r11
 movsd (%r11,%rcx,8),%xmm0

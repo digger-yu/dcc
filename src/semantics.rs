@@ -523,7 +523,7 @@ fn lvalue_address<R: ObjectResolver>(resolver: &R, expr: &Expr) -> AddressDescri
             // / `*` 套成员, 但 C++ native 把 lvalue→rvalue 统一降级成
             // `Deref(AddrOf(x))` 链, 于是 `(*pp)[i]` 变成 `Deref(Deref(AddrOf(pp)))`、
             // `hp->p` 变成 `Member(Deref(AddrOf(hp)))` —— 少一次加载就是拿「存放
-            // 指针的位置」当指针用 (§0.3 D80 的 C++ 面)。
+            // 指针的位置」当指针用 (D80 的 C++ 面)。
             let ptr_addr = value_address(resolver, e);
             AddressDescriptor {
                 base: AddressBase::ExprAddr {
@@ -695,7 +695,7 @@ fn address_from_storage(storage: StorageInfo, ty: &Type, name: &str) -> AddressD
     }
 }
 
-/// 「取 `expr` 的值」的地址描述符 —— §0.3 D80 的单一真源。
+/// 「取 `expr` 的值」的地址描述符 —— D80 的单一真源。
 ///
 /// [`lvalue_address`] 回答的是「访问 `expr` 所代表的那个对象时基址从哪里来」:
 /// 标量 / 指针走 [`address_from_storage`] 的 `StackSlotLoad` /

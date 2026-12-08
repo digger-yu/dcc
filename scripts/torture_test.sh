@@ -9,7 +9,22 @@
 #   TORTURE_DIR  — torture suite 根目录 (默认: tests/gcc-torture)
 #   JOBS         — 并行度 (默认: nproc)
 #   VERBOSE      — 非空时输出每个测试的详细结果
+#   LEVELS       — 要覆盖的优化档位（默认 "0 1 2 3"；原先只跑默认 -O0）
 set -euo pipefail
+
+# 四档全测：脚本自我 re-exec，每个档位跑一遍完整语料。
+# `TORTURE_LEVEL` 是内部变量，用户设 LEVELS 即可；这样不用把每个测试函数都套一层循环。
+#
+# 某档失败**不中断**后面的档位（实测代价：O2 有已知失败时若 `|| exit`，O3 根本不会跑，
+# 而「四档都测」的判据却看起来已经执行过）。最终退出码汇总：任一档红即非零。
+if [[ -z "${TORTURE_LEVEL:-}" ]]; then
+    overall=0
+    for L in ${LEVELS:-0 1 2 3}; do
+        echo "===== torture -O$L ====="
+        TORTURE_LEVEL="$L" bash "$0" "$@" || overall=1
+    done
+    exit "$overall"
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -57,6 +72,17 @@ should_skip() {
         fi
     done
     return 1
+}
+
+# 用例自己声明的档位跳过：`{ dg-skip-if "…" { *-*-* } "-O1" "" }` 的语义是
+# 「当前编译选项匹配 "-O1" 时跳过」——这不是「为了让门禁变绿而加的条目」，而是
+# testsuite 的判据本身（execute/20030216-1.c 顶部写明「requires constant
+# propagation … only guaranteed at -O2 and higher. Do not run at -O1」）。
+# 只认选项段里**带引号的完整档位 token**，避免把 `"-O1"` 之外的说明文字算进来。
+dg_skip_if_level() {
+    local src="$1"
+    local lvl="-O${TORTURE_LEVEL:-0}"
+    grep -F 'dg-skip-if' "$src" 2>/dev/null | grep -qF "\"$lvl\""
 }
 
 # 取该用例 `{ dg-do <kind> { target <expr> } }` 里的 target 表达式（没有就是空）。
@@ -195,7 +221,11 @@ extract_dg_options() {
                 ;;
         esac
     done
-    echo "$filtered"
+    # 显式附加本轮档位：dg-options 白名单过去会吞掉 `-O*`，导致 torture 永远只跑 -O0。
+    # 直接调用本函数的下游（`torture_gate.sh` / CI）不经过上面的 re-exec 循环，
+    # 因此 `TORTURE_LEVEL` 为空时按 -O0 走 —— 不能让空串拼成裸 `-O`（那是 O1），
+    # 否则门禁口径会跟着环境变量悄悄漂移。
+    echo "$filtered -O${TORTURE_LEVEL:-0}"
 }
 export -f extract_dg_options
 
@@ -315,7 +345,7 @@ run_suite() {
     while IFS= read -r src; do
         local name
         name="${src##*/}"
-        if should_skip "$name" \
+        if should_skip "$name" || dg_skip_if_level "$src" \
             || { [[ -n "${ext_include_tests[$src]:-}" ]] && sibling_include_missing "$src"; }; then
             skip=$((skip + 1))
             continue

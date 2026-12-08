@@ -6,9 +6,9 @@ mov %rbx,-0x8(%r13)
 mov %r12,-0x10(%r13)
 mov %r14,-0x18(%r13)
 mov %r15,-0x20(%r13)
-mov %rdi,%r14
-mov %rsi,%rbx
-mov %rdx,%r12
+mov %edi,%r14d
+mov %esi,%ebx
+mov %edx,%r12d
 movslq %r14d,%rax
 mov %rax,-0x28(%r13)
 movslq %ebx,%r8
@@ -63,15 +63,14 @@ mov -0x20(%r13),%r15
 add $0x50,%rsp
 pop %r13
 ret
-<nop padding>
 arith_unsigned:
 push %r13
 mov %rsp,%r13
 sub $0x40,%rsp
 mov %rbx,-0x8(%r13)
 mov %r12,-0x10(%r13)
-mov %rdi,%rbx
-mov %rsi,%r12
+mov %edi,%ebx
+mov %esi,%r12d
 mov %rbx,%rax
 shl $0x4,%rax
 mov %eax,%eax

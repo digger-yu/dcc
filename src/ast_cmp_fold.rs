@@ -278,6 +278,153 @@ fn rel_key(e: &Expr, volatiles: &HashSet<String>, strict_overflow: bool) -> Opti
     })
 }
 
+/// 同一线性型下两条关系在 `&&` / `||` 里是否恒假 / 恒真。
+///
+/// 只认 `terms` 完全相同的一对（`Le/Ge` 的取向已在 [`rel_key`] 里统一成首项系数
+/// 为正，所以两式可以直接比较 `bound`）：
+///   * `Eq` 与 `Ne` 互为补集 ⇒ `&&` 恒假、`||` 恒真；
+///   * `Le(T,lb)` 与 `Ge(T,gb)`：交集非空 ⇔ `gb <= lb`（`&&` 恒假当且仅当不满足）；
+///     并集覆盖全体 ⇔ `gb <= lb + 1`（`||` 恒真当且仅当满足）。
+/// 其它组合（同向比较、不同线性型）没有恒定结论。
+fn rel_pair_constant(a: &RelKey, b: &RelKey, and: bool) -> Option<bool> {
+    if a.terms != b.terms {
+        return None;
+    }
+    let le_ge = |le: &RelKey, ge: &RelKey| -> Option<bool> {
+        if and {
+            // 交集为空 ⇔ `gb > lb` ⇒ `&&` 恒假；非空只说明「两者可同时成立」，
+            // 不说明恒真（`(x<=y) && (x>=y)` 就是 `x==y`）。
+            (ge.bound > le.bound).then_some(false)
+        } else {
+            // 并集覆盖全体 ⇔ `gb <= lb + 1` ⇒ `||` 恒真；否则仍可能漏掉中间值。
+            (ge.bound <= le.bound.saturating_add(1)).then_some(true)
+        }
+    };
+    match (a.kind, b.kind) {
+        (RelKind::Eq, RelKind::Ne) | (RelKind::Ne, RelKind::Eq) => Some(!and),
+        (RelKind::Le, RelKind::Ge) => le_ge(a, b),
+        (RelKind::Ge, RelKind::Le) => le_ge(b, a),
+        _ => None,
+    }
+}
+
+// `x <= 0 || (unsigned long)(unsigned)(x - 1) < UINT_MAX` 恒真
+//
+// 为什么单列一条（GCC 的 `fold-const`/VRP 都会折，execute/20041114-1.c 的判据）：
+// 对 `int` 型 `x`，`(unsigned)(x - 1)` 只在 `x == 0` 时等于 `UINT_MAX`（模 2^32 的
+// 双射）；`x == 0` 被左半边 `x <= 0` 覆盖，而 `x >= 1` 时 `x - 1` 落在
+// `[0, INT_MAX - 1]`，`< UINT_MAX` 恒成立。两个方向都不需要「有符号不溢出」假设
+// （`x == INT_MIN` 时左半边已经为真），所以 wrapping 语义下同样成立。
+//
+// 边界刻意收窄：变量必须是 `int`（与 `unsigned` 同宽；`long` 在 `x == 2^32` 处是
+// 反例）、`x - 1` 必须就是同一个非 volatile 变量、外层必须是 `||`。
+
+/// `x <= 0` / `x < 1`（`x` 为非 volatile 的 `int` 变量）⇒ `x` 的名字。
+fn nonpos_int_var<'a>(e: &'a Expr, volatiles: &HashSet<String>) -> Option<&'a str> {
+    let Expr::Binop { op, l, r, .. } = e else {
+        return None;
+    };
+    let Expr::Ident {
+        name,
+        ty: Type::Int,
+        ..
+    } = l.as_ref()
+    else {
+        return None;
+    };
+    let Expr::Int {
+        v, ty: Type::Int, ..
+    } = r.as_ref()
+    else {
+        return None;
+    };
+    let ok = match op {
+        BinOp::Le => *v == 0,
+        BinOp::Lt => *v == 1,
+        _ => false,
+    };
+    if !ok || volatiles.contains(name.name.as_str()) {
+        return None;
+    }
+    Some(name.name.as_str())
+}
+
+/// `(unsigned long)(unsigned)(x - 1) < UINT_MAX`（`x` 为非 volatile 的 `int`）⇒ `x` 的名字。
+///
+/// 右操作数常写成 `UINT_MAX` 宏展开 `(2147483647 * 2U + 1U)`，本 pass 跑在
+/// `fold_constants` **之前**，所以这里按常量表达式求值（而不是只认字面量）。
+fn unsigned_sub_one_below_uint_max<'a>(
+    e: &'a Expr,
+    volatiles: &HashSet<String>,
+) -> Option<&'a str> {
+    let Expr::Binop {
+        op: BinOp::Lt,
+        l,
+        r,
+        ..
+    } = e
+    else {
+        return None;
+    };
+    if !matches!(r.ty(), Type::UInt) || !matches!(crate::const_eval::eval(r), Ok(4294967295)) {
+        return None;
+    }
+    let Expr::Cast {
+        ty: Type::ULong,
+        e: a,
+        ..
+    } = l.as_ref()
+    else {
+        return None;
+    };
+    let Expr::Cast {
+        ty: Type::UInt,
+        e: b,
+        ..
+    } = a.as_ref()
+    else {
+        return None;
+    };
+    let Expr::Binop {
+        op: BinOp::Sub,
+        l: x,
+        r: one,
+        ..
+    } = b.as_ref()
+    else {
+        return None;
+    };
+    if !matches!(one.as_ref(), Expr::Int { v: 1, .. }) {
+        return None;
+    }
+    let Expr::Ident {
+        name,
+        ty: Type::Int,
+        ..
+    } = x.as_ref()
+    else {
+        return None;
+    };
+    if volatiles.contains(name.name.as_str()) {
+        return None;
+    }
+    Some(name.name.as_str())
+}
+
+/// `x <= 0 || (unsigned long)(unsigned)(x - 1) < UINT_MAX`（`||` 两个书写顺序都认）。
+fn le_zero_or_unsigned_wrap_tautology(l: &Expr, r: &Expr, volatiles: &HashSet<String>) -> bool {
+    for (a, b) in [(l, r), (r, l)] {
+        if let (Some(x), Some(y)) =
+            (nonpos_int_var(a, volatiles), unsigned_sub_one_below_uint_max(b, volatiles))
+        {
+            if x == y {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // 指针地址恒等式
 
 /// 指针或（会退化的）数组类型的比较可以走地址恒等折叠。
@@ -787,6 +934,24 @@ fn fold_expr(e: &mut Expr, volatiles: &HashSet<String>, so: bool) {
                     addr_cmp(l, r, volatiles).map(|same| (i128::from(same == is_eq), span.clone()))
                 },
             }
+        } else if *op == BinOp::AndAnd || *op == BinOp::OrOr {
+            // 复合比较恒等式：`(x==y) && (x!=y)`、`(x<y) || (x>=y)` 一族。
+            // `rel_key` 只接受无副作用的线性型操作数，所以短路求值的副作用账不必
+            // 另算（有副作用的那一侧根本进不来）。
+            match (rel_key(l, volatiles, so), rel_key(r, volatiles, so)) {
+                (Some(a), Some(b)) => rel_pair_constant(&a, &b, *op == BinOp::AndAnd)
+                    .map(|v| (i128::from(v), span.clone())),
+                _ => {
+                    // `x <= 0 || (unsigned long)(unsigned)(x - 1) < UINT_MAX`
+                    // 恒真（execute/20041114-1.c 的判据）。两侧都是无副作用
+                    // 的纯读/算术，短路顺序无关紧要。
+                    if *op == BinOp::OrOr && le_zero_or_unsigned_wrap_tautology(l, r, volatiles) {
+                        Some((1, span.clone()))
+                    } else {
+                        None
+                    }
+                },
+            }
         } else {
             None
         }
@@ -903,6 +1068,68 @@ mod tests {
     fn ordering_not_folded_without_strict_overflow() {
         let e = fold_src("int f(int a, int b) { return (a - 1 < b) != (a <= b); }", false);
         assert!(matches!(e, Expr::Binop { op: BinOp::Ne, .. }), "got {e:?}");
+    }
+
+    #[test]
+    fn folds_le_zero_or_unsigned_wrap_tautology() {
+        // execute/20041114-1.c 的判据；`||` 两种书写顺序都要折。
+        for src in [
+            "int f(int x) { return x <= 0 || ((unsigned long)(unsigned)(x - 1) < 4294967295u); }",
+            "int f(int x) { return ((unsigned long)(unsigned)(x - 1) < 4294967295u) || x <= 0; }",
+            "int f(int x) { return x < 1 || ((unsigned long)(unsigned)(x - 1) < 4294967295u); }",
+            // `UINT_MAX` 的宏展开（本 pass 跑在 fold_constants 之前）。
+            "int f(int x) { return x <= 0 || ((unsigned long)(unsigned)(x - 1) < (2147483647 * 2U + 1U)); }",
+        ] {
+            assert_int(&fold_src(src, true), 1);
+            assert_int(&fold_src(src, false), 1);
+        }
+    }
+
+    #[test]
+    fn keeps_unsigned_wrap_tautology_when_width_or_volatility_differs() {
+        for src in [
+            // `long` 在 `x == 2^32` 处是反例（`(unsigned)(x-1) == UINT_MAX` 而 `x > 0`）。
+            "int f(long x) { return x <= 0 || ((unsigned long)(unsigned)(x - 1) < 4294967295u); }",
+            // volatile 读是可观察效果，不能折掉。
+            "volatile int vx; int f(void) { return vx <= 0 || ((unsigned long)(unsigned)(vx - 1) < 4294967295u); }",
+            // 两个比较不是同一个变量。
+            "int f(int x, int y) { return x <= 0 || ((unsigned long)(unsigned)(y - 1) < 4294967295u); }",
+        ] {
+            let e = fold_src(src, true);
+            assert!(matches!(e, Expr::Binop { op: BinOp::OrOr, .. }), "got {e:?}");
+        }
+    }
+
+    #[test]
+    fn composite_comparison_folding_is_sound() {
+        // 恒真：互补的一对，或上下界相接覆盖全整数轴。
+        for (src, want) in [
+            ("int f(int a,int b){ return (a==b) || (a!=b); }", 1),
+            ("int f(int a,int b){ return (a<=b) || (a>b); }", 1),
+            ("int f(int a,int b){ return (a<b) && (a>=b); }", 0),
+            ("int f(int a,int b){ return (a==b) && (a!=b); }", 0),
+        ] {
+            assert_int(&fold_src(src, true), want);
+        }
+        // 不能折：交集非空只说明可同时成立（`(a<=b)&&(a>=b)` 是 `a==b`），
+        // 并集有缺口同理（`(a<b)||(a>b)` 是 `a!=b`）。
+        for src in [
+            "int f(int a,int b){ return (a<=b) && (a>=b); }",
+            "int f(int a,int b){ return (a<b) || (a>b); }",
+            "int f(int a,int b){ return (a<=b) && (a<b); }",
+        ] {
+            let e = fold_src(src, true);
+            assert!(
+                matches!(
+                    e,
+                    Expr::Binop {
+                        op: BinOp::AndAnd | BinOp::OrOr,
+                        ..
+                    }
+                ),
+                "got {e:?}"
+            );
+        }
     }
 
     #[test]

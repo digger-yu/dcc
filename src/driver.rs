@@ -1105,6 +1105,16 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
         cfg.strict_overflow,
         cfg.pic,
         cfg.m16,
+        // 非 x86_64 后端只有栈变量模型：分配器给出 `Reg` 家会被
+        // `check_program_homes` 判成 E1130（实测 `--target aarch64 -O2` 对任何
+        // 拿到家的函数都编不过），所以这里按后端能力面传。
+        matches!(
+            crate::codegen::shared::homes::home_support(cfg.target.arch),
+            crate::codegen::shared::homes::HomeSupport::StackAndRegister
+        ),
+        // 注释式 `#pragma omp simd` 只有 x86_64 的汇编器会当注释吞掉（见
+        // `loop_opt::parallelize_block`）。
+        cfg.target.arch == crate::cli::Arch::X86_64,
     );
     phase("opt-passes");
     // sanitizer 插桩（AST 层）：必须排在 AST/SSA 优化**之后**。
@@ -2359,8 +2369,7 @@ fn bmf_search_dirs(cfg: &Config, input: &std::path::Path) -> Vec<PathBuf> {
 /// `.c`, 再 `Command::new($CC 或 "cc")` 交**宿主编译器**编成 `.o` (宿主 cc 非 0
 /// 退出时报 E0504 `C++ legacy backend host-cc failed`)。那等于"用 gcc 编译 dcc 的
 /// C++ 产物", 因此此前所有"legacy 编过"的证据都不构成后端能力
-/// (原收敛方案 §0.3 D1 / §3 Step 2，该文档已退役；结论见
-/// `docs/cpp_native_gcc_ledger_local.md` 的 D1)。
+/// (D1、Step 2；结论见 `docs/cpp_native_gcc_ledger_local.md` 的 D1)。
 ///
 /// 现在的分工:
 /// - 宿主 cc 调用、临时 `.c` 落地、`E0504`/`E0503`/`E0202` 那套代码整体删除,
@@ -2700,6 +2709,12 @@ fn emit_native_program(
         cfg.strict_overflow,
         cfg.pic,
         cfg.m16,
+        // 同 C 路径：只有认寄存器家的后端才跑分配（理由见那条调用点的注释）。
+        matches!(
+            crate::codegen::shared::homes::home_support(cfg.target.arch),
+            crate::codegen::shared::homes::HomeSupport::StackAndRegister
+        ),
+        cfg.target.arch == crate::cli::Arch::X86_64,
     );
     // C++ native 专有：vague（weak）定义在 C 里被 `drop_unused_static_inline_defs`
     // 一律放行，C++ 的 inline/模板副本因此全量发射。此 pass 只在这条路径调用，

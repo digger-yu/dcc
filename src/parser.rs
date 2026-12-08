@@ -980,7 +980,14 @@ pub struct Parser<'a> {
     // 🔴 `D1007`：`(name(params)` 那一臂留下**未闭合的组**那一枚 `(` ⇒ 参数表交回后由它决定
     // 眼前那枚 `)` 属不属于 declarator（属 ⇒ 收下，后面就能看见 `{`）。
     d1007_group_paren: bool,
-    in_switch_depth: u32,        // switch 嵌套深度 (>0 表示在 switch 体内)
+    in_switch_depth: u32, // switch 嵌套深度 (>0 表示在 switch 体内)
+    // 循环嵌套深度 (>0 表示在 while/do/for 体内)。`break` 在 switch 里合法、`continue`
+    // 只认循环，所以两枚语句各看一个深度：break = loop+switch，continue = loop。
+    in_loop_depth: u32,
+    // 本条声明开始时的 error 计数。赋值的 `ic_assign`/`ic_init` 判据据此让位：
+    // 说明符或声明符自己已经报过错（如 `typeof(int *) __auto_type x = 1;` 的
+    // «two or more data types»）时，宿主 gcc 不再叠类别转换那一句。
+    d1005_decl_err_mark: usize,
     block_ended_with_case: bool, // parse_block 是否因 case/default 而终止
     pending_close_brace: u32,    // 未消费的内层 '}' 计数 (Duff's device)
     // 仍打开的 Duff's device 内层块的遮蔽改名映射栈 (与 pending_close_brace
@@ -1172,6 +1179,8 @@ impl<'a> Parser<'a> {
             parse_depth: 0,
             paren_decl_ty: None,
             in_switch_depth: 0,
+            in_loop_depth: 0,
+            d1005_decl_err_mark: 0,
             block_ended_with_case: false,
             pending_close_brace: 0,
             duff_shadow_stack: Vec::new(),
@@ -3844,7 +3853,7 @@ impl<'a> Parser<'a> {
 
     fn call_result_type(&self, callee: &Expr) -> Type {
         // 内置调用的返回类型宽度记账: 唯一真源是 `src/cpp/builtin_symbols.rs`
-        // (方案 §0.3 D3 —— 原先这里是一份按名字枚举的巨型 match, 与 C++ 侧的内置
+        // (D3 —— 原先这里是一份按名字枚举的巨型 match, 与 C++ 侧的内置
         // 原型表各写一遍且无交叉校验)。表答不了才落到下面的特判。
         if let Expr::Ident { name, .. } = callee {
             if let Some(ty) = crate::cpp::builtin_symbols::c_call_result_type(&name.name) {
@@ -5397,8 +5406,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_decl_body(&mut self) -> Option<Vec<Decl>> {
-        // D679: 一条声明 = 一枚新的声明说明符序列 ⇒ 相容表从零记起。
+        // 一条声明 = 一枚新的声明说明符序列 ⇒ 相容表从零记起。
         self.begin_specifier_run();
+        // 赋值的 `ic_assign`/`ic_init` 让位基线：本条声明此前是否已经报过错。
+        self.d1005_decl_err_mark = self.d1005_err_count();
         // __GIMPLE: GCC 内部 IR 语法，跳过整个函数声明
         // 检测: 如果当前声明包含 __GIMPLE, 跳过到函数体结束
         if self.cur.kind == TokKind::Ident && self.cur.text == "__GIMPLE" {
@@ -7940,6 +7951,20 @@ impl<'a> Parser<'a> {
                 let init = self.parse_expr_bp(2)?;
                 // `D730`：整枚初值是复合字面量 ⇒ 换成它带的那一枚初始化列。
                 let init = Self::d730_unwrap_direct_compound_lit(init, &ty, auto_owned);
+                // 标量/聚合初值的隐式类别转换：`int i = s;`（聚合→标量）、`int i = p;`
+                // 此前一律 rc=0 落产物。花括号初始化器（`{…}`）走元素逐个判的既有通道，
+                // 数组/函数类型（`char s[] = "x"`、`int a[3] = {…}`）也有各自的规则 ⇒ 都跳过。
+                if !auto_owned
+                    && !matches!(init, Expr::InitList { .. } | Expr::CompoundLit { .. })
+                    && !matches!(ty, Type::Array(..) | Type::Func(..))
+                {
+                    self.d1005_ask_assign(
+                        &ty,
+                        &init,
+                        true,
+                        self.d1005_err_count() > self.d1005_decl_err_mark,
+                    );
+                }
                 // const 局部的常量初值登记（_Static_assert 用），口径见前一个声明点。
                 if let Some(q) = decl_q {
                     self.register_const_value(&name_for_decl.name, q, &init);
@@ -15100,7 +15125,7 @@ impl<'a> Parser<'a> {
                     }
                 },
                 // SysV AMD64 va_list: 结构体名 / 四个字段 / 偏移的唯一真源是
-                // `src/cpp/va_list_abi_contract.rs` (方案 §0.3 D3: 原先这里手抄一份
+                // `src/cpp/va_list_abi_contract.rs` (D3: 原先这里手抄一份
                 // 与 C++ 内置符号表并存的形状)。C ABI 中它是单元素数组 —— 数组类型
                 // 使其在函数传参时自动退化为指针, `va_start` 时又是 24 字节对象。
                 TokKind::Ident
@@ -16758,6 +16783,25 @@ impl<'a> Parser<'a> {
         ty
     }
 
+    /// 在声明符类型的**最内层返回位置**把 `spec` 换成 `new_ret`。
+    ///
+    /// 用在 `void (*(*f)(A))(B)` 这一形：C 的声明符语义是「后缀先作用于基类型」，
+    /// 外层 `(B)` 与同层 `*` 构成的是**返回类型** Ptr(Func(B→spec))，而不是最外层
+    /// 的形参表。递归解析内层 `(*f)(A)` 时已把 A 接好，这里只需把深处那枚 spec
+    /// 换掉。找不到 spec（古怪嵌套）返回 false，调用方退回旧构造。
+    fn d1005_swap_decl_ret(ty: &mut Type, spec: &Type, new_ret: &Type) -> bool {
+        if *ty == *spec {
+            *ty = new_ret.clone();
+            return true;
+        }
+        match ty {
+            Type::Func(ret, _) => Self::d1005_swap_decl_ret(&mut ret.base, spec, new_ret),
+            Type::Ptr(inner) => Self::d1005_swap_decl_ret(&mut inner.base, spec, new_ret),
+            Type::Array(elem, _) => Self::d1005_swap_decl_ret(&mut elem.base, spec, new_ret),
+            _ => false,
+        }
+    }
+
     fn parse_field_declarator(&mut self, spec: Type) -> (Type, String) {
         // 声明符整体被额外括号包裹 (C11 6.7.6 允许任意层 `( declarator )`):
         //   void ((*build_x_init)(struct a *, struct b *));
@@ -16833,16 +16877,39 @@ impl<'a> Parser<'a> {
                         self.advance();
                     }
                     // 内层返回类型就是 inner_ty (Ptr(Func(...)) 即函数指针)
-                    let func_ty = Type::Func(
-                        TyBox::new(inner_ty.clone().into()),
+                    //
+                    // 但**外层后缀 (B) 落在递归结果最内层的返回类型上**，不是最外层的
+                    // 形参表：`void (*(*f)(A))(B)` 里 f 是
+                    //   Ptr(Func(params=A, ret=Ptr(Func(params=B, ret=void))))
+                    // 递归已经把 (A) 接到 spec 上（inner_ty = Ptr(Func(ret=spec, params=A))），
+                    // 所以这里把 inner_ty 深处那枚 spec 换成 Ptr^ptr_depth(Func(spec, B))。
+                    // 旧写法 `Func(inner_ty, B)` + 外层再包 ptr_depth 颗 `*` 把两级签名
+                    // 对调成了 Ptr(Func(params=B, ret=Ptr(Func(params=A, ret=void))))，
+                    // 于是 `pVfs->xDlSym(p,h,s)` 的结果被算成被调者自身类型
+                    // （sqlite3.c:27932 的 E1207 误报根因）。
+                    let mut new_ret = Type::Func(
+                        TyBox::new(spec.clone().into()),
                         params.iter().map(|p| p.ty.clone().into()).collect(),
                     );
-                    // 按 ptr_depth 包裹指针
-                    let mut wrapped: Type = func_ty;
                     for _ in 0..ptr_depth {
-                        wrapped = Type::Ptr(TyBox::new(wrapped.into()));
+                        new_ret = Type::Ptr(TyBox::new(new_ret.into()));
                     }
-                    wrapped
+                    let mut patched = inner_ty.clone();
+                    if Self::d1005_swap_decl_ret(&mut patched, &spec, &new_ret) {
+                        patched
+                    } else {
+                        // 结构不认识（如多层嵌套后 spec 不在返回位置）⇒ 保持旧构造，
+                        // 宁可维持既有行为也不吞掉类型。
+                        let func_ty = Type::Func(
+                            TyBox::new(inner_ty.clone().into()),
+                            params.iter().map(|p| p.ty.clone().into()).collect(),
+                        );
+                        let mut wrapped: Type = func_ty;
+                        for _ in 0..ptr_depth {
+                            wrapped = Type::Ptr(TyBox::new(wrapped.into()));
+                        }
+                        wrapped
+                    }
                 } else {
                     let mut wrapped: Type = inner_ty;
                     for _ in 1..ptr_depth {
@@ -19853,15 +19920,22 @@ impl<'a> Parser<'a> {
                 if !self.expect(TokKind::RParen, "')'") {
                     return None;
                 }
+                // 循环深度在这里加/减：`break`/`continue` 的判据只有这一个来源。
+                self.in_loop_depth += 1;
+                let body = self.parse_stmt();
+                self.in_loop_depth -= 1;
                 Some(Stmt::While {
                     cond,
-                    body: Box::new(self.parse_stmt()?),
+                    body: Box::new(body?),
                     span: sp,
                 })
             },
             TokKind::KwDo => {
                 self.advance();
-                let body = Box::new(self.parse_stmt()?);
+                self.in_loop_depth += 1;
+                let do_body = self.parse_stmt();
+                self.in_loop_depth -= 1;
+                let body = Box::new(do_body?);
                 if !self.expect(TokKind::KwWhile, "'while'") {
                     return None;
                 }
@@ -19995,7 +20069,10 @@ impl<'a> Parser<'a> {
                     self.locals.pop_scope();
                     return None;
                 }
-                let mut body = Box::new(self.parse_stmt()?);
+                self.in_loop_depth += 1;
+                let for_body = self.parse_stmt();
+                self.in_loop_depth -= 1;
+                let mut body = Box::new(for_body?);
                 self.locals.pop_scope();
                 if !init_shadow.is_empty() {
                     if let Some(e) = cond.as_mut() {
@@ -20015,6 +20092,16 @@ impl<'a> Parser<'a> {
                 })
             },
             TokKind::KwBreak => {
+                // gcc `break statement not within loop or switch`（落点是 `break` 关键字
+                // 自己）。switch 里合法 ⇒ 判据是「循环深度 + switch 深度」。
+                if self.in_loop_depth == 0 && self.in_switch_depth == 0 {
+                    let at = self.cur.span.clone();
+                    self.diags.push(Diagnostic::err(
+                        "E1209",
+                        "break statement not within loop or switch",
+                        at,
+                    ));
+                }
                 self.advance();
                 if !self.expect(TokKind::Semi, "';'") {
                     return None;
@@ -20022,6 +20109,15 @@ impl<'a> Parser<'a> {
                 Some(Stmt::Break { span: sp })
             },
             TokKind::KwContinue => {
+                // gcc `continue statement not within a loop`：switch 不算循环。
+                if self.in_loop_depth == 0 {
+                    let at = self.cur.span.clone();
+                    self.diags.push(Diagnostic::err(
+                        "E1210",
+                        "continue statement not within a loop",
+                        at,
+                    ));
+                }
                 self.advance();
                 if !self.expect(TokKind::Semi, "';'") {
                     return None;
@@ -20753,6 +20849,9 @@ impl<'a> Parser<'a> {
             if self.cur.kind == TokKind::Assign && min_bp <= 2 {
                 let assign_sp = self.cur.span.clone();
                 self.advance();
+                // 右端解析期间自己报过错（如未声明标识符）⇒ 不再叠类别转换那一句，
+                // 与 `D1005` 的 `ic_return` 同一口径（`d1005_val_failed`）。
+                let d1005_err_before = self.d1005_err_count();
                 let r = self.parse_expr_bp(2)?;
                 let ty = lhs.ty();
                 // C89 6.3.16: check const-qualified assignment target
@@ -20761,6 +20860,9 @@ impl<'a> Parser<'a> {
                 // 🔴 `D1003`：②族那一臂 —— 实测宿主把赋值右端的 void 报在**赋值运算符**位（`x = g();` ⇒ `=`），
                 // 不是①族那句（同一枚值、不同判据：这一臂要的是完整类型）。
                 self.d1003_ask_use(&r, assign_sp.clone());
+                // 赋值的隐式类别转换：`a = b`（不同 struct）、`i = p`（指针↔整数）
+                // 此前静默落产物（实参/返回两座只覆盖调用点与 return）。
+                self.d1005_ask_assign(&ty, &r, false, self.d1005_err_count() > d1005_err_before);
                 lhs = Expr::Assign {
                     op: BinOp::Add,
                     l: Box::new(lhs),
@@ -21501,6 +21603,97 @@ impl<'a> Parser<'a> {
         } else {
             self.diags.push(Diagnostic::err("E1207", msg, at));
         }
+    }
+
+    /// 赋值（`=`）与声明初始化器这两条路的隐式类别转换。
+    ///
+    /// 实参（`d1024_ask_arg_types` → E1205）与 `return`（`d1005_ask_return` → E1207）
+    /// 一直有人看；**赋值与初始化器此前一条判据都没有** —— `struct S s; int i = s;`、
+    /// `struct A a; struct B b; a = b;`、`int i; int *p; i = p;` 三类非法写法一律
+    /// `rc=0` 落产物（gcc 对前两类是硬错，第三类至少交 `-Wint-conversion`）。
+    ///
+    /// 静默臂与 gcc `convert_for_assignment` 对齐：两边算术（含枚举/`_Bool`/复数）、
+    /// 目标 `_Bool`、`void *`↔对象指针、空指针常量、退化后兼容、只差限定符 ⇒ 一字不问。
+    /// 指针↔指针的不兼容**不在赋值侧开户**：那一族在实参/返回两座已覆盖调用点，
+    /// 而赋值侧误伤面最大（内核与老代码里大量 `unsigned *` ↔ `int *` 式赋值），
+    /// 留作已知边界。
+    fn d1005_err_count(&self) -> usize {
+        self.diags
+            .iter()
+            .filter(|d| d.sev == crate::diagnostics::Severity::Error)
+            .count()
+    }
+
+    fn d1005_ask_assign(&mut self, to: &Type, from: &Expr, is_init: bool, failed: bool) {
+        if failed || matches!(to, Type::Void) {
+            return;
+        }
+        // `_Bool` 目标吃任意标量（与 return 座同一格，实测 `_Bool b = p;` 合法）。
+        if matches!(to, Type::Bool) {
+            return;
+        }
+        let actual = Self::d1024_decay(&from.ty());
+        if matches!(actual, Type::Void) || Self::types_compatible(to, &actual) {
+            return;
+        }
+        // 值顶层是调用：只让「调用对象不是函数」与「返回类型未知（W1015）」两格，
+        // 与 `d1005_ask_return` 同判据。
+        if let Expr::Call { callee, .. } = from {
+            let ct = callee.ty();
+            let callable = matches!(ct, Type::Func(..))
+                || matches!(&ct, Type::Ptr(inner) if matches!(&inner.base, Type::Func(..)));
+            if !callable || self.diags.iter().any(|d| d.code == "W1015") {
+                return;
+            }
+        }
+        // 两边算术 ⇒ 通常算术转换，宿主不问。
+        if Self::d1024_is_arith(to) && Self::d1024_is_arith(&actual) {
+            return;
+        }
+        if let (Type::Ptr(rq), Type::Ptr(aq)) = (to, &actual) {
+            if Self::d1024_void_ptr_assignable(rq, aq) {
+                return;
+            }
+            // 指针↔指针：见函数头，暂不开户。
+            return;
+        }
+        if matches!(to, Type::Ptr(_)) && Self::d1024_null_ptr_const(from) {
+            return;
+        }
+        // 源对象是不完整 tag ⇒ 声明处已交 «storage size … isn’t known»，不再问。
+        if self.incomplete_tag_type(&from.ty()).is_some() {
+            return;
+        }
+        let at = Self::d879_expr_span(from);
+        let to_s = Self::d1024_spell(to);
+        let from_s = Self::d1024_spell(&actual);
+        let ptr_to = matches!(to, Type::Ptr(_));
+        let ptr_from = matches!(actual, Type::Ptr(_));
+        if (ptr_to && Self::d1024_is_arith(&actual)) || (ptr_from && Self::d1024_is_arith(to)) {
+            let kind = if ptr_from {
+                "makes integer from pointer without a cast"
+            } else {
+                "makes pointer from integer without a cast"
+            };
+            let lead = if is_init {
+                format!("initialization of ‘{to_s}’ from ‘{from_s}’")
+            } else {
+                format!("assignment to ‘{to_s}’ from ‘{from_s}’")
+            };
+            let msg = format!("{lead} {kind} [-Wint-conversion]");
+            // 级别按宿主实测：`-Wint-conversion` 在**赋值/初始化**这一路上永远是 warning
+            // （gnu89/gnu17/gnu2x 三档同判，rc=0）；升成 error 的只有实参（`E1205`）与
+            // `return`（`E1207`）那两座。本站若跟着升档，`static int h = f2;` 这类
+            // 宿主收下的写法会被误拒（`d742blk R13` 就是这么撞出来的）。
+            self.diags.push(Diagnostic::warn("W1211", msg, at));
+            return;
+        }
+        let msg = if is_init {
+            format!("incompatible types when initializing type ‘{to_s}’ using type ‘{from_s}’")
+        } else {
+            format!("incompatible types when assigning to type ‘{to_s}’ from type ‘{from_s}’")
+        };
+        self.diags.push(Diagnostic::err("E1212", msg, at));
     }
 
     /// 🔴 `D1012` 账本的唯一写手：只在类型折得出**函数本体**（本体或指针指到的本体）时记一笔。
@@ -23449,7 +23642,7 @@ impl<'a> Parser<'a> {
                     let mut callee_expr = e.clone();
                     self.advance();
                     // 第二个参数是类型名的内建 (判据来自内置符号表, 见
-                    // `builtin_symbols::TYPE_ARG_BUILTINS` —— 方案 §0.3 D3)
+                    // `builtin_symbols::TYPE_ARG_BUILTINS` —— D3)
                     if let Expr::Ident { name, .. } = &callee_expr {
                         if crate::cpp::builtin_symbols::takes_type_args(&name.name, 1) {
                             let va_arg_span = name.span.clone();
@@ -25772,7 +25965,7 @@ fn parse_chr(raw: &str) -> i128 {
     //
     // 已知目标相关处: 单字节高位常量 (如 '\x80') 在 x86-64 g++ 上按 signed char
     // 得 -128, 而 aarch64/riscv 的 char 无符号得 128。dcc 尚未建模 char 符号性,
-    // 这里取**无符号**一侧 (收敛方案里登记为 char-signedness 缺口)。
+    // 这里取**无符号**一侧 (已知的 char-signedness 缺口)。
     let bytes = crate::cpp::const_text::decode_string_escapes(inner);
     let mut result: i128 = 0;
     for &b in &bytes {
@@ -25800,6 +25993,59 @@ mod tests {
         compact_source(code)
             .matches(&compact_source(needle))
             .count()
+    }
+
+    /// 回归：字段声明符里「函数指针返回函数指针」的外层 `(args)` 必须落在**返回类型**上。
+    /// 修前 `parse_field_declarator` 把它当成最外层的形参表，两级签名对调，
+    /// `return p->xDlSym(p,h,s);` 的结果被算成被调者自身类型 ⇒ 误报 E1207
+    /// （`sqlite3.c:27932` 因此编不过，得靠 `-Wno-incompatible-pointer-types` 绕）。
+    #[test]
+    fn fnptr_field_returning_fnptr_keeps_the_outer_suffix_on_the_return_type() {
+        let src = "struct V { void (*(*xDlSym)(struct V*, void*, const char*))(void); };\n\
+                   void (*f(struct V *p, void *h, const char *s))(void)\n\
+                   { return p->xDlSym(p, h, s); }";
+        let (_prog, diags) = super::parse(src.as_bytes(), "t.c");
+        let errs: Vec<&str> = diags
+            .iter()
+            .filter(|d| d.sev == crate::diagnostics::Severity::Error)
+            .map(|d| d.msg.as_str())
+            .collect();
+        assert!(errs.is_empty(), "成员函数指针的返回类型被推导错了：{errs:?}");
+
+        // 同一枚声明放在文件作用域（无成员嵌套）时本来就对；两处必须给同一枚类型。
+        let plain = "void (*(*g)(struct V*, void*, const char*))(void);";
+        let (_p, d2) = super::parse(plain.as_bytes(), "t.c");
+        assert!(
+            d2.iter()
+                .all(|d| d.sev != crate::diagnostics::Severity::Error),
+            "对照声明不该报错"
+        );
+    }
+
+    /// 回归：赋值/初始化器里的指针↔整数此前**一条判据都没有**（静默落产物）。
+    /// 现在交 `W1211 [-Wint-conversion]`；级别与宿主实测一致（三档皆 warning，rc=0）。
+    #[test]
+    fn int_conversion_on_assign_and_init_warns_like_the_host() {
+        let src = "int main(void){ int i; int *p = 0; i = p; p = i; return i; }";
+        let (_prog, diags) = super::parse(src.as_bytes(), "t.c");
+        let warns: Vec<&str> = diags
+            .iter()
+            .filter(|d| d.code == "W1211")
+            .map(|d| d.msg.as_str())
+            .collect();
+        assert_eq!(warns.len(), 2, "赋值两向各一句：{warns:?}");
+        assert!(warns
+            .iter()
+            .any(|m| m.contains("makes integer from pointer")));
+        assert!(warns
+            .iter()
+            .any(|m| m.contains("makes pointer from integer")));
+        assert!(
+            diags
+                .iter()
+                .all(|d| d.sev != crate::diagnostics::Severity::Error),
+            "宿主对这两句只警告，不拒编译"
+        );
     }
 
     #[test]
@@ -26442,7 +26688,7 @@ mod tests {
     /// 那一座按 gcc 同句收下。剩下的「两枚 storage class」那一族**已由 `D679` 站答**：
     /// `extern extern;` 交 `duplicate ‘extern’`、`static extern;` / `typedef extern;`
     /// 交 `multiple storage classes in declaration specifiers`（首错不再是 `E0003`）⇒
-    /// 这一格按 §四 的约定搬成了正向件。
+    /// 这一格已随 `D679` 的落地搬成了正向件。
     #[test]
     fn d677_empty_declaration_without_a_type_specifier_asks_another_question() {
         for (src, msg) in [
@@ -28925,9 +29171,12 @@ mod tests {
         // `d1005_ask_return` 拿同一座判「值是不是不完整 tag 对象」（宿主视作 `error_mark_node`
         // ⇒ 不再问类别转换，实测 `.work_tmp/st_d1005/y_host_*.jsonl` 的 `Y12` 四档只一句），
         // 判据仍只有一座，没有另立第二户。
+        // 改钉留痕（赋值的 `ic_assign`/`ic_init` 收口那一轮）：`d1005_ask_assign` 同样先问
+        // 「源对象是不是不完整 tag」再走类别转换（声明处已交 «storage size … isn't known»，
+        // 这里不再叠一句）⇒ 读者 10 推到 11。
         assert_eq!(
             code.matches("self.incomplete_tag_type(").count(),
-            10,
+            11,
             "D685: 字段那一格 + 元素探针的第一层 + `D692` 那座读者与其末列回问 \
              + 🔴 `D861` 的判据座与 `sizeof` 元素臂 + 🔴 `D880` 的形参那一臂\
              （判据仍只有一座；本站把读者从 6 推到 7，实测 `.work_tmp/st_d880/post2_gnu23.log`\
@@ -37119,7 +37368,7 @@ mod tests {
             // 的 `y_host_*.jsonl` 四档 22 形逐枚量过），没另立档位判断。
             code_only.matches("self.opts.c89_mode").count(),
             9,
-            "D864: 档位旗的读者数变了 ⇒ 必须逐枚认领。现为九枚：本站那一座（for-init 声明）+ 🟢 `D954` 两座（老式名字表按档）+ 🟢 `D968` 两座（发射位的 pre-C99 沉默 + 闸门的严格档 `c89` 那一臂）\n                 + 🟢 `D954` 站按实测添的两座（老式名字表的定义侧不问、声明侧降档）\n                 + 🟢 `D863` 站按实测添的两座（`return` 无值那一臂的 pre-C99 零句 + 主句软硬那一岔）+ 🔴 `D1024` 一枚（实参类型的软硬那一岔）+ 🔴 `D1005` 一枚（`ic_return` 的软硬那一岔）。\n                 新增读者必须真读同一枚方言旗，不许再另立一份档位判断。"
+            "D864: 档位旗的读者数变了 ⇒ 必须逐枚认领。现为九枚：本站那一座（for-init 声明）+ 🟢 `D954` 两座（老式名字表按档）+ 🟢 `D968` 两座（发射位的 pre-C99 沉默 + 闸门的严格档 `c89` 那一臂）\n                 + 🟢 `D954` 站按实测添的两座（老式名字表的定义侧不问、声明侧降档）\n                 + 🟢 `D863` 站按实测添的两座（`return` 无值那一臂的 pre-C99 零句 + 主句软硬那一岔）+ 🔴 `D1024` 一枚（实参类型的软硬那一岔）+ 🔴 `D1005` 一枚（`ic_return` 的软硬那一岔）\n                 + 注：赋值的 `ic_assign`/`ic_init` 新户**不读**这枚旗（`-Wint-conversion` 在赋值/初始化上恒为 warning）。\n                 新增读者必须真读同一枚方言旗，不许再另立一份档位判断。"
         );
         assert_eq!(
             code_only
@@ -50995,7 +51244,9 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         for (needle, want) in [
-            // 声明侧：`-fpermissive` 与 pre-C99 共用同一臂（不许各写一份 warn/err 分岔）
+            // 声明侧：`-fpermissive` 与 pre-C99 共用同一臂（不许各写一份 warn/err 分岔）。
+            // 注：赋值的 `ic_assign`/`ic_init` 新户**不读**这枚旗（那一格的级别恒为
+            // warning，见 `d1005_ask_assign`）⇒ 仍为 1，不增灶。
             ("if self.opts.permissive || self.opts.c89_mode {", 1),
             // 定义侧：那一问在 pre-C99 整个不问（一座一个 return，不许逐名判断）
             ("if self.opts.c89_mode {\n            return;", 1),

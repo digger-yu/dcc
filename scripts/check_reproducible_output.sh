@@ -67,8 +67,10 @@ cd "$REPO_ROOT"
 DCC="${DCC:-target/release/dcc}"
 CORPUS="${CORPUS:-tests/fixtures/c}"
 ARCHES="${ARCHES:-x86_64-linux-gnu aarch64-linux-gnu arm-linux-gnueabi mips-linux-gnu mips64-linux-gnu riscv64-linux-gnu}"
-# 默认覆盖 -O0 (-c / -S) 与 -O2 (-c)。-O2 是历史上唯一抖动的档位，必须常驻门禁。
-MODES="${MODES:--c|-S|-O2 -c}"
+# 默认覆盖 -O0 (-c / -S)、-O1、-O2、-O3 (-c)。四档全测是本轮口径：
+# -O0 允许产物随「档位语义」变化，但同一档重复编译必须逐字节一致；
+# -O2 是历史上唯一抖动的档位，必须常驻门禁。
+MODES="${MODES:--c|-S|-O1 -c|-O2 -c|-O3 -c}"
 RUNS=3
 MODE_ARG=""
 OLD_BIN=""

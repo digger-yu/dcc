@@ -105,9 +105,10 @@ struct BodyFacts {
 /// `__inlexp<N>$rv`、`__inl<N>_l<局部>_<序号>`，见 `opt::function_inline`）。
 ///
 /// 为什么要按名字划这条线：「地址从未逃逸 ⇒ 值必定就是初值」这个推论对源码里的局部
-/// 同样成立，但它的**答案不该被代回器改写**。`int x = 1; if (__builtin_constant_p(x) != 0)`
-/// 在 gcc 里会随 -O 变（-O0 答 0、-O1 以上答 1），而本仓的契约是**档位无关**
-/// （`scripts/check_opt_equivalence.sh` 就是这条契约的判据，语料 `constp.c` 断言 0）。
+/// 同样成立，但源码局部的**答案随档位变**：`int x = 1; __builtin_constant_p(x)`
+/// 在 gcc 里 -O0 答 0、-O1 以上答 1（`execute/builtin-constant.c` 就押在这条上）。
+/// 本仓跟 GCC 对齐，`tests/fixtures/c/constp.c` 与 `mem_forward.c` 用 `__OPTIMIZE__`
+/// 分别断言两端，因此 `scripts/check_opt_equivalence.sh` 看到的仍是档位无关的行为。
 /// 内联临时量不在此列：它根本不是源码里的对象，而是「调用点那个实参」的副本，
 /// gcc 对它的答案恒为 1（内核 `BUILD_BUG_ON` 族就靠这一点折掉）。
 fn is_inline_generated(name: &str) -> bool {
@@ -905,17 +906,21 @@ fn proven_const_locals(
         // 5+6. 两条都能证明「这个局部的值就是初值」：
         //   (a) 原口径：被取址，但**全部**取用点都是安全实参（被调者不写它）；
         //   (b) 「隔离」口径：从来没被取址过（`addr == 0`），且不在任何 asm
-        //       操作数里（内存约束不发 `&`，只能单独记）—— 但**只对inline 造出的
-        //       临时量**成立，见 [`is_inline_generated`] 的理由。
-        // 内核那一族 `BUILD_BUG_ON`/`compiletime_assert` 的「常量化判定」完全押在
-        // `__builtin_constant_p(<内联出来的局部>)` 上（实测 `mm/shmem.o` 的 9 条
-        // `__compiletime_assert_NNN`），(b) 就是为它们加的：形参被内联成一个有字面量
-        // 初值的局部，对 gcc 而言那次替换已经发生，所以答 1。
+        //       操作数里（内存约束不发 `&`，只能单独记）。
+        //
+        //       (b) 原先只对 inline 造出的临时量成立，因为普通用户局部可能被
+        //       「看不见的写」改掉。这个担心只在函数里有不可归因的存储时成立
+        //       （未知目标写、asm、嵌套函数 upvar）。把这些都记在 `opaque_store`
+        //       上之后，`addr == 0 && 无直接写 && !opaque_store` 已经足够：对象
+        //       的地址从未离开本帧，函数里又没有任何看不见的写，它只可能等于
+        //       声明的初值。gcc 对 `int size = sizeof(int);` 里的
+        //       `__builtin_constant_p(size)` 也是答 1（execute/builtin-constant.c）；
+        //       旧口径在这里答 0，`btest(size)` 选出 "0" 后 abort。
         let addr = bf.addr_of_counts.get(name.as_str()).copied().unwrap_or(0);
         if bf.asm_named.contains(name.as_str()) {
             deny!("出现在 asm 操作数里");
         }
-        let isolated = addr == 0 && is_inline_generated(name);
+        let isolated = addr == 0 && (is_inline_generated(name) || !bf.opaque_store);
         let via_safe_args = addr != 0 && addr == safe.get(name.as_str()).copied().unwrap_or(0);
         if !(isolated || via_safe_args) {
             deny!("地址流出去向不明");
@@ -1234,7 +1239,8 @@ fn fold_constant_p_expr(e: &mut Expr, proven: &HashMap<String, i128>) {
                     // 1) 实参本身是编译期常量表达式; 2) 实参是 proven 局部, 或整个表达式
                     //    把 proven 局部替换成字面量后成为常量 (modref-5:
                     //    `__builtin_constant_p (b == 2)`, b 已证不变)。
-                    // 二者皆非 ⇒ 0 (与 GCC 对"变量实参返回 0"一致, 也是 constp.c 的断言)。
+                    // 二者皆非 ⇒ 0（GCC 对未知变量实参也答 0；`volatile` 读取与
+                    // 初值未知的局部走这一支，`constp.c` 的 4/5 号断言就钉在这里）。
                     let is_c = const_eval::is_constant_p_arg(&args[0]);
                     let proven_local = matches!(&args[0], Expr::Ident { name: vn, .. } if proven.contains_key(vn.name.as_str()));
                     let proven_member = match &args[0] {
@@ -1428,7 +1434,7 @@ fn fold_constant_p_item(it: &mut BlockItem, proven: &HashMap<String, i128>) {
 /// 返回值是本次算出的全模块摘要（`ModuleFacts.modref` 的独立存储用）；调用方
 /// 不消费时忽略即可。
 pub fn run(module: &mut Module, level: u8) -> HashMap<String, ModRefSummary> {
-    if level < 2 {
+    if level < 1 {
         return HashMap::new();
     }
     let prog = module.source_mut();

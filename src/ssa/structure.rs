@@ -23,6 +23,123 @@ use crate::ast::{
 };
 use crate::diagnostics::Span;
 
+/// SSA 往返的**AST 规模准入**：函数体语句数（含每个 `case` 与每条标签）的上界。
+///
+/// 为什么要有这一层：SSA 管线在**输入形态**上没有上界 —— 结构化的
+/// `build → passes → rebuild` 三步的代价都随 CFG 大小超线性增长，而 AST 是用户写的，
+/// 可以是任意大。`gcc.c-torture/compile/20001226-1.c`（8192 条
+/// `if (a>b) goto gt;` ⇒ 16k+ 块）在 -O2 上建 IR 花 20 s、随后 passes 把进程
+/// 撑到 E1137 OOM；`pr34093.c`（1000 个 case）4005 块时 passes 要 82 s。
+/// 两者都不是「哪个 pass 写错了」，而是「这条管线不该对任意大的函数无条件开跑」。
+///
+/// 阈值来历（`DCC_SSA_SHAPE=1` 实测，2026-12-08）：
+///   * gcc-torture（compile+execute，7225 个函数）：p99 = 60、p99.9 = 2085，
+///     非病理最大 2085（`memcpy*` 系列那张直写表）；
+///   * `sqlite3.c`（2388 个进管线的函数）：最大 4084（`sqlite3VdbeExec`），
+///     p99 = 279；
+///   * 病理夹具：`limits-caselabels.c` 100002、`20001226-1.c` 16391。
+/// 8192 = sqlite 最大值的 2 倍、torture 非病理最大值的 3.9 倍，只拒那两个病理输入。
+/// 超限 ⇒ **整函数退出 SSA 往返**（correct-by-bail，与 `has_multi_exit_cycle` /
+/// `rebuild_over_budget` 同一退路）：AST 原样交给 AST pass 与后端，-O2 的输出退化成
+/// -O1 质量但**不崩、不挂、不 OOM**。
+pub const MAX_SSA_STATEMENTS: usize = 8192;
+
+/// 单个 `switch` 允许保留的 case 数上界（决定 if-chain 的嵌套深度与 CFG 规模）。
+///
+/// if-chain 的深度就等于臂数，而 `ssa/build.rs` 的 `lower_stmt` 是递归的 ——
+/// `limits-caselabels.c`（100 000 个 case 标签）因此把 64 MiB 的 worker 栈直接撑爆
+/// （`fatal runtime error: stack overflow`），换 2 GB 栈也照样爆（每次递归帧大）。
+///
+/// 阈值来历（同上实测）：torture 语料里最大 switch 臂数 p99.9 = 35、非病理最大 100；
+/// `sqlite3.c` 最大 349（`yy_reduce`）。1024 ≈ 3 倍于最大真实读数，只拦病理性形状。
+/// 超过它就不降级（AST 保留 `Stmt::Switch`，于是 `is_structured` 会拒收本函数 ——
+/// `ssa/structure.rs` 头注释：含 switch 的函数不进 SSA），同时 `ssa_admission_reject`
+/// 会先给出可读的拒收原因。真正兜住「深链爆栈」的是上面那条**语句预算**（它在这条
+/// 判据之前生效，十万臂 switch 在降级前就被拒了）；这条是第二道保险。
+pub const MAX_IFCHAIN_ARMS: usize = 1024;
+
+/// 单个函数的 CFG 块数上界：`build` 之后一次性核对（AST 预算只是上界估计，
+/// 这里是**精确**读数）。与 `rebuild::MAX_STRUCTURED_REBUILD_BLOCKS` 同值同源 ——
+/// 超过它，结构化重建本来就已放弃（改走线性 CFG 直译），而 passes 的代价已经
+/// 超线性（实测 4005 块 = 82 s）。与其跑完 passes 再让重建走另一条路，不如整函数
+/// 退回 AST：SSA 在这个尺度上能买到的东西远小于它的代价。
+pub const MAX_SSA_BLOCKS: usize = 2048;
+
+/// AST 规模读数（`DCC_SSA_SHAPE=1` 的诊断窗口，也是准入判据的唯一来源）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SsaShape {
+    /// 语句数上界：每条语句 1，每个 `case` 再 +1（if-chain 会为每臂造分支）。
+    pub statements: usize,
+    /// 全函数最大的 `switch` 臂数。
+    pub max_switch_arms: usize,
+    /// 嵌套 `switch` 臂数之和（if-chain 改写后可能出现多个 chain，代价相加）。
+    pub switch_arms_total: usize,
+}
+
+/// 迭代（显式栈）统计函数体规模。**不递归**：这份读数本身就必须对任意深的
+/// AST 安全 —— 它要拒的正是「深得会爆栈」的输入。
+pub fn ssa_shape(body: &Block) -> SsaShape {
+    fn as_stmt(item: &BlockItem) -> Option<&Stmt> {
+        match item {
+            BlockItem::Stmt(s) => Some(s),
+            _ => None,
+        }
+    }
+    let mut shape = SsaShape {
+        statements: 0,
+        max_switch_arms: 0,
+        switch_arms_total: 0,
+    };
+    let mut stack: Vec<&Stmt> = body.items.iter().filter_map(as_stmt).collect();
+    while let Some(s) = stack.pop() {
+        shape.statements += 1;
+        match s {
+            Stmt::If { then_, else_, .. } => {
+                stack.push(then_);
+                if let Some(e) = else_ {
+                    stack.push(e);
+                }
+            },
+            Stmt::While { body, .. } | Stmt::Do { body, .. } | Stmt::For { body, .. } => {
+                stack.push(body);
+            },
+            Stmt::Block { b, .. } => stack.extend(b.items.iter().filter_map(as_stmt)),
+            Stmt::Switch { cases, prelude, .. } => {
+                shape.statements += cases.len();
+                shape.max_switch_arms = shape.max_switch_arms.max(cases.len());
+                shape.switch_arms_total += cases.len();
+                for c in cases {
+                    stack.extend(c.body.items.iter().filter_map(as_stmt));
+                }
+                stack.extend(prelude.iter().filter_map(as_stmt));
+            },
+            Stmt::Label { stmt, .. } => {
+                shape.statements += 1;
+                stack.push(stmt);
+            },
+            // `Invoke` 包一条语句（C++ 析构调用），算作它自己的一条即可。
+            _ => {},
+        }
+    }
+    shape
+}
+
+/// SSA 准入判据：`Some(原因)` ⇒ 本函数**不进** SSA 往返（留 AST 通道）。
+///
+/// 判据只看 AST 形态（迭代统计），不看优化档位：同一份源码在 -O2/-O3 上必须
+/// 得到同一个「进不进」的答案，否则两个档位会给出不同质量的产物而无从解释。
+pub fn ssa_admission_reject(f: &FuncDecl) -> Option<&'static str> {
+    let body = f.body.as_ref()?;
+    let shape = ssa_shape(body);
+    if shape.statements > MAX_SSA_STATEMENTS {
+        return Some("函数体语句上界超过 SSA 准入预算");
+    }
+    if shape.max_switch_arms > MAX_IFCHAIN_ARMS {
+        return Some("switch 臂数超过 SSA 准入预算");
+    }
+    None
+}
+
 /// 探测 `FuncDecl::body` 是否含 asm-goto/switch（结构化重建表达不了这两类）。
 ///
 /// goto/label/computed-goto 不在判据里：`build.rs` 已经能把它们建成 CFG
@@ -443,6 +560,13 @@ fn lower_switch_stmt(s: &Stmt) -> Option<Stmt> {
         return None;
     };
     if cases.is_empty() {
+        return None;
+    }
+    // 臂数超过预算就不降级：if-chain 的深度 = 臂数，而 `build.rs::lower_stmt` 是
+    // 递归的 ⇒ 十万级 case 会把 worker 栈撑爆（见 `MAX_IFCHAIN_ARMS` 的注释）。
+    // 不降级时 AST 保留 `Stmt::Switch`，`build.rs::lower_switch` 会把它建成
+    // `Terminator::SwitchTable`；这条路本来就在走（非结构化通道）。
+    if cases.len() > MAX_IFCHAIN_ARMS {
         return None;
     }
     // GNU 区间 case 无法用 `==` 表达。
@@ -1197,5 +1321,83 @@ fn lower_jt_in_stmt(s: &mut Stmt, hoisted: &mut Vec<BlockItem>, seq: &mut u32) {
             }
         },
         _ => {},
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    fn parse_func(src: &str, name: &str) -> FuncDecl {
+        let (prog, diags) = crate::parser::parse(src.as_bytes(), "t.c");
+        let errs: Vec<&str> = diags
+            .iter()
+            .filter(|d| matches!(d.sev, crate::diagnostics::Severity::Error))
+            .map(|d| d.msg.as_str())
+            .collect();
+        assert!(errs.is_empty(), "夹具不该有解析错误: {errs:?}");
+        prog.decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Func(f) if f.name.name == name => Some((**f).clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("源里没有函数 {name}"))
+    }
+
+    /// 语句预算的两侧：恰好在上界内不拒，超一条就拒（判据是 `>`，不是 `>=`）。
+    /// 阈值本身见 `MAX_SSA_STATEMENTS` 上方的实测分布：这条用例钉的是**机制**，
+    /// 不是具体数字 —— 数字若因语料变化调整，这里跟着改常量即可。
+    #[test]
+    fn statement_budget_rejects_only_above_the_limit() {
+        let build = |n: usize| {
+            let mut src = String::from("long f(long x){long a=0;");
+            for _ in 0..n {
+                src.push_str("a+=x;");
+            }
+            src.push('}');
+            src
+        };
+        // `long a=0;` 是 Decl 不算语句；n 条 `a+=x;` 正好 n 条语句。
+        let at_limit = parse_func(&build(MAX_SSA_STATEMENTS), "f");
+        assert_eq!(ssa_shape(at_limit.body.as_ref().unwrap()).statements, MAX_SSA_STATEMENTS);
+        assert_eq!(ssa_admission_reject(&at_limit), None, "恰好在上界内不得拒收");
+
+        let over = parse_func(&build(MAX_SSA_STATEMENTS + 1), "f");
+        assert_eq!(
+            ssa_admission_reject(&over),
+            Some("函数体语句上界超过 SSA 准入预算"),
+            "超一条就必须拒收，且拒因可读"
+        );
+    }
+
+    /// switch 臂预算：臂数直接决定 if-chain 的嵌套深度。`shape` 里 `default` 也计作一臂
+    /// （`cases` 含 default），所以「上界」形状是 `MAX_IFCHAIN_ARMS - 1` 个显式 case +
+    /// default。臂数各 +1 进 `statements`，上界处远未触发语句预算，能单独测到这条判据。
+    #[test]
+    fn switch_arm_budget_rejects_only_above_the_limit() {
+        // 参数是**显式 case** 数；`default` 另算一臂。
+        let build = |explicit: usize| {
+            let mut src = String::from("long f(long x){long a=0;switch(x){");
+            for i in 0..explicit {
+                src.push_str(&format!("case {i}: a+={i};break;"));
+            }
+            src.push_str("default:break;}}");
+            src
+        };
+        let at_limit = parse_func(&build(MAX_IFCHAIN_ARMS - 1), "f");
+        assert_eq!(
+            ssa_shape(at_limit.body.as_ref().unwrap()).max_switch_arms,
+            MAX_IFCHAIN_ARMS,
+            "上界形状应恰好是 MAX_IFCHAIN_ARMS 臂（含 default）"
+        );
+        assert_eq!(ssa_admission_reject(&at_limit), None, "恰好在上界内不得拒收");
+
+        let over = parse_func(&build(MAX_IFCHAIN_ARMS), "f");
+        assert_eq!(
+            ssa_admission_reject(&over),
+            Some("switch 臂数超过 SSA 准入预算"),
+            "超一臂就必须拒收"
+        );
     }
 }

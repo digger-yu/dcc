@@ -4,10 +4,10 @@
 //! `enum` 的 tag 能否塞进首尾填充是**不可推算**的（同一 `Switch` 变体 240 B 时
 //! 整体 256，208 B 时整体仍是 208）。任何一步只能靠实测，所以把实测值钉在这里：
 //!
-//! * 改动后数字变小 ⇒ 更新本表的期望值并同步文档 §2；
+//! * 改动后数字变小 ⇒ 更新本表的期望值并同步 `docs/alloc-arena-interning-plan.md` 的尺寸表；
 //! * 改动后数字变大 ⇒ 测试失败，说明抽稀方向错了（Box 了非决定性变体）。
 //!
-//! 改这张表等同于改方案：必须在同一 PR 里更新文档，否则下一轮无法审计"数字从哪来"。
+//! 改这张表等同于改设计：必须在同一 PR 里更新文档，否则下一轮无法审计"数字从哪来"。
 
 use dcc::ast::{
     Block, BlockItem, Case, Decl, EnumDef, Expr, Field, FuncDecl, Ident, InitItem, Param, QualType,
@@ -30,7 +30,7 @@ use std::mem::size_of;
 ///
 /// `Decl`（208）与 `BlockItem`（208）在这一轮不变——它们的天花板是别的变体。
 ///
-/// 注意：方案 §P3 原判「P3 不改枚举尺寸」，实测相反——名字位从 24 B 缩到 4 B
+/// 注意：`docs/alloc-arena-interning-plan.md` 的 P3 原判「P3 不改枚举尺寸」，实测相反——名字位从 24 B 缩到 4 B
 /// 直接改变了 `Type` 的 payload 上限，收益比预估大。
 const LAYOUT: &[(&str, usize, usize)] = &[
     // 基础设施
@@ -66,7 +66,7 @@ fn ast_layout_matches_plan() {
     }
     assert!(
         bad.is_empty(),
-        "AST 尺寸偏离方案 §2（改了布局就同步更新本表与文档）:\n  {}",
+        "AST 尺寸偏离 `docs/alloc-arena-interning-plan.md` 的尺寸表（改了布局就同步更新本表与文档）:\n  {}",
         bad.join("\n  ")
     );
 }

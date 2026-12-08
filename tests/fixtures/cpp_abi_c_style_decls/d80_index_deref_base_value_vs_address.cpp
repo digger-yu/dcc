@@ -23,12 +23,12 @@
 // 刻意不覆盖的正交缺口 (各自独立登记):
 //   * 基数是**标量**的 `(*(p + 1))[i]` (p 为 `int *`): g++ 报 "subscripted value is
 //     neither array nor pointer nor vector", dcc 仍编过并给出值 —— 本站不收紧接受面,
-//     否则会把今天能编的程序变成拒绝 (§0.3 D94)。
+//     否则会把今天能编的程序变成拒绝 (D94)。
 //   * `int (*row)[3]` **形参**: C 前端把声明符解成「3 个 int* 的数组」(AST 里该
 //     Ident 的 ty 是 `Array(Ptr(Int), 3)`), 于是 `(*row)[j]` 走「栈上数组」臂拿
 //     `lea` 当基址 (g++ 1 / dcc 11); 同一类型的具名全局正确, C++ native 对该形参
-//     给的是干净拒绝 (§0.3 D95)。
-//   * 引用基数 / `obj[i]` 走 `operator[]`: §0.3 D79 的引用族与运算符重载族, 由各自
+//     给的是干净拒绝 (D95)。
+//   * 引用基数 / `obj[i]` 走 `operator[]`: D79 的引用族与运算符重载族, 由各自
 //     的臂接手。
 #include <cstdio>
 struct H

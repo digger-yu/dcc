@@ -2119,14 +2119,125 @@ pub(crate) struct DwarfDieRow {
 }
 
 /// gdb / readelf 是否可用。不可用时调用方跳过而不是失败（与 `host_cc_available` 同策略）。
+///
+/// 除了「装没装」，还必须**真追一次**：容器/沙箱里 `ptrace` 常被 seccomp 关掉，
+/// `gdb -batch` 会在打出 `Breakpoint 1 at ...` 之后刷
+/// `warning: Could not trace the inferior process` /
+/// `warning: ptrace: Operation not permitted`，然后 `During startup program exited
+/// with code 127.`。那是环境，不是被测对象。探测用**宿主 cc** 构的最小程序，
+/// 判据与 dcc 无关 —— 否则 dcc 的 DWARF 真坏了也会被洗成「环境不可用」而跳过。
 pub(crate) fn dwarf_gdb_unavailable() -> Option<&'static str> {
-    if !tool_exists("gdb") {
-        return Some("gdb not found");
+    static PROBE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *PROBE.get_or_init(|| {
+        if !tool_exists("gdb") {
+            return Some("gdb not found");
+        }
+        if !host_cc_available() {
+            return Some("no host cc");
+        }
+        gdb_trace_probe()
+    })
+}
+
+fn gdb_trace_probe() -> Option<&'static str> {
+    let dir = std::env::temp_dir();
+    let tag = temp_tag();
+    let src = dir.join(format!("dcc-gdbprobe-{tag}.c"));
+    let exe = dir.join(format!("dcc-gdbprobe-{tag}"));
+    std::fs::write(&src, "int main(void) { int t = 42; return t - 42; }\n").ok()?;
+    let build = Command::new("cc")
+        .arg("-g")
+        .arg("-o")
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .ok()?;
+    let _ = std::fs::remove_file(&src);
+    if !build.status.success() {
+        return Some("host cc cannot build gdb probe");
     }
-    if !host_cc_available() {
-        return Some("no host cc");
+    let out = Command::new("gdb")
+        .args([
+            "-batch",
+            "-ex",
+            "break main",
+            "-ex",
+            "run",
+            "-ex",
+            "next",
+            "-ex",
+            "print t",
+        ])
+        .arg(&exe)
+        .output()
+        .ok()?;
+    let _ = std::fs::remove_file(&exe);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if text.contains("ptrace") || text.contains("Could not trace the inferior process") {
+        return Some("gdb cannot ptrace in this environment");
+    }
+    if !out.status.success() || !text.contains("$1 = 42") {
+        return Some("gdb cannot read locals in this environment");
     }
     None
+}
+
+/// ASan 运行时能否在本机真正启动。
+///
+/// 沙箱里 `RLIMIT_DATA` 常被压到 16 GiB（硬限制同样锁死，`ulimit -d unlimited`
+/// 会 `Operation not permitted`），而 ASan 启动要预留约 15 TiB shadow，于是任何
+/// ASan 产物（**包括宿主 gcc 构的**）都在 `main` 之前死于
+/// `AddressSanitizer failed to allocate ... ReserveShadowMemoryRange failed ...
+/// errno: 12`。那不是被测对象的问题。
+///
+/// 判据用宿主 cc 构的最小 ASan 程序：用 dcc 构做探测会把「dcc 的 ASan 插桩/链接
+/// 坏了」也洗成环境问题，正好藏掉这组用例要守的回归。只有**该对照**因 shadow
+/// 预留失败时才算环境不可用；宿主没有 libasan、或其它失败原因一律不跳过，
+/// 留给具体用例按原判据报红。
+pub(crate) fn asan_runtime_unavailable() -> Option<&'static str> {
+    static PROBE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *PROBE.get_or_init(|| {
+        if !host_cc_available() {
+            return Some("no host cc");
+        }
+        let dir = std::env::temp_dir();
+        let tag = temp_tag();
+        let src = dir.join(format!("dcc-asanprobe-{tag}.c"));
+        let exe = dir.join(format!("dcc-asanprobe-{tag}"));
+        if std::fs::write(&src, "int main(void) { return 0; }\n").is_err() {
+            return Some("cannot write asan probe");
+        }
+        let build = Command::new("cc")
+            .args(["-fsanitize=address", "-o"])
+            .arg(&exe)
+            .arg(&src)
+            .output();
+        let _ = std::fs::remove_file(&src);
+        match build {
+            Ok(o) if o.status.success() => {},
+            // 宿主链接不上 libasan 时不是「环境受限」，不跳过：原用例会以链接错误报红。
+            _ => return None,
+        }
+        let run = Command::new(&exe).output();
+        let _ = std::fs::remove_file(&exe);
+        match run {
+            Ok(o) if o.status.success() => None,
+            Ok(o) => {
+                let text = String::from_utf8_lossy(&o.stderr);
+                if text.contains("ReserveShadowMemoryRange") || text.contains("failed to allocate")
+                {
+                    Some("ASan runtime cannot reserve shadow memory here (RLIMIT_DATA)")
+                } else {
+                    None
+                }
+            },
+            Err(_) => Some("cannot exec asan probe"),
+        }
+    })
 }
 
 /// 把 `DWARF_GDB_SRC` 落成临时 `.c` 并按给定档位编译/链接。**故意不删源文件**：gdb 打印

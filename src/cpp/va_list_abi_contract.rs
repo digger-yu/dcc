@@ -1,11 +1,11 @@
-//! `va_list` 的 ABI 耦合契约 (方案 §2.2, 消除 D3 的结构性支点)。
+//! `va_list` 的 ABI 耦合契约 (D3 的结构性支点)。
 //!
 //! # 为什么单独一层
 //!
 //! 内置符号的拆分判据不是「类型 vs 函数」, 而是**是否携带 ABI 契约**: 有些符号的
 //! 结构体名、字段名与字段偏移必须与「C 前端 → typed IR → 三个后端的 `gen_va_start`
 //! / `gen_va_arg`」逐字节同步。这类知识原先在 `src/parser.rs` 里被**就地展开**成一份
-//! 四字段结构体字面量, 与 C++ 前导各写一遍 (方案 §0.3 D3)。这里把它收成唯一一份
+//! 四字段结构体字面量, 与 C++ 前导各写一遍 (D3)。这里把它收成唯一一份
 //! 形状记录, 三个消费者全部从这里取:
 //!
 //! - `src/parser.rs`: `__builtin_va_list` 的类型展开;
@@ -120,7 +120,7 @@ const SYSV_FIELDS: &[VaField] = &[
 
 /// per-arch 形状表。
 ///
-/// 现状 (方案 §0.3 与 Step 8): dcc 的三个后端都按同一份 SysV 四字段布局读写
+/// 现状: dcc 的三个后端都按同一份 SysV 四字段布局读写
 /// `gen_va_start` / `gen_va_arg`, 所以三条记录的形状相同 —— 但**必须**逐条列出,
 /// 因为「aarch64/riscv64 的真实 ABI 也是这个形状」并不成立, 它们只是复用了同一条
 /// dcc 内部布局。表在这里的意义是: 任何一侧要分叉, 必须改这张表并通过一致性测试。
@@ -261,7 +261,7 @@ mod tests {
         let c_side = include_str!("../parser.rs");
         assert!(
             c_side.contains("va_list_abi_contract"),
-            "C 前端必须从 va_list_abi_contract 取 va_list 形状 (方案 §0.3 D3)"
+            "C 前端必须从 va_list_abi_contract 取 va_list 形状 (D3)"
         );
         for f in canonical().fields {
             assert!(

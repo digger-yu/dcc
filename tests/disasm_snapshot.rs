@@ -169,24 +169,47 @@ pub(crate) fn normalize_objdump(raw: &str) -> String {
 }
 
 /// 读取一个用例目录的 config.toml, 返回 flags 字符串 (默认 `-O2 -std=gnu11`)。
-fn read_config(case_dir: &Path) -> String {
+fn read_config(case_dir: &Path) -> (String, Vec<(String, String)>) {
     let cfg = case_dir.join("config.toml");
+    let default_flags = "-O2 -std=gnu11".to_string();
     let Ok(text) = fs::read_to_string(&cfg) else {
-        return "-O2 -std=gnu11".to_string();
+        return (default_flags, Vec::new());
     };
+    let mut flags = default_flags;
+    let mut envs: Vec<(String, String)> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
+        // `env = "DCC_LEA_MUL=1,DCC_ALU_IDENT=1"`：逐个开关的 A/B 用例需要把
+        // 「本条快照是在哪个开关下录的」写进用例本身，而不是靠运行者的环境变量。
+        // 否则默认关时快照必红，默认翻过来之后又必红一次 —— 两头都是伪回归。
+        if let Some(rest) = line.strip_prefix("env") {
+            if let Some(eq) = rest.trim_start().strip_prefix('=').map(|s| s.trim()) {
+                let unquoted = eq.trim_matches('"').trim_matches('\'');
+                for pair in unquoted.split(',') {
+                    let pair = pair.trim();
+                    if pair.is_empty() {
+                        continue;
+                    }
+                    let (k, v) = match pair.split_once('=') {
+                        Some((k, v)) => (k.trim(), v.trim()),
+                        None => (pair, "1"),
+                    };
+                    envs.push((k.to_string(), v.to_string()));
+                }
+            }
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("flags") {
             // `flags = "..."` 的 `=` 前允许有空格（本目录所有 config.toml 都这么写）；
             // 不 trim 就永远匹配不上 `=`，会静默回落到缺省旗标 —— 新增用例的
             // `-fstack-protector-strong` 之类旗标就全被吞掉了。
             if let Some(eq) = rest.trim_start().strip_prefix('=').map(|s| s.trim()) {
                 let unquoted = eq.trim_matches('"').trim_matches('\'');
-                return unquoted.to_string();
+                flags = unquoted.to_string();
             }
         }
     }
-    "-O2 -std=gnu11".to_string()
+    (flags, envs)
 }
 
 /// 跑单个用例: 编译 -> objdump -> 归一化 -> 与 expected.s 对比。
@@ -206,10 +229,21 @@ fn run_case(name: &str) -> Result<(), String> {
     }
 
     let tmp = std::env::temp_dir().join(format!("dcc-snap-{name}-{}.o", std::process::id()));
-    let flags = read_config(&case_dir);
+    let (flags, envs) = read_config(&case_dir);
 
-    let compile = Command::new(env!("CARGO_BIN_EXE_dcc"))
+    // 快照必须是**密闭**的：环境变量是进程级的，整跑
+    // `DCC_LEA_MUL=1 cargo test` 时若让子进程继承，会把「默认档录的文本锁」
+    // 全判成红 —— 那不是回归，是口径混了。所以先清掉所有继承来的 `DCC_*`，
+    // 再按用例自己的 `env = "..."` 行逐个设回去。
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_dcc"));
+    for (k, _) in std::env::vars() {
+        if k.starts_with("DCC_") {
+            cmd.env_remove(&k);
+        }
+    }
+    let compile = cmd
         .args(flags.split_whitespace())
+        .envs(envs)
         .arg("-c")
         .arg("-o")
         .arg(&tmp)
@@ -372,6 +406,19 @@ const CASES: &[&str] = &[
     // `mov %gs:sym(%rip)` / `xor %gs:sym(%rip),%r11` (链接期解析到 .data 的
     // __stack_chk_guard), 不能退化成绝对偏移 `%gs:0x28`。
     "stackprot_guard_gs",
+    // lea_mul: 常量乘法三档表（`DCC_LEA_MUL=1`，用例自带 env 行）。
+    // `x*3` 后退回「mov $3,%r8d + imul」时这张文本必红。
+    "lea_mul",
+    // alu_ident: 恒等 ALU 抑制（`DCC_ALU_IDENT=1`）。循环增量里再冒出
+    // `add $0x0` 时这张文本必红。
+    "alu_ident",
+    // const_disp_load: 常量下标偏移折进 load 的 disp（`DCC_CONST_DISP_LOAD=1`）。
+    // `a[3]` 退回 `add $0xc,%rax` + `movslq (%rax),%rax` 时这张文本必红。
+    "const_disp_load",
+    // O0/O1/O3 各一枚最小形态锁：档位对齐后「同一源码四档各不同」必须有文本证据。
+    "o0_basic",
+    "o1_basic",
+    "o3_basic",
 ];
 
 #[test]

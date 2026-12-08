@@ -166,6 +166,20 @@ fn gvn_loop_copied_iv_matches_gcc_at_all_levels() {
     );
 }
 
+/// `typedef struct { char val[size]; }` 里的 VLA 维度名不能被 `prune_dead_locals` 判死。
+///
+/// 修复前 `-O1/-O2/-O3` 全部编译失败（`E1134: frame slot for 'size' was never planned`），
+/// 对应 gcc-torture compile/20010605-1.c。`collect_vla_dim_names_items` 漏看
+/// `Decl::Typedef.ty` 与 `Decl::StructDef/UnionDef` 的字段类型。
+#[test]
+fn typedef_vla_dim_local_survives_prune_dead_locals_at_all_levels() {
+    harness::assert_all_levels_match_gcc(
+        "typedef-vla-dim-local",
+        include_str!("../fixtures/opt/typedef_vla_dim_local.c"),
+        "typeof/typedef 类型里的 VLA 维度名被 prune_dead_locals 删掉",
+    );
+}
+
 #[test]
 fn underscore_locals_match_gcc_at_all_levels() {
     harness::assert_all_levels_match_gcc(
@@ -1766,7 +1780,7 @@ fn o2_static_inline_cost_model_inlines_small_helper() {
     let _ = fs::remove_file(asm_path);
 }
 
-// P13 发射形态判据（清单的落地，逐条对照见方案）
+// P13 发射形态判据（清单的落地，逐条见下）
 //
 // 这一组问的不是「算对没有」（那是上面那些 `_matches_gcc_at_all_levels` 的事），而是
 // 「发射层最后发的到底是哪条指令」—— 形状退化了运行结果依然是草的对的，所以只能看产物。
@@ -1954,7 +1968,7 @@ fn bitfield_compare_in_if_still_materializes_bool() {
     );
     assert!(
         harness::count_mnemonic_prefix(&body, "set") >= 1,
-        "-O2: 位域比较不再材料化（形状变了就要重跑 §9.2 的夹具）：\n{body}"
+        "-O2: 位域比较不再材料化（形状变了就要重跑相关夹具）：\n{body}"
     );
     assert!(
         harness::count_mnemonic_prefix(&body, "test") >= 1,
@@ -2399,7 +2413,7 @@ fn o2_inlines_call_sites_behind_switch_and_jump_table_labels() {
 /// 必须展开（否则「按形状放行」只是一个没人测过的开关）；默认档必须**不**展开（否则默认值
 /// 没人管，而这个默认值正是本轮实测要锁的东西）。
 ///
-/// 为什么默认关（四臂同轮配对，方案）：`luaV_execute`（18713 节点）与 SQLite 的
+/// 为什么默认关（四臂同轮配对，实测得出）：`luaV_execute`（18713 节点）与 SQLite 的
 /// `sqlite3VdbeExec`（16847）只差 10%，体量阈值分不开它们；按形状虽然分得开，但量出来
 /// 只开线程通道 `median(r)=0.9974`（不可判）、只开体量通道 0.9462、两都开 0.9529
 /// ⇒ 收益全在体量通道里，线程形那一半多付 460 条指令而买不到时间。
@@ -2868,7 +2882,7 @@ fn setjmp_longjmp_across_hoisted_dispatch_keeps_the_captured_table_base() {
 }
 
 /// 执行级：复合赋值 `x op= f(...)` 与声明初值 `T x = f(...)` 两类调用点展开后，
-/// 四档与 gcc 一致（方案批 3 的第 3、4 类形状）。
+/// 四档与 gcc 一致（内联优化批 3 的第 3、4 类形状）。
 #[test]
 fn inline_call_site_shapes_match_gcc_at_all_levels() {
     harness::assert_all_levels_match_gcc(

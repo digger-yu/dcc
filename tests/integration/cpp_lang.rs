@@ -714,7 +714,7 @@ fn cpp_sfinae_smoke() {
 ///      诊断里既不得出现 E0504 (`host-cc failed`) 也不得出现 E0505 (legacy 已删除) ——
 ///      auto 接不住时唯一合法的失败是 native 的 E0500。
 ///
-/// 残余缺口 (已登记, 见下面 6b, 归属方案 Step 3+ 的模板实参推导): 偏特化 pattern 里的
+/// 残余缺口 (已登记, 见下面 6b, 归属 Step 3+ 的模板实参推导): 偏特化 pattern 里的
 /// **嵌套 template-id** 现在能被语法接住并登记成 `PartialSpec`, 但
 /// `template::pick_partial` 的 pattern 匹配只会处理 精确名 / 非类型字面量 / `T*` /
 /// 形参占位 四类, 递归推导 (`void_t<typename T::value_type>` ↔ `void_t<int>`) 未实现,
@@ -799,7 +799,7 @@ fn cpp_enhanced_sfinae_void_t_layer() {
 
     // 6b. 登记残余缺口: 嵌套 template-id 的偏特化 pattern 匹配 (模板实参推导) 未实现,
     //     `has_value_type<A>` 选不中偏特化 -> 静默退回主模板得 0, g++ 得 1。
-    //     归属方案 Step 3+ (模板实参推导 / 两阶段查找); 不在 parser 层修, 因为
+    //     归属 Step 3+ (模板实参推导 / 两阶段查找); 不在 parser 层修, 因为
     //     `pick_partial` 的 pattern 匹配在 template.rs。
     //     升级路径: 推导落地后本条会失败, 届时把 `detect_code` 的期望改成 1。
     let detect_src = r#"
@@ -898,7 +898,7 @@ int main() {
 ///      头段没换对 → 链接期就找不到 `tag`; 字段位没折对 → 读不到 3; 偏特那一形走错 →
 ///      `c.data.v` 那格不存在或被误判不可访问 (D447 的现场)。
 ///   4. [钉 D1 已消除] `dcc -c` (auto) 同样必须成功, 且诊断里不得出现 E0504
-///      (`C++ legacy backend host-cc failed`) / E0505 (legacy 已删除)。方案 Step 2 的判据
+///      (`C++ legacy backend host-cc failed`) / E0505 (legacy 已删除)。Step 2 的判据
 ///      是"仓库里不存在 C++ 产物由宿主 cc 生成的代码路径", 这条用例就是把"auto 不会再偷偷
 ///      叫别的编译器干活"钉在 CLI 上。
 #[test]
@@ -3939,7 +3939,7 @@ fn cpp_attribute_before_member_declarator_keeps_the_rejected_side_with_gcc() {
 
 /// D352 反向件：本站把三处 `::` 的口径放宽了（M26 限定名链加闸、友元声明符名之前吃 `::`、
 /// 类型起始处吃 `::`），必须钉住「放宽只覆盖 gcc 认的那些形」—— gcc 拒绝的近邻形不能因为
-/// 顺手的前瞻改动被收下。逐条一文件（§5：一形一文件，否则一条错吃掉后面的形）。
+/// 顺手的前瞻改动被收下。逐条一文件（一形一文件，否则一条错吃掉后面的形）。
 ///
 /// 不在本件里的一形是本站**留下的欠账**，写进台账而不是塞进这里的断言：
 /// `struct H { friend void ::f(int *x); };`（`::f` 从未在全局声明）—— gcc 拒，
@@ -9660,7 +9660,7 @@ fn cpp_array_decay_to_pointer_keeps_element_cv() {
             err.contains(needle),
             "{name}: 拒要说出是哪一条转换轴 (要含 {needle})，实得 {err}"
         );
-        assert!(err.contains("使用点"), "{name}: 拒必须点名使用点 (§0)，实得 {err}");
+        assert!(err.contains("使用点"), "{name}: 拒必须点名使用点，实得 {err}");
         assert!(!gcc_status(name), "{name}: gcc 同侧也必须拒");
     }
 
@@ -9719,7 +9719,7 @@ fn cpp_array_decay_to_pointer_keeps_element_cv() {
 /// (`gcc/wide-int.h` 的 `wi::wide_int_storage::get_val`)。这一组的界：
 ///  * 加 cv 的一侧一律合式（含 `? 0 : 数组`、嵌套、成员数组、字面量与 `arr + 1` 当支）；
 ///  * **去 cv 不许被「两支同型」放过** —— `int* r = c ? ga2 : ca;` 必须与 g++ 同侧拒；
-///  * 拒要说出使用点 (§0)。
+///  * 拒要说出使用点。
 #[test]
 fn cpp_conditional_composite_type_is_computed_after_array_decay() {
     let dir = std::env::temp_dir().join(format!("dcc-d543-{}", std::process::id()));
@@ -9807,7 +9807,7 @@ fn cpp_conditional_composite_type_is_computed_after_array_decay() {
             err.contains(needle),
             "{name}: 拒要说出是哪一条转换轴 (要含 {needle})，实得 {err}"
         );
-        assert!(err.contains("使用点"), "{name}: 拒必须点名使用点 (§0)，实得 {err}");
+        assert!(err.contains("使用点"), "{name}: 拒必须点名使用点，实得 {err}");
         assert!(!gcc_status(name), "{name}: gcc 同侧也必须拒");
     }
 
@@ -9866,7 +9866,7 @@ fn cpp_conditional_composite_type_is_computed_after_array_decay() {
 /// 界三面：
 ///  * 该拒的 9 形 = 实参 / 初始化式 / 赋值三处语境 × 剥 const / 剥 volatile / 下转型 /
 ///    不相干类 / 两步上转型再剥 const / 拒了之后还要写进去。全部与 g++ 同侧，且每一枚都
-///    点名使用点（§0 那条「拒绝要说出使用点」）。
+///    点名使用点（拒绝要说出使用点）。
 ///  * 该收的 22 形 = 三条决议臂（自由函数 / 转换构造 / 成员）× 档位形状（同类加 cv、
 ///    裸上转型、上转型加 cv、`void*`、不相干类指针、`int*`）× 多继承第二基类 + 虚基那一臂
 ///    + 基类指针调成员 + 引用形参那一格。
@@ -9997,7 +9997,7 @@ fn cpp_class_pointer_upcast_asks_cv_and_ranks_the_two_tiers() {
             err.contains(needle),
             "{name}: 拒要说出是哪一条转换轴 (要含 {needle})，实得 {err}"
         );
-        assert!(err.contains("使用点"), "{name}: 拒必须点名使用点 (§0)，实得 {err}");
+        assert!(err.contains("使用点"), "{name}: 拒必须点名使用点，实得 {err}");
         assert!(!gcc_status(name), "{name}: gcc 同侧也必须拒");
     }
 
@@ -11736,16 +11736,16 @@ fn conv_func_captureless_lambda_to_function_pointer() {
     }
 }
 
-// ===== §4.4 版本化夹具: GCC driver 验证里原先散在 /tmp 的四枚 =====
+// ===== 版本化夹具: GCC driver 验证里原先散在 /tmp 的四枚 =====
 //
-// 四枚夹具的原文在报告 §4.4 的表格里只有形状摘要, 而 `/tmp` 目录在下一轮就消失了;
+// 四枚夹具的原文在验证报告里只有形状摘要, 而 `/tmp` 目录在下一轮就消失了;
 // 这里把形状落成可编译、可断言的版本化夹具, 并逐枚挂上判据:
 //   * 两枚同元数 `V<T>::iterate` 类外定义, 只调用 / 都调用;
 //   * `T = struct` 时只实例化被调用的 `T **` 版, `T *` 版的非法体不许被碰;
 //   * `switch` 臂里的 `break` 不得吞掉 switch 之后的 for 出口.
 // 每一条都与 g++ 逐字节 + 退出码 + 3 轮自洽对照 (`cpp_gcc_cross_check`).
 
-/// §5.10 / §4.4: 只调用 `T *` 版时, 该重载必须**有定义** (修前合并丢掉定义,
+/// 只调用 `T *` 版时, 该重载必须**有定义** (修前合并丢掉定义,
 /// 产物里只剩一条 `U` 调用).
 #[test]
 #[cfg(unix)]
@@ -11768,7 +11768,7 @@ fn cpp_template_member_iterate_overload_ptr() {
     );
 }
 
-/// §5.10 / §4.4: 两枚都调用时, `T *` 与 `T **` 的体都必须发射.
+/// 两枚都调用时, `T *` 与 `T **` 的体都必须发射.
 #[test]
 #[cfg(unix)]
 fn cpp_template_member_iterate_overload_both() {
@@ -11794,7 +11794,7 @@ fn cpp_template_member_iterate_overload_both() {
     );
 }
 
-/// §5.10 / §4.4: `T = struct S` 时只调用 `T **` 版; `T *` 版的体 `*p = 0`
+/// `T = struct S` 时只调用 `T **` 版; `T *` 版的体 `*p = 0`
 /// 对 `S` 非法, 因此**不许**被实例化 ([temp.inst]/8).
 #[test]
 #[cfg(unix)]
@@ -11818,7 +11818,7 @@ fn cpp_template_member_iterate_unused_bad_body() {
     );
 }
 
-/// §5.11 / §4.4: switch 臂里的 `break` 只结束 switch; switch 之后的
+/// switch 臂里的 `break` 只结束 switch; switch 之后的
 /// `if (have && i == 3) break;` 才结束 for. 修前续体被内联进 case 体,
 /// 运行期死循环; 修后 stdout 与 g++ 同为 `1 3\n`.
 #[test]

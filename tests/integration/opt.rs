@@ -2467,8 +2467,10 @@ int probe(unsigned int *rd)
 /// - `pointer`：`int *arr[3] = {&a,&b,&c}` 里的 `&` 是左值指示符不是值读。危害收集
 ///   器缺 `InitList`/`CompoundLit` 臂，`a/b/c` 留在候选表；代回器又把 `&a` 当值读
 ///   代成 `&1`，数组里存的是 1/2/3 → `*arr[0]` SIGSEGV（rc=139）。
-/// - `constp`：`__builtin_constant_p` 是**语法查询**，实参不能被代回；`int x = 1;`
-///   这种源码局部即便「从未被取址」也不算 proven（只有内联器造的 `__inl*` 临时量算）。
+/// - `constp`：`__builtin_constant_p` 是**语法查询**，实参不能被值代回改写；
+///   `int x = 1;` 这种源码局部的答案是档位相关的（-O0 答 0、-O1 起答 1，gcc
+///   同形，见 `execute/builtin-constant.c`），夹具按 `__OPTIMIZE__` 分别断言；
+///   `volatile` 读取在任何档位都必须答 0。
 /// - `builtins`：`__builtin_*` 族里同类的档位漂移（rc=4）。
 #[test]
 #[cfg(unix)]

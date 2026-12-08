@@ -3840,10 +3840,19 @@ impl Codegen {
             Err(_) => false,
         };
         let want_stats = crate::ssa::regalloc::stats_enabled();
-        if !want_plan && !want_stats {
+        // `DCC_TEMP_BUCKET_DUMP`：把表达式临时槽的**精确偏移**打出来，供
+        // `scripts/temp_access_buckets.sh` 把反汇编里的 `[r13+off]` 访存分成
+        // 「变量家 / 表达式槽 / 其它带」三桶。只写 stderr，不进产物。
+        let want_bucket = std::env::var_os("DCC_TEMP_BUCKET_DUMP").is_some();
+        if !want_plan && !want_stats && !want_bucket {
             return;
         }
         let layout = LayoutMap::resolve(plan);
+        if want_bucket {
+            for depth in 0..layout.temp_slots {
+                eprintln!("TEMPSLOT {name} depth={depth} off={}", layout.temp_slot(depth));
+            }
+        }
         if want_stats {
             eprintln!(
                 "[regalloc-frame] func={name} frame={} var={} spill_slots={} temps={} \

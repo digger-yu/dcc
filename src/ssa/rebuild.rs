@@ -13,7 +13,7 @@ use crate::ast::{Block, BlockItem, Case, Decl, Expr, Stmt, Type};
 
 use crate::ssa::cfg::{
     compute_dominators, compute_ipdoms, is_back_edge, is_cycle_entry, ordered_block_names,
-    predecessor_counts,
+    predecessor_counts, Dominators,
 };
 use crate::ssa::expr_rebuild::{inst_to_expr_resolved, resolve_operand};
 use crate::ssa::inline_temps::{
@@ -351,10 +351,18 @@ pub fn rebuild_block(func: &Function) -> Block {
         }))));
     }
 
-    let doms = if flat { HashMap::new() } else { compute_dominators(func) };
+    let doms = if flat {
+        Dominators::empty()
+    } else {
+        compute_dominators(func)
+    };
+    // 后支配者同样算一次就够（见 `RebuildCtx::ipdom`）。平面化通道不读它，给空表
+    // 以免白付一次 O(B·E)。
+    let ipdom: HashMap<String, String> = if flat { HashMap::new() } else { compute_ipdoms(func) };
     let mut cx = RebuildCtx {
         func,
         doms: &doms,
+        ipdom: &ipdom,
         subst: &subst,
         visited: &mut visited,
         env: &mut env,
@@ -749,7 +757,15 @@ struct RebuildCtx<'a> {
     /// 正在重建的 SSA 函数: 块表 / block_order / span 等只读信息
     func: &'a Function,
     /// 支配树 (块名 → 支配它的块名集合): 回边与循环识别用, 只读
-    doms: &'a HashMap<String, HashSet<String>>,
+    doms: &'a Dominators,
+    /// 反向支配（直接后支配者），**每个函数算一次**。
+    ///
+    /// 旧代码在每个 `Terminator::Branch` / `Stmt::SwitchTable` 的发射点上各自调
+    /// `compute_ipdoms(func)`：那是一次完整的 Cooper–Harvey–Kennedy 迭代，O(B·E)。
+    /// 于是一个 600 层 `if` 阶梯（1802 块）要算 600 遍 ⇒ -O2 实测 **82 s**（其中
+    /// SSA 各 pass 合计只 ~1.1 s）。这不是「某个 pass 慢」，是把一次 O(B·E) 的分析
+    /// 放在了 O(B) 个发射点里。算一次、随上下文传下去。
+    ipdom: &'a HashMap<String, String>,
     /// SSA 变量名 → 可内联表达式 (`None` = 已定义但不可内联), 只读
     subst: &'a HashMap<String, Option<Expr>>,
     /// 已整体发射过的块; 仅直线条带区 (`loop_ctx.is_none()`) 生效
@@ -904,8 +920,7 @@ fn rebuild_bb(
         // 指数路径展开, 产出 GB 级 AST 并 OOM (E1137)。正确语义是跳出本循环
         // (`Break`) 把控制交还外层循环; 正常 break 续体是 `lh` 的后代 (被 `lh`
         // 支配), 不在 `doms[lh]` 里, 不受影响。
-        if !body_set.contains(bb_name) && doms.get(lh).map(|d| d.contains(bb_name)).unwrap_or(false)
-        {
+        if !body_set.contains(bb_name) && doms.dominates(bb_name, lh) {
             if std::env::var("DCC_LOOPDBG").is_ok() {
                 eprintln!("[loopdbg] ancestor block -> break: {bb_name} inner_lh={lh}");
             }
@@ -1052,7 +1067,7 @@ fn rebuild_bb(
             //
             // 只在直线条带区做: 循环体内由 rebuild_cycle 自己处理收敛。
             let join = if loop_ctx.is_none() {
-                let bj = branch_join(bb_name, t, f, func);
+                let bj = branch_join(bb_name, t, f, func, cx.ipdom);
                 let raw = if bj.as_deref().is_some_and(|j| func.blocks.contains_key(j)) {
                     bj
                 } else {
@@ -1111,6 +1126,7 @@ fn rebuild_bb(
                             &mut RebuildCtx {
                                 func,
                                 doms,
+                                ipdom: cx.ipdom,
                                 subst,
                                 visited: &mut *cx.visited,
                                 env: &mut then_env,
@@ -1132,6 +1148,7 @@ fn rebuild_bb(
                         &mut RebuildCtx {
                             func,
                             doms,
+                            ipdom: cx.ipdom,
                             subst,
                             visited: &mut *cx.visited,
                             env: &mut then_env,
@@ -1161,6 +1178,7 @@ fn rebuild_bb(
                             &mut RebuildCtx {
                                 func,
                                 doms,
+                                ipdom: cx.ipdom,
                                 subst,
                                 visited: &mut *cx.visited,
                                 env: &mut else_env,
@@ -1182,6 +1200,7 @@ fn rebuild_bb(
                         &mut RebuildCtx {
                             func,
                             doms,
+                            ipdom: cx.ipdom,
                             subst,
                             visited: &mut *cx.visited,
                             env: &mut else_env,
@@ -1266,7 +1285,7 @@ fn rebuild_bb(
             // 只认「仍在 body_set 里 / 就是循环头」的汇聚点 —— 循环外的退出边已由
             // `switch_edge_blocked` 交给 `rebuild_cycle` 的出口计划。
             let switch_join: Option<String> = {
-                let ipdom = compute_ipdoms(func);
+                let ipdom = cx.ipdom;
                 ipdom.get(bb_name).cloned().filter(|j| {
                     j != bb_name
                         && func.blocks.contains_key(j.as_str())
@@ -1297,6 +1316,7 @@ fn rebuild_bb(
                         &mut RebuildCtx {
                             func,
                             doms,
+                            ipdom: cx.ipdom,
                             subst,
                             visited: &mut case_visited,
                             env: &mut target_env,
@@ -1340,6 +1360,7 @@ fn rebuild_bb(
                     &mut RebuildCtx {
                         func,
                         doms,
+                        ipdom: cx.ipdom,
                         subst,
                         visited: &mut def_visited,
                         env: &mut def_env,
@@ -1605,6 +1626,7 @@ fn rebuild_cycle(
                         &mut RebuildCtx {
                             func,
                             doms,
+                            ipdom: cx.ipdom,
                             subst,
                             visited: &mut *cx.visited,
                             env: &mut then_env,
@@ -1625,6 +1647,7 @@ fn rebuild_cycle(
                         &mut RebuildCtx {
                             func,
                             doms,
+                            ipdom: cx.ipdom,
                             subst,
                             visited: &mut *cx.visited,
                             env: &mut else_env,
@@ -1672,6 +1695,7 @@ fn rebuild_cycle(
                 &mut RebuildCtx {
                     func,
                     doms,
+                    ipdom: cx.ipdom,
                     subst,
                     visited: &mut *cx.visited,
                     env: &mut entry_env,
@@ -1722,7 +1746,7 @@ fn rebuild_cycle(
         // 支配关系区分: 支配当前 header 的是上游块 (回边形状, 跳过); 正常的循环后
         // 直线续体 (如 `for(){while(){} s+=i;}` 的 `s+=i`) 被 header 支配, 不在
         // `doms[header]` 里, 照常发射。
-        let is_ancestor_cont = doms.get(header).map(|d| d.contains(&exit)).unwrap_or(false);
+        let is_ancestor_cont = doms.dominates(&exit, header);
         if is_ancestor_cont && outer_ctx.is_some() {
             if std::env::var("DCC_LOOPDBG").is_ok() {
                 eprintln!(
@@ -2020,12 +2044,7 @@ fn fold_join(target: &str, func: &Function, stop_at: Option<&str>) -> String {
 ///
 /// 续体由 [`loop_exit_plan`] 唯一给出 —— 与所有权模型同一个真源: 「续体只能发
 /// 一次」在入口边上就等价于「续体就是汇聚点」。
-fn loop_entry_join(
-    t: &str,
-    f: &str,
-    func: &Function,
-    doms: &HashMap<String, HashSet<String>>,
-) -> Option<String> {
+fn loop_entry_join(t: &str, f: &str, func: &Function, doms: &Dominators) -> Option<String> {
     for (entry, other) in [(t, f), (f, t)] {
         if !is_cycle_entry(entry, func, doms) {
             continue;
@@ -2092,7 +2111,13 @@ fn can_reach_block(start: &str, target: &str, func: &Function) -> bool {
 /// 分支块的**直接后支配者** (见 [`compute_ipdoms`])。
 ///
 /// `from` 是发出这个 `Terminator::Branch` 的块名。
-pub(super) fn branch_join(from: &str, t: &str, f: &str, func: &Function) -> Option<String> {
+pub(super) fn branch_join(
+    from: &str,
+    t: &str,
+    f: &str,
+    func: &Function,
+    ipdom: &HashMap<String, String>,
+) -> Option<String> {
     if t == f {
         return Some(t.to_string());
     }
@@ -2146,7 +2171,6 @@ pub(super) fn branch_join(from: &str, t: &str, f: &str, func: &Function) -> Opti
     // 快路径判不出凝聚点 (典型: 某一条路径自己又是一个分支 —— 嵌套三元
     // `a ? b : c ? d : e`, 或三元分支里的 `&&`/`||` 短路链), 用后支配者这个
     // 正确判据。它比启发式宽, 因此必须同时要求凝聚点不是分支块自己。
-    let ipdom = compute_ipdoms(func);
     let j = ipdom.get(from).cloned();
     if let Some(j) = j.as_ref() {
         if j == from {

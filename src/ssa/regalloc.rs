@@ -10,7 +10,7 @@
 // 池、内联汇编的寄存器规划、宽度口径、asm 输出写回，现在全都读同一张表 ——
 // 设计现状逐条记录在 docs/p12-physreg-spill-design.md。
 //
-// 原方案要求的字面形态（`ast::Ident` 携带寄存器号 + codegen 不再分配 + 真
+// 原设计要求中的字面形态（`ast::Ident` 携带寄存器号 + codegen 不再分配 + 真
 // SPILL/RELOAD）需要重写单遍发射模型（三条硬约束见下文）。**2026-10 已完成**
 // （见 `docs/p12-physreg-spill-design.md`）：这里做的是它的**实质价值**：分配结果真
 // 进入产物，并且可以用产物差异验证（教训：pass 接错位置时，开与关的汇编会逐字节相同）。
@@ -151,8 +151,15 @@ pub fn ext_pool_selection() -> Vec<u8> {
     }
     let spec = match std::env::var("DCC_EXT_POOL") {
         Ok(s) => s,
-        // 未设：延伸池号不进家候选（只留给表达式暂存）。见上表的实测读数。
-        Err(_) => return Vec::new(),
+        Err(_) => {
+            // 档位语义对齐的尝试（已按纪律回退）：GCC -O2 起 `-fcaller-saves`，
+            // 曾把 r8/r9 设为 O2/O3 默认延伸池，A/B 实测 SQLite V2 上
+            // `cs_on/cs_off median=1.0091, 95%CI=[1.0021,1.0354]`（0.91% 回归），
+            // 与本函数上方历史表（-0.82%）同向。按"不可判 ⇒ 默认关"保持空池。
+            // opt_level 已接入 Ctx/线程局部，显式 `DCC_EXT_POOL=r8,r9` 仍可开池。
+            let _opt = REGALLOC_OPT_LEVEL.with(|l| l.get());
+            return Vec::new();
+        },
     };
     // 显式 `DCC_EXT_POOL=0` / 空串：关池。
     if spec.trim() == "0" || spec.trim().is_empty() {
@@ -173,6 +180,11 @@ pub fn ext_pool_selection() -> Vec<u8> {
 thread_local! {
     /// 用例用的线程局部延伸池覆盖（`None` = 走环境变量/默认）。
     static EXT_POOL_OVERRIDE: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+    /// 当前函数的 `-O` 档位，由 `plan_and_split` 从 `Ctx.opt_level` 写入。
+    /// 不接 `Ctx` 的助手（`auto_pool` / `pool_reg_name` / `to_loc_map`）统一读这里，
+    /// 避免为每一个助手都加一个 level 形参。线程局部而不是进程全局：并行编译
+    /// （`-j`）的 worker 各持一份，互不串味。
+    static REGALLOC_OPT_LEVEL: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 /// 在**指定延伸池**下跑一段分配（用例专用）。
@@ -195,7 +207,20 @@ fn with_ext_pool_override<R>(list: Vec<u8>, f: impl FnOnce() -> R) -> R {
 
 fn auto_pool() -> Vec<(&'static str, u8)> {
     let mut out: Vec<(&'static str, u8)> = POOL.iter().map(|&(n, r)| (n, r)).collect();
-    for n in ext_pool_selection() {
+    // `DCC_LEAF_HOME`：延伸池号进**自动候选表**（`auto_reg_of` / 保存槽登记 / 发射侧
+    // 都要认得这两个号），但**只有无调用的函数**才会真的把号发给变量（见 `pool_cap`）。
+    // 两件事必须分开做：如果只扩「发号用的表」而不扩 `auto_pool`，
+    // `auto_reg_of("r8")` 会返回 None —— 那正是 `the_ast_landing_comes_from_the_table`
+    // 那几个用例在全开档下的 panic 形态。
+    let mut ext_spec = ext_pool_selection();
+    if leaf_home_enabled() {
+        for &(_, r) in AUTO_EXT_POOL.iter() {
+            if !ext_spec.contains(&r) {
+                ext_spec.push(r);
+            }
+        }
+    }
+    for n in ext_spec {
         if let Some(&(nm, r)) = AUTO_EXT_POOL.iter().find(|(_, v)| *v == n) {
             if !out.iter().any(|(_, v)| *v == r) {
                 out.push((nm, r));
@@ -227,7 +252,7 @@ fn dump_on() -> bool {
     *ON.get_or_init(|| std::env::var("DCC_REGALLOC_DUMP").as_deref() == Ok("1"))
 }
 
-/// `DCC_REGALLOC_STATS=1` 时输出**机器可读**的逐函数读数（方案 R0）。
+/// `DCC_REGALLOC_STATS=1` 时输出**机器可读**的逐函数读数（R0）。
 ///
 /// 与 `DCC_REGALLOC_DUMP` 分开的理由不是排版偏好：dump 是给人读的（逐名字一行，
 /// 外加 O(n²) 的 `max_overlap` / `shareable_rejects`），而决定「后面做不做段分裂」
@@ -404,6 +429,13 @@ pub struct Ctx {
     /// 或测试路径）。重建**后**的逃逸仍由 `post_rebuild_conflicts` 现场算：那一刻的体
     /// 还不存在于事实集里（例外）。
     pub escaped_names: Option<HashSet<String>>,
+    /// 本次编译的 `-O` 档位（`Config.opt`）。
+    ///
+    /// 只用来决定 caller-saves 延伸池（r8/r9）的默认开放：GCC 文档明确 -O2 起
+    /// 开启 `-fcaller-saves`，-O0/-O1 不开。`auto_pool()` / `to_loc_map()` 等
+    /// 助手不接 `Ctx`，改由 `plan_and_split` 把它们要用的档位写进线程局部
+    /// `REGALLOC_OPT_LEVEL`（与 `EXT_POOL_OVERRIDE` 同一纪律：显式 `DCC_*` 优先）。
+    pub opt_level: u8,
 }
 
 /// 算出该绑哪些变量，并把结果写进**重建后的** AST。
@@ -427,10 +459,19 @@ pub struct Ctx {
 /// 里作为**校验**跑（不改决策），并由用例钉住“后置事实不改变计划”（探针实测：
 /// 在 291 份夹具上去掉后置扫描，绑定结果逐字节不变）。
 pub fn plan_and_split(func: &mut Function, original: &Block, ctx: &Ctx) -> Plan {
+    // 让不接 `Ctx` 的助手（auto_pool / auto_reg_of / to_loc_map / pool_reg_name）
+    // 按本次编译的档位决定延伸池默认；随后 `deliver → apply_bindings` 读到的还是
+    // 同一个值（不在函数末尾恢复：同一次编译的所有函数 level 相同，且线程局部
+    // 随 worker/测试线程结束而消亡）。
+    REGALLOC_OPT_LEVEL.with(|l| l.set(ctx.opt_level));
+    let t0 = std::time::Instant::now();
     let plan = plan_for(func, original, ctx);
+    rtime("plan_for(total)", &t0);
+    let t1 = std::time::Instant::now();
     // 同基名的版本拿到不同家时，它们必须成为各自的 AST 局部；
     // 表算一次存进 IR，重建与交付读同一个答案。今天总是空表 ⇒ 产物不变。
     let splits = plan.loc.compute_splits(func);
+    rtime("compute_splits", &t1);
     func.local_splits = splits.clone();
     let loc = plan.loc.fork();
     func.value_loc = loc;
@@ -621,6 +662,9 @@ struct Cand {
     first: i32,
     last: i32,
     accesses: usize,
+    /// `DCC_LOOP_HOME` 打开时的循环加权访问次数（`1 << min(depth,3)` 加权）。
+    /// 关掉时恒为 0，排序键与改动前完全一致。
+    weighted: usize,
 }
 
 /// spill 槽的活区间着色分配器。
@@ -699,8 +743,22 @@ fn register_homes_allowed(_ctx: &Ctx) -> bool {
     true
 }
 
+/// `DCC_RTIME` 开关（缓存一次，理由同 `dump_on`）。
+fn rtime_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DCC_RTIME").as_deref() == Ok("1"))
+}
+
+/// `DCC_RTIME=1` 的分段计时探针（只诊断，不进任何判据）。
+fn rtime(label: &str, t: &std::time::Instant) {
+    if rtime_on() {
+        eprintln!("dcc: rtime {label} {}ms", t.elapsed().as_millis());
+    }
+}
+
 fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     let mut plan = Plan::empty();
+    let mut rt = std::time::Instant::now();
     // 这里的守卫不再早返（见 `register_homes_allowed`）：判据照跑，只是不产出 Reg 家。
     let homes_allowed = register_homes_allowed(ctx);
     // 号共用（逐点干涉驱动的号槽复用）只在结构化通道开启，理由见 `pick` 里那段。
@@ -722,6 +780,13 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     // 固定约束号一样让开：见 `Scan::asm_fixed_regs` 的实测记录。
     taken.extend(sc.asm_fixed_regs.iter().copied());
     let spans = base_spans(func);
+    // `DCC_LOOP_HOME`：只算排序键用的加权访问次数。关掉时留空表，`weighted` 恒为 0
+    // ⇒ 排序退化成今天的「accesses → first → name」，产物逐字节不变。
+    let weighted: HashMap<String, usize> = if loop_home_enabled() {
+        loop_weighted_accesses(func, &block_loop_depth(func))
+    } else {
+        HashMap::new()
+    };
     // 形参入候选（`Ctx::home_params` 非空时）。需要两件配套事，缺一即错值：
     //  1. `infos` 里得有它（否则下面的循环根本看不到这个名字）；类型取 IR 的形参表；
     //  2. 「已赋值」判据得把它算作 entry 定义（形参没有定义点，`definitely_assigned`
@@ -756,7 +821,7 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     // 而解释器主循环的 `base/pc/cl/k` 在 `newframe:` 标签之后才赋值（那段代码支配
     // 全部使用点）。不换口径，这四个最热的指针连候选都进不了。
     // 只在非结构化通道启用：结构化函数继续用 entry_def，产物逐字节不变。
-    let assigned: HashSet<String> = if ctx.unstructured {
+    let assigned: HashSet<String> = if ctx.unstructured || defassign_home_enabled() {
         let mut a = crate::ssa::defassign::definitely_assigned(func);
         // 形参在入口处就是定义（入站寄存器/栈槽），`definitely_assigned` 看不到它：
         // 不补这一条，上面刚加进 `infos` 的形参会全部死在 not-defined-in-entry-block 上。
@@ -772,6 +837,8 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
 
     // 候选者必须按**完全确定**的顺序处理：候选集来自 HashMap，排序键取
     // 「访问次数降序 → 区间起点升序 → 名字升序」，寄存器按 POOL 顺序取第一个不冲突的。
+    rtime("setup", &rt);
+    rt = std::time::Instant::now();
     let mut cands: Vec<Cand> = Vec::new();
     let mut names: Vec<&String> = infos.keys().collect();
     names.sort();
@@ -819,7 +886,11 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                             // 但形参在 IR 里**没有定义点**（它的定义就是调用约定本身），所以
                             // 这一条永远拒掉形参。`home_params` 名单里的名字自己就是定义，
                             // 不需要 `entry_def` 再背书。
-                            sp.entry_def || ctx.home_params.contains(name)
+                            sp.entry_def
+                                || ctx.home_params.contains(name)
+                                || (defassign_home_enabled()
+                                    && sp.single_block_def_first
+                                    && assigned.contains(name))
                         };
                         if !defined {
                             Some("not-defined-in-entry-block")
@@ -851,13 +922,18 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                     first: sp.first,
                     last: sp.last,
                     accesses: sp.defs + sp.uses,
+                    weighted: weighted.get(name).copied().unwrap_or(0),
                 });
             },
         }
     }
+    // 排序键：`DCC_LOOP_HOME` 打开时先比循环加权（循环体里的一次读写折算成
+    // 2/4/8 次冷路径读写），再退回裸条数 —— 关掉时 weighted 恒 0，逐字节等于旧行为。
+    // 末尾的 `name` 兜底不能删：排序必须完全确定，否则自举的逐字节比对会抖动。
     cands.sort_by(|a, b| {
-        b.accesses
-            .cmp(&a.accesses)
+        b.weighted
+            .cmp(&a.weighted)
+            .then(b.accesses.cmp(&a.accesses))
             .then(a.first.cmp(&b.first))
             .then_with(|| a.name.cmp(&b.name))
     });
@@ -897,11 +973,15 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     // 结论：自动池保持 `{r8, r9}`。若将来要再开号，判据不是「通道能不能存」
     // （能）而是「这个号在后端所有发射路径上有没有非 call 的硬写入」—— 必须逐号
     // 在四档执行对拍里验过，不靠推测。
+    rtime("cands", &rt);
+    rt = std::time::Instant::now();
     let iv = if shared_slots {
         Some(crate::ssa::liveness::compute(func))
     } else {
         None
     };
+    rtime("liveness", &rt);
+    rt = std::time::Instant::now();
     // spill 槽活区间着色。只在结构化通道（干涉表已算）且开关未关时启用；
     // 非结构化通道根本不产 Spill 家（见下面 `None` 支），保持单调编号。
     let spill_color = shared_slots && iv.is_some() && spill_color_enabled();
@@ -916,6 +996,30 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     let cross_bases = crate::ssa::liveness::cross_call_bases(func);
     // 延伸池家的代价门（`call_site_count` 的注释里记了实测口径）。
     let call_sites = crate::ssa::liveness::call_site_count(func);
+    // `DCC_LEAF_HOME`：**无调用的函数**才把 `r8/r9` 放进家候选。
+    //
+    // 延伸池当家的两笔历史代价（`ext_pool_selection` 上方那张表）都是**调用窗口**
+    // 带来的：每个 call 前后的 `persist/restore_ext_homes` 一对存取，以及被挤掉的
+    // 右操作数暂存。函数里一个 call 都没有时，这两笔代价**一笔都不会发生** ——
+    // 而 `sqlite3VdbeExec` 那种每几行一个 call 的形状完全不受影响（`call_sites != 0`
+    // 直接走老路）。所以这条不是「放宽延伸池」，而是「只在代价为零时用它」。
+    //
+    // 代价为零之后仍有 `stage_free_after` 保底：延伸池号同时是右操作数暂存的候选，
+    // 所以最多只会被家占掉一个，另一个留给发射侧。
+    // 本函数真正可发的号上界：`DCC_LEAF_HOME` 只在**没有调用**的函数里放开到
+    // 整张自动候选表（含 `r8/r9`）。有调用的函数仍然只发 `POOL` 那四个
+    // callee-saved 号 —— 延伸池家的代价是每个 call 一对存取，这笔账在
+    // `ext_pool_selection` 上方有实测表。
+    // 显式 `DCC_EXT_POOL=...` 是用户明确的取舍，不受这条上限约束（老行为不变）；
+    // 只有 `DCC_LEAF_HOME` 自动带进来的那两个号才要求「本函数没有 call」。
+    let explicit_ext = !ext_pool_selection().is_empty();
+    let pool_cap = if !explicit_ext && call_sites > 0 {
+        POOL.len()
+    } else {
+        auto_pool().len()
+    };
+    rtime("cross_call+call_sites", &rt);
+    rt = std::time::Instant::now();
     for c in &cands {
         if !homes_allowed {
             // 本阶段不拦（`register_homes_allowed` 恒为 true）。保留这条分支形状是为了
@@ -970,11 +1074,11 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
             // call 多于一个的函数：延伸池家的存取是**每个 call** 一对（窗口按名字、
             // 无条件执行，不认识活区间），到这里已经不占优 —— 见
             // `liveness::call_site_count` 上记的实测。
-            (0..canonical.len()).collect()
+            (0..pool_cap).collect()
         } else {
             // 先延伸池、后 callee-saved。`stage_free_after` 仍然生效，所以最多只有一个
             // 延伸池号会以这种方式被占掉，另一个留给发射侧的右操作数暂存。
-            (POOL.len()..canonical.len()).chain(0..POOL.len()).collect()
+            (POOL.len()..pool_cap).chain(0..POOL.len()).collect()
         };
         let held_by_pool: Vec<u8> = canonical
             .iter()
@@ -1096,9 +1200,13 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     // fail-closed：对着色/单调两种通道的结果都重算一遍逐槽不变式。
     // `validate_against_rebuilt` 只 eprintln、不能当门（它看的是重建后事实，
     // 与本不变式无关）；这里必须能在 `DCC_FACTS_STRICT=1` 下把错值挡在编译期。
+    rtime("allocate", &rt);
+    rt = std::time::Instant::now();
     if let Some(iv) = iv.as_ref() {
         validate_spill_slots(func, &plan, iv);
     }
+    rtime("validate_spill_slots", &rt);
+    rt = std::time::Instant::now();
     // 带尺寸口径：`count_spill_slot` 取 `max(slot)+1`，所以这里就是帧上会付出的槽数。
     plan.stats.spill_slot_count = plan
         .spilled
@@ -1132,6 +1240,8 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     // 位置表（版本粒度）：从已定稿的 bindings + IR 建，供 `assign` 落地并由 IR 携带。
     let loc = to_loc_map(&plan, func);
     plan.loc = loc;
+    rtime("to_loc_map", &rt);
+    rt = std::time::Instant::now();
     // 量化读数（`docs/p12-physreg-spill-design.md`）。只服务于诊断，**不参与任何
     // 分配决定**，因此产物零影响。
     //
@@ -1161,6 +1271,7 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
             plan.stats.spill_pairs_shareable = spill_pairs_shareable(func, &plan, iv);
         }
     }
+    rtime("metrics", &rt);
     plan
 }
 
@@ -1810,6 +1921,13 @@ struct Span {
     /// 变量绑走；那条未初始化路径读到的就是**调用者留在寄存器里的值**（-O0 读到栈
     /// 垃圾），同一个未定义行为在两个档位各给一个确定值。块身份没有这个歧义。
     entry_def: bool,
+    /// `DCC_DEFASSIGN_HOME` 的准入证据：**所有出现都在同一个块**，且最早那次是定义。
+    /// 块内是线性顺序，所以「第一次出现是定义」⇒ 每个读取点之前都已经有定义；
+    /// 跨块的情况一律不收（那要交给 `definitely_assigned` 的 must 数据流，
+    /// 而这里刻意不收，见 `plan_for` 里那段反例）。
+    single_block_def_first: bool,
+    /// 只在 `note` 第一次插入时设置，之后不参与排序/干涉判据。
+    first_block: Option<String>,
     defs: usize,
     uses: usize,
 }
@@ -1821,7 +1939,7 @@ struct Span {
 /// 一个没人读的名字上」或「区间比实际短」那一族静默错值。参数与旧 `base_spans`
 /// 里的计数口径逐字一致（`pos` 按 `block_order` 对 phi 槽/指令/terminator 递增，
 /// `is_def`、`in_entry` 同旧义）。
-fn each_occurrence(func: &Function, mut visit: impl FnMut(&SsaVar, i32, bool, bool)) {
+fn each_occurrence(func: &Function, mut visit: impl FnMut(&SsaVar, i32, bool, bool, &str)) {
     let mut pos: i32 = 0;
     for bname in &func.block_order {
         let Some(bb) = func.blocks.get(bname) else {
@@ -1831,26 +1949,179 @@ fn each_occurrence(func: &Function, mut visit: impl FnMut(&SsaVar, i32, bool, bo
         for phi in &bb.phis {
             // phi 的 dest 是本块的定义，incoming 是前驱末尾的使用：位置若相同，
             // 必须记成「最早出现是使用」，否则会把「读旧值」当成已初始化。
-            visit(&phi.dest, pos, true, in_entry);
+            visit(&phi.dest, pos, true, in_entry, bname);
             for (src, _) in &phi.incoming {
-                visit(src, pos, false, false);
+                visit(src, pos, false, false, bname);
             }
             pos += 1;
         }
         for inst in &bb.insts {
             for op in crate::ssa::kind_operand_ssa_vars(&inst.kind) {
-                visit(&op, pos, false, in_entry);
+                visit(&op, pos, false, in_entry, bname);
             }
             if let Some(d) = &inst.dest {
-                visit(d, pos, true, in_entry);
+                visit(d, pos, true, in_entry, bname);
             }
             pos += 1;
         }
         for v in crate::ssa::ir::term_operand_ssa_vars(&bb.term) {
-            visit(&v, pos, false, false);
+            visit(&v, pos, false, false, bname);
         }
         pos += 1;
     }
+}
+
+/// `DCC_LOOP_HOME`：候选排序把「循环体内的读写」看得比「冷路径上的读写」重。
+///
+/// 为什么需要：`POOL` 只有四个 callee-saved 号（`rbx/r12/r14/r15`），而排序键
+/// 一直是裸的「定义+使用条数」。于是「在入口写一次、出口读一次」的冷变量会拿到
+/// 号，而每轮都要读写几遍的循环计数器/累加器被挤到栈槽里 —— `move`/`search_card`
+/// 和 sqlite 的 `sqlite3VdbeExec` 都是这个形状（每轮固定几次 load/store）。
+///
+/// 默认 **0（关）**：排序键变了，产物就不再逐字节相同，这是行为变更，必须有 A/B
+/// 读数背书（沿用 `DCC_EXT_POOL` / `DCC_REGION_HOME` 的惯例）。
+fn loop_home_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_LOOP_HOME")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    })
+}
+
+/// `DCC_DEFASSIGN_HOME`：允许**块内先定义后使用**的局部变量进家（默认关）。
+///
+/// 只收「所有出现都在同一个块且第一次出现是定义」的形状：块内是线性顺序，
+/// 因此每个读取点之前必有定义。跨块的条件初始化**不收** —— 那是 must 数据流的
+/// 活，而 `Span::entry_def` 那条反例（if/else 各赋一次）证明「位置当界」会差一格，
+/// 这里宁可继续拒绝也不放宽。
+fn defassign_home_enabled() -> bool {
+    // 与 `EXT_POOL_OVERRIDE` 同一理由：环境变量是进程级的，整跑
+    // `DCC_DEFASSIGN_HOME=1 cargo test` 不能把「默认档」的用例串味。
+    if let Some(v) = DEFASSIGN_HOME_OVERRIDE.with(|o| *o.borrow()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_DEFASSIGN_HOME")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    })
+}
+
+thread_local! {
+    static DEFASSIGN_HOME_OVERRIDE: std::cell::RefCell<Option<bool>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 用例专用：在指定 `DCC_DEFASSIGN_HOME` 档下跑一段。
+pub fn with_defassign_home_override<T>(v: bool, f: impl FnOnce() -> T) -> T {
+    let prev = DEFASSIGN_HOME_OVERRIDE.with(|o| o.replace(Some(v)));
+    let out = f();
+    DEFASSIGN_HOME_OVERRIDE.with(|o| *o.borrow_mut() = prev);
+    out
+}
+
+/// `DCC_LEAF_HOME`：**无调用的函数**把 `r8/r9` 纳入家候选（理由见 `plan_pool` 那段）。
+///
+/// 默认 **0（关）**：产物会变（多一个 caller-saved 家），必须有 A/B 读数背书。
+fn leaf_home_enabled() -> bool {
+    // 线程局部覆盖优先：环境变量是**进程级**的，整跑一轮 `DCC_LEAF_HOME=1 cargo test`
+    // 会让「默认池不带延伸池号」那条用例读到别的开关档 —— 与 `EXT_POOL_OVERRIDE`
+    // 同一套解法（并行用例之间不串味）。
+    if let Some(v) = LEAF_HOME_OVERRIDE.with(|o| *o.borrow()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_LEAF_HOME")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    })
+}
+
+thread_local! {
+    /// 用例用的线程局部 `DCC_LEAF_HOME` 覆盖（`None` = 走环境变量/默认）。
+    static LEAF_HOME_OVERRIDE: std::cell::RefCell<Option<bool>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 在指定 `DCC_LEAF_HOME` 档下跑一段（用例专用）。
+pub fn with_leaf_home_override<T>(v: bool, f: impl FnOnce() -> T) -> T {
+    let prev = LEAF_HOME_OVERRIDE.with(|o| o.replace(Some(v)));
+    let out = f();
+    LEAF_HOME_OVERRIDE.with(|o| *o.borrow_mut() = prev);
+    out
+}
+
+/// 每个块的循环深度（`0` = 不在任何自然循环里，`1` = 单层，依此类推）。
+///
+/// 判据全部复用 `ssa/cfg.rs` 的既有设施：`compute_dominators` 的支配关系 +
+/// `is_back_edge` 认定回边、`find_loop_body_multi` 取自然循环体。这里**不另写**
+/// 一套循环识别 —— 同一个概念两份实现正是本仓反复踩过的坑。
+fn block_loop_depth(func: &Function) -> HashMap<String, u32> {
+    let mut depth: HashMap<String, u32> =
+        func.block_order.iter().map(|b| (b.clone(), 0u32)).collect();
+    if func.block_order.len() < 2 || !func.blocks.contains_key(&func.entry) {
+        return depth;
+    }
+    let doms = crate::ssa::cfg::compute_dominators(func);
+    let mut latches: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for bname in &func.block_order {
+        let Some(bb) = func.blocks.get(bname) else {
+            continue;
+        };
+        for succ in crate::ssa::cfg::term_succs(&bb.term) {
+            if crate::ssa::cfg::is_back_edge(bname, succ, &doms) {
+                latches
+                    .entry(succ.to_string())
+                    .or_default()
+                    .push(bname.clone());
+            }
+        }
+    }
+    for (header, lat) in &latches {
+        for b in crate::ssa::cfg::find_loop_body_multi(func, header, lat) {
+            *depth.entry(b).or_insert(0) += 1;
+        }
+        // `find_loop_body_multi` 的返回值已含 header（见其实现），这里不再重复加。
+    }
+    depth
+}
+
+/// 基名 → 循环加权后的读写次数。
+///
+/// 权重取 `1 << min(depth, 3)`：循环体里的每一次访问记 2/4/8 次，嵌套三层以上
+/// 一律记 8 —— **上限是必须的**，否则一个 4 层嵌套的巨型函数会把权重拉成
+/// 天文数字，排序退化成「谁在最深的循环里谁赢」，连「只读一次的临时量」都能
+/// 压过真正的热点变量。这里只用它排序，不参与任何正确性判据。
+fn loop_weighted_accesses(func: &Function, depth: &HashMap<String, u32>) -> HashMap<String, usize> {
+    let mut out: HashMap<String, usize> = HashMap::new();
+    for bname in &func.block_order {
+        let Some(bb) = func.blocks.get(bname) else {
+            continue;
+        };
+        let w = 1usize << depth.get(bname).copied().unwrap_or(0).min(3);
+        let mut bump = |v: &SsaVar| {
+            *out.entry(v.base.clone()).or_insert(0) += w;
+        };
+        for phi in &bb.phis {
+            bump(&phi.dest);
+            for (src, _) in &phi.incoming {
+                bump(src);
+            }
+        }
+        for inst in &bb.insts {
+            for op in crate::ssa::kind_operand_ssa_vars(&inst.kind) {
+                bump(&op);
+            }
+            if let Some(d) = &inst.dest {
+                bump(d);
+            }
+        }
+        for v in crate::ssa::ir::term_operand_ssa_vars(&bb.term) {
+            bump(&v);
+        }
+    }
+    out
 }
 
 /// 被 volatile 读写碰到的基名集合。
@@ -1942,14 +2213,24 @@ fn volatile_touched_names(func: &Function) -> HashSet<String> {
 /// **不**用来判断两个变量能否共用一个号 —— 那件事在这个后端没有意义，见 `plan_for`。
 fn base_spans(func: &Function) -> HashMap<String, Span> {
     let mut out: HashMap<String, Span> = HashMap::new();
-    each_occurrence(func, |var, pos, is_def, in_entry| {
-        note(&mut out, &var.base, pos, is_def, in_entry)
+    each_occurrence(func, |var, pos, is_def, in_entry, block| {
+        note(&mut out, &var.base, pos, is_def, in_entry, block)
     });
     out
 }
 
-fn note(m: &mut HashMap<String, Span>, name: &str, at: i32, is_def: bool, in_entry: bool) {
+fn note(
+    m: &mut HashMap<String, Span>,
+    name: &str,
+    at: i32,
+    is_def: bool,
+    in_entry: bool,
+    block: &str,
+) {
     if let Some(e) = m.get_mut(name) {
+        if e.first_block.as_deref() != Some(block) {
+            e.single_block_def_first = false;
+        }
         if at < e.first {
             e.first = at;
             e.entry_def = is_def && in_entry;
@@ -1975,6 +2256,8 @@ fn note(m: &mut HashMap<String, Span>, name: &str, at: i32, is_def: bool, in_ent
             defs: if is_def { 1 } else { 0 },
             uses: if is_def { 0 } else { 1 },
             entry_def: is_def && in_entry,
+            single_block_def_first: is_def,
+            first_block: Some(block.to_string()),
         },
     );
 }
@@ -2005,7 +2288,7 @@ pub fn to_loc_map(plan: &Plan, func: &Function) -> LocMap {
     if wanted.is_empty() && spilled.is_empty() {
         return out;
     }
-    each_occurrence(func, |var, _, _, _| {
+    each_occurrence(func, |var, _, _, _, _| {
         if let Some(&n) = wanted.get(var.base.as_str()) {
             out.bind(
                 var,
@@ -2066,6 +2349,7 @@ mod tests {
             unstructured: false,
             home_params: HashSet::new(),
             escaped_names: None,
+            opt_level: 0,
         }
     }
 
@@ -2101,6 +2385,7 @@ mod tests {
             unstructured: false,
             home_params: HashSet::new(),
             escaped_names: None,
+            opt_level: 0,
         };
         let (_ssa, _orig, _body, plan) = run_pipeline(src, "s", 2, &gctx);
         assert!(
@@ -2253,6 +2538,7 @@ mod tests {
                     unstructured: false,
                     home_params: HashSet::new(),
                     escaped_names: None,
+                    opt_level: 0,
                 };
                 let mut plan = plan_for(&ssa, f.body.as_ref().unwrap(), &ctx);
                 plan.loc = to_loc_map(&plan, &ssa);
@@ -2415,7 +2701,7 @@ mod tests {
         let bound: HashSet<String> = plan.bindings.iter().map(|(b, _)| b.clone()).collect();
         let mut all_names: HashSet<String> = HashSet::new();
         let mut want_keys: HashSet<String> = HashSet::new();
-        each_occurrence(&ssa, |v, _, _, _| {
+        each_occurrence(&ssa, |v, _, _, _, _| {
             all_names.insert(v.name());
             if bound.contains(&v.base) {
                 want_keys.insert(v.name());
@@ -2620,19 +2906,23 @@ mod tests {
 
         // 默认池（延伸池号不发家）：同一批形状里任何绑定都不许落在延伸池号上 ——
         // 这正是 `sqlite3.o` 上 −1.50% 指令数 / −0.82% 运行时那条读数的形状。
-        with_ext_pool_override(Vec::new(), || {
-            let free = "long sink2;\nlong g(long n){long t=n+1;sink2=t;return t+1;}\n";
-            for (s, name) in [(src, "f"), (free, "g")] {
-                let (_, _, _, plan) = run_pipeline(s, name, 2, &ctx_default());
-                for (var, reg) in &plan.bindings {
-                    let n = auto_reg_of(reg).unwrap_or_else(|| panic!("%{reg} 应在自动池里"));
-                    assert!(
-                        !is_auto_ext_reg(n),
-                        "默认池不带延伸池号：{name} 的 {var} 不该拿 %{reg}（bindings={:?}）",
-                        plan.bindings
-                    );
+        // 这里测的是「默认池」的形状 ⇒ 必须把 `DCC_LEAF_HOME` 一起钉死为关，
+        // 否则整跑 `DCC_LEAF_HOME=1 cargo test` 时读到的就不是默认档了。
+        with_leaf_home_override(false, || {
+            with_ext_pool_override(Vec::new(), || {
+                let free = "long sink2;\nlong g(long n){long t=n+1;sink2=t;return t+1;}\n";
+                for (s, name) in [(src, "f"), (free, "g")] {
+                    let (_, _, _, plan) = run_pipeline(s, name, 2, &ctx_default());
+                    for (var, reg) in &plan.bindings {
+                        let n = auto_reg_of(reg).unwrap_or_else(|| panic!("%{reg} 应在自动池里"));
+                        assert!(
+                            !is_auto_ext_reg(n),
+                            "默认池不带延伸池号：{name} 的 {var} 不该拿 %{reg}（bindings={:?}）",
+                            plan.bindings
+                        );
+                    }
                 }
-            }
+            });
         });
     }
 
@@ -2779,6 +3069,50 @@ mod tests {
             "绑定表 {:?}",
             plan.bindings
         );
+    }
+
+    /// `DCC_DEFASSIGN_HOME` 的准入证据：块内先定义后使用的局部可以进家。
+    /// 判据刻意只收**单块**：`t` 的所有出现都在 if 那一块里，块内线性顺序保证
+    /// 每个读取点之前都有定义（不必跨块做 must 数据流）。
+    #[test]
+    fn block_local_defined_before_use_can_take_a_home_when_enabled() {
+        let src = "long f(long n){ long r=0; if(n>0){ long t=n*3; r=t+1; } return r; }\n";
+        with_defassign_home_override(false, || {
+            let (_, _, _, plan) = run_pipeline(src, "f", 2, &ctx_default());
+            assert_eq!(
+                reason_of(&plan, "t"),
+                Some("not-defined-in-entry-block"),
+                "默认档必须保持老拒因，绑定表 {:?}",
+                plan.bindings
+            );
+        });
+        with_defassign_home_override(true, || {
+            let (_, _, _, plan) = run_pipeline(src, "f", 2, &ctx_default());
+            assert!(
+                reg_of(&plan, "t").is_some(),
+                "块内先定义后用的 t 应能进家，绑定表 {:?} 拒因 {:?}",
+                plan.bindings,
+                plan.rejected
+            );
+        });
+    }
+
+    /// 放宽档也必须继续拒绝**跨块**的条件初始化：if/else 各赋一次虽然在
+    /// must 数据流上「确定已赋值」，但 `entry_def` 的历史反例正是它 ——
+    /// 位置当界会差一格，把只在某条路径初始化的变量绑走。本用例钉住
+    /// 「单块判据不放宽到跨块」。
+    #[test]
+    fn conditional_initialization_stays_rejected_even_when_defassign_home_is_on() {
+        let src = "long s(int c){long x;if(c)x=1;else x=2;return x;}\n";
+        with_defassign_home_override(true, || {
+            let (_, _, _, plan) = run_pipeline(src, "s", 2, &ctx_default());
+            assert_eq!(
+                reason_of(&plan, "x"),
+                Some("not-defined-in-entry-block"),
+                "绑定表 {:?}",
+                plan.bindings
+            );
+        });
     }
 
     /// 有嵌套函数的函数整体不绑：嵌套函数按帧偏移访问外层变量，而绑定变量的那个

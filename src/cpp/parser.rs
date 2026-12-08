@@ -5331,7 +5331,7 @@ impl<'a> CppParser<'a> {
     ///
     /// 只接管**限定名里还有 `::`** 的那批: 全局作用域的类 (`int S::operator[]`)
     /// sema 已经能解析, 搬动它只会改变既有行为。找不到归属时原样放回顶层声明序列
-    /// (方案 §0.2 第 13 项禁止「静默缺口」)。
+    /// (不允许「静默缺口」: 吞掉声明比原样放回更难查)。
     fn attach_out_of_class_operator_members(&mut self, decls: &mut Vec<CppDecl>) {
         let mut pending: Vec<PendingTemplateMember> = Vec::new();
         Self::take_out_of_class_operators(decls, "", &mut pending);
@@ -5622,7 +5622,7 @@ impl<'a> CppParser<'a> {
     /// 只处理「所属类就是主模板本身」的形态。多级限定 `A<T>::B::f` 的所属类是
     /// 类模板的**嵌套类**, 并回主模板类体会把成员挂到错误的类上, 而嵌套类自身的
     /// 实例化在下游另成一格缺口 (`unknown class type: __dcc_template_A_int::B`,
-    /// 方案 D11 登记的剩余项) —— 这里不并回。
+    /// D11 登记的剩余项) —— 这里不并回。
     fn attach_out_of_class_template_members(&mut self, decls: &mut Vec<CppDecl>) {
         let mut pending: Vec<PendingTemplateMember> = Vec::new();
         self.take_out_of_class_template_members(decls, "", &mut pending);
@@ -5638,7 +5638,7 @@ impl<'a> CppParser<'a> {
         self.place_out_of_class_template_members(decls, "", &mut pending);
         // 没归属上的定义原样放回声明序列 (它们会被 `filter_template_decls` 当作
         // 普通模板声明剔除, 不影响代码生成, 但**不能凭空消失** —— 否则就成了
-        // 方案 §0.2 第 13 项禁止的「静默缺口」)。
+        // 不许出现的「静默缺口」)。
         for p in pending.drain(..) {
             decls.push(p.decl);
         }
@@ -16736,7 +16736,7 @@ impl<'a> CppParser<'a> {
     /// 当成**返回类型**吃掉 (`std::vector<int> f()` 正是它的本职), 剩下的
     /// `::V (...)` 成了无人认领的声明符 —— `expect_ident` 撞上 `(` 报错, 整条
     /// 声明冒泡到顶层容错降级成 `CppDecl::Opaque`, sema 硬报
-    /// `unsupported opaque declaration` (libcpp 12/16 TU 的统一首错, 方案 D11)。
+    /// `unsupported opaque declaration` (libcpp 12/16 TU 的统一首错, D11)。
     fn take_out_of_class_template_member_qualifier(&mut self) -> Option<Vec<String>> {
         let saved_lex = self.lex.clone();
         let saved_peek = self.peek.clone();
@@ -35312,7 +35312,7 @@ export template <class T> struct B {};\n";
     ///
     /// 它是**已解析**的声明 (旧实现整条降级成 Opaque), 名字保留限定形态
     /// `V<T>::cnt` 以说明它不属于新的全局符号。实例化侧还没有消费它的通路
-    /// (方案 D11 剩余项), 所以这里断言的是「带限定名存活」而不是「被吃掉」。
+    /// (D11 剩余项), 所以这里断言的是「带限定名存活」而不是「被吃掉」。
     #[test]
     fn d11_out_of_class_template_static_data_member_keeps_qualified_name() {
         let decls = d11_parse(

@@ -1,7 +1,7 @@
 // D84 交叉夹具: 构造函数**标量引用形参** (`S(int &x) : r(x)`) 的实参按 ABI 传**地址**。
 // 每个观察 printf 出可回读的值, dcc 与 g++ 必须逐值一致。
 //
-// §0.3 D84 曾: `lower_construct` / `lower_new`(标量) 对所有 ctor 实参一律 `lower_expr`,
+// D84 曾: `lower_construct` / `lower_new`(标量) 对所有 ctor 实参一律 `lower_expr`,
 // 于是 `S s(v)` 绑定 `S(int &x)` 时把 `v` 的**值** (7) 塞进引用槽, ctor 内 `ref_rvalue`
 // 从地址 7 载入 → 运行段错误 (rc=-11/-139), 而编译与链接都报成功 (门禁最难发现的一类)。
 // 修法只对**标量**所指引用形参改走 `lower_call_arg` (与自由/成员函数调用同一真源)。
@@ -29,7 +29,7 @@
 // 刻意**不**放进本夹具的形态 (属别的 D 号 / g++ 需额外头, 放了会让整份夹具无法对照):
 //   * **类引用形参上再做 `&x` 取址** (`S(T &x) : p(&x)`) —— 属在引用形参上取地址的
 //     子形 (mem-init 侧经 D116 R6 的 `lower_ctor_init_member` / `lower_operand_for_target`),
-//     本夹具不列 (保持 D84 交叉基线不变), 留作子形跟踪 (§0.3 D84 备注);
+//     本夹具不列 (保持 D84 交叉基线不变), 留作子形跟踪 (D84 备注);
 //   * `S s{7};` 无用户 ctor 类的直接列表初值 (正交 **D85**, emit 未定义 `S_ctor_complete`);
 //   * placement new `new (buf) S(v)` (需 `<new>`, 且走已修的 `lower_construct` 支, 不单列)。
 #include <cstdio>

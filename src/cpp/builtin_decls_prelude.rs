@@ -4,7 +4,7 @@
 //! # 本模块只剩两件事
 //!
 //! - [`prelude_source`]: 由内置符号表的 **Eager 分区** 渲染出前导源文本
-//!   (方案 Step 6 的完成判据: 这里不再有任何手写原型字面量);
+//!   (Step 6 的完成判据: 这里不再有任何手写原型字面量);
 //! - [`decls`]: 用同一个 C++ 解析器把文本变成 `Vec<CppDecl>`, native 管线在建模前
 //!   拼到 TU 声明序列最前面。
 //!
@@ -22,7 +22,7 @@
 //!    `undeclared identifier: __builtin_bswap16` —— 而它是 glibc `<sys/byteorder.h>`
 //!    `__bswap_16` 宏展开后的形态, 只要包含系统头文件就必然遇到。
 //!
-//! # 注入策略是数据, 不是文件位置 (方案 §0.3 D4)
+//! # 注入策略是数据, 不是文件位置 (D4)
 //!
 //! eager (前导无条件拼进每个 TU, 会改变符号 id 分配与栈槽账) 与 OnDemand
 //! (名字查找失败才登记) 现在由 `BuiltinSymbol::injection` 建模: 本模块只消费
@@ -50,7 +50,7 @@
 //! [`every_declared_builtin_is_emitted_by_some_backend`] 钉死后端拦截集合 ——
 //! 它**只**扫三个后端的 `src/codegen/{x86_64,aarch64,riscv64}/special/builtins.rs`,
 //! 不把 C 前端 (`src/parser.rs` / `src/preproc.rs`) 算作"后端", 否则 C++ 侧的表
-//! 只要被 C 侧文本提到就算通过, 校验形同虚设 (方案 §0.3 D3/D6)。
+//! 只要被 C 侧文本提到就算通过, 校验形同虚设 (D3/D6)。
 
 use crate::cpp::builtin_symbols::{self, BuiltinKind};
 use crate::cpp::parser::CppDecl;
@@ -69,7 +69,7 @@ pub use crate::cpp::va_list_abi_contract::{
 /// `undeclared identifier`。后端按**名字**拦截这些调用并就地生成取参序列, 所以
 /// 这里只需要声明出让 sema 的名字查找通过。
 ///
-/// 现状 (方案 §0.3 D6 + Step 8): 只有 x86_64 的 `special/builtins.rs` 按字面量拦截
+/// 现状 (D6): 只有 x86_64 的 `special/builtins.rs` 按字面量拦截
 /// 这四个名字, 故表里的 `targets = X86_64_ONLY` (由契约模块
 /// `va_family_targets_match_backend_interception` 钉死)。一致性测试的判据是
 /// "至少一个后端", 所以多后端缺失不会让它失败。
@@ -125,7 +125,7 @@ mod tests {
         );
     }
 
-    /// 内置符号表的**结构校验** (方案 Step 6): 每条都有 `kind` 与 `injection`,
+    /// 内置符号表的**结构校验** (Step 6): 每条都有 `kind` 与 `injection`,
     /// 形态互相吻合, `abi_contract=true` 的条目必须有 per-arch 形状记录。
     #[test]
     fn builtin_table_entries_are_structurally_valid() {
@@ -187,7 +187,7 @@ mod tests {
     /// 「普通 libc 符号、无需后端拦截」白名单 —— 每条**必须**写明理由。
     ///
     /// 准入判据: 该名字既不是编译器内建知识、后端也确实不该拦截它, 降级成一次
-    /// 普通 `call` 后链接期符号真实存在。当前为空: 收紧后端集合 (方案 §0.3 D3/D6,
+    /// 普通 `call` 后链接期符号真实存在。当前为空: 收紧后端集合 (D3/D6,
     /// 不再把 `src/parser.rs` / `src/preproc.rs` 当后端) 之后, Eager 分区与
     /// [`VA_BUILTIN_FUNCS`] 的每条名字都由字面量或前缀 arm 命中, 无需白名单。
     /// 新增条目若走这条路必须在此登记理由, 不允许靠放宽 `backends` 搜索范围蒙过。
@@ -200,7 +200,7 @@ mod tests {
     /// 直接报 unsupported 难查得多。后端拦截表是字符串形式, 这里直接扫源码。
     ///
     /// 后端集合**只**包含三个 `special/builtins.rs`。曾经的版本把 `../parser.rs`
-    /// 与 `../preproc.rs` (C 前端的另一套真源, 方案 §0.3 D3) 也算作"后端", 于是
+    /// 与 `../preproc.rs` (C 前端的另一套真源, D3) 也算作"后端", 于是
     /// C++ 侧的表只要被 C 侧文本提到就通过, 等于没校验。
     #[test]
     fn every_declared_builtin_is_emitted_by_some_backend() {

@@ -214,12 +214,33 @@ impl Codegen {
     /// 寄存器往返，`3`（默认）再加帧槽往返。分级是为了**能二分定位**：
     /// 窥孔一旦削错，症状是目标程序在别处读垃圾，靠读汇编反推代价极高。
     fn peep_level() -> u8 {
-        static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-        *LEVEL.get_or_init(|| {
+        Self::peep_level_for(2)
+    }
+
+    /// 按 `-O` 档位派生窥孔等级：GCC 文档明确 -O0 关掉绝大多数 pass，而
+    /// dcc 过去 peephole 一直是固定 3 级、与档位无关。映射取
+    /// `O0→0 / O1→1 / O2→3 / O3→3`（O2 及以上保持既有产物字节），
+    /// 显式 `DCC_PEEP` 仍然优先，方便 A/B 与二分定位。
+    ///
+    /// 每档一个 `OnceLock`：同一档内规则不随发射途中变化，四档可在同一进程
+    /// 里并行编译而不串味（不新增进程级全局状态）。
+    fn peep_level_for(opt: u8) -> u8 {
+        static LEVELS: [std::sync::OnceLock<u8>; 4] = [
+            std::sync::OnceLock::new(),
+            std::sync::OnceLock::new(),
+            std::sync::OnceLock::new(),
+            std::sync::OnceLock::new(),
+        ];
+        let slot = &LEVELS[opt.min(3) as usize];
+        *slot.get_or_init(|| {
             std::env::var("DCC_PEEP")
                 .ok()
                 .and_then(|v| v.trim().parse::<u8>().ok())
-                .unwrap_or(3)
+                .unwrap_or_else(|| match opt.min(3) {
+                    0 => 0,
+                    1 => 1,
+                    _ => 3,
+                })
                 .min(3)
         })
     }
@@ -640,7 +661,7 @@ impl Codegen {
         };
         // 位图必须和 `emit_insn` 那侧取的是同一个：两条臂（处置 / 记账）按不同位图
         // 走就是「削了一条又拿旧写集记账」，产物与仪表会同时对不上。
-        let bo_rules = crate::codegen::x86_64::blockopt::rules();
+        let bo_rules = crate::codegen::x86_64::blockopt::rules_for_opt(self.opt_level);
         self.block_state
             .observe_at_call(insn, &self.volatile_frames, cp, bo_rules);
     }
@@ -698,7 +719,7 @@ impl Codegen {
         let bo_rules = if self.volatile_slots_overflow {
             0
         } else {
-            crate::codegen::x86_64::blockopt::rules()
+            crate::codegen::x86_64::blockopt::rules_for_opt(self.opt_level)
         };
         let verdict = if bo_rules != 0 {
             self.block_state
@@ -825,7 +846,7 @@ impl Codegen {
                 let kind = Self::classify_peep(insn);
                 let idem = Self::is_idempotent_move(insn.gas_text.as_deref());
                 let repeat_safe = Self::peep_repeat_safe(insn);
-                let level = Self::peep_level();
+                let level = Self::peep_level_for(self.opt_level);
                 // 死写回删：上一条**整条写**了某个号 d，而这一条又**整条重写** d（且不读它），
                 // 那条写就在任何路径上都到不了读点。
                 //
@@ -1057,7 +1078,7 @@ impl Codegen {
     /// 里那三条完全一样（那边是消费点，这里是生产点，两处必须同一个口径）。
     fn a2_contribute(&mut self, target: &str) {
         use crate::codegen::x86_64::blockopt as bo;
-        if bo::rules() & bo::R_LABELJOIN == 0
+        if bo::rules_for_opt(self.opt_level) & bo::R_LABELJOIN == 0
             || self.a2_no_inherit
             || self.a2_required_edges(target).is_none()
             || self.labels.contains_key(target)
@@ -1113,7 +1134,7 @@ impl Codegen {
         let req = self.a2_required_edges(name);
         let seen = self.a2_seen.get(name).copied().unwrap_or(0);
         let join = matches!(req, Some(r) if r != 0 && r == seen);
-        let inherit = bo::rules() & bo::R_LABELJOIN != 0
+        let inherit = bo::rules_for_opt(self.opt_level) & bo::R_LABELJOIN != 0
             && !self.a2_no_inherit
             && (matches!(req, Some(0)) || join);
         if inherit {

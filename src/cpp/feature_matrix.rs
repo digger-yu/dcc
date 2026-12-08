@@ -354,8 +354,7 @@ impl CppFeature {
 ///
 /// 为什么做成库函数而不是 CLI 子命令: `driver.rs` / `cli.rs` 正在被并行修改,
 /// 而矩阵真源就在本文件; 直接导出函数可以让"缺口报告"与"路径决策"读同一份
-/// `level()` / `native_supported()`, 不会出现第二套统计口径 (方案的数字矛盾正
-/// 来自人工统计).
+/// `level()` / `native_supported()`, 不会出现第二套统计口径 (人工统计出过数字矛盾)。
 ///
 /// 每行格式: `VariantName<TAB>native=0|1<TAB>e2e=0|1<TAB>level=<档位名>`
 pub fn report_lines() -> Vec<String> {

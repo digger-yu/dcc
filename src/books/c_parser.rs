@@ -1578,16 +1578,19 @@ fn d1005_one_predicate_three_copies_one_soft_flag_and_one_reader() {
     assert_eq!(count("self.d1005_ask_return(&val, d1005_val_failed);"), 1, "读者只一枚");
     assert_eq!(count("Diagnostic::err(\"E1207\""), 1, "一枚码一处分配");
     assert_eq!(count("Diagnostic::warn(\"W1207\""), 1, "软档码一处分配");
+    // 注：赋值的 `ic_assign`/`ic_init` 新户**不读**这枚方言旗 —— 宿主实测
+    // `-Wint-conversion` 在赋值/初始化上恒为 warning（三档同判、rc=0）⇒ 仍为 3。
     assert_eq!(
         count("self.opts.permissive || self.opts.c89_mode"),
         3,
         "软硬旗复用同一枚方言旗（🟢 `D863` + 🟢 `D1024` + 本户），不另立档位判断"
     );
-    // ①②两句在 🟢 `D1024`（`ic_argpass`）与本户（`ic_return`）各一份抄本 ⇒ 实数 2；
-    // ③句是 `ic_return` 专有 ⇒ 1。两户不同 errtype，不并成一枚。
+    // ①②两句在 🟢 `D1024`（`ic_argpass`）、本户（`ic_return`）与新户（`ic_assign`/`ic_init`）
+    // 各一份抄本 ⇒ 实数 3（`ic_assign` 同一座里按 is_init 岔开头，只算一份）；
+    // ③句是 `ic_return` 专有 ⇒ 1。三户不同 errtype，不并成一枚。
     for (s, want) in [
-        ("makes integer from pointer without a cast", 2),
-        ("makes pointer from integer without a cast", 2),
+        ("makes integer from pointer without a cast", 3),
+        ("makes pointer from integer without a cast", 3),
         ("incompatible types when returning type", 1),
     ] {
         assert_eq!(count(s), want, "三族抄本枚数: {s}");

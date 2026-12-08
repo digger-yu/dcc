@@ -1,0 +1,4 @@
+error[E1209]: break statement not within loop or switch
+  --> <file>:4:5
+   4 |    break;
+     |     ^^^^^

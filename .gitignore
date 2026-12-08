@@ -42,6 +42,11 @@ Thumbs.db
 tests/gcc-torture/
 tests/gcc-dg/
 
+# gcc vs dcc 基准：测试程序由 scripts/bench_vs_gcc.sh 首次运行时浅克隆到此处，结果目录同理
+tests/bench/turing_machine/
+tests/bench/sqlite/
+bench-results/
+
 # Autotools / configure artifacts
 config.log
 config.status

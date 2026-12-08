@@ -1096,6 +1096,20 @@ impl Insn {
     /// LEA reg64, [base + index*scale=1] (SIB form, disp=0).
     /// Example: lea r11, [rbx+r10] = 4F 8D 1C D3.
     pub fn lea_base_index(dst: u8, base: u8, index: u8) -> Self {
+        Self::lea_base_index_scale(dst, base, index, 1)
+    }
+
+    /// LEA reg64, [base + index*scale + 0]，`scale ∈ {1,2,4,8}`。
+    ///
+    /// 存在的理由：`x * 3` 这类小常数乘法可以写成一条 `lea dst,[dst+dst*2]`，
+    /// 省掉「先物化常量 → imul」那条 3 条的形态（见 `emit/expr/dispatch.rs` 的
+    /// 常量乘法三档表）。编码侧的 SIB scale 位（`opcode.rs` 的 `Lea` 路径 B）
+    /// 本来就支持 1/2/4/8，缺的只是这个构造入口。
+    ///
+    /// `scale == 1` 与老入口逐字节相同（老入口现在就是转调这里）。
+    /// 调用方须保证 `dst != 4`（rsp 在 SIB 里是「无 index」的编码），
+    /// `base`/`index` 取 12(r12) 是合法形态（走 REX.B/REX.X）。
+    pub fn lea_base_index_scale(dst: u8, base: u8, index: u8, scale: u8) -> Self {
         use crate::codegen::x86_64::opcode::{MemOperand, Operand};
         Insn::new(
             X86_64Opcode::Lea {
@@ -1103,7 +1117,7 @@ impl Insn {
                 mem: MemOperand {
                     disp: 0,
                     base: Some(base),
-                    index: Some((index, 1)),
+                    index: Some((index, scale)),
                     seg: None,
                 },
                 rip_relative: false,

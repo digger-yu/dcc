@@ -202,6 +202,15 @@ fn inline_window_safe(
         if (info.reads_mem || info.has_side_effect) && inst_clobbers_memory(&other.kind) {
             return None;
         }
+        // 反方向：带副作用的定义（Call/Store）被推迟到一条**普通内存读**之后，那次读
+        // 就会看到副作用写之前的值。`Load` 不是写，`inst_clobbers_memory` 不认它，
+        // 于是下面这条曾被漏掉：`x[0] |= foo()` 的 SSA 序列是
+        // `call foo; load x[0]; or; store`，重建把 call 内联进 `or` 的右操作数后，
+        // 代码生成先算左操作数（读 x[0]）再调 foo，读到 foo 写之前的 2，
+        // 最终 x[0]=3 而不是 131（execute/pr58943.c）。
+        if info.has_side_effect && inst_reads_memory(&other.kind) {
+            return None;
+        }
         if inst_written_bases(&other.kind, other.dest.as_ref(), addr_base)
             .iter()
             .any(|b| info.read_bases.contains(b))

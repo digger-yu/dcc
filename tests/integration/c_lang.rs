@@ -358,7 +358,7 @@ int main(void) {
     assert_eq!(rc, 0, "indirect call assignment failed (rc={rc})");
 }
 
-/// §0.3 D80: 下标 / 解引用 / arrow 成员的基数要的是「那个指针表达式的值」，
+/// D80: 下标 / 解引用 / arrow 成员的基数要的是「那个指针表达式的值」，
 /// 而不是「那个 lvalue 所在的地址」。夹具自校验（28 条 expect 全部来自 gcc
 /// 直编实测常量），返回不一致的条数，因此与 gcc 直编一样必须是 0。
 /// 改前 `(*gpp)[i]` 一族读侧静默错值、写侧偏移落在存放指针的位置上。
@@ -374,7 +374,7 @@ fn index_deref_base_uses_value_not_address() {
     assert_eq!(rc, 0, "D80 index/deref base value-vs-address failed (rc={rc})");
 }
 
-/// §0.3 D135: >8 字节聚合按值返回 (Integer-class `rax:rdx`) 的**返回端形态分发**。
+/// D135: >8 字节聚合按值返回 (Integer-class `rax:rdx`) 的**返回端形态分发**。
 /// 夹具自校验 (12 条 expect 全部来自 gcc 直编实测常量), 返回不一致的条数, 因此与
 /// gcc 直编一样必须是 0。改前三条独立破口都是静默错值: no-op `Cast` 包装绕过正确臂
 /// (`cast_ident`/`cast_deref`/`cast_member`)、初始化器硬编码 `-frame_size + 8` 槽
@@ -394,7 +394,7 @@ fn aggregate_return_delivery_routes_by_stripped_shape() {
     assert_eq!(rc, 0, "D135 aggregate return delivery failed (rc={rc})");
 }
 
-/// §0.3 D136: 尺寸 ∉ {1,2,4,8} 的聚合被**整体赋值**时的存储宽度分发, 以及
+/// D136: 尺寸 ∉ {1,2,4,8} 的聚合被**整体赋值**时的存储宽度分发, 以及
 /// 「取源 / 结果值交付」两条轴在各站点上的归一。夹具十二组自校验 (① Deref ② Index
 /// ③ 值语境与链式 ④ CompoundLit ⑤ 副作用单次求值 ⑥ Member 与具名局部锚点
 /// ⑦ 内存返回作源 ⑧ 寄存器返回 >8 作源 ⑨ Member 形的结果值交付 (f9 返工)
@@ -413,7 +413,7 @@ fn aggregate_assign_store_width_and_delivery_axes_agree() {
     assert_eq!(code, 0, "D136 aggregate assign store width failed (rc={code})");
 }
 
-/// §0.3 D152: **返回端** 「尺寸 <=8 的聚合以值交付」的形态分类必须问单一真源
+/// D152: **返回端** 「尺寸 <=8 的聚合以值交付」的形态分类必须问单一真源
 /// `agg_retval_src_is_init_form` (内部先剥 no-op `Cast`)。旧写法在同一文件里留了
 /// 一份**不剥壳**的 `matches!(e, CompoundLit | InitList)`, 于是
 /// `return (struct S)(struct S){…}` 判假、不发那步「从 rax 地址回读值」的
@@ -430,7 +430,7 @@ fn small_aggregate_return_delivery_strips_noop_cast() {
     assert_eq!(code, 0, "D152 small aggregate return delivery failed (rc={code})");
 }
 
-/// §0.3 D154: **块作用域**声明的聚合变量用复合字面量初始化时, 「这次初始化是否必须
+/// D154: **块作用域**声明的聚合变量用复合字面量初始化时, 「这次初始化是否必须
 /// 整块拷贝」必须问单一真源 `agg_assign_is_whole_copy`。后端为函数体顶层声明与内层块
 /// 声明写了**两条**发射路径, 只有前者有复合字面量条款; `gen_block_item` 历史上自写
 /// `ty.size() > 8` 阈值且**完全没有** CL 条款, 于是 `sizeof(S) <= 8` 的 struct/union 在
@@ -441,7 +441,7 @@ fn small_aggregate_return_delivery_strips_noop_cast() {
 /// **59 条 FAIL (rc=59)**, 修法后 0 条且 stdout 与 gcc **逐字节相同** —— 失效形态是交出
 /// 地址字节, 只断言 dcc 自身 rc 拦不住。⑪ 组钉的是本站修法的另一半增益: 内层块 × 奇尺寸 ×
 /// **成员访问源** (`hs.m` / `p->m`), 七形在返工前件为栈残值、修法后与 gcc 逐字相同; 同形
-/// 搬到**函数体顶层**实测仍坏 (已单独登记 §0.3 D157, 不并入本站)。③ 组的 12/24 字节与
+/// 搬到**函数体顶层**实测仍坏 (已单独登记 D157, 不并入本站)。③ 组的 12/24 字节与
 /// ⑩ 组的顶层裸形是**修前修后都必须绿**的守卫形 (顶层**裹壳**形是 D150, 按单站单根因
 /// 纪律不放进本夹具)。
 #[test]
@@ -8976,9 +8976,19 @@ fn d742_block_scope_static_initializers_match_the_host_gcc() {
             out.status.success(),
             "d742blk R13 {std}: 本站 rc 变了 ⇒ 那一格（🔴 D740）若已修，把这枚钉档一起摘掉\n{ds}"
         );
+        // 改钉留痕（赋值的 `ic_assign`/`ic_init` 收口那一轮）：本站不再零句 ——
+        // 现在交的正是宿主那一句 `-Wint-conversion`（`W1211`）。仍然差的那一半是
+        // gcc 多出的 `initializer element is not computable at load time`（🔴 D740 未修），
+        // 所以这里钉「只交那一枚 warning」，不冒充整串已对齐。
+        let dd = d838_dcc_diags(&ds);
+        assert_eq!(
+            dd.len(),
+            1,
+            "d742blk R13 {std}: 本站在这一形上只该交 `-Wint-conversion` 那一句\n{ds}"
+        );
         assert!(
-            d838_dcc_diags(&ds).is_empty(),
-            "d742blk R13 {std}: 本站一句不交才是当前实测档（🔴 D740 未修）\n{ds}"
+            dd[0].1.contains("makes integer from pointer"),
+            "d742blk R13 {std}: 交的不是宿主那一句\n{ds}"
         );
         fs::remove_file(&dobj).ok();
     }

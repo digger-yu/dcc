@@ -276,10 +276,9 @@ fn builtin_constant_p_full_run_returns_zero() {
     assert_eq!(rc, 0, "builtin_constant_p_full should return 0, got {rc}");
 }
 
-/// 反向护栏（带覆盖率插桩）：`__builtin_constant_p(<源码局部变量>)` 必须答 0。
-///
-/// 插桩点现在排在优化之后，因此不得反过来影响 constp 的答案；`int x = 1;` 不是
-/// 整型常量表达式（只有内联器造的 `__inl*$` 临时量算），gcc/clang 都答 0。
+/// 覆盖率插桩不得改变 `__builtin_constant_p` 的答案：`int x = 1;` 这种源码局部
+/// 在 -O1 起按 gcc 口径答 1（-O0 才答 0，见 `execute/builtin-constant.c`），
+/// 而 `volatile` 读取必须始终答 0。
 /// main TU 用 `-fsanitize-coverage=trace-pc` 编译，KCOV 桩单独编译/链接（用户态
 /// 没有 KCOV 运行时，且桩本身若被插桩会自递归）。
 #[test]

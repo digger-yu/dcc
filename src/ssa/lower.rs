@@ -559,13 +559,12 @@ pub(super) fn insert_loop_phis(func: &mut Function) {
             },
             _ => vec![],
         };
-        let from_doms = match doms.get(&bb_name) {
-            Some(d) => d,
-            None => continue,
-        };
+        if !doms.contains(&bb_name) {
+            continue;
+        }
         for succ in successors {
             // Back edge: target dominates source
-            if from_doms.contains(&succ) {
+            if doms.dominates(&succ, &bb_name) {
                 back_edges.push((bb_name.clone(), succ));
             }
         }

@@ -25,7 +25,7 @@ int useb(bool x) { return x ? 100 : 200; }
 
 // 编译期半边只能折**整数域**的形状 (浮点常量求值不在 `cpp_const_eval` 的定义域里,
 // 写成 `static_assert((bool)3.5 == 1)` 会得到「not evaluatable」的空过警告 ——
-// 那正是 §5 反对的单向判据, 所以浮点那一半全部放到下面的运行期 printf 里)。
+// 那正是判据所反对的单向证据, 所以浮点那一半全部放到下面的运行期 printf 里)。
 static_assert((bool)5 == 1, "conv.bool: 5 -> true");
 static_assert((bool)0 == 0, "conv.bool: 0 -> false");
 static_assert((bool)(1 << 8) == 1, "conv.bool: 256 -> true (低字节为 0 也算真)");

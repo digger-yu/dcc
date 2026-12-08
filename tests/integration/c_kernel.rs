@@ -607,6 +607,10 @@ fn orc_consumer_function_boundaries_objtool() {
 #[test]
 #[cfg(unix)]
 fn kasan_runtime_out_of_bounds() {
+    if let Some(why) = harness::asan_runtime_unavailable() {
+        eprintln!("skip kasan_runtime_out_of_bounds: {why}");
+        return;
+    }
     let source = "extern void *malloc(unsigned long);\n\
 int main(void) {\n\
     int *p = (int *)malloc(4);\n\

@@ -1073,3 +1073,381 @@ pub fn run(module: &mut crate::ir::Module) -> bool {
     }
     changed
 }
+
+// ---------------------------------------------------------------------------
+// 未使用返回值的 `__*_chk` 打印调用下沉
+// ---------------------------------------------------------------------------
+
+// glibc 的 `_FORTIFY_SOURCE` 把 `printf`/`fprintf`/`vprintf`/`vfprintf` 改写成
+// `__printf_chk` 一族。GCC 在这一族调用点**结果没人用**时会把它们继续降成
+// `puts`/`putchar`/`fwrite`/`fputc`（`gimple_fold_builtin_printf` 的同一套判据），
+// 而不是真的调 `__*_chk`。gcc.c-torture 的 `printf-chk-1.c` 一族用例正是靠这个
+// 行为做判据：TU 自己定义了一份会在「第二次进入」时 `abort()` 的 `__printf_chk`，
+// 断言只有「可降级」的格式串会绕过它。
+//
+// 降级规则（与 GCC 现有实现逐条对齐，断言值就是实测出来的）：
+//   * `printf` 族（输出到 stdout）：合成串为空 ⇒ 整条语句消失；单字节 ⇒
+//     `putchar`；以 '\n' 结尾 ⇒ `puts`（去掉那一个换行，puts 自己补）；
+//     其它（例如 `"hello"`、`"%s","hello"`）⇒ 不动。
+//   * `fprintf` 族（任意流）：空串 ⇒ 语句消失；单字节 ⇒ `fputc`；其余 ⇒
+//     `fwrite(str, 1, len, stream)`。
+//   * 只认格式串是**字面量**、转换说明只有 `%%`/`%s`/`%c`，且 `%s` 的实参是
+//     无内嵌 NUL 的字符串字面量、`%c` 的实参是整型常量。`%*d`/`%5s`/`%n`
+//     之类一律不动（宽度/精度/未知实参都算「判不了」）。
+//   * 被丢掉的实参（fortify flag、`va_list`）必须是不求值也不发代码的标量读；
+//     `stdout` 这类全局读可以丢，函数调用（可能带副作用）则整条不折。
+//   * 目标符号必须在 TU 里**有声明**（`<stdio.h>` 已经进来）：freestanding
+//     环境没有这几个 libc 符号，凭空引入会让链接失败，所以整趟直接跳过。
+//
+// 只在 -O1 起跑（`opt` 管线在 `level == 0` 提前返回之后调用），与 GCC 一致：
+// -O0 保留真实的 `__*_chk` 调用，调试时看得见。
+
+/// 一条候选调用拆出的各段实参。
+struct ChkCall<'a> {
+    /// `fprintf`/`vfprintf` 族（有显式流实参）。
+    to_stream: bool,
+    /// `v*` 族：格式实参来自 `va_list`，因此只接受「格式串内没有任何转换」。
+    from_va_list: bool,
+    stream: Option<&'a Expr>,
+    fmt: &'a Expr,
+    varargs: &'a [Expr],
+}
+
+fn chk_call<'a>(name: &str, args: &'a [Expr]) -> Option<ChkCall<'a>> {
+    let (to_stream, from_va_list, fmt_idx, stream, dropped): (
+        bool,
+        bool,
+        usize,
+        Option<usize>,
+        Vec<usize>,
+    ) = match name {
+        "__printf_chk" if args.len() >= 2 => (false, false, 1, None, vec![0]),
+        "__fprintf_chk" if args.len() >= 3 => (true, false, 2, Some(0), vec![1]),
+        "__vprintf_chk" if args.len() >= 3 => (false, true, 1, None, vec![0, 2]),
+        "__vfprintf_chk" if args.len() >= 4 => (true, true, 2, Some(0), vec![1, 3]),
+        _ => return None,
+    };
+    // 丢掉的一侧若有可观察效果（volatile 读、调用……），整条不动。
+    for &i in &dropped {
+        if crate::semantics::discarded_value_needs_code(&args[i]) {
+            return None;
+        }
+    }
+    let varargs: &[Expr] = if from_va_list {
+        debug_assert!(args.len() == fmt_idx + 2);
+        &[]
+    } else {
+        &args[fmt_idx + 1..]
+    };
+    Some(ChkCall {
+        to_stream,
+        from_va_list,
+        stream: stream.map(|i| &args[i]),
+        fmt: &args[fmt_idx],
+        varargs,
+    })
+}
+
+/// 字面整型常量（含 `'x'` 与取负），供 `%c` 用。
+fn literal_int(e: &Expr) -> Option<i128> {
+    match e {
+        Expr::Int { v, .. } | Expr::Char { v, .. } => Some(*v),
+        Expr::Unary {
+            op: UnOp::Neg, e, ..
+        } => literal_int(e)?.checked_neg(),
+        Expr::Cast { e, .. } => literal_int(e),
+        _ => None,
+    }
+}
+
+/// 按 printf 语义把字面格式串展开成输出字节。
+///
+/// `None` = 判不了（含不支持/有宽度精度的转换、实参不是编译期已知量、
+/// 字符串字面量带内嵌 NUL、实参个数对不上）。`from_va_list` 为真时不允许
+/// 任何需要实参的转换（`va_list` 里的实参在编译期不可见）。
+fn expand_format(fmt: &Expr, varargs: &[Expr], from_va_list: bool) -> Option<Vec<u8>> {
+    let Expr::String { data, .. } = fmt else {
+        return None;
+    };
+    // 字面量按 C 语义以 NUL 结尾；格式串本身碰到内嵌 NUL 就等于截断。
+    let bytes = data.strip_suffix(&[0])?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut ai = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        i += 1;
+        if c != b'%' {
+            out.push(c);
+            continue;
+        }
+        // `%` 后的任何 flags/宽度/精度/长度修饰都不认（只有裸的 %%、%s、%c）。
+        let conv = *bytes.get(i)?;
+        i += 1;
+        match conv {
+            b'%' => out.push(b'%'),
+            b's' => {
+                if from_va_list {
+                    return None;
+                }
+                let arg = varargs.get(ai)?;
+                ai += 1;
+                let Expr::String { data, .. } = arg else {
+                    return None;
+                };
+                let s = data.strip_suffix(&[0])?;
+                // 内嵌 NUL：printf("%s") 会在此截断，拼接整段就错了。
+                if s.contains(&0) {
+                    return None;
+                }
+                out.extend_from_slice(s);
+            },
+            b'c' => {
+                if from_va_list {
+                    return None;
+                }
+                let arg = varargs.get(ai)?;
+                ai += 1;
+                let v = literal_int(arg)?;
+                out.push((v as u32 & 0xff) as u8);
+            },
+            _ => return None,
+        }
+    }
+    if ai != varargs.len() {
+        return None;
+    }
+    Some(out)
+}
+
+/// 合成的字符串字面量（带结尾 NUL）。`ty` 用 `char *`：消费方只取地址
+/// （`puts`/`fwrite` 的实参、`putchar` 不用），`sizeof` 不会落到它上面。
+fn mk_str(bytes: &[u8], span: &Span) -> Expr {
+    let mut data = bytes.to_vec();
+    data.push(0);
+    Expr::String {
+        data,
+        span: span.clone(),
+        ty: Type::Ptr(TyBox::new(Type::Char.into())),
+    }
+}
+
+fn mk_call(name: &str, template: &Expr, args: Vec<Expr>, ret_ty: Type, span: &Span) -> Expr {
+    // 复用原 callee 节点（只换名字）：参数分类走 `func_param_types` 里 TU
+    // 声明的原型，不依赖这个 Ident 的 `ty`。
+    let mut callee = template.clone();
+    if let Expr::Ident { name: nm, .. } = &mut callee {
+        nm.name = name.into();
+    }
+    Expr::Call {
+        callee: Box::new(callee),
+        args,
+        span: span.clone(),
+        ty: ret_ty,
+    }
+}
+
+fn empty_block(span: &Span) -> Stmt {
+    Stmt::Block {
+        b: Block {
+            items: Vec::new(),
+            span: span.clone(),
+        },
+        span: span.clone(),
+    }
+}
+
+/// 尝试把一条「返回值没人用」的 `__*_chk` 调用降级；成功返回替换语句。
+fn lower_call(e: &Expr) -> Option<Stmt> {
+    let Expr::Call {
+        callee, args, span, ..
+    } = e
+    else {
+        return None;
+    };
+    let Expr::Ident { name, .. } = &**callee else {
+        return None;
+    };
+    let c = chk_call(name.name.as_str(), args)?;
+    let out = expand_format(c.fmt, c.varargs, c.from_va_list)?;
+    if c.to_stream {
+        let stream = c.stream?;
+        // 流一侧 GCC 只折两种形状：格式串**没有转换**（纯字面量），或格式串本身
+        // 恰好是一个 `%s`/`%c`。`"%s\n"` 这类带字面尾巴的不折 —— printf-chk 一族
+        // 用例的 `should_optimize` 判据就是按这条边界写的。
+        if fmt_has_conversion(c.fmt) && !fmt_is_single_conversion(c.fmt) {
+            return None;
+        }
+        if out.is_empty() {
+            return Some(empty_block(span));
+        }
+        if out.len() == 1 {
+            let args = vec![
+                Expr::Int {
+                    v: out[0] as i128,
+                    span: span.clone(),
+                    ty: Type::Int,
+                },
+                stream.clone(),
+            ];
+            return Some(Stmt::Expr {
+                e: mk_call("fputc", callee, args, Type::Int, span),
+                span: span.clone(),
+            });
+        }
+        let len = out.len() as i128;
+        let args = vec![
+            mk_str(&out, span),
+            Expr::Int {
+                v: 1,
+                span: span.clone(),
+                ty: Type::ULong,
+            },
+            Expr::Int {
+                v: len,
+                span: span.clone(),
+                ty: Type::ULong,
+            },
+            stream.clone(),
+        ];
+        return Some(Stmt::Expr {
+            e: mk_call("fwrite", callee, args, Type::ULong, span),
+            span: span.clone(),
+        });
+    }
+    // stdout 一侧：只做 GCC 会做的三种（空串 / 单字符 / 末尾换行）。
+    if out.is_empty() {
+        // `printf("%s", "")` 与 `printf("")` 一样整条删掉（GCC 的 printf 一侧
+        // 只看输出是否为空，不看有没有转换）。
+        return Some(empty_block(span));
+    }
+    if out.len() == 1 {
+        let args = vec![Expr::Int {
+            v: out[0] as i128,
+            span: span.clone(),
+            ty: Type::Int,
+        }];
+        return Some(Stmt::Expr {
+            e: mk_call("putchar", callee, args, Type::Int, span),
+            span: span.clone(),
+        });
+    }
+    if out.last() == Some(&b'\n') && !out.contains(&0) {
+        let body = &out[..out.len() - 1];
+        let args = vec![mk_str(body, span)];
+        return Some(Stmt::Expr {
+            e: mk_call("puts", callee, args, Type::Int, span),
+            span: span.clone(),
+        });
+    }
+    None
+}
+
+/// 格式串里是否出现过转换说明（`%%` 不算）。
+fn fmt_has_conversion(fmt: &Expr) -> bool {
+    let Expr::String { data, .. } = fmt else {
+        return false;
+    };
+    let bytes = data.strip_suffix(&[0]).unwrap_or(data);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        match bytes.get(i + 1) {
+            Some(b'%') => i += 2,
+            // 任何其它 `%X` 都算转换（`%d`/`%s`/`%c`/带宽度……）。
+            Some(_) => return true,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// 格式串本身恰好是 `%s` / `%c`（没有 flags/宽度/前后缀）。
+fn fmt_is_single_conversion(fmt: &Expr) -> bool {
+    let Expr::String { data, .. } = fmt else {
+        return false;
+    };
+    let bytes = data.strip_suffix(&[0]).unwrap_or(data);
+    bytes == b"%s".as_slice() || bytes == b"%c".as_slice()
+}
+
+fn lower_stmt(s: &mut Stmt, changed: &mut bool) {
+    match s {
+        Stmt::Expr { e, .. } => {
+            if let Some(rep) = lower_call(e) {
+                *s = rep;
+                *changed = true;
+            }
+        },
+        Stmt::If { then_, else_, .. } => {
+            lower_stmt(then_, changed);
+            if let Some(el) = else_ {
+                lower_stmt(el, changed);
+            }
+        },
+        Stmt::While { body, .. } | Stmt::Do { body, .. } => lower_stmt(body, changed),
+        Stmt::For { init, body, .. } => {
+            if let Some(init) = init {
+                lower_stmt(init, changed);
+            }
+            lower_stmt(body, changed);
+        },
+        Stmt::Block { b, .. } => lower_block(b, changed),
+        Stmt::Label { stmt, .. } => lower_stmt(stmt, changed),
+        Stmt::Switch { cases, prelude, .. } => {
+            for item in prelude {
+                if let BlockItem::Stmt(s) = item {
+                    lower_stmt(s, changed);
+                }
+            }
+            for case in cases {
+                lower_block(&mut case.body, changed);
+            }
+        },
+        Stmt::Invoke { call, .. } => lower_stmt(call, changed),
+        _ => {},
+    }
+}
+
+fn lower_block(b: &mut Block, changed: &mut bool) {
+    for item in &mut b.items {
+        if let BlockItem::Stmt(s) = item {
+            lower_stmt(s, changed);
+        }
+    }
+}
+
+/// 整模块跑一趟；`true` = 有调用被降级。
+pub fn lower_unused_io_calls(module: &mut crate::ir::Module) -> bool {
+    let prog = module.source_mut();
+    // 只有 TU 里声明过这些 libc 目标符号时才动手（freestanding 没有 stdio）。
+    let mut declared_ok = [false; 4];
+    let targets = ["puts", "putchar", "fwrite", "fputc"];
+    for d in &prog.decls {
+        if let Decl::Func(f) = d {
+            if let Some(i) = targets.iter().position(|t| *t == f.name.name.as_str()) {
+                declared_ok[i] = true;
+            }
+        }
+    }
+    if !declared_ok.iter().all(|&x| x) {
+        return false;
+    }
+    let mut changed = false;
+    for d in &mut prog.decls {
+        let Decl::Func(f) = d else {
+            continue;
+        };
+        let Some(body) = f.body.as_mut() else {
+            continue;
+        };
+        lower_block(body, &mut changed);
+    }
+    changed
+}

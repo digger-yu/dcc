@@ -1,4 +1,4 @@
-// D(cc1-configure) / §7: 两个命名空间各有一枚同名类模板 `check`.
+// D(cc1-configure): 两个命名空间各有一枚同名类模板 `check`.
 //
 // GCC `configure` 的 C++14 探针就是这一形 (`cxx11::test_static_assert::check`
 // 与 `cxx11::test_double_right_angle_brackets::check`). 未限定查找必须按**书写点

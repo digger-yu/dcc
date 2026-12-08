@@ -1928,7 +1928,7 @@ enum DeferredCompletenessSite {
 ///
 /// 只剥**一层**: [dcl.ref]/9 的引用折叠已保证 HIR 里不会出现两层引用 (实测
 /// `int *&b = a;` 的 `b` 记为 `LValueRef(Pointer(Int))`), 一层就够; 剥到底反而会把
-/// 「类型记账不诚实」的形状 (§0.3 D81/D82) 悄悄改变间接次数 —— 那是静默错值。
+/// 「类型记账不诚实」的形状 (D81/D82) 悄悄改变间接次数 —— 那是静默错值。
 #[derive(Debug, PartialEq, Eq)]
 enum DerefBase {
     /// 基数是 `Pointer(T)`: 间接运算的结果类型是 `T`。
@@ -12606,7 +12606,7 @@ impl Sema {
                 self.decl_type_of_expr(&d.expr, d.is_unparenthesized_entity())
             },
             // D317: 顶层 cv 是**类型身份**的一部分 (decltype 折叠与偏特化匹配都要它),
-            // 但 `CxxType` 至今没有对象顶层 cv 位 (§0.3 的 cv-on-leaves 缺口)。
+            // 但 `CxxType` 至今没有对象顶层 cv 位 (cv-on-leaves 缺口)。
             // 过桥时如实丢掉这一位, 与 parser 此前对变量声明头的处理逐字一致
             // —— 这里不新造第二位表示, 避免两套 cv 真源漂移。
             MangleType::Qualified { to, .. } => self.convert_type(to),
@@ -16074,7 +16074,7 @@ impl Sema {
                         // D96: 一元 `*` / `->` 早已按 [expr.unary.op]/1 剥一层引用
                         // (`classify_deref_base`), 下标同理: `H *const &r; r[i];` 与
                         // `p[i]` 同义。曾经不剥是因为下标基数的「值」在降级里被当成
-                        // 「左值地址」(§0.3 D80, 纯 C `int **pp; (*pp)[i];` 即命中) ——
+                        // 「左值地址」(D80, 纯 C `int **pp; (*pp)[i];` 即命中) ——
                         // D80 修完后该前提消失, 本站放开类型侧, 并在 `lower_ir` 侧用
                         // 与 D79 `deref_base_pointer_value` 同一张 `deref_base_form`
                         // 窄门控守住取值: 只 `Local` (具名 / 形参引用) 与 `Call`
@@ -26958,7 +26958,8 @@ impl Sema {
     ///
     /// 只做**偏好**不做**过滤**是刻意的: 若把不可行的候选从表里剔除，
     /// `struct T { T (T&); };  T u (T (1));`（g++ 硬拒）会从「今天过收并调它」变成
-    /// 「回落到隐式拷贝构造」⇒ 用一次响亮的过收换来一个静默错值的 `.o`（§0 红线）。
+    /// 「回落到隐式拷贝构造」⇒ 用一次响亮的过收换来一个静默错值的 `.o`（本项目红线：
+    /// 宁可响亮拒绝，不产静默错值）。
     fn pick_ctor_of_kind(
         &self,
         class_id: ClassId,
@@ -34283,7 +34284,7 @@ mod tests {
     ///    `pick_ctor_of_kind` 里 `ctor_first_param_binds` 必须先问; 而
     ///    `ctors_of_kind`（分类那一座）本体**不许**读 `to_cv` —— 它服务的是所有
     ///    「不按实参挑构造」的位点, 在这里加判据就会把「全部候选都接不住」那一族
-    ///    从响亮降级成回落隐式拷贝构造（§0 红线）。
+    ///    从响亮降级成回落隐式拷贝构造（宁可响亮拒绝，不产静默错值）。
     #[test]
     fn d544_ref_binding_cv_tier_has_one_judge_four_use_points_and_one_supplier() {
         let src = include_str!("sema.rs");
@@ -35114,7 +35115,7 @@ mod tests {
             .expect_err("D661: `const decltype (C::v)` 变量必须仍只读 (g++ 同形拒)");
         assert!(err.contains("assignment of read-only"), "D661: 变量的 const 丢了, 实得: {err}");
         // ③ 边界桩：`const decltype (auto)` 仍被拒 —— 但**不是本站那枚守卫的功劳**（守卫按实测
-        //     零读数已撤，见进度页 `D661` 站 §三）。拒它的是下游那几座，g++ 同侧
+        //     零读数已撤，见台账 `D661`）。拒它的是下游那几座，g++ 同侧
         //     (`‘decltype (auto)' cannot be cv-qualified`)。这一格钉的是「本站没把这条路放宽」，
         //     而变量那一圈的另一半（`const decltype (auto) cv1 = 1;` 实测被收）另登 `D664`。
         let auto_typedef = "typedef const decltype (auto) ta;\n";
@@ -39125,7 +39126,7 @@ struct E { A a; C c; Node n; };
     #[test]
     fn d79_classify_deref_base_strips_exactly_one_layer() {
         // [dcl.ref]/9 的引用折叠保证 HIR 里不会出现两层引用, 所以谓词只剥一层。
-        // 这条把规则钉死: 若哪天类型记账不诚实 (§0.3 D82 的 `int *&b = a;`) 产出了
+        // 这条把规则钉死: 若哪天类型记账不诚实 (D82 的 `int *&b = a;`) 产出了
         // 双层引用, 必须落到干净拒绝, 而不是「剥到底」悄悄改变间接次数。
         let i = CxxType::Integer {
             bits: 32,

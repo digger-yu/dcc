@@ -16,7 +16,7 @@
 //!    该入口现在**只**服务 native/legacy 的实体对照测试, 不再是编译产物路径
 //!    (借宿主 cc 编译那段已删除)。
 //!
-//! 本模块严格遵守方案对"路径统计可审计"的要求: 任何请求 legacy 的 TU 都会被
+//! 本模块严格遵守"路径统计可审计"的要求: 任何请求 legacy 的 TU 都会被
 //! `PathStats::record_legacy` 计入, 原因会 `record_fallback` 计入并出现在 verbose 输出中.
 
 use std::collections::HashMap;

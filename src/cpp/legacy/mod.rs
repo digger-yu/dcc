@@ -18,8 +18,7 @@
 //! 它**不再是编译路径**: 原先 driver 会把它输出的 C 文本交宿主 `cc -c` 编成 `.o`
 //! (E0504), 那条借宿主编译器的落地代码与配套 runtime 拼接
 //! (`lower_to_c_with_runtime`) 已整体删除, 因此"legacy 编过"不再有任何证据价值
-//! (原收敛方案 §0.3 D1 / §3 Step 2，该文档已退役；结论见
-//! `docs/cpp_native_gcc_ledger_local.md` 的 D1)。
+//! (D1、Step 2；结论见 `docs/cpp_native_gcc_ledger_local.md` 的 D1)。
 //! lower.rs 的实现可逐步迁入 `expr` / `layout` / `runtime` 子模块, 但本入口的签名保持稳定。
 //!
 //! 现在唯一的调用方是 native/legacy **实体集合对照**测试

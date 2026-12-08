@@ -44,6 +44,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::BinOp;
+use crate::ssa::cfg::Dominators;
 use crate::ssa::{BasicBlock, Function, Inst, InstKind, Operand, Phi, SsaVar};
 
 // 资源与延迟模型
@@ -847,8 +848,8 @@ fn pred_names(func: &Function, name: &str) -> Vec<String> {
     v
 }
 
-fn dominates(doms: &HashMap<String, HashSet<String>>, a: &str, b: &str) -> bool {
-    doms.get(b).map(|d| d.contains(a)).unwrap_or(false)
+fn dominates(doms: &Dominators, a: &str, b: &str) -> bool {
+    doms.dominates(a, b)
 }
 
 fn as_var(o: &Operand) -> Option<SsaVar> {
@@ -1031,11 +1032,7 @@ fn loop_bound(func: &Function, blk: &str) -> Option<(SsaVar, BinOp, i64, bool)> 
 /// `doms` 由调用方递下来（`classify_loop` 已经算过一次）：在这里面逐候选头重算
 /// 支配集是 O(头数²) 次全函数 COQH 定点，块数上百时编译会从毫秒退到分钟级
 /// （实测 255 块的语料上逾 2 分钟）。
-fn is_nested_in_other_loop(
-    func: &Function,
-    header: &str,
-    doms: &HashMap<String, HashSet<String>>,
-) -> bool {
+fn is_nested_in_other_loop(func: &Function, header: &str, doms: &Dominators) -> bool {
     for name in crate::ssa::ordered_block_names(func) {
         if name == header {
             continue;
@@ -1065,7 +1062,7 @@ fn is_nested_in_other_loop(
 
 /// 判定一个候选头是否是可流水的循环。
 ///
-/// 方案的三条前置全部在这里把关：单 latch 自然循环、区域是直线链（⇒不嵌套）、
+/// 三条前置全部在这里把关：单 latch 自然循环、区域是直线链（⇒不嵌套）、
 /// 编译期已知 trip count 且归纳变量是线性 `+1`。
 pub fn classify_loop(func: &Function, header: &str) -> Result<PipelinedLoop, &'static str> {
     let doms = crate::ssa::compute_dominators(func);
@@ -1160,7 +1157,7 @@ pub fn classify_loop(func: &Function, header: &str) -> Result<PipelinedLoop, &'s
         return Err("调度区内有调用（实参跨轮搬运会重复使用旧实参）");
     }
     if nodes.len() > 64 {
-        return Err("调度区超过 64 条指令（方案的准入上限）");
+        return Err("调度区超过 64 条指令（准入上限）");
     }
     // 判定指令不进调度区（为什么必须剔除，见 `PipelinedLoop::cond` 的注释）。
     // 它的位置随循环形态不同：`for` 在 latch（`for.step` 算下一轮的 `i<8`），
@@ -2674,11 +2671,7 @@ pub fn plan_for_header(func: &Function, header: &str) -> Result<PipelinePlan, &'
 /// 循环出口 phi 也会让块带 phi；只按「有 phi」筛候选，闸门就会把它们当头并报
 /// 「没有回边」。出口 phi 现在是常态（`insert_loop_phis` 给每个唯一出口都补），
 /// 不筛掉就多算一遍支配集并制造噪声拒因。
-pub(super) fn is_loop_header(
-    func: &Function,
-    header: &str,
-    doms: &HashMap<String, HashSet<String>>,
-) -> bool {
+pub(super) fn is_loop_header(func: &Function, header: &str, doms: &Dominators) -> bool {
     crate::ssa::cfg::collect_all_preds(func)
         .get(header)
         .is_some_and(|preds| {

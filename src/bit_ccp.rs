@@ -149,8 +149,27 @@ fn int_width(ty: &Type) -> Option<(u32, bool)> {
     })
 }
 
-fn cast_bits(b: Bits, width: u32) -> Bits {
-    b.truncate(width)
+/// 整数转换（C11 6.3.1.3）：按**数学值**转换，再对 `2^width` 取模。
+///
+/// 已知值时给出精确结果，因此 `(unsigned short)(signed char)-31` 得到 65505、
+/// `(int)(unsigned short)65535` 得到 65535、`(signed char)200` 得到 -56。
+/// 只做位模式截断会把前两者分别留在 8 位/16 位的原始模式下，符号性判断随之出错
+/// （实测 `execute/pr35163.c`：`a > (unsigned short)b` 被折成恒真，-O1 起无条件
+/// `abort()`）。
+///
+/// 值未知时退回截断：高位保持未知是保守方向（少折，不会错折）。
+fn cast_bits(b: Bits, src_signed: bool, width: u32) -> Bits {
+    match to_common_width(b, src_signed, width) {
+        Some(raw) if b.width <= width || b.known() => {
+            // `to_common_width` 已在 `width` 位上取模，按无符号读回即可精确重建。
+            Bits {
+                ones: raw & mask_for(width),
+                zeros: !raw & mask_for(width),
+                width: width.clamp(1, 128),
+            }
+        },
+        _ => b.truncate(width),
+    }
 }
 
 /// `_Bool` 目标的赋值不是「按 1 位截断」，而是 C11 6.3.1.2 的 `(v != 0)`
@@ -210,11 +229,67 @@ fn negate(b: Bits) -> Bits {
     }
 }
 
-/// 比较是否按有符号语义进行：任一侧是无符号整型时按无符号处理。
-fn cmp_signed(l: &Expr, r: &Expr) -> bool {
-    let ls = int_width(&l.ty()).map(|(_, s)| s).unwrap_or(true);
-    let rs = int_width(&r.ty()).map(|(_, s)| s).unwrap_or(true);
-    ls && rs
+/// 整数提升（C11 6.3.1.1p2）：rank 低于 `int` 的类型一律提升为 `int`。
+///
+/// 这不是「更宽就好」的近似：`unsigned short` 的全部值（0..65535）都能被 `int`
+/// 表示，所以它**提升成有符号 int**，而不是变成 `unsigned int`。比较的符号性
+/// 完全由提升后的类型决定，见 [`usual_arith`]。
+fn promote_int(ty: &Type) -> Option<(u32, bool)> {
+    let (w, s) = int_width(ty)?;
+    Some(if w < 32 { (32, true) } else { (w, s) })
+}
+
+/// 通常算术转换用于比较的结果：`(公共宽度, 是否按无符号比较)`（C11 6.3.1.8）。
+///
+/// 两条容易写反的规则：
+///   * 一侧无符号且**宽度不小于**有符号一侧 ⇒ 无符号比较（无符号型装不进更窄的
+///     有符号型，只能两边都转成无符号）；
+///   * 一侧无符号但**更窄** ⇒ 有符号比较（更宽的有符号型能表示它的全部值）。
+///
+/// 实测形状（`execute/pr35163.c`）：`signed char a = -30; a > (unsigned short)-31`。
+/// 两侧都提升成 `int` ⇒ 有符号比较 ⇒ -30 > 65505 为**假**。旧实现取「任一侧
+/// 无符号就按无符号」，把 -30 变成 65506 判成真，-O1 起直接把 `abort()` 发成
+/// 无条件调用。同一个错误也覆盖 `unsigned short 0xFFFF == -1`（应为假）与
+/// `unsigned int u; long l; u > l`（`long` 更宽 ⇒ 有符号）这类形态。
+fn usual_arith(l: (u32, bool), r: (u32, bool)) -> (u32, bool) {
+    let (lw, ls) = l;
+    let (rw, rs) = r;
+    if ls == rs {
+        return (lw.max(rw), ls);
+    }
+    let (uw, sw) = if ls { (rw, lw) } else { (lw, rw) };
+    if uw >= sw {
+        (uw, false)
+    } else {
+        (sw, true)
+    }
+}
+
+/// 把已知位模式按 C 的转换规则搬到公共宽度 `uw`，返回它的 `uw` 位模式。
+///
+/// 先取**数学值**（有符号按符号扩展、无符号按零扩展），再对 `2^uw` 取模 ——
+/// 这一条同时覆盖「有符号 → 无符号」（`-1` 变成全 1）与「无符号 → 更宽有符号」
+/// （`65505` 原样保留）两种方向。只按各自原始位宽比较会漏掉前者。
+fn to_common_width(bits: Bits, own_signed: bool, uw: u32) -> Option<u128> {
+    let v: i128 = if own_signed {
+        bits.exact_value()?
+    } else {
+        bits.raw_value()? as i128
+    };
+    Some((v as u128) & mask_for(uw))
+}
+
+/// 把 `uw` 位模式按有符号解释（符号扩展）。
+fn as_signed_at(raw: u128, uw: u32) -> i128 {
+    if uw >= 128 {
+        return raw as i128;
+    }
+    let mask = mask_for(uw);
+    if raw & (1u128 << (uw - 1)) != 0 {
+        (raw | !mask) as i128
+    } else {
+        raw as i128
+    }
 }
 
 fn eval_bits(e: &Expr, env: &HashMap<String, Bits>, width: u32) -> Option<Bits> {
@@ -227,7 +302,10 @@ fn eval_bits(e: &Expr, env: &HashMap<String, Bits>, width: u32) -> Option<Bits> 
         Expr::Cast { e, ty, .. } => {
             let inner = eval_bits(e, env, width)?;
             let (w, _) = int_width(ty).unwrap_or((width, true));
-            Some(cast_bits(inner, w.min(width)))
+            // 源类型的符号性决定「怎么把值搬过去」：`(unsigned short)(signed char)-31`
+            // 是 65505（按 2^16 取模），不是把位模式截断后仍读成 -31。
+            let src_signed = int_width(&e.ty()).map(|(_, s)| s).unwrap_or(true);
+            Some(cast_bits(inner, src_signed, w.min(width)))
         },
         Expr::Unary { op, e, .. } => {
             let inner = eval_bits(e, env, width)?;
@@ -434,34 +512,34 @@ fn is_cmp(op: BinOp) -> bool {
 }
 
 fn eval_cmp(op: BinOp, l: &Expr, r: &Expr, env: &HashMap<String, Bits>) -> Option<bool> {
-    let width = expr_int_width(l)
-        .or_else(|| expr_int_width(r))
-        .unwrap_or(32);
+    // 比较发生在**整数提升之后**的公共类型上（C11 6.3.1.1 + 6.3.1.8）。这件事
+    // 不能只看写下来的类型：`unsigned short` 与 `int` 比，前者提升成 int，整体是
+    // 有符号比较（见 `usual_arith` 上记的 pr35163 实测）。
+    //
+    // 求值宽度必须是**公共宽度**而不是左操作数自己的宽度：`signed char` vs
+    // `unsigned short` 若按 8 位求值，`(unsigned short)-31` 会被截成 8 位、
+    // 又读回 -31，提升规则再怎么对也救不回来。
+    let lp = promote_int(&l.ty()).unwrap_or_else(|| (expr_int_width(l).unwrap_or(32), true));
+    let rp = promote_int(&r.ty()).unwrap_or_else(|| (expr_int_width(r).unwrap_or(32), true));
+    let (uw, is_signed) = usual_arith(lp, rp);
+    // 读**值**要用操作数自身类型的符号性（`unsigned short` 的 0xFFE1 是 65505），
+    // 而 `lp.1`/`rp.1` 是提升之后的符号性（提升成 int 后恒为有符号）。两者混用会把
+    // `(unsigned short)-31` 读成 -31 再符号扩展回 32 位。
+    let l_orig_signed = int_width(&l.ty()).map(|(_, s)| s).unwrap_or(true);
+    let r_orig_signed = int_width(&r.ty()).map(|(_, s)| s).unwrap_or(true);
+    let width = uw;
     let lb = eval_bits(l, env, width)?;
     let rb = eval_bits(r, env, width)?;
     let lv = lb.exact_value();
     let rv = rb.exact_value();
-    let signed = cmp_signed(l, r);
-    if let (Some(a), Some(b)) = (lv, rv) {
-        // 有符号比较直接用符号扩展值；无符号比较要先按 C 的通常算术转换把两侧
-        // 搬到公共宽度 `uw`：
-        //   * 无符号操作数零扩展（`(unsigned short)-1 == 65535` 是 65535，不是 -1）；
-        //   * 有符号操作数符号扩展后**重新解释**（`unsigned long u; u == -1` 为真）。
-        // 只按各自位宽比原始位模式会漏掉后半条（`u == -1L` 会被判假）。
-        let ord = if signed {
-            a.cmp(&b)
+    if lv.is_some() && rv.is_some() {
+        // 两侧都已知：搬到公共宽度后按公共类型的符号性比。
+        let a = to_common_width(lb, l_orig_signed, uw)?;
+        let b = to_common_width(rb, r_orig_signed, uw)?;
+        let ord = if is_signed {
+            as_signed_at(a, uw).cmp(&as_signed_at(b, uw))
         } else {
-            let uw = width.max(expr_int_width(r).unwrap_or(width));
-            let conv = |bits: Bits, v: i128, is_signed: bool| -> u128 {
-                if is_signed {
-                    (v as u128) & mask_for(uw)
-                } else {
-                    bits.raw_value().unwrap_or(0) & mask_for(uw)
-                }
-            };
-            let l_signed = int_width(&l.ty()).map(|(_, s)| s).unwrap_or(true);
-            let r_signed = int_width(&r.ty()).map(|(_, s)| s).unwrap_or(true);
-            conv(lb, a, l_signed).cmp(&conv(rb, b, r_signed))
+            a.cmp(&b)
         };
         use std::cmp::Ordering::*;
         return Some(match op {
@@ -474,38 +552,60 @@ fn eval_cmp(op: BinOp, l: &Expr, r: &Expr, env: &HashMap<String, Bits>) -> Optio
             _ => return None,
         });
     }
+    // 与 0 比较时符号位就够（这是本 pass 最常用的形态）。`lb` 是**左侧操作数**的
+    // 事实，它的宽度是该对象自身的宽度：`signed char` 的符号位是 bit 7，不是
+    // 提升后 `int` 的 bit 31（`known_bit` 对越界位恒返回 false，用错位宽会把负数
+    // 判成非负）。无符号操作数提升后仍非负，符号位恒 0。
+    let sign = |bits: Bits, promoted: (u32, bool)| -> Option<bool> {
+        if promoted.1 {
+            bits.known_bit(bits.width - 1)
+        } else {
+            Some(false)
+        }
+    };
     match op {
-        // 与 0 比较时符号位就足够（这是本 pass 最常用的形态）。
         BinOp::Lt | BinOp::Ge if rv == Some(0) => {
-            if !signed {
+            if !is_signed {
                 // 无符号数永远 >= 0。
                 return Some(op == BinOp::Ge);
             }
-            let sign = lb.known_bit(width - 1)?;
-            Some(if op == BinOp::Lt { sign } else { !sign })
+            let s = sign(lb, lp)?;
+            Some(if op == BinOp::Lt { s } else { !s })
         },
         BinOp::Le | BinOp::Gt if rv == Some(0) => {
-            if !signed {
+            if !is_signed {
                 // 无符号数与 0 比较：x <= 0 ⇔ x == 0，x > 0 ⇔ x != 0。
                 let nonzero = truth_bits(lb)?;
                 return Some(if op == BinOp::Le { !nonzero } else { nonzero });
             }
-            let sign = lb.known_bit(width - 1)?;
-            Some(if op == BinOp::Le { sign } else { !sign })
+            // 有符号：`x < 0` 由符号位决定，但 `x <= 0` / `x > 0` 还要求知道
+            // `x != 0` —— 只有符号位为 0 时不能断言 x > 0（x 可能就是 0）。
+            let s = sign(lb, lp)?;
+            if s {
+                return Some(op == BinOp::Le);
+            }
+            match truth_bits(lb) {
+                Some(true) => Some(op == BinOp::Gt),
+                Some(false) => Some(op == BinOp::Le),
+                None => None,
+            }
         },
         BinOp::EqEq | BinOp::Ne => {
-            // 已知位与常量冲突 ⇒ 一定不相等。
-            let (bits, c) = match (lv, rv) {
-                (Some(c), _) => (rb, c),
-                (_, Some(c)) => (lb, c),
+            // 同样先搬到公共宽度：`(unsigned short)0xFFFF == -1` 在提升后是
+            // `65535 == -1`（假），按各自的位模式比会误判相等。
+            let (bits, own_signed, known, known_signed) = match (lv, rv) {
+                (Some(_), _) => (rb, r_orig_signed, lb, l_orig_signed),
+                (_, Some(_)) => (lb, l_orig_signed, rb, r_orig_signed),
                 _ => return None,
             };
-            let cm = (c as u128) & mask_for(width);
-            if (bits.ones & !cm) & bits.mask() != 0 || (bits.zeros & cm) & bits.mask() != 0 {
+            let cm = to_common_width(known, known_signed, uw)?;
+            let wide = bits.extend(uw, own_signed);
+            let mask = wide.mask();
+            if (wide.ones & !cm) & mask != 0 || (wide.zeros & cm) & mask != 0 {
                 return Some(op == BinOp::Ne);
             }
-            if bits.known() {
-                let equal = bits.exact_value() == Some(c);
+            if wide.known() {
+                let equal = wide.raw_value() == Some(cm);
                 return Some(if op == BinOp::EqEq { equal } else { !equal });
             }
             None
@@ -530,6 +630,48 @@ fn kill_addressed(e: &Expr, env: &mut HashMap<String, Bits>) {
             },
         },
         _ => env.clear(),
+    }
+}
+
+/// 表达式里是否含函数调用。
+///
+/// 调用可以写穿任何**逃逸**出去的对象（取过地址的局部、指针形参指向的对象、
+/// 静态存储），而本 pass 不做别名/逃逸分析：`void bar() { jj = -20; } bar();`
+/// 里 `jj` 的地址在稍后的 `check(&jj)` 才真正交出，但嵌套函数 `bar` 已经通过
+/// 静态链写了它。旧实现把 `Call` 落到 `invalidate_assigned` 的 `_ => {}`，
+/// 于是拿 `jj = 0` 把 `if (jj != -20)` 折成恒真（execute/nest-align-1.c）。
+/// 判定不了就整表作废。
+fn has_call(e: &Expr) -> bool {
+    match e {
+        Expr::Call { .. } | Expr::StmtExpr { .. } => true,
+        Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
+            has_call(l) || has_call(r)
+        },
+        Expr::Unary { e, .. }
+        | Expr::Real { e, .. }
+        | Expr::Imag { e, .. }
+        | Expr::Cast { e, .. }
+        | Expr::AddrOf { e, .. }
+        | Expr::Deref { e, .. }
+        | Expr::PostInc { e, .. }
+        | Expr::PostDec { e, .. }
+        | Expr::PreInc { e, .. }
+        | Expr::PreDec { e, .. }
+        | Expr::Member { expr: e, .. }
+        | Expr::SizeofExpr { e, .. }
+        | Expr::AlignofExpr { e, .. }
+        | Expr::VaArg { ap: e, .. } => has_call(e),
+        Expr::Index { arr, idx, .. } => has_call(arr) || has_call(idx),
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => has_call(cond) || has_call(then_) || has_call(else_),
+        Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
+            inits.iter().any(|it| match it {
+                InitItem::Expr(x) => has_call(x),
+                InitItem::Designated { value, .. } => has_call(value),
+            })
+        },
+        _ => false,
     }
 }
 
@@ -579,7 +721,7 @@ fn has_opaque_write(e: &Expr) -> bool {
 }
 
 fn invalidate_assigned(e: &Expr, env: &mut HashMap<String, Bits>) {
-    if has_opaque_write(e) {
+    if has_opaque_write(e) || has_call(e) {
         env.clear();
         return;
     }
@@ -882,22 +1024,35 @@ fn fold_stmt(s: &mut Stmt, env: &mut HashMap<String, Bits>) -> bool {
             changed
         },
         Stmt::Expr { e, .. } => {
-            let changed = fold_nested_ifs(e, env);
-            if let Expr::Assign { op, l, r, .. } = e {
-                if let Expr::Ident { name, .. } = l.as_ref() {
-                    let exists = env.contains_key(name.name.as_str());
-                    if exists {
-                        update_assignment(*op, l, r, env);
+            // 顶层赋值由这里更新一次事实；`fold_expr_in_stmt` 的 Assign 分支服务的是
+            // 嵌在更大表达式里的赋值（实参、条件、逗号右侧）。两者都跑会把复合赋值
+            // 应用两次：`total += v;` 被 parser 展开成 `total = total + v`，第一次
+            // 得 0+7，第二次拿新事实再算 7+7（sibling_blocks 的 total 因此变成 36，
+            // `total == 18` 折成假）。
+            let changed = match e {
+                Expr::Assign { op, l, r, .. } => {
+                    let changed = fold_expr_in_stmt(l, env) | fold_expr_in_stmt(r, env);
+                    if let Expr::Ident { name, .. } = l.as_ref() {
+                        let exists = env.contains_key(name.name.as_str());
+                        if exists {
+                            update_assignment(*op, l, r, env);
+                        }
+                    } else if matches!(
+                        l.as_ref(),
+                        Expr::Deref { .. } | Expr::Index { .. } | Expr::Member { .. }
+                    ) {
+                        env.clear();
                     }
-                } else if matches!(
-                    l.as_ref(),
-                    Expr::Deref { .. } | Expr::Index { .. } | Expr::Member { .. }
-                ) {
-                    env.clear();
-                }
-            } else {
-                invalidate_assigned(e, env);
-            }
+                    // 右端的 `&t` / asm 输出 / 调用仍要让相应事实失效。
+                    invalidate_assigned(r, env);
+                    changed
+                },
+                _ => {
+                    let changed = fold_nested_ifs(e, env);
+                    invalidate_assigned(e, env);
+                    changed
+                },
+            };
             changed
         },
         Stmt::Return { val, .. } => {
@@ -995,16 +1150,52 @@ fn fold_expr_in_stmt(e: &mut Expr, env: &mut HashMap<String, Bits>) -> bool {
                 };
                 changed = true;
             }
-            changed | fold_expr_in_stmt(then_, env) | fold_expr_in_stmt(else_, env)
+            // 两条分支互斥：分支内写下的值不能当作后续语句的前提，各自在副本里
+            // 传下去即可（旧实现把同一个 env 交给两边，then 里 `d=1` 会漏到 else）。
+            let mut tenv = env.clone();
+            changed |= fold_expr_in_stmt(then_, &mut tenv);
+            let mut eenv = env.clone();
+            changed |= fold_expr_in_stmt(else_, &mut eenv);
+            changed
+        },
+        // `&&` / `||` 的右操作数可能根本不求值，同样只能写进副本。
+        Expr::Binop {
+            op: BinOp::AndAnd | BinOp::OrOr,
+            l,
+            r,
+            ..
+        } => {
+            let mut changed = fold_expr_in_stmt(l, env);
+            let mut renv = env.clone();
+            changed |= fold_expr_in_stmt(r, &mut renv);
+            changed
         },
         Expr::Binop { l, r, .. } => fold_expr_in_stmt(l, env) | fold_expr_in_stmt(r, env),
         Expr::Unary { e, .. } | Expr::Cast { e, .. } => fold_expr_in_stmt(e, env),
-        Expr::Assign { l, r, .. } => fold_expr_in_stmt(l, env) | fold_expr_in_stmt(r, env),
+        Expr::Assign { op, l, r, .. } => {
+            let mut changed = fold_expr_in_stmt(l, env);
+            changed |= fold_expr_in_stmt(r, env);
+            // 赋值出现在**表达式内部**时（实参、条件、逗号右侧……）同样要更新事实。
+            // 旧实现只在「整条语句就是一个赋值」时更新，于是 `f (d = c && e, 1);`
+            // 这类写法之后 `d` 仍保留初始化时的值；实测 execute/20000511-1.c 的
+            // `f (d?c||e:0, 0)` 按过期的 d=7 折成 1，-O1 起 abort()。
+            match l.as_ref() {
+                Expr::Ident { name, .. } if env.contains_key(name.name.as_str()) => {
+                    update_assignment(*op, l, r, env);
+                },
+                Expr::Deref { .. } | Expr::Index { .. } | Expr::Member { .. } => env.clear(),
+                _ => {},
+            }
+            changed
+        },
         Expr::Call { callee, args, .. } => {
             let mut changed = fold_expr_in_stmt(callee, env);
             for a in args {
                 changed |= fold_expr_in_stmt(a, env);
             }
+            // 实参里的折叠用调用**之前**的事实是对的；调用一执行，逃逸对象的
+            // 事实就全部作废（见 `has_call` 的说明）。
+            env.clear();
             changed
         },
         Expr::Index { arr, idx, .. } => fold_expr_in_stmt(arr, env) | fold_expr_in_stmt(idx, env),
@@ -1018,7 +1209,21 @@ fn fold_expr_in_stmt(e: &mut Expr, env: &mut HashMap<String, Bits>) -> bool {
         Expr::PostInc { e, .. }
         | Expr::PostDec { e, .. }
         | Expr::PreInc { e, .. }
-        | Expr::PreDec { e, .. } => fold_expr_in_stmt(e, env),
+        | Expr::PreDec { e, .. } => {
+            let changed = fold_expr_in_stmt(e, env);
+            // 自增/自减写在**表达式内部**时同样改了对象的值。旧实现只递归看被
+            // 操作数，不改事实，于是 `((-1ULL / one) < a++, one); if (a != 1)`
+            // 里 a 仍按 0 处理、`a != 1` 折成恒真（execute/pr94809.c）。
+            match e.as_ref() {
+                Expr::Ident { name, .. } => {
+                    if let Some(b) = env.get(name.name.as_str()).copied() {
+                        env.insert(name.name.to_string(), Bits::unknown(b.width));
+                    }
+                },
+                _ => env.clear(),
+            }
+            changed
+        },
         Expr::Comma { l, r, .. } => fold_expr_in_stmt(l, env) | fold_expr_in_stmt(r, env),
         _ => false,
     }

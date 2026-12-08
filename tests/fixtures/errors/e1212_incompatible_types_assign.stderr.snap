@@ -1,0 +1,8 @@
+error[E1212]: incompatible types when initializing type ‘int’ using type ‘struct A’
+  --> <file>:8:13
+   8 |    int i = a;
+     |             ^
+error[E1212]: incompatible types when assigning to type ‘struct A’ from type ‘struct B’
+  --> <file>:9:9
+   9 |    a = b;
+     |         ^

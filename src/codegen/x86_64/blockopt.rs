@@ -1055,12 +1055,28 @@ fn is_reg(o: &O) -> Option<u8> {
 }
 
 pub(crate) fn level() -> u8 {
-    static L: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *L.get_or_init(|| {
+    level_for_opt(2)
+}
+
+/// 与 `instructions.rs::peep_level_for` 同一口径：`O0→0 / O1→1 / O2→3 / O3→3`。
+/// `DCC_BLOCKOPT` 显式覆盖优先。
+pub(crate) fn level_for_opt(opt: u8) -> u8 {
+    static LEVELS: [std::sync::OnceLock<u8>; 4] = [
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+    ];
+    let slot = &LEVELS[opt.min(3) as usize];
+    *slot.get_or_init(|| {
         std::env::var("DCC_BLOCKOPT")
             .ok()
             .and_then(|v| v.trim().parse::<u8>().ok())
-            .unwrap_or(3)
+            .unwrap_or_else(|| match opt.min(3) {
+                0 => 0,
+                1 => 1,
+                _ => 3,
+            })
             .min(3)
     })
 }
@@ -1186,12 +1202,23 @@ pub(crate) fn parse_rules(s: &str) -> Option<u16> {
 /// 本进程生效的规则位图。与 `level()` 一样只算一次（`OnceLock`）：位图在发射途中
 /// 变化会让同一函数的两块按不同规则发射，那种产物没人能复现。
 pub(crate) fn rules() -> u16 {
-    static R: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
-    *R.get_or_init(|| {
+    rules_for_opt(2)
+}
+
+/// 按档位取规则位图；每档一个 `OnceLock`，显式 `DCC_BLOCKOPT_RULES` 优先。
+pub(crate) fn rules_for_opt(opt: u8) -> u16 {
+    static R: [std::sync::OnceLock<u16>; 4] = [
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+    ];
+    let slot = &R[opt.min(3) as usize];
+    *slot.get_or_init(|| {
         std::env::var("DCC_BLOCKOPT_RULES")
             .ok()
             .and_then(|v| parse_rules(&v))
-            .unwrap_or_else(|| rules_for(level()))
+            .unwrap_or_else(|| rules_for(level_for_opt(opt)))
     })
 }
 

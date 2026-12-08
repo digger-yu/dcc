@@ -6,7 +6,7 @@ mov %rbx,-0x8(%r13)
 mov %r12,-0x10(%r13)
 mov %r14,-0x18(%r13)
 mov %rdi,%r12
-mov %rsi,%r14
+mov %esi,%r14d
 mov %r12,%rax
 movslq (%rax),%rax
 mov %eax,%ebx

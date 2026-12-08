@@ -3,7 +3,7 @@ push %r13
 mov %rsp,%r13
 sub $0x20,%rsp
 mov %rbx,-0x8(%r13)
-mov %rdi,%rbx
+mov %edi,%ebx
 movslq %ebx,%rax
 mov %eax,0x0(%rip)
 xor %eax,%eax

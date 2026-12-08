@@ -20,6 +20,22 @@
 # 基线存在 `tests/arm_mips_golden/` 而不是 `golden_baseline/`：后者整目录被
 # .gitignore 排除且 **一个文件也未入库**，所以任何存进去的基线都只是本机临时件，
 # 别人 clone 后拿不到。基线要成为门禁就必须是仓库内容。
+#
+# 重录记录（2026-12-08）：上一版基线停在 2026-10-19（`6e051b07`），其后有 34 个
+# 提交动过 `src/codegen/x86_64/`，6 条基线全部 DRIFT。归因做过对照：用
+# `git worktree` 检出 **未含本轮改动的 HEAD** 构建 dcc，对同一批夹具 `-c -O0`
+# 产出与工作区**逐字节相同**，且都不同于旧基线 ⇒ 漂移是 2026-10-19 之后的既有
+# 变化，不是本轮四档对齐引入的（本轮四档改动对这 6 个目标文件字节无影响）。
+# 因此整体重录，并保留 `verify` 模式继续盯后续漂移。
+#
+# 已知覆盖边界（重录时实测，勿把这里的哈希当语义证据）：`arm-linux-gnueabi` /
+# `mips-linux-gnu` 两个后端**不发射文件作用域变量定义** ——
+# `int arr[4] = {1,2,3,4};` 编出来的目标文件里没有 `arr` 符号、没有 `.data`，
+# `nm` 只剩 `main`。于是 `address_const.c` / `array_dim_const_fold.c` 这两个
+# 「本该围绕全局数组」的夹具在交叉侧只测到函数体，靠 qemu 运行也无法验证
+# （`arm-linux-gnueabi-ld` 链出静态 ELF 后 `qemu-arm-static` 在读不存在的
+# `arr` 地址上 SIGSEGV，四档与强制旧窥孔等级都一样）。这条后端缺陷与基线漂移
+# 无关，单独记账，不靠重录基线来「修」。
 set -o pipefail
 DCC=${DCC:-/root/dcc/target/release/dcc}
 REPO=${DCC_REPO:-/root/dcc}

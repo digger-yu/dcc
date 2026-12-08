@@ -18,7 +18,7 @@
 // `D166` 那站被 sema 折成指针算术，但「数组元素上调成员」的隐式 `this` 直接把
 // `AddressOf(Index)` 送到降级层，那里没有 Index 臂。
 //
-// 判据（§5 双向）：本站只补**隐式**通道，源码级 `&右值` 必须继续被拒 —— 实测 gcc
+// 判据（双向）：本站只补**隐式**通道，源码级 `&右值` 必须继续被拒 —— 实测 gcc
 // 对 `T *p = &gt(6);`（`taking address of rvalue [-fpermissive]`）、`int *q = &gi(7);`
 // （`lvalue required as unary '&' operand`）、`&gt(8).a`（同第一形）三形都拒绝，
 // 于是 sema 按 [unary.op]/1 在源码级 `&` 上补同一条判据（反向件在

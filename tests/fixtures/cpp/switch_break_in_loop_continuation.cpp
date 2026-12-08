@@ -1,4 +1,4 @@
-// §5.11 / §4.4 版本化夹具 (原 /tmp/dcctest/brk.cpp)。
+// 版本化夹具 (原 /tmp/dcctest/brk.cpp)。
 //
 // `for { switch { case 1: have = 1; break; } if (have && i == 3) break; }`：
 // switch 臂里的 `break` 只能结束 switch，switch 之后那条 `break` 才结束 for。

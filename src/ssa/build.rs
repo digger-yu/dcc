@@ -1261,6 +1261,30 @@ impl Builder {
                 // `int (*pa)[3]` 被解析成 Array(Ptr(Int),3) 而非 Ptr(Array(Int,3))，
                 // 基址类型错则地址计算必然错。声明符修正后实测逐档与 gcc 一致，
                 // 退路已撤（否则就是拿 SSA 覆盖面换一个已经不存在的洞）。
+                // 结果类型是**数组**时，C 语义里这个表达式就是首元素/整行的地址
+                // （数组值在求值语境必然衰减），不存在「读出数组再拷贝」这回事。
+                // 过去发 `IndexLoad` 会把它当值载入成帧临时，内联成功时恰好只剩
+                // 地址；一旦内联被判不安全（如窗口里有 UBSAN store），重建就发出
+                // 「`t = x[k]` 数组整块拷贝」，再把**副本地址**传给形参 ⇒
+                // `execute/20080424-1.c` 在 -O3 与全局数组比指针恒不相等而 abort。
+                // 发 `IndexAddr` 后重建出来是 `&x[k]`，与源码语义一致。
+                if let Type::Array(elem_qt, _) = ty {
+                    let base = self.lower_lvalue_base_addr(arr);
+                    let i = self.lower_expr(idx);
+                    let ptr_ty = Type::Ptr(elem_qt.clone());
+                    let dest = target.unwrap_or_else(|| self.fresh("idxaddr", ptr_ty, span));
+                    self.emit(Inst {
+                        dest: Some(dest.clone()),
+                        kind: InstKind::IndexAddr {
+                            arr: base,
+                            idx: i,
+                            ty: ty.clone(),
+                        },
+                        span: span.clone(),
+                    });
+                    self.define(dest.clone());
+                    return Operand::Var(dest);
+                }
                 let a = self.lower_expr(arr);
                 let i = self.lower_expr(idx);
                 let dest = target.unwrap_or_else(|| self.fresh("idx", ty.clone(), span));
@@ -2118,11 +2142,9 @@ impl Builder {
                 });
                 if let Some(tbb) = self.func.blocks.get_mut(&then_bb) {
                     tbb.preds.push(self.cur.clone());
-                    tbb.preds.dedup();
                 }
                 if let Some(ebb) = self.func.blocks.get_mut(&else_bb) {
                     ebb.preds.push(self.cur.clone());
-                    ebb.preds.dedup();
                 }
                 self.cur = then_bb;
                 self.lower_stmt(then_);
@@ -2147,7 +2169,6 @@ impl Builder {
                 if let Some(mbb) = self.func.blocks.get_mut(&merge_bb) {
                     mbb.preds.push(then_cur);
                     mbb.preds.push(else_cur);
-                    mbb.preds.dedup();
                 }
                 self.cur = merge_bb;
             },
@@ -2196,7 +2217,6 @@ impl Builder {
                 }
                 if let Some(cb) = self.func.blocks.get_mut(&cond_bb) {
                     cb.preds.push(body_cur);
-                    cb.preds.dedup();
                 }
                 self.cur = end_bb;
             },
@@ -2383,7 +2403,6 @@ impl Builder {
                 }
                 if let Some(lbb) = self.func.blocks.get_mut(&label_bb) {
                     lbb.preds.push(self.cur.clone());
-                    lbb.preds.dedup();
                 }
                 self.cur = label_bb;
                 // 继续处理 label 后面的语句
@@ -2407,7 +2426,6 @@ impl Builder {
                 }
                 if let Some(tbb) = self.func.blocks.get_mut(&target_bb) {
                     tbb.preds.push(self.cur.clone());
-                    tbb.preds.dedup();
                 }
                 // goto 后的代码在 unreachable BB
                 let dead = self.func.unique_bb(&format!("{}.dead", self.cur));
@@ -2761,6 +2779,11 @@ fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> 
     // This enables SSA optimization passes to correctly analyze loop-carried
     // dependencies (induction variables, strength reduction, etc.).
     insert_loop_phis(&mut func);
+    // `insert_label_phis` 要读 `bb.preds`，而构建期的 preds 只是按需 push（不再
+    // 逐条 `dedup` —— 那是 O(前驱数) 一次，`20001226-1.c` 的 8192 条 goto 指向同一
+    // label 时变成 O(G²) 的字符串比较，实测建 IR 要 20 s）。这里统一按终结符重算
+    // 一遍，得到与 `refresh_cfg` 同源的规范前驱表。
+    refresh_cfg(&mut func);
     // Insert phi nodes at label BBs for goto targets
     insert_label_phis(&mut func, &builder.label_bbs, &builder.label_var_snapshots);
     // `goto *expr` 的边放在 phi 插入**之后**接：目标集合是全部 label BB，

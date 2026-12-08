@@ -20,7 +20,7 @@
 // 只由 `parse_aggr_decl_impl` 写, `parse_enum_decl` 自己在末尾已吃掉收尾 `;`
 // (D272 记的正是读错这一位导致的「上一条定义的值被当成这一条的判据」)。
 //
-// 判据 (§5: 双向 + 自己 printf 出全部观察值): 字段**存在**、枚举量值、sizeof/offsetof、
+// 判据 (双向 + 自己 printf 出全部观察值): 字段**存在**、枚举量值、sizeof/offsetof、
 // 以及 d117 那对同名遮蔽 (顶层 `enum E : unsigned char` 与类内 `enum E`) 各自的底层宽度
 // —— 后者是 `struct U { E m; };` 按外层 `E` 布局 (8 位 unsigned char) 的可观测形式。
 // 匿名内联枚举 (`enum { value = N }` 的 traits 惯用法与 `enum { A } x;`) 一并钉住,

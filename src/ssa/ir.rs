@@ -597,7 +597,7 @@ impl Function {
         self.goto_labels.iter().any(|n| n == name)
     }
 
-    /// 显式整函数复制 —— Phase 3.3「让编译器点名」的落点（设计 §7 Phase 3.3）。
+    /// 显式整函数复制 —— 「让编译器点名」的落点。
     ///
     /// `Function` 不再 `derive(Clone)`（因 `value_loc: LocMap` 故意不可复制），于是
     /// **新增一个字段会同时打破本函数与每一个整函数克隆点**，逼写代码的人回答

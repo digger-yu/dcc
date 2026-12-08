@@ -59,7 +59,7 @@ type DeclBuckets = Vec<StableSlab<Decl>>;
 /// 通用 AST 节点 arena. 每种节点类型 (Expr / Stmt / Decl) 按 variant 分桶存储.
 ///
 /// 按 variant 分桶是为了让同桶节点大小相近、cache 局部性更好；桶内部改用
-/// `StableSlab`（方案 §3.2 的页式 `Vec<Box<[T; 256]>>` 协议）保证：
+/// `StableSlab`（`docs/alloc-arena-interning-plan.md` §3.2 的页式 `Vec<Box<[T; 256]>>` 协议）保证：
 ///
 /// - 节点地址在 arena 存活期间**永不改变**，优化期可 `get_*_mut` 原地写；
 /// - 句柄是裸 `u32`，无 lifetime，可跨 pass 传递；
@@ -474,7 +474,7 @@ mod tests {
 
     #[test]
     fn arc_func_decl_coexists_with_arena_growth() {
-        // 方案 §3.2 点名的冲突场景：`Arc<FuncDecl>` 被内联表长期持有，
+        // `docs/alloc-arena-interning-plan.md` §3.2 点名的冲突场景：`Arc<FuncDecl>` 被内联表长期持有，
         // 同时 arena 继续追加节点。若桶扩容会搬移，pool 侧的地址就会变。
         let (prog, diags) = crate::parser::parse(b"int f(void){ return 1; }", "t.c");
         assert!(diags.is_empty(), "测试输入不应产生诊断");
@@ -545,7 +545,7 @@ mod tests {
 
     #[test]
     fn handles_hold_no_lifetime_and_pool_is_owned() {
-        // 生命周期约定（§3.2）的编译期钉子：
+        // 生命周期约定（`docs/alloc-arena-interning-plan.md` §3.2）的编译期钉子：
         //   * 句柄是 Copy 的裸 u32 组合，不携带 &arena；
         //   * arena 可由函数按值返回并交给 Program owned。
         fn make_owned_arena() -> NodePool {

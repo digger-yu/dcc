@@ -620,7 +620,7 @@ static void asg_reg_src_staging(void) {
      * 踩邻居」这一轴: v[8..12] 的**载荷**缺口是另一回事 —— 聚合 lvalue 经逗号
      * / 条件表达式转成 rvalue 时只装载低 8 字节 (高半 rdx 从不设)，实测
      * pre-D136 (`cfb33232`) / 返工前件 (`fe9aa0a5`) / 返工后新件**三态同坏**
-     * (`m5 hi=0` 而 gcc 得 71) ⇒ 先于本站的正交缺陷, 只登记 (§0.3 D148)，
+     * (`m5 hi=0` 而 gcc 得 71) ⇒ 先于本站的正交缺陷, 只登记 (D148)，
      * 不并入本站 (故这里不设 v[11] 的 expect, 不把错值当基线)。 */
     xb = (bump_11(), srcb);
     expect("stage12_head", xb.v[0], 60);
@@ -660,7 +660,7 @@ static void asg_fnpointer_src(void) {
     expect("fnp3_globvar_head", g11q3.v[0], 5);
 }
 
-static struct Q4 g12q; /* 全局目标 (避开与其它组同名的全局 —— §0.3 D145) */
+static struct Q4 g12q; /* 全局目标 (避开与其它组同名的全局 —— D145) */
 
 static void asg_cast_wrapped_cl(void) {
     struct Q4 v12id, v12dq, v12qa[2];
@@ -691,7 +691,7 @@ static void asg_cast_wrapped_cl(void) {
     /* Deref 形 —— 目标**刻意用独立对象 v12dq**, 不与 Member 形共用:
        f10 的取证探针 m4.c 里 `gp = &hd.h` 让 Deref 写覆盖同一个对象,
        `member=` 打印的是最后写者留下的字节, 结构上量不到 Member 臂
-       (f11 实测坐实, 见 §0.3 D149 的订正)。 */
+       (f11 实测坐实, 见 D149 的订正)。 */
     *v12qp = (struct Q4)(struct Q4){18, 19};
     expect("cl12_deref_a", v12qp->a, 18);
     expect("cl12_deref_b", v12qp->b, 19);

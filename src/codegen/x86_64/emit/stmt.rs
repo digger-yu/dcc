@@ -736,7 +736,7 @@ impl Codegen {
                             // `InitList` 必须由这一份单独列出：它没有 `Expr::ty()` 意义上
                             // 的自身类型，`rvalue_is_buffer_addr` 回答不了它，而发射端
                             // 同样只给地址。
-                            // 上游 §5.15 的交付轴同样要并：`return ({…; t;})`（2 B 结构）
+                            // 交付轴同样要并：`return ({…; t;})`（2 B 结构）
                             // 在 rax 里也是地址，只列 CompoundLit|InitList 会漏掉它。
                             if matches!(
                                 &ret_ty,
@@ -2049,7 +2049,7 @@ impl Codegen {
                         self.gen_init_list(&v.name.name, &v.ty, inits);
                     } else {
                         // D154: 「这次声明初始化必须整块拷贝吗」一律问 D136 立好的
-                        // 单一真源 `agg_assign_is_whole_copy`；它已把上游 §5.15 的
+                        // 单一真源 `agg_assign_is_whole_copy`；它已把
                         // 交付轴并进来，尺寸阈值分叉（3/5/6/7 字节越界写）、裹壳形态
                         // 分叉、以及 StmtExpr 交地址这三类缺陷都由这一问覆盖。
                         // 与 `functions.rs` 顶层声明同一口径，站点不再重写判据。

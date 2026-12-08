@@ -1,5 +1,6 @@
 .PHONY: all build test test-all opt-eq golden-cross bootstrap kernel-full-build \
          kernel-full-check clean-cache torture-setup torture hooks msan-runtime \
+         bench bench-sqlite bench-all bench-report \
          gcc-dg gcc-dg-1 gcc-dg-2 gcc-dg-3 gcc-dg-4 gcc-dg-5 gcc-dg-6 gcc-dg-7 gcc-dg-8
 
 DCC_REPO ?= $(CURDIR)
@@ -122,6 +123,28 @@ kernel-full-check: build
 
 clean-cache:
 	bash scripts/cleanup_disk.sh --all
+
+# gcc vs dcc 基准：运行时 / 编译期 / 体积。测试程序默认放在
+# tests/bench/turing_machine（首次运行自动浅克隆，已 gitignore），结果落 bench-results/。
+# 报告由 bench_report.sh 用纯 bash 渲染，不依赖 python。
+# 宿主有降频时务必绑核：make bench PIN_CPU=2
+bench: build
+	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" PIN_CPU="$(PIN_CPU)" \
+	  bash scripts/bench_vs_gcc.sh
+
+# SQLite amalgamation 基准（编译期 + 运行时）。源码默认放 tests/bench/sqlite
+# （首次运行自动下载 amalgamation，已 gitignore）；已有源码用
+# SQLITE_DIR=/root/sqlite-src-3540100 make bench-sqlite
+bench-sqlite: build
+	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" PIN_CPU="$(PIN_CPU)" \
+	  SQLITE_DIR="$(SQLITE_DIR)" COMPILE_ROUNDS="$(COMPILE_ROUNDS)" \
+	  RUN_ROUNDS="$(RUN_ROUNDS)" bash scripts/bench_sqlite.sh
+
+bench-all: bench bench-sqlite
+
+# 渲染件写到 docs/dcc-gcc-bench-report.md（入仓）；原始样本在 bench-results/（gitignore）。
+bench-report:
+	DCC_REPO="$(DCC_REPO)" REPORT_OUT="$(REPORT_OUT)" bash scripts/bench_report.sh
 
 # ── gcc.dg 套件拆分 (解决单跑太久、中间无输出) ──
 # 把 gcc.dg 套件按文件号均匀切成 8 片, 每片是一个可独立运行/调试的

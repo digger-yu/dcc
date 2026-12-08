@@ -15,8 +15,8 @@
    - symbol_alias_guard / cast_pointer_guard / array_call_guard：符号别名、
      不同类型指针转换与数组退化实参不能套用直接对象名或成员后缀的分离证明。
    - may_alias_guard：显式 may_alias 记录必须继续与标量按可别名处理。
-   - constp：`__builtin_constant_p` 是语法查询，源码局部刚存过常量也不
-     算 proven。 */
+   - constp：`__builtin_constant_p` 对常量初值且从未被写的局部是档位相关
+     的（-O0 答 0、-O1 起答 1，gcc 同形），对初值未知的局部答 0。 */
 extern void link_error(void);
 
 struct triple {
@@ -228,11 +228,23 @@ void array_call_guard(void) {
         fwd_bad = 1;
 }
 
-/* 源码局部即使刚存过常量，`__builtin_constant_p` 也必须答 0。 */
+/* `__builtin_constant_p` 对「初值是常量、从未被写」的源码局部：-O0 答 0（不做
+   过程间常量证明），-O1 起答 1（gcc 同形，execute/builtin-constant.c 的判据）；
+   初值未知的局部在任何档位都必须答 0。 */
+volatile int VINT;
+
 void constp(void) {
     int x = 1;
+    int y = VINT;
 
+#ifdef __OPTIMIZE__
+    if (__builtin_constant_p(x) != 1)
+        fwd_bad = 1;
+#else
     if (__builtin_constant_p(x) != 0)
+        fwd_bad = 1;
+#endif
+    if (__builtin_constant_p(y) != 0)
         fwd_bad = 1;
 }
 

@@ -5,7 +5,7 @@ sub $0x30,%rsp
 mov %rbx,-0x8(%r13)
 mov %r12,-0x10(%r13)
 mov %rdi,%rbx
-mov %rsi,%r12
+mov %esi,%r12d
 mov %rbx,%rax
 push %rax
 movslq %r12d,%rdi

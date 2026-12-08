@@ -3,7 +3,7 @@ push %r13
 mov %rsp,%r13
 sub $0x20,%rsp
 mov %rbx,-0x8(%r13)
-mov %rdi,%rbx
+mov %edi,%ebx
 movslq %ebx,%rax
 test %eax,%eax
 jge <classify>
@@ -33,7 +33,7 @@ sub $0x30,%rsp
 mov %rbx,-0x8(%r13)
 mov %r12,-0x10(%r13)
 mov %r14,-0x18(%r13)
-mov %rdi,%r14
+mov %edi,%r14d
 mov $0x0,%eax
 mov %eax,%ebx
 mov $0x0,%eax

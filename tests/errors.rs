@@ -123,6 +123,31 @@ const CASES: &[ErrorCase] = &[
         extra_args: &[],
         fixture_ext: "c",
     },
+    // 赋值/初始化器与 break/continue 的语义判据（此前静默落产物）
+    ErrorCase {
+        name: "e1209_break_outside",
+        code: "E1209",
+        mode: Mode::SyntaxOnly,
+        custom_output: None,
+        extra_args: &[],
+        fixture_ext: "c",
+    },
+    ErrorCase {
+        name: "e1210_continue_outside",
+        code: "E1210",
+        mode: Mode::SyntaxOnly,
+        custom_output: None,
+        extra_args: &[],
+        fixture_ext: "c",
+    },
+    ErrorCase {
+        name: "e1212_incompatible_types_assign",
+        code: "E1212",
+        mode: Mode::SyntaxOnly,
+        custom_output: None,
+        extra_args: &[],
+        fixture_ext: "c",
+    },
     ErrorCase {
         name: "e0006",
         code: "E0006",

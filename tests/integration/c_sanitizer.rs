@@ -607,6 +607,10 @@ fn m15_bounds_check_oob_diag() {
 #[test]
 #[cfg(unix)]
 fn sanitizer_host_link_adds_runtime_flags() {
+    if let Some(why) = harness::asan_runtime_unavailable() {
+        eprintln!("skip sanitizer_host_link_adds_runtime_flags: {why}");
+        return;
+    }
     let source = "int main(void) { return 0; }\n";
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -2072,6 +2076,10 @@ long dup(struct List *p, struct List *q){
 #[test]
 #[cfg(all(unix, not(target_os = "macos")))]
 fn asan_prologue_poison_preserves_incoming_args() {
+    if let Some(why) = harness::asan_runtime_unavailable() {
+        eprintln!("skip asan_prologue_poison_preserves_incoming_args: {why}");
+        return;
+    }
     let dir = std::env::temp_dir();
     let sp = dir.join(format!("dcc-asan-args-{}.c", std::process::id()));
     let exe = dir.join(format!("dcc-asan-args-{}", std::process::id()));
@@ -2151,6 +2159,10 @@ int main(void) {\n\
 #[test]
 #[cfg(all(unix, not(target_os = "macos")))]
 fn asan_stack_poison_does_not_flag_live_slots() {
+    if let Some(why) = harness::asan_runtime_unavailable() {
+        eprintln!("skip asan_stack_poison_does_not_flag_live_slots: {why}");
+        return;
+    }
     let source = "\
 #include <stdio.h>
 #include <string.h>
@@ -2237,6 +2249,10 @@ int main(void){
 #[test]
 #[cfg(all(unix, not(target_os = "macos")))]
 fn asan_aggregate_member_assign_store_addr() {
+    if let Some(why) = harness::asan_runtime_unavailable() {
+        eprintln!("skip asan_aggregate_member_assign_store_addr: {why}");
+        return;
+    }
     // 预期值：a[0].fg.f = 10，a[1].fg.g = 101，probe 被调用 2 次 ⇒ 10 + 101 + 2 = 113
     let source = "\
 #include <stdio.h>
@@ -2308,6 +2324,10 @@ int main(void){
 #[test]
 #[cfg(all(unix, not(target_os = "macos")))]
 fn asan_array_element_member_store_addr() {
+    if let Some(why) = harness::asan_runtime_unavailable() {
+        eprintln!("skip asan_array_element_member_store_addr: {why}");
+        return;
+    }
     let source = "\
 struct S { unsigned f; unsigned g; };
 static struct S A[4];
@@ -2368,6 +2388,10 @@ int main(void){
 #[test]
 #[cfg(all(unix, not(target_os = "macos")))]
 fn dcc_link_forwards_sanitizer_flags_multi_input() {
+    if let Some(why) = harness::asan_runtime_unavailable() {
+        eprintln!("skip dcc_link_forwards_sanitizer_flags_multi_input: {why}");
+        return;
+    }
     let source = "\
 #include <stdio.h>
 struct L { int n; };

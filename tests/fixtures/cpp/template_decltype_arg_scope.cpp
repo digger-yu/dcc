@@ -1,4 +1,4 @@
-// D(cc1-configure) / §7.2: `decltype(...)` 作模板实参时, 操作数里的未限定调用
+// D(cc1-configure): `decltype(...)` 作模板实参时, 操作数里的未限定调用
 // 必须按**书写点所在的命名空间**做重载查找, 折成具体类型后参与特化身份判定.
 //
 // GCC `configure` 的 C++14 探针 (`cxx11::test_rvalue_references` +
