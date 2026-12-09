@@ -1,21 +1,21 @@
 # DCC — Lua 5.5.1: build & verification results
 
-**Verdict (re-checked 2026-11-12, dcc `90b0370c` + the working-tree
-`-shared`/`--whole-archive`/frame-depth changes, `sha256 = c8b7bc82…`; gcc 13.3.0).**
+**Verdict (re-checked 2026-12-10, dcc `486cd49f`,
+`sha256 = 9778e4c15f98cfb0caeb8138df569e2114ea1f73bb7282bcac14bb670666be79`;
+gcc 13.3.0).**
 dcc builds Lua 5.5.1 from source at `-O0`…`-O3` and the resulting interpreter
-runs. The **official suite (`all.lua`) passes at all four levels on all three
-verification paths** (`final OK !!!`, `rc=0`, 550 / 416 / 328 lines) **with all
-five `libs/*.so` dynamic modules built by dcc itself** (第 3.3 节), and after
-noise normalisation its output is **line-identical to the `gcc -O2` baseline in
-all 12 comparisons** (第 4 节). 第 2 节 shows the four levels are genuinely
-distinct on the command line, not four copies of `-O2`.
+runs. The **official suite (`all.lua`) passes on all three paths at all four
+levels**: `final OK !!!`, `rc=0`, 550 / 416 / 328 lines, and after noise
+normalisation the output is line-identical to the `gcc -O2` baseline in all
+12 comparisons (第 4 节). This includes the `ltests` path, which was **red on
+the previous commit**: `-O1/-O2/-O3` aborted before running any test file
+(`rc=134`). The defect is fixed and its root cause is recorded in 第 7 节.
 
-One gap left open by the previous revision is closed: `-shared` produced no
-loadable shared object — it was an alias for `-fbuiltin-linker`, whose `.so`
-writer has no dynamic exports — so the module side of "dynamic module loading"
-had to be gcc-built. `-shared` now selects only the output form and links
-through the host GNU `ld -shared` (no host C compiler is started), so the five
-`libs/*.so` are dcc artifacts and the 2026-11-12 re-run below used them.
+The module side is green: all five `libs/*.so` are dcc artifacts linked
+through host GNU `ld -shared`, and `scripts/check_shared_object.sh` reports
+**30 assertions pass, 0 fail, 1 skip (musl)** with the same dcc binary. The
+Lua/SQLite functional/performance gate `scripts/bench_lua_sqlite.sh` is `OK`,
+and `fib(32)` at dcc `-O2` is 137 ms vs 85 ms for gcc `-O2` (第 5 节).
 
 This file records final results only: build commands, result tables, the
 reproduce script and the open gaps. SQLite results are recorded separately in
@@ -27,12 +27,15 @@ reproduce script and the open gaps. SQLite results are recorded separately in
 
 | Item | Value |
 |---|---|
-| dcc | this repository `90b0370c` plus the working-tree changes (`-shared` / `--whole-archive` in `src/cli.rs`, `src/driver.rs`, `src/link/host_ld.rs`; frame-depth scan in `src/codegen/x86_64/emit/func_setup.rs`), `cargo build --release` → `target/release/dcc`, `sha256 = c8b7bc82…` |
+| dcc | this repository `486cd49f` (`fix(ssa): judge short-circuit purity across all basic blocks`), `cargo build --release` → `target/release/dcc`, `sha256 = 9778e4c15f98cfb0caeb8138df569e2114ea1f73bb7282bcac14bb670666be79` |
+| Lua | 5.5.1 (`/root/lua-5.5.1`) |
+| Lua tests | `/root/lua-5.5.1-tests` (official suite, `all.lua`) |
+| Host | Linux x86-64, 8 available logical cores; reference compiler `gcc 13.3.0` |
 
-| Lua | 5.5.1 (`~/lua-5.5.1`) |
-| Lua tests | `~/lua-5.5.1-tests` (official suite, `all.lua`) |
-
-| Host | Linux x86-64, 4 cores; reference compiler `gcc 13.3.0` |
+`bench_lua_sqlite.sh` needs `src/luafull.lua`. The file present in this
+workspace is a local float/coroutine/pattern/recursion smoke script; no tracked
+copy exists in the repository history, so the functional comparison below is
+only evidence for that script, not for an upstream `luafull.lua`.
 
 ## 2. Are the four `-O` levels real?
 
@@ -85,12 +88,13 @@ level, then `fib(32)` (第 5 节):
 
 | | `-O0` | `-O1` | `-O2` | `-O3` |
 |---|---|---|---|---|
-| dcc | 309 ms | 309 ms | 269 ms | 267 ms |
+| dcc | 181 ms | 139 ms | 137 ms | 136 ms |
+| gcc | — | — | 88 ms | 90 ms |
 
 The level changes the generated code, so “all four levels” is not `-O2` four
 times. (Caveats: the trailing flag is the only thing that varies between the
 four builds — `-std=gnu99` also lands after `-O2`, but in every level; and on
-this workload dcc only gains between `-O1` and `-O2`.)
+this workload dcc gains between `-O0` and `-O1` but nothing after that.)
 
 ## 3. Build commands
 
@@ -179,7 +183,7 @@ The table is a gate now, not prose: `scripts/check_shared_object.sh` rebuilds th
 five modules with dcc and asserts per artifact `ET_DYN` / no `PT_INTERP`, exactly one
 `T luaopen_*` with the expected name, the expected count of `U lua_*`, `DT_GNU_HASH`,
 `DT_SONAME`, no `TEXTREL`, `DT_NEEDED` libc, and a successful `dlopen(RTLD_LAZY)` +
-`dlsym` in a minimal C host. Current run (2026-11-12, `sha256(dcc) = c8b7bc82…`): **30 assertions
+`dlsym` in a minimal C host. Current run (2026-12-10, `sha256(dcc) = 9778e4c1…`): **30 assertions
 pass, 0 fail, 1 skip (musl)** — `RESULT: PASS`.
 
 The undefined `lua_*` are resolved at load time from the executable's exported
@@ -232,7 +236,7 @@ an error.
 
 ## 4. Verification results
 
-Re-run 2026-11-12 (compiler `90b0370c` + the working-tree changes, `sha256 = c8b7bc82…`)
+Re-run 2026-12-10 (compiler `486cd49f`, `sha256 = 9778e4c1…`)
 with `scripts/check_lua_suite_diff.sh`
 (`LEVELS="0 1 2 3" VARIANTS="ltests plain user"`); every level is a clean rebuild, the
 reference is the same script's `gcc -O2` tree. "identical" below means **after noise
@@ -241,25 +245,27 @@ normalisation, line for line** (第 4.1 节), and every run also ends in `final 
 
 | Path | `-O0` | `-O1` | `-O2` | `-O3` |
 |---|---|---|---|---|
-| Lua path A (ltests, `all.lua`) | identical, 550 lines, 12 992 dots | identical, 550, 12 992 | identical, 550, 12 992 | identical, 550, 12 992 |
-| Lua path B-full (stock build, full `all.lua`) | identical, 416 lines, 1 735 dots | identical, 416, 1 735 | identical, 416, 1 735 | identical, 416, 1 735 |
+| Lua path A (ltests, `all.lua`) | identical, 550 lines, 12 992 dots | identical, 550, 12 992 | identical, 550, 12 992 | identical, 550, 12 993 |
+| Lua path B-full (stock build, full `all.lua`) | identical, 416 lines, 1 735 dots | identical, 416, 1 735 | identical, 416, 1 734 | identical, 416, 1 735 |
 | Lua path B (stock build, `-e "_U=true"`) | identical, 328 lines, 1 597 dots | identical, 328, 1 597 | identical, 328, 1 597 | identical, 328, 1 597 |
-| Lua `gcc -O2` reference (same three paths) | — | — | 550 / 416 / 328 lines, 12 992 / 1 735 / 1 597 dots (two passes,差 0) | — |
+| Lua `gcc -O2` reference (same three paths) | — | — | 550 / 416 / 328 lines, 12 992 / 1 733 / 1 597 dots (two passes, 差 0) | — |
 
 **The dot counts in this table are the suite's own progress markers, not benchmarks.**
 Their purpose is the negative claim: one dot fewer would mean a test case never ran, so
 the gate compares them against the reference (±16 flush-boundary slack, and the same gcc
-tree measured twice to show the slack is real). `all.lua` also writes a `total time` in
-CPU seconds that covers process start-up, `dofile`/I/O of ~200 test scripts, the
-GC/allocator counters and (path A) the `LUA_DEBUG` internals; it is not comparable with
-第 5 节's `fib(32)` measurements and is therefore not quoted here. Performance is only
-discussed in 第 5 节.
+tree measured twice to show the slack is real). The 1–2 dot spread between levels is
+that slack, not a skipped test — the per-file count (`***** FILE` lines) is identical
+at every level (28 / 28 / 27 files) and every run ends in `final OK !!!`. `all.lua`
+also writes a `total time` in CPU seconds that covers process start-up, `dofile`/I/O of
+~200 test scripts, the GC/allocator counters and (path A) the `LUA_DEBUG` internals; it
+is not comparable with 第 5 节's `fib(32)` measurements and is therefore not quoted here.
+Performance is only discussed in 第 5 节.
 
 `nm -D lua | grep -c ' T lua_'` gives 103 on every path-A binary and 98 on the stock
 builds; the runs above were taken on an otherwise idle host. The script's own verdict is
 `RESULT: PASS（dcc 各档与 gcc -O2 在官方套件上归一化后逐行相同）` — 12/12 comparisons
 identical, three self-noise checks (same gcc tree twice) identical, and the normaliser's
-own `--selftest` (45 checks, half of them "must be red") passes. Every run in 第 4 节 — the
+own `--selftest` (51 checks, half of them "must be red") passes. Every run in 第 4 节 — the
 12 dcc builds and the gcc reference passes — used the dcc-built modules of 第 3.3 节, so the
 `attrib.lua` loadlib block and `main.lua:251` inside the compared output are *dcc host +
 dcc modules*, and the same modules also load in the gcc-built host.
@@ -268,21 +274,32 @@ dcc modules*, and the same modules also load in the gcc-built host.
 
 Both compilers print the same number of lines on every path (550 / 416 / 328), and after
 normalisation the effective output is 456 / 326 / 268 lines. The normaliser
-(`scripts/lua_suite_norm.sh`, 20 noise categories, each with a value-range check) rewrites
+(`scripts/lua_suite_norm.sh`, 21 noise categories, each with a value-range check) rewrites
 random seeds, pids, temp paths, timings, GC counters and progress dots; anything not in one
 of those categories stays in the diff. Two instruments keep it honest, both run by the
 script: the **same gcc tree run twice** must normalise to the same text (that is how the
 "progress dots attach to the start of the next printed line" and the `done (with N kills)`
 classes were found), and four **injected semantic differences** must all come back red.
-`--selftest` (45 cases, half of them "must be red") runs before any build.
+`--selftest` (51 cases, half of them "must be red") runs before any build.
 
-Two readings that used to look like differences and are not:
+Three readings that used to look like differences and are not:
 
 - `total time` / per-file `time:` / GC counters / seeds / pids — normalised away.
 - The `main.lua` SIGINT case reports how many signals it managed to send before the child
   died (`done (with 2 kills)` vs `… 3 kills`); upstream itself only asserts `n >= 2`
   (`main.lua:595`), so it is a race, and the normaliser keeps that same lower bound as a
   value check instead of silently swallowing the line.
+- `minimum allocations for <case>: N allocations` (`memerr.lua`, printed by `testalloc`)
+  differs by one between two runs of the *same* gcc tree — measured: 49 vs 50 for the
+  `dofile` case, the other 21 cases identical. The allocation count follows the GC
+  cadence, and the GC cadence follows the string hash seed, which Lua randomises per run
+  (`luai_makeseed` mixes time and address). The **case name is kept** in the normalised
+  text and only the count is masked, so a different or missing case still shows up as a
+  difference; the count is validated as decimal and range-checked (the upper bound only
+  rejects a mangled line, it is not a semantic assertion — the largest observed value is
+  92 for `growing stack`). The upstream assertions in `memerr.lua` (`function call` must
+  be 0, `vararg table` must be 3, `optimized vararg table` must be 0) carry the semantic
+  claim; they are part of the suite itself and a violation aborts the run.
 
 ### 4.2 Conditional lines (why the raw count can be 549–551)
 
@@ -306,27 +323,51 @@ differ only in the temp-file name and the random seed.
 
 ### 4.3 Regression signal
 
-`scripts/check_opt_equivalence.sh` over 410 C fixtures reports **0 OPT-DIFF**
-(identical stdout and exit code at `-O0`…`-O3`). All 60 COMPILE-FAIL fixtures
-are attributed — 40 have no `main`, 16 need a second translation unit, 4 are
-rejected by gcc under the same flags — and none is unattributed
-(`CF-UNKNOWN 0`).
+`scripts/check_opt_equivalence.sh` over the C fixture corpus (614 files) reports
+**5 OPT-DIFF** entries, in three files:
+
+```
+OPT-DIFF c_enum.c -O3 base_rc=1 opt_rc=0
+OPT-DIFF c_nested_loops_run.c -O2 base_rc=0 opt_rc=124
+OPT-DIFF c_nested_loops_run.c -O3 base_rc=0 opt_rc=124
+OPT-DIFF c_uint64_to_double_rounding.c -O2 base_rc=0 opt_rc=3
+OPT-DIFF c_uint64_to_double_rounding.c -O3 base_rc=0 opt_rc=3
+```
+
+All five are **pre-existing**: the baseline binary (same tree without the 第 7 节 fix)
+reports the same five *plus* three more — the new
+`ssa_short_circuit_cross_block.c` fixture at `-O1/-O2/-O3` — so the fix removes
+three entries and adds none. All 103 COMPILE-FAIL fixtures are attributed (72 have no
+`main`, 25 need a second translation unit, 6 are rejected by gcc under the same flags)
+and none is unattributed (`CF-UNKNOWN 0`).
+
+The other repository gates on this commit: `cargo test --release` passes (4145 unit +
+1897 integration tests, 0 failed), `--test disasm_snapshot` and `--test integration opt`
+(26 cases) pass, and the torture gate reports `pass=14863 fail=0 skip=5` across
+`-O0`…`-O3`. The REX hygiene gate reports 2 violations (`d795_tls_local_exec.c`, a
+`%fs:` TLS access at `-O0`/`-O2`); the baseline binary reports the identical two, so
+they are pre-existing and unrelated to this change.
 
 ## 5. Performance (current build)
 
-Clean rebuild per level on an otherwise idle 4-core host, `bash`'s `EPOCHREALTIME`.
+Clean rebuild per level on an otherwise idle host, `bash`'s `EPOCHREALTIME`, best of 5.
 The SQLite workload is the upstream **`speedtest1`** (testset `main,cte,orm,fp`, same
 
 | Workload | gcc -O2 | gcc -O3 | dcc -O0 | dcc -O1 | dcc -O2 | dcc -O3 |
 |---|---|---|---|---|---|---|
-| Lua `fib(32)`, best-of-5 (`bench_lua_sqlite.sh`) | 113 ms | — | 314 ms (2.8×) | 312 ms (2.8×) | 258 ms (2.3×) | 262 ms (2.3×) |
+| Lua `fib(32)`, best-of-5 (`bench_lua_sqlite.sh`) | 85 ms | — | 186 ms (2.2×) | 141 ms (1.7×) | 136 ms (1.6×) | 135 ms (1.6×) |
 
 `—` = not measured for this workload. The SQLite row is in
 `docs/dcc-sqlite-build-verify-report.md`.
 
-`-O3` buys dcc nothing on the Lua workload (262 ms vs 258 ms, within noise), so
-`-O2` is the level to compare, at **2.3×** gcc on `fib(32)`. The response to the
-level is `-O0` ≈ `-O1` → `-O2`.
+`-O3` buys dcc nothing on the Lua workload (135 ms vs 136 ms, within noise), so
+`-O2` is the level to compare, at **1.6×** gcc on `fib(32)`. The response to the
+level is `-O0` → `-O1` → `-O2`.
+
+The same script's SQLite side (`speedtest1`, best-of-5) reads gcc `-O2` 4331 ms /
+`-O3` 4349 ms against dcc `-O2` 9237 ms / `-O3` 9430 ms, with the **content hash
+identical at every level** (`65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`),
+and the script's verdict is `bench_lua_sqlite: OK (0 build-fail, 0 output-diff)`.
 
 **Measurement validity.** Every level is a clean rebuild: `make` does not track
 `CFLAGS`, so deleting only the binary would reuse the previous level's `.o`
@@ -386,7 +427,7 @@ for o in 0 1 2 3; do
 done
 
 LEVELS="0 1 2 3" VARIANTS="ltests plain user" bash ~/dcc/scripts/check_lua_suite_diff.sh
-bash ~/dcc/scripts/lua_suite_norm.sh --selftest     # 45 checks, half of them "must be red"
+bash ~/dcc/scripts/lua_suite_norm.sh --selftest     # 51 checks, half of them "must be red"
 
 # 3. dcc-built shared objects: ELF structure + real loading (第 3.3 节)
 #     expect RESULT: PASS (30 checks); a missing musl toolchain is a SKIP, not a pass.
@@ -412,8 +453,70 @@ record defects these runs did find — all fixed and pinned by regression cases.
 
 ### Defects these runs found (all fixed)
 
-The Lua runs found no open defect. The `-shared`, `--whole-archive` and ELF
-export defects they pinned are fixed and covered by
+The Lua runs found one open defect, now fixed and pinned by a regression case.
+
+#### The `ltests` path aborted from `-O1` upwards (fixed in `486cd49f`)
+
+**Symptom.** On the previous commit (`4530d12b`), the `ltests` path was red:
+`-O0` passed, but `-O1/-O2/-O3` aborted (`rc=134`) before running any test
+file — `lopcodes.c:128` at `-O1`, `ltable.c:334` at `-O2/-O3`. The parent
+`8a049996` reproduced the same abort, so it predated that commit. The `plain`
+and `user` paths were green throughout, because they build without
+`LUA_DEBUG` and therefore compile the assertions away.
+
+**Root cause.** The SSA builder decides whether the right operand of `&&`/`||`,
+or one branch of a ternary `?:`, may be evaluated eagerly: if the lowered
+fragment is pure and cannot trap, it is evaluated without a branch; otherwise
+the whole function leaves the SSA pipeline and stays on the AST path, where the
+real short-circuit exists. That purity test only inspected instructions appended
+to the **current** basic block.
+
+The canonical miss is `assert(c)`. The standard library expands it to
+`((c) ? (void)0 : __assert_fail(...))`, and the builder gives that failure
+branch its own basic block. The current block then holds only the pure
+comparison, so the fragment was judged pure, the right operand was evaluated
+eagerly, and the **short-circuit semantics were lost**.
+
+The `DCC_SSA_IR_DUMP=1` reading of `luaP_isIT` on the defective binary shows
+the split directly — the assertion call sits in `if.else.2`, the `AndAnd`
+instruction in `if.end.2`:
+
+```
+if.else.2: _ = Call { callee: SymAddr("__assert_fail", …) }
+if.end.2:  _tbin_59 = Bin { op: AndAnd, l: _tbin_40, r: _tbin_58 }
+```
+
+**Consequences in the suite.** In `lopcodes.c`, `luaP_isIT` evaluates
+
+```c
+return testITMode(GET_OPCODE(i)) && GETARG_B(i) == 0;
+```
+
+where `GETARG_B(i)` is `check_exp(checkopm(i, iABC), getarg(i, POS_B, SIZE_B))`
+and `check_exp(c, e)` is `(lua_assert(c), (e))`. For instructions whose "it"
+flag is clear the right operand must not be evaluated at all, yet the eager
+evaluation raised `assert(checkopm(i, iABC))` for perfectly valid instructions
+(mode ≠ iABC) ⇒ SIGABRT. The ternary side is the same defect: in `ltable.c`,
+`keyinarray` is `(ttisinteger(key)) ? ikeyinarray(t, ivalue(key)) : 0`, and
+`ivalue(key)` carries the assertion — `Select` evaluates both branches, so
+string keys tripped the assertion too.
+
+**Fix.** `src/ssa/build.rs` takes a snapshot of the instruction count of every
+block before lowering the fragment, then asks whether all instructions added to
+*all* blocks since that snapshot are pure (`Builder::inst_marks` /
+`Builder::emitted_since_is_pure`); the per-instruction predicate moved into
+`Builder::inst_is_pure` so both gates share it. A call in a nested block now
+makes the function leave the SSA pipeline instead of being evaluated eagerly.
+
+**Pinned by.** `tests/fixtures/opt/ssa_short_circuit_cross_block.c` reproduces
+both shapes with the real `assert` expansion, and the integration case
+`ssa_short_circuit_cross_block_purity_matches_gcc_at_all_levels` compares
+against gcc at `-O0`…`-O3`. Without the fix that fixture aborts (`rc=134`) at
+`-O1/-O2/-O3`; the baseline binary shows it in the opt-equivalence gate as three
+extra `OPT-DIFF` entries.
+
+The remaining `-shared`, `--whole-archive` and ELF export defects these runs
+pinned earlier are fixed and covered by
 `tests/integration/c_link_debug.rs` and `scripts/check_shared_object.sh`.
 Defects found by the SQLite runs are listed in
 `docs/dcc-sqlite-build-verify-report.md`.
