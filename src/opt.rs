@@ -4988,16 +4988,29 @@ fn fold_nonnull_aggregate_conditions(module: &mut Module) -> bool {
     if arrays.is_empty() {
         return false;
     }
-    let escaped = nonnull_aggregate_escapees(module.source(), &arrays);
+    // 工作集：提到过候选名的函数。名字出现是逃逸与折叠的**共同必要条件** ——
+    // 数组的地址只有写出来才会被取走，元素也只有写出来才会被读，所以没提到候选名的
+    // 函数既逃不掉也折不掉。用缩水前的**超集**算一次，逃逸后候选变少只会多算不会漏算。
+    let mentioning = nonnull_mentioning_decls(module.source(), &arrays);
+    if mentioning.is_empty() {
+        return false;
+    }
+    let escaped = nonnull_aggregate_escapees(module.source(), &arrays, &mentioning);
     arrays.retain(|name| !escaped.contains(name));
     if arrays.is_empty() {
         return false;
     }
 
     let mut changed = false;
-    for decl in &mut module.source_mut().decls {
+    for (idx, decl) in module.source_mut().decls.iter_mut().enumerate() {
         let Decl::Func(f) = decl else { continue };
         let Some(body_ref) = &f.body else { continue };
+        // 此前这里对**每个**函数都要走 dispatch 事实 + 声明计数 + copy 事实 + 折叠
+        // 四遍整树；sqlite3.c 的 2629 个有体函数里实际提到候选名的只有 6 个，
+        // 其余四遍遍历全是白跑（实测 0.2 s）。
+        if !mentioning.contains(&idx) {
+            continue;
+        }
         let dispatch = crate::ast_dispatch::collect(body_ref);
         if dispatch.any_asm
             || dispatch.any_nested_func
@@ -5046,6 +5059,36 @@ fn fold_nonnull_aggregate_conditions(module: &mut Module) -> bool {
         ctx.fold_items(&mut body.items, &mut changed);
     }
     changed
+}
+
+/// 提到任一候选名的顶层函数（按 `prog.decls` 的下标）。
+///
+/// 遍历不分配、命中即停，用的是 [`walk_block_ref`] 这张穷尽分派的表（`asm goto`
+/// 的操作数、`switch` 前导声明都在内）；嵌套函数体随外层体一起看。
+fn nonnull_mentioning_decls(prog: &Program, candidates: &HashSet<String>) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    for (idx, decl) in prog.decls.iter().enumerate() {
+        let Decl::Func(f) = decl else { continue };
+        let Some(body) = &f.body else { continue };
+        if nonnull_body_mentions(body, candidates) {
+            out.insert(idx);
+        }
+    }
+    out
+}
+
+/// 函数体（含嵌套函数与语句表达式）里是否出现过任一候选名。
+fn nonnull_body_mentions(body: &Block, candidates: &HashSet<String>) -> bool {
+    let mut hit = false;
+    walk_block_ref(body, &mut |e| {
+        if hit {
+            return;
+        }
+        if let Expr::Ident { name, .. } = e {
+            hit = candidates.contains(name.name.as_str());
+        }
+    });
+    hit
 }
 
 fn nonnull_defined_symbols(prog: &Program) -> HashSet<String> {
@@ -5144,7 +5187,11 @@ fn nonnull_program_has_asm(prog: &Program) -> bool {
     false
 }
 
-fn nonnull_aggregate_escapees(prog: &Program, candidates: &HashSet<String>) -> HashSet<String> {
+fn nonnull_aggregate_escapees(
+    prog: &Program,
+    candidates: &HashSet<String>,
+    mentioning: &HashSet<usize>,
+) -> HashSet<String> {
     // 廉价总闸：文件级 asm 或**任何**函数体里的 asm（含 `asm goto` / 表达式 asm）
     // 都让全部候选逃逸 —— 这是下面两个分支原有的 `extend` 语义。头文件密集的 TU
     // （内核 `dev.i` 这类）里 asm 是常态，为了得出「全部逃逸」把每个函数体先 collect
@@ -5153,7 +5200,7 @@ fn nonnull_aggregate_escapees(prog: &Program, candidates: &HashSet<String>) -> H
         return candidates.iter().cloned().collect();
     }
     let mut escaped = HashSet::new();
-    for decl in &prog.decls {
+    for (idx, decl) in prog.decls.iter().enumerate() {
         // 已经全部逃逸就没有继续扫的意义（后面的插入只会在同一集合里打转）。
         if escaped.len() == candidates.len() {
             return escaped;
@@ -5191,6 +5238,13 @@ fn nonnull_aggregate_escapees(prog: &Program, candidates: &HashSet<String>) -> H
                     escaped.extend(candidates.iter().cloned());
                     continue;
                 }
+                // 没提到候选名的函数既取不走数组的地址，也读/写不到它的元素
+                // ⇒ 不可能让它逃逸。此前这里对**每个**函数都要走两遍整树
+                // （先收下标基址、再标逃逸），sqlite3.c 上 2629 个有体函数里
+                // 真正提到候选名的只有 13 个。
+                if !mentioning.contains(&idx) {
+                    continue;
+                }
                 let mut index_bases = HashSet::new();
                 walk_block_ref(body, &mut |e| {
                     collect_nonnull_aggregate_index_base(e, candidates, &mut index_bases)
@@ -5217,12 +5271,32 @@ fn nonnull_function_has_runtime_dim(f: &FuncDecl) -> bool {
         return true;
     }
     let Some(body) = &f.body else { return false };
-    let mut found = nonnull_block_decl_types_have_runtime_dim(body);
+    if nonnull_block_decl_types_have_runtime_dim(body) {
+        return true;
+    }
+    // 声明侧（含嵌套函数与语句表达式里的声明）已经查完。表达式里**剩下的**变长类型
+    // 只能来自本身携带类型写法的结点：`sizeof(T)`/`_Alignof(T)`/复合字面量/初始化
+    // 列表/`offsetof`/强制转换/`va_arg`。其余表达式的类型都由操作数与声明推导出来
+    // —— `int a[n]` 读一次仍是 `int`，`&a` 的 `int (*)[n]` 里那枚 `n` 也是声明的。
+    //
+    // 旧写法对**每个**表达式都跑一次 `type_has_vla_dim(&e.ty())`（先把整棵类型克隆
+    // 一份，再递归进去做 `const_eval`）：sqlite3.c 的 7600 个函数上实测 0.24 s，
+    // 而这条判据的全部作用只是「有任何 VLA 就让本 pass 让位」的保守闸。
+    let mut found = false;
     walk_block_ref(body, &mut |e| {
         if found {
             return;
         }
-        found |= nonnull_expr_ty_has_runtime_dim(e);
+        found = match e {
+            Expr::SizeofTy { ty, .. }
+            | Expr::AlignofTy { ty, .. }
+            | Expr::CompoundLit { ty, .. }
+            | Expr::InitList { ty, .. }
+            | Expr::Offsetof { ty, .. }
+            | Expr::Cast { ty, .. }
+            | Expr::VaArg { ty, .. } => type_has_vla_dim(ty),
+            _ => false,
+        };
         if let Expr::StmtExpr { block, .. } = e {
             found |= nonnull_block_decl_types_have_runtime_dim(block);
         }
@@ -5270,18 +5344,6 @@ fn nonnull_stmt_decl_types_have_runtime_dim(s: &Stmt) -> bool {
         Stmt::Invoke { call, .. } => nonnull_stmt_decl_types_have_runtime_dim(call),
         _ => false,
     }
-}
-
-fn nonnull_expr_ty_has_runtime_dim(e: &Expr) -> bool {
-    let payload = match e {
-        Expr::SizeofTy { ty, .. }
-        | Expr::AlignofTy { ty, .. }
-        | Expr::CompoundLit { ty, .. }
-        | Expr::InitList { ty, .. }
-        | Expr::Offsetof { ty, .. } => type_has_vla_dim(ty),
-        _ => false,
-    };
-    payload || type_has_vla_dim(&e.ty())
 }
 
 fn collect_nonnull_aggregate_index_base(
@@ -5536,7 +5598,8 @@ fn fold_aggregate_values_after_loops(module: &mut Module) -> bool {
     if aggregates.is_empty() {
         return false;
     }
-    let escaped = nonnull_aggregate_escapees(module.source(), &aggregates);
+    let mentioning = nonnull_mentioning_decls(module.source(), &aggregates);
+    let escaped = nonnull_aggregate_escapees(module.source(), &aggregates, &mentioning);
     aggregates.retain(|name| !escaped.contains(name.as_str()));
     if aggregates.is_empty() {
         return false;
@@ -5564,7 +5627,8 @@ fn fold_aggregate_value_conditions(module: &mut Module) -> bool {
     }
     let candidates: HashSet<String> = arrays.keys().cloned().collect();
     if !candidates.is_empty() {
-        let escaped = nonnull_aggregate_escapees(module.source(), &candidates);
+        let mentioning = nonnull_mentioning_decls(module.source(), &candidates);
+        let escaped = nonnull_aggregate_escapees(module.source(), &candidates, &mentioning);
         arrays.retain(|name, _| !escaped.contains(name));
     }
     if arrays.is_empty() && !has_nonnull_params {
