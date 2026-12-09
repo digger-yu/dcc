@@ -241,14 +241,79 @@ impl<'a> LineMap<'a> {
     }
 }
 
+/// 宏表状态的**加性摘要**。
+///
+/// `hash_macro_state` 旧实现每次 include 都 `keys().collect()` + `sort()` + 逐项哈希，
+/// 一次内核 TU 有 ~1300 个 include、表里 ~1500 个宏 ⇒ O(include × 宏) 次排序/哈希。
+/// 这里把「一项宏定义的贡献」做成可加可减的摘要：`#define/#undef` 只更新被改的那一项，
+/// 取摘要时 O(1)。`sum`/`sum2` 是可交换的（加法），因此不需要排序；
+/// `sum2` 用另一奇常数派生，两个和一起用把「集合同余」的碰撞概率压到可忽略。
+#[derive(Clone, Copy, Default)]
+struct MacroDigest {
+    sum: u64,
+    sum2: u64,
+    count: u64,
+}
+
+impl MacroDigest {
+    #[inline]
+    fn add(&mut self, h: u64) {
+        self.sum = self.sum.wrapping_add(h);
+        self.sum2 = self
+            .sum2
+            .wrapping_add(h.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        self.count = self.count.wrapping_add(1);
+    }
+
+    #[inline]
+    fn sub(&mut self, h: u64) {
+        self.sum = self.sum.wrapping_sub(h);
+        self.sum2 = self
+            .sum2
+            .wrapping_sub(h.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        self.count = self.count.wrapping_sub(1);
+    }
+
+    #[inline]
+    fn finish(&self, seed: u64) -> u64 {
+        let mut h = seed ^ self.count.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h = (h.rotate_left(23) ^ self.sum).wrapping_mul(0x1000_0000_01b3);
+        h = (h.rotate_left(17) ^ self.sum2).wrapping_mul(0x1000_0000_01b3);
+        h
+    }
+}
+
+/// 两套摘要：`full` 供 token 展开缓存（任何定义变化都须失效），
+/// `cache` 供 include 缓存键（身份宏只烘「定没定义」，见 `TU_IDENTITY_MACROS`）。
+#[derive(Clone, Copy, Default)]
+struct MacroDigestPair {
+    full: MacroDigest,
+    cache: MacroDigest,
+}
+
+/// token 级宏视图缓存：按 `(macro_version, poisoned 集合大小)` 惰性重建，
+/// 避免 `try_lexical_expand` 每个展开块都排序 + 重新 lex 整张宏表。
+struct TokenMacroTable {
+    version: u64,
+    poison_len: usize,
+    /// `None` = 该宏表无法 token 化（含 `__VA_ARGS__`/`_Pragma` 等），回落文本路径。
+    defs: Option<std::collections::HashMap<String, crate::macro_tokens::TokenMacro>>,
+}
+
 pub struct Preprocessor {
     macros: FastStrMap<MacroDef>,
     /// token 级宏展开缓存（键含宏状态哈希，宏表变化自然失效）。
     expansion_cache: RefCell<crate::macro_tokens::ExpansionCache>,
-    /// 宏表版本号与哈希缓存：`try_lexical_expand` 每个有效行都要拿宏状态哈希，
-    /// 逐行重扫整张宏表在内核尺度上不可接受；只在宏表被 `#define/#undef` 改动时重算。
+    /// 宏表版本号：宏表被 `#define/#undef` 改动时自增，供展开缓存与 token 视图失效。
     macro_version: Cell<u64>,
-    macro_hash_cache: Cell<Option<(u64, u64)>>,
+    /// 宏表状态的增量摘要（`None` = 尚未建立；首次使用时全表扫一遍后转为增量维护）。
+    macro_digest: Cell<Option<MacroDigestPair>>,
+    /// token 宏视图缓存（按 `macro_version` 重建，见 `TokenMacroTable`）。
+    token_macro_cache: RefCell<Option<TokenMacroTable>>,
+    /// 头文件缓存条目的宏变更日志栈（每层 include 一帧）：记录本条目处理期间
+    /// 被改过的宏名及其**首次**改前值。用它替代「进入 include 时 clone 整张宏表 +
+    /// 结束时全表求差集」的 O(表大小) 做法。
+    macro_change_log: RefCell<Vec<FastStrMap<Option<MacroDef>>>>,
     include_paths: Vec<PathBuf>,
     /// 系统搜索路径 (-isystem, 在用户路径之后、标准路径之前)
     system_paths: Vec<PathBuf>,
@@ -535,8 +600,9 @@ struct IdentityScope {
 /// 包裹保证嵌套 include 链中克隆条目零拷贝, 多个 include 共享同一份底层
 /// 文本与计算结果。TU 编译期间文件不会变更, 所以不重新校验内容哈希。
 struct IncludeCacheEntry {
-    /// 解码后的源文本 (与原磁盘内容一致, 仅处理 BOM/EOL 转换)
-    text: String,
+    /// 解码后的源文本 (与原磁盘内容一致, 仅处理 BOM/EOL 转换)。
+    /// `Arc<str>`: 命中内容缓存时 `text.clone()` 只加引用计数, 不再整份拷贝。
+    text: Arc<str>,
     /// FNV-1a 哈希, 缓存键与依赖闭包共用
     content_hash: u64,
     /// 探测到的 include guard 宏名 (None = 非守卫或未识别)
@@ -750,8 +816,11 @@ impl PchBundle {
     /// (作为 TU 主源前的"基线")
     pub fn apply(&self, pp: &mut Preprocessor) {
         for (name, def) in &self.macros {
-            pp.macros.insert(name.clone(), def.clone());
+            pp.set_macro(name.clone(), def.clone());
         }
+        // 注入的是整批宏定义，摘要可能已按旧状态建立；直接作废，下次按全表重建。
+        pp.macro_digest.set(None);
+        pp.note_macro_change();
         if !self.output.is_empty() {
             // 用 /* dcc PCH: <source> */ 标记注入点, 便于诊断
             pp.push_out(&format!("/* dcc PCH: {} */\n", self.source));
@@ -927,7 +996,9 @@ pub fn preprocess(
         macros: HashMap::default(),
         expansion_cache: RefCell::new(crate::macro_tokens::ExpansionCache::default()),
         macro_version: Cell::new(0),
-        macro_hash_cache: Cell::new(None),
+        macro_digest: Cell::new(None),
+        token_macro_cache: RefCell::new(None),
+        macro_change_log: RefCell::new(Vec::new()),
         include_paths: include_paths.to_vec(),
         system_paths: system_paths.to_vec(),
         quote_paths: quote_paths.to_vec(),
@@ -2299,10 +2370,11 @@ pub fn preprocess(
     if undef_builtins {
         pp.macros
             .retain(|name, _| name == "__STDC__" || name.starts_with("__STDC_"));
+        pp.macro_digest.set(None);
     }
     for (name, val) in defines {
         if val.as_deref() == Some(DCC_UNDEF_SENTINEL) {
-            pp.macros.remove(name);
+            pp.remove_macro(name);
             continue;
         }
         let v = val.as_deref().unwrap_or("1");
@@ -2610,7 +2682,7 @@ impl Preprocessor {
 
     fn define_builtin(&mut self, name: &str, val: &str) {
         self.note_macro_change();
-        self.macros.insert(
+        self.set_macro(
             name.to_string(),
             MacroDef {
                 params: None,
@@ -2992,24 +3064,29 @@ impl Preprocessor {
             return;
         }
         for bd in pending.iter().rev() {
-            Self::restore_macro(&mut self.macros, &bd.name, &bd.prev);
+            self.restore_macro(&bd.name, &bd.prev);
         }
         for bd in pending.drain(..) {
             self.emit_expanded_source(&bd.text, &bd.spans);
-            Self::restore_macro(&mut self.macros, &bd.name, &bd.new);
+            self.restore_macro(&bd.name, &bd.new);
         }
     }
 
-    /// 宏表恢复: Some(d) 重新注册, None 删除 (undo/replay 共用)
-    fn restore_macro(macros: &mut FastStrMap<MacroDef>, name: &str, def: &Option<MacroDef>) {
+    /// 宏表恢复: Some(d) 重新注册, None 删除 (undo/replay 共用)。
+    /// 走 `set_macro`/`remove_macro`：replay 期间 `emit_expanded_source` 会拿
+    /// `current_macro_hash` 做展开缓存键，摘要必须跟得上历史宏表，否则会用
+    /// 「最终状态」的键命中「历史状态」的展开结果。
+    fn restore_macro(&mut self, name: &str, def: &Option<MacroDef>) {
         match def {
             Some(d) => {
-                macros.insert(name.to_string(), d.clone());
+                self.set_macro(name.to_string(), d.clone());
             },
             None => {
-                macros.remove(name);
+                self.remove_macro(name);
             },
         }
+        // replay 的历史宏表与最终状态不同；token 视图按 version 缓存，必须让它失效。
+        self.note_macro_change();
     }
 
     /// 从 #define/#undef 指令参数中提取目标宏名
@@ -3496,7 +3573,7 @@ impl Preprocessor {
         } else if let Some(rest) = directive.strip_prefix("undef") {
             if self.is_active() {
                 let name = rest.trim();
-                self.macros.remove(name);
+                self.remove_macro(name);
                 self.note_macro_change();
             }
         } else if let Some(rest) = directive.strip_prefix("ifdef") {
@@ -3834,20 +3911,23 @@ impl Preprocessor {
                         arg
                     };
                     if !macro_name.is_empty() {
-                        if let Some(stack) = self.macro_stack.get_mut(macro_name) {
-                            if let Some(saved_def) = stack.pop() {
-                                match saved_def {
-                                    Some(def) => {
-                                        // 恢复之前的定义
-                                        self.macros.insert(macro_name.to_string(), def);
-                                        self.note_macro_change();
-                                    },
-                                    None => {
-                                        // 之前未定义, 现在取消定义
-                                        self.macros.remove(macro_name);
-                                        self.note_macro_change();
-                                    },
-                                }
+                        // 先弹出并释放 `macro_stack` 的借用，再改宏表。
+                        let saved_def = self
+                            .macro_stack
+                            .get_mut(macro_name)
+                            .and_then(|stack| stack.pop());
+                        if let Some(saved_def) = saved_def {
+                            match saved_def {
+                                Some(def) => {
+                                    // 恢复之前的定义
+                                    self.set_macro(macro_name.to_string(), def);
+                                    self.note_macro_change();
+                                },
+                                None => {
+                                    // 之前未定义, 现在取消定义
+                                    self.remove_macro(macro_name);
+                                    self.note_macro_change();
+                                },
                             }
                         }
                     }
@@ -3922,7 +4002,7 @@ impl Preprocessor {
             }
             let body = Self::convert_body_digraphs(after_name[paren_end + 1..].trim());
             self.note_macro_change();
-            self.macros.insert(
+            self.set_macro(
                 name.to_string(),
                 MacroDef {
                     params: Some(params),
@@ -3934,7 +4014,7 @@ impl Preprocessor {
             // object-like macro
             let body = Self::convert_body_digraphs(after_name.trim());
             self.note_macro_change();
-            self.macros.insert(
+            self.set_macro(
                 name.to_string(),
                 MacroDef {
                     params: None,
@@ -4295,7 +4375,7 @@ impl Preprocessor {
                     return;
                 },
             };
-            let text = decode_source(&bytes);
+            let text: Arc<str> = Arc::from(decode_source(&bytes));
             let content_hash = Self::hash_content(&text);
             let guard = Self::detect_include_guard(&text);
             let arc = Arc::new(IncludeCacheEntry {
@@ -4429,11 +4509,11 @@ impl Preprocessor {
                         // #undef 的宏和被重新定义/新增的宏; 只回放新增会
                         // 丢失覆盖定义 (如 stddef.h 覆盖内置 NULL)
                         for name in &cached_removed {
-                            self.macros.remove(name);
+                            self.remove_macro(name);
                             self.note_macro_change();
                         }
                         for (name, def) in cached_macros {
-                            self.macros.insert(name, def);
+                            self.set_macro(name, def);
                             self.note_macro_change();
                         }
                         // 本条输出嵌进了哪些身份宏的值：并入本层，让父条目也继承这条依赖。
@@ -4470,20 +4550,19 @@ impl Preprocessor {
         // 命中时才能按新的输出起点回放 (行号相对头文件首行输出)。
         let pack_stack_before = self.pack_stack.clone();
         let pack_hist_before = self.pack_history.len();
-        // 记录当前宏表快照 (含值), 用于后续提取该头文件对宏表的
-        // 变更集 (新增 + 重新定义 + #undef 删除)。仅记录新增会
-        // 丢失覆盖定义 — 如 stddef.h 把内置 NULL 重新定义为内核
-        // 版, 热缓存运行若不回放, 后续展开仍用内置版本, 输出与
-        // 冷运行不一致。
-        let saved_macros: Option<FastStrMap<MacroDef>> = if cache_path.is_some() {
-            Some(self.macros.clone())
-        } else {
-            None
-        };
+        // 开一条宏变更日志代替「clone 整张宏表」：只记录处理期间被改过的宏名
+        // 及其首次改前值，结束时再按名字取当前值求差集。变更集必须覆盖
+        // 新增 + 重新定义 + #undef 删除；只记新增会丢失覆盖定义 — 如 stddef.h
+        // 把内置 NULL 重新定义为内核版，热缓存运行若不回放，后续展开仍用
+        // 内置版本，输出与冷运行不一致。
+        if cache_path.is_some() {
+            self.begin_macro_log();
+        }
+        let logging_macros = cache_path.is_some();
         // 记录处理前 __COUNTER__ 值, 用于计算本头文件的计数器消耗量
         let counter_before = self.counter;
-        let saved_false = if bool_fixup { self.macros.remove("false") } else { None };
-        let saved_true = if bool_fixup { self.macros.remove("true") } else { None };
+        let saved_false = if bool_fixup { self.remove_macro("false") } else { None };
+        let saved_true = if bool_fixup { self.remove_macro("true") } else { None };
         if bool_fixup {
             self.note_macro_change();
         }
@@ -4497,42 +4576,46 @@ impl Preprocessor {
         self.process_text(&text, &full_path.to_string_lossy());
         self.include_level -= 1;
         if let Some(def) = saved_false {
-            self.macros.insert("false".to_string(), def);
+            self.set_macro("false".to_string(), def);
             self.note_macro_change();
         }
         if let Some(def) = saved_true {
-            self.macros.insert("true".to_string(), def);
+            self.set_macro("true".to_string(), def);
             self.note_macro_change();
         }
         self.base_dir = saved_base;
         // 恢复父文件的 system_header 状态
         self.system_header = saved_system_header;
+        // 只有本层开了日志才弹栈，否则会弹掉父层的帧。
+        let macro_change_log = if logging_macros {
+            self.end_macro_log()
+        } else {
+            FastStrMap::default()
+        };
 
         // 保存到缓存 (仅保存该头文件新增的宏, 避免冗余和状态污染);
         // 产生诊断的头文件不落缓存, 下次运行重新处理并重新报诊断
         if let Some(ref cp) = cache_path {
             if !skip_cache && self.diags.len() == diags_before {
-                let Some(saved_macros) = saved_macros.as_ref() else {
-                    return;
-                };
                 let new_output = self.out[saved_out_len..].to_string();
                 // 变更集: 值被改变或新增的宏 (新增 + 重新定义)
-                let header_macros: FastStrMap<MacroDef> = self
-                    .macros
-                    .iter()
-                    .filter(|(k, v)| {
-                        saved_macros
-                            .get(*k)
-                            .is_none_or(|old| !Self::macro_def_eq(old, v))
-                    })
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
+                let mut header_macros: FastStrMap<MacroDef> = FastStrMap::default();
                 // 变更集: 处理期间被 #undef 删除的宏, 命中时必须回放删除
-                let removed_macros: Vec<String> = saved_macros
-                    .keys()
-                    .filter(|k| !self.macros.contains_key(*k))
-                    .cloned()
-                    .collect();
+                let mut removed_macros: Vec<String> = Vec::new();
+                for (name, prev) in macro_change_log {
+                    match self.macros.get(&name) {
+                        Some(cur) => {
+                            if prev.as_ref().is_none_or(|p| !Self::macro_def_eq(p, cur)) {
+                                header_macros.insert(name, cur.clone());
+                            }
+                        },
+                        None => {
+                            if prev.is_some() {
+                                removed_macros.push(name);
+                            }
+                        },
+                    }
+                }
                 // 本次处理期间新增的依赖闭包: 自身 + 嵌套 include
                 // (含嵌套缓存命中回填的传递依赖), 按路径去重后写入
                 let mut dep_closure: Vec<(String, u64)> = vec![(key.clone(), content_hash)];
@@ -5279,35 +5362,147 @@ impl Preprocessor {
     fn note_macro_change(&self) {
         self.macro_version
             .set(self.macro_version.get().wrapping_add(1));
-        self.macro_hash_cache.set(None);
+    }
+
+    /// 单项宏定义的两套贡献哈希: `(full, cache)`。
+    /// `full` 覆盖 name/params/body/variadic（token 展开缓存必须对此敏感）；
+    /// `cache` 对身份宏只留「定没定义 + 是否函数式」，与旧 `hash_macro_state` 语义一致。
+    fn macro_hashes(name: &str, def: &MacroDef) -> (u64, u64) {
+        const PRIME: u64 = 0x1000_0000_01b3;
+        let mut full = Self::hash_content(name);
+        full = full.wrapping_mul(PRIME) ^ 0xa5;
+        if let Some(params) = &def.params {
+            for p in params {
+                full = full.wrapping_mul(PRIME) ^ Self::hash_content(p);
+            }
+        }
+        full = full.wrapping_mul(PRIME) ^ Self::hash_content(&def.body);
+        full = full.wrapping_mul(PRIME) ^ u64::from(def.variadic);
+
+        let mut cache = Self::hash_content(name);
+        cache = cache.wrapping_mul(PRIME) ^ 0x5a;
+        if TU_IDENTITY_MACROS.contains(&name) {
+            cache = cache.wrapping_mul(PRIME) ^ u64::from(def.params.is_some());
+        } else {
+            cache = cache.wrapping_mul(PRIME) ^ u64::from(def.variadic);
+            if let Some(params) = &def.params {
+                for p in params {
+                    cache = cache.wrapping_mul(PRIME) ^ Self::hash_content(p);
+                }
+            }
+            cache = cache.wrapping_mul(PRIME) ^ Self::hash_content(&def.body);
+        }
+        (full, cache)
+    }
+
+    /// 取当前宏表摘要；首次调用全表扫一遍建立，此后由 `set_macro`/`remove_macro` 增量维护。
+    fn macro_state_digests(&self) -> MacroDigestPair {
+        if let Some(d) = self.macro_digest.get() {
+            return d;
+        }
+        let mut pair = MacroDigestPair::default();
+        for (name, def) in &self.macros {
+            let (full, cache) = Self::macro_hashes(name, def);
+            pair.full.add(full);
+            pair.cache.add(cache);
+        }
+        self.macro_digest.set(Some(pair));
+        pair
+    }
+
+    /// 宏表写入的唯一入口之一：同时维护增量摘要与 include 变更日志。
+    fn set_macro(&mut self, name: String, def: MacroDef) {
+        if let Some(mut pair) = self.macro_digest.get() {
+            if let Some(old) = self.macros.get(&name) {
+                let (full, cache) = Self::macro_hashes(&name, old);
+                pair.full.sub(full);
+                pair.cache.sub(cache);
+            }
+            let (full, cache) = Self::macro_hashes(&name, &def);
+            pair.full.add(full);
+            pair.cache.add(cache);
+            self.macro_digest.set(Some(pair));
+        }
+        self.log_macro_mutation(&name, self.macros.get(&name));
+        self.macros.insert(name, def);
+    }
+
+    /// 宏表删除的唯一入口之一（返回被删定义，供 `#pragma pop_macro` 等复用）。
+    fn remove_macro(&mut self, name: &str) -> Option<MacroDef> {
+        let prev = self.macros.remove(name);
+        if let Some(old) = &prev {
+            if let Some(mut pair) = self.macro_digest.get() {
+                let (full, cache) = Self::macro_hashes(name, old);
+                pair.full.sub(full);
+                pair.cache.sub(cache);
+                self.macro_digest.set(Some(pair));
+            }
+            self.log_macro_mutation(name, Some(old));
+        }
+        prev
+    }
+
+    /// 头文件缓存：开始记录本次条目处理期间的宏变更（只记名字 + 首次改前值）。
+    /// 按嵌套深度压栈：外层条目也必须在自己的日志里看到内层 include 的改动，
+    /// 因为外层缓存条目回放的是整段输出（内层不会单独回放）。
+    fn begin_macro_log(&self) {
+        self.macro_change_log
+            .borrow_mut()
+            .push(FastStrMap::default());
+    }
+
+    /// 结束当前层记录并交还变更日志。
+    fn end_macro_log(&self) -> FastStrMap<Option<MacroDef>> {
+        self.macro_change_log.borrow_mut().pop().unwrap_or_default()
+    }
+
+    fn log_macro_mutation(&self, name: &str, prev: Option<&MacroDef>) {
+        if let Ok(mut logs) = self.macro_change_log.try_borrow_mut() {
+            for log in logs.iter_mut() {
+                if !log.contains_key(name) {
+                    log.insert(name.to_string(), prev.cloned());
+                }
+            }
+        }
     }
 
     fn current_macro_hash(&self) -> u64 {
-        let version = self.macro_version.get();
-        if let Some((v, h)) = self.macro_hash_cache.get() {
-            if v == version {
-                return h;
-            }
-        }
-        let mut names: Vec<&String> = self.macros.keys().collect();
-        names.sort();
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for name in &names {
-            for b in name.as_bytes() {
-                h ^= *b as u64;
-                h = h.wrapping_mul(0x0100_0000_01b3);
-            }
-            for b in self.macros[*name].body.as_bytes() {
-                h ^= *b as u64;
-                h = h.wrapping_mul(0x0100_0000_01b3);
-            }
-        }
-        self.macro_hash_cache.set(Some((version, h)));
-        h
+        self.macro_state_digests()
+            .full
+            .finish(0xcbf2_9ce4_8422_2325)
     }
 
     fn is_poisoned(&self, t: &crate::macro_tokens::MacroTok) -> bool {
         t.kind == crate::macro_tokens::TkKind::Ident && self.poisoned_ids.contains(&t.text)
+    }
+
+    /// 把当前宏表 lex 成 token 视图；任一定义需要旧路径上下文时返回 `None`
+    /// （整张视图作废，交给文本路径）。
+    fn build_token_macros(
+        &self,
+    ) -> Option<std::collections::HashMap<String, crate::macro_tokens::TokenMacro>> {
+        use crate::macro_tokens::{self, MacroTok, TokenMacro};
+        let mut defs = std::collections::HashMap::with_capacity(self.macros.len());
+        for (name, def) in &self.macros {
+            let body = macro_tokens::lex(&def.body).ok()?;
+            if body.iter().any(|t: &MacroTok| {
+                macro_tokens::needs_legacy_context(t)
+                    || self.is_poisoned(t)
+                    || (t.kind == crate::macro_tokens::TkKind::Ident
+                        && TU_IDENTITY_MACROS.contains(&t.text.as_str()))
+            }) {
+                return None;
+            }
+            defs.insert(
+                name.clone(),
+                TokenMacro {
+                    params: def.params.clone(),
+                    variadic: def.variadic,
+                    body,
+                },
+            );
+        }
+        Some(defs)
     }
 
     fn try_lexical_expand(&self, line: &str) -> Option<String> {
@@ -5317,7 +5512,26 @@ impl Preprocessor {
         {
             return None;
         }
-        use crate::macro_tokens::{self, MacroTok, TokenMacro};
+        use crate::macro_tokens;
+        // 宏表视图按版本缓存：旧实现每个展开块都排序 + 重新 lex 整张宏表，
+        // 内核尺度是「块数 × 宏数」次 body lex。先取视图；视图不可用时
+        // 连输入 token 都不必 lex。
+        let version = self.macro_version.get();
+        let poison_len = self.poisoned_ids.len();
+        let mut table = self.token_macro_cache.borrow_mut();
+        let stale = table
+            .as_ref()
+            .map(|t| t.version != version || t.poison_len != poison_len)
+            .unwrap_or(true);
+        if stale {
+            let defs = self.build_token_macros();
+            *table = Some(TokenMacroTable {
+                version,
+                poison_len,
+                defs,
+            });
+        }
+        let defs = table.as_ref().and_then(|t| t.defs.as_ref())?;
         let input = macro_tokens::lex(line).ok()?;
         // 旧路径私有的控制字符哨兵、上下文宏都必须留给旧路径。
         if input.iter().any(|t| {
@@ -5329,31 +5543,7 @@ impl Preprocessor {
             // 身份宏的读取要记进 include 缓存的 IDREAD 段，token 层不碰那套协议。
             return None;
         }
-        let mut names: Vec<&String> = self.macros.keys().collect();
-        names.sort();
-        let mut defs: std::collections::HashMap<String, TokenMacro> =
-            std::collections::HashMap::new();
         let macro_hash = self.current_macro_hash();
-        for name in &names {
-            let def = &self.macros[*name];
-            let body = macro_tokens::lex(&def.body).ok()?;
-            if body.iter().any(|t: &MacroTok| {
-                macro_tokens::needs_legacy_context(t)
-                    || self.is_poisoned(t)
-                    || (t.kind == crate::macro_tokens::TkKind::Ident
-                        && TU_IDENTITY_MACROS.contains(&t.text.as_str()))
-            }) {
-                return None;
-            }
-            defs.insert(
-                (*name).clone(),
-                TokenMacro {
-                    params: def.params.clone(),
-                    variadic: def.variadic,
-                    body,
-                },
-            );
-        }
         let cache = self.expansion_cache.borrow();
         let key = cache.key(&input, macro_hash);
         if let Some(hit) = cache.get(key) {
@@ -5362,7 +5552,7 @@ impl Preprocessor {
         drop(cache);
         // 展开次数超过深度上限时回落旧路径：那条路径会发 W0201 并保持
         // `macro_depth_limit` 的既有诊断语义。
-        let expanded = macro_tokens::expand(input.clone(), &defs, self.macro_depth_limit).ok()?;
+        let expanded = macro_tokens::expand(input.clone(), defs, self.macro_depth_limit).ok()?;
         let text = macro_tokens::render(&expanded);
         self.expansion_cache.borrow_mut().insert(key, expanded);
         Some(text)
@@ -5380,7 +5570,7 @@ impl Preprocessor {
         // 等特殊 token 不在 macros 表内, 必须进入 expand_with_disabled
         //
         // 嵌套调用 (tail_call 递归) 时先保存外层记录, 结束时合并回去
-        let saved = self.expanded_macros.borrow().clone();
+        let saved = std::mem::take(&mut *self.expanded_macros.borrow_mut());
         if std::env::var("DCC_PP_DEBUG").is_ok() && line.contains("asm_inline") {
             eprintln!(
                 "[pp-debug] MAP_ENTER saved={} depth={} line_hdr={:?}",
@@ -5460,18 +5650,57 @@ impl Preprocessor {
         result
     }
 
+    /// 单次扫描把 `\x03<idx>\x03` 占位符换回原拼写。
+    ///
+    /// 旧实现对每个 painted 名字都做一次 `contains` + `replace`，是
+    /// O(painted × text)；占位符编号就是表下标，一次线性扫描即可全部替换。
+    fn replace_painted_placeholders(text: &str, painted: &[String]) -> Option<String> {
+        if painted.is_empty() {
+            return None;
+        }
+        let bytes = text.as_bytes();
+        if !bytes.contains(&3) {
+            return None;
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0usize;
+        let mut i = 0usize;
+        let mut changed = false;
+        while i < bytes.len() {
+            if bytes[i] == 3 {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > i + 1 && j < bytes.len() && bytes[j] == 3 {
+                    if let Ok(idx) = text[i + 1..j].parse::<usize>() {
+                        if let Some(name) = painted.get(idx) {
+                            out.push_str(&text[last..i]);
+                            out.push_str(name);
+                            last = j + 1;
+                            i = j + 1;
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        if !changed {
+            return None;
+        }
+        out.push_str(&text[last..]);
+        Some(out)
+    }
+
     /// 把 paint-blue 占位符 `\x03<idx>\x03` 换回原标识符（最外层展开结束时调用）。
     /// 占位符以控制字符包裹、内容只有数字，任何一轮重扫都不会把它读成标识符；
     /// 还原后文本不再被扫描，因此不会重新触发宏展开。
-    fn restore_painted_tokens(mut text: String, painted: &mut Vec<String>) -> String {
-        for (idx, name) in painted.iter().enumerate() {
-            let ph = format!("\u{3}{}\u{3}", idx);
-            if text.contains(&ph) {
-                text = text.replace(&ph, name);
-            }
-        }
+    fn restore_painted_tokens(text: String, painted: &mut Vec<String>) -> String {
+        let out = Self::replace_painted_placeholders(&text, painted).unwrap_or(text);
         painted.clear();
-        text
+        out
     }
 
     /// body 中是否出现 name 作为完整标识符 (前后都不是标识符字符)。
@@ -6760,17 +6989,10 @@ impl Preprocessor {
 
     /// 把一段文本里的 paint-blue 占位符换回原拼写（供 `#` / `##` 使用）。
     fn resolve_painted_arg(&self, text: &str) -> String {
-        if !text.contains('\u{3}') {
-            return text.to_string();
+        match Self::replace_painted_placeholders(text, &self.painted_tokens) {
+            Some(out) => out,
+            None => text.to_string(),
         }
-        let mut out = text.to_string();
-        for (idx, name) in self.painted_tokens.iter().enumerate() {
-            let ph = format!("\u{3}{}\u{3}", idx);
-            if out.contains(&ph) {
-                out = out.replace(&ph, name);
-            }
-        }
-        out
     }
 
     /// 处理 `__VA_OPT__(content)`: 若 `va_empty` 为真则整段移除,
@@ -9132,9 +9354,11 @@ impl Preprocessor {
     }
 
     fn hash_macro_state(&self) -> u64 {
-        let mut names: Vec<&String> = self.macros.keys().collect();
-        names.sort();
         // 预处理语义变更时须 bump 此版本，避免复用过期 include 缓存
+        // V16: 宏表摘要改为**加性增量摘要**（`MacroDigest`）。旧版每次 include 都
+        //      `keys().collect()` + `sort()` + 全表哈希，内核尺度是 O(include × 宏)；
+        //      改成首见全表建摘要、其后 `#define/#undef` 只增减一项。键的数值变了，
+        //      旧条目自然 miss（一次性冷读），无需手工清缓存。
         // V15: 「身份宏」（kbuild 逐 TU 不样的 KBUILD_*）不再把**值**烘进键里，只留
         //      「定没定义」——谁真读了它由条目自带的 IDREAD 读数逐项校（见
         //      `TU_IDENTITY_MACROS`）。旧版每个内核 TU 都带着不同的 -DKBUILD_BASENAME，
@@ -9154,7 +9378,7 @@ impl Preprocessor {
         //     命中时先删后插回放; 旧版只回放新增宏, 丢失对已存在宏的
         //     覆盖 (如 stddef.h 重新定义内置 NULL), 导致冷/热缓存运行
         //     输出不一致。
-        let mut hash = Self::hash_content("DCC_PREPROCESSOR_CACHE_V15");
+        let mut hash = Self::hash_content("DCC_PREPROCESSOR_CACHE_V16");
         // 编译器身份：换dcc 就必须作废（见上面 V14 的理由）
         //
         // 但「换 dcc 就整批作废」在迭代开发期代价极大：一个内核 TU 冷读 ~46 s、
@@ -9176,30 +9400,13 @@ impl Preprocessor {
         // __INCLUDE_LEVEL__: 不同嵌套深度必须独立缓存
         hash ^= self.include_level as u64;
         hash = hash.wrapping_mul(0x100000001b3);
-        for name in names {
-            let def = &self.macros[name];
-            hash ^= Self::hash_content(name);
-            hash = hash.wrapping_mul(0x100000001b3);
-            // 身份宏：只烘「定没定义」，不烘值。它们的值逐 TU 不同，而真会读到它们的
-            // 文件只有几个（读数存进条目的 IDREAD 段，命中时逐项校；一个条目能进回放
-            // 就说明它嵌进去的身份宏值和本轮一致）。
-            if TU_IDENTITY_MACROS.contains(&name.as_str()) {
-                hash ^= u64::from(def.params.is_some());
-                hash = hash.wrapping_mul(0x100000001b3);
-                continue;
-            }
-            if let Some(params) = &def.params {
-                for param in params {
-                    hash ^= Self::hash_content(param);
-                    hash = hash.wrapping_mul(0x100000001b3);
-                }
-            }
-            hash ^= Self::hash_content(&def.body);
-            hash = hash.wrapping_mul(0x100000001b3);
-            hash ^= u64::from(def.variadic);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        hash
+        // 宏表状态：加性摘要已把「身份宏只看定没定义」的口径烘进 `cache` 分量，
+        // 且与插入顺序无关（不再排序）。
+        hash ^= self
+            .macro_state_digests()
+            .cache
+            .finish(0x9e37_79b9_7f4a_7c15);
+        hash.wrapping_mul(0x100000001b3)
     }
 
     fn get_cache_path(
@@ -11880,6 +12087,81 @@ n\
             "{} 里无缓存条目 —— 缓存未启用, 本用例的命中断言将空过",
             cache_dir.display()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 命中缓存时回放的宏变更集必须包含**嵌套 include** 改动的宏。
+    ///
+    /// 父条目缓存的是整段展开输出（内层不会单独回放），所以内层头文件里的
+    /// `#define`/`#undef` 必须记进父条目的变更集。实测回归：变更日志若只留
+    /// 一层，内层 `end` 会取走外层日志，`<cstdarg>`→`<stdarg.h>` 这条链的
+    /// `va_start` 在热缓存下丢失（cpp_abi 两个夹具 `E0500 undeclared va_start`）。
+    #[test]
+    fn include_cache_replays_nested_macro_changes() {
+        use std::fs;
+        let dir =
+            std::env::temp_dir().join(format!("dcc_cache_nested_macro_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // 内层：撤销外层给的 OLD，并覆盖 NEW。
+        fs::write(
+            dir.join("inner.h"),
+            "#ifndef INNER_H\n#define INNER_H\n#undef OLD\n#define NEW 5\n#endif\n",
+        )
+        .unwrap();
+        // 外层：只是把内层引进来，自己再定义一个依赖内层值的宏。
+        fs::write(
+            dir.join("outer.h"),
+            "#ifndef OUTER_H\n#define OUTER_H\n#include \"inner.h\"\n#define OUTER_VAL (NEW + 1)\n#endif\n",
+        )
+        .unwrap();
+        let src = "#define OLD 1\n#define NEW 2\n#include \"outer.h\"\n\
+                   #ifdef OLD\nint old_defined = 1;\n#else\nint old_defined = 0;\n#endif\n\
+                   int v = OUTER_VAL;\nint n = NEW;\n";
+        let _cache_root = set_cache_root(&dir.join("home"));
+        let run = || {
+            preprocess(
+                src.as_bytes(),
+                "nested-macro.c",
+                std::slice::from_ref(&dir),
+                &[],
+                &[],
+                &[],
+                &[],
+                StdMode::Gnu11,
+                &[],
+                false,
+                &PchOptions::default(),
+                false,
+                false,
+                &x86_target(),
+                &[],
+                128,
+                false,
+                false, // warn_undef
+                false, // undef_builtins
+                0,     // opt_level
+            )
+        };
+        // 冷跑：变更集由真实处理过程产生并落盘。
+        let cold = run();
+        assert!(cold.diags.is_empty(), "{:?}", cold.diags);
+        assert!(cold.text.contains("old_defined = 0"), "{}", cold.text);
+        assert!(cold.text.contains("int v = (5 + 1)"), "{}", cold.text);
+        assert!(cold.text.contains("int n = 5"), "{}", cold.text);
+        let cache_dir = dir.join("home").join(".dcc").join("cache");
+        assert!(
+            fs::read_dir(&cache_dir)
+                .map(|mut rd| rd.next().is_some())
+                .unwrap_or(false),
+            "{} 里无缓存条目 —— 缓存未启用, 本用例会空过",
+            cache_dir.display()
+        );
+        // 热跑：宏状态与冷跑相同 → 父条目应当命中并回放整段变更集。
+        let hot = run();
+        assert!(hot.diags.is_empty(), "{:?}", hot.diags);
+        let strip = |t: &str| t.replace(" (cached)", "");
+        assert_eq!(strip(&cold.text), strip(&hot.text), "热缓存回放与冷处理输出不一致");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -20642,12 +20642,18 @@ impl<'a> Parser<'a> {
                         // 形态。原先只比裸名 `fallthrough` ⇒ 全部不认，实测 localmodconfig 全树
                         // 44 185 条 W0501（主体是 `include/linux/signal.h` 的 `_SIG_SET_OP` 与
                         // `include/linux/mm.h` 的位图宏，每个含它的 TU 刷一遍）。
+                        // 复用 `src_line_starts` 直接给出绝对字节偏移，
+                        // 避免 lexer 再从文件头数到目标行。
+                        let line_start = self
+                            .src_line_starts
+                            .get((self.cur.span.line as usize).saturating_sub(1))
+                            .copied()
+                            .unwrap_or(0) as usize;
+                        let attr_start =
+                            line_start + (self.cur.span.col as usize).saturating_sub(1);
                         let is_fallthrough_attr = self
                             .lex
-                            .gnu_attr_name_at(
-                                self.cur.span.line as usize,
-                                self.cur.span.col as usize,
-                            )
+                            .gnu_attr_name_at_offset(attr_start)
                             .map(|n| n.trim_matches('_') == "fallthrough")
                             .unwrap_or(false);
                         let attr_span = self.cur.span.clone();
