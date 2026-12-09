@@ -168,9 +168,11 @@ pub struct Config {
     /// `-mregparm=N`（0..=3）。`-m16` 默认 3；真实 ABI 的寄存器传递由 x86-16 后端
     /// 实现，这里只负责解析/存储（与 GCC 同口径，越界值报错）。
     pub mregparm: Option<u8>,
-    pub parallel_codegen: bool, // -O2+ 默认多线程并行 emit（DCC_NO_PARALLEL=1 关闭）
-    pub jobs: Option<usize>,    // -j<N>: 多文件并行编译线程数 (None=auto)
-    pub permissive: bool,       // -fpermissive：未知 typedef 降级为 int
+    /// 单 TU 内多线程发码。**默认关**（`DCC_PARALLEL=1` 显式开启，`DCC_NO_PARALLEL=1`
+    /// 否决），理由与实测读数见 [`parallel_codegen_requested`]。
+    pub parallel_codegen: bool,
+    pub jobs: Option<usize>, // -j<N>: 多文件并行编译线程数 (None=auto)
+    pub permissive: bool,    // -fpermissive：未知 typedef 降级为 int
     pub gnu89_inline: bool,
     pub cxx_native_mode: crate::cpp::feature_matrix::CxxNativeMode,
     pub raw_args: Vec<String>, // 原始参数（sanitizer/LTO 探测）
@@ -1554,6 +1556,34 @@ fn input_lang_from_name(name: &str) -> Result<InputLang, CliError> {
         },
         other => return Err(CliError::new(&format!("unsupported -x language: {}", other))),
     })
+}
+
+/// `-O2+` 是否在**单个编译单元内部**开多线程发码。
+///
+/// 默认**关**。与 GCC/cc1 同口径：一个编译单元 = 一个线程，跨文件并行交给外层
+/// `make -j`（内核 Kbuild 本来就这么调度）。实测本仓的分块并行在真实内核 TU 上是
+/// 净亏损，原因是 `compile_func` 里两处程序级扫描（`collect_addr_escaped` /
+/// `collect_asm_operand_names`）在并行 worker 中每个函数都重算一遍（`done` 位随
+/// 新建的 Codegen 一起重置），叠加 `emit_func_chunk` 每函数克隆整份发射上下文：
+///
+/// | TU | 串行 墙钟/CPU | 并行 墙钟/CPU |
+/// |---|---|---|
+/// | `net/core/dev.i -O2` | 10.01 s / 9.65 s | 13.89 s / 52.57 s |
+/// | `kernel/sched/core.i -O2` | 9.27 s / 8.91 s | 13.22 s / 57.70 s |
+/// | `fs/open.i -O2` | 2.17 s / 2.00 s | 2.68 s / 5.75 s |
+///
+/// 另有未修的不变式缺口（并行与串行的 `.o` 不逐字节相同，`tests/reproducibility.rs`
+/// 里记为 N10），所以并行不能回到默认值 —— 它现在只是显式 opt-in。
+/// * `DCC_PARALLEL=1`：显式请求并行；
+/// * `DCC_NO_PARALLEL=1`：仍然是否决开关（优先级更高，老脚本不受影响）。
+fn parallel_codegen_requested() -> bool {
+    if std::env::var_os("DCC_NO_PARALLEL").is_some() {
+        return false;
+    }
+    matches!(
+        std::env::var("DCC_PARALLEL").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes") | Ok("on")
+    )
 }
 
 pub fn parse(args: &[String]) -> Result<Config, CliError> {
@@ -3569,7 +3599,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
                 None
             }
         });
-        let parallel_codegen = opt >= 2 && std::env::var("DCC_NO_PARALLEL").is_err();
+        let parallel_codegen = opt >= 2 && parallel_codegen_requested();
         let mut all_link_opts = crate::link::link_opts::LinkOpts::from_env();
         for z in &link_opts_z {
             all_link_opts.parse_z(z).map_err(|e| CliError::new(&e))?;
@@ -3754,7 +3784,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
         if inputs.is_empty() {
             inputs.push(PathBuf::from("-"));
         }
-        let parallel_codegen = opt >= 2 && std::env::var("DCC_NO_PARALLEL").is_err();
+        let parallel_codegen = opt >= 2 && parallel_codegen_requested();
         Ok(Config {
             inputs,
             output,

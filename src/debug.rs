@@ -1429,6 +1429,20 @@ pub(crate) fn dbg_lap(tag: &str, t: &mut std::time::Instant) {
     *t = now;
 }
 
+/// `DCC_DBG_MEM=1` 时报告「本次真的走了单 TU 内分块并行发射」。
+///
+/// 存在理由：并行现在是 opt-in（`DCC_PARALLEL=1`），而「这条命令行到底走没走并行」
+/// 从产物上看不出来（两条路的 `.text` 已逐字节相同，只有 `.L` 标号命名不同）。
+/// 用例需要一条**外部可观测**的信号来防「串行比串行」的假绿，而不是在自己的进程里
+/// 改环境变量去问 CLI 解析结果（那既假绿又违反 `env_hygiene_tests`）。
+/// 只写 stderr，不参与任何判据、不进产物字节。
+pub(crate) fn dbg_parallel_emit(workers: usize, funcs: usize) {
+    if std::env::var_os("DCC_DBG_MEM").is_none() {
+        return;
+    }
+    eprintln!("DBGPAR parallel-emit: workers={workers} funcs={funcs}");
+}
+
 /// 代码生成内部的粗粒度打点（`DCC_DBG_MEM=1` 或 `DCC_FN_RSS=1` 时打到 stderr）。
 ///
 /// 存在理由：`driver.rs` 的 `DBGPHASE codegen` 只有进入/离开两个点，而

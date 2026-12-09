@@ -860,11 +860,60 @@ N1–N3 是本次按顺序做的三项，执行结果见 §9.10.1。
 
 1. **N1/N2/N3/N4 已完成**（结果见 §9.10.1）：codegen 计时已落地且 44% 全在 `emit_functions`；
    `fold_nonnull` 1012 → 1.7 ms；`#table` 惰性量尺无收益已回退；fold 脏位门 −0.3~0.5%。
-   下一个有量级的目标不是继续抠 opt pass，而是 **`emit_functions` 的 per-function 归因**
-   （codegen 现已占 TU 的 ~48%，且 97% 时间在 `emit_functions` 内，尚未按函数切分）。
-2. **L1 第二轮**：`function_inline` 内部计时三段（候选枚举 / cost 计算 / 搬运）+ `forward_memory_values` 廉价门；目标 `fair.i -O1` ≤3.92 s（干净基线 4.45 s）。
-3. **L2**：`opt.rs:899-902` 的 facts 整表 clone；两条尺子（`perf.json` + `alloc_count`）都已就位。
-4. 用 `kpi_share_probe.sh` 重测份额，替换 51.38%/10.66% 这组 12-02 读数。
+2. **单 TU 内并行默认关闭**（见 §9.10.2）：`-O2` 现在走串行发射，并行改为 `DCC_PARALLEL=1`
+   显式 opt-in。跨文件并行仍交给外层 `make -j`。下一个有量级的目标是 `emit_functions`
+   的 per-function 归因（串行下 codegen 占 TU ~25%，且 97% 时间在 `emit_functions` 内）。
+3. **L1 第二轮**：`function_inline` 内部计时三段（候选枚举 / cost 计算 / 搬运）+ `forward_memory_values` 廉价门；目标 `fair.i -O1` ≤3.92 s（干净基线 4.45 s）。
+4. **L2**：`opt.rs:899-902` 的 facts 整表 clone；两条尺子（`perf.json` + `alloc_count`）都已就位。
+5. 用 `kpi_share_probe.sh` 重测份额，替换 51.38%/10.66% 这组 12-02 读数。
+
+#### 9.10.2 单 TU 内并行改为 opt-in（2026-12-09 晚）
+
+**结论：`-O2` 默认串行；`DCC_PARALLEL=1` 才是并行。**
+
+`src/cli.rs::parallel_codegen_requested` 是新口径：默认 `false`，
+`DCC_PARALLEL=1`（或 `true/yes/on`）显式开启，`DCC_NO_PARALLEL=1` 仍然是否决开关。
+理由与 GCC/cc1 同构 —— 一个编译单元一个线程，跨文件并行交给 `make -j`（Kbuild 本来就这么调度）。
+
+**读数（8 核，同一二进制，只切 `DCC_PARALLEL`）**
+
+| TU | 串行 墙钟 / CPU | 并行 墙钟 / CPU |
+|---|---:|---:|
+| `net/core/dev.i -O2` | **10.01 s / 9.65 s** | 13.89 s / 52.57 s |
+| `kernel/sched/core.i -O2` | **9.27 s / 8.91 s** | 13.22 s / 57.70 s |
+| `fs/open.i -O2` | **2.17 s / 2.00 s** | 2.68 s / 5.75 s |
+| `kernel/sched/fair.i -O1` | 5.394 s / 5.134 s | 5.411 s / 5.151 s（O1 不开并行，对照组） |
+
+即墙钟 −19%~−30%、CPU −2.9×~−6.5×。`dev.i` 的 codegen 段：串行 2.484 s vs 并行 6.583 s。
+
+**根因（每函数固定开销，不是锁竞争）**：`compile_func` 里两处程序级扫描
+（`collect_addr_escaped` / `collect_asm_operand_names`）在 worker 中每个函数都重扫整个
+`Program`（`done` 位随新建的 Codegen 一起失效），叠加 `emit_func_chunk` 每函数克隆整份
+发射上下文。判定实验：`DCC_CODEGEN_THREADS=1`（保留分块、单线程）`cg-emit-functions`
+**21.1 s**，比串行 2.5 s 慢 8.5 倍 —— 重复计算而非抢锁。注意该变量会把情况弄得更糟，
+逃生阀是 `DCC_NO_PARALLEL=1`（现在是默认）。
+
+**顺带修的真 bug：`cld` 的判定粒度。**
+`Codegen::asm_sets_direction` 原本是**整个实例的单调 OR**，而 `memmove` 内建展开会置位。
+串行路径一个实例跑完 TU ⇒ 一旦出现过 memmove，之后**每个**函数的 `rep movs` 前都留一条
+多余 `cld`（gcc 参照树 266 条 `rep movs/stos`、`cld` **0** 条）。并行路径每函数一份实例
+⇒ 不保留，于是同一份源在两条路上的 `.text` 不同：`dev.i -O2` 并行 429517 B / 串行 429549 B，
+452 个函数的相对偏移被推后。现已改为**顶层函数入口复位**（嵌套函数继承，其 asm 事实由
+外层 `collect_asm_facts` 递归收全），两条路的 `.text` 逐字节相同。
+
+**产物口径**：`dev.i -O2` 默认（串行）sha256 = `ddef887f…`，`DCC_PARALLEL=1` = `7f6301d4…`；
+两者 `.text` / `.rodata` / `.data` / `.rela.*` 全部相同，唯一差异是 `.strtab` 里内部
+`.L` 标号的编号（并行按 slot 分区命名，`parallel_label_span` 的设计）。§9.9/§9.10.1 里
+沿用至今的 `7f6301d4…` 是并行命名下的读数；机器码等价，但对**整文件哈希**做黄金基线的
+脚本需要按新的默认值重录。
+
+**`check_opt_equivalence.sh` 的两条红不是本次引入的**：`c_nested_loops_run.c`（`-O2/-O3` 超时）
+与 `c_uint64_to_double_rounding.c`（`-O2/-O3` `rc=3`）在 `2501161d`（12-07，早于本轮全部
+提交）的二进制上同样复现，`docs/dcc-sqlite-build-verify-report.md` §「Session total」也早已
+把它们登记为 pre-existing（另一条 `enum.c` 已被 `807b502b` 修掉）。这两个是优化器常量折叠
+的口径缺口（`nested_loops_run` 是 `-O2` 死循环，`uint64_to_double_rounding` 是把
+`(double)0x8000000000000001` 按 RNE 折死、无视运行时 `fescr`），与并行默认值无关，
+留作独立任务。
 
 
 ---

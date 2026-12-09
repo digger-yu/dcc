@@ -371,6 +371,11 @@ fn parallel_codegen_preserves_program_level_facts() {
             .arg(&src);
         if serial {
             cmd.env("DCC_NO_PARALLEL", "1");
+            cmd.env_remove("DCC_PARALLEL");
+        } else {
+            // 单 TU 内并行是显式 opt-in（默认串行）；本用例要验的正是并行路径。
+            cmd.env_remove("DCC_NO_PARALLEL");
+            cmd.env("DCC_PARALLEL", "1");
         }
         let status = cmd.output().expect("run dcc");
         assert!(

@@ -771,6 +771,10 @@ impl Codegen {
         let label_span = Self::parallel_label_span(n, label_origin);
         let ctx = Arc::new(self.parallel_emit_ctx());
         let degree = Self::parallel_worker_count(n);
+        // 「这条命令行真的走了并行」的外部信号（`DCC_DBG_MEM=1`）。
+        // 两条路的机器码已逐字节相同，产物本身不再能区分并行/串行，用例需要一个
+        // 明确读数来避免「串行比串行」的假绿。
+        crate::debug::dbg_parallel_emit(degree, n);
 
         // 每个 slot 一份互不重叠的标号区间。注意用的是 **slot 下标** 而不是
         // worker 编号 / 完成顺序: worker 靠 `next_job.fetch_add` 抢活, 任何建立在

@@ -66,8 +66,13 @@ pub(crate) fn n10_run_extra(
     };
     if serial {
         cmd.env("DCC_NO_PARALLEL", "1");
+        cmd.env_remove("DCC_PARALLEL");
     } else {
+        // 单 TU 内并行现在是显式 opt-in（`DCC_PARALLEL=1`），默认走串行 —— 见
+        // `src/cli.rs::parallel_codegen_requested` 的读数表。这一组用例要验的正是
+        // 并行路径，所以必须显式打开，否则就会变成「串行比串行」的假绿。
         cmd.env_remove("DCC_NO_PARALLEL");
+        cmd.env("DCC_PARALLEL", "1");
     }
     let result = cmd
         .arg("-O2")
@@ -115,10 +120,14 @@ pub(crate) fn n10_emit_src_extra(
     bytes
 }
 
-/// 只用 CLI 真值核对「这一行命令会走并行发射」——给不能直接拿 `dcc::parser::parse`
-/// 吃的夹具源文件用（带 `#include` 的源未预处理时不是合法 AST，预处理后又带
-/// 系统头的一堆方言）。函数数则由产物侧的**定义型 FUNC 符号数**兼做（见调用处）。
+/// 核对「这一行命令会走并行发射」。
+///
+/// 并行是显式 opt-in（`DCC_PARALLEL=1`），而两条发射路径的机器码已逐字节相同，
+/// 产物本身分辨不出走了哪条 —— 所以这里**真的起一个子进程**，用 `DCC_DBG_MEM=1` 下
+/// 后端打的 `DBGPAR parallel-emit:` 行做外部读数。子进程环境可以自由设置；
+/// 本进程环境一律不动（`env_hygiene_tests` 全树禁 `set_var`）。
 pub(crate) fn n10_assert_cli_parallel_enabled(tag: &str) {
+    // CLI 面（`-c` 可重定向 / 非 `-S`）与函数数无关，直接问解析器。
     let args: Vec<String> = vec![
         "-O2".to_string(),
         "-c".to_string(),
@@ -127,21 +136,65 @@ pub(crate) fn n10_assert_cli_parallel_enabled(tag: &str) {
         format!("{tag}.c"),
     ];
     let cfg = dcc::cli::parse(&args).unwrap_or_else(|e| panic!("[{tag}] cli 解析失败: {}", e.msg));
-    assert!(
-        cfg.opt >= 2 && cfg.parallel_codegen,
-        "[{tag}] -O2 下 parallel_codegen 没开（opt={}），并行路径没被走到",
-        cfg.opt
-    );
+    assert!(cfg.opt >= 2, "[{tag}] 不是 -O2（opt={}），并行只在这一档开放", cfg.opt);
     assert!(cfg.relocatable, "[{tag}] 非 -c（ET_REL）：并行发射只覆盖可重定向产物");
     assert!(!cfg.emit_asm, "[{tag}] -S 汇编输出恒串行，不能用来验并行不变式");
+
+    // 端到端：两个带体函数 + `DCC_PARALLEL=1` 必须出现并行发射的读数，
+    // 而同样的源去掉这个环境变量必须**不**出现（证明默认已回到串行）。
+    let src = "\
+int n10_probe_a(int i) { return i + 1; }
+int n10_probe_b(int i) { return i + 2; }
+";
+    // 文件名必须每次唯一：cargo 的用例是并行线程，同一个 pid 下重名会让一个用例
+    // 删掉另一个用例正在读的源（实测 8 条用例同时红）。
+    static PROBE_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let base = format!("dcc-n10-probe-{}-{seq}", std::process::id());
+    let src_path = std::env::temp_dir().join(format!("{base}.c"));
+    fs::write(&src_path, src).expect("write probe source");
+    let probe = |parallel: bool| -> bool {
+        let out =
+            std::env::temp_dir().join(format!("{base}-{}.o", if parallel { "par" } else { "def" }));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_dcc"));
+        cmd.arg("-O2")
+            .arg("-c")
+            .arg("-o")
+            .arg(&out)
+            .arg(&src_path)
+            .env("DCC_DBG_MEM", "1")
+            .env_remove("DCC_NO_PARALLEL");
+        if parallel {
+            cmd.env("DCC_PARALLEL", "1");
+        } else {
+            cmd.env_remove("DCC_PARALLEL");
+        }
+        let r = cmd.output().expect("run dcc probe");
+        let _ = fs::remove_file(&out);
+        assert!(
+            r.status.success(),
+            "[{tag}] 探测编译失败: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+        String::from_utf8_lossy(&r.stderr).contains("DBGPAR parallel-emit:")
+    };
+    let with_flag = probe(true);
+    let by_default = probe(false);
+    let _ = fs::remove_file(&src_path);
+    assert!(
+        with_flag,
+        "[{tag}] 设了 DCC_PARALLEL=1 却没有任何并行发射读数，并行路径没被走到（用例会变成假绿）"
+    );
+    assert!(!by_default, "[{tag}] 没设 DCC_PARALLEL 也走了并行发射：默认值没有回到串行");
 }
 
 /// 「这个 TU 真的会走分块并行发射吗」—— 与后端准入判据逐条对应。
 /// 返回带体顶层函数数。任何一条不满足都必须让用例红，而不是静默变成串行比串行。
 ///
-/// 注意 `parallel_codegen` 取自 CLI 真值：`opt >= 2 && DCC_NO_PARALLEL 未设`。若在
-/// 跑测试的环境里设了 `DCC_NO_PARALLEL`，这里会红 —— 那是预期的，因为此时并行/串行
-/// 两组产物其实是同一条路，比较本身没有意义（假绿）。
+/// 注意 `parallel_codegen` 取自 CLI 真值：`opt >= 2 && DCC_PARALLEL=1 且 DCC_NO_PARALLEL
+/// 未设`（单 TU 内并行是显式 opt-in，默认串行）。若环境里设了 `DCC_NO_PARALLEL`，
+/// 这里会红 —— 那是预期的，因为此时并行/串行两组产物其实是同一条路，比较本身没有
+/// 意义（假绿）。
 pub(crate) fn n10_assert_parallel_eligible(tag: &str, src: &str) -> usize {
     n10_assert_cli_parallel_enabled(tag);
 

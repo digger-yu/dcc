@@ -1084,6 +1084,23 @@ impl Codegen {
         self.reset_reg_tracker();
         // 逃逸用的 `asm goto` clobber 掉的池号不得再当临时值发出（必须在任何发射**之前**
         // 定完：第一个表达式就可能把值放进那个号）。与分配器读同一个判据。
+        //
+        // `asm_sets_direction` 在**顶层函数**入口复位，与「一个函数一份 Codegen」的
+        // 并行分块路径同口径。以前它是整个实例的单调 OR，于是串行路径一旦发过
+        // `memmove`（那里面自己 `std` 过并置位），后面**每个**函数的 `rep movs` 前都
+        // 留一条多余 `cld` —— 实测同一份 `net/core/dev.i -O2` 的 `.text` 因此比并行长
+        // 32 字节、452 个函数的相对偏移全被推后。gcc 参照树里 `rep movs/stos` 有 266 条、
+        // `cld` **0** 条，所以复位后的「不发」才是要的口径。
+        //
+        // 只在顶层复位：嵌套函数的体是在外层体中间发射的（下面 `compile_func` 递归），
+        // 在嵌套入口清零会把外层**已经收进事实的** `std` 抹掉，之后外层那几条
+        // `rep movs` 就少了必需的一条 `cld`。嵌套体的 asm 事实本来就由外层
+        // `collect_asm_facts` 递归收全（那个遍历会进 `Decl::Func`），所以继承是对的。
+        // 自己发过 `std` 的那种情况（`special/builtins.rs` 的 memmove 反向拷贝）由置位点
+        // 在同一次发射里立刻补回 `cld`，与复位无关。
+        if self.nonlocal_parent_frame.is_none() {
+            self.asm_sets_direction = false;
+        }
         self.ban_escaping_asm_regs(f.body.as_ref());
         // 本函数序言/尾声补丁点在 sites 中的起始下标 (与嵌套函数隔离)
         let callee_sites_base = self.callee_save_patch_sites.len();
