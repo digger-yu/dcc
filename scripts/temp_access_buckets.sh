@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 把某个函数的帧访存按来源分桶：变量家 / 表达式临时槽 / 其它帧带。
 #
-# 背景：`docs/architecture.md` 记了 `move` 有 37 次帧访存，但「37」本身不说明
+# 背景：`docs/arch-perf-refactor-plan.md` §10.1 记了 `move` 有 37 次帧访存，但「37」本身不说明
 # 是变量家没分配到寄存器，还是表达式求值在反复落栈。本脚本把两个真源对起来：
 #   1) 编译器 `DCC_TEMP_BUCKET_DUMP=1` / `DCC_VAR_DUMP=1` / `DCC_FRAME_DUMP=<fn>`
 #      打印的 TEMPSLOT / VAR 精确偏移；

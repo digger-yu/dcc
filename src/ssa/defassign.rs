@@ -30,6 +30,18 @@ use std::collections::{HashMap, HashSet};
 ///   `IN[b] = ∩ OUT[p]`（p 遍历 b 的全部前驱），`OUT[b] = IN[b] ∪ DEF[b]`。
 /// 入口块的 `IN` 是形参（值由 ABI 送进来）。不可达块的前驱集为空 ⇒ `IN = ∅`
 /// （不可达块里的使用一律不算「已赋值」；它们不会被发射，宁保守）。
+/// 每个基名是否「处处都已赋值」。
+///
+/// 判据：**每一次**使用所在的位置上，该基名的至少一个版本必然已经执行过。
+/// 实现是块级前向数据流 + 块内顺序：
+///   `IN[b] = ∩ OUT[p]`（p 遍历 b 的全部前驱），`OUT[b] = IN[b] ∪ DEF[b]`。
+/// 入口块的 `IN` 是形参（值由 ABI 送进来）。不可达块的前驱集为空 ⇒ `IN = ∅`
+/// （不可达块里的使用一律不算「已赋值」；它们不会被发射，宁保守）。
+///
+/// 表示：基名先 intern 成位号，IN/OUT 是 `(V+63)/64` 个 `u64` 的位图。旧实现给
+/// 每个块、每一轮不动点都克隆一张 `HashSet<String>` 全集，800 块的 goto 函数
+/// （解释器主循环一类）单函数要 3–4 ms；位图版把求交/并集压成词级按位运算，并
+/// 用工作队列只在前驱结果真的变小时重算后继。
 pub fn definitely_assigned(func: &Function) -> HashSet<String> {
     let order = ordered_block_names(func);
     let index: HashMap<&str, usize> = order
@@ -39,37 +51,84 @@ pub fn definitely_assigned(func: &Function) -> HashSet<String> {
         .collect();
     let n = order.len();
 
+    let mut names: Vec<String> = Vec::new();
+    let mut ids: HashMap<String, u32> = HashMap::new();
+    // 形参先占位：入口块的 IN 就是它们（未被使用的形参不进结果，见末尾的 `present`）。
+    for p in &func.params {
+        intern(&mut names, &mut ids, &p.base);
+    }
+    // 登记 IR 里出现的全部基名（旧实现的 `seen`），并留下「出现过」的位号。
+    let mut ir_ids: Vec<u32> = Vec::new();
+    for bb in func.blocks.values() {
+        for phi in &bb.phis {
+            ir_ids.push(intern(&mut names, &mut ids, &phi.dest.base));
+            for (v, _) in &phi.incoming {
+                ir_ids.push(intern(&mut names, &mut ids, &v.base));
+            }
+        }
+        for inst in &bb.insts {
+            if let Some(d) = &inst.dest {
+                ir_ids.push(intern(&mut names, &mut ids, &d.base));
+            }
+            for v in kind_operand_ssa_vars(&inst.kind) {
+                ir_ids.push(intern(&mut names, &mut ids, &v.base));
+            }
+        }
+        for v in crate::ssa::ir::term_operand_ssa_vars(&bb.term) {
+            ir_ids.push(intern(&mut names, &mut ids, &v.base));
+        }
+    }
+
+    let nwords = names.len().div_ceil(64);
+    let mut present = vec![0u64; nwords];
+    for &id in &ir_ids {
+        set_bit(&mut present, id);
+    }
+    drop(ir_ids);
+
+    let mut params_bits = vec![0u64; nwords];
+    for p in &func.params {
+        if let Some(&id) = ids.get(p.base.as_str()) {
+            set_bit(&mut params_bits, id);
+        }
+    }
+
     // 本块定义的全部基名（phi dest 也是定义）。
-    let mut defs: Vec<HashSet<String>> = vec![HashSet::new(); n];
+    let mut defs: Vec<Vec<u64>> = vec![vec![0u64; nwords]; n];
     for (i, name) in order.iter().enumerate() {
         let Some(bb) = func.blocks.get(name) else {
             continue;
         };
         for phi in &bb.phis {
-            defs[i].insert(phi.dest.base.clone());
+            if let Some(&id) = ids.get(phi.dest.base.as_str()) {
+                set_bit(&mut defs[i], id);
+            }
         }
         for inst in &bb.insts {
             if let Some(d) = &inst.dest {
-                defs[i].insert(d.base.clone());
+                if let Some(&id) = ids.get(d.base.as_str()) {
+                    set_bit(&mut defs[i], id);
+                }
             }
         }
     }
 
-    // 前驱表从终结符派生（`bb.preds` 是构造期缓存，改过 terminator 即为脏）。
+    // 前驱/后继表从终结符派生（`bb.preds` 是构造期缓存，改过 terminator 即为脏）。
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (i, name) in order.iter().enumerate() {
         let Some(bb) = func.blocks.get(name) else {
             continue;
         };
         for s in crate::ssa::cfg::term_succs_pub(&bb.term) {
             if let Some(&j) = index.get(s.as_str()) {
+                succs[i].push(j);
                 preds[j].push(i);
             }
         }
     }
 
     let entry_idx = index.get(func.entry.as_str()).copied();
-    let params: HashSet<String> = func.params.iter().map(|p| p.base.clone()).collect();
 
     // 可达性：不可达块对「必定已赋值」必须当作 ⊤（不提供任何约束），不能当作 ∅。
     //
@@ -87,16 +146,10 @@ pub fn definitely_assigned(func: &Function) -> HashSet<String> {
             stack.push(e);
         }
         while let Some(i) = stack.pop() {
-            let Some(name) = order.get(i) else { continue };
-            let Some(bb) = func.blocks.get(name) else {
-                continue;
-            };
-            for s in crate::ssa::cfg::term_succs_pub(&bb.term) {
-                if let Some(&j) = index.get(s.as_str()) {
-                    if !seen[j] {
-                        seen[j] = true;
-                        stack.push(j);
-                    }
+            for &j in &succs[i] {
+                if !seen[j] {
+                    seen[j] = true;
+                    stack.push(j);
                 }
             }
         }
@@ -110,90 +163,84 @@ pub fn definitely_assigned(func: &Function) -> HashSet<String> {
     // 赋值）。实测就是这个错法：`luaV_execute` 的 799 个块里 `label.startfunc`
     // IN 被算成不含形参 `L`，连带 `base/pc/cl/k` 全被拒。正确做法是标准
     // must 分析的初值：全部可达块 = 全集，入口 = 形参，再迭代求交。
-    let mut universe: HashSet<String> = params.clone();
-    let note = |s: &mut HashSet<String>, v: &crate::ssa::SsaVar| {
-        s.insert(v.base.clone());
-    };
-    for bb in func.blocks.values() {
-        for phi in &bb.phis {
-            note(&mut universe, &phi.dest);
-            for (v, _) in &phi.incoming {
-                note(&mut universe, v);
-            }
-        }
-        for inst in &bb.insts {
-            if let Some(d) = &inst.dest {
-                note(&mut universe, d);
-            }
-            for v in kind_operand_ssa_vars(&inst.kind) {
-                note(&mut universe, &v);
-            }
-        }
-        for v in crate::ssa::ir::term_operand_ssa_vars(&bb.term) {
-            note(&mut universe, &v);
-        }
+    let mut universe = vec![!0u64; nwords];
+    if nwords > 0 && !names.len().is_multiple_of(64) {
+        universe[nwords - 1] = (1u64 << (names.len() % 64)) - 1;
     }
-    let mut in_sets: Vec<HashSet<String>> = vec![universe.clone(); n];
-    let mut out_sets: Vec<HashSet<String>> = vec![universe; n];
+    let mut in_sets: Vec<Vec<u64>> = vec![universe.clone(); n];
+    let mut out_sets: Vec<Vec<u64>> = vec![universe; n];
     if let Some(e) = entry_idx {
-        in_sets[e] = params.clone();
-        out_sets[e] = params.union(&defs[e]).cloned().collect();
+        in_sets[e] = params_bits.clone();
+        let mut out = params_bits.clone();
+        or_into(&mut out, &defs[e]);
+        out_sets[e] = out;
     }
-    loop {
-        let mut changed = false;
-        for i in 0..n {
-            if !reachable[i] {
-                continue;
-            }
-            let new_in: HashSet<String> = if Some(i) == entry_idx {
-                params.clone()
-            } else {
-                let mut acc: Option<HashSet<String>> = None;
-                for &p in &preds[i] {
-                    // 不可达前驱按 ⊤ 处理（跳过）：它不约束任何事实。
-                    if !reachable[p] {
-                        continue;
-                    }
-                    acc = Some(match acc {
-                        None => out_sets[p].clone(),
-                        Some(a) => a.intersection(&out_sets[p]).cloned().collect(),
-                    });
-                }
-                // 可达非入口块必有可达前驱（否则它不可达）。防御性回退到 ⊤。
-                acc.unwrap_or_else(|| in_sets[i].clone())
-            };
-            let new_out: HashSet<String> = new_in.union(&defs[i]).cloned().collect();
-            if in_sets[i] != new_in || out_sets[i] != new_out {
-                in_sets[i] = new_in;
-                out_sets[i] = new_out;
-                changed = true;
-            }
+
+    // 工作队列版不动点：初值全是 ⊤，只有 IN/OUT 真的变小时才重算后继。
+    let mut queued = vec![false; n];
+    let mut work: Vec<usize> = Vec::new();
+    for i in 0..n {
+        if reachable[i] {
+            queued[i] = true;
+            work.push(i);
         }
-        if !changed {
-            break;
+    }
+    while let Some(i) = work.pop() {
+        queued[i] = false;
+        let new_in = if Some(i) == entry_idx {
+            params_bits.clone()
+        } else {
+            let mut acc: Option<Vec<u64>> = None;
+            for &p in &preds[i] {
+                // 不可达前驱按 ⊤ 处理（跳过）：它不约束任何事实。
+                if !reachable[p] {
+                    continue;
+                }
+                if let Some(a) = acc.as_mut() {
+                    and_into(a, &out_sets[p]);
+                } else {
+                    acc = Some(out_sets[p].clone());
+                }
+            }
+            // 可达非入口块必有可达前驱（否则它不可达）。防御性回退到 ⊤。
+            acc.unwrap_or_else(|| in_sets[i].clone())
+        };
+        let mut new_out = new_in.clone();
+        or_into(&mut new_out, &defs[i]);
+        if new_in != in_sets[i] || new_out != out_sets[i] {
+            in_sets[i] = new_in;
+            out_sets[i] = new_out;
+            for &s in &succs[i] {
+                if reachable[s] && !queued[s] {
+                    queued[s] = true;
+                    work.push(s);
+                }
+            }
         }
     }
 
     // 逐点走一遍：任何一次使用不在「此刻已赋值」集合里，就把该基名标成不安全。
-    let mut bad: HashSet<String> = HashSet::new();
+    //
     // `DCC_DEFASSIGN_DUMP=1`：把「第一次被判定为未赋值」的现场记下来（块 + 位置）。
     // 没有它，一个「没绑上」就只能看到 `not-defined-in-entry-block` 这行字。
+    // 现场字符串只在 dump 打开且真判为未赋值时才构造（旧实现对每个使用点无条件
+    // `format!`，大函数上本身就是一笔可观的开销）。
     let dump = std::env::var("DCC_DEFASSIGN_DUMP").is_ok();
+    let mut bad = vec![0u64; nwords];
     let mut bad_at: HashMap<String, String> = HashMap::new();
-    let first_use = |bad: &mut HashSet<String>,
-                     bad_at: &mut HashMap<String, String>,
-                     avail: &HashSet<String>,
-                     v: &crate::ssa::SsaVar,
-                     at: &str| {
-        if !avail.contains(&v.base) {
-            bad.insert(v.base.clone());
-            if dump {
-                bad_at
-                    .entry(v.base.clone())
-                    .or_insert_with(|| at.to_string());
+    macro_rules! first_use {
+        ($id:expr, $avail:expr, $at:expr) => {{
+            let id: u32 = $id;
+            if !get_bit($avail, id) {
+                set_bit(&mut bad, id);
+                if dump {
+                    bad_at
+                        .entry(names[id as usize].clone())
+                        .or_insert_with(|| $at);
+                }
             }
-        }
-    };
+        }};
+    }
     for (i, name) in order.iter().enumerate() {
         // 不可达块里的使用一律不算「已赋值」（它们不会被发射）。
         if !reachable[i] {
@@ -202,34 +249,38 @@ pub fn definitely_assigned(func: &Function) -> HashSet<String> {
         let Some(bb) = func.blocks.get(name) else {
             continue;
         };
-        let mut avail: HashSet<String> = in_sets[i].clone();
+        let mut avail = in_sets[i].clone();
         // phi 的入值在前驱末尾求值；这里按「块入口即使用」处理（保守方向）。
         for phi in &bb.phis {
             for (v, _) in &phi.incoming {
-                first_use(&mut bad, &mut bad_at, &avail, v, &format!("{name}:phi"));
+                first_use!(ids[v.base.as_str()], &avail, format!("{name}:phi"));
             }
         }
         for (k, inst) in bb.insts.iter().enumerate() {
             for v in kind_operand_ssa_vars(&inst.kind) {
-                first_use(&mut bad, &mut bad_at, &avail, &v, &format!("{name}:inst{k}"));
+                first_use!(ids[v.base.as_str()], &avail, format!("{name}:inst{k}"));
             }
             if let Some(d) = &inst.dest {
-                avail.insert(d.base.clone());
+                if let Some(&id) = ids.get(d.base.as_str()) {
+                    set_bit(&mut avail, id);
+                }
             }
         }
         for v in crate::ssa::ir::term_operand_ssa_vars(&bb.term) {
-            first_use(&mut bad, &mut bad_at, &avail, &v, &format!("{name}:term"));
+            first_use!(ids[v.base.as_str()], &avail, format!("{name}:term"));
         }
     }
     if dump {
-        let mut names: Vec<&String> = bad.iter().collect();
-        names.sort();
-        eprintln!(
-            "dcc: defassign {} blocks={n} reachable={}",
-            func.name,
-            reachable.iter().filter(|r| **r).count()
-        );
-        for n in names {
+        let reachable_count = reachable.iter().filter(|r| **r).count();
+        eprintln!("dcc: defassign {} blocks={n} reachable={reachable_count}", func.name,);
+        let mut bad_names: Vec<&String> = names
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| get_bit(&bad, *i as u32))
+            .map(|(_, n)| n)
+            .collect();
+        bad_names.sort();
+        for n in bad_names {
             let at = bad_at.get(n).map(|s| s.as_str()).unwrap_or("?");
             eprintln!("  defassign bad {n} at {at}");
         }
@@ -237,26 +288,220 @@ pub fn definitely_assigned(func: &Function) -> HashSet<String> {
 
     // 结果 = 「在 IR 里出现过」减去 bad。没出现过的名字不在这里回答（交给调用方的
     // `no-ir-presence` 拒因），避免把「没有生命期」误说成「已赋值」。
-    let mut seen: HashSet<String> = HashSet::new();
-    for bb in func.blocks.values() {
-        for phi in &bb.phis {
-            seen.insert(phi.dest.base.clone());
-            for (v, _) in &phi.incoming {
-                seen.insert(v.base.clone());
-            }
-        }
-        for inst in &bb.insts {
-            if let Some(d) = &inst.dest {
-                seen.insert(d.base.clone());
-            }
-            for v in kind_operand_ssa_vars(&inst.kind) {
-                seen.insert(v.base.clone());
-            }
-        }
-        for v in crate::ssa::ir::term_operand_ssa_vars(&bb.term) {
-            seen.insert(v.base.clone());
+    let mut out: HashSet<String> = HashSet::new();
+    for (id, name) in names.iter().enumerate() {
+        let id = id as u32;
+        if get_bit(&present, id) && !get_bit(&bad, id) {
+            out.insert(name.clone());
         }
     }
-    seen.retain(|b| !bad.contains(b));
-    seen
+    out
+}
+
+fn intern(names: &mut Vec<String>, ids: &mut HashMap<String, u32>, base: &str) -> u32 {
+    if let Some(&id) = ids.get(base) {
+        return id;
+    }
+    let id = names.len() as u32;
+    names.push(base.to_string());
+    ids.insert(base.to_string(), id);
+    id
+}
+
+#[inline]
+fn set_bit(words: &mut [u64], id: u32) {
+    words[(id >> 6) as usize] |= 1u64 << (id & 63);
+}
+
+#[inline]
+fn get_bit(words: &[u64], id: u32) -> bool {
+    (words[(id >> 6) as usize] >> (id & 63)) & 1 != 0
+}
+
+#[inline]
+fn and_into(dst: &mut [u64], src: &[u64]) {
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d &= *s;
+    }
+}
+
+#[inline]
+fn or_into(dst: &mut [u64], src: &[u64]) {
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d |= *s;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::definitely_assigned;
+    use crate::ast::{BinOp, Type};
+    use crate::ssa::*;
+
+    fn span() -> crate::diagnostics::Span {
+        crate::diagnostics::Span::point("t.c", 1, 1)
+    }
+
+    fn var(base: &str) -> SsaVar {
+        SsaVar {
+            base: base.into(),
+            version: 0,
+            ty: Type::Int,
+            span: span(),
+        }
+    }
+
+    fn def(base: &str) -> Inst {
+        Inst {
+            dest: Some(var(base)),
+            kind: InstKind::Bin {
+                op: BinOp::Add,
+                l: Operand::Int(1),
+                r: Operand::Int(2),
+            },
+            span: span(),
+        }
+    }
+
+    fn use_var(base: &str) -> Inst {
+        Inst {
+            dest: Some(var("_t_use")),
+            kind: InstKind::Bin {
+                op: BinOp::Add,
+                l: Operand::Var(var(base)),
+                r: Operand::Int(3),
+            },
+            span: span(),
+        }
+    }
+
+    fn func_with_blocks(names: &[&str]) -> Function {
+        let mut f = Function::new("f".into(), Type::Int, span());
+        for n in names {
+            f.add_block((*n).to_string());
+        }
+        f
+    }
+
+    fn set_term(f: &mut Function, bb: &str, term: Terminator) {
+        f.blocks.get_mut(bb).unwrap().term = term;
+    }
+
+    fn push(f: &mut Function, bb: &str, inst: Inst) {
+        f.blocks.get_mut(bb).unwrap().insts.push(inst);
+    }
+
+    /// 只有一条路径定义了 `a`，join 处读它就是未初始化 ⇒ 必须判为不安全。
+    #[test]
+    fn one_arm_definition_is_unsafe() {
+        let mut f = func_with_blocks(&["then", "else", "join"]);
+        set_term(
+            &mut f,
+            "entry",
+            Terminator::Branch {
+                cond: Operand::Int(1),
+                t: "then".into(),
+                f: "else".into(),
+            },
+        );
+        push(&mut f, "then", def("a"));
+        set_term(&mut f, "then", Terminator::Jump("join".into()));
+        set_term(&mut f, "else", Terminator::Jump("join".into()));
+        push(&mut f, "join", use_var("a"));
+        set_term(&mut f, "join", Terminator::Ret { val: None });
+
+        let assigned = definitely_assigned(&f);
+        assert!(!assigned.contains("a"), "one-arm init must stay unsafe");
+    }
+
+    /// 两条路径都定义 ⇒ 安全。
+    #[test]
+    fn both_arms_definition_is_safe() {
+        let mut f = func_with_blocks(&["then", "else", "join"]);
+        set_term(
+            &mut f,
+            "entry",
+            Terminator::Branch {
+                cond: Operand::Int(0),
+                t: "then".into(),
+                f: "else".into(),
+            },
+        );
+        push(&mut f, "then", def("a"));
+        push(&mut f, "else", def("a"));
+        set_term(&mut f, "then", Terminator::Jump("join".into()));
+        set_term(&mut f, "else", Terminator::Jump("join".into()));
+        push(&mut f, "join", use_var("a"));
+        set_term(&mut f, "join", Terminator::Ret { val: None });
+
+        let assigned = definitely_assigned(&f);
+        assert!(assigned.contains("a"), "both arms init must be safe");
+    }
+
+    /// `.dead` 块（不可达，但 label 降级会把它连成前驱）不能把「已赋值」冲掉。
+    #[test]
+    fn unreachable_predecessor_does_not_poison() {
+        let mut f = func_with_blocks(&["dead", "live"]);
+        push(&mut f, "entry", def("a"));
+        set_term(&mut f, "entry", Terminator::Jump("live".into()));
+        // dead 没有任何来自可达块的入边，但它有指向 live 的终结符。
+        set_term(&mut f, "dead", Terminator::Jump("live".into()));
+        push(&mut f, "live", use_var("a"));
+        set_term(&mut f, "live", Terminator::Ret { val: None });
+
+        let assigned = definitely_assigned(&f);
+        assert!(assigned.contains("a"), "unreachable predecessor is ⊤, not ∅");
+    }
+
+    /// 循环体只在第一圈之后才有的赋值，不能拿来喂循环头的首次使用。
+    #[test]
+    fn loop_body_definition_does_not_reach_header_use() {
+        let mut f = func_with_blocks(&["head", "body", "exit"]);
+        set_term(&mut f, "entry", Terminator::Jump("head".into()));
+        push(&mut f, "head", use_var("a"));
+        set_term(
+            &mut f,
+            "head",
+            Terminator::Branch {
+                cond: Operand::Int(1),
+                t: "body".into(),
+                f: "exit".into(),
+            },
+        );
+        push(&mut f, "body", def("a"));
+        set_term(&mut f, "body", Terminator::Jump("head".into()));
+        set_term(&mut f, "exit", Terminator::Ret { val: None });
+
+        let assigned = definitely_assigned(&f);
+        assert!(
+            !assigned.contains("a"),
+            "a definition that is only in the body is not loop-carried"
+        );
+    }
+
+    /// 入口处的定义要能穿过「体里不定义」的循环：这要求不动点从 ⊤ 往下收。
+    #[test]
+    fn entry_definition_survives_a_loop() {
+        let mut f = func_with_blocks(&["head", "body", "exit"]);
+        push(&mut f, "entry", def("a"));
+        set_term(&mut f, "entry", Terminator::Jump("head".into()));
+        set_term(
+            &mut f,
+            "head",
+            Terminator::Branch {
+                cond: Operand::Int(1),
+                t: "body".into(),
+                f: "exit".into(),
+            },
+        );
+        set_term(&mut f, "body", Terminator::Jump("head".into()));
+        push(&mut f, "exit", use_var("a"));
+        set_term(&mut f, "exit", Terminator::Ret { val: None });
+
+        let assigned = definitely_assigned(&f);
+        assert!(
+            assigned.contains("a"),
+            "entry def must flow through a loop body that does not kill it"
+        );
+    }
 }

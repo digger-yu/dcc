@@ -611,11 +611,287 @@ drop 时按 `<parent>#<phase>` 记账；`flush` 的降序表天然把子阶段�
 
 **不再继续压 fmv**：剩下最大的八趟扫描 47 ms，融合收益上限 <0.3% TU 且要复刻 8 套遍历臂；`#fwd` 是必要改写；`#pf_facts_build`/`#pf_params` 独占项各 ~15 ms，改它们要重写 `FwdCtx` 的事实来源，风险高于收益。本轮 −7.2% 已是这条线上安全可拿的部分。
 
+### 9.8 `function_inline` 判决表：按 callee 预计算（2026-12-09）
+
+**做了什么**（`src/opt.rs`）：
+
+1. `InlineTable` 建表时一次算出每个 callee 的 `body_nodes` / `max_local_bytes` / `arm_ok` /
+   `splice_{blocked,needs_pack,calls_ok}` / `simple_shape` / `calls`；`RECURSION` 用这批调用边
+   跑一次 Kosaraju SCC，判决退化成表查询（表外名字仍回落原算法）。
+2. `measure_items` 把「AST 节点数」与「最大单个局部对象」合成一趟遍历。
+3. `T x = f(...)` 的重写不再用 `format!("{:?}", synth)` 前后比对（`Type::Debug` 会顺着共享
+   类型 DAG 打印整张字段表）；改成 thread-local 的「展开计数」。
+4. 首趟遍历记录「有没有整块跳过 `Label`/`Switch`/`GotoIndirect`」，没有就省掉强制内联兜底那趟
+   （`fair.i` 35 → 31 趟）。
+
+**同轮交错 PASSSTAT（`fair.i -O1`，3 轮中位数）**：
+
+| 项 | 旧 | 新 | Δ |
+|---|---:|---:|---:|
+| `function_inline#visit` | 738.7 ms | 696.8 ms | −5.7% |
+| `function_inline#table` | 35.0 ms | 55.6 ms | +20.6 ms |
+| `function_inline`（外层） | ≈819 ms | ≈797 ms | −2.7% |
+| 墙钟 `fair.i -O1`（交错 5 轮） | 5350 ms | 5334 ms | 噪声内 |
+| 墙钟 `fs/open.i -O2`（交错 5 轮） | 2675 ms | 2683 ms | 噪声内 |
+
+产物 `sha256`（`fair.i -O1` = `882cd38a…`、`open.i -O2` = `84e96ff9…`）逐字节相同；
+`cargo test --release` 全绿；`scripts/check_opt_equivalence.sh` 的 5 条 OPT-DIFF 与改前二进制
+逐条相同（存量，3 个文件，非本轮引入）。`measure_items` 与
+`item_node_count`/`max_local_object_bytes` 的一致性由 `debug_assert_eq!` 守住。
+
+**读数说明（重要）**：`#visit` 只降约 6%，`#table` 反而 +20 ms。逐站点扫描**本来就不是大头**：
+`fair.i` 每趟 pass 有 **20970 次成功展开**、28183 次拒绝，`#visit` 的剩余时间是展开机器的
+克隆/改名/`prune_spliced_items` 与 `inline_expr` 的「整棵表达式重建」，不是 callee 体的
+2–4 遍重扫。⇒ 这条线的下一个杠杆是**判定前不克隆**（`call_site_shape`/`try_stmt_inline_call`
+的 `args.clone()`）与 `inline_expr` 就地改写，不是继续加表。
+
+### 9.9 `run_ssa_passes` 归因与 `definitely_assigned` 位图化（2026-12-09）
+
+**方法**：`DCC_PASS_STATS=1` 在 `run_ssa_passes` 里按阶段挂 `span`（`<parent>#<phase>` 记账，
+父行含子行，求和时只加深一层）；函数内部用现成的 `DCC_RTIME=1`（`regalloc::plan_for` 的分段
+计时）。父行 `pass=run_ssa_passes` 自带两次 `fp_module` 全树指纹，单独量过一次 ≈14 ms，不足以
+解释差额；`DCC_OPT_SKIP=run_ssa_passes` 的墙钟差与父行读数一致（≈1.4 s），所以父行可信。
+
+**`net/core/dev.i -O2`（TU ≈15.3 s）的归因**：
+
+| 阶段 | 读数 |
+|---|---:|
+| `run_ssa_passes`（父行） | 1380–1407 ms |
+| `#setup_materialize` | 216–228 ms |
+| `#build`（9647 次调用） | 380–390 ms |
+| **analysis-only regalloc（151 个函数）** | **616–641 ms** |
+| 　其中 `#plan_only`（`plan_and_split`） | 616 ms |
+| 　其中 `#deliver_only` | 6.5 ms |
+| `#inner_passes`（194 次） | 44–49 ms |
+| `#rebuild` | 21 ms |
+| 其余门禁 / `#fact_escaped` / `#regalloc_plan` / `#deliver` | 合计 ≈40 ms |
+
+结论很直接：**SSA pass 本体只占 `run_ssa_passes` 的 3.4%**。SCCP 的 16 趟全扫（`ssa.sccp`
+≈3 ms）与 GVN 每轮重建 `collect_defs`/`var_table`/`rpo`/`preds`（`ssa.gvn` ≈13 ms）都不是成本
+来源，改成 worklist 的收益上限 <0.4% TU；`1a55e0af` 落地的分析缓存已覆盖支配/后支配/RPO/前驱，
+剩余三处裸 `collect_all_preds`（`ssa/lower.rs:575`、`ssa/pipelining.rs`）也不在这条热点上。
+真正的大头是**非结构化函数的 analysis-only 通道**：151 个 goto 密集函数，`plan_and_split`
+单函数 ≈4 ms。
+
+**根因**（`ssa/defassign.rs::definitely_assigned`）：块级 must 数据流的 IN/OUT 是
+`HashSet<String>`，初值「全集」按块克隆，不动点每一轮再整张求交/并集新分配；附带每个使用点
+无条件 `format!` 一个 dump 字符串。`luaV_execute` 一类 800 块函数的代价是数百次
+`HashSet<String>` 克隆，而它只回答「每个基名是否处处已赋值」。
+
+**改法**：基名先 intern 成位号，IN/OUT 压成 `(V+63)/64` 个 `u64`；前驱求交是词级 `&=`，
+后继用工作队列（只有 IN/OUT 真的变小时重算）；初值仍是 ⊤、入口仍是形参、不可达块仍按 ⊤
+跳过，最大不动点语义不变；dump 现场字符串改为只在 `DCC_DEFASSIGN_DUMP` 打开且真判为未赋值时
+构造。
+
+**读数（`dev.i -O2`，344 次 `plan_for`）**：
+
+| 项 | 旧 | 新 |
+|---|---:|---:|
+| `plan_for(total)` | 560 ms | 35 ms |
+| `setup`（含 `definitely_assigned`） | 449 ms | 12 ms |
+| 墙钟 `net/core/dev.i -O2`（交错 3 轮中位数） | 15.39 s | 14.91 s（−3.1%） |
+| 墙钟 `kernel/sched/core.i -O2`（交错 2 轮） | 13.27 s | 12.86 s（−3.2%） |
+
+产物逐字节相同：`dev.i` = `7f6301d4…`、`core.i` = `d1345eb7…`、`memory.i` = `a186acbd…`、
+`fair.i -O1` = `882cd38a…`、`open.i -O2` = `84e96ff9…`；`check_fixtures.sh` 173 项全过；
+`check_opt_equivalence.sh` 仍是那 5 条存量 OPT-DIFF（3 个文件，与改前二进制逐条相同）；
+`cargo test --release` 全绿（`--lib` 4144 项，含 `ssa::defassign` 新增的 5 项：单臂未初始化 /
+双臂都定义 / 不可达前驱按 ⊤ / 循环体定义不能喂循环头首用 / 入口定义要能穿过循环）。
+
+**下一步**：`#build`（380 ms）与 `#setup_materialize`（220 ms）是新的前两项，合计 ≈4% TU；
+`build_from_func` 在 `addr_taken` 非空时会构建两遍（探针 + 正式），值得先量「两遍各占多少、
+事实集已给出 `escaped_names` 时第一遍是否还能省」。
+
 ### 9.6 下一步
 
 1. **L1 第二轮**：`function_inline` 内部计时三段（候选枚举 / cost 计算 / 搬运）+ `forward_memory_values` 廉价门；目标 `fair.i -O1` ≤3.92 s（干净基线 4.45 s）。
 2. **L2**：`opt.rs:899-902` 的 facts 整表 clone；两条尺子（`perf.json` + `alloc_count`）都已就位。
 3. 用 `kpi_share_probe.sh` 重测份额，替换 51.38%/10.66% 这组 12-02 读数。
+
+---
+
+## §10 从 `architecture.md` 移入的性能内容
+
+> 2026-12-09 由 [`architecture.md`](architecture.md) 移出：以下只涉及读数、开关 A/B、档位与复杂度坍塌，与分层结构无关。分层与三层寄存器结构仍留在架构文档。
+
+### 10.1 寄存器分配与指令选择（原架构 §6.2–§6.5）
+
+三层结构（变量家 / 表达式暂存 / 块内事实）见 `architecture.md` §6。
+
+#### 10.1.1 开关
+
+四个默认全关，逐个 A/B：
+
+| 开关 | 落点 | 作用 |
+|---|---|---|
+| `DCC_LEA_MUL` | `emit_mul_const` | 乘常数三档：`2^k`→`shl`、`3/5/9`→`lea`、其余→`imul $imm` |
+| `DCC_ALU_IDENT` | 同上 | `x+0` / `x-0` 不发 ALU |
+| `DCC_LOOP_HOME` | `regalloc.rs::loop_weighted_accesses` | 候选按 `1 << min(depth,3)` 加权 |
+| `DCC_LEAF_HOME` | `regalloc.rs::plan_pool` | 只有无调用函数把 `r8/r9` 纳入候选 |
+
+`DCC_EXT_POOL=r8,r9` 是独立开关，理由与实测表在 `regalloc.rs::ext_pool_selection` 上方。
+
+#### 10.1.2 读数
+
+微基准 `tests/bench/regpressure/p{k}.c`，循环体取最大回边区间，`-O2` 下 objdump 计数：
+
+| k | gcc | dcc 默认 | dcc + `LEA_MUL`/`ALU_IDENT` |
+|---|---|---|---|
+| 4 | 11 条 / 访存 0 | 35 / 3 | 35 / 3 |
+| 8 | 19 / 0 | 59 / 15 | 49 / 15 |
+| 12 | 27 / 0 | 83 / 28 | 69 / 27 |
+
+热点函数（指令数 / 帧访存）：
+
+| 函数 | gcc | dcc 默认 | dcc 全开 |
+|---|---|---|---|
+| `move`（图灵机 bb5） | 48 / 12 | 145 / 37 | 145 / 37 |
+| `search_card` | 11 / 2 | 41 / 14 | 41 / 14 |
+| `sqlite3VdbeExec` | 9750 / 1677 | 14352 / 3053 | 14332 / 3053 |
+
+墙钟（绑核 2）：图灵机 bb5 2717.5 → 2651.5 ms（−2.7%）；SQLite V2 494.3 → 491.5 ms
+（噪声内）。同轮 `gcc -O2` 为 870.5 / 218.3 ms，3.11x / 2.26x 的结论未被动摇。
+
+#### 10.1.3 结论
+
+- **指令选择**（`LEA_MUL` / `ALU_IDENT`）只在微基准上有效（p8 循环体 −17%）：图灵机那两个
+  热点函数里没有乘常数，`add $0` 只出现在增量语句上。
+- **`LOOP_HOME`** 单独用几乎无效。池只有四个号时最热的四个变量本来就拿得到号，卡住的是
+  **池容量**而非排序。
+- **`LEAF_HOME`** 是唯一能加号的路（p8 访存 15 → 12、p12 28 → 24），但 `move` /
+  `search_card` 只有 2–3 个候选（`DCC_REGALLOC_DUMP=1` 可见），池扩不扩都轮不到它们，
+  所以墙钟仅 −2.7%。
+- **帧槽**没有明显浪费。`move` 的 18 个槽里 11 个只被碰一次，那是"写一次就不读"的死存储
+  与临时槽，合并只减帧大小、不减指令。
+
+**决定：四个开关保持默认关。** 读数不支持翻默认，而翻默认会让所有用户产物变字节。
+
+#### 10.1.4 表达式层
+
+已修常量位移，形态锁在 `tests/disasm_snapshots_x86_64/const_disp_load/`：
+
+| 阶段 | `a[3]` 的发射 | 指令数 |
+|---|---|---|
+| 修前 | `mov %rbx,%rax; add $0xc,%rax; movslq (%rax),%rax` | 3 |
+| `DCC_CONST_DISP_LOAD=1` | `mov %rbx,%rax; movslq 0xc(%rax),%rax` | 2 |
+
+构造点 `mem/access.rs::emit_address_descriptor` 在 `ByteOffset::Constant` 上不再发 `add`，
+`materialize_address::LoadScalar` 改用 `emit_load_mem_typed_disp`。这里踩过一个真回归：
+disp 版 load 漏了 `__int128` 的"先高后低"分支，`-O2` 返回 3（应为 0）；补上 size=16 的
+双次 `mov_rm_mem` 后转绿。disp 上限也收到 `i32::MAX - 8`，给高半字的 `disp+8` 留空间。
+
+`scripts/temp_access_buckets.sh` 把 `[r13+off]` 按偏移分桶：`move` 的 37 次帧访存是变量区
+33 / 表达式深度槽 0 / 其它帧带 4，那 33 次落在 `_tcast_3`、`_tbin_4`、`_tcall_8` 这些编译器
+临时变量上，所以"合并表达式临时槽"这条路找错了对象。`DCC_DEFASSIGN_HOME` 只收"所有出现
+都在同一个块、第一次出现是定义"的局部，`move` 的两个 `temp` 分处不同块仍不进家——要收它
+得把判据从"基名单块"改成"每个 SSA 版本各自单块"。
+
+**决定：`DCC_CONST_DISP_LOAD` 等新开关同样默认关。** 单开对墙钟是噪声（−0.2%）。
+
+复跑：
+
+```bash
+bash scripts/reg_quality_metrics.sh --cc dcc --opt -O2 --src tests/bench/regpressure/p8.c --fn run
+DCC_LEA_MUL=1 DCC_ALU_IDENT=1 DCC_LOOP_HOME=1 DCC_LEAF_HOME=1 \
+    bash scripts/reg_quality_metrics.sh --cc dcc --opt -O2 --src tests/bench/regpressure/p8.c --fn run
+```
+
+### 10.2 优化档位的性能读数与决定（原架构 §7.1 / §7.4）
+
+档位派生机制与向量化边界见 §10.4。
+
+性能相关的两条 A/B：
+
+| 变更 | 读数 | 决定 |
+|---|---|---|
+| caller-saves 延伸池 O2/O3 默认开 | 开池/关池 median 1.0091，95% CI [1.0021, 1.0354]，慢约 0.9% | 回退，默认关 |
+| O3 单轮 peel | 含 `if (i==0)` 的循环 +68.7% | 默认关，`DCC_LOOP_PEEL=1` 显式开 |
+
+peel 的 +68.7% 不是实现错，而是副作用：guard 插在 for 之前，归纳变量不再定义在 entry
+block，`regalloc` 把它从 `%r12` 赶到栈（`skip i: not-defined-in-entry-block`）。按"退化即
+回滚"默认关。
+
+#### 10.2.1 四档门禁读数
+
+2026-12-08：gcc-torture `compile`（`LEVELS=0 1 2 3`）四档均 **2016/0**；
+`cargo test --release` 6125 passed / 0 failed / 6 ignored；`make bootstrap` 8/0；
+`make opt-eq` 既有 5 条；`make rex-hygiene` 既有 2 条；`make golden-cross` 6/0。
+
+快速档图灵机 bb5 运行时中位数：dcc O0/O1/O2/O3 = 536/531/545/521 ms，同轮 gcc O1/O2/O3
+在 261–287 ms（gcc-O0 为 690 ms）。编译期中位数 dcc 88/107/181/194 ms 对 gcc
+26/49/70/75 ms——O1 只比 O0 贵 20%，O2 因整条 SSA 往返翻倍。四档产物 md5 互不相同。
+
+本机沙箱有 10 条 sanitizer/gdb 用例不可运行（`RLIMIT_DATA` 容不下 ASan shadow，`ptrace` 被
+seccomp 拒绝），宿主 gcc 构的程序同样失败，故 `tests/common/harness.rs` 探测后跳过；
+其它失败原因照常报红。
+
+### 10.3 SSA 往返的平方级坍塌（原架构 §8）
+
+2026-12-08 修的五处坍塌（B = 块数；四处 Θ(B²)，一处无界准入），时间全在 pass 之外
+的构建/重建/分配，与后端代码生成无关：
+
+| 形状 | 改动前 | 改动后 |
+|---|---|---|
+| 400 级 if 链（1202 块），`-O2` 整次 | 52.4 s | 1.28 s |
+| 600 级 if 链（1802 块），`-O2` 整次 | 196 s | 3.3 s |
+| `limits-caselabels.c` O0/O2/O3 | O2/O3 栈溢出 | 862/909/904 ms |
+| `pr34093.c` O0/O2/O3 | O2/O3 挂起 >90 s | 40/830/801 ms |
+| `20001226-1.c` O0/O2/O3 | O2/O3 OOM（28–31 s） | 417/519/553 ms |
+
+五处根因：
+
+1. **支配集是块集。** `cfg::compute_dominators` 原返回 `HashMap<String, HashSet<String>>`
+   并以 `all.clone()` 作种子，空间 O(B²)。改为 `Dominators`（CHK 求 idom + 迭代 DFS 的
+   `tin/tout` 区间编号，O(B) 内存），`is_back_edge` 改走区间包含判定。旧集合算法留作 oracle
+   用例逐块对钉。
+2. **`compute_ipdoms` 在每个分支发射点重算。** `rebuild.rs` 的 `Branch` 与 `SwitchTable`
+   两条路径各 O(B·E)，乘 O(B) 个发射点。改为 `rebuild_block` 算一次，经
+   `RebuildCtx::ipdom` 传给 `branch_join`。
+3. **建 IR 时的 `preds.dedup()`。** 8192 条 goto 指向同一标签时是 O(G²) 字符串比较。
+   删掉全部去重调用，改在 `insert_label_phis` 之前用 `refresh_cfg` 规范化一次。
+4. **活性分析是轮询不动点。** `liveness::compute` 每轮全块重算、整集比较，最坏 O(B) 轮。
+   改为标准工作队列（块的 live_out 变化才把其前驱入队），不动点与轮询法逐元素相同。
+   这是最大的一处：1202 块 if 链单项 50.9 s → 0.35 s。
+5. **无界准入。** `ssa/structure.rs` 新增 `MAX_SSA_STATEMENTS = 8192`、
+   `MAX_IFCHAIN_ARMS = 1024`、`MAX_SSA_BLOCKS = 2048`，用非递归的 `ssa_shape()` 在
+   `lower_switches_in_func` **之前**拒收（trace `ssa-shape-budget`），构建后再精确核对
+   块数（`ssa-block-budget`）。阈值来自实测分布（`DCC_SSA_SHAPE=1`）：torture 7225 个
+   函数语句数 p99=60 / p99.9=2085、臂数 p99.9=35 / 真实最大 100；`sqlite3.c` 2388 个
+   函数最大 4084 语句（`sqlite3VdbeExec`）、最大 349 臂（`yy_reduce`）、块预算 0 命中；
+   病理形状如 `limits-caselabels.c` 的 100002 语句 / 100000 臂。
+   超限 ⇒ 函数保持 AST 原形（correct-by-bail，与 `has_multi_exit_cycle` 同一退路），
+   不做 SSA 优化但产物仍正确。
+
+语义不变的证据：`sqlite3.c -O2` 产物与改动前逐字节相同（2509624 B）；`cargo test
+--release` **6129 passed / 0 failed / 6 ignored**（lib 4112，含支配树 oracle、深链活性
+传播，以及准入预算两侧用例）；`disasm_snapshot` 与 `g10_snapshot_baseline` 基线未动。
+新增诊断窗口 `DCC_SSA_SHAPE=1`（逐函数形状）与 `DCC_RTIME=1`（扫描/活性/分配分段
+耗时），两者只读、不进任何判据。
+
+### 10.4 优化档位与向量化边界（原架构 §7）
+
+按 GCC `Optimize-Options` 对齐。判据三条：同档重复编译字节一致、四档与 gcc 对拍、绑核
+配对计时。
+
+peephole 与 blockopt 随档位派生：`O0→0`、`O1→1`、`O2→3`、`O3→3`（`peep_level_for` /
+`level_for_opt`），每档一个 `OnceLock`，四档可同进程并行编译而不串味；
+`DCC_PEEP` / `DCC_BLOCKOPT` 显式覆盖仍优先。
+
+| 变更 | 读数 | 决定 |
+|---|---|---|
+| peephole / blockopt 随档位派生 | O2/O3 字节不变；O0 不再做帧槽往返删除，`g10_*.sha256` 基线重录 | 采用 |
+| 便宜局部 pass 下沉到 O1 | `make opt-eq` 无新增 | 采用 |
+| 向量化成本模型 | `vectorize_block` 只做形态匹配，无 profitability 模型 | 不动，见下 |
+
+下沉到 O1 的是 `fold_nonnull_aggregate_conditions`、`prune_dead_stores`、
+`prune_dead_locals`，`loop_opt` 只做 LICM 的门槛从 `level < 2` 降到 `level < 1`。O2 起
+保留 `ipa_modref`、`ast_gvn`、`fold_aggregate_values_after_loops`、跨变量/跨函数 DCE 与
+整条 SSA 往返。
+
+向量化边界：`try_vectorize_for` / `try_vectorize_vnni` 都要求 `parse_counted_for(..., 4)`
+（常量上界 ≤4）、body 单条赋值、`Type::Vector(elem, n)` 的 `count == n`；VNNI 侧
+`lanes = vec_bits/16`（AVX2 = 16、AVX-512 = 32）与"常量 n ≤ 4"在语义上并不自洽。这是模式
+标记而不是成本模型。按仓内纪律（无依赖分析不得重排/替换），本轮不动它。
 
 ---
 

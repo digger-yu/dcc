@@ -33,7 +33,7 @@ Legend:
 | `GasTextOutput` | ✅ (host `as` available) |
 | `Dwarf(4)` | ✅ |
 
-代码质量相关的开关（默认全关，读数见 `docs/architecture.md` 的「寄存器分配与指令选择现状」）：
+代码质量相关的开关（默认全关，读数见 `docs/arch-perf-refactor-plan.md` §10.1）：
 
 | 开关 | 生效后端 | 作用 |
 | --- | --- | --- |
@@ -44,7 +44,7 @@ Legend:
 | `DCC_CONST_DISP_LOAD` | x86_64 | 常量下标偏移折进 typed load 的 disp，省掉 `add $imm` |
 | `DCC_TEMP_BUCKET_DUMP` | x86_64 | 打印表达式临时槽的精确偏移，供帧访存分桶 |
 | `DCC_DEFASSIGN_HOME` | x86_64 | 单块内先定义后用的局部变量可进寄存器家；跨块条件初始化仍拒 |
-| `DCC_LOOP_PEEL` | x86_64 | `=1` 时在 `-O3` 剥出 `for (i=0;i<bound;i++)` 首轮（默认关，`+68.7%` 回归见 architecture.md） |
+| `DCC_LOOP_PEEL` | x86_64 | `=1` 时在 `-O3` 剥出 `for (i=0;i<bound;i++)` 首轮（默认关，`+68.7%` 回归见 `docs/arch-perf-refactor-plan.md` §10.2） |
 
 档位相关的派生（不新增开关，按 `-O` 自动生效）：
 

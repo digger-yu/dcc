@@ -148,7 +148,7 @@
 | `region_home_sweep.sh` | 区内家开着时的**值等价全语料扇扫**：每份源在 -O1/-O2/-O3 各编两遍（门关 vs `DCC_REGION_HOME=1`），比的是方案的**四元组**：退出码、stdout sha256、stderr sha256、**执行目录落盘文件树** sha256（指针打印归一化手法与 `check_opt_equivalence.sh` 一致），并先跑一次「门关 vs 门关」自比对证明判据本身稳定（不稳报 `REGION-UNSTABLE` 而不是拿它判机制）。为什么不复用 `check_opt_equivalence.sh`：它比的是「同一产物四档互等」，而本机制的判据是「**开与关**两档互等」——推迟/缓存类前提被破坏时症状是别处读垃圾，只有拿门关当参照才看得见。`DEFER=0` 可只扇读侧服务那一半 |
 | `hot_cold_census.sh` | computed-goto 函数的「三账 + 落脚」普查（entry/hot/out 拆开且同列），冷尾类改动的机制判据源 |
 | `e_per_step.sh` | 按 opcode 执行权重折算的「每 VM 步机器指令数」E/步（静态条数不当墙钟代理时的中间量） |
-| `reg_quality_metrics.sh` | **寄存器分配/指令选择的三列读数**（`insn` / 帧访存条数 / 最大回边区间的 instr+访存），TSV 输出便于 A/B。口径写在脚本头：AT&T 反汇编、按 `--cc` 选帧寄存器集合（dcc=`r13`、gcc=`rbp/rsp`）、循环体取「向后跳转里跨度最大的一对」。配套微基准在 `tests/bench/regpressure/p{4,8,12}.c`；读数与结论见 `docs/architecture.md` 的「寄存器分配与指令选择现状」 |
+| `reg_quality_metrics.sh` | **寄存器分配/指令选择的三列读数**（`insn` / 帧访存条数 / 最大回边区间的 instr+访存），TSV 输出便于 A/B。口径写在脚本头：AT&T 反汇编、按 `--cc` 选帧寄存器集合（dcc=`r13`、gcc=`rbp/rsp`）、循环体取「向后跳转里跨度最大的一对」。配套微基准在 `tests/bench/regpressure/p{4,8,12}.c`；读数与结论见 `docs/arch-perf-refactor-plan.md` §10.1 |
 | `temp_access_buckets.sh` | 把某个函数的 `[r13+off]` 帧访存按**精确偏移**分成「变量家 / 表达式深度槽 / 其它帧带」三桶。调用 dcc 时开 `DCC_TEMP_BUCKET_DUMP=1` / `DCC_VAR_DUMP=1` / `DCC_FRAME_DUMP=<fn>`，再与 objdump 对账；`DCC=` 指定 dcc 路径。实测 `move` 的 37 次里 33 次落在 `_t*` 编译器临时变量上、表达式深度槽 0 次 —— 这决定了「合并表达式临时槽」不是性能杠杆。只读诊断，不参与门禁 |
 | `meta_gate.sh` | 元判据：静态代理（体量 / 条每步 / taken 分支每步）能不能预测墙钟（滴定砝码 + Spearman 秩相关） |
 | `opt_pass_audit.sh` | **中端管线体检**（`docs/dcc-kernel-build-verify-report.md`）：逐 pass 量两件事实 —— 命中率（`DCC_OPT_SKIP=<pass>` 后 `.o` 字节变不变）与边际耗时（同一对交替 `REPS` 次取中位数，与 `ab_pair.sh` 同一轮配对纪律）。pass 名单从 `src/opt.rs` 的 `opt_skipped("…")` 现抽，不两份清单；`REPS=1 TIMING=0` 是只量命中率的快档（一个内核 `.i` 在 -O2 就 12 s） |

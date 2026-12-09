@@ -1005,6 +1005,7 @@ fn run_ssa_passes(
     // （`ssa/build.rs:2432`）复用。`DCC_FACTS_OFF=1` 时整条退回旧的「每消费者自算」路径。
     let facts_on = crate::facts::facts_enabled();
     if facts_on {
+        let _s = crate::pass_probe::span("run_ssa_passes#setup_materialize");
         facts.materialize_all(module.source());
     }
     let _facts_scope = if facts_on {
@@ -1015,7 +1016,10 @@ fn run_ssa_passes(
     } else {
         None
     };
-    let return_ranges = crate::ssa::passes::direct_return_ranges(module.source());
+    let return_ranges = {
+        let _s = crate::pass_probe::span("run_ssa_passes#setup_return_ranges");
+        crate::ssa::passes::direct_return_ranges(module.source())
+    };
     let prog = module.source_mut();
     // Collect volatile global variable names - SSA passes must not
     // propagate constants through volatile accesses.
@@ -1024,10 +1028,13 @@ fn run_ssa_passes(
     // `FrameGuard`）与这里必须是同一个答案，否则同一个形状在 -O0 与 -O2 下会得到
     // 不同的保守决定，而「volatile 每次访问都是可观察事件」这条语义就不成立了。
     // 迁移到 `ModuleFacts.volatile_globals`（事实集的唯一真源）。
-    let volatile_globals: std::collections::HashSet<String> = if facts_on {
-        facts.volatile_globals.clone()
-    } else {
-        crate::frame_guard::volatile_global_names(&*prog)
+    let volatile_globals: std::collections::HashSet<String> = {
+        let _s = crate::pass_probe::span("run_ssa_passes#setup_volatile_globals");
+        if facts_on {
+            facts.volatile_globals.clone()
+        } else {
+            crate::frame_guard::volatile_global_names(&*prog)
+        }
     };
     // file-scope 的 `register asm` 变量占住的号要让开（循环里不能再借 `prog`，所以先算）。
     let taken_regs = file_scope_bound_regs(&prog.decls);
@@ -1077,10 +1084,13 @@ fn run_ssa_passes(
     // 这条链上的函数要么自身有「二次返回」控制流汇合点, 要么身处其调用链中参与非局部
     // 控制流, 整条链退出 SSA 管线走保守的 AST 路径最稳妥 (见下方退避)。
     // `rt_cone` 读 `FuncFacts.callees`（事实集的唯一真源）。
-    let rt_cone = if facts_on {
-        compute_rt_cone_from_facts(facts, &rt_names)
-    } else {
-        compute_rt_cone(prog, &rt_names)
+    let rt_cone = {
+        let _s = crate::pass_probe::span("run_ssa_passes#setup_rt_cone");
+        if facts_on {
+            compute_rt_cone_from_facts(facts, &rt_names)
+        } else {
+            compute_rt_cone(prog, &rt_names)
+        }
     };
     let mut modified = false;
     for decl in &mut prog.decls {
@@ -1104,12 +1114,18 @@ fn run_ssa_passes(
             // 它在准入判据之前算：`func_has_unsafe_ssa_pattern` 里「static const 局部」
             // 那一条只对**会重建**的通道成立（重建会丢掉 `is_static`），analysis-only
             // 不重建、不产代码，所以那里要放行（见该函数内的注释）。
-            let unstructured = f
-                .body
-                .as_ref()
-                .is_some_and(crate::ssa::structure::has_unstructured_flow);
+            let unstructured = {
+                let _s = crate::pass_probe::span("run_ssa_passes#gate_unstructured");
+                f.body
+                    .as_ref()
+                    .is_some_and(crate::ssa::structure::has_unstructured_flow)
+            };
             // Skip functions with unsafe SSA patterns
-            if func_has_unsafe_ssa_pattern(f, unstructured) {
+            let unsafe_pattern = {
+                let _s = crate::pass_probe::span("run_ssa_passes#gate_unsafe_pattern");
+                func_has_unsafe_ssa_pattern(f, unstructured)
+            };
+            if unsafe_pattern {
                 opt_skip_trace(f, "unsafe-ssa-pattern");
                 continue;
             }
@@ -1150,7 +1166,11 @@ fn run_ssa_passes(
             // **之前**：降级本身就把 switch 展开成一层深 if-chain，先降级再拒收等于
             // 白付代价（十万臂的输入在降级那一步就会把 AST 撑成十万层）。
             // 判据只看 AST 形态 ⇒ 与档位无关，-O2/-O3 的「进不进」答案必须一致。
-            if let Some(why) = crate::ssa::structure::ssa_admission_reject(f) {
+            let shape_reject = {
+                let _s = crate::pass_probe::span("run_ssa_passes#gate_shape_budget");
+                crate::ssa::structure::ssa_admission_reject(f)
+            };
+            if let Some(why) = shape_reject {
                 if std::env::var("DCC_SSA_BAIL").is_ok() {
                     let shape = f
                         .body
@@ -1177,7 +1197,11 @@ fn run_ssa_passes(
             // 值复用, 把第二次读换成前一次的求值结果 (volatile 要求每次读都真的访存),
             // 且 int128 一类的宽值在 SSA 往返后会被拼错 (`s128 = u128` 这条
             // 128 位搬运实测在 -O2 变成 high+high, 结果整个量级错掉)。
-            if func_refs_volatile(f, &volatile_globals) {
+            let refs_volatile = {
+                let _s = crate::pass_probe::span("run_ssa_passes#gate_volatile");
+                func_refs_volatile(f, &volatile_globals)
+            };
+            if refs_volatile {
                 opt_skip_trace(f, "volatile-access");
                 continue;
             }
@@ -1197,13 +1221,18 @@ fn run_ssa_passes(
             // 直接报 “absolute symbol references not allowed in the EFI stub”）；
             // PIC 的语义也不允许把地址固定在表里。退回比较链分派。
             // 非 PIC（内核主体 `-fno-PIE`）不变，跳表照旧。
-            let jumptable_changed =
-                unstructured && !pic && crate::ssa::lower_switches_to_jumptable_in_func(f);
+            let jumptable_changed = {
+                let _s = crate::pass_probe::span("run_ssa_passes#gate_jumptable");
+                unstructured && !pic && crate::ssa::lower_switches_to_jumptable_in_func(f)
+            };
             if jumptable_changed && std::env::var("DCC_SWITCHTABLE_DUMP").is_ok() {
                 eprintln!("dcc: switch 跳表已降级：{}", f.name.name);
             }
             // 先将 switch 降级为 if-chain, 使含 switch 的函数也能 SSA 化
-            let lowered = crate::ssa::lower_switches_in_func(f);
+            let lowered = {
+                let _s = crate::pass_probe::span("run_ssa_passes#gate_switch_lower");
+                crate::ssa::lower_switches_in_func(f)
+            };
             // 降级改写了本函数 ⇒ 只把这一个函数标脏（`escaped_names` 等按需重算）。
             if (jumptable_changed || lowered) && facts_on {
                 facts.mark_dirty(&fkey);
@@ -1211,6 +1240,7 @@ fn run_ssa_passes(
             // regalloc 决策（重建前）的地址逃逸读 `FuncFacts.escaped_names`。
             // `DCC_FACTS_OFF=1` 时给 `None`，由 regalloc 现场计算（旧路径）。
             let escaped_names = if facts_on {
+                let _s = crate::pass_probe::span("run_ssa_passes#fact_escaped");
                 Some(facts.get(&fkey, f).escaped_names.clone())
             } else {
                 None
@@ -1224,11 +1254,15 @@ fn run_ssa_passes(
             if memdbg {
                 eprintln!("dcc: memdbg #{} {} enter", f.name.name, memdbg_idx + 1);
             }
-            let built = if unstructured {
-                // 非结构化通道：不因「急切求值」退避（那条危害只存在于重建后的产物上）。
-                crate::ssa::build_from_func_analysis(f)
-            } else {
-                crate::ssa::build_from_func(f)
+            let built = {
+                // 子阶段计时：`DCC_PASS_STATS=1` 时打印 `run_ssa_passes#build`。
+                let _s = crate::pass_probe::span("run_ssa_passes#build");
+                if unstructured {
+                    // 非结构化通道：不因「急切求值」退避（那条危害只存在于重建后的产物上）。
+                    crate::ssa::build_from_func_analysis(f)
+                } else {
+                    crate::ssa::build_from_func(f)
+                }
             };
             if memdbg {
                 eprintln!(
@@ -1290,6 +1324,8 @@ fn run_ssa_passes(
                     // 发射前的 `check_program_homes` 判成 E1130 硬错误 —— 实测
                     // `dcc --target aarch64-linux-gnu -O2` 对任何一个拿到家的函数都编不过。
                     if register_homes && !opt_skipped("ssa_regalloc") {
+                        // 诊断：analysis-only 通道的决策 + 交付（不重建、只改家）。
+                        let _s = crate::pass_probe::span("run_ssa_passes#regalloc_analysis_only");
                         let ctx = crate::ssa::regalloc::Ctx {
                             debug_info,
                             taken_regs: taken_regs.clone(),
@@ -1298,12 +1334,15 @@ fn run_ssa_passes(
                             escaped_names: escaped_names.clone(),
                             opt_level: level,
                         };
-                        let plan = f
-                            .body
-                            .as_ref()
-                            .map(|orig| crate::ssa::regalloc::plan_and_split(&mut ssa, orig, &ctx));
+                        let plan = {
+                            let _s = crate::pass_probe::span("run_ssa_passes#plan_only");
+                            f.body.as_ref().map(|orig| {
+                                crate::ssa::regalloc::plan_and_split(&mut ssa, orig, &ctx)
+                            })
+                        };
                         if let (Some(mut plan), Some(body)) = (plan, f.body.as_mut()) {
                             let ps = f.params.as_mut_slice();
+                            let _s = crate::pass_probe::span("run_ssa_passes#deliver_only");
                             crate::ssa::regalloc::deliver(&ssa, &mut plan, body, ps);
                             modified = true;
                             // 本函数的 AST 被改写 ⇒ 只把本函数标脏。
@@ -1327,12 +1366,15 @@ fn run_ssa_passes(
                     }
                     continue;
                 }
-                crate::ssa::passes::run_with_opts_and_return_ranges(
-                    &mut ssa,
-                    level,
-                    strict_aliasing,
-                    &return_ranges,
-                );
+                {
+                    let _s = crate::pass_probe::span("run_ssa_passes#inner_passes");
+                    crate::ssa::passes::run_with_opts_and_return_ranges(
+                        &mut ssa,
+                        level,
+                        strict_aliasing,
+                        &return_ranges,
+                    );
+                }
                 if memdbg {
                     eprintln!(
                         "dcc: memdbg #{} {} passes rss={}KB dt={}ms",
@@ -1365,7 +1407,11 @@ fn run_ssa_passes(
                 // 所以上面那个搬动不再需要（实测：去掉它之后 lvalue_addr_rows 夹具仍逐档与 gcc 一致）。
                 // 循环的续体与外层构造共享时，结构化重建表达不了（判据与实测两端失败见
                 // `has_multi_exit_cycle`）⇒ 整函数退出 SSA 往返，f 保持 AST 原形。
-                if crate::ssa::has_multi_exit_cycle(&ssa) {
+                let multi_exit = {
+                    let _s = crate::pass_probe::span("run_ssa_passes#multi_exit_check");
+                    crate::ssa::has_multi_exit_cycle(&ssa)
+                };
+                if multi_exit {
                     if std::env::var("DCC_SSA_BAIL").is_ok() {
                         eprintln!("dcc: SSA bail: 共享续体的循环 ({})", f.name.name);
                     }
@@ -1385,6 +1431,7 @@ fn run_ssa_passes(
                         escaped_names: escaped_names.clone(),
                         opt_level: level,
                     };
+                    let _s = crate::pass_probe::span("run_ssa_passes#regalloc_plan");
                     f.body
                         .as_ref()
                         .map(|orig| crate::ssa::regalloc::plan_and_split(&mut ssa, orig, &ctx))
@@ -1395,7 +1442,10 @@ fn run_ssa_passes(
                 // 原形是作废路径的退路：重建失败时把它原样放回，所以这里**借**而不是克隆
                 // （克隆会把整棵 AST 再抄一份，正是要避免的那种开销）。
                 let orig_body = f.body.take();
-                let rebuilt = crate::ssa::rebuild_block(&ssa);
+                let rebuilt = {
+                    let _s = crate::pass_probe::span("run_ssa_passes#rebuild");
+                    crate::ssa::rebuild_block(&ssa)
+                };
                 let (dump_on, dump_fn) = rebuild_dump_cfg();
                 if *dump_on && dump_fn.as_deref().map(|w| f.name.name == w).unwrap_or(true) {
                     eprintln!("==== [SSA REBUILD] {} ====\n{:#?}", f.name.name, rebuilt);
@@ -1433,6 +1483,7 @@ fn run_ssa_passes(
                     if let (Some(mut plan), Some(body)) = (regalloc_plan, f.body.as_mut()) {
                         // 交付（重建之后）：先校验后置事实（拿的就是重建后的体），再把位置表写进 AST。
                         // 决策阶段已经用完重建前的体，这里不再需要它。
+                        let _s = crate::pass_probe::span("run_ssa_passes#deliver");
                         crate::ssa::regalloc::deliver(
                             &ssa,
                             &mut plan,
@@ -16950,6 +17001,9 @@ fn function_inline(module: &mut Module, level: u8) {
                 CALLER_SPLICE_NODES_TOTAL.with(|c| c.set(caller_budget));
                 {
                     let _s = crate::pass_probe::span("function_inline#visit");
+                    // 记「首趟有没有整块跳过 `Label`/`Switch`/`GotoIndirect`」，
+                    // 兜底那趟只在有时才有活可干。
+                    reset_inline_walk_skipped();
                     inline_calls_in_block(
                         body,
                         &table,
@@ -16968,7 +17022,9 @@ fn function_inline(module: &mut Module, level: u8) {
                 // 这里补一趟只带强制内联函数的遍历：表里没别的函数，成本模型全部落空，
                 // 真正被展开的只剩 `__always_inline`。
                 // `flatten` 调用者要求体内所有调用都展开，那一档只能用完整表。
-                if !walk_arms && inline_walk_enabled() {
+                // 首趟什么都没跳过时（体内没有 Label/Switch/GotoIndirect）这一趟是空转，
+                // 直接省掉 —— 展开的判决与产物都逐字节不变。
+                if !walk_arms && inline_walk_enabled() && inline_walk_skipped() {
                     let sub = match (&forced_table, caller_flatten) {
                         (Some(forced), false) => forced,
                         _ => &table,
@@ -17580,6 +17636,22 @@ pub(crate) fn cost_limit(req: &InlineRequest<'_>) -> usize {
     }
 }
 
+/// 语句展开通道能搬的体形（[`simple_stmt_body_ok`] 去掉「尾部 return 是否可省」
+/// 这一条**调用点相关**的判据之后的部分）。
+///
+/// 体形本身只取决于 callee 体，可以在建表时一次算好；`in_return` 是调用点事实，
+/// 判决时再和它组合，见 [`CalleeFacts::simple_shape_ok`]。
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum SimpleBodyShape {
+    /// 体里有控制流/特殊存储/非尾 return，任何调用点都拒。
+    #[default]
+    NotOk,
+    /// 项合法，但没有结尾 `return`。
+    NoTailReturn,
+    /// 项合法且以 `return` 结尾。
+    TailReturn,
+}
+
 /// 语句展开通道的体形判据（纯借用扫描，不建任何节点）：
 /// `[VarDecl（无 static/extern/tls/cleanup/register/alias/asm_label/VLA）]*
 ///  [表达式语句 | 无标签 asm goto]*  [return?]`。
@@ -17587,14 +17659,23 @@ pub(crate) fn cost_limit(req: &InlineRequest<'_>) -> usize {
 /// 判据本体放在这里供 [`inline_decision`] 使用；入口随后按同一形状**搬运**，
 /// 但不再自带一份「什么形状能搬」的 if。
 fn simple_stmt_body_ok(body: &Block, in_return: bool, ret_is_void: bool) -> bool {
+    match simple_stmt_body_shape(body) {
+        SimpleBodyShape::TailReturn => true,
+        // 结尾 return 可省：只有「调用点是表达式语句」且 callee 返 void 时。
+        SimpleBodyShape::NoTailReturn => !in_return && ret_is_void,
+        SimpleBodyShape::NotOk => false,
+    }
+}
+
+fn simple_stmt_body_shape(body: &Block) -> SimpleBodyShape {
     if body.items.is_empty() {
-        return false;
+        return SimpleBodyShape::NotOk;
     }
     let n = body.items.len();
     let mut saw_ret = false;
     for (i, item) in body.items.iter().enumerate() {
         if saw_ret {
-            return false;
+            return SimpleBodyShape::NotOk;
         }
         match item {
             BlockItem::Decl(Decl::Var(v)) => {
@@ -17607,7 +17688,7 @@ fn simple_stmt_body_ok(body: &Block, in_return: bool, ret_is_void: bool) -> bool
                     || v.asm_label.is_some()
                     || type_has_vla_dim(&v.ty)
                 {
-                    return false;
+                    return SimpleBodyShape::NotOk;
                 }
             },
             BlockItem::Decl(Decl::Typedef { .. })
@@ -17617,18 +17698,18 @@ fn simple_stmt_body_ok(body: &Block, in_return: bool, ret_is_void: bool) -> bool
             BlockItem::Stmt(Stmt::Expr { .. }) => {},
             BlockItem::Stmt(Stmt::AsmGoto { data, .. }) => {
                 if !data.goto_labels.is_empty() {
-                    return false;
+                    return SimpleBodyShape::NotOk;
                 }
             },
             BlockItem::Stmt(Stmt::Return { .. }) if i + 1 == n => saw_ret = true,
-            _ => return false,
+            _ => return SimpleBodyShape::NotOk,
         }
     }
-    // 结尾 return 可省：只有「调用点是表达式语句」且 callee 返 void 时。
-    if !saw_ret && (in_return || !ret_is_void) {
-        return false;
+    if saw_ret {
+        SimpleBodyShape::TailReturn
+    } else {
+        SimpleBodyShape::NoTailReturn
     }
-    true
 }
 
 /// 内联准入的**唯一**判决点。
@@ -17802,10 +17883,12 @@ pub(crate) fn inline_decision(req: &InlineRequest<'_>) -> InlineVerdict {
         // 仅当复制进去后有机会把未定义符号的调用折掉时才放行：GCC 的 IPA-CP
         // 正是用这种单调用点常量实参消去 `link_error()`。不产生这类机会的
         // 单调用点非 static 函数保持出线代码，避免改动无关反汇编快照。
-        let ipacp_opportunity = body.is_some_and(|b| body_has_undefined_direct_call(b, req.funcs));
+        // 顺序短路：`static`/`inline` 定义不需要这一次全树扫描（原来无条件先算）。
         let linkable = f.is_static
             || is_inline_only_def(f)
-            || (req.call_sites == 1 && has_const_arg && ipacp_opportunity);
+            || (req.call_sites == 1
+                && has_const_arg
+                && body.is_some_and(|b| body_has_undefined_direct_call(b, req.funcs)));
         if !linkable
             || f.is_nested
             || f.is_old_style
@@ -17828,7 +17911,10 @@ pub(crate) fn inline_decision(req: &InlineRequest<'_>) -> InlineVerdict {
         let Some(b) = body else {
             return InlineVerdict::Reject("无函数体");
         };
-        if !simple_stmt_body_ok(b, req.in_return, matches!(f.ret_ty, Type::Void)) {
+        if !req
+            .funcs
+            .simple_shape_ok(name, b, req.in_return, matches!(f.ret_ty, Type::Void))
+        {
             return InlineVerdict::Reject("体形不合语句展开（控制流/特殊存储/非尾 return）");
         }
     }
@@ -17836,14 +17922,9 @@ pub(crate) fn inline_decision(req: &InlineRequest<'_>) -> InlineVerdict {
         let Some(b) = body else {
             return InlineVerdict::Reject("无函数体");
         };
-        // 一次扫描同时拿「能不能整体搬」与「有没有 VLA 局部」：两个判据看的是
-        // 同一棵树，分两次扫会在每个候选调用点上白付一遍全树遍历。
-        let mut scan = InlineScan {
-            allow_va_arg_pack: req.variadic_pack_ok,
-            ..InlineScan::default()
-        };
-        scan_block(b, &mut scan);
-        if !splicable_scan_ok(&scan) {
+        // 体能否整体搬移是 callee 的静态事实，建表时一次算好（`allow_va_arg_pack`
+        // 是唯一的调用点开关，判决时补回）。
+        if !req.funcs.splicable(name, b, req.variadic_pack_ok) {
             return InlineVerdict::Reject("体不可整体搬移");
         }
         // VLA 体在任何位置都可以展开。语句位置搬出来的是一个 `Stmt::Block`，
@@ -17857,7 +17938,7 @@ pub(crate) fn inline_decision(req: &InlineRequest<'_>) -> InlineVerdict {
     }
     if g.has(LARGE_FRAME) && !f.is_always_inline {
         if let Some(b) = body {
-            let bytes = max_local_object_bytes(&b.items);
+            let bytes = req.funcs.max_local_bytes(name, b);
             if bytes > INLINE_LARGE_LOCAL_BYTES {
                 return InlineVerdict::RejectWhy(format!(
                     "大局部对象 {bytes} B > {INLINE_LARGE_LOCAL_BYTES} B（栈帧闸门）"
@@ -17911,7 +17992,7 @@ pub(crate) fn inline_decision(req: &InlineRequest<'_>) -> InlineVerdict {
     }
     if g.has(ARM_BUDGET) {
         if let Some(b) = body {
-            if !arm_budget_ok_for(b) {
+            if !req.funcs.arm_budget_ok(name, b) {
                 return InlineVerdict::Reject("超出臂体展开预算");
             }
         }
@@ -18185,6 +18266,126 @@ fn stmt_max_local_object_bytes(s: &Stmt) -> usize {
     }
 }
 
+/// 一次遍历同时拿「AST 节点数」与「最大单个局部对象字节数」。
+///
+/// 这两个量尺原本各有一份完整递归（[`item_node_count`] 与 [`max_local_object_bytes`]），
+/// 建表时却看的是同一棵树。这里按 `item_node_count` 的形状合成一趟：
+/// 节点计数逐位照抄（成本模型与臂体预算都认它），局部对象字节只在声明处取
+/// （与 `max_local_object_bytes` 同口径：不递归进表达式、不递归进嵌套函数）。
+fn measure_items(items: &[BlockItem]) -> (usize, usize) {
+    let mut nodes = 0usize;
+    let mut max_bytes = 0usize;
+    for it in items {
+        let (n, b) = measure_item(it);
+        nodes = nodes.saturating_add(n);
+        max_bytes = max_bytes.max(b);
+    }
+    (nodes, max_bytes)
+}
+
+fn measure_item(item: &BlockItem) -> (usize, usize) {
+    match item {
+        BlockItem::Stmt(s) => measure_stmt(s),
+        BlockItem::Decl(Decl::Var(v)) => {
+            (1 + v.init.as_ref().map_or(0, expr_node_count), local_decl_frame_bytes(v))
+        },
+        BlockItem::Decl(Decl::Func(f)) => (
+            1 + f.body.as_ref().map_or(0, |b| measure_items(&b.items).0),
+            // 嵌套函数的局部住在它自己的帧里，与本次内联无关。
+            0,
+        ),
+        BlockItem::Decl(Decl::StructDef(_) | Decl::UnionDef(_) | Decl::EnumDef(_)) => (1, 0),
+        BlockItem::Decl(Decl::Typedef { .. } | Decl::GlobalAsm { .. }) => (1, 0),
+    }
+}
+
+fn measure_stmt(s: &Stmt) -> (usize, usize) {
+    match s {
+        Stmt::Return { val, .. } => (1 + val.as_ref().map_or(0, expr_node_count), 0),
+        Stmt::Expr { e, .. } => (1 + expr_node_count(e), 0),
+        Stmt::If {
+            cond, then_, else_, ..
+        } => {
+            let (tn, tb) = measure_stmt(then_);
+            let (en, eb) = else_.as_ref().map_or((0, 0), |e| measure_stmt(e));
+            (1 + expr_node_count(cond) + tn + en, tb.max(eb))
+        },
+        Stmt::While { cond, body, .. } | Stmt::Do { cond, body, .. } => {
+            let (bn, bb) = measure_stmt(body);
+            (1 + expr_node_count(cond) + bn, bb)
+        },
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            let (in_n, in_b) = init.as_ref().map_or((0, 0), |s| measure_stmt(s));
+            let (bn, bb) = measure_stmt(body);
+            (
+                1 + in_n
+                    + cond.as_deref().map_or(0, expr_node_count)
+                    + step.as_deref().map_or(0, expr_node_count)
+                    + bn,
+                in_b.max(bb),
+            )
+        },
+        Stmt::Block { b, .. } => {
+            let (n, m) = measure_items(&b.items);
+            (1 + n, m)
+        },
+        Stmt::Switch {
+            expr,
+            cases,
+            prelude,
+            ..
+        } => {
+            let (pn, pm) = measure_items(prelude);
+            let mut cn = 0usize;
+            let mut cm = 0usize;
+            for c in cases {
+                let (bn, bm) = measure_items(&c.body.items);
+                cn += 1
+                    + c.val.as_ref().map_or(0, expr_node_count)
+                    + c.range_end.as_ref().map_or(0, expr_node_count)
+                    + bn;
+                cm = cm.max(bm);
+            }
+            (1 + expr_node_count(expr) + pn + cn, pm.max(cm))
+        },
+        Stmt::Label { stmt, .. } => {
+            let (n, m) = measure_stmt(stmt);
+            (1 + n, m)
+        },
+        Stmt::GotoIndirect { expr, .. } => (1 + expr_node_count(expr), 0),
+        Stmt::Invoke { call, .. } => {
+            let (n, m) = measure_stmt(call);
+            (1 + n, m)
+        },
+        Stmt::EhLandingPad {
+            object, selector, ..
+        } => (1 + expr_node_count(object) + expr_node_count(selector), 0),
+        Stmt::AsmGoto { data, .. } => {
+            let crate::ast::AsmGotoPayload {
+                outputs, inputs, ..
+            } = &**data;
+            (
+                1 + outputs
+                    .iter()
+                    .chain(inputs.iter())
+                    .map(expr_node_count)
+                    .sum::<usize>(),
+                0,
+            )
+        },
+        Stmt::Goto { .. }
+        | Stmt::Break { .. }
+        | Stmt::Continue { .. }
+        | Stmt::Fallthrough { .. } => (1, 0),
+    }
+}
+
 /// Estimate the cost of inlining function `f` called with `args`.
 ///
 /// Returns the estimated node count of the inlined result.
@@ -18310,8 +18511,10 @@ fn inline_calls_in_items(
                             span: v.span.clone(),
                         };
                         // 走完整的语句通道（专属两条与通用成本路都可能在这条语句上接住），
-                        // 所以「有没有展开」要比对语句本身，不能只看某一个返回值。
-                        let before = format!("{:?}", synth);
+                        // 所以「有没有展开」要问遍历本身。用本线程的展开计数判定，
+                        // 不再把语句 `Debug` 成字符串前后比对（`Type` 的 `Debug` 会把
+                        // 共享类型 DAG 整表打印，内核 TU 上是百 MB 级）。
+                        let before = inline_expand_epoch();
                         inline_calls_in_stmt(
                             &mut synth,
                             funcs,
@@ -18322,7 +18525,7 @@ fn inline_calls_in_items(
                             depth,
                             walk_arms,
                         );
-                        if format!("{:?}", synth) == before {
+                        if inline_expand_epoch() == before {
                             // 什么也没接住：初值原样放回去，这一条与改动前逐字节相同。
                             v.init = Some(init);
                         } else {
@@ -19337,6 +19540,15 @@ fn inline_calls_in_stmt(
                 depth,
             );
         },
+        // 臂体/间接跳转按预算闸门整块跳过时记一笔：`function_inline` 的强制内联兜底
+        // 第二趟只可能在这些子树里找到首趟漏掉的 `__always_inline` 调用点。没有它们
+        // 就不必再整棵体重走一遍。闸门没开（`inline_walk_enabled() == false`）时连兜底
+        // 那趟都不会跑，不必记。
+        Stmt::Label { .. } | Stmt::Switch { .. } | Stmt::GotoIndirect { .. }
+            if !walk_arms && inline_walk_enabled() =>
+        {
+            note_inline_walk_skipped();
+        },
         // `asm goto` 的操作数是**完整 C 表达式**，与 `Stmt::AsmGoto` 的准入扫描
         // （`note_asm_operand_roots`）看的是同一批节点，但以前没有一条展开臂：
         // `asm goto("…" : : "r"(ai(x)) : : lab)` 里的 `__always_inline` 调用留在
@@ -19394,6 +19606,49 @@ fn extract_inline_return(body: &Block) -> Option<&Expr> {
 
 /// 语句级 forced 内联的全局唯一计数器 (每次展开生成不同的临时名)
 static STMT_INLINE_UID: AtomicU32 = AtomicU32::new(0);
+
+thread_local! {
+    /// 本线程「真正发生了一次内联展开」的计数。
+    ///
+    /// 用途：`T x = f(...)` → `T x; x = f(...);` 那条重写要先知道「这次调用到底有没有
+    /// 展开」才能决定是否改写。旧实现用 `format!("{:?}", synth)` 前后比对，而 `Type`
+    /// 的 `Debug` 会顺着共享类型 DAG 把整张字段表打进字符串（内核 TU 上是百 MB 级）。
+    /// 这里改成一个只在本线程内单调递增的计数：展开点（`try_inline_call_at_expr_pos` /
+    /// `try_static_inline_general` / `try_stmt_inline_call`）各 +1，可判定性不变。
+    ///
+    /// 必须是 **thread_local**：`-j` 并行编译时多个 TU 同时跑 `function_inline`，
+    /// 全局原子计数会让别的线程的展开污染本线程的比较，把「没展开」误判成「展开了」。
+    static INLINE_EXPAND_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn inline_expand_epoch() -> u64 {
+    INLINE_EXPAND_EPOCH.with(|c| c.get())
+}
+
+fn note_inline_expanded() {
+    INLINE_EXPAND_EPOCH.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+thread_local! {
+    /// 本 caller 的首趟遍历里，是否遇到过「因 `walk_arms=false` 而被整块跳过」的
+    /// `Label`/`Switch`/`GotoIndirect`。`function_inline` 的强制内联兜底第二趟只对
+    /// 这些子树有意义；没有它们时第二趟是纯空转（实测 `fair.i` 35 趟 / 19 ms）。
+    ///
+    /// 同样必须 thread_local：`-j` 并行时每个 TU 各跑一份，共享布尔会互相污染。
+    static INLINE_WALK_SKIPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn reset_inline_walk_skipped() {
+    INLINE_WALK_SKIPPED.with(|c| c.set(false));
+}
+
+fn note_inline_walk_skipped() {
+    INLINE_WALK_SKIPPED.with(|c| c.set(true));
+}
+
+fn inline_walk_skipped() -> bool {
+    INLINE_WALK_SKIPPED.with(|c| c.get())
+}
 
 /// ty 是否含运行时长度数组维度 (VLA). VLA 声明的初始化/分配在
 /// 内联展开后无法简单跨语句重写, 遇到即拒绝展开.
@@ -19722,11 +19977,56 @@ pub(crate) fn plain_var_decl(
     }
 }
 
-/// 内联 pass 的只读上下文：本 TU 的函数表 + 每个函数名作为**直接调用 callee** 出现的次数。
+/// 每个 callee 的**静态判决事实**：只取决于该函数体与 TU 调用图，在 `InlineTable`
+/// 建表时一次算好。逐站点判决因此退化成表查询，不再把同一个 callee 体重扫 2–4 遍。
+///
+/// 字段与判据一一对应：`body_nodes` → `COST`；`max_local_bytes` → `LARGE_FRAME`；
+/// `arm_ok` → `ARM_BUDGET`；`splice_*` → `SPLICABLE`；`simple_shape` → `SIMPLE_SHAPE`。
+/// `reaches_self` 不在这里：它取决于**哪张视图**（`forced_only()` 只有 `always_inline`
+/// 节点），由 [`InlineTable::reaches`] 单独存放。
+#[derive(Clone, Default)]
+struct CalleeFacts {
+    /// `estimate_inline_cost` 的体部分（= `arm_body_nodes`，两者同尺）。
+    body_nodes: usize,
+    /// 体里最大的单个局部对象字节数（`LARGE_FRAME` 栈帧闸门）。
+    max_local_bytes: usize,
+    /// `arm_budget_ok_for(body)`：caller/callee 体量是否在臂体预算内。
+    arm_ok: bool,
+    /// 体内依次出现的直接调用名（SCC 的边，`forced_only` 视图复用它，不再重扫体）。
+    calls: Vec<String>,
+    /// 体里有没有「不可整体搬移」的形状（**不含** `__builtin_va_arg_pack`，
+    /// 那一位由 `splice_needs_pack` 表达，因为它是调用点相关的开关）。
+    splice_blocked: bool,
+    splice_needs_pack: bool,
+    /// 体里的直接调用名都不在「搬过去就换主人」的黑名单里。
+    splice_calls_ok: bool,
+    simple_shape: SimpleBodyShape,
+}
+
+impl CalleeFacts {
+    /// 体能否整体搬进调用方：与 `splicable_scan_ok` 在 `allow_va_arg_pack` 下逐位等价。
+    fn splicable(&self, allow_va_arg_pack: bool) -> bool {
+        !self.splice_blocked
+            && self.splice_calls_ok
+            && (allow_va_arg_pack || !self.splice_needs_pack)
+    }
+
+    /// 语句展开体形：`in_return` 是调用点事实，与体形在这里组合。
+    fn simple_shape_ok(&self, in_return: bool, ret_is_void: bool) -> bool {
+        match self.simple_shape {
+            SimpleBodyShape::TailReturn => true,
+            SimpleBodyShape::NoTailReturn => !in_return && ret_is_void,
+            SimpleBodyShape::NotOk => false,
+        }
+    }
+}
+
+/// 内联 pass 的只读上下文：本 TU 的函数表 + 每个函数名作为**直接调用 callee** 出现的次数
+/// + 每个 callee 的静态判决事实。
 ///
 /// 为什么打成一张表而不是再加一个参数：`funcs` 已经穿过整条递归（十几个调用点），
 /// 多一个参数就是十几处要同步改的地方，漏一处就是一个静默的阈值错位；把「调用点数」
-/// 放进同一张表里随 `funcs` 一起流，单点内联判据与函数表永远同步。
+/// 与静态事实放进同一张表里随 `funcs` 一起流，单点内联判据与函数表永远同步。
 #[derive(Clone)]
 pub(crate) struct InlineTable {
     /// 名字 -> 原始函数体快照。`Arc` 让 `forced_only()` 视图只复制指针。
@@ -19737,27 +20037,27 @@ pub(crate) struct InlineTable {
     /// 直接 `undefined reference`（实测夹具 `tests/fixtures/opt/asm_text_static_func_symbol.c`）。
     /// asm 文本不参与符号引用分析，所以这里只能按「文本里出现过这个名字」保守处理。
     asm_names: std::collections::HashSet<String>,
-    /// 按 callee 名缓存「体成本」（`estimate_inline_cost` 的体部分，不含实参）。
-    /// 体在 pass 内是不可变 `Arc` 快照，所以这份缓存与「每次重算」逐位等价；
-    /// 而「同一个小函数被 200 个站点各扫一遍全套判据」是 `function_inline` 的大头
-    /// （实测 fair.i -O1 的 `#visit` 段 544 ms / 7927 次函数遍历）。
-    cost_memo: std::cell::RefCell<HashMap<String, usize>>,
-    /// 按 callee 名缓存 `calls_graph_reaches(name, name)`（调用图在 pass 内是常量）。
-    rec_memo: std::cell::RefCell<HashMap<String, bool>>,
+    /// 名字 -> 建表时算好的静态判决事实（体是只读快照，pass 内不变）。
+    /// `Arc` 让 `forced_only()` 视图只复制指针（事实本身与视图无关）。
+    facts: HashMap<String, std::sync::Arc<CalleeFacts>>,
+    /// 名字 -> `calls_graph_reaches(name, name)`。**与视图相关**：`forced_only()`
+    /// 的调用图只含 `always_inline` 节点，答案可能与全表不同。
+    reaches: HashMap<String, bool>,
 }
 
 impl InlineTable {
     /// 字段的**唯一**组装点：结构体以后再加判据时，不会像刚才那样在某个调用点
     /// 漏掉一个字段（漏掉的后果是「该内联的不内联」或反之，都是静默的）。
     fn build(funcs: HashMap<String, std::sync::Arc<FuncDecl>>, prog: &Program) -> Self {
-        let sites = count_direct_call_sites(&funcs);
         let asm_names = collect_asm_names(prog);
+        let (sites, facts) = compute_callee_facts(&funcs);
+        let reaches = compute_self_reach(&facts);
         InlineTable {
+            funcs,
             sites,
             asm_names,
-            funcs,
-            cost_memo: std::cell::RefCell::new(HashMap::new()),
-            rec_memo: std::cell::RefCell::new(HashMap::new()),
+            facts,
+            reaches,
         }
     }
 
@@ -19774,26 +20074,69 @@ impl InlineTable {
         self.asm_names.contains(name)
     }
 
-    /// `estimate_inline_cost` 的**体部分**，按 callee 名 memo。
-    /// 实参成本仍由调用点自算（它才是随调用点变化的），所以结果与逐次重算一致。
+    /// `estimate_inline_cost` 的**体部分**。命中建表时的缓存；表外名字（测试构造的
+    /// 单元素表等）回落到逐次重算，判据与旧实现逐位等价。
     fn body_cost(&self, name: &str, b: &Block) -> usize {
-        if let Some(v) = self.cost_memo.borrow().get(name) {
-            return *v;
+        match self.facts.get(name) {
+            Some(f) => f.body_nodes,
+            None => b.items.iter().map(item_node_count).sum(),
         }
-        let v: usize = b.items.iter().map(item_node_count).sum();
-        self.cost_memo.borrow_mut().insert(name.to_string(), v);
-        v
     }
 
-    /// `calls_graph_reaches(name, name)`（「递归调用闭包」判据）按名字 memo。
-    /// 每次判决都要跑一遍整图 BFS，而答案只取决于 TU 的调用图。
+    /// `calls_graph_reaches(name, name)`（「递归调用闭包」判据）。
+    ///
+    /// 建表时用一次 SCC 把**所有** callee 的答案算好（线性），判决退化成查表；
+    /// 表外名字仍走原来的 BFS。
     fn reaches_itself(&self, name: &str) -> bool {
-        if let Some(v) = self.rec_memo.borrow().get(name) {
-            return *v;
+        match self.reaches.get(name) {
+            Some(v) => *v,
+            None => calls_graph_reaches(self, name, name),
         }
-        let v = calls_graph_reaches(self, name, name);
-        self.rec_memo.borrow_mut().insert(name.to_string(), v);
-        v
+    }
+
+    /// `splicable_scan_ok` 的表查询版（表外名字回落到原扫描）。
+    fn splicable(&self, name: &str, body: &Block, allow_va_arg_pack: bool) -> bool {
+        match self.facts.get(name) {
+            Some(f) => f.splicable(allow_va_arg_pack),
+            None => {
+                let mut scan = InlineScan {
+                    allow_va_arg_pack,
+                    ..InlineScan::default()
+                };
+                scan_block(body, &mut scan);
+                splicable_scan_ok(&scan)
+            },
+        }
+    }
+
+    /// `simple_stmt_body_ok` 的表查询版。
+    fn simple_shape_ok(
+        &self,
+        name: &str,
+        body: &Block,
+        in_return: bool,
+        ret_is_void: bool,
+    ) -> bool {
+        match self.facts.get(name) {
+            Some(f) => f.simple_shape_ok(in_return, ret_is_void),
+            None => simple_stmt_body_ok(body, in_return, ret_is_void),
+        }
+    }
+
+    /// `max_local_object_bytes(&body.items)` 的表查询版。
+    fn max_local_bytes(&self, name: &str, body: &Block) -> usize {
+        match self.facts.get(name) {
+            Some(f) => f.max_local_bytes,
+            None => max_local_object_bytes(&body.items),
+        }
+    }
+
+    /// `arm_budget_ok_for(body)` 的表查询版。
+    fn arm_budget_ok(&self, name: &str, body: &Block) -> bool {
+        match self.facts.get(name) {
+            Some(f) => f.arm_ok,
+            None => arm_budget_ok_for(body),
+        }
     }
 
     /// 只留「强制内联」函数的表：`is_always_inline` 的那些。
@@ -19806,21 +20149,173 @@ impl InlineTable {
     /// 所以补上这一趟不必再写一份「只许强制内联」的判据。
     /// 只筛 `Arc`，不再整表深拷函数体。
     fn forced_only(&self) -> InlineTable {
-        let funcs = self
+        let funcs: HashMap<String, std::sync::Arc<FuncDecl>> = self
             .funcs
             .iter()
             .filter(|(_, f)| f.is_always_inline)
             .map(|(k, f)| (k.clone(), f.clone()))
             .collect();
+        // 静态事实与视图无关（只看体），`Arc` 直接共享，不重扫 always_inline 体。
+        // 唯一与视图相关的是 `reaches_self`：调用图只剩这个子集，用**已有的**调用边
+        // 重新跑一次 SCC（边在 `CalleeFacts::calls` 里，不需要再扫一遍体）。
+        // 调用点数沿用全表（旧 `forced_only` 就是 clone `sites`），否则单点放宽会变。
+        let facts: HashMap<String, std::sync::Arc<CalleeFacts>> = funcs
+            .keys()
+            .filter_map(|k| self.facts.get(k).map(|f| (k.clone(), f.clone())))
+            .collect();
+        let reaches = compute_self_reach(&facts);
         InlineTable {
             funcs,
             sites: self.sites.clone(),
             asm_names: self.asm_names.clone(),
-            // 缓存只是加速结构，视图自己一份空表即可（判据不变）。
-            cost_memo: std::cell::RefCell::new(HashMap::new()),
-            rec_memo: std::cell::RefCell::new(HashMap::new()),
+            facts,
+            reaches,
         }
     }
+}
+
+/// 建表：一次扫描拿到「体里调了谁 / 能否整体搬 / 有没有 va_arg_pack」，再补上
+/// 节点数、最大局部对象、体形与臂体预算。`reaches_self` 由 [`compute_self_reach`]
+/// 用同一批调用边跑一次 SCC。
+///
+/// 这与旧的 `count_direct_call_sites` 走的是**同一次** `scan_block`，只是把原本
+/// 每个候选调用点重复做的几趟遍历并到了这一趟里。
+fn compute_callee_facts(
+    funcs: &HashMap<String, std::sync::Arc<FuncDecl>>,
+) -> (HashMap<String, usize>, HashMap<String, std::sync::Arc<CalleeFacts>>) {
+    let arm_limit = arm_budget_limit();
+    let mut sites: HashMap<String, usize> = HashMap::new();
+    let mut facts: HashMap<String, std::sync::Arc<CalleeFacts>> =
+        HashMap::with_capacity(funcs.len());
+    for (name, f) in funcs {
+        let Some(b) = f.body.as_ref() else { continue };
+        let mut scan = InlineScan {
+            allow_va_arg_pack: true,
+            ..InlineScan::default()
+        };
+        scan_block(b, &mut scan);
+        for c in &scan.calls {
+            *sites.entry(c.clone()).or_insert(0) += 1;
+        }
+        let mut splice_calls_ok = true;
+        for c in &scan.calls {
+            let n = c.as_str();
+            if INLINE_SPLICE_BLOCKING_BUILTINS.contains(&n) || KNOWN_RETURNS_TWICE.contains(&n) {
+                if inline_block_trace_on() {
+                    eprintln!("BLOCK-call| {n}");
+                }
+                splice_calls_ok = false;
+            }
+        }
+        let (body_nodes, max_local_bytes) = measure_items(&b.items);
+        // 两套量尺的一致性由 debug 构建守住：融合版本必须与原两份递归逐位相同。
+        debug_assert_eq!(
+            (body_nodes, max_local_bytes),
+            (
+                b.items.iter().map(item_node_count).sum::<usize>(),
+                max_local_object_bytes(&b.items)
+            ),
+            "measure_items 与 item_node_count/max_local_object_bytes 不一致: {name}"
+        );
+        facts.insert(
+            name.clone(),
+            std::sync::Arc::new(CalleeFacts {
+                body_nodes,
+                max_local_bytes,
+                arm_ok: arm_limit == usize::MAX || body_nodes <= arm_limit,
+                calls: scan.calls,
+                splice_blocked: scan.blocked,
+                splice_needs_pack: scan.needs_va_arg_pack,
+                splice_calls_ok,
+                simple_shape: simple_stmt_body_shape(b),
+            }),
+        );
+    }
+    (sites, facts)
+}
+
+/// 对调用图求「每个节点能否回到自己」：等价于
+/// `calls_graph_reaches(name, name)`，但用一次 Kosaraju SCC 线性算完，
+/// 而不是对每个 callee 各跑一遍 BFS。
+///
+/// 判据：节点在同一 SCC 的自环里（SCC 大小 > 1）或自己有直接自调用边。
+/// 边只保留 `facts` 里存在的名字——与 BFS 里 `funcs.get` 落空即剪枝同义。
+/// 传入哪张事实表就按哪张表构图，所以 `forced_only()` 视图传子集即可。
+fn compute_self_reach(
+    facts: &HashMap<String, std::sync::Arc<CalleeFacts>>,
+) -> HashMap<String, bool> {
+    let names: Vec<&String> = facts.keys().collect();
+    let idx: HashMap<&str, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+    let n = names.len();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut radj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut self_edge = vec![false; n];
+    for (i, name) in names.iter().enumerate() {
+        if let Some(f) = facts.get(*name) {
+            for c in &f.calls {
+                if let Some(&j) = idx.get(c.as_str()) {
+                    if j == i {
+                        self_edge[i] = true;
+                    }
+                    adj[i].push(j);
+                    radj[j].push(i);
+                }
+            }
+        }
+    }
+    // 第一趟：迭代 DFS 取完成序。
+    let mut visited = vec![false; n];
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    for s in 0..n {
+        if visited[s] {
+            continue;
+        }
+        visited[s] = true;
+        let mut stack: Vec<(usize, usize)> = vec![(s, 0)];
+        while let Some((v, pi)) = stack.pop() {
+            if pi < adj[v].len() {
+                stack.push((v, pi + 1));
+                let w = adj[v][pi];
+                if !visited[w] {
+                    visited[w] = true;
+                    stack.push((w, 0));
+                }
+            } else {
+                order.push(v);
+            }
+        }
+    }
+    // 第二趟：按完成序逆序在反图上扩散，给每个节点定 SCC。
+    let mut comp = vec![usize::MAX; n];
+    let mut comp_size: Vec<usize> = Vec::new();
+    for &s in order.iter().rev() {
+        if comp[s] != usize::MAX {
+            continue;
+        }
+        let cid = comp_size.len();
+        let mut size = 0usize;
+        let mut stack = vec![s];
+        comp[s] = cid;
+        while let Some(v) = stack.pop() {
+            size += 1;
+            for &w in &radj[v] {
+                if comp[w] == usize::MAX {
+                    comp[w] = cid;
+                    stack.push(w);
+                }
+            }
+        }
+        comp_size.push(size);
+    }
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| ((*name).clone(), comp_size[comp[i]] > 1 || self_edge[i]))
+        .collect()
 }
 
 /// 抓出所有内联汇编文本里的标识符（只要 `call foo` / `jmp bar` 写得下，名字就算被引用）。
@@ -20018,20 +20513,6 @@ fn asm_names_in_expr(e: &Expr, out: &mut std::collections::HashSet<String>) {
     }
 }
 
-/// 本 TU 里每个函数名作为**直接调用 callee** 出现的次数（单点内联判据用）。
-fn count_direct_call_sites(
-    funcs: &HashMap<String, std::sync::Arc<FuncDecl>>,
-) -> HashMap<String, usize> {
-    let mut n: HashMap<String, usize> = HashMap::new();
-    for f in funcs.values() {
-        let Some(b) = &f.body else { continue };
-        for callee in collect_direct_calls(b) {
-            *n.entry(callee).or_insert(0) += 1;
-        }
-    }
-    n
-}
-
 /// 一次遍历同时拿到两件事：体里调了谁（递归/环判定用），以及有没有「根本不能搬」
 /// 形状。拿不准的变体一律**失败关闭**（`blocked = true`）：宁可少一个优化，
 /// 也不要让今后新加的 AST 变体默认被当作「可以内联」。子节点走法照
@@ -20041,6 +20522,10 @@ struct InlineScan {
     calls: Vec<String>,
     blocked: bool,
     allow_va_arg_pack: bool,
+    /// 体里是否出现过 `__builtin_va_arg_pack()`（不论当前是否放行）。
+    /// 预计算按 `allow_va_arg_pack = true` 只扫一次，判决时再用这个位把
+    /// 「该站点是否允许 pack」补回去，见 [`CalleeFacts::splicable`]。
+    needs_va_arg_pack: bool,
     /// `asm` 输出操作数（以及被内存约束取址的输入操作数）的左值根名。「形参
     /// 直绑实参名」判据用，见 [`asm_written_roots_of`]。
     asm_written_roots: Vec<String>,
@@ -20253,6 +20738,7 @@ fn scan_expr(e: &Expr, acc: &mut InlineScan) {
         Expr::LabelAddr { .. } => {},
         Expr::VaArg { .. } => acc.note_blocked(),
         Expr::VaArgPack { .. } => {
+            acc.needs_va_arg_pack = true;
             if !acc.allow_va_arg_pack {
                 acc.note_blocked();
             }
@@ -22935,11 +23421,15 @@ fn try_static_inline_general(
         },
         span: rspan.clone(),
     };
-    trace_inline_decision(
-        &callee_name,
-        "INLINE",
-        &format!("static body inline (cost {}, depth {})", cost, depth),
-    );
+    // 热路径：成功展开有 2 万级次，`format!` 只在 trace 打开时才付。
+    if inline_trace_enabled() {
+        trace_inline_decision(
+            &callee_name,
+            "INLINE",
+            &format!("static body inline (cost {}, depth {})", cost, depth),
+        );
+    }
+    note_inline_expanded();
     true
 }
 
@@ -23184,6 +23674,7 @@ fn try_stmt_inline_call(
         // 它就会成立，所以现在就把不变式钉住。
         inline_calls_in_block(b, funcs, level, caller_flatten, false, false, depth + 1, walk_arms);
     }
+    note_inline_expanded();
     true
 }
 
@@ -23653,11 +24144,13 @@ fn try_inline_call(
         return try_inline_variadic_pack(f, args, name);
     }
     let ret = extract_inline_return(body)?;
-    trace_inline_decision(
-        name,
-        "INLINE",
-        &format!("expression substitution, cost={}", if req.cost_known { req.cost } else { 0 }),
-    );
+    if inline_trace_enabled() {
+        trace_inline_decision(
+            name,
+            "INLINE",
+            &format!("expression substitution, cost={}", if req.cost_known { req.cost } else { 0 }),
+        );
+    }
     substitute_call(f, ret, args, name)
 }
 
@@ -23968,6 +24461,7 @@ fn try_inline_call_at_expr_pos(
     if let Some(inlined) =
         try_inline_call(&name, args, funcs, level, caller_flatten, caller_is_hot, depth)
     {
+        note_inline_expanded();
         // 内联后继续递归内联替换结果中的嵌套调用
         return Some(inline_expr(
             inlined,
@@ -23982,7 +24476,7 @@ fn try_inline_call_at_expr_pos(
     // 表达式级替换不接这一形（体不是「一条 `return 表达式;`」），而
     // `always_inline` 是语义要求而不是优化建议：GCC 无条件展开，调用点
     // 嵌在 `?:`/`&&`/实参里也一样。这里在调用**原本的求值位置**展开。
-    inline_forced_call_as_stmt_expr(
+    let expanded = inline_forced_call_as_stmt_expr(
         &name,
         args,
         funcs,
@@ -23994,7 +24488,11 @@ fn try_inline_call_at_expr_pos(
         call_ty.clone(),
         call_span.clone(),
         allow_effectful_args,
-    )
+    );
+    if expanded.is_some() {
+        note_inline_expanded();
+    }
+    expanded
 }
 
 fn inline_expr(
@@ -27618,8 +28116,9 @@ mod tests {
             funcs,
             sites: HashMap::new(),
             asm_names: std::collections::HashSet::new(),
-            cost_memo: std::cell::RefCell::new(HashMap::new()),
-            rec_memo: std::cell::RefCell::new(HashMap::new()),
+            // 事实表留空：判决会回落到逐次重算的旧路径（本测试只关心档位/成本）。
+            facts: HashMap::new(),
+            reaches: HashMap::new(),
         };
         let args = vec![
             Expr::Int {
