@@ -1926,14 +1926,22 @@ impl Builder {
                 let mut output_vars: Vec<Option<SsaVar>> = Vec::with_capacity(outputs.len());
                 for (idx, out) in outputs.iter().enumerate() {
                     if output_constraints.get(idx).is_some_and(|c| c.contains('+')) {
-                        // `+m` 是读—改—写的内存对象：与 inputs 侧同一条口径，存地址。
+                        // 读—改—写输出：`+m` 存地址（与 inputs 侧同一条口径）；`+r`
+                        // 的**非 Ident** 输出（`*p`、`a[i]`、`s.f`）也只能存地址 ——
+                        // 它在 IR 里没有 def（`output_vars[idx] = None`），重建侧拿不到
+                        // 值，只能靠这枚操作数还原出**同一个左值**（`*addr`）让发射端
+                        // 读—改—写一次。存值的话重建就只能重发原表达式，
+                        // `asm("" : "+r"(*bar()))` 里的 `bar()` 会被调用两次
+                        //（torture execute/990130-1.c 的 `count != 1`）。
                         let raw = output_constraints
                             .get(idx)
                             .map(String::as_str)
                             .unwrap_or("");
-                        if crate::codegen::shared::asm_constraints::constraint_prefers_memory(
-                            raw, true,
-                        ) {
+                        let addr_form = !matches!(out, Expr::Ident { .. })
+                            || crate::codegen::shared::asm_constraints::constraint_prefers_memory(
+                                raw, true,
+                            );
+                        if addr_form {
                             input_ops.push(self.lower_lvalue_addr(out, span));
                         } else {
                             input_ops.push(self.lower_expr(out));

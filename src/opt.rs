@@ -751,7 +751,7 @@ pub fn optimize_with_full_target(
         // 警告分支都只有注释），删除调用不改产物、只省一次全 AST；若将来真要发诊断，
         // 另立项。
     }
-    if level >= 2 && !code16 && !skip("ssa") {
+    if level >= 1 && !code16 && !skip("ssa") {
         // SSA pass pipeline (strength reduction, IVOP, TCO, etc.)
         //
         // **`-m16` 不走 SSA 往返**（实测，24 个 setup 对象）：SSA 重建出来的

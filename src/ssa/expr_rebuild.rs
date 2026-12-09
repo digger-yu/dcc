@@ -526,10 +526,12 @@ pub(super) fn inst_to_expr_resolved(
             };
             Expr::Assign {
                 op: BinOp::Add,
+                // C11 6.5.16p3: 赋值表达式的类型 = 左操作数的类型（见下方
+                // IndexStore 同一条注释：钉成 Void 会骗过 cx 物化带的扫描）。
+                ty: lhs.ty(),
                 l: lhs,
                 r: Box::new(val),
                 span: sp.clone(),
-                ty: Type::Void,
             }
         },
         InstKind::IndexLoad { arr, idx, ty, .. } => Expr::Index {
@@ -561,7 +563,12 @@ pub(super) fn inst_to_expr_resolved(
             }),
             r: Box::new(resolve_operand(src, &fake_env, subst, func)),
             span: sp.clone(),
-            ty: Type::Void,
+            // C11 6.5.16p3: 赋值表达式的类型 = 左操作数的类型。钉成 Void 会让
+            // 帧规划（`emit/func_setup.rs::expr_materializes_small_aggregate`）
+            // 看不到「这是一次聚合整体赋值」，`a3[0] = sidemake()`（≤16B 寄存器
+            // 返回的聚合 rvalue）在 -O1 SSA 往返后就会漏掉 cx 物化带（实测断言
+            // `complex_result_off`）。`MemberStore` 一处早已按本条写。
+            ty: ty.clone(),
         },
         InstKind::Call {
             callee,
@@ -724,6 +731,13 @@ pub(super) fn inst_to_expr_resolved(
             output_vars,
             ..
         } => {
+            // `+` 输出（读—改—写）的操作数在 build 侧被追加到 `inputs` 的**尾部**
+            // （真实输入之后，按 outputs 顺序；见 `ssa/build.rs` 同一段注释）。重建
+            // 必须用那枚操作数，不能把原表达式再发一次 —— 否则
+            // `asm("" : "+r"(*bar()))` 里的 `bar()` 在「SSA 降级算一次 + 重建重发
+            // 一次」下被调用两次（torture execute/990130-1.c 的 `count != 1`），
+            // 带自增下标的 `+m` 操作数同理。
+            let mut rmw_cursor = input_names.len();
             let resolved_outputs = outputs
                 .iter()
                 .enumerate()
@@ -732,12 +746,44 @@ pub(super) fn inst_to_expr_resolved(
                     // 没 def 的位置一律保持原表达式，不要把相邻输出的名字搬过来。
                     // 名字走 `local_splits.ast_name`，与 `resolve_operand` 同一事实：
                     // 版本分裂过的局部要代回它自己在 AST 里的名字。
-                    match output_vars.get(idx).and_then(|v| v.as_ref()) {
-                        Some(v) if matches!(output, Expr::Ident { .. }) => {
-                            ssa_ident_expr(&func.local_splits.ast_name(v), v)
-                        },
-                        _ => output.clone(),
+                    let raw = output_constraints
+                        .get(idx)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let rmw = raw.contains('+');
+                    let lowered = if rmw {
+                        let op = inputs.get(rmw_cursor);
+                        rmw_cursor += 1;
+                        op
+                    } else {
+                        None
+                    };
+                    if let Some(v) = output_vars.get(idx).and_then(|v| v.as_ref()) {
+                        if matches!(output, Expr::Ident { .. }) {
+                            return ssa_ident_expr(&func.local_splits.ast_name(v), v);
+                        }
                     }
+                    // build 侧对「非 Ident 的 `+` 输出」一律存**地址**（`addr_form`
+                    // 与那边同一判据），这里还原成 `*addr`：发射端对 `Deref` 走的
+                    // 就是「取地址—读—写回」那条路，一次求值。
+                    let Some(op) = lowered else {
+                        return output.clone();
+                    };
+                    let expr = resolve_operand(op, &fake_env, subst, func);
+                    let addr_form = !matches!(output, Expr::Ident { .. })
+                        || crate::codegen::shared::asm_constraints::constraint_prefers_memory(
+                            raw, true,
+                        );
+                    if addr_form {
+                        if let Type::Ptr(q) = expr.ty() {
+                            return Expr::Deref {
+                                e: Box::new(expr),
+                                span: sp.clone(),
+                                ty: q.base.clone(),
+                            };
+                        }
+                    }
+                    expr
                 })
                 .collect();
             Expr::AsmExpr {
@@ -1103,11 +1149,13 @@ fn inst_to_expr(kind: &InstKind, env: &HashMap<String, SsaVar>, func: &Function)
                 l: Box::new(Expr::Deref {
                     e: Box::new(addr),
                     span: sp.clone(),
-                    ty: dty,
+                    ty: dty.clone(),
                 }),
                 r: Box::new(operand_to_expr(src, env, func)),
                 span: sp.clone(),
-                ty: Type::Void,
+                // C11 6.5.16p3: 赋值表达式的类型 = 左操作数的类型（与上面两处
+                // Store/IndexStore 同一事实）。
+                ty: dty,
             }
         },
         InstKind::IndexLoad { arr, idx, ty, .. } => Expr::Index {
@@ -1139,7 +1187,9 @@ fn inst_to_expr(kind: &InstKind, env: &HashMap<String, SsaVar>, func: &Function)
             }),
             r: Box::new(operand_to_expr(src, env, func)),
             span: sp.clone(),
-            ty: Type::Void,
+            // 与上面 `inst_to_expr_resolved` 的 IndexStore 同一事实（C11 6.5.16p3）：
+            // 赋值表达式的类型 = 左操作数类型；Void 会骗过帧规划的 cx 带扫描。
+            ty: ty.clone(),
         },
         InstKind::Call {
             callee,
