@@ -12,9 +12,7 @@ use crate::ast::{BinOp, BlockItem, Decl, Expr, QualType, Stmt, Type};
 use crate::diagnostics::Span;
 
 use crate::ssa::build::Builder;
-use crate::ssa::cfg::{
-    collect_all_preds, compute_dominators, find_loop_body, ordered_block_names, term_succs,
-};
+use crate::ssa::cfg::{collect_all_preds, find_loop_body, ordered_block_names, term_succs};
 use crate::ssa::ir::{
     collect_uses_kind, rename_uses_in, Function, Inst, InstKind, Operand, OrderedNameSet, Phi,
     SsaVar, Terminator,
@@ -537,7 +535,7 @@ fn collect_local_decls_expr(
 pub(super) fn insert_loop_phis(func: &mut Function) {
     // Compute dominator tree for correct back-edge detection.
     // A back edge is an edge A→B where B dominates A.
-    let doms = compute_dominators(func);
+    let doms = crate::ssa::dominators(func);
     let mut back_edges: Vec<(String, String)> = Vec::new(); // (latch, header)
                                                             // 必须用 `ordered_block_names` 而非 `&func.blocks`: back_edges 的处理顺序
                                                             // 决定同一 header 上 phi 的排列序, 而 phi 序会经 rebuild 影响产物字节。

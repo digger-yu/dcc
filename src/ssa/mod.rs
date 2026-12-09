@@ -53,6 +53,7 @@
 //   tests.rs / unary_rebuild_ty_tests.rs
 //                    跨切用例 (构造 → 跑 pass → 重建检查产物形态) 集中放这里, 不为了
 //                    「文件对齐」把一条回归场景切成两半 —— 那会同时毁掉它的可读性与判据价值。
+pub(crate) mod analysis;
 pub mod build;
 pub mod cfg;
 pub mod defassign;
@@ -114,9 +115,13 @@ pub use structure::lower_switches_to_jumptable_in_func;
 // 取用」的那几条再导出；其余内部项走 `crate::ssa::<子模块>::X` 直接路径，
 // 不需要在这里占位（多占一条会撞 unused_imports）。
 use cfg::{
-    collect_all_preds, compute_dominators, dangling_refs, duplicate_ssa_defs, find_loop_body,
-    ordered_block_names, refresh_cfg, term_succs_pub,
+    collect_all_preds, dangling_refs, duplicate_ssa_defs, find_loop_body, ordered_block_names,
+    refresh_cfg, term_succs_pub,
 };
+
+// on-the-side 分析：单个函数的一套 CFG 派生结果，带显式失效 + 指纹兜底。
+// 兄弟模块统一走 `crate::ssa::{dominators, ipdoms, rpo, preds}`，不要再各写一份。
+pub(crate) use analysis::{dominators, invalidate_analysis, ipdoms, preds, rpo};
 
 // IR 级基础设施: `InstKind` 操作数位置的**穷举**枚举, 各 pass 不得自己另写一份
 // (漏一个位置就留下指向已删定义的悬空引用)。同样只在 `ssa` 内消费。

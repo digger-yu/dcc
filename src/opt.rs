@@ -151,7 +151,7 @@ pub fn optimize_with_full_target(
 ) {
     // 体检（`DCC_PASS_STATS=1`，见 `pass_probe` 模块）：记下 -O 档并清空上一模块的累计。
     // 必须在第一个 `probe` 调用点之前，否则首个 pass 的统计会算进上一个模块。
-    crate::pass_probe::begin(level);
+    crate::pass_probe::begin(level, module.source());
     // TEMP DIAGNOSTIC (agent2): DCC_OPT_SKIP=prune,gvn,loop,ssa,...
     // 与下面的 `opt_skipped` 同一开关；保留这个闭包是因为 SSA 门控 (`skip("ssa")`)
     // 仍在用它，删掉闭包就得连那条调用一起换，属于非冲突区的无谓改动。
@@ -348,8 +348,13 @@ pub fn optimize_with_full_target(
     if level >= 1 && !opt_skipped("ipa_modref") {
         // 门只能用模块级 any —— 逐函数位在内联之后必然过期。真源是
         // 「全模块有没有任何一处 `__builtin_constant_p` 调用」；没有就是无事可做。
-        if gate_skips("ipa_modref", !crate::facts::any_func_has_builtin_constant_p(module.source()))
-        {
+        // pass 管理器的门与这里的模块级判据同源；并查一次是为了把决定记进
+        // `DCC_PASS_LEDGER`（跳过的 pass 也有可查的原因，而不是靠猜）。
+        let mgr_gate = crate::pass_probe::gate("ipa_modref");
+        if gate_skips(
+            "ipa_modref",
+            !crate::facts::any_func_has_builtin_constant_p(module.source()) || !mgr_gate,
+        ) {
             gate_check_noop("ipa_modref", module, |m| {
                 crate::ipa_modref::run(m, level);
             });
@@ -570,7 +575,10 @@ pub fn optimize_with_full_target(
             // 代回后成为无条件 return，后面的 `convert_to_fxsr(&xstate, &env)` 还在发引用）
             // 与 `lib/vsprintf.c` 的 `rust_fmt_argument`（同一个形状）。
             if !opt_skipped("eliminate_unreachable") {
-                if gate_skips("eliminate_unreachable", !unreach_dirty) {
+                if gate_skips(
+                    "eliminate_unreachable",
+                    !unreach_dirty || !crate::pass_probe::gate("eliminate_unreachable"),
+                ) {
                     gate_check_noop("eliminate_unreachable", module, |m| {
                         eliminate_unreachable(m);
                     });
@@ -694,7 +702,9 @@ pub fn optimize_with_full_target(
         // 包进一个块（与循环无关的纯结构改写），因此 `has_loop == false` 并不等于
         // 「loop_opt 无事可做」；`DCC_GATE_CHECK=1` 的副本指纹断言实测会抓到它。
         // `-O1/-O2` 只跑 LICM（只搬循环体内的不变声明），门才成立。
-        let loop_gate = level < 3 && !crate::facts::any_func_has_loop(module.source());
+        let loop_gate = level < 3
+            && (!crate::facts::any_func_has_loop(module.source())
+                || !crate::pass_probe::gate("loop_opt"));
         if gate_skips("loop_opt", loop_gate) {
             gate_check_noop("loop_opt", module, |m| {
                 crate::loop_opt::run_with_target(m, level, has_vnni, vec_bits, x86_backend);
@@ -902,7 +912,10 @@ pub(crate) fn dump_after_pass(name: &str, module: &mut Module) {
             .unwrap_or_default();
         (p, std::env::var("DCC_DUMP_FN").unwrap_or_default())
     });
-    if passes.is_empty() || !passes.iter().any(|s| s == name) {
+    // 独立 dump 名：stats 名带 `#N` 后缀时仍按静态表里登记的 dump 名匹配
+    // （`DCC_DUMP_PASS=function_inline` 能同时抓到 `function_inline#2`）。
+    let dump = crate::pass_probe::dump_name(name);
+    if passes.is_empty() || !passes.iter().any(|s| s == dump) {
         return;
     }
     let prog = module.source_mut();

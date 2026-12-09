@@ -2063,7 +2063,7 @@ fn block_loop_depth(func: &Function) -> HashMap<String, u32> {
     if func.block_order.len() < 2 || !func.blocks.contains_key(&func.entry) {
         return depth;
     }
-    let doms = crate::ssa::cfg::compute_dominators(func);
+    let doms = crate::ssa::dominators(func);
     let mut latches: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for bname in &func.block_order {
         let Some(bb) = func.blocks.get(bname) else {

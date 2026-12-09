@@ -6,7 +6,7 @@ use crate::cli::{Arch, Os, StdMode, TargetTriple};
 // 进程内热表（宏表、include 记录、守卫表）改走 FNV-1a：理由与边界见 `fast_hash` 模块头。
 use crate::diagnostics::{Diagnostic, Span};
 use crate::fast_hash::{FastStrMap, FastStrSet};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -243,6 +243,12 @@ impl<'a> LineMap<'a> {
 
 pub struct Preprocessor {
     macros: FastStrMap<MacroDef>,
+    /// token 级宏展开缓存（键含宏状态哈希，宏表变化自然失效）。
+    expansion_cache: RefCell<crate::macro_tokens::ExpansionCache>,
+    /// 宏表版本号与哈希缓存：`try_lexical_expand` 每个有效行都要拿宏状态哈希，
+    /// 逐行重扫整张宏表在内核尺度上不可接受；只在宏表被 `#define/#undef` 改动时重算。
+    macro_version: Cell<u64>,
+    macro_hash_cache: Cell<Option<(u64, u64)>>,
     include_paths: Vec<PathBuf>,
     /// 系统搜索路径 (-isystem, 在用户路径之后、标准路径之前)
     system_paths: Vec<PathBuf>,
@@ -919,6 +925,9 @@ pub fn preprocess(
     let target_resolved = crate::target::Target::resolve(target);
     let mut pp = Preprocessor {
         macros: HashMap::default(),
+        expansion_cache: RefCell::new(crate::macro_tokens::ExpansionCache::default()),
+        macro_version: Cell::new(0),
+        macro_hash_cache: Cell::new(None),
         include_paths: include_paths.to_vec(),
         system_paths: system_paths.to_vec(),
         quote_paths: quote_paths.to_vec(),
@@ -2600,6 +2609,7 @@ impl Preprocessor {
     }
 
     fn define_builtin(&mut self, name: &str, val: &str) {
+        self.note_macro_change();
         self.macros.insert(
             name.to_string(),
             MacroDef {
@@ -3487,6 +3497,7 @@ impl Preprocessor {
             if self.is_active() {
                 let name = rest.trim();
                 self.macros.remove(name);
+                self.note_macro_change();
             }
         } else if let Some(rest) = directive.strip_prefix("ifdef") {
             let name = rest.trim();
@@ -3829,10 +3840,12 @@ impl Preprocessor {
                                     Some(def) => {
                                         // 恢复之前的定义
                                         self.macros.insert(macro_name.to_string(), def);
+                                        self.note_macro_change();
                                     },
                                     None => {
                                         // 之前未定义, 现在取消定义
                                         self.macros.remove(macro_name);
+                                        self.note_macro_change();
                                     },
                                 }
                             }
@@ -3908,6 +3921,7 @@ impl Preprocessor {
                 params.push("__VA_ARGS__".to_string());
             }
             let body = Self::convert_body_digraphs(after_name[paren_end + 1..].trim());
+            self.note_macro_change();
             self.macros.insert(
                 name.to_string(),
                 MacroDef {
@@ -3919,6 +3933,7 @@ impl Preprocessor {
         } else {
             // object-like macro
             let body = Self::convert_body_digraphs(after_name.trim());
+            self.note_macro_change();
             self.macros.insert(
                 name.to_string(),
                 MacroDef {
@@ -4415,9 +4430,11 @@ impl Preprocessor {
                         // 丢失覆盖定义 (如 stddef.h 覆盖内置 NULL)
                         for name in &cached_removed {
                             self.macros.remove(name);
+                            self.note_macro_change();
                         }
                         for (name, def) in cached_macros {
                             self.macros.insert(name, def);
+                            self.note_macro_change();
                         }
                         // 本条输出嵌进了哪些身份宏的值：并入本层，让父条目也继承这条依赖。
                         self.adopt_identity_reads(&cached_identity);
@@ -4467,6 +4484,9 @@ impl Preprocessor {
         let counter_before = self.counter;
         let saved_false = if bool_fixup { self.macros.remove("false") } else { None };
         let saved_true = if bool_fixup { self.macros.remove("true") } else { None };
+        if bool_fixup {
+            self.note_macro_change();
+        }
         let diags_before = self.diags.len();
         // 记录依赖闭包起点, 用于提取本次处理期间的传递依赖
         let deps_before = self.dep_hashes.len();
@@ -4478,9 +4498,11 @@ impl Preprocessor {
         self.include_level -= 1;
         if let Some(def) = saved_false {
             self.macros.insert("false".to_string(), def);
+            self.note_macro_change();
         }
         if let Some(def) = saved_true {
             self.macros.insert("true".to_string(), def);
+            self.note_macro_change();
         }
         self.base_dir = saved_base;
         // 恢复父文件的 system_header 状态
@@ -5248,9 +5270,112 @@ impl Preprocessor {
         self.expand_macros_map(line, LineMap::Block(phys_lines))
     }
 
+    /// 词法级宏展开（首选路径）。成功则返回 token 流展开后的源码文本；
+    /// 遇到需要旧路径上下文的形状返回 `None`，由 `expand_macros_map` 回落。
+    ///
+    /// 与旧的「文本扫描 + 最多 8 轮重扫」不同：展开体插回输入流后从原位置
+    /// 立即重扫，hideset 保证终止，因此不存在轮数上限；同一 (输入, 宏状态)
+    /// 的展开结果进缓存，重复行直接命中。
+    fn note_macro_change(&self) {
+        self.macro_version
+            .set(self.macro_version.get().wrapping_add(1));
+        self.macro_hash_cache.set(None);
+    }
+
+    fn current_macro_hash(&self) -> u64 {
+        let version = self.macro_version.get();
+        if let Some((v, h)) = self.macro_hash_cache.get() {
+            if v == version {
+                return h;
+            }
+        }
+        let mut names: Vec<&String> = self.macros.keys().collect();
+        names.sort();
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for name in &names {
+            for b in name.as_bytes() {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            for b in self.macros[*name].body.as_bytes() {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        self.macro_hash_cache.set(Some((version, h)));
+        h
+    }
+
+    fn is_poisoned(&self, t: &crate::macro_tokens::MacroTok) -> bool {
+        t.kind == crate::macro_tokens::TkKind::Ident && self.poisoned_ids.contains(&t.text)
+    }
+
+    fn try_lexical_expand(&self, line: &str) -> Option<String> {
+        if std::env::var("DCC_PP_TOKEN_RESCAN")
+            .map(|v| v == "0")
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        use crate::macro_tokens::{self, MacroTok, TokenMacro};
+        let input = macro_tokens::lex(line).ok()?;
+        // 旧路径私有的控制字符哨兵、上下文宏都必须留给旧路径。
+        if input.iter().any(|t| {
+            macro_tokens::needs_legacy_context(t)
+                || self.is_poisoned(t)
+                || (t.kind == crate::macro_tokens::TkKind::Ident
+                    && TU_IDENTITY_MACROS.contains(&t.text.as_str()))
+        }) {
+            // 身份宏的读取要记进 include 缓存的 IDREAD 段，token 层不碰那套协议。
+            return None;
+        }
+        let mut names: Vec<&String> = self.macros.keys().collect();
+        names.sort();
+        let mut defs: std::collections::HashMap<String, TokenMacro> =
+            std::collections::HashMap::new();
+        let macro_hash = self.current_macro_hash();
+        for name in &names {
+            let def = &self.macros[*name];
+            let body = macro_tokens::lex(&def.body).ok()?;
+            if body.iter().any(|t: &MacroTok| {
+                macro_tokens::needs_legacy_context(t)
+                    || self.is_poisoned(t)
+                    || (t.kind == crate::macro_tokens::TkKind::Ident
+                        && TU_IDENTITY_MACROS.contains(&t.text.as_str()))
+            }) {
+                return None;
+            }
+            defs.insert(
+                (*name).clone(),
+                TokenMacro {
+                    params: def.params.clone(),
+                    variadic: def.variadic,
+                    body,
+                },
+            );
+        }
+        let cache = self.expansion_cache.borrow();
+        let key = cache.key(&input, macro_hash);
+        if let Some(hit) = cache.get(key) {
+            return Some(macro_tokens::render(hit));
+        }
+        drop(cache);
+        // 展开次数超过深度上限时回落旧路径：那条路径会发 W0201 并保持
+        // `macro_depth_limit` 的既有诊断语义。
+        let expanded = macro_tokens::expand(input.clone(), &defs, self.macro_depth_limit).ok()?;
+        let text = macro_tokens::render(&expanded);
+        self.expansion_cache.borrow_mut().insert(key, expanded);
+        Some(text)
+    }
+
     /// expand_macros 的通用实现; 行号映射由调用方给定 (顶层 Block /
     /// 递归 Scalar, 见 LineMap)。
     fn expand_macros_map(&mut self, line: &str, map: LineMap) -> String {
+        // 首选 token 流展开：跨边界调用在流内就地重扫，没有 8 轮上限；
+        // 命中缓存的重复行直接返回。需要旧路径上下文时回落。
+        if let Some(out) = self.try_lexical_expand(line) {
+            return out;
+        }
         // 不能用 macros.is_empty() 早退: __COUNTER__ / __FILE__ / __LINE__
         // 等特殊 token 不在 macros 表内, 必须进入 expand_with_disabled
         //

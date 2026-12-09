@@ -7,6 +7,7 @@
 // 不放什么: 任何 CFG 遍历、任何 AST 侧降级、任何重建 —— 那些在 cfg.rs /
 //   structure.rs / rebuild.rs / expr_rebuild.rs。
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{BinOp, Expr, Type, UnOp};
@@ -540,6 +541,12 @@ pub struct Function {
     /// `__builtin_*_overflow_p` 的第三参数据此把 uchar 目标算成 4 字节）；
     /// 其余情况重建得到的就是真类型，多存一份只会让这张表在改名/克隆后变成噪音。
     pub call_arg_tys: HashMap<String, Vec<Type>>,
+    /// 旁路分析缓存：支配树 / 后支配 / RPO / 前驱。
+    ///
+    /// 不参与语义，也不进产物字节。失效协议见 `ssa/analysis.rs`：改写 CFG 的
+    /// pass 显式 `invalidate_analysis`，兜底是每次读取比对 `cfg_fingerprint`。
+    /// `RefCell` 让只读的 `&Function` 也能命中缓存（不需要把分析函数改成 `&mut`）。
+    pub(crate) analysis: RefCell<crate::ssa::analysis::AnalysisCache>,
 }
 
 impl Function {
@@ -570,6 +577,7 @@ impl Function {
             const_int_tys: HashMap::new(),
             bin_operand_tys: HashMap::new(),
             call_arg_tys: HashMap::new(),
+            analysis: RefCell::new(crate::ssa::analysis::AnalysisCache::default()),
         };
         s.add_block("entry".to_string());
         s
@@ -636,6 +644,9 @@ impl Function {
             const_int_tys: self.const_int_tys.clone(),
             bin_operand_tys: self.bin_operand_tys.clone(),
             call_arg_tys: self.call_arg_tys.clone(),
+            // 缓存随副本重算而不是复制：副本通常已改过 CFG（pipelining 的
+            // 「落地→验证→提交」模式），带着旧指纹的缓存比空缓存更危险。
+            analysis: RefCell::new(crate::ssa::analysis::AnalysisCache::default()),
         }
     }
 

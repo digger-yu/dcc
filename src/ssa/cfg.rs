@@ -79,6 +79,7 @@ pub(super) fn collect_all_preds(func: &Function) -> HashMap<String, Vec<String>>
 ///   * **不可达块**的支配集只有它自己（旧实现在定点迭代后专门收敛成这个形状，
 ///     否则它每条出边都会被判成回边，重建凭空造 `while(1){}`）；
 ///   * 名字不在图里 ⇒ 一律 false（旧 `get()` 返回 None）。
+#[derive(Clone, Debug)]
 pub(crate) struct Dominators {
     names: Vec<String>,
     index: HashMap<String, usize>,
@@ -351,6 +352,9 @@ pub(super) fn duplicate_ssa_defs(func: &Function) -> Vec<String> {
 /// 本模块开头 `term_succs` / `collect_all_preds` 的注释早就写明「preds 会陈旧」,
 /// 但没人负责让它不陈旧 —— 现在有两个读取点就有一份真源。
 pub(super) fn refresh_cfg(func: &mut Function) {
+    // 显式失效：CFG 刚被改写或即将被规范化，旁路分析全部作废。
+    // 即使这里漏了，`analysis::cfg_fingerprint` 也会在下次读取时兜住。
+    super::invalidate_analysis(func);
     let preds = collect_all_preds(func);
     for bb in func.blocks.values_mut() {
         bb.succs = term_succs(&bb.term)

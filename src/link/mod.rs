@@ -1274,7 +1274,45 @@ fn inject_lto_section_from_bundle(
         }
     }
 
-    // 1. 从 bundle 提取所有 .dcc.lto 节并反序列化
+    // 1. WPA：只读 .dcc.lto 的**摘要表**，不反序列化任何函数体。
+    //    调用图 / jump function / 虚拟 clone 全部在这一步算完。
+    let mut summaries: Vec<crate::lto::LtoUnit> = Vec::new();
+    for obj in &bundle.objects {
+        for sec in &obj.sections {
+            if sec.name == ".dcc.lto" && !sec.data.is_empty() {
+                if let Ok(u) = lto_bitcode::deserialize_summaries(&sec.data) {
+                    summaries.push(u);
+                }
+            }
+        }
+    }
+    // 根 = 全局可见函数符号 + 标准入口。LOCAL 函数只能经调用图传递可达。
+    let mut roots: Vec<String> = vec!["main", "_start", "_init", "_fini", "call_init", "call_fini"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    for obj in &bundle.objects {
+        for sym in &obj.symbols {
+            if sym.ty == crate::codegen::shared::elf::STT_FUNC
+                && sym.bind != crate::codegen::shared::elf::STB_LOCAL
+                && !sym.name.is_empty()
+            {
+                roots.push(sym.name.clone());
+            }
+        }
+    }
+    let wpa = crate::lto::build_wpa(summaries);
+    let wpa_plan = crate::lto::plan(&wpa, &roots);
+    if verbose || std::env::var_os("DCC_LTO_WPA_DUMP").is_some() {
+        eprintln!(
+            "dcc-link: -r LTO WPA: live={} dead={} clones={}",
+            wpa_plan.live.len(),
+            wpa_plan.dead.len(),
+            wpa_plan.clones.len()
+        );
+    }
+
+    // 2. LTRANS：此时才反序列化函数体，且 pass 只处理 WPA 判活的那些函数。
     let mut bc_modules: Vec<lto_bitcode::BitcodeModule> = Vec::new();
     for obj in &bundle.objects {
         for sec in &obj.sections {
@@ -1292,8 +1330,13 @@ fn inject_lto_section_from_bundle(
         return;
     }
 
-    // 2. 运行跨 TU LTO 优化
-    let mut dead_fns = lto_bitcode::run_cross_tu_lto(&mut bc_modules);
+    let mut dead_fns = lto_bitcode::run_cross_tu_lto_with_plan(
+        &mut bc_modules,
+        &lto_bitcode::LtoConfig::default_opt(),
+        &wpa_plan,
+    );
+    // WPA 的 dead 结论只驱动 LTRANS 的 body 级 pass；这里**不**额外剥符号。
+    // 摘要调用图看不到间接调用/函数指针，把 dead 直接当符号删除会误删活函数。
 
     // 2b. 额外剥离不被引用的 LOCAL (static) 函数.
     //     DCE pass 只移除 .L / __dcc_local_ 前缀的函数,

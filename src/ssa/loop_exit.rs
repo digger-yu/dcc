@@ -9,9 +9,7 @@
 
 use std::collections::HashSet;
 
-use crate::ssa::cfg::{
-    compute_dominators, find_loop_body_multi, is_back_edge, term_succs, Dominators,
-};
+use crate::ssa::cfg::{find_loop_body_multi, is_back_edge, term_succs, Dominators};
 use crate::ssa::inline_temps::is_synthetic_temp_base;
 use crate::ssa::ir::{Function, Terminator};
 use crate::ssa::rebuild::{is_loop_exit_pure_return, is_pass_hint_inst};
@@ -630,7 +628,7 @@ pub(super) fn loop_exit_owner(
 ///
 /// 与聚合整体赋值同一政策：IR/重建表达不了的形状**整函数退出 SSA 往返**（不优化且正确）。
 pub fn has_multi_exit_cycle(func: &Function) -> bool {
-    let doms = compute_dominators(func);
+    let doms = crate::ssa::dominators(func);
     let mut headers: Vec<&String> = func.blocks.keys().collect();
     headers.sort();
     for header in headers {

@@ -334,7 +334,15 @@ fn build_aux_sections(cg: &mut Codegen, input: &CompileInput<'_>) {
                 (f.name.as_str(), sz, true)
             })
             .collect();
-        let summary_unit = crate::lto::build_unit(&opts.source_name, &funcs);
+        // 摘要现在带**调用边**：WPA 只看它就能建全程序调用图、判可达性与
+        // 生成虚拟 clone，不必先读回函数体。
+        let callees: Vec<(&str, Vec<String>)> = module
+            .functions
+            .iter()
+            .map(|f| (f.name.as_str(), crate::link::lto_bitcode::function_callees(f)))
+            .collect();
+        let summary_unit =
+            crate::lto::build_unit_with_ipa(&opts.source_name, &funcs, &callees, &[], &[]);
         let summary_data = crate::lto::serialize_summary(&summary_unit);
         if opts.verbose {
             eprintln!(

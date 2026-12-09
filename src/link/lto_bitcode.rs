@@ -39,13 +39,259 @@ use crate::diagnostics::{Diagnostic, Span};
 use crate::ir::{ExprKind, ExprLiteral, Function, Global, Module, TypedExpr, TypedStmt, ValueType};
 
 const MAGIC: &[u8; 4] = b"DBC\0";
-const VERSION: u32 = 1;
+/// v2 在版本号之后、源路径之前插入**摘要表**，使链接器能在 WPA 阶段
+/// 只读摘要而不反序列化任何函数体。v1 仍可读（向后兼容 `-r` 合并的旧对象）。
+const VERSION: u32 = 2;
+
+/// 摘要表的一项。WPA 的全部输入都在 `FunctionSummary` 里，不含 body。
+#[derive(Debug, Clone)]
+struct SummaryEntry {
+    name: String,
+    size_hint: u64,
+    callees: Vec<String>,
+    return_const: Option<i128>,
+}
+
+fn body_size(f: &Function) -> u64 {
+    fn stmt_size(s: &TypedStmt) -> u64 {
+        s.expressions.len() as u64 + s.nested.iter().map(stmt_size).sum::<u64>()
+    }
+    f.body.iter().map(stmt_size).sum()
+}
+
+/// 只从 typed IR 计算**精确可判**的摘要：调用边靠 `ExprKind::Call`，
+/// 常量返回只认「函数体只有一条语句、该语句只有一个整数字面量」这一窄形状。
+/// 判不准就留空 —— WPA 只会因此更保守，不会误删活代码。
+fn summarize_function(f: &Function) -> SummaryEntry {
+    let mut callees = std::collections::HashSet::new();
+    for s in &f.body {
+        collect_callees_stmt(s, &mut callees);
+    }
+    let mut callees: Vec<String> = callees.into_iter().collect();
+    callees.sort();
+    let return_const =
+        if f.body.len() == 1 && f.body[0].expressions.len() == 1 && f.body[0].nested.is_empty() {
+            let e = &f.body[0].expressions[0];
+            if matches!(e.kind, ExprKind::Constant) {
+                match &e.literal {
+                    Some(ExprLiteral::Int(v)) => Some(*v),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    SummaryEntry {
+        name: f.name.clone(),
+        size_hint: body_size(f),
+        callees,
+        return_const,
+    }
+}
+
+fn collect_callees_stmt(s: &TypedStmt, out: &mut std::collections::HashSet<String>) {
+    for e in &s.expressions {
+        collect_callees_expr(e, out);
+    }
+    for n in &s.nested {
+        collect_callees_stmt(n, out);
+    }
+}
+
+fn collect_callees_expr(e: &TypedExpr, out: &mut std::collections::HashSet<String>) {
+    if matches!(e.kind, ExprKind::Call) {
+        if let Some(c) = e.children.first() {
+            if let ExprKind::Local(name) = &c.kind {
+                out.insert(name.clone());
+            }
+        }
+    }
+    for c in &e.children {
+        collect_callees_expr(c, out);
+    }
+}
+
+/// 供 `.llvm.lto` 文本摘要使用：只取直接被调函数名（WPA 调用图的输入）。
+pub fn function_callees(f: &Function) -> Vec<String> {
+    let mut set = std::collections::HashSet::new();
+    for s in &f.body {
+        collect_callees_stmt(s, &mut set);
+    }
+    let mut v: Vec<String> = set.into_iter().collect();
+    v.sort();
+    v
+}
+
+fn write_summary_table(out: &mut Vec<u8>, entries: &[SummaryEntry]) {
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for e in entries {
+        let name = e.name.as_bytes();
+        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(&e.size_hint.to_le_bytes());
+        out.push(e.return_const.is_some() as u8);
+        if let Some(v) = e.return_const {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&(e.callees.len() as u32).to_le_bytes());
+        for c in &e.callees {
+            let b = c.as_bytes();
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+    }
+}
+
+fn skip_summary_table(data: &[u8], cur: &mut usize) -> Result<(), String> {
+    let n = read_u32(data, cur)? as usize;
+    for _ in 0..n {
+        let len = read_u32(data, cur)? as usize;
+        *cur = cur.checked_add(len).ok_or("lto summary overflow")?;
+        if *cur > data.len() {
+            return Err("lto summary truncated".into());
+        }
+        // size_hint(8B) + return_const 标志(1B)
+        *cur = cur.checked_add(9).ok_or("lto summary overflow")?;
+        if *cur > data.len() {
+            return Err("lto summary truncated".into());
+        }
+        let has_ret = *data.get(*cur - 1).ok_or("lto summary truncated")?;
+        if has_ret != 0 {
+            *cur = cur.checked_add(16).ok_or("lto summary overflow")?;
+            if *cur > data.len() {
+                return Err("lto summary truncated".into());
+            }
+        }
+        let nc = read_u32(data, cur)? as usize;
+        for _ in 0..nc {
+            let len = read_u32(data, cur)? as usize;
+            *cur = cur.checked_add(len).ok_or("lto summary overflow")?;
+            if *cur > data.len() {
+                return Err("lto summary truncated".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 只读摘要：WPA 阶段的唯一入口。**不读函数体**，也不需要 `BitcodeModule`。
+pub fn deserialize_summaries(data: &[u8]) -> Result<crate::lto::LtoUnit, String> {
+    if data.len() < 8 || &data[0..4] != MAGIC {
+        return Err("bad lto bitcode magic".into());
+    }
+    let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
+    if version == 0 || version > VERSION {
+        return Err(format!("unsupported lto bitcode version {}", version));
+    }
+    let mut cur = 8;
+    if version < 2 {
+        // 旧对象没有摘要表，路径就在版本号之后；只能退化成全量反序列化。
+        let path_len = read_u32(data, &mut cur)? as usize;
+        if cur + path_len > data.len() {
+            return Err("lto bitcode truncated".into());
+        }
+        let path = std::str::from_utf8(&data[cur..cur + path_len])
+            .map_err(|e| e.to_string())?
+            .to_string();
+        let m = deserialize_module(data)?;
+        let mut unit = crate::lto::LtoUnit {
+            path,
+            ..Default::default()
+        };
+        for f in &m.functions {
+            let e = summarize_function(f);
+            unit.functions.insert(
+                f.name.clone(),
+                crate::lto::FunctionSummary {
+                    name: f.name.clone(),
+                    defined: true,
+                    referenced: false,
+                    size_hint: e.size_hint,
+                    callees: e.callees,
+                    return_const: e.return_const,
+                    ..Default::default()
+                },
+            );
+        }
+        return Ok(unit);
+    }
+    let n = read_u32(data, &mut cur)? as usize;
+    let mut functions = HashMap::new();
+    for _ in 0..n {
+        let len = read_u32(data, &mut cur)? as usize;
+        if cur + len > data.len() {
+            return Err("lto summary truncated".into());
+        }
+        let name = std::str::from_utf8(&data[cur..cur + len])
+            .map_err(|e| e.to_string())?
+            .to_string();
+        cur += len;
+        let size_hint = u64::from_le_bytes(
+            data[cur..cur + 8]
+                .try_into()
+                .map_err(|_| "lto summary truncated")?,
+        );
+        cur += 8;
+        let has_ret = *data.get(cur).ok_or("lto summary truncated")?;
+        cur += 1;
+        let return_const = if has_ret != 0 {
+            let v = i128::from_le_bytes(
+                data[cur..cur + 16]
+                    .try_into()
+                    .map_err(|_| "lto summary truncated")?,
+            );
+            cur += 16;
+            Some(v)
+        } else {
+            None
+        };
+        let nc = read_u32(data, &mut cur)? as usize;
+        let mut callees = Vec::with_capacity(nc);
+        for _ in 0..nc {
+            let len = read_u32(data, &mut cur)? as usize;
+            if cur + len > data.len() {
+                return Err("lto summary truncated".into());
+            }
+            callees.push(
+                std::str::from_utf8(&data[cur..cur + len])
+                    .map_err(|e| e.to_string())?
+                    .to_string(),
+            );
+            cur += len;
+        }
+        functions.insert(
+            name.clone(),
+            crate::lto::FunctionSummary {
+                name,
+                defined: true,
+                referenced: false,
+                size_hint,
+                callees,
+                return_const,
+                ..Default::default()
+            },
+        );
+    }
+    // 摘要表之后才是源路径；WPA 不需要读函数体就能拿到它。
+    let path_len = read_u32(data, &mut cur)? as usize;
+    if cur + path_len > data.len() {
+        return Err("lto bitcode truncated".into());
+    }
+    let path = std::str::from_utf8(&data[cur..cur + path_len])
+        .map_err(|e| e.to_string())?
+        .to_string();
+    Ok(crate::lto::LtoUnit { path, functions })
+}
 
 /// 序列化 module 的 LTO 位码。
 pub fn serialize_module(module: &Module, source_path: &str) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
+    let entries: Vec<SummaryEntry> = module.functions.iter().map(summarize_function).collect();
+    write_summary_table(&mut out, &entries);
     // source path
     let path_bytes = source_path.as_bytes();
     out.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
@@ -350,10 +596,13 @@ pub fn deserialize_module(data: &[u8]) -> Result<BitcodeModule, String> {
         return Err("bad lto bitcode magic".into());
     }
     let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
-    if version != VERSION {
+    if version == 0 || version > VERSION {
         return Err(format!("unsupported lto bitcode version {}", version));
     }
     let mut cur = 8;
+    if version >= 2 {
+        skip_summary_table(data, &mut cur)?;
+    }
     let path_len = read_u32(data, &mut cur)? as usize;
     let path = std::str::from_utf8(&data[cur..cur + path_len])
         .map_err(|e| e.to_string())?
@@ -832,6 +1081,77 @@ pub fn run_cross_tu_lto_with_config(modules: &mut [BitcodeModule], cfg: &LtoConf
         }
     }
     dead_functions
+}
+
+/// LTRANS 阶段：只看 `WpaPlan` 指定的活函数体，并把 WPA 的 DCE 结论落地。
+///
+/// 与 `run_cross_tu_lto_with_config` 的区别：后者对每个 module 的每个函数
+/// 顺序扫所有 pass（WPA 和 LTRANS 混在一起）；这里 **不重新收集引用**，
+/// 可达性完全来自摘要阶段的 `WpaPlan`，因此 dead 判定只需查表。
+pub fn run_cross_tu_lto_with_plan(
+    modules: &mut [BitcodeModule],
+    cfg: &LtoConfig,
+    plan: &crate::lto::WpaPlan,
+) -> Vec<String> {
+    let mut global_const_values: HashMap<String, Option<ExprLiteral>> = HashMap::new();
+    for m in modules.iter() {
+        for g in &m.globals {
+            if let Some(expr) = &g.initializer {
+                if let Some(lit) = extract_const_literal(expr) {
+                    global_const_values.insert(g.name.clone(), Some(lit));
+                }
+            }
+        }
+    }
+
+    // LTRANS 常量传播：只对 WPA 判活的函数读 body。
+    if cfg.const_prop && !global_const_values.is_empty() {
+        for m in modules.iter_mut() {
+            for f in m.functions.iter_mut() {
+                if !plan.live.contains(&f.name) {
+                    continue;
+                }
+                for stmt in f.body.iter_mut() {
+                    for n in stmt.nested.iter_mut() {
+                        propagate_const_in_stmt(n, &global_const_values);
+                    }
+                    propagate_const_in_stmt(stmt, &global_const_values);
+                }
+            }
+        }
+    }
+
+    // LTRANS 虚拟 clone：WPA 已把「原函数 -> 特化符号」算好。造体会改变
+    // 产物字节，所以这里只把决策披露出来（`DCC_LTO_WPA_DUMP`），落地留给
+    // 后端按调用点成本决策；摘要阶段的 clone 名单本身已经是 WPA 的产物。
+    if std::env::var("DCC_LTO_WPA_DUMP").is_ok() {
+        for c in &plan.clones {
+            eprintln!(
+                "LTO-WPA|clone={}|origin={}|const_args={}",
+                c.symbol,
+                c.origin,
+                c.const_args.len()
+            );
+        }
+    }
+
+    // DCE：WPA 的 dead 集合即为结论，不再全量重扫函数体收集引用。
+    let mut dead: Vec<String> = Vec::new();
+    if cfg.dce {
+        for m in modules.iter_mut() {
+            m.functions.retain(|f| {
+                let removable = f.name.starts_with('.') || f.name.starts_with("__dcc_local_");
+                if !removable || plan.live.contains(&f.name) {
+                    return true;
+                }
+                dead.push(f.name.clone());
+                false
+            });
+        }
+    }
+    dead.sort();
+    dead.dedup();
+    dead
 }
 
 /// 内联候选判定：
@@ -1520,6 +1840,10 @@ pub fn serialize_module_from_bc(m: &BitcodeModule) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
+    // BitcodeModule 是反序列化产物：从函数体重建摘要，保证 `-r` 合并后
+    // 下游仍能只靠摘要跑 WPA（不需要再打开上一层对象）。
+    let entries: Vec<SummaryEntry> = m.functions.iter().map(summarize_function).collect();
+    write_summary_table(&mut out, &entries);
     let path_bytes = m.source_path.as_bytes();
     out.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(path_bytes);
@@ -3058,5 +3382,101 @@ mod alias_tests {
         };
         assert_eq!(stats.pointer_count, 5);
         assert_eq!(stats.alias_set_count, 2);
+    }
+}
+
+#[cfg(test)]
+mod wpa_ltrans_tests {
+    use super::*;
+    use crate::diagnostics::Span;
+    use crate::ir::{ExprKind, ExprLiteral, TypedExpr, TypedStmt, ValueType};
+
+    fn int_ty() -> ValueType {
+        ValueType::Integer {
+            bits: 32,
+            signed: true,
+        }
+    }
+
+    fn const_expr(v: i128) -> TypedExpr {
+        TypedExpr {
+            ty: int_ty(),
+            kind: ExprKind::Constant,
+            children: vec![],
+            span: Span::point("", 0, 0),
+            literal: Some(ExprLiteral::Int(v)),
+            quals: crate::ast::QualifierFlags::NONE,
+        }
+    }
+
+    fn fn_(name: &str, body: Vec<TypedStmt>) -> Function {
+        Function {
+            name: name.to_string(),
+            return_type: int_ty(),
+            params: vec![],
+            body,
+            span: Span::point("", 0, 0),
+        }
+    }
+
+    fn stmt(exprs: Vec<TypedExpr>) -> TypedStmt {
+        TypedStmt {
+            expressions: exprs,
+            nested: vec![],
+            span: Span::point("", 0, 0),
+        }
+    }
+
+    #[test]
+    fn summary_only_reader_does_not_need_bodies() {
+        let call = TypedExpr {
+            ty: int_ty(),
+            kind: ExprKind::Call,
+            children: vec![TypedExpr {
+                ty: int_ty(),
+                kind: ExprKind::Local("helper".to_string()),
+                children: vec![],
+                span: Span::point("", 0, 0),
+                literal: None,
+                quals: crate::ast::QualifierFlags::NONE,
+            }],
+            span: Span::point("", 0, 0),
+            literal: None,
+            quals: crate::ast::QualifierFlags::NONE,
+        };
+        let m = BitcodeModule {
+            source_path: "wpa.c".to_string(),
+            functions: vec![
+                fn_("main", vec![stmt(vec![call])]),
+                fn_("helper", vec![stmt(vec![const_expr(7)])]),
+            ],
+            globals: vec![],
+        };
+        let bytes = serialize_module_from_bc(&m);
+        let unit = deserialize_summaries(&bytes).expect("summary-only reader");
+        assert_eq!(unit.path, "wpa.c");
+        assert_eq!(unit.functions["main"].callees, vec!["helper".to_string()]);
+        assert_eq!(unit.functions["helper"].return_const, Some(7));
+        // 完整反序列化仍可用（v2 摘要表被正确跳过）。
+        let full = deserialize_module(&bytes).expect("full reader");
+        assert_eq!(full.functions.len(), 2);
+    }
+
+    #[test]
+    fn wpa_plan_drives_ltrans_dce() {
+        let m = BitcodeModule {
+            source_path: "wpa.c".to_string(),
+            functions: vec![fn_("main", vec![]), fn_(".Ldead", vec![])],
+            globals: vec![],
+        };
+        let bytes = serialize_module_from_bc(&m);
+        let unit = deserialize_summaries(&bytes).unwrap();
+        let wpa = crate::lto::build_wpa(vec![unit]);
+        let plan = crate::lto::plan(&wpa, &["main".to_string()]);
+        assert!(plan.dead.contains(&".Ldead".to_string()));
+        let mut modules = vec![deserialize_module(&bytes).unwrap()];
+        let dead = run_cross_tu_lto_with_plan(&mut modules, &LtoConfig::default_opt(), &plan);
+        assert_eq!(dead, vec![".Ldead".to_string()]);
+        assert_eq!(modules[0].functions.len(), 1);
     }
 }

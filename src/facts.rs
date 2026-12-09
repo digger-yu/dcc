@@ -187,6 +187,8 @@ impl ModuleFacts {
         self.dirty.insert(key.to_string());
         // 函数体变了，模块级不动点摘要也不再可信。
         self.modref = None;
+        // 与 pass 管理器的脏位闸联动：一次 mark_dirty = 一次 IR 版本前进。
+        crate::pass_probe::bump_facts_epoch();
     }
 
     /// 无法报告改写函数名的 pass ⇒ 保守地把**全部**函数标脏。
@@ -199,6 +201,7 @@ impl ModuleFacts {
         self.dirty.extend(self.funcs.keys().cloned());
         self.funcs.clear();
         self.modref = None;
+        crate::pass_probe::bump_facts_epoch();
     }
 
     /// 记录 `ipa_modref` 的摘要。epoch 取当前 generation。

@@ -51,6 +51,7 @@ pub mod linker_script;
 pub mod location;
 pub mod loop_opt;
 pub mod lto;
+mod macro_tokens;
 pub mod memory_report;
 pub mod mmap_io;
 pub mod node_pool;

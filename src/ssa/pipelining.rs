@@ -1065,7 +1065,7 @@ fn is_nested_in_other_loop(func: &Function, header: &str, doms: &Dominators) -> 
 /// 三条前置全部在这里把关：单 latch 自然循环、区域是直线链（⇒不嵌套）、
 /// 编译期已知 trip count 且归纳变量是线性 `+1`。
 pub fn classify_loop(func: &Function, header: &str) -> Result<PipelinedLoop, &'static str> {
-    let doms = crate::ssa::compute_dominators(func);
+    let doms = crate::ssa::dominators(func);
     let bb = func.blocks.get(header).ok_or("块不存在")?;
     if bb.phis.is_empty() {
         return Err("头块没有 phi：不是循环携带形式的环");
@@ -1391,7 +1391,7 @@ mod shape_tests {
     /// 「有 phi」—— 循环出口 phi 同样让块带 phi）。
     fn classify_any(f: &Function) -> Result<PipelinedLoop, Vec<(String, &'static str)>> {
         let mut errs = Vec::new();
-        let doms = crate::ssa::compute_dominators(f);
+        let doms = crate::ssa::dominators(f);
         for name in crate::ssa::ordered_block_names(f) {
             if f.blocks[&name].phis.is_empty() || !is_loop_header(f, &name, &doms) {
                 continue;
@@ -2684,7 +2684,7 @@ pub(super) fn is_loop_header(func: &Function, header: &str, doms: &Dominators) -
 /// 函数里所有可流水循环的计划（按块名序遍历，保证可复现）。
 pub fn plans_for(func: &Function, res: &Resources) -> Vec<PipelinePlan> {
     let mut out = Vec::new();
-    let doms = crate::ssa::compute_dominators(func);
+    let doms = crate::ssa::dominators(func);
     for name in crate::ssa::ordered_block_names(func) {
         if func.blocks[&name].phis.is_empty() || !is_loop_header(func, &name, &doms) {
             continue;
@@ -2703,7 +2703,7 @@ pub fn plans_for(func: &Function, res: &Resources) -> Vec<PipelinePlan> {
 /// 全部是这个入口给出的原因定位的。
 pub fn rejections(func: &Function, res: &Resources) -> Vec<(String, &'static str)> {
     let mut out = Vec::new();
-    let doms = crate::ssa::compute_dominators(func);
+    let doms = crate::ssa::dominators(func);
     for name in crate::ssa::ordered_block_names(func) {
         if func.blocks[&name].phis.is_empty() || !is_loop_header(func, &name, &doms) {
             continue;
@@ -2805,7 +2805,7 @@ mod gate_tests {
                 .into_iter()
                 .map(|p| p.lp.header.clone())
                 .collect();
-            let doms = crate::ssa::compute_dominators(&f);
+            let doms = crate::ssa::dominators(&f);
             for b in crate::ssa::ordered_block_names(&f) {
                 if f.blocks[&b].phis.is_empty() || !is_loop_header(&f, &b, &doms) {
                     continue;

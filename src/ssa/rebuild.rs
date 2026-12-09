@@ -12,8 +12,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::{Block, BlockItem, Case, Decl, Expr, Stmt, Type};
 
 use crate::ssa::cfg::{
-    compute_dominators, compute_ipdoms, is_back_edge, is_cycle_entry, ordered_block_names,
-    predecessor_counts, Dominators,
+    is_back_edge, is_cycle_entry, ordered_block_names, predecessor_counts, Dominators,
 };
 use crate::ssa::expr_rebuild::{inst_to_expr_resolved, resolve_operand};
 use crate::ssa::inline_temps::{
@@ -354,11 +353,12 @@ pub fn rebuild_block(func: &Function) -> Block {
     let doms = if flat {
         Dominators::empty()
     } else {
-        compute_dominators(func)
+        crate::ssa::dominators(func)
     };
     // 后支配者同样算一次就够（见 `RebuildCtx::ipdom`）。平面化通道不读它，给空表
     // 以免白付一次 O(B·E)。
-    let ipdom: HashMap<String, String> = if flat { HashMap::new() } else { compute_ipdoms(func) };
+    let ipdom: HashMap<String, String> =
+        if flat { HashMap::new() } else { crate::ssa::ipdoms(func) };
     let mut cx = RebuildCtx {
         func,
         doms: &doms,

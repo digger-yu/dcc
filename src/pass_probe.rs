@@ -16,12 +16,13 @@
 // 输出（stderr，一行一个 pass，按耗时降序）：
 //   PASSSTAT|level=2|pass=fold_constants|calls=1|hits=1|hit_pct=100.0|ms=12.345|hit_ms=12.345|miss_ms=0.000
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::ast::{Block, BlockItem, Decl, Expr, Stmt};
+use crate::ast::{Block, BlockItem, Decl, Expr, Program, Stmt};
 use crate::ir::Module;
 
 #[derive(Default, Clone, Copy)]
@@ -44,12 +45,21 @@ fn enabled() -> bool {
     })
 }
 
-/// 每个模块的优化入口调一次：记下 -O 档、清空上一模块的累计。
-pub(crate) fn begin(level: u8) {
+/// stats 与 ledger 任一打开就走计时路径；两者都关时每个调用点仍只有
+/// 两次 `OnceLock`/`Cell` 读加分支，不进产物字节。
+fn tracking() -> bool {
+    enabled() || ledger_enabled()
+}
+
+/// 每个模块的优化入口调一次：记下 -O 档、清空上一模块的累计，
+/// 并用**当前真树**复位 pass 管理器的 gate 读数（循环/内建调用存在性）。
+/// ledger 与 stats 独立开关：即使 `DCC_PASS_STATS` 关着，`DCC_PASS_LEDGER` 仍可单独用。
+pub(crate) fn begin(level: u8, prog: &Program) {
+    LEVEL.store(level, Ordering::Relaxed);
+    MANAGER.with(|m| m.borrow_mut().reset(level, prog));
     if !enabled() {
         return;
     }
-    LEVEL.store(level, Ordering::Relaxed);
     STATS.lock().unwrap().clear();
 }
 
@@ -64,9 +74,337 @@ fn record(name: &'static str, hit: bool, ns: u128) {
     }
 }
 
+// ─────────────────────────── Pass 管理器 ───────────────────────────
+//
+// `probe`/`probe_fn` 只解决「这个 pass 花了多久、改没改」。但一个 pass 还需要三件
+// 与时序强相关的东西，散落在 opt.rs 的各个 `if` 里容易写漏：
+//   * **gate**：本模块是否值得跑（事实判据 / 上游是否命中）；
+//   * **独立 dump 名**：`DCC_DUMP_PASS` 用的名字可以与 stats 名不同（同一 pass 的
+//     多次调用用 `#N` 区分 stats，dump 却共用一个名字）；
+//   * **脏位联动**：IR 自上次运行以来没变过 ⇒ 不必再跑。
+// 这里把三者收进一张静态表 + 一个 per-TU 管理器，调用点只查 `gate(name)`，
+// 命中后再照旧 `probe`。`DCC_PASS_LEDGER=1` 在退出时打印每个 pass 的
+// 「跑/没跑 + 原因 + 耗时」，与 `DCC_PASS_STATS` 正交（后者只管真跑了的时间）。
+
+/// gate 的读数。每个 pass 只应看**精确可判**的位；不精确的判据宁可不进这里。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GateEnv {
+    pub(crate) level: u8,
+    pub(crate) has_loop: bool,
+    pub(crate) has_builtin_constant_p: bool,
+    /// 事实集版本号：任何 `Invalidates` pass 跑完都会 +1。
+    pub(crate) facts_epoch: u64,
+}
+
+pub(crate) type GateFn = fn(&GateEnv, &HashSet<&'static str>) -> bool;
+
+/// 一个 pass 的静态描述。`min_level` 与 `gate` 都是「运行条件」，
+/// `dump` 是独立于 stats 键的 dump 名。
+#[derive(Clone, Copy)]
+pub(crate) struct PassDef {
+    pub(crate) name: &'static str,
+    pub(crate) dump: &'static str,
+    pub(crate) min_level: u8,
+    pub(crate) gate: GateFn,
+}
+
+fn gate_always(_: &GateEnv, _: &HashSet<&'static str>) -> bool {
+    true
+}
+fn gate_has_loop(e: &GateEnv, _: &HashSet<&'static str>) -> bool {
+    e.has_loop
+}
+fn gate_has_builtin_constant_p(e: &GateEnv, _: &HashSet<&'static str>) -> bool {
+    e.has_builtin_constant_p
+}
+/// 脏位闸：IR 自上次缓存失效以来没变过就不跑。与 `opt.rs` 已有的
+/// `unreach_dirty` 位并用——前者管「事实集版本」，后者管「具体语句形状」。
+fn gate_dirty(e: &GateEnv, _: &HashSet<&'static str>) -> bool {
+    // 事实集为 1 表示刚建好、尚无 pass 改写；真正的「脏」是 epoch 前进过。
+    e.facts_epoch > 1
+}
+
+/// 静态 pass 表。名字与 `opt.rs` 的 `facts::run_pass("…")` 调用点一一对应；
+/// 未登记的名字走默认描述（永远运行、dump 名 = stats 名），所以加表不会改变
+/// 任何未登记 pass 的行为。`#N` 后缀只在查表时剥掉（`facts::pass_policy` 同口径）。
+pub(crate) static PASS_DEFS: &[PassDef] = &[
+    PassDef {
+        name: "fold_compare_identities",
+        dump: "fold_compare_identities",
+        min_level: 0,
+        gate: gate_always,
+    },
+    PassDef {
+        name: "fold_const_return_calls",
+        dump: "fold_const_return_calls",
+        min_level: 1,
+        gate: gate_always,
+    },
+    PassDef {
+        name: "printf_return_value",
+        dump: "printf_return_value",
+        min_level: 1,
+        gate: gate_always,
+    },
+    PassDef {
+        name: "propagate_function_pointer_locals",
+        dump: "propagate_function_pointer_locals",
+        min_level: 1,
+        gate: gate_always,
+    },
+    PassDef {
+        name: "function_inline",
+        dump: "function_inline",
+        min_level: 0,
+        gate: gate_always,
+    },
+    PassDef {
+        name: "fold_asm_immediate_consts",
+        dump: "fold_asm_immediate_consts",
+        min_level: 0,
+        gate: gate_always,
+    },
+    PassDef {
+        name: "drop_unused_static_inline_defs",
+        dump: "drop_unused_static_inline_defs",
+        min_level: 0,
+        gate: gate_always,
+    },
+    PassDef {
+        name: "ipa_modref",
+        dump: "ipa_modref",
+        min_level: 1,
+        gate: gate_has_builtin_constant_p,
+    },
+    PassDef {
+        name: "loop_opt",
+        dump: "loop_opt",
+        min_level: 1,
+        gate: gate_has_loop,
+    },
+    PassDef {
+        name: "propagate_const_locals_in_conditions",
+        dump: "propagate_const_locals_in_conditions",
+        min_level: 1,
+        gate: gate_always,
+    },
+    PassDef {
+        name: "bit_ccp",
+        dump: "bit_ccp",
+        min_level: 1,
+        gate: gate_always,
+    },
+    PassDef {
+        name: "eliminate_unreachable",
+        dump: "eliminate_unreachable",
+        min_level: 1,
+        gate: gate_dirty,
+    },
+    PassDef {
+        name: "fold_nonnull_aggregate_conditions",
+        dump: "fold_nonnull_aggregate_conditions",
+        min_level: 1,
+        gate: gate_always,
+    },
+    PassDef {
+        name: "fold_aggregate_value_conditions",
+        dump: "fold_aggregate_value_conditions",
+        min_level: 1,
+        gate: gate_always,
+    },
+    PassDef {
+        name: "propagate_const_stores_forward",
+        dump: "propagate_const_stores_forward",
+        min_level: 1,
+        gate: gate_always,
+    },
+    PassDef {
+        name: "run_ssa_passes",
+        dump: "run_ssa_passes",
+        min_level: 1,
+        gate: gate_always,
+    },
+];
+
+pub(crate) fn pass_def(name: &str) -> Option<&'static PassDef> {
+    let base = name.split('#').next().unwrap_or(name);
+    PASS_DEFS.iter().find(|d| d.name == base)
+}
+
+/// 没登记的 pass 用这个默认描述；不能返回引用到临时值，所以调用点统一走
+/// [`def_for`] 拿一份拷贝。
+pub(crate) fn def_for(name: &'static str) -> PassDef {
+    pass_def(name).copied().unwrap_or(PassDef {
+        name,
+        dump: name,
+        min_level: 0,
+        gate: gate_always,
+    })
+}
+
+/// `DCC_DUMP_PASS` 的别名解析：同一个 stats 名（`x#3`）共用 dump 名。
+pub(crate) fn dump_name(name: &str) -> &str {
+    pass_def(name).map(|d| d.dump).unwrap_or(name)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SkipReason {
+    Ran,
+    OptSkip,
+    Level,
+    Gate,
+    DirtyClean,
+}
+
+#[derive(Clone, Debug)]
+struct PassRecord {
+    name: &'static str,
+    dump: &'static str,
+    reason: SkipReason,
+    ns: u128,
+}
+
+#[derive(Default)]
+struct PassManager {
+    env: GateEnv,
+    /// 已经真正跑过且报告改动的 pass。gate 用它做「上游命中」判据。
+    changed: HashSet<&'static str>,
+    ledger: Vec<PassRecord>,
+}
+
+impl PassManager {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn reset(&mut self, level: u8, prog: &Program) {
+        self.env = GateEnv {
+            level,
+            has_loop: crate::facts::any_func_has_loop(prog),
+            has_builtin_constant_p: crate::facts::any_func_has_builtin_constant_p(prog),
+            facts_epoch: 1,
+        };
+        self.changed.clear();
+        self.ledger.clear();
+    }
+
+    /// 由 `facts::post_pass` 在 `Invalidates` 后调用：推进事实版本，使
+    /// `gate_dirty` 能区分「自上次以来 IR 变过」。
+    fn bump_facts_epoch(&mut self) {
+        self.env.facts_epoch = self.env.facts_epoch.wrapping_add(1);
+    }
+
+    fn decide(&mut self, name: &'static str) -> SkipReason {
+        let def = def_for(name);
+        let reason = if opt_skip(name) {
+            SkipReason::OptSkip
+        } else if def.min_level > self.env.level {
+            SkipReason::Level
+        } else if !(def.gate)(&self.env, &self.changed) {
+            // 区分「事实门」与「脏位门」：两者在 ledger 里要能分别计数。
+            if (def.gate as *const ()) == (gate_dirty as *const ()) {
+                SkipReason::DirtyClean
+            } else {
+                SkipReason::Gate
+            }
+        } else {
+            SkipReason::Ran
+        };
+        self.ledger.push(PassRecord {
+            name: def.name,
+            dump: def.dump,
+            reason,
+            ns: 0,
+        });
+        reason
+    }
+
+    fn finish(&mut self, name: &'static str, hit: bool, ns: u128) {
+        if hit {
+            let base = name.split('#').next().unwrap_or(name);
+            if let Some(slot) = PASS_DEFS.iter().find(|d| d.name == base) {
+                self.changed.insert(slot.name);
+            }
+        }
+        if let Some(rec) = self
+            .ledger
+            .iter_mut()
+            .rev()
+            .find(|r| r.name == def_for(name).name)
+        {
+            rec.ns += ns;
+        }
+    }
+}
+
+fn opt_skip(name: &str) -> bool {
+    static SKIP: OnceLock<HashSet<String>> = OnceLock::new();
+    SKIP.get_or_init(|| {
+        std::env::var("DCC_OPT_SKIP")
+            .map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+    .contains(name)
+}
+
+thread_local! {
+    static MANAGER: RefCell<PassManager> = RefCell::new(PassManager::new());
+    static LEDGER_ENABLED: OnceLock<bool> = const { OnceLock::new() };
+}
+
+fn ledger_enabled() -> bool {
+    LEDGER_ENABLED.with(|v| {
+        *v.get_or_init(|| {
+            std::env::var("DCC_PASS_LEDGER")
+                .map(|v| v != "0" && !v.is_empty())
+                .unwrap_or(false)
+        })
+    })
+}
+
+/// 查询 gate；返回 `false` 时调用点必须跳过 pass。`name` 用 `'static`
+/// 是因为它同时是 stats 键与 ledger 键（与 `probe` 的口径一致）。
+pub(crate) fn gate(name: &'static str) -> bool {
+    MANAGER.with(|m| m.borrow_mut().decide(name) == SkipReason::Ran)
+}
+
+/// pass 真正跑完后登记时间/命中。由 [`probe`] / [`probe_fn`] 自动调用。
+fn finish(name: &'static str, hit: bool, ns: u128) {
+    MANAGER.with(|m| m.borrow_mut().finish(name, hit, ns));
+}
+
+/// 由 `facts::post_pass` 在 `Invalidates` 后推进脏位版本。
+pub(crate) fn bump_facts_epoch() {
+    MANAGER.with(|m| m.borrow_mut().bump_facts_epoch());
+}
+
+fn ledger_flush() {
+    if !ledger_enabled() {
+        return;
+    }
+    MANAGER.with(|m| {
+        let m = m.borrow();
+        for r in &m.ledger {
+            eprintln!(
+                "PASSLEDGER|pass={}|dump={}|ran={}|reason={:?}|ms={:.3}",
+                r.name,
+                r.dump,
+                r.reason == SkipReason::Ran,
+                r.reason,
+                r.ns as f64 / 1e6
+            );
+        }
+    });
+}
+
 /// 模块级 pass：前后各算一次结构指纹，指纹变化即「命中」。
 pub(crate) fn probe<T>(name: &'static str, m: &mut Module, f: impl FnOnce(&mut Module) -> T) -> T {
-    if !enabled() {
+    if !tracking() {
         return f(m);
     }
     let before = fp_module(m);
@@ -75,6 +413,7 @@ pub(crate) fn probe<T>(name: &'static str, m: &mut Module, f: impl FnOnce(&mut M
     let ns = t0.elapsed().as_nanos();
     let after = fp_module(m);
     record(name, before != after, ns);
+    finish(name, before != after, ns);
     r
 }
 
@@ -95,13 +434,15 @@ impl Hit for () {
 
 /// 函数级 pass：时间照测；返回值是 `bool` 时顺带记命中，其余类型只记时间。
 pub(crate) fn probe_fn<R: Hit>(name: &'static str, f: impl FnOnce() -> R) -> R {
-    if !enabled() {
+    if !tracking() {
         return f();
     }
     let t0 = std::time::Instant::now();
     let r = f();
     let ns = t0.elapsed().as_nanos();
-    record(name, r.hit().unwrap_or(false), ns);
+    let hit = r.hit().unwrap_or(false);
+    record(name, hit, ns);
+    finish(name, hit, ns);
     r
 }
 
@@ -134,8 +475,9 @@ pub(crate) fn span(name: &'static str) -> Option<Span> {
     })
 }
 
-/// 打印本模块的体检表并清空。
+/// 打印本模块的体检表并清空（stats 与 ledger 各自按开关打印）。
 pub(crate) fn flush(tag: &str) {
+    ledger_flush();
     if !enabled() {
         return;
     }
@@ -375,4 +717,64 @@ fn mix_disc<T>(h: &mut u64, v: &T) {
     let mut dh = std::collections::hash_map::DefaultHasher::new();
     std::mem::discriminant(v).hash(&mut dh);
     mix(h, dh.finish());
+}
+
+#[cfg(test)]
+mod manager_tests {
+    use super::*;
+
+    fn prog(src: &str) -> Program {
+        let (p, diags) = crate::parser::parse(src.as_bytes(), "<pass-probe-test>");
+        assert!(diags
+            .iter()
+            .all(|d| d.sev != crate::diagnostics::Severity::Error));
+        p
+    }
+
+    #[test]
+    fn pass_def_strips_hash_suffix() {
+        assert_eq!(
+            dump_name("propagate_const_locals_in_conditions#3"),
+            "propagate_const_locals_in_conditions"
+        );
+        assert_eq!(dump_name("unregistered"), "unregistered");
+        assert_eq!(def_for("loop_opt").min_level, 1);
+    }
+
+    #[test]
+    fn gate_reads_module_facts_and_level() {
+        let p = prog("int f(int x){ return x + 1; }");
+        begin(1, &p);
+        assert!(!gate("loop_opt"), "无循环模块应跳过 loop_opt");
+        assert!(!gate("ipa_modref"), "无 __builtin_constant_p 应跳过 ipa_modref");
+        assert!(gate("bit_ccp"), "已登记且无门控的 pass 应运行");
+
+        let p2 = prog("int f(int x){ int i=0; while(i<x) i++; return i; }");
+        begin(1, &p2);
+        assert!(gate("loop_opt"), "有循环模块应运行 loop_opt");
+        // -O0 下 level 门生效
+        begin(0, &p2);
+        assert!(!gate("loop_opt"), "-O0 应被 min_level 拦下");
+    }
+
+    #[test]
+    fn gate_tracks_facts_epoch_for_dirty_linkage() {
+        let p = prog("int f(void){ return 0; }");
+        begin(1, &p);
+        // 事实集刚建好（epoch=1）⇒ 尚未变脏
+        assert!(!gate("eliminate_unreachable"));
+        // 一个 Invalidates pass 跑完 ⇒ 脏位前进
+        bump_facts_epoch();
+        assert!(gate("eliminate_unreachable"));
+    }
+
+    #[test]
+    fn finish_records_upstream_change() {
+        let p = prog("int f(void){ return 0; }");
+        begin(1, &p);
+        finish("function_inline", false, 0);
+        MANAGER.with(|m| assert!(!m.borrow().changed.contains("function_inline")));
+        finish("function_inline", true, 0);
+        MANAGER.with(|m| assert!(m.borrow().changed.contains("function_inline")));
+    }
 }

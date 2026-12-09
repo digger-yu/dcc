@@ -172,7 +172,7 @@ pub fn run_pipelining(func: &mut Function) -> bool {
     // 它们送进闸门，白算一遍支配集并制造「没有回边」的噪声拒因。无 phi 的函数
     // 在这里提前结束，不必为这条筛选付一次支配集计算。
     if !headers.is_empty() {
-        let doms = crate::ssa::compute_dominators(func);
+        let doms = crate::ssa::dominators(func);
         headers.retain(|h| crate::ssa::pipelining::is_loop_header(func, h, &doms));
     }
     let mut changed = false;
@@ -1796,7 +1796,7 @@ fn value_range_propagation_with_ranges(
     let mut phi_bases: HashSet<String> = HashSet::new();
     let mut phi_incoming: HashMap<String, Vec<String>> = HashMap::new();
     let mut phi_steps: HashMap<String, i128> = HashMap::new();
-    let doms = crate::ssa::cfg::compute_dominators(func);
+    let doms = crate::ssa::dominators(func);
     for bb in func.blocks.values() {
         for phi in &bb.phis {
             phi_dests.insert(phi.dest.name());
@@ -1845,8 +1845,8 @@ fn value_range_propagation_with_ranges(
         return false;
     }
 
-    let preds = preds_from_terminators(func);
-    let order = rpo_order(func);
+    let preds = crate::ssa::preds(func);
+    let order = crate::ssa::rpo(func);
     let reachable: HashSet<String> = order.iter().cloned().collect();
 
     // edge[(pred,succ)] = pred 的 out 沿该边精化后的范围表；out_map 供折叠用。
@@ -4335,8 +4335,8 @@ fn msf_rename_dominates_uses(
 /// 把全路径最后写入同一标量字段的值转发到非 volatile MemberLoad。
 pub fn member_store_forward(func: &mut Function, strict_aliasing: bool) -> bool {
     let defs = collect_defs(func);
-    let preds = preds_from_terminators(func);
-    let order = rpo_order(func);
+    let preds = crate::ssa::preds(func);
+    let order = crate::ssa::rpo(func);
 
     let mut out_map: HashMap<String, MsfMap> = HashMap::new();
     let mut in_map: HashMap<String, MsfMap> = HashMap::new();
@@ -4384,7 +4384,7 @@ pub fn member_store_forward(func: &mut Function, strict_aliasing: bool) -> bool 
     // 转发: 逐块从 in 状态重放, 在每个 (非 volatile) MemberLoad 处查当前状态。
     // `rename_uses` 会跨块改写，先备好支配关系与定义位置，拒绝源定义不支配全部
     // use 的折叠。
-    let doms = crate::ssa::cfg::compute_dominators(func);
+    let doms = crate::ssa::dominators(func);
     let mut def_blocks: HashMap<String, String> = HashMap::new();
     for (bb_name, bb) in &func.blocks {
         for phi in &bb.phis {
@@ -5547,54 +5547,9 @@ fn succs_of(term: &Terminator) -> Vec<String> {
     }
 }
 
-/// 反向重建前驱表 (同样只读终结符)。
-fn preds_from_terminators(func: &Function) -> HashMap<String, Vec<String>> {
-    let mut preds: HashMap<String, Vec<String>> = HashMap::new();
-    for name in ordered_block_names(func) {
-        let Some(bb) = func.blocks.get(&name) else {
-            continue;
-        };
-        for s in succs_of(&bb.term) {
-            let e = preds.entry(s).or_default();
-            if !e.contains(&name) {
-                e.push(name.clone());
-            }
-        }
-    }
-    preds
-}
-
-/// 从 entry 出发的可达块, 按 **RPO** (逆后序) 给出。
-///
-/// 为什么需要 RPO 而不是 `block_order`: 值编号与死代码判定都要求「处理一个块时,
-/// 它的所有前驱已处理完」, 而 `block_order` 是创建序 (含循环时不满足该性质)。
-/// DFS 按 `ordered_block_names` 的固定后缀去重, 保证迭代顺序可复现。
-fn rpo_order(func: &Function) -> Vec<String> {
-    let mut post: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut stack: Vec<(String, bool)> = vec![(func.entry.clone(), false)];
-    while let Some((b, expanded)) = stack.pop() {
-        if expanded {
-            post.push(b.clone());
-            continue;
-        }
-        if !seen.insert(b.clone()) {
-            continue;
-        }
-        stack.push((b.clone(), true));
-        let Some(bb) = func.blocks.get(&b) else {
-            continue;
-        };
-        // 逆序入栈, 使弹出顺序 = 后继声明顺序 (可复现)。
-        for s in succs_of(&bb.term).into_iter().rev() {
-            if !seen.contains(&s) {
-                stack.push((s, false));
-            }
-        }
-    }
-    post.reverse();
-    post
-}
+// 前驱表与 RPO 已收编到 `ssa/analysis.rs`：两份本地实现曾与 `cfg.rs` 的副本
+// 并存，同一轮优化里各自重算。现在统一走 `crate::ssa::{preds, rpo}`，
+// 它们带指纹失效，且口径有单一真源。
 
 /// 操作数的「身份串」: SSA 下变量名已按定义唯一, 因此它本身就是值号。
 fn operand_identity(o: &Operand) -> String {
@@ -5836,8 +5791,8 @@ pub fn gvn(func: &mut Function) -> bool {
         for v in var_table.values() {
             *base_versions.entry(v.base.clone()).or_insert(0) += 1;
         }
-        let order = rpo_order(func);
-        let preds = preds_from_terminators(func);
+        let order = crate::ssa::rpo(func);
+        let preds = crate::ssa::preds(func);
         let mut out_table: HashMap<String, HashMap<ValueNumber, String>> = HashMap::new();
         let mut renames: HashMap<String, SsaVar> = HashMap::new();
         let mut dead: HashMap<String, HashSet<String>> = HashMap::new(); // bb -> 冗余指令 dest 名
@@ -6224,7 +6179,7 @@ pub fn dead_store_elim(func: &mut Function) -> bool {
         let defs = collect_defs(func);
         let escapes = escaping_bases(func);
         let locals = local_object_names(func);
-        let preds = preds_from_terminators(func);
+        let preds = crate::ssa::preds(func);
         let Some((bb_name, idx)) = find_dead_store(func, &defs, &escapes, &locals, &preds) else {
             break;
         };
