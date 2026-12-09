@@ -1,13 +1,20 @@
 # dcc: SQLite verification
 
-**PASS.** Host: Linux x86-64, 4 cores, gcc 13.3.0.
-Latest gate: dcc `-O2`, `sha256 9d4092a254e1d6ffe74e4dc0b9262d8c07a67b5558be89306c6fee5f5c94d513`.
+**PASS with nine pre-existing per-file failures.** Host: Linux x86-64, 8 cores, gcc 13.3.0.
+Latest gate: dcc `-O2`, commit `5fdc69e9`,
+`sha256 9778e4c15f98cfb0caeb8138df569e2114ea1f73bb7282bcac14bb670666be79`.
 
-After the 2026-12-05 codegen pass (see "Runtime: 2026-12-05 codegen pass"):
-the compiler binary is `0c5b8da2747202e94a07da1ac32313f5c8cc76585b37680678ee4aa8313ee634`
-and the `-O2` `sqlite3.o` it produces is
-`052d8df76b9d2df3cd371d17dfdc73effc39301a2b412901b520385bb551ce17`
-(`Verification Hash` unchanged, see below).
+Two gates, two verdicts:
+
+| gate | verdict |
+|---|---|
+| `scripts/check_sqlite_verify.sh` (`-O2`) | `RESULT: PASS` — speedtest1 content hash equals gcc, all six result families byte-identical |
+| `scripts/check_sqlite_suite.sh` (per-file, `-O2`) | `RESULT: FAIL (1 issue(s))` — 9 tests fail under dcc but pass under gcc |
+
+The nine failures are **not** new: the baseline binary (the same tree at
+commit `4530d12b`, i.e. without the SSA fix `486cd49f`) fails the identical
+nine, with the identical values. They are open upstream-behaviour gaps,
+listed under "Latest" below.
 
 ## Latest: SQLite 3.54.1, per-file
 
@@ -17,10 +24,71 @@ the gcc `-O2` baseline.
 
 | build | result |
 |---|---|
-| gcc `-O2` | `0 errors out of 600735 tests`, 1432 files, 7 skipped |
-| dcc `-O2` | `0 errors out of 600735 tests`, 1432 files, 7 skipped |
+| gcc `-O2` | `0 errors out of 600731 tests`, 1432 files, 7 skipped |
+| dcc `-O2` | `9 errors out of 601148 tests`, 1432 files, 7 skipped |
 
-`RESULT: PASS`. 3.54.1 was run at `-O2` only.
+The suite script's own verdict is `RESULT: FAIL (1 issue(s))` — one issue,
+namely the diff against the gcc baseline below.
+
+Nine test names fail under dcc but pass under gcc, in three files:
+
+| file | test | expected | got |
+|---|---|---|---|
+| `test/temptable2.test` | `temptable2-4.1.4` | `[1]` | `[0]` |
+| `test/walckptnoop.test` | `walckptnoop-1.1` / `-1.2` | `[0 298 0]` | `[0 299 0]` |
+| `test/walckptnoop.test` | `walckptnoop-1.3` / `-1.4` | `[0 298 298]` | `[0 299 299]` |
+| `test/walckptnoop.test` | `walckptnoop-1.5` | `[0 298 0]` | `[0 299 0]` |
+| `test/vtabH.test` | `vtabH-3.0` / `-3.1` / `-3.2` | (no error) | `Error: SQL logic error` |
+
+The three shapes:
+
+- **`walckptnoop`** reads the frame count back from `PRAGMA wal_checkpoint`.
+  dcc's WAL holds **one extra frame** (299 vs 298) after the 1000-row
+  `INSERT` in test 1.0, so 1.1…1.5 all report 299.
+- **`temptable2-4.1.4`** asserts `PRAGMA temp.page_count` lands in
+  `(280, 300)`; dcc's value falls outside that window. Same "off by one
+  page" family as the WAL count.
+- **`vtabH-3.0`…`-3.2`** are not assertion mismatches at all — the test
+  *raises* (`Error: SQL logic error`), which is a different failure shape
+  from the other two.
+
+All nine are **pre-existing open defects, not regressions**: the baseline
+binary (same tree, commit `4530d12b`, i.e. without `486cd49f`) fails the
+identical nine with the identical values. Replaying both aggregate logs
+through the failure-name extractor gives the same nine-name set on both
+binaries and an empty set on gcc.
+
+### The 417-test count difference is `tempfault.test`, not a defect
+
+gcc reports 600731 tests, dcc 601148 — 417 more under dcc. The whole
+difference sits in one file:
+
+| file | gcc `-O2` | dcc `-O2` | errors |
+|---|---:|---:|---|
+| `test/tempfault.test` | 14559 tests | 14976 tests | 0 / 0 |
+
+`tempfault.test` runs `do_faultsim_test 1 -faults *`, i.e. it injects a fault
+at *every* injection point it reaches; how many points a run reaches depends
+on the environment (page count, descriptor availability), not on the
+compiler. Both compilers report **0 errors** in it. Every other file's
+count is identical.
+
+### The suite's failure-name extractor missed `vtabH`
+
+`scripts/check_sqlite_suite.sh::extract_fails` only matched the
+`! name expected: … got: …` lines. A test that *raises* instead of
+mismatching produces no such line — the upstream TCL framework only
+summarises it in a trailing `!Failures on these tests: …` line — so
+`vtabH-3.0`…`-3.2` were silently absent from the diff and the gate
+reported 6 names instead of 9. The extractor now also parses that
+summary line; replaying the two archived aggregate logs through the
+fixed extractor yields the same nine names on both binaries.
+
+The verification gate (`scripts/check_sqlite_verify.sh`, `-O2`) reports
+`RESULT: PASS`: `speedtest1 --verify` gives the same content hash as gcc
+(`65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`), and the
+`select` / family / `session` / `rtree` / `json` / `star` checks pass with
+byte-identical result files. 3.54.1 was run at `-O2` only.
 
 ## Earlier: SQLite 3.54.0
 
@@ -40,20 +108,73 @@ allocations). All affected files pass alone, under gcc too.
 
 SQLite 3.54.1 amalgamation + `test/speedtest1.c` from the same tree,
 `speedtest1 --verify --testset main,cte,orm,fp --memdb :memory:`,
-best-of-5, clean builds, gcc 13.3.0. Measured 2026-12-05 with dcc
-`9d4092a254e1d6ffe74e4dc0b9262d8c07a67b5558be89306c6fee5f5c94d513`.
+best-of-5 wall clock, clean builds, gcc 13.3.0. Measured 2026-12-09 with dcc
+`9778e4c15f98cfb0caeb8138df569e2114ea1f73bb7282bcac14bb670666be79`
+(commit `5fdc69e9`), source tree `/root/sqlite-src-3540100`.
 
 | level | gcc | dcc | dcc / gcc |
 |---|---:|---:|---:|
-| `-O0` | 8155 ms | 11710 ms | 1.44× |
-| `-O1` | 4595 ms | 11816 ms | 2.57× |
-| `-O2` | 3951 ms | 9155 ms | 2.32× |
-| `-O3` | 3959 ms | 9215 ms | 2.33× |
+| `-O0` | 8262 ms | 11814 ms | 1.43× |
+| `-O1` | 4670 ms | 9045 ms | 1.94× |
+| `-O2` | 4035 ms | 9051 ms | 2.24× |
+| `-O3` | 3955 ms | 9020 ms | 2.28× |
 
 All eight runs produce the same verification hash
 `65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`.
-dcc `-O1` is slightly slower than `-O0`; `-O3` gives no gain over `-O2`.
+
+dcc `-O0` → `-O2` is the whole optimisation budget (−23%); `-O3` buys
+nothing over `-O2`. The gate's own `speedtest1` measurement (a different
+amalgamation — the configure-generated one, `best-of-3`) gives gcc `-O2`
+4874 ms and dcc `-O2` 12280 ms, i.e. 2.52×; the absolute numbers are higher
+because that build enables more optional features.
+
+### Effect of the 2026-12-09 SSA fix on this workload
+
+Same source tree, same measurement recipe, old binary `9d4092a2…`
+(2026-12-05) vs final binary `9778e4c1…`:
+
+| level | dcc before | dcc after | change | gcc before | gcc after |
+|---|---:|---:|---:|---:|---:|
+| `-O0` | 11710 ms | 11814 ms | +0.9% | 8155 ms | 8262 ms |
+| `-O1` | 11816 ms | 9045 ms | **−23.4%** | 4595 ms | 4670 ms |
+| `-O2` | 9155 ms | 9051 ms | −1.1% | 3951 ms | 4035 ms |
+| `-O3` | 9215 ms | 9020 ms | −2.1% | 3959 ms | 3955 ms |
+
+The gcc columns move by ≤2% between sessions, so the `-O1` drop is not
+measurement drift: before the fix, dcc `-O1` was *slower* than `-O0`
+(11816 vs 11710 ms) because the SSA front end bailed out on every
+short-circuit `&&`/`||` and `?:` and left those functions entirely in
+frame slots. The fix (`src/ssa/build.rs`, commit `486cd49f`) makes the
+purity test look at **all** basic blocks emitted since the expression
+started, not just the current one, so those expressions now enter the SSA
+pipeline and get a home register.
+
+`-O0` is unaffected (no SSA there). `-O2`/`-O3` emit **byte-identical**
+`sqlite3.o` before and after the fix (table below), so their ±2% movement
+is measurement noise, not a code change.
+
 Performance is not part of the correctness verdict.
+
+### The fix does not change SQLite's own codegen
+
+| object | source | pre-fix `4c04e3d2…` | post-fix `9778e4c1…` | identical |
+|---|---|---|---|---|
+| `sqlite3.o` `-O2` | release amalgamation | `2629f3d2…` (2 634 680 B) | `2629f3d2…` (2 634 680 B) | yes |
+| `sqlite3.o` `-O3` | release amalgamation | `3eba5d06…` (2 639 664 B) | `3eba5d06…` (2 639 664 B) | yes |
+| `sqlite3.o` `-O2` | configure amalgamation | `0c85fecb…` | `0c85fecb…` | yes |
+| `speedtest1.o` `-O2` | configure amalgamation | 348 312 B | 348 320 B | no (+8 B) |
+
+The SQLite library compiles to **byte-identical** objects before and after
+the fix; only the upstream benchmark driver `speedtest1.c` — which is where
+the short-circuit patterns live — changes, by 8 bytes. That is exactly why
+the nine failing tests reproduce bit-for-bit on both binaries: the code
+under test is the same code.
+
+> Note when comparing objects across sessions: the benchmark must pin the
+> source tree. `/root/sqlite` is SQLite **3.53.4** while
+> `/root/sqlite-src-3540100` is **3.54.1**; objects built from the two
+> differ in size (e.g. gcc `-O2` `sqlite3.o` 1 481 920 B vs 1 499 064 B) and
+> are not comparable.
 
 ### Runtime: 2026-12-05 codegen pass
 
@@ -206,9 +327,27 @@ $DCC -O2 -o sqlite3 shell.c sqlite3.c -lpthread -ldl -lm
 `testfixture` is built one translation unit per process; its 88-unit single
 `make` command OOMs dcc (SIGKILL 137).
 
+## Open defects
+
+Nine tests fail under dcc `-O2` and pass under gcc `-O2`; all nine are
+pre-existing (identical on the pre-fix baseline binary). None has a
+regression test yet — that is the outstanding work.
+
+| test | shape | what is wrong | status |
+|---|---|---|---|
+| `temptable2-4.1.4` | assertion | `PRAGMA temp.page_count` outside the expected `(280, 300)` window | open, pre-existing |
+| `walckptnoop-1.1`…`-1.5` | assertion | WAL holds one extra frame (299 vs 298) after the 1000-row insert | open, pre-existing |
+| `vtabH-3.0`…`-3.2` | raised error | `Error: SQL logic error` where gcc completes the test | open, pre-existing |
+
+`walckptnoop` and `temptable2` are the same family (a page/frame is
+counted one too many); `vtabH` is a different shape (an error raised
+inside the test rather than a mismatched value). Required behaviour is
+not yet established for any of them — the next session should reduce
+each to a minimal C repro before attempting a fix.
+
 ## Fixed defects
 
-Latest per-file run found six more; all fixed and covered by regression tests.
+Runs before 2026-12-09 found and fixed these; each has a regression test.
 
 | area | failure | fix |
 |---|---|---|
@@ -230,10 +369,19 @@ LICM member subscript, frame `temp_slots`.
 DCC=target/release/dcc
 $DCC -O2 -o sqlite3 shell.c sqlite3.c -lpthread -ldl -lm
 
-OUT=/tmp/sq-3540100 \
+# 逐文件套件（per-file 模式，每个文件独立进程 + 全新 testdir/）
+OUT=/tmp/sqlite_suite_final \
 SQLITE_SRC=/root/sqlite-src-3540100 \
 SUITE_USER=dd SUITE_MODE=files LEVELS=2 \
     bash scripts/check_sqlite_suite.sh
+
+# 验证门禁（speedtest1 --verify + select/family/session/rtree/json/star）
+# 注意：脚本会从 $SQ_RUN/../src-orig/test/speedtest1.c 取上游负载，
+# src-orig 必须指向 3.54.1 源码树。
+ln -sfn /root/sqlite-src-3540100 /tmp/sqlite_suite_final/src-orig
+SQ_RUN=/tmp/sqlite_suite_final/run \
+WORK=/tmp/sqlite_verify_final2 LEVELS=2 \
+    bash scripts/check_sqlite_verify.sh
 
 cargo test --release
 ```
@@ -241,9 +389,13 @@ cargo test --release
 ## Limits
 
 - x86-64 Linux only.
-- 3.54.1 final gate: `-O2` only.
+- 3.54.1 final gate: `-O2` only (the per-file suite was run at `-O2`;
+  the whole-suite `quick.test` at `-O0`..`-O3` was last run on 3.54.0).
 - Tree-scale sweep: `-O2`/`-O3` only.
 - 62/1183 files have no assertions (53 `ifcapable`-off, 9 no summary under gcc).
+- `test/tempfault.test` executes a variable number of fault-injection points,
+  so its test count differs between compilers (14 559 under gcc vs 14 976 under
+  dcc) with 0 errors on both — the per-file totals are not comparable as counts.
 - Performance is measured separately; this report is correctness only.
 
 ## Session 2026-12-05: two structural slices, both measured on `sqlite3.c -O2`
