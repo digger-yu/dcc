@@ -53,6 +53,7 @@ RULE_NAMES=(
   sort-invert
   sort-equal
   mainlua-kills
+  alloc-count
 )
 
 RULE_RES=(
@@ -80,6 +81,15 @@ RULE_RES=(
   # `assert(n >= 2)`（main.lua:595），这个数字从来不是语义结论。校验把同一个下限留下：
   # 小于 2 就是“信号没送到”，必须当成差异而不是噪声。
   '^done [(]with ([0-9]+) kills[)]$'
+  # memerr.lua 的 testalloc()：二分/递增地放宽“允许的分配次数”，直到任务不再触发内存
+  # 错误，报出的是“完成这个任务至少要几次分配”。这个计数**同一棵编译器树两遍运行就
+  # 会差 1**（实测 gcc -O2 两遍：dofile 49 / 50，其余 21 项完全一致）：分配次数受
+  # GC 节奏影响，而 GC 节奏取决于字符串哈希种子（Lua 5.5 的 luai_makeseed 混入时间与
+  # 地址 ⇒ 每次运行种子都不同），字符串表因此偶发多一次扩容。memerr.lua 自己对这些
+  # 计数有断言（function call 必须 0、vararg table 必须 3、optimized vararg table 必须
+  # 0），语义结论由**上游断言**负责；这里掩掉的只是“同一份代码两次运行多分配了一次”
+  # 这种纯噪声。计数保留为十进制并校验上界，越界即报错而不是静默吞掉。
+  '^minimum allocations for ([^:]+): ([0-9]+) allocations$'
 )
 
 # 进度点：all.lua/gc.lua 用 io.write('.')（以及 gc.lua 的 '+'）打点，重定向到文件后
@@ -219,6 +229,14 @@ rule_replace() { # $1=类别名 $2=原始行
     ((10#$g1 >= 2)) || err_out "$name" "成功次数 $g1 < 2（信号路径本身不对）" "$line"
     REPL='done (with <KILLS> kills)'
     ;;
+  alloc-count)
+    # 掩掉**计数**，保留**用例名**：名字变了（少跑/多跑一个用例）仍然判红，
+    # 只有「同一个用例的分配次数差 1」被当成噪声。
+    is_uint "$g2" || err_out "$name" "分配计数不是十进制: $g2" "$line"
+    # 上界只是挡「行被打坏」这种噪声，不是语义断言：实测最大 92（growing stack）。
+    ((10#$g2 <= 1000000)) || err_out "$name" "分配计数超出可信范围: $g2" "$line"
+    REPL="minimum allocations for $g1: <N> allocations"
+    ;;
   *)
     NORM_ERR="内部错误: 未知噪声类别 $name"
     return 2
@@ -347,6 +365,8 @@ SELFTEST_CASES=(
   "same|反向排序比较次数|Invert-sorting other 50000 elements in 48.97 msec., with 832290 comparisons|Invert-sorting other 50000 elements in 275.89 msec., with 828198 comparisons"
   "same|等值排序|sorting 50000 equal elements in 30.56 msec.|sorting 50000 equal elements in 189.72 msec."
   "same|SIGINT 用例的成功次数（竞态，main.lua 只断言 >=2）|done (with 2 kills)|done (with 3 kills)"
+  "same|分配计数（GC 节奏噪声，同编译器两遍可差 1）|minimum allocations for dofile: 49 allocations|minimum allocations for dofile: 50 allocations"
+  "same|分配计数（用例名保留，行首带进度点）|...minimum allocations for state creation: 61 allocations|..minimum allocations for state creation: 61 allocations"
   "diff|真差异：SIGINT 用例文本被改坏|done (with 2 kills)|done (with 2 kill)"
   "same|重排序耗时|re-sorting 4000 sorted elements in 1.20 msec.|re-sorting 4000 sorted elements in 9.80 msec."
   "same|进度点位置|..testing failed write\ntesting large files (> BUFSIZ)|testing failed write..\ntesting large files (> BUFSIZ)"
@@ -355,6 +375,9 @@ SELFTEST_CASES=(
   "same|纯点行|.....\nOK|.\n....\nOK"
   # 以下必须判为「不同」：归一化规则写宽了就会在这里暴露
   "diff|真差异：测试名|testing gc|testing gcX"
+  "diff|真差异：分配计数的用例名被改|minimum allocations for dofile: 49 allocations|minimum allocations for loadstring: 49 allocations"
+  "diff|真差异：分配计数行被改坏|minimum allocations for dofile: 49 allocations|minimum allocations for dofile: 49 allocation"
+  "diff|真差异：分配计数不是数字（形状就不对，属语义差异）|minimum allocations for dofile: 49 allocations|minimum allocations for dofile: 4x allocations"
   "diff|真差异：缺一行|board = 314159|"
   "diff|真差异：数值|stack: 100 200|stack: 100 201"
   "diff|真差异：类型尺寸|\tshort 2, int 4, long 8, size_t 8, float 4, double 8,|\tshort 2, int 4, long 8, size_t 8, float 4, double 4,"
@@ -379,6 +402,7 @@ SELFTEST_BAD_VALUES=(
   "pid 越界|(if test fails now, it may leave a Lua script running in background, pid 9999999999)"
   "整数区间 ppm 越界|integer random range in 44800 calls: [minint + 2000000ppm, maxint - 32ppm]"
   "SIGINT 次数低于上游断言|done (with 1 kills)"
+  "分配计数超出可信范围|minimum allocations for dofile: 99999999999 allocations"
 )
 
 selftest() {

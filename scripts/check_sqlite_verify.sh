@@ -413,9 +413,12 @@ parse_fixture_argv() {
 }
 
 SESSION_DEFS=(-DSQLITE_ENABLE_SESSION -DSQLITE_ENABLE_PREUPDATE_HOOK)
+# session 版 fixture 与 check_sqlite_suite.sh 一样要放宽 TCL 回调的指针类型：
+# gcc 只报 warning，dcc 默认按 E1205 报错；缺了它 C-SESSION 段连产物都建不出来。
+DCC_SESSION_CFLAGS=${DCC_SESSION_CFLAGS:--fpermissive}
 
 session_fixture_for() { # $1=tag $2=cc $3=优化级别 ⇒ stdout session 版 fixture
-    local tag=$1 cc=$2 lvl=$3 base od bin log ccref cur src ccexec basereal stamp
+    local tag=$1 cc=$2 lvl=$3 base od bin log ccref cur src ccexec basereal stamp extra=""
     base=$(objdir_for "$tag") || return 1
     basereal=$(realpath "$base")
     od=$SQ_RUN/obj-session-$tag
@@ -442,6 +445,7 @@ session_fixture_for() { # $1=tag $2=cc $3=优化级别 ⇒ stdout session 版 fi
             return 1
         fi
     fi
+    [ "$cc" = "$DCC" ] && extra=$DCC_SESSION_CFLAGS
     # 先清掉旧 .o：换过 base 目录后平铺文件名会变，不清就是上一轮的残留。
     if ! as_user "rm -f '$od'/*.o; mkdir -p '$od' && cp -f '$base'/*.o '$od/' &&
         rm -f '$od'/*test_config.c.o '$od'/*test_tclsh.c.o '$od'/*test_session.c.o '$od'/sqlite3.c.o"; then
@@ -452,7 +456,7 @@ session_fixture_for() { # $1=tag $2=cc $3=优化级别 ⇒ stdout session 版 fi
         echo 'set -e'
         echo "cd '$SQ_RUN/src'"
         for src in sqlite3.c src/test_config.c src/test_tclsh.c ext/session/test_session.c; do
-            echo "timeout $TU_TIMEOUT '$ccexec' $(printf '%q ' "${FIX_PRE[@]}") -O$lvl -g $(printf '%q ' "${FIX_TAIL[@]}") ${SESSION_DEFS[*]} -c $src -o '$od/session-$(basename "$src").o'"
+            echo "timeout $TU_TIMEOUT '$ccexec' $(printf '%q ' "${FIX_PRE[@]}") -O$lvl -g $extra $(printf '%q ' "${FIX_TAIL[@]}") ${SESSION_DEFS[*]} -c $src -o '$od/session-$(basename "$src").o'"
         done
     } >"$OUT/session-build-$tag.sh"
     chmod 755 "$OUT/session-build-$tag.sh"

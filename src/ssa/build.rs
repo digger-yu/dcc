@@ -173,21 +173,52 @@ impl Builder {
         let Some(bb) = self.func.blocks.get(&self.cur) else {
             return false;
         };
-        bb.insts.iter().skip(from).all(|i| {
-            if i.dest
-                .as_ref()
-                .is_some_and(|d| !is_synthetic_temp_base(&self.func, &d.base))
-            {
-                return false;
-            }
-            match &i.kind {
-                InstKind::Bin { op, .. } => !matches!(op, BinOp::Div | BinOp::Mod),
-                InstKind::Un { .. }
-                | InstKind::Cast { .. }
-                | InstKind::Select { .. }
-                | InstKind::AddrOf { .. } => true,
-                _ => false,
-            }
+        bb.insts.iter().skip(from).all(|i| self.inst_is_pure(i))
+    }
+
+    /// 单条指令是否**纯且不陷获**（判据见 [`Builder::emitted_is_pure`]）。
+    fn inst_is_pure(&self, i: &Inst) -> bool {
+        if i.dest
+            .as_ref()
+            .is_some_and(|d| !is_synthetic_temp_base(&self.func, &d.base))
+        {
+            return false;
+        }
+        match &i.kind {
+            InstKind::Bin { op, .. } => !matches!(op, BinOp::Div | BinOp::Mod),
+            InstKind::Un { .. }
+            | InstKind::Cast { .. }
+            | InstKind::Select { .. }
+            | InstKind::AddrOf { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// 各块**当前**已发射多少条指令的快照（跨块判定「刚降级出来的那段」用）。
+    fn inst_marks(&self) -> HashMap<String, usize> {
+        self.func
+            .blocks
+            .iter()
+            .map(|(name, bb)| (name.clone(), bb.insts.len()))
+            .collect()
+    }
+
+    /// 快照之后**所有块**新增的指令是否全部纯且不陷获。
+    ///
+    /// 为什么要跨块看（不能只看当前块）：`assert(c)` 这种「条件失败才调用」的
+    /// 表达式，其**调用指令落在失败分支那个块里**（`lower_expr` 为条件表达式造块），
+    /// 当前块里只剩纯的比较与转换。只看当前块 ⇒ 判成「纯」⇒ `&&` / `||` 的右
+    /// 操作数被**急切求值** ⇒ **短路语义丢失**。
+    ///
+    /// 实测（Lua 5.5.1 `lopcodes.c` 的 `luaP_isIT`）：
+    /// `testITMode(GET_OPCODE(i)) && GETARG_B(i) == 0` 里，`GETARG_B` 的
+    /// `lua_assert(checkopm(i, iABC))` 被提前求值，于是对 mode≠iABC 的
+    /// **合法**指令也触发断言（`-O1` 起 SIGABRT，官方套件的 ltests 路径全红，
+    /// `-O0` 因为不走 SSA 而正常）。
+    fn emitted_since_is_pure(&self, marks: &HashMap<String, usize>) -> bool {
+        self.func.blocks.iter().all(|(name, bb)| {
+            let from = marks.get(name).copied().unwrap_or(0);
+            bb.insts.iter().skip(from).all(|i| self.inst_is_pure(i))
         })
     }
 
@@ -907,10 +938,18 @@ impl Builder {
                 // 求值, `mov (%rax),%rax` 打空段错误 (-O0/-O1 与 gcc 均正常)。
                 // 判据同样保守: 右操作数降级出「不纯或可陷获」的指令 (store / load /
                 // 调用 / 除法) ⇒ 整函数退出 SSA 往返, 留在有真短路的 AST 通道。
+                //
+                // 纯度必须**跨块**看 (实测 Lua `luaP_isIT`): `assert(c)` 这类
+                // 「条件失败才调用」的表达式, 调用指令落在失败分支那个块里, 当前块
+                // 只剩纯的比较 —— 只看当前块会判成「纯」⇒ 短路丢失 ⇒ `lua_assert`
+                // 对 mode≠iABC 的合法指令也触发 (见 [`Builder::emitted_since_is_pure`]).
                 let short_circuit_rhs = matches!(op, BinOp::AndAnd | BinOp::OrOr);
-                let rhs_from = self.cur_inst_count();
+                let rhs_marks = self.inst_marks();
                 let ro = self.lower_expr(r);
-                if short_circuit_rhs && !self.emitted_is_pure(rhs_from) && !self.analysis_only {
+                if short_circuit_rhs
+                    && !self.emitted_since_is_pure(&rhs_marks)
+                    && !self.analysis_only
+                {
                     self.unsupported("&& / || 右操作数带副作用或可陷获（急切求值改变语义）");
                     return Operand::Int(0);
                 }
@@ -1165,12 +1204,19 @@ impl Builder {
                 // `InstKind::Select` 是「两个分支都算完再选」，所以它只在两个分支
                 // 都**纯且不陷获**时才等价。旧实现无条件用它，于是
                 // `x < y ? x++ : y++` 两边自增都执行（实测 -O2 直接 abort）。
-                let before = self.cur_inst_count();
+                //
+                // 纯度判定必须**跨块**（理由同 [`Builder::emitted_since_is_pure`]）：
+                // 分支里的 `assert(c)` 把调用放在失败分支那个块，只看当前块会判成
+                // 「纯」⇒ `Select` 把断言急切求值 ⇒ 对不满足前提的**合法**输入也
+                // 触发断言（实测 Lua `ltable.c` 的 `keyinarray`：
+                // `(ttisinteger(key)) ? ikeyinarray(t, ivalue(key)) : 0` 里
+                // `ivalue(key)` 的 `lua_assert` 被提前求值，字符串键也触发断言）。
+                let marks_then = self.inst_marks();
                 let t = self.lower_expr(then_);
-                let then_ok = self.emitted_is_pure(before);
-                let before = self.cur_inst_count();
+                let then_ok = self.emitted_since_is_pure(&marks_then);
+                let marks_else = self.inst_marks();
                 let f = self.lower_expr(else_);
-                let else_ok = self.emitted_is_pure(before);
+                let else_ok = self.emitted_since_is_pure(&marks_else);
                 if !(then_ok && else_ok) && !self.analysis_only {
                     // 不静默错下去：整个函数放弃 SSA 化，留在 AST 通道（那里是真分支）。
                     self.unsupported("三元分支带副作用或可陷获（Select 会两侧都执行）");

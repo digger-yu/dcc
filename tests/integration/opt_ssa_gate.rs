@@ -99,6 +99,20 @@
 //      **符号性**（上面那条）与算术的**宽度** —— 内核 `put_dec_full8` 的
 //      `(r * (u64)0x28f5c29) >> 32` 少了宽度就被压回 32 位，`>> 32` 恒得 0。
 //
+//   16. 「右操作数/分支是不是纯」的判定必须**跨块**。`&&`/`||` 的右操作数与三元
+//      `?:` 的某个分支若带副作用或可陷获，就不能用无分支形式（`Select`）求值 ——
+//      整函数该退出 SSA 管线、留在 AST 通道（那里是真分支）。旧判据只看**当前
+//      基本块**新发射的指令，但 `assert(c)` 这类「条件不成立才调用」的表达式，
+//      其调用指令落在**失败分支那个块**里（标准库 `assert` 展开成
+//      `((c) ? (void)0 : __assert_fail(...))`，dcc 为那个失败分支单独建块），
+//      当前块里只剩纯的比较 ⇒ 判成「纯」⇒ **急切求值** ⇒ **短路语义丢失**。
+//      实测（Lua 5.5.1 官方套件，`lopcodes.c` 的 `luaP_isIT`）：
+//      `testITMode(GET_OPCODE(i)) && GETARG_B(i) == 0` 里 `GETARG_B` 的
+//      `assert(checkopm(i, iABC))` 对 **it 标志为假**的合法指令也触发 ⇒ -O1 起
+//      SIGABRT ⇒ ltests 路径全红（-O0 不走 SSA，因而正常）；三元那一侧
+//      （`ltable.c` 的 `keyinarray`）是同一病灶：`Select` 把两个分支都算完。
+//      修法：纯度判定改为看「快照之后**所有块**新增的指令」。
+//
 // 全部通过 `run_gcc_cross_check_opt` 运行：带 `-O` 档位、带超时、与 gcc 逐字节对照。
 // 共用的逐档对照助手 `assert_all_levels_match_gcc`、汇编归一助手 `asm_body` 与
 // 开关对照助手 `dcc_asm_with_pipe` 都住在 `tests/common/harness.rs`。
@@ -3066,5 +3080,34 @@ fn ptr_arith_incomplete_array_runtime_matches_gcc() {
         "`arr + i` 的地址算术错了（退出码位：1=无符号下标、2=枚举下标、4=真读、\
          8=结果落指针槽、16=交换律 `i + arr`、32=完整数组回归、64=真指针回归、\
          128=`(arr + 7) - arr` 的指针差）",
+    );
+}
+
+/// 执行级：`&&` / `||` 与三元 `?:` 的**短路语义**在四档下与 gcc 同结果。
+///
+/// 根因：SSA 降级 `&&`/`||` 右操作数、或三元某个分支时，会问「刚降级出来的那段
+/// 指令是不是纯的」，纯就用无分支形式（`Select`）求值，不纯就整函数退出 SSA 管线、
+/// 留在 AST 通道（那里是真分支）。**旧判据只看当前基本块**。
+///
+/// 但 `assert(c)` 这类「条件不成立才调用」的表达式，其调用指令落在**失败分支那个
+/// 块**里（标准库 `assert` 展开成 `((c) ? (void)0 : __assert_fail(...))`，dcc 为那个
+/// 失败分支单独建块），当前块里只剩纯的比较 ⇒ 旧判据判成「纯」⇒ 右操作数/分支被
+/// **急切求值** ⇒ **短路语义丢失**。
+///
+/// 实测（Lua 5.5.1 官方套件，`lopcodes.c` 的 `luaP_isIT`）：
+/// `testITMode(GET_OPCODE(i)) && GETARG_B(i) == 0` 里 `GETARG_B` 的
+/// `assert(checkopm(i, iABC))` 对 **it 标志为假**的合法指令也触发 ⇒ -O1 起
+/// SIGABRT ⇒ ltests 路径全红（-O0 不走 SSA，因而正常）。
+/// 三元那一侧（`ltable.c` 的 `keyinarray`）是同一病灶：`Select` 把两个分支都算完。
+///
+/// 判据建在**运行期与 gcc 的对拍**上：夹具用标准库 `assert` 的真实展开形状
+/// （失败分支单独成块），buggy dcc 在 -O1/-O2/-O3 上直接 abort（退出码 134）。
+#[test]
+fn ssa_short_circuit_cross_block_purity_matches_gcc_at_all_levels() {
+    harness::assert_all_levels_match_gcc(
+        "ssa-short-circuit-cross-block",
+        include_str!("../fixtures/opt/ssa_short_circuit_cross_block.c"),
+        "`&&` / `||` 与三元 `?:` 的右操作数/分支被急切求值 ⇒ 短路语义丢失（\
+         纯度判定漏看了失败分支那个块里的调用）",
     );
 }
