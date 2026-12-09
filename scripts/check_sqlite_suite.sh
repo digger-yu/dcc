@@ -352,12 +352,22 @@ build() { # $1=cc $2=cflags $3=log $4=tag
 
 # 失败集合: 只取测试名。行格式为 "! xxx-1.2 expected: ... got: ..."，
 # 汇总行 "! N errors out of M tests" 用数字前缀排除。
+#
+# 还有第二种失败形态：测试不是"断言不匹配"而是**直接抛错**（例如
+# `vtabH-3.0...` 后面跟一行 `Error: SQL logic error`）。上游 TCL 框架对这种
+# 形态不打 `! name expected:` 行，只在文件末尾汇总成一行
+# `!Failures on these tests: a-1.0 b-1.0`。只抓 `^! ` 会把这类失败整批漏掉
+# （实测 vtabH-3.0..3.2 三个失败曾被漏报），所以这里同时解析那行汇总。
 extract_fails() {
-  grep -E '^! ' "$1" 2>/dev/null |
-    grep -vE '^! +[0-9]+ errors out of' |
-    sed -E 's/^! +//' |
-    awk '{print $1}' |
-    sort -u
+  {
+    grep -E '^! ' "$1" 2>/dev/null |
+      grep -vE '^! +[0-9]+ errors out of' |
+      sed -E 's/^! +//' |
+      awk '{print $1}'
+    grep -E '^!Failures on these tests:' "$1" 2>/dev/null |
+      sed -E 's/^!Failures on these tests: *//' |
+      tr ' ' '\n'
+  } | grep -v '^$' | sort -u
 }
 
 complete() { grep -qE '[0-9]+ errors out of [0-9]+ tests' "$1" 2>/dev/null; }
