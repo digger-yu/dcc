@@ -426,6 +426,84 @@ fn jobs_flag_parsing() {
     let _ = fs::remove_file(&src);
 }
 
+/// 多文件 `-E` / `-M` 的输出必须按命令行顺序，且每次运行字节相同。
+///
+/// 这两档把结果写进**同一个流**：多文件时 `-o` 被 CLI 拒绝，`-E` 恒走 stdout，
+/// `-M` 无 `-MF` 也走 stdout。并行 worker 各自往里写时，输出顺序由线程完成顺序
+/// 决定 —— 实测同一条 `dcc -E a.c b.c` 连跑会得到两种字节，`-M` 的两行也会换位。
+/// GCC 这两档逐文件串行，这里必须一样。
+#[test]
+#[cfg(unix)]
+fn m2_6_multi_file_stream_output_is_ordered() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let a = dir.join(format!("dcc-stream-{pid}-{seq}-a.c"));
+    let b = dir.join(format!("dcc-stream-{pid}-{seq}-b.c"));
+    fs::write(&a, "int a_marker;\n").expect("write a");
+    fs::write(&b, "int b_marker;\n").expect("write b");
+
+    // `-E`：8 次运行必须字节一致，且 a 的内容在 b 之前。
+    let mut first: Option<String> = None;
+    for round in 0..8 {
+        let out = Command::new(dcc)
+            .arg("-E")
+            .arg(&a)
+            .arg(&b)
+            .output()
+            .expect("run dcc -E");
+        assert!(
+            out.status.success(),
+            "第 {round} 轮 -E 失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let ai = text.find("a_marker").expect("-E 输出里没有 a_marker");
+        let bi = text.find("b_marker").expect("-E 输出里没有 b_marker");
+        assert!(ai < bi, "-E 多文件输出没按命令行顺序（第 {round} 轮）: {text:?}");
+        match &first {
+            None => first = Some(text),
+            Some(f) => assert_eq!(
+                f, &text,
+                "-E 多文件输出字节不确定（第 {round} 轮与首轮不同，说明并行 worker 交错写出）"
+            ),
+        }
+    }
+
+    // `-M`：同样要求顺序与字节确定。目标是每文件的 .o，a 必须在前。
+    let mut first_dep: Option<String> = None;
+    for round in 0..8 {
+        let out = Command::new(dcc)
+            .arg("-M")
+            .arg(&a)
+            .arg(&b)
+            .output()
+            .expect("run dcc -M");
+        assert!(
+            out.status.success(),
+            "第 {round} 轮 -M 失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let ai = text.find("a.o:").expect("-M 输出里没有 a.o 目标");
+        let bi = text.find("b.o:").expect("-M 输出里没有 b.o 目标");
+        assert!(ai < bi, "-M 多文件输出没按命令行顺序（第 {round} 轮）: {text:?}");
+        match &first_dep {
+            None => first_dep = Some(text),
+            Some(f) => assert_eq!(
+                f, &text,
+                "-M 多文件输出字节不确定（第 {round} 轮与首轮不同，说明并行 worker 交错写出）"
+            ),
+        }
+    }
+
+    let _ = fs::remove_file(&a);
+    let _ = fs::remove_file(&b);
+}
+
 #[test]
 fn response_file_with_comments_and_quotes() {
     let dir = std::env::temp_dir();

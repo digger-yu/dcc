@@ -1356,7 +1356,15 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
 /// clones the `Config`, and calls `run()` for the single file.
 fn compile_multiple_files(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
     let n = cfg.inputs.len();
-    let force_single = cfg.jobs == Some(1);
+    // `-E` / `-M`/`-MM` 把结果写进**同一个流**：多文件时 CLI 已禁止 `-o`，因此
+    // `-E` 恒走 stdout；`-M` 无 `-MF` 也走 stdout，有 `-MF` 则多个 worker 共写
+    // 一个文件。这与 `-c`/`-S` 的「每文件一份独立产物」不同 —— 并行 worker 的
+    // 写出顺序由完成顺序决定，实测同一条 `dcc -E a.c b.c` 连跑会得到两种字节，
+    // `-M` 的两行也会换位。GCC 这两档同样逐文件串行，且它们的单文件开销只有
+    // 预处理，串行的代价可以忽略。`-fsyntax-only` 不走这条路（诊断先收集后统一
+    // 打印），`-MD`/`-MMD` 的 `.d` 也是每文件独立，二者仍可并行。
+    let shared_stream_output = cfg.preprocess_only || cfg.dep_no_compile;
+    let force_single = cfg.jobs == Some(1) || shared_stream_output;
     let degree = if force_single {
         1
     } else {

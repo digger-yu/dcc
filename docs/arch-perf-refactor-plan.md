@@ -915,6 +915,50 @@ N1–N3 是本次按顺序做的三项，执行结果见 §9.10.1。
 `(double)0x8000000000000001` 按 RNE 折死、无视运行时 `fescr`），与并行默认值无关，
 留作独立任务。
 
+#### 9.10.3 对照 GCC 的「编译并行、链接串行」模型（2026-12-09 晚）
+
+把 dcc 逐条放进 GCC + Make 的经典模型（cc1 单文件单线程、链接串行、并行责任归外层
+`make -j`）里过一遍。**已经同构的三处**：单 TU 内发码默认串行（§9.10.2）；预处理→优化→
+发射流水本身无线程（`opt.rs` 的注释也写明「TU 内的优化是单线程」）；链接器
+`src/link/` 里没有任何 `thread`（符号解析用 `HashMap`，不是线性扫描），符合「链接串行」。
+
+**8 核实测（同一二进制，7 个内核 TU `-O2`，每进程一个文件）**
+
+| 调度 | 墙钟 | user CPU |
+|---|---:|---:|
+| 串行（1 进程） | 71.0 s | 69.0 s |
+| `-P4`（≈`make -j4`） | **25.2 s** | 91.9 s |
+| `-P7` | 25.7 s | 103.2 s |
+| `-P4` + `DCC_PARALLEL=1` | 46.5 s | **273.2 s** |
+
+两条结论：外层到 4 路已接近饱和（8 核上 P7 不再涨），再叠内层并行是净亏损 —— 墙钟
+退化 1.85×、CPU 浪费 2.97×。这与「并行责任交给外层调度」一致，也说明 §9.10.2 的
+opt-in 是必要的。
+
+**修掉的一处真缺口：多文件 `-E`/`-M` 的流式输出被并行打乱。** 这两档把结果写进同一个
+流（多文件时 `-o` 被 CLI 拒绝，`-E` 恒走 stdout），并行 worker 的写出顺序由完成顺序
+决定。实测同一条 `dcc -E a.c b.c` 连跑 5 次出现两种 sha256，`dcc -M a.c b.c` 的
+`a.o:` / `b.o:` 两行也会换位。GCC 这两档逐文件串行，现已同样强制单 worker
+（`src/driver.rs::compile_multiple_files` 的 `shared_stream_output`）；`-c`/`-S`/`-MD`
+仍并行（每文件独立产物），回归用例
+`tests/integration/glue_misc.rs::m2_6_multi_file_stream_output_is_ordered` 连跑 8 轮
+钉住顺序与字节。
+
+**尚未改、留待决策的两项**
+
+1. **多文件 `-j` 默认值是 `available_parallelism()`**（`src/driver.rs:1363`），即
+   `dcc -c a.c b.c` 隐式开 2~N 线程。GCC 对多文件是串行，并行只属于外层；这里与
+   GCC 不一致，嵌进 `make -j` 的多源规则会叠乘。改成默认 1、显式 `-j` 才并行更贴近
+   模型，但会牺牲直接调用的便利，所以先记账不动。
+2. **`-E` 输出没有 `# 1 "file"` linemarker**，且输入侧的 linemarker 不生效
+   （`# 100 "fake.c"` 后的 `__LINE__` 被折成源码行 2，而非 101）。dcc 自己吃 `.i`
+   不受影响（宏已展开），但 ccache 的 direct mode 依赖 linemarker 做行号映射，
+   `-fpreprocessed` 也只是「unknown -f option ignored」。属于「适配 ccache/distcc」
+   的实质缺口，不是优化器/发码问题。
+
+**排除**：`MergedModule::get_function` 的线性 `iter().find`（LTO 唯一一处线性符号查找）
+只在单元测试里被调用，不在热路径，不构成 O(n²)。
+
 
 ---
 
