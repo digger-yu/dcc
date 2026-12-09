@@ -157,11 +157,7 @@ add %r8,%rax
 movslq %eax,%rax
 mov %eax,%ebx
 movslq %r12d,%rax
-add $0x0,%rax
-movslq %eax,%rax
 add $0xffffffffffffffff,%rax
-movslq %eax,%rax
-add $0x0,%rax
 movslq %eax,%rax
 mov %eax,%r12d
 movslq %r12d,%rax

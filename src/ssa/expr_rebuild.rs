@@ -94,6 +94,13 @@ fn restore_int_operand_ty(e: &mut Expr, ty: &Type) {
     }
 }
 
+/// 是否是「用整数类型表示的零」。builder 的 Copy 恒等式统一记作 `x + 0`；
+/// 重建的 `restore_int_operand_ty` 可能把裸零刷成任意整型（UInt/Long 等），
+/// 这里只看值和「是不是整型」，不要求具体宽度。
+fn is_zero_int_expr(e: &Expr) -> bool {
+    matches!(e, Expr::Int { v: 0, ty, .. } if ty.is_int() || ty.is_ptr())
+}
+
 /// SSA 重建时修正基址表达式的类型。
 ///
 /// 契约 (`obj_ty` 的**唯一**定义, 见 `src/ssa/ir.rs` 的 `Member*{obj_ty}`): `obj_ty`
@@ -460,6 +467,24 @@ pub(super) fn inst_to_expr_resolved(
                 }
             }
             let binop_ty = infer_binop_type(op, &l_expr, &r_expr);
+            // builder 没有独立 Copy 指令，一律用 `x + 0` 表达（形参入栈、
+            // post-inc 快照、版本号绑定）。-O2 的 DIE/SCCP 会顺手折掉，但 -O1
+            // 跳过整条 SSA pass 管线，这些 `+0` 就活到重建，codegen 逐条发成
+            // `add $0x0` + `movsxd`，还把快照 temp 的使用计数抬到 2、挡住内联。
+            // 这里做**恒等折叠**：仅整型/指针加零，类型与结果一致才折；浮点
+            // `-0.0 + 0.0 = +0.0` 不是恒等，函数设计符需要 `fn + 0` 衰减成
+            // 指针，二者都不碰。
+            if *op == BinOp::Add {
+                let lz = is_zero_int_expr(&l_expr);
+                let rz = is_zero_int_expr(&r_expr);
+                if lz || rz {
+                    let kept = if lz { &r_expr } else { &l_expr };
+                    let kt = kept.ty();
+                    if (kt.is_int() || kt.is_ptr()) && kt == binop_ty {
+                        return kept.clone();
+                    }
+                }
+            }
             Expr::Binop {
                 op: *op,
                 l: Box::new(l_expr),

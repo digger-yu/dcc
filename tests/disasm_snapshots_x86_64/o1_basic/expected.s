@@ -1,7 +1,7 @@
 sum:
 push %r13
 mov %rsp,%r13
-sub $0x50,%rsp
+sub $0x40,%rsp
 mov %rbx,-0x8(%r13)
 mov %r12,-0x10(%r13)
 mov %r14,-0x18(%r13)
@@ -9,10 +9,8 @@ mov %r15,-0x20(%r13)
 mov %rdi,%r15
 mov %esi,%r14d
 mov $0x0,%eax
-movslq %eax,%rax
 mov %eax,%ebx
 mov $0x0,%eax
-movslq %eax,%rax
 mov %eax,%r12d
 movslq %r12d,%rax
 movslq %r14d,%r8
@@ -30,13 +28,7 @@ add %r8,%rax
 movslq %eax,%rax
 mov %eax,%ebx
 movslq %r12d,%rax
-add $0x0,%rax
-movslq %eax,%rax
-mov %eax,-0x30(%r13)
-movslq -0x30(%r13),%rax
 add $0x1,%rax
-movslq %eax,%rax
-add $0x0,%rax
 movslq %eax,%rax
 mov %eax,%r12d
 movslq %r12d,%rax
@@ -52,6 +44,6 @@ mov -0x8(%r13),%rbx
 mov -0x10(%r13),%r12
 mov -0x18(%r13),%r14
 mov -0x20(%r13),%r15
-add $0x50,%rsp
+add $0x40,%rsp
 pop %r13
 ret

@@ -43,11 +43,7 @@ movsbq %al,%rax
 pop %rcx
 mov %al,(%rcx)
 movslq %ebx,%rax
-add $0x0,%rax
-movslq %eax,%rax
 add $0x1,%rax
-movslq %eax,%rax
-add $0x0,%rax
 movslq %eax,%rax
 mov %eax,%ebx
 movslq %ebx,%rax

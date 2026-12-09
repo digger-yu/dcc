@@ -63,6 +63,21 @@ fn run_with_opts_inner(
     return_ranges: Option<&HashMap<String, SsaReturnRange>>,
 ) {
     if level < 2 {
+        // -O1 只跑 SSA 往返（建 → 重建 → regalloc），完整 pass 管线仍留在 -O2。
+        // 但 builder 用 `x + 0` 表达拷贝、且 post-inc 会产出用完即弃的快照
+        // （`_tpost_N = i + 0` 一条链里算两次）。这类死临时值在 -O2 被 DIE 顺手
+        // 清掉，在 -O1 却一直活到重建：它们让真正的临时值使用计数 >1 而无法
+        // 内联，最终落成栈槽往返 + `add $0x0`。这里只开这一条无副作用的本地
+        // 清理，不引入 GVN/SCCP 等全量 pass。
+        if level == 1 && !ssa_dbg_off("die") {
+            crate::pass_probe::probe_fn("ssa.die@O1", || {
+                dead_inst_elim(func);
+                // 顺带剔除不可达块：builder 为多出口循环留下的空 `.dead` 桩
+                // （`for.end.dead: Unreachable`）没有前驱，留在 IR 里只会
+                // 让重建、regalloc 与帧规划都把它算进去。
+                dead_bb_elim(func);
+            });
+        }
         return;
     }
     // 本函数的 SSA 迭代记账（`DCC_PASS_COUNT=1` 才累计）。

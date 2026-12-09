@@ -1058,8 +1058,14 @@ pub(crate) fn level() -> u8 {
     level_for_opt(2)
 }
 
-/// 与 `instructions.rs::peep_level_for` 同一口径：`O0→0 / O1→1 / O2→3 / O3→3`。
-/// `DCC_BLOCKOPT` 显式覆盖优先。
+/// 机器码级冗余归约档位；`DCC_BLOCKOPT` 显式覆盖优先。
+///
+/// `O1→1` 过去只开 `R_SEXT`，但 SSA 往返在 -O1 落地后，重建码里成串的
+/// `mov $imm,%r32; movsxd %r32,%r64` 与 `movsxd %r32,%r64` 普通装载需要
+/// `R_IMMSEXT`/`R_ZBITS`/`R_SLOT` 才能归约（SSA 的 `+0` 折叠只消掉了
+/// 一部分）。SQLite 上把 -O2 已验证的整组规则开到 -O1：`movslq` 31607→31243、
+/// 运行时间约 -6%，而 -O1 仍不跑 GVN/SCCP/IPA 等完整 SSA 管线。
+/// 显式 `DCC_BLOCKOPT` 仍可逐档覆盖；`O0→0 / O2/O3→3` 不变。
 pub(crate) fn level_for_opt(opt: u8) -> u8 {
     static LEVELS: [std::sync::OnceLock<u8>; 4] = [
         std::sync::OnceLock::new(),
@@ -1074,7 +1080,6 @@ pub(crate) fn level_for_opt(opt: u8) -> u8 {
             .and_then(|v| v.trim().parse::<u8>().ok())
             .unwrap_or_else(|| match opt.min(3) {
                 0 => 0,
-                1 => 1,
                 _ => 3,
             })
             .min(3)
