@@ -5477,6 +5477,15 @@ impl Preprocessor {
         self.expand_macros_map(line, LineMap::Block(phys_lines))
     }
 
+    /// token 快路径的输入上限（`DCC_PP_TOKEN_MAX` 可覆盖）。
+    ///
+    /// token 流不是零成本的：`MacroTok` 每个都带 `String` + `HashSet`，而整份
+    /// `.i` 常被当作**一个** active 块送进来（`emit_expanded_source` 只在指令
+    /// 边界切块），5.3 MB 的块实测物化成 ~1.36 M 个 token / ~320 MB 峰值，且整块
+    /// 只查一次展开缓存、拿不到复用收益；旧文本路径在同一输入上是 0.1 s / 27 MB。
+    /// 64 KiB 之上交回旧路径，指令边界之间切出来的小块仍走快路径。
+    const TOKEN_PATH_MAX_BLOCK: usize = 64 * 1024;
+
     /// 词法级宏展开（首选路径）。成功则返回 token 流展开后的源码文本；
     /// 遇到需要旧路径上下文的形状返回 `None`，由 `expand_macros_map` 回落。
     ///
@@ -5634,6 +5643,14 @@ impl Preprocessor {
             .map(|v| v == "0")
             .unwrap_or(false)
         {
+            return None;
+        }
+        // 大块交给旧文本路径（理由与阈值见 [`TOKEN_PATH_MAX_BLOCK`]）。
+        let max_input = std::env::var("DCC_PP_TOKEN_MAX")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(Self::TOKEN_PATH_MAX_BLOCK);
+        if line.len() > max_input {
             return None;
         }
         use crate::macro_tokens;

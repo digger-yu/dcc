@@ -411,6 +411,11 @@ fn substitute(
     Ok(out)
 }
 
+/// 展开后的 token 流上限。只防病态输入：正常宏展开的输出不会比输入大两个
+/// 数量级（一个 token 至少占 1 字节源文本）。超限返回 `Err`，调用方回落到
+/// 文本路径，二者语义等价，只是实现不同。
+const MAX_STREAM_TOKENS: usize = 131_072;
+
 /// 核心展开：结果与替换表就地插回流中，从原位置继续扫。没有轮数上限。
 pub(crate) fn expand(
     input: Vec<MacroTok>,
@@ -505,10 +510,16 @@ pub(crate) fn expand(
                     .map(|t| t.with_hide(hide.clone()))
                     .collect();
                 stream.splice(i..i, rep.iter().cloned());
+                if stream.len() > MAX_STREAM_TOKENS {
+                    return Err(());
+                }
                 continue;
             },
         };
         stream.splice(i..i + 1, replacement);
+        if stream.len() > MAX_STREAM_TOKENS {
+            return Err(());
+        }
         // 不前进 i：新插进来的 token 立即接受重扫（跨边界调用在这里自然接上）。
     }
     Ok(stream)

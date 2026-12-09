@@ -17171,6 +17171,24 @@ const INLINE_COST_LIMIT_ALWAYS: usize = 20 * INLINE_COST_LIMIT_STMT;
 /// 只有一个调用点时整块展开的上限：单点不复制代码，放宽到「实际上不设限」。
 const INLINE_COST_LIMIT_SINGLE_SITE: usize = 100_000;
 
+/// `-O1` 的语句位置预算（只作用于「显式 inline 的普通调用点」——`-O1` 的
+/// level 门只放这类 callee 进来，见 [`cost_limit`] 上方 `LEVEL_ALWAYS_ONLY` 的判据）。
+///
+/// 为什么与 [`INLINE_COST_LIMIT_STMT`]（200）分开：200 是 `-O2` 的口径，`-O1`
+/// 按它展开内核头文件里成批的 `static inline`（`mm/memory.i` 实测 19 470 次内联、
+/// 节点成本合计 529 791，`.text` 877 KB 对 12-07 的「-O1 不展开显式 inline」
+/// 677 KB，+30%），后续每个 pass 都要在放大后的 AST 上重扫一遍 —— 一个 TU 多
+/// 2.2 s / +45 MB。`-O1` 的定位是「便宜的优化」，gcc 的 early inliner 在 `-O1`
+/// 也只搬小体（cost 12 个 AST 节点 ≈ gcc `early-inlining-insns` 的几条指令）。
+/// 这两条线在 `mm/memory.i` 上把 `-O1` 拉回 12-02 的水平（同机交替测：4.2 s /
+/// 282 MB 对 4.5 s / 280 MB），`.text` 还比它小 5%。
+const INLINE_COST_LIMIT_STMT_O1: usize = 12;
+
+/// `-O1` 的单调用点预算。`-O2` 起单点放宽到不设限（不复制代码），但 `-O1`
+/// 仍要挡「只有一个调用点的大体」：它一样把调用者的 AST 撑大，下游 pass 的
+/// 成本随之上来。
+const INLINE_COST_LIMIT_SINGLE_SITE_O1: usize = 48;
+
 /// 尺寸护栏（单元增长预算）：本 TU 里**非强制、表达式位置**的整块展开总共
 /// 只许搬这么多 AST 节点。
 ///
@@ -17674,11 +17692,20 @@ pub(crate) fn cost_limit(req: &InlineRequest<'_>) -> usize {
             } else if req.call_sites <= 1 {
                 // 单点放宽优先于强制档：单点不复制代码，`always_inline` 也吃这条
                 // （历史上 `stmt_splice_cost_ok` 就是这个优先级，改动它会变产物）。
-                INLINE_COST_LIMIT_SINGLE_SITE
+                // `-O1` 的非强制调用点例外：单点的大体照样放大调用者，只放到
+                // [`INLINE_COST_LIMIT_SINGLE_SITE_O1`]。`always_inline`/`flatten`
+                // 是程序员硬要求，仍然不设限。
+                if forced || req.level >= 2 {
+                    INLINE_COST_LIMIT_SINGLE_SITE
+                } else {
+                    INLINE_COST_LIMIT_SINGLE_SITE_O1
+                }
             } else if forced {
                 INLINE_COST_LIMIT_ALWAYS
-            } else {
+            } else if req.level >= 2 {
                 INLINE_COST_LIMIT_STMT
+            } else {
+                INLINE_COST_LIMIT_STMT_O1
             }
         },
     }

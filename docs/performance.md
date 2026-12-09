@@ -217,3 +217,40 @@ qemu/KVM 环境问题。rseq 在 2 vCPU 上 scale-bound：三次尝试（`-o 120
 分别被切在 test 2 / test 6 的 1 967 of 2 048 / test 2，最好的那轮 5 ok / 0 not ok；其 test 9
 另撞上游 `kernel/entry/common.c` 锁递归缺陷（`f8184588`，未在本树），属环境事实而非编译器
 产出（报告 第 8.23.6 节）。
+
+### 本轮实测 (2026-12-09, R=15, `--check`)
+
+12-04～12-09 的优化重构把 `-O0/-O1` 的墙钟与峰值 RSS 抬了起来。按与 12-03 基线同协议
+（`PERF_JOBS=6`、`shard=tu`、`R=15`）跑 `--check`，一开始 **25 档判红**；根因两处，修完
+后 **18/18 PASS**（`== perf check: 0 failed, 0 skipped`，raw:
+`perf_raw/check-checkfix3-20261209T175709`）。
+
+两处根因都在「快路径该在多大规模上生效」这一层：
+
+1. **预处理 token 快路径没有规模上限**（`1a55e0af`/`fe02ab44` 引入）。`.i` 整份被当作
+   一个 active 块送进 `try_lexical_expand`（`emit_expanded_source` 只在 `#` 指令边界
+   切块），`mm/memory.i` 的 5.3 MB 块物化成 ~1.36 M 个 token（每个带 `String` +
+   `HashSet`）：预处理 0.10 s / 27 MB → 0.41 s / 100 MB，进程峰值 202 MB → 331 MB，
+   而整块只查一次展开缓存，拿不到任何复用收益。现在超过 64 KiB 的块交回旧文本路径
+   （`TOKEN_PATH_MAX_BLOCK`，`DCC_PP_TOKEN_MAX` 可覆盖）；`macro_tokens::expand` 另加
+   131 072 token 的输出上限，超限回落（两条路径语义等价）。
+2. **`-O1` 的显式 `inline` 展开没有档位预算**（`807b502b` 让 `-O1` 也展开显式 inline，
+   bcp-1.c / 990208-1.c 的正确性押在它上面）。它沿用 `-O2` 的 200 节点语句预算，内核 TU
+   上一个 `-O1` 多出 ~2.3 万次内联：`.text` +30%、opt 阶段 +2.2 s / +45 MB。现在
+   `-O1` 的非强制调用点单独一档：语句位置 12 节点、单点 48 节点
+   （`INLINE_COST_LIMIT_STMT_O1` / `INLINE_COST_LIMIT_SINGLE_SITE_O1`，量级≈ gcc 的
+   `early-inlining-insns`），`always_inline`/`flatten` 不受限。
+
+同机交替（12-02 的 `bin/dcc-kernel` vs 本轮产物，R=5，取中位）：
+
+| 编译单元 | 档 | 12-02 (ms / MB) | 本轮 (ms / MB) | 时间比 |
+|---|---|---|---:|---:|
+| fs/open.i | -O0 | 1541 / 203 | 1504 / 202 | ×0.98 |
+| mm/memory.i | -O1 | 4459 / 272 | 4164 / 277 | ×0.93 |
+| net/core/dev.i | -O1 | 7302 / 379 | 6748 / 390 | ×0.92 |
+| kernel/sched/core.i | -O2 | 13335 / 732 | 8696 / 423 | ×0.65 |
+
+其余 `-O1` 档与全部 `-O2` 档都快于 12-02（`-O2` 的时间/RSS 大幅下降主要来自单 TU
+并行发码改为 opt-in）；`-O1` 的 `.text` 比 12-02 小 5%。`make opt-eq` 报的 5 条 OPT-DIFF
+（`c_enum.c -O3`、`c_nested_loops_run.c -O2/-O3`、`c_uint64_to_double_rounding.c
+-O2/-O3`）在 12-02 二进制上逐条复现，属存量缺陷，与本轮改动无关。
