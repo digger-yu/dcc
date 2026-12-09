@@ -3186,15 +3186,18 @@ impl Codegen {
         }
 
         // 静态局部变量分析 pass + 预注册到 data/bss
+        let mut lap = std::time::Instant::now();
         self.static_local_map = crate::static_locals::analyze_static_locals(prog);
         self.pre_register_static_locals();
         self.collect_static_local_segments(prog);
         // 生成函数代码 (无 _start)
         self.emit_functions(prog);
         crate::debug::dbg_rss("cg-emit-functions");
+        crate::debug::dbg_lap("cg-emit-functions", &mut lap);
         // 修补 data_section 里的 label 地址差值 (同 compile_exec 路径)
         self.patch_label_diff_rels();
         crate::debug::dbg_rss("cg-patch-label-diff");
+        crate::debug::dbg_lap("cg-patch-label-diff", &mut lap);
 
         // 填充反汇编符号表 (全局变量 RIP-relative 引用)
         for (p, name) in &self.pending_data_rels {
@@ -3416,6 +3419,7 @@ impl Codegen {
             .take(custom_func_ranges.len())
             .copied()
             .collect();
+        crate::debug::dbg_lap("cg-move-sections", &mut lap);
 
         // IFUNC / CPUID 合成体：必须晚于上面那个 `move_ranges` 快照（自定义节搬迁只
         // 覆盖用户函数区间，合成代码不能被搬走），又必须早于 `patch_local_jumps`
@@ -3423,6 +3427,7 @@ impl Codegen {
         // `collect_rel_symbols`（resolver / IFUNC / `__dcc_cpu_model` 要进 symtab）。
         self.emit_ifunc_synthesis(prog);
         crate::debug::dbg_rss("cg-ifunc");
+        crate::debug::dbg_lap("cg-ifunc", &mut lap);
         // 所有标签已发射完成后, 先修补本地跳转, 并把最终仍未解析
         // asm 符号跳转转换为 pending code relocation。符号表收集
         // 依赖 pending_code_rels 中的外部符号, 所以必须先于符号表收集。
@@ -3431,6 +3436,7 @@ impl Codegen {
         // C++ 零成本异常: LSDA 必须在符号表定稿之前落位 —— FDE 的 LSDA 字段要
         // 引用 `.gcc_except_table` 节符号, 而局部符号只能排在全局符号之前。
         self.assemble_eh_lsda();
+        crate::debug::dbg_lap("cg-patch-jumps", &mut lap);
         // 收集所有符号 (STN_UNDEF → LOCAL → GLOBAL)。
         // 自 monolith 恢复的完整 ET_REL symtab 构建 (elf/rel_symbols.rs)：
         // 含 asm 函数符号、alias/target_clones 变体、嵌套函数、__mcount_loc、
@@ -3438,12 +3444,15 @@ impl Codegen {
         // 降级为复用 exec 路径的 collect_exec_symbols (仅剩死代码变量循环)。
         self.collect_rel_symbols(prog, &custom_func_offsets);
         crate::debug::dbg_rss("cg-collect-symbols");
+        crate::debug::dbg_lap("cg-collect-symbols", &mut lap);
         // 符号表定稿后发射 ET_REL 重定位、
         // init/fini_array 节与自定义节重定位搬迁。
         self.emit_rel_relocations(prog, &custom_func_ranges);
         crate::debug::dbg_rss("cg-rel-relocations");
+        crate::debug::dbg_lap("cg-rel-relocations", &mut lap);
         // C++ 零成本异常: 类型表重定位按符号名查索引, 因此必须在符号表定稿后。
         self.emit_eh_relocations();
+        crate::debug::dbg_lap("cg-eh-relocations", &mut lap);
     }
 
     /// `.bss` / `.bss.*` 才是「不占文件空间的 NOBITS」。

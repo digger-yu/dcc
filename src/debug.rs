@@ -1408,6 +1408,27 @@ pub(crate) fn dbg_rss_kb() -> u64 {
         .unwrap_or(0)
 }
 
+/// 阶段**内部**分段的墙钟打点：`DCC_DBG_MEM=1` 时打印「距上次 lap 的墙钟 + RSS」，
+/// 并把 `t` 重置到当前时刻。
+///
+/// 与 `dbg_phase` 的分工：`dbg_phase` 是从 TU 入口起的累计时间，只看阶段边界；
+/// codegen 内部有 6–7 段，拿累计读数相减既容易串段，也会把上一段耗时混进来
+/// （以前只有 `DBGRSS`，所以才出现「codegen 44% 却没有计时台账」）。
+/// 不参与任何判据、不进产物字节。
+pub(crate) fn dbg_lap(tag: &str, t: &mut std::time::Instant) {
+    if std::env::var_os("DCC_DBG_MEM").is_none() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let kb = crate::debug::dbg_rss_kb();
+    eprintln!(
+        "DBGLAP {tag}: t={:.3}s rss={} MB",
+        now.duration_since(*t).as_secs_f64(),
+        kb / 1024
+    );
+    *t = now;
+}
+
 /// 代码生成内部的粗粒度打点（`DCC_DBG_MEM=1` 或 `DCC_FN_RSS=1` 时打到 stderr）。
 ///
 /// 存在理由：`driver.rs` 的 `DBGPHASE codegen` 只有进入/离开两个点，而

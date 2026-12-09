@@ -5108,9 +5108,42 @@ fn nonnull_pointer_array_name(v: &VarDecl, defined: &HashSet<String>) -> Option<
     Some(v.name.name.to_string())
 }
 
+/// 程序里是否有任何 asm（文件级 `Decl::GlobalAsm` 或任一函数体内的语句级/表达式级 asm）。
+///
+/// **短路**是重点：`fold_nonnull_aggregate_conditions` 的语义是「见到 asm 就让全部
+/// 候选逃逸」，所以只要找到一处就能停，不必把整棵 AST 走完。复用的是
+/// `ast_dispatch::collect` 的同一张分派表 —— 不另起一个只认部分 asm 形态的 walker。
+fn nonnull_program_has_asm(prog: &Program) -> bool {
+    for decl in &prog.decls {
+        match decl {
+            Decl::GlobalAsm { .. } => return true,
+            Decl::Func(f) => {
+                if let Some(body) = &f.body {
+                    if crate::ast_dispatch::collect(body).any_asm {
+                        return true;
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
 fn nonnull_aggregate_escapees(prog: &Program, candidates: &HashSet<String>) -> HashSet<String> {
+    // 廉价总闸：文件级 asm 或**任何**函数体里的 asm（含 `asm goto` / 表达式 asm）
+    // 都让全部候选逃逸 —— 这是下面两个分支原有的 `extend` 语义。头文件密集的 TU
+    // （内核 `dev.i` 这类）里 asm 是常态，为了得出「全部逃逸」把每个函数体先 collect
+    // 一遍、再由主循环 collect 一遍，是 1 s 级的白跑；这里短路后就停在第一个 asm。
+    if nonnull_program_has_asm(prog) {
+        return candidates.iter().cloned().collect();
+    }
     let mut escaped = HashSet::new();
     for decl in &prog.decls {
+        // 已经全部逃逸就没有继续扫的意义（后面的插入只会在同一集合里打转）。
+        if escaped.len() == candidates.len() {
+            return escaped;
+        }
         let aliases = match decl {
             Decl::Var(v) => [
                 v.alias_name.as_deref(),
@@ -5138,8 +5171,9 @@ fn nonnull_aggregate_escapees(prog: &Program, candidates: &HashSet<String>) -> H
             },
             Decl::Func(f) => {
                 let Some(body) = &f.body else { continue };
-                if crate::ast_dispatch::collect(body).any_asm || nonnull_function_has_runtime_dim(f)
-                {
+                // 函数体 asm 已在开头的总闸里排除（有 asm 就直接全部逃逸返回），
+                // 这里只剩 VLA 一种「整函数不可分析」的判据。
+                if nonnull_function_has_runtime_dim(f) {
                     escaped.extend(candidates.iter().cloned());
                     continue;
                 }

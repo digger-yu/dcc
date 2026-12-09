@@ -153,6 +153,12 @@ grep -n 'facts.clone()' src/opt.rs
 
 ### 2.3 单 pass 热点（2026-12-03 复测，已不再是“待测”）
 
+> **2026-12-09 更新**：下表已被 §9.10 的三 TU 复测取代。`forward_memory_values` 经 §9.7 的
+> 每函数克隆修复后从 409 ms 降到 95 ms，不再是第二大项；`function_inline` 仍是第一；
+> `dev.i -O2` 上第二大项是**命中 0 次的 `fold_nonnull_aggregate_conditions`（1012 ms）**。
+> 引用预算请用 §9.10 的表。
+
+
 `kernel/sched/fair.i -O1` 当前总 **5.24 s**（release；12-02 记录是 10.9 s，差的那半是 `implicit_builtins` 的 O(N²)）。`DCC_PASS_STATS=1` 的 26 个 pass 合计 **2.16 s（41%）**，其余是前端/IR 下降/发射。前六名：
 
 | pass | ms | calls | 命中% |
@@ -229,7 +235,7 @@ grep -n 'facts.clone()' src/opt.rs
 - **做法**：①文档与判据里写死"PASSSTAT 的总时长不作墙钟结论，只看 pass 间相对占比"；②复测 `forward_memory_values`（fair.i -O1/-O2、core.i），与内层计时交叉验证。
 - **判据**：给出 `fair.i -O1` 的 pass 占比表，前三名合计 >50% 或 <30% 都要能解释。
 
-### L1 单 pass 热点治理（预期最大；M，2–3 人日，已由 L0-c 定量）— 🟡 第一轮负结果（§9.4）
+### L1 单 pass 热点治理（预期最大；M，2–3 人日，已由 L0-c 定量）— 🟡 第一轮负结果（§9.4）；2026-12-09 续：N2 已做、N3 负结果，见 §9.10.1；下一步 N4/N9
 
 - **病灶**：`function_inline` + `#2` = **734 ms / fair.i -O1 的 14%**（实测）；`forward_memory_values` **409 ms / 7.8%**。
 - **内联预算路线已否**（§9.4）：`DCC_INLINE_TU_NODES` / `DCC_INLINE_BODY_TU_NODES` 两个旋钮已落地（默认关闭、产物零变化），但在 `fair.i` 上不 bind；在 `open.i` 上能 bind 却**不改墙钟也不改产物**（被拒候选回落 `ExprSubst`）；`DCC_OPT_SKIP=function_inline` 直接 `rc=1`（`impossible constraint in 'asm'`）⇒ 强制内联不可裁。
@@ -702,11 +708,141 @@ drop 时按 `<parent>#<phase>` 记账；`flush` 的降序表天然把子阶段�
 `build_from_func` 在 `addr_taken` 非空时会构建两遍（探针 + 正式），值得先量「两遍各占多少、
 事实集已给出 `escaped_names` 时第一遍是否还能省」。
 
+### 9.10 全阶段归因与新台账（2026-12-09）
+
+> 口径：单机同日、单轮（未做交错 A/B），只用于**排序**，不构成「提速 X%」的结论。
+> 二进制 = `02629046`；`dev.i` 产物 sha256 = `7f6301d4…`（与 §9.9 同一枚）。
+
+**1）本次最大的发现：`codegen` 占 44%，而它没有计时台账。**
+
+`DCC_DBG_MEM=1` 只给阶段累计墙钟（`debug.rs::dbg_phase`），`cg-*` 那批走的是
+`dbg_mem`，**只有 RSS 没有时间**。所以「优化 pass 占 41%」只是这 41% 内部可归因，
+另外 44% 目前无法定位到具体环节。
+
+| 阶段（`dev.i -O2`，总 14.83 s） | 耗时 | 占比 | 有计时台账 |
+|---|---:|---:|---|
+| preprocess | 0.75 s | 5% | ✅ |
+| parse | 0.85 s | 6% | ✅ |
+| cprop-pre-sanitize + lower | 0.45 s | 3% | ✅ |
+| opt-passes | 6.10 s | 41% | ✅ PASSSTAT |
+| **codegen** | **6.47 s** | **44%** | ❌ 只有 `DBGRSS` |
+
+`fs/open.i -O2`（总 2.63 s）同形：preprocess 0.39 / parse 0.44 / cprop+lower 0.19 /
+opt 0.96 / codegen 0.59。codegen 段 RSS 从 388 MB 涨到 714 MB（`dev.i`），
+峰值也在这一段。
+
+**2）opt-passes 内部（top-level 合计，子阶段已折叠）**
+
+| pass | `dev.i -O2` ms（占比） | `open.i -O2` ms（占比） | `fair.i -O1` ms（占比） | 命中 |
+|---|---:|---:|---:|---:|
+| `function_inline` | 2061（36.3%） | 474（49.9%） | 823（41.1%） | 100% |
+| `fold_nonnull_aggregate_conditions` | **1012（17.8%）** | — | — | **0%** |
+| `run_ssa_passes` | 930（16.4%） | 60（6.3%） | — | 100% |
+| `propagate_const_stores_forward` | 230（4.1%） | 17（1.8%） | 230（11.5%） | 50–67% |
+| `drop_unused_static_inline_defs` | 216（3.8%） | 135（14.2%） | 178（8.9%） | 100% |
+| `cross_function_dce` | 174（3.1%） | 23（2.4%） | — | 100% |
+| `fold_constant_branches` | 170（3.0%） | — | 153（7.6%） | 20–75% |
+| `fold_asm_immediate_consts` | 94（1.7%） | 53（5.6%） | 80（4.0%） | 100% |
+| `propagate_const_locals_in_conditions` | 105（1.9%） | 19（2.0%） | 72（3.6%） | 100% |
+| `forward_memory_values` | 98（1.7%） | 27（2.8%） | 95（4.7%） | 33–50% |
+
+内联子阶段（`dev.i -O2`）：`#walk` 1781 ms、`#visit` 1727 ms、
+**`#table` 561 ms**、`#2` 437 ms。`#table` 是 §9.8 预计算引入的新形状——
+它对**全部有体函数**（`dev.i` 实测 9314 个）做 `scan_block` + `measure_items`，
+其中只有 3294 个出现在任何调用点上（其余从未作为 callee 被判定过）。
+
+**3）两处「白跑」**
+
+- `fold_nonnull_aggregate_conditions`：`dev.i -O2` **1012 ms、命中 0**。§10.4 把它
+  下沉到 O1 后没有配套的廉价门，于是每个 TU 对**每个函数**跑一次
+  `ast_dispatch::collect`（`opt.rs:4988`）再什么都不改。
+- `fold_constant_branches`：`fair.i -O1` 5 次调用只 1 次命中（命中 44 ms、未命中 110 ms）；
+  `propagate_const_stores_forward` 在 `dev.i` 2 次调用里 miss 115 ms。
+  两者都是固定跑 n 次，而不是拿上一轮的 `changed` 位驱动。
+
+**4）尺子缺口**
+
+| 缺口 | 位置 | 后果 |
+|---|---|---|
+| codegen 无阶段计时 | `src/debug.rs`（`cg-*` 走 `dbg_mem`） | 44% 的 TU 时间不可归因 |
+| `ParseProfile` 4 个字段从未赋值 | `parse_profile.rs:9-14`（`lex_time_ns`/`ast_node_count`/`alloc_count`/`alloc_bytes`） | `--profile-parse` 输出里 4 项恒 0，已确认全仓无写入点 |
+| release 剥符号 | `Cargo.toml:20`（`strip = "symbols"`） | perf 拿不到 pass/函数级符号 |
+| 三套读数各自为政 | `DBGPHASE` / `PASSSTAT` / `DCC_RTIME` / `--profile-parse` | 没有一张 GCC `-ftime-report` 式的总表；PASSSTAT 也没有「pass 合计 / TU %」汇总行 |
+
+**5）按收益/可判定性排的新清单**
+
+| # | 项 | 预期 | 成本 | 判据 |
+|---|---|---|---|---|
+| N1 | codegen 阶段计时（`cg-emit-functions` / `cg-collect-symbols` / `cg-rel-relocations` / `be-compile-module`） | 0（解锁 44%） | S | 时间之和 ≈ `codegen` 段 |
+| N2 | `fold_nonnull_aggregate_conditions` 加廉价门 | `dev.i` −1.0 s（≈7%） | S | 产物 sha256 不变 + PASSSTAT 该行 <50 ms |
+| N3 | `function_inline#table` 改惰性（只算真被判决的 callee） | ~~−0.4~0.5 s~~ **实测无收益，已回退** | M | 产物 sha256 不变 + `#table` <150 ms |
+| N4 | `fold_constant_branches` / `propagate_const_stores_forward` 用 `changed` 位驱动 | 100~200 ms | S | 产物不变 |
+| N5 | `run_ssa_passes#build` 两遍构建合并（事实集已给 `escaped_names`） | 200~400 ms | M | 产物不变 |
+| N6 | `drop_unused_static_inline_defs` 名字 intern 成 `u32` + 位图 | 100~150 ms | M | 产物不变 |
+| N7 | 共享 per-function `ast_dispatch::collect`（12 个调用点，随体变更失效） | 待测 | M | 产物不变 |
+| N8 | `ParseProfile` 补 4 字段 + bench profile 带符号 + 汇总成一张表 | 0 | S | 字段非 0 / 有符号 |
+| N9 | 内联判定前不克隆（§9.8 已定位的下一步；`#snapshot` 92 ms） | 待测 | L | 产物不变 |
+| N10 | 前端 L3 三小刀（§2.2 需按 `TyBox` 后口径复测） | 3–5% | M | calls −10% + 墙钟不退化 |
+
+N1–N3 是本次按顺序做的三项，执行结果见 §9.10.1。
+
+#### 9.10.1 N1–N3 执行结果（2026-12-09 晚，同一 `dev.i -O2`）
+
+**N1（已做）：codegen 计时落地，44% 全部落在 `emit_functions`。**
+
+`debug.rs` 新增 `dbg_lap(tag, &mut Instant)`（`DCC_DBG_MEM=1` 时打印区间墙钟 + RSS），
+`compile_rel` 在启动静态局部分析前起表，`backend.rs::compile` 另起一张。读数（总 codegen
+6.67 s）：
+
+| 分段 | ms |
+|---|---:|
+| `cg-emit-functions`（含静态局部分析） | **6515** |
+| `cg-patch-label-diff` | 0 |
+| `cg-move-sections` | 2 |
+| `cg-ifunc` | 0 |
+| `cg-patch-jumps`（本地跳转 + LSDA） | 2 |
+| `cg-collect-symbols` | 20 |
+| `cg-rel-relocations` | 6 |
+| `cg-eh-relocations` | 0 |
+| `be-aux-sections` | 2 |
+
+结论：后续要动 codegen，只能从 `emit_functions` 内部切（按函数归因），外围后处理合计 <40 ms。
+
+**N2（已做）：`fold_nonnull` 从 1012 ms 降到 1.662 ms，产物 sha256 不变。**
+
+根因不是主循环，而是 `nonnull_aggregate_escapees`：它先对每个函数体
+`ast_dispatch::collect` 判 asm，再走两遍 `walk_block_ref`；而一旦任一函数有 asm（内核 TU 的
+常态）或文件级 `GlobalAsm`，全部候选都会逃逸，主循环根本不会执行。新增
+`nonnull_program_has_asm` 做短路总闸（复用 `ast_dispatch::collect`，不另起 walker），
+并在逃逸集合已覆盖全部候选时提前返回。实测 `PASSSTAT fold_nonnull_aggregate_conditions`
+1012 → **1.662 ms**，`/tmp/base.o` 对 `dev.i -O2` 的 sha256 仍为 `7f6301d4…`。
+
+**N3（已试，已回退）：惰性量尺不省总时间。**
+
+把 `measure_items`（节点数/最大局部/臂体预算）改成 `CalleeFacts` 里的 `OnceLock` 按需算，
+`#table` 从 585 ms 降到 551 ms，但量尺成本原样搬进 `#walk`（1731 → 1801 ms）。
+交替 A/B 三轮（`dev.i -O2` 全量墙钟，两枚二进制产物 sha256 相同）：
+
+| 版本 | 三轮 ms | 均值 |
+|---|---|---:|
+| 回退版（量尺在建表时算） | 13658 / 13473 / 13554 | **13562** |
+| 惰性量尺 | 13598 / 13784 / 13323 | **13568** |
+
+差异在噪声内，故回退，不保留这次复杂度。拆分读数（`#table` 内部，两次 pass 合计）：
+`scan_block` 397–410 ms（68–70%）、剩余事实构造 134–158 ms（23–27%）、SCC 9 ms、asm 名 6 ms。
+`scan_block` 不能惰性化：`sites` 必须数全 TU 的调用点，才能保证内联判决与旧实现逐位一致。
+这项的真实下一步见 N9（`#snapshot` 的 92 ms 深克隆）与“把体形/量尺并进同一次扫描”（需先证明
+两张 walker 覆盖一致）。
+
 ### 9.6 下一步
 
-1. **L1 第二轮**：`function_inline` 内部计时三段（候选枚举 / cost 计算 / 搬运）+ `forward_memory_values` 廉价门；目标 `fair.i -O1` ≤3.92 s（干净基线 4.45 s）。
-2. **L2**：`opt.rs:899-902` 的 facts 整表 clone；两条尺子（`perf.json` + `alloc_count`）都已就位。
-3. 用 `kpi_share_probe.sh` 重测份额，替换 51.38%/10.66% 这组 12-02 读数。
+1. **N1/N2/N3 已完成**（结果见 §9.10.1）：codegen 计时已落地且 44% 全在 `emit_functions`；
+   `fold_nonnull` 1012 → 1.7 ms；`#table` 惰性量尺实测无收益，已回退。接着做 **N4**，
+   以及 codegen 的 per-function 归因（N1 解锁后的第一条）。
+2. **L1 第二轮**：`function_inline` 内部计时三段（候选枚举 / cost 计算 / 搬运）+ `forward_memory_values` 廉价门；目标 `fair.i -O1` ≤3.92 s（干净基线 4.45 s）。
+3. **L2**：`opt.rs:899-902` 的 facts 整表 clone；两条尺子（`perf.json` + `alloc_count`）都已就位。
+4. 用 `kpi_share_probe.sh` 重测份额，替换 51.38%/10.66% 这组 12-02 读数。
+
 
 ---
 

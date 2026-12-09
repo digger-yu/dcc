@@ -31,11 +31,14 @@ impl Backend for Codegen {
 
     fn compile(&mut self, input: &CompileInput<'_>) -> Result<CommonImage, Vec<Diagnostic>> {
         apply_emit_options(self, input);
+        let mut lap = std::time::Instant::now();
         // Perform the existing code generation (inherent Codegen::compile)
         self.compile_module(input.module);
         crate::debug::dbg_rss("be-compile-module");
+        crate::debug::dbg_lap("be-compile-module", &mut lap);
         build_aux_sections(self, input);
         crate::debug::dbg_rss("be-aux-sections");
+        crate::debug::dbg_lap("be-aux-sections", &mut lap);
 
         // Map to CommonImage with explicit field mapping
         Ok(CommonImage {
