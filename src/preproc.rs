@@ -460,9 +460,14 @@ pub struct Preprocessor {
     /// 弹出的子层并进父层（所父条目继承了子条目「曾在什么状态下生成」）。
     /// 栈底是主文件自己（不落盘，只汇合）。
     identity_scopes: RefCell<Vec<IdentityScope>>,
-    /// #line 行号重映射: (触发物理行号, 重映射后的行号, 可选文件名)
-    /// 在 __LINE__ 展开时查找最近的映射, 计算偏移后的行号
-    line_remapping: Vec<(u32, u32, Option<String>)>,
+    /// 当前生效的行号重映射: (触发物理行号, 重映射后的行号)。
+    /// `#line`/GNU 行标记只在**本文件**内生效，所以 `process_text` 进出时
+    /// 保存/恢复（嵌套 include 不会把内层的重映射漏给外层）；`__LINE__` 与
+    /// `line_map` 都按它算逻辑行号。
+    line_remap: Option<(u32, u32)>,
+    /// `-fpreprocessed`: 输入已预处理过，宏展开与 #define/#include/#if 一律停用，
+    /// 只保留行标记、`#pragma` 与 `#error`/`#warning`（GCC 口径）。
+    preprocessed_input: bool,
     /// -trigraphs: 启用 C89 trigraph 替换
     trigraphs: bool,
     /// 目标平台类型大小信息 (用于 sizeof/__alignof__ 求值)
@@ -958,6 +963,10 @@ pub fn pua_mapped_byte(bytes: &[u8], i: usize) -> Option<u8> {
 /// 一次挡住 `xgcc` 需要的十几个 TU。用户显式 `-U` 必须能删掉**任何**宏，包括内置宏。
 pub const DCC_UNDEF_SENTINEL: &str = "\u{1}dcc-undef-macro\u{1}";
 
+/// 预处理一个 TU。
+///
+/// 参数列表刻意保持原样：它在全仓有 127 个调用点（多数在单元测试里），
+/// 只给 driver 用的开关走 [`preprocess_with`]，免得每个调用点都改。
 #[allow(clippy::too_many_arguments)]
 pub fn preprocess(
     src: &[u8],
@@ -980,6 +989,60 @@ pub fn preprocess(
     warn_undef: bool,
     undef_builtins: bool,
     opt_level: u8,
+) -> PreprocessOutput {
+    preprocess_with(
+        src,
+        file,
+        include_paths,
+        system_paths,
+        quote_paths,
+        after_paths,
+        defines,
+        std_mode,
+        force_includes,
+        freestanding,
+        pch_opts,
+        kernel_code_model,
+        short_wchar,
+        target,
+        macro_prefix_maps,
+        macro_depth_limit,
+        trigraphs,
+        warn_undef,
+        undef_builtins,
+        opt_level,
+        false,
+    )
+}
+
+/// 与 [`preprocess`] 相同，外加 `preprocessed_input`（`-fpreprocessed`）。
+///
+/// `preprocessed_input = true` 时输入已经过一次预处理：不再展开宏，也不再执行
+/// `#define`/`#undef`/`#include`/`#if` 一族（GCC 只保留行标记、`#pragma` 与
+/// `#error`/`#warning`）。ccache/distcc 把 `.i` 直传编译器时就走这条。
+#[allow(clippy::too_many_arguments)]
+pub fn preprocess_with(
+    src: &[u8],
+    file: &str,
+    include_paths: &[PathBuf],
+    system_paths: &[PathBuf],
+    quote_paths: &[PathBuf],
+    after_paths: &[PathBuf],
+    defines: &[(String, Option<String>)],
+    std_mode: StdMode,
+    force_includes: &[String],
+    freestanding: bool,
+    pch_opts: &PchOptions,
+    kernel_code_model: bool,
+    short_wchar: bool,
+    target: &TargetTriple,
+    macro_prefix_maps: &[(String, String)],
+    macro_depth_limit: usize,
+    trigraphs: bool,
+    warn_undef: bool,
+    undef_builtins: bool,
+    opt_level: u8,
+    preprocessed_input: bool,
 ) -> PreprocessOutput {
     // 源码允许字符串/字符字面量包含任意字节 (C 执行字符集语义),
     // 用无损 PUA 映射解码而非拒绝非 UTF-8 源文件。
@@ -1055,7 +1118,8 @@ pub fn preprocess(
         identity_scopes: RefCell::new(Vec::new()),
         asm_mode: file.ends_with(".S") || file.ends_with(".s"),
         cpp_mode: std_mode.is_cpp(),
-        line_remapping: Vec::new(),
+        line_remap: None,
+        preprocessed_input,
         trigraphs,
         // 从 Target 获取类型大小/对齐信息
         target_ptr_size: target_resolved.ptr_size,
@@ -2832,6 +2896,9 @@ impl Preprocessor {
     fn process_text(&mut self, text: &str, file: &str) {
         let saved_file = self.file.clone();
         let saved_in_comment = self.in_comment;
+        // `#line`/行标记只在本文件内生效：include 的递归会在这里保存/恢复，
+        // 内层头文件里的重映射不会漏给外层，外层也不会污染内层。
+        let saved_remap = self.line_remap;
         self.file = file.to_string();
         // Each included source file undergoes translation phase 3 independently.
         // A malformed comment must not consume text from its includer.
@@ -2987,6 +3054,7 @@ impl Preprocessor {
         }
         self.in_comment = saved_in_comment;
         self.file = saved_file;
+        self.line_remap = saved_remap;
     }
 
     /// 对累积的活跃源码块做宏展开并写入输出。
@@ -3013,7 +3081,12 @@ impl Preprocessor {
     /// 行号追踪由 line_map 负责, 不再保持输出行号与源行号物理对齐。
     fn emit_expanded_source(&mut self, src: &str, spans: &[(u32, u32)]) {
         let phys_lines: Vec<u32> = spans.iter().map(|&(s, _)| s).collect();
-        let expanded = self.expand_macros(src, &phys_lines);
+        // `-fpreprocessed`：输入已展开过，标识符原样输出（GCC 同口径）。
+        let expanded = if self.preprocessed_input {
+            src.to_string()
+        } else {
+            self.expand_macros(src, &phys_lines)
+        };
         // 立即应用展开阶段累积的 _Pragma 字符串, 以确保后续 # 指令能感知其效果
         let pragmas: Vec<(String, u32)> = std::mem::take(&mut *self.pending_pragmas.borrow_mut());
         for (p, line_no) in pragmas {
@@ -3022,6 +3095,10 @@ impl Preprocessor {
         let lines: Vec<&str> = expanded.split('\n').collect();
         for (i, &(phys_start, _phys_end)) in spans.iter().enumerate() {
             let line = lines.get(i).copied().unwrap_or("");
+            // 行映射记**逻辑行号**：`#line`/行标记生效时，`file` 已经换成标记里的
+            // 文件名，行号必须同步换成标记里的行号，否则 (file, line) 自相矛盾
+            // （诊断、DWARF 行表、`-E` 行标记都会带着这个矛盾）。
+            let logical_start = self.apply_line_remapping(phys_start);
             // 始终输出占位行以保持输出行号与源行号同步
             // (注释行/空行/_Pragma 行均需占位)
             let out_start = self.out_lines + 1;
@@ -3036,12 +3113,13 @@ impl Preprocessor {
             self.line_map.push(LineSpan {
                 out_start,
                 file: self.file.clone(),
-                src_start: phys_start,
+                src_start: logical_start,
                 count: 1,
             });
         }
         // 兜底: 展开结果行数多于输入行数时写全，并映射到最后一个源行。
-        let fallback_src = spans.last().map(|&(s, _)| s).unwrap_or(1);
+        let fallback_phys = spans.last().map(|&(s, _)| s).unwrap_or(1);
+        let fallback_src = self.apply_line_remapping(fallback_phys);
         for line in lines.iter().skip(spans.len()) {
             if !line.is_empty() {
                 let out_start = self.out_lines + 1;
@@ -3108,10 +3186,11 @@ impl Preprocessor {
     fn preserve_lines(&mut self, start: u32, _end: u32) {
         let out_start = self.out_lines + 1;
         // 不发空行, 只记录 line_map 以便后续行号反查
+        let logical_start = self.apply_line_remapping(start);
         self.line_map.push(LineSpan {
             out_start,
             file: self.file.clone(),
-            src_start: start,
+            src_start: logical_start,
             count: 0, // 无实际输出行
         });
     }
@@ -3541,6 +3620,32 @@ impl Preprocessor {
         let after_hash = line[1..].trim_start();
         // 处理行续接 (\ at end)
         let directive = after_hash;
+
+        // GNU 行标记 `# 42 "file.c" [1|2|3|4]`：gcc/clang 的 `-E` 输出与 ccache
+        // 的 direct mode 用它携带「下一行来自哪个文件的第几行」。C 标准里没有这个
+        // 拼写，语义与 `#line 42 "file.c"` 相同；第 4 个起的 flag 只说明「进入/
+        // 返回某个文件、是否系统头」，文件名本身已经在标记里，不需要维护栈。
+        //
+        // 为什么数字开头不能落到后面「忽略未知指令」：`.i` 直传时整份输入都是这种
+        // 行，忽略掉就等于把所有 `__LINE__`/诊断压回物理行号（ccache 的 direct
+        // mode 也就拿不到源文件归属）。
+        if directive.starts_with(|c: char| c.is_ascii_digit()) {
+            if self.is_active() {
+                self.handle_linemarker(directive, line_no);
+            }
+            return;
+        }
+
+        // `-fpreprocessed`：输入已预处理过，不再执行宏/条件/include 指令，
+        // 只保留行标记（上面已处理）、`#pragma`、`#error`/`#warning`。
+        if self.preprocessed_input
+            && !directive.starts_with("line")
+            && !directive.starts_with("pragma")
+            && !directive.starts_with("error")
+            && !directive.starts_with("warning")
+        {
+            return;
+        }
 
         if let Some(rest) = directive.strip_prefix("include_next") {
             // 必须在 "include" 之前匹配，否则 include_next 会被当成 include
@@ -5007,23 +5112,17 @@ impl Preprocessor {
                 // 记录行号重映射: 从下一行开始, 行号变为 n
                 // line_no 是当前 #line 指令所在的物理行
                 // 下一行的物理行号是 line_no + 1, 其逻辑行号应为 n
-                let filename = {
-                    let remainder = parts.next().unwrap_or("").trim();
-                    if let Some(stripped) = remainder.strip_prefix('"') {
-                        if let Some(end) = stripped.find('"') {
-                            let f = stripped[..end].to_string();
-                            self.file = f.clone();
-                            Some(f)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
+                // 文件名只影响 `self.file`（诊断/DWARF/`-E` 标记的归属），
+                // 行号重映射只记 (触发物理行, 逻辑行)。
+                let remainder = parts.next().unwrap_or("").trim();
+                if let Some(stripped) = remainder.strip_prefix('"') {
+                    if let Some(end) = stripped.find('"') {
+                        self.file = stripped[..end].to_string();
                     }
-                };
-                // 记录重映射: (触发物理行号, 重映射后的行号, 可选文件名)
+                }
+                // 记录重映射: (触发物理行号, 重映射后的行号)
                 // 对于物理行 line_no + 1, 其逻辑行号为 n
-                self.line_remapping.push((line_no, n, filename));
+                self.line_remap = Some((line_no, n));
                 // 同时更新 cur_line 以保持 __LINE__ 在非展开路径的一致性
                 self.cur_line = n.saturating_sub(1);
             },
@@ -5037,19 +5136,44 @@ impl Preprocessor {
         }
     }
 
+    /// 处理 GNU 行标记: `# <num> ["file"] [flags]`。
+    ///
+    /// 语义与 `#line <num> ["file"]` 相同（下一行就是 `num` 行）。GCC 的扩展是
+    /// 允许 `num == 0`：`-E` 输出开头的 `# 0 "a.c"` / `# 0 "<built-in>"` 这类
+    /// 伪标记，C 标准只允许正数（C11 6.10.4p3）。
+    fn handle_linemarker(&mut self, rest: &str, line_no: u32) {
+        let rest = rest.trim();
+        let mut parts = rest.splitn(2, |c: char| c.is_whitespace());
+        let num_str = parts.next().unwrap_or("");
+        let Ok(n) = num_str.parse::<u32>() else {
+            // 数字打头但不是合法标记（如 `# 1abc`）：按未知指令忽略，不诊断。
+            return;
+        };
+        let remainder = parts.next().unwrap_or("").trim();
+        let filename = remainder
+            .strip_prefix('"')
+            .and_then(|stripped| stripped.find('"').map(|end| stripped[..end].to_string()));
+        if let Some(f) = &filename {
+            self.file = f.clone();
+        }
+        // `# 0` 只标注伪文件；紧接着就会有真正的 `# 1 "real.c"`。不为它建
+        // 重映射，否则下一行会被折成 0 号行。
+        if n == 0 {
+            return;
+        }
+        self.line_remap = Some((line_no, n));
+        self.cur_line = n.saturating_sub(1);
+    }
+
     /// 应用 #line 行号重映射: 给定物理行号, 返回重映射后的逻辑行号
     /// 查找最近的 #line 指令, 计算偏移: 逻辑行号 = 重映射行号 + (物理行号 - 触发行号 - 1)
     fn apply_line_remapping(&self, phys_line: u32) -> u32 {
-        // 从后向前查找第一个触发行号 < phys_line 的重映射
-        for &(trigger_line, mapped_line, _) in self.line_remapping.iter().rev() {
-            if phys_line > trigger_line {
-                // 计算偏移: 物理行号与触发行号的差值
-                let offset = phys_line - trigger_line - 1;
-                return mapped_line + offset;
-            }
+        match self.line_remap {
+            // 重映射从「触发行的下一行」开始生效。
+            Some((trigger, mapped)) if phys_line > trigger => mapped + (phys_line - trigger - 1),
+            // 没有重映射（或问的是触发行本身），返回原始物理行号。
+            _ => phys_line,
         }
-        // 没有重映射, 返回原始物理行号
-        phys_line
     }
 
     /// 处理 #pragma pack() / pack(n) / pack(push[,n]) / pack(pop[,n])

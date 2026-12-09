@@ -944,20 +944,46 @@ opt-in 是必要的。
 `tests/integration/glue_misc.rs::m2_6_multi_file_stream_output_is_ordered` 连跑 8 轮
 钉住顺序与字节。
 
-**尚未改、留待决策的两项**
+**尚未改、留待决策的一项**
 
 1. **多文件 `-j` 默认值是 `available_parallelism()`**（`src/driver.rs:1363`），即
    `dcc -c a.c b.c` 隐式开 2~N 线程。GCC 对多文件是串行，并行只属于外层；这里与
    GCC 不一致，嵌进 `make -j` 的多源规则会叠乘。改成默认 1、显式 `-j` 才并行更贴近
    模型，但会牺牲直接调用的便利，所以先记账不动。
-2. **`-E` 输出没有 `# 1 "file"` linemarker**，且输入侧的 linemarker 不生效
-   （`# 100 "fake.c"` 后的 `__LINE__` 被折成源码行 2，而非 101）。dcc 自己吃 `.i`
-   不受影响（宏已展开），但 ccache 的 direct mode 依赖 linemarker 做行号映射，
-   `-fpreprocessed` 也只是「unknown -f option ignored」。属于「适配 ccache/distcc」
-   的实质缺口，不是优化器/发码问题。
 
 **排除**：`MergedModule::get_function` 的线性 `iter().find`（LTO 唯一一处线性符号查找）
 只在单元测试里被调用，不在热路径，不构成 O(n²)。
+
+#### 9.10.4 行标记（linemarker）：`-E` 输出、输入识别与 `-fpreprocessed`
+
+ccache 的 direct mode / distcc 把预处理产物反查回源文件，靠的是 `# <line> "<file>"`。
+这一轮补齐了三段：
+
+1. **`-E` 输出发标记**（`src/driver.rs`）：用已有的 `insert_linemarkers`（原来只服务
+   `.S`）按 `line_map` 在「文件变了 / 行号不连续」处插标记；C 与 `.S` 两条 `-E` 都发。
+   `-P`（含 `-Wp,-P`）抑制，与 GCC 同义。标记的**行号取逻辑行**（见第 3 点）。
+2. **输入识别**（`src/preproc.rs::handle_linemarker`）：`# 100 "fake.c" [1|2|3|4]`
+   等价于 `#line 100 "fake.c"`。`# 0 "x"` 是 GCC 给伪文件（`<built-in>`）的扩展，
+   照收不报错。**行号语义以 GCC 为准：标记描述的是下一行，`# 100` 后第一行是 100**
+   （实测 `gcc -E`：`# 100 "fake.c"` + `int a = __LINE__;` → `a = 100`）。
+   顺带修正：`#line` 的重映射原来是整实例 append-only，`#include` 里出现 `#line`
+   会漏给外层；现在改为「当前态 + `process_text` 进出保存恢复」，符合「只在本文件
+   内生效」。
+3. **`line_map` 记逻辑行号**：`file` 已经被标记换成真实源文件，行号必须同步换，否则
+   (file, line) 自相矛盾（诊断、DWARF 行表、`-E` 标记都会带着这个矛盾）。无 `#line`/
+   标记时逻辑行 == 物理行，行为不变。
+4. **`-fpreprocessed`**：不再刷 `unknown -f option ignored`，并实现 GCC 口径 —— 不再
+   展开宏、不执行 `#define`/`#include`/`#if` 一族，只保留行标记、`#pragma`、
+   `#error`/`#warning`。走 `preprocess_with`（`preprocess` 的 127 个调用点保持原签名）。
+
+**读数**：7 个内核 TU 的 `.i` 各插 3 400 条人工标记后重编，产物与无标记版**逐字节
+相同**；`net/core/dev.i`（8.7 MB / 17 万行）带标记 9.47 s vs 不带 9.89 s（噪声内，
+重映射是 O(1) 当前态而非每行扫表）。诊断归属实测：`gcc -E orig.c > orig.i` 后
+`dcc -c orig.i` 报 `orig.c:3:10`，与 gcc 完全一致（此前报 `orig.i:<输出行>`）。
+
+**仍未对齐**：`.debug_line` 的行号取的是 AST span（预处理输出行），没有走 `line_map`，
+所以 `.i` 的 DWARF 仍写 `orig.i:<输出行>` 而不是 `orig.c:3`。这是**存量**缺口
+（`.c` + 头文件宏展开时也一样），不属于本轮；诊断侧已经正确。
 
 
 ---

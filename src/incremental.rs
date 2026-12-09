@@ -526,6 +526,8 @@ mod tests {
             cf_protection: false,
             preprocess_only: false,
             dump_macros: false,
+            no_linemarkers: false,
+            preprocessed_input: false,
             force_includes: vec![],
             pch_opts: crate::preproc::PchOptions::default(),
             syntax_only: false,

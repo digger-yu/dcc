@@ -105,19 +105,23 @@ pub struct Config {
     pub emit_asm: bool,    // -S: 输出汇编文本 .s
     /// --asm-fallback=gas|error: 内联汇编编不出时是报错还是整 TU 降级为 GAS 文本
     pub asm_fallback: AsmFallback,
-    pub preprocess_only: bool,                // -E: 只做预处理
-    pub dump_macros: bool,                    // -dM: 预处理后输出所有宏定义
-    pub force_includes: Vec<String>,          // -include file: 强制包含文件
+    pub preprocess_only: bool, // -E: 只做预处理
+    pub dump_macros: bool,     // -dM: 预处理后输出所有宏定义
+    /// `-P`: 不在预处理/汇编文本输出里发 `# N "file"` 行标记（GCC 同义）。
+    pub no_linemarkers: bool,
+    /// `-fpreprocessed`: 输入已经过一次预处理（ccache/distcc 直传 `.i`）。
+    pub preprocessed_input: bool,
+    pub force_includes: Vec<String>, // -include file: 强制包含文件
     pub pch_opts: crate::preproc::PchOptions, // PCH (预编译头): -fpch-include / -fpch-create
-    pub syntax_only: bool,                    // -fsyntax-only: 只做语法检查, 不生成代码
-    pub emit_module_file: Option<PathBuf>,    // --emit-module-file=foo.bmf: 输出模块接口 (BMF)
-    pub dep_file: Option<PathBuf>,            // -MF: 依赖文件输出路径
-    pub dep_target: Option<String>,           // -MT/-MQ: 依赖文件中的目标名
-    pub gen_dep: bool,                        // -M/-MM/-MD/-MMD: 是否生成依赖文件
-    pub dep_mmd_only: bool,                   // -MM/-MMD: 排除系统头文件
-    pub dep_phony: bool,                      // -MP: 为每个头文件生成 phony 目标
-    pub dep_no_compile: bool,                 // -M/-MM: 仅生成依赖, 不编译
-    pub dep_quote_target: bool,               // -MQ: 对目标中的 $ 转义
+    pub syntax_only: bool,           // -fsyntax-only: 只做语法检查, 不生成代码
+    pub emit_module_file: Option<PathBuf>, // --emit-module-file=foo.bmf: 输出模块接口 (BMF)
+    pub dep_file: Option<PathBuf>,   // -MF: 依赖文件输出路径
+    pub dep_target: Option<String>,  // -MT/-MQ: 依赖文件中的目标名
+    pub gen_dep: bool,               // -M/-MM/-MD/-MMD: 是否生成依赖文件
+    pub dep_mmd_only: bool,          // -MM/-MMD: 排除系统头文件
+    pub dep_phony: bool,             // -MP: 为每个头文件生成 phony 目标
+    pub dep_no_compile: bool,        // -M/-MM: 仅生成依赖, 不编译
+    pub dep_quote_target: bool,      // -MQ: 对目标中的 $ 转义
     pub red_zone: bool,
     pub frame_pointer: bool,
     pub sse: bool,
@@ -1618,6 +1622,8 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut asm_fallback = AsmFallback::default();
     let mut preprocess_only = false;
     let mut dump_macros = false;
+    let mut no_linemarkers = false;
+    let mut preprocessed_input = false;
     let mut force_includes: Vec<String> = vec![];
     let mut pch_opts = crate::preproc::PchOptions::default();
     let mut syntax_only = false;
@@ -2232,7 +2238,8 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
                                 Some(crate::preproc::DCC_UNDEF_SENTINEL.to_string()),
                             ));
                         }
-                        "-P" | "-C" | "-nostdinc" => {}
+                        "-P" => no_linemarkers = true,
+                        "-C" | "-nostdinc" => {}
                         option => {
                             return Err(CliError::new(&format!(
                                 "unsupported preprocessor option in -Wp: {}",
@@ -3129,7 +3136,9 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             }
             // -Wshadow=*: 接受但忽略
             a if a.starts_with("-Wshadow") => {}
-            "-P" => {} // 抑制 #line 指令，DCC 预处理器本身就不输出它们
+            // `-P`: 抑制 `# N "file"` 行标记（GCC 同义）。ccache 一类工具靠这些
+            // 标记把 `-E` 输出映射回源文件；不要标记的调用方用 `-P` 关掉。
+            "-P" => no_linemarkers = true,
             "-C" => {} // GCC -C: 预处理保留注释 (内核 linker script 使用)
             // -W* 警告选项 - 忽略
             a if a.starts_with("-W") => {}
@@ -3231,6 +3240,12 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
                     align_functions = if n <= 1 { 0 } else { n.min(4096).next_power_of_two() };
                 }
             }
+            // `-fpreprocessed`: 输入已经过一次预处理（ccache/distcc 直传 `.i`）。
+            // 预处理阶段据此停止宏展开，也不再处理 #define/#include/#if 一族，
+            // 只保留行标记与 #pragma —— 与 GCC 口径一致。`-fno-preprocessed`
+            // 允许命令行后置覆盖。
+            "-fpreprocessed" => preprocessed_input = true,
+            "-fno-preprocessed" => preprocessed_input = false,
             // -f* 其他选项 - 已知 GCC/Clang 选项安全忽略，未知选项警告
             a if a.starts_with("-f") => {
                 if warn_ignored_option && !is_known_f_option(a) {
@@ -3657,6 +3672,8 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             asm_fallback,
             preprocess_only,
             dump_macros,
+            no_linemarkers,
+            preprocessed_input,
             force_includes,
             pch_opts,
             syntax_only,
@@ -3809,6 +3826,8 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             asm_fallback,
             preprocess_only,
             dump_macros,
+            no_linemarkers,
+            preprocessed_input,
             force_includes,
             pch_opts,
             syntax_only,
@@ -4014,6 +4033,9 @@ fn print_help() {
     println!("    -std=c99|gnu11|...  C standard (default gnu23, 与宿主 gcc 15 同档)");
     println!("    -ffreestanding      freestanding (no libc)");
     println!("    -dump-ast           print AST and exit");
+    println!("    -E                  preprocess only; emits \"# <line> \"<file>\"\" markers");
+    println!("    -P                  with -E: suppress the line markers");
+    println!("    -fpreprocessed      input already preprocessed (no macro expansion)");
     // C++ 原生后端开关（行为由 tests/integration/cpp_runtime.rs 的 cpp_cxx_native_*
     // 用例钉住）: 不在 help 里就等于没有落地 —— 用户与脚本需要能显式选路径并验证 native 覆盖率。
     println!("    --cxx-native=<mode> C++ backend: auto (default, native C++ path; fallback to legacy if feature matrix says no) | off (legacy C-text) | on");

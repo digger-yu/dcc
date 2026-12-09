@@ -410,7 +410,7 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
 
     // 预处理
     let pp_start = Instant::now();
-    let pp_out = preproc::preprocess(
+    let pp_out = preproc::preprocess_with(
         src,
         &file_name,
         &cfg.include_paths,
@@ -431,6 +431,7 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
         cfg.warn_undef,
         cfg.undef_builtins,
         cfg.opt,
+        cfg.preprocessed_input,
     );
     parse_profile.preprocess_time_ns = pp_start.elapsed().as_nanos() as u64;
     phase("preprocess");
@@ -479,7 +480,16 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
         } else {
             Box::new(io::stdout())
         };
-        write!(pp_out, "{}", preprocessed).map_err(|e| {
+        // GCC 默认在 `-E` 输出里发 `# <line> "<file>"` 行标记，`-P` 才抑制。
+        // 依赖方是 ccache/distcc 的 direct mode（靠标记把展开后的行映射回源文件）
+        // 与只吃预处理文本的工具；dcc 自己重读 `.i` 时也靠这些标记还原
+        // `__LINE__` 与诊断的源文件归属（见 `preproc::handle_linemarker`）。
+        let pp_text: std::borrow::Cow<'_, str> = if cfg.no_linemarkers {
+            std::borrow::Cow::Borrowed(preprocessed.as_str())
+        } else {
+            std::borrow::Cow::Owned(insert_linemarkers(&preprocessed, &line_map))
+        };
+        write!(pp_out, "{}", pp_text).map_err(|e| {
             vec![Diagnostic::err(
                 "E0101",
                 format!("write error: {}", e),
@@ -1596,7 +1606,7 @@ fn write_dep_file(
 /// `.debug_line_str` —— 既错又不可复现（带 PID）。gcc 的 cpp 在每个文件切换 /
 /// 行号跳变处发 `# <line> "<file>"`，`as` 据此重置 (file, line)，产物才能与
 /// `gcc -m16 -c` 逐字节相同。
-fn insert_asm_linemarkers(text: &str, line_map: &[crate::preproc::LineSpan]) -> String {
+fn insert_linemarkers(text: &str, line_map: &[crate::preproc::LineSpan]) -> String {
     if line_map.is_empty() {
         return text.to_string();
     }
@@ -1665,7 +1675,7 @@ fn run_assembler_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec
                 asm_defines.push(("__ASSEMBLER__".to_string(), Some("1".to_string())));
             }
 
-            let pp_out = preproc::preprocess(
+            let pp_out = preproc::preprocess_with(
                 &src,
                 &file_name,
                 &cfg.include_paths,
@@ -1686,6 +1696,7 @@ fn run_assembler_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec
                 cfg.warn_undef,
                 cfg.undef_builtins,
                 cfg.opt,
+                cfg.preprocessed_input,
             );
             (pp_out.text, pp_out.deps, pp_out.diags, pp_out.line_map)
         };
@@ -1715,7 +1726,14 @@ fn run_assembler_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec
         } else {
             Box::new(io::stdout())
         };
-        write!(pp_out, "{}", preprocessed).map_err(|e| {
+        // `.S` 的 `-E` 同样按 GCC 口径发 `# <line> "<file>"`（-P 抑制）；
+        // 这里必须用汇编侧的行映射 `asm_line_map`，宏展开后的行号才对得上。
+        let pp_text: std::borrow::Cow<'_, str> = if cfg.no_linemarkers {
+            std::borrow::Cow::Borrowed(preprocessed.as_str())
+        } else {
+            std::borrow::Cow::Owned(insert_linemarkers(&preprocessed, &asm_line_map))
+        };
+        write!(pp_out, "{}", pp_text).map_err(|e| {
             vec![Diagnostic::err(
                 "E0101",
                 format!("write error: {}", e),
@@ -1777,8 +1795,12 @@ fn run_assembler_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec
     // dcc 的预处理流把 `-include`/`#include` 内容顺次展开成单一文本，物理行号与
     // 源文件行号不对应；不补行标记时 `as --gdwarf-5` 会把 `.S` 的调试行号整体记偏，
     // 并把临时文件名写进 `.debug_str`。补上 cpp 风格的 `# <line> "<file>"` 后，
-    // 内核 `.S` 的产物与 `gcc -m16 -c` 逐字节相同（见 insert_asm_linemarkers 注释）。
-    let preprocessed = insert_asm_linemarkers(&preprocessed, &asm_line_map);
+    // 内核 `.S` 的产物与 `gcc -m16 -c` 逐字节相同（见 insert_linemarkers 注释）。
+    let preprocessed = if cfg.no_linemarkers {
+        preprocessed
+    } else {
+        insert_linemarkers(&preprocessed, &asm_line_map)
+    };
     let asm_path = tmp_dir.join(format!("dcc-asm-{}.s", std::process::id()));
     fs::write(&asm_path, preprocessed.as_bytes()).map_err(|e| {
         vec![Diagnostic::err(
@@ -1964,7 +1986,7 @@ fn run_cpp_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec<Diagn
                 crate::diagnostics::Span::point(&file_name, 0, 0),
             )]
         })?;
-        let pp_out = preproc::preprocess(
+        let pp_out = preproc::preprocess_with(
             &src,
             &file_name,
             &cfg.include_paths,
@@ -1985,6 +2007,7 @@ fn run_cpp_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec<Diagn
             cfg.warn_undef,
             cfg.undef_builtins,
             cfg.opt,
+            cfg.preprocessed_input,
         );
         let mut pp_diags = pp_out.diags;
         enrich_diags(&mut pp_diags, &src, &file_name, input.parent());
@@ -2040,7 +2063,7 @@ fn run_cpp_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec<Diagn
         cpp_includes.push(stdlib_inc);
     }
     phase("cpp:preprocess:start");
-    let pp_out = preproc::preprocess(
+    let pp_out = preproc::preprocess_with(
         &src,
         &file_name,
         &cpp_includes,
@@ -2061,6 +2084,7 @@ fn run_cpp_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec<Diagn
         cfg.warn_undef,
         cfg.undef_builtins,
         cfg.opt,
+        cfg.preprocessed_input,
     );
     let mut pp_diags = pp_out.diags;
     enrich_diags(&mut pp_diags, &src, &file_name, input.parent());

@@ -2643,3 +2643,168 @@ int main(void) {
     assert_eq!(rc, 0);
     let _ = std::fs::remove_file(&exe);
 }
+
+// ---- `-E` 行标记（ccache/distcc 的 direct mode 依赖） ----
+
+/// `-E` 必须按 GCC 口径发 `# <line> "<file>"` 行标记：`#include` 之后要回到
+/// 主文件的行号，标记里的行号是**源文件**的行号（不是展开后的输出行号）。
+/// `-P` 抑制全部行标记。
+///
+/// 为什么必须有这条：ccache 的 direct mode 与 distcc 都把展开后的文本反查回源
+/// 文件，靠的就是这些标记；没有标记时它们只能把整份 `.i` 记成主文件，命中率与
+/// 诊断归属都会错。
+#[test]
+fn e_output_emits_linemarkers_and_p_suppresses_them() {
+    let dir = std::env::temp_dir().join(format!("dcc-linemarker-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let hdr = dir.join("lm_hdr.h");
+    let src = dir.join("lm_main.c");
+    std::fs::write(&hdr, "int lm_hdr_value;\n").expect("write header");
+    std::fs::write(&src, "#include \"lm_hdr.h\"\nint main(void) { return lm_hdr_value; }\n")
+        .expect("write source");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-E", "-I"])
+        .arg(&dir)
+        .arg(&src)
+        .output()
+        .expect("run dcc -E");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+
+    assert!(
+        text.contains(&format!("# 2 \"{}\"", src.display())),
+        "`#include` 之后必须回到主文件第 2 行，实际输出:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("# 1 \"") && l.contains("lm_hdr.h\"")),
+        "头文件内容前必须有它的行标记，实际输出:\n{text}"
+    );
+
+    let out_p = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-E", "-P", "-I"])
+        .arg(&dir)
+        .arg(&src)
+        .output()
+        .expect("run dcc -E -P");
+    assert!(out_p.status.success(), "stderr: {}", String::from_utf8_lossy(&out_p.stderr));
+    let text_p = String::from_utf8_lossy(&out_p.stdout);
+    assert!(
+        !text_p.lines().any(|l| {
+            let rest = l.strip_prefix("# ").unwrap_or("");
+            rest.starts_with(|c: char| c.is_ascii_digit())
+        }),
+        "-P 之后不应再出现行标记，实际输出:\n{text_p}"
+    );
+    assert!(text_p.contains("lm_hdr_value"), "-P 只抑制标记，正文不能少:\n{text_p}");
+
+    // 回灌：`-E` 的产物再交给 dcc 编译，行标记必须被识别（否则整份 `.i` 的
+    // `__LINE__` 与诊断都落到输出行号上）。
+    let ii = dir.join("lm_main.i");
+    let out_i = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-E", "-I"])
+        .arg(&dir)
+        .arg(&src)
+        .args(["-o"])
+        .arg(&ii)
+        .output()
+        .expect("run dcc -E -o");
+    assert!(out_i.status.success(), "stderr: {}", String::from_utf8_lossy(&out_i.stderr));
+    let out_c = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .arg("-fsyntax-only")
+        .arg(&ii)
+        .output()
+        .expect("compile .i");
+    assert!(
+        out_c.status.success(),
+        "回灌 .i 失败（行标记没被识别）: {}",
+        String::from_utf8_lossy(&out_c.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// GNU 行标记 `# 100 "fake.c"`：下一行就是 `fake.c` 的第 100 行，`__LINE__` 与
+/// `__FILE__` 都要跟过去；`# 0 "x"` 这种伪标记（GCC `-E` 开头那几行）不得报错。
+///
+/// 取值以 GCC 13.3 为准（实测 `# 100 "fake.c"` 后的 `__LINE__` 是 **100**，
+/// 不是 101 —— 标记描述的是「下一行的行号」）。
+#[test]
+fn gnu_linemarker_sets_line_and_file() {
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!("dcc-gnu-linemarker-{}.c", std::process::id()));
+    std::fs::write(
+        &path,
+        "# 0 \"pseudo.c\"\n# 0 \"<built-in>\"\n# 100 \"fake.c\"\n\
+         int main(void) {\n\
+             if (__LINE__ != 101) return 1;\n\
+             if (__FILE__[0] != 'f') return 2;\n\
+             return 0;\n\
+         }\n",
+    )
+    .expect("write source");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-std=gnu11", "-o"])
+        .arg(dir.join(format!("dcc-gnu-linemarker-{}.bin", std::process::id())))
+        .arg(&path)
+        .output()
+        .expect("run dcc");
+    let exe = dir.join(format!("dcc-gnu-linemarker-{}.bin", std::process::id()));
+    let rc = if out.status.success() {
+        Command::new(&exe)
+            .status()
+            .map(|s| s.code().unwrap_or(-1))
+            .unwrap_or(-1)
+    } else {
+        panic!("compile failed: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&exe);
+    assert_eq!(rc, 0, "行标记后的 __LINE__/__FILE__ 不对（rc 为第一个失败断言）");
+}
+
+/// `-fpreprocessed`：接受该旗标（不再报 unknown -f），并按 GCC 口径停止宏处理 ——
+/// 输入里的 `#define` 不生效，未展开的标识符就是未声明。
+///
+/// ccache/distcc 直传 `.i` 时会带这个旗标；dcc 之前把它当未知选项忽略，语义上
+/// 恰好对（`.i` 里已无宏），但 `#define` 残留的输入会与 GCC 分岔。
+#[test]
+fn fpreprocessed_stops_macro_processing() {
+    let dir = std::env::temp_dir();
+    let tag = std::process::id();
+    let src = dir.join(format!("dcc-fpreprocessed-{tag}.i"));
+    let obj = dir.join(format!("dcc-fpreprocessed-{tag}.o"));
+    std::fs::write(&src, "#define Z 9\nint q = Z;\n").expect("write .i");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-fpreprocessed", "-c", "-o"])
+        .arg(&obj)
+        .arg(&src)
+        .output()
+        .expect("run dcc");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("unknown -f option"),
+        "-fpreprocessed 不该再被当成未知选项: {stderr}"
+    );
+    assert!(
+        !out.status.success() && stderr.contains("Z"),
+        "-fpreprocessed 下 #define 必须不生效（与 gcc 同口径：Z undeclared），实际: {stderr}"
+    );
+
+    // 反过来：带行标记、无宏的 .i 必须正常编过。
+    std::fs::write(&src, "# 1 \"orig.c\"\nint f(void) { return 7; }\n").expect("rewrite .i");
+    let ok = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-fpreprocessed", "-c", "-o"])
+        .arg(&obj)
+        .arg(&src)
+        .output()
+        .expect("run dcc");
+    assert!(
+        ok.status.success(),
+        "-fpreprocessed 的合法 .i 必须编过: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&obj);
+}
