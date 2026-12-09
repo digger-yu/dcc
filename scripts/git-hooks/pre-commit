@@ -9,9 +9,14 @@ DCC="${DCC:-$REPO_ROOT/target/release/dcc}"
 SUITE="$REPO_ROOT/tests/gcc-torture/gcc/testsuite/gcc.c-torture"
 LOG_DIR="$REPO_ROOT/.git"
 LOG="$LOG_DIR/torture-pre-commit.log"
-STAMP="$LOG_DIR/torture-pre-commit.stamp"
 JOBS="${JOBS:-6}"
 BUILD_JOBS="${BUILD_JOBS:-2}"
+# 提交门禁默认只跑 -O0，四档全量归 `make test-all`。
+# 为什么拆开：四档 × 全语料在钩子里是 17~20 分钟（四档串行，单档约 4~5 分钟），
+# 而 -O1/-O2/-O3 的误编译在 `make test-all`（opt-eq + `torture-all`）里仍会被
+# 拦下。钩子的职责是「这次改动没把 -O0 基线弄坏」，不是发布门禁 —— 把两件事
+# 压进同一条路径，结果只会是所有人都去加 --no-verify。
+LEVELS="${LEVELS:-0}"
 
 RUSTFMT_LOG="$LOG_DIR/precommit-rustfmt.log"
 CHECK_LOG="$LOG_DIR/precommit-check.log"
@@ -56,23 +61,6 @@ else
     fi
 fi
 
-CACHE_VERSION=1
-
-stamp_key() {
-    local dcc_hash suite_head suite_dirty harness_hash skip_hash tool_hash
-    dcc_hash=$(sha256sum "$DCC" | awk '{print $1}') || return 0
-    suite_head=$(git -C "$REPO_ROOT/tests/gcc-torture" rev-parse HEAD 2>/dev/null) || return 0
-    suite_dirty=$(git -C "$REPO_ROOT/tests/gcc-torture" status --porcelain 2>/dev/null \
-        | sha256sum | awk '{print $1}')
-    harness_hash=$(sha256sum "$REPO_ROOT/scripts/torture_test.sh" | awk '{print $1}') || return 0
-    skip_hash=$(sha256sum "$REPO_ROOT/tests/skip/torture_skip.txt" 2>/dev/null | awk '{print $1}')
-    tool_hash=$( { as --version 2>/dev/null | head -1
-                   gcc --version 2>/dev/null | head -1; } | sha256sum | awk '{print $1}')
-    printf '%s|%s|%s|%s|%s|%s|%s\n' \
-        "$CACHE_VERSION" "$dcc_hash" "$suite_head" "$suite_dirty" \
-        "$harness_hash" "$skip_hash" "$tool_hash" | sha256sum | awk '{print $1}'
-}
-
 [[ -d "$SUITE" ]] || fail "缺少 gcc.c-torture 套件：$SUITE"
 
 if [[ ! -x "$DCC" ]]; then
@@ -84,16 +72,17 @@ elif [[ -n "$(find src Cargo.toml Cargo.lock -newer "$DCC" -print -quit 2>/dev/n
 fi
 [[ -x "$DCC" ]] || fail "构建后仍没有可执行的 $DCC"
 
-STAMP_KEY=""
 if [[ -z "${TORTURE_GATE_NO_CACHE:-}" ]]; then
-    STAMP_KEY=$(stamp_key)
-fi
-if [[ -n "$STAMP_KEY" && -f "$STAMP" ]] \
-    && [[ "$(sed -n '1p' "$STAMP" 2>/dev/null)" == "$STAMP_KEY" ]]; then
-    exit 0
+    # 判据在 scripts/torture_stamp.sh —— 手动跑 `scripts/torture_test.sh all`
+    # 写的也是同一份戳记，所以这里的复用对「钩子自己跑过的绿」和「人工跑过的绿」
+    # 一视同仁。以前指纹逻辑只活在本钩子里，人工跑的 5 分钟白费。
+    if DCC="$DCC" LEVELS="$LEVELS" bash scripts/torture_stamp.sh check >/dev/null 2>&1; then
+        echo "pre-commit: gcc.c-torture 复用已有全绿结论（LEVELS=$LEVELS）"
+        exit 0
+    fi
 fi
 
-DCC="$DCC" JOBS="$JOBS" bash scripts/torture_test.sh all >"$LOG" 2>&1
+LEVELS="$LEVELS" DCC="$DCC" JOBS="$JOBS" bash scripts/torture_test.sh all >"$LOG" 2>&1
 rc=$?
 
 # `-a`：日志若混入 NUL（并行子进程/文件系统偶发），grep 会把整份当二进制、
@@ -122,11 +111,6 @@ if (( total_fail != 0 )); then
     fail "gcc.c-torture 有 $total_fail 个失败，见 $LOG"
 fi
 
-if [[ -n "$STAMP_KEY" ]]; then
-    {
-        printf '%s\n' "$STAMP_KEY"
-        printf 'pass=%s fail=%s skip=%s\n' "$total_pass" "$total_fail" "$total_skip"
-        printf '%s\n' "$(date -Is)"
-    } > "$STAMP.tmp" && mv "$STAMP.tmp" "$STAMP"
-fi
+# 戳记由 torture_test.sh 在整轮全绿时自己写（同一套判据）；这里不再重复写，
+# 避免两处指纹逻辑漂移。上面已确认走的是「没命中 → 真跑」这条路。
 exit 0

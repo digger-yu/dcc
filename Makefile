@@ -1,5 +1,5 @@
 .PHONY: all build test test-all opt-eq golden-cross bootstrap kernel-full-build \
-         kernel-full-check clean-cache torture-setup torture hooks msan-runtime \
+         kernel-full-check clean-cache torture-setup torture torture-all hooks msan-runtime \
          bench bench-sqlite bench-all bench-report \
          gcc-dg gcc-dg-1 gcc-dg-2 gcc-dg-3 gcc-dg-4 gcc-dg-5 gcc-dg-6 gcc-dg-7 gcc-dg-8
 
@@ -103,17 +103,25 @@ test-all: test
 	$(MAKE) pipe-structure
 	$(MAKE) disasm-cov
 	$(MAKE) golden-cross
+	$(MAKE) torture-all
 
 torture-setup:
 	bash scripts/setup_torture.sh
 
-# 安装本地 git 钩子（当前只有 pre-commit：gcc.c-torture fail 必须为 0）。
+# 安装本地 git 钩子（当前只有 pre-commit：gcc.c-torture -O0 fail 必须为 0）。
 # 判据看 scripts/git-hooks/pre-commit 的头注释，这里不重述；它不代替 `make test`。
+# 四档全量的 torture 归 `make torture-all`（test-all 末尾会调用），钩子只跑 -O0：
+# 把 29 分钟的档位扫描塞进每次提交，结果是所有人都去加 --no-verify。
 hooks:
 	bash scripts/install_git_hooks.sh
 
 torture: build torture-setup
 	bash scripts/torture_test.sh all
+
+# 四档（-O0/-O1/-O2/-O3）全语料。提交钩子只跑 -O0，这一档是它的超集，
+# 由 `make test-all` 收尾调用。
+torture-all: build torture-setup
+	LEVELS="0 1 2 3" JOBS="$(JOBS)" bash scripts/torture_test.sh all
 
 kernel-full-build: build
 	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" KERNEL_DIR="$(KERNEL_DIR)" JOBS="$(JOBS)" LOG="$(LOG)" bash scripts/kernel_full_build.sh

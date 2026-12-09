@@ -5,26 +5,12 @@
 #   scripts/torture_test.sh [compile|execute|all]
 #
 # 环境变量:
-#   DCC          — dcc 编译器路径 (默认: target/release/dcc)
-#   TORTURE_DIR  — torture suite 根目录 (默认: tests/gcc-torture)
-#   JOBS         — 并行度 (默认: nproc)
-#   VERBOSE      — 非空时输出每个测试的详细结果
-#   LEVELS       — 要覆盖的优化档位（默认 "0 1 2 3"；原先只跑默认 -O0）
+#   DCC            — dcc 编译器路径 (默认: target/release/dcc)
+#   TORTURE_DIR    — torture suite 根目录 (默认: tests/gcc-torture)
+#   JOBS           — 并行度 (默认: nproc)
+#   VERBOSE        — 非空时输出每个测试的详细结果
+#   LEVELS         — 要覆盖的优化档位（默认 "0 1 2 3"）
 set -euo pipefail
-
-# 四档全测：脚本自我 re-exec，每个档位跑一遍完整语料。
-# `TORTURE_LEVEL` 是内部变量，用户设 LEVELS 即可；这样不用把每个测试函数都套一层循环。
-#
-# 某档失败**不中断**后面的档位（实测代价：O2 有已知失败时若 `|| exit`，O3 根本不会跑，
-# 而「四档都测」的判据却看起来已经执行过）。最终退出码汇总：任一档红即非零。
-if [[ -z "${TORTURE_LEVEL:-}" ]]; then
-    overall=0
-    for L in ${LEVELS:-0 1 2 3}; do
-        echo "===== torture -O$L ====="
-        TORTURE_LEVEL="$L" bash "$0" "$@" || overall=1
-    done
-    exit "$overall"
-fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -38,6 +24,13 @@ SKIP_FILE="$REPO_ROOT/tests/skip/torture_skip.txt"
 SUB="${1:-all}"
 SUITE_DIR="$TORTURE_DIR/gcc/testsuite/gcc.c-torture"
 
+read -r -a LEVELS_ARR <<<"${LEVELS:-0 1 2 3}"
+NLEVELS=${#LEVELS_ARR[@]}
+
+# 档位**串行**跑。试过四档并行（每档独立工作目录 + 满并发），实测并不划算：
+# 本机 8 核、四档 × 8 并发 = 32 个 fork/exec 互相超订，单档从 261 s 拖到
+# 11 分钟以上还没跑完。串行四档 = 4 × 单档 ≈ 17 分钟，且日志可以直接读。
+
 # 前置检查
 if [[ ! -x "$DCC" ]]; then
     echo "错误: dcc 不存在或不可执行: $DCC" >&2
@@ -50,6 +43,14 @@ if [[ ! -d "$SUITE_DIR" ]]; then
     echo "请先运行: bash scripts/setup_torture.sh" >&2
     exit 1
 fi
+
+case "$SUB" in
+    compile|execute|all) : ;;
+    *)
+        echo "用法: $0 [compile|execute|all]" >&2
+        exit 1
+        ;;
+esac
 
 # 跳过列表
 declare -a SKIP_PATTERNS=()
@@ -78,11 +79,23 @@ should_skip() {
 # 「当前编译选项匹配 "-O1" 时跳过」——这不是「为了让门禁变绿而加的条目」，而是
 # testsuite 的判据本身（execute/20030216-1.c 顶部写明「requires constant
 # propagation … only guaranteed at -O2 and higher. Do not run at -O1」）。
-# 只认选项段里**带引号的完整档位 token**，避免把 `"-O1"` 之外的说明文字算进来。
-dg_skip_if_level() {
+#
+# 一条用例可能对多个档位分别声明跳过，而准备阶段只做一次 grep，所以这里一次返回
+# **全部**被点名的档位（空格分隔），由调用方与当前档位比对。只认选项段里带引号的
+# 完整档位 token：说明文字是整段一个 token，不会与 `-O1` 全等，因此不会被误算进来。
+dg_skip_levels() {
     local src="$1"
-    local lvl="-O${TORTURE_LEVEL:-0}"
-    grep -F 'dg-skip-if' "$src" 2>/dev/null | grep -qF "\"$lvl\""
+    local tokens="" t lv out=""
+    while IFS= read -r t; do
+        tokens="$tokens $t"
+    done < <(grep -F 'dg-skip-if' "$src" 2>/dev/null | grep -oP '"\K[^"]+' || true)
+    [[ -n "$tokens" ]] || return 0
+    for lv in "${LEVELS_ARR[@]}"; do
+        if [[ " $tokens " == *" -O$lv "* ]]; then
+            out="$out $lv"
+        fi
+    done
+    echo "${out# }"
 }
 
 # 取该用例 `{ dg-do <kind> { target <expr> } }` 里的 target 表达式（没有就是空）。
@@ -179,9 +192,8 @@ CROSS_SHIM="$TMPDIR_TORTURE/cross-shim"
 mkdir -p "$CROSS_SHIM/gnu"
 : > "$CROSS_SHIM/gnu/stubs-32.h"
 
-# 结果收集
-RESULT_DIR="$TMPDIR_TORTURE/results"
-mkdir -p "$RESULT_DIR"
+PREP_DIR="$TMPDIR_TORTURE/prep"
+mkdir -p "$PREP_DIR"
 
 # 提取 GCC dg-options 指令 (仅保留 dcc 支持的选项)
 extract_dg_options() {
@@ -222,7 +234,7 @@ extract_dg_options() {
         esac
     done
     # 显式附加本轮档位：dg-options 白名单过去会吞掉 `-O*`，导致 torture 永远只跑 -O0。
-    # 直接调用本函数的下游（`torture_gate.sh` / CI）不经过上面的 re-exec 循环，
+    # 直接调用本函数的下游（`torture_gate.sh` / CI）不经过本脚本的档位循环，
     # 因此 `TORTURE_LEVEL` 为空时按 -O0 走 —— 不能让空串拼成裸 `-O`（那是 O1），
     # 否则门禁口径会跟着环境变量悄悄漂移。
     echo "$filtered -O${TORTURE_LEVEL:-0}"
@@ -237,7 +249,7 @@ run_compile_test() {
     local forced="${3:-}"
     local name
     name="${src##*/}"
-    local out="$TMPDIR_TORTURE/${name}.o"
+    local out="$WORK_DIR/${name}.o"
 
     local extra_opts
     extra_opts=$(extract_dg_options "$src")
@@ -249,7 +261,7 @@ run_compile_test() {
     fi
 
     local rc=0
-    local errf="$TMPDIR_TORTURE/${name}.err"
+    local errf="$WORK_DIR/${name}.err"
     # stdout 也收进 /dev/null：pre-commit 把本脚本日志重定向到文件，任何漏到
     # stdout 的子进程输出都会与结果行交错（dcc 的 "wrote …" 实际走 stderr）。
     timeout 30 "$DCC" -c -std=gnu11 ${targs[@]+"${targs[@]}"} $extra_opts -o "$out" "$src" >/dev/null 2>"$errf" || rc=$?
@@ -281,7 +293,7 @@ run_execute_test() {
     local name
     name="${src##*/}"
     name="${name%.c}"
-    local exe="$TMPDIR_TORTURE/${name}.exe"
+    local exe="$WORK_DIR/${name}.exe"
 
     local extra_opts
     extra_opts=$(extract_dg_options "$src")
@@ -307,33 +319,36 @@ run_execute_test() {
 export -f run_execute_test
 export DCC TMPDIR_TORTURE
 
-# 运行一组测试
-run_suite() {
+# ---------------------------------------------------------------------------
+# 准备阶段：与档位无关的判定只算一次
+#
+# 旧实现是脚本自我 re-exec，每个档位各跑一遍完整流程，于是「列文件 / 扫兄弟 include /
+# 逐例 grep dg-do target / 逐例 grep dg-skip-if」这些**与档位无关**的准备工作被做了
+# 4 遍（2016 个用例 × 每例若干次 grep 子进程）。实测单档 wall 5 分钟而 user CPU 只有
+# 2 分钟，差额几乎全在这些子进程上 —— 四档串起来就是提交门禁里那 29 分钟的大头。
+#
+# 现在把「这例怎么跑」落成一张表（`<plan>|<extra>|<跳过档位>|<源文件>`），档位阶段只做
+# 一次内存过滤。判据与旧实现逐条对齐：base skip（跳过清单、缺兄弟 include）与 na
+# （本机没有能真编的后端）都与档位无关；只有 dg-skip-if 逐档不同，编码进第三段。
+# ---------------------------------------------------------------------------
+prep_suite() {
     local category="$1"
     local dir="$SUITE_DIR/$category"
-    local runner="$2"
+    local table="$PREP_DIR/$category.txt"
+    local meta="$PREP_DIR/$category.meta"
+    : > "$table"
 
     if [[ ! -d "$dir" ]]; then
-        echo "  [$category] 目录不存在，跳过"
-        return
+        # 不在这里打日志：run_suite 每个档位都会报一次，这里再报就是重复。
+        return 0
     fi
 
-    local pass=0 fail=0 skip=0 na=0 total=0 cross=0
-    local -a failures=()
-    local -a na_entries=()
-    local tmpfiles_list="$TMPDIR_TORTURE/${category}_list.txt"
-    local tmpfiles_results="$TMPDIR_TORTURE/${category}_results.txt"
+    local list="$PREP_DIR/$category.files.txt"
+    find "$dir" -maxdepth 1 -name '*.c' | sort > "$list"
+    local files
+    files=$(wc -l < "$list")
+    printf 'files=%s\n' "$files" > "$meta"
 
-    # 收集 .c 文件 (仅顶层)
-    find "$dir" -maxdepth 1 -name '*.c' | sort > "$tmpfiles_list"
-    total=$(wc -l < "$tmpfiles_list")
-
-    if [[ $total -eq 0 ]]; then
-        echo "  [$category] 无测试文件"
-        return
-    fi
-
-    # 过滤跳过列表
     # 只有极少数用例 #include 了 gcc.c-torture 之外的兄弟文件。先一次性
     # 挑出来, 逐例过滤时不再为每个 .c 启动一次 grep。
     local -A ext_include_tests=()
@@ -341,53 +356,133 @@ run_suite() {
         ext_include_tests["$src"]=1
     done < <(grep -rlP '#\s*include\s+"\.\./' "$dir" --include='*.c' 2>/dev/null)
 
-    local run_list="$TMPDIR_TORTURE/${category}_run.txt"
+    local base_skip=0
+    local src name plan_line plan plan_extra mask
     while IFS= read -r src; do
-        local name
         name="${src##*/}"
-        if should_skip "$name" || dg_skip_if_level "$src" \
+        if should_skip "$name" \
             || { [[ -n "${ext_include_tests[$src]:-}" ]] && sibling_include_missing "$src"; }; then
-            skip=$((skip + 1))
+            base_skip=$((base_skip + 1))
             continue
         fi
-        local plan_line plan plan_extra
+        mask=$(dg_skip_levels "$src")
         plan_line=$(dg_target_plan "$src")
         plan="${plan_line%%|*}"
         plan_extra="${plan_line#*|}"
+        printf '%s|%s|%s|%s\n' "$plan" "$plan_extra" "$mask" "$src" >> "$table"
+    done < "$list"
+    printf 'base_skip=%s\n' "$base_skip" >> "$meta"
+}
+
+# 跑一个档位的全部类别。$WORK_DIR 每档独立：并行的四档会编同名源文件，
+# 共用输出目录就是互相覆盖（-O0 的 foo.o 被 -O2 的覆盖掉，产物与结果都不可信）。
+run_level() {
+    local L="$1"
+    export TORTURE_LEVEL="$L"
+    WORK_DIR="$TMPDIR_TORTURE/L$L"
+    mkdir -p "$WORK_DIR"
+    export WORK_DIR
+    RESULT_DIR="$WORK_DIR/results"
+    mkdir -p "$RESULT_DIR"
+    : > "$RESULT_DIR/summary.txt"
+
+    echo "== GCC C Torture Suite =="
+    echo "   dcc: $DCC"
+    echo "   suite: $SUITE_DIR"
+    echo "   jobs: $JOBS"
+    echo ""
+
+    case "$SUB" in
+        compile)
+            run_suite "compile" run_compile_test
+            ;;
+        execute)
+            run_suite "execute" run_execute_test
+            ;;
+        all)
+            run_suite "compile" run_compile_test
+            echo ""
+            run_suite "execute" run_execute_test
+            ;;
+    esac
+
+    echo ""
+    local total_pass=0 total_fail=0 total_skip=0 total_na=0
+    while read -r _ parts; do
+        eval "$parts"
+        total_pass=$((total_pass + pass))
+        total_fail=$((total_fail + fail))
+        total_skip=$((total_skip + skip))
+        total_na=$((total_na + ${na:-0}))
+    done < "$RESULT_DIR/summary.txt"
+    echo "=== Total: pass=$total_pass  fail=$total_fail  skip=$total_skip  na=$total_na ==="
+
+    [[ ! -f "$RESULT_DIR/has_failures" ]]
+}
+
+# 运行一个类别：从准备表过滤出本档要跑的用例，再并行执行。
+run_suite() {
+    local category="$1"
+    local runner="$2"
+    local dir="$SUITE_DIR/$category"
+    local table="$PREP_DIR/$category.txt"
+    local meta="$PREP_DIR/$category.meta"
+
+    if [[ ! -d "$dir" ]]; then
+        echo "  [$category] 目录不存在，跳过"
+        return 0
+    fi
+    if [[ ! -f "$meta" || ! -f "$table" ]]; then
+        echo "  [$category] 无测试文件"
+        return 0
+    fi
+
+    local files base_skip
+    files=$(sed -n 's/^files=//p' "$meta")
+    base_skip=$(sed -n 's/^base_skip=//p' "$meta")
+
+    local pass=0 fail=0 skip=0 na=0 total=0 cross=0
+    local -a failures=()
+    local -a na_entries=()
+    local run_list="$WORK_DIR/${category}_run.txt"
+    local tmpfiles_results="$WORK_DIR/${category}_results.txt"
+    : > "$run_list"
+
+    # 逐档判定：先看 dg-skip-if（旧实现里 skip 也是优先于 na 统计的），再看待删的 na。
+    local plan plan_extra mask src
+    while IFS='|' read -r plan plan_extra mask src; do
+        if [[ " $mask " == *" $TORTURE_LEVEL "* ]]; then
+            skip=$((skip + 1))
+            continue
+        fi
         if [[ -z "$plan" ]]; then
             # 本机没有能真编它的后端（s390x/ia64/…，且没有逐条例外）：从适用总数里
             # 扣掉，但不记成「跳过」（不是 dcc 的缺口）。
             na=$((na + 1))
-            na_entries+=("$name ($(dg_target_expr "$src"))")
-        else
-            if [[ "$plan" != "host" ]]; then
-                cross=$((cross + 1))
-            fi
-            printf '%s|%s|%s\n' "$plan" "$plan_extra" "$src" >> "$run_list"
+            na_entries+=("${src##*/} ($(dg_target_expr "$src"))")
+            continue
         fi
-    done < "$tmpfiles_list"
-    total=$((total - na))
+        if [[ "$plan" != "host" ]]; then
+            cross=$((cross + 1))
+        fi
+        printf '%s|%s|%s\n' "$plan" "$plan_extra" "$src" >> "$run_list"
+    done < "$table"
+
+    skip=$((skip + base_skip))
+    total=$((files - na))
 
     local run_count=0
-    [[ -f "$run_list" ]] && run_count=$(wc -l < "$run_list")
+    run_count=$(wc -l < "$run_list")
 
     if [[ $run_count -eq 0 ]]; then
         echo "  [$category] total=$total  skip=$skip  (全部跳过)"
-        return
+        echo "$category pass=0 fail=0 skip=$skip na=$na cross=0" >> "$RESULT_DIR/summary.txt"
+        return 0
     fi
 
-    # 并行执行
-    : > "$tmpfiles_results"
-    # 构建 "src\tindex" 列表用于跟踪
-    local idx=0
-    local idx_file="$TMPDIR_TORTURE/${category}_indexed.txt"
-    while IFS= read -r src; do
-        echo "$idx $src" >> "$idx_file"
-        idx=$((idx + 1))
-    done < "$run_list"
-
-    # 使用 xargs 并行。run_list 的行是 "plan|extra|src"（plan 为 host 或交叉 triple，
+    # 并行执行。run_list 的行是 "plan|extra|src"（plan 为 host 或交叉 triple，
     # extra 是该语料的附加开关，可为空）。
+    : > "$tmpfiles_results"
     cat "$run_list" | xargs -P "$JOBS" -I{} bash -c '
         line="$1"
         runner="$2"
@@ -401,6 +496,7 @@ run_suite() {
     ' _ {} "$runner" > "$tmpfiles_results"
 
     # 统计结果
+    local name result
     while IFS=' ' read -r name result; do
         case "$result" in
             PASS)
@@ -432,6 +528,7 @@ run_suite() {
 
     if [[ ${#failures[@]} -gt 0 ]]; then
         echo "  Failures:"
+        local f
         for f in "${failures[@]}"; do
             echo "    FAIL  $f"
         done
@@ -440,6 +537,7 @@ run_suite() {
     # N/A 逐条点名（含 dg-do 里的 target 表达式），否则「少了几个用例」在日志里看不出来。
     if [[ ${#na_entries[@]} -gt 0 ]]; then
         echo "  Not applicable (本机没有能真编它的后端):"
+        local n
         for n in "${na_entries[@]}"; do
             echo "    N/A   $n"
         done
@@ -452,48 +550,63 @@ run_suite() {
     fi
 }
 
-# 主流程
-echo "== GCC C Torture Suite =="
-echo "   dcc: $DCC"
-echo "   suite: $SUITE_DIR"
-echo "   jobs: $JOBS"
-echo ""
+# 主流程：准备一次，然后按档位跑。
+if [[ "$SUB" == "all" ]]; then
+    prep_suite compile
+    prep_suite execute
+else
+    prep_suite "$SUB"
+fi
 
-case "$SUB" in
-    compile)
-        run_suite "compile" run_compile_test
-        ;;
-    execute)
-        run_suite "execute" run_execute_test
-        ;;
-    all)
-        run_suite "compile" run_compile_test
-        echo ""
-        run_suite "execute" run_execute_test
-        ;;
-    *)
-        echo "用法: $0 [compile|execute|all]" >&2
-        exit 1
-        ;;
-esac
+rc=0
+# 某档失败**不中断**后面的档位（实测代价：O2 有已知失败时若 `|| exit`，O3 根本不会跑，
+# 而「四档都测」的判据却看起来已经执行过）。最终退出码汇总：任一档红即非零。
+for L in "${LEVELS_ARR[@]}"; do
+    echo "===== torture -O$L ====="
+    run_level "$L" || rc=1
+done
 
-echo ""
-
-# 总汇总
-if [[ -f "$RESULT_DIR/summary.txt" ]]; then
+# 跨档位总汇总。多档时它是日志里最后一个 `=== Total:` 行，门禁按 `tail -1` 取，
+# 于是「四档都跑过且都没失败」才是绿；单档时各档自身的汇总就是最后一行，这里省掉。
+if (( NLEVELS > 1 )); then
     total_pass=0 total_fail=0 total_skip=0 total_na=0
-    while read -r _ parts; do
-        eval "$parts"
-        total_pass=$((total_pass + pass))
-        total_fail=$((total_fail + fail))
-        total_skip=$((total_skip + skip))
-        total_na=$((total_na + ${na:-0}))
-    done < "$RESULT_DIR/summary.txt"
+    for L in "${LEVELS_ARR[@]}"; do
+        summary="$TMPDIR_TORTURE/L$L/results/summary.txt"
+        [[ -f "$summary" ]] || continue
+        while read -r _ parts; do
+            eval "$parts"
+            total_pass=$((total_pass + pass))
+            total_fail=$((total_fail + fail))
+            total_skip=$((total_skip + skip))
+            total_na=$((total_na + ${na:-0}))
+        done < "$summary"
+    done
+    echo ""
     echo "=== Total: pass=$total_pass  fail=$total_fail  skip=$total_skip  na=$total_na ==="
+    (( total_fail == 0 )) || rc=1
+else
+    total_pass=0 total_fail=0 total_skip=0
+    summary="$TMPDIR_TORTURE/L${LEVELS_ARR[0]}/results/summary.txt"
+    if [[ -f "$summary" ]]; then
+        while read -r _ parts; do
+            eval "$parts"
+            total_pass=$((total_pass + pass))
+            total_fail=$((total_fail + fail))
+            total_skip=$((total_skip + skip))
+        done < "$summary"
+    fi
+    (( total_fail == 0 )) || rc=1
 fi
 
-# 有失败则退出非零
-if [[ -f "$RESULT_DIR/has_failures" ]]; then
-    exit 1
+# 全绿就把结论写成戳记 —— 提交钩子读同一份，不再重跑一遍。
+# 只认 `all`（compile+execute 都跑过）且 rc=0：只跑 `compile` 的半轮不能代表
+# 「这套输入零失败」。判据本身在 torture_stamp.sh，钩子与这里共用一份。
+if (( rc == 0 )) && [[ "$SUB" == "all" ]] && [[ -n "${total_pass:-}" ]] \
+    && (( total_pass > 0 )); then
+    if DCC="$DCC" LEVELS="${LEVELS_ARR[*]}" bash "$SCRIPT_DIR/torture_stamp.sh" \
+        write "$total_pass" "$total_fail" "$total_skip"; then
+        echo "已记录全绿戳记（LEVELS=${LEVELS_ARR[*]}）：后续 pre-commit 会直接复用"
+    fi
 fi
-exit 0
+
+exit "$rc"
