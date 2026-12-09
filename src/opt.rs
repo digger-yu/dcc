@@ -2935,68 +2935,134 @@ fn drop_unused_static_inline_defs(module: &mut Module) {
             _ => None,
         })
         .collect();
-    loop {
-        let mut referenced: HashSet<String> = collect_asm_names(prog);
-        let collect = |e: &Expr, out: &mut HashSet<String>| {
-            if let Expr::Ident { name, .. } = e {
-                out.insert(name.name.to_string());
-            }
-        };
-        for d in &prog.decls {
-            match d {
-                Decl::Func(f) => {
-                    // alias/ifunc/copy 的目标是按**名字**引用的，asm 文本取词器看不见。
-                    if let Some(t) = &f.alias_name {
-                        referenced.insert(t.clone());
-                    }
-                    if let Some(t) = &f.ifunc_resolver {
-                        referenced.insert(t.clone());
-                    }
-                    if let Some(b) = &f.body {
-                        walk_block_ref(b, &mut |e| collect(e, &mut referenced));
-                        // `__cleanup__(fn)` 的回调名只挂在局部变量声明上，表达式遍历看不见；
-                        // 漏掉它就会把「只被 cleanup 用到」的 static inline 定义删掉，而
-                        // codegen 照样发 `call fn` ⇒ 链接期 undefined reference。
-                        collect_cleanup_fn_names(b, &mut referenced);
-                        // 同理：`int a[f()]` 的调用住在 VLA 维度表达式里，语句树
-                        // 遍历看不见；漏了会把只在这一处被调用的 static inline 删掉。
-                        collect_vla_dim_names_items(&b.items, &mut referenced);
-                    }
-                },
-                Decl::Var(v) => {
-                    if let Some(init) = &v.init {
-                        walk_expr_ref(init, &mut |e| collect(e, &mut referenced));
-                    }
-                },
-                Decl::GlobalAsm {
-                    outputs, inputs, ..
-                } => {
-                    for e in outputs.iter().chain(inputs.iter()) {
-                        walk_expr_ref(e, &mut |e| collect(e, &mut referenced));
-                    }
-                },
-                _ => {},
-            }
+    // 一次建引用计数 + 待删队列（对应 GCC 的 IPA remove symbols 可达性分析）。
+    // 旧实现每删一轮就把全 TU 重扫一遍（所有函数体、全局初始化器、文件级 asm），
+    // 链式删除时是 O(轮数 × TU)；这里只扫一遍，删除时按「出边」减计数。
+    //
+    // 计数口径与旧实现逐字一致：根（非候选实体）与候选定义体里的按名引用都算一次，
+    // 候选被删时把它出边上的名字各减一；计数归零的候选进队列。自引用/环因此仍然
+    // 保留（与旧实现「递归是唯一放不下的形状」同一保守度）。
+    let mut refcount: HashMap<String, u32> = HashMap::new();
+    // 每个候选定义的出边（它按名引用到的名字）；非候选为 `None` —— 它的引用是根，永不减。
+    let mut edges: Vec<Option<HashSet<String>>> = Vec::with_capacity(prog.decls.len());
+    // 名字 → 同名候选定义的下标（同名声明/定义并列时一起删）。
+    let mut candidates: HashMap<String, Vec<usize>> = HashMap::new();
+    let collect = |e: &Expr, out: &mut HashSet<String>| {
+        if let Expr::Ident { name, .. } = e {
+            out.insert(name.name.to_string());
         }
-        let before = prog.decls.len();
-        prog.decls.retain(|d| match d {
+    };
+    for (idx, d) in prog.decls.iter().enumerate() {
+        let mut out: HashSet<String> = HashSet::new();
+        let droppable = match d {
             Decl::Func(f) => {
-                if !is_droppable_inline_def(f, &extern_decl_names) || f.body.is_none() {
-                    return true;
+                // alias/ifunc/copy 的目标是按**名字**引用的，asm 文本取词器看不见。
+                if let Some(t) = &f.alias_name {
+                    out.insert(t.clone());
+                }
+                if let Some(t) = &f.ifunc_resolver {
+                    out.insert(t.clone());
+                }
+                if let Some(b) = &f.body {
+                    walk_block_ref(b, &mut |e| collect(e, &mut out));
+                    // `__cleanup__(fn)` 的回调名只挂在局部变量声明上，表达式遍历看不见；
+                    // 漏掉它就会把「只被 cleanup 用到」的 static inline 定义删掉，而
+                    // codegen 照样发 `call fn` ⇒ 链接期 undefined reference。
+                    collect_cleanup_fn_names(b, &mut out);
+                    // 同理：`int a[f()]` 的调用住在 VLA 维度表达式里，语句树
+                    // 遍历看不见；漏了会把只在这一处被调用的 static inline 删掉。
+                    collect_vla_dim_names_items(&b.items, &mut out);
+                    // 函数体里的内联 asm 文本可能点名本 TU 的 static 函数。
+                    asm_names_in_block(b, &mut out);
                 }
                 // 硬根（used/retain/ctor/dtor/非 inline 的 section/alias/ifunc/…）
                 // 与 weak 一律保留：链接期还有别人可能引用它们。
-                if f.is_weak || crate::ssa::passes::is_dce_root_hard(f) {
-                    return true;
-                }
-                referenced.contains(f.name.name.as_str())
+                f.body.is_some()
+                    && !f.is_weak
+                    && !crate::ssa::passes::is_dce_root_hard(f)
+                    && is_droppable_inline_def(f, &extern_decl_names)
             },
-            _ => true,
-        });
-        // 死 inline 链要等到引用它的定义也删掉后才能继续删（包长度转发即是一例）。
-        if prog.decls.len() == before {
-            break;
+            Decl::Var(v) => {
+                if let Some(init) = &v.init {
+                    walk_expr_ref(init, &mut |e| collect(e, &mut out));
+                }
+                false
+            },
+            Decl::GlobalAsm {
+                asm_str,
+                outputs,
+                inputs,
+                ..
+            } => {
+                // 文件级 `asm(...)` 里的符号引用同样是「有人用」的证据。
+                push_asm_idents(asm_str, &mut out);
+                for e in outputs.iter().chain(inputs.iter()) {
+                    walk_expr_ref(e, &mut |e| collect(e, &mut out));
+                }
+                false
+            },
+            _ => false,
+        };
+        for n in &out {
+            *refcount.entry(n.clone()).or_insert(0) += 1;
         }
+        if droppable {
+            if let Decl::Func(f) = d {
+                candidates
+                    .entry(f.name.name.to_string())
+                    .or_default()
+                    .push(idx);
+            }
+            edges.push(Some(out));
+        } else {
+            edges.push(None);
+        }
+    }
+    // 待删队列：初值即「没人引用」的候选。
+    let mut dropped = vec![false; prog.decls.len()];
+    let mut queue: Vec<String> = candidates
+        .keys()
+        .filter(|n| refcount.get(*n).copied().unwrap_or(0) == 0)
+        .cloned()
+        .collect();
+    // 死 inline 链靠「删一个 → 减它的出边 → 归零的再进队列」推进，与旧实现逐轮
+    // retain 到不动点是同一个不动点，但只扫一遍全 TU。
+    while let Some(name) = queue.pop() {
+        let Some(idxs) = candidates.get(&name) else {
+            continue;
+        };
+        if idxs.iter().all(|&i| dropped[i]) {
+            continue;
+        }
+        for &i in idxs {
+            if dropped[i] {
+                continue;
+            }
+            dropped[i] = true;
+            let Some(out) = edges[i].as_ref() else {
+                continue;
+            };
+            for n in out {
+                let Some(c) = refcount.get_mut(n) else {
+                    continue;
+                };
+                if *c == 0 {
+                    continue;
+                }
+                *c -= 1;
+                if *c == 0 && candidates.contains_key(n) {
+                    queue.push(n.clone());
+                }
+            }
+        }
+    }
+    if dropped.iter().any(|&d| d) {
+        let mut i = 0usize;
+        prog.decls.retain(|_| {
+            let keep = !dropped[i];
+            i += 1;
+            keep
+        });
     }
 }
 

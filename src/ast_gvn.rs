@@ -9,6 +9,7 @@
 //! 合并等价的局部临时变量（类比 register coalescing）。
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::ast::{BinOp, Block, BlockItem, Decl, Expr, Program, Stmt, Type};
 use crate::ir::Module;
@@ -27,23 +28,28 @@ pub fn run(module: &mut Module, level: u8) {
 fn gvn_program(prog: &mut Program, fenv_access: bool) {
     // 文件作用域 volatile 对象：读它们的表达式不得被 CSE/拷贝传播掉。
     // 先按不可变借用收一遍，再进下面的可变借用循环（否则撞 borrowck）。
-    let volatile_globals: HashSet<crate::symbol::Sym> = prog
-        .decls
-        .iter()
-        .filter_map(|d| match d {
-            Decl::Var(v) if v.quals.is_volatile() => Some(v.name.name),
-            _ => None,
-        })
-        .collect();
+    // 用 `Rc` 只读共享：每函数一份 `clone()` 会把整表复制一遍（`open.i -O2` 实测
+    // 该项约占 6% TU），`FnScope::of` 里插入函数局部 volatile 名时再走 `make_mut`
+    // 的写时复制（绝大多数函数没有局部 volatile，不会真的复制）。
+    let volatile_globals: Rc<HashSet<crate::symbol::Sym>> = Rc::new(
+        prog.decls
+            .iter()
+            .filter_map(|d| match d {
+                Decl::Var(v) if v.quals.is_volatile() => Some(v.name.name),
+                _ => None,
+            })
+            .collect(),
+    );
     // 文件作用域对象的声明类型（判断赋值是否带隐式转换要用）。
-    let global_types: HashMap<crate::symbol::Sym, Type> = prog
-        .decls
-        .iter()
-        .filter_map(|d| match d {
-            Decl::Var(v) => Some((v.name.name, v.ty.clone())),
-            _ => None,
-        })
-        .collect();
+    let global_types: Rc<HashMap<crate::symbol::Sym, Type>> = Rc::new(
+        prog.decls
+            .iter()
+            .filter_map(|d| match d {
+                Decl::Var(v) => Some((v.name.name, v.ty.clone())),
+                _ => None,
+            })
+            .collect(),
+    );
     for decl in &mut prog.decls {
         if let Decl::Func(f) = decl {
             // Skip GVN for functions with static locals: coalesce_block
@@ -55,7 +61,7 @@ fn gvn_program(prog: &mut Program, fenv_access: bool) {
             }
             // 函数级名字事实先算一次再下传: 「这个名字后来有没有被改」只看当前块判不出。
             // 必须在 `&mut f.body` 之前算 —— 两者同时借同一对象会撞borrowck。
-            let scope = FnScope::of(f, &volatile_globals, global_types.clone());
+            let scope = FnScope::of(f, &volatile_globals, Rc::clone(&global_types));
             if let Some(body) = &mut f.body {
                 gvn_block(body, fenv_access, &scope);
             }
@@ -283,24 +289,27 @@ struct FnScope {
     /// 都真的访存。注意不能用 `type_has_volatile(&e.ty())` 判断 —— C 的左值转换
     /// 会剥掉顶层限定符，`volatile long long s64;` 的读取表达式 `s64` 其 `ty()`
     /// 就是无修饰的 `LongLong`（volatile 存在 `VarDecl.quals` 里），那个判据恒假。
-    volatile: HashSet<crate::symbol::Sym>,
+    ///
+    /// `Rc` 共享文件作用域那一份, 加参数/局部 volatile 名时 `make_mut` 写时复制。
+    volatile: Rc<HashSet<crate::symbol::Sym>>,
     /// 文件作用域对象的声明类型。赋值目标的声明类型可能不在这函数的
     /// `types` 里（那是参数 + 局部），但判断「赋值是否带隐式转换」需要它。
-    global_types: HashMap<crate::symbol::Sym, Type>,
+    /// `Rc` 只读共享, 避免每函数整表复制。
+    global_types: Rc<HashMap<crate::symbol::Sym, Type>>,
 }
 
 impl FnScope {
     fn of(
         f: &crate::ast::FuncDecl,
-        volatile_globals: &HashSet<crate::symbol::Sym>,
-        global_types: HashMap<crate::symbol::Sym, Type>,
+        volatile_globals: &Rc<HashSet<crate::symbol::Sym>>,
+        global_types: Rc<HashMap<crate::symbol::Sym, Type>>,
     ) -> Self {
         let mut s = FnScope {
             locals: HashSet::new(),
             escaped: HashSet::new(),
             assigned: HashSet::new(),
             types: HashMap::new(),
-            volatile: volatile_globals.clone(),
+            volatile: Rc::clone(volatile_globals),
             global_types,
         };
         for p in &f.params {
@@ -308,7 +317,7 @@ impl FnScope {
                 s.locals.insert(n.name.to_string().into());
                 s.types.insert(n.name.to_string().into(), p.ty.clone());
                 if p.quals.is_volatile() {
-                    s.volatile.insert(n.name.to_string().into());
+                    Rc::make_mut(&mut s.volatile).insert(n.name.to_string().into());
                 }
             }
         }
@@ -346,7 +355,7 @@ fn collect_scope(b: &Block, s: &mut FnScope) {
                 s.locals.insert(v.name.name.to_string().into());
                 s.types.insert(v.name.name.to_string().into(), v.ty.clone());
                 if v.quals.is_volatile() {
-                    s.volatile.insert(v.name.name.to_string().into());
+                    Rc::make_mut(&mut s.volatile).insert(v.name.name.to_string().into());
                 }
                 // 数组名在表达式里等价于 `&a[0]`, 元素可经该指针被写。
                 if matches!(v.ty, Type::Array(_, _)) || is_addr_taken(&v.name.name, b) {
@@ -394,7 +403,7 @@ fn collect_scope_stmt(st: &Stmt, s: &mut FnScope) {
                         s.locals.insert(v.name.name.to_string().into());
                         s.types.insert(v.name.name.to_string().into(), v.ty.clone());
                         if v.quals.is_volatile() {
-                            s.volatile.insert(v.name.name.to_string().into());
+                            Rc::make_mut(&mut s.volatile).insert(v.name.name.to_string().into());
                         }
                         s.escaped.insert(v.name.name.to_string().into());
                     },
