@@ -347,6 +347,7 @@ PERF_CYCLES_PROBE=$(perf stat -e cycles true 2>&1 | awk '$2 == "cycles" {print $
     echo "gcc_version=$(gcc --version | head -1)"
     echo "dcc_version=$("$DCC" --version 2>/dev/null | head -1)"
     echo "dcc_path=$DCC"
+    echo "dcc_sha256=$(sha256sum "$DCC" 2>/dev/null | awk '{print $1}')"
     echo "dcc_git=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo n/a)"
     if git -C "$REPO" diff --quiet 2>/dev/null; then echo "dcc_git_dirty=no"; else echo "dcc_git_dirty=yes"; fi
     echo "perf_available=$HAVE_PERF"

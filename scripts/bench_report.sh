@@ -142,6 +142,7 @@ mkdir -p "$(dirname "$OUT")"
     echo "| **gcc** | $(meta gcc_version) |"
     echo "| **dcc** | $(meta dcc_version)，git \`$(meta dcc_git)\`$( [ "$(meta dcc_git_dirty)" = "yes" ] && echo "（工作区有未提交改动）") |"
     echo "| **dcc 路径** | \`$(meta dcc_path)\` |"
+    echo "| **dcc sha256** | \`$(meta dcc_sha256)\` |"
     echo "| **绑核** | $(pin_line) |"
     echo "| **perf / PMU** | $(env_perf_line) |"
     echo ""
@@ -153,6 +154,8 @@ mkdir -p "$(dirname "$OUT")"
     echo "共 $(meta rounds) 轮；每轮轮转配置顺序，因此宿主降频/邻居噪声对每个配置等量分摊。"
     echo "- 编译期每个样本 = 同一 TU 连续 \`-c\` $(meta compile_repeat) 次，共 $(meta compile_rounds) 轮。"
     echo "- 表中一律为**中位数**；相对倍率以该表最快配置为 1.00x。"
+    echo "- 运行时表的「折算单次」= 中位数 ÷ $(meta repeat)，与「每样本 $(meta repeat) 次」的口径解耦："
+    echo "样本数变了不影响这一列，历史报告之间可直接比较。"
     echo "- 硬件计数器仅在 PMU 可见时采集，否则不臆造 IPC。"
     echo ""
     echo "| 配置 | 编译器 | 选项 |"
@@ -230,8 +233,8 @@ mkdir -p "$(dirname "$OUT")"
                 base=${RT_MED[$name]}
             fi
         done
-        echo "| 配置 | 中位数 (ms) | 最小 (ms) | 最大 (ms) | 用户态 (ms) | 相对 |"
-        echo "| :--- | ---: | ---: | ---: | ---: | ---: |"
+        echo "| 配置 | 中位数 (ms/样本) | 折算单次 (ms) | 最小 (ms) | 最大 (ms) | 用户态 (ms) | 相对 |"
+        echo "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |"
         for name in "${CONFIG_NAMES[@]}"; do
             [ -n "${RT_MED[$name]:-}" ] || continue
             r=$(ratio "${RT_MED[$name]}" "$base")
@@ -240,8 +243,9 @@ mkdir -p "$(dirname "$OUT")"
             else
                 rel="${r}x"
             fi
-            printf '| %s | %s | %s | %s | %s | %s |\n' \
-                "$name" "${RT_MED[$name]}" "${RT_MIN[$name]}" "${RT_MAX[$name]}" "${RT_USER[$name]}" "$rel"
+            per=$(awk -v v="${RT_MED[$name]}" -v n="$(meta repeat)" 'BEGIN{printf "%.1f", v/n}')
+            printf '| %s | %s | %s | %s | %s | %s | %s |\n' \
+                "$name" "${RT_MED[$name]}" "$per" "${RT_MIN[$name]}" "${RT_MAX[$name]}" "${RT_USER[$name]}" "$rel"
         done
         echo ""
     else
@@ -432,15 +436,18 @@ mkdir -p "$(dirname "$OUT")"
     t_d2=${SZ_TEXT[dcc-O2]:-}
 
     # 四档逐档的 dcc/gcc 运行时倍率（用户要求 O0-O3 全覆盖）。
-    echo "- **四档运行时倍率**："
+    # 这里用「折算单次」= 每样本中位数 ÷ repeat，与第 3 节的最后一列同源，
+    # 因此和历史报告（样本数不同）仍然可直接比较。
+    rt_per() { awk -v v="$1" -v n="$(meta repeat)" 'BEGIN{printf "%.1f", v/n}'; }
+    echo "- **四档运行时倍率**（折算单次）："
     for L in 0 1 2 3; do
         gg=${RT_MED[gcc-O$L]:-}; dd=${RT_MED[dcc-O$L]:-}
         if [ -n "$gg" ] && [ -n "$dd" ]; then
-            echo "  - \`-O$L\`：dcc ${dd}ms / gcc ${gg}ms = $(ratio "$dd" "$gg")x"
+            echo "  - \`-O$L\`：dcc $(rt_per "$dd")ms / gcc $(rt_per "$gg")ms = $(ratio "$dd" "$gg")x"
         fi
     done
     [ -n "$g2" ] && [ -n "$d2" ] && \
-        echo "- **运行时**：dcc \`-O2\` 是 gcc \`-O2\` 的 $(ratio "$d2" "$g2")x（${d2}ms vs ${g2}ms）；同一输入同一机器，差异只能来自代码生成。"
+        echo "- **运行时**：dcc \`-O2\` 是 gcc \`-O2\` 的 $(ratio "$d2" "$g2")x（折算单次 $(rt_per "$d2")ms vs $(rt_per "$g2")ms）；同一输入同一机器，差异只能来自代码生成。"
     [ -n "$g0" ] && [ -n "$d0" ] && \
         echo "- **同档对比**：dcc \`-O0\` / gcc \`-O0\` = $(ratio "$d0" "$g0")x。"
     [ -n "$d0" ] && [ -n "$d2" ] && {
