@@ -776,7 +776,7 @@ opt 0.96 / codegen 0.59。codegen 段 RSS 从 388 MB 涨到 714 MB（`dev.i`）�
 | N1 | codegen 阶段计时（`cg-emit-functions` / `cg-collect-symbols` / `cg-rel-relocations` / `be-compile-module`） | 0（解锁 44%） | S | 时间之和 ≈ `codegen` 段 |
 | N2 | `fold_nonnull_aggregate_conditions` 加廉价门 | `dev.i` −1.0 s（≈7%） | S | 产物 sha256 不变 + PASSSTAT 该行 <50 ms |
 | N3 | `function_inline#table` 改惰性（只算真被判决的 callee） | ~~−0.4~0.5 s~~ **实测无收益，已回退** | M | 产物 sha256 不变 + `#table` <150 ms |
-| N4 | `fold_constant_branches` / `propagate_const_stores_forward` 用 `changed` 位驱动 | 100~200 ms | S | 产物不变 |
+| N4 | `fold_constant_branches` / `propagate_const_stores_forward` 用 `changed` 位驱动 | ~~100~200 ms~~ **实测 −30~36 ms，已做（仅 fold）** | S | 产物不变 |
 | N5 | `run_ssa_passes#build` 两遍构建合并（事实集已给 `escaped_names`） | 200~400 ms | M | 产物不变 |
 | N6 | `drop_unused_static_inline_defs` 名字 intern 成 `u32` + 位图 | 100~150 ms | M | 产物不变 |
 | N7 | 共享 per-function `ast_dispatch::collect`（12 个调用点，随体变更失效） | 待测 | M | 产物不变 |
@@ -834,11 +834,34 @@ N1–N3 是本次按顺序做的三项，执行结果见 §9.10.1。
 这项的真实下一步见 N9（`#snapshot` 的 92 ms 深克隆）与“把体形/量尺并进同一次扫描”（需先证明
 两张 walker 覆盖一致）。
 
+**N4（已做，收益比预估小）：不动点循环里的 `fold_constant_branches` 加脏位门。**
+
+`propagate_const_stores_forward` 的那个 `for _ in 0..3` 循环里，六个上游 pass（`tramp` /
+`again` / `narrowed` / `copied` / `forwarded` / `pointer_origins`）全部返回 `changed`。它们
+**都没改树**时，当前输入与上一次 fold 跑完时逐字节相同；`fold_constant_branches` 是纯函数
+（只读 `Module`，`DCC_SX_TRACE` 只影响打印），相同输入只能给出相同输出 ⇒ 再跑一次必然 no-op。
+门判为可跳过时 `gate_check_noop` 在模块副本上真跑一遍并断言结构指纹不变
+（debug 默认开，release 用 `DCC_GATE_CHECK=1`）。实测：
+
+| TU | fold 调用（前→后） | miss ms（前→后） | 产物 sha256 |
+|---|---|---|---|
+| `dev.i -O2` | 4 → 3 | 36.0 → **0** | 不变 `7f6301d4…` |
+| `fair.i -O1` | 5 → 4 | 110–122 → **78–95** | 不变 `882cd38a…` |
+| `open.i -O2` | 4 → 3 | — | 不变 `84e96ff9…` |
+| `core.i -O2` | 4 → 3 | — | 不变 `d1345eb7…` |
+
+即 **−30~36 ms / TU（≈0.25–0.5%）**，远低于 N4 原估的 100–200 ms：`fair.i` 剩下的 3 次 miss
+里，一次是管线**首次**调用（没有「上一轮输入」可比），其余在真实 TU 上都是「上游确实改了树」，
+没有可门控的空白；`dev.i` 剩下的 3 次调用**全部命中**。`fold#2` / `fold#3` 两处理论上还能门，
+但需要给 `fold_empty_void_calls` / `propagate_const_locals_in_conditions` 补 `changed` 返回
+（要串 5 个递归函数），而 `dev.i` 上这两处都命中、`fair.i` 上最多再省 ~40 ms —— 不值得这份改动。
+
 ### 9.6 下一步
 
-1. **N1/N2/N3 已完成**（结果见 §9.10.1）：codegen 计时已落地且 44% 全在 `emit_functions`；
-   `fold_nonnull` 1012 → 1.7 ms；`#table` 惰性量尺实测无收益，已回退。接着做 **N4**，
-   以及 codegen 的 per-function 归因（N1 解锁后的第一条）。
+1. **N1/N2/N3/N4 已完成**（结果见 §9.10.1）：codegen 计时已落地且 44% 全在 `emit_functions`；
+   `fold_nonnull` 1012 → 1.7 ms；`#table` 惰性量尺无收益已回退；fold 脏位门 −0.3~0.5%。
+   下一个有量级的目标不是继续抠 opt pass，而是 **`emit_functions` 的 per-function 归因**
+   （codegen 现已占 TU 的 ~48%，且 97% 时间在 `emit_functions` 内，尚未按函数切分）。
 2. **L1 第二轮**：`function_inline` 内部计时三段（候选枚举 / cost 计算 / 搬运）+ `forward_memory_values` 廉价门；目标 `fair.i -O1` ≤3.92 s（干净基线 4.45 s）。
 3. **L2**：`opt.rs:899-902` 的 facts 整表 clone；两条尺子（`perf.json` + `alloc_count`）都已就位。
 4. 用 `kpi_share_probe.sh` 重测份额，替换 51.38%/10.66% 这组 12-02 读数。

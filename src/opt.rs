@@ -561,12 +561,26 @@ pub fn optimize_with_full_target(
             ch
         };
         if !opt_skipped("fold_constant_branches") {
-            let folded = crate::facts::run_pass(
-                "fold_constant_branches",
-                module,
-                &mut facts,
-                fold_constant_branches,
-            );
+            // 本轮这六个 pass 一个都没改树 ⇒ 当前输入与上一轮 fold 跑完时逐字节相同。
+            // `fold_constant_branches` 是纯函数（只看 `Module`，没有外部状态），相同输入
+            // 只能给出相同输出，因此再跑一次必然 no-op。门判为可跳过时，
+            // `gate_check_noop` 会在模块副本上真跑一遍并断言结构指纹不变
+            // （debug 构建默认开，release 用 `DCC_GATE_CHECK=1` 跑真实 `.i` 验证）。
+            let round_dirty = tramp || again || narrowed || copied || forwarded || pointer_origins;
+            let manager_ok = crate::pass_probe::gate("fold_constant_branches");
+            let folded = if gate_skips("fold_constant_branches", !round_dirty || !manager_ok) {
+                gate_check_noop("fold_constant_branches", module, |m| {
+                    let _ = fold_constant_branches(m);
+                });
+                false
+            } else {
+                crate::facts::run_pass(
+                    "fold_constant_branches",
+                    module,
+                    &mut facts,
+                    fold_constant_branches,
+                )
+            };
             unreach_dirty |= again || narrowed || copied || forwarded || pointer_origins || folded;
             // 本轮的折法（常量代回后的 `if (1) return …;`、空 switch 臂）**留下的常常是
             // 一条 `return`/`goto`**，它后面的语句本轮就该截掉。上面的
