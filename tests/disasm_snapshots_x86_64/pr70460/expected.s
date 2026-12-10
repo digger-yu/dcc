@@ -20,14 +20,12 @@ lea 0x0(%rip),%rax
 push %rax
 lea 0x0(%rip),%rax
 mov (%rax),%eax
-mov %rax,%rcx
 mov (%rsp),%rax
 mov (%rax),%eax
 add $0x1,%rax
 mov (%rsp),%rdx
 mov %eax,(%rdx)
 pop %rdx
-mov %rcx,%rax
 .Ll_foo_.lab0:
 mov $0x0,%eax
 add $0x20,%rsp

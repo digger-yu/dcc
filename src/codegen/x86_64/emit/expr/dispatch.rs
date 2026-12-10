@@ -4085,10 +4085,10 @@ impl Codegen {
                 // 单一入口：见 Member arm 同款说明 (影子副本收敛)。
                 self.gen_expr_index_rvalue(e, arr, idx, elem_ty, span, dst);
             },
-            Expr::PostInc { e, .. } => self.gen_inc_dec(e, dst, false, true),
-            Expr::PostDec { e, .. } => self.gen_inc_dec(e, dst, false, false),
-            Expr::PreInc { e, .. } => self.gen_inc_dec(e, dst, true, true),
-            Expr::PreDec { e, .. } => self.gen_inc_dec(e, dst, true, false),
+            Expr::PostInc { e, .. } => self.gen_inc_dec(e, dst, false, true, dead_here),
+            Expr::PostDec { e, .. } => self.gen_inc_dec(e, dst, false, false, dead_here),
+            Expr::PreInc { e, .. } => self.gen_inc_dec(e, dst, true, true, dead_here),
+            Expr::PreDec { e, .. } => self.gen_inc_dec(e, dst, true, false, dead_here),
             Expr::Deref { e, ty, .. } => {
                 // 单一入口：见 Member arm 同款说明 (影子副本收敛)。
                 self.gen_expr_deref_rvalue(e, ty, dst);

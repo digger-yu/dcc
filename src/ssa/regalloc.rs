@@ -762,7 +762,13 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     // 这里的守卫不再早返（见 `register_homes_allowed`）：判据照跑，只是不产出 Reg 家。
     let homes_allowed = register_homes_allowed(ctx);
     // 号共用（逐点干涉驱动的号槽复用）只在结构化通道开启，理由见 `pick` 里那段。
-    let shared_slots = !ctx.unstructured;
+    //
+    // `DCC_SHARED_SLOTS_ALL=1` 是**只用于量上限的诊断旋钮**：它把非结构化函数也拉进
+    // 号共用通道，让它们能绑家/溢出，而不是整函数退回栈局部。默认关 ⇒ 产物零变化。
+    // 正确性前提见 `docs/cross-block-regalloc-plan.md` §13（liveness 在 goto 下的
+    // `definitely_assigned` 判据）；旋钮开着跑 torture 就是为了验证这一点。
+    let shared_slots =
+        !ctx.unstructured || std::env::var("DCC_SHARED_SLOTS_ALL").as_deref() == Ok("1");
     let mut sc = Scan::default();
     // 决策阶段只看**重建前**的体。重建后那份事实由 `validate_against_rebuilt`
     // 负责，它不再参与决定谁绑、绑到哪个号。
@@ -1172,6 +1178,15 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
             // 声明上，而那条路径上没有人给溢出槽编号（`Spill(slot)` 的槽位是重建期的
             // 帧布局算的）。让它们保持普通栈局部 —— 那本来就是它们今天的家。
             None => {
+                // **两条通道的「池满」记在不同账本上，读数时不要混**：
+                //   * 结构化函数（`shared_slots`）→ `plan.spilled`：候选拿到的是
+                //     `Location::Spill(slot)`，它仍是「家」，所以**不进** `rejected`；
+                //     `PlanStats::pool_full_rejects` / `spill_names` 才是结构化池满数。
+                //   * 非结构化函数（goto/label）→ `rejected` 的 `pool-full` 一条：
+                //     它们本来就没有溢出带（见本节注释），退回普通栈局部。
+                // 拿 `rejected={pool-full=…}` 当「结构化池满」会把非结构化函数的
+                // 拒绑算进来（实测 `kernel/sched/fair.i -O2`：834 vs 真正的 11），
+                // 这正是 `docs/cross-block-regalloc-plan.md` §12 要求补的那个口径。
                 if shared_slots {
                     // 按干涉表找最低编号的可复用槽。spill 槽恒为 8B
                     // （`layout.rs::SPILL_SLOT_BYTES`），能进候选的类型也都被

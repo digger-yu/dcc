@@ -349,6 +349,58 @@ build: `push %rax` 1.90%, `mov (%rax),%rax` 1.76%, `movzbq (%rax),%rax`
 - **single-accumulator staging** — `push`/`pop` ≈3% (prologue 1% is
   irreducible), what remains is nested-expression and call-argument staging.
 
+### Static decomposition: where the 176 k extra instructions are (2026-12-10)
+
+`sqlite3.o -O2`, dcc 395 329 vs gcc 218 879 instruction lines (`objdump -d`),
+difference **+176 450 = 1.81×**. Grouped by mnemonic and operand form:
+
+| class | dcc | gcc | extra | share of gap |
+|---|---:|---:|---:|---:|
+| `mov` mem→reg (frame slot / deref) | 120 920 | 42 397 | +78 523 | **44.5%** |
+| `add` (address arithmetic + int) | 32 420 | 6 198 | +26 222 | 14.9% |
+| `movslq` (int truncation) | 26 766 | 2 354 | +24 412 | 13.8% |
+| `mov` imm→reg | 21 401 | 6 362 | +15 039 | 8.5% |
+| `mov` reg→mem | 12 602 | 1 479 | +11 123 | 6.3% |
+| `mov` reg→reg | 32 455 | 21 439 | +11 016 | 6.2% |
+| `jmp` | 16 034 | 9 613 | +6 421 | 3.6% |
+| `movzbq`/`movzwq` | 8 897 | 0 | +8 897 | 5.0% |
+| `push`/`pop` | 17 766 | 12 792 | +4 974 | 2.8% |
+| `nop`/`nopl` (padding) | 9 918 | 5 557 | +4 361 | 2.5% |
+| `lea` (dcc uses fewer) | 8 286 | 10 375 | −2 089 | — |
+
+Of the 78 523 extra loads, **97 933 of dcc's loads are `X(%r13)` frame
+slots** (gcc's stack reads are 25 607), i.e. frame residency is 41% of the
+whole gap on its own.
+
+**Where those frame slots live: 30.8% of the code (121 711 / 395 329) is in
+180 functions that take the *unstructured* regalloc channel** (goto / label /
+computed goto), which does not run SSA at all — no GVN, no CSE, no register
+assignment. `sqlite3VdbeExec` alone has 195 candidates, all left in frame
+slots. That is the single largest structural item left, and it is why the
+frame-slot number is 3.8× gcc's.
+
+Three paths have now been **measured and rejected** (do not re-litigate):
+
+| candidate | measurement | verdict |
+|---|---|---|
+| second staging accumulator | `DCC_STAGE_PROBE` on `sqlite3.c -O2`: 8 359 picks, 23 fallbacks (0.3%) | already landed in `2501161d` |
+| bind homes in unstructured functions (`DCC_SHARED_SLOTS_ALL=1`) | +0.25% instructions, **+1.8% runtime** (interleaved ×5) | pool is 6 registers vs 195 variables; the spill band costs the same as the original slot |
+| fold `add $imm,%reg` into the following load's displacement | 26 565 `add $imm,%reg` total, only 5 182 (1.3%) are followed by a load on the same base | too small; the `DCC_ADDR_FOLD` slice already took the easy 19 k |
+
+**Next ceiling, measured conservatively**: within a single basic block,
+15 372 of the 62 640 `(%r13)` loads are repeated reads of a slot that
+nothing rewrote in between and no `call` intervened — **3.89% of all
+instructions**, and more in dynamic share because hot loops dominate. This
+is what "basic-block value reuse / CSE" would buy; it needs escape facts
+(already available as `escaped_names`) to prove a slot cannot be aliased.
+
+> Measured 2026-12-10: the 15 372 figure was an upper bound. The implemented
+> load-to-slot fact (`R_LOADSLOT`) removes **1 169** loads on this TU; keeping
+> facts across aliasing stores on top of that (the escape refinement) buys
+> only **359 more instructions**. See "Runtime: 2026-12-10 load-to-slot facts"
+> below. The estimate assumed the first loaded register survives to the second
+> read; in practice it is reused within a few instructions.
+
 Any of the three is a structural change, not a peephole. Ceilings, in the
 order they should be attempted:
 
@@ -364,6 +416,111 @@ order they should be attempted:
    64-bit register", so a 32-bit op still needs the `movslq` to restore it.
    It only pays if the *consumers* become width-aware, i.e. it is a
    whole-value-model change, not an emitter tweak.
+
+### Runtime: 2026-12-10 index-address and dead post-increment slice
+
+Ceiling 2 above is **already closed** by `2501161d` (`stage_reserved` +
+`pick_rhs_stage_avoiding`): on `sqlite3.c -O2` the RHS staging picker falls
+back only 23 times out of 8 359 calls (0.3%), so `rhs_pure` is not where the
+remaining `push`/`pop` lives.
+
+The remaining pairs are two shapes, both measured and both removed:
+
+| shape | site | fix |
+|---|---|---|
+| `a[i]` base kept on the stack while the index is evaluated (`push %rax; movslq n(%r13),%rcx; imul $s,%rcx,%rcx; pop %rax`) | `mem/access.rs` descriptor emitter, `mem/addr.rs` + `emit/expr/lvalue.rs` fallbacks | skip the pair when the index only writes its own destination (`rhs_only_writes_stage`, the same gate the Binop RHS uses) |
+| `pc++` whose value nobody reads (`push %rax; add $0x1,%rax; mov %rax,-0x260(%r13); pop %rax`) | `emit/expr/increment.rs` | `gen_inc_dec` now takes the statement-level dead flag (`value_is_dead`, already set by `Stmt::Expr` and `for` steps) and drops the old-value `push`/`pop` for post-inc/dec |
+
+Static effect on `sqlite3.c -O2` (`objdump`, whole TU):
+
+| | before | after | delta |
+|---|---:|---:|---:|
+| instructions | 402 835 | 395 329 | −7 506 (−1.86%) |
+| `push` | 11 269 | 7 586 | −3 683 |
+| `pop` | 13 863 | 10 180 | −3 683 |
+| gcc `-O2` reference | 218 879 | 218 879 | ratio 1.84× → 1.81× |
+
+Interleaved runtime, `speedtest1 --verify --testset main,cte,orm,fp --memdb`,
+9 rounds, one execution per sample, same host:
+
+| build | median | vs gcc | vs previous dcc |
+|---|---:|---:|---:|
+| gcc `-O2` | 4 186 ms | 1.00× | — |
+| dcc `-O2` before | 8 872 ms | 2.12× | — |
+| dcc `-O2` after | 8 698 ms | 2.08× | **−1.96%** (mean −2.32%) |
+
+Compile time is unchanged (9 072 → 9 108 ms median of 3, inside noise), the
+`--verify` hash is byte-identical to gcc
+(`65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`), `cargo test
+--release` is green, the gcc-torture suite is `pass=14868 fail=0` at
+`-O0..-O3`, and `opt-eq` keeps the same five pre-existing `OPT-DIFF`
+entries (reproduced on the pre-change binary).
+
+The disassembly snapshots and the `g10_*` `.text` hashes were refreshed: the
+whole diff is `push %rax`/`pop %rax` pairs plus the dead post-increment
+`mov %rax,%rcx` / `mov %rcx,%rax`, and no other mnemonic changes count.
+
+### Runtime: 2026-12-10 load-to-slot facts (`R_LOADSLOT`)
+
+The slice above closed the staging pairs; the next block-level item is the one
+named in the "Next ceiling" paragraph: a slot that was just **loaded** is read
+again from `(%r13)` on the next use, because `blockopt` built "slot == reg"
+facts only from stores (`note_store`). A `mov slot,reg` is the same fact, so
+`observe` now records it (rule bit `R_LOADSLOT`, part of the level-3 default).
+
+Only full 4/8-byte `MovRm` loads qualify: a 4-byte load's high half is already
+tracked by `zext32`, 1/2-byte loads leave the high bytes alone, and `MovExt`
+loads move the *extended* value, so none of those establish a fact. The fact
+inherits every existing invalidation path: store to the slot (including a
+partial overlap) invalidates it, a store through an unknown base clears all
+slot facts, writing the register kills it, `call` follows the frame guard, and
+labels/bare bytes reset the block state.
+
+Static effect on `sqlite3.c -O2` with the suite's `-DSQLITE_ENABLE_RTREE
+-DSQLITE_ENABLE_JSON1` (so the numbers are comparable with the runtime build):
+
+| | before | after | delta |
+|---|---:|---:|---:|
+| instructions | 411 307 | 410 542 | −765 (−0.19%) |
+| `(%r13)` loads | 73 342 | 72 198 | −1 144 (−1.6%) |
+| facts created by loads | 0 | 51 920 | — |
+| load facts that hit in `decide` | 11 776 | 12 945 | +1 169 |
+
+With the bit cleared (`DCC_BLOCKOPT_RULES=0x102F`) the object is byte-identical
+to the one the pre-change binary produced for the same source (RTREE build
+`md5 62f8d7a6c404126391cd02932e43cfc0`; plain TU `3cd9dbfe…`), so the slice is
+reproducible from the switch alone.
+
+Interleaved runtime, same harness, 19 rounds in two batches (9 with base first,
+10 with the new build first):
+
+| build | median | vs previous dcc |
+|---|---:|---:|
+| dcc `-O2` before | 8 805 ms | — |
+| dcc `-O2` after | 8 636 ms | **−1.9%** (18/19 same direction) |
+
+Lua `fib(35)`, interleaved ×7: median 586 → 575 ms (−1.9%, 5/7 same
+direction, one tie); `lvm.o` 12 586 → 12 579 instructions; `luafull.lua` output is
+byte-identical. `--verify` hash on SQLite stays
+`65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39` (same as gcc).
+
+Gate status for this slice: `cargo test --release` green (4 149 lib tests
+plus all integration targets), gcc-torture `pass=14868 fail=0` at `-O0..-O3`,
+`check_fixtures.sh` green, `check_reproducible_output.sh` green (14 610
+combinations, 3 runs each), `opt-eq` unchanged at the same five pre-existing
+`OPT-DIFF` entries, `rex-hygiene` unchanged at the same two pre-existing
+`d795_tls_local_exec.c` violations. One disassembly snapshot changed:
+`va_arg_simple` loses the second `mov -0x18(%r13),%rcx` (the `va_list`
+overflow pointer is already in `%rcx`; the intervening `movslq (%rcx),%rax`
+only reads through it).
+
+**Aliasing refinement rejected without shipping it.** Keeping slot facts across
+stores through an unknown base unless the slot is in `escaped_frames` (the set
+the call policy already carries) was measured by temporarily disabling the
+clear entirely — an upper bound — and reverted: hits 12 945 → 13 856 and
+instructions 410 542 → 410 183, i.e. **−359 more instructions for a whole
+aliasing proof**. It is not worth the correctness surface; the remaining frame
+reads are not hidden behind pointer stores.
 
 ## Build
 

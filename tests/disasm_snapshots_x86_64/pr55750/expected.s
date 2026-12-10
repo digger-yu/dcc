@@ -4,10 +4,8 @@ mov %rsp,%r13
 sub $0x40,%rsp
 mov %rdi,-0x8(%r13)
 lea 0x0(%rip),%rax
-push %rax
 mov %edi,%ecx
 imul $0x4,%rcx,%rcx
-pop %rax
 add %rcx,%rax
 mov %rax,-0x20(%r13)
 mov (%rax),%eax

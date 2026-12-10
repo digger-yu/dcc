@@ -195,9 +195,15 @@ impl Codegen {
                 } else {
                     self.gen_expr(arr, Self::EVAL_BASE);
                 }
-                self.push(0); // 保存基址 (gen_expr(idx) 可能破坏 rax)
-                self.gen_expr(idx, 1); // rcx = index
-                self.pop(0);
+                // 同 `emit/expr/lvalue.rs::gen_expr_index_rvalue`：下标求值只写
+                // 自己的落点（`rcx`）时基址无需押栈。判据单源 `rhs_only_writes_stage`。
+                if Self::rhs_only_writes_stage(idx) {
+                    self.gen_expr(idx, 1); // rcx = index，rax 不动
+                } else {
+                    self.push(0); // 保存基址 (gen_expr(idx) 可能破坏 rax)
+                    self.gen_expr(idx, 1); // rcx = index
+                    self.pop(0);
+                }
                 self.emit_index_scale(es, arr, elem_ty);
                 self.emit_insn(&Insn::alu_rm_reg_reg(
                     crate::codegen::x86_64::opcode::AluOp::Add,

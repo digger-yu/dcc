@@ -229,7 +229,17 @@ impl Codegen {
                     return false;
                 }
                 // 保存基址, 求值索引到 rcx, 恢复基址到 rax, 计算偏移到 rcx
-                self.push(BASE);
+                //
+                // 只有一项运行时下标、且它的求值只写自己的落点（`rcx`）时，基址
+                // 不必押栈：这正是 `a[i]` / `p->f[i]` 的主力形状，实测
+                // `sqlite3.o -O2` 上 `push %rax; movslq …,%rcx; imul …; pop %rax`
+                // 约 1.3k 对。判据单源 `rhs_only_writes_stage`（与 Binop 右值同一扇门），
+                // 它不收调用/赋值/短路/自增，那些形状照旧押栈。
+                let single_pure_term =
+                    terms.len() == 1 && Self::rhs_only_writes_stage(&terms[0].index);
+                if !single_pure_term {
+                    self.push(BASE);
+                }
                 for (k, term) in terms.iter().enumerate() {
                     self.gen_expr(&term.index, INDEX); // rcx = 本层下标
                     if term.stride != 1 {
@@ -252,8 +262,10 @@ impl Codegen {
                         self.push(INDEX); // 部分和入栈, 供下一层合并
                     }
                 }
-                self.pop(BASE); // rax = base (不能 pop 回 rcx, 否则覆盖索引)
-                                // add rcx, addend
+                if !single_pure_term {
+                    self.pop(BASE); // rax = base (不能 pop 回 rcx, 否则覆盖索引)
+                }
+                // add rcx, addend
                 if *addend != 0 {
                     self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, 1, *addend)); // add rcx, imm32
                 }
@@ -273,7 +285,11 @@ impl Codegen {
                     return false;
                 }
                 let slot = stride_slot.unwrap();
-                self.push(BASE);
+                // 同上：VLA 下标只写 rcx 时基址不必押栈。
+                let pure_index = Self::rhs_only_writes_stage(index);
+                if !pure_index {
+                    self.push(BASE);
+                }
                 self.gen_expr(index, INDEX); // rcx = index
                                              // mov rdx, [r13+slot]; imul rcx, rdx
                 self.emit_mov_mem_r13(2, slot);
@@ -282,7 +298,9 @@ impl Codegen {
                     1,
                     2, // rcx, rdx
                 ));
-                self.pop(BASE); // rax = base
+                if !pure_index {
+                    self.pop(BASE); // rax = base
+                }
                 if *addend != 0 {
                     self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, 1, *addend)); // add rcx, imm32
                 }

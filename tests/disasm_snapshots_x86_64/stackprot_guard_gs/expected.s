@@ -30,9 +30,7 @@ mov %edi,%r12d
 mov $0x0,%eax
 mov %eax,%ebx
 lea -0x30(%r13),%rax
-push %rax
 movslq %ebx,%rcx
-pop %rax
 add %rcx,%rax
 push %rax
 movslq %r12d,%rax
@@ -53,10 +51,8 @@ jmp <with_array>
 jmp <with_array>
 jmp <with_array>
 lea -0x30(%r13),%rax
-push %rax
 movslq %r12d,%rcx
 and $0xf,%rcx
-pop %rax
 add %rcx,%rax
 movsbq (%rax),%rax
 mov -0x8(%r13),%r11

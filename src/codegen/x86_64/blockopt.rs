@@ -115,8 +115,11 @@ pub(crate) mod stat {
         // `mov r64, imm32` 解出「已经是符号扩展形态」的次数（上一条恒等 `movsxd`
         // 能削多少次全靠它）。
         "raw_immsext",
+        // R_LOADSLOT：一条**未被转发**的帧载入把槽值搬进一个号，从而建立
+        // 「槽 == 该号」事实的次数。没有它就无法把「机制没接」与「机制没机会」分开。
+        "cnt_loadslot_created",
     ];
-    const N: usize = 48;
+    const N: usize = 49;
 
     static CNT: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
     static SLOT_LOST: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
@@ -1158,6 +1161,21 @@ pub(crate) const R_LABELJOIN: u16 = 1 << 11;
 /// 整位关掉时 Lua 慢 3.6%、SQLite 快 5.5%，那个数字属于旧形状，不属于这批改动）。
 /// 翻默认的依据写在 [`rules_for`] 的注释里（配对测量：SQLite 保留、Lua 不可判）。
 pub(crate) const R_IMMSEXT: u16 = 1 << 12;
+/// R_LOADSLOT：一次帧**载入**建立「槽 == 目的号」事实。
+///
+/// 动机：今天是「写槽」才建事实（`note_store`），载入从不登记，于是同一个槽在
+/// 一块里连读两次、而两次之间没人动过它时，第二次仍然要再访存。`sqlite3.o -O2`
+/// 上 `(%r13)` 访问 102 626 条（26% 的指令），其中 97 933 条是帧读 —— 这条规则
+/// 吃的正是「值已经在某个号里，却重新从栈读」的那一部分。
+///
+/// 正确性：事实的语义是「`[r13+disp]` 的低 `len` 字节 == 号 `r` 的低 `len` 字节」，
+/// 一次 `mov [r13+disp], r` 载入之后它逐位成立。只收 4/8 位载入：4 位写的高 32 位
+/// 已由 `zext32` 记账（换成 32 位寄存器搬运逐位等价），8 位是整字；1/2 位载入保留
+/// 高位、`MovExt` 载入的是**扩展后**的值，两者都不建事实。volatile 槽同样不建。
+///
+/// 事实的失效照走既有通道：写该槽（含部分覆盖）→ `invalidate`；写未知基址 →
+/// `clear_slots`；写目的号 → `kill_reg`；`call` → 护栏；标签/裸字节 → 整体清。
+pub(crate) const R_LOADSLOT: u16 = 1 << 13;
 
 /// `level` 的各档语义映射到本位图。
 ///
@@ -1182,12 +1200,19 @@ pub(crate) const R_IMMSEXT: u16 = 1 << 12;
 /// Lua `median(r)=0.9847`、CI=[0.9812,0.9947]、31/41 同向 ⇒ 不可判（不记它的收益，但也不回退）。
 /// 之前还有一个量尺错：先拿整位 `R_SEXT` 去测，量到的是「旧形状 + 新事实」的混合
 /// （SQLite 当时读成 1.0553 回退），拆出单独一个位之后才看清这批事实自己是赚的。
+///
+/// `R_LOADSLOT` 也在默认位图里，根据同样是两负载的配对测量（2026-12-10）：
+/// SQLite `speedtest1`（`--verify --testset main,cte,orm,fp --memdb`，19 轮交错）
+/// `median` 8 805 → 8 636 ms（**−1.9%**，18/19 同向），`sqlite3.o -O2` 静态
+/// 411 307 → 410 542 条（−765）、帧读 73 342 → 72 198（−1 144）；Lua `fib(35)`
+/// （7 轮交错）`median` 586 → 575 ms（**−1.9%**，5/7 同向、1 持平），`lvm.o`
+/// 12 586 → 12 579 条、功能输出逐字节相同。两侧 `--verify` 哈希均与 gcc 相同。
 pub(crate) fn rules_for(level: u8) -> u16 {
     match level {
         0 => 0,
         1 => R_SEXT,
         2 => R_SEXT | R_COPY,
-        _ => R_SEXT | R_COPY | R_SLOT | R_RAW | R_ZBITS | R_IMMSEXT,
+        _ => R_SEXT | R_COPY | R_SLOT | R_RAW | R_ZBITS | R_IMMSEXT | R_LOADSLOT,
     }
 }
 
@@ -1917,6 +1942,21 @@ impl BlockState {
                     self.kill_reg(*d);
                     if w == 4 {
                         self.zext32[*d as usize] = true;
+                    }
+                    // R_LOADSLOT：这次载入把槽里的值整字搬进了 `d`，从这一刻起
+                    // 「槽 == d」在本块内成立。到这里来的一定是**未被转发**的载入
+                    //（事实命中时 `decide` 已把它换成寄存器搬运），所以登记不会
+                    // 覆盖掉一条更早、同样有效的事实。
+                    //
+                    // 只收 4/8 位，理由见 `R_LOADSLOT` 的文档；`d` 的旧事实刚被
+                    // `kill_reg` 清掉，`note_slot` 再按同一偏移清一遍旧槽事实。
+                    if self.rules & R_LOADSLOT != 0 && (w == 4 || w == 8) {
+                        if let Some(disp) = frame_disp(m) {
+                            if !volatiles.contains(&(disp as i64)) {
+                                self.note_slot(disp, w, *d);
+                                stat::hit(Self::site("cnt_loadslot_created"), 0, 0);
+                            }
+                        }
                     }
                 },
                 (O::Mem(m), O::Reg(s, _)) => {
@@ -3079,6 +3119,113 @@ mod tests {
     }
 
     #[test]
+    fn load_establishes_a_slot_fact_that_serves_the_next_load() {
+        let loadslot = rules_for(3) | R_LOADSLOT;
+        let mut st = BlockState::default();
+        let first = insn_mov(O::Reg(0, Width::B64), mem(-64), Width::B64);
+        st.observe_at_call(&first, &nv(), CallPolicy::no_relax(), loadslot);
+        let second = insn_mov(O::Reg(1, Width::B64), mem(-64), Width::B64);
+        match st.decide(&second, &nv(), loadslot) {
+            Verdict::Replace(n) => match n.op {
+                X86_64Opcode::MovRm {
+                    dst: O::Reg(1, _),
+                    src: O::Reg(0, _),
+                    ..
+                } => {},
+                other => panic!("期望把第二次帧读换成 mov rcx,rax，实际 {:?}", other),
+            },
+            _ => panic!("第一次载入之后槽里就是 rax 的值，第二次读应该被转发"),
+        }
+        // 同一号再读一次：值已经在号里，整条不发。
+        let third = insn_mov(O::Reg(0, Width::B64), mem(-64), Width::B64);
+        assert!(matches!(st.decide(&third, &nv(), loadslot), Verdict::Drop));
+    }
+
+    #[test]
+    fn load_fact_is_not_built_without_the_rule() {
+        // 关掉 R_LOADSLOT：写槽事实照旧（规则位里保留 R_SLOT），载入事实不许建。
+        let no_loadslot = rules_for(3) & !R_LOADSLOT;
+        let mut st = BlockState::default();
+        let first = insn_mov(O::Reg(0, Width::B64), mem(-64), Width::B64);
+        st.observe_at_call(&first, &nv(), CallPolicy::no_relax(), no_loadslot);
+        let second = insn_mov(O::Reg(1, Width::B64), mem(-64), Width::B64);
+        assert!(matches!(st.decide(&second, &nv(), no_loadslot), Verdict::Keep));
+    }
+
+    #[test]
+    fn load_fact_dies_with_the_register_and_with_a_store_to_the_slot() {
+        let loadslot = rules_for(3) | R_LOADSLOT;
+        // (a) 目的号被覆盖：事实（槽 == rax）随之作废。
+        let mut st = BlockState::default();
+        st.observe_at_call(
+            &insn_mov(O::Reg(0, Width::B64), mem(-64), Width::B64),
+            &nv(),
+            CallPolicy::no_relax(),
+            loadslot,
+        );
+        st.observe_at_call(
+            &insn_mov(O::Reg(0, Width::B64), O::Imm(7), Width::B64),
+            &nv(),
+            CallPolicy::no_relax(),
+            loadslot,
+        );
+        let load = insn_mov(O::Reg(1, Width::B64), mem(-64), Width::B64);
+        assert!(matches!(st.decide(&load, &nv(), loadslot), Verdict::Keep));
+
+        // (b) 槽被重新写：旧事实按重叠失效。
+        let mut st = BlockState::default();
+        st.observe_at_call(
+            &insn_mov(O::Reg(0, Width::B64), mem(-64), Width::B64),
+            &nv(),
+            CallPolicy::no_relax(),
+            loadslot,
+        );
+        st.observe_at_call(
+            &insn_mov(mem(-64), O::Reg(2, Width::B64), Width::B64),
+            &nv(),
+            CallPolicy::no_relax(),
+            loadslot,
+        );
+        let load = insn_mov(O::Reg(1, Width::B64), mem(-64), Width::B64);
+        match st.decide(&load, &nv(), loadslot) {
+            // 槽此刻等于 rdx（第二条写建立的新事实）：转发到 rdx，而不是陈旧的 rax。
+            Verdict::Replace(n) => match n.op {
+                X86_64Opcode::MovRm {
+                    dst: O::Reg(1, _),
+                    src: O::Reg(2, _),
+                    ..
+                } => {},
+                other => panic!("期望转发到 rdx，实际 {:?}", other),
+            },
+            _ => panic!("新写建立了槽事实，读应该被转发"),
+        }
+    }
+
+    #[test]
+    fn narrow_or_extending_load_does_not_establish_a_slot_fact() {
+        let loadslot = rules_for(3) | R_LOADSLOT;
+        // 1 字节载入只搬一个字节、高位不动，不等于槽里的值。
+        let mut st = BlockState::default();
+        st.observe_at_call(
+            &insn_mov(O::Reg(0, Width::B8), mem(-64), Width::B8),
+            &nv(),
+            CallPolicy::no_relax(),
+            loadslot,
+        );
+        let load = insn_mov(O::Reg(1, Width::B64), mem(-64), Width::B64);
+        assert!(matches!(st.decide(&load, &nv(), loadslot), Verdict::Keep));
+        // 扩展载入（movsxd）搬的是扩展后的值，同样不建事实。
+        let mut st = BlockState::default();
+        st.observe_at_call(
+            &Insn::mov_ext(true, Width::B32, Width::B64, 0, 0),
+            &nv(),
+            CallPolicy::no_relax(),
+            loadslot,
+        );
+        assert!(matches!(st.decide(&load, &nv(), loadslot), Verdict::Keep));
+    }
+
+    #[test]
     fn volatile_slot_is_neither_forwarded_nor_deduplicated() {
         let mut st = BlockState::default();
         let mut vol = HashSet::new();
@@ -3297,7 +3444,10 @@ mod tests {
         assert_eq!(rules_for(2), R_SEXT | R_COPY);
         // 档 3 是默认档，已翻入 `R_RAW` 与 `R_ZBITS`（理由与实测读数写在函数
         // 注释里）。0..2 三档继续逐字不变，那是「单条规则能单独关」的归因基础。
-        assert_eq!(rules_for(3), R_SEXT | R_COPY | R_SLOT | R_RAW | R_ZBITS | R_IMMSEXT);
+        assert_eq!(
+            rules_for(3),
+            R_SEXT | R_COPY | R_SLOT | R_RAW | R_ZBITS | R_IMMSEXT | R_LOADSLOT
+        );
         // `level()` 把 >3 夹到 3，位图也必须落在同一处。
         assert_eq!(rules_for(4), rules_for(3));
         assert_eq!(rules_for(255), rules_for(3));

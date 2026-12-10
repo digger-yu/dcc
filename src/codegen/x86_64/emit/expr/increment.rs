@@ -17,7 +17,14 @@ use crate::diagnostics::Span;
 
 impl super::super::super::Codegen {
     /// 发射增量/减量表达式代码 (pre/post ++/-- for integer, float, pointer, member access)
-    pub fn gen_inc_dec(&mut self, e: &Expr, dst: u8, is_pre: bool, is_inc: bool) {
+    ///
+    /// `dead`：本次求值的结果没人要（`Stmt::Expr` 语句与 `for` 的 step 是仅有的两个
+    /// 入口，见 `emit/stmt.rs`）。此时**后缀**表达式不需要保住旧值——`push dst` /
+    /// `pop dst` 这一对纯属浪费（实测 `sqlite3.o -O2` 上 `pc++` 这类形状 1426 处，
+    /// 每条 2 指令 + 一次栈写一次栈读）。前缀不受影响：它交付的就是新值，虽然同样
+    /// 没人要，但这条路径没有旧值要保。
+    pub fn gen_inc_dec(&mut self, e: &Expr, dst: u8, is_pre: bool, is_inc: bool, dead: bool) {
+        let dead_post = dead && !is_pre;
         let inner_ty = e.ty();
         // 浮点 (含 long double): 走 IEEE ±1.0 路径
         if matches!(inner_ty, Type::Float | Type::Double | Type::LongDouble | Type::Imaginary(_))
@@ -103,7 +110,7 @@ impl super::super::super::Codegen {
                     },
                 }
                 // rax = 值 (零扩展), 地址在 [rsp]
-                if !is_pre {
+                if !is_pre && !dead_post {
                     // 后缀：保存旧值到 rcx (返回用)
                     self.emit_insn(
                         &Insn::mov_rm_reg(Width::B64, 1, 0).with_gas("mov %rax, %rcx".to_string()),
@@ -178,7 +185,9 @@ impl super::super::super::Codegen {
                 }
                 // 4. 清理栈并设置返回值
                 self.pop(2); // 弹出地址 (丢弃)
-                if !is_pre {
+                if dead_post {
+                    // 值没人要：旧值从未保存，rax 里是刚写回的新值，直接结束。
+                } else if !is_pre {
                     // 后缀：返回旧值 (在 rcx)
                     self.emit_insn(
                         &Insn::mov_rm_reg(Width::B64, 0, 1).with_gas("mov %rcx, %rax".to_string()),
@@ -230,12 +239,12 @@ impl super::super::super::Codegen {
                     .unwrap_or(0);
                 let ty_sz = inner_ty.size().max(1);
                 self.load_upvar(dst, parent_off, ty_sz, &name.name);
-                if !is_pre {
+                if !is_pre && !dead_post {
                     self.push(dst); // 后缀：保存旧值
                 }
                 self.emit_inc_dec_reg(dst, is_inc, step as i32);
                 self.store_upvar(dst, parent_off, ty_sz, &name.name);
-                if !is_pre {
+                if !is_pre && !dead_post {
                     self.pop(dst); // 后缀：恢复旧值到 dst
                 }
             } else if matches!(
@@ -272,7 +281,7 @@ impl super::super::super::Codegen {
                     return;
                 }
                 self.mov_from_stack(dst, &name.name);
-                if !is_pre {
+                if !is_pre && !dead_post {
                     self.push(dst); // 后缀：保存旧值
                 }
                 self.emit_inc_dec_reg(dst, is_inc, step as i32);
@@ -281,7 +290,7 @@ impl super::super::super::Codegen {
                     // 前缀 + 窄有符号：与内存路径同口径，把写回后的值按声明宽度读回来
                     self.mov_from_stack(dst, &name.name);
                 }
-                if !is_pre {
+                if !is_pre && !dead_post {
                     self.pop(dst); // 后缀：恢复旧值到 dst
                 }
             } else {
@@ -299,7 +308,7 @@ impl super::super::super::Codegen {
                 // 0x787c479cc，boot 在 `set_fixed_ranges+0x20c` 取 `movslq (%rax)` 时 #PF
                 // 。这是 之后的下一个停点。
                 self.mov_from_stack(dst, &name.name);
-                if !is_pre {
+                if !is_pre && !dead_post {
                     self.push(dst);
                 } // 后缀：保存旧值
                 self.emit_inc_dec_reg(dst, is_inc, step as i32);
@@ -405,7 +414,7 @@ impl super::super::super::Codegen {
                         self.emit_insn(&Insn::raw_bytes(&(off as i32).to_le_bytes()));
                     }
                 }
-                if !is_pre {
+                if !is_pre && !dead_post {
                     self.pop(dst);
                 } // 后缀：恢复旧值到 dst
             }
@@ -483,12 +492,12 @@ impl super::super::super::Codegen {
             } else {
                 self.emit_load_mem_typed(mem_sz, &inner_ty); // rax = 值 (按类型符号/零扩展)
             }
-            if !is_pre {
+            if !is_pre && !dead_post {
                 self.push(0); // 后缀：保存旧值 (栈：[旧值，地址])
             }
             self.emit_inc_dec_reg(0, is_inc, step as i32);
             // 逆序恢复：旧值 (若有) → 地址
-            if is_pre {
+            if is_pre || dead_post {
                 self.pop(1); // rcx = 地址
             } else {
                 self.pop(2); // rdx = 旧值
@@ -567,6 +576,8 @@ impl super::super::super::Codegen {
                 if dst != 0 {
                     self.mov(dst, 0); // 前缀：dst = 新值
                 }
+            } else if dead_post {
+                // 旧值没有保存，栈上只剩地址
             } else if dst != 2 {
                 self.mov(dst, 2); // 后缀：dst = 旧值
             }

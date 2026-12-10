@@ -732,10 +732,8 @@ mov %rbx,-0x8(%r13)
 mov $0x0,%eax
 mov %eax,%ebx
 lea 0x0(%rip),%rax
-push %rax
 movslq %ebx,%rcx
 imul $0x8,%rcx,%rcx
-pop %rax
 add %rcx,%rax
 push %rax
 lea 0x0(%rip),%rax
@@ -745,10 +743,8 @@ add %r8,%rax
 pop %rcx
 mov %rax,(%rcx)
 lea 0x0(%rip),%rax
-push %rax
 movslq %ebx,%rcx
 imul $0x4,%rcx,%rcx
-pop %rax
 add %rcx,%rax
 mov %rax,%rcx
 movslq %ebx,%rax
@@ -766,10 +762,8 @@ mov %eax,%ebx
 jmp <main>
 jmp <main>
 lea 0x0(%rip),%rax
-push %rax
 movslq %ebx,%rcx
 imul $0x4,%rcx,%rcx
-pop %rax
 add %rcx,%rax
 push %rax
 movslq %ebx,%rax

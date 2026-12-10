@@ -17,10 +17,8 @@ movslq %r14d,%r8
 cmp %r8d,%eax
 jge <sum>
 mov %r15,%rax
-push %rax
 movslq %r12d,%rcx
 imul $0x4,%rcx,%rcx
-pop %rax
 add %rcx,%rax
 movslq (%rax),%rax
 movslq %ebx,%r8

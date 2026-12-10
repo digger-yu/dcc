@@ -59,10 +59,8 @@ je <main>
 jmp <main>
 jmp <main>
 movslq %ebx,%rax
-push %rax
 add $0x1,%rax
 mov %eax,%ebx
-pop %rax
 jmp <main>
 lea -0x20(%r13),%rsi
 mov $0x1,%edi

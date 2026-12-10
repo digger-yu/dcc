@@ -19,10 +19,8 @@ mov %rbx,-0x8(%r13)
 mov %edi,%ebx
 movsd %xmm0,-0x28(%r13)
 lea 0x0(%rip),%rax
-push %rax
 movslq %ebx,%rcx
 imul $0x8,%rcx,%rcx
-pop %rax
 add %rcx,%rax
 push %rax
 movsd -0x28(%r13),%xmm0
@@ -33,7 +31,6 @@ mov -0x8(%r13),%rbx
 add $0x30,%rsp
 pop %r13
 ret
-<nop padding>
 get_f:
 push %r13
 mov %rsp,%r13
@@ -55,10 +52,8 @@ mov %rbx,-0x8(%r13)
 mov %edi,%ebx
 movss %xmm0,-0x28(%r13)
 lea 0x0(%rip),%rax
-push %rax
 movslq %ebx,%rcx
 imul $0x4,%rcx,%rcx
-pop %rax
 add %rcx,%rax
 push %rax
 movss -0x28(%r13),%xmm0

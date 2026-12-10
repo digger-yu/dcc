@@ -436,9 +436,20 @@ impl Codegen {
             } else {
                 self.gen_expr(arr, Self::EVAL_BASE);
             }
-            self.push(0);
-            self.gen_expr(idx, 1);
-            self.pop(0);
+            // 下标求值只写它自己的落点（`rcx`）时，`rax` 里的基址不必押栈。
+            // 判据复用 Binop 右值那一侧的同一条白名单（`rhs_only_writes_stage`）：
+            // 它收的正是「只写 dst、不碰别的号」的读链（名字/字面量/成员链/
+            // 常量移位/带常量一侧的乘），而不收调用、赋值、短路、自增下标等。
+            // 实测 sqlite3.o -O2：`push %rax; <下标求值>; pop %rax` 这类整对
+            // 约 3.9k 处，一半以上是 `a[i]` 的基址，且中间只有
+            // `movslq X(%r13),%rcx` / `imul $n,%rcx,%rcx` 几条写 `rcx` 的指令。
+            if Self::rhs_only_writes_stage(idx) {
+                self.gen_expr(idx, 1); // rcx = index，rax 不动
+            } else {
+                self.push(0); // 保存基址 (gen_expr(idx) 可能破坏 rax)
+                self.gen_expr(idx, 1);
+                self.pop(0);
+            }
             self.emit_index_scale(es, arr, elem_ty);
             // add rax, rcx via typed opcode.
             {
