@@ -7,7 +7,7 @@
 #
 #   * 构建: `make posix` 四档（每档先 make clean，见下文）
 #   * 功能: 跑 luafull.lua（浮点/协程/模式匹配/递归），四档互比 + 与 gcc -O2 比
-#   * 计时: fib(32) best-of-N 墙钟
+#   * 计时: fib(32) best-of-N 墙钟，dcc 与 gcc 各四档（报告里逐档给出比值）
 #
 # SQLite 侧不在这里：见 `scripts/bench_sqlite.sh`（上游 speedtest1 负载），
 # 对应 `docs/dcc-sqlite-build-verify-report.md`。
@@ -97,21 +97,26 @@ for o in 0 1 2 3; do
   fi
 done
 
-# 参考（功能 + 计时基准）
+# 参考: -O2 既做功能基准又做计时基准; 其余三档只为计时表补齐 gcc 一侧,
+# 否则报告里只有 dcc 四档 vs gcc 一档, 看不出 dcc 与 gcc 在各档的差距.
 lua_ref=""
-if (cd "$LUA_SRC/src" && make clean >/dev/null 2>&1 &&
-  make posix CC="$REFCC" MYCFLAGS="-std=gnu99 -O2" AR="ar rcu" \
-    RANLIB=ranlib) >"$ART/lua_build_ref.log" 2>&1 &&
-  [ -x "$LUA_SRC/src/lua" ]; then
-  cp "$LUA_SRC/src/lua" "$ART/lua_ref_O2"
-  lua_ref="$(cd "$LUA_SRC/src" && "$ART/lua_ref_O2" luafull.lua 2>&1)"
-  say "=== Lua functional output ($REFCC -O2 reference) ==="
-  echo "$lua_ref" | tee -a "$OUT"
-else
-  say "=== REF-BUILD-FAIL $REFCC -O2 (see $ART/lua_build_ref.log) ==="
-  tail -3 "$ART/lua_build_ref.log" | tee -a "$OUT"
-  failures=$((failures + 1))
-fi
+for o in 0 1 2 3; do
+  if (cd "$LUA_SRC/src" && make clean >/dev/null 2>&1 &&
+    make posix CC="$REFCC" MYCFLAGS="-std=gnu99 -O$o" AR="ar rcu" \
+      RANLIB=ranlib) >"$ART/lua_build_ref_O$o.log" 2>&1 &&
+    [ -x "$LUA_SRC/src/lua" ]; then
+    cp "$LUA_SRC/src/lua" "$ART/lua_ref_O$o"
+    if [ "$o" -eq 2 ]; then
+      lua_ref="$(cd "$LUA_SRC/src" && "$ART/lua_ref_O2" luafull.lua 2>&1)"
+      say "=== Lua functional output ($REFCC -O2 reference) ==="
+      echo "$lua_ref" | tee -a "$OUT"
+    fi
+  else
+    say "=== REF-BUILD-FAIL $REFCC -O$o (see $ART/lua_build_ref_O$o.log) ==="
+    tail -3 "$ART/lua_build_ref_O$o.log" | tee -a "$OUT"
+    failures=$((failures + 1))
+  fi
+done
 
 # 判据: 四档 dcc 间一致 + dcc -O2 与参考一致
 if [ -z "${lua_out[2]}" ]; then
@@ -144,7 +149,8 @@ if [ -x "$ART/lua_ref_O2" ]; then
     failures=$((failures + 1))
   fi
 fi
-for b in lua_ref_O2 lua_dcc_O0 lua_dcc_O1 lua_dcc_O2 lua_dcc_O3; do
+for b in lua_ref_O0 lua_ref_O1 lua_ref_O2 lua_ref_O3 \
+  lua_dcc_O0 lua_dcc_O1 lua_dcc_O2 lua_dcc_O3; do
   if [ ! -x "$ART/$b" ]; then
     say "$b: SKIP (binary missing)"
     continue
