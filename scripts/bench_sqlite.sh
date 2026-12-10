@@ -320,6 +320,11 @@ summarize_run "$RUN_TSV" "$OUT/run_summary.tsv"
     echo "sqlite3_lines=$(wc -l < "$SQLITE_DIR/sqlite3.c")"
     echo "shell_lines=$(wc -l < "$SQLITE_DIR/shell.c")"
     echo "ccap=$DCC"
+    # 钉住被测产物与源码状态: git hash 单独不足以标识二进制（它可能早于收尾时的
+    # HEAD），sha256 才是比对基准。与 bench_vs_gcc.sh 的 metadata 保持同一字段名。
+    echo "dcc_sha256=$(sha256sum "$DCC" 2>/dev/null | awk '{print $1}')"
+    echo "dcc_git=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo n/a)"
+    if git -C "$REPO" diff --quiet 2>/dev/null; then echo "dcc_git_dirty=no"; else echo "dcc_git_dirty=yes"; fi
     echo "common_flags=${COMMON_FLAGS[*]}"
     echo "compile_rounds=$COMPILE_ROUNDS"
     echo "run_rounds=$RUN_ROUNDS"

@@ -122,7 +122,7 @@ DCC_SHA=$(sha256sum "$DCC" | awk '{print $1}')
 AMALG=$SQ_RUN/src/sqlite3.c
 [ -f "$AMALG" ] || { echo "缺 amalgamation $AMALG（configure 树里应已生成）" >&2; exit 1; }
 S1_SRC=$(ls "$SQ_RUN"/../src-orig/test/speedtest1.c "$SQ_RUN"/src/../test/speedtest1.c \
-    /root/sqlite-src-3540000/test/speedtest1.c 2>/dev/null | head -1)
+    /root/sqlite-src-3540100/test/speedtest1.c /root/sqlite-src-3540000/test/speedtest1.c 2>/dev/null | head -1)
 [ -n "$S1_SRC" ] && [ -f "$S1_SRC" ] || { echo "找不到 test/speedtest1.c" >&2; exit 1; }
 
 # 沿用套件那次的定义，另加 RTREE（否则 speedtest1 的 rtree testset 直接报错）；

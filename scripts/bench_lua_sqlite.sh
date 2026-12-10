@@ -1,5 +1,5 @@
 #!/bin/bash
-# scripts/bench_lua_sqlite.sh — Lua 5.5.1 / SQLite 3.53.4 运行时性能对比基准
+# scripts/bench_lua_sqlite.sh — Lua 5.5.1 / SQLite 3.54.1 运行时性能对比基准
 #
 # 用途: dcc 与 gcc 在**运行时**性能上的端到端对照，覆盖编译、功能正确性、
 # 性能三条线，四档 -O0/-O1/-O2/-O3 全跑。
@@ -25,7 +25,12 @@
 #   * 计时源：bash >= 5 的 EPOCHREALTIME（首选，零 fork）或 GNU date +%N
 #   * Lua 源码树（含 src/Makefile 与 src/luafull.lua，目标 posix）
 #     默认 /root/lua-5.5.1
-#   * SQLite  amalgamation 源码树（含 shell.c + sqlite3.c）默认 /root/sqlite
+#   * SQLite  amalgamation 源码树（含 shell.c + sqlite3.c）默认
+#     /root/sqlite-src-3540100（SQLite 3.54.1，即验证报告用的那一版）
+#     ⚠ 旧默认 /root/sqlite 是 **3.53.4**，与验证报告的 3.54.1 不是同一份源码：
+#       拿两棵树的对象互相比对会得到假差异（gcc -O2 的 sqlite3.o 在两棵树下
+#       分别是 1 481 920 B 与 1 499 064 B）。speedtest1.c 也从同一棵树取，
+#       避免 amalgamation 与驱动版本错配。
 #   * 参考编译器 gcc，可用 REFCC 覆盖（单条命令名，不带空格）
 #
 # 用法:
@@ -43,7 +48,7 @@ REPO="${DCC_REPO:-$(cd "$HERE/.." && pwd)}"
 DCC="${DCC:-$REPO/target/release/dcc}"
 REFCC="${REFCC:-gcc}"
 LUA_SRC="${LUA_SRC:-/root/lua-5.5.1}"
-SQLITE_SRC="${SQLITE_SRC:-/root/sqlite}"
+SQLITE_SRC="${SQLITE_SRC:-/root/sqlite-src-3540100}"
 OUT="${OUT:-/tmp/bench_lua_sqlite.txt}"
 ITERATIONS="${ITERATIONS:-5}"
 
@@ -135,7 +140,7 @@ FIB_EXPECT=2178309
 #
 # ST1_SRC 必须来自**预合并源码树**（`test/speedtest1.c`），而 ST1_AMALG 是被测的库；
 # 两者版本不一致时哈希仍然可比（两边编译器用的是同一对），但报告里必须写明这个配对。
-ST1_SRC=${ST1_SRC:-/root/sqlite-src-3540000/test/speedtest1.c}
+ST1_SRC=${ST1_SRC:-$SQLITE_SRC/test/speedtest1.c}
 ST1_AMALG=${ST1_AMALG:-$SQLITE_SRC/sqlite3.c}
 # 默认 testset 的剔除理由与 check_sqlite_verify.sh 同一份实测：
 #   * `rtree` 配 `--verify` 的第 111 步（复查 20000 次 intersect）连 gcc 参照也跑不完
