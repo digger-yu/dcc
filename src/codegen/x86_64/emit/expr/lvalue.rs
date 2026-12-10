@@ -347,7 +347,7 @@ impl Codegen {
                         &[],
                     )); // mov rsi, rcx
                 }
-                self.emit_index_scale(es, arr, elem_ty);
+                self.emit_index_scale(es, arr, elem_ty, idx);
                 // -fbounds-check: 数组下标运行时边界检查
                 if self.bounds_check {
                     if let Type::Array(_, crate::ast::ArraySize::Const(n)) = arr_ty {
@@ -450,7 +450,7 @@ impl Codegen {
                 self.gen_expr(idx, 1);
                 self.pop(0);
             }
-            self.emit_index_scale(es, arr, elem_ty);
+            self.emit_index_scale(es, arr, elem_ty, idx);
             // add rax, rcx via typed opcode.
             {
                 let insn = Insn::new(

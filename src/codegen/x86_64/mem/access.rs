@@ -242,6 +242,27 @@ impl Codegen {
                 }
                 for (k, term) in terms.iter().enumerate() {
                     self.gen_expr(&term.index, INDEX); // rcx = 本层下标
+                                                       // `DCC_INT32`：下标是 4 字节有符号时只有低 32 位规范，下面的
+                                                       // stride 乘与 64 位基址相加都按 64 位解释 —— 负数下标会被
+                                                       // 零扩展成大正数（sqlite `yy_reduce` 的 `yymsp[yysize]`）。
+                    {
+                        let it = term.index.ty();
+                        if crate::codegen::x86_64::emit::expr::int32_model()
+                            && it.size() == 4
+                            && Self::is_signed_int(&it)
+                        {
+                            self.emit_insn(
+                                &Insn::mov_ext(
+                                    true,
+                                    crate::codegen::shared::asm_operand::Width::B32,
+                                    crate::codegen::shared::asm_operand::Width::B64,
+                                    INDEX,
+                                    INDEX,
+                                )
+                                .with_gas("movsxd %ecx, %rcx".to_string()),
+                            );
+                        }
+                    }
                     if term.stride != 1 {
                         let stride_i32 = term.stride as i32;
                         // imul rcx, rcx, imm32 via typed constructor.
@@ -920,7 +941,26 @@ impl Codegen {
             }
         }
     }
-    pub(crate) fn emit_index_scale(&mut self, es: i32, arr: &Expr, elem_ty: &Type) {
+    pub(crate) fn emit_index_scale(&mut self, es: i32, arr: &Expr, elem_ty: &Type, idx: &Expr) {
+        // `DCC_INT32`：下标是 4 字节有符号时，寄存器里只有低 32 位是规范形态
+        // （32 位生产者的写会把高 32 位清零）。而这里紧接着把 `rcx` 当 64 位索引
+        // 加/乘到基址上，必须先符号扩展，否则负数下标变成 0x00000000FFFFFFxx
+        // （sqlite `yy_reduce` 的 `yymsp[yysize]`、yysize=-2 时直接 GPF）。
+        if crate::codegen::x86_64::emit::expr::int32_model() {
+            let it = idx.ty();
+            if it.size() == 4 && Self::is_signed_int(&it) {
+                self.emit_insn(
+                    &Insn::mov_ext(
+                        true,
+                        crate::codegen::shared::asm_operand::Width::B32,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                        1,
+                        1,
+                    )
+                    .with_gas("movsxd %ecx, %rcx".to_string()),
+                );
+            }
+        }
         // Ptr(VM struct) 索引: 元素大小是运行时值 (sizeof 语义), 不能用
         // 编译期 size() 回退值; es==1 早退前先判定, 避免回退值 1 漏乘
         if matches!(elem_ty, Type::Struct(_, _, _, _, _) | Type::Union(_, _, _, _, _))
@@ -1230,15 +1270,26 @@ impl Codegen {
                             .expect("typed-opcode: mov_ext_mem");
                         },
                         _ => {
-                            self.emit_insn(&Insn::mov_ext_mem(
-                                true,
-                                crate::codegen::shared::asm_operand::Width::B32,
-                                crate::codegen::shared::asm_operand::Width::B64,
-                                0,
-                                0,
-                                disp_i32,
-                            ))
-                            .expect("typed-opcode: mov_ext_mem");
+                            if size == 4 && crate::codegen::x86_64::emit::expr::int32_model() {
+                                // `DCC_INT32`：32 位有符号载入给出规范形态，不再 movsxd。
+                                self.emit_insn(&Insn::mov_rm_mem(
+                                    true,
+                                    crate::codegen::shared::asm_operand::Width::B32,
+                                    0,
+                                    0,
+                                    disp_i32,
+                                ));
+                            } else {
+                                self.emit_insn(&Insn::mov_ext_mem(
+                                    true,
+                                    crate::codegen::shared::asm_operand::Width::B32,
+                                    crate::codegen::shared::asm_operand::Width::B64,
+                                    0,
+                                    0,
+                                    disp_i32,
+                                ))
+                                .expect("typed-opcode: mov_ext_mem");
+                            }
                         },
                     }
                 } else {
@@ -2161,11 +2212,22 @@ impl Codegen {
                 // base=13 (r13) forces disp32 when off==0 (encode() 对 base==5 & !SIB 强制 mod=10),
                 // 与原手写 mod=01 disp8=0 / mod=10 disp32 分支等价; off 实际非零, 走 mod=01/10 自然路径.
                 let off_i32 = off as i32;
-                if signed4 {
+                if signed4 && !crate::codegen::x86_64::emit::expr::int32_model() {
                     self.emit_insn(&Insn::mov_ext_mem(
                         true,
                         crate::codegen::shared::asm_operand::Width::B32,
                         crate::codegen::shared::asm_operand::Width::B64,
+                        reg,
+                        13,
+                        off_i32,
+                    ));
+                } else if signed4 {
+                    // `DCC_INT32`：4 字节有符号变量的规范形态是「低 32 位是值、高 32
+                    // 位为零」，32 位 load 天然给出它（写目的即清零高半）。旧模型
+                    // 的 `movsxd` 把符号扩到 64 位，正是 14 179 条帧载入的来源。
+                    self.emit_insn(&Insn::mov_rm_mem(
+                        true,
+                        crate::codegen::shared::asm_operand::Width::B32,
                         reg,
                         13,
                         off_i32,
@@ -2321,6 +2383,23 @@ impl Codegen {
                     ));
                 }
             } else {
+                // `DCC_INT32`：4 字节有符号源只保证低 32 位，`cqo` 之前先把值符号
+                // 扩展到 rax，否则高半按 bit63=0 取成 0（`__int128 x = i;` 的宽化路径）。
+                if crate::codegen::x86_64::emit::expr::int32_model()
+                    && init_ty.size() == 4
+                    && Self::is_signed_int(init_ty)
+                {
+                    self.emit_insn(
+                        &Insn::mov_ext(
+                            true,
+                            crate::codegen::shared::asm_operand::Width::B32,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                            0,
+                            0,
+                        )
+                        .with_gas("movsxd %eax, %rax".to_string()),
+                    );
+                }
                 // cqo: rdx = rax 的符号扩展（有符号窄源的高半）。
                 self.emit_insn(&Insn::sign_extend_rax_to_rdx(
                     crate::codegen::shared::asm_operand::Width::B64,

@@ -3618,3 +3618,170 @@ int main(void)
         assert_eq!(rc, 0, "{opt}: for 声明 init 常量假条件用例退出码应为 0");
     }
 }
+
+/// `DCC_INT32` 值模型的回归钉子（A/B 开关开启时才走的新形态）。
+///
+/// 每条都对应一处「旧模型靠 int 在 64 位寄存器里已符号扩展白送、32 位模型必须
+/// 显式补宽」的消费点；缺任何一条，`-O0`/`-O2` 会各自错在不同的通道（AST 与 SSA）：
+///   * `int` 实参 → `long` 形参（实参交付宽化，`941202-1` 同族）；
+///   * `u32 = u64` 的赋值表达式值（写侧只截内存，结果值要按左值宽度重截）；
+///   * 负数下标 → 指针缩放（`yymsp[yysize]` 同族，曾让 sqlite 解析器 GPF）；
+///   * 隐式声明的 `alloca` 返回值按指针记账（类型账本写 int 会插 `movsxd` 截地址）；
+///   * VLA 维度表达式的 32 位负数被零扩展成 4GB 量级（`sub rsp` 打穿栈）。
+#[test]
+#[cfg(unix)]
+fn int32_value_model_widening_points() {
+    let src = r#"
+#include <stdio.h>
+__attribute__((noipa)) long wide_arg(long x) { return x; }
+int main(void)
+{
+    int i = -1;
+    long la = wide_arg(i);            /* -1：实参宽化 */
+    unsigned g = 0;
+    long tr = (g = 0x100000005ULL);   /* 5：赋值表达式值按 u32 重截 */
+    int arr[8];
+    for (int k = 0; k < 8; k++) arr[k] = k;
+    int *p = &arr[4];
+    int negix = p[-2];                /* 2：负数下标缩放 */
+    int *q = alloca(16);              /* 隐式声明 alloca：按指针记账 */
+    q[0] = 7;
+    int n = 4;
+    int vla[n];
+    vla[3] = 9;
+    __int128 xw = i;                  /* 高半 -1：int→__int128 宽化（cqo 前补宽） */
+    __int128 cw = 0;
+    cw += i;                          /* -1：int128 复合赋值 */
+    printf("%ld %ld %d %d %d %ld %ld\n", la, tr, negix, q[0], vla[3],
+           (long)(xw >> 64), (long)cw);
+    return 0;
+}
+"#;
+    for opt in ["-O0", "-O1", "-O2", "-O3"] {
+        let (out, exe) = run_compile_and_run_env(
+            "int32-widen",
+            src,
+            &[opt, "-std=gnu99", "-fpermissive", "-w"],
+            &[("DCC_INT32", "1")],
+        );
+        assert!(
+            out.status.success(),
+            "{opt}: 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (rc, stdout, _) = run_exe_bounded(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "{opt}: 退出码");
+        assert_eq!(
+            String::from_utf8_lossy(&stdout),
+            "-1 5 2 7 9 -1 -1\n",
+            "{opt}: int32 值模型宽化点错值"
+        );
+    }
+}
+
+/// VRP 归纳变量收窄只能**放宽**上界，不能把回边精化出的 `hi` 留下。
+///
+/// `vrp_loop_phi_step` 识别出 `step=1` 后，旧实现用 `r.meet({lo, hi: entry.hi})`
+/// 之外还保留 `merged.hi`。而 `merged.hi` 来自回边递推，回边入值又取自循环出口
+/// （`while.cond`）被条件精化后的状态 —— 得到 `j ∈ [0,2]`，于是 `j < 3` 被“证明”
+/// 恒真、循环条件被删，`-O2/-O3` 变成死循环。这里用 `if (j == 2) continue;` 让
+/// 循环体不是平凡递增，避免被 unroll 掩盖。
+#[test]
+#[cfg(unix)]
+fn ssa_vrp_induction_upper_bound_not_circular() {
+    let src = r#"
+#include <stdio.h>
+int main(void)
+{
+    int j = 0, s = 0;
+    while (j < 3) {
+        j++;
+        if (j == 2)
+            continue;
+        s += j;
+    }
+    printf("%d %d\n", j, s);
+    return 0;
+}
+"#;
+    for opt in ["-O0", "-O1", "-O2", "-O3"] {
+        let (out, exe) = run_compile_and_run_env("vrp-induction", src, &[opt], &[]);
+        assert!(
+            out.status.success(),
+            "{opt}: 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (rc, stdout, _) = run_exe_bounded(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "{opt}: 退出码（124 表示循环条件被误删成死循环）");
+        assert_eq!(String::from_utf8_lossy(&stdout), "3 4\n", "{opt}: 循环结果错值");
+    }
+}
+
+/// 语句表达式里的常量环境必须执行**真正的**转换语义，且 volatile 局部不能被绑成常量。
+///
+/// 旧实现两个缺陷叠加：`eval_with_env` 的 `Cast` 臂只认 `_Bool`，`(double)整数`
+/// 原样返回整数，`fold_expr` 再按语句表达式类型重贴标签 —— 只搬整数、没有
+/// `cvtsi2sd`；同时 volatile 局部被当常量，整条语句表达式折成常量、连 volatile
+/// 读写一起删。两者在 `-O2/-O3` 都表现为 `0.0`。
+#[test]
+#[cfg(unix)]
+fn stmt_expr_const_eval_cast_and_volatile_local() {
+    let src = r#"
+#include <stdio.h>
+int main(void)
+{
+    double a = ({ double __rv = (double)0x8000000000000001UL; __rv; });
+    double b = ({ volatile double __w; __w = (double)16777217; __w; });
+    printf("%.1f %.1f\n", a, b);
+    return 0;
+}
+"#;
+    for opt in ["-O0", "-O1", "-O2", "-O3"] {
+        let (out, exe) = run_compile_and_run_env("stmt-expr-cast", src, &[opt], &[]);
+        assert!(
+            out.status.success(),
+            "{opt}: 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (rc, stdout, _) = run_exe_bounded(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "{opt}: 退出码");
+        assert_eq!(
+            String::from_utf8_lossy(&stdout),
+            "9223372036854775808.0 16777217.0\n",
+            "{opt}: 语句表达式常量折错值"
+        );
+    }
+}
+
+/// `Stmt::If` 的常量裁剪臂降完选中分支后必须切到不可达块。
+///
+/// 选中分支以 `return` 终结当前 BB 时，块内后续语句的 `set_term` 会覆盖它：
+/// `for (i = 0; i < 1; i++) if (i == 0) return 1; return 0;` 在 `-O3`
+/// （`if` 已被 AST 折成常量）整条 `return 1` 消失，返回 0。
+#[test]
+#[cfg(unix)]
+fn const_if_taken_return_not_overwritten() {
+    let src = r#"
+int main(void)
+{
+    for (int i = 0; i < 1; i++)
+        if (i == 0)
+            return 1;
+    return 0;
+}
+"#;
+    for opt in ["-O0", "-O1", "-O2", "-O3"] {
+        let (out, exe) = run_compile_and_run_env("const-if-return", src, &[opt], &[]);
+        assert!(
+            out.status.success(),
+            "{opt}: 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (rc, _, _) = run_exe_bounded(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 1, "{opt}: 常量 if 选中分支的 return 被后续语句覆盖");
+    }
+}

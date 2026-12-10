@@ -1976,6 +1976,11 @@ fn value_range_propagation_with_ranges(
                                 if entry.lo >= decrement
                                     && back_lo.is_some_and(|lo| lo >= decrement)
                                 {
+                                    // 递减方向「上界不超过入口上界」是合法的归纳
+                                    // 假设（基例来自入口、步进保持），但 `lo` 必须
+                                    // 保留 `merged` 的 may 分析结论: 丢掉它会把
+                                    // `n ∈ [1,9]` 放宽成 `[0,9]`，`--n` 于是要计入
+                                    // 下溢回绕，`n >= 9u` 不再可证不可能。
                                     r = r.meet(VrpRange {
                                         lo: full.lo,
                                         hi: entry.hi,
@@ -1983,11 +1988,13 @@ fn value_range_propagation_with_ranges(
                                 }
                             }
                         } else {
-                            // 非负步长的有符号归纳变量不会低于入口值。
-                            r = r.meet(VrpRange {
+                            // 非负步长的有符号归纳变量不会低于入口值；上界**只能**是
+                            // 类型上限（理由同上：`merged.hi` 是循环论证的产物，不能用
+                            // `meet` 留下它）。
+                            r = VrpRange {
                                 lo: entry.lo,
                                 hi: full.hi,
-                            });
+                            };
                         }
                     }
                     let r = r.meet(full);

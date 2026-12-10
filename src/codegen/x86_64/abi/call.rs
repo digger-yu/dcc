@@ -508,6 +508,32 @@ impl Codegen {
                     }
                     if let ArgLoc::Gp(r) = ls[0] {
                         self.gen_expr(arg, r);
+                        // `DCC_INT32`：直通路径也要按形参类型宽化（`f(i)` 传 `long`
+                        // 形参时 `gen_expr` 只给出低 32 位）。
+                        if crate::codegen::x86_64::emit::expr::int32_model()
+                            && arg_eff_tys
+                                .get(i)
+                                .and_then(|t| t.as_ref())
+                                .is_some_and(|t| {
+                                    t.size() == 8
+                                        && (Self::is_integer_type(t) || matches!(t, Type::Ptr(_)))
+                                })
+                            && Self::is_signed_int(&arg.ty())
+                            && arg.ty().size() <= 4
+                        {
+                            use crate::codegen::shared::asm_operand::Width;
+                            use crate::codegen::x86_64::emit::gas::{
+                                REG32 as GAS_REG32, REG64 as GAS_REG64,
+                            };
+                            let gas = format!(
+                                "movsxd {}, {}",
+                                GAS_REG32[(r & 15) as usize],
+                                GAS_REG64[(r & 15) as usize]
+                            );
+                            self.emit_insn(
+                                &Insn::mov_ext(true, Width::B32, Width::B64, r, r).with_gas(gas),
+                            );
+                        }
                     }
                 }
             }
@@ -820,7 +846,18 @@ impl Codegen {
                 }
                 continue;
             }
-            let aggregate = matches!(effective_ty, Type::Int128 | Type::UInt128 | Type::Complex(_))
+            // `__int128` 形参 + 非 `__int128` 的**整型/指针**标量实参：这是
+            // [conv] 的整型转换，不只是宽度搬运。下面 `aggregate` 分支按 8 字节
+            // chunk 从实参的**家槽**盲拷 16 字节（`id128(i)` 于是把 `i` 后面的
+            // 栈垃圾当高 64 位，-O0 实测高半是 140729…），而扩展方向必须按源
+            // 类型符号性决定（有符号 movsxd+cqo / 无符号零扩展）。把它从
+            // aggregate 判据里摘出来，落到下方专属的 `Int128` 臂（那里
+            // gen_expr + 扩展 + 两个 GP 槽交付）。
+            let int128_from_scalar = matches!(effective_ty, Type::Int128 | Type::UInt128)
+                && !matches!(arg.ty(), Type::Int128 | Type::UInt128)
+                && (Self::is_integer_type(&arg.ty()) || matches!(arg.ty(), Type::Ptr(_)));
+            let aggregate = (!int128_from_scalar
+                && matches!(effective_ty, Type::Int128 | Type::UInt128 | Type::Complex(_)))
                 || matches!(
                     effective_ty,
                     Type::Struct(_, _, _, _, _)
@@ -1337,6 +1374,22 @@ impl Codegen {
                                 }
                             }
                         } else {
+                            // `DCC_INT32`：4 字节有符号源只保证低 32 位，`cqo` 前先补宽。
+                            if crate::codegen::x86_64::emit::expr::int32_model()
+                                && arg.ty().size() == 4
+                                && Self::is_signed_int(&arg.ty())
+                            {
+                                self.emit_insn(
+                                    &Insn::mov_ext(
+                                        true,
+                                        crate::codegen::shared::asm_operand::Width::B32,
+                                        crate::codegen::shared::asm_operand::Width::B64,
+                                        0,
+                                        0,
+                                    )
+                                    .with_gas("movsxd %eax, %rax".to_string()),
+                                );
+                            }
                             self.emit_insn(&Insn::sign_extend_rax_to_rdx(
                                 crate::codegen::shared::asm_operand::Width::B64,
                             )); // cqo
@@ -1531,6 +1584,23 @@ impl Codegen {
                             ));
                         }
                     } else {
+                        // `DCC_INT32`：4 字节有符号源只保证低 32 位，`cqo` 会按
+                        // bit63=0 取高半 0（`id128(i)` 传 -1 得高半 0）。
+                        if crate::codegen::x86_64::emit::expr::int32_model()
+                            && arg.ty().size() == 4
+                            && Self::is_signed_int(&arg.ty())
+                        {
+                            self.emit_insn(
+                                &Insn::mov_ext(
+                                    true,
+                                    crate::codegen::shared::asm_operand::Width::B32,
+                                    crate::codegen::shared::asm_operand::Width::B64,
+                                    0,
+                                    0,
+                                )
+                                .with_gas("movsxd %eax, %rax".to_string()),
+                            );
+                        }
                         self.emit_insn(&Insn::sign_extend_rax_to_rdx(
                             crate::codegen::shared::asm_operand::Width::B64,
                         ));
@@ -1570,6 +1640,22 @@ impl Codegen {
                 // 这里传的 `sc_arg_ty` 已是 `complex_to_scalar_take_real` 之后的内型。
                 if matches!(&effective_ty, Type::Bool) {
                     self.convert_implicit_value_in_reg(0, &effective_ty, &sc_arg_ty);
+                }
+                // `DCC_INT32`：形参是 8 字节（`long`/指针等）而实参只是 4 字节有符号
+                // 值时，实参寄存器里只保证低 32 位 —— 必须按形参类型补 `movsxd`，
+                // 否则 `sdiv(-1, ...)` 这类调用把 0x00000000FFFFFFFF 当 4294967295。
+                if crate::codegen::x86_64::emit::expr::int32_model()
+                    && effective_ty.size() == 8
+                    && (Self::is_integer_type(&effective_ty)
+                        || matches!(&effective_ty, Type::Ptr(_)))
+                    && Self::is_signed_int(&sc_arg_ty)
+                    && sc_arg_ty.size() <= 4
+                {
+                    use crate::codegen::shared::asm_operand::Width;
+                    self.emit_insn(
+                        &Insn::mov_ext(true, Width::B32, Width::B64, 0, 0)
+                            .with_gas("movsxd %eax, %rax".into()),
+                    );
                 }
                 // 零大小类型 (如空结构体) 无 ABI 槽位, 只求值不传参
                 if arg_locs.is_empty() {

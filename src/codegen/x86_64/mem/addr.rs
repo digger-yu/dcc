@@ -204,7 +204,7 @@ impl Codegen {
                     self.gen_expr(idx, 1); // rcx = index
                     self.pop(0);
                 }
-                self.emit_index_scale(es, arr, elem_ty);
+                self.emit_index_scale(es, arr, elem_ty, idx);
                 self.emit_insn(&Insn::alu_rm_reg_reg(
                     crate::codegen::x86_64::opcode::AluOp::Add,
                     crate::codegen::shared::asm_operand::Width::B64,
@@ -481,7 +481,7 @@ impl Codegen {
                 self.push(0);
                 self.gen_expr(idx, 1);
                 self.pop(0);
-                self.emit_index_scale(es, arr, elem_ty);
+                self.emit_index_scale(es, arr, elem_ty, idx);
                 self.emit_insn(&Insn::alu_rm_reg_reg(
                     crate::codegen::x86_64::opcode::AluOp::Add,
                     crate::codegen::shared::asm_operand::Width::B64,

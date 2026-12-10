@@ -590,78 +590,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
         Expr::Cast { ty, e, .. } => {
             // 强制类型转换: 数值保留, 指针转换产生 NotConstant
             let v = eval_full(e, fenv_access)?;
-            // 目标类型是 `_Bool` 时**不是**「截断到 8 位」而是 `(v != 0)`
-            // （C11 6.3.1.2p1）。下面 `int_type_bits` 给 Bool 答 8、
-            // `is_unsigned_int_ty` 答 true，于是 `(_Bool)0x200` 会被折成
-            // `0x200 & 0xFF = 0` —— 与 codegen 截断是同一个错。
-            // 地址/字符串常量按「非空指针」判真，与 truthy_value 同口径。
-            if matches!(ty, Type::Bool) {
-                return Ok(ConstValue::Int(if truthy_value(&v)? { 1 } else { 0 }));
-            }
-            // 整数类型间: 根据目标类型位宽截断/零扩展/符号扩展
-            // (否则 `~0U` 转为 u64 会保持 -1, 与 C 语义不符)
-            if let ConstValue::Int(i) = v {
-                if let Some(bits) = int_type_bits(ty) {
-                    if is_unsigned_int_ty(ty) {
-                        let mask = if bits == 128 { -1i128 } else { (1i128 << bits) - 1 };
-                        return Ok(ConstValue::Int(i & mask));
-                    } else {
-                        // 有符号: 截断到目标位宽再符号扩展
-                        let mask = if bits == 128 { -1i128 } else { (1i128 << bits) - 1 };
-                        let truncated = i & mask;
-                        let sign_bit = 1i128 << (bits - 1);
-                        let signed = if (truncated & sign_bit) != 0 {
-                            truncated | !mask
-                        } else {
-                            truncated
-                        };
-                        return Ok(ConstValue::Int(signed));
-                    }
-                }
-                // Integer → float/double/long double cast：在目标精度上
-                // 精确 RNE（LongDouble 对 |i| < 2^64 完全精确）。
-                if matches!(ty, Type::Float | Type::Double | Type::LongDouble) {
-                    return Ok(ConstValue::Float(FloatConst::from_int(ty, i)));
-                }
-                return Ok(ConstValue::Int(i));
-            }
-            // Float → integer cast: convert with saturation (match x86 behavior
-            // for out-of-range values: clamp to INT_MAX/INT_MIN).
-            if let ConstValue::Float(fc) = v {
-                let f = fc.as_f64();
-                if let Some(bits) = int_type_bits(ty) {
-                    let is_signed = !is_unsigned_int_ty(ty);
-                    let clamped = if is_signed {
-                        let max_val = ((1u128 << (bits - 1)) - 1) as f64;
-                        let min_val = -((1i128 << (bits - 1)) as f64);
-                        if f.is_nan() {
-                            0i128
-                        } else if f >= max_val {
-                            max_val as i128
-                        } else if f <= min_val {
-                            min_val as i128
-                        } else {
-                            f as i128
-                        }
-                    } else {
-                        let max_val = if bits >= 128 {
-                            u128::MAX as f64
-                        } else {
-                            ((1u128 << bits) - 1) as f64
-                        };
-                        if f.is_nan() || f < 0.0 {
-                            0i128
-                        } else if f >= max_val {
-                            max_val as i128
-                        } else {
-                            f as i128
-                        }
-                    };
-                    return Ok(ConstValue::Int(clamped));
-                }
-            }
-            // 浮点 / 指针等: 简化处理, 让 codegen 处理位宽
-            Ok(v)
+            cast_const_value(ty, v)
         },
         Expr::Cond {
             cond, then_, else_, ..
@@ -1646,6 +1575,17 @@ fn interp_block_item(
             // 这里不绑值是安全的：真正**读**它的那一步在 env 里查不到名字，会退回
             // [`eval_full`] 把 Ident 判成非常量 ⇒ 整体照样拒绝，不存在「拿脏值当常量」。
             // 但名字必须登记为局部：赋值到它身上才算「写在本块内」。
+            // volatile 限定的局部**整块拒绝**：每个读/写都是可观察效果
+            // （C11 6.7.3p6），值也不必等于初始化时的常量 —— 最典型的是浮点转换，
+            // 结果取决于运行期舍入模式（`fesetround`）。把它当常量折掉会把整条
+            // 语句表达式换成常量、连读写一起删掉：实测
+            // `tests/fixtures/c/uint64_to_double_rounding.c` 的
+            // `static double conv(u64 x){ volatile u64 v = x; return (double)v; }`
+            // 在 `-O2` 被折成 2^63，`FE_UPWARD` 下应得 2^63+2048 ⇒ run 返回 3。
+            // 限定符在 `VarDecl::quals` 上（标量类型本身不带），两处都要看。
+            if v.quals.is_volatile() || crate::ast::type_has_volatile(&v.ty) {
+                return Err(se_reject("块内 volatile 局部", item));
+            }
             let name = v.name.name.to_string();
             let Some(init) = &v.init else {
                 locals.insert(name.to_string());
@@ -1765,6 +1705,90 @@ fn truthy_value(v: &ConstValue) -> Result<bool, ConstEvalError> {
         // 地址常量/字符串字面量指向真实体，C 里恒真。
         ConstValue::Addr { .. } | ConstValue::Str { .. } | ConstValue::Bytes { .. } => Ok(true),
     }
+}
+
+/// 对一个**已求值**的常量做 C 强制转换（C11 6.3.1.x）。
+///
+/// 必须是唯一一份：`eval_full` 与 [`eval_with_env`] 都是「求值 → 转换」两段，
+/// 转换口径分裂一次，语句表达式解释器就会给出与直接常量求值不同的答案。
+/// 旧实现里 `eval_with_env` 的 `Cast` 臂只认 `_Bool`，其余原样返回 —— 于是
+/// 内联展开的 `__rv = (double)0x8000000000000001UL;` 被算成**整数**，
+/// `opt::fold_expr` 再把它按语句表达式的 `double` 类型重贴标签，发射器只搬了
+/// 整数、没发 `cvtsi2sd`（`tests/fixtures/c/uint64_to_double_rounding.c` 在
+/// `-O2/-O3` 打印 `0`）。
+fn cast_const_value(ty: &Type, v: ConstValue) -> Result<ConstValue, ConstEvalError> {
+    // 目标类型是 `_Bool` 时**不是**「截断到 8 位」而是 `(v != 0)`
+    // （C11 6.3.1.2p1）。下面 `int_type_bits` 给 Bool 答 8、
+    // `is_unsigned_int_ty` 答 true，于是 `(_Bool)0x200` 会被折成
+    // `0x200 & 0xFF = 0` —— 与 codegen 截断是同一个错。
+    // 地址/字符串常量按「非空指针」判真，与 truthy_value 同口径。
+    if matches!(ty, Type::Bool) {
+        return Ok(ConstValue::Int(if truthy_value(&v)? { 1 } else { 0 }));
+    }
+    // 整数类型间: 根据目标类型位宽截断/零扩展/符号扩展
+    // (否则 `~0U` 转为 u64 会保持 -1, 与 C 语义不符)
+    if let ConstValue::Int(i) = v {
+        if let Some(bits) = int_type_bits(ty) {
+            if is_unsigned_int_ty(ty) {
+                let mask = if bits == 128 { -1i128 } else { (1i128 << bits) - 1 };
+                return Ok(ConstValue::Int(i & mask));
+            } else {
+                // 有符号: 截断到目标位宽再符号扩展
+                let mask = if bits == 128 { -1i128 } else { (1i128 << bits) - 1 };
+                let truncated = i & mask;
+                let sign_bit = 1i128 << (bits - 1);
+                let signed = if (truncated & sign_bit) != 0 {
+                    truncated | !mask
+                } else {
+                    truncated
+                };
+                return Ok(ConstValue::Int(signed));
+            }
+        }
+        // Integer → float/double/long double cast：在目标精度上
+        // 精确 RNE（LongDouble 对 |i| < 2^64 完全精确）。
+        if matches!(ty, Type::Float | Type::Double | Type::LongDouble) {
+            return Ok(ConstValue::Float(FloatConst::from_int(ty, i)));
+        }
+        return Ok(ConstValue::Int(i));
+    }
+    // Float → integer cast: convert with saturation (match x86 behavior
+    // for out-of-range values: clamp to INT_MAX/INT_MIN).
+    if let ConstValue::Float(fc) = v {
+        let f = fc.as_f64();
+        if let Some(bits) = int_type_bits(ty) {
+            let is_signed = !is_unsigned_int_ty(ty);
+            let clamped = if is_signed {
+                let max_val = ((1u128 << (bits - 1)) - 1) as f64;
+                let min_val = -((1i128 << (bits - 1)) as f64);
+                if f.is_nan() {
+                    0i128
+                } else if f >= max_val {
+                    max_val as i128
+                } else if f <= min_val {
+                    min_val as i128
+                } else {
+                    f as i128
+                }
+            } else {
+                let max_val = if bits >= 128 {
+                    u128::MAX as f64
+                } else {
+                    ((1u128 << bits) - 1) as f64
+                };
+                if f.is_nan() || f < 0.0 {
+                    0i128
+                } else if f >= max_val {
+                    max_val as i128
+                } else {
+                    f as i128
+                }
+            };
+            return Ok(ConstValue::Int(clamped));
+        }
+    }
+    // 浮点 / 指针等: 简化处理, 让 codegen 处理位宽
+    Ok(v)
 }
 
 /// Like eval_full but with a variable environment for looking up
@@ -1910,11 +1934,9 @@ fn eval_with_env(
         },
         Expr::Cast { ty, e, .. } => {
             let v = eval_with_env(e, ctx, fenv_access)?;
-            // 与 eval_full 的 Cast 分支同一口径：目标 `_Bool` 做真值归一化。
-            if matches!(ty, Type::Bool) {
-                return Ok(ConstValue::Int(if truthy_value(&v)? { 1 } else { 0 }));
-            }
-            Ok(v)
+            // 转换口径与 `eval_full` 共用 [`cast_const_value`]：只认 `_Bool` 的旧臂
+            // 会把 `(double)整数常量` 原样留成整数（见该函数头注）。
+            cast_const_value(ty, v)
         },
         _ => eval_full(expr, fenv_access),
     }

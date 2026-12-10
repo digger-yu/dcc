@@ -155,10 +155,31 @@ impl Codegen {
             _ => false,
         })
     }
+    /// `DCC_INT32`：VLA 的维度/步长表达式是 `int` 时，值只在低 32 位规范，而后继
+    /// `imulq` / `subq` 都按 64 位解释。旧模型靠「int 值在 64 位寄存器里已符号扩展」
+    /// 把它当恒等；新模型必须在乘/减之前显式补宽，否则
+    /// `int negn = -1; int a[negn + n];` 的负宽度被零扩展成 4GB 量级，
+    /// `subq %rax,%rsp` 直接打穿栈（array_dim_valid_bounds 的 `-O0` 段错误）。
+    /// 无符号 4 字节只需清高 32 位（`mov %eax,%eax`）。
+    fn canonicalize_vla_size_reg(&mut self, ty: &Type) {
+        if !crate::codegen::x86_64::emit::expr::int32_model() || ty.size() >= 8 {
+            return;
+        }
+        use crate::codegen::shared::asm_operand::Width;
+        if Self::is_signed_int(ty) {
+            self.emit_insn(
+                &Insn::mov_ext(true, Width::B32, Width::B64, 0, 0)
+                    .with_gas("movsxd %eax, %rax".to_string()),
+            );
+        } else if ty.size() == 4 {
+            self.emit_insn(&Insn::mov_rm_reg(Width::B32, 0, 0));
+        }
+    }
     fn emit_vla_elem_size(&mut self, ty: &Type) {
         match ty {
             Type::Array(inner, ArraySize::Var(n_expr)) => {
                 self.gen_expr(n_expr, Self::EVAL_BASE); // rax = 本维元素个数
+                self.canonicalize_vla_size_reg(&n_expr.ty());
                 let isz = inner.size() as i32;
                 if isz != 1 {
                     // imul rax, rax, imm32: 48 69 C0 id
@@ -307,7 +328,10 @@ impl Codegen {
         self.emit_store_rax_r13(off + 8);
         // rax = 元素个数
         match var_e {
-            Some(se) => self.gen_expr(se, Self::EVAL_BASE),
+            Some(se) => {
+                self.gen_expr(se, Self::EVAL_BASE);
+                self.canonicalize_vla_size_reg(&se.ty());
+            },
             None => self.mov_imm(0, const_n as i128),
         }
         // rax *= stride: mov rcx, [r13+off+8]; imul rax, rcx

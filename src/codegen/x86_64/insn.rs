@@ -614,6 +614,35 @@ impl Insn {
         insn
     }
 
+    /// 构造 B32 `add/or/and/sub/xor/cmp reg, imm32` (0x81 / id 形式, 无 REX.W)。
+    /// 写 32 位目的即把高 32 位清零 —— `DCC_INT32` 下 32 位有符号结果的规范形态。
+    /// op 编码同 [`Self::alu_rm_reg_imm32_b64`]。
+    pub fn alu_rm_reg_imm32_b32(op: u8, reg_idx: u8, imm: i64) -> Self {
+        let modrm = 0xC0 | ((op & 0x7) << 3) | (reg_idx & 0x7);
+        let imm32 = (imm as i32).to_le_bytes();
+        let mut out = Vec::with_capacity(7);
+        if reg_idx >= 8 {
+            out.push(0x41);
+        }
+        out.push(0x81);
+        out.push(modrm);
+        out.extend_from_slice(&imm32);
+        use crate::codegen::x86_64::emit::gas::REG32;
+        let mnemonic = match op & 0x7 {
+            0 => "add",
+            1 => "or",
+            4 => "and",
+            5 => "sub",
+            6 => "xor",
+            7 => "cmp",
+            _ => "/* alu */",
+        };
+        let gas = format!("{} ${}, {}", mnemonic, imm as i32, REG32[(reg_idx & 15) as usize]);
+        let mut insn = Self::raw_bytes(&out);
+        insn.gas_text = Some(gas);
+        insn
+    }
+
     /// cmp eax, imm32 (0x3D id, no ModRM). 用于 va_arg 中与
     /// fp_offset / gp_offset 边界值的直接比较. imm 是 32 位有符号数.
     pub fn cmp_eax_imm32(imm: i32) -> Self {
@@ -1964,6 +1993,57 @@ impl Insn {
         use crate::codegen::x86_64::emit::gas::REG64;
         let gas = format!("div {}", REG64[(reg_idx & 15) as usize]);
         let mut insn = Self::raw_bytes(&bytes);
+        insn.gas_text = Some(gas);
+        insn
+    }
+
+    /// DIV r/m32 (F7 /6, no REX.W). Same encoding shape as IDIV but /6.
+    pub fn div_rm_reg_b32(reg_idx: u8) -> Self {
+        // 32 位形式：只有 r8..r15 才需要 REX.B（`rex div %eax` 里的 0x40 是多余前缀，
+        // `check_rex_hygiene.sh` 判据 A 会抓）。
+        let bytes: &[u8] = if reg_idx >= 8 {
+            &[0x41, 0xF7, 0xF0 | (reg_idx & 7)]
+        } else {
+            &[0xF7, 0xF0 | (reg_idx & 7)]
+        };
+        use crate::codegen::x86_64::emit::gas::REG32;
+        let gas = format!("div {}", REG32[(reg_idx & 15) as usize]);
+        let mut insn = Self::raw_bytes(bytes);
+        insn.gas_text = Some(gas);
+        insn
+    }
+
+    /// IDIV r/m32 (F7 /7, no REX.W).
+    pub fn idiv_rm_reg_b32(reg_idx: u8) -> Self {
+        let bytes: &[u8] = if reg_idx >= 8 {
+            &[0x41, 0xF7, 0xF8 | (reg_idx & 7)]
+        } else {
+            &[0xF7, 0xF8 | (reg_idx & 7)]
+        };
+        use crate::codegen::x86_64::emit::gas::REG32;
+        let gas = format!("idiv {}", REG32[(reg_idx & 15) as usize]);
+        let mut insn = Self::raw_bytes(bytes);
+        insn.gas_text = Some(gas);
+        insn
+    }
+
+    /// B32 `shl/shr/sar reg, cl` (D3 /r, no REX.W).
+    /// op 编码: /4=shl, /5=shr, /7=sar.
+    pub fn shift_reg_cl_b32(op_field: u8, reg_idx: u8) -> Self {
+        let modrm = 0xC0 | ((op_field & 0x7) << 3) | (reg_idx & 7);
+        let bytes: &[u8] = if reg_idx >= 8 {
+            &[0x41, 0xD3, modrm]
+        } else {
+            &[0xD3, modrm]
+        };
+        use crate::codegen::x86_64::emit::gas::REG32;
+        let mnem = match op_field & 7 {
+            4 => "shl",
+            5 => "shr",
+            _ => "sar",
+        };
+        let gas = format!("{mnem} %cl, {}", REG32[(reg_idx & 15) as usize]);
+        let mut insn = Self::raw_bytes(bytes);
         insn.gas_text = Some(gas);
         insn
     }

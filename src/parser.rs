@@ -3972,8 +3972,17 @@ impl<'a> Parser<'a> {
                     ))
                 }
                 // 内存/指针函数
+                // 裸 `alloca` 与 `__builtin_alloca` 在 codegen 里是**同一条**拦截臂
+                // （`special/builtins.rs` 的 `"__builtin_alloca" | "alloca"`），产出的
+                // 是 64 位栈地址；类型账本若按 `int` 记，`int *p = alloca(n);` 在
+                // `DCC_INT32` 下会多插 `movsxd`，把栈地址截成低 32 位（941202-1 段错误）。
+                "alloca" | "__builtin_alloca" | "__builtin_alloca_with_align" |
+                "__builtin_alloca_uninitialized" |
+                // 透传指针的内建：codegen 直接把实参指针交付在结果寄存器里，
+                // 类型账本必须也是指针，否则 `int *p = __builtin_preserve_access_index(&x)`
+                // 在 `DCC_INT32` 下会多插 `movsxd` 把地址截成低 32 位（实测段错误）。
+                "__builtin_extract_return_addr" | "__builtin_preserve_access_index" |
                 "__builtin_memchr" | "__builtin_stack_save" | "__builtin_stack_restore" |
-                "__builtin_alloca" | "__builtin_alloca_with_align" |
                 // 分配器返回 void*: 缺这些臂会把返回值当 int, 指针高位被截掉
                 // (pr52402: `char *p = __builtin_malloc(...)` 得 32 位残值)。
                 "__builtin_malloc" | "__builtin_calloc" | "__builtin_realloc" |

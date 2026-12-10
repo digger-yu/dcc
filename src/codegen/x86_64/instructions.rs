@@ -1374,6 +1374,12 @@ impl Codegen {
     /// 无符号与 8 字节就是普通 64 位搬运（高位本来就是 0 或有效位）；有符号窄类型
     /// 补 movsx/movsxd，与栈槽路径的 `movsxd`/`load_stack_sized` 同口径。
     pub fn mov_reg_extend(&mut self, dst: u8, src: u8, sz: usize, signed: bool) {
+        // `DCC_INT32`：4 字节有符号值在寄存器家里的规范形态就是「高半为零」，读出来
+        // 只需 32 位搬运（写目的即清零高半），不再 `movsxd`。宽化由消费点负责。
+        if sz == 4 && signed && crate::codegen::x86_64::emit::expr::int32_model() {
+            self.mov_reg_truncate(dst, src, 4);
+            return;
+        }
         if sz >= 8 || !signed {
             if dst != src {
                 self.mov(dst, src);
@@ -2116,7 +2122,7 @@ impl Codegen {
                 (b, format!("{} {}, {}", op, gas_mem, reg64))
             },
             4 => {
-                if is_signed {
+                if is_signed && !crate::codegen::x86_64::emit::expr::int32_model() {
                     // movsxd r64, r/m32：REX.W 必留（32 位源要符号扩展到 64 位）
                     let mut b = vec![0x48 | rb, 0x63, modrm_byte];
                     if let Some(e) = extra {
@@ -2171,10 +2177,11 @@ impl Codegen {
                 self.emit_insn(&Insn::mov_rm_mem(true, Width::B64, dst, base, 0));
             },
             4 => {
-                if Self::is_signed_int(ty) {
+                if Self::is_signed_int(ty) && !crate::codegen::x86_64::emit::expr::int32_model() {
                     self.emit_insn(&Insn::mov_ext_mem(true, Width::B32, Width::B64, dst, base, 0));
                 } else {
                     // 32 位写自动零扩展高 32 位：与 `size<8 && !signed` 的老路径同一形状。
+                    // `DCC_INT32` 下 4 字节有符号也走这一条（规范形态就是高半为零）。
                     self.emit_insn(&Insn::mov_rm_mem(true, Width::B32, dst, base, 0));
                 }
             },
@@ -2255,14 +2262,19 @@ impl Codegen {
                             ));
                         }, // movswq rax, [rax]
                         _ => {
-                            self.emit_insn(&Insn::mov_ext_mem(
-                                true,
-                                crate::codegen::shared::asm_operand::Width::B32,
-                                crate::codegen::shared::asm_operand::Width::B64,
-                                0,
-                                0,
-                                0,
-                            ));
+                            if crate::codegen::x86_64::emit::expr::int32_model() {
+                                // `DCC_INT32`：32 位有符号载入即规范形态，走普通 B32 load。
+                                self.emit_load_mem(size);
+                            } else {
+                                self.emit_insn(&Insn::mov_ext_mem(
+                                    true,
+                                    crate::codegen::shared::asm_operand::Width::B32,
+                                    crate::codegen::shared::asm_operand::Width::B64,
+                                    0,
+                                    0,
+                                    0,
+                                ));
+                            }
                         }, // movsxd rax, [rax]
                     };
                 } else {
@@ -3001,8 +3013,17 @@ impl Codegen {
         let rex_r: u8 = if reg >= 8 { 0x04 } else { 0 };
         match sz {
             1 => {
-                // 8 位寄存器必须存在 REX 才能编到 %spl..%dil；恒带 0x40|R 无害。
-                self.emit_tls_rel_stub(&[0x40 | rex_r], &[0x88], reg, resolved);
+                // 8 位源寄存器：`%spl/%bpl/%sil/%dil`（4..7）**必须**有 REX 存在位
+                // 才能编到；`%r8b..%r15b` 要走 REX.R。`%al/%cl/%dl/%bl`（0..3）不需要
+                // 任何 REX —— 恒发 0x40 就是多余前缀（`check_rex_hygiene.sh` 判据 A
+                // 抓的那 2 条 `64 40 88`）。
+                let mut p = Vec::with_capacity(1);
+                if reg >= 8 {
+                    p.push(0x44);
+                } else if reg >= 4 {
+                    p.push(0x40);
+                }
+                self.emit_tls_rel_stub(&p, &[0x88], reg, resolved);
             },
             2 => {
                 let mut p = vec![0x66];

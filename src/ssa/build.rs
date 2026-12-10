@@ -2232,6 +2232,20 @@ impl Builder {
                             } else if let Some(el) = else_ {
                                 self.lower_stmt(el);
                             }
+                            // 被选中分支若已终结当前 BB (return/break/continue/
+                            // goto), 块内后续语句必须落到新的不可达块。否则
+                            // 后面 `lower_stmt` 的 `set_term` 会把刚设好的终结符
+                            // 覆盖掉 —— 实测 `for (i=0;i<1;i++) if (i==0) return 1;
+                            // return 0;` 在 -O3 整个丢掉 `return 1`。
+                            let terminated = self
+                                .func
+                                .blocks
+                                .get(&self.cur)
+                                .is_some_and(|b| !matches!(b.term, Terminator::Unreachable));
+                            if terminated {
+                                let dead = self.func.unique_bb(&format!("{}.dead", self.cur));
+                                self.cur = dead;
+                            }
                             return;
                         }
                     }

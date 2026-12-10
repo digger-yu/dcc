@@ -720,6 +720,23 @@ impl Codegen {
                                         )); // xor rdx, rdx
                                     }
                                 } else {
+                                    // `DCC_INT32`：4 字节有符号返回值只保证低 32 位，
+                                    // `cqo` 之前先符号扩展到 rax（否则高半取 0）。
+                                    if crate::codegen::x86_64::emit::expr::int32_model()
+                                        && e.ty().size() == 4
+                                        && Self::is_signed_int(&e.ty())
+                                    {
+                                        self.emit_insn(
+                                            &Insn::mov_ext(
+                                                true,
+                                                crate::codegen::shared::asm_operand::Width::B32,
+                                                crate::codegen::shared::asm_operand::Width::B64,
+                                                0,
+                                                0,
+                                            )
+                                            .with_gas("movsxd %eax, %rax".to_string()),
+                                        );
+                                    }
                                     self.emit_insn(&Insn::sign_extend_rax_to_rdx(
                                         crate::codegen::shared::asm_operand::Width::B64,
                                     )); // cqo
@@ -1024,8 +1041,19 @@ impl Codegen {
                                         ));
                                     },
                                     32 if is_signed => {
-                                        // movsxd %eax, %rax (sign-extend to 64-bit)
-                                        self.emit_insn(&Insn::new(
+                                        if crate::codegen::x86_64::emit::expr::int32_model() {
+                                            // `DCC_INT32`：4 字节有符号值的规范形态是「低
+                                            // 32 位是值、高 32 位为零」，交付只需把结果
+                                            // 截到 32 位（写 32 位寄存器即清零高半），
+                                            // 不再 `movsxd` 到 64 位 —— 需要宽化的消费
+                                            // 点自己补。
+                                            self.emit_insn(&Insn::raw_with_gas(
+                                                &[0x89, 0xC0],
+                                                "mov %eax, %eax",
+                                            ));
+                                        } else {
+                                            // movsxd %eax, %rax (sign-extend to 64-bit)
+                                            self.emit_insn(&Insn::new(
                                             crate::codegen::x86_64::opcode::X86_64Opcode::MovExt {
                                                 rip_relative: false,
                                                 sign: true,
@@ -1043,6 +1071,7 @@ impl Codegen {
                                             },
                                             &[],
                                         ));
+                                        }
                                     },
                                     32 => {
                                         // mov %eax, %eax (zero-extend to 64-bit)
@@ -1487,6 +1516,19 @@ impl Codegen {
                 self.break_targets.push((l_break.clone(), false));
                 // 计算switch表达式到rax
                 self.gen_expr(expr, Self::EVAL_BASE);
+                // `DCC_INT32`：switch 的值后面一律按 64 位与 case 常量比较（case 常量
+                // 也是 64 位），而 4 字节有符号值在新模型下只保证低 32 位 —— 这里补回
+                // 符号扩展，避免 `case -1:`（0xFFFF...FFFF）与 0x00000000FFFFFFFF 不等。
+                if crate::codegen::x86_64::emit::expr::int32_model()
+                    && expr.ty().size() <= 4
+                    && Self::is_signed_int(&expr.ty())
+                {
+                    use crate::codegen::shared::asm_operand::Width;
+                    self.emit_insn(
+                        &Insn::mov_ext(true, Width::B32, Width::B64, 0, 0)
+                            .with_gas("movsxd %eax, %rax".into()),
+                    );
+                }
                 let switch_is_int128 = matches!(expr.ty(), Type::Int128 | Type::UInt128);
                 // switch 值保存到 r13 帧内槽而非 push 栈槽: case 体中
                 // 可能含函数调用, push 跨越调用会使 rsp 错位 8, 违反

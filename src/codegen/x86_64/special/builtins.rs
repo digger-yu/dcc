@@ -1574,6 +1574,24 @@ impl Codegen {
                     return true;
                 }
                 self.gen_expr(&args[0], dst);
+                // `DCC_INT32`：下面用 64 位 `test`/`neg` 判符号，4 字节有符号值在新
+                // 模型下只保证低 32 位 —— 先符号扩展回 64 位，否则负数（bit31=1、
+                // bit63=0）会被 `jns` 当成正数，abs 原样返回（`abs(-1)` 得 0xFFFFFFFF）。
+                if crate::codegen::x86_64::emit::expr::int32_model()
+                    && Self::is_signed_int(&args[0].ty())
+                    && args[0].ty().size() <= 4
+                {
+                    use crate::codegen::shared::asm_operand::Width;
+                    use crate::codegen::x86_64::emit::gas::{REG32 as GAS_REG32, REG64 as GAS_REG64};
+                    let gas = format!(
+                        "movsxd {}, {}",
+                        GAS_REG32[(dst & 15) as usize],
+                        GAS_REG64[(dst & 15) as usize]
+                    );
+                    self.emit_insn(
+                        &Insn::mov_ext(true, Width::B32, Width::B64, dst, dst).with_gas(gas),
+                    );
+                }
                 // abs: test dst, dst; jns skip; neg dst; skip:
                 // rex 必带 W 位 (0x48), neg 始终是 3 字节, skip offset = 3.
                 // 之前硬编码 4 导致跳转越过 neg 的末尾 1 字节, 落到

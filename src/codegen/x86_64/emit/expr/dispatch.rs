@@ -604,7 +604,14 @@ impl Codegen {
                 {
                     if let Ok(v) = const_eval::eval(r) {
                         if (0..=63).contains(&v) {
-                            use crate::codegen::x86_64::emit::gas::REG64 as GAS_REG64;
+                            use crate::codegen::x86_64::emit::gas::{
+                                REG32 as GAS_REG32, REG64 as GAS_REG64,
+                            };
+                            let res_ty = e.ty();
+                            // `DCC_INT32`：4 字节结果用 32 位移位。64 位 `sar` 会把
+                            // 「高 32 位为零但 bit31=1」的值当正数（`(int)0xFFFFFFFF >> 3`
+                            // 得 0x1FFFFFFF 而不是 -1），所以必须按结果宽度移位。
+                            let w32 = super::int32_model() && res_ty.size() == 4 && res_ty.is_int();
                             self.gen_expr_decay(l, dst);
                             if v != 0 {
                                 let op_field: u8 = match *op {
@@ -627,12 +634,17 @@ impl Codegen {
                                 // 旧写法 `{mnem} %reg, {v}` 把 -S 渲染成
                                 // `shr %rax, 16`，gas 报 `operand type mismatch`
                                 // (torture/pr54436.c 的 dg-do assemble)。
-                                let gas =
-                                    format!("{mnem} ${v}, {}", GAS_REG64[(dst & 15) as usize]);
-                                self.emit_insn(
-                                    &Insn::shift_reg_imm8_c1_b64(op_field, dst, v as u8)
-                                        .with_gas(gas),
-                                );
+                                let gas = if w32 {
+                                    format!("{mnem} ${v}, {}", GAS_REG32[(dst & 15) as usize])
+                                } else {
+                                    format!("{mnem} ${v}, {}", GAS_REG64[(dst & 15) as usize])
+                                };
+                                let insn = if w32 {
+                                    Insn::shift_reg_imm8_c1_b32(op_field, dst, v as u8)
+                                } else {
+                                    Insn::shift_reg_imm8_c1_b64(op_field, dst, v as u8)
+                                };
+                                self.emit_insn(&insn.with_gas(gas));
                             }
                             // 与通用路径尾部**逐条对齐**：`shl r64` 是 64 位移位，凡是
                             // 32 位结果都必须截断回 32 位 —— 有符号配 `movsxd`，无符号配
@@ -644,8 +656,12 @@ impl Codegen {
                             // 走本快速路径，结果是 `a << 16`（64 位）再 `shr $3`，本应
                             // 先回绕到 32 位。torture `991202-3.c`（gcc 侧 0，dcc 侧
                             // 536870912）就是这个形状，且与优化级别无关。
-                            let res_ty = e.ty();
-                            if res_ty.size() == 4 && res_ty.is_int() && matches!(*op, BinOp::Shl) {
+                            // `DCC_INT32` 下已按 32 位移位，结果天然是规范形态，无需截断。
+                            if !super::int32_model()
+                                && res_ty.size() == 4
+                                && res_ty.is_int()
+                                && matches!(*op, BinOp::Shl)
+                            {
                                 use crate::codegen::x86_64::emit::gas::REG32 as GAS_REG32;
                                 if Self::is_signed_int(&res_ty) {
                                     let gas = format!(
@@ -717,12 +733,45 @@ impl Codegen {
                             let ident = alu_ident_enabled()
                                 && v == 0
                                 && matches!(*op, BinOp::Add | BinOp::Sub);
+                            // `DCC_INT32`：4 字节结果用 32 位 ALU（写目的即清零高半，
+                            // 且带 C 的 32 位回绕语义）；8 字节结果若左操作数还是只保证
+                            // 低 32 位的类型，先用 `movsxd` 补回符号扩展。
+                            let res_ty = e.ty();
+                            let use32 =
+                                super::int32_model() && res_ty.size() == 4 && res_ty.is_int();
                             if !ident {
-                                self.emit_insn(&Insn::alu_rm_reg_imm32_b64(op_ext, dst, v as i64));
+                                if super::int32_model()
+                                    && !use32
+                                    && Self::is_signed_int(&l.ty())
+                                    && l.ty().size() <= 4
+                                {
+                                    use crate::codegen::x86_64::emit::gas::{
+                                        REG32 as GAS_REG32, REG64 as GAS_REG64,
+                                    };
+                                    let gas = format!(
+                                        "movsxd {}, {}",
+                                        GAS_REG32[(dst & 15) as usize],
+                                        GAS_REG64[(dst & 15) as usize]
+                                    );
+                                    self.emit_insn(
+                                        &Insn::mov_ext(true, Width::B32, Width::B64, dst, dst)
+                                            .with_gas(gas),
+                                    )
+                                    .expect("typed-opcode: mov_ext");
+                                }
+                                if use32 {
+                                    self.emit_insn(&Insn::alu_rm_reg_imm32_b32(
+                                        op_ext, dst, v as i64,
+                                    ));
+                                } else {
+                                    self.emit_insn(&Insn::alu_rm_reg_imm32_b64(
+                                        op_ext, dst, v as i64,
+                                    ));
+                                }
                             }
                             // 32 位结果的截断，与通用路径尾部一致。
-                            let res_ty = e.ty();
-                            if res_ty.size() == 4
+                            if !super::int32_model()
+                                && res_ty.size() == 4
                                 && res_ty.is_int()
                                 && matches!(*op, BinOp::Add | BinOp::Sub)
                             {
@@ -778,7 +827,7 @@ impl Codegen {
                             self.gen_expr_decay(l, dst);
                             self.emit_mul_const(dst, v as i64);
                             let res_ty = e.ty();
-                            if res_ty.size() == 4 && res_ty.is_int() {
+                            if !super::int32_model() && res_ty.size() == 4 && res_ty.is_int() {
                                 use crate::codegen::x86_64::emit::gas::REG32 as GAS_REG32;
                                 use crate::codegen::x86_64::emit::gas::REG64 as GAS_REG64;
                                 if Self::is_signed_int(&res_ty) {
@@ -1147,7 +1196,8 @@ impl Codegen {
                 // 是纯冗余（lvm.c 的 `pc += 4` 类每处都白发一条）。
                 {
                     let res_ty = e.ty();
-                    if res_ty.size() == 4
+                    if !super::int32_model()
+                        && res_ty.size() == 4
                         && res_ty.is_int()
                         && matches!(*op, BinOp::Mul | BinOp::Shl)
                     {
@@ -1592,6 +1642,17 @@ impl Codegen {
                                         )); // xor rdx, rdx
                                     }
                                 } else {
+                                    // `DCC_INT32`：4 字节有符号右值只保证低 32 位，
+                                    // `cqo` 会按 bit63=0 取高半 0 —— 先符号扩展。
+                                    if crate::codegen::x86_64::emit::expr::int32_model()
+                                        && r_ty_for_128.size() == 4
+                                        && Self::is_signed_int(&r_ty_for_128)
+                                    {
+                                        self.emit_insn(
+                                            &Insn::mov_ext(true, Width::B32, Width::B64, 0, 0)
+                                                .with_gas("movsxd %eax, %rax".to_string()),
+                                        );
+                                    }
                                     self.emit_insn(&Insn::sign_extend_rax_to_rdx(
                                         crate::codegen::shared::asm_operand::Width::B64,
                                     )); // cqo (sign-extend rax→rdx:rax)
@@ -1818,7 +1879,7 @@ impl Codegen {
                         // 那条通用路径（基址计算可能自己就要用 rcx，保留押栈形态）。
                         self.gen_expr(idx, 1); // rcx = index
                         self.emit_ident_base_addr(&arr_name.name, arr_ty, 0); // rax = 基址
-                        self.emit_index_scale(es, arr, elem_ty);
+                        self.emit_index_scale(es, arr, elem_ty, idx);
                         // add rax, rcx via typed opcode (addr in rax).
                         {
                             let insn = Insn::new(
@@ -1893,7 +1954,7 @@ impl Codegen {
                         self.push(0);
                         self.gen_expr(idx, 1);
                         self.pop(0);
-                        self.emit_index_scale(es, arr, elem_ty);
+                        self.emit_index_scale(es, arr, elem_ty, idx);
                         // add rax, rcx via typed opcode (addr in rax).
                         {
                             let insn = Insn::new(
@@ -4255,7 +4316,7 @@ impl Codegen {
                     self.push(0);
                     self.gen_expr(idx, 1);
                     self.pop(0);
-                    self.emit_index_scale(es, arr, elem_ty);
+                    self.emit_index_scale(es, arr, elem_ty, idx);
                     self.emit_insn(
                         &Insn::alu_rm_reg_reg(AluOp::Add, Width::B64, 0, 1)
                             .with_gas("add %rcx, %rax".to_string()),

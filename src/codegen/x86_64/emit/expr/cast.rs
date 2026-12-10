@@ -593,6 +593,21 @@ impl Codegen {
                         ));
                     }
                 } else {
+                    // `DCC_INT32`：`cqo` 只看 rax 的 bit63。4 字节有符号源在新模型里
+                    // 只保证低 32 位，负数（bit31=1、bit63=0）会被当成正数 ⇒ 先把
+                    // 值符号扩展到 rax，再取高半（`__int128 x = i;` 的 O0 通道）。
+                    if super::int32_model() && Self::is_signed_int(src) && src.size() == 4 {
+                        self.emit_insn(
+                            &Insn::mov_ext(
+                                true,
+                                crate::codegen::shared::asm_operand::Width::B32,
+                                crate::codegen::shared::asm_operand::Width::B64,
+                                0,
+                                0,
+                            )
+                            .with_gas("movsxd %eax, %rax".to_string()),
+                        );
+                    }
                     self.emit_insn(&Insn::sign_extend_rax_to_rdx(
                         crate::codegen::shared::asm_operand::Width::B64,
                     ));
@@ -1108,6 +1123,33 @@ impl Codegen {
                 }
                 // 注: 无符号源 → 有符号目标, 目标更宽时, 零扩展值
                 // 已正确表示非负有符号值, 无需转换.
+            },
+            // `DCC_INT32`：4 字节有符号源 → 8 字节目标（整型/指针）。旧模型靠
+            // 「int 值在 64 位寄存器里已符号扩展」把这一步当恒等；新模型只保证低
+            // 32 位，必须显式 `movsxd`（`(long)i` / `(long long)i` / `(char*)i`）。
+            (src, dst_ty)
+                if super::int32_model()
+                    && dst_ty.size() == 8
+                    && (Self::is_integer_type(dst_ty) || matches!(dst_ty, Type::Ptr(_)))
+                    && Self::is_signed_int(src)
+                    && src.size() == 4 =>
+            {
+                use crate::codegen::x86_64::emit::gas::{REG32 as GAS_REG32, REG64 as GAS_REG64};
+                let gas = format!(
+                    "movsxd {}, {}",
+                    GAS_REG32[(dst & 15) as usize],
+                    GAS_REG64[(dst & 15) as usize]
+                );
+                self.emit_insn(
+                    &Insn::mov_ext(
+                        true,
+                        crate::codegen::shared::asm_operand::Width::B32,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                        dst,
+                        dst,
+                    )
+                    .with_gas(gas),
+                );
             },
             // 其他情况: 不转换 (同类型/指针/聚合等无需转换)
             _ => {},

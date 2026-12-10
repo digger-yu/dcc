@@ -151,6 +151,24 @@ impl Codegen {
     pub fn gen_int128_binop(&mut self, op: BinOp, l: &Expr, r: &Expr, dst: u8) {
         // 1. 求值左操作数 → rax, push 两次 (低/高)
         self.gen_expr_decay(l, Self::EVAL_BASE);
+        // `DCC_INT32`：4 字节有符号操作数在 push 之前就要符号扩展 —— 低半是要
+        // 被 push 的那一份，放到 `cqo` 旁边再扩展已经晚了（push 的是零扩展值）。
+        if crate::codegen::x86_64::emit::expr::int32_model()
+            && !matches!(l.ty(), Type::Int128 | Type::UInt128)
+            && l.ty().size() == 4
+            && Self::is_signed_int(&l.ty())
+        {
+            self.emit_insn(
+                &Insn::mov_ext(
+                    true,
+                    crate::codegen::shared::asm_operand::Width::B32,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    0,
+                    0,
+                )
+                .with_gas("movsxd %eax, %rax".to_string()),
+            );
+        }
         self.push(0); // push low
         if !matches!(l.ty(), Type::Int128 | Type::UInt128) {
             if matches!(
@@ -186,6 +204,23 @@ impl Codegen {
         self.push(2); // push high
                       // 2. 求值右操作数 → rax:rdx
         self.gen_expr_decay(r, Self::EVAL_BASE);
+        // 同上：右操作数的低半在下面的 if 块之后才 push，扩展必须前置。
+        if crate::codegen::x86_64::emit::expr::int32_model()
+            && !matches!(r.ty(), Type::Int128 | Type::UInt128)
+            && r.ty().size() == 4
+            && Self::is_signed_int(&r.ty())
+        {
+            self.emit_insn(
+                &Insn::mov_ext(
+                    true,
+                    crate::codegen::shared::asm_operand::Width::B32,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    0,
+                    0,
+                )
+                .with_gas("movsxd %eax, %rax".to_string()),
+            );
+        }
         if !matches!(r.ty(), Type::Int128 | Type::UInt128) {
             if matches!(
                 r.ty(),

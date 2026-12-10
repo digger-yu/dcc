@@ -733,6 +733,35 @@ impl Codegen {
             Type::UChar | Type::UShort | Type::UInt => false,
             _ => true,
         };
+        // `DCC_INT32`：4 字节值在寄存器里已经是「低 32 位是值」的规范形态，赋值
+        // 归约对它是恒等 —— 旧模型在这里补的 `movsxd`/`mov r32,r32` 全部省掉。
+        // 反过来，**把 4 字节有符号值写进 8 字节目标**是新的宽化点：必须补一条
+        // `movsxd`，否则旧模型白送的「64 位符号扩展」在新模型下不存在
+        // （`long y = i;` 会把 -1 存成 4294967295）。
+        if super::int32_model() {
+            // 只有源也 ≤4 字节时，寄存器里的低 32 位已经是赋值结果的规范形态。
+            // 源更宽（`u32 g = 0x100000005ULL;` 的赋值表达式值）时必须回落到下面的
+            // 宽度归约：写侧只截了内存，结果值要按左值宽度重新截断/扩展。
+            if lty.size() == 4 && rty.size() <= 4 {
+                return;
+            }
+            let src_signed32 = (Self::is_signed_int(rty) || matches!(rty, Type::Enum(..)))
+                && Self::is_integer_type(rty)
+                && rty.size() <= 4;
+            if lty.size() == 8 && src_signed32 {
+                use crate::codegen::shared::asm_operand::Width;
+                use crate::codegen::x86_64::emit::gas::{REG32 as GAS_REG32, REG64 as GAS_REG64};
+                let gas = format!(
+                    "movsxd {}, {}",
+                    GAS_REG32[(reg & 15) as usize],
+                    GAS_REG64[(reg & 15) as usize]
+                );
+                self.emit_insn(
+                    &Insn::mov_ext(true, Width::B32, Width::B64, reg, reg).with_gas(gas),
+                );
+                return;
+            }
+        }
         use crate::codegen::shared::asm_operand::Width;
         // 三条自反扩展都得挂 gas（理由同下面 `mov %e<reg>,%e<reg>` 那一段）：
         // luaV_execute 里 `movsxd r9,r9d` 有 403 条、`movsxd rax,r15d` 84 条，全部来
@@ -835,6 +864,19 @@ impl Codegen {
             && Self::is_integer_type(tgt)
         {
             self.emit_implicit_float_to_int(reg, &src, tgt);
+        }
+        // `DCC_INT32`：4 字节有符号源写进 8 字节对象（`long x = i;` / `unsigned long
+        // u = i;`）是宽化点。旧模型靠「每个 int 值都已在 64 位里符号扩展」白送这一步，
+        // 新模型只保证低 32 位，必须在这里补 `movsxd`（`emit_store` 只搬 8 字节原样）。
+        if super::int32_model() && tgt.size() == 8 && Self::is_signed_int(&src) && src.size() <= 4 {
+            use crate::codegen::shared::asm_operand::Width;
+            use crate::codegen::x86_64::emit::gas::{REG32 as GAS_REG32, REG64 as GAS_REG64};
+            let gas = format!(
+                "movsxd {}, {}",
+                GAS_REG32[(reg & 15) as usize],
+                GAS_REG64[(reg & 15) as usize]
+            );
+            self.emit_insn(&Insn::mov_ext(true, Width::B32, Width::B64, reg, reg).with_gas(gas));
         }
         // `_BitInt(N)`：初值也要按**语义宽度** N 截断（`_BitInt(3) c = 6;` 存 -2），
         // 承载整型的 1/2/4/8 字节宽度不够。浮点源这一步之前已转成整数载体。

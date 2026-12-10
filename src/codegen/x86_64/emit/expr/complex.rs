@@ -3410,7 +3410,17 @@ impl Codegen {
                     }
                     if is_float_inner {
                         let width = if is_float { SimdWidth::SS } else { SimdWidth::SD };
-                        self.emit_insn(&Insn::cvt2sd_reg(true, width, 0, 0));
+                        // `DCC_INT32`：4 字节有符号分量只保证低 32 位，必须用 32 位
+                        // cvtsi2sd（硬件按 32 位符号扩展）；无符号/更宽/窄整数沿用
+                        // 64 位形式（窄整数由 load 扩展为 64 位）。
+                        if super::int32_model()
+                            && v_inner.size() == 4
+                            && Self::is_signed_int(&v_inner)
+                        {
+                            self.emit_insn(&Insn::cvt2sd_reg_b32(true, width, 0, 0));
+                        } else {
+                            self.emit_insn(&Insn::cvt2sd_reg(true, width, 0, 0));
+                        }
                         self.emit_insn(&Insn::simd_mov_mem(true, width, 0, rsp_slot as i32));
                         self.emit_insn(&Insn::simd_arith_reg(
                             SimdArithOp::Xorps,
@@ -3460,7 +3470,14 @@ impl Codegen {
                         } else {
                             self.emit_load_mem_typed_disp(v_isz as usize, &v_inner, v_isz);
                         }
-                        self.emit_insn(&Insn::cvt2sd_reg(true, cvt_width, 0, 0));
+                        if super::int32_model()
+                            && v_inner.size() == 4
+                            && Self::is_signed_int(&v_inner)
+                        {
+                            self.emit_insn(&Insn::cvt2sd_reg_b32(true, cvt_width, 0, 0));
+                        } else {
+                            self.emit_insn(&Insn::cvt2sd_reg(true, cvt_width, 0, 0));
+                        }
                         self.emit_insn(&Insn::simd_mov_mem(
                             true,
                             cvt_width,
@@ -3577,7 +3594,14 @@ impl Codegen {
                         for part in 0..2 {
                             self.emit_lea_r13(0, result_off);
                             self.emit_load_mem_typed_disp(e_isz as usize, &e_inner, part * e_isz);
-                            self.emit_insn(&Insn::cvt2sd_reg(true, cvt_width, 0, 0));
+                            let cvt_wide = !(super::int32_model()
+                                && e_inner.size() == 4
+                                && Self::is_signed_int(&e_inner));
+                            if cvt_wide {
+                                self.emit_insn(&Insn::cvt2sd_reg(true, cvt_width, 0, 0));
+                            } else {
+                                self.emit_insn(&Insn::cvt2sd_reg_b32(true, cvt_width, 0, 0));
+                            }
                             self.emit_insn(&Insn::simd_mov_mem(
                                 true,
                                 cvt_width,
@@ -3651,7 +3675,12 @@ impl Codegen {
                     if !matches!(e.ty(), Type::Float | Type::Double | Type::LongDouble) {
                         // cvtsi2ss/cvtsi2sd xmm0, rax (rax 已符号扩展)
                         let cvt_width = if is_float { SimdWidth::SS } else { SimdWidth::SD };
-                        self.emit_insn(&Insn::cvt2sd_reg(true, cvt_width, 0, 0));
+                        let et = e.ty();
+                        if super::int32_model() && et.size() == 4 && Self::is_signed_int(&et) {
+                            self.emit_insn(&Insn::cvt2sd_reg_b32(true, cvt_width, 0, 0));
+                        } else {
+                            self.emit_insn(&Insn::cvt2sd_reg(true, cvt_width, 0, 0));
+                        }
                     }
                     let st_w = if is_float { SimdWidth::SS } else { SimdWidth::SD };
                     self.emit_insn(&Insn::simd_mov_mem(true, st_w, 0, rsp_slot as i32));

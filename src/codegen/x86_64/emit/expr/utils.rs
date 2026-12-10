@@ -947,10 +947,34 @@ impl Codegen {
             lt.size().max(rt.size())
         };
         let is_unsigned = !is_signed;
+        // `DCC_INT32`：4 字节整型的结果规范形态是「低 32 位是值、高 32 位为零」，
+        // 于是 `Add/Sub/And/Or/Xor` 不论符号性都用 32 位 ALU（写目的时硬件清零高
+        // 32 位）—— 旧模型只有无符号这么做，有符号走 64 位再补 `movsxd`。
+        let int32 = super::int32_model();
         let use_32bit = !is_cmp
             && !matches!(op, BinOp::Div | BinOp::Mod | BinOp::Mul | BinOp::Shl | BinOp::Shr)
             && op_size <= 4
-            && is_unsigned;
+            && (is_unsigned || int32);
+        // 8 字节消费者：把 4 字节有符号操作数**当场**符号扩展。旧模型靠「每个 int
+        // 值都已是 64 位符号扩展」直接参与 64 位运算；32 位模型下它只保证低 32 位，
+        // 这里就是那个唯一的宽化点（覆盖 `int + long`、`int < long`、`char* + int`
+        // 等混宽形状）。无符号操作数本就零扩展，不需要。
+        if int32 && op_size >= 8 && !matches!(op, BinOp::Shl | BinOp::Shr) {
+            use crate::codegen::shared::asm_operand::Width;
+            use crate::codegen::x86_64::emit::gas::{REG32 as GAS_REG32, REG64 as GAS_REG64};
+            for (reg, ty) in [(dst, lt), (src, rt)] {
+                if Self::is_signed_int(ty) && ty.size() <= 4 {
+                    let gas = format!(
+                        "movsxd {}, {}",
+                        GAS_REG32[(reg & 15) as usize],
+                        GAS_REG64[(reg & 15) as usize]
+                    );
+                    self.emit_insn(
+                        &Insn::mov_ext(true, Width::B32, Width::B64, reg, reg).with_gas(gas),
+                    );
+                }
+            }
+        }
         if !is_cmp && !matches!(op, BinOp::Div | BinOp::Mod | BinOp::Mul | BinOp::Shl | BinOp::Shr)
         {
             // REX 前缀与 opcode+ModRM 合并为单条 raw_with_gas,
@@ -1036,15 +1060,21 @@ impl Codegen {
                 self.emit_insn(&Insn::raw_with_gas(&bytes, &gas));
             },
             BinOp::Mul => {
-                // imul dst, src: 总是 B64 (REX.W=1). 走 ImulRm typed opcode 保带 GAS.
-                let insn =
-                    Insn::imul_rm_reg(crate::codegen::shared::asm_operand::Width::B64, dst, src);
-                use crate::codegen::x86_64::emit::gas::REG64 as GAS_REG64;
-                let gas = format!(
-                    "imul {}, {}",
-                    GAS_REG64[(src & 15) as usize],
-                    GAS_REG64[(dst & 15) as usize]
-                );
+                // imul dst, src: 4 字节在 `DCC_INT32` 下走 B32（写 32 位目的即清零
+                // 高半，正是新模型的规范形态）；其余仍是 B64（旧模型靠符号扩展）。
+                let w = if int32 && op_size <= 4 {
+                    crate::codegen::shared::asm_operand::Width::B32
+                } else {
+                    crate::codegen::shared::asm_operand::Width::B64
+                };
+                let insn = Insn::imul_rm_reg(w, dst, src);
+                use crate::codegen::x86_64::emit::gas::{REG32 as GAS_REG32, REG64 as GAS_REG64};
+                let (s, d) = if matches!(w, crate::codegen::shared::asm_operand::Width::B32) {
+                    (GAS_REG32[(src & 15) as usize], GAS_REG32[(dst & 15) as usize])
+                } else {
+                    (GAS_REG64[(src & 15) as usize], GAS_REG64[(dst & 15) as usize])
+                };
+                let gas = format!("imul {s}, {d}");
                 self.emit_insn(&insn.with_gas(gas));
             },
             BinOp::Div | BinOp::Mod => {
@@ -1052,6 +1082,25 @@ impl Codegen {
                 // 无符号: xor rdx,rdx (清零 rdx) + div
                 // 32位无符号运算前需零扩展操作数到64位
                 let op_size = lt.size().max(rt.size());
+                // `DCC_INT32`：4 字节有符号被除数/除数在进入 64 位 idiv 前先符号扩展
+                // —— 旧模型由「每个 int 值都已符号扩展」免费提供这一前提，新模型只
+                // 保证低 32 位，不补就会把 `-7 / 2` 当成 4294967289 / 2。
+                if int32 && op_size <= 4 && is_signed {
+                    use crate::codegen::shared::asm_operand::Width;
+                    use crate::codegen::x86_64::emit::gas::{
+                        REG32 as GAS_REG32, REG64 as GAS_REG64,
+                    };
+                    for reg in [dst, src] {
+                        let gas = format!(
+                            "movsxd {}, {}",
+                            GAS_REG32[(reg & 15) as usize],
+                            GAS_REG64[(reg & 15) as usize]
+                        );
+                        self.emit_insn(
+                            &Insn::mov_ext(true, Width::B32, Width::B64, reg, reg).with_gas(gas),
+                        );
+                    }
+                }
                 let need_zero_ext = !is_signed && op_size <= 4;
                 if src == 2 {
                     self.emit_insn(&Insn::new(
@@ -1228,10 +1277,19 @@ impl Codegen {
                 } else {
                     0xE8 // shr: 逻辑右移, 高位补 0
                 };
+                // `DCC_INT32`：4 字节结果用 32 位移位。64 位 `sar` 会把「高 32 位为零
+                // 但 bit31=1」的值当成正数（`(int)0x80000000 >> 4` 得 0x08000000 而不是
+                // 0xF8000000），所以算术右移必须按 32 位做。
+                let w32 = int32 && op_size <= 4;
                 if src == 1 {
                     // 移位量已在 cl; sub 为 0xE0/0xE8/0xF8, ModRM /n 字段在 bit[5:3].
                     let op_field = (sub >> 3) & 0x07;
-                    self.emit_insn(&Insn::shift_reg_cl_b64(op_field, dst));
+                    let insn = if w32 {
+                        Insn::shift_reg_cl_b32(op_field, dst)
+                    } else {
+                        Insn::shift_reg_cl_b64(op_field, dst)
+                    };
+                    self.emit_insn(&insn);
                 } else if dst == 1 {
                     // dst=rcx 且移位量在 src: xchg 后在 src 上移位, 再搬回 rcx
                     self.emit_insn(&Insn::xchg_reg(
@@ -1241,8 +1299,12 @@ impl Codegen {
                         false,
                     )); // xchg rcx, src
                     let op_field = (sub >> 3) & 0x07;
-                    self.emit_insn(&Insn::shift_reg_cl_b64(op_field, src)); // shl/shr src, cl
-                                                                            // mov rcx, src: 手写用 0x8B (mov r/m64, r64 反向), 非 0x89 形式; 保留 raw.
+                    let insn = if w32 {
+                        Insn::shift_reg_cl_b32(op_field, src)
+                    } else {
+                        Insn::shift_reg_cl_b64(op_field, src)
+                    };
+                    self.emit_insn(&insn); // shl/shr src, cl
                     let mut rex = 0x48u8;
                     if src >= 8 {
                         rex |= 0x41;
@@ -1257,7 +1319,12 @@ impl Codegen {
                     }
                     self.emit_insn(&Insn::raw_bytes(&[rex1, 0x8B, 0xC8 | (src & 7)])); // mov rcx, src
                     let op_field = (sub >> 3) & 0x07;
-                    self.emit_insn(&Insn::shift_reg_cl_b64(op_field, dst));
+                    let insn = if w32 {
+                        Insn::shift_reg_cl_b32(op_field, dst)
+                    } else {
+                        Insn::shift_reg_cl_b64(op_field, dst)
+                    };
+                    self.emit_insn(&insn);
                 }
             },
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::EqEq | BinOp::Ne => {

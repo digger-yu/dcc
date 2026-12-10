@@ -727,6 +727,7 @@ pub fn optimize_with_full_target(
             crate::facts::run_pass("loop_opt", module, &mut facts, |m| {
                 crate::loop_opt::run_with_target(m, level, has_vnni, vec_bits, x86_backend)
             });
+            dump_after_pass("loop_opt", module);
         }
     }
     if level >= 2 {
