@@ -75,26 +75,144 @@ should_skip() {
     return 1
 }
 
-# 用例自己声明的档位跳过：`{ dg-skip-if "…" { *-*-* } "-O1" "" }` 的语义是
-# 「当前编译选项匹配 "-O1" 时跳过」——这不是「为了让门禁变绿而加的条目」，而是
-# testsuite 的判据本身（execute/20030216-1.c 顶部写明「requires constant
-# propagation … only guaranteed at -O2 and higher. Do not run at -O1」）。
+# 用例自己声明的档位跳过：`{ dg-skip-if "…" { pdp11-*-* } "-O0" "" }` 的语义是
+# 「**target 条件成立**且当前编译选项匹配 "-O0" 时跳过」。两段判据缺一不可：
 #
-# 一条用例可能对多个档位分别声明跳过，而准备阶段只做一次 grep，所以这里一次返回
-# **全部**被点名的档位（空格分隔），由调用方与当前档位比对。只认选项段里带引号的
-# 完整档位 token：说明文字是整段一个 token，不会与 `-O1` 全等，因此不会被误算进来。
+#   * target 段 —— pdp11/bpf/avr/arm… 这些条件在 x86_64 宿主上根本不成立，GCC
+#     自己在 x86_64 上也会真跑这些用例。旧实现只抓选项段的引号 token，于是把
+#     `{ pdp11-*-* } { "-O0" }` 读成了「-O0 跳过」，白丢了几条本可 PASS 的覆盖。
+#   * 选项段 —— 只认完整档位 token（`-O0`…`-O3`）。`{ "*" }` 不折算成「所有档位」：
+#     `*` 必须配合 extra 段（如 `-Os`）才有意义，折算会误伤宿主上的正常档位。
+#
+# 一条用例可能有多条 dg-skip-if（20000804-1.c 就同时有 ia32 与 pdp11 两条），所以
+# 必须逐条配对判定，不能把整个文件的引号 token 混在一起。
+#
+# 返回值是该用例在**宿主**上被点名的档位（空格分隔），由调用方与当前档位比对。
+#
+# 逐条拆解 dg-skip-if：输出 `<target 段>\t<选项段>`。说明文字是第一条字符串，
+# target 是其后第一个配平的 {...}（pdp11 那几条把它拆成了三行，这里先并成一行），
+# 选项段是紧随其后的字符串或 {...}。awk 只做切分，判定留在 bash 里。
+read -r -d '' DG_SKIP_AWK <<'AWK' || true
+{ buf = buf $0 " " }
+END {
+    n = length(buf); pos = 1
+    while ((p = index(substr(buf, pos), "dg-skip-if")) > 0) {
+        i = pos + p - 1 + length("dg-skip-if")
+        while (i <= n && substr(buf, i, 1) ~ /[ \t]/) i++
+        if (substr(buf, i, 1) == "\"") {
+            i++
+            while (i <= n && substr(buf, i, 1) != "\"") i++
+            i++
+        }
+        while (i <= n && substr(buf, i, 1) ~ /[ \t]/) i++
+        tgt = ""
+        if (substr(buf, i, 1) == "{") {
+            d = 0; s0 = i
+            while (i <= n) {
+                c = substr(buf, i, 1)
+                if (c == "{") d++
+                else if (c == "}") { d--; if (d == 0) { i++; break } }
+                i++
+            }
+            tgt = substr(buf, s0, i - s0)
+        }
+        while (i <= n && substr(buf, i, 1) ~ /[ \t]/) i++
+        opt = ""
+        if (substr(buf, i, 1) == "\"") {
+            i++; s0 = i
+            while (i <= n && substr(buf, i, 1) != "\"") i++
+            opt = substr(buf, s0, i - s0); i++
+        } else if (substr(buf, i, 1) == "{") {
+            d = 0; s0 = i
+            while (i <= n) {
+                c = substr(buf, i, 1)
+                if (c == "{") d++
+                else if (c == "}") { d--; if (d == 0) { i++; break } }
+                i++
+            }
+            opt = substr(buf, s0, i - s0)
+        }
+        printf "%s\t%s\n", tgt, opt
+        pos = i
+        if (pos > n) break
+    }
+}
+AWK
+
+# 去掉括号/引号/空白，只看条件本身。
+dg_skip_cond() {
+    local c="$1"
+    c="${c//\{/}"
+    c="${c//\}/}"
+    c="${c//\"/}"
+    printf '%s' "${c//[[:space:]]/}"
+}
+
+# dg-skip-if 的 target 段是否落在本机（x86_64 宿主）上。认不出的条件按「成立」
+# 处理 —— 保守方向是多跳过、不会多跑出假红。
+dg_skip_target_hits_host() {
+    local c
+    c=$(dg_skip_cond "$1")
+    [[ -n "$c" ]] || return 0
+    case "$c" in
+        # 取反的宿主特性：dcc 在 x86_64 上都支持，条件不成立。
+        '!untyped_assembly'|'!size20plus'|'!int128'|'!int32plus'|'!ptr32plus')
+            return 1 ;;
+    esac
+    case "$c" in
+        # 点名了别的架构（含 dcc 的 mips/arm/riscv 交叉后端）：那是另一套汇编
+        # 产物，与宿主这一轮的档位无关。
+        *bpf*|*pdp11*|*avr*|*msp430*|*m68k*|*vax*|*epiphany*|*rl78*|*nvptx*|*hppa*|\
+        *powerpc*|*s390*|*ia64*|*sparc*|*alpha*|*loongarch*|*sh-*|*csky*|*h8300*|\
+        *arm*|*aarch64*|*mips*|*riscv*|*freestanding*)
+            return 1 ;;
+    esac
+    # `{ ia32 … }`：宿主是 x86_64，不是 ia32（`! ia32` 才成立）。
+    case "$c" in
+        *'!ia32'*) : ;;
+        *ia32*)    return 1 ;;
+    esac
+    # `{ ! { i?86-*-* x86_64-*-* } }`：取反的宿主条件。
+    case "$c" in
+        '!i?86'*|'!x86_64'*) return 1 ;;
+    esac
+    return 0
+}
+
+# dcc 已经追上、而 GCC 的 dg-skip-if 仍按保守判据点名的档位。这类条目不是 target
+# 条件，而是「GCC 在那个档位达不到用例要求」；dcc 实测达到了，所以该档照常跑，
+# 而不是记 skip。加条目必须附实测依据，不能只为把 skip 数字变小：
+#   - asmgoto-5.c  "no O0"：GCC -O0 编不出 asm goto 的输出重载；dcc -O0 编过
+#     （与 tests/integration/c_asm.rs 的 register-asm 用例同源）。
+#   - 20030216-1.c "requires higher optimization"：GCC 自 -O2 起才保证常量传播；
+#     dcc -O1 定义了 __OPTIMIZE__，且已把 `(int)one != 1` 折成假（否则 link_error
+#     未定义会链接失败），运行退出码 0。
+dg_skip_is_stale() {
+    case "$1" in
+        asmgoto-5.c|20030216-1.c) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 dg_skip_levels() {
     local src="$1"
-    local tokens="" t lv out=""
-    while IFS= read -r t; do
-        tokens="$tokens $t"
-    done < <(grep -F 'dg-skip-if' "$src" 2>/dev/null | grep -oP '"\K[^"]+' || true)
-    [[ -n "$tokens" ]] || return 0
-    for lv in "${LEVELS_ARR[@]}"; do
-        if [[ " $tokens " == *" -O$lv "* ]]; then
-            out="$out $lv"
-        fi
-    done
+    local tgt opt lv out=""
+    [[ -f "$src" ]] || return 0
+    dg_skip_is_stale "${src##*/}" && return 0
+
+    while IFS=$'\t' read -r tgt opt; do
+        [[ -n "$opt" ]] || continue
+        dg_skip_target_hits_host "$tgt" || continue
+        opt="${opt//\{/}"
+        opt="${opt//\}/}"
+        opt="${opt//\"/}"
+        for lv in "${LEVELS_ARR[@]}"; do
+            # 只认完整 token，避免 -O2 被 -O20 之类误命中。
+            if [[ " $opt " == *" -O$lv "* ]]; then
+                out="$out $lv"
+            fi
+        done
+    done < <(awk "$DG_SKIP_AWK" "$src" 2>/dev/null)
     echo "${out# }"
 }
 

@@ -337,9 +337,17 @@ and none is unattributed (`CF-UNKNOWN 0`).
 The other repository gates on this commit: `cargo test --release` passes (4145 unit +
 1897 integration tests, 0 failed), `--test disasm_snapshot` and `--test integration opt`
 (26 cases) pass, and the torture gate reports `pass=14863 fail=0 skip=5` across
-`-O0`…`-O3`. The REX hygiene gate reports 2 violations (`d795_tls_local_exec.c`, a
-`%fs:` TLS access at `-O0`/`-O2`); the baseline binary reports the identical two, so
-they are pre-existing and unrelated to this change.
+`-O0`…`-O3`. Those five skips were not compiler failures but harness bookkeeping:
+`scripts/torture_test.sh` read every `dg-skip-if` line as a level skip and ignored the
+target clause, so `{ pdp11-*-* } { "-O0" }` counted as "skip at -O0" on x86_64, and two
+cases whose premise dcc already meets (`asmgoto-5.c` asm-goto output reloads at `-O0`,
+`20030216-1.c` constant propagation at `-O1`) were skipped on gcc's conservative
+wording alone. The harness now pairs the target and option clauses per directive and
+runs those cases; the same suite and binary report `pass=14868 fail=0 skip=0 na=0`,
+with no case added to or removed from `tests/skip/torture_skip.txt`. The REX hygiene
+gate reports 2 violations (`d795_tls_local_exec.c`, a `%fs:` TLS access at
+`-O0`/`-O2`); the baseline binary reports the identical two, so they are pre-existing
+and unrelated to this change.
 
 ## 5. Performance: dcc vs gcc at all four levels
 
