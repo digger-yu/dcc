@@ -27,7 +27,7 @@
 #   ARMSPEC="pad64:DCC_HANDLER_PAD=64 take1:DCC_TAKEN_PAD=1 ..." 覆盖默认臂组
 #   OUTDIR=/tmp/meta_gate  RAW=/tmp/meta_gate.raw
 # 口径：计时与判据全部走 scripts/ab_pair.sh（轮内配对 + median + 95%CI + 符号检验），
-# 本脚本不自己 best-of-N。绑核沿用 CPU=3（与 bench_lua_sqlite.sh 历史数据同口径）。
+# 本脚本不自己 best-of-N。绑核沿用 CPU=3（与 bench_lua.sh 历史数据同口径）。
 set -o pipefail
 set -u
 
@@ -69,7 +69,7 @@ build_arm() { # $1=dst $2=env 串（可空）
         && env $envs "$DCC" -O2 -o /tmp/meta_sq_shell shell.c sqlite3.o -lm >/dev/null 2>&1 ) || return 1
     cp /tmp/meta_sq_shell "$dst" || return 1
   else
-    [ -f "$LUA_SRC/src/lua" ] || die "先跑一次 scripts/bench_lua_sqlite.sh 或手工 make posix 建立基线"
+    [ -f "$LUA_SRC/src/lua" ] || die "先跑一次 scripts/bench_lua.sh 或手工 make posix 建立基线"
     ( cd "$LUA_SRC/src" && env $envs "$DCC" -O2 -std=gnu99 -DLUA_USE_POSIX -c -o lvm.o lvm.c >/dev/null 2>&1 \
         && make posix CC="$DCC" MYCFLAGS="-std=gnu99 -O2" AR="ar rcu" RANLIB=ranlib >/dev/null 2>&1 ) || return 1
     cp "$LUA_SRC/src/lua" "$dst" || return 1
@@ -109,13 +109,13 @@ for spec in $ARMSPEC; do
 done
 
 # 同场配对计时：base 是下标 0，gcc 作为漂移协变量一起跑
-GCC="${GCC:-/tmp/bench_lua_sqlite.txt.artifacts/lua_gcc_O2}"
+GCC="${GCC:-/tmp/bench_lua.txt.artifacts/lua_ref_O2}"
 ARG_LUA=/tmp/fib.lua
 [ -f "$ARG_LUA" ] || { printf 'local function fib(n) if n<2 then return n end return fib(n-1)+fib(n-2) end print(fib(32))\n' > "$ARG_LUA"; }
 if [ "$MODE" = sqlite ]; then
-  # sqlite 模式的 ARG 是经 stdin 喂给 shell 的 SQL 文件（沿用 bench_lua_sqlite.sh 的那一份）
+  # sqlite 模式的 ARG 是经 stdin 喂给 shell 的 SQL 文件（自备；基准已改用 speedtest1，不再生成 SQL 负载）
   RUNARG="${SQLARG:-/tmp/bench_sql.sql}"
-  [ -f "$RUNARG" ] || die "MODE=sqlite 需要 SQLARG=<sql 文件>（先用 scripts/bench_lua_sqlite.sh 生成）"
+  [ -f "$RUNARG" ] || die "MODE=sqlite 需要 SQLARG=<sql 文件>（自备一个只读负载即可）"
 else
   RUNARG="$ARG_LUA"
 fi

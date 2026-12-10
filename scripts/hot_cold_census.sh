@@ -22,7 +22,7 @@
 # 用法:
 #   bash scripts/hot_cold_census.sh <binary> <sym> [表符号正则]
 #   例: bash scripts/hot_cold_census.sh /root/lua-5.5.1/src/lvm.o luaV_execute
-#       bash scripts/hot_cold_census.sh /tmp/bench_lua_sqlite.txt.artifacts/lua_gcc_O2 luaV_execute
+#       bash scripts/hot_cold_census.sh /tmp/bench_lua.txt.artifacts/lua_ref_O2 luaV_execute
 # 环境:
 #   NAMES=<文件>  每行一个区间名（与表项同序）；缺省只报序号
 #   TOP=<n>       臂明细列出的条数（默认 12，按条数降序）

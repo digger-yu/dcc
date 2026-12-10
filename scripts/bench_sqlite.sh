@@ -1,29 +1,38 @@
 #!/bin/bash
 # scripts/bench_sqlite.sh — SQLite amalgamation 的 gcc vs dcc 基准（编译期 + 运行时）
 #
-# 来源: /root/compare-claude-compiler/scripts/benchmark_sqlite.sh (V2) 的负载与相位,
-# 适配成 dcc 可跑的形态, 口径与本仓 bench_vs_gcc.sh 一致（交错轮转 + 中位数）。
+# 这是 SQLite 侧**唯一**的基准脚本，两份报告共用它的输出：
+#   * 编译期中位数 / 峰值 RSS → `docs/dcc-gcc-bench-report.md` 第 7 节（`make bench-report` 渲染）
+#   * 运行时 speedtest1 墙钟 / Verification Hash → `docs/dcc-sqlite-build-verify-report.md` 第 5 节
 #
-# 与上游脚本的两处必要差异, 每一处都有理由:
+# 三个相位，8 配置（gcc/dcc × O0..O3）交错轮转取中位数：
+#   1. 编译期: `sqlite3.c + shell.c` 单命令直编，记墙钟与峰值 RSS。
+#   2. 运行时: 上游 `test/speedtest1.c`（`--verify --testset main,cte,orm,fp`）best-of-rounds。
+#   3. 正确性: 比 `Verification Hash`（全部查询结果的内容哈希），跨档与跨编译器都必须同号。
 #
-# 1) 两个 `hex(randomblob(...))` 换成确定性表达式。随机列会进结果集, 让「输出逐字节
-#    相等」这个判据永远失败; 只改这两处, 其余 SQL 与原版 V2 完全相同。
+# 为什么运行时用 speedtest1 而不是自写 SQL：自写 10 段 SQL 只有「输出 MD5 相同」这一个
+# 判据，覆盖的是同样的建表/聚合/排序几条链；speedtest1 是 SQLite 官方性能工具，自带
+# `--verify` 校验步骤与内容哈希，既是更强的正确性判据，也是上游可复现的负载。
+# （历史上本脚本曾有第二种驱动 `bench_sqlite_st1.sh`，两者运行时测量重叠约六成，
+#  已合并到这里；`git log` 可查拆分与合并的完整理由。）
 #
-# 2) 计时用 bash 内建 time + 交错轮转, 不依赖 /usr/bin/time（本机没装, 上游脚本的
-#    `/usr/bin/time -v` 在这里会直接报错）。峰值 RSS 用 /proc/<pid>/status 的 VmHWM
-#    轮询采样（VmHWM 是单调高水位, 粗采样也能抓到峰值）。
+# 与上游 benchmark_sqlite.sh (V2) 的必要差异：
+#   1) 计时用 bash 内建 time + 交错轮转，不依赖 /usr/bin/time（本机没装，上游的
+#      `/usr/bin/time -v` 会直接报错）。峰值 RSS 用 /proc/<pid>/status 的 VmHWM 轮询采样
+#      （VmHWM 是单调高水位，粗采样也能抓到峰值）。
+#   2) 运行时样本是**一次** speedtest1 执行（约 4–9 s），不再像旧自写负载那样一个样本
+#      连跑 6 次短程；中位数直接取各轮单次执行的时间。
 #
-# 历史上还有第三处差异 —— 需要给两个编译器都加 `-Wno-incompatible-pointer-types`:
-# dcc 曾把「经函数指针成员调用、且该指针返回函数指针」的表达式类型取成被调者自身的
-# 签名（`struct V { void (*(*xDlSym)(struct V*, void*, const char*))(void); };` 的
-# `return p->xDlSym(p,h,s);` 被误判 E1207, sqlite3.c:27932 因此编不过）。该缺陷已在
-# parser 的字段声明符里修掉（外层后缀必须落在**返回类型**上, 不能当成形参表），现在
-# 两个编译器都不带任何额外开关, 产物 SQL 输出仍与 gcc 逐字节一致（每轮校验）。
+# 历史上还需要给两个编译器都加 `-Wno-incompatible-pointer-types`：dcc 曾把「经函数
+# 指针成员调用、且该指针返回函数指针」的表达式类型取成被调者自身的签名（`sqlite3.c`
+# 里 `return pVfs->xDlSym(...)` 因此被判 E1207）。该缺陷已在 parser 的字段声明符里修掉，
+# 现在两个编译器都不带任何额外开关，产物 SQL 输出仍与 gcc 逐字节一致。
 #
 # 用法:
 #   SQLITE_DIR=/root/sqlite-src-3540100 bash scripts/bench_sqlite.sh
 #   PIN_CPU=2 bash scripts/bench_sqlite.sh          # 宿主有降频时务必绑核
 #   COMPILE_ROUNDS=3 RUN_ROUNDS=5 bash scripts/bench_sqlite.sh
+#   需要 rtree testset 时: ST1_TESTSETS=main,cte,orm,fp,rtree ST1_TIMEOUT=1800
 # 产出: bench-results/sqlite/（summary tsv、正确性 hash、各配置原始输出）
 set -o pipefail
 
@@ -37,7 +46,6 @@ SQLITE_URL=${SQLITE_URL:-https://www.sqlite.org/2024/sqlite-amalgamation-3460000
 
 COMPILE_ROUNDS=${COMPILE_ROUNDS:-3}
 RUN_ROUNDS=${RUN_ROUNDS:-5}
-RUN_REPEAT=${RUN_REPEAT:-6}
 PIN_CPU=${PIN_CPU:-}
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -79,84 +87,21 @@ SQLITE_VER=${SQLITE_VER:-unknown}
 
 mkdir -p "$OUT"/{logs,raw} || die "无法创建 $OUT"
 
-# --- 负载 SQL（上游 V2 的相位, 加两处确定性替换） ---------------------------
-SQL_FILE=$OUT/sqlite_workload.sql
-cat > "$SQL_FILE" << 'SQLEOF'
-.timer on
-
--- === PHASE 1: Table creation and bulk insert ===
-CREATE TABLE test1(a INTEGER PRIMARY KEY, b TEXT, c REAL, d INTEGER);
-BEGIN;
-WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM cnt WHERE x<100000)
-INSERT INTO test1 SELECT x, 'text_value_' || x, x * 1.5, x % 1000 FROM cnt;
-COMMIT;
-
--- === PHASE 2: Aggregation queries (CPU-intensive) ===
-SELECT COUNT(*), SUM(c), AVG(c), MIN(c), MAX(c) FROM test1;
-SELECT d, COUNT(*), AVG(c) FROM test1 GROUP BY d ORDER BY COUNT(*) DESC LIMIT 20;
-SELECT d, SUM(c), AVG(a) FROM test1 GROUP BY d HAVING SUM(c) > 10000;
-
--- === PHASE 3: Sorting (CPU-intensive) ===
-SELECT a, b, c FROM test1 ORDER BY c DESC LIMIT 100;
-SELECT a, b, c FROM test1 ORDER BY b LIMIT 100;
-SELECT a, b FROM test1 ORDER BY c ASC, a DESC LIMIT 100;
-
--- === PHASE 4: Index creation and indexed queries ===
-CREATE INDEX idx_test1_b ON test1(b);
-CREATE INDEX idx_test1_c ON test1(c);
-CREATE INDEX idx_test1_d ON test1(d);
-
-SELECT COUNT(*) FROM test1 WHERE b LIKE 'text_value_5%';
-SELECT * FROM test1 WHERE c BETWEEN 1000.0 AND 2000.0 LIMIT 10;
-SELECT * FROM test1 WHERE d = 500;
-
--- === PHASE 5: Join tests (CPU-intensive) ===
-CREATE TABLE test2 AS SELECT a, 'copy_' || b as b2, c * 2 as c2 FROM test1 WHERE a % 10 = 0;
-SELECT COUNT(*) FROM test1 INNER JOIN test2 ON test1.a = test2.a;
-SELECT t1.a, t1.b, t2.b2 FROM test1 t1 JOIN test2 t2 ON t1.a = t2.a WHERE t1.c > 50000 LIMIT 20;
-
--- === PHASE 6: Subquery tests ===
-SELECT COUNT(*) FROM test1 WHERE a IN (SELECT a FROM test2);
-SELECT * FROM test1 WHERE c > (SELECT AVG(c2) FROM test2) LIMIT 10;
-SELECT a, b, c FROM test1 WHERE a NOT IN (SELECT a FROM test2) AND d < 100 LIMIT 10;
-
--- === PHASE 7: Update and Delete (write performance) ===
-BEGIN;
-UPDATE test1 SET c = c * 2 WHERE a % 3 = 0;
-COMMIT;
-
-BEGIN;
-UPDATE test1 SET b = 'updated_' || b WHERE d < 50;
-COMMIT;
-
-BEGIN;
-DELETE FROM test1 WHERE a % 7 = 0;
-COMMIT;
-
-SELECT COUNT(*) FROM test1;
-
--- === PHASE 8: Aggregate computation ===
-SELECT d % 100 as bucket, COUNT(*), SUM(c), AVG(c), MIN(a), MAX(a)
-FROM test1 GROUP BY d % 100 ORDER BY SUM(c) DESC LIMIT 20;
-
--- === PHASE 9: Re-insert and more computation ===
--- 上游是 hex(randomblob(8))：随机值会进结果集，无法逐字节比对，改成确定性表达式
-CREATE TABLE test3(id INTEGER PRIMARY KEY, val TEXT, num REAL);
-BEGIN;
-WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM cnt WHERE x<50000)
-INSERT INTO test3 SELECT x, printf('%016x', x*7919), (x * 7 % 1000) * 0.01 FROM cnt;
-COMMIT;
-
-SELECT t1.a, t3.val FROM test1 t1 JOIN test3 t3 ON (t1.a % 50000 + 1) = t3.id LIMIT 100;
-SELECT num, COUNT(*) FROM test3 GROUP BY CAST(num * 10 AS INTEGER) ORDER BY COUNT(*) DESC LIMIT 20;
-
--- === PHASE 10: Cleanup ===
-DROP TABLE test2;
-DROP TABLE test3;
-DROP TABLE test1;
-
-.quit
-SQLEOF
+# --- 负载: 上游 speedtest1 ---------------------------------------------------
+# 驱动来自源码树的 test/ 目录；amalgamation-only 包里没有它。
+ST1_SRC=${ST1_SRC:-$SQLITE_DIR/test/speedtest1.c}
+[ -f "$ST1_SRC" ] || die "缺上游驱动 $ST1_SRC（需要完整源码树；只有一条 .c 的 amalgamation 包里没有 test/）"
+# 与 check_sqlite_verify.sh 同一套开关：RTREE 供 rtree testset，THREADSAFE=1 是上游默认，
+# MATH_FUNCTIONS 供 speedtest1 的部分表达式。
+ST1_DEFS=(-DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_RTREE -DSQLITE_THREADSAFE=1)
+# 默认 testset 的剔除理由与 check_sqlite_verify.sh 同一份实测：
+#   * `rtree` 配 `--verify` 的第 111 步（复查 20000 次 intersect）连 gcc 参照也跑不完
+#     （两个二进制同过 150 s 未返回，rc=124）⇒ 留在默认集里会让基准无界挂起；
+#   * `json` / `star` 只出空哈希 ⇒ 没有内容判据。
+# 需要 rtree 时显式 ST1_TESTSETS=main,cte,orm,fp,rtree ST1_TIMEOUT=1800 拉开。
+ST1_TESTSETS=${ST1_TESTSETS:-main,cte,orm,fp}
+ST1_TIMEOUT=${ST1_TIMEOUT:-300}
+ST1_ARGS=(--verify --testset "$ST1_TESTSETS" --memdb :memory:)
 
 # --- 配置 -------------------------------------------------------------------
 # 四档全测：每个编译器各 O0..O3（与 bench_vs_gcc.sh 同口径）。
@@ -171,14 +116,6 @@ COMMON_FLAGS=()
 LINK_LIBS=(-lpthread -ldl -lm)
 
 TIMEFORMAT='%R %U %S'
-
-time_run() {
-    local out real user sys
-    out=$( { time "$@" > /dev/null 2>&1; } 2>&1 )
-    read -r real user sys <<< "$out"
-    [ -n "$real" ] || { echo "0.0 0.0 0.0"; return; }
-    awk -v r="$real" -v u="$user" -v s="$sys" 'BEGIN { printf "%.1f %.1f %.1f\n", r*1000, u*1000, s*1000 }'
-}
 
 # 上面那种「后台跑 + 轮询」拿不到精确墙钟，改用：前台计时 + 后台采样。
 # 采样器读 /proc/<pid>/status，不计入被测进程自身开销。
@@ -234,20 +171,52 @@ for ((r = 0; r < COMPILE_ROUNDS; r++)); do
 done
 
 # --- 运行时基准 -------------------------------------------------------------
-echo "== 运行时基准: ${NCONF} 配置 x ${RUN_ROUNDS} 轮 (每样本 ${RUN_REPEAT} 次执行) =="
+echo "== 运行时基准: ${NCONF} 配置 x ${RUN_ROUNDS} 轮 (每样本 1 次 speedtest1 执行) =="
 RUN_TSV=$OUT/run_samples.tsv
 : > "$RUN_TSV"
+mkdir -p "$OUT/bin-st1" "$OUT/obj"
 
-sql_loop() { # bin rawfile
-    local bin=$1 raw=$2 i
-    for ((i = 0; i < RUN_REPEAT; i++)); do
-        "$bin" :memory: < "$SQL_FILE" > "$raw" 2>&1
-    done
+# speedtest1 是独立程序（链接 test/speedtest1.c），与编译期相位的 shell.c 产物不同：
+# 那个相位只量「编译 sqlite3.c + shell.c」，这里量「编译后跑上游负载」。
+build_st1() { # $1=idx  $2=name
+    local idx=$1 name=$2 od="$OUT/obj/$name"
+    mkdir -p "$od"
+    ( cd "$SQLITE_DIR" && exec "${UNPIN_CMD[@]}" "${CONFIG_CC[$idx]}" "${CONFIG_FLAGS[$idx]}" \
+        "${ST1_DEFS[@]}" -I. -c sqlite3.c -o "$od/sqlite3.o" ) \
+        > "$OUT/logs/st1-core-$name.log" 2>&1 || return 1
+    ( cd "$SQLITE_DIR" && exec "${UNPIN_CMD[@]}" "${CONFIG_CC[$idx]}" "${CONFIG_FLAGS[$idx]}" \
+        "${ST1_DEFS[@]}" -I. -c test/speedtest1.c -o "$od/speedtest1.o" ) \
+        > "$OUT/logs/st1-driver-$name.log" 2>&1 || return 1
+    gcc -no-pie -o "$OUT/bin-st1/$name" "$od"/*.o "${LINK_LIBS[@]}" \
+        > "$OUT/logs/st1-link-$name.log" 2>&1
 }
 
-# 预热
+st1_hash() { grep -oE 'Verification Hash: [0-9]+ [0-9a-f]+' "$1" 2>/dev/null | tail -1 | awk '{print $3, $4}'; }
+
+st1_run_to() { # $1=bin $2=outfile ⇒ 墙钟/用户态 ms；输出落 $2
+    local bin=$1 dest=$2
+    local out real user sys rc
+    out=$( { time timeout "$ST1_TIMEOUT" "$bin" "${ST1_ARGS[@]}" > "$dest" 2>"$dest.err"; } 2>&1 )
+    rc=$?
+    read -r real user sys <<< "$out"
+    if [ "$rc" -ne 0 ]; then
+        echo "error: $(basename "$bin") rc=$rc $(head -1 "$dest.err" 2>/dev/null)" >&2
+        return 1
+    fi
+    awk -v r="$real" -v u="$user" 'BEGIN { printf "%.1f %.1f\n", r*1000, u*1000 }'
+}
+
+# 逐配置建一次 speedtest1（构建失败即红，不给失败产物计时）
 for ((i = 0; i < NCONF; i++)); do
-    sql_loop "$OUT/bin/${CONFIG_NAMES[$i]}" /dev/null > /dev/null 2>&1
+    name=${CONFIG_NAMES[$i]}
+    echo "  构建 speedtest1: $name"
+    build_st1 "$i" "$name" || die "speedtest1 构建失败: $name（见 $OUT/logs/st1-*-$name.log）"
+done
+
+# 预热：每配置跑一次，输出丢弃
+for ((i = 0; i < NCONF; i++)); do
+    name=${CONFIG_NAMES[$i]}
+    timeout "$ST1_TIMEOUT" "$OUT/bin-st1/$name" "${ST1_ARGS[@]}" > /dev/null 2>&1 || true
 done
 
 for ((r = 0; r < RUN_ROUNDS; r++)); do
@@ -255,29 +224,35 @@ for ((r = 0; r < RUN_ROUNDS; r++)); do
         idx=$(( (r + j) % NCONF ))
         name=${CONFIG_NAMES[$idx]}
         raw="$OUT/raw/${name}.txt"
-        read -r real user _sys <<< "$(time_run sql_loop "$OUT/bin/$name" "$raw")"
+        read -r real user <<< "$(st1_run_to "$OUT/bin-st1/$name" "$raw")" \
+            || die "speedtest1 运行失败: $name（round $r）"
         printf '%s\t%s\t%s\n' "$name" "$real" "$user" >> "$RUN_TSV"
+        # 哈希取最后一轮：每个 --verify 运行都会打印同一份内容哈希。
+        cp -f "$raw" "$OUT/raw/${name}.last.txt"
     done
 done
 
-# --- 正确性：去掉 .timer 的计时行后逐字节比对 -------------------------------
-echo "== 正确性 (stdout 去计时行后 MD5) =="
+# --- 正确性：Verification Hash 必须与 gcc-O0 同号 ---------------------------
+# --verify 的哈希覆盖全部查询结果；跨档也必须同号（-O3 只该改速度，改了结果就是误编译）。
+echo "== 正确性 (speedtest1 Verification Hash) =="
 CORR=$OUT/correctness.txt
 : > "$CORR"
-declare -A HASH
+declare -A VHASH
 for ((i = 0; i < NCONF; i++)); do
     name=${CONFIG_NAMES[$i]}
-    grep -vE '^(Run Time|CPU Time):' "$OUT/raw/$name.txt" > "$OUT/raw/${name}.filtered.txt"
-    HASH[$name]=$(md5sum "$OUT/raw/${name}.filtered.txt" | cut -d' ' -f1)
-    printf '%-8s %s\n' "$name" "${HASH[$name]}" >> "$CORR"
+    VHASH[$name]=$(st1_hash "$OUT/raw/${name}.last.txt")
+    printf '%-8s %s\n' "$name" "${VHASH[$name]:-nohash}" >> "$CORR"
 done
 
 STATUS=PASS
-for ((i = 1; i < NCONF; i++)); do
-    [ "${HASH[${CONFIG_NAMES[$i]}]}" = "${HASH[gcc-O0]}" ] || STATUS=FAIL
+BASE_HASH=${VHASH[gcc-O0]}
+[ -n "$BASE_HASH" ] || STATUS=FAIL
+for ((i = 0; i < NCONF; i++)); do
+    name=${CONFIG_NAMES[$i]}
+    [ "${VHASH[$name]}" = "$BASE_HASH" ] || STATUS=FAIL
 done
 echo "status: $STATUS" >> "$CORR"
-echo "  status: $STATUS"
+echo "  status: $STATUS (baseline gcc-O0 hash: ${BASE_HASH:-nohash})"
 
 # --- 汇总（中位数；RSS 取各轮最大） ----------------------------------------
 summarize_compile() {
@@ -300,13 +275,13 @@ summarize_run() {
     : > "$dst"
     for name in "${CONFIG_NAMES[@]}"; do
         awk -F'\t' -v n="$name" '$1==n' "$src" | sort -t$'\t' -k2,2g | \
-            awk -F'\t' -v n="$name" -v rep="$RUN_REPEAT" '
+            awk -F'\t' -v n="$name" '
                 { v[NR]=$2; u[NR]=$3 }
                 END{
                     if (NR == 0) exit
                     if (NR % 2) med=v[(NR+1)/2]; else med=(v[NR/2]+v[NR/2+1])/2
                     if (NR % 2) umed=u[(NR+1)/2]; else umed=(u[NR/2]+u[NR/2+1])/2
-                    printf "%s\t%.1f\t%.1f\t%.1f\t%.1f\n", n, med/rep, v[1]/rep, v[NR]/rep, umed/rep
+                    printf "%s\t%.1f\t%.1f\t%.1f\t%.1f\n", n, med, v[1], v[NR], umed
                 }' >> "$dst"
     done
 }
@@ -328,7 +303,10 @@ summarize_run "$RUN_TSV" "$OUT/run_summary.tsv"
     echo "common_flags=${COMMON_FLAGS[*]}"
     echo "compile_rounds=$COMPILE_ROUNDS"
     echo "run_rounds=$RUN_ROUNDS"
-    echo "run_repeat=$RUN_REPEAT"
+    echo "run_repeat=1"
+    echo "st1_testset=$ST1_TESTSETS"
+    echo "st1_timeout=$ST1_TIMEOUT"
+    echo "st1_baseline_hash=${BASE_HASH:-nohash}"
     echo "pin_cpu=${PIN_CPU:-none}"
     echo "status=$STATUS"
     echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -340,9 +318,10 @@ while IFS=$'\t' read -r name med min max rss; do
     printf '  %-8s median=%7s ms  min=%7s  max=%7s  peak_rss=%8s KB\n' "$name" "$med" "$min" "$max" "$rss"
 done < "$OUT/compile_summary.tsv"
 
-echo "== 运行时（单次执行，ms）=="
+echo "== 运行时（speedtest1 --verify，单次执行，ms；testset=$ST1_TESTSETS）=="
 while IFS=$'\t' read -r name med min max umed; do
-    printf '  %-8s median=%8s ms  min=%8s  max=%8s  user=%8s\n' "$name" "$med" "$min" "$max" "$umed"
+    printf '  %-8s median=%8s ms  min=%8s  max=%8s  user=%8s  hash=%s\n' \
+        "$name" "$med" "$min" "$max" "$umed" "${VHASH[$name]:-nohash}"
 done < "$OUT/run_summary.tsv"
 
 echo ""

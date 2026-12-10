@@ -345,9 +345,10 @@ mkdir -p "$(dirname "$OUT")"
         echo "\`shell.c\` $(sed -n 's/^shell_lines=//p' "$sq_meta" 2>/dev/null | head -1) 行，同一份源码），"
         echo "编译样本 $sqcr 轮、运行样本 $sqrr 轮（每轮每配置各一次，轮转顺序）。"
         if [ -n "$sqflags" ]; then
-            echo "共同开关：\`$sqflags\`。"
+            echo "编译期共同开关：\`$sqflags\`。"
         else
-            echo "两个编译器都不带额外开关。"
+            echo "编译期两个编译器都不带额外开关；运行时 speedtest1 两侧同用"
+            echo "\`-DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_RTREE -DSQLITE_THREADSAFE=1\`。"
         fi
         echo ""
         echo "| 配置 | 编译中位数 (ms) | 编译峰值 RSS (MB) | 单次执行 (ms) | 最小 (ms) | 最大 (ms) |"
@@ -362,10 +363,11 @@ mkdir -p "$(dirname "$OUT")"
         echo ""
 
         if [ -f "$RESULTS_DIR/sqlite/correctness.txt" ]; then
+            sqts=$(sed -n 's/^st1_testset=//p' "$sq_meta" 2>/dev/null | head -1)
             if grep -q "^status: PASS" "$RESULTS_DIR/sqlite/correctness.txt"; then
-                echo "✅ SQLite 负载输出一致：八个配置（两编译器 × O0/O1/O2/O3）跑同一份 SQL，去掉 \`.timer\` 计时行后 MD5 相同。"
+                echo "✅ SQLite 负载输出一致：八个配置（两编译器 × O0/O1/O2/O3）跑上游 speedtest1（testset \`${sqts:-main,cte,orm,fp}\`，\`--verify\`），Verification Hash 全部同号。"
             else
-                echo "❌ SQLite 负载输出不一致，运行时间不可用于结论。"
+                echo "❌ SQLite 负载输出不一致（Verification Hash 不同号），运行时间不可用于结论。"
             fi
             echo ""
         fi

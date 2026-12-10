@@ -18,7 +18,7 @@
 #     BASE=0 bash scripts/ab_pair.sh [lua|sqlite]
 #     BASE=0   基准臂的下标（默认 0；其余臂都与它配对比值）
 #     ARG      lua 模式传 .lua 文件；sqlite 模式是 SQL 文件经 stdin 喂给 shell
-#     CPU      绑核（默认 3，与 bench_lua_sqlite.sh 的历史数据同口径）
+#     CPU      绑核（默认 3，与 bench_lua.sh 的历史数据同口径）
 #     R        轮数（默认 15；判 3% 以下的效应要 25 轮以上）
 #   例: ARMS="gcc=/tmp/lua_gcc base=/tmp/lua_def cand=/tmp/lua_new" \
 #       ARG=/tmp/fib.lua R=15 bash scripts/ab_pair.sh lua

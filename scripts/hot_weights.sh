@@ -61,7 +61,7 @@ command -v objdump >/dev/null || die "objdump 不在 PATH"
 
 mkdir -p "$HW" || die "无法创建 $HW"
 
-# 工作负载：与 scripts/bench_lua_sqlite.sh / check_sqlite_verify.sh 同一口径
+# 工作负载：与 scripts/bench_sqlite.sh / check_sqlite_verify.sh 同一口径
 # SQLite 侧用上游 speedtest1（`--verify --testset …`），不再用自写的 20 万行 SQL：
 # 自写负载只能量到「插入+排序」那几条链，而权重必须对应被计时的那段程序（阶段 6
 # E/P 两个量都是按这份频率算的）。可用 S1_ARGS 改 testset。

@@ -138,9 +138,9 @@
 | `bench_phase_e.sh` | 阶段 E 性能冒烟：mmap + 分块 codegen + `-O2`（`docs/support_features.md` 登记） |
 | `optimize_baseline.sh` | 各优化档位产物基线采集（手工） |
 | `performance_benchmark.sh` | 快速编译耗时基准（手工，完整基准见 `bench_phase_e.sh`） |
-| `bench_lua_sqlite.sh` | Lua 5.5.1 / SQLite **运行时**性能对比基准（手工）：四档 dcc vs gcc，含功能正确性判据（`docs/dcc-lua-build-verify-report.md` / `docs/dcc-sqlite-build-verify-report.md` 的数据来源）。SQLite 负载已改为**上游 speedtest1**（`--verify --testset main,cte,orm,fp`）——除计时外还比 `Verification Hash`（全部查询结果的内容哈希），跨档也必须同号；以前的自写 20 万行 SQL 只能计时、不能当正确性判据。默认 testset 不含 `rtree`：`--verify` 下第 111 步连 gcc 参照也跑不完（实测两个二进制同过 150 s 未返回）；`json`/`star` 只出空哈希，同样不进默认集 |
+| `bench_lua.sh` | Lua 5.5.1 **运行时**性能对比基准（手工）：四档 dcc vs gcc 构建 + `luafull.lua` 功能正确性判据 + `fib(32)` best-of-N 计时（`docs/dcc-lua-build-verify-report.md` 的数据来源）。每档先 `make clean`——`make` 不跟踪 CFLAGS，只删二进制会复用上一档 `.o` |
+| `bench_sqlite.sh` | SQLite amalgamation 基准（`make bench-sqlite`）：`sqlite3.c`+`shell.c` 的**8 配置（gcc/dcc × O0..O3）**编译墙钟 / 峰值 RSS（轮询 `VmHWM`），加**上游 speedtest1**（`--verify --testset main,cte,orm,fp`）运行时墙钟与 `Verification Hash`（全部查询结果的内容哈希，跨档也必须同号）。SQLite 侧**唯一**的基准脚本：编译期数据喂 `docs/dcc-gcc-bench-report.md` 第 7 节，运行时/哈希喂 `docs/dcc-sqlite-build-verify-report.md`。不带任何额外开关（历史上那枚 `-Wno-incompatible-pointer-types` 是绕 dcc 的 E1207 误报——字段声明符把外层 `(params)` 接到了错误的层级，现已修）。默认 testset 不含 `rtree`：`--verify` 下第 111 步连 gcc 参照也跑不完（实测两个二进制同过 150 s 未返回）；`json`/`star` 只出空哈希，同样不进默认集 |
 | `bench_vs_gcc.sh` | gcc vs dcc 全流程基准（`make bench`）：图灵机 bb5 负载的运行时、单 TU 编译期、体积与静态汇编规模。**8 配置（gcc/dcc × O0..O3）**，每轮把全部配置各跑一次并**轮转顺序**再取中位数——串行计时会把宿主降频整段算到先跑的配置头上（实测同一二进制单次运行能差 2x）。正确性 oracle 固定是 `*_gcc-O0`。绑核只作用于运行时，编译阶段还原满核（dcc 是多线程编译器，绑单核会把「被剥夺并行度」记成「编译慢」） |
-| `bench_sqlite.sh` | SQLite amalgamation 基准（`make bench-sqlite`）：`sqlite3.c`+`shell.c` 的**8 配置（gcc/dcc × O0..O3）**编译墙钟 / 峰值 RSS（轮询 `VmHWM`）与 V2 SQL 负载单次执行时间，并逐字节比对 SQL 输出（去掉 `.timer` 计时行）。不带任何额外开关（历史上那枚 `-Wno-incompatible-pointer-types` 是绕 dcc 的 E1207 误报——字段声明符把外层 `(params)` 接到了错误的层级，现已修） |
 | `bench_report.sh` | 把 `bench-results/` 渲染成入仓的 `docs/dcc-gcc-bench-report.md`（`make bench-report`）：纯 bash/awk，不依赖 python/jq；PMU 不可读时明说不给 cycles/instructions，不臆造 IPC |
 | `ab_pair.sh` | 同轮交替配对计时（median(r) + 95%CI + 符号检验 + 同二进制 dup 臂）：所有墙钟判据的唯一口径 |
 | `gate0_probe.sh` | 产物性能根治方案的 **Gate 0 三探针**：0a 影子槽表（`DCC_SLOT_SHADOW=1`）/ 0b raw 归因两列 / 0c 按方案口径的 dcc-vs-gcc 分桶 |
