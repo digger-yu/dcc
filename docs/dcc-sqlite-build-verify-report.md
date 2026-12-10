@@ -108,25 +108,31 @@ allocations). All affected files pass alone, under gcc too.
 
 SQLite 3.54.1 amalgamation + `test/speedtest1.c` from the same tree,
 `speedtest1 --verify --testset main,cte,orm,fp --memdb :memory:`,
-best-of-5 wall clock, clean builds, gcc 13.3.0. Measured 2026-12-09 with dcc
+median of 5 interleaved rounds (one execution per sample), clean builds,
+gcc 13.3.0 (`scripts/bench_sqlite.sh`). Measured 2026-12-10 with dcc
 `9778e4c15f98cfb0caeb8138df569e2114ea1f73bb7282bcac14bb670666be79`
 (commit `5fdc69e9`), source tree `/root/sqlite-src-3540100`.
 
 | level | gcc | dcc | dcc / gcc |
 |---|---:|---:|---:|
-| `-O0` | 8262 ms | 11814 ms | 1.43× |
-| `-O1` | 4670 ms | 9045 ms | 1.94× |
-| `-O2` | 4035 ms | 9051 ms | 2.24× |
-| `-O3` | 3955 ms | 9020 ms | 2.28× |
+| `-O0` | 8144 ms | 11738 ms | 1.44× |
+| `-O1` | 4637 ms | 9048 ms | 1.95× |
+| `-O2` | 3968 ms | 8958 ms | 2.26× |
+| `-O3` | 3963 ms | 9010 ms | 2.27× |
 
 All eight runs produce the same verification hash
 `65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`.
 
-dcc `-O0` → `-O2` is the whole optimisation budget (−23%); `-O3` buys
+dcc `-O0` → `-O2` is the whole optimisation budget (−24%); `-O3` buys
 nothing over `-O2`. The gate's own `speedtest1` measurement (a different
 amalgamation — the configure-generated one, `best-of-3`) gives gcc `-O2`
 4874 ms and dcc `-O2` 12280 ms, i.e. 2.52×; the absolute numbers are higher
 because that build enables more optional features.
+
+The same recipe on the previously reported run (2026-12-09, combined
+Lua+SQLite script) gave 8262/4670/4035/3955 ms for gcc and
+11814/9045/9051/9020 ms for dcc — every level within 1.7% of the table
+above, so the merge of the two benchmark drivers did not move the numbers.
 
 ### Effect of the 2026-12-09 SSA fix on this workload
 
@@ -135,12 +141,12 @@ Same source tree, same measurement recipe, old binary `9d4092a2…`
 
 | level | dcc before | dcc after | change | gcc before | gcc after |
 |---|---:|---:|---:|---:|---:|
-| `-O0` | 11710 ms | 11814 ms | +0.9% | 8155 ms | 8262 ms |
-| `-O1` | 11816 ms | 9045 ms | **−23.4%** | 4595 ms | 4670 ms |
-| `-O2` | 9155 ms | 9051 ms | −1.1% | 3951 ms | 4035 ms |
-| `-O3` | 9215 ms | 9020 ms | −2.1% | 3959 ms | 3955 ms |
+| `-O0` | 11710 ms | 11738 ms | +0.2% | 8155 ms | 8144 ms |
+| `-O1` | 11816 ms | 9048 ms | **−23.4%** | 4595 ms | 4637 ms |
+| `-O2` | 9155 ms | 8958 ms | −2.2% | 3951 ms | 3968 ms |
+| `-O3` | 9215 ms | 9010 ms | −2.2% | 3959 ms | 3963 ms |
 
-The gcc columns move by ≤2% between sessions, so the `-O1` drop is not
+The gcc columns move by ≤1% between sessions, so the `-O1` drop is not
 measurement drift: before the fix, dcc `-O1` was *slower* than `-O0`
 (11816 vs 11710 ms) because the SSA front end bailed out on every
 short-circuit `&&`/`||` and `?:` and left those functions entirely in
@@ -150,7 +156,7 @@ started, not just the current one, so those expressions now enter the SSA
 pipeline and get a home register.
 
 `-O0` is unaffected (no SSA there). `-O2`/`-O3` emit **byte-identical**
-`sqlite3.o` before and after the fix (table below), so their ±2% movement
+`sqlite3.o` before and after the fix (table below), so their ~2% movement
 is measurement noise, not a code change.
 
 Performance is not part of the correctness verdict.
@@ -382,6 +388,12 @@ ln -sfn /root/sqlite-src-3540100 /tmp/sqlite_suite_final/src-orig
 SQ_RUN=/tmp/sqlite_suite_final/run \
 WORK=/tmp/sqlite_verify_final2 LEVELS=2 \
     bash scripts/check_sqlite_verify.sh
+
+# 运行时性能（第 5 节的数字来源；Lua 侧见 docs/dcc-lua-build-verify-report.md）
+# 同时产出 docs/dcc-gcc-bench-report.md 第 7 节的编译期 / 峰值 RSS 数据。
+RUN_ROUNDS=5 SQLITE_DIR=/root/sqlite-src-3540100 \
+    bash scripts/bench_sqlite.sh
+bash scripts/bench_report.sh
 
 cargo test --release
 ```

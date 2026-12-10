@@ -14,7 +14,7 @@ the previous commit**: `-O1/-O2/-O3` aborted before running any test file
 The module side is green: all five `libs/*.so` are dcc artifacts linked
 through host GNU `ld -shared`, and `scripts/check_shared_object.sh` reports
 **30 assertions pass, 0 fail, 1 skip (musl)** with the same dcc binary. The
-Lua/SQLite functional/performance gate `scripts/bench_lua_sqlite.sh` is `OK`,
+Lua functional/performance gate `scripts/bench_lua.sh` is `OK`,
 and `fib(32)` at dcc `-O2` is 137 ms vs 85 ms for gcc `-O2` (第 5 节).
 
 This file records final results only: build commands, result tables, the
@@ -32,7 +32,7 @@ reproduce script and the open gaps. SQLite results are recorded separately in
 | Lua tests | `/root/lua-5.5.1-tests` (official suite, `all.lua`) |
 | Host | Linux x86-64, 8 available logical cores; reference compiler `gcc 13.3.0` |
 
-`bench_lua_sqlite.sh` needs `src/luafull.lua`. The file present in this
+`bench_lua.sh` needs `src/luafull.lua`. The file present in this
 workspace is a local float/coroutine/pattern/recursion smoke script; no tracked
 copy exists in the repository history, so the functional comparison below is
 only evidence for that script, not for an upstream `luafull.lua`.
@@ -351,27 +351,25 @@ they are pre-existing and unrelated to this change.
 ## 5. Performance (current build)
 
 Clean rebuild per level on an otherwise idle host, `bash`'s `EPOCHREALTIME`, best of 5.
-The SQLite workload is the upstream **`speedtest1`** (testset `main,cte,orm,fp`, same
 
 | Workload | gcc -O2 | gcc -O3 | dcc -O0 | dcc -O1 | dcc -O2 | dcc -O3 |
 |---|---|---|---|---|---|---|
-| Lua `fib(32)`, best-of-5 (`bench_lua_sqlite.sh`) | 85 ms | — | 186 ms (2.2×) | 141 ms (1.7×) | 136 ms (1.6×) | 135 ms (1.6×) |
+| Lua `fib(32)`, best-of-5 (`bench_lua.sh`) | 85 ms | — | 186 ms (2.2×) | 141 ms (1.7×) | 136 ms (1.6×) | 135 ms (1.6×) |
 
-`—` = not measured for this workload. The SQLite row is in
-`docs/dcc-sqlite-build-verify-report.md`.
+`—` = not measured (the Lua workload has no separate gcc `-O3` reference run).
+SQLite numbers live in `docs/dcc-sqlite-build-verify-report.md`.
 
 `-O3` buys dcc nothing on the Lua workload (135 ms vs 136 ms, within noise), so
 `-O2` is the level to compare, at **1.6×** gcc on `fib(32)`. The response to the
 level is `-O0` → `-O1` → `-O2`.
 
-The same script's SQLite side (`speedtest1`, best-of-5) reads gcc `-O2` 4331 ms /
-`-O3` 4349 ms against dcc `-O2` 9237 ms / `-O3` 9430 ms, with the **content hash
-identical at every level** (`65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`),
-and the script's verdict is `bench_lua_sqlite: OK (0 build-fail, 0 output-diff)`.
+The SQLite side is a separate script (`scripts/bench_sqlite.sh`, upstream
+`speedtest1`) feeding a separate report: see
+`docs/dcc-sqlite-build-verify-report.md` for those numbers and the hash check.
 
 **Measurement validity.** Every level is a clean rebuild: `make` does not track
 `CFLAGS`, so deleting only the binary would reuse the previous level's `.o`
-files, and the gcc reference would then measure dcc code. `bench_lua_sqlite.sh`
+files, and the gcc reference would then measure dcc code. `bench_lua.sh`
 runs `make clean` per build; the numbers above come from clean builds.
 
 ## 6. Reproduce
@@ -434,7 +432,7 @@ bash ~/dcc/scripts/lua_suite_norm.sh --selftest     # 51 checks, half of them "m
 bash ~/dcc/scripts/check_shared_object.sh
 
 # 4. Performance (第 5 节)
-ITERATIONS=5 bash ~/dcc/scripts/bench_lua_sqlite.sh
+ITERATIONS=5 bash ~/dcc/scripts/bench_lua.sh
 ```
 
 ## 7. What is not verified
