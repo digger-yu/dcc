@@ -7,15 +7,15 @@ dcc builds Lua 5.5.1 from source at `-O0`…`-O3` and the resulting interpreter
 runs. The **official suite (`all.lua`) passes on all three paths at all four
 levels**: `final OK !!!`, `rc=0`, 550 / 416 / 328 lines, and after noise
 normalisation the output is line-identical to the `gcc -O2` baseline in all
-12 comparisons (第 4 节). This includes the `ltests` path, which was **red on
+12 comparisons (section 4). This includes the `ltests` path, which was **red on
 the previous commit**: `-O1/-O2/-O3` aborted before running any test file
-(`rc=134`). The defect is fixed and its root cause is recorded in 第 7 节.
+(`rc=134`). The defect is fixed and its root cause is recorded in section 7.
 
 The module side is green: all five `libs/*.so` are dcc artifacts linked
 through host GNU `ld -shared`, and `scripts/check_shared_object.sh` reports
 **30 assertions pass, 0 fail, 1 skip (musl)** with the same dcc binary. The
 Lua functional/performance gate `scripts/bench_lua.sh` is `OK`,
-and `fib(32)` at dcc `-O2` is 137 ms vs 85 ms for gcc `-O2` (第 5 节).
+and `fib(32)` at dcc `-O2` is 135 ms vs 84 ms for gcc `-O2`, i.e. 1.6× (section 5).
 
 This file records final results only: build commands, result tables, the
 reproduce script and the open gaps. SQLite results are recorded separately in
@@ -61,7 +61,7 @@ The two build forms are not the same, and only one of them leans on last-wins
 (captured with `make -n -B all CC=$DCC …` in `src/`, i.e. the real recipe line):
 
 ```sh
-# 第 6 节 reproduce path — MYCFLAGS appends: two -O on the line, last one wins
+# section 6 reproduce path — MYCFLAGS appends: two -O on the line, last one wins
 … dcc -O2 -Wall -Wextra  -std=gnu99 -O0  -c -o lapi.o lapi.c
 
 # check_lua_suite_diff.sh — overrides CFLAGS wholesale (a command-line variable
@@ -69,7 +69,7 @@ The two build forms are not the same, and only one of them leans on last-wins
 … dcc -O0 -Wall -Wextra -std=gnu99 -DLUA_USE_LINUX -c -o lapi.o lapi.c
 ```
 
-The gate therefore does not depend on the last-wins rule at all; 第 6 节 keeps the
+The gate therefore does not depend on the last-wins rule at all; section 6 keeps the
 `MYCFLAGS` form because that is what upstream documents, and the hashes below
 cover the difference it makes.
 
@@ -83,18 +83,10 @@ gcc -O2 -O0  == gcc -O0        (b9e18c67…)
 gcc -O2 -O3  == gcc -O3        (0056a465…)
 ```
 
-End-to-end confirmation on the real workload — clean rebuild of Lua at each
-level, then `fib(32)` (第 5 节):
-
-| | `-O0` | `-O1` | `-O2` | `-O3` |
-|---|---|---|---|---|
-| dcc | 181 ms | 139 ms | 137 ms | 136 ms |
-| gcc | — | — | 88 ms | 90 ms |
-
-The level changes the generated code, so “all four levels” is not `-O2` four
-times. (Caveats: the trailing flag is the only thing that varies between the
-four builds — `-std=gnu99` also lands after `-O2`, but in every level; and on
-this workload dcc gains between `-O0` and `-O1` but nothing after that.)
+End-to-end confirmation on the real workload: a clean rebuild at each level
+gives `fib(32)` 181 ms at `-O0` against 135 ms at `-O2` (section 5), so the
+four builds are not `-O2` four times. The only thing that varies between them
+is the trailing flag; `-std=gnu99` also lands after `-O2`, but in every level.
 
 ## 3. Build commands
 
@@ -119,7 +111,7 @@ line and dcc, like gcc, does not care about the position (the Makefile's own
 `CC` would otherwise silently drop that default `-std=gnu99`.
 `scripts/check_lua_suite_diff.sh` uses a third form — it assigns `CFLAGS=` on the
 make command line, which replaces the Makefile's `CFLAGS` wholesale, so `-std=gnu99`
-is carried there and is *not* also appended to `CC` (第 2 节 shows the resulting single
+is carried there and is *not* also appended to `CC` (section 2 shows the resulting single
 `-O` line).
 
 ### 3.2 The three verification paths
@@ -240,7 +232,7 @@ Re-run 2026-12-10 (compiler `486cd49f`, `sha256 = 9778e4c1…`)
 with `scripts/check_lua_suite_diff.sh`
 (`LEVELS="0 1 2 3" VARIANTS="ltests plain user"`); every level is a clean rebuild, the
 reference is the same script's `gcc -O2` tree. "identical" below means **after noise
-normalisation, line for line** (第 4.1 节), and every run also ends in `final OK !!!` with
+normalisation, line for line** (section 4.1), and every run also ends in `final OK !!!` with
 `rc=0`; the progress-dot counts are the script's own "no test was skipped" reading.
 
 | Path | `-O0` | `-O1` | `-O2` | `-O3` |
@@ -248,7 +240,7 @@ normalisation, line for line** (第 4.1 节), and every run also ends in `final 
 | Lua path A (ltests, `all.lua`) | identical, 550 lines, 12 992 dots | identical, 550, 12 992 | identical, 550, 12 992 | identical, 550, 12 993 |
 | Lua path B-full (stock build, full `all.lua`) | identical, 416 lines, 1 735 dots | identical, 416, 1 735 | identical, 416, 1 734 | identical, 416, 1 735 |
 | Lua path B (stock build, `-e "_U=true"`) | identical, 328 lines, 1 597 dots | identical, 328, 1 597 | identical, 328, 1 597 | identical, 328, 1 597 |
-| Lua `gcc -O2` reference (same three paths) | — | — | 550 / 416 / 328 lines, 12 992 / 1 733 / 1 597 dots (two passes, 差 0) | — |
+| Lua `gcc -O2` reference (same three paths) | — | — | 550 / 416 / 328 lines, 12 992 / 1 733 / 1 597 dots (two passes, diff 0) | — |
 
 **The dot counts in this table are the suite's own progress markers, not benchmarks.**
 Their purpose is the negative claim: one dot fewer would mean a test case never ran, so
@@ -258,15 +250,16 @@ that slack, not a skipped test — the per-file count (`***** FILE` lines) is id
 at every level (28 / 28 / 27 files) and every run ends in `final OK !!!`. `all.lua`
 also writes a `total time` in CPU seconds that covers process start-up, `dofile`/I/O of
 ~200 test scripts, the GC/allocator counters and (path A) the `LUA_DEBUG` internals; it
-is not comparable with 第 5 节's `fib(32)` measurements and is therefore not quoted here.
-Performance is only discussed in 第 5 节.
+is not comparable with section 5's `fib(32)` measurements and is therefore not quoted here.
+Performance is only discussed in section 5.
 
 `nm -D lua | grep -c ' T lua_'` gives 103 on every path-A binary and 98 on the stock
 builds; the runs above were taken on an otherwise idle host. The script's own verdict is
-`RESULT: PASS（dcc 各档与 gcc -O2 在官方套件上归一化后逐行相同）` — 12/12 comparisons
+`RESULT: PASS` — every dcc level normalises to the same text as the `gcc -O2` reference,
+12/12 comparisons
 identical, three self-noise checks (same gcc tree twice) identical, and the normaliser's
-own `--selftest` (51 checks, half of them "must be red") passes. Every run in 第 4 节 — the
-12 dcc builds and the gcc reference passes — used the dcc-built modules of 第 3.3 节, so the
+own `--selftest` (51 checks, half of them "must be red") passes. Every run in section 4 — the
+12 dcc builds and the gcc reference passes — used the dcc-built modules of section 3.3, so the
 `attrib.lua` loadlib block and `main.lua:251` inside the compared output are *dcc host +
 dcc modules*, and the same modules also load in the gcc-built host.
 
@@ -317,7 +310,7 @@ two conditional prints:
   across builds therefore adds the line (observed: +180.1% and −66.4%).
 
 Both are **line-count** variation only: with a clean run directory (the script copies the
-test tree per tree and deletes any leftover `time*.txt`) neither appears, and 第 4.1 节's
+test tree per tree and deletes any leftover `time*.txt`) neither appears, and section 4.1's
 comparison is line-for-line identical on all twelve dcc-vs-gcc pairs. dcc `-O0` and `-O3`
 differ only in the temp-file name and the random seed.
 
@@ -334,7 +327,7 @@ OPT-DIFF c_uint64_to_double_rounding.c -O2 base_rc=0 opt_rc=3
 OPT-DIFF c_uint64_to_double_rounding.c -O3 base_rc=0 opt_rc=3
 ```
 
-All five are **pre-existing**: the baseline binary (same tree without the 第 7 节 fix)
+All five are **pre-existing**: the baseline binary (same tree without the section 7 fix)
 reports the same five *plus* three more — the new
 `ssa_short_circuit_cross_block.c` fixture at `-O1/-O2/-O3` — so the fix removes
 three entries and adds none. All 103 COMPILE-FAIL fixtures are attributed (72 have no
@@ -348,29 +341,36 @@ The other repository gates on this commit: `cargo test --release` passes (4145 u
 `%fs:` TLS access at `-O0`/`-O2`); the baseline binary reports the identical two, so
 they are pre-existing and unrelated to this change.
 
-## 5. Performance (current build)
+## 5. Performance: dcc vs gcc at all four levels
 
-Clean rebuild per level on an otherwise idle host, `bash`'s `EPOCHREALTIME`, best of 5.
+Lua `fib(32)`, clean rebuild per level on an otherwise idle host,
+`bash`'s `EPOCHREALTIME`, best of 5 (`scripts/bench_lua.sh`, `ITERATIONS=5`).
+Both compilers were built from scratch at each of the four levels, so each
+row is dcc `-On` against gcc `-On` on the same workload.
 
-| Workload | gcc -O2 | gcc -O3 | dcc -O0 | dcc -O1 | dcc -O2 | dcc -O3 |
-|---|---|---|---|---|---|---|
-| Lua `fib(32)`, best-of-5 (`bench_lua.sh`) | 85 ms | — | 186 ms (2.2×) | 141 ms (1.7×) | 136 ms (1.6×) | 135 ms (1.6×) |
+| level | gcc | dcc | dcc / gcc |
+|---|---:|---:|---:|
+| `-O0` | 157 ms | 181 ms | 1.15× |
+| `-O1` | 86 ms | 140 ms | 1.63× |
+| `-O2` | 84 ms | 135 ms | 1.61× |
+| `-O3` | 87 ms | 135 ms | 1.55× |
 
-`—` = not measured (the Lua workload has no separate gcc `-O3` reference run).
-SQLite numbers live in `docs/dcc-sqlite-build-verify-report.md`.
+Reading the table:
 
-`-O3` buys dcc nothing on the Lua workload (135 ms vs 136 ms, within noise), so
-`-O2` is the level to compare, at **1.6×** gcc on `fib(32)`. The response to the
-level is `-O0` → `-O1` → `-O2`.
-
-The SQLite side is a separate script (`scripts/bench_sqlite.sh`, upstream
-`speedtest1`) feeding a separate report: see
-`docs/dcc-sqlite-build-verify-report.md` for those numbers and the hash check.
+- **gcc saturates at `-O1`** (86 ms) and is flat at `-O2`/`-O3` (84/87 ms,
+  run-to-run noise). dcc spends its whole gain between `-O0` and `-O1`
+  (181 → 140 ms) and gains a further 3.5% at `-O2`; `-O3` adds nothing.
+- **The gap is widest where gcc optimises**: 1.15× at `-O0`, but 1.55–1.63×
+  from `-O1` up. `-O2` is the level to quote: **1.6× gcc**.
+- All eight binaries print `2178309`.
 
 **Measurement validity.** Every level is a clean rebuild: `make` does not track
 `CFLAGS`, so deleting only the binary would reuse the previous level's `.o`
 files, and the gcc reference would then measure dcc code. `bench_lua.sh`
 runs `make clean` per build; the numbers above come from clean builds.
+
+SQLite numbers are measured by `scripts/bench_sqlite.sh` (upstream
+`speedtest1`) and recorded in `docs/dcc-sqlite-build-verify-report.md`.
 
 ## 6. Reproduce
 
@@ -379,10 +379,10 @@ DCC=~/dcc/target/release/dcc
 LUA=~/lua-5.5.1
 TESTS=~/lua-5.5.1-tests
 
-# 0. test modules for dynamic loading (dcc-built, see 第 3.3 节)
+# 0. test modules for dynamic loading (dcc-built, see section 3.3)
 ( cd "$TESTS/libs" && rm -f all *.so && make LUA_DIR="$LUA/src" CC="$DCC" )
 
-# 0b. only path A needs this (see 第 3.3 节): unversioned libreadline.so
+# 0b. only path A needs this (see section 3.3): unversioned libreadline.so
 mkdir -p /tmp/rllib
 ln -sf /lib/x86_64-linux-gnu/libreadline.so.8 /tmp/rllib/libreadline.so
 
@@ -396,7 +396,7 @@ for o in 0 1 2 3; do
         -DLUA_USER_H='"ltests.h"' "$f" -o "$(basename "${f%.c}").o" || exit 1
   done
   # the platform define matters here too: without it T.nonblock is NULL and
-  # files.lua silently skips the failed-write tests (第 4.1 节)
+  # files.lua silently skips the failed-write tests (section 4.1)
   "$DCC" -c -O$o -DLUA_USE_LINUX -I"$T" -I"$LUA/src" \
       -DLUA_USER_H='"ltests.h"' "$T/ltests.c" -o ltests.o
   ar rcs liblua.a $(ls *.o | grep -v -E '^(lua|luac)\.o$')   # no lua.o/luac.o
@@ -427,22 +427,22 @@ done
 LEVELS="0 1 2 3" VARIANTS="ltests plain user" bash ~/dcc/scripts/check_lua_suite_diff.sh
 bash ~/dcc/scripts/lua_suite_norm.sh --selftest     # 51 checks, half of them "must be red"
 
-# 3. dcc-built shared objects: ELF structure + real loading (第 3.3 节)
+# 3. dcc-built shared objects: ELF structure + real loading (section 3.3)
 #     expect RESULT: PASS (30 checks); a missing musl toolchain is a SKIP, not a pass.
 bash ~/dcc/scripts/check_shared_object.sh
 
-# 4. Performance (第 5 节)
+# 4. Performance (section 5)
 ITERATIONS=5 bash ~/dcc/scripts/bench_lua.sh
 ```
 
 ## 7. What is not verified
 
 The list below is a boundary of **coverage** or of *evidence scope*, not a known break;
-第 4 节 gives the evidence for everything that *has* run. The final bullets
+Section 4 gives the evidence for everything that *has* run. The final bullets
 record defects these runs did find — all fixed and pinned by regression cases.
 
 - `-shared` is verified on x86-64 Linux with GNU `ld` only. `scripts/check_shared_object.sh`
-  is the gate (第 3.3 节): five modules, `-flto -shared`, `-shared --whole-archive`, real
+  is the gate (section 3.3): five modules, `-flto -shared`, `-shared --whole-archive`, real
   `dlopen`/`dlsym` (including `lib2.so`/`lib21.so`, which the Lua suite never loads).
   `-flto` is pinned as “accepted, same ELF shape, loadable”, not as “an LTO pass merges
   the module”. The musl arm is a **SKIP** — this host has no musl toolchain — so the
