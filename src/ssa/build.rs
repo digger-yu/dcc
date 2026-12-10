@@ -2065,8 +2065,9 @@ impl Builder {
                 self.lower_items(rest);
                 // 最后一条是表达式语句 ⇒ 它的值就是整个表达式的值；其余形态
                 // （声明 / 非表达式语句 / 空块）的值是 void，按 C 语义取 0。
+                // `L: expr;` 由 `lower_tail_value` 剥壳（标签照发、取最内层的值）。
                 let val = match last {
-                    Some(BlockItem::Stmt(Stmt::Expr { e, .. })) => self.lower_expr(e),
+                    Some(BlockItem::Stmt(s)) => self.lower_tail_value(s).unwrap_or(Operand::Int(0)),
                     Some(other) => {
                         self.lower_items(std::slice::from_ref(other));
                         Operand::Int(0)
@@ -2134,6 +2135,56 @@ impl Builder {
             },
             Stmt::Invoke { call, .. } => Self::stmt_has_label(call),
             _ => false,
+        }
+    }
+
+    /// 进入一个源标签对应的 BB（`Stmt::Label` 与语句表达式尾部的标签外壳共用）。
+    ///
+    /// 标签 BB 按名字复用（`label_bbs`），记录入口时可见变量快照供 phi 插入，
+    /// 再把当前 BB 的 `Unreachable` 出口接到该 BB 上。返回后 `self.cur` 已是标签 BB。
+    fn enter_label_bb(&mut self, label_name: &str) {
+        // 创建 label BB (如果尚未创建)
+        let label_bb = self
+            .label_bbs
+            .entry(label_name.to_string())
+            .or_insert_with(|| self.func.unique_bb(&label_bb_name(label_name)))
+            .clone();
+        // 保存当前变量版本快照 (用于 phi 插入)
+        self.label_var_snapshots
+            .insert(label_name.to_string(), self.current.clone());
+        // 从当前 BB 跳转到 label BB
+        if let Some(b) = self.func.blocks.get_mut(&self.cur) {
+            if matches!(b.term, Terminator::Unreachable) {
+                b.term = Terminator::Jump(label_bb.clone());
+                b.succs.push(label_bb.clone());
+            }
+        }
+        if let Some(lbb) = self.func.blocks.get_mut(&label_bb) {
+            lbb.preds.push(self.cur.clone());
+        }
+        self.cur = label_bb;
+    }
+
+    /// 语句表达式最后一条语句的**值**，剥掉 `L: expr;` 的标签外壳。
+    ///
+    /// GNU 语义里标签标的就是紧跟的那条语句，所以 `({ L: g(s); })` 的值就是
+    /// `g(s)`。只认裸 `Stmt::Expr` 会让带标签的尾部落到「当普通语句发」那条
+    /// 丢弃结果的路径：SSA 之后目标里留下的是 `Operand::Int(0)`，实测
+    /// `(q+r)+({ skip: g(s); })` 在 -O1..-O3 得 5（= q+r），gcc 是 9。
+    ///
+    /// 标签本身仍要照常发射（`goto L` 需要能命中）；只有最内层的表达式取其值。
+    /// 内层不是可取值形态时返回 `None`（调用方按 void 处理）。
+    fn lower_tail_value(&mut self, s: &Stmt) -> Option<Operand> {
+        match s {
+            Stmt::Label { name, stmt, .. } => {
+                self.enter_label_bb(&name.name);
+                self.lower_tail_value(stmt)
+            },
+            Stmt::Expr { e, .. } => Some(self.lower_expr(e)),
+            _ => {
+                self.lower_stmt(s);
+                None
+            },
         }
     }
 
@@ -2438,27 +2489,7 @@ impl Builder {
             },
             // goto/label 支持
             Stmt::Label { name, stmt, .. } => {
-                let label_name = name.name;
-                // 创建 label BB (如果尚未创建)
-                let label_bb = self
-                    .label_bbs
-                    .entry(label_name.to_string())
-                    .or_insert_with(|| self.func.unique_bb(&label_bb_name(&label_name)))
-                    .clone();
-                // 保存当前变量版本快照 (用于 phi 插入)
-                self.label_var_snapshots
-                    .insert(label_name.to_string(), self.current.clone());
-                // 从当前 BB 跳转到 label BB
-                if let Some(b) = self.func.blocks.get_mut(&self.cur) {
-                    if matches!(b.term, Terminator::Unreachable) {
-                        b.term = Terminator::Jump(label_bb.clone());
-                        b.succs.push(label_bb.clone());
-                    }
-                }
-                if let Some(lbb) = self.func.blocks.get_mut(&label_bb) {
-                    lbb.preds.push(self.cur.clone());
-                }
-                self.cur = label_bb;
+                self.enter_label_bb(&name.name);
                 // 继续处理 label 后面的语句
                 self.lower_stmt(stmt);
             },
@@ -2567,35 +2598,64 @@ impl Builder {
         }
         // 设置 break 栈以便 case 内的 break 能跳出 switch
         self.break_stack.push(exit_bb.clone());
-        // 生成每个 case BB
-        for (i, case_bb_name) in targets.iter().enumerate() {
-            self.cur = case_bb_name.clone();
-            if let Some(bb) = self.func.blocks.get_mut(case_bb_name) {
+        // 生成每个 case BB, 顺序取**源码顺序**而不是「普通 case 在前、default 在后」。
+        //
+        // C 的空体标签 (`case A: case B: body`) 是一个共享分支: 没有终结语句的 A
+        // 必须贯入文本上的下一个 case。旧实现把所有落空体接到 `sw.exit`, 于是
+        // `case A: case B: return x;` 里的 A/B 完全跳过 body。语句位置的 switch
+        // 有 `lower_switches_in_func` 先摊成 if 链并合并空体标签, 所以这条只在
+        // 「内联体里的 switch」上暴露 —— 实测 Lua 的 `block_follow` 被内联进
+        // `while` 条件后, `case TK_ELSE: case TK_ELSEIF: case TK_END: case TK_EOS:
+        // return 1;` 的前三个标签读到上一轮的陈旧返回槽 (lua 报
+        // `unexpected symbol near 'end'`)。
+        //
+        // 只对**空体**做贯入: 非空体落空是真正的 fallthrough, 它要求「上一支的
+        // 定版沿边流入下一支」, 而直接分派到下一支时会读到未定义的版本
+        // (`lower_switches_in_func` 对这类形态直接放弃降级, 结构化通道因此不重建)。
+        // 空体标签不带任何定义, 贯入只是块边, 不引入版本依赖。
+        let mut src_order: Vec<(&String, &Block)> = Vec::new();
+        {
+            let mut ni = 0usize;
+            for c in cases {
+                if c.val.is_some() {
+                    src_order.push((&targets[ni], &normal_cases[ni].body));
+                    ni += 1;
+                } else if default_case.is_some_and(|d| std::ptr::eq(d, c)) {
+                    src_order.push((&default_bb, &c.body));
+                }
+            }
+        }
+        for (k, (case_bb_name, body)) in src_order.iter().enumerate() {
+            self.cur = (*case_bb_name).clone();
+            if let Some(bb) = self.func.blocks.get_mut(case_bb_name.as_str()) {
                 bb.preds.push(self.cur.clone());
             }
-            self.lower_block(&normal_cases[i].body);
-            // case 末尾跳到 exit (如果没有 break/return)
+            self.lower_block(body);
+            // 落空体: 空体贯入源码顺序的下一支, 其余(含非空真 fallthrough)跳到出口
             let cur = self.cur.clone();
+            let fall_to = if body.items.is_empty() {
+                src_order
+                    .get(k + 1)
+                    .map(|(n, _)| (*n).clone())
+                    .unwrap_or_else(|| exit_bb.clone())
+            } else {
+                exit_bb.clone()
+            };
             if let Some(b) = self.func.blocks.get_mut(&cur) {
+                if matches!(b.term, Terminator::Unreachable) {
+                    b.term = Terminator::Jump(fall_to.clone());
+                    b.succs.push(fall_to);
+                }
+            }
+        }
+        // 无 default 时, 未命中任何 case 的取值直接出 switch (default BB 仍被
+        // SwitchTable 引用, 必须自己带上边, 否则成了无前驱的 `Unreachable`)。
+        if default_case.is_none() {
+            if let Some(b) = self.func.blocks.get_mut(&default_bb) {
                 if matches!(b.term, Terminator::Unreachable) {
                     b.term = Terminator::Jump(exit_bb.clone());
                     b.succs.push(exit_bb.clone());
                 }
-            }
-        }
-        // 生成 default BB
-        self.cur = default_bb.clone();
-        if let Some(bb) = self.func.blocks.get_mut(&default_bb) {
-            bb.preds.push(self.cur.clone());
-        }
-        if let Some(def) = default_case {
-            self.lower_block(&def.body);
-        }
-        let cur = self.cur.clone();
-        if let Some(b) = self.func.blocks.get_mut(&cur) {
-            if matches!(b.term, Terminator::Unreachable) {
-                b.term = Terminator::Jump(exit_bb.clone());
-                b.succs.push(exit_bb.clone());
             }
         }
         self.break_stack.pop();

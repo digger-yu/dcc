@@ -474,6 +474,17 @@ pub struct Function {
     /// ③ 主重建走不到时在函数体末尾补发射（见 `rebuild_goto_label_blocks`），
     ///    保证任何 `goto` 都有落点，不留悬空标签。
     pub goto_labels: Vec<String>,
+    /// 重建时必须走**线性 CFG 直译**（每块一个 `Stmt::Label` + `goto`），而不是结构化
+    /// `while`/`if` 树。
+    ///
+    /// 与 `needs_flat_rebuild`（块数超限 / 共享续体循环）同一条退路，只是触发条件不同：
+    /// 由 `opt::run_ssa_passes` 给「AST 侧因 goto/标签被归为非结构化、但 CFG 可约」
+    /// 的函数置位。这类 CFG 的块与边由 `goto` 拼成，结构化重建要靠
+    /// `goto_labels`/`is_forced_label` 把标签块压回 while/if 树 —— 那条路径对
+    /// 「标签块同时是汇合点、且前驱里有一条 `return` 边」的形状会丢块体
+    /// （实测 `sqlite3Malloc` 的 `sqlite3_mutex_leave` 整个消失 ⇒ 死锁）。
+    /// 直译没有这个表达问题：块序、标签、内边拷贝全是逐块机械展开。
+    pub force_flat: bool,
     /// SSA 值的**家**。数据形态与改写入口在 `ssa/location.rs`。
     ///
     /// 为什么放在 `Function` 而不是 `ast::Ident`：编号是后端事实、`Ident` 只能表达
@@ -572,6 +583,7 @@ impl Function {
             eh_unwind_blocks: Vec::new(),
             eh_reentry_labels: Vec::new(),
             goto_labels: Vec::new(),
+            force_flat: false,
             value_loc: crate::ssa::location::LocMap::empty(),
             local_splits: crate::ssa::location::Splits::default(),
             const_int_tys: HashMap::new(),
@@ -637,6 +649,7 @@ impl Function {
             eh_unwind_blocks: self.eh_unwind_blocks.clone(),
             eh_reentry_labels: self.eh_reentry_labels.clone(),
             goto_labels: self.goto_labels.clone(),
+            force_flat: self.force_flat,
             // 位置表也必须跟着带走，但只能走显式 `fork()`：名字就是「我知道我在
             // 把位置表一起带走」的声明，而不是 derive 的默认行为。
             value_loc: self.value_loc.fork(),

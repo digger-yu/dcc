@@ -42,7 +42,9 @@ const DEFAULT_REBUILD_STEPS: usize = 20_000;
 pub(super) const MAX_STRUCTURED_REBUILD_BLOCKS: usize = 2048;
 
 pub(super) fn needs_flat_rebuild(func: &Function) -> bool {
-    func.blocks.len() > MAX_STRUCTURED_REBUILD_BLOCKS || crate::ssa::has_multi_exit_cycle(func)
+    func.force_flat
+        || func.blocks.len() > MAX_STRUCTURED_REBUILD_BLOCKS
+        || crate::ssa::has_multi_exit_cycle(func)
 }
 
 thread_local! {
@@ -443,6 +445,16 @@ pub fn rebuild_block(func: &Function) -> Block {
 fn push_inst_stmt(inst: &Inst, bb_name: &str, cx: &mut RebuildCtx<'_>, out: &mut Vec<BlockItem>) {
     let func = cx.func;
     let subst = cx.subst;
+    // `PreservedDecl` 不是 SSA 指令: 它是「聚合法初始化 / 初始化列表」整条保留的
+    // 原始声明, 必须原样回填。**放在这里**而不是只放在结构化重建的调用点: 平面
+    // 直译 (`rebuild_flat`) 也走这个函数, 漏掉时 `inst_to_expr_resolved` 会把它
+    // 当成 `Expr::Int(0)` 静默发一条空语句 —— 实测 `const struct F i = { x++, }`
+    // 的初始化式（含 `x++` 副作用）整条消失, gcc-torture `20000605-3.c` 因此读
+    // 未初始化的 `i.x` 并在 6 轮后 `abort()`。
+    if let InstKind::PreservedDecl { var } = &inst.kind {
+        out.push(BlockItem::Decl(Decl::Var(Box::new(var.clone()))));
+        return;
+    }
     // C++ 零成本异常: 落地垫序言必须是一条**专用语句** (后端要在标签后的第一
     // 条指令把 %rax/%rdx 溢出到槽位), 不能退化成一次赋值表达式。
     if let InstKind::EhLandingPad { selector } = &inst.kind {
@@ -586,10 +598,6 @@ fn rebuild_eh_blocks(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut Vec<Blo
         }
         for inst in &bb.insts {
             if is_pass_hint_inst(&inst.kind) {
-                continue;
-            }
-            if let InstKind::PreservedDecl { var } = &inst.kind {
-                items.push(BlockItem::Decl(Decl::Var(Box::new(var.clone()))));
                 continue;
             }
             push_inst_stmt(inst, name, cx, &mut items);
@@ -1013,11 +1021,6 @@ fn rebuild_bb(
     for inst in &bb.insts {
         // 跳过 SSA pass 插入的 hint/metadata 指令
         if is_pass_hint_inst(&inst.kind) {
-            continue;
-        }
-        // PreservedDecl: 直接输出原始变量声明
-        if let InstKind::PreservedDecl { var } = &inst.kind {
-            out.push(BlockItem::Decl(Decl::Var(Box::new(var.clone()))));
             continue;
         }
         push_inst_stmt(inst, bb_name, cx, out);

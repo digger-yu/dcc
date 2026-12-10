@@ -1584,11 +1584,21 @@ pub fn sparse_conditional_constant_propagation(func: &mut Function) -> bool {
         }
     }
     // 4. 删除冗余纯运算: 仅当 dest 不再被引用时才可安全删除
+    //
+    // 具名变量的赋值不能删 —— 与 `dead_inst_elim` 同一条判据 (见那里的注释):
+    // 重建后的 AST / 后端按**变量名**取值, 而 `PreservedDecl`（聚合法初始化）
+    // 的初始化式、inline asm 的 memory 操作数都是按基名读的, 本层 SSA use 集合
+    // 看不到那种引用。少这一条会静默删掉 `int x = 0;` 而留下 `struct i = {x++,}`:
+    // gcc-torture `20000605-3.c` 在 -O2 读到未初始化的 `x`, 六轮后 `abort()`。
+    let named = local_object_names(func);
     for b in func.blocks.values_mut() {
         let before = b.insts.len();
         b.insts.retain(|i| {
             if let Some(d) = &i.dest {
-                if consts.contains_key(&d.name()) && !used.contains(&d.name()) {
+                if consts.contains_key(&d.name())
+                    && !used.contains(&d.name())
+                    && !named.contains(&d.base)
+                {
                     return false; // 常量已传播且无引用, 指令多余
                 }
             }
@@ -9954,6 +9964,39 @@ void cast_ge_reachable(unsigned int s)
             f.blocks.get("entry").unwrap().insts.len(),
             1,
             "变量 `g` 的初始化必须保留: 删它等于让那个栈槽从未被写入"
+        );
+    }
+
+    /// SCCP 的同一道守卫: 具名局部常量初始化不得被当死指令删掉。
+    ///
+    /// 根因比 `dead_inst_elim` 那条更隐蔽 —— 这里删的是一条**常量已传播且无 SSA
+    /// 引用**的赋值, 看上去完全多余; 但 `PreservedDecl` 的初始化式按基名读
+    /// (`const struct F i = { x++, }` 读的是局部 `x`), 本层 use 集合看不到。
+    /// 实测 gcc-torture `20000605-3.c` 在 -O2 删掉 `x = 0` 后读未初始化栈槽。
+    #[test]
+    fn sccp_keeps_named_local_constant_initializers() {
+        let span = span();
+        let mut f = Function::new("g".into(), Type::Int, span.clone());
+        f.original_locals.insert("x".into());
+        let x1 = sv("x", 1, Type::Int);
+        {
+            let bb = f.blocks.get_mut("entry").unwrap();
+            bb.insts = vec![Inst {
+                dest: Some(x1),
+                kind: InstKind::Bin {
+                    op: BinOp::Add,
+                    l: Operand::Int(0),
+                    r: Operand::Int(0),
+                },
+                span: span.clone(),
+            }];
+            bb.term = Terminator::Ret { val: None };
+        }
+        super::sparse_conditional_constant_propagation(&mut f);
+        assert_eq!(
+            f.blocks.get("entry").unwrap().insts.len(),
+            1,
+            "变量 `x` 的常量初始化必须保留: 按基名读的 `PreservedDecl` 依赖那个栈槽"
         );
     }
 

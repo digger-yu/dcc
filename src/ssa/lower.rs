@@ -324,6 +324,17 @@ pub(super) fn collect_local_decls(
                         regnames.insert(v.name.name.to_string(), rn.clone());
                     }
                 }
+                // 初始化式也是声明位置：`char *r = ({ int t; ... })` 的 `t` 只出现在
+                // 这里。旧实现只看 `v.name`，语句表达式里的局部于是既不在
+                // `original_locals` 也不在 `local_types` 里，被当成文件作用域对象 ——
+                // 写它走 `*(&name)=`，取址则拿到一个**从未声明的名字**。
+                // 实测内联后的 `main`（`wrap(v)` → `scan(&in)`）：参数副本
+                // `__inl2$_in` 的声明藏在 `r` 的 StmtExpr 初始化式里，未被收集 ⇒
+                // `&__inl2$_in` 的基名不是局部对象 ⇒ 副本按 SSA 值发射，随后被
+                // DCE 当死值删掉，取址指向未初始化的槽（-O2 段错误）。
+                if let Some(init) = &v.init {
+                    collect_local_decls_expr(init, out, types, quals, regnames);
+                }
             },
             BlockItem::Stmt(s) => collect_local_decls_stmt(s, out, types, quals, regnames),
             _ => {},

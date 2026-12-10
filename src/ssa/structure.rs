@@ -155,11 +155,91 @@ pub(super) fn is_structured(body: &Block) -> bool {
 /// 留在 AST 通道上（没有 bail 文本），而「没进 SSA」与「进了但没优化到」在产物上
 /// 长得一模一样。两者只靠读代码区分不是办法。
 pub fn structured_reject(body: &Block) -> Option<String> {
+    // `stmt_reject` 只沿**语句**下探；`Stmt::AsmGoto` 藏在 `({ ... })` 语句表达式里
+    // 时（内联 `always_inline` 的 `asm goto` 函数进入 `if` 条件就是这一形）它会漏掉，
+    // 于是 `build.rs` 的 `lower_stmt` 把这条语句落进 `_ => {}` **静默丢掉**：jump-label
+    // 的 `.pushsection` 表项整块消失（实测 `use()` 的 `arch_static_branch` 内联后
+    // `__jump_table` 0 条重定位）。这条判据跨越表达式位置，故单独扫一遍。
+    if has_asm_goto_deep(body) {
+        return Some("asm goto".to_string());
+    }
     body.items.iter().find_map(|item| match item {
         BlockItem::Stmt(s) => stmt_reject(s),
         BlockItem::Decl(Decl::Func(f)) => f.body.as_ref().and_then(structured_reject),
         _ => None,
     })
+}
+
+/// `asm goto` 是否出现在函数体的任意位置（含 `Expr::StmtExpr` 的块）。
+fn has_asm_goto_deep(body: &Block) -> bool {
+    body.items.iter().any(item_has_asm_goto)
+}
+
+fn item_has_asm_goto(item: &BlockItem) -> bool {
+    match item {
+        BlockItem::Stmt(s) => stmt_has_asm_goto(s),
+        BlockItem::Decl(Decl::Func(f)) => f.body.as_ref().is_some_and(has_asm_goto_deep),
+        BlockItem::Decl(Decl::Var(v)) => v.init.as_ref().is_some_and(expr_has_asm_goto),
+        _ => false,
+    }
+}
+
+fn expr_has_asm_goto(e: &Expr) -> bool {
+    let mut hit = false;
+    // 复用现成的穷举表达式遍历（`opt::visit_expr_stmtexprs` 会走到所有语句表达式），
+    // 再对它们的块做语句级递归 —— 不另写一套表达式匹配树。
+    crate::opt::visit_expr_stmtexprs(e, &mut |items| {
+        if !hit && items.iter().any(item_has_asm_goto) {
+            hit = true;
+        }
+    });
+    hit
+}
+
+fn stmt_has_asm_goto(s: &Stmt) -> bool {
+    match s {
+        Stmt::AsmGoto { .. } => true,
+        Stmt::Expr { e, .. } => expr_has_asm_goto(e),
+        Stmt::Return { val, .. } => val.as_ref().is_some_and(expr_has_asm_goto),
+        Stmt::If {
+            cond, then_, else_, ..
+        } => {
+            expr_has_asm_goto(cond)
+                || stmt_has_asm_goto(then_)
+                || else_.as_ref().is_some_and(|e| stmt_has_asm_goto(e))
+        },
+        Stmt::While { cond, body, .. } => expr_has_asm_goto(cond) || stmt_has_asm_goto(body),
+        Stmt::Do { body, cond, .. } => stmt_has_asm_goto(body) || expr_has_asm_goto(cond),
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            init.as_ref().is_some_and(|i| stmt_has_asm_goto(i))
+                || cond.as_deref().is_some_and(expr_has_asm_goto)
+                || step.as_deref().is_some_and(expr_has_asm_goto)
+                || stmt_has_asm_goto(body)
+        },
+        Stmt::Block { b, .. } => has_asm_goto_deep(b),
+        Stmt::Label { stmt, .. } => stmt_has_asm_goto(stmt),
+        Stmt::Switch {
+            expr,
+            cases,
+            prelude,
+            ..
+        } => {
+            expr_has_asm_goto(expr)
+                || prelude.iter().any(item_has_asm_goto)
+                || cases.iter().any(|c| {
+                    c.val.as_ref().is_some_and(expr_has_asm_goto) || has_asm_goto_deep(&c.body)
+                })
+        },
+        Stmt::GotoIndirect { expr, .. } => expr_has_asm_goto(expr),
+        Stmt::Invoke { call, .. } => stmt_has_asm_goto(call),
+        _ => false,
+    }
 }
 
 fn stmt_reject(s: &Stmt) -> Option<String> {
@@ -184,13 +264,54 @@ fn stmt_reject(s: &Stmt) -> Option<String> {
 /// 函数体里有没有 goto / label / computed-goto —— 也就是「SSA→AST 结构化重建
 /// 无法忠实表达」的控制流。
 ///
-/// 这条判据决定 SSA 通道的**落地方式**，不再决定准入：
-///   * 有 ⇒ analysis-only：建 IR、算活性与家，把家写回**原封不动的 AST**，不重建；
+/// 这条判据决定 SSA 通道的**落地方式**：
+///   * 有 ⇒ 默认仍是 analysis-only：建 IR、算活性与家，把家写回**原封不动的 AST**；
+///     但 CFG 可约的那一族（无 `goto *expr`、无共享续体循环）现在会再重建一次，
+///     见 [`unstructured_rebuild_enabled`]；
 ///   * 无 ⇒ 照旧：跑 pass、重建、交付。
 ///
-/// 为什么不直接把非结构化 CFG 重建出来：重建器的 `while`/`if` 恢复算法以结构化
-/// CFG 为前提（`rebuild_cycle` 按循环头展开路径）。把不可约 CFG 塞进去会得到一条
-/// 「能编译、跑得动、但语义已经变了」的产物 —— 比 `luaV_execute` 拿不到寄存器更糟。
+/// 为什么不直接把非结构化 CFG 交给结构化重建：重建器的 `while`/`if` 恢复算法以
+/// 结构化 CFG 为前提（`rebuild_cycle` 按循环头展开路径）。把不可约 CFG 塞进去会
+/// 得到一条「能编译、跑得动、但语义已经变了」的产物 —— 比 `luaV_execute` 拿不到
+/// 寄存器更糟。可约的那一族也不是走结构化重建，而是 `force_flat` 的线性 CFG 直译。
+///
+/// 开关 `DCC_SSA_UNSTRUCT`：默认开，置 `0` 退回纯 analysis-only（与旧路径逐字相同）。
+/// 打开后 `opt::run_ssa_passes` 会对 `has_unstructured_flow` 为真、但无
+/// `goto *expr`、无共享续体循环的函数改用严格通道重建，于是它们第一次拿到完整
+/// SSA pass 管线（GVN/CSE/SCCP）而不只是寄存器家。
+///
+/// 判据本身（`Dispatch` / `has_multi_exit_cycle` 的反面）只是必要条件，等价性由
+/// 产物级门禁兜底：`-O0≡-O1≡-O2≡-O3` torture、SQLite `--verify` 哈希、Lua 输出、
+/// 夹具差分与可复现门禁。
+pub fn unstructured_rebuild_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_SSA_UNSTRUCT")
+            .map(|s| s != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// `DCC_SSA_UNSTRUCT_ONLY`：把上面的重建限制在名单内的函数（空 = 不限制）。
+///
+/// 只用于分诊：整文件级 ddmin 只能靠名单，单名开关跑几千轮。不进任何判据。
+pub fn unstructured_rebuild_only_allows(name: &str) -> bool {
+    static LIST: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let raw = std::env::var("DCC_SSA_UNSTRUCT_ONLY").ok()?;
+        let names: Vec<String> = raw
+            .split(',')
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect();
+        (!names.is_empty()).then_some(names)
+    });
+    match list {
+        None => true,
+        Some(v) => v.iter().any(|n| n == name),
+    }
+}
+
 pub fn has_unstructured_flow(body: &Block) -> bool {
     body.items.iter().any(item_has_unstructured_flow)
 }

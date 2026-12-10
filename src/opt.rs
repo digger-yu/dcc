@@ -1128,7 +1128,7 @@ fn run_ssa_passes(
             // 它在准入判据之前算：`func_has_unsafe_ssa_pattern` 里「static const 局部」
             // 那一条只对**会重建**的通道成立（重建会丢掉 `is_static`），analysis-only
             // 不重建、不产代码，所以那里要放行（见该函数内的注释）。
-            let unstructured = {
+            let mut unstructured = {
                 let _s = crate::pass_probe::span("run_ssa_passes#gate_unstructured");
                 f.body
                     .as_ref()
@@ -1288,6 +1288,57 @@ fn run_ssa_passes(
                 );
             }
             if let Some(mut ssa) = built {
+                // 非结构化函数里「CFG 可约」的那一族也走完整 SSA 往返（开关
+                // `DCC_SSA_UNSTRUCT`，默认开）。
+                //
+                // 判据与重建器同源，两条都会让重建沉默地出错，所以只认它们的反面：
+                //   * `Terminator::Dispatch`（`goto *expr`）—— 边在运行期才知道，
+                //     重建器无法枚举，`rebuild` 里对它是 `debug_assert!(false)`；
+                //   * `has_multi_exit_cycle` —— 循环体与续体共享，结构化 AST 表达不了
+                //     （结构化通道本来就因此整函数退出）。
+                //
+                // 为什么必须换一份 IR：上面那次是按 `analysis_only` 建的，它放松了
+                // 「短路右操作数带副作用」与「三元两侧都执行」两条拒收判据（见
+                // `Builder::analysis_only`）—— 那份 IR 若直接重建，被保护的求值会
+                // 提前发生。所以这里用严格通道重建一次；它拒收（`None`）就退回分析
+                // 通道的结果，行为与旧路径逐字相同。
+                if unstructured
+                    && crate::ssa::structure::unstructured_rebuild_enabled()
+                    && crate::ssa::structure::unstructured_rebuild_only_allows(&f.name.name)
+                {
+                    let has_dispatch = ssa
+                        .blocks
+                        .values()
+                        .any(|b| matches!(b.term, crate::ssa::ir::Terminator::Dispatch { .. }));
+                    if !has_dispatch && !crate::ssa::has_multi_exit_cycle(&ssa) {
+                        if let Some(mut strict) = crate::ssa::build_from_func(f) {
+                            // 预筛读的是 analysis IR；严格通道可能因拒收而改变形状，
+                            // 所以两条门禁在真正要重建的 IR 上再确认一次。
+                            let strict_dispatch = strict.blocks.values().any(|b| {
+                                matches!(b.term, crate::ssa::ir::Terminator::Dispatch { .. })
+                            });
+                            let promotable =
+                                !strict_dispatch && !crate::ssa::has_multi_exit_cycle(&strict);
+                            if promotable {
+                                // 这类函数的块与边是 `goto` 拼出来的：结构化重建要把标签块
+                                // 压回 while/if 树，而「标签块同时是汇合点、前驱里有一条
+                                // `return` 边」的形状会丢块体（实测 `sqlite3Malloc` 的
+                                // `sqlite3_mutex_leave` 消失 ⇒ 死锁）。改走已验证的线性
+                                // CFG 直译：块序、标签与内边拷贝逐块机械展开。
+                                strict.force_flat = true;
+                                if std::env::var_os("DCC_SSA_STRUCT_PROBE").is_some() {
+                                    eprintln!(
+                                        "dcc: ssa-struct fn={} family=rebuildable-promoted-flat blocks={}",
+                                        f.name.name,
+                                        strict.blocks.len()
+                                    );
+                                }
+                                ssa = strict;
+                                unstructured = false;
+                            }
+                        }
+                    }
+                }
                 // CFG 规模闸门（精确读数，AST 那条预算只是上界估计）。超过它：
                 // 结构化重建本来就已改走线性 CFG 直译，而 passes 的代价随块数
                 // 超线性（实测 4005 块 = 82 s、16k 块 = E1137 OOM）⇒ 整函数退回
@@ -1307,6 +1358,19 @@ fn run_ssa_passes(
                     }
                     opt_skip_trace(f, "ssa-block-budget");
                     continue;
+                }
+                // 诊断窗口：`DCC_SSA_IR_PRE=1` 打印**进 pass 之前**的 IR（`DCC_SSA_IR_DUMP`
+                // 打的是过完 pass 的）。区别这两份才能分清「构建器造错了」与「某个 pass
+                // 改错了」——`DCC_SSA_UNSTRUCT` 这条通道上的重建错误以前只能二选一地猜。
+                if std::env::var_os("DCC_SSA_IR_PRE").is_some() {
+                    let want = std::env::var("DCC_SSA_IR_PRE_FN").ok();
+                    if want.as_deref().map(|w| f.name.name == w).unwrap_or(true) {
+                        eprintln!(
+                            "==== [SSA IR PRE] {} ====\n{}",
+                            f.name.name,
+                            crate::ssa::dump_function(&ssa)
+                        );
+                    }
                 }
                 if memdbg {
                     memdbg_ir = (
@@ -1333,6 +1397,39 @@ fn run_ssa_passes(
                 // 路径上没有 phi 物化、没有表达式内联、没有块序重排 —— 产物只在
                 // 「某个局部从栈槽变成了 callee-saved 号」这一件事上变化。
                 if unstructured {
+                    // 普查窗口 `DCC_SSA_STRUCT_PROBE=1`：把**仍留在 analysis-only** 的
+                    // 非结构化函数分成三族。`rebuildable` 一族说明它本可走
+                    // `DCC_SSA_UNSTRUCT` 通道却被挡下（开关关闭，或严格构建拒收）：
+                    //   * `Dispatch`（`goto *expr`）—— 重建只能表达常量标号，无法枚举边；
+                    //   * `has_multi_exit_cycle` —— 循环体与续体共享，结构化重建表达不了；
+                    //   * 其余 —— CFG 可约，走 `force_flat` 的线性直译即可重建。
+                    // 只写 stderr，不进任何判据，也不影响产物。
+                    if std::env::var_os("DCC_SSA_STRUCT_PROBE").is_some() {
+                        let has_dispatch = ssa
+                            .blocks
+                            .values()
+                            .any(|b| matches!(b.term, crate::ssa::ir::Terminator::Dispatch { .. }));
+                        let multi_exit = !has_dispatch && crate::ssa::has_multi_exit_cycle(&ssa);
+                        let insts: usize = ssa
+                            .blocks
+                            .values()
+                            .map(|b| b.insts.len() + b.phis.len())
+                            .sum();
+                        let family = if has_dispatch {
+                            "dispatch"
+                        } else if multi_exit {
+                            "multi-exit-cycle"
+                        } else {
+                            "rebuildable"
+                        };
+                        eprintln!(
+                            "dcc: ssa-struct fn={} family={} blocks={} insts={}",
+                            f.name.name,
+                            family,
+                            ssa.blocks.len(),
+                            insts
+                        );
+                    }
                     // 只有「后端认寄存器家」的目标才跑分配。非 x86_64 后端的变量模型
                     // 只有栈（`codegen::shared::homes::home_support`），给出 `Reg` 家会被
                     // 发射前的 `check_program_homes` 判成 E1130 硬错误 —— 实测
@@ -2591,6 +2688,17 @@ fn items_have_unsafe_ssa_pattern(items: &[BlockItem], allow_static_locals: bool)
                 unsafe_hit("vla", &v.name.name);
                 return true;
             }
+            // 初始化式也是声明位置：内联后的 VLA 体就藏在
+            // `int t = avx(n)` 展开出的 `({ int v[n]; … })` 里。旧实现只看声明
+            // **本身**的类型，语句表达式里的 VLA / `cleanup` / static 全部漏网
+            // ⇒ 函数进了 SSA，重建把 `v[n]` hoist 到函数顶部，尺寸按尚未赋值的
+            // 局部求值：实测 m37 `for (k…) { int t = avx((k%7)+1); … }` 得 9133，
+            // gcc / AST 通道是 8991。
+            if let Some(init) = &v.init {
+                if expr_has_unsafe_ssa_pattern(init, allow_static_locals) {
+                    return true;
+                }
+            }
             false
         },
         // 嵌套函数：重建后的体里**没有** `Decl::Func`（被前面的降低步骤按帧偏移另存），
@@ -2636,25 +2744,47 @@ fn stmt_has_unsafe_ssa_pattern(s: &Stmt, allow_static_locals: bool) -> bool {
             unsafe_hit("asm-goto", &format!("{}:{}", span.line, span.col));
             true
         },
-        Stmt::If { then_, else_, .. } => {
-            stmt_has_unsafe_ssa_pattern(then_, allow_static_locals)
+        Stmt::If {
+            cond, then_, else_, ..
+        } => {
+            expr_has_unsafe_ssa_pattern(cond, allow_static_locals)
+                || stmt_has_unsafe_ssa_pattern(then_, allow_static_locals)
                 || else_
                     .as_ref()
                     .is_some_and(|e| stmt_has_unsafe_ssa_pattern(e, allow_static_locals))
         },
         Stmt::Block { b, .. } => block_has_unsafe_ssa_pattern(b, allow_static_locals),
-        Stmt::While { body, .. } | Stmt::Do { body, .. } => {
-            stmt_has_unsafe_ssa_pattern(body, allow_static_locals)
-        },
-        Stmt::For { init, body, .. } => {
-            init.as_ref()
-                .is_some_and(|i| stmt_has_unsafe_ssa_pattern(i, allow_static_locals))
+        Stmt::While { cond, body, .. } | Stmt::Do { body, cond, .. } => {
+            expr_has_unsafe_ssa_pattern(cond, allow_static_locals)
                 || stmt_has_unsafe_ssa_pattern(body, allow_static_locals)
         },
-        Stmt::Switch { cases, prelude, .. } => {
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            init.as_ref()
+                .is_some_and(|i| stmt_has_unsafe_ssa_pattern(i, allow_static_locals))
+                || cond
+                    .as_ref()
+                    .is_some_and(|c| expr_has_unsafe_ssa_pattern(c, allow_static_locals))
+                || step
+                    .as_ref()
+                    .is_some_and(|st| expr_has_unsafe_ssa_pattern(st, allow_static_locals))
+                || stmt_has_unsafe_ssa_pattern(body, allow_static_locals)
+        },
+        Stmt::Switch {
+            expr,
+            cases,
+            prelude,
+            ..
+        } => {
             // prelude 里也能带「 unsafe 形态」（位域 RMW、可取址局部、VLA……），漏了它
             // 这个函数就会进到 SSA 并在重建时错值。
-            items_have_unsafe_ssa_pattern(prelude, allow_static_locals)
+            expr_has_unsafe_ssa_pattern(expr, allow_static_locals)
+                || items_have_unsafe_ssa_pattern(prelude, allow_static_locals)
                 || cases
                     .iter()
                     .any(|c| block_has_unsafe_ssa_pattern(&c.body, allow_static_locals))
@@ -2664,7 +2794,12 @@ fn stmt_has_unsafe_ssa_pattern(s: &Stmt, allow_static_locals: bool) -> bool {
         Stmt::Label { stmt, .. } => stmt_has_unsafe_ssa_pattern(stmt, allow_static_locals),
         // 语句表达式 `({...})` 里的声明也是声明：只看顶层 item 会漏掉它（实测：
         // `({ __attribute__((cleanup(cb))) long c = 4; ... })` 的清理在 -O2 静默消失）。
-        Stmt::Expr { e, .. } => expr_has_unsafe_ssa_pattern(e, allow_static_locals),
+        // `return ({…});` 与 `if (({…}))` 一类**表达式位置**同理 —— 只认 `Stmt::Expr`
+        // 会让 `return avx(n);`（内联出带 VLA 的 `({…})`）溜进 SSA。
+        Stmt::Expr { e, .. } | Stmt::Return { val: Some(e), .. } => {
+            expr_has_unsafe_ssa_pattern(e, allow_static_locals)
+        },
+        Stmt::GotoIndirect { expr, .. } => expr_has_unsafe_ssa_pattern(expr, allow_static_locals),
         _ => false,
     }
 }
@@ -27118,15 +27253,61 @@ mod tests {
         optimize(&mut module, 2);
         let body = &module.source().decls[0];
         if let Decl::Func(f) = body {
-            assert_eq!(
-                f.body.as_ref().unwrap().items.len(),
-                3,
-                "label after return must survive DCE"
+            let body = f.body.as_ref().unwrap();
+            // 只钉**语义不变量**：`goto found` 的目标标签与 `found` 之后的返回体都还在。
+            //
+            // 形状随通道而变，不能钉 items 计数：默认（`DCC_SSA_UNSTRUCT` 开）下这类
+            // 可约的 goto CFG 第一次进完整 SSA 往返，`rebuild_flat` 把块按序展开成
+            // `entry` / `if.then` / `if.else` / `if.end` / `label.found` 五个顶层标签；
+            // 退回 AST 通道（开关置 0）时用户标签保持原名 `found`。两条路径下
+            // 共同成立的只有「标签存在、每条 goto 都有对应标签、返回体没被清掉」。
+            fn walk_items(items: &[BlockItem], f: &mut dyn FnMut(&Stmt)) {
+                for item in items {
+                    if let BlockItem::Stmt(s) = item {
+                        walk_stmt(s, f);
+                    }
+                }
+            }
+            fn walk_stmts(b: &Block, f: &mut dyn FnMut(&Stmt)) {
+                walk_items(&b.items, f);
+            }
+            fn walk_stmt(s: &Stmt, f: &mut dyn FnMut(&Stmt)) {
+                f(s);
+                match s {
+                    Stmt::Label { stmt, .. } => walk_stmt(stmt, f),
+                    Stmt::If { then_, else_, .. } => {
+                        walk_stmt(then_, f);
+                        if let Some(e) = else_ {
+                            walk_stmt(e, f);
+                        }
+                    },
+                    Stmt::While { body, .. } | Stmt::Do { body, .. } => walk_stmt(body, f),
+                    Stmt::For { body, .. } => walk_stmt(body, f),
+                    Stmt::Block { b, .. } => walk_stmts(b, f),
+                    Stmt::Switch { prelude, cases, .. } => {
+                        walk_items(prelude, f);
+                        for c in cases {
+                            walk_stmts(&c.body, f);
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            let mut labels: Vec<String> = Vec::new();
+            let mut gotos: Vec<String> = Vec::new();
+            walk_stmts(body, &mut |s| match s {
+                Stmt::Label { name, .. } => labels.push(name.name.to_string()),
+                Stmt::Goto { target, .. } => gotos.push(target.name.to_string()),
+                _ => {},
+            });
+            assert!(
+                labels.iter().any(|l| l == "found" || l.ends_with(".found")),
+                "label after return must survive DCE: labels={labels:?}"
             );
-            assert!(matches!(
-                f.body.as_ref().unwrap().items[2],
-                BlockItem::Stmt(Stmt::Label { .. })
-            ));
+            assert!(!gotos.is_empty(), "`goto found` 本身不该被清：labels={labels:?}");
+            for g in &gotos {
+                assert!(labels.contains(g), "goto {g} 的目标标签不见了: labels={labels:?}");
+            }
         }
     }
 

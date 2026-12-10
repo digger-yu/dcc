@@ -884,6 +884,14 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                     // IR 里没有这个基名的任何读写：没有生命期可言，也就无从判断
                     // 「定义是否在 entry 块」，一律不绑。
                     None => Some("no-ir-presence"),
+                    // 只写不读（`uses == 0`）：值从来没被消费，绑号没有任何收益，却会
+                    // 在发射点**写一次那个寄存器**。SCCP / `dead_inst_elim` 现在都保留
+                    // 具名局部的定义（`PreservedDecl` 按基名读，use 集合看不到），于是
+                    // 「常量已传播、无 SSA 引用」的 `y = 31` 会作为死定义留在 IR 里；
+                    // 若它和另一个仍活着的变量共用号，这次写就把它毁掉。实测
+                    // gcc-torture `20040311-1.c` 的 `test3`: `y=31; -(x>>y)` 在 -O2 把
+                    // `y` 与 `x` 绑到 %rbx，`mov %eax,%ebx` 覆盖了 `x`，`test3(-1)` 由 1 变 0。
+                    Some(sp) if sp.uses == 0 => Some("write-only"),
                     Some(sp) => {
                         let defined = if ctx.unstructured {
                             assigned.contains(name)
@@ -1503,6 +1511,11 @@ fn scan_block(b: &Block, sc: &mut Scan) {
                     // 在 -O2 下 rc 从 37 变 67。
                     && v.addr_space == crate::ast::AddrSpace::None
                     && v.tls_model.is_none()
+                    // `_Atomic` 的两条可判落点：`_Atomic(type)` 进 `Type::Atomic`
+                    // （`bindable_ty` 已拦），声明符限定符进 `quals`（本行拦）。
+                    // 第三形 —— 说明符前缀 `_Atomic long x` —— 解析器不落任何字段
+                    // （`parser.rs` D691 只留诊断旗），这一层无从判断。
+                    && !v.quals.is_atomic()
                     && !matches!(v.ty, Type::Atomic(_));
                 let fresh = VarInfo {
                     ty: v.ty.clone(),
@@ -2797,9 +2810,14 @@ mod tests {
     }
 
     /// 类型/存储期/限定符各挡一条：volatile、static、浮点、数组、结构体、_Atomic。
+    ///
+    /// `_Atomic` 只能测 `_Atomic(type)` 那一形。说明符前缀（`_Atomic long at`）与
+    /// 声明符限定符（`int * _Atomic p`）在 AST 里都没有归宿 —— 解析器只记诊断旗
+    /// `atomic_spec_written`，不设 `Type::Atomic` 也不并进 `quals`（`parser.rs`
+    /// 的 D691 注释），所以本层无从区分它们与普通标量/指针。
     #[test]
     fn wrong_kind_variables_are_not_bound() {
-        let src = "long s(long n){volatile long v=1;static long st=2;double d=3.0;long arr[2]={4,5};struct P{long x;} p={6};_Atomic long at=7;return v+st+(long)d+arr[0]+p.x+at+n;}\n";
+        let src = "long s(long n){volatile long v=1;static long st=2;double d=3.0;long arr[2]={4,5};struct P{long x;} p={6};_Atomic(long) at=7L;return v+st+(long)d+arr[0]+p.x+at+n;}\n";
         let (_, _, _, plan) = run_pipeline(src, "s", 2, &ctx_default());
         // 每个都断言两条：既没被绑，又有一个**具体**的拒绝原因（原因可能是
         // 「类型不行 / 不是普通局部 / IR 里没它」，都成立即安全）。
@@ -3044,20 +3062,36 @@ mod tests {
         );
     }
 
-    /// 被常量折叠彻底拿掉使用的局部，在 IR 里连一次出现都没有 ⇒ 一律不绑。
+    /// 在 IR 里连一次出现都没有的局部 ⇒ 一律不绑（`no-ir-presence`）。
     ///
-    /// 这条不是「保守得没意义」，而是把上一条测试说不到的那一半说清楚：
-    /// `long a=65; if(a!=65) return 3;` 经过 SCCP 之后在 IR 里**没有任何**痕迹，
-    /// 于是它连候选者都不是（`no-ir-presence`）。第一版正是在这种名字上判成
-    /// 「区间退化成点 ⇒ 与别人不相交」而共用了 %rbx。
+    /// 这条不是「保守得没意义」，而是把上一条测试说不到的那一半说清楚：没有生命期
+    /// 可言的候选者若被当成「区间退化成点 ⇒ 与别人不相交」就会与别人共用 %rbx。
+    ///
+    /// 注意「被常量折叠的具名局部」**不再**属于这一类：SCCP / `dead_inst_elim` 现在
+    /// 都保留具名局部的定义点（`PreservedDecl` 的初始化式按基名读，本层 use 集合
+    /// 看不到那种引用，见 `passes.rs` 两处 `named` 判据），所以 `long a=65;` 折叠后
+    /// 仍有一条 `a = 65`。真正没有 IR 痕迹的是**从未被赋值/读取**的声明（下面的 `z`）。
     #[test]
     fn fully_folded_locals_have_no_ir_presence() {
-        let src =
-            "long s(void){long a=65;long b=66;if(a!=65)return 3;if(b!=66)return 4;return 0;}\n";
+        let src = "long s(void){long a=65;long z;if(a!=65)return 3;return 0;}\n";
         let (_, _, _, plan) = run_pipeline(src, "s", 2, &ctx_default());
-        assert!(plan.bindings.is_empty(), "全被折掉的名字不该被绑：{:?}", plan.bindings);
-        assert_eq!(reason_of(&plan, "a"), Some("no-ir-presence"));
-        assert_eq!(reason_of(&plan, "b"), Some("no-ir-presence"));
+        assert_eq!(reg_of(&plan, "z"), None, "IR 里没有痕迹的名字不该被绑：{:?}", plan.bindings);
+        assert_eq!(reason_of(&plan, "z"), Some("no-ir-presence"));
+    }
+
+    /// 只写不读的具名局部不绑（`write-only`）：它的写仍会被发射，绑号只会毁掉别人。
+    ///
+    /// gcc-torture `20040311-1.c` 的最小形状：`y = 31` 被 SCCP 常量传播后仍作为
+    /// 具名定义保留（`PreservedDecl` 按基名读），但它的唯一「使用」（`x >> y`）已被
+    /// 折成常量，于是 `y` 在 SSA 里零引用。`speculative_execution` 把 `x >> 31`
+    /// 提到 `y = 31` 之前，寄存器分配按 IR 顺序判定两者不相交、共用 %rbx，而重建
+    /// 又把声明式 `y = 31` 放回块首 —— 发射后 `%ebx` 里已是 31，`x` 被覆盖。
+    #[test]
+    fn write_only_local_is_not_bound() {
+        let src = "long s(long x){long y;y=31;return -(x>>y);}\n";
+        let (_, _, _, plan) = run_pipeline(src, "s", 2, &ctx_default());
+        assert_eq!(reg_of(&plan, "y"), None, "只写不读的名字不该被绑：{:?}", plan.bindings);
+        assert_eq!(reason_of(&plan, "y"), Some("write-only"));
     }
 
     /// 形参不绑：它在 IR 里的第一次出现是使用（值由 ABI 送进来），绑上就等于把

@@ -2337,3 +2337,88 @@ fn dominator_tree_agrees_with_set_reference() {
         }
     }
 }
+
+/// `case A: case B: body` 的空体标签必须贯入源码顺序的下一个 case。
+///
+/// 语句位置的 `switch` 由 `lower_switches_in_func` 先摊成 if 链并合并空体标签；
+/// 但内联体里的 `switch` 走不到那条 pass，最终落到 `build.rs::lower_switch` 的
+/// `SwitchTable` 支路。旧实现把所有落空体一律接到 `sw.exit`，共享分支的前几个
+/// 标签于是完全跳过 body —— 实测 Lua 的 `block_follow` 内联进 `while` 条件后，
+/// `case TK_ELSE: case TK_ELSEIF: case TK_END: case TK_EOS: return 1;` 的前三个
+/// 标签读到上一轮的陈旧返回槽（`unexpected symbol near 'end'`）。
+///
+/// 这里故意**不**跑 `lower_switches_in_func`：要测的就是 `SwitchTable` 那条支路。
+/// 但 `build_from_func` 的准入 `is_structured` 会拒收语句位置的 `Stmt::Switch`
+/// （见 `ssa/structure.rs::stmt_reject`），而它**不下探**表达式里的语句表达式；
+/// 把 switch 放进 `({...})` 正好绕过准入、又仍然落到 `lower_stmt` 的
+/// `Stmt::Switch` 臂 —— 与内联体里的 switch 同一形态。
+#[test]
+fn empty_case_labels_fall_through_to_next_case_bb() {
+    let src = "int f(int t){int r=0;({switch(t){case 1: case 2: case 3: r=7; break;\
+               default: r=0; break;}});return r;}\n";
+    let (prog, _d) = crate::parser::parse(src.as_bytes(), "t.c");
+    let mut decl = prog
+        .decls
+        .into_iter()
+        .find(|d| matches!(d, crate::ast::Decl::Func(_)))
+        .expect("语料里应有函数");
+    let crate::ast::Decl::Func(f) = &mut decl else {
+        unreachable!()
+    };
+    let func = build_from_func(f).expect("应能进 SSA");
+    let jump_to = |bb: &str| match &func.blocks[bb].term {
+        Terminator::Jump(t) => t.clone(),
+        other => panic!("{bb} 应以 Jump 结束，实际 {other:?}"),
+    };
+    assert_eq!(jump_to("sw.case.1"), "sw.case.2");
+    assert_eq!(jump_to("sw.case.2"), "sw.case.3");
+    assert_eq!(jump_to("sw.case.3"), "sw.exit");
+    // 共享分支只有**最后一个**标签负有体, 只有它该出现在出口块的前驱里。
+    let exit_preds = &func.blocks["sw.exit"].preds;
+    assert!(exit_preds.iter().any(|p| p.as_str() == "sw.case.3"));
+    assert!(exit_preds.iter().any(|p| p.as_str() == "sw.default"));
+    assert!(!exit_preds.iter().any(|p| p.as_str() == "sw.case.1"));
+    assert!(!exit_preds.iter().any(|p| p.as_str() == "sw.case.2"));
+}
+
+/// 语句表达式尾部带标签外壳（`({ L: expr; })`）时，标签照样发射（`goto L` 仍要
+/// 能命中），但值仍取最内层表达式的值 —— 不能落到「当普通语句发」那条返回 0
+/// 的路径。
+///
+/// 修前 `build.rs` 的 `Expr::StmtExpr` 只认裸 `Stmt::Expr`，带标签的尾部被
+/// `lower_items` 当普通语句求值后丢弃（`let _ = lower_expr(e)`），值位置填
+/// `Operand::Int(0)`；实测 `(q+r)+({ skip: g(s); })` 在 -O1..-O3 得 5（= q+r），
+/// gcc 是 9。这里直接钉 IR：标签 BB 存在**并承载**那条加法，且右操作数是变量
+/// 而不是常量 0。`-O0` 不走 SSA（codegen 的 `emit_tail_labels` 早已剥壳），
+/// 所以只有 SSA 这一侧需要单独钉。
+#[test]
+fn stmt_expr_tail_label_keeps_value() {
+    let src = "int f(int n){ return 1 + ({ L: n; }); }\n";
+    let (prog, _d) = crate::parser::parse(src.as_bytes(), "t.c");
+    let mut decl = prog
+        .decls
+        .into_iter()
+        .find(|d| matches!(d, crate::ast::Decl::Func(_)))
+        .expect("语料里应有函数");
+    let crate::ast::Decl::Func(f) = &mut decl else {
+        unreachable!()
+    };
+    let func = build_from_func(f).expect("应能进 SSA");
+    let label_bb = super::build::label_bb_name("L");
+    let bb = func
+        .blocks
+        .get(&label_bb)
+        .unwrap_or_else(|| panic!("尾部标签必须发射出 BB {label_bb}（供 goto 命中）"));
+    assert!(
+        bb.insts.iter().any(|i| matches!(
+            &i.kind,
+            InstKind::Bin {
+                op: BinOp::Add,
+                r: Operand::Var(v),
+                ..
+            } if v.base == "n"
+        )),
+        "尾部标签表达式的值必须进 IR（右操作数应为变量 n，而不是常量 0）: {:?}",
+        bb.insts
+    );
+}
