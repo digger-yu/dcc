@@ -24,6 +24,30 @@ that dcc's binary produced, and it does not match what gcc's binary
 produces. They are open correctness defects to be fixed, not waived; the
 gate stays red until they are.
 
+## Performance at a glance: dcc vs gcc at all four levels
+
+SQLite 3.54.1, `speedtest1 --verify --testset main,cte,orm,fp --memdb :memory:`,
+median of 5 interleaved rounds, both compilers rebuilt from clean at every
+level (`scripts/bench_sqlite.sh`). `1.00×` would be parity.
+
+| level | gcc | dcc | dcc / gcc |
+|---|---:|---:|---:|
+| `-O0` | 8144 ms | 11738 ms | 1.44× |
+| `-O1` | 4637 ms | 9048 ms | 1.95× |
+| `-O2` | 3968 ms | 8958 ms | 2.26× |
+| `-O3` | 3963 ms | 9010 ms | 2.27× |
+
+- gcc gains most at `-O0` → `-O1` (8144 → 4637 ms, −43%), another 14% at
+  `-O2`, then flattens (`-O3` 3963 ms).
+- dcc gains at `-O0` → `-O1` (11738 → 9048 ms, −23%), 1% at `-O2`, and
+  nothing at `-O3`.
+- So the gap is narrowest at `-O0` (1.44×) and settles at 2.26–2.27× from
+  `-O2` on. Quote `-O2`: **2.26× gcc**.
+- All eight builds produce the same verification hash
+  `65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`.
+
+Measurement recipe and caveats: "Performance: measurement detail" below.
+
 ## Latest: SQLite 3.54.1, per-file
 
 Source: `/root/sqlite-src-3540100`.
@@ -124,24 +148,15 @@ The five whole-suite errors are test-isolation artifacts (`symlink` leaves
 `x/y/z` for `zipfile`; `recoverfault` OOM iteration numbers shift with earlier
 allocations). All affected files pass alone, under gcc too.
 
-## Performance
+## Performance: measurement detail
 
-SQLite 3.54.1 amalgamation + `test/speedtest1.c` from the same tree,
+The table at the top of this report is from SQLite 3.54.1 amalgamation +
+`test/speedtest1.c` from the same tree,
 `speedtest1 --verify --testset main,cte,orm,fp --memdb :memory:`,
 median of 5 interleaved rounds (one execution per sample), clean builds,
 gcc 13.3.0 (`scripts/bench_sqlite.sh`). Measured 2026-12-10 with dcc
 `9778e4c15f98cfb0caeb8138df569e2114ea1f73bb7282bcac14bb670666be79`
 (commit `5fdc69e9`), source tree `/root/sqlite-src-3540100`.
-
-| level | gcc | dcc | dcc / gcc |
-|---|---:|---:|---:|
-| `-O0` | 8144 ms | 11738 ms | 1.44× |
-| `-O1` | 4637 ms | 9048 ms | 1.95× |
-| `-O2` | 3968 ms | 8958 ms | 2.26× |
-| `-O3` | 3963 ms | 9010 ms | 2.27× |
-
-All eight runs produce the same verification hash
-`65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`.
 
 > **Comparability caveat.** These are separate sessions on a shared box.
 > Absolute milliseconds drift by up to ±5% between sessions with
@@ -149,16 +164,15 @@ All eight runs produce the same verification hash
 > A plain cross-session difference of **≤2% is noise**, not evidence of a
 > code change; only the interleaved tables below should be read as deltas.
 
-dcc `-O0` → `-O2` is the whole optimisation budget (−24%); `-O3` buys
-nothing over `-O2`. The gate's own `speedtest1` measurement (a different
-amalgamation — the configure-generated one, `best-of-3`) gives gcc `-O2`
-4874 ms and dcc `-O2` 12280 ms, i.e. 2.52×; the absolute numbers are higher
-because that build enables more optional features.
+`-O3` buys nothing over `-O2`. The gate's own `speedtest1` measurement (a
+different amalgamation — the configure-generated one, `best-of-3`) gives
+gcc `-O2` 4874 ms and dcc `-O2` 12280 ms, i.e. 2.52×; the absolute numbers
+are higher because that build enables more optional features.
 
 The same recipe on the previously reported run (2026-12-09, combined
 Lua+SQLite script) gave 8262/4670/4035/3955 ms for gcc and
-11814/9045/9051/9020 ms for dcc — every level within 1.7% of the table
-above. That is below the ~2% noise floor noted above, so it is consistent
+11814/9045/9051/9020 ms for dcc — every level within 1.7% of the opening
+table. That is below the ~2% noise floor noted above, so it is consistent
 with the merge of the two benchmark drivers not moving the numbers; it is
 not proof that it did not.
 
@@ -284,8 +298,8 @@ so the next session does not re-litigate them.
 **1. Inlining budget (`DCC_INLINE_BODY_TU_NODES`).** `sqlite3.c` is a "giant
 TU" (max function body 17 050 nodes), so statement-position body splicing is
 on with a 60 k-node budget; trace at `-O2` shows 2 164 inline decisions and
-5 220 `语句位置展开预算用完` rejects. Raising the budget makes the object
-*worse*:
+5 220 rejects (the "statement-position expansion budget exhausted" diagnostic).
+Raising the budget makes the object *worse*:
 
 | budget | `sqlite3.c -O2` compile | `sqlite3.o` insns |
 |---|---:|---:|
@@ -405,22 +419,23 @@ LICM member subscript, frame `temp_slots`.
 DCC=target/release/dcc
 $DCC -O2 -o sqlite3 shell.c sqlite3.c -lpthread -ldl -lm
 
-# 逐文件套件（per-file 模式，每个文件独立进程 + 全新 testdir/）
+# per-file suite: one process per test file, fresh testdir/ each time
 OUT=/tmp/sqlite_suite_final \
 SQLITE_SRC=/root/sqlite-src-3540100 \
 SUITE_USER=dd SUITE_MODE=files LEVELS=2 \
     bash scripts/check_sqlite_suite.sh
 
-# 验证门禁（speedtest1 --verify + select/family/session/rtree/json/star）
-# 注意：脚本会从 $SQ_RUN/../src-orig/test/speedtest1.c 取上游负载，
-# src-orig 必须指向 3.54.1 源码树。
+# correctness gate: speedtest1 --verify + select/family/session/rtree/json/star
+# the script reads the upstream workload from $SQ_RUN/../src-orig/test/speedtest1.c,
+# so src-orig must point at the 3.54.1 source tree.
 ln -sfn /root/sqlite-src-3540100 /tmp/sqlite_suite_final/src-orig
 SQ_RUN=/tmp/sqlite_suite_final/run \
 WORK=/tmp/sqlite_verify_final2 LEVELS=2 \
     bash scripts/check_sqlite_verify.sh
 
-# 运行时性能（第 5 节的数字来源；Lua 侧见 docs/dcc-lua-build-verify-report.md）
-# 同时产出 docs/dcc-gcc-bench-report.md 第 7 节的编译期 / 峰值 RSS 数据。
+# runtime performance: source of the opening table; Lua numbers are in
+# docs/dcc-lua-build-verify-report.md. This run also feeds the compile-time and
+# peak-RSS data in section 7 of docs/dcc-gcc-bench-report.md.
 RUN_ROUNDS=5 SQLITE_DIR=/root/sqlite-src-3540100 \
     bash scripts/bench_sqlite.sh
 bash scripts/bench_report.sh
