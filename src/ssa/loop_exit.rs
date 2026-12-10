@@ -7,12 +7,18 @@
 // 关键纪律: 出口归属的判据与发射器必须同源 —— has_multi_exit_cycle / loop_exit_plan
 //   与 rebuild.rs 里各出口边发射点调同一个 loop_exit_plan, 改一边必须同时看另一边。
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use crate::ssa::cfg::{find_loop_body_multi, is_back_edge, term_succs, Dominators};
 use crate::ssa::inline_temps::is_synthetic_temp_base;
 use crate::ssa::ir::{Function, Terminator};
 use crate::ssa::rebuild::{is_loop_exit_pure_return, is_pass_hint_inst};
+
+type Shape = (Vec<String>, HashSet<String>);
+// header, latches, 字典序排过的 body。body 进键是为了让缓存自己证明「同一个循环」，
+// 不靠调用方约定；排序抵消 HashSet 的随机迭代序。
+type PlanKey = (String, Vec<String>, Vec<String>);
 
 thread_local! {
     /// 发射器同源信号：本次重建里 `loop_exit_plan` 出现过 `expressible=false`。
@@ -21,10 +27,64 @@ thread_local! {
     /// 历史上「判据说可以 / 发射器另作安排」的错位被 gcc 差分证伪过两次。
     /// `rebuild_block` 开头清零、重建结束后读取，命中就把整函数改走 CFG 直译。
     static NEEDS_FLAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 一次结构化重建内共享的循环结构事实。重建期间 `func`/`doms` 只读，所以
+    /// 同一 header 的答案唯一；`rebuild_cycle` 和 `loop_exit_owner` 原先各自现算，
+    /// 20 000 步的病理函数因此每步都重扫全 CFG（实测 ~360 µs/步、合计 7 s）。
+    /// `rebuild_block` 开头清空，绝不跨函数复用。
+    static SHAPE_CACHE: RefCell<HashMap<String, Option<Shape>>> = RefCell::new(HashMap::new());
+    /// 同上，出口所有权计划。缓存命中时必须重放 `NEEDS_FLAT`（见下）。
+    static PLAN_CACHE: RefCell<HashMap<PlanKey, LoopExitPlan>> = RefCell::new(HashMap::new());
 }
 
-pub(super) fn clear_needs_flat() {
+pub(super) fn clear_rebuild_caches() {
     NEEDS_FLAT.with(|c| c.set(false));
+    SHAPE_CACHE.with(|c| c.borrow_mut().clear());
+    PLAN_CACHE.with(|c| c.borrow_mut().clear());
+}
+
+/// [`loop_shape`] 的一次重建内缓存版。判据侧 `has_multi_exit_cycle` 不走缓存 ——
+/// 它可能在重建之外、函数被改写之后调用，缓存只对重建这段只读窗口有效。
+pub(super) fn loop_shape_cached(func: &Function, header: &str, doms: &Dominators) -> Option<Shape> {
+    if let Some(hit) = SHAPE_CACHE.with(|c| c.borrow().get(header).cloned()) {
+        return hit;
+    }
+    let out = loop_shape(func, header, doms);
+    SHAPE_CACHE.with(|c| {
+        c.borrow_mut().insert(header.to_string(), out.clone());
+    });
+    out
+}
+
+fn plan_key(header: &str, body: &HashSet<String>, latches: &[String]) -> PlanKey {
+    let mut names: Vec<String> = body.iter().cloned().collect();
+    names.sort();
+    (header.to_string(), latches.to_vec(), names)
+}
+
+/// [`loop_exit_plan`] 的一次重建内缓存版。
+///
+/// `loop_exit_plan` 有副作用：不可表达时置 `NEEDS_FLAT` 让整函数退 SSA。命中缓存时
+/// 必须重放这笔记账，否则发射器会按「可表达」继续发，而判据侧早已放行 —— 正是
+/// 本文件开头写的那类「判据说可以 / 发射器另作安排」错位。
+pub(super) fn loop_exit_plan_cached(
+    func: &Function,
+    header: &str,
+    body: &HashSet<String>,
+    latches: &[String],
+    doms: &Dominators,
+) -> LoopExitPlan {
+    let key = plan_key(header, body, latches);
+    if let Some(hit) = PLAN_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        if !hit.expressible {
+            NEEDS_FLAT.with(|c| c.set(true));
+        }
+        return hit;
+    }
+    let plan = loop_exit_plan(func, header, body, latches, doms);
+    PLAN_CACHE.with(|c| {
+        c.borrow_mut().insert(key, plan.clone());
+    });
+    plan
 }
 
 pub(super) fn needs_flat() -> bool {
@@ -593,11 +653,11 @@ pub(super) fn loop_exit_owner(
     body: &HashSet<String>,
     doms: &Dominators,
 ) -> LoopExitOwner {
-    let (latches, _) = match loop_shape(func, header, doms) {
+    let (latches, _) = match loop_shape_cached(func, header, doms) {
         Some(v) => v,
         None => return LoopExitOwner::Unsupported,
     };
-    let plan = loop_exit_plan(func, header, body, &latches, doms);
+    let plan = loop_exit_plan_cached(func, header, body, &latches, doms);
     // 分类口径必须与计划内部一致 (**发射区域**, 不是自然循环体): 用自然体就会把计划
     // 已经安排好的边重新判成另一类, 于是判据与发射器再次分叉。
     let inside = &plan.region;

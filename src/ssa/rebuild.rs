@@ -19,7 +19,9 @@ use crate::ssa::inline_temps::{
     is_synthetic_temp_base, lazy_operand_landed, plan_inlined_temps, InlinePlan,
 };
 use crate::ssa::ir::{Function, Inst, InstKind, Operand, OrderedNameSet, SsaVar, Terminator};
-use crate::ssa::loop_exit::{loop_exit_owner, loop_exit_plan, loop_shape, LoopExitOwner};
+use crate::ssa::loop_exit::{
+    clear_rebuild_caches, loop_exit_owner, loop_exit_plan_cached, loop_shape_cached, LoopExitOwner,
+};
 
 /// 一次重建允许的**总递归展开步数**（`rebuild_bb` + `rebuild_cycle` 的调用次数）。
 ///
@@ -146,7 +148,7 @@ pub fn rebuild_block(func: &Function) -> Block {
     REBUILD_STEPS.with(|c| c.set(0));
     CYCLE_OVER_BUDGET.with(|c| c.set(false));
     LAZY_GUARD_LANDED.with(|c| c.set(false));
-    crate::ssa::loop_exit::clear_needs_flat();
+    clear_rebuild_caches();
     let mut items: Vec<BlockItem> = Vec::new();
     let entry = func.entry.clone();
     let mut visited: HashSet<String> = HashSet::new();
@@ -1452,7 +1454,7 @@ fn rebuild_cycle(
     // 结构事实。两边各算一次就会因 `preds`/`succs` 缓存过期而看到不同的循环,
     // 那正是「判据放行但发射器无路可发」的另一半根源 (单 latch 会漏掉 continue 类
     // latch 所在的分支区域, 见 `find_loop_body_multi` 注释)。
-    let (latches, body_incl_header) = match loop_shape(func, header, doms) {
+    let (latches, body_incl_header) = match loop_shape_cached(func, header, doms) {
         Some(v) => v,
         // 找不到回边 —— 对 cycle entry 不该发生; 退化为按普通块重建 (与旧行为一致)。
         None => return,
@@ -1463,7 +1465,7 @@ fn rebuild_cycle(
         .cloned()
         .collect();
     // 出口所有权计划：续体唯一化 + 提升许可 + 5 个发射点共用的同一真源。
-    let plan = loop_exit_plan(func, header, &body_bbs_set, &latches, doms);
+    let plan = loop_exit_plan_cached(func, header, &body_bbs_set, &latches, doms);
 
     // Handle header phi nodes: map phi dest to the entry (first incoming) version.
     // In the AST representation, there is only one variable per base name,
@@ -2045,14 +2047,14 @@ fn fold_join(target: &str, func: &Function, stop_at: Option<&str>) -> String {
 /// 里面), 另一条路径什么也没有: 实测 `for(int i=0;i<n;i++){if(i==2)return 7;} return 1;`
 /// 在 `n=0` 时返回 0 而不是 1 (落出路径后面空无一物, 函数直接落到序言)。
 ///
-/// 续体由 [`loop_exit_plan`] 唯一给出 —— 与所有权模型同一个真源: 「续体只能发
+/// 续体由 [`loop_exit_plan_cached`] 唯一给出 —— 与所有权模型同一个真源: 「续体只能发
 /// 一次」在入口边上就等价于「续体就是汇聚点」。
 fn loop_entry_join(t: &str, f: &str, func: &Function, doms: &Dominators) -> Option<String> {
     for (entry, other) in [(t, f), (f, t)] {
         if !is_cycle_entry(entry, func, doms) {
             continue;
         }
-        let Some((latches, body)) = loop_shape(func, entry, doms) else {
+        let Some((latches, body)) = loop_shape_cached(func, entry, doms) else {
             continue;
         };
         let body_excl: HashSet<String> = body
@@ -2060,7 +2062,7 @@ fn loop_entry_join(t: &str, f: &str, func: &Function, doms: &Dominators) -> Opti
             .filter(|b| b.as_str() != entry)
             .cloned()
             .collect();
-        let plan = loop_exit_plan(func, entry, &body_excl, &latches, doms);
+        let plan = loop_exit_plan_cached(func, entry, &body_excl, &latches, doms);
         if plan.cont.as_deref() == Some(other) {
             return Some(other.to_string());
         }

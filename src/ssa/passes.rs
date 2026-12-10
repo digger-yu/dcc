@@ -24,6 +24,11 @@
 //   P17 gvn                         - 全局值编号 (SSA 上的同形计算归一 + phi 退化)
 //   P18 dead_store_elim             - 死存储消除 (局部 + 单入链全局)
 //   P19 jump_threading              - 跳转穿线 (常量分支折叠 + 空跳板合并 + CFG/phi 修补)
+//   P20 simplify_identities         - 恒等式化简 / 同型转换消除 (`x + 0`、`x * 1`、(T)x)
+//
+// 调度形态: -O2/-O3 的「数据流组」（dse/sccp/msf/vrp/gvn/simp/jt/die/dbe）是一个
+// **小不动点**（默认 2 轮、-O3 3 轮，`DCC_SSA_ROUNDS=N` 覆盖）。每个 pass 返回的
+// `changed` 决定是否再跑一轮 —— GCC 的 ccp/forwprop/dce/dominator 反复跑同一理由。
 
 use crate::ast::TyBox;
 use std::collections::{HashMap, HashSet};
@@ -69,6 +74,10 @@ fn run_with_opts_inner(
         // 清掉，在 -O1 却一直活到重建：它们让真正的临时值使用计数 >1 而无法
         // 内联，最终落成栈槽往返 + `add $0x0`。这里只开这一条无副作用的本地
         // 清理，不引入 GVN/SCCP 等全量 pass。
+        // 恒等式化简（P20）**不在 -O1 接线**：实测 `fs_open`/`mm_memory` 的 -O1
+        // 产物与不接线逐字节相同（命中 6 个函数，但省掉的都是 codegen 本来就会
+        // 折的 `x + 0`），而 -O1 的契约是「只付 SSA 往返的固定成本」。真要让 -O1
+        // 受益，得先有产物级读数，别凭形状加 pass。
         if level == 1 && !ssa_dbg_off("die") {
             crate::pass_probe::probe_fn("ssa.die@O1", || {
                 dead_inst_elim(func);
@@ -112,42 +121,97 @@ fn run_with_opts_inner(
     if !ssa_dbg_off("specex") {
         crate::pass_probe::probe_fn("ssa.specex", || speculative_execution(func));
     }
-    // P18 DSE: 用自有位置模型（Named/Via/Opaque）判「再没人读」的写。
-    if !ssa_dbg_off("dse") {
-        crate::pass_probe::probe_fn("ssa.dse", || dead_store_elim(func));
-    }
-    // 第二轮: GVN/SCCP 需要 SSA 值层面分析
-    if !ssa_dbg_off("sccp") {
-        crate::pass_probe::probe_fn("ssa.sccp", || sparse_conditional_constant_propagation(func));
-    }
-    // P15a member_store_forward: 跨块把「全路径最后都写同一 SSA 名」的结构体标量
-    // 字段的 MemberLoad 折叠成该名 (拷贝传播), 让 `if(c) a.x=i; else a.x=i; if(a.x!=i)`
-    // 里的 a.x 变 i。必须排在 VRP 之前: 折叠出的 `i != i` 由 VRP 折恒假、jt/dbe 删除死调用。
-    if !ssa_dbg_off("msf") {
-        crate::pass_probe::probe_fn("ssa.msf", || member_store_forward(func, strict_aliasing));
-    }
-    // P15b VRP: SCCP 已把能折的常量落到位 (且 eval_binop 不折比较, 正是 vrp13.c
-    // 一类"区间可证但非常量"的条件缺的那一环)。VRP 在此把区间事实沿边传播,
-    // 只把可证恒定的 Branch cond 写成 Operand::Int; 死块/死调用由随后的
-    // P19 穿线 + P18/P20 die/dbe 收尾。只改条件操作数, 不改 CFG, 形状与 SCCP 同构。
-    if !ssa_dbg_off("vrp") {
-        crate::pass_probe::probe_fn("ssa.vrp", || {
-            value_range_propagation_with_ranges(func, return_ranges)
-        });
-    }
-    // P17 GVN: SCCP 已把能折的常量落到位, 值编号因此能多归一一批同形计算。
-    if !ssa_dbg_off("gvn") {
-        crate::pass_probe::probe_fn("ssa.gvn", || gvn(func));
-    }
-    // P19 jump threading: 常量条件在此已全露出来, 穿线后需要再扫一遍死代码。
-    if !ssa_dbg_off("jt") {
-        crate::pass_probe::probe_fn("ssa.jt", || jump_threading(func));
-    }
-    if !ssa_dbg_off("die") {
-        crate::pass_probe::probe_fn("ssa.die", || dead_inst_elim(func));
-    }
-    if !ssa_dbg_off("dbe") {
-        crate::pass_probe::probe_fn("ssa.dbe", || dead_bb_elim(func));
+    // 第二轮: GVN/SCCP 需要 SSA 值层面分析。
+    //
+    // 这一组做成**小不动点**（默认 2 轮、-O3 3 轮，`DCC_SSA_ROUNDS=N` 可覆盖）。
+    // 判据不是「多跑更保险」，而是三条实测到的单趟缺口：
+    //   * `dse` 排在 `sccp` 之前 ⇒ `sccp` 折掉常量条件后新露出的死写这一趟没人清；
+    //   * `sccp` 折出的常量让 `gvn` 多归一一批同形计算，归一又给 `sccp` 新事实；
+    //   * `jt` 穿线后产生的新死块要等下一轮 `die`/`dbe`。
+    // GCC 让 `ccp`/`forwprop`/`dce`/`dominator` 反复跑是同一条理由
+    // （`tree-ssa-passes`：DCE 与 dominator 在整个优化过程中跑多次）。
+    // 每轮只在上一轮**真有改写**时继续，且轮数上限固定 —— 编译期预算优先。
+    //
+    // **只有实测幂等的 pass 进后续轮**。第一轮 = 旧管线逐位同序；`dse`/`msf`/`vrp`/`jt`
+    // 只跑第一轮，因为它们对自己的产物不幂等，第二轮会折出错值（实证：
+    // `DCC_SSA_OFF=vrp` 让 `tests/fixtures/c/loop_multi_exit.c -O2` 从「命中 return 得 -1」
+    // 恢复 `ALL OK`；`DCC_SSA_OFF=jt` 让 `opt/ssa_pipe_chain.c -O2` 的
+    // `ch_store=866988831` 恢复 17711；`opt/float_truth_condition.c -O2` 的死循环同源）。
+    // 后续轮只跑 `simp`/`sccp`/`gvn`/`die`/`dbe` —— 它们每轮都是「重算事实 + 只删/只缩」，
+    // 重复跑只会收敛。要放新 pass 进后续轮，先拿 `check_opt_equivalence.sh` 全量证实幂等。
+    // `DCC_SSA_ROUNDS=N` 只读一次：大 TU 里本函数要被调用几千次，逐函数 `getenv`
+    // 会变成几千次锁 + 字符串解析。
+    static ROUNDS_OVERRIDE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let env_rounds = *ROUNDS_OVERRIDE.get_or_init(|| {
+        std::env::var("DCC_SSA_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+    });
+    let max_rounds = env_rounds.unwrap_or(if level >= 3 { 3 } else { 2 }).max(1);
+    for round in 0..max_rounds {
+        let mut changed = false;
+        // 恒等式化简放在轮首：builder 的 `x + 0` 拷贝先被折掉，后面的 pass 少分析一层；
+        // GVN/SCCP 改写出的新恒等形状再由本轮末尾那次收掉。
+        if !ssa_dbg_off("simp") {
+            changed |= crate::pass_probe::probe_fn("ssa.simp", || simplify_identities(func));
+        }
+        // P18 DSE: 用自有位置模型（Named/Via/Opaque）判「再没人读」的写。
+        // 只跑第一轮：本轮实测它对自己的产物不幂等（见 `ssa.vrp`/`ssa.jt` 那一组注释）。
+        if round == 0 && !ssa_dbg_off("dse") {
+            changed |= crate::pass_probe::probe_fn("ssa.dse", || dead_store_elim(func));
+        }
+        if !ssa_dbg_off("sccp") {
+            changed |= crate::pass_probe::probe_fn("ssa.sccp", || {
+                sparse_conditional_constant_propagation(func)
+            });
+        }
+        // P15a member_store_forward: 跨块把「全路径最后都写同一 SSA 名」的结构体标量
+        // 字段的 MemberLoad 折叠成该名 (拷贝传播), 让 `if(c) a.x=i; else a.x=i; if(a.x!=i)`
+        // 里的 a.x 变 i。必须排在 VRP 之前: 折叠出的 `i != i` 由 VRP 折恒假、jt/dbe 删除死调用。
+        if round == 0 && !ssa_dbg_off("msf") {
+            changed |= crate::pass_probe::probe_fn("ssa.msf", || {
+                member_store_forward(func, strict_aliasing)
+            });
+        }
+        // P15b VRP: SCCP 已把能折的常量落到位 (且 eval_binop 不折比较, 正是 vrp13.c
+        // 一类"区间可证但非常量"的条件缺的那一环)。VRP 在此把区间事实沿边传播,
+        // 只把可证恒定的 Branch cond 写成 Operand::Int; 死块/死调用由随后的
+        // P19 穿线 + P18/P20 die/dbe 收尾。只改条件操作数, 不改 CFG, 形状与 SCCP 同构。
+        if round == 0 && !ssa_dbg_off("vrp") {
+            changed |= crate::pass_probe::probe_fn("ssa.vrp", || {
+                value_range_propagation_with_ranges(func, return_ranges)
+            });
+        }
+        // P17 GVN: SCCP 已把能折的常量落到位, 值编号因此能多归一一批同形计算。
+        if !ssa_dbg_off("gvn") {
+            changed |= crate::pass_probe::probe_fn("ssa.gvn", || gvn(func));
+        }
+        if !ssa_dbg_off("simp") {
+            changed |= crate::pass_probe::probe_fn("ssa.simp#2", || simplify_identities(func));
+        }
+        // P19 jump threading: 常量条件在此已全露出来, 穿线后需要再扫一遍死代码。
+        //
+        // **只跑第一轮**（实测，不是保守起见）：`jump_threading` 对自己的产物不幂等 ——
+        // 第二轮在已穿线/已合并的 CFG 上会折出错值。判据是四枚夹具的 -O2/-O3 执行差
+        // （`-O2` 与 `-O3` 各一组，`DCC_SSA_OFF=jt` 全绿、`DCC_SSA_ROUNDS=1` 全绿）：
+        //   * `tests/fixtures/opt/ssa_pipe_chain.c`  → `ch_store=866988831`（正确 17711）
+        //   * `tests/fixtures/opt/ssa_pipe_rotation.c`  → -O3 输出偏移
+        //   * `tests/fixtures/c/loop_multi_exit.c`    → 命中 `return` 的值变成 -1（应 42）
+        //   * `tests/fixtures/opt/float_truth_condition.c` → 编译产物死循环（超时）
+        // 根因（`jump_threading` 在空跳板/多前驱汇合点上修补 phi 的假设）单独立项；
+        // 在那之前它只跑一次，与旧管线逐位一致。其余 pass 都是幂等的（重复跑只收敛）。
+        if round == 0 && !ssa_dbg_off("jt") {
+            changed |= crate::pass_probe::probe_fn("ssa.jt", || jump_threading(func));
+        }
+        if !ssa_dbg_off("die") {
+            changed |= crate::pass_probe::probe_fn("ssa.die", || dead_inst_elim(func));
+        }
+        if !ssa_dbg_off("dbe") {
+            changed |= crate::pass_probe::probe_fn("ssa.dbe", || dead_bb_elim(func));
+        }
+        if !changed {
+            break;
+        }
     }
     if level >= 3 {
         if !ssa_dbg_off("sched") {
@@ -402,6 +466,191 @@ pub fn strength_reduction(func: &mut Function) -> bool {
         }
     }
     changed
+}
+
+// P20. 恒等式化简 / 同型转换消除
+
+/// `x + 0` / `x * 1` / `x | 0` / `(T)x`（x 已是 T）这类**没有计算的指令**。
+///
+/// 它们不是写代码的人写的，而是两条固定降级通道的产物：
+///   * 本 IR 没有 Copy 节点 ⇒ `y = x` 一律发成 `Bin{Add, x, Int(0)}`；
+///   * 整型提升/类型还原记在 dest 的类型上 ⇒ `(int)x`（x 已是 int）发成 `Cast{Int, x}`。
+/// 于是 `y = x` / `y = x * 1` 都成了**真实指令**，一路走到重建与发射：多一条
+/// `add $0, …`、多一次栈槽往返，还让 GVN/DSE/regalloc 多分析一批节点。
+/// 折掉之后连带收益在下游：临时量少一条 ⇒ 重建时更容易被单次使用内联。
+///
+/// 判据的三道闸都必须保留：
+///   * `src.ty == dest.ty` —— 本 IR 把「拷贝并转换」记在 dest 类型上，
+///     `short s; int c = s;` 与 `int c = s + 0;` 同形；折叠掉后者就丢了提升
+///     （`ValueNumber` 的注释记着同一个教训：70000 走一趟 short 回来变 4464）；
+///   * `src.base != dest.base` —— 同基名两版本之间的「拷贝」折叠后重建会塌缩成
+///     `x = x` 自引用（`gvn` 的 `register_rename` 调用点有 SQLite 的实测记录）；
+///   * 来源基名**单版本** —— 重建按基名塌缩，多版本基名在运行期那一刻可能读到后来的写
+///     （同 `gvn` / `non_propagatable_names` 的判据）。
+///
+/// 临时值 dest ⇒ 改写使用者并删除指令；具名变量 dest ⇒ **不删**（重建时这条指令就是
+/// 那条赋值语句的唯一来源），只把右式改写为最短等价形式 `Add(x, 0)`。
+pub fn simplify_identities(func: &mut Function) -> bool {
+    let named = local_object_names(func);
+    let var_table = collect_var_table(func);
+    let mut base_versions: HashMap<String, usize> = HashMap::new();
+    for v in var_table.values() {
+        *base_versions.entry(v.base.clone()).or_insert(0) += 1;
+    }
+    let mut total_changed = false;
+    // 折叠会串成链（`(int)(long)x`、`a = b = c`）；一轮只消化一层。
+    for _ in 0..4 {
+        let mut renames: HashMap<String, SsaVar> = HashMap::new();
+        let mut dead: HashSet<String> = HashSet::new();
+        let mut rewrote_in_place = false;
+        for bb_name in ordered_block_names(func) {
+            let Some(bb) = func.blocks.get_mut(&bb_name) else {
+                continue;
+            };
+            for idx in 0..bb.insts.len() {
+                let Some(dest) = bb.insts[idx].dest.clone() else {
+                    continue;
+                };
+                let Some(src) = identity_source(&bb.insts[idx].kind, &dest.ty) else {
+                    continue;
+                };
+                if src.ty != dest.ty || src.base == dest.base {
+                    continue;
+                }
+                if base_versions.get(&src.base).copied().unwrap_or(0) > 1 {
+                    continue;
+                }
+                if named.contains(&dest.base) {
+                    // 具名变量 dest 不删指令（重建时它就是那条赋值语句的唯一来源），
+                    // 只把右式规范成最短的拷贝形 `Add(src, 0)`，让 codegen 发一次
+                    // mov 而不是 imul/shl。已经规范过就不算改动，否则每轮都会重复
+                    // 记账，`for _ in 0..4` 会白跑满。
+                    // 仅限整数：指针的 `p = q` 走 Add 会变成指针算术，语义上要另判。
+                    if !dest.ty.is_int() {
+                        continue;
+                    }
+                    let already_copy = matches!(
+                        &bb.insts[idx].kind,
+                        InstKind::Bin { op: BinOp::Add, l: Operand::Var(v), r: Operand::Int(0) }
+                            if v.name() == src.name()
+                    );
+                    if !already_copy {
+                        bb.insts[idx].kind = InstKind::Bin {
+                            op: BinOp::Add,
+                            l: Operand::Var(src.clone()),
+                            r: Operand::Int(0),
+                        };
+                        rewrote_in_place = true;
+                    }
+                    continue;
+                }
+                if register_rename(&mut renames, &var_table, &dest, &src.name()) {
+                    // 只有改名真的登记成功才能删定义，否则会留下悬空 SSA 名（同 gvn）。
+                    dead.insert(dest.name());
+                }
+            }
+        }
+        if renames.is_empty() && !rewrote_in_place {
+            break;
+        }
+        // 必须先收敛成「A→C」再改写：`rename_uses` 每条操作数只查一次表，而本轮
+        // 登记出的链两端可能同时进了删除名单（`A→B` 与 `B→C` ⇒ `A` 被改成 `B`，
+        // 但 `B` 的定义也删了）。实测 `int f(int x){ return (x + 0) * 1; }` 的
+        // `-O2` 产物因此从 `mov %edi,%eax` 变成读一个未初始化的帧槽。
+        let closed = close_renames(&renames);
+        rename_uses(func, &closed);
+        if !dead.is_empty() {
+            for bb in func.blocks.values_mut() {
+                bb.insts
+                    .retain(|i| !i.dest.as_ref().is_some_and(|d| dead.contains(&d.name())));
+            }
+        }
+        total_changed = true;
+    }
+    total_changed
+}
+
+/// 把「A→B、B→C」这样的改名链一次性收敛成「A→C」。
+///
+/// `rename_uses` 对每条操作数只查一次表，所以链的两端若同时被删定义，中间那个名字
+/// 就会变成悬空引用（调用点注释里有实测）。遇到环则放弃该条目 —— 宁可少折一层，
+/// 不能留下没有定义的名字。
+fn close_renames(map: &HashMap<String, SsaVar>) -> HashMap<String, SsaVar> {
+    let mut out: HashMap<String, SsaVar> = HashMap::with_capacity(map.len());
+    for from in map.keys() {
+        let mut cur = map[from].clone();
+        let mut seen: HashSet<String> = HashSet::new();
+        seen.insert(from.clone());
+        let mut cyclic = false;
+        while let Some(next) = map.get(&cur.name()) {
+            if !seen.insert(cur.name()) {
+                cyclic = true;
+                break;
+            }
+            cur = next.clone();
+        }
+        if !cyclic {
+            out.insert(from.clone(), cur);
+        }
+    }
+    out
+}
+
+/// `kind` 是不是一条「结果就等于某个操作数」的指令；是则返回那个操作数。
+///
+/// 只对整数与指针类型生效：浮点有 `-0.0` / NaN，聚合是内存对象，二者的恒等式都不能
+/// 按这组规则折叠。返回的 `SsaVar` 类型由调用方再与 dest 比对（见 `simplify_identities`）。
+fn identity_source(k: &InstKind, dest_ty: &Type) -> Option<SsaVar> {
+    if !dest_ty.is_int() && !matches!(dest_ty, Type::Ptr(..)) {
+        return None;
+    }
+    let int_const =
+        |o: &Operand, n: i128| matches!(o, Operand::Int(v) | Operand::IntTy(v, _) if *v == n);
+    let var = |o: &Operand| match o {
+        Operand::Var(v) => Some(v.clone()),
+        _ => None,
+    };
+    match k {
+        InstKind::Bin { op, l, r } => match op {
+            BinOp::Add | BinOp::Or | BinOp::Xor => {
+                if int_const(r, 0) {
+                    var(l)
+                } else if int_const(l, 0) {
+                    var(r)
+                } else if matches!(op, BinOp::Or) {
+                    match (var(l), var(r)) {
+                        (Some(a), Some(b)) if a.base == b.base && a.version == b.version => Some(a),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            },
+            // `x - 0` / `x << 0` / `x >> 0`: 右侧为零即恒等。
+            BinOp::Sub | BinOp::Shl | BinOp::Shr => int_const(r, 0).then(|| var(l)).flatten(),
+            // `x * 1` / `x / 1`（除 1 不陷阱，任何符号位组合都等于 x）。
+            BinOp::Mul | BinOp::Div => {
+                if int_const(r, 1) {
+                    var(l)
+                } else if matches!(op, BinOp::Mul) && int_const(l, 1) {
+                    var(r)
+                } else {
+                    None
+                }
+            },
+            // `x & x` 同理；`&` 没有与 0 的恒等（那是吸收，需要造常量，另论）。
+            BinOp::And => match (var(l), var(r)) {
+                (Some(a), Some(b)) if a.base == b.base && a.version == b.version => Some(a),
+                _ => None,
+            },
+            _ => None,
+        },
+        InstKind::Cast { ty, e } => match e {
+            Operand::Var(v) if v.ty == *ty => Some(v.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// 扫描所有指令, 收集 SSA 变量名 -> 类型 的映射。
@@ -2384,7 +2633,9 @@ fn vrp_value_eq_range(
                 return Some(VrpRange::point(if op == BinOp::Ne { 1 } else { 0 }));
             }
         }
-        if let Some(ranges) = vrp_identity_merge_source_ranges(v, m, defs, known_names, 0) {
+        if let Some(ranges) =
+            vrp_identity_merge_source_ranges(v, m, defs, known_names, &mut HashMap::new(), 0)
+        {
             if !ranges
                 .iter()
                 .any(|range| range.lo <= target && target <= range.hi)
@@ -2412,7 +2663,8 @@ fn vrp_conversion_eq_range(
             continue;
         };
         if matches!(dst.ty, Type::Bool)
-            || vrp_identity_merge_source_ranges(dst, m, defs, known_names, 0).is_some()
+            || vrp_identity_merge_source_ranges(dst, m, defs, known_names, &mut HashMap::new(), 0)
+                .is_some()
         {
             continue;
         }
@@ -3172,14 +3424,25 @@ fn vrp_identity_merge_source_ranges(
     m: &VrpMap,
     defs: &HashMap<String, InstKind>,
     known_names: &HashSet<String>,
+    memo: &mut HashMap<String, Option<Vec<VrpRange>>>,
     depth: u8,
 ) -> Option<Vec<VrpRange>> {
+    // 深度不是结论而是截断：不缓存，保证缓存里的每一项都是真结果（与未加缓存时逐位等价）。
     if depth > 16 {
         return None;
     }
+    // 下面那个 `0..v.version` 循环会对**每个历史版本**再走一遍本函数，分支因子就是
+    // 版本数，深度 16 只能把指数从 N^N 降成 N^16 —— 一条 `a = x + 0` 型拷贝链够长
+    // 就足以卡死编译（实测 `tests/fixtures/c/array2d_global_stride.c -O2` 编译超时，
+    // `gdb` 停在 `VRP_MAX_CONDITION_CASES` 上层的这段递归里）。同一轮数据流里对
+    // 同一个名字的答案是唯一的（只依赖 v/m/defs/known_names），按名字记忆化即可把
+    // 每次查询压成 O(版本数)。memo 由最外层调用点持有，跨 transfer 不共享。
+    if let Some(hit) = memo.get(&v.name()) {
+        return hit.clone();
+    }
     let src = vrp_identity_source(v, defs)?;
     let src_full = vrp_full_range(&src.ty)?;
-    let recursive = vrp_identity_merge_source_ranges(&src, m, defs, known_names, depth + 1);
+    let recursive = vrp_identity_merge_source_ranges(&src, m, defs, known_names, memo, depth + 1);
     let has_recursive_merge = recursive.is_some();
     let mut ranges =
         recursive.unwrap_or_else(|| vrp_condition_source_ranges(&src, src_full, m, defs));
@@ -3196,12 +3459,14 @@ fn vrp_identity_merge_source_ranges(
         }
         let full = vrp_full_range(&previous.ty)?;
         let previous_ranges =
-            vrp_identity_merge_source_ranges(&previous, m, defs, known_names, depth + 1)
+            vrp_identity_merge_source_ranges(&previous, m, defs, known_names, memo, depth + 1)
                 .unwrap_or_else(|| vrp_condition_source_ranges(&previous, full, m, defs));
         ranges.extend(previous_ranges);
         has_merge = true;
     }
-    (has_merge || has_recursive_merge).then(|| vrp_normalize_ranges(ranges))
+    let out = (has_merge || has_recursive_merge).then(|| vrp_normalize_ranges(ranges));
+    memo.insert(v.name(), out.clone());
+    out
 }
 
 fn vrp_wrapping_source_ranges(
@@ -3222,7 +3487,7 @@ fn vrp_disjoint_source_ranges(
     defs: &HashMap<String, InstKind>,
     known_names: &HashSet<String>,
 ) -> Option<Vec<VrpRange>> {
-    vrp_identity_merge_source_ranges(v, m, defs, known_names, 0)
+    vrp_identity_merge_source_ranges(v, m, defs, known_names, &mut HashMap::new(), 0)
         .or_else(|| vrp_wrapping_source_ranges(v, m, defs))
 }
 
@@ -5859,9 +6124,19 @@ pub fn gvn(func: &mut Function) -> bool {
             };
             for idx in 0..bbm.insts.len() {
                 let Some(dest) = bbm.insts[idx].dest.clone() else {
-                    // 无 dest 的指令 (store 等) 是写屏障: 本块内可用表归零。
+                    // 无 dest 的指令 (store 等) 是写屏障: 本块内可用表按位作废。
+                    //
+                    // 以前一律 `local.clear()`，代价是 `s->a` 之后写 `s->b` 也要把
+                    // `s->a` 的可用性丢掉。这里对**可证明只写某个结构体字段**的
+                    // MemberStore 收窄到逐键判定（`member_key_overlaps`）：同基址、
+                    // 同结构体、非 union、两个字段都是非位域且字节偏移不同 ⇒ 必不重叠。
+                    // 判不了的（整对象写、指针写、union、位域、volatile）仍旧整表清空，
+                    // 与旧行为逐字节相同。
                     if inst_is_side_effecting(&bbm.insts[idx].kind) {
-                        local.clear();
+                        match member_store_loc(&bbm.insts[idx].kind) {
+                            Some(loc) => local.retain(|k, _| !member_key_overlaps(&k.shape, &loc)),
+                            None => local.clear(),
+                        }
                     }
                     continue;
                 };
@@ -6084,6 +6359,88 @@ fn collect_var_table(func: &Function) -> HashMap<String, SsaVar> {
         }
     }
     m
+}
+
+/// 一次「只写某个结构体的某个已知非位域字段」的存储位置。
+///
+/// 只服务 GVN 本块内可用表的**逐键失效**：判不了的形态一律返回 `None`，调用方保持
+/// 旧的整表清空。为什么值得为它单开一条：本 IR 没有 memory SSA，store 不进任何名字
+/// 链，于是「读了 `s->a`、写了 `s->b`、再读 `s->a`」这一族只能靠表内失效判定，
+/// 而整表清空会把不相干的可用性一起丢掉。
+#[derive(Debug)]
+struct MemberLoc {
+    /// 基址操作数的身份串（`operand_identity`）。读侧必须逐字相同才算「同一对象」，
+    /// 不同 SSA 名/不同指针一律按可能别名处理。
+    obj: String,
+    /// 基址操作数**自身**的类型（箭头是 `Ptr(结构)`），用来查字段偏移与位域标记。
+    obj_ty: Type,
+    field: String,
+}
+
+/// `MemberStore` 的字段写位置；不是「可证明只写单个非位域字段」就返回 `None`。
+fn member_store_loc(k: &InstKind) -> Option<MemberLoc> {
+    let InstKind::MemberStore {
+        obj,
+        obj_ty,
+        field,
+        is_volatile,
+        ..
+    } = k
+    else {
+        return None;
+    };
+    // volatile 访问每次都必须真的落盘，但这里只影响「能否复用读」，不影响正确性；
+    // 保守起见仍按整表作废处理。
+    if *is_volatile {
+        return None;
+    }
+    // `*p` 这类地址形态的成员写不在本判据里（`obj` 不是变量 ⇒ 别名关系不可知）。
+    if !matches!(obj, Operand::Var(_)) {
+        return None;
+    }
+    field_offset_in(obj_ty, field)?;
+    Some(MemberLoc {
+        obj: operand_identity(obj),
+        obj_ty: obj_ty.clone(),
+        field: field.clone(),
+    })
+}
+
+/// 结构体**直接**字段的（字节偏移, 是否位域）。
+///
+/// 只认直接字段：`find_field` 会递归进匿名成员，那条路径可能跨过匿名 union
+/// （两个不同名字落在同一偏移），于是「名字不同 ⇒ 存储不重叠」不再成立。
+fn field_offset_in(obj_ty: &Type, field: &str) -> Option<(usize, bool)> {
+    // union 有自己的 `Type::Union` 变体，`Struct` 分支里只需直接字段表；
+    // `reverse_sso` / `may_alias` 不改变「同一结构体的不同字段存储互斥」。
+    let Type::Struct(_, fields, _, _, _) = obj_ty else {
+        return None;
+    };
+    let f = fields.iter().find(|f| f.name == field)?;
+    Some((f.offset, f.bit_width.is_some()))
+}
+
+/// 该值编号条目是否可能被 `loc` 这次字段写覆盖。保守：判不了就 `true`（作废）。
+fn member_key_overlaps(k: &ValKey, loc: &MemberLoc) -> bool {
+    let ValKey::Member(obj, field, _) = k else {
+        // 非成员读（Load/Index、以及浮点/读静态符号的纯运算）保持旧行为：作废。
+        return true;
+    };
+    if obj != &loc.obj {
+        return true;
+    }
+    let Some((off_write, bit_write)) = field_offset_in(&loc.obj_ty, &loc.field) else {
+        return true;
+    };
+    let Some((off_read, bit_read)) = field_offset_in(&loc.obj_ty, field) else {
+        return true;
+    };
+    // 位域与相邻字段共享存储单元 ⇒ 一律按重叠处理。
+    if bit_write || bit_read {
+        return true;
+    }
+    // 非 union 结构体的直接字段字节区间互斥 ⇒ 偏移不同即不重叠。
+    off_write == off_read
 }
 
 /// 纯运算的表达式形状; `None` = 不参与值编号 (有副作用、读内存但带 volatile、
@@ -7886,6 +8243,55 @@ void straight_identity_reachable(int i)
     }
 
     #[test]
+    fn vrp_identity_merge_chain_terminates() {
+        // 回归: `vrp_identity_merge_source_ranges` 会为了「同基名的历史版本」递归,
+        // 分支因子是版本数。没有按名字记忆化时一条 `i = i + 0` 拷贝链就是 N^16 次
+        // 重算 (实测 `tests/fixtures/c/array2d_global_stride.c -O2` 编译卡死 60s+)。
+        // 这里的链长只要够长, 回归时会直接挂死而不是断言失败 —— 所以额外卡一个
+        // 宽松的墙钟上限, 让「慢了但没挂」也红。
+        let mut src = String::from(
+            "void link_error(void) __attribute__((noreturn));\nvoid copy_chain(int i)\n{\n",
+        );
+        for _ in 0..40 {
+            src.push_str("  i = i + 0;\n");
+        }
+        src.push_str("  if (i == 1)\n    link_error ();\n}\n");
+        let (prog, _) = crate::parser::parse(src.as_bytes(), "vrp-copy-chain.c");
+        let func = prog
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Func(f) if f.name.name == "copy_chain" => Some(f.as_ref()),
+                _ => None,
+            })
+            .unwrap();
+        let mut ssa = crate::ssa::build_from_func(func).unwrap();
+        let started = std::time::Instant::now();
+        run_with_opts(&mut ssa, 2, false);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "VRP 在拷贝链上耗时 {:?}, 疑似记忆化缺失",
+            started.elapsed()
+        );
+        // `i` 的取值集合始终含 1, 调用必须留下 (折叠掉就是误编译)。
+        let calls = ssa
+            .blocks
+            .values()
+            .flat_map(|b| &b.insts)
+            .filter(|i| {
+                matches!(
+                    &i.kind,
+                    InstKind::Call {
+                        callee: Operand::SymAddr(name, _),
+                        ..
+                    } if name == "link_error"
+                )
+            })
+            .count();
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
     fn vrp_folds_unsigned_wrapping_ranges() {
         let (prog, _) = crate::parser::parse(
             br#"
@@ -9352,6 +9758,259 @@ void cast_ge_reachable(unsigned int s)
     }
     // P12b ubsan_ir_instrument tests
 
+    // P20 simplify_identities tests
+
+    /// `(x + 0) * 1` 是一条完整的拷贝链：两个临时都要折掉，返回值直接是 x。
+    ///
+    /// 为什么链必须收敛（`close_renames`）：只做单次改名时 `_tbin_2` 会变成 `_tbin_1`，
+    /// 而 `_tbin_1` 的定义同时被删 —— 重建端读到一个从未定义的临时值（读帧槽垃圾）。
+    #[test]
+    fn simplify_identities_folds_copy_chain_to_source() {
+        let span = span();
+        let mut f = Function::new("s".into(), Type::Int, span.clone());
+        let x = sv("x", 0, Type::Int);
+        f.params.push(x.clone());
+        let t1 = sv("_tbin_1", 0, Type::Int);
+        let t2 = sv("_tbin_2", 0, Type::Int);
+        {
+            let bb = f.blocks.get_mut("entry").unwrap();
+            bb.insts.push(Inst {
+                dest: Some(t1.clone()),
+                kind: InstKind::Bin {
+                    op: BinOp::Add,
+                    l: Operand::Var(x.clone()),
+                    r: Operand::Int(0),
+                },
+                span: span.clone(),
+            });
+            bb.insts.push(Inst {
+                dest: Some(t2.clone()),
+                kind: InstKind::Bin {
+                    op: BinOp::Mul,
+                    l: Operand::Var(t1.clone()),
+                    r: Operand::Int(1),
+                },
+                span: span.clone(),
+            });
+            bb.term = Terminator::Ret {
+                val: Some(Operand::Var(t2)),
+            };
+        }
+        assert!(simplify_identities(&mut f));
+        let bb = f.blocks.get("entry").unwrap();
+        assert!(bb.insts.is_empty(), "整条拷贝链应被折掉：{:?}", bb.insts);
+        match &bb.term {
+            Terminator::Ret {
+                val: Some(Operand::Var(v)),
+            } => assert_eq!(v.name(), "x"),
+            other => panic!("返回值应直接是 x，实得 {other:?}"),
+        }
+    }
+
+    /// 具名变量的赋值语句是重建时那条赋值的唯一来源，只能改写右式，不能删。
+    #[test]
+    fn simplify_identities_keeps_named_assignment() {
+        let span = span();
+        let mut f = Function::new("s".into(), Type::Int, span.clone());
+        let x = sv("x", 0, Type::Int);
+        f.params.push(x.clone());
+        f.original_locals.insert("a".into());
+        let a = sv("a", 1, Type::Int);
+        {
+            let bb = f.blocks.get_mut("entry").unwrap();
+            bb.insts.push(Inst {
+                dest: Some(a.clone()),
+                kind: InstKind::Cast {
+                    ty: Type::Int,
+                    e: Operand::Var(x.clone()),
+                },
+                span: span.clone(),
+            });
+            bb.term = Terminator::Ret {
+                val: Some(Operand::Var(a)),
+            };
+        }
+        assert!(simplify_identities(&mut f));
+        let bb = f.blocks.get("entry").unwrap();
+        assert_eq!(bb.insts.len(), 1, "具名变量的赋值语句不得删除");
+        match &bb.insts[0].kind {
+            InstKind::Bin {
+                op: BinOp::Add,
+                r: Operand::Int(0),
+                ..
+            } => {},
+            other => panic!("应改写为拷贝形 `a = x + 0`，实得 {other:?}"),
+        }
+    }
+
+    /// 来源基名多版本时不得折叠：重建按基名塌缩，运行期那一刻可能是后来的写。
+    #[test]
+    fn simplify_identities_does_not_cross_multi_version_source() {
+        let span = span();
+        let mut f = Function::new("s".into(), Type::Int, span.clone());
+        let x1 = sv("x", 1, Type::Int);
+        let x2 = sv("x", 2, Type::Int);
+        let t = sv("_tbin_1", 0, Type::Int);
+        {
+            let bb = f.blocks.get_mut("entry").unwrap();
+            for d in [&x1, &x2] {
+                bb.insts.push(Inst {
+                    dest: Some(d.clone()),
+                    kind: InstKind::Bin {
+                        op: BinOp::Add,
+                        l: Operand::Int(1),
+                        r: Operand::Int(0),
+                    },
+                    span: span.clone(),
+                });
+            }
+            bb.insts.push(Inst {
+                dest: Some(t.clone()),
+                kind: InstKind::Bin {
+                    op: BinOp::Add,
+                    l: Operand::Var(x1.clone()),
+                    r: Operand::Int(0),
+                },
+                span: span.clone(),
+            });
+            bb.term = Terminator::Ret {
+                val: Some(Operand::Var(t)),
+            };
+        }
+        assert!(!simplify_identities(&mut f));
+        assert_eq!(f.blocks.get("entry").unwrap().insts.len(), 3);
+    }
+
+    /// `s->a` 的读在 `s->b` 的写之后仍可复用（同基址、同结构体、不同字段）。
+    #[test]
+    fn gvn_reuses_member_load_across_disjoint_field_store() {
+        let (mut f, l1, _) = member_load_feature_case("b", member_struct_ty(false));
+        assert!(gvn(&mut f), "不相交字段写之后应复用 s->a 的读");
+        let bb = f.blocks.get("entry").unwrap();
+        assert_eq!(bb.insts.len(), 2, "第二次 MemberLoad 应被归一：{:?}", bb.insts);
+        match &bb.term {
+            Terminator::Ret {
+                val: Some(Operand::Var(v)),
+            } => assert_eq!(v.name(), l1.name()),
+            other => panic!("应返回第一次读的值，实得 {other:?}"),
+        }
+    }
+
+    /// 同一个字段的写必须作废该字段的读（否则读到旧值）。
+    #[test]
+    fn gvn_does_not_reuse_member_load_across_same_field_store() {
+        let (mut f, _, l2) = member_load_feature_case("a", member_struct_ty(false));
+        assert!(!gvn(&mut f), "同字段写之后不得复用");
+        let bb = f.blocks.get("entry").unwrap();
+        assert_eq!(bb.insts.len(), 3);
+        match &bb.term {
+            Terminator::Ret {
+                val: Some(Operand::Var(v)),
+            } => assert_eq!(v.name(), l2.name()),
+            other => panic!("应返回第二次读的值，实得 {other:?}"),
+        }
+    }
+
+    /// union 的字段共享存储：名字不同也不能复用。
+    #[test]
+    fn gvn_does_not_reuse_member_load_across_union_field_store() {
+        let union_ty = Type::Union(
+            crate::symbol::Sym::intern("U"),
+            std::sync::Arc::new(member_fields()),
+            8,
+            false,
+            false,
+        );
+        let (mut f, _, l2) = member_load_feature_case("b", union_ty);
+        assert!(!gvn(&mut f), "union 字段写必须作废同基址的读");
+        let bb = f.blocks.get("entry").unwrap();
+        assert_eq!(bb.insts.len(), 3);
+        match &bb.term {
+            Terminator::Ret {
+                val: Some(Operand::Var(v)),
+            } => assert_eq!(v.name(), l2.name()),
+            other => panic!("应返回第二次读的值，实得 {other:?}"),
+        }
+    }
+
+    fn member_fields() -> Vec<Field> {
+        let mut a = type_field("a", Type::Int);
+        a.offset = 0;
+        let mut b = type_field("b", Type::Int);
+        b.offset = 4;
+        vec![a, b]
+    }
+
+    fn member_struct_ty(is_union: bool) -> Type {
+        if is_union {
+            Type::Union(
+                crate::symbol::Sym::intern("S"),
+                std::sync::Arc::new(member_fields()),
+                8,
+                false,
+                false,
+            )
+        } else {
+            Type::Struct(
+                crate::symbol::Sym::intern("S"),
+                std::sync::Arc::new(member_fields()),
+                8,
+                false,
+                false,
+            )
+        }
+    }
+
+    /// 构造 `_l1 = s->a; s-><store_field> = 1; _l2 = s->a; ret _l2`。
+    fn member_load_feature_case(store_field: &str, record_ty: Type) -> (Function, SsaVar, SsaVar) {
+        let span = span();
+        let mut f = Function::new("m".into(), Type::Int, span.clone());
+        let p = SsaVar {
+            base: "p".into(),
+            version: 0,
+            ty: ptr_to(record_ty.clone()),
+            span: span.clone(),
+        };
+        f.params.push(p.clone());
+        let l1 = sv("_l1", 0, Type::Int);
+        let l2 = sv("_l2", 0, Type::Int);
+        let load = |d: &SsaVar| Inst {
+            dest: Some(d.clone()),
+            kind: InstKind::MemberLoad {
+                obj: Operand::Var(p.clone()),
+                obj_ty: record_ty.clone(),
+                field: "a".into(),
+                ty: Type::Int,
+                is_volatile: false,
+                is_arrow: true,
+            },
+            span: span.clone(),
+        };
+        let store = Inst {
+            dest: None,
+            kind: InstKind::MemberStore {
+                obj: Operand::Var(p.clone()),
+                obj_ty: record_ty.clone(),
+                field: store_field.into(),
+                src: Operand::Int(1),
+                ty: Type::Int,
+                is_volatile: false,
+                is_arrow: true,
+            },
+            span: span.clone(),
+        };
+        {
+            let bb = f.blocks.get_mut("entry").unwrap();
+            bb.insts.push(load(&l1));
+            bb.insts.push(store);
+            bb.insts.push(load(&l2));
+            bb.term = Terminator::Ret {
+                val: Some(Operand::Var(l2.clone())),
+            };
+        }
+        (f, l1, l2)
+    }
+
     /// 除/模可能陷阱: 上提后会跳过原本保护它的控制流, 整个块放弃。
     #[test]
     fn gvn_merges_duplicate_int_expression() {
@@ -10529,9 +11188,12 @@ void cast_ge_reachable(unsigned int s)
         // SCCP 的 switch/条件改写、GVN 的值编号）原先只认无类型那形 ⇒ SCCP 之后第二轮
         // VRP 看不见 `IntTy(-6)`，8 枚 `vrp_folds_*` 各留一次 `link_error`。逐枚把两形
         // 并列写回（`Int` 单独出现的构造位不动），计数因此从 8 涨到 47。
+        // 48：`identity_source`（P20 恒等式化简）判定 `x + 0` / `x * 1` 的常量操作数，
+        // 两形并列读（`Operand::Int(v) | Operand::IntTy(v, _)`）—— 与别站同一条「两形
+        // 同读」的模式，不是新的生产位。
         assert_eq!(
             code_only.matches("Operand::IntTy(").count(),
-            47,
+            48,
             "带类型那形的出现次数变了 ⇒ 逐枚点名重核（不留没量到的读者）"
         );
         // 分裂拼接：这一枚针自己就带着被寻的那串字面，写成一句会自我命中（🟢 `D966` 那轮的课）

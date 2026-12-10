@@ -10,8 +10,8 @@ use crate::ssa::cfg::{
 };
 use crate::ssa::expr_rebuild::infer_binop_type;
 use crate::ssa::loop_exit::{
-    is_eh_pad, loop_exit_owner, loop_exit_plan, loop_shape, resolve_loop_exit_stub, LoopExitOwner,
-    LoopExitPlan,
+    clear_rebuild_caches, is_eh_pad, loop_exit_owner, loop_exit_plan, loop_exit_plan_cached,
+    loop_shape, resolve_loop_exit_stub, LoopExitOwner, LoopExitPlan,
 };
 use crate::ssa::rebuild::{
     branch_join, is_loop_exit_pure_return, is_lower_ir_temp_base, is_pass_hint_inst,
@@ -1083,6 +1083,45 @@ fn multi_exit_cycle_predicate_is_narrow_and_sound() {
 
 /// 取证辅助：取函数里**第一个**自然循环的节点头、所有权计划，以及每条出口边的
 /// `(原始目标, 折叠后代表块, 所有权)`。判据与发射器走同一套 API，这里也只是读它们。
+/// 重建期缓存必须与原计划逐字段一致，且清空后不得跨函数串味。
+/// `loop_exit_plan` 带 `NEEDS_FLAT` 副作用；命中缓存时重放它，因此这里同时钉住
+/// 「同形状同答案」和「不同函数清空后仍是自己的答案」。
+#[test]
+fn loop_exit_plan_cache_matches_uncached_across_functions() {
+    let cases = [
+        "int a(int n){for(int i=0;i<n;i++){if(i==2)return 7;}return 1;}\n",
+        "int a(int n){int k=n,s=0;while(k-- > 0){if(k==3)return 91;if(k==1)break;s+=k;}return s+1;}\n",
+        "int a(int n){int s=0;for(;;){s++;if(s>n)break;}return s;}\n",
+    ];
+    for src in cases {
+        let func = try_build(src, "a").expect("应能建 IR");
+        let doms = compute_dominators(&func);
+        for header in func.blocks.keys() {
+            let Some((latches, body_incl)) = loop_shape(&func, header, &doms) else {
+                continue;
+            };
+            let body: HashSet<String> = body_incl
+                .iter()
+                .filter(|b| b.as_str() != header.as_str())
+                .cloned()
+                .collect();
+            // 每次都先清空：模拟一次新函数进入 rebuild_block。
+            clear_rebuild_caches();
+            let plain = loop_exit_plan(&func, header, &body, &latches, &doms);
+            clear_rebuild_caches();
+            let cached = loop_exit_plan_cached(&func, header, &body, &latches, &doms);
+            let again = loop_exit_plan_cached(&func, header, &body, &latches, &doms);
+            assert_eq!(cached.cont, plain.cont, "header={header}");
+            assert_eq!(cached.reason, plain.reason, "header={header}");
+            assert_eq!(cached.expressible, plain.expressible, "header={header}");
+            assert_eq!(cached.allow_header_lift, plain.allow_header_lift, "header={header}");
+            assert_eq!(cached.region, plain.region, "header={header}");
+            assert_eq!(again.cont, cached.cont, "同一次重建内重复查必须同答");
+            assert_eq!(again.region, cached.region, "同一次重建内重复查必须同答");
+        }
+    }
+}
+
 fn shape_owners(
     src: &str,
     fname: &str,
