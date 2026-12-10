@@ -25,6 +25,9 @@
 //   P18 dead_store_elim             - 死存储消除 (局部 + 单入链全局)
 //   P19 jump_threading              - 跳转穿线 (常量分支折叠 + 空跳板合并 + CFG/phi 修补)
 //   P20 simplify_identities         - 恒等式化简 / 同型转换消除 (`x + 0`、`x * 1`、(T)x)
+//   P21 cross_block_load_cse        - 跨块可用内存读 (支配路径上的重复读归一)
+//   P22 loop_invariant_code_motion  - 循环不变纯计算上提到 preheader
+//   P23 cross_block_dead_store_elim - 跨块死写 (分支/汇合的 may-read 数据流)
 //
 // 调度形态: -O2/-O3 的「数据流组」（dse/sccp/msf/vrp/gvn/simp/jt/die/dbe）是一个
 // **小不动点**（默认 2 轮、-O3 3 轮，`DCC_SSA_ROUNDS=N` 覆盖）。每个 pass 返回的
@@ -182,9 +185,19 @@ fn run_with_opts_inner(
                 value_range_propagation_with_ranges(func, return_ranges)
             });
         }
+        // P22 LICM: 只上提纯计算 (无副作用/无访存/无陷阱), 避免给零次循环新增访存。
+        // 只跑第一轮：新 pass 先按不可重入处理，等全量证据。
+        if round == 0 && !ssa_dbg_off("licm") {
+            changed |= crate::pass_probe::probe_fn("ssa.licm", || loop_invariant_code_motion(func));
+        }
         // P17 GVN: SCCP 已把能折的常量落到位, 值编号因此能多归一一批同形计算。
         if !ssa_dbg_off("gvn") {
             changed |= crate::pass_probe::probe_fn("ssa.gvn", || gvn(func));
+        }
+        // P21 跨块可用内存读: GVN 已经把纯表达式与块内读收敛完, 这里再做一次
+        // 支配路径上的 load CSE。只跑第一轮（新 pass 先按不可重入处理，等全量证据）。
+        if round == 0 && !ssa_dbg_off("lcse") {
+            changed |= crate::pass_probe::probe_fn("ssa.lcse", || cross_block_load_cse(func));
         }
         if !ssa_dbg_off("simp") {
             changed |= crate::pass_probe::probe_fn("ssa.simp#2", || simplify_identities(func));
@@ -202,6 +215,12 @@ fn run_with_opts_inner(
         // 在那之前它只跑一次，与旧管线逐位一致。其余 pass 都是幂等的（重复跑只收敛）。
         if round == 0 && !ssa_dbg_off("jt") {
             changed |= crate::pass_probe::probe_fn("ssa.jt", || jump_threading(func));
+        }
+        // P23 跨块 DSE: P18 在分支处截断，这里在穿线之后补删「两个臂都写、之后
+        // 无人读」的具名局部写。只跑第一轮（新 pass 先按不可重入处理）。
+        if round == 0 && !ssa_dbg_off("dse2") {
+            changed |=
+                crate::pass_probe::probe_fn("ssa.dse2", || cross_block_dead_store_elim(func));
         }
         if !ssa_dbg_off("die") {
             changed |= crate::pass_probe::probe_fn("ssa.die", || dead_inst_elim(func));
@@ -6306,6 +6325,309 @@ pub fn gvn(func: &mut Function) -> bool {
     total_changed
 }
 
+// P22. SSA 级循环不变代码外提 (LICM)
+
+/// 把循环体内**纯粹、无陷阱、操作数在循环外已定义**的计算上提到唯一前驱块（preheader）。
+///
+/// 这一刀故意不碰内存读：本 IR 没有 memory SSA，也没有「指针可解引用 / 循环至少执行
+/// 一次」的事实，凭空上提一次 load 会给零次循环加上原本不存在的访存（非法指针时是
+/// 行为变化）。重复读的合并由 P21 在**已有可用性证据**时完成；等有支配性的
+/// dereference 事实后再在这里放开 load。
+///
+/// 只搬临时 dest：具名变量的赋值语句在重建时依赖它原来的位置，搬走会改变语句顺序。
+/// 除法/取模会陷阱，也不做投机。每个候选的 SSA 名不变，使用者无需改名；按 RPO +
+/// 块内顺序搬，保证被搬指令的操作数（若也是刚被搬走的）先到 preheader。
+pub fn loop_invariant_code_motion(func: &mut Function) -> bool {
+    let doms = crate::ssa::dominators(func);
+    let preds = crate::ssa::preds(func);
+    let order = crate::ssa::rpo(func);
+    let named = local_object_names(func);
+    let defs = collect_defs(func);
+    let fenv_access = func.fenv_access;
+    // 与 GVN 同源的「基名塌缩」闸：SSA 版本 `s.4` 看起来定义在循环外，但只要
+    // `s` 在循环里有新版本（phi / 后继写），重建按基名塌缩后 preheader 处读到的
+    // 就不是 `s.4` 而是循环里的值。实测 `opt_licm_hoist_order.c` 的第二循环
+    // 把 `_tbin_7(s.4,u.1)` 搬走后值全错。
+    let mut base_versions: HashMap<String, usize> = HashMap::new();
+    for v in collect_var_table(func).values() {
+        *base_versions.entry(v.base.clone()).or_insert(0) += 1;
+    }
+
+    // SSA 名 -> 定义所在块。判「操作数是否在循环外定义」要的是位置，collect_defs
+    // 只给形状，不能回答这个问题。
+    let mut def_block: HashMap<String, String> = HashMap::new();
+    for bb_name in func.blocks.keys() {
+        for inst in &func.blocks[bb_name].insts {
+            if let Some(d) = &inst.dest {
+                def_block.insert(d.name(), bb_name.clone());
+            }
+        }
+        for phi in &func.blocks[bb_name].phis {
+            def_block.insert(phi.dest.name(), bb_name.clone());
+        }
+    }
+    for p in &func.params {
+        def_block.remove(&p.name());
+    }
+
+    let mut headers: Vec<String> = func.blocks.keys().cloned().collect();
+    headers.sort();
+    let mut total_changed = false;
+    for header in headers {
+        let Some((_latches, body)) = crate::ssa::loop_exit::loop_shape(func, &header, &doms) else {
+            continue;
+        };
+        // 唯一入口前驱，且该前驱只走到头块 ⇒ preheader 在循环之前，且所有入口路径
+        // 都经过它。多入口 / 带其它后继的前驱一律不动，避免把指令放到错误路径上。
+        let outside: Vec<String> = preds
+            .get(&header)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| !body.contains(p))
+            .collect();
+        let [preheader] = outside.as_slice() else {
+            continue;
+        };
+        let Some(term) = func.blocks.get(preheader).map(|b| &b.term) else {
+            continue;
+        };
+        if crate::ssa::cfg::term_succs(term) != [header.as_str()] {
+            continue;
+        }
+
+        // 已搬走的 dest 视为「循环外可用」。多趟扫描保证 preheader 里的依赖顺序：
+        // 只有上一趟已经真正搬走的 dest 才算可用，一趟之内新登记的不能互相引用
+        // （RPO 靠后的块未必先 emission，提前记账会把 B 排到使用者 A 后面）。
+        let mut hoisted: HashSet<String> = HashSet::new();
+        let mut changed_header = false;
+        for _sweep in 0..4 {
+            let mut moves: HashMap<String, Vec<Inst>> = HashMap::new();
+            let mut newly: HashSet<String> = HashSet::new();
+            for bb_name in order.iter().filter(|b| body.contains(*b)) {
+                let Some(bb) = func.blocks.get(bb_name) else {
+                    continue;
+                };
+                for inst in &bb.insts {
+                    let Some(dest) = &inst.dest else {
+                        continue;
+                    };
+                    if named.contains(&dest.base) || inst_is_side_effecting(&inst.kind) {
+                        continue;
+                    }
+                    let Some(shape) = val_key(&inst.kind, &defs, &dest.ty) else {
+                        continue;
+                    };
+                    // 只读内存 / 读全局符号的纯运算不在这里搬（见函数注释）。
+                    if matches!(&shape, ValKey::Load(_) | ValKey::Member(..) | ValKey::Index(..))
+                        || inst_reads_symbol_value(&inst.kind)
+                    {
+                        continue;
+                    }
+                    if let InstKind::Bin { op, .. } = &inst.kind {
+                        if matches!(op, BinOp::Div | BinOp::Mod) {
+                            continue;
+                        }
+                    }
+                    if fenv_access && is_fp_flavored(&inst.kind, &dest.ty) {
+                        continue;
+                    }
+                    // 穷举操作数位置：漏一个就等于把仍在循环内定义的名字搬到它前面。
+                    let mut operands: Vec<&Operand> = Vec::new();
+                    match &inst.kind {
+                        InstKind::Bin { l, r, .. } => operands.extend([l, r]),
+                        InstKind::Un { e, .. } | InstKind::Cast { e, .. } => operands.push(e),
+                        InstKind::Select {
+                            cond, then_, else_, ..
+                        } => operands.extend([cond, then_, else_]),
+                        _ => continue,
+                    }
+                    let invariant = operands.iter().all(|o| match o {
+                        Operand::Var(v) => {
+                            base_versions.get(&v.base).copied().unwrap_or(0) <= 1
+                                && (!body.contains(
+                                    def_block.get(&v.name()).map(String::as_str).unwrap_or(""),
+                                ) || hoisted.contains(&v.name()))
+                        },
+                        _ => true,
+                    });
+                    if !invariant {
+                        continue;
+                    }
+                    moves.entry(bb_name.clone()).or_default().push(inst.clone());
+                    newly.insert(dest.name());
+                }
+            }
+            if moves.is_empty() {
+                break;
+            }
+            let pre = func.blocks.get_mut(preheader).unwrap();
+            for insts in moves.values() {
+                pre.insts.extend(insts.iter().cloned());
+            }
+            for (bb_name, moved) in &moves {
+                let names: HashSet<String> = moved
+                    .iter()
+                    .filter_map(|i| i.dest.as_ref().map(|d| d.name()))
+                    .collect();
+                let bb = func.blocks.get_mut(bb_name).unwrap();
+                bb.insts
+                    .retain(|i| !i.dest.as_ref().is_some_and(|d| names.contains(&d.name())));
+            }
+            hoisted.extend(newly);
+            changed_header = true;
+        }
+        total_changed |= changed_header;
+    }
+    total_changed
+}
+
+// P21. 跨块可用内存读 (available loads)
+
+/// 把「同一次内存读」的可用性沿 CFG 传到后续块，删掉支配路径上已经读过的重复读。
+///
+/// GVN 的内存读键（`ValKey::Load`/`Member`/`Index`，以及读全局符号值的纯运算）只进
+/// **块内**表：任何写/调用/带 memory clobber 的 asm 都会清空，且 `out_table` 从不携带
+/// 它们。于是
+/// ```c
+/// int a = *p + 1;
+/// if (c) { int b = *p + 1; return b; }   /* 第二次 *p 又发一次 mov */
+/// ```
+/// 这类「两个分支上各自重读同一地址」永远无法合并。这里给内存读单开一张可用表：
+/// `in[BB] = ⋂ out[pred]`（键和值名都必须相同），块内遇写按 `member_key_overlaps`
+/// 收窄失效，其余写/调用/volatile 整表作废。SSA 名不可变，所以「读发生在所有前驱
+/// 路径上」就足以安全复用该次读的结果。
+///
+/// 三道闸与 GVN 同源，缺一不可：
+///   * 只删临时 dest；具名变量的赋值是重建时那条语句的唯一来源；
+///   * 来源基名必须单版本 —— 重建按基名塌缩，多版本会读到运行期后来的写；
+///   * 未收敛的形状（`val_key == None`）、volatile、fenv 敏感运算一律不参与。
+///
+/// 用「每轮从 IR 重算 out 表」的方式做小不动点（上限 8）：循环头的可用性在首轮只能
+/// 从 preheader 来，latch 那一路要下一轮才补上；不在表间直接做单调并/交增量，避免
+/// 回边上的事实永远补不进来。
+pub fn cross_block_load_cse(func: &mut Function) -> bool {
+    let order = crate::ssa::rpo(func);
+    let preds = crate::ssa::preds(func);
+    let fenv_access = func.fenv_access;
+    let mut out: HashMap<String, HashMap<ValueNumber, String>> = HashMap::new();
+    let mut total_changed = false;
+
+    for _ in 0..8 {
+        // 每轮都按当前 IR 重算 defs/var_table：上一轮可能删掉了定义。
+        let defs = collect_defs(func);
+        let var_table = collect_var_table(func);
+        let named = local_object_names(func);
+        let mut base_versions: HashMap<String, usize> = HashMap::new();
+        for v in var_table.values() {
+            *base_versions.entry(v.base.clone()).or_insert(0) += 1;
+        }
+
+        let mut in_tables: HashMap<String, HashMap<ValueNumber, String>> = HashMap::new();
+        for bb_name in &order {
+            let mut cur: HashMap<ValueNumber, String> = HashMap::new();
+            let my_preds: Vec<String> = preds.get(bb_name).cloned().unwrap_or_default();
+            if let Some((first, rest)) = my_preds.split_first() {
+                if let Some(t) = out.get(first) {
+                    cur = t.clone();
+                }
+                for p in rest {
+                    let Some(t) = out.get(p) else {
+                        cur.clear();
+                        break;
+                    };
+                    cur.retain(|k, n| t.get(k).is_some_and(|m| m == n));
+                }
+            }
+            in_tables.insert(bb_name.clone(), cur);
+        }
+
+        let mut next_out: HashMap<String, HashMap<ValueNumber, String>> = HashMap::new();
+        let mut renames: HashMap<String, SsaVar> = HashMap::new();
+        let mut dead: HashMap<String, HashSet<String>> = HashMap::new();
+        for bb_name in &order {
+            let mut cur = in_tables.remove(bb_name).unwrap_or_default();
+            let Some(bbm) = func.blocks.get(bb_name) else {
+                continue;
+            };
+            for inst in &bbm.insts {
+                let Some(dest) = &inst.dest else {
+                    if inst_is_side_effecting(&inst.kind) {
+                        match member_store_loc(&inst.kind) {
+                            Some(loc) => cur.retain(|k, _| !member_key_overlaps(&k.shape, &loc)),
+                            None => cur.clear(),
+                        }
+                    }
+                    continue;
+                };
+                if dest.name().starts_with("__dcc_") {
+                    continue;
+                }
+                let Some(shape) = val_key(&inst.kind, &defs, &dest.ty) else {
+                    if inst_is_side_effecting(&inst.kind) {
+                        cur.clear();
+                    }
+                    continue;
+                };
+                let reads_memory =
+                    matches!(&shape, ValKey::Load(_) | ValKey::Member(..) | ValKey::Index(..))
+                        || inst_reads_symbol_value(&inst.kind);
+                if !reads_memory {
+                    continue;
+                }
+                if fenv_access && is_fp_flavored(&inst.kind, &dest.ty) {
+                    continue;
+                }
+                let key = ValueNumber {
+                    shape,
+                    res: type_tag_of(&dest.ty).unwrap_or_default(),
+                };
+                if let Some(prev) = cur.get(&key).cloned() {
+                    if !named.contains(&dest.base) {
+                        if let Some(target) = var_table.get(&prev) {
+                            if target.base != dest.base
+                                && base_versions.get(&target.base).copied().unwrap_or(0) <= 1
+                                && register_rename(&mut renames, &var_table, dest, &prev)
+                            {
+                                dead.entry(bb_name.clone()).or_default().insert(dest.name());
+                            }
+                        }
+                    }
+                } else {
+                    cur.insert(key, dest.name());
+                }
+            }
+            next_out.insert(bb_name.clone(), cur);
+        }
+
+        let stable = out == next_out;
+        out = next_out;
+        if renames.is_empty() {
+            if stable {
+                break;
+            }
+            continue;
+        }
+        // 必须先收敛改名链：`_tmem_41 → _tmem_31 → _tmem_25` 若只查一次表，
+        // 前者的使用者会留下指向「定义已被本轮删除」的 `_tmem_31`（实测
+        // `c_incomplete_fwd_member_stride.c -O2` 段错误）。`close_renames` 遇到环
+        // 会丢条目，那些定义也必须一起从删除名单里撤掉，否则同样悬空。
+        let closed = close_renames(&renames);
+        for names in dead.values_mut() {
+            names.retain(|n| closed.contains_key(n));
+        }
+        rename_uses(func, &closed);
+        for (bb_name, names) in &dead {
+            if let Some(bb) = func.blocks.get_mut(bb_name) {
+                bb.insts
+                    .retain(|i| !i.dest.as_ref().is_some_and(|d| names.contains(&d.name())));
+            }
+        }
+        total_changed = true;
+    }
+    total_changed
+}
+
 /// 登记一次「from → to」改名。返回 `false` 表示该源名已有改写(或被自己映射), 调用方
 /// **必须**因此放弃删除 from 的定义, 否则就会造出悬空引用。
 fn register_rename(
@@ -6578,6 +6900,185 @@ pub fn dead_store_elim(func: &mut Function) -> bool {
                 changed_any = true;
             }
         }
+    }
+    changed_any
+}
+
+// P23. 跨块 DSE (分支/汇合可达性)
+
+/// 一个块从 `from_idx` 起对某具名位置的影响。`Plain` = 本块没读也没覆盖，是否死
+/// 取决于后继；`Killed` = 本块先覆盖，后面的读与本写无关；`Read` = 可能读到。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoreEffect {
+    Plain,
+    Killed,
+    Read,
+}
+
+fn store_effect(
+    func: &Function,
+    defs: &HashMap<String, InstKind>,
+    escapes: &HashSet<String>,
+    unused_loads: &HashSet<String>,
+    name: &str,
+    bb_name: &str,
+    from_idx: usize,
+) -> StoreEffect {
+    let Some(bb) = func.blocks.get(bb_name) else {
+        return StoreEffect::Read;
+    };
+    for inst in bb.insts.iter().skip(from_idx) {
+        // `*(&x) = 1` 的降级会紧跟一条没人用的 `_tstore = Load{&x}`。那条读
+        // 本身保留（DCE 不动访存），但它的结果无人观察 ⇒ 不构成「写被读到」。
+        if let Some(FutureAccess::Read(_, false)) = access_of(&inst.kind, defs) {
+            if inst
+                .dest
+                .as_ref()
+                .is_some_and(|d| unused_loads.contains(&d.name()))
+            {
+                continue;
+            }
+        }
+        match access_of(&inst.kind, defs) {
+            Some(FutureAccess::Write(StoreLoc::Named(n), _)) if n == name => {
+                return StoreEffect::Killed;
+            },
+            // 会逃逸的名字可能被本函数外的读者碰到；不具名写可能与本位置别名。
+            Some(FutureAccess::Write(StoreLoc::Named(n), _)) if escapes.contains(&n) => {
+                return StoreEffect::Read;
+            },
+            Some(FutureAccess::Write(StoreLoc::Named(_), _)) => {},
+            Some(_) => return StoreEffect::Read,
+            None => {},
+        }
+    }
+    StoreEffect::Plain
+}
+
+/// 跨块死存储消除：与 P18 共用位置模型与逃逸判据，但把「单入链」换成反向数据流。
+///
+/// `may_read[BB]` = 从 BB 入口到函数出口的某条路径上**可能**读到 `name`（或遇到
+/// 调用 / memory clobber 等不透明访问）。写同名即在此路径上 kill，读到 / 未知
+/// 即为活。最小不动点从 false 开始：环形路径若全无读，则结论确实是「无人读」，
+/// 不会把死循环当成读者而漏删。
+///
+/// P18 保留：它的单入链判据对直线条带更快；这里处理它主动放弃的分支/汇合形状
+/// （例如两个分支都写同一个局部，之后无人读）。两者共用 `access_of`，不会
+/// 把 volatile / 逃逸 / 未知别名写当成死写。
+pub fn cross_block_dead_store_elim(func: &mut Function) -> bool {
+    let mut changed_any = false;
+    loop {
+        let defs = collect_defs(func);
+        let escapes = escaping_bases(func);
+        let locals = local_object_names(func);
+        let order = crate::ssa::rpo(func);
+        // 跟 DCE 同一个 use 集合：只在「读出的值无人使用」时才把这次读从
+        // may-read 里排除；读指令本身不动，避免引入新的陷阱/副作用问题。
+        let mut used: HashSet<String> = HashSet::new();
+        for b in func.blocks.values() {
+            for inst in &b.insts {
+                used.extend(operand_uses(&inst.kind));
+            }
+            for phi in &b.phis {
+                for (v, _) in &phi.incoming {
+                    used.insert(v.name());
+                }
+            }
+            match &b.term {
+                Terminator::Ret { val: Some(v) } => used.extend(operand_uses_op(v)),
+                Terminator::Branch { cond, .. } => used.extend(operand_uses_op(cond)),
+                Terminator::SwitchTable { idx, .. } => used.extend(operand_uses_op(idx)),
+                _ => {},
+            }
+        }
+        let mut unused_loads: HashSet<String> = HashSet::new();
+        for b in func.blocks.values() {
+            for inst in &b.insts {
+                let is_load = matches!(
+                    inst.kind,
+                    InstKind::Load {
+                        is_volatile: false,
+                        ..
+                    } | InstKind::IndexLoad {
+                        is_volatile: false,
+                        ..
+                    } | InstKind::MemberLoad {
+                        is_volatile: false,
+                        ..
+                    }
+                );
+                if is_load {
+                    if let Some(d) = &inst.dest {
+                        if !used.contains(&d.name()) {
+                            unused_loads.insert(d.name());
+                        }
+                    }
+                }
+            }
+        }
+        let mut found: Option<(String, usize, String)> = None;
+        'candidate: for bb_name in ordered_block_names(func) {
+            let Some(bb) = func.blocks.get(&bb_name) else {
+                continue;
+            };
+            for idx in 0..bb.insts.len() {
+                let Some((loc, volatile)) = store_of(&bb.insts[idx].kind, &defs) else {
+                    continue;
+                };
+                let StoreLoc::Named(name) = loc else {
+                    continue;
+                };
+                if volatile || !locals.contains(&name) || escapes.contains(&name) {
+                    continue;
+                }
+                if store_effect(func, &defs, &escapes, &unused_loads, &name, &bb_name, idx + 1)
+                    == StoreEffect::Read
+                {
+                    continue;
+                }
+                // 反向数据流：只算「这个具名位置」的 may-read。in[BB] 取后继的或，
+                // 本块自身先 kill / 先 read 则由 store_effect 决定。
+                let mut may_read: HashMap<String, bool> = HashMap::new();
+                for _ in 0..8 {
+                    let mut next = HashMap::new();
+                    for name_bb in order.iter().rev() {
+                        let s = succs_of(&func.blocks[name_bb].term);
+                        let succ_read = s
+                            .iter()
+                            .any(|p| may_read.get(p.as_str()).copied().unwrap_or(false));
+                        let effect =
+                            store_effect(func, &defs, &escapes, &unused_loads, &name, name_bb, 0);
+                        next.insert(
+                            name_bb.clone(),
+                            effect == StoreEffect::Read
+                                || (effect == StoreEffect::Plain && succ_read),
+                        );
+                    }
+                    if next == may_read {
+                        break;
+                    }
+                    may_read = next;
+                }
+                let tail =
+                    store_effect(func, &defs, &escapes, &unused_loads, &name, &bb_name, idx + 1);
+                if tail == StoreEffect::Killed {
+                    found = Some((bb_name.clone(), idx, name));
+                    break 'candidate;
+                }
+                let succ_read = succs_of(&bb.term)
+                    .iter()
+                    .any(|s| may_read.get(s.as_str()).copied().unwrap_or(false));
+                if !succ_read {
+                    found = Some((bb_name.clone(), idx, name));
+                    break 'candidate;
+                }
+            }
+        }
+        let Some((bb_name, idx, _)) = found else {
+            break;
+        };
+        func.blocks.get_mut(&bb_name).unwrap().insts.remove(idx);
+        changed_any = true;
     }
     changed_any
 }
@@ -9879,6 +10380,166 @@ void cast_ge_reachable(unsigned int s)
         }
         assert!(!simplify_identities(&mut f));
         assert_eq!(f.blocks.get("entry").unwrap().insts.len(), 3);
+    }
+
+    fn build_cse_ssa(src: &str) -> Function {
+        let (prog, _) = crate::parser::parse(src.as_bytes(), "lcse.c");
+        let func = prog
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Func(f) if f.name.name == "f" => Some(f.as_ref()),
+                _ => None,
+            })
+            .unwrap();
+        crate::ssa::build_from_func(func).unwrap()
+    }
+
+    fn count_memory_reads(f: &Function) -> usize {
+        f.blocks
+            .values()
+            .flat_map(|b| &b.insts)
+            .filter(|i| {
+                matches!(
+                    i.kind,
+                    InstKind::Load { .. }
+                        | InstKind::IndexLoad { .. }
+                        | InstKind::MemberLoad { .. }
+                )
+            })
+            .count()
+    }
+
+    fn count_stores(f: &Function) -> usize {
+        f.blocks
+            .values()
+            .flat_map(|b| &b.insts)
+            .filter(|i| {
+                matches!(
+                    i.kind,
+                    InstKind::Store { .. }
+                        | InstKind::IndexStore { .. }
+                        | InstKind::MemberStore { .. }
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn cross_block_dse_removes_dead_branch_stores() {
+        let mut f = build_cse_ssa("int f(int c){ int x; if(c) *(&x)=1; else *(&x)=2; return 7; }");
+        assert_eq!(count_stores(&f), 2);
+        assert!(cross_block_dead_store_elim(&mut f));
+        assert_eq!(count_stores(&f), 0, "两个分支的写都无人读，应一并删掉");
+    }
+
+    #[test]
+    fn cross_block_dse_keeps_stores_with_live_read() {
+        let mut f =
+            build_cse_ssa("int f(int c){ int x; if(c) *(&x)=1; else *(&x)=2; return *(&x); }");
+        assert!(!cross_block_dead_store_elim(&mut f));
+        assert_eq!(count_stores(&f), 2, "汇合处还有一次真读，写不能删");
+    }
+
+    #[test]
+    fn licm_hoists_pure_invariant_computation_to_preheader() {
+        let mut f = build_cse_ssa(
+            "int f(int n, int k){ int s=0; while(n>0){ s = s + k * 100 + n; n--; } return s; }",
+        );
+        assert!(loop_invariant_code_motion(&mut f));
+        let pre = f.blocks.get("entry").unwrap();
+        assert!(
+            pre.insts.iter().any(|i| matches!(
+                &i.kind,
+                InstKind::Bin {
+                    op: BinOp::Mul,
+                    r: Operand::Int(100),
+                    ..
+                }
+            )),
+            "循环不变的 k*100 应落到 preheader：{:?}",
+            pre.insts
+        );
+        let body = f.blocks.get("while.body").unwrap();
+        assert!(
+            !body.insts.iter().any(|i| matches!(
+                &i.kind,
+                InstKind::Bin {
+                    op: BinOp::Mul,
+                    r: Operand::Int(100),
+                    ..
+                }
+            )),
+            "原循环体里不得再留下这条计算"
+        );
+    }
+
+    #[test]
+    fn licm_keeps_multi_version_operands_inside_loop() {
+        // n 在循环里有 phi 新版本 ⇒ 按基名塌缩后 preheader 读到的不是这次迭代的值。
+        let mut f = build_cse_ssa(
+            "int f(int n, int k){ int s=0; while(n>0){ s = s + k * 100 + n; n--; } return s; }",
+        );
+        loop_invariant_code_motion(&mut f);
+        let body = f.blocks.get("while.body").unwrap();
+        assert!(
+            body.insts.iter().any(|i| matches!(
+                &i.kind,
+                InstKind::Bin {
+                    op: BinOp::Add,
+                    r: Operand::Int(-1),
+                    ..
+                }
+            )),
+            "依赖 n 的计算必须留在循环体"
+        );
+    }
+
+    #[test]
+    fn licm_does_not_hoist_memory_loads() {
+        let mut f = build_cse_ssa(
+            "int f(int n, int *p){ int s=0; while(n>0){ s = s + *p + 1; n--; } return s; }",
+        );
+        loop_invariant_code_motion(&mut f);
+        assert!(
+            !f.blocks["entry"]
+                .insts
+                .iter()
+                .any(|i| matches!(i.kind, InstKind::Load { .. })),
+            "零次循环不得新增原本不会发生的访存"
+        );
+    }
+
+    #[test]
+    fn cross_block_load_cse_reuses_dominating_read() {
+        let mut f = build_cse_ssa(
+            "int f(int c, int *p){ int a = *p + 1; if (c) { int b = *p + 1; return b; } return a; }",
+        );
+        assert_eq!(count_memory_reads(&f), 2);
+        assert!(cross_block_load_cse(&mut f), "支配路径上的重复读应被删掉");
+        assert_eq!(count_memory_reads(&f), 1);
+    }
+
+    #[test]
+    fn cross_block_load_cse_respects_store_kill() {
+        let mut f = build_cse_ssa(
+            "int f(int c, int *p){ int a = *p + 1; if (c) { *p = 3; int b = *p + 1; return b; } return a; }",
+        );
+        // 写只 kill then 那一路；else 路仍可复用，但 then 路必须重读。
+        cross_block_load_cse(&mut f);
+        assert_eq!(count_memory_reads(&f), 2, "被写的地址不得跨块复用旧值");
+    }
+
+    #[test]
+    fn cross_block_load_cse_closes_rename_chains() {
+        // 同一轮里 b→a、c→b 两条改名必须收敛成 c→a，否则 c 的使用者会指向
+        // 「本轮已删除定义」的 b（`c_incomplete_fwd_member_stride.c` 实测段错误）。
+        let mut f =
+            build_cse_ssa("int f(int *p){ int a=*p+1; int b=*p+1; int c=*p+1; return a+b+c; }");
+        assert!(cross_block_load_cse(&mut f));
+        assert_eq!(count_memory_reads(&f), 1);
+        let dump = crate::ssa::dump_function(&f);
+        assert!(!dump.contains("base: \"_tderef_2\""), "中间名不得残留在使用者里");
     }
 
     /// `s->a` 的读在 `s->b` 的写之后仍可复用（同基址、同结构体、不同字段）。
