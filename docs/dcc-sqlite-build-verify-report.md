@@ -1,6 +1,8 @@
 # dcc: SQLite verification
 
-**PASS with nine pre-existing per-file failures.** Host: Linux x86-64, 8 cores, gcc 13.3.0.
+**Gate 1 (correctness) PASS; gate 2 (per-file) FAIL.** The gate-2 failure
+is the nine pre-existing diffs, not a regression. Host: Linux x86-64,
+8 cores, gcc 13.3.0.
 Latest gate: dcc `-O2`, commit `5fdc69e9`,
 `sha256 9778e4c15f98cfb0caeb8138df569e2114ea1f73bb7282bcac14bb670666be79`.
 
@@ -15,6 +17,12 @@ The nine failures are **not** new: the baseline binary (the same tree at
 commit `4530d12b`, i.e. without the SSA fix `486cd49f`) fails the identical
 nine, with the identical values. They are open upstream-behaviour gaps,
 listed under "Latest" below.
+
+"Pre-existing" describes provenance, not acceptability. The nine are real
+semantic differences in code that dcc generated: SQLite reads back state
+that dcc's binary produced, and it does not match what gcc's binary
+produces. They are open correctness defects to be fixed, not waived; the
+gate stays red until they are.
 
 ## Latest: SQLite 3.54.1, per-file
 
@@ -51,6 +59,18 @@ The three shapes:
 - **`vtabH-3.0`…`-3.2`** are not assertion mismatches at all — the test
   *raises* (`Error: SQL logic error`), which is a different failure shape
   from the other two.
+
+`vtabH` also has a different origin, not just a different shape. Tests
+3.0–3.2 are the `fsdir`/`fstree` GLOB-pushdown section of
+`test/vtabH.test`, immediately after `register_tclvar_module` and the
+`db func glob/like/regexp` overrides: 3.0 runs
+`SELECT name FROM fsdir WHERE dir = '.' AND name = 'test.db'`, while 3.1
+and 3.2 push a `GLOB` constraint into `fstree`. Under dcc each stops with
+the generic `SQL logic error` raised by `execsql` inside the test, i.e.
+the failure surfaces in the virtual-table constraint path rather than in a
+stored value. It has not been reduced to a minimal C repro yet, so
+**required behaviour is not established**, and it is unknown whether its
+root cause is shared with the page/frame counts of the other two.
 
 All nine are **pre-existing open defects, not regressions**: the baseline
 binary (same tree, commit `4530d12b`, i.e. without `486cd49f`) fails the
@@ -123,6 +143,12 @@ gcc 13.3.0 (`scripts/bench_sqlite.sh`). Measured 2026-12-10 with dcc
 All eight runs produce the same verification hash
 `65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`.
 
+> **Comparability caveat.** These are separate sessions on a shared box.
+> Absolute milliseconds drift by up to ±5% between sessions with
+> background load, and what makes an A/B valid is that it is interleaved.
+> A plain cross-session difference of **≤2% is noise**, not evidence of a
+> code change; only the interleaved tables below should be read as deltas.
+
 dcc `-O0` → `-O2` is the whole optimisation budget (−24%); `-O3` buys
 nothing over `-O2`. The gate's own `speedtest1` measurement (a different
 amalgamation — the configure-generated one, `best-of-3`) gives gcc `-O2`
@@ -132,7 +158,9 @@ because that build enables more optional features.
 The same recipe on the previously reported run (2026-12-09, combined
 Lua+SQLite script) gave 8262/4670/4035/3955 ms for gcc and
 11814/9045/9051/9020 ms for dcc — every level within 1.7% of the table
-above, so the merge of the two benchmark drivers did not move the numbers.
+above. That is below the ~2% noise floor noted above, so it is consistent
+with the merge of the two benchmark drivers not moving the numbers; it is
+not proof that it did not.
 
 ### Effect of the 2026-12-09 SSA fix on this workload
 
@@ -146,8 +174,9 @@ Same source tree, same measurement recipe, old binary `9d4092a2…`
 | `-O2` | 9155 ms | 8958 ms | −2.2% | 3951 ms | 3968 ms |
 | `-O3` | 9215 ms | 9010 ms | −2.2% | 3959 ms | 3963 ms |
 
-The gcc columns move by ≤1% between sessions, so the `-O1` drop is not
-measurement drift: before the fix, dcc `-O1` was *slower* than `-O0`
+The gcc columns move by ≤1% between sessions (inside the noise floor), so
+the `-O1` drop is not measurement drift: before the fix, dcc `-O1` was
+*slower* than `-O0`
 (11816 vs 11710 ms) because the SSA front end bailed out on every
 short-circuit `&&`/`||` and `?:` and left those functions entirely in
 frame slots. The fix (`src/ssa/build.rs`, commit `486cd49f`) makes the
@@ -295,9 +324,10 @@ build: `push %rax` 1.90%, `mov (%rax),%rax` 1.76%, `movzbq (%rax),%rax`
 `push %r13` 1.04%, `nop` 1.01% (now ≈0.3% after the 4-byte nop),
 `movslq %eax,%rax` 0.95%. Three structural facts behind that list:
 
-- **frame-slot traffic 18.5%** — every local that the SSA register allocator
-  did not promote is re-read/re-stored per statement. Diffuse: the hottest
-  single frame access is 0.06%; 4 000+ sites.
+- **frame-slot traffic 18.5%** (pre-slice measurement; 14.19% on the
+  current binary, see "Frame-traffic breakdown") — every local that the SSA
+  register allocator did not promote is re-read/re-stored per statement.
+  Diffuse: the hottest single frame access is 0.06%; 4 000+ sites.
 - **`int` arithmetic is 64-bit + truncated** — the backend keeps ints
   sign-extended in 64-bit registers, so every `int` op pays a
   `movslq %eX,%rX` afterwards (narrow self-extensions total 3.89% of all
@@ -308,9 +338,9 @@ build: `push %rax` 1.90%, `mov (%rax),%rax` 1.76%, `movzbq (%rax),%rax`
 Any of the three is a structural change, not a peephole. Ceilings, in the
 order they should be attempted:
 
-1. **frame residency across statements/blocks** — the 18.5% is the prize,
-   but it is diffuse (4 000+ sites, hottest single site 0.06%) and it is the
-   SSA allocator's job, not the emitter's.
+1. **frame residency across statements/blocks** — the 18.5% (pre-slice) is
+   the prize, but it is diffuse (4 000+ sites, hottest single site 0.06%) and
+   it is the SSA allocator's job, not the emitter's.
 2. **a second expression accumulator** — removes the residual `push`/`pop`
    staging (≈2%; the prologue 1% stays). The staging pool already exists
    (`alloc_callee_saved` + `pick_rhs_stage`); what is missing is a pool that
@@ -398,6 +428,15 @@ bash scripts/bench_report.sh
 cargo test --release
 ```
 
+**Portability caveat.** The commands above are pinned to this machine:
+`/root/sqlite-src-3540100`, `SUITE_USER=dd` (a local unprivileged account
+used to run the suite), and the `/tmp/...` work dirs. An outside reader
+must repoint all three. Two suite paths also read the host filesystem
+directly — `vtabH.test` 3.1 globs `/` and compares it against the `fstree`
+virtual table — so per-file results there depend on the machine layout,
+which is one reason the per-file totals are not expected to match
+bit-for-bit elsewhere.
+
 ## Limits
 
 - x86-64 Linux only.
@@ -440,9 +479,10 @@ carries its own minimal repro in the code comment:
 
 ### 2. Extended pool no longer hands out homes (item 1, the slice that paid)
 
-The 18.5% frame-slot traffic is **not** "residency breaking": homes are already
-whole-function (`regalloc.rs::plan_for` uses a single `[first, last]` span over the
-whole CFG). The traffic comes from variables that never got a home, plus one
+The 18.5% frame-slot traffic measured before these slices is **not**
+"residency breaking": homes are already whole-function
+(`regalloc.rs::plan_for` uses a single `[first, last]` span over the whole
+CFG). The traffic comes from variables that never got a home, plus one
 self-inflicted cost: `r8/r9` were home *candidates*, and those are exactly the
 expression staging registers (`rhs_stage_candidates`). A home there costs a
 `persist_ext_homes`/`restore_ext_homes` pair per call **and** squeezes staging into
@@ -493,7 +533,7 @@ the two slices above).
 | variable load (no home) | 41.40% | 6 905 |
 | variable store (no home) | 24.75% | 3 251 |
 | **param → slot (prologue)** | **17.58%** | 2 820 |
-| staging reload (slot → reg, no call between) | 13.12% | 1 260 |
+| short-gap slot reload (slot → reg within 8 insns, no call; mostly variables, see below) | 13.12% | 1 260 |
 | call-arg stack staging | 1.99% | 452 |
 | LHS staging store (+reload) | 0.83% | 89 |
 | xmm/aggregate | 0.32% | 101 |
@@ -513,9 +553,8 @@ What it points at:
   (prologue store + one load per use). `DCC_HOME_PARAMS=1` is the existing mechanism and
   it takes frame accesses down (108 784 → 106 609) but **core-dumps**. It is broken,
   not slow — that is the next thing to fix, and it is worth ~2.5% of all instructions.
-* **Staging reloads** (13.12%) are pure emitter work: the value goes to a slot and comes
-  back with no call in between, i.e. the `push`/`pop` fallback of `emit/expr` firing even
-  though `r8/r9` are now free of homes.
+* **Short-gap slot reloads** (13.12%, mostly variables — see the section below) are
+  register pressure in the hottest functions, not the `push`/`pop` staging fallback.
 
 ### 3. Parameter homes: the 17.58% slice, unblocked by fixing a real bug
 
@@ -560,12 +599,12 @@ default and the stack-parameter bug.
 
 Session total so far: 425 090 → 420 635 insns, 9343 → 8576 ms (−8.2% runtime).
 
-## Staging reloads: what they are, and the measurement floor
+## The "staging reload" bucket is mostly variables, and the measurement floor
 
-The 13.12% "staging reload" bucket from the breakdown above turned out to be **mostly
-variables, not staging**: the classifier sees a `mov disp(%r13),%reg` within 8
-instructions of a store to the same slot, and in `sqlite3VdbeExec` that is simply
-`opcode` being assigned and read back. Top sites (callgrind, `--testset main`):
+The 13.12% bucket labelled "staging reload" in the breakdown above turned out
+to be **mostly variables, not staging**: the classifier only sees a
+`mov disp(%r13),%reg` within 8 instructions of a store to the same slot, and
+in `sqlite3VdbeExec` that is simply `opcode` being assigned and read back. Top sites (callgrind, `--testset main`):
 
 | Ir | site |
 |---:|---|
@@ -611,8 +650,11 @@ of arith and 1.80 G of push/pop. That is the accumulator model of `emit/expr` (e
 use funnels through `%rax`, then gets copied out), not any single shape. Killing it
 means copy propagation / move coalescing over the emitted `Insn` stream, which needs a
 generic operand rewrite for `X86_64Opcode`; there is no such helper today
-(`Insn` exposes constructors only). That is the next real project, and it is worth an
-order of magnitude more than everything left in the frame-traffic bucket.
+(`Insn` exposes constructors only). That is the next real project. Its
+upside is an **estimate, not a measurement**: the case rests on `mov` being
+9.57 G of the 14.56 G captured gap, so removing copy/accumulator traffic
+should exceed everything left in the frame-traffic bucket — but no
+prototype exists, so no numeric factor is claimed.
 
 ## Per-function split of the frame traffic: no bigger single point — but a bigger _gate_
 
@@ -650,7 +692,7 @@ Two cuts that decide what is actually attackable:
 22.9% and it cannot be helped by another register (`cands=199 bound=4`, and its
 `%rbp` is the dispatch-table base). The bigger single *point* is a gate, not a
 function: **21.5% of frame traffic sits in 358 functions that the SSA front end
-refuses to lower, and 16.6 of those points are one rule** — short-circuit `&&`/`||`
+refuses to lower, and 16.6% of those points are one rule** — short-circuit `&&`/`||`
 whose right operand has side effects or can trap. Those functions (`btreeParseCellPtr`,
 `fetchPayload`, `freeSpace`, `patternCompare`, `btreeParseCellPtrIndex`, …) never get
 a home register, so every local is a slot access.
