@@ -822,3 +822,51 @@ gcc 只有 25 607 条栈槽读）。帧访问最密的函数里，`sqlite3VdbeEx
 
 
 
+## 16. 已落地：删掉恒等零扩展（2026-12-11）
+
+§15.2 的归因里还有一条独立的静态项：`movzx r,r` 的自反形（`movzbq %al,%rax` 这类）
+在全程序动态执行里占 **4 635 694 条 ≈ 0.92%**（`lua_dcc_O2` 跑 `fib(28)` 的 callgrind
+计数，`cg.dcc`）。它的来源是「载入窄字段 → 按源码类型再转一次」：前一条已经保证值
+装得下，后一条是恒等。
+
+规则位用既有的 `R_ZBITS`（`1 << 3`，档 3 默认已开），新臂在 `decide` 的
+`MovExt { sign: false }` 分支：同号自反（`d == s`）、源宽度 `n != 0`、且
+`zbits[d] != 0 && zbits[d] <= n` ⇒ `Drop`。判据只认**值上界** `zbits`，不能用
+`zext32`：后者只说高 32 位为零，`rax = 0x10000` 也满足，而 `movzbq %al,%rax` 会把它
+截成 0。符号扩展（`movsbq`）不共享该判据——负值没有更小的上界。
+
+事实来源同时补了一段：typed `MovExt` 的 `observe` 以前对零扩展只记 `zext32`（还带着
+`let _ = from;`），现在对 `to` 宽 ≥ 4 的零扩展补记 `zbits[d] = from*8`，受
+`R_IMMSEXT | R_ZBITS` 双门。typed `MovExt` 的 8/16 位目的不记：那一形只写低半，
+高位保留。
+
+**这条新消费点当场暴露了一个既有解码错误（随本切片一起修）**：`raw_writes_0f` 把
+`66 0F B6/B7/BE/BF`（`movzx/movsx r16, r/m8|16`，即后端的 `movzww`/`movsww`）
+也报成 `ZExt`/`SExt`，可 16 位目的只写低 16 位、高 48 位保留旧值。`__thread` 用例里
+`movzww %fs:u16,%r8w` 之后紧跟 `movzwq %r8w,%r8`，前者错记的「值 < 2^16」让后者按
+恒等被删，主线程于是看到被线程改过的 `u16`（`fails=8`）。修法：`66` 且无 `REX.W`
+的这四条形制只报 `Reg`；同族 `66 81/83 /0-/6`（如 `and ax, imm`）只写 16 位，也不再
+报 `Masked` 上界。回归锁是单测
+`raw_writes_16_bit_destination_claims_nothing_about_high_bits` 与既有的 TLS 集成用例。
+
+读数（HEAD 对照二进制 vs 本切片，同一源码/参数）：
+
+| 负载 | before | after | 变化 |
+|---|---:|---:|---:|
+| `lvm.o`（`-O2 -std=gnu99 -DLUA_USE_POSIX`）静态指令 | 12 436 | 12 345 | −91（−0.73%） |
+| `sqlite3.o`（`-O2 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_JSON1`）静态指令 | 404 103 | 402 511 | −1 592（−0.39%） |
+| `sqlite3.o` `(%r13)` 行 | 116 276 | 116 291 | +15 |
+| Lua 可执行里 `movzbq %al,%rax` | 2 288 | 1 707 | −581 |
+| Lua 可执行里自反 `movzx`（8/16 位） | 2 508 | 1 892 | −616 |
+| `fib(28)` callgrind Ir | 502 334 902 | 500 274 810 | −0.41% |
+
+`fib(28)` 输出仍是 `317811`；`speedtest1 --verify --testset main,cte,orm,fp --memdb`
+的 Verification Hash 与 gcc `-O2` 同号
+（`65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`）。
+
+门禁：`cargo test --release --lib` 4 178/0、`--test integration` 1 903/0（6 ignored，
+含先红的 TLS 用例）、`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、
+`check_fixtures.sh`（173）、`check_opt_equivalence.sh`（OPT-DIFF 0）、gcc-torture
+fail 集合门禁（无新增失败）、SQLite `--verify` 哈希同上。开关面：
+`DCC_BLOCKOPT_RULES=0x3027`（默认位图去掉 `R_ZBITS`）即回到本条不生效的产物；TLS 用例
+在该位关闭时 rc=0，可据此二分归因。
