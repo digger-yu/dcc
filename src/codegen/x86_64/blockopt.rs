@@ -1826,6 +1826,37 @@ impl BlockState {
                 }
                 Verdict::Keep
             },
+            // 恒等零扩展（`movzbq r,r` / `movzwq r,r` / `movl r,r` 在 r 的值已确定装得下时）
+            //
+            // 形态来自「载入一个窄字段，紧接着按源码类型再转一次」：`movzbq 0x8(%rax),%rax`
+            // 之后紧跟一条 `movzbq %al,%rax`（`luaV_execute` 的 OP_MOVE 热路径就是这样，
+            // 动态 2.06 M 次）。后者把低 8 位复制到原处并把高位清零 —— 若值本来就 < 2^8，
+            // 它逐位是恒等。
+            //
+            // 判据只能用 `zbits`（值上界），**不能**用 `zext32`：`zext32` 只说「高 32 位为
+            // 零」，`rax = 0x10000` 满足它，而 `movzbq %al,%rax` 会把它变成 0。这是本模块
+            // 里第三条「同一个事实看着像能用、其实差一个量级」的判据（另两条见
+            // `zbits_within_sext` 的 31 上限）。
+            X86_64Opcode::MovExt {
+                sign: false,
+                from,
+                dst,
+                src,
+                ..
+            } => {
+                let (Some(d), Some(s)) = (is_reg(dst), is_reg(src)) else {
+                    return Verdict::Keep;
+                };
+                if d != s || rules & R_ZBITS == 0 {
+                    return Verdict::Keep;
+                }
+                let n = width_bytes(*from) * 8;
+                let zb = self.zbits[d as usize];
+                if n != 0 && zb != 0 && zb <= n {
+                    return Verdict::Drop;
+                }
+                Verdict::Keep
+            },
             // 恒等符号扩展（`movsxd r,r` 在 r 已是规范形态时）
             X86_64Opcode::MovExt {
                 sign: true,
@@ -1997,6 +2028,20 @@ impl BlockState {
                         }
                     } else if w_to == 4 && !*sign {
                         self.zext32[*d as usize] = true;
+                    }
+                    // 零扩展是**整字写**：结果的取值范围就是 `from` 的位宽（`movzbq m8,r`
+                    // ⇒ 值 < 2^8）。这条上界对应 `RawWrite::ZExt` 里已经记过的那一条，
+                    // typed 这条路以前漏了它（`let _ = from;`），于是「窄字段载入 + 按类型
+                    // 再转一次」这一族的第二条扩展永远删不掉。符号扩展不给上界：负值没有
+                    // 一个比 64 更小的大小编界。
+                    if !*sign
+                        && w_to >= 4
+                        && self.rules & (R_IMMSEXT | R_ZBITS) == (R_IMMSEXT | R_ZBITS)
+                    {
+                        let n = width_bytes(*from) * 8;
+                        if n != 0 {
+                            self.zbits[*d as usize] = n;
+                        }
                     }
                     let _ = from;
                 },
@@ -2619,6 +2664,11 @@ pub(crate) fn raw_writes(bytes: &[u8]) -> RawWrite {
                 }
             } else if reg == 7 {
                 RawWrite::Nothing
+            } else if prefix == 0x66 && rex & 0x08 == 0 {
+                // `66 81/83 /0-/6` 只写低 16 位、高 48 位保留旧值：`Masked` 的
+                // 「值 < 2^bits」属于整个 64 位号，在这里不成立；只报「写了这个号」。
+                // 立即数宽度也随 66 变成 iw，`raw_immediate` 按 op0 取 32 位会读错。
+                RawWrite::Reg(rm)
             } else if reg == 4 {
                 // AND：拿到立即数才能说上界。取不到立即数（字节不够）或立即数为负/超过
                 // 2^31-1 时退回普通写——宁可少一条事实，不可多一条错事实。
@@ -2746,12 +2796,32 @@ fn raw_writes_0f(bytes: &[u8], prefix: u8, rex: u8, op_at: usize) -> RawWrite {
         // movzx：目的恒在 reg 字段，而且结果是非负的小值 ⇒ 上界已知（`Masked`）。
         // 报 `Reg` 只说“写了这个号”，丢的是后半句：`movzx rax,al` 之后 `movsxd rax,eax`
         // 是恒等（值连 bit31 都是 0），实测 lvm.o 里这一对出现 49 次。
-        0xB6 | 0xB7 => RawWrite::ZExt {
-            dst: reg,
-            bits: if op1 == 0xB6 { 8 } else { 16 },
+        //
+        // 但只有**目的宽于 16 位**时才能这么说：`66 0F B6/B7` 是
+        // `movzx r16, r/m8|16`，只写低 16 位、高 48 位保留旧值，整个号既没有
+        // 「值 < 2^bits」的上界、也不保证高 32 位为零。实测 TLS 用例里
+        // `movzww %fs:u16,%r8w` 之后紧跟的
+        // `movzwq %r8w,%r8` 就是被前一条错记的「值 < 2^16」当成恒等删掉的
+        // （`__thread` 线程局部性失败，fails=8）。16 位目的只报 `Reg`，
+        // 与 `66 C7`/`66 B8` 那几族的处置一致。
+        0xB6 | 0xB7 => {
+            if prefix == 0x66 && rex & 0x08 == 0 {
+                return RawWrite::Reg(reg);
+            }
+            RawWrite::ZExt {
+                dst: reg,
+                bits: if op1 == 0xB6 { 8 } else { 16 },
+            }
         },
         // movsx（字节/字/双字 → 64 位）：整字写，而且结果就是低 32 位的符号扩展形态。
-        0xBE | 0xBF => RawWrite::SExt { dst: reg },
+        // `66 0F BE/BF`（目的 16 位）同样只写低 16 位：报 `SExt` 会让消费点以为
+        // 整个号已是符号扩展形态，下面的 `Reg` 才是真话。
+        0xBE | 0xBF => {
+            if prefix == 0x66 && rex & 0x08 == 0 {
+                return RawWrite::Reg(reg);
+            }
+            RawWrite::SExt { dst: reg }
+        },
         // imul/popcnt/bsf/bsr/cmovcc：目的恒在 reg 字段，但推不出扩展形态。
         0xAF | 0xB8 | 0xB9 | 0xBC | 0xBD | 0x40..=0x4F => RawWrite::Reg(reg),
         // test r/m, r：只读不写。
@@ -3880,6 +3950,90 @@ mod tests {
             matches!(st.decide(&movsxd(4), &nv(), r | R_ZBITS), Verdict::Keep),
             "zbits=32 只保证高 32 位为零，bit31 可能为 1：这条 sext 不能删"
         );
+    }
+
+    /// 零扩展的自反形（`movzbq %al,%rax`）只有在**值的上界**装得下时才恒等。
+    ///
+    /// 反例就是判据为什么不能用 `zext32`：`rax = 0x1_0000` 的高 32 位是零，可
+    /// `movzbq %al,%rax` 会把它变成 0。所以这里钉三条：上界够小才删；没有上界不删；
+    /// 符号扩展那一族不共享这条判据（值可能 ≥ 2^7，`movsbq` 的符号位会改变高位）。
+    #[test]
+    fn zero_extension_identity_needs_a_known_value_bound() {
+        use crate::codegen::shared::asm_operand::Width as W;
+        let movzbq = |d: u8| Insn::mov_ext(false, W::B8, W::B64, d, d);
+        let movsbq = |d: u8| Insn::mov_ext(true, W::B8, W::B64, d, d);
+        let rules = R_SEXT | R_COPY | R_SLOT | R_ZBITS;
+        let mut st = BlockState::default();
+        st.zbits[3] = 8;
+        assert!(
+            matches!(st.decide(&movzbq(3), &nv(), rules), Verdict::Drop),
+            "值 < 2^8 时 movzbq r,r 是恒等，应当删"
+        );
+        // 只有 zext32、没有上界：不能删（0x1_0000 会被截成 0）。
+        let mut st2 = BlockState::default();
+        st2.zext32[3] = true;
+        assert!(
+            matches!(st2.decide(&movzbq(3), &nv(), rules), Verdict::Keep),
+            "zext32 只说高 32 位为零，不足以保证 movzbq 恒等"
+        );
+        // 无事实、无开关：保持原样。
+        let mut st3 = BlockState::default();
+        assert!(matches!(st3.decide(&movzbq(3), &nv(), rules), Verdict::Keep));
+        st3.zbits[3] = 8;
+        assert!(
+            matches!(st3.decide(&movzbq(3), &nv(), R_SLOT), Verdict::Keep),
+            "R_ZBITS 未开时不得拿 zbits 做判断（旧开关必须零漂移）"
+        );
+        // 符号扩展不共享：zbits=8 说明值 < 256，bit7 仍可能为 1。
+        let mut st4 = BlockState::default();
+        st4.zbits[3] = 8;
+        assert!(
+            matches!(st4.decide(&movsbq(3), &nv(), rules), Verdict::Keep),
+            "zbits=8 不能证明 movsbq 恒等（值可能是 200）"
+        );
+        // 宽窄不同的目的/源不是自反形，走不到本判据。
+        assert!(matches!(
+            st.decide(&Insn::mov_ext(false, W::B8, W::B64, 3, 4), &nv(), rules),
+            Verdict::Keep
+        ));
+    }
+
+    /// `66` 前缀把 `movzx/movsx` 的目的缩成 16 位：只写低 16 位、高 48 位保留旧值，
+    /// 因此 `ZExt`/`SExt` 断言的那条「整个 64 位号」的形态不成立。
+    ///
+    /// 为什么必须有这一条：`movzww %fs:u16,%r8w` 之后紧跟 `movzwq %r8w,%r8`，前者被
+    /// 错记成「值 < 2^16」后，后者按恒等被删 —— `%r8` 的高 48 位其实是前一条指令
+    /// 遗留的旧值，TLS 用例因此丢掉线程局部性（fails=8）。同族的 `66` ALU 立即数
+    /// （`and ax, imm`）只能写 16 位，也不能报 `Masked` 的上界。
+    #[test]
+    fn raw_writes_16_bit_destination_claims_nothing_about_high_bits() {
+        // `movzx r8w, ax`（66 44 0F B7 C0）：写低 16 位 ⇒ 只报号。
+        assert!(
+            matches!(raw_writes(&[0x66, 0x44, 0x0F, 0xB7, 0xC0]), RawWrite::Reg(8)),
+            "16 位目的的 movzx 不能报值上界"
+        );
+        // `movsx ax, ax`（66 0F BF C0）：同上。
+        assert!(
+            matches!(raw_writes(&[0x66, 0x0F, 0xBF, 0xC0]), RawWrite::Reg(0)),
+            "16 位目的的 movsx 不能报符号扩展形态"
+        );
+        // 目的宽于 16 位的两种形（64 位 / 32 位）照旧报扩展。
+        assert!(matches!(
+            raw_writes(&[0x48, 0x0F, 0xB7, 0xC0]),
+            RawWrite::ZExt { dst: 0, bits: 16 }
+        ));
+        assert!(matches!(raw_writes(&[0x0F, 0xB7, 0xC0]), RawWrite::ZExt { dst: 0, bits: 16 }));
+        assert!(matches!(raw_writes(&[0x48, 0x0F, 0xBF, 0xC0]), RawWrite::SExt { dst: 0 }));
+        // `and ax, 0x7fff` 形（66 81 /4）：16 位写不产生值上界。
+        assert!(
+            matches!(raw_writes(&[0x66, 0x81, 0xE0, 0xFF, 0xFF, 0xFF, 0x7F]), RawWrite::Reg(0)),
+            "16 位目的地的 and-immediate 不能报 Masked 上界"
+        );
+        // 同一立即数的 64 位形照旧：值 < 2^15。
+        assert!(matches!(
+            raw_writes(&[0x48, 0x81, 0xE0, 0xFF, 0x7F, 0x00, 0x00]),
+            RawWrite::Masked { dst: 0, bits: 15 }
+        ));
     }
 
     // 指令事实层（「39 个构造子零 Unknown」判据）
