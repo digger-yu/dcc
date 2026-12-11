@@ -15,7 +15,29 @@ The module side is green: all five `libs/*.so` are dcc artifacts linked
 through host GNU `ld -shared`, and `scripts/check_shared_object.sh` reports
 **30 assertions pass, 0 fail, 1 skip (musl)** with the same dcc binary. The
 Lua functional/performance gate `scripts/bench_lua.sh` is `OK`,
-and `fib(32)` at dcc `-O2` is 135 ms vs 84 ms for gcc `-O2`, i.e. 1.6× (section 5).
+and `fib(32)` at dcc `-O2` is 135 ms vs 84 ms for gcc `-O2`, i.e. 1.6× (table below).
+
+## Performance at a glance: dcc vs gcc at all four levels
+
+Lua `fib(32)`, clean rebuild per level on an otherwise idle host,
+`bash`'s `EPOCHREALTIME`, best of 5 (`scripts/bench_lua.sh`, `ITERATIONS=5`).
+Both compilers were built from scratch at each of the four levels, so each
+row is dcc `-On` against gcc `-On` on the same workload. `1.00×` would be
+parity; method and re-measurement are in section 5.
+
+| level | gcc | dcc | dcc / gcc |
+|---|---:|---:|---:|
+| `-O0` | 157 ms | 181 ms | 1.15× |
+| `-O1` | 86 ms | 140 ms | 1.63× |
+| `-O2` | 84 ms | 135 ms | 1.61× |
+| `-O3` | 87 ms | 135 ms | 1.55× |
+
+- **gcc saturates at `-O1`** (86 ms) and is flat at `-O2`/`-O3` (84/87 ms,
+  run-to-run noise). dcc spends its whole gain between `-O0` and `-O1`
+  (181 → 140 ms) and gains a further 3.5% at `-O2`; `-O3` adds nothing.
+- **The gap is widest where gcc optimises**: 1.15× at `-O0`, but 1.55–1.63×
+  from `-O1` up. `-O2` is the level to quote: **1.6× gcc**.
+- All eight binaries print `2178309`.
 
 This file records final results only: build commands, result tables, the
 reproduce script and the open gaps. SQLite results are recorded separately in
@@ -93,9 +115,10 @@ gcc -O2 -O3  == gcc -O3        (0056a465…)
 ```
 
 End-to-end confirmation on the real workload: a clean rebuild at each level
-gives `fib(32)` 181 ms at `-O0` against 135 ms at `-O2` (section 5), so the
-four builds are not `-O2` four times. The only thing that varies between them
-is the trailing flag; `-std=gnu99` also lands after `-O2`, but in every level.
+gives `fib(32)` 181 ms at `-O0` against 135 ms at `-O2` (table at the top of
+this file), so the four builds are not `-O2` four times. The only thing that
+varies between them is the trailing flag; `-std=gnu99` also lands after `-O2`,
+but in every level.
 
 ## 3. Build commands
 
@@ -261,8 +284,8 @@ that slack, not a skipped test — the per-file count (`***** FILE` lines) is id
 at every level (28 / 28 / 27 files) and every run ends in `final OK !!!`. `all.lua`
 also writes a `total time` in CPU seconds that covers process start-up, `dofile`/I/O of
 ~200 test scripts, the GC/allocator counters and (path A) the `LUA_DEBUG` internals; it
-is not comparable with section 5's `fib(32)` measurements and is therefore not quoted here.
-Performance is only discussed in section 5.
+is not comparable with the `fib(32)` table at the top of this file and is
+therefore not quoted here. Performance is only discussed there and in section 5.
 
 `nm -D lua | grep -c ' T lua_'` gives 103 on every path-A binary and 98 on the stock
 builds; the runs above were taken on an otherwise idle host. The script's own verdict is
@@ -360,37 +383,19 @@ gate reports 2 violations (`d795_tls_local_exec.c`, a `%fs:` TLS access at
 `-O0`/`-O2`); the baseline binary reports the identical two, so they are pre-existing
 and unrelated to this change.
 
-## 5. Performance: dcc vs gcc at all four levels
+## 5. Performance: measurement detail
 
-Lua `fib(32)`, clean rebuild per level on an otherwise idle host,
-`bash`'s `EPOCHREALTIME`, best of 5 (`scripts/bench_lua.sh`, `ITERATIONS=5`).
-Both compilers were built from scratch at each of the four levels, so each
-row is dcc `-On` against gcc `-On` on the same workload.
-
-| level | gcc | dcc | dcc / gcc |
-|---|---:|---:|---:|
-| `-O0` | 157 ms | 181 ms | 1.15× |
-| `-O1` | 86 ms | 140 ms | 1.63× |
-| `-O2` | 84 ms | 135 ms | 1.61× |
-| `-O3` | 87 ms | 135 ms | 1.55× |
-
-Reading the table:
-
-- **gcc saturates at `-O1`** (86 ms) and is flat at `-O2`/`-O3` (84/87 ms,
-  run-to-run noise). dcc spends its whole gain between `-O0` and `-O1`
-  (181 → 140 ms) and gains a further 3.5% at `-O2`; `-O3` adds nothing.
-- **The gap is widest where gcc optimises**: 1.15× at `-O0`, but 1.55–1.63×
-  from `-O1` up. `-O2` is the level to quote: **1.6× gcc**.
-- All eight binaries print `2178309`.
+The table is at the top of this file ("Performance at a glance"); this section
+records how it was produced and what the 2026-12-11 re-measurement found.
 
 **Measurement validity.** Every level is a clean rebuild: `make` does not track
 `CFLAGS`, so deleting only the binary would reuse the previous level's `.o`
 files, and the gcc reference would then measure dcc code. `bench_lua.sh`
-runs `make clean` per build; the numbers above come from clean builds.
+runs `make clean` per build; the numbers in the table come from clean builds.
 
 **Re-measured 2026-12-11 at `532a3759`** (same host, same script): the four dcc
 rows reproduce within run-to-run noise (182 / 140 / 138 / 139 ms), so the table
-above is not restated. To separate "the compiler changed" from "the machine
+is not restated. To separate "the compiler changed" from "the machine
 drifted", `486cd49f` was also built from source (`git archive`) and the two Lua
 `-O2` interpreters were timed side by side, 30 rounds, single core, alternating
 order: **median 140.4 ms (base) vs 140.7 ms (HEAD), i.e. +0.2%** — no measurable
