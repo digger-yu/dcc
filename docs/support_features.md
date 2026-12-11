@@ -504,7 +504,7 @@ Musl sysroot：`--sysroot=<path>` + `TargetTriple::musl_loader_path()`。
 | LTO 跨 TU 别名分析 | `AliasCtx` 跟踪指针别名关系；`AliasResult` 三态查询 (NoAlias/MayAlias/MustAlias)；`AliasStats` 统计别名集合；`run_cross_tu_alias_analysis()` 入口 |
 | LTO 4 pass 增强 | `LtoConfig` 配置化 + Pass 7 no_semantic_interposition |
 | LTO IPA-SRA / PGO 集成 | `src/ipa_sra.rs` + `src/profile/pgo_integration.rs` |
-| LTO bitcode verbose 追踪 | `-v -flto` 输出 `.dcc.lto` 位码大小/函数数/全局数及 `.llvm.lto` 摘要大小/函数数，便于诊断 LTO 信息嵌入 |
+| LTO bitcode verbose 追踪 | `-v -flto` 输出 `.llvm.lto` 摘要大小/函数数；`-r -v -flto` 追加 `.dcc.lto` 位码大小/函数数/全局数。位码只在 `-r` 合并时发射（`-c -flto` 只带摘要，避免每个 `.o` 背上 2–3 倍体积）|
 | `gc_sections_root` 自动选根 | 无显式根时自动选所有 STB_GLOBAL/STB_WEAK 符号 |
 | object reader 输入边界 | 接受 ELF64 little-endian (x86_64/AArch64/RISC-V) 和 ELF32 (MIPS big-endian/ARM little-endian) ET_REL；支持 SHT_REL 和 SHT_RELA 重定位；ELF32 符号表 16 字节/条目，ELF64 24 字节/条目；同时接受 COFF/PE AMD64 目标文件 (machine 0x8664)，自动检测格式 |
 | Windows COFF codegen | `--target x86_64-pc-windows-msvc` 生成 COFF/PE AMD64 可重定位目标文件；`src/codegen/coff.rs` 实现 COFF 文件头、节头、符号表、重定位表和字符串表；节名映射 (.text/.rdata/.data/.bss/.rdata$T/.bss$T)；COFF 重定位类型 (ADDR64/ADDR32/ADDR32NB/REL32)；符号存储类映射；object reader 可解析 COFF 输入 |
@@ -529,7 +529,7 @@ Musl sysroot：`--sysroot=<path>` + `TargetTriple::musl_loader_path()`。
 | `--compress-debug-sections=zlib\|zstd` | miniz_oxide / zstd 压缩 .debug_* 节 |
 | `SHF_GNU_RETAIN` 节标志 | 元数据节自动打 `0x200000` |
 | `__dso_handle` / `.fini_array` 调度 | `FiniArrayBuilder` 收集 destructor 符号按 priority 排序；`.init_array` / `.fini_array` / `.preinit_array` 输出使用正确 ELF 节类型 (SHT_INIT_ARRAY=14 / SHT_FINI_ARRAY=15 / SHT_PREINIT_ARRAY=16) 而非 SHT_PROGBITS |
-| `-r` 自研路径 | `OutputKind::Relocatable` + `write_elf_relocatable`；完全替代 host `ld -r` + `objcopy`，包括 LTO 模式；`inject_lto_section_from_bundle()` 从输入提取 `.dcc.lto` 节、运行跨 TU 优化、将合并位码直接嵌入输出节，无需外部工具 |
+| `-r` 自研路径 | `OutputKind::Relocatable` + `write_elf_relocatable`；完全替代 host `ld -r` + `objcopy`，包括 LTO 模式；`inject_lto_section_from_bundle()` 从输入提取 `.dcc.lto` 节、运行跨 TU 优化、将合并位码直接嵌入输出节，无需外部工具。`-r` 直接接受 `.c` 输入（先编成临时对象再合并），位码因此无需落在 `-c` 产物里 |
 | `-r` + `-T` 链接器脚本组合 | `link_relocatable_with_script()` 支持 `-r -T script.lds` 组合，内核模块构建流程需要此组合；内置 relocatable 路径传递 linker_script 到 LinkConfig，由布局引擎的 `build_with_linker脚本()` 处理 |
 | `--whole-archive` / `--no-whole-archive` | 强制从静态库提取所有成员（而非仅解析未定义符号的成员）；支持独立参数和 `-Wl,` 前缀形式；`ar_archive.rs` 解析 Unix ar 格式归档，提取所有 .o 成员到临时文件后加入 InputBundle；内核静态链接场景需要此功能 |
 | DSO 缓存与 -lxxx 解析 | `DsoCache` 按 (path, mtime, size) 三元组去重缓存 .so 解析结果；`resolve_library()` 支持 -L 搜索路径、sysroot 前缀和标准系统路径；`parse_dso_file()` 提取动态符号表；`resolve_and_load()` 结合搜索+缓存+解析；链接时自动将 DSO 动态符号加入允许未定义列表。**「允许未定义」有前提**：只有产物真会交给动态加载器（带 `PT_INTERP`）或是 `-r` 可重定位输出时才放行；内置链接器的静态 ET_EXEC 里被真重定位引用的 libc/libgcc 入口一律 `error[E0302]` 并归因到「这是内置链接器、没有 PT_INTERP，去掉 `-fbuiltin-linker` 可得动态产物」。旧写法把 `printf`/`memcpy`/`sqrt` 这一族解成地址 0，链「成功」等于交付一个进不了 `main` 的产物（实测 rc=139）。判据：`target_clones_libc_links_via_host_cc_and_builtin_failure_is_attributed`。|

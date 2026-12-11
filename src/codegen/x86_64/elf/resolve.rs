@@ -769,21 +769,56 @@ impl Codegen {
         }
         // data 节里指向本 TU **文本标号**（static local 跳转表 `&&label`）的
         // 64 位槽。`.Ll_*` 按 GAS 约定不进 symtab（`referenced_reloc_symbols` 排除
-        // `.L` 前缀），所以符号取 `.text` **节符号**（st_value=0），addend 填标号在
-        // 代码段内的偏移 —— 与 `pending_data_rodata_rels` 对字符串字面量同一手法。
+        // `.L` 前缀），所以符号取标号**最终所在节**的节符号（st_value=0），addend
+        // 填标号在该节内的偏移 —— 与 `pending_data_rodata_rels` 对字符串字面量同一手法。
+        //
+        // 关键：`-ffunction-sections`（`-flto` 默认开启）会把函数搬到 `.text.<name>`，
+        // 原 `.text` 位置只剩 0x90。若这里仍发 `.text + label_off`，跳转表项就指向
+        // NOP 垫，`goto *disptab[op]` 一步跳飞（实测 Lua `lvm.c` 的 `luaV_execute`
+        // 分发表全部 85 项错位）。所以标号必须过一遍与 `.text` 重定位相同的
+        // move_ranges 映射，落点和 addend 一起换算到目标节。
         for (data_off, label_name, addend) in std::mem::take(&mut self.pending_data_textlabel_rels)
         {
             let Some(&label_off) = self.labels.get(&label_name) else {
                 continue;
             };
-            let Some((sym_idx, _)) = self.reloc_sym_index(".text", "data->text label R_64") else {
+            // 取最内层（size 最小）的搬移区间：可执行 pushsection 的代码嵌在函数
+            // 发射流里，标号可能同时落在函数区间和 pushsection 区间内。
+            let mut moved: Option<(u64, usize, u64, u64)> = None; // (start, sec_idx, sec_off, size)
+            for (_, emitted_start, emitted_size, sec_idx, sec_off) in custom_func_ranges.iter() {
+                let size = *emitted_size as u64;
+                if label_off >= *emitted_start
+                    && label_off < *emitted_start + size
+                    && moved.is_none_or(|(_, _, _, sz)| size < sz)
+                {
+                    moved = Some((*emitted_start, *sec_idx as usize, *sec_off, size));
+                }
+            }
+            for &(emitted_start, emitted_size, sec_idx, sec_off) in
+                self.pushsection_code_ranges.iter()
+            {
+                if label_off >= emitted_start
+                    && label_off < emitted_start + emitted_size
+                    && moved.is_none_or(|(_, _, _, sz)| emitted_size < sz)
+                {
+                    moved = Some((emitted_start, sec_idx, sec_off, emitted_size));
+                }
+            }
+            let (sec_name, sec_off) = match moved {
+                Some((start, sec_idx, sec_off, _)) => {
+                    (self.extra_sections[sec_idx].name.clone(), sec_off + (label_off - start))
+                },
+                None => (".text".to_string(), label_off),
+            };
+            let Some((sym_idx, _)) = self.reloc_sym_index(&sec_name, "data->text label R_64")
+            else {
                 continue;
             };
             self.data_relocations.push(ElfRela {
                 offset: data_off,
                 sym_index: sym_idx,
                 rel_type: R_X86_64_64,
-                addend: label_off as i64 + addend,
+                addend: sec_off as i64 + addend,
             });
         }
         if !tdata_relas.is_empty() {

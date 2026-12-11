@@ -554,6 +554,7 @@ mod tests {
             debug_level: 0,
             dwarf_version: 4,
             lto_enabled: false,
+            emit_lto_bitcode: false,
             function_sections: false,
             data_sections: false,
             gc_sections: false,

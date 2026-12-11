@@ -1075,25 +1075,25 @@ fn cli_multiple_sources_error() {
 }
 
 #[test]
-fn cli_relocatable_requires_object_inputs() {
+fn cli_relocatable_accepts_source_inputs() {
+    // `-r` 直接接受源码（位码只由 `-r` 发射），不再有
+    // 「requires object (.o) inputs」的 CLI 拒绝；坏源码由编译阶段报错。
     let source = fixtures_dir().join("e0004.c");
+    let out = std::env::temp_dir().join(format!("dcc-r-src-{}.o", std::process::id()));
     let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
-        .args([
-            "-std=gnu23",
-            "-r",
-            "-o",
-            "merged.o",
-            source.to_str().unwrap(),
-        ])
+        .args(["-std=gnu23", "-r", "-o"])
+        .arg(&out)
+        .arg(&source)
         .output()
         .expect("运行 dcc");
-    assert!(!output.status.success());
-    assert_eq!(output.status.code(), Some(2));
+    let _ = fs::remove_file(&out);
+    assert!(!output.status.success(), "invalid source must still fail");
     let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
     assert!(
-        stderr.contains("dcc: error: relocatable link (-r) requires object (.o) inputs"),
-        "stderr:\n{stderr}"
+        !stderr.contains("requires object (.o) inputs"),
+        "-r 不再拒绝源码输入; stderr:\n{stderr}"
     );
+    assert!(stderr.contains("E0004"), "stderr:\n{stderr}");
 }
 
 #[test]

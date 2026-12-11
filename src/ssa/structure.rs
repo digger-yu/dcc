@@ -257,6 +257,18 @@ fn stmt_reject(s: &Stmt) -> Option<String> {
         Stmt::While { body, .. } | Stmt::Do { body, .. } => stmt_reject(body),
         Stmt::For { body, .. } => stmt_reject(body),
         Stmt::Block { b, .. } => structured_reject(b),
+        // 标签本身可以进 SSA（`label.` 前缀的 BB），但它**包裹的语句**必须过同一
+        // 道判据 —— C++ EH 的落地垫正是 `eh_lp.N: { EhLandingPad; ... }` 这一形。
+        Stmt::Label { stmt, .. } => stmt_reject(stmt),
+        // C++ 零成本异常：受保护调用必须与它的 call-site 区间、落地垫共存亡，
+        // 而 SSA 通道（`build.rs::lower_stmt`）既不建模异常边，也不归集落地垫区。
+        // 以前这两个变体落到 `lower_stmt` 的 `_ => {}` —— 调用整条**静默消失**，
+        // `-O1` 下 try/catch 变成空体（实测 throw 在 -O1/-O2 直接被优化没，
+        // 运行期既不抛也不捕获）。现在按 SSA 准入门禁挡在 AST 通道上。
+        Stmt::Invoke { .. } => Some("C++ 受保护调用（invoke：异常边不在 SSA 里建模）".to_string()),
+        Stmt::EhLandingPad { .. } => {
+            Some("C++ 落地垫（landing pad：其序言必须是块首指令）".to_string())
+        },
         _ => None,
     }
 }

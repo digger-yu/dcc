@@ -4089,3 +4089,112 @@ int main() {
         "dcc(g++ 链接) 退出码 {dcc_exit} 应与 g++ 原生 {gxx_exit} 一致"
     );
 }
+
+/// `-flto` 默认打开 `-ffunction-sections`：函数搬进 `.text.<name>`，原 `.text`
+/// 位置被填成 0x90。FDE 的 initial location 若仍写 `.text + pc`，链接期就指向
+/// NOP 垫 —— unwinder 找不到帧，抛异常直接 `terminate`。这条钉住 try/catch
+/// 在 `-flto` 下真的能接住，而不是只有非 LTO 路径可展开。
+#[test]
+#[cfg(unix)]
+fn cpp_exception_unwinds_with_flto_function_sections() {
+    if !tool_exists("g++") {
+        eprintln!("SKIP: g++ not found");
+        return;
+    }
+    let src = r#"
+#include <cstdio>
+struct X { int v; };
+static void may_throw(int n) { if (n) throw X{n}; }
+int main() {
+    try { may_throw(1); }
+    catch (X &x) { printf("caught %d\n", x.v); }
+    return 0;
+}
+"#;
+    let dir = temp_dir("cpp-flto-eh");
+    let s = write_src(&dir, "e.cpp", src);
+    let obj = dir.join("e.o");
+    let exe = dir.join("e");
+    let out = dcc_cmd()
+        .arg("--cxx-native=on")
+        .args(["-flto", "-c", "-O0"])
+        .arg(&s)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .expect("run dcc -flto -c");
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let link = Command::new("g++")
+        .args(["-no-pie", "-o"])
+        .arg(&exe)
+        .arg(&obj)
+        .output()
+        .expect("g++");
+    assert!(link.status.success(), "link: {}", String::from_utf8_lossy(&link.stderr));
+    let run = Command::new(&exe).output().expect("run exe");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "caught 1\n",
+        "`-flto` 下 FDE 必须跟着函数搬进 `.text.<name>`，否则 unwinder 找不到帧；stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+/// `try`/`throw` 在 `-O1`/`-O2` 必须仍然抛出并被捕获。
+///
+/// 根因回归：C++ native 前端把受保护调用发成 `Stmt::Invoke`，但 C 侧 SSA 构建器
+/// （`ssa::build::lower_stmt`）没有 `Invoke` 变体，于是它落进 `_ => {}` **静默丢掉
+/// 整条调用** —— `-O1` 起 SSA 管线跑通后，`__cxa_allocate_exception` / `__cxa_throw`
+/// 与 catch 体里的 `printf` 一起消失，程序既不抛也不捕获（退出码 0，无输出）。
+/// 修复是让 SSA 准入门禁拒收 `Invoke`/`EhLandingPad`（这两个形态的 call-site 区间
+/// 与落地垫必须与调用共存亡，SSA 通道不建模），函数留在 AST 通道上照常发射。
+#[test]
+#[cfg(unix)]
+fn cpp_try_catch_survives_o1_o2() {
+    if !tool_exists("g++") {
+        eprintln!("SKIP: g++ not found");
+        return;
+    }
+    let src = r#"
+#include <cstdio>
+struct X { int v; };
+static void may_throw(int n) { if (n) throw X{n}; }
+int main() {
+    int hit = 0;
+    try { may_throw(3); }
+    catch (X &x) { hit = x.v; }
+    printf("hit %d\n", hit);
+    return hit == 3 ? 0 : 1;
+}
+"#;
+    let dir = temp_dir("cpp-eh-o1o2");
+    let s = write_src(&dir, "e.cpp", src);
+    for opt in ["-O1", "-O2"] {
+        let obj = dir.join(format!("e{opt}.o"));
+        let exe = dir.join(format!("e{opt}"));
+        let out = dcc_cmd()
+            .arg("--cxx-native=on")
+            .args(["-c", opt])
+            .arg(&s)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .expect("run dcc -c");
+        assert!(out.status.success(), "{opt} compile: {}", String::from_utf8_lossy(&out.stderr));
+        let link = Command::new("g++")
+            .args(["-no-pie", "-o"])
+            .arg(&exe)
+            .arg(&obj)
+            .output()
+            .expect("g++");
+        assert!(link.status.success(), "{opt} link: {}", String::from_utf8_lossy(&link.stderr));
+        let run = Command::new(&exe).output().expect("run exe");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            "hit 3\n",
+            "{opt} 下 try/catch 必须真的抛出并捕获（Invoke 不得被 SSA 通道丢掉）；stderr: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(run.status.code(), Some(0), "{opt} exit");
+    }
+}

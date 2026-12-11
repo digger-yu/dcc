@@ -276,6 +276,13 @@ impl LayoutBuilder {
             {
                 continue;
             }
+            // LTO 元数据只服务于 `.o` 之间的 `-r` 合并：可执行/共享产物里
+            // 它没有任何消费者，却能把文件撑大数倍（256 TU 语料 ~1 MB 代码
+            // 配 ~4 MB 位码）。这里直接不并入输出，而不是链接完再删节
+            // （删节会让符号/重定位里的节索引失效）。
+            if !self.is_relocatable && (sec.name == ".dcc.lto" || sec.name == ".llvm.lto") {
+                continue;
+            }
 
             if let Some(k) = kind {
                 let entry = section_index_by_kind.entry(k.clone()).or_insert_with(|| {
@@ -1142,7 +1149,14 @@ impl LayoutBuilder {
             });
         }
 
-        // 跨 TU 解析后的 GLOBAL/WEAK 符号
+        // 跨 TU 解析后的 GLOBAL/WEAK 符号。
+        // 先收集到独立容器，最后再接在 LOCAL 之后：ELF 要求 .symtab 里
+        // LOCAL 连续排在前面，`sh_info` 就是第一个非 LOCAL 的下标。以前
+        // 先写 GLOBAL 再写 LOCAL，`sh_info` 只能退化成「LOCAL 计数」，
+        // 于是每个输入 TU 的 static 符号都落在 GLOBAL 之后 → 节头非法
+        // （readelf 报 "local symbol N found at index >= sh_info"），
+        // 以本产物作为 `ld` 输入时局部符号会被当成全局处理。
+        let mut globals: Vec<OutputSymbol> = Vec::new();
         // 注意: r.section 是 bundle 内的 flat section 索引, 需要映射到输出节
         // r.value 是输入节内的偏移, 需要加上输入节在输出节内的偏移
         for (r_idx, r) in resolved.iter().enumerate() {
@@ -1153,7 +1167,7 @@ impl LayoutBuilder {
             if r.is_common {
                 if let Some(&(sec_idx, offset)) = common_map.get(&r_idx) {
                     let sec = &sections[sec_idx];
-                    out.push(OutputSymbol {
+                    globals.push(OutputSymbol {
                         name: r.name.clone(),
                         value: offset,
                         vaddr: sec.vaddr.wrapping_add(offset),
@@ -1172,7 +1186,7 @@ impl LayoutBuilder {
             // 未定义符号 (section==0): 加入 .symtab 以便 nm 显示为 U
             // 使用 u16::MAX 作为未定义符号的 section 哨兵值
             if r.section == 0 {
-                out.push(OutputSymbol {
+                globals.push(OutputSymbol {
                     name: r.name.clone(),
                     value: 0,
                     vaddr: 0,
@@ -1193,7 +1207,7 @@ impl LayoutBuilder {
             };
             let sec = &sections[out_sec_idx];
             let val = r.value + in_offset;
-            out.push(OutputSymbol {
+            globals.push(OutputSymbol {
                 name: r.name.clone(),
                 value: val,
                 vaddr: sec.vaddr.wrapping_add(val),
@@ -1239,6 +1253,8 @@ impl LayoutBuilder {
             });
             let _ = i;
         }
+        // LOCAL 已连续在前（含 NULL 槽与 STT_SECTION），GLOBAL/WEAK 接在后面。
+        out.extend(globals);
         out
     }
 
@@ -1334,8 +1350,37 @@ impl LayoutBuilder {
                 continue;
             }
             let bundle_sym = &bundle.symbols[sym_global];
-            // 找对应输出符号
-            let out_sym_idx = name_to_output_sym.get(&bundle_sym.name).copied();
+            // 找对应输出符号。
+            //
+            // SECTION 符号不能按名字找：每个被合并进同一输出节的输入节都带
+            // 一个同名 SECTION 符号（例如三个 TU 各一个 `.text`），按名字
+            // 只会取到最后一个。`.eh_frame` 这类「相对某个节起点」的重定位
+            // 于是全部指向同一偏移（宿主 ld 报 overlapping FDEs）。用
+            // 「输出节 + 合并后偏移」精确定位。
+            let out_sym_idx = if bundle_sym.ty == STT_SECTION {
+                // SECTION 符号必须落在它**自己的节**被合并后的偏移上；
+                // 不能用重定位所在节的 `input_off`（`.rela.eh_frame` 的
+                // 重定位位置不是 `.text` 的位置）。
+                let sym_sec_flat = bundle_sym.section as usize;
+                let sym_out_sec = bundle
+                    .sections
+                    .get(sym_sec_flat)
+                    .and_then(|in_sec| find_output_section_for(sections, in_sec));
+                let sym_off = find_input_offset(sections, bundle_sym.section, bundle_sym.section)
+                    .unwrap_or(0);
+                let want_val = sym_off + bundle_sym.value;
+                sym_out_sec
+                    .and_then(|want_sec| {
+                        symbols.iter().position(|s| {
+                            s.ty == STT_SECTION
+                                && s.section as usize == want_sec
+                                && s.value == want_val
+                        })
+                    })
+                    .or_else(|| name_to_output_sym.get(&bundle_sym.name).copied())
+            } else {
+                name_to_output_sym.get(&bundle_sym.name).copied()
+            };
             let out_sym = match out_sym_idx {
                 Some(v) => v,
                 None => continue, // undefined 符号且未在 allowed 中 → 已报错

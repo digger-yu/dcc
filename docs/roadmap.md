@@ -108,6 +108,99 @@
   无 reader 的 `store` 副作用（保留初始 `init` 表达式）；死函数符号
   从最终 ELF 符号表和 `.text.{fn}` 节中剥离（`dead_symbols` 通路
   贯穿 `link_with_lto` / driver LTO 路径 → `link_from_bundle`）。
+- **LTRANS 按模块并行** (`-r -flto`): WPA 只读摘要；LTRANS 的反序列化、
+  常量传播/DCE/引用收集、static 剥离、序列化四段都按模块切块并行
+  （`DCC_NO_PARALLEL=1` 关，`DCC_LTO_JOBS=N` 限流），拼接顺序固定为
+  输入模块序，产物与串行逐字节一致。8 核上 1024 TU / 8.3 MB 位码的
+  `-r -flto` 中位耗时约 1.3 倍。整模块跳过（ThinLTO 的 `module_needed`）
+  在本仓库无收益：`-r` 的 root 包含所有全局函数符号，所以每个定义了
+  全局函数的 TU 都有 live 函数；按需读 body 由下面的函数级偏移索引落实。
+  最终链接不消费 `.dcc.lto`（只 `-r` 合并消费），`-flto` 在最终链接
+  不改机器码。
+- **位码只随 `-r` 发射**: DBC 位码实测约为 `.text` 的 2–3 倍（小 TU 更高；
+  1025 TU 语料合计 4.8 MB），而唯一消费者是 `-r` 合并，所以
+  `emit_lto_bitcode` 只在「本次调用就是 `-r`」时置位：`-c -flto` 只发
+  几十~几百字节的 `.llvm.lto` 文本摘要（GC-sections 探测与宿主 `ld -r`
+  仍能用），每个目标文件省掉整块位码。代价是 `-r` 必须能直接吃源码：
+  `dcc -r -flto a.c b.c -o merged.o` 由 driver 先编成临时对象（带位码）
+  再合并，位码不落盘。对 `-c -flto` 产物再跑 `-r -flto` 时输入没有位码，
+  跨 TU 优化不会发生，dcc 会明确告警而不是静默降级。1025 TU / 4.8 MB 的
+  `-r -flto *.c` 实测 1.7s（顺序编译临时对象，但每个对象都不再带位码，
+  总 I/O 反而更少）。
+- **函数级按需读取**（`.dcc.lto` v3 摘要表 + `LazyModule`）: 摘要表为
+  每个函数记录 `body_off`/`body_len` 与函数体内 Local 名的 FNV-1a 32 位
+  摘要（升序去重）。LTRANS 只反序列化「WPA 判活且引用集中命中某个 const
+  全局哈希」的函数体，其余函数在重组时按原字节切片搬出；只有被常量传播
+  改写的函数才重算摘要并重新编码。哈希是单向安全的：碰撞只会多解码/多
+  保留，不会误删。v1/v2 载荷与 `DCC_LTO_LAZY=0` 回退全量路径，两条路径
+  产物逐字节一致（实测 3 TU、129 TU、1025 TU 的 `-r -flto` 输出 `cmp`
+  相同）。1024 TU / 4.8 MB：lazy 0.21s、全量 0.26s；只有 const 全局引用
+  的 3 TU 用例 decoded = 1/3。
+- **符号解析确定性**: `resolve_with_config` 过去直接遍历 `HashMap`，
+  `std` 的随机种子让 `.symtab` / `.rela.*` 的符号索引逐进程变化 —— 同一
+  输入两次 `-r` 的产物字节不同（非 LTO 路径同样复现）。改为记录候选名
+  首次出现顺序后，`-r` 产物字节确定；这也是 lazy 与全量路径能逐字节
+  对比的前提。
+- **`-r` 剥离死函数的下标修复**: `strip_dead_functions` 之前只重映射了
+  `output_relas` 的 section/sym 下标，没有更新 `OutputSymbol.section`
+  （即 st_shndx）和 `OutputSection.output_index`。128 个 static 死函数
+  被剥离时索引整体前移，存活符号指向 `.rela.*` 节；宿主 `ld`/`gcc` 报
+  "relocation against absolute symbol"，dcc 自己链接后入口 SIGSEGV。
+  现在同步重映射，并丢弃落在被删节里的符号。
+- **ET_REL (`-r`) 语义修正**: `-r` 产物不再合成 `_start` / `__dso_handle`，
+  也不再就地应用重定位；符号 `st_value` 写节内偏移、`sh_addr = 0`，
+  重定位以 `.rela.*` 保留（剥离死函数时同步重映射 section/sym 下标）。
+  `.eh_frame` 的 SECTION 符号按「输出节 + 合并偏移」定位（不再按名字取到
+  最后一个 TU）。合并对象可被内置链接器、宿主 `ld -r` / `gcc` 消费；
+  修复前二次链接的入口与跨 TU 调用会跳到错误地址（SIGSEGV）。
+  `-r` 现在一律走自研可重定位路径：`-r -fbuiltin-linker` 以前会被全链接器
+  按 Executable 写出 ET_EXEC（`-r` 的产物形式被静默破坏），现在同样产出
+  ET_REL。
+- **`-r` 保留未定义符号（对齐 `ld -r`）**: ET_REL 是中间产物，未定义引用
+  应留成 `SHN_UNDEF` 由下一次链接满足，而不是按内置链接器的符号白名单
+  提前拒绝。判据改成「产物会不会交给后续链接」：`OutputKind::Relocatable`
+  一律放行；PIE/Shared 仍只接受 loader 可提供的隐式符号。修复前
+  `dcc -r -flto lua/*.c` 在 LTO 之前就被几十个
+  `error[E0302]: undefined reference` 挡住（`printf`/`fclose`/
+  `__errno_location` 等），ET_REL 的 `ld -r` 语义从未被执行到。
+- **`-ffunction-sections` 下 `&&label` 的绝对指针落点**: `-flto` 默认开启
+  function-sections，函数被搬进 `.text.<name>`、原 `.text` 位置填 0x90。
+  数据节里指向本 TU 文本标号的 64 位槽（`&&label`，典型是 Lua
+  `luaV_execute` 的 computed-goto 分发表）此前一律发 `.text + 偏移`，
+  函数搬走后表项全部指向 NOP 垫，`goto *disptab[op]` 一跳即飞。现在标号
+  与 `.text` 重定位走同一份 `move_ranges` 映射（取最内层区间），符号取
+  目标节符号、addend 换算成目标节内偏移；节符号按「真被引用的自定义节」
+  补登记。修复前 `-c -ffunction-sections`（与 `-flto`）构建的 Lua 连
+  `print`/`type` 都不可调用。`.rela.eh_frame` 的 FDE initial location
+  同理：搬走的函数改用函数自身符号（addend=0），否则 unwinder 仍按
+  `.text + pc` 读 NOP 垫，`-flto` 下 C++ try/catch 直接 `terminate`。
+- **`-r -flto` 的 WPA 根集并入地址被取出的函数**: 调用图摘要只记录直接
+  `call` 边，只出现在函数指针表/数据槽里的 static 函数没有入边，会被判
+  dead 后连节带符号一起剥掉，数据槽指针指向已删除的节（Lua 的
+  `luaL_Reg` 注册表：`type`/`print`/`string.format` 全变成非函数值）。
+  现在把「重定位引用到的 FUNC 符号」并入根（`.eh_frame` / `.debug_*`
+  里的元数据重定位除外：FDE 对每个已编译函数都存在，不代表地址被取用，
+  否则 `-ffunction-sections` 下 static 函数永不判死），并在剥离前再按
+  引用集做一次双保险。真实死函数（无人引用）仍照常剥离。
+- **位码反序列化的 `ExprLiteral::Str` 漏读（E1137/D321）**: 序列化把字符
+  串字面量写成 `tag=2 + u32 长度 + 原始字节`，反序列化只有 `0`/`1` 两支，
+  字符串载荷无人消费，`cur` 停在长度字段，后续把字符串字节当子节点数读，
+  最终按天文数字 `Vec::with_capacity`（Lua `lapi.c` 实测申请 384 GB）。
+  补上 `2` 分支并加边界检查；所有来自载荷的元素计数先按「剩余字节数」
+  夹住容量再做 `with_capacity`，坏载荷只能解析失败，不能再让编译器 OOM。
+- **C++ `Invoke`/落地垫不再被 SSA 通道静默丢弃**: C++ native 前端把受保护调用
+  发成 `Stmt::Invoke`、把落地垫序言发成 `Stmt::EhLandingPad`，但 C 侧 SSA
+  构建器（`ssa::build`）没有这两个变体，它们落进 `lower_stmt` 的 `_ => {}`，
+  整条调用被丢掉。`-O0` 不走 SSA 所以正常，`-O1` 起 SSA 管线跑通后
+  `__cxa_allocate_exception`/`__cxa_throw` 与 catch 体内的调用一起消失——
+  `try { throw X{3}; } catch (X&)` 静默变成空体（既不抛也不捕获，实测
+  退出码 0、无输出）。修复分两层：SSA 准入门禁（`structure.rs::stmt_reject`）
+  拒收 `Invoke`/`EhLandingPad`（其 call-site 区间与落地垫必须与调用共存亡，
+  SSA 通道不建模异常边），函数留在 AST 通道照常发射；`lower_stmt` 的
+  catch-all 改为**显式穷举**并对未建模语句调 `unsupported`（整函数退出
+  SSA），以后 `Stmt` 新增变体在编译期就必须表态，不会再静默丢语句。
+  回归：`tests/integration/cpp_runtime.rs::cpp_try_catch_survives_o1_o2`
+  在 `-O1`/`-O2` 下跑 try/catch/throw 并比对输出与退出码。
 - **.gnu.hash TIE 压缩**: ELF 64-bit 格式 — `nbuckets` (4 字节) +
   `symoffset` (4) + `bloom_size` (4) + `bloom_shift` (4) +
   `bloom[bloom_size]` (8 字节/元素) + `buckets[nbuckets]` (4) +

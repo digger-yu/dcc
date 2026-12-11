@@ -2546,7 +2546,18 @@ impl Builder {
                 // 密集 case 值走 SwitchTable 终结符
                 self.lower_switch(expr, cases, span);
             },
-            _ => {}, // 其他: 已通过 is_structured 过滤
+            // C23 `[[fallthrough]]` 没有运行期语义（贯穿由 case 体的顺序表达），
+            // 本来就是 no-op。
+            Stmt::Fallthrough { .. } => {},
+            // 准入判据（`structure.rs::stmt_reject`）应该已经把这几类挡在外面。
+            // 这里的臂是**兜底**: 万一判据漏了，也必须整函数退出 SSA（走 AST 原形），
+            // 绝不能像旧实现那样落进 `_ => {}` 静默丢掉整条语句 —— C++ 的
+            // `Invoke`/`EhLandingPad` 就是这么在 -O1 被丢掉的（throw 直接消失）。
+            Stmt::Invoke { .. } => self.unsupported("C++ invoke（异常边不在 SSA 里建模）"),
+            Stmt::EhLandingPad { .. } => self.unsupported("C++ 落地垫序言（未建模）"),
+            Stmt::AsmGoto { .. } => self.unsupported("asm goto（标签集合不在 SSA 里建模）"),
+            // `Stmt` 每新增一个变体都必须在这里明确表态。不加 `_` 兜底是为了让
+            // 「漏建模」在编译期就报错，而不是变成一次静默的语句丢失。
         }
     }
 

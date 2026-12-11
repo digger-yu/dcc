@@ -5,22 +5,22 @@
 //
 // 格式设计（小端二进制）：
 //   Magic        4B  "DBC\0"
-//   Version      u32 = 1
+//   Version      u32 = 3
+//   Summary      u32 count
+//     for each entry: name, size_hint, return_const, callees,
+//                     refs（函数体内引用到的名字的 32 位摘要）,
+//                     body_off（函数记录在载荷内的绝对偏移）, body_len
 //   Source path  u32 length + bytes
 //   Functions    u32 count
-//   for each func:
-//     name       u32 length + bytes
-//     ret_type   u8 kind + payload
-//     param_count u32
-//     each param: u8 kind + payload
-//     body_count u32
-//     each stmt: u8 kind + payload
-//   Globals      u32 count
-//   for each global:
-//     name       u32 length + bytes
-//     ty         u8 kind + payload
-//     has_init   u8
-//     if has_init: literal (u8 tag + payload)
+//   for each func: name / ret_type / params / body（v1/v2 同形）
+//   Globals      u32 count ...
+//
+// v3 的 `body_off/body_len` 让 LTRANS 能按需只反序列化 live 函数，并把
+// 未改动的函数按原字节切片搬进输出（不再整模块 decode + encode）。
+// `refs` 是每个函数体的引用名摘要集合：`-r` 剥离未引用 static、以及
+// 常量传播前的「该函数是否可能引用 const 全局」判定都靠它，无需读函数体。
+// 摘要是**单向安全**的：32 位碰撞只会让判定更保守（多保留一个 static、
+// 多解码一个函数），不会导致误删。
 //
 // IR 与 dcc 的 typed IR（src/ir.rs）一致：保留足够信息供跨 TU 常量传播
 // 与函数内联决策使用。
@@ -40,16 +40,40 @@ use crate::ir::{ExprKind, ExprLiteral, Function, Global, Module, TypedExpr, Type
 
 const MAGIC: &[u8; 4] = b"DBC\0";
 /// v2 在版本号之后、源路径之前插入**摘要表**，使链接器能在 WPA 阶段
-/// 只读摘要而不反序列化任何函数体。v1 仍可读（向后兼容 `-r` 合并的旧对象）。
-const VERSION: u32 = 2;
+/// 只读摘要而不反序列化任何函数体；v3 在摘要项里加函数记录偏移与引用名
+/// 摘要，LTRANS 才能按函数粒度按需读取。v1/v2 仍可读（旧对象）。
+const VERSION: u32 = 3;
+
+/// 名字的 32 位 FNV-1a 摘要（见文件头「单向安全」说明）。
+fn name_hash(name: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in name.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// 把一组名字转成升序去重的摘要表（产物字节确定）。
+fn hash_names(names: &std::collections::HashSet<String>) -> Vec<u32> {
+    let mut v: Vec<u32> = names.iter().map(|n| name_hash(n)).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
 
 /// 摘要表的一项。WPA 的全部输入都在 `FunctionSummary` 里，不含 body。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct SummaryEntry {
     name: String,
     size_hint: u64,
     callees: Vec<String>,
     return_const: Option<i128>,
+    /// 函数体内出现过的 `ExprKind::Local` 名字的 32 位摘要（升序去重）。
+    refs: Vec<u32>,
+    /// 函数记录在本模块载荷内的绝对偏移 / 长度（v3 起有效）。
+    body_off: u64,
+    body_len: u32,
 }
 
 fn body_size(f: &Function) -> u64 {
@@ -64,8 +88,10 @@ fn body_size(f: &Function) -> u64 {
 /// 判不准就留空 —— WPA 只会因此更保守，不会误删活代码。
 fn summarize_function(f: &Function) -> SummaryEntry {
     let mut callees = std::collections::HashSet::new();
+    let mut refs = std::collections::HashSet::new();
     for s in &f.body {
         collect_callees_stmt(s, &mut callees);
+        collect_local_refs_stmt(s, &mut refs);
     }
     let mut callees: Vec<String> = callees.into_iter().collect();
     callees.sort();
@@ -88,6 +114,9 @@ fn summarize_function(f: &Function) -> SummaryEntry {
         size_hint: body_size(f),
         callees,
         return_const,
+        refs: hash_names(&refs),
+        body_off: 0,
+        body_len: 0,
     }
 }
 
@@ -124,6 +153,25 @@ pub fn function_callees(f: &Function) -> Vec<String> {
     v
 }
 
+/// 摘录项编码长度（v3 起含 refs / body_off / body_len），用于在写摘要
+/// 之前算出函数记录区的起点 —— 偏移本身占定长字节，不影响长度。
+fn summary_entry_len(e: &SummaryEntry) -> usize {
+    4 + e.name.len()
+        + 8
+        + 1
+        + if e.return_const.is_some() { 16 } else { 0 }
+        + 4
+        + e.callees.iter().map(|c| 4 + c.len()).sum::<usize>()
+        + 4
+        + e.refs.len() * 4
+        + 8
+        + 4
+}
+
+fn summary_table_len(entries: &[SummaryEntry]) -> usize {
+    4 + entries.iter().map(summary_entry_len).sum::<usize>()
+}
+
 fn write_summary_table(out: &mut Vec<u8>, entries: &[SummaryEntry]) {
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for e in entries {
@@ -141,10 +189,16 @@ fn write_summary_table(out: &mut Vec<u8>, entries: &[SummaryEntry]) {
             out.extend_from_slice(&(b.len() as u32).to_le_bytes());
             out.extend_from_slice(b);
         }
+        out.extend_from_slice(&(e.refs.len() as u32).to_le_bytes());
+        for h in &e.refs {
+            out.extend_from_slice(&h.to_le_bytes());
+        }
+        out.extend_from_slice(&e.body_off.to_le_bytes());
+        out.extend_from_slice(&e.body_len.to_le_bytes());
     }
 }
 
-fn skip_summary_table(data: &[u8], cur: &mut usize) -> Result<(), String> {
+fn skip_summary_table(data: &[u8], cur: &mut usize, version: u32) -> Result<(), String> {
     let n = read_u32(data, cur)? as usize;
     for _ in 0..n {
         let len = read_u32(data, cur)? as usize;
@@ -168,6 +222,14 @@ fn skip_summary_table(data: &[u8], cur: &mut usize) -> Result<(), String> {
         for _ in 0..nc {
             let len = read_u32(data, cur)? as usize;
             *cur = cur.checked_add(len).ok_or("lto summary overflow")?;
+            if *cur > data.len() {
+                return Err("lto summary truncated".into());
+            }
+        }
+        if version >= 3 {
+            // refs 计数 + u32 摘要表，随后 body_off(u64) + body_len(u32)
+            let nr = read_u32(data, cur)? as usize;
+            *cur = cur.checked_add(nr * 4 + 12).ok_or("lto summary overflow")?;
             if *cur > data.len() {
                 return Err("lto summary truncated".into());
             }
@@ -261,6 +323,15 @@ pub fn deserialize_summaries(data: &[u8]) -> Result<crate::lto::LtoUnit, String>
             );
             cur += len;
         }
+        if version >= 3 {
+            // refs（u32 摘要表）+ body_off(u64) + body_len(u32)：摘要读取者
+            // 不需要，跳过即可。
+            let nr = read_u32(data, &mut cur)? as usize;
+            cur = cur.checked_add(nr * 4 + 12).ok_or("lto summary overflow")?;
+            if cur > data.len() {
+                return Err("lto summary truncated".into());
+            }
+        }
         functions.insert(
             name.clone(),
             crate::lto::FunctionSummary {
@@ -287,25 +358,55 @@ pub fn deserialize_summaries(data: &[u8]) -> Result<crate::lto::LtoUnit, String>
 
 /// 序列化 module 的 LTO 位码。
 pub fn serialize_module(module: &Module, source_path: &str) -> Vec<u8> {
-    let mut out = Vec::new();
+    let entries: Vec<SummaryEntry> = module.functions.iter().map(summarize_function).collect();
+    let records: Vec<Vec<u8>> = module
+        .functions
+        .iter()
+        .map(|f| {
+            let mut v = Vec::new();
+            serialize_function(&mut v, f);
+            v
+        })
+        .collect();
+    compose_payload(source_path, entries, records, &module.globals)
+}
+
+/// 按 v3 布局拼装一个模块载荷（摘要表 + 路径 + 函数记录 + 全局）。
+///
+/// `entries` 与 `records` 一一对应（同序）。函数记录的偏移在写完摘要之前
+/// 就已确定：偏移字段是定长，摘要长度只取决于名字/调用边/refs 的长度。
+fn compose_payload(
+    source_path: &str,
+    mut entries: Vec<SummaryEntry>,
+    records: Vec<Vec<u8>>,
+    globals: &[Global],
+) -> Vec<u8> {
+    debug_assert_eq!(entries.len(), records.len());
+    let path_bytes = source_path.as_bytes();
+    let records_start = 8 + summary_table_len(&entries) + 4 + path_bytes.len() + 4;
+    let mut off = records_start;
+    for (e, r) in entries.iter_mut().zip(records.iter()) {
+        e.body_off = off as u64;
+        e.body_len = r.len() as u32;
+        off += r.len();
+    }
+    let mut globals_bytes = Vec::new();
+    globals_bytes.extend_from_slice(&(globals.len() as u32).to_le_bytes());
+    for g in globals {
+        serialize_global(&mut globals_bytes, g);
+    }
+
+    let mut out = Vec::with_capacity(off + globals_bytes.len());
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
-    let entries: Vec<SummaryEntry> = module.functions.iter().map(summarize_function).collect();
     write_summary_table(&mut out, &entries);
-    // source path
-    let path_bytes = source_path.as_bytes();
     out.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(path_bytes);
-    // functions
-    out.extend_from_slice(&(module.functions.len() as u32).to_le_bytes());
-    for f in &module.functions {
-        serialize_function(&mut out, f);
+    out.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    for r in &records {
+        out.extend_from_slice(r);
     }
-    // globals
-    out.extend_from_slice(&(module.globals.len() as u32).to_le_bytes());
-    for g in &module.globals {
-        serialize_global(&mut out, g);
-    }
+    out.extend_from_slice(&globals_bytes);
     out
 }
 
@@ -589,6 +690,14 @@ fn serialize_global(out: &mut Vec<u8>, g: &Global) {
 
 /// 反序列化位码，返回 (source_path, functions, globals)。
 pub fn deserialize_module(data: &[u8]) -> Result<BitcodeModule, String> {
+    deserialize_module_at(data).map(|(m, _)| m)
+}
+
+/// 反序列化一个模块，并返回它**消费掉的字节数**。
+///
+/// 合并后的 `.dcc.lto` 是一个节里连续拼接多个模块载荷（每个 `-c -flto`
+/// 对象贡献一个），所以按「解析完 globals 的位置」切分才能处理二次合并。
+pub fn deserialize_module_at(data: &[u8]) -> Result<(BitcodeModule, usize), String> {
     if data.len() < 8 {
         return Err("lto bitcode too short".into());
     }
@@ -601,28 +710,42 @@ pub fn deserialize_module(data: &[u8]) -> Result<BitcodeModule, String> {
     }
     let mut cur = 8;
     if version >= 2 {
-        skip_summary_table(data, &mut cur)?;
+        skip_summary_table(data, &mut cur, version)?;
     }
     let path_len = read_u32(data, &mut cur)? as usize;
+    if cur + path_len > data.len() {
+        return Err("lto bitcode truncated".into());
+    }
     let path = std::str::from_utf8(&data[cur..cur + path_len])
         .map_err(|e| e.to_string())?
         .to_string();
     cur += path_len;
     let nfuncs = read_u32(data, &mut cur)? as usize;
-    let mut functions = Vec::with_capacity(nfuncs);
+    let mut functions = Vec::with_capacity(capped_count(nfuncs, data, cur));
     for _ in 0..nfuncs {
         functions.push(deserialize_function(data, &mut cur)?);
     }
     let nglobals = read_u32(data, &mut cur)? as usize;
-    let mut globals = Vec::with_capacity(nglobals);
+    let mut globals = Vec::with_capacity(capped_count(nglobals, data, cur));
     for _ in 0..nglobals {
         globals.push(deserialize_global(data, &mut cur)?);
     }
-    Ok(BitcodeModule {
-        source_path: path,
-        functions,
-        globals,
-    })
+    Ok((
+        BitcodeModule {
+            source_path: path,
+            functions,
+            globals,
+        },
+        cur,
+    ))
+}
+
+/// 载荷的格式版本（`None` = 不是 DBC 载荷）。
+pub fn payload_version(data: &[u8]) -> Option<u32> {
+    if data.len() < 8 || &data[0..4] != MAGIC {
+        return None;
+    }
+    Some(u32::from_le_bytes(data[4..8].try_into().ok()?))
 }
 
 pub struct BitcodeModule {
@@ -639,12 +762,12 @@ fn deserialize_function(data: &[u8], cur: &mut usize) -> Result<Function, String
     *cur += name_len;
     let ret_type = decode_type(data, cur)?;
     let np = read_u32(data, cur)? as usize;
-    let mut params = Vec::with_capacity(np);
+    let mut params = Vec::with_capacity(capped_count(np, data, *cur));
     for _ in 0..np {
         params.push(decode_type(data, cur)?);
     }
     let nbody = read_u32(data, cur)? as usize;
-    let mut body = Vec::with_capacity(nbody);
+    let mut body = Vec::with_capacity(capped_count(nbody, data, *cur));
     for _ in 0..nbody {
         body.push(deserialize_stmt(data, cur)?);
     }
@@ -659,12 +782,12 @@ fn deserialize_function(data: &[u8], cur: &mut usize) -> Result<Function, String
 
 fn deserialize_stmt(data: &[u8], cur: &mut usize) -> Result<TypedStmt, String> {
     let ne = read_u32(data, cur)? as usize;
-    let mut exprs = Vec::with_capacity(ne);
+    let mut exprs = Vec::with_capacity(capped_count(ne, data, *cur));
     for _ in 0..ne {
         exprs.push(deserialize_expr(data, cur)?);
     }
     let nn = read_u32(data, cur)? as usize;
-    let mut nested = Vec::with_capacity(nn);
+    let mut nested = Vec::with_capacity(capped_count(nn, data, *cur));
     for _ in 0..nn {
         nested.push(deserialize_stmt(data, cur)?);
     }
@@ -768,10 +891,25 @@ fn deserialize_expr(data: &[u8], cur: &mut usize) -> Result<TypedExpr, String> {
             };
             Some(ExprLiteral::Float(v))
         },
+        2 => {
+            // 字符串字面量：长度 + 原始字节。漏掉这一支会让 `cur` 停在长度
+            // 字段上，后续把字符串字节当子节点数读，轻则解析错位重则按天文
+            // 数字 `with_capacity`（D321 / E1137）。
+            let n = read_u32(data, cur)? as usize;
+            if *cur + n > data.len() {
+                return Err("lto string literal truncated".into());
+            }
+            let bytes = data[*cur..*cur + n].to_vec();
+            *cur += n;
+            Some(ExprLiteral::Str(bytes))
+        },
         _ => None,
     };
     let nc = read_u32(data, cur)? as usize;
-    let mut children = Vec::with_capacity(nc);
+    if nc > data.len() - *cur {
+        return Err("lto expr child count exceeds payload".into());
+    }
+    let mut children = Vec::with_capacity(capped_count(nc, data, *cur));
     for _ in 0..nc {
         children.push(deserialize_expr(data, cur)?);
     }
@@ -842,7 +980,7 @@ fn decode_type(data: &[u8], cur: &mut usize) -> Result<ValueType, String> {
         6 => {
             let ret = decode_type(data, cur)?;
             let np = read_u32(data, cur)? as usize;
-            let mut params = Vec::with_capacity(np);
+            let mut params = Vec::with_capacity(capped_count(np, data, *cur));
             for _ in 0..np {
                 params.push(decode_type(data, cur)?);
             }
@@ -903,6 +1041,16 @@ fn read_u32(data: &[u8], cur: &mut usize) -> Result<u32, String> {
     let v = u32::from_le_bytes(data[*cur..*cur + 4].try_into().unwrap());
     *cur += 4;
     Ok(v)
+}
+
+/// 把载荷里的元素计数夹到「剩余字节数」以内再用作 `with_capacity`。
+///
+/// 每个元素至少占 1 字节，所以合法计数不可能超过剩余长度。坏/错位的载荷
+/// 若把读到的天文数字直接交给 `with_capacity`，会在分配时 OOM（E1137/D321），
+/// 一个输入字节就能让编译器崩溃 —— 这里只夹容量，遍历次数仍用原计数，
+/// 真正的截断仍由后续读取的越界检查报错。
+fn capped_count(n: usize, data: &[u8], cur: usize) -> usize {
+    n.min(data.len().saturating_sub(cur))
 }
 
 /// LTO 优化配置
@@ -1083,16 +1231,172 @@ pub fn run_cross_tu_lto_with_config(modules: &mut [BitcodeModule], cfg: &LtoConf
     dead_functions
 }
 
-/// LTRANS 阶段：只看 `WpaPlan` 指定的活函数体，并把 WPA 的 DCE 结论落地。
+// ──────────────────────── LTRANS 原语与并行流水线 ────────────────────────
+//
+// 四个 pass 都是**按模块独立**的：模块之间只共享只读的 `WpaPlan` 与全局常量表，
+// 没有跨模块的可变状态，因此可以按模块切块并行。合并顺序固定为输入模块序，
+// `dead` 结论最终排序，所以并行产物与串行逐字节一致。
+
+/// LTRANS 线程数。`DCC_NO_PARALLEL=1` 关并行，`DCC_LTO_JOBS=N` 指定上限。
+/// 模块太少或总量太小（线程启动开销大于收益）时退化为单线程。
+pub fn lto_worker_count(modules: usize, total_bytes: usize) -> usize {
+    if modules < 2 || total_bytes < 64 * 1024 {
+        return 1;
+    }
+    if std::env::var_os("DCC_NO_PARALLEL").is_some() {
+        return 1;
+    }
+    let want = std::env::var("DCC_LTO_JOBS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        });
+    want.max(1).min(modules)
+}
+
+/// 把 `items` 按 `workers` 切块，每块交给一个线程跑 `f`；返回值按块序排列。
+fn par_chunks_mut<T, R>(items: &mut [T], workers: usize, f: impl Fn(&mut [T]) -> R + Sync) -> Vec<R>
+where
+    T: Send,
+    R: Send,
+{
+    if workers <= 1 || items.len() <= 1 {
+        return vec![f(items)];
+    }
+    let chunk = items.len().div_ceil(workers);
+    let f = &f;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks_mut(chunk)
+            .map(|c| scope.spawn(move || f(c)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("lto worker panicked"))
+            .collect()
+    })
+}
+
+/// 只读并行映射；结果按输入顺序排列。
+fn par_map<T, R>(items: &[T], workers: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+{
+    if workers <= 1 || items.len() <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let chunk = items.len().div_ceil(workers);
+    let f = &f;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(chunk)
+            .map(|c| scope.spawn(move || c.iter().map(f).collect::<Vec<R>>()))
+            .collect();
+        let mut out: Vec<R> = Vec::with_capacity(items.len());
+        for h in handles {
+            out.extend(h.join().expect("lto worker panicked"));
+        }
+        out
+    })
+}
+
+/// LTRANS：跨 TU 常量传播，只改 `plan.live` 里的函数体。
+pub fn ltrans_const_prop(
+    m: &mut BitcodeModule,
+    live: &HashSet<String>,
+    global_const_values: &HashMap<String, Option<ExprLiteral>>,
+) {
+    for f in m.functions.iter_mut() {
+        if !live.contains(&f.name) {
+            continue;
+        }
+        for stmt in f.body.iter_mut() {
+            for n in stmt.nested.iter_mut() {
+                propagate_const_in_stmt(n, global_const_values);
+            }
+            propagate_const_in_stmt(stmt, global_const_values);
+        }
+    }
+}
+
+/// LTRANS：DCE。只移除 `.` / `__dcc_local_` 前缀且不在 live 集合里的函数，
+/// 返回被移除的名字（按模块内顺序）。
+pub fn ltrans_dce(m: &mut BitcodeModule, live: &HashSet<String>) -> Vec<String> {
+    let mut dead: Vec<String> = Vec::new();
+    m.functions.retain(|f| {
+        let removable = f.name.starts_with('.') || f.name.starts_with("__dcc_local_");
+        if !removable || live.contains(&f.name) {
+            return true;
+        }
+        dead.push(f.name.clone());
+        false
+    });
+    dead
+}
+
+fn collect_local_refs_stmt(stmt: &TypedStmt, out: &mut HashSet<String>) {
+    for e in &stmt.expressions {
+        collect_local_refs_expr(e, out);
+    }
+    for n in &stmt.nested {
+        collect_local_refs_stmt(n, out);
+    }
+}
+
+fn collect_local_refs_expr(e: &TypedExpr, out: &mut HashSet<String>) {
+    if let ExprKind::Local(name) = &e.kind {
+        out.insert(name.clone());
+    }
+    for c in &e.children {
+        collect_local_refs_expr(c, out);
+    }
+}
+
+/// LTRANS：模块内所有 `ExprKind::Local` 引用（`-r` 合并剥离 static 的判据）。
+pub fn module_local_refs(m: &BitcodeModule) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for f in &m.functions {
+        for stmt in &f.body {
+            collect_local_refs_stmt(stmt, &mut out);
+        }
+    }
+    out
+}
+
+/// LTRANS：剥离本模块里「LOCAL 且未被任何模块引用」的函数，返回被剥离的名字。
+pub fn ltrans_strip_unreferenced_locals(
+    m: &mut BitcodeModule,
+    local_names: &HashSet<String>,
+    referenced: &HashSet<String>,
+) -> Vec<String> {
+    let mut dead: Vec<String> = Vec::new();
+    m.functions.retain(|f| {
+        if local_names.contains(&f.name) && !referenced.contains(&f.name) {
+            dead.push(f.name.clone());
+            return false;
+        }
+        true
+    });
+    dead
+}
+
+/// LTRANS 主流程（按模块并行）。
 ///
-/// 与 `run_cross_tu_lto_with_config` 的区别：后者对每个 module 的每个函数
-/// 顺序扫所有 pass（WPA 和 LTRANS 混在一起）；这里 **不重新收集引用**，
-/// 可达性完全来自摘要阶段的 `WpaPlan`，因此 dead 判定只需查表。
-pub fn run_cross_tu_lto_with_plan(
+/// 返回 `(dce_dead, local_dead)`：前者是 `.` / `__dcc_local_` 前缀的死函数，
+/// 后者是 `local_fn_names` 中未被引用的 static 函数（传 `None` 则跳过该类）。
+pub fn run_ltrans(
     modules: &mut [BitcodeModule],
     cfg: &LtoConfig,
     plan: &crate::lto::WpaPlan,
-) -> Vec<String> {
+    local_fn_names: Option<&HashSet<String>>,
+    workers: usize,
+) -> (Vec<String>, Vec<String>) {
+    // A. 全局常量表：只读 globals，顺序遍历保持「后出现的定义覆盖前者」的旧口径。
     let mut global_const_values: HashMap<String, Option<ExprLiteral>> = HashMap::new();
     for m in modules.iter() {
         for g in &m.globals {
@@ -1104,22 +1408,33 @@ pub fn run_cross_tu_lto_with_plan(
         }
     }
 
-    // LTRANS 常量传播：只对 WPA 判活的函数读 body。
-    if cfg.const_prop && !global_const_values.is_empty() {
-        for m in modules.iter_mut() {
-            for f in m.functions.iter_mut() {
-                if !plan.live.contains(&f.name) {
-                    continue;
-                }
-                for stmt in f.body.iter_mut() {
-                    for n in stmt.nested.iter_mut() {
-                        propagate_const_in_stmt(n, &global_const_values);
-                    }
-                    propagate_const_in_stmt(stmt, &global_const_values);
-                }
+    // B. 常量传播 + DCE + 引用收集：模块间只读共享，天然可并行。
+    let do_const = cfg.const_prop && !global_const_values.is_empty();
+    let refs_needed = local_fn_names.is_some();
+    let partial = par_chunks_mut(modules, workers, |chunk| {
+        let mut dead: Vec<String> = Vec::new();
+        let mut refs: HashSet<String> = HashSet::new();
+        for m in chunk.iter_mut() {
+            if do_const {
+                ltrans_const_prop(m, &plan.live, &global_const_values);
+            }
+            if cfg.dce {
+                dead.append(&mut ltrans_dce(m, &plan.live));
+            }
+            if refs_needed {
+                refs.extend(module_local_refs(m));
             }
         }
+        (dead, refs)
+    });
+    let mut dead: Vec<String> = Vec::new();
+    let mut referenced: HashSet<String> = HashSet::new();
+    for (d, r) in partial {
+        dead.extend(d);
+        referenced.extend(r);
     }
+    dead.sort();
+    dead.dedup();
 
     // LTRANS 虚拟 clone：WPA 已把「原函数 -> 特化符号」算好。造体会改变
     // 产物字节，所以这里只把决策披露出来（`DCC_LTO_WPA_DUMP`），落地留给
@@ -1135,23 +1450,447 @@ pub fn run_cross_tu_lto_with_plan(
         }
     }
 
-    // DCE：WPA 的 dead 集合即为结论，不再全量重扫函数体收集引用。
-    let mut dead: Vec<String> = Vec::new();
-    if cfg.dce {
-        for m in modules.iter_mut() {
-            m.functions.retain(|f| {
-                let removable = f.name.starts_with('.') || f.name.starts_with("__dcc_local_");
-                if !removable || plan.live.contains(&f.name) {
-                    return true;
+    // C. 剥 static：需要全程序引用集，只能在 B 之后按模块并行。
+    let mut local_dead: Vec<String> = Vec::new();
+    if let Some(locals) = local_fn_names {
+        let chunks = par_chunks_mut(modules, workers, |chunk| {
+            let mut d: Vec<String> = Vec::new();
+            for m in chunk.iter_mut() {
+                d.append(&mut ltrans_strip_unreferenced_locals(m, locals, &referenced));
+            }
+            d
+        });
+        for d in chunks {
+            local_dead.extend(d);
+        }
+    }
+    (dead, local_dead)
+}
+
+/// LTRANS 阶段：只看 `WpaPlan` 指定的活函数体，并把 WPA 的 DCE 结论落地。
+///
+/// 与 `run_cross_tu_lto_with_config` 的区别：后者对每个 module 的每个函数
+/// 顺序扫所有 pass（WPA 和 LTRANS 混在一起）；这里 **不重新收集引用**，
+/// 可达性完全来自摘要阶段的 `WpaPlan`，因此 dead 判定只需查表。
+pub fn run_cross_tu_lto_with_plan(
+    modules: &mut [BitcodeModule],
+    cfg: &LtoConfig,
+    plan: &crate::lto::WpaPlan,
+) -> Vec<String> {
+    run_ltrans(modules, cfg, plan, None, 1).0
+}
+
+/// 并行反序列化 `.dcc.lto` 载荷；坏载荷跳过，顺序按输入顺序保留。
+///
+/// 一个节里可能连续拼接多个模块（`-r` 合并后的对象再次参与 LTO），
+/// 所以按 `deserialize_module_at` 返回的消费字节数循环切分，直到载荷耗尽。
+pub fn deserialize_modules(payloads: &[&[u8]], workers: usize) -> Vec<BitcodeModule> {
+    par_map(payloads, workers, |p| {
+        let mut modules = Vec::new();
+        let mut off = 0;
+        while off < p.len() {
+            match deserialize_module_at(&p[off..]) {
+                Ok((m, used)) if used > 0 => {
+                    off += used;
+                    modules.push(m);
+                },
+                _ => break,
+            }
+        }
+        modules
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// 并行序列化模块；返回顺序与输入一致（调用方按序拼接即得合并载荷）。
+pub fn serialize_modules(modules: &[BitcodeModule], workers: usize) -> Vec<Vec<u8>> {
+    par_map(modules, workers, serialize_module_from_bc)
+}
+
+/// v3 模块的「摘要 + 原始字节」视图：解析只读摘要表与 globals，
+/// **不反序列化任何函数体**。`LazyModule::compose` 把未加载（或加载后
+/// 未被改写）的函数按 `body_off/body_len` 原字节搬出。
+pub struct LazyModule<'a> {
+    raw: &'a [u8],
+    source_path: String,
+    entries: Vec<SummaryEntry>,
+    globals: Vec<Global>,
+    /// 本模块载荷的结尾（下一个模块的起点）。
+    end: usize,
+    loaded: Vec<Option<Function>>,
+    /// 函数体被 pass 改写过：compose 时重算摘要并重新编码。
+    dirty: Vec<bool>,
+    /// 改写后重算的引用摘要（`None` = 沿用摘要表里的）。
+    refs_override: Vec<Option<Vec<u32>>>,
+}
+
+impl<'a> LazyModule<'a> {
+    pub fn parse(data: &'a [u8]) -> Result<Self, String> {
+        if payload_version(data) != Some(VERSION) {
+            return Err("lazy module requires a v3 payload".into());
+        }
+        let mut cur = 8;
+        let n = read_u32(data, &mut cur)? as usize;
+        let mut entries = Vec::with_capacity(capped_count(n, data, cur));
+        for _ in 0..n {
+            let len = read_u32(data, &mut cur)? as usize;
+            if cur + len > data.len() {
+                return Err("lto summary truncated".into());
+            }
+            let name = std::str::from_utf8(&data[cur..cur + len])
+                .map_err(|e| e.to_string())?
+                .to_string();
+            cur += len;
+            let size_hint = u64::from_le_bytes(
+                data[cur..cur + 8]
+                    .try_into()
+                    .map_err(|_| "lto summary truncated")?,
+            );
+            cur += 8;
+            let has_ret = *data.get(cur).ok_or("lto summary truncated")?;
+            cur += 1;
+            let return_const = if has_ret != 0 {
+                let v = i128::from_le_bytes(
+                    data[cur..cur + 16]
+                        .try_into()
+                        .map_err(|_| "lto summary truncated")?,
+                );
+                cur += 16;
+                Some(v)
+            } else {
+                None
+            };
+            let nc = read_u32(data, &mut cur)? as usize;
+            let mut callees = Vec::with_capacity(capped_count(nc, data, cur));
+            for _ in 0..nc {
+                let len = read_u32(data, &mut cur)? as usize;
+                if cur + len > data.len() {
+                    return Err("lto summary truncated".into());
                 }
-                dead.push(f.name.clone());
-                false
+                callees.push(
+                    std::str::from_utf8(&data[cur..cur + len])
+                        .map_err(|e| e.to_string())?
+                        .to_string(),
+                );
+                cur += len;
+            }
+            let nr = read_u32(data, &mut cur)? as usize;
+            if cur + nr * 4 > data.len() {
+                return Err("lto summary truncated".into());
+            }
+            let mut refs = Vec::with_capacity(capped_count(nr, data, cur));
+            for _ in 0..nr {
+                refs.push(read_u32(data, &mut cur)?);
+            }
+            let body_off = u64::from_le_bytes(
+                data[cur..cur + 8]
+                    .try_into()
+                    .map_err(|_| "lto summary truncated")?,
+            );
+            cur += 8;
+            let body_len = read_u32(data, &mut cur)?;
+            entries.push(SummaryEntry {
+                name,
+                size_hint,
+                callees,
+                return_const,
+                refs,
+                body_off,
+                body_len,
             });
         }
+        let path_len = read_u32(data, &mut cur)? as usize;
+        if cur + path_len > data.len() {
+            return Err("lto bitcode truncated".into());
+        }
+        let source_path = std::str::from_utf8(&data[cur..cur + path_len])
+            .map_err(|e| e.to_string())?
+            .to_string();
+        cur += path_len;
+        let nfuncs = read_u32(data, &mut cur)? as usize;
+        if nfuncs != entries.len() {
+            return Err(format!(
+                "lto summary/function count mismatch ({} vs {})",
+                entries.len(),
+                nfuncs
+            ));
+        }
+        let records_start = cur;
+        // 偏移必须严格连续地覆盖函数记录区，否则切片会读错字节。
+        let mut expect = records_start;
+        for e in &entries {
+            if e.body_off as usize != expect {
+                return Err("lto function offset mismatch".into());
+            }
+            expect = expect
+                .checked_add(e.body_len as usize)
+                .ok_or("lto offset overflow")?;
+            if expect > data.len() {
+                return Err("lto function record truncated".into());
+            }
+        }
+        let globals_start = expect;
+        let mut gcur = globals_start;
+        let ng = read_u32(data, &mut gcur)? as usize;
+        let mut globals = Vec::with_capacity(capped_count(ng, data, gcur));
+        for _ in 0..ng {
+            globals.push(deserialize_global(data, &mut gcur)?);
+        }
+        let end = gcur;
+        Ok(Self {
+            raw: &data[..end],
+            source_path,
+            loaded: (0..entries.len()).map(|_| None).collect(),
+            dirty: vec![false; entries.len()],
+            refs_override: (0..entries.len()).map(|_| None).collect(),
+            entries,
+            globals,
+            end,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn source_path(&self) -> &str {
+        &self.source_path
+    }
+
+    pub fn name(&self, i: usize) -> &str {
+        &self.entries[i].name
+    }
+
+    /// 函数体里出现过的名字摘要（改写过的函数用重算结果）。
+    pub fn refs(&self, i: usize) -> &[u32] {
+        match &self.refs_override[i] {
+            Some(r) => r,
+            None => &self.entries[i].refs,
+        }
+    }
+
+    pub fn is_loaded(&self, i: usize) -> bool {
+        self.loaded[i].is_some()
+    }
+
+    /// 反序列化第 `i` 个函数体（幂等）。
+    pub fn load(&mut self, i: usize) -> Result<(), String> {
+        if self.loaded[i].is_some() {
+            return Ok(());
+        }
+        let e = &self.entries[i];
+        let start = e.body_off as usize;
+        let end = start + e.body_len as usize;
+        if end > self.raw.len() {
+            return Err("lto function record truncated".into());
+        }
+        let mut cur = start;
+        let f = deserialize_function(self.raw, &mut cur)?;
+        if cur != end {
+            return Err("lto function record length mismatch".into());
+        }
+        self.loaded[i] = Some(f);
+        Ok(())
+    }
+
+    pub fn loaded_mut(&mut self, i: usize) -> Option<&mut Function> {
+        self.loaded[i].as_mut()
+    }
+
+    /// 标记函数体已被改写：compose 时重算摘要、重编码记录，并按新体
+    /// 重算引用摘要（后续 static 存活判定与全量路径口径一致）。
+    pub fn mark_dirty(&mut self, i: usize) {
+        if self.dirty[i] {
+            return;
+        }
+        self.dirty[i] = true;
+        if let Some(f) = &self.loaded[i] {
+            let mut refs = std::collections::HashSet::new();
+            for s in &f.body {
+                collect_local_refs_stmt(s, &mut refs);
+            }
+            self.refs_override[i] = Some(hash_names(&refs));
+        }
+    }
+
+    /// 按 `keep`（升序的存活函数下标）重组模块载荷。
+    pub fn compose(&self, keep: &[usize]) -> Vec<u8> {
+        let mut entries = Vec::with_capacity(keep.len());
+        let mut records: Vec<Vec<u8>> = Vec::with_capacity(keep.len());
+        for &i in keep {
+            if self.dirty[i] {
+                let f = self.loaded[i]
+                    .as_ref()
+                    .expect("dirty function must be loaded");
+                entries.push(summarize_function(f));
+                let mut v = Vec::new();
+                serialize_function(&mut v, f);
+                records.push(v);
+            } else {
+                entries.push(self.entries[i].clone());
+                let e = &self.entries[i];
+                let start = e.body_off as usize;
+                records.push(self.raw[start..start + e.body_len as usize].to_vec());
+            }
+        }
+        compose_payload(&self.source_path, entries, records, &self.globals)
+    }
+}
+
+/// `run_ltrans_lazy` 的产物。
+pub struct LazyLtransOutcome {
+    /// 每个模块重组后的载荷（顺序与输入模块序一致）。
+    pub payloads: Vec<Vec<u8>>,
+    /// DCE 删掉的 `.` / `__dcc_local_` 前缀死函数（升序去重）。
+    pub dead: Vec<String>,
+    /// 未被引用的 static 函数（模块序）。
+    pub local_dead: Vec<String>,
+    pub modules: usize,
+    pub functions: usize,
+    /// 实际反序列化的函数数（其余按原字节搬出）。
+    pub decoded: usize,
+}
+
+/// 函数级按需读取的 LTRANS。
+///
+/// 与 `run_ltrans` 的口径逐条对齐（const-prop 只动 live 函数、DCE 只看
+/// 名字、引用集在 DCE 之后收集），但：
+///   - 只有「live 且摘要显示可能引用某个 const 全局」的函数才反序列化；
+///   - 未改写的函数在输出时按原字节切片，不重新编码；
+///   - 摘要为空/载荷是 v1/v2 时由调用方回退到全量路径。
+pub fn run_ltrans_lazy(
+    payloads: &[&[u8]],
+    plan: &crate::lto::WpaPlan,
+    cfg: &LtoConfig,
+    local_fn_names: Option<&std::collections::HashSet<String>>,
+    workers: usize,
+) -> Result<LazyLtransOutcome, String> {
+    // 1. 解析：合并后的节里可能连续拼接多个模块载荷。
+    let mut modules: Vec<LazyModule> = Vec::new();
+    for p in payloads {
+        let mut off = 0;
+        while off < p.len() {
+            let m = LazyModule::parse(&p[off..])?;
+            off += m.end;
+            modules.push(m);
+        }
+    }
+    let total_functions: usize = modules.iter().map(|m| m.len()).sum();
+
+    // 2. 全局常量表（只读 globals，顺序与全量路径一致）。
+    let mut global_const_values: HashMap<String, Option<ExprLiteral>> = HashMap::new();
+    for m in &modules {
+        for g in &m.globals {
+            if let Some(expr) = &g.initializer {
+                if let Some(lit) = extract_const_literal(expr) {
+                    global_const_values.insert(g.name.clone(), Some(lit));
+                }
+            }
+        }
+    }
+    let do_const = cfg.const_prop && !global_const_values.is_empty();
+    let const_hashes: std::collections::HashSet<u32> =
+        global_const_values.keys().map(|n| name_hash(n)).collect();
+
+    // 3. 只加载「live 且可能引用 const 全局」的函数，并做常量传播。
+    if do_const {
+        let errs = par_chunks_mut(&mut modules, workers, |chunk| {
+            let mut err = false;
+            for m in chunk.iter_mut() {
+                for i in 0..m.len() {
+                    if !plan.live.contains(m.name(i)) {
+                        continue;
+                    }
+                    if !m.refs(i).iter().any(|h| const_hashes.contains(h)) {
+                        continue;
+                    }
+                    if m.load(i).is_err() {
+                        err = true;
+                        continue;
+                    }
+                    let mut changed = 0;
+                    if let Some(f) = m.loaded_mut(i) {
+                        for stmt in f.body.iter_mut() {
+                            changed += propagate_const_in_stmt(stmt, &global_const_values);
+                        }
+                    }
+                    if changed > 0 {
+                        m.mark_dirty(i);
+                    }
+                }
+            }
+            err
+        });
+        if errs.into_iter().any(|e| e) {
+            return Err("lazy ltrans: malformed function record".into());
+        }
+    }
+
+    // 4. 引用集：DCE 之后的存活函数（摘要 refs；改写过的用重算结果）。
+    let dce_drop = |m: &LazyModule, i: usize| -> bool {
+        if !cfg.dce {
+            return false;
+        }
+        let name = m.name(i);
+        (name.starts_with('.') || name.starts_with("__dcc_local_")) && !plan.live.contains(name)
+    };
+    let mut referenced: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for m in &modules {
+        for i in 0..m.len() {
+            if dce_drop(m, i) {
+                continue;
+            }
+            referenced.extend(m.refs(i).iter().copied());
+        }
+    }
+
+    // 5. 逐模块计算保留集（DCE + 未引用 static 剥离）。
+    let mut dead: Vec<String> = Vec::new();
+    let mut local_dead: Vec<String> = Vec::new();
+    let mut keep_by_module: Vec<Vec<usize>> = Vec::with_capacity(modules.len());
+    for m in &modules {
+        let mut keep = Vec::with_capacity(m.len());
+        for i in 0..m.len() {
+            if dce_drop(m, i) {
+                dead.push(m.name(i).to_string());
+                continue;
+            }
+            if let Some(locals) = local_fn_names {
+                let name = m.name(i);
+                if locals.contains(name) && !referenced.contains(&name_hash(name)) {
+                    local_dead.push(name.to_string());
+                    continue;
+                }
+            }
+            keep.push(i);
+        }
+        keep_by_module.push(keep);
     }
     dead.sort();
     dead.dedup();
-    dead
+
+    // 6. 重组（未改动函数原字节搬出）。
+    let pairs: Vec<(&LazyModule, &Vec<usize>)> =
+        modules.iter().zip(keep_by_module.iter()).collect();
+    let out = par_map(&pairs, workers, |(m, keep)| m.compose(keep));
+    let decoded = modules
+        .iter()
+        .map(|m| (0..m.len()).filter(|&i| m.is_loaded(i)).count())
+        .sum();
+    Ok(LazyLtransOutcome {
+        payloads: out,
+        dead,
+        local_dead,
+        modules: modules.len(),
+        functions: total_functions,
+        decoded,
+    })
 }
 
 /// 内联候选判定：
@@ -1467,27 +2206,38 @@ pub fn run_cross_tu_inlining_with_config(
 }
 
 /// 在 stmt 中替换引用 const 全局的 Local 为 Constant 字面量
-fn propagate_const_in_stmt(stmt: &mut TypedStmt, consts: &HashMap<String, Option<ExprLiteral>>) {
+/// 返回被替换的引用个数（0 = 函数体未改动，LTRANS 可原字节搬出）。
+fn propagate_const_in_stmt(
+    stmt: &mut TypedStmt,
+    consts: &HashMap<String, Option<ExprLiteral>>,
+) -> usize {
+    let mut n = 0;
     for e in stmt.expressions.iter_mut() {
-        propagate_const_in_expr(e, consts);
+        n += propagate_const_in_expr(e, consts);
     }
-    for n in stmt.nested.iter_mut() {
-        propagate_const_in_stmt(n, consts);
+    for s in stmt.nested.iter_mut() {
+        n += propagate_const_in_stmt(s, consts);
     }
+    n
 }
 
-fn propagate_const_in_expr(e: &mut TypedExpr, consts: &HashMap<String, Option<ExprLiteral>>) {
+fn propagate_const_in_expr(
+    e: &mut TypedExpr,
+    consts: &HashMap<String, Option<ExprLiteral>>,
+) -> usize {
     if let ExprKind::Local(name) = &e.kind {
         if let Some(Some(lit)) = consts.get(name) {
             let new_lit = lit.clone();
             e.kind = ExprKind::Constant;
             e.literal = Some(new_lit);
-            return;
+            return 1;
         }
     }
+    let mut n = 0;
     for c in e.children.iter_mut() {
-        propagate_const_in_expr(c, consts);
+        n += propagate_const_in_expr(c, consts);
     }
+    n
 }
 
 /// 从 init expr 中提取常量字面量
@@ -1837,25 +2587,19 @@ pub fn validate(_m: &Module) -> Result<(), Vec<Diagnostic>> {
 
 /// 从 BitcodeModule 直接序列化（跳过 deserialize 再 serialize 的中间步）
 pub fn serialize_module_from_bc(m: &BitcodeModule) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
     // BitcodeModule 是反序列化产物：从函数体重建摘要，保证 `-r` 合并后
     // 下游仍能只靠摘要跑 WPA（不需要再打开上一层对象）。
     let entries: Vec<SummaryEntry> = m.functions.iter().map(summarize_function).collect();
-    write_summary_table(&mut out, &entries);
-    let path_bytes = m.source_path.as_bytes();
-    out.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(path_bytes);
-    out.extend_from_slice(&(m.functions.len() as u32).to_le_bytes());
-    for f in &m.functions {
-        serialize_function(&mut out, f);
-    }
-    out.extend_from_slice(&(m.globals.len() as u32).to_le_bytes());
-    for g in &m.globals {
-        serialize_global(&mut out, g);
-    }
-    out
+    let records: Vec<Vec<u8>> = m
+        .functions
+        .iter()
+        .map(|f| {
+            let mut v = Vec::new();
+            serialize_function(&mut v, f);
+            v
+        })
+        .collect();
+    compose_payload(&m.source_path, entries, records, &m.globals)
 }
 
 // 跨 TU IR 合并
@@ -3478,5 +4222,126 @@ mod wpa_ltrans_tests {
         let dead = run_cross_tu_lto_with_plan(&mut modules, &LtoConfig::default_opt(), &plan);
         assert_eq!(dead, vec![".Ldead".to_string()]);
         assert_eq!(modules[0].functions.len(), 1);
+    }
+
+    fn local_expr(name: &str) -> TypedExpr {
+        TypedExpr {
+            ty: int_ty(),
+            kind: ExprKind::Local(name.to_string()),
+            children: vec![],
+            span: Span::point("", 0, 0),
+            literal: None,
+            quals: crate::ast::QualifierFlags::NONE,
+        }
+    }
+
+    fn call_expr(name: &str) -> TypedExpr {
+        TypedExpr {
+            ty: int_ty(),
+            kind: ExprKind::Call,
+            children: vec![local_expr(name)],
+            span: Span::point("", 0, 0),
+            literal: None,
+            quals: crate::ast::QualifierFlags::NONE,
+        }
+    }
+
+    /// 每个模块都带齐四类形状：live 函数（调用下一个 TU + 读跨 TU const 全局）、
+    /// `.L` 前缀死函数（DCE）、被引用的 static（保留）、无人引用的 static（剥离）。
+    fn ltrans_fixture(i: usize) -> BitcodeModule {
+        let mut functions = vec![
+            fn_(
+                &format!("f{i}"),
+                vec![stmt(vec![
+                    call_expr(&format!("f{}", i + 1)),
+                    call_expr(&format!("helper{i}")),
+                    local_expr("K"),
+                ])],
+            ),
+            fn_(&format!(".Ldead{i}"), vec![stmt(vec![const_expr(i as i128)])]),
+            fn_(&format!("helper{i}"), vec![stmt(vec![const_expr(1)])]),
+            fn_(&format!("unused{i}"), vec![stmt(vec![const_expr(2)])]),
+        ];
+        if i + 1 == 8 {
+            functions[0] = fn_("f7", vec![stmt(vec![call_expr("helper7"), local_expr("K")])]);
+        }
+        let globals = if i == 0 {
+            vec![Global {
+                name: "K".to_string(),
+                ty: int_ty(),
+                initializer: Some(const_expr(42)),
+                span: Span::point("", 0, 0),
+                is_tls: false,
+                is_static_local: false,
+                owner_function: None,
+                alignment: 4,
+                section: None,
+            }]
+        } else {
+            vec![]
+        };
+        BitcodeModule {
+            source_path: format!("t{i}.c"),
+            functions,
+            globals,
+        }
+    }
+
+    fn ltrans_inputs() -> (Vec<BitcodeModule>, crate::lto::WpaPlan, HashSet<String>) {
+        let modules: Vec<BitcodeModule> = (0..8).map(ltrans_fixture).collect();
+        let units: Vec<crate::lto::LtoUnit> = modules
+            .iter()
+            .map(|m| deserialize_summaries(&serialize_module_from_bc(m)).unwrap())
+            .collect();
+        let wpa = crate::lto::build_wpa(units);
+        let roots: Vec<String> = (0..8).map(|i| format!("f{i}")).collect();
+        let plan = crate::lto::plan(&wpa, &roots);
+        let locals: HashSet<String> = modules
+            .iter()
+            .flat_map(|m| {
+                m.functions
+                    .iter()
+                    .filter(|f| f.name.starts_with("helper") || f.name.starts_with("unused"))
+                    .map(|f| f.name.clone())
+            })
+            .collect();
+        (modules, plan, locals)
+    }
+
+    #[test]
+    fn parallel_ltrans_matches_serial() {
+        let (serial_in, plan, locals) = ltrans_inputs();
+        let (mut par_in, _, _) = ltrans_inputs();
+        let mut serial = serial_in;
+        let cfg = LtoConfig::default_opt();
+
+        let serial_out = run_ltrans(&mut serial, &cfg, &plan, Some(&locals), 1);
+        let par_out = run_ltrans(&mut par_in, &cfg, &plan, Some(&locals), 4);
+
+        assert_eq!(serial_out, par_out, "并行与串行的 dead 结论必须一致");
+        assert_eq!(serial_out.0.len(), 8, "每个模块的 .L 死函数都应被 DCE");
+        assert_eq!(serial_out.1.len(), 8, "每个模块的未引用 static 都应被剥离");
+
+        // 串行 / 并行得到逐字节相同的模块载荷，且拼接顺序一致。
+        let serial_bytes: Vec<Vec<u8>> = serial.iter().map(serialize_module_from_bc).collect();
+        let par_bytes: Vec<Vec<u8>> = par_in.iter().map(serialize_module_from_bc).collect();
+        assert_eq!(serial_bytes, par_bytes, "并行产物字节必须与串行一致");
+
+        // 跨 TU 常量传播确实生效（K=42 来自模块 0，模块 1 的 f1 里应看到字面量）。
+        let f1 = par_in[1].functions.iter().find(|f| f.name == "f1").unwrap();
+        let has_42 = f1.body.iter().any(|s| {
+            s.expressions
+                .iter()
+                .any(|e| matches!(e.literal, Some(ExprLiteral::Int(42))))
+        });
+        assert!(has_42, "f1 里的 K 应被传播成常量 42");
+    }
+
+    #[test]
+    fn lto_worker_count_degrades_for_tiny_inputs() {
+        assert_eq!(lto_worker_count(0, 0), 1);
+        assert_eq!(lto_worker_count(1, 1 << 20), 1);
+        assert_eq!(lto_worker_count(1024, 1024), 1, "总量太小不并行");
+        assert!(lto_worker_count(1024, 8 << 20) >= 1);
     }
 }

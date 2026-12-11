@@ -222,10 +222,26 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
 
     // -r 多 .o 可重定位链接（host ld -r 兼容路径）
     // 支持 -T script.lds + -r 组合 (内核模块构建需要)
-    if cfg.link_mode && !cfg.built_link {
+    //
+    // `-r` 的产物**必须**是 ET_REL：内置全链接器的 `link_from_bundle` 分支
+    // 会按 Executable 写出 ET_EXEC（`-r -fbuiltin-linker` 旧行为），所以这里
+    // 不再让 `built_link` 抢走 `-r`。`link_relocatable_with_script` 本身就是
+    // 自研可重定位路径，不依赖宿主 `ld`。
+    if cfg.link_mode {
         let lto_enabled = cfg.lto_enabled || lto::is_lto_enabled(&cfg.raw_args);
+        // 输入允许混合 `.c` 与 `.o`：前者先编成临时对象（带 `.dcc.lto` 位码，
+        // 因为这一次调用就是位码的唯一消费者 —— `-r` 合并），再整体交给
+        // `ld -r`。`-c` 产物则不再携带位码。
+        let needs_compile = cfg.inputs.iter().any(|p| {
+            !matches!(p.extension().and_then(|e| e.to_str()), Some("o") | Some("a") | Some("obj"))
+        });
+        let (inputs, _guard) = if needs_compile {
+            compile_inputs_to_objects(&cfg, "rlto")?
+        } else {
+            (cfg.inputs.clone(), TmpObjCleanup::default())
+        };
         return crate::link::legacy::link_relocatable_with_script(
-            &cfg.inputs,
+            &inputs,
             &cfg.output,
             lto_enabled,
             cfg.verbose,
@@ -1306,6 +1322,7 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
         dwarf_version: cfg.dwarf_version,
         sanitizers: cfg.sanitizers,
         lto_enabled,
+        emit_lto_bitcode: cfg.emit_lto_bitcode,
         function_sections,
         parallel_codegen: cfg.parallel_codegen,
         bounds_check: cfg.bounds_check,
@@ -2886,6 +2903,7 @@ fn emit_native_program(
         dwarf_version: cfg.dwarf_version,
         sanitizers: cfg.sanitizers,
         lto_enabled,
+        emit_lto_bitcode: cfg.emit_lto_bitcode,
         function_sections,
         parallel_codegen: cfg.parallel_codegen,
         bounds_check: cfg.bounds_check,
@@ -2927,6 +2945,7 @@ fn emit_native_program(
 
 /// 内置全链接器产生的临时 .o 清理 guard: 无论编译子任务、链接还是写输出
 /// 哪条路径提前返回, 栈展开时都会删除这些临时文件 (RAII, 等价 finally)。
+#[derive(Default)]
 struct TmpObjCleanup(Vec<PathBuf>);
 
 impl Drop for TmpObjCleanup {
@@ -3303,6 +3322,16 @@ fn run_builtin_linker(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
             link_cfg.allowed_undef.extend(extra);
         }
     }
+    // `-flto` 产出的 `.dcc.lto` 位码只在 `-r` 合并路径里被消费（见
+    // `link::inject_lto_section_from_bundle`）。最终链接不做 IR 级跨 TU 优化，
+    // 对象按 `-flto` 的 function-sections 布局原样链入。这里不隐瞒差异：
+    // `-v` 时明说，避免用户以为最终链接也跑了 LTO。
+    if cfg.lto_enabled && cfg.verbose {
+        eprintln!(
+            "dcc: note: -flto bitcode (.dcc.lto) is not consumed by this final link; \
+             cross-TU LTO runs only in `-r` merges"
+        );
+    }
     let link_result = if cfg.linker_lto {
         // LTO path: read .dcc.lto sections from input .o files,
         // deserialize bitcode, run cross-TU optimization, then link
@@ -3345,8 +3374,9 @@ fn run_builtin_linker(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
             link_cfg.dead_symbols = dead_fns;
         }
 
-        // Link with optimized bitcode (currently just calls link_multi_tu)
-        // Future: re-codegen inlined functions before linking
+        // 跨 TU pass 只改位码（DCE / 常量传播 / 内联），机器码是各 TU 编译期
+        // 就定死的，所以这里只把死函数符号交给链接器剥离；要让内联结果落到
+        // 机器码，必须在链接期重新 codegen（尚未实现，见 docs/roadmap.md）。
         link::link_multi_tu(&inputs, &cfg.output, &link_cfg)
     } else {
         link::link_multi_tu(&inputs, &cfg.output, &link_cfg)
@@ -4092,6 +4122,9 @@ fn compile_inputs_to_objects(
         c.output = tmp_o.clone();
         c.relocatable = true;
         c.built_link = false;
+        // 关键：清掉 `link_mode`，否则 `run(c)` 会再次进入 `-r` 合并分支
+        // （无限递归）。`emit_lto_bitcode` 保留自 cfg，由 cli 按 `-r` 置位。
+        c.link_mode = false;
         c.output_explicit = true;
         tmp_guard.0.push(tmp_o.clone());
         run(c)?;

@@ -455,7 +455,16 @@ pub fn link_from_bundle(
     // 2.5.2 .interp 节由 LayoutBuilder::build 内部创建 (需参与 vaddr 分配,
     // 且必须位于首个 PT_LOAD 段内), 见 layout.rs 的 build 流程。
     // 2.6 fini_array / __dso_handle 调度
-    fini_dispatch::ensure_fini_runtime_symbols(&mut layout);
+    //
+    // ET_REL 不做: 宿主 `ld -r` 也不注入 `__dso_handle`（它由最终链接的
+    // crtbegin 提供）。合成出来的 `__dso_handle` 在 `Layout` 里是
+    // `section: 0` + 绝对 `vaddr`（`.data` 起始），而 ET_REL 写入器把
+    // `section` 当 0-based 索引（`st_shndx = section + 1`）——这个符号会
+    // 变成「`.text` 中偏移 0x2000 的 OBJECT」，比 `.text` 本身还大，后续
+    // 任何消费者（含内置链接器）都会沿用它。
+    if cfg.output_kind != OutputKind::Relocatable {
+        fini_dispatch::ensure_fini_runtime_symbols(&mut layout);
+    }
     // 2.7 -z pack-relative-relocs -> .gnu.pack.relocs
     if cfg.opts.pack_relative_relocs {
         link_opts::add_pack_relocs_section(&mut layout);
@@ -598,7 +607,15 @@ pub fn link_from_bundle(
         }
     }
     // 2.10 为静态链接可执行文件合成 _start 桩 (如果没有 _start)
-    ensure_start_stub(&mut layout);
+    //
+    // 仅可执行/PIE: `-r` 产物是 ET_REL，入口由最终链接决定。桩里的
+    // `call main` 是**已填死的 rel32**（没有对应重定位），它按 `-r` 当时的
+    // 临时节序算出位移；一旦合并对象再被链接、`.text*` 的相对距离变化，
+    // 这条 call 就跳飞（实测入口 SIGSEGV）。宿主 `ld -r` 同样不合成
+    // `_start`，这里保持一致。
+    if cfg.output_kind != OutputKind::Relocatable {
+        ensure_start_stub(&mut layout);
+    }
     // 2.10.1 vDSO 集成: 嵌入 .text.vdso + .note.GNU-vdso + 符号
     if let Some(ref vdso_path) = cfg.vdso {
         embed_vdso(&mut layout, vdso_path, cfg.verbose)?;
@@ -619,7 +636,18 @@ pub fn link_from_bundle(
         plt_got::fill_plt_got_with_opts(&mut layout, &cfg.opts, &pie_relas);
     }
     // 4. 应用重定位
-    let _dyn = apply_relocations(&mut layout).map_err(|e| diag("E0304", e.to_string()))?;
+    //
+    // ET_REL (`-r`) 例外：重定位必须原样留在产物里，由最终链接应用。
+    // 在这里 `apply_relocations` 会把 `main -> g1` 这类跨节调用按 `-r`
+    // 当时的临时节序写成 rel32，合并对象再被链接时 `.text*` 的相对距离
+    // 变化，调用点就跳到错误地址（实测二次链接产物入口 SIGSEGV）。
+    // `layout.output_relas` 保持未消费，到 4.10 写成 `.rela.*` 节。
+    // `.rela` 是 ELF 概念；PE 的 `-r` 仍走原来的就地应用。
+    let elf_et_rel =
+        cfg.output_kind == OutputKind::Relocatable && cfg.output_format != OutputFormat::Pe;
+    if !elf_et_rel {
+        let _dyn = apply_relocations(&mut layout).map_err(|e| diag("E0304", e.to_string()))?;
+    }
     // 4.5 -r + LTO: 合并输入 .dcc.lto 节并嵌入输出
     if cfg.output_kind == OutputKind::Relocatable && cfg.lto {
         inject_lto_section_from_bundle(&mut layout, bundle, cfg.verbose);
@@ -627,31 +655,34 @@ pub fn link_from_bundle(
     // 4.6 LTO DCE 死函数符号剥离 (非 -r 路径)
     // -r 路径在 inject_lto_section_from_bundle 中已处理。
     if !cfg.dead_symbols.is_empty() {
-        let dead_set: std::collections::HashSet<&str> =
-            cfg.dead_symbols.iter().map(|s| s.as_str()).collect();
-        // 剥离死函数符号
-        layout
-            .symbols
-            .retain(|sym| !dead_set.contains(sym.name.as_str()));
-        // 移除死函数对应的 .text.{fn} 节及其 SECTION 符号
-        let dead_section_names: std::collections::HashSet<String> = dead_set
-            .iter()
-            .map(|name| format!(".text.{}", name))
-            .collect();
-        layout.symbols.retain(|sym| {
-            !(sym.ty == crate::codegen::shared::elf::STT_SECTION
-                && dead_section_names.contains(sym.name.as_str()))
-        });
-        layout
-            .sections
-            .retain(|sec| !dead_section_names.contains(sec.name.as_str()));
+        strip_dead_functions(&mut layout, &cfg.dead_symbols);
         if cfg.verbose {
             eprintln!(
                 "dcc-link: LTO DCE: {} dead function(s) stripped from symbol table",
-                dead_set.len()
+                cfg.dead_symbols.len()
             );
         }
     }
+    // 4.9 写产物前重算 `n_locals`（.symtab 的 sh_info = 第一个非 LOCAL 的下标）。
+    // build_symbols 已把 LOCAL 连续排在前面，但 2.x/4.5/4.6 之后仍可能有符号
+    // 增删（_start 桩、LTO 剥死函数、target_clones 变体、__dso_handle…），
+    // 用旧计数会让 sh_info 越过 LOCAL 区，readelf 报
+    // "local symbol N found at index >= sh_info"，ld 把局部符号当全局处理。
+    layout.n_locals = layout
+        .symbols
+        .iter()
+        .filter(|s| s.bind == crate::codegen::shared::elf::STB_LOCAL)
+        .count() as u32;
+    // ET_REL 的 e_entry 无意义（宿主 ld -r 也写 0）。LayoutBuilder 回退到
+    // `main`/首节，会让 `.o` 带一个看似入口的地址。
+    if elf_et_rel {
+        layout.entry = 0;
+        // 4.10 ET_REL: 把尚未应用的重定位写成 `.rela.<目标节>`。
+        // 放在死符号/节剥离之后：retain 压缩下标，`strip_dead_functions`
+        // 已同步重映射 `output_relas` 的 section/sym。
+        emit_rela_sections(&mut layout);
+    }
+
     // 5. 输出 (按格式和架构分发)
     let bytes = if cfg.output_format == OutputFormat::Pe {
         // PE output (Windows)
@@ -895,6 +926,173 @@ fn recompute_section_vaddrs(layout: &mut crate::link::layout::Layout) {
     }
 }
 
+/// 从 layout 删除 LTO 判死的函数符号与 `.text.<fn>` 节。
+///
+/// `retain` 会压缩节/符号下标，而 `output_relas`、`OutputSymbol.section`、
+/// `OutputSection.output_index` 保存的都是压缩前的下标。三者都必须同步
+/// 重映射：`-r -flto` 会在剥离后把重定位与符号表写出去，下标错位等于把
+/// 重定位写到别的节、或让符号指向别的节（产物链接后跳到错误地址）。
+fn strip_dead_functions(layout: &mut crate::link::layout::Layout, dead_fns: &[String]) {
+    use crate::codegen::shared::elf::STT_SECTION;
+    if dead_fns.is_empty() {
+        return;
+    }
+    let dead_set: std::collections::HashSet<&str> = dead_fns.iter().map(|s| s.as_str()).collect();
+    let dead_section_names: std::collections::HashSet<String> = dead_fns
+        .iter()
+        .map(|name| format!(".text.{}", name))
+        .collect();
+
+    // 旧下标 -> 新下标；u32::MAX 表示该条目被删。
+    let mut sec_map = vec![u32::MAX; layout.sections.len()];
+    let mut next = 0u32;
+    for (i, sec) in layout.sections.iter().enumerate() {
+        if !dead_section_names.contains(sec.name.as_str()) {
+            sec_map[i] = next;
+            next += 1;
+        }
+    }
+    // 死符号：名字在 dead 集合里、SECTION 符号所在节被删，或符号落在被删节里。
+    let sym_dead: Vec<bool> = layout
+        .symbols
+        .iter()
+        .map(|sym| {
+            if dead_set.contains(sym.name.as_str())
+                || (sym.ty == STT_SECTION && dead_section_names.contains(sym.name.as_str()))
+            {
+                return true;
+            }
+            if sym.section != 0 && sym.section != u16::MAX {
+                return matches!(sec_map.get(sym.section as usize), None | Some(&u32::MAX));
+            }
+            false
+        })
+        .collect();
+    let mut sym_map = vec![u32::MAX; layout.symbols.len()];
+    next = 0;
+    for (i, dead) in sym_dead.iter().enumerate() {
+        if !dead {
+            sym_map[i] = next;
+            next += 1;
+        }
+    }
+
+    // `retain` 会压缩节下标，而每个 `OutputSymbol.section` / `OutputSection.output_index`
+    // 仍是压缩前的值。必须同步重映射：`-r` 产物把 `section` 当 st_shndx 写进
+    // `.symtab`，错位后符号会指向别的节（例如 `.rela.text.f113`），宿主链接
+    // 报 "relocation against absolute symbol"，dcc 自己链出来则跳到错误地址。
+    let old_symbols = std::mem::take(&mut layout.symbols);
+    layout.symbols = old_symbols
+        .into_iter()
+        .zip(sym_dead.iter())
+        .filter_map(|(mut sym, &dead)| {
+            if dead {
+                return None;
+            }
+            if sym.section != 0 && sym.section != u16::MAX {
+                let n = sec_map[sym.section as usize];
+                sym.section = n as u16;
+                if sym.ty == STT_SECTION {
+                    sym.shndx_if_section = n as u16;
+                }
+            }
+            Some(sym)
+        })
+        .collect();
+    layout
+        .sections
+        .retain(|sec| !dead_section_names.contains(sec.name.as_str()));
+    for (i, sec) in layout.sections.iter_mut().enumerate() {
+        sec.output_index = i as u32;
+    }
+
+    layout.output_relas.retain_mut(|r| {
+        let new_sec = sec_map.get(r.section as usize).copied().unwrap_or(u32::MAX);
+        let new_sym = sym_map.get(r.sym as usize).copied().unwrap_or(u32::MAX);
+        if new_sec == u32::MAX || new_sym == u32::MAX {
+            return false;
+        }
+        r.section = new_sec;
+        r.sym = new_sym;
+        true
+    });
+}
+
+/// ET_REL 输出：把 `layout.output_relas` 落成 `.rela.<目标节>`。
+///
+/// 每条 `Elf64_Rela` 24 字节（offset / info / addend）；`sh_link` 指向
+/// `.symtab`、`sh_info` 指向目标节，两者由 `elf_exec::write_elf_internal`
+/// 的特殊分支填写。节数据接在最后一个普通节之后，`file_off` 显式给值 ——
+/// 新节不参与段分配（`load_segment = u8::MAX`），`assign_section_addrs`
+/// 不会为它分配地址。
+fn emit_rela_sections(layout: &mut crate::link::layout::Layout) {
+    use crate::codegen::shared::elf::{SHT_NOBITS, SHT_RELA};
+    use crate::link::layout::{OutputSection, OutputSectionKind};
+    if layout.output_relas.is_empty() {
+        return;
+    }
+    let mut by_section: std::collections::BTreeMap<u32, Vec<layout::OutputRela>> =
+        std::collections::BTreeMap::new();
+    for r in std::mem::take(&mut layout.output_relas) {
+        by_section.entry(r.section).or_default().push(r);
+    }
+    // 与 `write_elf_internal` 的 `cur` 起点一致：最后一个节数据的末尾
+    // （NOBITS 不占文件空间），再对齐到 8。
+    let mut cursor = layout
+        .sections
+        .iter()
+        .map(|s| {
+            if s.ty == SHT_NOBITS {
+                s.file_off
+            } else {
+                s.file_off + s.size
+            }
+        })
+        .max()
+        .unwrap_or(0);
+    cursor = (cursor + 7) & !7;
+
+    for (sec_idx, mut relas) in by_section {
+        let target_name = match layout.sections.get(sec_idx as usize) {
+            Some(s) => s.name.clone(),
+            None => continue,
+        };
+        let name = format!(".rela{}", target_name);
+        if layout.sections.iter().any(|s| s.name == name) {
+            continue;
+        }
+        // 同节内按 offset 排序，保证产物字节确定。
+        relas.sort_by_key(|r| (r.offset, r.sym));
+        let mut data = Vec::with_capacity(relas.len() * 24);
+        for r in &relas {
+            data.extend_from_slice(&r.offset.to_le_bytes());
+            let info = ((r.sym as u64) << 32) | (r.rel_type as u64);
+            data.extend_from_slice(&info.to_le_bytes());
+            data.extend_from_slice(&r.addend.to_le_bytes());
+        }
+        let size = data.len() as u64;
+        let output_index = layout.sections.len() as u32;
+        layout.sections.push(OutputSection {
+            kind: OutputSectionKind::Named(name.clone()),
+            name,
+            sh_name_off: 0,
+            ty: SHT_RELA,
+            flags: 0,
+            align: 8,
+            data,
+            size,
+            entsize: 24,
+            output_index,
+            load_segment: u8::MAX,
+            vaddr: 0,
+            file_off: cursor,
+            input_offsets: Vec::new(),
+            input_sections: Vec::new(),
+        });
+        cursor = (cursor + size + 7) & !7;
+    }
+}
+
 /// 为可执行文件合成 _start 桩 (仅当 _start 不存在且 entry=_start 时).
 /// _start 调用 main(argc=0, argv=NULL, envp=NULL) 然后 exit(return).
 /// 支持 x86_64, aarch64, riscv64, arm, mips/mips64 架构.
@@ -909,11 +1107,10 @@ fn ensure_start_stub(layout: &mut crate::link::layout::Layout) {
     if layout.is_shared {
         return;
     }
-    // 找 main 符号
-    let main_vaddr = match layout.symbols.iter().find(|s| s.name == "main") {
-        Some(s) => s.vaddr,
-        None => return,
-    };
+    // 没有 main 就没有可挂的入口桩
+    if !layout.symbols.iter().any(|s| s.name == "main") {
+        return;
+    }
     // 找 .text 输出节
     let text_idx = match layout
         .sections
@@ -923,164 +1120,82 @@ fn ensure_start_stub(layout: &mut crate::link::layout::Layout) {
         Some(i) => i,
         None => return,
     };
-    let text_vaddr = layout.sections[text_idx].vaddr;
     let text_old_size = layout.sections[text_idx].size;
-    let start_vaddr = text_vaddr + text_old_size;
 
     let code: Vec<u8> = match layout.arch {
-        ArchKind::X86_64 => {
-            // xor rdi,rdi; xor rsi,rsi; xor rdx,rdx; call rel32;
-            // mov rdi,rax; mov eax,60; syscall
-            let mut code = vec![
-                0x48, 0x31, 0xff, // xor rdi,rdi
-                0x48, 0x31, 0xf6, // xor rsi,rsi
-                0x48, 0x31, 0xd2, // xor rdx,rdx
-                0xe8, 0, 0, 0, 0, // call rel32 (placeholder)
-                0x48, 0x89, 0xc7, // mov rdi,rax
-                0xb8, 0x3c, 0, 0, 0, // mov eax,60
-                0x0f, 0x05, // syscall
-            ];
-            // call rel32 at offset 9, 5 bytes, rel32 at [10..14]
-            let call_next = start_vaddr + 9 + 5;
-            let rel32 = (main_vaddr.wrapping_sub(call_next)) as i32 as u32;
-            code[10..14].copy_from_slice(&rel32.to_le_bytes());
-            code
-        },
-        ArchKind::AArch64 => {
-            // mov x0,xzr; mov x1,xzr; mov x2,xzr; bl main;
-            // mov x8,#93; svc #0
-            let mut code = vec![
-                0xe0, 0x03, 0x00, 0xaa, // mov x0, xzr
-                0xe1, 0x03, 0x00, 0xaa, // mov x1, xzr
-                0xe2, 0x03, 0x00, 0xaa, // mov x2, xzr
-                0, 0, 0, 0, // bl main (placeholder)
-                0xa8, 0x0b, 0x80, 0xd2, // mov x8, #93
-                0x01, 0x00, 0x00, 0xd4, // svc #0
-            ];
-            // bl at offset 12, 4 bytes
-            let call_next = start_vaddr + 12 + 4;
-            let offset = ((main_vaddr.wrapping_sub(call_next)) as i64 / 4) as i32;
-            let bl_insn = 0x94000000u32 | ((offset as u32) & 0x03FFFFFF);
-            code[12..16].copy_from_slice(&bl_insn.to_le_bytes());
-            code
-        },
-        ArchKind::RiscV64 | ArchKind::RiscV32 => {
-            // addi a0,x0,0; addi a1,x0,0; addi a2,x0,0;
-            // jal ra,main; addi a7,x0,93; ecall
-            let mut code = vec![
-                0x13, 0x05, 0x00, 0x00, // addi a0, x0, 0
-                0x93, 0x05, 0x00, 0x00, // addi a1, x0, 0
-                0x13, 0x06, 0x00, 0x00, // addi a2, x0, 0
-                0, 0, 0, 0, // jal ra, main (placeholder)
-                0x93, 0x08, 0xd0, 0x05, // addi a7, x0, 93
-                0x73, 0x00, 0x00, 0x00, // ecall
-            ];
-            // jal at offset 12, 4 bytes
-            let call_next = start_vaddr + 12 + 4;
-            let offset = ((main_vaddr.wrapping_sub(call_next)) as i64 / 4) as i32;
-            let imm = offset as u32;
-            // RISC-V JAL rd=ra(x1) encoding:
-            // imm[20|10:1|11|19:12] rd=00001 1101111
-            let mut jal_insn = 0x6fu32;
-            jal_insn |= 1 << 7; // rd = ra = x1
-            let bit20 = (imm >> 20) & 1;
-            let bits10_5 = (imm >> 5) & 0x3f;
-            let bit11 = (imm >> 11) & 1;
-            let bits19_12 = (imm >> 12) & 0xff;
-            jal_insn |= bit20 << 31;
-            jal_insn |= bits10_5 << 25;
-            jal_insn |= bit11 << 20;
-            jal_insn |= bits19_12 << 12;
-            code[12..16].copy_from_slice(&jal_insn.to_le_bytes());
-            code
-        },
-        ArchKind::Mips | ArchKind::Mips64 => {
-            // MIPS _start: addiu $a0-$a2, $zero, 0; jal main; nop;
-            //              move $a0, $v0; addiu $v0, $zero, 4001; syscall
-            // MIPS 大端字节序, JAL 目标 = (PC+4)/4 低 26 位
-            let mut code = vec![
-                0x24, 0x04, 0x00, 0x00, // addiu $a0, $zero, 0
-                0x24, 0x05, 0x00, 0x00, // addiu $a1, $zero, 0
-                0x24, 0x06, 0x00, 0x00, // addiu $a2, $zero, 0
-                0x0c, 0x00, 0x00, 0x00, // jal main (placeholder)
-                0x00, 0x00, 0x00, 0x00, // nop (delay slot)
-                0x00, 0x40, 0x20, 0x25, // move $a0, $v0
-                0x24, 0x02, 0x0f, 0xa1, // addiu $v0, $zero, 4001
-                0x00, 0x00, 0x00, 0x0c, // syscall
-            ];
-            // JAL at offset 12, 4 bytes (big-endian)
-            // JAL target = (PC+4)/4, PC = start_vaddr + 12
-            let pc_plus_4 = start_vaddr + 12 + 4;
-            let target = (main_vaddr / 4) as u32;
-            let jal_insn = 0x0C000000u32 | (target & 0x03FFFFFF);
-            code[12..16].copy_from_slice(&jal_insn.to_be_bytes());
-            let _ = pc_plus_4;
-            code
-        },
-        ArchKind::Arm => {
-            // mov r0,#0; mov r1,#0; mov r2,#0; bl main;
-            // mov r7,#1; svc #0
-            let mut code = vec![
-                0x00, 0x00, 0xa0, 0xe3, // mov r0, #0
-                0x01, 0x00, 0xa0, 0xe3, // mov r1, #0
-                0x02, 0x00, 0xa0, 0xe3, // mov r2, #0
-                0, 0, 0, 0, // bl main (placeholder)
-                0x01, 0x70, 0xa0, 0xe3, // mov r7, #1
-                0x00, 0x00, 0x00, 0xef, // svc #0
-            ];
-            // ARM BL at offset 12, 4 bytes, pc = instruction_addr + 8
-            let call_next = start_vaddr + 12 + 8;
-            let offset = ((main_vaddr.wrapping_sub(call_next)) as i64 / 4) as i32;
-            let bl_insn = 0x0b000000u32 | ((offset as u32) & 0x00FFFFFF);
-            code[12..16].copy_from_slice(&bl_insn.to_le_bytes());
-            code
-        },
-        ArchKind::RiscV32 => {
-            // addi a0,x0,0; addi a1,x0,0; addi a2,x0,0;
-            // jal ra,main; addi a7,x0,93; ecall
-            let mut code = vec![
-                0x13, 0x05, 0x00, 0x00, // addi a0, x0, 0
-                0x93, 0x05, 0x00, 0x00, // addi a1, x0, 0
-                0x13, 0x06, 0x00, 0x00, // addi a2, x0, 0
-                0, 0, 0, 0, // jal ra, main (placeholder)
-                0x93, 0x08, 0xd0, 0x05, // addi a7, x0, 93
-                0x73, 0x00, 0x00, 0x00, // ecall
-            ];
-            // jal at offset 12, 4 bytes
-            let call_next = start_vaddr + 12 + 4;
-            let offset = ((main_vaddr.wrapping_sub(call_next)) as i64 / 4) as i32;
-            let imm = offset as u32;
-            // RISC-V JAL rd=ra(x1) encoding:
-            // imm[20|10:1|11|19:12] rd=00001 1101111
-            let mut jal_insn = 0x6fu32;
-            jal_insn |= 1 << 7; // rd = ra = x1
-            let bit20 = (imm >> 20) & 1;
-            let bits10_5 = (imm >> 5) & 0x3f;
-            let bit11 = (imm >> 11) & 1;
-            let bits19_12 = (imm >> 12) & 0xff;
-            jal_insn |= bit20 << 31;
-            jal_insn |= bits10_5 << 25;
-            jal_insn |= bit11 << 20;
-            jal_insn |= bits19_12 << 12;
-            code[12..16].copy_from_slice(&jal_insn.to_le_bytes());
-            code
-        },
+        ArchKind::X86_64 => vec![
+            0x48, 0x31, 0xff, // xor rdi,rdi
+            0x48, 0x31, 0xf6, // xor rsi,rsi
+            0x48, 0x31, 0xd2, // xor rdx,rdx
+            0xe8, 0, 0, 0, 0, // call rel32 (随后 patch)
+            0x48, 0x89, 0xc7, // mov rdi,rax
+            0xb8, 0x3c, 0, 0, 0, // mov eax,60
+            0x0f, 0x05, // syscall
+        ],
+        ArchKind::AArch64 => vec![
+            0xe0, 0x03, 0x00, 0xaa, // mov x0, xzr
+            0xe1, 0x03, 0x00, 0xaa, // mov x1, xzr
+            0xe2, 0x03, 0x00, 0xaa, // mov x2, xzr
+            0, 0, 0, 0, // bl main (随后 patch)
+            0xa8, 0x0b, 0x80, 0xd2, // mov x8, #93
+            0x01, 0x00, 0x00, 0xd4, // svc #0
+        ],
+        ArchKind::RiscV64 | ArchKind::RiscV32 => vec![
+            0x13, 0x05, 0x00, 0x00, // addi a0, x0, 0
+            0x93, 0x05, 0x00, 0x00, // addi a1, x0, 0
+            0x13, 0x06, 0x00, 0x00, // addi a2, x0, 0
+            0, 0, 0, 0, // jal ra, main (随后 patch)
+            0x93, 0x08, 0xd0, 0x05, // addi a7, x0, 93
+            0x73, 0x00, 0x00, 0x00, // ecall
+        ],
+        ArchKind::Mips | ArchKind::Mips64 => vec![
+            0x24, 0x04, 0x00, 0x00, // addiu $a0, $zero, 0
+            0x24, 0x05, 0x00, 0x00, // addiu $a1, $zero, 0
+            0x24, 0x06, 0x00, 0x00, // addiu $a2, $zero, 0
+            0x0c, 0x00, 0x00, 0x00, // jal main (随后 patch, 大端)
+            0x00, 0x00, 0x00, 0x00, // nop (delay slot)
+            0x00, 0x40, 0x20, 0x25, // move $a0, $v0
+            0x24, 0x02, 0x0f, 0xa1, // addiu $v0, $zero, 4001
+            0x00, 0x00, 0x00, 0x0c, // syscall
+        ],
+        ArchKind::Arm => vec![
+            0x00, 0x00, 0xa0, 0xe3, // mov r0, #0
+            0x01, 0x00, 0xa0, 0xe3, // mov r1, #0
+            0x02, 0x00, 0xa0, 0xe3, // mov r2, #0
+            0, 0, 0, 0, // bl main (随后 patch)
+            0x01, 0x70, 0xa0, 0xe3, // mov r7, #1
+            0x00, 0x00, 0x00, 0xef, // svc #0
+        ],
     };
 
     // 追加到 .text 节
-    let text = &mut layout.sections[text_idx];
-    text.data.extend_from_slice(&code);
-    text.size += code.len() as u64;
+    let stub_off = layout.sections[text_idx].data.len();
+    let stub_len = code.len() as u64;
+    {
+        let text = &mut layout.sections[text_idx];
+        text.data.extend_from_slice(&code);
+        text.size += stub_len;
+    }
     // stub 追加改变了 .text 大小: 重算 vaddr, 否则与文件偏移错位
     recompute_section_vaddrs(layout);
+
+    // `.text` 变长会把**位于后面的**符号整体后移（`.text.*` 函数节尤其常见），
+    // 所以跳转位移必须在重算之后按新地址打补丁 —— 用追加前捕获的 main 地址
+    // 会让 `_start` 跳到 `main - stub_len`（静态链产物一跑就 SIGSEGV）。
+    let start_vaddr = layout.sections[text_idx].vaddr + text_old_size;
+    let main_vaddr = match layout.symbols.iter().find(|s| s.name == "main") {
+        Some(s) => s.vaddr,
+        None => return,
+    };
+    let text = &mut layout.sections[text_idx];
+    patch_start_stub_call(&mut text.data[stub_off..], layout.arch, start_vaddr, main_vaddr);
+
     // 添加 _start 输出符号
-    let start_value = text_old_size;
-    let sym_idx = layout.symbols.len() as u32;
     layout.symbols.push(OutputSymbol {
         name: "_start".into(),
-        value: start_value,
+        value: text_old_size,
         vaddr: start_vaddr,
-        size: code.len() as u64,
+        size: stub_len,
         bind: STB_GLOBAL,
         ty: STT_FUNC,
         kind: STT_FUNC,
@@ -1089,7 +1204,53 @@ fn ensure_start_stub(layout: &mut crate::link::layout::Layout) {
         shndx_if_section: 0,
     });
     layout.entry = start_vaddr;
-    let _ = sym_idx;
+}
+
+/// 给 `_start` 桩里的 `call main` 填位移。
+///
+/// 必须在 `.text` 追加桩、`recompute_section_vaddrs` 之后再调用：桩自身把
+/// `.text` 撑长了 `stub_len`，任何排在它后面的代码节都会前移，用旧地址算出的
+/// 位移会指到 `main` 前面若干字节（静态可执行文件入口即跳飞）。
+fn patch_start_stub_call(data: &mut [u8], arch: ArchKind, start_vaddr: u64, main_vaddr: u64) {
+    match arch {
+        ArchKind::X86_64 => {
+            // call rel32：指令在 +9，rel32 在 [10..14]，下一条指令 = +14
+            let call_next = start_vaddr + 14;
+            let rel32 = (main_vaddr.wrapping_sub(call_next)) as i32 as u32;
+            data[10..14].copy_from_slice(&rel32.to_le_bytes());
+        },
+        ArchKind::AArch64 => {
+            // BL：指令在 +12，PC = 指令地址（A64 无 +8 偏移）
+            let call_next = start_vaddr + 12;
+            let off = ((main_vaddr.wrapping_sub(call_next)) as i64 / 4) as i32;
+            let insn = 0x9400_0000u32 | ((off as u32) & 0x03ff_ffff);
+            data[12..16].copy_from_slice(&insn.to_le_bytes());
+        },
+        ArchKind::RiscV64 | ArchKind::RiscV32 => {
+            // JAL：立即数按 imm[20|10:1|11|19:12] 打散
+            let call_next = start_vaddr + 12;
+            let imm = ((main_vaddr.wrapping_sub(call_next)) as i64 / 4) as i32 as u32;
+            let mut insn = 0x6fu32 | (1 << 7); // jal ra
+            insn |= ((imm >> 20) & 1) << 31;
+            insn |= ((imm >> 1) & 0x3ff) << 21;
+            insn |= ((imm >> 11) & 1) << 20;
+            insn |= ((imm >> 12) & 0xff) << 12;
+            data[12..16].copy_from_slice(&insn.to_le_bytes());
+        },
+        ArchKind::Mips | ArchKind::Mips64 => {
+            // JAL 目标按绝对地址 (PC+4)/4 的低 26 位编码，不依赖桩位置
+            let target = (main_vaddr / 4) as u32;
+            let insn = 0x0c00_0000u32 | (target & 0x03ff_ffff);
+            data[12..16].copy_from_slice(&insn.to_be_bytes());
+        },
+        ArchKind::Arm => {
+            // BL：指令在 +12，ARM 流水线 PC = 指令地址 + 8
+            let call_next = start_vaddr + 12 + 8;
+            let off = ((main_vaddr.wrapping_sub(call_next)) as i64 / 4) as i32;
+            let insn = 0x0b00_0000u32 | ((off as u32) & 0x00ff_ffff);
+            data[12..16].copy_from_slice(&insn.to_le_bytes());
+        },
+    }
 }
 
 /// vDSO 集成: 解析 vDSO ELF 并嵌入输出布局.
@@ -1254,6 +1415,34 @@ fn embed_vdso(
 /// -r + LTO 模式: 从输入对象中提取 .dcc.lto 节, 运行跨 TU 优化,
 /// 将合并后的位码作为 .dcc.lto 节嵌入输出 (替代 host objcopy).
 /// 同时剥离被 LTO DCE 判定为 dead 的 LOCAL 符号.
+/// 重定位引用到的 FUNC 符号名（LTO 存活的「地址被取用」来源，剥离前也用它
+/// 做兜底保护）。
+///
+/// `.eh_frame` / `.debug_*` 里的重定位对**每个已编译函数**都存在：FDE 的
+/// initial location 必须指向函数自身，调试点同理。它们是 unwind / 调试元数据，
+/// 不是「函数地址被数据槽取用」。若把它们也当成引用，`-ffunction-sections`
+/// 下任何独立成节的 static 函数都会永久存活，跨 TU DCE 失效（实测回归：
+/// `lto_link_strips_unreferenced_static` 的 `dead_fn` 只剩 FDE 重定位却被判活）。
+fn reloc_referenced_funcs(layout: &layout::Layout) -> std::collections::HashSet<String> {
+    fn is_metadata(name: &str) -> bool {
+        name == ".eh_frame" || name == ".eh_frame_hdr" || name.starts_with(".debug")
+    }
+    layout
+        .output_relas
+        .iter()
+        .filter(|r| {
+            layout
+                .sections
+                .get(r.section as usize)
+                .map(|s| !is_metadata(&s.name))
+                .unwrap_or(true)
+        })
+        .filter_map(|r| layout.symbols.get(r.sym as usize))
+        .filter(|s| s.ty == crate::codegen::shared::elf::STT_FUNC && !s.name.is_empty())
+        .map(|s| s.name.clone())
+        .collect()
+}
+
 fn inject_lto_section_from_bundle(
     layout: &mut layout::Layout,
     bundle: &InputBundle,
@@ -1301,6 +1490,14 @@ fn inject_lto_section_from_bundle(
             }
         }
     }
+    // 地址被取出、但从不被**直接 call** 的函数（函数指针表：Lua 的 `luaL_Reg`
+    // 注册表、`.init_array`、数据槽里的回调）在调用图里没有入边。只看 call 边
+    // 会把它们判成 dead，`strip_dead_functions` 随即删掉 `.text.<name>` 与符号，
+    // 数据槽里的指针就指向已删除的节（实测 `-r -flto` 的 Lua 里 `type`/`print`/
+    // `string.format` 全变成非函数值）。任何重定位引用到的 FUNC 符号都并入根
+    // （unwind / 调试元数据除外，见 `reloc_referenced_funcs`）。
+    let reloc_refs = reloc_referenced_funcs(layout);
+    roots.extend(reloc_refs.iter().cloned());
     let wpa = crate::lto::build_wpa(summaries);
     let wpa_plan = crate::lto::plan(&wpa, &roots);
     if verbose || std::env::var_os("DCC_LTO_WPA_DUMP").is_some() {
@@ -1313,139 +1510,164 @@ fn inject_lto_section_from_bundle(
     }
 
     // 2. LTRANS：此时才反序列化函数体，且 pass 只处理 WPA 判活的那些函数。
-    let mut bc_modules: Vec<lto_bitcode::BitcodeModule> = Vec::new();
-    for obj in &bundle.objects {
-        for sec in &obj.sections {
-            if sec.name == ".dcc.lto" && !sec.data.is_empty() {
-                if let Ok(bc) = lto_bitcode::deserialize_module(&sec.data) {
-                    bc_modules.push(bc);
-                }
-            }
-        }
-    }
-    if bc_modules.is_empty() {
-        if verbose {
-            eprintln!("dcc-link: -r LTO: no .dcc.lto sections found in inputs");
-        }
+    //    各模块的 pass 只共享只读的 `plan` / 全局常量表，互不依赖，因此按模块
+    //    切块并行；拼接顺序固定为输入模块序，产物字节与串行路径一致。
+    let payloads: Vec<&[u8]> = bundle
+        .objects
+        .iter()
+        .flat_map(|obj| obj.sections.iter())
+        .filter(|sec| sec.name == ".dcc.lto" && !sec.data.is_empty())
+        .map(|sec| sec.data.as_slice())
+        .collect();
+    let total_bytes: usize = payloads.iter().map(|p| p.len()).sum();
+    let workers = lto_bitcode::lto_worker_count(payloads.len(), total_bytes);
+    if payloads.is_empty() {
+        // `-c -flto` 不再发位码（只有 `-r` 合并消费它）。到这里说明输入
+        // 目标文件里没有 `.dcc.lto`，跨 TU 优化不会发生 —— 明说，不要让
+        // 用户以为 `-flto` 生效了。
+        eprintln!(
+            "dcc-link: warning: -r -flto: inputs carry no .dcc.lto bitcode, so no cross-TU \
+             LTO ran (bitcode is only emitted by `-r` itself; pass .c sources to -r)"
+        );
         return;
     }
 
-    let mut dead_fns = lto_bitcode::run_cross_tu_lto_with_plan(
-        &mut bc_modules,
-        &lto_bitcode::LtoConfig::default_opt(),
-        &wpa_plan,
-    );
-    // WPA 的 dead 结论只驱动 LTRANS 的 body 级 pass；这里**不**额外剥符号。
-    // 摘要调用图看不到间接调用/函数指针，把 dead 直接当符号删除会误删活函数。
-
-    // 2b. 额外剥离不被引用的 LOCAL (static) 函数.
-    //     DCE pass 只移除 .L / __dcc_local_ 前缀的函数,
-    //     这里补充移除 static 且不被引用的函数.
-    //     先收集所有模块中被引用的函数名 (避免借用冲突).
-    let mut all_referenced: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for m in bc_modules.iter() {
-        for f in &m.functions {
-            for stmt in &f.body {
-                collectfn_refs_in_stmt(stmt, &mut all_referenced);
-            }
+    // 2a. 首选函数级按需读取（v3 载荷）：摘要里已带每个函数记录的偏移与
+    //     体内引用名摘要，因此「只反序列化 live 且可能被 const 传播改写的
+    //     函数」，其余函数在输出时按原字节切片 —— 不再整模块 decode+encode。
+    //     v1/v2 旧对象或 `DCC_LTO_LAZY=0` 时回退到下面的全量路径。
+    let lazy_disabled = matches!(std::env::var("DCC_LTO_LAZY").as_deref(), Ok("0"));
+    let all_v3 = payloads
+        .iter()
+        .all(|p| lto_bitcode::payload_version(p) == Some(3));
+    let mut dead_fns: Vec<String> = Vec::new();
+    let mut merged_payload = Vec::with_capacity(total_bytes);
+    let mut lazy_stats: Option<(usize, usize, usize)> = None;
+    let mut done = false;
+    if all_v3 && !lazy_disabled {
+        match lto_bitcode::run_ltrans_lazy(
+            &payloads,
+            &wpa_plan,
+            &lto_bitcode::LtoConfig::default_opt(),
+            Some(&local_fn_names),
+            workers,
+        ) {
+            Ok(out) => {
+                dead_fns = out.dead;
+                dead_fns.extend(out.local_dead);
+                for p in &out.payloads {
+                    merged_payload.extend_from_slice(p);
+                }
+                lazy_stats = Some((out.modules, out.functions, out.decoded));
+                done = true;
+            },
+            Err(e) => {
+                if verbose {
+                    eprintln!(
+                        "dcc-link: -r LTO lazy path unavailable ({}), falling back to full decode",
+                        e
+                    );
+                }
+            },
         }
     }
-    let mut extra_dead: Vec<String> = Vec::new();
-    for m in bc_modules.iter_mut() {
-        m.functions.retain(|f| {
-            // LOCAL 函数且不被引用 → 移除
-            if local_fn_names.contains(&f.name) && !all_referenced.contains(&f.name) {
-                extra_dead.push(f.name.clone());
-                return false;
+
+    if !done {
+        // 全量路径：反序列化所有函数体 → LTRANS → 重新序列化整个模块。
+        let mut bc_modules = lto_bitcode::deserialize_modules(&payloads, workers);
+        if bc_modules.is_empty() {
+            if verbose {
+                eprintln!("dcc-link: -r LTO: no valid .dcc.lto payloads in inputs");
             }
-            true
-        });
+            return;
+        }
+        if verbose {
+            eprintln!(
+                "dcc-link: -r LTO LTRANS: {} module(s), {} bytes, {} worker(s)",
+                bc_modules.len(),
+                total_bytes,
+                workers
+            );
+        }
+        // `dead` 只驱动 LTRANS 的 body 级 pass；`local_dead` 是被剥离的 static
+        // 函数。两者都不直接当符号集合删活代码：摘要调用图看不到间接调用。
+        let (mut dead, local_dead) = lto_bitcode::run_ltrans(
+            &mut bc_modules,
+            &lto_bitcode::LtoConfig::default_opt(),
+            &wpa_plan,
+            Some(&local_fn_names),
+            workers,
+        );
+        dead.extend(local_dead);
+        dead_fns = dead;
+        for payload in lto_bitcode::serialize_modules(&bc_modules, workers) {
+            merged_payload.extend_from_slice(&payload);
+        }
     }
-    dead_fns.extend(extra_dead);
+
+    if let Some((modules, functions, decoded)) = lazy_stats {
+        if verbose {
+            eprintln!(
+                "dcc-link: -r LTO lazy: {} module(s), {}/{} function body(ies) decoded, \
+                 the rest copied verbatim",
+                modules, decoded, functions
+            );
+        }
+    }
 
     if verbose && !dead_fns.is_empty() {
         eprintln!("dcc-link: -r LTO: {} dead function(s) stripped", dead_fns.len());
     }
 
-    // 3. 序列化合并后的位码
-    let mut merged_payload = Vec::new();
-    for m in &bc_modules {
-        let payload = lto_bitcode::serialize_module_from_bc(m);
-        merged_payload.extend_from_slice(&payload);
-    }
-
-    // 4. 作为 .dcc.lto 节加入 layout
-    let sec_idx = layout.sections.len() as u32;
-    let lto_section = OutputSection {
-        kind: OutputSectionKind::Named(".dcc.lto".to_string()),
-        name: ".dcc.lto".to_string(),
-        sh_name_off: 0,
-        ty: SHT_PROGBITS,
-        flags: 0, // 不加载, 仅 LTO 元数据
-        align: 1,
-        data: merged_payload.clone(),
-        size: merged_payload.len() as u64,
-        entsize: 0,
-        output_index: sec_idx,
-        load_segment: 0,
-        vaddr: 0,
-        file_off: 0,
-        input_offsets: Vec::new(),
-        input_sections: Vec::new(),
-    };
-    layout.sections.push(lto_section);
-
-    // 5. 从 layout 符号表中剥离 dead 函数符号, 并移除对应节
-    if !dead_fns.is_empty() {
-        let dead_set: std::collections::HashSet<&str> =
-            dead_fns.iter().map(|s| s.as_str()).collect();
-        // 5a. 剥离 dead 函数符号
-        layout
-            .symbols
-            .retain(|sym| !dead_set.contains(sym.name.as_str()));
-        // 5b. 移除 dead 函数对应的 .text.{fn} 节
-        let dead_section_names: std::collections::HashSet<String> = dead_set
-            .iter()
-            .map(|name| format!(".text.{}", name))
-            .collect();
-        // 5c. 剥离 dead 节的 SECTION 符号
-        layout.symbols.retain(|sym| {
-            !(sym.ty == crate::codegen::shared::elf::STT_SECTION
-                && dead_section_names.contains(sym.name.as_str()))
+    // 4. 把合并后的位码写回 `.dcc.lto`。
+    //    输入各 TU 的 `.dcc.lto` 已经被 layout 合并成**一个**同名输出节，
+    //    并且它的 file_off/vaddr 已参与地址分配。这里必须就地替换载荷：
+    //    早先的实现 `push` 一个新节，而新节的 file_off 仍是 0，写入器按
+    //    `file_off` 定位 → 几 MB 位码直接盖在 `.text`（0x120 起）上，
+    //    `-r -flto` 产物里的机器码被毁，节表里还会出现两个 `.dcc.lto`。
+    let payload_len = merged_payload.len();
+    if let Some(existing) = layout.sections.iter_mut().find(|s| s.name == ".dcc.lto") {
+        existing.data = std::mem::take(&mut merged_payload);
+        existing.size = payload_len as u64;
+        existing.input_offsets.clear();
+        existing.input_sections.clear();
+    } else {
+        let sec_idx = layout.sections.len() as u32;
+        layout.sections.push(OutputSection {
+            kind: OutputSectionKind::Named(".dcc.lto".to_string()),
+            name: ".dcc.lto".to_string(),
+            sh_name_off: 0,
+            ty: SHT_PROGBITS,
+            flags: 0, // 不加载, 仅 LTO 元数据
+            align: 1,
+            data: std::mem::take(&mut merged_payload),
+            size: payload_len as u64,
+            entsize: 0,
+            output_index: sec_idx,
+            load_segment: 0,
+            vaddr: 0,
+            file_off: 0,
+            input_offsets: Vec::new(),
+            input_sections: Vec::new(),
         });
-        layout
-            .sections
-            .retain(|sec| !dead_section_names.contains(sec.name.as_str()));
     }
+
+    // 5. 从 layout 符号表中剥离 dead 函数符号, 并移除对应节。
+    //    双保险：仍被任何（非 unwind / 调试）重定位引用的函数名不得剥离 ——
+    //    WPA 的根集已经并入地址被取出的函数，这里再挡一次，避免将来改根集时
+    //    静默删掉数据槽目标。
+    {
+        let referenced = reloc_referenced_funcs(layout);
+        dead_fns.retain(|n| !referenced.contains(n));
+    }
+    strip_dead_functions(layout, &dead_fns);
+
+    // 6. 载荷长度与 dead 节移除都改变了节大小；`file_off` 是布局期按旧尺寸
+    //    算出来的，不重算就会让后续节写在自己偏移之外（互相覆盖）。
+    recompute_section_vaddrs(layout);
 
     if verbose {
-        eprintln!("dcc-link: -r LTO: embedded .dcc.lto section ({} bytes)", merged_payload.len());
-    }
-}
-
-/// 收集 TypedStmt 中所有 ExprKind::Local 引用的函数名.
-fn collectfn_refs_in_stmt(
-    stmt: &crate::ir::TypedStmt,
-    out: &mut std::collections::HashSet<String>,
-) {
-    for expr in &stmt.expressions {
-        collectfn_refs_in_expr(expr, out);
-    }
-    for nested in &stmt.nested {
-        collectfn_refs_in_stmt(nested, out);
-    }
-}
-
-/// 收集 TypedExpr 中所有 ExprKind::Local 引用的函数名.
-fn collectfn_refs_in_expr(
-    expr: &crate::ir::TypedExpr,
-    out: &mut std::collections::HashSet<String>,
-) {
-    if let crate::ir::ExprKind::Local(ref n) = expr.kind {
-        out.insert(n.clone());
-    }
-    for child in &expr.children {
-        collectfn_refs_in_expr(child, out);
+        eprintln!("dcc-link: -r LTO: embedded .dcc.lto section ({} bytes)", payload_len);
     }
 }
 

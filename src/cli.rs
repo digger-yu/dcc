@@ -156,6 +156,9 @@ pub struct Config {
     pub debug_line_tables_only: bool,
     pub dwarf_version: u8, // DWARF version: 4 or 5 (default 4)
     pub lto_enabled: bool,
+    /// 是否把 DBC 位码写进 `.dcc.lto` 节。仅 `-r`（可重定位合并）为真：
+    /// 最终链接不消费它，`-c` 产物带位码只是让每个 `.o` 大出 2–3 倍。
+    pub emit_lto_bitcode: bool,
     pub function_sections: bool, // -ffunction-sections（-flto 时默认开启）
     pub data_sections: bool,     // -fdata-sections (每个变量独立 section)
     pub gc_sections: bool,       // -Wl,--gc-sections (链接时垃圾回收未用 section)
@@ -1673,6 +1676,9 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut built_link = false;
     let mut soname: Option<String> = None;
     let mut linker_entry: Option<String> = None;
+    // 最终链接不消费 `.dcc.lto` 位码：跨 TU LTO 只在 `-r` 合并
+    // (`link::inject_lto_section_from_bundle`) 里跑。没有任何 flag 置位
+    // 这个开关，保留字段是为了不破坏 `Config` 的既有形状。
     let linker_lto = false;
     let mut exclude_libs: Vec<String> = Vec::new();
     let mut build_id = BuildIdStyle::None;
@@ -3477,23 +3483,10 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
         gc_sections = true;
     }
 
-    let link_mode = relocatable_link
-        && !inputs.is_empty()
-        && inputs
-            .iter()
-            .all(|p| p.extension().map(|e| e == "o").unwrap_or(false));
-
-    if relocatable_link
-        && !inputs.is_empty()
-        && inputs
-            .iter()
-            .any(|p| !p.extension().map(|e| e == "o").unwrap_or(false))
-    {
-        return Err(CliError::new(
-            "relocatable link (-r) requires object (.o) inputs; \
-             compile sources with -c first",
-        ));
-    }
+    // `-r` 是「合并成一个 ET_REL」：输入可以是 `.o`/`.a`，也可以是 `.c`
+    // （driver 先编成临时对象再合并）。位码只服务这一次合并，所以只有
+    // `-r` 才让 codegen 发 `.dcc.lto`。
+    let link_mode = relocatable_link && !inputs.is_empty();
 
     if link_mode && (emit_asm || preprocess_only || syntax_only || dump_ast) {
         return Err(CliError::new("link mode (-r) cannot combine with -S/-E/-fsyntax-only"));
@@ -3705,6 +3698,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             debug_line_tables_only,
             dwarf_version,
             lto_enabled,
+            emit_lto_bitcode: lto_enabled && relocatable_link,
             function_sections,
             data_sections,
             gc_sections,
@@ -3859,6 +3853,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             debug_line_tables_only,
             dwarf_version,
             lto_enabled,
+            emit_lto_bitcode: lto_enabled && relocatable_link,
             function_sections,
             data_sections,
             gc_sections,
@@ -4452,15 +4447,19 @@ mod tests {
     }
 
     #[test]
-    fn r_link_mode_requires_object_inputs() {
+    fn r_link_mode_accepts_source_inputs() {
+        // `-r` 直接吃源码：driver 先编成临时对象（带 `.dcc.lto`）再合并。
         let args = vec![
             "-r".to_string(),
+            "-flto".to_string(),
             "-o".to_string(),
             "out.o".to_string(),
             "foo.c".to_string(),
         ];
-        let err = parse(&args).expect_err(".c with -r must fail");
-        assert!(err.msg.contains("requires object (.o) inputs"));
+        let cfg = parse(&args).expect("-r with .c must be accepted");
+        assert!(cfg.link_mode);
+        assert!(cfg.relocatable);
+        assert!(cfg.emit_lto_bitcode, "-r -flto 是位码的唯一发射场景");
     }
 
     #[test]

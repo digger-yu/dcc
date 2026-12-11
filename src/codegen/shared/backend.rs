@@ -39,6 +39,14 @@ pub struct EmitOptions<'a> {
 
     // Optimization features
     pub lto_enabled: bool,
+    /// 是否把 DBC 位码写进 `.dcc.lto` 节。
+    ///
+    /// 只有 `-r` 合并会消费它（`link::inject_lto_section_from_bundle`）；
+    /// 最终链接不读、`-c` 产出的目标文件若只用于链接则纯属负担 —— 位码实测
+    /// 约为 `.text` 的 2–3 倍（小 TU 更高）。因此 `-c -flto` 只发轻量的
+    /// `.llvm.lto` 文本摘要；位码只在「本次调用就是 `-r` 合并」时随中间
+    /// 对象发射。
+    pub emit_lto_bitcode: bool,
     pub function_sections: bool,
     pub parallel_codegen: bool,
     pub bounds_check: bool,

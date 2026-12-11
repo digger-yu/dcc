@@ -219,9 +219,35 @@ fn build_aux_sections(cg: &mut Codegen, input: &CompileInput<'_>) {
             group_name: None,
         });
         let mut relocs = Vec::new();
+        // `-ffunction-sections`（`-flto` 默认开）把函数搬进 `.text.<name>` 后，
+        // 原 `.text` 位置只剩 0x90。FDE 的 initial location 若仍写
+        // `.text + pc`，链接期就指向 NOP 垫 —— 抛异常时 unwinder 找不到帧，
+        // 直接 `terminate`（实测 `-flto` 下 C++ try/catch 必 abort）。
+        // 搬走的函数改用**函数自身的符号**（st_value 就是目标节内起点），
+        // addend 归零；未搬移的仍走 `.text + pc` 以免多依赖一个符号。
+        let mut pc_to_func: std::collections::HashMap<u64, &str> = std::collections::HashMap::new();
+        for f in &module.functions {
+            if let Some(&pc) = cg.labels.get(&f.name) {
+                pc_to_func.entry(pc).or_insert(f.name.as_str());
+            }
+        }
         for rela in &image.relocs {
+            let mut addend = rela.addend;
             let sym = match rela.target {
-                debug::EhRelTarget::TextSection => ".text",
+                debug::EhRelTarget::TextSection => {
+                    let pc = rela.addend as u64;
+                    let moved = cg
+                        .custom_func_move_ranges
+                        .iter()
+                        .any(|(start, size, _, _)| pc >= *start && pc < *start + *size);
+                    match (moved, pc_to_func.get(&pc)) {
+                        (true, Some(name)) if cg.sym_index.contains_key(*name) => {
+                            addend = 0;
+                            *name
+                        },
+                        _ => ".text",
+                    }
+                },
                 debug::EhRelTarget::ExceptTableSection => ".gcc_except_table",
                 debug::EhRelTarget::PersonalitySlot => debug::GXX_PERSONALITY_SLOT,
             };
@@ -240,7 +266,7 @@ fn build_aux_sections(cg: &mut Codegen, input: &CompileInput<'_>) {
                 offset: rela.offset,
                 sym_index,
                 rel_type: elf::R_X86_64_PC32,
-                addend: rela.addend,
+                addend,
             });
         }
         if !relocs.is_empty() {
@@ -309,8 +335,10 @@ fn build_aux_sections(cg: &mut Codegen, input: &CompileInput<'_>) {
         }
     }
 
-    if opts.lto_enabled {
-        // 嵌入 dcc 自有 IR 位码（供 src/link 多 TU LTO 使用）
+    if opts.lto_enabled && opts.emit_lto_bitcode {
+        // 嵌入 dcc 自有 IR 位码（供 src/link 多 TU LTO 使用）。
+        // 只有 `-r` 合并消费它，所以 `-c -flto` 不发，避免每个目标文件背上
+        // 约 2–3 倍 `.text` 的字节（小 TU 更高）。
         let bc = crate::link::lto_bitcode::serialize_module(module, &opts.source_name);
         if opts.verbose {
             eprintln!(
@@ -328,7 +356,10 @@ fn build_aux_sections(cg: &mut Codegen, input: &CompileInput<'_>) {
             align: 1,
             group_name: None,
         });
-        // 同时输出 .llvm.lto 文本摘要，兼容 GC-sections 探测与 ld -r 合并路径
+    }
+    if opts.lto_enabled {
+        // `.llvm.lto` 文本摘要只有几十~几百字节，保留在 `-c` 产物里：
+        // GC-sections 探测与宿主 `ld -r` 合并路径都靠它。
         let funcs: Vec<(&str, u64, bool)> = module
             .functions
             .iter()

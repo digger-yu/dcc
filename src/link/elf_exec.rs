@@ -12,12 +12,24 @@
 use super::layout::{Layout, OutputSectionKind, OutputSymbol};
 use super::link_opts;
 use crate::codegen::shared::elf::{
-    ELFCLASS64, ELFDATA2LSB, ELFMAG, EM_X86_64, ET_EXEC, EV_CURRENT, PF_R, PF_W, PF_X,
-    PT_GNU_RELRO, PT_GNU_STACK, PT_LOAD, PT_PHDR, SHT_GROUP, SHT_NOBITS, SHT_PROGBITS, SHT_STRTAB,
-    SHT_SYMTAB,
+    ELFCLASS64, ELFDATA2LSB, ELFMAG, EM_X86_64, ET_EXEC, ET_REL, EV_CURRENT, PF_R, PF_W, PF_X,
+    PT_GNU_RELRO, PT_GNU_STACK, PT_LOAD, PT_PHDR, SHT_GNU_HASH, SHT_GROUP, SHT_NOBITS,
+    SHT_PROGBITS, SHT_RELA, SHT_STRTAB, SHT_SYMTAB,
 };
 
 pub fn write_elf_exec(layout: &Layout, machine: u16) -> Vec<u8> {
+    write_elf_common(layout, machine, ET_EXEC, false)
+}
+
+/// ET_EXEC / ET_REL 共用写出器。
+///
+/// `et_rel` 决定两处对可重定位文件必须不同的语义：
+///   - `st_value` 是**节内偏移**（`sym.value`），不是绝对 vaddr。最终链接
+///     把 `st_value` 当节内偏移用，写成 `section.vaddr + value` 会让符号
+///     落到节外（实测 `main` 被放到 `.text.main+0x490` 的空白区，入口跳
+///     过去就是 SIGSEGV）。
+///   - `sh_addr` 恒为 0（宿主 `ld -r` 同形），节地址由最终链接重算。
+fn write_elf_common(layout: &Layout, machine: u16, e_type: u16, et_rel: bool) -> Vec<u8> {
     let mut shstrtab = vec![0u8];
     for sec in &layout.sections {
         for byte in sec.name.as_bytes() {
@@ -25,7 +37,7 @@ pub fn write_elf_exec(layout: &Layout, machine: u16) -> Vec<u8> {
         }
         shstrtab.push(0);
     }
-    shstrtab.extend_from_slice(b".symtab\0.strtab\0.shstrtab\0");
+    shstrtab.extend_from_slice(b".symtab\0.strtab\0.shstrtab\0.gnu.hash\0.note.GNU-stack\0");
     // COMDAT group section names (".group.<signature>")
     let mut comdat_group_shnames: Vec<(u32, u32, Vec<u32>)> = Vec::new();
     for grp in &layout.comdat_groups {
@@ -61,12 +73,14 @@ pub fn write_elf_exec(layout: &Layout, machine: u16) -> Vec<u8> {
         } else {
             sym.section + 1
         };
-        // 对于 ET_EXEC（可执行文件），st_value 是绝对虚拟地址
+        // 对于 ET_EXEC（可执行文件），st_value 是绝对虚拟地址；
+        // ET_REL 写节内偏移（见 `write_elf_common` 文档）。
+        let st_value = if et_rel { sym.value } else { sym.vaddr };
         symtab.extend_from_slice(&st_name.to_le_bytes());
         symtab.push(st_info);
         symtab.push(st_other);
         symtab.extend_from_slice(&st_shndx.to_le_bytes());
-        symtab.extend_from_slice(&sym.vaddr.to_le_bytes());
+        symtab.extend_from_slice(&st_value.to_le_bytes());
         symtab.extend_from_slice(&sym.size.to_le_bytes());
     }
 
@@ -76,7 +90,7 @@ pub fn write_elf_exec(layout: &Layout, machine: u16) -> Vec<u8> {
     write_elf_internal(
         layout,
         machine,
-        ET_EXEC,
+        e_type,
         &mut out,
         &shstrtab,
         &strtab,
@@ -373,26 +387,51 @@ pub fn write_elf_internal(
 
     // 7. 节头表
     // 总数 = SHT_NULL + 用户节 + COMDAT 组 + .gnu.hash + .symtab + .strtab + .shstrtab
-    let nshdr = 1 + layout.sections.len() + comdat_groups.len() + 5;
+    // 总数 = SHT_NULL + 用户节 + COMDAT 组 + [.gnu.hash] + .symtab + .strtab
+    //        + .shstrtab + .note.GNU-stack（.gnu.hash 仅动态产物才有）
+    let has_dynsym = layout
+        .sections
+        .iter()
+        .any(|s| s.name == ".dynsym" || s.kind == OutputSectionKind::DynSym);
+    let nshdr = 1 + layout.sections.len() + comdat_groups.len() + 4 + usize::from(has_dynsym);
     // 预留所有节头空间
     out.resize(shdr_off as usize + nshdr * 64, 0);
     let mut shdr_cursor = shdr_off as usize;
     // SHT_NULL
     write_shdr(out, &mut shdr_cursor, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    // `.rela.*` 的 sh_link 必须指向 .symtab。symtab 的节头下标 =
+    // 1(NULL) + 用户节 + COMDAT + [.gnu.hash]（仅动态产物有）。
+    let rela_symtab_idx =
+        (1 + layout.sections.len() + comdat_groups.len() + usize::from(has_dynsym)) as u32;
     // 各节
     for (i, sec) in layout.sections.iter().enumerate() {
         let sh_name = lookup_sh_name(shstrtab, &sec.name);
-        let sh_link = if sec.kind == OutputSectionKind::Dynamic {
-            // .dynamic 的 sh_link 指向 .dynstr
-            let dynstr_idx = layout
+        // `.dynamic` / `.dynsym` 的 sh_link 都指向 `.dynstr`；写 0 会被
+        // readelf 判成「Link field 应指向字符串节」非法节头。用节名而不是
+        // kind 判断：动态节可能是经 `Named(".dynsym")` 之类路径加进来的。
+        let needs_dynstr_link = sec.name == ".dynamic" || sec.name == ".dynsym";
+        let sh_link = if needs_dynstr_link {
+            layout
                 .sections
                 .iter()
-                .position(|s| s.kind == OutputSectionKind::DynStr)
-                .unwrap_or(0) as u32
-                + 1;
-            dynstr_idx
+                .position(|s| s.name == ".dynstr" || s.kind == OutputSectionKind::DynStr)
+                .map(|i| i as u32 + 1)
+                .unwrap_or(0)
         } else {
             0
+        };
+        // ET_REL 重定位节: sh_link -> .symtab, sh_info -> 被重定位的目标节
+        // （1-based ELF 节索引）。目标节从 `.rela.<name>` 的名字反查。
+        let (sh_link, sh_info) = if sec.ty == SHT_RELA {
+            let target = sec
+                .name
+                .strip_prefix(".rela")
+                .and_then(|n| layout.sections.iter().position(|s| s.name == n))
+                .map(|i| i as u32 + 1)
+                .unwrap_or(0);
+            (rela_symtab_idx, target)
+        } else {
+            (sh_link, 0)
         };
         write_shdr(
             out,
@@ -400,19 +439,24 @@ pub fn write_elf_internal(
             sh_name,
             sec.ty,
             sec.flags as u64,
-            sec.vaddr,
+            // ET_REL 的 sh_addr 无意义（宿主 ld -r 写 0），节地址由最终
+            // 链接重算；写成布局期的临时 vaddr 会误导消费者。
+            if e_type == ET_REL { 0 } else { sec.vaddr },
             section_offsets[i],
             sec.size,
             sh_link,
-            0,
+            sh_info,
             sec.align,
             sec.entsize,
         );
     }
     // COMDAT group section headers (SHT_GROUP)
     // sh_link must point to the .symtab section.
-    // .symtab is at index: 1 (NULL) + N (user) + G (comdat) + 1 (.gnu.hash)
-    let symtab_shdr_idx = (1 + layout.sections.len() + comdat_groups.len() + 1) as u32;
+    // .symtab 的节头下标 = 1(NULL) + N(用户节) + G(COMDAT) + [.gnu.hash]。
+    // `.gnu.hash` 只在有 `.dynsym` 时发射，固定写 +1 会让静态产物的
+    // sh_link 指向 `.symtab` 之后（readelf: Bad sh_link in group section）。
+    let symtab_shdr_idx =
+        (1 + layout.sections.len() + comdat_groups.len() + usize::from(has_dynsym)) as u32;
     for (i, (sh_name, _flags, member_indices)) in comdat_groups.iter().enumerate() {
         let data_size = (4 + member_indices.len() * 4) as u64;
         write_shdr(
@@ -431,30 +475,40 @@ pub fn write_elf_internal(
         );
     }
     // .gnu.hash
-    write_shdr(
-        out,
-        &mut shdr_cursor,
-        0,
-        0xa000_0000,
-        0,
-        0,
-        gnu_hash_off,
-        gnu_hash.len() as u64,
-        0,
-        0,
-        8,
-        0,
-    );
+    // 只有带动态符号表（.dynsym）时才有意义：`.gnu.hash` 的 sh_link 必须
+    // 指向 `.dynsym`，静态可执行文件没有它，emit 出去只能得到一个
+    // 「Link field 不指向 symtab」的非法节头。以前这里还写了 0xa000_0000
+    // 这种占位类型 + 空名字，readelf/nm/objcopy 全部认不出该节。
+    let dynsym_idx = layout
+        .sections
+        .iter()
+        .position(|s| s.name == ".dynsym" || s.kind == OutputSectionKind::DynSym)
+        .map(|i| i as u32 + 1);
+    let emit_gnu_hash = dynsym_idx.is_some();
+    if emit_gnu_hash {
+        write_shdr(
+            out,
+            &mut shdr_cursor,
+            lookup_sh_name(shstrtab, ".gnu.hash"),
+            SHT_GNU_HASH,
+            0,
+            0,
+            gnu_hash_off,
+            gnu_hash.len() as u64,
+            dynsym_idx.unwrap_or(0),
+            0,
+            8,
+            0,
+        );
+    }
     // .symtab
     let n_locals = layout.n_locals;
-    // Section header indices: SHT_NULL(1) + user_sections(N) + comdat_groups(G)
-    // then .gnu.hash, .symtab, .strtab, .shstrtab, .note.GNU-stack.
-    // .strtab is at index (1 + N + G + 2).
-    let strtab_shdr_idx = (1 + layout.sections.len() + comdat_groups.len() + 2) as u32;
+    let strtab_shdr_idx = symtab_shdr_idx + 1;
+    let shstrtab_shdr_idx = symtab_shdr_idx + 2;
     write_shdr(
         out,
         &mut shdr_cursor,
-        0,
+        lookup_sh_name(shstrtab, ".symtab"),
         SHT_SYMTAB,
         0,
         0,
@@ -469,7 +523,7 @@ pub fn write_elf_internal(
     write_shdr(
         out,
         &mut shdr_cursor,
-        0,
+        lookup_sh_name(shstrtab, ".strtab"),
         SHT_STRTAB,
         0,
         0,
@@ -481,11 +535,10 @@ pub fn write_elf_internal(
         0,
     );
     // .shstrtab
-    let shstrtab_shdr_idx = (1 + layout.sections.len() + comdat_groups.len() + 3) as u32;
     write_shdr(
         out,
         &mut shdr_cursor,
-        0,
+        lookup_sh_name(shstrtab, ".shstrtab"),
         SHT_STRTAB,
         0,
         0,
@@ -497,7 +550,20 @@ pub fn write_elf_internal(
         0,
     );
     // .note.GNU-stack
-    write_shdr(out, &mut shdr_cursor, 0, SHT_PROGBITS, 0, 0, shstrtab_off, 0, 0, 0, 1, 0);
+    write_shdr(
+        out,
+        &mut shdr_cursor,
+        lookup_sh_name(shstrtab, ".note.GNU-stack"),
+        SHT_PROGBITS,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+    );
 
     // 8. ELF 头
     write_elf_header(
@@ -643,48 +709,33 @@ pub fn write_elf_exec_arm(layout: &Layout) -> Vec<u8> {
     write_elf_exec(layout, crate::codegen::shared::elf::EM_ARM)
 }
 
-/// 自研 -r 路径: 生成 ET_REL (可重定位) .o 文件
-/// 与 host ld -r 不同, 此路径完全自研: 复制所有节、重写重定位、合并符号表
+/// 自研 -r 路径: 生成 ET_REL (可重定位) .o 文件。
+/// 与 host ld -r 同形: `st_value` 是节内偏移, `sh_addr = 0`, 重定位
+/// 留在 `.rela.*` 里由最终链接应用。
+fn write_relocatable(layout: &Layout, machine: u16) -> Vec<u8> {
+    write_elf_common(layout, machine, ET_REL, true)
+}
+
 pub fn write_elf_relocatable_x86_64(layout: &Layout) -> Vec<u8> {
-    use crate::codegen::shared::elf::ET_REL;
-    // 简化: 复用 write_elf_exec, 改写 e_type
-    // 完整 -r 路径需要: 不写 PHDR, 不解析符号, 直接复制节
-    let mut out = write_elf_exec(layout, EM_X86_64);
-    out[16..18].copy_from_slice(&ET_REL.to_le_bytes());
-    out
+    write_relocatable(layout, EM_X86_64)
 }
 
 pub fn write_elf_relocatable_aarch64(layout: &Layout) -> Vec<u8> {
-    use crate::codegen::shared::elf::ET_REL;
-    let mut out = write_elf_exec(layout, crate::codegen::shared::elf::EM_AARCH64);
-    out[16..18].copy_from_slice(&ET_REL.to_le_bytes());
-    out
+    write_relocatable(layout, crate::codegen::shared::elf::EM_AARCH64)
 }
 
 pub fn write_elf_relocatable_riscv64(layout: &Layout) -> Vec<u8> {
-    use crate::codegen::shared::elf::ET_REL;
-    let mut out = write_elf_exec(layout, crate::codegen::shared::elf::EM_RISCV);
-    out[16..18].copy_from_slice(&ET_REL.to_le_bytes());
-    out
+    write_relocatable(layout, crate::codegen::shared::elf::EM_RISCV)
 }
 
 pub fn write_elf_relocatable_riscv32(layout: &Layout) -> Vec<u8> {
-    use crate::codegen::shared::elf::ET_REL;
-    let mut out = write_elf_exec(layout, crate::codegen::shared::elf::EM_RISCV);
-    out[16..18].copy_from_slice(&ET_REL.to_le_bytes());
-    out
+    write_relocatable(layout, crate::codegen::shared::elf::EM_RISCV)
 }
 
 pub fn write_elf_relocatable_mips64(layout: &Layout) -> Vec<u8> {
-    use crate::codegen::shared::elf::ET_REL;
-    let mut out = write_elf_exec(layout, crate::codegen::shared::elf::EM_MIPS);
-    out[16..18].copy_from_slice(&ET_REL.to_le_bytes());
-    out
+    write_relocatable(layout, crate::codegen::shared::elf::EM_MIPS)
 }
 
 pub fn write_elf_relocatable_arm(layout: &Layout) -> Vec<u8> {
-    use crate::codegen::shared::elf::ET_REL;
-    let mut out = write_elf_exec(layout, crate::codegen::shared::elf::EM_ARM);
-    out[16..18].copy_from_slice(&ET_REL.to_le_bytes());
-    out
+    write_relocatable(layout, crate::codegen::shared::elf::EM_ARM)
 }

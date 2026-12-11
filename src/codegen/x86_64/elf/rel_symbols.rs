@@ -1066,11 +1066,29 @@ impl Codegen {
         // 必须存在。这里只为本 TU 里**真被 pending_code_rels 引用的自定义节**补
         // STT_SECTION：范围最小，不改变其余对象的符号表。
         {
-            let referenced_secs: std::collections::HashSet<&str> = self
+            let mut referenced_secs: std::collections::HashSet<String> = self
                 .pending_code_rels
                 .iter()
-                .map(|r| r.symbol.as_str())
+                .map(|r| r.symbol.clone())
                 .collect();
+            // `&&label` 数据槽的目标节（`-ffunction-sections` 下函数搬进
+            // `.text.<name>`）同样需要节符号：`emit_rel_relocations` 会把那条
+            // R_X86_64_64 的符号定到搬移后的节，名字就是这里的 sec.name。
+            for (_, label_name, _) in &self.pending_data_textlabel_rels {
+                let Some(&off) = self.labels.get(label_name) else {
+                    continue;
+                };
+                if let Some((_, _, sec_idx, _)) = self
+                    .custom_func_move_ranges
+                    .iter()
+                    .filter(|(s, sz, _, _)| off >= *s && off < *s + *sz)
+                    .min_by_key(|(_, sz, _, _)| *sz)
+                {
+                    if let Some(sec) = self.extra_sections.get(*sec_idx) {
+                        referenced_secs.insert(sec.name.clone());
+                    }
+                }
+            }
             let mut have: std::collections::HashSet<String> =
                 local_syms.iter().map(|s| s.name.clone()).collect();
             for (sec_idx, sec) in self.extra_sections.iter().enumerate() {

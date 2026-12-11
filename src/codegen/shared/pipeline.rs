@@ -330,6 +330,7 @@ mod tests {
             dwarf_version: 4,
             sanitizers: Default::default(),
             lto_enabled: false,
+            emit_lto_bitcode: false,
             function_sections: false,
             parallel_codegen: false,
             bounds_check: false,

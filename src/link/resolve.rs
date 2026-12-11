@@ -178,6 +178,10 @@ pub fn resolve_with_config(
     comdat_discarded: &HashSet<u32>,
 ) -> (Vec<ResolvedSymbol>, Vec<ResolveError>) {
     let mut candidates: HashMap<String, Candidate> = HashMap::new();
+    // 候选名的首次出现顺序。`HashMap` 的迭代序带随机种子，直接遍历会让
+    // `resolved`（进而 `.symtab` / `.rela.*` 的符号索引）逐次运行都不同，
+    // 破坏「同一输入产物字节确定」。这里显式记录，按输入顺序输出。
+    let mut candidate_order: Vec<String> = Vec::new();
     let mut errors = Vec::new();
     // 「这条未引用先留成 0，运行时由别人供」只在**真有人来供**时成立：产物带
     // PT_INTERP（动态加载器按 DT_NEEDED 填 GOT/PLT）或 `-r`（未定义本来就该留给
@@ -218,6 +222,9 @@ pub fn resolve_with_config(
         if sym.section != 0 && !sym.is_common && comdat_discarded.contains(&sym.section) {
             continue;
         }
+        if !candidates.contains_key(&sym.name) {
+            candidate_order.push(sym.name.clone());
+        }
         let cand = candidates
             .entry(sym.name.clone())
             .or_insert_with(Candidate::new);
@@ -249,7 +256,8 @@ pub fn resolve_with_config(
         .cloned()
         .collect();
 
-    for (name, cand) in candidates.iter() {
+    for name in &candidate_order {
+        let cand = &candidates[name];
         let chosen = if !cand.strong.is_empty() {
             if cand.strong.len() > 1 {
                 // 多个强定义: 检查是否都是 tentative definition (未初始化, value=0)
@@ -292,20 +300,25 @@ pub fn resolve_with_config(
                 .copied()
                 .unwrap_or(cand.weak[0])
         } else {
-            // 无强/弱定义，只有未定义引用
-            // 1. 允许列表中的未定义符号 → 保留为 undefined
-            // 2. 弱未定义引用 → 解析为 0 (NULL)，不报错
-            // 3. 强未定义引用且不在允许列表 → 报错
-            // 2026-10-30 发现：**隐式未定义允许列表只对动态输出有效**。`is_implicit_undef`
-            // 里那些名字的存在理由写在其定义处——「运行时由 libc 提供」（PIE / Shared 确实有
-            // PT_INTERP + DT_NEEDED）；静态 ET_EXEC 什么都没有，把 `printf` 绑到地址 0 必然
-            // 产出坏二进制（实测：一个 target_clones + printf 的夹具用 `-fbuiltin-linker`
-            // 「链成功」，跑起来是 SIGSEGV(rc=139)，而同一夹具 gcc 链的版本输出 21）。
-            // 以前这个硬错是**幽灵 UND 条目替它报的**（不在名单里的 libc 名字如
-            // `getc_unlocked`/`asprintf` 会先撞进来报错），所以下面这条判据长期被遮蔽；
-            // 去掉幽灵条目时它就直接变成静默坏产物。修的是这里，而不是把幽灵留着。
+            // 无强/弱定义，只有未定义引用。
+            //
+            // ET_REL（`-r`）是**中间产物**，语义与 `ld -r` 相同：未定义符号不报错，
+            // 原样留在 `.symtab` 里（`st_shndx = SHN_UNDEF`），由下一次链接去满足。
+            // 实测 `ld -r` 对 `printf`/`putchar` 这类名字直接产出
+            // `NOTYPE GLOBAL UND` 条目并保留对应 `.rela.text`。
+            //
+            // 以前这里只放行一张硬编码白名单（`is_loader_supplied_undef`），于是
+            // `dcc -r -flto lua/*.c` 因为 `stdin`/`fclose`/`__errno_location` 报 85 个
+            // E0302，而宿主 `ld -r` 对同一组输入成功。判据不该是「名字在不在名单里」
+            // （libc 名字是开放集合），而是「这条路径的产物会不会交给后续链接」。
+            //
+            // 其余形态保持原判据：静态 ET_EXEC 里把 `printf` 解成地址 0 是发一颗
+            // 必炸的雷（实测 `-fbuiltin-linker` + printf ⇒ rc=139），所以只有带
+            // PT_INTERP 的动态产物与 `-r` 才能放行。
+            let undef_ok_for_kind = matches!(cfg.output_kind, OutputKind::Relocatable);
             let implicit_undef_ok = matches!(cfg.output_kind, OutputKind::PIE | OutputKind::Shared);
-            if extra_undef_allowed.iter().any(|n| *n == name)
+            if undef_ok_for_kind
+                || extra_undef_allowed.iter().any(|n| *n == name)
                 || (implicit_undef_ok && is_implicit_undef(name))
                 || (loader_can_supply && is_loader_supplied_undef(name))
             {

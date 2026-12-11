@@ -58,6 +58,9 @@ pub const SHT_INIT_ARRAY: u32 = 14;
 pub const SHT_FINI_ARRAY: u32 = 15;
 pub const SHT_PREINIT_ARRAY: u32 = 16;
 pub const SHT_GROUP: u32 = 17;
+/// `.gnu.hash` 的节类型（SHT_LOOS + 0x6ffffff6，GNU 扩展）。
+/// 写成标准值，别再用占位数字：节头类型错会让 readelf/nm/objcopy 认不出该节。
+pub const SHT_GNU_HASH: u32 = 0x6fff_fff6;
 /// 目标相关属性段 (build attributes)。取值来自各自 psABI, 不是 gABI 通用值:
 /// ld 靠它们做 target specific data 合并, 缺段/字段不符会直接
 /// "failed to merge target specific data"。

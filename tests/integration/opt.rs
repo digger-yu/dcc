@@ -444,6 +444,9 @@ fn always_inline_o0_run_returns_zero() {
 }
 
 /// 跨 TU LTO 链接后 dead static 函数从合并 .o 剔除
+///
+/// 位码只在 `-r` 里发射（`-c -flto` 不再带 `.dcc.lto`），所以这里直接把
+/// 源码交给 `-r`，让「编译 → WPA → LTRANS → 合并」一次完成。
 #[test]
 #[cfg(unix)]
 fn lto_link_strips_unreferenced_static() {
@@ -451,8 +454,6 @@ fn lto_link_strips_unreferenced_static() {
     let pid = std::process::id();
     let a_src = dir.join(format!("dcc-lto-dead-a-{pid}.c"));
     let b_src = dir.join(format!("dcc-lto-dead-b-{pid}.c"));
-    let a_o = dir.join(format!("dcc-lto-dead-a-{pid}.o"));
-    let b_o = dir.join(format!("dcc-lto-dead-b-{pid}.o"));
     let out_o = dir.join(format!("dcc-lto-dead-merged-{pid}.o"));
     fs::write(
         &a_src,
@@ -467,20 +468,11 @@ fn lto_link_strips_unreferenced_static() {
     )
     .unwrap();
     let dcc = env!("CARGO_BIN_EXE_dcc");
-    for (src, obj) in [(&a_src, &a_o), (&b_src, &b_o)] {
-        let out = Command::new(dcc)
-            .args(["-flto", "-c", "-o"])
-            .arg(obj)
-            .arg(src)
-            .output()
-            .expect("compile");
-        assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
-    }
     let link = Command::new(dcc)
         .args(["-r", "-flto", "-o"])
         .arg(&out_o)
-        .arg(&a_o)
-        .arg(&b_o)
+        .arg(&a_src)
+        .arg(&b_src)
         .output()
         .expect("link");
     assert!(link.status.success(), "link: {}", String::from_utf8_lossy(&link.stderr));
@@ -492,11 +484,226 @@ fn lto_link_strips_unreferenced_static() {
     let symtab = String::from_utf8_lossy(&readelf.stdout);
     let _ = fs::remove_file(&a_src);
     let _ = fs::remove_file(&b_src);
-    let _ = fs::remove_file(&a_o);
-    let _ = fs::remove_file(&b_o);
     let _ = fs::remove_file(&out_o);
     assert!(symtab.contains("exported"), "exported must survive link: {symtab}");
     assert!(!symtab.contains("dead_fn"), "dead_fn should be stripped: {symtab}");
+}
+
+/// `-r` 是 ET_REL 中间产物，语义同宿主 `ld -r`：未定义符号（`printf`）必须留在
+/// `.symtab` 里（`SHN_UNDEF`），由下一次链接满足。此前 resolve 阶段按内置链接器
+/// 的白名单拒绝，`-r -flto` 在跑到 LTO 之前就堆 E0302。
+#[test]
+#[cfg(unix)]
+fn relocatable_link_keeps_undefined_symbol_like_ld_r() {
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let src = dir.join(format!("dcc-rel-undef-{pid}.c"));
+    let obj = dir.join(format!("dcc-rel-undef-{pid}.o"));
+    fs::write(&src, "#include <stdio.h>\nint f(void) { return printf(\"x\\n\"); }\n")
+        .expect("write src");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-r", "-O2", "-o"])
+        .arg(&obj)
+        .arg(&src)
+        .output()
+        .expect("run dcc -r");
+    let _ = fs::remove_file(&src);
+    assert!(
+        out.status.success(),
+        "-r 必须像 ld -r 一样保留未定义符号，不得报 E0302：{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let symtab = Command::new("readelf")
+        .args(["-sW"])
+        .arg(&obj)
+        .output()
+        .expect("readelf -sW");
+    let _ = fs::remove_file(&obj);
+    let symtab = String::from_utf8_lossy(&symtab.stdout);
+    let printf_line = symtab
+        .lines()
+        .find(|l| l.ends_with(" printf"))
+        .unwrap_or_else(|| panic!("printf 未留在 .symtab：\n{symtab}"));
+    assert!(
+        printf_line.contains(" UND "),
+        "-r 产物里 printf 应是 UND（由后续链接满足），实际：{printf_line}"
+    );
+}
+
+/// `-flto` 默认开 `-ffunction-sections`：函数搬进 `.text.<name>`，原 `.text` 换成
+/// 0x90 垫。取址的 static 函数（函数指针表项）如果仍按 `.text + 偏移` 发重定位，
+/// 表项就指向 NOP 垫。Lua `luaV_execute` 的 computed-goto 分发表是真实受害者。
+#[test]
+#[cfg(unix)]
+fn flto_address_taken_static_function_stays_executable() {
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let src = dir.join(format!("dcc-fs-fnptr-{pid}.c"));
+    let obj = dir.join(format!("dcc-fs-fnptr-{pid}.o"));
+    let exe = dir.join(format!("dcc-fs-fnptr-{pid}"));
+    fs::write(
+        &src,
+        r#"
+#include <stdio.h>
+#include <string.h>
+static int say(void) { return 42; }
+static int other(void) { return 7; }
+struct Reg { const char *name; int (*fn)(void); };
+static const struct Reg regs[] = { {"say", say}, {"other", other}, {NULL, NULL} };
+int lookup(const char *want) {
+    for (const struct Reg *r = regs; r->name; r++)
+        if (!strcmp(r->name, want)) return r->fn();
+    return -1;
+}
+int main(void) { printf("%d %d %d\n", lookup("say"), lookup("other"), lookup("nope")); return 0; }
+"#,
+    )
+    .expect("write src");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-c", "-flto", "-O2", "-o"])
+        .arg(&obj)
+        .arg(&src)
+        .output()
+        .expect("run dcc -c -flto");
+    let _ = fs::remove_file(&src);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let link = Command::new("gcc")
+        .args(["-no-pie", "-o"])
+        .arg(&exe)
+        .arg(&obj)
+        .output()
+        .expect("gcc");
+    let _ = fs::remove_file(&obj);
+    assert!(link.status.success(), "link: {}", String::from_utf8_lossy(&link.stderr));
+    let run = Command::new(&exe).output().expect("run exe");
+    let _ = fs::remove_file(&exe);
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "42 7 -1\n",
+        "取址的 static 函数必须仍指向真实代码；stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+/// `-r -flto` 的 WPA 只看直接 call 边：地址被取出（只出现在数据槽/函数指针表）
+/// 的 static 函数没有入边，曾被判 dead 连节带符号一起剥掉，数据槽指针就指向
+/// 已删除的节。Lua 的 `luaL_Reg` 注册表（`type`/`print`/`string.format`）踩的
+/// 就是这一格。
+#[test]
+#[cfg(unix)]
+fn r_flto_keeps_address_taken_static_alive() {
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let src = dir.join(format!("dcc-rlto-fnptr-{pid}.c"));
+    let obj = dir.join(format!("dcc-rlto-fnptr-{pid}.o"));
+    let exe = dir.join(format!("dcc-rlto-fnptr-{pid}"));
+    fs::write(
+        &src,
+        "#include <stdio.h>\n\
+         static int a(void) { return 3; }\n\
+         static int b(void) { return 5; }\n\
+         static int (*tab[])(void) = { a, b };\n\
+         int main(void) { printf(\"%d\\n\", tab[0]() + tab[1]()); return 0; }\n",
+    )
+    .expect("write src");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-r", "-flto", "-O2", "-o"])
+        .arg(&obj)
+        .arg(&src)
+        .output()
+        .expect("run dcc -r -flto");
+    let _ = fs::remove_file(&src);
+    assert!(out.status.success(), "merge: {}", String::from_utf8_lossy(&out.stderr));
+    let symtab = Command::new("readelf")
+        .args(["-sW"])
+        .arg(&obj)
+        .output()
+        .expect("readelf");
+    let symtab = String::from_utf8_lossy(&symtab.stdout);
+    for name in [" a", " b"] {
+        assert!(
+            symtab
+                .lines()
+                .any(|l| l.ends_with(name) && l.contains("FUNC")),
+            "地址被取出的 static 函数{name} 被判 dead 剥掉了：\n{symtab}"
+        );
+    }
+    let link = Command::new("gcc")
+        .args(["-no-pie", "-o"])
+        .arg(&exe)
+        .arg(&obj)
+        .output()
+        .expect("gcc");
+    let _ = fs::remove_file(&obj);
+    assert!(link.status.success(), "link: {}", String::from_utf8_lossy(&link.stderr));
+    let run = Command::new(&exe).output().expect("run exe");
+    let _ = fs::remove_file(&exe);
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "8\n",
+        "函数指针表必须仍能调到真实代码；stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+/// 位码反序列化：`ExprLiteral::Str` 的载荷（tag=2 + 长度 + 字节）必须被消费。
+/// 漏掉这一支会让 `cur` 停在长度字段，把字符串字节当子节点数读，最终按天文
+/// 数字 `with_capacity`（E1137 / D321）。强制走全量路径（`DCC_LTO_LAZY=0`），
+/// 把两个模块合并后链接运行，确认字符串字面量一路活着。
+#[test]
+#[cfg(unix)]
+fn r_flto_full_decode_handles_string_literals_without_oom() {
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let a_src = dir.join(format!("dcc-rlto-str-a-{pid}.c"));
+    let b_src = dir.join(format!("dcc-rlto-str-b-{pid}.c"));
+    let obj = dir.join(format!("dcc-rlto-str-{pid}.o"));
+    let exe = dir.join(format!("dcc-rlto-str-{pid}"));
+    fs::write(
+        &a_src,
+        "#include <stdio.h>\nextern int helper(int);\n\
+         int main(void) { printf(\"module-a-string %d\\n\", helper(5)); return 0; }\n",
+    )
+    .expect("write a");
+    fs::write(
+        &b_src,
+        "#include <stdio.h>\n\
+         static const char *s = \"module-b-string\";\n\
+         int helper(int x) { printf(\"%s\\n\", s); return x * 2; }\n",
+    )
+    .expect("write b");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-r", "-flto", "-O2", "-o"])
+        .arg(&obj)
+        .arg(&a_src)
+        .arg(&b_src)
+        .env("DCC_LTO_LAZY", "0")
+        .output()
+        .expect("run dcc -r -flto");
+    let _ = fs::remove_file(&a_src);
+    let _ = fs::remove_file(&b_src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "含字符串字面量的多模块 -r -flto 必须能完成全量反序列化：{stderr}"
+    );
+    assert!(!stderr.contains("E1137"), "不得再 OOM：{stderr}");
+    let link = Command::new("gcc")
+        .args(["-no-pie", "-o"])
+        .arg(&exe)
+        .arg(&obj)
+        .output()
+        .expect("gcc");
+    let _ = fs::remove_file(&obj);
+    assert!(link.status.success(), "link: {}", String::from_utf8_lossy(&link.stderr));
+    let run = Command::new(&exe).output().expect("run exe");
+    let _ = fs::remove_file(&exe);
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "module-b-string\nmodule-a-string 10\n",
+        "字符串字面量必须原样存活；stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
 }
 
 // SSA IR + 优化 pass (DCE / SR / SCCP / TCO / ...)
@@ -1375,34 +1582,53 @@ int compute(int n) { return square(n); }
     let _ = fs::remove_file(&obj_path);
 }
 
+/// 位码节只随 `-r` 合并发射，`-c -flto` 只带轻量 `.llvm.lto` 摘要。
+///
+/// 理由：`.dcc.lto` 的 DBC 位码实测约为 `.text` 的 5 倍，而唯一消费者是
+/// `-r` 合并；`-c` 产物若只用于最终链接，带位码纯属体积浪费。
 #[test]
-fn lto_bitcode_section_present_in_object() {
+fn lto_bitcode_section_only_in_relocatable_merge() {
     let dir = std::env::temp_dir();
     let src = dir.join(format!("dcc-lto-sec-{}.c", std::process::id()));
     let obj = dir.join(format!("dcc-lto-sec-{}.o", std::process::id()));
+    let merged = dir.join(format!("dcc-lto-sec-merged-{}.o", std::process::id()));
     fs::write(&src, "int main(void) { return 0; }\n").expect("write src");
-    let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    let output = Command::new(dcc)
         .args(["-c", "-flto", "-o"])
         .arg(&obj)
         .arg(&src)
         .output()
         .expect("run dcc -flto");
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
-    // Verify .dcc.lto section exists in the object file
     let obj_bytes = fs::read(&obj).expect("read obj");
-    let _obj_str = String::from_utf8_lossy(&obj_bytes);
-    // ELF sections names are stored as strings in the section header string table
-    // We can check if ".dcc.lto" appears in the raw bytes
     let has_dcc_lto = obj_bytes
         .windows(8)
-        .any(|w| w == b".dcc.lto\0" || w == b".dcc.lto");
+        .any(|w| w == b".dcc.lto" || w == b".dcc.lto\0");
     let has_llvm_lto = obj_bytes
         .windows(10)
-        .any(|w| w == b".llvm.lto\0" || w == b".llvm.lto");
+        .any(|w| w == b".llvm.lto" || w == b".llvm.lto\0");
+    assert!(!has_dcc_lto, "-c -flto 不该再发射 .dcc.lto（只有 -r 合并消费它）");
+    assert!(has_llvm_lto, "object should contain .llvm.lto summary");
+
+    // `-r` 合并（直接吃源码）才带位码。
+    let merge = Command::new(dcc)
+        .args(["-r", "-flto", "-o"])
+        .arg(&merged)
+        .arg(&src)
+        .output()
+        .expect("run dcc -r -flto");
+    assert!(merge.status.success(), "merge: {}", String::from_utf8_lossy(&merge.stderr));
+    let merged_bytes = fs::read(&merged).expect("read merged");
     let _ = fs::remove_file(&src);
     let _ = fs::remove_file(&obj);
-    assert!(has_dcc_lto, "object should contain .dcc.lto section");
-    assert!(has_llvm_lto, "object should contain .llvm.lto section");
+    let _ = fs::remove_file(&merged);
+    assert!(
+        merged_bytes
+            .windows(8)
+            .any(|w| w == b".dcc.lto" || w == b".dcc.lto\0"),
+        "-r 合并产物应携带 .dcc.lto 位码"
+    );
 }
 
 #[test]
@@ -1410,28 +1636,42 @@ fn lto_bitcode_verbose_output_shows_section_sizes() {
     let dir = std::env::temp_dir();
     let src = dir.join(format!("dcc-lto-v-{}.c", std::process::id()));
     let obj = dir.join(format!("dcc-lto-v-{}.o", std::process::id()));
+    let merged = dir.join(format!("dcc-lto-v-merged-{}.o", std::process::id()));
     fs::write(
         &src,
         "static int helper(void) { return 42; }\nint main(void) { return helper(); }\n",
     )
     .expect("write src");
-    let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    // `-c` 只报 `.llvm.lto`（位码节不发）。
+    let compile = Command::new(dcc)
         .args(["-c", "-flto", "-v", "-o"])
         .arg(&obj)
         .arg(&src)
-        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
         .expect("run dcc -flto -v");
+    assert!(compile.status.success(), "stderr: {}", String::from_utf8_lossy(&compile.stderr));
+    let c_stderr = String::from_utf8_lossy(&compile.stderr);
+    assert!(!c_stderr.contains(".dcc.lto"), "-c -flto 不该报 .dcc.lto 节，got: {c_stderr}");
+    assert!(
+        c_stderr.contains(".llvm.lto") && c_stderr.contains("bytes"),
+        "verbose should show .llvm.lto section size, got: {c_stderr}"
+    );
+
+    // `-r` 合并才报 `.dcc.lto`。
+    let merge = Command::new(dcc)
+        .args(["-r", "-flto", "-v", "-o"])
+        .arg(&merged)
+        .arg(&src)
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run dcc -r -flto -v");
     let _ = fs::remove_file(&src);
     let _ = fs::remove_file(&obj);
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains(".dcc.lto") && stderr.contains("bytes"),
-        "verbose should show .dcc.lto section size, got: {}",
-        stderr
-    );
+    let _ = fs::remove_file(&merged);
+    assert!(merge.status.success(), "stderr: {}", String::from_utf8_lossy(&merge.stderr));
+    let stderr = String::from_utf8_lossy(&merge.stderr);
     assert!(
         stderr.contains(".llvm.lto") && stderr.contains("bytes"),
         "verbose should show .llvm.lto section size, got: {}",
@@ -1482,38 +1722,99 @@ fn flto_relocatable_link_merges_section() {
     let pid = std::process::id();
     let a_src = dir.join(format!("dcc-lto-a-{pid}.c"));
     let b_src = dir.join(format!("dcc-lto-b-{pid}.c"));
-    let a_o = dir.join(format!("dcc-lto-a-{pid}.o"));
-    let b_o = dir.join(format!("dcc-lto-b-{pid}.o"));
     let out_o = dir.join(format!("dcc-lto-merged-{pid}.o"));
     fs::write(&a_src, "int foo(void) { return 1; }\n").unwrap();
     fs::write(&b_src, "int bar(void) { return 2; }\n").unwrap();
     let dcc = env!("CARGO_BIN_EXE_dcc");
-    for (src, obj) in [(&a_src, &a_o), (&b_src, &b_o)] {
-        let out = Command::new(dcc)
-            .args(["-flto", "-c", "-o"])
-            .arg(obj)
-            .arg(src)
-            .output()
-            .expect("compile lto object");
-        assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
-    }
+    // 位码只由 `-r` 发射，所以直接吃源码，合并产物应同时带位码与摘要。
     let link = Command::new(dcc)
         .args(["-r", "-flto", "-o"])
         .arg(&out_o)
-        .arg(&a_o)
-        .arg(&b_o)
+        .arg(&a_src)
+        .arg(&b_src)
         .output()
-        .expect("link lto objects");
+        .expect("link lto sources");
     let merged = fs::read(&out_o).unwrap_or_default();
     let _ = fs::remove_file(&a_src);
     let _ = fs::remove_file(&b_src);
-    let _ = fs::remove_file(&a_o);
-    let _ = fs::remove_file(&b_o);
     let _ = fs::remove_file(&out_o);
     assert!(link.status.success(), "link: {}", String::from_utf8_lossy(&link.stderr));
     assert!(
         String::from_utf8_lossy(&merged).contains(".llvm.lto"),
         "linked object missing merged .llvm.lto"
+    );
+    assert!(
+        String::from_utf8_lossy(&merged).contains(".dcc.lto"),
+        "linked object missing merged .dcc.lto bitcode"
+    );
+}
+
+/// `-r -flto` 的合并对象必须能再次链接并运行。
+///
+/// 旧实现把 ET_REL 当成最终产物处理：合成 `_start`（`call main` 的 rel32
+/// 按临时节序写死）、就地应用所有重定位、符号 `st_value` 写绝对 vaddr。
+/// 合并对象再被链接时 `.text*` 相对距离一变，入口与跨 TU 调用全部跳飞
+/// （实测 SIGSEGV）。判据：合并对象不得带 `_start`、必须保留
+/// `.rela.*`，最终链接并运行返回 0。
+#[test]
+#[cfg(unix)]
+fn r_lto_merged_object_is_linkable_and_runs() {
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let a_src = dir.join(format!("dcc-r-lto-a-{pid}.c"));
+    let b_src = dir.join(format!("dcc-r-lto-b-{pid}.c"));
+    let m_src = dir.join(format!("dcc-r-lto-m-{pid}.c"));
+    let merged_o = dir.join(format!("dcc-r-lto-merged-{pid}.o"));
+    let exe = dir.join(format!("dcc-r-lto-{pid}"));
+    fs::write(&a_src, "int g2(int);\nint g1(int x){return g2(x)+1;}\n").unwrap();
+    fs::write(&b_src, "int g2(int x){return x*2;}\n").unwrap();
+    fs::write(&m_src, "int g1(int);\nint main(void){return g1(3)==7?0:1;}\n").unwrap();
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    // 源码直接交给 `-r`：位码只在这里发射，WPA/LTRANS 也在这里跑。
+    let merge = Command::new(dcc)
+        .args(["-O2", "-r", "-flto", "-o"])
+        .arg(&merged_o)
+        .arg(&a_src)
+        .arg(&b_src)
+        .arg(&m_src)
+        .output()
+        .expect("run dcc -r -flto");
+    assert!(merge.status.success(), "merge: {}", String::from_utf8_lossy(&merge.stderr));
+
+    let syms = Command::new("readelf")
+        .args(["-s"])
+        .arg(&merged_o)
+        .output()
+        .expect("readelf -s");
+    let symtab = String::from_utf8_lossy(&syms.stdout);
+    assert!(!symtab.contains(" _start"), "`-r` 是 ET_REL，不应合成 `_start`:\n{symtab}");
+    let rel = Command::new("readelf")
+        .args(["-r"])
+        .arg(&merged_o)
+        .output()
+        .expect("readelf -r");
+    let relas = String::from_utf8_lossy(&rel.stdout);
+    assert!(
+        relas.contains("R_X86_64_PLT32"),
+        "合并对象必须保留跨 TU 重定位（不能就地应用）:\n{relas}"
+    );
+
+    let link = Command::new(dcc)
+        .args(["-fbuiltin-linker", "-o"])
+        .arg(&exe)
+        .arg(&merged_o)
+        .output()
+        .expect("relink merged object");
+    assert!(link.status.success(), "relink: {}", String::from_utf8_lossy(&link.stderr));
+    let (code, _stdout, stderr) = crate::harness::run_exe_bounded(&exe);
+    for p in [&a_src, &b_src, &m_src, &merged_o, &exe] {
+        let _ = fs::remove_file(p);
+    }
+    assert_eq!(
+        code,
+        0,
+        "合并对象链接后的程序应返回 0，实际 {code}\nstderr: {}",
+        String::from_utf8_lossy(&stderr)
     );
 }
 
