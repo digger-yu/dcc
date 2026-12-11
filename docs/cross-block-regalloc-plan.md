@@ -785,5 +785,40 @@ gcc 只有 25 607 条栈槽读）。帧访问最密的函数里，`sqlite3VdbeEx
 短路造块做完，上面这 46 个函数的产物也不会自动变小。`#19` 不立项，`DCC_LAZY_PROBE`
 保留为默认关闭的诊断窗口（开关不设时产物逐字节相同）。
 
+### 15.4 xmm 家的收益上界（浮点负载 6.12%，本轮不立项）
+
+`bindable_ty` 拒掉 `float`/`double`，所以浮点局部永远是帧槽。人工写的浮点循环
+（`fl.lua`：300 万次 `s = s + t*1.5 + i*0.25`），callgrind 指令级：
+
+| | dcc | gcc -O2 | 备注 |
+|---|---:|---:|---|
+| 全程序 Ir | 1 470.6 M | 693.3 M | 2.10× |
+| xmm 与帧槽之间的读写 | **90.0 M（6.12%）** | **0** | gcc 的 double 全程在寄存器 |
+| GPR 与帧槽之间的读写 | 312.2 M（21.23%） | 9.0 M（1.30%） | §15.2 同一缺口 |
+| `mulsd`+`addsd`+`cvtsi2sd` | 18.0 M（1.22%） | 18.0 M（2.60%） | 算术本身两侧相同 |
+
+基础设施其实已经有一半：`Location::Reg(RegId{bank: RegBank::Simd})` 是既有的值模型，
+`LocMap::bind`/`fold_by_base` 与对应用例都按 bank 区分（`ssa/location.rs` 的
+`reg_numbers_are_per_bank`），后端也有完整的 `SimdMov`/`SimdArith` 编码器。
+
+真正的缺口是四处，而且每一处都要逐消费点过一遍：
+
+1. `regalloc::bindable_ty` 需要接受 `Float`/`Double`（并以 bank 选池：GPR 池与 xmm 池
+   不能混号，`pool_reg_name` 只认 GPR 名）；
+2. `apply_bindings` 的放行分支（现在 `r.bank == Gp && pool_reg_name(...).is_some()`）
+   要把 Simd 家交付到 `VarDecl::home`；
+3. 发射端所有「读/写一个家」的路径要按 bank 发 `movsd`（标识符读写、复合赋值、自增、
+   成员/下标基址、`&x` 取址——取址的 double 不能绑，与 GPR 同一条 `address-escaped` 判据）；
+4. SysV 的 xmm0–15 **全是 caller-saved**，所以跨 call 的 xmm 家必须进
+   `persist/restore` 窗口；可行做法是复用 GPR 延伸池那条「只发给不跨 call 的值」
+   （`cross_bases`），使窗口在浮点路径上零开销。
+
+收益面判断：6.12% 只出现在浮点密集负载上；`sqlite3.o` 全部浮点指令 0.73%、其中帧访问
+0.22%，内核与 Lua 解释器都不到 1%。而高风险点（bank 化的读写路径漏一处就是静默错值）
+落在所有函数上。**本轮不做**；若将来要做，正确顺序是先把第 3 步的读写路径按 bank
+收口成一个入口（现在分散在 `emit/expr/*`、`mem/access.rs`、`func_setup.rs` 多处），
+再打开第 1 步。
+
+
 
 
