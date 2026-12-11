@@ -985,6 +985,76 @@ ccache 的 direct mode / distcc 把预处理产物反查回源文件，靠的是
 所以 `.i` 的 DWARF 仍写 `orig.i:<输出行>` 而不是 `orig.c:3`。这是**存量**缺口
 （`.c` + 头文件宏展开时也一样），不属于本轮；诊断侧已经正确。
 
+### 9.11 扫描密集型基线与「前置扫描融合」判决（2026-12-11）
+
+**为什么要这份读数**：`forward_memory_values` 对每棵函数体先跑一串只收事实的
+前置扫描（`#scan_*`；`opt.rs` 的注释沿用「八趟」，代码实际有 9 个 span），
+再进入真正改写的 `#fwd`。把这些扫描融成一趟是「纯开销」里最直观的候选，但先要知道
+它们在当前语料上占多少，否则会重复 L1 内联预算那种「做了个不 bind 的旋钮」。
+上一轮只有夹具级读数，缺内核尺度。
+
+**输入一：合成 TU** `tests/bench/scan_dense.c`（本次新增，不参与 fixture 门禁）
+
+- 64 个 `fN` 函数，每函数 48 个局部 + 一条 48 项求和；64 个 `int` 全局、64 个
+  `static const`（喂 `#setup` 的常量求值）；
+- 函数间调用（`chain_all`）、`__asm__ volatile`、取址、`goto`/label、`cleanup`
+  属性各一，分别落在 `scan_callx` / `scan_copyfacts` / `asm_mentioned` /
+  `addr_taken` / `scan_goto` / `scan_cleanup` 的判据上（后两族函数会被提前
+  `continue`，正好量出「被拒函数也付扫描钱」的部分）。
+
+```bash
+DCC_PASS_STATS=1 target/release/dcc -O2 -c tests/bench/scan_dense.c -o /tmp/sd.o 2>&1 \
+  | grep '^PASSSTAT|pass=forward_memory_values'
+```
+
+同二进制 3 次取中位数；`ms` 只作同进程内相对比较，不作墙钟结论。
+
+| 阶段（合成 TU，-O2，3 次中位数） | ms | 占 pass 总时长 |
+|---|---:|---:|
+| pass 总时长 | 377.7 | 100% |
+| `forward_memory_values`（含子阶段） | 12.8 | 3.4% |
+| ├ 前置扫描合计（9 个 `#scan_*`） | 2.9 | 0.78% |
+| │ ├ `scan_decls` | 1.38 | 0.37% |
+| │ ├ `scan_storage` | 0.90 | 0.24% |
+| │ ├ `scan_copyfacts` / `scan_rt` | 0.19 / 0.19 | 0.05% / 0.05% |
+| │ └ 其余五趟（cleanup/nested/callx/volatile/goto） | 0.29 | 0.08% |
+| ├ `#pf_params`（每函数前导记账） | 2.11 | 0.56% |
+| ├ `#fwd`（真正改写） | 5.33 | 1.41% |
+| └ `#setup`（模块级名字/常量收集） | 1.83 | 0.48% |
+
+`-O1` 同形：pass 总 223.5 ms，fmv 15.4 ms（6.9%），前置扫描 3.2 ms（1.4%），
+`#pf_params` 2.3 ms。`-O1` 分母小，占比自然抬高；融合上限仍按绝对 ms 看。
+
+**输入二：内核 TU（6 个，-O2）**
+
+```bash
+for f in kernel/sched/fair kernel/sched/core fs/open mm/memory mm/page_alloc net/core/dev; do
+  DCC_PASS_STATS=1 target/release/dcc -std=gnu11 -fpermissive -O2 \
+    -c /root/build-7.1-all/$f.i -o /tmp/pf.o 2>&1 | grep '^PASSSTAT'
+done
+```
+
+| TU | pass 总 ms | fmv ms（占比） | 前置扫描 ms（占比） | `#pf_params` ms（占比） | `#setup` ms（占比） |
+|---|---:|---:|---:|---:|---:|
+| sched/fair | 11722 | 136.5（1.16%） | 59.3（0.51%） | 63.3（0.54%） | 17.0（0.15%） |
+| sched/core | 12351 | 434.0（3.51%） | 94.6（0.77%） | 91.3（0.74%） | 236.1（1.91%） |
+| fs/open | 2996 | 41.2（1.38%） | 5.6（0.19%） | 15.5（0.52%） | 10.2（0.34%） |
+| mm/memory | 18639 | 193.5（1.04%） | 88.7（0.48%） | 92.8（0.50%） | 24.0（0.13%） |
+| mm/page_alloc | 10859 | 277.5（2.56%） | 76.8（0.71%） | 73.4（0.68%） | 146.7（1.35%） |
+| net/core/dev | 16336 | 178.0（1.09%） | 65.4（0.40%） | 62.9（0.38%） | 21.0（0.13%） |
+
+**判决：不把前置扫描融成一趟（#14 关闭为负结果）**
+
+- 上限 = 扫描合计 − 一趟的成本。合成 TU 上 ≈ 2.6 ms / 377.7 ms = **0.7%**；
+  内核上 **0.2–0.8%**。低于 §9.4 里 5 reps 的墙钟波动（4.39–4.52 s，≈±1.5%），
+  做出来也拿不到可归因的墙钟改善。
+- 代价：这些扫描现在各有 `DCC_PASS_STATS` 子阶段和 debug 等价断言
+  （`FwdSeparateFacts` 逐字段对拍）兜着；融成单趟要么丢掉这份可核对性，要么让
+  「单趟 vs 旧八趟」两份实现并存，维护面反而变大。
+- 更值得动的两处（本轮不改，记账）：`#pf_params` 每函数 63–93 ms（内核
+  0.4–0.7%），`#setup` 最多 236 ms（`core.i` 1.9%，主项是逐 `static const` 的
+  `const_eval`）。两者都在扫描之外，融合碰不到；若继续做 fmv，应从这里入手。
+
 
 ---
 
