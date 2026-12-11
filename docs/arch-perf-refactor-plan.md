@@ -1275,6 +1275,43 @@ peephole 与 blockopt 随档位派生：`O0→0`、`O1→1`、`O2→3`、`O3→3
 `tests/fixtures/g10_*.sha256` 两个夹具重录，差异只有 `add $imm` 折入 disp、
 `mov %rax` 往返消失和 `mov $0x0` 常量语句消失；五个 g10 夹具的运行输出与 gcc 逐字节一致。
 
+### 10.6 store 侧复用求值基址（2026-12-11）
+
+§10.5 只覆盖 load：写内存仍先物化地址、押栈、再搬进 `%rcx`。最后一段是让
+`p[i] = v` / `p->f = v` 直接写 `[home+disp]`，右值求值完一条 store 落地。开关
+`DCC_DEST_STORE`（默认开，`=0` 退回旧路径且产物逐字节不变）：
+
+| 形态 | 命中条件 | 发射 |
+| --- | --- | --- |
+| 元素 store | 非位域、无段前缀、基址为 `Ident` 且住在 callee-saved 家 | `mov [home+disp], src` |
+| 成员 store | `is_arrow`、非位域、非 SSO、非 VLA、无段前缀、基址为 `Ident` | `mov [home+field_off], src` |
+
+基址家只收 `rbx/r12/r14/r15`：右值先求值、后写内存，`r8/r9` 是 caller-saved，
+右值里的调用会踩掉它。位域是 RMW 掩码、SSO 要大端翻转、VM struct 偏移运行时算，
+三类都让回旧路径。读数（同一 `dcc -O2`）：
+
+| 对象 | 全关 | load 侧 | + store 侧 | store 增量 |
+| --- | --- | --- | --- | --- |
+| `sqlite3.c` `.text` 指令数 | 385555 | 382643 | 380804 | −1839（−0.5%） |
+| `lvm.c` `.text` 指令数 | 12492 | 12214 | 12202 | −12 |
+| Lua `fib(28)` callgrind Ir | 500,272,887 | 485,379,266 | 481,262,734 | −0.85% |
+
+墙钟无回退：Lua `fib(35)` 7 轮交错中位约 −1%，SQLite speedtest1 5 轮交错中位略快。
+`speedtest1 --verify`（`main,cte,orm,fp`）哈希仍 `65386787 199446be…`；Lua 功能输出
+与全关版逐字节一致。`g10_snapshot_baseline` 与 `disasm_snapshot` 均通过，说明
+store 侧未造成快照/基线漂移，无需重录。
+
+同批试过并**按无收益回退**的两条（读数留档，避免重走）：
+
+| 假设 | 读数 | 结论 |
+| --- | --- | --- |
+| 嵌套描述符常量折叠（`ExprAddr` 链折成 `home+Σoff`） | `sqlite3.c` 380804→380804，`lvm.c` 12202→12202 | 零收益，回退 |
+| `DCC_DEST_SIB`：单个运行时下标 + stride∈{1,2,4,8} 直接 `[home+rcx*stride+disp]` | `sqlite3.c` 380804→380775（−29，0.008%），`-O0` 339631 不变 | 无收益，回退；连带删除 `mov_rm_mem_sib_disp` 等发射辅助 |
+
+运行时下标若还要再做，先解决 `mem/access.rs::emit_address_descriptor_with_index`
+里 `BASE=0` / `INDEX=1` 的硬编码与临时寄存器分配（历史上 `dst==1` 与 `%rcx`
+重合导致过 `base*stride` 的 bug）。
+
 ---
 
 ## 结语

@@ -430,6 +430,140 @@ impl Codegen {
         self.late_addr_shape(lv, r)
     }
 
+    /// `DCC_DEST_STORE`：`p->f = v` / `p[i] = v` 的基址是**寄存器家**时，把值直接
+    /// 写进 `[home+disp]`，不再物化地址（默认开）。
+    ///
+    /// 旧形状是 `mov rax,home` + `add rax,disp` + `mov rcx,rax`（或 `push rax`）+
+    /// 右值 + `mov %rax,(%rcx)` + `pop`：地址那几条全是多余的，home 里本来就握着
+    /// 目标地址。这是 [`Self::store_scalar_home_disp`] 的闸门。
+    pub(crate) fn dest_store_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("DCC_DEST_STORE")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    /// 选出一个「可以当 store 基址」的寄存器家：`name` 是基址变量、`off` 是常量。
+    ///
+    /// 三条判据缺一不可：
+    ///   * 家是 **callee-saved 池号**（`rbx/r12/r14/r15`）：右值求值（含调用）不踩它，
+    ///     所以「先算右值、再写 `[home+disp]`」与旧的「先算地址、再算右值」等价；
+    ///   * 名字不是 VLA：VLA 的「地址」在元数据槽里，不是 home 的值；
+    ///   * 右值不改写这个名字：旧路径先读 home 算地址，新路径后读，只有右值写那个
+    ///     变量才会看到不同的值（见 [`Self::rhs_may_change_home`]）。
+    pub(crate) fn store_home_target(
+        &mut self,
+        name: &str,
+        off: i64,
+        rhs: &Expr,
+    ) -> Option<(u8, i32)> {
+        if !Self::dest_store_enabled() {
+            return None;
+        }
+        if off < i32::MIN as i64 || off > i32::MAX as i64 {
+            return None;
+        }
+        if self.vla_offsets.contains_key(name) {
+            return None;
+        }
+        // 全局（含 static）没有「家」：`home_for` 对认不得的名字会**懒注册**一个帧槽
+        // （`var_offset`），而帧槽预算是发射前定死的 ⇒ 在全局名上问家会当场
+        // 触发 E1133/E1134（实测 `sqlite3_vfs_register` 的 `vfsList`）。
+        if self.is_global_not_local(name) {
+            return None;
+        }
+        let crate::location::Location::Reg(rid) = self.home_for(name) else {
+            return None;
+        };
+        if rid.bank != crate::location::RegBank::Gp || !Self::store_base_home_reg(rid.n) {
+            return None;
+        }
+        if Self::rhs_may_change_home(rhs, name) {
+            return None;
+        }
+        Some((rid.n, off as i32))
+    }
+
+    /// 能直接当 store 基址的家：callee-saved 池号。
+    ///
+    /// 延伸池的 `r8/r9` 不收：那是 caller-saved，右值里一次调用就会把它踩掉。
+    fn store_base_home_reg(n: u8) -> bool {
+        matches!(n, 3 | 12 | 14 | 15)
+    }
+
+    /// 右值会不会改掉寄存器家 `name` 的值。
+    ///
+    /// 比 [`Self::expr_may_write_name`] 精确一处：**调用不算写**。那条判据是为
+    /// 栈槽基址写的 —— 槽是内存，任意指针都可能透过转义地址写它；而寄存器家
+    /// 的前提就是「地址从未逸出」（取过地址的变量拿不到 `Reg` 家），所以调用
+    /// （callee-saved 由被调方保存）只可能透过参数写它，那已经落在下面递归里。
+    ///
+    /// 其余形态一律沿用共享判据：`StmtExpr`/`AsmExpr`/`LabelAddr` 语义不在
+    /// 这条通道的包络内，宁宽勿窄。
+    fn rhs_may_change_home(e: &Expr, name: &str) -> bool {
+        match e {
+            Expr::Call { callee, args, .. } => {
+                Self::expr_may_write_name(callee, name)
+                    || args.iter().any(|a| Self::rhs_may_change_home(a, name))
+            },
+            _ => Self::expr_may_write_name(e, name),
+        }
+    }
+
+    /// `[home+disp] = 右值` 三连：求值右值、按左值类型归约、一条 store。
+    ///
+    /// 调用方（[`Self::store_home_target`]）已经确认基址是 callee-saved 家、偏移是
+    /// 常量、右值不改写基址名字；这里只负责字节。值必须最终落在 `%rax`（整数/指针
+    /// 通道），浮点走 xmm0/st(0)，所以浮点与 16 字节类型一律返 `false` 让调用方
+    /// 退回旧路径 —— 宁可少优化，不能错值。
+    ///
+    /// `dst == EVAL_BASE`（语句级赋值，值没人要）走
+    /// [`Self::convert_assign_rhs_in_reg_for_store`]，省掉按左值宽度归约那一段：
+    /// store 自己就按字节数截断。
+    pub(crate) fn store_scalar_home_disp(
+        &mut self,
+        r: &Expr,
+        elem_ty: &Type,
+        home: u8,
+        disp: i32,
+        dst: u8,
+    ) -> bool {
+        use crate::codegen::shared::asm_operand::Width;
+        if self.is_scalar_float_channel_ty(elem_ty)
+            || matches!(
+                elem_ty,
+                Type::Complex(_)
+                    | Type::Imaginary(_)
+                    | Type::Struct(..)
+                    | Type::Union(..)
+                    | Type::Array(..)
+                    | Type::Vector(..)
+                    | Type::LongDouble
+                    | Type::Float128
+            )
+        {
+            return false;
+        }
+        let width = match elem_ty.size() {
+            1 => Width::B8,
+            2 => Width::B16,
+            4 => Width::B32,
+            8 => Width::B64,
+            _ => return false,
+        };
+        self.gen_expr(r, Self::EVAL_BASE);
+        if dst == Self::EVAL_BASE {
+            self.convert_assign_rhs_in_reg_for_store(0, elem_ty, &r.ty());
+        } else {
+            self.convert_assign_rhs_in_reg(0, elem_ty, &r.ty());
+        }
+        self.emit_insn(&Insn::mov_rm_mem(false, width, 0, home, disp));
+        self.deliver_scalar_assign_value(dst, elem_ty);
+        true
+    }
+
     /// 把 lvalue 的地址形态描述出来；描述不出来就不许 Late。
     ///
     /// `Index` 故意不在名单里：下标取址要算进 `rcx`（`gen_lvalue_addr` 的 Index 臂

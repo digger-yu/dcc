@@ -1835,6 +1835,26 @@ impl Codegen {
                             }
                         } else {
                             // 标量元素: 用语义层计算地址, 然后存储
+                            //
+                            // 求值基址复用（`DCC_DEST_STORE`）：基址是指针寄存器家、
+                            // 偏移是常量时，直接把值写进 `[home+disp]` —— 地址物化
+                            // 与押栈/搬 rcx 都不必发生。
+                            if Self::expr_bitfield_width(lv).is_none()
+                                && self.lvalue_seg_prefix(lv).is_none()
+                            {
+                                let home_disp = match (&desc.base, &desc.offset) {
+                                    (
+                                        crate::semantics::AddressBase::HomeLoad { name },
+                                        crate::semantics::ByteOffset::Constant(off),
+                                    ) => self.store_home_target(name, *off, r),
+                                    _ => None,
+                                };
+                                if let Some((home, disp)) = home_disp {
+                                    if self.store_scalar_home_disp(r, elem_ty, home, disp, dst) {
+                                        return;
+                                    }
+                                }
+                            }
                             if self.materialize_address(
                                 desc,
                                 MaterializeAction::TakeAddress,
@@ -2150,6 +2170,37 @@ impl Codegen {
                     };
                     let is_bitfield = field_info.as_ref().is_some_and(|f| f.bit_width.is_some());
                     // 2. 计算目标地址
+                    //
+                    // 求值基址复用（`DCC_DEST_STORE`，与 Index 元素那条同源判据）：
+                    // `p->f = v` 且 `p` 住在寄存器家时，字段偏移直接当 disp 用，
+                    // 值写进 `[home+field_off]` 一条即可 —— 地址物化、押栈、搬 rcx
+                    // 全都不必发生。位域是 RMW 掩码、SSO 要大端翻转、VM struct 的
+                    // 字段偏移是运行时算的，这三类让回旧路径。
+                    if *is_arrow
+                        && !is_bitfield
+                        && !sso
+                        && !target_ty.has_vla()
+                        && self.lvalue_seg_prefix(lv).is_none()
+                    {
+                        if let (
+                            Expr::Ident {
+                                name, ty: base_ty, ..
+                            },
+                            Some(f),
+                        ) = (expr.as_ref(), field_info.as_ref())
+                        {
+                            let home_disp = if base_ty.has_vla() {
+                                None
+                            } else {
+                                self.store_home_target(&name.name, f.offset as i64, r)
+                            };
+                            if let Some((home, disp)) = home_disp {
+                                if self.store_scalar_home_disp(r, &assign_l_ty, home, disp, dst) {
+                                    return;
+                                }
+                            }
+                        }
+                    }
                     if *is_arrow {
                         self.gen_expr(expr, Self::EVAL_BASE); // rax = 指针值
                     } else if let Expr::Ident { name, .. } = expr.as_ref() {

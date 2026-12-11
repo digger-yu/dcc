@@ -34,9 +34,9 @@ Legend:
 | `Dwarf(4)` | ✅ |
 
 代码质量相关的开关（默认全关，读数见 `docs/arch-perf-refactor-plan.md` §10.1）：
-`DCC_CONST_DISP_LOAD`、`DCC_DEST_LOAD`、`DCC_DEST_BASE`、`DCC_POSTINC_FOLD`、
-`DCC_DEAD_CONST_STMT` 五个是例外，2026-12-11 起默认开（合成读数见 §10.5，
-`=0` 逐个退回）。
+`DCC_CONST_DISP_LOAD`、`DCC_DEST_LOAD`、`DCC_DEST_BASE`、`DCC_DEST_STORE`、
+`DCC_POSTINC_FOLD`、`DCC_DEAD_CONST_STMT` 六个是例外，2026-12-11 起默认开
+（合成读数见 §10.5 / §10.6，`=0` 逐个退回）。
 
 | 开关 | 生效后端 | 作用 |
 | --- | --- | --- |
@@ -47,6 +47,7 @@ Legend:
 | `DCC_CONST_DISP_LOAD` | x86_64 | 常量下标偏移折进 typed load 的 disp，省掉 `add $imm`（默认开） |
 | `DCC_DEST_LOAD` | x86_64 | 地址已在目的号时直接 `mov dst,[dst+disp]`，省掉经 `%rax` 的往返（默认开） |
 | `DCC_DEST_BASE` | x86_64 | 基址是寄存器家时 `mov dst,[home+disp]`，连搬进 `%rax` 都省（默认开） |
+| `DCC_DEST_STORE` | x86_64 | `p[i]=v` / `p->f=v` 的基址是 callee-saved 家时直接 `mov [home+disp],src`，省掉地址物化与 `%rcx` 中转（默认开） |
 | `DCC_POSTINC_FOLD` | x86_64 | `i++` 的旧值与紧随其后的读合并（默认开） |
 | `DCC_DEAD_CONST_STMT` | x86_64 | 纯常量表达式语句不发字节（默认开） |
 | `DCC_TEMP_BUCKET_DUMP` | x86_64 | 打印表达式临时槽的精确偏移，供帧访存分桶 |
