@@ -131,10 +131,9 @@ mov %esi,%r12d
 movslq %ebx,%rax
 movslq %r12d,%r8
 cmp %r8d,%eax
-jge <j_ternary>
-mov $0xb,%eax
-jmp <j_ternary>
 mov $0x16,%eax
+mov $0xb,%r8d
+cmovl %r8,%rax
 movslq %eax,%rax
 mov -0x8(%r13),%rbx
 mov -0x10(%r13),%r12

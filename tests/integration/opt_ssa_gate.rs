@@ -1917,20 +1917,123 @@ fn o2_narrow_char_compare_branches_directly_but_materializes_when_value_used() {
     );
 }
 
-/// P13 阶段3（三元）：`c ? a : b` 的条件也不得出落点材料化，只改「条件码怎么被消费」。
+/// P13 阶段3（三元）+ P2 if-conversion：`c ? a : b` 的条件不出落点材料化，
+/// 且条件码由 `cmov` 消费（不再是 `jcc`）。
+///
+/// 历史：本用例原先钉的是 `jcc >= 1`。P2 的窄切片 if-conversion 落地后，同一形状
+/// 变成 `cmp; mov $20; mov $10,%t; cmovl %t`（gcc -O2 对 `a<b?10:20` 就是这三条），
+/// 分支消失、`setcc` 仍然为零 —— 「条件没有被材料化成 0/1」这条原意不变，只是
+/// 条件码的消费者换了一个。这里同步钉住新形状，避免两条判据各说一套。
 #[test]
-fn o2_ternary_condition_emits_jcc_for_int_compare() {
+fn o2_ternary_condition_is_consumed_by_cmov_for_int_compare() {
     let body = harness::dcc_fn_body_at(
         "p13-ternary",
         "int f(int a, int b) { return a < b ? 10 : 20; }\n",
         "-O2",
         "f",
     );
-    assert!(harness::count_cond_jump(&body) >= 1, "-O2: 三元条件没有直生条件跳转：\n{body}");
+    assert_eq!(
+        harness::count_mnemonic_prefix(&body, "cmov"),
+        1,
+        "-O2: 三元条件没有折成一条 cmov：\n{body}"
+    );
+    assert_eq!(
+        harness::count_cond_jump(&body),
+        0,
+        "-O2: if-conversion 之后仍有条件跳转：\n{body}"
+    );
     assert_eq!(
         harness::count_mnemonic_prefix(&body, "set"),
         0,
         "-O2: 三元条件仍先材料化：\n{body}"
+    );
+}
+
+/// if-conversion 的形态门：哪些形状该变成 `cmov`，哪些必须留在分支上。
+///
+/// 反面对照同时是「不许把语义改坏」的判据：`volatile` 两支各读一次是**规定的**
+/// 可观察行为，cmov 会把它们都读掉；带调用的支必须只求值被选中的那一支。
+#[test]
+fn o2_ternary_ifconversion_shape_matrix() {
+    // 正面：int / long / unsigned / 指针结果，条件是比较或一次标量读。
+    let hits = "int a1(int a, int b) { return a < b ? 10 : 20; }\n\
+                long a2(long a, long b) { return a <= b ? a : b; }\n\
+                unsigned a3(unsigned a, unsigned b) { return a > b ? a : b; }\n\
+                int *a4(int c, int *p, int *q) { return c ? p : q; }\n\
+                int *a5(int *p, int *q) { return p == q ? p : q; }\n\
+                int a6(int c, int a, int b) { return c ? a : b; }\n";
+    for f in ["a1", "a2", "a3", "a4", "a5", "a6"] {
+        let body = harness::dcc_fn_body_at("p2-ifconv-hit", hits, "-O2", f);
+        assert_eq!(
+            harness::count_mnemonic_prefix(&body, "cmov"),
+            1,
+            "-O2: {f} 应折成一条 cmov：\n{body}"
+        );
+        assert_eq!(harness::count_cond_jump(&body), 0, "-O2: {f} 不应再有条件跳转：\n{body}");
+    }
+    // 反面：volatile 两支 / 调用支 / `&&` 条件 / 浮点支。
+    let misses = "volatile int v1, v2;\n\
+                  int h(void) { return 5; }\n\
+                  int b1(int c) { return c ? v1 : v2; }\n\
+                  int b2(int c) { return c ? h() : h(); }\n\
+                  int b3(int a, int b) { return (a < b && a) ? a : b; }\n\
+                  int b4(double d, int a, int b) { return d ? a : b; }\n";
+    for f in ["b1", "b2", "b3", "b4"] {
+        let body = harness::dcc_fn_body_at("p2-ifconv-miss", misses, "-O2", f);
+        assert_eq!(
+            harness::count_mnemonic_prefix(&body, "cmov"),
+            0,
+            "-O2: {f} 不在 if-conversion 白名单内，不得发 cmov：\n{body}"
+        );
+        assert!(harness::count_cond_jump(&body) >= 1, "-O2: {f} 必须留在分支形状上：\n{body}");
+    }
+    // 关掉闸门：同一形状回到分支版本（A/B 的依据）。
+    let src = "int f(int a, int b) { return a < b ? 10 : 20; }\n";
+    let (off, _) =
+        harness::compile_asm_text_with_env("p2-ifconv-off", src, &["-O2"], &[("DCC_IFCONV", "0")]);
+    let body = harness::extract_function_body(&off, "f");
+    assert_eq!(
+        harness::count_mnemonic_prefix(&body, "cmov"),
+        0,
+        "DCC_IFCONV=0 必须回到分支形状：\n{body}"
+    );
+    assert!(harness::count_cond_jump(&body) >= 1, "DCC_IFCONV=0 必须保留条件跳转：\n{body}");
+}
+
+/// if-conversion 的执行级对拍：四档 stdout / 退出码都必须与 gcc 一致。
+///
+/// 覆盖「类型提升后仍必须原样搬位」的几处险口：`int` 支 + `long` 结果（要
+/// `movsxd` 而不是零扩展）、无符号比较（`setb` 族与有符号的条件码不同）、
+/// 指针结果、以及 `dst` 恰好是某个变量家的形状。
+#[test]
+fn o2_ternary_ifconversion_runs_like_gcc() {
+    let src = "#include <stdio.h>\n\
+               long f1(int a, long b) { return a < b ? a : b; }\n\
+               unsigned f2(unsigned a, unsigned b) { return a < b ? a : b; }\n\
+               unsigned long f3(unsigned long a, unsigned long b) { return a >= b ? a : b; }\n\
+               signed char c1 = -3, c2 = 5;\n\
+               int f4(int c) { return c ? c1 : c2; }\n\
+               int f5(int a, int b) { int x = a < b ? a : b; int y = (a < b) ? x : b; return x + y; }\n\
+               int *f6(int *a, int *b) { return a < b ? a : b; }\n\
+               int f7(int a, int b) { return (a != b) ? (a < b ? 1 : 2) : 3; }\n\
+               int main(void) {\n\
+                 int xs[] = {-5, 0, 3, 100};\n\
+                 long tot = 0;\n\
+                 for (int i = 0; i < 4; i++)\n\
+                   for (int j = 0; j < 4; j++) {\n\
+                     int a = xs[i], b = xs[j];\n\
+                     tot += f1(a, (long)b * 7) + f2((unsigned)a, (unsigned)b)\n\
+                          + f3((unsigned long)a, (unsigned long)b) * 2\n\
+                          + f4(a & 1) + f5(a, b) + f7(a, b)\n\
+                          + (f6(&xs[i], &xs[j]) == &xs[i] ? 1 : 0);\n\
+                   }\n\
+                 printf(\"%ld\\n\", tot);\n\
+                 return 0;\n\
+               }\n";
+    harness::assert_all_levels_match_gcc(
+        "p2-ifconv-runtime",
+        src,
+        "三元 if-conversion 改了条件码/取值的宽度或极性",
     );
 }
 

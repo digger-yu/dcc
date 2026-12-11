@@ -24,10 +24,9 @@ sub %r8,%rax
 mov %rax,-0x28(%r13)
 movslq %r12d,%rax
 test %eax,%eax
-je <arith_basic>
-movslq %r12d,%r8
-jmp <arith_basic>
 mov $0x1,%r8d
+movslq %r12d,%r9
+cmovne %r9,%r8
 mov -0x28(%r13),%rax
 cqto
 idiv %r8
@@ -63,6 +62,7 @@ mov -0x20(%r13),%r15
 add $0x50,%rsp
 pop %r13
 ret
+<nop padding>
 arith_unsigned:
 push %r13
 mov %rsp,%r13
