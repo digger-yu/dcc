@@ -1,14 +1,14 @@
 # DCC — Lua 5.5.1: build & verification results
 
-**Verdict (re-checked 2026-12-10, dcc `486cd49f`,
-`sha256 = 9778e4c15f98cfb0caeb8138df569e2114ea1f73bb7282bcac14bb670666be79`;
+**Verdict (re-checked 2026-12-11, dcc `532a3759`,
+`sha256 = 7a3d26860b6e3980549a23539b06daa791b74ae2540ba434208a7924fd403702`;
 gcc 13.3.0).**
 dcc builds Lua 5.5.1 from source at `-O0`…`-O3` and the resulting interpreter
 runs. The **official suite (`all.lua`) passes on all three paths at all four
 levels**: `final OK !!!`, `rc=0`, 550 / 416 / 328 lines, and after noise
 normalisation the output is line-identical to the `gcc -O2` baseline in all
-12 comparisons (section 4). This includes the `ltests` path, which was **red on
-the previous commit**: `-O1/-O2/-O3` aborted before running any test file
+12 comparisons (section 4). This includes the `ltests` path, which was **red
+before `486cd49f`**: `-O1/-O2/-O3` aborted before running any test file
 (`rc=134`). The defect is fixed and its root cause is recorded in section 7.
 
 The module side is green: all five `libs/*.so` are dcc artifacts linked
@@ -21,13 +21,22 @@ This file records final results only: build commands, result tables, the
 reproduce script and the open gaps. SQLite results are recorded separately in
 `docs/dcc-sqlite-build-verify-report.md`.
 
+**Every gate below was re-run on 2026-12-11 with `532a3759`, not carried over:**
+`scripts/bench_lua.sh` (`OK`, four levels, output identical to `gcc -O2`), all
+three suite paths through `scripts/check_lua_suite_diff.sh` (`RESULT: PASS`,
+12/12 normalised comparisons line-identical to `gcc -O2`, 550 / 416 / 328 lines,
+`final OK !!!` everywhere), and `scripts/check_shared_object.sh` (30 pass, 0
+fail, 1 skip, `RESULT: PASS`). Line counts and per-level verdicts are unchanged
+from the 2026-12-10 run; section 5 records what the re-measurement says about
+timing.
+
 ---
 
 ## 1. Sources and environment
 
 | Item | Value |
 |---|---|
-| dcc | this repository `486cd49f` (`fix(ssa): judge short-circuit purity across all basic blocks`), `cargo build --release` → `target/release/dcc`, `sha256 = 9778e4c15f98cfb0caeb8138df569e2114ea1f73bb7282bcac14bb670666be79` |
+| dcc | this repository `532a3759` (`bench: add scan-dense baseline and reject scan fusion`), `cargo build --release` → `target/release/dcc`, `sha256 = 7a3d26860b6e3980549a23539b06daa791b74ae2540ba434208a7924fd403702` |
 | Lua | 5.5.1 (`/root/lua-5.5.1`) |
 | Lua tests | `/root/lua-5.5.1-tests` (official suite, `all.lua`) |
 | Host | Linux x86-64, 8 available logical cores; reference compiler `gcc 13.3.0` |
@@ -175,7 +184,7 @@ The table is a gate now, not prose: `scripts/check_shared_object.sh` rebuilds th
 five modules with dcc and asserts per artifact `ET_DYN` / no `PT_INTERP`, exactly one
 `T luaopen_*` with the expected name, the expected count of `U lua_*`, `DT_GNU_HASH`,
 `DT_SONAME`, no `TEXTREL`, `DT_NEEDED` libc, and a successful `dlopen(RTLD_LAZY)` +
-`dlsym` in a minimal C host. Current run (2026-12-10, `sha256(dcc) = 9778e4c1…`): **30 assertions
+`dlsym` in a minimal C host. Current run (2026-12-11, `sha256(dcc) = 7a3d2686…`): **30 assertions
 pass, 0 fail, 1 skip (musl)** — `RESULT: PASS`.
 
 The undefined `lua_*` are resolved at load time from the executable's exported
@@ -228,12 +237,14 @@ an error.
 
 ## 4. Verification results
 
-Re-run 2026-12-10 (compiler `486cd49f`, `sha256 = 9778e4c1…`)
+Re-run 2026-12-11 (compiler `532a3759`, `sha256 = 7a3d2686…`)
 with `scripts/check_lua_suite_diff.sh`
 (`LEVELS="0 1 2 3" VARIANTS="ltests plain user"`); every level is a clean rebuild, the
 reference is the same script's `gcc -O2` tree. "identical" below means **after noise
 normalisation, line for line** (section 4.1), and every run also ends in `final OK !!!` with
-`rc=0`; the progress-dot counts are the script's own "no test was skipped" reading.
+`rc=0`; the progress-dot counts are the script's own "no test was skipped" reading. The dot
+counts drift ±1–2 between two runs of the same gcc tree (band ±16; the hard checks are the
+`***** FILE` count and the line-for-line diff), so the cells keep the 2026-12-10 readings.
 
 | Path | `-O0` | `-O1` | `-O2` | `-O3` |
 |---|---|---|---|---|
@@ -376,6 +387,17 @@ Reading the table:
 `CFLAGS`, so deleting only the binary would reuse the previous level's `.o`
 files, and the gcc reference would then measure dcc code. `bench_lua.sh`
 runs `make clean` per build; the numbers above come from clean builds.
+
+**Re-measured 2026-12-11 at `532a3759`** (same host, same script): the four dcc
+rows reproduce within run-to-run noise (182 / 140 / 138 / 139 ms), so the table
+above is not restated. To separate "the compiler changed" from "the machine
+drifted", `486cd49f` was also built from source (`git archive`) and the two Lua
+`-O2` interpreters were timed side by side, 30 rounds, single core, alternating
+order: **median 140.4 ms (base) vs 140.7 ms (HEAD), i.e. +0.2%** — no measurable
+change either way, and the gap to gcc is unchanged at 1.59×. The HEAD binary is
+96 B smaller and executes 1 610 fewer instructions (155 470 → 153 860; `push`
+−941, `pop` −917, `jmp` +313), but the saving sits in call prologues/epilogues
+that this workload does not hit. `.text` grows 1 016 B from alignment padding.
 
 SQLite numbers are measured by `scripts/bench_sqlite.sh` (upstream
 `speedtest1`) and recorded in `docs/dcc-sqlite-build-verify-report.md`.
