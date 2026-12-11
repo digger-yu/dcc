@@ -34,6 +34,9 @@ Legend:
 | `Dwarf(4)` | ✅ |
 
 代码质量相关的开关（默认全关，读数见 `docs/arch-perf-refactor-plan.md` §10.1）：
+`DCC_CONST_DISP_LOAD`、`DCC_DEST_LOAD`、`DCC_DEST_BASE`、`DCC_POSTINC_FOLD`、
+`DCC_DEAD_CONST_STMT` 五个是例外，2026-12-11 起默认开（合成读数见 §10.5，
+`=0` 逐个退回）。
 
 | 开关 | 生效后端 | 作用 |
 | --- | --- | --- |
@@ -41,7 +44,11 @@ Legend:
 | `DCC_ALU_IDENT` | x86_64 | `x ± 0` 不发射恒等 ALU |
 | `DCC_LOOP_HOME` | x86_64 | 寄存器家候选按块循环深度加权排序 |
 | `DCC_LEAF_HOME` | x86_64 | 无调用函数的家候选池扩到 `r8/r9` |
-| `DCC_CONST_DISP_LOAD` | x86_64 | 常量下标偏移折进 typed load 的 disp，省掉 `add $imm` |
+| `DCC_CONST_DISP_LOAD` | x86_64 | 常量下标偏移折进 typed load 的 disp，省掉 `add $imm`（默认开） |
+| `DCC_DEST_LOAD` | x86_64 | 地址已在目的号时直接 `mov dst,[dst+disp]`，省掉经 `%rax` 的往返（默认开） |
+| `DCC_DEST_BASE` | x86_64 | 基址是寄存器家时 `mov dst,[home+disp]`，连搬进 `%rax` 都省（默认开） |
+| `DCC_POSTINC_FOLD` | x86_64 | `i++` 的旧值与紧随其后的读合并（默认开） |
+| `DCC_DEAD_CONST_STMT` | x86_64 | 纯常量表达式语句不发字节（默认开） |
 | `DCC_TEMP_BUCKET_DUMP` | x86_64 | 打印表达式临时槽的精确偏移，供帧访存分桶 |
 | `DCC_DEFASSIGN_HOME` | x86_64 | 单块内先定义后用的局部变量可进寄存器家；跨块条件初始化仍拒 |
 | `DCC_LOOP_PEEL` | x86_64 | `=1` 时在 `-O3` 剥出 `for (i=0;i<bound;i++)` 首轮（默认关，`+68.7%` 回归见 `docs/arch-perf-refactor-plan.md` §10.2） |

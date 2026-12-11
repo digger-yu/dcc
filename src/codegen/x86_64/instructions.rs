@@ -2210,6 +2210,65 @@ impl Codegen {
         true
     }
 
+    /// [`emit_load_mem_typed_at`] 的带位移版：`mov dst, [base+disp]`。
+    ///
+    /// 与 `_at` 同一条宽度/扩展规则（4 字节有符号在非 `DCC_INT32` 下是 `movsxd`），
+    /// 只多一个 ModRM disp —— 这是「基址留在原号、不搬进 `%rax`」的那条路要的形态。
+    pub fn emit_load_mem_typed_at_disp(
+        &mut self,
+        size: usize,
+        ty: &Type,
+        base: u8,
+        disp: i32,
+        dst: u8,
+    ) -> bool {
+        use crate::codegen::shared::asm_operand::Width;
+        if matches!(ty, Type::Float | Type::Double | Type::LongDouble | Type::Float128) {
+            return false;
+        }
+        match size {
+            8 => {
+                self.emit_insn(&Insn::mov_rm_mem(true, Width::B64, dst, base, disp));
+            },
+            4 => {
+                if Self::is_signed_int(ty) && !crate::codegen::x86_64::emit::expr::int32_model() {
+                    self.emit_insn(&Insn::mov_ext_mem(
+                        true,
+                        Width::B32,
+                        Width::B64,
+                        dst,
+                        base,
+                        disp,
+                    ));
+                } else {
+                    self.emit_insn(&Insn::mov_rm_mem(true, Width::B32, dst, base, disp));
+                }
+            },
+            2 => {
+                self.emit_insn(&Insn::mov_ext_mem(
+                    Self::is_signed_int(ty),
+                    Width::B16,
+                    Width::B64,
+                    dst,
+                    base,
+                    disp,
+                ));
+            },
+            1 => {
+                self.emit_insn(&Insn::mov_ext_mem(
+                    Self::is_signed_int(ty),
+                    Width::B8,
+                    Width::B64,
+                    dst,
+                    base,
+                    disp,
+                ));
+            },
+            _ => return false,
+        }
+        true
+    }
+
     pub fn emit_load_mem_typed(&mut self, size: usize, ty: &Type) {
         if matches!(ty, Type::Float | Type::Double | Type::LongDouble | Type::Float128) {
             // 单一真源：long double 必须 `fld tbyte [rax]`，

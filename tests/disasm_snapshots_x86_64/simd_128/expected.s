@@ -107,8 +107,7 @@ movss (%rax),%xmm0
 sub $0x8,%rsp
 movss %xmm0,(%rsp)
 lea -0x30(%r13),%rax
-add $0x4,%rax
-movss (%rax),%xmm0
+movss 0x4(%rax),%xmm0
 movapd %xmm0,%xmm1
 movss (%rsp),%xmm0
 add $0x8,%rsp
@@ -116,8 +115,7 @@ addss %xmm1,%xmm0
 sub $0x8,%rsp
 movss %xmm0,(%rsp)
 lea -0x30(%r13),%rax
-add $0x8,%rax
-movss (%rax),%xmm0
+movss 0x8(%rax),%xmm0
 movapd %xmm0,%xmm1
 movss (%rsp),%xmm0
 add $0x8,%rsp
@@ -125,8 +123,7 @@ addss %xmm1,%xmm0
 sub $0x8,%rsp
 movss %xmm0,(%rsp)
 lea -0x30(%r13),%rax
-add $0xc,%rax
-movss (%rax),%xmm0
+movss 0xc(%rax),%xmm0
 movapd %xmm0,%xmm1
 movss (%rsp),%xmm0
 add $0x8,%rsp

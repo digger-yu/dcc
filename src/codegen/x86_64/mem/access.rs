@@ -1646,15 +1646,50 @@ impl Codegen {
         let key = self.resolve_global_key(source_name);
         self.globals_raw.get(key)
     }
-    /// `DCC_CONST_DISP_LOAD`：常量下标偏移折进 load 的 disp（默认关）。
-    /// 关掉后产物逐字节不变；这是「错误形态」而不是新语义，之所以仍然默认关，
-    /// 是因为要先跑完 A/B 与四档对拍（仓库惯例：`DCC_LEA_MUL` 等同批开关）。
+    /// `DCC_CONST_DISP_LOAD`：常量下标偏移折进 load 的 disp（默认开）。
+    /// 关掉后产物逐字节不变；这是「错误形态」而不是新语义。A/B 与四档对拍
+    /// 已跑完（`DCC_CONST_DISP_LOAD=0` 可退回旧的 `add` 形态）。
     fn const_disp_load_enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
             std::env::var("DCC_CONST_DISP_LOAD")
                 .map(|v| v != "0")
-                .unwrap_or(false)
+                .unwrap_or(true)
+        })
+    }
+
+    /// `DCC_DEST_LOAD`：地址已经落在目的号里时，直接 `mov dst, [dst+disp]`（默认开）。
+    ///
+    /// 旧路径把同一件事拆成三条：`mov rax,dst` + `mov dst,[rax+disp]` + `mov dst,rax`
+    /// —— 地址与结果硬挤在 `%rax` 上。x86 的基址在写目的**之前**取，同号成立，
+    /// 所以一条就够。这是「求值基址复用」在访存点上的那一半：不把地址搬进
+    /// `%rax`，也就不需要把它搬回来（`CONST_DISP_LOAD` 折入的位移也由这条 load 带走）。
+    ///
+    /// 关掉时产物逐字节不变（`DCC_DEST_LOAD=0`）。
+    fn dest_load_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("DCC_DEST_LOAD")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    /// `DCC_DEST_BASE`：基址是**物理寄存器家**时，常量位移直接并进 load 的 disp
+    /// （`mov dst, [home+disp]`），不再把基址搬进 `%rax`（默认开）。
+    ///
+    /// 这是「求值基址复用」的另一半：`p[i]` / `p->f` 的旧形状是
+    /// `mov dst,home` + `add dst,off` + `mov rax,dst` + `mov dst,[rax]` +
+    /// `mov dst,rax`，而 home 里本来就握着那个指针，一条 `mov dst,[home+disp]` 就够。
+    ///
+    /// 只收 `AddressBase::HomeLoad`：栈槽家要先 `mov dst,[r13+off]` 才能拿到指针，
+    /// 那就没有可复用的基址号了（`[mem+mem]` 在 x86 上不存在）。
+    fn dest_base_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("DCC_DEST_BASE")
+                .map(|v| v != "0")
+                .unwrap_or(true)
         })
     }
 
@@ -1688,6 +1723,47 @@ impl Codegen {
         // 取址类动作的结果**就是地址**，不能把偏移藏进后续 load。
         let fold = const_disp.is_some() && matches!(action, MA::LoadScalar);
 
+        // 求值基址复用（`DCC_DEST_BASE`）：`p[i]` / `p->f` 的基址就是某个号的**值**时，
+        // 常量偏移并进 load 的 disp ⇒ `mov dst, [home+disp]` 一条。
+        // 旧形状是 `mov dst,home` + `add dst,off` + `mov rax,dst` + `mov dst,[rax]` +
+        // `mov dst,rax`，其中把基址搬进 `%rax` 再搬回结果的四步全是多余。
+        // 判据只收 `HomeLoad` + 常量偏移 + 标量装载：栈槽家没有可复用的基址号
+        // （`[mem+mem]` 不存在），段限定与浮点通道各有自己的寻址约定。
+        //
+        // 这条**先于** `fold` 判定：`CONST_DISP_LOAD` 的折入路径仍要过一次 `%rax`
+        // （`emit_address_descriptor_inner` 把基址材化到 dst，LoadScalar 再搬去 rax），
+        // 而这里连那次搬运都省掉。两者不冲突：命中即 `return`，未命中的基址
+        // （`GlobalSymbolLoad` / `StackSlotLoad` 等）才落到下面的 `fold`。
+        if Self::dest_base_enabled() && matches!(action, MA::LoadScalar) {
+            if let (
+                crate::semantics::AddressBase::HomeLoad { name },
+                crate::semantics::ByteOffset::Constant(off),
+            ) = (&desc.base, &desc.offset)
+            {
+                let elem_ty = original_expr.ty();
+                let disp_ok = *off >= i32::MIN as i64 && *off <= i32::MAX as i64;
+                if disp_ok
+                    && self.lvalue_seg_prefix(original_expr).is_none()
+                    && !self.is_scalar_float_channel_ty(&elem_ty)
+                {
+                    if let crate::location::Location::Reg(rid) = self.home_for(name) {
+                        if rid.bank == crate::location::RegBank::Gp
+                            && rid.n != 13
+                            && self.emit_load_mem_typed_at_disp(
+                                desc.element_info.size,
+                                &elem_ty,
+                                rid.n,
+                                *off as i32,
+                                dst,
+                            )
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
         // 偏移项 (`ByteOffset::Runtime.terms` / `ByteOffset::VlaRuntime.index`)
         // 自带各层下标表达式 —— 描述符完全自描述, 调用点传来的本层 `idx`
         // 不再参与寻址。旧实现在这里用 `runtime_index_in_chain` 猜「本层 idx
@@ -1712,15 +1788,31 @@ impl Codegen {
                 // 地址就是结果, 已经在 dst 中
             },
             MA::LoadScalar => {
+                let elem_ty = original_expr.ty();
+                let seg = self.lvalue_seg_prefix(original_expr);
+                // 折入形态下地址只算到「基址」, 常量位移留给这条 load 自己带。
+                let disp = const_disp.filter(|_| fold).unwrap_or(0) as i32;
+                // 求值结果留驻（`DCC_DEST_LOAD`）：地址已经在 `dst` 里，直接
+                // `mov dst, [dst+disp]`。旧路径统一经 `%rax`：`mov rax,dst` → load
+                // → `mov dst,rax` 三条，而 `dst` 本来就是地址 —— 基址在写目的之前
+                // 取，同号恒等。段限定约定基址为 `%rax`，浮点走 xmm/st(0) 通道，
+                // 这两类让回旧路径（`_at_disp` 对它们也会返 false，此处显式判出）。
+                if dst != 0
+                    && Self::dest_load_enabled()
+                    && seg.is_none()
+                    && !self.is_scalar_float_channel_ty(&elem_ty)
+                    && self.emit_load_mem_typed_at_disp(elem_size, &elem_ty, dst, disp, dst)
+                {
+                    return true;
+                }
                 // 从地址加载标量值
                 if dst != 0 {
                     // 地址在 dst, 需要移到 rax 再加载（纯寄存器搬运，不走栈）
                     self.mov(0, dst);
                 }
-                let elem_ty = original_expr.ty();
                 // 基址是 `__seg_gs`/`__seg_fs` 指针时（`p[i]`、`q->a`、`a[i].f`）必须
                 // 带段前缀；判据单一入口见 [`Codegen::lvalue_seg_prefix`]。
-                if let Some(seg) = self.lvalue_seg_prefix(original_expr) {
+                if let Some(seg) = seg {
                     self.emit_insn(&Insn::seg_prefix(seg));
                 }
                 if let Some(off) = const_disp.filter(|_| fold) {

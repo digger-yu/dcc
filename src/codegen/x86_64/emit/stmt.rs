@@ -127,10 +127,17 @@ fn read_layout_knob(name: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// 「纯常量表达式语句不发字节」是否启用（`DCC_DEAD_CONST_STMT`，默认关）。
+/// 「纯常量表达式语句不发字节」是否启用（`DCC_DEAD_CONST_STMT`，默认开）。
+///
+/// 默认开着的前提是 [`Self::expr_is_dead_constant`] 的**结构白名单**：`1;` 这一形状
+/// 在 C 里没有可观察行为，删掉它不改变语义。`DCC_DEAD_CONST_STMT=0` 退回逐条发射。
 fn dead_const_stmt_ok() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| read_layout_knob("DCC_DEAD_CONST_STMT") != 0)
+    *V.get_or_init(|| {
+        std::env::var("DCC_DEAD_CONST_STMT")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
 }
 
 impl Codegen {

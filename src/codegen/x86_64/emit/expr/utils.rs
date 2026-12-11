@@ -202,7 +202,7 @@ impl Codegen {
         })
     }
 
-    /// 「后缀自增与解引用合成一次访存 + 一次加法」是否启用（`DCC_POSTINC_FOLD`，默认关）。
+    /// 「后缀自增与解引用合成一次访存 + 一次加法」是否启用（`DCC_POSTINC_FOLD`，默认开）。
     ///
     /// 单独一个旋钮而不是附在 `DCC_DEST_DEREF` 上：那一条改的是「基址从哪个号读」，
     /// 本条改的是「自增与载入的**先后」**，两者错开的形状不同，量验时必须能单独关。
@@ -211,7 +211,7 @@ impl Codegen {
         *V.get_or_init(|| {
             std::env::var("DCC_POSTINC_FOLD")
                 .map(|s| s != "0")
-                .unwrap_or(false)
+                .unwrap_or(true)
         })
     }
 
