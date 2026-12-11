@@ -645,10 +645,80 @@ pub(super) fn lazy_operand_landed(func: &Function, subst: &HashMap<String, Optio
                 }
             },
             // 被落成守卫之外的一条独立语句 ⇒ 求值时机已经变了。
-            Some(None) => return true,
+            //
+            // `subst[name] == None` 有四种来源，`DCC_LAZY_PROBE` 把它们打印出来：
+            // 合成的 `_t*`/`dcc_t*` 临时值、内联器与语句表达式造的 `__inlN$*` 副本、
+            // 用户具名局部、以及内联窗口拒绝的临时值。2026-12-11 的实测（见
+            // `docs/cross-block-regalloc-plan.md` §15.3）表明：把具名局部放行会让
+            // sqlite 的 46 个函数重新进入 SSA 往返，而它们**全部**变大（合计 +2 610
+            // 条，+0.64%），所以这里保持一律拦截 —— 它同时是正确性闸门和性能保护。
+            Some(None) => {
+                if std::env::var_os("DCC_LAZY_PROBE").is_some() {
+                    probe_landed(func, &name);
+                }
+                return true;
+            },
         }
     }
     false
+}
+
+/// 内联器 / 语句表达式的临时名（`__inl<N>$p`、`__inl<N>_$p`、`__inl<N>$rv`、
+/// `__inlexp<N>$rv` 等）。
+///
+/// 它们**会**被加进 `original_locals`（内联器与 StmtExpr 降级都声明了对应的
+/// `Decl::Var`），所以 `is_synthetic_temp_base` 看不到它们；但它们在语义上是
+/// 「插在调用/表达式原位置的一条赋值」。只用于 `DCC_LAZY_PROBE` 的读数口径
+/// （`syn=` 一栏），不参与任何决定。`__` 开头是 C 保留给实现的命名空间。
+fn is_inliner_temp_base(base: &str) -> bool {
+    base.starts_with("__inl")
+}
+
+/// 诊断窗口（`DCC_LAZY_PROBE=1`，零产物影响）：报告**哪一个**右操作数落地了，
+/// 以及它在 IR 里的定义形态。bail 后的整函数退出只能看到函数名，看不出该修内联
+/// 政策还是该修重建，所以这里补上「落地名字 → 基名/是否合成临时值/定义指令/使用数」。
+fn probe_landed(func: &Function, name: &str) {
+    fn tag(k: &InstKind) -> &'static str {
+        match k {
+            InstKind::Bin { .. } => "bin",
+            InstKind::Un { .. } => "un",
+            InstKind::Cast { .. } => "cast",
+            InstKind::AddrOf { .. } => "addrof",
+            InstKind::Load { .. } => "load",
+            InstKind::Store { .. } => "store",
+            InstKind::IndexLoad { .. } => "indexload",
+            InstKind::IndexStore { .. } => "indexstore",
+            InstKind::Call { .. } => "call",
+            InstKind::MemberAddr { .. } => "memberaddr",
+            _ => "other",
+        }
+    }
+    let mut def: Option<(&'static str, String)> = None;
+    let mut uses = 0usize;
+    for bb_name in &func.block_order {
+        let Some(bb) = func.blocks.get(bb_name) else {
+            continue;
+        };
+        for inst in &bb.insts {
+            if let Some(d) = &inst.dest {
+                if d.name() == name {
+                    def = Some((tag(&inst.kind), d.base.clone()));
+                }
+            }
+            uses += op_count_in_kind(&inst.kind, name);
+        }
+    }
+    let base = def.as_ref().map(|(_, b)| b.clone()).unwrap_or_default();
+    let (kind, _) = def.unwrap_or(("?", String::new()));
+    eprintln!(
+        "dcc: lazy-land fn={} name={} base={} syn={} def={} uses={}",
+        func.name,
+        name,
+        base,
+        is_synthetic_temp_base(func, &base) || is_inliner_temp_base(&base),
+        kind,
+        uses,
+    );
 }
 
 #[cfg(test)]
