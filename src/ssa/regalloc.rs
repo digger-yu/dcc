@@ -335,7 +335,21 @@ pub struct PlanStats {
     /// 走完全部准入判据、进入「挑号」环节的候选数
     pub pool_candidates: usize,
     /// 因为池里没有空闲号而被拒的候选数
+    ///
+    /// 只在结构化通道有值：`plan.spilled` 只在 `shared_slots` 时被填
+    /// （非结构化通道池满只落 `rejected`）。要看**拒绑侧**的总量用
+    /// [`Self::poolfull_rejected`]。
     pub pool_full_rejects: usize,
+    /// **拒绑侧**的池满次数（按 `plan.rejected` 的 `pool-full` 条目数）。
+    ///
+    /// `cross-block-regalloc-plan.md` §11.8 把「重新评估段分裂」的正确读数写成
+    /// 「结构化函数的 `pool-full` 次数」，而当时唯一的字段 `pool_full_rejects`
+    /// 在非结构化通道恒为 0 —— 于是内核上 7 729 次池满全部看不见。本字段按通道
+    /// 无关的口径数 `rejected`，配合 [`Self::unstructured`] 才能把两边分开。
+    pub poolfull_rejected: usize,
+    /// 本函数走的是哪条通道（`true` = goto/label/computed-goto 的 analysis-only 通道）。
+    /// 只用于把这行读数按通道聚合，不参与任何分配决定。
+    pub unstructured: bool,
     /// IR 里所有可见基名的 `[first, last]` 区间最大重叠数
     pub max_live_bases: usize,
     /// 同上，只算进入挑号环节的候选
@@ -575,10 +589,15 @@ pub fn deliver(
             .filter(|(_, r)| is_auto_ext_reg(auto_reg_of(r).unwrap_or(255)))
             .count();
         eprintln!(
-            "[regalloc-stats] func={} cands={} bound={} callee={} ext={} spill_names={} \
-             spill_slots={} poolfull={} poolfull_nocall={} poolfull_needssave={} reuse_att={} \
-             reuse_ok={} reuse_rej={} rejected={{{hist}}}",
+            "[regalloc-stats] func={} chan={} cands={} bound={} callee={} ext={} spill_names={} \
+             spill_slots={} poolfull={} poolfull_rej={} poolfull_nocall={} poolfull_needssave={} \
+             reuse_att={} reuse_ok={} reuse_rej={} rejected={{{hist}}}",
             func.name,
+            if plan.stats.unstructured {
+                "unstructured"
+            } else {
+                "structured"
+            },
             plan.stats.pool_candidates,
             plan.bindings.len(),
             plan.bindings.len() - ext_bound,
@@ -586,6 +605,7 @@ pub fn deliver(
             plan.spilled.len(),
             plan.stats.spill_slot_count,
             plan.stats.pool_full_rejects,
+            plan.stats.poolfull_rejected,
             plan.stats.poolfull_no_call,
             plan.stats
                 .pool_full_rejects
@@ -1275,6 +1295,15 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
         plan.stats.pool_candidates = cands.len();
         plan.stats.pool_full_rejects = plan.spilled.len();
         plan.stats.poolfull_no_call = poolfull_no_call(&plan, &cross_bases);
+        // 拒绑侧口径：`pool_full_rejects` 只数 `spilled`，而非结构化通道池满时不产
+        // Spill 家（只 push 进 `rejected`），所以那边它恒为 0。这一项按 `rejected`
+        // 数，才能回答「结构化函数池满几次」这个段分裂的启动判据。
+        plan.stats.poolfull_rejected = plan
+            .rejected
+            .iter()
+            .filter(|(_, why)| *why == "pool-full")
+            .count();
+        plan.stats.unstructured = ctx.unstructured;
     }
     if dump_on() {
         plan.stats.max_live_bases = max_overlap(
