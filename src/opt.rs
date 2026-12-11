@@ -748,9 +748,8 @@ pub fn optimize_with_full_target(
         if !opt_skipped("cross_function_dce") {
             crate::facts::run_pass("cross_function_dce", module, &mut facts, cross_function_dce);
         }
-        // `qualifier_aware` 是纯 no-op 走查（只做 const 全局的存储检测，所有
-        // 警告分支都只有注释），删除调用不改产物、只省一次全 AST；若将来真要发诊断，
-        // 另立项。
+        // 旧的 `qualifier_aware` 走查已删除：它只收集 const 全局后把检测
+        // 结果丢在注释里，既无调用点也无诊断输出。若将来真要发诊断，另立项。
     }
     if level >= 1 && !code16 && !skip("ssa") {
         // SSA pass pipeline (strength reduction, IVOP, TCO, etc.)
@@ -2425,186 +2424,6 @@ fn compute_rt_cone_from_facts(
         }
     }
     cone
-}
-
-/// Qualifier-aware optimization: const/volatile/restrict utilization.
-///
-/// - **const**: Collect global `const` variables and warn on stores to them.
-///   Const globals are placed in read-only sections by the linker, so stores
-///   would cause runtime faults.
-/// - **volatile**: Already handled above - functions accessing volatile globals
-///   skip SSA optimization to preserve load/store ordering.
-/// - **restrict**: Function parameters with restrict qualifier indicate
-///   non-aliasing pointers. This information is available for future alias
-///   analysis improvements (currently alias_analysis in src/ssa/passes.rs does
-///   not use restrict hints).
-fn qualifier_aware_optimization(module: &mut Module) {
-    let prog = module.source();
-    // Collect const global variable names
-    let const_globals: std::collections::HashSet<String> = prog
-        .decls
-        .iter()
-        .filter_map(|d| match d {
-            Decl::Var(v) if v.quals.is_const() => Some(v.name.name.to_string()),
-            _ => None,
-        })
-        .collect();
-    // Check for stores to const globals and emit warnings
-    if !const_globals.is_empty() {
-        for decl in &prog.decls {
-            if let Decl::Func(f) = decl {
-                if let Some(body) = &f.body {
-                    check_stores_to_const_globals(body, &const_globals);
-                }
-            }
-        }
-    }
-}
-
-/// Check for stores to const global variables and emit warnings.
-fn check_stores_to_const_globals(block: &Block, const_globals: &std::collections::HashSet<String>) {
-    check_items_for_const_stores(&block.items, const_globals)
-}
-
-/// 项列表层面。`switch` 除了 `cases` 还有一份 `prelude`（第一个 `case` 之前的语句），
-/// 它们不是 `Block`，所以这一层要能单独收。漏它等于「写进 `const` 全局但不报」。
-fn check_items_for_const_stores(
-    items: &[BlockItem],
-    const_globals: &std::collections::HashSet<String>,
-) {
-    for item in items {
-        match item {
-            BlockItem::Stmt(s) => check_stmt_for_const_stores(s, const_globals),
-            BlockItem::Decl(Decl::Var(v)) => {
-                if let Some(init) = &v.init {
-                    check_expr_for_const_stores(init, const_globals);
-                }
-            },
-            _ => {},
-        }
-    }
-}
-
-fn check_stmt_for_const_stores(stmt: &Stmt, const_globals: &std::collections::HashSet<String>) {
-    match stmt {
-        Stmt::Expr { e, .. } => check_expr_for_const_stores(e, const_globals),
-        Stmt::Return { val: Some(e), .. } => check_expr_for_const_stores(e, const_globals),
-        Stmt::If {
-            cond, then_, else_, ..
-        } => {
-            check_expr_for_const_stores(cond, const_globals);
-            check_stmt_for_const_stores(then_, const_globals);
-            if let Some(e) = else_ {
-                check_stmt_for_const_stores(e, const_globals);
-            }
-        },
-        Stmt::While { cond, body, .. } | Stmt::Do { cond, body, .. } => {
-            check_expr_for_const_stores(cond, const_globals);
-            check_stmt_for_const_stores(body, const_globals);
-        },
-        Stmt::For {
-            init,
-            cond,
-            step,
-            body,
-            ..
-        } => {
-            if let Some(init_stmt) = init {
-                check_stmt_for_const_stores(init_stmt, const_globals);
-            }
-            if let Some(cond_expr) = cond {
-                check_expr_for_const_stores(cond_expr, const_globals);
-            }
-            if let Some(step_expr) = step {
-                check_expr_for_const_stores(step_expr, const_globals);
-            }
-            check_stmt_for_const_stores(body, const_globals);
-        },
-        Stmt::Block { b, .. } => check_stores_to_const_globals(b, const_globals),
-        Stmt::Switch {
-            expr,
-            cases,
-            prelude,
-            ..
-        } => {
-            check_expr_for_const_stores(expr, const_globals);
-            check_items_for_const_stores(prelude, const_globals);
-            for case in cases {
-                check_stores_to_const_globals(&case.body, const_globals);
-            }
-        },
-        _ => {},
-    }
-}
-
-fn check_expr_for_const_stores(expr: &Expr, const_globals: &std::collections::HashSet<String>) {
-    match expr {
-        Expr::Assign { l, .. } => {
-            // Check if assigning to a const global
-            // Note: Warning emission would require diagnostic infrastructure
-            // integration. For now, we just detect the pattern.
-            if let Expr::Ident { name, .. } = l.as_ref() {
-                if const_globals.contains(name.name.as_str()) {
-                    // Store to const global detected - would emit warning
-                    // if diagnostic infrastructure was integrated here
-                }
-            }
-        },
-        Expr::Binop { l, r, .. } | Expr::Comma { l, r, .. } => {
-            check_expr_for_const_stores(l, const_globals);
-            check_expr_for_const_stores(r, const_globals);
-        },
-        Expr::Unary { e, .. }
-        | Expr::Cast { e, .. }
-        | Expr::AddrOf { e, .. }
-        | Expr::Deref { e, .. }
-        | Expr::Real { e, .. }
-        | Expr::Imag { e, .. } => {
-            check_expr_for_const_stores(e, const_globals);
-        },
-        Expr::Call { callee, args, .. } => {
-            check_expr_for_const_stores(callee, const_globals);
-            for arg in args {
-                check_expr_for_const_stores(arg, const_globals);
-            }
-        },
-        Expr::Index { arr, idx, .. } => {
-            check_expr_for_const_stores(arr, const_globals);
-            check_expr_for_const_stores(idx, const_globals);
-        },
-        Expr::Member { expr, .. } => check_expr_for_const_stores(expr, const_globals),
-        Expr::Cond {
-            cond, then_, else_, ..
-        } => {
-            check_expr_for_const_stores(cond, const_globals);
-            check_expr_for_const_stores(then_, const_globals);
-            check_expr_for_const_stores(else_, const_globals);
-        },
-        Expr::PostInc { e, .. }
-        | Expr::PostDec { e, .. }
-        | Expr::PreInc { e, .. }
-        | Expr::PreDec { e, .. } => {
-            // Increment/decrement on const global is also an error
-            if let Expr::Ident { name, .. } = e.as_ref() {
-                if const_globals.contains(name.name.as_str()) {
-                    // Increment/decrement of const global detected
-                }
-            }
-            check_expr_for_const_stores(e, const_globals);
-        },
-        Expr::StmtExpr { block, .. } => check_stores_to_const_globals(block, const_globals),
-        Expr::InitList { inits, .. } | Expr::CompoundLit { inits, .. } => {
-            for init in inits {
-                match init {
-                    crate::ast::InitItem::Expr(e) => check_expr_for_const_stores(e, const_globals),
-                    crate::ast::InitItem::Designated { value, .. } => {
-                        check_expr_for_const_stores(value, const_globals)
-                    },
-                }
-            }
-        },
-        _ => {},
-    }
 }
 
 /// 检测函数是否包含 SSA→AST 重建当前无法正确处理的模式:
@@ -5762,8 +5581,12 @@ fn fold_aggregate_value_conditions(module: &mut Module) -> bool {
         return false;
     }
     let candidates: HashSet<String> = arrays.keys().cloned().collect();
+    let mentioning = if candidates.is_empty() {
+        HashSet::new()
+    } else {
+        nonnull_mentioning_decls(module.source(), &candidates)
+    };
     if !candidates.is_empty() {
-        let mentioning = nonnull_mentioning_decls(module.source(), &candidates);
         let escaped = nonnull_aggregate_escapees(module.source(), &candidates, &mentioning);
         arrays.retain(|name, _| !escaped.contains(name));
     }
@@ -5773,9 +5596,17 @@ fn fold_aggregate_value_conditions(module: &mut Module) -> bool {
     let fenv_access = module.source().fenv_access;
 
     let mut changed = false;
-    for decl in &mut module.source_mut().decls {
+    for (idx, decl) in module.source_mut().decls.iter_mut().enumerate() {
         let Decl::Func(f) = decl else { continue };
         let Some(body_ref) = &f.body else { continue };
+        // 折叠数组候选必须提到候选名，折叠 `nonnull` 形参必须真的带该属性。
+        // 这两个必要条件都很便宜，先筛掉无关函数，避免对它做 dispatch、
+        // 声明计数和 copy-facts 四次全树扫描。mentioning 用的是逃逸前的
+        // 超集，所以只会多算不会漏算（与 `fold_nonnull_aggregate_conditions`
+        // 同一准则）。
+        if !mentioning.contains(&idx) && f.nonnull_params.is_empty() {
+            continue;
+        }
         let dispatch = crate::ast_dispatch::collect(body_ref);
         if dispatch.any_asm
             || dispatch.any_nested_func
@@ -11056,6 +10887,707 @@ impl StaticZeroScan<'_> {
     }
 }
 
+// ---- 前置扫描融合前的 debug-only 等价 harness ----
+//
+// 这里不碰生产路径：八趟扫描仍按原顺序、原短路条件执行，写进 `FwdCtx` 的仍是原来的
+// 容器。下面的收集器只在 debug 构建里多跑一遍，把同一函数体的八项原始事实一次性收齐，
+// 再与分离扫描的结果逐字段断言。字段按「先原始事实、后派生事实」固定顺序比较，失败时
+// 函数名加字段名会直接打印。release 构建整块不编译，零成本。
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FwdSeparateFacts {
+    rt_hit: bool,
+    goto_hit: bool,
+    cleanup_fns: HashSet<String>,
+    decl_counts: HashMap<String, usize>,
+    param_names: HashSet<String>,
+    var_types: HashMap<String, Type>,
+    volatile_names: HashSet<String>,
+    automatic_names: HashSet<String>,
+    static_symbols: HashSet<String>,
+    asm_mentioned: HashSet<String>,
+    nondistinct_extra: HashSet<String>,
+    writes: HashMap<String, Vec<String>>,
+    addr_taken: HashSet<String>,
+    incdec: HashSet<String>,
+    pointer_targets: HashMap<String, HashSet<String>>,
+    call_exposed: HashSet<String>,
+    opaque_call: bool,
+    opaque_call_after_nested: bool,
+    any_nested_func: bool,
+}
+
+#[cfg(debug_assertions)]
+#[derive(Debug)]
+struct FwdCombinedFacts {
+    rt_hit: bool,
+    goto_hit: bool,
+    cleanup_fns: HashSet<String>,
+    decl_counts: HashMap<String, usize>,
+    param_names: HashSet<String>,
+    var_types: HashMap<String, Type>,
+    volatile_names: HashSet<String>,
+    automatic_names: HashSet<String>,
+    static_symbols: HashSet<String>,
+    asm_mentioned: HashSet<String>,
+    nondistinct_extra: HashSet<String>,
+    writes: HashMap<String, Vec<Expr>>,
+    addr_taken: HashSet<String>,
+    incdec: HashSet<String>,
+    pointer_targets: HashMap<String, HashSet<String>>,
+    call_exposed: HashSet<String>,
+    opaque_call: bool,
+    opaque_call_after_nested: bool,
+    any_nested_func: bool,
+}
+
+#[cfg(debug_assertions)]
+impl FwdCombinedFacts {
+    fn separate_view(&self) -> FwdSeparateFacts {
+        FwdSeparateFacts {
+            rt_hit: self.rt_hit,
+            goto_hit: self.goto_hit,
+            cleanup_fns: self.cleanup_fns.clone(),
+            decl_counts: self.decl_counts.clone(),
+            param_names: self.param_names.clone(),
+            var_types: self.var_types.clone(),
+            volatile_names: self.volatile_names.clone(),
+            automatic_names: self.automatic_names.clone(),
+            static_symbols: self.static_symbols.clone(),
+            asm_mentioned: self.asm_mentioned.clone(),
+            nondistinct_extra: self.nondistinct_extra.clone(),
+            writes: fwd_writes_view(&self.writes),
+            addr_taken: self.addr_taken.clone(),
+            incdec: self.incdec.clone(),
+            pointer_targets: self.pointer_targets.clone(),
+            call_exposed: self.call_exposed.clone(),
+            opaque_call: self.opaque_call,
+            opaque_call_after_nested: self.opaque_call_after_nested,
+            any_nested_func: self.any_nested_func,
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn fwd_writes_view(writes: &HashMap<String, Vec<Expr>>) -> HashMap<String, Vec<String>> {
+    writes
+        .iter()
+        .map(|(name, values)| (name.clone(), values.iter().map(|e| format!("{e:?}")).collect()))
+        .collect()
+}
+
+/// `var_types` 是「名字 → 类型」表，按**类型文本**比较而不是 `Type::PartialEq`。
+///
+/// 为什么：`Type::PartialEq` 走 `type_equal`，对 VLA 维度里的 `Ident` 按 4 字节符号
+/// 句柄比较（`Sym` 直接整数比）。同一个名字在 AST 里可能有两个不同句柄的节点
+/// （内联复制出来的临时量就是），它们 Debug 文本逐字相同、语义也相同，但
+/// `PartialEq` 判不等。对这张表而言语义口径就是「这个名字的类型形状」，因此用
+/// 类型文本比较（聚合按 `Type` 的 Debug 摘要：名字 + 布局）。
+#[cfg(debug_assertions)]
+fn fwd_var_types_view(var_types: &HashMap<String, Type>) -> HashMap<String, String> {
+    var_types
+        .iter()
+        .map(|(name, ty)| (name.clone(), format!("{ty:?}")))
+        .collect()
+}
+
+#[cfg(debug_assertions)]
+fn assert_fwd_map_equivalent<K, V>(
+    func: &str,
+    field: &str,
+    separate: &HashMap<K, V>,
+    combined: &HashMap<K, V>,
+) where
+    K: Ord + std::hash::Hash + std::fmt::Debug,
+    V: PartialEq + std::fmt::Debug,
+{
+    let mut keys: Vec<&K> = separate.keys().chain(combined.keys()).collect();
+    keys.sort();
+    for key in keys {
+        match (separate.get(key), combined.get(key)) {
+            (Some(a), Some(b)) if a == b => {},
+            (a, b) => panic!("{func}: {field}[{key:?}] 不等：separate={a:?} combined={b:?}"),
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn assert_fwd_scan_equivalent(
+    func: &str,
+    separate: &FwdSeparateFacts,
+    combined: &FwdSeparateFacts,
+) {
+    assert_eq!(separate.rt_hit, combined.rt_hit, "{func}: rt_hit");
+    assert_eq!(separate.goto_hit, combined.goto_hit, "{func}: goto_hit");
+    assert_eq!(separate.cleanup_fns, combined.cleanup_fns, "{func}: cleanup_fns");
+    assert_fwd_map_equivalent(func, "decl_counts", &separate.decl_counts, &combined.decl_counts);
+    assert_eq!(separate.param_names, combined.param_names, "{func}: param_names");
+    assert_fwd_map_equivalent(
+        func,
+        "var_types",
+        &fwd_var_types_view(&separate.var_types),
+        &fwd_var_types_view(&combined.var_types),
+    );
+    assert_eq!(separate.volatile_names, combined.volatile_names, "{func}: volatile_names");
+    assert_eq!(separate.automatic_names, combined.automatic_names, "{func}: automatic_names");
+    assert_eq!(separate.static_symbols, combined.static_symbols, "{func}: static_symbols");
+    assert_eq!(separate.asm_mentioned, combined.asm_mentioned, "{func}: asm_mentioned");
+    assert_eq!(
+        separate.nondistinct_extra, combined.nondistinct_extra,
+        "{func}: nondistinct_extra"
+    );
+    assert_eq!(separate.writes, combined.writes, "{func}: writes");
+    assert_eq!(separate.addr_taken, combined.addr_taken, "{func}: addr_taken");
+    assert_eq!(separate.incdec, combined.incdec, "{func}: incdec");
+    assert_eq!(separate.pointer_targets, combined.pointer_targets, "{func}: pointer_targets");
+    assert_eq!(separate.call_exposed, combined.call_exposed, "{func}: call_exposed");
+    assert_eq!(separate.opaque_call, combined.opaque_call, "{func}: opaque_call");
+    assert_eq!(
+        separate.opaque_call_after_nested, combined.opaque_call_after_nested,
+        "{func}: opaque_call_after_nested"
+    );
+    assert_eq!(separate.any_nested_func, combined.any_nested_func, "{func}: any_nested_func");
+}
+
+/// 八趟扫描各自的下降范围并不完全相同（如 `rt` 不进嵌套函数、`volatile`
+/// 不进 `Invoke`），所以这个 mask 让一次结构递归只把某个表达式交给真正会看它的扫描。
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy)]
+struct FwdScanMask {
+    rt: bool,
+    goto: bool,
+    decl: bool,
+    storage: bool,
+    volatile: bool,
+    copy: bool,
+    cleanup: bool,
+}
+
+#[cfg(debug_assertions)]
+impl FwdScanMask {
+    const ALL: Self = Self {
+        rt: true,
+        goto: true,
+        decl: true,
+        storage: true,
+        volatile: true,
+        copy: true,
+        cleanup: true,
+    };
+
+    fn no_rt(self) -> Self {
+        Self { rt: false, ..self }
+    }
+
+    fn no_goto(self) -> Self {
+        Self {
+            goto: false,
+            ..self
+        }
+    }
+
+    fn expr(self) -> Self {
+        self.no_goto()
+    }
+}
+
+#[cfg(debug_assertions)]
+struct FwdCombinedState<'a> {
+    rt_names: &'a HashSet<String>,
+    rt_hit: bool,
+    goto_hit: bool,
+    cleanup_fns: HashSet<String>,
+    decl_counts: HashMap<String, usize>,
+    var_types: HashMap<String, Type>,
+    volatile_names: HashSet<String>,
+    automatic_names: HashSet<String>,
+    static_symbols: HashSet<String>,
+    asm_mentioned: HashSet<String>,
+    nondistinct_extra: HashSet<String>,
+    writes: HashMap<String, Vec<Expr>>,
+    addr_taken: HashSet<String>,
+    incdec: HashSet<String>,
+    any_nested_func: bool,
+    nested_scope: bool,
+}
+
+#[cfg(debug_assertions)]
+fn collect_fwd_combined_facts(
+    params: &[crate::ast::Param],
+    body: &Block,
+    rt_names: &HashSet<String>,
+    global_names: &HashSet<String>,
+    global_asm: bool,
+    initial_var_types: &HashMap<String, Type>,
+    initial_volatile: &HashSet<String>,
+) -> FwdCombinedFacts {
+    let mut st = FwdCombinedState {
+        rt_names,
+        rt_hit: false,
+        goto_hit: false,
+        cleanup_fns: HashSet::new(),
+        decl_counts: HashMap::new(),
+        var_types: initial_var_types.clone(),
+        volatile_names: initial_volatile.clone(),
+        automatic_names: HashSet::new(),
+        static_symbols: HashSet::new(),
+        asm_mentioned: HashSet::new(),
+        nondistinct_extra: HashSet::new(),
+        writes: HashMap::new(),
+        addr_taken: HashSet::new(),
+        incdec: HashSet::new(),
+        any_nested_func: false,
+        nested_scope: false,
+    };
+    let param_names: HashSet<String> = params
+        .iter()
+        .filter_map(|p| p.name.as_ref().map(|id| id.name.to_string()))
+        .collect();
+    for p in params {
+        if let Some(id) = &p.name {
+            st.var_types.insert(id.name.to_string(), p.ty.clone());
+            if p.quals.is_volatile() || crate::ast::type_has_volatile(&p.ty) {
+                st.volatile_names.insert(id.name.to_string());
+            }
+        }
+    }
+    fwd_combined_items(&body.items, &mut st, FwdScanMask::ALL, false);
+    if global_asm {
+        st.nondistinct_extra
+            .extend(st.static_symbols.iter().cloned());
+    }
+    // 派生事实与生产路径调同一组函数：原始事实各自独立，派生口径不许出现第二份。
+    let pointer_targets =
+        known_pointer_targets(&st.writes, &st.addr_taken, &st.asm_mentioned, &st.incdec);
+    let (call_exposed, opaque_call) =
+        analyze_call_exposure(body, &st.automatic_names, &pointer_targets);
+    let opaque_call_after_nested = opaque_call || st.any_nested_func;
+    let _ = global_names;
+    FwdCombinedFacts {
+        rt_hit: st.rt_hit,
+        goto_hit: st.goto_hit,
+        cleanup_fns: st.cleanup_fns,
+        decl_counts: st.decl_counts,
+        param_names,
+        var_types: st.var_types,
+        volatile_names: st.volatile_names,
+        automatic_names: st.automatic_names,
+        static_symbols: st.static_symbols,
+        asm_mentioned: st.asm_mentioned,
+        nondistinct_extra: st.nondistinct_extra,
+        writes: st.writes,
+        addr_taken: st.addr_taken,
+        incdec: st.incdec,
+        pointer_targets,
+        call_exposed,
+        opaque_call,
+        opaque_call_after_nested,
+        any_nested_func: st.any_nested_func,
+    }
+}
+
+#[cfg(debug_assertions)]
+fn fwd_combined_items(
+    list: &[BlockItem],
+    st: &mut FwdCombinedState<'_>,
+    mask: FwdScanMask,
+    nested: bool,
+) {
+    for item in list {
+        match item {
+            BlockItem::Decl(Decl::Var(v)) => {
+                if mask.decl {
+                    *st.decl_counts.entry(v.name.name.to_string()).or_insert(0) += 1;
+                }
+                if mask.cleanup {
+                    if let Some(cf) = &v.cleanup_fn {
+                        st.cleanup_fns.insert(cf.clone());
+                    }
+                }
+                if mask.volatile && (v.quals.is_volatile() || crate::ast::type_has_volatile(&v.ty))
+                {
+                    st.volatile_names.insert(v.name.name.to_string());
+                }
+                if mask.storage {
+                    st.var_types.insert(v.name.name.to_string(), v.ty.clone());
+                    let has_static_storage = v.is_static || v.is_extern || v.is_thread_local;
+                    if has_static_storage {
+                        st.static_symbols.insert(v.name.name.to_string());
+                    } else {
+                        st.automatic_names.insert(v.name.name.to_string());
+                    }
+                    if v.alias_name.is_some()
+                        || v.copy_fn.is_some()
+                        || v.asm_label.is_some()
+                        || v.register_name.is_some()
+                    {
+                        st.asm_mentioned.insert(v.name.name.to_string());
+                        if has_static_storage {
+                            st.nondistinct_extra.insert(v.name.name.to_string());
+                            for target in [
+                                v.alias_name.as_deref(),
+                                v.copy_fn.as_deref(),
+                                v.asm_label.as_deref(),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            {
+                                st.nondistinct_extra.insert(target.to_string());
+                            }
+                        }
+                    }
+                }
+                if let Some(init) = &v.init {
+                    fwd_combined_expr(init, st, mask, nested);
+                }
+            },
+            BlockItem::Decl(Decl::Func(inner)) => {
+                if !nested {
+                    st.any_nested_func = true;
+                }
+                if let Some(body) = &inner.body {
+                    fwd_combined_items(&body.items, st, mask.no_rt(), true);
+                }
+            },
+            BlockItem::Stmt(s) => fwd_combined_stmt(s, st, mask, nested),
+            _ => {},
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn fwd_combined_stmt(s: &Stmt, st: &mut FwdCombinedState<'_>, mask: FwdScanMask, nested: bool) {
+    match s {
+        Stmt::Expr { e, .. } | Stmt::Return { val: Some(e), .. } => {
+            fwd_combined_expr(e, st, mask, nested)
+        },
+        Stmt::Return { val: None, .. }
+        | Stmt::Break { .. }
+        | Stmt::Continue { .. }
+        | Stmt::Fallthrough { .. } => {},
+        Stmt::If {
+            cond, then_, else_, ..
+        } => {
+            fwd_combined_expr(cond, st, mask.expr(), nested);
+            fwd_combined_stmt(then_, st, mask, nested);
+            if let Some(else_) = else_ {
+                fwd_combined_stmt(else_, st, mask, nested);
+            }
+        },
+        Stmt::While { cond, body, .. } | Stmt::Do { cond, body, .. } => {
+            fwd_combined_expr(cond, st, mask.expr(), nested);
+            fwd_combined_stmt(body, st, mask, nested);
+        },
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            if let Some(init) = init {
+                fwd_combined_stmt(init, st, mask.no_goto(), nested);
+            }
+            if let Some(cond) = cond {
+                fwd_combined_expr(cond, st, mask.expr(), nested);
+            }
+            if let Some(step) = step {
+                fwd_combined_expr(step, st, mask.expr(), nested);
+            }
+            fwd_combined_stmt(body, st, mask, nested);
+        },
+        Stmt::Block { b, .. } => fwd_combined_items(&b.items, st, mask, nested),
+        Stmt::Goto { .. } => {
+            if mask.goto {
+                st.goto_hit = true;
+            }
+        },
+        Stmt::GotoIndirect { expr, .. } => {
+            if mask.goto {
+                st.goto_hit = true;
+            }
+            let expr_mask = FwdScanMask {
+                rt: false,
+                storage: false,
+                volatile: false,
+                decl: false,
+                ..mask.expr()
+            };
+            fwd_combined_expr(expr, st, expr_mask, nested);
+        },
+        Stmt::Label { stmt, .. } => {
+            if mask.goto {
+                st.goto_hit = true;
+            }
+            // `func_contains_rt_call` 没有 Label 臂：标号内的 returns_twice 调用它看不见。
+            fwd_combined_stmt(stmt, st, mask.no_rt(), nested);
+        },
+        Stmt::Switch {
+            expr,
+            cases,
+            prelude,
+            ..
+        } => {
+            fwd_combined_expr(expr, st, mask.expr(), nested);
+            fwd_combined_items(prelude, st, mask, nested);
+            for case in cases {
+                fwd_combined_items(&case.body.items, st, mask, nested);
+            }
+        },
+        Stmt::AsmGoto { data, .. } => {
+            if mask.goto {
+                st.goto_hit = true;
+            }
+            let crate::ast::AsmGotoPayload {
+                inputs, outputs, ..
+            } = &**data;
+            let expr_mask = FwdScanMask {
+                rt: false,
+                decl: false,
+                volatile: false,
+                ..mask.expr()
+            };
+            for e in inputs.iter().chain(outputs) {
+                fwd_combined_expr(e, st, expr_mask, nested);
+            }
+        },
+        Stmt::Invoke { call, .. } => {
+            let expr_mask = FwdScanMask {
+                decl: false,
+                volatile: false,
+                ..mask
+            };
+            fwd_combined_stmt(call, st, expr_mask, nested);
+        },
+        Stmt::EhLandingPad {
+            object, selector, ..
+        } => {
+            let expr_mask = FwdScanMask {
+                decl: false,
+                volatile: false,
+                ..mask.expr()
+            };
+            fwd_combined_expr(object, st, expr_mask, nested);
+            fwd_combined_expr(selector, st, expr_mask, nested);
+        },
+    }
+}
+
+#[cfg(debug_assertions)]
+fn fwd_combined_expr(e: &Expr, st: &mut FwdCombinedState<'_>, mask: FwdScanMask, nested: bool) {
+    // goto/标号在本 IR 里是**语句**变体，不存在“表达式里的 goto”。生产扫描
+    // `block_mentions_goto_or_label` 也只沿语句树走，并且**不下降进语句表达式**：
+    // C 语义下语句表达式里的 goto 只能在本语句表达式内跳转（不能跨出），因此不影响
+    // 外层的直线位置轴，函数不必因此整函数放弃。
+    // 所以一进表达式就关掉 goto 位：否则语句表达式里的 `goto`/标号会让融合收集器
+    // 多报 `goto_hit`，与生产口径不一致（实测 35 个夹具在此分歧）。
+    let mask = mask.no_goto();
+    if mask.cleanup {
+        if let Expr::StmtExpr { block, .. } = e {
+            fwd_combined_cleanup_block(block, st);
+        }
+    }
+    match e {
+        Expr::Call { callee, args, .. } => {
+            if mask.rt && callee_rt_name(callee).is_some_and(|name| st.rt_names.contains(&name)) {
+                st.rt_hit = true;
+            }
+            // `expr_contains_rt_call` 只看 callee 的函数名，不下降进 callee 子树。
+            fwd_combined_expr(callee, st, mask.no_rt(), nested);
+            for arg in args {
+                fwd_combined_expr(arg, st, mask, nested);
+            }
+        },
+        Expr::Assign { l, r, .. } => {
+            if mask.copy {
+                if let Expr::Ident { name, .. } = l.as_ref() {
+                    st.writes
+                        .entry(name.name.to_string())
+                        .or_default()
+                        .push(r.as_ref().clone());
+                }
+            }
+            fwd_combined_expr(l, st, mask, nested);
+            fwd_combined_expr(r, st, mask, nested);
+        },
+        Expr::PostInc { e: x, .. }
+        | Expr::PostDec { e: x, .. }
+        | Expr::PreInc { e: x, .. }
+        | Expr::PreDec { e: x, .. } => {
+            if mask.copy {
+                if let Expr::Ident { name, .. } = x.as_ref() {
+                    st.incdec.insert(name.name.to_string());
+                }
+            }
+            fwd_combined_expr(x, st, mask, nested);
+        },
+        Expr::AddrOf { e: x, .. } => {
+            if mask.copy {
+                if let Some(name) = addr_base_name(x) {
+                    st.addr_taken.insert(name.to_string());
+                }
+            }
+            fwd_combined_expr(x, st, mask, nested);
+        },
+        Expr::AsmExpr { data, .. } => {
+            let crate::ast::AsmPayload {
+                inputs, outputs, ..
+            } = &**data;
+            for op in inputs.iter().chain(outputs.iter()) {
+                if mask.copy {
+                    collect_expr_idents(op, &mut st.asm_mentioned);
+                }
+                fwd_combined_expr(op, st, mask.no_rt(), nested);
+            }
+        },
+        Expr::Binop { l, r, .. }
+        | Expr::Comma { l, r, .. }
+        | Expr::Index { arr: l, idx: r, .. } => {
+            fwd_combined_expr(l, st, mask, nested);
+            fwd_combined_expr(r, st, mask, nested);
+        },
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            fwd_combined_expr(cond, st, mask, nested);
+            fwd_combined_expr(then_, st, mask, nested);
+            fwd_combined_expr(else_, st, mask, nested);
+        },
+        Expr::Unary { e: x, .. }
+        | Expr::Cast { e: x, .. }
+        | Expr::Deref { e: x, .. }
+        | Expr::Member { expr: x, .. } => fwd_combined_expr(x, st, mask, nested),
+        Expr::Real { e: x, .. }
+        | Expr::Imag { e: x, .. }
+        | Expr::VaArg { ap: x, .. }
+        | Expr::SizeofExpr { e: x, .. }
+        | Expr::AlignofExpr { e: x, .. } => fwd_combined_expr(x, st, mask.no_rt(), nested),
+        Expr::StmtExpr { block, .. } => {
+            fwd_combined_items(&block.items, st, mask, nested);
+        },
+        Expr::Offsetof { data, .. } => {
+            let crate::ast::OffsetofPayload { indices, .. } = &**data;
+            let index_mask = FwdScanMask {
+                rt: false,
+                volatile: false,
+                ..mask
+            };
+            for idx in indices {
+                fwd_combined_expr(idx, st, index_mask, nested);
+            }
+        },
+        Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
+            for init in inits {
+                match init {
+                    InitItem::Expr(x) => fwd_combined_expr(x, st, mask, nested),
+                    InitItem::Designated { designator, value } => {
+                        let designator_mask = FwdScanMask {
+                            rt: false,
+                            volatile: false,
+                            copy: false,
+                            ..mask
+                        };
+                        fwd_combined_designator(designator, st, designator_mask, nested);
+                        fwd_combined_expr(value, st, mask, nested);
+                    },
+                }
+            }
+        },
+        Expr::Int { .. }
+        | Expr::Float { .. }
+        | Expr::ComplexLit { .. }
+        | Expr::ComplexIntLit { .. }
+        | Expr::String { .. }
+        | Expr::Char { .. }
+        | Expr::Ident { .. }
+        | Expr::SizeofTy { .. }
+        | Expr::AlignofTy { .. }
+        | Expr::LabelAddr { .. }
+        | Expr::VaArgPack { .. } => {},
+    }
+}
+
+#[cfg(debug_assertions)]
+fn fwd_combined_designator(
+    d: &crate::ast::Designator,
+    st: &mut FwdCombinedState<'_>,
+    mask: FwdScanMask,
+    nested: bool,
+) {
+    match d {
+        crate::ast::Designator::Index(e) => fwd_combined_expr(e, st, mask, nested),
+        crate::ast::Designator::Range(first, last) => {
+            fwd_combined_expr(first, st, mask, nested);
+            fwd_combined_expr(last, st, mask, nested);
+        },
+        crate::ast::Designator::Chain(parts) => {
+            for part in parts {
+                fwd_combined_designator(part, st, mask, nested);
+            }
+        },
+        crate::ast::Designator::Field(_) => {},
+    }
+}
+
+#[cfg(debug_assertions)]
+fn fwd_combined_cleanup_block(b: &Block, st: &mut FwdCombinedState<'_>) {
+    for item in &b.items {
+        match item {
+            BlockItem::Stmt(s) => fwd_combined_cleanup_stmt(s, st),
+            BlockItem::Decl(Decl::Var(v)) => {
+                if let Some(cf) = &v.cleanup_fn {
+                    st.cleanup_fns.insert(cf.clone());
+                }
+            },
+            BlockItem::Decl(Decl::Func(inner)) => {
+                if let Some(body) = &inner.body {
+                    fwd_combined_cleanup_block(body, st);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn fwd_combined_cleanup_stmt(s: &Stmt, st: &mut FwdCombinedState<'_>) {
+    match s {
+        Stmt::Block { b, .. } => fwd_combined_cleanup_block(b, st),
+        Stmt::If { then_, else_, .. } => {
+            fwd_combined_cleanup_stmt(then_, st);
+            if let Some(e) = else_ {
+                fwd_combined_cleanup_stmt(e, st);
+            }
+        },
+        Stmt::While { body, .. } | Stmt::Do { body, .. } => fwd_combined_cleanup_stmt(body, st),
+        Stmt::For { init, body, .. } => {
+            if let Some(i) = init {
+                fwd_combined_cleanup_stmt(i, st);
+            }
+            fwd_combined_cleanup_stmt(body, st);
+        },
+        Stmt::Label { stmt, .. } => fwd_combined_cleanup_stmt(stmt, st),
+        Stmt::Invoke { call, .. } => fwd_combined_cleanup_stmt(call, st),
+        Stmt::Switch { cases, prelude, .. } => {
+            for it in prelude {
+                match it {
+                    BlockItem::Stmt(s) => fwd_combined_cleanup_stmt(s, st),
+                    BlockItem::Decl(Decl::Var(v)) => {
+                        if let Some(cf) = &v.cleanup_fn {
+                            st.cleanup_fns.insert(cf.clone());
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            for case in cases {
+                fwd_combined_cleanup_block(&case.body, st);
+            }
+        },
+        _ => {},
+    }
+}
+
 /// 直线内存转发（store → load）。
 ///
 /// 现场理由：
@@ -11252,6 +11784,9 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
         {
             continue;
         }
+        // debug-only 收集器需要函数改写前的两张共享表种子；release 里这行不存在。
+        #[cfg(debug_assertions)]
+        let fwd_scan_seed = (shared_var_types.clone(), shared_volatile.clone());
         let mut var_types = std::mem::take(&mut shared_var_types);
         let mut volatile_names = std::mem::take(&mut shared_volatile);
         for p in &f.params {
@@ -11287,6 +11822,9 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
             );
         }
         if global_asm {
+            #[cfg(debug_assertions)]
+            function_nondistinct_extra.extend(static_symbols.iter().cloned());
+            #[cfg(not(debug_assertions))]
             function_nondistinct_extra.extend(static_symbols);
         }
         {
@@ -11311,9 +11849,49 @@ fn forward_memory_values(module: &mut Module, strict_aliasing: bool) -> bool {
             let _s = crate::pass_probe::span("forward_memory_values#scan_callx");
             analyze_call_exposure(body, &automatic_names, &pointer_targets)
         };
-        {
+        let any_nested_func = {
             let _s = crate::pass_probe::span("forward_memory_values#scan_nested");
-            opaque_call |= crate::ast_dispatch::collect(body).any_nested_func;
+            crate::ast_dispatch::collect(body).any_nested_func
+        };
+        #[cfg(debug_assertions)]
+        let opaque_call_before_nested = opaque_call;
+        opaque_call |= any_nested_func;
+        #[cfg(debug_assertions)]
+        {
+            // 生产路径已经走完八趟并过完所有 continue；这里只读比较一次，不写任何
+            // 参与改写的容器。`writes` 里的 Expr 没有 PartialEq，转成等价的 Debug
+            // 文本后逐字段比，保证第一个不相等的字段名能报出来。
+            let separate = FwdSeparateFacts {
+                rt_hit,
+                goto_hit,
+                cleanup_fns: cleanup_fns.clone(),
+                decl_counts: decl_counts.clone(),
+                param_names: param_names.clone(),
+                var_types: var_types.clone(),
+                volatile_names: volatile_names.clone(),
+                automatic_names: automatic_names.clone(),
+                static_symbols: static_symbols.clone(),
+                asm_mentioned: asm_mentioned.clone(),
+                nondistinct_extra: function_nondistinct_extra.clone(),
+                writes: fwd_writes_view(&writes),
+                addr_taken: addr_taken.clone(),
+                incdec: incdec.clone(),
+                pointer_targets: pointer_targets.clone(),
+                call_exposed: call_exposed.clone(),
+                opaque_call: opaque_call_before_nested,
+                opaque_call_after_nested: opaque_call,
+                any_nested_func,
+            };
+            let combined = collect_fwd_combined_facts(
+                &f.params,
+                body,
+                &rt_names,
+                &global_names,
+                global_asm,
+                &fwd_scan_seed.0,
+                &fwd_scan_seed.1,
+            );
+            assert_fwd_scan_equivalent(f.name.name.as_ref(), &separate, &combined.separate_view());
         }
         let stable: std::collections::HashSet<String> = param_names
             .iter()
@@ -26444,6 +27022,144 @@ mod tests {
         for src in cases {
             assert_memory_forward_condition(src, None);
         }
+    }
+
+    /// 前置扫描断言每次 `forward_memory_values` 都会跑（debug 构建）；这里再显式
+    /// 证明被八趟判据拒掉的函数不仅不误报，连AST 都逐字节不变。
+    fn assert_fwd_scan_noop_fixture(src: &str) {
+        let (prog, diags) = crate::parser::parse(src.as_bytes(), "<fwd-scan-noop-test>");
+        let errs: Vec<String> = diags
+            .iter()
+            .filter(|d| matches!(d.sev, crate::diagnostics::Severity::Error))
+            .map(|d| d.msg.clone())
+            .collect();
+        assert!(errs.is_empty(), "夹具不该有错：{errs:?}\n源：{src}");
+        let (mut module, _) = ir::lower(prog).expect("lower");
+        let before = format!("{:?}", module.source());
+        assert!(!forward_memory_values(&mut module, true), "该夹具应被前置判据跳过");
+        assert_eq!(before, format!("{:?}", module.source()), "跳过路径不应改 AST");
+    }
+
+    #[test]
+    fn forward_scan_equivalence_straight_line_fixture() {
+        // `x = 1` 后无别名/asm/call 破坏，生产路径必须仍然折掉比较；断言不误报。
+        assert_memory_forward_condition(
+            "void link_error(void); void foo(void) { int x = 1; if (x != 1) link_error(); }",
+            Some(false),
+        );
+    }
+
+    #[test]
+    fn forward_scan_equivalence_volatile_asm_cleanup_fixture() {
+        // volatile + asm-label + 内联 asm 都不会触发 continue，等价断言本身必须跑到。
+        assert_memory_forward_condition(
+            "void link_error(void);
+             void foo(void) {
+                 volatile int x = 1;
+                 int y __asm__(\"yreg\") = 2;
+                 __asm__(\"\" : : \"r\"(y));
+                 if (x != 1) link_error();
+             }",
+            None,
+        );
+        // cleanup 命中提前 continue：这里验证被跳过的函数不误报且生产产物不变。
+        let cleanup_src = "void link_error(void); void cleanup_fn(int *p) { (void)p; }
+                           void foo(void) {
+                               int x __attribute__((cleanup(cleanup_fn))) = 1;
+                               if (x != 1) link_error();
+                           }";
+        assert_fwd_scan_noop_fixture(cleanup_src);
+    }
+
+    #[test]
+    fn forward_scan_equivalence_nested_func_and_switch_fixture() {
+        // 嵌套函数先让 `opaque_call` 置位；`switch` 的 case 不算 goto，外层直线事实
+        // 仍应折掉。这条同时覆盖融合收集器对嵌套体和 switch 分支的递归。
+        assert_memory_forward_condition(
+            "void link_error(void);
+             void foo(int n) {
+                 int inner(int m) { switch (m) { case 1: return 1; default: return 0; } }
+                 int x = 1;
+                 if (x != 1) link_error();
+                 (void)inner(n);
+             }",
+            Some(false),
+        );
+    }
+
+    /// 这条 pass 之后，`foo` 里第一个 `if` 的条件是否已被折成常量。
+    fn fwd_condition_is_folded(src: &str) -> bool {
+        let (prog, diags) = crate::parser::parse(src.as_bytes(), "<memory-forward-test>");
+        let errs: Vec<String> = diags
+            .iter()
+            .filter(|d| matches!(d.sev, crate::diagnostics::Severity::Error))
+            .map(|d| d.msg.clone())
+            .collect();
+        assert!(errs.is_empty(), "夹具不该有错：{errs:?}\n源：{src}");
+        let (mut module, _) = ir::lower(prog).expect("lower");
+        forward_memory_values(&mut module, true);
+        let f = module
+            .source()
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Func(f) if f.name.name == "foo" => Some(f),
+                _ => None,
+            })
+            .expect("foo");
+        let cond = f
+            .body
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .find_map(|item| match item {
+                BlockItem::Stmt(Stmt::If { cond, .. }) => Some(cond),
+                _ => None,
+            })
+            .expect("if");
+        matches!(fold_expr(cond.clone(), false), Expr::Int { .. })
+    }
+
+    #[test]
+    fn forward_scan_equivalence_stmt_expr_goto_fixture() {
+        // 语句表达式**内部**的 goto/标号不改变生产口径：C 语义下 goto 不能跨出语句
+        // 表达式（跳进语句表达式是未定义行为），因此它绕不过语句表达式之外的存储，
+        // 外层的直线位置轴依然成立，函数不该被整函数放弃。
+        // 这里断言的是「加不加这条 goto，处理结果一致」——口径本身不因 goto 改变。
+        //
+        // 这条同时钉住融合收集器的 goto 判定范围：它必须与
+        // `block_mentions_goto_or_label` 一致（都只看语句层、都不下降进语句表达式），
+        // 否则等价断言会在这类形状上误报（实测 35 个夹具因此分歧）。
+        let without_goto = "void link_error(void);
+             void foo(void) {
+                 int x = 1;
+                 int r = ({
+                     int i = 0;
+                     i++;
+                     x;
+                 });
+                 (void)r;
+                 if (x != 1) link_error();
+             }";
+        let with_goto = "void link_error(void);
+             void foo(void) {
+                 int x = 1;
+                 int r = ({
+                     int i = 0;
+                 L:
+                     i++;
+                     if (i < 2) goto L;
+                     x;
+                 });
+                 (void)r;
+                 if (x != 1) link_error();
+             }";
+        assert_eq!(
+            fwd_condition_is_folded(with_goto),
+            fwd_condition_is_folded(without_goto),
+            "语句表达式内部的 goto 不得改变 forward_memory_values 的处理口径"
+        );
     }
 
     fn assert_pointer_origin_condition(src: &str, expected: Option<bool>) {

@@ -906,8 +906,9 @@ int main(void) {
     assert_eq!(rc, 0, "scalar propagation through static func should work at O2, got rc={rc}");
 }
 
-/// Verify that const/volatile/restrict qualifiers are recognized and
-/// utilized by the optimization passes.
+/// Verify that const/volatile/restrict qualifiers do not break -O2 lowering.
+/// The former `qualifier_aware` walk was deleted; qualifier handling now lives
+/// in semantic analysis and the existing SSA volatility gates.
 #[test]
 #[cfg(unix)]
 fn qualifier_aware_optimization() {
@@ -933,11 +934,8 @@ fn qualifier_aware_optimization() {
     // Verify the object file was created successfully
     assert!(obj.exists(), "object file should exist");
     let _ = fs::remove_file(&obj);
-    // The test passes if compilation succeeds - the qualifier-aware
-    // optimization pass runs internally and handles const/volatile/restrict
-    // appropriately (volatile globals skip SSA optimization, const globals
-    // are collected for read-only analysis, restrict is available for
-    // future alias analysis improvements).
+    // The test passes if compilation succeeds - volatile globals still skip
+    // SSA optimization and const/restrict declarations lower without errors.
 }
 
 // P1-3: IR→SSA volatile qualifier preservation

@@ -85,6 +85,16 @@ fn rebuild_step_budget() -> usize {
     })
 }
 
+/// `DCC_SSA_OFF=phicopy` 时保留重建出的 phi 自赋值，供反向对照定位。
+fn phi_self_copy_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        std::env::var("DCC_SSA_OFF")
+            .map(|v| v.split(',').any(|s| s.trim() == "phicopy"))
+            .unwrap_or(false)
+    })
+}
+
 /// 本次 `rebuild_block` 的「单个循环头最大展开次数」读数（诊断窗口用）。
 pub fn rebuild_expansion_peak() -> usize {
     CYCLE_EXPANSION_PEAK.with(|c| c.get())
@@ -1962,6 +1972,18 @@ fn emit_phi_copies(
                 continue;
             }
             let rhs = resolve_operand(&Operand::Var(src.clone()), env, subst, func);
+            // SSA 版本按基名塌缩后，退化 phi 会在边上发出 `x = x`：两侧重建到
+            // 同一个局部变量，既不搬值也不产生副作用。volatile 赋值是外部
+            // 可见事件，类型转换也不能按纯拷贝删，因此只在同类型、非 volatile
+            // 且变量名逐字相同时抑制。`DCC_SSA_OFF=phicopy` 可恢复旧形态做对照。
+            let identical_local = matches!(
+                &rhs,
+                Expr::Ident { name, .. } if name.name.as_str() == dst_name.as_str()
+            ) && rhs.ty() == phi.dest.ty
+                && !crate::ast::type_has_volatile(&phi.dest.ty);
+            if identical_local && !phi_self_copy_off() {
+                continue;
+            }
             out.push(BlockItem::Stmt(Stmt::Expr {
                 e: Expr::Assign {
                     op: crate::ast::BinOp::Add,
@@ -2445,5 +2467,59 @@ fn emit_rebuild_inst(
             e,
             span: inst.span.clone(),
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diagnostics::Span;
+    use crate::ssa::ir::Phi;
+
+    fn span() -> Span {
+        Span::point("t.c", 1, 1)
+    }
+
+    fn sv(base: &str, version: u32, ty: Type) -> SsaVar {
+        SsaVar {
+            base: base.into(),
+            version,
+            ty,
+            span: span(),
+        }
+    }
+
+    fn func_with_phi(src: SsaVar, dest: SsaVar) -> Function {
+        let mut func = Function::new("f".into(), Type::Int, span());
+        func.add_block("merge".into());
+        func.blocks.get_mut("merge").unwrap().phis.push(Phi {
+            dest,
+            incoming: vec![(src, "entry".into())],
+        });
+        func
+    }
+
+    #[test]
+    fn emit_phi_copies_drops_identical_local_copy() {
+        let func = func_with_phi(sv("x", 1, Type::Int), sv("x", 2, Type::Int));
+        let mut out = Vec::new();
+        emit_phi_copies(&func, &HashMap::new(), &HashMap::new(), "entry", "merge", &mut out);
+        assert!(out.is_empty(), "重建到同一局部名的 phi 副本必须消失");
+    }
+
+    #[test]
+    fn emit_phi_copies_keeps_real_copy() {
+        let func = func_with_phi(sv("y", 1, Type::Int), sv("x", 2, Type::Int));
+        let mut out = Vec::new();
+        emit_phi_copies(&func, &HashMap::new(), &HashMap::new(), "entry", "merge", &mut out);
+        assert_eq!(out.len(), 1, "不同局部名之间仍是真实赋值");
+    }
+
+    #[test]
+    fn emit_phi_copies_keeps_type_changing_copy() {
+        let func = func_with_phi(sv("x", 1, Type::LongLong), sv("x", 2, Type::Int));
+        let mut out = Vec::new();
+        emit_phi_copies(&func, &HashMap::new(), &HashMap::new(), "entry", "merge", &mut out);
+        assert_eq!(out.len(), 1, "同型抑制不能吞掉带转换的赋值");
     }
 }

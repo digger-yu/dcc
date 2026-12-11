@@ -232,7 +232,8 @@ pub enum Policy {
 /// 分类依据见 `function_inline` / `cross_function_dce` /
 /// `cross_variable_dce` / `drop_unused_static_inline_defs` / `fold_*` / `prune_dead_*` /
 /// `ast_gvn` / `loop_opt` / `ipa_modref` / `ssa_regalloc`(= `run_ssa_passes`) 全部
-/// `Invalidates`。`qualifier_aware` 是纯 no-op 走查（只发警告），是唯一 `PreservesFacts`。
+/// `Invalidates`。`qualifier_aware` 只作为事实策略单测里的历史名字保留，
+/// 是唯一 `PreservesFacts`；对应走查已从优化器中删除。
 pub fn pass_policy(name: &str) -> Policy {
     let base = name.split('#').next().unwrap_or(name);
     match base {
