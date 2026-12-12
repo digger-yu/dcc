@@ -5,7 +5,7 @@ sub $0x20,%rsp
 mov %rdi,-0x18(%r13)
 lea 0x0(%rip),%rax
 mov %rax,-0x8(%r13)
-movslq %edi,%rcx
+mov %edi,%ecx
 lea 0x0(%rip),%r11
 movslq (%r11,%rcx,4),%r8
 add %r8,%rax
@@ -13,8 +13,7 @@ mov %rax,-0x10(%r13)
 jmp *%rax
 mov $0x2,%eax
 movslq 0x0(%rip),%r8
-add %r8,%rax
-movslq %eax,%rax
+add %r8d,%eax
 mov %eax,0x0(%rip)
 lea 0x0(%rip),%rax
 push %rax
@@ -50,6 +49,7 @@ je <main>
 call <main>
 jmp <main>
 mov $0x0,%eax
+mov %eax,%eax
 add $0x10,%rsp
 pop %r13
 ret

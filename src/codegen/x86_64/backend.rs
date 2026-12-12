@@ -8,9 +8,7 @@
 //   build_object() : 把 Codegen 内部节镜像序列化为 ELF ET_REL / COFF / ET_EXEC
 
 use crate::cli::Arch;
-use crate::codegen::shared::backend::{
-    Backend, CommonImage, CompileInput, ExtraSection, ObjectRelocs, ObjectSymbols, TlsImage,
-};
+use crate::codegen::shared::backend::{Backend, CommonImage, CompileInput};
 use crate::codegen::shared::features::FeatureSet;
 use crate::codegen::x86_64::Codegen;
 use crate::codegen::{build_dwarf_cu, debug_abs_reloc_type};
@@ -40,51 +38,15 @@ impl Backend for Codegen {
         crate::debug::dbg_rss("be-aux-sections");
         crate::debug::dbg_lap("be-aux-sections", &mut lap);
 
-        // Map to CommonImage with explicit field mapping
-        Ok(CommonImage {
-            code: self.code.clone(),
-            rodata: self.rodata.clone(),
-            data: self.data_section.clone(),
-            bss: self.bss_size,
-            tls: TlsImage {
-                offset: 0, // TODO: compute TLS offset from tdata/tbss
-                size: self.tdata_section.len() as u64 + self.tbss_size,
-                decl: None,
-            },
-            symbols: ObjectSymbols {
-                globals: self
-                    .symbols
-                    .iter()
-                    .filter(|s| s.bind == elf::STB_GLOBAL)
-                    .map(|s| s.name.clone())
-                    .collect(),
-                locals: vec![],  // TODO: track local symbols
-                imports: vec![], // TODO: extract import symbols
-            },
-            relocs: ObjectRelocs {
-                rellocs: self
-                    .relocations
-                    .iter()
-                    .map(|r| format!("{:?}", r))
-                    .collect(),
-            },
-            extra_sections: self
-                .extra_sections
-                .iter()
-                .map(|sec| ExtraSection {
-                    name: sec.name.clone(),
-                    content: sec.data.clone(),
-                })
-                .collect(),
-            diagnostics: self.diagnostics.clone(),
-            func_sizes: self
-                .func_sizes
-                .iter()
-                .map(|(k, v)| (k.clone(), *v))
-                .collect(),
-            asm_passthrough: self.asm_passthrough.clone(),
-            asm_passthrough_regions: self.asm_passthrough_regions.clone(),
-        })
+        // x86_64 的节镜像留在 `self` 上，`build_object()` 直接打包；跨后端的
+        // `CommonImage` 在本 arch 上只有诊断/透传字段会被消费。旧写法在这里把
+        // 全部镜像与重定位再复制一遍（含 `format!("{:?}")`），随后全部丢弃；
+        // SQLite `-O0` 干净读数下约 0.09 s。
+        Ok(CommonImage::diagnostics_only(
+            self.diagnostics.clone(),
+            self.asm_passthrough.clone(),
+            self.asm_passthrough_regions.clone(),
+        ))
     }
 
     fn render_asm(&mut self, input: &CompileInput<'_>) -> Result<Vec<u8>, Vec<Diagnostic>> {

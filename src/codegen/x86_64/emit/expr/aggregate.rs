@@ -1608,6 +1608,24 @@ impl Codegen {
                     &[],
                 )); // xor rdx, rdx (零扩展)
             } else {
+                // `DCC_INT32`：4 字节有符号源只保证低 32 位，`cqo` 之前先补一次
+                // 符号扩展；否则 -12345 的高半按 bit63=0 取成 0（成员初始化路径
+                // 与 `store_int128_value` 的同一根因，两处必须同口径）。
+                if crate::codegen::x86_64::emit::expr::int32_model()
+                    && value.ty().size() == 4
+                    && Self::is_signed_int(&value.ty())
+                {
+                    self.emit_insn(
+                        &Insn::mov_ext(
+                            true,
+                            crate::codegen::shared::asm_operand::Width::B32,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                            0,
+                            0,
+                        )
+                        .with_gas("movsxd %eax, %rax".to_string()),
+                    );
+                }
                 self.emit_insn(&Insn::sign_extend_rax_to_rdx(
                     crate::codegen::shared::asm_operand::Width::B64,
                 )); // cqo (符号扩展)

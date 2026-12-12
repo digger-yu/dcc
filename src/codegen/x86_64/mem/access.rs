@@ -2171,7 +2171,7 @@ impl Codegen {
     /// 类型来源:`var_map`（局部变量，`pre_register_vars` 必然登记过）→ 绑定表里携带的
     /// 声明类型（file-scope 的 `register asm` 变量在收集全局时被 `continue` 掉，既不在
     /// `var_map` 也不在 `globals_raw`）→ 8 字节有符号回退。
-    fn var_access_shape(&self, name: &str) -> (usize, bool, bool, bool) {
+    pub(crate) fn var_access_shape(&self, name: &str) -> (usize, bool, bool, bool) {
         let Some(t) = self
             .var_map
             .get(name)

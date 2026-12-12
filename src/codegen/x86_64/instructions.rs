@@ -612,8 +612,6 @@ fn addr_fold_on() -> bool {
 }
 
 impl Codegen {
-    // Core byte emission
-
     /// 指令字节的**唯一追写出口**。函数体内不得再出现 `self.code.push/extend`：
     /// 求值落点的持有记录（`eval_holding`）以「又发了一条指令」为失效点，
     /// 多一个出口就等于那条事实会静默变陈旧。判据：
@@ -1160,10 +1158,26 @@ impl Codegen {
     /// 比编译失败恶劣得多。因此本函数自己造的内部标号必须在函数发射结束时全部
     /// 可解析; 只有合法外部符号 (跳 TU / 内联汇编里声明的全局标签) 才能留给重定位。
     pub(in crate::codegen::x86_64) fn check_pending_labels_closed(&mut self, func_name: &str) {
+        self.check_pending_labels_closed_from(func_name, 0);
+    }
+
+    /// 只检查 `pending[from..]` 的版本。
+    ///
+    /// `pending` 是整个 TU 累积的跳转表（到 `resolve` 阶段才清空），函数收尾时
+    /// 若每次都从 0 扫，就是 O(函数数 × 累计跳转数) 的字符串比较 —— `-O0` 的
+    /// SQLite 上 `check_pending_labels_closed` 实测占 14.8%，紧随其后的
+    /// `__memcmp` 11.5% 也是它在 `labels.contains_key(&String)` 里打出来的。
+    /// 每个函数只需要检查本次发射新增的条目。
+    pub(in crate::codegen::x86_64) fn check_pending_labels_closed_from(
+        &mut self,
+        func_name: &str,
+        from: usize,
+    ) {
         // 先取不变异地拷出名单, 再调 `&mut self` 的上报通道。
+        let start = from.min(self.pending.len());
         let unresolved: Vec<String> = {
             let labels = &self.labels;
-            self.pending
+            self.pending[start..]
                 .iter()
                 .filter(|p| Self::is_internal_label(&p.target) && !labels.contains_key(&p.target))
                 .map(|p| p.target.clone())
@@ -5865,6 +5879,26 @@ mod tests {
         cg.pending.push(jump_to("asm_defined_tag"));
         cg.check_pending_labels_closed("f");
         assert!(cg.diagnostics.is_empty(), "unexpected: {:?}", error_codes(&cg));
+    }
+
+    /// 函数收尾的闭合检查只看本函数新增的 pending 段：`pending` 是整个 TU
+    /// 累积的表，若每次都从 0 扫就是 O(函数数 × 累积跳转数)。
+    #[test]
+    fn pending_label_check_scopes_to_the_given_range() {
+        let mut cg = x86();
+        cg.pending.push(jump_to(".Lfrom_previous_function"));
+        let start = cg.pending.len();
+        cg.check_pending_labels_closed_from("f", start);
+        assert!(
+            cg.diagnostics.is_empty(),
+            "范围外的旧条目不得算进本函数: {:?}",
+            error_codes(&cg)
+        );
+        cg.pending.push(jump_to(".Lnew"));
+        cg.check_pending_labels_closed_from("f", start);
+        assert_eq!(error_codes(&cg), vec!["E1102"]);
+        assert!(cg.diagnostics[0].msg.contains(".Lnew"));
+        assert!(!cg.diagnostics[0].msg.contains(".Lfrom_previous_function"));
     }
 
     /// `movsx r64, DWORD PTR [mem]` 与 32 位零扩展装载必须分属两类。

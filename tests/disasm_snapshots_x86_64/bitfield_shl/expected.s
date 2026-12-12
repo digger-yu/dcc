@@ -16,7 +16,7 @@ and $0x3,%rax
 movabs $0xfffffffc,%r8
 and %r8d,%eax
 mov %r12,%r8
-and $0x3,%r8
+and $0x3,%r8d
 or %r8d,%eax
 and $0x3,%rax
 mov -0x40(%r13),%rcx

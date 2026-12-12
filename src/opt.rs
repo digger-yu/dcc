@@ -72,6 +72,23 @@ fn inline_trace_enabled() -> bool {
     })
 }
 
+/// P0 的 analysis-only 半边：严格通道因 `&&`/`||`/`?:` 的急切求值 bail 时，
+/// 是否仍用 analysis IR 给原 AST 分配寄存器家。
+///
+/// 默认**关**：实测 SQLite speedtest 的墙钟在噪声内（home 9.06 s vs 无 home
+/// 9.08 s，5 轮交错），而 `bar(int,double*)` 这类函数的帧反而从 0x30 涨到 0x40
+/// （多保存两个 callee-saved 号）。这与 `DCC_SHARED_SLOTS_ALL` 的 +1.8% 教训同源：
+/// 先给「本来没有家」的函数加号不是收益，必须连同 live-range/分配质量一起量。
+/// `DCC_IF_COND_HOMES=1` 保留为实验档（readout 与产物都必须显式打开）。
+fn cond_home_fallback_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_IF_COND_HOMES")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    })
+}
+
 /// Emit a single trace line for an inline decision.
 /// Format: `dcc-inline: <decision> <callee> [reason]`
 fn trace_inline_decision(callee: &str, decision: &str, reason: &str) {
@@ -1602,7 +1619,48 @@ fn run_ssa_passes(
                     }
                 }
             } else {
-                opt_skip_trace(f, "ssa-build-none");
+                // P0 的保守半边：严格通道因短路/三元 bail 的函数不重建（保留 AST
+                // 布局与码尺寸），但仍用 analysis-only IR 跑一次寄存器分配，把家写回
+                // 原封不动的 AST。这是「22.2% frame traffic 来自根本不进 SSA 的函数」
+                // 里最安全的一段收益：没有 phi 物化、没有路径展开、没有产物形状变化，
+                // 只有局部从栈槽变成 callee-saved 号。
+                //
+                // 只对**能建出 analysis IR** 的函数生效；其他 bail（聚合赋值、无法
+                // 降级的表达式）在 analysis 通道同样失败，行为与旧路径逐字相同。
+                let mut delivered = false;
+                if register_homes && !opt_skipped("ssa_regalloc") && cond_home_fallback_enabled() {
+                    if let Some(mut ssa) = crate::ssa::build_from_func_analysis(f) {
+                        // 结构化函数的数据流与 rebuild 无关，这里只借它的活性/干涉；
+                        // `unstructured: true` 让分配器按「不重建、只改家」的准入走。
+                        let ctx = crate::ssa::regalloc::Ctx {
+                            debug_info,
+                            taken_regs: taken_regs.clone(),
+                            unstructured: true,
+                            home_params: home_param_names(f, home_params_on),
+                            escaped_names: escaped_names.clone(),
+                            opt_level: level,
+                        };
+                        let plan = {
+                            let _s = crate::pass_probe::span("run_ssa_passes#plan_only_cond_home");
+                            f.body.as_ref().map(|orig| {
+                                crate::ssa::regalloc::plan_and_split(&mut ssa, orig, &ctx)
+                            })
+                        };
+                        if let (Some(mut plan), Some(body)) = (plan, f.body.as_mut()) {
+                            let ps = f.params.as_mut_slice();
+                            let _s = crate::pass_probe::span("run_ssa_passes#deliver_cond_home");
+                            crate::ssa::regalloc::deliver(&ssa, &mut plan, body, ps);
+                            modified = true;
+                            delivered = true;
+                            if facts_on {
+                                facts.mark_dirty(&fkey);
+                            }
+                        }
+                    }
+                }
+                if !delivered {
+                    opt_skip_trace(f, "ssa-build-none");
+                }
             }
             // 本函数的 SSA `Function` 已随上面的 `if let` 块结束而释放，此刻的 RSS 才是
             // 「留给下一个函数的存量」——单调上涨就是留存，个别尖峰就是单函数 IR 爆炸。

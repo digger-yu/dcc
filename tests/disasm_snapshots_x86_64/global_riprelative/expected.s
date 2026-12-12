@@ -4,7 +4,7 @@ mov %rsp,%r13
 sub $0x20,%rsp
 mov %rbx,-0x8(%r13)
 mov %edi,%ebx
-movslq %ebx,%rax
+mov %ebx,%eax
 mov %eax,0x0(%rip)
 xor %eax,%eax
 mov -0x8(%r13),%rbx
@@ -16,6 +16,7 @@ get_i:
 push %r13
 mov %rsp,%r13
 movslq 0x0(%rip),%rax
+mov %eax,%eax
 pop %r13
 ret
 <nop padding>

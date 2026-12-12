@@ -878,3 +878,167 @@ being unavailable exactly where it would pay).
 Caveat recorded for the param-home change: `sqlite3BtreeIndexMoveto` moved the other
 way (0.408 → 0.487 G frame, 1.64 → 1.74 G body) because its four homes now hold
 parameters that locals used to hold. Net across the workload is still −0.5 G frame.
+
+### Runtime: 2026-12-12 short-circuit condition CFG — correct, but flat rebuild loses layout
+
+The "biggest single point" above (16.6% of frame traffic in `&&`/`||` bail
+functions) was prototyped end-to-end: `DCC_IF_COND_CFG=1` makes the strict
+builder **retry only the functions whose first build bailed** on an
+impure/trapping short-circuit, lowering `if` conditions to explicit
+`sc.rhs` → then/else blocks (`Builder::lower_cond_to`). The retry result is
+marked `force_flat`.
+
+Measured on this tree (`sqlite3.c -O2`, same flags as the opening table):
+
+| build | `sqlite3.o` | speedtest1 `--verify` | hash |
+|---|---:|---:|---|
+| gate off | 5,310,544 B | 8.177 s | `65386787…` |
+| gate on (retry) | 5,499,696 B (+3.6%) | 8.622 s (**+5.4%**) | `65386787…` (same) |
+
+- Correctness is fine: the shell workload is byte-identical to gcc and the
+  `--verify` hash matches. 463 retry lines (probe + final build; ≈230
+  functions) succeed.
+- The **structured** rebuild cannot represent a condition that spans several
+  basic blocks: without `force_flat` SQLite fails at runtime with
+  `malformed database schema (z1) - invalid rootpage`. Flat rebuild is the
+  only correct path today, and for these functions it loses the structured
+  loop/if layout — hence the +5.4%.
+- Therefore the gate stays **default off**. The next real step is not
+  another allocator knob: it is teaching the structured rebuild to emit a
+  multi-block condition (or lowering the condition in a way that preserves
+  the structured shape). Frame traffic will drop once these functions get
+  homes, but only if the rebuild does not pay it back in layout.
+
+### 2026-12-12 (continued): value-level CFG — implemented, measured, still default off
+
+The follow-up implements the "lower the operand, not the function" design
+from the bullet above. `DCC_IF_COND_CFG=1` now changes the strict *retry*
+builder as follows:
+
+- `Builder::lower_short_circuit_cfg` lowers an impure `&&` / `||` in **any
+  expression position** to `pre → sc.rhs / sc.join` (the `||` arms swap), with
+  a named result local `__dcc_scN`; `Builder::lower_cond_cfg` does the same
+  for `?:` (`cond.then` / `cond.else` / `cond.join`). `merge_join` inserts the
+  result phi, exactly like an ordinary if/else.
+- The retry is no longer `force_flat`: `DCC_IF_COND_FLAT=1` is the explicit
+  A/B knob. Retry happens only when the first strict build bailed **because
+  of** `&&`/`||`/`?:` (`Builder::bail_cond`); `DCC_IF_COND_ONLY=a,b` narrows it
+  to names for ddmin.
+- Three correctness hazards found by this work were fixed:
+  1. **GVN constant coalescing across a phi-redefined base.** Multiple
+     `__dcc_sc = 0` seeds were value-numbered to an earlier SSA version; after
+     base collapse the merge read the phi's newer value (SQLite divided by
+     zero in `sqlite3PagerSetPagesize`). Result locals use the `__dcc_` prefix
+     that GVN already skips.
+  2. **LICM hoisting the seed out of a loop.** `while (N-- > 0 && *a && ...)`
+     kept the first iteration's seed because LICM treated `__dcc_sc` as a
+     synthetic temp. The result names are now registered in
+     `original_locals`, so LICM/GVN see a real named local.
+  3. **Structured rebuild assumed every phi source shared the dest base.**
+     Copy/Cast propagation can put `phi(dcc_sc, call_tmp)` into the IR; the
+     structured path now emits real edge copies (`emit_phi_copies`) for
+     mixed-base phis and reads the phi dest's own base at the join.
+- The result is semantically clean: `speedtest1 --verify` produces the same
+  hash `65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39` for
+  every configuration below; `cargo test --release`, the fixture gate, and
+  the disassembly snapshots pass.
+
+But the code-shape cost is real. All numbers are `sqlite3.c -O2` with
+`-DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_RTREE -DSQLITE_THREADSAFE=1
+-I.`, the same driver object, and interleaved speedtest rounds on this box:
+
+| build | `sqlite3.o` | speedtest median (5 rounds) | hash |
+|---|---:|---:|---|
+| default (no P0 retry, no home fallback) | 2,612,304 B | 9.076 s | same |
+| `DCC_IF_COND_HOMES=1` (analysis-only homes) | 2,642,160 B (+1.1%) | 9.064 s | same |
+| `DCC_IF_COND_CFG=1` (loop-free retry + homes for loop functions) | 2,721,792 B (+4.2%) | 9.600 s (**+5.8%**) | same |
+| `DCC_IF_COND_CFG=1` (all functions, structured) | 4,239,800 B (+62%) | 9.725 s (**+7.1%**) | same |
+| `DCC_IF_COND_CFG=1 DCC_IF_COND_FLAT=1` | 3,008,184 B (+15%) | 10.000 s (**+10.2%**) | same |
+
+Root cause of the size blow-up is `rebuild_cycle`: with `loop_ctx.is_some()`
+it expands the loop body **per path**, so a multi-block condition inside a
+loop duplicates the downstream code for every arm (nested conditions compound
+it). Excluding loop-containing functions (`ssa::structure::body_has_loop`)
+keeps the retry correct but still loses on run time. Therefore:
+
+- `DCC_IF_COND_CFG` stays **default off**; it is a working, tested
+  implementation, not a shipped optimization.
+- `DCC_IF_COND_HOMES` is also **default off**. Its run time is noise and some
+  functions grow their frame (`bar(int,double*)` goes from 0x30 to 0x40 by
+  saving two callee-saved registers), matching the earlier
+  `DCC_SHARED_SLOTS_ALL` +1.8% lesson.
+- The next P0 step is a structured rebuild that can keep a multi-block
+  condition inside a loop **without path-expanding the loop tail** (a
+  loop-local merge/`stop_at` model, analogous to `branch_join` but active in
+  `loop_ctx`). Until that exists, the honest choice is to leave the gate off.
+
+### P1 status: reducible goto/label functions (already in tree)
+
+`DCC_SSA_UNSTRUCT` is default-on in this tree: functions with
+goto/label/computed-goto that are reducible are rebuilt through
+`force_flat` (one block emitted once, labels/gotos preserved) and get the SSA
+pass pipeline instead of analysis-only homes. `sqlite3.c -O2` with
+`DCC_SSA_UNSTRUCT=0` vs the default produces the same verification hash and
+the same speedtest result family; the object is 2,631,184 B vs 2,612,304 B
+and the interleaved five-round medians were 8.916 s vs 9.054 s (difference
+inside the ~2% noise floor). It is correct and slightly smaller, but this
+workload does not show a wall-clock win; the frame-traffic census (not the
+speedtest) is the right gate for P1, and it should be recorded there before
+claiming a percentage.
+
+### P2: source-level direct-home landed; P3–P4 not attempted
+
+P2's first complete slice is now **on by default** and replaces the old
+"every assignment goes through `%rax`" delivery for the safe subset:
+
+- `DCC_DEST_ASSIGN` (declaration init) and `DCC_DEST_ASSIGN_STMT` (statement
+  assignment) compute the RHS straight into the target local's callee-saved
+  register home. `DCC_DEST_ASSIGN=0` / `DCC_DEST_ASSIGN_STMT=0` are the
+  independent rollback arms.
+- Guards are deliberately conservative: target must not be volatile/static/
+  extern/TLS/register-asm/cleanup/alias/asm-labelled; both sides must be
+  integer/pointer scalars; the RHS must not mention the target; and no RHS
+  name may already live in the same home register (inliner/renaming conflict).
+  `asm`/`StmtExpr` RHS forms are rejected.
+- `X86_64Opcode::gp_reads_writes()` / `rewrite_gp_uses()` remain the generic
+  operand-rewrite infrastructure (tested for `mov`/`lea`/`cmp`/`add`, XMM
+  non-participation and barrier forms). `DCC_COPY_PROP=1` remains a default-off
+  A/B slice; on SQLite it is neutral/slightly negative (2,612,304 →
+  2,612,432 B, `mov`/`lea` 238,354 → 238,383).
+
+Measured on `sqlite3.c -O2`:
+
+| config | `sqlite3.o` | static insns | `mov`/`lea` | speedtest median | hash |
+|---|---:|---:|---:|---:|---|
+| before | 2,612,304 B | 401,225 | 238,354 | 9.118 s | `65386787…` |
+| direct-home default | 2,611,536 B | 400,835 | 237,965 | 9.169 s | same |
+
+The wall clock is inside the ±1% noise floor (five interleaved rounds), so no
+runtime win is claimed; the static copy removal is real (−390 insns, −768 B)
+and the verification hash is unchanged. The 13 `disasm_snapshots_x86_64`
+cases that lost `mov %rax,tmp` were re-recorded intentionally.
+
+A delay-and-drop prototype (`mov dst,src` buffered; pure reads rewritten;
+`mov pd,ps; add pd,x -> lea pd,[ps+x]`) was implemented and removed: the
+staging copies that survive are exactly those whose source is written during
+RHS evaluation, so the pending copy is flushed before any consumer. A real
+win now needs **producer** coalescing with liveness over a buffered
+instruction stream, not more operand rewriting.
+
+- **P3 (frame residency subset)** already has version-home/live-range
+  splitting infrastructure (`DCC_VERSION_HOME`), but it is opt-in because it
+  produces extra locals. On this tree `DCC_VERSION_HOME=1` on `sqlite3.c -O2`
+  grows `sqlite3.o` from 2,612,304 B to 2,634,464 B and the interleaved
+  five-round speedtest median from 8.948 s to 9.057 s (+1.2%): more locals
+  are not free under the base-collapse rebuild. It needs a frame/run-time
+  paired measurement on the exact spill-heavy functions before it can be
+  called a win.
+- **P4 (32-bit value model)** is a whole-value-model change: making 32-bit
+  arithmetic width-aware while keeping consumers width-aware too. A movslq
+  peephole would just move the sign-extension elsewhere.
+
+The checked-in state is: P0 implemented behind explicit gates with fixed
+correctness hazards and measured negative on `sqlite3.c`; P1 present and
+verified; P2's source-level direct-home slice is on by default (static copy
+removal, neutral wall clock), with producer coalescing still requiring a
+buffered/liveness pipeline; P3/P4 untouched.

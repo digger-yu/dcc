@@ -32,10 +32,26 @@ pub(crate) fn swaps_ptr_add_operands(l: &Expr, r: &Expr, op: BinOp) -> bool {
 fn dest_assign_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("DCC_DEST_ASSIGN")
+        std::env::var("DCC_DEST_ASSIGN_STMT")
             .map(|s| s != "0")
-            .unwrap_or(false)
+            .unwrap_or(true)
     })
+}
+
+/// 右值是否提到 `name`，或含有本层不敢当 scratch 的形态（asm / 语句表达式）。
+///
+/// 直接落到目标 home 的前提是「求值过程不会读写那个变量」：C 没有 `restrict` 级
+/// 别名事实，而能给 `Reg` 家的局部本来就**没被取过地址**，所以只要源码里没有同名
+/// 读取，寄存器家就不会被右值看见。asm/语句表达式另行保守拒绝（asm 的 clobber
+/// 名单不在本层建模）。
+fn rhs_dest_assign_safe(e: &Expr, name: &str) -> bool {
+    let mut ok = true;
+    crate::opt::walk_expr_ref(e, &mut |x| match x {
+        Expr::Ident { name: n, .. } if n.name == name => ok = false,
+        Expr::AsmExpr { .. } | Expr::StmtExpr { .. } => ok = false,
+        _ => {},
+    });
+    ok
 }
 
 /// `DCC_RHS_PURE`：把 Binop 左值暂存的「右值不会写 dst」判据从叶子形态扩到整棵纯算术树。
@@ -103,6 +119,68 @@ fn gas_load_from_temp_slot(dst: u8, slot_off: i32) -> String {
 }
 
 impl Codegen {
+    /// 32 位 int 值模型的帧槽读-改-写折叠（见 `super::int32_rmw`）。
+    ///
+    /// `a = a op imm` 在 parser 脱糖后是 `Assign{ l: Ident(a), r: Binop{ l: imm,
+    /// r: Ident(a) } }`（可交换算子 RHS 在左）或 `l/r` 对调（不可交换）。这里收
+    /// `compound_rhs` 已剥掉「读自身」那一侧，只剩常量。发出单条
+    /// `op<l> $imm, -off(%r13)` 只在赋值结果为死值时发：调用方传入 `gen_expr`
+    /// 入口消费出来的 `dead_here`，嵌套求值看不到上一层的死标记，不会误折叠。
+    fn try_int32_rmw(&mut self, l: &Expr, rhs: &Expr, op: BinOp, dead_here: bool) -> bool {
+        if !super::int32_rmw() || !dead_here || self.trapv {
+            return false;
+        }
+        let alu = match op {
+            BinOp::Add => AluOp::Add,
+            BinOp::Sub => AluOp::Sub,
+            BinOp::And => AluOp::And,
+            BinOp::Or => AluOp::Or,
+            BinOp::Xor => AluOp::Xor,
+            _ => return false,
+        };
+        let Expr::Ident { name, .. } = l else {
+            return false;
+        };
+        let Expr::Int { v, .. } = rhs else {
+            return false;
+        };
+        let imm = match i32::try_from(*v) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        // 目标必须是 4 字节整型的具名局部变量，且真的住在帧槽（不是寄存器家）。
+        // 排除 volatile / atomic / upvar / VLA / 全局：这些各有自己的交付契约。
+        if self.is_global_not_local(&name.name)
+            || self.volatile_locals.contains_key(name.name.as_str())
+            || self.upvar_offsets.contains_key(name.name.as_str())
+            || self.vla_offsets.contains_key(name.name.as_str())
+            || crate::ast::type_has_volatile(&l.ty())
+        {
+            return false;
+        }
+        let (sz, _, _, is_struct) = self.var_access_shape(&name.name);
+        if sz != 4 || is_struct || matches!(l.ty(), Type::Bool | Type::Atomic(_)) {
+            return false;
+        }
+        let off = match self.home_for(&name.name) {
+            crate::location::Location::Stack(o) => o,
+            _ => return false,
+        };
+        let insn = Insn::new(
+            X86_64Opcode::AluRm {
+                op: alu,
+                width: Width::B32,
+                dst: OpcodeOperand::Mem(crate::codegen::x86_64::opcode::MemOperand::bp_disp(
+                    13, off as i32,
+                )),
+                src: OpcodeOperand::Imm(imm as i64),
+            },
+            &[],
+        );
+        self.emit_insn(&insn);
+        true
+    }
+
     /// 乘一个**编译期常量**：三档表（`shl` / `lea` / `imul $imm`）。
     ///
     /// 前提由调用方保证：`dst` 里已经是左值、`k` 落在 i32 内、左操作数不是位域。
@@ -1329,10 +1407,15 @@ impl Codegen {
                         None
                     };
                     if let Some(compound_rhs) = compound {
-                        // 仅当 lvalue 含副作用时使用单次求值路径,
-                        // 否则走原有路径 (原有路径对所有类型都正确).
                         if Self::expr_has_side_effects(l) {
                             self.gen_compound_assign_single_eval(l, compound_rhs, binop_op, dst);
+                            return;
+                        }
+                        // 32 位 int 值模型：帧驻留的 `a = a op imm` 折叠成单条
+                        // `op<l> $imm, -off(%r13)`，2 次帧访存降为 1 次。
+                        // 只收「目标是具名局部变量 + RHS 是整型常量 + op 是
+                        // add/sub/and/or/xor」这一窄形；其余一律走原路径。
+                        if self.try_int32_rmw(l, compound_rhs, binop_op, dead_here) {
                             return;
                         }
                     }
@@ -1475,6 +1558,40 @@ impl Codegen {
                     self.push(0); // 保存目标地址 (gen_expr 可能占用 rcx)
                     self.gen_complex_store_rcx(r, &assign_l_ty);
                     return;
+                }
+                // P2 at the source: a discarded assignment to a GP-homed local can
+                // compute the RHS straight into that home, skipping the
+                // `rax -> home` copy.  Only when the RHS never mentions the
+                // target (otherwise the home is also an input to its own
+                // evaluation) and both sides stay in the integer/pointer
+                // channel (floats have their own delivery contract).
+                if dest_assign_enabled() && dead_here {
+                    if let Expr::Ident { name, ty: l_ty, .. } = lv {
+                        let r_ty = r.ty();
+                        let l_ok = l_ty.is_int() || matches!(l_ty, Type::Ptr(_) | Type::Enum(..));
+                        let r_ok = r_ty.is_int()
+                            || matches!(r_ty, Type::Ptr(_) | Type::Array(_, _) | Type::Enum(..));
+                        if l_ok
+                            && r_ok
+                            && !self.is_global_not_local(&name.name)
+                            && !crate::ast::type_has_volatile(l_ty)
+                            && !self.volatile_locals.contains_key(name.name.as_str())
+                            && !self.upvar_offsets.contains_key(name.name.as_str())
+                            && !self.vla_offsets.contains_key(name.name.as_str())
+                            && rhs_dest_assign_safe(r, &name.name)
+                        {
+                            if let crate::location::Location::Reg(rid) = self.home_for(&name.name) {
+                                if rid.bank == crate::location::RegBank::Gp
+                                    && matches!(rid.n, 3 | 12 | 14 | 15)
+                                    && !self.rhs_conflicts_with_home(r, rid.n)
+                                {
+                                    self.gen_expr_decay(r, rid.n);
+                                    self.convert_assign_rhs_in_reg(rid.n, l_ty, &r_ty);
+                                    return;
+                                }
+                            }
+                        }
+                    }
                 }
                 if let Expr::Ident { name, ty: l_ty, .. } = lv {
                     // 段地址槽登记（唯一登记点，理由见 `Codegen::local_addr_seg`）：

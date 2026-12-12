@@ -47,6 +47,12 @@ pub(super) fn needs_flat_rebuild(func: &Function) -> bool {
     func.force_flat
         || func.blocks.len() > MAX_STRUCTURED_REBUILD_BLOCKS
         || crate::ssa::has_multi_exit_cycle(func)
+        // 版本分裂（`DCC_VERSION_HOME`）后，同基名的不同版本是**不同的 AST 局部**，
+        // 结构化重建不能再把 phi dest 当成「某个入值版本的别名」折叠 —— 那条路径
+        // 假定一个基名在重建后是一个可变变量。平面化重建用 `emit_phi_copies` 在
+        // 每条边上发真实拷贝（读写都经 `local_splits.ast_name`），是唯一能承载
+        // 「同基名版本各有各家」的通路。默认档分裂表恒空，所以产物逐字节不变。
+        || !func.local_splits.is_empty()
 }
 
 thread_local! {
@@ -415,7 +421,8 @@ pub fn rebuild_block(func: &Function) -> Block {
 
     // 分裂出的真局部也必须声明（它们不在 `original_locals` 里）。
     // 表由 `regalloc` 算一次存进 `func.local_splits`，重建与交付读同一个答案；
-    // 今天这张表恒空（同基名的版本同一个家），所以产物逐字节不变。
+    // 默认档恒空（同基名的版本同一个家）⇒ 产物逐字节不变；`DCC_VERSION_HOME=1`
+    // 时按版本挑号会产生条目，这里按各自的类型声明它们。
     for (ast_name, _base, _) in func.local_splits.new_locals() {
         if !decl_names.contains(ast_name) {
             decl_names.push(ast_name.clone());
@@ -1155,6 +1162,15 @@ fn rebuild_bb(
     let bb = bb.clone();
     // 0. phi 处理: 将前驱的 SSA 值映射到 phi dest 的基础名
     for phi in &bb.phis {
+        // SSA pass（尤其 Cast/拷贝传播）可以把 phi 的某条入边换成**另一个基名**
+        // 的值（本轮的显式条件 CFG 就常见：`dcc_sc = phi(dcc_sc, call_tmp)`）。
+        // 这时结构化重建不能只把 dest 映射到第一条入边：另一条路径写的是别的
+        // 局部。边的拷贝由 `emit_phi_copies` 在 Jump/Branch 发射点补上，这里把
+        // 读取指向 dest 自己的基名。
+        if phi_has_mixed_sources(func, phi) {
+            cx.env.insert(phi_name(&phi.dest), phi.dest.clone());
+            continue;
+        }
         for (src, pred) in &phi.incoming {
             if pred == bb_name || cx.env.contains_key(&phi_name(&phi.dest)) {
                 cx.env.insert(phi_name(&phi.dest), src.clone());
@@ -1184,6 +1200,10 @@ fn rebuild_bb(
             }));
         },
         Terminator::Jump(t) => {
+            // 结构化重建把目标块内联进来，phi 的边拷贝必须在**跳转前**发。
+            // `emit_phi_copies` 对同基名的边是 no-op，因此正常 if/循环的产物不变；
+            // 只有 pass 把入边换成别的基名（见 `phi_has_mixed_sources`）时才多一条赋值。
+            emit_phi_copies(func, subst, cx.env, bb_name, t, out);
             if let Some((lh, body_set)) = loop_ctx {
                 if t == lh {
                     out.push(BlockItem::Stmt(Stmt::Continue {
@@ -1260,6 +1280,7 @@ fn rebuild_bb(
             let cond_e = resolve_operand(cond, cx.env, subst, func);
             let mut then_items: Vec<BlockItem> = Vec::new();
             let mut then_env = cx.env.clone();
+            emit_phi_copies(func, subst, cx.env, bb_name, t, &mut then_items);
             match loop_ctx {
                 Some((lh, _)) if t == lh => {
                     then_items.push(BlockItem::Stmt(Stmt::Continue {
@@ -1312,6 +1333,7 @@ fn rebuild_bb(
             }
             let mut else_items: Vec<BlockItem> = Vec::new();
             let mut else_env = cx.env.clone();
+            emit_phi_copies(func, subst, cx.env, bb_name, f, &mut else_items);
             match loop_ctx {
                 Some((lh, _)) if f == lh => {
                     else_items.push(BlockItem::Stmt(Stmt::Continue {
@@ -1453,6 +1475,7 @@ fn rebuild_bb(
                 let mut target_items: Vec<BlockItem> = Vec::new();
                 let mut target_env = cx.env.clone();
                 let mut case_visited = cx.visited.clone();
+                emit_phi_copies(func, subst, cx.env, bb_name, target, &mut target_items);
                 // `None`: 每条 case 自带 visited 副本, 链上的多入边块在各条
                 // case 路径里各自展开 (与旧行为一致), 因此不走 `stop_at` 机制。
                 // 续体的边界由 `hard_stop` 划 (见 [`RebuildCtx::hard_stop`])。
@@ -1500,6 +1523,7 @@ fn rebuild_bb(
             let mut def_items: Vec<BlockItem> = Vec::new();
             let mut def_env = cx.env.clone();
             let mut def_visited = cx.visited.clone();
+            emit_phi_copies(func, subst, cx.env, bb_name, default, &mut def_items);
             if switch_edge_blocked(default) {
                 def_items.push(BlockItem::Stmt(Stmt::Break {
                     span: func.span.clone(),
@@ -2086,6 +2110,18 @@ fn rebuild_flat(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut Vec<BlockIte
             span: span.clone(),
         }));
     }
+}
+
+/// phi 的入边里是否有**另一个基名**（而不是 dest 自己的基名/版本）。
+///
+/// 结构化重建按 AST 基名塌缩 SSA 版本；若某条入边被 pass 传播成别的基名
+/// （典型：`dcc_sc = phi(dcc_sc, call_tmp)`），仅靠「把 dest 映射到第一条入边」
+/// 会让另一条路径读到未初始化/过期的槽。判据只看重建后真正落地的局部名。
+fn phi_has_mixed_sources(func: &Function, phi: &crate::ssa::ir::Phi) -> bool {
+    let dst = func.local_splits.ast_name(&phi.dest);
+    phi.incoming
+        .iter()
+        .any(|(src, _)| func.local_splits.ast_name(src) != dst)
 }
 
 /// 在 `from -> to` 这条边上发射 `to` 的 phi 副本赋值。

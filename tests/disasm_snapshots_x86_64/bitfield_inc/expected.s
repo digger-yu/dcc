@@ -11,7 +11,7 @@ mov $0x1,%eax
 mov %rdi,%r8
 mov (%r8),%r8d
 and $0x7,%r8
-add %r8,%rax
+add %r8d,%eax
 and $0x7,%rax
 mov -0x20(%r13),%rcx
 mov (%rcx),%ecx

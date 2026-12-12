@@ -1367,7 +1367,9 @@ pub fn emit(
     }
 
     // Perform compilation through unified trait
+    let mut compile_lap = std::time::Instant::now();
     let image = backend.compile(&input)?;
+    crate::debug::dbg_lap("emit-backend-compile", &mut compile_lap);
 
     // Apply unified diagnostic policy
     if has_fatal_diagnostics(&image.diagnostics) {
@@ -1411,8 +1413,17 @@ pub fn emit(
         }
     }
 
-    // Packaging (ELF ET_REL / ET_EXEC / COFF) is the backend's own responsibility
-    Ok((Emitted::Object(backend.build_object()?), notes))
+    // Packaging (ELF ET_REL / ET_EXEC / COFF) is the backend's own responsibility.
+    // `DCC_DBG_MEM=1` 下单独计时：这一步与 `compile()` 之间还夹着各后端组装
+    // `CommonImage` 的开销，旧读数（`be-aux-sections` 到 `DBGPHASE codegen` 的差额）
+    // 把两者混在一起，分不清是打包还是镜像克隆。
+    let mut lap = std::time::Instant::now();
+    let object = backend.build_object()?;
+    crate::debug::dbg_lap("emit-build-object", &mut lap);
+    drop(image);
+    drop(backend);
+    crate::debug::dbg_lap("emit-drop-state", &mut lap);
+    Ok((Emitted::Object(object), notes))
 }
 
 /// 后端文本均以 ASCII/GAS 语法输出; 非 UTF-8 字节意味着后端渲染出错,

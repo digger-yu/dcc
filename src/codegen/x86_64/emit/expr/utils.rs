@@ -600,6 +600,98 @@ impl Codegen {
     ///   * 名字不是 VLA：VLA 的「地址」在元数据槽里，不是 home 的值；
     ///   * 右值不改写这个名字：旧路径先读 home 算地址，新路径后读，只有右值写那个
     ///     变量才会看到不同的值（见 [`Self::rhs_may_change_home`]）。
+    /// `DCC_DEST_ASSIGN`：语句级 `x = rhs;` / `T x = rhs;` 的右值直接算进
+    /// `x` 的 callee-saved 寄存器家，省掉 `rax -> home` 的交付搬运。
+    fn dest_assign_enabled() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| {
+            std::env::var("DCC_DEST_ASSIGN")
+                .map(|s| s != "0")
+                .unwrap_or(false)
+        })
+    }
+
+    /// 右值是否提到 `name`，或含有本层不建模 clobber 的形态。
+    fn rhs_dest_assign_safe(e: &Expr, name: &str) -> bool {
+        let mut ok = true;
+        crate::opt::walk_expr_ref(e, &mut |x| match x {
+            Expr::Ident { name: n, .. } if n.name == name => ok = false,
+            Expr::AsmExpr { .. } | Expr::StmtExpr { .. } => ok = false,
+            _ => {},
+        });
+        ok
+    }
+
+    /// 右值里有没有名字的家恰好是 `reg`。直接落到目标 home 时，若某个输入
+    /// 变量也住同一号（inliner 重命名/重分配后的冲突），先读后写会把输入盖掉；
+    /// 这一问把那条路挡掉。
+    pub(crate) fn rhs_conflicts_with_home(&mut self, e: &Expr, reg: u8) -> bool {
+        let mut names: Vec<String> = Vec::new();
+        crate::opt::walk_expr_ref(e, &mut |x| {
+            if let Expr::Ident { name, .. } = x {
+                names.push(name.name.to_string());
+            }
+        });
+        names.iter().any(|n| {
+            matches!(
+                self.homes.get(n.as_str()),
+                Some((crate::location::Location::Reg(rid), _))
+                    if rid.bank == crate::location::RegBank::Gp && rid.n == reg
+            )
+        })
+    }
+
+    /// 声明初始化版的 `DCC_DEST_ASSIGN`：成功时值已经落在变量家里，调用方
+    /// 不得再发 `mov_to_stack`。只接受整数/指针标量，且右值不读同名对象。
+    pub(crate) fn try_gen_scalar_init_into_home(
+        &mut self,
+        v: &crate::ast::VarDecl,
+        init: &Expr,
+    ) -> bool {
+        if !Self::dest_assign_enabled() {
+            return false;
+        }
+        if v.is_static
+            || v.is_extern
+            || v.is_thread_local
+            || v.register_name.is_some()
+            || v.cleanup_fn.is_some()
+            || v.alias_name.is_some()
+            || v.asm_label.is_some()
+            || crate::ast::type_has_volatile(&v.ty)
+        {
+            return false;
+        }
+        let r_ty = init.ty();
+        let l_ok = v.ty.is_int() || matches!(v.ty, Type::Ptr(_) | Type::Enum(..));
+        let r_ok =
+            r_ty.is_int() || matches!(r_ty, Type::Ptr(_) | Type::Array(_, _) | Type::Enum(..));
+        if !l_ok || !r_ok {
+            return false;
+        }
+        let name = v.name.name.as_str();
+        if self.is_global_not_local(name)
+            || self.volatile_locals.contains_key(name)
+            || self.upvar_offsets.contains_key(name)
+            || self.vla_offsets.contains_key(name)
+            || !Self::rhs_dest_assign_safe(init, name)
+        {
+            return false;
+        }
+        let crate::location::Location::Reg(rid) = self.home_for(name) else {
+            return false;
+        };
+        if rid.bank != crate::location::RegBank::Gp || !matches!(rid.n, 3 | 12 | 14 | 15) {
+            return false;
+        }
+        if self.rhs_conflicts_with_home(init, rid.n) {
+            return false;
+        }
+        self.gen_expr_decay(init, rid.n);
+        self.convert_assign_rhs_in_reg(rid.n, &v.ty, &r_ty);
+        true
+    }
+
     pub(crate) fn store_home_target(
         &mut self,
         name: &str,

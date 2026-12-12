@@ -8,11 +8,11 @@ mov %rdi,%rbx
 mov %esi,%r12d
 mov %rbx,%rax
 push %rax
-movslq %r12d,%rdi
+mov %r12d,%edi
 mov $0x0,%al
 pop %r11
 call *%r11
-movslq %eax,%rax
+mov %eax,%eax
 mov -0x8(%r13),%rbx
 mov -0x10(%r13),%r12
 add $0x30,%rsp
@@ -27,11 +27,11 @@ mov %rdi,-0x10(%r13)
 mov 0x0(%rip),%rax
 mov %rax,-0x8(%r13)
 push %rax
-movslq -0x10(%r13),%rdi
+mov -0x10(%r13),%edi
 mov $0x0,%al
 pop %r11
 call *%r11
-movslq %eax,%rax
+mov %eax,%eax
 add $0x20,%rsp
 pop %r13
 ret

@@ -465,6 +465,10 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
             // 循环体一次都不执行。但判定也不能把**用户变量**当临时值 (前缀启发式的错),
             // 所以用 `is_synthetic_temp_base`: 它只信「局部声明集 + 参数」。
             let is_temp = is_synthetic_temp_base(func, &d.base);
+            // 短路/三元结果局部（`__dcc_sc*`）必须保留成真实赋值：它是两条控制流
+            // 臂共同写、汇合点按基名读的槽。内联掉其中一条臂的赋值会让另一条路径
+            // 读到未定义值；GVN 也已按 `__dcc_` 前缀跳过它。
+            let is_sc_result = d.base.starts_with("__dcc_sc");
             let use_count = used_ssa.get(&ssa_name).map_or(0, |_| {
                 let mut count = 0;
                 for b in func.blocks.values() {
@@ -513,6 +517,7 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
                 && !asm_mem_operand_addr(func, &ssa_name);
             let mut chain: Option<ExpandedTemp> = None;
             let mut inlineable = is_temp
+                && !is_sc_result
                 && use_count <= 1
                 && !side_effect_unused
                 && !is_eh_pinned

@@ -211,7 +211,8 @@ impl Codegen {
             if bits == 16 {
                 self.emit_insn(&Insn::raw(&[0x66]));
             }
-            self.emit_insn(&Insn::raw(&[Self::rex(w, dst, 0, 0), load_op]));
+            self.emit_rex_if_used(w, dst, 0, 0, bits == 8 && dst >= 4);
+            self.emit_insn(&Insn::raw(&[load_op]));
             self.emit_asm_modrm_mem_only(dst, disp, ASM_BASE_RIP, None, 1);
             return;
         }
@@ -220,7 +221,10 @@ impl Codegen {
         if bits == 16 {
             self.emit_insn(&Insn::raw(&[0x66]));
         }
-        self.emit_insn(&Insn::raw(&[Self::rex(w, dst, index.unwrap_or(0), base)]));
+        // REX 只在确实要扩字段（或 8 位低半需要 REX 存在）时发。以前这条臂恒发
+        // `Self::rex(..)`，32 位名字一出现就会得到空 0x40（`movl (%rbx),%eax`
+        // 编成 `40 8b 03`），被 REX 卫生门禁判为多余前缀。
+        self.emit_rex_if_used(w, dst, index.unwrap_or(0), base, bits == 8 && dst >= 4);
         self.emit_insn(&Insn::raw(&[load_op]));
         let mut modrm = (dst & 7) << 3;
         if !need_disp && disp == 0 {

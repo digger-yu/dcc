@@ -1207,6 +1207,18 @@ pub(crate) const R_LOADSLOT: u16 = 1 << 13;
 /// 411 307 → 410 542 条（−765）、帧读 73 342 → 72 198（−1 144）；Lua `fib(35)`
 /// （7 轮交错）`median` 586 → 575 ms（**−1.9%**，5/7 同向、1 持平），`lvm.o`
 /// 12 586 → 12 579 条、功能输出逐字节相同。两侧 `--verify` 哈希均与 gcc 相同。
+/// `DCC_COPY_PROP`：把本条指令的**读**操作数改写成当前块内「两号相等」事实里的
+/// canonical 源号（`copy[dst] == src`）。P2 的第一小步：它不改发射顺序、不插字节，
+/// 只让已有的 `R_COPY` 去重和后续帧槽转发看见同一条值链。默认关。
+fn copy_prop_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_COPY_PROP")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    })
+}
+
 pub(crate) fn rules_for(level: u8) -> u16 {
     match level {
         0 => 0,
@@ -1649,6 +1661,29 @@ impl BlockState {
     pub(crate) fn decide(&self, insn: &Insn, volatiles: &HashSet<i64>, rules: u16) -> Verdict {
         if rules == 0 {
             return Verdict::Keep;
+        }
+        // P2：先按块内「两号相等」事实改写**读**操作数，再走原有处置。只改当前
+        // 指令的副本，不插字节、不推迟发射；因此不触碰 pc/重定位台账。
+        if copy_prop_on() {
+            if let Some((reads, _)) = insn.op.gp_reads_writes() {
+                if reads != 0 {
+                    let mut changed = false;
+                    let mut n = insn.clone();
+                    n.op.rewrite_gp_uses(&mut |r| {
+                        let s = self.copy.get(r as usize).copied().unwrap_or(NO_REG);
+                        if s != NO_REG && s != r {
+                            changed = true;
+                            s
+                        } else {
+                            r
+                        }
+                    });
+                    if changed {
+                        n.gas_text = None;
+                        return Verdict::Replace(Box::new(n));
+                    }
+                }
+            }
         }
         // 地址中转：基址只是另一个号的副本（R_CPYBASE）
         // 放在 match **之前**而不是各条臂内部：下面每条帧槽臂都在「基址不是 r13」时

@@ -91,6 +91,36 @@ pub struct CommonImage {
     // Additional fields as needed for debug/parallel results
 }
 
+impl CommonImage {
+    /// 只带诊断与内联汇编透传记录，不复制各节镜像。
+    ///
+    /// 后端保留自己的 `Codegen` 状态，`build_object()` 直接从那上面打包；调用方
+    /// `emit()` 只会读 `diagnostics` / `asm_passthrough` / `asm_passthrough_regions`。
+    /// 旧写法把 `code`/`rodata`/`data` 整段克隆、对每条重定位做
+    /// `format!("{:?}")`、再把 `extra_sections` 逐节复制——随后全部丢弃。
+    /// SQLite `-O0` 干净读数下这层镜像组装约 0.09 s，且它随节/重定位数量线性增长。
+    pub fn diagnostics_only(
+        diagnostics: Vec<Diagnostic>,
+        asm_passthrough: Vec<AsmPassthroughRecord>,
+        asm_passthrough_regions: Vec<(u64, Vec<String>)>,
+    ) -> Self {
+        Self {
+            code: Vec::new(),
+            rodata: Vec::new(),
+            data: Vec::new(),
+            bss: 0,
+            tls: TlsImage::default(),
+            symbols: ObjectSymbols::default(),
+            relocs: ObjectRelocs::default(),
+            extra_sections: Vec::new(),
+            diagnostics,
+            func_sizes: BTreeMap::new(),
+            asm_passthrough,
+            asm_passthrough_regions,
+        }
+    }
+}
+
 /// TLS image structure
 #[derive(Default)]
 pub struct TlsImage {

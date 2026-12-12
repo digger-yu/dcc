@@ -950,6 +950,23 @@ impl Codegen {
                                     &expr_ty_for_bool,
                                 );
                             }
+                            // `DCC_INT32`：4 字节有符号值在寄存器里只保证低 32 位。
+                            // 声明返回 8 字节整型而表达式是 `int` 时（隐式宽化），
+                            // 旧模型白送的 `movsxd` 不再存在，交付前必须补上；
+                            // 否则 `long f(void){ return -1; }` 交回 4294967295。
+                            // 返回 `int` 本身仍是规范的低 32 位，不需要这里扩展。
+                            if crate::codegen::x86_64::emit::expr::int32_model()
+                                && func_ret_ty.is_int()
+                                && func_ret_ty.size() == 8
+                                && expr_ty.size() == 4
+                                && (Self::is_signed_int(&expr_ty)
+                                    || matches!(
+                                        &expr_ty,
+                                        Type::Enum(_, _, Some(u)) if Self::is_signed_int(&u.base)
+                                    ))
+                            {
+                                self.convert_assign_rhs_in_reg(0, &func_ret_ty, &expr_ty);
+                            }
                             // Truncate return value to the function's
                             // declared return type width. For types smaller
                             // than int, the BinOp result may have extra bits

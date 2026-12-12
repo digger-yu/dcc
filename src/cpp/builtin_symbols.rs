@@ -495,14 +495,14 @@ pub static BUILTIN_SYMBOLS: &[BuiltinSymbol] = &[
     ef("__builtin_bitreverse16", UShort, &[UShort], false, None),
     ef("__builtin_bitreverse32", UInt, &[UInt], false, None),
     ef("__builtin_bitreverse64", ULong, &[ULong], false, None),
-    ef("__builtin_rotateleft8", UChar, &[UChar, UChar], false, None),
-    ef("__builtin_rotateleft16", UShort, &[UShort, UShort], false, None),
-    ef("__builtin_rotateleft32", UInt, &[UInt, UInt], false, None),
-    ef("__builtin_rotateleft64", ULong, &[ULong, ULong], false, None),
-    ef("__builtin_rotateright8", UChar, &[UChar, UChar], false, None),
-    ef("__builtin_rotateright16", UShort, &[UShort, UShort], false, None),
-    ef("__builtin_rotateright32", UInt, &[UInt, UInt], false, None),
-    ef("__builtin_rotateright64", ULong, &[ULong, ULong], false, None),
+    ef("__builtin_rotateleft8", UChar, &[UChar, UChar], false, Some(UChar)),
+    ef("__builtin_rotateleft16", UShort, &[UShort, UShort], false, Some(UShort)),
+    ef("__builtin_rotateleft32", UInt, &[UInt, UInt], false, Some(UInt)),
+    ef("__builtin_rotateleft64", ULong, &[ULong, ULong], false, Some(ULong)),
+    ef("__builtin_rotateright8", UChar, &[UChar, UChar], false, Some(UChar)),
+    ef("__builtin_rotateright16", UShort, &[UShort, UShort], false, Some(UShort)),
+    ef("__builtin_rotateright32", UInt, &[UInt, UInt], false, Some(UInt)),
+    ef("__builtin_rotateright64", ULong, &[ULong, ULong], false, Some(ULong)),
     eff("__builtin_clz", Int, &[UInt], Some(Int), BuiltinFold::Clz),
     eff("__builtin_clzl", Int, &[ULong], Some(Int), BuiltinFold::Clz),
     eff("__builtin_clzll", Int, &[ULong], Some(Int), BuiltinFold::Clz),
@@ -1495,7 +1495,10 @@ mod tests {
         // `CAccounting`（只记账）升为 `Eager`（注入名字）—— 不注入时 sema 在
         // inline 体内报 undeclared；`c_result` 仍保留，C 侧记账逐字不变
         // （`__builtin_memchr` 原就是 cr，只是换了注入类别，不计入增量）。
-        assert_eq!(accounted, 123, "C 记账条目数变了, 每一处都是 C 前端的结果宽度变更");
+        // 131 = 123 + 8: rotateleft/rotateright 的 8/16/32/64 四个宽度此前只有
+        // 签名没有 C 记账，前端报 W1015 后按 int 收结果；DCC_INT32 下 64 位
+        // 循环移位结果被 int→宽整型的补齐 `movsxd` 截断（实测 rc=24）。
+        assert_eq!(accounted, 131, "C 记账条目数变了, 每一处都是 C 前端的结果宽度变更");
     }
 
     /// 前端**保留**的 11 个特判名字不允许被表抢先回答: 复数族的结果是 `_Complex T`

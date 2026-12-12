@@ -215,9 +215,17 @@ fn asm_register_planner_respects_fixed_gp_constraints() {
         .lines()
         .find(|line| line.contains(".ascii \"fixed "))
         .unwrap_or_else(|| panic!("missing resolved inline asm line: {asm_text}"));
+    // 两个操作数都是 `int`：默认 32 位值模型按 GCC 给 `%eax`/`%edi`（本机
+    // gcc -S 实测同形）；`DCC_INT32=0` 回退臂仍给旧的 64 位名，由旧模型
+    // 「int 已在 rax 里符号扩展」兜底。两臂都认，避免把 A/B 开关测成红。
+    let want = if std::env::var("DCC_INT32").as_deref() == Ok("0") {
+        "fixed %rax %rdi"
+    } else {
+        "fixed %eax %edi"
+    };
     assert!(
-        ascii_line.contains("fixed %rax %rdi"),
-        "planner should honor fixed a/D constraints: {ascii_line}"
+        ascii_line.contains(want),
+        "planner should honor fixed a/D constraints with width-matched names: {ascii_line}"
     );
 }
 

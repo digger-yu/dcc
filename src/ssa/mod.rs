@@ -99,6 +99,8 @@ pub use ir::{
 };
 // `LocMap` 是 `pub struct Function` 的 `pub` 字段类型，与 `OrderedNameSet` 同理必须保 `pub`；
 // 其余三个是 `Location` 的组成件，后端消费时要按名字读，所以也对外。
+#[cfg(test)]
+pub(crate) use build::build_from_func_cond_cfg;
 pub use build::{build_from_func, build_from_func_analysis};
 pub use dump::dump_function;
 pub use location::{LocMap, Location, RegBank, RegId, Splits};

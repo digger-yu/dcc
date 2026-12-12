@@ -319,6 +319,8 @@ pub(crate) enum X87Op {
     EnvMem { store: bool },
 }
 
+use crate::codegen::shared::asm_operand::Width;
+
 /// 移位数量: CL 或 imm8 — 步骤 1 不实现.
 #[derive(Clone, Copy, Debug)]
 #[allow(dead_code)]
@@ -749,16 +751,29 @@ impl X86_64Opcode {
                 dst,
                 src,
             } => {
-                // 形态分支 A0: (Mem, Imm) 的 CMP —— 帧驻留局部的真值测试。
+                // 形态分支 A0: (Mem, Imm) —— 帧驻留局部的真值测试与**就地读-改-写**。
                 // `cmp $0, disp(%r13)` = 80/81/83 /7 + ModRM.r/m=mem；
-                // 只有 CMP 有 mem←imm 编码（TEST 没有），也只接受无 index/seg
-                // 的 [base+disp]，不在这里复刻完整寻址模式。
+                // `addl $3, disp(%r13)` = 83 /0 + ModRM.r/m=mem（32 位 int 形态）。
+                // ModRM.reg 字段取 ALU 操作码：/0=add /1=or /4=and /5=sub /6=xor /7=cmp。
+                // TEST 没有 mem←imm 编码，仍只接受无 index/seg 的 [base+disp]，
+                // 不在这里复刻完整寻址模式。Cmp 的字节序列与历史完全一致。
                 // ModRM/disp 与 gas.rs::modrm_disp_bytes 同一口径（r13/rbp
                 // 在 disp==0 时仍带 disp8），避免字节与 -S 文本各算一套。
                 if let (Operand::Mem(mem), Operand::Imm(imm)) = (dst, src) {
-                    if !matches!(op, AluOp::Cmp) || mem.index.is_some() || mem.seg.is_some() {
+                    if matches!(op, AluOp::Test) || mem.index.is_some() || mem.seg.is_some() {
                         return None;
                     }
+                    let reg_field: u8 = match op {
+                        AluOp::Add => 0,
+                        AluOp::Or => 1,
+                        AluOp::Adc => 2,
+                        AluOp::Sbb => 3,
+                        AluOp::And => 4,
+                        AluOp::Sub => 5,
+                        AluOp::Xor => 6,
+                        AluOp::Cmp => 7,
+                        AluOp::Test => unreachable!(),
+                    };
                     let base = mem.base?;
                     // rm=4 需要 SIB 字节，本分支只服务帧指针（rm=5）这种
                     // [base+disp] 形态；其余交给调用方走更一般的编码路径。
@@ -766,7 +781,7 @@ impl X86_64Opcode {
                         return None;
                     }
                     use crate::codegen::x86_64::emit::gas::modrm_disp_bytes;
-                    let (modrm, disp_bytes) = modrm_disp_bytes(7, base, mem.disp as i64);
+                    let (modrm, disp_bytes) = modrm_disp_bytes(reg_field, base, mem.disp as i64);
                     let mut rex: u8 = 0x40;
                     if matches!(width, Width::B64) {
                         rex |= 0x08; // REX.W
@@ -4049,6 +4064,190 @@ impl X86_64Opcode {
             X86_64Opcode::Pmulld { dst, src } => {
                 format!("pmulld\t{}, {}", fmt_operand(src), fmt_operand(dst))
             },
+        }
+    }
+}
+
+/// GPR 操作数的宽度判定：XMM/向量宽度不参与 GPR 改写。
+fn is_gp_width(w: Width) -> bool {
+    matches!(w, Width::B8 | Width::B16 | Width::B32 | Width::B64)
+}
+
+fn note_use_operand(o: &Operand, reads: &mut u16) {
+    match o {
+        Operand::Reg(r, w) if is_gp_width(*w) => *reads |= 1u16 << *r,
+        Operand::Mem(m) => note_use_mem(m, reads),
+        _ => {},
+    }
+}
+
+fn note_use_mem(m: &MemOperand, reads: &mut u16) {
+    if let Some(b) = m.base {
+        *reads |= 1u16 << b;
+    }
+    if let Some((i, _)) = m.index {
+        *reads |= 1u16 << i;
+    }
+}
+
+fn note_def_operand(o: &Operand, writes: &mut u16) {
+    if let Operand::Reg(r, w) = o {
+        if is_gp_width(*w) {
+            *writes |= 1u16 << *r;
+        }
+    }
+}
+
+fn map_use_operand(o: &mut Operand, f: &mut impl FnMut(u8) -> u8) {
+    match o {
+        Operand::Reg(r, w) if is_gp_width(*w) => *r = f(*r),
+        Operand::Mem(m) => map_use_mem(m, f),
+        _ => {},
+    }
+}
+
+fn map_use_mem(m: &mut MemOperand, f: &mut impl FnMut(u8) -> u8) {
+    if let Some(b) = m.base.as_mut() {
+        *b = f(*b);
+    }
+    if let Some((i, _)) = m.index.as_mut() {
+        *i = f(*i);
+    }
+}
+
+impl X86_64Opcode {
+    /// 通用 operand 改写的**读集/写集**入口（P2 的 copy coalescing 基础设施）。
+    ///
+    /// 返回 `None` = 本变体含有本层不建模的隐式读写（`rax/rdx` 乘除、`cl` 移位、
+    /// 调用/跳转/栈、`Raw`、SIMD/x87 等）。调用方必须把它当**屏障**：先落盘
+    /// 未发出的搬运，再原样发射。宁可少合并一次，不拿“猜的读写集”改机器码。
+    pub(crate) fn gp_reads_writes(&self) -> Option<(u16, u16)> {
+        use X86_64Opcode as Op;
+        let mut r = 0u16;
+        let mut w = 0u16;
+        match self {
+            Op::MovRm { dst, src, .. } => {
+                note_use_operand(src, &mut r);
+                match dst {
+                    Operand::Mem(m) => note_use_mem(m, &mut r),
+                    _ => note_def_operand(dst, &mut w),
+                }
+            },
+            Op::MovExt { dst, src, .. } => {
+                note_use_operand(src, &mut r);
+                note_def_operand(dst, &mut w);
+            },
+            Op::Lea { dst, mem, .. } => {
+                note_def_operand(dst, &mut w);
+                note_use_mem(mem, &mut r);
+            },
+            Op::AluRm { op, dst, src, .. } => {
+                note_use_operand(src, &mut r);
+                match op {
+                    AluOp::Cmp | AluOp::Test => note_use_operand(dst, &mut r),
+                    _ => {
+                        note_use_operand(dst, &mut r);
+                        note_def_operand(dst, &mut w);
+                    },
+                }
+            },
+            Op::ImulRm { dst, src, .. } => {
+                note_use_operand(src, &mut r);
+                note_use_operand(dst, &mut r);
+                note_def_operand(dst, &mut w);
+            },
+            Op::UnaryRm { op, dst, .. } => {
+                if matches!(op, UnaryOp::Mul | UnaryOp::Imul | UnaryOp::Div | UnaryOp::Idiv) {
+                    return None;
+                }
+                note_use_operand(dst, &mut r);
+                note_def_operand(dst, &mut w);
+            },
+            Op::Shift { dst, amount, .. } => {
+                // 隐式 `cl` 的读不是可改写的 GPR operand（移位只认 CL 这个物理号）。
+                if matches!(amount, ShiftAmount::Cl) {
+                    return None;
+                }
+                note_use_operand(dst, &mut r);
+                note_def_operand(dst, &mut w);
+            },
+            Op::Setcc { dst, .. } => note_def_operand(dst, &mut w),
+            Op::BitScan { dst, src, .. } => {
+                note_use_operand(src, &mut r);
+                note_def_operand(dst, &mut w);
+            },
+            Op::Cmovcc { dst, src, .. } => {
+                note_use_operand(src, &mut r);
+                note_use_operand(dst, &mut r);
+                note_def_operand(dst, &mut w);
+            },
+            Op::GprXmm {
+                to_xmm, dst, src, ..
+            } => {
+                if *to_xmm {
+                    note_use_operand(src, &mut r);
+                } else {
+                    note_use_operand(src, &mut r);
+                    note_def_operand(dst, &mut w);
+                }
+            },
+            Op::Cvt2Sd {
+                to_xmm, dst, src, ..
+            } => {
+                if *to_xmm {
+                    note_use_operand(src, &mut r);
+                } else {
+                    note_use_operand(src, &mut r);
+                    note_def_operand(dst, &mut w);
+                }
+            },
+            // 其余变体（调用/跳转/栈/原子/SIMD/x87/Raw）一律屏障。
+            _ => return None,
+        }
+        Some((r, w))
+    }
+
+    /// 只改**读**位置的 GPR 号（`Reg` 与内存 base/index）；写位置不动。
+    ///
+    /// 调用方必须先确认本指令不写被改的那个号（见 `dcc` 的 copy coalescing 规则）：
+    /// 对 `add r, x` 这种读改写形态，改读位置等于同时改写入位置，语义会变。
+    pub(crate) fn rewrite_gp_uses(&mut self, f: &mut impl FnMut(u8) -> u8) {
+        use X86_64Opcode as Op;
+        match self {
+            Op::MovRm { dst, src, .. } => {
+                map_use_operand(src, f);
+                if let Operand::Mem(m) = dst {
+                    map_use_mem(m, f);
+                }
+            },
+            Op::MovExt { src, .. } => map_use_operand(src, f),
+            Op::Lea { mem, .. } => map_use_mem(mem, f),
+            Op::AluRm { op, dst, src, .. } => {
+                map_use_operand(src, f);
+                match op {
+                    AluOp::Cmp | AluOp::Test => map_use_operand(dst, f),
+                    // 读改写：调用方不会在写该号时调用本函数；这里仍只映射源。
+                    _ => {},
+                }
+            },
+            Op::ImulRm { src, .. } => map_use_operand(src, f),
+            // 读改写形态（unary/shift）的 dst 同时是写位置；只改读会把目的号改掉。
+            // 这里不映射，调用方若要传播这种读必须先补一条真实搬运。
+            Op::UnaryRm { .. } | Op::Shift { .. } => {},
+            Op::BitScan { src, .. } => map_use_operand(src, f),
+            Op::Cmovcc { src, .. } => map_use_operand(src, f),
+            Op::GprXmm {
+                to_xmm, dst, src, ..
+            } => {
+                map_use_operand(src, f);
+                if *to_xmm {
+                    let _ = dst;
+                }
+            },
+            Op::Cvt2Sd { to_xmm, src, .. } if *to_xmm => {
+                map_use_operand(src, f);
+            },
+            _ => {},
         }
     }
 }
@@ -7723,5 +7922,85 @@ mod tests {
             width: Width::B64,
             dst: reg(5, Width::B64),
         });
+    }
+
+    #[test]
+    fn operand_rewrite_reads_writes_and_barriers() {
+        let mov = X86_64Opcode::MovRm {
+            width: Width::B64,
+            dst: reg(0, Width::B64),
+            src: reg(1, Width::B64),
+            rip_relative: false,
+        };
+        assert_eq!(mov.gp_reads_writes(), Some((1 << 1, 1 << 0)));
+
+        let mut lea = X86_64Opcode::Lea {
+            dst: reg(8, Width::B64),
+            mem: MemOperand {
+                disp: 4,
+                base: Some(3),
+                index: Some((1, 8)),
+                seg: None,
+            },
+            rip_relative: false,
+        };
+        assert_eq!(lea.gp_reads_writes(), Some(((1 << 3) | (1 << 1), 1 << 8)));
+        lea.rewrite_gp_uses(&mut |r| if r == 1 { 9 } else { r });
+        let X86_64Opcode::Lea { mem, .. } = lea else {
+            unreachable!()
+        };
+        assert_eq!(mem.base, Some(3));
+        assert_eq!(mem.index, Some((9, 8)));
+
+        let cmp = X86_64Opcode::AluRm {
+            op: AluOp::Cmp,
+            width: Width::B64,
+            dst: reg(2, Width::B64),
+            src: reg(3, Width::B64),
+        };
+        assert_eq!(cmp.gp_reads_writes(), Some(((1 << 2) | (1 << 3), 0)));
+        let add = X86_64Opcode::AluRm {
+            op: AluOp::Add,
+            width: Width::B64,
+            dst: reg(2, Width::B64),
+            src: reg(3, Width::B64),
+        };
+        assert_eq!(add.gp_reads_writes(), Some(((1 << 2) | (1 << 3), 1 << 2)));
+
+        assert_eq!(
+            X86_64Opcode::Call {
+                target: Operand::None,
+                pending_rel: false
+            }
+            .gp_reads_writes(),
+            None
+        );
+        assert_eq!(
+            X86_64Opcode::Shift {
+                op: ShiftOp::Shl,
+                width: Width::B64,
+                dst: reg(0, Width::B64),
+                amount: ShiftAmount::Cl,
+            }
+            .gp_reads_writes(),
+            None
+        );
+    }
+
+    #[test]
+    fn operand_rewrite_does_not_touch_xmm_fields() {
+        let mut mov = X86_64Opcode::GprXmm {
+            to_xmm: true,
+            width: Width::B64,
+            dst: reg(1, Width::B128),
+            src: reg(2, Width::B64),
+        };
+        assert_eq!(mov.gp_reads_writes(), Some((1 << 2, 0)));
+        mov.rewrite_gp_uses(&mut |r| if r == 2 { 10 } else { r });
+        let X86_64Opcode::GprXmm { dst, src, .. } = mov else {
+            unreachable!()
+        };
+        assert!(matches!(dst, Operand::Reg(1, Width::B128)));
+        assert!(matches!(src, Operand::Reg(10, Width::B64)));
     }
 }

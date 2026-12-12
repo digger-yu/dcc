@@ -14,8 +14,8 @@ use crate::diagnostics::Span;
 use crate::ssa::build::Builder;
 use crate::ssa::cfg::{collect_all_preds, find_loop_body, ordered_block_names, term_succs};
 use crate::ssa::ir::{
-    collect_uses_kind, rename_uses_in, Function, Inst, InstKind, Operand, OrderedNameSet, Phi,
-    SsaVar, Terminator,
+    collect_uses_kind, rename_uses_in, rename_var_ssa, Function, Inst, InstKind, Operand,
+    OrderedNameSet, Phi, SsaVar, Terminator,
 };
 
 pub(super) fn lower_lvalue(
@@ -309,12 +309,24 @@ pub(super) fn collect_local_decls(
     types: &mut HashMap<String, Type>,
     quals: &mut HashMap<String, crate::ast::QualifierFlags>,
     regnames: &mut HashMap<String, String>,
+    // 同名局部被**不同类型**重复声明（遮蔽）时记下第一个名字。SSA 按基名
+    // 建版本，重建只发一条声明 —— 两种类型的宽度/符号不同时无法共存，整函数
+    // 必须退回 AST 通路（`unpackint` 的 `lua_Unsigned mask` / `int mask` 就是
+    // 实测形状：64 位 mask 被按 32 位发，符号扩展整段失效）。
+    conflict: &mut Option<String>,
 ) {
     for item in items {
         match item {
             BlockItem::Decl(Decl::Var(v)) => {
                 // extern 声明引用全局符号, 不作为局部变量收集
                 if !v.is_extern {
+                    if types
+                        .get(v.name.name.as_str())
+                        .is_some_and(|prev| *prev != v.ty)
+                        && conflict.is_none()
+                    {
+                        *conflict = Some(v.name.name.to_string());
+                    }
                     out.insert(v.name.name.to_string());
                     types.insert(v.name.name.to_string(), v.ty.clone());
                     quals.insert(v.name.name.to_string(), v.quals);
@@ -333,10 +345,12 @@ pub(super) fn collect_local_decls(
                 // `&__inl2$_in` 的基名不是局部对象 ⇒ 副本按 SSA 值发射，随后被
                 // DCE 当死值删掉，取址指向未初始化的槽（-O2 段错误）。
                 if let Some(init) = &v.init {
-                    collect_local_decls_expr(init, out, types, quals, regnames);
+                    collect_local_decls_expr(init, out, types, quals, regnames, conflict);
                 }
             },
-            BlockItem::Stmt(s) => collect_local_decls_stmt(s, out, types, quals, regnames),
+            BlockItem::Stmt(s) => {
+                collect_local_decls_stmt(s, out, types, quals, regnames, conflict)
+            },
             _ => {},
         }
     }
@@ -348,6 +362,11 @@ fn collect_local_decls_stmt(
     types: &mut HashMap<String, Type>,
     quals: &mut HashMap<String, crate::ast::QualifierFlags>,
     regnames: &mut HashMap<String, String>,
+    // 同名局部被**不同类型**重复声明（遮蔽）时记下第一个名字。SSA 按基名
+    // 建版本，重建只发一条声明 —— 两种类型的宽度/符号不同时无法共存，整函数
+    // 必须退回 AST 通路（`unpackint` 的 `lua_Unsigned mask` / `int mask` 就是
+    // 实测形状：64 位 mask 被按 32 位发，符号扩展整段失效）。
+    conflict: &mut Option<String>,
 ) {
     // 本函数必须是**穷举**的: `is_local_object` 以 `original_locals` 为「局部」的唯一真源,
     // 漏掉任何一个可以携带声明的语句形态, 就会把该形态里声明的局部变量误判为文件
@@ -359,14 +378,16 @@ fn collect_local_decls_stmt(
     // 语句表达式里的声明既不在 `original_locals` 里、也不在 `local_types` 里；一旦该
     // 函数进 SSA（解锁 StmtExpr 之后），重建会把这些名字按隐式 `int` 处理。
     match s {
-        Stmt::Block { b, .. } => collect_local_decls(&b.items, out, types, quals, regnames),
+        Stmt::Block { b, .. } => {
+            collect_local_decls(&b.items, out, types, quals, regnames, conflict)
+        },
         Stmt::If {
             cond, then_, else_, ..
         } => {
-            collect_local_decls_expr(cond, out, types, quals, regnames);
-            collect_local_decls_stmt(then_, out, types, quals, regnames);
+            collect_local_decls_expr(cond, out, types, quals, regnames, conflict);
+            collect_local_decls_stmt(then_, out, types, quals, regnames, conflict);
             if let Some(e) = else_ {
-                collect_local_decls_stmt(e, out, types, quals, regnames);
+                collect_local_decls_stmt(e, out, types, quals, regnames, conflict);
             }
         },
         // `for (int i = 0; ...)` 的声明藏在 init 语句里, 与 body 同等重要。
@@ -378,23 +399,23 @@ fn collect_local_decls_stmt(
             ..
         } => {
             if let Some(i) = init {
-                collect_local_decls_stmt(i, out, types, quals, regnames);
+                collect_local_decls_stmt(i, out, types, quals, regnames, conflict);
             }
             if let Some(c) = cond {
-                collect_local_decls_expr(c, out, types, quals, regnames);
+                collect_local_decls_expr(c, out, types, quals, regnames, conflict);
             }
             if let Some(st) = step {
-                collect_local_decls_expr(st, out, types, quals, regnames);
+                collect_local_decls_expr(st, out, types, quals, regnames, conflict);
             }
-            collect_local_decls_stmt(body, out, types, quals, regnames);
+            collect_local_decls_stmt(body, out, types, quals, regnames, conflict);
         },
         Stmt::While { cond, body, .. } => {
-            collect_local_decls_expr(cond, out, types, quals, regnames);
-            collect_local_decls_stmt(body, out, types, quals, regnames);
+            collect_local_decls_expr(cond, out, types, quals, regnames, conflict);
+            collect_local_decls_stmt(body, out, types, quals, regnames, conflict);
         },
         Stmt::Do { body, cond, .. } => {
-            collect_local_decls_stmt(body, out, types, quals, regnames);
-            collect_local_decls_expr(cond, out, types, quals, regnames);
+            collect_local_decls_stmt(body, out, types, quals, regnames, conflict);
+            collect_local_decls_expr(cond, out, types, quals, regnames, conflict);
         },
         Stmt::Switch {
             expr,
@@ -402,30 +423,32 @@ fn collect_local_decls_stmt(
             prelude,
             ..
         } => {
-            collect_local_decls_expr(expr, out, types, quals, regnames);
-            collect_local_decls(prelude, out, types, quals, regnames);
+            collect_local_decls_expr(expr, out, types, quals, regnames, conflict);
+            collect_local_decls(prelude, out, types, quals, regnames, conflict);
             for c in cases {
-                collect_local_decls(&c.body.items, out, types, quals, regnames);
+                collect_local_decls(&c.body.items, out, types, quals, regnames, conflict);
             }
         },
         Stmt::Label { stmt, .. } => {
-            collect_local_decls_stmt(stmt, out, types, quals, regnames);
+            collect_local_decls_stmt(stmt, out, types, quals, regnames, conflict);
         },
         Stmt::Return { val: Some(e), .. } | Stmt::Expr { e, .. } => {
-            collect_local_decls_expr(e, out, types, quals, regnames);
+            collect_local_decls_expr(e, out, types, quals, regnames, conflict);
         },
         Stmt::GotoIndirect { expr, .. } => {
-            collect_local_decls_expr(expr, out, types, quals, regnames);
+            collect_local_decls_expr(expr, out, types, quals, regnames, conflict);
         },
         Stmt::AsmGoto { data, .. } => {
             let crate::ast::AsmGotoPayload {
                 outputs, inputs, ..
             } = &**data;
             for x in outputs.iter().chain(inputs.iter()) {
-                collect_local_decls_expr(x, out, types, quals, regnames);
+                collect_local_decls_expr(x, out, types, quals, regnames, conflict);
             }
         },
-        Stmt::Invoke { call, .. } => collect_local_decls_stmt(call, out, types, quals, regnames),
+        Stmt::Invoke { call, .. } => {
+            collect_local_decls_stmt(call, out, types, quals, regnames, conflict)
+        },
         // 以下形态不可能包含声明或子表达式: 控制流边 / 空语句。
         Stmt::Return { val: None, .. }
         | Stmt::Break { .. }
@@ -449,29 +472,34 @@ fn collect_local_decls_expr(
     types: &mut HashMap<String, Type>,
     quals: &mut HashMap<String, crate::ast::QualifierFlags>,
     regnames: &mut HashMap<String, String>,
+    // 同名局部被**不同类型**重复声明（遮蔽）时记下第一个名字。SSA 按基名
+    // 建版本，重建只发一条声明 —— 两种类型的宽度/符号不同时无法共存，整函数
+    // 必须退回 AST 通路（`unpackint` 的 `lua_Unsigned mask` / `int mask` 就是
+    // 实测形状：64 位 mask 被按 32 位发，符号扩展整段失效）。
+    conflict: &mut Option<String>,
 ) {
     match e {
         Expr::StmtExpr { block, .. } => {
-            collect_local_decls(&block.items, out, types, quals, regnames)
+            collect_local_decls(&block.items, out, types, quals, regnames, conflict)
         },
         Expr::Binop { l, r, .. }
         | Expr::Assign { l, r, .. }
         | Expr::Comma { l, r, .. }
         | Expr::Index { arr: l, idx: r, .. } => {
-            collect_local_decls_expr(l, out, types, quals, regnames);
-            collect_local_decls_expr(r, out, types, quals, regnames);
+            collect_local_decls_expr(l, out, types, quals, regnames, conflict);
+            collect_local_decls_expr(r, out, types, quals, regnames, conflict);
         },
         Expr::Cond {
             cond, then_, else_, ..
         } => {
-            collect_local_decls_expr(cond, out, types, quals, regnames);
-            collect_local_decls_expr(then_, out, types, quals, regnames);
-            collect_local_decls_expr(else_, out, types, quals, regnames);
+            collect_local_decls_expr(cond, out, types, quals, regnames, conflict);
+            collect_local_decls_expr(then_, out, types, quals, regnames, conflict);
+            collect_local_decls_expr(else_, out, types, quals, regnames, conflict);
         },
         Expr::Call { callee, args, .. } => {
-            collect_local_decls_expr(callee, out, types, quals, regnames);
+            collect_local_decls_expr(callee, out, types, quals, regnames, conflict);
             for a in args {
-                collect_local_decls_expr(a, out, types, quals, regnames);
+                collect_local_decls_expr(a, out, types, quals, regnames, conflict);
             }
         },
         Expr::Unary { e: x, .. }
@@ -487,15 +515,17 @@ fn collect_local_decls_expr(
         | Expr::PreInc { e: x, .. }
         | Expr::PreDec { e: x, .. }
         | Expr::Member { expr: x, .. }
-        | Expr::VaArg { ap: x, .. } => collect_local_decls_expr(x, out, types, quals, regnames),
+        | Expr::VaArg { ap: x, .. } => {
+            collect_local_decls_expr(x, out, types, quals, regnames, conflict)
+        },
         Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
             for it in inits {
                 match it {
                     crate::ast::InitItem::Expr(x) => {
-                        collect_local_decls_expr(x, out, types, quals, regnames)
+                        collect_local_decls_expr(x, out, types, quals, regnames, conflict)
                     },
                     crate::ast::InitItem::Designated { value, .. } => {
-                        collect_local_decls_expr(value, out, types, quals, regnames)
+                        collect_local_decls_expr(value, out, types, quals, regnames, conflict)
                     },
                 }
             }
@@ -505,7 +535,7 @@ fn collect_local_decls_expr(
                 outputs, inputs, ..
             } = &**data;
             for x in outputs.iter().chain(inputs.iter()) {
-                collect_local_decls_expr(x, out, types, quals, regnames);
+                collect_local_decls_expr(x, out, types, quals, regnames, conflict);
             }
         },
         // 无子表达式 / 无块: 常量、名字、类型算子、标签地址。
@@ -543,7 +573,7 @@ fn collect_local_decls_expr(
 /// 即使生成了 phi, 体内引用仍指向进循环前的版本, 于是「每轮读上一轮的值」这件事
 /// 在 IR 里不存在。两者叠加使重建结果只在「基名塌缩」巧合下才对, 任何常量传播或
 /// 值编号一碰就错。
-pub(super) fn insert_loop_phis(func: &mut Function) {
+pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_rename: bool) {
     // Compute dominator tree for correct back-edge detection.
     // A back edge is an edge A→B where B dominates A.
     let doms = crate::ssa::dominators(func);
@@ -610,10 +640,8 @@ pub(super) fn insert_loop_phis(func: &mut Function) {
         // by the header that can reach the latch).
         let loop_bbs = find_loop_body(func, &header, &latch);
         let in_body: HashSet<String> = loop_bbs.iter().cloned().collect();
-        // 体内基名 → 体内最后一个定义 (回边带回来的值); 体内外的定义一起扫,
-        // 体外取「循环前最后一次定义」= preheader 可用的那个版本。
+        // 体内基名 → 体内最后一个定义 (回边带回来的值)。
         let mut body_defs: HashMap<String, SsaVar> = HashMap::new();
-        let mut outside_defs: HashMap<String, SsaVar> = HashMap::new();
         let mut max_version: HashMap<String, u32> = HashMap::new();
         for p in &func.params {
             max_version
@@ -624,40 +652,32 @@ pub(super) fn insert_loop_phis(func: &mut Function) {
                     }
                 })
                 .or_insert(p.version);
-            outside_defs
-                .entry(p.base.clone())
-                .or_insert_with(|| p.clone());
         }
         let order = ordered_block_names(func);
-        // 本循环 header 在 RPO 序中的位置。进入循环携带变量的值必来自 header 的
-        // 前驱路径（RPO 里排在 header 之前）；排在 header 之后的块 —— 例如同一
-        // 函数里后一个并列作用域对同名变量的重新定义 —— 与本循环的入值无关。
-        // 旧实现按全序 last-wins 收集 outside_defs，会让后一个同名定义盖掉本循环
-        // 真正的进入值，导致 phi 的 preheader incoming 与 rename key 指错版本，
-        // 循环体读回进循环前的常量（实测两个并列 `int k` 的 while ⇒ VRP 把守卫
-        // `k<N` 折成常量 ⇒ while(1) 死循环）。因此 outside_defs 只采纳 header 之前的块。
-        let header_pos = order.iter().position(|b| *b == header);
-        for (pos, bb_name) in order.iter().enumerate() {
+        for bb_name in &order {
             let Some(bb) = func.blocks.get(bb_name) else {
                 continue;
             };
-            let inside = in_body.contains(bb_name);
-            let counts_for_outside = !inside && header_pos.is_none_or(|hp| pos < hp);
+            if !in_body.contains(bb_name) {
+                for inst in &bb.insts {
+                    if let Some(d) = &inst.dest {
+                        bump_version(&mut max_version, &d.base, d.version);
+                    }
+                }
+                for phi in &bb.phis {
+                    bump_version(&mut max_version, &phi.dest.base, phi.dest.version);
+                }
+                continue;
+            }
             for inst in &bb.insts {
                 if let Some(d) = &inst.dest {
                     bump_version(&mut max_version, &d.base, d.version);
-                    if inside {
-                        body_defs.insert(d.base.clone(), d.clone());
-                    } else if counts_for_outside {
-                        outside_defs.insert(d.base.clone(), d.clone());
-                    }
+                    body_defs.insert(d.base.clone(), d.clone());
                 }
             }
             for phi in &bb.phis {
                 bump_version(&mut max_version, &phi.dest.base, phi.dest.version);
-                if inside {
-                    body_defs.insert(phi.dest.base.clone(), phi.dest.clone());
-                }
+                body_defs.insert(phi.dest.base.clone(), phi.dest.clone());
             }
         }
         // header 已有的 phi (多回边/内层循环重复处理时) 不重复创建。
@@ -666,12 +686,18 @@ pub(super) fn insert_loop_phis(func: &mut Function) {
             .get(&header)
             .map(|b| b.phis.iter().map(|p| p.dest.base.clone()).collect())
             .unwrap_or_default();
-        // 真正的 preheader: header 的前驱中不在循环体内者。旧实现写魔法串
-        // `"__entry"` (全仓无消费者), phi 的「从哪条边进来」这个信息因此丢失。
+        // 真正的 preheader: header 的前驱中**不被 header 支配**者。
+        //
+        // 旧实现用 `!in_body.contains(pred)`，而 `in_body` 只按**单个 latch** 求
+        // 自然循环体：`while` 里有 `continue` 时，另一条分支（`if.end.0`）不在
+        // 这个 latch 的反向可达集里，于是被误当成循环外前驱 —— 入值从循环体内
+        // 取到，`entry == body` 直接把 phi 跳过，循环变量永不回灌（实测 O3 的
+        // 展开循环死循环）。支配判据与 latch 无关：自然循环体里的块全被 header
+        // 支配，preheader 一定不被支配。
         let preheader = all_preds.get(&header).and_then(|ps| {
             let mut outside: Vec<&String> = ps
                 .iter()
-                .filter(|p| !in_body.contains(p.as_str()))
+                .filter(|p| !doms.dominates(&header, p.as_str()))
                 .collect();
             outside.sort();
             outside.first().map(|p| (*p).clone())
@@ -693,26 +719,26 @@ pub(super) fn insert_loop_phis(func: &mut Function) {
         // 前驱取体内最后版本, 体外前驱取进循环前的版本。随后把体外的使用改到出口
         // phi 上。多 latch / 多出口的形状用单一 `body_defs` 近似不可靠, 此处不建。
         let header_back_edges = back_edges.iter().filter(|(_, h)| h == &header).count();
-        let mut exit_block: Option<String> = None;
-        if header_back_edges == 1 && !loop_bbs.is_empty() {
-            let mut targets: Vec<String> = Vec::new();
-            for b in &loop_bbs {
-                let Some(bb) = func.blocks.get(b) else {
+        // 循环体里所有「跳到体外的边」的目标。出口 phi 仍只在唯一出口时建；
+        // 但 **rename 作用域** 要用它来排除「循环之后」的块（见文件末尾）。
+        let mut exit_targets: Vec<String> = Vec::new();
+        for b in &loop_bbs {
+            let Some(bb) = func.blocks.get(b) else {
+                continue;
+            };
+            for s in term_succs(&bb.term) {
+                if s == header.as_str() || in_body.contains(s) {
                     continue;
-                };
-                for s in term_succs(&bb.term) {
-                    if s == header.as_str() || in_body.contains(s) {
-                        continue;
-                    }
-                    if !targets.iter().any(|t| t == s) {
-                        targets.push(s.to_string());
-                    }
+                }
+                if !exit_targets.iter().any(|t| t == s) {
+                    exit_targets.push(s.to_string());
                 }
             }
-            targets.sort();
-            if targets.len() == 1 {
-                exit_block = targets.pop();
-            }
+        }
+        exit_targets.sort();
+        let mut exit_block: Option<String> = None;
+        if header_back_edges == 1 && !loop_bbs.is_empty() && exit_targets.len() == 1 {
+            exit_block = exit_targets.first().cloned();
         }
         // 体外对体内版本的读: 有读才需要出口 phi; 没有读的变量不扩 IR。
         let mut outside_uses: HashSet<String> = HashSet::new();
@@ -750,6 +776,40 @@ pub(super) fn insert_loop_phis(func: &mut Function) {
         let mut exit_phis: Vec<Phi> = Vec::new();
         let mut exit_renames: HashMap<String, SsaVar> = HashMap::new();
         // body_defs 是 HashMap, 直接迭代会把随机序写进 bb.phis; 按名字排序保证可复现。
+        // preheader 末尾各基名的到达定义。沿支配链**一次**走完并把每个块内每个
+        // 基名的最后一个定义 `or_insert` 进去；不要在 base 循环里逐次爬链 ——
+        // 后者是 O(基名数 × 链长 × 块内指令)，`luaV_execute` 上把建 IR 拖慢 3×。
+        //
+        // 支配链上最近的定义就是所有到 preheader 的路径上都会先遇到的版本：
+        // 嵌套循环的内层入口因此拿**外层循环头 phi 的合并值**，而不是 RPO 里更靠后
+        // 的出口 phi（旧实现按「header 之前的最后一个定义」会拿错）。
+        let mut reaching: HashMap<String, SsaVar> = HashMap::new();
+        if let Some(p) = preheader.as_deref() {
+            let mut cur = Some(p.to_string());
+            let mut seen: HashSet<String> = HashSet::new();
+            while let Some(b) = cur {
+                if !seen.insert(b.clone()) {
+                    break;
+                }
+                if let Some(bb) = func.blocks.get(&b) {
+                    let mut last: HashMap<&str, &SsaVar> = HashMap::new();
+                    for phi in &bb.phis {
+                        last.insert(phi.dest.base.as_str(), &phi.dest);
+                    }
+                    for inst in &bb.insts {
+                        if let Some(d) = &inst.dest {
+                            last.insert(d.base.as_str(), d);
+                        }
+                    }
+                    for (base, v) in last {
+                        reaching
+                            .entry(base.to_string())
+                            .or_insert_with(|| v.clone());
+                    }
+                }
+                cur = doms.idom_of(&b).map(|s| s.to_string());
+            }
+        }
         let mut body_def_names: Vec<&String> = body_defs.keys().collect();
         body_def_names.sort();
         for base in body_def_names {
@@ -757,27 +817,29 @@ pub(super) fn insert_loop_phis(func: &mut Function) {
                 continue;
             }
             let body_var = &body_defs[base];
-            let entry_var = match outside_defs.get(base.as_str()) {
-                Some(v) => v.clone(),
-                // 【循环前没有定义者】C 里就是「进循环时读的是未初始化的值」。
-                //
-                // 旧实现直接 `continue` ⇒ 循环体内对它的读还指着循环前那个版本，
-                // 而那个版本在 IR 里没有定义者；SCCP 于是把体内**唯一的**定义当成
-                // 所有路径上的值，把它代进体后半段的读。实测 torture `961004-1.c`：
-                //     for (i = 0; i < 2; i++) { if (k) { if (j != 2) abort(); }
-                //                               else { j = 2; k++; } }
-                // `j` 声明无初始化式，`if.then` 读的 `j.1` 无定义、`if.else` 写
-                // `j.2`，SCCP 删掉 `j.2` 并把它代进 `j.1` ⇒ 第一轮就走进 abort，
-                // 而 `k` 是全局、两条边都可达。
-                //
-                // phi 的 preheader 入值取「体内被读、全函数无人定义」的那个版本
-                // （就是声明处 `define` 过的那个版本，只是没发指令）。
-                None => match undefined_read_in_loop(func, &loop_bbs, base, &defined_names) {
-                    Some(v) => v,
-                    // 体内没有「读未定义版本」的形状（例如变量声明在循环体内、
-                    // 每轮先写后读）：不建 phi，保持原状。
-                    None => continue,
-                },
+            // 入值 = preheader 末尾的到达定义（沿支配链找）。参数在 IR 里没有定义
+            // 指令，到达定义查不到时退回参数版本；两者都没有则是「进循环时读未知
+            // 值」，取体内那个无定义版本。
+            //
+            // 【循环前没有定义者】C 里就是「进循环时读的是未初始化的值」。
+            // 旧实现直接 `continue` ⇒ 循环体内对它的读还指着循环前那个版本，
+            // 而那个版本在 IR 里没有定义者；SCCP 于是把体内**唯一的**定义当成
+            // 所有路径上的值，把它代进体后半段的读。实测 torture `961004-1.c`：
+            //     for (i = 0; i < 2; i++) { if (k) { if (j != 2) abort(); }
+            //                               else { j = 2; k++; } }
+            // `j` 声明无初始化式，`if.then` 读的 `j.1` 无定义、`if.else` 写
+            // `j.2`，SCCP 删掉 `j.2` 并把它代进 `j.1` ⇒ 第一轮就走进 abort，
+            // 而 `k` 是全局、两条边都可达。
+            let entry_var = reaching
+                .get(base.as_str())
+                .cloned()
+                .or_else(|| func.params.iter().find(|p| p.base == *base).cloned())
+                .or_else(|| undefined_read_in_loop(func, &loop_bbs, base, &defined_names));
+            let entry_var = match entry_var {
+                Some(v) => v,
+                // 体内没有「读未定义版本」的形状（例如变量声明在循环体内、
+                // 每轮先写后读）：不建 phi，保持原状。
+                None => continue,
             };
             if entry_var.name() == body_var.name() {
                 continue;
@@ -801,7 +863,8 @@ pub(super) fn insert_loop_phis(func: &mut Function) {
             // 把循环携带变量在进循环前的初值传进体里。
             renames.insert(entry_var.name(), phi_dest.clone());
             // 出口 phi: 体内版本在体外被读 ⇒ 出口处必须有合并定义。
-            if exit_block.is_some()
+            if emit_exit_phis
+                && exit_block.is_some()
                 && outside_uses.contains(&body_var.name())
                 && !exit_existing.contains(base.as_str())
                 && !exit_renames.contains_key(&body_var.name())
@@ -864,7 +927,67 @@ pub(super) fn insert_loop_phis(func: &mut Function) {
         if let Some(bb) = func.blocks.get_mut(&header) {
             bb.phis.extend(new_phis);
         }
-        rename_uses_in(func, &in_body, &renames);
+        if !renames.is_empty() {
+            // 改名作用域不能只用「自然循环体」（能回到 latch 的块）：循环体里的
+            // **侧出口**（`if (i==1) return …`、`break`）不回到 latch，因此不在
+            // `in_body` 里，但它们的读同样应该看到循环头 phi 的合并值。旧作用域
+            // 漏掉这些块；基名塌缩下看不出来，按版本分裂后侧出口读到进循环前的
+            // 版本（实测 `side_effect = 100 + i` 得到 100 而不是 101）。
+            //
+            // 正确范围 = header 支配的块 − 各出口目标的支配子树（那是「循环之后」，
+            // 应读出口值而不是循环头 phi）。`for.cond` 这类 preheader 不被 header
+            // 支配，自动排除。
+            let scope: HashSet<String> = if wide_rename {
+                let mut scope: HashSet<String> = in_body.clone();
+                for bname in &order {
+                    if doms.dominates(&header, bname) {
+                        scope.insert(bname.clone());
+                    }
+                }
+                // 减掉「不经循环头就能到达」的块：那是零次迭代/循环之后的区域，
+                // 读的应是入口值或出口 phi，不是循环头 phi。侧出口（return/break）
+                // 只能经循环头到达，因此留在 scope 里。
+                let mut avoid_header: HashSet<String> = HashSet::new();
+                let mut stack = vec![func.entry.clone()];
+                while let Some(b) = stack.pop() {
+                    if b == header {
+                        continue; // 不穿过循环头
+                    }
+                    if !avoid_header.insert(b.clone()) {
+                        continue;
+                    }
+                    if let Some(bb) = func.blocks.get(&b) {
+                        for s in term_succs(&bb.term) {
+                            stack.push(s.to_string());
+                        }
+                    }
+                }
+                for bname in &avoid_header {
+                    scope.remove(bname);
+                }
+                scope
+            } else {
+                // analysis-only：IR 不重建，只需保持旧的活性/发号行为；大函数
+                // （解释器主循环）上逐循环 BFS 会把编译时间翻倍。
+                in_body.clone()
+            };
+            rename_uses_in(func, &scope, &renames);
+            if wide_rename {
+                // 汇合块本身可能在 scope 之外（循环出口/循环之后的块），但它的 phi
+                // 若有一行来自 scope 内的前驱（典型：`break` 边），那一行的值仍要跟着
+                // 改名。`rename_uses_in` 只处理 scope 内的块，这里补一遍「按 pred 判断」
+                // 的 phi incoming 改名。
+                for bb in func.blocks.values_mut() {
+                    for phi in &mut bb.phis {
+                        for (v, pred) in &mut phi.incoming {
+                            if scope.contains(pred) {
+                                rename_var_ssa(v, &renames);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -878,10 +1001,11 @@ fn bump_version(map: &mut HashMap<String, u32>, base: &str, v: u32) {
         .or_insert(v);
 }
 
+/// 某个块内 `base` 的**最后一个**定义（phi 在块首，指令在后，所以后来的指令胜出）。
 /// 循环体里**被读**、但全函数没有任何定义者的 `base` 版本 —— 即「进循环时的未知值」。
 ///
-/// 这是 `insert_loop_phis` 的 `outside_defs` 在「变量声明无初始化式」时唯一能拿到的
-/// 入值：声明只 `Builder::define` 了一个版本号，没有对应指令，扫指令 dest 的表看不到它。
+/// 这是 `insert_loop_phis` 在「变量声明无初始化式」时唯一能拿到的入值：声明只
+/// `Builder::define` 了一个版本号，没有对应指令，扫指令 dest 的表看不到它。
 ///
 /// 多个候选在合法 C 里不该出现（循环前同名对象只有一个声明版本），出现时取**最小
 /// 版本号**，保证 phi 的入值与产物字节可复现（HashMap 迭代序不得外泄）。

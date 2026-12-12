@@ -1423,8 +1423,8 @@ label phi 的使用点改名（§15.2、`regalloc.rs` 的 `shared_slots=false` �
 ### 10.9 非结构化通道：Dispatch 屏障解除与 label phi 的严格口径（2026-12-12）
 
 本节把 §10.8 结尾挂着的「下一层」做完：computed goto（`goto *expr`）的函数不再
-被整函数挡在 SSA 通道外，label 汇合点的 phi 改成严格口径，并给出「版本级寄存器
-分配到底还差多少」的**量化**判定。
+被整函数挡在 SSA 通道外，label 汇合点的 phi 改成严格口径，并给出「同基名多版本」
+与「版本级寄存器分配」的量化读数（含一次读数订正）。
 
 #### 10.9.1 Dispatch 屏障：根因与改法
 
@@ -1509,7 +1509,7 @@ Lua 侧：32 个官方测试文件逐个与 gcc 版对照，**27 个完全一致
 k99994`）。`fib(27)` 三方同为 `982090`；墙钟新旧口径无差异（3 轮 60–64 ms，
 gcc 39–41 ms）。
 
-#### 10.9.3 「版本级寄存器分配」还差多少：量化后判定为「不必做」
+#### 10.9.3 同基名多版本本来非零：读数订正与版本级的下一步
 
 任务名里的「SSA 版本级」在本仓落到一个具体问题：**同基名的不同 SSA 版本，能不能
 分到不同的号**。为此给分配器加了一个读数（`DCC_REGALLOC_VERSION_CENSUS=1`，
@@ -1517,35 +1517,84 @@ gcc 39–41 ms）。
 统计同基名版本之间「不重叠」的版本对（`liveness::compute` 的逐点口径只会更紧，
 这是**上界**）。
 
-读数：
+本节初稿把第二行读成了 0，并据此推出「IR 构造层不做变量版本化」。那条推论是
+**读数误读**，不是 IR 事实。订正后的读数（同一批源、同一个 `dcc -O2`）：
 
 | 载体 | 版本总数 | 同基名多版本 | 其中可分号 | 不重叠对 |
 | --- | ---: | ---: | ---: | ---: |
-| `sqlite3.c`（1588 个进 SSA 的函数） | 60 373 | **0** | 0 | 0 |
-| `lvm.c` 等 Lua 源（502 个函数） | 28 861 | **0** | 0 | 0 |
+| `sqlite3.c`（1588 个进 SSA 的函数） | 60 373 | **1 827** | 1 138 | 8 715 |
+| `lvm.c` 等 Lua 源（502 个函数） | 28 861 | **676** | 247 | 34 790 |
 | 对照用例（两个 label 各自对 `a` 建 phi） | 7 | 1 | 1 | 1 |
 | 对照用例（一段 `for` 循环，**优化前**的 IR） | 13 | 2 | 1 | 1 |
 
-关键读数是第二行：**分配决策点上（`plan_for` 拿的是**优化之后**的 IR），同基名只剩
-一个版本**。原因是本仓的 IR 构造层不做变量版本化 —— `Builder::define` 按基名覆盖
-（`self.current.insert(var.base.clone(), var)`），循环里 `i = i + 1` 反复定义**同一个**
-`SsaVar`；版本 > 0 的名字只由 phi 插入产生（`insert_loop_phis` 的 `s.1..s.4`、
-`insert_label_phis` 的 phi dest），而优化会把它们收敛回单版本。
+关键读数是前两行：**分配决策点上（`plan_for` 拿的是优化之后的 IR），同基名仍然
+有大量多版本**。原因是本仓的 IR 构造层从很早就在做变量版本化：`Builder::define`
+只负责把已经发出的定义登记为当前版本；版本号由每个写点在发射指令前调用
+`next_version` 取得 —— `Expr::Assign`、声明初始化、自增自减、内联汇编输出与
+`lower_lvalue` 都是同一条规则，phi（`insert_loop_phis` / `insert_label_phis`）
+只是又一类发号者。旧文把「`define` 按基名更新 `current`」误当成「按基名覆盖
+定义」，于是把版本 > 0 全归给 phi，又进一步误以为优化会把它们收敛掉。简单的
+`for` 循环走完整个 pass 管线后 `acc` / `i` 仍各有多个版本，单测
+`version_split_census_sees_multi_versions_after_the_pass_pipeline` 钉住这一点。
 
-于是结论是可判的：**在优化后的 IR 上，按基名决策与按版本决策完全等价**（可分的
-版本对为 0），版本级决策拿不到任何号；而按基名那条不需要「同基名不同家 ⇒ 拆成两个
-真实局部」这条落地链（`location.rs::compute_splits` 虽已具备，但本轮没有用到）。
+于是结论要分开写：
+
+* **不需要**为了「让同基名多版本非零」升级 IR 层；它本来就非零，旧表的 0 是读数
+  误读。
+* **普通汇合点的合法 SSA 已在构造层补齐**：
+  - `if/else` 两臂从同一份入口状态起降，汇合块为「两臂版本不同」的基名补
+    `phi`（`Builder::merge_join`），分支内新声明的变量不参与合并；
+  - 循环入口 phi 的入值改成 **preheader 末尾的到达定义**（`reaching_def_at_end`
+    沿支配链找），不再用「RPO 里 header 之前的最后一个定义」；嵌套循环因此拿到
+    外层循环头 phi 的合并值，而不是外层出口 phi 或进函数前的初始值；
+  - preheader 判据从「不在单 latch 的自然循环体里」改成「不被 header 支配」，
+    `while` 内 `continue` 的双分支不会再被误当成循环外前驱；
+  - `VRP` 增加 phi 的**多区间**折叠（单区间 hull 会填平 `!(j∈[1,7])` 的洞），
+    `merged_anti_impossible` 一类的 anti-range 证明不回退。
+* **switch 汇合与多出口循环也已补齐**：
+  - `Builder` 记录每条控制流边的 `current` 快照（`edge_state`）；`break`/
+    `continue`/提前退出发生在块中间，不能再拿「块末尾状态」当边值；
+  - 循环出口（正常落出 + 所有 `break`）与 `switch` 出口（各 case + 无 default
+    的未命中路径）用 `merge_at_edges` 按**边**合并并补 phi；
+  - 循环体改名作用域从「自然循环体」扩展到「header 支配 − 不经 header 可达」，
+    侧出口（`if (i==1) return …`）不再漏改名；
+  - `insert_loop_phis` 前先 `refresh_cfg`，`find_loop_body` 不再读建树期的旧
+    `preds`（`do`/`for` 组合实测漏块、循环携带变量不建 phi）；
+  - `jump_threading` 的空跳板合并只处理**单前驱**跳板，并把目标块 phi 里来自
+    跳板的前驱名改标到源块；旧写法在多前驱汇合上会删掉循环变量的 phi 行
+    （实测按版本分裂后死循环）。
+* 分裂门现在只剩一条：**闭合 SSA**（`base_is_safe_to_split` = 每个使用都被唯一
+  定义支配）。`if/else`、循环头/出口、switch 汇合、`break`/`continue` 边都已有
+  phi，跨块基名也可分裂；label / computed-goto 函数仍保持基名粒度（那套 IR 用
+  label phi + 线性重建承载，不参与版本挑号）。
+* 产物面：
+  - 默认档对 `tests/fixtures/{c,opt}` 全量 614 个夹具做 `-O0/-O1/-O2/-O3`
+    执行对拍，**0 条 OPT-DIFF**（`make opt-eq` 绿）；
+  - `DCC_VERSION_HOME=1`（**去掉单块限制后**）同档位开/关对拍
+    **0 条 GATE-DIFF、0 条编译失败**；
+  - Lua 5.5.1 官方套件（`ltests/plain/user` × `-O0..-O3`）归一化后逐行与
+    `gcc -O2` 相同；这里暴露过一条新的 IR 边界：`unpackint` 的同名局部
+    `lua_Unsigned mask` / `int mask` 是**不同类型遮蔽**，SSA 按基名只能发一条
+    声明。strict 通道因此整函数退回 AST（`collect_local_decls` 的
+    `decl_type_conflict`）；analysis-only 不拦（不重建，且 regalloc 的
+    `shadowed-with-different-type` 已拒绑），否则 `luaV_execute` 会丢掉整份
+    家信息，Lua heavy 负载实测 +11%。
+  - `cargo test --release`、`check_fixtures`、`bootstrap` 全绿。
+  `DCC_JOIN_PHI=0` 只关「普通汇合点 phi」，用于 A/B 定位；循环入口/出口/switch
+  的合并没有独立开关，所以它不是整轮回滚臂（整轮回滚仍靠既有 `DCC_*` 组合与 git）。
 
 **交付端**则已经彻底版本粒度化：`to_loc_map` 逐个 SSA 版本显式 `bind`，键是版本名
-而不是基名；同一基名的所有版本拿到同一个家这条不变式由「决策按基名」保证，并由
+而不是基名；默认档「同一基名的所有版本拿到同一个家」由「决策按基名」保证，并由
 单测 `to_loc_map_covers_every_ssa_version_with_one_home_per_base` 的第 (c) 条钉住。
-真出现「同基名不同家」时 `to_loc_map` 会点名一次（`plan_house_conflict`）——
-那形状只能来自「决策侧按版本挑号」的实现错误，后果是折叠回 AST 局部名得到
-`None`、后端按名字查家把两个版本当成同一个对象。
+`DCC_VERSION_HOME` 打开后，同基名不同家是**预期形状**，由 `compute_splits` 消化；
+真出现不可分裂基名却拿到两个家，`to_loc_map` 仍会点名（`plan_house_conflict`）。
+重建端在分裂表非空时改走平面化（`needs_flat_rebuild`），用真 phi 拷贝而不是
+「phi dest 当入值别名」的结构化折叠 —— 后者假定一个基名在 AST 里是一个可变变量。
 
-要让「同基名多版本」非零，得先让 IR 构造层做变量版本化（`Builder::define` 递增
-版本号并保留旧版本的使用点改名）。那是 IR 层的升级，不是寄存器分配的缺口 ——
-本节用上表的读数把它从「看起来还差一块」变成「有据可判的另一步」。
+所以现在的状态是：**普通汇合、循环、switch 的 IR 都已合法 SSA**，版本级决策的
+安全门只剩「闭合 SSA」这一条，跨块基名也能分裂。剩下的只是**产物层**选择：
+`DCC_VERSION_HOME` 仍默认关，等 A/B 读数（多出分裂局部与号槽归属变化）背书后再
+决定是否默认打开；IR 侧的合流点/phi/到达定义/边状态框架已经完整。
 
 #### 10.9.4 回滚臂
 
@@ -1553,7 +1602,7 @@ gcc 39–41 ms）。
 
 ```
 DCC_RHS_CONST_CNT=0 DCC_MEM_TRUTH=0 DCC_RHS_SHAPES=0 DCC_DEST_DEREF=0 \
-DCC_SSA_UNSTRUCT=0 DCC_LABEL_PHI_STRICT=0
+DCC_SSA_UNSTRUCT=0 DCC_LABEL_PHI_STRICT=0 DCC_VERSION_HOME=0
 ```
 
 对 `sqlite3.c -O2`，该组合的产物与 HEAD 在**同一环境变量**下的产物逐字节一致
@@ -1566,6 +1615,121 @@ DCC_SSA_UNSTRUCT=0 DCC_LABEL_PHI_STRICT=0
 库内单测）；`cargo fmt --check`；`cargo clippy --all-targets -- -D warnings`；
 `scripts/check_fixtures.sh`（1345 个候选夹具）；`scripts/check_opt_equivalence.sh`
 → `OK (0 OPT-DIFF)`；`scripts/torture_gate.sh` → compile 2016/0、execute 1701/0。
+
+---
+
+### 10.10 峰值内存、O(B²) 与 -O0 快路径（2026-12-12）
+
+本节按「先降峰值内存 → 消 O(B²) → 补 -O0」的顺序收口。所有改动只影响调度、
+诊断与扫描范围，不改变产物字节：`sqlite3.c` 的 `-O0` / `-O2` 目标文件 sha256
+与改动前逐字节相同（`343ad16b…` / `1945cfba…`）。
+
+#### 10.10.1 内存审计：边状态只记汇合出口
+
+上一轮给 `Builder` 加了逐边 `current` 快照后，lvm.c 单 TU 从 0.55 s 涨到 1.1 s。
+根因不是「记录边状态」本身，而是**每一条控制流边都克隆整张变量表**
+（O(边数 × 变量数)）。现在的口径：
+
+* `join_targets` 只收循环 `end` 与 switch `exit`；普通 `if/else` 用两臂快照，
+  不写 `edge_state`。
+* `note_edge` 在 `analysis_only` 通道直接返回：这条通道不重建、不插 phi，
+  边状态没有任何消费者。`luaV_execute`（799 块 / 7533 指令）实测
+  `edge_clones=0`，SSA 建树 285 → **246 ms**，函数总耗时 363 → **326 ms**，
+  RSS 116 → **107 MB**。
+* `incoming_edges` 改为「只 push、不逐次线性查重」，汇合点统一 `sort + dedup`。
+  旧写法在「N 个 case 落到同一 switch 出口」时是 O(边数²) 字符串比较。
+* `merge_at_edges` 用 `remove` 取走边快照，合并前不再把每张表再 `clone()` 一次；
+  大 switch 的边状态在合并后立即释放（同一个汇合点只消费一次）。
+* `DCC_MEMDBG=1` 新增 `dcc: memdbg-edge <fn> joins=… edge_clones=… edge_vars=… label_snaps=…`：
+  `edge_vars`（累计克隆的变量项）就是这类回归的单一审计读数。
+
+其余大块分配点复核：`Function::fork` 只在 `pipelining::apply_plan` 的「副本落地 →
+验证 → 提交」里按**接受计划**出现，不在逐边/逐块路径；`ssa_passes#facts_clone`
+在 SQLite 上 **0.017 ms**；`definitely_assigned` 的 `HashSet<String>` 已在 §9.9
+位图化。
+
+testfixture 的 88 个 TU 仍按 `scripts/check_sqlite_suite.sh` 的「一 TU 一进程 +
+一次链接」构建；dcc 自己的多文件入口另加内存上限（§10.10.4）。
+
+#### 10.10.2 O(B²)：`pending` 闭合检查的 O(函数数 × 累计跳转数)
+
+`20001226-1.c`（8192 条 goto）的 `preds.dedup()` 已在 §10.3 删除，当前
+`-O0/-O2` = **0.32 / 0.43 s**（9 轮中位），不再有 20 s 的建 IR。
+
+本轮又抓到一处同型扫描：`check_pending_labels_closed` 在**每个函数收尾**时遍历
+整个 TU 累积的 `pending` 跳转表（到 `resolve` 阶段才清空）。SQLite `-O0` 的
+perf 读数里它占 **14.8%**，紧随其后的 `__memcmp` **11.5%** 也是它在
+`labels.contains_key(&String)` 里打出来的。改法是每个函数记下进入时的
+`pending.len()`，收尾只检查 `pending[start..]`。跳转表语义不变，未闭合内部标号
+仍然当场报 `E1102`。
+
+#### 10.10.3 -O0：profile 后的两刀
+
+`-O0` 的 `DCC_DBG_MEM` 分段（SQLite，干净单进程）：
+
+| 阶段 | 改前 | 改后 |
+|---|---:|---:|
+| preprocess | 322 ms | 322 ms |
+| parse | 442 ms | 442 ms |
+| lower | 264 ms | 264 ms |
+| opt-passes（仅 always_inline 等） | 296 ms | 296 ms |
+| codegen | 2.30 s | **1.00 s** |
+| 合计墙钟（中位） | **3.65 s** | **2.35 s** |
+
+codegen 里的两笔浪费：
+
+1. **`pending` 闭合检查**（§10.10.2）：函数体发射 2.32 → **0.83 s**。
+2. **`CommonImage` 镜像组装**：x86_64 的 `compile()` 曾把 `code`/`rodata`/`data`
+   整段克隆、对每条重定位 `format!("{:?}")`、逐节复制 `extra_sections`，随后
+   `emit()` 只读诊断/透传字段，全部丢弃。新增 `CommonImage::diagnostics_only`
+   后这部分约 **0.09 s** 归零。`build_object()` 一直用的是后端自己的 `self`，
+   产物字节不受影响。
+
+同机同轮对照：
+
+| 对象 | 改前 | 改后 | gcc | dcc/gcc |
+|---|---:|---:|---:|---:|
+| SQLite `-O0` | 3.65 s | **2.35 s** | 2.84 s | **0.83×** |
+| SQLite `-O2` | 9.98 s | **8.34 s** | — | — |
+| lvm.c `-O0` | — | **0.16 s** | — | — |
+| lvm.c `-O2` | — | **0.57 s**（RSS 121→113 MB） | — | — |
+| kernel `fs/open.i` `-O0/-O1/-O2` | — | **1.55 / 1.85 / 1.97 s** | — | — |
+
+`-O0` 已从报告里的 1.14× 拉到 **1.0× 以内**；剩余热点是 malloc/free 等通用分配
+（perf 单项均 <7%），不再有单一 O(n²) 扫描。
+
+#### 10.10.4 并行/调度：按 RSS 限制 `-j`
+
+多文件入口（`dcc -c a.c b.c …` 与内置链接器的源文件编译）的 worker 数不再只看
+CPU，还按内存压：
+
+| 环境变量 | 默认 | 语义 |
+|---|---:|---|
+| `DCC_JOBS_RSS_MB` | 512 | 每个并发 TU 的峰值 RSS 估算；`0` 关闭内存限制 |
+| `DCC_JOBS_MEM_PCT` | 80 | 可用内存的使用上限百分比 |
+| `DCC_JOBS_TRACE=1` | 关 | 打印 requested/cpu/available/per_job/最终 worker 数 |
+
+可用内存取 `/proc/meminfo` 的 `MemAvailable`，再与 cgroup v2/v1 配额取小；
+显式 `-jN` 也会被压住（这正是「按 RSS 限制 -j」的含义），需要完全交给外层
+`make -j` 排程时设 `DCC_JOBS_RSS_MB=0`。纯函数 `cap_degree_by_memory` 有 6 条
+单测覆盖（内存未知、关闭限制、按内存压、充足、永不为 0、headroom 上限）。
+
+#### 10.10.5 内联预算：不动
+
+本轮**没有**提高内联预算，也没有改 `ALWAYS=4000` / `EXPR_SPLICE=1200` /
+per-caller `800` 的默认值。报告里的反例仍然成立：SQLite 上把预算
+60k → 120k → unlimited，编译时间 53.7 → 58.3 → **233.4 s**，指令数
+425k → 449k → **1 002k**。当前代码体质量下，内联确实是「把胖函数复制一遍」；
+下一步应先修 body quality，而不是继续放松预算。
+
+#### 10.10.6 门禁与回滚
+
+* `cargo test --release --lib`：4196 passed / 0 failed。
+* `scripts/check_fixtures.sh`：1345 个候选夹具全过。
+* `scripts/check_opt_equivalence.sh`：`OK (0 OPT-DIFF)`。
+* `sqlite3.c -O0/-O2` 对象 sha256 与改动前一致（见本节开头）。
+* 回滚：`DCC_JOBS_RSS_MB=0` 关闭并行内存压；其余为无开关的扫描范围/镜像构造
+  优化，不改变产物。
 
 ---
 

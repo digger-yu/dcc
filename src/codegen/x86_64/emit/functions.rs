@@ -723,6 +723,9 @@ impl Codegen {
 
     pub fn compile_func(&mut self, f: &FuncDecl, prog: &Program) {
         let arg_regs: [u8; 6] = [7, 6, 2, 1, 8, 9];
+        // 本函数从 `pending` 的哪个位置开始追加跳转。收尾的「内部标号必须闭合」
+        // 断言只看这一段，避免每个函数重扫整个 TU 的累积表（O(F×P)）。
+        let pending_start = self.pending.len();
         // 顶层函数从模块事实集取；嵌套函数调用到这里时已被重命名
         // （`nested_func_renames`），「外层::内层」键对不上，现场计算保持原样。
         let func_facts: Option<crate::facts::FuncFacts> = if self.nonlocal_parent_frame.is_some() {
@@ -2273,20 +2276,23 @@ impl Codegen {
                                     let init_ty = init.ty();
                                     self.store_int128_value(&v.name.name, &init_ty, true);
                                 } else {
-                                    self.gen_expr(init, Self::EVAL_BASE);
-                                    // D332: 这条路径过去只补了「浮点→整型」这一半,
-                                    // 没有 `bool` 那一半 —— 于是函数体**顶层**的
-                                    // `bool a = 5;` 直接把 5 当数据存进 1 字节对象
-                                    // (内层块的声明走 stmt.rs, 已修; 这是同一判据的第二份拷贝,
-                                    // 见台账 D150)。走声明初始化专用出口：目的槽紧接着就按
-                                    // 对象宽度存, 不需要赋值那侧的宽度归约（理由与实测见
-                                    // `convert_implicit_init_value_in_reg`）。
-                                    let init_ty = init.ty();
-                                    // D332：`bool` 真值归一与浮点→整型都收在这一座里。
-                                    // 上游那一臂只在 init 为浮点时触发，漏掉整型的
-                                    // `bool a = 5;`（把 5 直接存进 1 字节对象）。
-                                    self.convert_implicit_init_value_in_reg(0, &v.ty, &init_ty);
-                                    self.mov_to_stack(0, &v.name.name);
+                                    // P2：标量/指针声明初始化直接算进家。
+                                    if !self.try_gen_scalar_init_into_home(v, init) {
+                                        self.gen_expr(init, Self::EVAL_BASE);
+                                        // D332: 这条路径过去只补了「浮点→整型」这一半,
+                                        // 没有 `bool` 那一半 —— 于是函数体**顶层**的
+                                        // `bool a = 5;` 直接把 5 当数据存进 1 字节对象
+                                        // (内层块的声明走 stmt.rs, 已修; 这是同一判据的第二份拷贝,
+                                        // 见台账 D150)。走声明初始化专用出口：目的槽紧接着就按
+                                        // 对象宽度存, 不需要赋值那侧的宽度归约（理由与实测见
+                                        // `convert_implicit_init_value_in_reg`）。
+                                        let init_ty = init.ty();
+                                        // D332：`bool` 真值归一与浮点→整型都收在这一座里。
+                                        // 上游那一臂只在 init 为浮点时触发，漏掉整型的
+                                        // `bool a = 5;`（把 5 直接存进 1 字节对象）。
+                                        self.convert_implicit_init_value_in_reg(0, &v.ty, &init_ty);
+                                        self.mov_to_stack(0, &v.name.name);
+                                    }
                                 }
                             }
                         }
@@ -2526,7 +2532,7 @@ impl Codegen {
         // 缺陷 B: 本函数 (含上面刚发的嵌套函数) 收尾时, 指向内部 `.L` 标号的
         // 跳转必须已全部可解析。并行 worker 里这一条把「标号在别的 chunk 被
         // 同名覆盖」从静默误编译变成发射期错误 (而不是等到合并/回填之后)。
-        self.check_pending_labels_closed(&f.name.name);
+        self.check_pending_labels_closed_from(&f.name.name, pending_start);
         // 对账：生成期 sret_watermark 峰值不得超过规划期 sret_need 预算。
         // 漏算的站点 (F9 那类复数变宽 cast 链) 会在这里以 ICE 现形，而不是
         // 在运行期压穿帧底 (C1 的"静默错值" → 编译期归因)。

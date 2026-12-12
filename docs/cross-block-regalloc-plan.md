@@ -870,3 +870,59 @@ gcc 只有 25 607 条栈槽读）。帧访问最密的函数里，`sqlite3VdbeEx
 fail 集合门禁（无新增失败）、SQLite `--verify` 哈希同上。开关面：
 `DCC_BLOCKOPT_RULES=0x3027`（默认位图去掉 `R_ZBITS`）即回到本条不生效的产物；TLS 用例
 在该位关闭时 rc=0，可据此二分归因。
+
+---
+
+## 17. 已落地：32 位 int 值模型的帧侧读-改-写折叠（2026-12-12）
+
+§12.1 点出的另一条路是「值模型（32 位 `int` 形态）」。把 `int` 的规范形态改成
+「低 32 位是值、高 32 位为零」之后，帧槽上的 `a = a op imm` 不再需要先把槽读进
+寄存器：x86-64 的 `0x83 /digit ib`（超出 imm8 走 `0x81 /digit id`）支持以内存为
+目的操作数的 32 位 ALU，一条 `addl $3, -off(%r13)` 就是完整的读-改-写。
+
+**做法**：parser 把复合赋值脱糖成 `Assign{l: Ident(a), r: Binop{...}}`，已有
+的 compound 检测给出 `compound_rhs`（剥掉了「读自身」那一侧）。新增
+`DCC_INT32_RMW`（默认开，且 `DCC_INT32=0` 时自动失效）：
+`Expr::Assign` 臂在 `dead_here`（语句上下文）时，若目标是**具名局部、4 字节
+整型、住 `Location::Stack`**，RHS 是能装进 `i32` 的 `Expr::Int`，op 属于
+`{add, sub, and, or, xor}`，且非 volatile / atomic / 全局 / upvar / VLA /
+`-ftrapv`，就直接发一条 `op<l> $imm, -off(%r13)` 并返回。编码走
+`X86_64Opcode::AluRm` 的 `(Mem, Imm)` 分支（从仅 Cmp 扩到全部整型 ALU；
+Cmp 字节序列不变），gas 文本由 typed opcode 渲染，与字节同源。块内优化
+对 `AluRm` 的 Mem 目的本来就按 `note_store` 失效，无需改事实层。
+
+**读数**（同一源码、同一参数，`objdump -d` 指令行口径与
+`scripts/reg_quality_metrics.sh` 的 `frame_mem` 一致）：
+
+| 负载 | 指令 | `(%r13)` 帧访存 |
+|---|---:|---:|
+| `sqlite3.c -O2` before | 386 028 | 106 834 |
+| `sqlite3.c -O2` after | 384 965 | 106 366 |
+| 变化 | −1 063（−0.275%） | −468（−0.438%） |
+
+`sqlite3.o` 里就地 ALU 共 563 条（`addl` 510 / `andl` 24 / `orl` 22 /
+`subl` 6 / `xorl` 1）。`lvm.c -O2` 零命中（其复合赋值多数已被提升到寄存器家
+或 RHS 不是常量），insn/frame 均为 0 变化——如实登记，不把它算作收益。
+
+**结论**：这条路径确实降帧流量，但幅度小于 §13 那条「绑家」路线的 2.9%：
+原因是窄判据只收「帧驻留 + 语句级死值 + 常量 RHS」这一形。要再放大，得放宽
+到寄存器 RHS（需要 `AluRm` 的 `(Mem, Reg)` 编码）与非死值上下文（折叠后回读
+`dst`）；两者都会重新引入一次帧读，净收益需另测，本轮不立项。
+
+**门禁**：`cargo build --release`、`cargo test --release --lib` 4 199/0、
+`check_fixtures.sh`（173）、`check_opt_equivalence.sh`（OPT-DIFF 0）、
+`check_asm_text_parity.sh`（无 PARITY-FAIL）、`check_rex_hygiene.sh`（0 条）、
+sanitizer 集成 8/0，全绿。新增集成用例
+`int32_frame_rmw_folds_and_matches_gcc` 把产物形态、关臂、值模型绑定与
+gcc 执行结果一并锁住。
+
+**预存在的红（本轮不认领、不调基线）**：`cargo test --release --test disasm_snapshot`
+与 `--test integration` 在开关开/关两臂下失败集合完全相同（快照 2 154 行 diff
+逐行一致、集成 1 907/6 失败），均为上一轮 DCC_INT32 值模型改动尚未同步产物
+所致；`cargo clippy --all-targets -- -D warnings` 的 `collapsible_match`
+落在 `opcode.rs` 上一轮新增的 `Cvt2Sd` 块（本轮 diff 区间之外）。按红绿纪律
+不以调高基线换绿。
+
+开关面：`DCC_INT32_RMW=0` 逐字节回到折叠前；`DCC_INT32=0` 整条值模型回退。
+产物字节对拍：`41 83 45 d8 03` = `addl $3,-0x28(%r13)`（与 gcc 同编码），
+`41 81 65 d8 ff 00 00 00` = `andl $255,-0x28(%r13)`。

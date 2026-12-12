@@ -4007,6 +4007,8 @@ fn print_help() {
     println!("    dcc supports multi-file parallel compilation with -j:");
     println!("      dcc -c a.c b.c c.c     # compile each to a.o b.o c.o in parallel");
     println!("      dcc -c -j4 a.c b.c     # limit to 4 parallel jobs");
+    println!("    Auto/-jN worker counts are capped by available memory");
+    println!("    (DCC_JOBS_RSS_MB, default 512 MB per worker; 0 disables the cap).");
     println!("    Multi-file executables:");
     println!("      gcc a.o b.o -o prog    # or: dcc -r -o all.o a.o b.o");
     println!();

@@ -29,7 +29,7 @@ mov $0x1,%eax
 xor %rdx,%rdx
 pop %r15
 pop %r14
-movslq %eax,%rax
+mov %eax,%eax
 mov %r13,%rsp
 pop %r13
 ret

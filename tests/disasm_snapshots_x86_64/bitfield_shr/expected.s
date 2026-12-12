@@ -10,7 +10,7 @@ and $0xf,%rax
 test $0x8,%rax
 je <read_b>
 or $0xfffffffffffffff0,%rax
-movslq %eax,%rax
+mov %eax,%eax
 mov -0x8(%r13),%rbx
 add $0x20,%rsp
 pop %r13

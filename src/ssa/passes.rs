@@ -2110,17 +2110,23 @@ fn value_range_propagation_with_ranges(
     let mut phi_bases: HashSet<String> = HashSet::new();
     let mut phi_incoming: HashMap<String, Vec<String>> = HashMap::new();
     let mut phi_steps: HashMap<String, i128> = HashMap::new();
+    // 普通汇合点 phi 的**多区间**版本（单区间 hull 会丢掉「j∉[1,7]」这种洞）。
+    // 只用于最终的分支折叠：所有入值都排除某常量时，`phi == 常量` 可证为假。
+    let mut phi_multi: HashMap<String, Vec<VrpRange>> = HashMap::new();
     let doms = crate::ssa::dominators(func);
     for bb in func.blocks.values() {
         for phi in &bb.phis {
             phi_dests.insert(phi.dest.name());
             phi_bases.insert(phi.dest.base.clone());
-            let Some(step) = vrp_loop_phi_step(phi, &bb.name, &doms, &defs, &ty_map) else {
-                continue;
-            };
+            // **所有** phi 的入值都要进 tracked 图：普通汇合点（if/else、switch）
+            // 的 phi 现在也会出现，只登记循环 phi 会把它们的 dest 从 tracked 里
+            // 剔掉，分支条件于是拿不到区间事实（实测 `if (b) i = j; if (i == 8)`
+            // 不再可证不可能，link_error 留在 IR 里）。
             phi_incoming
                 .insert(phi.dest.name(), phi.incoming.iter().map(|(src, _)| src.name()).collect());
-            phi_steps.insert(phi.dest.name(), step);
+            if let Some(step) = vrp_loop_phi_step(phi, &bb.name, &doms, &defs, &ty_map) {
+                phi_steps.insert(phi.dest.name(), step);
+            }
         }
     }
 
@@ -2257,6 +2263,36 @@ fn value_range_propagation_with_ranges(
                         back_lo = Some(back_lo.map_or(incoming.lo, |lo: i128| lo.min(incoming.lo)));
                     }
                 }
+                // 多区间版本：沿每条入边取「前驱 out 上已成立的 0/1 事实」对入值做
+                // 条件展开（`i.1 = j + 0` 会递归到 `j`，再按 `!(j>=1 && j<=7)` 的
+                // 两个反例分支取到 `{<=0} ∪ {>=8}`）。单区间 hull 会把洞填平，这里
+                // 保留它们，供分支折叠判定「所有可能取值都排除某常量」。
+                if !phi_steps.contains_key(&name) && tracked.contains(&name) {
+                    let mut all: Vec<VrpRange> = Vec::new();
+                    for (src, pred) in &phi.incoming {
+                        let Some(full_src) = vrp_full_range(&src.ty) else {
+                            continue;
+                        };
+                        let Some(m) = out_map.get(pred) else {
+                            continue;
+                        };
+                        let mut memo = HashMap::new();
+                        let ranges = vrp_identity_merge_source_ranges(
+                            src,
+                            m,
+                            &defs,
+                            &known_names,
+                            &mut memo,
+                            0,
+                        )
+                        .unwrap_or_else(|| vrp_condition_source_ranges(src, full_src, m, &defs));
+                        all.extend(ranges);
+                    }
+                    let all = vrp_normalize_ranges(all);
+                    if !all.is_empty() {
+                        phi_multi.insert(name.clone(), all);
+                    }
+                }
                 if let Some(mut r) = merged {
                     if let (Some(entry), Some(step)) = (entry, phi_steps.get(&name).copied()) {
                         if is_unsigned_ty(&phi.dest.ty) {
@@ -2327,6 +2363,7 @@ fn value_range_propagation_with_ranges(
         if let Terminator::Branch { cond, .. } = &mut func.blocks.get_mut(&bb_name).unwrap().term {
             if let Some(v) =
                 vrp_provable_branch_value(cond, out, &defs, &known_names, &ty_map, return_ranges)
+                    .or_else(|| vrp_provable_branch_value_multi(cond, out, &phi_multi, &defs))
             {
                 *cond = Operand::Int(v);
                 folded = true;
@@ -4369,6 +4406,235 @@ fn vrp_provable_branch_value(
         },
         _ => None,
     }
+}
+
+/// 用 phi 的**多区间**判定分支是否恒定。
+///
+/// 单一 `VrpRange` 只能表示闭区间；`!(j>=1 && j<=7)` 是 `{<=0} ∪ {>=8}`，hull 会把
+/// 中间的洞填平。普通汇合点补了 phi 之后，`if (b) i = j;` 的 `i` 是 phi 的 hull，
+/// 于是 `i == 1` 这类事实被丢掉（实测 `merged_anti_impossible` 的 link_error 不再
+/// 被删）。这里对 phi dest 保留一组区间，并用 `out`（当前点的单区间）再夹一次：
+/// 只要**所有**候选区间都排除同一常量，相等/不等/单边比较就能被证成常量。
+///
+/// `&&` 的两个比较落在同一个 phi 值上时，逐个求值会各自「混合」，但它们的**合取**
+/// 可能落空（`i>=1 && i<=1`）。因此额外把两侧解析成同一个 phi 值的约束区间再求交。
+fn vrp_provable_branch_value_multi(
+    cond: &Operand,
+    out: &VrpMap,
+    phi_multi: &HashMap<String, Vec<VrpRange>>,
+    defs: &HashMap<String, InstKind>,
+) -> Option<i128> {
+    vrp_multi_truth(cond, out, phi_multi, defs).map(|b| if b { 1 } else { 0 })
+}
+
+fn vrp_multi_clamped(rs: &[VrpRange], clamp: Option<VrpRange>) -> Vec<VrpRange> {
+    let mut out = Vec::new();
+    for r in rs {
+        let r = clamp.map_or(*r, |c| r.meet(c));
+        if !r.is_empty() {
+            out.push(r);
+        }
+    }
+    out
+}
+
+fn vrp_multi_truth(
+    cond: &Operand,
+    out: &VrpMap,
+    phi_multi: &HashMap<String, Vec<VrpRange>>,
+    defs: &HashMap<String, InstKind>,
+) -> Option<bool> {
+    match cond {
+        Operand::Int(v) | Operand::IntTy(v, _) => Some(*v != 0),
+        Operand::Var(v) => {
+            let name = v.name();
+            if let Some(rs) = phi_multi.get(&name) {
+                let rs = vrp_multi_clamped(rs, out.get(&name).copied());
+                if rs.is_empty() {
+                    return None;
+                }
+                if rs.iter().all(|r| r.lo == 0 && r.hi == 0) {
+                    return Some(false);
+                }
+                if rs.iter().all(|r| r.lo > 0 || r.hi < 0) {
+                    return Some(true);
+                }
+                return None;
+            }
+            let InstKind::Bin { op, l, r } = defs.get(&name)? else {
+                return None;
+            };
+            match op {
+                BinOp::AndAnd => {
+                    let lt = vrp_multi_truth(l, out, phi_multi, defs);
+                    let rt = vrp_multi_truth(r, out, phi_multi, defs);
+                    match (lt, rt) {
+                        (Some(false), _) | (_, Some(false)) => Some(false),
+                        (Some(true), Some(true)) => Some(true),
+                        _ => vrp_multi_conjunction(l, r, out, phi_multi, defs),
+                    }
+                },
+                BinOp::OrOr => {
+                    let lt = vrp_multi_truth(l, out, phi_multi, defs);
+                    let rt = vrp_multi_truth(r, out, phi_multi, defs);
+                    match (lt, rt) {
+                        (Some(true), _) | (_, Some(true)) => Some(true),
+                        (Some(false), Some(false)) => Some(false),
+                        _ => None,
+                    }
+                },
+                BinOp::EqEq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    vrp_multi_cmp(*op, l, r, out, phi_multi)
+                },
+                _ => None,
+            }
+        },
+        _ => None,
+    }
+}
+
+fn vrp_multi_cmp(
+    op: BinOp,
+    l: &Operand,
+    r: &Operand,
+    out: &VrpMap,
+    phi_multi: &HashMap<String, Vec<VrpRange>>,
+) -> Option<bool> {
+    let pred = |a: i128, b: i128| match op {
+        BinOp::EqEq => a == b,
+        BinOp::Ne => a != b,
+        BinOp::Lt => a < b,
+        BinOp::Le => a <= b,
+        BinOp::Gt => a > b,
+        BinOp::Ge => a >= b,
+        _ => false,
+    };
+    for (var_op, const_op, var_left) in [(l, r, true), (r, l, false)] {
+        let (Operand::Var(var), Operand::Int(c) | Operand::IntTy(c, _)) = (var_op, const_op) else {
+            continue;
+        };
+        let Some(rs) = phi_multi.get(&var.name()) else {
+            continue;
+        };
+        let rs = vrp_multi_clamped(rs, out.get(&var.name()).copied());
+        if rs.is_empty() {
+            continue;
+        }
+        let target = mask_to_type(*c, &var.ty);
+        let mut any_true = false;
+        let mut any_false = false;
+        let mut any_unknown = false;
+        for rr in &rs {
+            let verdict: Option<bool> = match op {
+                BinOp::EqEq | BinOp::Ne => {
+                    if rr.lo == target && rr.hi == target {
+                        Some(op == BinOp::EqEq)
+                    } else if target < rr.lo || target > rr.hi {
+                        Some(op == BinOp::Ne)
+                    } else {
+                        None
+                    }
+                },
+                _ => {
+                    let cmp = if var_left {
+                        vrp_cmp_range(pred, *rr, VrpRange::point(target))
+                    } else {
+                        vrp_cmp_range(pred, VrpRange::point(target), *rr)
+                    };
+                    (cmp.lo == cmp.hi).then_some(cmp.lo == 1)
+                },
+            };
+            match verdict {
+                Some(true) => any_true = true,
+                Some(false) => any_false = true,
+                None => any_unknown = true,
+            }
+        }
+        if any_unknown {
+            continue;
+        }
+        if any_true && !any_false {
+            return Some(true);
+        }
+        if any_false && !any_true {
+            return Some(false);
+        }
+    }
+    None
+}
+
+/// 把一个比较拆成「某个 phi 值必须落在哪个区间」（条件为真时）。
+fn vrp_multi_constraint(
+    cond: &Operand,
+    phi_multi: &HashMap<String, Vec<VrpRange>>,
+    defs: &HashMap<String, InstKind>,
+) -> Option<(String, VrpRange)> {
+    let Operand::Var(cv) = cond else {
+        return None;
+    };
+    let InstKind::Bin { op, l, r } = defs.get(&cv.name())? else {
+        return None;
+    };
+    for (var_op, const_op, var_left) in [(l, r, true), (r, l, false)] {
+        let (Operand::Var(var), Operand::Int(c) | Operand::IntTy(c, _)) = (var_op, const_op) else {
+            continue;
+        };
+        if !phi_multi.contains_key(&var.name()) {
+            continue;
+        }
+        let t = mask_to_type(*c, &var.ty);
+        let range = match (op, var_left) {
+            (BinOp::EqEq, _) => VrpRange::point(t),
+            (BinOp::Ne, _) => continue,
+            (BinOp::Ge, true) | (BinOp::Le, false) => VrpRange {
+                lo: t,
+                hi: i128::MAX,
+            },
+            (BinOp::Gt, true) | (BinOp::Lt, false) => VrpRange {
+                lo: t.saturating_add(1),
+                hi: i128::MAX,
+            },
+            (BinOp::Le, true) | (BinOp::Ge, false) => VrpRange {
+                lo: i128::MIN,
+                hi: t,
+            },
+            (BinOp::Lt, true) | (BinOp::Gt, false) => VrpRange {
+                lo: i128::MIN,
+                hi: t.saturating_sub(1),
+            },
+            _ => continue,
+        };
+        return Some((var.name(), range));
+    }
+    None
+}
+
+/// `a && b` 的合取：两侧约束同一个 phi 值时求交，再看所有候选区间能否满足。
+fn vrp_multi_conjunction(
+    l: &Operand,
+    r: &Operand,
+    out: &VrpMap,
+    phi_multi: &HashMap<String, Vec<VrpRange>>,
+    defs: &HashMap<String, InstKind>,
+) -> Option<bool> {
+    let (v1, c1) = vrp_multi_constraint(l, phi_multi, defs)?;
+    let (v2, c2) = vrp_multi_constraint(r, phi_multi, defs)?;
+    if v1 != v2 {
+        return None;
+    }
+    let c = c1.meet(c2);
+    let rs = phi_multi.get(&v1)?;
+    let rs = vrp_multi_clamped(rs, out.get(&v1).copied());
+    if rs.is_empty() {
+        return None;
+    }
+    if rs.iter().all(|r| r.meet(c).is_empty()) {
+        return Some(false);
+    }
+    if rs.iter().all(|r| r.meet(c) == *r) {
+        return Some(true);
+    }
+    None
 }
 
 // P15a. member_store_forward: 跨块 MemberStore/MemberAddr+Store -> MemberLoad 拷贝传播
@@ -7484,7 +7750,13 @@ pub fn jump_threading(func: &mut Function) -> bool {
             prune_phi_incoming(func, &dropped, &bb_name);
         }
         // 2. 空跳转链合并: `Jump(t)` 且 t 是「无指令、无 phi」的纯跳板 ⇒ 直接指到 t 的目标。
-        let mut redirs: Vec<(String, String)> = Vec::new();
+        //
+        // **只合并单前驱跳板**，并把目标块 phi 里来自跳板的那一行改标到源块：
+        // 多前驱跳板是真正的汇合点，`bb→t→u` 改接成 `bb→u` 后，u 的 phi 仍只有
+        // `t` 那一行；t 一旦变成不可达被删，那一行就被当成死行剔掉，phi 塌成单入边
+        // （循环变量因此永远读进循环前的版本，实测按版本分裂后死循环）。
+        let pred_map = crate::ssa::cfg::collect_all_preds(func);
+        let mut redirs: Vec<(String, String, String)> = Vec::new();
         for bb_name in ordered_block_names(func) {
             let Some(bb) = func.blocks.get(&bb_name) else {
                 continue;
@@ -7504,14 +7776,32 @@ pub fn jump_threading(func: &mut Function) -> bool {
             let Terminator::Jump(u) = &tb.term else {
                 continue;
             };
-            if u == t {
+            if u == t || u == &bb_name {
                 continue;
             }
-            redirs.push((bb_name.clone(), u.clone()));
+            // 跳板必须只有 `bb` 一个前驱：这样「t 那一行的值」在 bb 出口同样成立，
+            // 改标成 bb 不会把别的路径的值混进来。
+            let sole = pred_map
+                .get(t)
+                .is_some_and(|ps| ps.len() == 1 && ps[0] == bb_name);
+            if !sole {
+                continue;
+            }
+            redirs.push((bb_name.clone(), t.clone(), u.clone()));
         }
-        for (b, u) in redirs {
+        for (b, t, u) in redirs {
+            // phi 行的前驱名跟着边一起改：`u` 的 phi 行 `t` → `b`。
+            if let Some(target) = func.blocks.get_mut(&u) {
+                for phi in &mut target.phis {
+                    for (_, p) in &mut phi.incoming {
+                        if p == &t {
+                            *p = b.clone();
+                        }
+                    }
+                }
+            }
             if let Some(bb) = func.blocks.get_mut(&b) {
-                if matches!(&bb.term, Terminator::Jump(t) if *t != u) {
+                if matches!(&bb.term, Terminator::Jump(x) if x == &t) {
                     bb.term = Terminator::Jump(u);
                     changed_this_round = true;
                 }
@@ -11881,9 +12171,12 @@ void cast_ge_reachable(unsigned int s)
         // 48：`identity_source`（P20 恒等式化简）判定 `x + 0` / `x * 1` 的常量操作数，
         // 两形并列读（`Operand::Int(v) | Operand::IntTy(v, _)`）—— 与别站同一条「两形
         // 同读」的模式，不是新的生产位。
+        // 51：普通汇合点 phi 的**多区间**折叠新增 3 处同读（`vrp_multi_truth` 的
+        // 条件常量、`vrp_multi_cmp` 的比较常量、`vrp_multi_constraint` 的约束常量）。
+        // 三处都只读、不生产 `IntTy`，仍走 `int_operand_val` 同一座读者。
         assert_eq!(
             code_only.matches("Operand::IntTy(").count(),
-            48,
+            51,
             "带类型那形的出现次数变了 ⇒ 逐枚点名重核（不留没量到的读者）"
         );
         // 分裂拼接：这一枚针自己就带着被寻的那串字面，写成一句会自我命中（🟢 `D966` 那轮的课）

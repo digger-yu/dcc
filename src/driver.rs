@@ -1332,7 +1332,9 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
         verbose: cfg.verbose,
     };
 
+    let mut emit_lap = Instant::now();
     let (emitted, codegen_notes) = codegen::emit(&module, &target, opts)?;
+    crate::debug::dbg_lap("driver-codegen-emit", &mut emit_lap);
     phase("codegen");
     // codegen 阶段的非致命诊断（家能力面警告是它的第一个使用者）：
     // 与 parse 阶段同一策略 —— 无错误时立即输出，否则 warning-only 场景会整个
@@ -1373,11 +1375,130 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
     Ok(())
 }
 
+/// 当前 cgroup/系统可见的可用内存（kB），读不到时返回 `None`。
+///
+/// 优先级：
+/// 1. `/proc/meminfo` 的 `MemAvailable`（Linux 的跨进程可用估算）；
+/// 2. cgroup v2 `memory.max - memory.current`（容器里 `/proc/meminfo` 常报宿主
+///    全量，必须再与配额取小）；
+/// 3. cgroup v1 `memory.limit_in_bytes - memory.usage_in_bytes`。
+///
+/// 只用于并行度估算：读失败就退回 CPU 核数，不让调度逻辑改变编译结果。
+fn available_memory_kb() -> Option<u64> {
+    fn read_u64(path: &str) -> Option<u64> {
+        let text = fs::read_to_string(path).ok()?;
+        let t = text.trim();
+        if t == "max" {
+            return None;
+        }
+        t.parse::<u64>().ok()
+    }
+
+    let mut best: Option<u64> = None;
+
+    if let Ok(info) = fs::read_to_string("/proc/meminfo") {
+        for line in info.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse().ok()) {
+                    best = Some(kb);
+                }
+                break;
+            }
+        }
+    }
+
+    let cg_v2 =
+        match (read_u64("/sys/fs/cgroup/memory.max"), read_u64("/sys/fs/cgroup/memory.current")) {
+            (Some(max), Some(cur)) => Some(max.saturating_sub(cur) / 1024),
+            _ => None,
+        };
+    let cg_v1 = match (
+        read_u64("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+        read_u64("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+    ) {
+        // v1 的「无限制」是一个巨大的哨兵值，交给调用方按普通大数处理即可。
+        (Some(max), Some(cur)) => Some(max.saturating_sub(cur) / 1024),
+        _ => None,
+    };
+
+    for extra in [cg_v2, cg_v1].into_iter().flatten() {
+        best = Some(best.map_or(extra, |b| b.min(extra)));
+    }
+    best
+}
+
+/// 纯函数：把 CPU 核数按「可用内存 / 每 worker 估算 RSS」压到安全范围。
+///
+/// `per_job_mb == 0` 表示显式关闭内存限制（只受 CPU 与文件数约束）。
+/// 至少保留 1 个 worker：内存不足时串行编译仍应继续，而不是退化成 0。
+fn cap_degree_by_memory(
+    cpu: usize,
+    available_kb: Option<u64>,
+    per_job_mb: u64,
+    headroom_pct: u64,
+) -> usize {
+    let cpu = cpu.max(1);
+    if per_job_mb == 0 {
+        return cpu;
+    }
+    let Some(kb) = available_kb else {
+        return cpu;
+    };
+    let usable_mb = (kb / 1024).saturating_mul(headroom_pct.min(100)) / 100;
+    let by_mem = (usable_mb / per_job_mb) as usize;
+    cpu.min(by_mem).max(1)
+}
+
+/// 多文件并行编译的有效 worker 数。
+///
+/// 默认取 CPU 核数，再按内存预算压：
+/// * `DCC_JOBS_RSS_MB`：每个并发 TU 的峰值 RSS 估算（MB，默认 **512**；
+///   `0` 关闭内存限制）。单个 `sqlite3.c -O0` 实测约 400 MB，内核 TU 可达 2 GB；
+///   构建脚本应按最大 TU 调高。
+/// * `DCC_JOBS_MEM_PCT`：可用内存的使用上限百分比（默认 **80**）。
+/// * `DCC_JOBS_TRACE=1`：打印压后的 worker 数与依据。
+///
+/// 显式 `-jN` 仍会被内存上限压住——这正是「按 RSS 限制 -j」的含义；需要完全
+/// 交给外层调度时设 `DCC_JOBS_RSS_MB=0`（例如 `make -j` 已经按机器内存排程）。
+fn parallel_degree(requested: Option<usize>, n: usize) -> usize {
+    let cpu = requested.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(4)
+    });
+    let per_job_mb = std::env::var("DCC_JOBS_RSS_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(512);
+    let pct = std::env::var("DCC_JOBS_MEM_PCT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(80);
+    let avail = available_memory_kb();
+    let degree = cap_degree_by_memory(cpu, avail, per_job_mb, pct)
+        .min(n)
+        .max(1);
+    if std::env::var_os("DCC_JOBS_TRACE").is_some() {
+        eprintln!(
+            "dcc: jobs: requested={:?} cpu={} available={}MB per_job={}MB pct={}% -> {} worker(s) for {} file(s)",
+            requested,
+            cpu,
+            avail.map(|kb| kb / 1024).unwrap_or(0),
+            per_job_mb,
+            pct,
+            degree,
+            n
+        );
+    }
+    degree
+}
+
 /// Multi-file parallel compilation: compile each input file independently.
 ///
 /// Uses `std::thread::scope` (consistent with existing function-level
 /// parallel codegen in `codegen/x86_64.rs`). Worker count is controlled
-/// by `-j`/`--jobs`; defaults to `available_parallelism()`.
+/// by `-j`/`--jobs`; defaults to `available_parallelism()`, then capped by
+/// the memory budget (see [`parallel_degree`]).
 ///
 /// Each worker derives per-file output/dep names from the input stem,
 /// clones the `Config`, and calls `run()` for the single file.
@@ -1392,16 +1513,7 @@ fn compile_multiple_files(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
     // 打印），`-MD`/`-MMD` 的 `.d` 也是每文件独立，二者仍可并行。
     let shared_stream_output = cfg.preprocess_only || cfg.dep_no_compile;
     let force_single = cfg.jobs == Some(1) || shared_stream_output;
-    let degree = if force_single {
-        1
-    } else {
-        let max_workers = cfg.jobs.unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|p| p.get())
-                .unwrap_or(4)
-        });
-        max_workers.min(n)
-    };
+    let degree = if force_single { 1 } else { parallel_degree(cfg.jobs, n) };
 
     if cfg.verbose {
         eprintln!("dcc: compiling {} files with {} worker(s)", n, degree);
@@ -3083,14 +3195,7 @@ fn run_builtin_linker(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
         // Parallel source compilation using std::thread::scope with explicit
         // 64 MiB worker stacks (full per-file compile incl. codegen/emit; the
         // default 2 MiB spawn stack overflows on deep debug emit frames).
-        let degree = cfg
-            .jobs
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism()
-                    .map(|p| p.get())
-                    .unwrap_or(4)
-            })
-            .min(n_sources);
+        let degree = parallel_degree(cfg.jobs, n_sources);
         if cfg.verbose {
             eprintln!(
                 "dcc: built-in linker: compiling {} sources with {} worker(s)",
@@ -4901,5 +5006,41 @@ mod tests {
     fn quote_make_target_multiple_dollars() {
         // 多个 $ 各自转义
         assert_eq!(quote_make_target("$a$b$"), "$$a$$b$$");
+    }
+
+    #[test]
+    fn parallel_degree_is_cpu_when_memory_is_unknown() {
+        assert_eq!(cap_degree_by_memory(8, None, 512, 80), 8);
+    }
+
+    #[test]
+    fn parallel_degree_zero_per_job_disables_memory_cap() {
+        assert_eq!(cap_degree_by_memory(8, Some(1), 0, 80), 8);
+    }
+
+    #[test]
+    fn parallel_degree_caps_by_available_memory() {
+        // 4 GiB 可用、80% headroom ⇒ 3276 MiB；每 worker 512 MiB ⇒ 6 个。
+        let avail_kb = 4 * 1024 * 1024u64;
+        assert_eq!(cap_degree_by_memory(16, Some(avail_kb), 512, 80), 6);
+    }
+
+    #[test]
+    fn parallel_degree_keeps_cpu_when_memory_is_ample() {
+        let avail_kb = 64 * 1024 * 1024u64;
+        assert_eq!(cap_degree_by_memory(8, Some(avail_kb), 512, 80), 8);
+    }
+
+    #[test]
+    fn parallel_degree_never_returns_zero() {
+        // 内存连一个 worker 都不够时仍串行编译，而不是 0。
+        assert_eq!(cap_degree_by_memory(8, Some(100 * 1024), 512, 80), 1);
+        assert_eq!(cap_degree_by_memory(8, Some(4 * 1024 * 1024), 512, 0), 1);
+    }
+
+    #[test]
+    fn parallel_degree_clamps_headroom_to_100_percent() {
+        let avail_kb = 2 * 1024 * 1024u64;
+        assert_eq!(cap_degree_by_memory(8, Some(avail_kb), 512, 250), 4);
     }
 }

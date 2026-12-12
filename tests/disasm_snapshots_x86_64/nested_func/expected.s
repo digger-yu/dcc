@@ -31,7 +31,7 @@ mov $0x5,%edi
 mov $0x0,%al
 mov %r13,%r10
 call <outer>
-movslq %eax,%rax
+mov %eax,%eax
 add $0x40,%rsp
 pop %r13
 ret
@@ -44,12 +44,12 @@ mov %r10,-0x40(%r13)
 mov %rdi,-0x10(%r13)
 mov %r10,%r11
 mov -0x10(%r11),%eax
-movslq %edi,%r8
-add %r8,%rax
+mov %edi,%r8d
+add %r8d,%eax
 mov %r10,%r11
 mov -0x8(%r11),%r8d
-add %r8,%rax
-movslq %eax,%rax
+add %r8d,%eax
+mov %eax,%eax
 add $0x40,%rsp
 pop %r13
 ret

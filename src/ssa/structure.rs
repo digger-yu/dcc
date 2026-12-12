@@ -328,6 +328,43 @@ pub fn has_unstructured_flow(body: &Block) -> bool {
     body.items.iter().any(item_has_unstructured_flow)
 }
 
+/// 函数体是否含循环（`while`/`do`/`for`）。只用于 P0 的重试分诊：
+///
+/// 短路/三元降成显式 CFG 后，结构化重建的 `rebuild_cycle` 会按**路径**展开
+/// 循环体（`loop_ctx.is_some()` 时不做 `visited` 去重）。把这类 CFG 塞进循环会把
+/// 后续代码按每个分支复制一份 —— SQLite 上 `sqlite3.o` 从 2.61 MB 涨到 4.17 MB，
+/// speedtest 反而慢 5%。无循环的函数没有这个代价：分支汇合点由 `branch_join`
+/// 单次发射，码尺寸与 AST 通道同量级。因此先只对**无循环**函数做完整 SSA 重试；
+/// 含循环的函数走 `run_ssa_passes` 的 analysis-only 家回填（不重建，布局不变）。
+pub fn body_has_loop(body: &Block) -> bool {
+    fn item(it: &BlockItem) -> bool {
+        match it {
+            BlockItem::Stmt(s) => statement(s),
+            BlockItem::Decl(Decl::Func(f)) => f.body.as_ref().is_some_and(body_has_loop),
+            _ => false,
+        }
+    }
+    fn block(b: &Block) -> bool {
+        b.items.iter().any(item)
+    }
+    fn statement(s: &Stmt) -> bool {
+        match s {
+            Stmt::While { .. } | Stmt::Do { .. } | Stmt::For { .. } => true,
+            Stmt::If { then_, else_, .. } => {
+                statement(then_) || else_.as_ref().is_some_and(|e| statement(e))
+            },
+            Stmt::Block { b, .. } => block(b),
+            Stmt::Label { stmt, .. } => statement(stmt),
+            Stmt::Switch { cases, prelude, .. } => {
+                prelude.iter().any(item) || cases.iter().any(|c| block(&c.body))
+            },
+            Stmt::Invoke { call, .. } => statement(call),
+            _ => false,
+        }
+    }
+    block(body)
+}
+
 /// 单个 `BlockItem` 是否携带非结构化流。存在理由：`Stmt::Switch` 的 prelude 是一条
 /// `Vec<BlockItem>`而不是一个 `Block`，没这个入口就得为它造一个临时 `Block`。
 fn item_has_unstructured_flow(item: &BlockItem) -> bool {

@@ -3190,6 +3190,8 @@ impl Codegen {
         crate::static_locals::refresh_static_inits(&mut self.static_local_map, prog);
         self.pre_register_static_locals();
         self.collect_static_local_segments(prog);
+        crate::debug::dbg_rss("cg-static-locals");
+        crate::debug::dbg_lap("cg-static-locals", &mut lap);
         // 生成函数代码 (无 _start)
         self.emit_functions(prog);
         crate::debug::dbg_rss("cg-emit-functions");

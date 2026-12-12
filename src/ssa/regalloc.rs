@@ -15,12 +15,18 @@
 // （见 `docs/p12-physreg-spill-design.md`）：这里做的是它的**实质价值**：分配结果真
 // 进入产物，并且可以用产物差异验证（教训：pass 接错位置时，开与关的汇编会逐字节相同）。
 //
-// # 为什么只做「整个生命期待在一个寄存器里」
+// # 为什么默认只做「整个生命期待在一个寄存器里」
 //
 // SSA→AST 重建会把同基名的多个版本塌缩回同一个可变量，读写的**先后**就是语义，所以分配
 // 粒度只能是变量（基名）。这也决定判定必须偏保守：活性区间取「该基名在 IR 里最早出现的
 // 位置 ~ 最晚出现的位置」，跨分支、跨回边一律按最坏情况算重叠。少绑一个变量只是少一点
 // 收益，多绑一个就是静默错值。
+//
+// `DCC_VERSION_HOME=1` 是这条规则的**可选升级**：只对**闭合 SSA** 的基名（每个版本的
+// 使用都被唯一定义支配，见 `base_is_closed_ssa`）按版本挑号，并让 `compute_splits`
+// 把它们落成各自的 AST 局部。普通 `if/else` 汇合**不满足**这条（构造器那里没有 phi），
+// 所以那种基名仍按基名决策 —— 否则 then 路径会读到只在 else 写过的局部。闸门默认关：
+// 产物会变（分裂局部 + 平面化重建），必须先过四档执行对拍。
 //
 // # 准入条件（每一条都对应一个实测过的失败形态）
 //
@@ -291,12 +297,13 @@ fn spill_facts_strict() -> bool {
 /// 一个函数的分配结果。
 #[derive(Debug)]
 pub struct Plan {
-    /// 变量基名 → 寄存器名（`register asm` 的写法，如 `"rbx"`）。
+    /// 分配单元名 → 寄存器名（`register asm` 的写法，如 `"rbx"`）。
     ///
-    /// 这是**决策账本**：分配决策按基名挑号，所以这里是基名粒度。真正的家
-    /// 只看 [`Plan::loc`]（版本粒度），见下面的说明。
+    /// 这是**决策账本**。默认档按基名挑号，键就是基名；`DCC_VERSION_HOME=1` 时，
+    /// 闭合 SSA 的基名按版本挑号，键可以是版本名（`a.2`），未分裂的仍用基名。
+    /// 真正的家只看 [`Plan::loc`]（版本粒度），见下面的说明。
     pub bindings: Vec<(String, &'static str)>,
-    /// 池满被 spill 到 band 的候选（基名 → spill 槽序号）。5.1.e 生产者的产物。
+    /// 池满被 spill 到 band 的候选（分配单元名 → spill 槽序号）。5.1.e 生产者的产物。
     ///
     /// 起同一个槽序号可以发给多个**版本集合两两不干涉**的基名（活区间着色）；
     /// 因此本表的长度是**名字数**，带尺寸由 `max(槽号)+1` 决定（`count_spill_slot`），
@@ -627,20 +634,22 @@ fn post_rebuild_conflicts(plan: &Plan, rebuilt: &Block) -> Vec<(String, &'static
     scan_block(rebuilt, &mut post);
     let escaped_post = crate::ast_gvn::addr_escaped_names(rebuilt);
     let mut out = Vec::new();
-    for (base, _) in &plan.bindings {
+    for (unit, _) in &plan.bindings {
+        // 按版本决策时账本键是版本名；后置事实是按基名记的，先归到基名再查。
+        let base = unit_base(unit);
         // 不查 `has_nested_fn`：嵌套函数在重建后的体里已经消失（判据 1），
         // 所以它只能来自治理前的体，当后置信号会永远不成立。
         let why: Option<&'static str> = if escaped_post.contains(base) {
             Some("address-escaped")
         } else if post.asm_names.contains(base) {
             Some("inline-asm-operand")
-        } else if post.infos.get(base.as_str()).is_some_and(|i| i.user_bound) {
+        } else if post.infos.get(base).is_some_and(|i| i.user_bound) {
             Some("already-register-asm")
         } else {
             None
         };
         if let Some(w) = why {
-            out.push((base.clone(), w));
+            out.push((base.to_string(), w));
         }
     }
     out.sort();
@@ -666,6 +675,12 @@ fn validate_against_rebuilt(func: &Function, plan: &Plan, rebuilt: &Block) {
 /// 也就是从不绑形参（`home_params` 集合在测试里也不会非空）。
 pub fn assign(func: &mut Function, original: &Block, body: &mut Block, ctx: &Ctx) -> Plan {
     let mut plan = plan_and_split(func, original, ctx);
+    // 分裂表必须在重建**之前**就存在，重建才会声明分裂局部并改走平面化。这个便捷
+    // 入口的调用方通常已经建好了 `body`；本次决策一旦产生分裂，就必须按同一张表
+    // 重建一次（与 `opt::run_ssa_passes` 同序）。默认档分裂表为空 ⇒ 不重建。
+    if !func.local_splits.is_empty() {
+        *body = crate::ssa::rebuild_block(func);
+    }
     deliver(func, &mut plan, body, &mut []);
     plan
 }
@@ -972,6 +987,64 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
             },
         }
     }
+    // `DCC_VERSION_HOME`：把「同基名真有不相交版本对」的用户局部拆成按版本的候选。
+    //
+    // 只有结构化通道（`shared_slots`，逐点干涉表可算）且基名可分裂时才做；其余保持
+    // 基名粒度。候选名字从此可以混用基名与版本名，后续统一由 `unit_versions` /
+    // `unit_base` 解释 —— 版本名是 `x.2`，基名不含 `.`，两者不会撞。
+    //
+    // 这里**不**先筛「版本对真不相交」：逐点干涉是分配循环的判据，候选阶段就想合并
+    // 两个版本会多算一份答案。把全部版本放进候选后，能共用号的版本自然由
+    // `slot_holders` 的 ∀ 判据合到同一个号槽，不能共用的才分裂成各自的局部。
+    // label / computed-goto 的 IR 用 label phi + 线性重建承载；版本分裂会越过那套
+    // 「按名字塌缩」的假定（实测 `goto` 循环在 -O2 被 promote 成结构化通道后
+    // `d(1)` 死循环）。这类函数保持基名粒度，不参与版本挑号。
+    let has_unstructured_ir = func
+        .blocks
+        .keys()
+        .any(|n| n.starts_with(crate::ssa::build::LABEL_BB_PREFIX))
+        || func
+            .blocks
+            .values()
+            .any(|b| matches!(b.term, crate::ssa::ir::Terminator::Dispatch { .. }));
+    if version_home_enabled() && shared_slots && !has_unstructured_ir {
+        let vspans = version_spans(func);
+        let doms = crate::ssa::dominators(func);
+        let mut expanded: Vec<Cand> = Vec::with_capacity(cands.len());
+        for c in cands.drain(..) {
+            // 只有用户局部能分裂成多个 AST 局部（`compute_splits` 的判据）。
+            if !func.original_locals.contains(&c.name) {
+                expanded.push(c);
+                continue;
+            }
+            let vs = crate::ssa::liveness::versions_of_base(func, &c.name);
+            // 每个版本都必须有区间；缺一个就退回基名粒度（不猜）。
+            if vs.len() < 2 || !vs.iter().all(|v| vspans.contains_key(v)) {
+                expanded.push(c);
+                continue;
+            }
+            // 不闭合的 SSA 基名不得分裂（见 `base_is_safe_to_split`）：普通汇合点、
+            // 循环入口/出口、switch 出口都必须有正确的 phi，否则按版本分裂会读到
+            // 从未写过或语义错误的局部。
+            if !base_is_safe_to_split(func, &c.name, &doms) {
+                expanded.push(c);
+                continue;
+            }
+            for v in vs {
+                let sp = &vspans[&v];
+                expanded.push(Cand {
+                    name: v,
+                    first: sp.first,
+                    last: sp.last,
+                    accesses: sp.defs + sp.uses,
+                    // 排序权重沿用基名口径：版本之间的相对热点不该由「拆还是不拆」
+                    // 改变，否则同一变量在两种档位下的号归属会无谓抖动。
+                    weighted: c.weighted,
+                });
+            }
+        }
+        cands = expanded;
+    }
     // 排序键：`DCC_LOOP_HOME` 打开时先比循环加权（循环体里的一次读写折算成
     // 2/4/8 次冷路径读写），再退回裸条数 —— 关掉时 weighted 恒 0，逐字节等于旧行为。
     // 末尾的 `name` 兜底不能删：排序必须完全确定，否则自举的逐字节比对会抖动。
@@ -1110,8 +1183,9 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
         //
         // 判据只影响**顺序**，不影响正确性：延伸池号在任何情况下都由那个窗口保护，
         // 所以最坏结果只是多付几次存/取，不会读到一个被毁的号。
-        let crosses_call = cross_bases.contains(&c.name);
-        let order: Vec<usize> = if ctx.home_params.contains(&c.name) {
+        let unit = unit_base(&c.name);
+        let crosses_call = cross_bases.contains(unit);
+        let order: Vec<usize> = if ctx.home_params.contains(unit) && c.name == unit {
             // 形参只许在 callee-saved 的 `POOL` 里取号（理由见下面那段注释）。
             (0..POOL.len()).collect()
         } else if crosses_call || call_sites > 1 {
@@ -1142,7 +1216,8 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                     .any(|&(_, c)| c != rv && !taken.contains(&c) && !held_by_pool.contains(&c))
         };
         // 候选 c 的版本列表。用来跟每个已占号槽的持有者列表做「∀ 不干涉」判断。
-        let cv = crate::ssa::liveness::versions_of_base(func, &c.name);
+        // 按版本决策时单元名就是版本名，`unit_versions` 返回它自己。
+        let cv = unit_versions(func, &c.name);
         let pick = order
             .iter()
             .map(|&i| (i, canonical[i]))
@@ -1172,7 +1247,7 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                         let iv = iv.as_ref().expect("shared_slots ⇒ 干涉表已算");
                         let ok = cv.iter().all(|cv_name| {
                             holders.iter().all(|h| {
-                                let hv = crate::ssa::liveness::versions_of_base(func, h);
+                                let hv = unit_versions(func, h);
                                 iv.ranges_disjoint(std::slice::from_ref(cv_name), &hv)
                             })
                         });
@@ -1202,7 +1277,7 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                     slot_holders.push(Vec::new());
                 }
                 if dump_on() {
-                    let hv = crate::ssa::liveness::versions_of_base(func, &c.name);
+                    let hv = unit_versions(func, &c.name);
                     eprintln!("  [regalloc-debug] {} -> %{} (号槽 {}) versions={:?} slot_holders_now={:?}", c.name, nm, i, hv, slot_holders);
                 }
                 slot_holders[i].push(c.name.clone());
@@ -1233,10 +1308,10 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                     let slot = if spill_color {
                         let iv = iv.as_ref().expect("spill_color ⇒ 干涉表已算");
                         debug_assert!(
-                            infos[c.name.as_str()].ty.size() <= 8,
+                            infos[unit].ty.size() <= 8,
                             "spill 槽恒 8B，但 {} 的类型大小是 {}",
                             c.name,
-                            infos[c.name.as_str()].ty.size()
+                            infos[unit].ty.size()
                         );
                         spill_alloc.allocate(iv, &c.name, &cv)
                     } else {
@@ -1342,7 +1417,7 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
 fn poolfull_no_call(plan: &Plan, cross_bases: &HashSet<String>) -> usize {
     plan.spilled
         .iter()
-        .filter(|(name, _)| !cross_bases.contains(name))
+        .filter(|(name, _)| !cross_bases.contains(unit_base(name)))
         .count()
 }
 
@@ -1357,7 +1432,7 @@ pub(crate) fn spill_pairs_shareable(
     let versions: Vec<Vec<String>> = plan
         .spilled
         .iter()
-        .map(|(name, _)| crate::ssa::liveness::versions_of_base(func, name))
+        .map(|(name, _)| unit_versions(func, name))
         .collect();
     let mut pairs = 0usize;
     for i in 0..versions.len() {
@@ -1392,8 +1467,8 @@ fn validate_spill_slots(func: &Function, plan: &Plan, iv: &crate::ssa::liveness:
     for (slot, holders) in slots {
         for i in 0..holders.len() {
             for j in (i + 1)..holders.len() {
-                let a = crate::ssa::liveness::versions_of_base(func, holders[i]);
-                let b = crate::ssa::liveness::versions_of_base(func, holders[j]);
+                let a = unit_versions(func, holders[i]);
+                let b = unit_versions(func, holders[j]);
                 // 空版本集合不算「不相交」（同 `SpillSlotAlloc` 的守卫）。
                 let ok = !a.is_empty() && !b.is_empty() && iv.ranges_disjoint(&a, &b);
                 if !ok {
@@ -1425,12 +1500,9 @@ pub(crate) fn shareable_rejects(func: &Function, plan: &Plan) -> usize {
     }
     let mut shareable = 0usize;
     for (cand, _slot) in &plan.spilled {
-        let cv = crate::ssa::liveness::versions_of_base(func, cand);
-        if cv.is_empty() {
-            continue;
-        }
+        let cv = unit_versions(func, cand);
         let ok = bound.iter().any(|b| {
-            let bv = crate::ssa::liveness::versions_of_base(func, b);
+            let bv = unit_versions(func, b);
             // 用 ∀ 的 `ranges_disjoint` 而不是 ∃ 的 `bases_have_disjoint_pair`：
             // 基名在重建后只有一个格子，只要有一对版本同时活着就不能共用一个号。
             // 早先用 ∃ 算出的 58 因此高估了收益（已订正）。
@@ -2120,6 +2192,70 @@ pub fn with_leaf_home_override<T>(v: bool, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// `DCC_VERSION_HOME`：分配决策按 **SSA 版本**挑号（默认关）。
+///
+/// 默认仍按基名挑号：同基名的所有版本拿同一个家，重建把 `x.1/x.2` 塌缩回一个
+/// 可变量 `x`，产物逐字节不变。打开后，**闭合 SSA** 的用户局部
+/// （[`base_is_safe_to_split`]）会按版本成为独立候选：版本之间能共用号就共用，
+/// 不能不共用就进入 [`crate::ssa::location::LocMap::compute_splits`] 的分裂链，
+/// 变成各自的 AST 局部。普通汇合、循环、switch 的 phi 已在构造层补齐，跨块基名
+/// 也可以分裂；label / computed-goto 函数仍保持基名粒度。
+///
+/// 为什么默认关、只做闸门：这会改变产物（多出分裂局部、号槽归属变化），必须先用
+/// `DCC_REGALLOC_VERSION_CENSUS` 的收益上界与四档执行对拍背书。判据与产物分离，
+/// 与 `DCC_LOOP_HOME` / `DCC_LEAF_HOME` 同一纪律。
+fn version_home_enabled() -> bool {
+    if let Some(v) = VERSION_HOME_OVERRIDE.with(|o| *o.borrow()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_VERSION_HOME")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    })
+}
+
+thread_local! {
+    /// 用例用的线程局部 `DCC_VERSION_HOME` 覆盖（`None` = 走环境变量/默认）。
+    static VERSION_HOME_OVERRIDE: std::cell::RefCell<Option<bool>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 在指定 `DCC_VERSION_HOME` 档下跑一段（用例专用）。
+pub fn with_version_home_override<T>(v: bool, f: impl FnOnce() -> T) -> T {
+    let prev = VERSION_HOME_OVERRIDE.with(|o| o.replace(Some(v)));
+    let out = f();
+    VERSION_HOME_OVERRIDE.with(|o| *o.borrow_mut() = prev);
+    out
+}
+
+/// 分配单元名 → 它的基名。版本名形如 `x.2`（`SsaVar::name()`），基名不含 `.`，
+/// 所以「最后一个点后全是数字」就是版本后缀。两种名字因此可以安全混在同一张表里。
+fn unit_base(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((base, ver))
+            if !base.is_empty() && !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            base
+        },
+        _ => name,
+    }
+}
+
+/// 一个分配单元覆盖的 SSA 版本集合。
+///
+/// 决策按版本挑号时单元名就是版本名，它自己就是唯一版本；按基名挑号时单元名是
+/// 基名，要展开该基名的全部版本。判据只走 `versions_of_base`（与
+/// `liveness::compute` 的登记口径同源），不另写一份。
+fn unit_versions(func: &Function, unit: &str) -> Vec<String> {
+    let by_base = crate::ssa::liveness::versions_of_base(func, unit);
+    if by_base.is_empty() {
+        vec![unit.to_string()]
+    } else {
+        by_base
+    }
+}
+
 /// 每个块的循环深度（`0` = 不在任何自然循环里，`1` = 单层，依此类推）。
 ///
 /// 判据全部复用 `ssa/cfg.rs` 的既有设施：`compute_dominators` 的支配关系 +
@@ -2287,18 +2423,126 @@ fn base_spans(func: &Function) -> HashMap<String, Span> {
     out
 }
 
+/// 某个基名是否**允许按版本分裂**（正确性门，不是收益判据）。
+///
+/// 判据只有一条：每个使用都被其唯一定义支配（`base_is_closed_ssa`）。构造层现在
+/// 为普通 `if/else`、循环头/出口、`switch` 汇合与 `break`/`continue` 边都补了
+/// phi（`Builder::merge_join` / `merge_at_edges` / `reaching_def_at_end`），所以
+/// 跨块基名也满足这条。614 夹具的同档位开/关对拍为 0 差异。
+///
+/// `DCC_VERSION_HOME` 仍默认关：那是**产物层面**的取舍（会多出分裂局部与号槽归属
+/// 变化），需要 A/B 读数；与 IR 是否合法 SSA 无关。
+fn base_is_safe_to_split(func: &Function, base: &str, doms: &crate::ssa::cfg::Dominators) -> bool {
+    base_is_closed_ssa(func, base, doms)
+}
+
+/// 某个基名在**当前 IR 里是不是闭合的 SSA 形式**（每个使用都被其唯一定义支配）。
+///
+/// 这是 `DCC_VERSION_HOME` 能不能分裂该基名的**正确性前提**，不是收益判据。
+/// 普通 `if/else` 汇合点曾**不插 phi**（`return a` 读后降级的 `a.3`，而它只定义在
+/// `else`）；嵌套循环入口 phi 的入值也曾用「循环前初始版本」冒充「外层当前版本」；
+/// switch 出口与 `break` 边同样没有合并。三者都已在构造层修掉，因此「定义支配
+/// 使用」在普通汇合、循环、switch 上都成立。
+///
+/// 「每个版本的使用都被该版本的定义块支配」是 SSA 的定义-支配性质，漏掉它的形状
+/// （无 phi 的汇合）在这里会被拒。它仍不是**充分**条件（phi 的入值还得是真正的
+/// 到达定义），所以构造层用「按边状态」而不是「体内最后一个定义」来建 phi。
+/// phi 的 incoming 是**前驱出口**的读，按 `pred` 判支配，不按合并块判 —— 否则
+/// 循环体里的定义（不支配循环头）会把所有循环携带变量误拒。
+fn base_is_closed_ssa(func: &Function, base: &str, doms: &crate::ssa::cfg::Dominators) -> bool {
+    // 版本名 → 定义块。参数的定义就是入口。
+    let mut def_block: HashMap<String, &str> = HashMap::new();
+    for p in &func.params {
+        if p.base == base {
+            def_block.insert(p.name(), func.entry.as_str());
+        }
+    }
+    for (bname, bb) in &func.blocks {
+        for phi in &bb.phis {
+            if phi.dest.base == base {
+                def_block.insert(phi.dest.name(), bname.as_str());
+            }
+        }
+        for inst in &bb.insts {
+            if let Some(d) = &inst.dest {
+                if d.base == base {
+                    def_block.insert(d.name(), bname.as_str());
+                }
+            }
+        }
+    }
+    let defined_at = |v: &SsaVar| -> Option<&str> { def_block.get(&v.name()).copied() };
+    for (bname, bb) in &func.blocks {
+        // phi incoming：在前驱出口读，支配判据落在 pred 上。
+        for phi in &bb.phis {
+            for (src, pred) in &phi.incoming {
+                if src.base != base {
+                    continue;
+                }
+                match defined_at(src) {
+                    Some(d) if doms.dominates(d, pred) => {},
+                    _ => return false,
+                }
+            }
+        }
+        for inst in &bb.insts {
+            for u in crate::ssa::kind_operand_ssa_vars(&inst.kind) {
+                if u.base != base {
+                    continue;
+                }
+                match defined_at(&u) {
+                    Some(d) if doms.dominates(d, bname) => {},
+                    _ => return false,
+                }
+            }
+        }
+        for v in crate::ssa::ir::term_operand_ssa_vars(&bb.term) {
+            if v.base != base {
+                continue;
+            }
+            match defined_at(&v) {
+                Some(d) if doms.dominates(d, bname) => {},
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// 每个 **SSA 版本**的 `[最早, 最晚]` 出现位置与定义/使用计数。
+///
+/// 与 `base_spans` 同一次 `each_occurrence`，只是键换成版本名。它只服务
+/// `DCC_VERSION_HOME` 的候选排序：能不能共用号仍由 `liveness` 的逐点干涉表回答，
+/// 这些区间**不**用作干涉判据（粗区间当干涉是一族实测错值的来源）。
+fn version_spans(func: &Function) -> HashMap<String, Span> {
+    let mut out: HashMap<String, Span> = HashMap::new();
+    each_occurrence(func, |var, pos, is_def, in_entry, block| {
+        note(&mut out, &var.name(), pos, is_def, in_entry, block)
+    });
+    out
+}
+
 /// 版本粒度分配的**收益读数**（诊断用；不参与任何分配决定）。
 ///
 /// 问的问题只有一个：同基名的不同 SSA 版本，有多少对**不同时活跃**？
 /// * 全部同时活跃 ⇒ 按基名决策与按版本决策**完全等价**，版本粒度拿不到任何号；
 /// * 存在不重叠的版本对 ⇒ 那些版本可以分不同的号，版本粒度能省下号。
 ///
-/// **口径**：读的是 [`plan_for`] 手上那份 IR，也就是**优化之后**的 IR。实测
-/// （`DCC_REGALLOC_VERSION_CENSUS=1`）：优化前同一段循环里 `s` 有 4 个版本、
-/// `i` 有 3 个（`s.1..s.4` / `i.1..i.3`，循环 phi 产生），优化后**同基名只剩
-/// 一个版本** ⇒ 分配决策点上「同基名多版本」为 0，版本级决策拿不到任何号。
-/// 这也是为什么本仓的分配决策按基名挑号：读数上两条路等价，而按基名那条
-/// 不需要「同基名不同家 ⇒ 拆成两个真实局部」这条落地链。
+/// **口径**：读的是 [`plan_for`] 手上那份 IR，也就是**优化之后**的 IR。
+///
+/// 同基名多版本在分配决策点上**不是 0**：IR 构造层在每个写点（声明初始化、
+/// `Assign`、自增自减、内联汇编输出、`lower_lvalue`）都用
+/// [`crate::ssa::build::Builder::next_version`] 发一个新版本，phi 只是又一类
+/// 发号者。实测（`DCC_REGALLOC_VERSION_CENSUS=1`）：
+///
+/// | 载体 | 版本总数 | 同基名多版本 | 可分号 | 不重叠对 |
+/// | --- | ---: | ---: | ---: | ---: |
+/// | `sqlite3.c` | 60 373 | 1 827 | 1 138 | 8 715 |
+/// | Lua 源码（502 个函数） | 28 861 | 676 | 247 | 34 790 |
+///
+/// 因此「按基名决策」并不是因为版本级决策拿不到号，而是当前实现的选择；
+/// 版本级决策能不能赚，取决于这些不重叠对里有多少真正需要一个**不同的家**
+/// （交付端已有 `location.rs::compute_splits` 这条落地链）。
 ///
 /// 位置区间用 `each_occurrence` 的 `pos`（与 `base_spans` 同一口径），
 /// 「不重叠」= 一个版本的起点晚于另一个的终点。这是**上界**估计：逐点
@@ -2412,59 +2656,70 @@ fn note(
 
 /// 把分配结果落成 IR 侧的**版本粒度**位置表。
 ///
-/// 生产端（分配决策）仍按基名挑号，但交付端不再把「基名」当作查表键隐式展开：
-/// 每个 SSA 版本都显式绑定一次，得到自己的 `LocEntry`。这样后续把决策改成
-/// 按版本挑号（或出现版本分裂）时，表/重建/`apply_bindings` 全链路已经就绪；
-/// `compute_splits` 只在真的出现同基名不同家时才生成新局部，当前产物不变。
+/// 决策账本（[`Plan::bindings`] / [`Plan::spilled`]）的键是**分配单元名**：
+/// 默认档是基名，`DCC_VERSION_HOME` 打开后是可分裂基名的版本名（未分裂的仍是基名）。
+/// 这里把每个 SSA 版本显式解析到自己的家：先按版本名查，再退回基名 —— 于是两种
+/// 决策粒度共用同一条交付链，版本分裂由 `compute_splits` 负责变成真实局部。
 ///
 /// 与 `base_spans` 共用 `each_occurrence`：「哪些出现算数」不允许有两份答案。
 pub fn to_loc_map(plan: &Plan, func: &Function) -> LocMap {
     let mut out = LocMap::empty();
-    // 基名 → 自动池里的号。绑到自动池外的号才不进表：`auto_reg_of` 就是那条判据的唯一出处。
+    // 分配单元名 → 自动池里的号。绑到自动池外的号才不进表：`auto_reg_of` 就是那条判据的唯一出处。
     let wanted: HashMap<&str, u8> = plan
         .bindings
         .iter()
-        .filter_map(|(base, rn)| auto_reg_of(rn).map(|n| (base.as_str(), n)))
+        .filter_map(|(unit, rn)| auto_reg_of(rn).map(|n| (unit.as_str(), n)))
         .collect();
-    // 基名 → spill 槽序号。5.1.e 生产者的产物：池满时被 spill 的候选。
+    // 分配单元名 → spill 槽序号。5.1.e 生产者的产物：池满时被 spill 的候选。
     let spilled: HashMap<&str, i64> = plan
         .spilled
         .iter()
-        .map(|(base, slot)| (base.as_str(), *slot))
+        .map(|(unit, slot)| (unit.as_str(), *slot))
         .collect();
     if wanted.is_empty() && spilled.is_empty() {
         return out;
     }
     // 每个 SSA 版本都**显式**绑一次 —— 表的键是版本名，不是基名。
     //
-    // 决策侧仍是基名粒度（同一个基名的所有版本拿同一个号），所以「展开」这一步
-    // 看起来多余；但它让交付端不依赖「基名 ⇒ 唯一版本」的隐含假设：将来决策侧
-    // 改成按版本挑号时，这里不用再改，而 `compute_splits` 负责把「同基名不同家」
-    // 变成两个真实局部（`location.rs::compute_splits`）。
-    //
-    // **不变式**：同一基名的所有版本必须拿到**同一个**家。否则折叠回 AST 局部名
-    // 时（`LocMap::fold_by_base`）会得到 `None` —— 后端按名字查家，两个不同版本
-    // 共用一个名字就是静默错值。这条不变量由「决策按基名」保证，这里断言它。
+    // **不变式**：同一基名的所有版本拿到不同的家时，该基名必须可分裂
+    // （`original_locals`），由 `compute_splits` 生成各自的真局部。按基名决策时
+    // 所有版本必然同号，这条自然成立；按版本决策时只对可分裂基名成立。其余情形
+    // （不可分裂却拿到两个家）是决策侧的错误 —— 折叠回 AST 局部名会得到 `None`，
+    // 后端按名字查家会把两个版本当成同一个对象，所以必须点名。
+    let version_home = version_home_enabled();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut base_home: HashMap<String, Location> = HashMap::new();
     each_occurrence(func, |var, _, _, _, _| {
         if !seen.insert(var.name()) {
             return;
         }
-        let home = if let Some(&n) = wanted.get(var.base.as_str()) {
+        // 先按版本名（按版本决策的单元），再退回基名（按基名决策的单元）。
+        let name = var.name();
+        let home = if let Some(&n) = wanted
+            .get(name.as_str())
+            .or_else(|| wanted.get(var.base.as_str()))
+        {
             Location::Reg(RegId {
                 bank: RegBank::Gp,
                 n,
             })
-        } else if let Some(&slot) = spilled.get(var.base.as_str()) {
+        } else if let Some(&slot) = spilled
+            .get(name.as_str())
+            .or_else(|| spilled.get(var.base.as_str()))
+        {
             Location::Spill(slot)
         } else {
             return;
         };
-        // 同一基名的另一个版本若拿到不同的家，就是决策侧漏了不变量 —— 记下来。
+        // 同一基名的另一个版本若拿到不同的家：可分裂基名是版本决策的预期形状，
+        // 不可分裂的才是错误（见上面那段不变式）。
         match base_home.get(var.base.as_str()) {
             Some(prev) if *prev != home => {
-                plan_house_conflict(var.base.as_str(), *prev, home);
+                let splittable =
+                    version_home && func.original_locals.iter().any(|n| n == var.base.as_str());
+                if !splittable {
+                    plan_house_conflict(var.base.as_str(), *prev, home);
+                }
             },
             Some(_) => {},
             None => {
@@ -2524,8 +2779,12 @@ mod tests {
             .unwrap_or_else(|| panic!("{fname} 应能 SSA 化（否则这条测试测不到分配）"));
         crate::ssa::passes::run_with_opts(&mut ssa, level, true);
         let orig = f.body.clone().expect("被测函数必须有体");
+        // 与 `opt::run_ssa_passes` 同序：决策 →（分裂表写进 IR）→ 重建 → 交付。
+        // 顺序不能反：`rebuild_block` 要靠 `ssa.local_splits` 决定是否走平面化、
+        // 是否声明分裂局部。
+        let mut plan = plan_and_split(&mut ssa, &orig, ctx);
         let mut body = crate::ssa::rebuild_block(&ssa);
-        let plan = assign(&mut ssa, &orig, &mut body, ctx);
+        deliver(&ssa, &mut plan, &mut body, &mut []);
         (ssa, orig, body, plan)
     }
 
@@ -2929,9 +3188,9 @@ mod tests {
 
     /// 版本分号读数的口径自检：真的存在「同基名多版本」时，它必须数得出来。
     ///
-    /// 这个用例是读数的**对照**：如果它恒为 0，而真实代码里也确实为 0（SQLite
-    /// 60373 个版本 / Lua 28861 个版本，实测 `multi=0`），那「同基名多版本」这条
-    /// 优化在本仓的 IR 形态下没有收益 —— 决策侧按基名与按版本等价。
+    /// 这个用例是读数的**对照**。真实代码里同样非零（SQLite 60 373 个版本 /
+    /// 1 827 个同基名多版本基名，Lua 28 861 / 676），所以不能用「读数恒为 0」
+    /// 来论证版本级决策没有收益。
     #[test]
     fn version_split_census_sees_a_multi_version_base() {
         // 两个 label 各自对 `a` 建 phi ⇒ `a` 有两个版本。
@@ -2962,6 +3221,119 @@ mod tests {
         let c = version_split_census(&func);
         assert!(c.multi_version_bases >= 1, "这个用例本该有同基名多版本，读数却是 {:?}", c);
         assert!(c.versions >= 2, "版本总数应至少为 2，读数 {:?}", c);
+    }
+
+    /// 分配决策点上的同基名多版本**不是构造期假象**：走完整个 pass 管线之后，
+    /// 循环里的 `acc` / `i` 仍然各有多个版本。
+    ///
+    /// 这一条钉住的是 §10.9.3 曾被读反的那个结论：`Builder::define` 虽然按基名
+    /// 更新 `current`，但每个写点在调用它之前已经用 `next_version` 给新定义发了号
+    /// （`Assign`、声明初始化、自增自减、`lower_lvalue` 都是同一条规则）。所以
+    /// 「优化后同基名只剩一个版本」不成立，版本级决策拿得到号。
+    #[test]
+    fn version_split_census_sees_multi_versions_after_the_pass_pipeline() {
+        let src = "long s(long n){long acc=0;for(long i=0;i<n;i++)acc+=i;return acc;}\n";
+        let (ssa, _, _, _) = run_pipeline(src, "s", 2, &ctx_default());
+        let c = version_split_census(&ssa);
+        assert!(
+            c.multi_version_bases >= 2,
+            "优化后 `acc` / `i` 都应保留多个版本，读数却是 {:?}",
+            c
+        );
+        assert!(
+            c.splittable_bases >= 1 && c.disjoint_pairs >= 1,
+            "循环首尾的版本对不重叠，应能读出一个可分号基名，实际 {:?}",
+            c
+        );
+    }
+
+    /// `DCC_VERSION_HOME` 打开后，**闭合 SSA 的基名**按版本挑号：直线型
+    /// `a=a+1;a=a*2` 的两个版本能拿到不同的家，交付端把它们变成各自的真局部。
+    ///
+    /// 这条同时钉住三件事：账本键是版本名、`to_loc_map` 覆盖每个版本、
+    /// `fold_for_codegen` 不产生 `None`（同基名不同家被分裂消化掉）。
+    #[test]
+    fn version_home_splits_closed_ssa_versions_into_real_locals() {
+        let src = "long f(long n){long a=n;a=a+1;a=a*2;return a;}\n";
+        let (ssa, _, _body, plan) =
+            with_version_home_override(true, || run_pipeline(src, "f", 2, &ctx_default()));
+        let names = bound_names(&plan);
+        assert!(
+            names.iter().any(|n| n.starts_with("a.")),
+            "闭合 SSA 的 `a` 应按版本成为候选，实际绑定 {names:?}"
+        );
+        // 版本名进了账本，说明决策粒度真的变了（不是把版本名当基名再折一次）。
+        let versions: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert!(versions.iter().any(|n| *n != "a"), "至少有一个版本应脱离基名账本：{versions:?}");
+        assert!(!ssa.local_splits.is_empty(), "版本拿到不同的家后必须分裂出真局部");
+        // 每个 SSA 版本都要在位置表里有家，且交付折叠不产生 None。
+        let folded = ssa.value_loc.fold_for_codegen(&ssa.local_splits);
+        assert!(
+            folded.iter().all(|(_, l)| l.is_some()),
+            "分裂后不应再有不可表示的家：{folded:?}"
+        );
+        let mut got: Vec<String> = folded.iter().map(|(n, _)| n.clone()).collect();
+        got.sort();
+        got.dedup();
+        assert!(got.iter().any(|n| n.starts_with("a_s")), "折叠后应出现分裂局部名，实际 {got:?}");
+    }
+
+    /// **跨块基名现在也能按版本分裂**：`if/else` 汇合有 join phi，`a` 的每一条
+    /// 使用都被唯一定义支配。交付折叠必须全部可表示（不出现 `None`）。
+    #[test]
+    fn version_home_allows_a_cross_block_branch_base() {
+        let src = "long g(long n){long a=0;if(n>0)a=1;else a=2;return a;}\n";
+        let (ssa, _, _body, _plan) =
+            with_version_home_override(true, || run_pipeline(src, "g", 2, &ctx_default()));
+        let doms = crate::ssa::dominators(&ssa);
+        assert!(
+            base_is_safe_to_split(&ssa, "a", &doms),
+            "`if/else` 汇合补了 phi，`a` 应是可分裂的闭合 SSA"
+        );
+        let folded = ssa.value_loc.fold_for_codegen(&ssa.local_splits);
+        assert!(
+            folded.iter().all(|(_, l)| l.is_some()),
+            "分裂后不应再有不可表示的家：{folded:?}"
+        );
+    }
+
+    /// 判据对照：`if/else` 汇合与循环（header/出口 phi）在补过后都应是闭合 SSA。
+    #[test]
+    fn base_is_closed_ssa_separates_join_from_loop() {
+        for (src, fname, base) in [
+            ("long g(long n){long a=0;if(n>0)a=1;else a=2;return a;}\n", "g", "a"),
+            (
+                "long s(long n){long acc=0;for(long i=0;i<n;i++)acc+=i;return acc;}\n",
+                "s",
+                "acc",
+            ),
+        ] {
+            let f = parse_named_func(src, fname);
+            let func = crate::ssa::build_from_func(&f).expect("应能建出 SSA IR");
+            let doms = crate::ssa::dominators(&func);
+            assert!(
+                base_is_closed_ssa(&func, base, &doms),
+                "`{base}` 在当前 IR 里应是闭合 SSA（源：{src:?}）"
+            );
+            assert!(
+                base_is_safe_to_split(&func, base, &doms),
+                "闭合 SSA 的跨块基名允许按版本分裂（源：{src:?}）"
+            );
+        }
+    }
+
+    /// **嵌套循环的累加器也可以分裂**：内层入口 phi 的入值已改成外层循环头的
+    /// 到达定义（`reaching_def_at_end`），不再依赖基名塌缩。
+    #[test]
+    fn base_is_safe_to_split_accepts_nested_loop_accumulators() {
+        let src = "int main(void){int s=0;for(int i=0;i<3;i++){for(int j=0;j<3;j++){s=s+i*j;}}return s==9?0:1;}\n";
+        let f = parse_named_func(src, "main");
+        let func = crate::ssa::build_from_func(&f).expect("应能建出 SSA IR");
+        let doms = crate::ssa::dominators(&func);
+        assert!(
+            base_is_safe_to_split(&func, "s", &doms),
+            "嵌套循环入口 phi 已按到达定义修正，`s` 应是闭合 SSA"
+        );
     }
 
     /// 热循环里的累加器与归纳变量都该住进寄存器，而且**必须真的落到 AST 上**

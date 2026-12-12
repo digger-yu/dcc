@@ -6,7 +6,8 @@ mov %rbx,-0x8(%r13)
 mov %edi,%ebx
 movsd %xmm0,-0x20(%r13)
 lea 0x0(%rip),%rax
-movslq %ebx,%rcx
+mov %ebx,%ecx
+movslq %ecx,%rcx
 imul $0x8,%rcx,%rcx
 add %rcx,%rax
 push %rax
@@ -18,13 +19,14 @@ mov -0x8(%r13),%rbx
 add $0x30,%rsp
 pop %r13
 ret
+<nop padding>
 load_d:
 push %r13
 mov %rsp,%r13
 sub $0x30,%rsp
 mov %rbx,-0x8(%r13)
 mov %edi,%ebx
-movslq %ebx,%rcx
+mov %ebx,%ecx
 lea 0x0(%rip),%r11
 movsd (%r11,%rcx,8),%xmm0
 mov -0x8(%r13),%rbx

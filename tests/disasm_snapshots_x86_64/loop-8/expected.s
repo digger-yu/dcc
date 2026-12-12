@@ -34,12 +34,11 @@ push %r13
 mov %rsp,%r13
 sub $0x30,%rsp
 mov %rbx,-0x8(%r13)
-mov $0x0,%eax
-mov %eax,%ebx
-movslq %ebx,%rax
+mov $0x0,%ebx
+mov %ebx,%eax
 cmp $0x3,%eax
 jge <main>
-movslq %ebx,%rcx
+mov %ebx,%ecx
 lea 0x0(%rip),%r11
 movsd (%r11,%rcx,8),%xmm0
 movsd %xmm0,-0x20(%r13)
@@ -57,7 +56,7 @@ test %eax,%eax
 je <main>
 jmp <main>
 jmp <main>
-movslq %ebx,%rax
+mov %ebx,%eax
 add $0x1,%rax
 mov %eax,%ebx
 jmp <main>

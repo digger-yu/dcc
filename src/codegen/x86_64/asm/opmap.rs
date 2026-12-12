@@ -70,6 +70,24 @@ impl Codegen {
         *ON.get_or_init(|| std::env::var_os("DCC_DBG_ASM").is_some())
     }
 
+    /// GP 操作数在模板里的基名。GCC 按操作数类型给名字：`"r"(int)` 是 `%eax`，
+    /// `"r"(long)` 才是 `%rax`。`DCC_INT32` 前本后端一律给 `%rax`，旧模型靠
+    /// 「int 值已经在 rax 里符号扩展」兜住 `cmp $0, %0` 一类按 64 位读的模板；
+    /// 新模型里 int 只有低 32 位规范，继续给 64 位名会把 -3 读成 4294967293
+    /// （实测多 TU asm goto 跳错分支）。这里按类型给出 32 位基名，宽度修饰符
+    /// `%b/%w/%k/%q` 仍在模板解析时从号重取，不受基名宽度影响。
+    fn asm_gp_operand_name(&mut self, reg: u8, ty: &Type) -> &'static str {
+        if crate::codegen::x86_64::emit::expr::int32_model()
+            && ty.size() == 4
+            && (Self::is_integer_type(ty) || matches!(ty, Type::Enum(..)))
+        {
+            if let Some(name) = crate::codegen::x86_64::abi::regnames::bare_name_of_num(reg, 32) {
+                return name;
+            }
+        }
+        self.asm_reg_name_or_report(reg)
+    }
+
     fn asm_format_subst(val: &str) -> String {
         // 缺失操作数占位符会被保留为 `%[name]` / `%N`; 这些不是
         // mini-asm 可编码操作数, 让指令整体走 warning + nop fallback。
@@ -899,7 +917,7 @@ impl Codegen {
             if let Some((chosen, _fixed)) =
                 planner.alloc_gp_for_constraint(raw, idx, AsmRegUse::Output)
             {
-                let name = self.asm_reg_name_or_report(chosen);
+                let name = self.asm_gp_operand_name(chosen, &op.ty());
                 pending_output_gp.push((op_idx, is_inout));
                 map.insert(format!("%{idx}"), name.to_string());
                 slots.push(Slot::Reg(chosen, name));
@@ -916,7 +934,7 @@ impl Codegen {
             if Self::asm_constraint_is_address(raw) {
                 let chosen = planner.alloc_gp(idx, AsmRegUse::Output);
                 pending_output_gp.push((op_idx, is_inout));
-                let name = self.asm_reg_name_or_report(chosen);
+                let name = self.asm_gp_operand_name(chosen, &op.ty());
                 map.insert(format!("%{idx}"), name.to_string());
                 slots.push(Slot::Reg(chosen, name));
                 meta.push((chosen, 0, true, false, if early { 1 } else { 0 }));
@@ -935,7 +953,7 @@ impl Codegen {
                 },
                 None => planner.alloc_gp(idx, AsmRegUse::Output),
             };
-            let name = self.asm_reg_name_or_report(chosen);
+            let name = self.asm_gp_operand_name(chosen, &op.ty());
             // 非 Ident 输出（含 `+r`）的写回地址统一在 early-clobber 重分配之后、
             // 模板之前由下面的预计算段算好（驻足号或 sret 帧槽）。
             map.insert(format!("%{idx}"), name.to_string());
@@ -1300,7 +1318,7 @@ impl Codegen {
             if let Some((chosen, _fixed)) =
                 planner.alloc_gp_for_constraint(raw, idx, AsmRegUse::Input)
             {
-                let name = self.asm_reg_name_or_report(chosen);
+                let name = self.asm_gp_operand_name(chosen, &op.ty());
                 self.defer_gp_load(op, chosen, &mut planner, &mut deferred);
                 map.insert(format!("%{idx}"), name.to_string());
                 slots.push(Slot::Reg(chosen, name));
@@ -1319,7 +1337,7 @@ impl Codegen {
             if Self::asm_constraint_is_address(raw) {
                 let chosen = planner.alloc_gp(idx, AsmRegUse::Input);
                 self.defer_gp_load(op, chosen, &mut planner, &mut deferred);
-                let name = self.asm_reg_name_or_report(chosen);
+                let name = self.asm_gp_operand_name(chosen, &op.ty());
                 map.insert(format!("%{idx}"), name.to_string());
                 slots.push(Slot::Reg(chosen, name));
                 meta.push((chosen, 0, false, false, 0));
@@ -1335,7 +1353,7 @@ impl Codegen {
                 },
                 None => planner.alloc_gp(idx, AsmRegUse::Input),
             };
-            let name = self.asm_reg_name_or_report(chosen);
+            let name = self.asm_gp_operand_name(chosen, &op.ty());
             self.defer_gp_load(op, chosen, &mut planner, &mut deferred);
             map.insert(format!("%{idx}"), name.to_string());
             slots.push(Slot::Reg(chosen, name));
@@ -1384,7 +1402,10 @@ impl Codegen {
             }
             // 找一个不冲突的 GP
             if let Some(cand) = planner.reassign_early_gp(reg, i) {
-                let new_name = self.asm_reg_name_or_report(cand);
+                let new_name = match outputs.get(i) {
+                    Some(op) => self.asm_gp_operand_name(cand, &op.ty()),
+                    None => self.asm_reg_name_or_report(cand),
+                };
                 let key = format!("%{i}");
                 // 预装载已经登记在 `pending_output_gp` 里，收尾时按 `slots[i]`
                 // 取新号发射；这里不再重新求值（否则 `+r"(*bar())` 会把 bar() 调两次）。

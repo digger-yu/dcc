@@ -52,6 +52,32 @@ pub fn source_label_of(bb_name: &str) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+/// 普通汇合点是否插 join phi（默认开；`DCC_JOIN_PHI=0` 回到旧行为做 A/B）。
+fn join_phi_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_JOIN_PHI")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// `DCC_IF_COND_CFG`：严格通道第一次构建因「`&&`/`||`/`?:` 右操作数带副作用或
+/// 可陷获」bail 时，**只对这些函数**重试一次：把这些操作数降成显式控制流。
+///
+/// 默认关：完整重试（含循环函数）在 SQLite 上码尺寸 +62%、speedtest +7%，
+/// 根因是 `rebuild_cycle` 按路径展开循环体；只对无循环函数重试仍有 +4~6%。
+/// 详细读数与仍缺的「循环内多块条件不展开」重建能力见
+/// `docs/dcc-sqlite-build-verify-report.md` 的 2026-12-12 续篇。
+fn if_cond_cfg_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_IF_COND_CFG")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    })
+}
+
 pub(super) struct Builder {
     pub(super) func: Function,
     /// 当前 BB 名称
@@ -76,11 +102,37 @@ pub(super) struct Builder {
     pending_dispatch: Vec<(String, Operand)>,
     /// 每个 label BB 入口处的变量版本快照 (label -> current 副本)
     label_var_snapshots: HashMap<String, HashMap<String, SsaVar>>,
+    /// 每条已发射控制流边的**入口状态** `(src,dst) → current 快照`。
+    ///
+    /// 汇合点的 phi 必须按**边**取值：`break`/`continue`/提前退出发生在块中间，
+    /// 「块末尾的 current」已经不是那条边上的值。结构化 if/else 的合并用两臂快照
+    /// 就够了；循环出口与 switch 出口有多条入边（正常落出、break、各 case），
+    /// 只能靠这里记录的状态做逐边合并。
+    edge_state: HashMap<(String, String), HashMap<String, SsaVar>>,
+    /// `dst → [src]`：按记录到的边维护，供汇合点 O(入度) 取前驱（不再逐次扫全函数）。
+    incoming_edges: HashMap<String, Vec<String>>,
+    /// `return`/`break`/`goto` 之后开出的死块。它们的出口边**不记录**，因此不会
+    /// 混进汇合点的 phi（死块的 `current` 是 break 之后的死代码状态）。
+    dead_blocks: HashSet<String>,
+    /// 需要按边状态合并的汇合块（循环 `end`、switch `exit`）。只对这些目标克隆
+    /// `current`；否则每个 `if`/循环回边都克隆整张变量表，大函数上建 IR 会慢 3×。
+    join_targets: HashSet<String>,
+    /// 审计读数：本函数为边状态克隆了多少次 `current`、累计多少变量项。
+    /// `DCC_MEMDBG=1` 时随函数打印，专门盯「O(边数 × 变量数)」回归。
+    edge_clones: usize,
+    edge_vars: usize,
     /// 本函数内**被取址**的对象根名 (由 `build_from_func` 的第一遍构建收集)。
     addr_taken: std::collections::HashSet<String>,
     /// 记下「该表达式无法在 SSA 里忠实表达」。非空 ⇒ `build_ssa` 放弃整个函数的
     /// SSA 化，该函数留在 AST 通道上。原因文本只在放弃这条冷路上构造。
     bail: Option<String>,
+    /// 本次 bail 是否由 `&&`/`||`/`?:` 的「急切求值会改变语义」引起。
+    /// 只有这一类值得用短路重试档再建一次；其他 bail 在重试档里会原样失败，
+    /// 白付一次整函数构建。
+    bail_cond: bool,
+    /// 严格通道的**重试**档：第一次构建因短路/三元 bail 后，用显式条件 CFG
+    /// 再建一次（见 `if_cond_cfg_enabled`）。
+    if_cond_cfg: bool,
     /// analysis-only（`opt::run_ssa_passes` 的非结构化通道）：IR **不会被重建**，
     /// 只用来算活性/家。于是两类「急切求值」退避失效：它们的危害是重建把
     /// `Select`/右操作数发成无条件指令，而这条通道根本不重建，AST 仍是真分支。
@@ -108,8 +160,16 @@ impl Builder {
             pending_gotos: Vec::new(),
             pending_dispatch: Vec::new(),
             label_var_snapshots: HashMap::new(),
+            edge_state: HashMap::new(),
+            incoming_edges: HashMap::new(),
+            dead_blocks: HashSet::new(),
+            join_targets: HashSet::new(),
+            edge_clones: 0,
+            edge_vars: 0,
+            if_cond_cfg: false,
             addr_taken,
             bail: None,
+            bail_cond: false,
             analysis_only,
         };
         b.func.blocks.get_mut(&b.cur).unwrap().term = Terminator::Unreachable;
@@ -132,10 +192,218 @@ impl Builder {
         v + 1
     }
 
+    /// 为「短路/三元降级成显式 CFG」分配一个**真局部**结果名。
+    ///
+    /// 不能用 [`Builder::fresh`] 的 `_t…` 前缀：`is_synthetic_temp_base` 把 `_`
+    /// 开头一律当合成临时值，重建时不为它发声明；而这里的结果要在两条臂里各写
+    /// 一次、在汇合块里按基名读回，必须是真局部。名字以 `__dcc_sc` 开头：
+    ///   * `__dcc_` 是 GVN 明确跳过的实现保留前缀（`passes::gvn` 的 `starts_with`
+    ///     守卫）——否则多个 `dcc_sc = 0` 会被常数值编号跨块折叠成更早的版本，
+    ///     而重建按基名塌缩，汇合点会读到 phi 重写后的值（实测 SQLite 除零）；
+    ///   * `__` 是 C 保留给实现的命名空间；
+    ///   * 同时避开源码里已有的同名对象。
+    fn fresh_sc_result(&mut self, ty: &Type, span: &Span) -> SsaVar {
+        loop {
+            self.tmp_count += 1;
+            let base = format!("__dcc_sc{}", self.tmp_count);
+            if self.func.original_locals.contains(&base)
+                || self.func.local_types.contains_key(&base)
+                || self.func.globals.contains_key(base.as_str())
+            {
+                continue;
+            }
+            let v = SsaVar {
+                base: base.clone(),
+                version: 0,
+                ty: ty.clone(),
+                span: span.clone(),
+            };
+            // 登记成**具名局部**（original_locals）而不是合成临时值：LICM 只搬
+            // 「非局部对象」的纯计算，而短路种子必须每轮重新写 0；一旦被当成临时值
+            // 上提到循环外，第二圈就会沿用上一圈 `x && y` 的结果（实测 SQLite
+            // `sqlite3_strnicmp` 的 `while (N-- > 0 && *a && ...)` 越界）。
+            self.func.original_locals.insert(base.clone());
+            self.func.local_types.insert(base.clone(), ty.clone());
+            self.versions.insert(base.clone(), 0);
+            self.current.insert(base, v.clone());
+            return v;
+        }
+    }
+
+    /// 把 `value` 转成短路/三元结果基名的下一个版本（真局部赋值）。
+    fn define_sc_result(&mut self, seed: &SsaVar, value: Operand, span: &Span) -> SsaVar {
+        let v = SsaVar {
+            base: seed.base.clone(),
+            version: self.next_version(&seed.base),
+            ty: seed.ty.clone(),
+            span: span.clone(),
+        };
+        self.emit(Inst {
+            dest: Some(v.clone()),
+            kind: InstKind::Cast {
+                ty: seed.ty.clone(),
+                e: value,
+            },
+            span: span.clone(),
+        });
+        self.define(v.clone());
+        v
+    }
+
+    /// `&&` / `||` 降级成**显式控制流**（只在严格通道的短路重试档启用）。
+    ///
+    /// 形状（`&&`；`||` 把 then/else 对调）：
+    ///
+    /// ```text
+    ///   pre:  res = 0
+    ///         br l -> rhs, join
+    ///   rhs:  <r 的求值>; res = (r != 0)
+    ///         jmp join
+    ///   join: res = phi(res@pre, res@rhs)
+    /// ```
+    ///
+    /// 右操作数因此只在左操作数允许时求值。`res` 是真局部（不是 phi 一次性临时
+    /// 值），结构化重建在 `join` 处读的就是两条臂都写过的同一个基名 —— 不再需要
+    /// `force_flat` 的 Label/Goto 直译，也就不会因为失去 while/if 布局而倒退。
+    fn lower_short_circuit_cfg(
+        &mut self,
+        op: BinOp,
+        lo: Operand,
+        r: &Expr,
+        ty: &Type,
+        span: &Span,
+    ) -> Operand {
+        let pre_bb = self.cur.clone();
+        let seed = self.fresh_sc_result(ty, span);
+        let (init, then_rhs) = match op {
+            BinOp::AndAnd => (0i128, true),
+            BinOp::OrOr => (1i128, false),
+            _ => unreachable!("lower_short_circuit_cfg 只处理 && / ||"),
+        };
+        self.emit(Inst {
+            dest: Some(seed.clone()),
+            kind: InstKind::Cast {
+                ty: ty.clone(),
+                e: Operand::Int(init),
+            },
+            span: span.clone(),
+        });
+        let pre = self.current.clone();
+        let rhs_bb = self.func.unique_bb("sc.rhs");
+        let join_bb = self.func.unique_bb("sc.join");
+        let (t, f) = if then_rhs {
+            (rhs_bb.clone(), join_bb.clone())
+        } else {
+            (join_bb.clone(), rhs_bb.clone())
+        };
+        self.set_term(Terminator::Branch { cond: lo, t, f });
+
+        self.cur = rhs_bb.clone();
+        let ro = self.lower_expr(r);
+        // C 的 `&&`/`||` 结果是 int 0/1：先把右操作数归一成 0/1，再按结果类型落槽。
+        let cmp = self.fresh("scbool", Type::Int, span);
+        self.emit(Inst {
+            dest: Some(cmp.clone()),
+            kind: InstKind::Bin {
+                op: BinOp::Ne,
+                l: ro,
+                r: Operand::Int(0),
+            },
+            span: span.clone(),
+        });
+        self.define(cmp.clone());
+        self.define_sc_result(&seed, Operand::Var(cmp), span);
+        let rhs_cur = self.cur.clone();
+        let rhs_reaches = self.close_into(&rhs_cur, &join_bb);
+        let rhs_map = self.current.clone();
+
+        let incoming: Vec<(&str, &HashMap<String, SsaVar>)> = [
+            (rhs_cur.as_str(), &rhs_map, rhs_reaches),
+            (pre_bb.as_str(), &pre, true),
+        ]
+        .into_iter()
+        .filter_map(|(p, m, ok)| ok.then_some((p, m)))
+        .collect();
+        self.current = self.merge_join(&join_bb, &pre, &incoming);
+        self.cur = join_bb;
+        Operand::Var(
+            self.current
+                .get(&seed.base)
+                .cloned()
+                .unwrap_or_else(|| seed.clone()),
+        )
+    }
+
+    /// `?:` 降级成显式二分支 + 汇合 phi（只在严格通道的短路重试档启用）。
+    ///
+    /// 两条臂各自把值写进同一个真局部 `res` 的不同 SSA 版本；汇合点用
+    /// [`Builder::merge_join`] 补 phi。结构化重建在 `if` 之后读 `res` 的基名，
+    /// 两条路径都写过它，因此不需要平面化直译。
+    fn lower_cond_cfg(
+        &mut self,
+        cond: &Expr,
+        then_: &Expr,
+        else_: &Expr,
+        ty: &Type,
+        span: &Span,
+    ) -> Operand {
+        let co = self.lower_expr(cond);
+        let seed = self.fresh_sc_result(ty, span);
+        let pre = self.current.clone();
+        let t_bb = self.func.unique_bb("cond.then");
+        let f_bb = self.func.unique_bb("cond.else");
+        let join_bb = self.func.unique_bb("cond.join");
+        self.set_term(Terminator::Branch {
+            cond: co,
+            t: t_bb.clone(),
+            f: f_bb.clone(),
+        });
+
+        self.cur = t_bb.clone();
+        let to = self.lower_expr(then_);
+        self.define_sc_result(&seed, to, span);
+        let t_cur = self.cur.clone();
+        let t_reaches = self.close_into(&t_cur, &join_bb);
+        let t_map = self.current.clone();
+
+        self.cur = f_bb.clone();
+        // 第二臂从**进入分支前**的可见状态开始；否则会看到 then 臂里新发的版本。
+        self.current = pre.clone();
+        let eo = self.lower_expr(else_);
+        self.define_sc_result(&seed, eo, span);
+        let f_cur = self.cur.clone();
+        let f_reaches = self.close_into(&f_cur, &join_bb);
+        let f_map = self.current.clone();
+
+        let incoming: Vec<(&str, &HashMap<String, SsaVar>)> = [
+            (t_cur.as_str(), &t_map, t_reaches),
+            (f_cur.as_str(), &f_map, f_reaches),
+        ]
+        .into_iter()
+        .filter_map(|(p, m, ok)| ok.then_some((p, m)))
+        .collect();
+        self.current = self.merge_join(&join_bb, &pre, &incoming);
+        self.cur = join_bb;
+        Operand::Var(
+            self.current
+                .get(&seed.base)
+                .cloned()
+                .unwrap_or_else(|| seed.clone()),
+        )
+    }
+
     fn lookup(&self, name: &str) -> Option<SsaVar> {
         self.current.get(name).cloned()
     }
 
+    /// 登记一个**已经发过版本号**的定义，并让它成为该基名后续读取的当前版本。
+    ///
+    /// 版本号在写点发出（`Expr::Assign`、声明初始化、自增自减、内联汇编输出、
+    /// `lower_lvalue` 都调用 [`Builder::next_version`]），不在这里“覆盖式发号”：
+    /// 调用本函数时 `var` 已经作为 `dest` 写进刚发射的指令，事后再改版本会让
+    /// 指令里的名字与 `current` 脱节。phi 的 dest 由 `insert_{loop,label}_phis`
+    /// 按函数全局最大版本继续发号。因此旧版本的使用点不需要改名 —— 它们本来就
+    /// 持有旧 `SsaVar` 的克隆。
     pub(super) fn define(&mut self, var: SsaVar) {
         self.current.insert(var.base.clone(), var);
     }
@@ -373,11 +641,184 @@ impl Builder {
         }
     }
 
+    /// 记录一条控制流边上的变量状态（`break`/`continue`/提前退出在块中间发生，
+    /// 「块末尾的 current」不是那条边上的值）。
+    fn note_edge(&mut self, from: &str, to: &str) {
+        // analysis-only 通道不重建、不插 phi，边状态没有任何消费者；记录它只会在
+        // `luaV_execute` 这类几百块 + 大 switch 的函数上做 O(边数 × 变量数) 克隆。
+        if self.analysis_only || !join_phi_enabled() {
+            return;
+        }
+        if self.dead_blocks.contains(from) || !self.join_targets.contains(to) {
+            return; // 死块不是真实路径；非汇合目标不需要逐边快照
+        }
+        self.edge_state
+            .insert((from.to_string(), to.to_string()), self.current.clone());
+        self.edge_clones += 1;
+        self.edge_vars += self.current.len();
+        // 只登记，不在每次接线时线性查重：`(from,to)` 可能被 `set_term` /
+        // `wire_jump` 重复登记，汇合点 `merge_at_edges` 会统一 `sort + dedup`。
+        // 旧写法在这里 `iter().any(...)`，switch 的 N 个 case 落到同一出口时是
+        // O(边数²) 字符串比较（与本轮消掉的 `preds.dedup()` 同型）。
+        self.incoming_edges
+            .entry(to.to_string())
+            .or_default()
+            .push(from.to_string());
+    }
+
+    /// 开一个新的 `*.dead` 块并登记（它的出口边一律不记录）。
+    fn new_dead_bb(&mut self) -> String {
+        let name = self.func.unique_bb(&format!("{}.dead", self.cur));
+        self.dead_blocks.insert(name.clone());
+        name
+    }
+
     fn set_term(&mut self, t: Terminator) {
         let cur = self.cur.clone();
+        let succs: Vec<String> = crate::ssa::cfg::term_succs(&t)
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect();
+        for s in succs {
+            self.note_edge(&cur, &s);
+        }
         if let Some(bb) = self.func.blocks.get_mut(&cur) {
             bb.term = t;
         }
+    }
+
+    /// 直接给 [`from`] 接一条 `Jump(to)`（同时记录边上的状态）。
+    fn wire_jump(&mut self, from: &str, to: &str) {
+        self.note_edge(from, to);
+        if let Some(b) = self.func.blocks.get_mut(from) {
+            b.term = Terminator::Jump(to.to_string());
+            b.succs.push(to.to_string());
+        }
+    }
+
+    /// 让控制流在 [`merge_bb`] 前收口：块若还没有终结符就发一条跳转。
+    /// 返回该块是否**真的**会走到汇合点（`return`/`goto` 的另一臂不算）。
+    fn close_into(&mut self, from: &str, merge_bb: &str) -> bool {
+        let (unreachable, is_jump) = match self.func.blocks.get(from) {
+            Some(b) => (
+                matches!(b.term, Terminator::Unreachable),
+                matches!(&b.term, Terminator::Jump(t) if t == merge_bb),
+            ),
+            None => return false,
+        };
+        if unreachable {
+            self.wire_jump(from, merge_bb);
+            return true;
+        }
+        is_jump
+    }
+
+    /// 由一个汇合块的**全部前驱边**合并出该点的变量状态，并在块首补 phi。
+    ///
+    /// `pre` 是进入被合并区域前的可见变量；只合并 `pre` 里的基名（区域内新声明、
+    /// 区域外已出作用域的变量不参与）。前驱从**终结符**派生，不读可能陈旧的
+    /// `bb.preds`。任何一条入边没有记录（例如构造器直接改了 terminator）就放弃
+    /// 合并、返回 `None` —— 宁可少补 phi，也不拿错误的值造 phi。
+    fn merge_at_edges(
+        &mut self,
+        join_bb: &str,
+        pre: &HashMap<String, SsaVar>,
+    ) -> Option<HashMap<String, SsaVar>> {
+        // 前驱从 `incoming_edges`（`note_edge` 维护）取：死块的边不记录，所以这里
+        // 天然只含真实路径；不再为每个汇合点做一次全函数 BFS（Lua 实测把编译时间
+        // 拉高约 27% 的主要来源）。
+        let mut preds: Vec<String> = self
+            .incoming_edges
+            .get(join_bb)
+            .cloned()
+            .unwrap_or_default();
+        preds.sort();
+        preds.dedup();
+        if preds.is_empty() {
+            return None;
+        }
+        let mut maps: Vec<(String, HashMap<String, SsaVar>)> = Vec::new();
+        for p in preds {
+            // 汇合点只消费一次自己的边状态：`remove` 把整张表移出来，既省掉
+            // `merge_join` 前的一次全表克隆，也让大 switch 的边快照在合并后
+            // 立即释放。若同一汇合块被第二次请求，`remove` 返回 `None` ⇒ 放弃
+            // 合并（与「有边没记录」同一保守退路）。
+            let m = self.edge_state.remove(&(p.clone(), join_bb.to_string()))?;
+            maps.push((p, m));
+        }
+        let incoming: Vec<(&str, &HashMap<String, SsaVar>)> =
+            maps.iter().map(|(p, m)| (p.as_str(), m)).collect();
+        Some(self.merge_join(join_bb, pre, &incoming))
+    }
+
+    /// 区域出口的逐边合并（循环 / switch 用）。失败时保留当前状态（不猜）。
+    fn finish_join(&mut self, join_bb: &str, pre: &HashMap<String, SsaVar>) {
+        if self.analysis_only || !join_phi_enabled() {
+            return;
+        }
+        if let Some(m) = self.merge_at_edges(join_bb, pre) {
+            self.current = m;
+        }
+    }
+
+    /// 在普通汇合点合并两臂（或 switch 多臂）的变量版本。
+    ///
+    /// `pre` 是进入分支前的状态；`incoming` 只有**真正到达汇合块**的前驱。
+    /// 对每个 `pre` 里的基名：各臂版本相同 ⇒ 沿用；不同 ⇒ 在 `merge_bb` 顶部
+    /// 发一个 phi 并让后续读指向它。分支内新声明、汇合后已出作用域的变量不在
+    /// `pre` 里，因此不会被错误合并。
+    ///
+    /// 这一步是「普通 if/else 也合法 SSA」的本体。旧实现只是让后降的一臂覆盖
+    /// `current`，汇合后的读因此指向前一臂/后一臂的版本，而那个版本只在一条路径
+    /// 上有定义 —— 平时靠重建的基名塌缩掩盖，按版本分裂就会读到未写过的局部。
+    fn merge_join(
+        &mut self,
+        merge_bb: &str,
+        pre: &HashMap<String, SsaVar>,
+        incoming: &[(&str, &HashMap<String, SsaVar>)],
+    ) -> HashMap<String, SsaVar> {
+        let mut out = pre.clone();
+        if incoming.is_empty() {
+            return out;
+        }
+        let mut bases: Vec<String> = pre.keys().cloned().collect();
+        bases.sort();
+        let mut phis: Vec<Phi> = Vec::new();
+        for base in bases {
+            let vars: Vec<SsaVar> = incoming
+                .iter()
+                .map(|(_, m)| m.get(&base).cloned().unwrap_or_else(|| pre[&base].clone()))
+                .collect();
+            let all_same = vars.windows(2).all(|w| w[0].name() == w[1].name());
+            if all_same {
+                if let Some(v) = vars.first() {
+                    out.insert(base, v.clone());
+                }
+                continue;
+            }
+            let dest = SsaVar {
+                base: base.clone(),
+                version: self.next_version(&base),
+                ty: vars[0].ty.clone(),
+                span: vars[0].span.clone(),
+            };
+            let inc: Vec<(SsaVar, String)> = vars
+                .into_iter()
+                .zip(incoming.iter().map(|(p, _)| (*p).to_string()))
+                .collect();
+            phis.push(Phi {
+                dest: dest.clone(),
+                incoming: inc,
+            });
+            out.insert(base, dest);
+        }
+        if !phis.is_empty() {
+            if let Some(bb) = self.func.blocks.get_mut(merge_bb) {
+                // `merge_bb` 此刻还没有指令；phi 必须排在块首。
+                bb.phis.extend(phis);
+            }
+        }
+        out
     }
 
     fn split_cur(&mut self, prefix: &str) -> String {
@@ -929,6 +1370,15 @@ impl Builder {
             },
             Expr::Binop { op, l, r, span, ty } => {
                 let lo = self.lower_expr(l);
+                // 短路重试档：直接为 `&&`/`||` 造「前提块 + 右操作数块 + 汇合块」。
+                // 这是 P0 的本体；只有在严格通道第一次因右操作数副作用/可陷获而
+                // bail 后才会进入（`Builder::if_cond_cfg`）。
+                if matches!(op, BinOp::AndAnd | BinOp::OrOr)
+                    && self.if_cond_cfg
+                    && !self.analysis_only
+                {
+                    return self.lower_short_circuit_cfg(*op, lo, r, ty, span);
+                }
                 // `&&` / `||` 的右操作数只在左操作数短路时才该求值, 但 SSA 通道不为
                 // 短路求值造块: 整棵条件是一棵交给重建的表达式树, 于是右操作数会被
                 // **急切求值**成块里的独立指令 —— 与三元 `Cond` 降级出的 `Select`
@@ -951,6 +1401,7 @@ impl Builder {
                     && !self.emitted_since_is_pure(&rhs_marks)
                     && !self.analysis_only
                 {
+                    self.bail_cond = true;
                     self.unsupported("&& / || 右操作数带副作用或可陷获（急切求值改变语义）");
                     return Operand::Int(0);
                 }
@@ -1201,6 +1652,10 @@ impl Builder {
                 span,
                 ty,
             } => {
+                // 短路重试档：三元也走显式二分支 + 汇合 phi，避免 `Select` 两侧都执行。
+                if self.if_cond_cfg && !self.analysis_only {
+                    return self.lower_cond_cfg(cond, then_, else_, ty, span);
+                }
                 let co = self.lower_expr(cond);
                 // `InstKind::Select` 是「两个分支都算完再选」，所以它只在两个分支
                 // 都**纯且不陷获**时才等价。旧实现无条件用它，于是
@@ -1220,6 +1675,7 @@ impl Builder {
                 let else_ok = self.emitted_since_is_pure(&marks_else);
                 if !(then_ok && else_ok) && !self.analysis_only {
                     // 不静默错下去：整个函数放弃 SSA 化，留在 AST 通道（那里是真分支）。
+                    self.bail_cond = true;
                     self.unsupported("三元分支带副作用或可陷获（Select 会两侧都执行）");
                     return Operand::Int(0);
                 }
@@ -2198,7 +2654,7 @@ impl Builder {
                 let v = val.as_ref().map(|e| self.lower_expr(e));
                 self.set_term(Terminator::Ret { val: v });
                 // 返回后所有后续代码在 unreachable BB
-                let dead = self.func.unique_bb(&format!("{}.dead", self.cur));
+                let dead = self.new_dead_bb();
                 let _ = dead;
             },
             Stmt::If {
@@ -2244,7 +2700,7 @@ impl Builder {
                                 .get(&self.cur)
                                 .is_some_and(|b| !matches!(b.term, Terminator::Unreachable));
                             if terminated {
-                                let dead = self.func.unique_bb(&format!("{}.dead", self.cur));
+                                let dead = self.new_dead_bb();
                                 self.cur = dead;
                             }
                             return;
@@ -2266,30 +2722,71 @@ impl Builder {
                 if let Some(ebb) = self.func.blocks.get_mut(&else_bb) {
                     ebb.preds.push(self.cur.clone());
                 }
+                // `analysis_only` 通道**不重建**：它只算活性/家，AST 原样发射。
+                // 这里插 join phi 没有语义收益，却会改 `base_spans` / 版本集合，
+                // 进而改变发号决策 —— 实测 `isinf_sign_fold.c` 在 -O2/-O3 由 0 变
+                // 100。保持旧路径逐字不变（两臂共享 `current`、汇合块只接边）。
+                if self.analysis_only || !join_phi_enabled() {
+                    self.cur = then_bb;
+                    self.lower_stmt(then_);
+                    let then_cur = self.cur.clone();
+                    if let Some(b) = self.func.blocks.get_mut(&then_cur) {
+                        if matches!(b.term, Terminator::Unreachable) {
+                            b.term = Terminator::Jump(merge_bb.clone());
+                            b.succs.push(merge_bb.clone());
+                        }
+                    }
+                    self.cur = else_bb;
+                    if let Some(e) = else_ {
+                        self.lower_stmt(e);
+                    }
+                    let else_cur = self.cur.clone();
+                    if let Some(b) = self.func.blocks.get_mut(&else_cur) {
+                        if matches!(b.term, Terminator::Unreachable) {
+                            b.term = Terminator::Jump(merge_bb.clone());
+                            b.succs.push(merge_bb.clone());
+                        }
+                    }
+                    if let Some(mbb) = self.func.blocks.get_mut(&merge_bb) {
+                        mbb.preds.push(then_cur);
+                        mbb.preds.push(else_cur);
+                    }
+                    self.cur = merge_bb;
+                    return;
+                }
+                // 普通汇合点的 SSA 合并：两臂必须**从同一份入口状态**起降，否则
+                // 后降的那一臂会盖掉前者的版本，汇合后的读只能碰巧靠基名塌缩。
+                let pre = self.current.clone();
                 self.cur = then_bb;
                 self.lower_stmt(then_);
                 let then_cur = self.cur.clone();
-                if let Some(b) = self.func.blocks.get_mut(&then_cur) {
-                    if matches!(b.term, Terminator::Unreachable) {
-                        b.term = Terminator::Jump(merge_bb.clone());
-                        b.succs.push(merge_bb.clone());
-                    }
-                }
+                let then_reaches = self.close_into(&then_cur, &merge_bb);
+                let then_map = std::mem::replace(&mut self.current, pre.clone());
                 self.cur = else_bb;
                 if let Some(e) = else_ {
                     self.lower_stmt(e);
                 }
                 let else_cur = self.cur.clone();
-                if let Some(b) = self.func.blocks.get_mut(&else_cur) {
-                    if matches!(b.term, Terminator::Unreachable) {
-                        b.term = Terminator::Jump(merge_bb.clone());
-                        b.succs.push(merge_bb.clone());
+                let else_reaches = self.close_into(&else_cur, &merge_bb);
+                let else_map = self.current.clone();
+                // `preds` 只登记**真的跳到汇合块**的那一臂：另一臂若是 return/goto，
+                // 它不支配汇合点，登记它会让活性/支配看到一条不存在的边。
+                if let Some(mbb) = self.func.blocks.get_mut(&merge_bb) {
+                    if then_reaches {
+                        mbb.preds.push(then_cur.clone());
+                    }
+                    if else_reaches {
+                        mbb.preds.push(else_cur.clone());
                     }
                 }
-                if let Some(mbb) = self.func.blocks.get_mut(&merge_bb) {
-                    mbb.preds.push(then_cur);
-                    mbb.preds.push(else_cur);
-                }
+                let incoming: Vec<(&str, &HashMap<String, SsaVar>)> = [
+                    (then_cur.as_str(), &then_map, then_reaches),
+                    (else_cur.as_str(), &else_map, else_reaches),
+                ]
+                .into_iter()
+                .filter_map(|(p, m, ok)| ok.then_some((p, m)))
+                .collect();
+                self.current = self.merge_join(&merge_bb, &pre, &incoming);
                 self.cur = merge_bb;
             },
             Stmt::While {
@@ -2300,7 +2797,11 @@ impl Builder {
                 let cond_bb = self.func.unique_bb("while.cond");
                 let body_bb = self.func.unique_bb("while.body");
                 let end_bb = self.func.unique_bb("while.end");
-                if let Some(b) = self.func.blocks.get_mut(&self.cur) {
+                self.join_targets.insert(end_bb.clone());
+                let pre = self.current.clone();
+                let entry_cur = self.cur.clone();
+                self.note_edge(&entry_cur, &cond_bb);
+                if let Some(b) = self.func.blocks.get_mut(&entry_cur) {
                     if matches!(b.term, Terminator::Unreachable) {
                         b.term = Terminator::Jump(cond_bb.clone());
                         b.succs.push(cond_bb.clone());
@@ -2329,6 +2830,7 @@ impl Builder {
                 self.break_stack.pop();
                 self.continue_stack.pop();
                 let body_cur = self.cur.clone();
+                self.note_edge(&body_cur, &cond_bb);
                 if let Some(b) = self.func.blocks.get_mut(&body_cur) {
                     if matches!(b.term, Terminator::Unreachable) {
                         b.term = Terminator::Jump(cond_bb.clone());
@@ -2338,7 +2840,8 @@ impl Builder {
                 if let Some(cb) = self.func.blocks.get_mut(&cond_bb) {
                     cb.preds.push(body_cur);
                 }
-                self.cur = end_bb;
+                self.cur = end_bb.clone();
+                self.finish_join(&end_bb, &pre);
             },
             Stmt::Do {
                 body,
@@ -2348,7 +2851,11 @@ impl Builder {
                 let body_bb = self.func.unique_bb("do.body");
                 let cond_bb = self.func.unique_bb("do.cond");
                 let end_bb = self.func.unique_bb("do.end");
-                if let Some(b) = self.func.blocks.get_mut(&self.cur) {
+                self.join_targets.insert(end_bb.clone());
+                let pre = self.current.clone();
+                let entry_cur = self.cur.clone();
+                self.note_edge(&entry_cur, &body_bb);
+                if let Some(b) = self.func.blocks.get_mut(&entry_cur) {
                     if matches!(b.term, Terminator::Unreachable) {
                         b.term = Terminator::Jump(body_bb.clone());
                         b.succs.push(body_bb.clone());
@@ -2364,6 +2871,7 @@ impl Builder {
                 self.break_stack.pop();
                 self.continue_stack.pop();
                 let body_cur = self.cur.clone();
+                self.note_edge(&body_cur, &cond_bb);
                 if let Some(b) = self.func.blocks.get_mut(&body_cur) {
                     if matches!(b.term, Terminator::Unreachable) {
                         b.term = Terminator::Jump(cond_bb.clone());
@@ -2386,7 +2894,8 @@ impl Builder {
                 if let Some(eb) = self.func.blocks.get_mut(&end_bb) {
                     eb.preds.push(self.cur.clone());
                 }
-                self.cur = end_bb;
+                self.cur = end_bb.clone();
+                self.finish_join(&end_bb, &pre);
             },
             Stmt::For {
                 init,
@@ -2395,6 +2904,9 @@ impl Builder {
                 body,
                 span: _,
             } => {
+                // 在 init 之前取快照：`for (int i=...)` 的 `i` 出循环即超出作用域，
+                // 不应参与出口合并；`pre` 只含循环外已可见的变量。
+                let pre = self.current.clone();
                 if let Some(i) = init {
                     self.lower_stmt(i);
                 }
@@ -2402,7 +2914,10 @@ impl Builder {
                 let body_bb = self.func.unique_bb("for.body");
                 let step_bb = self.func.unique_bb("for.step");
                 let end_bb = self.func.unique_bb("for.end");
-                if let Some(b) = self.func.blocks.get_mut(&self.cur) {
+                self.join_targets.insert(end_bb.clone());
+                let entry_cur = self.cur.clone();
+                self.note_edge(&entry_cur, &cond_bb);
+                if let Some(b) = self.func.blocks.get_mut(&entry_cur) {
                     if matches!(b.term, Terminator::Unreachable) {
                         b.term = Terminator::Jump(cond_bb.clone());
                         b.succs.push(cond_bb.clone());
@@ -2434,6 +2949,7 @@ impl Builder {
                 self.break_stack.pop();
                 self.continue_stack.pop();
                 let body_cur = self.cur.clone();
+                self.note_edge(&body_cur, &step_bb);
                 if let Some(b) = self.func.blocks.get_mut(&body_cur) {
                     if matches!(b.term, Terminator::Unreachable) {
                         b.term = Terminator::Jump(step_bb.clone());
@@ -2477,7 +2993,8 @@ impl Builder {
                 // (含循环的函数不进 SSA) 遮蔽, 解锁后必须修正。
                 // 保留顶部 Branch 后: 入口由 `for.cond` 判定, 后续各轮由 `for.step`
                 // 判定 (它拿到的已是体内自增后的现行版本), 两者不重复也不漏。
-                self.cur = end_bb;
+                self.cur = end_bb.clone();
+                self.finish_join(&end_bb, &pre);
             },
             Stmt::Block { b, .. } => {
                 self.lower_block(b);
@@ -2488,7 +3005,7 @@ impl Builder {
                     if let Some(b) = self.func.blocks.get_mut(&self.cur) {
                         b.succs.push(t);
                     }
-                    let dead = self.func.unique_bb(&format!("{}.dead", self.cur));
+                    let dead = self.new_dead_bb();
                     self.cur = dead;
                 }
             },
@@ -2498,7 +3015,7 @@ impl Builder {
                     if let Some(b) = self.func.blocks.get_mut(&self.cur) {
                         b.succs.push(t);
                     }
-                    let dead = self.func.unique_bb(&format!("{}.dead", self.cur));
+                    let dead = self.new_dead_bb();
                     self.cur = dead;
                 }
             },
@@ -2528,7 +3045,7 @@ impl Builder {
                     tbb.preds.push(self.cur.clone());
                 }
                 // goto 后的代码在 unreachable BB
-                let dead = self.func.unique_bb(&format!("{}.dead", self.cur));
+                let dead = self.new_dead_bb();
                 self.cur = dead;
             },
             Stmt::GotoIndirect { expr, .. } => {
@@ -2538,7 +3055,7 @@ impl Builder {
                 let target = self.lower_expr(expr);
                 self.pending_dispatch.push((self.cur.clone(), target));
                 self.set_term(Terminator::Unreachable);
-                let dead = self.func.unique_bb(&format!("{}.dead", self.cur));
+                let dead = self.new_dead_bb();
                 self.cur = dead;
             },
             Stmt::Switch {
@@ -2594,9 +3111,14 @@ impl Builder {
             return;
         }
         let idx = self.lower_expr(expr);
+        // switch 各 case 是 dispatch 的**并列分支**：每个 case 必须从同一份
+        // dispatch 前状态起降，不能看到前一个 case 的定义。`pre` 同时是出口
+        // 合并的可见变量集合（case 内新声明的变量不出 switch）。
+        let pre = self.current.clone();
         // 创建 default BB
         let default_bb = self.func.unique_bb("sw.default");
         let exit_bb = self.func.unique_bb("sw.exit");
+        self.join_targets.insert(exit_bb.clone());
         // 收集 case 值和目标 BB
         let mut values: Vec<i128> = Vec::new();
         let mut targets: Vec<String> = Vec::new();
@@ -2652,6 +3174,7 @@ impl Builder {
             }
         }
         for (k, (case_bb_name, body)) in src_order.iter().enumerate() {
+            self.current = pre.clone();
             self.cur = (*case_bb_name).clone();
             if let Some(bb) = self.func.blocks.get_mut(case_bb_name.as_str()) {
                 bb.preds.push(self.cur.clone());
@@ -2667,8 +3190,14 @@ impl Builder {
             } else {
                 exit_bb.clone()
             };
-            if let Some(b) = self.func.blocks.get_mut(&cur) {
-                if matches!(b.term, Terminator::Unreachable) {
+            if self
+                .func
+                .blocks
+                .get(&cur)
+                .is_some_and(|b| matches!(b.term, Terminator::Unreachable))
+            {
+                self.note_edge(&cur, &fall_to);
+                if let Some(b) = self.func.blocks.get_mut(&cur) {
                     b.term = Terminator::Jump(fall_to.clone());
                     b.succs.push(fall_to);
                 }
@@ -2676,16 +3205,22 @@ impl Builder {
         }
         // 无 default 时, 未命中任何 case 的取值直接出 switch (default BB 仍被
         // SwitchTable 引用, 必须自己带上边, 否则成了无前驱的 `Unreachable`)。
-        if default_case.is_none() {
+        if default_case.is_none()
+            && self
+                .func
+                .blocks
+                .get(&default_bb)
+                .is_some_and(|b| matches!(b.term, Terminator::Unreachable))
+        {
+            self.note_edge(&default_bb, &exit_bb);
             if let Some(b) = self.func.blocks.get_mut(&default_bb) {
-                if matches!(b.term, Terminator::Unreachable) {
-                    b.term = Terminator::Jump(exit_bb.clone());
-                    b.succs.push(exit_bb.clone());
-                }
+                b.term = Terminator::Jump(exit_bb.clone());
+                b.succs.push(exit_bb.clone());
             }
         }
         self.break_stack.pop();
-        self.cur = exit_bb;
+        self.cur = exit_bb.clone();
+        self.finish_join(&exit_bb, &pre);
     }
 
     fn lower_block(&mut self, b: &Block) {
@@ -2788,6 +3323,14 @@ pub fn build_from_func_analysis(f: &FuncDecl) -> Option<Function> {
     build_from_func_mode(f, true)
 }
 
+/// 测试/诊断入口：强制用「短路/三元 → 显式 CFG」的严格重试档构建一次。
+/// 生产路径只在 `DCC_IF_COND_CFG=1` 且首次严格构建因 cond bail 时调用。
+#[cfg(test)]
+pub(crate) fn build_from_func_cond_cfg(f: &FuncDecl) -> Option<Function> {
+    let mut cond_bail = false;
+    build_ssa_once(f, HashSet::new(), false, true, &mut cond_bail)
+}
+
 fn build_from_func_mode(f: &FuncDecl, analysis_only: bool) -> Option<Function> {
     let probe = build_ssa(f, HashSet::new(), analysis_only)?;
     let mut addr_taken: HashSet<String> = probe
@@ -2839,6 +3382,55 @@ fn expr_shape(e: &Expr) -> &'static str {
 }
 
 fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> Option<Function> {
+    let mut bail_cond = false;
+    if let Some(func) = build_ssa_once(f, addr_taken.clone(), analysis_only, false, &mut bail_cond)
+    {
+        return Some(func);
+    }
+    if !analysis_only && bail_cond && if_cond_cfg_enabled() {
+        let allowed = std::env::var("DCC_IF_COND_ONLY")
+            .ok()
+            .map(|v| v.split(',').map(str::trim).any(|n| f.name.name == n))
+            .unwrap_or(true);
+        // 含循环的函数不做完整重建：`rebuild_cycle` 按路径展开，会把短路 CFG 的
+        // 下游复制成指数份（SQLite `sqlite3.o` 2.61 → 4.17 MB，speedtest +5%）。
+        // 它们改走 `run_ssa_passes` 的 analysis-only 家回填。
+        let loops = f
+            .body
+            .as_ref()
+            .is_some_and(crate::ssa::structure::body_has_loop);
+        let allow_loops = std::env::var("DCC_IF_COND_LOOPS").as_deref() == Ok("1");
+        if allowed && (!loops || allow_loops) {
+            let mut retry_cond = false;
+            if let Some(mut func) =
+                build_ssa_once(f, addr_taken, analysis_only, true, &mut retry_cond)
+            {
+                // 短路/三元现在是真 CFG（结果落在真局部 + 汇合 phi），结构化重建能
+                // 表达。只有显式实验档才退回平面化直译（用于 A/B 与定位）。
+                if std::env::var("DCC_IF_COND_FLAT").as_deref() == Ok("1") {
+                    func.force_flat = true;
+                }
+                if std::env::var("DCC_SSA_BAIL").is_ok() {
+                    eprintln!(
+                        "[SSA] {} 条件短路重试成功（{}）",
+                        f.name.name,
+                        if func.force_flat { "force_flat" } else { "structured" }
+                    );
+                }
+                return Some(func);
+            }
+        }
+    }
+    None
+}
+
+fn build_ssa_once(
+    f: &FuncDecl,
+    addr_taken: HashSet<String>,
+    analysis_only: bool,
+    if_cond_cfg: bool,
+    bail_cond: &mut bool,
+) -> Option<Function> {
     let body = f.body.as_ref()?;
     if !is_structured(body) {
         if std::env::var("DCC_SSA_BAIL").is_ok() {
@@ -2853,13 +3445,31 @@ fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> 
     func.is_hot = f.is_hot;
     func.is_noreturn = f.is_noreturn;
     // Collect original local variable names, types, and qualifiers for rebuild_block
+    let mut decl_type_conflict: Option<String> = None;
     collect_local_decls(
         &body.items,
         &mut func.original_locals,
         &mut func.local_types,
         &mut func.local_quals,
         &mut func.local_register_names,
+        &mut decl_type_conflict,
     );
+    // 同名局部被不同类型重复声明：SSA 按基名建版本，重建只能发一条声明，无法
+    // 同时表达两种宽度/符号。整函数退回 AST 通路（与局部 register asm 同一处置）。
+    //
+    // **只拦重建通道**：analysis-only 不重建，只算活性/家，而 regalloc 的准入
+    // 本身已经把「遮蔽且类型不同」的基名拒绑（`shadowed-with-different-type`）。
+    // 在这里连 analysis-only 一起拦，会让 `luaV_execute` 这种 computed-goto 大函数
+    // 丢掉整份家信息（实测 Lua heavy 负载 +11%）。
+    if let Some(name) = decl_type_conflict.filter(|_| !analysis_only) {
+        if std::env::var("DCC_SSA_BAIL").is_ok() {
+            eprintln!(
+                "[SSA] {} 不进管线：局部 `{name}` 被不同类型重复声明（遮蔽），SSA 按基名无法共存",
+                f.name.name
+            );
+        }
+        return None;
+    }
     // 含局部 `register ... asm("...")` 声明的函数不进 SSA：显式寄存器家是用户写死的
     // ABI 约定，而重建声明时 `register_name` 被清空、只有 GP 池号（rbx/r12/r14/r15）
     // 会在 `apply_bindings` 里补回，其余绑定静默蒸发成任意分配号。
@@ -2883,6 +3493,7 @@ fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> 
         return None;
     }
     let mut builder = Builder::new(func, addr_taken, analysis_only);
+    builder.if_cond_cfg = if_cond_cfg;
     for p in &f.params {
         if let Some(n) = &p.name {
             let v = SsaVar {
@@ -2902,6 +3513,7 @@ fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> 
     // 诊断窗口：`DCC_SSA_BAIL=1` 打印函数名与原因（丢优化与拿到错值在产物上很像，
     // 没有原因就只能猜，同 `DCC_PIPE_DUMP` 的理由）。
     if let Some(why) = builder.bail.take() {
+        *bail_cond = builder.bail_cond;
         if std::env::var("DCC_SSA_BAIL").is_ok() {
             eprintln!("[SSA] {} 不进管线：{why}", f.name.name);
         }
@@ -2918,12 +3530,19 @@ fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> 
     // Insert phi nodes at loop headers for variables modified in loop bodies.
     // This enables SSA optimization passes to correctly analyze loop-carried
     // dependencies (induction variables, strength reduction, etc.).
-    insert_loop_phis(&mut func);
-    // `insert_label_phis` 要读 `bb.preds`，而构建期的 preds 只是按需 push（不再
-    // 逐条 `dedup` —— 那是 O(前驱数) 一次，`20001226-1.c` 的 8192 条 goto 指向同一
-    // label 时变成 O(G²) 的字符串比较，实测建 IR 要 20 s）。这里统一按终结符重算
-    // 一遍，得到与 `refresh_cfg` 同源的规范前驱表。
+    // `insert_loop_phis` 的 `find_loop_body` 与 `insert_label_phis` 都读
+    // `bb.preds`，而构建期的 preds 只是按需 push（不再逐条 `dedup` —— 那是
+    // O(前驱数) 一次，`20001226-1.c` 的 8192 条 goto 指向同一 label 时变成 O(G²)
+    // 的字符串比较，实测建 IR 要 20 s）。**必须在插 phi 之前**按终结符重算一遍：
+    // 否则自然循环体可能少块（`do`/`for` 组合里实测漏掉体内定义），循环携带变量
+    // 的 phi 直接不建。
     refresh_cfg(&mut func);
+    // 非 analysis-only 且 join phi 开着时，循环出口已由构造器 `finish_join`
+    // 按**边**合并过（break / 正常落出 / 多出口逐条取值）；这里不再用「体内最后
+    // 一个定义」近似补出口 phi，避免两套答案打架。analysis-only / 回滚档保留
+    // 旧的出口 phi 逻辑。
+    let builder_joined_exits = join_phi_enabled() && !analysis_only;
+    insert_loop_phis(&mut func, !builder_joined_exits, !analysis_only && join_phi_enabled());
     // Insert phi nodes at label BBs for goto targets
     insert_label_phis(&mut func, &builder.label_bbs, &builder.label_var_snapshots);
     // `goto *expr` 的边放在 phi 插入**之后**接：目标集合是全部 label BB，
@@ -2950,6 +3569,18 @@ fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> 
     // 上面的 phi 插入与构建期的循环旋转都改过 terminator, 此处统一刷新 CFG 缓存:
     // `find_loop_body_multi` 等分析沿 `preds` 反向走, 看到旧边就会把循环体算错。
     refresh_cfg(&mut func);
+    if std::env::var_os("DCC_MEMDBG").is_some() {
+        // 审计读数：大函数（解释器主循环 / 巨型 switch）上 `edge_vars` 是最能
+        // 提前暴露「O(边数 × 变量数)」的单一数字。
+        eprintln!(
+            "dcc: memdbg-edge {} joins={} edge_clones={} edge_vars={} label_snaps={}",
+            f.name.name,
+            builder.join_targets.len(),
+            builder.edge_clones,
+            builder.edge_vars,
+            builder.label_var_snapshots.len()
+        );
+    }
     Some(func)
 }
 

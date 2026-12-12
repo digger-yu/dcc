@@ -986,3 +986,71 @@ fn leaf_without_spill_site_has_no_sub_rsp() {
         "DCC_FRAME_TEMP_ZERO=0 没有回到「至少 1 槽」的旧地板:\n{body_old}"
     );
 }
+
+/// §12.1 的 32 位 int 值模型路径：帧驻留局部的 `a op= imm` 折叠成单条
+/// `op<l> $imm, -off(%r13)`，把 load+alu+store 的 2 次帧访存降为 1 次。
+/// 三件事同时把守：产物形态、回退臂逐字节、以及 gcc 执行语义对照。
+#[test]
+fn int32_frame_rmw_folds_and_matches_gcc() {
+    const SRC: &str = r#"
+int loop(int n) {
+    int a = 0;
+    int *p = &a;             /* 强制 a 留帧槽，不提升到寄存器家 */
+    for (int i = 0; i < n; i++) {
+        a += 3;
+        a -= 1;
+        a &= 0xff;
+        a |= 0x100;
+        a ^= 0x55;
+        *p = a;
+    }
+    return a;
+}
+int main(void) {
+    int r = loop(3);
+    return r == 336 ? 0 : 1;
+}
+"#;
+    let (asm_on, err_on) = compile_asm_text_with_env(
+        "rmw-on",
+        SRC,
+        &["-O2"],
+        &[("DCC_INT32", "1"), ("DCC_INT32_RMW", "1")],
+    );
+    assert!(!asm_on.is_empty(), "dcc -S 失败: {err_on}");
+    let body = extract_function_body(&asm_on, "loop");
+    for mnemonic in ["addl", "subl", "andl", "orl", "xorl"] {
+        assert!(
+            body.contains(&format!("{mnemonic}\t$")),
+            "帧槽 {mnemonic} 就地 RMW 未出现在产物里:\n{body}"
+        );
+    }
+    // 关臂：逐字节回到折叠前的形态，没有任何内存目的 ALU。
+    let (asm_off, err_off) = compile_asm_text_with_env(
+        "rmw-off",
+        SRC,
+        &["-O2"],
+        &[("DCC_INT32", "1"), ("DCC_INT32_RMW", "0")],
+    );
+    assert!(!asm_off.is_empty(), "dcc -S 失败: {err_off}");
+    let body_off = extract_function_body(&asm_off, "loop");
+    assert!(
+        !body_off.contains("addl\t$") && !body_off.contains("subl\t$"),
+        "DCC_INT32_RMW=0 仍出现就地 RMW:\n{body_off}"
+    );
+    // 值模型关 ⇒ 折叠自动失效（与 DCC_INT32 绑定）。
+    let (asm_i32off, _) =
+        compile_asm_text_with_env("rmw-i32off", SRC, &["-O2"], &[("DCC_INT32", "0")]);
+    let body_i32off = extract_function_body(&asm_i32off, "loop");
+    assert!(!body_i32off.contains("addl\t$"), "DCC_INT32=0 时 RMW 仍生效:\n{body_i32off}");
+
+    let gcc = run_gcc_cross_check("rmw-gcc", SRC);
+    for (tag, env) in [
+        ("on", ("DCC_INT32_RMW", "1")),
+        ("off", ("DCC_INT32_RMW", "0")),
+    ] {
+        let (o, exe) = run_compile_and_run_env(&format!("rmw-run-{tag}"), SRC, &["-O2"], &[env]);
+        assert!(o.status.success(), "{tag} 编译失败: {}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(run_exe(&exe), gcc, "{tag} 与 gcc 结果不符");
+    }
+}

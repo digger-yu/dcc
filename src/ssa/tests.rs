@@ -806,6 +806,59 @@ fn try_build(src: &str, name: &str) -> Option<Function> {
     panic!("找不到函数 {name}");
 }
 
+fn try_build_cfg(src: &str, name: &str) -> Option<Function> {
+    let (prog, _d) = crate::parser::parse(src.as_bytes(), "t.c");
+    for decl in prog.decls.iter() {
+        if let crate::ast::Decl::Func(f) = decl {
+            if f.name.name == name {
+                return crate::ssa::build_from_func_cond_cfg(f);
+            }
+        }
+    }
+    panic!("找不到函数 {name}");
+}
+
+/// P0 的显式 CFG 降级：带副作用/可陷获的 `&&` / `?:` 在重试档里必须变成
+/// 「前提块 + 右操作数块 + 汇合 phi」，而不是整函数 bail，也不是 `Select`。
+///
+/// 这里同时钉住两条正确性支点：
+///   * 右操作数确实在**独立块**里（短路语义靠块边界，不靠表达式树）；
+///   * 结果变量是具名局部（`__dcc_sc*`），两条臂都写同一个基名 —— 结构化重建在
+///     汇合点才能按基名读回（否则 `phi` 的某条入边被 GVN 换成更早版本时会读错）。
+#[test]
+fn impure_short_circuit_and_ternary_lower_to_explicit_cfg() {
+    let f =
+        try_build_cfg("extern int g(int); int a(int *p,int c){ return c ? g(1)+*p : 0; }\n", "a")
+            .expect("三元重试档应能建 IR");
+    assert!(
+        f.blocks.keys().any(|n| n.starts_with("cond.then"))
+            && f.blocks.keys().any(|n| n.starts_with("cond.else")),
+        "三元必须降成二分支块"
+    );
+    assert!(
+        !f.blocks.values().any(|bb| bb
+            .insts
+            .iter()
+            .any(|i| matches!(i.kind, InstKind::Select { .. }))),
+        "三元重试档不得再用 Select（两侧都执行）"
+    );
+    assert!(
+        f.blocks
+            .values()
+            .any(|bb| bb.phis.iter().any(|p| p.dest.base.starts_with("__dcc_sc"))),
+        "三元结果必须是汇合 phi"
+    );
+
+    let f =
+        try_build_cfg("extern int g(int); int a(int c,int *p){ return c && (g(1), *p); }\n", "a")
+            .expect("短路重试档应能建 IR");
+    assert!(
+        f.blocks.keys().any(|n| n.starts_with("sc.rhs"))
+            && f.blocks.keys().any(|n| n.starts_with("sc.join")),
+        "&& 必须降成右操作数块 + 汇合块"
+    );
+}
+
 /// EH 落地垫块永远不属于循环结构：既不能当 latch / 体块，也不能当续体。
 ///
 /// 实测形状（C++ `for` + 循环作用域内需要析构的对象）里，垫块会 `goto` 回入循环头，

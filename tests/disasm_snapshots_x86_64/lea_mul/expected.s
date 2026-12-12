@@ -102,23 +102,22 @@ mov %rsp,%r13
 sub $0x20,%rsp
 mov %rbx,-0x8(%r13)
 mov %edi,%ebx
-movslq %ebx,%rax
+mov %ebx,%eax
 lea (%rax,%rax,2),%rax
-movslq %eax,%rax
+mov %eax,%eax
 mov -0x8(%r13),%rbx
 add $0x20,%rsp
 pop %r13
 ret
-<nop padding>
 imul7:
 push %r13
 mov %rsp,%r13
 sub $0x20,%rsp
 mov %rbx,-0x8(%r13)
 mov %edi,%ebx
-movslq %ebx,%rax
+mov %ebx,%eax
 imul $0x7,%rax,%rax
-movslq %eax,%rax
+mov %eax,%eax
 mov -0x8(%r13),%rbx
 add $0x20,%rsp
 pop %r13
