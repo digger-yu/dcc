@@ -97,6 +97,7 @@ fn find_use_site(func: &Function, name: &str) -> Option<(String, usize)> {
             Terminator::Ret { val: Some(o) } => op_count_in_op(o, name) > 0,
             Terminator::Branch { cond, .. } => op_count_in_op(cond, name) > 0,
             Terminator::SwitchTable { idx, .. } => op_count_in_op(idx, name) > 0,
+            Terminator::Dispatch { target, .. } => op_count_in_op(target, name) > 0,
             _ => false,
         };
         if in_term {
@@ -479,6 +480,9 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
                         },
                         Terminator::SwitchTable { idx, .. } => {
                             count += op_count_in_op(idx, &ssa_name);
+                        },
+                        Terminator::Dispatch { target, .. } => {
+                            count += op_count_in_op(target, &ssa_name);
                         },
                         _ => {},
                     }

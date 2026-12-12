@@ -190,15 +190,29 @@ impl Codegen {
             }
     }
 
-    /// `DCC_DEST_DEREF`：解引用是否把指针值直接算到调用方要求的号（而不是固定 `%rax`）。
-    /// 默认 0，产物与改动前逐字节相同。它同时是下面 [`Self::rhs_only_writes_stage`] 对
-    /// `Deref` 放行的前置条件：发射路径没改之前，判据不得先按「计划中的行为」放行。
+    /// `DCC_DEST_DEREF`：解引用把指针值直接算到调用方要求的号（而不是固定 `%rax`）。
+    /// 默认开：修掉全局/捕获名误走 `home_for` 的 E1134 后，A/B 实测 `luaV_execute` Ir
+    /// 再降 0.76%、帧写少 2.06 M，足以翻默认；`=0` 仍是逐字节回滚臂。
+    /// 它同时是下面 [`Self::rhs_only_writes_stage`] 对 `Deref` 放行的前置条件：
+    /// 两条路径必须同开同关，不能拿计划中的行为骗今天的产物。
     pub(crate) fn dest_deref_enabled() -> bool {
         static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *V.get_or_init(|| {
             std::env::var("DCC_DEST_DEREF")
                 .map(|s| s != "0")
-                .unwrap_or(false)
+                .unwrap_or(true)
+        })
+    }
+
+    /// `DCC_MEM_TRUTH`（默认开）：帧驻留的标量局部做真值测试时，直接在内存上
+    /// `cmp $0, disp(%r13)` + jcc，不再先 load 进 `%rax` 再 `test`。
+    /// `=0` 回到旧的「求值到 rax → test rax,rax」逐字节路径（A/B 与回滚用）。
+    pub(crate) fn mem_truth_enabled() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| {
+            std::env::var("DCC_MEM_TRUTH")
+                .map(|s| s != "0")
+                .unwrap_or(true)
         })
     }
 
@@ -242,6 +256,58 @@ impl Codegen {
         }
     }
 
+    /// `DCC_RHS_CONST_CNT`（默认开）：移位计数/乘法常量允许是**可常量求值**的表达式，
+    /// 而不是只认字面量。置 `0` 退回「只认 `Expr::Int`/`Expr::Char`」的旧判据，
+    /// 产物与改动前逐字节相同（A/B 与回滚用）。
+    fn rhs_const_cnt_ok() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| {
+            std::env::var("DCC_RHS_CONST_CNT")
+                .map(|s| s != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    /// `DCC_RHS_SHAPES`（默认开）：把「无发射的 `(void)常量` 逗号前缀」与
+    /// 「≤8 字节 union 成员」并入右值白名单；`=0` 退回旧名单，逐字节回滚。
+    fn rhs_shapes_enabled() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| {
+            std::env::var("DCC_RHS_SHAPES")
+                .map(|s| s != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    /// 「这个子表达式在发射期会被折成一条立即数」——移位计数与乘法的一侧用它。
+    ///
+    /// 不能只认 `Expr::Int`：`MASK1(n,p)` 这类宏把计数写成 `sizeof(T)*8-n`，AST 里
+    /// 仍是 `Binop` 树，而发射侧的移位/乘法走的是 `const_eval`（实测 `i>>(32-7)`
+    /// 直接发 `shr $25`）。只认字面量会把这一整族判成「右值写 rax」，于是每条
+    /// `base + GETARG_x(i)` 都多付一次基址押帧槽 —— `luaV_execute` 上实测 120 处。
+    ///
+    /// `=0` 的口径必须**逐字**回到旧判据：旧乘法判据只认 `Expr::Int`（`Char` 不算），
+    /// 旧移位判据认 `Expr::Int | Expr::Char`。两者本来就不同口径，所以这里分成
+    /// 两个函数（[`Self::folds_to_imm_int`] 对乘法，[`Self::shift_count_imm`] 对移位），
+    /// 关闭时各自回到自己那一条，回滚臂才能逐字节回到改动前。
+    fn folds_to_imm_int(e: &Expr) -> bool {
+        if !Self::rhs_const_cnt_ok() {
+            return matches!(e, Expr::Int { .. });
+        }
+        matches!(e, Expr::Int { .. } | Expr::Char { .. }) || const_eval::eval(e).is_ok()
+    }
+
+    /// 移位计数能否走 `shl/shr/sar r, imm8`。判据必须与发射臂**同一口径**：
+    /// `dispatch.rs` 的移位快道只在 `const_eval::eval(r)` 落在 `0..=63` 时用立即数，
+    /// 否则退回「求值到暂存号 → `mov %cl, r` → 移位」——那条路要写 `%rcx`，
+    /// 不是「只写 dst」。这里多认一个数就会把 `%rcx` 的写入当成不存在。
+    fn shift_count_imm(e: &Expr) -> bool {
+        if !Self::rhs_const_cnt_ok() {
+            return matches!(e, Expr::Int { .. } | Expr::Char { .. });
+        }
+        matches!(const_eval::eval(e), Ok(v) if (0..=63).contains(&v))
+    }
+
     /// 右值整棵求值树是否**只会写自己那个暂存号**（`gen_expr_decay(r, stage)` 的 dst）。
     ///
     /// 为什么需要它：Binop 臂原本只认「右值是字面量/名字」（`rhs_isolated`）才敢不存左值，
@@ -264,39 +330,100 @@ impl Codegen {
     /// 需 `%cl` 的变量移位、需 `rdx:rax` 的乘除、聚合与浮点。不认识就当会写：
     /// 保守方向就是今天的行为，最多是少省两次存取，不会错值。
     pub(crate) fn rhs_only_writes_stage(r: &Expr) -> bool {
+        Self::rhs_stage_why(r).is_none()
+    }
+
+    /// [`Self::rhs_only_writes_stage`] 的「为什么」版本：`None` = 只写 dst，
+    /// `Some(理由)` = 第一个不成立的节点（含路径前缀）。
+    ///
+    /// **判据本体只此一份**：布尔版只是 `.is_none()`。`DCC_RHS_WHY=1` 时发射点把
+    /// 理由打出来 —— 这条判据的失败面很宽（形态 × 类型 × 开关），只看布尔值无法区分
+    /// 「形状不认识」与「类型不是标量」，而这正是每次扩白名单前要回答的问题。
+    pub(crate) fn rhs_stage_why(r: &Expr) -> Option<String> {
+        // 叶子：只问「这个类型能不能用一条 GP 装载/存完」。
+        let leaf = |tag: &str, t: &Type| {
+            if Self::stage_scalar_ty(t) {
+                None
+            } else {
+                Some(format!("{tag}: 非标量 {t:?}"))
+            }
+        };
         match r {
             // 编译期常量：求值不写任何号（或被折成一条 `mov imm` 只写 dst）。
             Expr::Int { .. }
             | Expr::Char { .. }
             | Expr::SizeofTy { .. }
-            | Expr::AlignofTy { .. } => Self::stage_scalar_ty(&r.ty()),
-            Expr::Ident { .. } => Self::stage_scalar_ty(&r.ty()),
+            | Expr::AlignofTy { .. } => leaf("常量", &r.ty()),
+            Expr::Ident { .. } => leaf("名字", &r.ty()),
             // 转 `_Bool` 是「物化比较结果」那条路：`test`/`cmp` + `setne %al` +
             // `movzbq %al`。**它对 `%al`（即 rax）是无条件写入** —— 放进白名单就等于
             // 允许右值踩掉停在 rax 里的左值（实测 `base + (_Bool)(v&7)` 少了
             // push/pop 之后 `add %r8,%rax` 加在 setcc 的结果上）。窄化到其它整数只写 dst。
             Expr::Cast { ty, e, .. } => {
-                !matches!(ty, Type::Bool)
-                    && Self::stage_scalar_ty(ty)
-                    && Self::rhs_only_writes_stage(e)
+                if matches!(ty, Type::Bool) {
+                    return Some("Cast→_Bool（setcc 写 %al/rax）".to_string());
+                }
+                if !Self::stage_scalar_ty(ty) {
+                    return Some(format!("Cast 目标非标量 {ty:?}"));
+                }
+                Self::rhs_stage_why(e).map(|w| format!("Cast({ty:?}) → {w}"))
             },
             Expr::Unary { op, e, .. } => {
                 // `!e` 与上面的 `_Bool` 转换同路（`sete %al`），同样无条件写 rax；
                 // 只有 `Neg`/`BitNot`/`Plus` 是「只写 dst」的形态。
-                matches!(op, UnOp::Neg | UnOp::BitNot | UnOp::Plus)
-                    && Self::stage_scalar_ty(&r.ty())
-                    && Self::rhs_only_writes_stage(e)
+                if !matches!(op, UnOp::Neg | UnOp::BitNot | UnOp::Plus) {
+                    return Some(format!("一元 {op:?}（走 setcc/rax 通道）"));
+                }
+                if !Self::stage_scalar_ty(&r.ty()) {
+                    return Some(format!("一元 {op:?} 结果非标量 {:?}", r.ty()));
+                }
+                Self::rhs_stage_why(e).map(|w| format!("Unary({op:?}) → {w}"))
             },
             // 成员访问：地址链与装载都是 dst-directed（`emit_load_self_typed` 那一族），
             // 字段本身必须是标量（聚合字段走整块拷贝，那条路要占 rcx）。
             Expr::Member { expr, .. } => {
-                Self::stage_scalar_ty(&r.ty()) && Self::rhs_only_writes_stage(expr)
+                // ≤8 字节的 union 成员走 `emit_load_self_typed(size, …)`，
+                // 与标量成员同一条 dst-directed 装载（不占 rcx、不写 rax）。
+                // 超过 8 字节走整块拷贝，仍按原来的「非标量」拒绝。
+                let union_gp = Self::rhs_shapes_enabled()
+                    && matches!(
+                        r.ty(),
+                        Type::Union(_, _, n, _, _) if matches!(n, 1 | 2 | 4 | 8)
+                    );
+                if !Self::stage_scalar_ty(&r.ty()) && !union_gp {
+                    return Some(format!("成员结果非标量 {:?}", r.ty()));
+                }
+                Self::rhs_stage_why(expr).map(|w| format!("Member → {w}"))
+            },
+            // `(void)0, expr` 是 Lua `check_exp` / `savestate` 的常态前缀：
+            // `gen_expr_cast` 对 Cast→Void(literal) 一条指令都不发，因此不会踩掉
+            // 停在 `%rax` 的左值。其它 Comma 左侧照旧拒绝——`gen_expr(l, rax)`
+            // 会无条件写 rax，放行就是静默错值。
+            Expr::Comma { l, r, .. } => {
+                let l_silent = Self::rhs_shapes_enabled()
+                    && matches!(
+                        l.as_ref(),
+                        Expr::Cast { ty, e, .. }
+                            if matches!(ty, Type::Void)
+                                && matches!(
+                                    e.as_ref(),
+                                    Expr::Int { .. } | Expr::Char { .. } | Expr::Float { .. }
+                                )
+                    );
+                if !l_silent {
+                    return Some("Comma 左侧会写 %rax（不是无发射的 (void)常量）".to_string());
+                }
+                Self::rhs_stage_why(r).map(|w| format!("Comma → {w}"))
             },
             // 解引用：只有 `DCC_DEST_DEREF` 开着时才不碰 rax（见 `lvalue.rs` 那条快道）。
             Expr::Deref { e, ty, .. } => {
-                Self::dest_deref_enabled()
-                    && Self::stage_scalar_ty(ty)
-                    && Self::rhs_only_writes_stage(e)
+                if !Self::dest_deref_enabled() {
+                    return Some("Deref：DCC_DEST_DEREF 未开（仍落 rax）".to_string());
+                }
+                if !Self::stage_scalar_ty(ty) {
+                    return Some(format!("Deref 结果非标量 {ty:?}"));
+                }
+                Self::rhs_stage_why(e).map(|w| format!("Deref → {w}"))
             },
             Expr::Binop {
                 op:
@@ -312,23 +439,44 @@ impl Codegen {
                 r: rr,
                 ..
             } => {
+                let tag = format!("{op:?}");
                 if !(Self::stage_scalar_ty(&r.ty()) || matches!(r.ty(), Type::Ptr(_))) {
-                    return false;
+                    return Some(format!("{tag} 结果非标量 {:?}", r.ty()));
                 }
                 // 指针加减的标量那一侧也必须是标量。
                 if matches!(r.ty(), Type::Ptr(_)) && !matches!(op, BinOp::Add | BinOp::Sub) {
-                    return false;
+                    return Some(format!("{tag} 结果是指针但运算不是加减"));
                 }
-                // 移位计数必须是常量：变量计数要走 `%cl`，那是另一个号。
-                let count_ok = !matches!(op, BinOp::Shl | BinOp::Shr)
-                    || matches!(rr.as_ref(), Expr::Int { .. } | Expr::Char { .. });
+                // 移位计数：发射臂在「计数可折成 0..=63 的立即数且无副作用」时**根本不
+                // 求值它**（`dispatch.rs` 的移位快道直接发 `shr r, imm8`），于是这里也
+                // 不能按「只写 dst」去递归计数树 —— 那会把 `(int)7.9`、`offsetof(...)`
+                // 这类常量计数误判成「写了别的号」。判据与快道逐条同口径：范围同
+                // `0..=63`、副作用同 `!expr_has_side_effects`。
+                if matches!(op, BinOp::Shl | BinOp::Shr) {
+                    if !Self::shift_count_imm(rr.as_ref()) {
+                        return Some(format!("{tag} 的计数不是 0..=63 的常量（要 %cl）"));
+                    }
+                    if !Self::expr_has_side_effects(rr) {
+                        return Self::rhs_stage_why(l).map(|w| format!("{tag}.l → {w}"));
+                    }
+                }
                 // 乘法则要求有一边是常量：本后端除 `imul r,r,imm` 外还走 `rax` 累加器路径。
-                let mul_ok = *op != BinOp::Mul
-                    || matches!(l.as_ref(), Expr::Int { .. })
-                    || matches!(rr.as_ref(), Expr::Int { .. });
+                if *op == BinOp::Mul
+                    && !Self::folds_to_imm_int(l.as_ref())
+                    && !Self::folds_to_imm_int(rr.as_ref())
+                {
+                    return Some("Mul 两侧都不是字面量".to_string());
+                }
                 // 指针算术的一侧必须是指针、另一侧是标量。
-                let ptr_ok = !matches!(r.ty(), Type::Ptr(_))
-                    || (Self::stage_scalar_ty(&rr.ty()) || Self::stage_scalar_ty(&l.ty()));
+                if matches!(r.ty(), Type::Ptr(_))
+                    && !(Self::stage_scalar_ty(&rr.ty()) || Self::stage_scalar_ty(&l.ty()))
+                {
+                    return Some(format!(
+                        "{tag} 的指针侧/标量侧类型不对 ({:?}, {:?})",
+                        l.ty(),
+                        rr.ty()
+                    ));
+                }
                 // **指针相减（`p - q`）不是「只写 dst」**：元素大小 > 1 时它要把字节差
                 // 搬进 `rax:rdx` 走 `idiv`，除完再搬回 dst（见 `binop` 尾部的 `is_ptr_sub`
                 // 那一块，`dst != 0` 时就先 `mov rax, dst`）。放进白名单等于允许右值踩掉
@@ -338,15 +486,14 @@ impl Codegen {
                     && matches!(l.ty(), Type::Ptr(_))
                     && matches!(rr.ty(), Type::Ptr(_))
                 {
-                    return false;
+                    return Some("指针相减（走 rax:rdx/idiv）".to_string());
                 }
-                count_ok
-                    && mul_ok
-                    && ptr_ok
-                    && Self::rhs_only_writes_stage(l)
-                    && Self::rhs_only_writes_stage(rr)
+                if let Some(w) = Self::rhs_stage_why(l) {
+                    return Some(format!("{tag}.l → {w}"));
+                }
+                Self::rhs_stage_why(rr).map(|w| format!("{tag}.r → {w}"))
             },
-            _ => false,
+            _ => Some(format!("未列入白名单的形态 {:?}", std::mem::discriminant(r))),
         }
     }
 
@@ -944,6 +1091,56 @@ impl Codegen {
                     if hint_dead && Self::truth_test_emittable(&args[0].ty()) {
                         self.gen_cond_jump_to(&args[0], target, jump_if_true);
                         return;
+                    }
+                }
+            }
+        }
+        // 帧驻留标量局部：`cmp $0, disp(%r13)` 直生 flags，跳过
+        // `mov disp(%r13),%rax` + `test %rax,%rax` 两条。ZF 口径与旧路径一致
+        // （窄类型按声明宽度取低 1/2/4 字节，零测试与符号/零扩展后相同）。
+        // 家在寄存器里的名字不碰：`test reg,reg` 不是本切片的收益点，且
+        // `home_for` 的 call 窗口覆盖（Spill）走同一帧偏移分支，语义不变。
+        if Self::mem_truth_enabled() {
+            if let Expr::Ident { name, ty, .. } = cond {
+                // 全局/嵌套捕获的名字不走 `home_for`（后者会把它们误登记成帧槽，
+                // E1134 就是这么来的）；它们仍走原来的「求值到 rax → test」。
+                let local_scalar = !self.is_global_not_local(&name.name)
+                    && !(self.current_func_is_nested
+                        && self.upvar_offsets.contains_key(name.name.as_str()));
+                if local_scalar
+                    && Self::truth_test_emittable(ty)
+                    && (Self::is_integer_type(ty) || matches!(ty, crate::ast::Type::Ptr(_)))
+                {
+                    let off = match self.home_for(&name.name) {
+                        crate::location::Location::Stack(o)
+                            if o != crate::location::STACK_BACKEND_ASSIGNED =>
+                        {
+                            Some(o)
+                        },
+                        crate::location::Location::Spill(slot) => {
+                            Some(self.frame_layout.spill_off(slot))
+                        },
+                        _ => None,
+                    };
+                    if let Some(off) = off {
+                        use crate::codegen::shared::asm_operand::Width;
+                        let width = match ty.size() {
+                            1 => Some(Width::B8),
+                            2 => Some(Width::B16),
+                            4 => Some(Width::B32),
+                            8 => Some(Width::B64),
+                            _ => None,
+                        };
+                        if let Some(width) = width {
+                            self.emit_insn(&Insn::cmp_mem_imm(width, 13, off as i32, 0));
+                            self.emit_cond_jump(
+                                target,
+                                Some(crate::codegen::x86_64::opcode::CondCode::Ne),
+                                ty,
+                                jump_if_true,
+                            );
+                            return;
+                        }
                     }
                 }
             }

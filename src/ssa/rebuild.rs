@@ -145,6 +145,131 @@ fn account_cycle_expansion(header: &str) -> usize {
     peak
 }
 
+/// 平面重建后的标号都带 `label.` 前缀；把保留声明/表达式里的 `&&源label`
+/// 与显式 `goto 源label` 同步改到那个名字。只对已存在的 label BB 改名，
+/// 避免影响恰好同名的全局变量/普通标识符。
+fn rewrite_source_labels(items: &mut [BlockItem]) {
+    fn expr(e: &mut Expr) {
+        match e {
+            Expr::LabelAddr { label, .. } => {
+                label.name = crate::ssa::build::label_bb_name(&label.name).into();
+            },
+            Expr::Comma { l, r, .. } | Expr::Binop { l, r, .. } => {
+                expr(l);
+                expr(r);
+            },
+            Expr::Unary { e, .. }
+            | Expr::Cast { e, .. }
+            | Expr::SizeofExpr { e, .. }
+            | Expr::AddrOf { e, .. }
+            | Expr::Deref { e, .. } => expr(e),
+            Expr::Index { arr, idx, .. } => {
+                expr(arr);
+                expr(idx);
+            },
+            Expr::Member { expr: e, .. } => expr(e),
+            Expr::Assign { l, r, .. } => {
+                expr(l);
+                expr(r);
+            },
+            Expr::Call { callee, args, .. } => {
+                expr(callee);
+                for a in args {
+                    expr(a);
+                }
+            },
+            Expr::Cond {
+                cond, then_, else_, ..
+            } => {
+                expr(cond);
+                expr(then_);
+                expr(else_);
+            },
+            Expr::InitList { inits, .. } | Expr::CompoundLit { inits, .. } => {
+                for i in inits {
+                    match i {
+                        crate::ast::InitItem::Expr(e) => expr(e),
+                        crate::ast::InitItem::Designated { value, .. } => expr(value),
+                    }
+                }
+            },
+            Expr::StmtExpr { block, .. } => {
+                for i in &mut block.items {
+                    item(i);
+                }
+            },
+            _ => {},
+        }
+    }
+    fn stmt(s: &mut Stmt) {
+        match s {
+            Stmt::GotoIndirect { expr: e, .. } => expr(e),
+            Stmt::Return { val: Some(e), .. } => expr(e),
+            Stmt::Expr { e, .. } => expr(e),
+            Stmt::If {
+                cond, then_, else_, ..
+            } => {
+                expr(cond);
+                stmt(then_);
+                if let Some(e) = else_ {
+                    stmt(e);
+                }
+            },
+            Stmt::While { cond, body, .. } | Stmt::Do { cond, body, .. } => {
+                expr(cond);
+                stmt(body);
+            },
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+                ..
+            } => {
+                if let Some(i) = init {
+                    stmt(i);
+                }
+                if let Some(c) = cond {
+                    expr(c);
+                }
+                if let Some(s) = step {
+                    expr(s);
+                }
+                stmt(body);
+            },
+            Stmt::Label { stmt: s, .. } => stmt(s),
+            Stmt::Switch {
+                expr: e, prelude, ..
+            } => {
+                expr(e);
+                for i in prelude {
+                    item(i);
+                }
+            },
+            Stmt::Block { b, .. } => {
+                for i in &mut b.items {
+                    item(i);
+                }
+            },
+            _ => {},
+        }
+    }
+    fn item(i: &mut BlockItem) {
+        match i {
+            BlockItem::Stmt(s) => stmt(s),
+            BlockItem::Decl(Decl::Var(v)) => {
+                if let Some(init) = &mut v.init {
+                    expr(init);
+                }
+            },
+            _ => {},
+        }
+    }
+    for i in items {
+        item(i);
+    }
+}
+
 /// 把 SSA Function 重建为 AST Block (codegen 仍走 AST 路径)。
 ///
 /// 策略:
@@ -386,6 +511,16 @@ pub fn rebuild_block(func: &Function) -> Block {
     if flat {
         // 平面化已经发射了**所有**块 (含回入点标签)，不需要 EH 尾巴补发。
         rebuild_flat(func, &mut cx, &mut items);
+        // 平面化给每个源 label 发 `label.<源名>`。计算跳转的静态表里的 `&&label`
+        // 与显式 `goto label` 还带着源名，必须同步改到新名字 —— 否则 tail jump
+        // 会跳到一个不存在的标号（实测所有 computed-goto 样例在 -O1+ 直接 SIGSEGV）。
+        if func
+            .blocks
+            .keys()
+            .any(|n| crate::ssa::build::source_label_of(n).is_some())
+        {
+            rewrite_source_labels(&mut items);
+        }
     } else {
         rebuild_bb(&entry, &mut cx, &mut items, None, None);
         // C++ 零成本异常: 落地垫区不属于正常 CFG (只由 unwinder 按地址区间进入),
@@ -1861,10 +1996,13 @@ fn rebuild_flat(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut Vec<BlockIte
                 emit_phi_copies(func, subst, cx.env, &name, t, &mut items);
                 items.push(BlockItem::Stmt(mk_goto(t)));
             },
-            // `Dispatch` 只由 `goto *expr` 产生；含 computed goto 的函数在
-            // analysis-only 闸门处就绕过了 SSA→AST 重建，这里到不了。
-            Terminator::Dispatch { .. } => {
-                debug_assert!(false, "Dispatch 不应进入 SSA→AST 重建（analysis-only 闸门失效）");
+            // computed goto 的目标集合是全部 label BB，只能线性直译：
+            // 目标表达式原样发回 `goto *expr`，运行期由后端跳到对应 label。
+            Terminator::Dispatch { target, .. } => {
+                items.push(BlockItem::Stmt(Stmt::GotoIndirect {
+                    expr: Box::new(resolve_operand(target, cx.env, subst, func)),
+                    span: func.span.clone(),
+                }));
             },
             Terminator::Branch { cond, t, f } => {
                 let cond_e = resolve_operand(cond, cx.env, subst, func);
@@ -2124,7 +2262,7 @@ fn can_reach_block(start: &str, target: &str, func: &Function) -> bool {
             Terminator::SwitchTable {
                 targets, default, ..
             } => targets.iter().any(|s| push(s)) || push(default),
-            Terminator::Dispatch { targets } => targets.iter().any(|s| push(s)),
+            Terminator::Dispatch { targets, .. } => targets.iter().any(|s| push(s)),
             Terminator::Ret { .. } | Terminator::Unreachable => false,
         };
         if hit {
@@ -2306,7 +2444,7 @@ fn reachable_blocks(start: &str, func: &Function) -> HashSet<String> {
                 }
                 push(default);
             },
-            Terminator::Dispatch { targets } => {
+            Terminator::Dispatch { targets, .. } => {
                 for s in targets {
                     push(s);
                 }
@@ -2409,7 +2547,7 @@ fn side_only_exits(
                     }
                 }
             },
-            Terminator::Dispatch { targets } => {
+            Terminator::Dispatch { targets, .. } => {
                 for s in targets {
                     if seen.insert(s.clone()) {
                         stack.push(s.clone());

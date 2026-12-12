@@ -749,6 +749,57 @@ impl X86_64Opcode {
                 dst,
                 src,
             } => {
+                // 形态分支 A0: (Mem, Imm) 的 CMP —— 帧驻留局部的真值测试。
+                // `cmp $0, disp(%r13)` = 80/81/83 /7 + ModRM.r/m=mem；
+                // 只有 CMP 有 mem←imm 编码（TEST 没有），也只接受无 index/seg
+                // 的 [base+disp]，不在这里复刻完整寻址模式。
+                // ModRM/disp 与 gas.rs::modrm_disp_bytes 同一口径（r13/rbp
+                // 在 disp==0 时仍带 disp8），避免字节与 -S 文本各算一套。
+                if let (Operand::Mem(mem), Operand::Imm(imm)) = (dst, src) {
+                    if !matches!(op, AluOp::Cmp) || mem.index.is_some() || mem.seg.is_some() {
+                        return None;
+                    }
+                    let base = mem.base?;
+                    // rm=4 需要 SIB 字节，本分支只服务帧指针（rm=5）这种
+                    // [base+disp] 形态；其余交给调用方走更一般的编码路径。
+                    if base & 7 == 4 {
+                        return None;
+                    }
+                    use crate::codegen::x86_64::emit::gas::modrm_disp_bytes;
+                    let (modrm, disp_bytes) = modrm_disp_bytes(7, base, mem.disp as i64);
+                    let mut rex: u8 = 0x40;
+                    if matches!(width, Width::B64) {
+                        rex |= 0x08; // REX.W
+                    }
+                    if base >= 8 {
+                        rex |= 0x01; // REX.B
+                    }
+                    let need_rex = matches!(width, Width::B64) || base >= 8;
+                    let (opcode, imm_bytes): (u8, Vec<u8>) = match width {
+                        Width::B8 => (0x80, vec![*imm as i8 as u8]),
+                        Width::B16 => (0x81, (*imm as i16).to_le_bytes().to_vec()),
+                        Width::B32 | Width::B64 => {
+                            if let Ok(v) = i8::try_from(*imm) {
+                                (0x83, vec![v as u8])
+                            } else {
+                                (0x81, (*imm as i32).to_le_bytes().to_vec())
+                            }
+                        },
+                        _ => return None,
+                    };
+                    let mut out = Vec::with_capacity(8);
+                    if matches!(width, Width::B16) {
+                        out.push(0x66);
+                    }
+                    if need_rex {
+                        out.push(rex);
+                    }
+                    out.push(opcode);
+                    out.push(modrm);
+                    out.extend_from_slice(&disp_bytes);
+                    out.extend_from_slice(&imm_bytes);
+                    return Some(out);
+                }
                 //   需要 ah/ch/dh/bh 的调用方必须走 Raw.
                 // 形态分支 A: (Add|Sub, B64, Rsp=Reg(4), Imm).
                 // 手写约定: 所有 emit_sub_rsp / emit_add_rsp 走 0x81 / id (imm32 LE),

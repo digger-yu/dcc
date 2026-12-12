@@ -322,9 +322,13 @@ pub enum Terminator {
     /// 塞 `succs`：后继集合是活性/支配/支配边界的输入，`term_succs` 只认终结符，
     /// 手塞的缓存会在下一次 `refresh_cfg` 被抹掉，而「没有后继」会让每个 label
     /// 入值被当成「来自入口」—— 分析结论会静默偏保守或偏乐观。
-    /// 与 `SwitchTable` 的区别：没有 idx 操作数、没有值域，目标不可静态挑选，
-    /// 所以任何 pass 都不能把它折成单边。
-    Dispatch { targets: Vec<String> },
+    /// 与 `SwitchTable` 的区别：不能按值域静态挑选单边。运行期目标表达式
+    /// 仍是真操作数：DCE/常量折叠/活性/位置表必须看得见它，非结构化通道
+    /// 重建时也要把它原样发回 `goto *expr`。
+    Dispatch {
+        target: Operand,
+        targets: Vec<String>,
+    },
     /// 不可达
     Unreachable,
 }
@@ -825,7 +829,8 @@ pub(crate) fn rename_term_uses(t: &mut Terminator, map: &HashMap<String, SsaVar>
         Terminator::Ret { val: None } => {},
         Terminator::Branch { cond, .. } => rename_operand(cond, map),
         Terminator::SwitchTable { idx, .. } => rename_operand(idx, map),
-        Terminator::Jump(..) | Terminator::Unreachable | Terminator::Dispatch { .. } => {},
+        Terminator::Dispatch { target, .. } => rename_operand(target, map),
+        Terminator::Jump(..) | Terminator::Unreachable => {},
     }
 }
 
@@ -1049,12 +1054,10 @@ pub(crate) fn term_operand_ssa_vars(t: &Terminator) -> Vec<SsaVar> {
     };
     match t {
         Terminator::Ret { val: Some(o) } => take(o),
-        Terminator::Ret { val: None }
-        | Terminator::Jump(_)
-        | Terminator::Unreachable
-        | Terminator::Dispatch { .. } => {},
+        Terminator::Ret { val: None } | Terminator::Jump(_) | Terminator::Unreachable => {},
         Terminator::Branch { cond, .. } => take(cond),
         Terminator::SwitchTable { idx, .. } => take(idx),
+        Terminator::Dispatch { target, .. } => take(target),
     }
     out
 }

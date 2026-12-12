@@ -6,6 +6,8 @@
 
 use crate::ast::QualifierFlags;
 use crate::ast::*;
+#[allow(unused_imports)]
+use crate::ast::{Block, BlockItem, Decl, InitItem, Stmt};
 use std::collections::HashMap;
 
 /// 单个 static local 的完整信息 (分析 pass 输出).
@@ -146,6 +148,64 @@ impl StaticLocalMap {
             .is_some_and(|names| names.iter().any(|n| n == source_name))
     }
 
+    /// SSA 非结构化通道 linear rebuild 会重写 label 名；把重建后体里同名 static local
+    /// 的初始化式换进来，后端预注册才能拿到 `&&label.*` 并重定位到真实 label。
+    pub fn replace_static_init_from_body(&mut self, func_name: &str, body: &Block) {
+        fn visit(items: &[BlockItem], map: &mut StaticLocalMap, func_name: &str) {
+            for item in items {
+                match item {
+                    BlockItem::Decl(Decl::Var(v)) if v.is_static => {
+                        let Some(old) = map
+                            .rename_map
+                            .get(func_name)
+                            .and_then(|entries| {
+                                entries
+                                    .iter()
+                                    .rev()
+                                    .find(|(src, _)| src == v.name.name.as_str())
+                            })
+                            .and_then(|(_, mangled)| map.by_mangled.get_mut(mangled.as_str()))
+                        else {
+                            continue;
+                        };
+                        old.init = v.init.clone();
+                    },
+                    BlockItem::Stmt(s) => visit_stmt(s, map, func_name),
+                    _ => {},
+                }
+            }
+        }
+        fn visit_stmt(s: &Stmt, map: &mut StaticLocalMap, func_name: &str) {
+            match s {
+                Stmt::Block { b, .. } => visit(&b.items, map, func_name),
+                Stmt::Label { stmt, .. } => visit_stmt(stmt, map, func_name),
+                Stmt::If { then_, else_, .. } => {
+                    visit_stmt(then_, map, func_name);
+                    if let Some(e) = else_ {
+                        visit_stmt(e, map, func_name);
+                    }
+                },
+                Stmt::While { body, .. } | Stmt::Do { body, .. } | Stmt::For { body, .. } => {
+                    visit_stmt(body, map, func_name)
+                },
+                Stmt::Switch { cases, prelude, .. } => {
+                    visit(prelude, map, func_name);
+                    for c in cases {
+                        visit(&c.body.items, map, func_name);
+                    }
+                },
+                Stmt::Expr {
+                    e: Expr::StmtExpr { block, .. },
+                    ..
+                } => {
+                    visit(&block.items, map, func_name);
+                },
+                _ => {},
+            }
+        }
+        visit(&body.items, self, func_name);
+    }
+
     /// 获取某函数的所有 static local 信息.
     pub fn func_static_locals(&self, func_name: &str) -> &[StaticLocalInfo] {
         self.by_function
@@ -206,6 +266,53 @@ pub fn analyze_static_locals(prog: &Program) -> StaticLocalMap {
         }
     }
     map
+}
+
+/// 把当前 AST 里 static local 的初始化式同步进已建好的表。
+///
+/// SSA 非结构化通道重建会重写 label 名（`L0` → `label.L0`），而
+/// `analyze_static_locals` 在优化前跑，表里的 `&&label` 仍是旧名：数据节
+/// 的重定位于是落到不存在的 `.Ll_<func>_.L0`。这里按源码名把重建后的
+/// 初始化式换回去；函数体没变时逐字相同，产物零变化。
+pub fn refresh_static_inits(map: &mut StaticLocalMap, prog: &Program) {
+    fn body_has_rebuilt_label(items: &[BlockItem]) -> bool {
+        fn expr_has(e: &Expr) -> bool {
+            match e {
+                Expr::LabelAddr { label, .. } => label.name.starts_with("label."),
+                Expr::InitList { inits, .. } | Expr::CompoundLit { inits, .. } => {
+                    inits.iter().any(|i| match i {
+                        InitItem::Expr(e) => expr_has(e),
+                        InitItem::Designated { value, .. } => expr_has(value),
+                    })
+                },
+                _ => false,
+            }
+        }
+        items.iter().any(|i| match i {
+            BlockItem::Decl(Decl::Var(v)) => v.init.as_ref().is_some_and(expr_has),
+            BlockItem::Stmt(Stmt::Block { b, .. }) => body_has_rebuilt_label(&b.items),
+            BlockItem::Stmt(Stmt::Label { stmt, .. }) => {
+                if let Stmt::Block { b, .. } = stmt.as_ref() {
+                    body_has_rebuilt_label(&b.items)
+                } else {
+                    false
+                }
+            },
+            _ => false,
+        })
+    }
+
+    for decl in &prog.decls {
+        if let Decl::Func(f) = decl {
+            if let Some(body) = &f.body {
+                // 只有 NUA 重建重写过 label 的函数才需要刷新初始化式；其余函数
+                // 原封不动地复制一遍会改动 data 段布局（实测 sqlite3.o 关臂不等价）。
+                if body_has_rebuilt_label(&body.items) {
+                    map.replace_static_init_from_body(&f.name.name, body);
+                }
+            }
+        }
+    }
 }
 
 /// 递归扫描块中的声明和语句, 收集 static local.

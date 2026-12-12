@@ -922,15 +922,61 @@ fn undefined_read_in_loop(
     best
 }
 
+/// `DCC_LABEL_PHI_STRICT`（默认开）：label 汇合点的 phi 用**严格口径**。
+///
+/// 严格口径与旧口径差三处，每一处都会改变产物：
+///   * **判据**：旧口径只看**第一个**前驱定义的变量（`first_vars`），第一个前驱
+///     没定义某个基名时整族漏掉；严格口径看**所有前驱定义的并集**，并且用
+///     支配链回溯补上前驱自己没定义的那些入边。
+///   * **版本号**：旧口径取「前驱里的最大版本 + 1」，两个 label 各自建 phi 时
+///     可能撞名；严格口径取「函数全局最大版本 + 1」并逐个递增。
+///   * **改名作用域**：旧口径没有改名（label BB 内的读仍指向被 phi 取代的旧
+///     版本）；严格口径按**支配关系**逐 label BB 改名，作用域是该 label BB
+///     支配的块集合。
+///
+/// `=0` 逐字回到改动前的实现（`insert_label_phis_legacy`），用于 A/B 与
+/// 「关掉新行为 ⇒ 产物逐字节回到基线」的回滚臂。
+fn label_phi_strict_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("DCC_LABEL_PHI_STRICT")
+            .map(|s| s != "0")
+            .unwrap_or(true)
+    })
+}
+
 /// 在 label BB 入口插入 phi 节点.
 ///
 /// 当 goto 跳转到 label 时，变量版本可能与 label 正常入口不同.
 /// 为每个被 goto 跨越的变量插入 phi 节点合并不同版本.
+///
+/// **严格口径**（`DCC_LABEL_PHI_STRICT` 默认开）的三条不变式：
+///   * 判据看**所有前驱**（含支配链回溯），不漏「第一个前驱没定义」的基名；
+///   * phi dest 的版本取全局最大 + 1，两处 phi 不会撞名；
+///   * 改名按**支配关系**逐 label BB 进行，作用域是该 label 支配的块集合。
+///
+/// 旧口径的判据、版本号与「不改名」都留在 [`insert_label_phis_legacy`]，
+/// `=0` 时逐字回到它。
 pub(super) fn insert_label_phis(
     func: &mut Function,
     label_bbs: &HashMap<String, String>,
-    _label_var_snapshots: &HashMap<String, HashMap<String, SsaVar>>,
+    label_var_snapshots: &HashMap<String, HashMap<String, SsaVar>>,
 ) {
+    if !label_phi_strict_enabled() {
+        return insert_label_phis_legacy(func, label_bbs);
+    }
+    insert_label_phis_strict(func, label_bbs, label_var_snapshots);
+}
+
+/// 改动前的 label phi 插入：逐字保留旧实现（`=0` 回滚臂用）。
+///
+/// 旧口径的三条性质都是「已知不完整」，但它们**就是**基线产物：回滚臂要求
+/// 关掉新行为后产物逐字节回到改动前，所以这里不能顺手修任何一处。
+///   * 判据只看第一个前驱定义的变量（`first_vars`）—— 第一个前驱没定义的
+///     基名整族漏掉；
+///   * 版本号取「前驱里的最大版本 + 1」—— 两个 label 各自建 phi 时可能撞名；
+///   * **不改名** —— label BB 里的读仍指向被 phi 取代的旧版本。
+fn insert_label_phis_legacy(func: &mut Function, label_bbs: &HashMap<String, String>) {
     if label_bbs.is_empty() {
         return;
     }
@@ -1030,6 +1076,481 @@ pub(super) fn insert_label_phis(
                         dest: phi_dest,
                         incoming,
                     });
+                }
+            }
+        }
+    }
+}
+
+/// 严格口径的 label phi 插入（`DCC_LABEL_PHI_STRICT` 默认开）。
+///
+/// **改名的作用域是「按支配关系逐个 label BB」**，不是「全局一张表打所有 label BB」。
+/// 后者有两个洞:
+///   * 两个 label BB 对**同一个基名**各自建 phi 时，全局表里后写的那个 dest 覆盖
+///     前一个，于是前一个 label 里的读被改成**另一个** label 的 phi dest —— 读到的
+///     是别的汇合点的合并值。
+///   * 改名只落在 label BB 自身，而 phi 的效力覆盖它**支配**的所有后继块：那些块里
+///     记的旧版本名已经被 phi 取代，不改就读到被取代的版本。
+/// 正确的口径: 一个块里的读只受**它自己 + 它所有支配祖先**上的 phi 影响。所以
+/// 这里按支配深度从浅到深逐个处理，每个 label BB 只用**自己那张表**改**自己支配的
+/// 块集合**；多级 phi 的链式替换由「浅的先改」自然级联（浅层把 `x.3` 改成 `x.4`，
+/// 深层再把 `x.4` 改成 `x.5`）。
+fn insert_label_phis_strict(
+    func: &mut Function,
+    label_bbs: &HashMap<String, String>,
+    _label_var_snapshots: &HashMap<String, HashMap<String, SsaVar>>,
+) {
+    if label_bbs.is_empty() {
+        return;
+    }
+    // 支配树在这里就要用：入边的补全（沿支配链回溯版本）与改名的作用域
+    // （按支配关系划定）都靠它。插入 phi 不改 CFG，所以这份支配关系在
+    // 后面仍然有效。
+    let doms = crate::ssa::dominators(func);
+    // 对每个 label BB，检查是否有多个前驱且前驱的变量版本不同
+    // 先把待处理 BB 按名字排序: 不同 label 彼此独立, 但显式定序可防未来改成
+    // 全局副作用型逻辑时重新引入 HashMap 迭代序泄漏。
+    let mut label_bbs_sorted: Vec<&String> = label_bbs.values().collect();
+    label_bbs_sorted.sort();
+    // 每个 label BB **自己**的改名表（被取代的版本名 → 该 BB 的 phi dest）。
+    let mut own_renames: HashMap<String, HashMap<String, SsaVar>> = HashMap::new();
+    // 全局每个基名的最大版本号: phi dest 必须取它 +1，否则 phi dest 的名字可能
+    // 与函数里**别处**已有的定义同名（改名将两个不同定义合并成一个 → SSA 崩）。
+    let mut max_version_by_base: HashMap<String, u32> = HashMap::new();
+    for bb in func.blocks.values() {
+        for inst in &bb.insts {
+            if let Some(d) = &inst.dest {
+                let e = max_version_by_base.entry(d.base.clone()).or_insert(0);
+                *e = (*e).max(d.version);
+            }
+        }
+        for phi in &bb.phis {
+            let e = max_version_by_base
+                .entry(phi.dest.base.clone())
+                .or_insert(0);
+            *e = (*e).max(phi.dest.version);
+        }
+    }
+    for bb_name in label_bbs_sorted {
+        let bb = match func.blocks.get(bb_name) {
+            Some(b) => b,
+            None => continue,
+        };
+        if bb.preds.len() <= 1 {
+            continue; // 只有一个前驱，不需要 phi
+        }
+        // 收集每个前驱 BB 最后定义的变量版本
+        let mut pred_vars: Vec<(String, HashMap<String, SsaVar>)> = Vec::new();
+        for pred_name in &bb.preds {
+            let pred_bb = match func.blocks.get(pred_name) {
+                Some(b) => b,
+                None => continue,
+            };
+            let mut vars: HashMap<String, SsaVar> = HashMap::new();
+            // 块内的定义序：phi 先于指令，指令里后定义的覆盖先定义的。
+            for phi in &pred_bb.phis {
+                vars.insert(phi.dest.base.clone(), phi.dest.clone());
+            }
+            for inst in &pred_bb.insts {
+                if let Some(d) = &inst.dest {
+                    vars.insert(d.base.clone(), d.clone());
+                }
+            }
+            pred_vars.push((pred_name.clone(), vars));
+        }
+        if pred_vars.len() < 2 {
+            continue;
+        }
+        // 找出「在不同前驱里版本不同」的变量。
+        //
+        // 判据必须看**所有前驱定义的并集**，不能只看第一个前驱：第一个前驱没定义
+        // 某个基名时（例如 `if (x) goto L1;` 那一支上该变量没被赋值），那个基名
+        // 在别的前驱里有不同版本 —— 它在这个汇合点上的值同样取决于走了哪条路，
+        // 一样需要 phi。只看第一个前驱会把这一族整个漏掉：活动分析于是把旧版本
+        // 当成在 label 处仍然活着，家分配读到的是一个「从未在此赋值」的版本。
+        let mut all_bases: Vec<String> = Vec::new();
+        for (_, vars) in &pred_vars {
+            for base in vars.keys() {
+                if !all_bases.contains(base) {
+                    all_bases.push(base.clone());
+                }
+            }
+        }
+        // all_bases 的收集序取决于 HashMap 的迭代序，必须排序 —— 否则 phi 在 BB
+        // 内的排列序会随进程随机种子变化（产物不可复现）。
+        all_bases.sort();
+        let mut needs_phi: Vec<String> = Vec::new();
+        for base in &all_bases {
+            // 该基名在**每条入边**上的版本（回溯支配链补上前驱自己没定义的那些）。
+            // 只有一个版本 ⇒ 各路一致 ⇒ 不需要 phi。
+            let mut versions: Vec<String> = pred_vars
+                .iter()
+                .filter_map(|(pred_name, _)| version_at(&doms, func, pred_name, base))
+                .map(|v| v.name())
+                .collect();
+            versions.sort();
+            versions.dedup();
+            if versions.len() < 2 {
+                continue;
+            }
+            needs_phi.push(base.clone());
+        }
+        // 为需要 phi 的变量插入 phi 节点
+        if !needs_phi.is_empty() {
+            // 先在**只读**视图下把每个 phi 算出来（入边的补全要沿支配链回溯，
+            // 那一步需要读整个 func），再一次性写进去 —— 可变借用与只读借用
+            // 不能同时持有。
+            let mut new_phis: Vec<(SsaVar, Vec<(SsaVar, String)>)> = Vec::new();
+            for base in &needs_phi {
+                // phi 目标版本：全局最大版本 + 1（不是「前驱里的最大版本 + 1」——
+                // 后者可能与本函数别处的定义重名，见 max_version_by_base 的说明）。
+                let max_version = max_version_by_base.get(base.as_str()).copied().unwrap_or(0);
+                let ty = pred_vars
+                    .iter()
+                    .filter_map(|(_, vars)| vars.get(base))
+                    .next()
+                    .map(|v| v.ty.clone())
+                    .unwrap_or(Type::Int);
+                let span = pred_vars
+                    .iter()
+                    .filter_map(|(_, vars)| vars.get(base))
+                    .next()
+                    .map(|v| v.span.clone())
+                    .unwrap_or_else(|| func.span.clone());
+                let phi_dest = SsaVar {
+                    base: base.clone(),
+                    version: max_version + 1,
+                    ty,
+                    span,
+                };
+                let incoming: Vec<(SsaVar, String)> = pred_vars
+                    .iter()
+                    .filter_map(|(pred_name, vars)| {
+                        // 前驱自己没定义这个基名时，沿**支配链**回溯到最近的那个
+                        // 定义 —— 那一支上这个值仍然是活的（只是定义在前面的块里）。
+                        // 只收「前驱自己有定义」的那些会让 phi 少一条入边：合并值
+                        // 在缺的那条路上根本没被算进去，重建后读到的是错的版本。
+                        vars.get(base)
+                            .cloned()
+                            .or_else(|| version_at(&doms, func, pred_name, base))
+                            .map(|v| (v, pred_name.clone()))
+                    })
+                    .collect();
+                if incoming.len() >= 2 {
+                    // 版本号要**接着往下发**：本函数里两个 label 各自对同一基名建
+                    // phi 时，若都用「函数开头那个全局最大值 +1」，两个 dest 会
+                    // 同名 —— 两个不同的定义共用一个名字，改名阶段就会把一条
+                    // 指向另一个定义的引用改过来。
+                    let e = max_version_by_base.entry(base.clone()).or_insert(0);
+                    *e = (*e).max(phi_dest.version);
+                    new_phis.push((phi_dest, incoming));
+                }
+            }
+            if !new_phis.is_empty() {
+                let bb = match func.blocks.get_mut(bb_name) {
+                    Some(b) => b,
+                    None => continue,
+                };
+                let mut local: HashMap<String, SsaVar> = HashMap::new();
+                for (phi_dest, incoming) in new_phis {
+                    // phi 之后 label BB 内（及其支配的后继块里）的读必须通过 phi dest
+                    // 取合并值；否则活动/家分析会把旧版本当成还活着，线性直译后的
+                    // AST 也会读到一个从未被赋值的版本。与循环 phi 的改名同源：
+                    // 映射的键是定义名本身，rename_uses_in 不改 dest，只改引用。
+                    for (v, _) in &incoming {
+                        local.insert(v.name(), phi_dest.clone());
+                    }
+                    bb.phis.push(Phi {
+                        dest: phi_dest,
+                        incoming,
+                    });
+                }
+                if !local.is_empty() {
+                    own_renames.insert(bb_name.clone(), local);
+                }
+            }
+        }
+    }
+    if own_renames.is_empty() {
+        return;
+    }
+    // 按支配深度从浅到深逐个应用：浅层先把旧版本名换成浅层 phi 的 dest，深层再把
+    // 那个 dest 换成自己的 dest —— 多级 phi 的链式替换由此级联，不需要把祖先的
+    // 表累积进后代的表（那样反而会让后代表里的键被祖先的 dest 覆盖）。
+    let mut order: Vec<(&String, usize)> = own_renames
+        .keys()
+        .map(|k| (k, dom_depth(&doms, k)))
+        .collect();
+    order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+    for (bb_name, _) in &order {
+        let Some(map) = own_renames.get(*bb_name) else {
+            continue;
+        };
+        // 作用域 = 该 label BB 支配的所有块（含它自己）：phi 的效力覆盖整个支配域。
+        let scope: HashSet<String> = func
+            .blocks
+            .keys()
+            .filter(|b| doms.dominates(bb_name, b))
+            .cloned()
+            .collect();
+        rename_uses_in(func, &scope, map);
+    }
+    if std::env::var_os("DCC_LABEL_PHI_STATS").is_some() {
+        eprintln!(
+            "LABELPHI label_bbs={} with_phi={} scopes={:?}",
+            label_bbs.len(),
+            own_renames.len(),
+            order
+                .iter()
+                .map(|(n, d)| ((*n).clone(), *d, own_renames.get(*n).map_or(0, |m| m.len())))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+/// 支配链深度（entry = 0）：沿 `idom` 链向上走到顶的步数。
+fn dom_depth(doms: &crate::ssa::cfg::Dominators, b: &str) -> usize {
+    let mut depth = 0usize;
+    let mut cur = b;
+    // 支配链是有根的（entry 无支配者），步数天然有界；这个上限只是防
+    // 「idom 链意外成环」时把编译挂死，不改变正常输入的取值。
+    while depth < 100_000 {
+        let Some(p) = doms.idom_of(cur) else {
+            break;
+        };
+        depth += 1;
+        cur = p;
+    }
+    depth
+}
+
+/// 在块 `block` 处，基名 `base` 的当前版本。
+///
+/// 块内最后一次定义优先（phi 先于指令，指令里后定义的覆盖先定义的）；
+/// 本块没定义时沿**支配链**往上找第一个定义它的祖先块 —— 那条路上这个值
+/// 一直活着（只是定义在前面的块里）。找不到 ⇒ 这个基名在该处不可用。
+fn version_at(
+    doms: &crate::ssa::cfg::Dominators,
+    func: &Function,
+    block: &str,
+    base: &str,
+) -> Option<SsaVar> {
+    let mut cur = block;
+    let mut guard = 0usize;
+    loop {
+        if let Some(bb) = func.blocks.get(cur) {
+            let mut found: Option<SsaVar> = None;
+            for phi in &bb.phis {
+                if phi.dest.base == base {
+                    found = Some(phi.dest.clone());
+                }
+            }
+            for inst in &bb.insts {
+                if let Some(d) = &inst.dest {
+                    if d.base == base {
+                        found = Some(d.clone());
+                    }
+                }
+            }
+            if let Some(v) = found {
+                return Some(v);
+            }
+        }
+        let p = doms.idom_of(cur)?;
+        cur = p;
+        // 与 `dom_depth` 同理：正常支配链是有根的，这个上限只防成环。
+        guard += 1;
+        if guard > 100_000 {
+            return None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod label_phi_tests {
+    use super::*;
+    use crate::ast::{Decl, FuncDecl};
+    use crate::ssa::ir::{collect_uses_kind, collect_uses_operand};
+
+    /// 从 C 源码里取第 `idx` 个函数并建出 SSA IR。
+    fn build(src: &str, idx: usize) -> Function {
+        let (prog, _) = crate::parser::parse(src.as_bytes(), "t.c");
+        let f: FuncDecl = prog
+            .decls
+            .iter()
+            .filter_map(|d| match d {
+                Decl::Func(f) => Some((**f).clone()),
+                _ => None,
+            })
+            .nth(idx)
+            .expect("应能找到函数");
+        crate::ssa::build_from_func(&f).expect("应能建出 SSA IR")
+    }
+
+    /// 某个块里读到的全部 SSA 名。
+    fn reads_in(bb: &crate::ssa::ir::BasicBlock) -> Vec<String> {
+        let mut v = Vec::new();
+        for inst in &bb.insts {
+            v.extend(collect_uses_kind(&inst.kind));
+        }
+        // 终结符里的操作数同样是「读」。
+        match &bb.term {
+            Terminator::Ret { val: Some(o) } => v.extend(collect_uses_operand(o)),
+            Terminator::Branch { cond, .. } => v.extend(collect_uses_operand(cond)),
+            Terminator::SwitchTable { idx, .. } => v.extend(collect_uses_operand(idx)),
+            Terminator::Dispatch { target, .. } => v.extend(collect_uses_operand(target)),
+            Terminator::Jump(_) | Terminator::Ret { val: None } | Terminator::Unreachable => {},
+        }
+        v
+    }
+
+    /// label BB 的 phi 之后，块内的读**必须**走 phi dest。
+    ///
+    /// 这条不变式是 linear rebuild 能读对值的唯一保证：phi dest 之外的旧版本
+    /// 在该块里已经死了，读它等于读一个从未被赋值的版本（重建后是「用到一个
+    /// 未声明/未赋值的变量」）。旧实现只在 label BB 自身改名，且所有 label 共用
+    /// 一张表 —— 两个 label 对同名变量各自建 phi 时，后者会覆盖前者。
+    #[test]
+    fn label_block_reads_go_through_phi_dest() {
+        let func = build(
+            r#"
+            int f(int x) {
+                int a = 0;
+                if (x) goto L1;
+                a = 1;
+            L1:
+                return a;
+            }
+            "#,
+            0,
+        );
+        let mut checked = 0usize;
+        for bb in func.blocks.values() {
+            for phi in &bb.phis {
+                let base = phi.dest.base.clone();
+                for used in reads_in(bb) {
+                    if used == base || used.starts_with(&format!("{base}.")) {
+                        assert_eq!(
+                            used,
+                            phi.dest.name(),
+                            "块 {} 里对 `{base}` 的读没有走 phi dest",
+                            bb.name
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 0, "这个用例本该建出 phi 并有读通过它");
+    }
+
+    /// 两个 label 对**同名**变量各自建 phi 时，它们必须各自独立。
+    ///
+    /// 全局一张改名表的做法会让后写的 phi dest 覆盖先写的，于是前一个 label
+    /// 里的读被指向**另一个**汇合点的合并值 —— 读到的不是本 label 该读的值。
+    #[test]
+    fn two_labels_with_same_base_keep_independent_phis() {
+        let func = build(
+            r#"
+            int g(int x) {
+                int a = 0;
+                if (x) goto L1;
+                a = 1;
+            L1:
+                if (x > 1) goto L2;
+                a = 2;
+            L2:
+                return a;
+            }
+            "#,
+            0,
+        );
+        // 收集所有对 `a` 建了 phi 的 label BB 及其 dest。
+        let mut dests: Vec<(String, String)> = Vec::new();
+        for bb in func.blocks.values() {
+            for phi in &bb.phis {
+                if phi.dest.base == "a" {
+                    dests.push((bb.name.clone(), phi.dest.name()));
+                }
+            }
+        }
+        assert!(
+            dests.len() >= 2,
+            "这个用例本该有两个 label 各自对 `a` 建 phi，实得 {} 个",
+            dests.len()
+        );
+        // 两个 dest 不能相同（否则就是同一个 phi 被两个 label 共用）。
+        let mut names: Vec<&str> = dests.iter().map(|(_, d)| d.as_str()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), dests.len(), "两个 label 的 phi dest 不能同名");
+        // 每个 label 内的读必须指向**它自己**的 phi dest。
+        for bb in func.blocks.values() {
+            let Some(phi) = bb.phis.iter().find(|p| p.dest.base == "a") else {
+                continue;
+            };
+            for used in reads_in(bb) {
+                if used == "a" || used.starts_with("a.") {
+                    assert_eq!(
+                        used,
+                        phi.dest.name(),
+                        "块 {} 里的读指向了别的 label 的 phi dest",
+                        bb.name
+                    );
+                }
+            }
+        }
+    }
+
+    /// phi dest 的版本号必须避开函数里**别处**已有的定义。
+    ///
+    /// 版本号只在 IR 内部出现（重建回 AST 时一律还原成 base），所以同名不会有
+    /// 编译错误，但会把两个不同定义合并成一个 —— 改名阶段就会把一条指向
+    /// 另一个定义的引用改过来。取「全局最大版本 + 1」才能杜绝这件事。
+    #[test]
+    fn phi_dest_version_does_not_collide_with_existing_definitions() {
+        let func = build(
+            r#"
+            int h(int x) {
+                int a = 0;
+                a = a + 1;
+                a = a + 2;
+                if (x) goto L1;
+                a = a + 3;
+            L1:
+                return a;
+            }
+            "#,
+            0,
+        );
+        // 全函数里每个基名的最大版本
+        let mut max_version: HashMap<String, u32> = HashMap::new();
+        for bb in func.blocks.values() {
+            for inst in &bb.insts {
+                if let Some(d) = &inst.dest {
+                    let e = max_version.entry(d.base.clone()).or_insert(0);
+                    *e = (*e).max(d.version);
+                }
+            }
+        }
+        for bb in func.blocks.values() {
+            for phi in &bb.phis {
+                // phi dest 自己的版本不参与「碰撞」判定（它就是那个新定义），
+                // 但除它之外，同基名的任何定义都不能与它同版本。
+                for other in func.blocks.values() {
+                    for inst in &other.insts {
+                        if let Some(d) = &inst.dest {
+                            if d.base == phi.dest.base && d.version == phi.dest.version {
+                                assert!(
+                                    d.name() != phi.dest.name(),
+                                    "phi dest `{}` 与块 {} 里的定义 `{}` 同名",
+                                    phi.dest.name(),
+                                    other.name,
+                                    d.name()
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }

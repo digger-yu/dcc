@@ -4,8 +4,7 @@ mov %rsp,%r13
 sub $0x20,%rsp
 mov %rbx,-0x8(%r13)
 mov %rdi,%rbx
-mov %rbx,%rax
-movsbq (%rax),%rax
+movsbq (%rbx),%rax
 movsbq %al,%rax
 mov -0x8(%r13),%rbx
 add $0x20,%rsp
@@ -18,8 +17,7 @@ mov %rsp,%r13
 sub $0x20,%rsp
 mov %rbx,-0x8(%r13)
 mov %rdi,%rbx
-mov %rbx,%rax
-movswq (%rax),%rax
+movswq (%rbx),%rax
 movswq %ax,%rax
 mov -0x8(%r13),%rbx
 add $0x20,%rsp
@@ -32,8 +30,7 @@ mov %rsp,%r13
 sub $0x20,%rsp
 mov %rbx,-0x8(%r13)
 mov %rdi,%rbx
-mov %rbx,%rax
-movslq (%rax),%rax
+movslq (%rbx),%rax
 mov -0x8(%r13),%rbx
 add $0x20,%rsp
 pop %r13
@@ -45,8 +42,7 @@ mov %rsp,%r13
 sub $0x20,%rsp
 mov %rbx,-0x8(%r13)
 mov %rdi,%rbx
-mov %rbx,%rax
-mov (%rax),%rax
+mov (%rbx),%rax
 mov -0x8(%r13),%rbx
 add $0x20,%rsp
 pop %r13

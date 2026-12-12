@@ -50,6 +50,13 @@ Legend:
 | `DCC_DEST_STORE` | x86_64 | `p[i]=v` / `p->f=v` 的基址是 callee-saved 家时直接 `mov [home+disp],src`，省掉地址物化与 `%rcx` 中转（默认开） |
 | `DCC_POSTINC_FOLD` | x86_64 | `i++` 的旧值与紧随其后的读合并（默认开） |
 | `DCC_DEAD_CONST_STMT` | x86_64 | 纯常量表达式语句不发字节（默认开） |
+| `DCC_RHS_CONST_CNT` | x86_64 | 移位计数/乘法一侧允许可常量求值但非字面量的表达式（内联副本里的常量 `Binop`、`(int)7.9`），计数须在 `0..=63`；`=0` 逐字节回滚（默认开，§10.7） |
+| `DCC_MEM_TRUTH` | x86_64 | 帧驻留标量的真值测试直接 `cmp $0,disp(%r13)`+jcc，不再 load 到 `%rax` 再 `test`（默认开，`=0` 回滚，§10.8） |
+| `DCC_RHS_SHAPES` | x86_64 | 右值白名单收「无发射的 `(void)常量,expr`」与 ≤8 字节 union 成员（默认开，`=0` 回滚，§10.8） |
+| `DCC_DEST_DEREF` | x86_64 | 解引用按调用方要求的号直接装载（`dst` 可为 `%rax`），不再固定经 `%rax`；默认开后修复全局/捕获名的误帧槽登记与 `%gs:` 段前缀遗漏（§10.8） |
+| `DCC_LABEL_PHI_STRICT` | x86_64 | label 汇合点的 phi 用严格口径：判据看所有前驱（沿支配链回溯补全入边）、版本号取全局最大 +1、改名按支配关系逐 label BB 进行（作用域 = 它支配的块）；`=0` 逐字节回滚（默认开，§10.9.2） |
+| `DCC_LABEL_PHI_STATS` | x86_64 | 打印每个函数的 label BB 数、建了 phi 的 label 数与改名表规模（诊断窗口，不参与判据） |
+| `DCC_REGALLOC_VERSION_CENSUS` | x86_64 | 打印「同基名多版本」与「可分号版本对」的读数（版本级寄存器分配的收益上界；诊断窗口，§10.9.3） |
 | `DCC_TEMP_BUCKET_DUMP` | x86_64 | 打印表达式临时槽的精确偏移，供帧访存分桶 |
 | `DCC_DEFASSIGN_HOME` | x86_64 | 单块内先定义后用的局部变量可进寄存器家；跨块条件初始化仍拒 |
 | `DCC_LOOP_PEEL` | x86_64 | `=1` 时在 `-O3` 剥出 `for (i=0;i<bound;i++)` 首轮（默认关，`+68.7%` 回归见 `docs/arch-perf-refactor-plan.md` §10.2） |

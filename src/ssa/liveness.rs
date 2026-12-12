@@ -137,10 +137,12 @@ fn term_point(t: &Terminator) -> Point {
                 uses.insert(v);
             }
         },
-        Terminator::Ret { val: None }
-        | Terminator::Jump(_)
-        | Terminator::Unreachable
-        | Terminator::Dispatch { .. } => {},
+        Terminator::Ret { val: None } | Terminator::Jump(_) | Terminator::Unreachable => {},
+        Terminator::Dispatch { target, .. } => {
+            for v in operand_vars(target) {
+                uses.insert(v);
+            }
+        },
     }
     Point { uses, def: None }
 }
@@ -670,7 +672,8 @@ fn operand_vars_of_term(t: &Terminator) -> Vec<String> {
     match t {
         Terminator::Ret { val: Some(o) }
         | Terminator::Branch { cond: o, .. }
-        | Terminator::SwitchTable { idx: o, .. } => operand_vars(o),
+        | Terminator::SwitchTable { idx: o, .. }
+        | Terminator::Dispatch { target: o, .. } => operand_vars(o),
         _ => Vec::new(),
     }
 }

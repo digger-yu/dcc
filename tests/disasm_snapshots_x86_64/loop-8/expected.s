@@ -4,8 +4,7 @@ mov %rsp,%r13
 sub $0x30,%rsp
 mov %rdi,-0x20(%r13)
 mov %rsi,-0x28(%r13)
-movslq %edi,%rax
-test %eax,%eax
+cmpl $0x0,-0x20(%r13)
 jne <bar>
 mov %rsi,%rax
 movsd (%rax),%xmm0

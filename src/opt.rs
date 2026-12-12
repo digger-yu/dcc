@@ -1292,10 +1292,10 @@ fn run_ssa_passes(
                 // `DCC_SSA_UNSTRUCT`，默认开）。
                 //
                 // 判据与重建器同源，两条都会让重建沉默地出错，所以只认它们的反面：
-                //   * `Terminator::Dispatch`（`goto *expr`）—— 边在运行期才知道，
-                //     重建器无法枚举，`rebuild` 里对它是 `debug_assert!(false)`；
                 //   * `has_multi_exit_cycle` —— 循环体与续体共享，结构化 AST 表达不了
-                //     （结构化通道本来就因此整函数退出）。
+                //     （结构化通道本来就因此整函数退出）。`Dispatch`（`goto *expr`）
+                //     不再是退出理由：非结构化通道用 `force_flat` 线性直译，终结符
+                //     把目标表达式原样发回 `goto *expr`；结构化重建仍拒绝它。
                 //
                 // 为什么必须换一份 IR：上面那次是按 `analysis_only` 建的，它放松了
                 // 「短路右操作数带副作用」与「三元两侧都执行」两条拒收判据（见
@@ -1305,37 +1305,27 @@ fn run_ssa_passes(
                 if unstructured
                     && crate::ssa::structure::unstructured_rebuild_enabled()
                     && crate::ssa::structure::unstructured_rebuild_only_allows(&f.name.name)
+                    && !crate::ssa::has_multi_exit_cycle(&ssa)
                 {
-                    let has_dispatch = ssa
-                        .blocks
-                        .values()
-                        .any(|b| matches!(b.term, crate::ssa::ir::Terminator::Dispatch { .. }));
-                    if !has_dispatch && !crate::ssa::has_multi_exit_cycle(&ssa) {
-                        if let Some(mut strict) = crate::ssa::build_from_func(f) {
-                            // 预筛读的是 analysis IR；严格通道可能因拒收而改变形状，
-                            // 所以两条门禁在真正要重建的 IR 上再确认一次。
-                            let strict_dispatch = strict.blocks.values().any(|b| {
-                                matches!(b.term, crate::ssa::ir::Terminator::Dispatch { .. })
-                            });
-                            let promotable =
-                                !strict_dispatch && !crate::ssa::has_multi_exit_cycle(&strict);
-                            if promotable {
-                                // 这类函数的块与边是 `goto` 拼出来的：结构化重建要把标签块
-                                // 压回 while/if 树，而「标签块同时是汇合点、前驱里有一条
-                                // `return` 边」的形状会丢块体（实测 `sqlite3Malloc` 的
-                                // `sqlite3_mutex_leave` 消失 ⇒ 死锁）。改走已验证的线性
-                                // CFG 直译：块序、标签与内边拷贝逐块机械展开。
-                                strict.force_flat = true;
-                                if std::env::var_os("DCC_SSA_STRUCT_PROBE").is_some() {
-                                    eprintln!(
-                                        "dcc: ssa-struct fn={} family=rebuildable-promoted-flat blocks={}",
-                                        f.name.name,
-                                        strict.blocks.len()
-                                    );
-                                }
-                                ssa = strict;
-                                unstructured = false;
+                    if let Some(mut strict) = crate::ssa::build_from_func(f) {
+                        // 预筛读的是 analysis IR；严格通道可能因拒收而改变形状，
+                        // 所以两条门禁在真正要重建的 IR 上再确认一次。
+                        if !crate::ssa::has_multi_exit_cycle(&strict) {
+                            // 这类函数的块与边是 `goto` 拼出来的：结构化重建要把标签块
+                            // 压回 while/if 树，而「标签块同时是汇合点、前驱里有一条
+                            // `return` 边」的形状会丢块体（实测 `sqlite3Malloc` 的
+                            // `sqlite3_mutex_leave` 消失 ⇒ 死锁）。改走已验证的线性
+                            // CFG 直译：块序、标签与内边拷贝逐块机械展开。
+                            strict.force_flat = true;
+                            if std::env::var_os("DCC_SSA_STRUCT_PROBE").is_some() {
+                                eprintln!(
+                                    "dcc: ssa-struct fn={} family=rebuildable-promoted-flat blocks={}",
+                                    f.name.name,
+                                    strict.blocks.len()
+                                );
                             }
+                            ssa = strict;
+                            unstructured = false;
                         }
                     }
                 }

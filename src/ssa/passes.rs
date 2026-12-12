@@ -348,6 +348,9 @@ pub fn dead_inst_elim(func: &mut Function) -> bool {
             Terminator::SwitchTable { idx, .. } => {
                 used.extend(operand_uses_op(idx));
             },
+            Terminator::Dispatch { target, .. } => {
+                used.extend(operand_uses_op(target));
+            },
             _ => {},
         }
         for p in &b.phis {
@@ -1515,6 +1518,7 @@ pub fn speculative_execution(func: &mut Function) -> bool {
             Terminator::Ret { val: Some(v) } => need.extend(operand_uses_op(v)),
             Terminator::Branch { cond, .. } => need.extend(operand_uses_op(cond)),
             Terminator::SwitchTable { idx, .. } => need.extend(operand_uses_op(idx)),
+            Terminator::Dispatch { target, .. } => need.extend(operand_uses_op(target)),
             _ => {},
         }
         if need.is_empty() {
@@ -1843,6 +1847,11 @@ pub fn sparse_conditional_constant_propagation(func: &mut Function) -> bool {
                     used.insert(u);
                 }
             },
+            Terminator::Dispatch { target, .. } => {
+                for u in operand_uses_op(target) {
+                    used.insert(u);
+                }
+            },
             _ => {},
         }
         for p in &b.phis {
@@ -2080,6 +2089,18 @@ fn value_range_propagation_with_ranges(
     func: &mut Function,
     return_ranges: Option<&HashMap<String, SsaReturnRange>>,
 ) -> bool {
+    // computed goto 的后继集合在运行期才挑，VRP 的回边/归纳变量判据
+    // 建立在可约 CFG 上：把全部 label BB 当散边会把环回事实抹掉，
+    // 于是 `goto *tab[i]` 的 `i<4` 被误证恒真、循环出口整条折掉
+    // （实测 `main` 里这种形状产物死循环/跳错）。这类函数整体跳过 VRP，
+    // 与 `regalloc` 的 `shared_slots` 同口径（analysis-only 通道不重建，无副作用）。
+    if func
+        .blocks
+        .values()
+        .any(|b| matches!(b.term, Terminator::Dispatch { .. }))
+    {
+        return false;
+    }
     let defs = collect_defs(func);
     let ty_map = build_ssa_type_map(func);
     let var_table = collect_var_table(func);
@@ -2283,7 +2304,10 @@ fn value_range_propagation_with_ranges(
                 Terminator::Jump(s) => {
                     vrp_set_edge(&mut edge, &mut changed, bb_name, s, out.clone());
                 },
-                Terminator::SwitchTable { .. } => {
+                Terminator::SwitchTable { .. } | Terminator::Dispatch { .. } => {
+                    // computed goto 的后继是全部 label BB。漏掉这条边，环回的归纳
+                    // 变量就拿不到区间事实，VRP 会把循环出口误折掉（实测 main
+                    // 里 `goto *tab[i]` 的 `i<4` 被删，产物死循环/跳错）。
                     for s in succs_of(&bb.term) {
                         vrp_set_edge(&mut edge, &mut changed, bb_name, &s, out.clone());
                     }
@@ -4621,9 +4645,10 @@ fn msf_collect_use_blocks(func: &Function) -> HashMap<String, HashSet<String>> {
             | crate::ssa::ir::Terminator::SwitchTable { idx: cond, .. } => {
                 add_operand(cond, bb_name, &mut uses);
             },
-            crate::ssa::ir::Terminator::Jump(_)
-            | crate::ssa::ir::Terminator::Dispatch { .. }
-            | crate::ssa::ir::Terminator::Unreachable => {},
+            crate::ssa::ir::Terminator::Dispatch { target, .. } => {
+                add_operand(target, bb_name, &mut uses);
+            },
+            crate::ssa::ir::Terminator::Jump(_) | crate::ssa::ir::Terminator::Unreachable => {},
         }
     }
     uses
@@ -4893,6 +4918,7 @@ fn replace_op_in_term(t: &mut Terminator, consts: &HashMap<String, i128>) {
         Terminator::Ret { val: Some(v) } => replace_op(v, consts),
         Terminator::Branch { cond, .. } => replace_op(cond, consts),
         Terminator::SwitchTable { idx, .. } => replace_op(idx, consts),
+        Terminator::Dispatch { target, .. } => replace_op(target, consts),
         _ => {},
     }
 }
@@ -5858,7 +5884,7 @@ fn succs_of(term: &Terminator) -> Vec<String> {
             }
             s
         },
-        Terminator::Dispatch { targets } => targets.clone(),
+        Terminator::Dispatch { targets, .. } => targets.clone(),
         Terminator::Ret { .. } | Terminator::Unreachable => vec![],
     }
 }
@@ -6008,7 +6034,8 @@ fn rename_in_term(t: &mut Terminator, map: &HashMap<String, SsaVar>) {
         Terminator::Ret { val: None } => {},
         Terminator::Branch { cond, .. } => rename_op(cond, map),
         Terminator::SwitchTable { idx, .. } => rename_op(idx, map),
-        Terminator::Jump(..) | Terminator::Unreachable | Terminator::Dispatch { .. } => {},
+        Terminator::Dispatch { target, .. } => rename_op(target, map),
+        Terminator::Jump(..) | Terminator::Unreachable => {},
     }
 }
 
@@ -6988,6 +7015,7 @@ pub fn cross_block_dead_store_elim(func: &mut Function) -> bool {
                 Terminator::Ret { val: Some(v) } => used.extend(operand_uses_op(v)),
                 Terminator::Branch { cond, .. } => used.extend(operand_uses_op(cond)),
                 Terminator::SwitchTable { idx, .. } => used.extend(operand_uses_op(idx)),
+                Terminator::Dispatch { target, .. } => used.extend(operand_uses_op(target)),
                 _ => {},
             }
         }
@@ -7392,6 +7420,7 @@ fn escaping_bases(func: &Function) -> HashSet<String> {
             Terminator::Ret { val: Some(v) } => mark_op(v, &mut mark, &mut escape),
             Terminator::Branch { cond, .. } => mark_op(cond, &mut mark, &mut escape),
             Terminator::SwitchTable { idx, .. } => mark_op(idx, &mut mark, &mut escape),
+            Terminator::Dispatch { target, .. } => mark_op(target, &mut mark, &mut escape),
             _ => {},
         }
     }

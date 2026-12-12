@@ -1312,6 +1312,261 @@ store 侧未造成快照/基线漂移，无需重录。
 里 `BASE=0` / `INDEX=1` 的硬编码与临时寄存器分配（历史上 `dst==1` 与 `%rcx`
 重合导致过 `base*stride` 的 bug）。
 
+### 10.7 右值纯度的常量口径与死溅出（2026-12-11）
+
+§15.2（`cross-block-regalloc-plan.md`）把 `luaV_execute` 的 2× 差拆成「帧流量 +
+`%rax` 物化」之后，剩在发射层的第一个具体形状是 `s2v(base + GETARG_x(i))`：
+
+```
+mov %r14,%rax          ; base
+mov %rax,-0x30(%r13)   ; ← 把基址押进帧临时槽
+mov %r12,%r8           ; i
+shr $7,%r8 ; and $0xff,%r8 ; imul $0x10,%r8
+add %r8,%rax           ; 基址其实一直在 rax
+```
+
+右值（`(Instruction)((i>>POS_A)&MASK1(...))`）整棵树只写暂存号 `%r8`，`add` 用的仍是
+`%rax` 里的基址 —— 那次押槽是**纯死存储**（实测该槽被写 7 713 432 次、读 0 次）。
+根因不在发射臂，而在判据：发射臂的移位快道用 `const_eval::eval` 把计数折成
+`shr $imm`，而 `rhs_only_writes_stage` 的移位计数只认 `Expr::Int`/`Expr::Char`。
+`DCC_RHS_WHY=1 DCC_RHS_CONST_CNT=0` 编 `lvm.c` 共报 194 条拒绝，其中 120 条正是
+`Cast(Int) → And.l → Shr 的计数不是 0..=63 的常量`：计数是没被前端折掉的
+`Binop{Add, Int 0, Int 7}`（`POS_A = (POS_OP + SIZE_OP)`，随内联副本一路活到发射期）。
+注意**手写的最小宏夹具里 `MASK1(8,0)` / `POS_B` 会在解析/常量折叠阶段就变成
+`Int 255` / `Int 15`**，两臂产物一样，测不到判据 —— 这也是第一版回归夹具假绿的原因；
+回归用例改用 `(int)7.9`（`const_eval` 得 7，但前端不折）把未折叠节点稳定送到发射臂。
+
+修法（判据单源化）：
+
+* `rhs_only_writes_stage` 改成 `rhs_stage_why(r).is_none()`，判据本体只有一份；
+* 新增 `shift_count_imm`：与发射臂**同一条** `const_eval` + `0..=63` 判据
+  （超出范围的计数会退回 `%cl` 通道，那条路写 `%rcx`，不得放行）；
+  `folds_to_imm_int` 供乘法一侧用，同样走 `const_eval`；
+* 计数命中快道时**不再递归判据计数树**：快道根本不求值计数，`offsetof(...)`、
+  `(int)7.9` 这类可常量求值、但不在叶子白名单里的节点不该被误判成「写了别的号」；
+* `DCC_RHS_CONST_CNT`（默认开；`=0` 退回「只认字面量」，与改动前逐字节相同）；
+* `DCC_RHS_WHY=1` 诊断窗口：打印判据**拒绝的原因**（`Cast→_Bool` / 计数非常量 /
+  非标量成员 ……），扩白名单前先用它分类，而不是只看布尔值。
+
+读数（同一 `dcc -O2`，`DCC_RHS_CONST_CNT=1` vs `=0`）：
+
+| 对象 | `=0` | 默认 | 变化 |
+| --- | ---: | ---: | ---: |
+| `lvm.c` 指令数（`objdump -d`） | 12 055 | 11 934 | −121（−1.00%） |
+| `sqlite3.c` 指令数（`objdump -d`） | 389 549 | 389 536 | −13 |
+| Lua `fib(28)` callgrind Ir（`--dump-instr=yes`） | 476 084 614 | 470 425 702 | **−1.19%** |
+| `luaV_execute` Ir | 351 732 790 | 346 076 272 | −1.61% |
+| `luaV_execute` 帧槽写 | 36 510 243 | 30 853 725 | −5.66 M（正是那批死存储） |
+
+**墙钟：不可判。** `fib(35)` 15 轮交错（两产物由同一编译器在两种开关下各建一次）：
+min 565.5 → 566.4 ms（+0.16%），中位 599.5 → 586.2 ms —— 噪声（本机 sd ≈ 10–15%）。
+这一条只按「去掉死存储、静态/动态指令同向」记账，**不记墙钟收益**；也再次说明
+「指令数下降 1% 在这个负载上换不到 1% 墙钟」。
+
+`=0` 的产物与改动前逐字节相同：另存 HEAD 二进制直接对照，`lvm.c -O2 -S` 与
+`sqlite3.c -O2 -c` 两边 `cmp` 全等，回滚粒度是「一个环境变量」。
+回归用例 `const_evaluable_shift_count_does_not_spill_the_base` 锁四件事：
+`DCC_RHS_WHY=1` 下关臂报出计数口径、开臂不报；开臂 `f` 里的 `mov` 更少；
+开臂没有 `mov %rax,-N(%r13)` 这条基址押槽；两臂运行结果一致。
+
+判据当时仍拒的形态：`Comma`（`Protect` 宏的 `savestate(...)` 前缀）57 处、
+`Union("Value")` 成员 7 处、`Deref` 4 处；这四类在 §10.8 一并处理。
+§10.7 单独成立，仍然**不是**全局寄存器分配。
+
+---
+
+### 10.8 指令选择层收口：内存真值测试、右值形状、`%rax` 物化（2026-12-11）
+
+§10.7 之后剩下的两类每步代价：`if (trap)` 先把帧槽搬进 `%rax` 再 `test`，
+以及解引用固定落 `%rax`。这是**指令选择**问题，不是「多选几个家号」——
+旧读数已经证明后一条路（§15.2：`DCC_EXT_POOL` −0.10%、`DCC_SHARED_SLOTS_ALL`
++1.8%）是零和。本轮把发射层能静态证明的形态全部吃掉：
+
+* `DCC_MEM_TRUTH`（默认开）：`opcode.rs` 的 `AluRm::encode` 新增 `(Mem, Imm)`
+  的 CMP 编码（`80/81/83 /7`，ModRM/disp 与 `gas.rs::modrm_disp_bytes` 同口径）；
+  `Insn::cmp_mem_imm` 附同源 GAS 文本；`gen_cond_jump_to_inner` 对「帧/spill 家的
+  标量局部」直接发 `cmp $0,disp(%r13)` + jcc。全局与嵌套捕获名不进这条路
+  （它们没有帧 home，误调 `home_for` 会触发 E1134）。
+* `DCC_RHS_SHAPES`（默认开）：`(void)常量, expr` 的逗号前缀在
+  `gen_expr_cast` 里一条不发，可以并入白名单；≤8 字节 union 成员走
+  `emit_load_self_typed(size, …)`，与标量同属 dst-directed 装载；其余 Comma
+  与 >8 字节 union 仍拒。`DCC_RHS_WHY=1` 编 `lvm.c` 的拒绝数从 74 降到 3。
+* `DCC_DEST_DEREF` 翻默认开：A/B 实测再降 0.76% Ir、帧写少 2.06 M。翻默认前
+  先修掉两处真实缺陷：快道对**全局指针**误调 `home_for`（`luac.c::doargs`
+  的全局 `output` 报 E1134 + E1133），以及**第一个** deref 快道漏查 %gs/%fs
+  段前缀（把段访问降级成普通装载，`seg_qualifier` 用例当场抓到）。
+
+读数（`DCC_*=0` 关臂 → 本轮默认；关臂与改动前逐字节 `cmp` 全等）：
+
+| 对象 | 关臂 | 默认 | 变化 |
+| --- | ---: | ---: | ---: |
+| `lvm.c` 指令数（`objdump -d`） | 11 934 | 11 711 | −223（−1.87%） |
+| `sqlite3.c` 指令数（`objdump -d`） | 389 549 | 386 685 | −2 864（−0.74%） |
+| Lua `fib(28)` 总 Ir | 470 425 702 | 457 057 269 | −2.84% |
+| `luaV_execute` Ir | 346 076 272 | 333 734 777 | −3.56% |
+| `luaV_execute` 帧载入 | 50 908 666 | 41 138 320 | −9 770 346（−19.2%） |
+| `luaV_execute` 帧写 | 30 853 725 | 28 796 811 | −2 056 914（−6.67%） |
+
+墙钟（`fib(35)`，15 轮交错）：min 567.2 → 549.5 ms（−3.11%），中位
+581.3 → 558.8 ms（−3.88%），sd ≈ 12 ms。方向一致但本机噪声不小，仍不作为
+唯一判据。产物级证据：`objdump` 中 `lvm.o` 新增 103 条 `cmp $0,disp(%r13)`，
+8 个反汇编快照与 G10 的 `stmt_expr.c` 基线按审查后的新形态重录
+（差异全是「直接按家装载 / 少一次押槽 / 内存比较」）。
+
+**仍未实现的是 SSA 版本级全局寄存器分配**：`ra`/`cl` 等跨 label 局部仍占帧槽；
+要给它们家号必须先让 `Dispatch` 函数进入可重建 IR，并在非结构化通道闭合
+label phi 的使用点改名（§15.2、`regalloc.rs` 的 `shared_slots=false` 理由）。
+本轮没碰这条结构改变，是因为现有证据（§13 的 +1.8%、§15.2 的 −0.10%）
+表明只扩池/只开共用是净亏；把它做对需要重写 `ssa/rebuild.rs` 的 Dispatch
+臂与 `to_loc_map` 的版本粒度生产端，属于下一层，不用本轮的窄切片冒充。
+
+### 10.9 非结构化通道：Dispatch 屏障解除与 label phi 的严格口径（2026-12-12）
+
+本节把 §10.8 结尾挂着的「下一层」做完：computed goto（`goto *expr`）的函数不再
+被整函数挡在 SSA 通道外，label 汇合点的 phi 改成严格口径，并给出「版本级寄存器
+分配到底还差多少」的**量化**判定。
+
+#### 10.9.1 Dispatch 屏障：根因与改法
+
+根因在 `src/opt.rs` 的提升门禁：函数里只要出现 `goto *expr`，整函数就不进 SSA
+通道，于是 computed goto 的函数（解释器主循环那种）拿不到全局寄存器分配 ——
+它们只能走 AST 通道，每个局部都在帧里。
+
+改法：
+
+* `Terminator::Dispatch { target, targets }` 带上**运行期目标表达式**。它不能被
+  写成 `Unreachable` + 手塞 `succs`：后继集合是活性/支配/支配边界的输入，
+  `term_succs` 只认终结符，手塞的缓存会被下一次 `refresh_cfg` 抹掉；
+* `src/ssa/build.rs` 用 `pending_dispatch: Vec<(String, Operand)>` 存降级后的
+  目标（label 可能全部出现在这条语句之后），`src/ssa/build.rs` 末尾统一接边；
+* `src/ssa/rebuild.rs` 的 `force_flat` 路径发 `Stmt::GotoIndirect`，结构化
+  `rebuild_bb` 仍然**显式拒绝** Dispatch（结构化重建器的 `while`/`if` 恢复算法
+  以结构化 CFG 为前提）。
+
+两个必须一起做的副产物（缺一个就是 SIGSEGV）：
+
+* `rewrite_source_labels`：linear rebuild 把标签发成 `label.L0`，而静态跳表的
+  初值仍是 `&&L0` —— 运行期跳到不存在的落点。它**只改 `LabelAddr`**，不改已经
+  改过名的 `Goto`；
+* `refresh_static_inits`：把重建后体里同名 static local 的初始化式换进静态局部
+  表，后端预注册才能拿到 `&&label.*` 并重定位到真实 label。**仅对含 `label.*`
+  的重建函数刷新**。
+
+还有一条会咬人的：VRP 曾把 computed goto 的循环条件折掉（`main` 无限循环），
+根因是 VRP 没有 Dispatch 边的传播、而循环推理假设可约 CFG。修法是补 Dispatch 边
+传播，并**对含 Dispatch 的函数跳过 VRP**。
+
+#### 10.9.2 label phi 的严格口径（`DCC_LABEL_PHI_STRICT`，默认开）
+
+旧实现在三处不完整，任何一处单独都会静默读到错版本：
+
+1. **判据只看第一个前驱**。`first_vars` 是第一个前驱的定义集，第一个前驱没定义
+   某个基名时（比如 `if (x) goto L1;` 那一支上该变量没被赋值），那个基名整族漏掉
+   —— 它在汇合点上的值同样取决于走了哪条路，一样需要 phi。
+2. **版本号取「前驱里的最大版本 + 1」**。两个 label 各自对同一基名建 phi 时，
+   两个 dest 会**同名** —— 两个不同的定义共用一个名字，改名阶段就会把一条指向
+   另一个定义的引用改过来。
+3. **改名是「全局一张表打所有 label BB」**，且只落在 label BB 自身。两个 label
+   对同名变量各自建 phi 时，后写的 dest 覆盖先写的，前一个 label 里的读被指向
+   **另一个**汇合点的合并值；而 phi 的效力覆盖它**支配**的所有后继块，那些块里
+   记的旧版本名已经被 phi 取代，不改就读到被取代的版本。
+
+改法：
+
+* 判据看**所有前驱定义的并集**，并沿**支配链**回溯补上前驱自己没定义的那些入边
+  （否则 phi 少一条入边，合并值在缺的那条路上根本没被算进去）；
+* 版本号取「函数全局最大版本 + 1」并逐个递增；
+* 改名按**支配关系**逐 label BB 进行：一个块里的读只受「它自己 + 它所有支配祖先」
+  上的 phi 影响，所以每个 label BB 只用自己那张表改**它支配的块集合**；多级 phi
+  的链式替换由「浅的先改」自然级联（浅层把 `x.3` 改成 `x.4`，深层再把 `x.4` 改成
+  `x.5`），不需要把祖先的表累积进后代的表（那样反而让后代表里的键被祖先的 dest
+  覆盖）。
+
+为此给 `Dominators` 加了 `idom_of`。**坑**：`compute_dominators` 把 entry 的 idom
+设成它自己（`idom[entry] = entry`），所以「idom 指向自己」就是「没有支配者」，
+必须在那里断开 —— 否则「沿 idom 链向上走」的调用方会绕成死循环（第一版就踩了：
+支配深度读数全是上限 100000）。
+
+`=0` 逐字回到改动前的实现（`insert_label_phis_legacy`），供 A/B 与回滚臂用。
+
+**A/B 读数**（`sqlite3.c` 同一份源、`dcc -O2`）：
+
+| 对象 | `DCC_LABEL_PHI_STRICT=0` | 默认 | 变化 |
+| --- | ---: | ---: | ---: |
+| `sqlite3.c` 产物字节 | 2 513 824 | 2 513 952 | +128（+0.005%） |
+| `sqlite3.c` 指令数（`objdump -d`） | 389 619 | 389 612 | −7（−0.002%） |
+
+语义侧：SQLite shell（`sqlite3.c` + `shell.c`）在 gcc 与 dcc 两个产物上跑同一组
+17 条 SQL（建表/索引/事务/多表 join/聚合/`group_concat`/子串与大小写函数/递归
+CTE/`json_object`/`json_array`/`LIKE` 与 `GLOB`/`CASE` 分组/`PRAGMA
+integrity_check`/`sqlite_master` 列表），输出**逐字节一致**。
+
+Lua 侧：32 个官方测试文件逐个与 gcc 版对照，**27 个完全一致**；余下 5 个
+（`attrib` / `big` / `files` / `math` / `sort`）的差异全部归因于「进程随机种子不同」
+与「路径名不同」，不是语义差异 —— 补一组**确定性**对照（`math.randomseed(42)` 后
+对 2 万元素排序、累加、字符串排序）：gcc / 新口径 / 旧口径三方输出**逐字符相同**
+（`sorted[1]=0.00015294293279488613`、`sum=10020.954131215`、`k00047 k49658
+k99994`）。`fib(27)` 三方同为 `982090`；墙钟新旧口径无差异（3 轮 60–64 ms，
+gcc 39–41 ms）。
+
+#### 10.9.3 「版本级寄存器分配」还差多少：量化后判定为「不必做」
+
+任务名里的「SSA 版本级」在本仓落到一个具体问题：**同基名的不同 SSA 版本，能不能
+分到不同的号**。为此给分配器加了一个读数（`DCC_REGALLOC_VERSION_CENSUS=1`，
+只诊断、不参与任何决定）：`version_split_census` 按 `each_occurrence` 的 `pos`
+统计同基名版本之间「不重叠」的版本对（`liveness::compute` 的逐点口径只会更紧，
+这是**上界**）。
+
+读数：
+
+| 载体 | 版本总数 | 同基名多版本 | 其中可分号 | 不重叠对 |
+| --- | ---: | ---: | ---: | ---: |
+| `sqlite3.c`（1588 个进 SSA 的函数） | 60 373 | **0** | 0 | 0 |
+| `lvm.c` 等 Lua 源（502 个函数） | 28 861 | **0** | 0 | 0 |
+| 对照用例（两个 label 各自对 `a` 建 phi） | 7 | 1 | 1 | 1 |
+| 对照用例（一段 `for` 循环，**优化前**的 IR） | 13 | 2 | 1 | 1 |
+
+关键读数是第二行：**分配决策点上（`plan_for` 拿的是**优化之后**的 IR），同基名只剩
+一个版本**。原因是本仓的 IR 构造层不做变量版本化 —— `Builder::define` 按基名覆盖
+（`self.current.insert(var.base.clone(), var)`），循环里 `i = i + 1` 反复定义**同一个**
+`SsaVar`；版本 > 0 的名字只由 phi 插入产生（`insert_loop_phis` 的 `s.1..s.4`、
+`insert_label_phis` 的 phi dest），而优化会把它们收敛回单版本。
+
+于是结论是可判的：**在优化后的 IR 上，按基名决策与按版本决策完全等价**（可分的
+版本对为 0），版本级决策拿不到任何号；而按基名那条不需要「同基名不同家 ⇒ 拆成两个
+真实局部」这条落地链（`location.rs::compute_splits` 虽已具备，但本轮没有用到）。
+
+**交付端**则已经彻底版本粒度化：`to_loc_map` 逐个 SSA 版本显式 `bind`，键是版本名
+而不是基名；同一基名的所有版本拿到同一个家这条不变式由「决策按基名」保证，并由
+单测 `to_loc_map_covers_every_ssa_version_with_one_home_per_base` 的第 (c) 条钉住。
+真出现「同基名不同家」时 `to_loc_map` 会点名一次（`plan_house_conflict`）——
+那形状只能来自「决策侧按版本挑号」的实现错误，后果是折叠回 AST 局部名得到
+`None`、后端按名字查家把两个版本当成同一个对象。
+
+要让「同基名多版本」非零，得先让 IR 构造层做变量版本化（`Builder::define` 递增
+版本号并保留旧版本的使用点改名）。那是 IR 层的升级，不是寄存器分配的缺口 ——
+本节用上表的读数把它从「看起来还差一块」变成「有据可判的另一步」。
+
+#### 10.9.4 回滚臂
+
+本轮全部新行为都挂在开关下，`=0` 逐字节回到基线：
+
+```
+DCC_RHS_CONST_CNT=0 DCC_MEM_TRUTH=0 DCC_RHS_SHAPES=0 DCC_DEST_DEREF=0 \
+DCC_SSA_UNSTRUCT=0 DCC_LABEL_PHI_STRICT=0
+```
+
+对 `sqlite3.c -O2`，该组合的产物与 HEAD 在**同一环境变量**下的产物逐字节一致
+（`615fa961…`，2 513 824 B / 250 081 6 B）。这条对照必须两边同环境：
+`DCC_SSA_UNSTRUCT` 是 HEAD 就有的开关（默认开），只在一侧关掉它就是在比两件
+不同的事 —— 早期一次误判就是这么来的（把 `=0` 只加在当前版本上，得出「回滚臂
+不成立」的假结论）。
+
+本轮门禁：`cargo test --release` 1913 passed / 0 failed / 6 ignored（另有 4184 个
+库内单测）；`cargo fmt --check`；`cargo clippy --all-targets -- -D warnings`；
+`scripts/check_fixtures.sh`（1345 个候选夹具）；`scripts/check_opt_equivalence.sh`
+→ `OK (0 OPT-DIFF)`；`scripts/torture_gate.sh` → compile 2016/0、execute 1701/0。
+
 ---
 
 ## 结语

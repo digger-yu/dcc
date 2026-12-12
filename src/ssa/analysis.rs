@@ -86,10 +86,11 @@ pub(crate) fn cfg_fingerprint(func: &Function) -> u64 {
                 }
                 mix_str(&mut h, default);
             },
-            crate::ssa::ir::Terminator::Dispatch { targets } => {
+            crate::ssa::ir::Terminator::Dispatch { target, targets } => {
                 for t in targets {
                     mix_str(&mut h, t);
                 }
+                mix_str(&mut h, &format!("{:?}", target));
             },
             crate::ssa::ir::Terminator::Ret { .. } | crate::ssa::ir::Terminator::Unreachable => {},
         }

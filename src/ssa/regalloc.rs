@@ -291,7 +291,10 @@ fn spill_facts_strict() -> bool {
 /// 一个函数的分配结果。
 #[derive(Debug)]
 pub struct Plan {
-    /// 变量基名 → 寄存器名（`register asm` 的写法，如 `"rbx"`）
+    /// 变量基名 → 寄存器名（`register asm` 的写法，如 `"rbx"`）。
+    ///
+    /// 这是**决策账本**：分配决策按基名挑号，所以这里是基名粒度。真正的家
+    /// 只看 [`Plan::loc`]（版本粒度），见下面的说明。
     pub bindings: Vec<(String, &'static str)>,
     /// 池满被 spill 到 band 的候选（基名 → spill 槽序号）。5.1.e 生产者的产物。
     ///
@@ -306,8 +309,8 @@ pub struct Plan {
     /// 仅在 `DCC_REGALLOC_DUMP=1` 时才计算（`max_overlap` 是 O(n²)）。
     pub stats: PlanStats,
     /// 版本粒度的位置表。**它是写进 AST 的唯一输入**；
-    /// `bindings` 退为诊断/测试读数，两者不一致时单测
-    /// `the_ast_landing_comes_from_the_table` 会红。
+    /// `bindings` 退为决策账本/诊断读数，两者不一致时单测
+    /// `to_loc_map_covers_every_ssa_version_with_one_home_per_base` 会红。
     ///
     /// 本类型因此不再 `derive(Clone, Default)`：`LocMap` 故意不可复制也不默认构造
     /// （见 `ssa/location.rs`），「忘了建表」与「建了但空」不得长得一样。
@@ -806,6 +809,14 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     // 固定约束号一样让开：见 `Scan::asm_fixed_regs` 的实测记录。
     taken.extend(sc.asm_fixed_regs.iter().copied());
     let spans = base_spans(func);
+    // 版本级分配的收益读数（诊断窗口；不参与任何分配决定，产物零影响）。
+    if version_census_on() {
+        let c = version_split_census(func);
+        eprintln!(
+            "[version-census] fn={} versions={} multi={} splittable={} pairs={}",
+            func.name, c.versions, c.multi_version_bases, c.splittable_bases, c.disjoint_pairs
+        );
+    }
     // `DCC_LOOP_HOME`：只算排序键用的加权访问次数。关掉时留空表，`weighted` 恒为 0
     // ⇒ 排序退化成今天的「accesses → first → name」，产物逐字节不变。
     let weighted: HashMap<String, usize> = if loop_home_enabled() {
@@ -2276,6 +2287,86 @@ fn base_spans(func: &Function) -> HashMap<String, Span> {
     out
 }
 
+/// 版本粒度分配的**收益读数**（诊断用；不参与任何分配决定）。
+///
+/// 问的问题只有一个：同基名的不同 SSA 版本，有多少对**不同时活跃**？
+/// * 全部同时活跃 ⇒ 按基名决策与按版本决策**完全等价**，版本粒度拿不到任何号；
+/// * 存在不重叠的版本对 ⇒ 那些版本可以分不同的号，版本粒度能省下号。
+///
+/// **口径**：读的是 [`plan_for`] 手上那份 IR，也就是**优化之后**的 IR。实测
+/// （`DCC_REGALLOC_VERSION_CENSUS=1`）：优化前同一段循环里 `s` 有 4 个版本、
+/// `i` 有 3 个（`s.1..s.4` / `i.1..i.3`，循环 phi 产生），优化后**同基名只剩
+/// 一个版本** ⇒ 分配决策点上「同基名多版本」为 0，版本级决策拿不到任何号。
+/// 这也是为什么本仓的分配决策按基名挑号：读数上两条路等价，而按基名那条
+/// 不需要「同基名不同家 ⇒ 拆成两个真实局部」这条落地链。
+///
+/// 位置区间用 `each_occurrence` 的 `pos`（与 `base_spans` 同一口径），
+/// 「不重叠」= 一个版本的起点晚于另一个的终点。这是**上界**估计：逐点
+/// liveness（`liveness::compute`）可能更紧，但上界已经够回答「值不值得做」。
+#[derive(Debug, Default, Clone)]
+pub struct VersionSplitCensus {
+    /// 有 ≥2 个 SSA 版本的基名数。
+    pub multi_version_bases: usize,
+    /// 其中存在不重叠版本对的基名数 —— 只有这些基名能靠版本粒度省号。
+    pub splittable_bases: usize,
+    /// 不重叠的版本对总数。
+    pub disjoint_pairs: usize,
+    /// 参与统计的版本总数。
+    pub versions: usize,
+}
+
+/// 统计同基名版本之间的「不重叠对」—— 见 [`VersionSplitCensus`]。
+pub fn version_split_census(func: &Function) -> VersionSplitCensus {
+    // 版本名 → (基名, first, last)
+    let mut spans: HashMap<String, (String, i32, i32)> = HashMap::new();
+    each_occurrence(func, |var, pos, _, _, _| {
+        let e = spans
+            .entry(var.name())
+            .or_insert((var.base.clone(), pos, pos));
+        if pos < e.1 {
+            e.1 = pos;
+        }
+        if pos > e.2 {
+            e.2 = pos;
+        }
+    });
+    let mut by_base: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
+    for (base, f, l) in spans.values() {
+        by_base.entry(base.clone()).or_default().push((*f, *l));
+    }
+    let mut out = VersionSplitCensus {
+        versions: spans.len(),
+        ..Default::default()
+    };
+    for (_base, mut rs) in by_base {
+        if rs.len() < 2 {
+            continue;
+        }
+        out.multi_version_bases += 1;
+        rs.sort();
+        let mut pairs = 0usize;
+        for i in 0..rs.len() {
+            for j in (i + 1)..rs.len() {
+                // rs 已按 first 排序 ⇒ j 的起点在 i 的终点之后 ⇒ 两段不重叠。
+                if rs[j].0 > rs[i].1 {
+                    pairs += 1;
+                }
+            }
+        }
+        if pairs > 0 {
+            out.splittable_bases += 1;
+            out.disjoint_pairs += pairs;
+        }
+    }
+    out
+}
+
+/// 版本级分配收益读数的输出开关（诊断窗口，不参与分配决定）。
+fn version_census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DCC_REGALLOC_VERSION_CENSUS").is_some())
+}
+
 fn note(
     m: &mut HashMap<String, Span>,
     name: &str,
@@ -2319,13 +2410,12 @@ fn note(
     );
 }
 
-/// 把分配结果（基名粒度）落成 IR 侧的**版本粒度**位置表。
+/// 把分配结果落成 IR 侧的**版本粒度**位置表。
 ///
-/// 规则只有一条：某基名被绑到 `%rN` ⇒ 它在 IR 里的**每一个** SSA 版本的家都是那个号。
-/// 这不是偷懒，而是今天后端的表示能力（绑定表是函数级 `名字 → 号`，读写每次查同一张表，
-/// 中途没有换家的时机 —— 见 那条「一个号只给一个变量」的实测判据）。所以本函数
-/// 产出表与 `LocMap::fold_by_base` 折叠回去必然一致；分配器若开始给不同版本
-/// 分不同号，折叠会点名（`None`）而不是默默取一个。
+/// 生产端（分配决策）仍按基名挑号，但交付端不再把「基名」当作查表键隐式展开：
+/// 每个 SSA 版本都显式绑定一次，得到自己的 `LocEntry`。这样后续把决策改成
+/// 按版本挑号（或出现版本分裂）时，表/重建/`apply_bindings` 全链路已经就绪；
+/// `compute_splits` 只在真的出现同基名不同家时才生成新局部，当前产物不变。
 ///
 /// 与 `base_spans` 共用 `each_occurrence`：「哪些出现算数」不允许有两份答案。
 pub fn to_loc_map(plan: &Plan, func: &Function) -> LocMap {
@@ -2345,20 +2435,60 @@ pub fn to_loc_map(plan: &Plan, func: &Function) -> LocMap {
     if wanted.is_empty() && spilled.is_empty() {
         return out;
     }
+    // 每个 SSA 版本都**显式**绑一次 —— 表的键是版本名，不是基名。
+    //
+    // 决策侧仍是基名粒度（同一个基名的所有版本拿同一个号），所以「展开」这一步
+    // 看起来多余；但它让交付端不依赖「基名 ⇒ 唯一版本」的隐含假设：将来决策侧
+    // 改成按版本挑号时，这里不用再改，而 `compute_splits` 负责把「同基名不同家」
+    // 变成两个真实局部（`location.rs::compute_splits`）。
+    //
+    // **不变式**：同一基名的所有版本必须拿到**同一个**家。否则折叠回 AST 局部名
+    // 时（`LocMap::fold_by_base`）会得到 `None` —— 后端按名字查家，两个不同版本
+    // 共用一个名字就是静默错值。这条不变量由「决策按基名」保证，这里断言它。
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut base_home: HashMap<String, Location> = HashMap::new();
     each_occurrence(func, |var, _, _, _, _| {
-        if let Some(&n) = wanted.get(var.base.as_str()) {
-            out.bind(
-                var,
-                Location::Reg(RegId {
-                    bank: RegBank::Gp,
-                    n,
-                }),
-            );
-        } else if let Some(&slot) = spilled.get(var.base.as_str()) {
-            out.bind(var, Location::Spill(slot));
+        if !seen.insert(var.name()) {
+            return;
         }
+        let home = if let Some(&n) = wanted.get(var.base.as_str()) {
+            Location::Reg(RegId {
+                bank: RegBank::Gp,
+                n,
+            })
+        } else if let Some(&slot) = spilled.get(var.base.as_str()) {
+            Location::Spill(slot)
+        } else {
+            return;
+        };
+        // 同一基名的另一个版本若拿到不同的家，就是决策侧漏了不变量 —— 记下来。
+        match base_home.get(var.base.as_str()) {
+            Some(prev) if *prev != home => {
+                plan_house_conflict(var.base.as_str(), *prev, home);
+            },
+            Some(_) => {},
+            None => {
+                base_home.insert(var.base.clone(), home);
+            },
+        }
+        out.bind(var, home);
     });
     out
+}
+
+/// 同一基名的两个版本拿到不同家时的一次性告警（诊断用；不改变产物）。
+///
+/// 这个形状**只可能**来自「决策侧按版本挑号」的实现错误：按基名决策时同一基名
+/// 的所有版本必然同号。它一旦出现，折叠回 AST 局部名就会得到 `None`，后端按名字
+/// 查家会把两个版本当成同一个对象 —— 静默错值。所以这里点名，不让它悄悄过去。
+fn plan_house_conflict(base: &str, prev: Location, now: Location) {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<String>> = Mutex::new(None);
+    let mut g = SEEN.lock().unwrap();
+    if g.is_none() {
+        *g = Some(format!("基名 `{base}` 的不同 SSA 版本拿到不同的家：{prev:?} vs {now:?}"));
+        eprintln!("dcc: {}", g.as_ref().unwrap());
+    }
 }
 
 #[cfg(test)]
@@ -2727,7 +2857,7 @@ mod tests {
     /// 为什么现在就钉：消费方从 `register_name` 切到 `value_loc` 时，如果表与
     /// 绑定结果不一致，错会体现为产物变化（难归因）；而在早期只需一条单测就能红。
     #[test]
-    fn to_loc_map_agrees_with_the_plan_at_base_granularity() {
+    fn to_loc_map_covers_every_ssa_version_with_one_home_per_base() {
         let src = "long s(long n){long acc=0;for(long i=0;i<n;i++)acc+=i;return acc;}\n";
         let (ssa, _orig, _body, plan) = run_pipeline(src, "s", 2, &ctx_default());
         assert!(plan.bindings.len() >= 2, "被测源应至少绑两个变量，实际 {:?}", plan.bindings);
@@ -2770,6 +2900,68 @@ mod tests {
             loc.dangling_keys(|k| all_names.contains(k)).is_empty(),
             "表里不得有在 IR 找不到出现的键"
         );
+
+        // (c) **同一基名的所有版本必须拿到同一个家**。
+        //
+        // 这是交付端最要紧的不变量：后端按 **AST 局部名** 查家，而 AST 里只有一个
+        // `x`。两个版本若分到不同的号，折叠回基名就会得到 `None`（`fold_by_base`
+        // 正是这么判的），落到 AST 上就只能绑一个 —— 另一个版本的值从此读错。
+        // 决策侧目前按基名挑号，所以这条恒成立；它是「决策侧改成按版本挑号」时
+        // 必须一起解决的事（`location.rs::compute_splits` 的分裂机制）。
+        let mut home_by_base: HashMap<String, Location> = HashMap::new();
+        for (ssa_name, _base, entry) in loc.sorted_entries() {
+            let base = ssa_name
+                .split_once('.')
+                .map(|(b, _)| b.to_string())
+                .unwrap_or_else(|| ssa_name.clone());
+            match home_by_base.get(&base) {
+                Some(prev) => assert_eq!(
+                    *prev, entry,
+                    "基名 `{base}` 的版本 `{}` 与别的版本拿到不同的家",
+                    ssa_name
+                ),
+                None => {
+                    home_by_base.insert(base, entry);
+                },
+            }
+        }
+    }
+
+    /// 版本分号读数的口径自检：真的存在「同基名多版本」时，它必须数得出来。
+    ///
+    /// 这个用例是读数的**对照**：如果它恒为 0，而真实代码里也确实为 0（SQLite
+    /// 60373 个版本 / Lua 28861 个版本，实测 `multi=0`），那「同基名多版本」这条
+    /// 优化在本仓的 IR 形态下没有收益 —— 决策侧按基名与按版本等价。
+    #[test]
+    fn version_split_census_sees_a_multi_version_base() {
+        // 两个 label 各自对 `a` 建 phi ⇒ `a` 有两个版本。
+        let (prog, _d) = crate::parser::parse(
+            br#"
+            int g(int x) {
+                int a = 0;
+                if (x) goto L1;
+                a = 1;
+            L1:
+                if (x > 1) goto L2;
+                a = 2;
+            L2:
+                return a;
+            }
+            "#,
+            "t.c",
+        );
+        let f = prog
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                crate::ast::Decl::Func(f) => Some((**f).clone()),
+                _ => None,
+            })
+            .expect("应能找到函数");
+        let func = crate::ssa::build_from_func(&f).expect("应能建出 SSA IR");
+        let c = version_split_census(&func);
+        assert!(c.multi_version_bases >= 1, "这个用例本该有同基名多版本，读数却是 {:?}", c);
+        assert!(c.versions >= 2, "版本总数应至少为 2，读数 {:?}", c);
     }
 
     /// 热循环里的累加器与归纳变量都该住进寄存器，而且**必须真的落到 AST 上**

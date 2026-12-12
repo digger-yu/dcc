@@ -39,6 +39,7 @@ impl Codegen {
         // 与下面 dst!=EVAL_BASE 那条的区别：这里 **dst 可以是 %rax**（只要基址号不
         // 是同一个号），因为需要的已经只是一个内存操作数而不是一个暂存号。
         if Self::dest_deref_enabled()
+            && self.seg_prefix_of_base(e).is_none()
             && matches!(load_size, 1 | 2 | 4 | 8)
             // 只接「一个 GP 装载就能装完」的标量：尺寸在 1/2/4/8 里但类型是 struct 的
             // 很多（一个 quad 正好 8 字节），而聚合的 rvalue 约定是**地址**，把内容装进
@@ -46,15 +47,23 @@ impl Codegen {
             && Self::stage_scalar_ty(&load_ty)
         {
             if let Expr::Ident { name, .. } = e {
+                // 全局/嵌套捕获的名字没有帧 home：`home_for` 会把它们误登记成
+                // 变量槽（`luac.c::doargs` 里的全局 `output` 实测 E1134 + E1133），
+                // 它们继续走下面那条的 `%rax` 后备路径。
+                let has_local_home = !self.is_global_not_local(&name.name)
+                    && !(self.current_func_is_nested
+                        && self.upvar_offsets.contains_key(name.name.as_str()));
                 // `Location::Reg` 携的是 (bank, n)：只有 Gp 通道能当内存基址，
                 // Simd/FloatStack 的同号是另一个物理寄存器，不得拿 `n` 直接当号用。
-                if let crate::location::Location::Reg(rid) = self.home_for(&name.name) {
-                    if rid.bank == crate::location::RegBank::Gp {
-                        let base = rid.n;
-                        if base != dst
-                            && self.emit_load_mem_typed_at(load_size, &load_ty, base, dst)
-                        {
-                            return;
+                if has_local_home {
+                    if let crate::location::Location::Reg(rid) = self.home_for(&name.name) {
+                        if rid.bank == crate::location::RegBank::Gp {
+                            let base = rid.n;
+                            if base != dst
+                                && self.emit_load_mem_typed_at(load_size, &load_ty, base, dst)
+                            {
+                                return;
+                            }
                         }
                     }
                 }

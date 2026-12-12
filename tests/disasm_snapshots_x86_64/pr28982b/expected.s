@@ -242,8 +242,7 @@ mov %eax,-0xe0(%r13)
 add $0xffffffffffffffff,%rax
 movslq %eax,%rax
 mov %eax,-0x400e8(%r13)
-movslq -0xe0(%r13),%rax
-test %eax,%eax
+cmpl $0x0,-0xe0(%r13)
 je <foo>
 movss -0x40(%r13),%xmm0
 sub $0x8,%rsp

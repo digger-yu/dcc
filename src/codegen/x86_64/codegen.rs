@@ -2307,6 +2307,7 @@ impl Codegen {
         self.emit_insn(&Insn::short_jump_rel8(0xEB, -2)); // jmp self
                                                           // 静态局部变量分析 pass + 预注册到 data/bss
         self.static_local_map = crate::static_locals::analyze_static_locals(prog);
+        crate::static_locals::refresh_static_inits(&mut self.static_local_map, prog);
         self.pre_register_static_locals();
         self.collect_static_local_segments(prog);
         self.emit_functions(prog);
@@ -3186,6 +3187,7 @@ impl Codegen {
         // 静态局部变量分析 pass + 预注册到 data/bss
         let mut lap = std::time::Instant::now();
         self.static_local_map = crate::static_locals::analyze_static_locals(prog);
+        crate::static_locals::refresh_static_inits(&mut self.static_local_map, prog);
         self.pre_register_static_locals();
         self.collect_static_local_segments(prog);
         // 生成函数代码 (无 _start)

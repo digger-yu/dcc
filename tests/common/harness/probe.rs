@@ -81,12 +81,17 @@ pub(crate) fn cg_wrap(body: &str) -> String {
 ///
 /// 返回 `(rc_off, rc_on, out_off, out_on, bytes_off, bytes_on)`。值判据要求前四者两两
 /// 相等；机制判据由调用方对后两者主张 `!=`（该动的动了）或 `==`（不该动的没动）。
+///
+/// 夹具里的 computed goto 只用来让 `__builtin_expect` 活到发射器：SSA 非结构化
+/// 通道现在会把这类函数也过一遍 pass（提示会被剥平），所以这里显式走分析-only
+/// 通道，把「冷格外置」与「SSA 提升」这两件事分开测。
 pub(crate) fn cold_outline_pair(
     name: &str,
     source: &str,
 ) -> (i32, i32, String, String, Vec<u8>, Vec<u8>) {
-    let on: &[(&str, &str)] = &[("DCC_COLD_OUTLINE", "1")];
-    let (out_off, exe_off) = run_compile_and_run_env(name, source, &["-O2"], &[]);
+    let plain: &[(&str, &str)] = &[("DCC_SSA_UNSTRUCT", "0")];
+    let on: &[(&str, &str)] = &[("DCC_SSA_UNSTRUCT", "0"), ("DCC_COLD_OUTLINE", "1")];
+    let (out_off, exe_off) = run_compile_and_run_env(name, source, &["-O2"], plain);
     let (out_on, exe_on) = run_compile_and_run_env(name, source, &["-O2"], on);
     assert!(
         out_off.status.success() && out_on.status.success(),
@@ -94,7 +99,7 @@ pub(crate) fn cold_outline_pair(
         String::from_utf8_lossy(&out_off.stderr),
         String::from_utf8_lossy(&out_on.stderr)
     );
-    let (o1, b1) = run_compile_object_env(name, source, "-O2", &[]);
+    let (o1, b1) = run_compile_object_env(name, source, "-O2", plain);
     let (o2, b2) = run_compile_object_env(name, source, "-O2", on);
     assert!(o1.status.success() && o2.status.success(), "对象编译失败");
     // 夹具用 `exit(计算值)` 回传结果 ⇒ 非零退出码是正常现象，不能拿 `status.success()`

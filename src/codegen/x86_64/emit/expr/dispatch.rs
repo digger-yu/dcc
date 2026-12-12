@@ -969,6 +969,13 @@ impl Codegen {
                         &s[..cut]
                     );
                 }
+                // `DCC_RHS_WHY=1`：只打**判据拒绝的原因**（不含形态），用来区分
+                // 「形状不认识」与「类型不是标量」—— 扩白名单前必须能回答这一条。
+                if need_save_lhs && !rhs_pure && std::env::var_os("DCC_RHS_WHY").is_some() {
+                    if let Some(why) = Self::rhs_stage_why(r) {
+                        eprintln!("RHSWHY dst={dst} {why}");
+                    }
+                }
                 let mut callee_reg = if use_callee_saved && need_save_lhs {
                     self.alloc_callee_saved()
                 } else {

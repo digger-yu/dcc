@@ -525,6 +525,39 @@ impl Insn {
         )
     }
 
+    /// `cmp $imm, [base+disp]`（mem 目的、imm 源）——帧驻留标量真值测试用。
+    ///
+    /// 与 `alu_rm_mem`（reg←mem）方向相反：这里 mem 在 ModRM.r/m、值只被读，
+    /// 不写任何寄存器，因此条件跳转不必先把变量搬进 `%rax` 再 `test`。
+    /// 字节走 `AluRm::encode` 的 (Mem, Imm) 分支，GAS 文本同源附上宽度后缀。
+    pub fn cmp_mem_imm(
+        width: crate::codegen::shared::asm_operand::Width,
+        base: u8,
+        disp: i32,
+        imm: i64,
+    ) -> Self {
+        use crate::codegen::shared::asm_operand::Width;
+        use crate::codegen::x86_64::emit::gas::{dec_imm, mem_disp};
+        use crate::codegen::x86_64::opcode::{AluOp, MemOperand, Operand, X86_64Opcode};
+        let insn = Insn::new(
+            X86_64Opcode::AluRm {
+                op: AluOp::Cmp,
+                width,
+                dst: Operand::Mem(MemOperand::bp_disp(base, disp)),
+                src: Operand::Imm(imm),
+            },
+            &[],
+        );
+        let suffix = match width {
+            Width::B8 => "b",
+            Width::B16 => "w",
+            Width::B32 => "l",
+            Width::B64 => "q",
+            _ => "",
+        };
+        insn.with_gas(format!("cmp{suffix} {}, {}", dec_imm(imm), mem_disp(base, disp as i64)))
+    }
+
     /// push/pop reg64 via Stack typed opcode (50+rd / 41 50+(rd&7)).
     pub fn stack_op_reg(op: crate::codegen::x86_64::opcode::StackOp, reg_idx: u8) -> Self {
         Insn::new(

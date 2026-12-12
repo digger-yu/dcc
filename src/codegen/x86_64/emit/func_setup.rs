@@ -1546,6 +1546,10 @@ impl Codegen {
             return None;
         }
         let table = facts.primary_table()?;
+        // SSA 非结构化通道线性直译 computed goto 时，静态表声明与 `&&label`
+        // 会一起被搬动/改名；`refresh_static_inits` 已把重建后的初始化式同步进
+        // 静态局部表，`rewrite_source_labels` 也已让 label 地址指向真实落点，
+        // 所以这里仍按原判据决定是否常驻 %rbp（形态测试钉的就是这一条）。
         // 必须是本函数的**静态局部**：只有它的地址是 data 段里的一个符号。
         // 栈上的数组（自动存储期）地址每次调用都不同，常驻一个寄存器就是错值。
         // 同名 static 多份时这里**按名字**分不清是哪一张表 (常驻错基址 =

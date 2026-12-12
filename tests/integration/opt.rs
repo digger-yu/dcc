@@ -4084,3 +4084,144 @@ int main(void)
         assert_eq!(rc, 1, "{opt}: 常量 if 选中分支的 return 被后续语句覆盖");
     }
 }
+
+/// `DCC_RHS_CONST_CNT`：右值的移位计数是**可常量求值、但不是字面量**的表达式时，
+/// 「右值只写暂存号」的判据必须与发射臂的 `const_eval` 同口径。
+///
+/// 只认字面量会把整棵右值判成「会写 `%rax`」，于是 `base + (int)((i >> K) & 255)`
+/// 先把基址押进帧临时槽；而 `add` 用的仍是 `%rax` 里的基址 ⇒ 那条 store 是死存储
+/// （`luaV_execute` 上实测写 7 713 432 次、读 0 次，读 0 次）。
+///
+/// 夹具里为什么是 `(int)7.9` 而不是 `sizeof(Instr)*8-8`：后者在**解析期**就被折成
+/// `Int 255`（宏展开后全是字面量），`rhs_stage_why` 看到的是字面量，开关两臂本来就
+/// 一样；真正在 `luaV_execute` 里留下 `Binop` 计数的，是内联副本里重新拼出来的常量
+/// 树。`(int)7.9` 不在解析期折叠，且 `const_eval` 求值为 7 —— 与发射臂移位快道
+/// （`shr $7`）同一口径，正好把「判据口径」本身单独拎出来测。
+#[test]
+#[cfg(unix)]
+fn const_evaluable_shift_count_does_not_spill_the_base() {
+    const SRC: &str = r#"
+typedef struct T { long long v; double d; } T;
+long long f(T *base, unsigned i) { return (base + (int)((i >> (int)7.9) & 255))->v; }
+int main(void) {
+    T a[2];
+    a[0].v = 0; a[0].d = 0; a[1].v = 42; a[1].d = 0;
+    return (int)f(a, 128u);
+}
+"#;
+    fn body<'a>(asm: &'a str, name: &str) -> &'a str {
+        let start = asm.find(&format!("\n{name}:")).expect("function label");
+        let rest = &asm[start..];
+        let end = rest
+            .find(&format!(".size {name},"))
+            .expect("size directive");
+        &rest[..end]
+    }
+    let movs = |b: &str| {
+        b.lines()
+            .filter(|l| l.trim_start().starts_with("mov "))
+            .count()
+    };
+    let (on, on_err) =
+        compile_asm_text_with_env("rhs-cc-on", SRC, &["-O2"], &[("DCC_RHS_WHY", "1")]);
+    let (off, off_err) = compile_asm_text_with_env(
+        "rhs-cc-off",
+        SRC,
+        &["-O2"],
+        &[("DCC_RHS_CONST_CNT", "0"), ("DCC_RHS_WHY", "1")],
+    );
+    assert!(
+        !on_err.contains("计数不是"),
+        "开关打开时该计数应被判为纯右值，不应再报「计数不是常量」：\n{on_err}"
+    );
+    assert!(off_err.contains("计数不是"), "关臂必须在这个形态上报出计数口径：\n{off_err}");
+    assert!(
+        movs(body(&on, "f")) < movs(body(&off, "f")),
+        "开关打开后 `f` 里的 mov 应当更少（基址不再押帧槽）：\n on:\n{}\n off:\n{}",
+        body(&on, "f"),
+        body(&off, "f")
+    );
+    // 死存储的形态：关臂把基址存进帧槽、右值求完再取回；开臂不该有这条 store。
+    assert!(
+        !body(&on, "f").contains("mov %rax, -"),
+        "开臂不应再把 `%rax` 里的基址押进帧槽:\n{}",
+        body(&on, "f")
+    );
+
+    for envs in [&[][..], &[("DCC_RHS_CONST_CNT", "0")][..]] {
+        let (out, exe) = run_compile_and_run_env("rhs-cc-run", SRC, &["-O2"], envs);
+        assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
+        let (rc, _, _) = run_exe_bounded(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 42, "两种开关下运行结果必须一致");
+    }
+}
+
+/// `DCC_MEM_TRUTH`：帧驻留标量做真值测试时，指令选择应直接发 `cmp $0,disp(%r13)`
+/// + jcc，而不是先把值搬进 `%rax` 再 `test`。前者少一条帧载入和一次号→号搬运
+/// （`luaV_execute` 里 `trap` 每指令一次，实测帧载入少 9.77 M）。
+#[test]
+#[cfg(unix)]
+fn frame_resident_truth_test_uses_memory_cmp() {
+    const SRC: &str = r#"
+extern int side(void);
+int f(void) { int x = side(); if (x) return 7; return 3; }
+int main(void) { return f() == 7 ? 0 : 1; }
+"#;
+    fn body<'a>(asm: &'a str, name: &str) -> &'a str {
+        let start = asm.find(&format!("\n{name}:")).expect("function label");
+        let rest = &asm[start..];
+        let end = rest
+            .find(&format!(".size {name},"))
+            .expect("size directive");
+        &rest[..end]
+    }
+    let (on, _) = compile_asm_text_with_env("mem-truth-on", SRC, &["-O0"], &[]);
+    let (off, _) =
+        compile_asm_text_with_env("mem-truth-off", SRC, &["-O0"], &[("DCC_MEM_TRUTH", "0")]);
+    assert!(
+        body(&on, "f").contains("cmpl $0, -8(%r13)"),
+        "开臂应在内存上比较帧槽:\n{}",
+        body(&on, "f")
+    );
+    assert!(
+        !body(&on, "f").contains("test %eax, %eax"),
+        "开臂不应再把帧值搬进 rax 后 test:\n{}",
+        body(&on, "f")
+    );
+    assert!(
+        body(&off, "f").contains("test %eax, %eax"),
+        "关臂必须回到旧的 load + test 路径:\n{}",
+        body(&off, "f")
+    );
+
+    let src = SRC.replace("extern int side(void);", "int side(void) { return 5; }");
+    for envs in [&[][..], &[("DCC_MEM_TRUTH", "0")][..]] {
+        let (out, exe) = run_compile_and_run_env("mem-truth-run", &src, &["-O2"], envs);
+        assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
+        let (rc, _, _) = run_exe_bounded(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "两臂运行结果必须一致");
+    }
+}
+
+/// `DCC_DEST_DEREF` 默认开后， deref 快道不得对**全局指针**调用 `home_for`
+/// （那是局部变量帧槽的读入口）；旧实现在 `luac.c` 的全局 `output` 上报
+/// E1134/E1133。这里锁住全局指针解引用在两臂都能编译且结果一致。
+#[test]
+#[cfg(unix)]
+fn global_pointer_deref_has_no_frame_slot() {
+    const SRC: &str = r#"
+static int cell = 7;
+static int *p = &cell;
+int read(void) { return (*p == 7 && *(p + 0) == 7) ? 0 : 1; }
+int main(void) { return read(); }
+"#;
+    for envs in [&[][..], &[("DCC_DEST_DEREF", "0")][..]] {
+        let (out, exe) = run_compile_and_run_env("global-deref", SRC, &["-O2"], envs);
+        assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
+        let (rc, _, _) = run_exe_bounded(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "全局指针解引用结果不对");
+    }
+}

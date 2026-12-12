@@ -69,10 +69,11 @@ pub(super) struct Builder {
     label_bbs: HashMap<String, String>,
     /// 待解析的 goto (源 BB, 目标 label 名)
     pending_gotos: Vec<(String, String)>,
-    /// `goto *expr` 的源 BB。目标集合是**全部 label BB**，但 label 可能在 dispatch
-    /// 之后才出现（典型就是解释器主循环：`goto *disptab[...]` 写在一堆 `L_OP_*:`
-    /// 之前）。所以先记下源块，等整个函数降级完再一次性接边。
-    pending_dispatch: Vec<String>,
+    /// `goto *expr` 的源 BB 和运行期目标操作数。目标集合是**全部 label BB**，
+    /// 但 label 可能在 dispatch 之后才出现（典型就是解释器主循环：
+    /// `goto *disptab[...]` 写在一堆 `L_OP_*:` 之前）。等整个函数降级完
+    /// 再一次性接边；表达式本身不能丢，否则重建时发不出间接跳转。
+    pending_dispatch: Vec<(String, Operand)>,
     /// 每个 label BB 入口处的变量版本快照 (label -> current 副本)
     label_var_snapshots: HashMap<String, HashMap<String, SsaVar>>,
     /// 本函数内**被取址**的对象根名 (由 `build_from_func` 的第一遍构建收集)。
@@ -2532,10 +2533,10 @@ impl Builder {
             },
             Stmt::GotoIndirect { expr, .. } => {
                 // computed goto: 表达式是目标地址（`*(pc++)`、`disptab[i]` 之类）。
-                // 目标集合是函数里**全部** label BB —— 这里只记源块，接边放在
-                // `build_ssa` 末尾（label 可能全部出现在这条语句之后）。
-                let _ = self.lower_expr(expr);
-                self.pending_dispatch.push(self.cur.clone());
+                // 目标集合是函数里**全部** label BB —— 这里记下源块与目标表达式，
+                // 接边放在 `build_ssa` 末尾（label 可能全部出现在这条语句之后）。
+                let target = self.lower_expr(expr);
+                self.pending_dispatch.push((self.cur.clone(), target));
                 self.set_term(Terminator::Unreachable);
                 let dead = self.func.unique_bb(&format!("{}.dead", self.cur));
                 self.cur = dead;
@@ -2937,9 +2938,10 @@ fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> 
         let mut targets: Vec<String> = builder.label_bbs.values().cloned().collect();
         targets.sort();
         targets.dedup();
-        for bb in &builder.pending_dispatch {
+        for (bb, target) in &builder.pending_dispatch {
             if let Some(b) = func.blocks.get_mut(bb) {
                 b.term = Terminator::Dispatch {
+                    target: target.clone(),
                     targets: targets.clone(),
                 };
             }

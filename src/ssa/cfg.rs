@@ -30,7 +30,7 @@ pub(super) fn term_succs(term: &Terminator) -> Vec<&str> {
             s
         },
         // computed goto: 目标集合就是全部 label BB（构造期已定）。
-        Terminator::Dispatch { targets } => targets.iter().map(|t| t.as_str()).collect(),
+        Terminator::Dispatch { targets, .. } => targets.iter().map(|t| t.as_str()).collect(),
         _ => vec![],
     }
 }
@@ -124,6 +124,27 @@ impl Dominators {
     /// 名字是否在图里（旧 `HashMap::get` 的 `Some/None` 语义）。
     pub(crate) fn contains(&self, name: &str) -> bool {
         self.index.contains_key(name)
+    }
+
+    /// `b` 的**直接支配者**（`idom`）。
+    ///
+    /// entry 与不可达块没有支配者 ⇒ `None`。调用方沿这条链向上走就得到
+    /// 「b 的支配链」—— 用来把「祖先上的定义在本块有效」这件事写成一张
+    /// 可累加的表（见 `lower.rs::insert_label_phis`）。
+    pub(crate) fn idom_of(&self, b: &str) -> Option<&str> {
+        let &j = self.index.get(b)?;
+        if !self.reachable[j] {
+            // 不可达块的支配集只有自己 ⇒ 没有（可用的）直接支配者。
+            return None;
+        }
+        let i = self.idom[j];
+        // `compute_dominators` 把 entry 的 idom 设成它自己（`idom[entry] = entry`），
+        // 所以「idom 指向自己」就是「没有支配者」—— 必须在这里断开，否则
+        // 「沿 idom 链向上走」的调用方会绕成死循环。
+        if i == SELF || i == j {
+            return None;
+        }
+        self.names.get(i).map(|s| s.as_str())
     }
 }
 
@@ -298,6 +319,7 @@ pub(super) fn dangling_refs(func: &Function) -> Vec<String> {
             Terminator::Ret { val: Some(o) } => names.extend(collect_uses_operand(o)),
             Terminator::Branch { cond, .. } => names.extend(collect_uses_operand(cond)),
             Terminator::SwitchTable { idx, .. } => names.extend(collect_uses_operand(idx)),
+            Terminator::Dispatch { target, .. } => names.extend(collect_uses_operand(target)),
             _ => {},
         }
         for n in names {
@@ -466,7 +488,7 @@ pub(super) fn is_cycle_entry(bb_name: &str, func: &Function, doms: &Dominators) 
                 }
                 s
             },
-            Terminator::Dispatch { targets } => targets.iter().map(|t| t.as_str()).collect(),
+            Terminator::Dispatch { targets, .. } => targets.iter().map(|t| t.as_str()).collect(),
             _ => vec![],
         };
         if succs.contains(&bb_name) {
@@ -495,7 +517,7 @@ pub(super) fn predecessor_counts(func: &Function) -> HashMap<String, usize> {
                 }
                 succs.push(default.as_str());
             },
-            Terminator::Dispatch { targets } => {
+            Terminator::Dispatch { targets, .. } => {
                 for tg in targets {
                     succs.push(tg.as_str());
                 }
