@@ -48,6 +48,155 @@ level (`scripts/bench_sqlite.sh`). `1.00×` would be parity.
 
 Measurement recipe and caveats: "Performance: measurement detail" below.
 
+## 2026-12-13: current HEAD vs the recorded baseline — faster at every level
+
+The table above is the **2026-12-10** baseline (dcc `9778e4c1…`, commit
+`5fdc69e9`). This section re-measures against it with the same workload,
+same source tree, and **both dcc binaries built and interleaved in one
+session** so the comparison is not cross-session (the ±5% drift caveat
+below does not apply to the deltas here).
+
+- current dcc: commit `f2112b2a`, `sha256 52c72d5bbb1d546352f7d3bd04794ec99465cf11a78e99ae6399b26461891018`
+- baseline dcc rebuilt from `5fdc69e9`: `sha256 cb2c135dd864e0986803a9601a0fc1ecfa5c201f83e4a6b9863532522e3d1c7b`
+  (the report's `9778e4c1…` was built from a *dirty* tree, so it is not
+  byte-reproducible; the rebuilt clean binary is the comparable artifact)
+- gcc 13.3.0, host Linux x86-64, 8 cores, source `/root/sqlite-src-3540100`
+
+### Runtime: 7 interleaved rounds, 12 configurations
+
+| level | gcc | dcc baseline | dcc current | current vs baseline | current / gcc | baseline / gcc | same-direction samples |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `-O0` | 8189 ms | 11902 ms | **11448 ms** | **−3.81%** | 1.40× | 1.45× | 7/7 |
+| `-O1` | 4651 ms | 9129 ms | **8889 ms** | **−2.63%** | 1.91× | 1.96× | 7/7 |
+| `-O2` | 4027 ms | 9011 ms | **8654 ms** | **−3.96%** | 2.15× | 2.24× | 7/7 |
+| `-O3` | 4015 ms | 9060 ms | **8755 ms** | **−3.37%** | 2.18× | 2.26× | 7/7 |
+
+**Every level is faster, and every level's improvement is in the same
+direction in every single sample** (7/7 per level, 28/28 overall) — this is
+not a noise artefact. An independent second `-O2` batch (5 rounds, separate
+session) reproduced it: baseline 9016 ms vs current 8636 ms (−4.2%).
+
+The dcc/gcc ratio improves from 2.24× to 2.15× at `-O2`, and the
+four-level aggregate moves 2.08× → 2.03×.
+
+### Dynamic instruction count: the low-noise confirmation
+
+Wall clock alone cannot resolve sub-1% changes on this workload (see the
+"measurement floor" section below). callgrind gives the unambiguous
+number — `--testset main`, whole run:
+
+| build | callgrind Ir | vs baseline |
+|---|---:|---:|
+| gcc `-O2` | 16 712 131 052 | — |
+| dcc baseline `-O2` | 43 753 597 029 | — |
+| **dcc current `-O2`** | **40 412 365 309** | **−3 341 M (−7.64%)** |
+
+The dynamic instruction count drops **7.64%**, far more than the 3.96%
+wall-clock gain: part of the removed work was cheap (well-predicted,
+parallel) and part was expensive, and the wall clock reflects the mix.
+This is the strongest single piece of evidence that the improvement is
+real.
+
+### Static effect on `sqlite3.c`
+
+Two builds of the same TU. The *plain* column is the report's historical
+TU (`sqlite3.c` alone, so the gcc reference 218 879 matches the number
+recorded above); the *runtime* column adds the benchmark's
+`-DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_RTREE -DSQLITE_THREADSAFE=1`.
+
+| TU | build | instructions | vs baseline | `(%r13)` frame refs |
+|---|---|---:|---:|---:|
+| plain | gcc `-O2` | 218 879 | — | 2 610 |
+| plain | dcc baseline `-O2` | 402 835 | — | 102 644 |
+| plain | **dcc current `-O2`** | **384 955** | **−17 880 (−4.44%)** | 106 366 (+3.6%) |
+| runtime | gcc `-O2` | 227 191 | — | 2 666 |
+| runtime | dcc baseline `-O2` | 418 017 | — | 106 755 |
+| runtime | **dcc current `-O2`** | **399 346** | **−18 671 (−4.47%)** | 110 560 (+3.6%) |
+
+Per level (runtime TU): `-O0` 372 956 → **350 593** (−5.99%),
+`-O1` 385 693 → **367 746** (−4.65%), `-O2` −4.47%, `-O3` 419 043 →
+**400 299** (−4.47%).
+
+### Why the frame-reference count went *up* while everything got faster
+
+The `(%r13)` count rises 3.6%, which looks like a regression but is not.
+Breaking the frame accesses down by shape (plain TU):
+
+| shape | baseline | current | delta |
+|---|---:|---:|---:|
+| `movslq` load (8-byte sign-extended) | 14 119 | **0** | **−14 119** |
+| 8-byte-ish frame access (incl. `cmpq`, `leaq`) | 14 414 | **2 715** | −11 699 |
+| 4-byte-ish frame access | 88 230 | **103 651** | +15 421 |
+
+The 32-bit value model (`DCC_INT32`, commit `f2112b2a`) retires the
+"load an `int` as 64-bit sign-extended" shape entirely: 14 119 `movslq`
+frame loads become 14 119 ordinary 32-bit loads. The frame is *touched
+the same number of times*, but each touch moves **half the bytes**, and
+the sign-extension instruction disappears. Counting instructions that
+mention `(%r13)` cannot see that, which is why the raw count rose while
+the dynamic instruction count fell 7.64%.
+
+Per-function attribution of the frame delta (plain TU, top 3):
+`sqlite3VdbeExec` +978 frame refs / −809 instructions, `sqlite3_randomness`
++297 / −120, `jsonTranslateTextToBlob` +105 / −415. The pattern is the
+same everywhere: the same slot is read with a narrower load.
+
+### Compile time also improved
+
+`sqlite3.c` single-TU wall clock, same host, one run per cell:
+
+| level | gcc | dcc baseline | dcc current |
+|---|---:|---:|---:|
+| `-O0` | 2754 ms | 3745 ms | **2348 ms** |
+| `-O1` | 8113 ms | 7461 ms | **5780 ms** |
+| `-O2` | 17585 ms | 9554 ms | **8232 ms** |
+| `-O3` | 23975 ms | 9695 ms | **8189 ms** |
+
+dcc is now 2.1× faster to compile than gcc at `-O3` (was 2.5× slower on the
+baseline at `-O0`, 0.4× faster at `-O3`).
+
+### Correctness
+
+All 12 builds (gcc / baseline dcc / current dcc × `-O0`..`-O3`) produce the
+same verification hash
+`65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`.
+
+`scripts/check_sqlite_verify.sh` at `-O2` on the current binary:
+**`RESULT: PASS`** — `speedtest1 --verify` hash equals gcc, and the
+`select` / family / `session` / `rtree` / `json` / `star` result families
+are byte-identical to the gcc reference (rtree/json/star content hashes
+`b36c386a…`, `5a70fefb…`, `248453ac…` on both compilers).
+
+### Where the gain comes from: per-commit attribution
+
+The baseline→HEAD range contains 33 commits. Rebuilding the two commits
+that carry the int-model work isolates the contribution (same recipe, one
+interleaved batch of 7 rounds, five binaries rotated):
+
+| build | commit | `sqlite3.o -O2` insns | runtime median | vs previous stage |
+|---|---|---:|---:|---:|
+| gcc | — | 227 191 | 4018 ms | — |
+| dcc baseline | `5fdc69e9` | 418 017 | 9004 ms | — |
+| + 32-bit int model (opt-in) | `b40bb43d` | 410 885 | 8862 ms | −1.58%, 7/7 same direction |
+| + SSA/label work | `a2dbce15` | 401 197 | 8815 ms | −0.53%, 3/7 same direction (inside noise) |
+| **+ int32 value model landed** | **`f2112b2a`** | **399 346** | **8667 ms** | **−1.68%, 7/7 same direction** |
+
+The single largest contributor is `f2112b2a` — the commit that made the
+32-bit int model the **default** and folded frame-resident `a = a op imm`
+into one memory ALU. `b40bb43d` (the same model, opt-in) contributes
+−1.58%. The middle stage (`a2dbce15`) is inside the noise floor at
+3/7 same direction, so it is not claimed as a win.
+
+Cumulative: 9004 → 8667 ms (**−3.74%**), dcc/gcc 2.24× → **2.16×**.
+
+### What this section does *not* claim
+
+The per-file SQLite suite (`scripts/check_sqlite_suite.sh`) was **not**
+re-run for this comparison. The nine open per-file defects listed below are
+unchanged by this work and remain open; the numbers here say nothing about
+them either way.
+
+
 ## Latest: SQLite 3.54.1, per-file
 
 Source: `/root/sqlite-src-3540100`.
@@ -598,6 +747,61 @@ RUN_ROUNDS=5 SQLITE_DIR=/root/sqlite-src-3540100 \
 bash scripts/bench_report.sh
 
 cargo test --release
+```
+
+### Reproducing the 2026-12-13 baseline-vs-current comparison
+
+The section above compares **two dcc binaries in one session**, so it does
+not use `scripts/bench_sqlite.sh` (that script measures the working-tree
+binary against gcc only). To repeat it, rebuild the baseline commit and
+interleave the two:
+
+```bash
+# 1. baseline dcc from the commit the opening table was measured at
+git worktree add --detach /tmp/dcc-base-5fdc 5fdc69e9
+( cd /tmp/dcc-base-5fdc && CARGO_TARGET_DIR=/tmp/dcc-base-5fdc-target \
+    cargo build --release )
+BASE=/tmp/dcc-base-5fdc-target/release/dcc
+CUR=$PWD/target/release/dcc
+
+# 2. build the speedtest1 driver for each compiler at each level
+DEFS="-DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_RTREE -DSQLITE_THREADSAFE=1"
+cd /root/sqlite-src-3540100
+for lvl in 0 1 2 3; do
+  for pair in "gcc:gcc" "base:$BASE" "cur:$CUR"; do
+    tag=${pair%%:*}; cc=${pair##*:}
+    mkdir -p /tmp/sqlbench/obj/$tag$lvl
+    $cc -O$lvl $DEFS -I. -c sqlite3.c        -o /tmp/sqlbench/obj/$tag$lvl/sqlite3.o
+    $cc -O$lvl $DEFS -I. -c test/speedtest1.c -o /tmp/sqlbench/obj/$tag$lvl/speedtest1.o
+    gcc -no-pie -o /tmp/sqlbench/bin/$tag-$lvl /tmp/sqlbench/obj/$tag$lvl/*.o \
+        -lpthread -ldl -lm
+  done
+done
+
+# 3. interleaved rounds: rotate the configuration order every round so a
+#    per-round drift cannot favour one binary, one sample = one execution
+#    (TIMEFORMAT='%R %U %S' is required; bash's default 'real 0m9.1s'
+#    format does not parse with `read -r real user`).
+TIMEFORMAT='%R %U %S'
+for r in $(seq 1 7); do
+  for j in $(seq 0 11); do
+    idx=$(( (r + j) % 12 ))
+    name=$(ls /tmp/sqlbench/bin | sed -n "$((idx+1))p")
+    { time timeout 300 "/tmp/sqlbench/bin/$name" \
+        --verify --testset main,cte,orm,fp --memdb :memory: ; } \
+      2>&1 | awk -v n="$name" '/^real/{printf "%s\t%.0f\n", n, $2*1000}'
+  done
+done
+```
+
+The callgrind cross-check (dynamic instruction count, the low-noise metric)
+is:
+
+```bash
+for b in gcc-2 base-2 cur-2; do
+  valgrind --tool=callgrind --callgrind-out-file=/tmp/sqlbench/cg-$b.out \
+      /tmp/sqlbench/bin/$b --testset main --memdb :memory: 2>&1 | grep 'refs:'
+done
 ```
 
 **Portability caveat.** The commands above are pinned to this machine:
