@@ -1,17 +1,21 @@
 # dcc: SQLite verification
 
-**Gate 1 (correctness) PASS; gate 2 (per-file) FAIL.** The gate-2 failure
-is the nine pre-existing diffs, not a regression. Host: Linux x86-64,
-8 cores, gcc 13.3.0.
-Latest gate: dcc `-O2`, commit `5fdc69e9`,
-`sha256 9778e4c15f98cfb0caeb8138df569e2114ea1f73bb7282bcac14bb670666be79`.
+**Gate 1 (correctness) FAIL (1 issue); gate 2 (per-file) FAIL (2 issues).**
+The gate-1 issue and one of the gate-2 issues are the **same** `-O2` crash
+family: the SSA physical-register-home allocator hands one register to two
+live locals, so 12 test files die with SIGSEGV. That family is a
+**regression introduced by `f20264b8`** (address-escape scoping), bisected
+on 2026-12-13; the gate-2 diffs are the nine pre-existing ones.
+Host: Linux x86-64, 8 cores, gcc 13.3.0.
+Latest gate: dcc `-O2`, commit `eab5376e`,
+`sha256 c8a5e80261b93a1847034ba977f905b91369cfc64f85d419ac0d20cc361df992`.
 
 Two gates, two verdicts:
 
 | gate | verdict |
 |---|---|
-| `scripts/check_sqlite_verify.sh` (`-O2`) | `RESULT: PASS` — speedtest1 content hash equals gcc, all six result families byte-identical |
-| `scripts/check_sqlite_suite.sh` (per-file, `-O2`) | `RESULT: FAIL (1 issue(s))` — 9 tests fail under dcc but pass under gcc |
+| `scripts/check_sqlite_verify.sh` (`-O0` and `-O2`) | `RESULT: FAIL (1 issue(s))` — `-O2` `test/wal3` stops at `wal3-10.1.1` with SIGSEGV; everything else (speedtest1 content hash, all six result families, rtree/json/star) is byte-identical to gcc |
+| `scripts/check_sqlite_suite.sh` (per-file, `-O0` and `-O2`) | `RESULT: FAIL (2 issue(s))` — 6 diffs at `-O0` and 9 at `-O2`, all pre-existing; plus 12 files that crash at `-O2` |
 
 The nine failures are **not** new: the baseline binary (the same tree at
 commit `4530d12b`, i.e. without the SSA fix `486cd49f`) fails the identical
@@ -973,7 +977,22 @@ of 99 / 11 / 16 / 9 / 4 / 67 / 50 / 38 / 33 / 7 / 490 / 32954 tests
 respectively) ⇒ the crash family is the SSA physical-register-home
 interference defect, i.e. two live locals share one register home and one
 clobbers the other (`docs/p12-physreg-spill-design.md` §5 has the
-statement-level root cause). Not fixed yet.
+statement-level root cause).
+
+**Regression introduced by `f20264b8`** (bisected with the same build
+argv, only the compiler swapped):
+
+| compiler | `test/wal3` | `test/sort` |
+|---|---|---|
+| `a2dbce15` (before the int32 value model) | pass | pass |
+| `0bbc1647` (= `f2112b2a` + memcpy inlining) | pass | pass |
+| **`f20264b8`** (address escape scoped to the declaring function) | **SIGSEGV** | **SIGSEGV** |
+| `HEAD` | SIGSEGV | SIGSEGV |
+
+`f20264b8` narrowed the "may this local take a register home" test from a
+program-wide name union to the declaring function, so far more locals became
+register-resident — and that exposed the (older) interference defect. Not
+fixed yet.
 
 ## Fixed defects
 
