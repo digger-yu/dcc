@@ -2,10 +2,11 @@ foo:
 push %r13
 mov %rsp,%r13
 sub $0x260,%rsp
-mov %rdi,-0x30(%r13)
-movups %xmm0,-0x28(%r13)
-mov -0x28(%r13),%rax
-mov -0x20(%r13),%rdx
+mov %rbx,-0x8(%r13)
+mov %rdi,%rbx
+movups %xmm0,-0x30(%r13)
+mov -0x30(%r13),%rax
+mov -0x28(%r13),%rdx
 mov %rax,-0x248(%r13)
 mov %rdx,-0x240(%r13)
 mov $0x0,%eax
@@ -28,12 +29,13 @@ mov %rax,%rdx
 mov %rax,-0x258(%r13)
 mov %rdx,-0x250(%r13)
 lea -0x258(%r13),%rax
-mov %rdi,%rax
+mov %rbx,%rax
 mov %rax,%rdi
 lea -0x258(%r13),%rsi
 mov $0x10,%ecx
 rep movsb (%rsi),(%rdi)
 xor %eax,%eax
+mov -0x8(%r13),%rbx
 add $0x260,%rsp
 pop %r13
 ret

@@ -166,11 +166,19 @@ impl Codegen {
     }
     /// 汇总全程序里「地址被取走」的对象根名，一个 Codegen 实例只算一次。
     ///
-    /// 为什么是程序级而不是当前函数级：file-scope 的 `register asm` 变量可以在
+    /// 为什么全局对象是程序级而不是当前函数级：file-scope 的 `register asm` 变量可以在
     /// **任何**一个函数里被取址，只看本函数体会漏。判据本身复用
     /// `ast_gvn::addr_escaped_names`，后端不再自己爬一遍 AST —— 两套逸出判据里弱的
-    /// 那一套会决定产物正确性。集合按名字索引，所以同名变量在别处被取址会一并
-    /// 取消绑定（偏保守：只丢绑定，不丢正确性）。
+    /// 那一套会决定产物正确性。
+    ///
+    /// **但局部对象必须按函数作用域判**（本函数改动）：集合按名字索引，若把局部
+    /// 变量也并进程序级集合，则「别的函数里有个同名变量被取址」会连带取消本函数
+    /// 同名局部（典型是 `p`/`i`/`j`/`flags`/`n` 这类短名）的寄存器家。实测
+    /// SQLite `sqlite3.c -O2`：程序级并集让 `sqlite3SrcListDup` 的 `p`/`flags`
+    /// 两个形参的 `Param::home`（`%r12`/`%r14`）在发射时被跳过、形参改落帧槽，
+    /// 每次使用都从内存重载（`sqlite3.o` 上帧重载 42 783 条，占全部指令 10.2%）。
+    /// 局部变量的取址只可能被**本函数**（及其嵌套函数体，`addr_escaped_names`
+    /// 对嵌套体递归）看到，所以局部判据取本函数集合即可；file-scope 对象仍走程序级。
     fn collect_addr_escaped(&mut self, prog: &Program) {
         if self.addr_escaped_done {
             return;
@@ -198,6 +206,32 @@ impl Codegen {
             self.addr_escaped
                 .extend(crate::ast_gvn::addr_escaped_names(b));
         }
+    }
+
+    /// **局部**对象的名字是否允许绑定到物理寄存器（地址逸出者不允许）。
+    ///
+    /// 判据取**本函数**的逸出集合，而不是程序级并集：`addr_escaped` 是全程序
+    /// 按名字的并集，用它判局部变量会把「别的函数里的同名变量被取址」误判成
+    /// 「本函数的这个局部被取址」。短名（`p`/`i`/`j`/`flags`/`n`）在 C 程序里
+    /// 到处都是，这个误判会成片地取消形参的寄存器家 —— SQLite 上实测的后果是
+    /// 形参落帧槽 + 每次使用重载（帧重载占全部指令 10.2%）。
+    ///
+    /// 正确性依据：本函数的局部变量只可能被**本函数**的代码取址；嵌套函数经
+    /// 静态链访问外层变量，而 `ast_gvn::addr_escaped_names` 对嵌套函数体是
+    /// **递归**的（`walk_addr_of` 的 `Decl::Func` 臂），所以本函数的集合已经
+    /// 覆盖「嵌套函数取了外层变量的地址」这一情形。
+    pub(crate) fn local_binding_allowed(&self, fname: &str, name: &str) -> bool {
+        // file-scope 对象不在任何函数的名字空间里，判据只能是程序级并集。
+        if self.is_global_not_local(name) {
+            return !self.addr_escaped.contains(name);
+        }
+        if let Some(facts) = emit_facts() {
+            if let Some(ff) = facts.funcs.get(fname) {
+                return !ff.escaped_names.contains(name);
+            }
+        }
+        // 无事实集（`DCC_FACTS_OFF=1`）：退回程序级并集（旧行为，偏保守但不错值）。
+        !self.addr_escaped.contains(name)
     }
 
     /// 该名字是否允许绑定到物理寄存器（地址逸出者不允许）。声明处的两条路径共用。
@@ -418,7 +452,7 @@ impl Codegen {
             if !crate::ssa::regalloc::bindable_ty(&v.ty) {
                 continue;
             }
-            if !self.register_binding_allowed(name) {
+            if !self.local_binding_allowed(&f.name.name, name) {
                 continue;
             }
             // 取一个还没被占的号；被占就跳过它（不挤掉用户/全局的绑定）。
@@ -784,10 +818,47 @@ impl Codegen {
             let (Some(nm), Some(loc)) = (p.name.as_ref(), p.home) else {
                 continue;
             };
-            if !self.register_binding_allowed(&nm.name) {
+            // 形参是**局部**对象：逸出判据按本函数作用域取，不用程序级并集。
+            // 短名（`p`/`i`/`j`/`flags`）在别的函数里被取址时，本函数的同名形参
+            // 不该跟着失去寄存器家 —— 那会让形参落帧槽、每次使用都从内存重载。
+            if !self.local_binding_allowed(&f.name.name, &nm.name) {
                 continue;
             }
             self.homes.insert(nm.name, (loc, p.ty.clone()));
+        }
+        // 诊断探针：`DCC_PARAM_HOME_DUMP=1` 时打印每个形参的 `Param::home` 与
+        // 注入后的 `homes` 查表结果（两者不一致 ⇒ 形参家在中途被改写或没注入）。
+        // 只读诊断，不进产物字节。
+        if std::env::var_os("DCC_PARAM_HOME_DUMP").is_some() {
+            for p in f.params.iter() {
+                let nm = p
+                    .name
+                    .as_ref()
+                    .map(|n| n.name.to_string())
+                    .unwrap_or_default();
+                let got = self
+                    .homes
+                    .get(nm.as_str())
+                    .map(|(l, _)| match l {
+                        crate::location::Location::Reg(r) => {
+                            format!("Reg({})", r.n)
+                        },
+                        crate::location::Location::Stack(o) => format!("Stack({o})"),
+                        crate::location::Location::Spill(s) => format!("Spill({s})"),
+                        crate::location::Location::Imm(_) => "Imm".to_string(),
+                    })
+                    .unwrap_or_else(|| "none".to_string());
+                eprintln!(
+                    "PARAM-HOME fn={} param={nm} param_home={:?} homes={got}",
+                    f.name.name,
+                    p.home.map(|l| match l {
+                        crate::location::Location::Reg(r) => format!("Reg({})", r.n),
+                        crate::location::Location::Stack(o) => format!("Stack({o})"),
+                        crate::location::Location::Spill(s) => format!("Spill({s})"),
+                        crate::location::Location::Imm(_) => "Imm".to_string(),
+                    })
+                );
+            }
         }
         // 后端自选的家必须在 `resync_pins` / `reset_reg_tracker` **之前**注入：
         // 那两个函数从 `homes` 里取号去 claim 与 patch 序言保存，晚一步就会把

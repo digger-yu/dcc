@@ -1715,7 +1715,11 @@ impl Codegen {
         // 地址被取走的对象不得绑到物理寄存器：绑定后那个栈槽再没人写过，`&v` 的读者
         // 拿到旧值/垃圾（GCC 遇到逸出同样是忽略绑定，而规划期总是先分好了槽，
         // 退回内存路径无风险）。
-        if !self.register_binding_allowed(&v.name.name) {
+        //
+        // 局部对象按**本函数**作用域判逸出（`local_binding_allowed`）：程序级并集
+        // 会把「别的函数里的同名变量被取址」误判成「本函数的这个局部被取址」，
+        // 成片取消短名局部（`p`/`i`/`j`/`flags`）的寄存器家。
+        if !self.local_binding_allowed(&self.current_func_name.clone(), &v.name.name) {
             return false;
         }
         let home = match &v.register_name {
