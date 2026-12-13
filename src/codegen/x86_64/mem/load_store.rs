@@ -120,13 +120,17 @@ pub fn push_reg(cg: &mut Codegen, reg: u8) {
     // 栈因此失衡：`push64(6)` 压的是 r15、`pop64(6)` 弹给 rsi，调用方
     // rsi 被写坏且 rsp 差 8 字节。实测把 objtool（host 工具，由 dcc 自举）
     // 编成「所有对象都 can't decode instruction」的废品，也让内核
-    // `__builtin_memcpy` 内联序列全线失效。这里直接按规则编码。
-    if reg < 8 {
-        cg.emit(&[0x50 | reg]);
-    } else {
-        // push r8-r15: REX.B + 0x50+(reg-8)
-        cg.emit(&[0x41, 0x50 | (reg - 8)]);
-    }
+    // `__builtin_memcpy` 内联序列全线失效。现在走类型化 Stack 指令，
+    // 编码由 `Codegen::push` 按 reg 号合并（字节与旧表一致）。
+    //
+    // **为什么必须是类型化**（不是裸字节）：函数体内的 push/pop 要记进
+    // `stack_shift` 这本账（`Codegen::push`/`pop` 是本后端唯一的函数内
+    // push/pop 形态），调用点据此判断 call 处 rsp 偏了多少、要不要补一次
+    // `sub rsp, N`。裸字节路径不记账 ⇒ 「push 之后又发一次调用」时
+    // call 处的 rsp 偏 8，被调方的 16 字节对齐栈槽（movaps）会 #GP。
+    // 实测（`memcpy(g(), sbuf, 16)`，被调方取自己的 16 字节对齐局部地址）：
+    // gcc 恒为 0，裸字节路径下为 8。
+    cg.push(reg);
 }
 
 /// Pop a 64-bit value from stack into register.
@@ -137,18 +141,8 @@ pub fn push_reg(cg: &mut Codegen, reg: u8) {
 /// * `cg` - Codegen context
 /// * `reg` - Destination register
 pub fn pop_reg(cg: &mut Codegen, reg: u8) {
-    if reg == 0 {
-        // rax
-        cg.emit(&[0x58]); // pop rax
-    } else if reg >= 8 {
-        // pop r8-r15: 0x41 0x58 + (reg-8)
-        cg.emit(&[0x41, 0x58 | (reg - 8)]);
-    } else if reg == 4 {
-        // rsp handled specially
-        cg.emit(&[0x5C]); // pop rsp
-    } else {
-        cg.emit(&[0x58 | reg]); // pop other regs
-    }
+    // 记账理由同 `push_reg`：pop 也要从 `stack_shift` 里减掉那 8 字节。
+    cg.pop(reg);
 }
 
 /// Align stack pointer to specified alignment (typically 16 or 32 bytes).
