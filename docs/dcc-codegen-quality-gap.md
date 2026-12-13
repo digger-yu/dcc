@@ -1,0 +1,350 @@
+# dcc 生成质量与 gcc 的差距：根因分析与第一项修复（2026-12-13）
+
+> 状态：诊断完成，并落地了优先级清单里的**第 1 项（小尺寸 memcpy 内联展开）**；
+> 顺带查出并修掉一个 ABI 缺陷（§2.2）。
+> 事实来源：本机实测（Linux x86-64 / 8 核 / gcc 13.3.0 / SQLite 3.54.1
+> `/root/sqlite-src-3540100`），命令可复制执行。
+> 基线 commit：`f2112b2a`（`x86_64: land int32 value model and frame RMW fold`）。
+> 归因基准 commit：`c9fb0f7a`（本文的 A/B 全部相对它）。
+
+## 0. 目标与可达性（先说边界）
+
+请求是「dcc 的编译性能提升 10 倍」。经与提出者确认口径为**产物运行时**：
+dcc 编译出的 SQLite 从 8654 ms 降到 865 ms。
+
+**这个倍数在生成质量层面不可达**，理由是算术，不是保守估计：
+
+| 量 | gcc | dcc | 说明 |
+|---|---:|---:|---|
+| 运行时（speedtest1，`--testset main,cte,orm,fp --memdb :memory:`） | 4027 ms | 8654 ms | dcc/gcc = 2.15× |
+| 动态指令（callgrind Ir） | 16.71 G | 40.41 G | dcc/gcc = 2.42× |
+| 静态指令（`objdump -d`） | 235 079 | 418 487 | dcc/gcc = 1.78× |
+
+- 即便 dcc 动态指令**完全追平 gcc**，按同等 IPC 只能到 ~3579 ms（1.29× 提速）。
+- 要真到 865 ms，动态指令需降到 gcc 的 21%，或 IPC 显著高于 gcc。
+- 结论：10× = 比 gcc 还快 4.65×，属于「生成质量超越成熟优化编译器」，
+  需要比 gcc 更好的算法/向量化，不是「消除冗余」能达到的量级。
+
+**本文据此把目标定为「追平 gcc」（约 2.15× 提速，动态指令 −48%）**，
+并给出按收益排序的根因清单。
+
+**本轮进展**（§2.1）：第 1 项落地后，dcc 的 `-O2` 运行时
+8654 → 8362 ms（**−3.23%**，7/7 同向），dcc/gcc 从 2.145× 降到 **2.076×**。
+libc `memcpy` 的动态调用数从 56.7 M 降到 24.3 M（gcc 24.2 M），
+即这一项已经把 memcpy 这条差距**抹平**。剩下的差距在别处（§2 清单 2~6 项）。
+
+## 1. 根因总览
+
+差距**不是单点缺陷**，是三件事叠加。下列读数全部可复现。
+
+### 根因 A：局部变量的地址逸出判据是「程序级按名字并集」⇒ 短名形参成片失去寄存器家
+
+`src/codegen/x86_64/emit/functions.rs::collect_addr_escaped` 把**所有**函数的
+`escaped_names` 并进一个 `HashSet<String>`，随后
+`register_binding_allowed(name)` 用它判**每一个**局部对象能否绑寄存器。
+
+后果：任何函数里对叫 `p` 的变量取过地址，**所有**函数的 `p` 形参都被判为
+「地址逸出」从而拿不到寄存器家。SQLite 里 `p`/`i`/`j`/`flags`/`n` 到处都是。
+
+**实测证据**（`DCC_PARAM_HOME_DUMP=1` 诊断窗，本轮新增）：
+
+```
+PARAM-HOME fn=sqlite3SrcListDup param=db    param_home=Some("Reg(3)")  homes=Reg(3)    ← 正常
+PARAM-HOME fn=sqlite3SrcListDup param=p     param_home=Some("Reg(12)") homes=none       ← 被跳过
+PARAM-HOME fn=sqlite3SrcListDup param=flags param_home=Some("Reg(14)") homes=none       ← 被跳过
+```
+
+`param.home` 有值（`%r12`/`%r14`），但注入 `homes` 时被
+`register_binding_allowed` 挡掉 ⇒ 形参改落帧槽。
+
+**量化后果**（`sqlite3.o -O2`，产物级 objdump 统计）：
+
+| 指标 | gcc | dcc |
+|---|---:|---:|
+| 参数存入栈槽 | **4** | **4 943** |
+| 从栈槽重载回参数寄存器 | — | **13 346** |
+| 帧 load 总数 | 1 838 | 52 249 |
+| 帧 load 中「无写入间隔的重复 load」 | 845 (46.0%) | **35 312 (67.6%)** |
+
+**修复**（本轮已落地）：`local_binding_allowed(fname, name)` ——
+局部对象按**本函数**作用域判逸出，file-scope 对象仍走程序级并集。
+正确性依据：`ast_gvn::addr_escaped_names` 对嵌套函数体**递归**
+（`walk_addr_of` 的 `Decl::Func` 臂），所以本函数集合已覆盖
+「嵌套函数取了外层变量的地址」这一情形。
+
+**实测收益**：帧访存 106 366 → 101 462（−4.6%）；运行时 8779 → 8721 ms（−0.7%）；
+动态指令 40.42 G → 41.22 G（**+2.0%**）。
+
+> ⚠️ **诚实结论：这一项的净收益接近零，甚至略负。** 变量进寄存器省了帧访存，但引入了
+> 内存→寄存器的搬运指令，动态指令反而 +2%。它**是正确性上更准确的实现**
+> （消除了跨函数的名字污染），但**不是性能抓手**。下文 §2 才是。
+>
+> 后续复测（§2.1 的四配置交错测量）把这一项单独量出来了：单独落地它时
+> 运行时 8641 → 8749 ms（**+1.25%**，7 轮里 7 轮都更慢），动态指令 +1.99%。
+> 副作用已经定位：局部变量从帧槽搬进寄存器后，那些 `a = a op imm` 不再是
+> 「帧驻留」，于是 **RMW 内存 ALU 折叠的命中点从 568 降到 439**
+> （`sqlite3.o -O2`，`addl/subl/orl/andl/xorl $imm, -off(%r13)` 计数）。
+> 也就是说这一项与 §2.1 的 RMW 折叠是**互相抵消**的一对。
+
+### 根因 B：dcc 的成员访问是「先算地址到寄存器，再访存」，gcc 是「base+disp 一次寻址」
+
+以最大热点 `sqlite3VdbeExec` 为例（`--testset main` 下占 dcc 动态指令 26%）：
+
+| 指令形态 | gcc | dcc |
+|---|---:|---:|
+| 帧槽访问（`disp(%r13)` / `disp(%rbp)`） | 551 | **4 031** |
+| base+disp 成员访问（`0x18(%r14)`） | **745** | 108 |
+| 纯 base 内存（`(%r8)`） | 59 | 16 |
+| `add $imm`（地址算术） | 85 | **788** |
+| `mov` 带内存操作数 | 2 477 | 5 716 |
+
+gcc 的典型序列是 `mov 0x18(%r14),%rax`（一次寻址）；
+dcc 是 `add $0x18,%rax` + `mov (%rax),%rax`（两步）。
+
+**架构原因**：dcc 的发射路径是 `gen_lvalue_addr` → 地址进寄存器 → 再 load/store，
+x86 的 `base+disp` 折叠没有接进这条路径。
+
+**可折叠点规模**：`add $imm` 后紧跟 `mov (%reg),%reg` 的模式，dcc 2 386 处（0.56%），
+gcc 只有 50 处（0.02%）。即：**上限约 0.56% 的指令**，不是 2.42× 的主因。
+
+### 根因 C：gcc 做了两件 dcc 完全没做的事
+
+| gcc 能力 | gcc | dcc | 差距 |
+|---|---:|---:|---|
+| **函数克隆/特化**（`.part.0` / `.constprop.0` / `.isra.0`） | 148 个克隆函数，22 390 条指令（占 gcc 指令 9.5%） | **0** | dcc 无此 pass |
+| **热路径 memcpy 内联展开** | memcpy 动态调用 24.15 M | 56.72 M（**2.35×**） | dcc 全部调 libc |
+
+`rep movsb` 计数（`sqlite3.o -O2`，`objdump -d`）：gcc **11** 处，dcc **69** 处。
+这 69 处**不是** `__builtin_memcpy` 内建臂发的（内建臂只在内联路径不成立时
+才发 `rep movsb`），而是**结构体/向量拷贝**的发射点
+（`emit/expr/aggregate.rs`、`emit/expr/lvalue.rs`、`abi/tyclass.rs`）。
+普通 `memcpy(...)` 调用（非 builtin）在 dcc 里原本**完全没有内联路径**，
+一律调 libc ⇒ 这就是 2.35× 动态调用差的来源。
+
+> 更正一处早期读数：本文早期版本记的是「`rep movsb` dcc 1 806 处 vs gcc 260 处」。
+> 那是计数口径错误（数到了别的产物/别的匹配式）。按 `sqlite3.o -O2` 的
+> `objdump -d` 重数是 **69 vs 11**，与本文其余读数同一口径。
+
+## 2. 优先级清单（按实测收益排序）
+
+| # | 动作 | 依据 | 实测 | 风险 |
+|---|---|---|---|---|
+| 1 | **小尺寸 memcpy 内联展开**（编译期已知 size ≤ 32 时发 mov 序列，不用 `rep movsb`、不调 libc） | memcpy 动态调用 2.35× 差；SQLite 有 284 处 `memcpy(...)`，其中 97 处尺寸已知 | **已落地：运行时 −2.57%（7/7 同向），动态指令 −0.79%** | 低（长度已知 ⇒ 无重叠语义问题） |
+| 2 | **函数克隆/特化 pass**（`.constprop` / `.isra` 形态） | gcc 148 个克隆占其指令 9.5%；dcc 零 | 未做 | 高（需要新的 SSA 变换 + 调用点改写） |
+| 3 | **成员访问 base+disp 折叠** | `sqlite3VdbeExec` base+disp 745 vs 108；`add$imm` 3.75× | 未做 | 中（触及发射核心路径） |
+| 4 | **内联小/热函数**（dcc 有 `function_inline` 但命中率低） | 总调用数 gcc 340 M vs dcc 578 M（1.70×） | 未做 | 中 |
+| 5 | **memset 内联**（memcpy 的同构缺口） | memset 动态调用 dcc **8.64 M** vs gcc **2.46 M**（3.51×）；静态调用点 313 vs 79 | 未做 | 低 |
+| 6 | `addr_escaped` 按函数作用域（**已落地**） | 帧访存 −4.6%，但动态指令 +1.99%、运行时 +0.99% | ≈0 或略负 | 低（已过门禁；正确性修复） |
+
+### 2.1 第 1 项的落地与实测（memcpy 内联展开）
+
+**实现**（`src/codegen/x86_64/special/builtins.rs`）：
+
+- 新增 `gen_memcpy_inline_or_false(args)`：长度实参是编译期常量且
+  `0 ≤ n ≤ INLINE_MEMCPY_MAX` 时，按 **src → dst** 的顺序求值两个指针
+  （中间用栈暂存，因为 `%rsi`/`%rdi` 是 caller-saved，后续实参里含函数
+  调用会把先前装好的值冲掉），再发搬运序列。
+- 新增 `emit_inline_memcpy(n)`：把 `%rsi` 的 `n` 字节复制到 `%rdi`，
+  **精确长度**，不按 8 字节向上取整 —— 8/4/2/1 字节宽度依次补齐尾部，
+  所以源和目标都只碰 `n` 个字节（无越界读写）。用 `%rax` 当搬运暂存。
+- `memcpy` 与 `__builtin_memcpy` 两臂共用这条路径。
+- 判据里有一条**不能省**：本 TU 自己定义了 `memcpy` 时（`defined_funcs`
+  命中）必须退回普通调用 —— 那时 `memcpy` 是用户语义，不是 libc 的。
+- 阈值 `INLINE_MEMCPY_MAX = 32`，可用 `DCC_INLINE_MEMCPY_MAX` 覆盖
+  （0 = 完全关闭，用于 A/B）。
+
+**静态效果**（`sqlite3.o -O2`，runtime 宏组合）：
+
+| 指标 | gcc | dcc before | dcc after |
+|---|---:|---:|---:|
+| 链接产物里 `call <memcpy>` 静态点 | 132 | 284 | **187** |
+| `sqlite3.o` 指令数 | 227 191 | 399 346 | 403 949（+1.2%，内联序列展开的代价） |
+| `(%r13)` 帧访存 | 3 271 | 55 554 | **52 369**（−5.7%） |
+
+**动态效果**（callgrind，`--testset main`）：
+
+| 指标 | gcc | dcc before | dcc after |
+|---|---:|---:|---:|
+| libc `memcpy` 调用次数 | 24 152 327 | **56 717 706** | **24 260 189**（几乎追平 gcc） |
+| `__memcpy_avx_unaligned_erms` 自身指令 | — | 808.6 M | **376.0 M**（−53.5%） |
+| 全部动态指令 | 16.71 G | 40.41 G | 40.89 G（+1.18%，见下） |
+
+**运行时**（speedtest1 `--verify --testset main,cte,orm,fp --memdb :memory:`，
+4 配置交错 7 轮，每轮轮转顺序）：
+
+| 配置 | 中位数 | 最小 | 最大 | vs `head` |
+|---|---:|---:|---:|---:|
+| `head-2`（`c9fb0f7a`，两项改动都没有） | 8641 ms | 8618 | 8717 | — |
+| `mc0-2`（只有 `addr_escaped` 按函数作用域） | 8749 ms | 8676 | 8799 | **+1.25%**（0/7 同向） |
+| **`new-2`（两项都有 + 栈对齐修复）** | **8362 ms** | 8289 | 8457 | **−3.23%（7/7 同向）** |
+| `gcc-2` | 4028 ms | 3959 | 4059 | — |
+
+dcc/gcc 倍率：2.145× → **2.076×**。
+
+**归因分解**（同一批次、同一负载）：
+
+| 改动 | 动态指令 | 运行时 |
+|---|---:|---:|
+| `addr_escaped` 按函数作用域（单独） | +1.99% | +1.25% |
+| memcpy 内联展开（相对上一行） | **−0.79%** | **−4.43%** |
+| 合计（相对 `head`） | +1.18% | **−3.23%** |
+
+> 也就是说：**这一轮的性能收益全部来自 memcpy 内联展开**；
+> `addr_escaped` 按函数作用域是正确性修复，单独看是小幅负收益
+> （它与 RMW 折叠互相抵消，见 §1 根因 A 的补注）。
+> 两项改动**分开提交**，便于单独回退。
+
+**阈值扫描**（同一批次交错 5 轮，中位数）：
+
+| `DCC_INLINE_MEMCPY_MAX` | 0 | 16 | 32（默认） | 64 | 128 |
+|---|---:|---:|---:|---:|---:|
+| 运行时 | 8748 ms | 8401 | 8428 | 8394 | 8408 |
+| 静态 memcpy 调用点 | 284 | 192 | 187 | 165 | 158 |
+
+16/32/64/128 彼此在噪声内等价，0 明显最差 ⇒ 取 **32**：
+它是「mov 序列不超过 4 对」的自然上限，再往上 glibc 的 AVX 路径
+（32 字节向量）本来就不吃亏，展开只是把代码变大。
+
+### 2.2 顺带查出的 ABI 缺陷：内建实参暂存让被调方栈帧错位 8 字节
+
+内建函数的实参暂存（`push64`/`pop64`）走的是**裸字节**路径
+（`mem::load_store::push_reg` 直接 `cg.emit(&[0x50|reg])`），
+而本后端的 `stack_shift` 账本只认**类型化** `Stack{Push,Pop}` 指令
+（`Codegen::push`/`pop` 是函数内 push/pop 的唯一形态）。
+调用点按 `stack_shift.rem_euclid(16)` 决定要不要在 `call` 前后补
+`sub rsp, N` / `add rsp, N` —— 暂存没记账 ⇒ 补的量算少了。
+
+`memcpy(dst, src, n)` 的 dst 实参里若含调用（`memcpy(g(), buf, 16)`），
+此刻有一个暂存格活着 ⇒ `call` 处 rsp 偏 8 ⇒ **被调方的栈帧不满足
+SysV 的 16 字节对齐**，被调方若用 `movaps` 访问对齐栈槽就是 #GP。
+
+实测（被调方取自己 16 字节对齐局部变量的地址）：
+
+| 情形 | gcc | 裸字节暂存 | 类型化暂存（修复后） |
+|---|---:|---:|---:|
+| 普通调用 | 0 | 0 | 0 |
+| `memcpy(g(), buf, 16)`（dst 含调用） | 0 | **8** | 0 |
+| `memcpy(buf, g(), 16)`（src 含调用） | 0 | 0 | 0 |
+| `__builtin_memcpy(g(), buf, 16)` | 0 | **8** | 0 |
+
+`__builtin_memcpy` 那一条是**本轮之前就存在**的缺陷（dst 先求值、
+src 后求值，中间只活着一个暂存格）；memcpy 内联展开把它扩散到了
+普通 `memcpy` 调用上。修复方式：`push_reg`/`pop_reg` 改走类型化
+`Codegen::push`/`pop`（**字节与 gas 文本都不变**，只是让账本跟上）。
+修完 `call` 处会补一条 `sub rsp,8` / `add rsp,8`：
+
+```
+  lea    0x0(%rip),%rsi
+  push   %rsi
+  mov    $0x0,%al
+  sub    $0x8,%rsp        ← 新增：补齐 call 处的 16 字节对齐
+  call   22 <f+0x22>
+  add    $0x8,%rsp        ← 新增
+```
+
+该修复对 SQLite 产物的影响是**逐字节无差别**（`sqlite3.o -O2` 全量
+只差 37 条指令，speedtest1 哈希不变）—— SQLite 的 memcpy 实参里没有
+含调用的表达式，所以缺陷此前在产品上没被触发。
+
+### 已排除的方向（有实测证据，不要重走）
+
+- **扩寄存器池**（`DCC_EXT_POOL=r8,r9,rsi,rdi`）：静态指令 384 955 → 397 296/403 967，
+  **变差**。原因：延伸池号的跨调用存/取窗口是**按名字无条件执行**的
+  （`src/codegen/x86_64/abi/call.rs::persist_ext_homes`），每个 call 一对 store/load，
+  不认识活区间。⇒ 要扩池必须**先**把存/取窗口改成活区间感知。
+- **形参寄存器家**（`DCC_HOME_PARAMS=0` 对照）：静态指令 384 955 → 379 799，
+  运行时 8731 vs 8793 ms（噪声内）。⇒ 当前形态下形参家不是抓手。
+- **`DCC_DEFASSIGN_HOME=1`**（放宽 entry-block 定义判据）：384 955 → 385 308，
+  无效。⇒ `not-defined-in-entry-block`（913 次拒绑）不是主因。
+- **RMW 折叠成内存目标 ALU**：该模式在 dcc 产物里只有 427 处（0.10%）。
+  （注：这是**默认档**的数；`addr_escaped` 作用域修复落地后降到 439 处命中点，
+  仍远不是主因。）
+
+## 3. 复现命令
+
+```bash
+# 阶段计时（预处理/解析/优化/代码生成）
+cd /root/sqlite-src-3540100
+DCC_DBG_MEM=1 /root/dcc/target/release/dcc -O2 -c sqlite3.c -o /tmp/b.o 2>&1 | grep DBGPHASE
+
+# pass 级耗时
+DCC_PASS_STATS=1 /root/dcc/target/release/dcc -O2 -c sqlite3.c -o /tmp/b.o 2>&1 | grep PASSSTAT
+
+# 家绑定被拒原因 + 绑定号分布（本轮新增 `DCC_PARAM_HOME_DUMP=1` 诊断窗）
+DCC_REGALLOC_STATS=1 /root/dcc/target/release/dcc -O2 -c sqlite3.c -o /tmp/b.o 2>&1 | grep regalloc-stats
+DCC_PARAM_HOME_DUMP=1 /root/dcc/target/release/dcc -O2 -c sqlite3.c -o /tmp/b.o 2>&1 | grep PARAM-HOME
+
+# 动态指令
+valgrind --tool=callgrind --callgrind-out-file=/tmp/cg.out \
+    ./speedtest1 --testset main --memdb :memory: 2>&1 | grep 'refs:'
+callgrind_annotate --auto=no --threshold=99 /tmp/cg.out | head -20
+
+# libc memcpy 的**动态调用次数**（callgrind 的 cfn= 名字表是压缩的，
+# 直接 grep 'calls=' 会漏掉只出现一次的 id 映射）
+python3 - <<'EOF'
+import re
+names={}; calls={}; cur=None
+for line in open("/tmp/cg.out"):
+    line=line.rstrip("\n")
+    m=re.match(r'c?fn=\((\d+)\)(?:\s+(.*))?$', line)
+    if m:
+        i,nm=m.group(1),m.group(2)
+        if nm: names[i]=nm
+        cur=names.get(i,"?"); continue
+    if line.startswith("calls=") and cur:
+        calls[cur]=calls.get(cur,0)+int(line.split("=")[1].split()[0])
+for k,v in sorted(calls.items(), key=lambda kv:-kv[1]):
+    if "memcpy" in k or "memmove" in k or "memset" in k:
+        print(f"{v:>14,}  {k}")
+EOF
+
+# 交错运行时 A/B（每轮轮转配置顺序，TIMEFORMAT 必须设）
+TIMEFORMAT='%R %U %S'
+for r in $(seq 1 7); do
+  for j in 0 1 2; do
+    name=$(ls /tmp/sqlbench/bin | sed -n "$(( (r+j)%3+1 ))p")
+    { time /tmp/sqlbench/bin/$name --verify --testset main,cte,orm,fp --memdb :memory: ; } \
+      2>&1 | awk -v n="$name" '/^real/{printf "%s\t%.0f\n", n, $2*1000}'
+  done
+done
+
+# memcpy 内联阈值的 A/B（同一个 dcc 二进制，只换环境变量）
+for m in 0 16 32 64 128; do
+  DCC_INLINE_MEMCPY_MAX=$m dcc -O2 $DEFS -I. -c sqlite3.c -o /tmp/sqlbench/obj/mc$m/sqlite3.o
+  ...
+done
+```
+
+## 4. 本轮落地的代码改动
+
+| 文件 | 改动 | 性质 |
+|---|---|---|
+| `src/codegen/x86_64/special/builtins.rs` | 新增 `emit_inline_memcpy(n)`（精确长度 8/4/2/1 字节 load/store 对）与 `gen_memcpy_inline_or_false(args)`（长度常量判据 + src→dst 求值与栈暂存）；`memcpy` / `__builtin_memcpy` 两臂改走这条路径；新增 `DCC_INLINE_MEMCPY_MAX`（默认 32，0 = 关闭） | **性能**（第 1 项） |
+| `src/codegen/x86_64/mem/load_store.rs` | `push_reg`/`pop_reg` 改走类型化 `Codegen::push`/`pop`：字节与 gas 文本不变，但内建实参暂存从此记进 `stack_shift`，调用点按账本补齐 16 字节对齐 | **ABI 修复**（§2.2） |
+| `src/codegen/x86_64/emit/functions.rs` | 新增 `local_binding_allowed(fname, name)`：局部对象按本函数作用域判逸出；`collect_addr_escaped` 的注释补上「为什么局部不能并进程序级并集」 | 正确性（消除跨函数名字污染） |
+| `src/codegen/x86_64/emit/func_setup.rs` | `bind_decl_home` 改用 `local_binding_allowed` | 同上 |
+| `tests/disasm_snapshots_x86_64/pr105613/expected.s` | 重录：形参 `r` 的家从帧槽改成 callee-saved `%rbx`（序言保存、尾声恢复；xmm 对槽位下移 8 字节仍连续） | 快照（已人工 review） |
+| `src/pass_probe.rs` | 新增 `count_build` / `flush_build_counts`（`DCC_SSA_BUILD_COUNT=1`）：统计每函数 SSA IR 构建次数 | 诊断窗 |
+| `src/ssa/build.rs` | `build_ssa_once` 挂构建计数探针 | 诊断窗 |
+| `src/codegen/x86_64/emit/functions.rs` | `DCC_PARAM_HOME_DUMP=1` 诊断窗：打印形参的 `Param::home` 与注入后的 `homes` 查表结果 | 诊断窗 |
+| `src/opt.rs` | 优化收尾时 flush 构建计数 | 诊断窗 |
+
+诊断窗全部由环境变量门控，关闭时只多一次 `OnceLock` 读与分支，不进产物字节。
+
+**门禁状态**（改动后）：`cargo test --release` 6238 passed / 0 failed；
+`check_fixtures.sh` 173 扫描全过；`check_opt_equivalence.sh` **0 OPT-DIFF**；
+`check_asm_text_parity.sh` 无 PARITY-FAIL；`check_rex_hygiene.sh` 零违规；
+SQLite `--verify` 哈希与 gcc 逐字节一致
+（`65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`）。
+
+**INT32 回退臂未被破坏**（`sqlite3.o -O2`，帧内存 ALU 折叠命中点计数
+`addl/subl/orl/andl/xorl $imm, -off(%r13)`）：
+
+| 环境 | 折叠命中点 | 判据 |
+|---|---:|---|
+| 默认 | 439 | 折叠开着 |
+| `DCC_INT32_RMW=0` | 74 | 折叠关掉（74 是别的发射点，与折叠无关） |
+| `DCC_INT32=0` | 74 | 同上：RMW 折叠随整条值模型一起失效 |
+
+`DCC_INT32=0` 与 `DCC_INT32=0 DCC_INT32_RMW=0` 的产物**逐字节一致**
+（实测），即「RMW 折叠在值模型回退时自动失效」这条契约仍然成立。

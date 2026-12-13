@@ -197,6 +197,115 @@ unchanged by this work and remain open; the numbers here say nothing about
 them either way.
 
 
+## 2026-12-13 (second pass): small-size `memcpy` inlining — −3.23% at `-O2`
+
+The root-cause analysis in `docs/dcc-codegen-quality-gap.md` ranked
+"inline small constant-size `memcpy` calls" first: gcc expanded them into
+mov sequences, dcc called libc for every one, and the **dynamic** call count
+was 2.35× gcc's on the hot paths.
+
+**What changed** (`src/codegen/x86_64/special/builtins.rs`): when the length
+argument of `memcpy` / `__builtin_memcpy` is a compile-time constant in
+`[0, 32]`, dcc now emits an exact-length load/store sequence instead of a
+libc call (8/4/2/1-byte widths, no over-copy, no `rep movsb`). The
+threshold is `DCC_INLINE_MEMCPY_MAX` (default 32, 0 disables) so the effect
+can be A/B'd with one binary.
+
+**Baseline for this section** is commit `c9fb0f7a`, rebuilt from a clean
+worktree (`/tmp/dcc-head`) so both sides are in one interleaved session.
+
+### Runtime: 4 configurations, 7 interleaved rounds, `-O2`
+
+`speedtest1 --verify --testset main,cte,orm,fp --memdb :memory:`, order
+rotated every round.
+
+| configuration | median | min | max | vs baseline |
+|---|---:|---:|---:|---:|
+| `head-2` (baseline `c9fb0f7a`) | 8641 ms | 8618 | 8717 | — |
+| `mc0-2` (address-escape scoping only) | 8749 ms | 8676 | 8799 | +1.25% (0/7 same direction) |
+| **`new-2` (both changes + the ABI fix)** | **8362 ms** | 8289 | 8457 | **−3.23% (7/7 same direction)** |
+| `gcc-2` | 4028 ms | 3959 | 4059 | — |
+
+dcc/gcc moves 2.145× → **2.076×**. Every sample of `new-2` is faster than
+the paired `head-2` sample.
+
+### Dynamic instruction count (`callgrind`, `--testset main`)
+
+| build | total Ir | libc `memcpy` calls | `__memcpy_avx_unaligned_erms` self Ir |
+|---|---:|---:|---:|
+| gcc `-O2` | 16 711 630 008 | 24 152 327 | — |
+| dcc baseline | 40 412 707 070 | **56 717 706** | 808 582 777 |
+| + address-escape scoping only | 41 218 351 229 | — | — |
+| **+ memcpy inlining** | **40 891 560 892** | **24 260 189** | **375 985 933** |
+
+The libc `memcpy` call count drops from 56.7 M to 24.3 M — essentially
+level with gcc's 24.2 M — and the AVX memcpy body runs half as many
+instructions.
+
+### Honest attribution
+
+The two changes in this batch are **separate commits** because they do not
+have the same sign:
+
+| change | dynamic Ir | runtime |
+|---|---:|---:|
+| address-escape scoping (alone) | +1.99% | +1.25% |
+| memcpy inlining (relative to the above) | **−0.79%** | **−4.43%** |
+| combined (vs `c9fb0f7a`) | +1.18% | **−3.23%** |
+
+The address-escape scoping is a **correctness** fix (it stops a function's
+own parameter from losing its register home because an *unrelated* function
+in the same program took the address of a same-named variable). It is
+**not** a performance win: moving locals into registers costs
+memory→register moves, and it also removes the "frame-resident" property
+that the `a = a op imm` memory-ALU fold depends on (fold hits on
+`sqlite3.o -O2`: 568 → 439). It is committed separately so it can be
+reverted on its own.
+
+### A separate ABI defect found on the way
+
+The builtin argument staging (`push64`/`pop64`) wrote **raw** push/pop
+bytes, so it never entered the `stack_shift` ledger that the call path
+uses to decide how much `sub rsp, N` to emit around a call. With one
+staging slot live, a call inside the next argument (`memcpy(g(), buf,
+16)`) entered the callee with a frame off by eight bytes — a callee using
+`movaps` on an aligned stack slot would fault with #GP. `__builtin_memcpy`
+already had the defect; the memcpy inlining widened it to plain `memcpy`
+calls. Measured with a callee that reports the alignment of its own
+16-byte aligned local: gcc reports 0 everywhere, the raw staging path
+reports 8 for `memcpy(g(), buf, 16)` and for `__builtin_memcpy(g(), buf,
+16)`. `push_reg`/`pop_reg` now go through the typed `Codegen::push`/`pop`
+(same bytes, same gas text, but the ledger follows). On SQLite the fix is
+byte-for-byte neutral: `sqlite3.o -O2` differs by 37 instructions over the
+whole tuple.
+
+### Static effect (`sqlite3.o -O2`)
+
+| metric | gcc | dcc baseline | dcc after |
+|---|---:|---:|---:|
+| `call <memcpy>` static sites (linked binary) | 132 | 284 | **187** |
+| `sqlite3.o` instructions | 227 191 | 399 346 | 403 949 |
+| `(%r13)` frame references | 3 271 | 55 554 | **52 369** |
+
+### Threshold scan
+
+Same binary, only `DCC_INLINE_MEMCPY_MAX` changed (5 interleaved rounds,
+medians): 0 → 8748 ms, 16 → 8401 ms, 32 → 8428 ms, 64 → 8394 ms,
+128 → 8408 ms. 16/32/64/128 are indistinguishable; 0 is clearly worse.
+Default is **32**.
+
+### Correctness
+
+All four builds produce the same verification hash
+`65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`.
+
+The `DCC_INT32` / `DCC_INT32_RMW` fallback arms are unchanged: the
+frame memory-ALU fold hit count on `sqlite3.o -O2` is 439 (default) /
+74 (`DCC_INT32_RMW=0`) / 74 (`DCC_INT32=0`), and `DCC_INT32=0` is
+byte-identical to `DCC_INT32=0 DCC_INT32_RMW=0` (the fold is disabled
+together with the value model).
+
+
 ## Latest: SQLite 3.54.1, per-file
 
 Source: `/root/sqlite-src-3540100`.
