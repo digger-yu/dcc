@@ -799,6 +799,7 @@ pub fn optimize_with_full_target(
         }
     }
     crate::pass_probe::flush("");
+    crate::pass_probe::flush_build_counts();
     gate_trace_flush(module);
 }
 

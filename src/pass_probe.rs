@@ -475,6 +475,47 @@ pub(crate) fn span(name: &'static str) -> Option<Span> {
     })
 }
 
+/// 诊断探针：统计「每个函数被构建了几次 SSA IR」。
+///
+/// `DCC_SSA_BUILD_COUNT=1` 时按函数名累计，进程退出时打印直方图。用途是
+/// 量化「探针遍 + 真实遍」的双重构建代价——`build_from_func_mode` 先建一遍
+/// 收集取址事实，若有取址则再重建一遍；无取址时本可省掉第二遍。
+/// 只读诊断，不进产物字节。
+fn build_counts() -> &'static Mutex<BTreeMap<String, u32>> {
+    static COUNTS: OnceLock<Mutex<BTreeMap<String, u32>>> = OnceLock::new();
+    COUNTS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+pub(crate) fn count_build(fname: &str) {
+    build_counts()
+        .lock()
+        .unwrap()
+        .entry(fname.to_string())
+        .and_modify(|c| *c += 1)
+        .or_insert(1);
+}
+
+/// 打印 `count_build` 采集的直方图（由驱动在收尾时调用）。
+pub(crate) fn flush_build_counts() {
+    if std::env::var_os("DCC_SSA_BUILD_COUNT").is_none() {
+        return;
+    }
+    let g = build_counts().lock().unwrap();
+    if g.is_empty() {
+        return;
+    }
+    let mut hist: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut total = 0u64;
+    for c in g.values() {
+        *hist.entry(*c).or_insert(0) += 1;
+        total += *c as u64;
+    }
+    eprintln!("SSA-BUILD-COUNT functions={} total_builds={}", g.len(), total);
+    for (per, n) in &hist {
+        eprintln!("SSA-BUILD-COUNT builds_per_fn={per} functions={n}");
+    }
+}
+
 /// 打印本模块的体检表并清空（stats 与 ledger 各自按开关打印）。
 pub(crate) fn flush(tag: &str) {
     ledger_flush();

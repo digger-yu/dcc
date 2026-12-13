@@ -3431,6 +3431,11 @@ fn build_ssa_once(
     if_cond_cfg: bool,
     bail_cond: &mut bool,
 ) -> Option<Function> {
+    // 诊断探针：`DCC_SSA_BUILD_COUNT=1` 时按函数名统计本函数被构建了几次 IR
+    // （探针遍 + 真实遍 + analysis 遍 + cond-cfg 重试遍）。只读诊断，不进产物。
+    if std::env::var_os("DCC_SSA_BUILD_COUNT").is_some() {
+        crate::pass_probe::count_build(&f.name.name);
+    }
     let body = f.body.as_ref()?;
     if !is_structured(body) {
         if std::env::var("DCC_SSA_BAIL").is_ok() {
