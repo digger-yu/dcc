@@ -101,3 +101,127 @@ x86_64 帧分配由 `SretRule` 枚举 + `reconcile_frame_demand` 扫描单一真
 | 产物可复现 | `bash scripts/check_reproducible_output.sh`（三档哈希） |
 
 语料：`tests/fixtures/c` 与 `tests/fixtures/opt`。
+
+## 5. 已知缺陷：两个同时存活的局部变量拿到同一个物理寄存器家（2026-12-13 实测）
+
+§1 开头那句「多绑一个就是静默错值」在 2026-12-13 被实测撞上了：
+**两个存活性区间重叠的局部变量拿到了同一个号**，后写的那个把前一个的值覆盖掉。
+
+同一个根因还让 SQLite `-O2` 逐文件套件里 **12 个文件**的 testfixture
+段错误（见下面「对 SQLite 的影响」）。
+
+### 最小复现
+
+```c
+#include <stdio.h>
+static void sink(int x){ (void)x; }
+__attribute__((noinline))
+static int g2(int x){
+    long c;          /* 跨调用存活 */
+    long a = x;
+    c = x & 63;
+    a += 1;
+    sink((int)a);
+    return (int)c;   /* gcc: 18，dcc -O2: 19（返回了 a 的值） */
+}
+int main(void){ printf("%d\n", g2(18)); return 0; }
+```
+
+| 档位 | gcc | dcc |
+|---|---:|---:|
+| `-O0` / `-O1` | 18 | 18 ✓ |
+| `-O2` / `-O3` | 18 | **19** ✗ |
+
+触发条件的三个必要成分（下面「根因」一节逐条对上）：
+
+1. `return` 里带一次 **cast**（`return (int)c;`）：它造出一个临时量，
+   重建时会被折回「读变量 `c`」。`return c;`（无 cast）就**不**触发。
+2. 另有一个**在 IR 里是死代码**的局部变量（`sink` 是空函数，调用被 DCE 掉，
+   `a` 的两条赋值因此在 IR 里没有读者）。
+3. `c` 的类型要**宽于** int（`long` / `unsigned`）：`int c` 时 cast 不会
+   产生临时量，同样不触发。
+
+产物形态：两个变量同住一个号（重建后的 AST 里 `c` 与 `a` 的 `home` 都是
+`Reg(Gp, n=3)`），`c = x & 63` 写进那个号，`a += 1` 紧接着把它覆盖成
+`a` 的新值，`return` 读到的就是 `a`。
+
+### 定位与规避
+
+| 观察 | 读数 |
+|---|---|
+| `DCC_OPT_SKIP=ssa_regalloc` | **恢复正常** ⇒ 问题在 SSA 的物理寄存器家这条通道（`opt.rs:1445/1542/1632` 的 `register_homes` 分支），不在 AST 层 |
+| `DCC_OPT_SKIP=ssa` / `run_ssa_passes` | 恢复正常 |
+| `DCC_OPT_SKIP=gvn/ast_gvn/prune/const` | **不恢复** ⇒ 与 AST 层 GVN 无关 |
+| `DCC_SSA_OFF=1` | **不恢复** ⇒ 不是「SSA 开关」这一层 |
+| 提交 `a2dbce15`（int32 值模型 `f2112b2a` 之前） | **同样中招** ⇒ 不是新回归，是既存缺陷 |
+
+### 根因（2026-12-13 定位到语句级）
+
+**号分配用的干涉表是按 SSA IR 算的，而家最终挂在重建后的 AST 的变量上；
+两者的存活区间可以不一致。**
+
+最小复现里 `g3`（`return c;`）是对的，`g4`（`return (int)c;`）是错的 ——
+差别只有一次 cast。把两者的过完 pass 的 IR 打印出来（`DCC_SSA_IR_DUMP=1`）：
+
+```
+g3:  c.2 = x & 63
+     a.1 = x
+     a.2 = a.1 + 1
+     ret c.2                       ← 直接读版本
+
+g4:  c.2 = x & 63
+     _tcast_1 = (int)c.2           ← cast 是**临时量**
+     a.1 = x
+     a.2 = a.1 + 1
+     ret _tcast_1
+```
+
+干扰表按 IR 算：`g4` 里 `c.2` 的最后一次读是 `_tcast_1`（紧跟在定义之后），
+所以 `c.2` 的存活区间只有「定义 → cast」这一小段；`a.1`/`a.2` 在 `c.2` 之后
+（调度把**死代码** `a.1`/`a.2` 沉到了下面，因为 `sink(a)` 那个空函数调用
+被 DCE 掉了）—— 两边**看起来不重叠** ⇒ 号槽可以共用。
+
+但重建（`src/ssa/expr_rebuild.rs`）把 `_tcast_1 = (int)c.2` + `ret _tcast_1`
+折成了 `ret (int)c`：**返回语句读的是变量 `c`，不是临时量**。于是重建后的
+AST 里 `c` 从第 1 条活到最后一条（`return`），而 `a` 的两条赋值夹在中间 ——
+两者在重建后的 AST 里**确实重叠**，但号已经按 IR 发完了。
+
+产物形态：重建后的 AST 里 `c` 与 `a` 的 `home` 都是 `Reg(Gp, n=3)`（同一个号），
+发射出来就是
+
+```asm
+mov  %edi,%ebx          ; x
+mov  %ebx,%r12d         ; a = x
+and  $63,%r12d          ; c = x & 63   ← 写进 a 的家
+mov  %ebx,%r12d         ; a = x（重新materialize）
+...
+mov  %eax,%r12d         ; a = a + 1    ← 把 c 的家覆盖掉
+mov  %r12,%rax          ; return       ← 返回的是 a，不是 c
+```
+
+### 对 SQLite 的影响（同一根因）
+
+`-O2` 逐文件套件里有 **12 个文件**让 testfixture 段错误（`rc=139`）：
+`decimal`、`sort5`、`sort2`、`index4`、`sortfault`、`collate5`、`dbstatus2`、
+`vacuummem`、`wal3`、`sort`、`orderby1`、`index5`（全在 sort/index 家族）。
+崩溃点是 `src/vdbesort.c:620` 的 `vdbeSorterMapFile`：
+`pFd->pMethods->iVersion` 读到了 `pMethods == NULL`（出错地址 `0x10`）。
+
+用 `DCC_OPT_SKIP=ssa_regalloc` 重编同一份 testfixture，这 12 个文件**全部**
+跑完且 0 错（`sort` 99、`sort2` 11、`sort5` 16、`index4` 9、`index5` 4、
+`orderby1` 67、`decimal` 50、`collate5` 38、`dbstatus2` 33、`vacuummem` 7、
+`wal3` 490、`sortfault` 32 954 项）⇒ 与本节是同一个根因。
+
+### 状态与建议的修法
+
+**未修**（2026-12-13 记录）。两条可能的修法：
+
+1. **对齐口径**：号分配应当在**重建后的 AST** 上算干涉，而不是在 IR 上；
+   现在的「IR 干涉 + AST 交付」组合天生对不上。
+2. **兜底校验**：交付家之后，在重建后的 AST 上再算一次同名变量的存活区间；
+   发现同号两变量区间重叠就解绑其中一个（退回栈槽）。这条更保守，
+   代价是多一遍 AST 扫描，但能同时兜住同类形状的其他触发方式。
+
+§1.1 的准入条件只管**能不能绑**，没管**两个绑定者会不会撞号**；
+撞号的那一半要靠「交付前按最终形态复核」来补。
+

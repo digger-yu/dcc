@@ -966,10 +966,14 @@ family. The fault is a NULL dereference in `vdbeSorterMapFile`
 This family is **independent of the reversed-assignment fix** —
 `src/vdbesort.o` is byte-identical before and after it — and it does not
 appear at `-O0` (0 crashes there), so it belongs to the `-O2` code paths.
-`DCC_OPT_SKIP=ssa_regalloc` is the next knob to try: the SSA physical
-register-home allocator has its own interference defect (see
-`docs/p12-physreg-spill-design.md` §5), and a mis-bound home is a plausible
-NULL-pointer producer.
+
+**Root cause found (2026-12-13)**: rebuilding the `testfixture` with
+`DCC_OPT_SKIP=ssa_regalloc` makes **all twelve files pass** (0 errors out
+of 99 / 11 / 16 / 9 / 4 / 67 / 50 / 38 / 33 / 7 / 490 / 32954 tests
+respectively) ⇒ the crash family is the SSA physical-register-home
+interference defect, i.e. two live locals share one register home and one
+clobbers the other (`docs/p12-physreg-spill-design.md` §5 has the
+statement-level root cause). Not fixed yet.
 
 ## Fixed defects
 
