@@ -26,7 +26,6 @@ jge <loop_sum>
 jmp <loop_sum>
 jmp <loop_sum>
 jmp <loop_sum>
-jmp <loop_sum>
 mov %ebx,%eax
 mov %eax,%eax
 mov -0x8(%r13),%rbx
@@ -60,7 +59,6 @@ mov %rax,%r12
 mov %r14,%r8
 cmp %r8,%rax
 jae <loop_u64>
-jmp <loop_u64>
 jmp <loop_u64>
 jmp <loop_u64>
 jmp <loop_u64>

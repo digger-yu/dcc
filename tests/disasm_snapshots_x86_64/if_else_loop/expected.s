@@ -57,7 +57,6 @@ jge <sum_range>
 jmp <sum_range>
 jmp <sum_range>
 jmp <sum_range>
-jmp <sum_range>
 mov %ebx,%eax
 mov %eax,%eax
 mov -0x8(%r13),%rbx

@@ -24,7 +24,6 @@ test %eax,%eax
 je <bar>
 mov $0x0,%al
 call <bar>
-jmp <bar>
 add $0x30,%rsp
 pop %r13
 ret
@@ -54,7 +53,6 @@ seta %al
 movzbq %al,%rax
 test %eax,%eax
 je <main>
-jmp <main>
 jmp <main>
 mov %ebx,%eax
 add $0x1,%rax

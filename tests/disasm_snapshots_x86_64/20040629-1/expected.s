@@ -5224,7 +5224,6 @@ cmp $0x36,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -5248,7 +5247,6 @@ cmp $0x377,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -5274,7 +5272,6 @@ cmp $0x2e0d,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -5300,7 +5297,6 @@ cmp $0xd,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -5324,7 +5320,6 @@ test %eax,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -5350,7 +5345,6 @@ cmp $0x20407d7,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -5377,7 +5371,6 @@ cmp $0x6b85,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -5401,7 +5394,6 @@ cmp $0xad,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x2,%rax
 mov %rax,-0x10(%r13)
@@ -5426,7 +5418,6 @@ cmp $0x82,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x3,%rax
 mov %rax,-0x10(%r13)
@@ -5607,7 +5598,6 @@ cmp $0x34,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -5631,7 +5621,6 @@ cmp $0x27d,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -5657,7 +5646,6 @@ cmp $0x7a2f,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -5683,7 +5671,6 @@ cmp $0x16,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -5707,7 +5694,6 @@ test %eax,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -5733,7 +5719,6 @@ cmp $0x2000001,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -5760,7 +5745,6 @@ cmp $0x68bd,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -5784,7 +5768,6 @@ cmp $0x9d,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x2,%rax
 mov %rax,-0x10(%r13)
@@ -5809,7 +5792,6 @@ cmp $0xbc,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x3,%rax
 mov %rax,-0x10(%r13)
@@ -5990,7 +5972,6 @@ cmp $0x34,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -6014,7 +5995,6 @@ cmp $0x27d,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -6040,7 +6020,6 @@ cmp $0x7a2f,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -6066,7 +6045,6 @@ cmp $0x16,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -6090,7 +6068,6 @@ test %eax,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -6116,7 +6093,6 @@ cmp $0x2000001,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -6143,7 +6119,6 @@ cmp $0x68bd,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -6167,7 +6142,6 @@ cmp $0x9d,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x2,%rax
 mov %rax,-0x10(%r13)
@@ -6192,7 +6166,6 @@ cmp $0xbc,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x3,%rax
 mov %rax,-0x10(%r13)
@@ -6373,7 +6346,6 @@ cmp $0x30,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -6397,7 +6369,6 @@ cmp $0x181,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -6423,7 +6394,6 @@ cmp $0x464f,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -6449,7 +6419,6 @@ cmp $0x1d,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -6473,7 +6442,6 @@ test %eax,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -6499,7 +6467,6 @@ cmp $0x1fbf829,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -6526,7 +6493,6 @@ cmp $0x65f3,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -6550,7 +6516,6 @@ cmp $0x8b,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x2,%rax
 mov %rax,-0x10(%r13)
@@ -6575,7 +6540,6 @@ cmp $0xf4,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x3,%rax
 mov %rax,-0x10(%r13)
@@ -6756,7 +6720,6 @@ cmp $0x32,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -6780,7 +6743,6 @@ cmp $0x27b,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -6806,7 +6768,6 @@ cmp $0x7a2d,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -6832,7 +6793,6 @@ cmp $0x14,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -6856,7 +6816,6 @@ test %eax,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -6882,7 +6841,6 @@ cmp $0x1ffffff,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -6909,7 +6867,6 @@ cmp $0x68bb,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -6933,7 +6890,6 @@ cmp $0x9b,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x2,%rax
 mov %rax,-0x10(%r13)
@@ -6958,7 +6914,6 @@ cmp $0xba,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x3,%rax
 mov %rax,-0x10(%r13)
@@ -7139,7 +7094,6 @@ cmp $0x32,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -7163,7 +7117,6 @@ cmp $0x27b,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -7189,7 +7142,6 @@ cmp $0x7a2d,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -7215,7 +7167,6 @@ cmp $0x14,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -7239,7 +7190,6 @@ test %eax,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -7265,7 +7215,6 @@ cmp $0x1ffffff,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -7292,7 +7241,6 @@ cmp $0x68bb,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -7316,7 +7264,6 @@ cmp $0x9b,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x2,%rax
 mov %rax,-0x10(%r13)
@@ -7341,7 +7288,6 @@ cmp $0xba,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x3,%rax
 mov %rax,-0x10(%r13)
@@ -7522,7 +7468,6 @@ cmp $0x3,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -7546,7 +7491,6 @@ cmp $0x78,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -7572,7 +7516,6 @@ cmp $0x320e,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -7598,7 +7541,6 @@ cmp $0x10,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -7622,7 +7564,6 @@ cmp $0x1,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -7648,7 +7589,6 @@ test %eax,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -7675,7 +7615,6 @@ cmp $0x88,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -7699,7 +7638,6 @@ cmp $0x10,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x2,%rax
 mov %rax,-0x10(%r13)
@@ -7724,7 +7662,6 @@ cmp $0x83,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x3,%rax
 mov %rax,-0x10(%r13)
@@ -7905,7 +7842,6 @@ cmp $0x33,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -7929,7 +7865,6 @@ cmp $0x2ff,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -7955,7 +7890,6 @@ cmp $0x7bff,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -7981,7 +7915,6 @@ cmp $0x1d,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -8005,7 +7938,6 @@ cmp $0x1,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -8031,7 +7963,6 @@ cmp $0x20407d7,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -8058,7 +7989,6 @@ cmp $0x6afd,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -8082,7 +8012,6 @@ cmp $0x9d,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x2,%rax
 mov %rax,-0x10(%r13)
@@ -8107,7 +8036,6 @@ cmp $0xff,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x3,%rax
 mov %rax,-0x10(%r13)
@@ -8288,7 +8216,6 @@ cmp $0x30,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -8312,7 +8239,6 @@ cmp $0x287,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -8338,7 +8264,6 @@ cmp $0x49f1,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -8364,7 +8289,6 @@ cmp $0xd,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -8388,7 +8312,6 @@ test %eax,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -8414,7 +8337,6 @@ cmp $0x20407d7,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -8441,7 +8363,6 @@ cmp $0x6a75,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -8465,7 +8386,6 @@ cmp $0x8d,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x2,%rax
 mov %rax,-0x10(%r13)
@@ -8490,7 +8410,6 @@ cmp $0x7c,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x3,%rax
 mov %rax,-0x10(%r13)
@@ -8671,7 +8590,6 @@ cmp $0x11,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -8695,7 +8613,6 @@ cmp $0x2,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -8721,7 +8638,6 @@ cmp $0x2,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -8747,7 +8663,6 @@ test %eax,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -8771,7 +8686,6 @@ cmp $0x1,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -8797,7 +8711,6 @@ cmp $0x7f,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -8824,7 +8737,6 @@ cmp $0x25,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -8848,7 +8760,6 @@ cmp $0x9,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x2,%rax
 mov %rax,-0x10(%r13)
@@ -8873,7 +8784,6 @@ test %eax,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x3,%rax
 mov %rax,-0x10(%r13)
@@ -9054,7 +8964,6 @@ test %eax,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -9078,7 +8987,6 @@ cmp $0x86,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -9104,7 +9012,6 @@ cmp $0x1270,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -9130,7 +9037,6 @@ cmp $0x15,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -9154,7 +9060,6 @@ test %eax,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -9180,7 +9085,6 @@ cmp $0x1c57,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -9207,7 +9111,6 @@ cmp $0x1af,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -9231,7 +9134,6 @@ cmp $0x3,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x2,%rax
 mov %rax,-0x10(%r13)
@@ -9256,7 +9158,6 @@ cmp $0xbb,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x3,%rax
 mov %rax,-0x10(%r13)
@@ -9437,7 +9338,6 @@ cmp $0x36,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -9461,7 +9361,6 @@ cmp $0x27f,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -9487,7 +9386,6 @@ cmp $0x7a31,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -9513,7 +9411,6 @@ cmp $0x18,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -9537,7 +9434,6 @@ test %eax,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -9563,7 +9459,6 @@ cmp $0x2000003,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -9590,7 +9485,6 @@ cmp $0x68bf,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -9614,7 +9508,6 @@ cmp $0x9f,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x2,%rax
 mov %rax,-0x10(%r13)
@@ -9639,7 +9532,6 @@ cmp $0xbe,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x3,%rax
 mov %rax,-0x10(%r13)
@@ -9820,7 +9712,6 @@ cmp $0x2c,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -9844,7 +9735,6 @@ cmp $0x275,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -9870,7 +9760,6 @@ cmp $0x7a27,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -9896,7 +9785,6 @@ cmp $0xe,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -9920,7 +9808,6 @@ test %eax,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -9946,7 +9833,6 @@ cmp $0x1fffff9,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -9973,7 +9859,6 @@ cmp $0x68b5,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -9997,7 +9882,6 @@ cmp $0x95,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x2,%rax
 mov %rax,-0x10(%r13)
@@ -10022,7 +9906,6 @@ cmp $0xb4,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x3,%rax
 mov %rax,-0x10(%r13)
@@ -10203,7 +10086,6 @@ cmp $0x11,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -10227,7 +10109,6 @@ cmp $0x14,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -10253,7 +10134,6 @@ cmp $0x4,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -10279,7 +10159,6 @@ cmp $0x15,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -10303,7 +10182,6 @@ cmp $0x1,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -10329,7 +10207,6 @@ test %eax,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -10356,7 +10233,6 @@ cmp $0x14,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -10380,7 +10256,6 @@ cmp $0x14,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x2,%rax
 mov %rax,-0x10(%r13)
@@ -10405,7 +10280,6 @@ cmp $0x11,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x3,%rax
 mov %rax,-0x10(%r13)
@@ -10586,7 +10460,6 @@ cmp $0x33,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -10610,7 +10483,6 @@ cmp $0x27f,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -10636,7 +10508,6 @@ cmp $0x7a3f,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -10662,7 +10533,6 @@ cmp $0x17,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -10686,7 +10556,6 @@ cmp $0x1,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -10712,7 +10581,6 @@ cmp $0x2000013,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -10739,7 +10607,6 @@ cmp $0x68bf,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -10763,7 +10630,6 @@ cmp $0x9f,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x2,%rax
 mov %rax,-0x10(%r13)
@@ -10788,7 +10654,6 @@ cmp $0xbb,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x3,%rax
 mov %rax,-0x10(%r13)
@@ -10969,7 +10834,6 @@ cmp $0x16,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -10993,7 +10857,6 @@ cmp $0x259,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -11019,7 +10882,6 @@ cmp $0x7a0b,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -11045,7 +10907,6 @@ cmp $0x10,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -11069,7 +10930,6 @@ test %eax,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -11095,7 +10955,6 @@ cmp $0x2000025,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -11122,7 +10981,6 @@ cmp $0x6899,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -11146,7 +11004,6 @@ cmp $0xb9,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x2,%rax
 mov %rax,-0x10(%r13)
@@ -11171,7 +11028,6 @@ cmp $0x9e,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x3,%rax
 mov %rax,-0x10(%r13)
@@ -11352,7 +11208,6 @@ cmp $0x3,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -11376,7 +11231,6 @@ cmp $0x25,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -11402,7 +11256,6 @@ cmp $0x72f,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -11428,7 +11281,6 @@ cmp $0x1,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -11452,7 +11304,6 @@ test %eax,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -11478,7 +11329,6 @@ cmp $0x1e1e1e,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -11505,7 +11355,6 @@ cmp $0x629,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -11529,7 +11378,6 @@ cmp $0x9,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x2,%rax
 mov %rax,-0x10(%r13)
@@ -11554,7 +11402,6 @@ cmp $0xb,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x3,%rax
 mov %rax,-0x10(%r13)
@@ -11735,7 +11582,6 @@ cmp $0xd,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -11759,7 +11605,6 @@ cmp $0x9,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -11785,7 +11630,6 @@ cmp $0x4,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -11811,7 +11655,6 @@ cmp $0x2,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -11835,7 +11678,6 @@ cmp $0x1,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -11861,7 +11703,6 @@ cmp $0xe,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -11888,7 +11729,6 @@ cmp $0x3,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x10(%r13)
 mov (%rax),%eax
@@ -11912,7 +11752,6 @@ cmp $0x4,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x2,%rax
 mov %rax,-0x10(%r13)
@@ -11937,7 +11776,6 @@ cmp $0x10,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 add $0x3,%rax
 mov %rax,-0x10(%r13)

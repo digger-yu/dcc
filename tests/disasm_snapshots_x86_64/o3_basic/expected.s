@@ -33,7 +33,6 @@ jge <sum>
 jmp <sum>
 jmp <sum>
 jmp <sum>
-jmp <sum>
 mov %ebx,%eax
 mov %eax,%eax
 mov -0x8(%r13),%rbx

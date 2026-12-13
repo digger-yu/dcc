@@ -60,7 +60,6 @@ test %rax,%rax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov (%rax),%rax
 movabs $0x1ffffffff,%rcx
@@ -138,7 +137,6 @@ cmp %r8,%rax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov (%rax),%rax
 movabs $0x1ffffffff,%rcx
@@ -155,7 +153,6 @@ test %rax,%rax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov (%rax),%rax
 movabs $0x1ffffffff,%rcx
@@ -278,7 +275,6 @@ cmp %r8,%rax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov (%rax),%rax
 movabs $0x1ffffffff,%rcx
@@ -416,7 +412,6 @@ cmp %r8,%rax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 lea 0x0(%rip),%rax
 mov %rax,-0x20(%r13)
 mov (%rax),%rax
@@ -485,7 +480,6 @@ test %rax,%rax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 mov $0x0,%edi
 call <main>
 mov $0x0,%eax

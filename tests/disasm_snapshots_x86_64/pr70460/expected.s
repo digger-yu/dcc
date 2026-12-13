@@ -40,14 +40,12 @@ movslq 0x0(%rip),%rax
 cmp $0x3,%eax
 je <main>
 call <main>
-jmp <main>
 mov $0x1,%edi
 call <main>
 movslq 0x0(%rip),%rax
 cmp $0x4,%eax
 je <main>
 call <main>
-jmp <main>
 mov $0x0,%eax
 mov %eax,%eax
 add $0x10,%rsp

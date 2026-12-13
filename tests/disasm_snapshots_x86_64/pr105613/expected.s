@@ -93,7 +93,6 @@ pop %r14
 test %eax,%eax
 je <main>
 call <main>
-jmp <main>
 sub $0x20,%rsp
 movabs $0x500000005,%rax
 xor %rdx,%rdx
@@ -143,7 +142,6 @@ pop %r14
 test %eax,%eax
 je <main>
 call <main>
-jmp <main>
 sub $0x20,%rsp
 mov $0x0,%eax
 cqto
@@ -170,7 +168,6 @@ or %rdx,%rax
 test %rax,%rax
 je <main>
 call <main>
-jmp <main>
 mov $0x0,%eax
 mov %eax,%eax
 mov %r13,%rsp

@@ -2097,23 +2097,28 @@ fn bitfield_compare_in_if_still_materializes_bool() {
     );
 }
 
-/// 负结果防线：「落点是下一条指令」的 `jmp` 目前**必须保留**。
+/// 「落点是下一条指令」的 `jmp` 必须在发射期削掉（`jmp L; L:` ⇒ 一条不剩）。
 ///
-/// 那次按原判据删掉 135 条恒定跳转（静态 −675 字节），同机交替 best-of-9 实测
-/// min 310.9→322.6ms、p50 319.3→326.4ms（慢 3.8%）：5 字节×135 的位置移动把热循环体
-/// 推离了原有对齐，布局代价盖过省下一条跳转。计划里那条 `jmp_to_next_is_elided_at_emit_time`
-/// 因此按「前提已不存在」换成这条反向防线 —— 要翻它，必须先把对齐作为控制变量的 A/B 补上。
+/// 历史：早先删 135 条恒定跳转（静态 −675 字节）曾按「各臂 best-of-9 取 min」判成慢 3.8%。
+/// 那个口径已被 `scripts/ab_pair.sh` 头部的实测证伪（同二进制跨轮 min 能漂 11%，
+/// 拿它比臂等于专挑对本机最幸运的一轮）。按轮内配对重测后方向相反：
+///   * Lua 5.5.1（fib + table.sort + string.concat，R=31 轮，绑核）：median(r)=0.9862，
+///     95%CI=[0.9719, 0.9982]，23/31 轮更快；
+///   * speedtest1（main,cte,orm,fp，R=11 轮）：median(r)=0.9861，95%CI=[0.9764, 0.9896]，
+///     11/11 轮更快。
+/// 即位置移动带来的布局代价没有盖过省下的分支与字节。`DCC_TAILJMP=0` 是 A/B 回退开关。
 #[test]
-fn jmp_to_next_is_still_emitted_after_layout_negative_result() {
+fn jmp_to_next_is_elided_at_emit_time() {
     let body = harness::dcc_fn_body_at(
         "p13-jmp-to-next",
         "int f(int x) { int r = 0; if (x) r = 1; return r; }\n",
         "-O2",
         "f",
     );
-    assert!(
-        harness::count_jmp_to_next(&body) >= 1,
-        "-O2: 恒定跳转被删了 —— 已实测同形改动慢 3.8%，翻这条必须先补对齐 A/B：\n{body}"
+    assert_eq!(
+        harness::count_jmp_to_next(&body),
+        0,
+        "-O2: 落点是下一条指令的 `jmp` 没有被发射期削掉：\n{body}"
     );
 }
 

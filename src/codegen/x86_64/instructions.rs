@@ -124,6 +124,39 @@ pub(crate) struct PeepLast {
     carries_reloc: bool,
 }
 
+/// 「最后一条已发字节就是这条无条件跳转」的记录（`jmp L; L:` 的删除依据）。
+///
+/// 为什么需要一条独立记录而不复用 [`PeepLast`]：窥孔窗口的语义是「上一条**逻辑**
+/// 指令」，它在 `label()` 处被清空（那条指令可能是别处跳进来的落点，删不得）。
+/// 这里要判的恰好相反 —— 跳转的**目标**就是紧接着的这个标号，于是它不可能是任何
+/// 别处跳进来的落点：`jmp` 只是把自己让给落空边。
+///
+/// 失效方式与窥孔同源（`emit_bytes` 清空）：「中间又发了任何字节」（含对齐 NOP、
+/// 段前缀、数据指令）就不再是「紧挨着」。这条纪律让删除只需回答两个问题：
+/// 这条 jmp 是不是最后 5 个字节，以及它的目标标号是不是此刻要定义的这个。
+pub(crate) struct TailJmp {
+    /// 这条 `jmp rel32` 在 `code` 里的起始偏移（删除点）。
+    pc: u64,
+    /// 跳转目标的文本名（与 `PendingJump::target` 同一个串）。
+    target: String,
+    /// 这条 jmp 之后、删除之前**已经登记过的标号**（`jmp .L; .La: .Lb:` 形状）。
+    ///
+    /// 它们的位置被记成了 `pc + 5`，删掉那 5 个字节就必须一起挪到 `pc` ——
+    /// 否则之后按名回填的跳转会落到 jmp 的**最后一个字节**上（实测 `jl` 落进
+    /// 下一条 `mov` 的第 4 个字节，`speedtest1 --verify` 当场 SIGILL）。
+    tail_labels: Vec<String>,
+}
+
+/// 「削掉紧挨在标号前的 `jmp 该标号`」的开关（默认开；`DCC_TAILJMP=0` 关，用于 A/B）。
+fn tail_jmp_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_TAILJMP")
+            .map(|s| s != "0")
+            .unwrap_or(true)
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum PeepKind {
     /// `mov %src, %dst`（64 位，寄存器到寄存器）
@@ -520,6 +553,26 @@ impl Codegen {
         if self.code.len() as u64 != last.pc + last.bytes.len() as u64 {
             return None;
         }
+        // 类型化装载形态（`MovRm` / `MovExt` 的内存源）：`emit_load_mem` 一族用它们
+        // 发 `movq (%rax), %rax` / `movsxd (%rax), %rax`。同一形状在 `-S` 里是后缀式
+        // 助记符、字节也在编码期才生成，`decode_self_load` 看不到 —— 但操作数结构是
+        // 显式的，折位移只需改 `MemOperand.disp`，比字节手术更稳。
+        if addr_fold_typed_on() {
+            if let Some(out) = Self::fold_typed_self_load(insn, dst, imm) {
+                self.code.truncate(last.pc as usize);
+                self.insn_records.pop();
+                self.peep_last = None;
+                self.eval_holding = None;
+                if std::env::var_os("DCC_ADDR_FOLD_TRACE").is_some() {
+                    eprintln!(
+                        "[addrfold] typed {} += {imm} @{:x}",
+                        GAS_REG64[(dst & 15) as usize],
+                        self.code.len()
+                    );
+                }
+                return Some(out);
+            }
+        }
         let X86_64Opcode::Raw { bytes, .. } = &insn.op else {
             return None;
         };
@@ -551,6 +604,79 @@ impl Codegen {
             eprintln!("[addrfold] {base_name} += {imm} @{:x}: {new_gas}", self.code.len());
         }
         Some(Insn::raw_with_gas(&out, &new_gas))
+    }
+
+    /// 削掉「紧挨着标号、且目标就是这个标号」的无条件跳转。
+    ///
+    /// 形状：`jmp L` 之后**一个字节都没有**又轮到 `label(L)`。这时控制流无论走
+    /// 跳转还是落空都落到同一条指令，`jmp` 本身对机器状态没有任何影响 ⇒ 删掉它
+    /// 与保留逐位等价。
+    ///
+    /// 四条判据（少一条就可能是错值，宁可少删）：
+    ///   1. `tail_jmp` 记录仍在 —— 它的失效点与窥孔同源（`emit_bytes`），所以
+    ///      「中间又发了任何字节」这件事已经由记录本身排除了（对齐 NOP 也是字节）；
+    ///      位置核对 `code.len() == pc + 5` 再把它钉死一次；
+    ///   2. 目标名与实际要定义的标号同名；
+    ///   3. `pending` 的**最后一条**就是这个跳转、且仍是未修补状态（否则删了字节
+    ///      却把补丁留在原地，回填会写坏紧随其后的标号位置）；
+    ///   4. 该标号**还没定义过**。已定义 = 这是回边，`label()` 是第二次定义，
+    ///      此时这条 `jmp` 是向后跳，删掉就少执行一整个循环体。
+    ///
+    /// 删掉的账有三本：字节（`code`）、`-S` 的唯一真源（`insn_records`）、
+    /// 待回填表（`pending`）。另外把该标号的入边计数减一：它现在只从落空边来，
+    /// 而 `R_LABELJOIN` 的取交按 `seen == req` 判「前驱集看全了」—— 少算一条边
+    /// 只会让那一处退回「整体清事实」（保守方向），不会让不成立的事实活下来。
+    fn drop_tail_jmp_to(&mut self, label: &str) {
+        if !tail_jmp_on() {
+            return;
+        }
+        let Some(t) = self.tail_jmp.as_ref() else {
+            return;
+        };
+        if t.target != label {
+            // 不是要删的那一条：**不取走**记录。中间可能还夹着别的标号定义
+            // （`jmp L; .Lelse: .Ljoin:` 这种同址的连续标号），那些 label 调用不发
+            // 字节，`jmp` 仍是最末 5 个字节；真正的失效点只有 `emit_bytes`。
+            let name = label.to_string();
+            if let Some(t) = self.tail_jmp.as_mut() {
+                t.tail_labels.push(name);
+            }
+            return;
+        }
+        let (pc, target) = (t.pc, t.target.clone());
+        let tail_labels = t.tail_labels.clone();
+        if self.code.len() as u64 != pc + 5 {
+            return;
+        }
+        if self.labels.contains_key(label) {
+            return;
+        }
+        let Some(p) = self.pending.last() else {
+            return;
+        };
+        if p.at != pc || p.kind != JumpKind::Jmp || p.target != target {
+            return;
+        }
+        self.tail_jmp = None;
+        self.code.truncate(pc as usize);
+        self.insn_records.pop();
+        self.pending.pop();
+        // 同址的连续标号：它们的位置随这 5 个字节一起前移。此刻它们之后还没有
+        // 任何字节，所以「按名回填」的那些跳转（含 `.quad` 表项）全部还没定稿 ——
+        // 改 `labels` 就是改最终答案。
+        for name in &tail_labels {
+            if let Some(off) = self.labels.get_mut(name) {
+                if *off == pc + 5 {
+                    *off = pc;
+                }
+            }
+        }
+        if let Some(n) = self.a2_seen.get_mut(label) {
+            *n = n.saturating_sub(1);
+        }
+        if std::env::var_os("DCC_TAILJMP_TRACE").is_some() {
+            eprintln!("[tailjmp] drop jmp {label} @{pc:x}");
+        }
     }
 
     /// 辨认「基址与目的同号、disp=0、无 SIB/RIP」的装载形态，返回
@@ -599,6 +725,59 @@ impl Codegen {
         let base = ((rex & 1) << 3) | (modrm & 7);
         Some((reg, base, modrm_pos))
     }
+
+    /// 类型化自反装载的位移折叠：`add $imm, %rX` + `mov (%rX), %rX`
+    /// ⇒ `mov imm(%rX), %rX`（操作数层面，不碰字节）。
+    ///
+    /// 判据与 [`Self::decode_self_load`] 完全相同（基址 == 目的 == 被加的号、
+    /// disp=0、无 index/seg），另加一条：**目的必须被整字写**。`width: B8/B16`
+    /// 或 `to: B8/B16` 的扩展搬运只写低 8/16 位，高位保留旧值 —— 对它们折叠，
+    /// 高半会从 `base+imm` 变成 `base`，那就不是等价变换了。
+    fn fold_typed_self_load(insn: &Insn, dst: u8, imm: i64) -> Option<Insn> {
+        use crate::codegen::shared::asm_operand::Width;
+        use crate::codegen::x86_64::opcode::{Operand as O, X86_64Opcode};
+        let mut out = insn.clone();
+        let folded = match &mut out.op {
+            X86_64Opcode::MovRm {
+                rip_relative: false,
+                width,
+                dst: O::Reg(d, _),
+                src: O::Mem(m),
+            } if *d == dst
+                && matches!(width, Width::B32 | Width::B64)
+                && m.disp == 0
+                && m.base == Some(dst)
+                && m.index.is_none()
+                && m.seg.is_none() =>
+            {
+                m.disp = imm as i32;
+                true
+            },
+            X86_64Opcode::MovExt {
+                rip_relative: false,
+                to,
+                dst: O::Reg(d, _),
+                src: O::Mem(m),
+                ..
+            } if *d == dst
+                && matches!(to, Width::B32 | Width::B64)
+                && m.disp == 0
+                && m.base == Some(dst)
+                && m.index.is_none()
+                && m.seg.is_none() =>
+            {
+                m.disp = imm as i32;
+                true
+            },
+            _ => false,
+        };
+        if !folded {
+            return None;
+        }
+        // 位移变了，旧文本必然过期；留空让发射层按新操作数重渲（单一真源）。
+        out.gas_text = None;
+        Some(out)
+    }
 }
 
 /// 「地址加法折进访存位移」的开关（默认开；`DCC_ADDR_FOLD=0` 关）。
@@ -606,6 +785,20 @@ fn addr_fold_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("DCC_ADDR_FOLD")
+            .map(|s| s != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// 类型化自反装载（`MovRm`/`MovExt`）是否也参与位移折叠（默认开）。
+///
+/// 单独一档只为 A/B：它与手写字节那一支的判定完全同源（同一个 `add` 记录、同一条
+/// 「目的 == 被加的号」边界），差别只在操作数形态。`DCC_ADDR_FOLD_TYPED=0` 只关这一支，
+/// `DCC_ADDR_FOLD=0` 两支一起关。
+fn addr_fold_typed_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_ADDR_FOLD_TYPED")
             .map(|s| s != "0")
             .unwrap_or(true)
     })
@@ -637,6 +830,8 @@ impl Codegen {
         // 裸字节（序言/epilogue/内联 asm/nop 填充）不是「上一条逻辑指令」，
         // 跨过它的相邻关系不再成立。
         self.peep_last = None;
+        // 「最后一条就是那条 jmp」同样不再成立：中间又发了字节。
+        self.tail_jmp = None;
         // flags 同理：又发一条指令，刚比较出来的条件码就不再成立（例外只有一种：
         // 写入方在 emit **之后**才把条件码交出来，那就是本次要交给分支的那条 cmp）。
         self.last_cmp = None;
@@ -1094,6 +1289,10 @@ impl Codegen {
     }
 
     pub fn label(&mut self, name: &str) {
+        // `jmp L; L:` ⇒ 整条 `jmp` 削掉：目标标号就在本条字节之后，落空边与跳转边
+        // 逐位等价（不碰寄存器、不碰标志、不碰 rsp 账）。必须在 `pos()` 之前做，
+        // 否则所有后续偏移都多算 5 字节的洞。
+        self.drop_tail_jmp_to(name);
         // 标号是控制流的汇合点：账没清零就从别处跳进来的话，这里看到的 0 并不代表
         // 真实 rsp 落在帧线（线性累加只沿发射顺序成立）。所以「账非 0 时定义标号」
         // 直接放弃记账，宁可用旧式尾声也不猜。
@@ -1273,6 +1472,16 @@ impl Codegen {
             next_ip: if kind == JumpKind::Jmp { at + 5 } else { at + 6 },
             is_push_imm: false,
         });
+        // `emit_bytes` 在上一行之前已把记录清掉，这里重新立起来：下一个事件若是
+        // 「定义同名标号」，这条 jmp 就是 `jmp L; L:`（删除点见 `label`）。
+        // 条件跳转不立记录：它的落空边与目标边不等价，删掉就改了行为。
+        if kind == JumpKind::Jmp {
+            self.tail_jmp = Some(TailJmp {
+                pc: at,
+                target: target.to_string(),
+                tail_labels: Vec::new(),
+            });
+        }
     }
 
     /// 条件码 → `jcc` 的跳转类别。放在 `jmp_rel32` 的码字节表旁边：

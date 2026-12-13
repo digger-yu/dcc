@@ -158,7 +158,6 @@ test %eax,%eax
 je <main>
 mov $0x0,%al
 call <main>
-jmp <main>
 mov $0x0,%eax
 mov %eax,%eax
 add $0x40,%rsp

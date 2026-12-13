@@ -202,6 +202,12 @@ pub struct Codegen {
     /// 不做活性分析。任何 `emit`（裸字节）、标签定义或函数边界都必须把它清空 ——
     /// 「上一条」一旦跨过控制流汇合点，结论就不再成立。
     pub(crate) peep_last: Option<crate::codegen::x86_64::instructions::PeepLast>,
+    /// 「最后一条已发字节就是这条无条件跳转」（见 `instructions.rs::TailJmp`）。
+    ///
+    /// 唯一用途：`label(L)` 到来时若这条跳转的目标正是 `L`，整条削掉 —— 那是
+    /// `jmp L; L:` 形状，落空边逐位等价。失效点与 `peep_last` 同一个（`emit_bytes`），
+    /// 所以「中间夹了任何字节（含对齐 NOP）」⇒ 记录已清，不会跨过别的指令乱删。
+    pub(crate) tail_jmp: Option<crate::codegen::x86_64::instructions::TailJmp>,
     /// 「这条比较的结果只用来决定分支」的**令牌**（分支发射点发出，Binop 臂消费）。
     ///
     /// 是拿走而不是读取：`if (x + (a<b))` 里外层 Add 一进臂就把令牌拿走，内层 `a<b`
@@ -1346,6 +1352,7 @@ impl Codegen {
             local_scope_names: std::collections::HashSet::new(),
             eval_holding: None,
             peep_last: None,
+            tail_jmp: None,
             cmp_flags_token: false,
             value_is_dead: false,
             cmp_flags_granted: false,

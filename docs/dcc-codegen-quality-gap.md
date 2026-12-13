@@ -130,9 +130,9 @@ gcc 只有 50 处（0.02%）。即：**上限约 0.56% 的指令**，不是 2.42
 | # | 动作 | 依据 | 实测 | 风险 |
 |---|---|---|---|---|
 | 1 | **小尺寸 memcpy 内联展开**（编译期已知 size ≤ 32 时发 mov 序列，不用 `rep movsb`、不调 libc） | memcpy 动态调用 2.35× 差；SQLite 有 284 处 `memcpy(...)`，其中 97 处尺寸已知 | **已落地：运行时 −3.23%（7/7 同向），动态指令 −0.79%** | 低（长度已知 ⇒ 无重叠语义问题） |
-| 2 | **热函数 `sqlite3VdbeExec` 的代码质量**（寄存器分配 + 帧槽 ⇒ 寄存器直用） | 单点差距 gcc 5.35 G vs dcc 10.73 G = **+5.37 G**，占总差 24.18 G 的 **22%**；静态指令 9 271 vs 13 394（mov 3 424 vs 6 759，add 164 vs 1 133，lea 583 vs 222） | 未做（2026-12-13 新上位的项） | 中 |
+| 2 | **热函数 `sqlite3VdbeExec` 的代码质量**（寄存器分配 + 帧槽 ⇒ 寄存器直用） | 单点差距 gcc 5.35 G vs dcc 10.73 G = **+5.37 G**，占总差 24.18 G 的 **22%**；静态指令 9 271 vs 13 394（mov 3 424 vs 6 759，add 164 vs 1 133，lea 583 vs 222） | **部分落地（2026-12-13）**：发射层两项（恒定跳转 + 类型化自反装载的位移折叠）把它从 **13 430 → 12 962** 条（−3.5%）；SSA/regalloc 仍不进管线 | 中 |
 | 3 | **函数克隆/特化 pass**（`.constprop` / `.isra` 形态） | gcc 148 个克隆占其指令 9.5%；dcc 零 | 未做 | 高（需要新的 SSA 变换 + 调用点改写） |
-| 4 | **成员访问 base+disp 折叠** | `sqlite3VdbeExec` base+disp 745 vs 108；`add$imm` 3.75× | 未做 | 中（触及发射核心路径） |
+| 4 | **成员访问 base+disp 折叠** | `sqlite3VdbeExec` base+disp 745 vs 108；`add$imm` 3.75× | **部分落地**：自反装载 `add $N,%rX; mov (%rX),%rX` 全部折成 `mov N(%rX),%rX`（含类型化 `MovRm/MovExt` 形态），整个 `sqlite3.o` 少 933 条 `add`；非自反（`mov (%rdi),%eax`）需活性证明，未接 | 中（触及发射核心路径） |
 | 5 | **内联小/热函数**（dcc 有 `function_inline` 但命中率低） | 总调用数 gcc 340 M vs dcc 578 M（1.70×）；gcc 侧被内联掉、dcc 侧仍存在的函数 **601 个 / 9.29 G** | **实测天花板 ≈ 5%**：放开内联预算（`DCC_INLINE_CALLER_NODES=0 DCC_INLINE_BODY_TU_NODES=0`）动态指令 40.89 G → 38.77 G（**−5.2%**），但 `.o` 2 502 520 → 5 450 072 B（**+118%**）、编译 8.2 s → 76 s（**8.6×**）；再放开臂体上限（`DCC_INLINE_WALK_MAX=20000`）⇒ **误编译** | 中（且与臂体上限组合会误编译） |
 | 6 | `addr_escaped` 按函数作用域（**已落地**） | 帧访存 −4.6%，但动态指令 +1.99%、运行时 +1.25% | ≈0 或略负 | 低（已过门禁；正确性修复） |
 | 7 | **memset 内联**（memcpy 的同构缺口） | memset 动态调用 dcc **8.64 M** vs gcc **2.46 M**（3.51×）；静态调用点 313 vs 79 | **已实测并否决**：动态调用降 23%、动态指令只降 **0.07%**，运行时反而 **+0.8%** | — |
@@ -319,6 +319,73 @@ x = 5 - x;    /* dcc 算成 x -= 5  ⇒ 实测 5，应为 -5 */
 由 `tests/integration/opt.rs::reversed_assignment_is_not_compound_assign`
 在 `-O0/-O1/-O2/-O3` 四档跑。
 
+### 2.4 发射层两项：恒定跳转消除 + 类型化自反装载的位移折叠（2026-12-13）
+
+这两项都不改 SSA/寄存器分配，只改**发射到字节流时的形态**，所以对
+「`sqlite3VdbeExec` 不进 SSA」这个根因是绕过而不是修复；但它们把每个函数都会
+命中的冗余指令拿掉了，收益是全局的。
+
+**a. `jmp L; L:` ⇒ 删掉 `jmp`**（`src/codegen/x86_64/instructions.rs::drop_tail_jmp_to`）
+
+落点是紧接着的下一条指令的无条件跳转，跳与不跳逐位等价（不碰寄存器、标志、rsp 账）。
+发射期维护 `tail_jmp`（失效点与窥孔同源：任何字节发射、函数边界），`label(L)` 到来时
+若最后 5 字节正是 `jmp L` 就整条回撤，并同步三本账：字节、`-S` 的唯一真源
+（`insn_records`）、待回填表（`pending`）。同一个 `jmp` 与 `L` 之间可能还夹着同址标号
+（`jmp L; .Lelse: .Ljoin:`），它们的偏移要随 5 字节一起前移 —— 漏掉这一步实测会让
+`jl` 落进下一条 `mov` 的第 4 个字节（`speedtest1 --verify` 当场 SIGILL）。
+
+**b. 自反装载的位移折叠**（`fold_addr_add_into_load` / `fold_typed_self_load`）
+
+`add $N, %rX` + `mov (%rX), %rX` ⇒ `mov N(%rX), %rX`。原先只认手写字节（`Raw`）的
+`mov r64, [rX]`/`movsxd`/`movzx`；本轮补上 `MovRm`/`MovExt` 两种**类型化**操作数形态
+（`emit_load_mem` 一族发的是 `movq (%rax), %rax` 这型），且明确只收整字写
+（`B32/B64`；`B8/B16` 只写低半，折叠会改高半）。语义边界仍是「装载目的 == 被加的号」：
+装载整字写回该号，`add` 的结果在装载后没有读者。
+
+**静态效果**（`sqlite3.o -O2`，`-DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_MATH_FUNCTIONS`）：
+
+| 指标 | dcc before | dcc after | Δ |
+|---|---:|---:|---:|
+| `sqlite3.o` 字节 | 2 600 672 | **2 559 584** | −41 088（−1.58%） |
+| 全部指令 | 403 948 | **395 897** | −8 051（−1.99%） |
+| 落点是下一条的 `jmp` | 7 091 | **49** | −7 042 |
+| `sqlite3VdbeExec` 指令 | 13 430 | **12 962** | −468（−3.5%） |
+| 其中 `add $imm` | 1 133 | **1 037** | −96 |
+| Lua 5.5.1 解释器字节（两项合计，`DCC_TAILJMP=0 DCC_ADDR_FOLD=0` 对照） | 824 832 | **771 584** | −53 248（−6.45%） |
+
+剩下 49 条不是漏判：它们与目标之间还隔着**另一条**跳转（`jmp .Lbody; jmp .L12;
+.L11: jmp .Lend; .L12: .Lbody:` 这类块结构产物），中间那条字节一落地 `tail_jmp`
+就按纪律失效了。
+
+**动态效果（轮内配对 A/B，`scripts/ab_pair.sh`）**：
+
+| 负载 | 只切的开关 | 轮数 | median(r) | 95% CI | 更快轮数 |
+|---|---|---:|---:|---|---:|
+| Lua 5.5.1（fib(31) + table.sort + string.concat） | `DCC_TAILJMP` | 31 | **0.9862** | [0.9719, 0.9982] | 23/31 |
+| speedtest1（main,cte,orm,fp） | `DCC_TAILJMP` | 11 | **0.9861** | [0.9764, 0.9896] | 11/11 |
+| speedtest1（同套件） | `DCC_ADDR_FOLD_TYPED` | 11 | 0.9985 | [0.9971, 1.0041] | 7/11 |
+
+前两行是跳转删除的净效果（约 −1.4%）；第三行说明类型化位移折叠的运行时效果
+在噪声内，但它是**纯静态收缩**（`sqlite3.o` 少 933 条 `add`、speedtest1 链接
+产物 2 180 160 → 2 171 968 B），故默认保留。
+
+这直接推翻了旧的「删 135 条恒定跳转慢 3.8%」结论：那条结论用的是「各臂
+best-of-9 取 min」的老口径，`scripts/ab_pair.sh` 头部已记录同二进制跨轮 min 能漂
+11%，该比较方式会掩盖方向。按轮内配对重测，方向是**一致的小幅加速**（约 −1.4%），
+`tests/integration/opt_ssa_gate.rs` 里那条反向防线相应改成
+`jmp_to_next_is_elided_at_emit_time` 并把两组读数写进注释。
+
+**开关**：`DCC_TAILJMP=0` 关闭跳转删除（A/B 用），`DCC_TAILJMP_TRACE=1` 逐条打印；
+`DCC_ADDR_FOLD=0` 关闭两项位移折叠，`DCC_ADDR_FOLD_TYPED=0` 只关类型化那一支，
+`DCC_ADDR_FOLD_TRACE=1` 打印折叠点。全部默认开。
+
+**门禁**：`cargo test --release` 全绿（含重录的 11 个 `disasm_snapshots_x86_64`
+用例与 `g10_{float,stmt_expr}.sha256`）；`check_fixtures.sh` / `check_opt_equivalence.sh`
+（0 OPT-DIFF）/ `check_asm_text_parity.sh`（无 PARITY-FAIL）/ `check_rex_hygiene.sh`
+全部通过；`LEVELS=2 check_sqlite_verify.sh` **PASS**（select1–5、speedtest1
+`--verify`、rtree/json/star 内容哈希均与 gcc 一致）；
+`check_reproducible_output.sh` 通过。
+
 ### 已排除的方向（有实测证据，不要重走）
 
 - **扩寄存器池**（`DCC_EXT_POOL=r8,r9,rsi,rdi`）：静态指令 384 955 → 397 296/403 967，
@@ -417,10 +484,14 @@ done
 | `src/codegen/x86_64/emit/expr/dispatch.rs` | 「读在右」那一支的复合赋值识别加上 `reversed_compound_equivalent` 闸门（单求值路径 + 帧 RMW 折叠） | **正确性**（§2.3） |
 | `src/ssa/build.rs` | SSA 读—改—写降级的同一处识别加上同一闸门 | **正确性**（§2.3） |
 | `tests/fixtures/opt/compound_assign_reversed_sub.c` + `tests/integration/opt.rs` | 回归夹具与四档回归用例 | 回归测试（§2.3） |
+| `src/codegen/x86_64/instructions.rs` | 新增 `TailJmp` 记录与 `drop_tail_jmp_to`：`jmp L; L:` 在 `label()` 处整条回撤（字节 / `insn_records` / `pending` / 同址标号偏移）。`DCC_TAILJMP=0` 关闭、`DCC_TAILJMP_TRACE=1` 打印 | **性能**（§2.4a） |
+| `src/codegen/x86_64/instructions.rs` | `fold_addr_add_into_load` 增加 `fold_typed_self_load`：`MovRm`/`MovExt` 的类型化自反装载也把 `add $N` 折进 `disp`（只收 `B32/B64` 整字写） | **性能**（§2.4b） |
+| `tests/integration/opt_ssa_gate.rs` | 旧的「恒定跳转必须保留」反向防线改为 `jmp_to_next_is_elided_at_emit_time`，注释记录配对 A/B 两组读数与旧 min 口径的失效理由 | 回归测试（§2.4a） |
+| `tests/disasm_snapshots_x86_64/{11 例}/expected.s`、`tests/fixtures/g10_{float,stmt_expr}.sha256` | 重录：删掉的恒定跳转与折叠后的 `mov N(%rX)` | 快照（已逐条 review：11 例的删行全部是 `jmp`） |
 
 诊断窗全部由环境变量门控，关闭时只多一次 `OnceLock` 读与分支，不进产物字节。
 
-**门禁状态**（改动后）：`cargo test --release` 6238 passed / 0 failed；
+**门禁状态**（改动后）：`cargo test --release` 6240 passed / 0 failed；
 `check_fixtures.sh` 173 扫描全过；`check_opt_equivalence.sh` **0 OPT-DIFF**；
 `check_asm_text_parity.sh` 无 PARITY-FAIL；`check_rex_hygiene.sh` 零违规；
 SQLite `--verify` 哈希与 gcc 逐字节一致
