@@ -1399,9 +1399,20 @@ impl Codegen {
                 {
                     // 检测 compound pattern: target 和 binop 的某个操作数结构相同
                     // 注意: parser 对可交换运算符会交换操作数 (RHS 在左, read 在右)
+                    //
+                    // 「读在右」这一形**只有可交换算子**才算复合赋值：parser 的对调
+                    // 只发生在可交换的整型算子上（见 `semantics::reversed_compound_equivalent`
+                    // 与 `parser.rs` 的 `is_commutative`），用户手写的 `x = 5 - x`
+                    // 是**反向**表达式，与 `x -= 5` 不是一个值。少了这道闸门：
+                    //   * 单求值路径算成 `old - 5`（实测 `*p = 5 - *p` 得 5，应为 -5）；
+                    //   * 帧 RMW 折叠发 `subl $5, -off(%r13)`（实测 SQLite `test_md5.c`
+                    //     的 `count = 64 - 1 - count` 被折成 `count -= 63` ⇒ md5 全错
+                    //     且喂给 memset 的长度是 4294967227 ⇒ 段错误）。
                     let compound: Option<&Expr> = if Self::exprs_structurally_equal(l, binop_l) {
                         Some(binop_r.as_ref())
-                    } else if Self::exprs_structurally_equal(l, binop_r) {
+                    } else if Self::exprs_structurally_equal(l, binop_r)
+                        && crate::semantics::reversed_compound_equivalent(binop_op, &l.ty())
+                    {
                         Some(binop_l.as_ref())
                     } else {
                         None

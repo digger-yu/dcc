@@ -4225,3 +4225,44 @@ int main(void) { return read(); }
         assert_eq!(rc, 0, "全局指针解引用结果不对");
     }
 }
+
+/// 「读在右」的赋值不是复合赋值：`x = 5 - x` 与 `x -= 5` 是两个不同的值。
+///
+/// 回归（真误编译）：parser 把复合赋值 `LV op= R` 脱糖成 `Assign{l: LV, r:
+/// Binop{op, …}}`，并对**可交换**的整型算子把操作数对调（`x += f()` ⇒
+/// `x = f() + x`）。于是「读在右」有两处来源：parser 的对调（它**就是**复合赋值）
+/// 与用户手写的反向表达式（`x = 5 - x`，它**不是**）。三处同族判据都没区分
+/// 这两者，把用户写的反向表达式一律当成复合赋值：
+///
+///   1. codegen 单求值路径（`emit/expr/dispatch.rs`）：`*p = 5 - *p` 算成
+///      `old - 5` ⇒ 实测得 5，应为 -5；
+///   2. 帧 RMW 折叠（`try_int32_rmw`）：`count = 64 - 1 - count` 被折成
+///      `count -= 63` ⇒ SQLite `src/test_md5.c::MD5Final` 的 md5 摘要全错
+///      （套件 `bigfile-1.1` 哈希不符），count 变成 0xffffffc3 后喂给
+///      `memset` 的长度是 4294967227 ⇒ 段错误（`bigfile-1.4`）；
+///   3. SSA 读—改—写降级（`ssa/build.rs`）：同样算成 `old - 5`。
+///
+/// 只有**可交换**算子（整型 `Add|Mul|Or|And|Xor`）时「读在右」才是复合赋值；
+/// `Sub/Div/Mod/Shl/Shr` 的反向式必须按原式求值（`Shl/Shr` 的结果类型依赖
+/// 左操作数，不能靠交换操作数来「修」）。
+#[test]
+#[cfg(unix)]
+fn reversed_assignment_is_not_compound_assign() {
+    let src = include_str!("../fixtures/opt/compound_assign_reversed_sub.c");
+    for level in ["-O0", "-O1", "-O2", "-O3"] {
+        let (out, exe) = run_compile_and_run_flags("compound-assign-rev", src, &[level]);
+        assert!(
+            out.status.success(),
+            "compile {level}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (rc, stdout, _) = run_exe_bounded(&exe);
+        let stdout = String::from_utf8_lossy(&stdout);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "{level}: 反向赋值被当成复合赋值:\n{stdout}");
+        assert!(
+            stdout.contains("compound_assign_reversed_sub: OK"),
+            "{level}: 期望 OK，实际输出:\n{stdout}"
+        );
+    }
+}

@@ -322,6 +322,134 @@ byte-identical to `DCC_INT32=0 DCC_INT32_RMW=0` (the fold is disabled
 together with the value model).
 
 
+## 2026-12-13 (third pass): a real miscompile — "read on the right" is not a compound assignment
+
+`f2112b2a` (the int32 value model + frame RMW fold) introduced a **miscompile**,
+not merely a codegen-quality regression: dcc computed `x = 5 - x` as `x -= 5`.
+
+### Root cause
+
+The parser desugars `LV op= R` into `Assign{l: LV, r: Binop{op, …}}` and, for
+**commutative** integer operators, swaps the operands so that the RHS is
+evaluated first (`x += f()` ⇒ `x = f() + x`, read on the right). "Read on the
+right" therefore has two origins:
+
+* the parser's swap — where the expression **is** a compound assignment;
+* a user-written reversed expression (`x = 5 - x`) — where it is **not**.
+
+Three sites matched on that shape alone ("one operand of the binop is
+structurally equal to the lvalue") and therefore turned the second case into
+the first:
+
+| site | effect |
+|---|---|
+| `src/codegen/x86_64/emit/expr/dispatch.rs` — the single-evaluation compound path (`gen_compound_assign_single_eval`) and the frame RMW fold it feeds (`try_int32_rmw`) | `*p = 5 - *p` computed `old - 5` ⇒ observed **5**, expected **−5**; the frame fold emitted `subl $5, -off(%r13)` |
+| `src/ssa/build.rs` — the SSA read-modify-write lowering (`lower_mem_rmw`) | same wrong value |
+| `src/opt.rs` — the call-into-assignment rewrite | **not** affected: `Dest::CompoundAssign` rebuilds `op(call, lvalue_read)` / `op(lvalue_read, call)` with the original operand order, so only the (unspecified) evaluation order changes |
+
+Subtraction is **not** commutative, so `5 - x` and `x - 5` are different
+values; the fold silently swapped them.
+
+### What SQLite hit
+
+`src/test_md5.c` contains two such expressions:
+
+```c
+t     = 64 - t;          /* src/test_md5.c:205 — MD5Update */
+count = 64 - 1 - count;  /* src/test_md5.c:249 — MD5Final */
+```
+
+Both were folded to the wrong thing (`t -= 64`, `count -= 63`). Consequences,
+both observed in the per-file suite:
+
+* every md5 digest was wrong → `bigfile-1.1` "hash mismatch";
+* `count` became `0xffffffc3`, so the length handed to `memset` was
+  4 294 967 227 ⇒ **SIGSEGV** (`bigfile-1.4`).
+
+The whole-suite fallout was `bigfile-1.1`, `bigfile-1.2`, `bigfile-1.3`
+(hash mismatches) and `spellfix4-320`.
+
+### Blast radius inside SQLite (source-level scan of every `x = … - x;`)
+
+| site | affected? | why |
+|---|---|---|
+| `src/test_md5.c:205`, `src/test_md5.c:249` | **yes** | named local + constant RHS ⇒ hits the frame RMW fold |
+| `src/util.c:1468` (`iRound = p->iDP - iRound`) | no | RHS is not a constant and the lvalue has no side effects ⇒ the fold does not apply (latent: it would break if the fold were widened) |
+| `src/vdbe.c:2120` (`op = 2*OP_ShiftLeft + 1 - op`) | no | `op` is a `u8` local ⇒ the 32-bit frame fold does not apply |
+
+### Fix
+
+New predicate `semantics::reversed_compound_equivalent(op, ty)`: integer type
+(not pointer/array) **and** `Add|Mul|Or|And|Xor` — i.e. exactly the parser's
+own swap condition (`src/parser.rs`, the `is_commutative` computation at
+line 20933). The two "read on the right" branches in
+`src/codegen/x86_64/emit/expr/dispatch.rs` and `src/ssa/build.rs` now require
+it.
+
+`Sub`/`Div`/`Mod`/`Shl`/`Shr` are excluded deliberately: they are not
+commutative, and `Shl`/`Shr` take their result type from the **left** operand,
+so the reversed form cannot be repaired by swapping the IR operands.
+
+Regression fixture: `tests/fixtures/opt/compound_assign_reversed_sub.c`
+(local variable, side-effecting lvalue `*p`, struct field, array subscript,
+the unsigned md5 shape, plus three reversed controls: `x -= 5`, `x = 5 + x`,
+`x = 5 * x`, and one division control `x = 20 / x`). It is referenced by
+`tests/integration/opt.rs::reversed_assignment_is_not_compound_assign`,
+which runs it at `-O0/-O1/-O2/-O3`.
+
+### Cost of the fix
+
+The benchmark workload is **unaffected**: `sqlite3.o -O2` (same flags:
+`-DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_MATH_FUNCTIONS`) is **byte-identical**
+between the unfixed HEAD binary and the fixed one —
+
+```
+5a70720bb0ada3161d7ebba66ba74ff4  sqlite3-buggy.o   (2 600 672 B)
+5a70720bb0ada3161d7ebba66ba74ff4  sqlite3-fixed.o   (2 600 672 B)
+```
+
+— so the speedtest1 runtime and instruction counts are unchanged by
+construction. The only TU whose code changes is the md5 test helper:
+`src/test_md5.o` 143 752 B → 143 800 B (+48 B), i.e. two extra instructions
+per occurrence, in a cold helper:
+
+```asm
+; before (wrong):  subl $0x3f,-0x158(%r13)          ; count -= 63
+; after  (right):  mov  $0x3f,%eax
+;                   mov  -0x158(%r13),%r8d
+;                   sub  %r8d,%eax                  ; count = 63 - count
+;                   mov  %eax,-0x158(%r13)
+```
+
+### Correctness
+
+Per-file suite (`test/quick.test`, 1432 files, fresh `testdir/` each),
+gcc `-O2` baseline = **0 failures**:
+
+| build | failures | files without a summary line (rc≠0) |
+|---|---:|---:|
+| gcc `-O2` (baseline) | 0 | 0 |
+| dcc `-O0` — before the fix | 6 | 21 |
+| dcc `-O0` — **after the fix** | **6** | **0** (the whole suite now runs to the summary line) |
+| dcc `-O2` — before the fix | 13 | 32 |
+| dcc `-O2` — **after the fix** | **9** | 12 |
+
+The four failures the regression introduced are gone at `-O2`
+(`bigfile-1.1`, `bigfile-1.2`, `bigfile-1.3`, `spellfix4-320`), and the
+remaining set is exactly the nine pre-existing ones
+(`temptable2-4.1.4`, `vtabH-3.0`…`-3.2`, `walckptnoop-1.1`…`-1.5`).
+At `-O0` the set is the six pre-existing ones
+(`temptable2-4.1.4`, `walckptnoop-1.1`…`-1.5`).
+
+The 12 files that still die at `-O2` (SIGSEGV) are **not** related to this
+fix — `src/vdbesort.o` is byte-identical before and after it — and they are a
+separate, pre-existing defect family (all of them in the sort/index family:
+`decimal`, `sort5`, `sort2`, `index4`, `sortfault`, `collate5`, `dbstatus2`,
+`vacuummem`, `wal3`, `sort`, `orderby1`, `index5`). The crash is a NULL
+dereference inside `vdbeSorterMapFile` (`pFd->pMethods->iVersion` with
+`pMethods == NULL`).
+
+
 ## Latest: SQLite 3.54.1, per-file
 
 Source: `/root/sqlite-src-3540100`.
@@ -825,6 +953,23 @@ counted one too many); `vtabH` is a different shape (an error raised
 inside the test rather than a mismatched value). Required behaviour is
 not yet established for any of them — the next session should reduce
 each to a minimal C repro before attempting a fix.
+
+### Separately: twelve `-O2` test files still crash the testfixture (pre-existing)
+
+Measured on 2026-12-13 with the per-file suite (`rc=139`, SIGSEGV):
+`decimal`, `sort5`, `sort2`, `index4`, `sortfault`, `collate5`, `dbstatus2`,
+`vacuummem`, `wal3`, `sort`, `orderby1`, `index5` — all in the sort/index
+family. The fault is a NULL dereference in `vdbeSorterMapFile`
+(`src/vdbesort.c:620`): `pFd->pMethods->iVersion` is read with
+`pMethods == NULL` (faulting address `0x10`).
+
+This family is **independent of the reversed-assignment fix** —
+`src/vdbesort.o` is byte-identical before and after it — and it does not
+appear at `-O0` (0 crashes there), so it belongs to the `-O2` code paths.
+`DCC_OPT_SKIP=ssa_regalloc` is the next knob to try: the SSA physical
+register-home allocator has its own interference defect (see
+`docs/p12-physreg-spill-design.md` §5), and a mis-bound home is a plausible
+NULL-pointer producer.
 
 ## Fixed defects
 

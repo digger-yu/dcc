@@ -1568,8 +1568,13 @@ impl Builder {
                     let rhs_e: Option<&Expr> = if crate::semantics::exprs_structurally_equal(l, bl)
                     {
                         Some(br.as_ref())
-                    } else if crate::semantics::exprs_structurally_equal(l, br) {
-                        // parser 对可交换运算符会把操作数交换位置（read 在右）
+                    } else if crate::semantics::exprs_structurally_equal(l, br)
+                        && crate::semantics::reversed_compound_equivalent(*bop, &l.ty())
+                    {
+                        // parser 对可交换运算符会把操作数交换位置（read 在右）。
+                        // 「read 在右」只在**可交换**算子上才是复合赋值：用户手写的
+                        // `x = 5 - x` 是反向表达式，读—改—写一律算成 `old - 5`
+                        // 就是错值（判据见 `semantics::reversed_compound_equivalent`）。
                         Some(bl.as_ref())
                     } else {
                         None

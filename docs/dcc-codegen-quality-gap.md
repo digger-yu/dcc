@@ -130,13 +130,40 @@ gcc 只有 50 处（0.02%）。即：**上限约 0.56% 的指令**，不是 2.42
 | # | 动作 | 依据 | 实测 | 风险 |
 |---|---|---|---|---|
 | 1 | **小尺寸 memcpy 内联展开**（编译期已知 size ≤ 32 时发 mov 序列，不用 `rep movsb`、不调 libc） | memcpy 动态调用 2.35× 差；SQLite 有 284 处 `memcpy(...)`，其中 97 处尺寸已知 | **已落地：运行时 −3.23%（7/7 同向），动态指令 −0.79%** | 低（长度已知 ⇒ 无重叠语义问题） |
-| 2 | **函数克隆/特化 pass**（`.constprop` / `.isra` 形态） | gcc 148 个克隆占其指令 9.5%；dcc 零 | 未做 | 高（需要新的 SSA 变换 + 调用点改写） |
-| 3 | **成员访问 base+disp 折叠** | `sqlite3VdbeExec` base+disp 745 vs 108；`add$imm` 3.75× | 未做 | 中（触及发射核心路径） |
-| 4 | **内联小/热函数**（dcc 有 `function_inline` 但命中率低） | 总调用数 gcc 340 M vs dcc 578 M（1.70×） | 未做 | 中 |
-| 5 | `addr_escaped` 按函数作用域（**已落地**） | 帧访存 −4.6%，但动态指令 +1.99%、运行时 +1.25% | ≈0 或略负 | 低（已过门禁；正确性修复） |
-| 6 | **memset 内联**（memcpy 的同构缺口） | memset 动态调用 dcc **8.64 M** vs gcc **2.46 M**（3.51×）；静态调用点 313 vs 79 | **已实测并否决**：动态调用降 23%、动态指令只降 **0.07%**，运行时反而 **+0.8%** | — |
+| 2 | **热函数 `sqlite3VdbeExec` 的代码质量**（寄存器分配 + 帧槽 ⇒ 寄存器直用） | 单点差距 gcc 5.35 G vs dcc 10.73 G = **+5.37 G**，占总差 24.18 G 的 **22%**；静态指令 9 271 vs 13 394（mov 3 424 vs 6 759，add 164 vs 1 133，lea 583 vs 222） | 未做（2026-12-13 新上位的项） | 中 |
+| 3 | **函数克隆/特化 pass**（`.constprop` / `.isra` 形态） | gcc 148 个克隆占其指令 9.5%；dcc 零 | 未做 | 高（需要新的 SSA 变换 + 调用点改写） |
+| 4 | **成员访问 base+disp 折叠** | `sqlite3VdbeExec` base+disp 745 vs 108；`add$imm` 3.75× | 未做 | 中（触及发射核心路径） |
+| 5 | **内联小/热函数**（dcc 有 `function_inline` 但命中率低） | 总调用数 gcc 340 M vs dcc 578 M（1.70×）；gcc 侧被内联掉、dcc 侧仍存在的函数 **601 个 / 9.29 G** | **实测天花板 ≈ 5%**：放开内联预算（`DCC_INLINE_CALLER_NODES=0 DCC_INLINE_BODY_TU_NODES=0`）动态指令 40.89 G → 38.77 G（**−5.2%**），但 `.o` 2 502 520 → 5 450 072 B（**+118%**）、编译 8.2 s → 76 s（**8.6×**）；再放开臂体上限（`DCC_INLINE_WALK_MAX=20000`）⇒ **误编译** | 中（且与臂体上限组合会误编译） |
+| 6 | `addr_escaped` 按函数作用域（**已落地**） | 帧访存 −4.6%，但动态指令 +1.99%、运行时 +1.25% | ≈0 或略负 | 低（已过门禁；正确性修复） |
+| 7 | **memset 内联**（memcpy 的同构缺口） | memset 动态调用 dcc **8.64 M** vs gcc **2.46 M**（3.51×）；静态调用点 313 vs 79 | **已实测并否决**：动态调用降 23%、动态指令只降 **0.07%**，运行时反而 **+0.8%** | — |
 
-### 2.1 第 1 项的落地与实测（memcpy 内联展开）
+### 2.0 排序修订（2026-12-13）：为什么第 5 项被下调、第 2 项被上调
+
+「总调用数 1.70×」这条依据曾把「内联小/热函数」排在第 4 位。实测把它的
+**天花板钉死在 ~5%**：
+
+| 臂 | 动态指令（callgrind，`--testset main`） | `sqlite3.o` 字节 | 编译耗时 | INLINE 命中数 |
+|---|---:|---:|---:|---:|
+| 默认（基线） | 40 891 221 804 | 2 502 520 | 8.2 s | 2 136 |
+| 放开内联预算（`DCC_INLINE_CALLER_NODES=0 DCC_INLINE_BODY_TU_NODES=0`） | **38 766 576 006（−5.2%）** | **5 450 072（+118%）** | **76 s（8.6×）** | 26 353 |
+| 再放开臂体上限（加 `DCC_INLINE_WALK_MAX=20000`） | 848 795（**进程立刻死掉**） | — | — | — |
+
+最后一行的 848 795 不是读数，是**误编译**的证据（speedtest1 首例即
+`database disk image is malformed`；bigfile-1.4 复现崩溃形态）。单独放开臂体
+上限（不加预算）则正常。⇒ 这条路不是「调参就能拿到的收益」。
+
+对照逐函数归因（callgrind，自成本，解析器 `/tmp/cgfn.py`，总量与 `summary:` 一致）：
+
+| 量 | gcc | dcc |
+|---|---:|---:|
+| 全部动态指令 | 16 711 630 073 | 40 891 221 804 |
+| `sqlite3VdbeExec` 自成本 | 5 352 615 233 | **10 726 183 269** |
+| gcc 侧被内联掉、dcc 侧仍存在的函数 | — | **601 个 / 9 287 250 393** |
+
+`sqlite3VdbeExec` 一个函数就占了总差 24.18 G 的 **22%**，而「把 601 个函数
+都内联掉」实测只省 ~2.1 G。⇒ **钱在热函数的代码质量上，不在内联预算上**。
+
+## 2.1 第 1 项的落地与实测（memcpy 内联展开）
 
 **实现**（`src/codegen/x86_64/special/builtins.rs`）：
 
@@ -246,6 +273,52 @@ src 后求值，中间只活着一个暂存格）；memcpy 内联展开把它扩
 只差 37 条指令，speedtest1 哈希不变）—— SQLite 的 memcpy 实参里没有
 含调用的表达式，所以缺陷此前在产品上没被触发。
 
+### 2.3 本文基线 commit `f2112b2a` 自带一个**误编译**（2026-12-13 修掉）
+
+本文的基线 commit `f2112b2a`（int32 值模型 + 帧 RMW 折叠）引入的不是
+「代码质量差一点」，而是**算错值**：
+
+```c
+x = 5 - x;    /* dcc 算成 x -= 5  ⇒ 实测 5，应为 -5 */
+```
+
+**根因**：parser 把复合赋值 `LV op= R` 脱糖成 `Assign{l: LV, r: Binop{op, …}}`，
+并对**可交换**的整型算子把操作数对调（`x += f()` ⇒ `x = f() + x`，读在右）。
+于是「读在右」有两处来源：parser 的对调（**就是**复合赋值）与用户手写的反向
+表达式（`x = 5 - x`，**不是**复合赋值）。三处同族判据只按**形状**匹配
+（「binop 的某个操作数与左值结构相同」），没区分这两者：
+
+| 位置 | 后果 |
+|---|---|
+| `src/codegen/x86_64/emit/expr/dispatch.rs`（单求值路径 + 它喂的 `try_int32_rmw` 帧 RMW 折叠） | `*p = 5 - *p` 得 5（应为 −5）；帧折叠发 `subl $5, -off(%r13)` |
+| `src/ssa/build.rs`（SSA 读—改—写降级） | 同样算成 `old - 5` |
+| `src/opt.rs`（调用并入赋值） | **未受影响**：`Dest::CompoundAssign` 保持原操作数次序，只有（未指定）求值次序变了 |
+
+**SQLite 的命中面**：`src/test_md5.c` 有两处
+（`t = 64 - t;`、`count = 64 - 1 - count;`），都被折成了 `t -= 64` / `count -= 63`
+⇒ md5 摘要全错（`bigfile-1.1` 哈希不符），且 `count` 变成 `0xffffffc3`
+后喂给 `memset` 的长度是 4 294 967 227 ⇒ 段错误（`bigfile-1.4`）。
+源码级扫描全部 `x = … - x;`：`src/util.c:1468`（RHS 不是常量、lvalue 无副作用）
+与 `src/vdbe.c:2120`（`op` 是 `u8`）**没有**命中 ⇒ 这就是为什么
+`sqlite3.o` 逐字节没变。
+
+**修法**：新增 `semantics::reversed_compound_equivalent(op, ty)` —— 整型类型
+（且非指针/数组）**且** `Add|Mul|Or|And|Xor`，与 `src/parser.rs:20933` 的
+`is_commutative` 判据**逐字一致**；两处「读在右」分支改为必须满足它。
+`Sub/Div/Mod/Shl/Shr` 被有意排除：它们不可交换，且 `Shl/Shr` 的结果类型取自
+**左**操作数，不能靠交换 IR 操作数来「修」。
+
+**代价**：`sqlite3.o -O2`（`-DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_MATH_FUNCTIONS`）
+在修复前后**逐字节相同**（md5 `5a70720bb0ada3161d7ebba66ba74ff4`，2 600 672 B）
+⇒ 基准负载的性能**零影响**。只有受影响的 TU 变了：`src/test_md5.o`
+143 752 B → 143 800 B（+48 B，每处多 2 条指令，在冷路径的测试辅助函数里）。
+
+**回归夹具**：`tests/fixtures/opt/compound_assign_reversed_sub.c`
+（局部变量 / 带副作用左值 `*p` / 结构体字段 / 数组下标 / unsigned 的 md5 原形
++ 三条反向对照 `x -= 5`、`x = 5 + x`、`x = 5 * x` + 一条除法对照 `x = 20 / x`），
+由 `tests/integration/opt.rs::reversed_assignment_is_not_compound_assign`
+在 `-O0/-O1/-O2/-O3` 四档跑。
+
 ### 已排除的方向（有实测证据，不要重走）
 
 - **扩寄存器池**（`DCC_EXT_POOL=r8,r9,rsi,rdi`）：静态指令 384 955 → 397 296/403 967，
@@ -340,6 +413,10 @@ done
 | `src/ssa/build.rs` | `build_ssa_once` 挂构建计数探针 | 诊断窗 |
 | `src/codegen/x86_64/emit/functions.rs` | `DCC_PARAM_HOME_DUMP=1` 诊断窗：打印形参的 `Param::home` 与注入后的 `homes` 查表结果 | 诊断窗 |
 | `src/opt.rs` | 优化收尾时 flush 构建计数 | 诊断窗 |
+| `src/semantics.rs` | 新增 `reversed_compound_equivalent(op, ty)`：「读在右」是否与复合赋值等价（整型 + `Add\|Mul\|Or\|And\|Xor`，与 parser 的对调条件逐字一致） | **正确性**（§2.3） |
+| `src/codegen/x86_64/emit/expr/dispatch.rs` | 「读在右」那一支的复合赋值识别加上 `reversed_compound_equivalent` 闸门（单求值路径 + 帧 RMW 折叠） | **正确性**（§2.3） |
+| `src/ssa/build.rs` | SSA 读—改—写降级的同一处识别加上同一闸门 | **正确性**（§2.3） |
+| `tests/fixtures/opt/compound_assign_reversed_sub.c` + `tests/integration/opt.rs` | 回归夹具与四档回归用例 | 回归测试（§2.3） |
 
 诊断窗全部由环境变量门控，关闭时只多一次 `OnceLock` 读与分支，不进产物字节。
 

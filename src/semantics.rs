@@ -1230,6 +1230,31 @@ pub fn dropping_value_is_safe(e: &Expr) -> bool {
     }
 }
 
+/// `a = X ⊕ a`（**读在右**）这一形是否与复合赋值 `a ⊕= X` 等价。
+///
+/// parser 把复合赋值 `LV op= R` 脱糖成 `Assign{l: LV, r: Binop{op, …}}`，并对
+/// **可交换**的整型算子把操作数对调（`x += f()` ⇒ `x = f() + x`，读在右），
+/// 好让 RHS 先求值。于是「读在右」这一形有两处来源：parser 的对调（此时它**就是**
+/// 复合赋值）与用户手写的反向表达式（`x = 5 - x`，此时它**不是**复合赋值）。
+///
+/// 两侧的判据必须分开，否则会把用户写的 `x = 5 - x` 当成 `x -= 5`：
+/// 减法**不可交换**，`5 - x` 与 `x - 5` 是两个不同的值。实测代价：SQLite 的
+/// `src/test_md5.c::MD5Final` 里 `count = 64 - 1 - count;` 被折叠成
+/// `count -= 63`，md5 摘要因此全错（`bigfile-1.1` 哈希不符），
+/// 且 `count` 变成 `0xffffffc3` 后喂给 `memset` 的长度是 4 294 967 227 ⇒ 段错误。
+///
+/// 判据与 parser 的对调条件**逐字一致**（`src/parser.rs` 的 `is_commutative`）：
+/// 整型类型 + `Add|Mul|Or|And|Xor`。浮点/指针类型 parser 从不对调，
+/// 所以「读在右」出现在它们身上时一定是用户手写的反向表达式 ⇒ 不算复合赋值。
+pub fn reversed_compound_equivalent(op: ast::BinOp, ty: &Type) -> bool {
+    ty.is_int()
+        && !matches!(ty, Type::Ptr(_) | Type::Array(_, _))
+        && matches!(
+            op,
+            ast::BinOp::Add | ast::BinOp::Mul | ast::BinOp::Or | ast::BinOp::And | ast::BinOp::Xor
+        )
+}
+
 /// 两棵表达式子树是否**结构相同**（同一对象 + 同样的下标/字段链）。
 ///
 /// 用途：parser 把复合赋值 `LV op= R` 展开成 `Assign{l: LV, r: Binop{op, LV_拷贝, R}}`，
