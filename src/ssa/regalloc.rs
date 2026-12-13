@@ -70,7 +70,7 @@
 
 use crate::ast::{Block, BlockItem, Decl, Expr, InitItem, Stmt, Type};
 use crate::ssa::{Function, LocMap, Location, RegBank, RegId, Splits, SsaVar};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// 可分配的物理寄存器：x86_64 后端表达式溅出池里那四个 callee-saved 号。
 ///
@@ -394,6 +394,13 @@ pub struct PlanStats {
     /// 理论上限（每对都意味着两个名字可以共用一格）。与 `pool_full_shareable` 不同，
     /// 后者量的是「能否复用寄存器号」，本字段量的是「能否复用 spill 槽」。
     pub spill_pairs_shareable: usize,
+    /// **交付前按重建后 AST 复核时撤掉的基名数**（`ast-live-range-conflict`）。
+    ///
+    /// 这不是「分配失败」的计数，而是「IR 上的判据在重建后的 AST 上不成立」的
+    /// 计数：号按 IR 发了，而重建把一次「读变量」推迟到了别的局部之后，于是两个
+    /// 局部在最终形态下会同时活着。撤掉更冷的那个（退回栈槽）是唯一安全的处置。
+    /// 口径见 `docs/p12-physreg-spill-design.md` §5。
+    pub ast_live_conflicts: usize,
 }
 
 impl Plan {
@@ -601,7 +608,7 @@ pub fn deliver(
         eprintln!(
             "[regalloc-stats] func={} chan={} cands={} bound={} callee={} ext={} spill_names={} \
              spill_slots={} poolfull={} poolfull_rej={} poolfull_nocall={} poolfull_needssave={} \
-             reuse_att={} reuse_ok={} reuse_rej={} rejected={{{hist}}}",
+             reuse_att={} reuse_ok={} reuse_rej={} ast_conflict={} rejected={{{hist}}}",
             func.name,
             if plan.stats.unstructured {
                 "unstructured"
@@ -623,6 +630,7 @@ pub fn deliver(
             plan.stats.reuse_attempted,
             plan.stats.reuse_succeeded,
             plan.stats.reuse_rejected_overlap,
+            plan.stats.ast_live_conflicts,
         );
     }
 }
@@ -668,6 +676,141 @@ fn validate_against_rebuilt(func: &Function, plan: &Plan, rebuilt: &Block) {
             func.name, base, w
         );
     }
+}
+
+/// **交付前按重建后的 AST 复核**：同一个号上的两个局部，在最终形态下是否真的
+/// 不会同时活着。
+///
+/// # 为什么要有这一遍
+///
+/// 号分配用的干涉表按 **SSA IR** 算，而家最终挂在**重建后的 AST** 的变量上。
+/// 重建会把临时量内联进使用点，于是某次「读变量」从定义点被推迟到使用点：
+///
+/// ```text
+/// IR:   c.2 = x & 63
+///       _tcast_1 = (int)c.2        ← cast 是临时量
+///       a.1 = x
+///       a.2 = a.1 + 1
+///       ret _tcast_1
+/// AST:  c = x & 63;
+///       a = x; a += 1;
+///       return (int)c;             ← 折回去了：return 读的是**变量 c**
+/// ```
+///
+/// IR 上 `c.2` 只活到 `_tcast_1`（紧跟定义），`a.1/a.2` 在它之后 ⇒ 两者**看起来**
+/// 不重叠 ⇒ 号可以共用；AST 上 `c` 却从第 1 条活到最后一条，跨过了 `a` 的两条
+/// 赋值 ⇒ 两者**确实**重叠 ⇒ 同号 ⇒ `c` 的值被 `a` 覆盖，返回的是 `a`。
+/// 最小复现与 SQLite 的 12 个崩溃见 `docs/p12-physreg-spill-design.md` §5。
+///
+/// # 判据（两侧都要成立）
+///
+///   * **IR 侧**（`plan_for` 的 `ranges_disjoint` ∀ 判据）：两个基名的**全部版本**
+///     两两不同时活着 —— 挡掉「本来就不该同时活着」的那部分（版本粒度比局部粒度
+///     细，所以它挡得更多，不能拿它当唯一判据）。
+///   * **本函数**（AST 侧，局部粒度）：一方的**写点**不得落在另一方的**存活段**里
+///     —— 挡掉「重建把读推迟之后才变同时活着」的那部分。
+///
+/// 只做 IR 侧会漏掉后者（上面那个复现）；只做 AST 侧会误杀「同基名多次写、但
+/// 两个版本的区间错开」的那部分（在 AST 上是安全的：值在两次写之间本来就死了）。
+///
+/// # 处置
+///
+/// 撞号时把**更冷**的那个（访问次数少者；次数相同则名字靠后者，保证确定序）
+/// 退回栈槽：从位置表里撤掉它的全部条目，交付侧因此不再给它家。
+/// 分裂表与帧布局会因此与「本来要发的家」不同（多一个没家的局部 ⇒ 它占一格栈槽），
+/// 这是**保守方向**：少一个寄存器家只是少一点收益，不会错值。
+pub fn revoke_ast_live_conflicts(func: &mut Function, plan: &mut Plan, body: &Block) {
+    if plan.loc.is_empty() {
+        return;
+    }
+    // 先在只读借用下算出要撤哪些基名（分裂表要从 `func` 上读，而落地那一步要
+    // 可变借用 `func` 的位置表 —— 两处借用不能重叠，所以分成两段）。
+    let revoked: BTreeSet<String> = {
+        let splits = &func.local_splits;
+        ast_live_conflict_bases(plan, body, splits)
+    };
+    if revoked.is_empty() {
+        return;
+    }
+    // 从位置表里撤掉这些基名的**全部**条目 ⇒ 交付时不再给它们家（退回栈槽）。
+    //
+    // 撤的是**基名**而不是单个版本：同基名的多个版本在 AST 上是同一个格子
+    // （除非分裂了），只撤一半会让「同基名两个版本两个家」这种不可表示的形状
+    // 留在表里（`fold_by_base` 会给 `None`）。宁可整基名一起退。
+    let drop: Vec<String> = plan
+        .loc
+        .sorted_entries()
+        .into_iter()
+        .filter(|(_, base, _)| revoked.contains(base))
+        .map(|(ssa, _, _)| ssa)
+        .collect();
+    for ssa in &drop {
+        plan.loc.remove(ssa);
+        // IR 侧那张表是位置表的副本（`plan_and_split` 的 `fork`）—— 两处都要撤，
+        // 否则「交付用的表」与「IR 侧的表」对不上同一个基名（后者只被诊断读）。
+        func.value_loc.remove(ssa);
+    }
+    // 决策账本同步：撤掉的基名不再是「已绑」。
+    plan.bindings
+        .retain(|(unit, _)| !revoked.contains(unit_base(unit)));
+    for base in &revoked {
+        plan.rejected
+            .push((base.clone(), "ast-live-range-conflict"));
+    }
+    plan.stats.ast_live_conflicts = revoked.len();
+}
+
+/// 在重建后的 AST 上找出「同一个号上必须撤掉一个」的那些基名。
+///
+/// 返回被撤掉的**基名**集合（确定序）。判据见 [`revoke_ast_live_conflicts`] 的
+/// 文档：一方（局部粒度）的写点落在另一方的存活段里 ⇒ 那次写踩掉了对方还没
+/// 消费掉的值 ⇒ 同号即错值。
+fn ast_live_conflict_bases(plan: &Plan, body: &Block, splits: &Splits) -> BTreeSet<String> {
+    let mut revoked: BTreeSet<String> = BTreeSet::new();
+    // AST 局部名 → (基名, 家)。局部名走分裂表（`Splits::local_of`），与
+    // `fold_for_codegen` 用的是同一份换算 —— 两处答案不一致就会「撤错的那个」。
+    let mut local_home: HashMap<String, (String, Location)> = HashMap::new();
+    for (ssa, base, loc) in plan.loc.sorted_entries() {
+        let local = splits.local_of(&ssa, &base).to_string();
+        local_home.entry(local).or_insert((base, loc));
+    }
+    // 只关心寄存器家：溢出槽是**内存**，不存在「两个局部共用一号」这件事。
+    let tracked: HashSet<String> = local_home
+        .iter()
+        .filter(|(_, (_, loc))| matches!(loc, Location::Reg(_)))
+        .map(|(l, _)| l.clone())
+        .collect();
+    if tracked.is_empty() {
+        return revoked;
+    }
+    let live = crate::ssa::ast_liveness::collect_live(body, &tracked);
+    // 按号分组：只有同一个号上的两个局部才可能撞。
+    let mut by_reg: HashMap<(RegBank, u8), Vec<String>> = HashMap::new();
+    for (local, (_, loc)) in &local_home {
+        if let Location::Reg(r) = loc {
+            by_reg.entry((r.bank, r.n)).or_default().push(local.clone());
+        }
+    }
+    for (_reg, mut locals) in by_reg {
+        // 确定序：撞号时「撤谁」的判据要完全确定，否则同一份源码两次编译会给出
+        // 不同的家（产物不再可复现）。
+        locals.sort();
+        for i in 0..locals.len() {
+            for j in (i + 1)..locals.len() {
+                let (a, b) = (&locals[i], &locals[j]);
+                let (Some(la), Some(lb)) = (live.get(a), live.get(b)) else {
+                    continue;
+                };
+                if !crate::ssa::ast_liveness::collides(la, lb) {
+                    continue;
+                }
+                // 撤掉更冷的那个：访问次数少者；次数相同则撤名字靠后的。
+                let victim = if la.accesses < lb.accesses { a } else { b };
+                revoked.insert(local_home[victim].0.clone());
+            }
+        }
+    }
+    revoked
 }
 
 /// 旧的单一入口（保留给测试：决策 + 交付一次做完，`body` 就是重建后的体）。

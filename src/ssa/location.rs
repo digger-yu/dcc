@@ -346,6 +346,19 @@ impl Splits {
             .unwrap_or_else(|| v.base.clone())
     }
 
+    /// 某个 SSA 名的条目在 AST 里落到哪个局部名（没分裂就是它的基名）。
+    ///
+    /// 与 [`Self::ast_name`] 同一张表，区别只在入参：这里收的是**名字 + 基名**
+    /// 两个字符串（位置表的键与条目基名），而 `ast_name` 收的是 `SsaVar`。
+    /// 交付侧要按「AST 局部名」复核家（重建后的 AST 上算存活区间），就得有这条
+    /// 「SSA 名 → AST 局部名」的换算 —— 与 `fold_for_codegen` 用的是同一份表。
+    pub fn local_of<'a>(&'a self, ssa_name: &str, base: &'a str) -> &'a str {
+        self.by_ssa
+            .get(ssa_name)
+            .map(|s| s.as_str())
+            .unwrap_or(base)
+    }
+
     /// 分裂名字 → 它的类型（重建生成声明用）。
     pub fn new_locals(&self) -> &[(String, String, Type)] {
         &self.locals

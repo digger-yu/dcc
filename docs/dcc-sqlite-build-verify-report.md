@@ -1,28 +1,36 @@
 # dcc: SQLite verification
 
-**Gate 1 (correctness) FAIL (1 issue); gate 2 (per-file) FAIL (2 issues).**
-The gate-1 issue and one of the gate-2 issues are the **same** `-O2` crash
-family: the SSA physical-register-home allocator hands one register to two
-live locals, so 12 test files die with SIGSEGV. That family is a
-**regression introduced by `f20264b8`** (address-escape scoping), bisected
-on 2026-12-13; the gate-2 diffs are the nine pre-existing ones.
+**Gate 1 (correctness) PASS; gate 2 (per-file) FAIL (2 issues — the same six
+pre-existing diffs at `-O0` and at `-O2`).**
+The `-O2` crash family that used to make gate 1 red is **fixed**
+(2026-12-13): the SSA physical-register-home allocator handed one register
+number to two live locals, so 12 test files died with SIGSEGV and three more
+(`vtabH-3.0`…`-3.2`) failed with a bogus `SQL logic error`. That family was a
+**regression introduced by `f20264b8`** (address-escape scoping), bisected on
+2026-12-13 and fixed by a second live-range criterion on the rebuilt AST.
 Host: Linux x86-64, 8 cores, gcc 13.3.0.
-Latest gate: dcc `-O2`, commit `eab5376e`,
-`sha256 c8a5e80261b93a1847034ba977f905b91369cfc64f85d419ac0d20cc361df992`.
+Latest gate: dcc `-O0` and `-O2`, built from this tree (parent `b5fb9d60`),
+`sha256 9fe514242ab21f6a8d37ad69e3746b599f2d4112aec24bae1f99e30a5b859155`.
 
 Two gates, two verdicts:
 
 | gate | verdict |
 |---|---|
-| `scripts/check_sqlite_verify.sh` (`-O0` and `-O2`) | `RESULT: FAIL (1 issue(s))` — `-O2` `test/wal3` stops at `wal3-10.1.1` with SIGSEGV; everything else (speedtest1 content hash, all six result families, rtree/json/star) is byte-identical to gcc |
-| `scripts/check_sqlite_suite.sh` (per-file, `-O0` and `-O2`) | `RESULT: FAIL (2 issue(s))` — 6 diffs at `-O0` and 9 at `-O2`, all pre-existing; plus 12 files that crash at `-O2` |
+| `scripts/check_sqlite_verify.sh` (`-O0` and `-O2`) | `RESULT: PASS` — the speedtest1 content hash, all six result families, rtree/json/star and `select1`…`select5` are byte-identical to gcc at both levels; `test/wal3` (which used to SIGSEGV) runs to completion with 490 tests and 0 errors |
+| `scripts/check_sqlite_suite.sh` (per-file, `-O0` and `-O2`) | `RESULT: FAIL (2 issue(s))` — the **same six** diffs at `-O0` and at `-O2` (was: six at `-O0`, nine at `-O2`, plus 12 files that crashed at `-O2`) |
 
-The nine failures are **not** new: the baseline binary (the same tree at
-commit `4530d12b`, i.e. without the SSA fix `486cd49f`) fails the identical
-nine, with the identical values. They are open upstream-behaviour gaps,
+The six remaining failures are **not** new: the baseline binary (the same tree
+at commit `4530d12b`, i.e. without the SSA fix `486cd49f`) fails the identical
+six, with the identical values. They are open upstream-behaviour gaps,
 listed under "Latest" below.
 
-"Pre-existing" describes provenance, not acceptability. The nine are real
+The nine that were reported before are now **six**: `vtabH-3.0`…`-3.2` were
+never a separate upstream gap — they were symptoms of the same
+physical-register-home collision (a clobbered home raised `SQL logic error`
+inside the virtual-table constraint path) and pass now that the collision is
+fixed.
+
+"Pre-existing" describes provenance, not acceptability. The six are real
 semantic differences in code that dcc generated: SQLite reads back state
 that dcc's binary produced, and it does not match what gcc's binary
 produces. They are open correctness defects to be fixed, not waived; the
@@ -199,6 +207,10 @@ The per-file SQLite suite (`scripts/check_sqlite_suite.sh`) was **not**
 re-run for this comparison. The nine open per-file defects listed below are
 unchanged by this work and remain open; the numbers here say nothing about
 them either way.
+
+> Later correction (fourth pass, below): three of those nine —
+> `vtabH-3.0`…`-3.2` — were not upstream gaps at all but symptoms of the
+> physical-register-home collision, and are fixed now. Six remain open.
 
 
 ## 2026-12-13 (second pass): small-size `memcpy` inlining — −3.23% at `-O2`
@@ -453,6 +465,138 @@ separate, pre-existing defect family (all of them in the sort/index family:
 dereference inside `vdbeSorterMapFile` (`pFd->pMethods->iVersion` with
 `pMethods == NULL`).
 
+> **Update 2026-12-13 (fourth pass, below): that separate family is now
+> fixed**, and so are `vtabH-3.0`…`-3.2` from the "nine pre-existing ones"
+> above — both were symptoms of the same physical-register-home collision.
+> The section is kept as written because it records how the defect was found.
+
+## 2026-12-13 (fourth pass): the physical-register-home collision is fixed
+
+The twelve `-O2` SIGSEGV files are **gone**. The defect was a real
+miscompile in the SSA physical-register-home allocator: one register number
+was handed to two locals that are simultaneously live, and the later write
+clobbered the earlier value.
+
+### Root cause (statement level)
+
+The interference table is computed on the **SSA IR**, but the home is finally
+attached to a variable of the **rebuilt AST**. The two live ranges can
+disagree, because the rebuild inlines temporaries into their use site and
+thereby *defers* a read of a variable:
+
+```
+IR:   c.2 = x & 63
+      _tcast_1 = (int)c.2        ← the cast is a temporary
+      a.1 = x
+      a.2 = a.1 + 1
+      ret _tcast_1
+
+AST:  c = x & 63;
+      a = x; a += 1;
+      return (int)c;             ← folded back: the return reads the *variable* c
+```
+
+On the IR, `c.2` dies right after its definition (the cast consumed it), and
+`a.1`/`a.2` were **sunk below it** by the scheduler (they are dead code:
+`sink` is an empty function, so the call was DCE'd and nothing reads `a`).
+Two non-overlapping ranges ⇒ one number may be shared. On the rebuilt AST,
+`c` is live from the first statement to the `return`, crossing both writes to
+`a` ⇒ the two really *are* simultaneously live ⇒ the shared number is wrong
+and `return` hands back `a`'s value.
+
+### Fix
+
+A second, independent criterion on the **rebuilt AST**, applied *before* the
+homes are delivered (`src/ssa/ast_liveness.rs` +
+`src/ssa/regalloc.rs::revoke_ast_live_conflicts`):
+
+| side | criterion | granularity | what it blocks |
+|---|---|---|---|
+| IR (pre-existing) | `liveness::compute` point-wise interference + the ∀ `ranges_disjoint` test | **per version** | the locals that were never allowed to be live together |
+| AST (new) | one side's **write point** must not fall inside the other side's **live span** | **per local** | the locals that only became simultaneously live because the rebuild deferred a read |
+
+Both must hold for a number to be shared. When they do not, the **colder**
+local (fewer accesses; ties broken by name, so the outcome is deterministic)
+loses its home and falls back to a frame slot — losing one register home
+costs a little performance, sharing one costs a **silently wrong value**.
+
+The AST criterion numbers **one position per operation** (a read or a write),
+in evaluation order — not one per statement. The statement-level version was
+tried first and produced **false positives**: in `z = (a << 2) + (b >> 1)` the
+write of `z` and the read of `b` landed on the same number, so `z`'s write was
+counted as landing inside `b`'s live span, two locals that could share a
+number were split, and the `arithmetic_basic` disassembly snapshot changed
+(frame 0x50 → 0x60). Per-operation numbering removed the false positive and
+the snapshot is unchanged.
+
+### Cost of the fix
+
+`sqlite3.c -O2`, `DCC_REGALLOC_STATS=1`, per-function sums over 1526
+functions. The "before" column is a **separate clean build of the parent
+commit** (`b5fb9d60`) in an isolated worktree, so both sides come from the
+same machine, the same toolchain and the same source:
+
+| metric | before (`b5fb9d60`) | after |
+|---|---:|---:|
+| `bound=` (register homes actually handed out) | 3 909 | **3 908** |
+| `spill_names=` (overflow-band slots) | 333 | 333 (unchanged) |
+| `ast_conflict=` (homes revoked) | column absent | **1** — `vdbeSorterMapFile`, the function that was crashing |
+
+One number is given up, in one function — the one whose value was wrong.
+
+### Regression nails
+
+- Fixture `tests/fixtures/opt/physreg_home_collision.c` (three triggering
+  families plus three reverse controls). On the parent-commit binary it
+  reports **8 failures**; on the fixed binary and on gcc it prints
+  `physreg_home_collision: OK`.
+- Test `tests/integration/opt.rs::physreg_home_collision_is_revoked_before_delivery`
+  (`-O0`/`-O1`/`-O2`/`-O3`).
+- Diagnostic column: `ast_conflict=` in the `DCC_REGALLOC_STATS=1` line.
+
+### The twelve files
+
+Rebuilt with the fixed compiler at `-O2`, all twelve now run to completion
+with **0 errors**, and the test counts match the gcc reference item by item:
+`sort` 99, `sort2` 11, `sort5` 16, `index4` 9, `index5` 4, `orderby1` 67,
+`decimal` 50, `collate5` 38, `dbstatus2` 33, `vacuummem` 7, `wal3` 490,
+`sortfault` 32 954.
+
+### Gates on the fixed binary
+
+`cargo test --release` green; `scripts/check_fixtures.sh` green (173
+scanned); `scripts/check_opt_equivalence.sh` 0 `OPT-DIFF`;
+`scripts/check_asm_text_parity.sh` no `PARITY-FAIL`;
+`scripts/check_rex_hygiene.sh` `REX-HYGIENE OK`;
+`scripts/check_reproducible_output.sh` green (14 610 combinations, 3 runs
+each).
+
+The two SQLite gates on the fixed binary (`sha256 9fe51424…`):
+
+| gate | verdict |
+|---|---|
+| `scripts/check_sqlite_verify.sh` (`-O0` and `-O2`) | **`RESULT: PASS`** — `speedtest1 --verify` hash equals gcc's at both levels; `select1`…`select5`, the twelve family files (mmap1/2/3, wal2/3/9, where2/3, join, join5, index, index2) and the session files are byte-identical to gcc; rtree/json/star content hashes match and `PRAGMA integrity_check` is `ok` |
+| `scripts/check_sqlite_suite.sh` (per-file, `-O0` and `-O2`) | `RESULT: FAIL (2 issue(s))` — the same **six** pre-existing diffs at both levels; `-O2` reaches the summary line (`6 errors out of 601148 tests`, 1432 files) where it previously stopped with 12 files missing one |
+
+### A third symptom: `vtabH-3.0`…`-3.2`
+
+The suite reported **nine** diffs at `-O2` before this fix and **six** after.
+The three that disappeared are `vtabH-3.0`, `-3.1` and `-3.2`, which used to
+*raise* `Error: SQL logic error` instead of completing the test. They were
+never a separate upstream gap: the clobbered register home in the
+virtual-table constraint path raised the generic error. All three report `Ok`
+at `-O2` now, exactly as under gcc — and the `-O0` and `-O2` failure sets are
+identical for the first time.
+
+### Limits of this fix
+
+The change is a **guard**, not a redesign: the number allocation still runs
+on the IR, and the guard only revokes a home when the rebuilt AST shows the
+two locals are simultaneously live. A trigger that neither criterion sees
+would still miscompile. The diagnostic column `ast_conflict=` in the
+`DCC_REGALLOC_STATS=1` line is the tripwire: on the whole SQLite tree it
+reads **1** (`vdbeSorterMapFile` — the function that was crashing), so the
+guard fires rarely and only where it should.
 
 ## Latest: SQLite 3.54.1, per-file
 
@@ -463,12 +607,16 @@ the gcc `-O2` baseline.
 | build | result |
 |---|---|
 | gcc `-O2` | `0 errors out of 600731 tests`, 1432 files, 7 skipped |
-| dcc `-O2` | `9 errors out of 601148 tests`, 1432 files, 7 skipped |
+| dcc `-O0` | `6 errors out of 601148 tests`, 1432 files, 7 skipped |
+| dcc `-O2` | `6 errors out of 601148 tests`, 1432 files, 7 skipped |
 
-The suite script's own verdict is `RESULT: FAIL (1 issue(s))` — one issue,
-namely the diff against the gcc baseline below.
+The suite script's own verdict is `RESULT: FAIL (2 issue(s))` — one issue per
+level, namely the diff against the gcc baseline below. The `-O2` level now
+**reaches the summary line**: before the physical-register-home fix it stopped
+with 12 files missing a summary line (SIGSEGV).
 
-Nine test names fail under dcc but pass under gcc, in three files:
+Six test names fail under dcc but pass under gcc, in two files — the **same
+six at `-O0` and at `-O2`**:
 
 | file | test | expected | got |
 |---|---|---|---|
@@ -476,9 +624,8 @@ Nine test names fail under dcc but pass under gcc, in three files:
 | `test/walckptnoop.test` | `walckptnoop-1.1` / `-1.2` | `[0 298 0]` | `[0 299 0]` |
 | `test/walckptnoop.test` | `walckptnoop-1.3` / `-1.4` | `[0 298 298]` | `[0 299 299]` |
 | `test/walckptnoop.test` | `walckptnoop-1.5` | `[0 298 0]` | `[0 299 0]` |
-| `test/vtabH.test` | `vtabH-3.0` / `-3.1` / `-3.2` | (no error) | `Error: SQL logic error` |
 
-The three shapes:
+The two shapes:
 
 - **`walckptnoop`** reads the frame count back from `PRAGMA wal_checkpoint`.
   dcc's WAL holds **one extra frame** (299 vs 298) after the 1000-row
@@ -486,26 +633,21 @@ The three shapes:
 - **`temptable2-4.1.4`** asserts `PRAGMA temp.page_count` lands in
   `(280, 300)`; dcc's value falls outside that window. Same "off by one
   page" family as the WAL count.
-- **`vtabH-3.0`…`-3.2`** are not assertion mismatches at all — the test
-  *raises* (`Error: SQL logic error`), which is a different failure shape
-  from the other two.
 
-`vtabH` also has a different origin, not just a different shape. Tests
-3.0–3.2 are the `fsdir`/`fstree` GLOB-pushdown section of
-`test/vtabH.test`, immediately after `register_tclvar_module` and the
-`db func glob/like/regexp` overrides: 3.0 runs
-`SELECT name FROM fsdir WHERE dir = '.' AND name = 'test.db'`, while 3.1
-and 3.2 push a `GLOB` constraint into `fstree`. Under dcc each stops with
-the generic `SQL logic error` raised by `execsql` inside the test, i.e.
-the failure surfaces in the virtual-table constraint path rather than in a
-stored value. It has not been reduced to a minimal C repro yet, so
-**required behaviour is not established**, and it is unknown whether its
-root cause is shared with the page/frame counts of the other two.
+A third shape used to be in this list: **`vtabH-3.0`…`-3.2`**, where dcc
+*raised* (`Error: SQL logic error`) instead of completing the test. It is
+**fixed** with the physical-register-home collision (see "the
+physical-register-home collision is fixed" above): a clobbered register home
+in the virtual-table constraint path raised the generic error. The three
+tests now report `Ok` at `-O2`, exactly as under gcc — the `-O0` and `-O2`
+failure sets are identical for the first time, which is the cleanest
+available evidence that the remaining six are a different, upstream-shaped
+family.
 
-All nine are **pre-existing open defects, not regressions**: the baseline
+All six are **pre-existing open defects, not regressions**: the baseline
 binary (same tree, commit `4530d12b`, i.e. without `486cd49f`) fails the
-identical nine with the identical values. Replaying both aggregate logs
-through the failure-name extractor gives the same nine-name set on both
+identical six with the identical values. Replaying both aggregate logs
+through the failure-name extractor gives the same six-name set on both
 binaries and an empty set on gcc.
 
 ### The 417-test count difference is `tempfault.test`, not a defect
@@ -534,11 +676,12 @@ reported 6 names instead of 9. The extractor now also parses that
 summary line; replaying the two archived aggregate logs through the
 fixed extractor yields the same nine names on both binaries.
 
-The verification gate (`scripts/check_sqlite_verify.sh`, `-O2`) reports
-`RESULT: PASS`: `speedtest1 --verify` gives the same content hash as gcc
-(`65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`), and the
-`select` / family / `session` / `rtree` / `json` / `star` checks pass with
-byte-identical result files. 3.54.1 was run at `-O2` only.
+The verification gate (`scripts/check_sqlite_verify.sh`, `-O0` and `-O2`)
+reports `RESULT: PASS`: `speedtest1 --verify` gives the same content hash as
+gcc (`65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`) at both
+levels, and the `select` / family / `session` / `rtree` / `json` / `star`
+checks pass with byte-identical result files. The current run covers 3.54.1
+at `-O0` and `-O2`.
 
 ## Earlier: SQLite 3.54.0
 
@@ -942,23 +1085,25 @@ $DCC -O2 -o sqlite3 shell.c sqlite3.c -lpthread -ldl -lm
 
 ## Open defects
 
-Nine tests fail under dcc `-O2` and pass under gcc `-O2`; all nine are
-pre-existing (identical on the pre-fix baseline binary). None has a
-regression test yet — that is the outstanding work.
+Six tests fail under dcc `-O2` **and** under dcc `-O0` and pass under gcc
+`-O2`; all six are pre-existing (identical on the pre-fix baseline binary).
+None has a regression test yet — that is the outstanding work.
 
 | test | shape | what is wrong | status |
 |---|---|---|---|
 | `temptable2-4.1.4` | assertion | `PRAGMA temp.page_count` outside the expected `(280, 300)` window | open, pre-existing |
 | `walckptnoop-1.1`…`-1.5` | assertion | WAL holds one extra frame (299 vs 298) after the 1000-row insert | open, pre-existing |
-| `vtabH-3.0`…`-3.2` | raised error | `Error: SQL logic error` where gcc completes the test | open, pre-existing |
 
 `walckptnoop` and `temptable2` are the same family (a page/frame is
-counted one too many); `vtabH` is a different shape (an error raised
-inside the test rather than a mismatched value). Required behaviour is
-not yet established for any of them — the next session should reduce
-each to a minimal C repro before attempting a fix.
+counted one too many). Required behaviour is not yet established for
+either — the next session should reduce each to a minimal C repro before
+attempting a fix.
 
-### Separately: twelve `-O2` test files still crash the testfixture (pre-existing)
+The third shape that used to be listed here — `vtabH-3.0`…`-3.2`, a raised
+`Error: SQL logic error` where gcc completes the test — is **fixed**: it was
+a symptom of the physical-register-home collision, not an upstream gap.
+
+### Separately: twelve `-O2` test files crashed the testfixture — **fixed 2026-12-13**
 
 Measured on 2026-12-13 with the per-file suite (`rc=139`, SIGSEGV):
 `decimal`, `sort5`, `sort2`, `index4`, `sortfault`, `collate5`, `dbstatus2`,
@@ -967,8 +1112,8 @@ family. The fault is a NULL dereference in `vdbeSorterMapFile`
 (`src/vdbesort.c:620`): `pFd->pMethods->iVersion` is read with
 `pMethods == NULL` (faulting address `0x10`).
 
-This family is **independent of the reversed-assignment fix** —
-`src/vdbesort.o` is byte-identical before and after it — and it does not
+This family was **independent of the reversed-assignment fix** —
+`src/vdbesort.o` is byte-identical before and after it — and it did not
 appear at `-O0` (0 crashes there), so it belongs to the `-O2` code paths.
 
 **Root cause found (2026-12-13)**: rebuilding the `testfixture` with
@@ -987,12 +1132,17 @@ argv, only the compiler swapped):
 | `a2dbce15` (before the int32 value model) | pass | pass |
 | `0bbc1647` (= `f2112b2a` + memcpy inlining) | pass | pass |
 | **`f20264b8`** (address escape scoped to the declaring function) | **SIGSEGV** | **SIGSEGV** |
-| `HEAD` | SIGSEGV | SIGSEGV |
+| `b5fb9d60` (the bisection's end point) | SIGSEGV | SIGSEGV |
 
 `f20264b8` narrowed the "may this local take a register home" test from a
 program-wide name union to the declaring function, so far more locals became
-register-resident — and that exposed the (older) interference defect. Not
-fixed yet.
+register-resident — and that exposed the (older) interference defect.
+
+**Fixed** in the fourth pass (see "the physical-register-home collision is
+fixed" above): a second criterion on the rebuilt AST, applied before the
+homes are delivered, revokes the home of one of the two colliding locals.
+All twelve files now run to completion with 0 errors and the same test
+counts as the gcc reference.
 
 ## Fixed defects
 
@@ -1006,6 +1156,7 @@ Runs before 2026-12-09 found and fixed these; each has a regression test.
 | SSA rebuild | `vtabA-3.1`: statements nested into `then_`, `OP_VUpdate` skipped | `nearest_common_block` join fallback |
 | `equal_prop` | `view-1.1.100`: stale equality after right-hand member store | kill facts referencing modified key |
 | `bit_ccp` | `multiplex` SIGSEGV: taken branch writes lost | write branch env back to outer env |
+| SSA physreg home | 12 `-O2` files SIGSEGV in `vdbeSorterMapFile`: two live locals shared one register number | second live-range criterion on the rebuilt AST, applied before the homes are delivered (`revoke_ast_live_conflicts`) |
 
 Earlier runs fixed ten more: `extern` redeclaration, nested-call `rsp`
 alignment, array-literal initializer, pointer-field subscript, ModRM/SIB
@@ -1109,8 +1260,9 @@ bit-for-bit elsewhere.
 ## Limits
 
 - x86-64 Linux only.
-- 3.54.1 final gate: `-O2` only (the per-file suite was run at `-O2`;
-  the whole-suite `quick.test` at `-O0`..`-O3` was last run on 3.54.0).
+- 3.54.1 final gate: `-O0` and `-O2` (both the per-file suite and the
+  verification gate were run at those two levels; the whole-suite
+  `quick.test` at `-O0`..`-O3` was last run on 3.54.0).
 - Tree-scale sweep: `-O2`/`-O3` only.
 - 62/1183 files have no assertions (53 `ifcapable`-off, 9 no summary under gcc).
 - `test/tempfault.test` executes a variable number of fault-injection points,

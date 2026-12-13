@@ -1603,6 +1603,13 @@ fn run_ssa_passes(
                         // 交付（重建之后）：先校验后置事实（拿的就是重建后的体），再把位置表写进 AST。
                         // 决策阶段已经用完重建前的体，这里不再需要它。
                         let _s = crate::pass_probe::span("run_ssa_passes#deliver");
+                        // **交付前的最终形态复核**：号是按 IR 发的，而重建会把临时量
+                        // 内联进使用点（把一次「读变量」推迟到别的局部之后）⇒ 重建后
+                        // 的 AST 上两个局部可能真的同时活着，而号已经共用。撞号时把
+                        // 更冷的那个退回栈槽（撤掉它的家）—— 少绑一个只是少一点收益，
+                        // 撞号则是静默错值。口径见 `docs/p12-physreg-spill-design.md` §5。
+                        let _s = crate::pass_probe::span("run_ssa_passes#ast_live_recheck");
+                        crate::ssa::regalloc::revoke_ast_live_conflicts(&mut ssa, &mut plan, body);
                         crate::ssa::regalloc::deliver(
                             &ssa,
                             &mut plan,

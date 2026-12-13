@@ -54,6 +54,11 @@
 //                    跨切用例 (构造 → 跑 pass → 重建检查产物形态) 集中放这里, 不为了
 //                    「文件对齐」把一条回归场景切成两半 —— 那会同时毁掉它的可读性与判据价值。
 pub(crate) mod analysis;
+// ast_liveness.rs   重建后 AST 上「局部」的存活区间。物理寄存器家的判据是
+//                  「两个局部永远不会同时活着」, 而这条判据原先只在 IR 上算;
+//                  重建会把临时量内联进使用点(把一次「读变量」推迟), 于是
+//                  AST 上的区间可能比 IR 上长 —— 这一份给出交付前复核用的那一半。
+pub mod ast_liveness;
 pub mod build;
 pub mod cfg;
 pub mod defassign;

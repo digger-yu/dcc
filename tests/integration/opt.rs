@@ -4266,3 +4266,41 @@ fn reversed_assignment_is_not_compound_assign() {
         );
     }
 }
+
+/// 物理寄存器「家」撞号（真误编译）：两个局部共用一个号，而它们的存活区间在
+/// **重建后的 AST** 上是重叠的 ⇒ 后写的那个把前一个的值覆盖掉。
+///
+/// 根因：号分配用的干涉表按 **SSA IR** 算（逐版本、∀ 判据），而家最终挂在
+/// **重建后**的 AST 变量上。重建把临时量内联进使用点时，会把某次「读变量」
+/// 从定义点推迟到使用点（`_tcast_1 = (int)c` + `ret _tcast_1` 折成
+/// `ret (int)c`）⇒ AST 上那个变量的存活区间比 IR 上长，跨过了别的局部，
+/// 而号早已按 IR 发完。
+///
+/// 修法：交付家之前在重建后的 AST 上再算一次存活区间
+/// （`ssa::ast_liveness::collect_live`），同号两个局部区间重叠就撤掉**更冷的**
+/// 那个的家（退回栈槽）。IR 侧那条逐版本判据继续留着 —— 两侧都成立才允许共用。
+///
+/// 影响面：`-O2` 的 SQLite 套件里 12 个文件因此段错误（崩溃点
+/// `src/vdbesort.c:620` 读 `pFd->pMethods` 时 `pMethods == NULL`）。
+/// 详见 `docs/p12-physreg-spill-design.md` §5。
+#[test]
+#[cfg(unix)]
+fn physreg_home_collision_is_revoked_before_delivery() {
+    let src = include_str!("../fixtures/opt/physreg_home_collision.c");
+    for level in ["-O0", "-O1", "-O2", "-O3"] {
+        let (out, exe) = run_compile_and_run_flags("physreg-home-coll", src, &[level]);
+        assert!(
+            out.status.success(),
+            "compile {level}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (rc, stdout, _) = run_exe_bounded(&exe);
+        let stdout = String::from_utf8_lossy(&stdout);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "{level}: 同号两个局部撞号:\n{stdout}");
+        assert!(
+            stdout.contains("physreg_home_collision: OK"),
+            "{level}: 期望 OK，实际输出:\n{stdout}"
+        );
+    }
+}
