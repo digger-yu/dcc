@@ -294,6 +294,22 @@ medians): 0 → 8748 ms, 16 → 8401 ms, 32 → 8428 ms, 64 → 8394 ms,
 128 → 8408 ms. 16/32/64/128 are indistinguishable; 0 is clearly worse.
 Default is **32**.
 
+### A near neighbour that was implemented, measured, and dropped
+
+The same treatment was applied to `memset` (constant fill value and length
+≤ 32 → build the repeated-byte pattern and store it). It was **reverted**
+after the measurement: static memset call sites 313 → 261 and dynamic libc
+memset calls 8 641 789 → 6 669 999 (−23 %), but the total dynamic
+instruction count fell by only 29.2 M (**−0.07 %**) and the runtime got
+**0.8 % worse** (only 1 of 7 rounds faster).
+
+The reason is that a *call count ratio* is not a benefit metric. glibc's
+`__memset_avx2_unaligned_erms` is already very cheap for a small size —
+removing one call saves about 15 instructions — while the memcpy case saves
+about 35 per call (AVX dispatch plus call overhead). And the memsets that
+dcc calls 8.6 M times are overwhelmingly **runtime-length** ones: of the
+313 static sites in `sqlite3.c`, only 52 have a foldable length.
+
 ### Correctness
 
 All four builds produce the same verification hash
