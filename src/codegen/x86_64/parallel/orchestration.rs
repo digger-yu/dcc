@@ -30,6 +30,13 @@ impl Codegen {
             debug_level: self.debug_level,
             opt_level: self.opt_level,
             emit_cfi: self.emit_cfi,
+            bounds_check: self.bounds_check,
+            trapv: self.trapv,
+            kasan: self.kasan,
+            stack_depth_min: self.stack_depth_min,
+            fenv_access: self.fenv_access,
+            fp_contract: self.fp_contract,
+            cx_limited_range: self.cx_limited_range,
             source_name: self.source_name.clone(),
             line_map: self.line_map.clone(),
             globals: self
@@ -118,6 +125,13 @@ impl Codegen {
         // complete_struct_types 那几条同一个理由，也与「四档结果一致」同一条口径。
         cg.opt_level = ctx.opt_level;
         cg.emit_cfi = ctx.emit_cfi;
+        cg.bounds_check = ctx.bounds_check;
+        cg.trapv = ctx.trapv;
+        cg.kasan = ctx.kasan;
+        cg.stack_depth_min = ctx.stack_depth_min;
+        cg.fenv_access = ctx.fenv_access;
+        cg.fp_contract = ctx.fp_contract;
+        cg.cx_limited_range = ctx.cx_limited_range;
         cg.source_name = ctx.source_name;
         cg.line_map = ctx.line_map;
         for (name, snap) in ctx.globals {
@@ -171,7 +185,7 @@ impl Codegen {
         let label_base = ctx.label_base;
         let label_span = ctx.label_span;
         let mut cg = Self::codegen_from_parallel(ctx);
-        cg.compile_func(&f, prog);
+        cg.compile_func_l1(&f, prog);
         // 本函数实际用掉的标号数。worker 内部就闭合 (不跨函数取号), 因此该值与
         // 调度 / 核数无关。
         let label_used = cg.next_label.saturating_sub(label_base);

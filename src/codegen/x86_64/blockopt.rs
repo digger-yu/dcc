@@ -753,6 +753,22 @@ pub(crate) enum RawFrame {
     Opaque,
 }
 
+/// 这条 raw 字节是不是「把本帧地址算进某个号」的 `lea [r13+disp]`。
+///
+/// `raw_frame` 把 `lea` 的源区间报成一次 `Slot { dir: ReadWrite }`（它本身不访存），
+/// 调用方若把那个方向当成真正的读写，就会漏掉「地址已逃逸」。L1 的死槽分析必须
+/// 单独问这一句：只要取过帧地址，被指向的整个对象都可能被 callee 读，不能按
+/// `lea` 的 8 字节区间去判死活。
+pub(crate) fn raw_frame_addr_escape(bytes: &[u8]) -> bool {
+    let Some(h) = raw_head(bytes) else {
+        return false;
+    };
+    if h.op_at == usize::MAX || h.op0 != 0x8D {
+        return false;
+    }
+    raw_modrm(bytes, h.op_at + 1, h.rex).is_some_and(|md| md.frame_slot.is_some())
+}
+
 /// 解 raw 字节的内存操作数落在哪里。`allow_lea_addr` 为 `true` 时 `lea` 的内存字段
 /// 按「只是取地址、不访问」算（区域家要用它判断「帧地址是否被导出」）。
 ///
@@ -772,11 +788,25 @@ pub(crate) fn raw_frame(bytes: &[u8]) -> RawFrame {
         // 只剩前缀字节：它自己不访问内存。
         return RawFrame::NoMem;
     }
-    // 双字节表（SSE/`movzx`/`cmovcc`/`cpuid`…）这一族本函数不解：它们的搬运宽度与
-    // 读写方向各不相同，说清的成本高于收益 ⇒ 一律 Opaque。
+    // 双字节表（SSE/`movzx`/`cmovcc`/`cpuid`…）与 x87：宽度/读写方向各不相同，
+    // 本函数不解。但仍可先看 ModRM 的寻址位形：
+    //   * mod=11（纯寄存器）⇒ 一次内存访问都没有；
+    //   * 基址确定不是 r13 ⇒ Foreign（与本帧无关）；
+    //   * 固定 `[r13+disp]` ⇒ Opaque（方向/宽度说不清，调用方必须保守）。
+    // 旧版对整族一律 Opaque，会把「函数里有一条 `movzx %ax,%bx`」误判成
+    // 「可能碰所有帧槽」，L1 的死槽表因此在 sqlite 上只剩 450/3526 条机会。
     if op0 == 0x0F || matches!(op0, 0xD8..=0xDF) {
-        // x87 的访存形同理。
-        return RawFrame::Opaque;
+        let mpos = if op0 == 0x0F && matches!(bytes.get(op_at + 1), Some(0x38 | 0x3A)) {
+            op_at + 3
+        } else {
+            op_at + 2
+        };
+        return match raw_modrm(bytes, mpos, rex) {
+            Some(md) if md.is_reg => RawFrame::NoMem,
+            Some(md) if md.frame_slot.is_some() => RawFrame::Opaque,
+            Some(_) => RawFrame::Foreign,
+            None => RawFrame::Opaque,
+        };
     }
     // 不带 modrm 的族：要么没有内存操作数，要么它的地址藏在 rsp/ri 里（与帧无关）。
     match op0 {
@@ -884,7 +914,6 @@ pub(crate) fn raw_frame(bytes: &[u8]) -> RawFrame {
     }
     // `lea` 只是把地址算进目的号，不访问那块内存 —— 但它导出了帧地址，调用方要按
     // 「这个对象的地址可能被留着以后用」处置，所以这里仍报出区间而不是 `NoMem`。
-    let dir = mem_dir(op0, md.reg);
     if op0 == 0x8D {
         return match md.frame_slot {
             Some(disp) => RawFrame::Slot {
@@ -895,14 +924,16 @@ pub(crate) fn raw_frame(bytes: &[u8]) -> RawFrame {
             None => RawFrame::Foreign,
         };
     }
-    let dir = match dir {
+    // 先看基址：确定不是 r13 的访存与本帧无关，方向认不得也不该把整函数打成
+    // 「可能碰所有槽」。
+    let Some(disp) = md.frame_slot else {
+        return RawFrame::Foreign;
+    };
+    let dir = match mem_dir(op0, md.reg) {
         Some(d) => d,
         None => return RawFrame::Opaque,
     };
-    match md.frame_slot {
-        Some(disp) => RawFrame::Slot { disp, len, dir },
-        None => RawFrame::Foreign,
-    }
+    RawFrame::Slot { disp, len, dir }
 }
 
 /// `reg` 字段是 modrm.reg（ALU 立即数形里它装着 `/digit`）。`None` = 这一族没列进
@@ -952,7 +983,7 @@ fn mem_dir(op0: u8, reg: u8) -> Option<MemDir> {
 /// 一条帧槽等价事实：`[r13+disp]` 的低 `len` 字节 == 号 `reg` 的低 `len` 字节。
 ///
 /// `stamp` 只给 LRU 淘汰序用（最久未用 = `stamp` 最小），默认档位下不参与任何判定。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct SlotFact {
     disp: i32,
     len: u8,
@@ -968,7 +999,7 @@ const EMPTY_SLOT: SlotFact = SlotFact {
 };
 
 /// 本块内的等价状态。字段都是小容量定长数组：寄存器只有 16 个，块内跟踪不必用哈希。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BlockState {
     /// `copy[r] = s`：号 `r` 此刻的 64 位值与号 `s` 整条相同。
     copy: [u8; 16],
@@ -4573,11 +4604,13 @@ mod tests {
             RawFrame::Opaque,
             "下标序列访问的是整个对象，不能只算一个槽"
         );
-        // `0F B6 05 …`（movzx 双字节表）：本函数不解 ⇒ 必须报说不清而不是报 Foreign。
+        // `0F B6 05 …`（movzx 双字节表，RIP 相对）：宽度/方向虽不解，但基址确定不是
+        // r13 ⇒ Foreign。旧版整族报 Opaque，会把任意一条 SSE/movzx 都当成「可能碰
+        // 所有帧槽」，L1 的死槽表因此漏掉大半函数。
         assert_eq!(
             raw_frame(&[0x0F, 0xB6, 0x05, 0x00, 0x00, 0x00, 0x00]),
-            RawFrame::Opaque,
-            "认不得的族只能 Opaque：报 NoMem/Foreign 会把陈值当新值用"
+            RawFrame::Foreign,
+            "RIP 相对的 0F 族与帧无关，不得再拆家"
         );
     }
 

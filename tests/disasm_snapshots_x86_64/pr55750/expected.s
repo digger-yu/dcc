@@ -2,7 +2,6 @@ foo:
 push %r13
 mov %rsp,%r13
 sub $0x40,%rsp
-mov %rdi,-0x8(%r13)
 lea 0x0(%rip),%rax
 mov %edi,%ecx
 imul $0x4,%rcx,%rcx
@@ -14,7 +13,6 @@ and $0x7f,%rax
 mov %rax,-0x28(%r13)
 add $0x1,%rax
 and $0x7f,%rax
-mov %rax,-0x30(%r13)
 mov -0x20(%r13),%rcx
 mov (%rcx),%ecx
 and $0xffffffffffffff01,%rcx
@@ -37,7 +35,6 @@ sub $0x40,%rsp
 lea 0x0(%rip),%rax
 mov %rax,-0x20(%r13)
 mov (%rax),%eax
-mov %rax,-0x28(%r13)
 mov $0xffffffffffffffff,%rax
 and $0x1,%rax
 mov -0x20(%r13),%rcx
@@ -55,7 +52,6 @@ mov %rdx,%rax
 lea 0x0(%rip),%rax
 mov %rax,-0x20(%r13)
 mov (%rax),%eax
-mov %rax,-0x28(%r13)
 mov $0x3f,%eax
 and $0x7f,%rax
 shl $1,%rax
@@ -76,7 +72,6 @@ lea 0x0(%rip),%rax
 add $0x4,%rax
 mov %rax,-0x20(%r13)
 mov (%rax),%eax
-mov %rax,-0x28(%r13)
 mov $0x0,%eax
 and $0x1,%rax
 mov -0x20(%r13),%rcx
@@ -95,7 +90,6 @@ lea 0x0(%rip),%rax
 add $0x4,%rax
 mov %rax,-0x20(%r13)
 mov (%rax),%eax
-mov %rax,-0x28(%r13)
 mov $0xffffffffffffffff,%rax
 and $0x7f,%rax
 shl $1,%rax

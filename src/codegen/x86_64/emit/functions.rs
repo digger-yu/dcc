@@ -151,7 +151,7 @@ impl Codegen {
         for f in &top_funcs {
             let r0 = fn_rss.then(crate::opt::memdbg_rss_kb);
             let t0 = fn_rss.then(std::time::Instant::now);
-            self.compile_func(f, prog);
+            self.compile_func_l1(f, prog);
             if let (Some(r0), Some(t0)) = (r0, t0) {
                 let now = crate::opt::memdbg_rss_kb();
                 eprintln!(

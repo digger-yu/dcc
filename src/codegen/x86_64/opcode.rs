@@ -382,7 +382,7 @@ impl CondCode {
 
 /// 内存操作数 ({disp, base, index, seg}).
 /// base/index 都是 Intel 寄存器号 (0=rax .. 15=r15).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub(crate) struct MemOperand {
     pub disp: i32,

@@ -41,6 +41,8 @@ mod emit;
 pub mod ifunc;
 mod insn;
 mod instructions;
+/// L1：整函数的帧槽死存储消除（发射前预演一遍建表，再按表重放编码）。
+mod l1;
 mod mem;
 mod opcode;
 /// encode() 矩阵单测基础设施. 只在 `cargo test` 下编译.

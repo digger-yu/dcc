@@ -2,11 +2,9 @@ inc_b:
 push %r13
 mov %rsp,%r13
 sub $0x40,%rsp
-mov %rdi,-0x10(%r13)
 mov %rdi,%rax
 mov %rax,-0x20(%r13)
 mov (%rax),%eax
-mov %rax,-0x28(%r13)
 mov $0x1,%eax
 mov %rdi,%r8
 mov (%r8),%r8d

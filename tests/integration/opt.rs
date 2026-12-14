@@ -4122,13 +4122,23 @@ int main(void) {
             .filter(|l| l.trim_start().starts_with("mov "))
             .count()
     };
-    let (on, on_err) =
-        compile_asm_text_with_env("rhs-cc-on", SRC, &["-O2"], &[("DCC_RHS_WHY", "1")]);
+    // 这条用例量的是发射点本身「有没有把基址押进帧槽」；L1 会替发射点把死存储
+    // 删掉，把两种口径抹平。显式关 L1 才能继续量被改的那一层。
+    let (on, on_err) = compile_asm_text_with_env(
+        "rhs-cc-on",
+        SRC,
+        &["-O2"],
+        &[("DCC_RHS_WHY", "1"), ("DCC_L1", "0")],
+    );
     let (off, off_err) = compile_asm_text_with_env(
         "rhs-cc-off",
         SRC,
         &["-O2"],
-        &[("DCC_RHS_CONST_CNT", "0"), ("DCC_RHS_WHY", "1")],
+        &[
+            ("DCC_RHS_CONST_CNT", "0"),
+            ("DCC_RHS_WHY", "1"),
+            ("DCC_L1", "0"),
+        ],
     );
     assert!(
         !on_err.contains("计数不是"),

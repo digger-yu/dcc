@@ -2,10 +2,7 @@ u128_eq:
 push %r13
 mov %rsp,%r13
 sub $0x30,%rsp
-mov %rdi,-0x18(%r13)
-mov %rsi,-0x10(%r13)
 mov %rdx,-0x28(%r13)
-mov %rcx,-0x20(%r13)
 mov %rdi,%rax
 mov %rsi,%rdx
 push %rax

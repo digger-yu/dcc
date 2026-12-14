@@ -218,6 +218,76 @@ fn s_output_variadic_va_arg_round_trip() {
 }
 
 #[test]
+fn l1_drops_whole_function_dead_frame_stores() {
+    // 形状：`d->field = s->field` 会先把 `&d->field` 落进一个合成临时槽，紧接着的
+    // 读被块内前递给寄存器 —— 那条存槽在整个函数里没有读者。L1 的预演/重放必须
+    // 把四条都删掉；删错一条就会在 `-O2` 读到未写过的槽。
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let src = dir.join(format!("dcc-l1-{pid}.c"));
+    let asm = dir.join(format!("dcc-l1-{pid}.s"));
+    let obj = dir.join(format!("dcc-l1-{pid}.o"));
+    let bin = dir.join(format!("dcc-l1-bin-{pid}"));
+    fs::write(
+        &src,
+        "struct S { unsigned fg; int a; long b; void *p; };\n\
+         void copy(struct S *d, const struct S *s) {\n\
+             d->a = s->a; d->b = s->b; d->p = s->p; d->fg = s->fg;\n\
+         }\n\
+         int main(void) {\n\
+             struct S a = {1, 2, 3, 0}, b = {0};\n\
+             copy(&b, &a);\n\
+             return b.a == 2 && b.b == 3 && b.fg == 1 ? 0 : 1;\n\
+         }\n",
+    )
+    .expect("write C fixture");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-O2", "-S", "-o"])
+        .arg(&asm)
+        .arg(&src)
+        .output()
+        .expect("run dcc -S");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let text = fs::read_to_string(&asm).unwrap_or_default();
+    let copy_asm = text
+        .split_once("copy:")
+        .and_then(|(_, rest)| rest.split_once(".size copy").map(|(body, _)| body))
+        .unwrap_or("");
+    assert!(!copy_asm.is_empty(), "找不到 copy 函数体:\n{text}");
+    assert!(
+        !copy_asm
+            .lines()
+            .any(|l| l.trim_start().starts_with("mov %rax, -")),
+        "L1 没有删掉整函数死槽存储:\n{copy_asm}"
+    );
+    let as_out = Command::new("cc")
+        .args(["-c", "-o"])
+        .arg(&obj)
+        .arg(&asm)
+        .output()
+        .expect("spawn assembler");
+    assert!(
+        as_out.status.success(),
+        "assembler: {}",
+        String::from_utf8_lossy(&as_out.stderr)
+    );
+    let link = Command::new("cc")
+        .args(["-o"])
+        .arg(&bin)
+        .arg(&obj)
+        .output()
+        .expect("link");
+    assert!(link.status.success(), "link: {}", String::from_utf8_lossy(&link.stderr));
+    let run = Command::new(&bin).output().expect("run");
+    let rc = run.status.code();
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&asm);
+    let _ = fs::remove_file(&obj);
+    let _ = fs::remove_file(&bin);
+    assert_eq!(rc, Some(0), "stderr: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
 fn s_output_switch_jump_table_uses_labels() {
     // 非结构化函数里的密集 switch 会生成静态跳转表（`static const void *const`）。
     // `-c` 表项是 `.text+<原布局偏移>`；`-S` 交给 GAS 重排后指令长度会变，原偏移

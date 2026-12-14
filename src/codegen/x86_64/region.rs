@@ -162,21 +162,21 @@ fn overlaps(a: i64, al: u8, b: i64, bl: u8) -> bool {
 
 /// 一条指令对帧槽的一次可定形访问。
 #[derive(Clone, Copy, Debug)]
-struct Access {
-    slot: i64,
-    len: u8,
-    dir: MemDir,
+pub(crate) struct Access {
+    pub(crate) slot: i64,
+    pub(crate) len: u8,
+    pub(crate) dir: MemDir,
 }
 
 /// 一条指令对**本帧**的访问集合。
 #[derive(Default, Debug)]
-struct FrameUse {
-    exact: Vec<Access>,
+pub(crate) struct FrameUse {
+    pub(crate) exact: Vec<Access>,
     /// 有一次说不清的帧访问（SIB/`0F`/x87/认不得的族/`lea` 导出帧地址）。
-    opaque: bool,
+    pub(crate) opaque: bool,
     /// `opaque` 的那一次是不是「把帧地址算进了某个号」（`lea`）—— 它本身不访问内存，
     /// 但那个地址之后可能被用来访问内存，条件 3 从此不再成立。
-    addr_escape: bool,
+    pub(crate) addr_escape: bool,
 }
 
 /// 宽度 → 字节数（与 `blockopt::width_bytes` 同一条映射；那里是私有函数，这里
@@ -199,7 +199,7 @@ fn wb(w: Width) -> u8 {
 /// 穷尽 `match`、不留 `_` 臂：新增一个 `X86_64Opcode` 变体不回答「它碰不碰帧」就编不过
 /// （与 `written_gp` 同一条编译钉子纪律）。列不出来的变体一律 `opaque`，方向上说「多丢一
 /// 次家」而不是「拿着陈值继续」。
-fn frame_use(insn: &Insn) -> FrameUse {
+pub(crate) fn frame_use(insn: &Insn) -> FrameUse {
     use crate::codegen::x86_64::opcode::{AluOp, StackOp, UnaryOp, X86_64Opcode as Op};
     let mut out = FrameUse::default();
     // 一个操作数位置：内存且基址是帧 ⇒ 记区间；内存但基址不是帧 ⇒ 什么也不记

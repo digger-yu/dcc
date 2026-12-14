@@ -263,6 +263,30 @@ pub struct Codegen {
     /// 与 `peep_last` 同一条纪律：`label()` / 裸字节 `emit()` / 函数边界都整体清空。
     /// 它只记录「本块内可证明的等价」，任何认不得的形态一律全杀。
     pub(crate) block_state: crate::codegen::x86_64::blockopt::BlockState,
+    /// L1 预演/重放的重入深度。0 = 顶层函数，1 = 正在预演或正在重放。
+    pub(crate) l1_depth: u8,
+    /// 本函数（含嵌套体）在预演产物里**从未被读过**的帧槽字节区间。
+    /// 重放时落入这些区间的纯存储不再发字节；槽事实仍按原样记账，保证后续
+    /// 前递/窥孔看到的指令流与预演逐条一致。
+    pub(crate) l1_dead_ranges: Vec<(i64, i64)>,
+    /// 本函数被 L1 删掉的存储条数（调试读数，不进产物）。
+    pub(crate) l1_dropped: u64,
+    /// 串行发射下复用的预演 Codegen。逐函数重建会把 `string_pool`/`rodata`/
+    /// 全局符号表整份复制一遍，sqlite 上实测把编译时间从 9 s 拉到 120 s；
+    /// 复用一个实例后只多付一遍函数体发射的钱。
+    pub(crate) l1_dry: Option<Box<crate::codegen::x86_64::Codegen>>,
+    /// 本函数内 `emit_insn` 的调用序号（含未落地的调用）。重放按这个序号查表，
+    /// 不按 pc：L1 删掉的上一条存储会让后续 pc 全部前移。
+    pub(crate) l1_ordinal: usize,
+    /// 预演实例上收集的 (调用序号, 最终指令)，只用于建跨块前递表。
+    pub(crate) l1_trace: Vec<(usize, crate::codegen::x86_64::insn::Insn)>,
+    /// 重放时的跨块前递表：调用序号 -> (预演里的原指令, 替换后的寄存器搬运)。
+    pub(crate) l1_forward: std::collections::HashMap<
+        usize,
+        (crate::codegen::x86_64::insn::Insn, crate::codegen::x86_64::insn::Insn),
+    >,
+    /// 预演实例置 true，收集 `l1_trace`；产物实例保持 false。
+    pub(crate) l1_collect: bool,
     /// 本函数里 **volatile / 段限定** 局部对象的帧偏移（8 字节槽粒度）。
     ///
     /// `var_map` 只存 `Type`（限定符在 `QualType` 上），所以「这个槽能不能被转发」
@@ -1041,6 +1065,13 @@ pub struct ParallelEmitCtx {
     /// 就是「同一个源文件在并行/不并行两条路上产出不同字节」。
     pub opt_level: u8,
     pub emit_cfi: bool,
+    pub bounds_check: bool,
+    pub trapv: bool,
+    pub kasan: bool,
+    pub stack_depth_min: Option<u32>,
+    pub fenv_access: bool,
+    pub fp_contract: bool,
+    pub cx_limited_range: bool,
     pub source_name: String,
     pub line_map: Vec<LineSpan>,
     pub globals: HashMap<String, ParallelGlobalSnap>,
@@ -1364,6 +1395,14 @@ impl Codegen {
             stage_reserved: 0,
             last_cmp: None,
             block_state: Default::default(),
+            l1_depth: 0,
+            l1_dead_ranges: Vec::new(),
+            l1_dropped: 0,
+            l1_dry: None,
+            l1_ordinal: 0,
+            l1_trace: Vec::new(),
+            l1_forward: std::collections::HashMap::new(),
+            l1_collect: false,
             volatile_frames: HashSet::new(),
             frame_guard: crate::frame_guard::FrameGuard::default(),
             a2_no_inherit: false,

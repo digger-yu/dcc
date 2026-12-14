@@ -1149,6 +1149,8 @@ impl Codegen {
     /// 指令记录统一发射入口 (x86_64 变长, 字节原样直写).
     #[track_caller]
     pub(crate) fn emit_insn(&mut self, insn: &crate::codegen::x86_64::insn::Insn) -> bool {
+        let l1_ord = self.l1_ordinal;
+        self.l1_ordinal += 1;
         // 块内优化的处置（不发 / 换形态 / 照原样）。
         // `volatile_slots_overflow`（见 `note_volatile_var_slots`）为真时本函数的槽事实
         // 不可靠，整体退回窥孔：事实建不起来，转发与去重就都无从谈起。
@@ -1262,6 +1264,17 @@ impl Codegen {
                 insn = region_insn.insert(n);
             },
         }
+        // L1 跨块前递：预演产物里这条最终仍是「槽读」，而整函数前向数据流
+        // 在它的入口点已经证明槽等于某个号。按调用序号替换成寄存器搬运。
+        // 只认原样匹配的槽读：若第二遍已经在块内把它换掉了，或者序号漂移，
+        // 就跳过这一条（少优化，不错值）。
+        let mut l1_fwd_holder: Option<crate::codegen::x86_64::insn::Insn> = None;
+        if let Some((expected, repl)) = self.l1_forward.get(&l1_ord) {
+            if self.l1_same_frame_load(insn, expected) {
+                l1_fwd_holder = Some(repl.clone());
+            }
+        }
+        let insn: &crate::codegen::x86_64::insn::Insn = l1_fwd_holder.as_ref().unwrap_or(insn);
         // 临时统计: DCC_GAS_STATS=1 时按 caller 统计发射频率 + gas_text 覆盖率.
         if std::env::var_os("DCC_GAS_STATS").is_some() {
             let loc = std::panic::Location::caller();
@@ -1308,6 +1321,33 @@ impl Codegen {
                             None => insn.op.render().contains("%rip"),
                         }
                 };
+                // L1：整函数内从未被读过的帧槽，其纯存储不发字节。这里只停字节，
+                // 下面照常 `observe_block` 并更新窥孔窗口 —— 预演产物里那些槽事实
+                // 还在，后续的转发/提示必须看到同一条指令流，否则会出现「存槽被删、
+                // 后面的读却真的去读那个从未写过的槽」。
+                if !carries_reloc && self.l1_store_is_dead(insn) {
+                    let kind = Self::classify_peep(insn);
+                    let idem = Self::is_idempotent_move(insn.gas_text.as_deref());
+                    let repeat_safe = Self::peep_repeat_safe(insn);
+                    let prev_peep = self.peep_last.take();
+                    self.observe_block(insn);
+                    self.l1_dropped += 1;
+                    self.eval_holding = None;
+                    self.tail_jmp = None;
+                    self.last_cmp = None;
+                    self.peep_prev = prev_peep;
+                    self.peep_last = Some(PeepLast {
+                        kind,
+                        // 真实字节为空：后续「相邻同字节」比较不会拿一条不存在的
+                        // 存储去和别的指令相撞；StoreSlot→LoadSlot 那一臂只看 kind。
+                        bytes: Vec::new(),
+                        pc: self.code.len() as u64,
+                        idempotent: idem,
+                        repeat_safe,
+                        carries_reloc: false,
+                    });
+                    return true;
+                }
                 // 发射层窥孔：只看「和上一条已发指令」的相邻关系。三条规则都保持
                 // 「每个寄存器与帧槽的最终值」不变（包括 `eval_holding` 指向的号），
                 // 所以不回避求值落点 —— 回避会把绝大多数机会让掉。
@@ -1471,6 +1511,9 @@ impl Codegen {
                     }
                 }
                 self.note_rsp_ledger(&rec.op, rec.gas_text.as_deref());
+                if self.l1_collect {
+                    self.l1_trace.push((l1_ord, rec.clone()));
+                }
                 self.insn_records.push((pc, rec));
                 self.peep_prev = prev_peep;
                 self.peep_last = Some(PeepLast {
