@@ -157,6 +157,144 @@ fn s_output_constant_pool_labels_round_trip() {
 }
 
 #[test]
+fn s_output_variadic_va_arg_round_trip() {
+    // 手写字节构造子（`alu_rm_reg_imm8` 等）没有 gas_text，而渲染器的兜底又把
+    // `/* raw */` 当成成功文本 ⇒ 那条指令在 `-S` 里变成注释、重汇编后消失
+    // （实测 va_arg 的 `cmp $48,%eax` 被整条丢掉，`jge` 拿旧 flags 走错分支）。
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let src = dir.join(format!("dcc-va-{pid}.c"));
+    let asm = dir.join(format!("dcc-va-{pid}.s"));
+    let obj = dir.join(format!("dcc-va-{pid}.o"));
+    let bin = dir.join(format!("dcc-va-bin-{pid}"));
+    fs::write(
+        &src,
+        "#include <stdarg.h>\n\
+         struct m { void *f[8]; };\n\
+         static struct m tbl = { { (void*)1, (void*)2, (void*)3, (void*)4,\n\
+                                (void*)5, (void*)6, (void*)7, (void*)8 } };\n\
+         static void *get(int n, ...) { va_list ap; va_start(ap, n);\n\
+             void *p = va_arg(ap, void *); va_end(ap); return p; }\n\
+         int printf(const char *, ...);\n\
+         int main(void) { void *p = get(1, &tbl);\n\
+             printf(\"eq=%d f6=%d f7=%d\\n\", p == (void*)&tbl,\n\
+                    ((struct m*)p)->f[6] == (void*)7, ((struct m*)p)->f[7] == (void*)8);\n\
+             return 0; }\n",
+    )
+    .expect("write C fixture");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-O2", "-S", "-o"])
+        .arg(&asm)
+        .arg(&src)
+        .output()
+        .expect("run dcc -S");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let text = fs::read_to_string(&asm).unwrap_or_default();
+    assert!(!text.contains("/* raw */"), "有指令退化成 /* raw */:\n{text}");
+    let as_out = Command::new("cc")
+        .args(["-c", "-o"])
+        .arg(&obj)
+        .arg(&asm)
+        .output()
+        .expect("spawn assembler");
+    assert!(
+        as_out.status.success(),
+        "assembler: {}",
+        String::from_utf8_lossy(&as_out.stderr)
+    );
+    let link = Command::new("cc")
+        .args(["-o"])
+        .arg(&bin)
+        .arg(&obj)
+        .output()
+        .expect("link");
+    assert!(link.status.success(), "link: {}", String::from_utf8_lossy(&link.stderr));
+    let run = Command::new(&bin).output().expect("run");
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&asm);
+    let _ = fs::remove_file(&obj);
+    let _ = fs::remove_file(&bin);
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "eq=1 f6=1 f7=1\n");
+}
+
+#[test]
+fn s_output_switch_jump_table_uses_labels() {
+    // 非结构化函数里的密集 switch 会生成静态跳转表（`static const void *const`）。
+    // `-c` 表项是 `.text+<原布局偏移>`；`-S` 交给 GAS 重排后指令长度会变，原偏移
+    // 落在别的指令中间（sqlite 实测跳到函数中点 SIGSEGV）。输出必须改用该偏移处
+    // 的标号，重汇编运行才等价。
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let src = dir.join(format!("dcc-sw-{pid}.c"));
+    let asm = dir.join(format!("dcc-sw-{pid}.s"));
+    let obj = dir.join(format!("dcc-sw-{pid}.o"));
+    let bin = dir.join(format!("dcc-sw-bin-{pid}"));
+    fs::write(
+        &src,
+        "static int sink;\n\
+         int sw(int x) {\n\
+             int r = 0;\n\
+             if (x < 0) goto done;\n\
+             switch (x) {\n\
+             case 0: r = 11; break;\n\
+             case 1: r = 23; break;\n\
+             case 2: r = 37; break;\n\
+             case 3: r = 41; break;\n\
+             case 4: r = 53; break;\n\
+             case 5: r = 67; break;\n\
+             case 6: r = 71; break;\n\
+             case 7: r = 83; break;\n\
+             case 8: r = 97; break;\n\
+             case 9: r = 101; break;\n\
+             default: r = -1; break;\n\
+             }\n\
+             sink += r;\n\
+         done:\n\
+             return r;\n\
+         }\n\
+         int main(void) {\n\
+             if (sw(5) != 67 || sw(9) != 101 || sw(-1) != 0 || sw(77) != -1) return 1;\n\
+             return sink == 67 + 101 - 1 ? 0 : 2;\n\
+         }\n",
+    )
+    .expect("write C fixture");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-O2", "-S", "-o"])
+        .arg(&asm)
+        .arg(&src)
+        .output()
+        .expect("run dcc -S");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let text = fs::read_to_string(&asm).unwrap_or_default();
+    assert!(!text.contains(".quad .Ldcc_text+"), "跳转表仍是原布局偏移而非标号:\n{text}");
+    let as_out = Command::new("cc")
+        .args(["-c", "-o"])
+        .arg(&obj)
+        .arg(&asm)
+        .output()
+        .expect("spawn assembler");
+    assert!(
+        as_out.status.success(),
+        "assembler: {}",
+        String::from_utf8_lossy(&as_out.stderr)
+    );
+    let link = Command::new("cc")
+        .args(["-o"])
+        .arg(&bin)
+        .arg(&obj)
+        .output()
+        .expect("link");
+    assert!(link.status.success(), "link: {}", String::from_utf8_lossy(&link.stderr));
+    let run = Command::new(&bin).output().expect("run");
+    let rc = run.status.code();
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&asm);
+    let _ = fs::remove_file(&obj);
+    let _ = fs::remove_file(&bin);
+    assert_eq!(rc, Some(0), "stderr: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
 fn s_output_disassembles_return_thunk_symbol() {
     let dir = std::env::temp_dir();
     let source_path = dir.join(format!("dcc-s-rethunk-{}.c", std::process::id()));

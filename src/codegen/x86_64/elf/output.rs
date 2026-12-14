@@ -212,6 +212,11 @@ impl Codegen {
             if insn.gas_text.is_some() {
                 continue;
             }
+            // 该 pc 已有非空文本（inline asm 原文 / 已补好的指令）时不得覆盖：
+            // 反推结果会把 `lock cmpxchg16b (%r12)` 这类用户原文冲掉。
+            if gas_text_map.get(pc).map(|t| !t.is_empty()).unwrap_or(false) {
+                continue;
+            }
             // asm_insn_log 已覆盖了 [pc_start, pc_end) 区间. insn_records 里
             // 那些被切成 opcode/modrm/disp 的单字节 Raw 记录不应该再被反汇编回填处理,
             // 否则 "/* raw */" 会把用户原文覆写掉.
@@ -224,7 +229,10 @@ impl Codegen {
             };
             // 第一级: op.render() (类型化变体).
             let render_text = insn.op.render();
-            if !render_text.is_empty() && render_text != "?" {
+            // `render()` 对手写 Raw（无 mnemonic）返回占位符 `/* raw */`：它不是文本，
+            // 当成成功会让这条记录再也走不到下面的反汇编兜底，`-S` 里整条指令变成
+            // 注释（实测 sqlite 有 986 条，包括 va_arg 的 `cmp $48,%eax`）。
+            if !render_text.is_empty() && render_text != "?" && render_text != "/* raw */" {
                 gas_text_map.insert(*pc, render_text.clone());
                 gas_len_map.insert(*pc, bytes.len().max(1));
                 continue;
@@ -643,6 +651,7 @@ impl Codegen {
             self.data_align,
             &self.data_relocations,
             &idx_name,
+            &labels,
         );
         render_data_section(
             &mut out,
@@ -653,6 +662,7 @@ impl Codegen {
             self.bss_align,
             &[],
             &idx_name,
+            &labels,
         );
         render_data_section(
             &mut out,
@@ -663,6 +673,7 @@ impl Codegen {
             self.data_align,
             &[],
             &idx_name,
+            &labels,
         );
         render_data_section(
             &mut out,
@@ -673,6 +684,7 @@ impl Codegen {
             self.bss_align,
             &[],
             &idx_name,
+            &labels,
         );
 
         // 合成体（`__dcc_cpu_indicator_init` / `<f>.resolver`）：与上面事件路径同一个
@@ -1530,6 +1542,7 @@ fn render_data_section(
     align: u64,
     relocs: &[crate::codegen::shared::elf::ElfRela],
     idx_name: &std::collections::HashMap<u32, &str>,
+    labels: &std::collections::BTreeMap<u64, Vec<&str>>,
 ) {
     use crate::codegen::shared::elf::{STB_GLOBAL, STB_WEAK, STT_OBJECT, STT_SECTION, STT_TLS};
     let mut syms: Vec<&crate::codegen::shared::elf::ElfSym> = symbols
@@ -1582,7 +1595,7 @@ fn render_data_section(
             .map(|s| s.to_string())
             .or_else(|| symbols.get(r.sym_index as usize).map(|t| t.name.clone()));
         let Some(nm) = nm else { continue };
-        let base = match nm.as_str() {
+        let mut base = match nm.as_str() {
             ".text" => ".Ldcc_text".to_string(),
             ".rodata" => ".Ldcc_rodata".to_string(),
             ".data" => ".Ldcc_data".to_string(),
@@ -1597,8 +1610,20 @@ fn render_data_section(
         } else {
             4
         };
-        let expr = if r.addend != 0 {
-            format!("{base}{:+}", r.addend)
+        // 跳转表里存的是 `.text+<原布局偏移>`（`.Ldcc_text+N`）。`-S` 经 GAS
+        // 重排后指令长度可能变化（如 `movabs` 写成 `mov`、函数间对齐 nop 不写），
+        // 原偏移就指向别的指令中间（实测 sqlite 的 switch 跳进
+        // `sqlite3ValueApplyAffinity+45` 段错误）。该偏移若有符号标号，直接引用
+        // 标号让汇编器算地址。
+        let mut addend = r.addend;
+        if nm == ".text" && addend >= 0 {
+            if let Some(first) = labels.get(&(addend as u64)).and_then(|v| v.first()) {
+                base = (*first).to_string();
+                addend = 0;
+            }
+        }
+        let expr = if addend != 0 {
+            format!("{base}{:+}", addend)
         } else {
             base
         };

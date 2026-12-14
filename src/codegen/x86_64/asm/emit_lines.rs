@@ -4263,13 +4263,29 @@ impl Codegen {
             .iter()
             .map(|s| Self::parse_asm_operand_str(s))
             .collect();
+        // 前缀字节（lock/rep/段前缀）是在指令正文之前单独发射的。`emit_asm_instr`
+        // 的 asm_insn_log / 类型化记录只从正文起始 pc 开始记，`-S` 渲染时前缀
+        // pc 没有文本，会被反汇编兜底把前缀连同正文一起解成一条指令，正文 pc
+        // 上的用户原文因此被跳过（实测 `lock cmpxchg16b` 整条从 -S 里消失）。
+        // 这里把前缀与正文合成一条带原文的日志，起点提前到前缀 pc。
+        let asm_start_pc = self.code.len() as u64;
+        let log_len_before = self.asm_insn_log.len();
         if let Some(pfx) = prefix {
             self.emit_insn(&Insn::raw(&[pfx]));
         }
         if let Some(seg_pfx) = inline_seg_prefix {
             self.emit_insn(&Insn::raw(&[seg_pfx]));
         }
+        let body_start_pc = self.code.len() as u64;
         self.emit_asm_instr(mnemonic, &ops, &gas_line_full);
+        let asm_end_pc = self.code.len() as u64;
+        let has_prefix = asm_start_pc < body_start_pc;
+        if has_prefix && asm_end_pc > body_start_pc {
+            let bytes = &self.code[asm_start_pc as usize..asm_end_pc as usize];
+            let rec = Insn::raw_with_gas(bytes, &gas_line_full);
+            self.asm_insn_log.truncate(log_len_before);
+            self.asm_insn_log.push((asm_start_pc, rec));
+        }
         // 本后端编不出这一行: 把**原始行文本**记为透传, 交 GAS 接手。
         if std::mem::take(&mut self.asm_line_rejected) {
             self.asm_reject(&line);

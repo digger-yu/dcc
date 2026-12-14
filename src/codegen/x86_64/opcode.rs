@@ -2822,15 +2822,15 @@ impl X86_64Opcode {
                     CondCode::O => 0x90,
                     CondCode::No => 0x91,
                 };
-                // 注意：idx 4..7 在本后端有**两种**含义，由调用方的 gas 文本决定：
-                // 条件合并路径（`setnp %ah; and %ah,%al`）明确要 ah/ch/dh/bh（不发
-                // REX），其余路径按 spl/bpl/sil/dil 打印。`Setcc` 只有 `dst` 一个字段，
-                // 编码端区分不了，所以这里保持历史字节（idx>=8 才发 REX.B）——
-                // 单方面补 0x40 会把条件合并路径的 `%ah` 变成 `%spl`（快照
-                // pr105613/cmpsf-1 立刻红）。
+                // 类型化 `Setcc` 的 dst 用统一寄存器号（0..15 = 低 8 位
+                // al/cl/dl/bl/spl/bpl/sil/dil/r8b..）。4..7 必须发 0x40 REX，
+                // 否则编码成高 8 位 ah/ch/dh/bh（实测 sqlite 的 `setne` 写
+                // rsi 时丢了 REX，结果写进 dl? dh，随后 `movzx rsi,sil` 读到旧值）。
+                // 真正要写 ah 的条件合并路径（int128 相等比较、x87 无序掩码）走
+                // raw_bytes 自带 gas 文本，不再经这个变体。
                 let mut out = Vec::with_capacity(5);
-                if *reg_idx >= 8 {
-                    out.push(0x41);
+                if *reg_idx >= 4 {
+                    out.push(0x40 | if *reg_idx >= 8 { 0x01 } else { 0 });
                 }
                 out.push(0x0F);
                 out.push(opc2);
@@ -6137,6 +6137,31 @@ mod tests {
             dst: reg(14, Width::B8),
         };
         assert_eq!(o.encode(), Some(vec![0x41, 0x0F, 0x9B, 0xC6]));
+    }
+
+    #[test]
+    fn setcc_low_byte_regs_emit_rex() {
+        // 4..7 是 spl/bpl/sil/dil，必须带 0x40 REX 前缀；无 REX 会写成
+        // ah/ch/dh/bh。sqlite 的 `sqlite3_soft_heap_limit64` 曾因此把
+        // `setne %sil` 编成 `setne %dh`，随后读 %sil 得到旧值。
+        for (idx, modrm, expected) in [
+            (4u8, 0xC4u8, vec![0x40, 0x0F, 0x95, 0xC4]),
+            (5, 0xC5, vec![0x40, 0x0F, 0x95, 0xC5]),
+            (6, 0xC6, vec![0x40, 0x0F, 0x95, 0xC6]),
+            (7, 0xC7, vec![0x40, 0x0F, 0x95, 0xC7]),
+        ] {
+            let o = X86_64Opcode::Setcc {
+                cc: CondCode::Ne,
+                dst: reg(idx, Width::B8),
+            };
+            assert_eq!(o.encode(), Some(expected.clone()), "idx={idx}");
+            assert_eq!(o.encode().unwrap()[3], modrm);
+        }
+        let o = X86_64Opcode::Setcc {
+            cc: CondCode::Ne,
+            dst: reg(6, Width::B8),
+        };
+        assert!(o.render().contains("%sil"), "render should print %sil: {}", o.render());
     }
 
     #[test]

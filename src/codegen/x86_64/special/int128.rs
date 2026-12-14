@@ -1134,14 +1134,16 @@ impl Codegen {
                     )); // sete al (al=1 if low equal)
                         // 比较高 64-bit
                     self.emit_alu_rm_reg64(AluOp::Cmp, 2, 8); // cmp rdx, r8
-                    self.emit_insn(&Insn::setcc_reg(
-                        crate::codegen::x86_64::opcode::CondCode::Eq,
-                        4,
-                    )); // sete ah (ah=1 if high equal)
-                        // AND 两个结果: al &= ah (都为1 → 两 chunk 都相等)
-                        // Intel: and al, ah → opcode 0x20 (and r/m8, r8), modrm=0xE0 (mod=11, reg=ah=100, r/m=al=000)
-                        // 必须无 REX: 有 REX 时字段 4 会被重映射为 spl 而非 ah.
-                        // 保持基线 raw_bytes 以避免 AluRm B8 编码器对 src>=4 强发 REX.
+                                                              // sete ah（无 REX，ModRM rm=4）：类型化 Setcc 的 4..7 现在按
+                                                              // spl/bpl/sil/dil 发 REX（pr105613 需要高 8 位 ah），这里显式
+                                                              // raw_bytes + 原文，字节与此前完全一致。
+                    self.emit_insn(
+                        &Insn::raw_bytes(&[0x0F, 0x94, 0xC4]).with_gas("sete %ah".to_string()),
+                    ); // sete ah (ah=1 if high equal)
+                       // AND 两个结果: al &= ah (都为1 → 两 chunk 都相等)
+                       // Intel: and al, ah → opcode 0x20 (and r/m8, r8), modrm=0xE0 (mod=11, reg=ah=100, r/m=al=000)
+                       // 必须无 REX: 有 REX 时字段 4 会被重映射为 spl 而非 ah.
+                       // 保持基线 raw_bytes 以避免 AluRm B8 编码器对 src>=4 强发 REX.
                     self.emit_insn(&Insn::raw_bytes(&[0x20, 0xE0]));
                     // 零扩展到 rax
                     self.emit_insn(&Insn::new(

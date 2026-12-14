@@ -38,6 +38,19 @@ pub trait BoolExpect {
     fn expect(self, msg: &str);
 }
 
+/// `op & 7` → ALU 助记符（与 0x83/0x81 的 /digit 一致）。
+fn alu_mnemonic(op: u8) -> &'static str {
+    match op & 0x7 {
+        0 => "add",
+        1 => "or",
+        4 => "and",
+        5 => "sub",
+        6 => "xor",
+        7 => "cmp",
+        _ => "/* alu */",
+    }
+}
+
 /// 8 位位移的 gas 文本：**有符号**。`{:#x}` 直接套 i8 会印成补码（-24 → `0xe8`），
 /// 重新汇编就变成 +232 的访存（实测 sqlite `sqlite3_mprintf` 的帧槽写偏 256 字节）。
 fn gas_disp8(v: i8) -> String {
@@ -608,7 +621,17 @@ impl Insn {
     pub fn alu_rm_reg_imm8(op: u8, reg_idx: u8, imm: i64) -> Self {
         let modrm = 0xC0 | ((op & 0x7) << 3) | (reg_idx & 0x7);
         let v = imm as i8 as u8;
-        Insn::raw_bytes(&[0x83, modrm, v])
+        // 文本与字节同源：没有 gas_text 时 -S 只能印 `/* raw */`，那条指令在
+        // 重汇编产物里就消失了（实测 va_arg 的 `cmp $48,%eax` 被整条丢弃，
+        // 条件跳转拿着上一条的 flags 走错分支 ⇒ 段错误）。
+        use crate::codegen::x86_64::emit::gas::{dec_imm as gas_dec_imm, REG32 as GAS_REG32};
+        let gas = format!(
+            "{}l {}, {}",
+            alu_mnemonic(op),
+            gas_dec_imm(imm),
+            GAS_REG32[(reg_idx & 15) as usize]
+        );
+        Insn::raw_bytes(&[0x83, modrm, v]).with_gas(gas)
     }
 
     /// 构造 B64 `add/or/and/sub/xor/cmp reg, imm8` (REX.W 0x83 / ib, 短形式).
@@ -622,7 +645,14 @@ impl Insn {
         }
         let modrm = 0xC0 | ((op & 0x7) << 3) | (reg_idx & 0x7);
         let v = imm as i8 as u8;
-        Insn::raw_bytes(&[rex, 0x83, modrm, v])
+        use crate::codegen::x86_64::emit::gas::{dec_imm as gas_dec_imm, REG64 as GAS_REG64};
+        let gas = format!(
+            "{}q {}, {}",
+            alu_mnemonic(op),
+            gas_dec_imm(imm),
+            GAS_REG64[(reg_idx & 15) as usize]
+        );
+        Insn::raw_bytes(&[rex, 0x83, modrm, v]).with_gas(gas)
     }
 
     /// 构造 B64 `add/or/and/sub/xor/cmp reg, imm32` (0x81 / id 形式).
