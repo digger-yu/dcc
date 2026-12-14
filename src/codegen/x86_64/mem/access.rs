@@ -67,7 +67,38 @@ impl Codegen {
         }
 
         // Step 1: 发射基址计算指令
-        match &desc.base {
+        if !self.emit_addr_base(&desc.base, original_expr, dst) {
+            return false;
+        }
+
+        // Step 2: 发射常量偏移
+        if let ByteOffset::Constant(off) = &desc.offset {
+            if *off != 0 {
+                if fold_const_disp && *off >= i32::MIN as i64 && *off <= i32::MAX as i64 {
+                    // 这一笔由调用方折进 `[rax+disp]` 的 load，不再发 add。
+                } else {
+                    // 复用 typed 构造器: add dst, off (B64, imm8/imm32 自动短/长形式).
+                    self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, dst, *off));
+                }
+            }
+        }
+
+        true
+    }
+
+    /// 只把地址描述符的**基座**物化到 `dst`，不加任何偏移。
+    ///
+    /// 与 [`Self::emit_address_descriptor_inner`] 的第 1 步同源（单一真源）；
+    /// SIB 快路需要「基址一个号、索引另一个号」，而描述符物化只会把整条地址
+    /// 算进一个号，所以把基座那一段单独提出来复用，避免第二份手写匹配。
+    fn emit_addr_base(
+        &mut self,
+        base: &crate::semantics::AddressBase,
+        original_expr: &Expr,
+        dst: u8,
+    ) -> bool {
+        use crate::semantics::AddressBase;
+        match base {
             AddressBase::StackFrame { offset } => {
                 self.emit_lea_r13(dst, *offset);
             },
@@ -119,21 +150,24 @@ impl Codegen {
                 }
             },
         }
-
-        // Step 2: 发射常量偏移
-        if let ByteOffset::Constant(off) = &desc.offset {
-            if *off != 0 {
-                if fold_const_disp && *off >= i32::MIN as i64 && *off <= i32::MAX as i64 {
-                    // 这一笔由调用方折进 `[rax+disp]` 的 load，不再发 add。
-                } else {
-                    // 复用 typed 构造器: add dst, off (B64, imm8/imm32 自动短/长形式).
-                    self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, dst, *off));
-                }
-            }
-        }
-
         true
     }
+
+    /// SIB 快路只接「一条指令就能把基座物化进号」的描述符，递归/加载类留给
+    /// 通用路径（它们本身可能还要占 rcx，与索引寄存器冲突）。
+    fn sib_base_ok(base: &crate::semantics::AddressBase) -> bool {
+        use crate::semantics::AddressBase;
+        matches!(
+            base,
+            AddressBase::StackFrame { .. }
+                | AddressBase::StackSlotLoad { .. }
+                | AddressBase::HomeLoad { .. }
+                | AddressBase::GlobalSymbolAddr { .. }
+                | AddressBase::GlobalSymbolLoad { .. }
+                | AddressBase::ComputedAddr { .. }
+        )
+    }
+
     fn emit_address_descriptor_with_index(
         &mut self,
         desc: &crate::semantics::AddressDescriptor,
@@ -1693,6 +1727,114 @@ impl Codegen {
         })
     }
 
+    /// `DCC_SIB_LOAD`：单运行时下标的标量装载直接发 `[base + rcx*scale + disp]`
+    /// （默认开；`0` 关，用于 A/B）。
+    ///
+    /// x86 只有 1/2/4/8 四档 scale，所以 24 字节的 `Mem`、12 字节的结构体等仍要
+    /// `imul`；收的是 `int[]` / 指针数组 / `char[]` 这类主力形状。
+    fn sib_load_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("DCC_SIB_LOAD")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    /// 单运行时下标的 SIB 标量装载：`a[i]` / `p->arr[i]`（元素宽 1/2/4/8）直接发
+    /// `mov dst, [base + rcx*scale + addend]`，取代
+    /// `movslq; imul $s; add %rcx,%rax; mov (%rax)` 的地址链。
+    ///
+    /// 只在**所有判据都成立之后**才发字节；判据里含 `ComputedAddr` 基座（可能是一次
+    /// 带副作用的调用），所以一旦开闸就必须走到装载成功，不能中途退回重算。
+    ///
+    /// 基址固定用 `%rax`、索引固定用 `%rcx`：`rhs_only_writes_stage` 的「只写自己的
+    /// 落点」正是按「左值停在 %rax」这一场景验证的（见其注释里的 `_Bool`/指针相减
+    /// 反例），换别的基址号没有同等证据。结果不在 `dst` 时按通用路径的同一约定补
+    /// 一条 `mov dst,%rax`，仍比 `imul`+`add` 少一条。
+    fn try_sib_load(
+        &mut self,
+        desc: &crate::semantics::AddressDescriptor,
+        original_expr: &Expr,
+        dst: u8,
+    ) -> bool {
+        use crate::semantics::ByteOffset;
+        if !Self::sib_load_enabled() || !Self::sib_base_ok(&desc.base) {
+            return false;
+        }
+        let ByteOffset::Runtime { terms, addend } = &desc.offset else {
+            return false;
+        };
+        let [term] = terms.as_slice() else {
+            return false;
+        };
+        if !matches!(term.stride, 1 | 2 | 4 | 8) {
+            return false;
+        }
+        if *addend < i32::MIN as i64 || *addend > i32::MAX as i64 {
+            return false;
+        }
+        let elem_ty = original_expr.ty();
+        if !Self::stage_scalar_ty(&elem_ty) {
+            return false;
+        }
+        if !matches!(desc.element_info.size, 1 | 2 | 4 | 8) {
+            return false;
+        }
+        if self.lvalue_seg_prefix(original_expr).is_some() {
+            return false;
+        }
+        if !Self::rhs_only_writes_stage(&term.index) {
+            return false;
+        }
+        // —— 判据已全部成立，以下不再退回 ——
+        if !self.emit_addr_base(&desc.base, original_expr, 0) {
+            return false;
+        }
+        self.gen_expr(&term.index, 1); // rcx = 索引
+        {
+            let it = term.index.ty();
+            if crate::codegen::x86_64::emit::expr::int32_model()
+                && it.size() == 4
+                && Self::is_signed_int(&it)
+            {
+                // 与 `emit_address_descriptor_with_index` 同一条规范：int32 值模型下
+                // 4 字节有符号下标只有低 32 位规范，作为 64 位 SIB 索引前必须符号扩展。
+                self.emit_insn(
+                    &Insn::mov_ext(
+                        true,
+                        crate::codegen::shared::asm_operand::Width::B32,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                        1,
+                        1,
+                    )
+                    .with_gas("movsxd %ecx, %rcx".to_string()),
+                );
+            }
+        }
+        if !self.emit_load_mem_typed_at_sib(
+            desc.element_info.size,
+            &elem_ty,
+            0,
+            1,
+            term.stride as u8,
+            *addend as i32,
+            0,
+        ) {
+            return false;
+        }
+        if dst != 0 {
+            self.mov(dst, 0);
+        }
+        if std::env::var_os("DCC_SIB_LOAD_TRACE").is_some() {
+            eprintln!(
+                "[sib] {} size={} stride={} addend={} dst={}",
+                self.current_func_name, desc.element_info.size, term.stride, addend, dst
+            );
+        }
+        true
+    }
+
     pub(crate) fn materialize_address<'a>(
         &mut self,
         desc: &crate::semantics::AddressDescriptor,
@@ -1762,6 +1904,12 @@ impl Codegen {
                     }
                 }
             }
+        }
+
+        // 单运行时下标 + 元素宽 1/2/4/8：一条 `[base + rcx*scale + disp]` 取代
+        // `imul`/`add` 地址链。放在通用描述符物化之前；判据不成立时字节数为零。
+        if matches!(action, MA::LoadScalar) && self.try_sib_load(desc, original_expr, dst) {
+            return true;
         }
 
         // 偏移项 (`ByteOffset::Runtime.terms` / `ByteOffset::VlaRuntime.index`)

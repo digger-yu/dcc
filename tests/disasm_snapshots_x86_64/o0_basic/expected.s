@@ -15,9 +15,7 @@ jge <sum>
 mov -0x20(%r13),%rax
 mov -0x18(%r13),%ecx
 movslq %ecx,%rcx
-imul $0x4,%rcx,%rcx
-add %rcx,%rax
-mov (%rax),%eax
+mov (%rax,%rcx,4),%eax
 mov -0x10(%r13),%r8d
 add %r8d,%eax
 mov %eax,-0x10(%r13)

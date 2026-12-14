@@ -50,8 +50,7 @@ jmp <with_array>
 lea -0x30(%r13),%rax
 mov %r12d,%ecx
 and $0xf,%ecx
-add %rcx,%rax
-movsbq (%rax),%rax
+movsbq (%rax,%rcx,1),%rax
 mov %eax,%eax
 mov -0x8(%r13),%r11
 xor %gs:0x0(%rip),%r11
@@ -62,6 +61,7 @@ mov -0x18(%r13),%r12
 add $0x40,%rsp
 pop %r13
 ret
+<nop padding>
 with_addr:
 push %r13
 mov %rsp,%r13

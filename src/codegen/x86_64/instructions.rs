@@ -2534,6 +2534,66 @@ impl Codegen {
         true
     }
 
+    /// [`emit_load_mem_typed_at`] 的 SIB 版：`mov dst, [base + index*scale + disp]`。
+    ///
+    /// 宽度/扩展规则与 `_at_disp` 逐条一致；`scale` 只收 x86 允许的 1/2/4/8。
+    /// 调用方（`mem/access.rs::try_sib_load`）已经保证元素是 GP 标量、索引在
+    /// `index` 号里且是 64 位规范值 —— 本函数不再做活性/规范化判断。
+    pub fn emit_load_mem_typed_at_sib(
+        &mut self,
+        size: usize,
+        ty: &Type,
+        base: u8,
+        index: u8,
+        scale: u8,
+        disp: i32,
+        dst: u8,
+    ) -> bool {
+        use crate::codegen::shared::asm_operand::Width;
+        use crate::codegen::x86_64::opcode::{MemOperand, Operand, X86_64Opcode};
+        if !matches!(scale, 1 | 2 | 4 | 8) {
+            return false;
+        }
+        if matches!(ty, Type::Float | Type::Double | Type::LongDouble | Type::Float128) {
+            return false;
+        }
+        let mem = MemOperand {
+            disp,
+            base: Some(base),
+            index: Some((index, scale)),
+            seg: None,
+        };
+        let mov_rm = |width: Width| X86_64Opcode::MovRm {
+            rip_relative: false,
+            width,
+            dst: Operand::Reg(dst, width),
+            src: Operand::Mem(mem.clone()),
+        };
+        let mov_ext = |sign: bool, from: Width| X86_64Opcode::MovExt {
+            rip_relative: false,
+            sign,
+            from,
+            to: Width::B64,
+            dst: Operand::Reg(dst, Width::B64),
+            src: Operand::Mem(mem.clone()),
+        };
+        let op = match size {
+            8 => mov_rm(Width::B64),
+            4 => {
+                if Self::is_signed_int(ty) && !crate::codegen::x86_64::emit::expr::int32_model() {
+                    mov_ext(true, Width::B32)
+                } else {
+                    mov_rm(Width::B32)
+                }
+            },
+            2 => mov_ext(Self::is_signed_int(ty), Width::B16),
+            1 => mov_ext(Self::is_signed_int(ty), Width::B8),
+            _ => return false,
+        };
+        self.emit_insn(&Insn::new(op, &[]));
+        true
+    }
+
     pub fn emit_load_mem_typed(&mut self, size: usize, ty: &Type) {
         if matches!(ty, Type::Float | Type::Double | Type::LongDouble | Type::Float128) {
             // 单一真源：long double 必须 `fld tbyte [rax]`，

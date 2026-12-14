@@ -130,9 +130,9 @@ gcc 只有 50 处（0.02%）。即：**上限约 0.56% 的指令**，不是 2.42
 | # | 动作 | 依据 | 实测 | 风险 |
 |---|---|---|---|---|
 | 1 | **小尺寸 memcpy 内联展开**（编译期已知 size ≤ 32 时发 mov 序列，不用 `rep movsb`、不调 libc） | memcpy 动态调用 2.35× 差；SQLite 有 284 处 `memcpy(...)`，其中 97 处尺寸已知 | **已落地：运行时 −3.23%（7/7 同向），动态指令 −0.79%** | 低（长度已知 ⇒ 无重叠语义问题） |
-| 2 | **热函数 `sqlite3VdbeExec` 的代码质量**（寄存器分配 + 帧槽 ⇒ 寄存器直用） | 单点差距 gcc 5.35 G vs dcc 10.73 G = **+5.37 G**，占总差 24.18 G 的 **22%**；静态指令 9 271 vs 13 394（mov 3 424 vs 6 759，add 164 vs 1 133，lea 583 vs 222） | **部分落地（2026-12-13）**：发射层三项（恒定跳转、自反装载位移折叠、原子装载的非自反折叠）把它从 **13 430 → 12 966** 条（−3.5%）；SSA/regalloc 仍不进管线 | 中 |
+| 2 | **热函数 `sqlite3VdbeExec` 的代码质量**（寄存器分配 + 帧槽 ⇒ 寄存器直用） | 单点差距 gcc 5.35 G vs dcc 10.73 G = **+5.37 G**，占总差 24.18 G 的 **22%**；静态指令 9 271 vs 13 394（mov 3 424 vs 6 759，add 164 vs 1 133，lea 583 vs 222） | **部分落地（2026-12-14）**：发射层四项把它从 **13 430 → 12 940** 条（−3.6%）；SSA/regalloc 仍不进管线 | 中 |
 | 3 | **函数克隆/特化 pass**（`.constprop` / `.isra` 形态） | gcc 148 个克隆占其指令 9.5%；dcc 零 | 未做 | 高（需要新的 SSA 变换 + 调用点改写） |
-| 4 | **成员访问 base+disp 折叠** | `sqlite3VdbeExec` base+disp 745 vs 108；`add$imm` 3.75× | **部分落地**：自反装载 `add $N,%rX; mov (%rX),%rX` 全部折成 `mov N(%rX),%rX`（含类型化 `MovRm/MovExt` 形态），原子装载另走「基址已死」证明；整个 `sqlite3.o` 少 **944** 条 `add`；一般非自反形状（`mov (%rdi),%eax`）仍需活性证明，未接 | 中（触及发射核心路径） |
+| 4 | **成员访问 base+disp 折叠** | `sqlite3VdbeExec` base+disp 745 vs 108；`add$imm` 3.75× | **部分落地**：自反装载 `add $N,%rX; mov (%rX),%rX` 全部折成 `mov N(%rX),%rX`（含类型化 `MovRm/MovExt` 形态），原子装载另走「基址已死」证明；单运行时下标的 `imul+add+load` 折成 SIB（818 点）；整个 `sqlite3.o` 少 **962** 条 `add`（32 718 → 31 756）；一般非自反形状仍需活性证明，未接 | 中（触及发射核心路径） |
 | 5 | **内联小/热函数**（dcc 有 `function_inline` 但命中率低） | 总调用数 gcc 340 M vs dcc 578 M（1.70×）；gcc 侧被内联掉、dcc 侧仍存在的函数 **601 个 / 9.29 G** | **实测天花板 ≈ 5%**：放开内联预算（`DCC_INLINE_CALLER_NODES=0 DCC_INLINE_BODY_TU_NODES=0`）动态指令 40.89 G → 38.77 G（**−5.2%**），但 `.o` 2 502 520 → 5 450 072 B（**+118%**）、编译 8.2 s → 76 s（**8.6×**）；再放开臂体上限（`DCC_INLINE_WALK_MAX=20000`）⇒ **误编译** | 中（且与臂体上限组合会误编译） |
 | 6 | `addr_escaped` 按函数作用域（**已落地**） | 帧访存 −4.6%，但动态指令 +1.99%、运行时 +1.25% | ≈0 或略负 | 低（已过门禁；正确性修复） |
 | 7 | **memset 内联**（memcpy 的同构缺口） | memset 动态调用 dcc **8.64 M** vs gcc **2.46 M**（3.51×）；静态调用点 313 vs 79 | **已实测并否决**：动态调用降 23%、动态指令只降 **0.07%**，运行时反而 **+0.8%** | — |
@@ -319,7 +319,7 @@ x = 5 - x;    /* dcc 算成 x -= 5  ⇒ 实测 5，应为 -5 */
 由 `tests/integration/opt.rs::reversed_assignment_is_not_compound_assign`
 在 `-O0/-O1/-O2/-O3` 四档跑。
 
-### 2.4 发射层三项：恒定跳转消除 + 位移折叠（含原子装载）（2026-12-13）
+### 2.4 发射层四项：恒定跳转消除 + 位移折叠（含原子装载与 SIB）（2026-12-14）
 
 这两项都不改 SSA/寄存器分配，只改**发射到字节流时的形态**，所以对
 「`sqlite3VdbeExec` 不进 SSA」这个根因是绕过而不是修复；但它们把每个函数都会
@@ -351,17 +351,28 @@ x = 5 - x;    /* dcc 算成 x -= 5  ⇒ 实测 5，应为 -5 */
 一条字节」并回撤字节/`insn_records`/`peep_last`/`eval_holding`，只是把
 「目的 == 被加的号」换成调用点给出的「基址已死」证明 —— 不推广成通用规则。
 
+**d. 单运行时下标的 SIB 装载**（`try_sib_load` / `emit_load_mem_typed_at_sib`）
+
+`a[i]` / `p->arr[i]`（元素宽 1/2/4/8）过去是 `movslq; imul $s,%rcx; add %rcx,%rax;
+mov (%rax)`，现在直接 `mov dst, [base + rcx*scale + disp]`。判据：描述符恰好一个
+运行时项、`stride ∈ {1,2,4,8}`、addend 可放进 disp32、元素是 GP 标量、无段前缀、
+索引求值只写自己的落点（`rhs_only_writes_stage`）。基址固定 `%rax`、索引固定
+`%rcx`：那条「只写落点」的证明是按「左值停在 `%rax`」这一场景验证过的，换别的
+基址号没有同等证据；结果不在 `dst` 时照通用路径补一条 `mov dst,%rax`，仍比
+`imul`+`add` 少一条。`DCC_SIB_LOAD=0` 关闭（A/B 用）。
+
 **静态效果**（`sqlite3.o -O2`，`-DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_MATH_FUNCTIONS`）：
 
 | 指标 | dcc before | dcc after | Δ |
 |---|---:|---:|---:|
-| `sqlite3.o` 字节 | 2 600 672 | **2 559 584** | −41 088（−1.58%） |
-| 全部指令 | 403 948 | **395 872** | −8 076（−2.00%） |
+| `sqlite3.o` 字节 | 2 600 672 | **2 554 720** | −45 952（−1.77%） |
+| 全部指令 | 403 948 | **394 626** | −9 322（−2.31%） |
 | 落点是下一条的 `jmp` | 7 091 | **49** | −7 042 |
-| `sqlite3VdbeExec` 指令 | 13 430 | **12 966** | −464（−3.5%） |
+| `sqlite3VdbeExec` 指令 | 13 430 | **12 940** | −490（−3.6%） |
 | 其中 `add $imm` | 1 133 | **1 035** | −98 |
 | 原子装载位移折叠点 | — | 11 | — |
-| Lua 5.5.1 解释器字节（a+b 两项合计，`DCC_TAILJMP=0 DCC_ADDR_FOLD=0` 对照） | 824 832 | **771 584** | −53 248（−6.45%） |
+| SIB 索引装载折叠点 | — | 818 | — |
+| Lua 5.5.1 解释器字节（a–d 四项合计，`DCC_TAILJMP=0 DCC_ADDR_FOLD=0 DCC_SIB_LOAD=0` 对照） | 824 832 | **767 488** | −57 344（−6.95%） |
 
 剩下 49 条不是漏判：它们与目标之间还隔着**另一条**跳转（`jmp .Lbody; jmp .L12;
 .L11: jmp .Lend; .L12: .Lbody:` 这类块结构产物），中间那条字节一落地 `tail_jmp`
@@ -374,10 +385,12 @@ x = 5 - x;    /* dcc 算成 x -= 5  ⇒ 实测 5，应为 -5 */
 | Lua 5.5.1（fib(31) + table.sort + string.concat） | `DCC_TAILJMP` | 31 | **0.9862** | [0.9719, 0.9982] | 23/31 |
 | speedtest1（main,cte,orm,fp） | `DCC_TAILJMP` | 11 | **0.9861** | [0.9764, 0.9896] | 11/11 |
 | speedtest1（同套件） | `DCC_ADDR_FOLD_TYPED` | 11 | 0.9985 | [0.9971, 1.0041] | 7/11 |
+| speedtest1（同套件） | `DCC_SIB_LOAD` | 11 | 0.9915 | [0.9704, 1.0033] | 8/11 |
 
-前两行是跳转删除的净效果（约 −1.4%）；第三行说明类型化位移折叠的运行时效果
-在噪声内，但它是**纯静态收缩**（`sqlite3.o` 少 933 条 `add`、speedtest1 链接
-产物 2 180 160 → 2 171 968 B），故默认保留。
+前两行是跳转删除的净效果（约 −1.4%）；后两行在噪声内或接近可判下界，但它们都是
+**纯静态收缩**（类型化折叠：`sqlite3.o` 少 933 条 `add`、speedtest1 链接产物
+2 180 160 → 2 171 968 B；SIB：少 818 组 `imul`/`add`、链接产物 → 2 167 872 B），
+没有观察到负向，故默认保留。
 
 这直接推翻了旧的「删 135 条恒定跳转慢 3.8%」结论：那条结论用的是「各臂
 best-of-9 取 min」的老口径，`scripts/ab_pair.sh` 头部已记录同二进制跨轮 min 能漂
@@ -387,10 +400,11 @@ best-of-9 取 min」的老口径，`scripts/ab_pair.sh` 头部已记录同二进
 
 **开关**：`DCC_TAILJMP=0` 关闭跳转删除（A/B 用），`DCC_TAILJMP_TRACE=1` 逐条打印；
 `DCC_ADDR_FOLD=0` 关闭三项位移折叠（含原子装载），`DCC_ADDR_FOLD_TYPED=0` 只关类型化
-自反那一支，`DCC_ADDR_FOLD_TRACE=1` 打印折叠点。全部默认开。
+自反那一支，`DCC_ADDR_FOLD_TRACE=1` 打印折叠点；`DCC_SIB_LOAD=0` 关闭单下标 SIB
+装载，`DCC_SIB_LOAD_TRACE=1` 逐点打印。全部默认开。
 
-**门禁**：`cargo test --release` 全绿（含重录的 11 个 `disasm_snapshots_x86_64`
-用例与 `g10_{float,stmt_expr}.sha256`）；`check_fixtures.sh` / `check_opt_equivalence.sh`
+**门禁**：`cargo test --release` 全绿（含重录的 `disasm_snapshots_x86_64`
+用例与 `g10_*.sha256`）；`check_fixtures.sh` / `check_opt_equivalence.sh`
 （0 OPT-DIFF）/ `check_asm_text_parity.sh`（无 PARITY-FAIL）/ `check_rex_hygiene.sh`
 全部通过；`LEVELS=2 check_sqlite_verify.sh` **PASS**（select1–5、speedtest1
 `--verify`、rtree/json/star 内容哈希均与 gcc 一致）；
@@ -496,6 +510,8 @@ done
 | `tests/fixtures/opt/compound_assign_reversed_sub.c` + `tests/integration/opt.rs` | 回归夹具与四档回归用例 | 回归测试（§2.3） |
 | `src/codegen/x86_64/instructions.rs` | 新增 `TailJmp` 记录与 `drop_tail_jmp_to`：`jmp L; L:` 在 `label()` 处整条回撤（字节 / `insn_records` / `pending` / 同址标号偏移）。`DCC_TAILJMP=0` 关闭、`DCC_TAILJMP_TRACE=1` 打印 | **性能**（§2.4a） |
 | `src/codegen/x86_64/instructions.rs` | `fold_addr_add_into_load` 增加 `fold_typed_self_load`：`MovRm`/`MovExt` 的类型化自反装载也把 `add $N` 折进 `disp`（只收 `B32/B64` 整字写）；新增 `take_dead_base_add`，把原子内建 `__atomic_load_n` 的 `%rdi` 地址加数折进装载位移（调用点证明基址已死） | **性能**（§2.4b/§2.4c） |
+| `src/codegen/x86_64/mem/access.rs` | 新增 `try_sib_load`：单运行时下标、元素宽 1/2/4/8、GP 标量、无段前缀时直接发 `[base+rcx*scale+disp]`；基址物化从 `emit_address_descriptor_inner` 提成 `emit_addr_base` 复用。`DCC_SIB_LOAD=0` 关闭 | **性能**（§2.4d） |
+| `src/codegen/x86_64/instructions.rs` | 新增 `emit_load_mem_typed_at_sib`：带 index/scale/disp 的 GP 标量装载（含 movsx/movzx/movsxd 扩展规则） | **性能**（§2.4d） |
 | `tests/integration/opt_ssa_gate.rs` | 旧的「恒定跳转必须保留」反向防线改为 `jmp_to_next_is_elided_at_emit_time`，注释记录配对 A/B 两组读数与旧 min 口径的失效理由 | 回归测试（§2.4a） |
 | `tests/disasm_snapshots_x86_64/{11 例}/expected.s`、`tests/fixtures/g10_{float,stmt_expr}.sha256` | 重录：删掉的恒定跳转与折叠后的 `mov N(%rX)` | 快照（已逐条 review：11 例的删行全部是 `jmp`） |
 
