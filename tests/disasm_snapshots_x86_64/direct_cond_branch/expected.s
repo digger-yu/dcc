@@ -214,8 +214,7 @@ mov %rsp,%r13
 sub $0x20,%rsp
 mov %rbx,-0x8(%r13)
 mov %rdi,%rbx
-mov %rbx,%rax
-mov (%rax),%eax
+mov (%rbx),%eax
 and $0x7,%rax
 cmp $0x3,%eax
 sete %al
@@ -234,7 +233,6 @@ mov -0x8(%r13),%rbx
 add $0x20,%rsp
 pop %r13
 ret
-<nop padding>
 j_nested_value_via_copy:
 push %r13
 mov %rsp,%r13

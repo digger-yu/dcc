@@ -561,7 +561,9 @@ impl Codegen {
             if let Some(out) = Self::fold_typed_self_load(insn, dst, imm) {
                 self.code.truncate(last.pc as usize);
                 self.insn_records.pop();
-                self.peep_last = None;
+                // `add` 回撤后，它前面那条指令重新成为「最后一条已发指令」：
+                // 基址搬运折叠靠这条记录继续回撤（见 `fold_copy_base_into_load`）。
+                self.peep_last = self.peep_prev.take();
                 self.eval_holding = None;
                 if std::env::var_os("DCC_ADDR_FOLD_TRACE").is_some() {
                     eprintln!(
@@ -598,12 +600,118 @@ impl Codegen {
         // 回撤那条 `add`：字节、记录、（-S 的唯一真源）、窥孔窗口。
         self.code.truncate(last.pc as usize);
         self.insn_records.pop();
-        self.peep_last = None;
+        self.peep_last = self.peep_prev.take();
         self.eval_holding = None;
         if std::env::var_os("DCC_ADDR_FOLD_TRACE").is_some() {
             eprintln!("[addrfold] {base_name} += {imm} @{:x}: {new_gas}", self.code.len());
         }
         Some(Insn::raw_with_gas(&out, &new_gas))
+    }
+
+    /// 「基址搬运」折进紧随其后的自反装载：`mov %rA, %rB` + `mov disp(%rB), %rB`
+    /// ⇒ `mov disp(%rA), %rB`（少一条搬运）。
+    ///
+    /// 为什么这是根因 B 的一般形状：成员访问的发射路径先把基址复制进 `%rax`
+    /// （`gen_expr_member_rvalue` → `gen_expr(expr, dst)`），再按字段位移装载；
+    /// 当 `add` 已被 [`Self::fold_addr_add_into_load`] 折进位移后，剩下的正是
+    /// `mov %rbx,%rax; mov 0x18(%rax),%rax` 这一对（gcc 只有后者）。
+    ///
+    /// 语义边界（缺一条就可能改值或改寄存器内容）：
+    ///   1. 上一条必须是 64 位 `mov`（`PeepKind::MovRr`）且仍是最后一条字节；
+    ///   2. 本条的**目的号就是被复制的号**（自反）：装载整字写回它，搬运的结果在
+    ///      装载之后没有读者，删掉它不改变任何后续读；
+    ///   3. 本条必须**整字写**目的（`MovRm` 的 B32/B64、`MovExt` 的 B64 目的）。
+    ///      B8/B16 的 `MovRm` 只写低半，删掉搬运会留下高半的旧值；
+    ///   4. 内存操作数不许把目的号当 index、不许有段前缀 —— 那些形态里被复制的号
+    ///      还有第二个读点，删掉搬运就改了地址。
+    ///
+    /// 不读/写标志位，也不碰 `rsp` 账。
+    fn fold_copy_base_into_load(&mut self, insn: &Insn) -> Option<Insn> {
+        if !copy_fold_on() {
+            return None;
+        }
+        let last = self.peep_last.as_ref()?;
+        let PeepKind::MovRr { dst, src } = last.kind else {
+            return None;
+        };
+        if dst == src || dst == 4 || dst == 13 || last.carries_reloc {
+            return None;
+        }
+        if self.code.len() as u64 != last.pc + last.bytes.len() as u64 {
+            return None;
+        }
+        // 手写字节形态（`emit_load_mem` 一族与 `fold_addr_add_into_load` 的产物）：
+        // 解出 reg/base/disp 后重编 ModRM，只换基址号。
+        if let X86_64Opcode::Raw { bytes, .. } = &insn.op {
+            let (out_bytes, reg) = Self::raw_load_rebase(bytes, dst, src)?;
+            if reg != dst {
+                return None;
+            }
+            let gas = insn.gas_text.as_deref()?;
+            let old = format!("({})", GAS_REG64[(dst & 15) as usize]);
+            let new = format!("({})", GAS_REG64[(src & 15) as usize]);
+            if gas.matches(&old).count() != 1 {
+                return None;
+            }
+            let new_gas = gas.replacen(&old, &new, 1);
+            self.code.truncate(last.pc as usize);
+            self.insn_records.pop();
+            self.peep_last = None;
+            self.peep_prev = None;
+            self.eval_holding = None;
+            if std::env::var_os("DCC_COPY_FOLD_TRACE").is_some() {
+                eprintln!("[copyfold] raw {new_gas} @{:x}", self.code.len());
+            }
+            return Some(Insn::raw_with_gas(&out_bytes, &new_gas));
+        }
+        let (base, index, seg) = match &insn.op {
+            X86_64Opcode::MovRm {
+                dst: OpcodeOperand::Reg(d, w),
+                src: OpcodeOperand::Mem(m),
+                ..
+            } if *d == dst && matches!(w, Width::B32 | Width::B64) => (m.base, m.index, m.seg),
+            X86_64Opcode::MovExt {
+                to: Width::B64,
+                dst: OpcodeOperand::Reg(d, _),
+                src: OpcodeOperand::Mem(m),
+                ..
+            } if *d == dst => (m.base, m.index, m.seg),
+            _ => return None,
+        };
+        if base != Some(dst) || matches!(index, Some((i, _)) if i == dst) || seg.is_some() {
+            return None;
+        }
+        let mut out = insn.clone();
+        match &mut out.op {
+            X86_64Opcode::MovRm {
+                src: OpcodeOperand::Mem(m),
+                ..
+            }
+            | X86_64Opcode::MovExt {
+                src: OpcodeOperand::Mem(m),
+                ..
+            } => {
+                m.base = Some(src);
+            },
+            _ => unreachable!(),
+        }
+        // 文本必须与字节同源：基址换了，gas 文本就过期了。
+        out.gas_text = None;
+        // 回撤那条搬运：字节、记录、窥孔窗口。
+        self.code.truncate(last.pc as usize);
+        self.insn_records.pop();
+        self.peep_last = None;
+        self.peep_prev = None;
+        self.eval_holding = None;
+        if std::env::var_os("DCC_COPY_FOLD_TRACE").is_some() {
+            eprintln!(
+                "[copyfold] {} -> {} @{:x}",
+                GAS_REG64[(src & 15) as usize],
+                GAS_REG64[(dst & 15) as usize],
+                self.code.len()
+            );
+        }
+        Some(out)
     }
 
     /// 削掉「紧挨着标号、且目标就是这个标号」的无条件跳转。
@@ -709,7 +817,7 @@ impl Codegen {
         }
         self.code.truncate(last.pc as usize);
         self.insn_records.pop();
-        self.peep_last = None;
+        self.peep_last = self.peep_prev.take();
         self.eval_holding = None;
         if std::env::var_os("DCC_ADDR_FOLD_TRACE").is_some() {
             eprintln!(
@@ -768,6 +876,109 @@ impl Codegen {
         Some((reg, base, modrm_pos))
     }
 
+    /// 把一条**手写字节**装载的基址号从 `old_base` 换成 `new_base`，返回
+    /// `(新字节, ModRM.reg 里的目的号)`。
+    ///
+    /// 只认本后端会发出的装载形态：`8B`（mov）、`63`（movsxd）、
+    /// `0F B6/B7/BE/BF`（movzx/movsx）；必须有 `mod ∈ {0,1,2}`、无 SIB、无
+    /// RIP 相对、无段/宽度前缀，且长度到 disp 结束正好用尽（多一个字节说明后面还
+    /// 有别的东西，重编会错位）。它只改 r/m 的基址号与 REX.B，其它位原样保留。
+    ///
+    /// 新基址是 `rsp/r12` 时必须有 SIB、是 `rbp/r13` 且 mod=00 时必须是 disp8=0：
+    /// 这两种都会改编码长度，本通道不做字节手术（少一次折叠而已）。
+    fn raw_load_rebase(bytes: &[u8], old_base: u8, new_base: u8) -> Option<(Vec<u8>, u8)> {
+        // 段前缀 / 操作数宽度前缀 / SSE 前缀：不支持。
+        if matches!(
+            bytes.first(),
+            Some(0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x66 | 0xF2 | 0xF3)
+        ) {
+            return None;
+        }
+        let mut i = 0usize;
+        let mut rex: u8 = 0;
+        if let Some(&b) = bytes.first() {
+            if (0x40..=0x4F).contains(&b) {
+                rex = b;
+                i = 1;
+            }
+        }
+        let op_start = i;
+        let op0 = *bytes.get(i)?;
+        let opcode_len = if op0 == 0x0F {
+            let op1 = *bytes.get(i + 1)?;
+            if !matches!(op1, 0xB6 | 0xB7 | 0xBE | 0xBF) {
+                return None;
+            }
+            2
+        } else if matches!(op0, 0x8B | 0x63) {
+            1
+        } else {
+            return None;
+        };
+        let modrm_pos = i + opcode_len;
+        let modrm = *bytes.get(modrm_pos)?;
+        let modbits = modrm >> 6;
+        if modbits == 3 {
+            return None;
+        }
+        let rm = modrm & 7;
+        if rm == 4 {
+            return None; // SIB
+        }
+        if modbits == 0 && rm == 5 {
+            return None; // RIP 相对
+        }
+        let disp_len = match modbits {
+            0 => 0,
+            1 => 1,
+            _ => 4,
+        };
+        if bytes.len() != modrm_pos + 1 + disp_len {
+            return None;
+        }
+        let reg = (((rex >> 2) & 1) << 3) | ((modrm >> 3) & 7);
+        let base = ((rex & 1) << 3) | rm;
+        if base != old_base {
+            return None;
+        }
+        let needs_sib = matches!(new_base, 4 | 12);
+        if !needs_sib && modbits == 0 && matches!(new_base, 5 | 13) {
+            return None;
+        }
+        // SIB 化会多一个字节；本指令还没发射，长度可以变（没有已登记的补丁位置）。
+        // `rsp/r12` 作 base 时 mod=00 在 SIB 里表示「无基址、disp32」，所以无位移
+        // 形态要同时把 mod 抬到 01 并补一个 0 位移字节。
+        let new_mod = if needs_sib && modbits == 0 { 1 } else { modbits };
+        // 非 REX 前缀已在入口拒绝，所以输出从空前缀开始，REX 按新基址重算。
+        let mut out: Vec<u8> = Vec::new();
+        // REX 前缀的基值必须是 `0x40`：原指令没有 REX 而新基址是 r8..r15 时要新建
+        // 一个 `0x40 | B`，不能只写 `0x01`（那不是 REX 前缀，整条指令会错位）。
+        let mut nrex = if rex == 0 { 0 } else { rex & !0x01 & !0x02 };
+        if new_base >= 8 {
+            nrex |= 0x01;
+        }
+        if nrex != 0 {
+            if rex == 0 {
+                nrex |= 0x40;
+            }
+            out.push(nrex);
+        }
+        out.extend_from_slice(&bytes[op_start..modrm_pos]);
+        if needs_sib {
+            out.push((new_mod << 6) | ((reg & 7) << 3) | 4);
+            out.push((4 << 3) | (new_base & 7));
+            if modbits == 0 {
+                out.push(0);
+            } else {
+                out.extend_from_slice(&bytes[modrm_pos + 1..]);
+            }
+        } else {
+            out.push((new_mod << 6) | ((reg & 7) << 3) | (new_base & 7));
+            out.extend_from_slice(&bytes[modrm_pos + 1..]);
+        }
+        Some((out, reg))
+    }
+
     /// 类型化自反装载的位移折叠：`add $imm, %rX` + `mov (%rX), %rX`
     /// ⇒ `mov imm(%rX), %rX`（操作数层面，不碰字节）。
     ///
@@ -783,8 +994,8 @@ impl Codegen {
             X86_64Opcode::MovRm {
                 rip_relative: false,
                 width,
-                dst: O::Reg(d, _),
-                src: O::Mem(m),
+                dst: OpcodeOperand::Reg(d, _),
+                src: OpcodeOperand::Mem(m),
             } if *d == dst
                 && matches!(width, Width::B32 | Width::B64)
                 && m.disp == 0
@@ -798,8 +1009,8 @@ impl Codegen {
             X86_64Opcode::MovExt {
                 rip_relative: false,
                 to,
-                dst: O::Reg(d, _),
-                src: O::Mem(m),
+                dst: OpcodeOperand::Reg(d, _),
+                src: OpcodeOperand::Mem(m),
                 ..
             } if *d == dst
                 && matches!(to, Width::B32 | Width::B64)
@@ -827,6 +1038,19 @@ fn addr_fold_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("DCC_ADDR_FOLD")
+            .map(|s| s != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// 「`mov base,scratch` + 自反装载」是否折成一条带位移的装载（默认开）。
+///
+/// 与 `DCC_ADDR_FOLD` 分开：那条折的是 `add`，这条折的是搬运。`DCC_COPY_FOLD=0`
+/// 只关本支，用于 A/B。
+fn copy_fold_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_COPY_FOLD")
             .map(|s| s != "0")
             .unwrap_or(true)
     })
@@ -872,6 +1096,7 @@ impl Codegen {
         // 裸字节（序言/epilogue/内联 asm/nop 填充）不是「上一条逻辑指令」，
         // 跨过它的相邻关系不再成立。
         self.peep_last = None;
+        self.peep_prev = None;
         // 「最后一条就是那条 jmp」同样不再成立：中间又发了字节。
         self.tail_jmp = None;
         // flags 同理：又发一条指令，刚比较出来的条件码就不再成立（例外只有一种：
@@ -949,6 +1174,14 @@ impl Codegen {
         let mut fold_holder: Option<Insn> = None;
         if let Some(folded) = self.fold_addr_add_into_load(insn) {
             fold_holder = Some(folded);
+        }
+        // 位移折叠之后，上一条可能变成 `mov base,scratch`（`fold_addr_add_into_load`
+        // 回撤 `add` 时把 `peep_prev` 恢复成 `peep_last`）；再吃一次基址搬运。
+        {
+            let cur = fold_holder.as_ref().unwrap_or(insn);
+            if let Some(folded) = self.fold_copy_base_into_load(cur) {
+                fold_holder = Some(folded);
+            }
         }
         let insn: &Insn = fold_holder.as_ref().unwrap_or(insn);
         let bo_rules = if self.volatile_slots_overflow {
@@ -1138,6 +1371,7 @@ impl Codegen {
                     self.insn_records.pop();
                     self.eval_holding = None;
                     self.peep_last = None;
+                    self.peep_prev = None;
                     if std::env::var_os("DCC_PEEP_TRACE").is_some() {
                         eprintln!("[peep] drop dead mov-imm @{pc:x}");
                     }
@@ -1181,12 +1415,18 @@ impl Codegen {
                             self.observe_block(insn);
                             return true;
                         }
+                        // 不冗余：把「上一条」放回去。成功路径要从它同时得到
+                        // `peep_prev`（两级回撤用），不能在这里丢掉。
+                        self.peep_last = Some(last);
                     }
                 }
                 // 在发射前记下 pc, 发射后把 (pc, insn) 追加进 insn_records.
                 // 这张表是 -S 渲染器 (build_asm_output_v2) 的唯一真源, 不再走 disasm.
                 // 不改变发射字节 —— 只是多写一份 (pc, insn) 到 Vec, 对 .text 段零影响.
                 let pc = self.code.len() as u64;
+                // 本条之前的「上一条已发指令」。必须在 `emit_bytes` 之前取走 ——
+                // 那个出口按纪律清空窥孔窗口，而 `peep_prev` 要的正是被清掉的那一条。
+                let prev_peep = self.peep_last.take();
                 // 这里不得在本条字节之前插任何东西：段前缀（`Insn::seg_prefix` 那一族）是
                 // 单独一条 1 字节指令，在它与其那条访问之间插字节，前缀就会去修饰插入的那条，
                 // 而真正的访问失去段重叠。区内家因此做成零插入（见 `region.rs` 头部）。
@@ -1232,6 +1472,7 @@ impl Codegen {
                 }
                 self.note_rsp_ledger(&rec.op, rec.gas_text.as_deref());
                 self.insn_records.push((pc, rec));
+                self.peep_prev = prev_peep;
                 self.peep_last = Some(PeepLast {
                     kind,
                     bytes,
@@ -1244,6 +1485,7 @@ impl Codegen {
             },
             None => {
                 self.peep_last = None;
+                self.peep_prev = None;
                 false
             },
         }
@@ -1351,6 +1593,7 @@ impl Codegen {
         // 标签是控制流的汇合点：它之前的「上一条指令」可能从别处跳进来，
         // 也可能就是某个前向跳转的落点，不能再当作窥孔的左邻。
         self.peep_last = None;
+        self.peep_prev = None;
         // 标签汇合（`R_LABELJOIN`）的判据：「L 有几条入边」在本函数**发射之前**就能定完
         // （`frame_guard::jump_edges`），所以「L 的前驱集是否已经看全」不是事后推而是先验
         // 结论。已看全的标签上，事实按取交保留；完全没人跳的标签上，事实照旧全留。

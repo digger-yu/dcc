@@ -202,6 +202,10 @@ pub struct Codegen {
     /// 不做活性分析。任何 `emit`（裸字节）、标签定义或函数边界都必须把它清空 ——
     /// 「上一条」一旦跨过控制流汇合点，结论就不再成立。
     pub(crate) peep_last: Option<crate::codegen::x86_64::instructions::PeepLast>,
+    /// 「上一条已发指令的**前一条**」：只服务于「`mov base,dst` + 自反装载」
+    /// 的两级回撤（见 `instructions.rs::fold_copy_base_into_load`）。失效点与
+    /// `peep_last` 完全相同 —— 任何裸字节 / 标签 / 函数边界都会把它一起清空。
+    pub(crate) peep_prev: Option<crate::codegen::x86_64::instructions::PeepLast>,
     /// 「最后一条已发字节就是这条无条件跳转」（见 `instructions.rs::TailJmp`）。
     ///
     /// 唯一用途：`label(L)` 到来时若这条跳转的目标正是 `L`，整条削掉 —— 那是
@@ -1352,6 +1356,7 @@ impl Codegen {
             local_scope_names: std::collections::HashSet::new(),
             eval_holding: None,
             peep_last: None,
+            peep_prev: None,
             tail_jmp: None,
             cmp_flags_token: false,
             value_is_dead: false,
@@ -3985,11 +3990,13 @@ mod tests {
         // （规则 1），下面两条等式就变成空跑的相等。
         cg.code.clear();
         cg.peep_last = None;
+        cg.peep_prev = None;
         cg.block_state.reset();
         cg.mov_from_stack(0, "v");
         let read_spill = cg.code.clone();
         cg.code.clear();
         cg.peep_last = None;
+        cg.peep_prev = None;
         cg.block_state.reset();
         cg.mov_to_stack(0, "v");
         let write_spill = cg.code.clone();
@@ -3999,11 +4006,13 @@ mod tests {
             .insert(crate::symbol::Sym::intern("v"), (Location::Stack(want), Type::Long));
         cg.code.clear();
         cg.peep_last = None;
+        cg.peep_prev = None;
         cg.block_state.reset();
         cg.mov_from_stack(0, "v");
         let read_stack = cg.code.clone();
         cg.code.clear();
         cg.peep_last = None;
+        cg.peep_prev = None;
         cg.block_state.reset();
         cg.mov_to_stack(0, "v");
         let write_stack = cg.code.clone();

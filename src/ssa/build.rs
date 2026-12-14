@@ -3442,7 +3442,19 @@ fn build_ssa_once(
         crate::pass_probe::count_build(&f.name.name);
     }
     let body = f.body.as_ref()?;
-    if !is_structured(body) {
+    // analysis-only 通道（不重建、只回填寄存器家）可以接受语句位置的 `switch`：
+    // 家是**按基名独占**的（`shared_slots == false`），绑定的正确性只要求「同一个
+    // 变量的所有读写都走同一个号」，不依赖 IR 的逐点活性。`lower_switch` 已经
+    // 把 case 建成 `SwitchTable` 并维护 `break` 栈；真正的 fallthrough / prelude
+    // 在 IR 里并不精确，但那只影响候选的活性精度（少绑一个，不会绑错）。
+    // 重建通道仍然整函数拒收（`structured_reject` 的 Switch 臂原样保留）。
+    let switch_analysis = analysis_only
+        && std::env::var("DCC_SSA_SWITCH_ANALYSIS").as_deref() != Ok("0")
+        && matches!(
+            crate::ssa::structure::structured_reject(body).as_deref(),
+            Some(why) if why.starts_with("switch")
+        );
+    if !is_structured(body) && !switch_analysis {
         if std::env::var("DCC_SSA_BAIL").is_ok() {
             let why = crate::ssa::structure::structured_reject(body)
                 .unwrap_or_else(|| "未列举形态".to_string());
@@ -3552,9 +3564,25 @@ fn build_ssa_once(
     // 一个定义」近似补出口 phi，避免两套答案打架。analysis-only / 回滚档保留
     // 旧的出口 phi 逻辑。
     let builder_joined_exits = join_phi_enabled() && !analysis_only;
-    insert_loop_phis(&mut func, !builder_joined_exits, !analysis_only && join_phi_enabled());
-    // Insert phi nodes at label BBs for goto targets
-    insert_label_phis(&mut func, &builder.label_bbs, &builder.label_var_snapshots);
+    // analysis-only + switch 通道**不插 phi**。
+    //
+    // 这条通道不重建、不共用号（`shared_slots == false`），家是按基名独占的：绑定
+    // 的正确性只要求「同一变量的所有 AST 读写走同一个号」，不需要逐点活性闭合。
+    // 而 `insert_loop_phis` / `insert_label_phis` 在解释器主循环这种「巨型 switch
+    // + 大量 goto」的函数上是建 IR 的绝对大头（`sqlite3VdbeExec` 实测 7.5 s，
+    // 占整个编译的 40%+）：每条回边跑一遍 `find_loop_body` + `rename_uses_in`，
+    // 每个 label 再按变量快照补一轮。跳过之后同一函数建 IR 从 ~8 s 降到 <1 s。
+    //
+    // 只对**本轮新放行的 switch 函数**生效；其它 goto/label 函数保持原样，
+    // 产物逐字节不变。`DCC_ANALYSIS_PHIS=1` 强制保留（A/B 与定位）。
+    let skip_analysis_phis = analysis_only
+        && switch_analysis
+        && std::env::var("DCC_ANALYSIS_PHIS").as_deref() != Ok("1");
+    if !skip_analysis_phis {
+        insert_loop_phis(&mut func, !builder_joined_exits, !analysis_only && join_phi_enabled());
+        // Insert phi nodes at label BBs for goto targets
+        insert_label_phis(&mut func, &builder.label_bbs, &builder.label_var_snapshots);
+    }
     // `goto *expr` 的边放在 phi 插入**之后**接：目标集合是全部 label BB，
     // 若在 phi 插入前接上，解释器主循环会得到 85×85 条两两互达的边，`is_back_edge`
     // 会把其中绝大多数判成回边，`insert_loop_phis` 于是对每条回边跑一遍

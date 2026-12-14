@@ -10,8 +10,7 @@ mov %rbx,%rax
 mov %rax,-0x40(%r13)
 mov (%rax),%eax
 mov %rax,-0x48(%r13)
-mov %rbx,%rax
-mov (%rax),%eax
+mov (%rbx),%eax
 and $0x3,%rax
 movabs $0xfffffffc,%r8
 and %r8d,%eax
