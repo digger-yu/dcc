@@ -15,7 +15,99 @@ use crate::codegen::x86_64::opcode::{
 
 use crate::diagnostics::Span;
 
+/// `DCC_INCDEC_RMW=0` 关闭死值 `++/--` 的帧/家 RMW 折叠（A/B 与回退用）。
+fn incdec_rmw_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_INCDEC_RMW")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
+}
+
 impl super::super::super::Codegen {
+    /// `++`/`--` 的**结果没人要**时，直接对家做一次 ALU，不再「读 → 加 → 写」。
+    ///
+    /// 三条等价性（逐条都能落到机器码上）：
+    ///   * 栈/溢出槽（4/8 字节整型、枚举、指针）：原形态是
+    ///     `mov 槽→rax; add rax,step; mov rax→槽`，与 `add[lq] $step, 槽` 的
+    ///     内存终值逐位相同，标志位在 C 里不可观察（与 `try_frame_rmw` 同一口径）；
+    ///   * 8 字节寄存器家：原形态先 `mov 家→rax` 再 `add 家`，死值路径上那次
+    ///     搬运没有读者；直接 `add[lq] $step, 家` 即可；
+    ///   * 4 字节寄存器家：`addl $step, %e家` 写低 32 位并清零高 32 位 ——
+    ///     这正是 `mov_from_stack`/`mov_to_stack` 约定的规范形态（见
+    ///     `var_access_shape` 的注释），后续读仍是 `movsxd`/`mov` 口径。
+    ///
+    /// 指针的 step 在调用方已按元素大小缩放；`volatile`/`atomic`/`upvar`/`VLA`/
+    /// 全局/聚合一律不收（各有自己的交付契约）。
+    fn try_frame_incdec(&mut self, name: &str, ty: &Type, is_inc: bool, dead: bool) -> bool {
+        if !dead || self.trapv || !incdec_rmw_enabled() {
+            return false;
+        }
+        if !(ty.is_int() || ty.is_ptr() || matches!(ty, Type::Enum(..))) {
+            return false;
+        }
+        if matches!(ty, Type::Bool | Type::Atomic(_))
+            || self.is_global_not_local(name)
+            || self.volatile_locals.contains_key(name)
+            || self.upvar_offsets.contains_key(name)
+            || self.vla_offsets.contains_key(name)
+            || crate::ast::type_has_volatile(ty)
+        {
+            return false;
+        }
+        let (sz, _, _, is_struct) = self.var_access_shape(name);
+        if is_struct || !matches!(sz, 4 | 8) {
+            return false;
+        }
+        let step = if ty.is_ptr() {
+            match ty {
+                Type::Ptr(inner) => (inner.size() as i64).max(1),
+                _ => 1,
+            }
+        } else {
+            1
+        };
+        // 立即数只收 i8 内的 `±step`（正是 ++/-- 的步长；指针步长也常见）。
+        if !(-128..=127).contains(&step) {
+            return false;
+        }
+        let width = if sz == 4 { Width::B32 } else { Width::B64 };
+        let alu = if is_inc { AluOp::Add } else { AluOp::Sub };
+        let imm = step;
+        let dst = match self.home_for(name) {
+            crate::location::Location::Reg(r) if r.bank == crate::location::RegBank::Gp => {
+                OpcodeOperand::Reg(r.n, width)
+            },
+            crate::location::Location::Stack(off) => OpcodeOperand::Mem(
+                crate::codegen::x86_64::opcode::MemOperand::bp_disp(13, off as i32),
+            ),
+            crate::location::Location::Spill(slot) => {
+                let off = self.frame_layout.spill_off(slot);
+                OpcodeOperand::Mem(crate::codegen::x86_64::opcode::MemOperand::bp_disp(
+                    13, off as i32,
+                ))
+            },
+            _ => return false,
+        };
+        if let OpcodeOperand::Mem(m) = &dst {
+            if m.index.is_some() || m.seg.is_some() {
+                return false;
+            }
+        }
+        let insn = Insn::new(
+            X86_64Opcode::AluRm {
+                op: alu,
+                width,
+                dst,
+                src: OpcodeOperand::Imm(imm),
+            },
+            &[],
+        );
+        self.emit_insn(&insn);
+        true
+    }
+
     /// 发射增量/减量表达式代码 (pre/post ++/-- for integer, float, pointer, member access)
     ///
     /// `dead`：本次求值的结果没人要（`Stmt::Expr` 语句与 `for` 的 step 是仅有的两个
@@ -266,6 +358,9 @@ impl super::super::super::Codegen {
                 //
                 // 只认 8 字节：4 字节及以下的值在家里的规范形态要求写回时按声明宽度
                 // 截断（`mov_to_stack` 的那一步），直接 add 会让家里的高位溢出。
+                if self.try_frame_incdec(&name.name, &inner_ty, is_inc, dead) {
+                    return;
+                }
                 if inner_ty.size() == 8 {
                     let hr = match self.home_for(&name.name) {
                         crate::location::Location::Reg(r) => r.n,
@@ -297,6 +392,9 @@ impl super::super::super::Codegen {
                 // 栈槽（或 spill 槽）：坐标走单一读入口 `stack_home_off`，而不是 `var_offset`。
                 // 两者对「没有家的名字」完全同值（`home_for` 回退就是 `var_offset`），所以
                 // 本行不是行为变更；区别只在于 `Spill` 家现在能被正确翻译。
+                if self.try_frame_incdec(&name.name, &inner_ty, is_inc, dead) {
+                    return;
+                }
                 let off = self.stack_home_off(&name.name);
                 let ty_sz = inner_ty.size().max(1);
                 // 读数必须走单一读入口 `mov_from_stack`（按**声明类型**取宽度与符号性）。

@@ -52,11 +52,8 @@ comisd %xmm1,%xmm0
 seta %al
 movzbq %al,%rax
 test %eax,%eax
-je <main>
-jmp <main>
-mov %ebx,%eax
-add $0x1,%rax
-mov %eax,%ebx
+jne <main>
+add $0x1,%ebx
 jmp <main>
 lea -0x20(%r13),%rsi
 mov $0x1,%edi

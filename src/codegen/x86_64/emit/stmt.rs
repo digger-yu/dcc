@@ -140,6 +140,36 @@ fn dead_const_stmt_ok() -> bool {
     })
 }
 
+/// `if (c) goto L;`（无 else）可直发条件跳转的判据；返回目标标号的汇编名。
+///
+/// 只认**裸 Goto**：块或带标签的体一律回原路，因为 `then` 可能被其它 goto 进入，
+/// 也可能带 VLA/alloca 的栈恢复。这两项由 `Stmt::Goto` 臂负责，这里一旦跳过就必须
+/// 确认它们在本函数里是空操作。
+///
+/// VLA 那一项必须按 `cur_func_has_vla` 判，而不是只看 `cur_func_has_alloca`：
+/// 前者是「函数里有变长数组声明」，`emit_vla_restore` 只认它；后者只表示调过
+/// `alloca()`，与跳转前的 `lea 帧底,%rsp` 无关。两个标记混用会让
+/// `int x[n]; ... goto lab;` 丢掉动态栈恢复 —— 回跳循环每次泄漏一帧
+/// （gcc.c-torture 的 `20040811-1.c` / `vla-dealloc-1.c` 直接段错误）。
+fn if_goto_target_impl(cg: &Codegen, else_: Option<&Stmt>, then_: &Stmt) -> Option<String> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| {
+        std::env::var("DCC_IFGOTO")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    }) {
+        return None;
+    }
+    if else_.is_some() || cg.cur_func_has_vla || cg.cur_func_has_alloca || cg.current_func_is_nested
+    {
+        return None;
+    }
+    match then_ {
+        Stmt::Goto { target, .. } => Some(cg.c_label_to_asm(&target.name)),
+        _ => None,
+    }
+}
+
 impl Codegen {
     /// 这条表达式语句是不是「算完也没人看、算的过程也不碰世界」的常量？
     ///
@@ -1219,6 +1249,18 @@ impl Codegen {
                             self.gen_stmt_scoped(el);
                         }
                     }
+                } else if let Some(lbl) = if_goto_target_impl(self, else_.as_deref(), then_) {
+                    // `if (c) goto L;` 且无 else：直接发 `j<c> L`。
+                    //
+                    // 旧形态是「逆条件跳过一个无条件跳」：`j!c .Lskip; jmp L; .Lskip:`。
+                    // 这条无条件跳既是热路径上的静态字节，也是一次**总是 taken** 的
+                    // 分支 —— switch 跳表的界检（`if (idx > n-1) goto 默认臂;`）就在
+                    // 每个派发步上付它一次（sqlite3VdbeExec 83.36 M 次/轮）。
+                    // 收紧判据三条：then 必须是一条裸 Goto（不含标签，否则别的 goto
+                    // 会跳进它）、函数无 VLA/alloca 且非嵌套函数 —— Goto 臂的
+                    // `emit_vla_restore` 与非局部跳转的静态链恢复因此在原路之外
+                    // 不会丢。目标标签仍走 `c_label_to_asm`，命名空间不变。
+                    self.gen_cond_jump_to(cond, &lbl, true);
                 } else {
                     let le = self.fresh_label();
                     let lend = self.fresh_label();

@@ -1070,7 +1070,8 @@ SQLite `-O2` 同批读数：
 而 `RELOAD_LIVE` 的热点集中在 `sqlite3VdbeExec` 的**间接跳转派发环**上，前向数据流
 无法枚举其目标集；RMW 机器三连里 99% 的结果寄存器并非下一条立即覆盖，不能像
 `add [mem],imm` 那样无条件删寄存器写（试做过一版，3 个站点就触发 `sqlite3_stricmp`
-错值，已回退）。这两类属于 L2 的派发感知分配/指令选择。
+错值，已回退）。这两类属于 L2 的派发感知分配/指令选择；其中**结果寄存器已死**的
+RMW 已由 §2.17.1 收掉（活的那条仍留给 L3 的分配）。
 
 门禁：`cargo test --release` 全绿；`make opt-eq` 0 OPT-DIFF；`check_fixtures`；
 `check_asm_text_parity`；`make rex-hygiene`；`scripts/bootstrap.sh` 全段通过。
@@ -1078,6 +1079,94 @@ SQLite `-O2` 同批读数：
 新增 `tests/integration/c_asm.rs::l1_drops_whole_function_dead_frame_stores`；
 `opt.rs::const_evaluable_shift_count_does_not_spill_the_base` 显式 `DCC_L1=0` 以继续量
 发射点本身。
+
+### 2.17 L2：死值 RMW 与派发选择（2026-12-14）
+
+L1 之后剩下的帧流量分成两类：块内还能判定的「值没人要」形态，和必须重建 IR 才能
+分配的形态。本层只吃前者，两片都落在 §2.8 归因的热点上：
+
+1. `nVmStep++` / `p->pc++` 这类**结果没人要**的自增自减仍是
+   `mov 槽→rax; add rax,n; mov rax→槽`。`Assign` 的复合赋值早有 `try_frame_rmw`，
+   但 `Expr::PostInc/PreInc` 走 `gen_inc_dec` 独立路径；`dead` 只用来省 `push/pop`，
+   没把「读-改-写」折成内存目标 ALU。VdbeExec 的每步 `nVmStep++` 就是这里最热的站点
+   （§2.8 在同一负载上记到 83.36 M 次/轮）。
+2. switch 跳表的界检被发成「逆条件跳过一条无条件跳」：
+   `cmp $n-1,%rax; jbe Lskip; jmp 默认臂; Lskip: mov idx槽→rcx; jmp *表(,rcx,8)`。
+   每个派发步多付一条**总是 taken** 的 `jmp`；`Lskip` 还切断 blockopt 的槽事实，
+   使紧接的下标装载无法用刚才那个号前递。
+
+#### 2.17.1 死值 `++/--` 折成内存目标 ALU
+
+`emit/expr/increment.rs::try_frame_incdec`。判据收在同一处，命中即发一条
+`add[lq] $step, 目标` / `sub[lq] $step, 目标`：
+
+- 只收 `dead`（`Stmt::Expr` 与 `for` step 两个入口）且 `!trapv`；int/枚举/指针，
+  4/8 字节；指针步长在调用方已按元素大小缩放，且落在 i8 内；
+- `Bool`/`Atomic`/`volatile`/全局/upvar/VLA/聚合一律不收：它们各有自己的交付契约
+  （归一化、内存序、名空间、栈恢复）；
+- 目标是 `Stack`/`Spill`（`%r13+disp`）或 `Reg(Gp)` 家；显式拒绝带 index/seg 的
+  内存操作数，不做完整寻址模式。
+
+等价性：栈槽/溢出槽的终值与原「mov;add;mov」逐位相同，且 `dead` 保证没有读者；
+C 里标志位不跨语句可观察。32 位目标发 `addl/subl`（目的即清高 32 位），正是
+`mov_from_stack`/`mov_to_stack` 约定的规范形态，后续按声明宽度的读不受影响。
+**结果仍活**的 `++/--` 不在此列：旧值要交付，寄存器写有读者。
+
+#### 2.17.2 `if (c) goto L;` 直发条件跳转
+
+`emit/stmt.rs::if_goto_target_impl` + `Stmt::If` 非恒定条件分支。旧形态是
+`j!c Lskip; jmp L; Lskip:`，新形态是 `j<c> L`。判据三条：无 else、then 是**裸
+`Stmt::Goto`**（块或含标签的体可能被别的 goto 进入）、函数无 VLA/alloca 且非嵌套
+函数 —— `Stmt::Goto` 臂的 `emit_vla_restore` 与非局部跳转的静态链恢复因此不会丢。
+VLA 一项必须看 `cur_func_has_vla`：`emit_vla_restore` 只认这个标记，
+`cur_func_has_alloca` 只表示调用过 `alloca()`；两者混用会丢掉
+`int x[n]; … goto lab;` 跳转前的 `lea 帧底,%rsp`（gcc.c-torture 的
+`20040811-1.c` / `vla-dealloc-1.c` 回跳循环泄漏栈至段错误，已由门禁拦下）。
+目标标号仍走 `c_label_to_asm`，命名空间不变。
+
+去掉 `Lskip` 后，跳表下标装载与刚才的存槽落在同一段直线代码里，blockopt 的
+`R_LOADSLOT` 事实得以存活。VdbeExec 的派发前缀因此从 8 条降到 6 条：
+
+```
+movzbq (%rbx),%rax          movzbq (%rbx),%rax
+mov %al,-672(%r13)          mov %al,-672(%r13)
+mov %rax,-680(%r13)         mov %rax,-680(%r13)
+cmp $185,%rax               cmp $185,%rax
+jbe .Lskip                  ja  __swd          ; 条件为真才跳（不再经中转）
+jmp __swd               →   movq %rax,%rcx     ; 槽装载前递成寄存器搬运
+.Lskip: mov -680(%r13),%rcx
+jmp *(%rbp,%rcx,8)          jmp *(%rbp,%rcx,8)
+```
+
+#### 读数（SQLite `-O2`，同批配对）
+
+| 指标 | L1（`3df95160`） | L2 | 变化 |
+|---|---:|---:|---:|
+| 静态指令数（`objdump -d --no-show-raw-insn`） | 383 721 | **381 246** | −2 475（−0.65%） |
+| `.text` 段大小 | 1 669 999 B | **1 657 255 B** | −12 744 B（−0.76%） |
+| 动态 Ir（`--testset main`，callgrind 总 refs） | 38 329 495 743 | **37 805 566 078** | **−523 929 665（−1.37%）** |
+| `sqlite3VdbeExec` 静态指令 | 11 786 | **11 570** | −216（−1.8%） |
+| `sqlite3VdbeExec` 自身 Ir（annotate） | 9 818 438 091 | **9 484 211 808** | −334 226 283（−3.4%） |
+| 墙钟中位数（5 轮交错，`--verify --testset main`） | 2 785 ms | **2 769 ms** | −0.6%（4/5 同向，噪声内） |
+| `--verify` 哈希（`-c` 与 `-S` 重汇编） | `23674002 573a…` | 同左 | 一致 |
+
+L1 列是本批重测（`--testset main` 的 Ir 与 §2.16 的 38 328 721 327 差 0.002%，
+callgrind/环境噪声）；静态与 `.text` 与 §2.16 逐字节同值。
+
+形态计数：整份 `sqlite3.s` 的「立即数到帧槽 ALU」326 → **1 211**、「立即数到寄存器
+ALU」95 → **218**（约 1 000 个折叠站点，每站省两条）；`dead_value_scan.sh slots`
+在 VdbeExec 里的 `RMW` 候选 42 → **3**，`RELOAD_LIVE` 动态权重 17.2 M。
+
+回退：`DCC_INCDEC_RMW=0`、`DCC_IFGOTO=0`。两者同时关闭时，`sqlite3.o` 与 L1 对象
+**逐字节相同**（已验证），可整对象 A/B；默认开启。两块都没有新增编译期 pass，
+`-c` 时间与 L1 同一量级。
+
+门禁：`cargo test --release` 全绿；`make opt-eq` 0 OPT-DIFF；`check_fixtures`；
+`check_asm_text_parity`（4 条既有 GAS alias WARN，无 FAIL）；`make rex-hygiene` 0；
+`scripts/bootstrap.sh` 8/8。快照改动只有三处语义等价形态：`loop-8`（`je`+`jmp`
+合成 `jne`，`mov/add/mov` 合成 `add`）、`o0_basic`、`va_arg_simple`（`addl` 折叠与
+对齐 `<nop padding>`）；`g10_string_const.sha256` 因 `while (s[n]) n++;` 的折叠
+重录（`.text` 仅这三类变化）。
 
 ### 已排除的方向（有实测证据，不要重走）
 
@@ -1305,13 +1394,15 @@ SQLite `--verify` 的**运行结果哈希**与 gcc 一致
   做跨块槽前递。上界中能落地的整函数死槽吃掉 **3 149 条 / −282 M Ir（−0.73%）**，
   `.text` −0.89%；间接派发热环与结果寄存器仍活的 RMW 留给 L2。
 
-**L2 分配与指令选择（预期 >5%）**
+**L2 分配与指令选择（第一刀已落地，§2.17）**
 
-- 全局寄存器分配 + 目标感知的指令选择：吃 11.25 G 帧流量和 `%rax` 物化。
-  本层已量到的窄切片（RMW、前递、死存储）单项都 ≤1.4%，继续在块内找判据
-  是边际递减。
-- Dispatch 族可重建 IR（间接跳转表 / 派发感知分配）：`luaV_execute` 与
-  `sqlite3VdbeExec` 两个 2× 热核都卡在 `analysis-only`。
+- 块内可判定的两片已收：死值 `++/--` 折成内存目标 ALU、`if (c) goto L` 直发条件
+  跳转（并让跳表下标装载重新可前递）。sqlite `.text` −12.7 KB、静态 −2 475、
+  Ir −524 M（−1.37%），VdbeExec 自身 −3.4%。这确认块内判据仍有约 1.4% 的余量，
+  但也到此为止。
+- 全局寄存器分配 + 目标感知的指令选择：吃 11.25 G 帧流量和 `%rax` 物化。两个 2×
+  热核（`luaV_execute`/`sqlite3VdbeExec`）仍卡在 `analysis-only`，必须先给含
+  goto/间接跳转的函数建可分配的 IR，块内窥孔到不了这里 ⇒ 归入下一层（L3）。
 
 **不做**（已有实测否决）：扩寄存器池（活性化只省 12% 的新增流量）、
 memset 内联、继续加窥孔规则、函数克隆。
@@ -1322,7 +1413,7 @@ memset 内联、继续加窥孔规则、函数克隆。
 `.text` 与链接产物分别记；正确性以 `--verify` 哈希 + `make test` +
 `make opt-eq` 为门。
 
-## 7. 阶段进展看板（L0 / L1 / L2）
+## 7. 阶段进展看板（L0 / L1 / L2 / L3）
 
 > 每次收尾更新本表；「状态」只认产物或门禁读数，不认计划。
 
@@ -1351,10 +1442,24 @@ memset 内联、继续加窥孔规则、函数克隆。
 
 | 项 | 状态 | 说明 |
 |---|---|---|
-| 全局寄存器分配 / 目标感知指令选择 | **未开始** | 吃 11.25 G 帧流量；本层窄切片单项 ≤1.4% |
-| Dispatch 族可重建 IR | **未开始** | `luaV_execute` / `sqlite3VdbeExec` 两个 2× 热核卡在 analysis-only |
+| 死值 `++/--` 的帧/家 RMW 折叠 | **完成** | `try_frame_incdec`；约 1 000 站点，VdbeExec RMW 候选 42→3；§2.17.1 |
+| `if (c) goto L` 直发条件跳转 + 下标前递 | **完成** | `if_goto_target_impl`；派发前缀 8→6 条；§2.17.2 |
+| 整层读数 | **完成** | `.text` −12 744 B、静态 −2 475、Ir −524 M（−1.37%）；§2.17 |
+| 回退开关 | **`DCC_INCDEC_RMW=0` / `DCC_IFGOTO=0`** | 同时关闭时 `sqlite3.o` 与 L1 逐字节相同 |
+| 全局寄存器分配 / 目标感知指令选择 | **下一层（L3）** | 吃 11.25 G 帧流量；需先给非结构化派发函数建 IR |
+| Dispatch 族可重建 IR | **下一层（L3）** | `luaV_execute` / `sqlite3VdbeExec` 两个 2× 热核卡在 analysis-only |
+
+### L3 分配（未开始，L2 的剩余项并入）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| 非结构化派发函数的可分配 IR | **未开始** | 目标集识别 + `MAX_SSA_BLOCKS`（VdbeExec 2 417 > 2 048）；`build_from_func` 严格通道 |
+| 全局寄存器分配 / 目标感知指令选择 | **未开始** | 入口同 L2 剩余项：11.25 G 帧流量、`%rax` 物化 |
 
 ### 下一批动作（按序）
 
-1. 开 L2：先做 `sqlite3VdbeExec`/`luaV_execute` 的间接派发目标集识别（跳转表/符号边）
-   与结果寄存器仍活的 RMW 折叠；再进全局寄存器分配/目标感知指令选择。
+1. 开 L3：`sqlite3VdbeExec`/`luaV_execute` 的间接派发目标集识别（跳转表 / 符号边），
+   把 `build_from_func` 的严格通道扩到「有标签但无跨块间接入口」的函数；放行后先量
+   `MAX_SSA_BLOCKS`（VdbeExec 2 417 块 > 2 048）与派发环的分配质量，再谈全局分配。
+2. 结果寄存器仍活的 `++/--`/RMW：需要旧值保留 + 新值复用，属于分配问题，不重复做
+   块内窥孔；等 L3 的 IR 落地后再处理。
