@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{BinOp, Expr, InitItem};
+use crate::ast::{BinOp, Expr, InitItem, Type};
 
 use crate::ssa::expr_rebuild::{
     collect_op_uses, collect_op_uses_op, inst_to_expr_resolved, op_count_in_kind, op_count_in_op,
@@ -258,6 +258,55 @@ fn addr_fold_enabled() -> bool {
             .map(|v| v.trim() != "0")
             .unwrap_or(true)
     })
+}
+
+/// `MemberAddr` 的结果只被**紧邻**的成员读消费时的折叠窗口。
+///
+/// 与 [`addr_temp_folds_at_sole_memop`] 同一条判据，只把生产者放宽到 `MemberAddr`、
+/// 消费方限定为 `MemberLoad`：成员读的发射顺序是**先读基址**
+/// （`gen_expr_member_rvalue` 第一步就是 `gen_expr(expr, dst)`），
+/// 所以内联后重建出的 `(&(base).f)->g` 与「先落槽再读槽」逐位等价。
+///
+/// 排除 **数组成员**（`MemberAddr.ty` 是 `Array`）：`dp->a->z` 里的 `dp->a` 要先做
+/// 数组退化，内联会把退化点搬走 —— 实测 `arrow_on_array_member` 的 `arrow2`
+/// 算成 `z=600000011`（应为 `700000013`）。成员写（`MemberStore`）也不收：
+/// 它不保证先读地址，实测把这条放宽会段错误。
+fn member_addr_folds_at_sole_memberop(
+    func: &Function,
+    ssa_name: &str,
+    def_bb: &str,
+    def_idx: usize,
+    kind: &InstKind,
+) -> bool {
+    let InstKind::MemberAddr { obj, ty, .. } = kind else {
+        return false;
+    };
+    if matches!(ty, Type::Array(..)) {
+        return false;
+    }
+    if let Operand::Var(v) = obj {
+        if is_synthetic_temp_base(func, &v.base) {
+            return false;
+        }
+    }
+    if read_by_phi(func, ssa_name) {
+        return false;
+    }
+    let Some((u_bb, u_pos)) = find_use_site(func, ssa_name) else {
+        return false;
+    };
+    if u_bb != def_bb || u_pos != def_idx + 1 {
+        return false;
+    }
+    let Some(next) = func.blocks.get(def_bb).and_then(|b| b.insts.get(u_pos)) else {
+        return false;
+    };
+    match &next.kind {
+        InstKind::MemberLoad {
+            obj, is_volatile, ..
+        } => !*is_volatile && matches!(obj, Operand::Var(v) if v.name() == ssa_name),
+        _ => false,
+    }
 }
 
 /// 地址临时值就地内联的**唯一豁免窗口**（真正的折叠动作在
@@ -514,6 +563,7 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
             // （`asm_mem_operand_addr`）。
             let addr_operand_pinned = is_addr_producer(&inst.kind)
                 && !addr_temp_folds_at_sole_memop(func, &ssa_name, bb_name, idx, &inst.kind)
+                && !member_addr_folds_at_sole_memberop(func, &ssa_name, bb_name, idx, &inst.kind)
                 && !asm_mem_operand_addr(func, &ssa_name);
             let mut chain: Option<ExpandedTemp> = None;
             let mut inlineable = is_temp

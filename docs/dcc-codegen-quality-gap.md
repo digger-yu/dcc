@@ -847,6 +847,155 @@ dcc -O2 -S sqlite3.c -o /tmp/s.sql && gcc -c /tmp/s.sql   # 一堆 Error
 **阅读用**，不能当「可再汇编的等价产物」；要改就得补常量池标号 +
 `lock` 前缀的原子文本，那是独立一项。
 
+### 2.11 P2 第一块砖：机器层活性（只统计，2026-12-14）
+
+`scripts/block_liveness_scan.py`：反汇编 → 基本块 → `USE/DEF` → 逆向不动点求
+`LIVE_IN/LIVE_OUT`，然后回答三个「值是否还活着」的问题。它只读产物，不改编译。
+
+**建模上踩过两个坑，都是抽样看反汇编才发现的**（读数因此差近 100 倍）：
+
+1. 不能把 `rbx/r12-r15` 在尾声的恢复装载算成「死」—— 那是被调方的 ABI 义务；
+2. `call` 必须把实参寄存器（`rdi/rsi/rdx/rcx/r8/r9/rax`）算成**隐式读**，
+   否则「下一个调用的实参准备」会被整批误判成死值。
+
+修正后（SQLite `-testset main` 剖面，当前树）：
+
+| 问题 | 静态条数 | 动态 Ir | 占 dcc 总 Ir |
+|---|---:|---:|---:|
+| 调用后的帧槽装载，目的号在该点已死 | 55 | 1.33 M | 0.003% |
+| 块内 `push/pop` 配对，`pop` 的目的号已死 | 804（共 5 326） | 24.7 M | 0.06% |
+| 整函数内**从未被装载过**的帧槽，其每条存槽 | 3 878 | **342.6 M** | **0.88%** |
+
+最后一行是三类里最大的，而且性质不同：前两类是「值被恢复但没人用」，
+第三类是**值被写进槽之后再也没人读**。抽样确认过形态，例如：
+
+```text
+sqlite3BtreeIndexMoveto: mov QWORD PTR [r13-0x30],r8     ; 28.7 M 次，函数内无任何 [r13-0x30] 装载
+btreeParseCell:          mov QWORD PTR [r13-0x48],rax    ; 14.4 M 次，下一条就是 movzx rax,[rax] 直接用寄存器
+```
+
+（判据排除两类误报：函数里出现过 `lea reg,[r13+…]` 就整函数放弃——取过地址后
+调用可能经指针读写；`rsp` 相对槽不算——可能是出参区，被调方读。
+槽按精确 `(base,disp)` 匹配，更宽的装载覆盖相邻槽这类情形会误报，抽样未发现。）
+
+**对原计划的影响：`persist_ext_homes` 的活性化不值得做。** 用
+`DCC_EXT_POOL=r8,r9,rsi,rdi` 编译同一份源码做对照：
+
+| 指标 | 默认 | 扩池 |
+|---|---:|---:|
+| `.text` | 1 692 095 B | 1 741 623 B（+2.9%） |
+| 调用后 `r8` 恢复装载（静态） | 1 278 | 6 143 |
+| 其中目的号已死 | 16 | 603（新增部分里 **12%**） |
+
+也就是说活性化最多省掉扩池新增流量的 12%，而扩池本身已经用 +2.9% 代码和更差的运行时
+否掉过一次（§「已排除的方向」）。**这一项按实测否决，不再实现。**
+
+### 2.12 SSA 层死存储：一次尝试与它的否决条件（2026-12-14）
+
+§2.11 把「整函数内从未被装载过的帧槽」定为最大的干净类别（342.6 M）。
+先定位它们是谁：给 `store_stack` 临时加 `#[track_caller]` 打印（已撤），
+得到落槽写来自 `mov_to_stack`，变量名是 **`_tsubaddr_1`** —— SSA 侧
+`build.rs` 生成的「成员地址」合成临时量。IR 形状（`DCC_SSA_DUMP` 临时打印，已撤）：
+
+```text
+_tsubaddr_1 = MemberAddr { obj: p, field: "info", is_arrow: true }
+_tmem_2     = MemberLoad { obj: _tsubaddr_1, field: "nSize", is_arrow: true }
+ret _tmem_2
+```
+
+`_tsubaddr_1` 只有**一个**使用点，且就是紧邻的那条 `MemberLoad`。现有的
+`addr_temp_folds_at_sole_memop` 只认「`AddrOf` + 紧邻 `Load`/`Store`」，
+不认 `MemberAddr` + `MemberLoad`，所以它被钉住，然后落槽、而消费方又从
+求值寄存器直接取址 —— 那条落槽写永远没人读。
+
+照着同一判据放宽（只收指针基址、非 volatile、紧邻、单用）后：
+
+| 指标 | 改前 | 改后 |
+|---|---:|---:|
+| `int f(struct Cur*p){return p->info.nSize;}` 的指令 | 5 | **2**（`mov 48(%rbx),%eax`） |
+| `sqlite3.o` `.text` | 1 692 095 B | 1 684 991 B（−7.1 KB） |
+| `--verify` 结果哈希 | `65386787 …` | 同左 |
+
+**但门禁红了一条**：`arrow_on_array_member_keeps_field_type_matches_gcc`
+在 `-O1` 上 `arrow2` 输出 `z=600000011`（应为 `700000013`）。原因正是该夹具
+注释里写的那条不变量：`MemberLoad/MemberStore/MemberAddr` 的 `is_arrow`/`obj_ty`
+跟着**基址操作数怎么物化**走（`build.rs::member_base_is_ptr_operand`），
+把地址临时量换成内联后的 `&(base).f` 会改变这个物化形态。只收指针基址也挡不住
+（`arrow2` 本身就是指针基址）。**已整体回退，门禁恢复绿。**
+
+结论：这一类的正解不是「放宽内联窗口」，而是让**重建出来的临时量拿到寄存器家**
+（`plan_auto_homes` 默认 `DCC_AUTO_HOME=0`，而 `v.home` 由 SSA 分配器给；
+`_tsubaddr_*` 两边都没有），或者做一次真正的 IR 死存储消除，并让它知道
+「消费方会用求值寄存器而不是槽」。两者都比一条内联豁免大，也都必须先有活性
+（§2.11 的工具是它的第一步）。
+
+### 2.13 「把持有约定写进 IR」：实现了，也被产物否决（2026-12-14）
+
+按 §2.12 的第 2 条做了一次完整实现，接口是真的走 IR：
+
+| 层 | 改动 |
+|---|---|
+| AST | `VarDecl::held_in_eval: bool`（契约写在字段注释里） |
+| SSA | `plan_inlined_temps` 产出 `held_bases`：地址类临时量 + 单次使用 + 消费方是紧邻的访存 + 非 volatile |
+| 重建 | 声明时写 `held_in_eval: held_bases.contains(name)` |
+| 发射 | `bind_decl_home` 登记；`mov_to_stack` 整条不发；`mov_from_stack` 只读求值基址 |
+
+`int f(struct Cur*p){return p->info.nSize;}` 从 5 条降到 2 条
+（`mov 48(%rbx),%eax`），`sqlite3.o` `.text` **1 692 095 → 1 672 399 B（−1.16%）**，
+t3 的取值与 gcc 一致。
+
+**但产物不过**：`speedtest1 --verify`（`main,cte,orm,fp`）**段错误 rc=139**。
+把消费方从「`MemberLoad`/`MemberStore`/`Load`/`Store`」收窄到只剩 `MemberLoad`
+之后仍然 139 —— 说明「生产者把值留在 `EVAL_BASE`、消费方是紧邻指令且先读它」
+这条前提在真实语料上不成立，至少有一个形状会先把基址寄存器覆盖掉。
+
+已整体回退（`git checkout -- src`）：`--verify` 恢复 rc=0、哈希逐位一致。
+
+**结论**：判据不能靠 IR「结构上紧邻」来担保，必须由**发射器自己**证明
+「从定义到最后一次读之间，一条字节都没发」——也就是 §2.12 末尾说的「持有约定」，
+但实现形态应该是发射侧的**延迟落槽 + 下一条指令前冲刷**（可本地验证），
+不是重建侧的一个布尔位。这条留给下一轮，且必须先用调试构建把那个覆盖点抓出来。
+
+### 2.14 帧槽指令表的替代实现：数组成员的排除条件（2026-12-14，已落地）
+
+§2.13 的结论是「删一条已发指令只有位置漂移或 NOP 两条路」。先按建议评估了
+**编码前的帧槽指令表**，确认它在现有架构下不是「有界增量」：
+
+* `emit_insn` 不是纯发射：块内事实、位移折叠、`peep_last` 回撤（会 `truncate`
+  已发字节）、尾跳删除、`stack_shift` 账本全在它里面；
+* 位置在发射前就被取用（`float.rs` 的 `float_refs`、`dispatch.rs` 的重定位登记、
+  `emit_insn_head` 的 `before`），缓冲后再编码会让这些 `at` 全部作废；
+* 死存储要判「整函数没人读」，缓冲粒度必须是整个函数体 —— 那就是 §8.3 的
+  Machine IR，不是一张只覆盖存取的子表。
+
+所以改走 §2.12 里被 `arrow2` 否决的那条（内联地址临时量），把否决条件修对：
+
+* `MemberAddr` 的字段类型是**数组**时不折（`dp->a->z` 的 `dp->a` 要先做数组退化，
+  内联会把退化点搬走 —— 失败读数 `z=600000011` / 期望 `700000013`）；
+* 消费方只收 `MemberLoad`（发射顺序确定是先读基址）；`MemberStore`/普通 `Store`
+  不收（实测段错误）。
+
+结果（`sqlite3.c -O2`，同一棵源码）：
+
+| 指标 | 改前 | 改后 |
+|---|---:|---:|
+| `.text` | 1 692 095 B | 1 684 991 B（−7 104 B，−0.42%） |
+| 动态 Ir（`--testset main`） | 38 797.3 M | **38 610.4 M（−186.9 M，−0.48%）** |
+| 其中 FRAME_STORE | 4 299.5 M | 4 208.7 M（−90.8 M） |
+| 其中 FRAME_LOAD | 5 853.2 M | 5 808.7 M（−44.5 M） |
+| 其中 REG_COPY | 4 686.6 M | 4 641.9 M（−44.7 M） |
+| 其中 ALU | 5 642.0 M | 5 605.8 M（−36.2 M） |
+| 运行时（25 轮轮内配对） | — | **0.9945**（19/25 更快，符号检验 p=0.0146） |
+| `--verify` 结果哈希 | `65386787 …` | 同左 |
+
+门禁：`cargo test --release` 全绿（含 `arrow_on_array_member`）、`make opt-eq`
+（0 OPT-DIFF）、`make rex-hygiene`、`check_asm_text_parity`、`check_fixtures`、
+`cargo fmt --check`。
+
+**剩下的**：整函数内从未被装载的帧槽仍有 3 528 条（静态），它们不是「单次使用的
+地址临时量」，而是**值临时量**（`_tmem_*`）—— 那类要走 §2.13 的 Machine IR，或者
+在值模型层让临时值不落槽。本节的收益只吃到这一类的一个子集。
+
 ### 已排除的方向（有实测证据，不要重走）
 
 - **扩寄存器池**（`DCC_EXT_POOL=r8,r9,rsi,rdi`）：静态指令 384 955 → 397 296/403 967，
@@ -918,6 +1067,9 @@ python3 scripts/local_slot_scan.py ./bin/cur --cg /tmp/cg-i-dcc.out --top 10
 python3 scripts/local_slot_scan.py ./bin/cur --cg /tmp/cg-i-dcc.out --only sqlite3VdbeExec
 # 编译器内的独立校验（影子表：静态候选 + 屏障分布）
 DCC_SLOT_SHADOW=1 target/release/dcc -O2 -c sqlite3.c -o /tmp/s.o 2>&1 | grep slotshadow
+
+# 机器层活性：调用后恢复装载 / push-pop 配对 / 从未被装载的帧槽
+python3 scripts/block_liveness_scan.py ./bin/cur --cg /tmp/cg-i-dcc.out --top 10
 
 # libc memcpy 的**动态调用次数**（callgrind 的 cfn= 名字表是压缩的，
 # 直接 grep 'calls=' 会漏掉只出现一次的 id 映射）
