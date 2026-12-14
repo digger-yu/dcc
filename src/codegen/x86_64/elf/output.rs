@@ -279,7 +279,7 @@ impl Codegen {
 
         for sec_name in &sections {
             if sec_name == ".text" {
-                out.push_str("\t.text\n");
+                out.push_str("\t.text\n.Ldcc_text:\n");
             } else {
                 let flags = self.gas_section_flags(sec_name);
                 out.push_str(&format!("\t.section {sec_name},\"{flags}\"\n"));
@@ -584,7 +584,7 @@ impl Codegen {
 
         // .rodata section: floating-point literals and string constants
         if !self.rodata.is_empty() {
-            out.push_str("\t.section .rodata\n");
+            out.push_str("\t.section .rodata\n.Ldcc_rodata:\n");
             // 被引用到的常量池偏移必须有标号，否则上面的 `.LC<off>(%rip)` 是未定义符号。
             let mut pool: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
             for (_, off) in self.float_refs.iter().chain(self.x87_float_refs.iter()) {
@@ -619,6 +619,61 @@ impl Codegen {
                 i = end;
             }
         }
+
+        // `.data` / `.bss` / TLS：`-c` 由 ELF writer 打包，`-S` 过去完全不写这两个节，
+        // 于是整 TU（含全局变量）的 `.s` 能汇编、不能链接（`undefined reference to
+        // sqlite3Stat` 一类）。这里按 ELF 符号表的节号（3=.data, 4=.bss, 5=.tdata,
+        // 6=.tbss）把节内容按**精确偏移**展开成标号 + 字节，偏移由对象布局决定，
+        // 所以不需要逐个符号猜对齐。
+        // `.data` / `.bss` / TLS：`-c` 由 ELF writer 打包，`-S` 过去完全不写这些节，
+        // 于是整 TU（含全局变量）的 `.s` 能汇编、不能链接（`undefined reference to
+        // sqlite3Stat` 一类）。按符号表节号（3=.data, 4=.bss, 5=.tdata, 6=.tbss）
+        // 把节内容按**精确偏移**展开成标号 + 字节，偏移由对象布局决定，不需要逐个
+        // 符号猜对齐。TLS 两节用 GAS 的 `.section` 形态。
+        let mut idx_name: std::collections::HashMap<u32, &str> = std::collections::HashMap::new();
+        for (name, idx) in &self.sym_index {
+            idx_name.insert(*idx, name.as_str());
+        }
+        render_data_section(
+            &mut out,
+            ".data",
+            3,
+            &self.symbols,
+            &self.data_section,
+            self.data_align,
+            &self.data_relocations,
+            &idx_name,
+        );
+        render_data_section(
+            &mut out,
+            ".bss",
+            4,
+            &self.symbols,
+            &[],
+            self.bss_align,
+            &[],
+            &idx_name,
+        );
+        render_data_section(
+            &mut out,
+            ".tdata",
+            5,
+            &self.symbols,
+            &self.tdata_section,
+            self.data_align,
+            &[],
+            &idx_name,
+        );
+        render_data_section(
+            &mut out,
+            ".tbss",
+            6,
+            &self.symbols,
+            &[],
+            self.bss_align,
+            &[],
+            &idx_name,
+        );
 
         // 合成体（`__dcc_cpu_indicator_init` / `<f>.resolver`）：与上面事件路径同一个
         // 口径。它们不在 `prog.decls` 里，`collect_all_funcs` 看不到；不渲染的话
@@ -1459,4 +1514,135 @@ fn rewrite_rip_lea(text: &str, off: u64) -> String {
         return text.to_string();
     };
     format!("{mn} .LC{off}(%rip), {}", dst.trim_start())
+}
+
+/// `-S` 的单个数据节展开：在**符号的真实节内偏移**上放标号，字节按原样连续输出。
+///
+/// `bytes` 为空表示 `.bss`/`.tbss` 这类无内容节：用 `.zero <size>` 与符号间空隙的
+/// `.zero` 补出同样的偏移。这样 `-c` 的布局（含布局期插入的填充）与 `-S` 再汇编的
+/// 结果逐字节一致，链接期的符号地址也就一致。
+fn render_data_section(
+    out: &mut String,
+    name: &str,
+    sec: u16,
+    symbols: &[crate::codegen::shared::elf::ElfSym],
+    bytes: &[u8],
+    align: u64,
+    relocs: &[crate::codegen::shared::elf::ElfRela],
+    idx_name: &std::collections::HashMap<u32, &str>,
+) {
+    use crate::codegen::shared::elf::{STB_GLOBAL, STB_WEAK, STT_OBJECT, STT_SECTION, STT_TLS};
+    let mut syms: Vec<&crate::codegen::shared::elf::ElfSym> = symbols
+        .iter()
+        .filter(|s| s.section == sec && (s.ty == STT_OBJECT || s.ty == STT_TLS))
+        .collect();
+    if bytes.is_empty() && syms.is_empty() {
+        return;
+    }
+    syms.sort_by_key(|s| s.value);
+    out.push_str(&format!("\t.section {name}\n"));
+    if align > 1 {
+        out.push_str(&format!("\t.balign {align}\n"));
+    }
+    // `.bss` / `.tbss`：没有字节，用 `.zero` 复现偏移。
+    if bytes.is_empty() {
+        let mut pos = 0usize;
+        for s in syms {
+            let off = s.value as usize;
+            if off > pos {
+                out.push_str(&format!("\t.zero {}\n", off - pos));
+                pos = off;
+            }
+            if s.bind == STB_GLOBAL || s.bind == STB_WEAK {
+                out.push_str(&format!("\t.globl {}\n", s.name));
+            }
+            out.push_str(&format!(
+                "\t.type {}, @object\n\t.size {}, {}\n{}:\n",
+                s.name, s.name, s.size, s.name
+            ));
+            if s.size > 0 {
+                out.push_str(&format!("\t.zero {}\n", s.size));
+                pos += s.size as usize;
+            }
+        }
+        return;
+    }
+    // `.data` / `.tdata`：按偏移线性展开，重定位处写表达式。
+    let sec_label = match sec {
+        3 => ".Ldcc_data",
+        5 => ".Ldcc_tdata",
+        _ => ".Ldcc_data",
+    };
+    let mut rel_at: std::collections::BTreeMap<u64, (usize, String)> =
+        std::collections::BTreeMap::new();
+    for r in relocs {
+        // 名字来自最终 symtab 的反查表；拿不到就退回对象符号表（保守）。
+        let nm = idx_name
+            .get(&r.sym_index)
+            .map(|s| s.to_string())
+            .or_else(|| symbols.get(r.sym_index as usize).map(|t| t.name.clone()));
+        let Some(nm) = nm else { continue };
+        let base = match nm.as_str() {
+            ".text" => ".Ldcc_text".to_string(),
+            ".rodata" => ".Ldcc_rodata".to_string(),
+            ".data" => ".Ldcc_data".to_string(),
+            ".bss" => ".Ldcc_bss".to_string(),
+            ".tdata" => ".Ldcc_tdata".to_string(),
+            ".tbss" => ".Ldcc_tbss".to_string(),
+            _ => nm.clone(),
+        };
+        let _ = STT_SECTION;
+        let width = if r.rel_type == crate::codegen::shared::elf::R_X86_64_64 {
+            8
+        } else {
+            4
+        };
+        let expr = if r.addend != 0 {
+            format!("{base}{:+}", r.addend)
+        } else {
+            base
+        };
+        rel_at.insert(r.offset, (width, expr));
+    }
+    out.push_str(&format!("{sec_label}:\n"));
+    let mut si = 0usize;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        while si < syms.len() && (syms[si].value as usize) <= pos {
+            let s = syms[si];
+            if s.bind == STB_GLOBAL || s.bind == STB_WEAK {
+                out.push_str(&format!("\t.globl {}\n", s.name));
+            }
+            out.push_str(&format!(
+                "\t.type {}, @object\n\t.size {}, {}\n{}:\n",
+                s.name, s.name, s.size, s.name
+            ));
+            si += 1;
+        }
+        if let Some((width, expr)) = rel_at.get(&(pos as u64)) {
+            let d = if *width == 8 { ".quad" } else { ".long" };
+            out.push_str(&format!("\t{d} {expr}\n"));
+            pos += width;
+            continue;
+        }
+        let mut end = (pos + 8).min(bytes.len());
+        if let Some(s) = syms.get(si) {
+            end = end.min(s.value as usize);
+        }
+        for (off, _) in rel_at.range((pos as u64 + 1)..) {
+            if (*off as usize) < end {
+                end = *off as usize;
+            }
+            break;
+        }
+        if end <= pos {
+            end = pos + 1;
+        }
+        let b: Vec<String> = bytes[pos..end]
+            .iter()
+            .map(|x| format!("0x{x:02x}"))
+            .collect();
+        out.push_str(&format!("\t.byte {}\n", b.join(", ")));
+        pos = end;
+    }
 }

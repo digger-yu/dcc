@@ -5133,11 +5133,16 @@ impl Codegen {
             0x11 => "mov",
             _ => "mov",
         };
+        // 助记符必须与**字节**同源（`0F 10/11` 的四种前缀）：
+        //   00 0F 11 = movups（16 字节），66 0F 11 = movupd，F3 = movss，F2 = movsd。
+        // 旧表把 0x00 写成 `movq`、0x66 写成 `movapd`：前者让 `-S` 只写 8 字节
+        // （变参保存区整槽 16 字节被截半，重新汇编后运行必崩），后者把 movupd
+        // 念成 movapd（对齐要求不同）。`movq [mem],xmm` 是 `66 0F D6`，不走这里。
         let pfx_sz = match pfx {
             0xF3 => "ss",  // movss
             0xF2 => "sd",  // movsd
-            0x66 => "apd", // movapd
-            0x00 => "q",   // movq (no SSE prefix)
+            0x66 => "upd", // movupd
+            0x00 => "ups", // movups
             _ => "",
         };
         let mnem = format!("{mnem_base}{pfx_sz}");

@@ -3855,7 +3855,9 @@ impl Codegen {
             _ => crate::codegen::x86_64::abi::regnames::att_name_of_num(reg, 64)
                 .unwrap_or_else(|| "%rax".to_string()),
         };
-        insn.gas_text = Some(format!("mov {}(%rip), {}", name, dst_name));
+        // 文本必须用**解析后的符号名**（静态局部是 `.LslN_func_name`），否则
+        // `-S` 里引用的是源码名，而定义节写的是符号名 —— 再汇编就变未定义符号。
+        insn.gas_text = Some(format!("mov {}(%rip), {}", resolved, dst_name));
         self.emit_insn(&insn);
         let disp32_pos = self.pos() - 4;
         if tls_exec {
@@ -3939,7 +3941,12 @@ impl Codegen {
             _ => crate::codegen::x86_64::abi::regnames::att_name_of_num(reg, 64)
                 .unwrap_or_else(|| "%rax".to_string()),
         };
-        insn.gas_text = Some(format!("mov {}, {}(%rip)", dst_name, name));
+        let sym_disp = if elem_off != 0 {
+            format!("{resolved}{elem_off:+}")
+        } else {
+            resolved.clone()
+        };
+        insn.gas_text = Some(format!("mov {}, {}(%rip)", dst_name, sym_disp));
         self.emit_insn(&insn);
         let disp32_pos = self.pos() - 4;
         if tls_exec {
