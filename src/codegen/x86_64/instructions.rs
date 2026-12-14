@@ -679,6 +679,48 @@ impl Codegen {
         }
     }
 
+    /// 取出紧邻的 `add $imm, %base` 并回撤它，返回可折进访存位移的 `imm`。
+    ///
+    /// 只在**能证明 `base` 在此次访存后已死**的调用点使用（见
+    /// `emit_mov_from_mem` 的原子内建路径）。与 [`Self::fold_addr_add_into_load`]
+    /// 的区别：后者要求装载目的 == 被加的号（自反），所以删掉 `add` 后那次写
+    /// 会被装载覆盖；这里装载写的是**另一个号**，`base` 的旧值会留下来，因此
+    /// 必须在调用点先证明没有读者，不能推广成通用规则。
+    ///
+    /// 回撤的口径与自反折叠逐字相同：字节、`insn_records`、`peep_last`、
+    /// `eval_holding`。`add` 已让块内事实对 `base` 记成「未知」，删掉它不会
+    /// 让任何事实变得更强，故不需要额外清表。
+    fn take_dead_base_add(&mut self, base: u8) -> Option<i64> {
+        if !addr_fold_on() {
+            return None;
+        }
+        let last = self.peep_last.as_ref()?;
+        let PeepKind::AddImm { dst, imm } = last.kind else {
+            return None;
+        };
+        if dst != base || last.carries_reloc || base == 4 {
+            return None;
+        }
+        if self.code.len() as u64 != last.pc + last.bytes.len() as u64 {
+            return None;
+        }
+        if !(i32::MIN as i64..=i32::MAX as i64).contains(&imm) {
+            return None;
+        }
+        self.code.truncate(last.pc as usize);
+        self.insn_records.pop();
+        self.peep_last = None;
+        self.eval_holding = None;
+        if std::env::var_os("DCC_ADDR_FOLD_TRACE").is_some() {
+            eprintln!(
+                "[addrfold] dead-base {} += {imm} @{:x}",
+                GAS_REG64[(base & 15) as usize],
+                self.code.len()
+            );
+        }
+        Some(imm)
+    }
+
     /// 辨认「基址与目的同号、disp=0、无 SIB/RIP」的装载形态，返回
     /// `(目的号, 基址号, ModRM 字节位置)`。
     ///
@@ -5497,6 +5539,12 @@ impl Codegen {
         }
     }
     pub(crate) fn emit_mov_from_mem(&mut self, sz: usize, dst: u8) {
+        // `__atomic_load_n(&p->x, …)` 的地址是 `mov p,%rdi; add $off,%rdi`，
+        // 而这里的 `%rdi` 是纯暂存（装载后没有读者）：把那条 `add` 折进位移，
+        // 与 `fold_addr_add_into_load` 是同一个结论，只是装载目的不是 `%rdi`
+        // （`mov (%rdi),%eax` 无法用自反形态匹配）。非自反折叠只在这一处成立，
+        // 因为本函数只有原子内建一个调用点，而它的 `%rdi` 在访存后即死。
+        let disp = self.take_dead_base_add(7).unwrap_or(0) as i32;
         match sz {
             1 => self.emit_insn(&Insn::mov_ext_mem(
                 false,
@@ -5504,16 +5552,16 @@ impl Codegen {
                 crate::codegen::shared::asm_operand::Width::B32,
                 0,
                 7,
-                0,
-            )), // movzx eax, byte [rdi]
+                disp,
+            )), // movzx eax, byte [rdi+disp]
             2 => self.emit_insn(&Insn::mov_ext_mem(
                 false,
                 crate::codegen::shared::asm_operand::Width::B16,
                 crate::codegen::shared::asm_operand::Width::B32,
                 0,
                 7,
-                0,
-            )), // movzx eax, word [rdi]
+                disp,
+            )), // movzx eax, word [rdi+disp]
             4 => self.emit_insn(&Insn::new(
                 crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
                     rip_relative: false,
@@ -5524,7 +5572,7 @@ impl Codegen {
                     ),
                     src: crate::codegen::x86_64::opcode::Operand::Mem(
                         crate::codegen::x86_64::opcode::MemOperand {
-                            disp: 0,
+                            disp,
                             base: Some(7),
                             index: None,
                             seg: None,
@@ -5532,7 +5580,7 @@ impl Codegen {
                     ),
                 },
                 &[],
-            )), // mov eax, [rdi] (zero-extends)
+            )), // mov eax, [rdi+disp] (zero-extends)
             _ => self.emit_insn(&Insn::new(
                 crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
                     rip_relative: false,
@@ -5543,7 +5591,7 @@ impl Codegen {
                     ),
                     src: crate::codegen::x86_64::opcode::Operand::Mem(
                         crate::codegen::x86_64::opcode::MemOperand {
-                            disp: 0,
+                            disp,
                             base: Some(7),
                             index: None,
                             seg: None,
@@ -5551,7 +5599,7 @@ impl Codegen {
                     ),
                 },
                 &[],
-            )), // mov rax, [rdi]
+            )), // mov rax, [rdi+disp]
         };
         if dst != 0 {
             self.mov(dst, 0);
