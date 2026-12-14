@@ -33,6 +33,12 @@ dcc 编译出的 SQLite 从 8654 ms 降到 865 ms。
 libc `memcpy` 的动态调用数从 56.7 M 降到 24.3 M（gcc 24.2 M），
 即这一项已经把 memcpy 这条差距**抹平**。剩下的差距在别处（§2 清单 2~6 项）。
 
+**2026-12-14 第二轮**（§2.5）：把 `sqlite3VdbeExec` 接进 analysis-only 寄存器家
+（该函数此前连分析 IR 都建不出来），并把成员访问的基址搬运折进装载。四组 20 轮
+配对 A/B 的轮内中位数在 **0.979～0.985**（约 −1.5%～−2.1%，18/20～19/20 同向）；
+`sqlite3VdbeExec` 静态指令 12 940 → 11 814，帧访存 4 031 → 2 812（−30%）。
+编译时间从 8.4 s 涨到 9.5 s（+13%），phi 插入的 7.5 s 已按 §2.5c 跳过。
+
 ## 1. 根因总览
 
 差距**不是单点缺陷**，是三件事叠加。下列读数全部可复现。
@@ -410,6 +416,437 @@ best-of-9 取 min」的老口径，`scripts/ab_pair.sh` 头部已记录同二进
 `--verify`、rtree/json/star 内容哈希均与 gcc 一致）；
 `check_reproducible_output.sh` 通过。
 
+### 2.5 分析通道接受 switch + 基址搬运折叠（2026-12-14，第二轮）
+
+这一轮只动两处，都直接服务 §1 的根因 A/B：
+
+**a. analysis-only 通道接受语句位置的 `switch`**（`src/ssa/build.rs`）
+
+`sqlite3VdbeExec` 是 `goto` + 巨型 `switch` 的解释器主循环。它有
+`has_unstructured_flow`，本来会走 analysis-only（只回填寄存器家、不重建），
+但 `build_ssa_once` 的第一道 `is_structured` 对 `Stmt::Switch` 一律拒收 ——
+于是它连分析 IR 都建不出来，`pOp` / `pIn1` / `pOut` 这些最热的局部一个号都
+拿不到。修复只在 **analysis-only** 通道放行「第一处拒收原因就是 switch」的
+函数；重建通道继续整函数拒收（`structured_reject` 的 Switch 臂原样保留）。
+
+正确性依据不是「switch 降级得对」，而是这条通道的**家模型**：
+
+- analysis-only 不重建、不分裂版本，`shared_slots == false`，一个号只发给一个
+  基名（`DCC_REGALLOC_ONLY` 之外没有共用）；
+- 因此绑定正确性只要求「同一变量的所有 AST 读写都走同一个号」，不依赖 IR 的
+  逐点活性。`lower_switch` 已经为 case 建了 `SwitchTable`、维护 `break` 栈，
+  prelude / 真 fallthrough 在 IR 里不精确 —— 那只影响候选的活性精度（少绑
+  一个），不会把两个同时活着的值绑到同一个号。
+- volatile / 取址 / 类型不可绑的拒绑判据全部在 AST 事实（`func_refs_volatile`、
+  `escaped_names`、`bindable_ty`）上，与 IR 的 switch 建模无关。
+
+开关 `DCC_SSA_SWITCH_ANALYSIS=0` 关闭（A/B 用），默认开。
+
+**b. 基址搬运折进自反装载**（`src/codegen/x86_64/instructions.rs`）
+
+`gen_expr_member_rvalue` 算成员地址时先把基址复制进目的号，再按字段位移装载：
+`mov %rbx,%rax; add $0x18,%rax; mov (%rax),%rax`。§2.4b 已经把 `add` 折进位移，
+剩下的 `mov %rbx,%rax` 仍是一对一的多余搬运。新增 `fold_copy_base_into_load`：
+
+```
+mov %rA, %rB          ; 紧跟
+mov disp(%rB), %rB    ⇒ mov disp(%rA), %rB
+```
+
+判据：上一条是 64 位寄存器搬运且仍是最后一条字节；本条的**目的号就是被复制的
+号**（整字写回它，搬运结果此后无读者）；本条必须整字写目的（`MovRm` 的
+B32/B64、`MovExt` 的 B64）；内存操作数不把目的号当 index、无段前缀。手写字节
+形态（`emit_load_mem` 与位移折叠的产物）走 `raw_load_rebase`：解出
+REX/opcode/ModRM/disp 后只换基址号与 REX.B，`rsp/r12` 新基址按需补 SIB。
+为让 `add` 折叠后仍能看见那条搬运，新增 `peep_prev`（上一条的前一条），失效点
+与 `peep_last` 完全相同。开关 `DCC_COPY_FOLD=0` 关闭（A/B 用），默认开。
+
+**c. analysis-only + switch 不插 phi**（同一文件）
+
+`insert_loop_phis` / `insert_label_phis` 在「巨型 switch + 大量 goto」的函数上
+是建 IR 的绝对大头：`sqlite3VdbeExec` 实测 7.5 s（每条回边跑一遍
+`find_loop_body` + `rename_uses_in`，每个 label 再按变量快照补一轮），占整次
+编译 40%+。这条通道不重建、不共用号，家按基名独占 —— 绑定正确性只要求
+「同一变量的所有读写走同一个号」，不依赖逐点活性闭合，所以 phi 可以整段跳过。
+只对**本轮新放行的 switch 函数**生效，其它 goto/label 函数保持原样；
+`DCC_ANALYSIS_PHIS=1` 强制保留（A/B 用）。
+
+编译时间（`sqlite3.c -O2`，同机、同一命令行）：
+
+| 配置 | 编译耗时 | 产物 |
+|---|---:|---|
+| before（`DCC_SSA_SWITCH_ANALYSIS=0 DCC_COPY_FOLD=0`） | 8.4 s | 2 554 720 B |
+| a + b，但保留 analysis phi | **16.8 s** | 2 532 416 B |
+| **最终（跳过 analysis phi）** | **9.5 s** | 2 532 416 B（逐字节同上一行） |
+
+即：phi 跳过把这一项的编译代价从 +100% 压回 **+13%**，产物不变（VdbeExec
+仍是 11 814 条 / 2 812 条帧访存）。
+
+**静态读数**（`sqlite3.o -O2`，`-DSQLITE_ENABLE_RTREE
+-DSQLITE_ENABLE_MATH_FUNCTIONS`；「before」= `DCC_SSA_SWITCH_ANALYSIS=0
+DCC_COPY_FOLD=0`）：
+
+| 指标 | before | 只开 a | a + b（最终） |
+|---|---:|---:|---:|
+| `sqlite3.o` 字节 | 2 554 720 | 2 548 928 | **2 532 416** |
+| 全部指令 | 394 626 | 394 493 | **388 221**（−1.62%） |
+| `sqlite3VdbeExec` 指令 | 12 940 | 12 555 | **11 814**（−8.70%） |
+| 其中 `mov` | 6 771 | 6 596 | **5 849** |
+| 帧访存 `disp(%r13)` | 4 031 | **2 812** | **2 812**（−30.2%） |
+
+**动态读数**（`scripts/ab_pair.sh sqlite`，CPU=3，R=20，`task-clock`；两臂
+在同一轮内交替，比值是轮内配对的 `cand/base`）：
+
+| 对比 | median(r) | 95% CI | 更快轮数 | 判定 |
+|---|---:|---|---:|---|
+| a + b（保留 phi，第一组） | 0.9755 | [0.9693, 0.9869] | 18/20 | 保留 |
+| a + b（保留 phi，第二组） | 0.9747 | [0.9712, 0.9863] | 19/20 | 保留 |
+| **最终 vs before（第一组）** | **0.9846** | [0.9797, 0.9922] | 18/20 | 保留 |
+| **最终 vs before（第二组）** | **0.9792** | [0.9762, 0.9863] | 18/20 | 保留 |
+| 跳过 phi vs 保留 phi（直接配对） | 0.9975 | [0.9931, 1.0097] | 6/12 | 不可判（运行期等价） |
+| 只开 a | 0.9874 | [0.9808, 0.9961] | 17/20 | 不可判（>0.985） |
+| 只开 b | 0.9996 | [0.9904, 1.0044] | 10/20 | 不可判 |
+| 再加 `DCC_IF_COND_HOMES=1` | 0.9870 | [0.9788, 1.0061] | 13/20 | 不可判 ⇒ 保持默认关 |
+
+最终两组的轮内中位数落在 **0.979～0.985**（约 **−1.5%～−2.1%**，dcc/gcc 从
+2.076× 降到约 **2.03×**）；跳过 phi 与保留 phi 直接配对是 0.9975（6/12），
+即 phi 跳过买到的是编译时间，不是运行期。单看 a 或 b 都在本仓「3% 以下要
+25 轮」的判据边界内，故收益只按组合记；`DCC_IF_COND_HOMES` 仍维持默认关
+（与本轮无关的既有结论，见 `docs/dcc-sqlite-build-verify-report.md` P0 表）。
+
+**门禁**：`cargo test --release` 全绿（重录 `bitfield_shl` / `bitfield_shr` /
+`direct_cond_branch` 三份快照，逐条 diff 只有「删一条搬运 + 基址从 `%rax`
+换成 `%rbx`」）；`check_fixtures.sh`、`check_opt_equivalence.sh`（0 OPT-DIFF）、
+`check_asm_text_parity.sh`（无 PARITY-FAIL）、`check_rex_hygiene.sh` 全部通过；
+`check_reproducible_output.sh` **14610 组合全部可复现**（每组合 3 次连跑字节一致）。
+
+### 2.6 P0：冻结三方基线并重新归因（2026-12-14）
+
+§2.5 的数字来自一个**未提交的工作树**（9 个文件，+364/−15），而 §0 的
+8654 ms / 40.41 G 来自 `c9fb0f7a`。两者之间隔了 memcpy 内联、addr_escaped 作用域、
+tail-jmp、位移折叠、SIB、copy-fold、switch analysis 七项改动，但从没有过一批
+「同时刻、同负载、同链接」的三方读数。本节补上。
+
+方法：`scripts/bench_gap_baseline.sh`（本文件 §3 有调用示例）。
+`gcc 13.3.0 -O2` / `dcc c9fb0f7a -O2` / 当前工作树 `-O2`，同一组
+`-DSQLITE_ENABLE_{RTREE,MATH_FUNCTIONS}`，`gcc -no-pie` 链接，pin CPU 3，
+轮内轮转，校验三方的 `Verification Hash` 完全一致
+（`65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`）。
+
+| 配置 | `.text` (B) | 墙钟中位数 | 相对 gcc（轮内配对） | 同向轮数 |
+|---|---:|---:|---:|---:|
+| gcc | 912 129 | 4 443 ms | 1.0000 | — |
+| `c9fb0f7a` | 1 757 455 | 9 278 ms | **2.1097** [2.073, 2.127] | 15/15 |
+| 当前树 | 1 692 351 | 8 667 ms | **1.9351** [1.910, 1.958] | 14/15 |
+
+- 当前差距是 **1.94×**，不是外推的 2.00×；相对 `c9fb0f7a` 累计约 **−9%**。
+- **`.text` 只从 1.93× 降到 1.86×**：本轮收益全部是「同样/更短的代码少执行」，
+  不是「代码变短」。这与「问题在值的位置管理」一致，与「指令选择不够多」不一致。
+- 绝对值不能和 §0 的 4027 ms 直接比：同一台机器在当前负载下 gcc 也要 4443 ms，
+  只有比值可跨批次。
+
+动态口径（`--testset main`，与 §0 的 Ir 同集；Callgrind `--branch-sim=yes`）：
+
+| 量 | gcc | 当前 dcc | 比值 |
+|---|---:|---:|---:|
+| Ir | 16.713 G | 38.797 G | **2.32×** |
+| 分支 | 2.622 G | 2.715 G | 1.035× |
+| 条件分支 | 2.370 G | 2.463 G | 1.039× |
+| 间接分支（含 ret / 间接 call） | 252.5 M | 252.2 M | **0.999×** |
+| 误预测 | 183.4 M | 187.0 M | 1.020× |
+| 间接误预测率 | 37.4% | 37.3% | — |
+| 每条分支之间的指令数 | 6.37 | 14.29 | 2.24× |
+
+**结论：差距几乎全部是直线指令，不是控制流。** 多出 22.08 G 条指令，
+只多 93 M 条分支、3.6 M 次误预测。任何以「分支/派发」为主因的解释
+（包括 switch 分派质量）都得不到这组读数支持：`sqlite3VdbeExec` 的间接分支
+gcc 103.3 M vs dcc 108.9 M（+5.4%），`sqlite3BtreeIndexMoveto` 两边都是 28.69 M；
+`sqlite3VdbeExec` 的**间接误预测 86,204,351 vs 86,204,349**（逐位相同），
+即 opcode 序列、跳转结果、预测器状态三者都一致 —— dispatch 路径没有差异可挖。
+
+按函数归因（`scripts/cg_func_diff.sh`，`--testset main`）：
+
+| 函数 | gcc Ir | dcc Ir | ΔIr | 占总差 |
+|---|---:|---:|---:|---:|
+| `sqlite3VdbeExec` | 5.353 G | 9.829 G | 4.477 G | 20.3% |
+| `sqlite3BtreeIndexMoveto` | 1.083 G | 2.611 G | 1.528 G | 6.9% |
+| `balance_nonroot` | 0.564 G | 1.672 G | 1.108 G | 5.0% |
+| `btreeParseCell`（gcc 已内联/合并，无同名符号） | 0 | 0.850 G | 0.850 G | 3.8% |
+| `vdbeRecordCompareInt` | 0.357 G | 1.118 G | 0.761 G | 3.4% |
+| `sqlite3BtreeNext.isra.0` | 0.193 G | 0.712 G | 0.519 G | 2.4% |
+
+覆盖率：Top1 = 20.3%，Top5 = 39.5%，Top10 = 51.7%，Top30 = 71.9%。
+⇒ 只优化 `sqlite3VdbeExec` 最多拿到五分之一，必须同时处理
+`BtreeIndexMoveto` / `balance_nonroot` 这一类「同形状、多实例」的函数体质量。
+
+**已知局限**（写在这里防止被当成结论外推）：
+
+1. 本机 perf 的 PMU 读数为 0（guest 无 vPMU），**cycles / L1D / L1I / 真实
+   retired instructions 拿不到**；上表的「分支/误预测」是 Callgrind 的模拟值。
+2. Ir 与墙钟来自不同 testset（`main` vs `main,cte,orm,fp`），所以
+   **不要用 38.797 G / 8.667 s 反推 IPC**。
+3. 墙钟读数取自另一条 20 轮 sweep 同时在跑的时间窗，绝对值整体漂移过 2×；
+   表里是轮内比值，不是绝对值。
+4. `btreeParseCell` 这类「gcc 侧无同名符号」的行不做强行归并；`--group`
+   视图只是把 `.isra/.constprop/.part/.cold` 并到基名，合并来源单独列。
+
+### 2.7 P0：动态指令分类（`--dump-instr` 归因，2026-12-14）
+
+§2.6 只回答了「哪个函数多」。本节回答「多出来的指令长什么样」：
+`scripts/ir_category.sh` 把 Callgrind 的「地址→执行次数」与
+`objdump -d -Mintel` 的「地址→助记符/操作数」连接，按指令形态聚合。
+解析正确性由总量钉住：分类求和 = Callgrind `refs:` 逐位一致
+（gcc 16,712,589,323 / 当前 dcc 38,797,332,768）。
+
+**口径**：按基址寄存器分族。dcc 的局部帧基址是 `%r13`；gcc 有帧指针时是 `%rbp`，
+`-O2` 下多数函数没有帧指针、局部直接 `%rsp` 相对。所以**不能拿 gcc 的 FRAME_*
+直接和 dcc 的 FRAME_* 比**，要看 `FRAME + STACK` 合计（本文的「局部槽」）。
+`SPILL_RELOAD` / `CALL_SAVE_RESTORE` 需要帧布局与 ABI 知识，本表不做推断：
+`push/pop` 单列 `STACK_PUSH`，其余按访问形态归类。
+
+全程序（`--testset main`，只统计落在各自 `.text` 的地址；libc 单列）：
+
+| 类别 | gcc Ir | 当前 dcc Ir | Δ | 倍率 | 占总差 |
+|---|---:|---:|---:|---:|---:|
+| FRAME_LOAD | 0.182 G | **5.853 G** | +5.671 G | 32.1× | 25.7% |
+| FRAME_STORE | 0.083 G | **4.299 G** | +4.217 G | 51.9× | 19.1% |
+| REG_COPY | 1.390 G | 4.687 G | +3.297 G | 3.37× | 14.9% |
+| ALU | 2.282 G | 5.642 G | +3.360 G | 2.47× | 15.2% |
+| STACK_PUSH | 0.742 G | 2.764 G | +2.021 G | 3.72× | 9.2% |
+| FIELD_LOAD | 0.894 G | 2.136 G | +1.243 G | 2.39× | 5.6% |
+| EXT_FIELD | 1.129 G | 1.572 G | +0.444 G | 1.39× | 2.0% |
+| EXTEND | 0.473 G | 1.272 G | +0.799 G | 2.69× | 3.6% |
+| CALL_RET | 0.409 G | 1.085 G | +0.676 G | 2.65× | 3.1% |
+| BRANCH | 2.401 G | 3.010 G | +0.608 G | 1.25× | 2.8% |
+| CMP_TEST | 1.927 G | 2.140 G | +0.212 G | 1.11× | 1.0% |
+| ADDR_CALC（lea） | 0.940 G | 0.504 G | −0.436 G | 0.54× | — |
+| **局部槽合计** | **1.408 G** | **11.255 G** | **+9.846 G** | **7.99×** | **44.6%** |
+
+（局部槽 = FRAME_LOAD/STORE/RMW + STACK_LOAD/STORE/RMW + EXT_FRAME/EXT_STACK。
+程序级 `.text` 内合计 15.113 G vs 37.160 G；libc 侧只差 37 M，即差距全在自产代码。
+`ADDR_CALC` 的 −0.436 G 有相当部分搬进了 `ALU`（`add/sub $imm` 形态），
+两者相加仍是 3.222 G vs 6.146 G（1.91×），所以「dcc 算术更多」不是地址计算挪位置
+就能解释掉的。）
+
+`sqlite3VdbeExec` 单独看，结论更尖锐：
+
+| 类别 | gcc | dcc | Δ | 倍率 |
+|---|---:|---:|---:|---:|
+| FRAME_LOAD | 0.136 G | 1.998 G | +1.862 G | 14.7× |
+| FRAME_STORE | 0.059 G | 1.030 G | +0.971 G | 17.4× |
+| ALU | 0.746 G | 1.498 G | +0.753 G | 2.01× |
+| STACK_PUSH | 0.013 G | 0.547 G | +0.534 G | **43.3×** |
+| REG_COPY | 0.380 G | 0.717 G | +0.338 G | 1.89× |
+| EXTEND | 0.139 G | 0.428 G | +0.289 G | 3.08× |
+| BRANCH | 0.860 G | 1.115 G | +0.254 G | 1.30× |
+| STACK_LOAD/STORE | 0.527 G | 0.082 G | −0.445 G | 0.16× |
+| ADDR_CALC（lea） | 0.481 G | 0.092 G | −0.389 G | 0.19× |
+
+局部槽：gcc 0.802 G → dcc 3.153 G（Δ +2.351 G，占本函数总差 4.560 G 的 **51.6%**）。
+
+**最热的一个直线块就是 opcode dispatch 本身**（`sqlite3VdbeExec`，各 83.3 M 次）：
+
+gcc（寄存器里维护 pc / opcode）：
+```asm
+movzx  edx,BYTE PTR [r14]      ; 取 opcode
+add    r15,0x1                 ; pc++（寄存器）
+cmp    dl,0xb9
+ja     default
+lea    rsi,[rip+table]
+movzx  ecx,dl
+movsxd rax,DWORD PTR [rsi+rcx*4]
+add    rax,rsi
+notrack jmp rax
+```
+
+dcc（pc 与 opcode 都住帧槽，且有 store→reload）：
+```asm
+mov    rax,QWORD PTR [r13-0x268]   ; pc 从帧槽读
+add    rax,0x1
+mov    QWORD PTR [r13-0x268],rax   ; 再写回
+movzx  rax,BYTE PTR [rbx]          ; 取 opcode
+mov    BYTE PTR [r13-0x2a0],al     ; 又存一份 byte
+mov    QWORD PTR [r13-0x2a8],rax   ; 再存一份 8 字节
+cmp    rax,0xb9
+jbe    ...
+jmp    default
+mov    rcx,QWORD PTR [r13-0x2a8]   ; 把刚存的重新读回来
+jmp    QWORD PTR [rbp+rcx*8]       ; 绝对地址跳转表
+```
+外加回边 `mov rax,rbx; add rbx,0x18; jmp`。
+
+三件事在这里同时可见：(a) 局部变量没有驻留寄存器，pc/opcode 每轮往返帧槽；
+(b) 一次 store 之后紧跟同槽 reload，中间没有任何写——最基础的基本块前递就能删；
+(c) `mov [r13-0x2a0],al` 这类「存了但同轮就被覆盖」的槽，是死存储候选。
+按 83.3 M 次 × 每次多 3~4 条算，单这一个块就是 ~0.3 G 条指令，
+和 gcc 的 4.56 G 函数差相比不大 —— 但它是**形状证据**，不是收益上限。
+
+### 2.8 P0：局部槽冗余的静态形态与动态覆盖（2026-12-14）
+
+§2.7 的结论是「44.6% 的差距是局部槽流量」。但那 11.25 G 里有多少是**可以在基本块内
+证明冗余**的、有多少只是「变量本来就住在内存」，决定的不是同一个优化。本节用两个
+互相独立的方法量这件事：
+
+* **编译器内影子表**（`DCC_SLOT_SHADOW=1`，`blockopt::shadow`）：它按真实的
+  块内事实表记账，在每次「真实表查不到、于是要发帧载入」时问影子表「本可转发吗」。
+  静态候选 **21 619** 条，屏障分布：label 11 734 / pressure 6 093 / call 3 699 /
+  capacity 93 / raw 0。
+* **离线扫描**（`scripts/local_slot_scan.py`）：只读反汇编 + Callgrind 的
+  「地址→Ir」，按基本块（唯一前驱继承）找三类形态，并给出**动态权重**。
+  静态候选 23 323 条，与影子表的 21 619 同一量级、口径不同 —— 两个独立实现
+  互相校验，说明候选不是某一侧的实现偏好。
+
+| 形态 | 判据 | gcc 站点 | dcc 站点 | gcc 动态 | dcc 动态 | 直接可省的 Ir |
+|---|---|---:|---:|---:|---:|---:|
+| `RELOAD_LIVE` | 同块内存过同槽，且存槽源寄存器**未被改写** | 94 | **5 043** | 1.37 M | 355.8 M | 需配合 copy-prop 才是净删 |
+| `RELOAD_DEAD` | 同块内存过同槽，但源寄存器已被改写 | 50 | **18 280** | 1.03 M | **1 280.4 M** | 不属窥孔，属分配 |
+| `RMW` | `mov r,[槽]; op r,imm; mov [槽],r` | 6 | **1 101** | 0.004 M | 294.5 M | **589 M**（每次 2 条） |
+| 合计 | | 150 | 24 424 | 2.4 M | **1 930.7 M** | |
+
+1 930.7 M = dcc 总动态指令的 **5.0%**；gcc 同口径 2.4 M = **0.014%**，
+差 800 倍。三类里最热的单点就是 §2.7 里那个 dispatch：
+
+```text
+83,361,680  RMW          sqlite3VdbeExec      mov rax,QWORD PTR [r13-0x268]   ; pc++
+83,301,619  RELOAD_LIVE  sqlite3VdbeExec      mov rcx,QWORD PTR [r13-0x2a8]   ; 刚存进去又读回
+28,690,218  RELOAD_DEAD  sqlite3BtreeIndexMoveto  mov rcx,QWORD PTR [r13-0x38]
+```
+
+**由此得出的取舍**（这是本节的结论，不是猜测）：
+
+1. `RMW` 里有**两种来源**，AST 折叠只能碰到第一种：
+   * **源码级复合赋值**（`a = a op imm`）：`try_frame_rmw` 能折，但 sqlite 里
+     8 字节的只有 **23 个站点**（§2.9 实测），动态权重很小；
+   * **编译器临时量**：最热的 83.36 M 那个槽（`-0x268`）**没有任何源变量**，
+     它是值模型/重建阶段的临时槽，走 `mov r,[槽]; add r,1; mov [槽],r`。
+     AST 判据看不到它 ⇒ 这一半的收益属于发射器/SSA，不属于 §5 的 home RMW。
+   所以 §2.8 里「589 M 可直接省」是**把两类混在一起的估计**，实测上限要按
+   §2.9 的数字修正。
+2. `RELOAD_LIVE`（355.8 M）不是「缺一条窥孔规则」：`-O2` 已经把块内规则开到
+   最高档（`R_SEXT|R_COPY|R_SLOT|R_RAW|R_ZBITS|R_IMMSEXT|R_LOADSLOT`），
+   影子表的屏障分布说明事实主要死在 **label（54%）** 和
+   `kill_all` 一类（pressure 28%）。最热的那个 83.3 M 也正好卡在
+   `jbe`/`jmp` 之后的汇合点上。所以这条是 **CFG/汇合点上的事实存活**问题，
+   属于 P2 的活性工作，不是再加一条 peephole。
+3. `RELOAD_DEAD`（1 280.4 M，3.3%）是**分配问题**：值确实被需要，只是没留在寄存器里。
+   窥孔和块内前递都碰不到它，只能靠「局部变量更多地拿寄存器家」。
+4. 三类全做完的上限约 2.2 G（5.7%），够拿 M1（1.8%）还有余，但离 M2（9.6%）差一半 ——
+   **这正好说明 P2 的分配/活性工作不能推后**。
+
+### 2.9 P1 第一刀：64 位帧 RMW（顺带修掉一个 float 误编译，2026-12-14）
+
+§2.8 判定「RMW 是唯一能独立闭环的一类」，于是先把折叠从 32 位扩到 64 位。
+实现时发现同一处判据还放过两类非整数，其中一类是**真误编译**，所以这一刀
+拆成「修正确性 + 扩宽度」两半，正确性那半先落地。
+
+#### 2.9.1 误编译：`float` 的复合赋值被折成整数 ALU
+
+旧判据只查 `var_access_shape` 的字节数（`sz == 4`），
+`float f; f += 2;` 因此满足「4 字节具名局部 + RHS 整型常量」，被发成
+`addl $2, -off(%r13)` —— 2 被加在 IEEE-754 位模式上：
+
+```text
+f = 1.5f (0x3FC00000);  f += 2    ⇒ 0x3FC00002 = 1.5000001
+实测输出 1.500（正确 3.500），-O0 与 -O2 都中招；DCC_INT32_RMW=0 才正确。
+```
+
+同一判据也放过**指针**：`p += n` 的元素缩放在 binop 发射时才乘
+（`needs_scale` / `bytes_off = v * scale`），而折叠看到的是**未缩放**的源码常量，
+折了就会少乘 `sizeof(*p)`。
+
+修法：`try_int32_rmw` 改名 `try_frame_rmw`，先过类型闸门
+（`ty.is_int()` 或 `Type::Enum`，排除指针/浮点/向量/复数），再按尺寸选宽度。
+回归：`tests/fixtures/opt/compound_assign_nonint_fold.c` +
+`tests/integration/opt.rs::compound_assign_does_not_fold_non_integers`
+（四档 `-O0..-O3`）。用旧二进制跑该夹具会红（`float_home` 得 2.5、
+`float_slot` 得 9.000002），新二进制四档全绿。
+
+#### 2.9.2 宽度：`DCC_RMW64`（默认开）
+
+`sz == 8` 的整型局部也发 `addq/subl/orq/andq/xorq $imm, -off(%r13)`。
+`DCC_RMW64=0` 逐字节回退（实测 `addq` 归零、只剩 `addl`），
+`DCC_RMW_TRACE=1` 打印 `var/width/off`。它同时受 `DCC_INT32=0` 总回退约束
+（见 §4 末的契约说明）。
+
+实测（SQLite `sqlite3.c -O2`，同一棵源码）：
+
+| 指标 | 改前 | 改后 |
+|---|---:|---:|
+| `[rmw]` 命中总数 | 378（全 B32） | 378（355 B32 + **23 B64**） |
+| `sqlite3.o` `.text` | 1 692 351 B | **1 692 095 B**（−256 B） |
+| `--verify` 结果哈希 | `65386787 …` | 同左（逐位一致） |
+
+运行时（31 轮轮内配对，`new/cur`）：中位数 **1.0040**，95% CI [0.977, 1.034]，
+20/31 轮更慢，符号检验 p=0.15 —— **无可测变化**。这与「23 个站点、且都不在热路径」
+一致；收益上限本来就只有几十万条动态指令。
+
+#### 2.9.3 结论：§2.8 的 589 M 高估了，原因已定位
+
+机器级扫描找到的 1 089 个 8 字节 RMW 站点里，**只有 23 个是源码级复合赋值**。
+最热的那个（83.36 M 次）在 `-0x268` 槽上，而 `DCC_RMW_TRACE` 里**没有任何变量**
+落在那个偏移 —— 它是编译器临时量的「装载-加一-写回」，不是 `a += 1` 的脱糖形。
+所以：
+
+* 这类临时量的 `mov [槽],r; … mov r,[槽]` / `add` 往返，**归发射器/SSA 的值位置管理**，
+  在 AST 上再加折叠规则碰不到；
+* §5 的 home-aware RMW 仍然成立，但它的收益盘子是「源码级复合赋值」那一块
+  （本函数 355 个 B32 + 23 个 B64 站点），不是 §2.8 表里 RMW 的 294 M。
+
+**这一刀的真实价值是正确性**：修掉了一个 `-O0/-O2` 都会触发的 float 误编译，
+外加 256 B 代码缩小和一条可回退的 64 位通道。性能上记为「中性、不占收益预算」。
+
+门禁：`make test`（含 fixtures 自测）、`make opt-eq`（0 OPT-DIFF）、
+`make rex-hygiene`、`check_asm_text_parity`（无 PARITY-FAIL）、SQLite `--verify` 哈希一致。
+
+| 文件 | 改动 | 性质 |
+|---|---|---|
+| `src/codegen/x86_64/emit/expr/dispatch.rs` | `try_int32_rmw` → `try_frame_rmw`：先过类型闸门（`is_int`/枚举，排除指针与浮点），再按尺寸选 `B32`/`B64`；`DCC_RMW_TRACE` 打印命中 | **正确性**（float/指针）+ 性能 |
+| `src/codegen/x86_64/emit/expr/mod.rs` | 新增 `frame_rmw64()`（`DCC_RMW64`，且受 `DCC_INT32=0` 总回退约束） | 开关 |
+| `tests/fixtures/opt/compound_assign_nonint_fold.c` | 新增：float/double 两条路径、指针缩放、long/unsigned long、char/short、int 正向对照 | 回归夹具 |
+| `tests/integration/opt.rs` | 新增 `compound_assign_does_not_fold_non_integers`（`-O0..-O3`） | 回归测试 |
+
+### 2.10 `-S` 文本缺陷（2026-12-14，顺手修掉三类）
+
+`-c` 直产字节与 `-S` 文本是两套 renderer，而且**默认 `-S` 那条没有任何门禁**：
+`check_asm_text_parity.sh` 只比对 `-S --asm-fallback=gas`（另一条通道），
+所以下面这些错能一直活着。发现方式是把默认 `-S` 的产物真喂一次汇编器：
+
+```bash
+dcc -O2 -c sqlite3.c -o /dev/null            # 正常
+dcc -O2 -S sqlite3.c -o /tmp/s.sql && gcc -c /tmp/s.sql   # 一堆 Error
+```
+
+| 缺陷 | 形态 | 根因 | 影响 |
+|---|---|---|---|
+| 双向转换助记符 | `cvtss %xmm0,%xmm0` | 按 `"cvt"+宽度` 拼成 `cvtss`/`cvtsd` | GAS 直接拒绝；`-c` 字节正确 |
+| 手写构造子缺 `$`/宽度后缀 | `add 8,0xd0(%r13)`、`mov $16,0xd0(%r13)` | `insn.rs` 里三个 va_arg/builtin 手工字节构造子，文本是手拼的 | `add` 是硬错，`mov` 是 GAS 警告+默认宽度（更危险） |
+| `shrd` 操作数序 | `shrdq %rdx,%rax,%cl` | 把计数放到了最后 | GAS `operand size mismatch` |
+
+修法：`cvtss2sd`/`cvtsd2ss` 按方向取；三个构造子的文本补 `$` 与 `l`/`q`；
+`shrd` 计数移到第一位（`shrdq %cl, src, dst`）。
+回归：`tests/integration/c_asm.rs::s_output_float_conversion_mnemonics_assemble`
+把 `-S` 产物交给宿主 `cc -c` 真汇编（这是唯一能钉住「助记符不存在」的判据），
+并断言 `shrd` 的计数在第一位。
+
+**仍未修（已知缺口）**：`-S` 的浮点常量池没有标号。
+
+* `X86_64Opcode::SimdMovRip` 的文本是字面占位 `<sym>(%rip)`（`opcode.rs:3782/3784`）；
+* `gen_float_imm_load` 的文本是 `movss 0(%rip), %xmm0`（`float.rs`）——
+  能汇编，但语义指向 `rip+0`，与 `-c` 不等价。
+
+两者的正解都是「`-S` 里给每个常量池条目发 `.LC<n>:` 并让引用指向它」。
+当前 sqlite3.c 的 `-S` 还剩 **2 处** `<sym>(%rip)`（`sqlite3Fp10Convert2` 的
+`0.0f` / `INFINITY`）；`-c` 与运行结果不受影响（`.o` sha256 与改前逐位相同：
+`844ff4ee…`）。
+
+**范围比那 2 处更大**：常量池在 `-S` 里根本没有标号，所以字符串也一样——
+`puts("hi")` 的 `-S` 是 `leaq 0, %rdi`（能汇编，但指向 `rip+0`，与 `-c` 不等价）。
+抽样 `tests/fixtures/c` 的 80 个文件（`-O2 -c` 能过的那 77 个）：
+**74 个的 `-S` 可被 GAS 接受，3 个硬失败**（2 个 `<sym>(%rip)`、1 个
+`expecting lockable instruction after 'lock'`）。结论：默认 `-S` 目前只能当
+**阅读用**，不能当「可再汇编的等价产物」；要改就得补常量池标号 +
+`lock` 前缀的原子文本，那是独立一项。
+
 ### 已排除的方向（有实测证据，不要重走）
 
 - **扩寄存器池**（`DCC_EXT_POOL=r8,r9,rsi,rdi`）：静态指令 384 955 → 397 296/403 967，
@@ -450,10 +887,37 @@ DCC_PASS_STATS=1 /root/dcc/target/release/dcc -O2 -c sqlite3.c -o /tmp/b.o 2>&1 
 DCC_REGALLOC_STATS=1 /root/dcc/target/release/dcc -O2 -c sqlite3.c -o /tmp/b.o 2>&1 | grep regalloc-stats
 DCC_PARAM_HOME_DUMP=1 /root/dcc/target/release/dcc -O2 -c sqlite3.c -o /tmp/b.o 2>&1 | grep PARAM-HOME
 
-# 动态指令
-valgrind --tool=callgrind --callgrind-out-file=/tmp/cg.out \
-    ./speedtest1 --testset main --memdb :memory: 2>&1 | grep 'refs:'
-callgrind_annotate --auto=no --threshold=99 /tmp/cg.out | head -20
+# 动态指令（Ir）。**两种 testset 必须分开记**：Ir 只能和同一 testset 的 Ir 比；
+# 拿 `--testset main` 的 Ir 去和 `main,cte,orm,fp` 的墙钟算 IPC / 单位指令成本，
+# 得到的是两套负载的混合量，没有意义（§0 的 2.42× 就是这么来的）。
+for ts in main main,cte,orm,fp; do
+  valgrind --tool=callgrind --callgrind-out-file=/tmp/cg-${ts//,/_}.out \
+      ./speedtest1 --testset "$ts" --memdb :memory: 2>&1 | grep 'refs:'
+done
+callgrind_annotate --auto=no --threshold=99 /tmp/cg-main.out | head -20
+
+# 按函数的动态差（Top-N）：不用 annotate 的文本手动 diff，脚本自己配对
+scripts/cg_func_diff.sh /tmp/cg-gcc.out /tmp/cg-dcc.out 30
+# gcc 的特化符号（.isra/.constprop/.part/.cold）另外给一份并到基名的视图
+scripts/cg_func_diff.sh /tmp/cg-gcc.out /tmp/cg-dcc.out 30 --group
+
+# 动态指令**分类**（需要指令地址：--dump-instr=yes）
+valgrind --tool=callgrind --dump-instr=yes --callgrind-out-file=/tmp/cg-i-gcc.out \
+    ./bin/gcc --testset main --memdb :memory:
+valgrind --tool=callgrind --dump-instr=yes --callgrind-out-file=/tmp/cg-i-dcc.out \
+    ./bin/cur  --testset main --memdb :memory:
+scripts/ir_category.sh --pair /tmp/cg-i-gcc.out=./bin/gcc /tmp/cg-i-dcc.out=./bin/cur
+# 只看一个函数（例：opcode dispatch 所在的 VdbeExec）
+scripts/ir_category.sh --pair /tmp/cg-i-gcc.out=./bin/gcc /tmp/cg-i-dcc.out=./bin/cur \
+    --func sqlite3VdbeExec
+
+# 局部槽冗余：静态形态 + 动态覆盖（不改产物；只读反汇编和上面的 --dump-instr 剖面）
+python3 scripts/local_slot_scan.py ./bin/gcc --cg /tmp/cg-i-gcc.out --top 10
+python3 scripts/local_slot_scan.py ./bin/cur --cg /tmp/cg-i-dcc.out --top 10
+# 只要一个函数（例：VdbeExec）
+python3 scripts/local_slot_scan.py ./bin/cur --cg /tmp/cg-i-dcc.out --only sqlite3VdbeExec
+# 编译器内的独立校验（影子表：静态候选 + 屏障分布）
+DCC_SLOT_SHADOW=1 target/release/dcc -O2 -c sqlite3.c -o /tmp/s.o 2>&1 | grep slotshadow
 
 # libc memcpy 的**动态调用次数**（callgrind 的 cfn= 名字表是压缩的，
 # 直接 grep 'calls=' 会漏掉只出现一次的 id 映射）
@@ -474,21 +938,26 @@ for k,v in sorted(calls.items(), key=lambda kv:-kv[1]):
         print(f"{v:>14,}  {k}")
 EOF
 
-# 交错运行时 A/B（每轮轮转配置顺序，TIMEFORMAT 必须设）
-TIMEFORMAT='%R %U %S'
-for r in $(seq 1 7); do
-  for j in 0 1 2; do
-    name=$(ls /tmp/sqlbench/bin | sed -n "$(( (r+j)%3+1 ))p")
-    { time /tmp/sqlbench/bin/$name --verify --testset main,cte,orm,fp --memdb :memory: ; } \
-      2>&1 | awk -v n="$name" '/^real/{printf "%s\t%.0f\n", n, $2*1000}'
-  done
-done
+# 交错运行时 A/B：用统一脚本，别在文档里手写循环。
+# 历史版本这里写着 `awk '/^real/'`，但那条 TIMEFORMAT 的三列输出**没有 real 前缀**
+# （`time` 内建在自定义 TIMEFORMAT 下只打印格式串里的字段），所以那个片段永远是空的；
+# 实际读数来自 /tmp/sqlbench/interleave.sh，它用 `read -r real user sys` 接三列。
+d=bench-results/gap-p0
+scripts/bench_gap_baseline.sh build "$d" gcc=gcc old=/tmp/dcc-c9fb/target/release/dcc \
+                                    cur=target/release/dcc
+PIN=3 scripts/bench_gap_baseline.sh run    "$d" 25 main,cte,orm,fp
+scripts/bench_gap_baseline.sh report "$d" gcc
 
-# memcpy 内联阈值的 A/B（同一个 dcc 二进制，只换环境变量）
+# memcpy 内联阈值的 A/B（同一个 dcc 二进制，只换环境变量；四步都要做全）
+S=/root/sqlite-src-3540100
+DEFS="-DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_MATH_FUNCTIONS"
 for m in 0 16 32 64 128; do
-  DCC_INLINE_MEMCPY_MAX=$m dcc -O2 $DEFS -I. -c sqlite3.c -o /tmp/sqlbench/obj/mc$m/sqlite3.o
-  ...
+  o=/tmp/sqlbench/obj/mc$m; mkdir -p "$o"
+  DCC_INLINE_MEMCPY_MAX=$m target/release/dcc -O2 $DEFS -I"$S" -c "$S/sqlite3.c" -o "$o/sqlite3.o"
+  target/release/dcc -O2 $DEFS -I"$S" -c "$S/test/speedtest1.c" -o "$o/speedtest1.o"
+  gcc -no-pie -o /tmp/sqlbench/bin/mc$m "$o/sqlite3.o" "$o/speedtest1.o" -lm -lpthread -ldl
 done
+PIN=3 /tmp/sqlbench/interleave.sh 15 /tmp/sqlbench/bin/mc{0,16,32,64,128}
 ```
 
 ## 4. 本轮落地的代码改动
@@ -520,8 +989,11 @@ done
 **门禁状态**（改动后）：`cargo test --release` 6240 passed / 0 failed；
 `check_fixtures.sh` 173 扫描全过；`check_opt_equivalence.sh` **0 OPT-DIFF**；
 `check_asm_text_parity.sh` 无 PARITY-FAIL；`check_rex_hygiene.sh` 零违规；
-SQLite `--verify` 哈希与 gcc 逐字节一致
-（`65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`）。
+SQLite `--verify` 的**运行结果哈希**与 gcc 一致
+（`65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`；
+这是 speedtest1 跑完算出的结果哈希，**不是**目标文件或链接产物逐字节相同 ——
+后两者按定义不可能相同，这里的「逐字节」只适用于 §2.3 里那种同一份源码
+换一个 flag 前后的自比）。
 
 **INT32 回退臂未被破坏**（`sqlite3.o -O2`，帧内存 ALU 折叠命中点计数
 `addl/subl/orl/andl/xorl $imm, -off(%r13)`）：
@@ -534,3 +1006,17 @@ SQLite `--verify` 哈希与 gcc 逐字节一致
 
 `DCC_INT32=0` 与 `DCC_INT32=0 DCC_INT32_RMW=0` 的产物**逐字节一致**
 （实测），即「RMW 折叠在值模型回退时自动失效」这条契约仍然成立。
+
+§2.9 加进来的 64 位折叠同样挂在这条契约下（`frame_rmw64()` 先看 `int32_model()`）：
+`DCC_INT32=0` 时 `[rmw]` 追踪命中 **0**（与 `DCC_INT32=0 DCC_RMW64=0` 相同），
+所以上面的逐字节回退不变。只想关 64 位那一档用 `DCC_RMW64=0`。
+
+## 5. 第二轮落地的代码改动（§2.5）
+
+| 文件 | 改动 | 性质 |
+|---|---|---|
+| `src/ssa/build.rs` | `build_ssa_once` 在 **analysis-only** 通道接受「第一处拒收原因就是 switch」的函数；这类函数跳过 loop/label phi 插入（唯一用途是逐点活性，本通道的家按基名独占）。`DCC_SSA_SWITCH_ANALYSIS=0` / `DCC_ANALYSIS_PHIS=1` 关闭/回退 | **性能**（VdbeExec 寄存器家；编译时间 +13% 而非 +100%） |
+| `src/codegen/x86_64/instructions.rs` | 新增 `fold_copy_base_into_load`：`mov rA,rB` + 自反装载 ⇒ 带位移装载；新增 `raw_load_rebase` 处理手写字节形态（含 SIB 补建）；`peep_prev` 两级回撤。`DCC_COPY_FOLD=0` 关闭 | **性能**（基址搬运） |
+| `src/codegen/x86_64/codegen.rs` | 新增 `peep_prev` 字段与初始化（失效点与 `peep_last` 相同） | 基础设施 |
+| `src/codegen/x86_64/emit/functions.rs`、`abi/call.rs` | 函数边界/用例重置同时清 `peep_prev` | 基础设施 |
+| `tests/disasm_snapshots_x86_64/{bitfield_shl,bitfield_shr,direct_cond_branch}/expected.s` | 重录：逐条 diff 只有「删一条 `mov` + 装载基址从 `%rax` 换成 `%rbx`」 | 快照（已人工 review） |

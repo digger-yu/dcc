@@ -3648,7 +3648,16 @@ impl X86_64Opcode {
                     SimdArithOp::Pand => "pand",
                     SimdArithOp::Por => "por",
                     SimdArithOp::Pxor => "pxor",
-                    SimdArithOp::CvtSdSs => "cvt",
+                    // `CvtSdSs` 是**双向**转换，助记符必须带方向：
+                    // F3 0F 5A = cvtss2sd（float→double），F2 0F 5A = cvtsd2ss。
+                    // 旧写法 `"cvt" + 宽度` 得到 `cvtss`/`cvtsd` —— 这两个助记符
+                    // 根本不存在，`-S` 产物喂 GAS 直接 "no such instruction"；
+                    // `-c` 直产字节不受影响，所以只有真去汇编 .s 才会暴露。
+                    SimdArithOp::CvtSdSs => match width {
+                        SimdWidth::SS => "cvtss2sd",
+                        SimdWidth::SD => "cvtsd2ss",
+                        _ => "cvtss2sd",
+                    },
                     SimdArithOp::Andps => "andps",
                     SimdArithOp::Andpd => "andpd",
                     SimdArithOp::Orps => "orps",
@@ -3693,7 +3702,9 @@ impl X86_64Opcode {
                     | SimdArithOp::Unpcklps
                     | SimdArithOp::PMinMaxUb
                     | SimdArithOp::PMaddwd
-                    | SimdArithOp::PSadbw => base.to_string(),
+                    | SimdArithOp::PSadbw
+                    // CvtSdSs 的 base 已经带方向与宽度（cvtss2sd / cvtsd2ss）
+                    | SimdArithOp::CvtSdSs => base.to_string(),
                     _ => format!("{base}{w}"),
                 };
                 format!("{m}\t{}, {}", fmt_operand(src), fmt_operand(dst))
@@ -3787,7 +3798,9 @@ impl X86_64Opcode {
                 } else {
                     format!("shrd{s}")
                 };
-                format!("{m}\t{}, {}, %cl", fmt_operand(src), fmt_operand(dst))
+                // GAS 的计数操作数在**第一个**位置：`shrdq %cl, src, dst`。
+                // 旧写法把 %cl 放到最后，GAS 报 "operand size mismatch"。
+                format!("{m}\t%cl, {}, {}", fmt_operand(src), fmt_operand(dst))
             },
 
             // CVT GPR<->XMM

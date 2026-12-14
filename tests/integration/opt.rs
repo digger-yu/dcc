@@ -4267,6 +4267,37 @@ fn reversed_assignment_is_not_compound_assign() {
     }
 }
 
+/// 帧 RMW 折叠只能收整型：float/double 的同尺寸槽曾被折成整数 ALU。
+///
+/// 根因：`try_int32_rmw` 只查字节数（`sz == 4`），`float f; f += 2;` 因此
+/// 发成 `addl $2, -off(%r13)` —— 2 被加在 IEEE-754 位模式上（1.5f + 2 实测
+/// 得 1.500），`-O0`/`-O2` 都中招。同一判据也放过指针的 `+=`，而元素缩放
+/// 在 binop 发射时才乘（`needs_scale`），折叠会少乘 `sizeof(*p)`。
+///
+/// 修法：判据先过类型闸门（`ty.is_int()` 或枚举），再按宽度选 B32/B64。
+/// 本用例同时钉住正向对照：4 字节 int 与 8 字节整型仍然折叠且值正确。
+#[test]
+#[cfg(unix)]
+fn compound_assign_does_not_fold_non_integers() {
+    let src = include_str!("../fixtures/opt/compound_assign_nonint_fold.c");
+    for level in ["-O0", "-O1", "-O2", "-O3"] {
+        let (out, exe) = run_compile_and_run_flags("compound-assign-nonint", src, &[level]);
+        assert!(
+            out.status.success(),
+            "compile {level}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (rc, stdout, _) = run_exe_bounded(&exe);
+        let stdout = String::from_utf8_lossy(&stdout);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "{level}: 复合赋值折错了类型:\n{stdout}");
+        assert!(
+            stdout.contains("compound_assign_nonint_fold: OK"),
+            "{level}: 期望 OK，实际输出:\n{stdout}"
+        );
+    }
+}
+
 /// 物理寄存器「家」撞号（真误编译）：两个局部共用一个号，而它们的存活区间在
 /// **重建后的 AST** 上是重叠的 ⇒ 后写的那个把前一个的值覆盖掉。
 ///

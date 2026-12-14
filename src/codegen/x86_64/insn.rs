@@ -759,8 +759,10 @@ impl Insn {
         } else {
             format!("{:#x}", i32::from_le_bytes(disp_bytes))
         };
+        // GAS 不接受 `add 8,0xd0(%r13)`：立即数缺 `$`、目的操作数是内存时缺宽度后缀。
+        // 这三处手写字节构造子的文本一旦继续错下去，`-S` 产物就汇编不过（`-c` 不受影响）。
         let gas =
-            format!("{} {},{}({})", mnemonic, imm as i8, disp_str, REG64[(base & 15) as usize]);
+            format!("{}l ${}, {}({})", mnemonic, imm as i8, disp_str, REG64[(base & 15) as usize]);
         let mut insn = Self::raw_bytes(&out);
         insn.gas_text = Some(gas);
         insn
@@ -805,7 +807,7 @@ impl Insn {
         } else {
             format!("{:#x}", i32::from_le_bytes(disp_bytes))
         };
-        let gas = format!("{} {},{}({})", mnemonic, imm, disp_str, REG64[(base & 15) as usize]);
+        let gas = format!("{}q ${}, {}({})", mnemonic, imm, disp_str, REG64[(base & 15) as usize]);
         let mut insn = Self::raw_bytes(&out);
         insn.gas_text = Some(gas);
         insn
@@ -843,7 +845,7 @@ impl Insn {
         } else {
             format!("{:#x}", i32::from_le_bytes(disp_bytes))
         };
-        let gas = format!("mov ${},{}({})", imm, disp_str, REG64[(base & 15) as usize]);
+        let gas = format!("movl ${}, {}({})", imm, disp_str, REG64[(base & 15) as usize]);
         let mut insn = Self::raw_bytes(&out);
         insn.gas_text = Some(gas);
         insn

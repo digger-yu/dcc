@@ -39,6 +39,21 @@ pub(crate) fn int32_rmw() -> bool {
     })
 }
 
+/// 64 位整数的帧槽读-改-写折叠（默认开；`DCC_RMW64=0` 回退）。
+///
+/// 与 [`int32_rmw`] 同一处判据、同一形状，只是宽度是 `B64`：
+/// `a = a op imm`（`a` 是 8 字节整型局部、住在帧槽）发一条
+/// `addq/subl/... $imm, -off(%r13)`，3 条指令 2 次帧访存降为 1 条 1 次。
+///
+/// 为什么单独一个开关：64 位的寄存器家、原子与指针语义和 32 位值模型不完全重合，
+/// 出问题时必须能逐字节退回（`DCC_RMW64=0` 与改动前产物一致）。
+pub(crate) fn frame_rmw64() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // 跟着 `DCC_INT32=0` 一起关：那条开关的契约是「逐字节回到 32 位值模型之前」，
+    // 而 64 位折叠是值模型之后才有的发射形态。要单独关 64 位用 `DCC_RMW64=0`。
+    *V.get_or_init(|| int32_model() && std::env::var("DCC_RMW64").map(|s| s != "0").unwrap_or(true))
+}
+
 pub mod aggregate;
 pub mod complex;
 pub mod dispatch;

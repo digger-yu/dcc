@@ -119,15 +119,23 @@ fn gas_load_from_temp_slot(dst: u8, slot_off: i32) -> String {
 }
 
 impl Codegen {
-    /// 32 位 int 值模型的帧槽读-改-写折叠（见 `super::int32_rmw`）。
+    /// 帧槽读-改-写折叠（`a = a op imm`），32 位整型与 64 位整型共用一个判据。
     ///
     /// `a = a op imm` 在 parser 脱糖后是 `Assign{ l: Ident(a), r: Binop{ l: imm,
     /// r: Ident(a) } }`（可交换算子 RHS 在左）或 `l/r` 对调（不可交换）。这里收
     /// `compound_rhs` 已剥掉「读自身」那一侧，只剩常量。发出单条
     /// `op<l> $imm, -off(%r13)` 只在赋值结果为死值时发：调用方传入 `gen_expr`
     /// 入口消费出来的 `dead_here`，嵌套求值看不到上一层的死标记，不会误折叠。
-    fn try_int32_rmw(&mut self, l: &Expr, rhs: &Expr, op: BinOp, dead_here: bool) -> bool {
-        if !super::int32_rmw() || !dead_here || self.trapv {
+    ///
+    /// **只收整型**（这条闸门曾经缺失，后果是真误编译）：
+    ///   * `float f; f += 2;` 的槽也是 4 字节，旧判据只看 `sz == 4`，于是发
+    ///     `addl $2, -off(%r13)` —— 把 2 加在 IEEE-754 位模式上。
+    ///     实测 `f = 1.5f; f += 2;` 输出 1.500（正确是 3.500）。
+    ///   * 指针的 `+=` 要乘元素大小，而这一步看到的是**未缩放**的源码常量
+    ///     （`needs_scale` 在 binop 发射时才乘），折叠会少乘 `sizeof(*p)`。
+    ///   两者都靠 `ty.is_int()`（外加枚举）挡掉，与宽度无关。
+    fn try_frame_rmw(&mut self, l: &Expr, rhs: &Expr, op: BinOp, dead_here: bool) -> bool {
+        if !dead_here || self.trapv {
             return false;
         }
         let alu = match op {
@@ -148,8 +156,8 @@ impl Codegen {
             Ok(v) => v,
             Err(_) => return false,
         };
-        // 目标必须是 4 字节整型的具名局部变量，且真的住在帧槽（不是寄存器家）。
-        // 排除 volatile / atomic / upvar / VLA / 全局：这些各有自己的交付契约。
+        // 目标必须是具名局部变量，且真的住在帧槽（不是寄存器家）。排除
+        // volatile / atomic / upvar / VLA / 全局：这些各有自己的交付契约。
         if self.is_global_not_local(&name.name)
             || self.volatile_locals.contains_key(name.name.as_str())
             || self.upvar_offsets.contains_key(name.name.as_str())
@@ -158,18 +166,30 @@ impl Codegen {
         {
             return false;
         }
-        let (sz, _, _, is_struct) = self.var_access_shape(&name.name);
-        if sz != 4 || is_struct || matches!(l.ty(), Type::Bool | Type::Atomic(_)) {
+        let ty = l.ty();
+        if !(ty.is_int() || matches!(ty, Type::Enum(..))) {
             return false;
         }
+        let (sz, _, _, is_struct) = self.var_access_shape(&name.name);
+        if is_struct || matches!(ty, Type::Bool | Type::Atomic(_)) {
+            return false;
+        }
+        let width = match sz {
+            4 if super::int32_rmw() => Width::B32,
+            8 if super::frame_rmw64() => Width::B64,
+            _ => return false,
+        };
         let off = match self.home_for(&name.name) {
             crate::location::Location::Stack(o) => o,
             _ => return false,
         };
+        if std::env::var_os("DCC_RMW_TRACE").is_some() {
+            eprintln!("[rmw] var={} width={:?} off={}", name.name, width, off);
+        }
         let insn = Insn::new(
             X86_64Opcode::AluRm {
                 op: alu,
-                width: Width::B32,
+                width,
                 dst: OpcodeOperand::Mem(crate::codegen::x86_64::opcode::MemOperand::bp_disp(
                     13, off as i32,
                 )),
@@ -1422,11 +1442,12 @@ impl Codegen {
                             self.gen_compound_assign_single_eval(l, compound_rhs, binop_op, dst);
                             return;
                         }
-                        // 32 位 int 值模型：帧驻留的 `a = a op imm` 折叠成单条
+                        // 帧驻留整型的 `a = a op imm` 折叠成单条
                         // `op<l> $imm, -off(%r13)`，2 次帧访存降为 1 次。
-                        // 只收「目标是具名局部变量 + RHS 是整型常量 + op 是
+                        // 只收「目标是具名局部整型 + RHS 是整型常量 + op 是
                         // add/sub/and/or/xor」这一窄形；其余一律走原路径。
-                        if self.try_int32_rmw(l, compound_rhs, binop_op, dead_here) {
+                        // 宽度由变量尺寸定：4 → B32（`DCC_INT32_RMW`），8 → B64（`DCC_RMW64`）。
+                        if self.try_frame_rmw(l, compound_rhs, binop_op, dead_here) {
                             return;
                         }
                     }

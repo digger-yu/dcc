@@ -26,6 +26,61 @@ fn s_output_disassembles_function_body() {
 }
 
 #[test]
+fn s_output_float_conversion_mnemonics_assemble() {
+    // float↔double 的 SSE 转换是**双向**指令：F3 0F 5A = cvtss2sd，F2 0F 5A = cvtsd2ss。
+    // 旧文本 renderer 按「cvt + 宽度」拼成 `cvtss` / `cvtsd` —— 这两个助记符不存在，
+    // `-S` 产物喂 GAS 直接 "no such instruction"。`-c` 直产字节一直是好的，
+    // 所以只有「拿 -S 产物去真汇编一次」能钉住它。这就是本用例的判据。
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let source_path = dir.join(format!("dcc-s-cvt-{pid}.c"));
+    let asm_path = dir.join(format!("dcc-s-cvt-{pid}.s"));
+    let obj_path = dir.join(format!("dcc-s-cvt-{pid}.o"));
+    fs::write(
+        &source_path,
+        "double f2d(float x) { return (double)x; }\n\
+         float d2f(double x) { return (float)x; }\n\
+         double promote(float x) { double d = x; return d + 1.0; }\n\
+         unsigned __int128 wide(unsigned __int128 a, unsigned __int128 b, int n)\n\
+         { return (a << n) | (b >> (128 - n)); }\n",
+    )
+    .expect("write C fixture");
+    let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-O2", "-S", "-o"])
+        .arg(&asm_path)
+        .arg(&source_path)
+        .output()
+        .expect("run dcc");
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let asm_text = fs::read_to_string(&asm_path).unwrap_or_default();
+    assert!(
+        asm_text.contains("cvtss2sd") && asm_text.contains("cvtsd2ss"),
+        "期望 cvtss2sd/cvtsd2ss，实际 asm:\n{asm_text}"
+    );
+    // `shrd` 的 GAS 语序是「计数在前」（`shrdq %cl, src, dst`）；旧 renderer 把 %cl
+    // 放在最后，GAS 报 operand size mismatch。同样只有真汇编才暴露。
+    assert!(
+        !asm_text.contains("shrdq") || asm_text.contains("shrdq\t%cl,"),
+        "shrd 的计数操作数必须在第一位，实际 asm:\n{asm_text}"
+    );
+    // 核心判据：文本必须能被真汇编器接受（助记符不存在时这里必红）。
+    let as_out = Command::new("cc")
+        .args(["-c", "-o"])
+        .arg(&obj_path)
+        .arg(&asm_path)
+        .output()
+        .expect("spawn host assembler (cc)");
+    let _ = fs::remove_file(source_path);
+    let _ = fs::remove_file(asm_path);
+    let _ = fs::remove_file(obj_path);
+    assert!(
+        as_out.status.success(),
+        "-S 文本无法被宿主汇编器接受：\n{}",
+        String::from_utf8_lossy(&as_out.stderr)
+    );
+}
+
+#[test]
 fn s_output_disassembles_return_thunk_symbol() {
     let dir = std::env::temp_dir();
     let source_path = dir.join(format!("dcc-s-rethunk-{}.c", std::process::id()));
