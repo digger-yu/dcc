@@ -468,7 +468,13 @@ impl Codegen {
             }
         }
 
-        for (code_pos, data) in std::mem::take(&mut self.string_refs) {
+        // 同 float_refs：`-S` 还要用这份表给字符串 LEA 补 `.LCn(%rip)` 标号。
+        let string_refs = if self.emit_asm_text {
+            self.string_refs.clone()
+        } else {
+            std::mem::take(&mut self.string_refs)
+        };
+        for (code_pos, data) in string_refs {
             let Some((sym_idx, _)) = self.reloc_sym_index(".rodata", "string literal PC32") else {
                 continue;
             };
@@ -487,7 +493,14 @@ impl Codegen {
         }
 
         // 浮点字面量重定位
-        for (code_pos, rodata_off) in std::mem::take(&mut self.float_refs) {
+        // `-S` 之后还要拿这份表在文本里印 `.LCn(%rip)` 并给 `.rodata` 补标号，
+        // 所以渲染模式下只读不取；`-c` 照旧取走（表不再需要）。
+        let float_refs = if self.emit_asm_text {
+            self.float_refs.clone()
+        } else {
+            std::mem::take(&mut self.float_refs)
+        };
+        for (code_pos, rodata_off) in float_refs {
             let Some((sym_idx, _)) = self.reloc_sym_index(".rodata", "SSE float literal PC32")
             else {
                 continue;
@@ -505,7 +518,12 @@ impl Codegen {
             });
         }
         // x87 fld 字面量重定位 (6 字节指令, disp32 @ byte 2)
-        for (code_pos, rodata_off) in std::mem::take(&mut self.x87_float_refs) {
+        let x87_refs = if self.emit_asm_text {
+            self.x87_float_refs.clone()
+        } else {
+            std::mem::take(&mut self.x87_float_refs)
+        };
+        for (code_pos, rodata_off) in x87_refs {
             let Some((sym_idx, _)) = self.reloc_sym_index(".rodata", "x87 float literal PC32")
             else {
                 continue;

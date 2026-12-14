@@ -666,7 +666,12 @@ impl Codegen {
             // `05`（rip-rel），disp32 落在索引 3..6。disp_pos 必须在 emit_global_seg
             // **之后**测量，否则段前缀会把整条指令右移一字节、错位到 modrm 上。
             let before = self.pos();
-            self.emit_insn(&Insn::raw_bytes(&[0x0F, 0x11, 0x05, 0, 0, 0, 0]));
+            // 文本必须带符号名：`-S` 是对字节的反向渲染，重定位不在字节里，
+            // 渲染器只能印占位符 `<sym>`（非法操作数）。
+            self.emit_insn(
+                &Insn::raw_bytes(&[0x0F, 0x11, 0x05, 0, 0, 0, 0])
+                    .with_gas(format!("movups\t%xmm0, {}(%rip)", resolved)),
+            );
             let disp_pos = before + 3;
             if tls_exec {
                 self.pending_tls_rels.push((disp_pos, resolved.clone(), 0));
@@ -681,7 +686,11 @@ impl Codegen {
             return;
         }
         self.emit_global_seg(&resolved);
-        self.emit_insn(&Insn::simd_mov_rip(true, width, 0));
+        let mnem = if is_float { "movss" } else { "movsd" };
+        self.emit_insn(
+            &Insn::simd_mov_rip(true, width, 0)
+                .with_gas(format!("{mnem}\t%xmm0, {}(%rip)", resolved)),
+        );
         // 先发射再定位（理由见上面那几条）。
         let pos = self.pos() - 4;
         if tls_exec {

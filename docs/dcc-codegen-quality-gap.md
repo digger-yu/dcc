@@ -831,24 +831,32 @@ dcc -O2 -S sqlite3.c -o /tmp/s.sql && gcc -c /tmp/s.sql   # 一堆 Error
 把 `-S` 产物交给宿主 `cc -c` 真汇编（这是唯一能钉住「助记符不存在」的判据），
 并断言 `shrd` 的计数在第一位。
 
-**仍未修（已知缺口）**：`-S` 的浮点常量池没有标号。
+**已修（2026-12-14）**：常量池标号。
 
-* `X86_64Opcode::SimdMovRip` 的文本是字面占位 `<sym>(%rip)`（`opcode.rs:3782/3784`）；
-* `gen_float_imm_load` 的文本是 `movss 0(%rip), %xmm0`（`float.rs`）——
-  能汇编，但语义指向 `rip+0`，与 `-c` 不等价。
+根因不在文本渲染：`-S` 是对已编码字节的反向渲染，而常量池引用的
+`(pc, rodata_offset)` 表（`float_refs` / `x87_float_refs` / `string_refs`）在
+`resolve()` 里被 `mem::take` 掉了 —— 渲染时看到的是空表，只能印 `0(%rip)`
+或占位符 `<sym>(%rip)`。修法三处：
 
-两者的正解都是「`-S` 里给每个常量池条目发 `.LC<n>:` 并让引用指向它」。
-当前 sqlite3.c 的 `-S` 还剩 **2 处** `<sym>(%rip)`（`sqlite3Fp10Convert2` 的
-`0.0f` / `INFINITY`）；`-c` 与运行结果不受影响（`.o` sha256 与改前逐位相同：
-`844ff4ee…`）。
+1. `resolve()` 在 `emit_asm_text` 下改成 `clone` 不 `take`，把表留给渲染；
+2. `output.rs` 按表把操作数改写成 `.LC<off>(%rip)`（浮点、x87、字符串 LEA
+   各一条路径），并在 `.rodata` 转储里在**精确偏移**上补 `.LC<off>:` 标号
+   （标号不一定落在 8 字节边界，按块内下一个标号提前收口）；
+3. 全局浮点**写**（`mem/access.rs`）的 `SimdMovRip` / `movups` 直接带符号名
+   作为 gas text，不再依赖渲染器的 `<sym>` 占位。
 
-**范围比那 2 处更大**：常量池在 `-S` 里根本没有标号，所以字符串也一样——
-`puts("hi")` 的 `-S` 是 `leaq 0, %rdi`（能汇编，但指向 `rip+0`，与 `-c` 不等价）。
-抽样 `tests/fixtures/c` 的 80 个文件（`-O2 -c` 能过的那 77 个）：
-**74 个的 `-S` 可被 GAS 接受，3 个硬失败**（2 个 `<sym>(%rip)`、1 个
-`expecting lockable instruction after 'lock'`）。结论：默认 `-S` 目前只能当
-**阅读用**，不能当「可再汇编的等价产物」；要改就得补常量池标号 +
-`lock` 前缀的原子文本，那是独立一项。
+验证：
+
+* `pf.c`（`0.0f` / `2.5f` / `__builtin_inf` / 字符串）：`-S` 汇编、链接、
+  运行输出与 `-c` 产物逐字相同；`sqlite3.c -S` 零汇编错误（原 2 处 `<sym>`）；
+* 抽样 `tests/fixtures/c` 的 80 个文件：**79 个可被 GAS 接受**（原 74），
+  剩下 1 个是 `bootstrap_selftest.c` 的内联汇编 `lock` 被反汇编回退读错
+  （`lock mov ...`，与常量池无关）；
+* `-c` 产物逐字节不变：`sqlite3.o` sha256 `61f94b43…`。
+
+**仍未修（新暴露的独立缺口）**：`-S` 不转储 `.data` / `.bss`，所以整 TU
+（有全局变量时）的 `.s` 能汇编、不能链接（`undefined reference to
+sqlite3Stat` 一类）。这是文本写出的另一个家族，不在常量池这一项里。
 
 ### 2.11 P2 第一块砖：机器层活性（只统计，2026-12-14）
 
@@ -1211,15 +1219,10 @@ SQLite `--verify` 的**运行结果哈希**与 gcc 一致
 
 **L0 收尾（低风险，1–2 天）**
 
-1. `-S` 常量池标号 + `lock` 原子文本：补掉 §2.10 剩下的 `<sym>(%rip)` 与
-   `leaq 0, …`，让默认 `-S` 真正可再汇编。
-   **本轮只查到根因，未修**：`-S` 的浮点常量引用来自逐函数 chunk，而模块级
-   `Codegen::float_refs` 在渲染时是空的（`DCC_POOLDBG=1 -j1` 实测：4 次
-   `gen_float_imm_load` 都记了 `(pc, off)`，但 `build_asm_output` 看到 0 条，
-   且串行档根本不走 `merge_chunk`）。所以「把 `0(%rip)` 换成 `.LCn(%rip)`」
-   的第一步（在 output.rs 里按 `float_refs` 改写）拿不到数据。修法是让 per-function
-   chunk 的 `float_refs` 在串行/`-S` 路径也回传并重定位，属于独立的传输层修复，
-   不是文本渲染的小改。
+1. `-S` 常量池标号：**已完成**（§2.10）。`resolve()` 不再在渲染模式搬空引用表，
+   `output.rs` 按表印 `.LC<off>(%rip)` 并补标号，全局浮点写直接带符号名；
+   语料抽样 79/80 可汇编。剩余两项已拆成独立条目：`-S` 不转储 `.data`/`.bss`
+   （整 TU 不能链接）、内联汇编 `lock` 被反汇编回退读错。
 2. 死存储第二半的**判据**已落地：`scripts/dead_value_scan.sh deadslot` 把
    「整函数内从未被装载的帧槽」变成可复算的机器层读数（当前 3 787 条 /
    342.6 M Ir）。剩下一半（值临时量只被求值寄存器消费）还没有独立判据，

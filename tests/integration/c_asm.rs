@@ -81,6 +81,82 @@ fn s_output_float_conversion_mnemonics_assemble() {
 }
 
 #[test]
+fn s_output_constant_pool_labels_round_trip() {
+    // `-S` 是对已编码字节的反向渲染，常量池在字节里只有 disp32；没有标号时
+    // 浮点常量印成 `0(%rip)`（指向 rip+0，能汇编但语义错）、内置常量印成
+    // `<sym>(%rip)`（非法操作数），字符串印成 `leaq 0, ...`（同样指到 0）。
+    // 判据：`-S` 产物汇编 + 链接 + 运行，输出必须与 `-c` 产物逐字相同。
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let src = dir.join(format!("dcc-pool-{pid}.c"));
+    let asm = dir.join(format!("dcc-pool-{pid}.s"));
+    let obj = dir.join(format!("dcc-pool-{pid}.o"));
+    let from_s = dir.join(format!("dcc-pool-s-{pid}"));
+    let from_c = dir.join(format!("dcc-pool-c-{pid}"));
+    fs::write(
+        &src,
+        "int printf(const char*, ...);\n\
+         double g(float x) { if (x < 2.5f) return 0.0f; return __builtin_inf(); }\n\
+         int main(void) { printf(\"%.1f %.1f\\n\", g(1.0f), g(9.0f)); return 0; }\n",
+    )
+    .expect("write C fixture");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-O2", "-S", "-o"])
+        .arg(&asm)
+        .arg(&src)
+        .output()
+        .expect("run dcc -S");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let text = fs::read_to_string(&asm).unwrap_or_default();
+    assert!(text.contains(".LC"), "期望常量池标号，实际 asm:\n{text}");
+    assert!(
+        !text.contains(" 0(%rip)") && !text.contains("<sym>"),
+        "仍有裸位移/占位符:\n{text}"
+    );
+    let as_out = Command::new("cc")
+        .args(["-c", "-o"])
+        .arg(&obj)
+        .arg(&asm)
+        .output()
+        .expect("spawn host assembler");
+    assert!(
+        as_out.status.success(),
+        "-S 文本无法被宿主汇编器接受：\n{}",
+        String::from_utf8_lossy(&as_out.stderr)
+    );
+    let link_s = Command::new("cc")
+        .args(["-o"])
+        .arg(&from_s)
+        .arg(&obj)
+        .output()
+        .expect("spawn linker");
+    assert!(
+        link_s.status.success(),
+        "link -S object failed: {}",
+        String::from_utf8_lossy(&link_s.stderr)
+    );
+    let link_c = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-O2", "-o"])
+        .arg(&from_c)
+        .arg(&src)
+        .output()
+        .expect("run dcc -c");
+    assert!(link_c.status.success());
+    let run_s = Command::new(&from_s).output().expect("run -S binary");
+    let run_c = Command::new(&from_c).output().expect("run -c binary");
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&asm);
+    let _ = fs::remove_file(&obj);
+    let _ = fs::remove_file(&from_s);
+    let _ = fs::remove_file(&from_c);
+    assert_eq!(
+        String::from_utf8_lossy(&run_s.stdout),
+        String::from_utf8_lossy(&run_c.stdout),
+        "-S 与 -c 产物的运行输出不一致"
+    );
+}
+
+#[test]
 fn s_output_disassembles_return_thunk_symbol() {
     let dir = std::env::temp_dir();
     let source_path = dir.join(format!("dcc-s-rethunk-{}.c", std::process::id()));

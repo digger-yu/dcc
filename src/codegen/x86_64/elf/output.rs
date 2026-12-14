@@ -131,6 +131,34 @@ impl Codegen {
                 gas_len_map.insert(*pc, len.max(1));
             }
         }
+        // 常量池引用在字节里只有 disp32；`-S` 是对已编码字节的反向渲染，不知道
+        // 重定位就只能印 `0(%rip)`（指向 rip+0，能汇编但语义错）或占位符
+        // `<sym>(%rip)`（根本不是合法操作数）。用发射期记下的 (pc, rodata_offset)
+        // 换成 `.LC<off>(%rip)`，并在下面 `.rodata` 转储里补同名标号。
+        for (pc, off) in self.float_refs.iter().chain(self.x87_float_refs.iter()) {
+            if let Some(t) = gas_text_map.get_mut(pc) {
+                if t.contains("(%rip)") {
+                    *t = rewrite_rip_operand(t, *off);
+                }
+            }
+        }
+        // 字符串字面量同理：`string_refs` 按**内容**定址，最终偏移查 `string_pool`。
+        // 这里的形态是 `leaq 0, %rax`（LEA 的 rip 形式在文本里丢了），要整段重写。
+        let mut string_pool_offs: Vec<u64> = Vec::new();
+        for (pc, data) in self.string_refs.iter() {
+            let Some(&off) = self.string_pool.get(data) else {
+                continue;
+            };
+            string_pool_offs.push(off);
+            if let Some(t) = gas_text_map.get_mut(pc) {
+                if t.contains("(%rip)") {
+                    *t = rewrite_rip_operand(t, off);
+                } else {
+                    *t = rewrite_rip_lea(t, off);
+                }
+            }
+        }
+
         // 内联汇编块 (asm_insn_log) 独立于 insn_records.
         // emit_asm_instr 在发射时用 raw_with_gas 存了用户原文, 但**没有**
         // emit_insn, 所以没有进 insn_records. 必须在此单独补进 gas_text_map,
@@ -557,10 +585,38 @@ impl Codegen {
         // .rodata section: floating-point literals and string constants
         if !self.rodata.is_empty() {
             out.push_str("\t.section .rodata\n");
-            // Output rodata contents as .byte directives
-            for chunk in self.rodata.chunks(8) {
-                let bytes: Vec<String> = chunk.iter().map(|b| format!("0x{:02x}", b)).collect();
+            // 被引用到的常量池偏移必须有标号，否则上面的 `.LC<off>(%rip)` 是未定义符号。
+            let mut pool: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+            for (_, off) in self.float_refs.iter().chain(self.x87_float_refs.iter()) {
+                if (*off as usize) < self.rodata.len() {
+                    pool.insert(*off);
+                }
+            }
+            for off in &string_pool_offs {
+                if (*off as usize) < self.rodata.len() {
+                    pool.insert(*off);
+                }
+            }
+            let mut i = 0usize;
+            while i < self.rodata.len() {
+                if pool.contains(&(i as u64)) {
+                    out.push_str(&format!(".LC{i}:\n"));
+                }
+                // 标号必须落在它自己的字节上：池偏移不一定是 8 的倍数（如 4、31），
+                // 按 8 切块会跳过它们。遇到块内的下一个标号就提前收口。
+                let mut end = (i + 8).min(self.rodata.len());
+                for p in pool.range((i as u64 + 1)..) {
+                    if (*p as usize) < end {
+                        end = *p as usize;
+                    }
+                    break;
+                }
+                let bytes: Vec<String> = self.rodata[i..end]
+                    .iter()
+                    .map(|b| format!("0x{:02x}", b))
+                    .collect();
                 out.push_str(&format!("\t.byte {}\n", bytes.join(", ")));
+                i = end;
             }
         }
 
@@ -1365,4 +1421,42 @@ impl Codegen {
             );
         }
     }
+}
+
+/// 把 RIP 相对操作数里的位移换成常量池标号：`movss 0(%rip), %xmm0` →
+/// `movss .LC12(%rip), %xmm0`。段前缀形态（`%fs:0(%rip)`）原样返回 —— 那是 TLS，
+/// 不属于常量池通道。
+fn rewrite_rip_operand(text: &str, off: u64) -> String {
+    let Some(pos) = text.find("(%rip)") else {
+        return text.to_string();
+    };
+    let head = &text[..pos];
+    let start = head
+        .rfind(|c: char| c.is_whitespace() || c == ',' || c == '(')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    if start > 0 && head.as_bytes()[start - 1] == b':' {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    out.push_str(&head[..start]);
+    out.push_str(&format!(".LC{off}"));
+    out.push_str(&text[head.len()..]);
+    out
+}
+
+/// 把 `leaq 0, %rax` 重写成 `leaq .LC12(%rip), %rax`：LEA 的 RIP 形式在文本渲染里
+/// 丢了，只剩一个 0 位移。只处理两操作数的 `lea`，其它原样返回。
+fn rewrite_rip_lea(text: &str, off: u64) -> String {
+    let mut it = text.splitn(2, char::is_whitespace);
+    let (Some(mn), Some(rest)) = (it.next(), it.next()) else {
+        return text.to_string();
+    };
+    if !mn.starts_with("lea") {
+        return text.to_string();
+    }
+    let Some((_, dst)) = rest.split_once(',') else {
+        return text.to_string();
+    };
+    format!("{mn} .LC{off}(%rip), {}", dst.trim_start())
 }
