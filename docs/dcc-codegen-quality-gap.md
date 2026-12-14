@@ -691,7 +691,7 @@ jmp    QWORD PTR [rbp+rcx*8]       ; 绝对地址跳转表
   块内事实表记账，在每次「真实表查不到、于是要发帧载入」时问影子表「本可转发吗」。
   静态候选 **21 619** 条，屏障分布：label 11 734 / pressure 6 093 / call 3 699 /
   capacity 93 / raw 0。
-* **离线扫描**（`scripts/local_slot_scan.py`）：只读反汇编 + Callgrind 的
+* **离线扫描**（`scripts/dead_value_scan.sh slots`）：只读反汇编 + Callgrind 的
   「地址→Ir」，按基本块（唯一前驱继承）找三类形态，并给出**动态权重**。
   静态候选 23 323 条，与影子表的 21 619 同一量级、口径不同 —— 两个独立实现
   互相校验，说明候选不是某一侧的实现偏好。
@@ -849,8 +849,11 @@ dcc -O2 -S sqlite3.c -o /tmp/s.sql && gcc -c /tmp/s.sql   # 一堆 Error
 
 ### 2.11 P2 第一块砖：机器层活性（只统计，2026-12-14）
 
-`scripts/block_liveness_scan.py`：反汇编 → 基本块 → `USE/DEF` → 逆向不动点求
-`LIVE_IN/LIVE_OUT`，然后回答三个「值是否还活着」的问题。它只读产物，不改编译。
+先做的是三件事：反汇编 → 基本块 → `USE/DEF` → 逆向不动点求 `LIVE_IN/LIVE_OUT`，
+然后回答三个「值是否还活着」的问题。当时的探针是按调试期脚本写的（Python），
+按仓库规则已移出仓库；**其中能长期复现的一类（死存储）改写成
+`scripts/dead_value_scan.sh deadslot`**，另外两类的读数保留在下表，标注为
+一次性探针结果。
 
 **建模上踩过两个坑，都是抽样看反汇编才发现的**（读数因此差近 100 倍）：
 
@@ -862,9 +865,9 @@ dcc -O2 -S sqlite3.c -o /tmp/s.sql && gcc -c /tmp/s.sql   # 一堆 Error
 
 | 问题 | 静态条数 | 动态 Ir | 占 dcc 总 Ir |
 |---|---:|---:|---:|
-| 调用后的帧槽装载，目的号在该点已死 | 55 | 1.33 M | 0.003% |
-| 块内 `push/pop` 配对，`pop` 的目的号已死 | 804（共 5 326） | 24.7 M | 0.06% |
-| 整函数内**从未被装载过**的帧槽，其每条存槽 | 3 878 | **342.6 M** | **0.88%** |
+| 调用后的帧槽装载，目的号在该点已死（一次性探针） | 55 | 1.33 M | 0.003% |
+| 块内 `push/pop` 配对，`pop` 的目的号已死（一次性探针） | 804（共 5 326） | 24.7 M | 0.06% |
+| 整函数内**从未被装载过**的帧槽，其每条存槽 | 3 787 | **342.6 M** | **0.88%** |
 
 最后一行是三类里最大的，而且性质不同：前两类是「值被恢复但没人用」，
 第三类是**值被写进槽之后再也没人读**。抽样确认过形态，例如：
@@ -1061,15 +1064,15 @@ scripts/ir_category.sh --pair /tmp/cg-i-gcc.out=./bin/gcc /tmp/cg-i-dcc.out=./bi
     --func sqlite3VdbeExec
 
 # 局部槽冗余：静态形态 + 动态覆盖（不改产物；只读反汇编和上面的 --dump-instr 剖面）
-python3 scripts/local_slot_scan.py ./bin/gcc --cg /tmp/cg-i-gcc.out --top 10
-python3 scripts/local_slot_scan.py ./bin/cur --cg /tmp/cg-i-dcc.out --top 10
+scripts/dead_value_scan.sh slots ./bin/gcc --cg /tmp/cg-i-gcc.out --top 10
+scripts/dead_value_scan.sh slots ./bin/cur --cg /tmp/cg-i-dcc.out --top 10
 # 只要一个函数（例：VdbeExec）
-python3 scripts/local_slot_scan.py ./bin/cur --cg /tmp/cg-i-dcc.out --only sqlite3VdbeExec
+scripts/dead_value_scan.sh slots ./bin/cur --cg /tmp/cg-i-dcc.out --func sqlite3VdbeExec
 # 编译器内的独立校验（影子表：静态候选 + 屏障分布）
 DCC_SLOT_SHADOW=1 target/release/dcc -O2 -c sqlite3.c -o /tmp/s.o 2>&1 | grep slotshadow
 
 # 机器层活性：调用后恢复装载 / push-pop 配对 / 从未被装载的帧槽
-python3 scripts/block_liveness_scan.py ./bin/cur --cg /tmp/cg-i-dcc.out --top 10
+scripts/dead_value_scan.sh deadslot ./bin/cur --cg /tmp/cg-i-dcc.out --top 10
 
 # libc memcpy 的**动态调用次数**（callgrind 的 cfn= 名字表是压缩的，
 # 直接 grep 'calls=' 会漏掉只出现一次的 id 映射）
