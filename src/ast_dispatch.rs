@@ -93,6 +93,12 @@ pub struct DispatchFacts {
     /// 这条判据的前提是「所有落入点都点得出来名」，`goto *expr` 一下就把前提推翻了：
     /// 它可以落在任何标号上，也就可能在常量存储之前。见到它就退回「标号一律清表」。
     pub any_indirect_goto: bool,
+    /// L3：所有 `goto *expr` 是否都是 `goto *table[idx]` 形态。
+    /// 只要有一处不是（运行期任意指针），间接目标集就不可枚举，必须回退到全标号。
+    pub all_indirect_gotos_are_tables: bool,
+    /// L3：函数体里所有 `&&label` 引用的标号名（去重、首次出现序）。
+    /// 静态跳表的表项就是这些地址 ⇒ 间接派发的真实目标集。
+    pub label_addrs: Vec<String>,
     /// 本函数里**定义**的标号名（`label:` 与 C++ 落地垫），按首次出现顺序去重。
     ///
     /// 为什么收它：`opt.rs::dce_block` 要判断「终止语句之后的那一段里有没有可能被
@@ -184,6 +190,8 @@ fn new_facts() -> DispatchFacts {
         goto_targets: Vec::new(),
         goto_edges: Vec::new(),
         any_indirect_goto: false,
+        all_indirect_gotos_are_tables: true,
+        label_addrs: Vec::new(),
         labels: Vec::new(),
     }
 }
@@ -199,6 +207,12 @@ fn note_goto_target(out: &mut DispatchFacts, name: &str) {
     out.goto_edges.push(name.to_string());
     if !out.goto_targets.iter().any(|n| n == name) {
         out.goto_targets.push(name.to_string());
+    }
+}
+
+fn note_label_addr(out: &mut DispatchFacts, name: &str) {
+    if !out.label_addrs.iter().any(|n| n == name) {
+        out.label_addrs.push(name.to_string());
     }
 }
 
@@ -306,6 +320,9 @@ fn walk_stmt(st: &Stmt, out: &mut DispatchFacts) {
             out.any_indirect_goto = true;
             if let Some(site) = indirect_table_site(expr) {
                 note_table(out, site.table);
+            } else {
+                // L3：目标集算不出来（运行期指针），间接派发必须保守取全标号。
+                out.all_indirect_gotos_are_tables = false;
             }
             walk_expr(expr, out);
         },
@@ -370,8 +387,10 @@ fn walk_expr(e: &Expr, out: &mut DispatchFacts) {
         | Expr::SizeofTy { .. }
         | Expr::AlignofTy { .. }
         | Expr::Offsetof { .. }
-        | Expr::LabelAddr { .. }
         | Expr::Ident { .. } => {},
+        Expr::LabelAddr { label, .. } => {
+            note_label_addr(out, &label.name);
+        },
         Expr::Unary { e: x, .. }
         | Expr::Cast { e: x, .. }
         | Expr::AddrOf { e: x, .. }
@@ -447,6 +466,22 @@ mod tests {
         panic!("测试源里没有 f");
     }
 
+    /// L3 新增的两份事实：`&&label` 集合 + 间接跳转是否全为表读。
+    fn dispatch_facts_of(src: &str) -> (Vec<String>, bool) {
+        let (prog, _d) = crate::parser::parse(src.as_bytes(), "t.c");
+        let (m, _w) = crate::ir::lower(prog).unwrap();
+        for d in m.source().decls.iter() {
+            if let Decl::Func(f) = d {
+                if f.name.name == "f" {
+                    let b = f.body.as_ref().expect("测试源里 f 必须有体");
+                    let fa = collect(b);
+                    return (fa.label_addrs, fa.all_indirect_gotos_are_tables);
+                }
+            }
+        }
+        panic!("测试源里没有 f");
+    }
+
     fn goto_targets_of(src: &str) -> Vec<String> {
         let (prog, _d) = crate::parser::parse(src.as_bytes(), "t.c");
         let (m, _w) = crate::ir::lower(prog).unwrap();
@@ -494,6 +529,27 @@ mod tests {
         );
         // `p[i]` 的 arr 不是数组而是指针变量，整条 shape 判据都不该成立
         assert!(tables.iter().all(|(n, _)| n != "p"), "指针变量的下标读不是表：{tables:?}");
+    }
+
+    /// L3：`&&label` 表项收进 label_addrs；表读形态让全表读判据保持为真。
+    #[test]
+    fn label_addrs_and_all_table_indirect_gotos() {
+        let (addrs, all_tables) = dispatch_facts_of(
+            "static void *tbl[2];\n\
+             long f(long i){ static void *t[2] = {&&a, &&b}; a: return 1; b: goto *t[i]; }",
+        );
+        assert_eq!(addrs, vec!["a".to_string(), "b".to_string()]);
+        assert!(all_tables, "goto *t[i] 是表读 ⇒ 目标集可枚举");
+    }
+
+    /// L3：只要有一处 `goto *p` 不是表读，全表读判据就转假（目标集回退全标号）。
+    #[test]
+    fn runtime_pointer_indirect_goto_disables_precise_targets() {
+        let (_addrs, all_tables) = dispatch_facts_of(
+            "static void *tbl[2];\n\
+             long f(void *p){ static void *t[2] = {&&a, &&b}; a: goto *p; b: goto *t[0]; }",
+        );
+        assert!(!all_tables, "goto *p 目标不可枚举 ⇒ 必须回退全标号");
     }
 
     /// 任何形态的 asm 都要置 `any_asm`（语句级、带跳出目标的、表达式级）。
@@ -573,6 +629,8 @@ mod tests {
                 goto_targets: vec![],
                 goto_edges: vec![],
                 any_indirect_goto: false,
+                all_indirect_gotos_are_tables: true,
+                label_addrs: vec![],
                 labels: vec![],
             };
             let got = d.primary_table().map(|s| s.to_string());

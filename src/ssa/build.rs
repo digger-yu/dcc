@@ -3429,6 +3429,32 @@ fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> 
     None
 }
 
+/// L3：从静态跳表的 `&&label` 表项算出 `goto *表[下标]` 的真实目标 BB 集。
+///
+/// 两个必要条件（`ast_dispatch` 一次遍历给出，不另起一份 walker）：
+///   * 本函数每一处 `goto *expr` 都是 `goto *表[idx]` 形态 —— 否则运行期指针
+///     可能落在任意标号上，目标集不可枚举；
+///   * 至少有一个 `&&label` 表项，且每个表项都在本函数的 `label_bbs` 里有 BB。
+/// 任一不满足 ⇒ 返回 `None`，调用方回退到「全部 label BB」的保守集。
+fn precise_dispatch_targets(f: &FuncDecl, builder: &Builder) -> Option<Vec<String>> {
+    if !crate::ssa::structure::dispatch_targets_enabled() {
+        return None;
+    }
+    let body = f.body.as_ref()?;
+    let facts = crate::ast_dispatch::collect(body);
+    if !facts.any_indirect_goto
+        || !facts.all_indirect_gotos_are_tables
+        || facts.label_addrs.is_empty()
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity(facts.label_addrs.len());
+    for name in &facts.label_addrs {
+        out.push(builder.label_bbs.get(name)?.clone());
+    }
+    Some(out)
+}
+
 fn build_ssa_once(
     f: &FuncDecl,
     addr_taken: HashSet<String>,
@@ -3548,6 +3574,8 @@ fn build_ssa_once(
             b.term = Terminator::Ret { val: None };
         }
     }
+    // L3：趁 builder 还完整，先算出间接派发的精确目标集（`builder.func` 随后被移走）。
+    let precise_targets = precise_dispatch_targets(f, &builder);
     let mut func = builder.func;
     // Insert phi nodes at loop headers for variables modified in loop bodies.
     // This enables SSA optimization passes to correctly analyze loop-carried
@@ -3592,7 +3620,11 @@ fn build_ssa_once(
     // 也不据此共用寄存器（见 `regalloc::plan_for` 的 `shared_slots`），而活性的
     // 保守性由 `Dispatch` 本身的后继集合保证。
     if !builder.pending_dispatch.is_empty() {
-        let mut targets: Vec<String> = builder.label_bbs.values().cloned().collect();
+        // L3：间接派发的后继收窄到跳表表项引用的真实标号。只有「全部间接跳转
+        // 都是 `goto *表[idx]`」且每个 `&&label` 都有对应 label BB 时才收窄；
+        // 任一前提不成立就回退到全标号（保守）。`DCC_DISPATCH_TARGETS=0` 关闭。
+        let mut targets: Vec<String> =
+            precise_targets.unwrap_or_else(|| builder.label_bbs.values().cloned().collect());
         targets.sort();
         targets.dedup();
         for (bb, target) in &builder.pending_dispatch {

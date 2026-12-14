@@ -304,6 +304,22 @@ pub fn unstructured_rebuild_enabled() -> bool {
     })
 }
 
+/// L3：`goto *表[下标]` 的 `Dispatch` 后继是否收窄到跳表表项引用的标号。
+///
+/// 旧口径把**全部** label BB 都当后继（`Dispatch.targets`），于是每个派发点
+/// 都有一条到每个 case 的边：VdbeExec 85 个 opcode ⇒ O(85²) 前驱，phi 与
+/// 活性的精度都被这些「永不发生」的边稀释。静态跳表的表项是 `&&label`，
+/// 目标集在编译期可数；只要函数里每一处间接跳转都是 `goto *表[idx]`，
+/// 就把后继收窄到表项标号。`DCC_DISPATCH_TARGETS=0` 回退到全标号（A/B）。
+pub fn dispatch_targets_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_DISPATCH_TARGETS")
+            .map(|s| s != "0")
+            .unwrap_or(true)
+    })
+}
+
 /// `DCC_SSA_UNSTRUCT_ONLY`：把上面的重建限制在名单内的函数（空 = 不限制）。
 ///
 /// 只用于分诊：整文件级 ddmin 只能靠名单，单名开关跑几千轮。不进任何判据。
