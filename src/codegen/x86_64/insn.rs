@@ -38,6 +38,16 @@ pub trait BoolExpect {
     fn expect(self, msg: &str);
 }
 
+/// 8 位位移的 gas 文本：**有符号**。`{:#x}` 直接套 i8 会印成补码（-24 → `0xe8`），
+/// 重新汇编就变成 +232 的访存（实测 sqlite `sqlite3_mprintf` 的帧槽写偏 256 字节）。
+fn gas_disp8(v: i8) -> String {
+    if v < 0 {
+        format!("-{:#x}", -(v as i16))
+    } else {
+        format!("{:#x}", v)
+    }
+}
+
 impl BoolExpect for bool {
     #[track_caller]
     fn expect(self, msg: &str) {
@@ -755,7 +765,7 @@ impl Insn {
             _ => "/* alu */",
         };
         let disp_str = if disp_len == 1 {
-            format!("{:#x}", disp_bytes[0] as i8)
+            gas_disp8(disp_bytes[0] as i8)
         } else {
             format!("{:#x}", i32::from_le_bytes(disp_bytes))
         };
@@ -803,7 +813,7 @@ impl Insn {
             _ => "/* alu */",
         };
         let disp_str = if disp_len == 1 {
-            format!("{:#x}", disp_bytes[0] as i8)
+            gas_disp8(disp_bytes[0] as i8)
         } else {
             format!("{:#x}", i32::from_le_bytes(disp_bytes))
         };
@@ -841,7 +851,7 @@ impl Insn {
         out.extend_from_slice(&imm32);
         use crate::codegen::x86_64::emit::gas::REG64;
         let disp_str = if disp_len == 1 {
-            format!("{:#x}", disp_bytes[0] as i8)
+            gas_disp8(disp_bytes[0] as i8)
         } else {
             format!("{:#x}", i32::from_le_bytes(disp_bytes))
         };
@@ -938,7 +948,7 @@ impl Insn {
         let disp_str = if disp_len == 0 {
             format!("({})", REG64[(base & 15) as usize])
         } else if disp_len == 1 {
-            format!("{:#x}({})", disp_bytes[0] as i8, REG64[(base & 15) as usize])
+            format!("{}({})", gas_disp8(disp_bytes[0] as i8), REG64[(base & 15) as usize])
         } else {
             format!("{:#x}({})", i32::from_le_bytes(disp_bytes), REG64[(base & 15) as usize])
         };

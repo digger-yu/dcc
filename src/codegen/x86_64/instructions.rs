@@ -3847,17 +3847,28 @@ impl Codegen {
         // （不在发射前拿 `pos()+insn_len-4`：理由见 `emit_global_addr_lea` 那条注释。）
         // 附加 gas 文本 (与旧手写对齐, 用于调试输出).
         let mut insn = insn;
-        let dst_name = match sz {
-            4 if is_signed => crate::codegen::x86_64::abi::regnames::att_name_of_num(reg, 64)
-                .unwrap_or_else(|| "%rax".to_string()),
-            4 => crate::codegen::x86_64::abi::regnames::att_name_of_num(reg, 32)
-                .unwrap_or_else(|| "%eax".to_string()),
-            _ => crate::codegen::x86_64::abi::regnames::att_name_of_num(reg, 64)
-                .unwrap_or_else(|| "%rax".to_string()),
+        // 文本必须与**编码选择**同源：1/2 字节走 movsx/movzx、4 字节有符号走
+        // movsxd、4 字节无符号走 movl、8 字节走 movq。旧写法一律印 `mov`，
+        // `-S` 重汇编就变成不同宽度的装载（实测 sqlite `finalDbSize` 等：
+        // `movsxd rax,[rip]` 被印成 `mov rax,(%rip)`，读 8 字节而不是符号扩展 4 字节）。
+        let r32 = |r: u8| {
+            crate::codegen::x86_64::abi::regnames::att_name_of_num(r, 32)
+                .unwrap_or_else(|| "%eax".to_string())
         };
-        // 文本必须用**解析后的符号名**（静态局部是 `.LslN_func_name`），否则
-        // `-S` 里引用的是源码名，而定义节写的是符号名 —— 再汇编就变未定义符号。
-        insn.gas_text = Some(format!("mov {}(%rip), {}", resolved, dst_name));
+        let r64 = |r: u8| {
+            crate::codegen::x86_64::abi::regnames::att_name_of_num(r, 64)
+                .unwrap_or_else(|| "%rax".to_string())
+        };
+        let (mnem, dst_name) = match sz {
+            1 if is_signed => ("movsbl", r32(reg)),
+            1 => ("movzbl", r32(reg)),
+            2 if is_signed => ("movswl", r32(reg)),
+            2 => ("movzwl", r32(reg)),
+            4 if is_signed => ("movsxd", r64(reg)),
+            4 => ("movl", r32(reg)),
+            _ => ("movq", r64(reg)),
+        };
+        insn.gas_text = Some(format!("{mnem} {}(%rip), {}", resolved, dst_name));
         self.emit_insn(&insn);
         let disp32_pos = self.pos() - 4;
         if tls_exec {

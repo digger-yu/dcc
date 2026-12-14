@@ -378,7 +378,13 @@ impl Codegen {
     }
     pub(crate) fn emit_func_addr(&mut self, dst: u8, name: &str) {
         // LEA/MOV dst, [rip+disp32] via typed constructors (encoder 字节与手写等价).
-        let lea_rip = |dst: u8, disp: i32| -> Insn {
+        // 文本必须带符号名：类型化 `Lea{rip_relative}` 的渲染器只知道 disp=0，
+        // `-S` 会印成 `leaq 0, %rax`（绝对地址 0），重新汇编后调用直接跑飞。
+        let sym_gas = {
+            use crate::codegen::x86_64::emit::gas::REG64 as GAS_REG64;
+            format!("lea {}(%rip), {}", name, GAS_REG64[(dst & 15) as usize])
+        };
+        let lea_rip = move |dst: u8, disp: i32| -> Insn {
             Insn::new(
                 crate::codegen::x86_64::opcode::X86_64Opcode::Lea {
                     dst: crate::codegen::x86_64::opcode::Operand::Reg(
@@ -395,6 +401,7 @@ impl Codegen {
                 },
                 &[],
             )
+            .with_gas(sym_gas.clone())
         };
         if !self.relocatable {
             // ET_EXEC: LEA + label_addr_refs
@@ -412,12 +419,15 @@ impl Codegen {
         } else {
             // 外部/未定义函数 (small model): MOV dst, [RIP+disp32] → GOT 间接
             // mov dst, [rip+disp32] B64 via typed MovRm rip (字节等价).
-            self.emit_insn(&Insn::mov_rm_rip(
-                true,
-                crate::codegen::shared::asm_operand::Width::B64,
-                dst,
-                0,
-            ));
+            use crate::codegen::x86_64::emit::gas::REG64 as GAS_REG64;
+            self.emit_insn(
+                &Insn::mov_rm_rip(true, crate::codegen::shared::asm_operand::Width::B64, dst, 0)
+                    .with_gas(format!(
+                        "mov {}@GOTPCREL(%rip), {}",
+                        name,
+                        GAS_REG64[(dst & 15) as usize]
+                    )),
+            );
             let disp32_pos = self.pos() - 4;
             // MOV 指令加载 GOT 条目地址 → GOTPCREL
             self.pending_func_addr_rels

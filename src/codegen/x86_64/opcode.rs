@@ -2822,8 +2822,12 @@ impl X86_64Opcode {
                     CondCode::O => 0x90,
                     CondCode::No => 0x91,
                 };
-                // Regs 8..15 (sil/dil/bpl etc) require REX prefix to avoid
-                // interpreting as ah/ch/dh/bh. We always emit REX.B set iff idx>=8.
+                // 注意：idx 4..7 在本后端有**两种**含义，由调用方的 gas 文本决定：
+                // 条件合并路径（`setnp %ah; and %ah,%al`）明确要 ah/ch/dh/bh（不发
+                // REX），其余路径按 spl/bpl/sil/dil 打印。`Setcc` 只有 `dst` 一个字段，
+                // 编码端区分不了，所以这里保持历史字节（idx>=8 才发 REX.B）——
+                // 单方面补 0x40 会把条件合并路径的 `%ah` 变成 `%spl`（快照
+                // pr105613/cmpsf-1 立刻红）。
                 let mut out = Vec::with_capacity(5);
                 if *reg_idx >= 8 {
                     out.push(0x41);
