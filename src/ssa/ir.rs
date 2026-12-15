@@ -412,6 +412,32 @@ impl OrderedNameSet {
     }
 }
 
+/// 短路/三元在 SSA CFG 中的显式区域记录。
+///
+/// 由 `Builder::lower_short_circuit_cfg` / `lower_cond_cfg` 在造块时登记：
+/// 结构化重建不再靠 `branch_join` 猜路径收敛，而是按这份区域账本把
+/// `pre -> {rhs, join}` / `pre -> {then, else, join}` diamond 折叠成结构化
+/// 条件赋值，并在循环头把条件区域作为 `while (1)` 循环体前缀发射。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CondRegionKind {
+    AndAnd,
+    OrOr,
+    Cond,
+}
+
+#[derive(Clone, Debug)]
+pub struct CondRegion {
+    pub kind: CondRegionKind,
+    /// 发出条件分支的块（区域入口）。
+    pub pre: String,
+    /// `&&`/`||` 的右操作数入口；`?:` 的 then 臂入口。
+    pub rhs_or_then: String,
+    /// `?:` 的 else 臂入口；`&&`/`||` 为 `None`。
+    pub else_entry: Option<String>,
+    /// 区域汇合块（含结果 phi）。
+    pub join: String,
+}
+
 #[derive(Debug)]
 pub struct Function {
     pub name: String,
@@ -489,6 +515,10 @@ pub struct Function {
     /// （实测 `sqlite3Malloc` 的 `sqlite3_mutex_leave` 整个消失 ⇒ 死锁）。
     /// 直译没有这个表达问题：块序、标签、内边拷贝全是逐块机械展开。
     pub force_flat: bool,
+    /// 短路/三元 CFG 区域账本（结构化重建按它折叠，退化为普通 CFG 时块名匹配失败可忽略）。
+    pub cond_regions: Vec<CondRegion>,
+    /// 该函数是否由「短路/三元条件 CFG 重试」构建（用于重建后尺寸/收益门控）。
+    pub cond_retry: bool,
     /// SSA 值的**家**。数据形态与改写入口在 `ssa/location.rs`。
     ///
     /// 为什么放在 `Function` 而不是 `ast::Ident`：编号是后端事实、`Ident` 只能表达
@@ -588,6 +618,8 @@ impl Function {
             eh_reentry_labels: Vec::new(),
             goto_labels: Vec::new(),
             force_flat: false,
+            cond_regions: Vec::new(),
+            cond_retry: false,
             value_loc: crate::ssa::location::LocMap::empty(),
             local_splits: crate::ssa::location::Splits::default(),
             const_int_tys: HashMap::new(),
@@ -654,6 +686,8 @@ impl Function {
             eh_reentry_labels: self.eh_reentry_labels.clone(),
             goto_labels: self.goto_labels.clone(),
             force_flat: self.force_flat,
+            cond_regions: self.cond_regions.clone(),
+            cond_retry: self.cond_retry,
             // 位置表也必须跟着带走，但只能走显式 `fork()`：名字就是「我知道我在
             // 把位置表一起带走」的声明，而不是 derive 的默认行为。
             value_loc: self.value_loc.fork(),

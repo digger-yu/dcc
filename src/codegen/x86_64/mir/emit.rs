@@ -1,0 +1,1991 @@
+// src/codegen/x86_64/mir/emit.rs - x86_64 encoder/emitter for selected MIR.
+//
+// The emitter is intentionally self-contained: it encodes the MIR instruction
+// set directly (ModRM/SIB/REX, SSE scalar ops, branches, calls) and reuses the
+// existing Codegen relocation/string/float/CFI plumbing so ET_REL, ET_EXEC,
+// COFF and `-S` all see the same byte stream as the rest of the backend.
+
+use crate::ast::{BlockItem, Decl, FuncDecl, Program, Stmt, Type};
+use crate::codegen::x86_64::codegen::{DebugVarLoc, JumpKind};
+use crate::codegen::x86_64::eh_tables::FuncCfi;
+use crate::codegen::x86_64::insn::Insn;
+use crate::codegen::x86_64::Codegen;
+use crate::location::{Location, RegBank, RegId};
+
+use super::frame::{self, FrameLayout};
+use super::ir::*;
+use super::isel;
+use super::lower;
+use super::regalloc::{self, AllocLoc};
+
+const RAX: u8 = 0;
+const RCX: u8 = 1;
+const RDX: u8 = 2;
+const RSP: u8 = 4;
+const RBP: u8 = 5;
+const R13: u8 = 13;
+
+fn emit(cg: &mut Codegen, bytes: &[u8]) {
+    if !bytes.is_empty() {
+        cg.emit_insn(&Insn::raw_bytes(bytes));
+    }
+}
+
+fn rex_prefix(w: bool, r: u8, x: u8, b: u8, force: bool) -> Option<u8> {
+    let mut rex = 0x40u8;
+    let mut needed = force;
+    if w {
+        rex |= 0x08;
+        needed = true;
+    }
+    if r >= 8 {
+        rex |= 0x04;
+        needed = true;
+    }
+    if x >= 8 {
+        rex |= 0x02;
+        needed = true;
+    }
+    if b >= 8 {
+        rex |= 0x01;
+        needed = true;
+    }
+    if needed {
+        Some(rex)
+    } else {
+        None
+    }
+}
+
+fn push_rex(out: &mut Vec<u8>, w: bool, r: u8, x: u8, b: u8, force: bool) {
+    if let Some(rex) = rex_prefix(w, r, x, b, force) {
+        out.push(rex);
+    }
+}
+
+fn modrm_reg(reg_field: u8, rm: u8) -> u8 {
+    0xC0 | ((reg_field & 7) << 3) | (rm & 7)
+}
+
+fn push_modrm_mem(out: &mut Vec<u8>, reg_field: u8, base: u8, index: Option<(u8, u8)>, disp: i64) {
+    let rm = base & 7;
+    let need_sib = index.is_some() || rm == 4;
+    let mod_bits: u8 = if disp == 0 && rm != 5 {
+        0
+    } else if (-128..=127).contains(&disp) {
+        1
+    } else {
+        2
+    };
+    let rm_field = if need_sib { 4 } else { rm };
+    out.push((mod_bits << 6) | ((reg_field & 7) << 3) | rm_field);
+    if need_sib {
+        let (scale, idx_field) = match index {
+            Some((idx, scale)) => {
+                let sc = match scale {
+                    1 => 0,
+                    2 => 1,
+                    4 => 2,
+                    8 => 3,
+                    _ => 0,
+                };
+                (sc, idx & 7)
+            },
+            None => (0, 4),
+        };
+        out.push((scale << 6) | (idx_field << 3) | (base & 7));
+    }
+    match mod_bits {
+        1 => out.push(disp as i8 as u8),
+        2 => out.extend_from_slice(&(disp as i32).to_le_bytes()),
+        _ => {},
+    }
+}
+
+fn emit_mov_imm(cg: &mut Codegen, dst: u8, imm: i64, width: u8) {
+    let mut out = Vec::new();
+    match width {
+        1 => {
+            let force = dst >= 4;
+            push_rex(&mut out, false, 0, 0, dst, force);
+            out.push(0xB0 + (dst & 7));
+            out.push(imm as u8);
+        },
+        2 => {
+            out.push(0x66);
+            push_rex(&mut out, false, 0, 0, dst, false);
+            out.push(0xB8 + (dst & 7));
+            out.extend_from_slice(&(imm as u16).to_le_bytes());
+        },
+        4 => {
+            push_rex(&mut out, false, 0, 0, dst, false);
+            out.push(0xB8 + (dst & 7));
+            out.extend_from_slice(&(imm as u32).to_le_bytes());
+        },
+        _ => {
+            if imm >= i32::MIN as i64 && imm <= i32::MAX as i64 {
+                push_rex(&mut out, true, 0, 0, dst, false);
+                out.push(0xC7);
+                out.push(modrm_reg(0, dst));
+                out.extend_from_slice(&(imm as i32).to_le_bytes());
+            } else {
+                push_rex(&mut out, true, 0, 0, dst, false);
+                out.push(0xB8 + (dst & 7));
+                out.extend_from_slice(&(imm as u64).to_le_bytes());
+            }
+        },
+    }
+    emit(cg, &out);
+}
+
+fn gp_of(r: Reg) -> Option<u8> {
+    match r {
+        Reg::Phys(p) if p.class == RegClass::Gp => Some(p.num),
+        _ => None,
+    }
+}
+
+fn xmm_of(r: Reg) -> Option<u8> {
+    match r {
+        Reg::Phys(p) if p.class == RegClass::Xmm => Some(p.num),
+        _ => None,
+    }
+}
+
+fn emit_mov_rr(cg: &mut Codegen, dst: u8, src: u8, width: u8) {
+    if dst == src && width >= 4 {
+        return;
+    }
+    let mut out = Vec::new();
+    match width {
+        1 => {
+            push_rex(&mut out, false, src, 0, dst, src >= 4 || dst >= 4);
+            out.push(0x88);
+            out.push(modrm_reg(src, dst));
+        },
+        2 => {
+            out.push(0x66);
+            push_rex(&mut out, false, src, 0, dst, false);
+            out.push(0x89);
+            out.push(modrm_reg(src, dst));
+        },
+        4 => {
+            push_rex(&mut out, false, src, 0, dst, false);
+            out.push(0x89);
+            out.push(modrm_reg(src, dst));
+        },
+        _ => {
+            push_rex(&mut out, true, src, 0, dst, false);
+            out.push(0x89);
+            out.push(modrm_reg(src, dst));
+        },
+    }
+    emit(cg, &out);
+}
+
+fn emit_mov_xmm_rr(cg: &mut Codegen, dst: u8, src: u8, width: u8) {
+    if dst == src {
+        return;
+    }
+    let mut out = Vec::new();
+    out.push(if width == 4 { 0xF3 } else { 0xF2 });
+    push_rex(&mut out, false, dst, 0, src, false);
+    out.extend_from_slice(&[0x0F, 0x10, modrm_reg(dst, src)]);
+    emit(cg, &out);
+}
+
+fn emit_load(
+    cg: &mut Codegen,
+    dst: Reg,
+    base: Reg,
+    index: Option<(Reg, u8)>,
+    disp: i64,
+    width: u8,
+    signed: bool,
+) {
+    let base_n = gp_of(base).unwrap_or(RSP);
+    let idx_n = index.and_then(|(r, s)| gp_of(r).map(|n| (n, s)));
+    let mut out = Vec::new();
+    if let Some(xmm) = xmm_of(dst) {
+        out.push(if width == 4 { 0xF3 } else { 0xF2 });
+        let (ix, is) = idx_n.unwrap_or((0, 1));
+        let x = if idx_n.is_some() { ix } else { 0 };
+        let _ = is;
+        push_rex(&mut out, false, xmm, x, base_n, false);
+        out.extend_from_slice(&[0x0F, 0x10]);
+        push_modrm_mem(&mut out, xmm, base_n, idx_n, disp);
+        emit(cg, &out);
+        return;
+    }
+    let Some(dst_n) = gp_of(dst) else { return };
+    let (ix, _) = idx_n.unwrap_or((0, 1));
+    let x = if idx_n.is_some() { ix } else { 0 };
+    match width {
+        1 if signed => {
+            push_rex(&mut out, true, dst_n, x, base_n, false);
+            out.extend_from_slice(&[0x0F, 0xBE]);
+            push_modrm_mem(&mut out, dst_n, base_n, idx_n, disp);
+        },
+        1 => {
+            push_rex(&mut out, false, dst_n, x, base_n, false);
+            out.extend_from_slice(&[0x0F, 0xB6]);
+            push_modrm_mem(&mut out, dst_n, base_n, idx_n, disp);
+        },
+        2 if signed => {
+            push_rex(&mut out, true, dst_n, x, base_n, false);
+            out.extend_from_slice(&[0x0F, 0xBF]);
+            push_modrm_mem(&mut out, dst_n, base_n, idx_n, disp);
+        },
+        2 => {
+            push_rex(&mut out, false, dst_n, x, base_n, false);
+            out.extend_from_slice(&[0x0F, 0xB7]);
+            push_modrm_mem(&mut out, dst_n, base_n, idx_n, disp);
+        },
+        4 if signed => {
+            push_rex(&mut out, true, dst_n, x, base_n, false);
+            out.push(0x63);
+            push_modrm_mem(&mut out, dst_n, base_n, idx_n, disp);
+        },
+        4 => {
+            push_rex(&mut out, false, dst_n, x, base_n, false);
+            out.push(0x8B);
+            push_modrm_mem(&mut out, dst_n, base_n, idx_n, disp);
+        },
+        _ => {
+            push_rex(&mut out, true, dst_n, x, base_n, false);
+            out.push(0x8B);
+            push_modrm_mem(&mut out, dst_n, base_n, idx_n, disp);
+        },
+    }
+    emit(cg, &out);
+}
+
+fn emit_store(
+    cg: &mut Codegen,
+    base: Reg,
+    index: Option<(Reg, u8)>,
+    disp: i64,
+    src: &Value,
+    width: u8,
+) {
+    let base_n = gp_of(base).unwrap_or(RSP);
+    let idx_n = index.and_then(|(r, s)| gp_of(r).map(|n| (n, s)));
+    if let Value::Reg(r) = src {
+        if let Some(xmm) = xmm_of(*r) {
+            let mut out = Vec::new();
+            out.push(if width == 4 { 0xF3 } else { 0xF2 });
+            let x = idx_n.map(|(n, _)| n).unwrap_or(0);
+            push_rex(&mut out, false, xmm, x, base_n, false);
+            out.extend_from_slice(&[0x0F, 0x11]);
+            push_modrm_mem(&mut out, xmm, base_n, idx_n, disp);
+            emit(cg, &out);
+            return;
+        }
+    }
+    // Immediate store.
+    if let Value::Imm(imm) = src {
+        let mut out = Vec::new();
+        let fits = width <= 4 || (*imm >= i32::MIN as i64 && *imm <= i32::MAX as i64);
+        let use_imm64 = width == 8 && fits;
+        if *imm < i32::MIN as i64 || *imm > i32::MAX as i64 {
+            // Large 64-bit immediate store; should have been materialised by
+            // frame rewrite.  Fall back to low 32 bits (would be a bug, so
+            // assert in debug builds).
+            debug_assert!(width != 8, "large immediate store was not materialised");
+        }
+        match width {
+            1 => {
+                push_rex(&mut out, false, 0, idx_n.map(|(n, _)| n).unwrap_or(0), base_n, false);
+                out.push(0xC6);
+                push_modrm_mem(&mut out, 0, base_n, idx_n, disp);
+                out.push(*imm as u8);
+            },
+            2 => {
+                out.push(0x66);
+                push_rex(&mut out, false, 0, idx_n.map(|(n, _)| n).unwrap_or(0), base_n, false);
+                out.push(0xC7);
+                push_modrm_mem(&mut out, 0, base_n, idx_n, disp);
+                out.extend_from_slice(&(*imm as u16).to_le_bytes());
+            },
+            4 => {
+                push_rex(&mut out, false, 0, idx_n.map(|(n, _)| n).unwrap_or(0), base_n, false);
+                out.push(0xC7);
+                push_modrm_mem(&mut out, 0, base_n, idx_n, disp);
+                out.extend_from_slice(&(*imm as u32).to_le_bytes());
+            },
+            _ => {
+                let _ = use_imm64;
+                if fits {
+                    push_rex(&mut out, true, 0, idx_n.map(|(n, _)| n).unwrap_or(0), base_n, false);
+                    out.push(0xC7);
+                    push_modrm_mem(&mut out, 0, base_n, idx_n, disp);
+                    out.extend_from_slice(&(*imm as i32).to_le_bytes());
+                } else {
+                    debug_assert!(false, "large immediate store was not materialised");
+                }
+            },
+        }
+        emit(cg, &out);
+        return;
+    }
+    let Some(src_n) = src.reg().and_then(gp_of) else {
+        return;
+    };
+    let mut out = Vec::new();
+    let x = idx_n.map(|(n, _)| n).unwrap_or(0);
+    match width {
+        1 => {
+            push_rex(&mut out, false, src_n, x, base_n, src_n >= 4);
+            out.push(0x88);
+            push_modrm_mem(&mut out, src_n, base_n, idx_n, disp);
+        },
+        2 => {
+            out.push(0x66);
+            push_rex(&mut out, false, src_n, x, base_n, false);
+            out.push(0x89);
+            push_modrm_mem(&mut out, src_n, base_n, idx_n, disp);
+        },
+        4 => {
+            push_rex(&mut out, false, src_n, x, base_n, false);
+            out.push(0x89);
+            push_modrm_mem(&mut out, src_n, base_n, idx_n, disp);
+        },
+        _ => {
+            push_rex(&mut out, true, src_n, x, base_n, false);
+            out.push(0x89);
+            push_modrm_mem(&mut out, src_n, base_n, idx_n, disp);
+        },
+    }
+    emit(cg, &out);
+}
+
+fn alu_digit(op: AluOp) -> Option<u8> {
+    match op {
+        AluOp::Add => Some(0),
+        AluOp::Or => Some(1),
+        AluOp::And => Some(4),
+        AluOp::Sub => Some(5),
+        AluOp::Xor => Some(6),
+    }
+}
+
+fn alu_reg_opcode(op: AluOp, width: u8) -> u8 {
+    let base = match op {
+        AluOp::Add => 0x01,
+        AluOp::Or => 0x09,
+        AluOp::And => 0x21,
+        AluOp::Sub => 0x29,
+        AluOp::Xor => 0x31,
+    };
+    if width == 1 {
+        base - 1
+    } else {
+        base
+    }
+}
+
+fn emit_alu_imm(cg: &mut Codegen, op: AluOp, dst: u8, imm: i64, width: u8) {
+    let Some(digit) = alu_digit(op) else { return };
+    let mut out = Vec::new();
+    let width = width.max(1);
+    if width == 2 {
+        out.push(0x66);
+    }
+    push_rex(&mut out, width == 8, 0, 0, dst, width == 1 && dst >= 4);
+    if width == 1 {
+        out.push(0x80);
+        out.push(modrm_reg(digit, dst));
+        out.push(imm as u8);
+    } else if imm >= i8::MIN as i64 && imm <= i8::MAX as i64 {
+        out.push(0x83);
+        out.push(modrm_reg(digit, dst));
+        out.push(imm as i8 as u8);
+    } else {
+        out.push(0x81);
+        out.push(modrm_reg(digit, dst));
+        if width == 2 {
+            out.extend_from_slice(&(imm as i16).to_le_bytes());
+        } else {
+            out.extend_from_slice(&(imm as i32).to_le_bytes());
+        }
+    }
+    emit(cg, &out);
+}
+
+fn emit_alu_reg(cg: &mut Codegen, op: AluOp, dst: u8, src: u8, width: u8) {
+    let mut out = Vec::new();
+    if width == 2 {
+        out.push(0x66);
+    }
+    push_rex(&mut out, width == 8, src, 0, dst, width == 1 && (src >= 4 || dst >= 4));
+    out.push(alu_reg_opcode(op, width));
+    out.push(modrm_reg(src, dst));
+    emit(cg, &out);
+}
+
+fn emit_cmp(cg: &mut Codegen, lhs: Value, rhs: Value, width: u8) {
+    let lhs = match lhs {
+        Value::Reg(Reg::Phys(PhysReg {
+            class: RegClass::Gp,
+            num,
+        })) => num,
+        Value::Imm(_) => return,
+        _ => return,
+    };
+    match rhs {
+        Value::Imm(imm) => {
+            let mut out = Vec::new();
+            if width == 2 {
+                out.push(0x66);
+            }
+            push_rex(&mut out, width == 8, 0, 0, lhs, width == 1 && lhs >= 4);
+            if width == 1 {
+                out.push(0x80);
+                out.push(modrm_reg(7, lhs));
+                out.push(imm as u8);
+            } else if imm >= i8::MIN as i64 && imm <= i8::MAX as i64 {
+                out.push(0x83);
+                out.push(modrm_reg(7, lhs));
+                out.push(imm as i8 as u8);
+            } else {
+                out.push(0x81);
+                out.push(modrm_reg(7, lhs));
+                if width == 2 {
+                    out.extend_from_slice(&(imm as i16).to_le_bytes());
+                } else {
+                    out.extend_from_slice(&(imm as i32).to_le_bytes());
+                }
+            }
+            emit(cg, &out);
+        },
+        Value::Reg(Reg::Phys(PhysReg {
+            class: RegClass::Gp,
+            num: src,
+        })) => {
+            let mut out = Vec::new();
+            if width == 2 {
+                out.push(0x66);
+            }
+            push_rex(&mut out, width == 8, src, 0, lhs, width == 1 && (src >= 4 || lhs >= 4));
+            out.push(if width == 1 { 0x38 } else { 0x39 });
+            out.push(modrm_reg(src, lhs));
+            emit(cg, &out);
+        },
+        _ => {},
+    }
+}
+
+fn cc_code(cc: Cc) -> u8 {
+    match cc {
+        Cc::O => 0x90,
+        Cc::No => 0x91,
+        Cc::B => 0x92,
+        Cc::Ae => 0x93,
+        Cc::E => 0x94,
+        Cc::Ne => 0x95,
+        Cc::Be => 0x96,
+        Cc::A => 0x97,
+        Cc::S => 0x98,
+        Cc::Ns => 0x99,
+        Cc::P => 0x9A,
+        Cc::Np => 0x9B,
+        Cc::L => 0x9C,
+        Cc::Ge => 0x9D,
+        Cc::Le => 0x9E,
+        Cc::G => 0x9F,
+    }
+}
+
+fn emit_setcc(cg: &mut Codegen, cc: Cc, dst_reg: Reg) {
+    let Some(dst) = gp_of(dst_reg) else { return };
+    let mut out = Vec::new();
+    // setcc r/m8: 0F 9x /0
+    push_rex(&mut out, false, 0, 0, dst, dst >= 4);
+    out.extend_from_slice(&[0x0F, cc_code(cc)]);
+    out.push(modrm_reg(0, dst));
+    // movzx dst64, dst8
+    push_rex(&mut out, true, dst, 0, dst, false);
+    out.extend_from_slice(&[0x0F, 0xB6]);
+    out.push(modrm_reg(dst, dst));
+    emit(cg, &out);
+}
+
+fn emit_test_self(cg: &mut Codegen, reg: Reg, width: u8) {
+    let Some(n) = gp_of(reg) else { return };
+    let mut out = Vec::new();
+    if width == 2 {
+        out.push(0x66);
+    }
+    push_rex(&mut out, width == 8, n, 0, n, width == 1 && n >= 4);
+    out.push(if width == 1 { 0x84 } else { 0x85 });
+    out.push(modrm_reg(n, n));
+    emit(cg, &out);
+}
+
+fn emit_jcc(cg: &mut Codegen, cc: Cc, target: &str) {
+    // Reuse Codegen::jmp_rel32 for the conditions it knows; parity variants
+    // are emitted raw with the same rel32 pending-jump contract.
+    let jk = match cc {
+        Cc::E => Some(JumpKind::Je),
+        Cc::Ne => Some(JumpKind::Jne),
+        Cc::L => Some(JumpKind::Jl),
+        Cc::Le => Some(JumpKind::Jle),
+        Cc::G => Some(JumpKind::Jg),
+        Cc::Ge => Some(JumpKind::Jge),
+        Cc::B => Some(JumpKind::Jb),
+        Cc::Ae => Some(JumpKind::Jae),
+        Cc::A => Some(JumpKind::Ja),
+        Cc::Be => Some(JumpKind::Jbe),
+        Cc::Ns => Some(JumpKind::Jns),
+        Cc::O => Some(JumpKind::Jo),
+        _ => None,
+    };
+    if let Some(k) = jk {
+        cg.jmp_rel32(target, k);
+        return;
+    }
+    let at = cg.pos();
+    let bytes = [0x0F, cc_code(cc) - 0x10, 0, 0, 0, 0];
+    emit(cg, &bytes);
+    cg.pending
+        .push(crate::codegen::x86_64::codegen::PendingJump {
+            at,
+            target: target.to_string(),
+            kind: JumpKind::Jne,
+            disp_offset: at + 2,
+            next_ip: at + 6,
+            is_push_imm: false,
+        });
+}
+
+fn emit_push(cg: &mut Codegen, reg: u8) {
+    let mut out = Vec::new();
+    if reg >= 8 {
+        out.push(0x41);
+    }
+    out.push(0x50 + (reg & 7));
+    emit(cg, &out);
+}
+
+fn emit_pop(cg: &mut Codegen, reg: u8) {
+    let mut out = Vec::new();
+    if reg >= 8 {
+        out.push(0x41);
+    }
+    out.push(0x58 + (reg & 7));
+    emit(cg, &out);
+}
+
+fn emit_le_frame(cg: &mut Codegen, dst: u8, base: u8, disp: i64) {
+    let mut out = Vec::new();
+    push_rex(&mut out, true, dst, 0, base, false);
+    out.push(0x8D);
+    push_modrm_mem(&mut out, dst, base, None, disp);
+    emit(cg, &out);
+}
+
+fn emit_sub_rsp(cg: &mut Codegen, bytes: i64) {
+    if bytes == 0 {
+        return;
+    }
+    if bytes >= i32::MIN as i64 && bytes <= i32::MAX as i64 {
+        let mut out = Vec::new();
+        push_rex(&mut out, true, 0, 0, RSP, false);
+        if bytes <= i8::MAX as i64 {
+            out.push(0x83);
+            out.push(modrm_reg(5, RSP));
+            out.push(bytes as i8 as u8);
+        } else {
+            out.push(0x81);
+            out.push(modrm_reg(5, RSP));
+            out.extend_from_slice(&(bytes as i32).to_le_bytes());
+        }
+        emit(cg, &out);
+    }
+}
+
+fn emit_add_rsp(cg: &mut Codegen, bytes: i64) {
+    if bytes == 0 {
+        return;
+    }
+    if bytes >= i32::MIN as i64 && bytes <= i32::MAX as i64 {
+        let mut out = Vec::new();
+        push_rex(&mut out, true, 0, 0, RSP, false);
+        if bytes <= i8::MAX as i64 {
+            out.push(0x83);
+            out.push(modrm_reg(0, RSP));
+            out.push(bytes as i8 as u8);
+        } else {
+            out.push(0x81);
+            out.push(modrm_reg(0, RSP));
+            out.extend_from_slice(&(bytes as i32).to_le_bytes());
+        }
+        emit(cg, &out);
+    }
+}
+
+fn emit_ret(cg: &mut Codegen) {
+    cg.emit_insn(&Insn::raw_with_gas(&[0xC3], "ret"));
+}
+
+fn emit_ud2(cg: &mut Codegen) {
+    emit(cg, &[0x0F, 0x0B]);
+}
+
+fn emit_imul(cg: &mut Codegen, dst: Reg, src: &Value, width: u8) {
+    let Some(d) = gp_of(dst) else { return };
+    match src {
+        Value::Reg(r) => {
+            let Some(s) = gp_of(*r) else { return };
+            let mut out = Vec::new();
+            if width == 2 {
+                out.push(0x66);
+            }
+            push_rex(&mut out, width == 8, d, 0, s, false);
+            out.extend_from_slice(&[0x0F, 0xAF]);
+            out.push(modrm_reg(d, s));
+            emit(cg, &out);
+        },
+        Value::Imm(imm) => {
+            let mut out = Vec::new();
+            if width == 2 {
+                out.push(0x66);
+            }
+            push_rex(&mut out, width == 8, d, 0, d, false);
+            if *imm >= i8::MIN as i64 && *imm <= i8::MAX as i64 {
+                out.push(0x6B);
+                out.push(modrm_reg(d, d));
+                out.push(*imm as i8 as u8);
+            } else {
+                out.push(0x69);
+                out.push(modrm_reg(d, d));
+                if width == 2 {
+                    out.extend_from_slice(&(*imm as i16).to_le_bytes());
+                } else {
+                    out.extend_from_slice(&(*imm as i32).to_le_bytes());
+                }
+            }
+            emit(cg, &out);
+        },
+    }
+}
+
+fn emit_unary(cg: &mut Codegen, op: UnaryOp, dst: Reg, width: u8) {
+    let Some(d) = gp_of(dst) else { return };
+    let digit = match op {
+        UnaryOp::Not => 2,
+        UnaryOp::Neg => 3,
+        UnaryOp::BitNot => 2,
+    };
+    let mut out = Vec::new();
+    if width == 2 {
+        out.push(0x66);
+    }
+    push_rex(&mut out, width == 8, 0, 0, d, width == 1 && d >= 4);
+    out.push(if width == 1 { 0xF6 } else { 0xF7 });
+    out.push(modrm_reg(digit, d));
+    emit(cg, &out);
+}
+
+fn emit_shift(cg: &mut Codegen, op: ShiftOp, dst: Reg, count: &Value, width: u8) {
+    let Some(d) = gp_of(dst) else { return };
+    let digit = match op {
+        ShiftOp::Shl => 4,
+        ShiftOp::Shr => 5,
+        ShiftOp::Sar => 7,
+    };
+    let imm = match count {
+        Value::Imm(x) => Some(*x),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    if width == 2 {
+        out.push(0x66);
+    }
+    push_rex(&mut out, width == 8, 0, 0, d, width == 1 && d >= 4);
+    if let Some(imm) = imm {
+        out.push(if width == 1 { 0xC0 } else { 0xC1 });
+        out.push(modrm_reg(digit, d));
+        out.push(imm as u8);
+    } else {
+        out.push(if width == 1 { 0xD2 } else { 0xD3 });
+        out.push(modrm_reg(digit, d));
+    }
+    emit(cg, &out);
+}
+
+fn emit_div(cg: &mut Codegen, signed: bool, width: u8, divisor: Reg) {
+    let Some(d) = gp_of(divisor) else { return };
+    let digit = if signed { 7 } else { 6 };
+    let mut out = Vec::new();
+    if width == 2 {
+        out.push(0x66);
+    }
+    push_rex(&mut out, width == 8, 0, 0, d, false);
+    out.push(if width == 1 { 0xF6 } else { 0xF7 });
+    out.push(modrm_reg(digit, d));
+    emit(cg, &out);
+}
+
+fn emit_setrdx_sign(cg: &mut Codegen, width: u8) {
+    if width >= 8 {
+        emit(cg, &[0x48, 0x99]);
+    } else {
+        emit(cg, &[0x99]);
+    }
+}
+
+fn emit_float_alu(cg: &mut Codegen, op: FloatAluOp, dst: Reg, src: Reg, width: u8) {
+    let (Some(d), Some(s)) = (xmm_of(dst), xmm_of(src)) else {
+        return;
+    };
+    let opc = match op {
+        FloatAluOp::Add => 0x58,
+        FloatAluOp::Mul => 0x59,
+        FloatAluOp::Sub => 0x5C,
+        FloatAluOp::Div => 0x5E,
+    };
+    let mut out = Vec::new();
+    out.push(if width == 4 { 0xF3 } else { 0xF2 });
+    push_rex(&mut out, false, d, 0, s, false);
+    out.extend_from_slice(&[0x0F, opc, modrm_reg(d, s)]);
+    emit(cg, &out);
+}
+
+fn emit_float_neg(cg: &mut Codegen, dst: Reg, width: u8) {
+    let Some(d) = xmm_of(dst) else { return };
+    // Move the scalar through reserved scratch %r10 and toggle the sign bit.
+    // This avoids an aligned 16-byte SSE memory operand (rodata constants are
+    // not guaranteed 16-byte aligned) and never touches live allocated regs.
+    let mut out = Vec::new();
+    if width == 4 {
+        // movd r10d, xmm_d : 66 41 0F 7E /r (reg=xmm, rm=r10) -- store form
+        out.extend_from_slice(&[0x66, 0x41, 0x0F, 0x7E, modrm_reg(d, 10)]);
+        // xor r10d, 0x80000000 : 41 81 F2 imm32
+        out.extend_from_slice(&[0x41, 0x81, 0xF2]);
+        out.extend_from_slice(&0x8000_0000u32.to_le_bytes());
+        // movd xmm_d, r10d : 66 41 0F 6E /r
+        out.extend_from_slice(&[0x66, 0x41, 0x0F, 0x6E, modrm_reg(d, 10)]);
+        emit(cg, &out);
+    } else {
+        // movq r10, xmm_d : 66 49 0F 7E /r
+        out.extend_from_slice(&[0x66, 0x49, 0x0F, 0x7E, modrm_reg(d, 10)]);
+        // btc r10, 63 : 49 0F BA FA 3F
+        out.extend_from_slice(&[0x49, 0x0F, 0xBA, 0xFA, 0x3F]);
+        // movq xmm_d, r10 : 66 49 0F 6E /r
+        out.extend_from_slice(&[0x66, 0x49, 0x0F, 0x6E, modrm_reg(d, 10)]);
+        emit(cg, &out);
+    }
+}
+
+fn emit_float_const(cg: &mut Codegen, dst: Reg, bits: u64, width: u8) {
+    let Some(d) = xmm_of(dst) else { return };
+    let bytes_data: Vec<u8> = if width == 4 {
+        (bits as u32).to_le_bytes().to_vec()
+    } else {
+        bits.to_le_bytes().to_vec()
+    };
+    let key = format!(
+        "f_{}",
+        bytes_data
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect::<String>()
+    )
+    .into_bytes();
+    if !cg.string_pool.contains_key(&key) {
+        let o = cg.rodata.len() as u64;
+        cg.rodata.extend_from_slice(&bytes_data);
+        cg.string_pool.insert(key.clone(), o);
+    }
+    let off = cg.string_pool[&key];
+    let prefix = if width == 4 { 0xF3 } else { 0xF2 };
+    let bytes = [prefix, 0x0F, 0x10, 0x05 | ((d & 7) << 3), 0, 0, 0, 0];
+    if let Some(at) = cg.emit_insn_head(&Insn::raw_bytes(&bytes)) {
+        cg.float_refs.push((at, off));
+    }
+}
+
+fn emit_int_extend(
+    cg: &mut Codegen,
+    dst: u8,
+    src: u8,
+    from_width: u8,
+    from_signed: bool,
+    to_width: u8,
+    to_signed: bool,
+) {
+    let mut out = Vec::new();
+    if to_width > from_width {
+        match from_width {
+            1 if from_signed => {
+                push_rex(&mut out, true, dst, 0, src, false);
+                out.extend_from_slice(&[0x0F, 0xBE, modrm_reg(dst, src)]);
+            },
+            1 => {
+                // movzbl r/m8, r32: only the source byte operand needs the
+                // existence REX prefix for spl/bpl/sil/dil; the destination
+                // reg field is 32-bit and r8..r15 get REX.R automatically.
+                push_rex(&mut out, false, dst, 0, src, src >= 4);
+                out.extend_from_slice(&[0x0F, 0xB6, modrm_reg(dst, src)]);
+            },
+            2 if from_signed => {
+                push_rex(&mut out, true, dst, 0, src, false);
+                out.extend_from_slice(&[0x0F, 0xBF, modrm_reg(dst, src)]);
+            },
+            2 => {
+                push_rex(&mut out, false, dst, 0, src, false);
+                out.extend_from_slice(&[0x0F, 0xB7, modrm_reg(dst, src)]);
+            },
+            4 if from_signed => {
+                push_rex(&mut out, true, dst, 0, src, false);
+                out.push(0x63);
+                out.push(modrm_reg(dst, src));
+            },
+            4 => {
+                push_rex(&mut out, false, dst, 0, src, false);
+                out.push(0x8B);
+                out.push(modrm_reg(dst, src));
+            },
+            _ => {
+                push_rex(&mut out, true, src, 0, dst, false);
+                out.push(0x89);
+                out.push(modrm_reg(src, dst));
+            },
+        }
+    } else {
+        match to_width {
+            1 if to_signed => {
+                push_rex(&mut out, true, dst, 0, src, false);
+                out.extend_from_slice(&[0x0F, 0xBE, modrm_reg(dst, src)]);
+            },
+            1 => {
+                push_rex(&mut out, false, dst, 0, src, src >= 4);
+                out.extend_from_slice(&[0x0F, 0xB6, modrm_reg(dst, src)]);
+            },
+            2 if to_signed => {
+                push_rex(&mut out, true, dst, 0, src, false);
+                out.extend_from_slice(&[0x0F, 0xBF, modrm_reg(dst, src)]);
+            },
+            2 => {
+                push_rex(&mut out, false, dst, 0, src, false);
+                out.extend_from_slice(&[0x0F, 0xB7, modrm_reg(dst, src)]);
+            },
+            4 if to_signed => {
+                push_rex(&mut out, true, dst, 0, src, false);
+                out.push(0x63);
+                out.push(modrm_reg(dst, src));
+            },
+            4 => {
+                push_rex(&mut out, false, dst, 0, src, false);
+                out.push(0x8B);
+                out.push(modrm_reg(dst, src));
+            },
+            _ => {
+                push_rex(&mut out, true, src, 0, dst, false);
+                out.push(0x89);
+                out.push(modrm_reg(src, dst));
+            },
+        }
+    }
+    emit(cg, &out);
+}
+
+fn emit_convert(cg: &mut Codegen, dst: Reg, src: &Value, from: CvtType, to: CvtType) {
+    let src = match src {
+        Value::Reg(r) => *r,
+        Value::Imm(imm) => {
+            // Materialise integer constant directly into destination.
+            if !to.is_float {
+                if let Some(d) = gp_of(dst) {
+                    emit_mov_imm(cg, d, *imm, to.width);
+                }
+            }
+            return;
+        },
+    };
+    if !from.is_float && !to.is_float {
+        let (Some(d), Some(s)) = (gp_of(dst), gp_of(src)) else {
+            return;
+        };
+        emit_int_extend(cg, d, s, from.width, from.signed, to.width, to.signed);
+        return;
+    }
+    if from.is_float && to.is_float {
+        let (Some(d), Some(s)) = (xmm_of(dst), xmm_of(src)) else {
+            return;
+        };
+        if from.width == to.width {
+            emit_mov_xmm_rr(cg, d, s, to.width);
+        } else if from.width == 4 {
+            // cvtss2sd xmm, xmm: F3 0F 5A /r
+            let mut out = Vec::new();
+            out.push(0xF3);
+            push_rex(&mut out, false, d, 0, s, false);
+            out.extend_from_slice(&[0x0F, 0x5A, modrm_reg(d, s)]);
+            emit(cg, &out);
+        } else {
+            // cvtsd2ss xmm, xmm: F2 0F 5A /r
+            let mut out = Vec::new();
+            out.push(0xF2);
+            push_rex(&mut out, false, d, 0, s, false);
+            out.extend_from_slice(&[0x0F, 0x5A, modrm_reg(d, s)]);
+            emit(cg, &out);
+        }
+        return;
+    }
+    if !from.is_float && to.is_float {
+        let (Some(d), Some(s)) = (xmm_of(dst), gp_of(src)) else {
+            return;
+        };
+        // cvtsi2ss/sd xmm, r/m32/64.  Unsigned 32-bit values need a 64-bit
+        // signed operand: zero-extend into the reserved caller-saved scratch
+        // %r10 first so values >= 2^31 stay positive.
+        let mut src_reg = s;
+        let mut wide = from.width == 8;
+        if !from.signed && from.width <= 4 {
+            emit_mov_rr(cg, 10, s, 4);
+            src_reg = 10;
+            wide = true;
+        }
+        let mut out = Vec::new();
+        out.push(if to.width == 4 { 0xF3 } else { 0xF2 });
+        push_rex(&mut out, wide, d, 0, src_reg, false);
+        out.extend_from_slice(&[0x0F, 0x2A, modrm_reg(d, src_reg)]);
+        emit(cg, &out);
+        return;
+    }
+    if from.is_float && !to.is_float {
+        let (Some(d), Some(s)) = (gp_of(dst), xmm_of(src)) else {
+            return;
+        };
+        let mut out = Vec::new();
+        out.push(if from.width == 4 { 0xF3 } else { 0xF2 });
+        let wide = to.width == 8 || (!to.signed && to.width == 4);
+        push_rex(&mut out, wide, d, 0, s, false);
+        out.extend_from_slice(&[0x0F, 0x2C, modrm_reg(d, s)]);
+        emit(cg, &out);
+    }
+}
+
+fn emit_mov(cg: &mut Codegen, dst: Reg, src: &Value, width: u8) {
+    match src {
+        Value::Imm(imm) => {
+            if let Some(d) = gp_of(dst) {
+                emit_mov_imm(cg, d, *imm, width);
+            }
+        },
+        Value::Reg(Reg::Phys(p)) => match (dst, p.class) {
+            (Reg::Phys(dp), RegClass::Xmm) if dp.class == RegClass::Xmm => {
+                emit_mov_xmm_rr(cg, dp.num, p.num, width);
+            },
+            (Reg::Phys(dp), RegClass::Gp) if dp.class == RegClass::Gp => {
+                emit_mov_rr(cg, dp.num, p.num, width);
+            },
+            _ => {},
+        },
+        _ => {},
+    }
+}
+
+fn cvt_from_reg(mir: &MirFunction, r: Reg) -> CvtType {
+    match r {
+        Reg::Virt(v) => {
+            let info = &mir.vregs[v as usize];
+            CvtType {
+                width: info.width,
+                signed: info.ty.as_ref().map(|_| true).unwrap_or(false),
+                is_float: info.class == RegClass::Xmm,
+            }
+        },
+        Reg::Phys(p) => CvtType {
+            width: p.class_width(),
+            signed: p.class == RegClass::Gp,
+            is_float: p.class == RegClass::Xmm,
+        },
+    }
+}
+
+fn arg_cc_for_float(cc: Cc) -> Cc {
+    match cc {
+        Cc::L => Cc::B,
+        Cc::Le => Cc::Be,
+        Cc::G => Cc::A,
+        Cc::Ge => Cc::Ae,
+        other => other,
+    }
+}
+
+fn ceil_imm(imm: i64, width: u8) -> i64 {
+    if width == 8 {
+        imm
+    } else {
+        imm as i32 as i64
+    }
+}
+
+fn prepare_cmp(cc_in: Cc, lhs: Value, rhs: Value, width: u8, signed: bool) -> (Cc, Value, Value) {
+    let (cc, lhs, rhs) = match (&lhs, &rhs) {
+        (Value::Imm(_), Value::Reg(_)) => {
+            let rev = match cc_in {
+                Cc::L => Cc::G,
+                Cc::Le => Cc::Ge,
+                Cc::G => Cc::L,
+                Cc::Ge => Cc::Le,
+                Cc::B => Cc::A,
+                Cc::Be => Cc::Ae,
+                Cc::A => Cc::B,
+                Cc::Ae => Cc::Be,
+                other => other,
+            };
+            (rev, rhs, lhs)
+        },
+        _ => (cc_in, lhs, rhs),
+    };
+    let cc = if signed {
+        cc
+    } else {
+        match cc {
+            Cc::L => Cc::B,
+            Cc::Le => Cc::Be,
+            Cc::G => Cc::A,
+            Cc::Ge => Cc::Ae,
+            other => other,
+        }
+    };
+    let rhs = match rhs {
+        Value::Imm(x) if width == 8 => Value::Imm(ceil_imm(x, 8)),
+        other => other,
+    };
+    (cc, lhs, rhs)
+}
+
+fn emit_cmp_prepared(cg: &mut Codegen, lhs: Value, rhs: Value, width: u8) -> Value {
+    let lhs = if let Value::Imm(x) = lhs {
+        // Both sides immediate: materialise the left one in the reserved
+        // scratch register so flags are actually produced.
+        emit_mov_imm(cg, 10, x, if width == 8 { 8 } else { 4 });
+        Value::Reg(Reg::Phys(PhysReg::gp(10)))
+    } else {
+        lhs
+    };
+    emit_cmp(cg, lhs.clone(), rhs, width);
+    lhs
+}
+
+fn emit_cmp_set(
+    cg: &mut Codegen,
+    dst: Reg,
+    lhs: Value,
+    rhs: Value,
+    width: u8,
+    signed: bool,
+    is_float: bool,
+    cc_in: Cc,
+) {
+    if is_float {
+        let (
+            Value::Reg(Reg::Phys(PhysReg {
+                class: RegClass::Xmm,
+                num: l,
+            })),
+            Value::Reg(Reg::Phys(PhysReg {
+                class: RegClass::Xmm,
+                num: r,
+            })),
+        ) = (lhs, rhs)
+        else {
+            return;
+        };
+        let mut out = Vec::new();
+        out.push(if width == 4 { 0xF3 } else { 0x66 });
+        if width == 8 {
+            // ucomisd is 66 0F 2E /r
+            out.clear();
+            out.push(0x66);
+        } else {
+            // ucomiss is 0F 2E /r (no prefix)
+            out.clear();
+        }
+        push_rex(&mut out, false, l, 0, r, false);
+        out.extend_from_slice(&[0x0F, 0x2E, modrm_reg(l, r)]);
+        emit(cg, &out);
+        let cc = arg_cc_for_float(cc_in);
+        let scratch = Reg::Phys(PhysReg::gp(10));
+        let Some(d) = gp_of(dst) else { return };
+        let Some(s) = gp_of(scratch) else { return };
+        match cc_in {
+            Cc::P => emit_setcc(cg, Cc::P, dst),
+            Cc::Np => emit_setcc(cg, Cc::Np, dst),
+            Cc::Ne => {
+                // `a != b` is true when unordered (NaN) as well as ZF == 0.
+                emit_setcc(cg, Cc::Ne, dst);
+                emit_setcc(cg, Cc::P, scratch);
+                emit_alu_reg(cg, AluOp::Or, d, s, 8);
+            },
+            _ => {
+                emit_setcc(cg, cc, dst);
+                emit_setcc(cg, Cc::Np, scratch);
+                emit_alu_reg(cg, AluOp::And, d, s, 8);
+            },
+        }
+        return;
+    }
+    let (cc, lhs, rhs) = prepare_cmp(cc_in, lhs, rhs, width, signed);
+    let _ = emit_cmp_prepared(cg, lhs, rhs, width);
+    emit_setcc(cg, cc, dst);
+}
+
+fn invert_cc(cc: Cc) -> Cc {
+    match cc {
+        Cc::E => Cc::Ne,
+        Cc::Ne => Cc::E,
+        Cc::L => Cc::Ge,
+        Cc::Le => Cc::G,
+        Cc::G => Cc::Le,
+        Cc::Ge => Cc::L,
+        Cc::B => Cc::Ae,
+        Cc::Ae => Cc::B,
+        Cc::A => Cc::Be,
+        Cc::Be => Cc::A,
+        Cc::S => Cc::Ns,
+        Cc::Ns => Cc::S,
+        Cc::O => Cc::No,
+        Cc::No => Cc::O,
+        Cc::P => Cc::Np,
+        Cc::Np => Cc::P,
+    }
+}
+
+fn emit_cmov_rr(cg: &mut Codegen, cc: Cc, dst: u8, src: u8, width: u8) {
+    let mut out = Vec::new();
+    // CMOVcc r, r/m: destination is the ModRM.reg field, source is r/m.
+    push_rex(&mut out, width == 8, dst, 0, src, false);
+    out.push(0x0F);
+    out.push(0x40 | (cc_code(cc) - 0x90));
+    out.push(modrm_reg(dst, src));
+    emit(cg, &out);
+}
+
+fn emit_cmov_value(cg: &mut Codegen, dst: Reg, cc: Cc, then_: &Value, else_: &Value, width: u8) {
+    let Some(d) = gp_of(dst) else { return };
+    let opw = if width == 8 { 8 } else { 4 };
+    let alias_then = match then_ {
+        Value::Reg(r) => gp_of(*r) == Some(d),
+        _ => false,
+    };
+    if alias_then {
+        let inv = invert_cc(cc);
+        match else_ {
+            Value::Reg(r) => {
+                if let Some(s) = gp_of(*r) {
+                    emit_cmov_rr(cg, inv, d, s, opw);
+                }
+            },
+            Value::Imm(x) => {
+                emit_mov_imm(cg, 10, *x, opw);
+                emit_cmov_rr(cg, inv, d, 10, opw);
+            },
+        }
+        return;
+    }
+    match else_ {
+        Value::Reg(r) => {
+            if let Some(s) = gp_of(*r) {
+                emit_mov_rr(cg, d, s, opw);
+            }
+        },
+        Value::Imm(x) => emit_mov_imm(cg, d, *x, opw),
+    }
+    match then_ {
+        Value::Reg(r) => {
+            if let Some(s) = gp_of(*r) {
+                emit_cmov_rr(cg, cc, d, s, opw);
+            }
+        },
+        Value::Imm(x) => {
+            emit_mov_imm(cg, 10, *x, opw);
+            emit_cmov_rr(cg, cc, d, 10, opw);
+        },
+    }
+}
+
+fn emit_prologue(cg: &mut Codegen, layout: &FrameLayout) -> u64 {
+    let start = cg.pos();
+    if layout.frame_pointer {
+        emit_push(cg, RBP);
+        emit_push(cg, R13);
+        emit_mov_rr(cg, R13, RSP, 8);
+        emit_sub_rsp(cg, layout.frame_size);
+    } else {
+        emit_push(cg, R13);
+        emit_mov_rr(cg, R13, RSP, 8);
+        emit_sub_rsp(cg, layout.frame_size);
+    }
+    for (reg, off) in &layout.saved_regs {
+        if reg.class == RegClass::Gp {
+            emit_store(
+                cg,
+                Reg::Phys(PhysReg::gp(R13)),
+                None,
+                *off,
+                &Value::Reg(Reg::Phys(*reg)),
+                8,
+            );
+        }
+    }
+    cg.pos() - start
+}
+
+fn emit_epilogue(cg: &mut Codegen, layout: &FrameLayout) {
+    if layout.prologue_block.is_none() {
+        return;
+    }
+    for (reg, off) in layout.saved_regs.iter().rev() {
+        if reg.class == RegClass::Gp {
+            emit_load(cg, Reg::Phys(*reg), Reg::Phys(PhysReg::gp(R13)), None, *off, 8, false);
+        }
+    }
+    // The MIR frame has no dynamic stack adjustments, so the epilogue can
+    // always restore rsp by a tracked `add` (objtool-friendly).
+    emit_add_rsp(cg, layout.frame_size);
+    emit_pop(cg, R13);
+    if layout.frame_pointer {
+        emit_pop(cg, RBP);
+    }
+}
+
+fn dwarf_reg_of_gp(n: u8) -> Option<u8> {
+    // SysV x86_64 DWARF register numbers.
+    match n {
+        0 => Some(0),      // rax
+        2 => Some(1),      // rdx
+        1 => Some(2),      // rcx
+        3 => Some(3),      // rbx
+        6 => Some(4),      // rsi
+        7 => Some(5),      // rdi
+        5 => Some(6),      // rbp
+        4 => Some(7),      // rsp
+        8..=15 => Some(n), // r8..r15
+        _ => None,
+    }
+}
+
+fn emit_function_body(
+    cg: &mut Codegen,
+    mir: &MirFunction,
+    layout: &FrameLayout,
+    func_start: u64,
+) -> u64 {
+    let mut prologue_end = 0u64;
+    let mut prologue_done = layout.prologue_block.is_none();
+    let order = &layout.emit_order;
+    let fallthrough_equiv = |idx: usize| -> Option<u32> {
+        let j = idx + 1;
+        if j >= order.len() {
+            return None;
+        }
+        let b = &mir.blocks[order[j] as usize];
+        let has_prologue = layout.prologue_block == Some(order[j]);
+        let has_epilogue = layout.restore_blocks.contains(&order[j]);
+        if has_prologue || has_epilogue || !b.insts.is_empty() {
+            return Some(order[j]);
+        }
+        match &b.term {
+            MirTerm::Jmp(t) => Some(*t),
+            _ => Some(order[j]),
+        }
+    };
+    for (order_idx, &bid) in order.iter().enumerate() {
+        let bb = &mir.blocks[bid as usize];
+        cg.label(&bb.label);
+        if !prologue_done && layout.prologue_block == Some(bid) {
+            let _ = emit_prologue(cg, layout);
+            prologue_end = cg.pos().saturating_sub(func_start);
+            prologue_done = true;
+        }
+        let fused_cmp = match (&bb.term, bb.insts.last()) {
+            (MirTerm::Branch { cond, .. }, Some(inst)) if inst.branch_only => match &inst.kind {
+                MirInstKind::CmpSet {
+                    dst,
+                    lhs,
+                    rhs,
+                    width,
+                    signed,
+                    is_float: false,
+                    cc,
+                } if dst == cond => Some((lhs.clone(), rhs.clone(), *width, *signed, *cc)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let inst_len = bb.insts.len();
+        for (i, inst) in bb.insts.iter().enumerate() {
+            if fused_cmp.is_some() && i + 1 == inst_len {
+                continue;
+            }
+            emit_inst(cg, mir, layout, inst, bb);
+        }
+        match &bb.term {
+            MirTerm::Jmp(t) => {
+                let restore = layout.restore_blocks.contains(&bid);
+                if restore {
+                    emit_epilogue(cg, layout);
+                }
+                if !restore && fallthrough_equiv(order_idx) == Some(*t) {
+                    // fallthrough
+                } else {
+                    let target = &mir.blocks[*t as usize].label;
+                    cg.jmp_rel32(target, JumpKind::Jmp);
+                }
+            },
+            MirTerm::Branch { cond, width, t, f } => {
+                let tl = &mir.blocks[*t as usize].label;
+                let fl = &mir.blocks[*f as usize].label;
+                let next = fallthrough_equiv(order_idx);
+                if let Some((lhs, rhs, cwidth, signed, cc)) = fused_cmp.clone() {
+                    let (pcc, pl, pr) = prepare_cmp(cc, lhs, rhs, cwidth, signed);
+                    let _ = emit_cmp_prepared(cg, pl, pr, cwidth);
+                    if t == f {
+                        if next != Some(*t) {
+                            cg.jmp_rel32(tl, JumpKind::Jmp);
+                        }
+                    } else if next == Some(*t) {
+                        // Fall through on true; jump to false when condition is inverted.
+                        emit_jcc(cg, invert_cc(pcc), fl);
+                    } else if next == Some(*f) {
+                        emit_jcc(cg, pcc, tl);
+                    } else {
+                        // Prefer the inverted condition to the false edge so unsigned
+                        // comparisons surface as `jae`/`jnb` directly.
+                        emit_jcc(cg, invert_cc(pcc), fl);
+                        cg.jmp_rel32(tl, JumpKind::Jmp);
+                    }
+                } else {
+                    emit_test_self(cg, *cond, *width);
+                    if t == f {
+                        if next != Some(*t) {
+                            cg.jmp_rel32(tl, JumpKind::Jmp);
+                        }
+                    } else if next == Some(*t) {
+                        emit_jcc(cg, Cc::E, fl);
+                    } else if next == Some(*f) {
+                        emit_jcc(cg, Cc::Ne, tl);
+                    } else {
+                        emit_jcc(cg, Cc::Ne, tl);
+                        cg.jmp_rel32(fl, JumpKind::Jmp);
+                    }
+                }
+            },
+            MirTerm::Ret { val, ret_ty } => {
+                if let Some(v) = val {
+                    if let Some(r) = v.reg() {
+                        match r {
+                            Reg::Phys(p) if p.class == RegClass::Xmm => {
+                                emit_mov_xmm_rr(cg, 0, p.num, 8);
+                            },
+                            Reg::Phys(p) => {
+                                emit_mov_rr(cg, RAX, p.num, 8);
+                            },
+                            _ => {},
+                        }
+                    } else if let Value::Imm(imm) = v {
+                        emit_mov_imm(cg, RAX, *imm, 4);
+                    }
+                } else if mir.name == "main" && matches!(ret_ty, Type::Int) {
+                    emit_mov_imm(cg, RAX, 0, 4);
+                }
+                if layout.restore_blocks.contains(&bid) {
+                    emit_epilogue(cg, layout);
+                }
+                if mir.is_noreturn {
+                    emit_ud2(cg);
+                }
+                emit_ret(cg);
+            },
+            MirTerm::Unreachable => {
+                if layout.restore_blocks.contains(&bid) {
+                    emit_epilogue(cg, layout);
+                }
+                emit_ud2(cg);
+                if mir.is_noreturn {
+                    emit_ret(cg);
+                }
+            },
+        }
+    }
+    prologue_end
+}
+
+fn emit_inst(
+    cg: &mut Codegen,
+    _mir: &MirFunction,
+    layout: &FrameLayout,
+    inst: &MirInst,
+    bb: &MirBlock,
+) {
+    use MirInstKind::*;
+    let _ = bb;
+    match &inst.kind {
+        Mov { dst, src, width } => emit_mov(cg, *dst, src, *width),
+        AddrOf { dst, sym, is_func } => {
+            if let Some(d) = gp_of(*dst) {
+                if *is_func {
+                    cg.emit_func_addr(d, sym);
+                } else {
+                    cg.emit_global_addr(d, sym);
+                }
+            }
+        },
+        StringAddr { dst, data } => {
+            if let Some(d) = gp_of(*dst) {
+                let data = data.clone();
+                if !cg.string_pool.contains_key(&data) {
+                    let o = cg.rodata.len() as u64;
+                    cg.rodata.extend_from_slice(&data);
+                    cg.string_pool.insert(data.clone(), o);
+                }
+                if let Some(at) = cg.emit_insn_head(&Insn::lea_rip(d)) {
+                    cg.string_refs.push((at, data));
+                }
+            }
+        },
+        FrameAddr { dst, slot, addend } => {
+            if let Some(d) = gp_of(*dst) {
+                let off = layout
+                    .slot_offsets
+                    .get(*slot as usize)
+                    .copied()
+                    .unwrap_or(0)
+                    + *addend;
+                emit_le_frame(cg, d, R13, off);
+            }
+        },
+        FloatConst { dst, bits, width } => emit_float_const(cg, *dst, *bits, *width),
+        Load {
+            dst,
+            base,
+            index,
+            disp,
+            width,
+            signed,
+        } => emit_load(cg, *dst, *base, *index, *disp, *width, *signed),
+        Store {
+            base,
+            index,
+            disp,
+            src,
+            width,
+        } => emit_store(cg, *base, *index, *disp, src, *width),
+        Alu {
+            op,
+            dst,
+            src,
+            width,
+        } => {
+            let Some(d) = gp_of(*dst) else { return };
+            match src {
+                Value::Imm(imm) => emit_alu_imm(cg, *op, d, *imm, *width),
+                Value::Reg(r) => {
+                    let Some(s) = gp_of(*r) else { return };
+                    emit_alu_reg(cg, *op, d, s, *width);
+                },
+            }
+        },
+        Unary { op, dst, width } => emit_unary(cg, *op, *dst, *width),
+        Imul { dst, src, width } => emit_imul(cg, *dst, src, *width),
+        Shift {
+            op,
+            dst,
+            count,
+            width,
+        } => emit_shift(cg, *op, *dst, count, *width),
+        Div {
+            signed,
+            width,
+            divisor,
+        } => emit_div(cg, *signed, *width, *divisor),
+        SetRdxSign { width } => emit_setrdx_sign(cg, *width),
+        CmpSet {
+            dst,
+            lhs,
+            rhs,
+            width,
+            signed,
+            is_float,
+            cc,
+        } => emit_cmp_set(cg, *dst, lhs.clone(), rhs.clone(), *width, *signed, *is_float, *cc),
+        FloatAlu {
+            op,
+            dst,
+            src,
+            width,
+        } => emit_float_alu(cg, *op, *dst, *src, *width),
+        FloatNeg { dst, width } => emit_float_neg(cg, *dst, *width),
+        Convert { dst, src, from, to } => emit_convert(cg, *dst, src, *from, *to),
+        Cmov {
+            dst,
+            cond,
+            cond_width,
+            then_,
+            else_,
+            width,
+        } => {
+            if let Value::Imm(x) = cond {
+                let chosen = if *x != 0 { then_ } else { else_ };
+                let opw = if *width == 8 { 8 } else { 4 };
+                match chosen {
+                    Value::Reg(r) => {
+                        if let (Some(d), Some(s)) = (gp_of(*dst), gp_of(*r)) {
+                            emit_mov_rr(cg, d, s, opw);
+                        }
+                    },
+                    Value::Imm(v) => {
+                        if let Some(d) = gp_of(*dst) {
+                            emit_mov_imm(cg, d, *v, opw);
+                        }
+                    },
+                }
+            } else {
+                if let Value::Reg(r) = cond {
+                    emit_test_self(cg, *r, *cond_width);
+                }
+                emit_cmov_value(cg, *dst, Cc::Ne, then_, else_, *width);
+            }
+        },
+        CmovCmp {
+            dst,
+            lhs,
+            rhs,
+            cmp_width,
+            signed,
+            cc,
+            then_,
+            else_,
+            width,
+        } => {
+            let (pcc, pl, pr) = prepare_cmp(*cc, lhs.clone(), rhs.clone(), *cmp_width, *signed);
+            let _ = emit_cmp_prepared(cg, pl, pr, *cmp_width);
+            emit_cmov_value(cg, *dst, pcc, then_, else_, *width);
+        },
+        Select { .. } | CallRaw { .. } => {
+            debug_assert!(false, "pseudo instruction reached emitter");
+        },
+        Call {
+            direct,
+            indirect,
+            sse_vararg_count,
+            ..
+        } => {
+            if *sse_vararg_count == 0 {
+                // %al only needed for variadic calls; isel already set it.
+            }
+            if let Some(name) = direct {
+                cg.call_label(name);
+            } else if let Some(r) = indirect {
+                if let Some(n) = gp_of(*r) {
+                    let mut out = Vec::new();
+                    push_rex(&mut out, false, 0, 0, n, false);
+                    out.push(0xFF);
+                    out.push(modrm_reg(2, n));
+                    emit(cg, &out);
+                }
+            }
+        },
+        StoreOutgoing {
+            offset,
+            src,
+            width,
+            is_float,
+        } => {
+            let _ = is_float;
+            emit_store(cg, Reg::Phys(PhysReg::gp(RSP)), None, *offset, src, *width);
+        },
+        SpillLoad {
+            dst,
+            slot,
+            width,
+            signed,
+        } => {
+            let off = layout
+                .spill_offsets
+                .get(*slot as usize)
+                .copied()
+                .unwrap_or(0);
+            emit_load(cg, *dst, Reg::Phys(PhysReg::gp(R13)), None, off, *width, *signed);
+        },
+        SpillStore { slot, src, width } => {
+            let off = layout
+                .spill_offsets
+                .get(*slot as usize)
+                .copied()
+                .unwrap_or(0);
+            emit_store(cg, Reg::Phys(PhysReg::gp(R13)), None, off, src, *width);
+        },
+        Nop => {},
+    }
+}
+
+fn find_decl_line(f: &FuncDecl, name: &str) -> u32 {
+    fn walk_items(items: &[BlockItem], name: &str) -> Option<u32> {
+        for it in items {
+            match it {
+                BlockItem::Decl(Decl::Var(v)) if v.name.name == name => {
+                    return Some(v.span.line);
+                },
+                BlockItem::Stmt(s) => {
+                    if let Some(l) = walk_stmt(s, name) {
+                        return Some(l);
+                    }
+                },
+                _ => {},
+            }
+        }
+        None
+    }
+    fn walk_stmt(s: &Stmt, name: &str) -> Option<u32> {
+        match s {
+            Stmt::Block { b, .. } => walk_items(&b.items, name),
+            Stmt::If { then_, else_, .. } => {
+                walk_stmt(then_, name).or_else(|| else_.as_ref().and_then(|e| walk_stmt(e, name)))
+            },
+            Stmt::While { body, .. } | Stmt::Do { body, .. } => walk_stmt(body, name),
+            Stmt::For { init, body, .. } => init
+                .as_ref()
+                .and_then(|i| walk_stmt(i, name))
+                .or_else(|| walk_stmt(body, name)),
+            Stmt::Label { stmt, .. } => walk_stmt(stmt, name),
+            Stmt::Switch { cases, .. } => {
+                cases.iter().find_map(|c| walk_items(&c.body.items, name))
+            },
+            _ => None,
+        }
+    }
+    for p in &f.params {
+        if let Some(n) = &p.name {
+            if n.name == name {
+                return p.span.line;
+            }
+        }
+    }
+    f.body
+        .as_ref()
+        .and_then(|b| walk_items(&b.items, name))
+        .unwrap_or(f.span.line)
+}
+
+fn collect_debug_facts(
+    cg: &mut Codegen,
+    f: &FuncDecl,
+    mir: &MirFunction,
+    alloc: &regalloc::RegAllocResult,
+    layout: &FrameLayout,
+) {
+    if cg.debug_level == 0 {
+        return;
+    }
+    let mut by_vreg_name: std::collections::HashMap<String, Location> =
+        std::collections::HashMap::new();
+    for (id, info) in mir.vregs.iter().enumerate() {
+        let Some(name) = &info.debug_name else {
+            continue;
+        };
+        if let Some(loc) = alloc.locs.get(id) {
+            let l = match loc {
+                AllocLoc::Phys(p) => Location::Reg(RegId {
+                    bank: if p.class == RegClass::Xmm {
+                        RegBank::Simd
+                    } else {
+                        RegBank::Gp
+                    },
+                    n: p.num,
+                }),
+                AllocLoc::Spill(slot) => {
+                    let off = layout
+                        .spill_offsets
+                        .get(*slot as usize)
+                        .copied()
+                        .unwrap_or(0);
+                    Location::Stack(off)
+                },
+                AllocLoc::Remat(_) => continue,
+            };
+            by_vreg_name.insert(name.clone(), l);
+        }
+    }
+    let stack_by_name: std::collections::HashMap<String, i64> = mir
+        .debug_slots
+        .iter()
+        .filter_map(|(n, _, slot)| {
+            layout
+                .slot_offsets
+                .get(*slot as usize)
+                .map(|off| (n.clone(), *off))
+        })
+        .collect();
+    let mut out: Vec<DebugVarLoc> = Vec::new();
+    for (name, ty) in &mir.debug_vars {
+        let loc = if let Some(off) = stack_by_name.get(name) {
+            Location::Stack(*off)
+        } else if let Some(l) = by_vreg_name.get(name) {
+            *l
+        } else {
+            continue;
+        };
+        out.push(DebugVarLoc {
+            name: name.clone(),
+            loc,
+            ranges: Vec::new(),
+            ty: ty.clone(),
+            decl_line: find_decl_line(f, name),
+        });
+    }
+    cg.debug_var_facts.push((f.name.name.to_string(), out));
+}
+
+fn build_cfi(layout: &FrameLayout, prologue_end: u64) -> FuncCfi {
+    let mut saved = [(0u8, 0u64); 6];
+    let mut len = 0usize;
+    let mut push_saved = |dwarf: u8, dist: u64| {
+        if len < saved.len() {
+            saved[len] = (dwarf, dist);
+            len += 1;
+        }
+    };
+    if layout.prologue_block.is_some() {
+        let cfa = layout.cfa_offset;
+        // Saved r13 at [r13] = CFA - cfa.
+        push_saved(13, cfa);
+        if layout.frame_pointer {
+            // rbp saved at [r13 + 8] = CFA - 16.
+            push_saved(6, 16);
+        }
+        for (reg, off) in &layout.saved_regs {
+            if reg.class != RegClass::Gp {
+                continue;
+            }
+            if let Some(dwarf) = dwarf_reg_of_gp(reg.num) {
+                let dist = cfa as i64 + (-*off);
+                if dist > 0 {
+                    push_saved(dwarf, dist as u64);
+                }
+            }
+        }
+        FuncCfi {
+            prologue_end,
+            callee_saved_used: 0,
+            frame_pointer: layout.frame_pointer,
+            rbp_saved: false,
+            mir: true,
+            cfa_reg: 13,
+            cfa_offset: cfa,
+            saved_len: len as u8,
+            saved,
+        }
+    } else {
+        FuncCfi {
+            prologue_end: 0,
+            callee_saved_used: 0,
+            frame_pointer: layout.frame_pointer,
+            rbp_saved: false,
+            mir: true,
+            cfa_reg: 0,
+            cfa_offset: 0,
+            saved_len: 0,
+            saved,
+        }
+    }
+}
+
+fn strip_auto_homes_in_block(b: &mut crate::ast::Block) {
+    use crate::ast::{BlockItem, Decl, Stmt};
+    fn stmt(s: &mut Stmt) {
+        match s {
+            Stmt::Block { b, .. } => strip_auto_homes_in_block(b),
+            Stmt::If { then_, else_, .. } => {
+                stmt(then_);
+                if let Some(e) = else_ {
+                    stmt(e);
+                }
+            },
+            Stmt::While { body, .. } | Stmt::Do { body, .. } => stmt(body),
+            Stmt::For { init, body, .. } => {
+                if let Some(i) = init {
+                    stmt(i);
+                }
+                stmt(body);
+            },
+            Stmt::Label { stmt: inner, .. } => stmt(inner),
+            Stmt::Switch { cases, prelude, .. } => {
+                for c in cases {
+                    strip_auto_homes_in_block(&mut c.body);
+                }
+                for it in prelude {
+                    if let BlockItem::Decl(Decl::Var(v)) = it {
+                        if v.home.is_some() {
+                            v.home = None;
+                            v.register_name = None;
+                        }
+                    }
+                }
+            },
+            Stmt::Invoke { call, .. } => stmt(call),
+            _ => {},
+        }
+    }
+    for it in &mut b.items {
+        match it {
+            BlockItem::Decl(Decl::Var(v)) => {
+                if v.home.is_some() {
+                    v.home = None;
+                    // Auto register homes written by ssa::regalloc carry a
+                    // synthetic register_name; user-written register asm has
+                    // no home field set at this point.
+                    v.register_name = None;
+                }
+            },
+            BlockItem::Stmt(s) => stmt(s),
+            _ => {},
+        }
+    }
+}
+
+fn strip_auto_homes(f: &mut FuncDecl) {
+    for p in &mut f.params {
+        p.home = None;
+    }
+    if let Some(b) = &mut f.body {
+        strip_auto_homes_in_block(b);
+    }
+}
+
+/// Attempt to compile `f` through the MIR pipeline.  Returns `false` without
+/// emitting any bytes if lowering/selection/RA/preparation declined the
+/// function, so the legacy AST emitter can handle it unchanged.
+pub(crate) fn try_emit_function(
+    cg: &mut Codegen,
+    f: &FuncDecl,
+    prog: &Program,
+    func_start: u64,
+    pending_start: usize,
+) -> bool {
+    if std::env::var("DCC_MIR").ok().as_deref() == Some("0") {
+        return false;
+    }
+    // Preserve the legacy path for C++ (where IR carries EH / RTTI / builtins)
+    // and for translation units with user-pinned global registers.
+    let src_lower = cg.source_name.to_ascii_lowercase();
+    if src_lower.ends_with(".cpp")
+        || src_lower.ends_with(".cc")
+        || src_lower.ends_with(".cxx")
+        || src_lower.ends_with(".c++")
+        || src_lower.ends_with(".hpp")
+    {
+        return false;
+    }
+    for d in &prog.decls {
+        match d {
+            Decl::Func(fd) => {
+                let n = fd.name.name.as_str();
+                if n.starts_with("_Z") || n.contains("::") {
+                    return false;
+                }
+            },
+            Decl::Var(v)
+                if v.register_name.is_some()
+                    || v.home.is_some()
+                    || v.is_thread_local
+                    || !matches!(v.addr_space, crate::ast::AddrSpace::None) =>
+            {
+                return false;
+            },
+            _ => {},
+        }
+    }
+    // Features that the MIR path deliberately leaves to the legacy emitter.
+    if cg.target.instrument_functions
+        || cg.kasan
+        || cg.bounds_check
+        || cg.trapv
+        || cg.stack_depth_min.is_some()
+        || cg.target.auto_var_init_zero
+        || cg.target.stack_protector
+        || cg.target.record_mcount
+        || cg.target.function_return_thunk_extern
+        || cg.fp_contract
+        || !matches!(cg.target.ftrace_mode, crate::cli::FtraceMode::None)
+    {
+        return false;
+    }
+    // Legacy codegen peephole/region knobs are observable test surfaces of
+    // the AST emitter; keep them on the legacy path when explicitly exercised.
+    const LEGACY_KNOBS: &[&str] = &[
+        "DCC_IMM32_SHORT_MOV",
+        "DCC_FRAME_TEMP_ZERO",
+        "DCC_RHS_WHY",
+        "DCC_RHS_CONST_CNT",
+        "DCC_L1",
+        "DCC_MEM_TRUTH",
+        "DCC_REGION_STAT",
+        "DCC_REGION_CALLEE",
+        "DCC_IFCONV",
+        "DCC_INT32",
+        "DCC_INT32_RMW",
+    ];
+    if LEGACY_KNOBS.iter().any(|k| std::env::var_os(k).is_some()) {
+        return false;
+    }
+    // Work on a clone so the MIR attempt can (a) strip register homes that
+    // the legacy SSA regalloc already delivered into the AST (our own MIR RA
+    // is the single allocation authority here) and (b) lower AST switches at
+    // -O0 without mutating the original function on fallback.
+    let mut cf = f.clone();
+    strip_auto_homes(&mut cf);
+    if crate::ssa::structure::ssa_admission_reject(&cf).is_some() {
+        return false;
+    }
+    if std::env::var("DCC_MIR_AST_DUMP").ok().as_deref() == Some(f.name.name.as_str()) {
+        eprintln!("==== AST {} ====\n{:#?}", f.name.name, cf.body);
+    }
+    let mut ssa = crate::ssa::build_from_func(&cf);
+    if ssa.is_none() {
+        let mut sw = cf.clone();
+        if crate::ssa::structure::lower_switches_in_func(&mut sw) {
+            if let Some(s) = crate::ssa::build_from_func(&sw) {
+                cf = sw;
+                ssa = Some(s);
+            }
+        }
+    }
+    let Some(ssa) = ssa else {
+        return false;
+    };
+    let effective_name = f.name.name.as_str();
+    if std::env::var("DCC_MIR_SSA_DUMP")
+        .ok()
+        .as_deref()
+        .map(|v| v == "1" || v == effective_name)
+        .unwrap_or(false)
+    {
+        eprintln!("==== MIR SSA {} ====\n{}", effective_name, crate::ssa::dump_function(&ssa));
+    }
+    let effective_f = &cf;
+    let Some(mut mir) = lower::lower_function(effective_f, &ssa, prog, cg.target.frame_pointer)
+    else {
+        return false;
+    };
+    isel::select(&mut mir, cg.target.frame_pointer);
+    let alloc = regalloc::allocate(&mir, cg.target.frame_pointer);
+    let Some(layout) = frame::prepare(&mut mir, &alloc, cg.target.frame_pointer) else {
+        return false;
+    };
+    let prologue_end = emit_function_body(cg, &mir, &layout, func_start);
+    let func_end = cg.pos();
+    cg.func_sizes
+        .insert(f.name.name.to_string(), func_end.saturating_sub(func_start));
+    let cfi = build_cfi(&layout, prologue_end);
+    cg.func_cfi.insert(f.name.name.to_string(), cfi);
+    collect_debug_facts(cg, f, &mir, &alloc, &layout);
+    cg.check_pending_labels_closed_from(&f.name.name, pending_start);
+    true
+}

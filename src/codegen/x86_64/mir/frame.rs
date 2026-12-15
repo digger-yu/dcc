@@ -1,0 +1,1096 @@
+// src/codegen/x86_64/mir/frame.rs - Spill rewriting, unified frame layout and
+// shrink-wrapping for the x86_64 MIR backend.
+//
+// The pass order is:
+//   RA -> rewrite spilled/rematerialized vregs (SpillLoad/SpillStore/remat)
+//      -> compute used callee-saved registers from the rewritten body
+//      -> assign stack-slot / spill-slot / save-area offsets
+//      -> choose a single shrink-wrapped prologue point (if possible)
+//      -> emit prologue/epilogue at the selected blocks.
+//
+// Keeping this in one place means frame geometry, callee-save set, CFI and
+// prologue/epilogue are all driven by the same MIR + RA facts.
+
+use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use super::ir::*;
+use super::lower::scalar_of;
+use super::regalloc::{inst_uses_defs, AllocLoc, RegAllocResult};
+use crate::diagnostics::Span;
+
+#[derive(Clone, Debug)]
+pub struct FrameLayout {
+    pub base: PhysReg,
+    pub frame_pointer: bool,
+    pub cfa_offset: u64,
+    pub frame_size: i64,
+    /// (physical register, offset relative to %r13) for each memory-saved
+    /// callee-saved register.
+    pub saved_regs: Vec<(PhysReg, i64)>,
+    pub slot_offsets: Vec<i64>,
+    pub spill_offsets: Vec<i64>,
+    /// Block where the prologue is emitted.  `None` means the function needs
+    /// no prologue at all (leaf, no frame/saves/spills/calls).
+    pub prologue_block: Option<u32>,
+    /// Blocks whose terminator is preceded by the epilogue restore sequence.
+    pub restore_blocks: HashSet<u32>,
+    /// Linear emission order, arranged so all pre-prologue (fast-path) blocks
+    /// are emitted before the prologue point and all framed blocks after it.
+    pub emit_order: Vec<u32>,
+}
+
+fn align_up(v: i64, a: i64) -> i64 {
+    let a = a.max(1);
+    ((v + a - 1) / a) * a
+}
+
+fn vreg_loc(locs: &[AllocLoc], r: Reg) -> Option<&AllocLoc> {
+    match r {
+        Reg::Virt(v) => locs.get(v as usize),
+        Reg::Phys(_) => None,
+    }
+}
+
+fn remap_reg(r: Reg, locs: &[AllocLoc], scratch: &HashMap<u32, Reg>) -> Reg {
+    match r {
+        Reg::Phys(p) => Reg::Phys(p),
+        Reg::Virt(v) => match locs.get(v as usize) {
+            Some(AllocLoc::Phys(p)) => Reg::Phys(*p),
+            Some(AllocLoc::Spill(_)) | Some(AllocLoc::Remat(_)) => {
+                scratch.get(&v).copied().unwrap_or(r)
+            },
+            _ => r,
+        },
+    }
+}
+
+fn remap_value(v: &Value, locs: &[AllocLoc], scratch: &HashMap<u32, Reg>) -> Value {
+    match v {
+        Value::Reg(r) => Value::Reg(remap_reg(*r, locs, scratch)),
+        Value::Imm(x) => Value::Imm(*x),
+    }
+}
+
+fn remat_inst(rem: &RematKind, dst: Reg, width: u8, span: &Span) -> MirInst {
+    let kind = match rem {
+        RematKind::Imm(x) => MirInstKind::Mov {
+            dst,
+            src: Value::Imm(*x),
+            width: width.max(4),
+        },
+        RematKind::Sym { name, is_func } => MirInstKind::AddrOf {
+            dst,
+            sym: name.clone(),
+            is_func: *is_func,
+        },
+        RematKind::FrameAddr { slot, addend } => MirInstKind::FrameAddr {
+            dst,
+            slot: *slot,
+            addend: *addend,
+        },
+        RematKind::Float { bits, width: w } => MirInstKind::FloatConst {
+            dst,
+            bits: *bits,
+            width: *w,
+        },
+    };
+    MirInst::new(kind, span.clone())
+}
+
+struct Occupied {
+    gp: HashSet<u8>,
+    xmm: HashSet<u8>,
+    frame_pointer: bool,
+}
+
+impl Occupied {
+    fn from_live(
+        mir: &MirFunction,
+        locs: &[AllocLoc],
+        live: &BTreeSet<Reg>,
+        extra: &[Reg],
+        frame_pointer: bool,
+    ) -> Self {
+        let mut gp = HashSet::new();
+        let mut xmm = HashSet::new();
+        // Reserved stack/frame pointers.
+        gp.insert(4);
+        gp.insert(13);
+        if frame_pointer {
+            gp.insert(5);
+        }
+        let mut add = |r: Reg| {
+            let p = match r {
+                Reg::Phys(p) => Some(p),
+                Reg::Virt(v) => match locs.get(v as usize) {
+                    Some(AllocLoc::Phys(p)) => Some(*p),
+                    _ => None,
+                },
+            };
+            if let Some(p) = p {
+                match p.class {
+                    RegClass::Gp => {
+                        if p.num != 10 && p.num != 11 {
+                            gp.insert(p.num);
+                        }
+                    },
+                    RegClass::Xmm => {
+                        if p.num != 6 && p.num != 7 {
+                            xmm.insert(p.num);
+                        }
+                    },
+                }
+            }
+        };
+        for r in live {
+            add(*r);
+        }
+        for r in extra {
+            add(*r);
+        }
+        let _ = mir;
+        Self {
+            gp,
+            xmm,
+            frame_pointer,
+        }
+    }
+
+    fn take(&mut self, class: RegClass) -> Option<Reg> {
+        match class {
+            RegClass::Gp => {
+                const ORDER: [u8; 14] = [10, 11, 0, 1, 2, 6, 7, 8, 9, 3, 14, 15, 12, 5];
+                for n in ORDER {
+                    if n == 4 || n == 13 || (n == 5 && self.frame_pointer) {
+                        continue;
+                    }
+                    if self.gp.insert(n) {
+                        return Some(Reg::Phys(PhysReg::gp(n)));
+                    }
+                }
+                if std::env::var_os("DCC_MIR_DEBUG").is_some() {
+                    eprintln!("MIR scratch exhausted gp={:?}", self.gp);
+                }
+                None
+            },
+            RegClass::Xmm => {
+                const ORDER: [u8; 8] = [6, 7, 0, 1, 2, 3, 4, 5];
+                for n in ORDER {
+                    if self.xmm.insert(n) {
+                        return Some(Reg::Phys(PhysReg::xmm(n)));
+                    }
+                }
+                if std::env::var_os("DCC_MIR_DEBUG").is_some() {
+                    eprintln!("MIR scratch exhausted xmm={:?}", self.xmm);
+                }
+                None
+            },
+        }
+    }
+}
+
+fn materialize_large_imm(
+    val: &mut Value,
+    width: u8,
+    occ: &mut Occupied,
+    pre: &mut Vec<MirInst>,
+    span: &Span,
+) -> Option<()> {
+    if width != 8 {
+        return Some(());
+    }
+    if let Value::Imm(x) = *val {
+        if x < i32::MIN as i64 || x > i32::MAX as i64 {
+            let sc = occ.take(RegClass::Gp)?;
+            pre.push(MirInst::new(
+                MirInstKind::Mov {
+                    dst: sc,
+                    src: Value::Imm(x),
+                    width: 8,
+                },
+                span.clone(),
+            ));
+            *val = Value::Reg(sc);
+        }
+    }
+    Some(())
+}
+
+fn rewrite_spills(
+    mir: &mut MirFunction,
+    alloc: &RegAllocResult,
+    frame_pointer: bool,
+    save_slots: &BTreeMap<PhysReg, u32>,
+) -> Option<()> {
+    let live_after = &alloc.live_after;
+    let nblocks = mir.blocks.len();
+    for bid in 0..nblocks {
+        let old_insts = std::mem::take(&mut mir.blocks[bid].insts);
+        let mut group_range: HashMap<u32, (usize, usize)> = HashMap::new();
+        for (idx, inst) in old_insts.iter().enumerate() {
+            if let Some(g) = inst.call_group {
+                let e = group_range.entry(g).or_insert((idx, idx));
+                e.0 = e.0.min(idx);
+                e.1 = e.1.max(idx);
+            }
+        }
+        let mut new_insts: Vec<MirInst> = Vec::with_capacity(old_insts.len());
+        for (idx, orig) in old_insts.into_iter().enumerate() {
+            // Around each call window, save and restore the caller-saved
+            // registers that the allocator assigned to values live across it.
+            let group_start = orig
+                .call_group
+                .filter(|g| group_range.get(g).is_some_and(|&(first, _)| first == idx));
+            let group_end = orig
+                .call_group
+                .filter(|g| group_range.get(g).is_some_and(|&(_, last)| last == idx));
+            if let Some(g) = group_start {
+                for save in alloc.window_saves.iter().filter(|s| s.group == g) {
+                    let Some(&slot) = save_slots.get(&save.reg) else {
+                        continue;
+                    };
+                    new_insts.push(MirInst::new(
+                        MirInstKind::SpillStore {
+                            slot,
+                            src: Value::Reg(Reg::Phys(save.reg)),
+                            width: 8,
+                        },
+                        orig.span.clone(),
+                    ));
+                }
+            }
+            let emit_window_restores =
+                |new_insts: &mut Vec<MirInst>, group_end: Option<u32>, span: &Span| {
+                    if let Some(g) = group_end {
+                        for save in alloc.window_saves.iter().filter(|s| s.group == g) {
+                            let Some(&slot) = save_slots.get(&save.reg) else {
+                                continue;
+                            };
+                            new_insts.push(MirInst::new(
+                                MirInstKind::SpillLoad {
+                                    dst: Reg::Phys(save.reg),
+                                    slot,
+                                    width: 8,
+                                    signed: false,
+                                },
+                                span.clone(),
+                            ));
+                        }
+                    }
+                };
+            let (uses, defs) = inst_uses_defs(mir, &orig);
+            let all_regs: Vec<Reg> = uses.iter().chain(defs.iter()).copied().collect();
+            let live = live_after
+                .get(bid)
+                .and_then(|v| v.get(idx))
+                .cloned()
+                .unwrap_or_default();
+            let mut occ = Occupied::from_live(mir, &alloc.locs, &live, &all_regs, frame_pointer);
+            let mut use_scratch: HashMap<u32, Reg> = HashMap::new();
+            let mut def_scratch: HashMap<u32, Reg> = HashMap::new();
+            let mut pre: Vec<MirInst> = Vec::new();
+            let mut post: Vec<MirInst> = Vec::new();
+
+            // Determine whether this instruction is a pure remat definition
+            // whose result is never stored; in that case it can be dropped.
+            let def_vregs: Vec<u32> = defs.iter().filter_map(|r| r.virt()).collect();
+            let use_vregs: Vec<u32> = uses.iter().filter_map(|r| r.virt()).collect();
+            let all_remat_defs = !def_vregs.is_empty()
+                && def_vregs
+                    .iter()
+                    .all(|v| matches!(alloc.locs.get(*v as usize), Some(AllocLoc::Remat(_))))
+                && use_vregs.is_empty();
+            if all_remat_defs {
+                emit_window_restores(&mut new_insts, group_end, &orig.span);
+                continue;
+            }
+
+            // Scratch for spilled/remat uses.  RMW destinations reuse the same
+            // scratch for their old-value use.
+            let mut use_set: BTreeSet<u32> = BTreeSet::new();
+            let mut def_set: BTreeSet<u32> = BTreeSet::new();
+            for v in &use_vregs {
+                use_set.insert(*v);
+            }
+            for v in &def_vregs {
+                def_set.insert(*v);
+            }
+            for &v in &use_set {
+                let width = mir.vregs[v as usize].width;
+                let class = mir.vregs[v as usize].class;
+                match alloc.locs.get(v as usize) {
+                    Some(AllocLoc::Remat(rem)) => {
+                        let sc = occ.take(class)?;
+                        pre.push(remat_inst(rem, sc, width, &orig.span));
+                        use_scratch.insert(v, sc);
+                        if def_set.contains(&v) {
+                            def_scratch.insert(v, sc);
+                        }
+                    },
+                    Some(AllocLoc::Spill(slot)) => {
+                        let sc = occ.take(class)?;
+                        pre.push(MirInst::new(
+                            MirInstKind::SpillLoad {
+                                dst: sc,
+                                slot: *slot,
+                                width,
+                                signed: mir.vregs[v as usize]
+                                    .ty
+                                    .as_ref()
+                                    .and_then(scalar_of)
+                                    .map(|s| s.signed)
+                                    .unwrap_or(false),
+                            },
+                            orig.span.clone(),
+                        ));
+                        use_scratch.insert(v, sc);
+                        if def_set.contains(&v) {
+                            def_scratch.insert(v, sc);
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            // Scratch for spilled pure defs (not already an RMW use), and
+            // store-back for every spilled definition (including RMW).
+            for &v in &def_set {
+                let width = mir.vregs[v as usize].width;
+                let class = mir.vregs[v as usize].class;
+                if let Some(AllocLoc::Spill(slot)) = alloc.locs.get(v as usize) {
+                    let sc = if let Some(sc) = def_scratch.get(&v).copied() {
+                        sc
+                    } else {
+                        let sc = occ.take(class)?;
+                        def_scratch.insert(v, sc);
+                        sc
+                    };
+                    post.push(MirInst::new(
+                        MirInstKind::SpillStore {
+                            slot: *slot,
+                            src: Value::Reg(sc),
+                            width,
+                        },
+                        orig.span.clone(),
+                    ));
+                }
+            }
+
+            let mut rewritten = orig.clone();
+            // Materialise 64-bit immediates that do not fit an x86 imm32 into
+            // a scratch register before rewriting operands.
+            match &mut rewritten.kind {
+                Store { src, width, .. } => {
+                    materialize_large_imm(src, *width, &mut occ, &mut pre, &orig.span)?;
+                },
+                StoreOutgoing { src, width, .. } => {
+                    materialize_large_imm(src, *width, &mut occ, &mut pre, &orig.span)?;
+                },
+                Alu { src, width, .. } | Imul { src, width, .. } => {
+                    materialize_large_imm(src, *width, &mut occ, &mut pre, &orig.span)?;
+                },
+                CmpSet {
+                    lhs, rhs, width, ..
+                } => {
+                    materialize_large_imm(lhs, *width, &mut occ, &mut pre, &orig.span)?;
+                    materialize_large_imm(rhs, *width, &mut occ, &mut pre, &orig.span)?;
+                },
+                Cmov {
+                    cond,
+                    cond_width,
+                    then_,
+                    else_,
+                    width,
+                    ..
+                } => {
+                    materialize_large_imm(cond, *cond_width, &mut occ, &mut pre, &orig.span)?;
+                    materialize_large_imm(then_, *width, &mut occ, &mut pre, &orig.span)?;
+                    materialize_large_imm(else_, *width, &mut occ, &mut pre, &orig.span)?;
+                },
+                CmovCmp {
+                    lhs,
+                    rhs,
+                    cmp_width,
+                    then_,
+                    else_,
+                    width,
+                    ..
+                } => {
+                    materialize_large_imm(lhs, *cmp_width, &mut occ, &mut pre, &orig.span)?;
+                    materialize_large_imm(rhs, *cmp_width, &mut occ, &mut pre, &orig.span)?;
+                    materialize_large_imm(then_, *width, &mut occ, &mut pre, &orig.span)?;
+                    materialize_large_imm(else_, *width, &mut occ, &mut pre, &orig.span)?;
+                },
+                _ => {},
+            }
+            // Rewrite every register operand according to its use/def role.
+            use MirInstKind::*;
+            match &mut rewritten.kind {
+                Mov { dst, src, .. } => {
+                    *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
+                    *src = remap_value(src, &alloc.locs, &use_scratch);
+                },
+                AddrOf { dst, .. }
+                | StringAddr { dst, .. }
+                | FrameAddr { dst, .. }
+                | FloatConst { dst, .. } => {
+                    *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
+                },
+                Load {
+                    dst, base, index, ..
+                } => {
+                    *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
+                    *base = remap_reg(*base, &alloc.locs, &use_scratch);
+                    if let Some((i, _)) = index {
+                        *i = remap_reg(*i, &alloc.locs, &use_scratch);
+                    }
+                },
+                Store {
+                    base, index, src, ..
+                } => {
+                    *base = remap_reg(*base, &alloc.locs, &use_scratch);
+                    if let Some((i, _)) = index {
+                        *i = remap_reg(*i, &alloc.locs, &use_scratch);
+                    }
+                    *src = remap_value(src, &alloc.locs, &use_scratch);
+                },
+                Alu { dst, src, .. } | Imul { dst, src, .. } => {
+                    *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
+                    *src = remap_value(src, &alloc.locs, &use_scratch);
+                },
+                FloatAlu { dst, src, .. } => {
+                    *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
+                    *src = remap_reg(*src, &alloc.locs, &use_scratch);
+                },
+                Unary { dst, .. } | FloatNeg { dst, .. } => {
+                    *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
+                },
+                Shift { dst, count, .. } => {
+                    *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
+                    *count = remap_value(count, &alloc.locs, &use_scratch);
+                },
+                Div { divisor, .. } => {
+                    *divisor = remap_reg(*divisor, &alloc.locs, &use_scratch);
+                },
+                SetRdxSign { .. } => {},
+                CmpSet { dst, lhs, rhs, .. } => {
+                    *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
+                    *lhs = remap_value(lhs, &alloc.locs, &use_scratch);
+                    *rhs = remap_value(rhs, &alloc.locs, &use_scratch);
+                },
+                Convert { dst, src, .. } => {
+                    *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
+                    *src = remap_value(src, &alloc.locs, &use_scratch);
+                },
+                Select {
+                    dst,
+                    cond,
+                    then_,
+                    else_,
+                } => {
+                    *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
+                    *cond = remap_reg(*cond, &alloc.locs, &use_scratch);
+                    *then_ = remap_value(then_, &alloc.locs, &use_scratch);
+                    *else_ = remap_value(else_, &alloc.locs, &use_scratch);
+                },
+                Cmov {
+                    dst,
+                    cond,
+                    then_,
+                    else_,
+                    ..
+                } => {
+                    *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
+                    *cond = remap_value(cond, &alloc.locs, &use_scratch);
+                    *then_ = remap_value(then_, &alloc.locs, &use_scratch);
+                    *else_ = remap_value(else_, &alloc.locs, &use_scratch);
+                },
+                CmovCmp {
+                    dst,
+                    lhs,
+                    rhs,
+                    then_,
+                    else_,
+                    ..
+                } => {
+                    *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
+                    *lhs = remap_value(lhs, &alloc.locs, &use_scratch);
+                    *rhs = remap_value(rhs, &alloc.locs, &use_scratch);
+                    *then_ = remap_value(then_, &alloc.locs, &use_scratch);
+                    *else_ = remap_value(else_, &alloc.locs, &use_scratch);
+                },
+                CallRaw {
+                    dst,
+                    indirect,
+                    args,
+                    ..
+                } => {
+                    if let Some(d) = dst {
+                        *d = remap_def(*d, &alloc.locs, &def_scratch, &use_scratch);
+                    }
+                    if let Some(r) = indirect {
+                        *r = remap_reg(*r, &alloc.locs, &use_scratch);
+                    }
+                    for (v, _) in args.iter_mut() {
+                        *v = remap_value(v, &alloc.locs, &use_scratch);
+                    }
+                },
+                Call { indirect, .. } => {
+                    if let Some(r) = indirect {
+                        *r = remap_reg(*r, &alloc.locs, &use_scratch);
+                    }
+                },
+                StoreOutgoing { src, .. } => {
+                    *src = remap_value(src, &alloc.locs, &use_scratch);
+                },
+                SpillLoad { dst, .. } => {
+                    *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
+                },
+                SpillStore { src, .. } => {
+                    *src = remap_value(src, &alloc.locs, &use_scratch);
+                },
+                Nop => {},
+            }
+            new_insts.extend(pre);
+            new_insts.push(rewritten);
+            new_insts.extend(post);
+            emit_window_restores(&mut new_insts, group_end, &orig.span);
+        }
+        mir.blocks[bid].insts = new_insts;
+
+        // Rewrite terminator uses (a spilled value used by branch/ret must be
+        // loaded into a scratch before the terminator).
+        let old_term = mir.blocks[bid].term.clone();
+        let mut term_regs = Vec::new();
+        match &old_term {
+            MirTerm::Branch { cond, .. } => term_regs.push(*cond),
+            MirTerm::Ret {
+                val: Some(Value::Reg(r)),
+                ..
+            } => term_regs.push(*r),
+            _ => {},
+        }
+        let mut occ =
+            Occupied::from_live(mir, &alloc.locs, &BTreeSet::new(), &term_regs, frame_pointer);
+        let mut scratch: HashMap<u32, Reg> = HashMap::new();
+        let mut pre = Vec::new();
+        for r in &term_regs {
+            if let Reg::Virt(v) = r {
+                match alloc.locs.get(*v as usize) {
+                    Some(AllocLoc::Remat(rem)) => {
+                        let class = mir.vregs[*v as usize].class;
+                        let width = mir.vregs[*v as usize].width;
+                        let sc = occ.take(class)?;
+                        pre.push(remat_inst(rem, sc, width, &Span::point("<mir>", 0, 0)));
+                        scratch.insert(*v, sc);
+                    },
+                    Some(AllocLoc::Spill(slot)) => {
+                        let class = mir.vregs[*v as usize].class;
+                        let width = mir.vregs[*v as usize].width;
+                        let sc = occ.take(class)?;
+                        pre.push(MirInst::new(
+                            MirInstKind::SpillLoad {
+                                dst: sc,
+                                slot: *slot,
+                                width,
+                                signed: mir.vregs[*v as usize]
+                                    .ty
+                                    .as_ref()
+                                    .and_then(scalar_of)
+                                    .map(|s| s.signed)
+                                    .unwrap_or(false),
+                            },
+                            Span::point("<mir>", 0, 0),
+                        ));
+                        scratch.insert(*v, sc);
+                    },
+                    _ => {},
+                }
+            }
+        }
+        mir.blocks[bid].insts.extend(pre);
+        mir.blocks[bid].term = match old_term {
+            MirTerm::Branch { cond, width, t, f } => MirTerm::Branch {
+                cond: remap_reg(cond, &alloc.locs, &scratch),
+                width,
+                t,
+                f,
+            },
+            MirTerm::Ret { val, ret_ty } => MirTerm::Ret {
+                val: val.map(|v| remap_value(&v, &alloc.locs, &scratch)),
+                ret_ty,
+            },
+            other => other,
+        };
+    }
+    Some(())
+}
+
+fn remap_def(
+    r: Reg,
+    locs: &[AllocLoc],
+    def_scratch: &HashMap<u32, Reg>,
+    use_scratch: &HashMap<u32, Reg>,
+) -> Reg {
+    match r {
+        Reg::Phys(p) => Reg::Phys(p),
+        Reg::Virt(v) => match locs.get(v as usize) {
+            Some(AllocLoc::Phys(p)) => Reg::Phys(*p),
+            Some(AllocLoc::Spill(_)) | Some(AllocLoc::Remat(_)) => def_scratch
+                .get(&v)
+                .or_else(|| use_scratch.get(&v))
+                .copied()
+                .unwrap_or(r),
+            _ => r,
+        },
+    }
+}
+
+fn collect_phys_used(mir: &MirFunction) -> HashSet<PhysReg> {
+    let mut out = HashSet::new();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            let (uses, defs) = inst_uses_defs(mir, inst);
+            for r in uses.into_iter().chain(defs) {
+                if let Reg::Phys(p) = r {
+                    out.insert(p);
+                }
+            }
+        }
+        let mut tu = Vec::new();
+        match &bb.term {
+            MirTerm::Branch { cond, .. } => tu.push(*cond),
+            MirTerm::Ret {
+                val: Some(Value::Reg(r)),
+                ..
+            } => tu.push(*r),
+            _ => {},
+        }
+        for r in tu {
+            if let Reg::Phys(p) = r {
+                out.insert(p);
+            }
+        }
+        // Call clobbers are defs (covered), but argument registers are uses
+        // (also covered by inst_uses_defs).
+    }
+    out
+}
+
+fn block_needs_frame(mir: &MirFunction, bb: &MirBlock, saved: &HashSet<u8>) -> bool {
+    for inst in &bb.insts {
+        match &inst.kind {
+            MirInstKind::Call { .. }
+            | MirInstKind::StoreOutgoing { .. }
+            | MirInstKind::FrameAddr { .. }
+            | MirInstKind::SpillLoad { .. }
+            | MirInstKind::SpillStore { .. } => return true,
+            _ => {},
+        }
+        let (uses, defs) = inst_uses_defs(mir, inst);
+        for r in uses.into_iter().chain(defs) {
+            if let Reg::Phys(p) = r {
+                if p.class == RegClass::Gp && (p.num == 13 || saved.contains(&p.num)) {
+                    return true;
+                }
+            }
+        }
+    }
+    let mut tu = Vec::new();
+    match &bb.term {
+        MirTerm::Branch { cond, .. } => tu.push(*cond),
+        MirTerm::Ret {
+            val: Some(Value::Reg(r)),
+            ..
+        } => tu.push(*r),
+        _ => {},
+    }
+    for r in tu {
+        if let Reg::Phys(p) = r {
+            if p.class == RegClass::Gp && (p.num == 13 || saved.contains(&p.num)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Compute the tree dominator sets (as bitsets over block ids) for reachable
+/// blocks.  Straightforward iterative algorithm; the CFG sizes in MIR are
+/// modest and this only runs once per function.
+fn dominators(mir: &MirFunction, reachable: &HashSet<u32>) -> HashMap<u32, HashSet<u32>> {
+    let mut preds: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &b in reachable {
+        for s in mir.succs(b) {
+            if reachable.contains(&s) {
+                preds.entry(s).or_default().push(b);
+            }
+        }
+    }
+    let all: HashSet<u32> = reachable.iter().copied().collect();
+    let mut dom: HashMap<u32, HashSet<u32>> = HashMap::new();
+    for &b in reachable {
+        if b == mir.entry {
+            let mut s = HashSet::new();
+            s.insert(b);
+            dom.insert(b, s);
+        } else {
+            dom.insert(b, all.clone());
+        }
+    }
+    loop {
+        let mut changed = false;
+        for &b in reachable {
+            if b == mir.entry {
+                continue;
+            }
+            let ps = match preds.get(&b) {
+                Some(p) if !p.is_empty() => p,
+                _ => continue,
+            };
+            let mut iter = ps.iter();
+            let first = *iter.next().unwrap();
+            let mut new_set = dom.get(&first).cloned().unwrap_or_default();
+            for &p in iter {
+                if let Some(dp) = dom.get(&p) {
+                    new_set.retain(|x| dp.contains(x));
+                }
+            }
+            new_set.insert(b);
+            if dom.get(&b) != Some(&new_set) {
+                dom.insert(b, new_set);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    dom
+}
+
+fn reachable_from(mir: &MirFunction, start: u32) -> HashSet<u32> {
+    let mut seen = HashSet::new();
+    let mut q = VecDeque::new();
+    seen.insert(start);
+    q.push_back(start);
+    while let Some(b) = q.pop_front() {
+        for s in mir.succs(b) {
+            if seen.insert(s) {
+                q.push_back(s);
+            }
+        }
+    }
+    seen
+}
+
+fn sanitize(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect()
+}
+
+pub(crate) fn prepare(
+    mir: &mut MirFunction,
+    alloc: &RegAllocResult,
+    frame_pointer: bool,
+) -> Option<FrameLayout> {
+    let unique_save_regs: BTreeSet<PhysReg> = alloc.window_saves.iter().map(|w| w.reg).collect();
+    let save_slots: BTreeMap<PhysReg, u32> = unique_save_regs
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| (r, alloc.spill_slot_count + i as u32))
+        .collect();
+    let total_spill_slots = alloc.spill_slot_count as usize + save_slots.len();
+    if rewrite_spills(mir, alloc, frame_pointer, &save_slots).is_none() {
+        if std::env::var_os("DCC_MIR_DEBUG").is_some() {
+            eprintln!("MIR prepare failed rewrite_spills fn={}", mir.name);
+        }
+        return None;
+    }
+    let used_phys = collect_phys_used(mir);
+    let mut saved_nums: Vec<u8> = Vec::new();
+    for &n in &[3u8, 5, 12, 14, 15] {
+        if frame_pointer && n == 5 {
+            continue;
+        }
+        if used_phys.contains(&PhysReg::gp(n)) {
+            saved_nums.push(n);
+        }
+    }
+    let saved_set: HashSet<u8> = saved_nums.iter().copied().collect();
+
+    // Compute which blocks need frame resources.
+    let mut reach = reachable_from(mir, mir.entry);
+    // Ensure all blocks referenced matter; unreachable blocks still get labels
+    // but never execute.
+    let has_any_call = mir.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i.kind, MirInstKind::Call { .. } | MirInstKind::StoreOutgoing { .. }))
+    });
+    let has_any_slot_ref = mir.blocks.iter().any(|b| {
+        b.insts.iter().any(|i| {
+            matches!(
+                i.kind,
+                MirInstKind::FrameAddr { .. }
+                    | MirInstKind::SpillLoad { .. }
+                    | MirInstKind::SpillStore { .. }
+            )
+        })
+    });
+    let uses_r13 = used_phys.contains(&PhysReg::gp(13));
+    let has_store = mir.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i.kind, MirInstKind::Store { .. }))
+    });
+    let needs_frame = frame_pointer
+        || !saved_nums.is_empty()
+        || !mir.stack_slots.is_empty()
+        || total_spill_slots > 0
+        || has_any_slot_ref
+        || has_any_call
+        || has_store
+        || uses_r13;
+
+    // Assign offsets.
+    let mut cursor = 0i64;
+    let mut saved_regs = Vec::new();
+    for &n in &saved_nums {
+        cursor += 8;
+        saved_regs.push((PhysReg::gp(n), -cursor));
+    }
+    let mut slot_offsets = vec![0i64; mir.stack_slots.len()];
+    for (i, slot) in mir.stack_slots.iter().enumerate() {
+        let align = slot.align.max(1) as i64;
+        let d = align_up(cursor + slot.size.max(1), align);
+        cursor = d;
+        slot_offsets[i] = -d;
+    }
+    let spill_count = total_spill_slots;
+    let mut spill_offsets = vec![0i64; spill_count];
+    for (i, off) in spill_offsets.iter_mut().enumerate() {
+        cursor = align_up(cursor + 8, 8);
+        *off = -cursor;
+        let _ = i;
+    }
+    let mut outgoing = 0i64;
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            if let MirInstKind::Call { stack_bytes, .. } = &inst.kind {
+                outgoing = outgoing.max(*stack_bytes);
+            }
+        }
+    }
+    let cfa_offset = if frame_pointer { 24u64 } else { 16u64 };
+    let frame_size = if !needs_frame {
+        0
+    } else if frame_pointer {
+        8 + align_up(cursor + outgoing, 16)
+    } else {
+        align_up(cursor + outgoing, 16)
+    };
+
+    // Shrink-wrap: place the prologue after pure fast-path blocks when a
+    // single header dominates every block that actually needs frame/callee
+    // resources.
+    let mut prologue_block: Option<u32> = if needs_frame { Some(mir.entry) } else { None };
+    let mut restore_blocks: HashSet<u32> = HashSet::new();
+    let mut emit_order: Vec<u32> = Vec::new();
+    let all_ids: Vec<u32> = mir.blocks.iter().map(|b| b.id).collect();
+
+    #[allow(unused_assignments)]
+    let mut shrink_active: Option<HashSet<u32>> = None;
+    if needs_frame
+        && !frame_pointer
+        && !block_needs_frame(mir, &mir.blocks[mir.entry as usize], &saved_set)
+    {
+        let need_blocks: Vec<u32> = reach
+            .iter()
+            .copied()
+            .filter(|&b| block_needs_frame(mir, &mir.blocks[b as usize], &saved_set))
+            .collect();
+        if !need_blocks.is_empty() {
+            let dom = dominators(mir, &reach);
+            let mut candidates: Vec<u32> = reach
+                .iter()
+                .copied()
+                .filter(|&h| h != mir.entry)
+                .filter(|&h| {
+                    need_blocks
+                        .iter()
+                        .all(|b| dom.get(b).map(|s| s.contains(&h)).unwrap_or(false))
+                })
+                .collect();
+            // Avoid loop headers / re-entry: no predecessor of h may be
+            // reachable from h, otherwise the prologue would run repeatedly.
+            candidates.retain(|&h| {
+                let from_h = reachable_from(mir, h);
+                let mut preds: Vec<u32> = Vec::new();
+                for &p in &reach {
+                    if mir.succs(p).contains(&h) {
+                        preds.push(p);
+                    }
+                }
+                !preds.iter().any(|p| from_h.contains(p))
+            });
+            candidates.sort_by_key(|&h| {
+                let depth = dom.get(&h).map(|s| s.len()).unwrap_or(0);
+                (std::cmp::Reverse(depth), h)
+            });
+            if let Some(h) = candidates.first().copied() {
+                let active: HashSet<u32> = reach
+                    .iter()
+                    .copied()
+                    .filter(|&b| dom.get(&b).map(|s| s.contains(&h)).unwrap_or(false))
+                    .collect();
+                // Split conditional exit edges out of the framed region and
+                // mark every exit terminator for epilogue insertion.
+                let active_now: Vec<u32> = active.iter().copied().collect();
+                // Deterministic edge creation order.
+                let mut active_sorted = active_now;
+                active_sorted.sort_unstable();
+                let mut exit_blocks: Vec<u32> = Vec::new();
+                for b in active_sorted {
+                    let term = mir.blocks[b as usize].term.clone();
+                    match term {
+                        MirTerm::Ret { .. } => {
+                            restore_blocks.insert(b);
+                        },
+                        MirTerm::Jmp(t) => {
+                            if !active.contains(&t) {
+                                restore_blocks.insert(b);
+                            }
+                        },
+                        MirTerm::Branch { cond, width, t, f } => {
+                            let mut new_t = t;
+                            let mut new_f = f;
+                            let mut need_set = false;
+                            if !active.contains(&t) {
+                                let id = mir.blocks.len() as u32;
+                                let mut eb = MirBlock::new(
+                                    id,
+                                    format!("__exit_{}", id),
+                                    format!(".Lmir_{}_exit_{}", sanitize(&mir.name), id),
+                                );
+                                eb.term = MirTerm::Jmp(t);
+                                mir.blocks.push(eb);
+                                exit_blocks.push(id);
+                                restore_blocks.insert(id);
+                                new_t = id;
+                                need_set = true;
+                            }
+                            if !active.contains(&f) && f != t {
+                                let id = mir.blocks.len() as u32;
+                                let mut eb = MirBlock::new(
+                                    id,
+                                    format!("__exit_{}", id),
+                                    format!(".Lmir_{}_exit_{}", sanitize(&mir.name), id),
+                                );
+                                eb.term = MirTerm::Jmp(f);
+                                mir.blocks.push(eb);
+                                exit_blocks.push(id);
+                                restore_blocks.insert(id);
+                                new_f = id;
+                                need_set = true;
+                            } else if !active.contains(&f) && f == t {
+                                new_f = new_t;
+                            }
+                            if need_set {
+                                mir.blocks[b as usize].term = MirTerm::Branch {
+                                    cond,
+                                    width,
+                                    t: new_t,
+                                    f: new_f,
+                                };
+                            }
+                        },
+                        MirTerm::Unreachable => {},
+                    }
+                }
+                for &b in &active {
+                    reach.insert(b);
+                }
+                shrink_active = Some(active);
+                prologue_block = Some(h);
+                // Emit all non-active blocks first (entry first), then h and
+                // the rest of the active region, then exit restore blocks.
+                let mut pre: Vec<u32> = all_ids
+                    .iter()
+                    .copied()
+                    .filter(|b| {
+                        !shrink_active.as_ref().unwrap().contains(b) && !exit_blocks.contains(b)
+                    })
+                    .collect();
+                // Include newly added non-exit blocks if any (none).
+                pre.retain(|b| *b < all_ids.len() as u32);
+                pre.retain(|b| *b != mir.entry);
+                pre.sort_unstable();
+                let mut order = Vec::new();
+                order.push(mir.entry);
+                order.extend(pre.into_iter().filter(|b| *b != mir.entry));
+                order.push(h);
+                let mut rest: Vec<u32> = all_ids
+                    .iter()
+                    .copied()
+                    .filter(|b| *b != h && shrink_active.as_ref().unwrap().contains(b))
+                    .collect();
+                rest.sort_unstable();
+                order.extend(rest);
+                order.extend(exit_blocks);
+                emit_order = order;
+            }
+        }
+    }
+    if prologue_block == Some(mir.entry) {
+        // Full prologue: epilogue before every return.
+        for bb in &mir.blocks {
+            if matches!(bb.term, MirTerm::Ret { .. }) {
+                restore_blocks.insert(bb.id);
+            }
+        }
+    }
+    if emit_order.is_empty() {
+        let mut order: Vec<u32> = mir.blocks.iter().map(|b| b.id).collect();
+        // Entry first.
+        if let Some(pos) = order.iter().position(|&b| b == mir.entry) {
+            let e = order.remove(pos);
+            order.insert(0, e);
+        }
+        emit_order = order;
+    }
+    // Make sure newly-created exit blocks were included even in full-prologue
+    // path (shouldn't be created there) and all IDs are present once.
+    let mut seen = HashSet::new();
+    emit_order.retain(|b| seen.insert(*b));
+    for &id in &all_ids {
+        if seen.insert(id) {
+            emit_order.push(id);
+        }
+    }
+    for bb in &mir.blocks {
+        if seen.insert(bb.id) {
+            emit_order.push(bb.id);
+        }
+    }
+
+    while spill_offsets.len() < total_spill_slots {
+        cursor = align_up(cursor + 8, 8);
+        spill_offsets.push(-cursor);
+    }
+    let _ = &mut reach;
+
+    Some(FrameLayout {
+        base: PhysReg::gp(13),
+        frame_pointer,
+        cfa_offset,
+        frame_size,
+        saved_regs,
+        slot_offsets,
+        spill_offsets,
+        prologue_block,
+        restore_blocks,
+        emit_order,
+    })
+}

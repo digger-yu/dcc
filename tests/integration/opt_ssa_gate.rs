@@ -2255,12 +2255,15 @@ fn o2_late_addr_recompute_skips_push_pop() {
 /// （认不得的形态一律当会改写那个名字）—— 两道门任意一道失守，本条立即变红。
 #[test]
 fn o2_unrecompute_addr_with_call_rhs_still_pushes() {
-    let body = harness::dcc_fn_body_at(
+    // Legacy AST-emitter push/pop shape test; pin it to that emitter.
+    let (asm, _) = harness::compile_asm_text_with_env(
         "p13-push-keep",
         "int *q;\nextern int f(void);\nvoid store(void) { *q = f(); }\n",
-        "-O2",
-        "store",
+        &["-std=gnu23", "-O2"],
+        &[("DCC_MIR", "0")],
     );
+    let body = harness::extract_function_body(&asm, "store");
+    assert!(!body.is_empty(), "汇编文本里找不到函数 store:\n{asm}");
     assert!(
         harness::non_frame_push_pop(&body) >= 2,
         "-O2: 不可重算地址 + call 右值的标量写被当成可以省押栈（两道保守门失守）：\n{body}"

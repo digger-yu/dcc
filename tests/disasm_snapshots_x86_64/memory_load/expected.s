@@ -1,68 +1,32 @@
 l_b:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-mov %rbx,-0x8(%r13)
-mov %rdi,%rbx
-movsbq (%rbx),%rax
-movsbq %al,%rax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
+movsbq (%rdi),%rax
+ret
 ret
 <nop padding>
 l_s:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-mov %rbx,-0x8(%r13)
-mov %rdi,%rbx
-movswq (%rbx),%rax
-movswq %ax,%rax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
+movswq (%rdi),%rax
+ret
 ret
 <nop padding>
 l_i:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-mov %rbx,-0x8(%r13)
-mov %rdi,%rbx
-mov (%rbx),%eax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
+movslq (%rdi),%rax
+ret
 ret
 <nop padding>
 l_l:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-mov %rbx,-0x8(%r13)
-mov %rdi,%rbx
-mov (%rbx),%rax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
+mov (%rdi),%rax
+ret
 ret
 <nop padding>
 l_off:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-mov %rbx,-0x8(%r13)
-mov %rdi,%rbx
-mov 0x18(%rbx),%rax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
+mov %rdi,%rax
+add $0x18,%rax
+mov (%rax),%rax
+ret
 ret
 <nop padding>
 l_glob:
-push %r13
-mov %rsp,%r13
-mov 0x0(%rip),%rax
-pop %r13
+lea 0x0(%rip),%rax
+mov (%rax),%rax
+ret
 ret

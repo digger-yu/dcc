@@ -44,6 +44,9 @@ mod instructions;
 /// L1：整函数的帧槽死存储消除（发射前预演一遍建表，再按表重放编码）。
 mod l1;
 mod mem;
+/// MIR IR + lowering + instruction selection + global register allocation +
+/// unified frame layout/CFI/DWARF emission for x86_64.
+pub(crate) mod mir;
 mod opcode;
 /// encode() 矩阵单测基础设施. 只在 `cargo test` 下编译.
 #[cfg(test)]

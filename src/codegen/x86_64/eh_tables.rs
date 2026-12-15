@@ -101,6 +101,16 @@ pub struct FuncCfi {
     /// rbp 那条规则同位置同因子。漏了它，展开穿过本帧时 rbp 不会被恢复 —— 调用者的值
     /// 就丢了（症状是异常抛过 computed-goto 函数后上层函数的帧指针是跳表地址）。
     pub rbp_saved: bool,
+    /// MIR-emitted function: `cfi_ops_for` uses the fields below rather than
+    /// the legacy r13 constant layout.
+    pub mir: bool,
+    /// DWARF register number used as CFA base (13 = r13).  Zero means the
+    /// function has no prologue and keeps the CIE default `rsp+8` rule.
+    pub cfa_reg: u8,
+    pub cfa_offset: u64,
+    pub saved_len: u8,
+    /// `(dwarf register number, byte offset from CFA)` for each saved GP.
+    pub saved: [(u8, u64); 6],
 }
 
 /// LSDA 类型表编码: `DW_EH_PE_pcrel | DW_EH_PE_indirect | DW_EH_PE_sdata4`。

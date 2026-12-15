@@ -57,25 +57,11 @@ pop %r13
 ret
 <nop padding>
 plus_zero:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-mov %rbx,-0x8(%r13)
-mov %edi,%ebx
-mov %ebx,%eax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
+mov %rdi,%rax
+ret
 ret
 <nop padding>
 minus_zero:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-mov %rbx,-0x8(%r13)
-mov %edi,%ebx
-mov %ebx,%eax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
+mov %rdi,%rax
+ret
 ret

@@ -176,7 +176,7 @@ pub(crate) fn sse_op(op: u8) -> bool {
     matches!(
         op,
         // load / store / 标量算术 / 转换（原有覆盖面）
-        0x10 | 0x11 | 0x28 | 0x29 | 0x2A | 0x2C | 0x2E | 0x2F | 0x51 | 0x57 | 0x58
+        0x10 | 0x11 | 0x28 | 0x29 | 0x2A | 0x2C | 0x2E | 0x2F | 0x50 | 0x51 | 0x57 | 0x58
             | 0x59 | 0x5A | 0x5C | 0x5D | 0x5E | 0x5F | 0x6E | 0x6F | 0x7E | 0x7F | 0xD6
             // 打包整数算术族（只在 66 格有名字，见 packed_int_mnemonic）
             | 0x60..=0x6D | 0x74..=0x76
@@ -959,6 +959,19 @@ impl<'a> Dec<'a> {
                 let rex = Rex::default();
                 self.decode_bswap(start, pfx, &rex, op)
             },
+            // F3 0F B8 /r = popcnt r, r/m（REX.W 为 64 位，66 为 16 位）。
+            // F3 是 opcode 选择前缀，不能经 finish() 再打印成 `rep`。
+            0xB8 if pfx.rep && !pfx.repne && !pfx.lock => {
+                let rex = Rex::default();
+                let width = self.eff_width(&rex, pfx);
+                let (dst, src) = self.modrm_gp(&rex, width)?;
+                Some((self.pos - start, format!("popcnt {src}, {dst}")))
+            },
+            // 0F BA /4../7 ib = bt/bts/btr/btc r/m, imm8（非 REX 入口）。
+            0xBA => {
+                let rex = Rex::default();
+                self.decode_bit_imm(start, pfx, &rex)
+            },
             0xB6 | 0xB7 | 0xBE | 0xBF => {
                 // movzx/movsx (无 REX): reg 字段是宽目标 (32 位), r/m 是窄源
                 let rex = self.parse_rex();
@@ -1058,6 +1071,26 @@ impl<'a> Dec<'a> {
                     (_, _, true) => "movupd",
                     _ => "movups",
                 };
+                Some((self.pos - start, format!("{mn} {src}, {dst}")))
+            },
+            // MOVMSKPS/MOVMSKPD r32, xmm：reg 字段是 GP 目的，r/m 是 XMM 源。
+            0x50 => {
+                if pfx.rep || pfx.repne || pfx.lock {
+                    return Some(self.unknown_from(start));
+                }
+                let modrm = self.take()?;
+                let mod_ = modrm >> 6;
+                let reg = (modrm >> 3) & 7;
+                let rm = modrm & 7;
+                let dst = self
+                    .reg(&rex, reg | if rex.r { 8 } else { 0 }, 4)
+                    .to_string();
+                let src = if mod_ == 3 {
+                    self.xmm_at(rm | if rex.b { 8 } else { 0 }).to_string()
+                } else {
+                    self.decode_mem(&rex, mod_, rm, 8)?
+                };
+                let mn = if pfx.o16 { "movmskpd" } else { "movmskps" };
                 Some((self.pos - start, format!("{mn} {src}, {dst}")))
             },
             0x28 => {
@@ -1799,6 +1832,14 @@ impl<'a> Dec<'a> {
                 );
                 Some(self.finish(start, pfx, &format!("xadd {ops}")))
             },
+            // F3 0F B8 /r = popcnt r, r/m（REX 入口）。
+            0xB8 if pfx.rep && !pfx.repne && !pfx.lock => {
+                let width = self.eff_width(rex, pfx);
+                let (dst, src) = self.modrm_gp(rex, width)?;
+                Some((self.pos - start, format!("popcnt {src}, {dst}")))
+            },
+            // 0F BA /4../7 ib = bt/bts/btr/btc r/m, imm8（REX 入口）。
+            0xBA => self.decode_bit_imm(start, pfx, rex),
             // movzx/movsx r64, r/m8|r16 (48 0F B6/B7/BE/BF)
             // dcc 用于窄类型加载/提升: *p (char/uchar), (u)short 提升
             0xB6 | 0xB7 | 0xBE | 0xBF => {
@@ -2271,6 +2312,28 @@ impl<'a> Dec<'a> {
         Some((self.pos - start, format!("{mn} {mem}")))
     }
 
+    /// `0F BA /4../7 ib` = BT/BTS/BTR/BTC r/m, imm8。reg 字段是操作选择，
+    /// r/m 是被测位宽（REX.W/66 决定 64/16 位）的目标，立即数在 ModRM+disp 之后。
+    fn decode_bit_imm(
+        &mut self,
+        start: usize,
+        pfx: &Prefixes,
+        rex: &Rex,
+    ) -> Option<(usize, String)> {
+        let modrm = self.peek()?;
+        let mn = match (modrm >> 3) & 7 {
+            4 => "bt",
+            5 => "bts",
+            6 => "btr",
+            7 => "btc",
+            _ => return Some(self.unknown_from(start)),
+        };
+        let width = self.eff_width(rex, pfx);
+        let (_, rm) = self.modrm_gp(rex, width)?;
+        let imm = self.take()? as i32;
+        Some(self.finish(start, pfx, &format!("{mn} ${imm}, {rm}")))
+    }
+
     /// `0F C8+r` = BSWAP r。寄存器号在 opcode 低 3 位（+REX.B），**没有 ModRM**。
     /// `0f c8` → `bswap %eax`、`0f cf` → `bswap %edi`、`48 0f cf` → `bswap %rdi`、
     /// `41 0f c8` → `bswap %r8d`、`66 0f c8` → `bswap %ax`（均为 as+objdump 反读）。
@@ -2711,6 +2774,8 @@ impl<'a> Dec<'a> {
                     pos += 1;
                     (true, 1)
                 },
+                // 0F BA group：ModRM(/digit) + imm8
+                0xBA => (true, 1),
                 // jcc rel32 / near call/jmp rel32
                 0x80..=0x8F | 0xE8 | 0xE9 => (false, 4),
                 _ => (true, 0),

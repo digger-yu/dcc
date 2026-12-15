@@ -131,34 +131,6 @@ impl Codegen {
                 gas_len_map.insert(*pc, len.max(1));
             }
         }
-        // 常量池引用在字节里只有 disp32；`-S` 是对已编码字节的反向渲染，不知道
-        // 重定位就只能印 `0(%rip)`（指向 rip+0，能汇编但语义错）或占位符
-        // `<sym>(%rip)`（根本不是合法操作数）。用发射期记下的 (pc, rodata_offset)
-        // 换成 `.LC<off>(%rip)`，并在下面 `.rodata` 转储里补同名标号。
-        for (pc, off) in self.float_refs.iter().chain(self.x87_float_refs.iter()) {
-            if let Some(t) = gas_text_map.get_mut(pc) {
-                if t.contains("(%rip)") {
-                    *t = rewrite_rip_operand(t, *off);
-                }
-            }
-        }
-        // 字符串字面量同理：`string_refs` 按**内容**定址，最终偏移查 `string_pool`。
-        // 这里的形态是 `leaq 0, %rax`（LEA 的 rip 形式在文本里丢了），要整段重写。
-        let mut string_pool_offs: Vec<u64> = Vec::new();
-        for (pc, data) in self.string_refs.iter() {
-            let Some(&off) = self.string_pool.get(data) else {
-                continue;
-            };
-            string_pool_offs.push(off);
-            if let Some(t) = gas_text_map.get_mut(pc) {
-                if t.contains("(%rip)") {
-                    *t = rewrite_rip_operand(t, off);
-                } else {
-                    *t = rewrite_rip_lea(t, off);
-                }
-            }
-        }
-
         // 内联汇编块 (asm_insn_log) 独立于 insn_records.
         // emit_asm_instr 在发射时用 raw_with_gas 存了用户原文, 但**没有**
         // emit_insn, 所以没有进 insn_records. 必须在此单独补进 gas_text_map,
@@ -260,6 +232,34 @@ impl Codegen {
                     gas_len_map.insert(*pc, bytes.len());
                 },
                 _ => {},
+            }
+        }
+
+        // 常量池引用在字节里只有 disp32；`-S` 是对已编码字节的反向渲染，不知道
+        // 重定位就只能印 `0(%rip)`（指向 rip+0，能汇编但语义错）或占位符
+        // `<sym>(%rip)`（根本不是合法操作数）。用发射期记下的 (pc, rodata_offset)
+        // 换成 `.LC<off>(%rip)`，并在下面 `.rodata` 转储里补同名标号。
+        for (pc, off) in self.float_refs.iter().chain(self.x87_float_refs.iter()) {
+            if let Some(t) = gas_text_map.get_mut(pc) {
+                if t.contains("(%rip)") {
+                    *t = rewrite_rip_operand(t, *off);
+                }
+            }
+        }
+        // 字符串字面量同理：`string_refs` 按**内容**定址，最终偏移查 `string_pool`。
+        // 这里的形态是 `leaq 0, %rax`（LEA 的 rip 形式在文本里丢了），要整段重写。
+        let mut string_pool_offs: Vec<u64> = Vec::new();
+        for (pc, data) in self.string_refs.iter() {
+            let Some(&off) = self.string_pool.get(data) else {
+                continue;
+            };
+            string_pool_offs.push(off);
+            if let Some(t) = gas_text_map.get_mut(pc) {
+                if t.contains("(%rip)") {
+                    *t = rewrite_rip_operand(t, off);
+                } else {
+                    *t = rewrite_rip_lea(t, off);
+                }
             }
         }
 
@@ -1268,6 +1268,31 @@ impl Codegen {
             return self.build_cfi_ops();
         };
         let mut ops = Vec::new();
+        if cfi.mir {
+            if cfi.cfa_reg != 0 {
+                let delta = cfi.prologue_end;
+                if delta > 0 {
+                    if delta <= 0x3f {
+                        ops.push(DW_CFA_ADVANCE_LOC | delta as u8);
+                    } else if delta <= 0xffff {
+                        ops.push(DW_CFA_ADVANCE_LOC2);
+                        ops.extend_from_slice(&(delta as u16).to_le_bytes());
+                    } else {
+                        ops.push(0x04); // DW_CFA_advance_loc4
+                        ops.extend_from_slice(&(delta as u32).to_le_bytes());
+                    }
+                }
+                ops.push(DW_CFA_DEF_CFA);
+                enc_uleb(&mut ops, cfi.cfa_reg as u64);
+                enc_uleb(&mut ops, cfi.cfa_offset);
+                for i in 0..cfi.saved_len as usize {
+                    let (reg, off) = cfi.saved[i];
+                    ops.push(DW_CFA_OFFSET | (reg & 0x3f));
+                    enc_uleb(&mut ops, off / 8);
+                }
+            }
+            return ops;
+        }
         // 序言期间 CFA 沿用 CIE 默认的 `rsp + 8`, 到序言结束才切换到 r13。
         let delta = cfi.prologue_end;
         if delta > 0 {

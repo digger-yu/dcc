@@ -1,124 +1,58 @@
 mul3:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-mov %rbx,-0x8(%r13)
-mov %rdi,%rbx
-mov %rbx,%rax
-lea (%rax,%rax,2),%rax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
+mov %rdi,%rax
+imul $0x3,%rax,%rax
 ret
+ret
+<nop padding>
 mul5:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-mov %rbx,-0x8(%r13)
-mov %rdi,%rbx
-mov %rbx,%rax
-lea (%rax,%rax,4),%rax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
+mov %rdi,%rax
+imul $0x5,%rax,%rax
 ret
+ret
+<nop padding>
 mul9:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-mov %rbx,-0x8(%r13)
-mov %rdi,%rbx
-mov %rbx,%rax
-lea (%rax,%rax,8),%rax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
+mov %rdi,%rax
+imul $0x9,%rax,%rax
 ret
+ret
+<nop padding>
 mul8:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-mov %rbx,-0x8(%r13)
-mov %rdi,%rbx
-mov %rbx,%rax
+mov %rdi,%rax
 shl $0x3,%rax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
 ret
+ret
+<nop padding>
 mul16:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-mov %rbx,-0x8(%r13)
-mov %rdi,%rbx
-mov %rbx,%rax
+mov %rdi,%rax
 shl $0x4,%rax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
 ret
+ret
+<nop padding>
 mul1000:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-mov %rbx,-0x8(%r13)
-mov %rdi,%rbx
-mov %rbx,%rax
+mov %rdi,%rax
 imul $0x3e8,%rax,%rax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
+ret
 ret
 <nop padding>
 mulneg3:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-mov %rbx,-0x8(%r13)
-mov %rdi,%rbx
-mov %rbx,%rax
+mov %rdi,%rax
 imul $0xfffffffffffffffd,%rax,%rax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
+ret
 ret
 <nop padding>
 mul1:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-mov %rbx,-0x8(%r13)
-mov %rdi,%rbx
-mov %rbx,%rax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
+mov %rdi,%rax
+ret
 ret
 <nop padding>
 imul3:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-mov %rbx,-0x8(%r13)
-mov %edi,%ebx
-mov %ebx,%eax
-lea (%rax,%rax,2),%rax
-mov %eax,%eax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
+mov %edi,%eax
+imul $0x3,%eax,%eax
 ret
+ret
+<nop padding>
 imul7:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-mov %rbx,-0x8(%r13)
-mov %edi,%ebx
-mov %ebx,%eax
-imul $0x7,%rax,%rax
-mov %eax,%eax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
+mov %edi,%eax
+imul $0x7,%eax,%eax
+ret
 ret

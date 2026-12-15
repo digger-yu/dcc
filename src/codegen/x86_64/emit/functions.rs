@@ -1084,6 +1084,13 @@ impl Codegen {
             self.compile_naked_func(f, prog, func_start);
             return;
         }
+        // x86_64 MIR backend: lower -> ISel -> global graph-coloring RA ->
+        // unified frame/shrink-wrap -> emit.  Falls back silently (no bytes
+        // emitted) for constructs outside the MIR subset.
+        if crate::codegen::x86_64::mir::try_emit_function(self, f, prog, func_start, pending_start)
+        {
+            return;
+        }
         // ftrace: `-pg` 在序言后插 `call mcount`，`-mfentry` 改成序言前插
         // `call __fentry__`（内核两种都是后者）；`-mrecord-mcount` 只负责把该调用点
         // 记进 `__mcount_loc`，**自己不开插桩**（否则 vdso 把 `-pg -mfentry` 过滤掉、
@@ -2485,6 +2492,11 @@ impl Codegen {
                 // 基址常驻在序言那一刻才最终定下（帧顶放得下吗），而这一行在函数体之后，
                 // 读到的就是最终值：序言里清成 None 的那些函数不会多带这条规则。
                 rbp_saved: self.disptab_base_reg_sym.is_some(),
+                mir: false,
+                cfa_reg: 0,
+                cfa_offset: 0,
+                saved_len: 0,
+                saved: [(0, 0); 6],
             },
         );
         // 函数体+尾声已生成, callee_saved_used 完整: 回填序言/尾声中

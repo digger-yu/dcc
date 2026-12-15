@@ -650,7 +650,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
     // 全函数「有定义者」的名字集合。`int j;`（无初始化式）只 `define` 了一个版本
     // 却不发指令 —— `outside_defs` 扫的是指令 dest，看不到它。需要这份集合去认
     // 「循环体里被读、却没有任何定义者」的那个版本（见下面 `None` 那一支）。
-    let defined_names: HashSet<String> = {
+    let mut defined_names: HashSet<String> = {
         let mut s = HashSet::new();
         for p in &func.params {
             s.insert(p.name());
@@ -770,7 +770,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
         let preheader = all_preds.get(&header).and_then(|ps| {
             let mut outside: Vec<&String> = ps
                 .iter()
-                .filter(|p| !doms.dominates(&header, p.as_str()))
+                .filter(|p| doms.is_reachable(p.as_str()) && !doms.dominates(&header, p.as_str()))
                 .collect();
             outside.sort();
             outside.first().map(|p| (*p).clone())
@@ -883,13 +883,33 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
                 cur = doms.idom_of(&b).map(|s| s.to_string());
             }
         }
+        // The value carried on the back edge is the reaching definition at the
+        // end of the latch block, not the last textual definition anywhere in
+        // the loop body (RPO can visit a non-dominating sibling branch later).
+        let mut latch_reaching: HashMap<String, SsaVar> = HashMap::new();
+        for base in body_defs.keys() {
+            let mut cur = Some(latch.clone());
+            let mut seen: HashSet<String> = HashSet::new();
+            while let Some(b) = cur {
+                if !seen.insert(b.clone()) {
+                    break;
+                }
+                if let Some(defs) = block_last_defs.get(&b) {
+                    if let Some(v) = defs.get(base) {
+                        latch_reaching.insert(base.clone(), v.clone());
+                        break;
+                    }
+                }
+                cur = doms.idom_of(&b).map(|s| s.to_string());
+            }
+        }
         let mut body_def_names: Vec<&String> = body_defs.keys().collect();
         body_def_names.sort();
         for base in body_def_names {
             if existing_phi.contains(base.as_str()) {
                 continue;
             }
-            let body_var = &body_defs[base];
+            let body_var = latch_reaching.get(base).unwrap_or(&body_defs[base]);
             // 入值 = preheader 末尾的到达定义（沿支配链找）。参数在 IR 里没有定义
             // 指令，到达定义查不到时退回参数版本；两者都没有则是「进循环时读未知
             // 值」，取体内那个无定义版本。
@@ -924,6 +944,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
                 span: body_var.span.clone(),
             };
             bump_version(&mut max_version, base, phi_dest.version);
+            defined_names.insert(phi_dest.name());
             new_phis.push(Phi {
                 dest: phi_dest.clone(),
                 incoming: vec![
@@ -972,6 +993,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
                             span: body_var.span.clone(),
                         };
                         bump_version(&mut max_version, base, dest.version);
+                        defined_names.insert(dest.name());
                         exit_phis.push(Phi {
                             dest: dest.clone(),
                             incoming,

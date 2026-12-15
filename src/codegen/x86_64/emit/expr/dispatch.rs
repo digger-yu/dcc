@@ -240,6 +240,70 @@ impl Codegen {
             4 => crate::codegen::shared::asm_operand::Width::B32,
             _ => crate::codegen::shared::asm_operand::Width::B64,
         };
+        // 成员常量直写：`p->field = 0`（p 为局部指针）直接 `mov $imm, off(base)`
+        //（p 在家寄存器）或先载入 p 再写到 `[rax+off]`，省掉地址算到 rax 的
+        // `mov/add` 两条。
+        if let Expr::Member {
+            expr,
+            field,
+            is_arrow,
+            ..
+        } = lv
+        {
+            let target_ty =
+                self.resolve_complete_struct_ty(Self::member_target_ty(expr.ty(), *is_arrow));
+            let sso = match &target_ty {
+                Type::Struct(_, _, _, r, _) | Type::Union(_, _, _, r, _) => *r,
+                _ => false,
+            };
+            let missing_field = match &target_ty {
+                Type::Struct(_, fields, _, _, _) | Type::Union(_, fields, _, false, _) => {
+                    find_field(fields, &field.name).is_none()
+                },
+                _ => true,
+            };
+            if sso || target_ty.has_vla() || missing_field {
+                // 大端标量字段需翻转、VM 结构字段偏移需运行时算，交给通用路径。
+            } else {
+                let ctx = crate::semantics::AddressContext {
+                    is_nested: self.current_func_is_nested,
+                };
+                let desc = crate::semantics::compute_lvalue_address(self, lv, &ctx);
+                let base_is_ident = matches!(**expr, Expr::Ident { .. });
+                if let Some((name, off)) = Self::direct_home_field_addr(&desc, base_is_ident) {
+                    let local_ok = !self.is_global_not_local(name)
+                        && !(self.current_func_is_nested && self.upvar_offsets.contains_key(name))
+                        && !self.vla_offsets.contains_key(name)
+                        && (self.homes.contains_key(name) || self.var_map.contains_key(name));
+                    if let (true, Ok(off32)) = (local_ok, i32::try_from(off)) {
+                        let loc = self.home_for(name);
+                        match loc {
+                            crate::location::Location::Reg(r)
+                                if r.bank == crate::location::RegBank::Gp
+                                    && r.n != 13
+                                    && r.n != 4 =>
+                            {
+                                self.emit_insn(&Insn::store_imm_mem(width, r.n, off32, imm));
+                                return true;
+                            },
+                            crate::location::Location::Stack(o)
+                                if o != crate::location::STACK_BACKEND_ASSIGNED =>
+                            {
+                                self.mov_from_stack(0, name);
+                                self.emit_insn(&Insn::store_imm_mem(width, 0, off32, imm));
+                                return true;
+                            },
+                            crate::location::Location::Spill(_) => {
+                                self.mov_from_stack(0, name);
+                                self.emit_insn(&Insn::store_imm_mem(width, 0, off32, imm));
+                                return true;
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            }
+        }
         if !self.gen_lvalue_addr(lv, 0) {
             return false;
         }
@@ -1242,6 +1306,83 @@ impl Codegen {
                     && (fast_cmp || e.ty().size() == l.ty().size())
                     && (fast_cmp || l.ty().size() != 4 || super::int32_model() || !is_signed)
                 {
+                    if let Expr::Member {
+                        expr,
+                        field,
+                        is_arrow,
+                        ..
+                    } = r.as_ref()
+                    {
+                        if !crate::ast::type_has_volatile(&r.ty()) {
+                            let target_ty = self.resolve_complete_struct_ty(
+                                Self::member_target_ty(expr.ty(), *is_arrow),
+                            );
+                            let sso = match &target_ty {
+                                Type::Struct(_, _, _, rr, _) | Type::Union(_, _, _, rr, _) => *rr,
+                                _ => false,
+                            };
+                            let field_ok = match &target_ty {
+                                Type::Struct(_, fields, _, _, _)
+                                | Type::Union(_, fields, _, false, _) => {
+                                    find_field(fields, &field.name).is_some()
+                                },
+                                _ => false,
+                            };
+                            if !sso && !target_ty.has_vla() && field_ok {
+                                let ctx = crate::semantics::AddressContext {
+                                    is_nested: self.current_func_is_nested,
+                                };
+                                let desc = crate::semantics::compute_lvalue_address(
+                                    self,
+                                    r.as_ref(),
+                                    &ctx,
+                                );
+                                let base_is_ident = matches!(**expr, Expr::Ident { .. });
+                                if let Some((bname, off)) =
+                                    Self::direct_home_field_addr(&desc, base_is_ident)
+                                {
+                                    let local_ok = !self.is_global_not_local(bname)
+                                        && !self.volatile_locals.contains_key(bname)
+                                        && !(self.current_func_is_nested
+                                            && self.upvar_offsets.contains_key(bname))
+                                        && !self.vla_offsets.contains_key(bname)
+                                        && (self.homes.contains_key(bname)
+                                            || self.var_map.contains_key(bname));
+                                    if let (true, Ok(off32)) = (local_ok, i32::try_from(off)) {
+                                        if let crate::location::Location::Reg(base_r) =
+                                            self.home_for(bname)
+                                        {
+                                            if base_r.bank == crate::location::RegBank::Gp
+                                                && base_r.n != 13
+                                                && base_r.n != 4
+                                            {
+                                                let use_32bit = if fast_cmp {
+                                                    l.ty().size() <= 4
+                                                } else {
+                                                    l.ty().size() <= 4
+                                                        && (!is_signed || super::int32_model())
+                                                };
+                                                self.gen_expr_decay(l, dst);
+                                                if fast_cmp {
+                                                    self.cmp_flags_granted = hand_off;
+                                                    self.cmp_mem_base(
+                                                        *op, dst, base_r.n, off32, is_signed,
+                                                        use_32bit,
+                                                    );
+                                                    self.cmp_flags_granted = false;
+                                                } else {
+                                                    self.binop_mem_base(
+                                                        *op, dst, base_r.n, off32, use_32bit,
+                                                    );
+                                                }
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Expr::Ident { name, ty, .. } = r.as_ref() {
                         let simple_ty = matches!(
                             ty,

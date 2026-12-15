@@ -1,173 +1,98 @@
 feq:
-push %r13
-mov %rsp,%r13
-sub $0x30,%rsp
-movss %xmm0,-0x18(%r13)
-movss %xmm1,-0x20(%r13)
-movss -0x18(%r13),%xmm0
-sub $0x8,%rsp
-movss %xmm0,(%rsp)
-movss -0x20(%r13),%xmm0
-movapd %xmm0,%xmm1
-movss (%rsp),%xmm0
-add $0x8,%rsp
 ucomiss %xmm1,%xmm0
 sete %al
-setnp %ah
-and %ah,%al
 movzbq %al,%rax
+setnp %r10b
+movzbq %r10b,%r10
+and %r10,%rax
 test %eax,%eax
 je <feq>
 mov $0xd,%eax
-add $0x30,%rsp
-pop %r13
 ret
 mov $0x8c,%eax
-add $0x30,%rsp
-pop %r13
 ret
+ret
+jmp <feq>
 <nop padding>
 fne:
-push %r13
-mov %rsp,%r13
-sub $0x30,%rsp
-movss %xmm0,-0x18(%r13)
-movss %xmm1,-0x20(%r13)
-movss -0x18(%r13),%xmm0
-sub $0x8,%rsp
-movss %xmm0,(%rsp)
-movss -0x20(%r13),%xmm0
-movapd %xmm0,%xmm1
-movss (%rsp),%xmm0
-add $0x8,%rsp
 ucomiss %xmm1,%xmm0
-sete %al
-setnp %ah
-and %ah,%al
-xor $0x1,%al
+setne %al
 movzbq %al,%rax
+setp %r10b
+movzbq %r10b,%r10
+or %r10,%rax
 test %eax,%eax
 je <fne>
 mov $0xd,%eax
-add $0x30,%rsp
-pop %r13
 ret
 mov $0x8c,%eax
-add $0x30,%rsp
-pop %r13
 ret
+ret
+jmp <fne>
 <nop padding>
 flt:
-push %r13
-mov %rsp,%r13
-sub $0x30,%rsp
-movss %xmm0,-0x18(%r13)
-movss %xmm1,-0x20(%r13)
-movss -0x18(%r13),%xmm0
-sub $0x8,%rsp
-movss %xmm0,(%rsp)
-movss -0x20(%r13),%xmm0
-movapd %xmm0,%xmm1
-movss (%rsp),%xmm0
-add $0x8,%rsp
-comiss %xmm1,%xmm0
+ucomiss %xmm1,%xmm0
 setb %al
-setnp %ah
-and %ah,%al
 movzbq %al,%rax
+setnp %r10b
+movzbq %r10b,%r10
+and %r10,%rax
 test %eax,%eax
 je <flt>
 mov $0xd,%eax
-add $0x30,%rsp
-pop %r13
 ret
 mov $0x8c,%eax
-add $0x30,%rsp
-pop %r13
 ret
+ret
+jmp <flt>
 <nop padding>
 fge:
-push %r13
-mov %rsp,%r13
-sub $0x30,%rsp
-movss %xmm0,-0x18(%r13)
-movss %xmm1,-0x20(%r13)
-movss -0x18(%r13),%xmm0
-sub $0x8,%rsp
-movss %xmm0,(%rsp)
-movss -0x20(%r13),%xmm0
-movapd %xmm0,%xmm1
-movss (%rsp),%xmm0
-add $0x8,%rsp
-comiss %xmm1,%xmm0
+ucomiss %xmm1,%xmm0
 setae %al
 movzbq %al,%rax
+setnp %r10b
+movzbq %r10b,%r10
+and %r10,%rax
 test %eax,%eax
 je <fge>
 mov $0xd,%eax
-add $0x30,%rsp
-pop %r13
 ret
 mov $0x8c,%eax
-add $0x30,%rsp
-pop %r13
 ret
+ret
+jmp <fge>
 <nop padding>
 fgt:
-push %r13
-mov %rsp,%r13
-sub $0x30,%rsp
-movss %xmm0,-0x18(%r13)
-movss %xmm1,-0x20(%r13)
-movss -0x18(%r13),%xmm0
-sub $0x8,%rsp
-movss %xmm0,(%rsp)
-movss -0x20(%r13),%xmm0
-movapd %xmm0,%xmm1
-movss (%rsp),%xmm0
-add $0x8,%rsp
-comiss %xmm1,%xmm0
+ucomiss %xmm1,%xmm0
 seta %al
 movzbq %al,%rax
+setnp %r10b
+movzbq %r10b,%r10
+and %r10,%rax
 test %eax,%eax
 je <fgt>
 mov $0xd,%eax
-add $0x30,%rsp
-pop %r13
 ret
 mov $0x8c,%eax
-add $0x30,%rsp
-pop %r13
 ret
+ret
+jmp <fgt>
 <nop padding>
 fle:
-push %r13
-mov %rsp,%r13
-sub $0x30,%rsp
-movss %xmm0,-0x18(%r13)
-movss %xmm1,-0x20(%r13)
-movss -0x18(%r13),%xmm0
-sub $0x8,%rsp
-movss %xmm0,(%rsp)
-movss -0x20(%r13),%xmm0
-movapd %xmm0,%xmm1
-movss (%rsp),%xmm0
-add $0x8,%rsp
-comiss %xmm1,%xmm0
+ucomiss %xmm1,%xmm0
 setbe %al
-setnp %ah
-and %ah,%al
 movzbq %al,%rax
+setnp %r10b
+movzbq %r10b,%r10
+and %r10,%rax
 test %eax,%eax
 je <fle>
 mov $0xd,%eax
-add $0x30,%rsp
-pop %r13
 ret
 mov $0x8c,%eax
-add $0x30,%rsp
-pop %r13
 ret
+ret
+jmp <fle>
 <nop padding>
 main:
 push %r13

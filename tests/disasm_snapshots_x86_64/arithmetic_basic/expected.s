@@ -1,74 +1,39 @@
 arith_basic:
-push %r13
-mov %rsp,%r13
-sub $0x50,%rsp
-mov %rbx,-0x8(%r13)
-mov %r12,-0x10(%r13)
-mov %r14,-0x18(%r13)
-mov %r15,-0x20(%r13)
-mov %edi,%r14d
-mov %esi,%ebx
-mov %edx,%r12d
-mov %r14d,%r15d
-mov %r15,-0x28(%r13)
-mov %ebx,%r8d
-mov %r12d,%r9d
-imul %r9d,%r8d
-add %r8d,%r15d
-mov %r14d,%eax
-sub %ebx,%eax
-mov %rax,-0x28(%r13)
-mov %r12d,%eax
-test %eax,%eax
-mov $0x1,%r8d
-mov %r12d,%r9d
-cmovne %r9,%r8
-mov -0x28(%r13),%rax
-movslq %eax,%rax
-movslq %r8d,%r8
-cqto
-idiv %r8
-mov %eax,%r12d
-mov %r14d,%eax
-shl $0x2,%eax
-mov %ebx,%r8d
-sar $0x1,%r8d
-add %r8d,%eax
-mov %eax,%ebx
-mov %r15d,%r14d
-mov $0x7,%r8d
-movslq %r14d,%r14
-mov %r14,%rax
-cqto
-idiv %r8
-mov %rdx,%r14
-mov %r15d,%eax
-add %r12d,%eax
-add %ebx,%eax
-add %r14d,%eax
-mov -0x8(%r13),%rbx
-mov -0x10(%r13),%r12
-mov -0x18(%r13),%r14
-mov -0x20(%r13),%r15
-add $0x50,%rsp
-pop %r13
+mov %rdi,%r9
+mov %esi,%eax
+imul %edx,%eax
+mov %r9d,%r8d
+add %eax,%r8d
+mov %r9d,%eax
+sub %esi,%eax
+test %edx,%edx
+mov $0x1,%ecx
+cmovne %edx,%ecx
+cltd
+idiv %ecx
+mov %eax,%edi
+mov %r9d,%ecx
+shl $0x2,%ecx
+mov %esi,%eax
+sar $0x1,%eax
+mov %ecx,%esi
+add %eax,%esi
+mov %r8d,%eax
+cltd
+mov $0x7,%ecx
+idiv %ecx
+mov %r8d,%eax
+add %edi,%eax
+add %esi,%eax
+add %edx,%eax
+ret
 ret
 <nop padding>
 arith_unsigned:
-push %r13
-mov %rsp,%r13
-sub $0x40,%rsp
-mov %rbx,-0x8(%r13)
-mov %r12,-0x10(%r13)
-mov %edi,%ebx
-mov %esi,%r12d
-mov %rbx,%rax
+mov %edi,%eax
 shl $0x4,%eax
-mov %r12,%r8
-shr $0x4,%r8d
-or %r8d,%eax
-mov -0x8(%r13),%rbx
-mov -0x10(%r13),%r12
-add $0x40,%rsp
-pop %r13
+mov %esi,%ecx
+shr $0x4,%ecx
+or %ecx,%eax
+ret
 ret

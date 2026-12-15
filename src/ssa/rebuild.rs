@@ -992,6 +992,172 @@ fn switch_case_needs_break(items: &[BlockItem]) -> bool {
     }
 }
 
+/// 在 SSA-CFG 区域模型下，把短路/三元 diamond 折叠成结构化条件赋值。
+///
+/// `pre` 块已由调用方先发完普通指令，这里只负责 Branch 及其后两臂：
+/// * `&&`/`||`：只发一条 `if (cond) { <rhs 子区域> }`（`||` 按真实分支极性取反）；
+/// * `?:`：发 `if (cond) { <then> } else { <else> }`；
+/// 两臂都以 `join` 为 `stop_at`，因此不会把 join 后的代码按路径复制；join 由
+/// 调用方在区域后只发一次。
+fn emit_cond_region(
+    region: &crate::ssa::ir::CondRegion,
+    pre_bb: &str,
+    pre_term: &Terminator,
+    cx: &mut RebuildCtx<'_>,
+    out: &mut Vec<BlockItem>,
+    loop_ctx: Option<(&str, &HashSet<String>)>,
+) -> bool {
+    let Terminator::Branch { cond, t, f } = pre_term else {
+        return false;
+    };
+    if !cx.func.blocks.contains_key(&region.join)
+        || !cx.func.blocks.contains_key(&region.rhs_or_then)
+    {
+        return false;
+    }
+    let func = cx.func;
+    let doms = cx.doms;
+    let subst = cx.subst;
+    let cond_e = resolve_operand(cond, cx.env, subst, func);
+    match region.kind {
+        crate::ssa::ir::CondRegionKind::Cond => {
+            let Some(else_entry) = region.else_entry.as_deref() else {
+                return false;
+            };
+            if !cx.func.blocks.contains_key(else_entry) {
+                return false;
+            }
+            // 只按真实入口识别，避免 pass 改写边后的错配。
+            let then_t = if t == &region.rhs_or_then {
+                t.as_str()
+            } else if f == &region.rhs_or_then {
+                f.as_str()
+            } else {
+                return false;
+            };
+            let else_t = if t == else_entry {
+                t.as_str()
+            } else if f == else_entry {
+                f.as_str()
+            } else {
+                return false;
+            };
+            let mut then_items = Vec::new();
+            let mut then_env = cx.env.clone();
+            emit_phi_copies(func, subst, cx.env, pre_bb, then_t, &mut then_items);
+            rebuild_bb(
+                then_t,
+                &mut RebuildCtx {
+                    func,
+                    doms,
+                    ipdom: cx.ipdom,
+                    subst,
+                    visited: &mut *cx.visited,
+                    env: &mut then_env,
+                    hard_stop: cx.hard_stop.clone(),
+                },
+                &mut then_items,
+                loop_ctx,
+                Some(region.join.as_str()),
+            );
+            let mut else_items = Vec::new();
+            let mut else_env = cx.env.clone();
+            emit_phi_copies(func, subst, cx.env, pre_bb, else_t, &mut else_items);
+            rebuild_bb(
+                else_t,
+                &mut RebuildCtx {
+                    func,
+                    doms,
+                    ipdom: cx.ipdom,
+                    subst,
+                    visited: &mut *cx.visited,
+                    env: &mut else_env,
+                    hard_stop: cx.hard_stop.clone(),
+                },
+                &mut else_items,
+                loop_ctx,
+                Some(region.join.as_str()),
+            );
+            out.push(BlockItem::Stmt(Stmt::If {
+                cond: cond_e,
+                then_: Box::new(Stmt::Block {
+                    b: Block {
+                        items: then_items,
+                        span: func.span.clone(),
+                    },
+                    span: func.span.clone(),
+                }),
+                else_: if else_items.is_empty() {
+                    None
+                } else {
+                    Some(Box::new(Stmt::Block {
+                        b: Block {
+                            items: else_items,
+                            span: func.span.clone(),
+                        },
+                        span: func.span.clone(),
+                    }))
+                },
+                span: func.span.clone(),
+            }));
+            true
+        },
+        crate::ssa::ir::CondRegionKind::AndAnd | crate::ssa::ir::CondRegionKind::OrOr => {
+            let (rhs_on_true, join_ok) = if t == &region.rhs_or_then && f == &region.join {
+                (true, true)
+            } else if f == &region.rhs_or_then && t == &region.join {
+                (false, true)
+            } else {
+                (false, false)
+            };
+            if !join_ok {
+                return false;
+            }
+            let arm_cond = if rhs_on_true {
+                cond_e
+            } else {
+                Expr::Unary {
+                    op: crate::ast::UnOp::Not,
+                    e: Box::new(cond_e),
+                    span: func.span.clone(),
+                    ty: Type::Int,
+                }
+            };
+            let mut arm_items = Vec::new();
+            let mut arm_env = cx.env.clone();
+            emit_phi_copies(func, subst, cx.env, pre_bb, &region.rhs_or_then, &mut arm_items);
+            rebuild_bb(
+                &region.rhs_or_then,
+                &mut RebuildCtx {
+                    func,
+                    doms,
+                    ipdom: cx.ipdom,
+                    subst,
+                    visited: &mut *cx.visited,
+                    env: &mut arm_env,
+                    hard_stop: cx.hard_stop.clone(),
+                },
+                &mut arm_items,
+                loop_ctx,
+                Some(region.join.as_str()),
+            );
+            out.push(BlockItem::Stmt(Stmt::If {
+                cond: arm_cond,
+                then_: Box::new(Stmt::Block {
+                    b: Block {
+                        items: arm_items,
+                        span: func.span.clone(),
+                    },
+                    span: func.span.clone(),
+                }),
+                else_: None,
+                span: func.span.clone(),
+            }));
+            true
+        },
+    }
+}
+
 fn rebuild_bb(
     bb_name: &str,
     cx: &mut RebuildCtx<'_>,
@@ -1036,6 +1202,11 @@ fn rebuild_bb(
             span: func.span.clone(),
         }));
         return;
+    }
+    if let Some(s) = stop_at {
+        if bb_name == s {
+            return;
+        }
     }
     // In loop-internal mode, we rebuild blocks per-path so that join points
     // (e.g. for_inc reached from both branches of an if) are not skipped.
@@ -1250,6 +1421,16 @@ fn rebuild_bb(
             }
         },
         Terminator::Branch { cond, t, f } => {
+            // SSA-CFG 区域模型：短路/三元 diamond 直接折叠成结构化条件赋值，
+            // 不进入下方通用的 branch_join/路径展开逻辑。
+            if let Some(region) = func.cond_regions.iter().find(|r| r.pre == bb_name).cloned() {
+                if emit_cond_region(&region, bb_name, &bb.term, cx, out, loop_ctx) {
+                    if Some(region.join.as_str()) != stop_at {
+                        rebuild_bb(&region.join, cx, out, loop_ctx, stop_at);
+                    }
+                    return;
+                }
+            }
             // 两条路径的**公共汇聚点** (沿「唯一前驱 + 无条件跳转」链向前走的
             // 第一个多入边块)。发现后: 两条路径都走到它即返回, If 之后把它作为
             // 续体发射一次 —— 否则它会被内联进第一条路径, 另一条路径直接跳过
@@ -1808,11 +1989,16 @@ fn rebuild_cycle(
         },
         _ => None, // infinite loop or non-branch header (e.g. do-while)
     };
-    let cond_expr: Option<Expr> = if header_insts_droppable && plan.allow_header_lift {
-        cond_expr_raw
-    } else {
-        None
-    };
+    // 循环头若是短路/三元区域入口：不能把头块 Branch 当普通 while 条件提升，
+    // 而是把区域折叠成循环体顶部的结构化条件赋值前缀，再按 join 的真实条件
+    // 决定进入/退出循环。
+    let header_cond_region = func.cond_regions.iter().find(|r| r.pre == header).cloned();
+    let cond_expr: Option<Expr> =
+        if header_cond_region.is_none() && header_insts_droppable && plan.allow_header_lift {
+            cond_expr_raw
+        } else {
+            None
+        };
 
     // Determine loop body entry block(s) from header terminator.
     // For while-loop: header is cond block, body entry = the successor that's
@@ -1890,93 +2076,108 @@ fn rebuild_cycle(
             }
             emit_rebuild_inst(inst, &mut body_items, cx.env, subst, func);
         }
-        if let Terminator::Branch { cond, t, f } = &header_bb.term {
-            let both_in_body = body_bbs_set.contains(t) && body_bbs_set.contains(f);
-            let neither_is_header = t != header && f != header;
-            // 头块指令不可丢弃时 (`while (k-- > 0)` 这种「条件里带自增」的形态)
-            // 必须连 header 的 Branch 一起发成 `if (c) {…} else {…}`: 那种情况下
-            // 退出判据无法被提到 `while (...)` 里 (提上去就要丢掉头块的写)。
-            // 第三个触发条件 `!plan.allow_header_lift`: 提升被计划否掉时 (头块那条出口边
-            // **不是**续体), 必须把 `Branch` 当语句发出去, 那条出口边才有发射点 —— 否则
-            // 体内 `return` 随提升整个丢掉 (那 14 条错值的根因)。
-            let has_exit_side = !(side_in_loop(t) && side_in_loop(f));
-            if (both_in_body && neither_is_header)
-                || !header_insts_droppable
-                || (!plan.allow_header_lift && has_exit_side)
-            {
+        if let Some(region) = header_cond_region.as_ref() {
+            let lctx = Some((header, &body_bbs_set));
+            if emit_cond_region(region, header, &header_bb.term, cx, &mut body_items, lctx) {
+                if region.join == header {
+                    body_items.push(BlockItem::Stmt(Stmt::Continue {
+                        span: func.span.clone(),
+                    }));
+                } else {
+                    rebuild_bb(&region.join, cx, &mut body_items, lctx, stop_at);
+                }
                 branched_from_header = true;
-                let cond_e = resolve_operand(cond, cx.env, subst, func);
-                let mut then_items: Vec<BlockItem> = Vec::new();
-                let mut else_items: Vec<BlockItem> = Vec::new();
-                let mut then_env = cx.env.clone();
-                let mut else_env = cx.env.clone();
-                let lctx = Some((header, &body_bbs_set));
-                // `side_in_loop` 与 `expand_on_edge` 在这里的落点是同一段代码：
-                // 两者都是「把该后继就地展开进本分支」。
-                if side_in_loop(t) || expand_on_edge(t) {
-                    rebuild_bb(
-                        t,
-                        &mut RebuildCtx {
-                            func,
-                            doms,
-                            ipdom: cx.ipdom,
-                            subst,
-                            visited: &mut *cx.visited,
-                            env: &mut then_env,
-                            hard_stop: cx.hard_stop.clone(),
-                        },
-                        &mut then_items,
-                        lctx,
-                        stop_at,
-                    );
-                } else {
-                    then_items.push(BlockItem::Stmt(Stmt::Break {
-                        span: func.span.clone(),
-                    }));
-                }
-                if side_in_loop(f) || expand_on_edge(f) {
-                    rebuild_bb(
-                        f,
-                        &mut RebuildCtx {
-                            func,
-                            doms,
-                            ipdom: cx.ipdom,
-                            subst,
-                            visited: &mut *cx.visited,
-                            env: &mut else_env,
-                            hard_stop: cx.hard_stop.clone(),
-                        },
-                        &mut else_items,
-                        lctx,
-                        stop_at,
-                    );
-                } else {
-                    else_items.push(BlockItem::Stmt(Stmt::Break {
-                        span: func.span.clone(),
-                    }));
-                }
-                body_items.push(BlockItem::Stmt(Stmt::If {
-                    cond: cond_e,
-                    then_: Box::new(Stmt::Block {
-                        b: Block {
-                            items: then_items,
-                            span: func.span.clone(),
-                        },
-                        span: func.span.clone(),
-                    }),
-                    else_: if else_items.is_empty() {
-                        None
+            }
+        }
+        if !branched_from_header {
+            if let Terminator::Branch { cond, t, f } = &header_bb.term {
+                let both_in_body = body_bbs_set.contains(t) && body_bbs_set.contains(f);
+                let neither_is_header = t != header && f != header;
+                // 头块指令不可丢弃时 (`while (k-- > 0)` 这种「条件里带自增」的形态)
+                // 必须连 header 的 Branch 一起发成 `if (c) {…} else {…}`: 那种情况下
+                // 退出判据无法被提到 `while (...)` 里 (提上去就要丢掉头块的写)。
+                // 第三个触发条件 `!plan.allow_header_lift`: 提升被计划否掉时 (头块那条出口边
+                // **不是**续体), 必须把 `Branch` 当语句发出去, 那条出口边才有发射点 —— 否则
+                // 体内 `return` 随提升整个丢掉 (那 14 条错值的根因)。
+                let has_exit_side = !(side_in_loop(t) && side_in_loop(f));
+                if (both_in_body && neither_is_header)
+                    || !header_insts_droppable
+                    || (!plan.allow_header_lift && has_exit_side)
+                {
+                    branched_from_header = true;
+                    let cond_e = resolve_operand(cond, cx.env, subst, func);
+                    let mut then_items: Vec<BlockItem> = Vec::new();
+                    let mut else_items: Vec<BlockItem> = Vec::new();
+                    let mut then_env = cx.env.clone();
+                    let mut else_env = cx.env.clone();
+                    let lctx = Some((header, &body_bbs_set));
+                    // `side_in_loop` 与 `expand_on_edge` 在这里的落点是同一段代码：
+                    // 两者都是「把该后继就地展开进本分支」。
+                    if side_in_loop(t) || expand_on_edge(t) {
+                        rebuild_bb(
+                            t,
+                            &mut RebuildCtx {
+                                func,
+                                doms,
+                                ipdom: cx.ipdom,
+                                subst,
+                                visited: &mut *cx.visited,
+                                env: &mut then_env,
+                                hard_stop: cx.hard_stop.clone(),
+                            },
+                            &mut then_items,
+                            lctx,
+                            stop_at,
+                        );
                     } else {
-                        Some(Box::new(Stmt::Block {
+                        then_items.push(BlockItem::Stmt(Stmt::Break {
+                            span: func.span.clone(),
+                        }));
+                    }
+                    if side_in_loop(f) || expand_on_edge(f) {
+                        rebuild_bb(
+                            f,
+                            &mut RebuildCtx {
+                                func,
+                                doms,
+                                ipdom: cx.ipdom,
+                                subst,
+                                visited: &mut *cx.visited,
+                                env: &mut else_env,
+                                hard_stop: cx.hard_stop.clone(),
+                            },
+                            &mut else_items,
+                            lctx,
+                            stop_at,
+                        );
+                    } else {
+                        else_items.push(BlockItem::Stmt(Stmt::Break {
+                            span: func.span.clone(),
+                        }));
+                    }
+                    body_items.push(BlockItem::Stmt(Stmt::If {
+                        cond: cond_e,
+                        then_: Box::new(Stmt::Block {
                             b: Block {
-                                items: else_items,
+                                items: then_items,
                                 span: func.span.clone(),
                             },
                             span: func.span.clone(),
-                        }))
-                    },
-                    span: func.span.clone(),
-                }));
+                        }),
+                        else_: if else_items.is_empty() {
+                            None
+                        } else {
+                            Some(Box::new(Stmt::Block {
+                                b: Block {
+                                    items: else_items,
+                                    span: func.span.clone(),
+                                },
+                                span: func.span.clone(),
+                            }))
+                        },
+                        span: func.span.clone(),
+                    }));
+                }
             }
         }
     }

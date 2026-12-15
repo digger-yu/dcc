@@ -2,24 +2,24 @@
 # 重新生成: DCC_REGEN_SSA_SHAPE_TABLE=1 cargo test --lib multi_exit_shape_table
 # 每行摘要把该形的全部读数 (块清单 + 出口边 + 所有权计划) 压成一枚 digest;
 # 失配时判据会打出该形全文供人工定位。
-DIGEST S1_plain_for lines=14 bytes=1616 fnv1a64=a0fa10e86c052daf
-DIGEST S2_continue_only lines=18 bytes=2119 fnv1a64=ac019c427a346df3
-DIGEST S3_early_return lines=21 bytes=2353 fnv1a64=6cd436003d7f3333
-DIGEST S4_ret_and_break lines=27 bytes=3317 fnv1a64=7090b74183dc2cc9
-DIGEST S5_break_only lines=21 bytes=2558 fnv1a64=3280d16dad518e91
-DIGEST S6_side_stmt_break lines=21 bytes=2572 fnv1a64=44afd28e2cb24567
-DIGEST S7_two_breaks_merge lines=27 bytes=3334 fnv1a64=5e7d31d3fe137ede
-DIGEST S8_do_while_rotated lines=20 bytes=2289 fnv1a64=014b45411a52771c
-DIGEST S9_infinite_loop_head_branch lines=27 bytes=2929 fnv1a64=2a4eb6e7368a1d4d
-DIGEST S10_ret_twopaths_same_block lines=27 bytes=3283 fnv1a64=ba1d3d2e4746d93d
-DIGEST S11_ret_depends_on_loop_var lines=21 bytes=2823 fnv1a64=e0accad31ea1977e
-DIGEST S12_nested_inner_early_return lines=33 bytes=4133 fnv1a64=410b400bdfeeb071
-DIGEST S13_break_then_outer_code lines=25 bytes=2940 fnv1a64=c7ea67d395619f47
-DIGEST S14_while_carried_header_inst lines=20 bytes=2453 fnv1a64=885e66ff869121f7
-DIGEST S15_pure_infinite_no_fallthrough lines=20 bytes=2075 fnv1a64=8517e04c5e8fc218
-DIGEST T1_multi_pred_ret_plus_merge lines=21 bytes=2541 fnv1a64=3f609c182e2f6e29
-DIGEST T2_multi_pred_ret_only lines=20 bytes=2275 fnv1a64=9adcc94ab90633e8
-DIGEST T3_break_and_return_and_continue lines=30 bytes=3637 fnv1a64=790616e33b0bd4db
-DIGEST T4_nested_two_breaks lines=37 bytes=4831 fnv1a64=42b449a3db10b67a
-DIGEST T5_do_while_break_tail lines=20 bytes=2290 fnv1a64=c71d7ee4da352f16
-DIGEST T6_two_shared_exits lines=27 bytes=3565 fnv1a64=a14a8fe76c84c598
+DIGEST S1_plain_for lines=14 bytes=1622 fnv1a64=2644635851b1c4d3
+DIGEST S2_continue_only lines=18 bytes=2125 fnv1a64=e1e8b74c64ec417c
+DIGEST S3_early_return lines=21 bytes=2394 fnv1a64=4f25c9e650d4ab84
+DIGEST S4_ret_and_break lines=27 bytes=3358 fnv1a64=baebc19756b1de5c
+DIGEST S5_break_only lines=21 bytes=2564 fnv1a64=a3c3f9c14d100efd
+DIGEST S6_side_stmt_break lines=21 bytes=2578 fnv1a64=305eccbb9f22defb
+DIGEST S7_two_breaks_merge lines=27 bytes=3340 fnv1a64=a9a2474196f9dbe6
+DIGEST S8_do_while_rotated lines=20 bytes=2330 fnv1a64=8ea0ea1263adf271
+DIGEST S9_infinite_loop_head_branch lines=27 bytes=2970 fnv1a64=96a6ab8b86d9714a
+DIGEST S10_ret_twopaths_same_block lines=27 bytes=3365 fnv1a64=879a3cb02ac70aa3
+DIGEST S11_ret_depends_on_loop_var lines=21 bytes=2864 fnv1a64=d34694bc966dbe1f
+DIGEST S12_nested_inner_early_return lines=33 bytes=4190 fnv1a64=898faefdb0b1e5ba
+DIGEST S13_break_then_outer_code lines=25 bytes=2969 fnv1a64=4351295340e9064a
+DIGEST S14_while_carried_header_inst lines=20 bytes=2494 fnv1a64=f0be15ff942312b8
+DIGEST S15_pure_infinite_no_fallthrough lines=20 bytes=2110 fnv1a64=2a3f2337d04a0835
+DIGEST T1_multi_pred_ret_plus_merge lines=21 bytes=2582 fnv1a64=769ada839df5f8ba
+DIGEST T2_multi_pred_ret_only lines=20 bytes=2310 fnv1a64=f68bac4b5ace44af
+DIGEST T3_break_and_return_and_continue lines=30 bytes=3684 fnv1a64=44c04905db112c1b
+DIGEST T4_nested_two_breaks lines=37 bytes=4835 fnv1a64=d61eb44cc92b6076
+DIGEST T5_do_while_break_tail lines=20 bytes=2296 fnv1a64=a3bf945b79e80372
+DIGEST T6_two_shared_exits lines=27 bytes=3647 fnv1a64=b9b986b8b32ada59

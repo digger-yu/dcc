@@ -126,6 +126,15 @@ impl Dominators {
         self.index.contains_key(name)
     }
 
+    /// 该块是否从 entry 可达。不可达块在支配树里只有自己，不应被当成
+    /// 循环的 preheader/出口前驱（否则会漏插循环 phi）。
+    pub(crate) fn is_reachable(&self, name: &str) -> bool {
+        self.index
+            .get(name)
+            .map(|&i| self.reachable[i])
+            .unwrap_or(false)
+    }
+
     /// `b` 的**直接支配者**（`idom`）。
     ///
     /// entry 与不可达块没有支配者 ⇒ `None`。调用方沿这条链向上走就得到

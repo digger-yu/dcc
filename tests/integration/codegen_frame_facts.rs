@@ -1054,3 +1054,87 @@ int main(void) {
         assert_eq!(run_exe(&exe), gcc, "{tag} 与 gcc 结果不符");
     }
 }
+
+// MIR 调用结果类型转换：SSA 分配可能把目标变量直接作为 Call 的 dest，
+// 此时 ABI 返回类型与目标类型不同（如 `float t = dcallee(...)` 返回 double），
+// MIR lowering 必须经正确宽度的临时量再显式转换，不能把返回寄存器原样当作窄值。
+#[test]
+fn mir_call_return_conversion_matches_gcc() {
+    const SRC: &str = r#"
+#include <stdio.h>
+#include <stdbool.h>
+__attribute__((noinline)) double dret(double x) { volatile double y = x; return y + 2.75; }
+__attribute__((noinline)) float fret(int x) { volatile float y = (float)x; return y * 0.5f + 1.25f; }
+__attribute__((noinline)) int iret(long x) { volatile long y = x; return (int)(y * 3); }
+__attribute__((noinline)) long lret(int x) { volatile int y = x; return (long)y * 10000000000L; }
+__attribute__((noinline)) unsigned int uret(void) { return 0xffffffffu; }
+__attribute__((noinline)) bool bret(int x) { return x != 0; }
+int main(void) {
+    float f = dret(1.5);
+    double d = fret(-3);
+    int i = iret(123456789L);
+    long l = lret(-7);
+    unsigned long ul = uret();
+    bool b1 = bret(5), b2 = bret(0), b3 = iret(0);
+    unsigned char uc = iret(1000);
+    short s = lret(3);
+    printf("%.3f %.3f %d %ld %lu %d %d %d %u %d\n",
+           (double)f, d, i, l, ul, b1, b2, b3, (unsigned)uc, (int)s);
+    return 0;
+}
+"#;
+    assert_all_levels_match_gcc("mir-call-ret-conv", SRC, "MIR 调用返回值类型转换错误");
+}
+
+// caller-saved 逐 call live window 与 `%rbp` 统一分配池/帧指针模式：
+// 跨 call 的活值超过 callee-saved 数量时分配器落入 caller-saved 并在窗口前后
+// 保存/恢复；`-fno-omit-frame-pointer` 下 `%rbp` 退出分配池并建立帧指针。
+#[test]
+fn mir_caller_saved_live_window_and_rbp() {
+    const SRC: &str = r#"
+#include <stdio.h>
+__attribute__((noinline)) long callee(long x) { volatile long y = x; return y + 1; }
+__attribute__((noinline)) double dcallee(double x) { volatile double y = x; return y + 1.5; }
+__attribute__((noinline)) long live10(long x) {
+    long a=x+1,b=x+2,c=x+3,d=x+4,e=x+5,f=x+6,g=x+7,h=x+8,i=x+9,j=x+10;
+    long t1=callee(a^b), t2=callee(c^d), t3=callee(e^f);
+    return a+b*2+c*3+d*4+e*5+f*6+g*7+h*8+i*9+j*10+t1+t2+t3;
+}
+__attribute__((noinline)) double flive8(double x) {
+    double a=x+1.25,b=x+2.25,c=x+3.25,d=x+4.25,e=x+5.25,f=x+6.25,g=x+7.25,h=x+8.25;
+    double t1=dcallee(a), t2=dcallee(b);
+    return a+b*c+d+e+f+g+h+t1+t2;
+}
+__attribute__((noinline)) long indir(long (*fn)(long), long x) {
+    long a=x+1,b=x+2,c=x+3,d=x+4,e=x+5,f=x+6,g=x+7,h=x+8;
+    long r1=fn(a), r2=fn(b), r3=fn(c);
+    return a+b*2+c*3+d*4+e*5+f*6+g*7+h*8+r1+r2+r3;
+}
+int main(void) {
+    for (long k=0;k<3;k++)
+        printf("%ld %.2f %ld\n", live10(k), flive8(k+0.5), indir(callee, k+7));
+    return 0;
+}
+"#;
+    assert_all_levels_match_gcc("mir-ra-window", SRC, "MIR call live window 语义错误");
+    let (asm, err) = compile_asm_text_with_env(
+        "mir-ra-window-debug",
+        SRC,
+        &["-O2"],
+        &[("DCC_MIR_RA_DEBUG", "1")],
+    );
+    assert!(
+        err.contains("window_saves=[WindowSave"),
+        "高压力跨 call 活值未触发 caller-saved 窗口保存/恢复:\n{err}"
+    );
+    assert!(!asm.is_empty(), "dcc -S 失败: {err}");
+
+    let (asm_fp, err_fp) =
+        compile_asm_text_with_env("mir-fp-window", SRC, &["-O2", "-fno-omit-frame-pointer"], &[]);
+    assert!(!asm_fp.is_empty(), "dcc -S 失败: {err_fp}");
+    let body = extract_function_body(&asm_fp, "live10");
+    assert!(
+        body.contains("push %rbp") && body.contains("mov %rsp, %r13"),
+        "帧指针模式序言缺少 push %rbp / mov %rsp, %r13:\n{body}"
+    );
+}

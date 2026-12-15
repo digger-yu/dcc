@@ -792,6 +792,69 @@ impl Codegen {
             8 => Width::B64,
             _ => return false,
         };
+        // 右值是同宽整型/指针局部且住在 GP 家、赋值结果丢弃时，直接
+        // `mov src_home, [base_home+disp]`，省掉先搬进 %rax 再存内存两条。
+        // 要求宽度相同且非 bool/volatile/atomic，避免隐式截断/真值归一语义变化。
+        if dst == Self::EVAL_BASE
+            && matches!(
+                elem_ty,
+                Type::Int
+                    | Type::UInt
+                    | Type::Long
+                    | Type::ULong
+                    | Type::LongLong
+                    | Type::ULongLong
+                    | Type::SChar
+                    | Type::UChar
+                    | Type::Short
+                    | Type::UShort
+                    | Type::Char
+                    | Type::Ptr(_)
+                    | Type::Enum(..)
+            )
+            && !crate::ast::type_has_volatile(elem_ty)
+        {
+            if let Expr::Ident { name, ty: rty, .. } = r {
+                let r_ok = matches!(
+                    rty,
+                    Type::Int
+                        | Type::UInt
+                        | Type::Long
+                        | Type::ULong
+                        | Type::LongLong
+                        | Type::ULongLong
+                        | Type::SChar
+                        | Type::UChar
+                        | Type::Short
+                        | Type::UShort
+                        | Type::Char
+                        | Type::Ptr(_)
+                        | Type::Enum(..)
+                );
+                let local_ok = !self.is_global_not_local(&name.name)
+                    && !self.volatile_locals.contains_key(name.name.as_str())
+                    && !(self.current_func_is_nested
+                        && self.upvar_offsets.contains_key(name.name.as_str()))
+                    && !self.vla_offsets.contains_key(name.name.as_str())
+                    && (self.homes.contains_key(name.name.as_str())
+                        || self.var_map.contains_key(name.name.as_str()));
+                let stored_ty_ok = self
+                    .homes
+                    .get(name.name.as_str())
+                    .map(|(_, t)| t)
+                    .or_else(|| self.var_map.get(name.name.as_str()).map(|(_, t)| t))
+                    .is_some_and(|t| t == rty);
+                if r_ok && local_ok && stored_ty_ok && rty.size() == elem_ty.size() {
+                    if let crate::location::Location::Reg(src) = self.home_for(&name.name) {
+                        if src.bank == crate::location::RegBank::Gp && src.n != 13 {
+                            if self.emit_insn(&Insn::mov_rm_mem(false, width, src.n, home, disp)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.gen_expr(r, Self::EVAL_BASE);
         if dst == Self::EVAL_BASE {
             self.convert_assign_rhs_in_reg_for_store(0, elem_ty, &r.ty());
@@ -1316,7 +1379,7 @@ impl Codegen {
 
     /// 地址描述符若形如「home 指针值 + 编译期常量偏移」（允许指针字段的
     /// `PointerValue` 包装），返回 `(局部名, 常量偏移)`；其余形状一律不接。
-    fn direct_home_field_addr(
+    pub(crate) fn direct_home_field_addr(
         desc: &crate::semantics::AddressDescriptor,
         allow_ptr_value: bool,
     ) -> Option<(&str, i64)> {
@@ -1488,6 +1551,75 @@ impl Codegen {
         };
         let gas = format!("cmp {}, {}", gas_mem_disp(13, off), reg_name);
         self.emit_insn(&Insn::raw_with_gas(&bytes, &gas));
+        if self.cmp_flags_granted {
+            self.last_cmp = Some(Self::cmp_cc(op, is_signed).1);
+            return;
+        }
+        let (cc_letter, cond_code) = Self::cmp_cc(op, is_signed);
+        self.emit_insn(&Insn::setcc_reg(cond_code, 0).with_gas(format!("{cc_letter} %al")));
+        self.emit_insn(&Insn::raw_with_gas(&[0x48, 0x0F, 0xB6, 0xC0], "movzbq %al, %rax"));
+        if dst != 0 {
+            self.mov(dst, 0);
+        }
+    }
+
+    /// 目标感知指令选择：`dst op= [base+off]`（任意 GP 基址；AluRm 的
+    /// Reg,Mem 编码已覆盖 SIB/base+disp）。与 `binop_mem` 同一语义，只是基址
+    /// 不限于帧指针 r13，给 `p->field` 这类局部指针字段当右值使用。
+    pub(crate) fn binop_mem_base(
+        &mut self,
+        op: BinOp,
+        dst: u8,
+        base: u8,
+        disp: i32,
+        use_32bit: bool,
+    ) {
+        use crate::codegen::shared::asm_operand::Width;
+        use crate::codegen::x86_64::opcode::{AluOp, MemOperand, Operand as O, X86_64Opcode};
+        let alu = match op {
+            BinOp::Add => AluOp::Add,
+            BinOp::Sub => AluOp::Sub,
+            BinOp::And => AluOp::And,
+            BinOp::Or => AluOp::Or,
+            BinOp::Xor => AluOp::Xor,
+            _ => return,
+        };
+        let width = if use_32bit { Width::B32 } else { Width::B64 };
+        let insn = Insn::new(
+            X86_64Opcode::AluRm {
+                op: alu,
+                width,
+                dst: O::Reg(dst, width),
+                src: O::Mem(MemOperand::bp_disp(base, disp)),
+            },
+            &[],
+        );
+        self.emit_insn(&insn);
+    }
+
+    /// 同 [`Self::binop_mem_base`]，比较形态；flags 材料化口径与 `cmp_mem` 同源。
+    pub(crate) fn cmp_mem_base(
+        &mut self,
+        op: BinOp,
+        dst: u8,
+        base: u8,
+        disp: i32,
+        is_signed: bool,
+        use_32bit: bool,
+    ) {
+        use crate::codegen::shared::asm_operand::Width;
+        use crate::codegen::x86_64::opcode::{AluOp, MemOperand, Operand as O, X86_64Opcode};
+        let width = if use_32bit { Width::B32 } else { Width::B64 };
+        let insn = Insn::new(
+            X86_64Opcode::AluRm {
+                op: AluOp::Cmp,
+                width,
+                dst: O::Reg(dst, width),
+                src: O::Mem(MemOperand::bp_disp(base, disp)),
+            },
+            &[],
+        );
+        self.emit_insn(&insn);
         if self.cmp_flags_granted {
             self.last_cmp = Some(Self::cmp_cc(op, is_signed).1);
             return;

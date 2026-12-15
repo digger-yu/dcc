@@ -4186,9 +4186,15 @@ int main(void) { return f() == 7 ? 0 : 1; }
             .expect("size directive");
         &rest[..end]
     }
-    let (on, _) = compile_asm_text_with_env("mem-truth-on", SRC, &["-O0"], &[]);
-    let (off, _) =
-        compile_asm_text_with_env("mem-truth-off", SRC, &["-O0"], &[("DCC_MEM_TRUTH", "0")]);
+    // This test pins a legacy AST-emitter peephole behind DCC_MEM_TRUTH; keep
+    // both arms on that emitter now that the MIR backend is the default.
+    let (on, _) = compile_asm_text_with_env("mem-truth-on", SRC, &["-O0"], &[("DCC_MIR", "0")]);
+    let (off, _) = compile_asm_text_with_env(
+        "mem-truth-off",
+        SRC,
+        &["-O0"],
+        &[("DCC_MEM_TRUTH", "0"), ("DCC_MIR", "0")],
+    );
     assert!(
         body(&on, "f").contains("cmpl $0, -8(%r13)"),
         "开臂应在内存上比较帧槽:\n{}",

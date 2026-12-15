@@ -1610,6 +1610,11 @@ fn run_ssa_passes(
                 }
                 // 原形是作废路径的退路：重建失败时把它原样放回，所以这里**借**而不是克隆
                 // （克隆会把整棵 AST 再抄一份，正是要避免的那种开销）。
+                let orig_nodes = f
+                    .body
+                    .as_ref()
+                    .map(|b| b.items.iter().map(item_node_count).sum::<usize>())
+                    .unwrap_or(0);
                 let orig_body = f.body.take();
                 let rebuilt = {
                     let _s = crate::pass_probe::span("run_ssa_passes#rebuild");
@@ -1625,7 +1630,22 @@ fn run_ssa_passes(
                 if memdbg {
                     memdbg_marks.push(("rebuilt", memdbg_rss_kb()));
                 }
-                if crate::ssa::rebuild_over_budget() {
+                let rebuilt_nodes = rebuilt.items.iter().map(item_node_count).sum::<usize>();
+                if ssa.cond_retry && std::env::var_os("DCC_COND_TRACE").is_some() {
+                    eprintln!(
+                        "dcc: cond-retry fn={} orig_nodes={} rebuilt_nodes={}",
+                        f.name.name, orig_nodes, rebuilt_nodes
+                    );
+                }
+                let max_grow_pct = std::env::var("DCC_COND_MAX_GROW_PCT")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok());
+                let cond_reject = ssa.cond_retry
+                    && orig_nodes > 0
+                    && max_grow_pct.is_some_and(|pct| {
+                        rebuilt_nodes > orig_nodes.saturating_mul(100 + pct) / 100 + 32
+                    });
+                if crate::ssa::rebuild_over_budget() || cond_reject {
                     // 路径展开超预算 ⇒ 本次重建作废，函数保持 SSA 往返之前的 AST 原形
                     // （correct-by-bail，与 `has_multi_exit_cycle` 的退路同一处置）。
                     if std::env::var("DCC_SSA_BAIL").is_ok() {
@@ -18185,6 +18205,13 @@ fn arm_small_pass_enabled() -> bool {
     ARM_SMALL_PASS_TU.with(|c| c.get())
 }
 
+/// 当前 TU 是否是「巨型 amalgamation TU」（含巨型函数且函数数 ≥ 500）。
+/// 供巨型 TU 专属的优化切片（臂体小函数补扫、非结构化落单函数逐点共享槽）
+/// 共用同一判据；普通 TU 保持旧路径，避免改变既有门禁语义。
+pub(crate) fn giant_amalgamation_tu() -> bool {
+    ARM_SMALL_PASS_TU.with(|c| c.get())
+}
+
 fn env_usize(name: &str) -> Option<usize> {
     std::env::var(name)
         .ok()
@@ -18222,7 +18249,7 @@ fn inline_arm_names() -> &'static Vec<String> {
 
 fn inline_arm_small_limit() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| env_usize("DCC_INLINE_ARM_SMALL").unwrap_or(30))
+    *N.get_or_init(|| env_usize("DCC_INLINE_ARM_SMALL").unwrap_or(120))
 }
 
 fn inline_arm_expr_enabled() -> bool {

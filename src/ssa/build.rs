@@ -190,12 +190,28 @@ impl Builder {
     }
 
     pub(super) fn fresh(&mut self, base: &str, ty: Type, span: &Span) -> SsaVar {
-        self.tmp_count += 1;
-        SsaVar {
-            base: format!("_t{}_{}", base, self.tmp_count),
-            version: 0,
-            ty,
-            span: span.clone(),
+        // Generated temporary names must not collide with pre-existing local
+        // declarations (e.g. `_tcall_1` materialised by an earlier SSA
+        // rebuild).  A collision would overwrite `current[name]` and make a
+        // later use of that local resolve to the synthetic temporary.
+        loop {
+            self.tmp_count += 1;
+            let name = format!("_t{}_{}", base, self.tmp_count);
+            if self.func.original_locals.contains(&name)
+                || self.func.local_types.contains_key(&name)
+                || self.func.globals.contains_key(name.as_str())
+                || self.func.params.iter().any(|p| p.base == name)
+                || self.current.contains_key(&name)
+                || self.versions.contains_key(&name)
+            {
+                continue;
+            }
+            return SsaVar {
+                base: name,
+                version: 0,
+                ty,
+                span: span.clone(),
+            };
         }
     }
 
@@ -310,6 +326,17 @@ impl Builder {
             (join_bb.clone(), rhs_bb.clone())
         };
         self.set_term(Terminator::Branch { cond: lo, t, f });
+        self.func.cond_regions.push(crate::ssa::ir::CondRegion {
+            kind: match op {
+                BinOp::AndAnd => crate::ssa::ir::CondRegionKind::AndAnd,
+                BinOp::OrOr => crate::ssa::ir::CondRegionKind::OrOr,
+                _ => unreachable!("lower_short_circuit_cfg 只处理 && / ||"),
+            },
+            pre: pre_bb.clone(),
+            rhs_or_then: rhs_bb.clone(),
+            else_entry: None,
+            join: join_bb.clone(),
+        });
 
         self.cur = rhs_bb.clone();
         let ro = self.lower_expr(r);
@@ -363,6 +390,7 @@ impl Builder {
         let co = self.lower_expr(cond);
         let seed = self.fresh_sc_result(ty, span);
         let pre = self.current.clone();
+        let pre_bb = self.cur.clone();
         let t_bb = self.func.unique_bb("cond.then");
         let f_bb = self.func.unique_bb("cond.else");
         let join_bb = self.func.unique_bb("cond.join");
@@ -370,6 +398,13 @@ impl Builder {
             cond: co,
             t: t_bb.clone(),
             f: f_bb.clone(),
+        });
+        self.func.cond_regions.push(crate::ssa::ir::CondRegion {
+            kind: crate::ssa::ir::CondRegionKind::Cond,
+            pre: pre_bb,
+            rhs_or_then: t_bb.clone(),
+            else_entry: Some(f_bb.clone()),
+            join: join_bb.clone(),
         });
 
         self.cur = t_bb.clone();
@@ -2673,7 +2708,7 @@ impl Builder {
                 self.set_term(Terminator::Ret { val: v });
                 // 返回后所有后续代码在 unreachable BB
                 let dead = self.new_dead_bb();
-                let _ = dead;
+                self.cur = dead;
             },
             Stmt::If {
                 cond,
@@ -3663,6 +3698,7 @@ fn build_ssa_once(
         targets
     });
     let mut func = builder.func;
+    func.cond_retry = if_cond_cfg;
     if let Some(targets) = &dispatch_targets {
         for (bb, target) in &builder.pending_dispatch {
             if let Some(b) = func.blocks.get_mut(bb) {

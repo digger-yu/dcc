@@ -1,25 +1,13 @@
 negate_f:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-movss %xmm0,-0x18(%r13)
-movss -0x18(%r13),%xmm0
-movabs $0x80000000,%rax
-movq %rax,%xmm1
-xorps %xmm1,%xmm0
-add $0x20,%rsp
-pop %r13
+movd %xmm0,%r10d
+xor $0x80000000,%r10d
+movd %r10d,%xmm0
+ret
 ret
 <nop padding>
 negate_d:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-movsd %xmm0,-0x18(%r13)
-movsd -0x18(%r13),%xmm0
-movabs $0x8000000000000000,%rax
-movq %rax,%xmm1
-xorpd %xmm1,%xmm0
-add $0x20,%rsp
-pop %r13
+movq %xmm0,%r10
+btc $0x3f,%r10
+movq %r10,%xmm0
+ret
 ret

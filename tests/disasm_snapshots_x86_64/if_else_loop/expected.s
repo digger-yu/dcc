@@ -1,31 +1,19 @@
 classify:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-mov %rbx,-0x8(%r13)
-mov %edi,%ebx
-mov %ebx,%eax
-test %eax,%eax
+cmp $0x0,%edi
 jge <classify>
-mov $0xffffffffffffffff,%rax
-mov %eax,%eax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
+mov $0xffffffff,%eax
 ret
-mov %ebx,%eax
-test %eax,%eax
+cmp $0x0,%edi
 jne <classify>
+jmp <classify>
+ret
+jmp <classify>
 mov $0x0,%eax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
 ret
 mov $0x1,%eax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
 ret
+jmp <classify>
+jmp <classify>
 <nop padding>
 sum_range:
 push %r13

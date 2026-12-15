@@ -1,136 +1,71 @@
 j_signed:
-push %r13
-mov %rsp,%r13
-sub $0x30,%rsp
-mov %rbx,-0x8(%r13)
-mov %r12,-0x10(%r13)
-mov %edi,%ebx
-mov %esi,%r12d
-mov %ebx,%eax
-cmp %r12d,%eax
+cmp %esi,%edi
 jge <j_signed>
 mov $0x1,%eax
-mov -0x8(%r13),%rbx
-mov -0x10(%r13),%r12
-add $0x30,%rsp
-pop %r13
 ret
-mov %ebx,%eax
-cmp %r12d,%eax
+cmp %esi,%edi
 jl <j_signed>
+jmp <j_signed>
+ret
+jmp <j_signed>
 mov $0x2,%eax
-mov -0x8(%r13),%rbx
-mov -0x10(%r13),%r12
-add $0x30,%rsp
-pop %r13
 ret
 mov $0x3,%eax
-mov -0x8(%r13),%rbx
-mov -0x10(%r13),%r12
-add $0x30,%rsp
-pop %r13
 ret
+jmp <j_signed>
+jmp <j_signed>
 <nop padding>
 j_unsigned:
-push %r13
-mov %rsp,%r13
-sub $0x30,%rsp
-mov %rbx,-0x8(%r13)
-mov %r12,-0x10(%r13)
-mov %edi,%ebx
-mov %esi,%r12d
-mov %rbx,%rax
-cmp %r12d,%eax
+cmp %esi,%edi
 jbe <j_unsigned>
 mov $0x1,%eax
-mov -0x8(%r13),%rbx
-mov -0x10(%r13),%r12
-add $0x30,%rsp
-pop %r13
 ret
-mov %rbx,%rax
-cmp %r12d,%eax
+cmp %esi,%edi
 ja <j_unsigned>
+jmp <j_unsigned>
+ret
+jmp <j_unsigned>
 mov $0x2,%eax
-mov -0x8(%r13),%rbx
-mov -0x10(%r13),%r12
-add $0x30,%rsp
-pop %r13
 ret
 mov $0x3,%eax
-mov -0x8(%r13),%rbx
-mov -0x10(%r13),%r12
-add $0x30,%rsp
-pop %r13
 ret
+jmp <j_unsigned>
+jmp <j_unsigned>
 <nop padding>
 j_narrow:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-mov %rbx,-0x8(%r13)
-movzbl %dil,%ebx
-mov %rbx,%rax
-movzbq %al,%rax
+movzbl %dil,%eax
 cmp $0xc8,%eax
 jle <j_narrow>
 mov $0x1,%eax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
 ret
 mov $0x0,%eax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
 ret
+ret
+jmp <j_narrow>
 <nop padding>
 j_ptr:
-push %r13
-mov %rsp,%r13
-sub $0x20,%rsp
-mov %rbx,-0x8(%r13)
-mov %rdi,%rbx
-mov %rbx,%rax
-test %rax,%rax
+cmp $0x0,%rdi
 je <j_ptr>
 mov $0x1,%eax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
 ret
-mov %rbx,%rax
-test %rax,%rax
+cmp $0x0,%rdi
 jne <j_ptr>
+jmp <j_ptr>
+ret
+jmp <j_ptr>
 mov $0x2,%eax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
 ret
 mov $0x3,%eax
-mov -0x8(%r13),%rbx
-add $0x20,%rsp
-pop %r13
 ret
+jmp <j_ptr>
+jmp <j_ptr>
 <nop padding>
 j_ternary:
-push %r13
-mov %rsp,%r13
-sub $0x30,%rsp
-mov %rbx,-0x8(%r13)
-mov %r12,-0x10(%r13)
-mov %edi,%ebx
-mov %esi,%r12d
-mov %ebx,%eax
-cmp %r12d,%eax
+cmp %esi,%edi
 mov $0x16,%eax
-mov $0xb,%r8d
-cmovl %r8,%rax
-mov %eax,%eax
-mov -0x8(%r13),%rbx
-mov -0x10(%r13),%r12
-add $0x30,%rsp
-pop %r13
+mov $0xb,%r10d
+cmovl %r10d,%eax
+ret
 ret
 <nop padding>
 j_dowhile:
@@ -157,33 +92,20 @@ pop %r13
 ret
 <nop padding>
 j_float_still_materializes:
-push %r13
-mov %rsp,%r13
-sub $0x30,%rsp
-movsd %xmm0,-0x18(%r13)
-movsd %xmm1,-0x20(%r13)
-movsd -0x18(%r13),%xmm0
-sub $0x8,%rsp
-movsd %xmm0,(%rsp)
-movsd -0x20(%r13),%xmm0
-movapd %xmm0,%xmm1
-movsd (%rsp),%xmm0
-add $0x8,%rsp
-comisd %xmm1,%xmm0
+ucomisd %xmm1,%xmm0
 setb %al
-setnp %ah
-and %ah,%al
 movzbq %al,%rax
+setnp %r10b
+movzbq %r10b,%r10
+and %r10,%rax
 test %eax,%eax
 je <j_float_still_materializes>
 mov $0x1,%eax
-add $0x30,%rsp
-pop %r13
 ret
 mov $0x0,%eax
-add $0x30,%rsp
-pop %r13
 ret
+ret
+jmp <j_float_still_materializes>
 j_bitfield_still_materializes:
 push %r13
 mov %rsp,%r13
@@ -209,39 +131,16 @@ pop %r13
 ret
 <nop padding>
 j_nested_value_via_copy:
-push %r13
-mov %rsp,%r13
-sub $0x30,%rsp
-mov %rbx,-0x8(%r13)
-mov %r12,-0x10(%r13)
-mov %edi,%ebx
-mov %esi,%r12d
 mov $0x0,%eax
-mov -0x8(%r13),%rbx
-mov -0x10(%r13),%r12
-add $0x30,%rsp
-pop %r13
 ret
+ret
+<nop padding>
 j_bool_result_via_copy:
-push %r13
-mov %rsp,%r13
-sub $0x30,%rsp
-mov %rbx,-0x8(%r13)
-mov %r12,-0x10(%r13)
-mov %edi,%ebx
-mov %esi,%r12d
-mov %ebx,%eax
-cmp %r12d,%eax
+cmp %esi,%edi
 jne <j_bool_result_via_copy>
 mov $0x1,%eax
-mov -0x8(%r13),%rbx
-mov -0x10(%r13),%r12
-add $0x30,%rsp
-pop %r13
 ret
 mov $0x0,%eax
-mov -0x8(%r13),%rbx
-mov -0x10(%r13),%r12
-add $0x30,%rsp
-pop %r13
 ret
+ret
+jmp <j_bool_result_via_copy>

@@ -1,0 +1,1063 @@
+// src/codegen/x86_64/mir/regalloc.rs - Global graph-coloring register allocator.
+//
+// This is the MIR register allocator, not the legacy per-base-name home
+// allocator in `ssa/regalloc.rs`.  It works on the whole CFG:
+//
+//   1. CFG liveness over virtual and physical registers;
+//   2. interference graph, including pre-coloured physical registers and call
+//      clobber definitions (this is the per-call caller-saved live window);
+//   3. iterated register coalescing (conservative Briggs/George) of moves;
+//   4. Chaitin-Briggs simplify/select graph colouring;
+//   5. spill-slot colouring (non-overlapping spills share a stack slot);
+//   6. rematerialization of constants/symbol addresses/cheap FP constants.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use super::ir::*;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AllocLoc {
+    Phys(PhysReg),
+    Spill(u32),
+    Remat(RematKind),
+}
+
+#[derive(Clone, Debug)]
+pub struct CallWindow {
+    pub block: u32,
+    pub inst: usize,
+    /// Registers live immediately after this call.
+    pub live: Vec<Reg>,
+}
+
+/// A caller-saved physical register that holds a value live across a call
+/// window and therefore has to be saved before the window and restored after
+/// it.  `group` is the `call_group` id assigned by instruction selection.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WindowSave {
+    pub group: u32,
+    pub reg: PhysReg,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AllocStats {
+    pub vregs: usize,
+    pub coalesced_moves: usize,
+    pub spilled: usize,
+    pub rematerialized: usize,
+    pub spill_slots: usize,
+    pub calls: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct RegAllocResult {
+    pub locs: Vec<AllocLoc>,
+    pub spill_slot_count: u32,
+    pub call_windows: Vec<CallWindow>,
+    /// Per-call caller-saved live-window save/restore requirements.
+    pub window_saves: Vec<WindowSave>,
+    /// Registers live immediately after each instruction (indexed block/inst).
+    pub live_after: Vec<Vec<BTreeSet<Reg>>>,
+    pub stats: AllocStats,
+    /// Physical registers actually written by the function (including fixed
+    /// ABI uses), used by frame layout to save callee-saved registers.
+    pub used_phys: HashSet<PhysReg>,
+}
+
+fn reg_class(mir: &MirFunction, r: Reg) -> RegClass {
+    mir.vreg_class(r)
+}
+
+fn push_value_reg(v: &Value, out: &mut Vec<Reg>) {
+    if let Value::Reg(r) = v {
+        out.push(*r);
+    }
+}
+
+/// Returns (uses, defs) for one instruction.
+pub(crate) fn inst_uses_defs(mir: &MirFunction, inst: &MirInst) -> (Vec<Reg>, Vec<Reg>) {
+    use MirInstKind::*;
+    let mut uses = Vec::new();
+    let mut defs = Vec::new();
+    match &inst.kind {
+        Mov { dst, src, .. } => {
+            push_value_reg(src, &mut uses);
+            defs.push(*dst);
+        },
+        AddrOf { dst, .. }
+        | StringAddr { dst, .. }
+        | FrameAddr { dst, .. }
+        | FloatConst { dst, .. } => {
+            defs.push(*dst);
+        },
+        Load {
+            dst, base, index, ..
+        } => {
+            uses.push(*base);
+            if let Some((idx, _)) = index {
+                uses.push(*idx);
+            }
+            defs.push(*dst);
+        },
+        Store {
+            base, index, src, ..
+        } => {
+            uses.push(*base);
+            if let Some((idx, _)) = index {
+                uses.push(*idx);
+            }
+            push_value_reg(src, &mut uses);
+        },
+        Alu { dst, src, .. } | Imul { dst, src, .. } => {
+            uses.push(*dst);
+            push_value_reg(src, &mut uses);
+            defs.push(*dst);
+        },
+        Unary { dst, .. } | FloatNeg { dst, .. } => {
+            uses.push(*dst);
+            defs.push(*dst);
+        },
+        Shift { dst, count, .. } => {
+            uses.push(*dst);
+            push_value_reg(count, &mut uses);
+            defs.push(*dst);
+        },
+        Div { divisor, .. } => {
+            uses.push(*divisor);
+            // The fixed rax:rdx pair is read and written.
+            uses.push(Reg::Phys(PhysReg::gp(0)));
+            uses.push(Reg::Phys(PhysReg::gp(2)));
+            defs.push(Reg::Phys(PhysReg::gp(0)));
+            defs.push(Reg::Phys(PhysReg::gp(2)));
+        },
+        SetRdxSign { .. } => {
+            uses.push(Reg::Phys(PhysReg::gp(0)));
+            defs.push(Reg::Phys(PhysReg::gp(2)));
+        },
+        CmpSet { dst, lhs, rhs, .. } => {
+            push_value_reg(lhs, &mut uses);
+            push_value_reg(rhs, &mut uses);
+            defs.push(*dst);
+        },
+        FloatAlu { dst, src, .. } => {
+            uses.push(*dst);
+            uses.push(*src);
+            defs.push(*dst);
+        },
+        Convert { dst, src, .. } => {
+            push_value_reg(src, &mut uses);
+            defs.push(*dst);
+        },
+        Select {
+            dst,
+            cond,
+            then_,
+            else_,
+        } => {
+            uses.push(*cond);
+            push_value_reg(then_, &mut uses);
+            push_value_reg(else_, &mut uses);
+            defs.push(*dst);
+        },
+        Cmov {
+            dst,
+            cond,
+            then_,
+            else_,
+            ..
+        } => {
+            push_value_reg(cond, &mut uses);
+            push_value_reg(then_, &mut uses);
+            push_value_reg(else_, &mut uses);
+            defs.push(*dst);
+        },
+        CmovCmp {
+            dst,
+            lhs,
+            rhs,
+            then_,
+            else_,
+            ..
+        } => {
+            push_value_reg(lhs, &mut uses);
+            push_value_reg(rhs, &mut uses);
+            push_value_reg(then_, &mut uses);
+            push_value_reg(else_, &mut uses);
+            defs.push(*dst);
+        },
+        CallRaw {
+            dst,
+            indirect,
+            args,
+            ..
+        } => {
+            if let Some(r) = indirect {
+                uses.push(*r);
+            }
+            for (v, _) in args {
+                push_value_reg(v, &mut uses);
+            }
+            if let Some(d) = dst {
+                defs.push(*d);
+            }
+        },
+        Call {
+            indirect,
+            args,
+            ret,
+            clobbers,
+            ..
+        } => {
+            if let Some(r) = indirect {
+                uses.push(*r);
+            }
+            for a in args {
+                uses.push(Reg::Phys(*a));
+            }
+            for c in clobbers {
+                defs.push(Reg::Phys(*c));
+            }
+            if let Some(r) = ret {
+                let rr = Reg::Phys(*r);
+                if !defs.contains(&rr) {
+                    defs.push(rr);
+                }
+            }
+        },
+        StoreOutgoing { src, .. } => {
+            push_value_reg(src, &mut uses);
+        },
+        SpillLoad { dst, .. } => defs.push(*dst),
+        SpillStore { src, .. } => push_value_reg(src, &mut uses),
+        Nop => {},
+    }
+    let _ = mir;
+    (uses, defs)
+}
+
+fn term_uses(term: &MirTerm, out: &mut Vec<Reg>) {
+    match term {
+        MirTerm::Branch { cond, .. } => out.push(*cond),
+        MirTerm::Ret { val: Some(v), .. } => push_value_reg(v, out),
+        MirTerm::Jmp(_) | MirTerm::Ret { val: None, .. } | MirTerm::Unreachable => {},
+    }
+}
+
+struct Graph {
+    nodes: BTreeSet<Reg>,
+    adj: HashMap<Reg, BTreeSet<Reg>>,
+    moves: Vec<(Reg, Reg)>,
+    alias: HashMap<Reg, Reg>,
+}
+
+impl Graph {
+    fn new() -> Self {
+        Self {
+            nodes: BTreeSet::new(),
+            adj: HashMap::new(),
+            moves: Vec::new(),
+            alias: HashMap::new(),
+        }
+    }
+
+    fn add_node(&mut self, r: Reg) {
+        if self.nodes.insert(r) {
+            self.adj.entry(r).or_default();
+        }
+    }
+
+    fn add_edge(&mut self, a: Reg, b: Reg) {
+        if a == b {
+            return;
+        }
+        self.add_node(a);
+        self.add_node(b);
+        self.adj.entry(a).or_default().insert(b);
+        self.adj.entry(b).or_default().insert(a);
+    }
+
+    fn resolve(&self, mut r: Reg) -> Reg {
+        let mut guard = 0;
+        while let Some(&n) = self.alias.get(&r) {
+            if n == r || guard > 100000 {
+                break;
+            }
+            r = n;
+            guard += 1;
+        }
+        r
+    }
+
+    fn degree(&self, r: Reg) -> usize {
+        self.adj.get(&r).map(|s| s.len()).unwrap_or(0)
+    }
+
+    fn merge(&mut self, keep: Reg, drop: Reg) {
+        if keep == drop {
+            return;
+        }
+        self.alias.insert(drop, keep);
+        self.add_node(keep);
+        let neighbors: Vec<Reg> = self
+            .adj
+            .remove(&drop)
+            .map(|s| s.into_iter().collect())
+            .unwrap_or_default();
+        self.adj.remove(&drop);
+        self.nodes.remove(&drop);
+        for n in neighbors {
+            if let Some(set) = self.adj.get_mut(&n) {
+                set.remove(&drop);
+                if n != keep {
+                    set.insert(keep);
+                }
+            }
+            if n != keep {
+                self.adj.entry(keep).or_default().insert(n);
+            } else {
+                if let Some(set) = self.adj.get_mut(&keep) {
+                    set.remove(&drop);
+                    set.remove(&keep);
+                }
+            }
+        }
+        // Update moves after merge.
+        let mut new_moves = Vec::with_capacity(self.moves.len());
+        for (a, b) in self.moves.drain(..) {
+            let a = if a == drop { keep } else { a };
+            let b = if b == drop { keep } else { b };
+            if a != b {
+                new_moves.push((a, b));
+            }
+        }
+        new_moves.sort();
+        new_moves.dedup();
+        self.moves = new_moves;
+    }
+
+    fn coalesce(&mut self, mir: &MirFunction, k_gp: usize, k_xmm: usize) {
+        loop {
+            let moves = self.moves.clone();
+            let mut changed = false;
+            for (a, b) in moves {
+                let a = self.resolve(a);
+                let b = self.resolve(b);
+                if a == b {
+                    continue;
+                }
+                let ca = reg_class(mir, a);
+                let cb = reg_class(mir, b);
+                if ca != cb {
+                    continue;
+                }
+                let k = if ca == RegClass::Xmm { k_xmm } else { k_gp };
+                if self.adj.get(&a).is_some_and(|s| s.contains(&b)) {
+                    continue;
+                }
+                let a_phys = a.is_phys();
+                let b_phys = b.is_phys();
+                if a_phys && b_phys {
+                    continue;
+                }
+                let ok = if a_phys || b_phys {
+                    let (pnode, vnode) = if a_phys { (a, b) } else { (b, a) };
+                    // George: every neighbor of v is precoloured or low-degree
+                    // or already adjacent to the precoloured node.
+                    let mut ok = true;
+                    if let Some(ns) = self.adj.get(&vnode) {
+                        for n in ns {
+                            if n.is_phys() {
+                                continue;
+                            }
+                            if self.adj.get(&pnode).is_some_and(|s| s.contains(n)) {
+                                continue;
+                            }
+                            if self.degree(*n) >= k {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    ok
+                } else {
+                    // Briggs: combined significant-degree neighbors < K.
+                    let mut sig: HashSet<Reg> = HashSet::new();
+                    if let Some(ns) = self.adj.get(&a) {
+                        for n in ns {
+                            if *n != b && self.degree(*n) >= k {
+                                sig.insert(*n);
+                            }
+                        }
+                    }
+                    if let Some(ns) = self.adj.get(&b) {
+                        for n in ns {
+                            if *n != a && self.degree(*n) >= k {
+                                sig.insert(*n);
+                            }
+                        }
+                    }
+                    sig.len() < k
+                };
+                if !ok {
+                    continue;
+                }
+                let (keep, drop) = if a_phys {
+                    (a, b)
+                } else if b_phys {
+                    (b, a)
+                } else {
+                    // Keep the lower id / deterministic order; if one has more
+                    // uses it is better to keep it for affinity, but either is
+                    // semantically equivalent.
+                    if a <= b {
+                        (a, b)
+                    } else {
+                        (b, a)
+                    }
+                };
+                self.merge(keep, drop);
+                changed = true;
+                break;
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+}
+
+fn collect_remat_candidates(mir: &MirFunction) -> HashMap<Reg, RematKind> {
+    let mut defs: HashMap<Reg, usize> = HashMap::new();
+    let mut cand: HashMap<Reg, RematKind> = HashMap::new();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            let (_uses, defs_r) = inst_uses_defs(mir, inst);
+            for &d in &defs_r {
+                *defs.entry(d).or_insert(0) += 1;
+            }
+            if let Some(r) = &inst.remat {
+                if defs_r.len() == 1 {
+                    if let Reg::Virt(v) = defs_r[0] {
+                        cand.insert(Reg::Virt(v), r.clone());
+                    }
+                }
+            }
+        }
+    }
+    cand.retain(|r, _| defs.get(r).copied() == Some(1));
+    cand
+}
+
+pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult {
+    let nblocks = mir.blocks.len();
+    let mut block_use: Vec<BTreeSet<Reg>> = vec![BTreeSet::new(); nblocks];
+    let mut block_def: Vec<BTreeSet<Reg>> = vec![BTreeSet::new(); nblocks];
+    let mut inst_uses: Vec<Vec<(Vec<Reg>, Vec<Reg>)>> = vec![Vec::new(); nblocks];
+
+    // 1. Per-block use/def for liveness.
+    for (bid, bb) in mir.blocks.iter().enumerate() {
+        let mut defined: BTreeSet<Reg> = BTreeSet::new();
+        let mut uses_set: BTreeSet<Reg> = BTreeSet::new();
+        let mut iu = Vec::with_capacity(bb.insts.len());
+        for inst in &bb.insts {
+            let (uses, defs) = inst_uses_defs(mir, inst);
+            for u in &uses {
+                if !defined.contains(u) {
+                    uses_set.insert(*u);
+                }
+            }
+            for d in &defs {
+                defined.insert(*d);
+            }
+            iu.push((uses, defs));
+        }
+        let mut tu = Vec::new();
+        term_uses(&bb.term, &mut tu);
+        for u in &tu {
+            if !defined.contains(u) {
+                uses_set.insert(*u);
+            }
+        }
+        block_use[bid] = uses_set;
+        block_def[bid] = defined;
+        inst_uses[bid] = iu;
+    }
+
+    // 2. Backward dataflow to fixed point.
+    let mut live_in: Vec<BTreeSet<Reg>> = vec![BTreeSet::new(); nblocks];
+    let mut live_out: Vec<BTreeSet<Reg>> = vec![BTreeSet::new(); nblocks];
+    loop {
+        let mut changed = false;
+        for bid in (0..nblocks).rev() {
+            let mut out: BTreeSet<Reg> = BTreeSet::new();
+            for s in mir.succs(bid as u32) {
+                if let Some(si) = live_in.get(s as usize) {
+                    out.extend(si.iter().copied());
+                }
+            }
+            let mut in_set = block_use[bid].clone();
+            for r in &out {
+                if !block_def[bid].contains(r) {
+                    in_set.insert(*r);
+                }
+            }
+            if out != live_out[bid] || in_set != live_in[bid] {
+                live_out[bid] = out;
+                live_in[bid] = in_set;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // 3. Per-instruction liveness and per-call live windows.
+    let mut live_after_rec: Vec<Vec<BTreeSet<Reg>>> = (0..nblocks)
+        .map(|b| vec![BTreeSet::new(); mir.blocks[b].insts.len()])
+        .collect();
+    for bid in 0..nblocks {
+        let bb = &mir.blocks[bid];
+        let mut live = live_out[bid].clone();
+        let mut tu = Vec::new();
+        term_uses(&bb.term, &mut tu);
+        for u in tu {
+            live.insert(u);
+        }
+        for idx in (0..bb.insts.len()).rev() {
+            live_after_rec[bid][idx] = live.clone();
+            let (uses, defs) = &inst_uses[bid][idx];
+            for d in defs {
+                live.remove(d);
+            }
+            for u in uses {
+                live.insert(*u);
+            }
+        }
+    }
+
+    // Collect the instruction ranges of every lowered call group, plus the
+    // virtual registers it uses/defines, so caller-saved live windows can be
+    // recognised during interference construction.
+    let mut group_ranges: BTreeMap<u32, (usize, usize, usize)> = BTreeMap::new();
+    let mut used_in_group: HashMap<u32, HashSet<Reg>> = HashMap::new();
+    let mut defined_in_group: HashMap<u32, HashSet<Reg>> = HashMap::new();
+    for (bid, bb) in mir.blocks.iter().enumerate() {
+        for (idx, inst) in bb.insts.iter().enumerate() {
+            let Some(g) = inst.call_group else { continue };
+            let e = group_ranges.entry(g).or_insert((bid, idx, idx));
+            e.1 = e.1.min(idx);
+            e.2 = e.2.max(idx);
+            let (uses, defs) = &inst_uses[bid][idx];
+            for r in uses {
+                if r.virt().is_some() {
+                    used_in_group.entry(g).or_default().insert(*r);
+                }
+            }
+            for r in defs {
+                if r.virt().is_some() {
+                    defined_in_group.entry(g).or_default().insert(*r);
+                }
+            }
+        }
+    }
+    let mut window_vregs: HashMap<u32, HashSet<Reg>> = HashMap::new();
+    for (&g, &(bid, start, end)) in &group_ranges {
+        let (uses_s, defs_s) = &inst_uses[bid][start];
+        let mut before: HashSet<Reg> = uses_s.iter().copied().collect();
+        for r in &live_after_rec[bid][start] {
+            if !defs_s.contains(r) {
+                before.insert(*r);
+            }
+        }
+        let after = &live_after_rec[bid][end];
+        let defs_in = defined_in_group.get(&g);
+        let mut across = HashSet::new();
+        for r in before {
+            if r.virt().is_none() {
+                continue;
+            }
+            if defs_in.is_some_and(|s| s.contains(&r)) {
+                continue;
+            }
+            if after.contains(&r) {
+                across.insert(r);
+            }
+        }
+        window_vregs.insert(g, across);
+    }
+
+    // 4. Build interference graph.
+    let mut graph = Graph::new();
+    for id in 0..mir.vregs.len() {
+        graph.add_node(Reg::Virt(id as u32));
+    }
+    let mut spill_cost: HashMap<Reg, f64> = HashMap::new();
+    let mut def_count: HashMap<Reg, usize> = HashMap::new();
+    let mut used_phys: HashSet<PhysReg> = HashSet::new();
+    let mut call_windows: Vec<CallWindow> = Vec::new();
+
+    for bid in (0..nblocks).rev() {
+        let bb = &mir.blocks[bid];
+        let mut live = live_out[bid].clone();
+        // Terminator operands are live after the last instruction of the
+        // block; seed the backward walk with them so definitions in the block
+        // interfere with values consumed by branch/ret.
+        {
+            let mut tu0 = Vec::new();
+            term_uses(&bb.term, &mut tu0);
+            for u in tu0 {
+                live.insert(u);
+            }
+        }
+        for idx in (0..bb.insts.len()).rev() {
+            let inst = &bb.insts[idx];
+            let (uses, defs) = &inst_uses[bid][idx];
+            for u in uses {
+                if let Reg::Phys(p) = u {
+                    let _ = p;
+                }
+                *spill_cost.entry(*u).or_insert(0.0) += 1.0;
+            }
+            for d in defs {
+                *spill_cost.entry(*d).or_insert(0.0) += 1.0;
+                *def_count.entry(*d).or_insert(0) += 1;
+                if let Reg::Phys(p) = d {
+                    used_phys.insert(*p);
+                }
+            }
+            // A def interferes with everything live after this instruction.
+            // Values live across a call window are saved/restored around the
+            // whole window, so they may share a caller-saved register with the
+            // physical defs inside that window.  A value that is read inside
+            // the window keeps its setup-def edges so its register still holds
+            // the value until the actual use.
+            let group = inst.call_group;
+            for d in defs {
+                for l in &live {
+                    if l == d {
+                        continue;
+                    }
+                    if let (Some(g), Reg::Phys(dp), Reg::Virt(_)) = (group, *d, *l) {
+                        let is_window = window_vregs.get(&g).is_some_and(|s| s.contains(l));
+                        if is_window && is_caller_saved_phys(dp) {
+                            let is_call = matches!(inst.kind, MirInstKind::Call { .. });
+                            let used = used_in_group.get(&g).is_some_and(|s| s.contains(l));
+                            if is_call || !used {
+                                continue;
+                            }
+                        }
+                    }
+                    graph.add_edge(*d, *l);
+                }
+            }
+            // Multiple defs in one instruction also interfere.
+            for a in 0..defs.len() {
+                for b in (a + 1)..defs.len() {
+                    if defs[a] != defs[b] {
+                        graph.add_edge(defs[a], defs[b]);
+                    }
+                }
+            }
+            if let MirInstKind::Mov {
+                dst,
+                src: Value::Reg(s),
+                ..
+            } = &inst.kind
+            {
+                let d = *dst;
+                let s = *s;
+                if d != s {
+                    graph.moves.push((d, s));
+                }
+            }
+            // Record per-call live window before updating liveness.
+            if matches!(inst.kind, MirInstKind::Call { .. }) {
+                let live_vec: Vec<Reg> = live.iter().copied().collect();
+                call_windows.push(CallWindow {
+                    block: bid as u32,
+                    inst: idx,
+                    live: live_vec,
+                });
+            }
+            let defset: HashSet<Reg> = defs.iter().copied().collect();
+            for d in &defset {
+                live.remove(d);
+            }
+            for u in uses {
+                live.insert(*u);
+            }
+        }
+        let mut tu = Vec::new();
+        term_uses(&bb.term, &mut tu);
+        for u in tu {
+            *spill_cost.entry(u).or_insert(0.0) += 1.0;
+            live.insert(u);
+        }
+        // A live-in register naturally belongs to the predecessor edge; the
+        // interference graph is complete because every def point adds edges
+        // against the live-after set, and a value live-in to a block conflicts
+        // with every def inside that block.
+        let _ = live_in[bid].len();
+    }
+    // Values that are live across a call window may need a caller-saved
+    // save/restore around each call; mark their costs a little higher so
+    // spills still prefer short-lived values, but keep callee-saved colours
+    // preferred for them at select time.
+    for cw in &call_windows {
+        for r in &cw.live {
+            if matches!(r, Reg::Virt(_)) {
+                *spill_cost.entry(*r).or_insert(0.0) += 1.5;
+            }
+        }
+    }
+    graph.moves.sort();
+    graph.moves.dedup();
+    // Our CFG lowering represents phi copies as multiple definitions of one
+    // virtual register.  Only single-definition virtual values have the SSA
+    // property that move coalescing relies on.
+    graph.moves.retain(|(a, b)| {
+        let ok = |r: &Reg| match r {
+            Reg::Virt(_) => def_count.get(r).copied().unwrap_or(0) <= 1,
+            Reg::Phys(_) => true,
+        };
+        ok(a) && ok(b)
+    });
+
+    let remat_all = collect_remat_candidates(mir);
+    // Remat candidates are effectively free to spill: give them a low cost so
+    // a later spill decision picks them first when pressure demands.
+    for r in remat_all.keys() {
+        spill_cost.insert(*r, 0.01);
+    }
+
+    let gp_pool = gp_alloc_pool(frame_pointer);
+    let xmm_pool = xmm_alloc_pool();
+    let k_gp = gp_pool.len();
+    let k_xmm = xmm_pool.len();
+
+    // 4. Iterated conservative coalescing.
+    graph.coalesce(mir, k_gp, k_xmm);
+
+    // Representatives whose live range crosses a call window: at colour
+    // selection time they prefer callee-saved registers so most functions do
+    // not need per-call save/restore traffic.
+    let mut cross_call_reps: HashSet<Reg> = HashSet::new();
+    for set in window_vregs.values() {
+        for r in set {
+            cross_call_reps.insert(graph.resolve(*r));
+        }
+    }
+
+    // Compute representative sets and final costs.
+    let mut rep_of: HashMap<Reg, Reg> = HashMap::new();
+    let mut reps: BTreeSet<Reg> = BTreeSet::new();
+    for &node in &graph.nodes {
+        let rep = graph.resolve(node);
+        rep_of.insert(node, rep);
+        reps.insert(rep);
+    }
+    let mut rep_cost: HashMap<Reg, f64> = HashMap::new();
+    for (&r, &c) in &spill_cost {
+        let rep = graph.resolve(r);
+        *rep_cost.entry(rep).or_insert(0.0) += c;
+    }
+
+    // 5. Chaitin-Briggs simplify with optimistic coloring.
+    let mut remaining: BTreeSet<Reg> = reps.clone();
+    let mut stack: Vec<Reg> = Vec::new();
+    let mut is_spilled: HashSet<Reg> = HashSet::new();
+    let mut degrees: HashMap<Reg, usize> = remaining
+        .iter()
+        .map(|&r| {
+            (
+                r,
+                graph
+                    .adj
+                    .get(&r)
+                    .map(|s| s.iter().filter(|n| remaining.contains(n)).count())
+                    .unwrap_or(0),
+            )
+        })
+        .collect();
+    let recompute =
+        |remaining: &BTreeSet<Reg>, r: Reg, adj: &HashMap<Reg, BTreeSet<Reg>>| -> usize {
+            adj.get(&r)
+                .map(|s| s.iter().filter(|n| remaining.contains(n)).count())
+                .unwrap_or(0)
+        };
+    while remaining.iter().any(|r| matches!(r, Reg::Virt(_))) {
+        let mut low: Option<Reg> = None;
+        for &r in &remaining {
+            if r.is_phys() {
+                continue;
+            }
+            let k = if reg_class(mir, r) == RegClass::Xmm {
+                k_xmm
+            } else {
+                k_gp
+            };
+            let deg = recompute(&remaining, r, &graph.adj);
+            degrees.insert(r, deg);
+            if deg < k {
+                low = Some(r);
+                break;
+            }
+        }
+        let pick = if let Some(r) = low {
+            stack.push(r);
+            r
+        } else {
+            // Spill candidate: lowest cost/degree (tie break deterministic).
+            let mut best: Option<(f64, Reg)> = None;
+            for &r in &remaining {
+                if r.is_phys() {
+                    continue;
+                }
+                let deg = recompute(&remaining, r, &graph.adj).max(1) as f64;
+                let cost = rep_cost.get(&r).copied().unwrap_or(1.0);
+                let score = cost / deg;
+                let better = match best {
+                    None => true,
+                    Some((bs, br)) => score < bs || (score == bs && r < br),
+                };
+                if better {
+                    best = Some((score, r));
+                }
+            }
+            let Some((_, r)) = best else { break };
+            is_spilled.insert(r);
+            stack.push(r);
+            r
+        };
+        remaining.remove(&pick);
+        for &n in graph.adj.get(&pick).into_iter().flatten() {
+            if remaining.contains(&n) {
+                let d = recompute(&remaining, n, &graph.adj);
+                degrees.insert(n, d);
+            }
+        }
+    }
+
+    // Select phase.
+    let mut colors: HashMap<Reg, PhysReg> = HashMap::new();
+    // Precolour physical nodes that survived coalescing.
+    for &r in &reps {
+        if let Reg::Phys(p) = r {
+            colors.insert(r, p);
+        }
+    }
+    let mut spilled: Vec<Reg> = Vec::new();
+    while let Some(r) = stack.pop() {
+        let class = reg_class(mir, r);
+        let pool = if class == RegClass::Xmm { &xmm_pool } else { &gp_pool };
+        let mut forbidden: HashSet<u8> = HashSet::new();
+        if let Some(ns) = graph.adj.get(&r) {
+            for n in ns {
+                let nrep = graph.resolve(*n);
+                if let Some(p) = colors.get(&nrep) {
+                    if p.class == class {
+                        forbidden.insert(p.num);
+                    }
+                }
+            }
+        }
+        // Prefer callee-saved registers for values live across a call window
+        // (no per-call save/restore), and caller-saved registers for everyone
+        // else (no prologue save/restore).  Then choose the lowest remaining
+        // color deterministically.
+        let caller_saved_order: [u8; 9] = [0, 1, 2, 6, 7, 8, 9, 10, 11];
+        let callee_saved_order: [u8; 5] = [3, 5, 12, 14, 15];
+        let mut chosen: Option<u8> = None;
+        if class == RegClass::Gp {
+            if cross_call_reps.contains(&r) {
+                for &c in &callee_saved_order {
+                    if pool.contains(&c) && !forbidden.contains(&c) {
+                        chosen = Some(c);
+                        break;
+                    }
+                }
+            }
+            if chosen.is_none() {
+                for &c in &caller_saved_order {
+                    if pool.contains(&c) && !forbidden.contains(&c) {
+                        chosen = Some(c);
+                        break;
+                    }
+                }
+            }
+            if chosen.is_none() {
+                for &c in pool {
+                    if !forbidden.contains(&c) {
+                        chosen = Some(c);
+                        break;
+                    }
+                }
+            }
+        } else {
+            for &c in pool {
+                if !forbidden.contains(&c) {
+                    chosen = Some(c);
+                    break;
+                }
+            }
+        }
+        if let Some(c) = chosen {
+            colors.insert(r, PhysReg { class, num: c });
+            is_spilled.remove(&r);
+        } else {
+            spilled.push(r);
+        }
+    }
+
+    // 6. Spill slot colouring.  Build interference among spilled reps and
+    // greedily recycle 8-byte slots for non-overlapping spills.
+    spilled.sort();
+    spilled.dedup();
+    let mut spill_adj: HashMap<Reg, BTreeSet<Reg>> = HashMap::new();
+    let spilled_set: HashSet<Reg> = spilled.iter().copied().collect();
+    for &r in &spilled {
+        let mut set = BTreeSet::new();
+        if let Some(ns) = graph.adj.get(&r) {
+            for n in ns {
+                let nr = graph.resolve(*n);
+                if spilled_set.contains(&nr) {
+                    set.insert(nr);
+                }
+            }
+        }
+        spill_adj.insert(r, set);
+    }
+    let mut spill_order = spilled.clone();
+    spill_order.sort_by(|a, b| {
+        let da = spill_adj.get(a).map(|s| s.len()).unwrap_or(0);
+        let db = spill_adj.get(b).map(|s| s.len()).unwrap_or(0);
+        db.cmp(&da).then_with(|| a.cmp(b))
+    });
+    let mut spill_color: HashMap<Reg, u32> = HashMap::new();
+    for r in spill_order {
+        let mut used: HashSet<u32> = HashSet::new();
+        for n in spill_adj.get(&r).cloned().unwrap_or_default() {
+            if let Some(&c) = spill_color.get(&n) {
+                used.insert(c);
+            }
+        }
+        let mut c = 0u32;
+        while used.contains(&c) {
+            c += 1;
+        }
+        spill_color.insert(r, c);
+    }
+    let spill_slot_count = spill_color
+        .values()
+        .copied()
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(0);
+
+    // Rematerializable representatives do not consume spill slots; they are
+    // recreated at each use by the post-RA rewriter.
+    let mut remat_rep: HashMap<Reg, RematKind> = HashMap::new();
+    for (r, rem) in &remat_all {
+        let rep = graph.resolve(*r);
+        if spilled_set.contains(&rep) || !colors.contains_key(&rep) {
+            // Only if this representative itself is a single-def remat value.
+            if def_count.get(r).copied() == Some(1)
+                && def_count.get(&rep).copied().unwrap_or(1) <= 1
+            {
+                remat_rep.insert(rep, rem.clone());
+            }
+        }
+    }
+
+    if std::env::var_os("DCC_MIR_RA_DEBUG").is_some() {
+        eprintln!("RA-DEBUG fn={} nodes={:?} alias={:?} colors={:?} spilled={:?} spill_color={:?} remat={:?}", mir.name, graph.nodes, graph.alias, colors, spilled, spill_color, remat_rep);
+    }
+    // 7. Map every original vreg to its final location.
+    let mut locs: Vec<AllocLoc> = Vec::with_capacity(mir.vregs.len());
+    for id in 0..mir.vregs.len() as u32 {
+        let r = Reg::Virt(id);
+        let rep = graph.resolve(r);
+        if let Some(p) = colors.get(&rep) {
+            locs.push(AllocLoc::Phys(*p));
+        } else if let Some(rem) = remat_rep.get(&rep) {
+            locs.push(AllocLoc::Remat(rem.clone()));
+        } else if let Some(&slot) = spill_color.get(&rep) {
+            locs.push(AllocLoc::Spill(slot));
+        } else {
+            // Defensive fallback: give a fresh slot.
+            locs.push(AllocLoc::Spill(spill_slot_count));
+        }
+    }
+    // If a fallback slot was needed, recompute count.
+    let mut max_slot = spill_slot_count;
+    for loc in &locs {
+        if let AllocLoc::Spill(s) = loc {
+            max_slot = max_slot.max(s + 1);
+        }
+    }
+
+    // 8. Determine which caller-saved registers carry values across each call
+    // window and therefore need a save before / restore after that window.
+    let mut save_set: BTreeSet<(u32, PhysReg)> = BTreeSet::new();
+    for (&g, set) in &window_vregs {
+        for r in set {
+            let Some(v) = r.virt() else { continue };
+            if let Some(AllocLoc::Phys(p)) = locs.get(v as usize) {
+                if is_caller_saved_phys(*p) {
+                    save_set.insert((g, *p));
+                }
+            }
+        }
+    }
+    let window_saves: Vec<WindowSave> = save_set
+        .into_iter()
+        .map(|(group, reg)| WindowSave { group, reg })
+        .collect();
+
+    if std::env::var_os("DCC_MIR_RA_DEBUG").is_some() {
+        eprintln!("RA-LOCS fn={} locs={:?} window_saves={:?}", mir.name, locs, window_saves);
+    }
+    let spilled_count = locs
+        .iter()
+        .filter(|l| matches!(l, AllocLoc::Spill(_) | AllocLoc::Remat(_)))
+        .count();
+    let remat_count = locs
+        .iter()
+        .filter(|l| matches!(l, AllocLoc::Remat(_)))
+        .count();
+    let mut coalesced = 0usize;
+    for &m in graph.alias.keys() {
+        let _ = m;
+        coalesced += 1;
+    }
+    let stats = AllocStats {
+        vregs: mir.vregs.len(),
+        coalesced_moves: coalesced,
+        spilled: spilled_count,
+        rematerialized: remat_count,
+        spill_slots: max_slot as usize,
+        calls: call_windows.len(),
+    };
+    if std::env::var_os("DCC_MIR_RA_STATS").is_some() {
+        eprintln!(
+            "mir-ra fn={} vregs={} coalesced={} spilled={} remat={} spill_slots={} calls={}",
+            mir.name,
+            stats.vregs,
+            stats.coalesced_moves,
+            stats.spilled,
+            stats.rematerialized,
+            stats.spill_slots,
+            stats.calls
+        );
+    }
+    RegAllocResult {
+        locs,
+        spill_slot_count: max_slot,
+        call_windows,
+        window_saves,
+        live_after: live_after_rec,
+        stats,
+        used_phys,
+    }
+}
