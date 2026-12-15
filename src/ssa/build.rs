@@ -3350,36 +3350,41 @@ pub(crate) fn build_from_func_cond_cfg(f: &FuncDecl) -> Option<Function> {
 }
 
 fn build_from_func_mode(f: &FuncDecl, analysis_only: bool) -> Option<Function> {
-    let probe = build_ssa(f, HashSet::new(), analysis_only)?;
-    let mut addr_taken: HashSet<String> = probe
-        .blocks
-        .values()
-        .flat_map(|bb| bb.insts.iter())
-        .filter_map(|inst| match &inst.kind {
-            InstKind::AddrOf { base } => Some(base.clone()),
-            _ => None,
-        })
-        .collect();
-    // `PreservedDecl` 冻结的声明初始化式从不 lower，它的 `&x` 不在探针 `AddrOf`
-    // 里 —— 只读上面那一份，被它取址的局部就会被当成「没被取过址」而 SSA 化。
-    // 实测 torture `pr115033.c` (`int r = 1; func t = {&r};` 经指针参数间接写 `r`):
-    // 初值被当常量传播，`if (r)` 折叠成恒真直接 `ud2`。复合字面量同理。
-    //
-    // 有事实集时直接读 `FuncFacts.escaped_names`（同一真源、已含 PreservedDecl
-    // `&x`）；`DCC_FACTS_OFF=1` / 测试路径下保持旧的探针补扫。
+    // 取址集合直接从 AST/事实集算，不再先整遍构建「探针 IR」。
+    // 旧实现先 build 一遍只为了收 `InstKind::AddrOf`，有任一取址时再完整 build
+    // 第二遍；严格派发函数两遍都带全量 loop-phi 插入，单 `sqlite3VdbeExec` 就吃掉
+    // ~12 s。`addr_escaped_names` 与 builder 的 `Expr::AddrOf` 同源（AST 穷举），
+    // 事实集再补 `PreservedDecl` 的 `&x`；volatile 标量局部即使源码不写 `&`，
+    // builder 也会发 `AddrOf`，这里按限定符补进同一个集合，布局与旧真实遍一致。
+    let mut addr_taken: HashSet<String> = f
+        .body
+        .as_ref()
+        .map(crate::ast_gvn::addr_escaped_names)
+        .unwrap_or_default();
     if let Some(escaped) = crate::facts::escaped_names_for(f) {
         addr_taken.extend(escaped);
-    } else {
-        for inst in probe.blocks.values().flat_map(|bb| bb.insts.iter()) {
-            if let InstKind::PreservedDecl { var } = &inst.kind {
-                if let Some(init) = &var.init {
-                    addr_taken.extend(crate::ast_gvn::expr_addr_escaped_names(init));
-                }
+    }
+    if let Some(body) = &f.body {
+        let mut names = crate::ssa::ir::OrderedNameSet::new();
+        let mut types = HashMap::new();
+        let mut quals = HashMap::new();
+        let mut regs = HashMap::new();
+        let mut conflict = None;
+        let mut conflicts = Vec::new();
+        collect_local_decls(
+            &body.items,
+            &mut names,
+            &mut types,
+            &mut quals,
+            &mut regs,
+            &mut conflict,
+            &mut conflicts,
+        );
+        for (name, q) in &quals {
+            if q.is_volatile() {
+                addr_taken.insert(name.clone());
             }
         }
-    }
-    if addr_taken.is_empty() {
-        return Some(probe);
     }
     build_ssa(f, addr_taken, analysis_only)
 }

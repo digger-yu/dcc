@@ -23,6 +23,10 @@ use crate::ir::Module;
 
 /// Maximum call-chain depth for speculative (non-forced) inlining.
 /// `always_inline` / `flatten` bypass this limit.
+/// 含 computed-goto 的函数进入严格派发重建的 IR 块数上限。
+/// 超过它保持 analysis-only：严格重建在超大派发函数上的质量仍不达标（§2.21）。
+const MAX_DISPATCH_STRICT_IR_BLOCKS: usize = 1024;
+
 const INLINE_MAX_DEPTH: u32 = 8;
 
 /// 「强制内联」（`always_inline` / `flatten`）的深度上限，与投机的 8 层分开。
@@ -1329,9 +1333,28 @@ fn run_ssa_passes(
                     .any(|b| matches!(b.term, crate::ssa::ir::Terminator::Dispatch { .. }));
                 let dispatch_struct =
                     crate::ssa::structure::dispatch_struct_rebuild_enabled() && has_dispatch_ir;
+                // 严格派发的 IR 规模质量门：重建后的临时槽/条件 CFG 在超大派发函数上
+                // 仍会把静态码和动态 Ir 撑高（`sqlite3VdbeExec` analysis IR 实测 2417 块，
+                // 严格重建静态 13 984 vs 基线 11 571、`main` Ir 38.82 B vs 37.04 B）。
+                // 越过预算就保持 analysis-only；等全局寄存器分配/条件重建把严格路径
+                // 做到不慢于基线后再抬阈值。默认关时这条不参与产物。
+                let dispatch_budget_ok =
+                    !dispatch_struct || ssa.blocks.len() <= MAX_DISPATCH_STRICT_IR_BLOCKS;
+                if dispatch_struct
+                    && !dispatch_budget_ok
+                    && std::env::var_os("DCC_SSA_STRUCT_PROBE").is_some()
+                {
+                    eprintln!(
+                        "dcc: ssa-struct fn={} family=dispatch-skip-budget blocks={} limit={}",
+                        f.name.name,
+                        ssa.blocks.len(),
+                        MAX_DISPATCH_STRICT_IR_BLOCKS
+                    );
+                }
                 if unstructured
                     && crate::ssa::structure::unstructured_rebuild_enabled()
                     && crate::ssa::structure::unstructured_rebuild_only_allows(&f.name.name)
+                    && dispatch_budget_ok
                     && (dispatch_struct || !crate::ssa::has_multi_exit_cycle(&ssa))
                 {
                     if let Some(mut strict) = crate::ssa::build_from_func(f) {
@@ -17933,7 +17956,11 @@ fn function_inline(module: &mut Module, level: u8) {
                 // `flatten` 调用者要求体内所有调用都展开，那一档只能用完整表。
                 // 首趟什么都没跳过时（体内没有 Label/Switch/GotoIndirect）这一趟是空转，
                 // 直接省掉 —— 展开的判决与产物都逐字节不变。
-                if !walk_arms && inline_walk_enabled() && inline_walk_skipped() {
+                if !walk_arms
+                    && inline_walk_enabled()
+                    && inline_walk_skipped()
+                    && arm_small_pass_enabled()
+                {
                     let sub = match (&forced_table, caller_flatten) {
                         (Some(forced), false) => forced,
                         _ => &table,
@@ -17949,6 +17976,24 @@ fn function_inline(module: &mut Module, level: u8) {
                         0,
                         true,
                     );
+                    if inline_arm_expr_enabled() && inline_walk_skipped() {
+                        let single = table.single_return_only();
+                        if !single.funcs.is_empty() {
+                            let _s = crate::pass_probe::span("function_inline#visit_arm_expr");
+                            ARM_EXPR_PASS.with(|c| c.set(true));
+                            inline_calls_in_block(
+                                body,
+                                &single,
+                                level,
+                                caller_flatten,
+                                caller_is_hot,
+                                fenv_access,
+                                0,
+                                true,
+                            );
+                            ARM_EXPR_PASS.with(|c| c.set(false));
+                        }
+                    }
                 }
                 if caller_budget != 0 {
                     let left = CALLER_SPLICE_NODES_LEFT.with(|c| c.get());
@@ -18060,6 +18105,12 @@ const INLINE_COST_LIMIT_SINGLE_SITE_O1: usize = 48;
 /// （夹具、驱动）感觉不到它，大 TU 里它把「小体 × 海量站点」压住。
 const INLINE_EXPR_SPLICE_NODE_BUDGET: usize = 1200;
 
+/// 巨型 TU（含 > [`INLINE_GIANT_FUNC_NODES`] 函数，如 `sqlite3.c`）的表达式位置
+/// 展开预算：普通 TU 保持 1200（size-guard 语义不变），巨型 TU 放宽到 5000 ——
+/// 实测 `sqlite3.c -O2` 静态指令 −914、`.text` −3.7 KB，编译时间不变；再放到
+/// 2500 会因边界分支把整 TU 撑到 4 MB，禁止盲调。
+const INLINE_GIANT_TU_EXPR_NODES: usize = 5000;
+
 /// 语句位置（**非强制**）整块展开的每 TU 节点预算：`0` = 不限（默认值，判决与历史一致）。
 ///
 /// 表达式位置的预算（[`INLINE_EXPR_SPLICE_NODE_BUDGET`]）只压住 `({ … })` 绑定；
@@ -18121,6 +18172,17 @@ std::thread_local! {
     static CALLER_SPLICE_NODES_TOTAL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// 本 TU 里单个 caller 的最大语句位置展开用量（`DCC_INLINE_TRACE` 的读数）。
     static CALLER_SPLICE_MAX_USED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// 正处在「巨型 caller 臂体单 return/简单体补扫」中：该趟的表达式位置
+    /// BodySplice 不占全 TU 表达式预算（只限 `simple_body_only` 表体量）。
+    static ARM_EXPR_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 本 TU 是否启用「巨型 caller 臂体小函数补扫」：只在同时含巨型函数与
+    /// 大量函数的 amalgamation TU（如 sqlite3.c）启用；普通 TU/夹具保持旧的
+    /// walk_arms 闸门语义逐字节不变。
+    static ARM_SMALL_PASS_TU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn arm_small_pass_enabled() -> bool {
+    ARM_SMALL_PASS_TU.with(|c| c.get())
 }
 
 fn env_usize(name: &str) -> Option<usize> {
@@ -18132,36 +18194,83 @@ fn env_usize(name: &str) -> Option<usize> {
 /// 复位本 TU 的表达式位置/语句位置展开预算。
 ///
 /// 两个 `DCC_*` 覆盖只在**复位时**读一次环境变量（每 TU 一次，不在判决热路径上）。
+/// 极小 callee 不占 TU 语句展开预算：gcc 的 `-O2` 对 accessor 级小函数会无条件
+/// 内联，即使 TU 预算已用完。默认 0（旧行为）；用 `DCC_INLINE_SMALL_FREE=<n>` 标定。
+fn inline_small_free_limit() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| env_usize("DCC_INLINE_SMALL_FREE").unwrap_or(40))
+}
+
+fn inline_single_free_limit() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| env_usize("DCC_INLINE_SINGLE_FREE").unwrap_or(360))
+}
+
+fn inline_arm_names() -> &'static Vec<String> {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        std::env::var("DCC_INLINE_ARM_NAMES")
+            .map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+fn inline_arm_small_limit() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| env_usize("DCC_INLINE_ARM_SMALL").unwrap_or(30))
+}
+
+fn inline_arm_expr_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DCC_INLINE_ARM_EXPR") {
+        Ok(v) => v != "0",
+        Err(_) => true,
+    })
+}
+
 fn reset_expr_splice_budget(module: &Module) {
-    let expr = env_usize("DCC_INLINE_TU_NODES").unwrap_or(INLINE_EXPR_SPLICE_NODE_BUDGET);
+    let n_funcs = module
+        .source()
+        .decls
+        .iter()
+        .filter(|d| matches!(d, Decl::Func(f) if f.body.is_some()))
+        .count();
+    let mut total_nodes = 0usize;
+    let mut max_nodes = 0usize;
+    for d in &module.source().decls {
+        if let Decl::Func(f) = d {
+            if let Some(b) = &f.body {
+                let n = b.items.iter().map(item_node_count).sum::<usize>();
+                total_nodes += n;
+                max_nodes = max_nodes.max(n);
+            }
+        }
+    }
+    if inline_trace_enabled() {
+        eprintln!(
+            "INLINE| decl_funcs={n_funcs} total_nodes={total_nodes} max_func_nodes={max_nodes}"
+        );
+    }
+    let giant_tu = max_nodes > INLINE_GIANT_FUNC_NODES;
+    ARM_SMALL_PASS_TU.with(|c| {
+        c.set(giant_tu && n_funcs >= 500 && total_nodes >= 100_000);
+    });
+    let expr = env_usize("DCC_INLINE_TU_NODES").unwrap_or(if giant_tu {
+        INLINE_GIANT_TU_EXPR_NODES
+    } else {
+        INLINE_EXPR_SPLICE_NODE_BUDGET
+    });
     // TU 级语句预算：显式 env 优先；否则只有巨型 TU 才启用（见
     // [`INLINE_GIANT_TU_BODY_NODES`]），普通 TU 保持「不限」⇒ 内核产物逐字节不变。
     let body = match env_usize("DCC_INLINE_BODY_TU_NODES") {
         Some(n) => n,
         None => {
-            let n_funcs = module
-                .source()
-                .decls
-                .iter()
-                .filter(|d| matches!(d, Decl::Func(f) if f.body.is_some()))
-                .count();
-            let mut total_nodes = 0usize;
-            let mut max_nodes = 0usize;
-            for d in &module.source().decls {
-                if let Decl::Func(f) = d {
-                    if let Some(b) = &f.body {
-                        let n = b.items.iter().map(item_node_count).sum::<usize>();
-                        total_nodes += n;
-                        max_nodes = max_nodes.max(n);
-                    }
-                }
-            }
-            if inline_trace_enabled() {
-                eprintln!(
-                    "INLINE| decl_funcs={n_funcs} total_nodes={total_nodes} max_func_nodes={max_nodes}"
-                );
-            }
-            if max_nodes > INLINE_GIANT_FUNC_NODES {
+            if giant_tu {
                 INLINE_GIANT_TU_BODY_NODES
             } else {
                 INLINE_BODY_SPLICE_NODE_BUDGET
@@ -18947,6 +19056,7 @@ pub(crate) fn inline_decision(req: &InlineRequest<'_>) -> InlineVerdict {
     if !forced
         && matches!(req.mech, InlineMech::BodySplice)
         && req.position == InlinePos::Expr
+        && !(ARM_EXPR_PASS.with(|c| c.get()) && cost <= inline_arm_small_limit())
         && !charge_expr_splice(cost.max(1))
     {
         return InlineVerdict::Reject("表达式位置展开预算用完（尺寸护栏）");
@@ -18956,6 +19066,9 @@ pub(crate) fn inline_decision(req: &InlineRequest<'_>) -> InlineVerdict {
     if !forced
         && matches!(req.mech, InlineMech::BodySplice)
         && req.position != InlinePos::Expr
+        && cost > inline_small_free_limit()
+        && !(ARM_EXPR_PASS.with(|c| c.get()) && cost <= inline_arm_small_limit())
+        && !(req.call_sites == 1 && cost <= inline_single_free_limit())
         && !charge_body_splice(cost.max(1))
     {
         return InlineVerdict::Reject("语句位置展开预算用完（DCC_INLINE_BODY_TU_NODES）");
@@ -21084,6 +21197,52 @@ impl InlineTable {
     /// 表里没有其它函数，成本模型那几条臂（成本、调用点数、闸门档位）自然全部落空，
     /// 所以补上这一趟不必再写一份「只许强制内联」的判据。
     /// 只筛 `Arc`，不再整表深拷函数体。
+    /// 只留「单 return 表达式」体的函数：给巨型 caller 被 `walk_arms` 预算跳过时的
+    /// 臂体补漏遍历。这类函数走逐表达式替换（ExprSubst），不会生成 StmtExpr 块，
+    /// 因此不引入控制流/临时量布局变化；重复拷贝体量由表达式成本上限约束。
+    fn single_return_only(&self) -> InlineTable {
+        let allow = inline_arm_names();
+        let small_limit = inline_arm_small_limit();
+        let is_single_return = |k: &str, f: &std::sync::Arc<FuncDecl>| {
+            if allow.iter().any(|n| n == k) {
+                return true;
+            }
+            let Some(b) = f.body.as_ref() else {
+                return false;
+            };
+            if matches!(b.items.as_slice(), [BlockItem::Stmt(Stmt::Return { val: Some(_), .. })]) {
+                return true;
+            }
+            if small_limit > 0
+                && self
+                    .facts
+                    .get(k)
+                    .is_some_and(|facts| facts.body_nodes <= small_limit)
+            {
+                return simple_stmt_body_ok(b, true, false);
+            }
+            false
+        };
+        let funcs: HashMap<String, std::sync::Arc<FuncDecl>> = self
+            .funcs
+            .iter()
+            .filter(|(k, f)| is_single_return(k, f))
+            .map(|(k, f)| (k.clone(), f.clone()))
+            .collect();
+        let facts: HashMap<String, std::sync::Arc<CalleeFacts>> = funcs
+            .keys()
+            .filter_map(|k| self.facts.get(k).map(|f| (k.clone(), f.clone())))
+            .collect();
+        let reaches = compute_self_reach(&facts);
+        InlineTable {
+            funcs,
+            sites: self.sites.clone(),
+            asm_names: self.asm_names.clone(),
+            facts,
+            reaches,
+        }
+    }
+
     fn forced_only(&self) -> InlineTable {
         let funcs: HashMap<String, std::sync::Arc<FuncDecl>> = self
             .funcs

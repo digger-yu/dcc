@@ -326,16 +326,20 @@ pub fn dispatch_targets_enabled() -> bool {
 /// 按 IR 干涉图做的全局分配。现在放行四道闸门（multi-exit×2、块数预算、剩余
 /// switch/同名遮蔽/短路 bail），重建侧走 `rebuild_dispatch_linear`：派发目标
 /// 按已知多路分支逐边安排 phi 拷贝，块间只保留必要标签与落入跳转。
-/// 默认开；`DCC_DISPATCH_STRUCT=0` 退回旧路径做 A/B。
+///
+/// 默认**关**（opt-in，`DCC_DISPATCH_STRUCT=1` 打开）：2026-12-15 在 SQLite
+/// 3.54.1 `sqlite3VdbeExec` 上实测默认开三项全退（编译 38.09 s vs 10.74 s、
+/// 静态 +28.5%、动态 Ir +6.35%、墙钟 +6.8%，§2.20）。在派发重建质量过门
+/// （不慢于 analysis-only 基线）以前只能显式开启做实验。
 pub fn dispatch_struct_rebuild_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("DCC_DISPATCH_STRUCT")
             .map(|v| {
                 let t = v.trim();
-                t.is_empty() || t != "0"
+                t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on")
             })
-            .unwrap_or(true)
+            .unwrap_or(false)
     })
 }
 

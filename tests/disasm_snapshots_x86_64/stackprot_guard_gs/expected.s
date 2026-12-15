@@ -10,12 +10,12 @@ add $0x1,%ebx
 mov %ebx,%eax
 mov $0x3,%r8d
 imul %r8d,%eax
-mov %eax,%eax
 mov -0x8(%r13),%rbx
 mov -0x10(%r13),%r12
 add $0x30,%rsp
 pop %r13
 ret
+<nop padding>
 with_array:
 push %r13
 mov %rsp,%r13
@@ -32,15 +32,12 @@ movslq %ecx,%rcx
 add %rcx,%rax
 push %rax
 mov %r12d,%eax
-mov %ebx,%r8d
-add %r8d,%eax
+add %ebx,%eax
 movsbq %al,%rax
 movsbq %al,%rax
 pop %rcx
 mov %al,(%rcx)
-mov %ebx,%eax
-add $0x1,%eax
-mov %eax,%ebx
+add $0x1,%ebx
 mov %ebx,%eax
 cmp $0x10,%eax
 jge <with_array>
@@ -83,7 +80,6 @@ mov %eax,(%rcx)
 mov -0x28(%r13),%eax
 mov (%r12),%r8d
 add %r8d,%eax
-mov %eax,%eax
 mov -0x8(%r13),%r11
 xor %gs:0x0(%rip),%r11
 je <with_addr>

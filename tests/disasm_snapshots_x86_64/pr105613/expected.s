@@ -169,7 +169,6 @@ test %rax,%rax
 je <main>
 call <main>
 mov $0x0,%eax
-mov %eax,%eax
 mov %r13,%rsp
 pop %r13
 ret

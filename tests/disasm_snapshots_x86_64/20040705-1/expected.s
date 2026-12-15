@@ -11395,7 +11395,6 @@ mov -0x10(%r13),%rdx
 mov (%rdx),%edx
 and $0xff,%rdx
 mov $0x0,%eax
-mov %eax,%eax
 add $0x30,%rsp
 pop %r13
 ret

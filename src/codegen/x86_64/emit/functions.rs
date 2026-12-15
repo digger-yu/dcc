@@ -2347,6 +2347,7 @@ impl Codegen {
                                     self.gen_expr(init, Self::EVAL_BASE);
                                     let init_ty = init.ty();
                                     self.store_int128_value(&v.name.name, &init_ty, true);
+                                } else if self.try_store_local_const(&v.name.name, &v.ty, init) {
                                 } else {
                                     // P2：标量/指针声明初始化直接算进家。
                                     if !self.try_gen_scalar_init_into_home(v, init) {

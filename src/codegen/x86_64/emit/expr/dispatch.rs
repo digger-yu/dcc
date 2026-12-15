@@ -134,8 +134,121 @@ impl Codegen {
     ///   * 指针的 `+=` 要乘元素大小，而这一步看到的是**未缩放**的源码常量
     ///     （`needs_scale` 在 binop 发射时才乘），折叠会少乘 `sizeof(*p)`。
     ///   两者都靠 `ty.is_int()`（外加枚举）挡掉，与宽度无关。
-    fn try_frame_rmw(&mut self, l: &Expr, rhs: &Expr, op: BinOp, dead_here: bool) -> bool {
-        if !dead_here || self.trapv {
+    /// 目标感知选择：把纯整数常量直接 `mov[lq] $imm, disp(%r13)` 写进局部栈槽/spill 槽，
+    /// 省掉先 `mov $imm,%eax` 再 `mov %eax,slot` 的一条中间搬运。只收与本函数局部
+    /// 4/8 字节整型/指针/枚举目标；静态、volatile、atomic、全局、upvar、VLA 一律不走。
+    pub(crate) fn try_store_local_const(&mut self, name: &str, ty: &Type, init: &Expr) -> bool {
+        if !Self::is_integer_type(&init.ty()) || Self::expr_has_side_effects(init) {
+            return false;
+        }
+        if self.is_global_not_local(name)
+            || self.volatile_locals.contains_key(name)
+            || self.upvar_offsets.contains_key(name)
+            || self.vla_offsets.contains_key(name)
+            || crate::ast::type_has_volatile(ty)
+            || matches!(ty, Type::Bool | Type::Atomic(_))
+        {
+            return false;
+        }
+        let sz = ty.size();
+        let ty_ok = matches!(sz, 4 | 8)
+            && (ty.is_int() || matches!(ty, Type::Enum(..)) || matches!(ty, Type::Ptr(_)));
+        if !ty_ok {
+            return false;
+        }
+        let Ok(v) = const_eval::eval(init) else {
+            return false;
+        };
+        if matches!(ty, Type::Ptr(_)) && v != 0 {
+            return false;
+        }
+        let off = match self.home_for(name) {
+            crate::location::Location::Stack(o) => o,
+            crate::location::Location::Spill(slot) => self.frame_layout.spill_off(slot),
+            _ => return false,
+        };
+        let (imm, is64) = if sz == 8 {
+            let v64 = v as i64;
+            if v64 < i32::MIN as i64 || v64 > i32::MAX as i64 {
+                return false;
+            }
+            (v64 as i32, true)
+        } else {
+            ((v as u32) as i32, false)
+        };
+        use crate::codegen::x86_64::emit::gas::mem_disp as gas_mem_disp;
+        let disp8 = (-128..=127).contains(&off);
+        // C7 /0 id: mov r/m32, imm32 / (REX.W) mov r/m64, imm32(sign-ext)。
+        // base r13 需要 SIB（rm=4 + SIB 0x25，REX.B=1）；disp8/disp32 按偏移收敛。
+        let rex = if is64 { 0x49u8 } else { 0x41u8 };
+        let modrm_base = if disp8 { 0x40u8 } else { 0x80u8 };
+        let modrm = modrm_base | 0x04;
+        let mut bytes = vec![rex, 0xC7, modrm, 0x25];
+        if disp8 {
+            bytes.push(off as i8 as u8);
+        } else {
+            bytes.extend_from_slice(&(off as i32).to_le_bytes());
+        }
+        bytes.extend_from_slice(&imm.to_le_bytes());
+        let mnem = if is64 { "movq" } else { "movl" };
+        let gas = format!("{mnem} ${imm}, {}", gas_mem_disp(13, off));
+        self.emit_insn(&Insn::raw_with_gas(&bytes, &gas));
+        true
+    }
+
+    /// 目标感知选择：`*p = 0` / `s.f = 0` / `a[i] = 0` 这类非具名左值（死值语句）
+    /// 直接发 `mov[bwlq] $imm, (%rax)`，省掉先把常量搬进结果寄存器再存内存。
+    /// 只收纯整型/指针常量与 1/2/4/8 字节标量；volatile/atomic/bool/位域/带段限定
+    /// 一律退回通用路径。右值无副作用，故「先算左值地址再写常量」不改变求值序。
+    pub(crate) fn try_store_lvalue_const(&mut self, lv: &Expr, lty: &Type, r: &Expr) -> bool {
+        if !Self::is_integer_type(&r.ty()) || Self::expr_has_side_effects(r) {
+            return false;
+        }
+        if crate::ast::type_has_volatile(lty)
+            || matches!(lty, Type::Bool | Type::Atomic(_))
+            || Self::expr_bitfield_width(lv).is_some()
+            || self.lvalue_seg_prefix(lv).is_some()
+        {
+            return false;
+        }
+        let sz = lty.size();
+        let ty_ok = matches!(sz, 1 | 2 | 4 | 8)
+            && (lty.is_int() || matches!(lty, Type::Enum(..)) || matches!(lty, Type::Ptr(_)));
+        if !ty_ok {
+            return false;
+        }
+        let Ok(v) = const_eval::eval(r) else {
+            return false;
+        };
+        if matches!(lty, Type::Ptr(_)) && v != 0 {
+            return false;
+        }
+        let masked = Self::mask_imm_to_type(v, lty);
+        // B64 的 `C7 /0 id` 把 imm32 符号扩展；值必须正好落在 i32 内。
+        if sz == 8 && (masked < i32::MIN as i128 || masked > i32::MAX as i128) {
+            return false;
+        }
+        let imm: i64 = if sz == 8 {
+            masked as i64
+        } else {
+            // 窄宽度按低 sz*8 位写；gas 文本保留有符号/无符号解释不影响字节。
+            (masked as i64) & ((1i64 << (sz * 8)) - 1)
+        };
+        let width = match sz {
+            1 => crate::codegen::shared::asm_operand::Width::B8,
+            2 => crate::codegen::shared::asm_operand::Width::B16,
+            4 => crate::codegen::shared::asm_operand::Width::B32,
+            _ => crate::codegen::shared::asm_operand::Width::B64,
+        };
+        if !self.gen_lvalue_addr(lv, 0) {
+            return false;
+        }
+        self.emit_insn(&Insn::store_imm_mem(width, 0, 0, imm));
+        true
+    }
+
+    fn try_frame_rmw(&mut self, l: &Expr, rhs: &Expr, op: BinOp, dst: u8, dead_here: bool) -> bool {
+        if self.trapv {
             return false;
         }
         let alu = match op {
@@ -149,15 +262,9 @@ impl Codegen {
         let Expr::Ident { name, .. } = l else {
             return false;
         };
-        let Expr::Int { v, .. } = rhs else {
-            return false;
-        };
-        let imm = match i32::try_from(*v) {
-            Ok(v) => v,
-            Err(_) => return false,
-        };
-        // 目标必须是具名局部变量，且真的住在帧槽（不是寄存器家）。排除
-        // volatile / atomic / upvar / VLA / 全局：这些各有自己的交付契约。
+        // 目标必须是具名局部变量。收帧槽 / spill 槽 / GP 寄存器家：结果死值时直接
+        // 原地 ALU；结果活值时再按声明宽度从目标读回 dst（目标家恰是 dst 时零搬运）。
+        // volatile / atomic / upvar / VLA / 全局排除。
         if self.is_global_not_local(&name.name)
             || self.volatile_locals.contains_key(name.name.as_str())
             || self.upvar_offsets.contains_key(name.name.as_str())
@@ -179,25 +286,136 @@ impl Codegen {
             8 if super::frame_rmw64() => Width::B64,
             _ => return false,
         };
-        let off = match self.home_for(&name.name) {
-            crate::location::Location::Stack(o) => o,
+        let use_32bit = matches!(width, Width::B32);
+        #[derive(Clone, Copy)]
+        enum Target {
+            Reg(u8),
+            Mem(i64),
+        }
+        let target = match self.home_for(&name.name) {
+            crate::location::Location::Reg(r)
+                if r.bank == crate::location::RegBank::Gp && r.n != 13 =>
+            {
+                Target::Reg(r.n)
+            },
+            crate::location::Location::Stack(o) => Target::Mem(o),
+            crate::location::Location::Spill(slot) => {
+                Target::Mem(self.frame_layout.spill_off(slot))
+            },
             _ => return false,
         };
-        if std::env::var_os("DCC_RMW_TRACE").is_some() {
-            eprintln!("[rmw] var={} width={:?} off={}", name.name, width, off);
+        enum Src {
+            Imm(i64),
+            Reg(u8),
+            Mem(i64, String),
         }
-        let insn = Insn::new(
-            X86_64Opcode::AluRm {
-                op: alu,
-                width,
-                dst: OpcodeOperand::Mem(crate::codegen::x86_64::opcode::MemOperand::bp_disp(
-                    13, off as i32,
-                )),
-                src: OpcodeOperand::Imm(imm as i64),
+        let rhs_src = match rhs {
+            Expr::Int { v, .. } => match i32::try_from(*v) {
+                Ok(v) => Src::Imm(v as i64),
+                Err(_) => return false,
             },
-            &[],
-        );
-        self.emit_insn(&insn);
+            Expr::Ident {
+                name: rname,
+                ty: rty,
+                ..
+            } => {
+                let simple_ty = matches!(
+                    rty,
+                    Type::Int
+                        | Type::UInt
+                        | Type::Long
+                        | Type::ULong
+                        | Type::LongLong
+                        | Type::ULongLong
+                );
+                if !simple_ty
+                    || rty.size() != sz
+                    || crate::ast::type_has_volatile(rty)
+                    || self.is_global_not_local(&rname.name)
+                    || self.volatile_locals.contains_key(rname.name.as_str())
+                    || self.upvar_offsets.contains_key(rname.name.as_str())
+                    || self.vla_offsets.contains_key(rname.name.as_str())
+                {
+                    return false;
+                }
+                let stored_ty_ok = self
+                    .homes
+                    .get(rname.name.as_str())
+                    .map(|(_, t)| t)
+                    .or_else(|| self.var_map.get(rname.name.as_str()).map(|(_, t)| t))
+                    .is_some_and(|t| t == rty);
+                if !stored_ty_ok {
+                    return false;
+                }
+                match self.home_for(&rname.name) {
+                    crate::location::Location::Reg(r)
+                        if r.bank == crate::location::RegBank::Gp && r.n != 13 =>
+                    {
+                        Src::Reg(r.n)
+                    },
+                    crate::location::Location::Stack(o) => Src::Mem(o, rname.name.to_string()),
+                    crate::location::Location::Spill(slot) => {
+                        Src::Mem(self.frame_layout.spill_off(slot), rname.name.to_string())
+                    },
+                    _ => return false,
+                }
+            },
+            _ => return false,
+        };
+        let is_signed = Self::is_signed_int(&ty);
+        match (target, rhs_src) {
+            (Target::Reg(tr), Src::Imm(imm)) => {
+                let insn = Insn::new(
+                    X86_64Opcode::AluRm {
+                        op: alu,
+                        width,
+                        dst: OpcodeOperand::Reg(tr, width),
+                        src: OpcodeOperand::Imm(imm),
+                    },
+                    &[],
+                );
+                self.emit_insn(&insn);
+            },
+            (Target::Reg(tr), Src::Reg(sr)) => {
+                self.binop(op, tr, sr, is_signed, &ty, &ty);
+            },
+            (Target::Reg(tr), Src::Mem(off, _)) => {
+                self.binop_mem(op, tr, off, use_32bit);
+            },
+            (Target::Mem(off), Src::Imm(imm)) => {
+                let insn = Insn::new(
+                    X86_64Opcode::AluRm {
+                        op: alu,
+                        width,
+                        dst: OpcodeOperand::Mem(
+                            crate::codegen::x86_64::opcode::MemOperand::bp_disp(13, off as i32),
+                        ),
+                        src: OpcodeOperand::Imm(imm),
+                    },
+                    &[],
+                );
+                self.emit_insn(&insn);
+            },
+            (Target::Mem(off), Src::Reg(sr)) => {
+                self.binop_reg_to_mem(op, sr, off, use_32bit);
+            },
+            (Target::Mem(off), Src::Mem(_, rname)) => {
+                // 两个帧内存操作数不能直接同条 ALU：先把右值载进 dst，再对目标槽 ALU。
+                // dst 是本次赋值的落点（结果死值时也只是求值寄存器），不参与左值寻址。
+                self.mov_from_stack(dst, &rname);
+                self.binop_reg_to_mem(op, dst, off, use_32bit);
+            },
+            _ => return false,
+        }
+        if !dead_here {
+            let result_in_dst = matches!(target, Target::Reg(tr) if tr == dst);
+            if !result_in_dst {
+                self.mov_from_stack(dst, &name.name);
+            }
+        }
+        if std::env::var_os("DCC_RMW_TRACE").is_some() {
+            eprintln!("[rmw] var={} width={:?} dead={}", name.name, width, dead_here);
+        }
         true
     }
 
@@ -1001,6 +1219,92 @@ impl Codegen {
                         }
                     }
                 }
+                // 目标感知指令选择：右操作数是简单整型局部变量时，不必先
+                // `gen_expr_decay(r, stage)` 搬进暂存寄存器再 `add stage, dst`；
+                // 直接让 ALU 读它的寄存器/帧槽（`add -off(%r13), %dst`）。
+                // 条件严格对齐通用路径：同一宽度（4/8）、非位域、非指针缩放、
+                // 非 volatile/全局/upvar，int32 关闭时 4 字节只放无符号（否则通用
+                // 路径走 64 位 + movsxd，内存源会少符号扩展）。
+                let fast_cmp = matches!(
+                    *op,
+                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::EqEq | BinOp::Ne
+                );
+                let both_int = Self::is_integer_type(&l.ty()) && Self::is_integer_type(&r.ty());
+                let both_ptr = matches!(l.ty(), Type::Ptr(_)) && matches!(r.ty(), Type::Ptr(_));
+                if (fast_cmp
+                    || matches!(*op, BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor))
+                    && (both_int || (fast_cmp && both_ptr))
+                    && Self::expr_bitfield_width(l).is_none()
+                    && Self::expr_bitfield_width(r).is_none()
+                    && (fast_cmp || (scale == 1 && !is_ptr_sub))
+                    && matches!(l.ty().size(), 4 | 8)
+                    && l.ty().size() == r.ty().size()
+                    && (fast_cmp || e.ty().size() == l.ty().size())
+                    && (fast_cmp || l.ty().size() != 4 || super::int32_model() || !is_signed)
+                {
+                    if let Expr::Ident { name, ty, .. } = r.as_ref() {
+                        let simple_ty = matches!(
+                            ty,
+                            Type::Int
+                                | Type::UInt
+                                | Type::Long
+                                | Type::ULong
+                                | Type::LongLong
+                                | Type::ULongLong
+                        ) || (fast_cmp && matches!(ty, Type::Ptr(_)));
+                        let local = !self.is_global_not_local(&name.name)
+                            && !(self.current_func_is_nested
+                                && self.upvar_offsets.contains_key(name.name.as_str()))
+                            && !self.volatile_locals.contains_key(name.name.as_str())
+                            && (self.homes.contains_key(name.name.as_str())
+                                || self.var_map.contains_key(name.name.as_str()));
+                        let stored_ty_ok = self
+                            .homes
+                            .get(name.name.as_str())
+                            .map(|(_, t)| t)
+                            .or_else(|| self.var_map.get(name.name.as_str()).map(|(_, t)| t))
+                            .is_some_and(|t| t == ty);
+                        if simple_ty && local && stored_ty_ok {
+                            let loc = self.home_for(&name.name);
+                            let action = match loc {
+                                crate::location::Location::Reg(r)
+                                    if r.bank == crate::location::RegBank::Gp
+                                        && r.n != 13
+                                        && r.n != dst =>
+                                {
+                                    Some((true, r.n as i64))
+                                },
+                                crate::location::Location::Stack(off) => Some((false, off)),
+                                crate::location::Location::Spill(slot) => {
+                                    Some((false, self.frame_layout.spill_off(slot)))
+                                },
+                                _ => None,
+                            };
+                            if let Some((is_reg, v)) = action {
+                                let use_32bit = if fast_cmp {
+                                    l.ty().size() <= 4
+                                } else {
+                                    l.ty().size() <= 4 && (!is_signed || super::int32_model())
+                                };
+                                self.gen_expr_decay(l, dst);
+                                if fast_cmp {
+                                    self.cmp_flags_granted = hand_off;
+                                    if is_reg {
+                                        self.binop(*op, dst, v as u8, is_signed, &l.ty(), &r.ty());
+                                    } else {
+                                        self.cmp_mem(*op, dst, v, is_signed, use_32bit);
+                                    }
+                                    self.cmp_flags_granted = false;
+                                } else if is_reg {
+                                    self.binop(*op, dst, v as u8, is_signed, &l.ty(), &r.ty());
+                                } else {
+                                    self.binop_mem(*op, dst, v, use_32bit);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
                 // 统一路径: 被调用者保存寄存器优先, 帧临时槽后备.
                 // 使用 gen_expr_decay: 数组标识符在运算中衰减为指针
                 // binop 临时槽（新几何）:
@@ -1447,7 +1751,7 @@ impl Codegen {
                         // 只收「目标是具名局部整型 + RHS 是整型常量 + op 是
                         // add/sub/and/or/xor」这一窄形；其余一律走原路径。
                         // 宽度由变量尺寸定：4 → B32（`DCC_INT32_RMW`），8 → B64（`DCC_RMW64`）。
-                        if self.try_frame_rmw(l, compound_rhs, binop_op, dead_here) {
+                        if self.try_frame_rmw(l, compound_rhs, binop_op, dst, dead_here) {
                             return;
                         }
                     }
@@ -1623,6 +1927,15 @@ impl Codegen {
                                 }
                             }
                         }
+                    }
+                }
+                if dead_here {
+                    if let Expr::Ident { name, ty: l_ty, .. } = lv {
+                        if self.try_store_local_const(&name.name, l_ty, r) {
+                            return;
+                        }
+                    } else if self.try_store_lvalue_const(lv, &assign_l_ty, r) {
+                        return;
                     }
                 }
                 if let Expr::Ident { name, ty: l_ty, .. } = lv {
@@ -4219,6 +4532,7 @@ impl Codegen {
                                         self.emit_scalar_to_xmm0_if_needed(init, &v.ty);
                                     }
                                     self.gen_float_store(&v.name.name, &v.ty);
+                                } else if self.try_store_local_const(&v.name.name, &v.ty, init) {
                                 } else {
                                     self.gen_expr(init, Self::EVAL_BASE);
                                     // D332: 同一判据的第三份拷贝 (见 functions.rs 那处),

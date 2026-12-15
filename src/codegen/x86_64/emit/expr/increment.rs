@@ -40,8 +40,16 @@ impl super::super::super::Codegen {
     ///
     /// 指针的 step 在调用方已按元素大小缩放；`volatile`/`atomic`/`upvar`/`VLA`/
     /// 全局/聚合一律不收（各有自己的交付契约）。
-    fn try_frame_incdec(&mut self, name: &str, ty: &Type, is_inc: bool, dead: bool) -> bool {
-        if !dead || self.trapv || !incdec_rmw_enabled() {
+    fn try_frame_incdec(
+        &mut self,
+        name: &str,
+        ty: &Type,
+        is_inc: bool,
+        dst: u8,
+        is_pre: bool,
+        dead: bool,
+    ) -> bool {
+        if self.trapv || !incdec_rmw_enabled() {
             return false;
         }
         if !(ty.is_int() || ty.is_ptr() || matches!(ty, Type::Enum(..))) {
@@ -75,36 +83,46 @@ impl super::super::super::Codegen {
         let width = if sz == 4 { Width::B32 } else { Width::B64 };
         let alu = if is_inc { AluOp::Add } else { AluOp::Sub };
         let imm = step;
-        let dst = match self.home_for(name) {
+        // 结果仍活时，`dst` 是交付旧值/新值的目标寄存器；与寄存器家重合时
+        // 先读旧值会把它覆盖，保守退回既有路径。
+        let home = self.home_for(name);
+        let (is_reg, reg_n, mem_off) = match home {
             crate::location::Location::Reg(r) if r.bank == crate::location::RegBank::Gp => {
-                OpcodeOperand::Reg(r.n, width)
+                (true, r.n, 0)
             },
-            crate::location::Location::Stack(off) => OpcodeOperand::Mem(
-                crate::codegen::x86_64::opcode::MemOperand::bp_disp(13, off as i32),
-            ),
-            crate::location::Location::Spill(slot) => {
-                let off = self.frame_layout.spill_off(slot);
-                OpcodeOperand::Mem(crate::codegen::x86_64::opcode::MemOperand::bp_disp(
-                    13, off as i32,
-                ))
-            },
+            crate::location::Location::Stack(off) => (false, 0, off),
+            crate::location::Location::Spill(slot) => (false, 0, self.frame_layout.spill_off(slot)),
             _ => return false,
         };
-        if let OpcodeOperand::Mem(m) = &dst {
-            if m.index.is_some() || m.seg.is_some() {
-                return false;
-            }
+        if !dead && is_reg && dst == reg_n {
+            return false;
+        }
+        let target = if is_reg {
+            OpcodeOperand::Reg(reg_n, width)
+        } else {
+            OpcodeOperand::Mem(crate::codegen::x86_64::opcode::MemOperand::bp_disp(
+                13,
+                mem_off as i32,
+            ))
+        };
+        // 后缀结果活：先把旧值按声明宽度读进 dst，再原地更新；前缀结果活：先原地
+        // 更新，再按声明宽度读回新值（4 字节的符号/零扩展与截断仍走同一读入口）。
+        if !dead && !is_pre {
+            self.mov_from_stack(dst, name);
         }
         let insn = Insn::new(
             X86_64Opcode::AluRm {
                 op: alu,
                 width,
-                dst,
+                dst: target,
                 src: OpcodeOperand::Imm(imm),
             },
             &[],
         );
         self.emit_insn(&insn);
+        if !dead && is_pre {
+            self.mov_from_stack(dst, name);
+        }
         true
     }
 
@@ -358,7 +376,7 @@ impl super::super::super::Codegen {
                 //
                 // 只认 8 字节：4 字节及以下的值在家里的规范形态要求写回时按声明宽度
                 // 截断（`mov_to_stack` 的那一步），直接 add 会让家里的高位溢出。
-                if self.try_frame_incdec(&name.name, &inner_ty, is_inc, dead) {
+                if self.try_frame_incdec(&name.name, &inner_ty, is_inc, dst, is_pre, dead) {
                     return;
                 }
                 if inner_ty.size() == 8 {
@@ -392,7 +410,7 @@ impl super::super::super::Codegen {
                 // 栈槽（或 spill 槽）：坐标走单一读入口 `stack_home_off`，而不是 `var_offset`。
                 // 两者对「没有家的名字」完全同值（`home_for` 回退就是 `var_offset`），所以
                 // 本行不是行为变更；区别只在于 `Spill` 家现在能被正确翻译。
-                if self.try_frame_incdec(&name.name, &inner_ty, is_inc, dead) {
+                if self.try_frame_incdec(&name.name, &inner_ty, is_inc, dst, is_pre, dead) {
                     return;
                 }
                 let off = self.stack_home_off(&name.name);
@@ -581,6 +599,49 @@ impl super::super::super::Codegen {
             // 段前缀：不只看 `*p`，`p[i]++` / `q->a++` / `a[i].f++` 同样要带 ——
             // 基址链下潜取，单一入口见 `lvalue_seg_prefix`。
             let seg_prefix = self.lvalue_seg_prefix(lv);
+            // 目标感知选择：4/8 字节整型/指针/枚举、结果仍活、无段前缀/trapv 的
+            // 内存 lvalue 不展开「push 地址/旧值 → 读改写 → pop 两次 → 写回」，
+            // 直接把地址留在 rax，先/后按声明宽度读值，对 `[rax]` 做一次 ALU
+            // 读改写（`add[lq] $step, (%rax)`）。后缀在加载旧值后才更新，`dst`
+            // 不能是 rax（否则旧值加载会把地址冲掉）。
+            let fast_mem_rmw = !self.trapv
+                && seg_prefix.is_none()
+                && matches!(mem_sz, 4 | 8)
+                && (inner_ty.is_int() || inner_ty.is_ptr() || matches!(inner_ty, Type::Enum(..)))
+                && !matches!(inner_ty, Type::Bool | Type::Atomic(_))
+                && !crate::ast::type_has_volatile(&inner_ty)
+                && !crate::ast::type_has_volatile(&lv.ty())
+                && (-128..=127).contains(&step)
+                && (dead || is_pre || dst != 0);
+            if fast_mem_rmw {
+                if !self.gen_lvalue_addr(lv, Self::EVAL_BASE) {
+                    return;
+                }
+                if !dead && !is_pre {
+                    self.emit_load_mem_typed_at_disp(mem_sz, &inner_ty, 0, 0, dst);
+                }
+                let width = if mem_sz == 4 { Width::B32 } else { Width::B64 };
+                let alu = if is_inc { AluOp::Add } else { AluOp::Sub };
+                let mem = OpcodeOperand::Mem(crate::codegen::x86_64::opcode::MemOperand {
+                    disp: 0,
+                    base: Some(0),
+                    index: None,
+                    seg: None,
+                });
+                self.emit_insn(&Insn::new(
+                    X86_64Opcode::AluRm {
+                        op: alu,
+                        width,
+                        dst: mem,
+                        src: OpcodeOperand::Imm(step),
+                    },
+                    &[],
+                ));
+                if !dead && is_pre {
+                    self.emit_load_mem_typed_at_disp(mem_sz, &inner_ty, 0, 0, dst);
+                }
+                return;
+            }
             if !self.gen_lvalue_addr(lv, Self::EVAL_BASE) {
                 return;
             }

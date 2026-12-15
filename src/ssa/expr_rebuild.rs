@@ -347,10 +347,28 @@ fn fold_direct_named_access(addr: &Expr, want_ty: &Type, volatile: bool) -> Opti
     let Expr::AddrOf { e, .. } = addr else {
         return None;
     };
-    match **e {
-        Expr::Ident { ty: ref idty, .. } if *idty == *want_ty => Some((**e).clone()),
-        _ => None,
+    let lvalue = matches!(
+        **e,
+        Expr::Ident { .. } | Expr::Member { .. } | Expr::Index { .. } | Expr::Deref { .. }
+    );
+    if lvalue && e.ty() == *want_ty {
+        Some((**e).clone())
+    } else {
+        None
     }
+}
+
+/// `arr` 若由内联的地址临时值变成 `&(数组左值)`，摘掉这层 `&` 交给 `Expr::Index`
+/// 直接按数组退化/元素步长发射。`MemberAddr` 的 dest 类型是 `Ptr(字段类型)`，对
+/// 数组成员字段而言 `Ptr(Array)` 与 `IndexLoad` 期望的 `Ptr(elem)` 步长不同；只有
+/// 明确是数组左值时改写成 `Index{arr: 数组左值}` 才语义一致。
+fn array_index_base(e: Expr) -> Expr {
+    if let Expr::AddrOf { e: inner, .. } = &e {
+        if matches!(inner.ty(), Type::Array(_, _)) {
+            return (**inner).clone();
+        }
+    }
+    e
 }
 
 /// `InstKind::AddrOf` 重建 `&base` 的指针类型。
@@ -560,7 +578,7 @@ pub(super) fn inst_to_expr_resolved(
             }
         },
         InstKind::IndexLoad { arr, idx, ty, .. } => Expr::Index {
-            arr: Box::new(resolve_operand(arr, &fake_env, subst, func)),
+            arr: Box::new(array_index_base(resolve_operand(arr, &fake_env, subst, func))),
             idx: Box::new(resolve_operand(idx, &fake_env, subst, func)),
             span: sp.clone(),
             ty: ty.clone(),
@@ -568,7 +586,7 @@ pub(super) fn inst_to_expr_resolved(
         InstKind::IndexAddr { arr, idx, ty } => Expr::AddrOf {
             // 下标取址: 装回 `&arr[idx]`，由 codegen 的 AddrOf(Index) 分支算步长。
             e: Box::new(Expr::Index {
-                arr: Box::new(resolve_operand(arr, &fake_env, subst, func)),
+                arr: Box::new(array_index_base(resolve_operand(arr, &fake_env, subst, func))),
                 idx: Box::new(resolve_operand(idx, &fake_env, subst, func)),
                 span: sp.clone(),
                 ty: ty.clone(),
@@ -581,7 +599,7 @@ pub(super) fn inst_to_expr_resolved(
         } => Expr::Assign {
             op: BinOp::Add,
             l: Box::new(Expr::Index {
-                arr: Box::new(resolve_operand(arr, &fake_env, subst, func)),
+                arr: Box::new(array_index_base(resolve_operand(arr, &fake_env, subst, func))),
                 idx: Box::new(resolve_operand(idx, &fake_env, subst, func)),
                 span: sp.clone(),
                 ty: ty.clone(),

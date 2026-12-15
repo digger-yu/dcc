@@ -122,6 +122,12 @@ pub(crate) struct PeepLast {
     /// 覆盖的是**下一条指令的 ModRM 字节**（实测链式全局赋值 `d = b = 1;` 间歇 SEGV，
     /// 且 exe 字节确定、跑不跑得起取决于运行环境继承的寄存器值）。
     carries_reloc: bool,
+    /// 这条指令之后，该寄存器低 32 位就是值、高 32 位确定为 0（32 位写自动零
+    /// 扩展，或 movzx 到 64 位）。下一条同号 `mov r32,r32` 因此是纯冗余。
+    /// 只认「整条写该号」的显式形态，不猜调用返回等 ABI 边界。
+    zero_ext_dst: Option<u8>,
+    /// `mov disp(%r13), reg` / `mov reg, disp(%r13)` 的 (写槽?, 偏移, 号, 32 位?)。
+    slot_rw: Option<(bool, i64, u8, bool)>,
 }
 
 /// 「最后一条已发字节就是这条无条件跳转」的记录（`jmp L; L:` 的删除依据）。
@@ -460,6 +466,124 @@ impl Codegen {
             };
         }
         PeepKind::Other
+    }
+
+    /// 指令把 `dst` 低 32 位写成值且高 32 位清零（x86-64 32 位写的硬件语义）。
+    fn peep_zero_ext_dst(insn: &crate::codegen::x86_64::insn::Insn) -> Option<u8> {
+        use crate::codegen::shared::asm_operand::Width;
+        use crate::codegen::x86_64::opcode::{AluOp, Operand as O, X86_64Opcode};
+        match &insn.op {
+            X86_64Opcode::MovRm {
+                width: Width::B32,
+                dst: O::Reg(d, _),
+                ..
+            } => Some(*d),
+            X86_64Opcode::MovExt {
+                sign: false,
+                to: Width::B64 | Width::B32,
+                dst: O::Reg(d, _),
+                ..
+            } => Some(*d),
+            X86_64Opcode::AluRm {
+                op,
+                width: Width::B32,
+                dst: O::Reg(d, _),
+                ..
+            } if !matches!(op, AluOp::Cmp | AluOp::Test) => Some(*d),
+            X86_64Opcode::ImulRm {
+                width: Width::B32,
+                dst: O::Reg(d, _),
+                ..
+            } => Some(*d),
+            X86_64Opcode::Shift {
+                op: _,
+                width: Width::B32,
+                dst: O::Reg(d, _),
+                ..
+            } => Some(*d),
+            X86_64Opcode::Raw { bytes, .. } => {
+                // mov r32, imm32: B8+r id（5 字节）与 REX.B 形（6 字节）。
+                if bytes.len() == 5 && (0xB8..=0xBF).contains(&bytes[0]) {
+                    return Some(bytes[0] - 0xB8);
+                }
+                if bytes.len() == 6 && bytes[0] == 0x41 && (0xB8..=0xBF).contains(&bytes[1]) {
+                    return Some(8 + (bytes[1] - 0xB8));
+                }
+                // 32 位 reg←reg 搬运（无 REX.W）：与 classify_peep 同一解码。
+                let (opc, rex, mi): (u8, u8, usize) = match bytes.len() {
+                    2 => (bytes[0], 0, 1),
+                    3 if (bytes[0] & 0xF0) == 0x40 && (bytes[0] & 0x08) == 0 => {
+                        (bytes[1], bytes[0], 2)
+                    },
+                    _ => (0, 0, 0),
+                };
+                if (opc == 0x8B || opc == 0x89) && mi != 0 && (bytes[mi] & 0xC0) == 0xC0 {
+                    let reg = ((rex & 4) << 1) | ((bytes[mi] >> 3) & 7);
+                    let rm = ((rex & 1) << 3) | (bytes[mi] & 7);
+                    return Some(if opc == 0x8B { reg } else { rm });
+                }
+                // Raw movzBL/movzWL 形态（0F B6/B7）：写 32/64 目的都清零高 32 位。
+                if bytes.len() >= 3 && bytes[0] == 0x0F && matches!(bytes[1], 0xB6 | 0xB7) {
+                    return Some((bytes[2] >> 3) & 7);
+                }
+                if bytes.len() >= 4
+                    && (bytes[0] & 0xF0) == 0x40
+                    && bytes[1] == 0x0F
+                    && matches!(bytes[2], 0xB6 | 0xB7)
+                {
+                    let reg = ((bytes[0] & 4) << 1) | ((bytes[3] >> 3) & 7);
+                    return Some(reg);
+                }
+                // Raw 32 位 ALU（无 REX.W）：01/29/21/09/31 的 dst 在 r/m 字段，
+                // mod=11 时写入目的并清零高 32 位。
+                if !bytes.is_empty() {
+                    let (rex, opc, modrm, ok) = match bytes.len() {
+                        2 => (0u8, bytes[0], bytes[1], true),
+                        3 if (bytes[0] & 0xF0) == 0x40 => (bytes[0], bytes[1], bytes[2], true),
+                        _ => (0, 0, 0, false),
+                    };
+                    if ok
+                        && (rex & 0x08) == 0
+                        && matches!(opc, 0x01 | 0x29 | 0x21 | 0x09 | 0x31)
+                        && (modrm & 0xC0) == 0xC0
+                    {
+                        let rm = ((rex & 1) << 3) | (modrm & 7);
+                        return Some(rm);
+                    }
+                }
+                None
+            },
+            _ => None,
+        }
+    }
+
+    /// `mov disp(%r13), reg32/64` 或 `mov reg32/64, disp(%r13)`：
+    /// 返回 (是写槽, 槽偏移, 寄存器号, 是否 32 位)。
+    fn peep_slot_rw(insn: &crate::codegen::x86_64::insn::Insn) -> Option<(bool, i64, u8, bool)> {
+        use crate::codegen::shared::asm_operand::Width;
+        use crate::codegen::x86_64::opcode::{Operand as O, X86_64Opcode};
+        let X86_64Opcode::MovRm {
+            width,
+            dst,
+            src,
+            rip_relative: false,
+        } = &insn.op
+        else {
+            return None;
+        };
+        let is32 = match width {
+            Width::B32 => true,
+            Width::B64 => false,
+            _ => return None,
+        };
+        let mem_ok = |m: &crate::codegen::x86_64::opcode::MemOperand| {
+            m.base == Some(13) && m.index.is_none() && m.seg.is_none()
+        };
+        match (dst, src) {
+            (O::Reg(d, _), O::Mem(m)) if mem_ok(m) => Some((false, m.disp as i64, *d, is32)),
+            (O::Mem(m), O::Reg(s, _)) if mem_ok(m) => Some((true, m.disp as i64, *s, is32)),
+            _ => None,
+        }
     }
 
     /// 当前指令是否被上一条完全控制（可以整条不发）。
@@ -1345,6 +1469,8 @@ impl Codegen {
                         idempotent: idem,
                         repeat_safe,
                         carries_reloc: false,
+                        zero_ext_dst: Self::peep_zero_ext_dst(insn),
+                        slot_rw: Self::peep_slot_rw(insn),
                     });
                     return true;
                 }
@@ -1410,7 +1536,14 @@ impl Codegen {
                     self.code.truncate(pc as usize);
                     self.insn_records.pop();
                     self.eval_holding = None;
-                    self.peep_last = None;
+                    // 回删掉的那条后面没有别的字节；它前面那条（peep_prev）此时正好
+                    // 重新成为最后一条已发指令。恢复它，否则紧邻的 store→load 等
+                    // 相邻规则会被白白打断（sqlite 里 ~1.5k 对就是这样漏掉的）。
+                    let restored = self
+                        .peep_prev
+                        .take()
+                        .filter(|p| p.pc + p.bytes.len() as u64 == pc);
+                    self.peep_last = restored;
                     self.peep_prev = None;
                     if std::env::var_os("DCC_PEEP_TRACE").is_some() {
                         eprintln!("[peep] drop dead mov-imm @{pc:x}");
@@ -1420,12 +1553,32 @@ impl Codegen {
                 // 若上一条已经是 32 位写同一号（32 位写自动零扩展），这条是纯冗余：
                 // `mov eax, DWORD PTR [rax]`（vmfetch 的 `i = *(pc++)`）每条
                 // dispatch 都走一遍这个形状，而它已经零扩展了。
+                // 同槽、同寄存器的紧邻 store→load：低 32/64 位就是刚写进去的值。
+                // 64 位恒等；32 位 load 还会把高 32 位清零，只有上一条已把该号
+                // 零扩展（`zero_ext_dst`）时才可省 —— 否则会丢掉规范化。
+                if let (Some((true, so, sr, s32)), Some((false, lo, lr, l32))) =
+                    (self.peep_last.as_ref().and_then(|l| l.slot_rw), Self::peep_slot_rw(insn))
+                {
+                    if s32 == l32 && so == lo && sr == lr {
+                        let upper_ok = !l32
+                            || self
+                                .peep_prev
+                                .as_ref()
+                                .is_some_and(|p| p.zero_ext_dst == Some(lr));
+                        if upper_ok {
+                            self.observe_block(insn);
+                            return true;
+                        }
+                    }
+                }
                 if let PeepKind::MovRr32 { dst: a, src } = kind {
                     if a == src {
-                        if let Some(PeepKind::LoadR32 { dst }) =
-                            self.peep_last.as_ref().map(|l| l.kind)
-                        {
-                            if dst == a {
+                        if let Some(last) = self.peep_last.as_ref() {
+                            let redundant = match last.kind {
+                                PeepKind::LoadR32 { dst } => dst == a,
+                                _ => last.zero_ext_dst == Some(a),
+                            };
+                            if redundant {
                                 self.observe_block(insn);
                                 return true;
                             }
@@ -1523,6 +1676,8 @@ impl Codegen {
                     idempotent: idem,
                     repeat_safe,
                     carries_reloc,
+                    zero_ext_dst: Self::peep_zero_ext_dst(insn),
+                    slot_rw: Self::peep_slot_rw(insn),
                 });
                 true
             },

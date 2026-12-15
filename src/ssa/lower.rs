@@ -667,6 +667,39 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
         }
         s
     };
+    // 一次预计算：块序、每块按「指令后 phi」覆盖的最后定义、全局最大版本。
+    // 旧实现每条回边都重扫全函数所有块/指令来重建这两张表，解释器主循环上
+    // `insert_loop_phis` 实测 5 s+；这些表在循环间只增不减（新 phi 追加时同步）。
+    let order = ordered_block_names(func);
+    let mut block_last_defs: HashMap<String, HashMap<String, SsaVar>> = HashMap::new();
+    let mut max_version: HashMap<String, u32> = HashMap::new();
+    for p in &func.params {
+        max_version
+            .entry(p.base.clone())
+            .and_modify(|v| {
+                if p.version > *v {
+                    *v = p.version;
+                }
+            })
+            .or_insert(p.version);
+    }
+    for bb_name in &order {
+        let Some(bb) = func.blocks.get(bb_name) else {
+            continue;
+        };
+        let mut defs: HashMap<String, SsaVar> = HashMap::new();
+        for inst in &bb.insts {
+            if let Some(d) = &inst.dest {
+                bump_version(&mut max_version, &d.base, d.version);
+                defs.insert(d.base.clone(), d.clone());
+            }
+        }
+        for phi in &bb.phis {
+            bump_version(&mut max_version, &phi.dest.base, phi.dest.version);
+            defs.insert(phi.dest.base.clone(), phi.dest.clone());
+        }
+        block_last_defs.insert(bb_name.clone(), defs);
+    }
     for (latch, header) in back_edges.clone() {
         // Collect loop body blocks: all blocks that can reach the latch
         // without going through the header (simplified: blocks dominated
@@ -675,42 +708,49 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
         let in_body: HashSet<String> = loop_bbs.iter().cloned().collect();
         // 体内基名 → 体内最后一个定义 (回边带回来的值)。
         let mut body_defs: HashMap<String, SsaVar> = HashMap::new();
-        let mut max_version: HashMap<String, u32> = HashMap::new();
-        for p in &func.params {
-            max_version
-                .entry(p.base.clone())
-                .and_modify(|v| {
-                    if p.version > *v {
-                        *v = p.version;
-                    }
-                })
-                .or_insert(p.version);
-        }
-        let order = ordered_block_names(func);
         for bb_name in &order {
-            let Some(bb) = func.blocks.get(bb_name) else {
-                continue;
-            };
             if !in_body.contains(bb_name) {
+                continue;
+            }
+            if let Some(defs) = block_last_defs.get(bb_name) {
+                for (base, v) in defs {
+                    body_defs.insert(base.clone(), v.clone());
+                }
+            }
+        }
+        // 先一次性收集循环体内「读到了全函数无定义版本」的基名（每个基名取最小
+        // 版本）。旧实现对每个 body base 单独重扫整个循环体，局部变量多的循环上
+        // 退化成 O(基名数 × 循环体指令数)；`sqlite3VdbeExec` 实测 5 s。
+        let mut undefined_reads: HashMap<String, SsaVar> = HashMap::new();
+        {
+            let mut consider = |v: &SsaVar| {
+                if defined_names.contains(&v.name()) {
+                    return;
+                }
+                let e = undefined_reads
+                    .entry(v.base.clone())
+                    .or_insert_with(|| v.clone());
+                if v.version < e.version {
+                    *e = v.clone();
+                }
+            };
+            for name in &loop_bbs {
+                let Some(bb) = func.blocks.get(name) else {
+                    continue;
+                };
                 for inst in &bb.insts {
-                    if let Some(d) = &inst.dest {
-                        bump_version(&mut max_version, &d.base, d.version);
+                    for v in crate::ssa::ir::kind_operand_ssa_vars(&inst.kind) {
+                        consider(&v);
                     }
+                }
+                for v in crate::ssa::ir::term_operand_ssa_vars(&bb.term) {
+                    consider(&v);
                 }
                 for phi in &bb.phis {
-                    bump_version(&mut max_version, &phi.dest.base, phi.dest.version);
+                    for (v, _) in &phi.incoming {
+                        consider(v);
+                    }
                 }
-                continue;
-            }
-            for inst in &bb.insts {
-                if let Some(d) = &inst.dest {
-                    bump_version(&mut max_version, &d.base, d.version);
-                    body_defs.insert(d.base.clone(), d.clone());
-                }
-            }
-            for phi in &bb.phis {
-                bump_version(&mut max_version, &phi.dest.base, phi.dest.version);
-                body_defs.insert(phi.dest.base.clone(), phi.dest.clone());
             }
         }
         // header 已有的 phi (多回边/内层循环重复处理时) 不重复创建。
@@ -867,7 +907,7 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
                 .get(base.as_str())
                 .cloned()
                 .or_else(|| func.params.iter().find(|p| p.base == *base).cloned())
-                .or_else(|| undefined_read_in_loop(func, &loop_bbs, base, &defined_names));
+                .or_else(|| undefined_reads.get(base.as_str()).cloned());
             let entry_var = match entry_var {
                 Some(v) => v,
                 // 体内没有「读未定义版本」的形状（例如变量声明在循环体内、
@@ -943,6 +983,11 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
         }
         if let Some(e) = exit_block.as_deref() {
             if !exit_phis.is_empty() {
+                if let Some(defs) = block_last_defs.get_mut(e) {
+                    for phi in &exit_phis {
+                        defs.insert(phi.dest.base.clone(), phi.dest.clone());
+                    }
+                }
                 if let Some(bb) = func.blocks.get_mut(e) {
                     bb.phis.extend(exit_phis);
                 }
@@ -955,6 +1000,13 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
                     .cloned()
                     .collect();
                 rename_uses_in(func, &outside, &exit_renames);
+            }
+        }
+        if !new_phis.is_empty() {
+            if let Some(defs) = block_last_defs.get_mut(&header) {
+                for phi in &new_phis {
+                    defs.insert(phi.dest.base.clone(), phi.dest.clone());
+                }
             }
         }
         if let Some(bb) = func.blocks.get_mut(&header) {
@@ -1034,50 +1086,10 @@ fn bump_version(map: &mut HashMap<String, u32>, base: &str, v: u32) {
         .or_insert(v);
 }
 
-/// 某个块内 `base` 的**最后一个**定义（phi 在块首，指令在后，所以后来的指令胜出）。
-/// 循环体里**被读**、但全函数没有任何定义者的 `base` 版本 —— 即「进循环时的未知值」。
-///
-/// 这是 `insert_loop_phis` 在「变量声明无初始化式」时唯一能拿到的入值：声明只
-/// `Builder::define` 了一个版本号，没有对应指令，扫指令 dest 的表看不到它。
-///
-/// 多个候选在合法 C 里不该出现（循环前同名对象只有一个声明版本），出现时取**最小
-/// 版本号**，保证 phi 的入值与产物字节可复现（HashMap 迭代序不得外泄）。
-fn undefined_read_in_loop(
-    func: &Function,
-    loop_bbs: &[String],
-    base: &str,
-    defined: &HashSet<String>,
-) -> Option<SsaVar> {
-    let mut best: Option<SsaVar> = None;
-    let mut consider = |v: &SsaVar| {
-        if v.base != base || defined.contains(&v.name()) {
-            return;
-        }
-        if best.as_ref().is_none_or(|b| v.version < b.version) {
-            best = Some(v.clone());
-        }
-    };
-    for name in loop_bbs {
-        let Some(bb) = func.blocks.get(name) else {
-            continue;
-        };
-        for inst in &bb.insts {
-            for v in crate::ssa::ir::kind_operand_ssa_vars(&inst.kind) {
-                consider(&v);
-            }
-        }
-        for v in crate::ssa::ir::term_operand_ssa_vars(&bb.term) {
-            consider(&v);
-        }
-        // 嵌套 phi 的入值也可能是「循环前那个未定义版本」（内层循环头）。
-        for phi in &bb.phis {
-            for (v, _) in &phi.incoming {
-                consider(v);
-            }
-        }
-    }
-    best
-}
+// `undefined_reads` 在 `insert_loop_phis` 内按循环体一次性收集：循环体里被读、
+// 但全函数没有任何定义者的版本——即「进循环时的未知值」。旧实现按每个 body base
+// 重扫整个循环体，在局部变量多的解释器主循环上退化到秒级；收集顺序与 tie-break
+// （同版本取先遇到者、更低版本替换）保持不变，phi 入值与产物字节不受影响。
 
 /// `DCC_LABEL_PHI_STRICT`（默认开）：label 汇合点的 phi 用**严格口径**。
 ///

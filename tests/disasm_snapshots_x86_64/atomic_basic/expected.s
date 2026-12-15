@@ -11,12 +11,10 @@ mov (%r12),%ebx
 mov %r12,%rax
 push %rax
 mov %ebx,%eax
-mov %r14d,%r8d
-add %r8d,%eax
+add %r14d,%eax
 pop %rcx
 mov %eax,(%rcx)
 mov %ebx,%eax
-mov %eax,%eax
 mov -0x8(%r13),%rbx
 mov -0x10(%r13),%r12
 mov -0x18(%r13),%r14

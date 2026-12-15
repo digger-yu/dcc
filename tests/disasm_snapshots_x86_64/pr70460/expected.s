@@ -47,7 +47,6 @@ cmp $0x4,%eax
 je <main>
 call <main>
 mov $0x0,%eax
-mov %eax,%eax
 add $0x10,%rsp
 pop %r13
 ret

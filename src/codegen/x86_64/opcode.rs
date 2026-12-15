@@ -775,13 +775,15 @@ impl X86_64Opcode {
                         AluOp::Test => unreachable!(),
                     };
                     let base = mem.base?;
-                    // rm=4 需要 SIB 字节，本分支只服务帧指针（rm=5）这种
-                    // [base+disp] 形态；其余交给调用方走更一般的编码路径。
-                    if base & 7 == 4 {
-                        return None;
-                    }
                     use crate::codegen::x86_64::emit::gas::modrm_disp_bytes;
-                    let (modrm, disp_bytes) = modrm_disp_bytes(reg_field, base, mem.disp as i64);
+                    let need_sib = base & 7 == 4;
+                    let (modrm, mut disp_bytes) =
+                        modrm_disp_bytes(reg_field, base, mem.disp as i64);
+                    if need_sib {
+                        // rm=4 的 ModRM 后紧跟 SIB：scale=0, index=4(无 index), base=4。
+                        // REX.B 区分 rsp(4) 与 r12(12)；disp 由 modrm_disp_bytes 保留。
+                        disp_bytes.insert(0, 0x24);
+                    }
                     let mut rex: u8 = 0x40;
                     if matches!(width, Width::B64) {
                         rex |= 0x08; // REX.W

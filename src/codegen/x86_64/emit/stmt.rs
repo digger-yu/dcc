@@ -2194,6 +2194,7 @@ impl Codegen {
                                 self.emit_scalar_to_xmm0_if_needed(init, &v.ty);
                             }
                             self.gen_float_store(&v.name.name, &v.ty);
+                        } else if self.try_store_local_const(&v.name.name, &v.ty, init) {
                         } else {
                             self.gen_expr(init, Self::EVAL_BASE);
                             // D332: 「浮点→整型」与 `bool` 真值归一不再在这里各写一份;

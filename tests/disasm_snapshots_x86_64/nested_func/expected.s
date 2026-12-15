@@ -23,10 +23,8 @@ movb $0xff,0x15(%rdi)
 movb $0xe3,0x16(%rdi)
 movb $0x90,0x17(%rdi)
 movq $0xffffffff90909090,0x18(%rdi)
-mov $0x0,%eax
-mov %eax,-0x8(%r13)
-mov $0xa,%eax
-mov %eax,-0x8(%r13)
+movl $0x0,-0x8(%r13,%riz,1)
+movl $0xa,-0x8(%r13,%riz,1)
 mov $0x5,%edi
 mov $0x0,%al
 mov %r13,%r10
@@ -44,12 +42,10 @@ mov %r10,-0x40(%r13)
 mov %rdi,-0x10(%r13)
 mov %r10,%r11
 mov -0x10(%r11),%eax
-mov %edi,%r8d
-add %r8d,%eax
+add -0x10(%r13,%riz,1),%eax
 mov %r10,%r11
 mov -0x8(%r11),%r8d
 add %r8d,%eax
-mov %eax,%eax
 add $0x40,%rsp
 pop %r13
 ret

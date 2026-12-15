@@ -1237,6 +1237,71 @@ impl Codegen {
                 }
             }
         }
+        // 帧驻留/寄存器 home 指针的字段真值：`p->field` / `p.field` 且基址是
+        // 局部指针家、字段偏移为编译期常量时，直接 `cmp $0, off(base)`，省掉
+        // 先 `mov off(base),%eax` 再 `test %eax,%eax` 两条。
+        // 只收单层/链式无运行时下标、无 volatile/位域/段限定的标量整型/指针字段。
+        if Self::mem_truth_enabled()
+            && matches!(cond, Expr::Member { .. })
+            && Self::truth_test_emittable(&cond.ty())
+            && (Self::is_integer_type(&cond.ty()) || matches!(cond.ty(), Type::Ptr(_)))
+            && Self::expr_bitfield_width(cond).is_none()
+            && !crate::ast::type_has_volatile(&cond.ty())
+            && self.lvalue_seg_prefix(cond).is_none()
+        {
+            let ctx = crate::semantics::AddressContext {
+                is_nested: self.current_func_is_nested,
+            };
+            let desc = crate::semantics::compute_lvalue_address(self, cond, &ctx);
+            // 仅当 Member 的基址就是局部指针名时，才允许解包指针字段的
+            // `PointerValue`（裸 `p->next` 的真值就是该字段存储值）；链式
+            // `p->next->x` 的外层基址不是 Ident，不能把 x 当成字段槽地址。
+            let base_is_local_ident =
+                matches!(cond, Expr::Member { expr, .. } if matches!(**expr, Expr::Ident { .. }));
+            if let Some((name, off)) = Self::direct_home_field_addr(&desc, base_is_local_ident) {
+                let local_ok = !self.is_global_not_local(name)
+                    && !(self.current_func_is_nested && self.upvar_offsets.contains_key(name))
+                    && !self.vla_offsets.contains_key(name)
+                    && (self.homes.contains_key(name) || self.var_map.contains_key(name));
+                let width = match cond.ty().size() {
+                    1 => Some(crate::codegen::shared::asm_operand::Width::B8),
+                    2 => Some(crate::codegen::shared::asm_operand::Width::B16),
+                    4 => Some(crate::codegen::shared::asm_operand::Width::B32),
+                    8 => Some(crate::codegen::shared::asm_operand::Width::B64),
+                    _ => None,
+                };
+                if let (true, Some(width), Ok(off32)) = (local_ok, width, i32::try_from(off)) {
+                    let base_reg = match self.home_for(name) {
+                        crate::location::Location::Reg(r)
+                            if r.bank == crate::location::RegBank::Gp && r.n != 13 && r.n != 4 =>
+                        {
+                            Some(r.n)
+                        },
+                        crate::location::Location::Stack(o)
+                            if o != crate::location::STACK_BACKEND_ASSIGNED =>
+                        {
+                            self.mov_from_stack(0, name);
+                            Some(0)
+                        },
+                        crate::location::Location::Spill(_) => {
+                            self.mov_from_stack(0, name);
+                            Some(0)
+                        },
+                        _ => None,
+                    };
+                    if let Some(base_reg) = base_reg {
+                        self.emit_insn(&Insn::cmp_mem_imm(width, base_reg, off32, 0));
+                        self.emit_cond_jump(
+                            target,
+                            Some(crate::codegen::x86_64::opcode::CondCode::Ne),
+                            &cond.ty(),
+                            jump_if_true,
+                        );
+                        return;
+                    }
+                }
+            }
+        }
         let cc = self.gen_cond_flags(cond);
         self.emit_cond_jump(target, cc, &cond.ty(), jump_if_true);
     }
@@ -1247,6 +1312,24 @@ impl Codegen {
     /// 分解到 `emit_truth_flags` 上，只能继续走材料化路径。
     fn truth_test_emittable(ty: &Type) -> bool {
         !matches!(ty, Type::LongDouble | Type::Float128 | Type::Vector(_, _))
+    }
+
+    /// 地址描述符若形如「home 指针值 + 编译期常量偏移」（允许指针字段的
+    /// `PointerValue` 包装），返回 `(局部名, 常量偏移)`；其余形状一律不接。
+    fn direct_home_field_addr(
+        desc: &crate::semantics::AddressDescriptor,
+        allow_ptr_value: bool,
+    ) -> Option<(&str, i64)> {
+        use crate::semantics::{AddressBase, ByteOffset};
+        match (&desc.base, &desc.offset) {
+            (AddressBase::HomeLoad { name }, ByteOffset::Constant(off)) => {
+                Some((name.as_str(), *off))
+            },
+            (AddressBase::PointerValue { sub }, ByteOffset::Constant(0)) if allow_ptr_value => {
+                Self::direct_home_field_addr(sub, false)
+            },
+            _ => None,
+        }
     }
 
     /// 把条件跳转发出去：拿到条件码就一条 jcc，拿不到就照旧 `test` + `je`/`jne`。
@@ -1334,6 +1417,121 @@ impl Codegen {
         if dst != 0 {
             self.mov(dst, 0);
         }
+    }
+
+    /// 目标感知指令选择：`dst op= [r13+off]` 直接发 ALU 读内存形式，省掉
+    /// 「右操作数先搬进暂存寄存器」那条 `mov`。只给整数 Add/Sub/And/Or/Xor
+    /// 的右操作数本地变量用（调用方已核对宽度/符号/无位域/无指针缩放）。
+    pub(crate) fn binop_mem(&mut self, op: BinOp, dst: u8, off: i64, use_32bit: bool) {
+        use crate::codegen::x86_64::emit::gas::{
+            mem_disp as gas_mem_disp, REG32 as GAS_REG32, REG64 as GAS_REG64,
+        };
+        let (opcode, mnem) = match op {
+            BinOp::Add => (0x03u8, "add"),
+            BinOp::Or => (0x0Bu8, "or"),
+            BinOp::And => (0x23u8, "and"),
+            BinOp::Sub => (0x2Bu8, "sub"),
+            BinOp::Xor => (0x33u8, "xor"),
+            _ => return,
+        };
+        // [r13 + disp] 必须走 SIB（base=5 且 REX.B=1 才是 r13），所以 disp8/disp32 两种
+        // mod：`mod=01` 省 3 字节的情况（常见局部槽）也覆盖。
+        let disp8 = (-128..=127).contains(&off);
+        let rex =
+            0x40u8 | if use_32bit { 0 } else { 0x08 } | if dst >= 8 { 0x04 } else { 0 } | 0x01;
+        let modrm_base = if disp8 { 0x40u8 } else { 0x80u8 };
+        let modrm = modrm_base | ((dst & 7) << 3) | 0x04;
+        let mut bytes = vec![rex, opcode, modrm, 0x25];
+        if disp8 {
+            bytes.push(off as i8 as u8);
+        } else {
+            bytes.extend_from_slice(&(off as i32).to_le_bytes());
+        }
+        let reg_name = if use_32bit {
+            GAS_REG32[(dst & 15) as usize]
+        } else {
+            GAS_REG64[(dst & 15) as usize]
+        };
+        let gas = format!("{mnem} {}, {}", gas_mem_disp(13, off), reg_name);
+        self.emit_insn(&Insn::raw_with_gas(&bytes, &gas));
+    }
+
+    /// 目标感知指令选择：`cmp [r13+off], dst` 直接读内存，随后按通用路径同一
+    /// 口径材料化标志位（条件直生时写入 `last_cmp`）。
+    pub(crate) fn cmp_mem(
+        &mut self,
+        op: BinOp,
+        dst: u8,
+        off: i64,
+        is_signed: bool,
+        use_32bit: bool,
+    ) {
+        use crate::codegen::x86_64::emit::gas::{
+            mem_disp as gas_mem_disp, REG32 as GAS_REG32, REG64 as GAS_REG64,
+        };
+        let disp8 = (-128..=127).contains(&off);
+        // `cmp r, r/m` = 0x3B /r：reg 字段是左操作数 dst，r/m 是源内存。
+        let rex =
+            0x40u8 | if use_32bit { 0 } else { 0x08 } | if dst >= 8 { 0x04 } else { 0 } | 0x01;
+        let modrm_base = if disp8 { 0x40u8 } else { 0x80u8 };
+        let modrm = modrm_base | ((dst & 7) << 3) | 0x04;
+        let mut bytes = vec![rex, 0x3B, modrm, 0x25];
+        if disp8 {
+            bytes.push(off as i8 as u8);
+        } else {
+            bytes.extend_from_slice(&(off as i32).to_le_bytes());
+        }
+        let reg_name = if use_32bit {
+            GAS_REG32[(dst & 15) as usize]
+        } else {
+            GAS_REG64[(dst & 15) as usize]
+        };
+        let gas = format!("cmp {}, {}", gas_mem_disp(13, off), reg_name);
+        self.emit_insn(&Insn::raw_with_gas(&bytes, &gas));
+        if self.cmp_flags_granted {
+            self.last_cmp = Some(Self::cmp_cc(op, is_signed).1);
+            return;
+        }
+        let (cc_letter, cond_code) = Self::cmp_cc(op, is_signed);
+        self.emit_insn(&Insn::setcc_reg(cond_code, 0).with_gas(format!("{cc_letter} %al")));
+        self.emit_insn(&Insn::raw_with_gas(&[0x48, 0x0F, 0xB6, 0xC0], "movzbq %al, %rax"));
+        if dst != 0 {
+            self.mov(dst, 0);
+        }
+    }
+
+    /// 目标感知指令选择：`[r13+off] op= src_reg`（复合赋值目标在帧槽/spill 槽、
+    /// 右操作数已在寄存器里的形态）；直接发 `op reg, mem` 反向编码。
+    pub(crate) fn binop_reg_to_mem(&mut self, op: BinOp, src: u8, off: i64, use_32bit: bool) {
+        use crate::codegen::x86_64::emit::gas::{
+            mem_disp as gas_mem_disp, REG32 as GAS_REG32, REG64 as GAS_REG64,
+        };
+        let (opcode, mnem) = match op {
+            BinOp::Add => (0x01u8, "add"),
+            BinOp::Or => (0x09u8, "or"),
+            BinOp::And => (0x21u8, "and"),
+            BinOp::Sub => (0x29u8, "sub"),
+            BinOp::Xor => (0x31u8, "xor"),
+            _ => return,
+        };
+        let disp8 = (-128..=127).contains(&off);
+        let rex =
+            0x40u8 | if use_32bit { 0 } else { 0x08 } | if src >= 8 { 0x04 } else { 0 } | 0x01;
+        let modrm_base = if disp8 { 0x40u8 } else { 0x80u8 };
+        let modrm = modrm_base | ((src & 7) << 3) | 0x04;
+        let mut bytes = vec![rex, opcode, modrm, 0x25];
+        if disp8 {
+            bytes.push(off as i8 as u8);
+        } else {
+            bytes.extend_from_slice(&(off as i32).to_le_bytes());
+        }
+        let src_name = if use_32bit {
+            GAS_REG32[(src & 15) as usize]
+        } else {
+            GAS_REG64[(src & 15) as usize]
+        };
+        let gas = format!("{mnem} {src_name}, {}", gas_mem_disp(13, off));
+        self.emit_insn(&Insn::raw_with_gas(&bytes, &gas));
     }
 
     pub(crate) fn binop(

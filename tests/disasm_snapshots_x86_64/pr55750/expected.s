@@ -153,7 +153,6 @@ je <main>
 mov $0x0,%al
 call <main>
 mov $0x0,%eax
-mov %eax,%eax
 add $0x40,%rsp
 pop %r13
 ret

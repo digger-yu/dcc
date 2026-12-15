@@ -16,8 +16,7 @@ mov %r12d,%r9d
 imul %r9d,%r8d
 add %r8d,%r15d
 mov %r14d,%eax
-mov %ebx,%r8d
-sub %r8d,%eax
+sub %ebx,%eax
 mov %rax,-0x28(%r13)
 mov %r12d,%eax
 test %eax,%eax
@@ -44,13 +43,9 @@ cqto
 idiv %r8
 mov %rdx,%r14
 mov %r15d,%eax
-mov %r12d,%r8d
-add %r8d,%eax
-mov %ebx,%r8d
-add %r8d,%eax
-mov %r14d,%r8d
-add %r8d,%eax
-mov %eax,%eax
+add %r12d,%eax
+add %ebx,%eax
+add %r14d,%eax
 mov -0x8(%r13),%rbx
 mov -0x10(%r13),%r12
 mov -0x18(%r13),%r14
@@ -72,7 +67,6 @@ shl $0x4,%eax
 mov %r12,%r8
 shr $0x4,%r8d
 or %r8d,%eax
-mov %eax,%eax
 mov -0x8(%r13),%rbx
 mov -0x10(%r13),%r12
 add $0x40,%rsp

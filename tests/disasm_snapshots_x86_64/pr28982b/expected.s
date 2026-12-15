@@ -1,40 +1,32 @@
 bar:
 push %r13
 mov %rsp,%r13
-sub $0x40030,%rsp
+sub $0x40010,%rsp
 push %rcx
 push %rsi
 push %rdi
 mov $0x40000,%ecx
 lea 0x10(%r13),%rsi
-lea -0x40020(%r13),%rdi
+lea -0x40008(%r13),%rdi
 rep movsb (%rsi),(%rdi)
 pop %rdi
 pop %rsi
 pop %rcx
-lea -0x40020(%r13),%rax
-mov %rax,-0x10(%r13)
 lea 0x0(%rip),%rax
 push %rax
-mov $0x0,%ecx
-pop %rax
-imul $0x4,%rcx,%rcx
-add %rcx,%rax
-mov %rax,-0x18(%r13)
+lea 0x0(%rip),%rax
 mov (%rax),%eax
 mov %rax,-0x8(%r13)
-mov -0x10(%r13),%r8
+lea -0x40008(%r13),%r8
 mov (%r8),%r8d
 add %r8d,%eax
-mov %eax,-0x20(%r13)
-mov -0x18(%r13),%rax
-mov %rax,%rcx
-mov -0x20(%r13),%eax
+pop %rcx
 mov %eax,(%rcx)
 xor %eax,%eax
-add $0x40030,%rsp
+add $0x40010,%rsp
 pop %r13
 ret
+<nop padding>
 foo:
 push %r13
 mov %rsp,%r13
@@ -742,9 +734,7 @@ add %rcx,%rax
 mov %rax,%rcx
 mov %ebx,%eax
 mov %eax,(%rcx)
-mov %ebx,%eax
-add $0x1,%eax
-mov %eax,%ebx
+add $0x1,%ebx
 mov %ebx,%eax
 cmp $0x14,%eax
 jge <main>
@@ -762,9 +752,7 @@ mov %ebx,%eax
 pop %rcx
 cvtsi2ss %eax,%xmm0
 movss %xmm0,(%rcx)
-mov %ebx,%eax
-add $0x1,%eax
-mov %eax,%ebx
+add $0x1,%ebx
 mov %ebx,%eax
 cmp $0x50,%eax
 jge <main>
@@ -800,14 +788,11 @@ movzbq %al,%rax
 test %eax,%eax
 je <main>
 mov $0x1,%eax
-mov %eax,%eax
 mov -0x8(%r13),%rbx
 add $0x30,%rsp
 pop %r13
 ret
-mov %ebx,%eax
-add $0x1,%eax
-mov %eax,%ebx
+add $0x1,%ebx
 mov %ebx,%eax
 cmp $0x14,%eax
 jge <main>
@@ -815,7 +800,6 @@ jmp <main>
 jmp <main>
 jmp <main>
 mov $0x0,%eax
-mov %eax,%eax
 mov -0x8(%r13),%rbx
 add $0x30,%rsp
 pop %r13

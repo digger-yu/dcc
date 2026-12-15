@@ -688,9 +688,7 @@ add %rcx,%rax
 mov %rax,%rcx
 mov %ebx,%eax
 mov %eax,(%rcx)
-mov %ebx,%eax
-add $0x1,%eax
-mov %eax,%ebx
+add $0x1,%ebx
 mov %ebx,%eax
 cmp $0x14,%eax
 jge <main>
@@ -708,9 +706,7 @@ mov %ebx,%eax
 pop %rcx
 cvtsi2ss %eax,%xmm0
 movss %xmm0,(%rcx)
-mov %ebx,%eax
-add $0x1,%eax
-mov %eax,%ebx
+add $0x1,%ebx
 mov %ebx,%eax
 cmp $0x50,%eax
 jge <main>
@@ -746,14 +742,11 @@ movzbq %al,%rax
 test %eax,%eax
 je <main>
 mov $0x1,%eax
-mov %eax,%eax
 mov -0x8(%r13),%rbx
 add $0x30,%rsp
 pop %r13
 ret
-mov %ebx,%eax
-add $0x1,%eax
-mov %eax,%ebx
+add $0x1,%ebx
 mov %ebx,%eax
 cmp $0x14,%eax
 jge <main>
@@ -761,7 +754,6 @@ jmp <main>
 jmp <main>
 jmp <main>
 mov $0x0,%eax
-mov %eax,%eax
 mov -0x8(%r13),%rbx
 add $0x30,%rsp
 pop %r13

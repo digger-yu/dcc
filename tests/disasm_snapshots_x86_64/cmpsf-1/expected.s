@@ -19,12 +19,10 @@ movzbq %al,%rax
 test %eax,%eax
 je <feq>
 mov $0xd,%eax
-mov %eax,%eax
 add $0x30,%rsp
 pop %r13
 ret
 mov $0x8c,%eax
-mov %eax,%eax
 add $0x30,%rsp
 pop %r13
 ret
@@ -51,12 +49,10 @@ movzbq %al,%rax
 test %eax,%eax
 je <fne>
 mov $0xd,%eax
-mov %eax,%eax
 add $0x30,%rsp
 pop %r13
 ret
 mov $0x8c,%eax
-mov %eax,%eax
 add $0x30,%rsp
 pop %r13
 ret
@@ -82,12 +78,10 @@ movzbq %al,%rax
 test %eax,%eax
 je <flt>
 mov $0xd,%eax
-mov %eax,%eax
 add $0x30,%rsp
 pop %r13
 ret
 mov $0x8c,%eax
-mov %eax,%eax
 add $0x30,%rsp
 pop %r13
 ret
@@ -111,12 +105,10 @@ movzbq %al,%rax
 test %eax,%eax
 je <fge>
 mov $0xd,%eax
-mov %eax,%eax
 add $0x30,%rsp
 pop %r13
 ret
 mov $0x8c,%eax
-mov %eax,%eax
 add $0x30,%rsp
 pop %r13
 ret
@@ -140,12 +132,10 @@ movzbq %al,%rax
 test %eax,%eax
 je <fgt>
 mov $0xd,%eax
-mov %eax,%eax
 add $0x30,%rsp
 pop %r13
 ret
 mov $0x8c,%eax
-mov %eax,%eax
 add $0x30,%rsp
 pop %r13
 ret
@@ -171,12 +161,10 @@ movzbq %al,%rax
 test %eax,%eax
 je <fle>
 mov $0xd,%eax
-mov %eax,%eax
 add $0x30,%rsp
 pop %r13
 ret
 mov $0x8c,%eax
-mov %eax,%eax
 add $0x30,%rsp
 pop %r13
 ret
@@ -193,8 +181,7 @@ mov %r12d,%ecx
 lea 0x0(%rip),%r11
 movss (%r11,%rcx,4),%xmm0
 movss %xmm0,-0x38(%r13)
-mov $0x0,%eax
-mov %eax,-0x30(%r13)
+movl $0x0,-0x30(%r13,%riz,1)
 mov -0x30(%r13),%ecx
 lea 0x0(%rip),%r11
 movss (%r11,%rcx,4),%xmm0
@@ -2033,9 +2020,7 @@ jge <main>
 jmp <main>
 jmp <main>
 jmp <main>
-mov %r12d,%eax
-add $0x1,%eax
-mov %eax,%r12d
+add $0x1,%r12d
 mov %r12d,%eax
 cmp $0x8,%eax
 jge <main>

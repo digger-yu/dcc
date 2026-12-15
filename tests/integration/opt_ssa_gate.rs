@@ -2398,6 +2398,24 @@ int main(void) {
         src,
         "派发重建在循环/跨标签/fallthrough switch/同名异型遮蔽上错值或漏块",
     );
+    // 默认关（§2.20 opt-in）之后仍必须把严格派发重建本身钉住：显式打开
+    // `DCC_DISPATCH_STRUCT=1` 在 -O0/-O2 各跑一遍，退出码 0 才代表结果仍正确。
+    for flag in ["-O0", "-O2"] {
+        let (out, exe) = harness::run_compile_and_run_env(
+            "dispatch-structured-strict",
+            src,
+            &[flag],
+            &[("DCC_DISPATCH_STRUCT", "1")],
+        );
+        assert!(
+            out.status.success(),
+            "{flag}: 严格派发重建编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (code, _, _) = harness::run_exe_bounded(&exe);
+        let _ = std::fs::remove_file(&exe);
+        assert_eq!(code, 0, "{flag}: 严格派发重建结果与预期不符");
+    }
 }
 
 /// 发射形态（判据取两头，四件一起成立才算这批落地）：

@@ -962,8 +962,18 @@ fn asm_clobber_guards_the_register_that_holds_a_value() {
     };
     let home = extract_function_body(&asm_text, "home_across_clobber");
     assert_wraps("home_across_clobber", &home, "movq $12345, %rbx");
+    // 变量家在 %rbx：序言必须保存它，且循环里的更新/搬运必须真的写 %rbx。
+    // 允许直接 `addq $1, %rbx`（RMW/目标感知路径）或旧的 `mov %rax, %rbx` 形态；
+    // 只判断「看见 clobber 就不绑」退化成纯栈槽时必须红。
+    let prologue_saves_rbx = home
+        .lines()
+        .any(|l| l.trim_start().starts_with("mov %rbx, -"));
+    let writes_rbx = home.contains("mov %rax, %rbx")
+        || home
+            .lines()
+            .any(|l| l.trim_start().ends_with(", %rbx") && !l.contains("push"));
     assert!(
-        home.contains("mov %rax, %rbx"),
+        prologue_saves_rbx && writes_rbx,
         "被守护的号仍然必须是变量的家（判据不得退化成「看见 clobber 就不绑」）:\n{home}"
     );
     let temp = extract_function_body(&asm_text, "temp_across_clobber");
