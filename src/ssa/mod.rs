@@ -79,6 +79,7 @@ pub mod pipelining;
 pub mod rebuild;
 // regalloc.rs      SSA 层寄存器分配: 活性只在 IR 上算得准, 结果落进重建后的 AST 绑定表。
 pub mod regalloc;
+mod scope_rename;
 pub mod structure;
 
 #[cfg(test)]

@@ -78,6 +78,19 @@ fn if_cond_cfg_enabled() -> bool {
     })
 }
 
+/// L3 dispatch-aware：只对含 computed goto 的函数开 cond-cfg 重试。
+/// 全局开会让所有带短路的函数都降成显式 CFG（SQLite 上码尺寸 +62%），
+/// 这里按函数形状收窄；平坦重建不再用它，循环展开的代价不适用。
+fn if_cond_cfg_retry_for(f: &FuncDecl) -> bool {
+    if if_cond_cfg_enabled() {
+        return true;
+    }
+    crate::ssa::structure::dispatch_struct_rebuild_enabled()
+        && f.body
+            .as_ref()
+            .is_some_and(|b| crate::ast_dispatch::collect(b).any_indirect_goto)
+}
+
 pub(super) struct Builder {
     pub(super) func: Function,
     /// 当前 BB 名称
@@ -3392,7 +3405,7 @@ fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> 
     {
         return Some(func);
     }
-    if !analysis_only && bail_cond && if_cond_cfg_enabled() {
+    if !analysis_only && bail_cond && if_cond_cfg_retry_for(f) {
         let allowed = std::env::var("DCC_IF_COND_ONLY")
             .ok()
             .map(|v| v.split(',').map(str::trim).any(|n| f.name.name == n))
@@ -3404,7 +3417,8 @@ fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> 
             .body
             .as_ref()
             .is_some_and(crate::ssa::structure::body_has_loop);
-        let allow_loops = std::env::var("DCC_IF_COND_LOOPS").as_deref() == Ok("1");
+        let allow_loops = std::env::var("DCC_IF_COND_LOOPS").as_deref() == Ok("1")
+            || crate::ssa::structure::dispatch_struct_rebuild_enabled();
         if allowed && (!loops || allow_loops) {
             let mut retry_cond = false;
             if let Some(mut func) =
@@ -3467,13 +3481,64 @@ fn build_ssa_once(
     if std::env::var_os("DCC_SSA_BUILD_COUNT").is_some() {
         crate::pass_probe::count_build(&f.name.name);
     }
+    // L3 严格通道：先探测同名异型局部；有冲突就克隆一份 AST 按词法作用域
+    // 唯一化（原 f 不动，作废退路仍保留原形）。只对含 computed goto 的函数启用，
+    // 不会改变其它函数的产物字节。
+    let dispatch_struct_fn = crate::ssa::structure::dispatch_struct_rebuild_enabled()
+        && f.body
+            .as_ref()
+            .is_some_and(|b| crate::ast_dispatch::collect(b).any_indirect_goto);
+    let renamed_owned = if !analysis_only && dispatch_struct_fn {
+        if let Some(body0) = f.body.as_ref() {
+            let mut tmp_names = crate::ssa::ir::OrderedNameSet::new();
+            let mut tmp_types = HashMap::new();
+            let mut tmp_quals = HashMap::new();
+            let mut tmp_regs = HashMap::new();
+            let mut first_conflict = None;
+            let mut all_conflicts: Vec<String> = Vec::new();
+            collect_local_decls(
+                &body0.items,
+                &mut tmp_names,
+                &mut tmp_types,
+                &mut tmp_quals,
+                &mut tmp_regs,
+                &mut first_conflict,
+                &mut all_conflicts,
+            );
+            let needs_switch_lower = matches!(
+                crate::ssa::structure::structured_reject(body0).as_deref(),
+                Some(why) if why.starts_with("switch")
+            );
+            if all_conflicts.is_empty() && !needs_switch_lower {
+                None
+            } else {
+                let mut owned = f.clone();
+                if needs_switch_lower {
+                    crate::ssa::structure::lower_fallthrough_switches_for_ssa_in_func(&mut owned);
+                }
+                if !all_conflicts.is_empty() {
+                    let conflicts: HashSet<String> = all_conflicts.into_iter().collect();
+                    if let Some(b) = owned.body.as_mut() {
+                        crate::ssa::scope_rename::rename_conflicting_locals(b, &conflicts);
+                    }
+                }
+                Some(owned)
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let f = renamed_owned.as_ref().unwrap_or(f);
     let body = f.body.as_ref()?;
     // analysis-only 通道（不重建、只回填寄存器家）可以接受语句位置的 `switch`：
     // 家是**按基名独占**的（`shared_slots == false`），绑定的正确性只要求「同一个
     // 变量的所有读写都走同一个号」，不依赖 IR 的逐点活性。`lower_switch` 已经
     // 把 case 建成 `SwitchTable` 并维护 `break` 栈；真正的 fallthrough / prelude
     // 在 IR 里并不精确，但那只影响候选的活性精度（少绑一个，不会绑错）。
-    // 重建通道仍然整函数拒收（`structured_reject` 的 Switch 臂原样保留）。
+    // 严格重建通道不能吃这份近似：上面已把剩余 switch 降成标签+goto；若仍有
+    // 未列举 switch（降级残留），拒收回 AST 原形而不是静默丢 fallthrough。
     let switch_analysis = analysis_only
         && std::env::var("DCC_SSA_SWITCH_ANALYSIS").as_deref() != Ok("0")
         && matches!(
@@ -3494,6 +3559,7 @@ fn build_ssa_once(
     func.is_noreturn = f.is_noreturn;
     // Collect original local variable names, types, and qualifiers for rebuild_block
     let mut decl_type_conflict: Option<String> = None;
+    let mut all_decl_conflicts: Vec<String> = Vec::new();
     collect_local_decls(
         &body.items,
         &mut func.original_locals,
@@ -3501,6 +3567,7 @@ fn build_ssa_once(
         &mut func.local_quals,
         &mut func.local_register_names,
         &mut decl_type_conflict,
+        &mut all_decl_conflicts,
     );
     // 同名局部被不同类型重复声明：SSA 按基名建版本，重建只能发一条声明，无法
     // 同时表达两种宽度/符号。整函数退回 AST 通路（与局部 register asm 同一处置）。
@@ -3576,7 +3643,31 @@ fn build_ssa_once(
     }
     // L3：趁 builder 还完整，先算出间接派发的精确目标集（`builder.func` 随后被移走）。
     let precise_targets = precise_dispatch_targets(f, &builder);
+    // L3 dispatch-aware：严格重建通道必须让 `Dispatch` 的入边在 phi 插入前就位。
+    // 否则 label BB 的 phi 少了派发前驱那条入值，重建按边发 phi 拷贝时读错版本
+    // （analysis-only 不重建，所以它仍走下面的「晚接」以保住建 IR 的线性代价）。
+    let early_dispatch_attach = !analysis_only
+        && crate::ssa::structure::dispatch_struct_rebuild_enabled()
+        && !builder.pending_dispatch.is_empty();
+    let dispatch_targets: Option<Vec<String>> = early_dispatch_attach.then(|| {
+        let mut targets: Vec<String> = precise_targets
+            .clone()
+            .unwrap_or_else(|| builder.label_bbs.values().cloned().collect());
+        targets.sort();
+        targets.dedup();
+        targets
+    });
     let mut func = builder.func;
+    if let Some(targets) = &dispatch_targets {
+        for (bb, target) in &builder.pending_dispatch {
+            if let Some(b) = func.blocks.get_mut(bb) {
+                b.term = Terminator::Dispatch {
+                    target: target.clone(),
+                    targets: targets.clone(),
+                };
+            }
+        }
+    }
     // Insert phi nodes at loop headers for variables modified in loop bodies.
     // This enables SSA optimization passes to correctly analyze loop-carried
     // dependencies (induction variables, strength reduction, etc.).
@@ -3619,7 +3710,7 @@ fn build_ssa_once(
     // 晚接的代价只是 phi 少了「dispatch 前驱」那个入值 —— analysis-only 路径不重建，
     // 也不据此共用寄存器（见 `regalloc::plan_for` 的 `shared_slots`），而活性的
     // 保守性由 `Dispatch` 本身的后继集合保证。
-    if !builder.pending_dispatch.is_empty() {
+    if !builder.pending_dispatch.is_empty() && dispatch_targets.is_none() {
         // L3：间接派发的后继收窄到跳表表项引用的真实标号。只有「全部间接跳转
         // 都是 `goto *表[idx]`」且每个 `&&label` 都有对应 label BB 时才收窄；
         // 任一前提不成立就回退到全标号（保守）。`DCC_DISPATCH_TARGETS=0` 关闭。

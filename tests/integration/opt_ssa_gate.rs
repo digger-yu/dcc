@@ -2340,6 +2340,66 @@ fn computed_goto_dispatch_matches_gcc_at_all_levels() {
     );
 }
 
+/// L3 重建器级派发支持：循环内派发、跨标签跳转、派发后的 fallthrough switch、
+/// 以及兄弟块里同名异型局部（VdbeExec 形状的缩微版）四档都必须与 gcc 一致。
+#[test]
+fn dispatch_structured_handles_loops_labels_fallthrough_and_shadow_types() {
+    let src = r#"
+static int blackhole;
+static int state_machine(int n) {
+    static const void *const tab[4] = {&&S0, &&S1, &&S2, &&SD};
+    int acc = 100, i = 0, x = 3;
+    goto *tab[n & 3];
+S0: acc += 1;
+    if (i++ < 3) { n += 1; goto *tab[n & 3]; }
+    goto SOut;
+S1: x *= 2; acc += x; goto S0;
+S2: acc -= 7; n += 1; goto S1;
+SD: acc = 55; goto SOut;
+SOut: blackhole = acc; return acc + i;
+}
+static int loop_dispatch(int n) {
+    static const void *const t[3] = {&&A, &&B, &&C};
+    int acc = 0;
+    for (int i = 0; i < n; i++) {
+        goto *t[i % 3];
+    A: acc += 1; continue;
+    B: acc += 10; continue;
+    C: acc += 100; continue;
+    }
+    return acc;
+}
+static int shadow_and_fallthrough(int x) {
+    static const void *const tab[3] = {&&A, &&B, &&C};
+    int r = 0;
+    goto *tab[x % 3];
+A: { int v = 1; r += v; goto E; }
+B: { long long v = 7000000000LL; r += (int)(v / 1000000000LL); goto E; }
+C: { unsigned int v = 3; r += (int)v; }
+E:
+    switch (x) {
+    default: r += 1;
+    case 0: r += 2; break;
+    case 1: { int w = r; r = w + 4; break; }
+    case 2: r += 8; break;
+    }
+    return r;
+}
+int main(void) {
+    int sum = 0;
+    for (int n = 0; n < 8; n++) sum += state_machine(n);
+    sum += loop_dispatch(7);
+    for (int x = 0; x < 5; x++) sum += shadow_and_fallthrough(x);
+    return sum == 1168 ? 0 : 1;
+}
+"#;
+    harness::assert_all_levels_match_gcc(
+        "dispatch-structured-shapes",
+        src,
+        "派发重建在循环/跨标签/fallthrough switch/同名异型遮蔽上错值或漏块",
+    );
+}
+
 /// 发射形态（判据取两头，四件一起成立才算这批落地）：
 ///   ① 主表的分派是**一条** `jmp *(%rbp,%rcx,8)`，序言里基址只取一次；
 ///   ② 同一函数里没被选中的第二张表**不受影响**（仍是 lea+mov+jmp 三条）；

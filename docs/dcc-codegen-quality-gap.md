@@ -1242,6 +1242,32 @@ strict IR 2 689 块），但产物被 `force_flat` 的逐边 phi 拷贝撑爆：
 phi 拷贝而不是无条件全发），那是重建器一级的工作，不是准入判据的放宽。
 本轮把四道改动全部回退，只留下 §2.18.1 的目标集收窄作为它的输入。
 
+### 2.19 L3 第二刀：重建器级派发感知重建（2026-12-15）
+
+在 §2.18 收窄后的 `Dispatch.targets` 上把严格通道真正接到派发函数：
+
+* **派发感知重建**：`src/ssa/rebuild.rs::rebuild_dispatch_linear` 按 CFG 深度优先
+  布局块，后继紧邻时物理落入、真跨边才发 `goto`；`Dispatch` 按目标标签落块，
+  逐目标安排 phi 拷贝（同基名版本塌缩后为 no-op；混合基名用合成前驱选择变量
+  在目标入口分流）。`opt.rs` 放行 `Dispatch` 函数的多出口、块数预算与严格重试，
+  `DCC_DISPATCH_STRUCT=0` 回到旧路径。
+* **严格准入补洞**：严格通道不再拿 `switch_analysis` 近似重建 fallthrough switch
+  （VdbeExec 的 `switch(len)` 会静默丢贯穿）。剩余 switch 在严格 AST 克隆上由
+  `structure::lower_fallthrough_switches_for_ssa_in_func` 降成标签 + 显式 goto；
+  `build.rs` 的 `Dispatch` 入边提前到 phi 插入前，label phi 不再漏派发前驱。
+* **同名异型局部**：`ssa/scope_rename.rs` 在严格克隆上按词法作用域把冲突名字的
+  每个自动存储声明改成唯一名并同步改写引用，替代原来放宽 `decl_type_conflict`
+  闸门的错法（VdbeExec 的 `int i` / `i64 i`、`int n` / `u32 n`）。
+
+产物级读数：`sqlite3.c -O2` 全部 speedtest testsets `--verify` 哈希
+`65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39` 与基线逐位一致；
+`lvm.c -O2` 的 `luaV_execute` 链接进 Lua 后 `luafull.lua` 输出与基线逐字节一致；
+新增 `dispatch_structured_handles_loops_labels_fallthrough_and_shadow_types` 钉住
+循环内派发 / 跨标签 / fallthrough switch / 兄弟块同名异型四档与 gcc 一致。
+`sqlite3.o` 2 396 632 B（基线 2 367 760 B，+1.2%），speedtest 总耗时 8.87 s
+（基线 8.61 s，噪声内）；编译时间仍显著高于旧 analysis-only 路径（~35 s vs
+~10 s），后续可在超大派发 IR 的 pass 选择上继续收敛。
+
 ### 已排除的方向（有实测证据，不要重走）
 
 - **扩寄存器池**（`DCC_EXT_POOL=r8,r9,rsi,rdi`）：静态指令 384 955 → 397 296/403 967，
@@ -1529,15 +1555,15 @@ memset 内联、继续加窥孔规则、函数克隆。
 |---|---|---|
 | 间接派发目标集识别（跳表 / 符号边） | **完成** | `Dispatch.targets` 收窄到 `&&label` 表项；运行期指针回退全标号；`DCC_DISPATCH_TARGETS=0` A/B。§2.18.1 |
 | 严格通道 + `force_flat` 承接派发函数 | **实测否决（已回退）** | 四道闸门全开后 VdbeExec 进管线，但 `.text` +73.8%、静态指令 +47.7%、编译 6.1×；平坦重建的逐边 phi 拷贝撑爆派发环。§2.18.2 |
-| 非结构化派发函数的可分配 IR | **未开始** | 需要派发感知的结构化重建（不是放宽准入）；入口是已收窄的目标集 |
+| 非结构化派发函数的可分配 IR | **完成** | 严格通道 + 派发感知重建（目标标签/逐边 phi/落入布局）；`DCC_DISPATCH_STRUCT=0` 回退；§2.19 |
+| 同名遮蔽类型冲突 / 剩余 fallthrough switch | **完成** | 严格克隆上词法域唯一化 + 标签化 switch 降级；§2.19 |
 | 全局寄存器分配 / 目标感知指令选择 | **未开始** | 入口同 L2 剩余项：11.25 G 帧流量、`%rax` 物化 |
 
 ### 下一批动作（按序）
 
-1. 重建器一级：让结构化重建把 `Dispatch.targets` 当成已知多路分支，逐边安排
-   phi 拷贝（替代 `force_flat` 的无条件全发），先在一个 opcode 数较少的 computed-goto
-   夹具上把 `.text` 与 `-O0≡-O2` 钉绿，再上 `sqlite3VdbeExec`（2 689 块）。
-2. 同名遮蔽的类型冲突要真正解决：parser 只重命名嵌套遮蔽，兄弟 case 块的
-   `int`/`u64` 同名（VdbeExec 的 `len`/`ii`）需按作用域唯一化，而不是放宽类型闸门。
-3. 结果寄存器仍活的 `++/--`/RMW：需要旧值保留 + 新值复用，属于分配问题，不重复做
+1. ~~重建器一级：`Dispatch` 多路分支 + 逐边 phi + VdbeExec 可重建~~（§2.19 完成）。
+2. ~~同名遮蔽类型冲突唯一化~~（§2.19 完成）。
+3. 超大派发函数的编译时间（VdbeExec 全量 SSA pass 仍占大头）与静态码尺寸增量，
+   后续在 pass 选择 / 条件 CFG 收缩上优化。
+4. 结果寄存器仍活的 `++/--`/RMW：需要旧值保留 + 新值复用，属于分配问题，不重复做
    块内窥孔；等 L3 的 IR 落地后再处理。

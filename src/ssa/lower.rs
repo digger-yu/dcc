@@ -314,6 +314,7 @@ pub(super) fn collect_local_decls(
     // 必须退回 AST 通路（`unpackint` 的 `lua_Unsigned mask` / `int mask` 就是
     // 实测形状：64 位 mask 被按 32 位发，符号扩展整段失效）。
     conflict: &mut Option<String>,
+    all_conflicts: &mut Vec<String>,
 ) {
     for item in items {
         match item {
@@ -323,9 +324,11 @@ pub(super) fn collect_local_decls(
                     if types
                         .get(v.name.name.as_str())
                         .is_some_and(|prev| *prev != v.ty)
-                        && conflict.is_none()
                     {
-                        *conflict = Some(v.name.name.to_string());
+                        all_conflicts.push(v.name.name.to_string());
+                        if conflict.is_none() {
+                            *conflict = Some(v.name.name.to_string());
+                        }
                     }
                     out.insert(v.name.name.to_string());
                     types.insert(v.name.name.to_string(), v.ty.clone());
@@ -345,11 +348,19 @@ pub(super) fn collect_local_decls(
                 // `&__inl2$_in` 的基名不是局部对象 ⇒ 副本按 SSA 值发射，随后被
                 // DCE 当死值删掉，取址指向未初始化的槽（-O2 段错误）。
                 if let Some(init) = &v.init {
-                    collect_local_decls_expr(init, out, types, quals, regnames, conflict);
+                    collect_local_decls_expr(
+                        init,
+                        out,
+                        types,
+                        quals,
+                        regnames,
+                        conflict,
+                        all_conflicts,
+                    );
                 }
             },
             BlockItem::Stmt(s) => {
-                collect_local_decls_stmt(s, out, types, quals, regnames, conflict)
+                collect_local_decls_stmt(s, out, types, quals, regnames, conflict, all_conflicts)
             },
             _ => {},
         }
@@ -367,6 +378,7 @@ fn collect_local_decls_stmt(
     // 必须退回 AST 通路（`unpackint` 的 `lua_Unsigned mask` / `int mask` 就是
     // 实测形状：64 位 mask 被按 32 位发，符号扩展整段失效）。
     conflict: &mut Option<String>,
+    all_conflicts: &mut Vec<String>,
 ) {
     // 本函数必须是**穷举**的: `is_local_object` 以 `original_locals` 为「局部」的唯一真源,
     // 漏掉任何一个可以携带声明的语句形态, 就会把该形态里声明的局部变量误判为文件
@@ -379,15 +391,15 @@ fn collect_local_decls_stmt(
     // 函数进 SSA（解锁 StmtExpr 之后），重建会把这些名字按隐式 `int` 处理。
     match s {
         Stmt::Block { b, .. } => {
-            collect_local_decls(&b.items, out, types, quals, regnames, conflict)
+            collect_local_decls(&b.items, out, types, quals, regnames, conflict, all_conflicts)
         },
         Stmt::If {
             cond, then_, else_, ..
         } => {
-            collect_local_decls_expr(cond, out, types, quals, regnames, conflict);
-            collect_local_decls_stmt(then_, out, types, quals, regnames, conflict);
+            collect_local_decls_expr(cond, out, types, quals, regnames, conflict, all_conflicts);
+            collect_local_decls_stmt(then_, out, types, quals, regnames, conflict, all_conflicts);
             if let Some(e) = else_ {
-                collect_local_decls_stmt(e, out, types, quals, regnames, conflict);
+                collect_local_decls_stmt(e, out, types, quals, regnames, conflict, all_conflicts);
             }
         },
         // `for (int i = 0; ...)` 的声明藏在 init 语句里, 与 body 同等重要。
@@ -399,23 +411,23 @@ fn collect_local_decls_stmt(
             ..
         } => {
             if let Some(i) = init {
-                collect_local_decls_stmt(i, out, types, quals, regnames, conflict);
+                collect_local_decls_stmt(i, out, types, quals, regnames, conflict, all_conflicts);
             }
             if let Some(c) = cond {
-                collect_local_decls_expr(c, out, types, quals, regnames, conflict);
+                collect_local_decls_expr(c, out, types, quals, regnames, conflict, all_conflicts);
             }
             if let Some(st) = step {
-                collect_local_decls_expr(st, out, types, quals, regnames, conflict);
+                collect_local_decls_expr(st, out, types, quals, regnames, conflict, all_conflicts);
             }
-            collect_local_decls_stmt(body, out, types, quals, regnames, conflict);
+            collect_local_decls_stmt(body, out, types, quals, regnames, conflict, all_conflicts);
         },
         Stmt::While { cond, body, .. } => {
-            collect_local_decls_expr(cond, out, types, quals, regnames, conflict);
-            collect_local_decls_stmt(body, out, types, quals, regnames, conflict);
+            collect_local_decls_expr(cond, out, types, quals, regnames, conflict, all_conflicts);
+            collect_local_decls_stmt(body, out, types, quals, regnames, conflict, all_conflicts);
         },
         Stmt::Do { body, cond, .. } => {
-            collect_local_decls_stmt(body, out, types, quals, regnames, conflict);
-            collect_local_decls_expr(cond, out, types, quals, regnames, conflict);
+            collect_local_decls_stmt(body, out, types, quals, regnames, conflict, all_conflicts);
+            collect_local_decls_expr(cond, out, types, quals, regnames, conflict, all_conflicts);
         },
         Stmt::Switch {
             expr,
@@ -423,31 +435,39 @@ fn collect_local_decls_stmt(
             prelude,
             ..
         } => {
-            collect_local_decls_expr(expr, out, types, quals, regnames, conflict);
-            collect_local_decls(prelude, out, types, quals, regnames, conflict);
+            collect_local_decls_expr(expr, out, types, quals, regnames, conflict, all_conflicts);
+            collect_local_decls(prelude, out, types, quals, regnames, conflict, all_conflicts);
             for c in cases {
-                collect_local_decls(&c.body.items, out, types, quals, regnames, conflict);
+                collect_local_decls(
+                    &c.body.items,
+                    out,
+                    types,
+                    quals,
+                    regnames,
+                    conflict,
+                    all_conflicts,
+                );
             }
         },
         Stmt::Label { stmt, .. } => {
-            collect_local_decls_stmt(stmt, out, types, quals, regnames, conflict);
+            collect_local_decls_stmt(stmt, out, types, quals, regnames, conflict, all_conflicts);
         },
         Stmt::Return { val: Some(e), .. } | Stmt::Expr { e, .. } => {
-            collect_local_decls_expr(e, out, types, quals, regnames, conflict);
+            collect_local_decls_expr(e, out, types, quals, regnames, conflict, all_conflicts);
         },
         Stmt::GotoIndirect { expr, .. } => {
-            collect_local_decls_expr(expr, out, types, quals, regnames, conflict);
+            collect_local_decls_expr(expr, out, types, quals, regnames, conflict, all_conflicts);
         },
         Stmt::AsmGoto { data, .. } => {
             let crate::ast::AsmGotoPayload {
                 outputs, inputs, ..
             } = &**data;
             for x in outputs.iter().chain(inputs.iter()) {
-                collect_local_decls_expr(x, out, types, quals, regnames, conflict);
+                collect_local_decls_expr(x, out, types, quals, regnames, conflict, all_conflicts);
             }
         },
         Stmt::Invoke { call, .. } => {
-            collect_local_decls_stmt(call, out, types, quals, regnames, conflict)
+            collect_local_decls_stmt(call, out, types, quals, regnames, conflict, all_conflicts)
         },
         // 以下形态不可能包含声明或子表达式: 控制流边 / 空语句。
         Stmt::Return { val: None, .. }
@@ -477,29 +497,30 @@ fn collect_local_decls_expr(
     // 必须退回 AST 通路（`unpackint` 的 `lua_Unsigned mask` / `int mask` 就是
     // 实测形状：64 位 mask 被按 32 位发，符号扩展整段失效）。
     conflict: &mut Option<String>,
+    all_conflicts: &mut Vec<String>,
 ) {
     match e {
         Expr::StmtExpr { block, .. } => {
-            collect_local_decls(&block.items, out, types, quals, regnames, conflict)
+            collect_local_decls(&block.items, out, types, quals, regnames, conflict, all_conflicts)
         },
         Expr::Binop { l, r, .. }
         | Expr::Assign { l, r, .. }
         | Expr::Comma { l, r, .. }
         | Expr::Index { arr: l, idx: r, .. } => {
-            collect_local_decls_expr(l, out, types, quals, regnames, conflict);
-            collect_local_decls_expr(r, out, types, quals, regnames, conflict);
+            collect_local_decls_expr(l, out, types, quals, regnames, conflict, all_conflicts);
+            collect_local_decls_expr(r, out, types, quals, regnames, conflict, all_conflicts);
         },
         Expr::Cond {
             cond, then_, else_, ..
         } => {
-            collect_local_decls_expr(cond, out, types, quals, regnames, conflict);
-            collect_local_decls_expr(then_, out, types, quals, regnames, conflict);
-            collect_local_decls_expr(else_, out, types, quals, regnames, conflict);
+            collect_local_decls_expr(cond, out, types, quals, regnames, conflict, all_conflicts);
+            collect_local_decls_expr(then_, out, types, quals, regnames, conflict, all_conflicts);
+            collect_local_decls_expr(else_, out, types, quals, regnames, conflict, all_conflicts);
         },
         Expr::Call { callee, args, .. } => {
-            collect_local_decls_expr(callee, out, types, quals, regnames, conflict);
+            collect_local_decls_expr(callee, out, types, quals, regnames, conflict, all_conflicts);
             for a in args {
-                collect_local_decls_expr(a, out, types, quals, regnames, conflict);
+                collect_local_decls_expr(a, out, types, quals, regnames, conflict, all_conflicts);
             }
         },
         Expr::Unary { e: x, .. }
@@ -516,17 +537,29 @@ fn collect_local_decls_expr(
         | Expr::PreDec { e: x, .. }
         | Expr::Member { expr: x, .. }
         | Expr::VaArg { ap: x, .. } => {
-            collect_local_decls_expr(x, out, types, quals, regnames, conflict)
+            collect_local_decls_expr(x, out, types, quals, regnames, conflict, all_conflicts)
         },
         Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
             for it in inits {
                 match it {
-                    crate::ast::InitItem::Expr(x) => {
-                        collect_local_decls_expr(x, out, types, quals, regnames, conflict)
-                    },
-                    crate::ast::InitItem::Designated { value, .. } => {
-                        collect_local_decls_expr(value, out, types, quals, regnames, conflict)
-                    },
+                    crate::ast::InitItem::Expr(x) => collect_local_decls_expr(
+                        x,
+                        out,
+                        types,
+                        quals,
+                        regnames,
+                        conflict,
+                        all_conflicts,
+                    ),
+                    crate::ast::InitItem::Designated { value, .. } => collect_local_decls_expr(
+                        value,
+                        out,
+                        types,
+                        quals,
+                        regnames,
+                        conflict,
+                        all_conflicts,
+                    ),
                 }
             }
         },
@@ -535,7 +568,7 @@ fn collect_local_decls_expr(
                 outputs, inputs, ..
             } = &**data;
             for x in outputs.iter().chain(inputs.iter()) {
-                collect_local_decls_expr(x, out, types, quals, regnames, conflict);
+                collect_local_decls_expr(x, out, types, quals, regnames, conflict, all_conflicts);
             }
         },
         // 无子表达式 / 无块: 常量、名字、类型算子、标签地址。

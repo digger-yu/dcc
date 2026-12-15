@@ -320,6 +320,25 @@ pub fn dispatch_targets_enabled() -> bool {
     })
 }
 
+/// L3：允许含 `Dispatch` 的函数走严格通道的完整 SSA 往返（派发感知重建）。
+///
+/// 以前这类函数卡在 analysis-only：只回填寄存器家，跑不到 GVN/SCCP，也没有
+/// 按 IR 干涉图做的全局分配。现在放行四道闸门（multi-exit×2、块数预算、剩余
+/// switch/同名遮蔽/短路 bail），重建侧走 `rebuild_dispatch_linear`：派发目标
+/// 按已知多路分支逐边安排 phi 拷贝，块间只保留必要标签与落入跳转。
+/// 默认开；`DCC_DISPATCH_STRUCT=0` 退回旧路径做 A/B。
+pub fn dispatch_struct_rebuild_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_DISPATCH_STRUCT")
+            .map(|v| {
+                let t = v.trim();
+                t.is_empty() || t != "0"
+            })
+            .unwrap_or(true)
+    })
+}
+
 /// `DCC_SSA_UNSTRUCT_ONLY`：把上面的重建限制在名单内的函数（空 = 不限制）。
 ///
 /// 只用于分诊：整文件级 ddmin 只能靠名单，单名开关跑几千轮。不进任何判据。
@@ -543,6 +562,249 @@ pub fn lower_switches_in_func(f: &mut FuncDecl) -> bool {
         lower_switches_in_block(body)
     } else {
         false
+    }
+}
+
+/// L3 严格通道专用：把 `lower_switches_in_func` 放弃的 switch（典型是真
+/// fallthrough，如 VdbeExec 的 `switch(len){ default: ... /* fallthrough */ case 6: ... }`）
+/// 改写成「标签 + 显式 goto」的块。只改 AST 克隆（strict 构建拒收时原形不动）。
+///
+/// 与 if-chain 降级的分工：if-chain 仍负责绝大多数普通 switch；这里只在严格
+/// 重建通道前做补漏，因此可以接受标签/goto 这种重建器已经能表达的形状：
+///   * dispatch: `sel = expr; if (sel == v) goto L; ...; goto default/end;`
+///   * case 体按**源码物理序**紧跟各自标签发射 ⇒ 非空体落空自然贯穿下一支；
+///   * 绑定到本 switch 的 `break` 改写成 `goto end`（不套 do-while，避免把
+///     switch 内的 `continue` 误绑到内层 do）；嵌套循环/switch 里的 break 不动。
+pub fn lower_fallthrough_switches_for_ssa_in_func(f: &mut FuncDecl) -> bool {
+    let Some(body) = &mut f.body else {
+        return false;
+    };
+    let mut seq: u32 = 0;
+    lower_swf_block(body, &mut seq)
+}
+
+fn lower_swf_block(block: &mut Block, seq: &mut u32) -> bool {
+    let mut modified = false;
+    let mut out: Vec<BlockItem> = Vec::with_capacity(block.items.len());
+    for mut item in block.items.drain(..) {
+        if let BlockItem::Stmt(s) = &mut item {
+            if matches!(s, Stmt::Switch { .. }) {
+                if let Some(new_stmt) = lower_switch_fallthrough(s, seq) {
+                    *s = new_stmt;
+                    modified = true;
+                }
+            }
+            lower_swf_stmt(s, seq);
+        } else if let BlockItem::Decl(Decl::Func(nf)) = &mut item {
+            if let Some(b) = &mut nf.body {
+                if lower_swf_block(b, seq) {
+                    modified = true;
+                }
+            }
+        }
+        out.push(item);
+    }
+    block.items = out;
+    modified
+}
+
+fn lower_swf_stmt(s: &mut Stmt, seq: &mut u32) {
+    match s {
+        Stmt::If { then_, else_, .. } => {
+            lower_swf_stmt(then_, seq);
+            if let Some(e) = else_ {
+                lower_swf_stmt(e, seq);
+            }
+        },
+        Stmt::While { body, .. } | Stmt::Do { body, .. } | Stmt::For { body, .. } => {
+            lower_swf_stmt(body, seq);
+        },
+        Stmt::Block { b, .. } => {
+            lower_swf_block(b, seq);
+        },
+        Stmt::Switch { cases, .. } => {
+            for c in cases.iter_mut() {
+                lower_swf_block(&mut c.body, seq);
+            }
+        },
+        Stmt::Label { stmt, .. } => lower_swf_stmt(stmt, seq),
+        _ => {},
+    }
+}
+
+fn lower_switch_fallthrough(s: &Stmt, seq: &mut u32) -> Option<Stmt> {
+    let Stmt::Switch {
+        expr,
+        cases,
+        prelude,
+        span,
+    } = s
+    else {
+        return None;
+    };
+    if cases.is_empty() {
+        return Some(Stmt::Block {
+            b: Block {
+                items: Vec::new(),
+                span: span.clone(),
+            },
+            span: span.clone(),
+        });
+    }
+    let id = *seq;
+    *seq += 1;
+    let c_label = |i: usize| format!("__swf_c{}_{}", id, i);
+    let d_label = format!("__swf_d{id}");
+    let e_label = format!("__swf_e{id}");
+    let sel_name = format!("__swf_sel_{id}");
+    let sel_ty = expr_ty(expr);
+    let sel_ident = |sp: &Span| Expr::Ident {
+        name: Ident {
+            name: sel_name.clone().into(),
+            span: sp.clone(),
+        },
+        span: sp.clone(),
+        ty: sel_ty.clone(),
+    };
+    let mut items: Vec<BlockItem> = vec![BlockItem::Decl(Decl::Var(Box::new(
+        crate::opt::plain_var_decl(sel_ty.clone(), sel_name.clone(), Some(expr.clone()), span),
+    )))];
+    let mut default_idx: Option<usize> = None;
+    for (i, c) in cases.iter().enumerate() {
+        let Some(v) = &c.val else {
+            default_idx = Some(i);
+            continue;
+        };
+        let cond = if let Some(re) = &c.range_end {
+            let ge = Expr::Binop {
+                op: BinOp::Ge,
+                l: Box::new(sel_ident(&c.span)),
+                r: Box::new(v.clone()),
+                span: c.span.clone(),
+                ty: Type::Int,
+            };
+            let le = Expr::Binop {
+                op: BinOp::Le,
+                l: Box::new(sel_ident(&c.span)),
+                r: Box::new(re.clone()),
+                span: c.span.clone(),
+                ty: Type::Int,
+            };
+            Expr::Binop {
+                op: BinOp::AndAnd,
+                l: Box::new(ge),
+                r: Box::new(le),
+                span: c.span.clone(),
+                ty: Type::Int,
+            }
+        } else {
+            Expr::Binop {
+                op: BinOp::EqEq,
+                l: Box::new(sel_ident(&c.span)),
+                r: Box::new(v.clone()),
+                span: c.span.clone(),
+                ty: Type::Int,
+            }
+        };
+        items.push(BlockItem::Stmt(Stmt::If {
+            cond,
+            then_: Box::new(Stmt::Goto {
+                target: Ident {
+                    name: c_label(i).into(),
+                    span: c.span.clone(),
+                },
+                span: c.span.clone(),
+            }),
+            else_: None,
+            span: c.span.clone(),
+        }));
+    }
+    let goto_default = if default_idx.is_some() {
+        d_label.clone()
+    } else {
+        e_label.clone()
+    };
+    items.push(BlockItem::Stmt(Stmt::Goto {
+        target: Ident {
+            name: goto_default.into(),
+            span: span.clone(),
+        },
+        span: span.clone(),
+    }));
+    // prelude（第一个 case 之前的语句）在 C 里不会顺序执行，只在被 goto 命中时执行。
+    items.extend(prelude.iter().cloned());
+    for (i, c) in cases.iter().enumerate() {
+        let label = if c.val.is_some() { c_label(i) } else { d_label.clone() };
+        let mut body_items = c.body.items.clone();
+        rewrite_swf_breaks(&mut body_items, &e_label);
+        items.push(BlockItem::Stmt(Stmt::Label {
+            name: Ident {
+                name: label.into(),
+                span: c.span.clone(),
+            },
+            stmt: Box::new(Stmt::Block {
+                b: Block {
+                    items: body_items,
+                    span: c.span.clone(),
+                },
+                span: c.span.clone(),
+            }),
+            span: c.span.clone(),
+        }));
+    }
+    items.push(BlockItem::Stmt(Stmt::Label {
+        name: Ident {
+            name: e_label.into(),
+            span: span.clone(),
+        },
+        stmt: Box::new(Stmt::Block {
+            b: Block {
+                items: Vec::new(),
+                span: span.clone(),
+            },
+            span: span.clone(),
+        }),
+        span: span.clone(),
+    }));
+    Some(Stmt::Block {
+        b: Block {
+            items,
+            span: span.clone(),
+        },
+        span: span.clone(),
+    })
+}
+
+fn rewrite_swf_breaks(items: &mut [BlockItem], end_label: &str) {
+    for item in items {
+        if let BlockItem::Stmt(s) = item {
+            rewrite_swf_break_stmt(s, end_label);
+        }
+    }
+}
+
+fn rewrite_swf_break_stmt(s: &mut Stmt, end_label: &str) {
+    match s {
+        Stmt::Break { span, .. } => {
+            *s = Stmt::Goto {
+                target: Ident {
+                    name: end_label.to_string().into(),
+                    span: span.clone(),
+                },
+                span: span.clone(),
+            };
+        },
+        Stmt::If { then_, else_, .. } => {
+            rewrite_swf_break_stmt(then_, end_label);
+            if let Some(e) = else_ {
+                rewrite_swf_break_stmt(e, end_label);
+            }
+        },
+        Stmt::Block { b, .. } => rewrite_swf_breaks(&mut b.items, end_label),
+        Stmt::Label { stmt, .. } => rewrite_swf_break_stmt(stmt, end_label),
+        // break 绑定更内层的循环/switch，不得改写到外层 switch 的出口。
+        Stmt::While { .. } | Stmt::Do { .. } | Stmt::For { .. } | Stmt::Switch { .. } => {},
+        _ => {},
     }
 }
 

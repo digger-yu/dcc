@@ -43,10 +43,20 @@ const DEFAULT_REBUILD_STEPS: usize = 20_000;
 // 巨型 CFG 的全量 dominator 集是 Θ(B²)；越过此限直接走线性 CFG 直译。
 pub(super) const MAX_STRUCTURED_REBUILD_BLOCKS: usize = 2048;
 
+/// L3 dispatch-aware：含 `Dispatch` 的函数在本开关下走结构化重建。
+/// 判据与 `opt.rs` 的 promotion 一致 —— 只认 IR 上真有 `Dispatch` 的函数。
+fn dispatch_struct_rebuild(func: &Function) -> bool {
+    crate::ssa::structure::dispatch_struct_rebuild_enabled()
+        && func
+            .blocks
+            .values()
+            .any(|b| matches!(b.term, crate::ssa::ir::Terminator::Dispatch { .. }))
+}
+
 pub(super) fn needs_flat_rebuild(func: &Function) -> bool {
     func.force_flat
-        || func.blocks.len() > MAX_STRUCTURED_REBUILD_BLOCKS
-        || crate::ssa::has_multi_exit_cycle(func)
+        || (func.blocks.len() > MAX_STRUCTURED_REBUILD_BLOCKS && !dispatch_struct_rebuild(func))
+        || (crate::ssa::has_multi_exit_cycle(func) && !dispatch_struct_rebuild(func))
         // 版本分裂（`DCC_VERSION_HOME`）后，同基名的不同版本是**不同的 AST 局部**，
         // 结构化重建不能再把 phi dest 当成「某个入值版本的别名」折叠 —— 那条路径
         // 假定一个基名在重建后是一个可变变量。平面化重建用 `emit_phi_copies` 在
@@ -66,6 +76,9 @@ thread_local! {
     static REBUILD_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// 本次重建是否已经超预算（一旦置位，后续循环头一律不再展开）。
     static CYCLE_OVER_BUDGET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// L3 dispatch-aware：派发汇聚块必须贴出标签（目标臂的 Goto 要落点）。
+    static DISPATCH_JOINS: std::cell::RefCell<HashSet<String>> =
+        std::cell::RefCell::new(HashSet::new());
     /// 本次重建是否因「短路右操作数被落到守卫之外」而作废（判据在
     /// `inline_temps::lazy_operand_landed`，一旦置位整函数退出 SSA 往返）。
     static LAZY_GUARD_LANDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -289,6 +302,7 @@ pub fn rebuild_block(func: &Function) -> Block {
     REBUILD_STEPS.with(|c| c.set(0));
     CYCLE_OVER_BUDGET.with(|c| c.set(false));
     LAZY_GUARD_LANDED.with(|c| c.set(false));
+    DISPATCH_JOINS.with(|s| s.borrow_mut().clear());
     clear_rebuild_caches();
     let mut items: Vec<BlockItem> = Vec::new();
     let entry = func.entry.clone();
@@ -309,7 +323,8 @@ pub fn rebuild_block(func: &Function) -> Block {
     // 退路，导致带 try/局部析构的函数有 inexpressible 循环时硬发半截结构化 AST：实测
     // gcc.cc::do_spec_1 (2 个垫块, while_cond.6 出口被判成 `expressible=false`) 把
     // `while ((c = *p++))` 的 NUL 退出边接回循环体, p 越界 SIGSEGV (xgcc --version rc=139)。
-    let flat = needs_flat_rebuild(func);
+    let dispatch_linear = dispatch_struct_rebuild(func);
+    let flat = needs_flat_rebuild(func) || dispatch_linear;
     if std::env::var("DCC_LOOPDBG").is_ok() {
         eprintln!(
             "[loopdbg] rebuild fn={} flat={flat} blocks={} eh={}",
@@ -517,7 +532,11 @@ pub fn rebuild_block(func: &Function) -> Block {
     let decl_end = items.len();
     if flat {
         // 平面化已经发射了**所有**块 (含回入点标签)，不需要 EH 尾巴补发。
-        rebuild_flat(func, &mut cx, &mut items);
+        if dispatch_linear {
+            rebuild_dispatch_linear(func, &mut cx, &mut items);
+        } else {
+            rebuild_flat(func, &mut cx, &mut items);
+        }
         // 平面化给每个源 label 发 `label.<源名>`。计算跳转的静态表里的 `&&label`
         // 与显式 `goto label` 还带着源名，必须同步改到新名字 —— 否则 tail jump
         // 会跳到一个不存在的标号（实测所有 computed-goto 样例在 -O1+ 直接 SIGSEGV）。
@@ -1121,7 +1140,8 @@ fn rebuild_bb(
     //
     // 本检查必须在 `is_cycle_entry` 之前: 回入点恰好是循环头 (如 `while (true)` 里
     // 最后一句是 try) 时, 标签仍要发在循环之前, `goto` 才能正确重入循环。
-    if func.is_forced_label(bb_name) {
+    let dispatch_join_label = DISPATCH_JOINS.with(|s| s.borrow().contains(bb_name));
+    if func.is_forced_label(bb_name) || dispatch_join_label {
         let label_key = format!("eh_label#{}", bb_name);
         if cx.visited.insert(label_key) {
             out.push(BlockItem::Stmt(Stmt::Label {
@@ -1415,12 +1435,111 @@ fn rebuild_bb(
             }
         },
         Terminator::Unreachable => {},
-        // 构造上到不了这里：`Dispatch` 只由 `goto *expr` 产生，而含 computed goto 的
-        // 函数在 `opt::run_ssa_passes` 里走 analysis-only 路径（只取分配决策，体不重建）。
-        // 不发语句而不是 `unreachable!()`：万一闸门以后被放开，产物会明显地落空（顺着
-        // 下一条语句继续），而 debug 构建里的断言会立即指出真因。
-        Terminator::Dispatch { .. } => {
-            debug_assert!(false, "Dispatch 不应进入 SSA→AST 重建（analysis-only 闸门失效）");
+        // L3 dispatch-aware：把 `goto *表[下标]` 当作已知目标集的多路分支重建。
+        // 与 SwitchTable 同一纪律：① 先发 `GotoIndirect` 原样交回运行期目标表达式；
+        // ② 每个目标一块，带自己的 visited/env 副本（避免在汇聚点互相吃掉）；
+        // ③ 汇聚块用 `hard_stop` 划界，只在全部目标之后发一次 —— 这正是平坦重建
+        //    逐块展开做不到的那份紧凑（VdbeExec 186 目标 × M 活值的 phi 拷贝）。
+        // 非本开关的路径保持原来的 debug_assert（analysis-only 闸门失效才会到这）。
+        Terminator::Dispatch { target, targets } => {
+            if !dispatch_struct_rebuild(func) {
+                debug_assert!(false, "Dispatch 不应进入 SSA→AST 重建（analysis-only 闸门失效）");
+                return;
+            }
+            out.push(BlockItem::Stmt(Stmt::GotoIndirect {
+                expr: Box::new(resolve_operand(target, cx.env, subst, func)),
+                span: func.span.clone(),
+            }));
+            // 汇聚块取后支配者，与 SwitchTable 的 switch_join 同一口径；循环体内只认
+            // 仍在 body_set / 就是循环头的点，循环外退出边交给 rebuild_cycle 的出口计划。
+            let dispatch_join: Option<String> = {
+                let ipdom = cx.ipdom;
+                ipdom.get(bb_name).cloned().filter(|j| {
+                    j != bb_name
+                        && func.blocks.contains_key(j.as_str())
+                        && match loop_ctx {
+                            Some((lh, body_set)) => j == lh || body_set.contains(j),
+                            None => true,
+                        }
+                })
+            };
+            for t in targets {
+                // 多个派发块可能共享同一批目标 label BB（本夹具就有两处 goto *）。
+                // label 只能定义一次：第一次带正文发标签，后续只发 phi 拷贝 + Goto。
+                let label_key = format!("dispatch_label#{t}");
+                let already = !cx.visited.insert(label_key);
+                let mut target_items: Vec<BlockItem> = Vec::new();
+                let mut target_env = cx.env.clone();
+                let mut target_visited = cx.visited.clone();
+                emit_phi_copies(func, subst, cx.env, bb_name, t, &mut target_items);
+                if already {
+                    out.extend(target_items);
+                    out.push(BlockItem::Stmt(Stmt::Goto {
+                        target: crate::ast::Ident {
+                            name: t.clone().into(),
+                            span: func.span.clone(),
+                        },
+                        span: func.span.clone(),
+                    }));
+                    continue;
+                }
+                if cx.hard_stop.as_deref() != Some(t.as_str()) {
+                    rebuild_bb(
+                        t,
+                        &mut RebuildCtx {
+                            func,
+                            doms,
+                            ipdom: cx.ipdom,
+                            subst,
+                            visited: &mut target_visited,
+                            env: &mut target_env,
+                            hard_stop: dispatch_join.clone(),
+                        },
+                        &mut target_items,
+                        loop_ctx,
+                        None,
+                    );
+                }
+                // 目标正文在汇聚块处被 `hard_stop` 截住（Jump 的目标正是它 ⇒
+                // rebuild_bb 第一行就返回，不发 Goto）。这里补一条显式跳转，否则
+                // 各 case 顺序落到下一 label —— 实测所有输入都算成同一个分支。
+                if switch_case_needs_break(&target_items) {
+                    if let Some(j) = dispatch_join.as_deref() {
+                        target_items.push(BlockItem::Stmt(Stmt::Goto {
+                            target: crate::ast::Ident {
+                                name: j.to_string().into(),
+                                span: func.span.clone(),
+                            },
+                            span: func.span.clone(),
+                        }));
+                    }
+                }
+                out.push(BlockItem::Stmt(Stmt::Label {
+                    name: crate::ast::Ident {
+                        name: t.clone().into(),
+                        span: func.span.clone(),
+                    },
+                    stmt: Box::new(Stmt::Block {
+                        b: Block {
+                            items: target_items,
+                            span: func.span.clone(),
+                        },
+                        span: func.span.clone(),
+                    }),
+                    span: func.span.clone(),
+                }));
+            }
+            if let Some(j) = dispatch_join {
+                // 目标臂的 `Goto(j)` 必须有落点。汇聚块由外层结构 (if/loop) 发射，
+                // 结构化重建平时把它内联进单一路径、不发标签 —— 登记到本集合后，
+                // `rebuild_bb` 的强制标签门会保证它在被发时贴出 `Stmt::Label`。
+                DISPATCH_JOINS.with(|s| s.borrow_mut().insert(j.clone()));
+                // 续体在目标标签之后发一次（与 `Stmt::Switch` 同一口径）；若它同时
+                // 是本层停止点，交给外层发射。
+                if Some(j.as_str()) != stop_at {
+                    rebuild_bb(&j, cx, out, loop_ctx, stop_at);
+                }
+            }
         },
         Terminator::SwitchTable {
             idx,
@@ -1946,6 +2065,506 @@ fn rebuild_cycle(
 /// 语义就是 CFG 本身, 不需要恢复结构化形状。phi 由前驱在**边上**赋值 (SSA 并行
 /// 拷贝语义), 所以 `env` 不再承担「按路径选版本」的职责: 同 base 的所有 SSA 版本
 /// 都落到同一个局部变量, 与 `emit_rebuild_inst` 写左端时用的是同一份名字。
+/// L3 dispatch-aware 的线性直译（派发函数的结构化重建作废/超预算时的正确退路）。
+///
+/// 与 `rebuild_flat` 的区别：
+///   * 只为真正需要落点的块贴标签（派发目标 / 源标签 / 非落入边目标），而不是每块一枚；
+///   * 后继恰好在下一物理位置时不发 `goto`（落入），二分支的一侧落入时直接发
+///     条件跳转，另一侧才带显式 `goto`；
+///   * `Dispatch` 边的 phi 拷贝按目标在标签入口补（同基名版本塌缩后是 no-op，
+///     只有混合基名才需要；必要时用合成前驱选择变量区分派发边与普通边）。
+///
+/// 语义上与逐块 CFG 直译等价，但码尺寸不再随块数每条边都长一对 Label/Goto ——
+/// 这正是 §2.18.2 否决「严格通道 + force_flat」时量到的 +47.7% 静态指令来源。
+fn rebuild_dispatch_linear(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut Vec<BlockItem>) {
+    let subst = cx.subst;
+    let span = func.span.clone();
+    // 块序按 CFG 深度优先布局：让 `Jump` / `Branch` 的优先后继紧挨源块，这样
+    // 绝大多数边能靠物理落入表达，只有真正跨分支的边才发 `goto`。旧口径直接
+    // 用构造期 block_order，`cond-cfg` 展开后的块常常与源块不相邻，静态指令和
+    // 跳转都被无谓的 label/goto 撑大。
+    let ordered = ordered_block_names(func);
+    let mut names: Vec<String> = Vec::with_capacity(ordered.len());
+    let mut placed: HashSet<String> = HashSet::with_capacity(ordered.len());
+    let layout_succs = |n: &str| -> Vec<String> {
+        let Some(bb) = func.blocks.get(n) else {
+            return Vec::new();
+        };
+        match &bb.term {
+            Terminator::Jump(t) => vec![t.clone()],
+            Terminator::Branch { t, f, .. } => vec![t.clone(), f.clone()],
+            Terminator::SwitchTable {
+                targets, default, ..
+            } => {
+                let mut v = targets.clone();
+                v.push(default.clone());
+                v
+            },
+            // Dispatch 的运行期落点由跳表决定，静态上不从它选物理后继；
+            // 目标臂留给后面的有序扫描（block_order 保持源码序）。
+            Terminator::Dispatch { .. } | Terminator::Ret { .. } | Terminator::Unreachable => {
+                Vec::new()
+            },
+        }
+    };
+    let visit_from = |start: String, names: &mut Vec<String>, placed: &mut HashSet<String>| {
+        let mut stack = vec![start];
+        while let Some(n) = stack.pop() {
+            if !placed.insert(n.clone()) {
+                continue;
+            }
+            names.push(n.clone());
+            let succs = layout_succs(&n);
+            for s in succs.into_iter().rev() {
+                if !placed.contains(&s) && func.blocks.contains_key(&s) {
+                    stack.push(s);
+                }
+            }
+        }
+    };
+    visit_from(func.entry.clone(), &mut names, &mut placed);
+    for n in &ordered {
+        if !placed.contains(n) && func.blocks.contains_key(n) {
+            visit_from(n.clone(), &mut names, &mut placed);
+        }
+    }
+    let pos_of: HashMap<&str, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+    let next_of = |name: &str| -> Option<&str> {
+        pos_of
+            .get(name)
+            .and_then(|&i| names.get(i + 1))
+            .map(String::as_str)
+    };
+
+    // 孤立函数尾 return 块（与 rebuild_flat 同一口径）。
+    let mut ret_names: Vec<&String> = func
+        .blocks
+        .iter()
+        .filter(|(_, b)| b.preds.is_empty() && matches!(b.term, Terminator::Ret { .. }))
+        .map(|(n, _)| n)
+        .collect();
+    ret_names.sort();
+    let ret_block = ret_names.first().map(|n| (*n).clone()).or_else(|| {
+        names
+            .iter()
+            .find(|n| {
+                func.blocks
+                    .get(*n)
+                    .is_some_and(|b| matches!(b.term, Terminator::Ret { .. }))
+            })
+            .cloned()
+    });
+
+    // 所有 Dispatch 源块的稳定编号（仅混合基名 phi 才用到；id 从 1 开始，0 表示普通边）。
+    let mut dispatch_ids: HashMap<String, u32> = HashMap::new();
+    let mut dispatch_blocks: Vec<String> = Vec::new();
+    for n in &names {
+        if func
+            .blocks
+            .get(n)
+            .is_some_and(|b| matches!(b.term, Terminator::Dispatch { .. }))
+        {
+            let id = (dispatch_blocks.len() as u32) + 1;
+            dispatch_ids.insert(n.clone(), id);
+            dispatch_blocks.push(n.clone());
+        }
+    }
+    let mut dispatch_targets: HashSet<String> = HashSet::new();
+    for n in &dispatch_blocks {
+        if let Some(bb) = func.blocks.get(n) {
+            if let Terminator::Dispatch { targets, .. } = &bb.term {
+                dispatch_targets.extend(targets.iter().cloned());
+            }
+        }
+    }
+    let dispatch_phi_copy = |src: &str,
+                             phi: &crate::ssa::ir::Phi,
+                             cx: &RebuildCtx<'_>|
+     -> Option<(String, Expr, Type)> {
+        for (v, pred) in &phi.incoming {
+            if pred != src {
+                continue;
+            }
+            let dst = func.local_splits.ast_name(&phi.dest);
+            let rhs = resolve_operand(&Operand::Var(v.clone()), cx.env, subst, func);
+            let identical = matches!(
+                &rhs,
+                Expr::Ident { name, .. } if name.name.as_str() == dst.as_str()
+            ) && rhs.ty() == phi.dest.ty
+                && !crate::ast::type_has_volatile(&phi.dest.ty);
+            if !identical {
+                return Some((dst, rhs, phi.dest.ty.clone()));
+            }
+        }
+        None
+    };
+    let has_dispatch_mixed_phi = dispatch_blocks.iter().any(|src| {
+        let Some(bb) = func.blocks.get(src) else {
+            return false;
+        };
+        let Terminator::Dispatch { targets, .. } = &bb.term else {
+            return false;
+        };
+        targets.iter().any(|t| {
+            func.blocks.get(t).is_some_and(|tbb| {
+                tbb.phis
+                    .iter()
+                    .any(|phi| dispatch_phi_copy(src, phi, cx).is_some())
+            })
+        })
+    });
+    let pred_var = "__dcc_dispatch_pred";
+    if has_dispatch_mixed_phi {
+        let v = crate::opt::plain_var_decl(
+            Type::UInt,
+            pred_var.to_string(),
+            Some(Expr::Int {
+                v: 0,
+                span: span.clone(),
+                ty: Type::UInt,
+            }),
+            &span,
+        );
+        out.push(BlockItem::Decl(Decl::Var(Box::new(v))));
+    }
+
+    // 需要贴标签的块：派发目标、所有源标签（静态跳表的 &&label 会被改写到这里）、
+    // 以及任何不能靠物理落入到达的跳转目标。
+    let mut need_label: HashSet<String> = dispatch_targets.clone();
+    for n in &names {
+        if crate::ssa::build::source_label_of(n).is_some() {
+            need_label.insert(n.clone());
+        }
+    }
+    for n in &names {
+        let Some(bb) = func.blocks.get(n) else {
+            continue;
+        };
+        let next = next_of(n);
+        match &bb.term {
+            Terminator::Jump(t) => {
+                if next != Some(t.as_str()) {
+                    need_label.insert(t.clone());
+                }
+            },
+            Terminator::Branch { t, f, .. } => {
+                if next != Some(t.as_str()) {
+                    need_label.insert(t.clone());
+                }
+                if next != Some(f.as_str()) {
+                    need_label.insert(f.clone());
+                }
+            },
+            Terminator::SwitchTable {
+                targets, default, ..
+            } => {
+                need_label.extend(targets.iter().cloned());
+                need_label.insert(default.clone());
+            },
+            Terminator::Unreachable => {
+                if let Some(r) = ret_block.as_deref() {
+                    if r != n.as_str() {
+                        need_label.insert(r.to_string());
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    let mk_goto = |n: &str| {
+        BlockItem::Stmt(Stmt::Goto {
+            target: crate::ast::Ident {
+                name: n.to_string().into(),
+                span: span.clone(),
+            },
+            span: span.clone(),
+        })
+    };
+    let mk_assign = |name: &str, ty: Type, rhs: Expr| {
+        BlockItem::Stmt(Stmt::Expr {
+            e: Expr::Assign {
+                op: crate::ast::BinOp::Add,
+                l: Box::new(Expr::Ident {
+                    name: crate::ast::Ident {
+                        name: name.to_string().into(),
+                        span: span.clone(),
+                    },
+                    span: span.clone(),
+                    ty: ty.clone(),
+                }),
+                r: Box::new(rhs),
+                span: span.clone(),
+                ty,
+            },
+            span: span.clone(),
+        })
+    };
+    for name in &names {
+        let Some(bb) = func.blocks.get(name) else {
+            continue;
+        };
+        let bb = bb.clone();
+        let next = next_of(name);
+        let mut body: Vec<BlockItem> = Vec::new();
+        // Dispatch 边的混合基名 phi 拷贝：在目标标签入口按前驱选择变量分流。
+        if has_dispatch_mixed_phi && dispatch_targets.contains(name) {
+            for src in &dispatch_blocks {
+                let src_id = dispatch_ids[src];
+                let Some(src_bb) = func.blocks.get(src) else {
+                    continue;
+                };
+                let Terminator::Dispatch { targets, .. } = &src_bb.term else {
+                    continue;
+                };
+                if !targets.iter().any(|t| t == name) {
+                    continue;
+                }
+                let mut copies: Vec<BlockItem> = Vec::new();
+                for phi in &bb.phis {
+                    if let Some((dst, rhs, ty)) = dispatch_phi_copy(src, phi, cx) {
+                        copies.push(mk_assign(&dst, ty, rhs));
+                    }
+                }
+                if copies.is_empty() {
+                    continue;
+                }
+                let cond = Expr::Binop {
+                    op: crate::ast::BinOp::EqEq,
+                    l: Box::new(Expr::Ident {
+                        name: crate::ast::Ident {
+                            name: pred_var.to_string().into(),
+                            span: span.clone(),
+                        },
+                        span: span.clone(),
+                        ty: Type::UInt,
+                    }),
+                    r: Box::new(Expr::Int {
+                        v: src_id as i128,
+                        span: span.clone(),
+                        ty: Type::UInt,
+                    }),
+                    span: span.clone(),
+                    ty: Type::Int,
+                };
+                body.push(BlockItem::Stmt(Stmt::If {
+                    cond,
+                    then_: Box::new(Stmt::Block {
+                        b: Block {
+                            items: copies,
+                            span: span.clone(),
+                        },
+                        span: span.clone(),
+                    }),
+                    else_: None,
+                    span: span.clone(),
+                }));
+            }
+            body.push(mk_assign(
+                pred_var,
+                Type::UInt,
+                Expr::Int {
+                    v: 0,
+                    span: span.clone(),
+                    ty: Type::UInt,
+                },
+            ));
+        }
+        for inst in &bb.insts {
+            if is_pass_hint_inst(&inst.kind) {
+                continue;
+            }
+            push_inst_stmt(inst, name, cx, &mut body);
+        }
+        match &bb.term {
+            Terminator::Ret { val } => {
+                let e = val
+                    .as_ref()
+                    .map(|o| resolve_operand(o, cx.env, subst, func));
+                body.push(BlockItem::Stmt(Stmt::Return {
+                    val: e,
+                    span: span.clone(),
+                }));
+            },
+            Terminator::Jump(t) => {
+                emit_phi_copies(func, subst, cx.env, name, t, &mut body);
+                if next != Some(t.as_str()) {
+                    body.push(mk_goto(t));
+                }
+            },
+            Terminator::Dispatch { target, .. } => {
+                if has_dispatch_mixed_phi {
+                    let id = dispatch_ids[name];
+                    body.push(mk_assign(
+                        pred_var,
+                        Type::UInt,
+                        Expr::Int {
+                            v: id as i128,
+                            span: span.clone(),
+                            ty: Type::UInt,
+                        },
+                    ));
+                }
+                body.push(BlockItem::Stmt(Stmt::GotoIndirect {
+                    expr: Box::new(resolve_operand(target, cx.env, subst, func)),
+                    span: span.clone(),
+                }));
+            },
+            Terminator::Branch { cond, t, f } => {
+                let cond_e = resolve_operand(cond, cx.env, subst, func);
+                let mut then_items = Vec::new();
+                let mut else_items = Vec::new();
+                emit_phi_copies(func, subst, cx.env, name, t, &mut then_items);
+                emit_phi_copies(func, subst, cx.env, name, f, &mut else_items);
+                let t_fall = next == Some(t.as_str());
+                let f_fall = next == Some(f.as_str());
+                if t_fall && then_items.is_empty() && else_items.is_empty() {
+                    // 条件真直接落入下一块；假则跳到 else。
+                    let neg = Expr::Unary {
+                        op: crate::ast::UnOp::Not,
+                        e: Box::new(cond_e),
+                        span: span.clone(),
+                        ty: Type::Int,
+                    };
+                    body.push(BlockItem::Stmt(Stmt::If {
+                        cond: neg,
+                        then_: Box::new(Stmt::Goto {
+                            target: crate::ast::Ident {
+                                name: f.clone().into(),
+                                span: span.clone(),
+                            },
+                            span: span.clone(),
+                        }),
+                        else_: None,
+                        span: span.clone(),
+                    }));
+                } else if f_fall && then_items.is_empty() && else_items.is_empty() {
+                    body.push(BlockItem::Stmt(Stmt::If {
+                        cond: cond_e,
+                        then_: Box::new(Stmt::Goto {
+                            target: crate::ast::Ident {
+                                name: t.clone().into(),
+                                span: span.clone(),
+                            },
+                            span: span.clone(),
+                        }),
+                        else_: None,
+                        span: span.clone(),
+                    }));
+                } else {
+                    if !t_fall {
+                        then_items.push(mk_goto(t));
+                    }
+                    if !f_fall {
+                        else_items.push(mk_goto(f));
+                    }
+                    body.push(BlockItem::Stmt(Stmt::If {
+                        cond: cond_e,
+                        then_: Box::new(Stmt::Block {
+                            b: Block {
+                                items: then_items,
+                                span: span.clone(),
+                            },
+                            span: span.clone(),
+                        }),
+                        else_: if else_items.is_empty() {
+                            None
+                        } else {
+                            Some(Box::new(Stmt::Block {
+                                b: Block {
+                                    items: else_items,
+                                    span: span.clone(),
+                                },
+                                span: span.clone(),
+                            }))
+                        },
+                        span: span.clone(),
+                    }));
+                }
+            },
+            Terminator::SwitchTable {
+                idx,
+                values,
+                targets,
+                default,
+            } => {
+                let idx_e = resolve_operand(idx, cx.env, subst, func);
+                let mut cases: Vec<Case> = Vec::new();
+                for (v, t) in values.iter().zip(targets.iter()) {
+                    let mut ci = Vec::new();
+                    emit_phi_copies(func, subst, cx.env, name, t, &mut ci);
+                    ci.push(mk_goto(t));
+                    cases.push(Case {
+                        val: Some(Expr::Int {
+                            v: *v,
+                            span: span.clone(),
+                            ty: Type::Int,
+                        }),
+                        range_end: None,
+                        body: Block {
+                            items: ci,
+                            span: span.clone(),
+                        },
+                        span: span.clone(),
+                    });
+                }
+                let mut di = Vec::new();
+                emit_phi_copies(func, subst, cx.env, name, default, &mut di);
+                di.push(mk_goto(default));
+                cases.push(Case {
+                    val: None,
+                    range_end: None,
+                    body: Block {
+                        items: di,
+                        span: span.clone(),
+                    },
+                    span: span.clone(),
+                });
+                body.push(BlockItem::Stmt(Stmt::Switch {
+                    expr: idx_e,
+                    cases,
+                    prelude: vec![],
+                    span: span.clone(),
+                }));
+            },
+            Terminator::Unreachable => {
+                if let Some(r) = ret_block.as_deref() {
+                    if r != name.as_str() {
+                        body.push(mk_goto(r));
+                    }
+                } else {
+                    body.push(BlockItem::Stmt(Stmt::Return {
+                        val: None,
+                        span: span.clone(),
+                    }));
+                }
+            },
+        }
+        if need_label.contains(name) {
+            out.push(BlockItem::Stmt(Stmt::Label {
+                name: crate::ast::Ident {
+                    name: name.clone().into(),
+                    span: span.clone(),
+                },
+                stmt: Box::new(Stmt::Block {
+                    b: Block {
+                        items: body,
+                        span: span.clone(),
+                    },
+                    span: span.clone(),
+                }),
+                span: span.clone(),
+            }));
+        } else {
+            out.extend(body);
+        }
+    }
+}
+
 fn rebuild_flat(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut Vec<BlockItem>) {
     let subst = cx.subst;
     let span = func.span.clone();

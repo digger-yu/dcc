@@ -1320,27 +1320,50 @@ fn run_ssa_passes(
                 // `Builder::analysis_only`）—— 那份 IR 若直接重建，被保护的求值会
                 // 提前发生。所以这里用严格通道重建一次；它拒收（`None`）就退回分析
                 // 通道的结果，行为与旧路径逐字相同。
+                // L3 dispatch-aware：含 `Dispatch` 的函数走严格通道 + 结构化重建。
+                // `has_multi_exit_cycle` 是结构化重建的约束，但派发环的多出口由
+                // `Dispatch` 的多路分支承载（重建器新增派发臂），不再是退出理由。
+                let has_dispatch_ir = ssa
+                    .blocks
+                    .values()
+                    .any(|b| matches!(b.term, crate::ssa::ir::Terminator::Dispatch { .. }));
+                let dispatch_struct =
+                    crate::ssa::structure::dispatch_struct_rebuild_enabled() && has_dispatch_ir;
                 if unstructured
                     && crate::ssa::structure::unstructured_rebuild_enabled()
                     && crate::ssa::structure::unstructured_rebuild_only_allows(&f.name.name)
-                    && !crate::ssa::has_multi_exit_cycle(&ssa)
+                    && (dispatch_struct || !crate::ssa::has_multi_exit_cycle(&ssa))
                 {
                     if let Some(mut strict) = crate::ssa::build_from_func(f) {
                         // 预筛读的是 analysis IR；严格通道可能因拒收而改变形状，
                         // 所以两条门禁在真正要重建的 IR 上再确认一次。
-                        if !crate::ssa::has_multi_exit_cycle(&strict) {
-                            // 这类函数的块与边是 `goto` 拼出来的：结构化重建要把标签块
-                            // 压回 while/if 树，而「标签块同时是汇合点、前驱里有一条
-                            // `return` 边」的形状会丢块体（实测 `sqlite3Malloc` 的
-                            // `sqlite3_mutex_leave` 消失 ⇒ 死锁）。改走已验证的线性
-                            // CFG 直译：块序、标签与内边拷贝逐块机械展开。
-                            strict.force_flat = true;
-                            if std::env::var_os("DCC_SSA_STRUCT_PROBE").is_some() {
-                                eprintln!(
-                                    "dcc: ssa-struct fn={} family=rebuildable-promoted-flat blocks={}",
-                                    f.name.name,
-                                    strict.blocks.len()
-                                );
+                        if dispatch_struct || !crate::ssa::has_multi_exit_cycle(&strict) {
+                            if dispatch_struct {
+                                // 派发感知重建：不设 force_flat，交给重建器的
+                                // `rebuild_dispatch_linear` 按 Dispatch 目标逐边安排
+                                // phi 拷贝并做落入布局。
+                                strict.force_flat = false;
+                                if std::env::var_os("DCC_SSA_STRUCT_PROBE").is_some() {
+                                    eprintln!(
+                                        "dcc: ssa-struct fn={} family=dispatch-struct blocks={}",
+                                        f.name.name,
+                                        strict.blocks.len()
+                                    );
+                                }
+                            } else {
+                                // 这类函数的块与边是 `goto` 拼出来的：结构化重建要把标签块
+                                // 压回 while/if 树，而「标签块同时是汇合点、前驱里有一条
+                                // `return` 边」的形状会丢块体（实测 `sqlite3Malloc` 的
+                                // `sqlite3_mutex_leave` 消失 ⇒ 死锁）。改走已验证的线性
+                                // CFG 直译：块序、标签与内边拷贝逐块机械展开。
+                                strict.force_flat = true;
+                                if std::env::var_os("DCC_SSA_STRUCT_PROBE").is_some() {
+                                    eprintln!(
+                                        "dcc: ssa-struct fn={} family=rebuildable-promoted-flat blocks={}",
+                                        f.name.name,
+                                        strict.blocks.len()
+                                    );
+                                }
                             }
                             ssa = strict;
                             unstructured = false;
@@ -1355,7 +1378,10 @@ fn run_ssa_passes(
                 //
                 // 注意 `analysis_only`（非结构化）通道不走这里：它只算活性/家，
                 // 不跑 passes、不重建，代价与块数是线性的（16k 块实测可接受）。
-                if !unstructured && ssa.blocks.len() > crate::ssa::structure::MAX_SSA_BLOCKS {
+                if !unstructured
+                    && !dispatch_struct
+                    && ssa.blocks.len() > crate::ssa::structure::MAX_SSA_BLOCKS
+                {
                     if std::env::var("DCC_SSA_BAIL").is_ok() {
                         eprintln!(
                             "dcc: SSA bail: CFG 块数超预算 ({}, blocks={} > {})",
@@ -1528,7 +1554,8 @@ fn run_ssa_passes(
                 // `has_multi_exit_cycle`）⇒ 整函数退出 SSA 往返，f 保持 AST 原形。
                 let multi_exit = {
                     let _s = crate::pass_probe::span("run_ssa_passes#multi_exit_check");
-                    crate::ssa::has_multi_exit_cycle(&ssa)
+                    // L3 dispatch-aware：派发环的多出口由重建器的 Dispatch 多路分支承载。
+                    !dispatch_struct && crate::ssa::has_multi_exit_cycle(&ssa)
                 };
                 if multi_exit {
                     if std::env::var("DCC_SSA_BAIL").is_ok() {
