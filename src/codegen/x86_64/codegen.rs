@@ -805,6 +805,15 @@ pub struct Codegen {
     pub asm_last_text_label: Option<(String, u64)>,
     pub func_asm_layout: HashMap<String, FuncAsmLayout>,
     pub source_name: String,
+    /// TU-wide MIR facts (computed once by `mir::prepare_tu`).
+    pub(crate) mir_program_sigs:
+        Option<std::sync::Arc<crate::codegen::x86_64::mir::lower::ProgramSigs>>,
+    pub(crate) mir_tu_eligible: Option<bool>,
+    /// Used by `compile_func_l1` to run only the MIR attempt before deciding
+    /// whether the legacy L1 dry/replay path is needed.
+    pub(crate) mir_probe_only: bool,
+    pub(crate) mir_probe_succeeded: bool,
+    pub(crate) mir_suppress: bool,
     pub parallel_codegen: bool,
     /// asm 块 DWARF 行号记录：(pc_start, pc_end, src_line)
     /// 用于在 -g 下生精确的.debug_line 条目
@@ -1073,6 +1082,8 @@ pub struct ParallelEmitCtx {
     pub fp_contract: bool,
     pub cx_limited_range: bool,
     pub source_name: String,
+    pub mir_program_sigs: Option<std::sync::Arc<crate::codegen::x86_64::mir::lower::ProgramSigs>>,
+    pub mir_tu_eligible: Option<bool>,
     pub line_map: Vec<LineSpan>,
     pub globals: HashMap<String, ParallelGlobalSnap>,
     /// 静态局部变量的程序级地图（名字 mangle / 需运行时初始化集合）。
@@ -1580,6 +1591,11 @@ impl Codegen {
             diagnostics: Vec::new(),
             line_map: Vec::new(),
             source_name: String::new(),
+            mir_program_sigs: None,
+            mir_tu_eligible: None,
+            mir_probe_only: false,
+            mir_probe_succeeded: false,
+            mir_suppress: false,
             parallel_codegen: false,
             rodata_string_init_globals: vec![],
             rodata_string_slots: vec![],

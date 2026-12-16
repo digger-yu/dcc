@@ -569,7 +569,7 @@ pub struct Function {
     ///
     /// 只在两个操作数的 AST 类型**都是整数**时记账（指针算术的 `1` 不该被刷成指针型），
     /// 且只在操作数重建为**裸整常量**时生效 —— 其余形状原本就带着类型，不该被改写。
-    pub bin_operand_tys: HashMap<String, (Type, Type)>,
+    pub bin_operand_tys: HashMap<String, HashMap<u32, (Type, Type)>>,
     /// 调用实参在**原始 AST** 里的类型：`dest` 名 -> 各实参类型（只在阶梯会猜错时记）。
     ///
     /// 与 [`Function::bin_operand_tys`] 同源同因：`Operand::Int` 不带类型，重建回 AST
@@ -703,13 +703,49 @@ impl Function {
 
     /// 记一笔整型 Binop 两个操作数在 AST 里的原始类型（仅 SSA 构建器调用；记账条件见字段注释）。
     pub fn note_bin_operand_tys(&mut self, dest: String, l: &Type, r: &Type) {
-        self.bin_operand_tys.insert(dest, (l.clone(), r.clone()));
+        let (base, version) = match dest.rsplit_once('.') {
+            Some((b, v)) => match v.parse::<u32>() {
+                Ok(n) => (b.to_string(), n),
+                Err(_) => (dest, 0),
+            },
+            None => (dest, 0),
+        };
+        self.bin_operand_tys
+            .entry(base)
+            .or_default()
+            .insert(version, (l.clone(), r.clone()));
+    }
+
+    /// 直接按 SSA 变量记一笔，避免 `dest.name()` 的字符串分配。
+    pub fn note_bin_operand_tys_var(&mut self, dest: &SsaVar, l: &Type, r: &Type) {
+        self.bin_operand_tys
+            .entry(dest.base.clone())
+            .or_default()
+            .insert(dest.version, (l.clone(), r.clone()));
     }
 
     /// 取回该指令两个操作数在 AST 里的类型；没记过（操作数非整数、或指令由 pass 克隆而出
     /// 新 `dest`）则 `None` ⇒ 重建保持今天的「读字面量表 / 量级阶梯」行为。
     pub fn bin_operand_ty(&self, dest: &str) -> Option<(Type, Type)> {
-        self.bin_operand_tys.get(dest).cloned()
+        let (base, version) = match dest.rsplit_once('.') {
+            Some((b, v)) => match v.parse::<u32>() {
+                Ok(n) => (b, n),
+                Err(_) => (dest, 0),
+            },
+            None => (dest, 0),
+        };
+        self.bin_operand_tys
+            .get(base)
+            .and_then(|m| m.get(&version))
+            .cloned()
+    }
+
+    /// 按 SSA 变量查询，零分配。
+    pub fn bin_operand_ty_var(&self, dest: &SsaVar) -> Option<(Type, Type)> {
+        self.bin_operand_tys
+            .get(dest.base.as_str())
+            .and_then(|m| m.get(&dest.version))
+            .cloned()
     }
 
     /// 记一笔调用实参在 AST 里的类型（仅 SSA 构建器调用；记账条件见字段注释）。

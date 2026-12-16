@@ -2181,9 +2181,19 @@ fn value_range_propagation_with_ranges(
     let preds = crate::ssa::preds(func);
     let order = crate::ssa::rpo(func);
     let reachable: HashSet<String> = order.iter().cloned().collect();
+    let full_ranges: HashMap<String, VrpRange> = tracked
+        .iter()
+        .filter_map(|x| {
+            ty_map
+                .get(x)
+                .and_then(vrp_full_range)
+                .map(|r| (x.clone(), r))
+        })
+        .collect();
 
-    // edge[(pred,succ)] = pred 的 out 沿该边精化后的范围表；out_map 供折叠用。
-    let mut edge: HashMap<(String, String), VrpMap> = HashMap::new();
+    // edge[pred][succ] = pred 的 out 沿该边精化后的范围表；out_map 供折叠用。
+    // Nested maps avoid allocating `(String, String)` keys on every lookup.
+    let mut edge: HashMap<String, HashMap<String, VrpMap>> = HashMap::new();
     let mut out_map: HashMap<String, VrpMap> = HashMap::new();
 
     let mut changed = true;
@@ -2198,21 +2208,21 @@ fn value_range_propagation_with_ranges(
             // in = 各前驱出边的**并**（区间传播是 may 分析: 值可来自任一路径，
             // 故用 hull 而非交集）。缺该名通常取全区间；分支内版本可按定义与此前版本合并。
             // 不可达前驱没有真实入边，不能把缺失值当成全区间。
-            let ps = preds
+            let ps: Vec<&String> = preds
                 .get(bb_name)
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|pred| reachable.contains(pred))
-                .collect::<Vec<_>>();
+                .map(|v| v.iter().filter(|pred| reachable.contains(*pred)).collect())
+                .unwrap_or_default();
             let empty = VrpMap::new();
-            let mut cur: VrpMap = HashMap::new();
-            for p in &ps {
-                let ep = edge.get(&(p.clone(), bb_name.clone()));
-                for x in &tracked {
-                    let Some(full) = ty_map.get(x).and_then(vrp_full_range) else {
-                        continue;
-                    };
+            let mut cur: VrpMap = HashMap::with_capacity(tracked.len());
+            // Accumulate per tracked name over predecessors so each map entry is
+            // inserted (and its String key cloned) once per block, not per edge.
+            for x in &tracked {
+                let Some(&full) = full_ranges.get(x) else {
+                    continue;
+                };
+                let mut acc: Option<VrpRange> = None;
+                for p in &ps {
+                    let ep = edge.get(p.as_str()).and_then(|m| m.get(bb_name.as_str()));
                     let r = ep
                         .and_then(|e| e.get(x).copied())
                         .or_else(|| {
@@ -2233,8 +2243,13 @@ fn value_range_propagation_with_ranges(
                                 })
                         })
                         .unwrap_or(full);
-                    let slot = cur.entry(x.clone()).or_insert(r);
-                    *slot = vrp_hull(*slot, r);
+                    acc = Some(match acc {
+                        Some(a) => vrp_hull(a, r),
+                        None => r,
+                    });
+                }
+                if let Some(a) = acc {
+                    cur.insert(x.clone(), a);
                 }
             }
             for phi in &bb.phis {
@@ -2242,11 +2257,12 @@ fn value_range_propagation_with_ranges(
                 if !tracked.contains(&name) {
                     continue;
                 }
-                let Some(full) = ty_map.get(&name).and_then(vrp_full_range) else {
+                let Some(full) = full_ranges.get(&name).copied() else {
                     continue;
                 };
                 let incoming_range = |src: &SsaVar, pred: &String| {
-                    edge.get(&(pred.clone(), bb_name.clone()))
+                    edge.get(pred.as_str())
+                        .and_then(|m| m.get(bb_name.as_str()))
                         .and_then(|ep| {
                             if src.ty == phi.dest.ty {
                                 ep.get(&src.name())
@@ -2387,16 +2403,20 @@ fn value_range_propagation_with_ranges(
 }
 
 fn vrp_set_edge(
-    edge: &mut HashMap<(String, String), VrpMap>,
+    edge: &mut HashMap<String, HashMap<String, VrpMap>>,
     changed: &mut bool,
     pred: &str,
     succ: &str,
     val: VrpMap,
 ) {
-    let key = (pred.to_string(), succ.to_string());
-    let differs = edge.get(&key).map(|o| *o != val).unwrap_or(true);
+    let differs = edge
+        .get(pred)
+        .and_then(|m| m.get(succ))
+        .is_none_or(|o| *o != val);
     if differs {
-        edge.insert(key, val);
+        edge.entry(pred.to_string())
+            .or_default()
+            .insert(succ.to_string(), val);
         *changed = true;
     }
 }
@@ -2413,14 +2433,15 @@ fn vrp_transfer(
     let mut m = in_.clone();
     for inst in insts {
         if let Some(d) = &inst.dest {
-            m.remove(&d.name());
-            if !tracked.contains(&d.name()) {
+            let name = d.name();
+            m.remove(&name);
+            if !tracked.contains(&name) {
                 continue;
             }
             if let Some(r) =
                 vrp_eval_inst_range(&inst.kind, &m, &d.ty, defs, known_names, return_ranges)
             {
-                m.insert(d.name(), r);
+                m.insert(name, r);
             }
         }
     }

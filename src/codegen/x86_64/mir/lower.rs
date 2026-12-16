@@ -311,7 +311,7 @@ struct Lowerer<'a> {
     func_params: &'a HashMap<String, Vec<Type>>,
     local_slots: HashMap<String, u32>,
     param_types: HashMap<String, Type>,
-    vregs: HashMap<String, Reg>,
+    vregs: HashMap<String, HashMap<u32, Reg>>,
     cur_block: u32,
     next_edge: u32,
 }
@@ -421,9 +421,10 @@ impl<'a> Lowerer<'a> {
     }
 
     fn vreg_for_var(&mut self, v: &SsaVar) -> Option<Reg> {
-        let key = v.name();
-        if let Some(&r) = self.vregs.get(&key) {
-            return Some(r);
+        if let Some(versions) = self.vregs.get(v.base.as_str()) {
+            if let Some(&r) = versions.get(&v.version) {
+                return Some(r);
+            }
         }
         let sc = scalar_of(&v.ty)?;
         let class = if sc.is_float { RegClass::Xmm } else { RegClass::Gp };
@@ -434,7 +435,10 @@ impl<'a> Lowerer<'a> {
         }) {
             info.debug_name = Some(v.base.clone());
         }
-        self.vregs.insert(key, r);
+        self.vregs
+            .entry(v.base.clone())
+            .or_default()
+            .insert(v.version, r);
         Some(r)
     }
 
@@ -2324,7 +2328,7 @@ impl<'a> Lowerer<'a> {
                 let dest_sc = scalar_of(&dest.ty)?;
                 let mut hint_l = self.operand_type_hint(l);
                 let mut hint_r = self.operand_type_hint(r);
-                if let Some((lt, rt)) = self.ssa.bin_operand_tys.get(&dest.name()) {
+                if let Some((lt, rt)) = self.ssa.bin_operand_ty_var(dest) {
                     hint_l = Some(lt.clone());
                     hint_r = Some(rt.clone());
                 }
@@ -3355,28 +3359,90 @@ fn bb_name_span(bb: &BasicBlock) -> Span {
         .unwrap_or_else(|| Span::point("<mir>", 0, 0))
 }
 
-fn collect_program_signatures(
-    prog: &Program,
-) -> (HashSet<String>, HashSet<String>, HashMap<String, Vec<Type>>) {
-    let mut names = HashSet::new();
-    let mut globals = HashSet::new();
-    let mut params = HashMap::new();
-    for d in &prog.decls {
-        match d {
-            crate::ast::Decl::Func(f) => {
-                names.insert(f.name.name.to_string());
-                params.insert(
-                    f.name.name.to_string(),
-                    f.params.iter().map(|p| p.ty.clone()).collect(),
-                );
-            },
-            crate::ast::Decl::Var(v) => {
-                globals.insert(v.name.name.to_string());
-            },
-            _ => {},
+/// Program-wide facts needed by MIR lowering.  Built once per TU and shared
+/// across functions/parallel codegen workers; previously every function
+/// re-scanned all declarations and cloned every parameter type list.
+pub struct ProgramSigs {
+    pub(crate) func_names: HashSet<String>,
+    pub(crate) global_names: HashSet<String>,
+    pub(crate) func_params: HashMap<String, Vec<Type>>,
+}
+
+impl ProgramSigs {
+    pub(crate) fn build(prog: &Program) -> Self {
+        let mut names = HashSet::new();
+        let mut globals = HashSet::new();
+        let mut params = HashMap::new();
+        for d in &prog.decls {
+            match d {
+                crate::ast::Decl::Func(f) => {
+                    names.insert(f.name.name.to_string());
+                    params.insert(
+                        f.name.name.to_string(),
+                        f.params.iter().map(|p| p.ty.clone()).collect(),
+                    );
+                },
+                crate::ast::Decl::Var(v) => {
+                    globals.insert(v.name.name.to_string());
+                },
+                _ => {},
+            }
+        }
+        Self {
+            func_names: names,
+            global_names: globals,
+            func_params: params,
         }
     }
-    (names, globals, params)
+}
+
+/// Cheap AST-level admission shared by the MIR entry point (before building
+/// SSA) and the lowering body.  Returns a stable reason string on rejection.
+pub(crate) fn function_early_reject(f: &FuncDecl) -> Option<&'static str> {
+    if f.body.is_none() {
+        return Some("no-body");
+    }
+    if f.is_nested {
+        return Some("nested-func");
+    }
+    if f.is_variadic {
+        return Some("variadic");
+    }
+    if f.is_naked {
+        return Some("naked");
+    }
+    if f.alias_name.is_some() {
+        return Some("alias");
+    }
+    if f.ifunc_resolver.is_some() {
+        return Some("ifunc-resolver");
+    }
+    if !f.target_clones.is_empty() {
+        return Some("target-clones");
+    }
+    if f.returns_twice {
+        return Some("returns-twice");
+    }
+    if type_unsupported_leaf(&f.ret_ty) || type_aggregate_value(&f.ret_ty) {
+        return Some("ret-type");
+    }
+    for p in &f.params {
+        let pt = &p.ty;
+        if type_unsupported_leaf(pt) || type_aggregate_value(pt) || matches!(pt, Type::Array(..)) {
+            return Some("param-type");
+        }
+    }
+    let body = f.body.as_ref()?;
+    if body_has_nested_func_or_vla(body) {
+        return Some("nested-func-or-vla");
+    }
+    if body_has_nested_loop_or_continue(body) {
+        return Some("nested-loop-or-continue");
+    }
+    if body_has_noreturn_call_stmt(body) {
+        return Some("noreturn-call-stmt");
+    }
+    None
 }
 
 pub(crate) fn body_has_nested_loop_or_continue(b: &crate::ast::Block) -> bool {
@@ -3499,40 +3565,11 @@ fn body_has_noreturn_call_stmt(b: &crate::ast::Block) -> bool {
 pub(crate) fn lower_function(
     f: &FuncDecl,
     ssa: &SsaFunction,
-    prog: &Program,
+    sigs: &ProgramSigs,
     frame_pointer: bool,
 ) -> Option<MirFunction> {
-    if f.body.is_none()
-        || f.is_nested
-        || f.is_variadic
-        || f.is_naked
-        || f.alias_name.is_some()
-        || f.ifunc_resolver.is_some()
-        || !f.target_clones.is_empty()
-        || f.returns_twice
-        || type_unsupported_leaf(&f.ret_ty)
-        || type_aggregate_value(&f.ret_ty)
-    {
-        return None;
-    }
-    for p in &f.params {
-        let pt = &p.ty;
-        if type_unsupported_leaf(pt) || type_aggregate_value(pt) || matches!(pt, Type::Array(..)) {
-            return None;
-        }
-    }
-    // Reject AST features whose frame/ABI lowering is still handled by the
-    // legacy path (VLA, alloca, nested functions, inline asm).  The strict SSA
-    // builder already bails on most of them; this extra pass catches nested
-    // function bodies and VLA types that SSA would simply treat as opaque.
-    let body = f.body.as_ref()?;
-    if body_has_nested_func_or_vla(body)
-        || body_has_nested_loop_or_continue(body)
-        || body_has_noreturn_call_stmt(body)
-    {
-        return None;
-    }
-    let (func_names, global_names, func_params) = collect_program_signatures(prog);
+    debug_assert!(function_early_reject(f).is_none());
+    let _ = f.body.as_ref()?;
     let params: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
     let mut mir =
         MirFunction::new(f.name.name.to_string(), f.ret_ty.clone(), params, f.is_variadic);
@@ -3586,9 +3623,9 @@ pub(crate) fn lower_function(
         mir,
         f,
         ssa,
-        func_names: &func_names,
-        global_names: &global_names,
-        func_params: &func_params,
+        func_names: &sigs.func_names,
+        global_names: &sigs.global_names,
+        func_params: &sigs.func_params,
         local_slots: HashMap::new(),
         param_types,
         vregs: HashMap::new(),
@@ -4073,7 +4110,11 @@ fn body_has_nested_func_or_vla(b: &crate::ast::Block) -> bool {
             BlockItem::Decl(Decl::Var(v)) => {
                 ty_bad(&v.ty)
                     || v.is_static
-                    || v.register_name.is_some()
+                    // Auto register homes from the legacy SSA allocator carry
+                    // both `home` and a synthetic `register_name`; only a
+                    // user-written `register asm` has no home yet and must be
+                    // rejected (MIR strips auto homes before lowering).
+                    || (v.register_name.is_some() && v.home.is_none())
                     || v.cleanup_fn.is_some()
                     || (type_aggregate_value(&v.ty) && v.init.is_some())
                     || (matches!(v.ty, Type::Array(..)) && v.init.is_some())

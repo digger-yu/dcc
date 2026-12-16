@@ -38,6 +38,8 @@ impl Codegen {
             fp_contract: self.fp_contract,
             cx_limited_range: self.cx_limited_range,
             source_name: self.source_name.clone(),
+            mir_program_sigs: self.mir_program_sigs.clone(),
+            mir_tu_eligible: self.mir_tu_eligible,
             line_map: self.line_map.clone(),
             globals: self
                 .globals_raw
@@ -133,6 +135,8 @@ impl Codegen {
         cg.fp_contract = ctx.fp_contract;
         cg.cx_limited_range = ctx.cx_limited_range;
         cg.source_name = ctx.source_name;
+        cg.mir_program_sigs = ctx.mir_program_sigs;
+        cg.mir_tu_eligible = ctx.mir_tu_eligible;
         cg.line_map = ctx.line_map;
         for (name, snap) in ctx.globals {
             cg.globals_raw.insert(

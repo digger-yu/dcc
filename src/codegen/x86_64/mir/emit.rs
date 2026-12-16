@@ -1895,28 +1895,74 @@ fn strip_auto_homes(f: &mut FuncDecl) {
     }
 }
 
-/// Attempt to compile `f` through the MIR pipeline.  Returns `false` without
-/// emitting any bytes if lowering/selection/RA/preparation declined the
-/// function, so the legacy AST emitter can handle it unchanged.
-pub(crate) fn try_emit_function(
-    cg: &mut Codegen,
-    f: &FuncDecl,
-    prog: &Program,
-    func_start: u64,
-    pending_start: usize,
-) -> bool {
-    // MIR is opt-in: the graph-colouring backend is several times slower than
-    // the legacy AST emitter on the SQLite amalgamation (about 10s vs 2-3s in
-    // codegen) and still has -O0 runtime miscompiles, so default mode stays on
-    // the legacy path.  Set `DCC_MIR=1` to force MIR; `DCC_MIR=0` remains the
-    // unconditional kill switch.
+fn mir_time_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DCC_MIR_TIME").is_some())
+}
+
+fn mir_dump_env(name: &'static str) -> Option<String> {
+    match name {
+        "DCC_MIR_AST_DUMP" => {
+            static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+            CACHE.get_or_init(|| std::env::var(name).ok()).clone()
+        },
+        "DCC_MIR_SSA_DUMP" => {
+            static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+            CACHE.get_or_init(|| std::env::var(name).ok()).clone()
+        },
+        _ => None,
+    }
+}
+
+pub(crate) fn is_enabled() -> bool {
     static MIR_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let mir_enabled = *MIR_ENABLED.get_or_init(|| {
+    *MIR_ENABLED.get_or_init(|| {
         matches!(std::env::var("DCC_MIR").unwrap_or_default().as_str(), "1" | "true" | "on")
-    });
-    if !mir_enabled {
+    })
+}
+
+/// Cheap pre-filter for functions that may be handled by MIR.  Functions
+/// rejected here never need a MIR probe before the legacy L1 path.
+pub(crate) fn function_candidate(cg: &Codegen, f: &FuncDecl) -> bool {
+    if cg.mir_tu_eligible != Some(true) {
         return false;
     }
+    if let Some(r) = crate::ssa::structure::ssa_admission_reject(f) {
+        if mir_time_enabled() {
+            eprintln!("MIRTIME fn={} ok=0 stage=admission({r}) us=0", f.name.name);
+        }
+        return false;
+    }
+    if let Some(r) = lower::function_early_reject(f) {
+        if mir_time_enabled() {
+            eprintln!("MIRTIME fn={} ok=0 stage={r} us=0", f.name.name);
+        }
+        return false;
+    }
+    true
+}
+
+fn legacy_knob_set() -> bool {
+    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        const LEGACY_KNOBS: &[&str] = &[
+            "DCC_IMM32_SHORT_MOV",
+            "DCC_FRAME_TEMP_ZERO",
+            "DCC_RHS_WHY",
+            "DCC_RHS_CONST_CNT",
+            "DCC_L1",
+            "DCC_MEM_TRUTH",
+            "DCC_REGION_STAT",
+            "DCC_REGION_CALLEE",
+            "DCC_IFCONV",
+            "DCC_INT32",
+            "DCC_INT32_RMW",
+        ];
+        LEGACY_KNOBS.iter().any(|k| std::env::var_os(k).is_some())
+    })
+}
+
+fn tu_eligible(cg: &Codegen, prog: &Program) -> bool {
     // Preserve the legacy path for C++ (where IR carries EH / RTTI / builtins)
     // and for translation units with user-pinned global registers.
     let src_lower = cg.source_name.to_ascii_lowercase();
@@ -1962,37 +2008,85 @@ pub(crate) fn try_emit_function(
     {
         return false;
     }
-    // Legacy codegen peephole/region knobs are observable test surfaces of
-    // the AST emitter; keep them on the legacy path when explicitly exercised.
-    const LEGACY_KNOBS: &[&str] = &[
-        "DCC_IMM32_SHORT_MOV",
-        "DCC_FRAME_TEMP_ZERO",
-        "DCC_RHS_WHY",
-        "DCC_RHS_CONST_CNT",
-        "DCC_L1",
-        "DCC_MEM_TRUTH",
-        "DCC_REGION_STAT",
-        "DCC_REGION_CALLEE",
-        "DCC_IFCONV",
-        "DCC_INT32",
-        "DCC_INT32_RMW",
-    ];
-    if LEGACY_KNOBS.iter().any(|k| std::env::var_os(k).is_some()) {
+    !legacy_knob_set()
+}
+
+/// Compute TU-wide MIR facts once (eligibility + program symbol/param tables)
+/// and stash them on the Codegen snapshot for workers/L1 reuse.
+pub(crate) fn prepare_tu(cg: &mut Codegen, prog: &Program) {
+    if !is_enabled() {
+        return;
+    }
+    if cg.mir_tu_eligible.is_none() {
+        cg.mir_tu_eligible = Some(tu_eligible(cg, prog));
+    }
+    if cg.mir_tu_eligible == Some(true) && cg.mir_program_sigs.is_none() {
+        cg.mir_program_sigs = Some(std::sync::Arc::new(lower::ProgramSigs::build(prog)));
+    }
+}
+
+/// Attempt to compile `f` through the MIR pipeline.  Returns `false` without
+/// emitting any bytes if lowering/selection/RA/preparation declined the
+/// function, so the legacy AST emitter can handle it unchanged.
+pub(crate) fn try_emit_function(
+    cg: &mut Codegen,
+    f: &FuncDecl,
+    prog: &Program,
+    func_start: u64,
+    pending_start: usize,
+) -> bool {
+    // MIR is opt-in; DCC_MIR=0/unset keeps the legacy AST emitter.
+    if !is_enabled() {
         return false;
+    }
+    if cg.mir_tu_eligible.is_none() || cg.mir_program_sigs.is_none() {
+        prepare_tu(cg, prog);
+    }
+    if cg.mir_tu_eligible != Some(true) {
+        return false;
+    }
+    let sigs = cg
+        .mir_program_sigs
+        .clone()
+        .expect("prepare_tu populates MIR program signatures");
+    let timeit = mir_time_enabled();
+    let t_start = std::time::Instant::now();
+    macro_rules! mir_bail {
+        ($stage:expr) => {{
+            if timeit {
+                eprintln!(
+                    "MIRTIME fn={} ok=0 stage={} us={}",
+                    f.name.name,
+                    $stage,
+                    t_start.elapsed().as_micros()
+                );
+            }
+            return false;
+        }};
     }
     // Cheap structural rejection before cloning the whole function AST.
     if crate::ssa::structure::ssa_admission_reject(f).is_some() {
-        return false;
+        mir_bail!("admission");
     }
+    if let Some(reason) = lower::function_early_reject(f) {
+        mir_bail!(reason);
+    }
+    let precheck_us = t_start.elapsed().as_micros();
     // Work on a clone so the MIR attempt can (a) strip register homes that
     // the legacy SSA regalloc already delivered into the AST (our own MIR RA
     // is the single allocation authority here) and (b) lower AST switches at
     // -O0 without mutating the original function on fallback.
+    let t = std::time::Instant::now();
     let mut cf = f.clone();
     strip_auto_homes(&mut cf);
-    if std::env::var("DCC_MIR_AST_DUMP").ok().as_deref() == Some(f.name.name.as_str()) {
+    if mir_dump_env("DCC_MIR_AST_DUMP")
+        .as_deref()
+        .is_some_and(|v| v == "1" || v == f.name.name.as_str())
+    {
         eprintln!("==== AST {} ====\n{:#?}", f.name.name, cf.body);
     }
+    let clone_us = t.elapsed().as_micros();
+    let t = std::time::Instant::now();
     let mut ssa = crate::ssa::build_from_func(&cf);
     if ssa.is_none() {
         let mut sw = cf.clone();
@@ -2003,29 +2097,38 @@ pub(crate) fn try_emit_function(
             }
         }
     }
+    let ssa_us = t.elapsed().as_micros();
     let Some(ssa) = ssa else {
-        return false;
+        mir_bail!("ssa");
     };
     let effective_name = f.name.name.as_str();
-    if std::env::var("DCC_MIR_SSA_DUMP")
-        .ok()
+    if mir_dump_env("DCC_MIR_SSA_DUMP")
         .as_deref()
-        .map(|v| v == "1" || v == effective_name)
-        .unwrap_or(false)
+        .is_some_and(|v| v == "1" || v == effective_name)
     {
         eprintln!("==== MIR SSA {} ====\n{}", effective_name, crate::ssa::dump_function(&ssa));
     }
     let effective_f = &cf;
-    let Some(mut mir) = lower::lower_function(effective_f, &ssa, prog, cg.target.frame_pointer)
+    let t = std::time::Instant::now();
+    let Some(mut mir) = lower::lower_function(effective_f, &ssa, &sigs, cg.target.frame_pointer)
     else {
-        return false;
+        mir_bail!("lower");
     };
+    let lower_us = t.elapsed().as_micros();
+    let t = std::time::Instant::now();
     isel::select(&mut mir, cg.target.frame_pointer);
+    let isel_us = t.elapsed().as_micros();
+    let t = std::time::Instant::now();
     let alloc = regalloc::allocate(&mir, cg.target.frame_pointer);
+    let ra_us = t.elapsed().as_micros();
+    let t = std::time::Instant::now();
     let Some(layout) = frame::prepare(&mut mir, &alloc, cg.target.frame_pointer) else {
-        return false;
+        mir_bail!("frame");
     };
+    let frame_us = t.elapsed().as_micros();
+    let t = std::time::Instant::now();
     let prologue_end = emit_function_body(cg, &mir, &layout, func_start);
+    let emit_us = t.elapsed().as_micros();
     let func_end = cg.pos();
     cg.func_sizes
         .insert(f.name.name.to_string(), func_end.saturating_sub(func_start));
@@ -2033,5 +2136,20 @@ pub(crate) fn try_emit_function(
     cg.func_cfi.insert(f.name.name.to_string(), cfi);
     collect_debug_facts(cg, f, &mir, &alloc, &layout);
     cg.check_pending_labels_closed_from(&f.name.name, pending_start);
+    if timeit {
+        eprintln!(
+            "MIRTIME fn={} ok=1 stage=ok pre={} clone={} ssa={} lower={} isel={} ra={} frame={} emit={} total={}",
+            f.name.name,
+            precheck_us,
+            clone_us,
+            ssa_us,
+            lower_us,
+            isel_us,
+            ra_us,
+            frame_us,
+            emit_us,
+            t_start.elapsed().as_micros()
+        );
+    }
     true
 }

@@ -1177,6 +1177,11 @@ fn run_ssa_passes(
     let mut modified = false;
     for decl in &mut prog.decls {
         if let Decl::Func(f) = decl {
+            // Prototypes have no body and need no SSA round-trip.  Skipping
+            // them early removes thousands of no-op gate/build spans per TU.
+            if f.body.is_none() {
+                continue;
+            }
             let fkey = f.name.name.to_string();
             // 含循环的函数**从本轮起进入** SSA 管线。旧实现在此 `continue`, 理由是
             // 「rebuild_cycle 对循环 CFG 的重建尚不完全正确」; 逐层查下去, 真正缺的是

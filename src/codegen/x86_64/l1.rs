@@ -43,8 +43,53 @@ fn l1_enabled(cg: &crate::codegen::x86_64::Codegen) -> bool {
 impl crate::codegen::x86_64::Codegen {
     /// 顶层函数发射入口。启用 L1 时先在子实例上预演一遍，再在原实例上重放。
     pub(crate) fn compile_func_l1(&mut self, f: &FuncDecl, prog: &Program) {
+        // MIR emits its own complete frame/spill code and does not consume L1
+        // replay tables.  Probe MIR once first: on success we avoid compiling
+        // the function twice under L1; on failure we roll back the header
+        // bytes and run the normal legacy L1 dry/replay path (preserving
+        // byte-identical legacy fallback output).
+        if crate::codegen::x86_64::mir::is_enabled()
+            && !self.mir_suppress
+            && crate::codegen::x86_64::mir::function_candidate(self, f)
+        {
+            let code_len = self.code.len();
+            let pending_len = self.pending.len();
+            let asm_insn_len = self.asm_insn_log.len();
+            let insn_rec_len = self.insn_records.len();
+            let next_label = self.next_label;
+            let sym_name = self.resolve_asm_label(&f.name.name).to_string();
+            let old_label = self.labels.get(&sym_name).copied();
+            self.mir_probe_succeeded = false;
+            self.mir_probe_only = true;
+            self.compile_func(f, prog);
+            self.mir_probe_only = false;
+            if self.mir_probe_succeeded {
+                return;
+            }
+            self.code.truncate(code_len);
+            self.pending.truncate(pending_len);
+            self.asm_insn_log.truncate(asm_insn_len);
+            self.insn_records.truncate(insn_rec_len);
+            self.next_label = next_label;
+            match old_label {
+                Some(v) => {
+                    self.labels.insert(sym_name, v);
+                },
+                None => {
+                    self.labels.remove(&sym_name);
+                },
+            }
+        }
+        // Any function reaching the legacy path cannot be handled by MIR
+        // (failed probe or cheap pre-filter); suppress the duplicate MIR
+        // attempts during legacy dry/replay and nested function emission.
+        let mir_was_suppressed = self.mir_suppress;
+        if crate::codegen::x86_64::mir::is_enabled() {
+            self.mir_suppress = true;
+        }
         if !l1_enabled(self) {
             self.compile_func(f, prog);
+            self.mir_suppress = mir_was_suppressed;
             return;
         }
         self.l1_depth = 1;
@@ -54,6 +99,7 @@ impl crate::codegen::x86_64::Codegen {
             Some(d) => d,
             None => Box::new(self.l1_dry_child()),
         };
+        dry.mir_suppress = self.mir_suppress;
         let rec_start = dry.insn_records.len();
         let pending_start = dry.pending.len();
         let trace_start = dry.l1_trace.len();
@@ -98,6 +144,7 @@ impl crate::codegen::x86_64::Codegen {
             eprintln!("dcc: l1-drop {} stores={}", f.name.name, self.l1_dropped);
         }
         self.l1_depth = 0;
+        self.mir_suppress = mir_was_suppressed;
     }
 
     fn l1_dry_child(&self) -> Self {

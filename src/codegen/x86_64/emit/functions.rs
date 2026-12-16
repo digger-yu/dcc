@@ -50,6 +50,8 @@ fn temp_zero_enabled() -> bool {
 
 impl Codegen {
     pub fn emit_functions(&mut self, prog: &Program) {
+        // MIR TU-wide facts are computed once before serial/parallel dispatch.
+        crate::codegen::x86_64::mir::prepare_tu(self, prog);
         // 本模块事实集只算一次，逐函数消费者从它取 guard / escaped / jump_edges。
         let _facts_scope = install_emit_facts(prog);
         // Collect names of __attribute__((copy(fn))) functions: they must
@@ -1087,8 +1089,19 @@ impl Codegen {
         // x86_64 MIR backend: lower -> ISel -> global graph-coloring RA ->
         // unified frame/shrink-wrap -> emit.  Falls back silently (no bytes
         // emitted) for constructs outside the MIR subset.
-        if crate::codegen::x86_64::mir::try_emit_function(self, f, prog, func_start, pending_start)
+        if !self.mir_suppress
+            && crate::codegen::x86_64::mir::try_emit_function(
+                self,
+                f,
+                prog,
+                func_start,
+                pending_start,
+            )
         {
+            self.mir_probe_succeeded = true;
+            return;
+        }
+        if self.mir_probe_only {
             return;
         }
         // ftrace: `-pg` 在序言后插 `call mcount`，`-mfentry` 改成序言前插

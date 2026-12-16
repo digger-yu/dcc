@@ -1466,7 +1466,7 @@ impl Builder {
                 let is_cmp = matches!(op, BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge);
                 let (lt, rt) = (l.ty(), r.ty());
                 if is_cmp || (lt.is_int() && rt.is_int()) {
-                    self.func.note_bin_operand_tys(dest.name(), &lt, &rt);
+                    self.func.note_bin_operand_tys_var(&dest, &lt, &rt);
                 }
                 self.emit(Inst {
                     dest: Some(dest.clone()),
@@ -3391,36 +3391,17 @@ fn build_from_func_mode(f: &FuncDecl, analysis_only: bool) -> Option<Function> {
     // ~12 s。`addr_escaped_names` 与 builder 的 `Expr::AddrOf` 同源（AST 穷举），
     // 事实集再补 `PreservedDecl` 的 `&x`；volatile 标量局部即使源码不写 `&`，
     // builder 也会发 `AddrOf`，这里按限定符补进同一个集合，布局与旧真实遍一致。
-    let mut addr_taken: HashSet<String> = f
-        .body
-        .as_ref()
-        .map(crate::ast_gvn::addr_escaped_names)
-        .unwrap_or_default();
-    if let Some(escaped) = crate::facts::escaped_names_for(f) {
-        addr_taken.extend(escaped);
-    }
-    if let Some(body) = &f.body {
-        let mut names = crate::ssa::ir::OrderedNameSet::new();
-        let mut types = HashMap::new();
-        let mut quals = HashMap::new();
-        let mut regs = HashMap::new();
-        let mut conflict = None;
-        let mut conflicts = Vec::new();
-        collect_local_decls(
-            &body.items,
-            &mut names,
-            &mut types,
-            &mut quals,
-            &mut regs,
-            &mut conflict,
-            &mut conflicts,
-        );
-        for (name, q) in &quals {
-            if q.is_volatile() {
-                addr_taken.insert(name.clone());
-            }
-        }
-    }
+    let addr_taken: HashSet<String> = match crate::facts::escaped_names_for(f) {
+        Some(escaped) => escaped,
+        None => f
+            .body
+            .as_ref()
+            .map(crate::ast_gvn::addr_escaped_names)
+            .unwrap_or_default(),
+    };
+    // Volatile local names are added after `collect_local_decls` inside
+    // `build_ssa_once` (same traversal fills `func.local_quals`), avoiding a
+    // second whole-AST declarations pass per function.
     build_ssa(f, addr_taken, analysis_only)
 }
 
@@ -3511,7 +3492,7 @@ fn precise_dispatch_targets(f: &FuncDecl, builder: &Builder) -> Option<Vec<Strin
 
 fn build_ssa_once(
     f: &FuncDecl,
-    addr_taken: HashSet<String>,
+    mut addr_taken: HashSet<String>,
     analysis_only: bool,
     if_cond_cfg: bool,
     bail_cond: &mut bool,
@@ -3646,6 +3627,11 @@ fn build_ssa_once(
             );
         }
         return None;
+    }
+    for (name, q) in &func.local_quals {
+        if q.is_volatile() {
+            addr_taken.insert(name.clone());
+        }
     }
     let mut builder = Builder::new(func, addr_taken, analysis_only);
     builder.if_cond_cfg = if_cond_cfg;
