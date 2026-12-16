@@ -1772,12 +1772,11 @@ Three independent compiler changes landed after the switch-dispatch session:
 2. **P2 home count**: non-structured analysis-only functions now reuse
    callee-saved homes driven by `liveness::compute_bases` (classic
    base-name liveness, not SSA-version liveness). `DCC_UNSTRUCT_SHARE=0`
-   is the rollback arm; `Dispatch`/`SwitchTable` shapes stay on exclusive
-   homes. Unstructured candidate set stayed at 6 134 while bound homes rose
-   from 891 to 2 675 (`pool-full` rejects 5 243 → 3 459), preserving the gcc
-   verification hash. The same session fixed hard-coded `%rbx` PF scratch in
-   SSE/x87/float128 `iseqsig`/`isinf`/`isnan` paths to `%ah` so a live `%rbx`
-   home can no longer be clobbered.
+   is the rollback arm. Unstructured candidate set stayed at 6 134 while bound
+   homes rose from 891 to 2 675 (`pool-full` rejects 5 243 → 3 459), preserving
+   the gcc verification hash. The same session fixed hard-coded `%rbx` PF
+   scratch in SSE/x87/float128 `iseqsig`/`isinf`/`isnan` paths to `%ah` so a
+   live `%rbx` home can no longer be clobbered.
 3. **P3 producer coalescing**: `mov %src,%dst; add $imm,%dst` folds to
    `lea imm(%src),%dst`, and a following self-load folds into a single
    displaced load (typed and raw-byte encodings, including SIB bases);
@@ -1798,3 +1797,19 @@ The verification hash is `23674002 573a4409d3d2efb9a2072aff97c6cefa6111b1b90cc7a
 for both gcc and dcc. Both rollback arms (`DCC_UNSTRUCT_SHARE=0`,
 `DCC_MOV_ADD_LEA=0`) were exercised during the A/B runs; the full details
 and gate results are in `docs/dcc-codegen-quality-gap.md` §2.27.
+
+4. **P0 switch/dispatch analysis IR exactness**: `Stmt::Switch` preludes now
+   lower into a separate `sw.prelude` block outside the dispatch chain (only
+   goto/label edges enter it, matching C semantics), and non-empty case
+   fallthrough edges target the next case in source order instead of
+   `sw.exit`. With "def/use complete + CFG edges complete", `plan_for` enables
+   `compute_bases` sharing for `Dispatch`/`SwitchTable` functions as well
+   (`DCC_UNSTRUCT_SHARE_SWITCH=0` rollback). `sqlite3VdbeExec` bound homes
+   rose 4 → 85 (frame 912 → 864 B); whole-TU unstructured bound homes
+   2 675 → 3 060. Object 2,394,776 → 2,387,864 B (−6,912 B, cumulative
+   −31,720 B / −1.31% vs P4 baseline), static insns 351,269 → 350,802
+   (−467, cumulative −2,695 / −0.76%), verify hash unchanged and equal to
+   gcc. New fixture `switch_fallthrough_homes.c` (12 candidates, 8 bound,
+   4 shared) passes at `-O0..-O3` and matches gcc; `testfixture` rebuild
+   keeps `temptable2` 257/257 and `walckptnoop` 12/12 with 0 errors;
+   `check_opt_equivalence.sh` reports 0 OPT-DIFF over 619 fixtures.

@@ -3138,10 +3138,14 @@ impl Builder {
                 self.cur = dead;
             },
             Stmt::Switch {
-                expr, cases, span, ..
+                expr,
+                cases,
+                prelude,
+                span,
             } => {
-                // 密集 case 值走 SwitchTable 终结符
-                self.lower_switch(expr, cases, span);
+                // 密集 case 值走 SwitchTable 终结符；prelude 在分派链之外，
+                // 由 `lower_switch` 单独建块（只有 goto 命中其标签才可达）。
+                self.lower_switch(expr, cases, prelude, span);
             },
             // C23 `[[fallthrough]]` 没有运行期语义（贯穿由 case 体的顺序表达），
             // 本来就是 no-op。
@@ -3159,7 +3163,13 @@ impl Builder {
     }
 
     /// 处理 switch 语句: 密集 case 值生成 SwitchTable 终结符
-    fn lower_switch(&mut self, expr: &Expr, cases: &[Case], _span: &crate::diagnostics::Span) {
+    fn lower_switch(
+        &mut self,
+        expr: &Expr,
+        cases: &[Case],
+        prelude: &[BlockItem],
+        _span: &crate::diagnostics::Span,
+    ) {
         // 分离普通 case 和 default
         let mut normal_cases: Vec<&Case> = Vec::new();
         let mut default_case: Option<&Case> = None;
@@ -3178,6 +3188,7 @@ impl Builder {
                 if let Some(b) = self.func.blocks.get_mut(&self.cur) {
                     b.succs.push(exit_bb.clone());
                 }
+                self.lower_switch_prelude(prelude, exit_bb.clone());
                 self.cur = exit_bb;
                 self.lower_block(&def.body);
             } else {
@@ -3185,6 +3196,7 @@ impl Builder {
                 if let Some(b) = self.func.blocks.get_mut(&self.cur) {
                     b.succs.push(exit_bb.clone());
                 }
+                self.lower_switch_prelude(prelude, exit_bb.clone());
                 self.cur = exit_bb;
             }
             return;
@@ -3233,10 +3245,16 @@ impl Builder {
         // return 1;` 的前三个标签读到上一轮的陈旧返回槽 (lua 报
         // `unexpected symbol near 'end'`)。
         //
-        // 只对**空体**做贯入: 非空体落空是真正的 fallthrough, 它要求「上一支的
-        // 定版沿边流入下一支」, 而直接分派到下一支时会读到未定义的版本
-        // (`lower_switches_in_func` 对这类形态直接放弃降级, 结构化通道因此不重建)。
-        // 空体标签不带任何定义, 贯入只是块边, 不引入版本依赖。
+        // 落空体的边一律接**源码顺序的下一支**（最后一支接 `sw.exit`）：
+        //   * 空体标签不带任何定义，贯入只是块边，不引入版本依赖；
+        //   * 非空体落空是真正的 fallthrough。严格重建通道看不到这类形态
+        //     （`lower_switches_in_func` / `switch_ssa_dense_kept` 都拒收），
+        //     但 analysis-only 通道会为它算基名活性：若仍把落空边接到
+        //     `sw.exit`，上一支里定的值在活性表里不在下一支的 live-in 上，
+        //     号就可能被另一个变量复用 ⇒ 静默错值。接上真实边后基名活性
+        //     沿 `A → B` 传播，读到的就是定义过的那一路。
+        //     analysis-only 不用版本名（不重建），所以不会出现「下一支读到
+        //     未定义版本」。
         let mut src_order: Vec<(&String, &Block)> = Vec::new();
         {
             let mut ni = 0usize;
@@ -3249,6 +3267,14 @@ impl Builder {
                 }
             }
         }
+        // prelude 在分派链之外（只有 goto 命中其中的标签才可达），块尾贯穿到源码
+        // 顺序的第一支；它绝不能算 dispatch 块里的定义（否则里面声明的同名局部会
+        // 提前 kill 外层变量的活性）。
+        let first_case = src_order
+            .first()
+            .map(|(n, _)| (*n).clone())
+            .unwrap_or_else(|| exit_bb.clone());
+        self.lower_switch_prelude(prelude, first_case);
         for (k, (case_bb_name, body)) in src_order.iter().enumerate() {
             self.current = pre.clone();
             self.cur = (*case_bb_name).clone();
@@ -3256,16 +3282,11 @@ impl Builder {
                 bb.preds.push(self.cur.clone());
             }
             self.lower_block(body);
-            // 落空体: 空体贯入源码顺序的下一支, 其余(含非空真 fallthrough)跳到出口
             let cur = self.cur.clone();
-            let fall_to = if body.items.is_empty() {
-                src_order
-                    .get(k + 1)
-                    .map(|(n, _)| (*n).clone())
-                    .unwrap_or_else(|| exit_bb.clone())
-            } else {
-                exit_bb.clone()
-            };
+            let fall_to = src_order
+                .get(k + 1)
+                .map(|(n, _)| (*n).clone())
+                .unwrap_or_else(|| exit_bb.clone());
             if self
                 .func
                 .blocks
@@ -3297,6 +3318,36 @@ impl Builder {
         self.break_stack.pop();
         self.cur = exit_bb.clone();
         self.finish_join(&exit_bb, &pre);
+    }
+
+    /// switch 的 `prelude`（第一个 `case` 之前的声明/语句）：按 C 语义它在分派
+    /// 链**之外** —— 分派直接跳到命中的 case，prelude 只有当 `goto` 命中其中的
+    /// 标签（或控制流落入）时才执行，随后贯穿到 `fall_to`（源码顺序的第一支）。
+    ///
+    /// 单独建块 `sw.prelude` 而不是降进 dispatch 块：analysis-only 通道用基名活性
+    /// 决定号复用，若把 prelude 的声明当成 dispatch 前的定义，同名的外层变量会在
+    /// 这里被 kill（真实执行里 prelude 根本没跑，外层值还活着）⇒ 号被复用、静默
+    /// 错值。独立块不是 dispatch 的后继，就不会污染 dispatch 点的活性。
+    fn lower_switch_prelude(&mut self, prelude: &[BlockItem], fall_to: String) {
+        if prelude.is_empty() {
+            return;
+        }
+        let prelude_bb = self.func.unique_bb("sw.prelude");
+        self.cur = prelude_bb;
+        self.lower_items(prelude);
+        let cur = self.cur.clone();
+        if self
+            .func
+            .blocks
+            .get(&cur)
+            .is_some_and(|b| matches!(b.term, Terminator::Unreachable))
+        {
+            self.note_edge(&cur, &fall_to);
+            if let Some(b) = self.func.blocks.get_mut(&cur) {
+                b.term = Terminator::Jump(fall_to.clone());
+                b.succs.push(fall_to);
+            }
+        }
     }
 
     fn lower_block(&mut self, b: &Block) {

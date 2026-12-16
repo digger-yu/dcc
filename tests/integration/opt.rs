@@ -4352,6 +4352,36 @@ fn physreg_home_collision_is_revoked_before_delivery() {
     }
 }
 
+/// 非稠密 switch 的 analysis-only IR 必须给出真实 CFG 边与 prelude 读写。
+///
+/// 根因：`lower_switch` 旧实现把非空 case 的落空边接到 `sw.exit`，
+/// `lower_stmt` 又丢掉 `Stmt::Switch` 的 `prelude`。独占家通道下无所谓，但基名
+/// 活性复用假设「def/use 完整 + CFG 边完整」：丢边后 case 1 定义的值不在 case 100
+/// 的 live-in 上，号会被另一个局部复用；prelude 的读写不可见则让 goto 路径与分派
+/// 路径的活性对不上。夹具让 12 个候选挤 4 个 callee-saved 号，逼复用发生。
+#[test]
+#[cfg(unix)]
+fn switch_fallthrough_homes_preserve_values() {
+    let src = include_str!("../fixtures/opt/switch_fallthrough_homes.c");
+    for level in ["-O0", "-O1", "-O2", "-O3"] {
+        let out = run_compile_and_run_flags("switch-fallthrough-homes", src, &[level]);
+        let (compile, exe) = out;
+        assert!(
+            compile.status.success(),
+            "compile {level}: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let (rc, stdout, _) = run_exe_bounded(&exe);
+        let stdout = String::from_utf8_lossy(&stdout);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "{level}: switch home sharing run failed:\n{stdout}");
+        assert!(
+            stdout.contains("switch_fallthrough_homes: 619902912 sink=33"),
+            "{level}: switch fallthrough/prelude lost:\n{stdout}"
+        );
+    }
+}
+
 /// rhs-in-rcx 比较直生必须把 `last_cmp` 跨过归还 `%rcx` 的 `pop` 保留下来。
 ///
 /// 根因：条件表达式 `i==k-1?0:2` 在帧槽路径里借 `%rcx` 装右操作数；比较臂只发

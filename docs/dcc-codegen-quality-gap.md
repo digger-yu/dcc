@@ -1574,7 +1574,7 @@ callee-saved 号，余下全落 `pool-full`）。现成的 `DCC_SHARED_SLOTS_ALL
 `live_before = uses ∪ (live_out - def)` 建冲突位图；`plan_for` 默认在非结构化函数上
 用这张表做号复用（`DCC_UNSTRUCT_SHARE=0` 回退），仍不产 `Spill` 家（池满继续退普通
 栈局部），并跳过 `Dispatch`/`SwitchTable` 形状（switch 分析通道的隐式 fallthrough
-语义不足以支撑复用）。SQLite 实测基名下非结构化候选 6 134 不变，绑定家数
+语义不足以支撑复用；P0 已补齐该通道的 CFG/prelude 后放行，见 §2.28）。SQLite 实测基名下非结构化候选 6 134 不变，绑定家数
 **891 → 2 675**（`pool-full` 拒绑 5 243 → 3 459）。同轮被 `check_opt_equivalence` 逼出的配套正确性修复：若干
 浮点谓词（SSE/x87/float128 的 `iseqsig`/`isinf`/`isnan` 展开）把 `%rbx/%bl` 当 PF
 暂存，非结构化函数多绑家后命中「静默盖掉 `%rbx` 家」；统一改成 `%ah` 暂存
@@ -1607,6 +1607,43 @@ SQLite 3.54.1 `sqlite3.c -O2`（`-DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_MATH_FUNC
 `main,cte,orm,fp` 三轮交错中位 7.258 → 7.224 s（−0.47%），`main` 五轮 2.540 → 2.530 s
 （–0.39%，在噪声内但方向一致）。门禁：`cargo test --release` 全绿（含重录快照）、
 `check_opt_equivalence.sh` 0 OPT-DIFF、`check_fixtures.sh` 全过。
+
+### 2.28 P0 收口：switch/dispatch 分析通道补齐精确 CFG 与 prelude，解锁主解释器基名活性复用（2026-12-16）
+
+**问题**：P2 的基名活性复用对 `Dispatch`/`SwitchTable` 形状留了独占家闸门，理由是
+「switch 分析通道的 IR 近似」。SQLite 的 `sqlite3VdbeExec`（最大热点）正是 disp+switch：
+290 个候选只绑 4 个家（`pool-full` 拒 286），帧 912 B。基名活性需要的不是 SSA 闭合，
+而是「def/use 完整 + CFG 边完整」，逐条检查后发现只有两处近似，且都能精确补上：
+
+1. **`Stmt::Switch` 的 `prelude` 被分析 IR 丢掉**：`lower_stmt` 的 switch 臂原本只
+   `lower_switch(expr, cases, span)`。`prelude` 按 C 语义在分派链**之外**（分派直接跳到
+   命中 case，只有 `goto` 命中 prelude 里的标签才执行），但 codegen 确实发射它
+   （`emit/stmt.rs` 在分派链后、第一个 case 前）。IR 里完全看不见它的读写，`goto` 进
+   prelude 的路径活性对不上；直接把 prelude 降进 dispatch 块又会把其中的声明当成
+   dispatch 前的定义，提前 kill 同名外层变量的活性。修法：单独建 `sw.prelude` 块，
+   块尾（仍 `Unreachable` 时）贯穿到源码顺序第一支，只有标签边能进入它。
+2. **非空 case 落空边被接到 `sw.exit`**：`lower_switch` 旧逻辑对非空体落空一律
+   `Jump(sw.exit)`。严格通道看不到这种形态（`lower_switches_in_func` /
+   `switch_ssa_dense_kept` 都拒收），但 analysis-only 通道会为它算基名活性：落空边
+   丢后上一支定版不在下一支 `live-in` 上，号会被别的局部复用。修法：落空边一律接
+   源码顺序的下一支（最后一支接 `sw.exit`）；空体贯入语义不变，最后非空支多出的
+   空标签链在语义上等价。analysis-only 不重建（名字只用基名），不会出现未定义版本。
+
+**放行**：`plan_for` 的 `switch_ir` 闸门默认放行（`DCC_UNSTRUCT_SHARE_SWITCH=0`
+回退独占家通道）。`SwitchTable` 只由稠密、无贯穿、无 prelude 的 `switch` 建成
+（`switch_ssa_dense_kept` 前置判据），`Dispatch` 后继是全部 label BB（保守超集），
+空体标签本来就有显式块边。回归夹具 `tests/fixtures/opt/switch_fallthrough_homes.c`
+（4 分段、12 候选挤 4 个 callee-saved 号，实测 `bound=8, reuse_ok=4`）进
+`tests/integration/opt.rs`，四档输出 `619902912 sink=33` 与 gcc 一致。
+
+**SQLite 实测**：`sqlite3VdbeExec` 绑定家数 **4 → 85**（`reuse_ok=81`，
+`pool-full` 拒 286 → 205），帧 **912 → 864 B**；全 TU 非结构化绑定家数
+**2 675 → 3 060**（`pool-full` 拒 3 459 → 3 074）。`sqlite3.c -O2` 对象
+2,394,776 → **2,387,864 B**（−6,912 B，相对 P4 基线累计 −31,720 B / −1.31%），
+静态指令 351,269 → **350,802**（−467，累计 −2,695 / −0.76%）。`speedtest1 --verify`
+哈希不变（`23674002 573a4409…`，与 gcc 相同）。门禁：`cargo test --release` 全绿、
+`check_opt_equivalence.sh` 619 个夹具 **0 OPT-DIFF**、`check_fixtures.sh` 全过、
+重编 `testfixture` 的 `temptable2`（257/257）与 `walckptnoop`（12/12）保持 0 errors。
 
 ### 已排除的方向（有实测证据，不要重走）
 

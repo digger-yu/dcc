@@ -963,8 +963,11 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
             .map(|v| v != "0")
             .unwrap_or(true)
     });
-    // switch / dispatch 分析通道可能跳过 phi 且对隐式 fallthrough 只做近似活性：
-    // 复用判据需要精确的基名活性，这两种 IR 形状继续留在保守的独占家通道。
+    // switch / dispatch 分析通道：`SwitchTable` 只由「稠密、无贯穿、无 prelude」
+    // 的 `switch` 建成（`structure::switch_ssa_dense_kept` 的前置判据），
+    // `Dispatch` 的后继集合是全部 label BB（保守超集），`lower_switch` 对空体标签
+    // 也发了显式块边 —— 基名活性需要的「def/use 完整 + CFG 边完整」都成立。
+    // 默认开；`DCC_UNSTRUCT_SHARE_SWITCH=0` 回到独占家通道做 A/B。
     let switch_ir = func.blocks.values().any(|b| {
         matches!(
             b.term,
@@ -972,7 +975,14 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                 | crate::ssa::ir::Terminator::SwitchTable { .. }
         )
     });
-    let base_liveness = ctx.unstructured && unstruct_share && !shared_all && !switch_ir;
+    static SHARE_SWITCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let share_switch = *SHARE_SWITCH.get_or_init(|| {
+        std::env::var("DCC_UNSTRUCT_SHARE_SWITCH")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    });
+    let base_liveness =
+        ctx.unstructured && unstruct_share && !shared_all && (!switch_ir || share_switch);
     let shared_slots = !ctx.unstructured || shared_all || base_liveness;
     let mut sc = Scan::default();
     // 决策阶段只看**重建前**的体。重建后那份事实由 `validate_against_rebuilt`
