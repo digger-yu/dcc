@@ -252,6 +252,16 @@ pub fn optimize_with_full_target(
     } else {
         level
     };
+    // Unified IPA constant-argument specialization: clone branch-controlled
+    // callees for literal call sites so downstream constant folding can remove
+    // the specialized branches. Runs before inlining so the specialized body is
+    // visible to the normal inline/fold pipeline.
+    if level >= 2 && !opt_skipped("ipa_specialize") {
+        crate::facts::run_pass("ipa_specialize", module, &mut facts, |m| {
+            crate::ipa::specialize(m, level)
+        });
+        dump_after_pass("ipa_specialize", module);
+    }
     if !opt_skipped("function_inline") {
         crate::facts::run_pass("function_inline", module, &mut facts, |m| {
             function_inline(m, inline_level)
@@ -269,6 +279,17 @@ pub fn optimize_with_full_target(
             &mut facts,
             fold_asm_immediate_consts,
         );
+    }
+    // Unified IPA: drop discarded direct calls to leaf helpers proven
+    // readnone/no-write/terminating, when every argument is side-effect-free.
+    if level >= 2 && !opt_skipped("fold_unused_pure_calls") {
+        crate::facts::run_pass(
+            "fold_unused_pure_calls",
+            module,
+            &mut facts,
+            crate::ipa::fold_unused_pure_calls,
+        );
+        dump_after_pass("fold_unused_pure_calls", module);
     }
     // `static inline` 的定义就是内联体：调用点全展开后没人引用就不发副本。
     // 必须排在内联之后（判据看的是展开后还剩不剩引用），且必须在 `level == 0`
@@ -644,7 +665,10 @@ pub fn optimize_with_full_target(
     // `drivers/gpu/drm/i915/gt/uc/intel_guc_ads.o` 的 `__ilog2_u32` 调用）。
     // 补完再跑一次分支折叠与不可达截除：内联出来的体里同样可能有常量条件。
     if !opt_skipped("function_inline") {
-        crate::facts::run_pass("function_inline#2", module, &mut facts, |m| function_inline(m, 0));
+        let second_level = if inline_level >= 3 { 3 } else { 0 };
+        crate::facts::run_pass("function_inline#2", module, &mut facts, |m| {
+            function_inline(m, second_level)
+        });
         dump_after_pass("function_inline#2", module);
     }
     // 第二轮内联（或它之前的代回）新造的常量形状**没有任何表达式折法看过**：
@@ -1055,6 +1079,14 @@ fn run_ssa_passes(
     let return_ranges = {
         let _s = crate::pass_probe::span("run_ssa_passes#setup_return_ranges");
         crate::ssa::passes::direct_return_ranges(module.source())
+    };
+    let no_write_calls = {
+        let _s = crate::pass_probe::span("run_ssa_passes#setup_ipa_no_write");
+        if level >= 2 && crate::facts::any_func_has_loop(module.source()) {
+            crate::ipa::no_write_functions(module.source())
+        } else {
+            std::collections::HashSet::new()
+        }
     };
     let prog = module.source_mut();
     // Collect volatile global variable names - SSA passes must not
@@ -1541,6 +1573,7 @@ fn run_ssa_passes(
                         level,
                         strict_aliasing,
                         &return_ranges,
+                        &no_write_calls,
                     );
                 }
                 if memdbg {
@@ -18956,8 +18989,22 @@ pub(crate) fn inline_decision(req: &InlineRequest<'_>) -> InlineVerdict {
         // 正是用这种单调用点常量实参消去 `link_error()`。不产生这类机会的
         // 单调用点非 static 函数保持出线代码，避免改动无关反汇编快照。
         // 顺序短路：`static`/`inline` 定义不需要这一次全树扫描（原来无条件先算）。
+        // Stage C aggressive inlining: at -O3 any function definition in this
+        // TU may be inlined at direct call sites.  The original definition is
+        // still emitted, so external callers and address-taken uses remain
+        // valid; only the selected call sites are expanded.
+        // Keep expression-position inlining static-only: non-static bodies
+        // spliced into `if`/operators expose statement-expression corner cases
+        // outside the proven inline paths.  Statement/tail-return direct calls
+        // are safe and cover the common aggressive case.
+        let aggressive_o3 = req.level >= 3
+            && req.position == InlinePos::Stmt
+            && !f.is_static
+            && body.is_some_and(|b| req.funcs.body_cost(&f.name.name, b) <= 120)
+            && crate::ipa::aggressive_inline_body_ok(f);
         let linkable = f.is_static
             || is_inline_only_def(f)
+            || aggressive_o3
             || (req.call_sites == 1
                 && has_const_arg
                 && body.is_some_and(|b| body_has_undefined_direct_call(b, req.funcs)));
@@ -19558,7 +19605,7 @@ fn inline_calls_in_items(
                 //
                 // 闸门只管「成本模型这条路」，不管 `__always_inline`：后者的兜底在下面
                 // 那条 `inline_expr` 上（形状更宽，初值/初始化列表/嵌套位置都覆盖）。
-                if inline_shape_enabled() && level >= 2 {
+                if inline_shape_enabled(level) && level >= 2 {
                     // 只动自动存储期的普通局部：static/extern/TLS 的初值是**加载期**的事实
                     // （搬进作用域内的语句就变成每次执行），带 VLA/清理函数/寄存器绑定/
                     // 别名/asm label 的声明也不是「存个值」那么简单。
@@ -19716,9 +19763,16 @@ fn parse_gate(name: &str, default: bool) -> bool {
 /// 成本模型（或按调用点数量限制这两类）才能重开。注意这与 `DCC_INLINE_WALK` 的展开预算
 /// **不是同一条待办**：预算已经做完并把 WALK 翻成默认开，而这两类的回退与 caller 体量无关
 /// （体量代价只有 +53KB/+346KB，远碰不到预算那一档的内存墙）。
-fn inline_shape_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_gate("DCC_INLINE_SHAPE", false))
+fn inline_shape_enabled(level: u8) -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| match std::env::var("DCC_INLINE_SHAPE") {
+        Ok(_) => Some(parse_gate("DCC_INLINE_SHAPE", false)),
+        Err(_) => None,
+    });
+    // Default remains off below -O3 (the measured negative perf tradeoff);
+    // -O3 enables the declaration-init / compound-assign shapes as part of
+    // aggressive inlining.  An explicit DCC_INLINE_SHAPE=0/1 still wins.
+    ov.unwrap_or(level >= 3)
 }
 
 /// 表达式里是否还留着「必须展开」的调用点：callee 是 `__always_inline`，或 caller 自己
@@ -23669,7 +23723,7 @@ enum Dest {
 /// 「求值次数/次序」的账。两条已经接进来但要看 `DCC_INLINE_SHAPE`：`x op= f(...)`
 /// （见 `Dest::CompoundAssign`，它只替换子表达式，不改次序）与声明初值（在
 /// `inline_calls_in_block` 那侧处：它把 `T x = f(...)` 当 `x = f(...)` 展，先留个空声明）。
-fn call_site_shape(s: &Stmt) -> Option<(String, Vec<Expr>, Dest)> {
+fn call_site_shape(s: &Stmt, level: u8) -> Option<(String, Vec<Expr>, Dest)> {
     let call_of = |e: &Expr| -> Option<(String, Vec<Expr>)> {
         match e {
             Expr::Call {
@@ -23730,7 +23784,7 @@ fn call_site_shape(s: &Stmt) -> Option<(String, Vec<Expr>, Dest)> {
             // 整型运算被 parser 对调过）。上一行不能再用 `plain_assign(&r)?` 的 `?` 提前退出：
             // 这一形的 `r` 是一棵 Binop，不是 Assign，那会在判据之前就 bail。
             // 闸门关着时不接这一形（回到原样：调用仍是调用）。
-            if inline_shape_enabled() {
+            if inline_shape_enabled(level) {
                 if let Expr::Binop {
                     op,
                     l: bl,
@@ -24073,7 +24127,7 @@ fn try_static_inline_general(
     depth: u32,
     allow_effectful_args: bool,
 ) -> bool {
-    let (callee_name, args, dest) = match call_site_shape(s) {
+    let (callee_name, args, dest) = match call_site_shape(s, level) {
         Some(x) => x,
         None => return false,
     };

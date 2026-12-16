@@ -52,7 +52,8 @@ pub fn run(func: &mut Function, level: u8) {
 
 /// `strict_aliasing` 只被成员存储转发用于排除不兼容结构体之间的别名；其它内存访问仍保守处理。
 pub fn run_with_opts(func: &mut Function, level: u8, strict_aliasing: bool) {
-    run_with_opts_inner(func, level, strict_aliasing, None);
+    let no_write = HashSet::new();
+    run_with_opts_inner(func, level, strict_aliasing, None, &no_write);
 }
 
 pub(crate) fn run_with_opts_and_return_ranges(
@@ -60,8 +61,9 @@ pub(crate) fn run_with_opts_and_return_ranges(
     level: u8,
     strict_aliasing: bool,
     return_ranges: &HashMap<String, SsaReturnRange>,
+    no_write_calls: &HashSet<String>,
 ) {
-    run_with_opts_inner(func, level, strict_aliasing, Some(return_ranges));
+    run_with_opts_inner(func, level, strict_aliasing, Some(return_ranges), no_write_calls);
 }
 
 fn run_with_opts_inner(
@@ -69,6 +71,7 @@ fn run_with_opts_inner(
     level: u8,
     strict_aliasing: bool,
     return_ranges: Option<&HashMap<String, SsaReturnRange>>,
+    no_write_calls: &HashSet<String>,
 ) {
     if level < 2 {
         // -O1 只跑 SSA 往返（建 → 重建 → regalloc），完整 pass 管线仍留在 -O2。
@@ -189,6 +192,16 @@ fn run_with_opts_inner(
         // 只跑第一轮：新 pass 先按不可重入处理，等全量证据。
         if round == 0 && !ssa_dbg_off("licm") {
             changed |= crate::pass_probe::probe_fn("ssa.licm", || loop_invariant_code_motion(func));
+        }
+        // P22b memory loop optimization: hoist non-volatile invariant loads from
+        // loop-invariant addresses whose storage is provably valid and unmodified
+        // in the loop. Runs after pure LICM so computed invariant operands land in
+        // the preheader first; direct callees in the IPA no-write set do not
+        // clobber memory.
+        if round == 0 && !ssa_dbg_off("lmem") {
+            changed |= crate::pass_probe::probe_fn("ssa.lmem", || {
+                loop_memory_invariant_hoist(func, no_write_calls)
+            });
         }
         // P17 GVN: SCCP 已把能折的常量落到位, 值编号因此能多归一一批同形计算。
         if !ssa_dbg_off("gvn") {
@@ -6768,6 +6781,301 @@ pub fn loop_invariant_code_motion(func: &mut Function) -> bool {
                     .retain(|i| !i.dest.as_ref().is_some_and(|d| names.contains(&d.name())));
             }
             hoisted.extend(newly);
+            changed_header = true;
+        }
+        total_changed |= changed_header;
+    }
+    total_changed
+}
+
+// P22b. 循环内存不变量外提
+
+fn mem_operand_outside_loop(
+    v: &SsaVar,
+    body: &HashSet<String>,
+    def_block: &HashMap<String, String>,
+    hoisted: &HashSet<String>,
+) -> bool {
+    !body.contains(def_block.get(&v.name()).map(String::as_str).unwrap_or(""))
+        || hoisted.contains(&v.name())
+}
+
+fn mem_operand_invariant(
+    o: &Operand,
+    body: &HashSet<String>,
+    def_block: &HashMap<String, String>,
+    hoisted: &HashSet<String>,
+    base_versions: &HashMap<String, usize>,
+) -> bool {
+    match o {
+        Operand::Var(v) => {
+            base_versions.get(&v.base).copied().unwrap_or(0) <= 1
+                && mem_operand_outside_loop(v, body, def_block, hoisted)
+        },
+        _ => true,
+    }
+}
+
+/// Address operand rooted in an object whose storage exists at the loop
+/// preheader: `&local/global` (`AddrOf`), a direct array/global address, or a
+/// chain of `&obj.field`/`&arr[idx]` over such a root.
+///
+/// Pointer parameters and loaded pointer values intentionally return false:
+/// hoisting their dereference before a possibly zero-trip loop could add a
+/// fault or read through a stale pointer.
+fn type_has_ssa_vla(ty: &Type) -> bool {
+    match ty {
+        Type::Array(inner, size) => {
+            matches!(size, crate::ast::ArraySize::Var(_)) || type_has_ssa_vla(&inner.base)
+        },
+        Type::Ptr(inner)
+        | Type::Atomic(inner)
+        | Type::Complex(inner)
+        | Type::Imaginary(inner)
+        | Type::Vector(inner, _) => type_has_ssa_vla(&inner.base),
+        _ => false,
+    }
+}
+
+fn mem_addr_known_object(
+    e: &Operand,
+    body: &HashSet<String>,
+    def_block: &HashMap<String, String>,
+    defs: &HashMap<String, InstKind>,
+    hoisted: &HashSet<String>,
+    local_types: &HashMap<String, Type>,
+) -> bool {
+    match e {
+        Operand::SymAddr(..) => true,
+        Operand::Var(v) => {
+            if !mem_operand_outside_loop(v, body, def_block, hoisted) {
+                return false;
+            }
+            if type_has_ssa_vla(&v.ty) {
+                return false;
+            }
+            if matches!(v.ty, Type::Array(..)) {
+                // Direct array object operand (`a` / row): only accept when no
+                // defining instruction exists or it is a pure address producer.
+                return match defs.get(&v.name()) {
+                    None => true,
+                    Some(InstKind::AddrOf { base }) => {
+                        local_types.get(base).is_none_or(|ty| !type_has_ssa_vla(ty))
+                    },
+                    Some(InstKind::MemberAddr { .. } | InstKind::IndexAddr { .. }) => true,
+                    _ => false,
+                };
+            }
+            match defs.get(&v.name()) {
+                Some(InstKind::AddrOf { base }) => {
+                    local_types.get(base).is_none_or(|ty| !type_has_ssa_vla(ty))
+                },
+                Some(InstKind::MemberAddr { obj, .. }) => {
+                    mem_addr_known_object(obj, body, def_block, defs, hoisted, local_types)
+                },
+                Some(InstKind::IndexAddr { arr, .. }) => {
+                    mem_addr_known_object(arr, body, def_block, defs, hoisted, local_types)
+                },
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+fn loop_call_is_no_write(callee: &Operand, no_write_calls: &HashSet<String>) -> bool {
+    match callee {
+        Operand::FnAddr(n, _) | Operand::SymAddr(n, _) => no_write_calls.contains(n.as_str()),
+        _ => false,
+    }
+}
+
+/// P22b: hoist loop-invariant non-volatile memory loads (`Load` / `IndexLoad`)
+/// to the unique preheader when:
+///   * the loop body performs no memory-clobbering operation (except calls to
+///     functions proven no-write by unified IPA);
+///   * the address/index operands are loop invariant (single-version base and
+///     defined outside the loop or previously hoisted);
+///   * the address roots in a storage object valid before the loop (`AddrOf`
+///     of a local/global, or a direct array/global base), so a zero-trip loop
+///     does not gain a speculative potentially-faulting dereference.
+///
+/// This closes the gap explicitly left by P22 (`loop_invariant_code_motion`):
+/// loops like `for (...) sum += a[2];` or `for (...) sum += *p;` where `p =
+/// &local` now load once instead of every iteration.
+pub fn loop_memory_invariant_hoist(func: &mut Function, no_write_calls: &HashSet<String>) -> bool {
+    let doms = crate::ssa::dominators(func);
+    let preds = crate::ssa::preds(func);
+    let order = crate::ssa::rpo(func);
+    let named = local_object_names(func);
+    let defs = collect_defs(func);
+    let var_table = collect_var_table(func);
+    let local_types = func.local_types.clone();
+    let mut base_versions: HashMap<String, usize> = HashMap::new();
+    for v in var_table.values() {
+        *base_versions.entry(v.base.clone()).or_insert(0) += 1;
+    }
+    let mut def_block: HashMap<String, String> = HashMap::new();
+    for bb_name in func.blocks.keys() {
+        for inst in &func.blocks[bb_name].insts {
+            if let Some(d) = &inst.dest {
+                def_block.insert(d.name(), bb_name.clone());
+            }
+        }
+        for phi in &func.blocks[bb_name].phis {
+            def_block.insert(phi.dest.name(), bb_name.clone());
+        }
+    }
+    for p in &func.params {
+        def_block.remove(&p.name());
+    }
+
+    let mut headers: Vec<String> = func.blocks.keys().cloned().collect();
+    headers.sort();
+    let mut total_changed = false;
+    // Avoid hoisting from the same loop more than a small bounded number of
+    // sweeps: each sweep only exposes operands of the previous hoisted load.
+    for header in headers {
+        let Some((_latches, body)) = crate::ssa::loop_exit::loop_shape(func, &header, &doms) else {
+            continue;
+        };
+        let outside: Vec<String> = preds
+            .get(&header)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| !body.contains(p))
+            .collect();
+        let [preheader] = outside.as_slice() else {
+            continue;
+        };
+        let Some(term) = func.blocks.get(preheader).map(|b| &b.term) else {
+            continue;
+        };
+        // Accept both a dedicated jump preheader and the common `for` shape
+        // whose condition block is outside the natural-loop body and branches
+        // to the header on the taken edge.  The hoisted loads only target
+        // storage valid before the loop, so executing them before that
+        // condition (including on the zero-trip path) cannot add a fault.
+        let succs = crate::ssa::cfg::term_succs(term);
+        if !succs.contains(&header.as_str()) {
+            continue;
+        }
+
+        // The loop must not write memory through stores/calls/asm.  Calls to
+        // unified-IPA no-write functions are transparent for load invariance.
+        let mut loop_clobbers_memory = false;
+        for bb_name in order.iter().filter(|b| body.contains(*b)) {
+            let Some(bb) = func.blocks.get(bb_name) else {
+                continue;
+            };
+            for inst in &bb.insts {
+                loop_clobbers_memory |= match &inst.kind {
+                    InstKind::Store { .. }
+                    | InstKind::IndexStore { .. }
+                    | InstKind::MemberStore { .. }
+                    | InstKind::Invoke { .. }
+                    | InstKind::EhLandingPad { .. }
+                    | InstKind::PreservedDecl { .. }
+                    | InstKind::InlineAsm { .. } => true,
+                    InstKind::Load {
+                        is_volatile: true, ..
+                    }
+                    | InstKind::IndexLoad {
+                        is_volatile: true, ..
+                    }
+                    | InstKind::MemberLoad {
+                        is_volatile: true, ..
+                    } => true,
+                    InstKind::Call { callee, .. } => !loop_call_is_no_write(callee, no_write_calls),
+                    _ => false,
+                };
+            }
+        }
+        if loop_clobbers_memory {
+            continue;
+        }
+
+        let mut hoisted: HashSet<String> = HashSet::new();
+        let mut changed_header = false;
+        for _sweep in 0..4 {
+            let mut moves: Vec<(String, Inst)> = Vec::new();
+            for bb_name in order.iter().filter(|b| body.contains(*b)) {
+                let Some(bb) = func.blocks.get(bb_name) else {
+                    continue;
+                };
+                for inst in &bb.insts {
+                    let Some(dest) = &inst.dest else {
+                        continue;
+                    };
+                    if named.contains(&dest.base)
+                        || matches!(dest.ty, Type::Struct(..) | Type::Union(..) | Type::Array(..))
+                    {
+                        continue;
+                    }
+                    let eligible = match &inst.kind {
+                        InstKind::Load {
+                            e,
+                            is_volatile: false,
+                            ..
+                        } => {
+                            mem_operand_invariant(e, &body, &def_block, &hoisted, &base_versions)
+                                && mem_addr_known_object(
+                                    e,
+                                    &body,
+                                    &def_block,
+                                    &defs,
+                                    &hoisted,
+                                    &local_types,
+                                )
+                        },
+                        InstKind::IndexLoad {
+                            arr,
+                            idx,
+                            is_volatile: false,
+                            ..
+                        } => {
+                            mem_operand_invariant(arr, &body, &def_block, &hoisted, &base_versions)
+                                && mem_operand_invariant(
+                                    idx,
+                                    &body,
+                                    &def_block,
+                                    &hoisted,
+                                    &base_versions,
+                                )
+                                && mem_addr_known_object(
+                                    arr,
+                                    &body,
+                                    &def_block,
+                                    &defs,
+                                    &hoisted,
+                                    &local_types,
+                                )
+                        },
+                        _ => false,
+                    };
+                    if eligible {
+                        moves.push((bb_name.clone(), inst.clone()));
+                    }
+                }
+            }
+            if moves.is_empty() {
+                break;
+            }
+            let pre = func.blocks.get_mut(preheader).unwrap();
+            for (_, inst) in &moves {
+                pre.insts.push(inst.clone());
+            }
+            for (bb_name, inst) in &moves {
+                if let Some(d) = &inst.dest {
+                    hoisted.insert(d.name());
+                }
+                if let Some(bb) = func.blocks.get_mut(bb_name) {
+                    let name = inst.dest.as_ref().map(|d| d.name());
+                    bb.insts
+                        .retain(|i| i.dest.as_ref().map(|d| d.name()) != name);
+                }
+            }
             changed_header = true;
         }
         total_changed |= changed_header;

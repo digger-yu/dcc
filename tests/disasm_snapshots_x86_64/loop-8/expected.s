@@ -70,3 +70,38 @@ mov -0x8(%r13),%rbx
 add $0x30,%rsp
 pop %r13
 ret
+<nop padding>
+__dcc_spec_bar_0:
+push %r13
+mov %rsp,%r13
+sub $0x20,%rsp
+mov $0x0,%al
+call <__dcc_spec_bar_0>
+<nop padding>
+__dcc_spec_bar_1:
+push %r13
+mov %rsp,%r13
+sub $0x30,%rsp
+mov %rdi,-0x20(%r13)
+mov %rsi,-0x28(%r13)
+mov %rsi,%rax
+movsd (%rax),%xmm0
+sub $0x8,%rsp
+movsd %xmm0,(%rsp)
+movsd 0x0(%rip),%xmm0
+movapd %xmm0,%xmm1
+movsd (%rsp),%xmm0
+add $0x8,%rsp
+ucomisd %xmm1,%xmm0
+sete %al
+setnp %ah
+and %ah,%al
+xor $0x1,%al
+movzbq %al,%rax
+test %eax,%eax
+je <__dcc_spec_bar_1>
+mov $0x0,%al
+call <__dcc_spec_bar_1>
+add $0x30,%rsp
+pop %r13
+ret

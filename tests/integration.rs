@@ -63,6 +63,8 @@ include!("integration/opt_ssa_gate.rs");
 
 include!("integration/opt_inline_matrix.rs");
 
+include!("integration/stage_c_ipa.rs");
+
 include!("integration/p16_rotation.rs");
 
 include!("integration/p16_dump.rs");

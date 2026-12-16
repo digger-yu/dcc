@@ -42,6 +42,7 @@ pub mod frame_guard;
 pub mod hi_float;
 pub mod implicit_builtins;
 pub mod incremental;
+pub mod ipa;
 pub mod ipa_modref;
 pub mod ipa_sra;
 pub mod ir;

@@ -153,9 +153,21 @@ pub(crate) static PASS_DEFS: &[PassDef] = &[
         gate: gate_always,
     },
     PassDef {
+        name: "ipa_specialize",
+        dump: "ipa_specialize",
+        min_level: 2,
+        gate: gate_always,
+    },
+    PassDef {
         name: "function_inline",
         dump: "function_inline",
         min_level: 0,
+        gate: gate_always,
+    },
+    PassDef {
+        name: "fold_unused_pure_calls",
+        dump: "fold_unused_pure_calls",
+        min_level: 2,
         gate: gate_always,
     },
     PassDef {
