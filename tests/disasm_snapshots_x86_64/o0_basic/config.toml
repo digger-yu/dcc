@@ -1,1 +1,2 @@
 flags = "-O0 -std=gnu11"
+env = "DCC_MIR=1"

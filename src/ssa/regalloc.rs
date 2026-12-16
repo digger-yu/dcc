@@ -948,12 +948,12 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     // 号共用通道，让它们能绑家/溢出，而不是整函数退回栈局部。默认关 ⇒ 产物零变化。
     // 正确性前提见 `docs/cross-block-regalloc-plan.md` §13（liveness 在 goto 下的
     // `definitely_assigned` 判据）；旋钮开着跑 torture 就是为了验证这一点。
-    let shared_slots = !ctx.unstructured
-        || match std::env::var("DCC_SHARED_SLOTS_ALL").as_deref() {
-            Ok("1") => true,
-            Ok("0") => false,
-            _ => crate::opt::giant_amalgamation_tu(),
-        };
+    // Keep register-home sharing off by default for unstructured functions.
+    // Enabling it on the giant SQLite amalgamation was measured to add several
+    // seconds to regalloc planning and +1.8% runtime (docs/dcc-sqlite-build-
+    // verify-report.md); `DCC_SHARED_SLOTS_ALL=1` remains the explicit opt-in.
+    let shared_slots =
+        !ctx.unstructured || matches!(std::env::var("DCC_SHARED_SLOTS_ALL").as_deref(), Ok("1"));
     let mut sc = Scan::default();
     // 决策阶段只看**重建前**的体。重建后那份事实由 `validate_against_rebuilt`
     // 负责，它不再参与决定谁绑、绑到哪个号。

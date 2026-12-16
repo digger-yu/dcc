@@ -541,6 +541,15 @@ pub(crate) fn run_gcc_cross_check(name: &str, source: &str) -> i32 {
 /// 运行两侧均走 [`run_exe_bounded`]: -O2 的误编译典型形态是死循环, 无上限时会把
 /// 整个测试目标吊死而不是跑红。
 pub(crate) fn run_gcc_cross_check_opt(name: &str, source: &str, dcc_flags: &[&str]) -> i32 {
+    run_gcc_cross_check_opt_env(name, source, dcc_flags, &[])
+}
+
+pub(crate) fn run_gcc_cross_check_opt_env(
+    name: &str,
+    source: &str,
+    dcc_flags: &[&str],
+    envs: &[(&str, &str)],
+) -> i32 {
     let dir = std::env::temp_dir();
     let pid = temp_tag();
     let gsrc = dir.join(format!("dcc-xopt-{name}-{pid}.c"));
@@ -552,7 +561,7 @@ pub(crate) fn run_gcc_cross_check_opt(name: &str, source: &str, dcc_flags: &[&st
         .arg(&gsrc)
         .output()
         .expect("run gcc");
-    let (dbuild, dexe) = run_compile_and_run_flags(name, source, dcc_flags);
+    let (dbuild, dexe) = run_compile_and_run_env(name, source, dcc_flags, envs);
     let _ = fs::remove_file(&gsrc);
     assert!(
         gbuild.status.success(),
@@ -1961,6 +1970,22 @@ pub(crate) fn assert_all_levels_match_gcc(tag: &str, src: &str, why: &str) {
     }
     for flag in ["-O0", "-O1", "-O2", "-O3"] {
         assert_eq!(run_gcc_cross_check_opt(tag, src, &[flag]), 0, "{flag}: {why}");
+    }
+}
+
+/// 同 [`assert_all_levels_match_gcc`]，但给 dcc 子进程额外传入环境变量
+/// （例如 opt-in 的 `DCC_MIR=1` 覆盖，避免用进程级 set_var 污染并行用例）。
+pub(crate) fn assert_all_levels_match_gcc_env(
+    tag: &str,
+    src: &str,
+    why: &str,
+    envs: &[(&str, &str)],
+) {
+    if !tool_exists("gcc") {
+        return;
+    }
+    for flag in ["-O0", "-O1", "-O2", "-O3"] {
+        assert_eq!(run_gcc_cross_check_opt_env(tag, src, &[flag], envs), 0, "{flag}: {why}");
     }
 }
 

@@ -1869,7 +1869,13 @@ pub(crate) fn try_emit_function(
     func_start: u64,
     pending_start: usize,
 ) -> bool {
-    if std::env::var("DCC_MIR").ok().as_deref() == Some("0") {
+    // MIR is opt-in: the graph-colouring backend is several times slower than
+    // the legacy AST emitter on the SQLite amalgamation (about 10s vs 2-3s in
+    // codegen) and still has -O0 runtime miscompiles, so default mode stays on
+    // the legacy path.  Set `DCC_MIR=1` to force MIR; `DCC_MIR=0` remains the
+    // unconditional kill switch.
+    let mir_mode = std::env::var("DCC_MIR").unwrap_or_default();
+    if !matches!(mir_mode.as_str(), "1" | "true" | "on") {
         return false;
     }
     // Preserve the legacy path for C++ (where IR carries EH / RTTI / builtins)

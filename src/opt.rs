@@ -1643,11 +1643,19 @@ fn run_ssa_passes(
                 }
                 // 原形是作废路径的退路：重建失败时把它原样放回，所以这里**借**而不是克隆
                 // （克隆会把整棵 AST 再抄一份，正是要避免的那种开销）。
-                let orig_nodes = f
-                    .body
-                    .as_ref()
-                    .map(|b| b.items.iter().map(item_node_count).sum::<usize>())
-                    .unwrap_or(0);
+                let cond_trace = ssa.cond_retry && std::env::var_os("DCC_COND_TRACE").is_some();
+                let max_grow_pct = std::env::var("DCC_COND_MAX_GROW_PCT")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok());
+                let need_node_count = cond_trace || max_grow_pct.is_some();
+                let orig_nodes = if need_node_count {
+                    f.body
+                        .as_ref()
+                        .map(|b| b.items.iter().map(item_node_count).sum::<usize>())
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
                 let orig_body = f.body.take();
                 let rebuilt = {
                     let _s = crate::pass_probe::span("run_ssa_passes#rebuild");
@@ -1663,16 +1671,17 @@ fn run_ssa_passes(
                 if memdbg {
                     memdbg_marks.push(("rebuilt", memdbg_rss_kb()));
                 }
-                let rebuilt_nodes = rebuilt.items.iter().map(item_node_count).sum::<usize>();
-                if ssa.cond_retry && std::env::var_os("DCC_COND_TRACE").is_some() {
+                let rebuilt_nodes = if need_node_count {
+                    rebuilt.items.iter().map(item_node_count).sum::<usize>()
+                } else {
+                    0
+                };
+                if cond_trace {
                     eprintln!(
                         "dcc: cond-retry fn={} orig_nodes={} rebuilt_nodes={}",
                         f.name.name, orig_nodes, rebuilt_nodes
                     );
                 }
-                let max_grow_pct = std::env::var("DCC_COND_MAX_GROW_PCT")
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok());
                 let cond_reject = ssa.cond_retry
                     && orig_nodes > 0
                     && max_grow_pct.is_some_and(|pct| {
@@ -17949,6 +17958,15 @@ fn function_inline(module: &mut Module, level: u8) {
         };
         (table, forced)
     };
+    // The arm-body helper table depends only on the immutable snapshot table;
+    // build it once per call instead of once per huge caller.  Rebuilding it
+    // inside the caller loop showed up as ~0.4s on sqlite3.c.
+    let arm_single_table =
+        if arm_small_pass_enabled() && inline_walk_enabled() && inline_arm_expr_enabled() {
+            Some(table.single_return_only())
+        } else {
+            None
+        };
     let _s_walk = crate::pass_probe::span("function_inline#walk");
     for decl in &mut prog.decls {
         if let Decl::Func(f) = decl {
@@ -18030,21 +18048,22 @@ fn function_inline(module: &mut Module, level: u8) {
                         true,
                     );
                     if inline_arm_expr_enabled() && inline_walk_skipped() {
-                        let single = table.single_return_only();
-                        if !single.funcs.is_empty() {
-                            let _s = crate::pass_probe::span("function_inline#visit_arm_expr");
-                            ARM_EXPR_PASS.with(|c| c.set(true));
-                            inline_calls_in_block(
-                                body,
-                                &single,
-                                level,
-                                caller_flatten,
-                                caller_is_hot,
-                                fenv_access,
-                                0,
-                                true,
-                            );
-                            ARM_EXPR_PASS.with(|c| c.set(false));
+                        if let Some(single) = arm_single_table.as_ref() {
+                            if !single.funcs.is_empty() {
+                                let _s = crate::pass_probe::span("function_inline#visit_arm_expr");
+                                ARM_EXPR_PASS.with(|c| c.set(true));
+                                inline_calls_in_block(
+                                    body,
+                                    single,
+                                    level,
+                                    caller_flatten,
+                                    caller_is_hot,
+                                    fenv_access,
+                                    0,
+                                    true,
+                                );
+                                ARM_EXPR_PASS.with(|c| c.set(false));
+                            }
                         }
                     }
                 }
@@ -18238,13 +18257,6 @@ fn arm_small_pass_enabled() -> bool {
     ARM_SMALL_PASS_TU.with(|c| c.get())
 }
 
-/// 当前 TU 是否是「巨型 amalgamation TU」（含巨型函数且函数数 ≥ 500）。
-/// 供巨型 TU 专属的优化切片（臂体小函数补扫、非结构化落单函数逐点共享槽）
-/// 共用同一判据；普通 TU 保持旧路径，避免改变既有门禁语义。
-pub(crate) fn giant_amalgamation_tu() -> bool {
-    ARM_SMALL_PASS_TU.with(|c| c.get())
-}
-
 fn env_usize(name: &str) -> Option<usize> {
     std::env::var(name)
         .ok()
@@ -18258,7 +18270,11 @@ fn env_usize(name: &str) -> Option<usize> {
 /// 内联，即使 TU 预算已用完。默认 0（旧行为）；用 `DCC_INLINE_SMALL_FREE=<n>` 标定。
 fn inline_small_free_limit() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| env_usize("DCC_INLINE_SMALL_FREE").unwrap_or(40))
+    // Default 0: exempting small callees from the statement-splice budget once
+    // it is exhausted let the giant SQLite TU grow enough AST to add several
+    // seconds across every downstream optimization pass.  Keep the opt-in knob
+    // for targeted measurements, but do not bypass the budget by default.
+    *N.get_or_init(|| env_usize("DCC_INLINE_SMALL_FREE").unwrap_or(0))
 }
 
 fn inline_single_free_limit() -> usize {
@@ -18282,7 +18298,10 @@ fn inline_arm_names() -> &'static Vec<String> {
 
 fn inline_arm_small_limit() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| env_usize("DCC_INLINE_ARM_SMALL").unwrap_or(120))
+    // 30 keeps the arm-body helper pass focused on the cheapest simple bodies;
+    // the wider 120 limit was measured to grow the SQLite AST and slow all
+    // later passes without changing correctness.
+    *N.get_or_init(|| env_usize("DCC_INLINE_ARM_SMALL").unwrap_or(30))
 }
 
 fn inline_arm_expr_enabled() -> bool {

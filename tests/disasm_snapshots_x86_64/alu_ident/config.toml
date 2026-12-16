@@ -1,2 +1,2 @@
 flags = "-O2 -std=gnu11"
-env = "DCC_ALU_IDENT=1"
+env = "DCC_ALU_IDENT=1,DCC_MIR=1"

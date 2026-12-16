@@ -1083,7 +1083,12 @@ int main(void) {
     return 0;
 }
 "#;
-    assert_all_levels_match_gcc("mir-call-ret-conv", SRC, "MIR 调用返回值类型转换错误");
+    assert_all_levels_match_gcc_env(
+        "mir-call-ret-conv",
+        SRC,
+        "MIR 调用返回值类型转换错误",
+        &[("DCC_MIR", "1")],
+    );
 }
 
 // caller-saved 逐 call live window 与 `%rbp` 统一分配池/帧指针模式：
@@ -1116,12 +1121,17 @@ int main(void) {
     return 0;
 }
 "#;
-    assert_all_levels_match_gcc("mir-ra-window", SRC, "MIR call live window 语义错误");
+    assert_all_levels_match_gcc_env(
+        "mir-ra-window",
+        SRC,
+        "MIR call live window 语义错误",
+        &[("DCC_MIR", "1")],
+    );
     let (asm, err) = compile_asm_text_with_env(
         "mir-ra-window-debug",
         SRC,
         &["-O2"],
-        &[("DCC_MIR_RA_DEBUG", "1")],
+        &[("DCC_MIR", "1"), ("DCC_MIR_RA_DEBUG", "1")],
     );
     assert!(
         err.contains("window_saves=[WindowSave"),
@@ -1129,8 +1139,12 @@ int main(void) {
     );
     assert!(!asm.is_empty(), "dcc -S 失败: {err}");
 
-    let (asm_fp, err_fp) =
-        compile_asm_text_with_env("mir-fp-window", SRC, &["-O2", "-fno-omit-frame-pointer"], &[]);
+    let (asm_fp, err_fp) = compile_asm_text_with_env(
+        "mir-fp-window",
+        SRC,
+        &["-O2", "-fno-omit-frame-pointer"],
+        &[("DCC_MIR", "1")],
+    );
     assert!(!asm_fp.is_empty(), "dcc -S 失败: {err_fp}");
     let body = extract_function_body(&asm_fp, "live10");
     assert!(

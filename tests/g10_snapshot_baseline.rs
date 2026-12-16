@@ -155,14 +155,15 @@ fn compile_to_o(name: &str) -> Vec<u8> {
     let src = fixtures_dir().join("c").join(name);
     let dir = std::env::temp_dir();
     let obj = dir.join(format!("dcc-g10-{}-{}.o", name, std::process::id()));
-    // 基线哈希是**默认档**的文本锁：清掉继承来的 `DCC_*` 开关，
-    // 否则整跑 `DCC_LEA_MUL=1 cargo test` 会把「口径混了」判成「基线漂移」。
+    // 基线哈希是 Stage B 新后端的文本锁：先清掉继承来的 `DCC_*` 开关，
+    // 再显式开启 opt-in 的 MIR，保持 MIR 覆盖且不被外部旋钮污染。
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"));
     for (k, _) in std::env::vars() {
         if k.starts_with("DCC_") {
             cmd.env_remove(&k);
         }
     }
+    cmd.env("DCC_MIR", "1");
     let status = cmd
         .args(["-c", "-o"])
         .arg(&obj)

@@ -1,6 +1,6 @@
 .PHONY: all build test test-all opt-eq golden-cross bootstrap kernel-full-build \
          kernel-full-check clean-cache torture-setup torture torture-all hooks msan-runtime \
-         bench bench-sqlite bench-all bench-report \
+         bench bench-sqlite bench-all bench-report check-sqlite-compile \
          gcc-dg gcc-dg-1 gcc-dg-2 gcc-dg-3 gcc-dg-4 gcc-dg-5 gcc-dg-6 gcc-dg-7 gcc-dg-8
 
 DCC_REPO ?= $(CURDIR)
@@ -149,6 +149,12 @@ bench-sqlite: build
 	  RUN_ROUNDS="$(RUN_ROUNDS)" bash scripts/bench_sqlite.sh
 
 bench-all: bench bench-sqlite
+
+# SQLite -O2 编译期回归门禁：相对 5fdc69e9 文档基线 9554 ms 不得超 10%。
+# 源文件可用 SQLITE_C=<sqlite3.c> 覆盖；中位数 3 轮，只认 PASS/FAIL。
+check-sqlite-compile: build
+	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" SQLITE_C="$(SQLITE_C)" \
+	  bash scripts/check_sqlite_compile_perf.sh
 
 # 渲染件写到 docs/dcc-gcc-bench-report.md（入仓）；原始样本在 bench-results/（gitignore）。
 bench-report:

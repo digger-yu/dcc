@@ -24,15 +24,9 @@ int main(void) {
     assert_all_levels_match_gcc("stagec-spec-dce", SRC, "IPA 特化/纯调用消除语义错误");
     let (asm, err) = compile_asm_text_with_env("stagec-spec-dce-asm", SRC, &["-O2"], &[]);
     assert!(!asm.is_empty(), "dcc -S 失败: {err}");
-    assert!(
-        asm.contains("__dcc_spec_mode_work_0"),
-        "常量实参未触发函数特化克隆:\n{asm}"
-    );
+    assert!(asm.contains("__dcc_spec_mode_work_0"), "常量实参未触发函数特化克隆:\n{asm}");
     let main_body = extract_function_body(&asm, "main");
-    assert!(
-        !main_body.contains("call pure_dead"),
-        "被丢弃的纯调用未删除:\n{main_body}"
-    );
+    assert!(!main_body.contains("call pure_dead"), "被丢弃的纯调用未删除:\n{main_body}");
 }
 
 #[test]
@@ -51,15 +45,9 @@ int main(void) {
     let (asm, err) = compile_asm_text_with_env("stagec-agg-inline-asm", SRC, &["-O3"], &[]);
     assert!(!asm.is_empty(), "dcc -O3 -S 失败: {err}");
     let chain = extract_function_body(&asm, "ext_chain");
-    assert!(
-        !chain.contains("call ext_add"),
-        "-O3 链式非 static 调用未展开:\n{chain}"
-    );
+    assert!(!chain.contains("call ext_add"), "-O3 链式非 static 调用未展开:\n{chain}");
     let init = extract_function_body(&asm, "ext_init");
-    assert!(
-        !init.contains("call ext_add"),
-        "-O3 声明初值位置的调用未展开:\n{init}"
-    );
+    assert!(!init.contains("call ext_add"), "-O3 声明初值位置的调用未展开:\n{init}");
 }
 
 #[test]
@@ -91,10 +79,7 @@ int main(void) {
         "stagec-loop-mem-ir",
         SRC,
         &["-O2"],
-        &[
-            ("DCC_SSA_IR_DUMP", "1"),
-            ("DCC_SSA_IR_DUMP_FN", "loop_mem"),
-        ],
+        &[("DCC_SSA_IR_DUMP", "1"), ("DCC_SSA_IR_DUMP_FN", "loop_mem")],
     );
     let body_start = err
         .find("for.body:")
