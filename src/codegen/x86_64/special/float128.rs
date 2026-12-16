@@ -273,11 +273,13 @@ impl Codegen {
         self.emit_insn(&Insn::setcc_reg(CC::Eq, 0)); // sete al（指数全 1）
         self.emit_insn(&Insn::test_rm_reg(W::B64, 10, 10)); // test r10, r10
         if kind == 0 {
-            self.emit_insn(&Insn::setcc_reg(CC::Ne, 3)); // setne bl（尾数非零 ⇒ NaN）
+            self.emit_insn(&Insn::raw_bytes(&[0x0F, 0x95, 0xE4]).with_gas("setne %ah".to_string()));
+        // 位 15 非零 ⇒ NaN
         } else {
-            self.emit_insn(&Insn::setcc_reg(CC::Eq, 3)); // sete bl（尾数全零 ⇒ Inf）
+            self.emit_insn(&Insn::raw_bytes(&[0x0F, 0x94, 0xE4]).with_gas("sete %ah".to_string()));
+            // 位 15 全零 ⇒ Inf
         }
-        self.emit_insn(&Insn::alu_rm_reg_reg(AluOp::And, W::B8, 0, 3)); // and al, bl
+        self.emit_insn(&Insn::raw_bytes(&[0x20, 0xE0]).with_gas("and %ah, %al".to_string())); // and al, ah
         self.emit_insn(&Insn::mov_ext(false, W::B8, W::B32, 0, 0)); // movzx eax, al
         if kind == 1 {
             // isinf 返回 ±1: result = isinf * (1 - 2*sign)

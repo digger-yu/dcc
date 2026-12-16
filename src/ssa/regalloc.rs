@@ -947,20 +947,33 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     let mut rt = std::time::Instant::now();
     // 这里的守卫不再早返（见 `register_homes_allowed`）：判据照跑，只是不产出 Reg 家。
     let homes_allowed = register_homes_allowed(ctx);
-    // 号共用（逐点干涉驱动的号槽复用）只在结构化通道开启，理由见 `pick` 里那段。
+    // 号共用（逐点干涉驱动的号槽复用）：结构化函数默认开；非结构化 analysis-only
+    // 函数用按基名的经典活性表 `liveness::compute_bases` 安全开启（见该函数注释）。
     //
-    // `DCC_SHARED_SLOTS_ALL=1` 是**只用于量上限的诊断旋钮**：它把非结构化函数也拉进
-    // 号共用通道，让它们能绑家/溢出，而不是整函数退回栈局部。默认关 ⇒ 产物零变化。
-    // 正确性前提见 `docs/cross-block-regalloc-plan.md` §13（liveness 在 goto 下的
-    // `definitely_assigned` 判据）；旋钮开着跑 torture 就是为了验证这一点。
-    // Keep register-home sharing off by default for unstructured functions.
-    // Enabling it on the giant SQLite amalgamation was measured to add several
-    // seconds to regalloc planning and +1.8% runtime (docs/dcc-sqlite-build-
-    // verify-report.md); `DCC_SHARED_SLOTS_ALL=1` remains the explicit opt-in.
+    // `DCC_SHARED_SLOTS_ALL=1` 保留为**旧诊断旋钮**：它用 SSA 版本活性把非结构化函数
+    // 也拉进号共用通道并允许产 Spill 家；非结构化 IR 可能省掉 phi / 未重命名使用点，
+    // 版本活性不能保证「同基名的旧版/新版都算到」，因此不拿它当默认。
     static SHARED_SLOTS_ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let shared_slots = !ctx.unstructured
-        || *SHARED_SLOTS_ALL
-            .get_or_init(|| matches!(std::env::var("DCC_SHARED_SLOTS_ALL").as_deref(), Ok("1")));
+    let shared_all = *SHARED_SLOTS_ALL
+        .get_or_init(|| matches!(std::env::var("DCC_SHARED_SLOTS_ALL").as_deref(), Ok("1")));
+    // 非结构化 analysis-only 函数的基名活性复用（默认开，`DCC_UNSTRUCT_SHARE=0` 回退）。
+    static UNSTRUCT_SHARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let unstruct_share = *UNSTRUCT_SHARE.get_or_init(|| {
+        std::env::var("DCC_UNSTRUCT_SHARE")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    });
+    // switch / dispatch 分析通道可能跳过 phi 且对隐式 fallthrough 只做近似活性：
+    // 复用判据需要精确的基名活性，这两种 IR 形状继续留在保守的独占家通道。
+    let switch_ir = func.blocks.values().any(|b| {
+        matches!(
+            b.term,
+            crate::ssa::ir::Terminator::Dispatch { .. }
+                | crate::ssa::ir::Terminator::SwitchTable { .. }
+        )
+    });
+    let base_liveness = ctx.unstructured && unstruct_share && !shared_all && !switch_ir;
+    let shared_slots = !ctx.unstructured || shared_all || base_liveness;
     let mut sc = Scan::default();
     // 决策阶段只看**重建前**的体。重建后那份事实由 `validate_against_rebuilt`
     // 负责，它不再参与决定谁绑、绑到哪个号。
@@ -1173,7 +1186,7 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
             .blocks
             .values()
             .any(|b| matches!(b.term, crate::ssa::ir::Terminator::Dispatch { .. }));
-    if version_home_enabled() && shared_slots && !has_unstructured_ir {
+    if version_home_enabled() && shared_slots && !has_unstructured_ir && !ctx.unstructured {
         let vspans = version_spans(func);
         let doms = crate::ssa::dominators(func);
         let mut expanded: Vec<Cand> = Vec::with_capacity(cands.len());
@@ -1267,7 +1280,11 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     rtime("cands", &rt);
     rt = std::time::Instant::now();
     let iv = if shared_slots {
-        Some(crate::ssa::liveness::compute(func))
+        Some(if base_liveness {
+            crate::ssa::liveness::compute_bases(func)
+        } else {
+            crate::ssa::liveness::compute(func)
+        })
     } else {
         None
     };
@@ -1390,7 +1407,12 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
         };
         // 候选 c 的版本列表。用来跟每个已占号槽的持有者列表做「∀ 不干涉」判断。
         // 按版本决策时单元名就是版本名，`unit_versions` 返回它自己。
-        let cv = unit_versions(func, &c.name);
+        // 非结构化基名活性通道的干涉表键是基名，候选与持有者都直接用基名查询。
+        let cv = if base_liveness {
+            vec![c.name.clone()]
+        } else {
+            unit_versions(func, &c.name)
+        };
         let pick = order
             .iter()
             .map(|&i| (i, canonical[i]))
@@ -1420,7 +1442,11 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                         let iv = iv.as_ref().expect("shared_slots ⇒ 干涉表已算");
                         let ok = cv.iter().all(|cv_name| {
                             holders.iter().all(|h| {
-                                let hv = unit_versions(func, h);
+                                let hv = if base_liveness {
+                                    vec![h.clone()]
+                                } else {
+                                    unit_versions(func, h)
+                                };
                                 iv.ranges_disjoint(std::slice::from_ref(cv_name), &hv)
                             })
                         });
@@ -1474,7 +1500,7 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                 // 拿 `rejected={pool-full=…}` 当「结构化池满」会把非结构化函数的
                 // 拒绑算进来（实测 `kernel/sched/fair.i -O2`：834 vs 真正的 11），
                 // 这正是 `docs/cross-block-regalloc-plan.md` §12 要求补的那个口径。
-                if shared_slots {
+                if shared_slots && (!ctx.unstructured || shared_all) {
                     // 按干涉表找最低编号的可复用槽。spill 槽恒为 8B
                     // （`layout.rs::SPILL_SLOT_BYTES`），能进候选的类型也都被
                     // `bindable_ty` 限在 ≤8B；断言钉住这两条口径没有漂开。

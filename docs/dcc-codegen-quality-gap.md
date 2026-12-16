@@ -1550,6 +1550,64 @@ SQLite 3.54.1 `-O2` 对象 2,419,584 B（较基线 2,524,992 B **−4.2%**），
 `check_opt_equivalence.sh` **0 OPT-DIFF**；`check_fixtures.sh` 全过；
 `check_reproducible_output.sh` 14610 组合全部可复现。
 
+### 2.27 P2/P3/P4 收口：非结构化基名活性复用、生产搬运合并与页数 off-by-one（2026-12-16）
+
+**P4（正确性债务：SQLite 剩余 6 条 off-by-one）已定位并修复**（提交 `0479ec79`）。
+根因在 `Expr::Binop` 的 `rhs_in_rcx` 帧槽路径：条件直生时 `cmp` 只把条件码写进
+`last_cmp`，随后归还借用的 `%rcx` 的 `pop` 不改 CPU flags，却经 `emit_bytes` 把
+`last_cmp` 元数据清成 `None`。条件分支于是退回 `emit_truth_flags` 去 `test` 左操作数
+本身，`i == k - 1 ? 0 : 2` 被编成按 `i == 0` 选支，SQLite `balance_nonroot` 因此
+多拆一页。修法是 `pop` 前保存 `last_cmp`、`pop` 后原样放回并在条件直生时返回。
+最小复现 `min.c`/`min2.c` 在 `-O0/-O1/-O2` 全部与 gcc 同值；回归夹具
+`tests/fixtures/opt/conditional_rhs_rcx_flags.c` 放进 `tests/integration/opt.rs`。
+SQLite `test/temptable2.test`（257/257）与 `test/walckptnoop.test`（12/12）用重编的
+`testfixture` 与 gcc 参照逐项一致（此前两条各自报页数/帧数偏差）；`speedtest1 --verify`
+哈希与 gcc 一致。
+
+**P2（寄存器家数量）：非结构化 analysis-only 函数启用安全的基名活性复用。**
+旧默认下 224 个非结构化函数有 6 134 个候选，只绑 891 个家（每函数最多独占 4 个
+callee-saved 号，余下全落 `pool-full`）。现成的 `DCC_SHARED_SLOTS_ALL=1` 走 SSA
+版本活性，但 analysis-only IR 可能省掉 phi / 未重命名使用点，而且同一基名可多次定义
+甚至同一条指令既读又写（`x = x + 1`），版本级干涉会漏算旧/新值重叠。新实现
+`ssa::liveness::compute_bases` 把每个 phi/指令/终结子的读写都映射到**基名**，按经典
+非 SSA 活性做块级向上暴露 `gen`/`kill`、工作队列求 `live_out`、逆序按
+`live_before = uses ∪ (live_out - def)` 建冲突位图；`plan_for` 默认在非结构化函数上
+用这张表做号复用（`DCC_UNSTRUCT_SHARE=0` 回退），仍不产 `Spill` 家（池满继续退普通
+栈局部），并跳过 `Dispatch`/`SwitchTable` 形状（switch 分析通道的隐式 fallthrough
+语义不足以支撑复用）。SQLite 实测基名下非结构化候选 6 134 不变，绑定家数
+**891 → 2 675**（`pool-full` 拒绑 5 243 → 3 459）。同轮被 `check_opt_equivalence` 逼出的配套正确性修复：若干
+浮点谓词（SSE/x87/float128 的 `iseqsig`/`isinf`/`isnan` 展开）把 `%rbx/%bl` 当 PF
+暂存，非结构化函数多绑家后命中「静默盖掉 `%rbx` 家」；统一改成 `%ah` 暂存
+（`setnp %ah; and %ah, %al`），不再踩 callee-saved 家。
+
+**P3（生产搬运合并）：`mov %src,%dst; add $imm,%dst` ⇒ `lea imm(%src),%dst`。**
+地址计算常把家/基址先搬进求值号再立刻加成员偏移。`instructions.rs` 新增
+`fold_mov_add_to_lea` 在 `add` 发射点回撤前一条 64 位搬运并合成单条 `lea`；紧随自反
+装载时由 `fold_lea_self_load` 再把 `lea` 折进装载位移（类型化 `MovRm`/`MovExt` 与
+手写字节 `mov/movsx/movzx` 都覆盖，字节侧按新基址重算 REX.B、SIB 与 disp8/disp32），
+因此原有 addr-fold + copy-fold 的三条合一结果不丢，非自反装载则额外少一条搬运。
+回撤同步弹出 `insn_records` 与 L1 预演 trace，保持 `-S`/L1 同源；`DCC_MOV_ADD_LEA=0`
+与改前产物逐字节相同（sha256 `ec24ccee…`）。两处 `disasm_snapshots_x86_64`
+（`struct_passing`、`pr28982b`）与 G10 基线 `builtin_lowlevel` 的 `.text` 哈希按新
+形状重录，逐行只有 `lea + mov (%rax),%rax` ⇒ `mov -off(%r13),%rax`（少一条指令）。
+
+SQLite 3.54.1 `sqlite3.c -O2`（`-DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_MATH_FUNCTIONS
+-DSQLITE_THREADSAFE=1`，同 `speedtest1` 驱动）：
+
+| 配置 | `sqlite3.o` | 静态指令 | 相对基线的变化 |
+|---|---:|---:|---|
+| P4 基线（P0/P1 + P4） | 2,419,584 B | 353,497 | — |
+| + P2（基名活性复用） | 2,401,304 B | 352,663 | −18,280 B / −834 |
+| + P3（`mov+add→lea`） | 2,413,824 B | 352,275 | −5,760 B / −1,222 |
+| **P2 + P3 合并** | **2,394,776 B** | **351,269** | **−24,808 B（−1.03%）/ −2,228（−0.63%）** |
+| gcc 13.3.0 参照 | 1,499,064 B | 227,335 | — |
+
+`speedtest1 --verify --testset main --memdb :memory:` 哈希
+`23674002 573a4409d3d2efb9a2072aff97c6cefa6111b1b90cc7a0ef` 与 gcc 相同；
+`main,cte,orm,fp` 三轮交错中位 7.258 → 7.224 s（−0.47%），`main` 五轮 2.540 → 2.530 s
+（–0.39%，在噪声内但方向一致）。门禁：`cargo test --release` 全绿（含重录快照）、
+`check_opt_equivalence.sh` 0 OPT-DIFF、`check_fixtures.sh` 全过。
+
 ### 已排除的方向（有实测证据，不要重走）
 
 - **扩寄存器池**（`DCC_EXT_POOL=r8,r9,rsi,rdi`）：静态指令 384 955 → 397 296/403 967，

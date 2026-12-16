@@ -2351,15 +2351,16 @@ impl Codegen {
                 mov_xmm(self, 0, 2); // xmm0 = a
                 self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::Comi, width, 0, 1));
                 // comisd xmm0, xmm1 (信令): ZF=1 ∧ PF=0 ⇒ 有序且相等。
-                // 任一为 NaN 时 ZF=PF=CF=1, setnp 掩掉 → 0。
+                // 任一为 NaN 时 ZF=PF=CF=1, setnp 掩掉 → 0。PF 暂存用 %ah
+                // （不使用 %rbx：结构化/非结构化家都可能占着 %rbx，固定号会
+                // 静默盖掉一个仍活着的变量家；见 emit_x87_setcc_flags 同口径）。
                 self.emit_insn(&Insn::setcc_reg(crate::codegen::x86_64::opcode::CondCode::Eq, 0)); // sete al (ZF=1)
-                self.emit_insn(&Insn::setcc_reg(crate::codegen::x86_64::opcode::CondCode::Np, 3)); // setnp bl (PF=0 ⇒ 非 NaN)
-                self.emit_insn(&Insn::alu_rm_reg_reg(
-                    crate::codegen::x86_64::opcode::AluOp::And,
-                    crate::codegen::shared::asm_operand::Width::B8,
-                    0,
-                    3,
-                )); // and al, bl
+                self.emit_insn(
+                    &Insn::raw_bytes(&[0x0F, 0x9B, 0xE4]).with_gas("setnp %ah".to_string()),
+                );
+                self.emit_insn(
+                    &Insn::raw_bytes(&[0x20, 0xE0]).with_gas("and %ah, %al".to_string()),
+                );
                 self.emit_insn(&Insn::mov_ext(
                     false,
                     crate::codegen::shared::asm_operand::Width::B8,
@@ -3211,15 +3212,14 @@ impl Codegen {
                 }
                 // sete al (ZF=1): |x| == +Inf
                 self.emit_insn(&Insn::setcc_reg(crate::codegen::x86_64::opcode::CondCode::Eq, 0));
-                // setnp bl (NOT PF): 非 NaN
-                self.emit_insn(&Insn::setcc_reg(crate::codegen::x86_64::opcode::CondCode::Np, 3));
-                // and al, bl: 既等于 Inf 又非 NaN
-                self.emit_insn(&Insn::alu_rm_reg_reg(
-                    crate::codegen::x86_64::opcode::AluOp::And,
-                    crate::codegen::shared::asm_operand::Width::B8,
-                    0,
-                    3,
-                )); // and al, bl
+                // setnp ah (NOT PF): 非 NaN（%ah 暂存，避开 %rbx 变量家）
+                self.emit_insn(
+                    &Insn::raw_bytes(&[0x0F, 0x9B, 0xE4]).with_gas("setnp %ah".to_string()),
+                );
+                // and al, ah: 既等于 Inf 又非 NaN
+                self.emit_insn(
+                    &Insn::raw_bytes(&[0x20, 0xE0]).with_gas("and %ah, %al".to_string()),
+                );
                     // movzx eax, al
                 self.emit_insn(&Insn::new(
                     crate::codegen::x86_64::opcode::X86_64Opcode::MovExt {
@@ -3429,16 +3429,14 @@ impl Codegen {
                 }
                 // setb al (CF=1): |x| < +Inf
                 self.emit_insn(&Insn::setcc_reg(crate::codegen::x86_64::opcode::CondCode::B, 0));
-                // setnp bl (NOT PF): 非 NaN
-                //   0F 9B C3 = setnp bl
-                self.emit_insn(&Insn::setcc_reg(crate::codegen::x86_64::opcode::CondCode::Np, 3));
-                // and al, bl: 两者都成立才是 finite
-                self.emit_insn(&Insn::alu_rm_reg_reg(
-                    crate::codegen::x86_64::opcode::AluOp::And,
-                    crate::codegen::shared::asm_operand::Width::B8,
-                    0,
-                    3,
-                )); // and al, bl
+                // setnp ah (NOT PF): 非 NaN（%ah 暂存，避开 %rbx 变量家）
+                self.emit_insn(
+                    &Insn::raw_bytes(&[0x0F, 0x9B, 0xE4]).with_gas("setnp %ah".to_string()),
+                );
+                // and al, ah: 两者都成立才是 finite
+                self.emit_insn(
+                    &Insn::raw_bytes(&[0x20, 0xE0]).with_gas("and %ah, %al".to_string()),
+                );
                     // movzx eax, al
                 self.emit_insn(&Insn::new(
                     crate::codegen::x86_64::opcode::X86_64Opcode::MovExt {
@@ -7878,13 +7876,12 @@ impl Codegen {
                     self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::Ucomi, SimdWidth::SD, 0, 1));
                 }
                 self.emit_insn(&Insn::setcc_reg(crate::codegen::x86_64::opcode::CondCode::B, 0));
-                self.emit_insn(&Insn::setcc_reg(crate::codegen::x86_64::opcode::CondCode::Np, 3));
-                self.emit_insn(&Insn::alu_rm_reg_reg(
-                    crate::codegen::x86_64::opcode::AluOp::And,
-                    crate::codegen::shared::asm_operand::Width::B8,
-                    0,
-                    3,
-                )); // and al, bl
+                self.emit_insn(
+                    &Insn::raw_bytes(&[0x0F, 0x9B, 0xE4]).with_gas("setnp %ah".to_string()),
+                );
+                self.emit_insn(
+                    &Insn::raw_bytes(&[0x20, 0xE0]).with_gas("and %ah, %al".to_string()),
+                );
                 self.emit_insn(&Insn::new(
                     crate::codegen::x86_64::opcode::X86_64Opcode::MovExt {
                         rip_relative: false,

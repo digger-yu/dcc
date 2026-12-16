@@ -593,13 +593,9 @@ impl Codegen {
         self.emit_insn(&Insn::x87_fixed(0xDF, 0xF1)); // fcomip st(0), st(1) — 信令
         self.emit_x87_fstp_st0(); // 弹掉残留的右操作数 (不改 EFLAGS)
         self.emit_insn(&Insn::setcc_reg(crate::codegen::x86_64::opcode::CondCode::Eq, 0)); // sete al (ZF=1)
-        self.emit_insn(&Insn::setcc_reg(crate::codegen::x86_64::opcode::CondCode::Np, 3)); // setnp bl (PF=0 ⇒ 非 NaN)
-        self.emit_insn(&Insn::alu_rm_reg_reg(
-            crate::codegen::x86_64::opcode::AluOp::And,
-            crate::codegen::shared::asm_operand::Width::B8,
-            0,
-            3,
-        )); // and al, bl
+                                                                                           // setnp ah (PF=0 ⇒ 非 NaN)：%ah 暂存，避开可能被寄存器家占用的 %rbx。
+        self.emit_insn(&Insn::raw_bytes(&[0x0F, 0x9B, 0xE4]).with_gas("setnp %ah".to_string()));
+        self.emit_insn(&Insn::raw_bytes(&[0x20, 0xE0]).with_gas("and %ah, %al".to_string()));
         self.emit_insn(&Insn::mov_ext(
             false,
             crate::codegen::shared::asm_operand::Width::B8,
@@ -685,17 +681,15 @@ impl Codegen {
                 self.emit_insn(&Insn::setcc_reg(CC::Eq, 0)); // sete al (指数全 1)
                                                              // 小数非全 0 ⇔ (rax << 1) != 0 (左移一位丢掉整数位)
                 self.emit_insn(&Insn::test_rm_reg(W::B64, 9, 9)); // test r9, r9
-                if kind == 0 {
-                    self.emit_insn(&Insn::setcc_reg(CC::Ne, 3)); // setne bl (有小数 ⇒ NaN)
+                let (op, gas) = if kind == 0 {
+                    (0x95u8, "setne %ah") // 有小数 ⇒ NaN
                 } else {
-                    self.emit_insn(&Insn::setcc_reg(CC::Eq, 3)); // sete  bl (无小数 ⇒ Inf)
-                }
-                self.emit_insn(&Insn::alu_rm_reg_reg(
-                    crate::codegen::x86_64::opcode::AluOp::And,
-                    W::B8,
-                    0,
-                    3,
-                )); // and al, bl
+                    (0x94u8, "sete %ah") // 无小数 ⇒ Inf
+                };
+                self.emit_insn(&Insn::raw_bytes(&[0x0F, op, 0xE4]).with_gas(gas.to_string()));
+                self.emit_insn(
+                    &Insn::raw_bytes(&[0x20, 0xE0]).with_gas("and %ah, %al".to_string()),
+                ); // and al, ah
                 if kind == 1 {
                     // isinf 返回 ±1: result = isinf * (1 - 2*sign)。
                     // !isinf 时 eax 已是 0, 条件取负对 0 无影响, 故可直接按符号选。

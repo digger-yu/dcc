@@ -4,8 +4,7 @@ mov %rsp,%r13
 sub $0x20,%rsp
 mov %rdi,-0x18(%r13)
 mov %rsi,-0x10(%r13)
-lea -0x18(%r13),%rax
-mov (%rax),%rax
+mov -0x18(%r13),%rax
 mov %rax,-0x8(%r13)
 lea -0x18(%r13),%r8
 mov 0x8(%r8),%r8

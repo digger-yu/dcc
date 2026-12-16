@@ -459,6 +459,242 @@ pub fn compute(func: &Function) -> Interference {
     out
 }
 
+/// 按**基名**算逐点干涉表（非结构化 analysis-only 通道的安全复用判据）。
+///
+/// `compute` 的块 `gen/kill` 与逐点干涉都依赖「SSA 单定义、每个使用被唯一定义支配」。
+/// analysis-only 通道不重建，label/switch 路径可能省掉 phi 或未重命名使用点，拿版本级
+/// 干涉允许两个基名共用号会漏算「同一基名的旧版/新版在运行期落进同一个 AST 家」。
+/// 这里直接把每个 phi/指令/终结子的读写映射到**基名**，按经典非 SSA 活性做块级
+/// gen/kill 与逆序逐点冲突；复用判据仍是同一个 `ranges_disjoint`。
+pub fn compute_bases(func: &Function) -> Interference {
+    use crate::ssa::ir::SsaVar;
+    fn operand_bases(o: &Operand) -> Vec<String> {
+        match o {
+            Operand::Var(v) => vec![v.base.clone()],
+            Operand::Phi(pairs) => pairs.iter().map(|(v, _)| v.base.clone()).collect(),
+            _ => Vec::new(),
+        }
+    }
+    fn term_bases(t: &Terminator) -> Vec<String> {
+        match t {
+            Terminator::Ret { val: Some(o) } => operand_bases(o),
+            Terminator::Branch { cond, .. } | Terminator::SwitchTable { idx: cond, .. } => {
+                operand_bases(cond)
+            },
+            Terminator::Dispatch { target, .. } => operand_bases(target),
+            _ => Vec::new(),
+        }
+    }
+    fn strip_version(name: &str) -> &str {
+        match name.rsplit_once('.') {
+            Some((base, ver))
+                if !base.is_empty()
+                    && !ver.is_empty()
+                    && ver.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                base
+            },
+            _ => name,
+        }
+    }
+    fn base_of_uses(kind: &InstKind) -> Vec<String> {
+        let mut out = Vec::new();
+        for u in collect_uses_kind(kind) {
+            out.push(strip_version(&u).to_string());
+        }
+        if let InstKind::PreservedDecl { var } = kind {
+            if let Some(init) = &var.init {
+                let mut ids: Vec<String> = Vec::new();
+                crate::ssa::passes::collect_expr_uses(init, &mut ids);
+                out.extend(ids.into_iter().map(|id| strip_version(&id).to_string()));
+            }
+        }
+        out
+    }
+    let order = ordered_block_names(func);
+    let idx: HashMap<&str, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+    let n = order.len();
+    let mut points: Vec<Vec<Point>> = (0..n).map(|_| Vec::new()).collect();
+    let mut gens: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
+    let mut kills: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
+    for (bi, bname) in order.iter().enumerate() {
+        let Some(bb) = func.blocks.get(bname) else {
+            continue;
+        };
+        let mut phi_uses: BTreeSet<String> = BTreeSet::new();
+        for phi in &bb.phis {
+            for (src, _) in &phi.incoming {
+                phi_uses.insert(src.base.clone());
+            }
+            points[bi].push(Point {
+                uses: phi_uses.clone(),
+                def: Some(phi.dest.base.clone()),
+            });
+            kills[bi].insert(phi.dest.base.clone());
+        }
+        for inst in &bb.insts {
+            let uses: BTreeSet<String> = base_of_uses(&inst.kind).into_iter().collect();
+            let def = inst.dest.as_ref().map(|d: &SsaVar| d.base.clone());
+            points[bi].push(Point {
+                uses,
+                def: def.clone(),
+            });
+            if let Some(d) = def {
+                kills[bi].insert(d);
+            }
+        }
+        points[bi].push(Point {
+            uses: term_bases(&bb.term).into_iter().collect(),
+            def: None,
+        });
+        // 经典非 SSA 块 gen：只保留在「本块首次定义之前」的读。
+        let mut defined: BTreeSet<String> = BTreeSet::new();
+        for p in &points[bi] {
+            for u in &p.uses {
+                if !defined.contains(u) {
+                    gens[bi].insert(u.clone());
+                }
+            }
+            if let Some(d) = &p.def {
+                defined.insert(d.clone());
+            }
+        }
+    }
+    // 入口处没有定义却会被读的名字（形参 / 外部可达的名字）：给合成定义点，
+    // 与 `compute` 同一保守方向。
+    {
+        let mut defs: BTreeSet<String> = BTreeSet::new();
+        let mut uses: BTreeSet<String> = BTreeSet::new();
+        for pts in &points {
+            for p in pts {
+                if let Some(d) = &p.def {
+                    defs.insert(d.clone());
+                }
+                for u in &p.uses {
+                    uses.insert(u.clone());
+                }
+            }
+        }
+        let entry_ins: Vec<String> = uses.into_iter().filter(|u| !defs.contains(u)).collect();
+        if let Some(&ebi) = idx.get(func.entry.as_str()) {
+            for li in entry_ins {
+                kills[ebi].insert(li.clone());
+                gens[ebi].remove(&li);
+                points[ebi].insert(
+                    0,
+                    Point {
+                        uses: BTreeSet::new(),
+                        def: Some(li),
+                    },
+                );
+            }
+        }
+    }
+    let succs: Vec<Vec<usize>> = order
+        .iter()
+        .map(|bname| match func.blocks.get(bname) {
+            Some(bb) => term_succs_pub(&bb.term)
+                .iter()
+                .filter_map(|s| idx.get(s.as_str()).copied())
+                .collect(),
+            None => Vec::new(),
+        })
+        .collect();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for bi in 0..n {
+        for &si in &succs[bi] {
+            preds[si].push(bi);
+        }
+    }
+    let mut live_after: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
+    let mut in_work = vec![false; n];
+    let mut work: Vec<usize> = (0..n).collect();
+    for w in in_work.iter_mut() {
+        *w = true;
+    }
+    let mut scratch = BTreeSet::new();
+    while let Some(bi) = work.pop() {
+        in_work[bi] = false;
+        scratch.clear();
+        for &si in &succs[bi] {
+            for g in gens[si].iter() {
+                scratch.insert(g.clone());
+            }
+            for l in live_after[si].iter() {
+                if !kills[si].contains(l) {
+                    scratch.insert(l.clone());
+                }
+            }
+        }
+        if scratch != live_after[bi] {
+            live_after[bi] = std::mem::take(&mut scratch);
+            for &pi in &preds[bi] {
+                if !in_work[pi] {
+                    in_work[pi] = true;
+                    work.push(pi);
+                }
+            }
+        }
+    }
+    let mut all_names: BTreeSet<&str> = BTreeSet::new();
+    for pts in &points {
+        for p in pts {
+            if let Some(d) = &p.def {
+                all_names.insert(d.as_str());
+            }
+            for u in &p.uses {
+                all_names.insert(u.as_str());
+            }
+        }
+    }
+    let names: Vec<String> = all_names.iter().map(|s| (*s).to_string()).collect();
+    let ids: HashMap<String, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.clone(), i))
+        .collect();
+    let words = names.len().div_ceil(64);
+    let mut out = Interference {
+        ids,
+        names,
+        conflicts: vec![vec![0u64; words]; all_names.len()],
+    };
+    for bi in 0..n {
+        let mut live = live_after[bi].clone();
+        for pt in points[bi].iter().rev() {
+            if let Some(def) = &pt.def {
+                let di = out.id_of(def);
+                let mut cf = live.clone();
+                for u in &pt.uses {
+                    cf.insert(u.clone());
+                }
+                cf.remove(def);
+                for o in cf.iter() {
+                    let oi = out.id_of(o);
+                    if di == UNKNOWN_ID || oi == UNKNOWN_ID {
+                        continue;
+                    }
+                    out.conflicts[di][oi / 64] |= 1u64 << (oi % 64);
+                    out.conflicts[oi][di / 64] |= 1u64 << (di % 64);
+                }
+            }
+            // 非 SSA 下同一条指令可以既读又写同一个基名（`x = x + 1`）：
+            // `live_before = uses ∪ (live_after - def)`，必须先杀 def 再补读。
+            if let Some(def) = &pt.def {
+                live.remove(def);
+            }
+            for u in &pt.uses {
+                live.insert(u.clone());
+            }
+        }
+    }
+    out
+}
+
 /// 某个基名的全部 SSA 名（用于基名之间的干涉判定）。
 ///
 /// **必须包含参数版本**：参数在入口处定义（`func.params`），它不出现在任何 phi 或

@@ -189,6 +189,9 @@ pub(crate) enum PeepKind {
     /// `add $imm32, %dst`（`add_reg_byte_offset` 的唯一形态，REX.W 0x81 /0 id）：
     /// 只用于「把偏移折进下一条访存的位移」（见 `fold_addr_add_into_load`）。
     AddImm { dst: u8, imm: i64 },
+    /// `lea disp(%base), %dst`（`lea_reg_base_disp` 的无 index 形态）：
+    /// 用于把紧随其后的自反装载继续折成 `mov disp(%base), %dst`。
+    LeaBaseDisp { dst: u8, base: u8, disp: i32 },
     /// 其它一切（不参与窥孔）
     Other,
 }
@@ -420,6 +423,24 @@ impl Codegen {
                 if opc == 0x8B {
                     // `mov reg32, [mem]`：目的被整字写入，高 32 位自动零扩展。
                     return PeepKind::LoadR32 { dst: reg };
+                }
+            }
+        }
+        // 类型化 LEA（无 index/段/RIP 的相对基址形态）：作为「基址 + 位移」事实，
+        // 供紧随其后的自反装载折成带位移装载。
+        if let X86_64Opcode::Lea {
+            dst: O::Reg(d, Width::B64),
+            mem: m,
+            rip_relative: false,
+        } = &insn.op
+        {
+            if let Some(base) = m.base {
+                if m.index.is_none() && m.seg.is_none() {
+                    return PeepKind::LeaBaseDisp {
+                        dst: *d,
+                        base,
+                        disp: m.disp,
+                    };
                 }
             }
         }
@@ -838,6 +859,178 @@ impl Codegen {
         Some(out)
     }
 
+    /// 「先复制基址、再加立即数偏移」合成一条 `lea`：
+    /// `mov %src,%dst` + `add $imm,%dst` ⇒ `lea imm(%src),%dst`（少一条搬运）。
+    ///
+    /// 在发射 `add` 时就折叠（`add` 自己通常不携带位置敏感信息）；随后若紧接自反
+    /// 装载，[`Self::fold_lea_self_load`] 会把 `lea` 再折进装载位移，三条变一条。
+    /// 判据：上一条是 64 位 `MovRr` 且仍是最后一条字节，本条是 `AddImm` 且目的相同；
+    /// 不碰 `rsp` 账，也不动 `r13` 帧基址。回撤搬运时同步弹出它的 `insn_records` 与
+    /// L1 预演 trace，保证 `-S`/L1 的指令序与真实字节同源。
+    fn fold_mov_add_to_lea(&mut self, insn: &Insn) -> Option<Insn> {
+        if !mov_add_lea_on() {
+            return None;
+        }
+        let PeepKind::AddImm { dst, imm } = Self::classify_peep(insn) else {
+            return None;
+        };
+        let last = self.peep_last.as_ref()?;
+        let PeepKind::MovRr { dst: md, src } = last.kind else {
+            return None;
+        };
+        if md != dst || dst == 4 || src == 4 || dst == 13 || last.carries_reloc {
+            return None;
+        }
+        if self.code.len() as u64 != last.pc + last.bytes.len() as u64 {
+            return None;
+        }
+        if !(i32::MIN as i64..=i32::MAX as i64).contains(&imm) {
+            return None;
+        }
+        if self.insn_records.last().map(|(pc, _)| *pc) != Some(last.pc) {
+            return None;
+        }
+        let last_pc = last.pc;
+        let out = Insn::lea_reg_base_disp(dst, src, imm as i32);
+        self.code.truncate(last_pc as usize);
+        self.insn_records.pop();
+        if self.l1_collect {
+            let _ = self.l1_trace.pop();
+        }
+        self.peep_last = self.peep_prev.take();
+        self.peep_prev = None;
+        self.eval_holding = None;
+        if std::env::var_os("DCC_MOV_ADD_LEA_TRACE").is_some() {
+            eprintln!(
+                "[mov-add-lea] {} + {imm} -> {} @{:x}",
+                GAS_REG64[(src & 15) as usize],
+                GAS_REG64[(dst & 15) as usize],
+                last_pc
+            );
+        }
+        Some(out)
+    }
+
+    /// `lea disp(%base), %dst` + 自反装载 `mov (%dst), %dst`（或 `movsxd/movzx` 到
+    /// 同一目的）⇒ `mov disp(%base), %dst`：把 [`Self::fold_mov_add_to_lea`] 产生的
+    /// 基址计算直接折进装载位移，避免提前折成 `lea` 后少掉原先三条合一的收益。
+    fn fold_lea_self_load(&mut self, insn: &Insn) -> Option<Insn> {
+        use crate::codegen::shared::asm_operand::Width;
+        use crate::codegen::x86_64::opcode::{Operand as O, X86_64Opcode};
+        if !mov_add_lea_on() {
+            return None;
+        }
+        let last = self.peep_last.as_ref()?;
+        let PeepKind::LeaBaseDisp { dst, base, disp } = last.kind else {
+            return None;
+        };
+        if last.carries_reloc
+            || self.code.len() as u64 != last.pc + last.bytes.len() as u64
+            || self.insn_records.last().map(|(pc, _)| *pc) != Some(last.pc)
+        {
+            return None;
+        }
+        let mut out = insn.clone();
+        let mut folded = match &mut out.op {
+            X86_64Opcode::MovRm {
+                rip_relative: false,
+                width,
+                dst: O::Reg(d, _),
+                src: O::Mem(m),
+            } if *d == dst
+                && matches!(width, Width::B32 | Width::B64)
+                && m.disp == 0
+                && m.base == Some(dst)
+                && m.index.is_none()
+                && m.seg.is_none() =>
+            {
+                m.base = Some(base);
+                m.disp = disp;
+                true
+            },
+            X86_64Opcode::MovExt {
+                rip_relative: false,
+                to,
+                dst: O::Reg(d, _),
+                src: O::Mem(m),
+                ..
+            } if *d == dst
+                && matches!(to, Width::B32 | Width::B64)
+                && m.disp == 0
+                && m.base == Some(dst)
+                && m.index.is_none()
+                && m.seg.is_none() =>
+            {
+                m.base = Some(base);
+                m.disp = disp;
+                true
+            },
+            _ => false,
+        };
+        if !folded {
+            let X86_64Opcode::Raw { bytes, .. } = &insn.op else {
+                return None;
+            };
+            // 手写字节装载：只收 `mov/movsxd/movzx` 自反、无前缀/SIB、mod=00 形态。
+            // 新基址是 rsp/r12 时按 SIB 重编码（与 `raw_load_rebase` 同口径）。
+            let (reg, old_base, modrm_pos) = Self::decode_self_load(bytes)?;
+            if reg != dst || old_base != dst {
+                return None;
+            }
+            let has_rex = matches!(bytes.first(), Some(0x40..=0x4F));
+            let opcode_start = usize::from(has_rex);
+            let opcode = &bytes[opcode_start..modrm_pos];
+            let mut new_bytes: Vec<u8> = Vec::new();
+            let mut nrex = if has_rex { bytes[0] & !0x01 & !0x02 } else { 0 };
+            if base >= 8 {
+                nrex |= 0x01;
+            }
+            if nrex != 0 {
+                if !has_rex {
+                    nrex |= 0x40;
+                }
+                new_bytes.push(nrex);
+            }
+            new_bytes.extend_from_slice(opcode);
+            let disp_v = disp as i64;
+            let (mod_bits, disp_bytes): (u8, Vec<u8>) = if (-128..=127).contains(&disp_v) {
+                (1, vec![disp_v as i8 as u8])
+            } else {
+                (2, (disp_v as i32).to_le_bytes().to_vec())
+            };
+            if base == 4 || base == 12 {
+                new_bytes.push((mod_bits << 6) | ((reg & 7) << 3) | 4);
+                new_bytes.push(0x24);
+            } else {
+                new_bytes.push((mod_bits << 6) | ((reg & 7) << 3) | (base & 7));
+            }
+            new_bytes.extend_from_slice(&disp_bytes);
+            let gas = insn.gas_text.as_deref()?;
+            let old_mem = format!("({})", GAS_REG64[(dst & 15) as usize]);
+            if gas.matches(&old_mem).count() != 1 {
+                return None;
+            }
+            let new_gas = gas.replacen(&old_mem, &gas_mem_disp(base, disp_v), 1);
+            out = Insn::raw_with_gas(&new_bytes, &new_gas);
+            folded = true;
+        } else {
+            out.gas_text = None;
+        }
+        if !folded {
+            return None;
+        }
+        let last_pc = last.pc;
+        self.code.truncate(last_pc as usize);
+        self.insn_records.pop();
+        if self.l1_collect {
+            let _ = self.l1_trace.pop();
+        }
+        self.peep_last = self.peep_prev.take();
+        self.peep_prev = None;
+        self.eval_holding = None;
+        Some(out)
+    }
+
     /// 削掉「紧挨着标号、且目标就是这个标号」的无条件跳转。
     ///
     /// 形状：`jmp L` 之后**一个字节都没有**又轮到 `label(L)`。这时控制流无论走
@@ -1180,6 +1373,22 @@ fn copy_fold_on() -> bool {
     })
 }
 
+/// 「`mov %src,%dst; add $imm,%dst` → `lea imm(%src),%dst`」的开关（默认开）。
+///
+/// 这吃的是地址计算里「先把基址复制进求值号、再加字段/元素偏移」的形态：移动指令的
+/// 结果只被紧邻的加法消费，而 `lea` 一条就同时完成复制与加偏移。`add` 不写内存，
+/// 本后端算术标志只作为 `cmp/test` 的条件直生通道，不被这里观察。若紧接自反装载，
+/// `fold_lea_self_load` 继续合并成带位移装载，保持原先 addr-fold + copy-fold 的
+/// 三条合一结果；`DCC_MOV_ADD_LEA=0` 是逐字节回退臂。
+fn mov_add_lea_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_MOV_ADD_LEA")
+            .map(|s| s != "0")
+            .unwrap_or(true)
+    })
+}
+
 /// 类型化自反装载（`MovRm`/`MovExt`）是否也参与位移折叠（默认开）。
 ///
 /// 单独一档只为 A/B：它与手写字节那一支的判定完全同源（同一个 `add` 记录、同一条
@@ -1306,6 +1515,18 @@ impl Codegen {
         {
             let cur = fold_holder.as_ref().unwrap_or(insn);
             if let Some(folded) = self.fold_copy_base_into_load(cur) {
+                fold_holder = Some(folded);
+            }
+        }
+        // `mov %src,%dst; add $imm,%dst` ⇒ `lea imm(%src),%dst`（少一条搬运）。
+        if fold_holder.is_none() {
+            if let Some(folded) = self.fold_mov_add_to_lea(insn) {
+                fold_holder = Some(folded);
+            }
+        }
+        // 上一步刚折出的 `lea` + 自反装载 ⇒ 带位移的直接装载（三条合一）。
+        if fold_holder.is_none() {
+            if let Some(folded) = self.fold_lea_self_load(insn) {
                 fold_holder = Some(folded);
             }
         }

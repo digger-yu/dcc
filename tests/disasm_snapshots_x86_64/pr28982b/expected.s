@@ -17,8 +17,7 @@ push %rax
 lea 0x0(%rip),%rax
 mov (%rax),%eax
 mov %rax,-0x8(%r13)
-lea -0x40008(%r13),%r8
-mov (%r8),%r8d
+mov -0x40008(%r13),%r8d
 add %r8d,%eax
 pop %rcx
 mov %eax,(%rcx)

@@ -1146,19 +1146,26 @@ $DCC -O2 -o sqlite3 shell.c sqlite3.c -lpthread -ldl -lm
 
 ## Open defects
 
-Six tests fail under dcc `-O2` **and** under dcc `-O0` and pass under gcc
-`-O2`; all six are pre-existing (identical on the pre-fix baseline binary).
-None has a regression test yet — that is the outstanding work.
+None known from the SQLite `-O2` suite.
 
-| test | shape | what is wrong | status |
-|---|---|---|---|
-| `temptable2-4.1.4` | assertion | `PRAGMA temp.page_count` outside the expected `(280, 300)` window | open, pre-existing |
-| `walckptnoop-1.1`…`-1.5` | assertion | WAL holds one extra frame (299 vs 298) after the 1000-row insert | open, pre-existing |
+The six remaining failures (`temptable2-4.1.4` and `walckptnoop-1.1`…`-1.5`)
+are **fixed** (commit `0479ec79`, 2026-12-16); they were one compiler codegen
+bug, not a SQLite test-flakiness issue:
 
-`walckptnoop` and `temptable2` are the same family (a page/frame is
-counted one too many). Required behaviour is not yet established for
-either — the next session should reduce each to a minimal C repro before
-attempting a fix.
+* root cause: in `Expr::Binop`'s `rhs_in_rcx` path, the condition hand-off left
+  the comparison condition code in `last_cmp`; returning the borrowed `%rcx`
+  with `pop` does not change CPU flags, but `emit_bytes` clears `last_cmp`
+  metadata. The condition therefore fell back to `emit_truth_flags` and tested
+  the left operand (`i == k - 1 ? 0 : 2` became `i == 0 ? 0 : 2`), making
+  SQLite's `balance_nonroot` split one extra page;
+* fix: save `pending_cc` before `pop` and restore it before the conditional
+  return, so flags delivered by `cmp` stay visible to the branch site;
+* regression fixture: `tests/fixtures/opt/conditional_rhs_rcx_flags.c` +
+  `tests/integration/opt.rs::conditional_rhs_rcx_preserves_comparison_flags`
+  (all optimization levels, gcc-expected output `959 687 685 7 13 19`);
+* verification: rebuilt `testfixture` runs `temptable2` 257/257 and
+  `walckptnoop` 12/12 with 0 errors (same as gcc), and `speedtest1 --verify`
+  matches the gcc hash.
 
 The third shape that used to be listed here — `vtabH-3.0`…`-3.2`, a raised
 `Error: SQL logic error` where gcc completes the test — is **fixed**: it was
@@ -1752,3 +1759,42 @@ correctness hazards and measured negative on `sqlite3.c`; P1 present and
 verified; P2's source-level direct-home slice is on by default (static copy
 removal, neutral wall clock), with producer coalescing still requiring a
 buffered/liveness pipeline; P3/P4 untouched.
+
+## Session 2026-12-16: P2/P3/P4 closeout
+
+Three independent compiler changes landed after the switch-dispatch session:
+
+1. **P4 correctness (commit `0479ec79`)**: `rhs_in_rcx` conditional hand-off
+   now saves/restores `last_cmp` across the `pop %rcx` that returns the
+   borrowed operand register. This fixes the SQLite `balance_nonroot`
+   page/frame off-by-one family (`temptable2-4.1.4`, `walckptnoop-1.1…-1.5`)
+   with a cross-optimization regression fixture.
+2. **P2 home count**: non-structured analysis-only functions now reuse
+   callee-saved homes driven by `liveness::compute_bases` (classic
+   base-name liveness, not SSA-version liveness). `DCC_UNSTRUCT_SHARE=0`
+   is the rollback arm; `Dispatch`/`SwitchTable` shapes stay on exclusive
+   homes. Unstructured candidate set stayed at 6 134 while bound homes rose
+   from 891 to 2 675 (`pool-full` rejects 5 243 → 3 459), preserving the gcc
+   verification hash. The same session fixed hard-coded `%rbx` PF scratch in
+   SSE/x87/float128 `iseqsig`/`isinf`/`isnan` paths to `%ah` so a live `%rbx`
+   home can no longer be clobbered.
+3. **P3 producer coalescing**: `mov %src,%dst; add $imm,%dst` folds to
+   `lea imm(%src),%dst`, and a following self-load folds into a single
+   displaced load (typed and raw-byte encodings, including SIB bases);
+   `DCC_MOV_ADD_LEA=0` reproduces the old object byte-for-byte.
+
+Final `sqlite3.c -O2` comparison (same RTREE/MATH/THREADSAFE flags and
+speedtest driver):
+
+| config | `sqlite3.o` | static insns | speedtest main,cte,orm,fp | verify hash |
+|---|---:|---:|---:|---|
+| P4 baseline | 2,419,584 B | 353,497 | 7.258 s | `23674002…` |
+| P2 only | 2,401,304 B | 352,663 | — | same |
+| P3 only | 2,413,824 B | 352,275 | — | same |
+| **P2 + P3** | **2,394,776 B** | **351,269** | **7.224 s** | **same as gcc** |
+| gcc 13.3.0 object | 1,499,064 B | 227,335 | — | — |
+
+The verification hash is `23674002 573a4409d3d2efb9a2072aff97c6cefa6111b1b90cc7a0ef`
+for both gcc and dcc. Both rollback arms (`DCC_UNSTRUCT_SHARE=0`,
+`DCC_MOV_ADD_LEA=0`) were exercised during the A/B runs; the full details
+and gate results are in `docs/dcc-codegen-quality-gap.md` §2.27.
