@@ -1,16 +1,14 @@
 classify:
 cmp $0x0,%edi
-jge <classify>
+jl <classify>
+cmp $0x0,%edi
+je <classify>
+mov $0x1,%eax
+ret
 mov $0xffffffff,%eax
 ret
-cmp $0x0,%edi
-jne <classify>
-jmp <classify>
-ret
-jmp <classify>
 mov $0x0,%eax
 ret
-mov $0x1,%eax
 ret
 jmp <classify>
 jmp <classify>

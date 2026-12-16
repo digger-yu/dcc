@@ -1618,6 +1618,33 @@ impl Codegen {
                     }
                 }
             } else {
+                // 标量整型常量落 outgoing 栈槽：直接 `movq $imm32, off(%rsp)`，
+                // 不再先 materialize 到 %rax 再存一次。值域限制在有符号 imm32，
+                // `_Bool` 单独走归一化路径，其余类型都在上面的专用分支处理。
+                let direct_stack_const = match arg {
+                    Expr::Int { v, .. } | Expr::Char { v, .. } => Some(*v),
+                    _ => None,
+                }
+                .filter(|v| *v >= i32::MIN as i128 && *v <= i32::MAX as i128)
+                .filter(|_| !matches!(effective_ty, Type::Bool))
+                // 只处理 8 字节标量槽：低 32 位类型的栈槽宽度约定不同，留给通用路径。
+                .filter(|_| effective_ty.size() == 8)
+                .filter(|_| {
+                    matches!(effective_ty, Type::Ptr(_)) || Self::is_integer_type(&effective_ty)
+                })
+                .and_then(|v| match arg_locs.as_slice() {
+                    [ArgLoc::Stack(off)] => i32::try_from(*off).ok().map(|off| (off, v as i64)),
+                    _ => None,
+                });
+                if let Some((off, imm)) = direct_stack_const {
+                    self.emit_insn(&Insn::store_imm_mem(
+                        crate::codegen::shared::asm_operand::Width::B64,
+                        4,
+                        off,
+                        imm,
+                    ));
+                    continue;
+                }
                 self.gen_expr_decay(arg, Self::EVAL_BASE);
                 // 隐式浮点→整数转换: 实参是浮点表达式但形参是整数类型
                 // (bar(d + 4.0): 求值结果在 xmm0, 分类按形参 Integer 走

@@ -665,11 +665,25 @@ pub fn optimize_with_full_target(
     // `drivers/gpu/drm/i915/gt/uc/intel_guc_ads.o` 的 `__ilog2_u32` 调用）。
     // 补完再跑一次分支折叠与不可达截除：内联出来的体里同样可能有常量条件。
     if !opt_skipped("function_inline") {
-        let second_level = if inline_level >= 3 { 3 } else { 0 };
-        crate::facts::run_pass("function_inline#2", module, &mut facts, |m| {
-            function_inline(m, second_level)
-        });
-        dump_after_pass("function_inline#2", module);
+        let second_level = if inline_level >= 3 && !giant_amalgamation_tu() {
+            3
+        } else {
+            0
+        };
+        // 第二轮在 -O0/-O1/-O2 只负责强制内联（__always_inline / flatten）。
+        // TU 里没有任何强制内联定义时整轮必为 no-op，跳过它的全表快照与遍历。
+        let has_forced_inline = second_level >= 3
+            || module
+                .source()
+                .decls
+                .iter()
+                .any(|d| matches!(d, Decl::Func(f) if f.is_always_inline || f.is_flatten));
+        if has_forced_inline {
+            crate::facts::run_pass("function_inline#2", module, &mut facts, |m| {
+                function_inline(m, second_level)
+            });
+            dump_after_pass("function_inline#2", module);
+        }
     }
     // 第二轮内联（或它之前的代回）新造的常量形状**没有任何表达式折法看过**：
     //   * `udelay(10)` 的形参经 `__inlN$_usec` 实体化，于是
@@ -17929,28 +17943,18 @@ fn function_inline(module: &mut Module, level: u8) {
     let prog = module.source_mut();
     let fenv_access = prog.fenv_access;
     // 函数体只按 `Arc` 快照一次（展开时读的是这一份**原始**体，与旧实现同语义，
-    // 保证产物逐字节不变）；此后表与 `forced_only()` 视图之间只复制 `Arc` 指针，
-    // 不再整棵深拷函数体 AST。
-    let funcs: HashMap<String, std::sync::Arc<FuncDecl>> = {
-        // 子阶段计时（`DCC_PASS_STATS=1` 时打印 `function_inline#snapshot`）。
-        let _s = crate::pass_probe::span("function_inline#snapshot");
-        prog.decls
-            .iter()
-            .filter_map(|d| match d {
-                Decl::Func(f) if f.body.is_some() => {
-                    Some((f.name.name.to_string(), std::sync::Arc::new((**f).clone())))
-                },
-                _ => None,
-            })
-            .collect()
-    };
-    if funcs.is_empty() {
+    // 保证产物逐字节不变）。先用原始 `prog` 扫描全 TU 的调用点/事实，随后只对
+    // 真正作为直接调用目标的函数克隆快照：未调用的函数体不再深拷。
+    let has_body = prog
+        .decls
+        .iter()
+        .any(|d| matches!(d, Decl::Func(f) if f.body.is_some()));
+    if !has_body {
         return;
     }
     // `forced_only()` 现在只筛 `always_inline` 的 `Arc`，不再深拷整张表。
     let (table, forced_table) = {
-        let _s = crate::pass_probe::span("function_inline#table");
-        let table = InlineTable::build(funcs, prog);
+        let table = InlineTable::build_from_program(prog);
         let forced = if inline_walk_enabled() {
             Some(table.forced_only())
         } else {
@@ -18254,6 +18258,13 @@ std::thread_local! {
 }
 
 fn arm_small_pass_enabled() -> bool {
+    ARM_SMALL_PASS_TU.with(|c| c.get())
+}
+
+/// 当前 TU 是否是巨型 amalgamation TU（含巨型函数、函数多且 AST 总量大）。
+/// IPA 特化用它决定是否禁止把特化克隆再内联：巨型 TU 里克隆内联会把下游
+/// SSA/AST 流水放大数倍，小 TU 仍允许克隆内联以折掉常量分支。
+pub(crate) fn giant_amalgamation_tu() -> bool {
     ARM_SMALL_PASS_TU.with(|c| c.get())
 }
 
@@ -19017,6 +19028,7 @@ pub(crate) fn inline_decision(req: &InlineRequest<'_>) -> InlineVerdict {
         // outside the proven inline paths.  Statement/tail-return direct calls
         // are safe and cover the common aggressive case.
         let aggressive_o3 = req.level >= 3
+            && !giant_amalgamation_tu()
             && req.position == InlinePos::Stmt
             && !f.is_static
             && body.is_some_and(|b| req.funcs.body_cost(&f.name.name, b) <= 120)
@@ -19230,7 +19242,7 @@ fn expr_node_count(e: &Expr) -> usize {
     }
 }
 
-fn item_node_count(item: &BlockItem) -> usize {
+pub(crate) fn item_node_count(item: &BlockItem) -> usize {
     match item {
         BlockItem::Stmt(s) => stmt_node_count(s),
         BlockItem::Decl(Decl::Var(v)) => 1 + v.init.as_ref().map_or(0, expr_node_count),
@@ -19791,7 +19803,9 @@ fn inline_shape_enabled(level: u8) -> bool {
     // Default remains off below -O3 (the measured negative perf tradeoff);
     // -O3 enables the declaration-init / compound-assign shapes as part of
     // aggressive inlining.  An explicit DCC_INLINE_SHAPE=0/1 still wins.
-    ov.unwrap_or(level >= 3)
+    // Giant amalgamation TUs keep the -O2 shape: O3 buys no runtime gain there
+    // and expands compile time through aggressive/arm inlining.
+    ov.unwrap_or(level >= 3 && !giant_amalgamation_tu())
 }
 
 /// 表达式里是否还留着「必须展开」的调用点：callee 是 `__always_inline`，或 caller 自己
@@ -21210,6 +21224,37 @@ impl InlineTable {
         }
     }
 
+    /// 从原始模块构建内联表：全 TU 的事实/调用点扫描只做一次，函数体快照
+    /// 只克隆真正作为直接调用目标出现的函数。未调用的函数体不需要进入
+    /// `funcs` 表，旧实现的全表深克隆是 `function_inline#snapshot` 的主要成本。
+    fn build_from_program(prog: &Program) -> Self {
+        let asm_names = collect_asm_names(prog);
+        let (sites, facts) = {
+            let _s = crate::pass_probe::span("function_inline#table");
+            compute_callee_facts_program(prog)
+        };
+        let reaches = compute_self_reach(&facts);
+        let funcs = {
+            let _s = crate::pass_probe::span("function_inline#snapshot");
+            let mut funcs: HashMap<String, std::sync::Arc<FuncDecl>> = HashMap::new();
+            for d in &prog.decls {
+                if let Decl::Func(f) = d {
+                    if f.body.is_some() && sites.contains_key(f.name.name.as_str()) {
+                        funcs.insert(f.name.name.to_string(), std::sync::Arc::new((**f).clone()));
+                    }
+                }
+            }
+            funcs
+        };
+        InlineTable {
+            funcs,
+            sites,
+            asm_names,
+            facts,
+            reaches,
+        }
+    }
+
     fn get(&self, name: &str) -> Option<&FuncDecl> {
         self.funcs.get(name).map(|f| f.as_ref())
     }
@@ -21378,10 +21423,24 @@ impl InlineTable {
 fn compute_callee_facts(
     funcs: &HashMap<String, std::sync::Arc<FuncDecl>>,
 ) -> (HashMap<String, usize>, HashMap<String, std::sync::Arc<CalleeFacts>>) {
+    compute_callee_facts_iter(funcs.iter().map(|(name, f)| (name.as_str(), f.as_ref())))
+}
+
+fn compute_callee_facts_program(
+    prog: &Program,
+) -> (HashMap<String, usize>, HashMap<String, std::sync::Arc<CalleeFacts>>) {
+    compute_callee_facts_iter(prog.decls.iter().filter_map(|d| match d {
+        Decl::Func(f) if f.body.is_some() => Some((f.name.name.as_str(), f.as_ref())),
+        _ => None,
+    }))
+}
+
+fn compute_callee_facts_iter<'a>(
+    funcs: impl Iterator<Item = (&'a str, &'a FuncDecl)>,
+) -> (HashMap<String, usize>, HashMap<String, std::sync::Arc<CalleeFacts>>) {
     let arm_limit = arm_budget_limit();
     let mut sites: HashMap<String, usize> = HashMap::new();
-    let mut facts: HashMap<String, std::sync::Arc<CalleeFacts>> =
-        HashMap::with_capacity(funcs.len());
+    let mut facts: HashMap<String, std::sync::Arc<CalleeFacts>> = HashMap::new();
     for (name, f) in funcs {
         let Some(b) = f.body.as_ref() else { continue };
         let mut scan = InlineScan {
@@ -21413,7 +21472,7 @@ fn compute_callee_facts(
             "measure_items 与 item_node_count/max_local_object_bytes 不一致: {name}"
         );
         facts.insert(
-            name.clone(),
+            name.to_string(),
             std::sync::Arc::new(CalleeFacts {
                 body_nodes,
                 max_local_bytes,

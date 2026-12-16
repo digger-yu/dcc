@@ -254,3 +254,26 @@ qemu/KVM 环境问题。rseq 在 2 vCPU 上 scale-bound：三次尝试（`-o 120
 并行发码改为 opt-in）；`-O1` 的 `.text` 比 12-02 小 5%。`make opt-eq` 报的 5 条 OPT-DIFF
 （`c_enum.c -O3`、`c_nested_loops_run.c -O2/-O3`、`c_uint64_to_double_rounding.c
 -O2/-O3`）在 12-02 二进制上逐条复现，属存量缺陷，与本轮改动无关。
+
+### 2026-12-16 编译期门禁与 P0–P4 性能整改
+
+- **P0 门禁**：`scripts/check_sqlite_compile_perf.sh` 从单一 `-O2` 扩为 `-O0..-O3`
+  四档，按文档基线 `5fdc69e9` 的每档 dcc/gcc 比值做同机同档 gcc 标定，并输出
+  `DCC_PHASE_TIMES=1` 的 preprocess/parse/optimize/codegen 分阶段读数；新增
+  `scripts/check_sqlite_runtime_perf.sh`（`make check-sqlite-runtime`）校验
+  speedtest1 `-O2` 的交错中位数比值与 Verification Hash。
+  最终四档编译期中位数：O0 2445 / O1 5959 / O2 9923 / O3 10439 ms，全部 PASS；
+  speedtest1 `-O2`：gcc 4158 ms vs dcc 7474 ms（比值 1.797，基线 2.15），哈希一致 PASS。
+- **P1 SSA/regalloc**：`plan_for` 在无候选/无局部时提前返回，跳过 liveness、跨调用与
+  call-site 全函数扫描；`definitely_assigned` 延迟到第一个真正需要该判据的候选；
+  `compute_splits` 对空位置表跳过 `reserved_names` 扫描。
+- **P2 内联**：`function_inline` 的内联表改为先扫描原始模块事实/调用点，再只克隆真正
+  被直接调用目标的函数体快照；无强制内联定义的 TU 跳过第二轮全表遍历。
+- **P3 MIR**：保持 `DCC_MIR` 显式 opt-in；环境变量读取改为 `OnceLock`，结构准入在
+  AST 克隆前完成；图着色简化阶段改为低度集合 + 惰性 spill 堆，保持原选择顺序的同时
+  去掉最坏 O(V²) 的重复扫描。
+- **P4 运行时代码**：x86_64 SysV 调用中，8 字节标量栈实参若为有符号 imm32 内的整型/
+  字符常量，直接发 `movq $imm, off(%rsp)`，不再先物化到 `%rax` 再存一次；同时修复
+  IPA 常量特化克隆取到同名前置原型（无体）导致产物留下 `undefined reference` 的缺陷；
+  巨型 amalgamation TU 与 `-O3` 下禁止特化克隆再内联（小克隆在普通 TU 仍可内联以折掉
+  常量分支），避免 SQLite 代码体与编译期膨胀。

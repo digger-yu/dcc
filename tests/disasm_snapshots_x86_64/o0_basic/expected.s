@@ -2,32 +2,22 @@ sum:
 mov $0x0,%edx
 mov $0x0,%ecx
 cmp %esi,%ecx
-jge <sum>
-jmp <sum>
-movslq %r9d,%rcx
-mov %rcx,%rdx
-shl $0x2,%rdx
-mov %rdi,%rcx
-add %rdx,%rcx
-movslq (%rcx),%rcx
-mov %ecx,%r8d
-add %eax,%r8d
-mov %r9d,%edx
+jl <sum>
 mov %edx,%eax
-add $0x1,%eax
-mov %eax,%ecx
+ret
+movslq %r8d,%rcx
+movslq (%rdi,%rcx,4),%rcx
+lea (%rcx,%rax,1),%edx
+mov %r8d,%eax
+lea 0x1(%rax),%ecx
 cmp %esi,%ecx
-jge <sum>
-jmp <sum>
-ret
-ret
-mov %ecx,%r9d
+jl <sum>
 mov %edx,%eax
 jmp <sum>
+mov %ecx,%r8d
 mov %edx,%eax
 jmp <sum>
-mov %ecx,%r9d
-mov %r8d,%eax
+mov %ecx,%r8d
+mov %edx,%eax
 jmp <sum>
-mov %r8d,%eax
-jmp <sum>
+ret

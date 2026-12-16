@@ -501,7 +501,12 @@ pub fn plan_and_split(func: &mut Function, original: &Block, ctx: &Ctx) -> Plan 
     let t1 = std::time::Instant::now();
     // 同基名的版本拿到不同家时，它们必须成为各自的 AST 局部；
     // 表算一次存进 IR，重建与交付读同一个答案。今天总是空表 ⇒ 产物不变。
-    let splits = plan.loc.compute_splits(func);
+    // 空位置表不可能产生分裂；避免为它再扫一遍 IR 去构造 reserved_names。
+    let splits = if plan.loc.is_empty() {
+        Splits::default()
+    } else {
+        plan.loc.compute_splits(func)
+    };
     rtime("compute_splits", &t1);
     func.local_splits = splits.clone();
     let loc = plan.loc.fork();
@@ -958,6 +963,39 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     // 决策阶段只看**重建前**的体。重建后那份事实由 `validate_against_rebuilt`
     // 负责，它不再参与决定谁绑、绑到哪个号。
     scan_block(original, &mut sc);
+    // 形参入候选（`Ctx::home_params` 非空时）。需要两件配套事，缺一即错值：
+    //  1. `infos` 里得有它（否则下面的循环根本看不到这个名字）；类型取 IR 的形参表；
+    //  2. 「已赋值」判据得把它算作 entry 定义（形参没有定义点，`definitely_assigned`
+    //     不认识它，不补这一条就会全部以 not-defined-in-entry-block 被拒）。
+    // 写在 `infos` 被不可变借用之前：那边一旦借了，这里就改不动。
+    if !ctx.home_params.is_empty() {
+        let vol = volatile_touched_names(func);
+        for p in func.params.iter() {
+            if !ctx.home_params.contains(&p.base) {
+                continue;
+            }
+            // volatile 访问过的名字一律不当形参的家。为什么不能只靠 `Param::quals`：
+            // 那个字段在多条解析路径上恒为 `NONE`（实测 `void f(volatile int n)` 的
+            // quals 就是空的），拿它排 volatile 是一条空判据 —— 只能问 IR：volatile
+            // 读写在 `InstKind::Load/Store/IndexLoad/IndexStore{is_volatile}` 上带位。
+            if vol.contains(&p.base) {
+                continue;
+            }
+            sc.infos.entry(p.base.clone()).or_insert(VarInfo {
+                ty: p.ty.clone(),
+                bindable_ty: bindable_ty(&p.ty),
+                // 形参不存在 static/tls/cleanup/asm_label 这些形态（volatile 上面已经排掉）。
+                plain_local: true,
+                user_bound: false,
+            });
+        }
+    }
+    // 空函数/没有可分析局部：直接返回空计划，避免逃逸、spans、defassign 与
+    // liveness/cross-call 的整函数扫描。诊断模式保留完整统计。
+    if sc.infos.is_empty() && !metrics_on() && !dump_on() && !version_census_on() {
+        rtime("setup", &rt);
+        return plan;
+    }
     // 重建前的逃逸读 `FuncFacts.escaped_names`；没有事实集时现场计算（旧路径）。
     let escaped = match &ctx.escaped_names {
         Some(s) => s.clone(),
@@ -986,41 +1024,12 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     } else {
         HashMap::new()
     };
-    // 形参入候选（`Ctx::home_params` 非空时）。需要两件配套事，缺一即错值：
-    //  1. `infos` 里得有它（否则下面的循环根本看不到这个名字）；类型取 IR 的形参表；
-    //  2. 「已赋值」判据得把它算作 entry 定义（形参没有定义点，`definitely_assigned`
-    //     不认识它，不补这一条就会全部以 not-defined-in-entry-block 被拒）。
-    // 写在 `infos` 被不可变借用之前：那边一旦借了，这里就改不动。
-    if !ctx.home_params.is_empty() {
-        let vol = volatile_touched_names(func);
-        for p in func.params.iter() {
-            if !ctx.home_params.contains(&p.base) {
-                continue;
-            }
-            // volatile 访问过的名字一律不当形参的家。为什么不能只靠 `Param::quals`：
-            // 那个字段在多条解析路径上恒为 `NONE`（实测 `void f(volatile int n)` 的
-            // quals 就是空的），拿它排 volatile 是一条空判据 —— 只能问 IR：volatile
-            // 读写在 `InstKind::Load/Store/IndexLoad/IndexStore{is_volatile}` 上带位。
-            if vol.contains(&p.base) {
-                continue;
-            }
-            sc.infos.entry(p.base.clone()).or_insert(VarInfo {
-                ty: p.ty.clone(),
-                bindable_ty: bindable_ty(&p.ty),
-                // 形参不存在 static/tls/cleanup/asm_label 这些形态（volatile 上面已经排掉）。
-                plain_local: true,
-                user_bound: false,
-            });
-        }
-    }
     let infos = &sc.infos;
     // 非结构化函数（goto/label/computed-goto）的「已赋值」事实。空集 = 不走这条判据。
-    //
-    // 为什么要换口径：`Span::entry_def` 要求「第一次出现是 entry 块里的定义」，
-    // 而解释器主循环的 `base/pc/cl/k` 在 `newframe:` 标签之后才赋值（那段代码支配
-    // 全部使用点）。不换口径，这四个最热的指针连候选都进不了。
-    // 只在非结构化通道启用：结构化函数继续用 entry_def，产物逐字节不变。
-    let assigned: HashSet<String> = if ctx.unstructured || defassign_home_enabled() {
+    // 延迟到第一个真的需要该判据的候选再算：全部候选在 spans/uses 前置判据就
+    // 被拒的函数不必再扫一遍 IR 数据流。判据与产物完全不变。
+    let mut assigned_cache: Option<HashSet<String>> = None;
+    let compute_assigned = |func: &Function, ctx: &Ctx| -> HashSet<String> {
         let mut a = crate::ssa::defassign::definitely_assigned(func);
         // 形参在入口处就是定义（入站寄存器/栈槽），`definitely_assigned` 看不到它：
         // 不补这一条，上面刚加进 `infos` 的形参会全部死在 not-defined-in-entry-block 上。
@@ -1030,8 +1039,6 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
             }
         }
         a
-    } else {
-        HashSet::new()
     };
 
     // 候选者必须按**完全确定**的顺序处理：候选集来自 HashMap，排序键取
@@ -1087,7 +1094,9 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                     Some(sp) if sp.uses == 0 => Some("write-only"),
                     Some(sp) => {
                         let defined = if ctx.unstructured {
-                            assigned.contains(name)
+                            assigned_cache
+                                .get_or_insert_with(|| compute_assigned(func, ctx))
+                                .contains(name)
                         } else {
                             // 结构化通道走 `entry_def`（「第一次出现就是 entry 块里的定义」），
                             // 但形参在 IR 里**没有定义点**（它的定义就是调用约定本身），所以
@@ -1097,7 +1106,9 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                                 || ctx.home_params.contains(name)
                                 || (defassign_home_enabled()
                                     && sp.single_block_def_first
-                                    && assigned.contains(name))
+                                    && assigned_cache
+                                        .get_or_insert_with(|| compute_assigned(func, ctx))
+                                        .contains(name))
                         };
                         if !defined {
                             Some("not-defined-in-entry-block")
@@ -1202,6 +1213,13 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
             .then(a.first.cmp(&b.first))
             .then_with(|| a.name.cmp(&b.name))
     });
+
+    // 无候选 ⇒ 计划必为空。跳过后续 liveness / cross-call / call-site 全函数扫描。
+    // 诊断模式保留完整统计计算；正常编译路径产物完全不变。
+    if cands.is_empty() && !metrics_on() && !dump_on() {
+        rtime("cands", &rt);
+        return plan;
+    }
 
     // 真干涉驱动的号复用（保守路线）：
     //

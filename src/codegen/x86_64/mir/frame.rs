@@ -436,6 +436,15 @@ fn rewrite_spills(
                 | FloatConst { dst, .. } => {
                     *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
                 },
+                Lea {
+                    dst, base, index, ..
+                } => {
+                    *dst = remap_def(*dst, &alloc.locs, &def_scratch, &use_scratch);
+                    *base = remap_reg(*base, &alloc.locs, &use_scratch);
+                    if let Some((i, _)) = index {
+                        *i = remap_reg(*i, &alloc.locs, &use_scratch);
+                    }
+                },
                 Load {
                     dst, base, index, ..
                 } => {
@@ -790,6 +799,88 @@ fn sanitize(name: &str) -> String {
         .collect()
 }
 
+/// Greedy fallthrough block layout.  `prefix` is pinned (entry / prologue
+/// header); the rest is ordered by extending a trace through the best unplaced
+/// successor, then falling back to the next reachable block in source order.
+fn layout_block_order(mir: &MirFunction, prefix: &[u32]) -> Vec<u32> {
+    let all: Vec<u32> = mir.blocks.iter().map(|b| b.id).collect();
+    let all_set: HashSet<u32> = all.iter().copied().collect();
+    let mut pred_count: HashMap<u32, usize> = HashMap::new();
+    for &b in &all {
+        for s in mir.succs(b) {
+            *pred_count.entry(s).or_insert(0) += 1;
+        }
+    }
+    let reachable = reachable_from(mir, mir.entry);
+    let mut placed: HashSet<u32> = HashSet::new();
+    let mut order: Vec<u32> = Vec::with_capacity(all.len());
+    for &b in prefix {
+        if all_set.contains(&b) && placed.insert(b) {
+            order.push(b);
+        }
+    }
+    if order.is_empty() && all_set.contains(&mir.entry) {
+        placed.insert(mir.entry);
+        order.push(mir.entry);
+    }
+    let mut cur = order.last().copied();
+    while order.len() < all_set.len() {
+        let mut next: Option<u32> = None;
+        if let Some(b) = cur {
+            let mut best: Option<(u8, u8, std::cmp::Reverse<u32>, u32)> = None;
+            for s in mir.succs(b) {
+                if !all_set.contains(&s) || placed.contains(&s) {
+                    continue;
+                }
+                let pref = match &mir.blocks[b as usize].term {
+                    MirTerm::Jmp(t) if *t == s => 3u8,
+                    MirTerm::Branch { t, f, .. } => {
+                        if s == *f {
+                            2u8
+                        } else if s == *t {
+                            1u8
+                        } else {
+                            0u8
+                        }
+                    },
+                    _ => 0u8,
+                };
+                let single = u8::from(pred_count.get(&s).copied().unwrap_or(0) == 1);
+                let key = (single, pref, std::cmp::Reverse(s), s);
+                if best.as_ref().is_none_or(|b| key > *b) {
+                    best = Some(key);
+                }
+            }
+            next = best.map(|x| x.3);
+        }
+        if next.is_none() {
+            let mut best: Option<(u8, std::cmp::Reverse<u32>, u32)> = None;
+            for &b in &all {
+                if placed.contains(&b) {
+                    continue;
+                }
+                let key = (u8::from(reachable.contains(&b)), std::cmp::Reverse(b), b);
+                if best.as_ref().is_none_or(|x| key > *x) {
+                    best = Some(key);
+                }
+            }
+            next = best.map(|x| x.2);
+        }
+        let Some(n) = next else { break };
+        if !placed.insert(n) {
+            break;
+        }
+        order.push(n);
+        cur = Some(n);
+    }
+    for b in all {
+        if placed.insert(b) {
+            order.push(b);
+        }
+    }
+    order
+}
+
 pub(crate) fn prepare(
     mir: &mut MirFunction,
     alloc: &RegAllocResult,
@@ -1074,6 +1165,21 @@ pub(crate) fn prepare(
             emit_order.push(bb.id);
         }
     }
+
+    // Stage D: layout the remaining blocks to maximize fallthrough.  Keep the
+    // prefix through the entry (or through a shrink-wrapped prologue header)
+    // pinned: moving an active block before the prologue header would execute it
+    // without frame setup.  The greedy trace prefers a single-predecessor
+    // successor, then a direct jump target / branch edge, then source order.
+    let prefix: Vec<u32> = if let Some(h) = prologue_block {
+        match emit_order.iter().position(|&b| b == h) {
+            Some(pos) => emit_order[..=pos].to_vec(),
+            None => vec![mir.entry],
+        }
+    } else {
+        vec![mir.entry]
+    };
+    emit_order = layout_block_order(mir, &prefix);
 
     while spill_offsets.len() < total_spill_slots {
         cursor = align_up(cursor + 8, 8);

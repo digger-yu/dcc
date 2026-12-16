@@ -1040,8 +1040,43 @@ impl<'a> Lowerer<'a> {
         Some(v)
     }
 
-    fn emit_scaled_index(&mut self, idx: &Operand, scale: i64, span: &Span) -> Option<Value> {
-        let v = self.scale_index_to_i64(idx, span)?;
+    fn valid_index_reg(&self, r: Reg) -> bool {
+        self.mir.vreg_class(r) == RegClass::Gp
+            && !matches!(r, Reg::Phys(p) if p.class == RegClass::Gp && p.num == 4)
+    }
+
+    fn disp_fits_i32(d: i64) -> bool {
+        d >= i32::MIN as i64 && d <= i32::MAX as i64
+    }
+
+    /// Convert an already-widened index value plus element scale into an x86
+    /// SIB `(index, scale)` / constant displacement pair.  None means the
+    /// selector must fall back to materialising the scaled index.
+    fn mem_index_from_value(&self, v: &Value, scale: i64) -> Option<(Option<(Reg, u8)>, i64)> {
+        if scale <= 0 {
+            return None;
+        }
+        match v {
+            Value::Imm(x) => {
+                let d = x.wrapping_mul(scale);
+                Self::disp_fits_i32(d).then_some((None, d))
+            },
+            Value::Reg(r) => {
+                if !self.valid_index_reg(*r) {
+                    return None;
+                }
+                if scale == 1 {
+                    Some((Some((*r, 1)), 0))
+                } else if matches!(scale, 2 | 4 | 8) {
+                    Some((Some((*r, scale as u8)), 0))
+                } else {
+                    None
+                }
+            },
+        }
+    }
+
+    fn scaled_index_value(&mut self, v: Value, scale: i64, span: &Span) -> Option<Value> {
         if scale == 1 {
             return Some(v);
         }
@@ -1086,8 +1121,35 @@ impl<'a> Lowerer<'a> {
         Some(Value::Reg(tmp))
     }
 
+    fn emit_scaled_index(&mut self, idx: &Operand, scale: i64, span: &Span) -> Option<Value> {
+        let v = self.scale_index_to_i64(idx, span)?;
+        self.scaled_index_value(v, scale, span)
+    }
+
+    /// Safe LEA/address selection helper: one instruction for base+offset when
+    /// the offset is an i32 immediate or a legal GP index.
     fn add_reg_values(&mut self, base: Reg, offset: Value, span: &Span) -> Reg {
         let dst = self.tmp_reg(RegClass::Gp, 8);
+        if self.mir.vreg_class(base) == RegClass::Gp {
+            let lea = match &offset {
+                Value::Imm(x) if Self::disp_fits_i32(*x) => Some((None, *x)),
+                Value::Reg(r) if self.valid_index_reg(*r) => Some((Some((*r, 1)), 0)),
+                _ => None,
+            };
+            if let Some((index, disp)) = lea {
+                self.emit(
+                    MirInstKind::Lea {
+                        dst,
+                        base,
+                        index,
+                        disp,
+                        width: 8,
+                    },
+                    span,
+                );
+                return dst;
+            }
+        }
         self.emit(
             MirInstKind::Mov {
                 dst,
@@ -1455,7 +1517,39 @@ impl<'a> Lowerer<'a> {
                         span,
                     ),
                 };
-                let off = self.emit_scaled_index(r, ptr_elem_size(&lty), span)?;
+                let elem = ptr_elem_size(&lty);
+                let iv = self.scale_index_to_i64(r, span)?;
+                if op == BinOp::Add {
+                    if let Some((index, disp)) = self.mem_index_from_value(&iv, elem) {
+                        self.emit(
+                            MirInstKind::Lea {
+                                dst,
+                                base: base_reg,
+                                index,
+                                disp,
+                                width: 8,
+                            },
+                            span,
+                        );
+                        return Some(());
+                    }
+                } else if let Value::Imm(x) = &iv {
+                    let d = -(x.wrapping_mul(elem));
+                    if Self::disp_fits_i32(d) {
+                        self.emit(
+                            MirInstKind::Lea {
+                                dst,
+                                base: base_reg,
+                                index: None,
+                                disp: d,
+                                width: 8,
+                            },
+                            span,
+                        );
+                        return Some(());
+                    }
+                }
+                let off = self.scaled_index_value(iv, elem, span)?;
                 let d = if op == BinOp::Add { AluOp::Add } else { AluOp::Sub };
                 self.emit(
                     MirInstKind::Mov {
@@ -1500,7 +1594,22 @@ impl<'a> Lowerer<'a> {
                         span,
                     ),
                 };
-                let off = self.emit_scaled_index(l, ptr_elem_size(&rty), span)?;
+                let elem = ptr_elem_size(&rty);
+                let iv = self.scale_index_to_i64(l, span)?;
+                if let Some((index, disp)) = self.mem_index_from_value(&iv, elem) {
+                    self.emit(
+                        MirInstKind::Lea {
+                            dst,
+                            base: base_reg,
+                            index,
+                            disp,
+                            width: 8,
+                        },
+                        span,
+                    );
+                    return Some(());
+                }
+                let off = self.scaled_index_value(iv, elem, span)?;
                 self.emit(
                     MirInstKind::Mov {
                         dst,
@@ -2483,14 +2592,21 @@ impl<'a> Lowerer<'a> {
                 }
                 let sc = scalar_of(ty)?;
                 let base = self.array_base_addr(arr, span)?;
-                let off = self.emit_scaled_index(idx, ty.size().max(1) as i64, span)?;
-                let addr = self.add_reg_values(base, off, span);
+                let elem = ty.size().max(1) as i64;
+                let iv = self.scale_index_to_i64(idx, span)?;
+                let (base, index, disp) =
+                    if let Some((index, disp)) = self.mem_index_from_value(&iv, elem) {
+                        (base, index, disp)
+                    } else {
+                        let off = self.scaled_index_value(iv, elem, span)?;
+                        (self.add_reg_values(base, off, span), None, 0)
+                    };
                 self.emit(
                     MirInstKind::Load {
                         dst,
-                        base: addr,
-                        index: None,
-                        disp: 0,
+                        base,
+                        index,
+                        disp,
                         width: sc.width,
                         signed: sc.signed,
                     },
@@ -2506,15 +2622,22 @@ impl<'a> Lowerer<'a> {
                 }
                 let sc = scalar_of(ty)?;
                 let base = self.array_base_addr(arr, span)?;
-                let off = self.emit_scaled_index(idx, ty.size().max(1) as i64, span)?;
-                let addr = self.add_reg_values(base, off, span);
+                let elem = ty.size().max(1) as i64;
+                let iv = self.scale_index_to_i64(idx, span)?;
+                let (base, index, disp) =
+                    if let Some((index, disp)) = self.mem_index_from_value(&iv, elem) {
+                        (base, index, disp)
+                    } else {
+                        let off = self.scaled_index_value(iv, elem, span)?;
+                        (self.add_reg_values(base, off, span), None, 0)
+                    };
                 let v = self.lower_operand_value(src, Some(sc), span)?;
                 let v = self.coerce_value(v, src, sc, span);
                 self.emit(
                     MirInstKind::Store {
-                        base: addr,
-                        index: None,
-                        disp: 0,
+                        base,
+                        index,
+                        disp,
                         src: v,
                         width: sc.width,
                     },
@@ -2526,7 +2649,22 @@ impl<'a> Lowerer<'a> {
                 let dest = inst.dest.as_ref()?;
                 let dst = self.dest_vreg(dest)?;
                 let base = self.array_base_addr(arr, span)?;
-                let off = self.emit_scaled_index(idx, ty.size().max(1) as i64, span)?;
+                let elem = ty.size().max(1) as i64;
+                let iv = self.scale_index_to_i64(idx, span)?;
+                if let Some((index, disp)) = self.mem_index_from_value(&iv, elem) {
+                    self.emit(
+                        MirInstKind::Lea {
+                            dst,
+                            base,
+                            index,
+                            disp,
+                            width: 8,
+                        },
+                        span,
+                    );
+                    return Some(());
+                }
+                let off = self.scaled_index_value(iv, elem, span)?;
                 let addr = self.add_reg_values(base, off, span);
                 self.emit(
                     MirInstKind::Mov {
@@ -2561,22 +2699,32 @@ impl<'a> Lowerer<'a> {
                 if bits.is_some() {
                     return None;
                 }
-                let addr = if off == 0 {
-                    base
+                if Self::disp_fits_i32(off) {
+                    self.emit(
+                        MirInstKind::Load {
+                            dst,
+                            base,
+                            index: None,
+                            disp: off,
+                            width: sc.width,
+                            signed: sc.signed,
+                        },
+                        span,
+                    );
                 } else {
-                    self.add_reg_values(base, Value::Imm(off), span)
-                };
-                self.emit(
-                    MirInstKind::Load {
-                        dst,
-                        base: addr,
-                        index: None,
-                        disp: 0,
-                        width: sc.width,
-                        signed: sc.signed,
-                    },
-                    span,
-                );
+                    let addr = self.add_reg_values(base, Value::Imm(off), span);
+                    self.emit(
+                        MirInstKind::Load {
+                            dst,
+                            base: addr,
+                            index: None,
+                            disp: 0,
+                            width: sc.width,
+                            signed: sc.signed,
+                        },
+                        span,
+                    );
+                }
                 Some(())
             },
             InstKind::MemberStore {
@@ -2598,18 +2746,18 @@ impl<'a> Lowerer<'a> {
                 if bits.is_some() {
                     return None;
                 }
-                let addr = if off == 0 {
-                    base
+                let (base, disp) = if Self::disp_fits_i32(off) {
+                    (base, off)
                 } else {
-                    self.add_reg_values(base, Value::Imm(off), span)
+                    (self.add_reg_values(base, Value::Imm(off), span), 0)
                 };
                 let v = self.lower_operand_value(src, Some(sc), span)?;
                 let v = self.coerce_value(v, src, sc, span);
                 self.emit(
                     MirInstKind::Store {
-                        base: addr,
+                        base,
                         index: None,
-                        disp: 0,
+                        disp,
                         src: v,
                         width: sc.width,
                     },
@@ -2632,19 +2780,28 @@ impl<'a> Lowerer<'a> {
                 if bits.is_some() {
                     return None;
                 }
-                let addr = if off == 0 {
-                    base
+                if Self::disp_fits_i32(off) {
+                    self.emit(
+                        MirInstKind::Lea {
+                            dst,
+                            base,
+                            index: None,
+                            disp: off,
+                            width: 8,
+                        },
+                        span,
+                    );
                 } else {
-                    self.add_reg_values(base, Value::Imm(off), span)
-                };
-                self.emit(
-                    MirInstKind::Mov {
-                        dst,
-                        src: Value::Reg(addr),
-                        width: 8,
-                    },
-                    span,
-                );
+                    let addr = self.add_reg_values(base, Value::Imm(off), span);
+                    self.emit(
+                        MirInstKind::Mov {
+                            dst,
+                            src: Value::Reg(addr),
+                            width: 8,
+                        },
+                        span,
+                    );
+                }
                 Some(())
             },
             InstKind::Select { cond, then_, else_ } => {

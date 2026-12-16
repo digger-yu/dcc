@@ -82,3 +82,5 @@ include!("integration/glue_misc.rs");
 include!("integration/parallel_rodata.rs");
 
 include!("integration/dwarf_gdb.rs");
+
+include!("integration/stage_d_mir.rs");

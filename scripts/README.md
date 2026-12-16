@@ -139,7 +139,8 @@
 | `optimize_baseline.sh` | 各优化档位产物基线采集（手工） |
 | `performance_benchmark.sh` | 快速编译耗时基准（手工，完整基准见 `bench_phase_e.sh`） |
 | `bench_lua.sh` | Lua 5.5.1 **运行时**性能对比基准（手工）：四档 dcc vs gcc 构建 + `luafull.lua` 功能正确性判据 + `fib(32)` best-of-N 计时（`docs/dcc-lua-build-verify-report.md` 的数据来源）。每档先 `make clean`——`make` 不跟踪 CFLAGS，只删二进制会复用上一档 `.o` |
-| `check_sqlite_compile_perf.sh` | SQLite `-O2` 单 TU 编译期回归门禁（`make check-sqlite-compile`）：按文档基线 `5fdc69e9` 的 dcc/gcc 比值（9554/17585 ms）用同机 gcc `-O2` 标定负载，dcc 3 轮中位数不得超标定基线 10%；只输出 PASS/FAIL 并透传退出码 |
+| `check_sqlite_compile_perf.sh` | SQLite `-O0..-O3` 四档单 TU 编译期回归门禁（`make check-sqlite-compile`）：按文档基线 `5fdc69e9` 的各档 dcc/gcc 比值用同机同档 gcc 标定负载，dcc 每档 3 轮中位数不得超标定基线 10%；同时输出 `DCC_PHASE_TIMES` 的 preprocess/parse/optimize/codegen 分阶段读数；只输出 PASS/FAIL 并透传退出码 |
+| `check_sqlite_runtime_perf.sh` | SQLite `speedtest1 -O2` 运行时回归门禁（`make check-sqlite-runtime`）：gcc/dcc 交错运行取中位数，验证 Verification Hash 一致且 dcc/gcc 比值不超过基线 2.15 × 1.08 |
 | `bench_sqlite.sh` | SQLite amalgamation 基准（`make bench-sqlite`）：`sqlite3.c`+`shell.c` 的**8 配置（gcc/dcc × O0..O3）**编译墙钟 / 峰值 RSS（轮询 `VmHWM`），加**上游 speedtest1**（`--verify --testset main,cte,orm,fp`）运行时墙钟与 `Verification Hash`（全部查询结果的内容哈希，跨档也必须同号）。SQLite 侧**唯一**的基准脚本：编译期数据喂 `docs/dcc-gcc-bench-report.md` 第 7 节，运行时/哈希喂 `docs/dcc-sqlite-build-verify-report.md`。不带任何额外开关（历史上那枚 `-Wno-incompatible-pointer-types` 是绕 dcc 的 E1207 误报——字段声明符把外层 `(params)` 接到了错误的层级，现已修）。默认 testset 不含 `rtree`：`--verify` 下第 111 步连 gcc 参照也跑不完（实测两个二进制同过 150 s 未返回）；`json`/`star` 只出空哈希，同样不进默认集 |
 | `bench_vs_gcc.sh` | gcc vs dcc 全流程基准（`make bench`）：图灵机 bb5 负载的运行时、单 TU 编译期、体积与静态汇编规模。**8 配置（gcc/dcc × O0..O3）**，每轮把全部配置各跑一次并**轮转顺序**再取中位数——串行计时会把宿主降频整段算到先跑的配置头上（实测同一二进制单次运行能差 2x）。正确性 oracle 固定是 `*_gcc-O0`。绑核只作用于运行时，编译阶段还原满核（dcc 是多线程编译器，绑单核会把「被剥夺并行度」记成「编译慢」） |
 | `bench_report.sh` | 把 `bench-results/` 渲染成入仓的 `docs/dcc-gcc-bench-report.md`（`make bench-report`）：纯 bash/awk，不依赖 python/jq；PMU 不可读时明说不给 cycles/instructions，不臆造 IPC |

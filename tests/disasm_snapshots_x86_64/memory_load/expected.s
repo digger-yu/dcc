@@ -19,9 +19,7 @@ ret
 ret
 <nop padding>
 l_off:
-mov %rdi,%rax
-add $0x18,%rax
-mov (%rax),%rax
+mov 0x18(%rdi),%rax
 ret
 ret
 <nop padding>

@@ -1,39 +1,32 @@
 arith_basic:
-mov %rdi,%r9
 mov %esi,%eax
 imul %edx,%eax
-mov %r9d,%r8d
-add %eax,%r8d
-mov %r9d,%eax
+lea (%rdi,%rax,1),%r9d
+mov %edi,%eax
 sub %esi,%eax
 test %edx,%edx
 mov $0x1,%ecx
 cmovne %edx,%ecx
 cltd
 idiv %ecx
-mov %eax,%edi
-mov %r9d,%ecx
-shl $0x2,%ecx
-mov %esi,%eax
-sar $0x1,%eax
-mov %ecx,%esi
-add %eax,%esi
-mov %r8d,%eax
+mov %eax,%r8d
+shl $0x2,%edi
+sar $0x1,%esi
+lea (%rdi,%rsi,1),%esi
+mov %r9d,%eax
 cltd
 mov $0x7,%ecx
 idiv %ecx
-mov %r8d,%eax
-add %edi,%eax
-add %esi,%eax
-add %edx,%eax
+lea (%r9,%r8,1),%eax
+lea (%rax,%rsi,1),%eax
+lea (%rax,%rdx,1),%eax
 ret
 ret
 <nop padding>
 arith_unsigned:
-mov %edi,%eax
-shl $0x4,%eax
-mov %esi,%ecx
-shr $0x4,%ecx
-or %ecx,%eax
+shl $0x4,%edi
+shr $0x4,%esi
+or %esi,%edi
+mov %rdi,%rax
 ret
 ret

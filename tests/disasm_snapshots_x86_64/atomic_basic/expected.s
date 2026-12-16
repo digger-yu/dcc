@@ -2,8 +2,7 @@ atomic_add:
 push %r13
 mov %rsp,%r13
 movslq (%rdi),%rcx
-mov %ecx,%eax
-add %esi,%eax
+lea (%rcx,%rsi,1),%eax
 mov %eax,(%rdi)
 movslq (%rdi),%rax
 mov %rcx,%rax

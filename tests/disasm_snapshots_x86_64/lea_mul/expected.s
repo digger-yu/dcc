@@ -1,42 +1,39 @@
 mul3:
-mov %rdi,%rax
-imul $0x3,%rax,%rax
+lea (%rdi,%rdi,2),%rax
 ret
 ret
 <nop padding>
 mul5:
-mov %rdi,%rax
-imul $0x5,%rax,%rax
+lea (%rdi,%rdi,4),%rax
 ret
 ret
 <nop padding>
 mul9:
-mov %rdi,%rax
-imul $0x9,%rax,%rax
+lea (%rdi,%rdi,8),%rax
 ret
 ret
 <nop padding>
 mul8:
+shl $0x3,%rdi
 mov %rdi,%rax
-shl $0x3,%rax
 ret
 ret
 <nop padding>
 mul16:
+shl $0x4,%rdi
 mov %rdi,%rax
-shl $0x4,%rax
 ret
 ret
 <nop padding>
 mul1000:
+imul $0x3e8,%rdi,%rdi
 mov %rdi,%rax
-imul $0x3e8,%rax,%rax
 ret
 ret
 <nop padding>
 mulneg3:
+imul $0xfffffffffffffffd,%rdi,%rdi
 mov %rdi,%rax
-imul $0xfffffffffffffffd,%rax,%rax
 ret
 ret
 <nop padding>
@@ -46,13 +43,12 @@ ret
 ret
 <nop padding>
 imul3:
-mov %edi,%eax
-imul $0x3,%eax,%eax
+lea (%rdi,%rdi,2),%eax
 ret
 ret
 <nop padding>
 imul7:
-mov %edi,%eax
-imul $0x7,%eax,%eax
+imul $0x7,%edi,%edi
+mov %rdi,%rax
 ret
 ret

@@ -584,6 +584,35 @@ fn emit_le_frame(cg: &mut Codegen, dst: u8, base: u8, disp: i64) {
     emit(cg, &out);
 }
 
+/// Emit `lea` (width 4/8).  The selector guarantees GP base/index registers,
+/// a non-RSP index, legal SIB scale (1/2/4/8) and an i32 displacement; this
+/// defensive check keeps malformed IR from silently encoding "no index".
+fn emit_lea(cg: &mut Codegen, dst: Reg, base: Reg, index: Option<(Reg, u8)>, disp: i64, width: u8) {
+    if width != 4 && width != 8 {
+        return;
+    }
+    if disp < i32::MIN as i64 || disp > i32::MAX as i64 {
+        return;
+    }
+    let Some(d) = gp_of(dst) else { return };
+    let Some(base_n) = gp_of(base) else { return };
+    let idx_n = match index {
+        Some((r, scale)) => {
+            let Some(n) = gp_of(r) else { return };
+            if n == 4 || !matches!(scale, 1 | 2 | 4 | 8) {
+                return;
+            }
+            Some((n, scale))
+        },
+        None => None,
+    };
+    let mut out = Vec::new();
+    push_rex(&mut out, width == 8, d, idx_n.map(|(n, _)| n).unwrap_or(0), base_n, false);
+    out.push(0x8D);
+    push_modrm_mem(&mut out, d, base_n, idx_n, disp);
+    emit(cg, &out);
+}
+
 fn emit_sub_rsp(cg: &mut Codegen, bytes: i64) {
     if bytes == 0 {
         return;
@@ -1461,6 +1490,13 @@ fn emit_inst(
                 emit_le_frame(cg, d, R13, off);
             }
         },
+        Lea {
+            dst,
+            base,
+            index,
+            disp,
+            width,
+        } => emit_lea(cg, *dst, *base, *index, *disp, *width),
         FloatConst { dst, bits, width } => emit_float_const(cg, *dst, *bits, *width),
         Load {
             dst,
@@ -1874,8 +1910,11 @@ pub(crate) fn try_emit_function(
     // codegen) and still has -O0 runtime miscompiles, so default mode stays on
     // the legacy path.  Set `DCC_MIR=1` to force MIR; `DCC_MIR=0` remains the
     // unconditional kill switch.
-    let mir_mode = std::env::var("DCC_MIR").unwrap_or_default();
-    if !matches!(mir_mode.as_str(), "1" | "true" | "on") {
+    static MIR_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let mir_enabled = *MIR_ENABLED.get_or_init(|| {
+        matches!(std::env::var("DCC_MIR").unwrap_or_default().as_str(), "1" | "true" | "on")
+    });
+    if !mir_enabled {
         return false;
     }
     // Preserve the legacy path for C++ (where IR carries EH / RTTI / builtins)
@@ -1941,15 +1980,16 @@ pub(crate) fn try_emit_function(
     if LEGACY_KNOBS.iter().any(|k| std::env::var_os(k).is_some()) {
         return false;
     }
+    // Cheap structural rejection before cloning the whole function AST.
+    if crate::ssa::structure::ssa_admission_reject(f).is_some() {
+        return false;
+    }
     // Work on a clone so the MIR attempt can (a) strip register homes that
     // the legacy SSA regalloc already delivered into the AST (our own MIR RA
     // is the single allocation authority here) and (b) lower AST switches at
     // -O0 without mutating the original function on fallback.
     let mut cf = f.clone();
     strip_auto_homes(&mut cf);
-    if crate::ssa::structure::ssa_admission_reject(&cf).is_some() {
-        return false;
-    }
     if std::env::var("DCC_MIR_AST_DUMP").ok().as_deref() == Some(f.name.name.as_str()) {
         eprintln!("==== AST {} ====\n{:#?}", f.name.name, cf.body);
     }

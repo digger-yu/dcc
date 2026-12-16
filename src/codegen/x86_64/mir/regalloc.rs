@@ -11,7 +11,7 @@
 //   5. spill-slot colouring (non-overlapping spills share a stack slot);
 //   6. rematerialization of constants/symbol addresses/cheap FP constants.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 
 use super::ir::*;
 
@@ -88,6 +88,15 @@ pub(crate) fn inst_uses_defs(mir: &MirFunction, inst: &MirInst) -> (Vec<Reg>, Ve
         | StringAddr { dst, .. }
         | FrameAddr { dst, .. }
         | FloatConst { dst, .. } => {
+            defs.push(*dst);
+        },
+        Lea {
+            dst, base, index, ..
+        } => {
+            uses.push(*base);
+            if let Some((idx, _)) = index {
+                uses.push(*idx);
+            }
             defs.push(*dst);
         },
         Load {
@@ -240,6 +249,41 @@ fn term_uses(term: &MirTerm, out: &mut Vec<Reg>) {
         MirTerm::Branch { cond, .. } => out.push(*cond),
         MirTerm::Ret { val: Some(v), .. } => push_value_reg(v, out),
         MirTerm::Jmp(_) | MirTerm::Ret { val: None, .. } | MirTerm::Unreachable => {},
+    }
+}
+
+/// Max-heap key ordered as "lowest spill score first, then lowest Reg".
+/// Keeps the exact selection order of the old linear scan while making degree
+/// updates O(log V) instead of rescanning every remaining node per pick.
+#[derive(Clone, Copy, Debug)]
+struct SpillKey {
+    score: f64,
+    deg: usize,
+    r: Reg,
+}
+
+impl PartialEq for SpillKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.r == other.r && self.deg == other.deg && self.score == other.score
+    }
+}
+
+impl Eq for SpillKey {}
+
+impl PartialOrd for SpillKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SpillKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Smaller score is greater (popped first from BinaryHeap).
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| other.r.cmp(&self.r))
+            .then_with(|| other.deg.cmp(&self.deg))
     }
 }
 
@@ -594,9 +638,43 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
     }
     let mut spill_cost: HashMap<Reg, f64> = HashMap::new();
     let mut def_count: HashMap<Reg, usize> = HashMap::new();
+    // Logical defs treat an initializing move followed by two-address updates
+    // (`Mov d, x; Alu d, ...` / `Shift` / `FloatAlu` / self-LEA) as one SSA
+    // definition.  Coalescing `Mov d, x` with `x` is then allowed when the
+    // interference graph proves x is dead afterwards; the two-address op writes
+    // x's register in place instead of leaving an extra mov.
+    let mut logical_def_count: HashMap<Reg, usize> = HashMap::new();
     let mut used_phys: HashSet<PhysReg> = HashSet::new();
     let mut call_windows: Vec<CallWindow> = Vec::new();
 
+    for bb in &mir.blocks {
+        let mut updated_in_block: HashSet<Reg> = HashSet::new();
+        for inst in &bb.insts {
+            let (_, defs) = inst_uses_defs(mir, inst);
+            let two_addr = match &inst.kind {
+                MirInstKind::Alu { dst, .. }
+                | MirInstKind::Imul { dst, .. }
+                | MirInstKind::Shift { dst, .. }
+                | MirInstKind::Unary { dst, .. }
+                | MirInstKind::FloatAlu { dst, .. }
+                | MirInstKind::FloatNeg { dst, .. } => defs.first() == Some(dst),
+                MirInstKind::Lea {
+                    dst, base, index, ..
+                } => {
+                    defs.first() == Some(dst)
+                        && (*base == *dst || index.is_some_and(|(r, _)| r == *dst))
+                },
+                _ => false,
+            };
+            for &d in &defs {
+                let continuation = two_addr && updated_in_block.contains(&d);
+                if !continuation {
+                    *logical_def_count.entry(d).or_insert(0) += 1;
+                }
+                updated_in_block.insert(d);
+            }
+        }
+    }
     for bid in (0..nblocks).rev() {
         let bb = &mir.blocks[bid];
         let mut live = live_out[bid].clone();
@@ -718,7 +796,7 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
     // property that move coalescing relies on.
     graph.moves.retain(|(a, b)| {
         let ok = |r: &Reg| match r {
-            Reg::Virt(_) => def_count.get(r).copied().unwrap_or(0) <= 1,
+            Reg::Virt(_) => logical_def_count.get(r).copied().unwrap_or(0) <= 1,
             Reg::Phys(_) => true,
         };
         ok(a) && ok(b)
@@ -780,50 +858,84 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
             )
         })
         .collect();
-    while remaining.iter().any(|r| matches!(r, Reg::Virt(_))) {
-        let mut low: Option<Reg> = None;
-        for &r in &remaining {
-            if r.is_phys() {
-                continue;
-            }
-            let k = if reg_class(mir, r) == RegClass::Xmm {
-                k_xmm
-            } else {
-                k_gp
-            };
-            let deg = degrees.get(&r).copied().unwrap_or(0);
-            if deg < k {
-                low = Some(r);
-                break;
-            }
+    let spill_score = |r: Reg, deg: usize| {
+        let d = deg.max(1) as f64;
+        rep_cost.get(&r).copied().unwrap_or(1.0) / d
+    };
+    // Low-degree set is ordered exactly like `remaining`; spill heap entries
+    // are updated lazily whenever a neighbour removal changes their degree.
+    let mut low_virt: BTreeSet<Reg> = BTreeSet::new();
+    let mut spill_heap: BinaryHeap<SpillKey> = BinaryHeap::new();
+    for &r in &remaining {
+        if r.is_phys() {
+            continue;
         }
-        let pick = if let Some(r) = low {
-            stack.push(r);
+        let deg = degrees.get(&r).copied().unwrap_or(0);
+        let k = if reg_class(mir, r) == RegClass::Xmm {
+            k_xmm
+        } else {
+            k_gp
+        };
+        if deg < k {
+            low_virt.insert(r);
+        }
+        spill_heap.push(SpillKey {
+            score: spill_score(r, deg),
+            deg,
+            r,
+        });
+    }
+    while remaining.iter().any(|r| matches!(r, Reg::Virt(_))) {
+        let pick = if let Some(&r) = low_virt.first() {
             r
         } else {
             // Spill candidate: lowest cost/degree (tie break deterministic).
-            let mut best: Option<(f64, Reg)> = None;
-            for &r in &remaining {
-                if r.is_phys() {
+            let mut chosen: Option<Reg> = None;
+            while let Some(key) = spill_heap.pop() {
+                if !remaining.contains(&key.r) || key.r.is_phys() {
                     continue;
                 }
-                let deg = degrees.get(&r).copied().unwrap_or(0).max(1) as f64;
-                let cost = rep_cost.get(&r).copied().unwrap_or(1.0);
-                let score = cost / deg;
-                let better = match best {
-                    None => true,
-                    Some((bs, br)) => score < bs || (score == bs && r < br),
-                };
-                if better {
-                    best = Some((score, r));
+                let cur_deg = degrees.get(&key.r).copied().unwrap_or(0);
+                if cur_deg != key.deg {
+                    continue; // stale heap entry; a fresh one is already queued
                 }
+                chosen = Some(key.r);
+                break;
             }
-            let Some((_, r)) = best else { break };
+            let r = match chosen {
+                Some(r) => r,
+                None => {
+                    // Defensive fallback (should be unreachable: every remaining
+                    // virtual node has a current entry in the heap).
+                    let mut best: Option<(f64, Reg)> = None;
+                    for &r in &remaining {
+                        if r.is_phys() {
+                            continue;
+                        }
+                        let deg = degrees.get(&r).copied().unwrap_or(0);
+                        let score = spill_score(r, deg);
+                        let better = match best {
+                            None => true,
+                            Some((bs, br)) => {
+                                score.total_cmp(&bs).is_lt() || (score == bs && r < br)
+                            },
+                        };
+                        if better {
+                            best = Some((score, r));
+                        }
+                    }
+                    match best {
+                        Some((_, r)) => r,
+                        None => break,
+                    }
+                },
+            };
             is_spilled.insert(r);
-            stack.push(r);
             r
         };
+        stack.push(pick);
         remaining.remove(&pick);
+        low_virt.remove(&pick);
         // Degrees are maintained incrementally: removing `pick` lowers every
         // still-remaining neighbour by exactly one edge.  Re-scanning the whole
         // adjacency set of a high-degree node on every step made the simplify
@@ -832,7 +944,25 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         for &n in graph.adj.get(&pick).into_iter().flatten() {
             if remaining.contains(&n) {
                 if let Some(d) = degrees.get_mut(&n) {
-                    *d = d.saturating_sub(1);
+                    let old = *d;
+                    *d = old.saturating_sub(1);
+                    if n.is_phys() {
+                        continue;
+                    }
+                    let new = *d;
+                    let k = if reg_class(mir, n) == RegClass::Xmm {
+                        k_xmm
+                    } else {
+                        k_gp
+                    };
+                    if old >= k && new < k {
+                        low_virt.insert(n);
+                    }
+                    spill_heap.push(SpillKey {
+                        score: spill_score(n, new),
+                        deg: new,
+                        r: n,
+                    });
                 }
             }
         }

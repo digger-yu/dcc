@@ -6,10 +6,10 @@ setnp %r10b
 movzbq %r10b,%r10
 and %r10,%rax
 test %eax,%eax
-je <feq>
-mov $0xd,%eax
-ret
+jne <feq>
 mov $0x8c,%eax
+ret
+mov $0xd,%eax
 ret
 ret
 jmp <feq>
@@ -22,10 +22,10 @@ setp %r10b
 movzbq %r10b,%r10
 or %r10,%rax
 test %eax,%eax
-je <fne>
-mov $0xd,%eax
-ret
+jne <fne>
 mov $0x8c,%eax
+ret
+mov $0xd,%eax
 ret
 ret
 jmp <fne>
@@ -38,10 +38,10 @@ setnp %r10b
 movzbq %r10b,%r10
 and %r10,%rax
 test %eax,%eax
-je <flt>
-mov $0xd,%eax
-ret
+jne <flt>
 mov $0x8c,%eax
+ret
+mov $0xd,%eax
 ret
 ret
 jmp <flt>
@@ -54,10 +54,10 @@ setnp %r10b
 movzbq %r10b,%r10
 and %r10,%rax
 test %eax,%eax
-je <fge>
-mov $0xd,%eax
-ret
+jne <fge>
 mov $0x8c,%eax
+ret
+mov $0xd,%eax
 ret
 ret
 jmp <fge>
@@ -70,10 +70,10 @@ setnp %r10b
 movzbq %r10b,%r10
 and %r10,%rax
 test %eax,%eax
-je <fgt>
-mov $0xd,%eax
-ret
+jne <fgt>
 mov $0x8c,%eax
+ret
+mov $0xd,%eax
 ret
 ret
 jmp <fgt>
@@ -86,10 +86,10 @@ setnp %r10b
 movzbq %r10b,%r10
 and %r10,%rax
 test %eax,%eax
-je <fle>
-mov $0xd,%eax
-ret
+jne <fle>
 mov $0x8c,%eax
+ret
+mov $0xd,%eax
 ret
 ret
 jmp <fle>

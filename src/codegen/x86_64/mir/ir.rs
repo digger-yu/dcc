@@ -208,6 +208,16 @@ pub enum MirInstKind {
         slot: u32,
         addend: i64,
     },
+    /// Safe LEA selection: `dst = base + index*scale + disp` (no flags, wrapping
+    /// `width` 4/8 arithmetic).  Used only for address formation and selected
+    /// constant-multiply/shift/add shapes where flags are unobservable in MIR.
+    Lea {
+        dst: Reg,
+        base: Reg,
+        index: Option<(Reg, u8)>,
+        disp: i64,
+        width: u8,
+    },
     /// Materialise a floating-point constant in an XMM register.
     FloatConst {
         dst: Reg,

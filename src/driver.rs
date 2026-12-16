@@ -207,9 +207,21 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
     // `DCC_DBG_MEM=1` 下的阶段打点（内核 TU 的峰值内存/耗时定位用）。
     // RSS 预算检查**不**挂在 `dbg_phase` 上：后者被 `DCC_DBG_MEM` 门住，
     // 而预算门必须无条件生效（关闭态只是一次 `OnceLock` 读 + 分支）。
-    let phase = |tag: &str| {
+    // `DCC_PHASE_TIMES=1` 额外输出可机读的阶段计时；关闭时不增加任何工作。
+    let phase_times = std::env::var_os("DCC_PHASE_TIMES").is_some();
+    let mut phase_prev = phase_t0;
+    let mut phase = |tag: &str| {
         crate::debug::dbg_phase(tag, phase_t0);
         crate::debug::rss_budget_check(tag);
+        if phase_times {
+            let now = Instant::now();
+            eprintln!(
+                "DCCPHASE {tag} total_us={} delta_us={}",
+                now.duration_since(phase_t0).as_micros(),
+                now.duration_since(phase_prev).as_micros()
+            );
+            phase_prev = now;
+        }
     };
     // --sysroot= 重写 include / library 路径. 必须在最早期调用, 让后续
     // 预处理器 / 链接器都看到正确路径.

@@ -1826,7 +1826,9 @@ pub fn specialize(module: &mut Module, level: u8) -> bool {
         }
         for d in &prog.decls {
             if let Decl::Func(f) = d {
-                if f.name.name.as_str() == orig.as_str() {
+                // 取带体的定义而不是前面的同名原型：只克隆原型会生成一份
+                // 无体声明，调用改写后留下 undefined reference。
+                if f.body.is_some() && f.name.name.as_str() == orig.as_str() {
                     originals.insert(orig.clone(), (**f).clone());
                     break;
                 }
@@ -1854,8 +1856,22 @@ pub fn specialize(module: &mut Module, level: u8) -> bool {
         // Keep external-origin specialized clones out of the inliner so
         // caller-side constant folding (notably __builtin_constant_p) cannot
         // leak literal arguments into a specialization that was only cloned
-        // on a different controlling parameter.
-        c.is_noinline = !orig.is_static;
+        // on a different controlling parameter. Small static clones stay
+        // inlinable at -O2 so their constant-specialized dead branches fold
+        // away; large clones are kept out so a single call site does not
+        // duplicate a large body into every caller, and -O3 aggressive/arm
+        // inlining of clones is suppressed entirely (SQLite 2.3 MB -> 4.6 MB
+        // and several times compile time when clones were re-inlined).
+        let clone_nodes = c.body.as_ref().map_or(0, |b| {
+            b.items
+                .iter()
+                .map(crate::opt::item_node_count)
+                .sum::<usize>()
+        });
+        c.is_noinline = level >= 3
+            || !orig.is_static
+            || clone_nodes > 64
+            || crate::opt::giant_amalgamation_tu();
         c.is_extern = false;
         c.section = None;
         c.is_weak = false;

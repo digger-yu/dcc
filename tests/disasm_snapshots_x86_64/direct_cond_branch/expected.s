@@ -1,33 +1,29 @@
 j_signed:
 cmp %esi,%edi
+jl <j_signed>
+cmp %esi,%edi
 jge <j_signed>
+mov $0x3,%eax
+ret
 mov $0x1,%eax
 ret
-cmp %esi,%edi
-jl <j_signed>
-jmp <j_signed>
-ret
-jmp <j_signed>
 mov $0x2,%eax
 ret
-mov $0x3,%eax
 ret
 jmp <j_signed>
 jmp <j_signed>
 <nop padding>
 j_unsigned:
 cmp %esi,%edi
+ja <j_unsigned>
+cmp %esi,%edi
 jbe <j_unsigned>
+mov $0x3,%eax
+ret
 mov $0x1,%eax
 ret
-cmp %esi,%edi
-ja <j_unsigned>
-jmp <j_unsigned>
-ret
-jmp <j_unsigned>
 mov $0x2,%eax
 ret
-mov $0x3,%eax
 ret
 jmp <j_unsigned>
 jmp <j_unsigned>
@@ -35,27 +31,25 @@ jmp <j_unsigned>
 j_narrow:
 movzbl %dil,%eax
 cmp $0xc8,%eax
-jle <j_narrow>
-mov $0x1,%eax
-ret
+jg <j_narrow>
 mov $0x0,%eax
+ret
+mov $0x1,%eax
 ret
 ret
 jmp <j_narrow>
 <nop padding>
 j_ptr:
 cmp $0x0,%rdi
+jne <j_ptr>
+cmp $0x0,%rdi
 je <j_ptr>
+mov $0x3,%eax
+ret
 mov $0x1,%eax
 ret
-cmp $0x0,%rdi
-jne <j_ptr>
-jmp <j_ptr>
-ret
-jmp <j_ptr>
 mov $0x2,%eax
 ret
-mov $0x3,%eax
 ret
 jmp <j_ptr>
 jmp <j_ptr>
@@ -99,10 +93,10 @@ setnp %r10b
 movzbq %r10b,%r10
 and %r10,%rax
 test %eax,%eax
-je <j_float_still_materializes>
-mov $0x1,%eax
-ret
+jne <j_float_still_materializes>
 mov $0x0,%eax
+ret
+mov $0x1,%eax
 ret
 ret
 jmp <j_float_still_materializes>
@@ -137,10 +131,10 @@ ret
 <nop padding>
 j_bool_result_via_copy:
 cmp %esi,%edi
-jne <j_bool_result_via_copy>
-mov $0x1,%eax
-ret
+je <j_bool_result_via_copy>
 mov $0x0,%eax
+ret
+mov $0x1,%eax
 ret
 ret
 jmp <j_bool_result_via_copy>
