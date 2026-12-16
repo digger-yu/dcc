@@ -839,6 +839,24 @@ pub fn optimize_with_full_target(
             // 只看 IR 或只看汇编都定位不到是谁动的（见 execute/pr58943.c 的读被提到调用前）。
             dump_after_pass("run_ssa_passes", module);
         }
+        // 稠密 switch → 静态表 + `goto *`（覆盖所有仍带 `Stmt::Switch` 的函数）。
+        // SSA 重建成功/退避回原 AST/被其它门跳过（不安全形态、volatile 等）都可能
+        // 留下 `Stmt::Switch`；统一在这里收口，避免任何路径退回 O(臂数) 比较链。
+        // PIC 下表项是绝对地址重定位，必须保持比较链。
+        if !code16 && !pic && !opt_skipped("lower_switch_tables") {
+            crate::facts::run_pass("lower_switch_tables", module, &mut facts, |m| {
+                let mut changed = false;
+                for d in &mut m.source_mut().decls {
+                    if let Decl::Func(f) = d {
+                        if crate::ssa::structure::lower_switches_to_jumptable_in_func(f) {
+                            changed = true;
+                        }
+                    }
+                }
+                changed
+            });
+            dump_after_pass("lower_switch_tables", module);
+        }
     }
     crate::pass_probe::flush("");
     crate::pass_probe::flush_build_counts();
@@ -1063,11 +1081,10 @@ fn home_param_names(f: &crate::ast::FuncDecl, enabled: bool) -> std::collections
 }
 
 /// 把 AST -> SSA, 跑 ssa::passes::run, 再 SSA -> AST 重建。
-/// 含 goto / label / switch 的函数自动跳过 (走 is_structured 检测)。
-/// SSA builder 通过 insert_loop_phis 为循环回边插入 phi 节点,
-/// rebuild_cycle 将循环 CFG 重建为 while 循环 AST。
-/// 注意: rebuild_cycle 对含循环函数的重建尚不完全正确,
-/// 因此含循环的函数仍走 AST pass 路径。
+/// 含循环的函数进 SSA；goto/label/computed-goto 由 `has_unstructured_flow` 走
+/// analysis-only（可约族可被 `DCC_SSA_UNSTRUCT` 提升回严格重建）；稠密且可忠实
+/// 表达的 switch 保留 `SwitchTable` 进 SSA，重建后再由 `lower_switch_tables`
+/// 统一改写成跳表分派。
 fn run_ssa_passes(
     module: &mut Module,
     level: u8,
@@ -1811,6 +1828,8 @@ fn run_ssa_passes(
                     opt_skip_trace(f, "ssa-build-none");
                 }
             }
+            // 残留的稠密 `Stmt::Switch` 由 `lower_switch_tables` 模块 pass 统一
+            // 改写成跳表（在 run_ssa_passes 之后运行，覆盖 include 重建/退避/跳门）。
             // 本函数的 SSA `Function` 已随上面的 `if let` 块结束而释放，此刻的 RSS 才是
             // 「留给下一个函数的存量」——单调上涨就是留存，个别尖峰就是单函数 IR 爆炸。
             if let Some(t0) = memdbg_t0 {
@@ -4216,6 +4235,58 @@ fn fold_expr(e: Expr, fenv_access: bool) -> Expr {
             }
             // FENV_ACCESS ON: 不折叠浮点常量运算 (舍入模式可能被 fesetround
             // 在运行时改变, 编译期折叠将按默认舍入求值, 语义错误).
+            // 无符号 `x / 2^N` → `x >> N`、`x % 2^N` → `x & (2^N - 1)`（AST 层）。
+            // 与 SSA `strength_reduction` 同口径：只看结果类型无符号，避免有符号
+            // 除法向零取整 / 取模符号带来的语义差异。放在 SSA 之前是因为严格构建
+            // 退避到 analysis-only 的函数（短路右操作数带副作用等）不会再过 SSA
+            // 强度削减，而 `% 128` 这类写法仍应落成 `and` 而不是 `div`。
+            let unsigned_result = matches!(
+                ty,
+                Type::UChar
+                    | Type::UShort
+                    | Type::UInt
+                    | Type::ULong
+                    | Type::ULongLong
+                    | Type::UInt128
+                    | Type::Bool
+            );
+            if unsigned_result && matches!(op, BinOp::Div | BinOp::Mod) {
+                if let Expr::Int { v, .. } = r.as_ref() {
+                    if *v > 0 && (*v & (*v - 1)) == 0 {
+                        let span_c = span.clone();
+                        let ty_c = ty.clone();
+                        match op {
+                            BinOp::Mod => {
+                                return Expr::Binop {
+                                    op: BinOp::And,
+                                    l,
+                                    r: Box::new(Expr::Int {
+                                        v: *v - 1,
+                                        span: span_c,
+                                        ty: ty_c,
+                                    }),
+                                    span,
+                                    ty,
+                                };
+                            },
+                            BinOp::Div => {
+                                return Expr::Binop {
+                                    op: BinOp::Shr,
+                                    l,
+                                    r: Box::new(Expr::Int {
+                                        v: v.trailing_zeros() as i128,
+                                        span: span_c,
+                                        ty: ty_c,
+                                    }),
+                                    span,
+                                    ty,
+                                };
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            }
             if !fenv_access {
                 if let (Expr::Float { c: lc, .. }, Expr::Float { c: rc, .. }) =
                     (l.as_ref(), r.as_ref())
@@ -4257,6 +4328,13 @@ fn fold_expr(e: Expr, fenv_access: bool) -> Expr {
                 }
             }
             Expr::Unary { op, e, span, ty }
+        },
+        // 显式转换包着的子表达式同样要折：`(int)((r + a) % 128)` 的 `% 128`
+        // 以前整棵留在 Cast 里面（`fold_expr` 没这一臂 ⇒ 落进 `other => other`），
+        // AST 强度削减、常量折叠与语句表达式回填都进不去。
+        Expr::Cast { ty, e, span } => {
+            let e = Box::new(fold_expr(*e, fenv_access));
+            Expr::Cast { ty, e, span }
         },
         Expr::Call {
             callee,

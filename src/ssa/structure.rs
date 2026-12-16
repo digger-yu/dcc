@@ -1,9 +1,12 @@
 // src/ssa/structure.rs - 进 SSA 之前的 AST 侧政策与降级
 //
-//   - 结构化控制流判据 is_structured*: 含 asm-goto/switch 的函数不进 SSA, 降级回 AST pass。
+//   - 结构化控制流判据 is_structured*: 含 asm-goto 或无法忠实下降的 switch 的函数
+//     不进 SSA, 降级回 AST pass；稠密、无 fallthrough 的 switch 保留 `Stmt::Switch`
+//     进 SSA 建 `SwitchTable`，稀疏 switch 仍摊成 if-chain。
 //     goto/label/computed-goto 一律放行：它们不再被拒，而是由
 //     `has_unstructured_flow` 标记为「非结构化」，在 `opt::run_ssa_passes` 里走
-//     analysis-only 路径（借 SSA 算活性/家，函数体本身不重建）。
+//     analysis-only 路径（借 SSA 算活性/家，函数体本身不重建；可约族可由
+//     `DCC_SSA_UNSTRUCT` 提升回严格重建）。
 //   - **两个问题两个主人（搞混就会错值，评审时又撞上一次）**：
 //       * 「这个函数能不能**进** SSA」由 `src/opt.rs::func_has_unsafe_ssa_pattern` 决定
 //         （它看的是危险形态：位域 RMW、可写取址、vararg…；第二参数 `allow_static_locals`
@@ -163,7 +166,11 @@ pub fn structured_reject(body: &Block) -> Option<String> {
     if has_asm_goto_deep(body) {
         return Some("asm goto".to_string());
     }
-    body.items.iter().find_map(|item| match item {
+    structured_items_reject(&body.items)
+}
+
+fn structured_items_reject(items: &[BlockItem]) -> Option<String> {
+    items.iter().find_map(|item| match item {
         BlockItem::Stmt(s) => stmt_reject(s),
         BlockItem::Decl(Decl::Func(f)) => f.body.as_ref().and_then(structured_reject),
         _ => None,
@@ -248,8 +255,24 @@ fn stmt_reject(s: &Stmt) -> Option<String> {
         // 表达的标签集合，后者是真正的 fallthrough/continue 语义。
         // goto/label/computed-goto 见文件头：已从准入判据里移出。
         Stmt::AsmGoto { .. } => Some("asm goto".to_string()),
-        Stmt::Switch { .. } => {
-            Some("switch（含 fallthrough / 区间 case / 绑定 continue，未能降级）".to_string())
+        Stmt::Switch {
+            expr,
+            cases,
+            prelude,
+            ..
+        } => {
+            // 稠密且形态可忠实下降的 switch 留在 AST 里进 SSA：builder 建
+            // `SwitchTable` 终结符，passes 照常优化，重建后由跳表降级发射。
+            // 其余形态（真 fallthrough / 区间 / prelude / 绑定 continue）仍拒收。
+            if switch_ssa_dense_kept(expr, cases, prelude) {
+                structured_items_reject(prelude).or_else(|| {
+                    cases
+                        .iter()
+                        .find_map(|c| structured_items_reject(&c.body.items))
+                })
+            } else {
+                Some("switch（含 fallthrough / 区间 case / 绑定 continue，未能降级）".to_string())
+            }
         },
         Stmt::If { then_, else_, .. } => {
             stmt_reject(then_).or_else(|| else_.as_ref().and_then(|e| stmt_reject(e)))
@@ -1014,6 +1037,13 @@ fn lower_switch_stmt(s: &Stmt) -> Option<Stmt> {
     if cases.is_empty() {
         return None;
     }
+    // 稠密、可忠实进 SSA 的 switch 保留原样：builder 会把它建成 SwitchTable，
+    // passes 对 selector/臂体照常优化，重建后再改写成跳表分派。
+    // 这一步必须在下面的 if-chain 降级之前：if-chain 会让大 switch 退化成
+    // 线性比较链（实测 128 臂状态机比 gcc 慢 2.9x）。
+    if switch_ssa_dense_kept(expr, cases, prelude) {
+        return None;
+    }
     // 臂数超过预算就不降级：if-chain 的深度 = 臂数，而 `build.rs::lower_stmt` 是
     // 递归的 ⇒ 十万级 case 会把 worker 栈撑爆（见 `MAX_IFCHAIN_ARMS` 的注释）。
     // 不降级时 AST 保留 `Stmt::Switch`，`build.rs::lower_switch` 会把它建成
@@ -1204,6 +1234,46 @@ fn lower_switch_stmt(s: &Stmt) -> Option<Stmt> {
     Some(body_stmt)
 }
 
+/// 稠密 switch 能否留在 AST 里走 SSA 管线（而不是先摊成 if 链）。
+///
+/// 与 `switch_jt_plan`（跳表密度/类型/规模判据）和 `build.rs::lower_switch`
+/// 的语义边界同源：
+///   * prelude / 区间 case / 绑定 continue / 重复 case 值 ⇒ 不保留；
+///   * 非末尾的非空臂体必须显式离开 switch（否则 `lower_switch` 会把真
+///     fallthrough 当成落出 switch，静默错语义）；
+///   * 所有 case 值必须常量可求值。
+fn switch_ssa_dense_kept(expr: &Expr, cases: &[Case], prelude: &[BlockItem]) -> bool {
+    if switch_jt_plan(expr, cases, prelude).is_none() {
+        return false;
+    }
+    if cases
+        .iter()
+        .any(|c| c.range_end.is_some() || has_switch_bound_continue(&c.body.items))
+    {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::new();
+    for c in cases {
+        if let Some(v) = &c.val {
+            let Ok(k) = crate::const_eval::eval(v) else {
+                return false;
+            };
+            if !seen.insert(k) {
+                return false;
+            }
+        }
+    }
+    let Some(last_nonempty) = cases.iter().rposition(|c| !c.body.items.is_empty()) else {
+        return true;
+    };
+    for (i, c) in cases.iter().enumerate() {
+        if i < last_nonempty && !c.body.items.is_empty() && !arm_ends_with_exit(&c.body.items) {
+            return false;
+        }
+    }
+    true
+}
+
 /// 分支体是否 自带「离开 switch」的语义 (fallthrough 判定)。
 fn arm_ends_with_exit(items: &[BlockItem]) -> bool {
     let Some(last) = items.last() else {
@@ -1349,16 +1419,18 @@ fn expr_ty(e: &Expr) -> Type {
     }
 }
 
-// 稠密 switch → 跳表分派（只给「已经在 AST 通道上」的非结构化函数）
+// 稠密 switch → 跳表分派
 //
-// 为什么不做到结构化函数上：结构化函数的 switch 会被上面的 `lower_switches_in_func`
-// 降级成 if 链交给 SSA 重建；这里若塞进 label / goto / 静态局部表，重建端要能忠实
-// 还原它们（那正是 判死的那件事）。非结构化函数（`opt::run_ssa_passes` 里
-// `unstructured == true`）不重建，AST 改写成什么样就发什么样 ⇒ `&&label` + 静态局部
-// 表 + `goto *` 就是 Lua 解释器每天在走的那一条通路，两个通道（ELF 与 .s 文本）与
-// 并行发射都不需要新增任何机制。反过来说，MIPS 那个 `lower_switch_with_jump_table`
-// 是 `_cases` 未用的 TODO 空壳（且 `shared/control_flow.rs` 全仓零个
-// `impl ControlFlowBackend`），不能「接回」。
+// 两条入口：
+//   * 非结构化函数（goto/label/computed-goto）在 build 前就降级：它们不重建，
+//     AST 改写成什么样就发什么样 ⇒ `&&label` + 静态局部表 + `goto *` 就是 Lua
+//     解释器每天在走的那一条通路；
+//   * 结构化函数的稠密 switch 走 `SwitchTable` 进 SSA，重建后再由
+//     `opt` 的 `lower_switch_tables` 模块 pass 统一降级；严格构建退避回原 AST
+//     或被其它门跳过时留下的 `Stmt::Switch` 也由同一 pass 收口，避免任何路径
+//     退回 O(臂数) 比较链。
+// MIPS 那个 `lower_switch_with_jump_table` 是 `_cases` 未用的 TODO 空壳（且
+// `shared/control_flow.rs` 全仓零个 `impl ControlFlowBackend`），不能「接回」。
 //
 // 开关 `DCC_SWITCHTABLE`：**默认开**。这个默认值只由实测决定：
 // 链/表两臂交替跑 15 轮（`scripts/ab_pair.sh`，被测是 sqlite3.c 的 20 万行负载），
@@ -1489,13 +1561,6 @@ fn lower_switch_to_jumptable(
         return None;
     };
     let plan = switch_jt_plan(expr, cases, prelude)?;
-    // `continue` 绑到本 switch 的（`switch { case 1: continue; }`）不改写：
-    // 上面 if-chain 那条路本来就直接放弃（`has_switch_bound_continue`），这里跟进同一行为。
-    for c in cases {
-        if has_switch_bound_continue(&c.body.items) {
-            return None;
-        }
-    }
     let sp = span.clone();
     let uid = format!("n{seq}");
     *seq += 1;
@@ -1553,14 +1618,32 @@ fn lower_switch_to_jumptable(
     });
 
     // 2) selector 只求值一次（类型用它自己的）。
-    let sel_decl = crate::opt::plain_var_decl(expr.ty(), selv.clone(), Some(expr.clone()), &sp);
+    //    但简单局部标识符本身是纯读、无副作用：别再造一个 `__swv` 临时量
+    //    （它拿不到寄存器家，每次分派都多一对栈槽写读）。重建后的状态机
+    //    selector 正好就是这种形状。
+    let simple_sel =
+        matches!(expr, Expr::Ident { .. }) && !crate::ast::type_has_volatile(&expr.ty());
+    let mut decls: Vec<BlockItem> = Vec::new();
+    let sel_use = if simple_sel {
+        expr.clone()
+    } else {
+        decls.push(BlockItem::Decl(Decl::Var(Box::new(crate::opt::plain_var_decl(
+            expr.ty(),
+            selv.clone(),
+            Some(expr.clone()),
+            &sp,
+        )))));
+        id(&selv, expr.ty())
+    };
 
-    // 3) 下标的初值：`(unsigned long)__swv - (unsigned long)min`。先减再界检，那么负数与
-    //    越界同成一个无符号「往回绕」的大值，一条 `ja`/`jbe` 就能一起挡掉。
+    // 3) 下标的初值：`(unsigned long)selector - (unsigned long)min`。先减再界检，那么
+    //    负数与越界同成一个无符号「往回绕」的大值，一条 `ja`/`jbe` 就能一起挡掉。
     //    min==0（VdbeExec 就是这种）时整个减法不发：否则每步多一条 `sub rax,0`。
+    //    selector 是简单局部且 min==0 时下标也不必落临时槽：界检与跳转直接读
+    //    同一个局部（两次纯读，省掉每步一对栈槽写读）。
     let sel_u = Expr::Cast {
         ty: Type::ULong,
-        e: Box::new(id(&selv, expr.ty())),
+        e: Box::new(sel_use),
         span: sp.clone(),
     };
     let idx_init = if plan.min == 0 {
@@ -1583,12 +1666,23 @@ fn lower_switch_to_jumptable(
             ty: Type::ULong,
         }
     };
-    let idx_decl = crate::opt::plain_var_decl(Type::ULong, idxv.clone(), Some(idx_init), &sp);
+    let direct_idx = simple_sel && plan.min == 0;
+    let idx_use = if direct_idx {
+        idx_init
+    } else {
+        decls.push(BlockItem::Decl(Decl::Var(Box::new(crate::opt::plain_var_decl(
+            Type::ULong,
+            idxv.clone(),
+            Some(idx_init),
+            &sp,
+        )))));
+        id(&idxv, Type::ULong)
+    };
 
     // 4) 界检：`if (idx > count-1) goto <default 或 出口>;`
     let bound = Expr::Binop {
         op: BinOp::Gt,
-        l: Box::new(id(&idxv, Type::ULong)),
+        l: Box::new(idx_use.clone()),
         r: Box::new(Expr::Int {
             v: (plan.count - 1) as i128,
             span: sp.clone(),
@@ -1616,7 +1710,7 @@ fn lower_switch_to_jumptable(
     let dispatch = Stmt::GotoIndirect {
         expr: Box::new(Expr::Index {
             arr: Box::new(id(&tbl, tbl_ty.clone())),
-            idx: Box::new(id(&idxv, Type::ULong)),
+            idx: Box::new(idx_use),
             span: sp.clone(),
             ty: void_ptr.clone(),
         }),
@@ -1631,11 +1725,17 @@ fn lower_switch_to_jumptable(
             Some(_) => clab(i),
             None => deflab.clone(),
         };
+        // switch 绑定的 `break` 改写为 `goto end`，这样不必再套 `do { } while (0)`
+        // —— 那层伪循环会把 case 体内绑定到外层循环的 `continue` 误绑到 do-while
+        // 上（`for (...) { switch (s) { case 1: continue; } }`）。改写只碰本 switch
+        // 的 break，嵌套循环/switch 里的 break 由 helper 屏蔽。
+        let mut body_items = c.body.items.clone();
+        rewrite_swf_breaks(&mut body_items, &endlab);
         items.push(BlockItem::Stmt(Stmt::Label {
             name: labid(&name),
             stmt: Box::new(Stmt::Block {
                 b: Block {
-                    items: c.body.items.clone(),
+                    items: body_items,
                     span: c.span.clone(),
                 },
                 span: c.span.clone(),
@@ -1655,14 +1755,10 @@ fn lower_switch_to_jumptable(
         span: sp.clone(),
     }));
 
-    // 表与两个临时量必须在臂体之前；`break` 绑本 switch 的靠 `do { … } while (0)`
-    // 兜住（与 if-chain 那条路同一个处置，否则 `break` 会跳到外层循环去）。
-    let mut head = vec![
-        BlockItem::Decl(Decl::Var(Box::new(sel_decl))),
-        BlockItem::Decl(Decl::Var(Box::new(idx_decl))),
-        BlockItem::Stmt(check),
-        BlockItem::Stmt(dispatch),
-    ];
+    // 表与必要的临时量必须在臂体之前；case 内的 break 已在上面改写为 goto end。
+    let mut head = decls;
+    head.push(BlockItem::Stmt(check));
+    head.push(BlockItem::Stmt(dispatch));
     // 表必须递到**函数体顶层**，不能留在原块里：静态局部的 data blob 由语义阶段填的
     // `static_local_map` 预先登记（`pre_register_static_locals`），而本函数是优化阶段
     // 才造出这个声明的——嵌在循环体里时它拿不到登记，发射出来就是一句
@@ -1670,28 +1766,17 @@ fn lower_switch_to_jumptable(
     // 函数体顶层是 Lua `disptab` 每天在用的位置，那条通路是通的。
     *hoisted_table = Some(BlockItem::Decl(Decl::Var(Box::new(tbl_decl))));
     head.append(&mut items);
-    let mut body = Stmt::Block {
+    Some(Stmt::Block {
         b: Block {
             items: head,
             span: sp.clone(),
         },
         span: sp.clone(),
-    };
-    if cases.iter().any(|c| has_switch_bound_break(&c.body.items)) {
-        body = Stmt::Do {
-            body: Box::new(body),
-            cond: Expr::Int {
-                v: 0,
-                span: sp.clone(),
-                ty: Type::Int,
-            },
-            span: sp.clone(),
-        };
-    }
-    Some(body)
+    })
 }
 
-/// 入口：只在调用方已经确定本函数**不走 SSA 重建**（`unstructured`）时被叫到。
+/// 入口：非结构化函数在 build 前调用；结构化函数在 SSA 往返之后的模块 pass
+/// (`lower_switch_tables`) 调用，处理重建/退避/跳门路径留下的 `Stmt::Switch`。
 pub fn lower_switches_to_jumptable_in_func(f: &mut FuncDecl) -> bool {
     if !jumptable_enabled() {
         return false;

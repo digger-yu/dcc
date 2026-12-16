@@ -1515,6 +1515,41 @@ phi（全函数目标块仅 1 个 phi），`__dcc_dispatch_pred` 不是主因。
 **门禁**：`make test` **6252 passed / 0 failed**（6 既有 ignore）；`make opt-eq`
 **0 OPT-DIFF**；反汇编快照/g10 基线哈希同步更新。
 
+### 2.26 状态机/大 switch：稠密 switch 进 SSA + 循环内局部汇聚（2026-12-16）
+
+**根因**：`lower_switch_stmt` 把所有无 fallthrough 的 switch 都摊成 if-else 链，
+稠密状态机（128 臂）因此退化成 O(臂数) 比较链；即使保留 `Stmt::Switch`，结构化
+重建的 `rebuild_cycle` 也把 `SwitchTable` 头当普通块顺序展开，且分支重建在循环体内
+不找汇聚点，每条臂都把循环尾巴各复制一份。跳表改写则只给「非结构化」函数开，
+重建后的 `Stmt::Switch` 落不到跳表；`continue` 绑定外层的 switch 也会被拒收，
+`break` 只能靠 `do{}while(0)` 兜住，反过来误绑 `continue`。
+
+**落地**：
+
+- `ssa/structure.rs`：`switch_ssa_dense_kept` 判据（密度/类型/无 prelude/无区间/
+  无重复/无 fallthrough/无绑定 continue）把可忠实表达的稠密 switch 留在 AST 进
+  `SwitchTable`；`structured_reject` 放行这类 switch。跳表改写不再拒收含
+  `continue` 的 switch，switch 绑定的 `break` 改为 `goto end`（不套伪循环），且
+  简单局部 selector/min==0 时不再物化 `__swv`/`__swi` 两个栈槽临时量。
+- `ssa/rebuild.rs`：`rebuild_cycle` / `rebuild_bb` 支持循环头为 `SwitchTable`
+  （真正发射分派、按 `ipdom` 取公共续体只发一次、循环出口用专属标签，避免
+  `break` 误绑 switch）；`Terminator::Branch` 在循环体内也做 loop-local merge，
+  两条臂停在循环体内汇聚点后共享一份循环尾巴。
+- `opt.rs`：新增 `lower_switch_tables` 模块 pass，统一处理 SSA 重建/严格构建退避/
+  被其它门跳过路径留下的稠密 `Stmt::Switch`（PIC 仍保持比较链）；`fold_expr`
+  补上 `Cast` 递归，并做无符号 `x / 2^N`→`shr`、`x % 2^N`→`and` 的 AST 强度削减
+  （SSA `strength_reduction` 同步补 `Mod`），严格构建退避的 analysis-only 函数
+  也能吃到。
+
+**读数（同机）**：128 臂状态机循环夹具（dense switch + if/else/三元）`-O2`：
+`dcc` 从约 0.52 s 降到 0.26–0.29 s（gcc 约 0.19 s），跳表分派从 8 条（含两对
+栈槽写读）降到 6 条；`cmpsf-1` 反汇编快照减少 **1578 行**重复循环尾巴；
+SQLite 3.54.1 `-O2` 对象 2,419,584 B（较基线 2,524,992 B **−4.2%**），
+`--verify` 哈希仍为 `65386787 199446be…`。
+**门禁**：`cargo test --release` 全绿（4204 lib + 1929 integration 等）；
+`check_opt_equivalence.sh` **0 OPT-DIFF**；`check_fixtures.sh` 全过；
+`check_reproducible_output.sh` 14610 组合全部可复现。
+
 ### 已排除的方向（有实测证据，不要重走）
 
 - **扩寄存器池**（`DCC_EXT_POOL=r8,r9,rsi,rdi`）：静态指令 384 955 → 397 296/403 967，

@@ -997,6 +997,42 @@ fn switch_case_needs_break(items: &[BlockItem]) -> bool {
     }
 }
 
+/// 把属于**本层 while 循环**的 `Break` 改成 `goto label`（嵌套循环/switch 里的
+/// break 保持不动）。循环头是 `SwitchTable` 时，重建出的 case 体嵌在
+/// `Stmt::Switch` 里：C 的 `break` 会绑到 switch 只会跳出 switch 而不是 while，
+/// 导致退化成死循环；循环出口必须用 goto 绕开 switch 的 break 绑定。
+fn rewrite_loop_break_to_goto(items: &mut [BlockItem], label: &str) {
+    fn stmt(s: &mut Stmt, label: &str) {
+        match s {
+            Stmt::Break { span, .. } => {
+                *s = Stmt::Goto {
+                    target: crate::ast::Ident {
+                        name: label.to_string().into(),
+                        span: span.clone(),
+                    },
+                    span: span.clone(),
+                };
+            },
+            Stmt::If { then_, else_, .. } => {
+                stmt(then_, label);
+                if let Some(e) = else_ {
+                    stmt(e, label);
+                }
+            },
+            Stmt::Block { b, .. } => rewrite_loop_break_to_goto(&mut b.items, label),
+            Stmt::Label { stmt: inner, .. } => stmt(inner, label),
+            // 嵌套的循环/switch 自己拥有 break 绑定。
+            Stmt::While { .. } | Stmt::Do { .. } | Stmt::For { .. } | Stmt::Switch { .. } => {},
+            _ => {},
+        }
+    }
+    for it in items {
+        if let BlockItem::Stmt(s) = it {
+            stmt(s, label);
+        }
+    }
+}
+
 /// 在 SSA-CFG 区域模型下，把短路/三元 diamond 折叠成结构化条件赋值。
 ///
 /// `pre` 块已由调用方先发完普通指令，这里只负责 Branch 及其后两臂：
@@ -1441,8 +1477,12 @@ fn rebuild_bb(
             // 续体发射一次 —— 否则它会被内联进第一条路径, 另一条路径直接跳过
             // (见函数开头 `stop_at` 处的根因说明)。
             //
-            // 只在直线条带区做: 循环体内由 rebuild_cycle 自己处理收敛。
-            let join = if loop_ctx.is_none() {
+            // 循环体内也要找局部汇聚点（loop-local merge）：`for(){ if (c) A;
+            // else B; tail(); }` 的两条臂必须停在 `tail` 之前，If 之后只发一份
+            // 循环尾巴；旧行为只在直线条带区找 join，循环体内每条臂都把
+            // continue/exit 尾巴各复制一份。只接受仍在当前循环体内（不含循环头）
+            // 的汇聚点，跳循环外的出口仍由 `loop_exit_plan` / Break 管。
+            let join = {
                 let bj = branch_join(bb_name, t, f, func, cx.ipdom);
                 let raw = if bj.as_deref().is_some_and(|j| func.blocks.contains_key(j)) {
                     bj
@@ -1463,8 +1503,10 @@ fn rebuild_bb(
                 // 函数尾部返回 0)。折叠条件与 [`resolve_loop_exit_stub`] 完全同一套。
                 raw.filter(|j| func.blocks.contains_key(j.as_str()) && j.as_str() != bb_name)
                     .map(|j| fold_join(&j, func, stop_at))
-            } else {
-                None
+                    .filter(|j| match loop_ctx {
+                        Some((_, body_set)) => body_set.contains(j),
+                        None => true,
+                    })
             };
             // 停止点必须取「先遇到的那个」。本层给出的 `join` 不一定比外层 `stop_at`
             // 更近: 若外层停止点在上游 (`stop_at` 可达 `join`)，臂在到达 `join` 之前
@@ -2074,6 +2116,10 @@ fn rebuild_cycle(
                 LoopExitOwner::PureReturn | LoopExitOwner::InlineOnEdge
             )
     };
+    // 循环头直接是 `SwitchTable`（`while (1) { switch (s) { ... } }` 旋转后
+    // 的常态）：各 case 目标可能跳出循环，C 的 `break` 在 `switch` 内会绑到
+    // switch 自身，所以这类出口走循环后的专属标签。
+    let mut loop_break_label: Option<String> = None;
     if cond_expr.is_none() {
         for inst in &header_bb.insts {
             if is_pass_hint_inst(&inst.kind) {
@@ -2183,6 +2229,130 @@ fn rebuild_cycle(
                         span: func.span.clone(),
                     }));
                 }
+            } else if let Terminator::SwitchTable {
+                idx,
+                values,
+                targets,
+                default,
+            } = &header_bb.term
+            {
+                // SwitchTable 作为循环头：必须真的发射分派，而不是把各目标
+                // 顺序展开（旧行为会丢掉 selector 选择，所有 case 依次落入）。
+                let idx_e = resolve_operand(idx, cx.env, subst, func);
+                let lctx = Some((header, &body_bbs_set));
+                // 分派后的公共续体（循环体内 switch 尾/步进块）：各 case 路径在
+                // 这里收尾并 break 出 switch，续体在 switch 之后只发一次。否则每个
+                // case 都会把循环尾巴整段内联一份（128 臂状态机 ≈ 256 份尾巴）。
+                let switch_join: Option<String> = cx.ipdom.get(header).cloned().filter(|j| {
+                    j != header
+                        && func.blocks.contains_key(j.as_str())
+                        && (j == header || body_bbs_set.contains(j))
+                });
+                let break_lbl = loop_break_label
+                    .get_or_insert_with(|| {
+                        let mut s = String::from("__dcc_lbreak_");
+                        for ch in header.chars() {
+                            if ch.is_ascii_alphanumeric() || ch == '_' {
+                                s.push(ch);
+                            } else {
+                                s.push('_');
+                            }
+                        }
+                        s
+                    })
+                    .clone();
+                let emit_switch_target =
+                    |target: &str, cx: &mut RebuildCtx<'_>, items: &mut Vec<BlockItem>| {
+                        emit_phi_copies(func, subst, cx.env, header, target, items);
+                        let in_loop = target == header || body_bbs_set.contains(target);
+                        let owner = if in_loop {
+                            None
+                        } else {
+                            Some(loop_exit_owner(target, func, header, &body_bbs_set, doms))
+                        };
+                        if in_loop
+                            || matches!(
+                                owner,
+                                Some(LoopExitOwner::PureReturn | LoopExitOwner::InlineOnEdge)
+                            )
+                        {
+                            let mut case_env = cx.env.clone();
+                            let mut case_visited = cx.visited.clone();
+                            rebuild_bb(
+                                target,
+                                &mut RebuildCtx {
+                                    func,
+                                    doms,
+                                    ipdom: cx.ipdom,
+                                    subst,
+                                    visited: &mut case_visited,
+                                    env: &mut case_env,
+                                    hard_stop: switch_join.clone().or_else(|| cx.hard_stop.clone()),
+                                },
+                                items,
+                                lctx,
+                                None,
+                            );
+                        } else {
+                            items.push(BlockItem::Stmt(Stmt::Goto {
+                                target: crate::ast::Ident {
+                                    name: break_lbl.clone().into(),
+                                    span: func.span.clone(),
+                                },
+                                span: func.span.clone(),
+                            }));
+                        }
+                        // rebuild_bb 在 case 路径里为「跳出外层 while」发的 Break
+                        // 会绑到 switch 上，先改写成循环出口 goto；随后补的
+                        // `Break` 才是「跳出 switch、走公共续体」的 switch break。
+                        rewrite_loop_break_to_goto(items, &break_lbl);
+                        if switch_case_needs_break(items) {
+                            items.push(BlockItem::Stmt(Stmt::Break {
+                                span: func.span.clone(),
+                            }));
+                        }
+                    };
+                let mut cases: Vec<Case> = Vec::new();
+                for (v, target) in values.iter().zip(targets.iter()) {
+                    let mut items = Vec::new();
+                    emit_switch_target(target, cx, &mut items);
+                    cases.push(Case {
+                        val: Some(Expr::Int {
+                            v: *v,
+                            span: func.span.clone(),
+                            ty: Type::Int,
+                        }),
+                        range_end: None,
+                        body: Block {
+                            items,
+                            span: func.span.clone(),
+                        },
+                        span: func.span.clone(),
+                    });
+                }
+                let mut def_items = Vec::new();
+                emit_switch_target(default, cx, &mut def_items);
+                cases.push(Case {
+                    val: None,
+                    range_end: None,
+                    body: Block {
+                        items: def_items,
+                        span: func.span.clone(),
+                    },
+                    span: func.span.clone(),
+                });
+                body_items.push(BlockItem::Stmt(Stmt::Switch {
+                    expr: idx_e,
+                    cases,
+                    prelude: vec![],
+                    span: func.span.clone(),
+                }));
+                if let Some(j) = switch_join {
+                    if Some(j.as_str()) != stop_at {
+                        rebuild_bb(&j, cx, &mut body_items, lctx, stop_at);
+                    }
+                }
+                branched_from_header = true;
             }
         }
     }
@@ -2223,6 +2393,22 @@ fn rebuild_cycle(
         }),
         span: func.span.clone(),
     }));
+    if let Some(lbl) = loop_break_label {
+        out.push(BlockItem::Stmt(Stmt::Label {
+            name: crate::ast::Ident {
+                name: lbl.into(),
+                span: func.span.clone(),
+            },
+            stmt: Box::new(Stmt::Block {
+                b: Block {
+                    items: Vec::new(),
+                    span: func.span.clone(),
+                },
+                span: func.span.clone(),
+            }),
+            span: func.span.clone(),
+        }));
+    }
     // Continue from exit block (回到外层循环上下文, 顶层调用时 outer_ctx 为 None)
     if loop_dbg_enabled() {
         eprintln!(

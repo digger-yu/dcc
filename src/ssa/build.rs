@@ -75,10 +75,12 @@ fn analysis_phis_enabled() -> bool {
 /// `DCC_IF_COND_CFG`：严格通道第一次构建因「`&&`/`||`/`?:` 右操作数带副作用或
 /// 可陷获」bail 时，**只对这些函数**重试一次：把这些操作数降成显式控制流。
 ///
-/// 默认关：完整重试（含循环函数）在 SQLite 上码尺寸 +62%、speedtest +7%，
-/// 根因是 `rebuild_cycle` 按路径展开循环体；只对无循环函数重试仍有 +4~6%。
-/// 详细读数与仍缺的「循环内多块条件不展开」重建能力见
-/// `docs/dcc-sqlite-build-verify-report.md` 的 2026-12-12 续篇。
+/// 默认关：全部函数重试在 SQLite 上码尺寸仍明显上涨（每处短路产生独立的
+/// `__dcc_sc*` 结果局部，且编译时间约翻倍）；只对无循环函数重试也曾在旧重建上
+/// 回退 4~6%。循环内多块条件已由重建侧的 loop-local merge（`rebuild_bb` 在
+/// 循环体内也找汇聚点，`cmpsf-1` 快照删掉 1578 行重复尾巴）支持，实测条件重试
+/// 在状态机夹具上正确且尺寸受控（调用 `DCC_IF_COND_CFG=1 DCC_IF_COND_LOOPS=1`
+/// 可显式打开）；但默认档仍保持关闭，等临时量收缩/整机读数通过后再开。
 fn if_cond_cfg_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -3201,10 +3203,7 @@ impl Builder {
         let mut targets: Vec<String> = Vec::new();
         for c in &normal_cases {
             let val = c.val.as_ref().unwrap();
-            let iv = match val {
-                Expr::Int { v, .. } => *v,
-                _ => 0,
-            };
+            let iv = crate::const_eval::eval(val).unwrap_or(0);
             values.push(iv);
             let case_bb = self.func.unique_bb(&format!("sw.case.{}", iv));
             targets.push(case_bb);
@@ -3455,9 +3454,10 @@ fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> 
             .ok()
             .map(|v| v.split(',').map(str::trim).any(|n| f.name.name == n))
             .unwrap_or(true);
-        // 含循环的函数不做完整重建：`rebuild_cycle` 按路径展开，会把短路 CFG 的
-        // 下游复制成指数份（SQLite `sqlite3.o` 2.61 → 4.17 MB，speedtest +5%）。
-        // 它们改走 `run_ssa_passes` 的 analysis-only 家回填。
+        // 含循环的函数默认不做完整重建：循环内多块条件现在由 loop-local merge
+        // 合并（不再把尾巴按路径复制指数份），但每个短路区域仍会物化独立结果
+        // 局部，SQLite 整 TU 的尺寸/编译时间代价尚未过门；显式实验档才放行，
+        // 默认走 `run_ssa_passes` 的 analysis-only 家回填。
         let loops = f
             .body
             .as_ref()

@@ -490,20 +490,20 @@ pub fn strength_reduction(func: &mut Function) -> bool {
             }
             if let InstKind::Bin { op, l, r } = &mut inst.kind {
                 if let Some(n) = const_pow2(r) {
-                    let new_op = match op {
-                        BinOp::Mul => Some(BinOp::Shl),
-                        BinOp::Div => {
-                            // 仅当左侧操作数可确认为无符号类型时才转换
-                            if operand_is_unsigned(l, &ty_map) {
-                                Some(BinOp::Shr)
-                            } else {
-                                None
-                            }
+                    let unsigned = operand_is_unsigned(l, &ty_map);
+                    let rewrite = match op {
+                        BinOp::Mul => Some((BinOp::Shl, n as i128)),
+                        BinOp::Div if unsigned => Some((BinOp::Shr, n as i128)),
+                        // 无符号 `x % 2^N` == `x & (2^N - 1)`（与 Div 同样的
+                        // 无符号前提；有符号取模向零取整，不能这样折）。
+                        BinOp::Mod if unsigned => {
+                            let mask = (1i128 << n) - 1;
+                            Some((BinOp::And, mask))
                         },
                         _ => None,
                     };
-                    if let Some(no) = new_op {
-                        *r = Operand::Int(n as i128);
+                    if let Some((no, new_r)) = rewrite {
+                        *r = Operand::Int(new_r);
                         *op = no;
                         changed = true;
                     }
