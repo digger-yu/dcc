@@ -780,12 +780,6 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
             )
         })
         .collect();
-    let recompute =
-        |remaining: &BTreeSet<Reg>, r: Reg, adj: &HashMap<Reg, BTreeSet<Reg>>| -> usize {
-            adj.get(&r)
-                .map(|s| s.iter().filter(|n| remaining.contains(n)).count())
-                .unwrap_or(0)
-        };
     while remaining.iter().any(|r| matches!(r, Reg::Virt(_))) {
         let mut low: Option<Reg> = None;
         for &r in &remaining {
@@ -797,8 +791,7 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
             } else {
                 k_gp
             };
-            let deg = recompute(&remaining, r, &graph.adj);
-            degrees.insert(r, deg);
+            let deg = degrees.get(&r).copied().unwrap_or(0);
             if deg < k {
                 low = Some(r);
                 break;
@@ -814,7 +807,7 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
                 if r.is_phys() {
                     continue;
                 }
-                let deg = recompute(&remaining, r, &graph.adj).max(1) as f64;
+                let deg = degrees.get(&r).copied().unwrap_or(0).max(1) as f64;
                 let cost = rep_cost.get(&r).copied().unwrap_or(1.0);
                 let score = cost / deg;
                 let better = match best {
@@ -831,10 +824,16 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
             r
         };
         remaining.remove(&pick);
+        // Degrees are maintained incrementally: removing `pick` lowers every
+        // still-remaining neighbour by exactly one edge.  Re-scanning the whole
+        // adjacency set of a high-degree node on every step made the simplify
+        // loop quadratic on functions with many parameters (100k-param perf
+        // fixture: a star graph around the first parameter).
         for &n in graph.adj.get(&pick).into_iter().flatten() {
             if remaining.contains(&n) {
-                let d = recompute(&remaining, n, &graph.adj);
-                degrees.insert(n, d);
+                if let Some(d) = degrees.get_mut(&n) {
+                    *d = d.saturating_sub(1);
+                }
             }
         }
     }
