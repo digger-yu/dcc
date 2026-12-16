@@ -1726,10 +1726,21 @@ impl Codegen {
                         self.mov(dst, 0); // dst = 商
                     }
                 }
+                // 条件直生分支要跨过下面这条 pop 才返回：`pop %rcx` 本身不改 CPU
+                // flags，但 `emit_bytes` 会无条件清掉 `last_cmp` 元数据。旧写法在
+                // pop 之后才查 `last_cmp`，比较结果（cmp 的位）就被当成没交付 ⇒
+                // 退回 `emit_truth_flags` 去 test 左操作数本身
+                // （`i==k-1?0:2` 变成按 `i==0` 选支，SQLite balance_nonroot 因此
+                // 多分一页）。先把条件码留在局部，pop 完再放回去。
+                let pending_cc = if hand_off { self.last_cmp } else { None };
                 // 归还借来的 %rcx：窗口里只有取数、缩放、算术与 idiv，没有 call。
                 // 后面的截断/位域掩码块只碰 dst（及其自反扩展），不再需要右操作数。
                 if rhs_in_rcx {
                     self.pop(1);
+                }
+                if let Some(cc) = pending_cc {
+                    self.last_cmp = Some(cc);
+                    return;
                 }
                 // 条件直生分支：flags 已经交给分支发射点，值不必材料化。
                 // 下面的 32 位截断与位域掩码都会 emit —— 那会把 flags 清掉而 dst 里

@@ -4351,3 +4351,32 @@ fn physreg_home_collision_is_revoked_before_delivery() {
         );
     }
 }
+
+/// rhs-in-rcx 比较直生必须把 `last_cmp` 跨过归还 `%rcx` 的 `pop` 保留下来。
+///
+/// 根因：条件表达式 `i==k-1?0:2` 在帧槽路径里借 `%rcx` 装右操作数；比较臂只发
+/// `cmp` 把条件码记进 `last_cmp`，但 `pop %rcx` 经 `emit_bytes` 清掉了该元数据，
+/// 外层比较退回 `emit_truth_flags` 去测左操作数本身，`i==k-1` 因此被当成 `i==0`。
+/// SQLite `balance_nonroot` 的同形状多分一页就是这条。
+#[test]
+#[cfg(unix)]
+fn conditional_rhs_rcx_preserves_comparison_flags() {
+    let src = include_str!("../fixtures/opt/conditional_rhs_rcx_flags.c");
+    for level in ["-O0", "-O1", "-O2", "-O3"] {
+        let out = run_compile_and_run_flags("conditional-rhs-rcx", src, &[level]);
+        let (compile, exe) = out;
+        assert!(
+            compile.status.success(),
+            "compile {level}: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let (rc, stdout, _) = run_exe_bounded(&exe);
+        let stdout = String::from_utf8_lossy(&stdout);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "{level}: conditional rhs rcx run failed:\n{stdout}");
+        assert!(
+            stdout.contains("conditional_rhs_rcx_flags: 959 687 685 7 13 19"),
+            "{level}: comparison flags lost across pop:\n{stdout}"
+        );
+    }
+}
