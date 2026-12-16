@@ -1,7 +1,7 @@
 # dcc: SQLite verification
 
 **Gate 1 (correctness) PASS; gate 2 (per-file) FAIL (2 issues — the same six
-pre-existing diffs at `-O0` and at `-O2`).**
+pre-existing diffs at `-O0` and at `-O2`, last per-file snapshot 2026-12-13).**
 The `-O2` crash family that used to make gate 1 red is **fixed**
 (2026-12-13): the SSA physical-register-home allocator handed one register
 number to two live locals, so 12 test files died with SIGSEGV and three more
@@ -9,15 +9,15 @@ number to two live locals, so 12 test files died with SIGSEGV and three more
 **regression introduced by `f20264b8`** (address-escape scoping), bisected on
 2026-12-13 and fixed by a second live-range criterion on the rebuilt AST.
 Host: Linux x86-64, 8 cores, gcc 13.3.0.
-Latest gate: dcc `-O0` and `-O2`, built from this tree (parent `b5fb9d60`),
-`sha256 9fe514242ab21f6a8d37ad69e3746b599f2d4112aec24bae1f99e30a5b859155`.
+Latest gate re-run 2026-12-16: dcc `33484dcb` (compiler code `29b4bb59`),
+`sha256 a57b1e00bef00cd3822821bb85cd1c586c9101cc9ae10ca9b95ae4be8e7efba3`.
 
 Two gates, two verdicts:
 
 | gate | verdict |
 |---|---|
-| `scripts/check_sqlite_verify.sh` (`-O0` and `-O2`) | `RESULT: PASS` — the speedtest1 content hash, all six result families, rtree/json/star and `select1`…`select5` are byte-identical to gcc at both levels; `test/wal3` (which used to SIGSEGV) runs to completion with 490 tests and 0 errors |
-| `scripts/check_sqlite_suite.sh` (per-file, `-O0` and `-O2`) | `RESULT: FAIL (2 issue(s))` — the **same six** diffs at `-O0` and at `-O2` (was: six at `-O0`, nine at `-O2`, plus 12 files that crashed at `-O2`) |
+| `scripts/check_sqlite_verify.sh` (`-O0` and `-O2`, re-run 2026-12-16) | `RESULT: PASS` — the speedtest1 content hash, all six result families, rtree/json/star and `select1`…`select5` are byte-identical to gcc at both levels; `test/wal3` (which used to SIGSEGV) runs to completion with 490 tests and 0 errors |
+| `scripts/check_sqlite_suite.sh` (per-file, `-O0` and `-O2`; latest snapshot 2026-12-13) | `RESULT: FAIL (2 issue(s))` — the **same six** diffs at `-O0` and at `-O2` (was: six at `-O0`, nine at `-O2`, plus 12 files that crashed at `-O2`); not re-run on 2026-12-16 |
 
 The six remaining failures are **not** new: the baseline binary (the same tree
 at commit `4530d12b`, i.e. without the SSA fix `486cd49f`) fails the identical
@@ -40,33 +40,90 @@ gate stays red until they are.
 
 SQLite 3.54.1, `speedtest1 --verify --testset main,cte,orm,fp --memdb :memory:`,
 median of 5 interleaved rounds, both compilers rebuilt from clean at every
-level (`scripts/bench_sqlite.sh`). `1.00×` would be parity.
+level (`scripts/bench_sqlite.sh`, re-run 2026-12-16 at `33484dcb`).
+`1.00×` would be parity.
 
 | level | gcc | dcc | dcc / gcc |
 |---|---:|---:|---:|
-| `-O0` | 8144 ms | 11738 ms | 1.44× |
-| `-O1` | 4637 ms | 9048 ms | 1.95× |
-| `-O2` | 3968 ms | 8958 ms | 2.26× |
-| `-O3` | 3963 ms | 9010 ms | 2.27× |
+| `-O0` | 8346 ms | 10942 ms | 1.31× |
+| `-O1` | 4774 ms | 7926 ms | 1.66× |
+| `-O2` | 4123 ms | 7585 ms | 1.84× |
+| `-O3` | 4051 ms | 7627 ms | 1.88× |
 
-- gcc gains most at `-O0` → `-O1` (8144 → 4637 ms, −43%), another 14% at
-  `-O2`, then flattens (`-O3` 3963 ms).
-- dcc gains at `-O0` → `-O1` (11738 → 9048 ms, −23%), 1% at `-O2`, and
-  nothing at `-O3`.
-- So the gap is narrowest at `-O0` (1.44×) and settles at 2.26–2.27× from
-  `-O2` on. Quote `-O2`: **2.26× gcc**.
+- gcc gains most at `-O0` → `-O1` (8346 → 4774 ms, −43%), another 14% at
+  `-O2`, then flattens (`-O3` 4051 ms).
+- dcc gains at `-O0` → `-O1` (10942 → 7926 ms, −28%), another ~4% at
+  `-O2`, and is flat at `-O3` (7627 ms).
+- So the gap is narrowest at `-O0` (1.31×) and settles at 1.84–1.88× from
+  `-O2` on. Quote `-O2`: **1.84× gcc**.
 - All eight builds produce the same verification hash
   `65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`.
 
 Measurement recipe and caveats: "Performance: measurement detail" below.
 
+## 2026-12-16: current HEAD re-measurement
+
+Current compiler: `33484dcb` (compiler code `29b4bb59`),
+`sha256 a57b1e00bef00cd3822821bb85cd1c586c9101cc9ae10ca9b95ae4be8e7efba3`,
+gcc 13.3.0, source `/root/sqlite-src-3540100` (SQLite 3.54.1), host
+Linux x86-64, 8 cores. Full benchmark output is in the run log
+`bench_sqlite.sh` (`COMPILE_ROUNDS=3 RUN_ROUNDS=5`).
+
+### Runtime and correctness
+
+`speedtest1 --verify` median of 5 interleaved rounds, ms:
+
+| level | gcc | dcc | dcc / gcc |
+|---|---:|---:|---:|
+| `-O0` | 8346 | 10942 | 1.31× |
+| `-O1` | 4774 | 7926 | 1.66× |
+| `-O2` | 4123 | 7585 | 1.84× |
+| `-O3` | 4051 | 7627 | 1.88× |
+
+All eight binaries (gcc/dcc × O0..O3) produce
+`Verification Hash: 65386787 199446be4f62d73f91240c50190f13d92702ca1a3a208e39`.
+Compared with the 2026-12-13 current-HEAD table above, `-O2` drops from
+8654 to 7585 ms and `-O3` from 8755 to 7627 ms; the dcc/gcc ratio improves
+from 2.15× to **1.84×** at `-O2`.
+
+### Compile time and peak RSS
+
+`sqlite3.c + shell.c` single-command build (`bench_sqlite.sh` compile
+phase, median of 3 interleaved rounds, one clean build per sample):
+
+| level | gcc ms | dcc ms | dcc/gcc speed | gcc peak RSS | dcc peak RSS |
+|---|---:|---:|---:|---:|---:|
+| `-O0` | 3477 | **2841** | 1.22× faster | 286784 KB | 377980 KB |
+| `-O1` | 10274 | **6457** | 1.59× faster | 348020 KB | 446224 KB |
+| `-O2` | 21472 | **11976** | 1.79× faster | 374336 KB | 493812 KB |
+| `-O3` | 28346 | **12020** | 2.36× faster | 372612 KB | 497392 KB |
+
+The separate four-level compile gate (`scripts/check_sqlite_compile_perf.sh`,
+median of 3 rounds, `sqlite3.c` alone) passed at the same compiler commit:
+dcc O0/O1/O2/O3 = **2355 / 5399 / 9337 / 9376 ms**, all within the gate
+limits.
+
+### Correctness gate re-run
+
+`scripts/check_sqlite_verify.sh` with freshly built `testfixture` objects
+(`LEVELS="0 2"`, current dcc SHA before/after unchanged): **`RESULT: PASS`**.
+- `select1.test`…`select5.test` result lines are byte-identical to gcc at
+  `-O0` and `-O2`; all report 0 errors.
+- Family samples (`mmap1/2/3`, `wal2/3/9`, `where2/3`, `join`, `join5`,
+  `index`, `index2`, `session1/3`) are line-identical to gcc at `-O0` and
+  `-O2`, 0 errors.
+- `speedtest1 --verify` hash equals gcc at `-O0` and `-O2`.
+- `rtree`, `json`, `star` step sequences and `.dump` content hashes match
+  gcc at both levels, with `PRAGMA integrity_check = ok`.
+
 ## 2026-12-13: current HEAD vs the recorded baseline — faster at every level
 
-The table above is the **2026-12-10** baseline (dcc `9778e4c1…`, commit
-`5fdc69e9`). This section re-measures against it with the same workload,
+The 2026-12-13 comparison used the **2026-12-10** baseline (dcc `9778e4c1…`,
+commit `5fdc69e9`). This section re-measures against it with the same workload,
 same source tree, and **both dcc binaries built and interleaved in one
 session** so the comparison is not cross-session (the ±5% drift caveat
-below does not apply to the deltas here).
+below does not apply to the deltas here). The current top table is the
+separate 2026-12-16 run above.
 
 - current dcc: commit `f2112b2a`, `sha256 52c72d5bbb1d546352f7d3bd04794ec99465cf11a78e99ae6399b26461891018`
 - baseline dcc rebuilt from `5fdc69e9`: `sha256 cb2c135dd864e0986803a9601a0fc1ecfa5c201f83e4a6b9863532522e3d1c7b`
@@ -598,7 +655,7 @@ would still miscompile. The diagnostic column `ast_conflict=` in the
 reads **1** (`vdbeSorterMapFile` — the function that was crashing), so the
 guard fires rarely and only where it should.
 
-## Latest: SQLite 3.54.1, per-file
+## Per-file suite: SQLite 3.54.1 (latest per-file snapshot, 2026-12-13)
 
 Source: `/root/sqlite-src-3540100`.
 Each test file runs in its own process with a fresh `testdir/`; criterion is
@@ -703,9 +760,13 @@ The table at the top of this report is from SQLite 3.54.1 amalgamation +
 `test/speedtest1.c` from the same tree,
 `speedtest1 --verify --testset main,cte,orm,fp --memdb :memory:`,
 median of 5 interleaved rounds (one execution per sample), clean builds,
-gcc 13.3.0 (`scripts/bench_sqlite.sh`). Measured 2026-12-10 with dcc
+gcc 13.3.0 (`scripts/bench_sqlite.sh`). The current table was measured
+2026-12-16 with dcc
+`a57b1e00bef00cd3822821bb85cd1c586c9101cc9ae10ca9b95ae4be8e7efba3`
+(commit `33484dcb`), source tree `/root/sqlite-src-3540100`. The
+historical 2026-12-10 baseline used
 `9778e4c15f98cfb0caeb8138df569e2114ea1f73bb7282bcac14bb670666be79`
-(commit `5fdc69e9`), source tree `/root/sqlite-src-3540100`.
+(commit `5fdc69e9`) and is preserved in the 2026-12-13 section above.
 
 > **Comparability caveat.** These are separate sessions on a shared box.
 > Absolute milliseconds drift by up to ±5% between sessions with
