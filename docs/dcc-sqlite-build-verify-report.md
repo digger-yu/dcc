@@ -1813,3 +1813,19 @@ and gate results are in `docs/dcc-codegen-quality-gap.md` §2.27.
    4 shared) passes at `-O0..-O3` and matches gcc; `testfixture` rebuild
    keeps `temptable2` 257/257 and `walckptnoop` 12/12 with 0 errors;
    `check_opt_equivalence.sh` reports 0 OPT-DIFF over 619 fixtures.
+
+5. **P3 chained offset folding**: `fold_addr_add_into_load`,
+   `fold_typed_self_load` and `fold_lea_self_load` now accept self-loads that
+   already carry a displacement and add the incoming offset with an i32
+   overflow check. The emit entry chains all four fold rules in a loop so
+   each rollback (restoring `peep_last`) feeds the next rule:
+   `mov base,tmp; add $A; add $B; mov (%tmp),tmp` and
+   `lea A(%base),tmp; add $B,tmp; mov (%tmp),tmp` collapse to one displaced
+   load. New fixture `member_offset_chain_fold.c` passes at `-O0..-O3` with
+   the gcc-matching output `825502172 sink=9264`. `sqlite3.o` drops from
+   2,387,864 to **2,375,064 B** (−12,800 B; cumulative −44,520 B / −1.84%
+   vs the P4 baseline) and static insns from 350,802 to **348,269**
+   (−2,533; cumulative −5,228 / −1.48%), verify hash unchanged and equal to
+   gcc; `testfixture` rebuild keeps `temptable2` 257/257 and `walckptnoop`
+   12/12 at 0 errors; `check_opt_equivalence.sh` 0 OPT-DIFF,
+   `check_fixtures.sh` passes.

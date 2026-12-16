@@ -4382,6 +4382,31 @@ fn switch_fallthrough_homes_preserve_values() {
     }
 }
 
+/// 成员访问的偏移链折叠必须保持值等价：`add A; add B; mov (%tmp),tmp` 与
+/// `mov base,tmp; add A,tmp; mov disp(tmp),tmp` 都逐层并成一条带位移装载。
+#[test]
+#[cfg(unix)]
+fn member_offset_chain_fold_preserves_values() {
+    let src = include_str!("../fixtures/opt/member_offset_chain_fold.c");
+    for level in ["-O0", "-O1", "-O2", "-O3"] {
+        let out = run_compile_and_run_flags("member-offset-chain-fold", src, &[level]);
+        let (compile, exe) = out;
+        assert!(
+            compile.status.success(),
+            "compile {level}: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let (rc, stdout, _) = run_exe_bounded(&exe);
+        let stdout = String::from_utf8_lossy(&stdout);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "{level}: member offset fold run failed:\n{stdout}");
+        assert!(
+            stdout.contains("member_offset_chain_fold: 825502172 sink=9264"),
+            "{level}: member offset fold changed value:\n{stdout}"
+        );
+    }
+}
+
 /// rhs-in-rcx 比较直生必须把 `last_cmp` 跨过归还 `%rcx` 的 `pop` 保留下来。
 ///
 /// 根因：条件表达式 `i==k-1?0:2` 在帧槽路径里借 `%rcx` 装右操作数；比较臂只发

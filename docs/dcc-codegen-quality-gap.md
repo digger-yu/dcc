@@ -1645,6 +1645,34 @@ SQLite 3.54.1 `sqlite3.c -O2`（`-DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_MATH_FUNC
 `check_opt_equivalence.sh` 619 个夹具 **0 OPT-DIFF**、`check_fixtures.sh` 全过、
 重编 `testfixture` 的 `temptable2`（257/257）与 `walckptnoop`（12/12）保持 0 errors。
 
+### 2.29 P3 链式收口：成员偏移多段合并与已有位移自反装载（2026-12-16）
+
+**问题**：成员访问（`db->lookaside.pInit` 这种嵌套点号链）在发射层留下
+`mov %base,%tmp; add $A,%tmp; add $B,%tmp; mov (%tmp),%tmp` 的形状，P3 只合并了
+第一段：
+
+1. `fold_addr_add_into_load` / `fold_typed_self_load` 对自反装载要求 `disp == 0`；
+   `add $416; mov 32(%rdi),%rdi` 直接拒折。
+2. 发射入口串行调用各折叠规则，但只在 `fold_holder.is_none()` 时试下一条。
+   `add $B` 被折进装载后 `peep_last` 已退回更早的 `add $A`/`lea`，链却没继续，
+   于是 `lea A(%base),%tmp; add $B,%tmp; mov (%tmp),%tmp` 停在“一条 lea + 一条
+   带位移装载”，没有并成 `mov A+B(%base),%tmp`。
+
+**修法**：`fold_typed_self_load` 与 raw 装载路径都接受已有位移，与 `add` 的立即数
+按 i32 `checked_add` 合并（溢出放弃）；`fold_lea_self_load` 同样合并两段位移；发射
+入口把四类折叠放进循环，每轮吃当前形态、回撤前置指令并把 `peep_last` 退到更早，
+直到无可折。`DCC_ADDR_FOLD=0` / `DCC_MOV_ADD_LEA=0` 仍是各自回退臂。回归夹具
+`tests/fixtures/opt/member_offset_chain_fold.c` 覆盖两段 `add`、`mov+add→lea` 后
+折装载与直接单段 `add`，`-O0..-O3` 输出 `825502172 sink=9264` 与 gcc 一致，已加入
+`tests/integration/opt.rs`。反汇编快照 `struct_passing`（`sum_pair` 的第二个字段
+直接 `mov -0x10(%r13),%r8`）与 G10 `stmt_expr.c` 文本哈希随之更新，差异已逐条核对为
+`lea+自反装载` 合并。
+
+**SQLite 实测**：`sqlite3.c -O2` 对象自 P0 的 2,387,864 B 降到 **2,375,064 B**
+（−12,800 B；相对 P4 基线 2,419,584 B 累计 **−44,520 B / −1.84%**），静态指令
+350,802 → **348,269**（−2,533；相对 P4 基线 353,497 累计 **−5,228 / −1.48%**）。
+`speedtest1 --verify` 哈希不变且与 gcc 相同。
+
 ### 已排除的方向（有实测证据，不要重走）
 
 - **扩寄存器池**（`DCC_EXT_POOL=r8,r9,rsi,rdi`）：静态指令 384 955 → 397 296/403 967，

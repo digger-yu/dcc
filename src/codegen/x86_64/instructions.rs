@@ -723,23 +723,28 @@ impl Codegen {
         let X86_64Opcode::Raw { bytes, .. } = &insn.op else {
             return None;
         };
-        let (reg, base, modrm_pos) = Self::decode_self_load(bytes)?;
+        let (reg, base, modrm_pos, old_disp) = Self::decode_self_load(bytes)?;
         if reg != dst || base != dst {
             return None;
         }
-        // 位移必须落在 i32（`add` 的 imm 本来就是 i32，这里只是把不变量写明）。
+        // 位移必须落在 i32（`add` 的 imm 本来就是 i32，这里只是把不变量写明）；
+        // 装载自带位移时两段相加同样按 i32 检查。
         if imm < i32::MIN as i64 || imm > i32::MAX as i64 {
+            return None;
+        }
+        let new_disp = old_disp.checked_add(imm)?;
+        if new_disp < i32::MIN as i64 || new_disp > i32::MAX as i64 {
             return None;
         }
         let gas = insn.gas_text.as_deref()?;
         let base_name = GAS_REG64[(base & 15) as usize];
-        let old_mem = format!("({base_name})");
+        let old_mem = gas_mem_disp(base, old_disp);
         if gas.matches(&old_mem).count() != 1 {
             return None;
         }
-        let new_gas = gas.replacen(&old_mem, &gas_mem_disp(base, imm), 1);
+        let new_gas = gas.replacen(&old_mem, &gas_mem_disp(base, new_disp), 1);
         let mut out = bytes[..modrm_pos].to_vec();
-        let (modrm, disp_bytes) = gas_modrm_disp_bytes(reg & 7, base, imm);
+        let (modrm, disp_bytes) = gas_modrm_disp_bytes(reg & 7, base, new_disp);
         out.push(modrm);
         out.extend_from_slice(&disp_bytes);
         // 回撤那条 `add`：字节、记录、（-S 的唯一真源）、窥孔窗口。
@@ -911,9 +916,10 @@ impl Codegen {
         Some(out)
     }
 
-    /// `lea disp(%base), %dst` + 自反装载 `mov (%dst), %dst`（或 `movsxd/movzx` 到
-    /// 同一目的）⇒ `mov disp(%base), %dst`：把 [`Self::fold_mov_add_to_lea`] 产生的
-    /// 基址计算直接折进装载位移，避免提前折成 `lea` 后少掉原先三条合一的收益。
+    /// `lea disp(%base), %dst` + 自反装载 `mov off(%dst), %dst`（或
+    /// `movsxd/movzx` 到同一目的）⇒ `mov (disp+off)(%base), %dst`（i32 溢出则不折）：
+    /// 把 [`Self::fold_mov_add_to_lea`] 产生的基址计算直接折进装载位移，并把成员链
+    /// 上原有的第二段位移一起并进去，避免提前折成 `lea` 后少掉原先三条合一的收益。
     fn fold_lea_self_load(&mut self, insn: &Insn) -> Option<Insn> {
         use crate::codegen::shared::asm_operand::Width;
         use crate::codegen::x86_64::opcode::{Operand as O, X86_64Opcode};
@@ -939,13 +945,15 @@ impl Codegen {
                 src: O::Mem(m),
             } if *d == dst
                 && matches!(width, Width::B32 | Width::B64)
-                && m.disp == 0
                 && m.base == Some(dst)
                 && m.index.is_none()
                 && m.seg.is_none() =>
             {
+                // 装载自己还能带位移（`lea disp(%base),%rX; mov off(%rX),%rX`）；
+                // 两段位移按 i32 检查溢出后相加，等价于先算 base+disp 再算 off。
+                let nd = disp.checked_add(m.disp)?;
                 m.base = Some(base);
-                m.disp = disp;
+                m.disp = nd;
                 true
             },
             X86_64Opcode::MovExt {
@@ -956,13 +964,13 @@ impl Codegen {
                 ..
             } if *d == dst
                 && matches!(to, Width::B32 | Width::B64)
-                && m.disp == 0
                 && m.base == Some(dst)
                 && m.index.is_none()
                 && m.seg.is_none() =>
             {
+                let nd = disp.checked_add(m.disp)?;
                 m.base = Some(base);
-                m.disp = disp;
+                m.disp = nd;
                 true
             },
             _ => false,
@@ -971,12 +979,15 @@ impl Codegen {
             let X86_64Opcode::Raw { bytes, .. } = &insn.op else {
                 return None;
             };
-            // 手写字节装载：只收 `mov/movsxd/movzx` 自反、无前缀/SIB、mod=00 形态。
-            // 新基址是 rsp/r12 时按 SIB 重编码（与 `raw_load_rebase` 同口径）。
-            let (reg, old_base, modrm_pos) = Self::decode_self_load(bytes)?;
+            // 手写字节装载：只收 `mov/movsxd/movzx` 自反、无前缀/SIB 形态（可带
+            // disp8/disp32）。新基址是 rsp/r12 时按 SIB 重编码（与
+            // `raw_load_rebase` 同口径）；两段位移相加溢出 i32 就不折。
+            let (reg, old_base, modrm_pos, old_disp) = Self::decode_self_load(bytes)?;
             if reg != dst || old_base != dst {
                 return None;
             }
+            let old_disp_i32 = i32::try_from(old_disp).ok()?;
+            let new_disp = disp.checked_add(old_disp_i32)? as i64;
             let has_rex = matches!(bytes.first(), Some(0x40..=0x4F));
             let opcode_start = usize::from(has_rex);
             let opcode = &bytes[opcode_start..modrm_pos];
@@ -992,7 +1003,7 @@ impl Codegen {
                 new_bytes.push(nrex);
             }
             new_bytes.extend_from_slice(opcode);
-            let disp_v = disp as i64;
+            let disp_v = new_disp;
             let (mod_bits, disp_bytes): (u8, Vec<u8>) = if (-128..=127).contains(&disp_v) {
                 (1, vec![disp_v as i8 as u8])
             } else {
@@ -1006,11 +1017,11 @@ impl Codegen {
             }
             new_bytes.extend_from_slice(&disp_bytes);
             let gas = insn.gas_text.as_deref()?;
-            let old_mem = format!("({})", GAS_REG64[(dst & 15) as usize]);
+            let old_mem = gas_mem_disp(dst, old_disp);
             if gas.matches(&old_mem).count() != 1 {
                 return None;
             }
-            let new_gas = gas.replacen(&old_mem, &gas_mem_disp(base, disp_v), 1);
+            let new_gas = gas.replacen(&old_mem, &gas_mem_disp(base, new_disp), 1);
             out = Insn::raw_with_gas(&new_bytes, &new_gas);
             folded = true;
         } else {
@@ -1146,15 +1157,17 @@ impl Codegen {
         Some(imm)
     }
 
-    /// 辨认「基址与目的同号、disp=0、无 SIB/RIP」的装载形态，返回
-    /// `(目的号, 基址号, ModRM 字节位置)`。
+    /// 辨认「基址与目的同号、无 SIB/RIP」的装载形态，返回
+    /// `(目的号, 基址号, ModRM 字节位置, 原位移)`。
     ///
     /// 只收本后端确实会发的四族（其余形态少认一种只是少折一条，认错一种就是错值）：
     ///   * `8B /r`（`mov r32/r64, r/m`）—— 32 位目的也整字写（高 32 位自动清零）；
     ///   * `63 /r`（`movsxd r64, r/m32`）；
     ///   * `0F B6/B7/BE/BF /r`（`movzx/movsx` 字节/字）。
     /// 带 0x66 的 16 位目的只写低 16 位，**不整字写** ⇒ 一律不收。
-    fn decode_self_load(bytes: &[u8]) -> Option<(u8, u8, usize)> {
+    /// 位移支持 mod=00/01/10（无位移、disp8、disp32），长度必须恰好用尽整条
+    /// 指令（多一个字节说明后面还有别的东西）。SIB 与 RIP 相对一律不收。
+    fn decode_self_load(bytes: &[u8]) -> Option<(u8, u8, usize, i64)> {
         let mut i = 0usize;
         match bytes.first() {
             Some(0x66) | Some(0xF2) | Some(0xF3) => return None,
@@ -1180,17 +1193,29 @@ impl Codegen {
             return None;
         };
         let modrm = *bytes.get(modrm_pos)?;
-        // mod=00 且不带 SIB（rm=4）/ 不带 RIP 相对（rm=5）才是「无位移」形态；
-        // 其余长度也必须是「到此为止」—— 多一个字节就说明还有 disp 或 SIB。
-        if modrm >> 6 != 0 || (modrm & 7) == 4 || (modrm & 7) == 5 {
+        let modbits = modrm >> 6;
+        let rm = modrm & 7;
+        if modbits == 3 || rm == 4 || (modbits == 0 && rm == 5) {
             return None;
         }
-        if bytes.len() != modrm_pos + 1 {
+        let disp_len = match modbits {
+            0 => 0usize,
+            1 => 1,
+            _ => 4,
+        };
+        if bytes.len() != modrm_pos + 1 + disp_len {
             return None;
         }
+        let disp = match modbits {
+            0 => 0i64,
+            1 => *bytes.get(modrm_pos + 1)? as i8 as i64,
+            _ => {
+                i32::from_le_bytes(bytes.get(modrm_pos + 1..modrm_pos + 5)?.try_into().ok()?) as i64
+            },
+        };
         let reg = (((rex >> 2) & 1) << 3) | ((modrm >> 3) & 7);
-        let base = ((rex & 1) << 3) | (modrm & 7);
-        Some((reg, base, modrm_pos))
+        let base = ((rex & 1) << 3) | rm;
+        Some((reg, base, modrm_pos, disp))
     }
 
     /// 把一条**手写字节**装载的基址号从 `old_base` 换成 `new_base`，返回
@@ -1315,12 +1340,15 @@ impl Codegen {
                 src: OpcodeOperand::Mem(m),
             } if *d == dst
                 && matches!(width, Width::B32 | Width::B64)
-                && m.disp == 0
                 && m.base == Some(dst)
                 && m.index.is_none()
                 && m.seg.is_none() =>
             {
-                m.disp = imm as i32;
+                let nd = (m.disp as i64).checked_add(imm)?;
+                if !(i32::MIN as i64..=i32::MAX as i64).contains(&nd) {
+                    return None;
+                }
+                m.disp = nd as i32;
                 true
             },
             X86_64Opcode::MovExt {
@@ -1331,12 +1359,15 @@ impl Codegen {
                 ..
             } if *d == dst
                 && matches!(to, Width::B32 | Width::B64)
-                && m.disp == 0
                 && m.base == Some(dst)
                 && m.index.is_none()
                 && m.seg.is_none() =>
             {
-                m.disp = imm as i32;
+                let nd = (m.disp as i64).checked_add(imm)?;
+                if !(i32::MIN as i64..=i32::MAX as i64).contains(&nd) {
+                    return None;
+                }
+                m.disp = nd as i32;
                 true
             },
             _ => false,
@@ -1503,31 +1534,26 @@ impl Codegen {
                 return true;
             }
         }
-        // 「地址加法折进访存位移」：紧挨着的上一条 `add $N,%rX` 与本条自反装载
-        // 合成一条 `mov N(%rX),%rX`。放在块内优化之前 —— 它改的是**机器码形态**，
-        // 而块内优化的事实层看到的仍然是「一条写 dst 的带位移装载」。
+        // 逐层链式折叠：
+        //   1. 「地址加法折进访存位移」：`add $N,%rX` + 自反装载 ⇒ `mov N(%rX),%rX`；
+        //   2. 位移折叠后 restored 的上一条若为 `mov base,scratch`，把基址搬运也并进来；
+        //   3. `mov %src,%dst; add $imm,%dst` ⇒ `lea imm(%src),%dst`；
+        //   4. `lea` + 自反装载 ⇒ 带位移的直接装载（三条合一）。
+        // 每层都会回撤一条已发指令并把 `peep_last` 退到更早的一条，所以循环直到
+        // 没有规则可吃：`add A; add B; mov (%rX),%rX` 这类链（成员偏移分两段加）
+        // 才会把两段位移都并进同一条装载。放在块内优化之前 —— 它改的是**机器码
+        // 形态**，而块内优化的事实层看到的仍然是「一条写 dst 的带位移装载」。
         let mut fold_holder: Option<Insn> = None;
-        if let Some(folded) = self.fold_addr_add_into_load(insn) {
-            fold_holder = Some(folded);
-        }
-        // 位移折叠之后，上一条可能变成 `mov base,scratch`（`fold_addr_add_into_load`
-        // 回撤 `add` 时把 `peep_prev` 恢复成 `peep_last`）；再吃一次基址搬运。
-        {
+        loop {
             let cur = fold_holder.as_ref().unwrap_or(insn);
-            if let Some(folded) = self.fold_copy_base_into_load(cur) {
-                fold_holder = Some(folded);
-            }
-        }
-        // `mov %src,%dst; add $imm,%dst` ⇒ `lea imm(%src),%dst`（少一条搬运）。
-        if fold_holder.is_none() {
-            if let Some(folded) = self.fold_mov_add_to_lea(insn) {
-                fold_holder = Some(folded);
-            }
-        }
-        // 上一步刚折出的 `lea` + 自反装载 ⇒ 带位移的直接装载（三条合一）。
-        if fold_holder.is_none() {
-            if let Some(folded) = self.fold_lea_self_load(insn) {
-                fold_holder = Some(folded);
+            let folded = self
+                .fold_addr_add_into_load(cur)
+                .or_else(|| self.fold_copy_base_into_load(cur))
+                .or_else(|| self.fold_mov_add_to_lea(cur))
+                .or_else(|| self.fold_lea_self_load(cur));
+            match folded {
+                Some(f) => fold_holder = Some(f),
+                None => break,
             }
         }
         let insn: &Insn = fold_holder.as_ref().unwrap_or(insn);
