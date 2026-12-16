@@ -886,21 +886,25 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
         // The value carried on the back edge is the reaching definition at the
         // end of the latch block, not the last textual definition anywhere in
         // the loop body (RPO can visit a non-dominating sibling branch later).
-        let mut latch_reaching: HashMap<String, SsaVar> = HashMap::new();
-        for base in body_defs.keys() {
+        let mut latch_chain: Vec<String> = Vec::new();
+        {
             let mut cur = Some(latch.clone());
             let mut seen: HashSet<String> = HashSet::new();
             while let Some(b) = cur {
                 if !seen.insert(b.clone()) {
                     break;
                 }
-                if let Some(defs) = block_last_defs.get(&b) {
-                    if let Some(v) = defs.get(base) {
-                        latch_reaching.insert(base.clone(), v.clone());
-                        break;
-                    }
-                }
+                latch_chain.push(b.clone());
                 cur = doms.idom_of(&b).map(|s| s.to_string());
+            }
+        }
+        let mut latch_reaching: HashMap<String, SsaVar> = HashMap::new();
+        for base in body_defs.keys() {
+            if let Some(v) = latch_chain
+                .iter()
+                .find_map(|b| block_last_defs.get(b).and_then(|defs| defs.get(base)))
+            {
+                latch_reaching.insert(base.clone(), v.clone());
             }
         }
         let mut body_def_names: Vec<&String> = body_defs.keys().collect();
@@ -1099,13 +1103,13 @@ pub(super) fn insert_loop_phis(func: &mut Function, emit_exit_phis: bool, wide_r
 }
 
 fn bump_version(map: &mut HashMap<String, u32>, base: &str, v: u32) {
-    map.entry(base.to_string())
-        .and_modify(|cur| {
-            if v > *cur {
-                *cur = v;
-            }
-        })
-        .or_insert(v);
+    if let Some(cur) = map.get_mut(base) {
+        if v > *cur {
+            *cur = v;
+        }
+    } else {
+        map.insert(base.to_string(), v);
+    }
 }
 
 // `undefined_reads` 在 `insert_loop_phis` 内按循环体一次性收集：循环体里被读、
@@ -1486,7 +1490,8 @@ fn insert_label_phis_strict(
             .collect();
         rename_uses_in(func, &scope, map);
     }
-    if std::env::var_os("DCC_LABEL_PHI_STATS").is_some() {
+    static LABEL_PHI_STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *LABEL_PHI_STATS.get_or_init(|| std::env::var_os("DCC_LABEL_PHI_STATS").is_some()) {
         eprintln!(
             "LABELPHI label_bbs={} with_phi={} scopes={:?}",
             label_bbs.len(),

@@ -852,9 +852,19 @@ pub fn optimize_with_full_target(
 /// 降级成 `addsd +0.0`（错值），先前的二分只能覆盖 SSA 层（`DCC_SSA_OFF`），
 /// 而那个缺陷恰好在 AST 层。两个开关合起来才是整条管线（名字与本函数里的调用一一对应）。
 fn opt_skipped(name: &str) -> bool {
-    std::env::var("DCC_OPT_SKIP")
-        .map(|v| v.split(',').any(|s| s.trim() == name))
-        .unwrap_or(false)
+    static SKIP: OnceLock<Vec<String>> = OnceLock::new();
+    SKIP.get_or_init(|| {
+        std::env::var("DCC_OPT_SKIP")
+            .map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+    .iter()
+    .any(|s| s == name)
 }
 
 // 门禁三件套
@@ -17958,7 +17968,17 @@ fn function_inline(module: &mut Module, level: u8) {
         return;
     }
     // `forced_only()` 现在只筛 `always_inline` 的 `Arc`，不再深拷整张表。
-    let (table, forced_table) = {
+    // At level 0 only `__always_inline` callees (or flatten callers) can be
+    // expanded.  When no flatten caller exists, build the forced-only table
+    // directly so the second O2 pass does not snapshot or query the full TU.
+    let only_forced_table = level == 0
+        && !prog
+            .decls
+            .iter()
+            .any(|d| matches!(d, Decl::Func(f) if f.is_flatten && f.body.is_some()));
+    let (table, forced_table) = if only_forced_table {
+        (InlineTable::build_forced_from_program(prog), None)
+    } else {
         let table = InlineTable::build_from_program(prog);
         let forced = if inline_walk_enabled() {
             Some(table.forced_only())
@@ -21260,6 +21280,46 @@ impl InlineTable {
         }
     }
 
+    /// Build a table containing only `is_always_inline` callees while keeping
+    /// full-program call-site counts.  Used by the level-0 forced-inline pass.
+    fn build_forced_from_program(prog: &Program) -> Self {
+        let asm_names = collect_asm_names(prog);
+        let (sites, mut facts) = {
+            let _s = crate::pass_probe::span("function_inline#table");
+            compute_callee_facts_iter_filtered(
+                prog.decls.iter().filter_map(|d| match d {
+                    Decl::Func(f) if f.body.is_some() => Some((f.name.name.as_str(), f.as_ref())),
+                    _ => None,
+                }),
+                Some(true),
+            )
+        };
+        facts.retain(|name, _| sites.contains_key(name));
+        let reaches = compute_self_reach(&facts);
+        let funcs = {
+            let _s = crate::pass_probe::span("function_inline#snapshot");
+            let mut funcs: HashMap<String, std::sync::Arc<FuncDecl>> = HashMap::new();
+            for d in &prog.decls {
+                if let Decl::Func(f) = d {
+                    if f.body.is_some()
+                        && f.is_always_inline
+                        && sites.contains_key(f.name.name.as_str())
+                    {
+                        funcs.insert(f.name.name.to_string(), std::sync::Arc::new((**f).clone()));
+                    }
+                }
+            }
+            funcs
+        };
+        InlineTable {
+            funcs,
+            sites,
+            asm_names,
+            facts,
+            reaches,
+        }
+    }
+
     fn get(&self, name: &str) -> Option<&FuncDecl> {
         self.funcs.get(name).map(|f| f.as_ref())
     }
@@ -21443,6 +21503,13 @@ fn compute_callee_facts_program(
 fn compute_callee_facts_iter<'a>(
     funcs: impl Iterator<Item = (&'a str, &'a FuncDecl)>,
 ) -> (HashMap<String, usize>, HashMap<String, std::sync::Arc<CalleeFacts>>) {
+    compute_callee_facts_iter_filtered(funcs, None)
+}
+
+fn compute_callee_facts_iter_filtered<'a>(
+    funcs: impl Iterator<Item = (&'a str, &'a FuncDecl)>,
+    only_forced: Option<bool>,
+) -> (HashMap<String, usize>, HashMap<String, std::sync::Arc<CalleeFacts>>) {
     let arm_limit = arm_budget_limit();
     let mut sites: HashMap<String, usize> = HashMap::new();
     let mut facts: HashMap<String, std::sync::Arc<CalleeFacts>> = HashMap::new();
@@ -21455,6 +21522,9 @@ fn compute_callee_facts_iter<'a>(
         scan_block(b, &mut scan);
         for c in &scan.calls {
             *sites.entry(c.clone()).or_insert(0) += 1;
+        }
+        if only_forced == Some(true) && !f.is_always_inline {
+            continue;
         }
         let mut splice_calls_ok = true;
         for c in &scan.calls {

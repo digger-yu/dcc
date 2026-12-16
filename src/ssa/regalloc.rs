@@ -957,8 +957,10 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     // Enabling it on the giant SQLite amalgamation was measured to add several
     // seconds to regalloc planning and +1.8% runtime (docs/dcc-sqlite-build-
     // verify-report.md); `DCC_SHARED_SLOTS_ALL=1` remains the explicit opt-in.
-    let shared_slots =
-        !ctx.unstructured || matches!(std::env::var("DCC_SHARED_SLOTS_ALL").as_deref(), Ok("1"));
+    static SHARED_SLOTS_ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let shared_slots = !ctx.unstructured
+        || *SHARED_SLOTS_ALL
+            .get_or_init(|| matches!(std::env::var("DCC_SHARED_SLOTS_ALL").as_deref(), Ok("1")));
     let mut sc = Scan::default();
     // 决策阶段只看**重建前**的体。重建后那份事实由 `validate_against_rebuilt`
     // 负责，它不再参与决定谁绑、绑到哪个号。
@@ -1126,8 +1128,14 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                 // 可逐项测量的实验（靠它定价 base/pc/cl/k 各自的收益与代价）。
                 // 只在 analysis-only 通道生效，默认不设 ⇒ 零行为变化。
                 if ctx.unstructured {
-                    if let Ok(list) = std::env::var("DCC_REGALLOC_ONLY") {
-                        if !list.split(',').any(|s| s.trim() == name.as_str()) {
+                    static ONLY: std::sync::OnceLock<Option<Vec<String>>> =
+                        std::sync::OnceLock::new();
+                    if let Some(list) = ONLY.get_or_init(|| {
+                        std::env::var("DCC_REGALLOC_ONLY")
+                            .ok()
+                            .map(|raw| raw.split(',').map(|s| s.trim().to_string()).collect())
+                    }) {
+                        if !list.iter().any(|s| s == name.as_str()) {
                             plan.rejected
                                 .push((name.clone(), "not-in-DCC_REGALLOC_ONLY"));
                             continue;

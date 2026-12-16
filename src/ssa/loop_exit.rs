@@ -584,7 +584,8 @@ pub(super) fn loop_exit_plan(
         Some(h) => cont.as_deref() == Some(fold(h).as_str()) && !header_writes_user_storage,
     };
 
-    if std::env::var("DCC_LOOPDBG").is_ok() {
+    static LOOPDBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *LOOPDBG.get_or_init(|| std::env::var("DCC_LOOPDBG").is_ok()) {
         eprintln!(
             "[loopdbg] PLAN header={header} cont={cont:?} region={} pads={:?}",
             region.len(),

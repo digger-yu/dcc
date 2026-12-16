@@ -225,7 +225,8 @@ pub fn definitely_assigned(func: &Function) -> HashSet<String> {
     // 没有它，一个「没绑上」就只能看到 `not-defined-in-entry-block` 这行字。
     // 现场字符串只在 dump 打开且真判为未赋值时才构造（旧实现对每个使用点无条件
     // `format!`，大函数上本身就是一笔可观的开销）。
-    let dump = std::env::var("DCC_DEFASSIGN_DUMP").is_ok();
+    static DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let dump = *DUMP.get_or_init(|| std::env::var("DCC_DEFASSIGN_DUMP").is_ok());
     let mut bad = vec![0u64; nwords];
     let mut bad_at: HashMap<String, String> = HashMap::new();
     macro_rules! first_use {

@@ -289,7 +289,8 @@ pub fn run_pipelining(func: &mut Function) -> bool {
     let mut changed = false;
     // 诊断窗口：流水的错值只在真实管线里出现，单测看的是未经其它 pass 的 SSA，
     // 所以必须有一条路径能看到「计划 + 落地后 IR」（只写 stderr，不参与产物字节）。
-    let dump = std::env::var("DCC_PIPE_DUMP").is_ok();
+    static PIPE_DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let dump = *PIPE_DUMP.get_or_init(|| std::env::var("DCC_PIPE_DUMP").is_ok());
     for h in headers {
         // 每个循环都重新过一遍闸门：前一个循环的落地可能已改变了本循环的区域。
         // 计划里的 `lp` 就是分类结果，直接交给落地，避免两次分类不一致。
@@ -329,9 +330,19 @@ pub fn run_pipelining(func: &mut Function) -> bool {
 
 /// 临时诊断用: `DCC_SSA_OFF=dse,gvn,jt,die,dbe` 逐个关掉新增的 pass 以二分定位。
 pub fn ssa_dbg_off(name: &str) -> bool {
-    std::env::var("DCC_SSA_OFF")
-        .map(|v| v.split(',').any(|s| s.trim() == name))
-        .unwrap_or(false)
+    static OFF: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    OFF.get_or_init(|| {
+        std::env::var("DCC_SSA_OFF")
+            .map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+    .iter()
+    .any(|s| s == name)
 }
 
 // P1. 跨函数 DCE - 简化: 在 driver 层基于 call graph 做; 本函数仅做
@@ -2114,9 +2125,29 @@ fn value_range_propagation_with_ranges(
     {
         return false;
     }
+    // Seed the tracked-name worklist before building the expensive per-function
+    // maps: functions with no branch-condition operands can bail out here.
+    let mut tracked: HashSet<String> = HashSet::new();
+    let mut work: Vec<String> = Vec::new();
+    let mut has_phi = false;
+    for bb in func.blocks.values() {
+        if !bb.phis.is_empty() {
+            has_phi = true;
+        }
+        if let Terminator::Branch { cond, .. } = &bb.term {
+            for n in operand_uses_op(cond) {
+                if tracked.insert(n.clone()) {
+                    work.push(n);
+                }
+            }
+        }
+    }
+    if tracked.is_empty() {
+        return false;
+    }
+
     let defs = collect_defs(func);
     let ty_map = build_ssa_type_map(func);
-    let var_table = collect_var_table(func);
     let known_names: HashSet<String> = ty_map.keys().cloned().collect();
 
     let mut phi_dests: HashSet<String> = HashSet::new();
@@ -2126,35 +2157,31 @@ fn value_range_propagation_with_ranges(
     // 普通汇合点 phi 的**多区间**版本（单区间 hull 会丢掉「j∉[1,7]」这种洞）。
     // 只用于最终的分支折叠：所有入值都排除某常量时，`phi == 常量` 可证为假。
     let mut phi_multi: HashMap<String, Vec<VrpRange>> = HashMap::new();
-    let doms = crate::ssa::dominators(func);
-    for bb in func.blocks.values() {
-        for phi in &bb.phis {
-            phi_dests.insert(phi.dest.name());
-            phi_bases.insert(phi.dest.base.clone());
-            // **所有** phi 的入值都要进 tracked 图：普通汇合点（if/else、switch）
-            // 的 phi 现在也会出现，只登记循环 phi 会把它们的 dest 从 tracked 里
-            // 剔掉，分支条件于是拿不到区间事实（实测 `if (b) i = j; if (i == 8)`
-            // 不再可证不可能，link_error 留在 IR 里）。
-            phi_incoming
-                .insert(phi.dest.name(), phi.incoming.iter().map(|(src, _)| src.name()).collect());
-            if let Some(step) = vrp_loop_phi_step(phi, &bb.name, &doms, &defs, &ty_map) {
-                phi_steps.insert(phi.dest.name(), step);
+    let doms = has_phi.then(|| crate::ssa::dominators(func));
+    if let Some(doms) = doms.as_ref() {
+        for bb in func.blocks.values() {
+            if bb.phis.is_empty() {
+                continue;
+            }
+            for phi in &bb.phis {
+                phi_dests.insert(phi.dest.name());
+                phi_bases.insert(phi.dest.base.clone());
+                // **所有** phi 的入值都要进 tracked 图：普通汇合点（if/else、switch）
+                // 的 phi 现在也会出现，只登记循环 phi 会把它们的 dest 从 tracked 里
+                // 剔掉，分支条件于是拿不到区间事实（实测 `if (b) i = j; if (i == 8)`
+                // 不再可证不可能，link_error 留在 IR 里）。
+                phi_incoming.insert(
+                    phi.dest.name(),
+                    phi.incoming.iter().map(|(src, _)| src.name()).collect(),
+                );
+                if let Some(step) = vrp_loop_phi_step(phi, &bb.name, doms, &defs, &ty_map) {
+                    phi_steps.insert(phi.dest.name(), step);
+                }
             }
         }
     }
 
     // Step 1: 只跟踪"分支条件相关"的名字子图（限界内存），且限 ≤64 位整数。
-    let mut tracked: HashSet<String> = HashSet::new();
-    let mut work: Vec<String> = Vec::new();
-    for bb in func.blocks.values() {
-        if let Terminator::Branch { cond, .. } = &bb.term {
-            for n in operand_uses_op(cond) {
-                if tracked.insert(n.clone()) {
-                    work.push(n);
-                }
-            }
-        }
-    }
     while let Some(n) = work.pop() {
         if let Some(inputs) = phi_incoming.get(&n) {
             for u in inputs {
@@ -2178,6 +2205,16 @@ fn value_range_propagation_with_ranges(
         return false;
     }
 
+    let need_var_table = tracked.iter().any(|n| {
+        n.rsplit_once('.').is_some_and(|(base, ver)| {
+            ver.parse::<u32>().is_ok_and(|v| v > 0) && !phi_bases.contains(base)
+        })
+    });
+    let var_table = if need_var_table {
+        collect_var_table(func)
+    } else {
+        HashMap::new()
+    };
     let preds = crate::ssa::preds(func);
     let order = crate::ssa::rpo(func);
     let reachable: HashSet<String> = order.iter().cloned().collect();
@@ -2283,7 +2320,7 @@ fn value_range_propagation_with_ranges(
                         Some(r) => vrp_hull(r, incoming),
                         None => incoming,
                     });
-                    if !crate::ssa::cfg::is_back_edge(pred, bb_name, &doms) {
+                    if !crate::ssa::cfg::is_back_edge(pred, bb_name, doms.as_ref().unwrap()) {
                         entry = Some(match entry {
                             Some(r) => vrp_hull(r, incoming),
                             None => incoming,
@@ -2358,11 +2395,12 @@ fn value_range_propagation_with_ranges(
                 }
             }
             let out = vrp_transfer(&cur, &bb.insts, &tracked, &defs, &known_names, return_ranges);
-            out_map.insert(bb_name.clone(), out.clone());
+            out_map.insert(bb_name.clone(), out);
+            let out = &out_map[bb_name];
             match &bb.term {
                 Terminator::Branch { cond, t, f } => {
-                    let et = vrp_refine(&out, cond, true, &tracked, &defs);
-                    let ef = vrp_refine(&out, cond, false, &tracked, &defs);
+                    let et = vrp_refine(out, cond, true, &tracked, &defs);
+                    let ef = vrp_refine(out, cond, false, &tracked, &defs);
                     vrp_set_edge(&mut edge, &mut changed, bb_name, t, et);
                     vrp_set_edge(&mut edge, &mut changed, bb_name, f, ef);
                 },
@@ -2414,9 +2452,15 @@ fn vrp_set_edge(
         .and_then(|m| m.get(succ))
         .is_none_or(|o| *o != val);
     if differs {
-        edge.entry(pred.to_string())
-            .or_default()
-            .insert(succ.to_string(), val);
+        if let Some(by_succ) = edge.get_mut(pred) {
+            if let Some(slot) = by_succ.get_mut(succ) {
+                *slot = val;
+            } else {
+                by_succ.insert(succ.to_string(), val);
+            }
+        } else {
+            edge.insert(pred.to_string(), HashMap::from([(succ.to_string(), val)]));
+        }
         *changed = true;
     }
 }
@@ -6241,9 +6285,7 @@ fn rename_uses(func: &mut Function, map: &HashMap<String, SsaVar>) {
     for bb in func.blocks.values_mut() {
         for phi in &mut bb.phis {
             for (v, _) in &mut phi.incoming {
-                if let Some(n) = map.get(&v.name()) {
-                    *v = n.clone();
-                }
+                crate::ssa::ir::rename_var_ssa(v, map);
             }
         }
         for inst in &mut bb.insts {
@@ -6254,9 +6296,7 @@ fn rename_uses(func: &mut Function, map: &HashMap<String, SsaVar>) {
 }
 
 fn rename_var(v: &mut SsaVar, map: &HashMap<String, SsaVar>) {
-    if let Some(n) = map.get(&v.name()) {
-        *v = n.clone();
-    }
+    crate::ssa::ir::rename_var_ssa(v, map);
 }
 
 fn rename_op(o: &mut Operand, map: &HashMap<String, SsaVar>) {
@@ -6425,7 +6465,6 @@ pub fn gvn(func: &mut Function) -> bool {
     let mut total_changed = false;
     // 上限: 改名是单调收敛 (每轮至少多一个归一), 给足够轮数并依靠「不再变化」提前退出。
     for _round in 0..16 {
-        let defs = collect_defs(func);
         let var_table = collect_var_table(func);
         // 基名 -> 版本数 = 这个 AST 变量在函数里被写了几次。重建按**基名塌缩**
         // (`x_1/x_2/…` 重建后都是变量 `x`)，所以引用一个多版本基名等价于引用它
@@ -6486,10 +6525,10 @@ pub fn gvn(func: &mut Function) -> bool {
                     }
                     continue;
                 };
-                if dest.name().starts_with("__dcc_") {
+                if dest.base.starts_with("__dcc_") {
                     continue;
                 }
-                let Some(shape) = val_key(&bbm.insts[idx].kind, &defs, &dest.ty) else {
+                let Some(shape) = val_key(&bbm.insts[idx].kind, &dest.ty) else {
                     // 不纯/不可编号: 它本身是一次写或调用 ⇒ 本块内可用表作废
                     if inst_is_side_effecting(&bbm.insts[idx].kind) {
                         local.clear();
@@ -6545,7 +6584,7 @@ pub fn gvn(func: &mut Function) -> bool {
                                 op: BinOp::Add,
                                 l: Operand::Var(v),
                                 r: Operand::Int(0),
-                            } if v.name() == prev);
+                            } if v.name_eq(&prev));
                             if !already_copy {
                                 if let Some(target) = var_table.get(&prev) {
                                     // `target` 与 `dest` 同基名 (同一源变量的不同 SSA
@@ -6669,7 +6708,6 @@ pub fn loop_invariant_code_motion(func: &mut Function) -> bool {
     let preds = crate::ssa::preds(func);
     let order = crate::ssa::rpo(func);
     let named = local_object_names(func);
-    let defs = collect_defs(func);
     let fenv_access = func.fenv_access;
     // 与 GVN 同源的「基名塌缩」闸：SSA 版本 `s.4` 看起来定义在循环外，但只要
     // `s` 在循环里有新版本（phi / 后继写），重建按基名塌缩后 preheader 处读到的
@@ -6742,7 +6780,7 @@ pub fn loop_invariant_code_motion(func: &mut Function) -> bool {
                     if named.contains(&dest.base) || inst_is_side_effecting(&inst.kind) {
                         continue;
                     }
-                    let Some(shape) = val_key(&inst.kind, &defs, &dest.ty) else {
+                    let Some(shape) = val_key(&inst.kind, &dest.ty) else {
                         continue;
                     };
                     // 只读内存 / 读全局符号的纯运算不在这里搬（见函数注释）。
@@ -7136,8 +7174,7 @@ pub fn cross_block_load_cse(func: &mut Function) -> bool {
     let mut total_changed = false;
 
     for _ in 0..8 {
-        // 每轮都按当前 IR 重算 defs/var_table：上一轮可能删掉了定义。
-        let defs = collect_defs(func);
+        // 每轮都按当前 IR 重算 var_table：上一轮可能删掉了定义。
         let var_table = collect_var_table(func);
         let named = local_object_names(func);
         let mut base_versions: HashMap<String, usize> = HashMap::new();
@@ -7182,10 +7219,10 @@ pub fn cross_block_load_cse(func: &mut Function) -> bool {
                     }
                     continue;
                 };
-                if dest.name().starts_with("__dcc_") {
+                if dest.base.starts_with("__dcc_") {
                     continue;
                 }
-                let Some(shape) = val_key(&inst.kind, &defs, &dest.ty) else {
+                let Some(shape) = val_key(&inst.kind, &dest.ty) else {
                     if inst_is_side_effecting(&inst.kind) {
                         cur.clear();
                     }
@@ -7258,12 +7295,16 @@ fn register_rename(
     from: &SsaVar,
     to: &str,
 ) -> bool {
-    if from.name() == to || renames.contains_key(&from.name()) {
+    if from.name_eq(to) {
         return false;
     }
     match var_table.get(to) {
         Some(target) => {
-            renames.insert(from.name(), target.clone());
+            let from_name = from.name();
+            if renames.contains_key(&from_name) {
+                return false;
+            }
+            renames.insert(from_name, target.clone());
             true
         },
         None => false,
@@ -7397,7 +7438,7 @@ fn member_key_overlaps(k: &ValKey, loc: &MemberLoc) -> bool {
 /// 「数组对象在自己的槽里」取址, 读到的却是槽里存的地址。实测 torture
 /// `pr38048-2.c` (`det += a[j][0] + a[j][1]`): -O2 把 `a[j][0]` 读成指针本身的
 /// 低 4 字节, `inv_J` 由 15 变 3。
-fn val_key(k: &InstKind, _defs: &HashMap<String, InstKind>, dest_ty: &Type) -> Option<ValKey> {
+fn val_key(k: &InstKind, dest_ty: &Type) -> Option<ValKey> {
     if matches!(dest_ty, Type::Array(..)) {
         return None;
     }

@@ -41,6 +41,18 @@ impl SsaVar {
             format!("{}.{}", self.base, self.version)
         }
     }
+
+    /// 比较 `self.name()` 与已构造好的 SSA 名，避免为了比较分配字符串。
+    pub fn name_eq(&self, name: &str) -> bool {
+        if self.version == 0 {
+            self.base == name
+        } else {
+            name.strip_prefix(self.base.as_str())
+                .and_then(|rest| rest.strip_prefix('.'))
+                .and_then(|num| num.parse::<u32>().ok())
+                == Some(self.version)
+        }
+    }
 }
 
 /// SSA 指令的右侧操作数: SSA 变量 / 常量 / 表达式结果
@@ -447,6 +459,9 @@ pub struct Function {
     pub blocks: HashMap<String, BasicBlock>,
     /// 顺序遍历的 BB 列表
     pub block_order: Vec<String>,
+    /// `unique_bb` 的 next-index cache per prefix, so repeatedly creating
+    /// `if.then` / `if.then.0` / ... blocks does not rescan from zero.
+    bb_unique_next: HashMap<String, u32>,
     /// 全局符号表: 全局变量名 -> SSA 变量 (version=0)
     pub globals: HashMap<String, SsaVar>,
     /// 函数是否被标注为 cold
@@ -602,7 +617,8 @@ impl Function {
             ret_ty,
             entry: "entry".to_string(),
             blocks: HashMap::new(),
-            block_order: vec!["entry".to_string()],
+            block_order: Vec::new(),
+            bb_unique_next: HashMap::new(),
             globals: HashMap::new(),
             is_cold: false,
             is_hot: false,
@@ -671,6 +687,7 @@ impl Function {
             entry: self.entry.clone(),
             blocks: self.blocks.clone(),
             block_order: self.block_order.clone(),
+            bb_unique_next: self.bb_unique_next.clone(),
             globals: self.globals.clone(),
             is_cold: self.is_cold,
             is_hot: self.is_hot,
@@ -779,32 +796,32 @@ impl Function {
     }
 
     pub fn add_block(&mut self, name: String) -> String {
-        if !self.blocks.contains_key(&name) {
-            self.blocks.insert(
-                name.clone(),
-                BasicBlock {
-                    name: name.clone(),
-                    phis: Vec::new(),
-                    insts: Vec::new(),
-                    term: Terminator::Unreachable,
-                    preds: Vec::new(),
-                    succs: Vec::new(),
-                },
-            );
-            if !self.block_order.contains(&name) {
-                self.block_order.push(name.clone());
-            }
+        if let std::collections::hash_map::Entry::Vacant(e) = self.blocks.entry(name.clone()) {
+            e.insert(BasicBlock {
+                name: name.clone(),
+                phis: Vec::new(),
+                insts: Vec::new(),
+                term: Terminator::Unreachable,
+                preds: Vec::new(),
+                succs: Vec::new(),
+            });
+            self.block_order.push(name.clone());
         }
         name
     }
 
     pub fn unique_bb(&mut self, prefix: &str) -> String {
         if !self.blocks.contains_key(prefix) {
-            return self.add_block(prefix.to_string());
+            let s = self.add_block(prefix.to_string());
+            self.bb_unique_next.insert(prefix.to_string(), 0);
+            return s;
         }
-        for i in 0..10000 {
+        let mut i = self.bb_unique_next.get(prefix).copied().unwrap_or(0);
+        while i < 10000 {
             let n = format!("{}.{}", prefix, i);
+            i += 1;
             if !self.blocks.contains_key(&n) {
+                self.bb_unique_next.insert(prefix.to_string(), i);
                 return self.add_block(n);
             }
         }
@@ -812,14 +829,34 @@ impl Function {
     }
 }
 
-/// 把一批 SSA 引用改写到另一个 SSA 变量 (IR 级基础设施, phi 插入与优化 pass 共用)。
+thread_local! {
+    static SSA_NAME_SCRATCH: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// Borrow `v`'s canonical `base[.version]` name as a temporary string without
+/// allocating on every operand rewrite lookup.
+pub(crate) fn with_ssa_name<R>(v: &SsaVar, f: impl FnOnce(&str) -> R) -> R {
+    if v.version == 0 {
+        return f(v.base.as_str());
+    }
+    SSA_NAME_SCRATCH.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        buf.clear();
+        use std::fmt::Write;
+        let _ = write!(buf, "{}.{}", v.base, v.version);
+        f(buf.as_str())
+    })
+}
+
+/// 把一处 SSA 引用改写到另一个 SSA 变量 (IR 级基础设施, phi 插入与优化 pass 共用)。
 ///
 /// 为什么住在 `ssa::ir` 而不是各 pass 里各写一份: 这份枚举必须对 `InstKind` **穷举**,
 /// 漏掉一个操作数位置就等于留下一个指向已被删除定义的悬空引用 —— 两处各写一份必然漂移。
 /// `map` 以「旧 SSA 名 → 新 SSA 变量」为键, 只对完全相同的版本生效。
 pub(crate) fn rename_var_ssa(v: &mut SsaVar, map: &HashMap<String, SsaVar>) {
-    if let Some(n) = map.get(&v.name()) {
-        *v = n.clone();
+    let replacement = with_ssa_name(v, |name| map.get(name).cloned());
+    if let Some(n) = replacement {
+        *v = n;
     }
 }
 

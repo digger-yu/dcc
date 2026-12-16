@@ -104,6 +104,11 @@ fn rebuild_step_budget() -> usize {
     })
 }
 
+fn loop_dbg_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DCC_LOOPDBG").is_ok())
+}
+
 /// `DCC_SSA_OFF=phicopy` 时保留重建出的 phi 自赋值，供反向对照定位。
 fn phi_self_copy_off() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -325,7 +330,7 @@ pub fn rebuild_block(func: &Function) -> Block {
     // `while ((c = *p++))` 的 NUL 退出边接回循环体, p 越界 SIGSEGV (xgcc --version rc=139)。
     let dispatch_linear = dispatch_struct_rebuild(func);
     let flat = needs_flat_rebuild(func) || dispatch_linear;
-    if std::env::var("DCC_LOOPDBG").is_ok() {
+    if loop_dbg_enabled() {
         eprintln!(
             "[loopdbg] rebuild fn={} flat={flat} blocks={} eh={}",
             func.name,
@@ -564,7 +569,7 @@ pub fn rebuild_block(func: &Function) -> Block {
         // 会漏判某些旋转/共享出口形状（makeucnid.cc 的 `read_ucnid` 实测
         // `steps=467`、未超预算、却仍出现 1 次 `expressible=false`，结构化结果
         // 把 `flags` 表填错）。两者都意味着「结构化重建不可信」，同一条退路。
-        if std::env::var("DCC_LOOPDBG").is_ok() {
+        if loop_dbg_enabled() {
             eprintln!(
                 "[loopdbg] flat-gate fn={} over_budget={} needs_flat={} eh={}",
                 func.name,
@@ -594,7 +599,7 @@ pub fn rebuild_block(func: &Function) -> Block {
             rebuild_flat(func, &mut cx, &mut items);
         }
     }
-    if std::env::var("DCC_LOOPDBG").is_ok() {
+    if loop_dbg_enabled() {
         eprintln!(
             "[loopdbg] done fn={} steps={} over_budget={} items={}",
             func.name,
@@ -1273,7 +1278,7 @@ fn rebuild_bb(
         // (`Break`) 把控制交还外层循环; 正常 break 续体是 `lh` 的后代 (被 `lh`
         // 支配), 不在 `doms[lh]` 里, 不受影响。
         if !body_set.contains(bb_name) && doms.dominates(bb_name, lh) {
-            if std::env::var("DCC_LOOPDBG").is_ok() {
+            if loop_dbg_enabled() {
                 eprintln!("[loopdbg] ancestor block -> break: {bb_name} inner_lh={lh}");
             }
             out.push(BlockItem::Stmt(Stmt::Break {
@@ -1341,7 +1346,7 @@ fn rebuild_bb(
         }
     }
     if is_cycle_entry(bb_name, func, doms) {
-        if std::env::var("DCC_LOOPDBG").is_ok() {
+        if loop_dbg_enabled() {
             eprintln!(
                 "[loopdbg] enter-cycle {bb_name} stop_at={stop_at:?} outer_loop={:?}",
                 loop_ctx.map(|(h, _)| h)
@@ -1472,7 +1477,7 @@ fn rebuild_bb(
                 (Some(j), _) => Some(j),
                 (None, s) => s,
             };
-            if std::env::var("DCC_LOOPDBG").is_ok() {
+            if loop_dbg_enabled() {
                 eprintln!(
                     "[loopdbg] branch bb={bb_name} t={t} f={f} join={join:?} stop_at={stop_at:?} outer_loop={:?}",
                     loop_ctx.map(|(h, _)| h)
@@ -2219,7 +2224,7 @@ fn rebuild_cycle(
         span: func.span.clone(),
     }));
     // Continue from exit block (回到外层循环上下文, 顶层调用时 outer_ctx 为 None)
-    if std::env::var("DCC_LOOPDBG").is_ok() {
+    if loop_dbg_enabled() {
         eprintln!(
             "[loopdbg] cycle header={header} cont={exit_succ:?} stop_at={stop_at:?} outer_loop={:?}",
             outer_ctx.map(|(h, _)| h)
@@ -2242,7 +2247,7 @@ fn rebuild_cycle(
         // `doms[header]` 里, 照常发射。
         let is_ancestor_cont = doms.dominates(&exit, header);
         if is_ancestor_cont && outer_ctx.is_some() {
-            if std::env::var("DCC_LOOPDBG").is_ok() {
+            if loop_dbg_enabled() {
                 eprintln!(
                     "[loopdbg] skip ancestor continuation: header={header} cont={exit} outer_loop={:?}",
                     outer_ctx.map(|(h, _)| h)

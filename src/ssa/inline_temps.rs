@@ -783,7 +783,8 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
                 let nodes = expr_nodes(&resolved);
                 if nodes > MAX_INLINE_EXPR_NODES {
                     inlineable = false;
-                    if std::env::var_os("DCC_DBG_MEM").is_some() {
+                    static DBG_MEM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if *DBG_MEM.get_or_init(|| std::env::var_os("DCC_DBG_MEM").is_some()) {
                         eprintln!("DBGINLINE cap fn={} ssa={} nodes={nodes}", func.name, ssa_name);
                     }
                 } else {
@@ -886,7 +887,8 @@ pub(super) fn lazy_operand_landed(func: &Function, subst: &HashMap<String, Optio
             // sqlite 的 46 个函数重新进入 SSA 往返，而它们**全部**变大（合计 +2 610
             // 条，+0.64%），所以这里保持一律拦截 —— 它同时是正确性闸门和性能保护。
             Some(None) => {
-                if std::env::var_os("DCC_LAZY_PROBE").is_some() {
+                static LAZY_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *LAZY_PROBE.get_or_init(|| std::env::var_os("DCC_LAZY_PROBE").is_some()) {
                     probe_landed(func, &name);
                 }
                 return true;

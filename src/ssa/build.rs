@@ -62,6 +62,16 @@ fn join_phi_enabled() -> bool {
     })
 }
 
+fn ssa_switch_analysis_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DCC_SSA_SWITCH_ANALYSIS").as_deref() != Ok("0"))
+}
+
+fn analysis_phis_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DCC_ANALYSIS_PHIS").as_deref() != Ok("1"))
+}
+
 /// `DCC_IF_COND_CFG`：严格通道第一次构建因「`&&`/`||`/`?:` 右操作数带副作用或
 /// 可陷获」bail 时，**只对这些函数**重试一次：把这些操作数降成显式控制流。
 ///
@@ -115,13 +125,14 @@ pub(super) struct Builder {
     pending_dispatch: Vec<(String, Operand)>,
     /// 每个 label BB 入口处的变量版本快照 (label -> current 副本)
     label_var_snapshots: HashMap<String, HashMap<String, SsaVar>>,
-    /// 每条已发射控制流边的**入口状态** `(src,dst) → current 快照`。
+    /// 每条已发射控制流边的**入口状态** `dst[pred] → current 快照`。
     ///
     /// 汇合点的 phi 必须按**边**取值：`break`/`continue`/提前退出发生在块中间，
     /// 「块末尾的 current」已经不是那条边上的值。结构化 if/else 的合并用两臂快照
     /// 就够了；循环出口与 switch 出口有多条入边（正常落出、break、各 case），
-    /// 只能靠这里记录的状态做逐边合并。
-    edge_state: HashMap<(String, String), HashMap<String, SsaVar>>,
+    /// 只能靠这里记录的状态做逐边合并。Nested maps avoid allocating `(src, dst)`
+    /// keys on every edge lookup/removal.
+    edge_state: HashMap<String, HashMap<String, HashMap<String, SsaVar>>>,
     /// `dst → [src]`：按记录到的边维护，供汇合点 O(入度) 取前驱（不再逐次扫全函数）。
     incoming_edges: HashMap<String, Vec<String>>,
     /// `return`/`break`/`goto` 之后开出的死块。它们的出口边**不记录**，因此不会
@@ -216,9 +227,13 @@ impl Builder {
     }
 
     pub(super) fn next_version(&mut self, base: &str) -> u32 {
-        let v = self.versions.get(base).copied().unwrap_or(0);
-        self.versions.insert(base.to_string(), v + 1);
-        v + 1
+        if let Some(v) = self.versions.get_mut(base) {
+            *v += 1;
+            *v
+        } else {
+            self.versions.insert(base.to_string(), 1);
+            1
+        }
     }
 
     /// 为「短路/三元降级成显式 CFG」分配一个**真局部**结果名。
@@ -473,7 +488,7 @@ impl Builder {
     fn cur_inst_count(&self) -> usize {
         self.func
             .blocks
-            .get(&self.cur)
+            .get(self.cur.as_str())
             .map(|b| b.insts.len())
             .unwrap_or(usize::MAX)
     }
@@ -487,7 +502,7 @@ impl Builder {
     ///   * 给**用户对象**赋值（dest 不是合成临时值）：`x++` 在本 IR 里就是一条
     ///     dest 为 `x.N` 的纯加法，但重建后它是一条用户可见的赋值，两侧都跑就是错。
     fn emitted_is_pure(&self, from: usize) -> bool {
-        let Some(bb) = self.func.blocks.get(&self.cur) else {
+        let Some(bb) = self.func.blocks.get(self.cur.as_str()) else {
             return false;
         };
         bb.insts.iter().skip(from).all(|i| self.inst_is_pure(i))
@@ -683,8 +698,7 @@ impl Builder {
 
     /// 添加指令到当前 BB
     pub(super) fn emit(&mut self, inst: Inst) {
-        let cur = self.cur.clone();
-        if let Some(bb) = self.func.blocks.get_mut(&cur) {
+        if let Some(bb) = self.func.blocks.get_mut(self.cur.as_str()) {
             bb.insts.push(inst);
         }
     }
@@ -701,7 +715,9 @@ impl Builder {
             return; // 死块不是真实路径；非汇合目标不需要逐边快照
         }
         self.edge_state
-            .insert((from.to_string(), to.to_string()), self.current.clone());
+            .entry(to.to_string())
+            .or_default()
+            .insert(from.to_string(), self.current.clone());
         self.edge_clones += 1;
         self.edge_vars += self.current.len();
         // 只登记，不在每次接线时线性查重：`(from,to)` 可能被 `set_term` /
@@ -791,9 +807,13 @@ impl Builder {
             // `merge_join` 前的一次全表克隆，也让大 switch 的边快照在合并后
             // 立即释放。若同一汇合块被第二次请求，`remove` 返回 `None` ⇒ 放弃
             // 合并（与「有边没记录」同一保守退路）。
-            let m = self.edge_state.remove(&(p.clone(), join_bb.to_string()))?;
+            let m = self
+                .edge_state
+                .get_mut(join_bb)
+                .and_then(|by_pred| by_pred.remove(&p))?;
             maps.push((p, m));
         }
+        self.edge_state.remove(join_bb);
         let incoming: Vec<(&str, &HashMap<String, SsaVar>)> =
             maps.iter().map(|(p, m)| (p.as_str(), m)).collect();
         Some(self.merge_join(join_bb, pre, &incoming))
@@ -833,26 +853,31 @@ impl Builder {
         bases.sort();
         let mut phis: Vec<Phi> = Vec::new();
         for base in bases {
-            let vars: Vec<SsaVar> = incoming
-                .iter()
-                .map(|(_, m)| m.get(&base).cloned().unwrap_or_else(|| pre[&base].clone()))
-                .collect();
-            let all_same = vars.windows(2).all(|w| w[0].name() == w[1].name());
+            let first = incoming[0]
+                .1
+                .get(&base)
+                .cloned()
+                .unwrap_or_else(|| pre[&base].clone());
+            let all_same = incoming[1..].iter().all(|(_, m)| {
+                let v = m.get(&base).unwrap_or(&first);
+                v.base == first.base && v.version == first.version
+            });
             if all_same {
-                if let Some(v) = vars.first() {
-                    out.insert(base, v.clone());
-                }
+                out.insert(base, first);
                 continue;
             }
             let dest = SsaVar {
                 base: base.clone(),
                 version: self.next_version(&base),
-                ty: vars[0].ty.clone(),
-                span: vars[0].span.clone(),
+                ty: first.ty.clone(),
+                span: first.span.clone(),
             };
-            let inc: Vec<(SsaVar, String)> = vars
-                .into_iter()
-                .zip(incoming.iter().map(|(p, _)| (*p).to_string()))
+            let inc: Vec<(SsaVar, String)> = incoming
+                .iter()
+                .map(|(p, m)| {
+                    let v = m.get(&base).cloned().unwrap_or_else(|| pre[&base].clone());
+                    (v, (*p).to_string())
+                })
                 .collect();
             phis.push(Phi {
                 dest: dest.clone(),
@@ -885,8 +910,7 @@ impl Builder {
     /// 在 BB 末尾追加 phi (调用方负责在合适的 merge BB 上调用)
     #[allow(dead_code)]
     fn add_phi(&mut self, dest: SsaVar, incoming: Vec<(SsaVar, String)>) {
-        let cur = self.cur.clone();
-        if let Some(bb) = self.func.blocks.get_mut(&cur) {
+        if let Some(bb) = self.func.blocks.get_mut(self.cur.as_str()) {
             bb.phis.push(Phi { dest, incoming });
         }
     }
@@ -1443,10 +1467,10 @@ impl Builder {
                 // 只剩纯的比较 —— 只看当前块会判成「纯」⇒ 短路丢失 ⇒ `lua_assert`
                 // 对 mode≠iABC 的合法指令也触发 (见 [`Builder::emitted_since_is_pure`]).
                 let short_circuit_rhs = matches!(op, BinOp::AndAnd | BinOp::OrOr);
-                let rhs_marks = self.inst_marks();
+                let rhs_marks = short_circuit_rhs.then(|| self.inst_marks());
                 let ro = self.lower_expr(r);
                 if short_circuit_rhs
-                    && !self.emitted_since_is_pure(&rhs_marks)
+                    && !self.emitted_since_is_pure(rhs_marks.as_ref().unwrap())
                     && !self.analysis_only
                 {
                     self.bail_cond = true;
@@ -3499,7 +3523,8 @@ fn build_ssa_once(
 ) -> Option<Function> {
     // 诊断探针：`DCC_SSA_BUILD_COUNT=1` 时按函数名统计本函数被构建了几次 IR
     // （探针遍 + 真实遍 + analysis 遍 + cond-cfg 重试遍）。只读诊断，不进产物。
-    if std::env::var_os("DCC_SSA_BUILD_COUNT").is_some() {
+    static BUILD_COUNT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *BUILD_COUNT.get_or_init(|| std::env::var_os("DCC_SSA_BUILD_COUNT").is_some()) {
         crate::pass_probe::count_build(&f.name.name);
     }
     // L3 严格通道：先探测同名异型局部；有冲突就克隆一份 AST 按词法作用域
@@ -3561,7 +3586,7 @@ fn build_ssa_once(
     // 严格重建通道不能吃这份近似：上面已把剩余 switch 降成标签+goto；若仍有
     // 未列举 switch（降级残留），拒收回 AST 原形而不是静默丢 fallthrough。
     let switch_analysis = analysis_only
-        && std::env::var("DCC_SSA_SWITCH_ANALYSIS").as_deref() != Ok("0")
+        && ssa_switch_analysis_enabled()
         && matches!(
             crate::ssa::structure::structured_reject(body).as_deref(),
             Some(why) if why.starts_with("switch")
@@ -3574,6 +3599,7 @@ fn build_ssa_once(
         }
         return None;
     }
+    let _s_decls = crate::pass_probe::span("run_ssa_passes#build_decls");
     let mut func = Function::new(f.name.name.to_string(), f.ret_ty.clone(), f.span.clone());
     func.is_cold = f.is_cold;
     func.is_hot = f.is_hot;
@@ -3590,6 +3616,7 @@ fn build_ssa_once(
         &mut decl_type_conflict,
         &mut all_decl_conflicts,
     );
+    drop(_s_decls);
     // 同名局部被不同类型重复声明：SSA 按基名建版本，重建只能发一条声明，无法
     // 同时表达两种宽度/符号。整函数退回 AST 通路（与局部 register asm 同一处置）。
     //
@@ -3649,7 +3676,10 @@ fn build_ssa_once(
             builder.define(v);
         }
     }
-    builder.lower_block(body);
+    {
+        let _s_lower = crate::pass_probe::span("run_ssa_passes#build_lower");
+        builder.lower_block(body);
+    }
     // 有任何表达式没能忠实降级 ⇒ 放弃整个函数的 SSA 化，该函数留在 AST 通道上。
     // 诊断窗口：`DCC_SSA_BAIL=1` 打印函数名与原因（丢优化与拿到错值在产物上很像，
     // 没有原因就只能猜，同 `DCC_PIPE_DUMP` 的理由）。
@@ -3683,6 +3713,7 @@ fn build_ssa_once(
         targets.dedup();
         targets
     });
+    let _s_post = crate::pass_probe::span("run_ssa_passes#build_post");
     let mut func = builder.func;
     func.cond_retry = if_cond_cfg;
     if let Some(targets) = &dispatch_targets {
@@ -3721,13 +3752,21 @@ fn build_ssa_once(
     //
     // 只对**本轮新放行的 switch 函数**生效；其它 goto/label 函数保持原样，
     // 产物逐字节不变。`DCC_ANALYSIS_PHIS=1` 强制保留（A/B 与定位）。
-    let skip_analysis_phis = analysis_only
-        && switch_analysis
-        && std::env::var("DCC_ANALYSIS_PHIS").as_deref() != Ok("1");
+    let skip_analysis_phis = analysis_only && switch_analysis && analysis_phis_enabled();
     if !skip_analysis_phis {
-        insert_loop_phis(&mut func, !builder_joined_exits, !analysis_only && join_phi_enabled());
+        {
+            let _s_phi = crate::pass_probe::span("run_ssa_passes#build_phi_loop");
+            insert_loop_phis(
+                &mut func,
+                !builder_joined_exits,
+                !analysis_only && join_phi_enabled(),
+            );
+        }
         // Insert phi nodes at label BBs for goto targets
-        insert_label_phis(&mut func, &builder.label_bbs, &builder.label_var_snapshots);
+        {
+            let _s_phi = crate::pass_probe::span("run_ssa_passes#build_phi_label");
+            insert_label_phis(&mut func, &builder.label_bbs, &builder.label_var_snapshots);
+        }
     }
     // `goto *expr` 的边放在 phi 插入**之后**接：目标集合是全部 label BB，
     // 若在 phi 插入前接上，解释器主循环会得到 85×85 条两两互达的边，`is_back_edge`
@@ -3756,8 +3795,13 @@ fn build_ssa_once(
     }
     // 上面的 phi 插入与构建期的循环旋转都改过 terminator, 此处统一刷新 CFG 缓存:
     // `find_loop_body_multi` 等分析沿 `preds` 反向走, 看到旧边就会把循环体算错。
-    refresh_cfg(&mut func);
-    if std::env::var_os("DCC_MEMDBG").is_some() {
+    {
+        let _s_refresh = crate::pass_probe::span("run_ssa_passes#build_refresh");
+        refresh_cfg(&mut func);
+    }
+    drop(_s_post);
+    static MEMDBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *MEMDBG.get_or_init(|| std::env::var_os("DCC_MEMDBG").is_some()) {
         // 审计读数：大函数（解释器主循环 / 巨型 switch）上 `edge_vars` 是最能
         // 提前暴露「O(边数 × 变量数)」的单一数字。
         eprintln!(
