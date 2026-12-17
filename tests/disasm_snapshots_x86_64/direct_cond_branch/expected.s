@@ -9,9 +9,6 @@ mov $0x1,%eax
 ret
 mov $0x2,%eax
 ret
-ret
-jmp <j_signed>
-jmp <j_signed>
 <nop padding>
 j_unsigned:
 cmp %esi,%edi
@@ -24,9 +21,6 @@ mov $0x1,%eax
 ret
 mov $0x2,%eax
 ret
-ret
-jmp <j_unsigned>
-jmp <j_unsigned>
 <nop padding>
 j_narrow:
 movzbl %dil,%eax
@@ -36,8 +30,6 @@ mov $0x0,%eax
 ret
 mov $0x1,%eax
 ret
-ret
-jmp <j_narrow>
 <nop padding>
 j_ptr:
 cmp $0x0,%rdi
@@ -50,9 +42,6 @@ mov $0x1,%eax
 ret
 mov $0x2,%eax
 ret
-ret
-jmp <j_ptr>
-jmp <j_ptr>
 <nop padding>
 j_ternary:
 cmp %esi,%edi
@@ -60,26 +49,15 @@ mov $0x16,%eax
 mov $0xb,%r10d
 cmovl %r10d,%eax
 ret
-ret
 <nop padding>
 j_dowhile:
 mov $0x0,%ecx
-mov $0x1,%eax
-test %eax,%eax
-je <j_dowhile>
 lea (%rdi,%rcx,1),%ecx
 lea -0x1(%rdi),%edi
 cmp $0x0,%edi
-jle <j_dowhile>
-jmp <j_dowhile>
+jg <j_dowhile>
 mov %rcx,%rax
 ret
-jmp <j_dowhile>
-jmp <j_dowhile>
-jmp <j_dowhile>
-jmp <j_dowhile>
-ret
-<nop padding>
 j_float_still_materializes:
 ucomisd %xmm1,%xmm0
 setb %al
@@ -93,8 +71,7 @@ mov $0x0,%eax
 ret
 mov $0x1,%eax
 ret
-ret
-jmp <j_float_still_materializes>
+<nop padding>
 j_bitfield_still_materializes:
 mov (%rdi),%eax
 and $0x7,%eax
@@ -104,11 +81,9 @@ mov $0x0,%eax
 ret
 mov $0x1,%eax
 ret
-ret
-jmp <j_bitfield_still_materializes>
+<nop padding>
 j_nested_value_via_copy:
 mov $0x0,%eax
-ret
 ret
 <nop padding>
 j_bool_result_via_copy:
@@ -118,5 +93,3 @@ mov $0x0,%eax
 ret
 mov $0x1,%eax
 ret
-ret
-jmp <j_bool_result_via_copy>

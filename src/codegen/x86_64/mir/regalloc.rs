@@ -302,7 +302,7 @@ pub(crate) fn inst_uses_defs_raw(inst: &MirInst) -> (Vec<Reg>, Vec<Reg>) {
     (uses, defs)
 }
 
-fn term_uses(term: &MirTerm, out: &mut Vec<Reg>) {
+pub(crate) fn term_uses(term: &MirTerm, out: &mut Vec<Reg>) {
     match term {
         MirTerm::Branch { cond, .. } => out.push(*cond),
         MirTerm::Ret { val: Some(v), .. } => push_value_reg(v, out),

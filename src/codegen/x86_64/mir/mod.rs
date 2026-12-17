@@ -1,4 +1,5 @@
 // src/codegen/x86_64/mir/mod.rs - x86_64 MIR backend.
+pub(crate) mod cfgopt;
 pub(crate) mod emit;
 pub(crate) mod frame;
 pub(crate) mod ir;

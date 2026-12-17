@@ -6,9 +6,6 @@ mov %rsi,%rdi
 call *%rax
 pop %r13
 ret
-pop %r13
-ret
-<nop padding>
 caller_calls:
 push %r13
 mov %rsp,%r13

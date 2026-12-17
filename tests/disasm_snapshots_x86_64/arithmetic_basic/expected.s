@@ -21,12 +21,10 @@ lea (%r9,%r8,1),%eax
 lea (%rax,%rsi,1),%eax
 lea (%rax,%rdx,1),%eax
 ret
-ret
 <nop padding>
 arith_unsigned:
 shl $0x4,%edi
 shr $0x4,%esi
-or %esi,%edi
-mov %rdi,%rax
-ret
+or %edi,%esi
+mov %rsi,%rax
 ret

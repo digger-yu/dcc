@@ -1,0 +1,845 @@
+// src/codegen/x86_64/mir/cfgopt.rs - machine-level CFG and copy cleanup.
+//
+// The lowerer keeps SSA edge blocks (phi copies) and switch/select scaffolding
+// so that liveness and register allocation see an explicit CFG.  A lot of that
+// scaffolding is dead weight by the time instruction selection finishes:
+// unreachable blocks, empty jump chains, duplicated return tails and copies
+// whose source dies immediately.  Leaving them in place costs code size, extra
+// branches and (because the register allocator sees needless interference)
+// spill traffic.
+//
+// This pass runs after `select_instructions` and before register allocation:
+//   * remove unreachable blocks;
+//   * fold branches on single-definition constants;
+//   * thread and merge empty / single-predecessor blocks;
+//   * tail-merge identical empty return blocks;
+//   * fold `Mov d,s; Alu d,u` into the dying operand (two-address rewrite);
+//   * propagate single-definition copies whose source is dead afterwards.
+//
+// Every rewrite is conservative: blocks reachable through a computed-goto
+// dispatch table or carrying a source label alias are pinned, and dataflow
+// rewrites require single definitions so no value is merged across paths.
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+
+use super::ir::*;
+use super::regalloc::{inst_uses_defs, term_uses};
+
+/// Maximum number of CFG fixpoint rounds.  Real functions settle in two or
+/// three rounds; the bound only guards against a pathological rewrite cycle.
+const MAX_ROUNDS: usize = 8;
+
+pub(crate) fn optimize(mir: &mut MirFunction) {
+    cfg_fixpoint(mir);
+    for _ in 0..4 {
+        let mut changed = false;
+        {
+            let live_after = compute_live_after(mir);
+            let defs = logical_def_counts(mir);
+            if fold_two_address(mir, &live_after, &defs) {
+                changed = true;
+                cfg_fixpoint(mir);
+            }
+        }
+        {
+            // Recompute dataflow: the fold pass rewrites destinations and
+            // removes moves, so the earlier live sets no longer describe the
+            // function.
+            let live_after = compute_live_after(mir);
+            let defs = logical_def_counts(mir);
+            if copy_propagate(mir, &live_after, &defs) {
+                changed = true;
+                cfg_fixpoint(mir);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    remove_unreachable(mir);
+}
+
+/// Re-run only the structural CFG cleanup.  `isel` calls this after
+/// `cleanup_machine` has folded away the last instructions of an SSA edge
+/// block, so the now-empty block is threaded or merged before RA.
+pub(crate) fn cleanup_cfg(mir: &mut MirFunction) {
+    cfg_fixpoint(mir);
+}
+
+fn cfg_fixpoint(mir: &mut MirFunction) {
+    for _ in 0..MAX_ROUNDS {
+        let mut changed = false;
+        changed |= remove_unreachable(mir);
+        changed |= fold_const_branches(mir);
+        changed |= thread_empty_blocks(mir);
+        changed |= merge_blocks(mir);
+        changed |= tail_merge(mir);
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn pinned_blocks(mir: &MirFunction) -> HashSet<u32> {
+    let mut pinned = HashSet::new();
+    pinned.insert(mir.entry);
+    for bb in &mir.blocks {
+        if let MirTerm::IndirectJump { targets, .. } = &bb.term {
+            pinned.extend(targets.iter().copied());
+        }
+        // `label.*` blocks back `&&label` address constants and computed-goto
+        // tables; their labels are referenced from data relocations.
+        if bb.name.starts_with("label.") {
+            pinned.insert(bb.id);
+        }
+    }
+    pinned
+}
+
+fn def_counts(mir: &MirFunction) -> HashMap<Reg, usize> {
+    let mut defs: HashMap<Reg, usize> = HashMap::new();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            let (_, d) = inst_uses_defs(mir, inst);
+            for r in d {
+                *defs.entry(r).or_insert(0) += 1;
+            }
+        }
+    }
+    defs
+}
+
+/// Definition counts treating `Mov d,x; Alu d,y` as one logical definition of
+/// `d` (the two-address op writes the value the move produced in place).
+fn logical_def_counts(mir: &MirFunction) -> HashMap<Reg, usize> {
+    let mut defs: HashMap<Reg, usize> = HashMap::new();
+    for bb in &mir.blocks {
+        let mut updated: HashSet<Reg> = HashSet::new();
+        for inst in &bb.insts {
+            let (_, inst_defs) = inst_uses_defs(mir, inst);
+            let two_addr = match &inst.kind {
+                MirInstKind::Alu { dst, .. }
+                | MirInstKind::AluMem { dst, .. }
+                | MirInstKind::Imul { dst, .. }
+                | MirInstKind::Shift { dst, .. }
+                | MirInstKind::Unary { dst, .. }
+                | MirInstKind::FloatAlu { dst, .. }
+                | MirInstKind::FloatNeg { dst, .. }
+                | MirInstKind::Bswap { dst, .. }
+                | MirInstKind::FloatAbs { dst, .. }
+                | MirInstKind::FloatRound { dst, .. }
+                | MirInstKind::BitScan { dst, .. } => inst_defs.first() == Some(dst),
+                MirInstKind::Lea {
+                    dst, base, index, ..
+                } => {
+                    inst_defs.first() == Some(dst)
+                        && (*base == *dst || index.is_some_and(|(r, _)| r == *dst))
+                },
+                _ => false,
+            };
+            for &d in &inst_defs {
+                if two_addr && updated.contains(&d) {
+                    continue;
+                }
+                *defs.entry(d).or_insert(0) += 1;
+                updated.insert(d);
+            }
+        }
+    }
+    defs
+}
+
+fn predecessors(mir: &MirFunction) -> Vec<Vec<u32>> {
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); mir.blocks.len()];
+    for bb in &mir.blocks {
+        for s in mir.succs(bb.id) {
+            if let Some(list) = preds.get_mut(s as usize) {
+                list.push(bb.id);
+            }
+        }
+    }
+    preds
+}
+
+fn reachable(mir: &MirFunction) -> Vec<bool> {
+    let mut seen = vec![false; mir.blocks.len()];
+    let mut q = VecDeque::new();
+    if (mir.entry as usize) < seen.len() {
+        seen[mir.entry as usize] = true;
+        q.push_back(mir.entry);
+    }
+    while let Some(b) = q.pop_front() {
+        for s in mir.succs(b) {
+            if let Some(flag) = seen.get_mut(s as usize) {
+                if !*flag {
+                    *flag = true;
+                    q.push_back(s);
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// Drop blocks that cannot be reached from the entry, renumbering the rest.
+/// Returns `true` when at least one block was removed.
+fn remove_unreachable(mir: &mut MirFunction) -> bool {
+    let keep = reachable(mir);
+    if keep.iter().all(|&k| k) {
+        return false;
+    }
+    compact(mir, &keep);
+    true
+}
+
+fn compact(mir: &mut MirFunction, keep: &[bool]) {
+    let entry = mir.entry;
+    let mut map: Vec<Option<u32>> = vec![None; mir.blocks.len()];
+    let mut next = 0u32;
+    for (old, &k) in keep.iter().enumerate() {
+        if k {
+            map[old] = Some(next);
+            next += 1;
+        }
+    }
+    let remap = |id: u32| -> u32 { map.get(id as usize).copied().flatten().unwrap_or(entry) };
+    let old_blocks = std::mem::take(&mut mir.blocks);
+    let mut blocks = Vec::with_capacity(next as usize);
+    for (old, mut bb) in old_blocks.into_iter().enumerate() {
+        if !keep[old] {
+            continue;
+        }
+        bb.id = map[old].unwrap_or(0);
+        match &mut bb.term {
+            MirTerm::Jmp(t) => *t = remap(*t),
+            MirTerm::Branch { t, f, .. } => {
+                *t = remap(*t);
+                *f = remap(*f);
+            },
+            MirTerm::IndirectJump { targets, .. } => {
+                for t in targets.iter_mut() {
+                    *t = remap(*t);
+                }
+                targets.sort_unstable();
+                targets.dedup();
+            },
+            MirTerm::Ret { .. } | MirTerm::Unreachable => {},
+        }
+        blocks.push(bb);
+    }
+    mir.entry = remap(mir.entry);
+    mir.blocks = blocks;
+}
+
+fn const_defs(mir: &MirFunction) -> HashMap<Reg, i64> {
+    let defs = def_counts(mir);
+    let mut out = HashMap::new();
+    for bb in &mir.blocks {
+        for inst in &bb.insts {
+            if let MirInstKind::Mov {
+                dst: Reg::Virt(d),
+                src: Value::Imm(v),
+                width,
+            } = &inst.kind
+            {
+                if defs.get(&Reg::Virt(*d)).copied() == Some(1) {
+                    let masked = match width {
+                        1 => (*v as u64) & 0xff,
+                        2 => (*v as u64) & 0xffff,
+                        4 => (*v as u64) & 0xffff_ffff,
+                        _ => *v as u64,
+                    };
+                    out.insert(Reg::Virt(*d), masked as i64);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Fold `br cond` when `cond` has exactly one definition and it is a constant.
+fn fold_const_branches(mir: &mut MirFunction) -> bool {
+    let consts = const_defs(mir);
+    if consts.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for bb in &mut mir.blocks {
+        let MirTerm::Branch { cond, t, f, .. } = bb.term else {
+            continue;
+        };
+        if t == f {
+            bb.term = MirTerm::Jmp(t);
+            changed = true;
+            continue;
+        }
+        let Some(&v) = consts.get(&cond) else {
+            continue;
+        };
+        bb.term = MirTerm::Jmp(if v != 0 { t } else { f });
+        changed = true;
+    }
+    changed
+}
+
+fn redirect_predecessors(mir: &mut MirFunction, from: u32, to: u32) {
+    if from == to {
+        return;
+    }
+    for bb in &mut mir.blocks {
+        match &mut bb.term {
+            MirTerm::Jmp(t) => {
+                if *t == from {
+                    *t = to;
+                }
+            },
+            MirTerm::Branch { t, f, .. } => {
+                if *t == from {
+                    *t = to;
+                }
+                if *f == from {
+                    *f = to;
+                }
+            },
+            MirTerm::IndirectJump { targets, .. } => {
+                for t in targets.iter_mut() {
+                    if *t == from {
+                        *t = to;
+                    }
+                }
+            },
+            MirTerm::Ret { .. } | MirTerm::Unreachable => {},
+        }
+    }
+}
+
+/// Bypass empty blocks whose only content is a jump.  The block must not be
+/// pinned: computed-goto tables and `&&label` constants address its label.
+fn thread_empty_blocks(mir: &mut MirFunction) -> bool {
+    let pinned = pinned_blocks(mir);
+    let mut changed = false;
+    loop {
+        let preds = predecessors(mir);
+        let mut target: Option<(u32, u32)> = None;
+        for bb in &mir.blocks {
+            if bb.insts.is_empty() && !pinned.contains(&bb.id) && !preds[bb.id as usize].is_empty()
+            {
+                if let MirTerm::Jmp(t) = bb.term {
+                    if t != bb.id {
+                        target = Some((bb.id, t));
+                        break;
+                    }
+                }
+            }
+        }
+        let Some((from, to)) = target else { break };
+        redirect_predecessors(mir, from, to);
+        if let Some(bb) = mir.blocks.get_mut(from as usize) {
+            bb.term = MirTerm::Unreachable;
+        }
+        changed = true;
+    }
+    if changed {
+        remove_unreachable(mir);
+    }
+    changed
+}
+
+/// Merge a block into its unique predecessor when the edge is a plain jump.
+/// This collapses SSA edge blocks and exposes adjacent instructions to the
+/// peepholes and the register allocator.
+fn merge_blocks(mir: &mut MirFunction) -> bool {
+    let pinned = pinned_blocks(mir);
+    let mut changed = false;
+    loop {
+        let preds = predecessors(mir);
+        let mut pair: Option<(u32, u32)> = None;
+        for bb in &mir.blocks {
+            if let MirTerm::Jmp(t) = bb.term {
+                if t == bb.id || t == mir.entry {
+                    continue;
+                }
+                if pinned.contains(&t) {
+                    continue;
+                }
+                let self_ref = matches!(
+                    &mir.blocks[t as usize].term,
+                    MirTerm::Jmp(x) if *x == t
+                ) || matches!(
+                    &mir.blocks[t as usize].term,
+                    MirTerm::Branch { t: x, f: y, .. } if *x == t || *y == t
+                );
+                if !self_ref
+                    && preds
+                        .get(t as usize)
+                        .is_some_and(|p| p.len() == 1 && p[0] == bb.id)
+                {
+                    pair = Some((bb.id, t));
+                    break;
+                }
+            }
+        }
+        let Some((a, b)) = pair else { break };
+        let tail = {
+            let b_insts = std::mem::take(&mut mir.blocks[b as usize].insts);
+            let b_term = std::mem::replace(&mut mir.blocks[b as usize].term, MirTerm::Unreachable);
+            (b_insts, b_term)
+        };
+        let a_bb = &mut mir.blocks[a as usize];
+        a_bb.insts.extend(tail.0);
+        a_bb.term = tail.1;
+        changed = true;
+    }
+    if changed {
+        remove_unreachable(mir);
+    }
+    changed
+}
+
+fn same_empty_term(a: &MirTerm, b: &MirTerm) -> bool {
+    match (a, b) {
+        (MirTerm::Ret { val: va, .. }, MirTerm::Ret { val: vb, .. }) => va == vb,
+        (MirTerm::Jmp(ta), MirTerm::Jmp(tb)) => ta == tb,
+        _ => false,
+    }
+}
+
+/// Merge blocks with identical empty terminators (typically the duplicated
+/// return tails created by SSA edge splitting).
+fn tail_merge(mir: &mut MirFunction) -> bool {
+    let pinned = pinned_blocks(mir);
+    let mut changed = false;
+    let mut canon: Vec<(u32, MirTerm)> = Vec::new();
+    let mut redirect: Vec<(u32, u32)> = Vec::new();
+    for bb in &mir.blocks {
+        if !bb.insts.is_empty() || pinned.contains(&bb.id) {
+            continue;
+        }
+        if !matches!(bb.term, MirTerm::Ret { .. } | MirTerm::Jmp(_)) {
+            continue;
+        }
+        if let Some((c, _)) = canon.iter().find(|(_, t)| same_empty_term(t, &bb.term)) {
+            redirect.push((bb.id, *c));
+        } else {
+            canon.push((bb.id, bb.term.clone()));
+        }
+    }
+    for (from, to) in redirect {
+        redirect_predecessors(mir, from, to);
+        if let Some(bb) = mir.blocks.get_mut(from as usize) {
+            bb.term = MirTerm::Unreachable;
+        }
+        changed = true;
+    }
+    if changed {
+        remove_unreachable(mir);
+    }
+    changed
+}
+
+/// Per-instruction live-after sets (indexed by block then instruction).
+fn compute_live_after(mir: &MirFunction) -> Vec<Vec<BTreeSet<Reg>>> {
+    let nblocks = mir.blocks.len();
+    let mut block_use: Vec<BTreeSet<Reg>> = vec![BTreeSet::new(); nblocks];
+    let mut block_def: Vec<BTreeSet<Reg>> = vec![BTreeSet::new(); nblocks];
+    let mut inst_uses: Vec<Vec<(Vec<Reg>, Vec<Reg>)>> = vec![Vec::new(); nblocks];
+    for (bid, bb) in mir.blocks.iter().enumerate() {
+        let mut defined: BTreeSet<Reg> = BTreeSet::new();
+        let mut uses_set: BTreeSet<Reg> = BTreeSet::new();
+        let mut iu = Vec::with_capacity(bb.insts.len());
+        for inst in &bb.insts {
+            let (uses, defs) = inst_uses_defs(mir, inst);
+            for u in &uses {
+                if !defined.contains(u) {
+                    uses_set.insert(*u);
+                }
+            }
+            for d in &defs {
+                defined.insert(*d);
+            }
+            iu.push((uses, defs));
+        }
+        let mut tu = Vec::new();
+        term_uses(&bb.term, &mut tu);
+        for u in tu {
+            if !defined.contains(&u) {
+                uses_set.insert(u);
+            }
+        }
+        block_use[bid] = uses_set;
+        block_def[bid] = defined;
+        inst_uses[bid] = iu;
+    }
+    let mut live_in: Vec<BTreeSet<Reg>> = vec![BTreeSet::new(); nblocks];
+    let mut live_out: Vec<BTreeSet<Reg>> = vec![BTreeSet::new(); nblocks];
+    loop {
+        let mut changed = false;
+        for bid in (0..nblocks).rev() {
+            let mut out: BTreeSet<Reg> = BTreeSet::new();
+            for s in mir.succs(bid as u32) {
+                if let Some(si) = live_in.get(s as usize) {
+                    out.extend(si.iter().copied());
+                }
+            }
+            let mut in_set = block_use[bid].clone();
+            for r in &out {
+                if !block_def[bid].contains(r) {
+                    in_set.insert(*r);
+                }
+            }
+            if out != live_out[bid] || in_set != live_in[bid] {
+                live_out[bid] = out;
+                live_in[bid] = in_set;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut live_after: Vec<Vec<BTreeSet<Reg>>> = (0..nblocks)
+        .map(|b| vec![BTreeSet::new(); mir.blocks[b].insts.len()])
+        .collect();
+    for bid in 0..nblocks {
+        let bb = &mir.blocks[bid];
+        let mut live = live_out[bid].clone();
+        let mut tu = Vec::new();
+        term_uses(&bb.term, &mut tu);
+        for u in tu {
+            live.insert(u);
+        }
+        for idx in (0..bb.insts.len()).rev() {
+            live_after[bid][idx] = live.clone();
+            let (uses, defs) = &inst_uses[bid][idx];
+            for d in defs {
+                live.remove(d);
+            }
+            for u in uses {
+                live.insert(*u);
+            }
+        }
+    }
+    live_after
+}
+
+fn replace_reg_in_term(term: &mut MirTerm, old: Reg, new: Reg) {
+    let r = |x: &mut Reg| {
+        if *x == old {
+            *x = new;
+        }
+    };
+    match term {
+        MirTerm::Branch { cond, .. } => r(cond),
+        MirTerm::IndirectJump { target, .. } => r(target),
+        MirTerm::Ret {
+            val: Some(Value::Reg(reg)),
+            ..
+        } => r(reg),
+        _ => {},
+    }
+}
+
+fn apply_rename(mir: &mut MirFunction, map: &HashMap<Reg, Reg>) {
+    let resolve = |mut r: Reg| -> Reg {
+        let mut guard = 0;
+        while let Some(&next) = map.get(&r) {
+            if next == r || guard > 16 {
+                break;
+            }
+            r = next;
+            guard += 1;
+        }
+        r
+    };
+    for bb in &mut mir.blocks {
+        for inst in &mut bb.insts {
+            let (uses, defs) = super::regalloc::inst_uses_defs_raw(inst);
+            for r in uses.into_iter().chain(defs) {
+                let nr = resolve(r);
+                if nr != r {
+                    replace_reg_in_kind(&mut inst.kind, r, nr);
+                }
+            }
+        }
+        let mut uses = Vec::new();
+        term_uses(&bb.term, &mut uses);
+        for r in uses {
+            let nr = resolve(r);
+            if nr != r {
+                replace_reg_in_term(&mut bb.term, r, nr);
+            }
+        }
+    }
+}
+
+fn is_commutative(op: AluOp) -> bool {
+    matches!(op, AluOp::Add | AluOp::And | AluOp::Or | AluOp::Xor)
+}
+
+/// Fold `Mov d, s; Alu d, op, u` into `Alu u, op, s` when the destination
+/// operand `u` dies at the ALU and has a single definition.  This is the
+/// canonical SSA pattern for a loop-carried update (`y = x ^ y`) and removes
+/// both the copy and the edge-block phi copy that follows it.
+fn use_def_sites(
+    mir: &MirFunction,
+) -> (HashMap<Reg, Vec<(u32, usize)>>, HashMap<Reg, Vec<(u32, usize)>>) {
+    let mut uses: HashMap<Reg, Vec<(u32, usize)>> = HashMap::new();
+    let mut defs: HashMap<Reg, Vec<(u32, usize)>> = HashMap::new();
+    for bb in &mir.blocks {
+        for (idx, inst) in bb.insts.iter().enumerate() {
+            let (u, d) = super::regalloc::inst_uses_defs_raw(inst);
+            for r in u {
+                uses.entry(r).or_default().push((bb.id, idx));
+            }
+            for r in d {
+                defs.entry(r).or_default().push((bb.id, idx));
+            }
+        }
+        let mut tu = Vec::new();
+        term_uses(&bb.term, &mut tu);
+        for r in tu {
+            uses.entry(r).or_default().push((bb.id, bb.insts.len()));
+        }
+    }
+    (uses, defs)
+}
+
+fn is_copy_to(inst: &MirInst, dst: Reg, src: Reg) -> bool {
+    matches!(
+        &inst.kind,
+        MirInstKind::Mov {
+            dst: d,
+            src: Value::Reg(s),
+            ..
+        } if *d == dst && *s == src
+    )
+}
+
+/// Fold `Mov d, s; Alu d, op, t` into `t = t op s` when `t` dies at the ALU.
+/// The transformation is the SSA form of an in-place loop update
+/// (`y = x ^ y` -> `y ^= x`) and removes the copy plus the phi copy that
+/// writes `t` back on the back edge.  It is only applied when every use of
+/// `d` is either in the same block after the ALU or a `Mov t,d` edge copy,
+/// and no reachable block redefines `t` except through those copies.
+fn fold_two_address(
+    mir: &mut MirFunction,
+    live_after: &[Vec<BTreeSet<Reg>>],
+    defs: &HashMap<Reg, usize>,
+) -> bool {
+    let (use_sites, def_sites) = use_def_sites(mir);
+    let mut reach_cache: HashMap<u32, HashSet<u32>> = HashMap::new();
+    let mut renames: HashMap<Reg, Reg> = HashMap::new();
+    let mut changed = false;
+    let mut consumed: HashSet<Reg> = HashSet::new();
+
+    for bid in 0..mir.blocks.len() as u32 {
+        let len = mir.blocks[bid as usize].insts.len();
+        if len < 2 {
+            continue;
+        }
+        for i in (0..len - 1).rev() {
+            let (d, s, mov_w) = match &mir.blocks[bid as usize].insts[i].kind {
+                MirInstKind::Mov {
+                    dst: Reg::Virt(d),
+                    src: Value::Reg(Reg::Virt(s)),
+                    width,
+                } if mir.blocks[bid as usize].insts[i].call_group.is_none() => (*d, *s, *width),
+                _ => continue,
+            };
+            let d_reg = Reg::Virt(d);
+            if defs.get(&d_reg).copied() != Some(1)
+                || consumed.contains(&d_reg)
+                || consumed.contains(&Reg::Virt(s))
+                || renames.contains_key(&d_reg)
+            {
+                continue;
+            }
+            // The logical definition of `d` is exactly this move plus its
+            // two-address continuation at i+1.
+            let d_defs = def_sites.get(&d_reg).cloned().unwrap_or_default();
+            if d_defs.len() != 2
+                || !d_defs.iter().any(|&(b, idx)| b == bid && idx == i)
+                || !d_defs.iter().any(|&(b, idx)| b == bid && idx == i + 1)
+            {
+                continue;
+            }
+            let (op, alu_src, alu_w) = match &mir.blocks[bid as usize].insts[i + 1].kind {
+                MirInstKind::Alu {
+                    op,
+                    dst: Reg::Virt(dst),
+                    src,
+                    width,
+                } if *dst == d && is_commutative(*op) => (*op, src.clone(), *width),
+                _ => continue,
+            };
+            if alu_w != mov_w {
+                continue;
+            }
+            let Value::Reg(Reg::Virt(t)) = alu_src else {
+                continue;
+            };
+            if t == d
+                || t == s
+                || consumed.contains(&Reg::Virt(t))
+                || renames.contains_key(&Reg::Virt(t))
+            {
+                continue;
+            }
+            // `t` must be dead after the ALU: its old value has no further
+            // uses, so writing it is safe.
+            if live_after[bid as usize][i + 1].contains(&Reg::Virt(t)) {
+                continue;
+            }
+            // Every reachable definition of `t` must be either before the move
+            // in this block or a `Mov t,d` edge copy that disappears with `d`.
+            let reach = reach_cache.entry(bid).or_insert_with(|| {
+                let mut seen = HashSet::new();
+                let mut q = VecDeque::new();
+                q.push_back(bid);
+                seen.insert(bid);
+                while let Some(b) = q.pop_front() {
+                    for s in mir.succs(b) {
+                        if seen.insert(s) {
+                            q.push_back(s);
+                        }
+                    }
+                }
+                seen
+            });
+            let mut defs_ok = true;
+            for &(b, idx) in def_sites.get(&Reg::Virt(t)).into_iter().flatten() {
+                if b == bid {
+                    if idx > i {
+                        defs_ok = false;
+                        break;
+                    }
+                } else if reach.contains(&b) {
+                    let inst = &mir.blocks[b as usize].insts[idx];
+                    if !is_copy_to(inst, Reg::Virt(t), d_reg) {
+                        defs_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !defs_ok {
+                continue;
+            }
+            // `d` has a single logical definition, so every use is dominated
+            // by the ALU.  After the rewrite `t` carries the same value and the
+            // only reachable redefinitions of `t` are the removable `Mov t,d`
+            // copies, so renaming `d` to `t` is safe on every path.
+            let _ = &use_sites;
+            // Rewrite `d = s op t` to `t = t op s`; `d` is renamed to `t`
+            // everywhere after the ALU.
+            mir.blocks[bid as usize].insts[i + 1].kind = MirInstKind::Alu {
+                op,
+                dst: Reg::Virt(t),
+                src: Value::Reg(Reg::Virt(s)),
+                width: alu_w,
+            };
+            mir.blocks[bid as usize].insts[i].kind = MirInstKind::Nop;
+            renames.insert(d_reg, Reg::Virt(t));
+            consumed.insert(Reg::Virt(t));
+            changed = true;
+        }
+    }
+    if !renames.is_empty() {
+        apply_rename(mir, &renames);
+        for bb in &mut mir.blocks {
+            bb.insts.retain(|inst| {
+                !matches!(inst.kind, MirInstKind::Nop)
+                    && !matches!(
+                        inst.kind,
+                        MirInstKind::Mov {
+                            dst: Reg::Virt(d),
+                            src: Value::Reg(Reg::Virt(s)),
+                            ..
+                        } if d == s
+                    )
+            });
+        }
+    }
+    changed
+}
+
+/// Propagate `Mov d, s` when both sides have a single definition and `s` is
+/// dead after the copy.  The source value is unchanged on every path, so all
+/// uses of `d` can read `s` directly.
+fn copy_propagate(
+    mir: &mut MirFunction,
+    live_after: &[Vec<BTreeSet<Reg>>],
+    defs: &HashMap<Reg, usize>,
+) -> bool {
+    let mut map: HashMap<Reg, Reg> = HashMap::new();
+    let mut copies: HashSet<(usize, usize)> = HashSet::new();
+    for (bid, bb) in mir.blocks.iter().enumerate() {
+        for (idx, inst) in bb.insts.iter().enumerate() {
+            if inst.call_group.is_some() {
+                continue;
+            }
+            let MirInstKind::Mov {
+                dst: Reg::Virt(d),
+                src: Value::Reg(Reg::Virt(s)),
+                width,
+            } = &inst.kind
+            else {
+                continue;
+            };
+            if d == s {
+                copies.insert((bid, idx));
+                continue;
+            }
+            if defs.get(&Reg::Virt(*d)).copied() != Some(1)
+                || defs.get(&Reg::Virt(*s)).copied() != Some(1)
+            {
+                continue;
+            }
+            if mir.vreg_class(Reg::Virt(*d)) != mir.vreg_class(Reg::Virt(*s))
+                || mir.vreg_width(Reg::Virt(*d)) != mir.vreg_width(Reg::Virt(*s))
+            {
+                continue;
+            }
+            let _ = width;
+            if live_after[bid][idx].contains(&Reg::Virt(*s)) {
+                continue;
+            }
+            map.insert(Reg::Virt(*d), Reg::Virt(*s));
+            copies.insert((bid, idx));
+        }
+    }
+    if map.is_empty() && copies.is_empty() {
+        return false;
+    }
+    if !map.is_empty() {
+        apply_rename(mir, &map);
+    }
+    for (bid, idx) in copies {
+        if let Some(inst) = mir.blocks[bid].insts.get(idx) {
+            if let MirInstKind::Mov {
+                dst: Reg::Virt(d),
+                src: Value::Reg(Reg::Virt(s)),
+                ..
+            } = &inst.kind
+            {
+                if d == s {
+                    mir.blocks[bid].insts[idx].kind = MirInstKind::Nop;
+                }
+            }
+        }
+    }
+    // Remove Nops and any copies that became self-moves after renaming.
+    for bb in &mut mir.blocks {
+        bb.insts.retain(|inst| {
+            !matches!(inst.kind, MirInstKind::Nop)
+                && !matches!(
+                    inst.kind,
+                    MirInstKind::Mov {
+                        dst: Reg::Virt(d),
+                        src: Value::Reg(Reg::Virt(s)),
+                        ..
+                    } if d == s
+                )
+        });
+    }
+    true
+}

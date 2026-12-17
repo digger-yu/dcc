@@ -4,14 +4,13 @@ mov (%rax),%eax
 and $0x3f,%eax
 mov %eax,%eax
 ret
-ret
+<nop padding>
 ret2:
 lea 0x0(%rip),%rax
 mov (%rax),%eax
 shr $0x6,%eax
 and $0x7ff,%eax
 mov %eax,%eax
-ret
 ret
 <nop padding>
 ret3:
@@ -21,7 +20,6 @@ shr $0x1,%eax
 and $0x7fff,%eax
 mov %eax,%eax
 ret
-ret
 <nop padding>
 ret4:
 lea 0x0(%rip),%rax
@@ -29,14 +27,13 @@ mov (%rax),%eax
 and $0x1f,%eax
 mov %eax,%eax
 ret
-ret
+<nop padding>
 ret5:
 lea 0x0(%rip),%rax
 mov (%rax),%eax
 shr $0x5,%eax
 and $0x1,%eax
 mov %eax,%eax
-ret
 ret
 <nop padding>
 ret6:
@@ -46,14 +43,12 @@ shr $0x6,%eax
 and $0x3ffffff,%eax
 mov %eax,%eax
 ret
-ret
 <nop padding>
 ret7:
 lea 0x0(%rip),%rax
 mov (%rax),%eax
 and $0xffff,%eax
 mov %eax,%eax
-ret
 ret
 <nop padding>
 ret8:
@@ -62,14 +57,12 @@ mov 0x2(%rax),%eax
 and $0xff,%eax
 mov %eax,%eax
 ret
-ret
 <nop padding>
 ret9:
 lea 0x0(%rip),%rax
 mov 0x3(%rax),%eax
 and $0xff,%eax
 mov %eax,%eax
-ret
 ret
 <nop padding>
 fn1_1:

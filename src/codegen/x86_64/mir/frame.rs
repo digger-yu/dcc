@@ -1135,8 +1135,80 @@ fn sanitize(name: &str) -> String {
 /// Greedy fallthrough block layout.  `prefix` is pinned (entry / prologue
 /// header); the rest is ordered by extending a trace through the best unplaced
 /// successor, then falling back to the next reachable block in source order.
-fn layout_block_order(mir: &MirFunction, prefix: &[u32], weights: &[f64]) -> Vec<u32> {
-    let all: Vec<u32> = mir.blocks.iter().map(|b| b.id).collect();
+/// Resolve chains of empty jump blocks to their final canonical target and
+/// rewrite every terminator to point at it.  The aliases themselves stay
+/// available as labels (placed immediately before the canonical target) so
+/// `&&label` addresses remain valid, while layout and fallthrough selection
+/// see the real control-flow edges and block weights.
+fn canonicalize_targets(mir: &mut MirFunction, pinned: &HashSet<u32>) -> HashMap<u32, u32> {
+    let n = mir.blocks.len();
+    let canonical = |mir: &MirFunction, id: u32| -> u32 {
+        let mut cur = id;
+        let mut seen: HashSet<u32> = HashSet::new();
+        while !pinned.contains(&cur) && (cur as usize) < n {
+            let bb = &mir.blocks[cur as usize];
+            if !bb.insts.is_empty() {
+                break;
+            }
+            match bb.term {
+                MirTerm::Jmp(t) if t != cur => {
+                    if !seen.insert(cur) {
+                        break;
+                    }
+                    cur = t;
+                },
+                _ => break,
+            }
+        }
+        cur
+    };
+    // Snapshot the canonical map first: rewriting a terminator while tracing
+    // another chain must not change an intermediate block's jmp target.
+    let map: Vec<u32> = (0..n as u32).map(|b| canonical(mir, b)).collect();
+    let fix = |t: u32| -> u32 { map.get(t as usize).copied().unwrap_or(t) };
+    for bb in &mut mir.blocks {
+        match &mut bb.term {
+            MirTerm::Jmp(t) => *t = fix(*t),
+            MirTerm::Branch { t, f, .. } => {
+                *t = fix(*t);
+                *f = fix(*f);
+            },
+            MirTerm::IndirectJump { targets, .. } => {
+                for t in targets.iter_mut() {
+                    *t = fix(*t);
+                }
+            },
+            MirTerm::Ret { .. } | MirTerm::Unreachable => {},
+        }
+    }
+    let mut alias = HashMap::new();
+    for b in 0..n as u32 {
+        if pinned.contains(&b) {
+            continue;
+        }
+        let bb = &mir.blocks[b as usize];
+        if bb.insts.is_empty() && matches!(bb.term, MirTerm::Jmp(t) if t != b) {
+            let target = map[b as usize];
+            if target != b {
+                alias.insert(b, target);
+            }
+        }
+    }
+    alias
+}
+
+fn layout_block_order(
+    mir: &MirFunction,
+    prefix: &[u32],
+    weights: &[f64],
+    alias: &HashMap<u32, u32>,
+) -> Vec<u32> {
+    let all: Vec<u32> = mir
+        .blocks
+        .iter()
+        .map(|b| b.id)
+        .filter(|b| !alias.contains_key(b))
+        .collect();
     let all_set: HashSet<u32> = all.iter().copied().collect();
     let mut pred_count: HashMap<u32, usize> = HashMap::new();
     for &b in &all {
@@ -1212,7 +1284,55 @@ fn layout_block_order(mir: &MirFunction, prefix: &[u32], weights: &[f64]) -> Vec
             order.push(b);
         }
     }
+    if !alias.is_empty() {
+        // Empty jump blocks are pure labels: place them immediately before
+        // their resolved target so their `jmp target` is a fallthrough and the
+        // label addresses the target's first byte.
+        let mut before: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut orphans: Vec<u32> = Vec::new();
+        let mut aliases: Vec<u32> = alias.keys().copied().collect();
+        aliases.sort_unstable();
+        for b in aliases {
+            let t = alias[&b];
+            if order.contains(&t) {
+                before.entry(t).or_default().push(b);
+            } else {
+                orphans.push(b);
+            }
+        }
+        let mut out = Vec::with_capacity(order.len() + alias.len());
+        for b in order {
+            if let Some(list) = before.remove(&b) {
+                out.extend(list);
+            }
+            out.push(b);
+        }
+        out.extend(orphans);
+        order = out;
+    }
     order
+}
+
+/// Remove no-op instructions that only become visible after allocation
+/// (self moves between the same physical register).  `emit_mov_rr` already
+/// treats width>=4 self-moves as no-ops; dropping them here lets the layout
+/// see empty edge blocks and alias them away.
+fn strip_post_ra_noops(mir: &mut MirFunction) {
+    for bb in &mut mir.blocks {
+        bb.insts.retain(|inst| {
+            if matches!(inst.kind, MirInstKind::Nop) {
+                return false;
+            }
+            !matches!(
+                &inst.kind,
+                MirInstKind::Mov {
+                    dst: Reg::Phys(d),
+                    src: Value::Reg(Reg::Phys(s)),
+                    width,
+                } if d == s && *width >= 4
+            )
+        });
+    }
 }
 
 pub(crate) fn prepare(
@@ -1233,6 +1353,7 @@ pub(crate) fn prepare(
         }
         return None;
     }
+    strip_post_ra_noops(mir);
     let total_spill_slots = next_spill_slot as usize;
     let used_phys = collect_phys_used(mir);
     let mut saved_nums: Vec<u8> = Vec::new();
@@ -1519,7 +1640,22 @@ pub(crate) fn prepare(
     } else {
         vec![mir.entry]
     };
-    emit_order = layout_block_order(mir, &prefix, &alloc.block_weights);
+    let mut alias_excluded: HashSet<u32> = restore_blocks.clone();
+    if let Some(h) = prologue_block {
+        alias_excluded.insert(h);
+    }
+    alias_excluded.extend(prefix.iter().copied());
+    alias_excluded.insert(mir.entry);
+    for bb in &mir.blocks {
+        if bb.name.starts_with("label.") {
+            alias_excluded.insert(bb.id);
+        }
+        if let MirTerm::IndirectJump { targets, .. } = &bb.term {
+            alias_excluded.extend(targets.iter().copied());
+        }
+    }
+    let alias_map = canonicalize_targets(mir, &alias_excluded);
+    emit_order = layout_block_order(mir, &prefix, &alloc.block_weights, &alias_map);
 
     while spill_offsets.len() < total_spill_slots {
         cursor = align_up(cursor + 8, 8);

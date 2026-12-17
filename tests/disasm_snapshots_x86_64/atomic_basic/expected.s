@@ -8,8 +8,6 @@ movslq (%rdi),%rax
 mov %rcx,%rax
 pop %r13
 ret
-pop %r13
-ret
 <nop padding>
 atomic_swap:
 push %r13
@@ -18,7 +16,5 @@ mov (%rdi),%rcx
 mov %rsi,(%rdi)
 mov (%rdi),%rax
 mov %rcx,%rax
-pop %r13
-ret
 pop %r13
 ret

@@ -42,12 +42,8 @@ lea -0x40(%r13),%rax
 mov 0x30(%rax),%rax
 lea (%rcx,%rax,1),%rcx
 lea -0x40(%r13),%rax
-mov 0x18(%rax),%rax
-sub %rax,%rcx
+sub 0x18(%rax),%rcx
 mov %rcx,%rax
-add $0x40,%rsp
-pop %r13
-ret
 add $0x40,%rsp
 pop %r13
 ret

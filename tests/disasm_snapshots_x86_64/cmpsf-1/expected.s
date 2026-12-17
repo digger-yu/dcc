@@ -11,8 +11,6 @@ mov $0x8c,%eax
 ret
 mov $0xd,%eax
 ret
-ret
-jmp <feq>
 <nop padding>
 fne:
 ucomiss %xmm1,%xmm0
@@ -27,8 +25,6 @@ mov $0x8c,%eax
 ret
 mov $0xd,%eax
 ret
-ret
-jmp <fne>
 <nop padding>
 flt:
 ucomiss %xmm1,%xmm0
@@ -43,8 +39,6 @@ mov $0x8c,%eax
 ret
 mov $0xd,%eax
 ret
-ret
-jmp <flt>
 <nop padding>
 fge:
 ucomiss %xmm1,%xmm0
@@ -59,8 +53,6 @@ mov $0x8c,%eax
 ret
 mov $0xd,%eax
 ret
-ret
-jmp <fge>
 <nop padding>
 fgt:
 ucomiss %xmm1,%xmm0
@@ -75,8 +67,6 @@ mov $0x8c,%eax
 ret
 mov $0xd,%eax
 ret
-ret
-jmp <fgt>
 <nop padding>
 fle:
 ucomiss %xmm1,%xmm0
@@ -91,8 +81,6 @@ mov $0x8c,%eax
 ret
 mov $0xd,%eax
 ret
-ret
-jmp <fle>
 <nop padding>
 main:
 push %r13

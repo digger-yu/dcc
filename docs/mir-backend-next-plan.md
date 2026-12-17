@@ -310,6 +310,24 @@ done
 
 > 同机实测（SQLite 3.54.1 `-O2`，`--verify --testset main --memdb :memory:`）：P2 前全量 MIR 约 2.87s，P2 后约 2.73s（约 +5%）；同批 legacy 约 2.39s、gcc 约 1.48s。MIR 当前仍偏大（`.text` 1.85MB vs legacy 1.63MB / gcc 1.07MB），默认化与进一步追平 gcc 留给 P3 门禁。
 
+### P3 进展（2026-12-18，首批复利优化）
+
+- 新增 `src/codegen/x86_64/mir/cfgopt.rs`，在 `select_instructions` 之后、RA 之前运行：
+  - 不可达块删除、常量分支折叠、空跳转块线程化、单前驱块合并、相同空尾块合并；
+  - `Mov d,s; Alu d,u` 二地址改写（在 dying operand 中原地计算）；
+  - 单定义 copy propagation 与 Nop/self-mov 清理；`label.*` 与 computed-goto dispatch 目标块 pinned 保护。
+- `isel` 在 `cleanup_machine` 后再次做结构清理，避免 SSA edge block 清空后残留到 RA；
+  `frame` 在布局前把空跳转链解析到规范目标（标签仍保留并紧贴目标，`&&label` 地址不变），使块权重和 fallthrough 选择看到真实 CFG 边；post-RA 自移动清理进入布局。
+- 小用例 `t1.c`：MIR 汇编 95 行 → 67 行（legacy 79 行），消除多余块、常量分支与 phi 拷贝。
+- SQLite 3.54.1 `-O2`（同机）：
+  - `.text` 1,849,xxx → **1,719,934 B**（legacy 1,632,076 / gcc 1,073,648）；
+  - 静态指令数 404,517 → **372,605**（legacy 344,007）；
+  - `main` 与四档验证哈希保持 `23674002 573a4409...` / `65386787 199446be...`；
+  - 全量四档运行约 8.15s → 7.75–7.98s（同批 legacy 7.0–7.2s）。
+- 门禁：`make test`、`make opt-eq`（0 OPT-DIFF / 0 COMPILE-FAIL）、disasm/g10 快照更新后全绿。
+- 下一步：继续压缩 MIR 指令数（VdbeExec 20,181 vs legacy 10,285，mov 11,617 vs 4,709：
+  RA 复制/调用保存与 32 位值模型），再评估 P3 默认化门禁。
+
 ### 复现命令
 
 ```bash
