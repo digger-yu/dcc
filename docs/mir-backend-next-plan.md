@@ -325,8 +325,24 @@ done
   - `main` 与四档验证哈希保持 `23674002 573a4409...` / `65386787 199446be...`；
   - 全量四档运行约 8.15s → 7.75–7.98s（同批 legacy 7.0–7.2s）。
 - 门禁：`make test`、`make opt-eq`（0 OPT-DIFF / 0 COMPILE-FAIL）、disasm/g10 快照更新后全绿。
-- 下一步：继续压缩 MIR 指令数（VdbeExec 20,181 vs legacy 10,285，mov 11,617 vs 4,709：
-  RA 复制/调用保存与 32 位值模型），再评估 P3 默认化门禁。
+- P3 第二批：**跨调用 live 值 spill 成本选择 + coalesced remat 正确性修复**
+  - `regalloc` 在选择颜色时比较“跨调用 caller-saved 保存/恢复成本”（按每个跨越的
+    call window 计 2 次访存并乘块权重）与“spill 成本”；当长生命周期值跨越的 call
+    window 总成本超过其 spill 成本且无可用 callee-saved 颜色时，直接选择 spill，
+    在定义/使用处一次落栈，避免每个调用前后反复 save/restore。VdbeExec（432 calls）
+    的 spill 虚拟寄存器数从 1,060 降到 107，`spill_slots` 11→13。
+  - 修复该策略暴露的既有 remat 合并缺陷：coalescing 会让互不干扰的 load/真实值与
+    常量组共享代表节点，旧逻辑只检查代表自身的单一定义便按常量 remat 整个组，导致
+    真实 load 被替换为常量。现按 coalescing 组内**所有定义成员**要求 remat kind 完全
+    一致且均来自单定义 remat 候选，否则分配普通 spill slot。
+  - 新指标（SQLite 3.54.1 `-O2`）：
+    - `.text` 1,719,934 → **1,467,438 B**（已低于 legacy 1,632,076 B；gcc 1,073,648 B）；
+    - 静态指令数 372,605 → **331,733**（低于 legacy 344,007；gcc 227,191）；
+    - VdbeExec 指令数 20,181 → **15,664**（legacy 10,285 / gcc 9,271）；
+    - 同机交替计时 `--verify main`：MIR **2.34–2.38s** vs legacy 2.45–2.50s（约快 4–5%）；四档 `main,cte,orm,fp`：MIR 6.96–7.07s vs legacy 7.07–7.15s；两份验证哈希保持一致。
+  - 门禁：`make test`、`make opt-eq`（0 OPT-DIFF / 0 COMPILE-FAIL）、`cargo clippy --all-targets -- -D warnings` 全绿。
+- 下一步：继续压缩 VdbeExec 指令数（mov 热点/32 位值模型/identity LEA 折叠与栈槽访存融合），
+  再评估 P3 默认化门禁。
 
 ### 复现命令
 

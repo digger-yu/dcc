@@ -907,15 +907,20 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         // with every def inside that block.
         let _ = live_in[bid].len();
     }
-    // Values that are live across a call window may need a caller-saved
-    // save/restore around each call; mark their costs a little higher so
-    // spills still prefer short-lived values, but keep callee-saved colours
-    // preferred for them at select time.
-    for cw in &call_windows {
-        let bw = block_weights.get(cw.block as usize).copied().unwrap_or(1.0);
-        for r in &cw.live {
+    // Cost of keeping a value in a caller-saved register across each call
+    // window: two memory operations (save and restore) per crossed call,
+    // weighted like the spill cost.  The colour selection below compares this
+    // against the spill cost so long-lived values crossing many calls are
+    // spilled once instead of being saved/restored at every call.
+    let mut call_cross_cost: HashMap<Reg, f64> = HashMap::new();
+    for (&g, set) in &window_vregs {
+        let Some(&(bid, _, _)) = group_ranges.get(&g) else {
+            continue;
+        };
+        let w = block_weights.get(bid).copied().unwrap_or(1.0) * 2.0;
+        for r in set {
             if matches!(r, Reg::Virt(_)) {
-                *spill_cost.entry(*r).or_insert(0.0) += 1.5 * bw;
+                *call_cross_cost.entry(*r).or_insert(0.0) += w;
             }
         }
     }
@@ -965,6 +970,11 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
     for (&r, &c) in &spill_cost {
         let rep = graph.resolve(r);
         *rep_cost.entry(rep).or_insert(0.0) += c;
+    }
+    let mut rep_cross_cost: HashMap<Reg, f64> = HashMap::new();
+    for (&r, &c) in &call_cross_cost {
+        let rep = graph.resolve(r);
+        *rep_cross_cost.entry(rep).or_insert(0.0) += c;
     }
 
     // 5. Chaitin-Briggs simplify with optimistic coloring.
@@ -1133,6 +1143,16 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
                     }
                 }
             }
+            if chosen.is_none()
+                && cross_call_reps.contains(&r)
+                && rep_cross_cost.get(&r).copied().unwrap_or(0.0)
+                    > rep_cost.get(&r).copied().unwrap_or(1.0)
+            {
+                // Saving and restoring this value around every call it spans
+                // costs more than spilling it once at its definitions/uses.
+                spilled.push(r);
+                continue;
+            }
             if chosen.is_none() {
                 for &c in &caller_saved_order {
                     if pool.contains(&c) && !forbidden.contains(&c) {
@@ -1211,16 +1231,35 @@ pub(crate) fn allocate(mir: &MirFunction, frame_pointer: bool) -> RegAllocResult
         .unwrap_or(0);
 
     // Rematerializable representatives do not consume spill slots; they are
-    // recreated at each use by the post-RA rewriter.
+    // recreated at each use by the post-RA rewriter.  A coalesced group is
+    // only rematerializable when *every* defining member is the same cheap
+    // remat definition.  Checking only the representative's definition count
+    // would let a load or other real value that was coalesced into a constant
+    // group (on disjoint live ranges) be replaced by that constant.
+    let mut group_remat: HashMap<Reg, Option<RematKind>> = HashMap::new();
+    for id in 0..mir.vregs.len() {
+        let r = Reg::Virt(id as u32);
+        if def_count.get(&r).copied().unwrap_or(0) == 0 {
+            continue;
+        }
+        let rep = graph.resolve(r);
+        let cand = remat_all.get(&r).cloned();
+        match group_remat.entry(rep) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(cand);
+            },
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                if *e.get() != cand {
+                    e.insert(None);
+                }
+            },
+        }
+    }
     let mut remat_rep: HashMap<Reg, RematKind> = HashMap::new();
-    for (r, rem) in &remat_all {
-        let rep = graph.resolve(*r);
-        if spilled_set.contains(&rep) || !colors.contains_key(&rep) {
-            // Only if this representative itself is a single-def remat value.
-            if def_count.get(r).copied() == Some(1)
-                && def_count.get(&rep).copied().unwrap_or(1) <= 1
-            {
-                remat_rep.insert(rep, rem.clone());
+    for (rep, kind) in &group_remat {
+        if !colors.contains_key(rep) {
+            if let Some(kind) = kind {
+                remat_rep.insert(*rep, kind.clone());
             }
         }
     }
