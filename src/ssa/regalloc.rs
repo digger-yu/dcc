@@ -755,8 +755,10 @@ pub fn revoke_ast_live_conflicts(func: &mut Function, plan: &mut Plan, body: &Bl
         // 否则「交付用的表」与「IR 侧的表」对不上同一个基名（后者只被诊断读）。
         func.value_loc.remove(ssa);
     }
-    // 决策账本同步：撤掉的基名不再是「已绑」。
+    // 决策账本同步：撤掉的基名不再是「已绑」或「已 spill」。
     plan.bindings
+        .retain(|(unit, _)| !revoked.contains(unit_base(unit)));
+    plan.spilled
         .retain(|(unit, _)| !revoked.contains(unit_base(unit)));
     for base in &revoked {
         plan.rejected
@@ -779,24 +781,29 @@ fn ast_live_conflict_bases(plan: &Plan, body: &Block, splits: &Splits) -> BTreeS
         let local = splits.local_of(&ssa, &base).to_string();
         local_home.entry(local).or_insert((base, loc));
     }
-    // 只关心寄存器家：溢出槽是**内存**，不存在「两个局部共用一号」这件事。
+    // 寄存器号与 spill 槽都要复核：Spill 也是**共享内存格**，同槽的多个局部同样
+    // 不能同时活；AST 重建会把某次读推迟到使用点，IR 干涉表看不到这层延长。
     let tracked: HashSet<String> = local_home
         .iter()
-        .filter(|(_, (_, loc))| matches!(loc, Location::Reg(_)))
+        .filter(|(_, (_, loc))| matches!(loc, Location::Reg(_) | Location::Spill(_)))
         .map(|(l, _)| l.clone())
         .collect();
     if tracked.is_empty() {
         return revoked;
     }
     let live = crate::ssa::ast_liveness::collect_live(body, &tracked);
-    // 按号分组：只有同一个号上的两个局部才可能撞。
+    // 按号分组：只有同一个号/槽上的两个局部才可能撞。
     let mut by_reg: HashMap<(RegBank, u8), Vec<String>> = HashMap::new();
+    let mut by_spill: HashMap<i64, Vec<String>> = HashMap::new();
     for (local, (_, loc)) in &local_home {
-        if let Location::Reg(r) = loc {
-            by_reg.entry((r.bank, r.n)).or_default().push(local.clone());
+        match loc {
+            Location::Reg(r) => by_reg.entry((r.bank, r.n)).or_default().push(local.clone()),
+            Location::Spill(slot) => by_spill.entry(*slot).or_default().push(local.clone()),
+            _ => {},
         }
     }
-    for (_reg, mut locals) in by_reg {
+    let groups = by_reg.into_values().chain(by_spill.into_values());
+    for mut locals in groups {
         // 确定序：撞号时「撤谁」的判据要完全确定，否则同一份源码两次编译会给出
         // 不同的家（产物不再可复现）。
         locals.sort();
@@ -843,6 +850,7 @@ struct VarInfo {
     user_bound: bool,
 }
 
+#[derive(Clone)]
 struct Cand {
     name: String,
     first: i32,
@@ -988,6 +996,45 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     // 决策阶段只看**重建前**的体。重建后那份事实由 `validate_against_rebuilt`
     // 负责，它不再参与决定谁绑、绑到哪个号。
     scan_block(original, &mut sc);
+    // P2 值级分配实验：严格结构化通道里，重建会落成真实局部的合成临时值
+    // （`kept_temp_bases`，如 `_tmem`/`_tsubaddr`）也可以进候选。默认关；必须配合
+    // 影子模型排序/成本门观测，不能只凭「加候选」上线。
+    let mut synth_admitted: HashSet<String> = HashSet::new();
+    if synth_home_enabled() && !ctx.unstructured {
+        let inline_plan = crate::ssa::inline_temps::plan_inlined_temps(func);
+        let vol = volatile_touched_names(func);
+        // 除重建期合成的 `_t*` 外，SSA 构建期生成的具名真局部（如
+        // `__dcc_sc*`）在 `func.original_locals` 里，但不在重建前 AST 的声明扫描里，
+        // 同样补成候选；它们共享 spill 槽的安全性由 AST 活性复核兜底。
+        let extras: Vec<&String> = inline_plan
+            .kept_temp_bases
+            .iter()
+            .chain(func.original_locals.iter())
+            .collect();
+        for base in extras {
+            if sc.infos.contains_key(base) || vol.contains(base) {
+                continue;
+            }
+            let Some(ty) = ir_base_type(func, base) else {
+                continue;
+            };
+            if !bindable_ty(&ty) {
+                continue;
+            }
+            if !func.original_locals.contains(base) {
+                synth_admitted.insert(base.clone());
+            }
+            sc.infos.insert(
+                base.clone(),
+                VarInfo {
+                    ty,
+                    bindable_ty: true,
+                    plain_local: true,
+                    user_bound: false,
+                },
+            );
+        }
+    }
     // 形参入候选（`Ctx::home_params` 非空时）。需要两件配套事，缺一即错值：
     //  1. `infos` 里得有它（否则下面的循环根本看不到这个名字）；类型取 IR 的形参表；
     //  2. 「已赋值」判据得把它算作 entry 定义（形参没有定义点，`definitely_assigned`
@@ -1083,66 +1130,76 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
         // 出来的编译器临时值（`_tbin_*`、`_tcall_*` 之类）也会被当成变量去绑 ——
         // 实测 `seg_qualifier.c` 的 main 一度把四个临时值全绑走了：既挤掉了真正的热
         // 变量，又把「合成临时值」（`is_synthetic_temp_base`）的名字推进了绑定表。
-        let why: Option<&'static str> =
-            if !func.original_locals.contains(name) && !ctx.home_params.contains(name) {
-                Some("not-a-user-local")
-            } else if sc.has_nested_fn {
-                // 嵌套函数干涉：upvar 经 r13 静态链逐层访问（emit/nested.rs
-                // load_upvar），本作用域内自动池号（rbx/r12/r14/r15/r8/r9）被整体拒绑，
-                // 等价于「外层变量全 spill」这一保守闸门。无需逐点 liveness 干涉：
-                // upvar 访问路径用的 r10/r11/r13 与自动池不相交（见 regbank 排除理由）。
-                Some("nested-function-in-scope")
-            } else if !info.bindable_ty {
-                Some("type-not-bindable")
-            } else if !info.plain_local {
-                Some("static/tls/extern/volatile/atomic/cleanup/asm-label")
-            } else if info.user_bound {
-                Some("already-register-asm")
-            } else if sc.shadowed.contains(name) {
-                Some("shadowed-with-different-type")
-            } else if escaped.contains(name) {
-                Some("address-escaped")
-            } else if sc.asm_names.contains(name) {
-                Some("inline-asm-operand")
-            } else {
-                match spans.get(name) {
-                    // IR 里没有这个基名的任何读写：没有生命期可言，也就无从判断
-                    // 「定义是否在 entry 块」，一律不绑。
-                    None => Some("no-ir-presence"),
-                    // 只写不读（`uses == 0`）：值从来没被消费，绑号没有任何收益，却会
-                    // 在发射点**写一次那个寄存器**。SCCP / `dead_inst_elim` 现在都保留
-                    // 具名局部的定义（`PreservedDecl` 按基名读，use 集合看不到），于是
-                    // 「常量已传播、无 SSA 引用」的 `y = 31` 会作为死定义留在 IR 里；
-                    // 若它和另一个仍活着的变量共用号，这次写就把它毁掉。实测
-                    // gcc-torture `20040311-1.c` 的 `test3`: `y=31; -(x>>y)` 在 -O2 把
-                    // `y` 与 `x` 绑到 %rbx，`mov %eax,%ebx` 覆盖了 `x`，`test3(-1)` 由 1 变 0。
-                    Some(sp) if sp.uses == 0 => Some("write-only"),
-                    Some(sp) => {
-                        let defined = if ctx.unstructured {
-                            assigned_cache
+        let why: Option<&'static str> = if !func.original_locals.contains(name)
+            && !ctx.home_params.contains(name)
+            && !synth_admitted.contains(name)
+        {
+            Some("not-a-user-local")
+        } else if sc.has_nested_fn {
+            // 嵌套函数干涉：upvar 经 r13 静态链逐层访问（emit/nested.rs
+            // load_upvar），本作用域内自动池号（rbx/r12/r14/r15/r8/r9）被整体拒绑，
+            // 等价于「外层变量全 spill」这一保守闸门。无需逐点 liveness 干涉：
+            // upvar 访问路径用的 r10/r11/r13 与自动池不相交（见 regbank 排除理由）。
+            Some("nested-function-in-scope")
+        } else if !info.bindable_ty {
+            Some("type-not-bindable")
+        } else if !info.plain_local {
+            Some("static/tls/extern/volatile/atomic/cleanup/asm-label")
+        } else if info.user_bound {
+            Some("already-register-asm")
+        } else if sc.shadowed.contains(name) {
+            Some("shadowed-with-different-type")
+        } else if escaped.contains(name) {
+            Some("address-escaped")
+        } else if sc.asm_names.contains(name) {
+            Some("inline-asm-operand")
+        } else {
+            match spans.get(name) {
+                // IR 里没有这个基名的任何读写：没有生命期可言，也就无从判断
+                // 「定义是否在 entry 块」，一律不绑。
+                None => Some("no-ir-presence"),
+                // 只写不读（`uses == 0`）：值从来没被消费，绑号没有任何收益，却会
+                // 在发射点**写一次那个寄存器**。SCCP / `dead_inst_elim` 现在都保留
+                // 具名局部的定义（`PreservedDecl` 按基名读，use 集合看不到），于是
+                // 「常量已传播、无 SSA 引用」的 `y = 31` 会作为死定义留在 IR 里；
+                // 若它和另一个仍活着的变量共用号，这次写就把它毁掉。实测
+                // gcc-torture `20040311-1.c` 的 `test3`: `y=31; -(x>>y)` 在 -O2 把
+                // `y` 与 `x` 绑到 %rbx，`mov %eax,%ebx` 覆盖了 `x`，`test3(-1)` 由 1 变 0。
+                Some(sp) if sp.uses == 0 => Some("write-only"),
+                Some(sp) => {
+                    let defined = if ctx.unstructured {
+                        assigned_cache
+                            .get_or_insert_with(|| compute_assigned(func, ctx))
+                            .contains(name)
+                    } else if strict_defassign_enabled() {
+                        // 调研开关：严格结构化 IR 的 CFG/phi 完整，可直接用 must
+                        // 数据流判断「处处已赋值」；默认关，产物路径不变。
+                        sp.entry_def
+                            || ctx.home_params.contains(name)
+                            || assigned_cache
                                 .get_or_insert_with(|| compute_assigned(func, ctx))
                                 .contains(name)
-                        } else {
-                            // 结构化通道走 `entry_def`（「第一次出现就是 entry 块里的定义」），
-                            // 但形参在 IR 里**没有定义点**（它的定义就是调用约定本身），所以
-                            // 这一条永远拒掉形参。`home_params` 名单里的名字自己就是定义，
-                            // 不需要 `entry_def` 再背书。
-                            sp.entry_def
-                                || ctx.home_params.contains(name)
-                                || (defassign_home_enabled()
-                                    && sp.single_block_def_first
-                                    && assigned_cache
-                                        .get_or_insert_with(|| compute_assigned(func, ctx))
-                                        .contains(name))
-                        };
-                        if !defined {
-                            Some("not-defined-in-entry-block")
-                        } else {
-                            None
-                        }
-                    },
-                }
-            };
+                    } else {
+                        // 结构化通道走 `entry_def`（「第一次出现就是 entry 块里的定义」），
+                        // 但形参在 IR 里**没有定义点**（它的定义就是调用约定本身），所以
+                        // 这一条永远拒掉形参。`home_params` 名单里的名字自己就是定义，
+                        // 不需要 `entry_def` 再背书。
+                        sp.entry_def
+                            || ctx.home_params.contains(name)
+                            || (defassign_home_enabled()
+                                && sp.single_block_def_first
+                                && assigned_cache
+                                    .get_or_insert_with(|| compute_assigned(func, ctx))
+                                    .contains(name))
+                    };
+                    if !defined {
+                        Some("not-defined-in-entry-block")
+                    } else {
+                        None
+                    }
+                },
+            }
+        };
         match why {
             Some(w) => plan.rejected.push((name.clone(), w)),
             None => {
@@ -1188,14 +1245,15 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     // label / computed-goto 的 IR 用 label phi + 线性重建承载；版本分裂会越过那套
     // 「按名字塌缩」的假定（实测 `goto` 循环在 -O2 被 promote 成结构化通道后
     // `d(1)` 死循环）。这类函数保持基名粒度，不参与版本挑号。
+    let has_dispatch_ir = func
+        .blocks
+        .values()
+        .any(|b| matches!(b.term, crate::ssa::ir::Terminator::Dispatch { .. }));
     let has_unstructured_ir = func
         .blocks
         .keys()
         .any(|n| n.starts_with(crate::ssa::build::LABEL_BB_PREFIX))
-        || func
-            .blocks
-            .values()
-            .any(|b| matches!(b.term, crate::ssa::ir::Terminator::Dispatch { .. }));
+        || (has_dispatch_ir && !dispatch_version_home_enabled());
     if version_home_enabled() && shared_slots && !has_unstructured_ir && !ctx.unstructured {
         let vspans = version_spans(func);
         let doms = crate::ssa::dominators(func);
@@ -1234,10 +1292,65 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
         }
         cands = expanded;
     }
-    // 排序键：`DCC_LOOP_HOME` 打开时先比循环加权（循环体里的一次读写折算成
-    // 2/4/8 次冷路径读写），再退回裸条数 —— 关掉时 weighted 恒 0，逐字节等于旧行为。
-    // 末尾的 `name` 兜底不能删：排序必须完全确定，否则自举的逐字节比对会抖动。
+    // 排序键：`DCC_HOME_COST_DRIVE` 打开时先比影子模型净分（加权访问 − call 压力 −
+    // 版本分裂复制）；否则沿 `DCC_LOOP_HOME` 的循环加权，最后退回裸条数。默认两开关
+    // 都关时逐字节等于旧行为。末尾的 `name` 兜底不能删，排序必须完全确定。
+    let rt_scores = std::time::Instant::now();
+    // 0/1 个候选的排序与逐函数门结论恒定（单候选不会换序）；默认模型门控下
+    // 跳过整函数 dominator/形态扫描，避免给大量小函数白付编译期扫描成本。
+    let cost_scores = if (home_cost_drive_enabled() && cands.len() >= 2)
+        || home_evict_enabled()
+        || home_density_enabled()
+    {
+        Some(crate::ssa::home_cost::candidate_score_map(func))
+    } else {
+        None
+    };
+    rtime("home_cost_scores", &rt_scores);
+    // 排序门的射程：默认只在 analysis-only 通道（以及显式开启合成临时值准入的
+    // 严格通道实验里）启用，避免默认结构化函数的排序被整体打乱（实测全 SQLite
+    // 结构化函数上模型排序净增静态指令行）。逐出实验本身仍可用分数。
+    let use_cost_order = home_cost_drive_enabled()
+        && (ctx.unstructured || synth_home_enabled() || home_cost_struct_enabled());
+    let density_order = home_density_enabled();
+    let density_alpha = home_density_alpha();
     cands.sort_by(|a, b| {
+        if density_order {
+            // 驻留密度：访问收益摊到整个占用区间上。长寿命热变量占满一个号，
+            // 会挡住一整串互不重叠的短命值；比较「每点收益」才接近寄存器槽的
+            // 机会成本。分母至少 1，避免点区间除零。
+            let sa = {
+                let m = cost_scores
+                    .as_ref()
+                    .and_then(|m| m.get(unit_base(&a.name)).copied())
+                    .unwrap_or(a.weighted as f64);
+                m / ((a.last - a.first).max(0) as f64 + 1.0).powf(density_alpha)
+            };
+            let sb = {
+                let m = cost_scores
+                    .as_ref()
+                    .and_then(|m| m.get(unit_base(&b.name)).copied())
+                    .unwrap_or(b.weighted as f64);
+                m / ((b.last - b.first).max(0) as f64 + 1.0).powf(density_alpha)
+            };
+            let c = sb.total_cmp(&sa);
+            if c != std::cmp::Ordering::Equal {
+                return c;
+            }
+        } else if let Some(m) = cost_scores.as_ref().filter(|_| use_cost_order) {
+            let sa = m
+                .get(unit_base(&a.name))
+                .copied()
+                .unwrap_or(a.weighted as f64);
+            let sb = m
+                .get(unit_base(&b.name))
+                .copied()
+                .unwrap_or(b.weighted as f64);
+            let c = sb.total_cmp(&sa);
+            if c != std::cmp::Ordering::Equal {
+                return c;
+            }
+        }
         b.weighted
             .cmp(&a.weighted)
             .then(b.accesses.cmp(&a.accesses))
@@ -1336,6 +1449,79 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     } else {
         auto_pool().len()
     };
+    // `DCC_HOME_COST_GATE=1`：用同一套贪心规则分别模拟「模型排序」与「默认排序」
+    // 最终绑定集合的模型总收益，模型排序不更优就退回默认排序（避免像
+    // sqlite3BtreeInsert 那样让 bound 13→7 的净回退）。
+    let rt_gate = std::time::Instant::now();
+    if home_cost_gate_enabled() && use_cost_order && !density_order {
+        if let (Some(scores), Some(iv_ref)) = (cost_scores.as_ref(), iv.as_ref()) {
+            let mut default_cands = cands.clone();
+            default_cands.sort_by(|a, b| {
+                b.weighted
+                    .cmp(&a.weighted)
+                    .then(b.accesses.cmp(&a.accesses))
+                    .then(a.first.cmp(&b.first))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            // 排序完全一致时模拟结果必相等（当前门只会 reject 回同一组），
+            // 省掉两次整函数贪心模拟；很多小函数/单候选函数都落在这里。
+            let same_order = cands.len() == default_cands.len()
+                && cands
+                    .iter()
+                    .zip(default_cands.iter())
+                    .all(|(a, b)| a.name == b.name);
+            if same_order {
+                if dump_on() {
+                    eprintln!("  [regalloc-debug] cost-gate reject {}: same order", func.name);
+                }
+            } else {
+                let cost_sum = simulate_reg_bound_score(
+                    func,
+                    &cands,
+                    iv_ref,
+                    &cross_bases,
+                    call_sites,
+                    pool_cap,
+                    &taken,
+                    shared_slots,
+                    base_liveness,
+                    &ctx.home_params,
+                    scores,
+                );
+                let default_sum = simulate_reg_bound_score(
+                    func,
+                    &default_cands,
+                    iv_ref,
+                    &cross_bases,
+                    call_sites,
+                    pool_cap,
+                    &taken,
+                    shared_slots,
+                    base_liveness,
+                    &ctx.home_params,
+                    scores,
+                );
+                // 模型有噪声：要求相对默认排序至少 2% + 0.5，并且绝对增益 ≥1.0
+                // 才换序。后半句防止 setResultStrOrError 这类 +0.86 分的微弱“改善”
+                // 触发 +11.9% 动态回退；luaH_resize(+1.75)/statInit(+3.25) 仍保留。
+                let accept = cost_sum > default_sum * 1.02 + 0.5
+                    && cost_sum > default_sum + home_cost_gate_min_delta();
+                if dump_on() {
+                    eprintln!(
+                        "  [regalloc-debug] cost-gate {} {}: model sum {:.2} default {:.2}",
+                        if accept { "accept" } else { "reject" },
+                        func.name,
+                        cost_sum,
+                        default_sum
+                    );
+                }
+                if !accept {
+                    cands = default_cands;
+                }
+            }
+        }
+    }
+    rtime("home_cost_gate", &rt_gate);
     rtime("cross_call+call_sites", &rt);
     rt = std::time::Instant::now();
     for c in &cands {
@@ -1418,11 +1604,7 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
         // 候选 c 的版本列表。用来跟每个已占号槽的持有者列表做「∀ 不干涉」判断。
         // 按版本决策时单元名就是版本名，`unit_versions` 返回它自己。
         // 非结构化基名活性通道的干涉表键是基名，候选与持有者都直接用基名查询。
-        let cv = if base_liveness {
-            vec![c.name.clone()]
-        } else {
-            unit_versions(func, &c.name)
-        };
+        let cv = iv_versions(func, &c.name, base_liveness);
         let pick = order
             .iter()
             .map(|&i| (i, canonical[i]))
@@ -1452,11 +1634,7 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                         let iv = iv.as_ref().expect("shared_slots ⇒ 干涉表已算");
                         let ok = cv.iter().all(|cv_name| {
                             holders.iter().all(|h| {
-                                let hv = if base_liveness {
-                                    vec![h.clone()]
-                                } else {
-                                    unit_versions(func, h)
-                                };
+                                let hv = iv_versions(func, h, base_liveness);
                                 iv.ranges_disjoint(std::slice::from_ref(cv_name), &hv)
                             })
                         });
@@ -1479,6 +1657,70 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                 }
             })
             .map(|(i, (nm, _))| (i, nm));
+        // 影子模型驱动的逐出（`DCC_HOME_EVICT=1`，默认关）：传统贪心按候选顺序
+        // 一次定终生，4 个长寿命持有者会让所有后来的短命值永远拿不到寄存器。这里在
+        // 池满时比较候选与单持有者号槽的模型净分；只有候选严格更值钱才撤下低收益
+        // 持有者（撤下的持有者落 Spill，经过同一套槽着色与 fail-closed 校验）。
+        if pick.is_none() && home_evict_enabled() && shared_slots && !base_liveness {
+            if let Some(iv_ref) = iv.as_ref() {
+                let c_score = cost_scores
+                    .as_ref()
+                    .and_then(|m| m.get(unit_base(&c.name)).copied())
+                    .unwrap_or(c.weighted as f64);
+                let mut best: Option<(f64, usize, String, u8)> = None;
+                for &i in &order {
+                    let (_, rv) = canonical[i];
+                    if taken.contains(&rv) || !stage_free_after(rv) {
+                        continue;
+                    }
+                    let Some(holders) = slot_holders.get(i) else {
+                        continue;
+                    };
+                    if holders.len() != 1 {
+                        continue;
+                    }
+                    let victim = &holders[0];
+                    let hv = iv_versions(func, victim, base_liveness);
+                    if iv_ref.ranges_disjoint(&cv, &hv) {
+                        continue; // 本来就能复用该槽，pick 会命中
+                    }
+                    let v_score = cost_scores
+                        .as_ref()
+                        .and_then(|m| m.get(unit_base(victim)).copied())
+                        .unwrap_or(0.0);
+                    if c_score <= v_score {
+                        continue;
+                    }
+                    if best.as_ref().is_none_or(|(bv, _, _, _)| v_score < *bv) {
+                        best = Some((v_score, i, victim.clone(), rv));
+                    }
+                }
+                if let Some((v_score, i, victim, rv)) = best {
+                    slot_holders[i].retain(|n| n != &victim);
+                    if let Some(pos) = plan.bindings.iter().position(|(n, _)| n == &victim) {
+                        plan.bindings.remove(pos);
+                    }
+                    let vcv = iv_versions(func, &victim, base_liveness);
+                    let slot = if spill_color {
+                        spill_alloc.allocate(iv_ref, &victim, &vcv)
+                    } else {
+                        let slot = spill_slot_next;
+                        spill_slot_next += 1;
+                        slot
+                    };
+                    plan.spilled.push((victim.clone(), slot));
+                    slot_holders[i].push(c.name.clone());
+                    plan.bindings.push((c.name.clone(), canonical[i].0));
+                    if dump_on() {
+                        eprintln!(
+                            "  [regalloc-debug] evict {} (score {:.2}) for {} -> %{} (score {:.2})",
+                            victim, v_score, c.name, rv, c_score
+                        );
+                    }
+                    continue;
+                }
+            }
+        }
         match pick {
             Some((i, nm)) => {
                 // 把候选 c 记为该号槽的持有者。号槽第一次被占时要把槽位补到正确长度。
@@ -1535,13 +1777,49 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
             },
         }
     }
+    // 非结构化 analysis-only 的 Spill 槽着色（`DCC_UNSTRUCT_SPILL=1`）：先在循环里
+    // 按原行为记 `pool-full`，循环结束后按「池满候选数」做按函数代价门，达到阈值才
+    // 把整批 pool-full 候选转成 `Location::Spill(slot)` 并走活区间着色。阈值门来自
+    // 全 SQLite 实测：小函数溢出候选少，着色省不了几格，改 Spill 家反而让全局静态
+    // 指令行/对象体积净增；大函数才摊得平。
+    if ctx.unstructured && base_liveness && unstruct_spill_enabled() {
+        let pool_full: Vec<String> = plan
+            .rejected
+            .iter()
+            .filter(|(_, why)| *why == "pool-full")
+            .map(|(n, _)| n.clone())
+            .collect();
+        if pool_full.len() >= unstruct_spill_min() {
+            plan.rejected.retain(|(_, why)| *why != "pool-full");
+            for name in pool_full {
+                let cv = iv_versions(func, &name, true);
+                let slot = if spill_color {
+                    let iv_ref = iv.as_ref().expect("spill_color ⇒ 干涉表已算");
+                    if let Some(info) = infos.get(unit_base(&name)) {
+                        debug_assert!(
+                            info.ty.size() <= 8,
+                            "spill 槽恒 8B，但 {} 的类型大小是 {}",
+                            name,
+                            info.ty.size()
+                        );
+                    }
+                    spill_alloc.allocate(iv_ref, &name, &cv)
+                } else {
+                    let slot = spill_slot_next;
+                    spill_slot_next += 1;
+                    slot
+                };
+                plan.spilled.push((name, slot));
+            }
+        }
+    }
     // fail-closed：对着色/单调两种通道的结果都重算一遍逐槽不变式。
     // `validate_against_rebuilt` 只 eprintln、不能当门（它看的是重建后事实，
     // 与本不变式无关）；这里必须能在 `DCC_FACTS_STRICT=1` 下把错值挡在编译期。
     rtime("allocate", &rt);
     rt = std::time::Instant::now();
     if let Some(iv) = iv.as_ref() {
-        validate_spill_slots(func, &plan, iv);
+        validate_spill_slots(func, &plan, iv, base_liveness);
     }
     rtime("validate_spill_slots", &rt);
     rt = std::time::Instant::now();
@@ -1615,11 +1893,90 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
         // 口径：着色后 `spilled`（名字数）不变，验收看 band 槽数；
         // `spill_pairs_shareable` 是「还能再压几格」的理论上限。O(n²) 只在诊断时算。
         if let Some(iv) = iv.as_ref() {
-            plan.stats.spill_pairs_shareable = spill_pairs_shareable(func, &plan, iv);
+            plan.stats.spill_pairs_shareable =
+                spill_pairs_shareable(func, &plan, iv, base_liveness);
         }
     }
     rtime("metrics", &rt);
+    crate::ssa::home_cost::maybe_report(func, &plan, &cross_bases, ctx.unstructured);
     plan
+}
+
+/// 按模型排序/默认排序模拟注册号贪心（与 `plan_for` 主循环同规则）并把最终
+/// 拿到寄存器家的候选模型分求和，供 `DCC_HOME_COST_GATE` 做函数级 A/B 选择。
+fn simulate_reg_bound_score(
+    func: &Function,
+    cands: &[Cand],
+    iv: &crate::ssa::liveness::Interference,
+    cross_bases: &HashSet<String>,
+    call_sites: usize,
+    pool_cap: usize,
+    taken: &HashSet<u8>,
+    shared_slots: bool,
+    base_liveness: bool,
+    home_params: &HashSet<String>,
+    scores: &HashMap<String, f64>,
+) -> f64 {
+    let canonical = auto_pool();
+    let mut slot_holders: Vec<Vec<String>> = Vec::new();
+    let mut total = 0.0;
+    // 每个候选版本集合只展开一次；旧实现在每个候选 × 每个 holder × 每个槽
+    // 重复 `iv_versions`（base_liveness 时还反复分配 String）。
+    let version_cache: HashMap<&str, Vec<String>> = cands
+        .iter()
+        .map(|c| (c.name.as_str(), iv_versions(func, &c.name, base_liveness)))
+        .collect();
+    for c in cands {
+        let unit = unit_base(&c.name);
+        let crosses_call = cross_bases.contains(unit);
+        let order: Vec<usize> = if home_params.contains(unit) && c.name == unit {
+            (0..POOL.len()).collect()
+        } else if crosses_call || call_sites > 1 {
+            (0..pool_cap).collect()
+        } else {
+            (POOL.len()..pool_cap).chain(0..POOL.len()).collect()
+        };
+        let held_by_pool: Vec<u8> = canonical
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| slot_holders.get(*i).is_some_and(|v| !v.is_empty()))
+            .map(|(_, (_, r))| *r)
+            .collect();
+        let stage_free_after = |rv: u8| -> bool {
+            !is_auto_ext_reg(rv)
+                || AUTO_EXT_POOL
+                    .iter()
+                    .any(|&(_, c)| c != rv && !taken.contains(&c) && !held_by_pool.contains(&c))
+        };
+        let cv = &version_cache[c.name.as_str()];
+        let pick = order.iter().find(|&&i| {
+            let (_, rv) = canonical[i];
+            if taken.contains(&rv) || !stage_free_after(rv) {
+                return false;
+            }
+            match slot_holders.get(i) {
+                None => true,
+                Some(v) if v.is_empty() => true,
+                Some(holders) => {
+                    if !shared_slots {
+                        return false;
+                    }
+                    holders.iter().all(|h| {
+                        let hv = &version_cache[h.as_str()];
+                        iv.ranges_disjoint(cv, hv)
+                    })
+                },
+            }
+        });
+        if let Some(&i) = pick {
+            while slot_holders.len() <= i {
+                slot_holders.push(Vec::new());
+            }
+            slot_holders[i].push(c.name.clone());
+            total += scores.get(unit).copied().unwrap_or(c.weighted as f64);
+        }
+    }
+    total
 }
 
 /// 池满被 spill 的候选里，活区间**不跨 call** 的个数（收益面，只读诊断）。
@@ -1637,11 +1994,12 @@ pub(crate) fn spill_pairs_shareable(
     func: &Function,
     plan: &Plan,
     iv: &crate::ssa::liveness::Interference,
+    base_liveness: bool,
 ) -> usize {
     let versions: Vec<Vec<String>> = plan
         .spilled
         .iter()
-        .map(|(name, _)| unit_versions(func, name))
+        .map(|(name, _)| iv_versions(func, name, base_liveness))
         .collect();
     let mut pairs = 0usize;
     for i in 0..versions.len() {
@@ -1665,7 +2023,12 @@ pub(crate) fn spill_pairs_shareable(
 /// 这是着色正确性的**唯一门**：`validate_against_rebuilt` 只看重建后的 AST 事实，
 /// 不能替代它（明确要求它只 eprintln）。违反在 debug 构建里断言失败，
 /// `DCC_FACTS_STRICT=1` 时在 release 也 panic —— 静默共用一格就是后写覆盖前值。
-fn validate_spill_slots(func: &Function, plan: &Plan, iv: &crate::ssa::liveness::Interference) {
+fn validate_spill_slots(
+    func: &Function,
+    plan: &Plan,
+    iv: &crate::ssa::liveness::Interference,
+    base_liveness: bool,
+) {
     let mut by_slot: HashMap<i64, Vec<&str>> = HashMap::new();
     for (name, slot) in &plan.spilled {
         by_slot.entry(*slot).or_default().push(name.as_str());
@@ -1676,8 +2039,8 @@ fn validate_spill_slots(func: &Function, plan: &Plan, iv: &crate::ssa::liveness:
     for (slot, holders) in slots {
         for i in 0..holders.len() {
             for j in (i + 1)..holders.len() {
-                let a = unit_versions(func, holders[i]);
-                let b = unit_versions(func, holders[j]);
+                let a = iv_versions(func, holders[i], base_liveness);
+                let b = iv_versions(func, holders[j], base_liveness);
                 // 空版本集合不算「不相交」（同 `SpillSlotAlloc` 的守卫）。
                 let ok = !a.is_empty() && !b.is_empty() && iv.ranges_disjoint(&a, &b);
                 if !ok {
@@ -2320,6 +2683,44 @@ fn each_occurrence(func: &Function, mut visit: impl FnMut(&SsaVar, i32, bool, bo
     }
 }
 
+/// 取一个基名在 IR 里的首个类型（合成临时值不在 `sc.infos` 的 AST 声明扫描里，
+/// 准入前需要从它自己的 SSA 定义拿回类型）。与 `rebuild.rs::all_def_types` 同序：
+/// 按块序取首个 dest / phi / 操作数。
+fn ir_base_type(func: &Function, base: &str) -> Option<Type> {
+    for bname in &func.block_order {
+        let bb = func.blocks.get(bname)?;
+        for phi in &bb.phis {
+            if phi.dest.base == base {
+                return Some(phi.dest.ty.clone());
+            }
+        }
+        for inst in &bb.insts {
+            if let Some(d) = &inst.dest {
+                if d.base == base {
+                    return Some(d.ty.clone());
+                }
+            }
+            for v in crate::ssa::kind_operand_ssa_vars(&inst.kind) {
+                if v.base == base {
+                    return Some(v.ty.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `DCC_SYNTH_HOME=1`：允许重建后仍需落成真实局部的合成临时值进入严格通道
+/// 分配候选（默认关，P2 立项实验）。
+fn synth_home_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_SYNTH_HOME")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    })
+}
+
 /// `DCC_LOOP_HOME`：候选排序把「循环体内的读写」看得比「冷路径上的读写」重。
 ///
 /// 为什么需要：`POOL` 只有四个 callee-saved 号（`rbx/r12/r14/r15`），而排序键
@@ -2333,6 +2734,110 @@ fn loop_home_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("DCC_LOOP_HOME")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    })
+}
+
+/// `DCC_HOME_COST_DRIVE=1`：候选排序改用影子模型的净分（默认关，实验/门禁用）。
+/// 严格派发重建函数上的版本级分配实验开关（默认关，须与 `DCC_VERSION_HOME=1`
+/// 同开；`Dispatch` 的逐边支配/重建比 label 通道完整，先单点验证）。
+fn dispatch_version_home_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_DISPATCH_VERSION")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    })
+}
+
+/// `DCC_HOME_DENSITY=1`：候选排序按「模型净分 / 活区间长度」密度（默认关）。
+fn home_density_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_HOME_DENSITY")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    })
+}
+
+fn home_density_alpha() -> f64 {
+    static A: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| {
+        std::env::var("DCC_HOME_DENSITY_ALPHA")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .unwrap_or(1.0)
+    })
+}
+
+/// `DCC_HOME_COST_GATE=1`：用模型总分模拟比较模型排序与默认排序，不更优不换序。
+fn home_cost_gate_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_HOME_COST_GATE")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// 逐函数门要求的最小绝对模型增益（默认 1.0；可用环境覆盖做校准）。
+fn home_cost_gate_min_delta() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("DCC_HOME_GATE_MIN_DELTA")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .unwrap_or(1.0)
+    })
+}
+
+/// 结构化函数也进入门控模型排序（P2-3 默认开；`DCC_HOME_COST_STRUCT=0` 可回退）。
+fn home_cost_struct_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_HOME_COST_STRUCT")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
+fn home_cost_drive_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_HOME_COST_DRIVE")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// `DCC_UNSTRUCT_SPILL=1`：非结构化 analysis-only 通道也允许池满候选落
+/// `Location::Spill(slot)`（用 `compute_bases` 的基名干涉表做着色；默认关，P2 实验）。
+fn unstruct_spill_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_UNSTRUCT_SPILL")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    })
+}
+
+/// 非结构化 Spill 的按函数代价门阈值：pool-full 候选数不足阈值就不转 Spill 家。
+fn unstruct_spill_min() -> usize {
+    static ON: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_UNSTRUCT_SPILL_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(32)
+    })
+}
+
+/// `DCC_HOME_EVICT=1`：池满时按影子模型净分逐出低收益持有者（默认关，P2 单点实验）。
+fn home_evict_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_HOME_EVICT")
             .map(|v| v != "0")
             .unwrap_or(false)
     })
@@ -2360,6 +2865,18 @@ fn defassign_home_enabled() -> bool {
 
 thread_local! {
     static DEFASSIGN_HOME_OVERRIDE: std::cell::RefCell<Option<bool>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 调研开关：严格结构化通道也接受 `definitely_assigned` 的 must 数据流证据
+/// （默认关；只用于量 `sqlite3VdbeExec` 严格重建里 `not-defined-in-entry-block`
+/// 的拒绑是否只是 `entry_def` 代理判据过严造成的假墙）。
+fn strict_defassign_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_DEFASSIGN_STRUCT")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    })
 }
 
 /// 用例专用：在指定 `DCC_DEFASSIGN_HOME` 档下跑一段。
@@ -2465,12 +2982,22 @@ fn unit_versions(func: &Function, unit: &str) -> Vec<String> {
     }
 }
 
+/// 干涉表查键用的名字集合：按版本活性时展开 SSA 版本；按基名活性时直接用基名
+/// （`compute_bases` 的键是基名，把版本名喂进去会命中 UNKNOWN_ID 而假不相交）。
+fn iv_versions(func: &Function, name: &str, base_liveness: bool) -> Vec<String> {
+    if base_liveness {
+        vec![name.to_string()]
+    } else {
+        unit_versions(func, name)
+    }
+}
+
 /// 每个块的循环深度（`0` = 不在任何自然循环里，`1` = 单层，依此类推）。
 ///
 /// 判据全部复用 `ssa/cfg.rs` 的既有设施：`compute_dominators` 的支配关系 +
 /// `is_back_edge` 认定回边、`find_loop_body_multi` 取自然循环体。这里**不另写**
 /// 一套循环识别 —— 同一个概念两份实现正是本仓反复踩过的坑。
-fn block_loop_depth(func: &Function) -> HashMap<String, u32> {
+pub(crate) fn block_loop_depth(func: &Function) -> HashMap<String, u32> {
     let mut depth: HashMap<String, u32> =
         func.block_order.iter().map(|b| (b.clone(), 0u32)).collect();
     if func.block_order.len() < 2 || !func.blocks.contains_key(&func.entry) {
@@ -2506,7 +3033,10 @@ fn block_loop_depth(func: &Function) -> HashMap<String, u32> {
 /// 一律记 8 —— **上限是必须的**，否则一个 4 层嵌套的巨型函数会把权重拉成
 /// 天文数字，排序退化成「谁在最深的循环里谁赢」，连「只读一次的临时量」都能
 /// 压过真正的热点变量。这里只用它排序，不参与任何正确性判据。
-fn loop_weighted_accesses(func: &Function, depth: &HashMap<String, u32>) -> HashMap<String, usize> {
+pub(crate) fn loop_weighted_accesses(
+    func: &Function,
+    depth: &HashMap<String, u32>,
+) -> HashMap<String, usize> {
     let mut out: HashMap<String, usize> = HashMap::new();
     for bname in &func.block_order {
         let Some(bb) = func.blocks.get(bname) else {

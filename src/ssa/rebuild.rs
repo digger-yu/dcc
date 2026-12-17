@@ -343,6 +343,7 @@ pub fn rebuild_block(func: &Function) -> Block {
     let InlinePlan {
         subst,
         kept_temp_bases,
+        discard_result,
     } = plan_inlined_temps(func);
     let _ = &kept_temp_bases;
     // 短路 (`&&`/`||`) 的右操作数里只要有一个值没能内联进树, 它就会作为一条独立语句
@@ -530,6 +531,7 @@ pub fn rebuild_block(func: &Function) -> Block {
         doms: &doms,
         ipdom: &ipdom,
         subst: &subst,
+        discard_result: &discard_result,
         visited: &mut visited,
         env: &mut env,
         hard_stop: None,
@@ -676,6 +678,13 @@ fn push_inst_stmt(inst: &Inst, bb_name: &str, cx: &mut RebuildCtx<'_>, out: &mut
             return;
         }
         let rhs = inst_to_expr_resolved(&inst.kind, subst, &inst.span, func, Some(d));
+        if cx.discard_result.contains(&ssa_name) {
+            out.push(BlockItem::Stmt(Stmt::Expr {
+                e: rhs,
+                span: inst.span.clone(),
+            }));
+            return;
+        }
         let assign = Expr::Assign {
             op: crate::ast::BinOp::Add,
             l: Box::new(Expr::Ident {
@@ -954,6 +963,8 @@ struct RebuildCtx<'a> {
     ipdom: &'a HashMap<String, String>,
     /// SSA 变量名 → 可内联表达式 (`None` = 已定义但不可内联), 只读
     subst: &'a HashMap<String, Option<Expr>>,
+    /// 零使用但有副作用的合成临时值：只发表达式语句，不赋给局部、不声明局部。
+    discard_result: &'a HashSet<String>,
     /// 已整体发射过的块; 仅直线条带区 (`loop_ctx.is_none()`) 生效
     visited: &'a mut HashSet<String>,
     /// SSA 变量名 → 当前活跃的 SSA 版本, 随 phi / 指令赋值推进
@@ -1093,6 +1104,7 @@ fn emit_cond_region(
                     doms,
                     ipdom: cx.ipdom,
                     subst,
+                    discard_result: cx.discard_result,
                     visited: &mut *cx.visited,
                     env: &mut then_env,
                     hard_stop: cx.hard_stop.clone(),
@@ -1111,6 +1123,7 @@ fn emit_cond_region(
                     doms,
                     ipdom: cx.ipdom,
                     subst,
+                    discard_result: cx.discard_result,
                     visited: &mut *cx.visited,
                     env: &mut else_env,
                     hard_stop: cx.hard_stop.clone(),
@@ -1174,6 +1187,7 @@ fn emit_cond_region(
                     doms,
                     ipdom: cx.ipdom,
                     subst,
+                    discard_result: cx.discard_result,
                     visited: &mut *cx.visited,
                     env: &mut arm_env,
                     hard_stop: cx.hard_stop.clone(),
@@ -1515,7 +1529,20 @@ fn rebuild_bb(
             // 兄弟臂再因 `visited` 拿空 —— 实测 `if(c){if(d)return;f(1);}f(2);` 中
             // c==false 路径整体丢掉 f(2)（xgcc `end_going_arg` 的 `store_arg` 即此）。
             let path_stop = match (join.as_deref(), stop_at) {
-                (Some(j), Some(s)) if j != s && can_reach_block(s, j, func) => Some(s),
+                (Some(j), Some(s)) if j != s => {
+                    // 循环回边让「stop_at 可达 join」双向成立：for.step 经回边
+                    // 能到循环体里的任何块，但这不代表它是 join 的上游。双向
+                    // 可达时取更近的 join，否则两条臂会一路发过 join，外层
+                    // 再发一次同一段循环尾（SQLite 条件短路重试在 DELETE 上
+                    // 因此把 VdbeAddOp3 发成三份、索引删错）。
+                    let s_to_j = can_reach_block(s, j, func);
+                    let j_to_s = can_reach_block(j, s, func);
+                    if s_to_j && !j_to_s {
+                        Some(s)
+                    } else {
+                        Some(j)
+                    }
+                },
                 (Some(j), _) => Some(j),
                 (None, s) => s,
             };
@@ -1547,6 +1574,7 @@ fn rebuild_bb(
                                 doms,
                                 ipdom: cx.ipdom,
                                 subst,
+                                discard_result: cx.discard_result,
                                 visited: &mut *cx.visited,
                                 env: &mut then_env,
                                 hard_stop: cx.hard_stop.clone(),
@@ -1569,6 +1597,7 @@ fn rebuild_bb(
                             doms,
                             ipdom: cx.ipdom,
                             subst,
+                            discard_result: cx.discard_result,
                             visited: &mut *cx.visited,
                             env: &mut then_env,
                             hard_stop: cx.hard_stop.clone(),
@@ -1600,6 +1629,7 @@ fn rebuild_bb(
                                 doms,
                                 ipdom: cx.ipdom,
                                 subst,
+                                discard_result: cx.discard_result,
                                 visited: &mut *cx.visited,
                                 env: &mut else_env,
                                 hard_stop: cx.hard_stop.clone(),
@@ -1622,6 +1652,7 @@ fn rebuild_bb(
                             doms,
                             ipdom: cx.ipdom,
                             subst,
+                            discard_result: cx.discard_result,
                             visited: &mut *cx.visited,
                             env: &mut else_env,
                             hard_stop: cx.hard_stop.clone(),
@@ -1719,6 +1750,7 @@ fn rebuild_bb(
                             doms,
                             ipdom: cx.ipdom,
                             subst,
+                            discard_result: cx.discard_result,
                             visited: &mut target_visited,
                             env: &mut target_env,
                             hard_stop: dispatch_join.clone(),
@@ -1838,6 +1870,7 @@ fn rebuild_bb(
                             doms,
                             ipdom: cx.ipdom,
                             subst,
+                            discard_result: cx.discard_result,
                             visited: &mut case_visited,
                             env: &mut target_env,
                             hard_stop: switch_join.clone(),
@@ -1883,6 +1916,7 @@ fn rebuild_bb(
                         doms,
                         ipdom: cx.ipdom,
                         subst,
+                        discard_result: cx.discard_result,
                         visited: &mut def_visited,
                         env: &mut def_env,
                         hard_stop: switch_join.clone(),
@@ -2125,7 +2159,7 @@ fn rebuild_cycle(
             if is_pass_hint_inst(&inst.kind) {
                 continue;
             }
-            emit_rebuild_inst(inst, &mut body_items, cx.env, subst, func);
+            emit_rebuild_inst(inst, &mut body_items, cx.env, subst, cx.discard_result, func);
         }
         if let Some(region) = header_cond_region.as_ref() {
             let lctx = Some((header, &body_bbs_set));
@@ -2172,6 +2206,7 @@ fn rebuild_cycle(
                                 doms,
                                 ipdom: cx.ipdom,
                                 subst,
+                                discard_result: cx.discard_result,
                                 visited: &mut *cx.visited,
                                 env: &mut then_env,
                                 hard_stop: cx.hard_stop.clone(),
@@ -2193,6 +2228,7 @@ fn rebuild_cycle(
                                 doms,
                                 ipdom: cx.ipdom,
                                 subst,
+                                discard_result: cx.discard_result,
                                 visited: &mut *cx.visited,
                                 env: &mut else_env,
                                 hard_stop: cx.hard_stop.clone(),
@@ -2285,6 +2321,7 @@ fn rebuild_cycle(
                                     doms,
                                     ipdom: cx.ipdom,
                                     subst,
+                                    discard_result: cx.discard_result,
                                     visited: &mut case_visited,
                                     env: &mut case_env,
                                     hard_stop: switch_join.clone().or_else(|| cx.hard_stop.clone()),
@@ -2366,6 +2403,7 @@ fn rebuild_cycle(
                     doms,
                     ipdom: cx.ipdom,
                     subst,
+                    discard_result: cx.discard_result,
                     visited: &mut *cx.visited,
                     env: &mut entry_env,
                     hard_stop: cx.hard_stop.clone(),
@@ -3613,6 +3651,7 @@ fn emit_rebuild_inst(
     out: &mut Vec<BlockItem>,
     env: &mut HashMap<String, SsaVar>,
     subst: &HashMap<String, Option<Expr>>,
+    discard_result: &HashSet<String>,
     func: &Function,
 ) {
     // PreservedDecl: 直接输出原始变量声明 (跳过 SSA 化)
@@ -3627,6 +3666,13 @@ fn emit_rebuild_inst(
             return;
         }
         let rhs = inst_to_expr_resolved(&inst.kind, subst, &inst.span, func, Some(d));
+        if discard_result.contains(&ssa_name) {
+            out.push(BlockItem::Stmt(Stmt::Expr {
+                e: rhs,
+                span: inst.span.clone(),
+            }));
+            return;
+        }
         let assign = Expr::Assign {
             op: crate::ast::BinOp::Add,
             l: Box::new(Expr::Ident {

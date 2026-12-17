@@ -4986,9 +4986,13 @@ impl Codegen {
                             self.gen_expr(arr, Self::EVAL_BASE);
                         }
                     }
-                    self.push(0);
-                    self.gen_expr(idx, 1);
-                    self.pop(0);
+                    if Self::addr_idx_nospill_enabled() && Self::rhs_only_writes_stage(idx) {
+                        self.gen_expr(idx, 1); // rcx = index，rax 不动
+                    } else {
+                        self.push(0);
+                        self.gen_expr(idx, 1);
+                        self.pop(0);
+                    }
                     self.emit_index_scale(es, arr, elem_ty, idx);
                     self.emit_insn(
                         &Insn::alu_rm_reg_reg(AluOp::Add, Width::B64, 0, 1)

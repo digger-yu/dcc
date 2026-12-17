@@ -1452,7 +1452,6 @@ fn cpp_global_agg_static_init_dtable_run() {
 // 与两路径降级助手均在 `tests/common/harness/cpp_frontend.rs`。
 
 #[test]
-#[ignore = "对照明细: cargo test --test integration dump_correspondence_report -- --ignored --nocapture"]
 fn dump_correspondence_report() {
     for (i, src) in CORPUS.iter().enumerate() {
         let (decls, symbols, hir, legacy_src) = lower_both(src);

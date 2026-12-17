@@ -27,6 +27,19 @@ use crate::ir::Module;
 /// 超过它保持 analysis-only：严格重建在超大派发函数上的质量仍不达标（§2.21）。
 const MAX_DISPATCH_STRICT_IR_BLOCKS: usize = 1024;
 
+/// 诊断级块数上限覆盖（`DCC_DISPATCH_STRICT_BLOCKS=N`）。
+///
+/// 只用于给超预算热函数（如 `sqlite3VdbeExec` 2491 块）做严格重建的 A/B 与代价
+/// 模型立项调研；默认仍用 `MAX_DISPATCH_STRICT_IR_BLOCKS`，不改变任何产品路径。
+/// 不缓存：每个函数读一次环境变量可接受，且避免测试并行时线程局部状态不一致。
+fn dispatch_strict_ir_block_budget() -> usize {
+    std::env::var("DCC_DISPATCH_STRICT_BLOCKS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(MAX_DISPATCH_STRICT_IR_BLOCKS)
+}
+
 const INLINE_MAX_DEPTH: u32 = 8;
 
 /// 「强制内联」（`always_inline` / `flatten`）的深度上限，与投机的 8 层分开。
@@ -1416,8 +1429,8 @@ fn run_ssa_passes(
                 // 严格重建静态 13 984 vs 基线 11 571、`main` Ir 38.82 B vs 37.04 B）。
                 // 越过预算就保持 analysis-only；等全局寄存器分配/条件重建把严格路径
                 // 做到不慢于基线后再抬阈值。默认关时这条不参与产物。
-                let dispatch_budget_ok =
-                    !dispatch_struct || ssa.blocks.len() <= MAX_DISPATCH_STRICT_IR_BLOCKS;
+                let dispatch_budget = dispatch_strict_ir_block_budget();
+                let dispatch_budget_ok = !dispatch_struct || ssa.blocks.len() <= dispatch_budget;
                 if dispatch_struct
                     && !dispatch_budget_ok
                     && std::env::var_os("DCC_SSA_STRUCT_PROBE").is_some()
@@ -1426,7 +1439,7 @@ fn run_ssa_passes(
                         "dcc: ssa-struct fn={} family=dispatch-skip-budget blocks={} limit={}",
                         f.name.name,
                         ssa.blocks.len(),
-                        MAX_DISPATCH_STRICT_IR_BLOCKS
+                        dispatch_budget
                     );
                 }
                 if unstructured

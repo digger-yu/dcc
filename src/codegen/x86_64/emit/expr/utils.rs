@@ -279,6 +279,25 @@ impl Codegen {
         })
     }
 
+    /// `DCC_ADDR_IDX_NOSPILL`（默认开）：取地址路径 `&arr[i]` 的下标求值是否也用
+    /// [`Self::rhs_only_writes_stage`] 判据决定要不要押基址。
+    ///
+    /// 读路径（`lvalue.rs` 的 `gen_lvalue_addr` 读取臂）早就用这条判据了，
+    /// 取地址路径却一直无条件 `push %rax / gen_expr(idx,1) / pop %rax`。实测
+    /// `sqlite3.o -O2`：取地址路径 3 044 处下标求值里 **2 888 处（94.9%）**
+    /// 通过该判据 —— 也就是这些 push/pop **纯属多余**（中间只写 `%rcx`）。
+    /// 落地后全对象 push/pop 16 443 → 13 555，`sqlite3VdbeExec` 469 → 165。
+    ///
+    /// `=0` 退回无条件押栈，产物与改动前**逐字节相同**（A/B 与回滚用）。
+    pub(crate) fn addr_idx_nospill_enabled() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| {
+            std::env::var("DCC_ADDR_IDX_NOSPILL")
+                .map(|s| s != "0")
+                .unwrap_or(true)
+        })
+    }
+
     /// 「这个子表达式在发射期会被折成一条立即数」——移位计数与乘法的一侧用它。
     ///
     /// 不能只认 `Expr::Int`：`MASK1(n,p)` 这类宏把计数写成 `sizeof(T)*8-n`，AST 里
@@ -792,75 +811,14 @@ impl Codegen {
             8 => Width::B64,
             _ => return false,
         };
-        // 右值是同宽整型/指针局部且住在 GP 家、赋值结果丢弃时，直接
-        // `mov src_home, [base_home+disp]`，省掉先搬进 %rax 再存内存两条。
-        // 要求宽度相同且非 bool/volatile/atomic，避免隐式截断/真值归一语义变化。
-        if dst == Self::EVAL_BASE
-            && matches!(
-                elem_ty,
-                Type::Int
-                    | Type::UInt
-                    | Type::Long
-                    | Type::ULong
-                    | Type::LongLong
-                    | Type::ULongLong
-                    | Type::SChar
-                    | Type::UChar
-                    | Type::Short
-                    | Type::UShort
-                    | Type::Char
-                    | Type::Ptr(_)
-                    | Type::Enum(..)
-            )
-            && !crate::ast::type_has_volatile(elem_ty)
-        {
-            if let Expr::Ident { name, ty: rty, .. } = r {
-                let r_ok = matches!(
-                    rty,
-                    Type::Int
-                        | Type::UInt
-                        | Type::Long
-                        | Type::ULong
-                        | Type::LongLong
-                        | Type::ULongLong
-                        | Type::SChar
-                        | Type::UChar
-                        | Type::Short
-                        | Type::UShort
-                        | Type::Char
-                        | Type::Ptr(_)
-                        | Type::Enum(..)
-                );
-                let local_ok = !self.is_global_not_local(&name.name)
-                    && !self.volatile_locals.contains_key(name.name.as_str())
-                    && !(self.current_func_is_nested
-                        && self.upvar_offsets.contains_key(name.name.as_str()))
-                    && !self.vla_offsets.contains_key(name.name.as_str())
-                    && (self.homes.contains_key(name.name.as_str())
-                        || self.var_map.contains_key(name.name.as_str()));
-                let stored_ty_ok = self
-                    .homes
-                    .get(name.name.as_str())
-                    .map(|(_, t)| t)
-                    .or_else(|| self.var_map.get(name.name.as_str()).map(|(_, t)| t))
-                    .is_some_and(|t| t == rty);
-                if r_ok && local_ok && stored_ty_ok && rty.size() == elem_ty.size() {
-                    if let crate::location::Location::Reg(src) = self.home_for(&name.name) {
-                        if src.bank == crate::location::RegBank::Gp && src.n != 13 {
-                            if self.emit_insn(&Insn::mov_rm_mem(false, width, src.n, home, disp)) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // 不能按 `dst == EVAL_BASE` 断定「赋值结果没人要」：嵌套赋值
+        // `a = b->field = x` 里内层赋值也以 EVAL_BASE 调用，但外层的写回要读
+        // 内层结果（旧快路径直接 `mov src_home,[base+disp]` 后就 return，
+        // 把 %rax 留成条件比较残值；SQLite sqlite3RowSetTest 的
+        // `pTail = pTail->pRight = pA` 被编成用 pA->v 写 pTail 而崩溃）。
+        // 统一先算右值到 %rax、按左值类型归约、存内存、再按 dst 交付。
         self.gen_expr(r, Self::EVAL_BASE);
-        if dst == Self::EVAL_BASE {
-            self.convert_assign_rhs_in_reg_for_store(0, elem_ty, &r.ty());
-        } else {
-            self.convert_assign_rhs_in_reg(0, elem_ty, &r.ty());
-        }
+        self.convert_assign_rhs_in_reg(0, elem_ty, &r.ty());
         self.emit_insn(&Insn::mov_rm_mem(false, width, 0, home, disp));
         self.deliver_scalar_assign_value(dst, elem_ty);
         true

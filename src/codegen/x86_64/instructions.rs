@@ -982,7 +982,7 @@ impl Codegen {
             // 手写字节装载：只收 `mov/movsxd/movzx` 自反、无前缀/SIB 形态（可带
             // disp8/disp32）。新基址是 rsp/r12 时按 SIB 重编码（与
             // `raw_load_rebase` 同口径）；两段位移相加溢出 i32 就不折。
-            let (reg, old_base, modrm_pos, old_disp) = Self::decode_self_load(bytes)?;
+            let (reg, old_base, modrm_pos, old_disp) = Self::decode_self_load_ex(bytes, true)?;
             if reg != dst || old_base != dst {
                 return None;
             }
@@ -1166,8 +1166,19 @@ impl Codegen {
     ///   * `0F B6/B7/BE/BF /r`（`movzx/movsx` 字节/字）。
     /// 带 0x66 的 16 位目的只写低 16 位，**不整字写** ⇒ 一律不收。
     /// 位移支持 mod=00/01/10（无位移、disp8、disp32），长度必须恰好用尽整条
-    /// 指令（多一个字节说明后面还有别的东西）。SIB 与 RIP 相对一律不收。
+    /// 指令（多一个字节说明后面还有别的东西）。RIP 相对一律不收。
+    ///
+    /// `allow_sib=true` 时额外收「SIB base、无 index」的自反装载（`(%r12)` /
+    /// `(%rsp)`）：成员访问把地址算进 r12 后紧接 `mov (%r12),%r12d` 是本后端
+    /// 的常见形态，而 `fold_lea_self_load` 的重编码本来就支持把基址换回
+    /// rbx/r13 等（并在新基址是 rsp/r12 时补 SIB）。其它调用点（尤其
+    /// `fold_addr_add_into_load` 的字节手术）仍走 `allow_sib=false`，避免
+    /// 在只会写无 SIB ModRM 的路径上认出 SIB 指令却错误重编码。
     fn decode_self_load(bytes: &[u8]) -> Option<(u8, u8, usize, i64)> {
+        Self::decode_self_load_ex(bytes, false)
+    }
+
+    fn decode_self_load_ex(bytes: &[u8], allow_sib: bool) -> Option<(u8, u8, usize, i64)> {
         let mut i = 0usize;
         match bytes.first() {
             Some(0x66) | Some(0xF2) | Some(0xF3) => return None,
@@ -1195,27 +1206,43 @@ impl Codegen {
         let modrm = *bytes.get(modrm_pos)?;
         let modbits = modrm >> 6;
         let rm = modrm & 7;
-        if modbits == 3 || rm == 4 || (modbits == 0 && rm == 5) {
+        if modbits == 3 || (modbits == 0 && rm == 5) {
             return None;
         }
+        // SIB 只收「base 寄存器 + 无 index」：index=100 且 REX.X=0 才是「无 index」；
+        // SIB.base=4 且 REX.B=0 在 mod=00 时表示「无基址 + disp32」，不是 rsp。
+        let (rm_base, sib_len) = if rm == 4 {
+            if !allow_sib {
+                return None;
+            }
+            let sib = *bytes.get(modrm_pos + 1)?;
+            if (sib & 0x38) != 0x20 || (rex & 0x02) != 0 {
+                return None;
+            }
+            let sb = sib & 7;
+            if modbits == 0 && sb == 4 && (rex & 1) == 0 {
+                return None;
+            }
+            (((rex & 1) << 3) | sb, 1usize)
+        } else {
+            (((rex & 1) << 3) | rm, 0usize)
+        };
+        let tail = modrm_pos + 1 + sib_len;
         let disp_len = match modbits {
             0 => 0usize,
             1 => 1,
             _ => 4,
         };
-        if bytes.len() != modrm_pos + 1 + disp_len {
+        if bytes.len() != tail + disp_len {
             return None;
         }
         let disp = match modbits {
             0 => 0i64,
-            1 => *bytes.get(modrm_pos + 1)? as i8 as i64,
-            _ => {
-                i32::from_le_bytes(bytes.get(modrm_pos + 1..modrm_pos + 5)?.try_into().ok()?) as i64
-            },
+            1 => *bytes.get(tail)? as i8 as i64,
+            _ => i32::from_le_bytes(bytes.get(tail..tail + 4)?.try_into().ok()?) as i64,
         };
         let reg = (((rex >> 2) & 1) << 3) | ((modrm >> 3) & 7);
-        let base = ((rex & 1) << 3) | rm;
-        Some((reg, base, modrm_pos, disp))
+        Some((reg, rm_base, modrm_pos, disp))
     }
 
     /// 把一条**手写字节**装载的基址号从 `old_base` 换成 `new_base`，返回
@@ -1645,7 +1672,16 @@ impl Codegen {
                 l1_fwd_holder = Some(repl.clone());
             }
         }
-        let insn: &crate::codegen::x86_64::insn::Insn = l1_fwd_holder.as_ref().unwrap_or(insn);
+        let mut l1_mem_holder: Option<crate::codegen::x86_64::insn::Insn> = None;
+        if l1_fwd_holder.is_none() {
+            if let Some(repl) = self.l1_mem_replace.get(&l1_ord) {
+                l1_mem_holder = Some(repl.clone());
+            }
+        }
+        let insn: &crate::codegen::x86_64::insn::Insn = l1_fwd_holder
+            .as_ref()
+            .or(l1_mem_holder.as_ref())
+            .unwrap_or(insn);
         // 临时统计: DCC_GAS_STATS=1 时按 caller 统计发射频率 + gas_text 覆盖率.
         if std::env::var_os("DCC_GAS_STATS").is_some() {
             let loc = std::panic::Location::caller();
@@ -1692,6 +1728,52 @@ impl Codegen {
                             None => insn.op.render().contains("%rip"),
                         }
                 };
+                // L1 单使用地址临时量：预演已证明该 lea 的结果唯一读者就是紧随
+                // 的那条访存，而那条访存本轮已把 base/disp 改写。这里停掉 lea
+                // 的字节，但照常记账窥孔窗口（用中性形态），避免后续相邻规则
+                // 拿一条不存在的 lea 去折叠。
+                //
+                // 产物遍的 l1_ordinal 因 `l1_forward` 未作用于预演而与预演漂移
+                // （实测 sqlite3BtreeInsert 偏了 4 条）。所以除序号外必须校验
+                // 指令形态：P3 的 movslq 只有确实还是 self `movslq %eX,%rX`
+                // 时才许删；同序号的无关指令一律放过，宁可漏优化也不错删。
+                let lea_drop_hit = self.l1_lea_drop.contains(&l1_ord);
+                let movslq_drop_hit = if self.l1_movslq_drop.contains(&l1_ord) {
+                    use crate::codegen::x86_64::opcode::{Operand as O, X86_64Opcode};
+                    matches!(
+                        insn.op,
+                        X86_64Opcode::MovExt {
+                            sign: true,
+                            from: Width::B32,
+                            to: Width::B64,
+                            dst: O::Reg(d, _),
+                            src: O::Reg(s, _),
+                            rip_relative: false,
+                        } if d == s
+                    )
+                } else {
+                    false
+                };
+                if !carries_reloc && (lea_drop_hit || movslq_drop_hit) {
+                    let prev_peep = self.peep_last.take();
+                    self.observe_block(insn);
+                    self.l1_dropped += 1;
+                    self.eval_holding = None;
+                    self.tail_jmp = None;
+                    self.last_cmp = None;
+                    self.peep_prev = prev_peep;
+                    self.peep_last = Some(PeepLast {
+                        kind: PeepKind::Other,
+                        bytes: Vec::new(),
+                        pc: self.code.len() as u64,
+                        idempotent: false,
+                        repeat_safe: false,
+                        carries_reloc: false,
+                        zero_ext_dst: None,
+                        slot_rw: None,
+                    });
+                    return true;
+                }
                 // L1：整函数内从未被读过的帧槽，其纯存储不发字节。这里只停字节，
                 // 下面照常 `observe_block` 并更新窥孔窗口 —— 预演产物里那些槽事实
                 // 还在，后续的转发/提示必须看到同一条指令流，否则会出现「存槽被删、

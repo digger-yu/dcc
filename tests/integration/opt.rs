@@ -24,6 +24,95 @@ fn flto_summary_includes_function_size() {
     assert!(text.contains("helper:"), "LTO summary missing helper: {text}");
 }
 
+/// P2 影子代价模型（`DCC_HOME_COST_MODEL=shadow`）只出诊断，不改产物字节。
+#[test]
+#[cfg(unix)]
+fn home_cost_shadow_is_read_only_and_emits_ledger() {
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let src = dir.join(format!("dcc-home-cost-{pid}.c"));
+    let base_obj = dir.join(format!("dcc-home-cost-base-{pid}.o"));
+    let shadow_obj = dir.join(format!("dcc-home-cost-shadow-{pid}.o"));
+    fs::write(
+        &src,
+        "int foo(int n) {\n\
+         int s = 0;\n\
+         for (int i = 0; i < n; i++) s += i * 3;\n\
+         return s;\n\
+         }\n",
+    )
+    .expect("write C fixture");
+    let base = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-O2", "-c", "-o"])
+        .arg(&base_obj)
+        .arg(&src)
+        .output()
+        .expect("run dcc base");
+    let shadow = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-O2", "-c", "-o"])
+        .arg(&shadow_obj)
+        .arg(&src)
+        .env("DCC_HOME_COST_MODEL", "shadow")
+        .output()
+        .expect("run dcc shadow");
+    let base_bytes = fs::read(&base_obj).unwrap_or_default();
+    let shadow_bytes = fs::read(&shadow_obj).unwrap_or_default();
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&base_obj);
+    let _ = fs::remove_file(&shadow_obj);
+    assert!(base.status.success(), "base: {}", String::from_utf8_lossy(&base.stderr));
+    assert!(shadow.status.success(), "shadow: {}", String::from_utf8_lossy(&shadow.stderr));
+    assert_eq!(base_bytes, shadow_bytes, "影子模型不得改变目标文件字节");
+    let err = String::from_utf8_lossy(&shadow.stderr);
+    assert!(!err.is_empty(), "shadow 模式应输出账本到 stderr");
+    assert!(err.contains("[home-cost-summary] fn=foo"), "缺 summary：{err}");
+    assert!(err.contains("[home-cost-value] fn=foo name="), "缺逐值账本：{err}");
+}
+
+/// 三次历史临时值进家实验（质量文档 §2.23–§2.25）均为负收益：标定后的
+/// 影子账本必须把可落成真实局部的合成临时值全部标成负净分，不能再用账本里
+/// 的正收益诱导分配器放行。
+#[test]
+#[cfg(unix)]
+fn home_cost_model_marks_synthetic_temps_negative() {
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let src = dir.join(format!("dcc-home-cost-temp-{pid}.c"));
+    let obj = dir.join(format!("dcc-home-cost-temp-{pid}.o"));
+    fs::write(
+        &src,
+        "int f(int *a, int n) {\n\
+         int s = 0;\n\
+         for (int i = 0; i < n; i++) s += a[i]++;\n\
+         return s;\n\
+         }\n",
+    )
+    .expect("write C fixture");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-O2", "-c", "-o"])
+        .arg(&obj)
+        .arg(&src)
+        .env("DCC_HOME_COST_MODEL", "shadow")
+        .env("DCC_HOME_COST_TOP", "1000")
+        .output()
+        .expect("run dcc shadow");
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&obj);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    let synth: Vec<&str> = err
+        .lines()
+        .filter(|l| l.starts_with("[home-cost-value] fn=f ") && l.contains("class=synth"))
+        .collect();
+    assert!(!synth.is_empty(), "fixture 应产生合成临时值账本：{err}");
+    for line in synth {
+        assert!(
+            line.contains(" net=-1.00"),
+            "合成临时值必须为负净分（历史三次进家实验全负）：{line}"
+        );
+    }
+}
+
 #[test]
 fn o1_constant_folding_emits_immediate() {
     let dir = std::env::temp_dir();
@@ -4167,6 +4256,83 @@ int main(void) {
     }
 }
 
+/// `DCC_ADDR_IDX_NOSPILL`：取地址路径 `&arr[i]` 的下标求值该不该把基址押栈。
+///
+/// 读路径（`lvalue.rs` 的读取臂）早就用 `rhs_only_writes_stage(idx)` 判据决定
+/// 要不要押基址；取地址路径（`dispatch.rs` 的 `gen_lvalue_addr` 取地址臂）却一直
+/// 无条件 `push %rax / gen_expr(idx,1) / pop %rax`。实测 `sqlite3.o -O2`：该路径
+/// 3 044 处下标求值里 **2 888 处（94.9%）** 通过该判据 —— 也就是这些 push/pop
+/// 纯属多余（中间只写 `%rcx`）。落地后全对象 push/pop 16 443 → 13 555。
+///
+/// 白名单判据是**保守**的：下标是调用（会踩 `%rax`）时必须继续押栈，本测试用
+/// `take_addr_call` 钉住这一点 —— 少押栈会让基址被调用残值踩掉，取到错地址。
+#[test]
+#[cfg(unix)]
+fn addr_index_path_does_not_spill_base_when_index_pure() {
+    let src = include_str!("../fixtures/opt/rhs_stage_struct_member.c");
+    fn body<'a>(asm: &'a str, name: &str) -> &'a str {
+        let start = asm.find(&format!("\n{name}:")).expect("function label");
+        let rest = &asm[start..];
+        let end = rest
+            .find(&format!(".size {name},"))
+            .expect("size directive");
+        &rest[..end]
+    }
+    let pushes = |b: &str| {
+        b.lines()
+            .filter(|l| l.trim_start().starts_with("push "))
+            .count()
+    };
+    let pops = |b: &str| {
+        b.lines()
+            .filter(|l| l.trim_start().starts_with("pop "))
+            .count()
+    };
+    // 显式关 L1：L1 会替发射点把死存储删掉，把两种口径抹平。这里要量的就是
+    // 被改的那一层（发射点自己还押不押基址）。
+    let (on, on_err) = compile_asm_text_with_env("addr-idx-on", src, &["-O2"], &[("DCC_L1", "0")]);
+    let (off, off_err) = compile_asm_text_with_env(
+        "addr-idx-off",
+        src,
+        &["-O2"],
+        &[("DCC_ADDR_IDX_NOSPILL", "0"), ("DCC_L1", "0")],
+    );
+    // harness 会往 stderr 印一行「wrote <file>」，那不是编译错误；只看真错误。
+    let has_err = |e: &str| {
+        e.lines()
+            .any(|l| !l.trim_start().starts_with("dcc: wrote "))
+    };
+    assert!(!has_err(&on_err), "开臂编译不该有 stderr：\n{on_err}");
+    assert!(!has_err(&off_err), "关臂编译不该有 stderr：\n{off_err}");
+
+    // 下标是纯成员读：开臂应当少一对 push/pop。
+    for fn_name in ["take_addr", "take_addr2"] {
+        let on_b = body(&on, fn_name);
+        let off_b = body(&off, fn_name);
+        assert!(
+            pushes(on_b) < pushes(off_b) && pops(on_b) < pops(off_b),
+            "开臂后 `{fn_name}` 的 push/pop 应当更少（基址不再押栈）：\n on:\n{on_b}\n off:\n{off_b}"
+        );
+    }
+    // 下标是调用：白名单必须拒绝，push/pop 数量不变。
+    let on_call = body(&on, "take_addr_call");
+    let off_call = body(&off, "take_addr_call");
+    assert_eq!(
+        (pushes(on_call), pops(on_call)),
+        (pushes(off_call), pops(off_call)),
+        "下标是调用时必须继续押基址（调用会踩 %rax）：\n on:\n{on_call}\n off:\n{off_call}"
+    );
+
+    // 行为：两种开关下运行结果必须一致（少押栈若踩坏基址，这里会暴露）。
+    for envs in [&[][..], &[("DCC_ADDR_IDX_NOSPILL", "0")][..]] {
+        let (out, exe) = run_compile_and_run_env("addr-idx-run", src, &["-O2"], envs);
+        assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
+        let (rc, _, _) = run_exe_bounded(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "两种开关下运行结果必须一致");
+    }
+}
+
 /// `DCC_MEM_TRUTH`：帧驻留标量做真值测试时，指令选择应直接发 `cmp $0,disp(%r13)`
 /// + jcc，而不是先把值搬进 `%rax` 再 `test`。前者少一条帧载入和一次号→号搬运
 /// （`luaV_execute` 里 `trap` 每指令一次，实测帧载入少 9.77 M）。
@@ -4434,4 +4600,35 @@ fn conditional_rhs_rcx_preserves_comparison_flags() {
             "{level}: comparison flags lost across pop:\n{stdout}"
         );
     }
+}
+
+/// 循环里的短路条件重试不得把循环尾重复发射：SQLite DELETE 上曾因此把
+/// `VdbeAddOp3` 发三份。path_stop 遇到循环回边必须取更近的 in-loop join。
+#[test]
+#[cfg(unix)]
+fn loop_cond_cfg_emits_tail_once() {
+    let src = include_str!("../fixtures/opt/loop_cond_cfg_tail_once.c");
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let source_path = dir.join(format!("dcc-loop-cond-cfg-{pid}.c"));
+    fs::write(&source_path, src).expect("write C fixture");
+    let exe = dir.join(format!("dcc-loop-cond-cfg-{pid}"));
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-O2", "-o"])
+        .arg(&exe)
+        .arg(&source_path)
+        .env("DCC_IF_COND_CFG", "1")
+        .env("DCC_IF_COND_LOOPS", "1")
+        .output()
+        .expect("run dcc");
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let (rc, stdout, _) = crate::harness::run_exe_bounded(&exe);
+    let stdout = String::from_utf8_lossy(&stdout);
+    let _ = fs::remove_file(&source_path);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "run failed: {stdout}");
+    assert!(
+        stdout.contains("loop_cond_cfg_tail_once: 14 10 4"),
+        "loop tail emitted more than once: {stdout}"
+    );
 }

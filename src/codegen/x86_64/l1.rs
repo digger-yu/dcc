@@ -130,14 +130,23 @@ impl crate::codegen::x86_64::Codegen {
                 records.len()
             );
         }
+        let (lea_drop, mem_replace) =
+            lea_mem_plan(&dry, trace, &dry.pending[pending_start..], has_asm);
+        let mdrop = movslq_drop_plan(trace);
         dry.insn_records.truncate(rec_start);
         dry.l1_trace.truncate(trace_start);
         let prev = std::mem::take(&mut self.l1_dead_ranges);
         self.l1_dead_ranges = ranges;
         self.l1_ordinal = 0;
         self.l1_forward = forward;
+        self.l1_lea_drop = lea_drop;
+        self.l1_mem_replace = mem_replace;
+        self.l1_movslq_drop = mdrop;
         self.compile_func(f, prog);
         self.l1_forward.clear();
+        self.l1_lea_drop.clear();
+        self.l1_mem_replace.clear();
+        self.l1_movslq_drop.clear();
         self.l1_dead_ranges = prev;
         self.l1_dry = Some(dry);
         if std::env::var_os("DCC_L1_STAT").is_some() && self.l1_dropped != 0 {
@@ -533,6 +542,276 @@ fn is_reg_move(insn: &Insn) -> bool {
             ..
         }
     )
+}
+
+/// 单使用地址临时量折叠（`DCC_LEA_MEM_FOLD=0` 可回退）。
+///
+/// 预演产物里若 `lea disp(base),tmp` 的下一条调用正好是一条以 `tmp` 为基址、
+/// 无 index/段的标量访存，且 `gp_reads_writes()` 能证明 `tmp` 在那条访存之后
+/// **先被改写、没有任何读者**，那么这条 lea 的结果只有这一次使用：把它的
+/// base/disp 并进访存操作数、删掉 lea 不改变任何寄存器最终值。
+///
+/// 与发射期 `fold_lea_self_load` 的分工：那条只看相邻两条且要求装载目的就是
+/// lea 目的（自反）；本表看整函数活性，接住非自反的 load/store，这也是
+/// SQLite 里 `lea -off(%r13),%rcx; mov %rax,(%rcx)` 这一大类的来源。
+/// 有内联汇编 / 不可建模指令 / 间接跳转的函数整体放弃。
+fn lea_mem_plan(
+    cg: &crate::codegen::x86_64::Codegen,
+    trace: &[(usize, Insn)],
+    pending: &[crate::codegen::x86_64::PendingJump],
+    has_asm: bool,
+) -> (std::collections::HashSet<usize>, HashMap<usize, Insn>) {
+    use crate::codegen::shared::asm_operand::Width;
+    let mut drops = std::collections::HashSet::new();
+    let mut repl = HashMap::new();
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| {
+        std::env::var("DCC_LEA_MEM_FOLD")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(cg.opt_level >= 2)
+    }) || has_asm
+        || trace.len() < 2
+        || cg.cur_func_has_alloca
+    {
+        return (drops, repl);
+    }
+    // 间接跳转的目标集不可见：跨越它的活性一律不可信。直接跳转/返回只是块
+    // 边界：我们只在该 lea 到访存之间要求「相邻调用序号」，后面的读者扫描
+    // 遇到不可建模指令就整条否决，所以不需要拒绝整函数。
+    if trace
+        .iter()
+        .any(|(_, i)| matches!(i.op, X86_64Opcode::JmpRmMem { .. }))
+    {
+        let _ = pending;
+        return (drops, repl);
+    }
+    let _ = pending;
+    // 一条指令是否读某号：能建模的用读集；不能建模（call / Raw / 跳转 / SIMD）
+    // 一律当屏障——保守放弃本条候选，不拿猜的读写集改机器码。
+    let reads = |insn: &Insn, reg: u8| -> Option<bool> {
+        let (r, _) = insn.op.gp_reads_writes()?;
+        Some((r >> (reg & 15)) & 1 != 0)
+    };
+    let writes = |insn: &Insn, reg: u8| -> Option<bool> {
+        let (_, w) = insn.op.gp_reads_writes()?;
+        Some((w >> (reg & 15)) & 1 != 0)
+    };
+
+    for k in 0..trace.len() - 1 {
+        let (ord_lea, lea) = &trace[k];
+        let (ord_mem, mem) = &trace[k + 1];
+        if *ord_mem != ord_lea + 1 {
+            continue;
+        }
+        let (dst, base, disp) = match &lea.op {
+            X86_64Opcode::Lea {
+                dst: O::Reg(d, Width::B64),
+                mem: m,
+                rip_relative: false,
+            } if m.index.is_none() && m.seg.is_none() => match m.base {
+                Some(b) => (*d, b, m.disp),
+                None => continue,
+            },
+            _ => continue,
+        };
+        if base == 4 || base == 13 || (base & 15) == (dst & 15) {
+            // rsp/rbp 帧基交给已有的 emit 期折叠；base==dst 的自反 lea 会改 dst
+            // 本身，删掉后访存拿到的是旧值，必须放弃。
+            continue;
+        }
+        // 访存必须以 dst 为唯一基址、无 index/段/RIP；另一操作数不许读 dst。
+        let mem_owned = match &mem.op {
+            X86_64Opcode::MovRm {
+                dst: O::Reg(_, _),
+                src: O::Mem(m),
+                rip_relative: false,
+                ..
+            }
+            | X86_64Opcode::MovExt {
+                dst: O::Reg(_, _),
+                src: O::Mem(m),
+                ..
+            } if m.base == Some(dst) && m.index.is_none() && m.seg.is_none() => m.clone(),
+            X86_64Opcode::MovRm {
+                dst: O::Mem(m),
+                src: O::Reg(s, _),
+                rip_relative: false,
+                ..
+            } if m.base == Some(dst)
+                && m.index.is_none()
+                && m.seg.is_none()
+                && (*s & 15) != (dst & 15) =>
+            {
+                m.clone()
+            },
+            _ => continue,
+        };
+        // 活到访存之后就不能删：向后扫到 dst 被改写为止；任何读（含不能建模的
+        // 指令）都否决。lea 本身在访存前，控制流边界已经由上面的整函数扫描排除。
+        let mut live = false;
+        for (_, later) in &trace[k + 2..] {
+            let Some(r) = reads(later, dst) else {
+                live = true;
+                break;
+            };
+            if r {
+                live = true;
+                break;
+            }
+            if writes(later, dst).unwrap_or(true) {
+                break;
+            }
+        }
+        if live {
+            continue;
+        }
+        let Some(nd) = disp.checked_add(mem_owned.disp) else {
+            continue;
+        };
+        let mut out = mem.clone();
+        match &mut out.op {
+            X86_64Opcode::MovRm { src: O::Mem(m), .. }
+            | X86_64Opcode::MovExt { src: O::Mem(m), .. }
+            | X86_64Opcode::MovRm { dst: O::Mem(m), .. } => {
+                m.base = Some(base);
+                m.disp = nd;
+            },
+            _ => unreachable!(),
+        }
+        out.gas_text = None; // 让 -S 渲染从改后的操作数重新生成
+        drops.insert(*ord_lea);
+        repl.insert(*ord_mem, out);
+    }
+    (drops, repl)
+}
+
+/// consumer-aware 的 32→64 符号扩展消除（`DCC_MOVSLQ_DROP=0` 可回退）。
+///
+/// 只收「自反 `movslq %eX,%rX` + 紧随其后的窄存 `%eX -> [mem]`」，并且整函数
+/// 活性证明 `%rX` 在那次窄存之后、下一次改写之前没有读者。窄存只写低
+/// 1/2/4 字节，扩展出来的高 32 位没有任何观察者；省掉它不改变任何后续值。
+/// 这正是 SQLite 里 `movslq` 最大一块「存了就死」的形状；其余消费者（索引
+/// 缩放、64 位 ALU、调用）仍需扩展，一律不动。
+fn movslq_drop_plan(trace: &[(usize, Insn)]) -> std::collections::HashSet<usize> {
+    use crate::codegen::shared::asm_operand::Width;
+    let mut drops = std::collections::HashSet::new();
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| {
+        std::env::var("DCC_MOVSLQ_DROP")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    }) || trace.len() < 2
+    {
+        return drops;
+    }
+    let reads = |insn: &Insn, reg: u8| -> Option<bool> {
+        let (r, _) = insn.op.gp_reads_writes()?;
+        Some((r >> (reg & 15)) & 1 != 0)
+    };
+    let writes = |insn: &Insn, reg: u8| -> Option<bool> {
+        let (_, w) = insn.op.gp_reads_writes()?;
+        Some((w >> (reg & 15)) & 1 != 0)
+    };
+    // 只有**整字**写才让被扩展的号重新可用：8/16 位写留着高半的旧值，
+    // 之后一次 64 位读仍会看见「省掉符号扩展」的残值。
+    let full_write = |insn: &Insn, reg: u8| -> bool {
+        let hit = |d: &O| matches!(d, O::Reg(d, _) if (d & 15) == (reg & 15));
+        match &insn.op {
+            X86_64Opcode::MovRm {
+                width: Width::B32 | Width::B64,
+                dst,
+                ..
+            }
+            | X86_64Opcode::ImulRm {
+                width: Width::B32 | Width::B64,
+                dst,
+                ..
+            } => hit(dst),
+            X86_64Opcode::AluRm {
+                op,
+                width: Width::B32 | Width::B64,
+                dst,
+                ..
+            } if !matches!(
+                op,
+                crate::codegen::x86_64::opcode::AluOp::Cmp
+                    | crate::codegen::x86_64::opcode::AluOp::Test
+            ) =>
+            {
+                hit(dst)
+            },
+            X86_64Opcode::MovExt {
+                to: Width::B32 | Width::B64,
+                dst,
+                ..
+            } => hit(dst),
+            X86_64Opcode::Lea {
+                dst: O::Reg(d, Width::B64),
+                ..
+            } => (d & 15) == (reg & 15),
+            _ => false,
+        }
+    };
+    for k in 0..trace.len() - 1 {
+        let (ord_ext, ext) = &trace[k];
+        let (ord_store, store) = &trace[k + 1];
+        if *ord_store != ord_ext + 1 {
+            continue;
+        }
+        let reg = match &ext.op {
+            X86_64Opcode::MovExt {
+                sign: true,
+                from: Width::B32,
+                to: Width::B64,
+                dst: O::Reg(d, _),
+                src: O::Reg(s, _),
+                rip_relative: false,
+            } if d == s => *d,
+            _ => continue,
+        };
+        // 紧随者必须是窄存：mem <- 同一个号的 32/16/8 位视图。
+        let narrow = match &store.op {
+            X86_64Opcode::MovRm {
+                width: Width::B8 | Width::B16 | Width::B32,
+                dst: O::Mem(m),
+                src: O::Reg(s, _),
+                rip_relative: false,
+            } => {
+                // `%eX -> (%rX)` 这一类里 rX 还是**地址基址**：省掉扩展会
+                // 改变访存地址，绝不能折。index 同理。
+                *s == reg
+                    && m.base.map(|b| (b & 15) != (reg & 15)).unwrap_or(true)
+                    && m.index.map(|i| (i.0 & 15) != (reg & 15)).unwrap_or(true)
+            },
+            _ => false,
+        };
+        if !narrow {
+            continue;
+        }
+        let mut live = false;
+        for (_, later) in &trace[k + 2..] {
+            let Some(r) = reads(later, reg) else {
+                live = true;
+                break;
+            };
+            if r {
+                live = true;
+                break;
+            }
+            if full_write(later, reg) {
+                break;
+            }
+            // 不能证明整字改写：当作仍有读者，保守放弃。
+            if writes(later, reg).unwrap_or(true) {
+                live = true;
+                break;
+            }
+        }
+        if !live {
+            drops.insert(*ord_ext);
+        }
+    }
+    drops
 }
 
 #[cfg(test)]

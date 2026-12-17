@@ -1378,7 +1378,6 @@ fn asm_operand_in_callee_saved_keeps_the_prologue_save() {
 ///     （实测普通块里 `hits` 从 gcc 的 5 变成 0），所以这条**必须逐档**与 gcc 对照：
 ///     只跑 -O0 恰好是它原本就对的那一档，等于没测。
 #[test]
-#[ignore = "known failure, temporarily skipped (tracked separately)"]
 fn register_home_and_cleanup_survive_every_declaration_path() {
     let source = include_str!("../fixtures/asm/asm_register_home_all_scopes.c");
     for flag in ["-O0", "-O1", "-O2", "-O3"] {
@@ -1391,21 +1390,28 @@ fn register_home_and_cleanup_survive_every_declaration_path() {
     let (build, asm_text) = run_asm_output_test_flags("reg-home-all-scopes-asm", source, "-O0");
     assert!(build.status.success(), "stderr: {}", String::from_utf8_lossy(&build.stderr));
 
-    // `i++` 的增量必须落回 %rbx（修前它是 `add $1,%rax` + `mov %rax,栈槽`，家永远不会前进）。
-    // 对**增量之后**的子串做包含检查，本身就是「先把新值写回 home」的判据。
+    // `i++` 的增量必须动 %rbx（修前是 `add $1,%rax` + `mov %rax,栈槽`，家永远不会前进）。
+    // 现在走直接 RMW `addq $1, %rbx` 或旧两指令写回形都必须把新值落到 home。
     let for_body = extract_function_body(&asm_text, "for_init_bound");
-    let inc = for_body
+    let direct_inc = for_body.lines().any(|l| {
+        l.contains("add") && l.contains("$1") && (l.contains("(%rbx") || l.contains(", %rbx"))
+    });
+    let old_inc = for_body
         .find("add $1, %rax")
-        .unwrap_or_else(|| panic!("for_init_bound 里找不到增量指令：\n{for_body}"));
+        .is_some_and(|i| for_body[i..].contains("mov %rax, %rbx"));
     assert!(
-        for_body[inc..].contains("mov %rax, %rbx"),
-        "增量之后必须把新值写回 %rbx（家的所在地）；修前它写的是栈槽，循环因此永不前进：\n{for_body}"
+        direct_inc || old_inc,
+        "增量必须更新 %rbx（家的所在地）；修前它写的是栈槽，循环因此永不前进：\n{for_body}"
     );
 
-    // 语句表达式里的声明：绑定真的生效，而且 cleanup 真的发出去了
+    // 语句表达式里的声明：绑定真的生效（r12 参与赋值/读回），而且 cleanup 真的发出去了
     let se_body = extract_function_body(&asm_text, "stmt_expr_bound");
+    let uses_r12_write = se_body
+        .lines()
+        .any(|l| l.contains(", %r12") || l.contains("(%r12"));
+    let reads_r12 = se_body.lines().any(|l| l.contains("%r12,"));
     assert!(
-        se_body.contains("mov %rax, %r12") && se_body.contains("mov %r12, %rax"),
+        uses_r12_write && reads_r12,
         "语句表达式里的 `register long j asm(\"r12\")` 必须真的走 %r12：\n{se_body}"
     );
     assert!(

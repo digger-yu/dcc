@@ -285,6 +285,15 @@ pub struct Codegen {
         usize,
         (crate::codegen::x86_64::insn::Insn, crate::codegen::x86_64::insn::Insn),
     >,
+    /// L1 指令级消除集合（`emit_insn` 调用序号）：单使用 `lea` 地址临时量、
+    /// 以及消费者是窄存且目的号之后不再被读的 `movslq`。重放时跳过这些指令的
+    /// 字节，但照常记账窥孔/块内事实，保证后续规则看到同一条指令流。
+    pub(crate) l1_lea_drop: std::collections::HashSet<usize>,
+    /// P3 movslq 消除集合。与 `l1_lea_drop` 分开存:产物遍的 ordinal 因
+    /// `l1_forward` 未作用于预演而与预演漂移,重放时必须按指令形态二次确认,
+    /// 否则会误删同序号的无关指令(实测踩中 `movl $0,(%rax)` 造成坏库)。
+    pub(crate) l1_movslq_drop: std::collections::HashSet<usize>,
+    pub(crate) l1_mem_replace: std::collections::HashMap<usize, crate::codegen::x86_64::insn::Insn>,
     /// 预演实例置 true，收集 `l1_trace`；产物实例保持 false。
     pub(crate) l1_collect: bool,
     /// 本函数里 **volatile / 段限定** 局部对象的帧偏移（8 字节槽粒度）。
@@ -1413,6 +1422,9 @@ impl Codegen {
             l1_ordinal: 0,
             l1_trace: Vec::new(),
             l1_forward: std::collections::HashMap::new(),
+            l1_lea_drop: std::collections::HashSet::new(),
+            l1_movslq_drop: std::collections::HashSet::new(),
+            l1_mem_replace: std::collections::HashMap::new(),
             l1_collect: false,
             volatile_frames: HashSet::new(),
             frame_guard: crate::frame_guard::FrameGuard::default(),

@@ -11,8 +11,9 @@
 # 掏空成死循环、GVN 无 kill 机制、并行发射标号撞名、假 hint 造成 SEGV) 能在测试
 # 用例脚本全绿的情况下长期存在。本轮就是靠这个扫描发现并修完了它们。
 #
-# 输出: 只报 OPT-DIFF / COMPILE-FAIL; COMPILE-FAIL 先作为存量债报告不置红
-# (根因是夹具自身的运行时依赖, 需逐个定性), OPT-DIFF 非空即 exit 1。
+# 输出: OPT-DIFF / COMPILE-FAIL / COMPILE-ONLY / SOURCE-REJECT。
+# OPT-DIFF 或 COMPILE-FAIL 非空即 exit 1；无 main / 跨 TU 夹具在 -c 四档验证后
+# 记 COMPILE-ONLY（不链接运行），同 flags 下 gcc 也拒绝的源记 SOURCE-REJECT。
 # 用法: DCC=... DCC_REPO=... JOBS=2 bash scripts/check_opt_equivalence.sh
 set -o pipefail
 DCC=${DCC:-/root/dcc/target/release/dcc}
@@ -44,10 +45,37 @@ probe() {
   local f=$1
   local tag
   tag=$(echo "$f" | sed "s|$REPO/tests/fixtures/||; s|/|_|g")
-  local base_rc="" 
+  local base_rc=""
+  local compile_only=0
   for L in 0 1 2 3; do
+    local buildlog="$OUT/${tag}_d$L.build"
+    if [ "$compile_only" = 1 ]; then
+      if ! "$DCC" -O$L -std=gnu2x -I "$REPO/tests/fixtures/c" -I "$REPO" -c "$f" \
+           -o "$OUT/${tag}_d$L.o" >"$buildlog" 2>&1; then
+        echo "COMPILE-FAIL $tag -O$L" >> "$OUT/summary.txt"
+        return 0
+      fi
+      continue
+    fi
     if ! "$DCC" -O$L -std=gnu2x -I "$REPO/tests/fixtures/c" -I "$REPO" "$f" \
-         -o "$OUT/${tag}_d$L" >"$OUT/${tag}_d$L.build" 2>&1; then
+         -o "$OUT/${tag}_d$L" >"$buildlog" 2>&1; then
+      # 夹具只做编译期检查（无 main）或依赖另一 TU：链接失败不是编译失败。
+      # 先用 -c 验证对象真的能产出；能产出就归 COMPILE-ONLY 并只跑编译检查。
+      if grep -qE "undefined reference to|crt1\.o.*_start" "$buildlog"; then
+        if "$DCC" -O$L -std=gnu2x -I "$REPO/tests/fixtures/c" -I "$REPO" -c "$f" \
+             -o "$OUT/${tag}_d$L.o" >>"$buildlog" 2>&1; then
+          compile_only=1
+          echo "COMPILE-ONLY $tag -O$L" >> "$OUT/summary.txt"
+          continue
+        fi
+      fi
+      # 源本身在这组 flags 下被 gcc 也拒绝：属于语料/flag 搭配（如 trigraph、
+      # freestanding、CUDA 限定符），不是编译器债；单独记 SOURCE-REJECT。
+      if ! gcc -fsyntax-only -std=gnu2x -w -I "$REPO/tests/fixtures/c" -I "$REPO" "$f" \
+           >/dev/null 2>&1; then
+        echo "SOURCE-REJECT $tag -O$L" >> "$OUT/summary.txt"
+        return 0
+      fi
       echo "COMPILE-FAIL $tag -O$L" >> "$OUT/summary.txt"
       return 0
     fi
@@ -97,87 +125,27 @@ export total
 xargs -a "$list_file" -P "$jobs" -I{} bash -c 'probe "$@"' _ {}
 diffs=$(grep -c '^OPT-DIFF' "$OUT/summary.txt" || true)
 fails=$(grep -c '^COMPILE-FAIL' "$OUT/summary.txt" || true)
-# COMPILE-FAIL 不是一条债，而是几种不同的东西混在一起（本轮逐个定性出来的）：平铺成
-# 一个数字会让人以为「还有 60 个缺陷」，也会让**新的**真缺陷藏在里面。所以按日志归类，
-# 只有 CF-UNKNOWN 才置红。
-#
-# 关键一条：判「前端错误算不算 dcc 的债」不靠人列文件清单，而是**用同样的 flags 问 gcc**。
-# 例：`c89_trigraphs.c` 的 `??=` 在 -std=gnu2x 下 gcc 也拒绝（夹具自己的注释就写着需要
-# -trigraphs），它属于"语料与 flags 不匹配"，不是缺陷；靠人记就会把它错登记成债。
-classify_cf() {
-  local f=$1 tag=$2 L=$3 log="$OUT/${tag}_d${L}.build"
-  [ -f "$log" ] || { echo "CF-UNKNOWN"; return; }
-  if grep -qE "undefined reference to .main|crt1\\.o.*_start" "$log"; then echo "CF-NOMAIN"; return; fi
-  if grep -qE "^error\\[E0302\\]" "$log"; then
-    # E0302 不都是一种债。历史上：源里有 IFUNC（target_clones / ifunc 属性）时，
-    # dcc 会从「宿主 cc 链接」改道到内置链接器，而内置链接器产出的是**静态**
-    # 可执行文件（无 PT_INTERP、无 .dynamic），所以任何 libc 引用都变成未定义符号。
-    # 那条改道分支与 elf_has_ifunc_symbols 已删（现 resolver 由 codegen 发在 `.o`
-    # 里，宿主 ld 可原生处理，见 src/driver.rs 与 docs/missing_features.md 的 IFUNC 行）；
-    # 这个分类因此只是历史成因的标签，正常运行不应再命中——命中即说明改道又回来了。
-    if grep -qE "target_clones|__attribute__\\(\\(ifunc|\bifunc\(" "$f"; then
-      echo "CF-IFUNC-DYNLINK"; return
-    fi
-    echo "CF-LIBC-SYM"; return
-  fi
-  if grep -qE "undefined reference to" "$log"; then echo "CF-CROSS-TU"; return; fi
-  # 到这里都是前端/汇编侧错误：gcc 也拒绝 ⇒ 语料本身的问题，不是编译器的债
-  if gcc -fsyntax-only -std=gnu2x -w "$f" >/dev/null 2>&1; then
-    echo "CF-UNKNOWN"
-  else
-    echo "CF-SRC-REJECT"
-  fi
-}
-: > "$OUT/cf_classified.txt"
-grep '^COMPILE-FAIL' "$OUT/summary.txt" | while read -r _ tag lvl _rest; do
-  L=${lvl#-O}
-  # 从 tag 还原源文件路径：tag 是「相对 tests/fixtures 的路径，/ 换成 _」。
-  # 只能换**第一个** `_`（它才是目录分隔）；之前写的 `s|_|/|2` 对任何文件名里带
-  # 下划线的夹具（本次实测影 9 条 CF）都还原成不存在的路径，于是 `$src` 为空、
-  # 下面的 gcc 探针拿到空文件名而失败 —— 把「源文件查不到」误归成「gcc 也拒」。
-  src=$(find "$REPO/tests/fixtures/c" "$REPO/tests/fixtures/opt" -name "*.c" \
-          | sed "s|$REPO/tests/fixtures/||; s|/|_|g" | grep -x "$tag" \
-          | head -1 | sed "s|^|$REPO/tests/fixtures/|; s|_|/|" )
-  [ -f "$src" ] || src=""
-  printf '%s %s\n' "$(classify_cf "$src" "$tag" "$L")" "$tag" >> "$OUT/cf_classified.txt"
-done
-unknown=$(grep -c '^CF-UNKNOWN' "$OUT/cf_classified.txt" || true)
+compile_only=$(grep -c '^COMPILE-ONLY' "$OUT/summary.txt" || true)
+src_reject=$(grep -c '^SOURCE-REJECT' "$OUT/summary.txt" || true)
 norms=$(grep -c '^ADDR-NORM' "$OUT/summary.txt" || true)
-echo "=== 语料总数: $total"
-echo "=== OPT-DIFF: $diffs   COMPILE-FAIL: $fails   ADDR-NORM(已归一化): $norms"
-if [ -s "$OUT/cf_classified.txt" ]; then
-  echo "=== COMPILE-FAIL 定性（只有 CF-UNKNOWN 计为新增缺陷）:"
-  awk '{print $1}' "$OUT/cf_classified.txt" | sort | uniq -c | sort -rn | while read -r n k; do
-    case "$k" in
-      CF-NOMAIN)     d="夹具无 main，只做编译期检查（门禁不该链接它）";;
-      CF-CROSS-TU)   d="符号由另一 TU 提供，单文件链接必失败";;
-      CF-SRC-REJECT) d="同样 flags 下 gcc 也拒绝（语料/flags 不匹配，非编译器债）";;
-      CF-LIBC-SYM)   d="缺 libc 符号支持（运行库覆盖缺口）";;
-      CF-IFUNC-DYNLINK) d="IFUNC 使链接改道内置链接器、产物静默变静态 ⇒ 该改道已删，出现即回归";;
-      *)             d="未定性，按新增缺陷处理";;
-    esac
-    printf '    %-17s %3d  %s\n' "$k" "$n" "$d"
-  done
-fi
-
-if [ "${unknown:-0}" -gt 0 ]; then
-  echo "CF-UNKNOWN 非空 → FAIL（有未定性的编译失败，先归类再决定是否算债）:"
-  grep '^CF-UNKNOWN' "$OUT/cf_classified.txt" | sed 's/^/  /'
-  exit 1
+echo "=== OPT-DIFF: $diffs   COMPILE-FAIL: $fails   COMPILE-ONLY: $compile_only   SOURCE-REJECT: $src_reject   ADDR-NORM(已归一化): $norms"
+if [ "$compile_only" -gt 0 ] || [ "$src_reject" -gt 0 ]; then
+  echo "=== 非运行夹具（已从 COMPILE-FAIL 分离）:"
+  echo "    COMPILE-ONLY  $compile_only  无 main / 依赖另一 TU：已用 -c 验证四档对象可产出，不链接运行"
+  echo "    SOURCE-REJECT $src_reject  该组 flags 下 gcc 同样语法拒绝（语料/flags 搭配，非编译器债）"
 fi
 if [ "$diffs" -gt 0 ]; then
   files=$(grep '^OPT-DIFF' "$OUT/summary.txt" | awk '{print $2}' | sort -u | wc -l)
-  # 必须全量打印：以前这里带 `| head -40`，而调用方（以及文档里的度量）习惯用
-  # `grep -c '^OPT-DIFF'` 统计 **stdout**，于是「显示截断」被误当成「名单总量」，
-  # 实际 103 条被记成 40 条。门禁的数自己说谎比它红更糟。
   echo "=== TOTAL OPT-DIFF=$diffs 条 / $files 个文件（以下为全部条目，未截断；原始汇总: $OUT/summary.txt）"
   grep '^OPT-DIFF' "$OUT/summary.txt" | sort
   echo "OPT-DIFF 非空 → FAIL (优化器改变了程序行为)"
   exit 1
 fi
 if [ "$fails" -gt 0 ]; then
-  grep '^COMPILE-FAIL' "$OUT/summary.txt" | sort | head -10
-  echo "注: COMPILE-FAIL 不置红 (夹具自身依赖), 但不得增长"
+  echo "=== COMPILE-FAIL 明细:"
+  grep '^COMPILE-FAIL' "$OUT/summary.txt" | sort
+  echo "COMPILE-FAIL 非空 → FAIL (前端/后端编译失败)"
+  exit 1
 fi
-echo "check_opt_equivalence: OK (0 OPT-DIFF)"
+echo "check_opt_equivalence: OK (0 OPT-DIFF, 0 COMPILE-FAIL; compile-only=$compile_only source-reject=$src_reject)"
 exit 0

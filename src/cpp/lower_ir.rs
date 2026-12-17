@@ -6044,16 +6044,43 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // 调用顺序不足以改变求值顺序。这里把左侧旧值显式物成一枚后置 `Load`，
         // 让地址求值与旧值读取都排在 E2 之后。地址求值仍由既有地址真源负责。
         let rhs = self.lower_value(rhs_id)?;
-        let lhs_is_static_storage = match &lhs_expr.kind {
+        // 自动局部量与静态局部量/全局对象一样都可能在 E2 里被调用经引用改写，
+        // 左侧旧值的读取必须显式留在 E2 之后；否则 SSA→AST 重建会把普通 Load
+        // 折回调用前（c04 `w += gs(w)` 实测读旧值 3 得 10，gcc 读新值 5 得 12）。
+        let lhs_ref_referent = match &lhs_expr.kind {
             HirExprKind::Local(sym_id) => self
                 .lowerer
                 .get_symbol(*sym_id)
-                .map(|s| s.linkage_name.is_some())
-                .unwrap_or(false),
-            HirExprKind::Global(_) => true,
-            _ => false,
+                .ok()
+                .and_then(|s| scalar_ref_referent(&s.ty)),
+            _ => None,
         };
-        let lhs = if lhs_is_static_storage {
+        let lhs_ref_val_ty = match &lhs_ref_referent {
+            Some(referent) => Some(self.lowerer.lower_type(referent)?),
+            None => None,
+        };
+        let result_ty = lhs_ref_val_ty.clone().unwrap_or(result_ty);
+        let lhs_is_named_scalar =
+            matches!(lhs_expr.kind, HirExprKind::Local(_) | HirExprKind::Global(_));
+        let lhs = if lhs_ref_val_ty.is_some() {
+            // 局部引用 (`int& x` / 标量引用形参) 的 slot 存的是所指对象地址，
+            // 不能走 lower_object_lvalue_addr（那会取到引用槽自身而破坏所指对象）。
+            // 取 slot 里的地址再发后置 volatile Load，保证读到 E2 之后的所指值。
+            let addr = self.named_ref_slot_addr(lhs_id).ok_or_else(|| {
+                LowerIrError::Internal("reference lhs has no storage".to_string())
+            })?;
+            let loaded = self.fresh_syn("d563_lhs", result_ty.clone());
+            self.push_inst(Inst {
+                dest: Some(loaded.clone()),
+                kind: InstKind::Load {
+                    e: addr,
+                    ty: result_ty.clone(),
+                    is_volatile: true,
+                },
+                span: dummy_span(),
+            });
+            Operand::Var(loaded)
+        } else if lhs_is_named_scalar {
             let addr = self.lower_object_lvalue_addr(lhs_id)?;
             let loaded = self.fresh_syn("d563_lhs", result_ty.clone());
             self.push_inst(Inst {

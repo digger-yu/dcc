@@ -8259,6 +8259,14 @@ impl<'a> Parser<'a> {
         // `process_star_chain_iterative`, 但漏掉了这里对连续 `(*(*(…` 的压栈：
         // 不压的话 `int (*(*(f(void))))(void);` 的内层 `(` 会被当成名字位，
         // 停在 `expected identifier, got LParen`（C10 四档实测）。
+        // 说明符里写在 base 前的 const/volatile（`const int (*q)[4]`）属于所指
+        // 最内层基类型；括号声明符这条通路不像 parse_ptr_suffix 那样折进第一层
+        // QualType，必须在这里保留并最后写到基类型叶子的 QualType 边上，否则
+        // `int (*)[4]` 与 `const int (*)[4]` 被判成兼容。
+        let base_quals = self.spec_quals;
+        if !base_quals.is_empty() {
+            self.spec_quals = QualifierFlags::NONE;
+        }
         self.skip_ptr_qualifiers();
         let mut attrs = Self::merge_attrs(leading_attrs, self.parse_attributes());
         let mut star_stack: Vec<(Type, ParsedAttrs)> = Vec::new();
@@ -8273,10 +8281,78 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        if star_stack.is_empty() {
-            return self.process_star_chain_iterative(ty, attrs, storage, star_stack);
+        let decls = if star_stack.is_empty() {
+            self.process_star_chain_iterative(ty, attrs, storage, star_stack)?
+        } else {
+            self.process_star_chain_with_stack(ty, attrs, storage, star_stack)?
+        };
+        if base_quals.is_empty() {
+            return Some(decls);
         }
-        self.process_star_chain_with_stack(ty, attrs, storage, star_stack)
+        let rewritten = decls
+            .into_iter()
+            .map(|d| match d {
+                Decl::Var(mut v) => {
+                    v.ty = Self::apply_base_quals_on_leaf(v.ty, base_quals);
+                    if self.locals.contains_key(v.name.name.as_str()) {
+                        self.locals.insert(v.name.name.to_string(), v.ty.clone());
+                    }
+                    if self.globals.contains_key(v.name.name.as_str()) {
+                        self.globals.insert(v.name.name.to_string(), v.ty.clone());
+                    }
+                    Decl::Var(v)
+                },
+                Decl::Func(mut f) => {
+                    f.ret_ty = Self::apply_base_quals_on_leaf(f.ret_ty, base_quals);
+                    Decl::Func(f)
+                },
+                other => other,
+            })
+            .collect();
+        Some(rewritten)
+    }
+
+    /// 把声明说明符层的 cv 限定符写到括号声明符构造出的类型树里最内层基类型
+    /// 的 QualType 边上。`Ptr(Array(Int))` 里 const 落在 Array 的元素 QualType，
+    /// `Ptr(Func(ret=Int))` 里落在 Func 的返回 QualType。
+    fn apply_base_quals_on_leaf(ty: Type, quals: QualifierFlags) -> Type {
+        if quals.is_empty() {
+            return ty;
+        }
+        let is_wrapper = |t: &Type| {
+            matches!(
+                t,
+                Type::Ptr(_)
+                    | Type::Array(_, _)
+                    | Type::Func(..)
+                    | Type::Vector(_, _)
+                    | Type::Atomic(_)
+                    | Type::Complex(_)
+                    | Type::Imaginary(_)
+            )
+        };
+        let descend = |q: TyBox, quals: QualifierFlags| -> QualType {
+            let base = q.base.clone();
+            if is_wrapper(&base) {
+                q.into_qt()
+                    .with_base(Self::apply_base_quals_on_leaf(base, quals))
+            } else {
+                q.into_qt().add_quals(quals)
+            }
+        };
+        match ty {
+            Type::Ptr(q) => Type::Ptr(TyBox::new(descend(q, quals))),
+            Type::Array(q, sz) => Type::Array(TyBox::new(descend(q, quals)), sz),
+            Type::Vector(q, sz) => Type::Vector(TyBox::new(descend(q, quals)), sz),
+            Type::Atomic(q) => Type::Atomic(TyBox::new(descend(q, quals))),
+            Type::Complex(q) => Type::Complex(TyBox::new(descend(q, quals))),
+            Type::Imaginary(q) => Type::Imaginary(TyBox::new(descend(q, quals))),
+            Type::Func(ret, params) => {
+                let q = descend(ret, quals);
+                Type::Func(TyBox::new(q), params)
+            },
+            other => other,
+        }
     }
 
     /// 连续 `(*(*(…` 链的逐层收尾。合并时这一座被并进 `process_star_chain_iterative`，

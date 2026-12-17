@@ -1442,7 +1442,14 @@ impl Codegen {
             // `v.home.is_none()` 把**分配器写回的** register_name（`apply_bindings`
             // 给自动绑定补的文本）排除在外：那一位只是家表的中间通道，不是用户请求。
             if v.home.is_none() && !self.asm_binding_is_observable(v) {
-                return None;
+                // 不可观察的带初值绑定按 GNU 文档可降级成普通变量（asmgoto-5 的
+                // 14 号满图靠这条让出 caller-saved 号）；但落在本后端可保存的
+                // callee-saved 池号时保留真实家，使 `for`/语句表达式/标签块里的
+                // 声明路径与普通块一致（asm_register_home_all_scopes 夹具钉住）。
+                let keep_callee_home = loc.reg().is_some_and(|r| matches!(r.n, 3 | 12 | 14 | 15));
+                if !keep_callee_home {
+                    return None;
+                }
             }
             // 名字认得，但这个号是本端自己的帧基座：拿它当家会让所有 `%r13+disp` 寻址
             // 一起失效。而今天它不报错：实测同一个 `register long v asm("r13")` 在 -O0
@@ -2388,6 +2395,130 @@ impl Codegen {
     //     等的体可能复用外层为条件分配的槽);
     //   * switch 表达式分配的 16+8 槽存活至全部 case 体结束 — 取
     //     (24 + 体内最大水位)。
+    /// 块/语句/表达式子树里是否藏着 `__attribute__((cleanup))` 声明。
+    /// 静态预算扫描只求保守（多留 8B 无害），所以跳过嵌套函数体，其余递归。
+    fn block_contains_cleanup(items: &[BlockItem]) -> bool {
+        use crate::ast::{BlockItem, Decl, Expr, Stmt};
+        for it in items {
+            match it {
+                BlockItem::Decl(Decl::Var(v)) => {
+                    if v.cleanup_fn.is_some() {
+                        return true;
+                    }
+                    if let Some(init) = &v.init {
+                        let mut found = false;
+                        crate::opt::walk_expr_ref(init, &mut |x| {
+                            if let Expr::StmtExpr { block, .. } = x {
+                                if Self::block_contains_cleanup(&block.items) {
+                                    found = true;
+                                }
+                            }
+                        });
+                        if found {
+                            return true;
+                        }
+                    }
+                },
+                BlockItem::Decl(Decl::Func(_)) => {},
+                BlockItem::Decl(_) => {},
+                BlockItem::Stmt(s) => {
+                    let mut found = false;
+                    fn scan(s: &Stmt, found: &mut bool) {
+                        use crate::ast::Stmt as S;
+                        if *found {
+                            return;
+                        }
+                        match s {
+                            S::Block { b, .. } => {
+                                if Codegen::block_contains_cleanup(&b.items) {
+                                    *found = true;
+                                }
+                            },
+                            S::If {
+                                cond, then_, else_, ..
+                            } => {
+                                scan_expr(cond, found);
+                                scan(then_, found);
+                                if let Some(e) = else_ {
+                                    scan(e, found);
+                                }
+                            },
+                            S::While { cond, body, .. } | S::Do { body, cond, .. } => {
+                                scan_expr(cond, found);
+                                scan(body, found);
+                            },
+                            S::For {
+                                init,
+                                cond,
+                                step,
+                                body,
+                                ..
+                            } => {
+                                if let Some(i) = init {
+                                    scan(i, found);
+                                }
+                                if let Some(c) = cond {
+                                    scan_expr(c, found);
+                                }
+                                if let Some(st) = step {
+                                    scan_expr(st, found);
+                                }
+                                scan(body, found);
+                            },
+                            S::Switch {
+                                expr,
+                                cases,
+                                prelude,
+                                ..
+                            } => {
+                                scan_expr(expr, found);
+                                if Codegen::block_contains_cleanup(prelude) {
+                                    *found = true;
+                                }
+                                for c in cases {
+                                    if Codegen::block_contains_cleanup(&c.body.items) {
+                                        *found = true;
+                                    }
+                                }
+                            },
+                            S::Label { stmt, .. } => scan(stmt, found),
+                            S::Expr { e, .. } | S::Return { val: Some(e), .. } => {
+                                scan_expr(e, found)
+                            },
+                            S::GotoIndirect { expr, .. } => scan_expr(expr, found),
+                            S::AsmGoto { data, .. } => {
+                                for x in data.outputs.iter().chain(data.inputs.iter()) {
+                                    scan_expr(x, found);
+                                }
+                            },
+                            S::Invoke { call, .. } => scan(call, found),
+                            S::Return { val: None, .. }
+                            | S::Break { .. }
+                            | S::Continue { .. }
+                            | S::Goto { .. }
+                            | S::Fallthrough { .. }
+                            | S::EhLandingPad { .. } => {},
+                        }
+                    }
+                    fn scan_expr(e: &Expr, found: &mut bool) {
+                        crate::opt::walk_expr_ref(e, &mut |x| {
+                            if let Expr::StmtExpr { block, .. } = x {
+                                if Codegen::block_contains_cleanup(&block.items) {
+                                    *found = true;
+                                }
+                            }
+                        });
+                    }
+                    scan(s, &mut found);
+                    if found {
+                        return true;
+                    }
+                },
+            }
+        }
+        false
+    }
+
     pub fn max_sret_bytes(items: &[BlockItem]) -> i64 {
         items
             .iter()
@@ -2687,8 +2818,15 @@ impl Codegen {
                 } else {
                     0
                 };
+                // 语句表达式结尾若有 cleanup 要发，发射侧先 alloc_sret_slot(8)
+                // 把 dst 护住（cleanup 是真 call），静态扫描必须同步登记这一格。
+                let cleanup_save_slot = if Self::block_contains_cleanup(&block.items) {
+                    Self::sret_slot_bytes(8)
+                } else {
+                    0
+                };
                 Self::sret_probe(e, own);
-                own + vla_rsp_slot + Self::max_sret_bytes(&block.items)
+                own + vla_rsp_slot + cleanup_save_slot + Self::max_sret_bytes(&block.items)
             },
             Expr::Comma { l, r, .. } => Self::sret_bytes_expr(l).max(Self::sret_bytes_expr(r)),
             Expr::Unary { e: inner, .. }
@@ -4535,7 +4673,7 @@ impl Codegen {
     ///
     /// 不下降进嵌套函数体：那是它自己一帧的事（`compile_func` 会递归编译它，
     /// 带的容量与偏移也按那一帧单独解算）。
-    fn collect_frame_var_decls<'a>(
+    pub(crate) fn collect_frame_var_decls<'a>(
         items: &'a [BlockItem],
         static_local_map: &crate::static_locals::StaticLocalMap,
         func_name: &str,

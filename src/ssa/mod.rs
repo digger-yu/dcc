@@ -62,8 +62,11 @@ pub mod ast_liveness;
 pub mod build;
 pub mod cfg;
 pub mod defassign;
+// home_cost.rs     P2 立项的影子代价模型 (只诊断、不改产物)：逐值统计访问形态、
+//                  循环权重、干涉度与当前家，输出可校准的收益/代价账本。
 pub mod dump;
 pub mod expr_rebuild;
+pub mod home_cost;
 pub mod inline_temps;
 pub mod ir;
 pub mod liveness;

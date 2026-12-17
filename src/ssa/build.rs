@@ -357,19 +357,26 @@ impl Builder {
 
         self.cur = rhs_bb.clone();
         let ro = self.lower_expr(r);
-        // C 的 `&&`/`||` 结果是 int 0/1：先把右操作数归一成 0/1，再按结果类型落槽。
-        let cmp = self.fresh("scbool", Type::Int, span);
-        self.emit(Inst {
-            dest: Some(cmp.clone()),
-            kind: InstKind::Bin {
-                op: BinOp::Ne,
-                l: ro,
-                r: Operand::Int(0),
-            },
-            span: span.clone(),
-        });
-        self.define(cmp.clone());
-        self.define_sc_result(&seed, Operand::Var(cmp), span);
+        // C 的 `&&`/`||` 结果是 int 0/1：只有右操作数不保证 0/1 时才补 `!= 0`。
+        // 比较/逻辑运算本身已经产出 0/1（`if (x && a > b)` 的常见形），再套一层
+        // `Ne ro, 0` 会多出 setne/movzx；先判断，避免白付。
+        let bool01 = if self.operand_is_known_bool01(&ro) {
+            ro
+        } else {
+            let cmp = self.fresh("scbool", Type::Int, span);
+            self.emit(Inst {
+                dest: Some(cmp.clone()),
+                kind: InstKind::Bin {
+                    op: BinOp::Ne,
+                    l: ro,
+                    r: Operand::Int(0),
+                },
+                span: span.clone(),
+            });
+            self.define(cmp.clone());
+            Operand::Var(cmp)
+        };
+        self.define_sc_result(&seed, bool01, span);
         let rhs_cur = self.cur.clone();
         let rhs_reaches = self.close_into(&rhs_cur, &join_bb);
         let rhs_map = self.current.clone();
@@ -457,6 +464,208 @@ impl Builder {
         )
     }
 
+    /// 赋值目标已知时把带副作用的 `&&`/`||` 直接降成短路两臂并 phi 落回 target：
+    /// 短路臂写 0/1，右值臂写 `r != 0`，不再造 `__dcc_sc` 结果局部。
+    fn lower_short_circuit_cfg_into_target(
+        &mut self,
+        op: BinOp,
+        lo: Operand,
+        r: &Expr,
+        ty: &Type,
+        span: &Span,
+        tgt: &SsaVar,
+    ) -> Option<Operand> {
+        if !self.current.contains_key(&tgt.base) {
+            return None;
+        }
+        let init = if matches!(op, BinOp::AndAnd) { 0i128 } else { 1i128 };
+        let pre = self.current.clone();
+        let pre_bb = self.cur.clone();
+        let rhs_bb = self.func.unique_bb("sc.rhs");
+        let short_bb = self.func.unique_bb("sc.short");
+        let join_bb = self.func.unique_bb("sc.join");
+        let (t, f) = if matches!(op, BinOp::AndAnd) {
+            (rhs_bb.clone(), short_bb.clone())
+        } else {
+            (short_bb.clone(), rhs_bb.clone())
+        };
+        self.set_term(Terminator::Branch { cond: lo, t, f });
+        if let Some(b) = self.func.blocks.get_mut(&rhs_bb) {
+            b.preds.push(pre_bb.clone());
+        }
+        if let Some(b) = self.func.blocks.get_mut(&short_bb) {
+            b.preds.push(pre_bb);
+        }
+
+        self.cur = rhs_bb;
+        let ro = self.lower_expr(r);
+        let bool01 = if self.operand_is_known_bool01(&ro) {
+            ro
+        } else {
+            let cmp = self.fresh("scbool", Type::Int, span);
+            self.emit(Inst {
+                dest: Some(cmp.clone()),
+                kind: InstKind::Bin {
+                    op: BinOp::Ne,
+                    l: ro,
+                    r: Operand::Int(0),
+                },
+                span: span.clone(),
+            });
+            self.define(cmp.clone());
+            Operand::Var(cmp)
+        };
+        let r_val = SsaVar {
+            base: tgt.base.clone(),
+            version: self.next_version(&tgt.base),
+            ty: tgt.ty.clone(),
+            span: tgt.span.clone(),
+        };
+        self.emit(Inst {
+            dest: Some(r_val.clone()),
+            kind: InstKind::Bin {
+                op: BinOp::Add,
+                l: bool01,
+                r: Operand::Int(0),
+            },
+            span: span.clone(),
+        });
+        self.define(r_val.clone());
+        let rhs_cur = self.cur.clone();
+        let rhs_reaches = self.close_into(&rhs_cur, &join_bb);
+        let rhs_map = self.current.clone();
+
+        self.current = pre.clone();
+        self.cur = short_bb;
+        let s_val = SsaVar {
+            base: tgt.base.clone(),
+            version: self.next_version(&tgt.base),
+            ty: tgt.ty.clone(),
+            span: tgt.span.clone(),
+        };
+        self.emit(Inst {
+            dest: Some(s_val.clone()),
+            kind: InstKind::Bin {
+                op: BinOp::Add,
+                l: Operand::Int(init),
+                r: Operand::Int(0),
+            },
+            span: span.clone(),
+        });
+        self.define(s_val.clone());
+        let short_cur = self.cur.clone();
+        let short_reaches = self.close_into(&short_cur, &join_bb);
+        let short_map = self.current.clone();
+
+        if let Some(b) = self.func.blocks.get_mut(&join_bb) {
+            if rhs_reaches {
+                b.preds.push(rhs_cur.clone());
+            }
+            if short_reaches {
+                b.preds.push(short_cur.clone());
+            }
+        }
+        let incoming: Vec<(&str, &HashMap<String, SsaVar>)> = [
+            (rhs_cur.as_str(), &rhs_map, rhs_reaches),
+            (short_cur.as_str(), &short_map, short_reaches),
+        ]
+        .into_iter()
+        .filter_map(|(p, m, ok)| ok.then_some((p, m)))
+        .collect();
+        let mut merged = self.merge_join(&join_bb, &pre, &incoming);
+        if let Some(bb) = self.func.blocks.get_mut(&join_bb) {
+            if let Some(phi) = bb.phis.iter_mut().find(|p| p.dest.base == tgt.base) {
+                phi.dest = tgt.clone();
+            }
+        }
+        merged.insert(tgt.base.clone(), tgt.clone());
+        self.current = merged;
+        self.cur = join_bb;
+        let _ = ty;
+        Some(Operand::Var(tgt.clone()))
+    }
+
+    /// 赋值目标已知时把带副作用的三元直接降成「两臂分别写目标 base 的版本，
+    /// join 处 phi 落回调用方预发的 target」：省掉 `__dcc_sc` 结果局部与回写。
+    fn lower_cond_cfg_into_target(
+        &mut self,
+        cond: &Expr,
+        then_: &Expr,
+        else_: &Expr,
+        tgt: &SsaVar,
+    ) -> Option<Operand> {
+        if !self.current.contains_key(&tgt.base) {
+            return None;
+        }
+        let co = self.lower_expr(cond);
+        let pre = self.current.clone();
+        let pre_bb = self.cur.clone();
+        let then_bb = self.func.unique_bb("cond.then");
+        let else_bb = self.func.unique_bb("cond.else");
+        let join_bb = self.func.unique_bb("cond.join");
+        self.set_term(Terminator::Branch {
+            cond: co,
+            t: then_bb.clone(),
+            f: else_bb.clone(),
+        });
+        if let Some(b) = self.func.blocks.get_mut(&then_bb) {
+            b.preds.push(pre_bb.clone());
+        }
+        if let Some(b) = self.func.blocks.get_mut(&else_bb) {
+            b.preds.push(pre_bb);
+        }
+        let t_arm = SsaVar {
+            base: tgt.base.clone(),
+            version: self.next_version(&tgt.base),
+            ty: tgt.ty.clone(),
+            span: tgt.span.clone(),
+        };
+        self.cur = then_bb;
+        let _ = self.lower_expr_into(then_, t_arm.clone());
+        let t_cur = self.cur.clone();
+        let t_reaches = self.close_into(&t_cur, &join_bb);
+        let t_map = self.current.clone();
+
+        self.current = pre.clone();
+        self.cur = else_bb;
+        let f_arm = SsaVar {
+            base: tgt.base.clone(),
+            version: self.next_version(&tgt.base),
+            ty: tgt.ty.clone(),
+            span: tgt.span.clone(),
+        };
+        let _ = self.lower_expr_into(else_, f_arm.clone());
+        let f_cur = self.cur.clone();
+        let f_reaches = self.close_into(&f_cur, &join_bb);
+        let f_map = self.current.clone();
+
+        if let Some(b) = self.func.blocks.get_mut(&join_bb) {
+            if t_reaches {
+                b.preds.push(t_cur.clone());
+            }
+            if f_reaches {
+                b.preds.push(f_cur.clone());
+            }
+        }
+        let incoming: Vec<(&str, &HashMap<String, SsaVar>)> = [
+            (t_cur.as_str(), &t_map, t_reaches),
+            (f_cur.as_str(), &f_map, f_reaches),
+        ]
+        .into_iter()
+        .filter_map(|(p, m, ok)| ok.then_some((p, m)))
+        .collect();
+        let mut merged = self.merge_join(&join_bb, &pre, &incoming);
+        if let Some(bb) = self.func.blocks.get_mut(&join_bb) {
+            if let Some(phi) = bb.phis.iter_mut().find(|p| p.dest.base == tgt.base) {
+                phi.dest = tgt.clone();
+            }
+        }
+        merged.insert(tgt.base.clone(), tgt.clone());
+        self.current = merged;
+        self.cur = join_bb;
+        Some(Operand::Var(tgt.clone()))
+    }
+
     fn lookup(&self, name: &str) -> Option<SsaVar> {
         self.current.get(name).cloned()
     }
@@ -508,6 +717,240 @@ impl Builder {
             return false;
         };
         bb.insts.iter().skip(from).all(|i| self.inst_is_pure(i))
+    }
+
+    /// 把 `&&`/`||` 条件直接降成两条分支（`true_bb` / `false_bb` 为真/假出口；
+    /// 右值不含本地 SSA 赋值时可行）。返回 true 表示已完成分支接线与谓词版本恢复，
+    /// 调用方不再发普通 `lower_expr(cond)` + Branch。用于 while/do/for 的循环条件，
+    /// 与 `Stmt::If` 的直降同口径，避免循环条件生成 `__dcc_sc*` 结果局部。
+    fn lower_loop_cond_branch(&mut self, cond: &Expr, true_bb: &str, false_bb: &str) -> bool {
+        if !self.if_cond_cfg || self.analysis_only || !join_phi_enabled() {
+            return false;
+        }
+        match cond {
+            Expr::Binop {
+                op: op @ (BinOp::AndAnd | BinOp::OrOr),
+                l,
+                r,
+                ..
+            } => {
+                if !Self::expr_has_no_local_writes(r.as_ref()) {
+                    return false;
+                }
+                let lo = self.lower_expr(l.as_ref());
+                let pre = self.current.clone();
+                let entry_cur = self.cur.clone();
+                let rhs_bb = self.func.unique_bb("cond.rhs");
+                let (t, f) = if matches!(op, BinOp::AndAnd) {
+                    (rhs_bb.clone(), false_bb.to_string())
+                } else {
+                    (true_bb.to_string(), rhs_bb.clone())
+                };
+                self.set_term(Terminator::Branch { cond: lo, t, f });
+                if let Some(b) = self.func.blocks.get_mut(&rhs_bb) {
+                    b.preds.push(entry_cur.clone());
+                }
+                let short_target = if matches!(op, BinOp::AndAnd) { false_bb } else { true_bb };
+                if let Some(b) = self.func.blocks.get_mut(short_target) {
+                    b.preds.push(entry_cur);
+                }
+                self.cur = rhs_bb;
+                let ro = self.lower_expr(r.as_ref());
+                let rhs_cur = self.cur.clone();
+                self.set_term(Terminator::Branch {
+                    cond: ro,
+                    t: true_bb.to_string(),
+                    f: false_bb.to_string(),
+                });
+                if let Some(b) = self.func.blocks.get_mut(true_bb) {
+                    b.preds.push(rhs_cur.clone());
+                }
+                if let Some(b) = self.func.blocks.get_mut(false_bb) {
+                    b.preds.push(rhs_cur);
+                }
+                self.current = pre;
+                true
+            },
+            Expr::Cond {
+                cond: c,
+                then_,
+                else_,
+                ..
+            } => {
+                if !Self::expr_has_no_local_writes(then_.as_ref())
+                    || !Self::expr_has_no_local_writes(else_.as_ref())
+                {
+                    return false;
+                }
+                let co = self.lower_expr(c.as_ref());
+                let pre = self.current.clone();
+                let entry_cur = self.cur.clone();
+                let then_arm = self.func.unique_bb("cond.arm.then");
+                let else_arm = self.func.unique_bb("cond.arm.else");
+                self.set_term(Terminator::Branch {
+                    cond: co,
+                    t: then_arm.clone(),
+                    f: else_arm.clone(),
+                });
+                if let Some(b) = self.func.blocks.get_mut(&then_arm) {
+                    b.preds.push(entry_cur.clone());
+                }
+                if let Some(b) = self.func.blocks.get_mut(&else_arm) {
+                    b.preds.push(entry_cur);
+                }
+                self.cur = then_arm;
+                let tv = self.lower_expr(then_.as_ref());
+                let tcur = self.cur.clone();
+                self.set_term(Terminator::Branch {
+                    cond: tv,
+                    t: true_bb.to_string(),
+                    f: false_bb.to_string(),
+                });
+                if let Some(b) = self.func.blocks.get_mut(true_bb) {
+                    b.preds.push(tcur.clone());
+                }
+                if let Some(b) = self.func.blocks.get_mut(false_bb) {
+                    b.preds.push(tcur);
+                }
+                self.current = pre.clone();
+                self.cur = else_arm;
+                let ev = self.lower_expr(else_.as_ref());
+                let ecur = self.cur.clone();
+                self.set_term(Terminator::Branch {
+                    cond: ev,
+                    t: true_bb.to_string(),
+                    f: false_bb.to_string(),
+                });
+                if let Some(b) = self.func.blocks.get_mut(true_bb) {
+                    b.preds.push(ecur.clone());
+                }
+                if let Some(b) = self.func.blocks.get_mut(false_bb) {
+                    b.preds.push(ecur);
+                }
+                self.current = pre;
+                true
+            },
+            _ => false,
+        }
+    }
+
+    /// 表达式是否不含本地 SSA 赋值/自增/复合赋值（call、内存读写、算术运算允许）。
+    /// 用于把 `if (l && r)` / `if (l || r)` 直接降成分支，右值先求值不会改 SSA 版本表。
+    fn expr_has_no_local_writes(e: &Expr) -> bool {
+        match e {
+            Expr::Int { .. }
+            | Expr::Float { .. }
+            | Expr::ComplexLit { .. }
+            | Expr::ComplexIntLit { .. }
+            | Expr::String { .. }
+            | Expr::Char { .. }
+            | Expr::Ident { .. }
+            | Expr::SizeofTy { .. }
+            | Expr::SizeofExpr { .. } => true,
+            Expr::Binop { l, r, .. } => {
+                Self::expr_has_no_local_writes(l) && Self::expr_has_no_local_writes(r)
+            },
+            Expr::Unary { e, .. }
+            | Expr::Cast { e, .. }
+            | Expr::AddrOf { e, .. }
+            | Expr::Deref { e, .. }
+            | Expr::Member { expr: e, .. }
+            | Expr::Real { e, .. }
+            | Expr::Imag { e, .. } => Self::expr_has_no_local_writes(e),
+            Expr::Index { arr, idx, .. } => {
+                Self::expr_has_no_local_writes(arr) && Self::expr_has_no_local_writes(idx)
+            },
+            Expr::Call { callee, args, .. } => {
+                Self::expr_has_no_local_writes(callee)
+                    && args.iter().all(Self::expr_has_no_local_writes)
+            },
+            Expr::Cond {
+                cond, then_, else_, ..
+            } => {
+                Self::expr_has_no_local_writes(cond)
+                    && Self::expr_has_no_local_writes(then_)
+                    && Self::expr_has_no_local_writes(else_)
+            },
+            _ => false,
+        }
+    }
+
+    /// 该操作数是否已经保证是 C 布尔结果 0/1（比较、逻辑运算结果或 0/1 常量）。
+    /// 用于短路重试档的 `&&`/`||` 归一化，避免在比较结果上再叠一层 `!= 0`。
+    fn operand_is_known_bool01(&self, o: &Operand) -> bool {
+        match o {
+            Operand::Int(0 | 1) => true,
+            Operand::Var(v) => {
+                let name = v.name();
+                self.func.blocks.values().any(|bb| {
+                    bb.insts.iter().any(|i| {
+                        i.dest.as_ref().is_some_and(|d| d.name() == name)
+                            && match &i.kind {
+                                InstKind::Bin { op, .. } => matches!(
+                                    op,
+                                    BinOp::Lt
+                                        | BinOp::Gt
+                                        | BinOp::Le
+                                        | BinOp::Ge
+                                        | BinOp::EqEq
+                                        | BinOp::Ne
+                                        | BinOp::AndAnd
+                                        | BinOp::OrOr
+                                ),
+                                InstKind::Un {
+                                    op: crate::ast::UnOp::Not,
+                                    ..
+                                } => true,
+                                _ => false,
+                            }
+                    })
+                })
+            },
+            _ => false,
+        }
+    }
+
+    /// AST 侧的保守纯度预判：用于 `if_cond_cfg` 重试档决定「这个 `&&`/`||`/`?:`
+    /// 是否真的需要降成显式 CFG」。只有返回 true 的表达式才会走普通 SSA 路径；
+    /// 判据对齐 [`Self::inst_is_pure`]（拒绝读内存、除法/取余、赋值/副作用、调用、
+    /// 成员/下标/解引用），但宁可多拒（走显式 CFG，仍正确）也不放过。
+    fn expr_is_pure_for_cfg(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Int { .. }
+            | Expr::Float { .. }
+            | Expr::String { .. }
+            | Expr::Char { .. }
+            | Expr::SizeofTy { .. } => true,
+            Expr::Ident { name, ty, .. } => {
+                if self.is_mem_only_object(&name.name, ty)
+                    || crate::ast::type_has_volatile(ty)
+                    || self
+                        .func
+                        .local_quals
+                        .get(name.name.as_str())
+                        .map(|q| q.is_volatile())
+                        .unwrap_or(false)
+                {
+                    return false;
+                }
+                (matches!(ty, Type::Bool) || ty.is_int() || ty.is_ptr())
+                    && self.lookup(&name.name).is_some()
+            },
+            Expr::Binop { op, l, r, .. } => {
+                !matches!(op, BinOp::Div | BinOp::Mod)
+                    && self.expr_is_pure_for_cfg(l)
+                    && self.expr_is_pure_for_cfg(r)
+            },
+            Expr::Unary { e, .. } | Expr::Cast { e, .. } => self.expr_is_pure_for_cfg(e),
+            Expr::Cond {
+                cond, then_, else_, ..
+            } => {
+                self.expr_is_pure_for_cfg(cond)
+                    && self.expr_is_pure_for_cfg(then_)
+                    && self.expr_is_pure_for_cfg(else_)
+            },
+            _ => false,
+        }
     }
 
     /// 单条指令是否**纯且不陷获**（判据见 [`Builder::emitted_is_pure`]）。
@@ -1450,7 +1893,20 @@ impl Builder {
                 if matches!(op, BinOp::AndAnd | BinOp::OrOr)
                     && self.if_cond_cfg
                     && !self.analysis_only
+                    && !self.expr_is_pure_for_cfg(r)
                 {
+                    if let Some(tgt) = target.as_ref() {
+                        if let Some(res) = self.lower_short_circuit_cfg_into_target(
+                            *op,
+                            lo.clone(),
+                            r,
+                            ty,
+                            span,
+                            tgt,
+                        ) {
+                            return res;
+                        }
+                    }
                     return self.lower_short_circuit_cfg(*op, lo, r, ty, span);
                 }
                 // `&&` / `||` 的右操作数只在左操作数短路时才该求值, 但 SSA 通道不为
@@ -1732,7 +2188,20 @@ impl Builder {
                 ty,
             } => {
                 // 短路重试档：三元也走显式二分支 + 汇合 phi，避免 `Select` 两侧都执行。
-                if self.if_cond_cfg && !self.analysis_only {
+                // 三支都纯且不陷获时仍走普通 `Select`：盲目把每个三元/短路都降成
+                // `__dcc_sc` + 分支会在严格 VdbeExec 里凭空造出上百个结果局部与
+                // setcc/movzx（`if_cond_cfg` 只该救「急切求值会改变语义」的形态）。
+                // 条件本身无论走不走 CFG 都先求值；只有两臂含内存读/副作用/可陷获
+                // 时才必须用显式分支保护（Select 会两边都算）。
+                let arms_pure =
+                    self.expr_is_pure_for_cfg(then_) && self.expr_is_pure_for_cfg(else_);
+                if self.if_cond_cfg && !self.analysis_only && !arms_pure {
+                    if let Some(tgt) = target.as_ref() {
+                        if let Some(res) = self.lower_cond_cfg_into_target(cond, then_, else_, tgt)
+                        {
+                            return res;
+                        }
+                    }
                     return self.lower_cond_cfg(cond, then_, else_, ty, span);
                 }
                 let co = self.lower_expr(cond);
@@ -2786,20 +3255,26 @@ impl Builder {
                         }
                     }
                 }
-                let cond_o = self.lower_expr(cond);
                 let then_bb = self.func.unique_bb("if.then");
                 let else_bb = self.func.unique_bb("if.else");
                 let merge_bb = self.func.unique_bb("if.end");
-                self.set_term(Terminator::Branch {
-                    cond: cond_o,
-                    t: then_bb.clone(),
-                    f: else_bb.clone(),
-                });
-                if let Some(tbb) = self.func.blocks.get_mut(&then_bb) {
-                    tbb.preds.push(self.cur.clone());
-                }
-                if let Some(ebb) = self.func.blocks.get_mut(&else_bb) {
-                    ebb.preds.push(self.cur.clone());
+                // 条件分支直降：`if (l && r)` / `if (l || r)` / `if (c ? a : b)`
+                // 的非常量分支若不含本地 SSA 赋值（可以为 call / 内存读 / 运算），
+                // 直接降成真实 Branch，不经过 `__dcc_sc` 结果局部。
+                let cond_branch_done = self.lower_loop_cond_branch(cond, &then_bb, &else_bb);
+                if !cond_branch_done {
+                    let cond_o = self.lower_expr(cond);
+                    self.set_term(Terminator::Branch {
+                        cond: cond_o,
+                        t: then_bb.clone(),
+                        f: else_bb.clone(),
+                    });
+                    if let Some(tbb) = self.func.blocks.get_mut(&then_bb) {
+                        tbb.preds.push(self.cur.clone());
+                    }
+                    if let Some(ebb) = self.func.blocks.get_mut(&else_bb) {
+                        ebb.preds.push(self.cur.clone());
+                    }
                 }
                 // `analysis_only` 通道**不重建**：它只算活性/家，AST 原样发射。
                 // 这里插 join phi 没有语义收益，却会改 `base_spans` / 版本集合，
@@ -2890,17 +3365,19 @@ impl Builder {
                     cb.preds.push(self.cur.clone());
                 }
                 self.cur = cond_bb.clone();
-                let cond_o = self.lower_expr(cond);
-                self.set_term(Terminator::Branch {
-                    cond: cond_o,
-                    t: body_bb.clone(),
-                    f: end_bb.clone(),
-                });
-                if let Some(bb) = self.func.blocks.get_mut(&body_bb) {
-                    bb.preds.push(self.cur.clone());
-                }
-                if let Some(eb) = self.func.blocks.get_mut(&end_bb) {
-                    eb.preds.push(self.cur.clone());
+                if !self.lower_loop_cond_branch(cond, &body_bb, &end_bb) {
+                    let cond_o = self.lower_expr(cond);
+                    self.set_term(Terminator::Branch {
+                        cond: cond_o,
+                        t: body_bb.clone(),
+                        f: end_bb.clone(),
+                    });
+                    if let Some(bb) = self.func.blocks.get_mut(&body_bb) {
+                        bb.preds.push(self.cur.clone());
+                    }
+                    if let Some(eb) = self.func.blocks.get_mut(&end_bb) {
+                        eb.preds.push(self.cur.clone());
+                    }
                 }
                 self.cur = body_bb.clone();
                 self.break_stack.push(end_bb.clone());
@@ -2961,17 +3438,19 @@ impl Builder {
                     cb.preds.push(body_cur);
                 }
                 self.cur = cond_bb.clone();
-                let cond_o = self.lower_expr(cond);
-                self.set_term(Terminator::Branch {
-                    cond: cond_o,
-                    t: body_bb.clone(),
-                    f: end_bb.clone(),
-                });
-                if let Some(bb) = self.func.blocks.get_mut(&body_bb) {
-                    bb.preds.push(self.cur.clone());
-                }
-                if let Some(eb) = self.func.blocks.get_mut(&end_bb) {
-                    eb.preds.push(self.cur.clone());
+                if !self.lower_loop_cond_branch(cond, &body_bb, &end_bb) {
+                    let cond_o = self.lower_expr(cond);
+                    self.set_term(Terminator::Branch {
+                        cond: cond_o,
+                        t: body_bb.clone(),
+                        f: end_bb.clone(),
+                    });
+                    if let Some(bb) = self.func.blocks.get_mut(&body_bb) {
+                        bb.preds.push(self.cur.clone());
+                    }
+                    if let Some(eb) = self.func.blocks.get_mut(&end_bb) {
+                        eb.preds.push(self.cur.clone());
+                    }
                 }
                 self.cur = end_bb.clone();
                 self.finish_join(&end_bb, &pre);
@@ -3006,20 +3485,25 @@ impl Builder {
                     cb.preds.push(self.cur.clone());
                 }
                 self.cur = cond_bb.clone();
-                let cond_o = cond
+                let top_special = cond
                     .as_ref()
-                    .map(|c| self.lower_expr(c))
-                    .unwrap_or(Operand::Int(1));
-                self.set_term(Terminator::Branch {
-                    cond: cond_o,
-                    t: body_bb.clone(),
-                    f: end_bb.clone(),
-                });
-                if let Some(bb) = self.func.blocks.get_mut(&body_bb) {
-                    bb.preds.push(self.cur.clone());
-                }
-                if let Some(eb) = self.func.blocks.get_mut(&end_bb) {
-                    eb.preds.push(self.cur.clone());
+                    .is_some_and(|c| self.lower_loop_cond_branch(c, &body_bb, &end_bb));
+                if !top_special {
+                    let cond_o = cond
+                        .as_ref()
+                        .map(|c| self.lower_expr(c))
+                        .unwrap_or(Operand::Int(1));
+                    self.set_term(Terminator::Branch {
+                        cond: cond_o,
+                        t: body_bb.clone(),
+                        f: end_bb.clone(),
+                    });
+                    if let Some(bb) = self.func.blocks.get_mut(&body_bb) {
+                        bb.preds.push(self.cur.clone());
+                    }
+                    if let Some(eb) = self.func.blocks.get_mut(&end_bb) {
+                        eb.preds.push(self.cur.clone());
+                    }
                 }
                 self.cur = body_bb.clone();
                 self.break_stack.push(end_bb.clone());
@@ -3045,23 +3529,28 @@ impl Builder {
                 // Re-evaluate condition with updated variables after body.
                 // This ensures the branch uses current SSA versions,
                 // not the stale versions from the initial cond_bb.
-                let fresh_cond = cond
+                let step_special = cond
                     .as_ref()
-                    .map(|c| self.lower_expr(c))
-                    .unwrap_or(Operand::Int(1));
-                self.set_term(Terminator::Branch {
-                    cond: fresh_cond,
-                    t: body_bb.clone(),
-                    f: end_bb.clone(),
-                });
-                if let Some(b) = self.func.blocks.get_mut(&body_bb) {
-                    if !b.preds.contains(&self.cur.clone()) {
-                        b.preds.push(self.cur.clone());
+                    .is_some_and(|c| self.lower_loop_cond_branch(c, &body_bb, &end_bb));
+                if !step_special {
+                    let fresh_cond = cond
+                        .as_ref()
+                        .map(|c| self.lower_expr(c))
+                        .unwrap_or(Operand::Int(1));
+                    self.set_term(Terminator::Branch {
+                        cond: fresh_cond,
+                        t: body_bb.clone(),
+                        f: end_bb.clone(),
+                    });
+                    if let Some(b) = self.func.blocks.get_mut(&body_bb) {
+                        if !b.preds.contains(&self.cur.clone()) {
+                            b.preds.push(self.cur.clone());
+                        }
                     }
-                }
-                if let Some(eb) = self.func.blocks.get_mut(&end_bb) {
-                    if !eb.preds.contains(&self.cur.clone()) {
-                        eb.preds.push(self.cur.clone());
+                    if let Some(eb) = self.func.blocks.get_mut(&end_bb) {
+                        if !eb.preds.contains(&self.cur.clone()) {
+                            eb.preds.push(self.cur.clone());
+                        }
                     }
                 }
                 // `for.cond` 必须**保留自己的 Branch** 作为入口测试。旧实现在这里把它

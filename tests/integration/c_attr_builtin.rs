@@ -348,13 +348,11 @@ fn types_compatible_p_table_matches_gcc() {
     }
 }
 
-/// 两条**已知仍与 gcc 不一致**的形状，单独放一个默认不跑的判据（不是把判据改宽以适应
-/// 现状，而是把缺口钉在可执行的命令上）：
-///   * 17 号 `char` vs `signed char`（C11 6.2.7 里三个 char 类型互不兼容）；
-///   * 31 号 `int (*)[4]` vs `const int (*)[4]`。
-/// 修好以后去掉 `--ignored` 之前的 `#[ignore]` 即变红→绿；两条的根因写在夹具注释里。
+/// 两条历史已知缺口现已修复并恢复为默认测试：
+///   * 17 号 `char` vs `signed char`；
+///   * 31 号 `int (*)[4]` vs `const int (*)[4]`（括号声明符通路把说明符 cv 写到
+///     基类型叶子 QualType，不再丢元素 const）。
 #[test]
-#[ignore = "已知与 gcc 不一致的两形：char/signed char 的类型表示不一致 + 指针下数组元素限定符"]
 #[cfg(unix)]
 fn types_compatible_p_known_gaps() {
     let source = include_str!("../fixtures/c/types_compatible_table.c");

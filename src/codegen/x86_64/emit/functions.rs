@@ -337,7 +337,12 @@ impl Codegen {
             return false;
         }
         let mut locals = Vec::new();
-        Self::collect_local_decls(&body.items, &mut locals);
+        Self::collect_frame_var_decls(
+            &body.items,
+            &self.static_local_map,
+            &f.name.name,
+            &mut locals,
+        );
         if locals
             .iter()
             .any(|v| matches!(v.ty, Type::Array(..)) || v.ty.has_vla())
@@ -410,7 +415,12 @@ impl Codegen {
         }
         let pool = &POOL[..budget];
         let mut decls: Vec<&crate::ast::VarDecl> = Vec::new();
-        Self::collect_local_decls(&body.items, &mut decls);
+        Self::collect_frame_var_decls(
+            &body.items,
+            &self.static_local_map,
+            &f.name.name,
+            &mut decls,
+        );
         if decls.is_empty() {
             return;
         }
@@ -517,7 +527,12 @@ impl Codegen {
         }
         let Some(body) = &f.body else { return mask };
         let mut decls: Vec<&crate::ast::VarDecl> = Vec::new();
-        Self::collect_local_decls(&body.items, &mut decls);
+        Self::collect_frame_var_decls(
+            &body.items,
+            &self.static_local_map,
+            &f.name.name,
+            &mut decls,
+        );
         for v in decls {
             if let Some(loc) = &v.home {
                 if let Some(r) = loc.reg() {

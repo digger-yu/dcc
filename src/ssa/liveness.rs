@@ -109,10 +109,12 @@ impl Interference {
     /// 它任一版本与对方任一版本同时活着，共用就会覆盖其中一个 —— 那正是 实测过的
     /// `c16`/`c32` 共用 %rbx 导致 -O2 rc=3 的形状。
     pub fn ranges_disjoint(&self, a: &[String], b: &[String]) -> bool {
-        // 名字 → id 每边只查一次；内层是纯位测试，不再做字符串比较。
-        let ai: Vec<usize> = a.iter().map(|s| self.id_of(s)).collect();
-        let bi: Vec<usize> = b.iter().map(|s| self.id_of(s)).collect();
-        ai.iter().all(|&x| bi.iter().all(|&y| !self.conflict(x, y)))
+        // 不再为每对比较分配 `Vec<usize>`（所有候选/持有者组合都会走这里，
+        // 编译期开销实测显著）；内层仍是纯位测试，不做字符串比较。
+        a.iter().all(|sa| {
+            let x = self.id_of(sa);
+            b.iter().all(|sb| !self.conflict(x, self.id_of(sb)))
+        })
     }
 }
 
