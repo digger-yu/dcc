@@ -14,8 +14,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::ssa::ir::{kind_operand_ssa_vars, term_operand_ssa_vars, Function, InstKind, SsaVar};
-use crate::ssa::regalloc::{bindable_ty, block_loop_depth, loop_weighted_accesses, Plan};
+use crate::ssa::ir::{
+    for_each_inst_operand, kind_operand_ssa_vars, term_operand_ssa_vars, Function, InstKind,
+    Operand, SsaVar, Terminator,
+};
+use crate::ssa::regalloc::{
+    bindable_ty, block_loop_depth, block_loop_depth_by_order, loop_weighted_accesses, Plan,
+};
 
 /// 诊断开关：`DCC_HOME_COST_MODEL=shadow` 输出逐值账本。默认未设置 ⇒ 零副作用。
 pub fn shadow_enabled() -> bool {
@@ -220,11 +225,15 @@ fn model_coeffs() -> ModelCoeffs {
 }
 
 /// 单个值的模型分。账本与排序共用这一份口径，避免诊断与决策漂移。
-fn value_cost(
+fn value_cost_core(
     is_user: bool,
     is_param: bool,
     w_access: f64,
-    a: &Agg,
+    w_phi: usize,
+    w_call: usize,
+    w_mem: usize,
+    w_alu: usize,
+    version_count: usize,
     shape: bool,
     c: ModelCoeffs,
 ) -> (f64, f64, f64, f64) {
@@ -233,10 +242,10 @@ fn value_cost(
     let call_gain = if is_param {
         0.0
     } else {
-        (c.call_gain_w - 1.0) * a.w_call_uses as f64
+        (c.call_gain_w - 1.0) * w_call as f64
     };
     let raw_gain = if shape {
-        w_access + call_gain + c.mem_w * a.w_mem_uses as f64 - c.alu_w.abs() * a.w_alu_uses as f64
+        w_access + call_gain + c.mem_w * w_mem as f64 - c.alu_w.abs() * w_alu as f64
     } else {
         w_access + call_gain
     };
@@ -245,38 +254,255 @@ fn value_cost(
     } else {
         raw_gain * c.temp_scale - c.temp_ext
     };
-    let mut pressure = c.call_w * a.w_call_uses as f64;
+    let mut pressure = c.call_w * w_call as f64;
     if w_access > 0.0 {
-        let ratio = a.w_call_uses as f64 / w_access;
+        let ratio = w_call as f64 / w_access;
         if ratio > 0.5 {
-            pressure += c.call_ratio_w * a.w_call_uses as f64 * (ratio - 0.5);
+            pressure += c.call_ratio_w * w_call as f64 * (ratio - 0.5);
         }
     }
-    let split = if a.versions.len() > 1 {
-        0.5 * a.w_phi_uses as f64 + 0.25 * (a.versions.len() - 1) as f64
+    let split = if version_count > 1 {
+        0.5 * w_phi as f64 + 0.25 * (version_count - 1) as f64
     } else {
         0.0
     };
     (gain, pressure, split, gain - pressure - split)
 }
 
-pub(crate) fn candidate_score_map(func: &Function) -> HashMap<String, f64> {
-    let depth = block_loop_depth(func);
-    let weighted = loop_weighted_accesses(func, &depth);
-    let (map, _) = collect_agg(func, &depth);
+fn value_cost(
+    is_user: bool,
+    is_param: bool,
+    w_access: f64,
+    a: &Agg,
+    shape: bool,
+    c: ModelCoeffs,
+) -> (f64, f64, f64, f64) {
+    value_cost_core(
+        is_user,
+        is_param,
+        w_access,
+        a.w_phi_uses,
+        a.w_call_uses,
+        a.w_mem_uses,
+        a.w_alu_uses,
+        a.versions.len(),
+        shape,
+        c,
+    )
+}
+
+/// 候选打分专用的轻量聚合：避免旧 `collect_agg` 在每个操作数上
+/// `base.clone()` + `SsaVar::name()` 分配，也把循环加权并入同一遍扫描。
+#[derive(Default)]
+struct FastAgg {
+    first_version: Option<u32>,
+    more_versions: Vec<u32>,
+    raw_accesses: usize,
+    weighted_accesses: usize,
+    w_phi_uses: usize,
+    w_call_uses: usize,
+    w_mem_uses: usize,
+    w_alu_uses: usize,
+}
+
+impl FastAgg {
+    fn note_version(&mut self, v: u32) {
+        match self.first_version {
+            None => self.first_version = Some(v),
+            Some(first) => {
+                if first != v && !self.more_versions.contains(&v) {
+                    self.more_versions.push(v);
+                }
+            },
+        }
+    }
+
+    fn version_count(&self) -> usize {
+        if self.first_version.is_some() {
+            1 + self.more_versions.len()
+        } else {
+            0
+        }
+    }
+}
+
+fn fast_ensure<'a, 'b>(map: &'a mut HashMap<&'b str, FastAgg>, v: &'b SsaVar) -> &'a mut FastAgg {
+    if !map.contains_key(v.base.as_str()) {
+        map.insert(v.base.as_str(), FastAgg::default());
+    }
+    let e = map.get_mut(v.base.as_str()).unwrap();
+    e.note_version(v.version);
+    e
+}
+
+fn fast_bump_use<'b>(map: &mut HashMap<&'b str, FastAgg>, v: &'b SsaVar, w: usize, class: &str) {
+    let e = fast_ensure(map, v);
+    e.raw_accesses += 1;
+    e.weighted_accesses += w;
+    match class {
+        "phi" => e.w_phi_uses += w,
+        "call" => e.w_call_uses += w,
+        "mem" => e.w_mem_uses += w,
+        "alu" => e.w_alu_uses += w,
+        _ => {},
+    }
+}
+
+fn fast_bump_def<'b>(map: &mut HashMap<&'b str, FastAgg>, v: &'b SsaVar, w: usize) {
+    let e = fast_ensure(map, v);
+    e.raw_accesses += 1;
+    e.weighted_accesses += w;
+}
+
+fn for_each_term_ssa_var<'a>(t: &'a Terminator, mut f: impl FnMut(&'a SsaVar)) {
+    let mut take = |o: &'a Operand| match o {
+        Operand::Var(v) => f(v),
+        Operand::Phi(pairs) => {
+            for (v, _) in pairs {
+                f(v);
+            }
+        },
+        _ => {},
+    };
+    match t {
+        Terminator::Ret { val: Some(o) }
+        | Terminator::Branch { cond: o, .. }
+        | Terminator::SwitchTable { idx: o, .. }
+        | Terminator::Dispatch { target: o, .. } => take(o),
+        _ => {},
+    }
+}
+
+/// 无环函数所有块循环深度恒为 0；省掉支配树计算。
+/// 用稠密下标做 Kahn 拓扑，避免给每个块分配后继 Vec/字符串键。
+fn cfg_has_cycle(func: &Function) -> bool {
+    let n = func.blocks.len();
+    if n < 2 {
+        return false;
+    }
+    let names: Vec<&str> = func.blocks.keys().map(|k| k.as_str()).collect();
+    let mut index: HashMap<&str, usize> = HashMap::with_capacity(n);
+    for (i, name) in names.iter().enumerate() {
+        index.insert(*name, i);
+    }
+    let mut indeg = vec![0u32; n];
+    fn for_each_succ<'a>(t: &'a Terminator, mut f: impl FnMut(&'a str)) {
+        match t {
+            Terminator::Jump(s) => f(s),
+            Terminator::Branch { t, f: ff, .. } => {
+                f(t);
+                f(ff);
+            },
+            Terminator::SwitchTable {
+                targets, default, ..
+            } => {
+                for x in targets {
+                    f(x);
+                }
+                if !targets.iter().any(|x| x == default) {
+                    f(default);
+                }
+            },
+            Terminator::Dispatch { targets, .. } => {
+                for x in targets {
+                    f(x);
+                }
+            },
+            _ => {},
+        }
+    }
+    for name in &names {
+        if let Some(bb) = func.blocks.get(*name) {
+            for_each_succ(&bb.term, |s| {
+                if let Some(&j) = index.get(s) {
+                    indeg[j] += 1;
+                }
+            });
+        }
+    }
+    let mut stack: Vec<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+    let mut seen = 0usize;
+    while let Some(i) = stack.pop() {
+        seen += 1;
+        if let Some(bb) = func.blocks.get(names[i]) {
+            for_each_succ(&bb.term, |s| {
+                if let Some(&j) = index.get(s) {
+                    indeg[j] -= 1;
+                    if indeg[j] == 0 {
+                        stack.push(j);
+                    }
+                }
+            });
+        }
+    }
+    seen < n
+}
+
+pub(crate) fn candidate_score_map(func: &Function) -> HashMap<&str, f64> {
+    let cyclic = cfg_has_cycle(func);
+    let depth: Option<Vec<u32>> = if cyclic {
+        Some(block_loop_depth_by_order(func))
+    } else {
+        None
+    };
     let shape = home_cost_shape_enabled();
     let c = model_coeffs();
     static DUMP_FN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let dump_fn = DUMP_FN.get_or_init(|| std::env::var("DCC_HOME_COST_SCORE_FN").ok());
     let dump = dump_fn.as_deref() == Some(func.name.as_str());
+    let mut map: HashMap<&str, FastAgg> = HashMap::new();
+    for p in &func.params {
+        fast_ensure(&mut map, p);
+    }
+    for (bi, bname) in func.block_order.iter().enumerate() {
+        let Some(bb) = func.blocks.get(bname) else {
+            continue;
+        };
+        let w = match &depth {
+            Some(d) => 1usize << d.get(bi).copied().unwrap_or(0).min(3),
+            None => 1,
+        };
+        for phi in &bb.phis {
+            fast_ensure(&mut map, &phi.dest).weighted_accesses += w;
+            for (src, _) in &phi.incoming {
+                fast_bump_use(&mut map, src, w, "phi");
+            }
+        }
+        for inst in &bb.insts {
+            let class = kind_class(&inst.kind);
+            for_each_inst_operand(&inst.kind, |o| {
+                if let Operand::Var(v) = o {
+                    fast_bump_use(&mut map, v, w, class);
+                }
+            });
+            if let Some(d) = &inst.dest {
+                fast_bump_def(&mut map, d, w);
+            }
+        }
+        for_each_term_ssa_var(&bb.term, |v| fast_bump_use(&mut map, v, w, "term"));
+    }
+    let is_param = |name: &str| func.params.iter().any(|p| p.base == name);
     let mut out = HashMap::with_capacity(map.len());
-    for (name, a) in &map {
-        let w_access = weighted.get(name).copied().unwrap_or(a.weighted_accesses) as f64;
-        let is_user =
-            func.original_locals.contains(name) || func.params.iter().any(|p| p.base == *name);
-        let is_param = func.params.iter().any(|p| p.base == *name);
-        let (_, _, _, net) = value_cost(is_user, is_param, w_access, a, shape, c);
-        if dump {
+    if dump {
+        let mut names: Vec<&str> = map.keys().copied().collect();
+        names.sort();
+        for name in names {
+            let a = &map[name];
+            let w_access = a.weighted_accesses as f64;
+            let param = is_param(name);
+            let is_user = func.original_locals.contains(name) || param;
+            let (_, _, _, net) = value_cost_core(
+                is_user,
+                param,
+                w_access,
+                a.w_phi_uses,
+                a.w_call_uses,
+                a.w_mem_uses,
+                a.w_alu_uses,
+                a.version_count(),
+                shape,
+                c,
+            );
             eprintln!(
                 "[home-cost-score] fn={} name={} user={} raw={} w={} mem={} alu={} call={} phi={}                  versions={} score={:.3}",
                 func.name,
@@ -288,11 +514,30 @@ pub(crate) fn candidate_score_map(func: &Function) -> HashMap<String, f64> {
                 a.w_alu_uses,
                 a.w_call_uses,
                 a.w_phi_uses,
-                a.versions.len(),
+                a.version_count(),
                 net
             );
+            out.insert(name, net);
         }
-        out.insert(name.clone(), net);
+        return out;
+    }
+    for (name, a) in &map {
+        let w_access = a.weighted_accesses as f64;
+        let param = is_param(name);
+        let is_user = func.original_locals.contains(name) || param;
+        let (_, _, _, net) = value_cost_core(
+            is_user,
+            param,
+            w_access,
+            a.w_phi_uses,
+            a.w_call_uses,
+            a.w_mem_uses,
+            a.w_alu_uses,
+            a.version_count(),
+            shape,
+            c,
+        );
+        out.insert(*name, net);
     }
     out
 }

@@ -859,6 +859,8 @@ struct Cand {
     /// `DCC_LOOP_HOME` 打开时的循环加权访问次数（`1 << min(depth,3)` 加权）。
     /// 关掉时恒为 0，排序键与改动前完全一致。
     weighted: usize,
+    /// 排序前预计算的代价模型分（/ 密度）；避免比较器里反复查 HashMap 与算 powf。
+    sort_key: f64,
 }
 
 /// spill 槽的活区间着色分配器。
@@ -1229,6 +1231,7 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                     last: sp.last,
                     accesses: sp.defs + sp.uses,
                     weighted: weighted.get(name).copied().unwrap_or(0),
+                    sort_key: 0.0,
                 });
             },
         }
@@ -1287,6 +1290,7 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                     // 排序权重沿用基名口径：版本之间的相对热点不该由「拆还是不拆」
                     // 改变，否则同一变量在两种档位下的号归属会无谓抖动。
                     weighted: c.weighted,
+                    sort_key: 0.0,
                 });
             }
         }
@@ -1314,39 +1318,26 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
         && (ctx.unstructured || synth_home_enabled() || home_cost_struct_enabled());
     let density_order = home_density_enabled();
     let density_alpha = home_density_alpha();
+    let score_order = use_cost_order && cost_scores.is_some();
+    if density_order || score_order {
+        for c in &mut cands {
+            let m = cost_scores
+                .as_ref()
+                .and_then(|m| m.get(unit_base(&c.name)).copied())
+                .unwrap_or(c.weighted as f64);
+            c.sort_key = if density_order {
+                // 驻留密度：访问收益摊到整个占用区间上。长寿命热变量占满一个号，
+                // 会挡住一整串互不重叠的短命值；比较「每点收益」才接近寄存器槽的
+                // 机会成本。分母至少 1，避免点区间除零。
+                m / ((c.last - c.first).max(0) as f64 + 1.0).powf(density_alpha)
+            } else {
+                m
+            };
+        }
+    }
     cands.sort_by(|a, b| {
-        if density_order {
-            // 驻留密度：访问收益摊到整个占用区间上。长寿命热变量占满一个号，
-            // 会挡住一整串互不重叠的短命值；比较「每点收益」才接近寄存器槽的
-            // 机会成本。分母至少 1，避免点区间除零。
-            let sa = {
-                let m = cost_scores
-                    .as_ref()
-                    .and_then(|m| m.get(unit_base(&a.name)).copied())
-                    .unwrap_or(a.weighted as f64);
-                m / ((a.last - a.first).max(0) as f64 + 1.0).powf(density_alpha)
-            };
-            let sb = {
-                let m = cost_scores
-                    .as_ref()
-                    .and_then(|m| m.get(unit_base(&b.name)).copied())
-                    .unwrap_or(b.weighted as f64);
-                m / ((b.last - b.first).max(0) as f64 + 1.0).powf(density_alpha)
-            };
-            let c = sb.total_cmp(&sa);
-            if c != std::cmp::Ordering::Equal {
-                return c;
-            }
-        } else if let Some(m) = cost_scores.as_ref().filter(|_| use_cost_order) {
-            let sa = m
-                .get(unit_base(&a.name))
-                .copied()
-                .unwrap_or(a.weighted as f64);
-            let sb = m
-                .get(unit_base(&b.name))
-                .copied()
-                .unwrap_or(b.weighted as f64);
-            let c = sb.total_cmp(&sa);
+        if density_order || score_order {
+            let c = b.sort_key.total_cmp(&a.sort_key);
             if c != std::cmp::Ordering::Equal {
                 return c;
             }
@@ -1404,7 +1395,8 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     rt = std::time::Instant::now();
     let iv = if shared_slots {
         Some(if base_liveness {
-            crate::ssa::liveness::compute_bases(func)
+            let allowed = |name: &str| sc.infos.contains_key(name);
+            crate::ssa::liveness::compute_bases_filtered(func, Some(&allowed))
         } else {
             crate::ssa::liveness::compute(func)
         })
@@ -1915,7 +1907,7 @@ fn simulate_reg_bound_score(
     shared_slots: bool,
     base_liveness: bool,
     home_params: &HashSet<String>,
-    scores: &HashMap<String, f64>,
+    scores: &HashMap<&str, f64>,
 ) -> f64 {
     let canonical = auto_pool();
     let mut slot_holders: Vec<Vec<String>> = Vec::new();
@@ -2997,34 +2989,105 @@ fn iv_versions(func: &Function, name: &str, base_liveness: bool) -> Vec<String> 
 /// 判据全部复用 `ssa/cfg.rs` 的既有设施：`compute_dominators` 的支配关系 +
 /// `is_back_edge` 认定回边、`find_loop_body_multi` 取自然循环体。这里**不另写**
 /// 一套循环识别 —— 同一个概念两份实现正是本仓反复踩过的坑。
-pub(crate) fn block_loop_depth(func: &Function) -> HashMap<String, u32> {
-    let mut depth: HashMap<String, u32> =
-        func.block_order.iter().map(|b| (b.clone(), 0u32)).collect();
-    if func.block_order.len() < 2 || !func.blocks.contains_key(&func.entry) {
-        return depth;
+pub(crate) fn block_loop_depth_by_order(func: &Function) -> Vec<u32> {
+    let order_len = func.block_order.len();
+    if order_len < 2 || !func.blocks.contains_key(&func.entry) {
+        return vec![0u32; order_len];
     }
-    let doms = crate::ssa::dominators(func);
-    let mut latches: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for bname in &func.block_order {
-        let Some(bb) = func.blocks.get(bname) else {
-            continue;
-        };
-        for succ in crate::ssa::cfg::term_succs(&bb.term) {
-            if crate::ssa::cfg::is_back_edge(bname, succ, &doms) {
-                latches
-                    .entry(succ.to_string())
-                    .or_default()
-                    .push(bname.clone());
+    let mut names: Vec<&str> = Vec::with_capacity(func.block_order.len() + func.blocks.len());
+    let mut index: HashMap<&str, usize> =
+        HashMap::with_capacity(func.block_order.len() + func.blocks.len());
+    for name in &func.block_order {
+        let s = name.as_str();
+        if !index.contains_key(s) {
+            let i = names.len();
+            names.push(s);
+            index.insert(s, i);
+        }
+    }
+    for name in func.blocks.keys() {
+        let s = name.as_str();
+        if !index.contains_key(s) {
+            let i = names.len();
+            names.push(s);
+            index.insert(s, i);
+        }
+    }
+    let total = names.len();
+    let mut depth = vec![0u32; total];
+    let mut latches: HashMap<usize, Vec<usize>> = HashMap::new();
+    crate::ssa::analysis::with_dominators(func, |doms| {
+        for bname in &func.block_order {
+            let Some(&bi) = index.get(bname.as_str()) else {
+                continue;
+            };
+            let Some(bb) = func.blocks.get(bname) else {
+                continue;
+            };
+            for succ in crate::ssa::cfg::term_succs(&bb.term) {
+                if crate::ssa::cfg::is_back_edge(bname, succ, doms) {
+                    if let Some(&hi) = index.get(succ) {
+                        latches.entry(hi).or_default().push(bi);
+                    }
+                }
             }
         }
+    });
+    if latches.is_empty() {
+        return depth[..order_len].to_vec();
     }
-    for (header, lat) in &latches {
-        for b in crate::ssa::cfg::find_loop_body_multi(func, header, lat) {
-            *depth.entry(b).or_insert(0) += 1;
+    let mut mark = vec![0u32; total];
+    let mut epoch = 0u32;
+    let mut stack: Vec<usize> = Vec::new();
+    let mut body: Vec<usize> = Vec::new();
+    let mut latch_list: Vec<(usize, Vec<usize>)> = latches.into_iter().collect();
+    latch_list.sort_by_key(|(h, _)| *h);
+    for (header, lats) in latch_list {
+        epoch += 1;
+        body.clear();
+        stack.clear();
+        mark[header] = epoch;
+        body.push(header);
+        for l in lats {
+            if l != header && mark[l] != epoch {
+                stack.push(l);
+            }
         }
-        // `find_loop_body_multi` 的返回值已含 header（见其实现），这里不再重复加。
+        let header_name = names[header];
+        while let Some(i) = stack.pop() {
+            if mark[i] == epoch {
+                continue;
+            }
+            mark[i] = epoch;
+            body.push(i);
+            let name = names[i];
+            if let Some(bb) = func.blocks.get(name) {
+                for pred in &bb.preds {
+                    if pred == header_name {
+                        continue;
+                    }
+                    if let Some(&pi) = index.get(pred.as_str()) {
+                        if pi != header && mark[pi] != epoch {
+                            stack.push(pi);
+                        }
+                    }
+                }
+            }
+        }
+        for &i in &body {
+            depth[i] += 1;
+        }
     }
-    depth
+    depth[..order_len].to_vec()
+}
+
+pub(crate) fn block_loop_depth(func: &Function) -> HashMap<String, u32> {
+    let d = block_loop_depth_by_order(func);
+    func.block_order
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.clone(), d.get(i).copied().unwrap_or(0)))
+        .collect()
 }
 
 /// 基名 → 循环加权后的读写次数。

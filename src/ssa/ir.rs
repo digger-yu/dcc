@@ -1108,6 +1108,53 @@ fn collect_var_uses_op(o: &Operand, out: &mut HashMap<String, SsaVar>) {
     }
 }
 
+/// 零分配遍历一条指令的操作数（`kind_operands` 的借用回调版本，供热路径扫描用）。
+pub(crate) fn for_each_inst_operand<'a>(kind: &'a InstKind, mut f: impl FnMut(&'a Operand)) {
+    match kind {
+        InstKind::VaArg { ap, .. } => f(ap),
+        InstKind::Bin { l, r, .. } => {
+            f(l);
+            f(r);
+        },
+        InstKind::Un { e, .. } | InstKind::Cast { e, .. } | InstKind::Load { e, .. } => f(e),
+        InstKind::Store { e, src, .. } | InstKind::MemberStore { obj: e, src, .. } => {
+            f(e);
+            f(src);
+        },
+        InstKind::IndexLoad { arr, idx, .. } | InstKind::IndexAddr { arr, idx, .. } => {
+            f(arr);
+            f(idx);
+        },
+        InstKind::IndexStore { arr, idx, src, .. } => {
+            f(arr);
+            f(idx);
+            f(src);
+        },
+        InstKind::Call { callee, args, .. } | InstKind::Invoke { callee, args, .. } => {
+            f(callee);
+            for a in args {
+                f(a);
+            }
+        },
+        InstKind::MemberLoad { obj, .. } | InstKind::MemberAddr { obj, .. } => f(obj),
+        InstKind::Select {
+            cond, then_, else_, ..
+        } => {
+            f(cond);
+            f(then_);
+            f(else_);
+        },
+        InstKind::InlineAsm { inputs, .. } => {
+            for input in inputs {
+                f(input);
+            }
+        },
+        InstKind::AddrOf { .. }
+        | InstKind::PreservedDecl { .. }
+        | InstKind::EhLandingPad { .. } => {},
+    }
+}
+
 /// 一条指令的**全部操作数** (含 Store 的 src、Call 的参数), 按 IR 结构穷举。
 fn kind_operands(kind: &InstKind) -> Vec<&Operand> {
     match kind {

@@ -469,50 +469,52 @@ pub fn compute(func: &Function) -> Interference {
 /// 这里直接把每个 phi/指令/终结子的读写映射到**基名**，按经典非 SSA 活性做块级
 /// gen/kill 与逆序逐点冲突；复用判据仍是同一个 `ranges_disjoint`。
 pub fn compute_bases(func: &Function) -> Interference {
-    use crate::ssa::ir::SsaVar;
-    fn operand_bases(o: &Operand) -> Vec<String> {
-        match o {
-            Operand::Var(v) => vec![v.base.clone()],
-            Operand::Phi(pairs) => pairs.iter().map(|(v, _)| v.base.clone()).collect(),
-            _ => Vec::new(),
-        }
-    }
-    fn term_bases(t: &Terminator) -> Vec<String> {
-        match t {
-            Terminator::Ret { val: Some(o) } => operand_bases(o),
-            Terminator::Branch { cond, .. } | Terminator::SwitchTable { idx: cond, .. } => {
-                operand_bases(cond)
-            },
-            Terminator::Dispatch { target, .. } => operand_bases(target),
-            _ => Vec::new(),
-        }
-    }
-    fn strip_version(name: &str) -> &str {
-        match name.rsplit_once('.') {
-            Some((base, ver))
-                if !base.is_empty()
-                    && !ver.is_empty()
-                    && ver.bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                base
-            },
-            _ => name,
-        }
-    }
-    fn base_of_uses(kind: &InstKind) -> Vec<String> {
-        let mut out = Vec::new();
-        for u in collect_uses_kind(kind) {
-            out.push(strip_version(&u).to_string());
-        }
-        if let InstKind::PreservedDecl { var } = kind {
-            if let Some(init) = &var.init {
-                let mut ids: Vec<String> = Vec::new();
-                crate::ssa::passes::collect_expr_uses(init, &mut ids);
-                out.extend(ids.into_iter().map(|id| strip_version(&id).to_string()));
+    compute_bases_filtered(func, None)
+}
+
+/// 只保留 `allowed` 判定为真的基名（regalloc 只查询候选/持有者基名）。
+/// 每个基名的活性与冲突只依赖它自己的 def/use 与 CFG，裁掉无关合成临时量
+/// 不改变允许集合内部的结果，却把位集宽度与逐点扫描大幅压小。
+pub fn compute_bases_filtered(
+    func: &Function,
+    allowed: Option<&dyn Fn(&str) -> bool>,
+) -> Interference {
+    use crate::ssa::ir::{for_each_inst_operand, SsaVar};
+
+    let mut names: Vec<String> = Vec::new();
+    let mut intern_map: HashMap<String, u32> = HashMap::new();
+    let mut intern = |s: &str| -> Option<u32> {
+        if let Some(pred) = allowed {
+            if !pred(s) {
+                return None;
             }
         }
-        out
-    }
+        if let Some(&id) = intern_map.get(s) {
+            return Some(id);
+        }
+        let id = names.len() as u32;
+        names.push(s.to_string());
+        intern_map.insert(s.to_string(), id);
+        Some(id)
+    };
+
+    let operand_ids =
+        |o: &Operand, out: &mut Vec<u32>, intern: &mut dyn FnMut(&str) -> Option<u32>| match o {
+            Operand::Var(v) => {
+                if let Some(id) = intern(&v.base) {
+                    out.push(id);
+                }
+            },
+            Operand::Phi(pairs) => {
+                for (v, _) in pairs {
+                    if let Some(id) = intern(&v.base) {
+                        out.push(id);
+                    }
+                }
+            },
+            _ => {},
+        };
+
     let order = ordered_block_names(func);
     let idx: HashMap<&str, usize> = order
         .iter()
@@ -520,79 +522,201 @@ pub fn compute_bases(func: &Function) -> Interference {
         .map(|(i, n)| (n.as_str(), i))
         .collect();
     let n = order.len();
-    let mut points: Vec<Vec<Point>> = (0..n).map(|_| Vec::new()).collect();
-    let mut gens: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
-    let mut kills: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
+
+    struct BasePoint {
+        uses_start: u32,
+        uses_len: u32,
+        def: Option<u32>,
+    }
+    let mut use_pool: Vec<u32> = Vec::new();
+    let mut scratch_uses: Vec<u32> = Vec::new();
+    let mut points: Vec<Vec<BasePoint>> = (0..n).map(|_| Vec::new()).collect();
     for (bi, bname) in order.iter().enumerate() {
         let Some(bb) = func.blocks.get(bname) else {
             continue;
         };
-        let mut phi_uses: BTreeSet<String> = BTreeSet::new();
+        let mut phi_uses: BTreeSet<u32> = BTreeSet::new();
         for phi in &bb.phis {
             for (src, _) in &phi.incoming {
-                phi_uses.insert(src.base.clone());
-            }
-            points[bi].push(Point {
-                uses: phi_uses.clone(),
-                def: Some(phi.dest.base.clone()),
-            });
-            kills[bi].insert(phi.dest.base.clone());
-        }
-        for inst in &bb.insts {
-            let uses: BTreeSet<String> = base_of_uses(&inst.kind).into_iter().collect();
-            let def = inst.dest.as_ref().map(|d: &SsaVar| d.base.clone());
-            points[bi].push(Point {
-                uses,
-                def: def.clone(),
-            });
-            if let Some(d) = def {
-                kills[bi].insert(d);
-            }
-        }
-        points[bi].push(Point {
-            uses: term_bases(&bb.term).into_iter().collect(),
-            def: None,
-        });
-        // 经典非 SSA 块 gen：只保留在「本块首次定义之前」的读。
-        let mut defined: BTreeSet<String> = BTreeSet::new();
-        for p in &points[bi] {
-            for u in &p.uses {
-                if !defined.contains(u) {
-                    gens[bi].insert(u.clone());
+                if let Some(id) = intern(&src.base) {
+                    phi_uses.insert(id);
                 }
             }
-            if let Some(d) = &p.def {
-                defined.insert(d.clone());
+            scratch_uses.clear();
+            scratch_uses.extend(phi_uses.iter().copied());
+            let def = intern(&phi.dest.base);
+            if scratch_uses.is_empty() && def.is_none() {
+                continue;
+            }
+            let uses_start = use_pool.len() as u32;
+            use_pool.extend_from_slice(&scratch_uses);
+            points[bi].push(BasePoint {
+                uses_start,
+                uses_len: scratch_uses.len() as u32,
+                def,
+            });
+        }
+        for inst in &bb.insts {
+            scratch_uses.clear();
+            for_each_inst_operand(&inst.kind, |o| {
+                operand_ids(o, &mut scratch_uses, &mut intern);
+            });
+            if let InstKind::PreservedDecl { var } = &inst.kind {
+                if let Some(init) = &var.init {
+                    let mut ids: Vec<String> = Vec::new();
+                    crate::ssa::passes::collect_expr_uses(init, &mut ids);
+                    for id in ids {
+                        let base = match id.rsplit_once('.') {
+                            Some((b, ver))
+                                if !b.is_empty()
+                                    && !ver.is_empty()
+                                    && ver.bytes().all(|c| c.is_ascii_digit()) =>
+                            {
+                                b
+                            },
+                            _ => id.as_str(),
+                        };
+                        if let Some(id) = intern(base) {
+                            scratch_uses.push(id);
+                        }
+                    }
+                }
+            }
+            scratch_uses.sort_unstable();
+            scratch_uses.dedup();
+            let def = inst.dest.as_ref().and_then(|d: &SsaVar| intern(&d.base));
+            if scratch_uses.is_empty() && def.is_none() {
+                continue;
+            }
+            let uses_start = use_pool.len() as u32;
+            use_pool.extend_from_slice(&scratch_uses);
+            points[bi].push(BasePoint {
+                uses_start,
+                uses_len: scratch_uses.len() as u32,
+                def,
+            });
+        }
+        scratch_uses.clear();
+        {
+            let mut take = |o: &Operand| operand_ids(o, &mut scratch_uses, &mut intern);
+            match &bb.term {
+                Terminator::Ret { val: Some(o) } => take(o),
+                Terminator::Branch { cond, .. } | Terminator::SwitchTable { idx: cond, .. } => {
+                    take(cond)
+                },
+                Terminator::Dispatch { target, .. } => take(target),
+                _ => {},
+            }
+        }
+        scratch_uses.sort_unstable();
+        scratch_uses.dedup();
+        if !scratch_uses.is_empty() {
+            let uses_start = use_pool.len() as u32;
+            use_pool.extend_from_slice(&scratch_uses);
+            points[bi].push(BasePoint {
+                uses_start,
+                uses_len: scratch_uses.len() as u32,
+                def: None,
+            });
+        }
+    }
+    drop(intern);
+    drop(scratch_uses);
+
+    // 把临时内部 id 重新映射为按名字排序的密集 id（与 `compute` 的对外序一致）。
+    let mut indexed: Vec<(String, u32)> = names
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| (s, i as u32))
+        .collect();
+    indexed.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut remap = vec![0u32; indexed.len()];
+    let mut names: Vec<String> = Vec::with_capacity(indexed.len());
+    for (new_id, (s, old_id)) in indexed.into_iter().enumerate() {
+        remap[old_id as usize] = new_id as u32;
+        names.push(s);
+    }
+    for u in &mut use_pool {
+        *u = remap[*u as usize];
+    }
+    for pts in &mut points {
+        for p in pts {
+            if let Some(d) = &mut p.def {
+                *d = remap[*d as usize];
+            }
+        }
+    }
+
+    let words = names.len().div_ceil(64);
+    fn set_bit(bits: &mut [u64], i: u32) {
+        let i = i as usize;
+        bits[i / 64] |= 1u64 << (i % 64);
+    }
+    fn clear_bit(bits: &mut [u64], i: u32) {
+        let i = i as usize;
+        bits[i / 64] &= !(1u64 << (i % 64));
+    }
+    fn test_bit(bits: &[u64], i: u32) -> bool {
+        let i = i as usize;
+        bits[i / 64] & (1u64 << (i % 64)) != 0
+    }
+
+    // 经典非 SSA 块 gen/kill（密集位集，避免每点/每名分配 String+BTreeSet）。
+    let mut gens: Vec<Vec<u64>> = vec![vec![0u64; words]; n];
+    let mut kills: Vec<Vec<u64>> = vec![vec![0u64; words]; n];
+    let point_uses = |p: &BasePoint| {
+        let start = p.uses_start as usize;
+        &use_pool[start..start + p.uses_len as usize]
+    };
+    for bi in 0..n {
+        let mut defined = vec![0u64; words];
+        for p in &points[bi] {
+            for &u in point_uses(p) {
+                if !test_bit(&defined, u) {
+                    set_bit(&mut gens[bi], u);
+                }
+            }
+            if let Some(d) = p.def {
+                set_bit(&mut defined, d);
+                set_bit(&mut kills[bi], d);
             }
         }
     }
     // 入口处没有定义却会被读的名字（形参 / 外部可达的名字）：给合成定义点，
     // 与 `compute` 同一保守方向。
     {
-        let mut defs: BTreeSet<String> = BTreeSet::new();
-        let mut uses: BTreeSet<String> = BTreeSet::new();
+        let mut defs = vec![0u64; words];
+        let mut uses_bits = vec![0u64; words];
         for pts in &points {
             for p in pts {
-                if let Some(d) = &p.def {
-                    defs.insert(d.clone());
+                if let Some(d) = p.def {
+                    set_bit(&mut defs, d);
                 }
-                for u in &p.uses {
-                    uses.insert(u.clone());
+                for &u in point_uses(p) {
+                    set_bit(&mut uses_bits, u);
                 }
             }
         }
-        let entry_ins: Vec<String> = uses.into_iter().filter(|u| !defs.contains(u)).collect();
         if let Some(&ebi) = idx.get(func.entry.as_str()) {
-            for li in entry_ins {
-                kills[ebi].insert(li.clone());
-                gens[ebi].remove(&li);
-                points[ebi].insert(
-                    0,
-                    Point {
-                        uses: BTreeSet::new(),
+            let entry_ins: Vec<u32> = (0..names.len() as u32)
+                .filter(|&i| test_bit(&uses_bits, i) && !test_bit(&defs, i))
+                .collect();
+            for &li in &entry_ins {
+                set_bit(&mut kills[ebi], li);
+                clear_bit(&mut gens[ebi], li);
+            }
+            if !entry_ins.is_empty() {
+                let mut new_points: Vec<BasePoint> = entry_ins
+                    .iter()
+                    .rev()
+                    .map(|&li| BasePoint {
+                        uses_start: 0,
+                        uses_len: 0,
                         def: Some(li),
-                    },
-                );
+                    })
+                    .collect();
+                new_points.append(&mut points[ebi]);
+                points[ebi] = new_points;
             }
         }
     }
@@ -612,28 +736,20 @@ pub fn compute_bases(func: &Function) -> Interference {
             preds[si].push(bi);
         }
     }
-    let mut live_after: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
-    let mut in_work = vec![false; n];
+    let mut live_after: Vec<Vec<u64>> = vec![vec![0u64; words]; n];
+    let mut in_work = vec![true; n];
     let mut work: Vec<usize> = (0..n).collect();
-    for w in in_work.iter_mut() {
-        *w = true;
-    }
-    let mut scratch = BTreeSet::new();
+    let mut scratch = vec![0u64; words];
     while let Some(bi) = work.pop() {
         in_work[bi] = false;
-        scratch.clear();
+        scratch.fill(0);
         for &si in &succs[bi] {
-            for g in gens[si].iter() {
-                scratch.insert(g.clone());
-            }
-            for l in live_after[si].iter() {
-                if !kills[si].contains(l) {
-                    scratch.insert(l.clone());
-                }
+            for w in 0..words {
+                scratch[w] |= gens[si][w] | (live_after[si][w] & !kills[si][w]);
             }
         }
         if scratch != live_after[bi] {
-            live_after[bi] = std::mem::take(&mut scratch);
+            live_after[bi].copy_from_slice(&scratch);
             for &pi in &preds[bi] {
                 if !in_work[pi] {
                     in_work[pi] = true;
@@ -642,55 +758,50 @@ pub fn compute_bases(func: &Function) -> Interference {
             }
         }
     }
-    let mut all_names: BTreeSet<&str> = BTreeSet::new();
-    for pts in &points {
-        for p in pts {
-            if let Some(d) = &p.def {
-                all_names.insert(d.as_str());
-            }
-            for u in &p.uses {
-                all_names.insert(u.as_str());
-            }
-        }
-    }
-    let names: Vec<String> = all_names.iter().map(|s| (*s).to_string()).collect();
     let ids: HashMap<String, usize> = names
         .iter()
         .enumerate()
         .map(|(i, s)| (s.clone(), i))
         .collect();
-    let words = names.len().div_ceil(64);
     let mut out = Interference {
         ids,
+        conflicts: vec![vec![0u64; words]; names.len()],
         names,
-        conflicts: vec![vec![0u64; words]; all_names.len()],
     };
+    let mut live_buf = vec![0u64; words];
+    let mut cf_buf = vec![0u64; words];
     for bi in 0..n {
-        let mut live = live_after[bi].clone();
+        live_buf.copy_from_slice(&live_after[bi]);
         for pt in points[bi].iter().rev() {
-            if let Some(def) = &pt.def {
-                let di = out.id_of(def);
-                let mut cf = live.clone();
-                for u in &pt.uses {
-                    cf.insert(u.clone());
+            if let Some(di_u) = pt.def {
+                let di = di_u as usize;
+                cf_buf.copy_from_slice(&live_buf);
+                for &u in point_uses(pt) {
+                    set_bit(&mut cf_buf, u);
                 }
-                cf.remove(def);
-                for o in cf.iter() {
-                    let oi = out.id_of(o);
-                    if di == UNKNOWN_ID || oi == UNKNOWN_ID {
-                        continue;
+                clear_bit(&mut cf_buf, di_u);
+                for w in 0..words {
+                    out.conflicts[di][w] |= cf_buf[w];
+                }
+                let di_word = di / 64;
+                let di_mask = 1u64 << (di % 64);
+                for (w, &bits) in cf_buf.iter().enumerate() {
+                    let mut b = bits;
+                    while b != 0 {
+                        let bit = b.trailing_zeros() as usize;
+                        let oi = w * 64 + bit;
+                        out.conflicts[oi][di_word] |= di_mask;
+                        b &= b - 1;
                     }
-                    out.conflicts[di][oi / 64] |= 1u64 << (oi % 64);
-                    out.conflicts[oi][di / 64] |= 1u64 << (di % 64);
                 }
             }
             // 非 SSA 下同一条指令可以既读又写同一个基名（`x = x + 1`）：
             // `live_before = uses ∪ (live_after - def)`，必须先杀 def 再补读。
-            if let Some(def) = &pt.def {
-                live.remove(def);
+            if let Some(di_u) = pt.def {
+                clear_bit(&mut live_buf, di_u);
             }
-            for u in &pt.uses {
-                live.insert(u.clone());
+            for &u in point_uses(pt) {
+                set_bit(&mut live_buf, u);
             }
         }
     }
@@ -1196,5 +1307,32 @@ mod tests {
         assert!(!spans_call(&f2, "v"), "函数里一个 call 都没有");
         // 反向对照：基名不存在时必须报 false而不是崩，也不能报成 true
         assert!(!spans_call(&f2, "不存在"), "不存在的基名不得被判为跨 call");
+    }
+
+    /// 裁掉无关基名不改变被保留基名之间的活性/冲突判定（regalloc 只用候选集合）。
+    #[test]
+    fn compute_bases_filtered_matches_full_on_allowed_bases() {
+        let func =
+            ssa_of("long f(long a,long b){long t=a+b;long u=t*b;long v=t+u;return v+t;}", "f");
+        let full = compute_bases(&func);
+        let allowed = |name: &str| name == "t" || name == "u";
+        let filtered = compute_bases_filtered(&func, Some(&allowed));
+        for a in ["t", "u"] {
+            for b in ["t", "u"] {
+                assert_eq!(
+                    full.interferes(a, b),
+                    filtered.interferes(a, b),
+                    "过滤后 {a}/{b} 的冲突关系必须与全量一致"
+                );
+            }
+        }
+        assert!(
+            !filtered
+                .names
+                .iter()
+                .any(|n| n == "a" || n == "b" || n == "v"),
+            "未允许的基名不应进入过滤结果：{:?}",
+            filtered.names
+        );
     }
 }

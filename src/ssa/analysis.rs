@@ -230,6 +230,21 @@ pub(crate) fn dominators(func: &Function) -> Dominators {
     d
 }
 
+/// 只读访问缓存支配树（避免 `dominators()` 每次克隆整张表）。
+pub(crate) fn with_dominators<R>(func: &Function, f: impl FnOnce(&Dominators) -> R) -> R {
+    let fp = cfg_fingerprint(func);
+    let mut cache = func.analysis.borrow_mut();
+    cache.reconcile(fp);
+    if cache.doms.is_none() {
+        let d = compute_dominators(func);
+        cache.doms = Some(d);
+        CACHE_STATS.with(|c| c.borrow_mut().1 += 1);
+    } else {
+        cache.hit();
+    }
+    f(cache.doms.as_ref().unwrap())
+}
+
 /// 后支配映射（带缓存）。
 pub(crate) fn ipdoms(func: &Function) -> HashMap<String, String> {
     let fp = cfg_fingerprint(func);
